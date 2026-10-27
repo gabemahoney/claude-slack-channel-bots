@@ -39,6 +39,7 @@ import {
   DEFAULT_REPLY_CHUNK_LIMIT,
   DEFAULT_REPLY_CHUNK_MODE,
   DM_DESTINATION,
+  PERSONA_OWN_SETTING_KEYS,
   type ChannelEntry,
   type ChannelMode,
   type Persona,
@@ -46,6 +47,7 @@ import {
   type PersonaConfigInput,
   type PersonaInput,
   type PersonaInvitedInput,
+  type PersonaOwnSettingKey,
 } from '../../src/config.ts'
 import { personaKey } from '../../src/persona-identity.ts'
 
@@ -203,6 +205,8 @@ export function makePersonaConfig(overrides: Partial<PersonaConfig> = {}, baseDi
     ...resolvedSections(input, mode),
     dm: { enabled: false },
     stop_hook_bootstrap: true,
+    ...inheritedOwnSettings(overrides),
+    own_settings: ownSettingsOfSpec({}),
   }
   return {
     personas: [persona],
@@ -229,6 +233,21 @@ export function makePersonaConfig(overrides: Partial<PersonaConfig> = {}, baseDi
     allow_invited_channels: false,
     ...overrides,
   }
+}
+
+/** The Effective values a persona that sets none of `PERSONA_OWN_SETTING_KEYS` inherits from the top-level `settings`. */
+function inheritedOwnSettings(settings: Partial<PersonaConfig>): Pick<Persona, PersonaOwnSettingKey> {
+  return {
+    queued_ack_reaction: settings.queued_ack_reaction ?? DEFAULT_QUEUED_ACK_REACTION,
+    ack_reaction: settings.ack_reaction ?? DEFAULT_ACK_REACTION,
+  }
+}
+
+/** `own_settings` as the loader records it for an entry that sets the keys `spec` sets. */
+function ownSettingsOfSpec(spec: PersonaSpec): Record<PersonaOwnSettingKey, boolean> {
+  const own = {} as Record<PersonaOwnSettingKey, boolean>
+  for (const key of PERSONA_OWN_SETTING_KEYS) own[key] = spec[key] !== undefined
+  return own
 }
 
 /**
@@ -266,6 +285,12 @@ export type PersonaSpec = Partial<Omit<Persona, 'index'>> & { invited?: PersonaI
  *   loader does; absent when neither is set. A spec that sets the key to
  *   `undefined` opts out of inheritance.
  * - `stop_hook_bootstrap`: inherited from the resolved top-level value.
+ * - `queued_ack_reaction` / `ack_reaction`: inherited from the resolved
+ *   top-level values; a spec's own value (an emoji name or `false`) replaces them.
+ *   A spec that sets one to `undefined` still inherits it, as the loader
+ *   never resolves one to `undefined`, and it is not own.
+ * - `own_settings`: a key is own exactly when the spec sets it, unless the
+ *   spec gives `own_settings` itself.
  * A spec's own `fungible_destination` or `sections` replaces the filled one.
  *
  * Throws when two personas share a name or a key, which the loader would reject.
@@ -293,6 +318,7 @@ export function makeMultiPersonaConfig(
       written = { channels, permission_prompts: permissionPrompts, invited }
     }
     const claudeConfigDir = 'claude_config_dir' in spec ? spec.claude_config_dir : base.claude_config_dir
+    const inherited = inheritedOwnSettings(base)
     const persona: Persona = {
       index,
       name,
@@ -301,8 +327,11 @@ export function makeMultiPersonaConfig(
       ...resolvedSections(written, mode),
       dm: { enabled: false },
       stop_hook_bootstrap: base.stop_hook_bootstrap,
+      ...inherited,
+      own_settings: ownSettingsOfSpec(spec),
       ...spec,
     }
+    for (const key of PERSONA_OWN_SETTING_KEYS) if (persona[key] === undefined) persona[key] = inherited[key]
     if (claudeConfigDir !== undefined) persona.claude_config_dir = claudeConfigDir
     else delete persona.claude_config_dir
     return persona

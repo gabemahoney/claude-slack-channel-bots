@@ -166,7 +166,7 @@ Add a field at its scope's single definition/validation path so the loader, key 
 | Server-wide | `ServerSettingsInput`, `ServerSettings`, `applyServerDefaults`, `SHARED_TOP_LEVEL_KEYS`, and shared timing/mode/poll/cron validation |
 | Server-wide path | Also `SERVER_PATH_SETTINGS`, used by both expansion and real-path reload comparison |
 | Persona-only top level | `PersonaConfigInput`, `PersonaConfig`, `PERSONA_ONLY_SERVER_KEYS` |
-| Persona entry | `PersonaInput`, `Persona`, `PERSONA_ENTRY_KEYS`, `parsePersonaEntry` |
+| Persona entry | `PersonaInput`, `Persona`, `PERSONA_ENTRY_KEYS`, `parsePersonaEntry`; a key that inherits a top-level value also joins `InheritedPersonaSettings` and, when its own-or-inherited origin is recorded, `PERSONA_OWN_SETTING_KEYS` |
 | Nested entry object | Its inner key list (`PERSONA_DM_KEYS`, `PERSONA_INVITED_KEYS`) and `describeUnknownKeys`; document dotted keys |
 
 Validate `allow_invited_channels` in `validatePersonaServerSettings` before parsing personas. Keep `name`, `credentials_file` and `working_directory` required in both modes, and `permission_prompts` required in declarative mode only. Public key tables and complete examples must match the loader in each mode; internal test controls keep their explicit exceptions above.

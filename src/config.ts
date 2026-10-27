@@ -234,7 +234,21 @@ export const PERSONA_ENTRY_KEYS: readonly (keyof PersonaInput)[] = [
   'invited',
   'claude_config_dir',
   'stop_hook_bootstrap',
+  'queued_ack_reaction',
+  'ack_reaction',
 ]
+
+/**
+ * The persona-entry keys that fall back to a top-level default and whose
+ * origin the resolved `Persona` records in `own_settings`: own when the
+ * persona's entry sets the key, else inherited. In check order.
+ * `claude_config_dir` and `stop_hook_bootstrap` also inherit a top-level
+ * value but are not recorded here.
+ */
+export const PERSONA_OWN_SETTING_KEYS = ['queued_ack_reaction', 'ack_reaction'] as const
+
+/** A persona-entry key whose own-or-inherited origin `Persona.own_settings` records. */
+export type PersonaOwnSettingKey = (typeof PERSONA_OWN_SETTING_KEYS)[number]
 
 /** Keys allowed in a persona's `dm` object. */
 export const PERSONA_DM_KEYS: readonly (keyof PersonaDmInput)[] = ['enabled', 'contact']
@@ -461,6 +475,9 @@ export interface ChannelEntryInput {
   delivery: DeliveryMode
 }
 
+/** A persona's acknowledgement reaction: an emoji name, or `false` for Off. */
+export type PersonaReaction = string | false
+
 /** A persona's `dm` object as written in the file. */
 export interface PersonaDmInput {
   /** The DMs switch. Defaults to false. */
@@ -501,6 +518,16 @@ export interface PersonaInput {
   claude_config_dir?: string
   /** Per-persona reply reminder flag (legacy setting name). Defaults to the top-level value. */
   stop_hook_bootstrap?: boolean
+  /**
+   * The persona's own emoji for durably queued Slack messages; `false` turns
+   * the reaction off for this persona. Defaults to the top-level value.
+   */
+  queued_ack_reaction?: PersonaReaction
+  /**
+   * The persona's own emoji for receipt-confirmed delivery; `false` turns the
+   * reaction off for this persona. Defaults to the top-level value.
+   */
+  ack_reaction?: PersonaReaction
 }
 
 /** The persona configuration file as parsed from disk. */
@@ -576,6 +603,12 @@ export interface Persona {
   claude_config_dir?: string
   /** Effective reply reminder flag: the per-persona value, else the top-level value. */
   stop_hook_bootstrap: boolean
+  /** Effective queued reaction: the per-persona value (an emoji name or Off), else the top-level value. */
+  queued_ack_reaction: PersonaReaction
+  /** Effective delivered reaction: the per-persona value (an emoji name or Off), else the top-level value. */
+  ack_reaction: PersonaReaction
+  /** For each `PERSONA_OWN_SETTING_KEYS` key, `true` exactly when the persona's entry sets it. */
+  own_settings: Readonly<Record<PersonaOwnSettingKey, boolean>>
 }
 
 /** Validated, fully-resolved persona configuration. */
@@ -1239,6 +1272,8 @@ function validatePersonaServerSettings(settings: PersonaServerSettings): void {
 interface InheritedPersonaSettings {
   claude_config_dir?: string
   stop_hook_bootstrap: boolean
+  queued_ack_reaction: string
+  ack_reaction: string
 }
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {
@@ -1344,6 +1379,19 @@ function parseChannels(channels: Record<string, unknown>[], style: RuleStyle): C
     firstIndexById.set(id, j)
     return { id, delivery: delivery as DeliveryMode }
   })
+}
+
+/** A persona's own reaction: absent, a non-empty string, or `false` (Off). */
+function checkPersonaReaction(value: unknown, key: PersonaOwnSettingKey, style: RuleStyle): void {
+  if (value === undefined || value === false || isNonEmptyString(value)) return
+  throw ruleError(style, `${key} must be a non-empty string or false when set.`)
+}
+
+/** Which `PERSONA_OWN_SETTING_KEYS` keys the entry sets. */
+function ownSettingsOf(entry: Record<string, unknown>): Record<PersonaOwnSettingKey, boolean> {
+  const own = {} as Record<PersonaOwnSettingKey, boolean>
+  for (const key of PERSONA_OWN_SETTING_KEYS) own[key] = entry[key] !== undefined
+  return own
 }
 
 /** The `dm` object: shape already checked in stage 1. */
@@ -1457,6 +1505,7 @@ type ResolvedSection = Pick<Persona, 'channels' | 'permission_prompts' | 'fungib
  *   2. types and formats, in this order: `name` (required, a non-empty
  *      string), `credentials_file`,
  *      `working_directory`, `claude_config_dir`, `stop_hook_bootstrap`,
+ *      `queued_ack_reaction`, `ack_reaction`,
  *      `channels` (in array order: `id`, `delivery`, duplicate ID), `dm.enabled`,
  *      `dm.contact`, `permission_prompts` (required);
  *   3. cross-setting rules (see `checkPersonaCrossSettings`): zero channels
@@ -1470,6 +1519,7 @@ type ResolvedSection = Pick<Persona, 'channels' | 'permission_prompts' | 'fungib
  *   1. shape and unknown keys: persona entry, `dm` and `invited` (stage 1);
  *   2. types and formats, in this order: `name`, `credentials_file`,
  *      `working_directory`, `claude_config_dir`, `stop_hook_bootstrap`,
+ *      `queued_ack_reaction`, `ack_reaction`,
  *      `dm.enabled`, `dm.contact`, `invited.permission_prompts`;
  *   3. the fungible destination rule (see `checkFungibleDestination`).
  * `channels` and the top-level `permission_prompts` are neither checked nor
@@ -1508,6 +1558,10 @@ function parsePersonaEntry(
       : inherited.claude_config_dir
   const ownStopHook = raw['stop_hook_bootstrap']
   if (ownStopHook !== undefined) checkBoolean(ownStopHook, 'stop_hook_bootstrap', style)
+  const ownQueuedAck = raw['queued_ack_reaction']
+  checkPersonaReaction(ownQueuedAck, 'queued_ack_reaction', style)
+  const ownAck = raw['ack_reaction']
+  checkPersonaReaction(ownAck, 'ack_reaction', style)
   let section: ResolvedSection
   let dm: PersonaDm
   if (mode === 'fungible') {
@@ -1541,6 +1595,9 @@ function parsePersonaEntry(
     },
     ...(claude_config_dir !== undefined ? { claude_config_dir } : {}),
     stop_hook_bootstrap: (ownStopHook as boolean | undefined) ?? inherited.stop_hook_bootstrap,
+    queued_ack_reaction: (ownQueuedAck as PersonaReaction | undefined) ?? inherited.queued_ack_reaction,
+    ack_reaction: (ownAck as PersonaReaction | undefined) ?? inherited.ack_reaction,
+    own_settings: ownSettingsOf(raw),
   }
 }
 
@@ -1823,7 +1880,8 @@ export interface ResolvePersonaConfigOptions {
  *   6. each persona entry in array order, by the rules of the channel mode
  *      this configuration's own switch picks (see `parsePersonaEntry`;
  * to), inheriting the resolved top-level
- *      `claude_config_dir` and `stop_hook_bootstrap`;
+ *      `claude_config_dir`, `stop_hook_bootstrap`, `queued_ack_reaction`
+ *      and `ack_reaction` where the entry does not set its own;
  * 7. the cross-persona name/key rule (see
  *      `checkUniqueNamesAndKeys`): no name or key equal to another persona's
  *      name or key;
@@ -1879,6 +1937,8 @@ export function resolvePersonaConfig(
   const inherited: InheritedPersonaSettings = {
     claude_config_dir: settings.claude_config_dir,
     stop_hook_bootstrap: settings.stop_hook_bootstrap,
+    queued_ack_reaction: settings.queued_ack_reaction ?? DEFAULT_QUEUED_ACK_REACTION,
+    ack_reaction: settings.ack_reaction ?? DEFAULT_ACK_REACTION,
   }
   const mode = channelModeOf(settings)
   const personas = entries.map((entry: unknown, index) => parsePersonaEntry(entry, index, inherited, mode, home))
