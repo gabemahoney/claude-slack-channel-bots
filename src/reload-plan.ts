@@ -244,9 +244,19 @@ export const MODE_SWITCH_SETTING = 'allow_invited_channels'
 /**
  * The settings that take effect at the persona's next launch (the reaction
  * keys at its next launch or the next server start, whichever comes first),
- * in the order they are reported.
+ * in the order they are reported. The top-level values of all five act
+ * through each persona's Effective value, so a top-level change too takes
+ * effect at each inheriting persona's next launch; a top-level
+ * `claude_config_dir`, `append_system_prompt_file` or `system_prompt_mode`
+ * change never waits for the next server start.
  */
-export const NEXT_LAUNCH_SETTINGS = ['claude_config_dir', 'queued_ack_reaction', 'ack_reaction'] as const
+export const NEXT_LAUNCH_SETTINGS = [
+  'claude_config_dir',
+  'append_system_prompt_file',
+  'system_prompt_mode',
+  'queued_ack_reaction',
+  'ack_reaction',
+] as const
 
 /** A setting that takes effect at the persona's next launch, set on the persona or inherited. */
 export type NextLaunchSetting = (typeof NEXT_LAUNCH_SETTINGS)[number]
@@ -358,8 +368,9 @@ export interface NextLaunchPersonaChange extends ChangePlanPersonaRef {
 }
 
 /**
- * A persona an inherited next-launch default (`NEXT_LAUNCH_SETTINGS`) reaches:
- * its reference, and for `claude_config_dir` whether the new directory stops it.
+ * A persona an inherited next-launch default (`NEXT_LAUNCH_SETTINGS`) reaches
+ * (one whose Effective value followed the top-level change): its reference,
+ * and for `claude_config_dir` whether the new directory stops it.
  */
 export interface InheritingPersonaRef extends ChangePlanPersonaRef {
   /** See `NextLaunchPersonaChange.configDirUnresolvable`; only for `claude_config_dir`. */
@@ -374,10 +385,23 @@ export interface ServerSettingChange {
    * For inherited defaults (the `NEXT_LAUNCH_SETTINGS` and
    * `stop_hook_bootstrap`): the personas, present in both configurations and
    * not destructively modified, whose Effective value changes through it, in
-   * candidate order; a persona that sets its own value is not listed. Absent
-   * for any other setting.
+   * candidate order; a persona that sets its own value is not listed, nor,
+   * for `append_system_prompt_file`, one whose Effective
+   * `system_prompt_mode` is `none` before and after. Absent for any other
+   * setting.
    */
   inheritedBy?: InheritingPersonaRef[]
+  /**
+   * For `append_system_prompt_file` only: `true` when the candidate's
+   * top-level `system_prompt_mode` is `none` and did not change, so the
+   * shared prompt file a conversation started by an earlier release reads
+   * holds no Operator Prompt File before or after and the change cannot
+   * reach one. Absent otherwise, every other prompt-key change included,
+   * even one that leaves the shared file's content the same (a file that
+   * stays unreadable, a mode change to `none` with no top-level file): the
+   * plan holds no fact about the file's content.
+   */
+  earlierReleaseUnaffected?: true
   /**
    * For the switch (`allow_invited_channels`) only: the
    * channel mode the change turns on. Absent for any other setting.
@@ -570,6 +594,9 @@ function settingOf(config: PersonaConfig, name: string): unknown {
  * configurations. A change counts as inherited when the top-level default
  * changed and the persona's value followed it: equal to the applied default
  * before and to the candidate default after. Any other change is its own.
+ * A changed `append_system_prompt_file` is not a change for a persona whose
+ * Effective `system_prompt_mode` is `none` before and after: no prompt file
+ * is used either way.
  */
 function nextLaunchChanges(
   before: Persona,
@@ -580,7 +607,9 @@ function nextLaunchChanges(
 ): { own: NextLaunchSetting[]; inherited: NextLaunchSetting[] } {
   const own: NextLaunchSetting[] = []
   const inherited: NextLaunchSetting[] = []
+  const promptOffThroughout = before.system_prompt_mode === 'none' && after.system_prompt_mode === 'none'
   for (const setting of NEXT_LAUNCH_SETTINGS) {
+    if (setting === 'append_system_prompt_file' && promptOffThroughout) continue
     const same = (a: unknown, b: unknown): boolean => sameSetting(setting, a, b, samePath)
     if (same(before[setting], after[setting])) continue
     const topBefore = settingOf(applied, setting)
@@ -650,9 +679,11 @@ function configDirsDiffer(applied: PersonaConfig, candidate: PersonaConfig, home
  * - credentials changed: same `credentials_file` by real path, and the
  *   current digest or marker differs from the held one (never in dry run or
  *   with nothing held). May come with in-place changes;
- * - next launch: a `NEXT_LAUNCH_SETTINGS` value (`claude_config_dir` by real
- *   path, `queued_ack_reaction` and `ack_reaction` by JSON value, Off
- *   included) changed, marked own or inherited (see `nextLaunchChanges`);
+ * - next launch: a `NEXT_LAUNCH_SETTINGS` value (`claude_config_dir` and
+ *   `append_system_prompt_file` by real path, `system_prompt_mode`,
+ *   `queued_ack_reaction` and `ack_reaction` by JSON value, Off included)
+ *   changed, marked own or inherited (see `nextLaunchChanges`; a changed
+ *   file is no change for a persona whose mode stays `none`);
  * - otherwise unchanged.
  *
  * A persona whose effective `claude_config_dir` changed (a next-launch change,
@@ -663,12 +694,15 @@ function configDirsDiffer(applied: PersonaConfig, candidate: PersonaConfig, home
  * is still applied as previewed.
  *
  * Server-wide settings are compared by resolved value, paths by real path. A
- * changed `NEXT_LAUNCH_SETTINGS` key lists the personas
- * that inherit the change. A changed `allow_invited_channels` (absent and
- * `false` are the same value) carries the mode it turns on and every persona
- * present in both configurations. `noEffectiveChange` holds
- * when nothing but unchanged personas remains: a whitespace or key-order
- * edit, a key added with its default value, or recorded changes only.
+ * changed `NEXT_LAUNCH_SETTINGS` key lists the personas that inherit the
+ * change; a changed `append_system_prompt_file` carries
+ * `earlierReleaseUnaffected` when the candidate's top-level
+ * `system_prompt_mode` is `none` and unchanged. A changed
+ * `allow_invited_channels` (absent and `false` are the same value) carries
+ * the mode it turns on and every persona present in both configurations.
+ * `noEffectiveChange` holds when nothing but unchanged personas remains: a
+ * whitespace or key-order edit, a key added with its default value, or
+ * recorded changes only.
  *
  * `configDirsChanged` tells the apply whether to refresh the agent-director
  * template (step 5); it is not part of the preview.
@@ -795,7 +829,15 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
         }
         return inheriting
       })
-    plan.settings.push({ name, inheritedBy })
+    const change: ServerSettingChange = { name, inheritedBy }
+    if (
+      name === 'append_system_prompt_file' &&
+      next.system_prompt_mode === 'none' &&
+      applied.system_prompt_mode === next.system_prompt_mode
+    ) {
+      change.earlierReleaseUnaffected = true
+    }
+    plan.settings.push(change)
   }
 
   plan.noEffectiveChange =
@@ -941,11 +983,13 @@ function addedLine(p: AddedPersonaChange): string {
 export type NextLaunchLine = 'own' | 'top-level'
 
 /** The clause groups of the `NEXT_LAUNCH_SETTINGS`: each setting's effect is worded by its group. */
-type NextLaunchClauseGroup = 'claude_config_dir' | 'reactions'
+type NextLaunchClauseGroup = 'claude_config_dir' | 'prompt' | 'reactions'
 
 /** The one clause group of each next-launch setting. */
 const NEXT_LAUNCH_CLAUSE_GROUP: Record<NextLaunchSetting, NextLaunchClauseGroup> = {
   claude_config_dir: 'claude_config_dir',
+  append_system_prompt_file: 'prompt',
+  system_prompt_mode: 'prompt',
   queued_ack_reaction: 'reactions',
   ack_reaction: 'reactions',
 }
@@ -958,11 +1002,33 @@ function nextLaunchWhose(line: NextLaunchLine): string {
  * Each group's clause. A changed `claude_config_dir` (compared by real path,
  * and the session label is a hash of that real path) makes the next launch
  * fresh, so the conversation is not resumed. The reactions are added by the
- * server, not the instance, so a server start applies them too.
+ * server, not the instance, so a server start applies them too. The prompt
+ * keys reach a conversation only when it starts fresh or is resumed with its
+ * system prompt reread: one resumed with fresh_system_prompt false keeps its
+ * snapshot, and one started by an earlier release reads the shared prompt
+ * file, which holds the top-level values, so on a top-level line it gets the
+ * change at its next launch. `earlierReleaseUnaffected` (top-level line only)
+ * leaves that part out.
  */
-const NEXT_LAUNCH_CLAUSES: Record<NextLaunchClauseGroup, (line: NextLaunchLine) => string> = {
+const NEXT_LAUNCH_CLAUSES: Record<
+  NextLaunchClauseGroup,
+  (line: NextLaunchLine, earlierReleaseUnaffected: boolean) => string
+> = {
   claude_config_dir: (line) =>
     `takes effect at ${nextLaunchWhose(line)} next launch, which starts fresh (the conversation is not resumed), instance kept until then`,
+  prompt: (line, earlierReleaseUnaffected) => {
+    const head = `takes effect at ${nextLaunchWhose(line)} next launch, instance kept`
+    if (line === 'own') {
+      return `${head} (a conversation started by an earlier release, or resumed with fresh_system_prompt false, gets it at its next fresh conversation)`
+    }
+    if (earlierReleaseUnaffected) {
+      return `${head} (a conversation resumed with fresh_system_prompt false gets it at its next fresh conversation)`
+    }
+    return (
+      `${head} (a conversation started by an earlier release, of any persona, gets it at its next launch; ` +
+      'one resumed with fresh_system_prompt false gets it at its next fresh conversation)'
+    )
+  },
   reactions: (line) =>
     `takes effect at ${nextLaunchWhose(line)} next launch or the next server start, whichever comes first, instance kept`,
 }
@@ -970,11 +1036,28 @@ const NEXT_LAUNCH_CLAUSES: Record<NextLaunchClauseGroup, (line: NextLaunchLine) 
 /**
  * The effect clause of a next-launch setting on `line`, as the preview words
  * it: the one builder of these clauses, so tests build their expected lines
- * from it. Pure.
+ * from it. `earlierReleaseUnaffected` selects the top-level prompt-key form
+ * without the earlier-release part (`ServerSettingChange.earlierReleaseUnaffected`);
+ * it changes no other clause. Pure.
  */
-export function nextLaunchClause(setting: NextLaunchSetting, line: NextLaunchLine): string {
-  return NEXT_LAUNCH_CLAUSES[NEXT_LAUNCH_CLAUSE_GROUP[setting]](line)
+export function nextLaunchClause(
+  setting: NextLaunchSetting,
+  line: NextLaunchLine,
+  earlierReleaseUnaffected = false,
+): string {
+  return NEXT_LAUNCH_CLAUSES[NEXT_LAUNCH_CLAUSE_GROUP[setting]](line, earlierReleaseUnaffected)
 }
+
+/**
+ * What a top-level prompt-key line says when no persona inherits the change
+ * and a conversation started by an earlier release may still get it: the plan
+ * cannot know whether one exists.
+ */
+export const PROMPT_NO_INHERITOR_CLAUSE =
+  'no persona inherits it; any conversation started by an earlier release gets it at its next launch, instance kept'
+
+/** What a top-level next-launch line says when no persona inherits the change and nothing else can get it. */
+const NO_INSTANCE_AFFECTED_CLAUSE = 'no persona inherits it, so no instance is affected'
 
 /**
  * A persona's own next-launch settings, split by clause group: one entry per
@@ -1033,7 +1116,7 @@ function modifiedLine(
     for (const { group, settings } of nextLaunchGroups(nextLaunch.own)) {
       const warning =
         group === 'claude_config_dir' ? configDirWarning(nextLaunch.configDirUnresolvable, 'at that launch') : ''
-      effects.push(`${settings.join(', ')} changed: ${NEXT_LAUNCH_CLAUSES[group]('own')}${warning}`)
+      effects.push(`${settings.join(', ')} changed: ${NEXT_LAUNCH_CLAUSES[group]('own', false)}${warning}`)
     }
   }
   if (credentials !== undefined) effects.push(credentialsEffect(credentials))
@@ -1115,7 +1198,10 @@ export function recordedLine(p: Pick<RecordedPersonaChange, 'name' | 'key' | 'fi
  * setting: from the next server start or, for an inherited next-launch
  * default, at each inheriting persona's next launch, the reaction keys at its
  * next launch or the next server start, whichever comes first, worded by
- * `nextLaunchClause`). Pure.
+ * `nextLaunchClause`). A next-launch default no persona inherits affects no
+ * instance, except a prompt key's, which a conversation started by an
+ * earlier release may still get (`PROMPT_NO_INHERITOR_CLAUSE`) unless the
+ * change is `earlierReleaseUnaffected`. Pure.
  */
 function settingLine(s: ServerSettingChange): string {
   if (s.name === MODE_SWITCH_SETTING && s.mode !== undefined) return modeSwitchLine(s.mode, s.personas ?? [])
@@ -1135,9 +1221,16 @@ function settingLine(s: ServerSettingChange): string {
   if (s.inheritedBy === undefined || !isNextLaunchSetting(s.name)) {
     return `${prefix} ${recorded} and takes effect at the next server start after that.`
   }
-  if (s.inheritedBy.length === 0) return `${prefix} ${recorded}; no persona inherits it, so no instance is affected.`
+  const earlierReleaseUnaffected = s.earlierReleaseUnaffected === true
+  if (s.inheritedBy.length === 0) {
+    const reachesEarlierRelease = NEXT_LAUNCH_CLAUSE_GROUP[s.name] === 'prompt' && !earlierReleaseUnaffected
+    return `${prefix} ${recorded}; ${reachesEarlierRelease ? PROMPT_NO_INHERITOR_CLAUSE : NO_INSTANCE_AFFECTED_CLAUSE}.`
+  }
   const who = s.inheritedBy.map((p) => renderPersonaRef(p.name, p.key)).join(', ')
-  return `${prefix} inherited by ${who}; ${nextLaunchClause(s.name, 'top-level')}${inheritedConfigDirWarnings(s.inheritedBy)}.`
+  return (
+    `${prefix} inherited by ${who}; ${nextLaunchClause(s.name, 'top-level', earlierReleaseUnaffected)}` +
+    `${inheritedConfigDirWarnings(s.inheritedBy)}.`
+  )
 }
 
 /**

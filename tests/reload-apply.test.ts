@@ -5080,6 +5080,159 @@ describe('a confirmed reaction change keeps every instance, and the new reaction
   })
 })
 
+/** The prompt keys, in the order the preview reports them. */
+type PromptKey = 'append_system_prompt_file' | 'system_prompt_mode'
+
+/** A prompt file under the harness root, created so its real path is its own. */
+function promptFile(name: string): string {
+  const path = join(h.root, `${name}.md`)
+  writeFileSync(path, `${name}\n`)
+  return path
+}
+
+/** Persona `name`'s applied prompt-key Effective values and own flags, as `run.serverConfig()` holds them. */
+function appliedPromptOf(run: ReloadRun, name: string) {
+  const persona = run.serverConfig()!.personas.find((p) => p.key === h.key(name))!
+  return {
+    append_system_prompt_file: persona.append_system_prompt_file,
+    system_prompt_mode: persona.system_prompt_mode,
+    own: { append_system_prompt_file: persona.own_settings.append_system_prompt_file, system_prompt_mode: persona.own_settings.system_prompt_mode },
+  }
+}
+
+describe('a confirmed prompt-key change keeps every instance, and takes effect at the persona\'s next launch', () => {
+  test.each<{ what: string; keys: PromptKey[]; own: (files: { own: string }) => Partial<PersonaInput>; mode: string }>([
+    { what: 'append_system_prompt_file', keys: ['append_system_prompt_file'], own: (f) => ({ append_system_prompt_file: f.own }), mode: 'append' },
+    { what: 'system_prompt_mode', keys: ['system_prompt_mode'], own: () => ({ system_prompt_mode: 'none' }), mode: 'none' },
+    {
+      what: 'append_system_prompt_file and system_prompt_mode',
+      keys: ['append_system_prompt_file', 'system_prompt_mode'],
+      own: (f) => ({ append_system_prompt_file: f.own, system_prompt_mode: 'none' }),
+      mode: 'none',
+    },
+  ])("bravo's own $what changed is previewed as its next-launch line; confirmed, it records no lifecycle call (no template refresh) and makes no agent-director call, keeps bravo's connection, MCP session and row, leaves alpha untouched, and the applied bravo carries the new Effective value marked own (real launch)", async ({ keys, own, mode }) => {
+    const shared = promptFile('shared')
+    const files = { own: promptFile('bravo-own') }
+    const { run, personas } = await running(['alpha', 'bravo'], { ...REAL_LAUNCH, sessions: true, top: { append_system_prompt_file: shared } })
+    const [alpha] = personas
+    const names = ['alpha', 'bravo']
+    const snapshot = () => Object.fromEntries(names.map((n) => [n, { row: h.rowOf(n), side: slackSideOf(run, n) }]))
+    const kept = snapshot()
+    const sessions = Object.fromEntries(names.map((n) => [n, run.session(n)]))
+    const inherited = { append_system_prompt_file: shared, system_prompt_mode: 'append', own: { append_system_prompt_file: false, system_prompt_mode: false } }
+    expect(appliedPromptOf(run, 'bravo')).toEqual(inherited)
+    const compositionFrom = run.composition!.calls.length
+    const adFrom = run.composition!.agentDirectorCalls.length
+    const cp = run.checkpoint()
+
+    const lines = await previewConfig(run, [alpha!, h.persona('bravo', own(files))], { append_system_prompt_file: shared })
+    expect(lines.filter((l) => l.startsWith('persona '))).toEqual([
+      `persona ${renderPersonaRef('bravo', h.key('bravo'))}: ${keys.join(', ')} changed: ${nextLaunchClause(keys[0]!, 'own')}.`,
+    ])
+    expect(lines.filter((l) => l.includes(renderPersonaRef('alpha', h.key('alpha'))))).toEqual([])
+    expect(lines.filter((l) => l.startsWith('server-wide setting '))).toEqual([])
+    h.confirm()
+    await run.ticks.tick()
+
+    // In no apply step 2 to 6, and no instance call.
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.lifecycle.applyTimeline).toEqual([])
+    expect(run.composition!.calls.slice(compositionFrom)).toEqual([])
+    expect(adCallsSince(run, adFrom)).toEqual([])
+    expect(snapshot()).toEqual(kept)
+    for (const name of names) expect(run.session(name)).toBe(sessions[name]!)
+    expect(run.logsOf(RELOAD_APPLIED)).toHaveLength(1)
+    // Applied: bravo's new Effective values, marked own; alpha's as before.
+    expect(appliedPromptOf(run, 'bravo')).toEqual({
+      append_system_prompt_file: keys.includes('append_system_prompt_file') ? files.own : shared,
+      system_prompt_mode: mode,
+      own: { append_system_prompt_file: keys.includes('append_system_prompt_file'), system_prompt_mode: keys.includes('system_prompt_mode') },
+    })
+    expect(appliedPromptOf(run, 'alpha')).toEqual(inherited)
+    await expectNothingPendingAfter(run)
+    expectNoPostNoLeak(run)
+  })
+
+  test.each<{
+    what: string
+    keys: PromptKey[]
+    after: (files: { shared: string; next: string }) => TopLevel
+    charlie: (files: { charlie: string }) => Partial<PersonaInput>
+    inheritors: (files: { shared: string; next: string }) => { append_system_prompt_file: string; system_prompt_mode: string }
+  }>([
+    {
+      what: 'append_system_prompt_file',
+      keys: ['append_system_prompt_file'],
+      after: (f) => ({ append_system_prompt_file: f.next }),
+      charlie: (f) => ({ append_system_prompt_file: f.charlie }),
+      inheritors: (f) => ({ append_system_prompt_file: f.next, system_prompt_mode: 'append' }),
+    },
+    {
+      what: 'system_prompt_mode',
+      keys: ['system_prompt_mode'],
+      after: (f) => ({ append_system_prompt_file: f.shared, system_prompt_mode: 'none' }),
+      charlie: () => ({ system_prompt_mode: 'append' }),
+      inheritors: (f) => ({ append_system_prompt_file: f.shared, system_prompt_mode: 'none' }),
+    },
+    {
+      what: 'append_system_prompt_file and system_prompt_mode',
+      keys: ['append_system_prompt_file', 'system_prompt_mode'],
+      after: (f) => ({ append_system_prompt_file: f.next, system_prompt_mode: 'none' }),
+      charlie: (f) => ({ append_system_prompt_file: f.charlie, system_prompt_mode: 'append' }),
+      inheritors: (f) => ({ append_system_prompt_file: f.next, system_prompt_mode: 'none' }),
+    },
+  ])("the top-level $what changed, inherited by alpha and bravo and overridden by charlie, is previewed as one line per key listing exactly alpha and bravo and no persona line; confirmed, nothing is done to any persona and every row and session is kept; the applied inheritors carry the new Effective values and charlie its own, while the server's top-level values stay the start-time ones (real launch)", async ({ keys, after, charlie, inheritors }) => {
+    const files = { shared: promptFile('shared'), next: promptFile('shared-next'), charlie: promptFile('charlie-own') }
+    const names = ['alpha', 'bravo', 'charlie']
+    const ref = (name: string) => renderPersonaRef(name, h.key(name))
+    const { run, personas } = await running(['alpha', 'bravo', ['charlie', charlie(files)]], {
+      ...REAL_LAUNCH,
+      sessions: true,
+      top: { append_system_prompt_file: files.shared },
+    })
+    const charlieBefore = appliedPromptOf(run, 'charlie')
+    expect(charlieBefore.own).toEqual({
+      append_system_prompt_file: 'append_system_prompt_file' in charlie(files),
+      system_prompt_mode: 'system_prompt_mode' in charlie(files),
+    })
+    const snapshot = () => Object.fromEntries(names.map((n) => [n, { row: h.rowOf(n), side: slackSideOf(run, n) }]))
+    const kept = snapshot()
+    const sessions = Object.fromEntries(names.map((n) => [n, run.session(n)]))
+    const compositionFrom = run.composition!.calls.length
+    const adFrom = run.composition!.agentDirectorCalls.length
+    const cp = run.checkpoint()
+
+    const lines = await previewConfig(run, personas, after(files))
+    expect(lines.filter((l) => l.startsWith('server-wide setting '))).toEqual(
+      keys.map((key) => `server-wide setting ${key} changed: inherited by ${ref('alpha')}, ${ref('bravo')}; ${nextLaunchClause(key, 'top-level')}.`),
+    )
+    expect(lines.filter((l) => l.includes(ref('charlie')))).toEqual([])
+    expect(lines.filter((l) => l.startsWith('persona '))).toEqual([])
+    h.confirm()
+    await run.ticks.tick()
+
+    // Nothing done to any persona: no apply step, no instance call, every row, connection and session kept.
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.lifecycle.applyTimeline).toEqual([])
+    expect(run.composition!.calls.slice(compositionFrom)).toEqual([])
+    expect(adCallsSince(run, adFrom)).toEqual([])
+    expect(snapshot()).toEqual(kept)
+    for (const name of names) expect(run.session(name)).toBe(sessions[name]!)
+    expect(run.logsOf(RELOAD_APPLIED)).toHaveLength(1)
+    // Applied: the inheritors' new Effective values, charlie's own kept; the
+    // top-level values stay the start-time ones (configInEffect), so the change
+    // reaches a persona only through its Effective value at its next launch.
+    const notOwn = { append_system_prompt_file: false, system_prompt_mode: false }
+    for (const name of ['alpha', 'bravo']) expect(appliedPromptOf(run, name)).toEqual({ ...inheritors(files), own: notOwn })
+    expect(appliedPromptOf(run, 'charlie')).toEqual(charlieBefore)
+    expect(run.serverConfig()!.append_system_prompt_file).toBe(files.shared)
+    expect(run.serverConfig()!.system_prompt_mode).toBe('append')
+    expect(run.appliedConfigs.at(-1)!.append_system_prompt_file).toBe(after(files).append_system_prompt_file)
+    await expectNothingPendingAfter(run)
+    expectNoPostNoLeak(run)
+  })
+})
+
 describe('a changed server-wide setting is recorded and takes effect at the next server start (the server-wide row)', () => {
   test.each<{ setting: 'port' | 'reply_chunk_limit'; before: number; after: number }>([
     { setting: 'port', before: 3101, after: 3102 },

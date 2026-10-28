@@ -629,14 +629,19 @@ export interface ReloadControllerDeps {
  * so the channel mode every consumer reads (`channelModeOf`) is the
  * confirmed one from the next event, tool call, prompt and notice, and it
  * always matches the mode `applied`'s personas were resolved in. The
- * top-level `claude_config_dir`, `stop_hook_bootstrap`, `queued_ack_reaction`
- * and `ack_reaction` are not held back by this either: they act only as
- * inherited defaults, already resolved into each of `applied`'s personas'
- * Effective values, so the start-time top-level values are not what a
- * persona uses after its next launch. The config directory applies at the
+ * top-level `claude_config_dir`, `append_system_prompt_file`,
+ * `system_prompt_mode`, `stop_hook_bootstrap`, `queued_ack_reaction` and
+ * `ack_reaction` are not held back by this either: they act as inherited
+ * defaults, already resolved into each of `applied`'s personas' Effective
+ * values, so the start-time top-level values are not what a persona uses
+ * after its next launch. The top-level `append_system_prompt_file` and
+ * `system_prompt_mode` also feed the Shared Prompt File, which must be
+ * built from `applied`'s top-level values, never from the start-time ones
+ * this returns. The config directory and the two prompt keys apply at the
  * next launch, the reactions at the next launch or the next server start,
- * whichever comes first; the legacy reminder opt-out applies immediately. The one place the server derives what it runs from an
- * applied configuration: after an apply (the `onApplied` of `main()` in
+ * whichever comes first; the legacy reminder opt-out applies immediately.
+ * The one place the server derives what it runs from an applied
+ * configuration: after an apply (the `onApplied` of `main()` in
  * `server.ts`), and for the start bring-up pass (its `startBringUp`), whose
  * `startTime` is the server's start-time configuration. Pure: neither input
  * is mutated.

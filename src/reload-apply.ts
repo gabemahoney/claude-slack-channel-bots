@@ -50,7 +50,8 @@
  * persona's operation runs at once and the step settles once all of them
  * settled; one persona's rejection is reported and never stops the others.
  * A persona with only next-launch changes (`claude_config_dir`,
- * `queued_ack_reaction`, `ack_reaction`, own or inherited) is in no step:
+ * `append_system_prompt_file`, `system_prompt_mode`, `queued_ack_reaction`,
+ * `ack_reaction`, own or inherited) is in no step:
  * step 1's swap already makes its next launch read the new values (the
  * reactions apply at its next launch or the next server start, whichever
  * comes first), and its running instance is kept.

@@ -521,7 +521,8 @@ including to answer through the Slack `reply` tool, the operator can set
 `append_system_prompt_file` is ignored. If the operator skips this step, warn
 them that personas may not answer in Slack.
 
-Both are server-wide settings (Step 10 says when they take effect).
+Both are server-wide defaults, which a persona may override with its own
+value. Step 10 says when a change takes effect.
 
 ---
 
@@ -605,13 +606,11 @@ persona it affects. See `docs/channel-modes.md`'s `## Turning fungible mode on o
 A change to most other server-wide settings, such as `port`, is recorded when
 confirmed and takes effect at the next server start (Step 6 says when the
 reactions do; `docs/reload.md` `## When next-launch and server-wide
-changes take effect`). `append_system_prompt_file` and `system_prompt_mode` from Step 7
-are part of the agent-director template the server registers once, at start.
-On a running server, a confirmation doesn't change that template: every
-persona, including one the same change adds, keeps launching with the system
-prompt settings the server started with. So whenever Step 7 changed anything
-on a running server, the operator waits for the `reload-applied` line, then
-runs:
+changes take effect`). On a running server, a confirmed change to
+`append_system_prompt_file` or `system_prompt_mode` from Step 7 reaches each
+persona it affects at that persona's next launch, its instance kept; a persona
+the same change adds launches with it. To carry it out sooner, the operator
+waits for the `reload-applied` line, then runs:
 
 ```bash
 claude-slack-channel-bots clean_restart
@@ -663,7 +662,9 @@ Report:
 - The next action from Step 10: start the server, or read and confirm
   `config.json.pending`. On a running server where Step 7 changed
   `append_system_prompt_file`, the system-prompt file or `system_prompt_mode`,
-  add: after `reload-applied`, run `claude-slack-channel-bots clean_restart`.
+  add: each affected persona gets it at its next launch; to carry it out
+  sooner, after `reload-applied`, the operator runs
+  `claude-slack-channel-bots clean_restart`.
 - How to confirm each new persona came up (Step 10).
 
 If a persona doesn't come up or doesn't answer, point the operator to

@@ -88,6 +88,7 @@ import {
   renderPreviewLines,
   renderPreviewLogLines,
   PENDING_PREVIEW_TITLE,
+  PROMPT_NO_INHERITOR_CLAUSE,
   RECORDED_SECTION_KEYS,
   recordedLine,
   removedLine,
@@ -102,6 +103,7 @@ import {
   type InvalidChangePlan,
   type NextLaunchSetting,
   type RecordedSectionKey,
+  type ServerSettingChange,
   type ValidChangePlan,
 } from '../src/reload-plan.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, LEAK_SENTINEL, makeCredentials } from './test-helpers/credentials.ts'
@@ -999,6 +1001,43 @@ describe('next-launch changes', () => {
       false,
       `queued_ack_reaction, ack_reaction changed: ${nextLaunchClause('ack_reaction', 'own')}.`,
     ],
+    [
+      ['append_system_prompt_file'],
+      noChange,
+      (b) => (b.append_system_prompt_file = join(root, 'bravo-prompt.md')),
+      false,
+      'append_system_prompt_file changed: takes effect at its next launch, instance kept (a conversation started by an ' +
+        'earlier release, or resumed with fresh_system_prompt false, gets it at its next fresh conversation).',
+    ],
+    [
+      ['system_prompt_mode'],
+      noChange,
+      (b) => (b.system_prompt_mode = 'none'),
+      false,
+      `system_prompt_mode changed: ${nextLaunchClause('system_prompt_mode', 'own')}.`,
+    ],
+    [
+      // Its mode changes with its file, so the file change is listed although the mode becomes none.
+      ['append_system_prompt_file', 'system_prompt_mode'],
+      noChange,
+      (b) => {
+        b.system_prompt_mode = 'none'
+        b.append_system_prompt_file = join(root, 'bravo-prompt.md')
+      },
+      false,
+      `append_system_prompt_file, system_prompt_mode changed: ${nextLaunchClause('append_system_prompt_file', 'own')}.`,
+    ],
+    [
+      // Its mode leaves none with its file, so the file change is listed although the mode was none.
+      ['append_system_prompt_file', 'system_prompt_mode'],
+      (b) => (b.system_prompt_mode = 'none'),
+      (b) => {
+        b.system_prompt_mode = 'append'
+        b.append_system_prompt_file = join(root, 'bravo-prompt.md')
+      },
+      false,
+      `append_system_prompt_file, system_prompt_mode changed: ${nextLaunchClause('append_system_prompt_file', 'own')}.`,
+    ],
   ])('a persona\'s own %p takes effect at its next launch and counts as modified in place', (settings, before, mutate, dirs, effect) => {
     const { plan, lines } = previewBetween(
       edited((c) => before(entry(c, 'bravo'))),
@@ -1042,9 +1081,11 @@ describe('next-launch changes', () => {
   })
 
   // Rows: the setting, the applied config's edit (bravo overriding the
-  // reaction default, with its own emoji or Off, in both configurations), the
+  // default, with its own value, emoji or Off, in both configurations), the
   // candidate's top-level change, whether the config directories changed, and
-  // the effect.
+  // the effect. In the prompt-key rows charlie also adds its own value equal
+  // to the new default, so it still counts as inheriting; the top-level mode
+  // stays append or becomes none, so the earlier-release clause is kept.
   test.each<[NextLaunchSetting, (c: EditableInput) => void, (c: EditableInput) => void, boolean, string]>([
     [
       'claude_config_dir',
@@ -1066,6 +1107,27 @@ describe('next-launch changes', () => {
       (c) => (c.ack_reaction = 'eyes'),
       false,
       `${nextLaunchClause('ack_reaction', 'top-level')}.`,
+    ],
+    [
+      'append_system_prompt_file',
+      (c) => (entry(c, 'bravo').append_system_prompt_file = join(root, 'bravo-prompt.md')),
+      (c) => {
+        c.append_system_prompt_file = join(root, 'prompt.md')
+        entry(c, 'charlie').append_system_prompt_file = join(root, 'prompt.md')
+      },
+      false,
+      "takes effect at each one's next launch, instance kept (a conversation started by an earlier release, of any " +
+        'persona, gets it at its next launch; one resumed with fresh_system_prompt false gets it at its next fresh conversation).',
+    ],
+    [
+      'system_prompt_mode',
+      (c) => (entry(c, 'bravo').system_prompt_mode = 'append'),
+      (c) => {
+        c.system_prompt_mode = 'none'
+        entry(c, 'charlie').system_prompt_mode = 'none'
+      },
+      false,
+      `${nextLaunchClause('system_prompt_mode', 'top-level')}.`,
     ],
   ])(
     'a changed top-level %s is one settings line listing exactly its inheritors, with no persona line',
@@ -1126,7 +1188,14 @@ describe('next-launch changes', () => {
         entry(c, 'charlie').ack_reaction = false
       },
     ],
-  ])('a persona that left the old default %s for its own emoji or Off is marked own, not an inheritor', (setting, mutate) => {
+    [
+      'append_system_prompt_file',
+      (c) => {
+        c.append_system_prompt_file = join(root, 'prompt.md')
+        entry(c, 'charlie').append_system_prompt_file = join(root, 'charlie-prompt.md')
+      },
+    ],
+  ])('a persona that left the old default %s for its own value, emoji or Off is marked own, not an inheritor', (setting, mutate) => {
     const { plan, lines } = preview(edited(mutate))
 
     expect(plan.nextLaunch.map((p) => [p.key, p.own, p.inherited])).toEqual([
@@ -1171,11 +1240,13 @@ describe('next-launch changes', () => {
   })
 
   // Rows: the setting, its new top-level value, and the inheritors left
-  // (bravo keeps its own claude_config_dir, but inherits both reactions).
+  // (bravo keeps its own claude_config_dir, but inherits both reactions and both prompt keys).
   test.each<[NextLaunchSetting, () => string, ReturnType<typeof ref>[]]>([
     ['claude_config_dir', () => join(root, 'claude-default-2'), [ref('alpha', 0)]],
     ['queued_ack_reaction', () => 'tada', [ref('alpha', 0), ref('bravo', 1)]],
     ['ack_reaction', () => 'eyes', [ref('alpha', 0), ref('bravo', 1)]],
+    ['append_system_prompt_file', () => join(root, 'prompt.md'), [ref('alpha', 0), ref('bravo', 1)]],
+    ['system_prompt_mode', () => 'none', [ref('alpha', 0), ref('bravo', 1)]],
   ])('a destructively modified or added persona is not listed as inheriting a changed default %s', (setting, value, inheritedBy) => {
     const { plan } = preview(
       edited((c) => {
@@ -1188,7 +1259,12 @@ describe('next-launch changes', () => {
     expect(plan.settings).toEqual([{ name: setting, inheritedBy }])
   })
 
-  test.each<[NextLaunchSetting, (c: EditableInput) => void]>([
+  const NO_INSTANCE = 'no persona inherits it, so no instance is affected'
+
+  // Rows: the setting, the candidate's edit (every persona's own value equal
+  // to the old default), and what the line says after "recorded; ". A prompt
+  // key may still reach a conversation started by an earlier release.
+  test.each<[NextLaunchSetting, (c: EditableInput) => void, string]>([
     [
       'claude_config_dir',
       (c) => {
@@ -1196,6 +1272,7 @@ describe('next-launch changes', () => {
         entry(c, 'alpha').claude_config_dir = join(root, 'claude-default')
         entry(c, 'charlie').claude_config_dir = join(root, 'claude-default')
       },
+      NO_INSTANCE,
     ],
     [
       'queued_ack_reaction',
@@ -1203,6 +1280,7 @@ describe('next-launch changes', () => {
         c.queued_ack_reaction = 'tada'
         for (const p of c.personas) p.queued_ack_reaction = DEFAULT_QUEUED_ACK_REACTION
       },
+      NO_INSTANCE,
     ],
     [
       'ack_reaction',
@@ -1210,8 +1288,17 @@ describe('next-launch changes', () => {
         c.ack_reaction = 'eyes'
         for (const p of c.personas) p.ack_reaction = DEFAULT_ACK_REACTION
       },
+      NO_INSTANCE,
     ],
-  ])('a changed default %s that no persona inherits is recorded and says no instance is affected', (setting, mutate) => {
+    [
+      'system_prompt_mode',
+      (c) => {
+        c.system_prompt_mode = 'none'
+        for (const p of c.personas) p.system_prompt_mode = 'append'
+      },
+      'no persona inherits it; any conversation started by an earlier release gets it at its next launch, instance kept',
+    ],
+  ])('a changed default %s that no persona inherits is recorded and says which instances it affects', (setting, mutate, effect) => {
     const plan = buildChangePlan(applied(), valid(edited(mutate)), facts())
     if (!plan.valid) throw new Error('expected a valid plan')
 
@@ -1220,8 +1307,208 @@ describe('next-launch changes', () => {
     expect(plan.nextLaunch).toEqual([])
     expect(render(plan)).toEqual([
       header({ settings: 1 }),
-      `server-wide setting ${setting} changed: once applied, it is recorded; no persona inherits it, so no instance is affected.`,
+      `server-wide setting ${setting} changed: once applied, it is recorded; ${effect}.`,
     ])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// The prompt keys: the earlier-release clause, mode none and real paths
+// ---------------------------------------------------------------------------
+
+describe('the prompt keys append_system_prompt_file and system_prompt_mode', () => {
+  const prompt = (): string => join(root, 'prompt.md')
+  const inheritedLine = (setting: NextLaunchSetting, who: string): string =>
+    `server-wide setting ${setting} changed: inherited by ${who}; ${nextLaunchClause(setting, 'top-level')}.`
+  const everyone = '"alpha" (key=alpha), "bravo" (key=bravo), "charlie" (key=charlie)'
+
+  // Rows: the applied config's edit, the candidate's further edit, the
+  // settings the plan carries and the lines after the header. Only a file
+  // change under a top-level mode that is none before and after leaves the
+  // earlier-release clause out; a persona whose mode is none throughout is not
+  // listed for the file.
+  test.each<[string, (c: EditableInput) => void, (c: EditableInput) => void, () => ServerSettingChange[], () => string[]]>([
+    [
+      'only the file, top-level mode none throughout, alpha keeping append: the omission clause, alpha alone listed',
+      (c) => {
+        c.system_prompt_mode = 'none'
+        entry(c, 'alpha').system_prompt_mode = 'append'
+      },
+      (c) => (c.append_system_prompt_file = prompt()),
+      () => [{ name: 'append_system_prompt_file', inheritedBy: [ref('alpha', 0)], earlierReleaseUnaffected: true }],
+      () => [
+        'server-wide setting append_system_prompt_file changed: inherited by "alpha" (key=alpha); takes effect at ' +
+          "each one's next launch, instance kept (a conversation resumed with fresh_system_prompt false gets it at its next fresh conversation).",
+      ],
+    ],
+    [
+      'only the file, top-level mode none throughout, every mode none: no instance is affected',
+      (c) => (c.system_prompt_mode = 'none'),
+      (c) => (c.append_system_prompt_file = prompt()),
+      () => [{ name: 'append_system_prompt_file', inheritedBy: [], earlierReleaseUnaffected: true }],
+      () => [
+        'server-wide setting append_system_prompt_file changed: once applied, it is recorded; no persona inherits it, so no instance is affected.',
+      ],
+    ],
+    [
+      'only the file, top-level mode append, every persona with its own file: the earlier-release clause is kept',
+      (c) => {
+        for (const p of c.personas) p.append_system_prompt_file = join(root, `${p.name}-prompt.md`)
+      },
+      (c) => (c.append_system_prompt_file = prompt()),
+      () => [{ name: 'append_system_prompt_file', inheritedBy: [] }],
+      () => [
+        `server-wide setting append_system_prompt_file changed: once applied, it is recorded; ${PROMPT_NO_INHERITOR_CLAUSE}.`,
+      ],
+    ],
+    [
+      'the file while the top-level mode changes to none: the clause is kept, every persona listed for both',
+      () => {},
+      (c) => {
+        c.append_system_prompt_file = prompt()
+        c.system_prompt_mode = 'none'
+      },
+      () => [
+        { name: 'append_system_prompt_file', inheritedBy: baseRefs() },
+        { name: 'system_prompt_mode', inheritedBy: baseRefs() },
+      ],
+      () => [inheritedLine('append_system_prompt_file', everyone), inheritedLine('system_prompt_mode', everyone)],
+    ],
+    [
+      'the file while the top-level mode changes from none to append: the clause is kept, every persona listed for both',
+      (c) => (c.system_prompt_mode = 'none'),
+      (c) => {
+        c.append_system_prompt_file = prompt()
+        c.system_prompt_mode = 'append'
+      },
+      () => [
+        { name: 'append_system_prompt_file', inheritedBy: baseRefs() },
+        { name: 'system_prompt_mode', inheritedBy: baseRefs() },
+      ],
+      () => [inheritedLine('append_system_prompt_file', everyone), inheritedLine('system_prompt_mode', everyone)],
+    ],
+  ])('%s', (_label, before, mutate, settings, expected) => {
+    const { plan, lines } = previewBetween(
+      edited(before),
+      edited((c) => {
+        before(c)
+        mutate(c)
+      }),
+    )
+
+    expect(plan.settings).toEqual(settings())
+    expect(plan.configDirsChanged).toBe(false)
+    // Every persona listed is an inheritor only; none has a line of its own.
+    const listed = new Set(plan.settings.flatMap((s) => s.inheritedBy ?? []).map((p) => p.key))
+    expect(plan.nextLaunch.filter((p) => p.own.length === 0).map((p) => p.key)).toEqual([...listed])
+    expect(lines).toEqual([header({ settings: plan.settings.length }), ...expected()])
+  })
+
+  test('a persona whose own file moves to exactly the new default file is marked own, not an inheritor', () => {
+    const own = (c: EditableInput) => (entry(c, 'bravo').append_system_prompt_file = join(root, 'bravo-prompt.md'))
+    const { plan } = previewBetween(
+      edited(own),
+      edited((c) => {
+        c.append_system_prompt_file = prompt()
+        entry(c, 'bravo').append_system_prompt_file = prompt()
+      }),
+    )
+
+    expect(plan.nextLaunch.map((p) => [p.key, p.own, p.inherited])).toEqual([
+      ['alpha', [], ['append_system_prompt_file']],
+      ['bravo', ['append_system_prompt_file'], []],
+      ['charlie', [], ['append_system_prompt_file']],
+    ])
+    expect(plan.settings).toEqual([{ name: 'append_system_prompt_file', inheritedBy: [ref('alpha', 0), ref('charlie', 2)] }])
+  })
+
+  // Rows: the candidate's file change, with bravo's own mode none in both
+  // configurations, and the plan's settings.
+  test.each<[string, (c: EditableInput) => void, () => ServerSettingChange[]]>([
+    ['its own file changes', (c) => (entry(c, 'bravo').append_system_prompt_file = join(root, 'bravo-prompt.md')), () => []],
+    [
+      'the file it inherits changes',
+      (c) => (c.append_system_prompt_file = prompt()),
+      () => [{ name: 'append_system_prompt_file', inheritedBy: [ref('alpha', 0), ref('charlie', 2)] }],
+    ],
+  ])('a persona whose mode stays none is unchanged, with no line, when %s', (_label, mutate, settings) => {
+    const noneMode = (c: EditableInput) => (entry(c, 'bravo').system_prompt_mode = 'none')
+    const { plan, lines } = previewBetween(
+      edited(noneMode),
+      edited((c) => {
+        noneMode(c)
+        mutate(c)
+      }),
+    )
+
+    expect(plan.nextLaunch.map((p) => p.key)).not.toContain('bravo')
+    expect(plan.unchanged.map((p) => p.key)).toContain('bravo')
+    expect(plan.settings).toEqual(settings())
+    expect(lines.filter((l) => l.startsWith('persona "bravo"'))).toEqual([])
+  })
+
+  test('a persona line spanning claude_config_dir, the prompt keys and a reaction: one effect per group in order, the directory warning on its group only', () => {
+    const problem = 'claude_config_dir cannot be resolved to a real path (ENOENT: a symlink on its path points to nothing)'
+    const { plan, lines } = preview(
+      edited((c) => {
+        const b = entry(c, 'bravo')
+        b.ack_reaction = false
+        b.system_prompt_mode = 'none'
+        b.append_system_prompt_file = join(root, 'bravo-prompt.md')
+        b.claude_config_dir = join(root, 'bravo-claude-2')
+      }),
+      facts({ configDirProblem: (p) => (p.key === 'bravo' ? problem : undefined) }),
+    )
+
+    expect(plan.nextLaunch).toEqual([
+      {
+        ...ref('bravo', 1),
+        own: ['claude_config_dir', 'append_system_prompt_file', 'system_prompt_mode', 'ack_reaction'],
+        inherited: [],
+        configDirUnresolvable: problem,
+      },
+    ])
+    expect(lines).toEqual([
+      header({ inPlace: 1 }),
+      `persona "bravo" (key=bravo): claude_config_dir changed: ${nextLaunchClause('claude_config_dir', 'own')}; ` +
+        `but at that launch it cannot come up: ${problem}; ` +
+        `append_system_prompt_file, system_prompt_mode changed: ${nextLaunchClause('system_prompt_mode', 'own')}; ` +
+        `ack_reaction changed: ${nextLaunchClause('ack_reaction', 'own')}.`,
+    ])
+  })
+
+  // Rows: the applied file (bravo's own, or the top-level one) and the
+  // candidate's spelling of it. home is <root>/home.
+  test.each<[string, 'own' | 'top-level', () => string, () => string]>([
+    ['an own file in a ~ form', 'own', () => join(home, 'p.md'), () => '~/p.md'],
+    [
+      'an own file through a symlink',
+      'own',
+      () => join(root, 'p.md'),
+      () => {
+        aliases.set(join(root, 'link-p.md'), join(root, 'p.md'))
+        return join(root, 'link-p.md')
+      },
+    ],
+    ['the top-level file in a ~ form', 'top-level', () => join(home, 'p.md'), () => '~/p.md'],
+    [
+      'the top-level file through a symlink',
+      'top-level',
+      () => join(root, 'p.md'),
+      () => {
+        aliases.set(join(root, 'link-p.md'), join(root, 'p.md'))
+        return join(root, 'link-p.md')
+      },
+    ],
+  ])('%s of the same real path reads no effective change', (_label, where, from, to) => {
+    const set = (path: string) => (c: EditableInput) => {
+      if (where === 'own') entry(c, 'bravo').append_system_prompt_file = path
+      else c.append_system_prompt_file = path
+    }
+    const { plan, lines } = previewBetween(edited(set(from())), edited(set(to())))
+
+    expect(plan).toEqual(planWith({ unchanged: baseRefs(), noEffectiveChange: true }))
+    expect(lines).toEqual([NO_EFFECT_LINE])
   })
 })
 
@@ -1501,8 +1788,9 @@ describe('server-wide settings', () => {
 
   // Rows: every server-wide setting only the running server reads and no persona
   // inherits (all but the CLI's two above, the call timeout, the inheritable
-  // claude_config_dir, queued_ack_reaction, ack_reaction and
-  // stop_hook_bootstrap, pinned with their inheritors, and the switch, with
+  // claude_config_dir, append_system_prompt_file, system_prompt_mode,
+  // queued_ack_reaction, ack_reaction and stop_hook_bootstrap, pinned with
+  // their inheritors, and the switch, with
   // its own line below), and a changed value (made when the test runs: paths
   // are under its root).
   const NEXT_START_ROWS: Array<[string, () => unknown]> = [
@@ -1511,9 +1799,7 @@ describe('server-wide settings', () => {
     ['session_restart_delay', () => 61],
     ['health_check_interval', () => 121],
     ['mcp_config_path', () => join(root, 'other-mcp.json')],
-    ['append_system_prompt_file', () => join(root, 'prompt.md')],
     ['cozempic_prescription', () => 'gentle'],
-    ['system_prompt_mode', () => 'none'],
     ['fresh_system_prompt', () => false], //
     ['message_archive_db', () => join(root, 'archive.db')],
     ['resume_enabled', () => false],
@@ -1525,13 +1811,15 @@ describe('server-wide settings', () => {
     ['reply_chunk_mode', () => 'length'],
   ]
 
-  test('the next-start rows, the CLI\'s two, the call timeout, the four inheritable defaults and the switch are every server-wide setting (a new one needs its wording decided here)', () => {
+  test('the next-start rows, the CLI\'s two, the call timeout, the six inheritable defaults and the switch are every server-wide setting (a new one needs its wording decided here)', () => {
     const covered = [
       ...NEXT_START_ROWS.map(([name]) => name),
       'stop_timeout',
       'exit_timeout',
       CALL_TIMEOUT,
       'claude_config_dir',
+      'append_system_prompt_file',
+      'system_prompt_mode',
       'queued_ack_reaction',
       'ack_reaction',
       'stop_hook_bootstrap',

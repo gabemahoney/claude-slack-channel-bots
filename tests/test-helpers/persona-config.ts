@@ -238,6 +238,10 @@ export function makePersonaConfig(overrides: Partial<PersonaConfig> = {}, baseDi
 /** The Effective values a persona that sets none of `PERSONA_OWN_SETTING_KEYS` inherits from the top-level `settings`. */
 function inheritedOwnSettings(settings: Partial<PersonaConfig>): Pick<Persona, PersonaOwnSettingKey> {
   return {
+    ...(settings.append_system_prompt_file !== undefined
+      ? { append_system_prompt_file: settings.append_system_prompt_file }
+      : {}),
+    system_prompt_mode: settings.system_prompt_mode ?? 'append',
     queued_ack_reaction: settings.queued_ack_reaction ?? DEFAULT_QUEUED_ACK_REACTION,
     ack_reaction: settings.ack_reaction ?? DEFAULT_ACK_REACTION,
   }
@@ -285,6 +289,11 @@ export type PersonaSpec = Partial<Omit<Persona, 'index'>> & { invited?: PersonaI
  *   loader does; absent when neither is set. A spec that sets the key to
  *   `undefined` opts out of inheritance.
  * - `stop_hook_bootstrap`: inherited from the resolved top-level value.
+ * - `append_system_prompt_file` / `system_prompt_mode`: inherited from the
+ *   top-level values (`system_prompt_mode` `append` by default; no
+ *   `append_system_prompt_file` key when the top level sets none); a spec's
+ *   own value replaces them. A spec that sets one to `undefined` still
+ *   inherits it, and it is not own.
  * - `queued_ack_reaction` / `ack_reaction`: inherited from the resolved
  *   top-level values; a spec's own value (an emoji name or `false`) replaces them.
  *   A spec that sets one to `undefined` still inherits it, as the loader
@@ -331,7 +340,11 @@ export function makeMultiPersonaConfig(
       own_settings: ownSettingsOfSpec(spec),
       ...spec,
     }
-    for (const key of PERSONA_OWN_SETTING_KEYS) if (persona[key] === undefined) persona[key] = inherited[key]
+    for (const key of PERSONA_OWN_SETTING_KEYS) {
+      if (persona[key] !== undefined) continue
+      if (inherited[key] === undefined) delete (persona as Partial<Persona>)[key]
+      else Object.assign(persona, { [key]: inherited[key] })
+    }
     if (claudeConfigDir !== undefined) persona.claude_config_dir = claudeConfigDir
     else delete persona.claude_config_dir
     return persona

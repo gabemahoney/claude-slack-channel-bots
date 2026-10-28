@@ -19,10 +19,10 @@ Postinstall creates a skeleton with an empty persona list, `{"personas": []}`. A
 A complete `config.json` in declarative mode (`allow_invited_channels` absent), with three personas:
 
 - `planner` receives every message in its home channel `C0123456789` and in the shared channel `C0555555555`. Its permission prompts and notices go to its home channel. It takes no DMs.
-- `reviewer` receives only its @mentions and `@here` / `@channel` broadcasts in the shared channel. It takes DMs, and its prompts and notices go by DM to its contact `U0123456789`. It has its own Claude config directory, turns [Slack reply reminders](bots.md#slack-reply-reminders) off for itself, marks its queued messages with `eyes` and turns its delivered reaction off.
+- `reviewer` receives only its @mentions and `@here` / `@channel` broadcasts in the shared channel. It takes DMs, and its prompts and notices go by DM to its contact `U0123456789`. It has its own Claude config directory and its own system prompt file, appended in place of the server-wide one, turns [Slack reply reminders](bots.md#slack-reply-reminders) off for itself, marks its queued messages with `eyes` and turns its delivered reaction off.
 - `helpdesk` is DM-only: it is in no channel and is reached only by DM. Its prompts and notices go by DM to its contact `U0987654321`.
 
-`planner` and `helpdesk` inherit the top-level `claude_config_dir`, `queued_ack_reaction` and `ack_reaction`. The server-wide settings select reply splitting and the default queued and delivered reactions, which a persona's own `queued_ack_reaction` or `ack_reaction` replaces for that persona, or turns off with `false`. **Custom emoji must exist in the Slack workspace before configuration**; `spinthinking` is custom. Ensure the names below are available, or choose available names; see [Acknowledgement reactions](server-settings.md#acknowledgement-reactions).
+`planner` and `helpdesk` inherit the top-level `claude_config_dir`, `append_system_prompt_file`, `queued_ack_reaction` and `ack_reaction`. The server-wide settings select reply splitting and the default queued and delivered reactions, which a persona's own `queued_ack_reaction` or `ack_reaction` replaces for that persona, or turns off with `false`. **Custom emoji must exist in the Slack workspace before configuration**; `spinthinking` is custom. Ensure the names below are available, or choose available names; see [Acknowledgement reactions](server-settings.md#acknowledgement-reactions).
 
 ```json
 {
@@ -41,20 +41,18 @@ A complete `config.json` in declarative mode (`allow_invited_channels` absent), 
       "channels": [{ "id": "C0555555555", "delivery": "mentions" }],
       "dm": { "enabled": true, "contact": "U0123456789" },
       "permission_prompts": "dm",
-      "claude_config_dir": "~/.claude-reviewer",
-      "stop_hook_bootstrap": false, "queued_ack_reaction": "eyes", "ack_reaction": false
+      "claude_config_dir": "~/.claude-reviewer", "stop_hook_bootstrap": false, "queued_ack_reaction": "eyes", "ack_reaction": false,
+      "append_system_prompt_file": "~/.config/claude-slack-channel-bots/reviewer-prompt.md", "system_prompt_mode": "append"
     },
     {
       "name": "helpdesk",
       "credentials_file": "~/.config/claude-slack-channel-bots/helpdesk-credentials.json",
       "working_directory": "~/projects/helpdesk",
-      "dm": { "enabled": true, "contact": "U0987654321" },
-      "permission_prompts": "dm"
+      "dm": { "enabled": true, "contact": "U0987654321" }, "permission_prompts": "dm"
     }
   ],
-  "port": 3100,
-  "session_restart_delay": 60,
-  "claude_config_dir": "~/.claude-bots",
+  "port": 3100, "session_restart_delay": 60,
+  "claude_config_dir": "~/.claude-bots", "append_system_prompt_file": "~/.config/claude-slack-channel-bots/system-prompt.md",
   "queued_ack_reaction": "beehive", "ack_reaction": "spinthinking",
   "reply_chunk_limit": 3000, "reply_chunk_mode": "newline"
 }
@@ -76,6 +74,8 @@ Replace the channel IDs, user IDs and paths with your own. Each persona's creden
 | `invited.permission_prompts` | string | no | `"dm"` | Fungible mode only: the persona's **destination**, where its permission prompts and server notices are posted. `"dm"` or a Slack channel ID such as `C0123456789`; the channel needs no listing. Not read in declarative mode. See [Permission prompts in fungible mode](channel-modes.md#permission-prompts-in-fungible-mode). |
 | `claude_config_dir` | path | no | top-level `claude_config_dir` | Claude config directory for this persona. See [Next-launch settings](#next-launch-settings). |
 | `stop_hook_bootstrap` | boolean | no | top-level `stop_hook_bootstrap` | Slack reply reminder switch for this persona. Confirmed changes apply immediately; see [Slack reply reminders](bots.md#slack-reply-reminders). |
+| `append_system_prompt_file` | string | no | top-level `append_system_prompt_file` | This persona's own system prompt file. It replaces the [server-wide file](server-settings.md#server-wide-settings) for this persona only; the two are never combined. `~` is expanded and the path made absolute, as for the top-level setting. See [Next-launch settings](#next-launch-settings). |
+| `system_prompt_mode` | `"append"` or `"none"` | no | top-level `system_prompt_mode` | This persona's own system prompt mode. `"none"` leaves out both its own and the server-wide file for this persona. See the [server-wide setting](server-settings.md#server-wide-settings). |
 | `queued_ack_reaction` | string or `false` | no | top-level `queued_ack_reaction` | This persona's own queued reaction: an emoji name without colons, or `false` to turn it off for this persona only. When unset, the persona uses the server-wide value. See [Acknowledgement reactions](server-settings.md#acknowledgement-reactions). |
 | `ack_reaction` | string or `false` | no | top-level `ack_reaction` | This persona's own delivered reaction: an emoji name without colons, or `false` to turn it off for this persona only. When unset, the persona uses the server-wide value. See [Acknowledgement reactions](server-settings.md#acknowledgement-reactions). |
 
@@ -179,7 +179,7 @@ Choose a destination with [channel delivery](#channel-delivery) in mind. If two 
 
 ### Next-launch settings
 
-`claude_config_dir`, `queued_ack_reaction` and `ack_reaction` can be set on a persona or at the top level. A persona's own value (for a reaction, `false` included) wins; the top-level value is the default for every persona without one. A confirmed `claude_config_dir` change takes effect at the persona's next launch, as below; a confirmed reaction change at its next launch or the next server start, whichever comes first, with the instance kept (see [When next-launch and server-wide changes take effect](reload.md#when-next-launch-and-server-wide-changes-take-effect)).
+`claude_config_dir`, `append_system_prompt_file`, `system_prompt_mode`, `queued_ack_reaction` and `ack_reaction` can be set on a persona or at the top level. A persona's own value (for a reaction, `false` included) wins; the top-level value is the default for every persona without one. A confirmed `claude_config_dir` change takes effect at the persona's next launch, as below; a confirmed `append_system_prompt_file` or `system_prompt_mode` change, own or inherited, at its next launch with the instance kept, though some conversations get it later (see [Reading the preview](reload.md#reading-the-preview)); a confirmed reaction change at its next launch or the next server start, whichever comes first, with the instance kept (see [When next-launch and server-wide changes take effect](reload.md#when-next-launch-and-server-wide-changes-take-effect)).
 
 **`claude_config_dir`** is the Claude config directory the persona's instance launches with (`CLAUDE_CONFIG_DIR`), so each persona can authenticate as a different Claude account. Populate each directory before the persona first launches:
 

@@ -229,7 +229,8 @@
  * another persona.
  *
  * A persona with only next-launch changes (`claude_config_dir`,
- * `queued_ack_reaction`, `ack_reaction`, own or inherited) gets no operation:
+ * `append_system_prompt_file`, `system_prompt_mode`, `queued_ack_reaction`,
+ * `ack_reaction`, own or inherited) gets no operation:
  * step 1's swap of the applied set is what its next launch reads (the spawn
  * environment and `config_dir` label, the label check before a resume, AD
  * pre-trust, the legacy-hook cleanup record and hook install, the transcript

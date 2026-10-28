@@ -1761,10 +1761,19 @@ describe('loadPersonaConfig', () => {
   const bothModesEntry = (overrides: Record<string, unknown> = {}) =>
     modeEntry({ [INVITED]: { permission_prompts: CHANNEL }, ...overrides })
 
+  /** The persona prompt keys, in check order. */
+  const PROMPT_KEYS = ['append_system_prompt_file', 'system_prompt_mode'] as const satisfies readonly (keyof PersonaInput)[]
   /** The persona reaction keys, in check order. */
   const REACTION_KEYS = ['queued_ack_reaction', 'ack_reaction'] as const satisfies readonly (keyof PersonaInput)[]
-  /** A rejected persona reaction carrying the leak sentinel, so `loadError`'s `assertNoLeak` proves it is never echoed. */
-  const BAD_REACTION = [LEAK_SENTINEL]
+  /** The persona keys `own_settings` records, in check order: the prompt keys, then the reaction keys. */
+  const OWN_SETTING_KEYS = [...PROMPT_KEYS, ...REACTION_KEYS] as const
+  /**
+   * A value every key of `OWN_SETTING_KEYS` rejects, carrying the leak
+   * sentinel, so `loadError`'s `assertNoLeak` proves it is never echoed.
+   */
+  const BAD_OWN_SETTING = [LEAK_SENTINEL]
+  /** An absolute, normalised top-level `append_system_prompt_file`, so the fixtures can use it as written. */
+  const TOP_PROMPT_FILE = '/nonexistent/prompts/top.md'
 
   describe('the channel-mode switch allow_invited_channels', () => {
     test.each([
@@ -1886,16 +1895,26 @@ describe('loadPersonaConfig', () => {
   })
 
   describe('fungible parity: the real loader against makeMultiPersonaConfig', () => {
-    test('makeFungiblePersona entries under the switch load to the sections, destinations, reactions and own_settings makeMultiPersonaConfig builds from the same values', () => {
-      // Own reactions (a name or Off) and inherited ones, under a set top-level queued_ack_reaction.
+    test.each<{ label: string; top: Pick<PersonaConfigInput, 'queued_ack_reaction' | 'append_system_prompt_file'> }>([
+      { label: 'a top-level queued_ack_reaction and append_system_prompt_file', top: { queued_ack_reaction: 'hourglass', append_system_prompt_file: TOP_PROMPT_FILE } },
+      { label: 'no top-level reaction or prompt key', top: {} },
+    ])('under $label, makeFungiblePersona entries under the switch load to the sections, destinations, reactions, prompt keys and own_settings makeMultiPersonaConfig builds from the same values', ({ top }) => {
+      // Own reactions (a name or Off) and prompt keys (delta's equal to the top-level ones), and inherited ones.
       const specs = [
         { name: 'alpha' },
-        { name: 'bravo', invited: { permission_prompts: OTHER_CHANNEL }, queued_ack_reaction: false as const },
-        { name: 'charlie', invited: { permission_prompts: DM_DESTINATION }, dm: DM_ON, ack_reaction: 'bee' },
-        { name: 'delta', invited: {}, dm: DM_ON, queued_ack_reaction: 'tada', ack_reaction: false as const },
+        { name: 'bravo', invited: { permission_prompts: OTHER_CHANNEL }, queued_ack_reaction: false as const, append_system_prompt_file: '/own/bravo.md' },
+        { name: 'charlie', invited: { permission_prompts: DM_DESTINATION }, dm: DM_ON, ack_reaction: 'bee', system_prompt_mode: 'none' },
+        {
+          name: 'delta',
+          invited: {},
+          dm: DM_ON,
+          queued_ack_reaction: 'tada',
+          ack_reaction: false as const,
+          append_system_prompt_file: TOP_PROMPT_FILE,
+          system_prompt_mode: 'append',
+        },
         { name: 'echo', invited: undefined, dm: DM_ON },
       ]
-      const top = { queued_ack_reaction: 'hourglass' }
       const loaded = load({ ...underSwitch(true, ...specs.map((spec) => makeFungiblePersona(spec, dir))), ...top }).personas
       // makeFungiblePersona's default invited, made explicit for the resolved builder.
       const defaultInvited = makeFungiblePersona({}, dir).invited
@@ -1904,24 +1923,22 @@ describe('loadPersonaConfig', () => {
         dir,
         { allow_invited_channels: true, ...top },
       ).personas
-      const resolvedForm = ({
-        fungible_destination,
-        sections,
-        channels,
-        permission_prompts,
-        queued_ack_reaction,
-        ack_reaction,
-        own_settings,
-      }: (typeof loaded)[number]) => ({
-        fungible_destination,
-        sections,
-        channels,
-        permission_prompts,
-        queued_ack_reaction,
-        ack_reaction,
-        own_settings,
-      })
+      const RESOLVED_FORM_KEYS = [
+        'fungible_destination',
+        'sections',
+        'channels',
+        'permission_prompts',
+        ...OWN_SETTING_KEYS,
+        'own_settings',
+      ] as const satisfies readonly (keyof (typeof loaded)[number])[]
+      // Only the keys a persona holds, so a key absent from one side is not matched by undefined on the other.
+      const resolvedForm = (persona: (typeof loaded)[number]) =>
+        Object.fromEntries(RESOLVED_FORM_KEYS.filter((key) => key in persona).map((key) => [key, persona[key]]))
       expect(loaded.map(resolvedForm)).toStrictEqual(built.map(resolvedForm))
+      expect(loaded.map((p) => p.append_system_prompt_file)).toEqual(
+        ['alpha', 'bravo', 'charlie', 'delta', 'echo'].map((name) =>
+          name === 'bravo' ? '/own/bravo.md' : name === 'delta' ? TOP_PROMPT_FILE : top.append_system_prompt_file),
+      )
       expect(loaded.map((p) => p.fungible_destination)).toEqual([
         defaultInvited?.permission_prompts,
         OTHER_CHANNEL,
@@ -2140,12 +2157,12 @@ describe('loadPersonaConfig', () => {
         reported: [`${MODE_REF}: ${INVITED_PROMPTS} `],
         absent: ['channels'],
       },
-      // The reaction keys sit in step 2 after stop_hook_bootstrap and before dm
-      // (both-mode orders are in the persona reaction keys group).
-      ...REACTION_KEYS.flatMap((key) => [
+      // The prompt and reaction keys sit in step 2 after stop_hook_bootstrap and
+      // before dm (both-mode orders are in the persona own-setting keys group).
+      ...OWN_SETTING_KEYS.flatMap((key) => [
         {
           label: `a non-object invited (1) before a bad ${key} (2)`,
-          overrides: { [INVITED]: PLACEHOLDER, [key]: BAD_REACTION },
+          overrides: { [INVITED]: PLACEHOLDER, [key]: BAD_OWN_SETTING },
           reported: [`${MODE_REF}: ${INVITED} `],
           absent: [`: ${key} `],
         },
@@ -2156,7 +2173,7 @@ describe('loadPersonaConfig', () => {
           ['the destination rule (3) of the default "dm" destination', { [INVITED]: undefined }, INVITED],
         ] as const).map(([what, overrides, later]) => ({
           label: `a bad ${key} (2) before ${what}`,
-          overrides: { ...overrides, [key]: BAD_REACTION },
+          overrides: { ...overrides, [key]: BAD_OWN_SETTING },
           reported: [`${MODE_REF}: ${key} `],
           absent: [later],
         })),
@@ -2310,10 +2327,12 @@ describe('loadPersonaConfig', () => {
     })
   })
 
-  // A persona entry's own queued_ack_reaction / ack_reaction: an emoji name or
-  // false (Off); absent, it inherits the top-level value. The top-level keys
-  // keep their own rule and message.
-  describe('persona reaction keys queued_ack_reaction and ack_reaction', () => {
+  // A persona entry's own append_system_prompt_file (any string, resolved as
+  // the top-level key is) and system_prompt_mode (a top-level allowed value),
+  // and its own queued_ack_reaction / ack_reaction (an emoji name or false,
+  // Off); absent, each inherits the top-level value. The top-level keys keep
+  // their own rules and messages.
+  describe('persona own-setting keys: the prompt keys and the reaction keys', () => {
     /** A persona entry valid in `mode`, named `MODE_NAME` unless `overrides` names it. */
     const entryIn = (mode: ChannelMode, overrides: Record<string, unknown> = {}) =>
       modeEntry(overrides, mode === 'fungible' ? makeFungiblePersona : makePersona)
@@ -2322,8 +2341,19 @@ describe('loadPersonaConfig', () => {
     const inBothModes = <T extends object>(rows: readonly T[]) => CHANNEL_MODES.flatMap((mode) => rows.map((row) => ({ mode, ...row })))
     const errorIn = (message: string) =>
       `loadPersonaConfig: invalid persona config in "${join(dir, 'config.json')}": Persona config validation error: ${message}`
-    const DEFAULTS = { queued_ack_reaction: DEFAULT_QUEUED_ACK_REACTION, ack_reaction: DEFAULT_ACK_REACTION }
-    const TOP = { queued_ack_reaction: 'hourglass', ack_reaction: 'eyes' }
+    /** What `fieldOf` gives for a key the persona does not hold (not one present as undefined). */
+    const ABSENT = Symbol('absent')
+    const fieldOf = (persona: object, key: string) => (key in persona ? (persona as Record<string, unknown>)[key] : ABSENT)
+    const DEFAULTS = { system_prompt_mode: 'append', queued_ack_reaction: DEFAULT_QUEUED_ACK_REACTION, ack_reaction: DEFAULT_ACK_REACTION }
+    const TOP: { append_system_prompt_file?: string; system_prompt_mode?: string; queued_ack_reaction?: string; ack_reaction?: string } = {
+      append_system_prompt_file: TOP_PROMPT_FILE,
+      system_prompt_mode: 'none',
+      queued_ack_reaction: 'hourglass',
+      ack_reaction: 'eyes',
+    }
+    /** `own_settings` with exactly `keys` own. */
+    const ownOnly = (...keys: (typeof OWN_SETTING_KEYS)[number][]) =>
+      Object.fromEntries(OWN_SETTING_KEYS.map((key) => [key, keys.includes(key)])) as Record<(typeof OWN_SETTING_KEYS)[number], boolean>
     const otherThan = (key: (typeof REACTION_KEYS)[number]) => REACTION_KEYS.find((k) => k !== key)!
 
     test.each(inBothModes([
@@ -2339,19 +2369,79 @@ describe('loadPersonaConfig', () => {
         const other = otherThan(key)
         expect(persona[key]).toBe(value ?? DEFAULTS[key])
         expect(persona[other]).toBe(DEFAULTS[other])
-        expect(persona.own_settings).toMatchObject({ [key]: value !== undefined, [other]: false })
+        expect(persona.own_settings).toStrictEqual(value === undefined ? ownOnly() : ownOnly(key))
+      },
+    )
+
+    /** Each prompt key's Effective value when neither the persona nor the top level sets it. */
+    const PROMPT_DEFAULTS = { append_system_prompt_file: ABSENT, system_prompt_mode: DEFAULTS.system_prompt_mode }
+    const otherPromptKey = (key: (typeof PROMPT_KEYS)[number]) => PROMPT_KEYS.find((k) => k !== key)!
+
+    test.each(inBothModes([
+      ...([
+        ['an absolute path', '/own/p.md'],
+        ['a ~ path', '~/own/p.md'],
+        ['a relative path', 'own/p.md'],
+        ['a path with a .. segment', '/x/../own/p.md'],
+        ['an empty string', ''],
+      ] as const).map(([label, value]) => ({ key: PROMPT_KEYS[0], label, value })),
+      ...(['append', 'none'] as const).map((value) => ({ key: PROMPT_KEYS[1], label: value, value })),
+    ]))(
+      '$mode mode: $key as $label loads, resolved as the same top-level value; own, the other prompt key inherited', ({ mode, key, value }) => {
+        const [persona] = load(inMode(mode, entryIn(mode, { [key]: value }))).personas
+        const topLevel = load({ ...inMode(mode, entryIn(mode)), [key]: value })
+        expect(persona[key]).toBe(topLevel[key] as string)
+        expect(topLevel.personas[0][key]).toBe(topLevel[key] as string)
+        expect(fieldOf(persona, otherPromptKey(key))).toBe(PROMPT_DEFAULTS[otherPromptKey(key)])
+        expect(persona.own_settings).toStrictEqual(ownOnly(key))
       },
     )
 
     // A later persona with a quoted name, so the index and the rendering are pinned.
     const REJECTED_NAME = 'Say "hi" Bot'
+
+    /** A top-level value of each prompt key the top-level rule rejects. */
+    const TOP_LEVEL_REJECTED = { append_system_prompt_file: 42, system_prompt_mode: PLACEHOLDER }
+    /** The top-level rule text for `key`, as a top-level rejection in `mode` reports it. */
+    const topLevelRule = (mode: ChannelMode, key: (typeof PROMPT_KEYS)[number]) => {
+      const message = loadError({ ...inMode(mode, entryIn(mode)), [key]: TOP_LEVEL_REJECTED[key] })
+      expect(message.startsWith(errorIn(''))).toBe(true)
+      return message.slice(errorIn('').length)
+    }
+
+    test.each(inBothModes([
+      ...([
+        ['null', null],
+        ['a number', 1],
+        ['true', true],
+        ['false', false],
+        ['an array holding the leak sentinel', BAD_OWN_SETTING],
+        ['an object holding the leak sentinel', { value: LEAK_SENTINEL }],
+      ] as const).map(([label, value]) => ({ key: PROMPT_KEYS[0], label, value })),
+      ...([
+        ['an unknown word', 'replace'],
+        ['the leak sentinel as a word', LEAK_SENTINEL],
+        ['an empty string', ''],
+        ['a different case', 'APPEND'],
+        ['null', null],
+        ['a number', 1],
+        ['an array holding the leak sentinel', BAD_OWN_SETTING],
+        ['an object holding the leak sentinel', { value: LEAK_SENTINEL }],
+      ] as const).map(([label, value]) => ({ key: PROMPT_KEYS[1], label, value })),
+    ]))(
+      '$mode mode: $key as $label is rejected with the top-level rule text, naming the persona and never the value', ({ mode, key, value }) => {
+        const input = inMode(mode, entryIn(mode, { name: 'first_bot' }), entryIn(mode, { name: REJECTED_NAME, [key]: value }))
+        expect(loadError(input)).toBe(errorIn(`personas[1] ${renderPersonaRef(REJECTED_NAME)}: ${topLevelRule(mode, key)}`))
+      },
+    )
+
     test.each(inBothModes(REACTION_KEYS.flatMap((key) => ([
       ['true', true],
       ['null', null],
       ['an empty string', ''],
       ['a whitespace-only string', '   '],
       ['a number', 1],
-      ['an array holding the leak sentinel', BAD_REACTION],
+      ['an array holding the leak sentinel', BAD_OWN_SETTING],
       ['an object holding the leak sentinel', { value: LEAK_SENTINEL }],
     ] as const).map(([label, value]) => ({ key, label, value })))))(
       '$mode mode: $key as $label is rejected with the full message, naming the persona and never the value', ({ mode, key, value }) => {
@@ -2362,9 +2452,10 @@ describe('loadPersonaConfig', () => {
       },
     )
 
-    // Step 2 runs stop_hook_bootstrap, queued_ack_reaction, ack_reaction, then
-    // the section in force; stage 1 comes before all of them. Fungible-only
-    // orders are in the fungible check order table.
+    // Step 2 runs stop_hook_bootstrap, append_system_prompt_file,
+    // system_prompt_mode, queued_ack_reaction, ack_reaction, then the section
+    // in force; stage 1 comes before all of them. Fungible-only orders are in
+    // the fungible check order table.
     const expectReported = (mode: ChannelMode, overrides: Record<string, unknown>, reported: string, absent: string) => {
       const message = loadError(inMode(mode, entryIn(mode, overrides)))
       expect(message).toContain(`${MODE_REF}: ${reported} `)
@@ -2373,17 +2464,23 @@ describe('loadPersonaConfig', () => {
     }
 
     test.each(inBothModes([
-      ...REACTION_KEYS.flatMap((key) => [
+      ...OWN_SETTING_KEYS.flatMap((key) => [
         { label: `a non-boolean stop_hook_bootstrap before a bad ${key}`, overrides: { stop_hook_bootstrap: PLACEHOLDER }, reported: 'stop_hook_bootstrap', key },
         { label: `an unknown entry key (stage 1) before a bad ${key}`, overrides: { nickname: 'ops' }, reported: 'unknown field(s) in the persona entry:', key },
         { label: `a non-object dm (stage 1) before a bad ${key}`, overrides: { dm: PLACEHOLDER }, reported: 'dm', key },
       ]),
-      { label: 'a bad queued_ack_reaction before a bad ack_reaction', overrides: { queued_ack_reaction: BAD_REACTION }, reported: 'queued_ack_reaction', key: 'ack_reaction' as const },
+      // Every earlier own-setting key against every later one.
+      ...OWN_SETTING_KEYS.flatMap((earlier, i) => OWN_SETTING_KEYS.slice(i + 1).map((key) => ({
+        label: `a bad ${earlier} before a bad ${key}`,
+        overrides: { [earlier]: BAD_OWN_SETTING },
+        reported: earlier,
+        key,
+      }))),
     ]))('$mode mode, check order: $label', ({ mode, overrides, reported, key }) => {
-      expectReported(mode, { ...overrides, [key]: BAD_REACTION }, reported, `: ${key} `)
+      expectReported(mode, { ...overrides, [key]: BAD_OWN_SETTING }, reported, `: ${key} `)
     })
 
-    test.each(REACTION_KEYS.flatMap((key) => ([
+    test.each(OWN_SETTING_KEYS.flatMap((key) => ([
       ['a non-array channels (stage 1)', { channels: PLACEHOLDER }, 'channels', `: ${key} `],
       ['a malformed channel ID', { channels: [{ id: 'D0TEST001', delivery: 'all' }] }, key, 'channels[0].id'],
       ['an unsupported delivery', { channels: [{ id: CHANNEL, delivery: PLACEHOLDER }] }, key, 'channels[0].delivery'],
@@ -2393,30 +2490,45 @@ describe('loadPersonaConfig', () => {
       ['the cross-setting rule (no channels, DMs off)', { channels: [], dm: { enabled: false } }, key, DM_ENABLED],
     ] as const).map(([what, overrides, reported, absent]) => ({ key, what, overrides, reported, absent }))))(
       'declarative mode, check order: $what and a bad $key report $reported', ({ key, overrides, reported, absent }) => {
-        expectReported('declarative', { ...overrides, [key]: BAD_REACTION }, reported, absent)
+        expectReported('declarative', { ...overrides, [key]: BAD_OWN_SETTING }, reported, absent)
       },
     )
 
     test.each(inBothModes([
-      { label: 'top level absent', top: {} },
+      { label: 'top level absent', top: {} as typeof TOP },
       { label: 'top level set', top: TOP },
     ]))('$mode mode, $label: each persona resolves its own values and own_settings independently', ({ mode, top }) => {
+      const { system_prompt_mode: promptMode, queued_ack_reaction: queued, ack_reaction: ack } = { ...DEFAULTS, ...top }
+      const promptFile = top.append_system_prompt_file ?? ABSENT
       const config = load({
         ...inMode(
           mode,
-          entryIn(mode, { name: 'alpha', queued_ack_reaction: false }),
-          entryIn(mode, { name: 'bravo', ack_reaction: 'bee' }),
+          entryIn(mode, { name: 'alpha', queued_ack_reaction: false, system_prompt_mode: 'none' }),
+          entryIn(mode, { name: 'bravo', ack_reaction: 'bee', append_system_prompt_file: '~/own/bravo.md' }),
           entryIn(mode, { name: 'charlie' }),
-          entryIn(mode, { name: 'delta', queued_ack_reaction: 'tada', ack_reaction: false }),
+          // Own prompt values equal to the top-level ones, when it sets them, are still own.
+          entryIn(mode, {
+            name: 'delta',
+            queued_ack_reaction: 'tada',
+            ack_reaction: false,
+            append_system_prompt_file: TOP_PROMPT_FILE,
+            system_prompt_mode: promptMode,
+          }),
         ),
         ...top,
       })
-      const { queued_ack_reaction: queued, ack_reaction: ack } = { ...DEFAULTS, ...top }
-      expect(config.personas.map((p) => [p.name, p.queued_ack_reaction, p.ack_reaction, p.own_settings.queued_ack_reaction, p.own_settings.ack_reaction])).toEqual([
-        ['alpha', false, ack, true, false],
-        ['bravo', queued, 'bee', false, true],
-        ['charlie', queued, ack, false, false],
-        ['delta', 'tada', false, true, true],
+      expect(config.personas.map((p) => [
+        p.name,
+        fieldOf(p, 'append_system_prompt_file'),
+        p.system_prompt_mode,
+        p.queued_ack_reaction,
+        p.ack_reaction,
+        p.own_settings,
+      ])).toStrictEqual([
+        ['alpha', promptFile, 'none', false, ack, ownOnly('system_prompt_mode', 'queued_ack_reaction')],
+        ['bravo', join(home, 'own', 'bravo.md'), promptMode, queued, 'bee', ownOnly('append_system_prompt_file', 'ack_reaction')],
+        ['charlie', promptFile, promptMode, queued, ack, ownOnly()],
+        ['delta', TOP_PROMPT_FILE, promptMode, 'tada', false, ownOnly(...OWN_SETTING_KEYS)],
       ])
       // The top-level values are not a persona's own, and replySettingsOf reports no reaction.
       expect(config).toMatchObject({ queued_ack_reaction: queued, ack_reaction: ack })
@@ -2424,20 +2536,30 @@ describe('loadPersonaConfig', () => {
     })
 
     test.each(inBothModes([
-      { label: 'top level absent', top: {} },
+      { label: 'top level absent', top: {} as typeof TOP },
       { label: 'top level set', top: TOP },
-    ]))('$mode mode, $label, no persona reaction keys: loads to makePersonaConfig, inheriting with own_settings all false', ({ mode, top }) => {
+    ]))('$mode mode, $label, no persona own-setting keys: loads to makePersonaConfig, inheriting with own_settings all false', ({ mode, top }) => {
       const overrides = { ...top, allow_invited_channels: switchFor(mode) }
       const config = load(makePersonaConfigInput(overrides, dir))
-      expect(config).toEqual(makePersonaConfig({ ...overrides, mcp_config_path: join(home, '.claude', 'slack-mcp.json') }, dir))
-      expect(config.personas[0]).toMatchObject({ ...DEFAULTS, ...top, own_settings: { queued_ack_reaction: false, ack_reaction: false } })
+      const fixture = makePersonaConfig({ ...overrides, mcp_config_path: join(home, '.claude', 'slack-mcp.json') }, dir)
+      expect(config).toEqual(fixture)
+      expect(config.personas[0]).toMatchObject({ ...DEFAULTS, ...top, own_settings: ownOnly() })
+      // toEqual takes a key present as undefined for a missing one.
+      for (const persona of [config.personas[0], fixture.personas[0]]) {
+        expect(fieldOf(persona, 'append_system_prompt_file')).toBe(top.append_system_prompt_file ?? ABSENT)
+      }
     })
 
-    test.each([...CHANNEL_MODES])('%s mode: parsePersonaConfigBytes, record mode and not, accepts and rejects a persona reaction as the config path does', (mode) => {
+    test.each(inBothModes(OWN_SETTING_KEYS.map((key) => ({ key }))))('$mode mode: parsePersonaConfigBytes, record mode and not, accepts the persona own-setting keys and rejects a bad $key as the config path does', ({ mode, key }) => {
       const parse = (input: unknown, record: boolean) =>
         parsePersonaConfigBytes(Buffer.from(JSON.stringify(input)), join(dir, 'config.json'), dir, { home, record })
-      const good = inMode(mode, entryIn(mode, { queued_ack_reaction: false, ack_reaction: 'eyes' }))
-      const bad = inMode(mode, entryIn(mode, { ack_reaction: BAD_REACTION }))
+      const good = inMode(mode, entryIn(mode, {
+        append_system_prompt_file: '~/own.md',
+        system_prompt_mode: 'none',
+        queued_ack_reaction: false,
+        ack_reaction: 'eyes',
+      }))
+      const bad = inMode(mode, entryIn(mode, { [key]: BAD_OWN_SETTING }))
       const expected = { config: load(good), message: loadError(bad) }
       for (const record of [true, false]) {
         expect(parse(good, record)).toEqual(expected.config)

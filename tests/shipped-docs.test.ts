@@ -427,6 +427,7 @@ import {
   NEXT_LAUNCH_SETTINGS,
   NO_EFFECTIVE_CHANGE,
   PENDING_PREVIEW_TITLE,
+  PROMPT_NO_INHERITOR_CLAUSE,
   RECORDED_SECTION_KEYS,
   recordedLine,
   renderPreviewLines,
@@ -781,6 +782,38 @@ function reactionKeysTiming(timing: string): RegExp {
   return new RegExp(`${queued} (?:and|or) ${delivered}[^.;]*?${escapeRegExp(timing)}`, 'i')
 }
 
+/** The prompt keys: the next-launch settings whose change, own or inherited, takes effect at the next launch only. */
+const PROMPT_SETTINGS = ['append_system_prompt_file', 'system_prompt_mode'] as const satisfies readonly NextLaunchSetting[]
+
+/** The next-launch settings the pages' timing scans read, in `NEXT_LAUNCH_SETTINGS` order: the prompt keys, then the reaction keys. */
+const TIMED_SETTINGS = [...PROMPT_SETTINGS, ...REACTION_SETTINGS] as const
+
+/**
+ * The prompt keys' timing as the pages word it, from their own-line clause
+ * (`nextLaunchClause`): "next launch". Throws when the keys' clauses differ,
+ * the clause has another shape, or its timing names a server start, so a
+ * reworded clause fails the rows that read it.
+ */
+function promptTiming(): string {
+  const [clause, ...others] = PROMPT_SETTINGS.map((setting) => nextLaunchClause(setting, 'own'))
+  if (others.some((other) => other !== clause)) throw new Error(`the prompt keys' own clauses differ: ${[clause, ...others].join(' | ')}`)
+  const timing = /^takes effect at its (.+?), instance kept\b/.exec(clause)?.[1]
+  if (timing === undefined || /server start/.test(timing)) {
+    throw new Error(`nextLaunchClause renders no next-launch-only timing for the prompt keys: ${clause}`)
+  }
+  return timing
+}
+
+/**
+ * Both prompt keys named (`… and …` or `… or …`), then `promptTiming`, in one
+ * sentence (no `.` or `;` between), not followed by the reaction keys' "or
+ * the next server start".
+ */
+function promptKeysTiming(): RegExp {
+  const [file, mode] = PROMPT_SETTINGS.map((setting) => escapeRegExp(code(setting)))
+  return new RegExp(`${file} (?:and|or) ${mode}[^.;]*?\\b${escapeRegExp(promptTiming())}\\b(?! or the next server start)`, 'i')
+}
+
 /**
  * The reference's key tables: each heading with the keys its table must list,
  * one code span per row in the first column, built from the loader's exported
@@ -862,9 +895,11 @@ describe('README.md', () => {
     const naming = (...settings: readonly string[]) => (row: Row) =>
       settings.every((s) => codeSpans(row.change).includes(s))
 
-    /** each next-launch setting keeps the instance: `claude_config_dir` only until its next launch, which starts fresh; the reaction keys throughout. */
+    /** each next-launch setting keeps the instance: `claude_config_dir` only until its next launch, which starts fresh; the prompt and reaction keys throughout. */
     const NEXT_LAUNCH_SESSION: Record<NextLaunchSetting, string> = {
       claude_config_dir: 'Kept until the next launch',
+      append_system_prompt_file: 'Kept',
+      system_prompt_mode: 'Kept',
       queued_ack_reaction: 'Kept',
       ack_reaction: 'Kept',
     }
@@ -1017,6 +1052,48 @@ describe('README.md', () => {
       expect(reactionTimingProblems(rows)).toEqual([])
     })
 
+    /**
+     * The prompt keys' timing in `all`: their one row's Once confirmed cell
+     * names the next launch and no server start; the server-wide
+     * (server-start) row names neither key in its Change cell, its Once
+     * confirmed cell has a sentence naming both keys that says they act
+     * through each inheriting persona, and each sentence there naming one
+     * says so, with no server start.
+     */
+    function promptTimingProblems(all: readonly Row[]): string[] {
+      const prompt = all.filter(naming(...PROMPT_SETTINGS))
+      const serverWide = all.find(SERVER_WIDE_ROW.find)
+      const namesPromptKey = (setting: string) => (sentence: string) => codeSpans(sentence).includes(setting)
+      const throughInheritors = (sentence: string) => /\bthrough each inheriting persona\b/.test(sentence)
+      return [
+        ...(prompt.length !== 1
+          ? [`${prompt.length} rows name ${PROMPT_SETTINGS.join(' and ')}, expected 1`]
+          : [
+              ...(new RegExp(`\\b${escapeRegExp(promptTiming())}\\b`).test(prompt[0].confirmed) ? [] : [`the prompt row names no ${promptTiming()}`]),
+              ...(/\bserver start\b/.test(prompt[0].confirmed) ? ['the prompt row names a server start'] : []),
+            ]),
+        ...(serverWide === undefined
+          ? ['no server-wide row']
+          : [
+              ...PROMPT_SETTINGS.flatMap((s) => [
+                ...(codeSpans(serverWide.change).includes(s) ? [`the server-wide row's Change cell names \`${s}\``] : []),
+                ...(sentencesOf(serverWide.confirmed)
+                  .filter(namesPromptKey(s))
+                  .some((sentence) => !throughInheritors(sentence) || /\bserver start\b/.test(sentence))
+                  ? [`the server-wide row gives \`${s}\` a timing other than through each inheriting persona`]
+                  : []),
+              ]),
+              ...(sentencesOf(serverWide.confirmed).some((sentence) => PROMPT_SETTINGS.every((s) => namesPromptKey(s)(sentence)) && throughInheritors(sentence))
+                ? []
+                : ['the server-wide row has no Once confirmed sentence giving both prompt keys through each inheriting persona']),
+            ]),
+      ]
+    }
+
+    test(`the ${PROMPT_SETTINGS.join(' and ')} row takes effect at the next launch only, and the server-wide row gives neither key a server start`, () => {
+      expect(promptTimingProblems(rows)).toEqual([])
+    })
+
     /** The recorded row's problems in `all`: its Once confirmed cell names no `reload-noop`. */
     function recordedNoopProblems(all: readonly Row[]): string[] {
       const row = all.find(RECORDED_ROW.find)
@@ -1088,10 +1165,11 @@ describe('README.md', () => {
         expect(recordedNoopProblems(rowsOf(edited))).toEqual([`Once confirmed names no \`${RELOAD_NOOP}\``])
       })
 
-      /** The reaction keys' expected rows (one table row serves both). */
+      /** The prompt and reaction keys' expected rows (one table row serves each pair). */
       const REACTION_ROWS = EXPECTED.nextLaunch.filter((e) => (REACTION_SETTINGS as readonly string[]).includes(e.label))
+      const PROMPT_ROWS = EXPECTED.nextLaunch.filter((e) => (PROMPT_SETTINGS as readonly string[]).includes(e.label))
 
-      test.each(REACTION_ROWS.flatMap((expected) => [
+      test.each([...PROMPT_ROWS, ...REACTION_ROWS].flatMap((expected) => [
         ...EDITS,
         [`with its Live session "${NEXT_LAUNCH_SESSION.claude_config_dir}"`, (line: string) => line.replace(/\| Kept \|$/, `| ${NEXT_LAUNCH_SESSION.claude_config_dir} |`)] as const,
       ].map(([how, edit]) => [expected.label, how, expected, edit] as const)))(
@@ -1118,6 +1196,39 @@ describe('README.md', () => {
         const edited = withRowEdited(reloadDoc, expected, edit)
         expect(edited).not.toBe(reloadDoc)
         expect(reactionTimingProblems(rowsOf(edited))).toEqual([...problems])
+      })
+
+      const [promptFile, promptMode] = PROMPT_SETTINGS
+      test.each([
+        ['the prompt row with its next launch dropped', PROMPT_ROWS[0], (line: string) => line.replaceAll('next launch', 'next start'), ['the prompt row names no next launch']],
+        ['the prompt row given the next server start too', PROMPT_ROWS[0], (line: string) => line.replace('next launch', 'next launch or the next server start'), ['the prompt row names a server start']],
+        [`the server-wide row naming \`${promptFile}\` in its Change cell`, SERVER_WIDE_ROW, (line: string) => line.replace(/^\| ([^|]*?) \|/, `| $1, or \`${promptFile}\` |`), [`the server-wide row's Change cell names \`${promptFile}\``]],
+        [
+          'the server-wide row giving both prompt keys the next server start in its Once confirmed cell',
+          SERVER_WIDE_ROW,
+          (line: string) => line.replace(/^(\|[^|]+\| )/, `$1\`${promptFile}\` and \`${promptMode}\` take effect at the next server start. `),
+          [`the server-wide row gives \`${promptFile}\` a timing other than through each inheriting persona`, `the server-wide row gives \`${promptMode}\` a timing other than through each inheriting persona`],
+        ],
+        [
+          'the server-wide row with the prompt keys no longer acting through each inheriting persona',
+          SERVER_WIDE_ROW,
+          (line: string) => line.replace('act through each inheriting persona instead', 'wait for the next server start too'),
+          [
+            `the server-wide row gives \`${promptFile}\` a timing other than through each inheriting persona`,
+            `the server-wide row gives \`${promptMode}\` a timing other than through each inheriting persona`,
+            'the server-wide row has no Once confirmed sentence giving both prompt keys through each inheriting persona',
+          ],
+        ],
+        [
+          'the server-wide row with its through-each-inheriting-persona sentence removed',
+          SERVER_WIDE_ROW,
+          (line: string) => line.replace(/ [^.|]*\bthrough each inheriting persona\b[^.|]*\./, ''),
+          ['the server-wide row has no Once confirmed sentence giving both prompt keys through each inheriting persona'],
+        ],
+      ] as const)('%s fails the prompt-timing case', (_how, expected, edit, problems) => {
+        const edited = withRowEdited(reloadDoc, expected, edit)
+        expect(edited).not.toBe(reloadDoc)
+        expect(promptTimingProblems(rowsOf(edited))).toEqual([...problems])
       })
     })
   })
@@ -1172,8 +1283,7 @@ describe('README.md', () => {
        * the config and any load error are leak-checked; a load error is
        * rethrown with its message.
        */
-      function loadExample(heading: string = EXAMPLE_HEADING): Example {
-        const text = completeExample(configuration, heading)
+      function loadExample(heading: string = EXAMPLE_HEADING, text: string = completeExample(configuration, heading)): Example {
         assertNoLeak(text, 'example')
         let raw: Example['raw']
         try {
@@ -1207,13 +1317,26 @@ describe('README.md', () => {
         expect(config.personas.map((p) => p.name)).toEqual(raw.personas.map((p) => p.name as string))
       })
 
-      test.each(EXAMPLE_HEADINGS)('every path in the example under "%s" resolves under the injected temp home or the temp config dir', (heading) => {
-        const { config } = loadExample(heading)
-        const paths = [
-          ...config.personas.flatMap((p) => [p.credentials_file, p.working_directory, p.claude_config_dir]),
+      /** Each resolved path of `config` (every persona's, its Effective prompt file included, and the server's) outside the temp dir. */
+      const pathsOutside = (config: PersonaConfig): string[] =>
+        [
+          ...config.personas.flatMap((p) => [p.credentials_file, p.working_directory, p.claude_config_dir, p.append_system_prompt_file]),
           ...SERVER_PATH_SETTINGS.map((setting) => config[setting]),
-        ].filter((path): path is string => path !== undefined)
-        expect(paths.filter((path) => !path.startsWith(`${dir}/`))).toEqual([])
+        ].filter((path): path is string => path !== undefined && !path.startsWith(`${dir}/`))
+
+      test.each(EXAMPLE_HEADINGS)('every path in the example under "%s" resolves under the injected temp home or the temp config dir', (heading) => {
+        expect(pathsOutside(loadExample(heading).config)).toEqual([])
+      })
+
+      test.each([
+        ['an absolute path outside the temp dir', '/var/tmp/reviewer-prompt.md', '/var/tmp/reviewer-prompt.md'],
+        ['a relative path, resolved against the working directory', 'reviewer-prompt.md', resolve('reviewer-prompt.md')],
+      ])("self-check: the declarative example with a persona's own append_system_prompt_file set to %s fails the path case", (_how, own, resolved) => {
+        const raw = JSON.parse(completeExample(configuration)) as { personas: Record<string, unknown>[] }
+        const owners = raw.personas.filter((p) => typeof p.append_system_prompt_file === 'string')
+        expect(owners).toHaveLength(1)
+        owners[0].append_system_prompt_file = own
+        expect(pathsOutside(loadExample(EXAMPLE_HEADING, JSON.stringify(raw)).config)).toEqual([resolved])
       })
 
       /**
@@ -7794,6 +7917,57 @@ const REACTION_TIMING_ROWS: readonly DocRow[] = [
 ]
 
 /**
+ * The prompt keys' timing, in the user docs and the debugging skill: a
+ * confirmed change, own or inherited, takes effect at the persona's next
+ * launch, instance kept (`promptTiming`), and the preview lines that say so
+ * are `nextLaunchClause`'s, the no-inheritor line `PROMPT_NO_INHERITOR_CLAUSE`.
+ * Rows of `README_DEO_ROWS`, so each item is self-checked there.
+ */
+const PROMPT_TIMING_ROWS: readonly DocRow[] = [
+  ["Reading the preview: a persona's own prompt-key line, as nextLaunchClause renders it, for each prompt key and both", readmeSection('## Reading the preview'), [
+    () => `\`${PROMPT_SETTINGS[0]} changed: ${nextLaunchClause(PROMPT_SETTINGS[0], 'own')}\``,
+    `\`${PROMPT_SETTINGS[1]} changed: …\``,
+    `\`${PROMPT_SETTINGS.join(', ')} changed: …\``,
+  ]],
+  ["Reading the preview: a top-level prompt-key change's inherited line names both keys and ends with nextLaunchClause's top-level clause; with no inheritor, PROMPT_NO_INHERITOR_CLAUSE", tableRowOf('## Reading the preview', `${code('server-wide setting … inherited by …')} |`), [
+    ...PROMPT_SETTINGS.map(code),
+    () => code(`${nextLaunchClause(PROMPT_SETTINGS[0], 'top-level')}.`),
+    () => code(PROMPT_NO_INHERITOR_CLAUSE),
+  ]],
+  ['What a confirmation applies: the Inherited defaults bullet gives the top-level prompt keys their next-launch timing', unitOf(USER_DOCS_NAME, '## What a confirmation applies', '- **Inherited defaults.**'), [
+    () => promptKeysTiming(),
+  ]],
+  ['When next-launch and server-wide changes take effect: the prompt keys take effect at the next launch, which a plain stop and start is not', unitOf(USER_DOCS_NAME, '## When next-launch and server-wide changes take effect', "A persona's next launch happens"), [
+    () => promptKeysTiming(),
+    ci('so a plain `stop` and `start` does not apply them'),
+  ]],
+  ['Next-launch settings: the prompt keys are next-launch settings, own or inherited, taking effect at the next launch', readmeSection('### Next-launch settings'), [
+    () => promptKeysTiming(),
+    ci('own or inherited'),
+  ]],
+  ["Server-wide settings: the opening paragraph's exceptions give the top-level prompt keys each inheriting persona's next launch", unitOf(USER_DOCS_NAME, '## Server-wide settings', 'These top-level fields apply to the whole server.'), [
+    () => promptKeysTiming(),
+  ]],
+  ["debugging skill, Pending changes: the own and top-level prompt-key lines, the omission form and the no-inheritor line, as their builders render them, and the prompt-key effect between the claude_config_dir and reaction effects", sectionOf(REFERENCE_NAME, '### Pending changes'), [
+    () => code(`…: ${PROMPT_SETTINGS[0]} changed: ${nextLaunchClause(PROMPT_SETTINGS[0], 'own')}.`),
+    code(`${PROMPT_SETTINGS.join(', ')} changed: …`),
+    () => `inherited by "<name>" (key=<key>), …; ${nextLaunchClause(PROMPT_SETTINGS[0], 'top-level')}.\``,
+    () => code(`${nextLaunchClause(PROMPT_SETTINGS[0], 'top-level', true)}.`),
+    () => `recorded; ${PROMPT_NO_INHERITOR_CLAUSE}.\``,
+    ci('first, then the prompt-key effect, then the reaction effect'),
+  ]],
+  ['debugging skill, Next-launch and server-wide settings: the prompt-key row takes effect at the next launch, carried out sooner by a relaunch', tableRowOf('### Next-launch and server-wide settings', `${code(`${PROMPT_SETTINGS[0]} changed`)} `), [
+    code(`${PROMPT_SETTINGS[1]} changed`),
+    () => code(`takes effect at its ${promptTiming()}`),
+    () => ci(`It reaches each persona at its ${promptTiming()}`),
+    ci('Relaunch the bots'),
+  ]],
+  ["debugging skill, Next-launch and server-wide settings: a prompt-key change needs the relaunch a plain stop and start is not", unitOf(USER_DOCS_NAME, '### Next-launch and server-wide settings', 'Wait for `reload-applied`'), [
+    ci(`${code(PROMPT_SETTINGS[0])} or ${code(PROMPT_SETTINGS[1])} needs that relaunch`),
+  ]],
+]
+
+/**
  * The README rows of the contract that cases do not read
  * (`DocRow`, read by `docRowProblems`; each item self-checked by
  * `withItemCut`): one row per element, its passage the narrowest section,
@@ -8127,6 +8301,7 @@ const README_DEO_ROWS: readonly DocRow[] = [
   ]],
   ...R55_DOWNGRADE_ROWS,
   ...REACTION_TIMING_ROWS,
+  ...PROMPT_TIMING_ROWS,
 ]
 
 /** The setup wizard's step on how a change takes effect, found by its title, whatever its number. */
@@ -8248,7 +8423,24 @@ const WIZARD_REACTION_TIMING_ROW: DocRow = [
   [() => ci(reactionTiming())],
 ]
 
-/** The pages that state the reaction keys' timing, each read by the server-start-only scan. */
+/**
+ * The setup wizard's step on how a change takes effect: a confirmed prompt-key
+ * change reaches each persona it affects at its next launch, and a relaunch
+ * carries it out sooner.
+ */
+const WIZARD_PROMPT_TIMING_ROW: DocRow = [
+  `${WIZARD_FILE}: a confirmed prompt-key change reaches each persona it affects at its next launch, carried out sooner by clean_restart`,
+  unitOf(WIZARD_FILE, WIZARD_TAKES_EFFECT_HEADING, 'A change to most other server-wide settings'),
+  [() => promptKeysTiming(), ci('To carry it out sooner'), 'claude-slack-channel-bots clean_restart'],
+]
+
+/** The setup wizard's timing rows, each read against the wizard and self-checked. */
+const WIZARD_TIMING_ROWS: readonly DocRow[] = [WIZARD_REACTION_TIMING_ROW, WIZARD_PROMPT_TIMING_ROW]
+
+/** The setup wizard's system prompt step, found by its title, whatever its number. */
+const WIZARD_SYSTEM_PROMPT_HEADING = /^### Step \d+ — System prompt for the personas$/
+
+/** The pages that state the prompt and reaction keys' timing, each read by the server-start-only scan. */
 const REACTION_TIMING_PAGES = [RELOAD_DOC, SERVER_SETTINGS_DOC, CONFIGURATION_DOC, TROUBLESHOOTING_DOC, DEBUG_SKILL_FILE, WIZARD_FILE] as const
 type ReactionTimingPage = (typeof REACTION_TIMING_PAGES)[number]
 
@@ -8272,10 +8464,10 @@ function boldEntry(text: string, title: string, file: string): string {
 }
 
 /**
- * Each page's passages about the reaction keys alone, where no sentence may
- * give a server start as its only timing: server-settings' `### Acknowledgement
- * reactions`, the troubleshooting entry, the debugging skill's symptom and the
- * wizard's server-wide step.
+ * Each page's passages about the reaction keys or the prompt keys alone, where
+ * no sentence may give a server start as its only timing: server-settings'
+ * `### Acknowledgement reactions`, the troubleshooting entry, the debugging
+ * skill's symptom, the wizard's server-wide step and its system prompt step.
  */
 const REACTION_PASSAGES: Record<ReactionTimingPage, readonly ((text: string) => string)[]> = {
   [RELOAD_DOC]: [],
@@ -8283,7 +8475,10 @@ const REACTION_PASSAGES: Record<ReactionTimingPage, readonly ((text: string) => 
   [CONFIGURATION_DOC]: [],
   [TROUBLESHOOTING_DOC]: [(text) => boldEntry(text, TROUBLESHOOTING_REACTION_ENTRY, TROUBLESHOOTING_DOC)],
   [DEBUG_SKILL_FILE]: [(text) => requiredSection(text, '### Symptom: Acknowledgement reaction missing or stuck', DEBUG_SKILL_FILE)],
-  [WIZARD_FILE]: [(text) => requiredSection(text, WIZARD_SERVER_WIDE_HEADING, WIZARD_FILE)],
+  [WIZARD_FILE]: [
+    (text) => requiredSection(text, WIZARD_SERVER_WIDE_HEADING, WIZARD_FILE),
+    (text) => requiredSection(text, WIZARD_SYSTEM_PROMPT_HEADING, WIZARD_FILE),
+  ],
 }
 
 /** A sentence break: after `.`, `!` or `?` and a space ("e.g." and "i.e." excepted). */
@@ -8338,19 +8533,26 @@ const SERVER_START_TIMING: readonly RegExp[] = [
 /** `sentence` gives a server start as its timing and no next launch. */
 const serverStartOnly = (sentence: string): boolean => SERVER_START_TIMING.some((timing) => timing.test(sentence)) && !/\bnext launch\b/i.test(sentence)
 
+/** Each group of `TIMED_SETTINGS` and the phrase that names the whole group. */
+const TIMED_GROUPS: readonly [settings: readonly NextLaunchSetting[], phrase: RegExp][] = [
+  [PROMPT_SETTINGS, /\bprompt (?:keys|settings)\b/i],
+  [REACTION_SETTINGS, /\breaction (?:keys|settings)\b/i],
+]
+
 /**
- * The sentences of `page` (its text `text`) that give the reaction keys a
- * server start as their only timing, each flattened, once: anywhere, one that
- * names `queued_ack_reaction` or `ack_reaction` and is server-start-only, or
- * one saying "every server-wide setting but …" that names neither both keys
- * nor "the reaction keys"; in the page's reaction passages, any
- * server-start-only sentence. Pure.
+ * The sentences of `page` (its text `text`) that give the prompt or reaction
+ * keys a server start as their only timing, each flattened, once: anywhere,
+ * one that names a key of `TIMED_SETTINGS` and is server-start-only, or one
+ * saying "every server-wide setting but …" that leaves a group out (names
+ * neither both its keys nor the group, "the prompt keys" or "the reaction
+ * keys"); in the page's passages about those keys, any server-start-only
+ * sentence. Pure.
  */
 function serverStartOnlyClaims(page: ReactionTimingPage, text: string): string[] {
-  const namesKey = (sentence: string) => REACTION_SETTINGS.some((setting) => codeSpans(sentence).includes(setting))
-  const namesKeys = (sentence: string) => REACTION_SETTINGS.every((setting) => codeSpans(sentence).includes(setting)) || /\breaction (?:keys|settings)\b/i.test(sentence)
+  const namesKey = (sentence: string) => TIMED_SETTINGS.some((setting) => codeSpans(sentence).includes(setting))
+  const namesGroups = (sentence: string) => TIMED_GROUPS.every(([settings, phrase]) => settings.every((setting) => codeSpans(sentence).includes(setting)) || phrase.test(sentence))
   const anywhere = sentencesOf(text).filter((sentence) =>
-    (namesKey(sentence) && serverStartOnly(sentence)) || (/\bevery server-wide setting but\b/i.test(sentence) && !namesKeys(sentence)))
+    (namesKey(sentence) && serverStartOnly(sentence)) || (/\bevery server-wide setting but\b/i.test(sentence) && !namesGroups(sentence)))
   const inPassages = REACTION_PASSAGES[page].flatMap((passage) => sentencesOf(passage(text))).filter(serverStartOnly)
   return [...new Set([...anywhere, ...inPassages])]
 }
@@ -8373,40 +8575,43 @@ const PREVIEW_TABLES: readonly [file: string, table: (doc: string) => { rows: st
 ]
 
 /**
- * The reaction keys named, outside a sentence opening "Never", in the preview
- * table's row of the line that takes effect at the next server start after
- * the apply (`SERVER_START_PREVIEW_LINE`), or a problem unless exactly one
- * row quotes that line. Pure.
+ * The prompt and reaction keys (`TIMED_SETTINGS`) named, outside a sentence
+ * opening "Never", in the preview table's row of the line that takes effect
+ * at the next server start after the apply (`SERVER_START_PREVIEW_LINE`), or
+ * a problem unless exactly one row quotes that line. Pure.
  */
 function serverStartPreviewRowProblems(table: (doc: string) => { rows: string[][] }, doc: string): string[] {
   const rows = table(doc).rows.filter(([line]) => SERVER_START_PREVIEW_LINE.test(line))
   if (rows.length !== 1) return [`${rows.length} preview rows quote the next-server-start line, expected 1`]
   const outsideNever = rows[0].flatMap(sentencesOf).filter((sentence) => !/^Never\b/.test(sentence))
-  return REACTION_SETTINGS.filter((setting) => outsideNever.some((sentence) => codeSpans(sentence).includes(setting))).map((setting) => `the next-server-start row names \`${setting}\` outside "Never"`)
+  return TIMED_SETTINGS.filter((setting) => outsideNever.some((sentence) => codeSpans(sentence).includes(setting))).map((setting) => `the next-server-start row names \`${setting}\` outside "Never"`)
 }
 
-describe('the reaction keys take effect at the next launch or the next server start, whichever comes first', () => {
-  const previewRowNamed = REACTION_SETTINGS.map((setting) => `the next-server-start row names \`${setting}\` outside "Never"`)
+describe('the prompt keys take effect at the next launch, the reaction keys at the next launch or the next server start, whichever comes first', () => {
+  const previewRowNamed = (settings: readonly string[]) => settings.map((setting) => `the next-server-start row names \`${setting}\` outside "Never"`)
   const isPreviewRow = (line: string) => line.startsWith('| ') && SERVER_START_PREVIEW_LINE.test(line)
 
-  test.each(PREVIEW_TABLES)('%s: the preview row of the next-server-start line names the reaction keys only under "Never"', (file, table) => {
+  test.each(PREVIEW_TABLES)('%s: the preview row of the next-server-start line names the prompt and reaction keys only under "Never"', (file, table) => {
     expect(serverStartPreviewRowProblems(table, operatorText(file))).toEqual([])
   })
 
-  test.each(PREVIEW_TABLES)(`self-check: %s with the reaction keys put back in that row's examples fails the case`, (file, table) => {
-    const edited = withLineEdited(operatorText(file), isPreviewRow, (line) => line.replace(/ \|$/, ` Also ${REACTION_SETTINGS.map(code).join(' or ')}. |`))
-    expect(serverStartPreviewRowProblems(table, edited)).toEqual(previewRowNamed)
-  })
+  test.each(PREVIEW_TABLES.flatMap(([file, table]) => [PROMPT_SETTINGS, REACTION_SETTINGS].map((settings) => [file, settings.join(' and '), table, settings] as const)))(
+    `self-check: %s with %s put back in that row's examples fails the case`,
+    (file, _names, table, settings) => {
+      const edited = withLineEdited(operatorText(file), isPreviewRow, (line) => line.replace(/ \|$/, ` Also ${settings.map(code).join(' or ')}. |`))
+      expect(serverStartPreviewRowProblems(table, edited)).toEqual(previewRowNamed(settings))
+    },
+  )
 
   test(`self-check: ${DEBUG_SKILL_FILE} with that row's "Never" sentence reworded fails the case`, () => {
     const table = PREVIEW_TABLES.find(([file]) => file === DEBUG_SKILL_FILE)![1]
     const doc = operatorText(DEBUG_SKILL_FILE)
-    const edited = withLineEdited(doc, (line) => isPreviewRow(line) && line.includes(`Never ${code(REACTION_SETTINGS[0])}`), (line) => line.replace('Never ', 'Like '))
+    const edited = withLineEdited(doc, (line) => isPreviewRow(line) && line.includes(`Never ${code(TIMED_SETTINGS[0])}`), (line) => line.replace('Never ', 'Like '))
     expect(edited).not.toBe(doc)
-    expect(serverStartPreviewRowProblems(table, edited)).toEqual(previewRowNamed)
+    expect(serverStartPreviewRowProblems(table, edited)).toEqual(previewRowNamed(TIMED_SETTINGS))
   })
 
-  test.each([...REACTION_TIMING_PAGES])('%s gives the reaction keys no server start as their only timing', (page) => {
+  test.each([...REACTION_TIMING_PAGES])('%s gives the prompt and reaction keys no server start as their only timing', (page) => {
     expect(serverStartOnlyClaims(page, operatorText(page))).toEqual([])
   })
 
@@ -8418,6 +8623,13 @@ describe('the reaction keys take effect at the next launch or the next server st
     [DEBUG_SKILL_FILE, 'Like every server-wide setting but the switch `allow_invited_channels`, which applies at once, it takes effect at the next server start.', '### Symptom: Permission relay not working'],
     [SERVER_SETTINGS_DOC, '`ack_reaction` takes effect at the next server start.', '## Server-wide settings'],
     [DEBUG_SKILL_FILE, 'Its refusal reads `the file is not readable. To fix: move it` and `ack_reaction` takes effect at the next server start.', '### Symptom: Permission relay not working'],
+    [SERVER_SETTINGS_DOC, '`system_prompt_mode` takes effect at the next server start.', '## Server-wide settings'],
+    [CONFIGURATION_DOC, 'A confirmed `append_system_prompt_file` change takes effect only at the next server start.', '### Next-launch settings'],
+    [RELOAD_DOC, 'A changed top-level `append_system_prompt_file` or `system_prompt_mode` requires a server restart.', '## When next-launch and server-wide changes take effect'],
+    [DEBUG_SKILL_FILE, 'Like every server-wide setting but the switch, `stop_hook_bootstrap` and the reaction keys, it takes effect at the next server start.', '### Symptom: Permission relay not working'],
+    [DEBUG_SKILL_FILE, 'Like every server-wide setting but the switch, `stop_hook_bootstrap` and the prompt keys, it takes effect at the next server start.', '### Symptom: Permission relay not working'],
+    [WIZARD_FILE, 'Both settings apply at the next server start.', WIZARD_SYSTEM_PROMPT_HEADING],
+    [WIZARD_FILE, '`append_system_prompt_file` and `system_prompt_mode` apply at the next server start.', WIZARD_TAKES_EFFECT_HEADING],
   ] as const)('self-check: %s with "%s" put in its own section fails the scan on that sentence', (page, sentence, after) => {
     const text = operatorText(page)
     const before = serverStartOnlyClaims(page, text)
@@ -8429,7 +8641,8 @@ describe('the reaction keys take effect at the next launch or the next server st
     [SERVER_SETTINGS_DOC, 'A changed `port` takes effect only at the next server start.', '## Server-wide settings'],
     [SERVER_SETTINGS_DOC, '`CSCB_AD_VERBOSE` requires a server start after you change it.', '## Environment Variables'],
     [TROUBLESHOOTING_DOC, 'Check that the confirmed `port` took effect at server start.', '**A fix to config.json is ignored after a failed first start**'],
-    [DEBUG_SKILL_FILE, 'Like every server-wide setting but the switch, `stop_hook_bootstrap` and the reaction keys, it takes effect at the next server start.', '### Symptom: Permission relay not working'],
+    [DEBUG_SKILL_FILE, 'Like every server-wide setting but the switch, `stop_hook_bootstrap`, the prompt keys and the reaction keys, it takes effect at the next server start.', '### Symptom: Permission relay not working'],
+    [SERVER_SETTINGS_DOC, 'A changed `fresh_system_prompt` takes effect at the next server start.', '## Server-wide settings'],
   ] as const)('self-check: %s with the true sentence "%s" put in a section of another setting passes the scan', (page, sentence, after) => {
     const text = operatorText(page)
     expect(serverStartOnlyClaims(page, withSentenceAfter(text, after, sentence))).toEqual(serverStartOnlyClaims(page, text))
@@ -8448,19 +8661,25 @@ describe('the reaction keys take effect at the next launch or the next server st
     expect(sentencesOf('Run this:\n```\nfirst. Second\n```\n\nIt reads `a. b` and `c`. Next one.')).toEqual(['Run this:', 'It reads `a. b` and `c`.', 'Next one.'])
   })
 
-  describe(`the reaction timing in ${WIZARD_FILE}`, () => {
+  describe(`the prompt and reaction timing in ${WIZARD_FILE}`, () => {
     const wizard = () => operatorText(WIZARD_FILE)
-    const [element, passage, required] = WIZARD_REACTION_TIMING_ROW
 
-    test(element, () => {
+    test.each(WIZARD_TIMING_ROWS)('%s', (_element, passage, required) => {
       expect(docRowProblems(passage, required, wizard())).toEqual([])
     })
 
-    test('self-check: the timing cut from the step is reported by the row', () => {
+    test.each(WIZARD_TIMING_ROWS)('self-check: %s: each item cut from the step is reported by the row', (_element, passage, required) => {
       for (const item of required.map(resolveItem)) {
         const edited = withItemCut(wizard(), passage, item)
         expect(docRowProblems(passage, required, edited)).toContain(`lacks ${String(item)}`)
       }
+    })
+
+    test('self-check: the prompt keys given the reaction keys\' "or the next server start" in that step fail the prompt row', () => {
+      const [, passage, required] = WIZARD_PROMPT_TIMING_ROW
+      const edited = wizard().replace("at that persona's next launch, its instance kept", "at that persona's next launch or the next server start, its instance kept")
+      expect(edited).not.toBe(wizard())
+      expect(docRowProblems(passage, required, edited)).toEqual([`lacks ${String(promptKeysTiming())}`])
     })
   })
 })
@@ -9005,10 +9224,11 @@ const QUEUED_DOC_ROWS: readonly (readonly [file: string, heading: HeadingMatch |
     /Slack message[^.]*reconnect/i, /(?:`0`|zero)[^.]*(?:no reconnect|disabl\w*[^.]*reconnect)/i,
     /messages[^.]*wait[^.]*(?:reconnect|restart)/i,
   ], 'A Slack message triggers reconnect. At `0` no reconnect is made. Messages wait until reconnection or restart.'],
-  [SERVER_SETTINGS_DOC, '## Server-wide settings', 'tag instructions always survive prompt mode and one shared file supplies obedience instructions', [
+  [SERVER_SETTINGS_DOC, '## Server-wide settings', "tag instructions always survive prompt mode and the server-wide file supplies obedience instructions to each persona without its own", [
     /tag description[^.]*always/i, /`system_prompt_mode`/, /`none`/,
-    /(?:one|same|single|shared) file[^.]*every persona/i, /(?:whom|whose)[^.]*(?:obey|follow)/i,
-  ], 'The tag description is always carried, with `system_prompt_mode` `none` included. One file serves every persona and defines whom to obey.'],
+    /file[^.]*every persona without its own/i, /persona's own `append_system_prompt_file` replaces it for that persona/i,
+    /(?:whom|whose)[^.]*(?:obey|follow)/i,
+  ], "The tag description is always carried, with `system_prompt_mode` `none` included. The file serves every persona without its own and defines whom to obey. A persona's own `append_system_prompt_file` replaces it for that persona."],
   [SERVER_SETTINGS_DOC, '## Server-wide settings', 'acknowledgement waits for the whole transcript receipt and an early reply suppresses it', [
     /`ack_reaction`[^\n]*transcript[^\n]*whole message/i, /reply before delivery[^.]*suppress/i,
   ], '| `ack_reaction` | Its transcript confirms the whole message first; a reply before delivery suppresses the later reaction. |'],

@@ -234,6 +234,8 @@ export const PERSONA_ENTRY_KEYS: readonly (keyof PersonaInput)[] = [
   'invited',
   'claude_config_dir',
   'stop_hook_bootstrap',
+  'append_system_prompt_file',
+  'system_prompt_mode',
   'queued_ack_reaction',
   'ack_reaction',
 ]
@@ -241,14 +243,23 @@ export const PERSONA_ENTRY_KEYS: readonly (keyof PersonaInput)[] = [
 /**
  * The persona-entry keys that fall back to a top-level default and whose
  * origin the resolved `Persona` records in `own_settings`: own when the
- * persona's entry sets the key, else inherited. In check order.
+ * persona's entry sets the key (whatever the value, one equal to the
+ * top-level value included), else inherited. In check order.
  * `claude_config_dir` and `stop_hook_bootstrap` also inherit a top-level
  * value but are not recorded here.
  */
-export const PERSONA_OWN_SETTING_KEYS = ['queued_ack_reaction', 'ack_reaction'] as const
+export const PERSONA_OWN_SETTING_KEYS = [
+  'append_system_prompt_file',
+  'system_prompt_mode',
+  'queued_ack_reaction',
+  'ack_reaction',
+] as const
 
 /** A persona-entry key whose own-or-inherited origin `Persona.own_settings` records. */
 export type PersonaOwnSettingKey = (typeof PERSONA_OWN_SETTING_KEYS)[number]
+
+/** The persona-entry acknowledgement reaction keys. */
+type PersonaReactionKey = Extract<PersonaOwnSettingKey, 'queued_ack_reaction' | 'ack_reaction'>
 
 /** Keys allowed in a persona's `dm` object. */
 export const PERSONA_DM_KEYS: readonly (keyof PersonaDmInput)[] = ['enabled', 'contact']
@@ -519,6 +530,14 @@ export interface PersonaInput {
   /** Per-persona reply reminder flag (legacy setting name). Defaults to the top-level value. */
   stop_hook_bootstrap?: boolean
   /**
+   * The persona's own Operator Prompt File, replacing the server-wide one for
+   * this persona. Any string; `~` is expanded and the path made absolute as
+   * for the top-level key. Defaults to the top-level value.
+   */
+  append_system_prompt_file?: string
+  /** The persona's own system prompt mode, `append` or `none`. Defaults to the top-level value. */
+  system_prompt_mode?: string
+  /**
    * The persona's own emoji for durably queued Slack messages; `false` turns
    * the reaction off for this persona. Defaults to the top-level value.
    */
@@ -603,6 +622,13 @@ export interface Persona {
   claude_config_dir?: string
   /** Effective reply reminder flag: the per-persona value, else the top-level value. */
   stop_hook_bootstrap: boolean
+  /**
+   * Effective Operator Prompt File: the per-persona value, else the top-level
+   * value, else absent. Absolute.
+   */
+  append_system_prompt_file?: string
+  /** Effective system prompt mode: the per-persona value, else the top-level value. */
+  system_prompt_mode: string
   /** Effective queued reaction: the per-persona value (an emoji name or Off), else the top-level value. */
   queued_ack_reaction: PersonaReaction
   /** Effective delivered reaction: the per-persona value (an emoji name or Off), else the top-level value. */
@@ -1105,7 +1131,7 @@ function validateServerPollAndCron(config: ServerSettings, style: RuleStyle): vo
  * @param home  Home directory for `~`; the OS home, read only when needed, if omitted.
  */
 function resolveServerPaths(settings: ServerSettings, home?: string): Pick<ServerSettings, ServerPathSetting> {
-  const expand = (path: string): string => resolve(expandTildeWith(path, home))
+  const expand = (path: string): string => resolveServerPath(path, home)
   const expandUnlessBlank = (path: string): string => (path.trim() === '' ? path : expand(path))
   const resolved = {
     mcp_config_path: expand(settings.mcp_config_path),
@@ -1125,6 +1151,15 @@ function resolveServerPaths(settings: ServerSettings, home?: string): Pick<Serve
         : settings.cron_log_path,
   } satisfies Record<ServerPathSetting, unknown>
   return resolved
+}
+
+/**
+ * The top-level path resolution: `~` expanded under `home`, then made
+ * absolute with `path.resolve`. The one resolution for the top-level paths
+ * and a persona's own `append_system_prompt_file`; they must not diverge.
+ */
+function resolveServerPath(path: string, home?: string): string {
+  return resolve(expandTildeWith(path, home))
 }
 
 /**
@@ -1206,6 +1241,11 @@ const UNCHECKED_TOP_LEVEL_PATH_KEYS = [
   'claude_config_dir',
 ] as const
 
+/** The rule text for a path key, top-level or a persona's own, set to a non-string. */
+function mustBeStringWhenSet(key: string): string {
+  return `${key} must be a string when set.`
+}
+
 /** The resolved persona configuration without its personas. */
 type PersonaServerSettings = Omit<PersonaConfig, 'personas'>
 
@@ -1228,7 +1268,7 @@ function resolvePersonaServerSettings(
   for (const key of UNCHECKED_TOP_LEVEL_PATH_KEYS) {
     const value = parsed[key]
     if (value !== undefined && typeof value !== 'string') {
-      throw ruleError(PERSONA_RULE_STYLE, `${key} must be a string when set.`)
+      throw ruleError(PERSONA_RULE_STYLE, mustBeStringWhenSet(key))
     }
   }
   const input = parsed as Partial<PersonaConfigInput>
@@ -1276,6 +1316,9 @@ function validatePersonaServerSettings(settings: PersonaServerSettings): void {
 interface InheritedPersonaSettings {
   claude_config_dir?: string
   stop_hook_bootstrap: boolean
+  /** Already resolved to absolute. */
+  append_system_prompt_file?: string
+  system_prompt_mode: string
   queued_ack_reaction: string
   ack_reaction: string
 }
@@ -1386,7 +1429,7 @@ function parseChannels(channels: Record<string, unknown>[], style: RuleStyle): C
 }
 
 /** A persona's own reaction: absent, a non-empty string, or `false` (Off). */
-function checkPersonaReaction(value: unknown, key: PersonaOwnSettingKey, style: RuleStyle): void {
+function checkPersonaReaction(value: unknown, key: PersonaReactionKey, style: RuleStyle): void {
   if (value === undefined || value === false || isNonEmptyString(value)) return
   throw ruleError(style, `${key} must be a non-empty string or false when set.`)
 }
@@ -1509,6 +1552,7 @@ type ResolvedSection = Pick<Persona, 'channels' | 'permission_prompts' | 'fungib
  *   2. types and formats, in this order: `name` (required, a non-empty
  *      string), `credentials_file`,
  *      `working_directory`, `claude_config_dir`, `stop_hook_bootstrap`,
+ *      `append_system_prompt_file`, `system_prompt_mode`,
  *      `queued_ack_reaction`, `ack_reaction`,
  *      `channels` (in array order: `id`, `delivery`, duplicate ID), `dm.enabled`,
  *      `dm.contact`, `permission_prompts` (required);
@@ -1523,6 +1567,7 @@ type ResolvedSection = Pick<Persona, 'channels' | 'permission_prompts' | 'fungib
  *   1. shape and unknown keys: persona entry, `dm` and `invited` (stage 1);
  *   2. types and formats, in this order: `name`, `credentials_file`,
  *      `working_directory`, `claude_config_dir`, `stop_hook_bootstrap`,
+ *      `append_system_prompt_file`, `system_prompt_mode`,
  *      `queued_ack_reaction`, `ack_reaction`,
  *      `dm.enabled`, `dm.contact`, `invited.permission_prompts`;
  *   3. the fungible destination rule (see `checkFungibleDestination`).
@@ -1562,6 +1607,16 @@ function parsePersonaEntry(
       : inherited.claude_config_dir
   const ownStopHook = raw['stop_hook_bootstrap']
   if (ownStopHook !== undefined) checkBoolean(ownStopHook, 'stop_hook_bootstrap', style)
+  const ownPromptFile = raw['append_system_prompt_file']
+  if (ownPromptFile !== undefined && typeof ownPromptFile !== 'string') {
+    throw ruleError(style, mustBeStringWhenSet('append_system_prompt_file'))
+  }
+  const append_system_prompt_file =
+    ownPromptFile !== undefined ? resolveServerPath(ownPromptFile, home) : inherited.append_system_prompt_file
+  const ownPromptMode = raw['system_prompt_mode']
+  if (ownPromptMode !== undefined) {
+    checkAllowedValue(ownPromptMode, 'system_prompt_mode', ALLOWED_SYSTEM_PROMPT_MODES, style)
+  }
   const ownQueuedAck = raw['queued_ack_reaction']
   checkPersonaReaction(ownQueuedAck, 'queued_ack_reaction', style)
   const ownAck = raw['ack_reaction']
@@ -1599,6 +1654,8 @@ function parsePersonaEntry(
     },
     ...(claude_config_dir !== undefined ? { claude_config_dir } : {}),
     stop_hook_bootstrap: (ownStopHook as boolean | undefined) ?? inherited.stop_hook_bootstrap,
+    ...(append_system_prompt_file !== undefined ? { append_system_prompt_file } : {}),
+    system_prompt_mode: (ownPromptMode as string | undefined) ?? inherited.system_prompt_mode,
     queued_ack_reaction: (ownQueuedAck as PersonaReaction | undefined) ?? inherited.queued_ack_reaction,
     ack_reaction: (ownAck as PersonaReaction | undefined) ?? inherited.ack_reaction,
     own_settings: ownSettingsOf(raw),
@@ -1884,8 +1941,9 @@ export interface ResolvePersonaConfigOptions {
  *   6. each persona entry in array order, by the rules of the channel mode
  *      this configuration's own switch picks (see `parsePersonaEntry`;
  * to), inheriting the resolved top-level
- *      `claude_config_dir`, `stop_hook_bootstrap`, `queued_ack_reaction`
- *      and `ack_reaction` where the entry does not set its own;
+ *      `claude_config_dir`, `stop_hook_bootstrap`, `append_system_prompt_file`,
+ *      `system_prompt_mode`, `queued_ack_reaction` and `ack_reaction` where
+ *      the entry does not set its own;
  * 7. the cross-persona name/key rule (see
  *      `checkUniqueNamesAndKeys`): no name or key equal to another persona's
  *      name or key;
@@ -1941,6 +1999,8 @@ export function resolvePersonaConfig(
   const inherited: InheritedPersonaSettings = {
     claude_config_dir: settings.claude_config_dir,
     stop_hook_bootstrap: settings.stop_hook_bootstrap,
+    append_system_prompt_file: settings.append_system_prompt_file,
+    system_prompt_mode: settings.system_prompt_mode,
     queued_ack_reaction: settings.queued_ack_reaction ?? DEFAULT_QUEUED_ACK_REACTION,
     ack_reaction: settings.ack_reaction ?? DEFAULT_ACK_REACTION,
   }

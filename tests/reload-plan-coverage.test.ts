@@ -160,13 +160,14 @@ describe('every persona field the loader accepts is classified', () => {
 
   // The preview reports a persona's own next-launch settings in
   // NEXT_LAUNCH_SETTINGS order, so the order is part of what it shows.
-  // Settings added between these keys do not change it.
-  test('the next-launch settings list claude_config_dir first and queued_ack_reaction before ack_reaction', () => {
-    const order: readonly string[] = NEXT_LAUNCH_SETTINGS
-    expect(order[0]).toBe('claude_config_dir')
-    expect(order).toContain('queued_ack_reaction')
-    expect(order).toContain('ack_reaction')
-    expect(order.indexOf('queued_ack_reaction')).toBeLessThan(order.indexOf('ack_reaction'))
+  test('the next-launch settings are claude_config_dir, the prompt keys, then the reaction keys, in that order', () => {
+    expect([...NEXT_LAUNCH_SETTINGS]).toEqual([
+      'claude_config_dir',
+      'append_system_prompt_file',
+      'system_prompt_mode',
+      'queued_ack_reaction',
+      'ack_reaction',
+    ])
   })
 })
 
@@ -384,6 +385,24 @@ describe('a persona change is classified by the section in force when both confi
       'nextLaunch',
       'queued_ack_reaction',
     ],
+    [
+      'declarative: an own append_system_prompt_file change',
+      DECLARATIVE_TOP,
+      {},
+      { append_system_prompt_file: '~/own-prompt.md' },
+      'nextLaunch',
+      'append_system_prompt_file',
+    ],
+    [
+      'fungible: an own append_system_prompt_file change',
+      FUNGIBLE_TOP,
+      {},
+      { append_system_prompt_file: '~/own-prompt.md' },
+      'nextLaunch',
+      'append_system_prompt_file',
+    ],
+    ['declarative: an own system_prompt_mode change', DECLARATIVE_TOP, {}, { system_prompt_mode: 'none' }, 'nextLaunch', 'system_prompt_mode'],
+    ['fungible: an own system_prompt_mode change', FUNGIBLE_TOP, {}, { system_prompt_mode: 'none' }, 'nextLaunch', 'system_prompt_mode'],
   ])('%s lands in its class', (_label, top, before, after, cls, setting) => {
     expect(PLAN_CLASSES[cls] as readonly string[]).toContain(setting)
     expect(channelModeOf(parse(input(top, after)))).toBe(channelModeOf(parse(input(top, before))))
