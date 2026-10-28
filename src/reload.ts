@@ -103,6 +103,7 @@ import {
   durableWriteFileSync,
   DurableWriteUnsyncedError,
 } from './atomic-write.ts'
+import { operatorPromptFileProblem } from './bot-system-prompt.ts'
 import {
   CHANNEL_DELIVERY_DROP_RETIRED,
   CHANNEL_DELIVERY_WRITE_FAILED,
@@ -578,6 +579,14 @@ export interface ReloadControllerDeps {
    * `checkPersonaConfigDir` against `home` and the real file system.
    */
   checkConfigDir?: (persona: Persona) => ConfigDirCheckResult
+  /**
+   * Test override: the detection tick's check of a persona's own Operator
+   * Prompt File (`ChangePlanFacts.operatorPromptFileProblem`), by its
+   * absolute path. Default `operatorPromptFileProblem` over the real file
+   * system, the opener the launch uses, so the preview and the launch decide
+   * readability the same way; production passes nothing.
+   */
+  operatorPromptFileProblem?: (path: string) => string | FactUnknown | undefined
   /** The Slack client factory; bound by the work that applies a confirmed change. */
   slackClientFactory?: PersonaSlackClientFactory
   /**
@@ -920,9 +929,11 @@ const UNREADABLE_CONFIRMATION_IDENTITY = 'unreadable'
  * extra I/O: real paths only for paths written differently in the two
  * configurations, for each added persona the credentials content check
  * over the bytes already read (none in dry run), the working-directory
- * check and the claude_config_dir check, and that claude_config_dir check
- * for each persona whose effective claude_config_dir changed. An unchanged
- * persona is not probed. The bring-up state is asked only for a persona
+ * check and the claude_config_dir check, that claude_config_dir check
+ * for each persona whose effective claude_config_dir changed, and the
+ * launch's opener (`operatorPromptFileProblem`, opened and closed unread,
+ * once per path per pass) for each persona whose own Operator Prompt File
+ * the plan consults. An unchanged persona is not probed. The bring-up state is asked only for a persona
  * whose credentials changed.
  *
  * Confirmation: each pass first derives the state, then
@@ -976,6 +987,7 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
   const dryRun = deps.dryRun === true
   const configDir = dirname(paths.config)
   const checkConfigDir = deps.checkConfigDir ?? ((persona: Persona) => checkPersonaConfigDir(persona, { home: deps.home }))
+  const checkPromptFile = deps.operatorPromptFileProblem ?? ((path: string) => operatorPromptFileProblem(path))
   let logged: LoggedPendingState = { kind: 'initial' }
   /**
    * The state the last pass derived (`'nothing'`, or the fingerprint of the
@@ -1085,10 +1097,38 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
   }
 
   /**
+   * One pass's check of a persona's own Operator Prompt File
+   * (`checkPromptFile`, the launch's opener), cached per path so a file is
+   * opened at most once per pass however often the plan asks. A check that
+   * throws is a fact that could not be gathered (`FACT_UNKNOWN`, logged); a
+   * `FACT_UNKNOWN` the check returns is passed through unlogged. The plan asks
+   * only for the personas it consults, so no other file is opened.
+   */
+  function promptFileProblemOf(): (path: string) => string | FactUnknown | undefined {
+    const answers = new Map<string, string | FactUnknown | undefined>()
+    return (path) => {
+      if (answers.has(path)) return answers.get(path)
+      let answer: string | FactUnknown | undefined
+      try {
+        answer = checkPromptFile(path)
+      } catch (err) {
+        noteFactFailure(`the append_system_prompt_file ${JSON.stringify(path)}`, err)
+        answer = FACT_UNKNOWN
+      }
+      answers.set(path, answer)
+      return answer
+    }
+  }
+
+  /**
    * One pass's pending state. Every credentials file is read and digested at
    * most once, and only outside dry run. The change plan decides whether any
    * credentials changed (`buildChangePlan`), from the digests of this pass's
    * reads and the held ones; the bytes are dropped when the pass returns.
+   * Every plan fact is gathered here, real paths and own Operator Prompt
+   * Files cached per path for the pass; a confirmed apply and the refresh
+   * after it use a plan derived here too, so the apply gathers none a
+   * second time.
    */
   function derive(): PendingState {
     applied = host.applied()
@@ -1153,6 +1193,7 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
       },
       addedCannotComeUp: candidate.kind === 'valid' ? addedCannotComeUp(candidate.config, readCredentials) : undefined,
       configDirProblem: changedConfigDirProblem,
+      operatorPromptFileProblem: promptFileProblemOf(),
     }
     const plan = buildChangePlan(applied.config, candidate, facts)
     if (!factFailed) factFailureLatched = false

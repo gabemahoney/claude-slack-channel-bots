@@ -504,7 +504,7 @@ retain their existing text excerpts; receipt confirmation has its own line.
 
 ### `system-prompt-unwritable`
 
-- **Line:** `[slack] system-prompt-unwritable: persona="<name>" (key=<key>) path="<path>" code=<errno>`
+- **Line:** `[slack] system-prompt-unwritable: persona=<key> path="<path>" code=<errno>`
 - **Meaning:** CSCB could not write the persona's prompt file (`bot-system-prompt.<key>.md`) or the shared prompt file (`bot-system-prompt.md`) in the state directory; `path=` names the one that failed. This persona is not launched, and its launch is retried. At server start the line names `server-start` in place of a persona and the shared prompt file; the start goes on, and each launch writes the file again.
 - **Cause:** The state directory or its disk cannot be written.
 - **Fix:** Check the file `path=` names, the state directory's permissions, mount and free space. Launch retries follow the existing backoff; other personas continue. See [A persona's prompt file can't be read at launch](#a-personas-prompt-file-cant-be-read-at-launch) for what the two files hold.
@@ -5805,6 +5805,7 @@ line among them.
 | `…: claude_config_dir changed: …, instance kept until then; but at that launch it cannot come up: claude_config_dir cannot be resolved to a real path (<errno>).` | A warning: the new directory can't be resolved now, with the same check and wording as an added persona's (`(<errno>: a symlink on its path points to nothing)` for a dangling symlink). It is not a refusal: confirming applies the change, and at the persona's next launch it is held as [`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable) (its Slack connection closed, its launch waiting) until the directory resolves. The same warning ends a changed top-level `claude_config_dir` line, naming the inheriting personas it stops (`; but at that launch "<name>" (key=<key>), … cannot come up: …`), and a `DESTRUCTIVE:` line whose persona's `claude_config_dir` changed too (`; but it cannot come up: …`; that persona is held when it is brought up at the confirmation). Fix the directory, or the setting, before confirming. If the check itself failed, the line ends `; whether it can come up at that launch could not be checked` (see the `cannot check` line below). |
 | `…: queued_ack_reaction changed: takes effect at its next launch or the next server start, whichever comes first, instance kept.` | The persona's own `queued_ack_reaction` changed, to or from `false` included; the same for `ack_reaction`, and both on one persona are one effect, `queued_ack_reaction, ack_reaction changed: …`. The running instance and conversation are kept; the persona uses the new value from its next launch or from the next server start, whichever comes first. |
 | `…: append_system_prompt_file changed: takes effect at its next launch, instance kept (a conversation started by an earlier release, or resumed with fresh_system_prompt false, gets it at its next fresh conversation).` | The persona's own `append_system_prompt_file` (compared by real path) changed; the same for `system_prompt_mode`, and both on one persona are one effect, `append_system_prompt_file, system_prompt_mode changed: …`. The running instance is kept; the persona's next launch uses the new prompt settings. A conversation started by an earlier release, or resumed with `fresh_system_prompt` `false`, gets them only at its next fresh conversation. A persona whose mode is `none` before and after the edit is not listed for a change to its file alone. |
+| `…: append_system_prompt_file changed: …, instance kept (…); but at that launch its own append_system_prompt_file <predicate>, so its persona prompt file holds the tag description only.` | A warning: the persona's own `append_system_prompt_file` can't be read now, with its `system_prompt_mode` (own or inherited) `append`, by the same check its launch makes. `<predicate>` is `does not exist`, `cannot be read (<errno>)` or `is not a regular file` (a directory or a FIFO; the check never waits on a FIFO). It is not a refusal: confirming applies the change, and at that launch the persona starts with the tag description only and logs the line under [The persona's own file](#the-personas-own-file). The same warning ends the persona's `DESTRUCTIVE:` line when its own file or mode changes too, and each form of its `is added` line. A changed top-level `append_system_prompt_file` or `system_prompt_mode` line ends with one warning per cause for the inheriting personas whose own file can't be read: `; but at that launch the own append_system_prompt_file of "<name>" (key=<key>), … <predicate>, so each one's persona prompt file holds the tag description only`. A persona whose mode stays `none` gets no warning. Fix the file (a readable regular file), point the persona's `append_system_prompt_file` at another file, or remove its own key, before confirming. If the check itself failed, the warning is `; whether its own append_system_prompt_file can be read at that launch could not be checked`, or on the top-level line `; whether the own append_system_prompt_file of "<name>" (key=<key>), … can be read at that launch could not be checked` (if a `cannot check` line was logged, see below). |
 | `…: credentials file "<path>" changed: a new connection opens, then the old one closes, instance kept.` | The credentials file's content changed at the same path, and the persona is up. The line names the persona and the path, never a token. |
 | `…: credentials file "<path>" changed: it has no connection yet, so it retries with the new content, instance kept.` | The same, for a persona still retrying its bring-up (Slack unreachable, its working directory unusable, or held for its `claude_config_dir`, see [`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable)). |
 | `…: credentials file "<path>" changed: it is broken by its credentials now, so it will be brought up.` | The same, for a persona that is broken by its credentials: its credentials file is missing, unreadable or invalid, or Slack refused its tokens ([`persona-credentials-refused`](#persona-credentials-refused)). |
@@ -5828,8 +5829,8 @@ line among them.
 
 One persona's effects share one line, joined by `; `, for example
 `persona "bravo" (key=bravo): channels changed: applied in place immediately, instance kept; credentials file "<path>" changed: a new connection opens, then the old one closes, instance kept.`
-A persona's own next-launch effects come one per group: the
-`claude_config_dir` effect (with its warning, if any) first, then the
+A persona's own next-launch effects come one per group, each with its
+warning, if any: the `claude_config_dir` effect first, then the
 prompt-key effect, then the reaction effect, for example
 `persona "bravo" (key=bravo): claude_config_dir changed: takes effect at its next launch, which starts fresh (the conversation is not resumed), instance kept until then; ack_reaction changed: takes effect at its next launch or the next server start, whichever comes first, instance kept.`
 
@@ -5862,15 +5863,17 @@ followed by its recorded lines. Confirming it rewrites the record and logs
 [`reload-preview`](#reload-preview) (or `reload-invalid`), once each time the
 change differs from the one last logged, not at every check. The file can be
 rewritten without a new log line: if an added persona's directory, or a
-changed `claude_config_dir`, is created later, its line in the file changes,
-but the log keeps the old one. The file is the current preview.
+changed `claude_config_dir`, is created later, or a persona's own prompt
+file is fixed, its line in the file changes, but the log keeps the old one.
+The file is the current preview.
 
 If the check can't gather a fact the preview needs, it logs one line, and the
 preview says that fact `could not be checked` instead of guessing:
 `[slack] reload: cannot check <what>: <error>; the preview says it could not be checked`.
 `<what>` is `whether the added persona "<name>" (key=<key>) can come up`,
-`the claude_config_dir of persona "<name>" (key=<key>)` (a changed one) or
-`the bring-up state of persona "<name>" (key=<key>)`. The line is logged once, and again
+`the claude_config_dir of persona "<name>" (key=<key>)` (a changed one),
+`the bring-up state of persona "<name>" (key=<key>)` or
+`the append_system_prompt_file "<path>"` (a persona's own). The line is logged once, and again
 only after a check that gathered every fact. It is an internal error: report
 it as a bug.
 

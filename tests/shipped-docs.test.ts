@@ -292,7 +292,7 @@ import {
 } from '../src/ad-settings.ts'
 import { AD_VERSION_RECHECK_INTERVAL_MS, DEBUG_SKILL_PATH, DEBUG_SKILL_RUNTIME_STOP_SECTION_TITLE, PHASE1_FLOOR_VERSION, PHASE1_RUNBOOK_DOC, PHASE1_RUNBOOK_SECTION_TITLE, PUBLISHING_HOST_BLOCK_HEADING } from '../src/ad-version-gate.ts'
 import { DEFAULT_STORE_PATH } from '../src/agent-director-client.ts'
-import { BOT_SYSTEM_PROMPT_FILENAME, personaPromptFileUnreadableLine, serverWidePromptFileUnreadableLine } from '../src/bot-system-prompt.ts'
+import { BOT_SYSTEM_PROMPT_FILENAME, OPERATOR_PROMPT_FILE_NOT_REGULAR, personaPromptFileUnreadableLine, serverWidePromptFileUnreadableLine } from '../src/bot-system-prompt.ts'
 import { CHANNEL_DELIVERY_FILE_NAME, CHANNEL_DELIVERY_UNREADABLE, SET_CHANNEL_DELIVERY_TOOL } from '../src/channel-delivery.ts'
 import {
   CLEAR_LATCH_COMMAND,
@@ -308,6 +308,7 @@ import {
 import {
   CHANNEL_ENTRY_KEYS,
   CONFIG_FILE_NAME,
+  configReadFailurePredicate,
   DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS,
   DELIVERY_MODES,
   DM_DESTINATION,
@@ -398,6 +399,7 @@ import {
   personaInstanceId,
   personaKey,
   personaTmuxSessionName,
+  renderPersonaRef,
   SERVICE_LABEL,
 } from '../src/persona-identity.ts'
 import * as registryExports from '../src/registry.ts'
@@ -422,13 +424,16 @@ import {
   buildChangePlan,
   DESTRUCTIVE_PREFIX,
   DESTRUCTIVE_SETTINGS,
+  FACT_UNKNOWN,
   IN_PLACE_SETTINGS,
+  inheritedPromptFileWarnings,
   INVALID_PREFIX,
   MODE_SWITCH_SETTING,
   modeSwitchLine,
   nextLaunchClause,
   NEXT_LAUNCH_SETTINGS,
   NO_EFFECTIVE_CHANGE,
+  ownPromptFileWarning,
   PENDING_PREVIEW_TITLE,
   PROMPT_NO_INHERITOR_CLAUSE,
   RECORDED_SECTION_KEYS,
@@ -8003,6 +8008,47 @@ const PROMPT_FILE_WARNING_ROWS: readonly DocRow[] = [
 ]
 
 /**
+ * `inheritedPromptFileWarnings` for one inheriting persona with `problem`, its
+ * ref the skill's placeholder list (`"<name>" (key=<key>), …`), as the skill
+ * quotes the top-level form. Throws when the builder renders no ref.
+ */
+function inheritedPromptFileQuote(problem: string): string {
+  const ref = renderPersonaRef('<name>', '<key>')
+  const warning = inheritedPromptFileWarnings([{ name: '<name>', key: '<key>', ownPromptFileProblem: problem }])
+  if (!warning.includes(ref)) throw new Error(`inheritedPromptFileWarnings renders no ${ref}: ${warning}`)
+  return warning.replace(ref, `${ref}, …`)
+}
+
+/**
+ * The preview warning for a persona's own Operator Prompt File that cannot be
+ * read at its next launch: the debugging skill's `### Pending changes` row
+ * quotes the own form, its could-not-be-checked form and the inherited
+ * top-level forms as `ownPromptFileWarning` and `inheritedPromptFileWarnings`
+ * render them, the predicates as the launch's check words them, and names
+ * both prompt keys; `docs/reload.md` lists the own form beside the other
+ * preview warnings. Rows of `README_DEO_ROWS`, so each item is self-checked
+ * there.
+ */
+const PROMPT_FILE_PREVIEW_WARNING_ROWS: readonly DocRow[] = [
+  ["debugging skill, Pending changes: the own prompt-file warning row quotes the own, could-not-be-checked and inherited top-level forms as ownPromptFileWarning and inheritedPromptFileWarnings render them, each predicate, and both prompt keys", tableRowOf('### Pending changes', `\`…: ${PROMPT_SETTINGS[0]} changed: …, instance kept (…);`), [
+    () => `${ownPromptFileWarning('<predicate>')}.\``,
+    () => code(ownPromptFileWarning(FACT_UNKNOWN)),
+    () => code(inheritedPromptFileQuote('<predicate>')),
+    () => code(inheritedPromptFileQuote(FACT_UNKNOWN)),
+    () => code(configReadFailurePredicate('ENOENT')),
+    () => code(configReadFailurePredicate('<errno>')),
+    code(OPERATOR_PROMPT_FILE_NOT_REGULAR),
+    ...PROMPT_SETTINGS.map(code),
+  ]],
+  ['Reading the preview: the own prompt-file warning, as ownPromptFileWarning renders it, among the preview warnings', readmeSection('## Reading the preview'), [
+    () => code(`…${ownPromptFileWarning('<predicate>')}`),
+  ]],
+  ["Reading the preview: the could-not-be-checked row names a persona's own append_system_prompt_file", tableRowOf('## Reading the preview', `${code('… could not be checked.')} |`), [
+    code(PROMPT_SETTINGS[0]),
+  ]],
+]
+
+/**
  * The README rows of the contract that cases do not read
  * (`DocRow`, read by `docRowProblems`; each item self-checked by
  * `withItemCut`): one row per element, its passage the narrowest section,
@@ -8338,6 +8384,7 @@ const README_DEO_ROWS: readonly DocRow[] = [
   ...REACTION_TIMING_ROWS,
   ...PROMPT_TIMING_ROWS,
   ...PROMPT_FILE_WARNING_ROWS,
+  ...PROMPT_FILE_PREVIEW_WARNING_ROWS,
 ]
 
 /** The setup wizard's step on how a change takes effect, found by its title, whatever its number. */

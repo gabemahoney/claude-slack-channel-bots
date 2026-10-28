@@ -81,7 +81,7 @@ import { _resetAckTracker, consumeAck, createDeliveryAckCallback, createQueuedAc
 import { _resetReactionsInForce, forgetReactionsInForce, reactionsInForceOf, recordReactionsInForce } from '../../src/reactions-in-force.ts'
 import { resetClientForTests, setClientForTests } from '../../src/agent-director-client.ts'
 import { buildTemplateParams, type TemplateRefreshResult } from '../../src/agent-director-template.ts'
-import { createLaunchPromptPreparer } from '../../src/bot-system-prompt.ts'
+import { createLaunchPromptPreparer, operatorPromptFileProblem } from '../../src/bot-system-prompt.ts'
 import { bindConflictNotice, createConflictLatch, type ConflictLatch } from '../../src/conflict-latch.ts'
 import { createKillFailureAlerts, createPersonaEpisodes, type KillFailureAlerts } from '../../src/persona-episodes.ts'
 import { bindInvalidFlagsHoldSetReaction, createInvalidFlagsHold, type InvalidFlagsHold } from '../../src/invalid-flags-hold.ts'
@@ -141,7 +141,7 @@ import {
 import { _resetConfiguredPersonaQuery, _resetFindMissingMemo, _resetInFlightLaunches, _resetInvalidFlagsHold, _resetLiveRowSequenceRegistry, _resetOldLifeHolds, _resetOldLifeWaitBindings, _resetRetiredKeyStore, _resetSpawnHomeDir, _setSpawnHomeDir, buildLiveRowSequenceDeps, checkLaunchConfigDir, createOldLifeHoldEndRetry, forgetOldLifeWaits, isLiveRowSequenceRunning, oldLifeHeldDirectory, personaRetryBlockCause, killPersonaInstanceForTeardown, launchSession, oldLifeHoldStep, personaConfigDirLabelValue, setConfigDirUnresolvableHook, setConfiguredPersonaQuery, setConflictLatch, setInvalidFlagsHold, setLiveRowSequenceRegistry, setOldLifeHolds, setOldLifeWaitBindings, setRetiredKeyStore, setSessionNotifier, setSystemPromptPreparer, SPAWN_ACTION_FRESH_RETIRED, spawnForPersona, startLiveRowSequence, stopLiveRowSequence, whenLaunchSettled, type SpawnPersonaResult } from '../../src/session-manager.ts'
 import type { ApplyBringUpOptions, ApplyStepSlots, InPlaceApplyInput } from '../../src/reload-apply.ts'
 import { composePendingFile, parsePendingFingerprint } from '../../src/reload-fingerprint.ts'
-import { DESTRUCTIVE_PREFIX, PENDING_PREVIEW_TITLE, type InPlaceSetting } from '../../src/reload-plan.ts'
+import { DESTRUCTIVE_PREFIX, PENDING_PREVIEW_TITLE, type FactUnknown, type InPlaceSetting } from '../../src/reload-plan.ts'
 import {
   configInEffect,
   createReloadController,
@@ -975,6 +975,19 @@ export interface ReloadRunOptions {
     key: string,
     state: (key: string) => PersonaBringUpState | undefined,
   ) => PersonaBringUpState | undefined
+  /**
+   * Wrap the reload controller's check of a persona's own Operator Prompt
+   * File (`ReloadControllerDeps.operatorPromptFileProblem`): called with the
+   * absolute path and the default check (`operatorPromptFileProblem` over the
+   * real file system), e.g. to record, replace or throw. Every call is
+   * recorded in `run.promptFileChecks`. Absent: the controller gets no
+   * override and uses its production default, as `server.ts` binds it, and
+   * nothing is recorded.
+   */
+  operatorPromptFileProblem?: (
+    path: string,
+    check: (path: string) => string | FactUnknown | undefined,
+  ) => string | FactUnknown | undefined
   /** The controller's apply step 2–6 bodies (`ApplyStepSlots`); unbound by default, so a step does nothing. */
   applySteps?: ApplyStepSlots
   /** Also called with every configuration the controller's `onApplied` is told (after `run.appliedConfigs` records it). */
@@ -1271,6 +1284,13 @@ export interface ReloadRun {
    * added personas' directories), in order. Not part of `since`.
    */
   readonly tickDirectoryChecks: readonly string[]
+  /**
+   * Every path the controller asked its Operator Prompt File check about
+   * (through `opts.operatorPromptFileProblem`), in order: at most once per
+   * path per pass, since the controller caches the answer for the pass.
+   * Empty when that option is not given. Not part of `since`.
+   */
+  readonly promptFileChecks: readonly string[]
   /** Where every capture stands now; see `since`. */
   checkpoint(): ReloadRunCheckpoint
   /** Everything captured after `cp` (compare with `NO_RUN_ACTIVITY` for "did nothing"). */
@@ -2680,6 +2700,15 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     const ticks = createManualTickDriver()
     const tickCredentialsReads: string[] = []
     const tickDirectoryChecks: string[] = []
+    const promptFileChecks: string[] = []
+    const promptFileOverride = runOpts.operatorPromptFileProblem
+    const checkPromptFile =
+      promptFileOverride === undefined
+        ? undefined
+        : (path: string) => {
+            promptFileChecks.push(path)
+            return promptFileOverride(path, (p) => operatorPromptFileProblem(p))
+          }
     const credentialsFs: Partial<CredentialsFs> = {
       ...runOpts.credentialsFs,
       openFile: (path) => {
@@ -2802,6 +2831,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         const state = (k: string) => bringUps.state(k)
         return runOpts.bringUpState === undefined ? state(key) : runOpts.bringUpState(key, state)
       },
+      operatorPromptFileProblem: checkPromptFile,
       credentialsFs,
       workingDirectoryFs,
       slackClientFactory: connections.slack.factory,
@@ -3060,6 +3090,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       invalidLines: () => run.logsOf(RELOAD_INVALID),
       tickCredentialsReads,
       tickDirectoryChecks,
+      promptFileChecks,
       checkpoint,
       since,
       stub: (name) => connections.slack.persona(personaKey(name)),

@@ -15,7 +15,8 @@
  * launch preparer over it, which the server and both integration drivers
  * install; `writeSharedPromptFile` is the server-start write.
  * Every Operator Prompt File is opened through `openOperatorPromptFile` and
- * read only through its descriptor. No import-time I/O.
+ * read only through its descriptor; `operatorPromptFileProblem` is the reload
+ * preview's check over the same opener. No import-time I/O.
  */
 import * as fs from 'node:fs'
 import { join } from 'node:path'
@@ -108,6 +109,26 @@ export function openOperatorPromptFile(
     closeQuietly(io, fd)
     return { ok: false, problem: thrownOpenProblem(err) }
   }
+}
+
+/**
+ * The reload plan's fact about an Operator Prompt File
+ * (`ChangePlanFacts.operatorPromptFileProblem`): the problem
+ * `openOperatorPromptFile` answers, `FACT_UNKNOWN` included, or undefined when
+ * it opens as a regular file, so the preview and the launch agree on what
+ * readable means. An opened descriptor is closed with `fs.closeFile` without
+ * reading from it; a failed close does not change the answer. Never blocks on
+ * a FIFO (the opener opens non-blocking) and never throws.
+ */
+export function operatorPromptFileProblem(
+  path: string,
+  fileSystem: Partial<PersonaConfigFs> = DEFAULT_PERSONA_CONFIG_FS,
+): string | FactUnknown | undefined {
+  const io: PersonaConfigFs = { ...DEFAULT_PERSONA_CONFIG_FS, ...fileSystem }
+  const opened = openOperatorPromptFile(path, io)
+  if (!opened.ok) return opened.problem
+  closeQuietly(io, opened.fd)
+  return undefined
 }
 
 /** The whole file as UTF-8, read through the opener's descriptor; undefined when it is unreadable. */

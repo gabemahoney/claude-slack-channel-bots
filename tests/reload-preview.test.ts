@@ -9,7 +9,11 @@
  * changed top-level default, or alongside a destructive modify) that cannot
  * be resolved, or could not be checked, gets a warning on its line, as an
  * added persona that cannot come up does; only such a persona is
- * asked about.
+ * asked about. A persona's own Operator Prompt File that cannot be read, or
+ * could not be checked, warns the same way on each line listing the persona
+ * for a prompt key (own next-launch, destructive, added, and grouped by
+ * cause on the inherited top-level line); only the personas whose own file
+ * the plan consults are asked about, and the warning changes nothing else.
  *
  * Every function here is pure, so the tests call them directly: configs are
  * resolved from file-form JSON with `parsePersonaConfigBytes` (defaults and
@@ -44,12 +48,14 @@
  */
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { OPERATOR_PROMPT_FILE_NOT_REGULAR } from '../src/bot-system-prompt.ts'
 import {
   channelModeOf,
+  configReadFailurePredicate,
   DEFAULT_ACK_REACTION,
   DEFAULT_QUEUED_ACK_REACTION,
   DM_DESTINATION,
@@ -72,16 +78,19 @@ import {
 } from '../src/persona-diagnostics.ts'
 import { renderPersonaRef } from '../src/persona-identity.ts'
 import type { PersonaBringUpStep } from '../src/persona-start.ts'
+import { applyStepInputs } from '../src/reload-apply.ts'
 import {
   buildChangePlan,
   changePlanCounts,
   DESTRUCTIVE_RETIRED_CLAUSE,
   destructiveLine,
   FACT_UNKNOWN,
+  inheritedPromptFileWarnings,
   isCredentialsBroken,
   MODE_SWITCH_SETTING,
   modeSwitchLine,
   nextLaunchClause,
+  ownPromptFileWarning,
   renderChangePlanCounts,
   renderInvalidLogLine,
   renderPreview,
@@ -98,10 +107,12 @@ import {
   type ChangePlanCounts,
   type ChangePlanFacts,
   type DestructivePersonaChange,
+  type InheritingPersonaRef,
   type InPlacePersonaChange,
   type InPlaceSetting,
   type InvalidChangePlan,
   type NextLaunchSetting,
+  type OwnPromptFileProblem,
   type RecordedSectionKey,
   type ServerSettingChange,
   type ValidChangePlan,
@@ -328,9 +339,13 @@ function switched(value: boolean | undefined, mutate: (c: EditableInput) => void
   })
 }
 
-/** The plan of `after` against the applied `before`, rendered. */
-function previewBetween(before: PersonaConfig, after: PersonaConfig): { plan: ValidChangePlan; lines: string[] } {
-  const plan = buildChangePlan(before, valid(after), facts())
+/** The plan of `after` against the applied `before` under `f` (every fact clear by default), rendered. */
+function previewBetween(
+  before: PersonaConfig,
+  after: PersonaConfig,
+  f: ChangePlanFacts = facts(),
+): { plan: ValidChangePlan; lines: string[] } {
+  const plan = buildChangePlan(before, valid(after), f)
   if (!plan.valid) throw new Error('expected a valid plan')
   return { plan, lines: render(plan) }
 }
@@ -1735,6 +1750,417 @@ describe('a changed claude_config_dir that cannot be resolved warns, as an added
 })
 
 // ---------------------------------------------------------------------------
+// A persona's own Operator Prompt File that cannot be read
+// ---------------------------------------------------------------------------
+
+describe("a persona's own Operator Prompt File that cannot be read warns on each line listing it for a prompt key", () => {
+  const MISSING = configReadFailurePredicate('ENOENT')
+  const NOT_REGULAR = OPERATOR_PROMPT_FILE_NOT_REGULAR
+  const DIR_PROBLEM = 'claude_config_dir cannot be resolved to a real path (ENOENT: a symlink on its path points to nothing)'
+  type Answer = OwnPromptFileProblem | undefined
+  /** A persona's own Operator Prompt File, by name. */
+  const fileOf = (name: string): string => join(root, `${name}-prompt.md`)
+  /** The top-level Operator Prompt File. */
+  const topFile = (): string => join(root, 'prompt.md')
+
+  /** Facts whose prompt file check answers `answer(path)` and records every path it is asked about. */
+  function promptFacts(answer: (path: string) => Answer, extra: Partial<ChangePlanFacts> = {}) {
+    const asked: string[] = []
+    const f = facts({
+      operatorPromptFileProblem: (path) => {
+        asked.push(path)
+        return answer(path)
+      },
+      ...extra,
+    })
+    return { f, asked }
+  }
+
+  /** The plan of `baseInput()` edited by `before`, then by `after` too, against `before` alone; rendered. */
+  function between(before: (c: EditableInput) => void, after: (c: EditableInput) => void, f: ChangePlanFacts) {
+    return previewBetween(
+      edited(before),
+      edited((c) => {
+        before(c)
+        after(c)
+      }),
+      f,
+    )
+  }
+
+  /** `base` carrying `problem` when it is defined. */
+  const withProblem = <T extends object>(base: T, problem: Answer): T =>
+    problem === undefined ? base : { ...base, ownPromptFileProblem: problem }
+  const who = (refs: readonly InheritingPersonaRef[]): string => refs.map((p) => renderPersonaRef(p.name, p.key)).join(', ')
+
+  test('pin: the own and inherited warning forms, literally', () => {
+    expect(ownPromptFileWarning(MISSING)).toBe(
+      '; but at that launch its own append_system_prompt_file does not exist, so its persona prompt file holds the tag description only',
+    )
+    expect(ownPromptFileWarning(FACT_UNKNOWN)).toBe(
+      '; whether its own append_system_prompt_file can be read at that launch could not be checked',
+    )
+    expect(ownPromptFileWarning(undefined)).toBe('')
+    // Grouped by cause in order of first appearance (not sorted), each group in
+    // candidate order, the not-checked group last; a persona with no problem is left out.
+    expect(
+      inheritedPromptFileWarnings([
+        { ...ref('alpha', 0), ownPromptFileProblem: NOT_REGULAR },
+        { ...ref('bravo', 1), ownPromptFileProblem: FACT_UNKNOWN },
+        { ...ref('charlie', 2), ownPromptFileProblem: MISSING },
+        ref('delta', 3),
+        { ...ref('echo', 4), ownPromptFileProblem: NOT_REGULAR },
+        { ...ref('foxtrot', 5), ownPromptFileProblem: FACT_UNKNOWN },
+      ]),
+    ).toBe(
+      '; but at that launch the own append_system_prompt_file of "alpha" (key=alpha), "echo" (key=echo) is not a regular file, ' +
+        "so each one's persona prompt file holds the tag description only" +
+        '; but at that launch the own append_system_prompt_file of "charlie" (key=charlie) does not exist, ' +
+        "so each one's persona prompt file holds the tag description only" +
+        '; whether the own append_system_prompt_file of "bravo" (key=bravo), "foxtrot" (key=foxtrot) can be read at that launch could not be checked',
+    )
+    expect(inheritedPromptFileWarnings([ref('alpha', 0)])).toBe('')
+  })
+
+  test.each<[string, Answer]>([
+    ['does not exist', MISSING],
+    ['is not a regular file', NOT_REGULAR],
+    ['could not be checked', FACT_UNKNOWN],
+    ['is readable (the control)', undefined],
+  ])("a persona's own new append_system_prompt_file that %s: the own form ends its next-launch line, counted in place", (_label, answer) => {
+    const { f, asked } = promptFacts(() => answer)
+    const { plan, lines } = preview(edited((c) => (entry(c, 'bravo').append_system_prompt_file = fileOf('bravo'))), f)
+
+    // Asked once, with the candidate's absolute path, and about no other persona.
+    expect(asked).toEqual([fileOf('bravo')])
+    expect(plan.nextLaunch).toEqual([withProblem({ ...ref('bravo', 1), own: ['append_system_prompt_file'], inherited: [] }, answer)])
+    expect(changePlanCounts(plan)).toEqual(counts({ inPlace: 1 }))
+    expect(lines).toEqual([
+      header({ inPlace: 1 }),
+      `persona "bravo" (key=bravo): append_system_prompt_file changed: ${nextLaunchClause('append_system_prompt_file', 'own')}` +
+        `${ownPromptFileWarning(answer)}.`,
+    ])
+  })
+
+  test("a line spanning claude_config_dir, the prompt keys and a reaction: each warning ends its own group's effect", () => {
+    const before = (c: EditableInput) => {
+      entry(c, 'bravo').append_system_prompt_file = fileOf('bravo')
+      entry(c, 'bravo').system_prompt_mode = 'none'
+    }
+    const { f, asked } = promptFacts(() => FACT_UNKNOWN, {
+      configDirProblem: (p) => (p.key === 'bravo' ? DIR_PROBLEM : undefined),
+    })
+    const { plan, lines } = between(
+      before,
+      (c) => {
+        const b = entry(c, 'bravo')
+        b.system_prompt_mode = 'append'
+        b.claude_config_dir = join(root, 'bravo-claude-2')
+        b.ack_reaction = false
+      },
+      f,
+    )
+
+    expect(asked).toEqual([fileOf('bravo')])
+    expect(plan.nextLaunch).toEqual([
+      {
+        ...ref('bravo', 1),
+        own: ['claude_config_dir', 'system_prompt_mode', 'ack_reaction'],
+        inherited: [],
+        configDirUnresolvable: DIR_PROBLEM,
+        ownPromptFileProblem: FACT_UNKNOWN,
+      },
+    ])
+    expect(lines).toEqual([
+      header({ inPlace: 1 }),
+      `persona "bravo" (key=bravo): claude_config_dir changed: ${nextLaunchClause('claude_config_dir', 'own')}; ` +
+        `but at that launch it cannot come up: ${DIR_PROBLEM}; ` +
+        `system_prompt_mode changed: ${nextLaunchClause('system_prompt_mode', 'own')}${ownPromptFileWarning(FACT_UNKNOWN)}; ` +
+        `ack_reaction changed: ${nextLaunchClause('ack_reaction', 'own')}.`,
+    ])
+  })
+
+  // Rows: the applied config's edit, the candidate's prompt edit (beside
+  // bravo's working_directory and claude_config_dir moving) and the answer.
+  test.each<[string, (c: EditableInput) => void, (c: EditableInput) => void, Answer]>([
+    ['its own file is set', () => {}, (c) => (entry(c, 'bravo').append_system_prompt_file = fileOf('bravo')), MISSING],
+    [
+      'its Effective mode turns to append',
+      (c) => {
+        entry(c, 'bravo').append_system_prompt_file = fileOf('bravo')
+        entry(c, 'bravo').system_prompt_mode = 'none'
+      },
+      (c) => (entry(c, 'bravo').system_prompt_mode = 'append'),
+      FACT_UNKNOWN,
+    ],
+  ])('a destructive modify where %s: the own form ends its DESTRUCTIVE line, after the claude_config_dir warning', (_label, before, mutate, answer) => {
+    const work = join(root, 'new-work')
+    const { f, asked } = promptFacts(() => answer, { configDirProblem: (p) => (p.key === 'bravo' ? DIR_PROBLEM : undefined) })
+    const { plan, lines } = between(
+      before,
+      (c) => {
+        mutate(c)
+        entry(c, 'bravo').working_directory = work
+        entry(c, 'bravo').claude_config_dir = join(root, 'bravo-claude-2')
+      },
+      f,
+    )
+
+    expect(asked).toEqual([fileOf('bravo')])
+    const expected = bravoDestructive(['working_directory'], {
+      working_directory: work,
+      configDirUnresolvable: DIR_PROBLEM,
+      ownPromptFileProblem: answer,
+    })
+    expect(plan.destructive).toEqual([expected])
+    expect(changePlanCounts(plan)).toEqual(counts({ destructive: 1 }))
+    expect(lines).toEqual([header({ destructive: 1 }), destructiveLine(expected)])
+    expect(lines[1]).toEndWith(`${DESTRUCTIVE_RETIRED_CLAUSE}; but it cannot come up: ${DIR_PROBLEM}${ownPromptFileWarning(answer)}.`)
+  })
+
+  // Rows: why the added persona can or cannot come up, its line before the
+  // warning, and the prompt file's answer.
+  test.each<[string, AddedPersonaCause[] | typeof FACT_UNKNOWN, string, Answer]>([
+    ['comes up', [], 'is added: it will be brought up and launched', MISSING],
+    [
+      'cannot come up',
+      [{ step: 'working-directory', cause: 'working directory does not exist' }],
+      'is added but cannot come up: working directory does not exist',
+      NOT_REGULAR,
+    ],
+    ['could not be checked', FACT_UNKNOWN, 'is added; whether it can come up could not be checked', MISSING],
+    ['comes up, its prompt file not checked', [], 'is added: it will be brought up and launched', FACT_UNKNOWN],
+  ])('an added persona that %s: the own form ends its line', (_label, causes, form, answer) => {
+    const { f, asked } = promptFacts(() => answer, { addedCannotComeUp: new Map([['delta', causes]]) })
+    const { plan, lines } = preview(
+      edited((c) => c.personas.push(persona('delta', 'C0D0001', { append_system_prompt_file: fileOf('delta') }))),
+      f,
+    )
+
+    expect(asked).toEqual([fileOf('delta')])
+    expect(plan.added).toEqual([
+      { ...ref('delta', 3), cannotComeUp: causes === FACT_UNKNOWN ? undefined : causes, ownPromptFileProblem: answer },
+    ])
+    expect(lines).toEqual([header({ added: 1 }), `persona "delta" (key=delta) ${form}${ownPromptFileWarning(answer)}.`])
+  })
+
+  test('a top-level system_prompt_mode turned to append: one line listing every inheritor, then the own-file warnings grouped by cause', () => {
+    const before = (c: EditableInput) => {
+      c.system_prompt_mode = 'none'
+      c.append_system_prompt_file = topFile()
+      c.personas.push(persona('delta', 'C0D0001'), persona('echo', 'C0E0001'))
+      for (const name of ['alpha', 'bravo', 'charlie', 'delta']) entry(c, name).append_system_prompt_file = fileOf(name)
+    }
+    // echo's file is the top-level one: it would not exist either, were it asked about.
+    const answers = new Map<string, Answer>([
+      [fileOf('alpha'), NOT_REGULAR],
+      [fileOf('bravo'), MISSING],
+      [fileOf('charlie'), NOT_REGULAR],
+      [fileOf('delta'), FACT_UNKNOWN],
+    ])
+    const { f, asked } = promptFacts((path) => (answers.has(path) ? answers.get(path) : MISSING))
+    const { plan, lines } = between(before, (c) => (c.system_prompt_mode = 'append'), f)
+
+    expect(asked).toEqual(['alpha', 'bravo', 'charlie', 'delta'].map(fileOf))
+    const inheritedBy: InheritingPersonaRef[] = [
+      { ...ref('alpha', 0), ownPromptFileProblem: NOT_REGULAR },
+      { ...ref('bravo', 1), ownPromptFileProblem: MISSING },
+      { ...ref('charlie', 2), ownPromptFileProblem: NOT_REGULAR },
+      { ...ref('delta', 3), ownPromptFileProblem: FACT_UNKNOWN },
+      ref('echo', 4),
+    ]
+    expect(plan.settings).toEqual([{ name: 'system_prompt_mode', inheritedBy }])
+    // Inheritors only: no persona has a line of its own.
+    expect(plan.nextLaunch.map((p) => [p.key, p.own])).toEqual(['alpha', 'bravo', 'charlie', 'delta', 'echo'].map((k) => [k, []]))
+    expect(changePlanCounts(plan)).toEqual(counts({ settings: 1 }))
+    expect(lines).toEqual([
+      header({ settings: 1 }),
+      `server-wide setting system_prompt_mode changed: inherited by ${who(inheritedBy)}; ` +
+        `${nextLaunchClause('system_prompt_mode', 'top-level')}${inheritedPromptFileWarnings(inheritedBy)}.`,
+    ])
+  })
+
+  test('a persona whose own file is set to the new top-level file in the same edit is listed as inheriting, yet checked as its own', () => {
+    const { f, asked } = promptFacts(() => MISSING)
+    const { plan, lines } = between(
+      (c) => (c.append_system_prompt_file = topFile()),
+      (c) => {
+        c.append_system_prompt_file = fileOf('new')
+        entry(c, 'bravo').append_system_prompt_file = fileOf('new')
+      },
+      f,
+    )
+
+    // alpha and charlie inherit the same file without setting it: only bravo is asked.
+    expect(asked).toEqual([fileOf('new')])
+    const inheritedBy: InheritingPersonaRef[] = [ref('alpha', 0), { ...ref('bravo', 1), ownPromptFileProblem: MISSING }, ref('charlie', 2)]
+    expect(plan.settings).toEqual([{ name: 'append_system_prompt_file', inheritedBy }])
+    expect(lines).toEqual([
+      header({ settings: 1 }),
+      `server-wide setting append_system_prompt_file changed: inherited by ${who(inheritedBy)}; ` +
+        `${nextLaunchClause('append_system_prompt_file', 'top-level')}${inheritedPromptFileWarnings(inheritedBy)}.`,
+    ])
+  })
+
+  test('a persona changing its own file while inheriting a top-level mode change carries the warning on both lines, asked once', () => {
+    const { f, asked } = promptFacts(() => MISSING)
+    const { plan, lines } = between(
+      (c) => {
+        c.system_prompt_mode = 'none'
+        entry(c, 'bravo').append_system_prompt_file = fileOf('bravo')
+      },
+      (c) => {
+        c.system_prompt_mode = 'append'
+        entry(c, 'bravo').append_system_prompt_file = fileOf('bravo-2')
+      },
+      f,
+    )
+
+    expect(asked).toEqual([fileOf('bravo-2')])
+    expect(plan.nextLaunch.find((p) => p.key === 'bravo')).toEqual({
+      ...ref('bravo', 1),
+      own: ['append_system_prompt_file'],
+      inherited: ['system_prompt_mode'],
+      ownPromptFileProblem: MISSING,
+    })
+    const inheritedBy: InheritingPersonaRef[] = [ref('alpha', 0), { ...ref('bravo', 1), ownPromptFileProblem: MISSING }, ref('charlie', 2)]
+    expect(plan.settings).toEqual([{ name: 'system_prompt_mode', inheritedBy }])
+    expect(lines).toEqual([
+      header({ inPlace: 1, settings: 1 }),
+      `persona "bravo" (key=bravo): append_system_prompt_file changed: ${nextLaunchClause('append_system_prompt_file', 'own')}` +
+        `${ownPromptFileWarning(MISSING)}.`,
+      `server-wide setting system_prompt_mode changed: inherited by ${who(inheritedBy)}; ` +
+        `${nextLaunchClause('system_prompt_mode', 'top-level')}${inheritedPromptFileWarnings(inheritedBy)}.`,
+    ])
+  })
+
+  // Rows: the applied config's edit and the candidate's further edit. The
+  // check would say every file does not exist; none is asked about.
+  test.each<[string, (c: EditableInput) => void, (c: EditableInput) => void]>([
+    [
+      'its own file changes while its own mode stays none',
+      (c) => (entry(c, 'bravo').system_prompt_mode = 'none'),
+      (c) => (entry(c, 'bravo').append_system_prompt_file = fileOf('bravo')),
+    ],
+    [
+      'its own mode turns to none',
+      (c) => (entry(c, 'bravo').append_system_prompt_file = fileOf('bravo')),
+      (c) => (entry(c, 'bravo').system_prompt_mode = 'none'),
+    ],
+    [
+      'it inherits a top-level mode turned to none',
+      (c) => (entry(c, 'bravo').append_system_prompt_file = fileOf('bravo')),
+      (c) => (c.system_prompt_mode = 'none'),
+    ],
+    [
+      'every persona inherits a changed top-level file (its line carries nothing)',
+      (c) => (c.append_system_prompt_file = topFile()),
+      (c) => (c.append_system_prompt_file = fileOf('new')),
+    ],
+    [
+      'a destructive modify keeps its file and mode',
+      (c) => (entry(c, 'bravo').append_system_prompt_file = fileOf('bravo')),
+      (c) => (entry(c, 'bravo').working_directory = join(root, 'new-work')),
+    ],
+    [
+      'a destructive modify writes the same file through a symlink',
+      (c) => (entry(c, 'bravo').append_system_prompt_file = fileOf('bravo')),
+      (c) => {
+        aliases.set(join(root, 'link-prompt.md'), fileOf('bravo'))
+        entry(c, 'bravo').append_system_prompt_file = join(root, 'link-prompt.md')
+        entry(c, 'bravo').working_directory = join(root, 'new-work')
+      },
+    ],
+    [
+      'an in-place-only change, a claude_config_dir-only change and an unchanged persona, each with its own file',
+      (c) => {
+        for (const p of c.personas) p.append_system_prompt_file = fileOf(p.name)
+      },
+      (c) => {
+        entry(c, 'alpha').channels = [{ id: 'C0A0001', delivery: 'mentions' }]
+        entry(c, 'bravo').claude_config_dir = join(root, 'bravo-claude-2')
+      },
+    ],
+    [
+      'an added persona with its own file and mode none',
+      () => {},
+      (c) => c.personas.push(persona('delta', 'C0D0001', { append_system_prompt_file: fileOf('delta'), system_prompt_mode: 'none' })),
+    ],
+    [
+      'an added persona inheriting the top-level file',
+      (c) => (c.append_system_prompt_file = topFile()),
+      (c) => c.personas.push(persona('delta', 'C0D0001')),
+    ],
+  ])('never asked, and no warning, when %s', (_label, before, mutate) => {
+    const { f, asked } = promptFacts(() => MISSING)
+    const { plan, lines } = between(before, mutate, f)
+
+    expect(asked).toEqual([])
+    expect(JSON.stringify(plan)).not.toContain('ownPromptFileProblem')
+    expect(lines.join('\n')).not.toContain('append_system_prompt_file of')
+    expect(lines.join('\n')).not.toContain('its own append_system_prompt_file')
+  })
+
+  test('without the fact (a caller that gathers none), nothing warns', () => {
+    const { plan, lines } = preview(edited((c) => (entry(c, 'bravo').append_system_prompt_file = fileOf('bravo'))))
+
+    expect(plan.nextLaunch).toEqual([{ ...ref('bravo', 1), own: ['append_system_prompt_file'], inherited: [] }])
+    expect(lines.join('\n')).not.toContain('tag description only')
+  })
+
+  test('warnings change nothing else: validity, noEffectiveChange, counts, header, apply inputs and configDirsChanged match the plan without the fact', () => {
+    const before = (c: EditableInput) => {
+      c.system_prompt_mode = 'none'
+      entry(c, 'alpha').append_system_prompt_file = fileOf('alpha')
+      entry(c, 'charlie').append_system_prompt_file = fileOf('charlie')
+    }
+    // An own line (alpha), a DESTRUCTIVE line (bravo), an added line (echo)
+    // and an inherited top-level line (alpha, charlie), each warned.
+    const after = (c: EditableInput) => {
+      c.system_prompt_mode = 'append'
+      entry(c, 'alpha').append_system_prompt_file = fileOf('alpha-2')
+      entry(c, 'bravo').working_directory = join(root, 'new-work')
+      entry(c, 'bravo').append_system_prompt_file = fileOf('bravo')
+      c.personas.push(persona('echo', 'C0E0001', { append_system_prompt_file: fileOf('echo') }))
+    }
+    const previous = edited(before)
+    const candidate = edited((c) => {
+      before(c)
+      after(c)
+    })
+    const warned = buildChangePlan(previous, valid(candidate), promptFacts(() => MISSING).f)
+    const plain = buildChangePlan(previous, valid(candidate), facts())
+    if (!warned.valid || !plain.valid) throw new Error('expected valid plans')
+    const warnedLines = render(warned)
+    const plainLines = render(plain)
+
+    expect(warnedLines.filter((l) => l.includes('tag description only')).map((l) => /\(key=(\w+)\)/.exec(l)?.[1])).toEqual([
+      'bravo',
+      'echo',
+      'alpha',
+      'alpha',
+    ])
+    expect(warned.noEffectiveChange).toBe(plain.noEffectiveChange)
+    expect(warned.configDirsChanged).toBe(plain.configDirsChanged)
+    expect(changePlanCounts(warned)).toEqual(changePlanCounts(plain))
+    expect(warnedLines[0]).toBe(plainLines[0]!)
+    expect(applyStepInputs(warned, previous, candidate)).toEqual(applyStepInputs(plain, previous, candidate))
+    // Without the warning fields the two plans are the same plan.
+    const strip = <T extends object>(p: T): T => {
+      const { ownPromptFileProblem: _dropped, ...rest } = p as T & { ownPromptFileProblem?: unknown }
+      return rest as T
+    }
+    expect({
+      ...warned,
+      added: warned.added.map(strip),
+      destructive: warned.destructive.map(strip),
+      nextLaunch: warned.nextLaunch.map(strip),
+      settings: warned.settings.map((s) => (s.inheritedBy === undefined ? s : { ...s, inheritedBy: s.inheritedBy.map(strip) })),
+    }).toEqual(plain)
+  })
+})
+
+// ---------------------------------------------------------------------------
 // Server-wide settings
 // ---------------------------------------------------------------------------
 
@@ -2624,14 +3050,23 @@ describe('a combined edit', () => {
     expect(renderPreview(first.plan)).toBe(first.lines.join('\n'))
   })
 
-  test('building and rendering is pure: no log, no file written, inputs untouched', () => {
+  test('building and rendering is pure: no log, no file written, inputs untouched, the prompt file fact taken as given', () => {
+    // bravo's new own prompt file is on disk and readable; the plan says what the fact says.
+    const promptFile = join(root, 'bravo-prompt.md')
+    writeFileSync(promptFile, 'operator prompt')
     const spies = (['log', 'error', 'warn', 'info', 'debug'] as const).map((m) => spyOn(console, m))
     const before = readdirSync(root, { recursive: true })
     const appliedConfig = applied()
     const snapshot = structuredClone(appliedConfig)
+    const candidate = edited((c) => {
+      c.personas.splice(0, 1)
+      entry(c, 'bravo').append_system_prompt_file = promptFile
+    })
+    const candidateSnapshot = structuredClone(candidate)
     try {
-      const plan = buildChangePlan(appliedConfig, valid(edited((c) => c.personas.splice(0, 1))), facts())
+      const plan = buildChangePlan(appliedConfig, valid(candidate), facts({ operatorPromptFileProblem: () => configReadFailurePredicate('ENOENT') }))
       if (!plan.valid) throw new Error('expected a valid plan')
+      expect(plan.nextLaunch.map((p) => [p.key, p.ownPromptFileProblem])).toEqual([['bravo', configReadFailurePredicate('ENOENT')]])
       render(plan)
       renderInvalidLogLine(buildChangePlan(appliedConfig, { kind: 'invalid', error: 'e' }, facts()) as InvalidChangePlan)
       for (const spy of spies) expect(spy).not.toHaveBeenCalled()
@@ -2640,6 +3075,7 @@ describe('a combined edit', () => {
     }
     expect(readdirSync(root, { recursive: true })).toEqual(before)
     expect(appliedConfig).toEqual(snapshot)
+    expect(candidate).toEqual(candidateSnapshot)
   })
 })
 

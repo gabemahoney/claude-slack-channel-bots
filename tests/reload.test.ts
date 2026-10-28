@@ -19,8 +19,10 @@ import { queueRetentionClause } from '../src/reload-preview-clauses.ts'
  * `reload-preview`, once per pending-state change), the INVALID form
  * (`reload-invalid`), an added persona that cannot come up, a changed
  * claude_config_dir (own or the top-level default) that cannot be resolved,
- * warned about and still applied once confirmed, and a fact the tick could
- * not gather. The plan and renderer on their own are
+ * warned about and still applied once confirmed, a persona's own Operator
+ * Prompt File (`append_system_prompt_file`) that cannot be read, warned
+ * about, checked once per path per pass and still applied once confirmed,
+ * and a fact the tick could not gather. The plan and renderer on their own are
  * `reload-preview.test.ts`'s. Confirmation and apply: the
  * rename that applies, invalid, stale, malformed,
  * unreadable and undeletable confirmations, step 1's record write and its
@@ -67,12 +69,13 @@ import { queueRetentionClause } from '../src/reload-preview-clauses.ts'
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 import { SET_CHANNEL_DELIVERY_TOOL } from '../src/channel-delivery.ts'
 import {
   channelModeOf,
+  configReadFailurePredicate,
   DEFAULT_PERSONA_CONFIG_FS,
   parsePersonaConfigBytes,
   prePersonaConversionMessage,
@@ -114,7 +117,17 @@ import {
 import { composePendingFile, PENDING_FILE_HEADER, reloadFingerprint } from '../src/reload-fingerprint.ts'
 import { createReloadTickDriver } from '../src/reload-timer.ts'
 import { channelDeliveryDeclarativeRefusal, channelDeliverySetResultText } from '../src/registry.ts'
-import { DESTRUCTIVE_PREFIX, DESTRUCTIVE_RETIRED_CLAUSE, MODE_SWITCH_SETTING, REMOVED_RETIRED_CLAUSE } from '../src/reload-plan.ts'
+import {
+  DESTRUCTIVE_PREFIX,
+  DESTRUCTIVE_RETIRED_CLAUSE,
+  FACT_UNKNOWN,
+  inheritedPromptFileWarnings,
+  MODE_SWITCH_SETTING,
+  nextLaunchClause,
+  ownPromptFileWarning,
+  REMOVED_RETIRED_CLAUSE,
+} from '../src/reload-plan.ts'
+import { OPERATOR_PROMPT_FILE_NOT_REGULAR } from '../src/bot-system-prompt.ts'
 import { FUNGIBLE_DESTINATION_SETTING } from '../src/persona-destination.ts'
 import { OLD_LIFE_HOLD_LOG_PREFIX, RETIRED_KEYS_LOG_PREFIX } from '../src/retired-keys.ts'
 import {
@@ -2826,6 +2839,200 @@ describe('the pending-change preview in the pending file and the server log', ()
     const perCheck = [alpha!, bravo!, charlie!, delta].map((p) => p.credentials_file)
     expect(run.tickCredentialsReads.slice(reads)).toEqual([...perCheck, ...perCheck, ...perCheck])
     expect(run.tickDirectoryChecks.slice(checks)).toEqual([delta.working_directory, delta.working_directory, delta.working_directory])
+    expectNoPostNoLeak(run)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// The own Operator Prompt File check
+// ---------------------------------------------------------------------------
+
+describe("the tick checks a persona's own Operator Prompt File and warns on its line, and the warning never blocks confirmation", () => {
+  /** A persona's own `append_system_prompt_file` change line, ending with the own-form warning for `problem`. */
+  function ownPromptFileLine(name: string, problem: string | typeof FACT_UNKNOWN | undefined): string {
+    return (
+      `${personaRef(name)}: append_system_prompt_file changed: ${nextLaunchClause('append_system_prompt_file', 'own')}` +
+      `${ownPromptFileWarning(problem)}.`
+    )
+  }
+
+  /** A path under the harness root for an Operator Prompt File; nothing is created there. */
+  function promptPath(name: string): string {
+    return join(h.root, 'prompts', name)
+  }
+
+  /** The override that records each check and answers with the production check. */
+  const productionCheck: ReloadRunOptions['operatorPromptFileProblem'] = (path, check) => check(path)
+
+  test.each<{ label: string; make: (path: string) => void; problem: string }>([
+    { label: 'a path that does not exist', make: () => undefined, problem: configReadFailurePredicate('ENOENT') },
+    { label: 'a directory', make: (path) => h.replaceWithDirectory(path), problem: OPERATOR_PROMPT_FILE_NOT_REGULAR },
+  ])('(tick path, production check): a persona given its own append_system_prompt_file at $label writes the pending file once with the own-form warning, logged once as its body, and calls nothing', async ({ make, problem }) => {
+    const { run, personas } = await running(['alpha'])
+    const path = promptPath('alpha.md')
+    make(path)
+    const cp = run.checkpoint()
+
+    h.writeConfig(configOf({ ...personas[0]!, append_system_prompt_file: path }))
+    await run.ticks.ticks(5)
+
+    assertNoLeak(run.captured())
+    expect(h.pendingLines()).toEqual([previewHeader({ inPlace: 1 }), ownPromptFileLine('alpha', problem)])
+    // One write and one emission equal to the file's body; no lifecycle call, Slack client or Slack call.
+    expect(run.since(cp)).toEqual(pendingWritten())
+    expect(run.previewEmissions()).toEqual([loggedPreview()])
+    expect(run.lastPreviewText()).toEqual(h.pendingLines())
+    // No override: the controller used its production default, so the harness recorded nothing.
+    expect(run.promptFileChecks).toEqual([])
+    expectNoPostNoLeak(run)
+  })
+
+  test('one pass checks a path once however many lines ask about it: an own line and a top-level system_prompt_mode line', async () => {
+    const [alpha, bravo] = materialized('alpha', 'bravo')
+    const shared = promptPath('shared.md')
+    // alpha sets its own mode and file; bravo its own file but inherits the mode, `none` at the top level.
+    const appliedAlpha: PersonaInput = { ...alpha!, system_prompt_mode: 'append', append_system_prompt_file: promptPath('alpha.md') }
+    const ownBravo: PersonaInput = { ...bravo!, append_system_prompt_file: shared }
+    h.writeRecord({ ...configOf(appliedAlpha, ownBravo), system_prompt_mode: 'none' })
+    h.writeConfig({ ...configOf(appliedAlpha, ownBravo), system_prompt_mode: 'none' })
+    const run = await h.startDetecting({ operatorPromptFileProblem: productionCheck })
+    await run.ticks.tick()
+    expect(h.pendingExists()).toBe(false)
+    expect(run.promptFileChecks).toEqual([])
+    const cp = run.checkpoint()
+
+    // alpha's own file moves to bravo's, and the top-level mode turns `append` for bravo.
+    h.writeConfig({ ...configOf({ ...appliedAlpha, append_system_prompt_file: shared }, ownBravo), system_prompt_mode: 'append' })
+    await run.ticks.ticks(3)
+
+    assertNoLeak(run.captured())
+    const lines = h.pendingLines()!
+    expect(lines).toContain(ownPromptFileLine('alpha', configReadFailurePredicate('ENOENT')))
+    const modeLine = lines.find((line) => line.startsWith('server-wide setting system_prompt_mode changed: '))
+    expect(modeLine).toEndWith(
+      `${inheritedPromptFileWarnings([{ name: 'bravo', key: h.key('bravo'), ownPromptFileProblem: configReadFailurePredicate('ENOENT') }])}.`,
+    )
+    // Both lines ask about the same path: one check per pass, three passes.
+    expect(run.promptFileChecks).toEqual([shared, shared, shared])
+    expect(run.since(cp)).toEqual(pendingWritten())
+    expectNoPostNoLeak(run)
+  })
+
+  test('a persona the plan does not consult is never checked: Effective mode none, an inherited file, no prompt-key change; and an INVALID candidate checks nothing', async () => {
+    const [alpha, bravo, charlie] = materialized('alpha', 'bravo', 'charlie')
+    const ownAlpha: PersonaInput = { ...alpha!, system_prompt_mode: 'append', append_system_prompt_file: promptPath('alpha.md') }
+    const ownCharlie: PersonaInput = { ...charlie!, append_system_prompt_file: promptPath('charlie.md') }
+    h.writeRecord(configOf(ownAlpha, bravo!, ownCharlie))
+    h.writeConfig(configOf(ownAlpha, bravo!, ownCharlie))
+    const run = await h.startDetecting({ operatorPromptFileProblem: productionCheck })
+    await run.ticks.tick()
+    expect(h.pendingExists()).toBe(false)
+    const cp = run.checkpoint()
+
+    // alpha turns its own mode to none and moves its own file; bravo inherits a new top-level file; charlie changes only its delivery.
+    h.writeConfig({
+      ...configOf(
+        { ...ownAlpha, system_prompt_mode: 'none', append_system_prompt_file: promptPath('alpha-moved.md') },
+        bravo!,
+        { ...ownCharlie, channels: [{ id: charlie!.channels![0]!.id, delivery: 'mentions' }] },
+      ),
+      append_system_prompt_file: promptPath('top-level.md'),
+    })
+    await run.ticks.ticks(3)
+
+    assertNoLeak(run.captured())
+    expect(h.pendingExists()).toBe(true)
+    expect(run.since(cp)).toEqual(pendingWritten())
+    expect((h.pendingLines() ?? []).some((line) => line.includes('its own append_system_prompt_file'))).toBe(false)
+    expect(run.promptFileChecks).toEqual([])
+
+    // An INVALID candidate that would otherwise ask about alpha's own file: nothing is checked.
+    const invalid = run.checkpoint()
+    h.writeConfig({
+      ...configOf({ ...ownAlpha, append_system_prompt_file: promptPath('alpha-moved.md') }, bravo!, ownCharlie),
+      system_prompt_mode: 'bogus',
+    })
+    await run.ticks.ticks(3)
+    assertNoLeak(run.captured())
+    expect(h.pendingLines()![0]).toStartWith('INVALID: ')
+    expect(run.since(invalid)).toEqual(pendingWritten([expect.stringMatching(new RegExp(`^\\[slack\\] ${RELOAD_INVALID}: `))]))
+    expect(run.promptFileChecks).toEqual([])
+    expectNoPostNoLeak(run)
+  })
+
+  test('a check that throws is logged once and previewed as not checked; a pass that gathers every fact rewrites the file unlogged and re-arms the line', async () => {
+    const CONTENT = 'operator prompt body that no log line may show'
+    let checkFails = false
+    const { run, personas } = await running(['alpha'], {
+      operatorPromptFileProblem: (path, check) => {
+        if (checkFails) throw new Error('the prompt file check failed')
+        return check(path)
+      },
+    })
+    const path = promptPath('alpha.md')
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, CONTENT)
+    // Pinned by its prefix, the file's role and path, and its closing clause, not the whole sentence.
+    const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const cannotCheck = expect.stringMatching(
+      new RegExp(`^\\[slack\\] reload: cannot check the append_system_prompt_file ${escape(JSON.stringify(path))}: .*; the preview says it could not be checked$`),
+    )
+    checkFails = true
+    const cp = run.checkpoint()
+
+    h.writeConfig(configOf({ ...personas[0]!, append_system_prompt_file: path }))
+    await run.ticks.ticks(10)
+
+    assertNoLeak(run.captured())
+    expect(h.pendingLines()).toEqual([previewHeader({ inPlace: 1 }), ownPromptFileLine('alpha', FACT_UNKNOWN)])
+    expect(run.since(cp)).toEqual(pendingWritten([cannotCheck, ...loggedPreview()]))
+    expect(run.logs.some((line) => line.includes(CONTENT))).toBe(false)
+    expect(h.readPendingText()).not.toContain(CONTENT)
+
+    // Gathered again: the file is readable, so the warning goes, with a rewrite and no log line.
+    checkFails = false
+    const good = run.checkpoint()
+    await run.ticks.ticks(3)
+    expect(run.since(good)).toEqual({ ...NO_RUN_ACTIVITY, writes: [{ path: h.paths.pending, ok: true }] })
+    expect(h.pendingLines()).toEqual([previewHeader({ inPlace: 1 }), ownPromptFileLine('alpha', undefined)])
+
+    // Failing again after a good pass is logged again, once.
+    checkFails = true
+    const again = run.checkpoint()
+    await run.ticks.ticks(3)
+    expect(run.since(again)).toEqual({ ...NO_RUN_ACTIVITY, logs: [cannotCheck], writes: [{ path: h.paths.pending, ok: true }] })
+    expect(h.pendingLines()).toEqual([previewHeader({ inPlace: 1 }), ownPromptFileLine('alpha', FACT_UNKNOWN)])
+    expect(run.logsOf('reload').filter((l) => l.includes('detection check failed'))).toEqual([])
+    expect(run.previewEmissionCount()).toBe(1)
+    expectNoPostNoLeak(run)
+  })
+
+  test('one confirmation applies a pending change with the warning, next launch with no lifecycle call; the applying pass checks the confirmed path, and a later pass with nothing pending checks nothing', async () => {
+    const { run, personas } = await running(['alpha'], { operatorPromptFileProblem: productionCheck })
+    const path = promptPath('alpha.md')
+    const configBytes = h.writeConfig(configOf({ ...personas[0]!, append_system_prompt_file: path }))
+    await run.ticks.tick()
+    assertNoLeak(run.captured())
+    expect(h.pendingLines()).toEqual([previewHeader({ inPlace: 1 }), ownPromptFileLine('alpha', configReadFailurePredicate('ENOENT'))])
+    const asked = run.promptFileChecks.length
+    const cp = run.checkpoint()
+
+    await (await run.confirmPending()).applying
+
+    // The confirming tick's pass, then the applying pass over the confirmed bytes: once each.
+    expect(run.promptFileChecks.slice(asked)).toEqual([path, path])
+    expect(run.logsOf(RELOAD_APPLIED)).toEqual([appliedLogged({ inPlace: 1 })])
+    expect(h.readRecord()).toEqual(configBytes)
+    expect(h.pendingExists()).toBe(false)
+    expect(existsSync(h.paths.apply)).toBe(false)
+    // A prompt-key change is next-launch: the persona keeps its instance, with no per-persona call.
+    expect(run.since(cp).lifecycle.filter((record) => record.key === h.key('alpha'))).toEqual([])
+
+    const settled = run.promptFileChecks.length
+    const later = run.checkpoint()
+    await run.ticks.ticks(3)
+    expect(run.promptFileChecks.slice(settled)).toEqual([])
+    expect(run.since(later)).toEqual(NO_RUN_ACTIVITY)
     expectNoPostNoLeak(run)
   })
 })

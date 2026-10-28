@@ -7,7 +7,9 @@
  * keys, the Shared Prompt File from the applied top-level keys, the returned
  * warning lines, one read per server-wide path, the protected write of both
  * files and `PromptFileWriteError`); `openOperatorPromptFile`'s every answer
- * with its descriptor closed; and the server-start `writeSharedPromptFile`.
+ * with its descriptor closed; the reload plan's `operatorPromptFileProblem`
+ * (the opener's answer unchanged, closed without reading); and the
+ * server-start `writeSharedPromptFile`.
  * Each case drives a module entry with a temp state directory, and the
  * `PersonaConfigFs` seam where a failure must be injected. A real FIFO runs
  * in a bounded child process, so a blocking open fails instead of hanging.
@@ -29,6 +31,7 @@ import {
   PromptFileWriteError,
   botSystemPromptPath,
   openOperatorPromptFile,
+  operatorPromptFileProblem,
   personaPromptFileUnreadableLine,
   preparePersonaPromptFiles,
   serverWidePromptFileUnreadableLine,
@@ -36,7 +39,7 @@ import {
   type PromptFilePersona,
   type SharedPromptKeys,
 } from '../src/bot-system-prompt.ts'
-import { DEFAULT_PERSONA_CONFIG_FS, MAX_RELOAD_FILE_BYTES, type PersonaConfig, type PersonaConfigFs } from '../src/config.ts'
+import { DEFAULT_PERSONA_CONFIG_FS, MAX_RELOAD_FILE_BYTES, configReadFailurePredicate, type PersonaConfig, type PersonaConfigFs } from '../src/config.ts'
 import { personaPromptFilePath } from '../src/persona-identity.ts'
 import { FACT_UNKNOWN } from '../src/reload-plan.ts'
 import { makeMultiPersonaConfig, type PersonaSpec } from './test-helpers/persona-config.ts'
@@ -393,6 +396,63 @@ describe('openOperatorPromptFile', () => {
   })
 })
 
+// ---------------------------------------------------------------------------
+// The reload plan's check of an Operator Prompt File (SR-7.5)
+// ---------------------------------------------------------------------------
+
+describe('operatorPromptFileProblem', () => {
+  type Op = 'open' | 'fstat' | 'close'
+  // Rows: label, the path under test and any fault on it, the expected answer, the expected operations on that path.
+  test.each<[string, (d: string) => { path: string; fault?: Omit<Fault, 'path'> }, () => string | typeof FACT_UNKNOWN | undefined, Op[]]>([
+    ['a readable regular file is readable', () => ({ path: operatorFile('operator.md', 'OPERATOR TEXT') }), () => undefined, ['open', 'fstat', 'close']],
+    ['a missing path', (d) => ({ path: join(d, 'nope.md') }), () => configReadFailurePredicate('ENOENT'), ['open']],
+    ['an open failing with EACCES', () => ({ path: operatorFile('operator.md', 'x'), fault: { open: errno('EACCES') } }), () => configReadFailurePredicate('EACCES'), ['open']],
+    ['a directory', (d) => ({ path: d }), () => OPERATOR_PROMPT_FILE_NOT_REGULAR, ['open', 'fstat', 'close']],
+    ['an injected FIFO or device (fstat neither file nor directory)', () => ({ path: operatorFile('operator.md', 'x'), fault: { notRegular: true } }), () => OPERATOR_PROMPT_FILE_NOT_REGULAR, ['open', 'fstat', 'close']],
+    ['an open throwing an Error with no code', () => ({ path: operatorFile('operator.md', 'x'), fault: { open: new Error('no code') } }), () => FACT_UNKNOWN, ['open']],
+  ])('%s: the opener\'s answer, unchanged; never read, and every descriptor closed once', (_label, setup, expected, ops) => {
+    const { path, fault } = setup(dir)
+    const seam = recordingFs(fault === undefined ? undefined : { path, ...fault })
+    expect(operatorPromptFileProblem(path, seam.io)).toBe(expected())
+    expect(seam.ops).toEqual(ops.map((op) => ({ op, path })))
+    expect(seam.stillOpen()).toEqual([])
+  })
+
+  test('the default file system answers the same without a seam', () => {
+    expect(operatorPromptFileProblem(operatorFile('operator.md', 'OPERATOR TEXT'))).toBeUndefined()
+    expect(operatorPromptFileProblem(missing('nope.md'))).toBe(configReadFailurePredicate('ENOENT'))
+    expect(operatorPromptFileProblem(dir)).toBe(OPERATOR_PROMPT_FILE_NOT_REGULAR)
+  })
+
+  test.each([
+    ['a readable file', false, undefined],
+    ['an injected FIFO or device', true, OPERATOR_PROMPT_FILE_NOT_REGULAR],
+  ] as const)('a close that throws on %s neither changes the answer nor is thrown', (_label, notRegular, expected) => {
+    const path = operatorFile('operator.md', 'OPERATOR TEXT')
+    const seam = recordingFs(notRegular ? { path, notRegular } : undefined)
+    const io: PersonaConfigFs = { ...seam.io, closeFile: (fd) => { seam.io.closeFile(fd); throw errno('EIO') } }
+    let answer: unknown = 'unset'
+    expect(() => { answer = operatorPromptFileProblem(path, io) }).not.toThrow()
+    expect(answer).toBe(expected)
+    expect(seam.ops).toEqual([{ op: 'open', path }, { op: 'fstat', path }, { op: 'close', path }])
+    expect(seam.stillOpen()).toEqual([])
+  })
+
+  test('a fresh import opens, reads, writes and creates no file', async () => {
+    const spies = (['openSync', 'readFileSync', 'writeFileSync', 'mkdirSync', 'readdirSync', 'statSync'] as const)
+      .map((name) => spyOn(fs, name))
+    let fresh: typeof import('../src/bot-system-prompt.ts')
+    try {
+      fresh = (await import(`../src/bot-system-prompt.ts?operator-prompt-file-problem-import=${Date.now()}`)) as typeof import('../src/bot-system-prompt.ts')
+      for (const spy of spies) expect(spy).not.toHaveBeenCalled()
+    } finally {
+      for (const spy of spies) spy.mockRestore()
+    }
+    expect(fresh.operatorPromptFileProblem).not.toBe(operatorPromptFileProblem)
+    expect(fs.readdirSync(stateDir)).toEqual([])
+  })
+})
+
 describe('preparePersonaPromptFiles: reading through the opener', () => {
   test('a readable own file is opened, checked, read and closed', () => {
     const own = operatorFile('own.md', 'OWN TEXT')
@@ -428,7 +488,7 @@ describe('preparePersonaPromptFiles: reading through the opener', () => {
     }
   })
 
-  test.skipIf(!mkfifoAvailable())('a real FIFO with no writer as an own file: the opener refuses it and the preparer returns at once with the Tag Description only (child process, 10 s bound; skipped where mkfifo is unavailable)', () => {
+  test.skipIf(!mkfifoAvailable())("a real FIFO with no writer as an own file: the opener refuses it, the preview's check answers not a regular file, and the preparer returns at once with the Tag Description only (child process, 10 s bound; skipped where mkfifo is unavailable)", () => {
     const fifo = join(dir, 'own.fifo')
     makeFifo(fifo)
     const home = join(dir, 'home')
@@ -437,8 +497,9 @@ describe('preparePersonaPromptFiles: reading through the opener', () => {
     const modulePath = join(import.meta.dir, '..', 'src', 'bot-system-prompt.ts')
     const script = `const m = await import(${JSON.stringify(modulePath)})
       const opened = m.openOperatorPromptFile(${JSON.stringify(fifo)})
+      const problem = m.operatorPromptFileProblem(${JSON.stringify(fifo)})
       const lines = m.preparePersonaPromptFiles(${JSON.stringify(persona)}, { system_prompt_mode: 'none' }, ${JSON.stringify(stateDir)})
-      console.log(JSON.stringify({ opened, lines }))`
+      console.log(JSON.stringify({ opened, problem, lines }))`
     const child = spawnSync(process.execPath, ['-e', script], {
       timeout: 10_000,
       encoding: 'utf-8',
@@ -449,6 +510,7 @@ describe('preparePersonaPromptFiles: reading through the opener', () => {
     expect(child.stderr).toBe('')
     expect(JSON.parse(child.stdout.trim())).toEqual({
       opened: { ok: false, problem: OPERATOR_PROMPT_FILE_NOT_REGULAR },
+      problem: OPERATOR_PROMPT_FILE_NOT_REGULAR,
       lines: [personaPromptFileUnreadableLine(NAME, KEY, fifo)],
     })
     expect(personaText()).toBe(FIXED_TAG)
