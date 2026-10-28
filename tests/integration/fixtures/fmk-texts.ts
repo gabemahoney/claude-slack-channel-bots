@@ -1101,6 +1101,18 @@
  *                                 derivation the spawn labels and the collision
  *                                 ladder's `config_dir` comparison share)
  *
+ * The prompt files (test-4 and test-28; b.o7f SR-4.1, SR-4.6):
+ *   TAG_DESCRIPTION               src/tag-description.ts, the text every prompt file
+ *                                 opens with
+ *   personaKey <name>             src/persona-identity.ts, the key of the persona
+ *                                 named <name>
+ *   personaPromptFilePath <state-dir> <key>
+ *                                 src/persona-identity.ts, persona <key>'s Persona
+ *                                 Prompt File in the state directory <state-dir>
+ *   botSystemPromptPath <state-dir>
+ *                                 src/bot-system-prompt.ts, the Shared Prompt File in
+ *                                 the state directory <state-dir>
+ *
  * An entry is one `Entry` in `ENTRIES`: its argument synopsis, the export it
  * prints and a `print` function from its arguments to the value. Constants
  * use `constantEntry`; a builder entry checks its own arguments with
@@ -3101,6 +3113,17 @@ const ARGS_ENTRIES: Readonly<Record<string, ArgsEntry>> = {
       const paths = (await fn<(p: string) => { readonly lastApplied: string }>('reload.ts', 'reloadFilePaths'))(configPath)
       return (await fn<(p: object, recordPath: string) => string>('reload-apply.ts', 'renderAppliedLogLine'))(plan, paths.lastApplied)
     },
+  },
+  // The prompt files (test-4 and test-28; b.o7f SR-4.1, SR-4.6).
+  TAG_DESCRIPTION: { args: [], print: () => text('tag-description.ts', 'TAG_DESCRIPTION') },
+  personaKey: { args: ['name'], print: async ([name]) => (await fn<(n: string) => string>('persona-identity.ts', 'personaKey'))(name) },
+  personaPromptFilePath: {
+    args: ['state-dir', 'key'],
+    print: async ([stateDir, key]) => (await fn<(dir: string, k: string) => string>('persona-identity.ts', 'personaPromptFilePath'))(stateDir, key),
+  },
+  botSystemPromptPath: {
+    args: ['state-dir'],
+    print: async ([stateDir]) => (await fn<(dir: string) => string>('bot-system-prompt.ts', 'botSystemPromptPath'))(stateDir),
   },
 }
 

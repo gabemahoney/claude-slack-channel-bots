@@ -505,9 +505,9 @@ retain their existing text excerpts; receipt confirmation has its own line.
 ### `system-prompt-unwritable`
 
 - **Line:** `[slack] system-prompt-unwritable: persona="<name>" (key=<key>) path="<path>" code=<errno>`
-- **Meaning:** CSCB cannot write the shared bot system prompt, so this persona is not launched.
+- **Meaning:** CSCB could not write the persona's prompt file (`bot-system-prompt.<key>.md`) or the shared prompt file (`bot-system-prompt.md`) in the state directory; `path=` names the one that failed. This persona is not launched, and its launch is retried. At server start the line names `server-start` in place of a persona and the shared prompt file; the start goes on, and each launch writes the file again.
 - **Cause:** The state directory or its disk cannot be written.
-- **Fix:** Check the named file, state directory permissions, mount and free space. Launch retries follow the existing backoff; other personas continue.
+- **Fix:** Check the file `path=` names, the state directory's permissions, mount and free space. Launch retries follow the existing backoff; other personas continue. See [A persona's prompt file can't be read at launch](#a-personas-prompt-file-cant-be-read-at-launch) for what the two files hold.
 
 ### `persona-start`
 
@@ -3833,6 +3833,98 @@ registers again with its history. If the new token is refused too, a new
 
 ---
 
+## A persona's prompt file can't be read at launch
+
+Before each launch the server writes two files in the state directory: the
+persona's prompt file, `bot-system-prompt.<key>.md`, which the launch names,
+and the shared prompt file, `bot-system-prompt.md`, which only conversations
+started by an earlier release use. Each holds the tag description, then, with
+`system_prompt_mode` `append`, an operator prompt file: for the persona's file
+its own `append_system_prompt_file` if it sets one, else the top-level one;
+for the shared file always the confirmed top-level one. A persona's own file
+replaces the top-level file and is never added to it. When that operator
+prompt file can't be read, the generated file holds the tag description only,
+the persona still launches, and one of the lines below is logged. A failed
+write of either generated file is
+[`system-prompt-unwritable`](#system-prompt-unwritable) instead.
+
+### The persona's own file
+
+- **Line:**
+
+  ```text
+  [slack] system prompt: persona "<name>" (key=<key>) append_system_prompt_file not readable; its persona prompt file holds the tag description only: <path>
+  ```
+
+  `<path>` is the persona's own `append_system_prompt_file`, `~` expanded and
+  made absolute.
+- **Meaning:** At that launch the persona's own file could not be read, so it
+  launched with the tag description only. The top-level file is never used in
+  its place. Logged once per launch that agent-director carries out or that
+  times out, whatever the launch went through (the collision ladder or a retry
+  spawn); a launch that is refused or fails logs none. Not logged when the persona's
+  `system_prompt_mode`, its own or the inherited one, is `none`: the file is
+  then not read.
+- **Cause:** The file is missing, can't be read by the server's user, or is
+  not a regular file (a directory or a FIFO; the server never waits on a
+  FIFO).
+- **Fix:** Make it a readable regular file; the persona's next launch reads it
+  again. Or point the persona's `append_system_prompt_file` at another file,
+  or remove the key so the persona uses the top-level file. A confirmed change
+  to the key takes effect at the persona's next launch (see
+  [Next-launch and server-wide settings](#next-launch-and-server-wide-settings)).
+
+**A conversation started by an earlier release** still uses the shared prompt
+file when it resumes, because a resume keeps the launch arguments the
+conversation was started with. It gets the tag description plus the top-level
+file (when the top-level `system_prompt_mode` is `append`; with
+`fresh_system_prompt` `false` it keeps the prompt it started with), never the
+persona's own file or own mode, until its next fresh conversation. The line
+above describes the persona's own prompt file, so it can appear while such a
+conversation is unaffected. `agent-director get --instance-id cscb_<key>`
+shows which file the conversation's arguments name.
+
+To give every persona its own prompt file at once, with the operator's
+say-so: set `resume_enabled` to `false` and confirm the change (see
+[Confirming a pending change](#confirming-a-pending-change)), run
+`claude-slack-channel-bots clean_restart`, then set `resume_enabled` back to
+`true` and confirm. Every persona starts a fresh conversation; the old
+conversation context is not kept. This works because `resume_enabled` is a
+server-wide setting: once confirmed it is recorded, the running server keeps
+its current value, and the next server start uses the recorded one (see
+[What a confirmation applies](../../docs/reload.md#what-a-confirmation-applies)).
+`clean_restart` brings the server back on the record, so its bring-up runs
+with `resume_enabled` `false`. Setting it back to `true` likewise takes effect
+at the following server start; until then a persona the server relaunches
+starts fresh too.
+
+### The top-level file
+
+- **Line:**
+
+  ```text
+  [slack] template: append_system_prompt_file not readable, omitting flag: <path>
+  ```
+
+  The `omitting flag` wording is kept as it is: the launch still names its
+  prompt file, which holds the tag description only.
+- **Meaning:** The top-level `append_system_prompt_file` could not be read
+  where it is included: at the launch of a persona that inherits it with its
+  `system_prompt_mode` (own or inherited) `append`, for the shared prompt
+  file, which every launch writes, when the top-level `system_prompt_mode` is
+  `append`, or at server start. Logged at most once per path per launch, and
+  once at server start. Each persona that inherits it, and the shared prompt
+  file, holds the tag description only; a persona with its own file is
+  unaffected.
+- **Cause:** As for the own file, for the top-level key.
+- **Fix:** As for the own file: make it a readable regular file (each next
+  launch reads it again), point the top-level `append_system_prompt_file` at
+  another file, or remove it. A confirmed change takes effect at each
+  inheriting persona's next launch, and at the next launch of any
+  conversation started by an earlier release.
+
+---
+
 ## A persona isn't reminded to reply, or is reminded after opting out
 
 - **Symptom:** a persona finishes responding to a delivered Slack message without a `reply` tool call and no reminder arrives, or a persona with reminders disabled still receives one.
@@ -6992,6 +7084,10 @@ See the `Session connected with CWD "<path>" — no matching persona` and `Sessi
 ### Symptom: A persona doesn't come up or doesn't answer
 
 See [Triage](#triage), [Reading a persona line](#reading-a-persona-line), the [persona diagnostic classes](#persona-diagnostic-classes) and [A persona is down but its instance is still running](#a-persona-is-down-but-its-instance-is-still-running).
+
+### Symptom: A persona ignores its own prompt file or answers without its operator instructions
+
+See [A persona's prompt file can't be read at launch](#a-personas-prompt-file-cant-be-read-at-launch): an unreadable prompt file, or a conversation started by an earlier release, which still uses the shared prompt file.
 
 ### Symptom: Acknowledgement reaction missing or stuck
 

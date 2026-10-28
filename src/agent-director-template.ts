@@ -18,18 +18,17 @@
  * after a confirmed configuration change whose set of effective config
  * directories changed (the reload apply runs it only then, from the change
  * plan's `configDirsChanged`). Only the memory-read `allow` rules follow the
- * new persona set; every other field, the server-wide `agent_args`
- * included, is what the boot install wrote (they take effect at the next
- * start). A rejection is logged in one line and is not fatal, and nothing
+ * new persona set; every other field is what the boot install wrote (they
+ * take effect at the next start). Neither carries `agent_args`: every spawn
+ * passes its own (`buildPersonaAgentArgs`, built here and used by the
+ * session manager's spawn params). A rejection is logged in one line and is not fatal, and nothing
  * retries it: the rules stay as last installed until the next refresh or
  * start.
  *
  * SPDX-License-Identifier: MIT
  */
 
-import * as fs from 'node:fs'
-import { botSystemPromptPath } from './bot-system-prompt.ts'
-import { MCP_SERVER_NAME, resolveServerStateDir } from './config.ts'
+import { MCP_SERVER_NAME } from './config.ts'
 import { homedir } from 'node:os'
 import { posix as pathPosix } from 'node:path'
 import type { MakeTemplateParams, MakeTemplateResult } from 'agent-director'
@@ -40,7 +39,7 @@ import {
 import { getClient, DEFAULT_TEMPLATE_NAME } from './agent-director-client.ts'
 import { recordStartupError } from './startup-errors.ts'
 import type { PersonaConfig } from './config.ts'
-import { effectiveClaudeConfigDirs } from './persona-identity.ts'
+import { effectiveClaudeConfigDirs, personaPromptFilePath } from './persona-identity.ts'
 import { describeLogMessage, describeThrownValue, isSafeIdentifier } from './persona-connection-errors.ts'
 
 // ---------------------------------------------------------------------------
@@ -50,10 +49,6 @@ import { describeLogMessage, describeThrownValue, isSafeIdentifier } from './per
 export interface TemplateInstallDeps {
   /** Hook that returns the live singleton Client. */
   getClient: () => unknown
-  /** Legacy install dependency, retained for callers; composition owns file reads. */
-  accessSync: (path: string, mode?: number) => void
-  /** Hook for diagnostic stderr lines (single line, no trailing newline appended). */
-  stderrWrite: (msg: string) => void
   /** Startup-error sink (same shape as recordStartupError). */
   recordStartupError: typeof recordStartupError
   /** Process exit hook. */
@@ -62,14 +57,6 @@ export interface TemplateInstallDeps {
 
 const prodDeps: TemplateInstallDeps = {
   getClient: () => getClient(),
-  accessSync: (p, mode) => fs.accessSync(p, mode),
-  stderrWrite: (msg) => {
-    try {
-      process.stderr.write(msg + '\n')
-    } catch {
-      // best-effort diagnostic; never escalate
-    }
-  },
   recordStartupError,
   exit: (code) => process.exit(code),
 }
@@ -129,28 +116,27 @@ export function deriveMemoryReadAllowRules(personaConfig: PersonaConfig, home: s
 export const REPLY_TOOL_ALLOW_RULE = `mcp__${MCP_SERVER_NAME}__reply`
 
 /**
- * Build the `MakeTemplateParams` for the slack-channel-bot template per
+ * The `agent_args` every plain and reuse spawn of persona `key` passes
+ * (agent-director replaces the template's wholesale with a call's own):
+ * MCP tools without channel arguments, the persona's own Persona Prompt File
+ * (`personaPromptFilePath(stateDir, key)`), the durable reply pre-allow, then
+ * `--system-prompt-snapshot off` unless `fresh_system_prompt` is exactly
+ * `false`; a configuration without the field gets the pair. It does not
+ * depend on `system_prompt_mode` or on dry run. No memory-read rule.
  * Exported for direct testing.
- *
- * MCP tools without channel arguments, and one
- * mandatory appended prompt file shared by every persona.
- *
- * Then appends `--system-prompt-snapshot off` unless
- * `fresh_system_prompt` is exactly `false`; a configuration without the field
- * gets the pair. It does not depend on `system_prompt_mode`, on the append
- * file probe or on dry run, and is always the last two elements.
  */
-export function buildTemplateParams(
-  personaConfig: PersonaConfig,
-  deps?: Partial<TemplateInstallDeps>,
-): MakeTemplateParams {
+export function buildPersonaAgentArgs(
+  key: string,
+  config: Pick<PersonaConfig, 'mcp_config_path' | 'fresh_system_prompt'>,
+  stateDir: string,
+): string[] {
   const agent_args: string[] = [
     '--mcp-config',
-    personaConfig.mcp_config_path,
+    config.mcp_config_path,
   ]
 
-  // the shared composed file is mandatory in every mode.
-  agent_args.push('--append-system-prompt-file', botSystemPromptPath(resolveServerStateDir()))
+  // the persona's generated prompt file is mandatory in every mode.
+  agent_args.push('--append-system-prompt-file', personaPromptFilePath(stateDir, key))
 
   // AD preserves agent_args on resume, but not the template's allow overlay.
   agent_args.push('--allowedTools', REPLY_TOOL_ALLOW_RULE)
@@ -158,10 +144,21 @@ export function buildTemplateParams(
   // last, after the mandatory composed prompt, so a
   // resumed or restarted bot reloads the current system prompt file and
   // CLAUDE.md. Only a `fresh_system_prompt` of exactly `false` leaves it out.
-  if (personaConfig.fresh_system_prompt !== false) {
+  if (config.fresh_system_prompt !== false) {
     agent_args.push('--system-prompt-snapshot', 'off')
   }
+  return agent_args
+}
 
+/**
+ * Build the `MakeTemplateParams` for the slack-channel-bot template.
+ * Exported for direct testing.
+ *
+ * It carries no `agent_args`: every CSCB spawn passes its own
+ * (`buildPersonaAgentArgs`), and agent-director replaces the template's
+ * wholesale.
+ */
+export function buildTemplateParams(personaConfig: PersonaConfig): MakeTemplateParams {
   return {
     name: DEFAULT_TEMPLATE_NAME,
     relay_mode: 'on',
@@ -202,7 +199,6 @@ export function buildTemplateParams(
     // holds innocuous markdown notes — and NEVER the config-dir root.
     allow: [REPLY_TOOL_ALLOW_RULE, ...deriveMemoryReadAllowRules(personaConfig)],
     agent: 'claude',
-    agent_args,
     overwrite: true,
     // `extra_env` is omitted: no installation-wide env-var source in today's
     // config schema. Per-persona CLAUDE_CONFIG_DIR and CSCB_CRONTABLE_PATH,
@@ -220,9 +216,8 @@ export function buildTemplateParams(
 /** What the boot install wrote: agent-director's result and the params it installed. */
 export interface InstalledTemplate extends MakeTemplateResult {
   /**
-   * The params the boot install passed to `makeTemplate`: its server-wide
-   * arguments (`agent_args`, with or without the append-system-prompt flag
-   * as the boot probe decided) are what every apply-time refresh keeps.
+   * The params the boot install passed to `makeTemplate` (no `agent_args`):
+   * every apply-time refresh keeps all of them but `allow`.
    */
   params: MakeTemplateParams
 }
@@ -267,7 +262,7 @@ function untypedMessage(err: unknown): string {
  * Install the slack-channel-bot template at boot. Fatal on any rejection
  * from `client.makeTemplate(...)`. Resolves with agent-director's result and
  * the params it installed (`InstalledTemplate`), which the apply-time
- * refresh keeps its server-wide arguments from.
+ * refresh keeps every field but `allow` from.
  */
 export async function installSlackChannelBotTemplate(
   personaConfig: PersonaConfig,
@@ -277,7 +272,7 @@ export async function installSlackChannelBotTemplate(
   const client = d.getClient() as {
     makeTemplate: (p: MakeTemplateParams) => Promise<MakeTemplateResult>
   }
-  const params = buildTemplateParams(personaConfig, deps)
+  const params = buildTemplateParams(personaConfig)
   try {
     return { ...(await client.makeTemplate(params)), params }
   } catch (err) {
@@ -318,9 +313,8 @@ export type TemplateRefreshResult =
  * the boot install's derivation, so the rule shape and its per-project
  * memory scope are the same, never a config-dir root). The reply-tool allow
  * rule is kept alongside them. Every other field is
- * `installed`'s: `agent_args` keeps the start-time MCP config and
- * system-prompt flags (the append file is not probed again), and `name`,
- * `label`, `deny` and `relay_mode` are unchanged. `applied`'s server-wide
+ * `installed`'s: `name`, `label`, `deny`, `relay_mode` and `agent` are
+ * unchanged, and, as there, no `agent_args` is written. `applied`'s server-wide
  * values are not read. Always overwrites. The caller decides when to refresh
  * (the apply: when the change plan's `configDirsChanged`); this makes the
  * call every time it is asked.

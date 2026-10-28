@@ -1,19 +1,42 @@
-/** Shared appended system prompt, regenerated before launches. */
+/**
+ * The generated system-prompt files, regenerated before launches.
+ *
+ * - Persona Prompt File (`personaPromptFilePath`, `bot-system-prompt.<key>.md`):
+ *   one per persona, named by every plain and reuse spawn of it. The Tag
+ *   Description, then the persona's Effective Operator Prompt File when its
+ *   Effective `system_prompt_mode` is `append`.
+ * - Shared Prompt File (`botSystemPromptPath`, `bot-system-prompt.md`): the
+ *   Tag Description, then the applied top-level Operator Prompt File when the
+ *   applied top-level mode is `append`. Only conversations started by an
+ *   earlier release name it.
+ *
+ * `preparePersonaPromptFiles` writes both before a Launch Call and returns
+ * its warning lines; `createLaunchPromptPreparer` builds the one production
+ * launch preparer over it, which the server and both integration drivers
+ * install; `writeSharedPromptFile` is the server-start write.
+ * Every Operator Prompt File is opened through `openOperatorPromptFile` and
+ * read only through its descriptor. No import-time I/O.
+ */
 import * as fs from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import type { PersonaConfig } from './config.ts'
+import {
+  DEFAULT_PERSONA_CONFIG_FS,
+  configReadFailurePredicate,
+  readErrnoCode,
+  type Persona,
+  type PersonaConfig,
+  type PersonaConfigFs,
+} from './config.ts'
+import { SYSTEM_PROMPT_UNWRITABLE, buildDeliveryDiagnostic, queueErrorCode } from './persona-diagnostics.ts'
+import { personaPromptFilePath, renderPersonaRef } from './persona-identity.ts'
+import { FACT_UNKNOWN, type FactUnknown } from './reload-plan.ts'
+import { redactSlackLogText } from './slack-log-redaction.ts'
 import { TAG_DESCRIPTION } from './tag-description.ts'
 
 export const BOT_SYSTEM_PROMPT_FILENAME = 'bot-system-prompt.md'
 export function botSystemPromptPath(stateDir: string): string {
   return join(stateDir, BOT_SYSTEM_PROMPT_FILENAME)
-}
-
-export interface BotSystemPromptDeps {
-  readFile: (path: string) => string
-  writeFile: (path: string, content: string) => void
-  log: (line: string) => void
 }
 
 /** A unique, exclusively created 0600 sibling; rename never follows a stale target symlink. */
@@ -27,27 +50,287 @@ function writeProtectedPrompt(path: string, content: string): void {
   }
 }
 
-/** Throws on any write failure, even if an old readable prompt remains. No import-time I/O. */
-export function prepareBotSystemPrompt(
-  config: Pick<PersonaConfig, 'system_prompt_mode' | 'append_system_prompt_file'>,
-  stateDir: string,
-  overrides: Partial<BotSystemPromptDeps> = {},
-): string {
-  const d: BotSystemPromptDeps = {
-    readFile: path => fs.readFileSync(path, 'utf8'),
-    writeFile: writeProtectedPrompt,
-    log: line => console.error(line),
-    ...overrides,
+// ---------------------------------------------------------------------------
+// Opening an Operator Prompt File
+// ---------------------------------------------------------------------------
+
+/** The problem of an Operator Prompt File that opens but is a FIFO, directory, device or socket. */
+export const OPERATOR_PROMPT_FILE_NOT_REGULAR = 'is not a regular file'
+
+/**
+ * An opened Operator Prompt File (its descriptor, already found to be a
+ * regular file), or what is wrong with it: a predicate after the file's name
+ * (`does not exist`, `cannot be read (<code>)`, `is not a regular file`), or
+ * `FACT_UNKNOWN` when the failure carried no errno code.
+ */
+export type OperatorPromptFileOpen = { ok: true; fd: number } | { ok: false; problem: string | FactUnknown }
+
+function closeQuietly(io: PersonaConfigFs, fd: number): void {
+  try { io.closeFile(fd) } catch { /* the descriptor is gone either way */ }
+}
+
+/** A thrown open or fstat failure as a problem: worded from its safe errno code, or not known without one. */
+function thrownOpenProblem(err: unknown): string | FactUnknown {
+  try {
+    if (typeof err !== 'object' || err === null || !('code' in err)) return FACT_UNKNOWN
+    return configReadFailurePredicate(readErrnoCode(err))
+  } catch {
+    return FACT_UNKNOWN
   }
-  let content = TAG_DESCRIPTION
-  if (config.system_prompt_mode === 'append' && config.append_system_prompt_file !== undefined) {
-    try {
-      content += '\n\n' + d.readFile(config.append_system_prompt_file)
-    } catch {
-      d.log(`[slack] template: append_system_prompt_file not readable, omitting flag: ${config.append_system_prompt_file}`)
+}
+
+/**
+ * Open an Operator Prompt File read-only and non-blocking (`fs.openFile`, as
+ * `DEFAULT_PERSONA_CONFIG_FS` opens), so a FIFO never waits for a writer, and
+ * check with `fs.fstatFile` that it is a regular file. A non-regular file is
+ * closed and answers `OPERATOR_PROMPT_FILE_NOT_REGULAR`; a failed open or
+ * fstat answers `configReadFailurePredicate` of its safe errno code, or
+ * `FACT_UNKNOWN` for a throw with no `code`, closing any descriptor it
+ * opened. There is no size cap. Never throws. The caller closes an `ok`
+ * descriptor with the same `fs.closeFile`.
+ */
+export function openOperatorPromptFile(
+  path: string,
+  fileSystem: Partial<PersonaConfigFs> = DEFAULT_PERSONA_CONFIG_FS,
+): OperatorPromptFileOpen {
+  const io: PersonaConfigFs = { ...DEFAULT_PERSONA_CONFIG_FS, ...fileSystem }
+  let fd: number
+  try {
+    fd = io.openFile(path)
+  } catch (err) {
+    return { ok: false, problem: thrownOpenProblem(err) }
+  }
+  try {
+    if (io.fstatFile(fd).isFile()) return { ok: true, fd }
+    closeQuietly(io, fd)
+    return { ok: false, problem: OPERATOR_PROMPT_FILE_NOT_REGULAR }
+  } catch (err) {
+    closeQuietly(io, fd)
+    return { ok: false, problem: thrownOpenProblem(err) }
+  }
+}
+
+/** The whole file as UTF-8, read through the opener's descriptor; undefined when it is unreadable. */
+function readOperatorPromptFile(path: string, io: PersonaConfigFs): string | undefined {
+  const opened = openOperatorPromptFile(path, io)
+  if (!opened.ok) return undefined
+  try {
+    return io.readFileFd(opened.fd, Infinity).toString('utf8')
+  } catch {
+    return undefined
+  } finally {
+    closeQuietly(io, opened.fd)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Warning lines
+// ---------------------------------------------------------------------------
+
+/** A persona's own `append_system_prompt_file` could not be read: its Persona Prompt File holds the Tag Description only. */
+export function personaPromptFileUnreadableLine(name: string, key: string, path: string): string {
+  return `[slack] system prompt: persona ${renderPersonaRef(name, key)} append_system_prompt_file not readable; its persona prompt file holds the tag description only: ${path}`
+}
+
+/** The server-wide `append_system_prompt_file` could not be read: the files that include it omit it. */
+export function serverWidePromptFileUnreadableLine(path: string): string {
+  return `[slack] template: append_system_prompt_file not readable, omitting flag: ${path}`
+}
+
+// ---------------------------------------------------------------------------
+// Writing the files
+// ---------------------------------------------------------------------------
+
+/** A prompt file could not be written: `path` names it, `cause` is the write's own error. */
+export class PromptFileWriteError extends Error {
+  readonly path: string
+  override readonly cause: unknown
+
+  constructor(path: string, cause: unknown) {
+    super(`could not write the prompt file ${path}`)
+    this.name = 'PromptFileWriteError'
+    this.path = path
+    this.cause = cause
+  }
+}
+
+/**
+ * The `system-prompt-unwritable` line of a failed preparation or server-start
+ * write for `key`: `path=` names the file of a `PromptFileWriteError` (else
+ * the Shared Prompt File), and `code=` is the redacted code of its cause
+ * (else of `err`).
+ */
+export function promptFileFailureLine(key: string, err: unknown, stateDir: string): string {
+  const failed = err instanceof PromptFileWriteError
+  const path = failed ? err.path : botSystemPromptPath(stateDir)
+  const code = redactSlackLogText(queueErrorCode(failed ? err.cause : err))
+  return buildDeliveryDiagnostic(SYSTEM_PROMPT_UNWRITABLE, key, `path=${JSON.stringify(path)} code=${code}`)
+}
+
+/** Test seams of the prompt-file writers; production passes none. */
+export type PromptFileOverrides = Partial<{ fs: Partial<PersonaConfigFs>; writeFile: (path: string, content: string) => void }>
+
+/** The applied top-level prompt keys the Shared Prompt File is built from. */
+export type SharedPromptKeys = Pick<PersonaConfig, 'system_prompt_mode' | 'append_system_prompt_file'>
+
+/** The `Persona` fields a Persona Prompt File is built from. */
+export type PromptFilePersona = Pick<Persona, 'name' | 'key' | 'system_prompt_mode' | 'append_system_prompt_file' | 'own_settings'>
+
+/**
+ * One preparation's reads of server-wide Operator Prompt Files: each distinct
+ * path is read at most once, and each unreadable path gives one warning line,
+ * in first-read order.
+ */
+function serverWideReads(io: PersonaConfigFs): { read: (path: string) => string | undefined; lines: string[] } {
+  const reads = new Map<string, string | undefined>()
+  const lines: string[] = []
+  return {
+    read: (path) => {
+      if (reads.has(path)) return reads.get(path)
+      const text = readOperatorPromptFile(path, io)
+      reads.set(path, text)
+      if (text === undefined) lines.push(serverWidePromptFileUnreadableLine(path))
+      return text
+    },
+    lines,
+  }
+}
+
+function withOperatorText(text: string | undefined): string {
+  return text === undefined ? TAG_DESCRIPTION : `${TAG_DESCRIPTION}\n\n${text}`
+}
+
+function sharedPromptContent(shared: SharedPromptKeys, read: (path: string) => string | undefined): string {
+  const file = shared.append_system_prompt_file
+  return withOperatorText(shared.system_prompt_mode === 'append' && file !== undefined ? read(file) : undefined)
+}
+
+function writePromptFile(writeFile: (path: string, content: string) => void, path: string, content: string): void {
+  try {
+    writeFile(path, content)
+  } catch (err) {
+    throw new PromptFileWriteError(path, err)
+  }
+}
+
+/**
+ * Write `persona`'s Persona Prompt File, then the Shared Prompt File, each
+ * with the protected write, before a Launch Call, and return the warning
+ * lines without logging them (the caller logs them once per Launch).
+ *
+ * The Persona Prompt File holds the Tag Description, then, when the persona's
+ * Effective `system_prompt_mode` is `append` and it has an Effective
+ * `append_system_prompt_file`, a blank line and that file's content. With
+ * Effective mode `none` no file is opened. An unreadable own file gives the
+ * Tag Description only and one `personaPromptFileUnreadableLine`, never the
+ * server-wide file; an unreadable inherited file gives the Tag Description
+ * only and the server-wide line.
+ *
+ * The Shared Prompt File is built from `shared`, the applied configuration's
+ * top-level keys. Each distinct server-wide path is read once, and each
+ * unreadable one gives one `serverWidePromptFileUnreadableLine` whichever
+ * files omit it. Lines come own-file line first, then server-wide lines in
+ * first-read order.
+ *
+ * Throws `PromptFileWriteError` naming the file whose write failed first; the
+ * other file may then be left unwritten. Deletes no file.
+ */
+export function preparePersonaPromptFiles(
+  persona: PromptFilePersona,
+  shared: SharedPromptKeys,
+  stateDir: string,
+  overrides: PromptFileOverrides = {},
+): string[] {
+  const io: PersonaConfigFs = { ...DEFAULT_PERSONA_CONFIG_FS, ...overrides.fs }
+  const writeFile = overrides.writeFile ?? writeProtectedPrompt
+  const serverWide = serverWideReads(io)
+  const ownLines: string[] = []
+  let personaText: string | undefined
+  const file = persona.append_system_prompt_file
+  if (persona.system_prompt_mode === 'append' && file !== undefined) {
+    if (persona.own_settings.append_system_prompt_file) {
+      personaText = readOperatorPromptFile(file, io)
+      if (personaText === undefined) ownLines.push(personaPromptFileUnreadableLine(persona.name, persona.key, file))
+    } else {
+      personaText = serverWide.read(file)
     }
   }
-  const path = botSystemPromptPath(stateDir)
-  d.writeFile(path, content)
-  return path
+  const sharedContent = sharedPromptContent(shared, serverWide.read)
+  writePromptFile(writeFile, personaPromptFilePath(stateDir, persona.key), withOperatorText(personaText))
+  writePromptFile(writeFile, botSystemPromptPath(stateDir), sharedContent)
+  return [...ownLines, ...serverWide.lines]
+}
+
+/**
+ * The server-start write: the Shared Prompt File only, from `shared`, as
+ * `preparePersonaPromptFiles` builds it. Logs the server-wide warning line
+ * through `log` (default `console.error`); throws `PromptFileWriteError` on a
+ * failed write.
+ */
+export function writeSharedPromptFile(
+  shared: SharedPromptKeys,
+  stateDir: string,
+  overrides: PromptFileOverrides & Partial<{ log: (line: string) => void }> = {},
+): void {
+  const io: PersonaConfigFs = { ...DEFAULT_PERSONA_CONFIG_FS, ...overrides.fs }
+  const writeFile = overrides.writeFile ?? writeProtectedPrompt
+  const log = overrides.log ?? ((line: string) => console.error(line))
+  const serverWide = serverWideReads(io)
+  const content = sharedPromptContent(shared, serverWide.read)
+  for (const line of serverWide.lines) log(line)
+  writePromptFile(writeFile, botSystemPromptPath(stateDir), content)
+}
+
+// ---------------------------------------------------------------------------
+// The launch preparer
+// ---------------------------------------------------------------------------
+
+/** The `Persona` fields the launch preparer reads; a `Persona` fits. */
+export type LaunchPromptPersona = PromptFilePersona & Pick<Persona, 'claude_config_dir'>
+
+/** What `createLaunchPromptPreparer` builds the launch preparer over. */
+export interface LaunchPromptPreparerDeps {
+  /** The applied configuration's top-level prompt keys. Read at every call; `undefined` until the start resolved. */
+  appliedConfig: () => SharedPromptKeys | undefined
+  stateDir: string
+  removeLegacyReplyHooks: (dirs: readonly (string | undefined)[]) => void
+  /** Receives the `system-prompt-unwritable` line of a failed preparation. */
+  log: (line: string) => void
+  /** Passed through to `preparePersonaPromptFiles`; production passes none. */
+  promptOverrides?: PromptFileOverrides
+}
+
+/** The launch preparer, with the state directory it writes both files into. */
+export type LaunchPromptPreparer = ((persona: LaunchPromptPersona) => string[]) & { readonly stateDir: string }
+
+/**
+ * The production launch preparer, installed with the session manager's
+ * `setSystemPromptPreparer` by the server and both integration drivers.
+ * Creating it does no I/O. Before each Launch Call it removes the persona's
+ * legacy reply hooks from its claude_config_dir, then writes the persona's
+ * Persona Prompt File, from the passed `persona`'s Effective prompt keys,
+ * and the Shared Prompt File, from `deps.appliedConfig()` read at that call
+ * (`preparePersonaPromptFiles`), and returns the warning lines without
+ * logging them. Any failure (the cleanup, no applied configuration yet, a
+ * failed write) logs one `system-prompt-unwritable` line for the persona,
+ * `path=` naming the file whose write failed (else the Shared Prompt File),
+ * and rethrows the same error.
+ *
+ * The preparer carries `deps.stateDir` as its `stateDir`, which the session
+ * manager's spawn params name the Persona Prompt File under, so a spawn names
+ * the file this preparer writes.
+ */
+export function createLaunchPromptPreparer(deps: LaunchPromptPreparerDeps): LaunchPromptPreparer {
+  const prepare = (persona: LaunchPromptPersona): string[] => {
+    try {
+      deps.removeLegacyReplyHooks([persona.claude_config_dir])
+      const applied = deps.appliedConfig()
+      if (applied === undefined) throw new Error('persona configuration unavailable')
+      return preparePersonaPromptFiles(persona, applied, deps.stateDir, deps.promptOverrides)
+    } catch (err) {
+      deps.log(promptFileFailureLine(persona.key, err, deps.stateDir))
+      throw err
+    }
+  }
+  return Object.assign(prepare, { stateDir: deps.stateDir })
 }

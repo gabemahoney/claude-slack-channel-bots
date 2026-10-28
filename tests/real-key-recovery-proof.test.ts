@@ -7,7 +7,7 @@ import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
 import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
 import { makePersonaConfig } from './test-helpers/persona-config.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken } from './test-helpers/credentials.ts'
-import { buildTemplateParams, REPLY_TOOL_ALLOW_RULE } from '../src/agent-director-template.ts'
+import { buildPersonaAgentArgs, REPLY_TOOL_ALLOW_RULE } from '../src/agent-director-template.ts'
 import { REPLY_TOOL_PREALLOWED_LABEL } from '../src/reply-reminder.ts'
 import { ENTER_DELAY_MS } from '../src/delivery-engine.ts'
 
@@ -29,9 +29,10 @@ describe('same-conversation reply permission proof', () => {
   afterEach(() => { rmSync(home, { recursive: true, force: true }) })
 
   function rows(freshSystemPrompt = true) {
-    const params = buildTemplateParams(makePersonaConfig({ system_prompt_mode: 'none', fresh_system_prompt: freshSystemPrompt }, home))
-    assertNoLeak({ params })
-    const before = cannedGetResult({ instance_id: instance, session_id: 'native-session', agent_args: params.agent_args })
+    // The saved row holds the control persona's own per-call arguments; the template carries none.
+    const agentArgs = buildPersonaAgentArgs('control', makePersonaConfig({ system_prompt_mode: 'none', fresh_system_prompt: freshSystemPrompt }, home), join(home, 'state'))
+    assertNoLeak({ agentArgs })
+    const before = cannedGetResult({ instance_id: instance, session_id: 'native-session', agent_args: agentArgs })
     before.labels = { ...before.labels, ...Object.fromEntries([REPLY_TOOL_PREALLOWED_LABEL.split('=')]) }
     // Canned saved rows test the oracle; they do not simulate AD's resume policy.
     return { before, after: structuredClone(before) }

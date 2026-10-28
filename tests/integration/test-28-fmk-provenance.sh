@@ -49,6 +49,13 @@ ALL_CLEAR_A="$(_scenario_printed "${STEP_VALUES}" formatPersonaNotice "${PERSONA
 ALL_CLEAR_B="$(_scenario_printed "${STEP_VALUES}" formatPersonaNotice "${PERSONA_B}" ALL_CLEAR_TEMPLATE tmux-unavailable)"
 ESCALATE_HEAD_A="$(_scenario_printed "${STEP_VALUES}" escalateDeadSweepLineHead "${KEY_A}")"
 RECONNECT_GONE_HEAD="$(_scenario_printed "${STEP_VALUES}" reconnectGoneLineHead)"
+# src/persona-identity.ts personaPromptFilePath, src/bot-system-prompt.ts
+# botSystemPromptPath and src/tag-description.ts: each persona's Persona
+# Prompt File, the Shared Prompt File and the text each opens with.
+PROMPT_FILE_A="$(_scenario_printed "${STEP_VALUES}" personaPromptFilePath "${SLACK_STATE_DIR}" "${KEY_A}")"
+PROMPT_FILE_B="$(_scenario_printed "${STEP_VALUES}" personaPromptFilePath "${SLACK_STATE_DIR}" "${KEY_B}")"
+SHARED_PROMPT_FILE="$(_scenario_printed "${STEP_VALUES}" botSystemPromptPath "${SLACK_STATE_DIR}")"
+TAG_DESCRIPTION="$(_scenario_printed "${STEP_VALUES}" TAG_DESCRIPTION)"
 
 
 # Legs 5 to 7 .
@@ -114,6 +121,9 @@ ROUND_HELD_B="$(_scenario_printed "${STEP_VALUES}" latchRecheckRoundLine "${PERS
 ROUND_CLEARED_B="$(_scenario_printed "${STEP_VALUES}" latchRecheckRoundLine "${PERSONA_B}" "${HOLD_CASE}" \
     "${STEP_TABLE}" "${CALL_NONE}" "cleared (${STEP_TABLE})")"
 
+[[ -n "${TAG_DESCRIPTION}" && "${PROMPT_FILE_A}" != "${PROMPT_FILE_B}" && "${PROMPT_FILE_A}" != "${SHARED_PROMPT_FILE}" \
+    && "${PROMPT_FILE_B}" != "${SHARED_PROMPT_FILE}" ]] \
+    || fail "${STEP_VALUES}: the Persona Prompt Files '${PROMPT_FILE_A}' and '${PROMPT_FILE_B}' and the Shared Prompt File '${SHARED_PROMPT_FILE}' are not three files, or the Tag Description is empty"
 [[ "${PROBE_LINES}" =~ ^[1-9][0-9]*$ && "${POLL_INTERVAL_MS}" =~ ^[1-9][0-9]*$ ]] \
     || fail "${STEP_VALUES}: the probe's line count '${PROBE_LINES}' or the poll interval '${POLL_INTERVAL_MS}' is not a whole number"
 [[ "${RETRY_THIRD_S}" =~ ^[1-9][0-9]*$ && "${RETRY_FOURTH_S}" =~ ^[1-9][0-9]*$ && "${RETRY_THIRD_S}" -lt "${RETRY_FOURTH_S}" ]] \
@@ -511,7 +521,11 @@ ad_parented_tmux_kills() {
 
 # write_personas_config <health-check-interval> [<session-restart-delay>]:
 # the scenario's config for both personas, with the given
-# `health_check_interval` and, when given, `session_restart_delay`.
+# `health_check_interval` and, when given, `session_restart_delay`. Every
+# config it writes sets the same prompt keys: a top-level
+# `append_system_prompt_file` (OPERATOR_PROMPT_SHARED) and A's own
+# (OPERATOR_PROMPT_A), mode `append` by default, so no confirmed change
+# touches them.
 write_personas_config() {
     local delay=""
     if [[ -n "${2:-}" ]]; then
@@ -526,7 +540,8 @@ write_personas_config() {
       "working_directory": "${WORK_A}",
       "claude_config_dir": "${SCENARIO_ROOT}/claude-config-a",
       "channels": [{ "id": "${CHANNEL_A}", "delivery": "all" }],
-      "permission_prompts": "${CHANNEL_A}"
+      "permission_prompts": "${CHANNEL_A}",
+      "append_system_prompt_file": "${OPERATOR_PROMPT_A}"
     },
     {
       "name": "${PERSONA_B}",
@@ -539,6 +554,7 @@ write_personas_config() {
   ],
   "bind": "127.0.0.1",
   "port": ${SCENARIO_PORT},
+  "append_system_prompt_file": "${OPERATOR_PROMPT_SHARED}",
   "health_check_interval": $1,
   ${delay}
   "agent_director_poll_interval_ms": ${POLL_INTERVAL_MS},
@@ -738,6 +754,140 @@ relaunched_waiting() {
     [[ "${token}" != "$2" ]]
 }
 
+# The stub's record of every launch's argument list (fixtures/stub-claude.sh):
+# one line per launch, each argument shell-quoted (printf %q).
+LAUNCH_ARGS="${SCENARIO_BIN}/stub-claude-launch-args"
+
+# launch_count: print how many launches the stub has recorded.
+launch_count() {
+    if [[ -f "${LAUNCH_ARGS}" ]]; then
+        wc -l < "${LAUNCH_ARGS}" | tr -d ' '
+    else
+        echo 0
+    fi
+}
+
+launches_above() {
+    (( $(launch_count) > $1 ))
+}
+
+# launch_prompt_file <line>: print the --append-system-prompt-file argument
+# of a recorded launch line, as recorded (shell-quoted); empty when the line
+# names none or more than one.
+launch_prompt_file() {
+    [[ "$(grep -o -- ' --append-system-prompt-file ' <<< " $1 " | wc -l)" == 1 ]] || return 0
+    if [[ " $1 " =~ \ --append-system-prompt-file\ ([^ ]+)\  ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+    fi
+}
+
+# expect_launch_prompt_files <step> <from-line>: every launch the stub
+# recorded after line <from-line> names exactly one
+# --append-system-prompt-file, A's or B's Persona Prompt File, never the
+# Shared Prompt File. Sets LAUNCHES_A and LAUNCHES_B to how many name each.
+expect_launch_prompt_files() {
+    local step="$1" from="$2" lines=() line named n=0 a_q b_q
+    printf -v a_q '%q' "${PROMPT_FILE_A}"
+    printf -v b_q '%q' "${PROMPT_FILE_B}"
+    LAUNCHES_A=0
+    LAUNCHES_B=0
+    [[ -f "${LAUNCH_ARGS}" ]] || fail "${step}: the stub recorded no launch (${LAUNCH_ARGS} is absent)"
+    mapfile -t lines < <(tail -n "+$(( from + 1 ))" "${LAUNCH_ARGS}")
+    for line in ${lines[@]+"${lines[@]}"}; do
+        n=$(( n + 1 ))
+        named="$(launch_prompt_file "${line}")"
+        case "${named}" in
+            "${a_q}") LAUNCHES_A=$(( LAUNCHES_A + 1 )) ;;
+            "${b_q}") LAUNCHES_B=$(( LAUNCHES_B + 1 )) ;;
+            *) fail "${step}: launch $(( from + n )) names --append-system-prompt-file '${named}' (empty: none, or more than one), not ${PERSONA_A}'s ${PROMPT_FILE_A} or ${PERSONA_B}'s ${PROMPT_FILE_B} (the Shared Prompt File is ${SHARED_PROMPT_FILE}): ${line:0:300}" ;;
+        esac
+    done
+}
+
+# expect_spawn_prompt_files <step> <from-mark>: each CSCB spawn of A's and
+# B's rows in the agent-director shim's log since <from-mark> names its own
+# Persona Prompt File, and neither the other persona's nor the Shared Prompt
+# File; each row has at least one.
+expect_spawn_prompt_files() {
+    local step="$1" id own other i spawns
+    for id in "${ID_A}" "${ID_B}"; do
+        if [[ "${id}" == "${ID_A}" ]]; then
+            own="${PROMPT_FILE_A}" other="${PROMPT_FILE_B}"
+        else
+            own="${PROMPT_FILE_B}" other="${PROMPT_FILE_A}"
+        fi
+        window_calls "${step}" "$2" - "${id}"
+        spawns=0
+        for i in "${!WIN_VERBS[@]}"; do
+            [[ "${WIN_VERBS[i]}" == spawn ]] || continue
+            spawns=$(( spawns + 1 ))
+            [[ " ${WIN_ARGS[i]} " == *" --append-system-prompt-file ${own} "* && " ${WIN_ARGS[i]} " != *" ${other} "* \
+                && " ${WIN_ARGS[i]} " != *" ${SHARED_PROMPT_FILE} "* ]] \
+                || fail "${step}: a spawn of ${id} (parent ${WIN_PPIDS[i]}) does not name its own Persona Prompt File ${own} alone: ${WIN_ARGS[i]:0:400}"
+        done
+        (( spawns >= 1 )) || fail "${step}: no CSCB process made a spawn of ${id}"
+    done
+}
+
+# expect_prompt_file <step> <label> <file> [<operator-file>]: <file> is a
+# regular 0600 file holding exactly the Tag Description, then, with an
+# <operator-file>, a blank line and that file's text.
+expect_prompt_file() {
+    local step="$1" label="$2" file="$3" operator="${4:-}" want mode what="the Tag Description"
+    [[ -z "${operator}" ]] || what+=", a blank line and the text of ${operator}"
+    [[ -f "${file}" && ! -L "${file}" ]] || fail "${step}: ${label} ${file} is missing or not a regular file"
+    mode="$(stat -c %a -- "${file}")" || fail "${step}: could not read the mode of ${label} ${file}"
+    [[ "${mode}" == 600 ]] || fail "${step}: ${label} ${file} has mode ${mode}, not 600"
+    want="${SCENARIO_ROOT}/prompt-want.md"
+    if [[ -n "${operator}" ]]; then
+        { printf '%s\n\n' "${TAG_DESCRIPTION}"; cat -- "${operator}"; } | write_file "${want}"
+    else
+        printf '%s' "${TAG_DESCRIPTION}" | write_file "${want}"
+    fi
+    if ! cmp -s "${want}" "${file}"; then
+        diff -- "${want}" "${file}" | head -n 20 | sed 's/^/  | /' >&2 || true
+        fail "${step}: ${label} ${file} does not hold exactly ${what}"
+    fi
+}
+
+# expect_prompt_files <step>: as the bot server last wrote them, A's Persona
+# Prompt File holds the Tag Description and A's own operator file, never the
+# server-wide one; B's, which inherits, and the Shared Prompt File hold the
+# Tag Description and the server-wide operator file.
+expect_prompt_files() {
+    local step="$1" shared_text
+    shared_text="$(cat -- "${OPERATOR_PROMPT_SHARED}")" || fail "${step}: could not read ${OPERATOR_PROMPT_SHARED}"
+    if [[ -f "${PROMPT_FILE_A}" ]] && grep -qF -- "${shared_text}" "${PROMPT_FILE_A}"; then
+        fail "${step}: ${PERSONA_A}'s Persona Prompt File ${PROMPT_FILE_A} holds the server-wide operator file's text, though ${PERSONA_A} sets its own"
+    fi
+    expect_prompt_file "${step}" "${PERSONA_A}'s Persona Prompt File" "${PROMPT_FILE_A}" "${OPERATOR_PROMPT_A}"
+    expect_prompt_file "${step}" "${PERSONA_B}'s Persona Prompt File" "${PROMPT_FILE_B}" "${OPERATOR_PROMPT_SHARED}"
+    expect_prompt_file "${step}" "the Shared Prompt File" "${SHARED_PROMPT_FILE}" "${OPERATOR_PROMPT_SHARED}"
+}
+
+# run_forced_reuse <step> <persona> <channel> <workdir>: fixtures/fmk-driver.ts's
+# reuse-spawn for <persona>, through `cscb_run`. Fails unless it exits 0 with
+# exactly one outcome line `DRIVER: FORCED reuse-spawn called=true …` that
+# answers no error. Sets DRIVER_LINE and DRIVER_PID, the run's recorded PID.
+run_forced_reuse() {
+    local step="$1" call=reuse-spawn out err rc=0 outcome=()
+    out="${SCENARIO_ROOT}/fmk-driver-$2-${call}.out"
+    err="${SCENARIO_ROOT}/fmk-driver-$2-${call}.err"
+    cscb_run env "CSCB_PKG_DIR=${SCENARIO_REPO}/node_modules/claude-slack-channel-bots" \
+        "DRIVER_PERSONA=$2" "DRIVER_PERSONA_CHANNEL=$3" "DRIVER_WORKING_DIRECTORY=$4" \
+        bun --no-install "${SCENARIO_FIXTURES}/fmk-driver.ts" "${call}" < /dev/null > "${out}" 2> "${err}" || rc=$?
+    mapfile -t outcome < <(grep -E '^DRIVER(_FAIL)?:' "${out}" || true)
+    if (( rc != 0 || ${#outcome[@]} != 1 )) || [[ "${outcome[0]}" != "DRIVER: FORCED ${call} called=true "* || "${outcome[0]}" != *" error=none "* ]]; then
+        sed 's/^/  | /' "${out}" >&2
+        tail -n 20 "${err}" | sed 's/^/  | /' >&2
+        fail "${step}: the driver exited ${rc} with ${#outcome[@]} outcome line(s) (first: ${outcome[0]:-none}), not one 'DRIVER: FORCED ${call} called=true …' line answering error=none"
+    fi
+    DRIVER_LINE="${outcome[0]}"
+    DRIVER_PID="$(last_record_pid run "fmk-driver.ts ${call}")"
+    [[ "${DRIVER_PID}" =~ ^[0-9]+$ ]] || fail "${step}: the record holds no run entry for the driver"
+    echo "${TEST_NAME}: ${step}: ${DRIVER_LINE:0:300}"
+}
+
 # ---------------------------------------------------------------------------
 # Leg 1: set-up and start
 # ---------------------------------------------------------------------------
@@ -767,7 +917,16 @@ for suffix in "${SUFFIX_A}" "${SUFFIX_B}"; do
 done
 # The start pass's completion line for both personas.
 COMPLETE_2="$(completion_match 2)"
+# The operator prompt files every config names (write_personas_config): the
+# server-wide one, and A's own; B inherits the server-wide one.
+OPERATOR_PROMPT_SHARED="${SCENARIO_ROOT}/operator-prompt-shared.md"
+OPERATOR_PROMPT_A="${SCENARIO_ROOT}/operator-prompt-alpha.md"
+printf '%s: the server-wide operator prompt\n' "${TEST_NAME}" | write_file "${OPERATOR_PROMPT_SHARED}"
+printf '%s: the operator prompt of %s alone\n' "${TEST_NAME}" "${PERSONA_A}" | write_file "${OPERATOR_PROMPT_A}"
 write_personas_config 0
+# Where the scenario's launches begin, in the shim's log and the stub's record.
+MARK_START="$(ad_shim_mark)"
+LAUNCH_MARK_START="$(launch_count)"
 
 STEP="leg 1 (start)"
 start_and_settle "${STEP}"
@@ -776,6 +935,16 @@ for id in "${ID_A}" "${ID_B}"; do
     expect_status "${STEP}" "${id}" waiting
     note_worker "${STEP}" "${id}"
 done
+
+# Each persona's first launch names its own Persona Prompt File, which the
+# bot server wrote from that persona's prompt keys: A's own operator file
+# replaces the server-wide one, which B inherits.
+STEP="leg 1 (prompt files)"
+expect_spawn_prompt_files "${STEP}" "${MARK_START}"
+expect_launch_prompt_files "${STEP}" "${LAUNCH_MARK_START}"
+(( LAUNCHES_A == 1 && LAUNCHES_B == 1 )) \
+    || fail "${STEP}: the stub recorded ${LAUNCHES_A} launch(es) naming ${PERSONA_A}'s Persona Prompt File and ${LAUNCHES_B} naming ${PERSONA_B}'s, not one each"
+expect_prompt_files "${STEP}"
 
 # ---------------------------------------------------------------------------
 # Leg 2: a renamed session; the restart's reconnect, the health check's pane
@@ -1406,6 +1575,43 @@ fi
 
 STEP="leg 8 (close)"
 stop_server --stop-bots
+
+# Every launch since leg 1 (the restarts', the relaunches' and the retry's)
+# named its persona's own Persona Prompt File, and the files still hold what
+# the bot server wrote.
+STEP="leg 8 (prompt files)"
+expect_spawn_prompt_files "${STEP}" "${MARK_START}"
+expect_launch_prompt_files "${STEP}" "${LAUNCH_MARK_START}"
+(( LAUNCHES_A >= 1 && LAUNCHES_B >= 1 )) \
+    || fail "${STEP}: the stub recorded ${LAUNCHES_A} launch(es) naming ${PERSONA_A}'s Persona Prompt File and ${LAUNCHES_B} naming ${PERSONA_B}'s, not at least one each"
+echo "${TEST_NAME}: ${STEP}: $(( LAUNCHES_A + LAUNCHES_B )) launch(es): ${LAUNCHES_A} naming ${PROMPT_FILE_A}, ${LAUNCHES_B} naming ${PROMPT_FILE_B}"
+expect_prompt_files "${STEP}"
+
+# A reuse spawn of A's finished row forced through fmk-driver.ts, past the
+# stopping window: its launch names A's Persona Prompt File, which the
+# driver's own launch prompt preparer rewrote from the driver's configuration
+# (no operator file): the Tag Description only.
+STEP="leg 8 (forced reuse spawn)"
+wait_until "${KILL_END_WAIT_S}" "${STEP}: session ${SESSION_A} outlived the teardown" no_session "${SESSION_A}"
+sleep $(( STOPPING_WINDOW_S + AGE_MARGIN_S ))
+LAUNCH_MARK_F="$(launch_count)"
+MARK_F="$(ad_shim_mark)"
+run_forced_reuse "${STEP}" "${PERSONA_A}" "${CHANNEL_A}" "${WORK_A}"
+wait_until "${REPORT_WAIT_S}" "${STEP}: the stub recorded no launch after the driver's reuse spawn" launches_above "${LAUNCH_MARK_F}"
+expect_launch_prompt_files "${STEP}" "${LAUNCH_MARK_F}"
+(( LAUNCHES_A == 1 && LAUNCHES_B == 0 )) \
+    || fail "${STEP}: the launches since the driver's reuse spawn name ${PERSONA_A}'s Persona Prompt File ${LAUNCHES_A} time(s) and ${PERSONA_B}'s ${LAUNCHES_B}, not ${PERSONA_A}'s once"
+window_calls "${STEP}" "${MARK_F}" - "${ID_A}"
+window_has spawn "${DRIVER_PID}" " --reuse-finished " \
+    || fail "${STEP}: the driver ${DRIVER_PID} made no reuse spawn of ${ID_A} (its calls: ${WIN_VERBS[*]-none})"
+window_has spawn "${DRIVER_PID}" " --append-system-prompt-file ${PROMPT_FILE_A} " \
+    || fail "${STEP}: the driver's spawn of ${ID_A} does not name ${PERSONA_A}'s Persona Prompt File ${PROMPT_FILE_A}"
+expect_prompt_file "${STEP}" "${PERSONA_A}'s Persona Prompt File (written by fmk-driver.ts)" "${PROMPT_FILE_A}"
+wait_until "${REPORT_WAIT_S}" "${STEP}: no session ${SESSION_A} after the driver's reuse spawn" has_session "${SESSION_A}"
+end_session "$(session_id_of "${SESSION_A}")"
+echo "${TEST_NAME}: ${STEP}: the driver's launch named ${PROMPT_FILE_A}; its session ended by the harness"
+
+STEP="leg 8 (close)"
 stop_tracked_pid "${SLACK_STUB_PID}" 10 "${STEP}: the Slack stub did not exit on SIGTERM"
 
 # No fragment: every line whose parent is a CSCB process.

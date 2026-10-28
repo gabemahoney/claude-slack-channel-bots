@@ -432,8 +432,10 @@ import {
   MCP_SERVER_NAME,
   channelModeOf,
   resolveRealPathStrict,
+  resolveServerStateDir,
   tryResolveRealPath,
 } from './config.ts'
+import { buildPersonaAgentArgs } from './agent-director-template.ts'
 import { recordReactionsInForce } from './reactions-in-force.ts'
 import { checkPersonaConfigDir, type ConfigDirCheckResult } from './persona-bringup.ts'
 import type { PersonaCheckFailure } from './persona-diagnostics.ts'
@@ -6502,6 +6504,13 @@ function spawnHomeDir(): string {
  * locate the self-documenting crontable from the env var alone — no config
  * file lookup needed.
  *
+ * `agent_args` are the persona's own (`buildPersonaAgentArgs`), replacing the
+ * template's, which has none: `mcp_config_path` and `fresh_system_prompt`
+ * from `config` (the running configuration), and the persona's own Persona
+ * Prompt File under the state directory the installed prompt preparer writes
+ * it into (`promptStateDir`), so the spawn and the preparation share one
+ * source.
+ *
  * extra_env also always carries `PROMPT_SUGGESTION_OFF_ENV`
  * (`CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false`; see
  * persona-identity.ts for why). Every plain spawn in the ladder (the first
@@ -6512,10 +6521,10 @@ function spawnHomeDir(): string {
  * `replacePersonaRow`, and the live-row sequence's final launch) and the
  * launch after resume's no-transcript answer, sends
  * them with only `reuse_finished: true` added (one
- * derivation, so a reuse carries the same template, `cwd`, labels and
- * `extra_env` as any launch of the persona), and a resume restores the env
- * agent-director stored with the row at its spawn, so every launch of the
- * persona's Claude runs with it.
+ * derivation, so a reuse carries the same template, `cwd`, labels,
+ * `extra_env` and `agent_args` as any launch of the persona), and a resume
+ * restores the env and arguments agent-director stored with the row at its
+ * spawn, so every launch of the persona's Claude runs with them.
  *
  * The params never carry the reuse flag: only the
  * reuse launch adds it, so a first spawn of a key that is not retired is
@@ -6549,6 +6558,7 @@ function buildSpawnParams(persona: Persona, config: PersonaConfig, configDirLabe
       crontablePath: config.cron_table_path,
       claudeConfigDir: persona.claude_config_dir,
     }),
+    agent_args: buildPersonaAgentArgs(key, config, promptStateDir()),
   }
 }
 
@@ -10519,10 +10529,20 @@ export function inspectPersonaUpgrade(
   return promise
 }
 
-// fail closed before every actual launch, including a reuse and resume.
-let systemPromptPreparer: ((key: string) => void) | undefined
-export function setSystemPromptPreparer(prepare: ((key: string) => void) | undefined): void {
+// fail closed before every actual launch, including a reuse and resume: the
+// preparer writes the Launch Call's Persona Prompt File and the Shared Prompt
+// File (from the applied top-level prompt keys) and returns its warning
+// lines, which `launchCallWithWindow` logs at the call's two recorded ends.
+// Its `stateDir` (the production preparer's) is the one directory spawns name
+// the Persona Prompt File under (`promptStateDir`).
+export type SystemPromptPreparer = ((persona: Persona) => readonly string[]) & { readonly stateDir?: string }
+let systemPromptPreparer: SystemPromptPreparer | undefined
+export function setSystemPromptPreparer(prepare: SystemPromptPreparer | undefined): void {
   systemPromptPreparer = prepare
+}
+/** The installed preparer's state directory; with none installed, or one without it, `resolveServerStateDir()`. */
+function promptStateDir(): string {
+  return systemPromptPreparer?.stateDir ?? resolveServerStateDir()
 }
 class SystemPromptPreparationError extends Error {}
 function promptFailureResult(key: string, err: unknown): SpawnPersonaResult | undefined {
@@ -10697,10 +10717,12 @@ export function isCscbOwnLaunch(key: string, launchStart: unknown): boolean {
 /**
  * One launch call of `persona` (`client.spawn`, plain or reuse, or
  * `client.resume`, declared as `verb`), made with that `Persona`, the one its
- * caller built the call's parameters from: its key, working directory and
- * reactions come from it, and nothing here looks the persona up again by key,
- * so a change confirmed during the call cannot mix two versions of the
- * persona. The call goes through spawn detection
+ * caller built the call's parameters from: its key, working directory,
+ * prompt preparation and reactions come from it, and nothing here looks the
+ * persona up again by key, so a change confirmed during the call cannot mix
+ * two versions of the persona. First the installed prompt preparer runs with
+ * `persona`; when it throws, the failure is reported and the call is not made
+ * (`SystemPromptPreparationError`). The call goes through spawn detection
  * (`withSpawnDetection`), recording its window: a new window
  * starts just before the call, on the session manager's clock (`_now`),
  * replacing the persona's earlier one, and the call forgets the persona's
@@ -10712,13 +10734,15 @@ export function isCscbOwnLaunch(key: string, launchStart: unknown): boolean {
  * (`isLaunchTimeoutError`: `ErrCallTimeout`, or `ErrTmuxUnresponsive` whose
  * description carries "the session may have been created"), when the call's
  * error reaches CSCB. Any other error leaves the window with no end. At
- * exactly those two ends, and only while the call's window is still the
- * persona's latest (no later launch call, and no teardown's
- * `forgetLaunchCalls`, came after it), the persona's Reactions In Force record
- * is replaced with `persona`'s Effective reactions
- * (`recordReactionsInForce`); a prompt-preparation failure,
- * `ErrInstanceIdCollision`, CONFLICT and every other error leave it as it
- * was. A forced-launch seam's observer set for the persona is told how the
+ * exactly those two ends the preparation's warning lines are always logged,
+ * each once (a line describes the file this call prepared), and the
+ * persona's Reactions In Force record is replaced with `persona`'s Effective
+ * reactions (`recordReactionsInForce`) only while the call's window is still
+ * the persona's latest (no later launch call, and no teardown's
+ * `forgetLaunchCalls`, came after it). A prompt-preparation failure,
+ * `ErrInstanceIdCollision`, CONFLICT and every other error log no line and
+ * leave the record as it was, so a ladder logs each line once, from the
+ * call that launched. A forced-launch seam's observer set for the persona is told how the
  * call settled (`tellForcedLaunchObserver`; none is set outside those seams).
  * The call's answer or error is passed on unchanged. Every launch call goes
  * through here: every plain spawn (`plainSpawnOutcomeAt`) and a reuse spawn
@@ -10730,11 +10754,15 @@ async function launchCallWithWindow<T>(
   call: (client: Client) => Promise<T>,
 ): Promise<T> {
   const { key } = persona
+  let promptWarnings: readonly string[] = []
   try {
-    systemPromptPreparer?.(key)
+    promptWarnings = systemPromptPreparer?.(persona) ?? []
   } catch (err) {
     reportSystemPromptFailureAtSite(key, err)
     throw new SystemPromptPreparationError('system-prompt-unwritable')
+  }
+  const logPromptWarnings = (): void => {
+    for (const line of promptWarnings) console.error(line)
   }
   deliveryLifecycle?.activate(key)
   const keptThisLaunchRow = thisLaunchRows.get(key)
@@ -10748,11 +10776,15 @@ async function launchCallWithWindow<T>(
     result = await withSpawnDetection(key, persona.working_directory, verb, call)
   } catch (err) {
     tellForcedLaunchObserver(key, { threw: true, error: err })
-    if (isLaunchTimeoutError(err, verb)) endLaunchCallRecorded(persona, started, LAUNCH_CALL_END_LAUNCH_TIMEOUT)
+    if (isLaunchTimeoutError(err, verb)) {
+      logPromptWarnings()
+      endLaunchCallRecorded(persona, started, LAUNCH_CALL_END_LAUNCH_TIMEOUT)
+    }
     if (isAdErrorInstance(err, ErrInstanceIdCollision)) restoreLaunchRecords(key, started, keptThisLaunchRow, keptOwnLaunch)
     throw err
   }
   tellForcedLaunchObserver(key, { threw: false })
+  logPromptWarnings()
   endLaunchCallRecorded(persona, started, LAUNCH_CALL_END_RETURNED)
   return result
 }

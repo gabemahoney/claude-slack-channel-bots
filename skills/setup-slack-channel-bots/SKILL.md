@@ -500,14 +500,17 @@ checks the rules with it. Never set or change it here.
 
 ### Step 7 — System prompt for the personas
 
-`append_system_prompt_file` names a file appended to every persona's system
-prompt. Without one, a persona may answer in its terminal, which nobody sees,
-instead of in Slack.
+The top-level `append_system_prompt_file` names the server-wide file, appended
+to the system prompt of every persona that sets none of its own. Without one, a
+persona may answer in its terminal, which nobody sees, instead of in Slack.
 
 1. Read the template, `<package-root>/skills/EXAMPLE_CLAUDE.md`, and show it to
    the operator.
-2. Ask what the personas should do. The file is shared by every persona, so
-   keep persona-specific instructions in each working directory's `CLAUDE.md`.
+2. Ask what the personas should do. Keep persona-specific instructions in each
+   working directory's `CLAUDE.md`, or give that persona its own
+   `append_system_prompt_file` in its persona entry, which replaces the
+   server-wide file for it and is not added to it (see `docs/configuration.md`'s
+   `### Persona fields`).
 3. Write `$STATE_DIR/system-prompt.md` from the template, keeping its
    Communication and persona sections and adapting its Role section to the
    operator's answer.
@@ -661,10 +664,13 @@ Report:
 - settings.json orphan legacy hooks: none, or found (needs cleanup).
 - The next action from Step 10: start the server, or read and confirm
   `config.json.pending`. On a running server where Step 7 changed
-  `append_system_prompt_file`, the system-prompt file or `system_prompt_mode`,
-  add: each affected persona gets it at its next launch; to carry it out
-  sooner, after `reload-applied`, the operator runs
-  `claude-slack-channel-bots clean_restart`.
+  `append_system_prompt_file` or `system_prompt_mode`, add: each affected
+  persona gets it at its next launch; to carry it out sooner, after
+  `reload-applied`, the operator runs `claude-slack-channel-bots clean_restart`.
+  Where Step 7 only edited the prompt file's text, nothing is pending: the edit
+  reaches each persona using that file at its next launch (a resumed
+  conversation only with `fresh_system_prompt` `true`), and `clean_restart`
+  carries it out sooner.
 - How to confirm each new persona came up (Step 10).
 
 If a persona doesn't come up or doesn't answer, point the operator to

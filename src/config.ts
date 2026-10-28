@@ -2462,7 +2462,7 @@ export function configFileReadFailureMessage(configPath: string, code: string | 
 const SAFE_ERRNO_CODE_RE = /^E[A-Z0-9]+$/
 
 /** The `code` of an errno-style error when it is a safe errno identifier. */
-function readErrnoCode(err: unknown): string | undefined {
+export function readErrnoCode(err: unknown): string | undefined {
   if (typeof err !== 'object' || err === null) return undefined
   const code = (err as { code?: unknown }).code
   return typeof code === 'string' && SAFE_ERRNO_CODE_RE.test(code) ? code : undefined

@@ -250,7 +250,8 @@ tests/
                                    # then run fixtures/phase1-client-check.ts on the installed package; a pre-persona config fails start; the persona config starts in dry run
     test-2-dryrun-spawn-skip.sh # persona load line, per-persona dry-run spawn skip, /interject 404 and 503
     test-3-cozempic-restart.sh # cozempic probe, stop --stop-bots per persona, clean restart
-    test-4-resume-dialog.sh        # AD row/refusal and lifecycle recovery scenario; startup dialogs receive no CSCB answer
+    test-4-resume-dialog.sh        # AD row/refusal and lifecycle recovery scenario; startup dialogs receive no CSCB answer;
+                                   # every launch names the persona's own prompt file, which the driver's launch preparer wrote
     test-5-two-personas.sh # , dry run: two personas (one with a derived key) each log their own persona-start and cwd; /interject by name and key
     test-6-missing-working-dir.sh # , dry run: a missing working dir, and a dangling claude_config_dir symlink, hold a persona down with no repeated line; each comes up once its dir exists
     test-7-dm-settings.sh # , dry run: DMs switch and `dm` prompt destinations load; six invalid DM settings refuse the start
@@ -396,7 +397,10 @@ tests/
                                    # HO §7 scenario 26, fmk: CSCB never touches @ad_owner/@ad_pane; renamed, re-bound and restarted tmux
                                    # servers (see fmk scenario list). Its legs: a renamed session, another TMUX_TMPDIR, a re-bound socket, a restarted tmux
                                    # server (health ticks for that leg only), remain-on-exit, a `pending` row with no launch start, and no CSCB-parented
-                                   # tmux line. It runs at agent-director's default settings, holds past the outage's third retry and runs about 22 minutes
+                                   # tmux line. Every launch names its persona's own prompt file: A has its own `append_system_prompt_file`, B inherits the
+                                   # top-level one, and both personas' prompt files and the shared one are checked byte for byte; a reuse spawn forced
+                                   # through `fmk-driver.ts` then names A's file, which the driver rewrites. It runs at agent-director's default settings,
+                                   # holds past the outage's third retry and runs about 22 minutes
     test-29-invited-channels.sh # to, shared mode, live against the Slack stub: a 0.11.x configuration; fungible mode switched on and exercised; the stored choice across a restart; fungible mode switched off; exact received-log acceptance set, paired-event dedupe, shared recipients and direct DM evidence
     test-30-state-dir-upgrade.sh #, shared mode, dry run: the state directory's first start of this build from each layout an earlier release left,
                                    # each in a fresh HOME under SCENARIO_ROOT (the container's agent-director install linked in) with no SLACK_STATE_DIR or
@@ -440,7 +444,7 @@ tests/
       tmux-shim.sh                 # the logging tmux shim of fmk mode, first on the PATH of every CSCB process: logs each call's argv and parent, then acts on its
                                    # mode (log, fail-kill, fail-create, slow-create, wedge); fail-kill may be limited to a target list
       fmk-driver.ts                # AD row/refusal and lifecycle recovery scenario; startup dialogs receive no CSCB answer
-      fmk-texts.ts                 # the one value printer of the fmk scenarios and Tests 29 and 31: prints the installed package's own export (a constant, or a builder's output for
+      fmk-texts.ts                 # the one value printer of the fmk scenarios and Tests 4, 29, 31 and 42: prints the installed package's own export (a constant, or a builder's output for
                                    # the given arguments) by entry name, so no script retypes a value src/ exports; refuses to run without the image marker
                                    # /etc/cscb-ci-image and imports the package only after that check (see The value printer)
       ad-version-stand-in.sh       # scenarios 8 and 23's agent-director version stand-in, behind the shim: reports a chosen version (or none a client parses), can turn the
@@ -3075,12 +3079,13 @@ too.
 ### The value printer
 
 `tests/integration/fixtures/fmk-texts.ts` is the one value printer of the
-fmk scenarios and of Test 29, which runs it in shared mode; its header
-comment is its full statement. A scenario script
-cannot import TypeScript and never retypes a notice text, class label,
-version or settings value that `src/` exports, so it asks the printer, which
-prints the installed package's own export: a constant as it is, or a
-builder's output for the given arguments.
+fmk scenarios, of Test 29, which runs it in shared mode, of Tests 31 and
+42, and of Test 4, which prints its persona key, prompt-file paths and Tag
+Description with it; its header comment is its full statement. A scenario
+script cannot import TypeScript and never retypes a notice text, class
+label, version or settings value that `src/` exports, so it asks the
+printer, which prints the installed package's own export: a constant as it
+is, or a builder's output for the given arguments.
 
 - Usage: `bun "${SCENARIO_FIXTURES}/fmk-texts.ts" <entry> [<arg>...]`, run in
   the scenario's own shell (the printer is not a CSCB process, so not through

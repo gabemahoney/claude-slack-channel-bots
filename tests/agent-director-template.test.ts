@@ -3,27 +3,28 @@
  *
  * Covers:
  * - buildTemplateParams produces the shape (relay_mode='on',
- *     label=['service=cscb'], deny=['AskUserQuestion'], overwrite: true,
- *     agent_args with MCP/prompt flags and the exact durable reply preallow).
- *   - The reply rule is in agent_args independently of the ephemeral allow
- * overlay, which agent-director does not retain on resume.
+ *     label=['service=cscb'], deny=['AskUserQuestion'], overwrite: true) and
+ *     carries no agent_args in any prompt mode or fresh_system_prompt setting:
+ *     every spawn passes its own (SR-5.3).
  *   - deriveMemoryReadAllowRules() emits one memory-subdir Read rule per
  * distinct effective config dir across the personas (F5,
  *), never a config-dir root.
- *   - --append-system-prompt-file is appended when the file is readable,
- *     and omitted (with a stderr warning) when accessSync throws.
- * - `--system-prompt-snapshot off` is the last two arguments
- *     unless fresh_system_prompt is false, whatever the append-file decision;
- *     the refresh keeps the boot install's arguments in both directions.
+ * - buildPersonaAgentArgs (SR-5.1, SR-5.2): the exact per-call list, MCP
+ *     config, the key's own Persona Prompt File, the durable reply preallow
+ *     (which survives a resume, unlike the template's allow overlay), then
+ *     `--system-prompt-snapshot off` unless fresh_system_prompt is false;
+ *     two keys name two files; the prompt mode and operator file never change
+ *     it; no Memory-Read Rule or other `Read(` rule.
  *   - installSlackChannelBotTemplate() calls client.makeTemplate(...) with
- *     exactly the buildTemplateParams shape, and propagates the result.
+ *     exactly the buildTemplateParams shape (no agent_args), and propagates
+ *     the result.
  *   - Rejections from client.makeTemplate(...) — typed AgentDirectorError
  *     and generic Error — both record a fatal startup error and exit.
  * - refreshSlackChannelBotTemplate (step 5): one
  *     makeTemplate call with the boot install's params except `allow`, which
  *     follows the applied personas' effective config dirs as written; the
- *     applied config's server-wide values are ignored and the append file is
- *     not probed again; a rejection logs one line and resolves `failed` with
+ *     applied config's server-wide values are ignored and no agent_args is
+ *     written; a rejection logs one line and resolves `failed` with
  * no exit and no startup error, and nothing retries it.
  *     The line names a typed error by name and description, and describes an
  *     untyped throw by its type (and stack frames) only, so a token in its
@@ -40,14 +41,15 @@ import { join } from 'node:path'
 import { AgentDirectorError, ErrTemplateMalformed, type MakeTemplateParams } from 'agent-director'
 
 import {
+  buildPersonaAgentArgs,
   buildTemplateParams,
   REPLY_TOOL_ALLOW_RULE,
   deriveMemoryReadAllowRules,
   installSlackChannelBotTemplate,
   refreshSlackChannelBotTemplate,
 } from '../src/agent-director-template.ts'
-import { parsePersonaConfigBytes, resolveServerStateDir, type PersonaConfig } from '../src/config.ts'
-import { botSystemPromptPath } from '../src/bot-system-prompt.ts'
+import { parsePersonaConfigBytes, type PersonaConfig } from '../src/config.ts'
+import { personaPromptFilePath } from '../src/persona-identity.ts'
 import {
   cannedMakeTemplate,
   errTemplateMalformed,
@@ -72,13 +74,15 @@ function memoryRule(dir: string): string {
   return `Read(/${dir}/projects/*/memory/**)`
 }
 
+/** Every field a template's params carry; `agent_args` is not one of them. */
+const TEMPLATE_FIELDS = ['agent', 'allow', 'deny', 'label', 'name', 'overwrite', 'relay_mode']
+
 // ---------------------------------------------------------------------------
 // buildTemplateParams — shape
 // ---------------------------------------------------------------------------
 
 describe('buildTemplateParams', () => {
-  test('produces the canonical shape with overwrite=true', () => {
-    // fresh_system_prompt: false keeps the array without the pair, which its own block pins.
+  test('produces the canonical shape with overwrite=true and no agent_args', () => {
     const cfg = makePersonaConfig({
       mcp_config_path: '/abs/mcp.json',
       system_prompt_mode: 'none',
@@ -91,15 +95,26 @@ describe('buildTemplateParams', () => {
     expect(params.label).toEqual(['service=cscb'])
     expect(params.deny).toEqual(['AskUserQuestion'])
     expect(params.overwrite).toBe(true)
-    expect(params.agent_args).toEqual([
-      '--mcp-config',
-      '/abs/mcp.json',
-      '--append-system-prompt-file', botSystemPromptPath(resolveServerStateDir()),
-      '--allowedTools', REPLY_TOOL_ALLOW_RULE,
-    ])
+    // Every spawn passes its own agent_args (buildPersonaAgentArgs, below).
+    expect(params).not.toHaveProperty('agent_args')
     // CSCB_CRONTABLE_PATH is spawn-time-only env (buildSpawnParams' extra_env),
     // never template env — the template omits env entirely by design.
     expect(params.extra_env).toBeUndefined()
+    expect(Object.keys(params).sort()).toEqual(TEMPLATE_FIELDS)
+  })
+
+  // No prompt mode, operator file or fresh_system_prompt setting brings agent_args back.
+  test.each([
+    ['none, fresh_system_prompt absent', { system_prompt_mode: 'none', append_system_prompt_file: '/etc/cscb/extra.md' }, undefined],
+    ['append configured, fresh_system_prompt true', { system_prompt_mode: 'append', append_system_prompt_file: '/etc/cscb/extra.md' }, true],
+    ['append unset, fresh_system_prompt false', { system_prompt_mode: 'append' }, false],
+  ] as const)('%s: carries exactly the template fields, no agent_args', (_label, overrides, fresh) => {
+    const cfg = makePersonaConfig({ mcp_config_path: '/abs/mcp.json', ...overrides }, baseDir)
+    if (fresh === undefined) delete (cfg as Partial<PersonaConfig>).fresh_system_prompt
+    else cfg.fresh_system_prompt = fresh
+    const params = buildTemplateParams(cfg)
+    expect(params).not.toHaveProperty('agent_args')
+    expect(Object.keys(params).sort()).toEqual(TEMPLATE_FIELDS)
   })
 
   // F5 (code-review follow-up) — the allow array is DERIVED from the
@@ -107,7 +122,7 @@ describe('buildTemplateParams', () => {
   // else top-level, else Claude's default `~/.claude`), one memory-scoped Read
   // rule per dir, sorted by dir + deduped. NEVER the config-dir root (holds
   // live creds). os.homedir() is read only to compute an expected string.
-  test('reply preallow is in durable agent_args independently of the allow overlay', () => {
+  test('reply preallow is in the durable per-call agent_args independently of the template allow overlay', () => {
     const cfg = parsePersonaConfigBytes(
       JSON.stringify(makePersonaConfigInput({ mcp_config_path: join(baseDir, 'mcp.json'), system_prompt_mode: 'none' }, baseDir)),
       join(baseDir, 'config.json'), baseDir, { home: baseDir },
@@ -118,9 +133,11 @@ describe('buildTemplateParams', () => {
     expect(params.allow).toEqual([REPLY_TOOL_ALLOW_RULE, memoryRule(join(os.homedir(), '.claude'))])
     // deny surface is unchanged by F5.
     expect(params.deny).toEqual(['AskUserQuestion'])
-    // AD saves agent_args, but drops the template's allow overlay on resume.
+    // AD saves a spawn's agent_args with its row, but drops the template's
+    // allow overlay on resume; the template has no agent_args of its own.
     // Inspect the production builder's durable input; no simulated AD resume.
-    const args = params.agent_args!
+    expect(params).not.toHaveProperty('agent_args')
+    const args = buildPersonaAgentArgs(cfg.personas[0]!.key, cfg, join(baseDir, 'state'))
     expect(args).toContain('--allowedTools')
     expect(args.slice(args.indexOf('--allowedTools'), args.indexOf('--allowedTools') + 2))
       .toEqual(['--allowedTools', REPLY_TOOL_ALLOW_RULE])
@@ -197,11 +214,11 @@ describe('deriveMemoryReadAllowRules over personas', () => {
 })
 
 // ---------------------------------------------------------------------------
-// buildTemplateParams — the snapshot pair
+// buildPersonaAgentArgs — the per-call list and its snapshot pair
 // ---------------------------------------------------------------------------
 
-describe('buildTemplateParams: --system-prompt-snapshot off', () => {
-  // operator readability affects composition, never argv.
+describe('buildPersonaAgentArgs', () => {
+  // operator readability affects composition (the preparer), never argv.
   const PAIR = ['--system-prompt-snapshot', 'off']
   const FILE = '/etc/cscb/extra.md'
   const rows: [string, Partial<PersonaConfig>][] = [
@@ -218,22 +235,48 @@ describe('buildTemplateParams: --system-prompt-snapshot off', () => {
   ] as const
 
   test.each(rows.flatMap(([label, overrides]) => settings.map(([setting, value, pair]) => [label, setting, value, pair, overrides] as const)))(
-    '%s, fresh_system_prompt %s: exact reply preallow, one generated append flag and optional snapshot pair last',
+    '%s, fresh_system_prompt %s: exact reply preallow, the key\'s own prompt file once and optional snapshot pair last',
     (_label, _setting, value, pair, overrides) => {
+      const stateDir = join(baseDir, 'state')
       const cfg = makePersonaConfig({ mcp_config_path: '/abs/mcp.json', ...overrides }, baseDir)
       if (value === undefined) delete (cfg as Partial<PersonaConfig>).fresh_system_prompt
       else cfg.fresh_system_prompt = value
-      const params = buildTemplateParams(cfg, {
-        accessSync: () => { throw new Error('operator reads belong to composition') },
-        stderrWrite: () => { throw new Error('composition owns warnings') },
-      })
-      const args = ['--mcp-config', '/abs/mcp.json', '--append-system-prompt-file', botSystemPromptPath(resolveServerStateDir()), '--allowedTools', REPLY_TOOL_ALLOW_RULE]
-      expect(params.agent_args).toEqual(pair ? [...args, ...PAIR] : args)
-      expect(params.agent_args!.filter(a => a === '--append-system-prompt-file')).toHaveLength(1)
-      expect(params.agent_args).not.toContain('--dangerously-load-development-channels')
-      expect(params.agent_args).not.toContain('server:slack-channel-router')
+      const key = cfg.personas[0]!.key
+      const got = buildPersonaAgentArgs(key, cfg, stateDir)
+      const args = ['--mcp-config', '/abs/mcp.json', '--append-system-prompt-file', personaPromptFilePath(stateDir, key), '--allowedTools', REPLY_TOOL_ALLOW_RULE]
+      expect(got).toEqual(pair ? [...args, ...PAIR] : args)
+      expect(got.filter(a => a === '--append-system-prompt-file')).toHaveLength(1)
+      expect(got).not.toContain('--dangerously-load-development-channels')
+      expect(got).not.toContain('server:slack-channel-router')
+      expect(got.filter(a => a.includes('Read('))).toEqual([])
     },
   )
+
+  test('two keys name two different Persona Prompt Files under the state dir; nothing else differs', () => {
+    const stateDir = join(baseDir, 'state')
+    const cfg = makeMultiPersonaConfig([{ name: 'alpha' }, { name: 'beta' }], baseDir, { mcp_config_path: '/abs/mcp.json' })
+    expect(cfg.personas.map((p) => p.key)).toEqual(['alpha', 'beta'])
+    const [a, b] = cfg.personas.map((p) => buildPersonaAgentArgs(p.key, cfg, stateDir)) as [string[], string[]]
+    const fileOf = (args: string[]): string | undefined => args[args.indexOf('--append-system-prompt-file') + 1]
+    expect(fileOf(a)).toBe(join(stateDir, 'bot-system-prompt.alpha.md'))
+    expect(fileOf(b)).toBe(join(stateDir, 'bot-system-prompt.beta.md'))
+    const others = (args: string[]): string[] => args.filter((arg) => arg !== fileOf(args))
+    expect(others(a)).toEqual(others(b))
+  })
+
+  test('holds no Memory-Read Rule or other Read( rule, even where the template allows memory reads', () => {
+    const infhub = join(baseDir, '.claude-infhub')
+    const cfg = makeMultiPersonaConfig(
+      [{ name: 'Infhub Bot', claude_config_dir: infhub }, { name: 'Default Bot' }],
+      baseDir,
+      { mcp_config_path: '/abs/mcp.json', claude_config_dir: join(baseDir, 'shared-config') },
+    )
+    expect(buildTemplateParams(cfg).allow).toContain(memoryRule(infhub))
+    for (const persona of cfg.personas) {
+      const args = buildPersonaAgentArgs(persona.key, cfg, join(baseDir, 'state'))
+      expect(args.filter((arg) => arg.includes('Read(') || arg.includes('/memory/'))).toEqual([])
+    }
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -266,16 +309,12 @@ describe('installSlackChannelBotTemplate', () => {
     expect(params.label).toEqual(['service=cscb'])
     expect(params.deny).toEqual(['AskUserQuestion'])
     expect(params.overwrite).toBe(true)
-    expect(params.agent_args).toEqual([
-      '--mcp-config',
-      '/abs/mcp.json',
-      '--append-system-prompt-file', botSystemPromptPath(resolveServerStateDir()),
-      '--allowedTools', REPLY_TOOL_ALLOW_RULE,
-    ])
+    expect(params).not.toHaveProperty('agent_args')
+    expect(Object.keys(params).sort()).toEqual(TEMPLATE_FIELDS)
   })
 
-  // the default configuration installs the pair, last, after the append flag.
-  test('resolves with the exact params it passed to makeTemplate, the append flag as the boot probe decided and the pair last', async () => {
+  // the default configuration (fresh_system_prompt on, an operator file) still installs no agent_args.
+  test('resolves with the exact params it passed to makeTemplate, buildTemplateParams\' shape with no agent_args', async () => {
     const makeTemplateCalls: MakeTemplateParams[] = []
     const cfg = makePersonaConfig({
       mcp_config_path: '/abs/mcp.json',
@@ -284,21 +323,14 @@ describe('installSlackChannelBotTemplate', () => {
     }, baseDir)
     const result = await installSlackChannelBotTemplate(cfg, {
       getClient: () => makeStubClient({ makeTemplateCalls }),
-      accessSync: () => { /* readable */ },
       recordStartupError: () => { throw new Error('should not record on success') },
       exit: () => { throw new Error('should not exit on success') },
     })
     expect(makeTemplateCalls.length).toBe(1)
     expect(result.params).toEqual(makeTemplateCalls[0])
-    expect(makeTemplateCalls[0]!.agent_args).toEqual([
-      '--mcp-config',
-      '/abs/mcp.json',
-      '--append-system-prompt-file',
-      botSystemPromptPath(resolveServerStateDir()),
-      '--allowedTools', REPLY_TOOL_ALLOW_RULE,
-      '--system-prompt-snapshot',
-      'off',
-    ])
+    expect(makeTemplateCalls[0]).toEqual(buildTemplateParams(cfg))
+    expect(makeTemplateCalls[0]).not.toHaveProperty('agent_args')
+    expect(result.params).not.toHaveProperty('agent_args')
   })
 
   test('typed AgentDirectorError → records ad-template-install + exits', async () => {
@@ -388,11 +420,9 @@ describe('refreshSlackChannelBotTemplate (step 5)', () => {
   })
 
   /** The boot install of `cfg` through a stub client; the params it resolved with. */
-  async function bootInstall(cfg: PersonaConfig, appendReadable = true): Promise<MakeTemplateParams> {
+  async function bootInstall(cfg: PersonaConfig): Promise<MakeTemplateParams> {
     const installed = await installSlackChannelBotTemplate(cfg, {
       getClient: () => makeStubClient({}),
-      accessSync: () => { if (!appendReadable) throw new Error('EACCES') },
-      stderrWrite: () => { /* the unreadable-append warning is covered above */ },
       recordStartupError: () => { throw new Error('boot install recorded a startup error') },
       exit: () => { throw new Error('boot install exited') },
     })
@@ -421,42 +451,29 @@ describe('refreshSlackChannelBotTemplate (step 5)', () => {
   }
 
   // The applied config's server-wide values differ from the start's in every
-  // row; the refresh keeps the start's agent_args all the same. Row 2's
-  // applied append file really exists, so a refresh that probed it again
-  // would gain the flag. Rows 1 and 2 start with fresh_system_prompt off and
-  // apply it on: no pair is added.
+  // row; the refresh still writes only the start's fields with a new `allow`,
+  // and no agent_args (every spawn passes its own). Row 2's applied append
+  // file really exists.
   type ServerWideRow = [
     label: string,
-    boot: (b: string) => [overrides: Partial<PersonaConfig>, appendReadable: boolean],
+    boot: (b: string) => Partial<PersonaConfig>,
     applied: (b: string) => Partial<PersonaConfig>,
-    expectedArgs: (b: string) => string[],
   ]
   const serverWideRows: ServerWideRow[] = [
-    ['start installed the append flag; the applied config turns system prompts off and moves the MCP config',
-      (b) => [{ mcp_config_path: join(b, 'boot-mcp.json'), system_prompt_mode: 'append', append_system_prompt_file: join(b, 'boot-append.md'), fresh_system_prompt: false }, true],
-      (b) => ({ mcp_config_path: join(b, 'applied-mcp.json'), system_prompt_mode: 'none', append_system_prompt_file: join(b, 'applied-append.md') }),
-      (b) => ['--mcp-config', join(b, 'boot-mcp.json'),
-        '--append-system-prompt-file', botSystemPromptPath(resolveServerStateDir()),
-        '--allowedTools', REPLY_TOOL_ALLOW_RULE]],
-    ['start omitted an unreadable append file; the applied config names a readable one (not probed again)',
-      (b) => [{ mcp_config_path: join(b, 'boot-mcp.json'), system_prompt_mode: 'append', append_system_prompt_file: join(b, 'boot-append.md'), fresh_system_prompt: false }, false],
-      (b) => ({ mcp_config_path: join(b, 'applied-mcp.json'), system_prompt_mode: 'append', append_system_prompt_file: join(b, 'applied-append.md') }),
-      (b) => ['--mcp-config', join(b, 'boot-mcp.json'), '--append-system-prompt-file', botSystemPromptPath(resolveServerStateDir()),
-        '--allowedTools', REPLY_TOOL_ALLOW_RULE]],
-    // fresh_system_prompt is start-time-only; the pair the start installed survives the applied config turning it off.
-    ['start installed the snapshot pair; the applied config turns fresh_system_prompt off (the pair is kept)',
-      (b) => [{ mcp_config_path: join(b, 'boot-mcp.json'), system_prompt_mode: 'none', fresh_system_prompt: true }, true],
-      (b) => ({ mcp_config_path: join(b, 'applied-mcp.json'), system_prompt_mode: 'none', fresh_system_prompt: false }),
-      (b) => ['--mcp-config', join(b, 'boot-mcp.json'),
-        '--append-system-prompt-file', botSystemPromptPath(resolveServerStateDir()),
-        '--allowedTools', REPLY_TOOL_ALLOW_RULE,
-        '--system-prompt-snapshot', 'off']],
+    ['the applied config turns system prompts off and moves the MCP config',
+      (b) => ({ mcp_config_path: join(b, 'boot-mcp.json'), system_prompt_mode: 'append', append_system_prompt_file: join(b, 'boot-append.md'), fresh_system_prompt: false }),
+      (b) => ({ mcp_config_path: join(b, 'applied-mcp.json'), system_prompt_mode: 'none', append_system_prompt_file: join(b, 'applied-append.md') })],
+    ['the applied config names a readable append file and turns fresh_system_prompt on',
+      (b) => ({ mcp_config_path: join(b, 'boot-mcp.json'), system_prompt_mode: 'append', append_system_prompt_file: join(b, 'boot-append.md'), fresh_system_prompt: false }),
+      (b) => ({ mcp_config_path: join(b, 'applied-mcp.json'), system_prompt_mode: 'append', append_system_prompt_file: join(b, 'applied-append.md'), fresh_system_prompt: true })],
+    ['the applied config turns fresh_system_prompt off',
+      (b) => ({ mcp_config_path: join(b, 'boot-mcp.json'), system_prompt_mode: 'none', fresh_system_prompt: true }),
+      (b) => ({ mcp_config_path: join(b, 'applied-mcp.json'), system_prompt_mode: 'none', fresh_system_prompt: false })],
   ]
 
-  test.each(serverWideRows)('success: %s → one call, rules from the applied personas, every other field the start\'s', async (_label, boot, applied, expectedArgs) => {
+  test.each(serverWideRows)('success: %s → one call, rules from the applied personas, every other field the start\'s, no agent_args', async (_label, boot, applied) => {
     writeFileSync(join(baseDir, 'applied-append.md'), 'extra system prompt\n')
-    const [bootOverrides, appendReadable] = boot(baseDir)
-    const installed = await bootInstall(makePersonaConfig(bootOverrides, baseDir), appendReadable)
+    const installed = await bootInstall(makePersonaConfig(boot(baseDir), baseDir))
     const infhub = join(home, '.claude-infhub')
     const appliedCfg = makeMultiPersonaConfig(
       [{ name: 'Default Bot' }, { name: 'Infhub Bot', claude_config_dir: infhub }],
@@ -468,7 +485,8 @@ describe('refreshSlackChannelBotTemplate (step 5)', () => {
 
     const allow = [REPLY_TOOL_ALLOW_RULE, memoryRule(join(home, '.claude')), memoryRule(infhub)]
     expect(calls).toEqual([{ ...installed, allow, overwrite: true }])
-    expect(calls[0]!.agent_args).toEqual(expectedArgs(baseDir))
+    expect(calls[0]).not.toHaveProperty('agent_args')
+    expect(Object.keys(calls[0]!).sort()).toEqual(TEMPLATE_FIELDS)
     // Scope: every refreshed rule reaches into projects/*/memory, never a config-dir root.
     for (const rule of calls[0]!.allow?.slice(1) ?? []) expect(rule).toMatch(/\/projects\/\*\/memory\/\*\*\)$/)
     expect(calls[0]!.allow).not.toContain(`Read(/${infhub}/**)`)

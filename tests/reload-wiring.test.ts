@@ -914,16 +914,24 @@ describe('server-wide settings keep their start-time values after a confirmed ap
     expect(inEffect).not.toBe(applied)
   })
 
-  test('the applied config holder is written only by the start and by onApplied\'s configInEffect, and nothing reads the reload controller\'s own applied config or writes into it', () => {
-    const { loaded, outcome, assignAt } = startResolution(SERVER_CODE)
+  test('the applied config holder is written only by the start and by onApplied\'s configInEffect, and only the launch preparer\'s appliedConfig reads the reload controller\'s own applied config, which nothing writes into', () => {
+    const { controller, loaded, outcome, assignAt } = startResolution(SERVER_CODE)
     const writes = [...SERVER_CODE.matchAll(new RegExp(`(?<![\\w.$])${loaded}\\s*(?:[-+*/|&?]{1,2})?=(?![=>])\\s*([^\\n;]*)`, 'g'))]
     const startTime = startTimeConfig()
     const param = (controllerProps().get('onApplied') ?? '').match(/^\(?\s*(\w+)/)![1]!
     expect(writes.map((w) => w[1]!.trim()).sort()).toEqual([`${outcome}.config`, `configInEffect(${startTime}, ${param})`].sort())
     expect(writes.find((w) => w[1]!.trim() === `${outcome}.config`)!.index).toBe(assignAt)
     // The controller's applied() carries a confirmed change's server-wide
-    // values; a consumer bound to it would apply them at once.
-    expect(indicesOf(/\.\s*applied\s*\(/g, SERVER_CODE)).toEqual([])
+    // values; a consumer bound to it would apply them at once. The one
+    // exception is SR-4.5's Shared Prompt File: the launch preparer's
+    // appliedConfig, read at each Launch Call, and no other reference.
+    const preparerAt = callsOf(SERVER_CODE, 'createLaunchPromptPreparer')
+    expect(preparerAt).toHaveLength(1)
+    expect(onlyCallProps('createLaunchPromptPreparer').get('appliedConfig')).toBe(`() => ${controller}.applied()?.config`)
+    const [preparerOpen, preparerClose] = balancedAfter(SERVER_CODE, preparerAt[0]!, '(', ')')
+    const appliedRefs = indicesOf(/\.\s*applied\b/g, SERVER_CODE)
+    expect(appliedRefs).toHaveLength(1)
+    expect(appliedRefs[0]! > preparerOpen && appliedRefs[0]! < preparerClose).toBe(true)
     // The start's config is the controller's own object until a whole-value
     // write replaces the holder, so a member write through it would change the
     // config detection compares config.json with, and that alone would be a

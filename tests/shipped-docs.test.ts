@@ -292,6 +292,7 @@ import {
 } from '../src/ad-settings.ts'
 import { AD_VERSION_RECHECK_INTERVAL_MS, DEBUG_SKILL_PATH, DEBUG_SKILL_RUNTIME_STOP_SECTION_TITLE, PHASE1_FLOOR_VERSION, PHASE1_RUNBOOK_DOC, PHASE1_RUNBOOK_SECTION_TITLE, PUBLISHING_HOST_BLOCK_HEADING } from '../src/ad-version-gate.ts'
 import { DEFAULT_STORE_PATH } from '../src/agent-director-client.ts'
+import { BOT_SYSTEM_PROMPT_FILENAME, personaPromptFileUnreadableLine, serverWidePromptFileUnreadableLine } from '../src/bot-system-prompt.ts'
 import { CHANNEL_DELIVERY_FILE_NAME, CHANNEL_DELIVERY_UNREADABLE, SET_CHANNEL_DELIVERY_TOOL } from '../src/channel-delivery.ts'
 import {
   CLEAR_LATCH_COMMAND,
@@ -391,6 +392,8 @@ import {
 } from '../src/persona-episodes.ts'
 import {
   PERSONA_INSTANCE_ID_PREFIX,
+  PERSONA_PROMPT_FILE_PREFIX,
+  PERSONA_PROMPT_FILE_SUFFIX,
   PERSONA_TMUX_SESSION_PREFIX,
   personaInstanceId,
   personaKey,
@@ -7967,6 +7970,38 @@ const PROMPT_TIMING_ROWS: readonly DocRow[] = [
   ]],
 ]
 
+/** The debugging skill's section on the launch-time prompt-file warnings. */
+const PROMPT_FILE_WARNING_HEADING = "## A persona's prompt file can't be read at launch"
+
+/** One `###` entry of `PROMPT_FILE_WARNING_HEADING`'s section, flattened (a row's passage). */
+const promptFileWarningEntry = (title: string) => (text: string) =>
+  flat(requiredSection(requiredSection(text, PROMPT_FILE_WARNING_HEADING, REFERENCE_NAME), `### ${title}`, `${REFERENCE_NAME}, under "${PROMPT_FILE_WARNING_HEADING}",`))
+
+/**
+ * The launch-time prompt-file warnings in the debugging skill: each line
+ * quoted as its builder renders it, with the skill's placeholders, the two
+ * generated files named from their exported names, and the note that a
+ * conversation started by an earlier release still uses the shared prompt
+ * file. Rows of `README_DEO_ROWS`, so each item is self-checked there.
+ */
+const PROMPT_FILE_WARNING_ROWS: readonly DocRow[] = [
+  [`${DEBUG_SKILL_FILE} "${PROMPT_FILE_WARNING_HEADING}": the persona's prompt file and the shared prompt file, as named in the state directory`, sectionOf(REFERENCE_NAME, PROMPT_FILE_WARNING_HEADING), [
+    code(`${PERSONA_PROMPT_FILE_PREFIX}<key>${PERSONA_PROMPT_FILE_SUFFIX}`),
+    code(BOT_SYSTEM_PROMPT_FILENAME),
+  ]],
+  [`${DEBUG_SKILL_FILE} "### The persona's own file": the line as personaPromptFileUnreadableLine renders it, the top-level file never used in its place`, promptFileWarningEntry("The persona's own file"), [
+    () => personaPromptFileUnreadableLine('<name>', '<key>', '<path>'),
+    ci('The top-level file is never used in its place'),
+  ]],
+  [`${DEBUG_SKILL_FILE} "### The persona's own file": a conversation started by an earlier release still uses the shared prompt file until its next fresh conversation`, promptFileWarningEntry("The persona's own file"), [
+    ci('**A conversation started by an earlier release** still uses the shared prompt file'),
+    ci("never the persona's own file or own mode, until its next fresh conversation"),
+  ]],
+  [`${DEBUG_SKILL_FILE} "### The top-level file": the line as serverWidePromptFileUnreadableLine renders it`, promptFileWarningEntry('The top-level file'), [
+    () => serverWidePromptFileUnreadableLine('<path>'),
+  ]],
+]
+
 /**
  * The README rows of the contract that cases do not read
  * (`DocRow`, read by `docRowProblems`; each item self-checked by
@@ -8302,6 +8337,7 @@ const README_DEO_ROWS: readonly DocRow[] = [
   ...R55_DOWNGRADE_ROWS,
   ...REACTION_TIMING_ROWS,
   ...PROMPT_TIMING_ROWS,
+  ...PROMPT_FILE_WARNING_ROWS,
 ]
 
 /** The setup wizard's step on how a change takes effect, found by its title, whatever its number. */

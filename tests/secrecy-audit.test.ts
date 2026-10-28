@@ -751,6 +751,8 @@ const SAFE_DESCRIBERS = [
   'errnoSuffix',
   // Returns only one of CSCB's fixed launch-timeout form constants or `undefined`, never error text.
   'launchTimeoutFormOf',
+  // The system-prompt-unwritable line (src/bot-system-prompt.ts): the file's path, and of the error only queueErrorCode's checked code, redacted.
+  'promptFileFailureLine',
 ]
 
 const SAFE_CALL = new RegExp(`(?<![\\w$.])(?:${SAFE_DESCRIBERS.join('|')})\\s*\\(`)
@@ -1014,6 +1016,7 @@ describe("a caught error's text reaches a log line under src/ only redacted (sec
     ['the reported-name describer', 'try { f() } catch (err) { log(`x: ${describeReportedAdFailure(err)}`) }', []],
     ['the log describer of an agent-director failure', 'try { f() } catch (err) { log(`x: ${describeAdFailureForLog(err)}`) }', []],
     ['the stack-free describer', 'try { f() } catch (err) { log(`x: ${describeThrownValueWithoutStack(err)}`) }', []],
+    ['the prompt-file failure line', "try { f() } catch (err) { deps.log(promptFileFailureLine('k', err, dir)) }", []],
     [
       'a tainted local named like a described call does not taint the described calls',
       'try { f() } catch (err) { const described = String(err); log(`x: ${described}`); log(`y: ${describeThrownValue(err)}`) }',

@@ -4,7 +4,7 @@
  * Covers (key rule and fit constraints)(instance ID,
  * tmux name, labels, spawn env, with Claude Code's prompt suggestions off in
  * every persona env; a notice's quoted session and the exact attach
- * target), the effective config-dir set (
+ * target), the Persona Prompt File path and its key check, the effective config-dir set (
  * step 5)(persona target resolution),
  * (persona-reference rendering) and (no import side effects),
  * plus the test helper's token matcher (`TOKEN_LIKE` / `isTokenLike`), which
@@ -38,6 +38,7 @@ import {
   personaInstanceId,
   personaKey,
   personaLabels,
+  personaPromptFilePath,
   personaSpawnEnv,
   personaTmuxSessionName,
   quotedPersonaSessionName,
@@ -203,6 +204,37 @@ describe('derived identifiers', () => {
   test('different dirs give different labels', () => {
     const home = makeTempDir()
     expect(configDirLabelValue(join(home, 'a'), home)).not.toBe(configDirLabelValue(join(home, 'b'), home))
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Persona Prompt File path (SR-4.6)
+// ---------------------------------------------------------------------------
+
+describe('personaPromptFilePath', () => {
+  // A state dir that exists nowhere: the helper is string work only.
+  const stateDir = '/nonexistent-state-dir-for-test'
+
+  test.each(['ops_bot', 'ops_bot_5e2526f3', 'e84c538e', personaKey('Z'.repeat(200))])(
+    'key %p gives <state dir>/bot-system-prompt.<key>.md',
+    (key) => {
+      expect(personaPromptFilePath(stateDir, key)).toBe(`${stateDir}/bot-system-prompt.${key}.md`)
+    },
+  )
+
+  test('the path depends only on the key: the same key gives the same file, keys that prefix one another stay apart', () => {
+    expect(personaPromptFilePath(stateDir, 'dev')).toBe(personaPromptFilePath(stateDir, 'dev'))
+    expect(personaPromptFilePath(stateDir, 'dev')).not.toBe(personaPromptFilePath(stateDir, 'dev_2'))
+  })
+
+  test.each([
+    ['a traversal', '../escape'],
+    ['a path separator', 'a/b'],
+    ['an upper-case key', 'OpsBot'],
+    ['the empty key', ''],
+    ['a key longer than PERSONA_KEY_MAX_LENGTH', 'a'.repeat(PERSONA_KEY_MAX_LENGTH + 1)],
+  ])('throws for %s, a key failing PERSONA_KEY_RE', (_label, key) => {
+    expect(() => personaPromptFilePath(stateDir, key)).toThrow('personaPromptFilePath: not a persona key')
   })
 })
 

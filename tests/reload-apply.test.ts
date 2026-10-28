@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { existsSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 
-import type { DecideParams } from 'agent-director'
+import type { DecideParams, SpawnParams } from 'agent-director'
 import {
   CHANNEL_DELIVERY_DROP_DECLARATION_CHANGED,
   CHANNEL_DELIVERY_DROP_NOT_APPLIED,
@@ -68,7 +68,8 @@ import {
   PERSONA_SLACK_UNREACHABLE,
   UNCLAIMED_CHANNEL,
 } from '../src/persona-diagnostics.ts'
-import { configDirLabelValue, personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
+import { configDirLabelValue, personaInstanceId, personaPromptFilePath, renderPersonaRef } from '../src/persona-identity.ts'
+import { TAG_DESCRIPTION } from '../src/tag-description.ts'
 import { DM_DESTINATION_SETTINGS as LIFECYCLE_DM_DESTINATION_SETTINGS } from '../src/persona-lifecycle.ts'
 import { formatPersonaNotice, PERSONA_TEARDOWN_NOTICE_DURING_WAIT } from '../src/persona-notifier.ts'
 import {
@@ -5233,6 +5234,144 @@ describe('a confirmed prompt-key change keeps every instance, and takes effect a
   })
 })
 
+/** The real launch path with the production launch preparer installed (`opts.launchPromptPreparer`). */
+const REAL_LAUNCH_WITH_PREPARER: RunningOptions = { ...REAL_LAUNCH, launchPromptPreparer: true }
+
+/** The generated file's content with `operator`'s content after the Tag Description, or the Tag Description alone. */
+function promptContent(operator?: string): string {
+  return operator === undefined ? TAG_DESCRIPTION : `${TAG_DESCRIPTION}\n\n${readFileSync(operator, 'utf-8')}`
+}
+
+/** Persona `name`'s Persona Prompt File as the run's preparer wrote it under `h.stateDir`; undefined when absent. */
+function personaPromptOf(name: string): string | undefined {
+  const path = personaPromptFilePath(h.stateDir, h.key(name))
+  return existsSync(path) ? readFileSync(path, 'utf-8') : undefined
+}
+
+/** The Shared Prompt File as the run's preparer wrote it under `h.stateDir`; undefined when absent. */
+function sharedPromptOf(): string | undefined {
+  const path = botSystemPromptPath(h.stateDir)
+  return existsSync(path) ? readFileSync(path, 'utf-8') : undefined
+}
+
+/** Every spawn's params the stub received for persona `name`, in order (collisions included). */
+function spawnParamsOf(run: ReloadRun, name: string): SpawnParams[] {
+  const id = personaInstanceId(h.key(name))
+  return run.composition!.agentDirector.spawnCalls.filter((params) => params.instance_id === id)
+}
+
+/**
+ * The per-call `agent_args` a spawn of persona `name` passes, spelled out
+ * (start-time `mcp`, the snapshot pair unless `fresh` is `false`). The
+ * Persona Prompt File sits under `promptDir`: the installed preparer's
+ * `stateDir` (`h.stateDir` with `REAL_LAUNCH_WITH_PREPARER`), else, with no
+ * preparer installed, `resolveServerStateDir()`.
+ */
+function expectedAgentArgs(name: string, mcp: string, { fresh = true, promptDir = resolveServerStateDir() }: { fresh?: boolean; promptDir?: string } = {}): string[] {
+  return [
+    '--mcp-config', mcp,
+    '--append-system-prompt-file', personaPromptFilePath(promptDir, h.key(name)),
+    '--allowedTools', REPLY_TOOL_ALLOW_RULE,
+    ...(fresh ? ['--system-prompt-snapshot', 'off'] : []),
+  ]
+}
+
+/**
+ * Persona `name`'s next Launch through the restart path: its row is made
+ * `ended` with another directory's `config_dir` label, so the ladder's
+ * optimistic spawn collides and a reuse spawn of its id follows; both
+ * generated files are removed first, so what they hold afterwards is what
+ * this Launch wrote. Returns the reuse spawn's params.
+ */
+async function nextLaunch(run: ReloadRun, persona: PersonaInput): Promise<SpawnParams> {
+  h.seedRow(persona, { state: 'ended', configDir: h.configDir(`${persona.name}-earlier`) })
+  rmSync(personaPromptFilePath(h.stateDir, h.key(persona.name)), { force: true })
+  rmSync(botSystemPromptPath(h.stateDir), { force: true })
+  const from = run.composition!.instanceCallsOf(persona.name).length
+  expect(await run.relaunch(persona.name)).toBe(true)
+  expect(instanceCallsSince(run, persona.name, from)).toEqual(['spawn ErrInstanceIdCollision', 'reuse-spawn ok'])
+  const spawns = spawnParamsOf(run, persona.name).slice(-2)
+  // The collided spawn and the reuse spawn pass the same arguments.
+  expect(spawns[0]!.agent_args).toEqual(spawns[1]!.agent_args)
+  expect(spawns[1]!.reuse_finished).toBe(true)
+  return spawns[1]!
+}
+
+describe('a confirmed prompt change reaches the next Launch through the launch preparer (real launch, production preparer)', () => {
+  test.each<{ what: string; after: (files: { shared: string; next: string }) => TopLevel; inherited: (files: { shared: string; next: string }) => string | undefined }>([
+    { what: 'append_system_prompt_file', after: (f) => ({ append_system_prompt_file: f.next }), inherited: (f) => f.next },
+    { what: 'system_prompt_mode', after: (f) => ({ append_system_prompt_file: f.shared, system_prompt_mode: 'none' }), inherited: () => undefined },
+  ])("a confirmed top-level $what change reaches alpha's next Launch (inheriting) in its Persona Prompt File and the Shared Prompt File; charlie's next Launch (own file and mode) keeps its own content while the Shared Prompt File still follows the top level; run.serverConfig() keeps the start-time values", async ({ after, inherited }) => {
+    const files = { shared: promptFile('shared'), next: promptFile('shared-next'), charlie: promptFile('charlie-own') }
+    const { run, personas } = await running(['alpha', ['charlie', { append_system_prompt_file: files.charlie, system_prompt_mode: 'append' }]], {
+      ...REAL_LAUNCH_WITH_PREPARER,
+      top: { append_system_prompt_file: files.shared },
+    })
+    const [alpha, charlie] = personas
+    // The start's launches wrote each file from the start-time values.
+    expect(personaPromptOf('alpha')).toBe(promptContent(files.shared))
+    expect(personaPromptOf('charlie')).toBe(promptContent(files.charlie))
+    expect(sharedPromptOf()).toBe(promptContent(files.shared))
+
+    await applyConfig(run, personas, after(files))
+    expect(run.serverConfig()!.append_system_prompt_file).toBe(files.shared)
+    expect(run.serverConfig()!.system_prompt_mode).toBe('append')
+
+    const alphaSpawn = await nextLaunch(run, alpha!)
+    expect(personaPromptOf('alpha')).toBe(promptContent(inherited(files)))
+    expect(sharedPromptOf()).toBe(promptContent(inherited(files)))
+    expect(alphaSpawn.agent_args).toContain(personaPromptFilePath(h.stateDir, h.key('alpha')))
+
+    const charlieSpawn = await nextLaunch(run, charlie!)
+    expect(personaPromptOf('charlie')).toBe(promptContent(files.charlie))
+    expect(sharedPromptOf()).toBe(promptContent(inherited(files)))
+    expect(charlieSpawn.agent_args).toContain(personaPromptFilePath(h.stateDir, h.key('charlie')))
+
+    // The running server's top-level values stay the start-time ones.
+    expect(run.serverConfig()!.append_system_prompt_file).toBe(files.shared)
+    expect(run.serverConfig()!.system_prompt_mode).toBe('append')
+    expect(run.logs.filter((l) => l.includes('system-prompt-unwritable'))).toEqual([])
+    expectNoPostNoLeak(run)
+  })
+
+  test("a confirmed change of bravo's own append_system_prompt_file makes no lifecycle call, and only bravo's next Launch writes the new content to its Persona Prompt File; alpha's file and the Shared Prompt File keep the top-level content", async () => {
+    const files = { shared: promptFile('shared'), own: promptFile('bravo-own') }
+    const { run, personas } = await running(['alpha', 'bravo'], { ...REAL_LAUNCH_WITH_PREPARER, top: { append_system_prompt_file: files.shared } })
+    const [alpha] = personas
+    expect(personaPromptOf('bravo')).toBe(promptContent(files.shared))
+    const cp = run.checkpoint()
+
+    const bravo = h.persona('bravo', { append_system_prompt_file: files.own })
+    await applyConfig(run, [alpha!, bravo], { append_system_prompt_file: files.shared })
+    expect(run.since(cp).lifecycle).toEqual([])
+    // Not yet launched: bravo's file is still the start's.
+    expect(personaPromptOf('bravo')).toBe(promptContent(files.shared))
+
+    await nextLaunch(run, bravo)
+    expect(personaPromptOf('bravo')).toBe(promptContent(files.own))
+    expect(sharedPromptOf()).toBe(promptContent(files.shared))
+    expect(personaPromptOf('alpha')).toBe(promptContent(files.shared))
+    expect(spawnParamsOf(run, 'alpha').length).toBe(1)
+    expectNoPostNoLeak(run)
+  })
+
+  test('after a confirmed change of mcp_config_path and fresh_system_prompt, the next spawn still passes the start-time values in its per-call agent_args, naming its own Persona Prompt File', async () => {
+    const start = join(h.root, 'mcp-start.json')
+    const { run, personas } = await running(['alpha', 'bravo'], { ...REAL_LAUNCH_WITH_PREPARER, top: { mcp_config_path: start } })
+    const [, bravo] = personas
+    expect(spawnParamsOf(run, 'bravo').at(-1)!.agent_args).toEqual(expectedAgentArgs('bravo', start, { promptDir: h.stateDir }))
+
+    await applyConfig(run, personas, { mcp_config_path: join(h.root, 'mcp-next.json'), fresh_system_prompt: false })
+    expect(run.appliedConfigs.at(-1)!.mcp_config_path).toBe(join(h.root, 'mcp-next.json'))
+    expect(run.appliedConfigs.at(-1)!.fresh_system_prompt).toBe(false)
+
+    const spawn = await nextLaunch(run, bravo!)
+    expect(spawn.agent_args).toEqual(expectedAgentArgs('bravo', start, { promptDir: h.stateDir }))
+    expect(personaPromptOf('bravo')).toBe(promptContent())
+    expectNoPostNoLeak(run)
+  })
+})
+
 describe('a changed server-wide setting is recorded and takes effect at the next server start (the server-wide row)', () => {
   test.each<{ setting: 'port' | 'reply_chunk_limit'; before: number; after: number }>([
     { setting: 'port', before: 3101, after: 3102 },
@@ -5385,26 +5524,32 @@ describe('step 5: the agent-director template refresh (step 5)', () => {
     expectNoPostNoLeak(run)
   })
 
-  test("step 5 keeps the template's start-time server-wide arguments: an apply that adds delta with a new directory and also changes mcp_config_path and the system-prompt settings refreshes the allow rules only, without probing the append file again (real composition)", async () => {
+  test("step 5 keeps the template's start-time fields, and every spawn its start-time per-call arguments: an apply that adds delta with a new directory and also changes mcp_config_path and the system-prompt settings refreshes the allow rules only; neither template carries agent_args, and delta's spawn passes the start-time mcp_config_path and its own Persona Prompt File, never the operator file, whose absence changes nothing (real launch)", async () => {
     const prompt = join(h.root, 'system-prompt.md')
     writeFileSync(prompt, 'be brief\n')
     const startTop: TopLevel = { mcp_config_path: join(h.root, 'mcp-start.json'), system_prompt_mode: 'append', append_system_prompt_file: prompt }
-    const { run, personas } = await running(['alpha', 'bravo'], { realLifecycle: true, top: startTop })
-    // the template always appends the generated prompt; an
-    // operator file's later absence cannot change the installed arguments.
+    const { run, personas } = await running(['alpha', 'bravo'], { ...REAL_LAUNCH, top: startTop })
+    // every spawn names its own generated prompt file; an
+    // operator file's later absence cannot change a spawn's arguments.
     rmSync(prompt)
     const installed = run.composition!.installedTemplate!
-    expect(installed.agent_args).toEqual(expect.arrayContaining(['--mcp-config', startTop.mcp_config_path!, '--append-system-prompt-file', botSystemPromptPath(resolveServerStateDir())]))
-    expect(installed.agent_args).not.toContain(prompt)
+    expect('agent_args' in installed).toBe(false)
+    for (const name of ['alpha', 'bravo']) {
+      expect(spawnParamsOf(run, name).at(-1)!.agent_args).toEqual(expectedAgentArgs(name, startTop.mcp_config_path!))
+    }
 
     await applyConfig(run, withDelta(personas), { mcp_config_path: join(h.root, 'mcp-next.json'), system_prompt_mode: 'none' })
 
     expect(templateCalls(run)).toEqual([
       { ...installed, allow: templateAllowRules(ownConfigDir('alpha'), ownConfigDir('bravo'), ownConfigDir('delta')), overwrite: true },
     ])
+    expect('agent_args' in templateCalls(run)[0]!).toBe(false)
     expect(run.serverConfig()!.mcp_config_path).toBe(startTop.mcp_config_path!)
     expect(run.serverConfig()!.system_prompt_mode).toBe('append')
     expect(run.lifecycle.outcome(h.key('delta'))).toBe('up')
+    const deltaSpawn = spawnParamsOf(run, 'delta').at(-1)!
+    expect(deltaSpawn.agent_args).toEqual(expectedAgentArgs('delta', startTop.mcp_config_path!))
+    expect(deltaSpawn.agent_args).not.toContain(prompt)
     expect(run.logsOf(RELOAD_APPLIED)).toHaveLength(1)
     await expectNothingPendingAfter(run)
     expectNoPostNoLeak(run)
@@ -5413,10 +5558,13 @@ describe('step 5: the agent-director template refresh (step 5)', () => {
   // fresh_system_prompt is a start-time server-wide
   // setting. A confirmed change of only it is recorded; the running server keeps
   // `true` and the template it installed (the pair); the next start runs `false`.
-  test("a confirmed change of only fresh_system_prompt to false is recorded and makes no template call or lifecycle operation: the running server keeps true and the installed pair, and the next start installs the template without it (real composition)", async () => {
-    const { run, personas } = await running(['alpha', 'bravo'], { realLifecycle: true })
+  test("a confirmed change of only fresh_system_prompt to false is recorded and makes no template call or lifecycle operation: the running server keeps true and its next spawn the pair, and the next start's spawns pass no pair; neither template carries agent_args (real launch)", async () => {
+    const { run, personas } = await running(['alpha', 'bravo'], REAL_LAUNCH)
+    const [, bravo] = personas
+    const mcp = run.serverConfig()!.mcp_config_path
     const installed = run.composition!.installedTemplate!
-    expect(installed.agent_args!.slice(-2)).toEqual(['--system-prompt-snapshot', 'off'])
+    expect('agent_args' in installed).toBe(false)
+    expect(spawnParamsOf(run, 'bravo').at(-1)!.agent_args).toEqual(expectedAgentArgs('bravo', mcp))
     expect(run.serverConfig()!.fresh_system_prompt).toBe(true)
     const cp = run.checkpoint()
 
@@ -5432,21 +5580,28 @@ describe('step 5: the agent-director template refresh (step 5)', () => {
     expect(run.logsOf(RELOAD_NOOP)).toEqual([])
     // The running server keeps its start-time value and the template as installed ...
     expect(run.composition!.installedTemplate).toEqual(installed)
-    expect(run.composition!.installedTemplate!.agent_args!.slice(-2)).toEqual(['--system-prompt-snapshot', 'off'])
     expect(run.serverConfig()!.fresh_system_prompt).toBe(true)
     // ... and the record holds the change.
     expect(JSON.parse(h.readRecord()!.toString('utf-8')).fresh_system_prompt).toBe(false)
     expect(run.appliedConfigs.at(-1)!.fresh_system_prompt).toBe(false)
     await expectNothingPendingAfter(run)
+    // bravo's next spawn still passes the pair.
+    expect((await nextLaunch(run, bravo!)).agent_args).toEqual(expectedAgentArgs('bravo', mcp))
     expectNoPostNoLeak(run)
 
     await run.stop()
-    const restarted = await h.start({ realLifecycle: true })
+    // Each persona's kept row ended under another directory, so the restart's launch is a reuse spawn.
+    for (const persona of personas) h.seedRow(persona, { state: 'ended', configDir: h.configDir(`${persona.name}-earlier`) })
+    const restarted = await h.start(REAL_LAUNCH)
 
     expect(restarted.serverConfig()!.fresh_system_prompt).toBe(false)
-    const restartedTemplate = restarted.composition!.installedTemplate!
-    expect(restartedTemplate.agent_args).not.toContain('--system-prompt-snapshot')
-    expect(restartedTemplate.agent_args).toEqual(installed.agent_args!.slice(0, -2))
+    expect('agent_args' in restarted.composition!.installedTemplate!).toBe(false)
+    expect(restarted.composition!.installedTemplate).toEqual(installed)
+    for (const persona of personas) {
+      const spawn = spawnParamsOf(restarted, persona.name).at(-1)!
+      expect(spawn.reuse_finished).toBe(true)
+      expect(spawn.agent_args).toEqual(expectedAgentArgs(persona.name, mcp, { fresh: false }))
+    }
     expectNoPostNoLeak(restarted)
   })
 

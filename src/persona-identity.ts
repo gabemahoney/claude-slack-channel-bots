@@ -6,8 +6,8 @@
  * and errors, the name-or-key target resolver used
  * by `/interject` and the crontable, and the pure derivations of every
  * agent-director and tmux identifier a persona gets: instance
- * ID, tmux session name, labels (including the `config_dir` label) and the
- * spawn-environment values.
+ * ID, tmux session name, labels (including the `config_dir` label), the
+ * spawn-environment values and the Persona Prompt File's path.
  *
  * Pure module: no module-scope side effects, no file-system
  * or environment access, and nothing reads the home directory at import.
@@ -23,7 +23,7 @@
 
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
-import { resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 
 // ---------------------------------------------------------------------------
 // Persona key constants
@@ -75,6 +75,12 @@ export const CONFIG_DIR_HASH_LENGTH = 12
 
 /** Directory, relative to the home directory, that an unconfigured claude_config_dir resolves to. */
 export const DEFAULT_CLAUDE_CONFIG_SUBDIR = '.claude'
+
+/** File-name prefix of every Persona Prompt File (`bot-system-prompt.<key>.md`). */
+export const PERSONA_PROMPT_FILE_PREFIX = 'bot-system-prompt.'
+
+/** File-name suffix of every Persona Prompt File. */
+export const PERSONA_PROMPT_FILE_SUFFIX = '.md'
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -173,6 +179,19 @@ export function personaInstanceId(key: string): string {
 /** tmux session name for a persona key: `slack_bot_<key>`. */
 export function personaTmuxSessionName(key: string): string {
   return `${PERSONA_TMUX_SESSION_PREFIX}${key}`
+}
+
+/**
+ * A persona's Persona Prompt File: `<stateDir>/bot-system-prompt.<key>.md`,
+ * the generated prompt file every plain and reuse spawn of the persona names.
+ * Depends only on the key, so every launch of the persona names the same
+ * path. Throws an `Error` when `key` does not match `PERSONA_KEY_RE`, so no
+ * other value becomes part of the path. Reads neither the file system nor
+ * the environment: the caller passes the state directory.
+ */
+export function personaPromptFilePath(stateDir: string, key: string): string {
+  if (!PERSONA_KEY_RE.test(key)) throw new Error(`personaPromptFilePath: not a persona key: ${JSON.stringify(key)}`)
+  return join(stateDir, `${PERSONA_PROMPT_FILE_PREFIX}${key}${PERSONA_PROMPT_FILE_SUFFIX}`)
 }
 
 /**

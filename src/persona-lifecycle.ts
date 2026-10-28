@@ -234,7 +234,9 @@
  * step 1's swap of the applied set is what its next launch reads (the spawn
  * environment and `config_dir` label, the label check before a resume, AD
  * pre-trust, the legacy-hook cleanup record and hook install, the transcript
- * diagnosis, its Reactions In Force) and what the next server start reads,
+ * diagnosis, its Reactions In Force, its Persona Prompt File, written from the
+ * applied persona's Effective prompt keys, and the Shared Prompt File, written
+ * from the applied top-level prompt keys, both before each Launch Call) and what the next server start reads,
  * and its running instance is kept.
  *
  * Logging: plain `[slack]` lines through the injected logger, token-free; a

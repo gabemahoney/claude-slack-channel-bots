@@ -3,7 +3,6 @@ import { createDeliveryPreparation } from '../../src/delivery-intake.ts'
 import { createDeliveryReporting } from '../../src/delivery-notices.ts'
 
 import {
-  accessSync,
   chmodSync,
   closeSync,
   existsSync,
@@ -82,6 +81,7 @@ import { _resetAckTracker, consumeAck, createDeliveryAckCallback, createQueuedAc
 import { _resetReactionsInForce, forgetReactionsInForce, reactionsInForceOf, recordReactionsInForce } from '../../src/reactions-in-force.ts'
 import { resetClientForTests, setClientForTests } from '../../src/agent-director-client.ts'
 import { buildTemplateParams, type TemplateRefreshResult } from '../../src/agent-director-template.ts'
+import { createLaunchPromptPreparer } from '../../src/bot-system-prompt.ts'
 import { bindConflictNotice, createConflictLatch, type ConflictLatch } from '../../src/conflict-latch.ts'
 import { createKillFailureAlerts, createPersonaEpisodes, type KillFailureAlerts } from '../../src/persona-episodes.ts'
 import { bindInvalidFlagsHoldSetReaction, createInvalidFlagsHold, type InvalidFlagsHold } from '../../src/invalid-flags-hold.ts'
@@ -138,7 +138,7 @@ import {
   type SessionEntry,
   type SessionToolDeps,
 } from '../../src/registry.ts'
-import { _resetConfiguredPersonaQuery, _resetFindMissingMemo, _resetInFlightLaunches, _resetInvalidFlagsHold, _resetLiveRowSequenceRegistry, _resetOldLifeHolds, _resetOldLifeWaitBindings, _resetRetiredKeyStore, _resetSpawnHomeDir, _setSpawnHomeDir, buildLiveRowSequenceDeps, checkLaunchConfigDir, createOldLifeHoldEndRetry, forgetOldLifeWaits, isLiveRowSequenceRunning, oldLifeHeldDirectory, personaRetryBlockCause, killPersonaInstanceForTeardown, launchSession, oldLifeHoldStep, personaConfigDirLabelValue, setConfigDirUnresolvableHook, setConfiguredPersonaQuery, setConflictLatch, setInvalidFlagsHold, setLiveRowSequenceRegistry, setOldLifeHolds, setOldLifeWaitBindings, setRetiredKeyStore, setSessionNotifier, SPAWN_ACTION_FRESH_RETIRED, spawnForPersona, startLiveRowSequence, stopLiveRowSequence, whenLaunchSettled, type SpawnPersonaResult } from '../../src/session-manager.ts'
+import { _resetConfiguredPersonaQuery, _resetFindMissingMemo, _resetInFlightLaunches, _resetInvalidFlagsHold, _resetLiveRowSequenceRegistry, _resetOldLifeHolds, _resetOldLifeWaitBindings, _resetRetiredKeyStore, _resetSpawnHomeDir, _setSpawnHomeDir, buildLiveRowSequenceDeps, checkLaunchConfigDir, createOldLifeHoldEndRetry, forgetOldLifeWaits, isLiveRowSequenceRunning, oldLifeHeldDirectory, personaRetryBlockCause, killPersonaInstanceForTeardown, launchSession, oldLifeHoldStep, personaConfigDirLabelValue, setConfigDirUnresolvableHook, setConfiguredPersonaQuery, setConflictLatch, setInvalidFlagsHold, setLiveRowSequenceRegistry, setOldLifeHolds, setOldLifeWaitBindings, setRetiredKeyStore, setSessionNotifier, setSystemPromptPreparer, SPAWN_ACTION_FRESH_RETIRED, spawnForPersona, startLiveRowSequence, stopLiveRowSequence, whenLaunchSettled, type SpawnPersonaResult } from '../../src/session-manager.ts'
 import type { ApplyBringUpOptions, ApplyStepSlots, InPlaceApplyInput } from '../../src/reload-apply.ts'
 import { composePendingFile, parsePendingFingerprint } from '../../src/reload-fingerprint.ts'
 import { DESTRUCTIVE_PREFIX, PENDING_PREVIEW_TITLE, type InPlaceSetting } from '../../src/reload-plan.ts'
@@ -991,6 +991,20 @@ export interface ReloadRunOptions {
   realLifecycle?: boolean
 
   realLaunch?: boolean
+  /**
+   * With `realLaunch`: install the production launch preparer as `server.ts`
+   * installs it (`setSystemPromptPreparer(createLaunchPromptPreparer(...))`),
+   * its `appliedConfig` reading the run's controller's applied configuration
+   * at each call, its `stateDir` `h.stateDir`, its legacy reply-hook cleanup
+   * a no-op and its `log` `run.logs`. Every Launch Call of the run then
+   * writes the persona's Persona Prompt File and the Shared Prompt File under
+   * `h.stateDir` first, and the session manager logs the returned warning
+   * lines to `run.logs`. The harness holds no preparer logic of its own. Off
+   * by default: a realLaunch run without it installs none (and removes any
+   * an earlier run left installed), so its launches write no prompt file.
+   * Removed at `h.cleanup()`.
+   */
+  launchPromptPreparer?: boolean
   /** With `realLifecycle`: options for the agent-director stub (e.g. `killError`). Its call captures are the harness's own. */
   agentDirector?: StubClientOptions
 
@@ -2446,14 +2460,11 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     /**
      * The template params the start's install writes, over the start
      * configuration; see `installedTemplate`. Built once, when the start
-     * applies (`run.resolveStart()`), as `server.ts` installs it at start: the
-     * append file is probed then, never at a later read.
+     * applies (`run.resolveStart()`), as `server.ts` installs it at start,
+     * never at a later read.
      */
     function installTemplateAtStart(start: PersonaConfig): void {
-      installedTemplateCache = buildTemplateParams(start, {
-        accessSync: (path, mode) => accessSync(path, mode),
-        stderrWrite: log,
-      })
+      installedTemplateCache = buildTemplateParams(start)
     }
 
     /** What the start's install wrote; undefined until the start applied. */
@@ -3316,6 +3327,17 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         _resetOldLifeWaitBindings()
         installedWaitBindingsOwner = undefined
       }
+      // As main() installs it (see `opts.launchPromptPreparer`); otherwise none.
+      setSystemPromptPreparer(
+        runOpts.launchPromptPreparer === true
+          ? createLaunchPromptPreparer({
+              appliedConfig: () => controller.applied()?.config,
+              stateDir,
+              removeLegacyReplyHooks: () => undefined,
+              log,
+            })
+          : undefined,
+      )
       // As main() registers it, after the session manager's own end observer
       // (`setOldLifeHolds` above), so a hold's wait is stopped first: once a hold ends, each persona recorded as waiting on it
       // that is still applied and not latched is retried at once through the
@@ -3637,6 +3659,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           _resetFindMissingMemo()
           setConfigDirUnresolvableHook(undefined)
           setSessionNotifier(undefined)
+          setSystemPromptPreparer(undefined)
           setConflictLatch(undefined)
           _resetInvalidFlagsHold()
           _resetConfiguredPersonaQuery()

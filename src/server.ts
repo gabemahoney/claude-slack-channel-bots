@@ -53,7 +53,7 @@
  */
 
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
-import { prepareBotSystemPrompt, botSystemPromptPath } from './bot-system-prompt.ts'
+import { createLaunchPromptPreparer, promptFileFailureLine, writeSharedPromptFile } from './bot-system-prompt.ts'
 import type { Client } from 'agent-director'
 import { createDeliveryEngines, createDeliveryLifecycle, type DeliveryEngines, type DeliveryLifecycle, type DeliveryEngineEvent } from './delivery-engine.ts'
 import { createDeliveryAdScope } from './delivery-ad-scope.ts'
@@ -204,7 +204,7 @@ import { createPersonaDestinations } from './persona-destination.ts'
 import { createPersonaDestinationHold } from './persona-destination-hold.ts'
 import { createSlowRecoveryTracker } from './slow-recovery.ts'
 import { createDeliveryReporting } from './delivery-notices.ts'
-import { buildDeliveryDiagnostic, buildQueuedMessageRetryLine, SYSTEM_PROMPT_UNWRITABLE, queueErrorCode } from './persona-diagnostics.ts'
+import { buildQueuedMessageRetryLine } from './persona-diagnostics.ts'
 import { createPersonaRouting } from './persona-routing.ts'
 import { createDeliveryQueue, type ReplyReminderQueue, type QueueEvent } from './delivery-queue.ts'
 import { createReplyReminders, type ReplyReminders } from './reply-reminder.ts'
@@ -223,7 +223,6 @@ import {
 import { KILL_FAILURE_CONTEXT_PERSONA_TEARDOWN, KILL_FAILURE_CONTEXT_RECOVERY } from './kill-failure-alert.ts'
 import { resolveSlackApiUrlOverride } from './persona-slack-clients.ts'
 import { createUnhandledRejectionHandler, describeThrownValue, renderLogMessageText } from './persona-connection-errors.ts'
-import { redactSlackLogText } from './slack-log-redaction.ts'
 import { createPersonaEventRouter } from './persona-event-router.ts'
 import {
   composePersonaStatusListeners,
@@ -2884,21 +2883,24 @@ export async function main(): Promise<void> {
   const testTimers = installTestTimerOverrides(personaConfig.test_timer_overrides, (line) => console.error(line))
   const testMcpDropEnabled = personaConfig.test_mcp_drop_endpoint === true
   if (testMcpDropEnabled) console.error(TEST_MCP_DROP_START_LINE)
-  // startup failure is local; every launch retries the write and fails closed.
-  const prepareSystemPrompt = (key: string): void => {
-    try {
-      if (personaConfig === null) throw new Error('persona configuration unavailable')
-      const persona = personaConfig.personas.find(persona => persona.key === key)
-      if (persona) removeLegacyReplyHooks([persona.claude_config_dir])
-      prepareBotSystemPrompt(personaConfig, STATE_DIR)
-    } catch (err) {
-      const code = redactSlackLogText(queueErrorCode(err))
-      console.error(buildDeliveryDiagnostic(SYSTEM_PROMPT_UNWRITABLE, key, `path=${JSON.stringify(botSystemPromptPath(STATE_DIR))} code=${code}`))
-      throw err
-    }
+  // Before every Launch Call: the Launch Call's Persona Prompt File, from
+  // that Persona's Effective prompt keys, and the Shared Prompt File, from
+  // the reload controller's applied top-level prompt keys (never the
+  // start-time configInEffect values), read at each call. Spawns name the
+  // Persona Prompt File under the preparer's STATE_DIR.
+  setSystemPromptPreparer(createLaunchPromptPreparer({
+    appliedConfig: () => reload.applied()?.config,
+    stateDir: STATE_DIR,
+    removeLegacyReplyHooks,
+    log: line => console.error(line),
+  }))
+  // The Shared Prompt File once at start, from the start's applied
+  // configuration. A failure is local; every launch writes it again and fails closed.
+  try {
+    writeSharedPromptFile(start.config, STATE_DIR)
+  } catch (err) {
+    console.error(promptFileFailureLine('server-start', err, STATE_DIR))
   }
-  setSystemPromptPreparer(prepareSystemPrompt)
-  try { prepareSystemPrompt('server-start') } catch { /* persona launches retry independently */ }
 
   console.error(`[slack] Loaded persona config: ${personaConfig.personas.length} persona(s)`)
   // The start-time applied config (declared before the reload controller).
