@@ -12,10 +12,12 @@ import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { makeRoutingHarness, resetRoutingState, NEVER_FIRE_RESTART_DELAY_S, type RoutingHarness } from './test-helpers/persona-routing-harness.ts'
 import { makeAppMention, makeChannelMessage, makeDm, makeBotMessage, makeWebhookPost, makeStubSlack, mentionText, ENVELOPE_FLAG_FORMS, type SlackEvent } from './test-helpers/slack-stub.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
-import { readQueue, seedQueue, slackInput } from './test-helpers/delivery-queue.ts'
+import { queuePath, reactionFields, readQueue, seedQueue, slackInput } from './test-helpers/delivery-queue.ts'
 import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { makeQueue } from './test-helpers/delivery-queue.ts'
 import { isRestartPendingOrActive } from '../src/restart.ts'
+import { recordReactionsInForce } from '../src/reactions-in-force.ts'
+import type { ChannelMode } from '../src/config.ts'
 const CA = 'C0TEST001', CB = 'C0TEST002', CS = 'C0SHARED1', CX = 'C0OTHER01'
 let dir: string; let harnesses: RoutingHarness[]
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'routing-queue-')); harnesses = []; resetRoutingState() })
@@ -268,4 +270,89 @@ test.each(['quick', 'late'] as const)('%s lookup completion clears its injected 
     expect(readQueue(dir).filter(r => r.kind === 'fixed')).toHaveLength(1)
     expect(wakes).toEqual(['alpha']); expect(clock.pendingCount()).toBe(0)
   } finally { await preparation.stop(); await queue.stop() }
+})
+
+describe('per-persona Queued Reaction In Force at intake', () => {
+  // alpha's own Queued Reaction is an emoji, beta's is Off, and the server-wide value differs from both.
+  const SERVER_WIDE = 'server_wide_queue'
+  const specs = () => [
+    { name: 'alpha', channels: [{ id: CS, delivery: 'all' as const }], dm: { enabled: true }, queued_ack_reaction: 'alpha_queue' },
+    { name: 'beta', channels: [{ id: CS, delivery: 'all' as const }], dm: { enabled: true }, queued_ack_reaction: false as const },
+  ]
+  function reactionHarness(mode: ChannelMode = 'declarative') {
+    const h = makeRoutingHarness(specs(), dir, { restartDelayS: NEVER_FIRE_RESTART_DELAY_S, mode, overrides: { queued_ack_reaction: SERVER_WIDE } }); harnesses.push(h); return h
+  }
+  /** One message both personas accept: shared `all` channel, both mentioned in an unconfigured channel (fungible), or a DM. */
+  function bothEvent(h: RoutingHarness, mode: ChannelMode, conversation: 'channel' | 'dm'): SlackEvent {
+    if (conversation === 'dm') return makeDm({ text: 'direct' })
+    if (mode === 'declarative') return makeChannelMessage({ channel: CS, text: 'both' })
+    return makeChannelMessage({ channel: CX, text: `${mentionText(h.p('alpha').stub.identity.botUserId)} ${mentionText(h.p('beta').stub.identity.botUserId)} both` })
+  }
+  /** Persona `key`'s accepted journal lines as the bytes on disk parse, with no schema check. */
+  const acceptedLines = (key: string) => readFileSync(queuePath(dir, key), 'utf8').split('\n').filter(Boolean)
+    .map(line => JSON.parse(line) as Record<string, unknown>).filter(r => r.kind === 'accepted' && !('compact' in r))
+  /** Every own key of `record` naming the Queued Reaction, `undefined`-valued ones included. */
+  /** Persona `name`'s one accepted record has exactly `fields`, in memory and on disk, and every accepted line's name is a non-empty string or absent. */
+  function expectStored(h: RoutingHarness, name: string, fields: Record<string, unknown>) {
+    const key = h.p(name).persona.key
+    expect(h.queued(name)).toHaveLength(1)
+    expect(reactionFields(h.queued(name)[0]!.accepted)).toStrictEqual(fields)
+    const lines = acceptedLines(key)
+    expect(lines.map(reactionFields)).toStrictEqual([fields])
+    for (const line of lines) if ('queued_ack_reaction' in line) expect(typeof line.queued_ack_reaction === 'string' && line.queued_ack_reaction.trim() !== '').toBe(true)
+    expect(readQueue(dir, key).filter(r => r.kind === 'accepted')).toHaveLength(1)
+  }
+
+  test.each([
+    ['declarative', 'channel'], ['fungible', 'channel'], ['declarative', 'dm'], ['fungible', 'dm'],
+  ] as const)('one message fanned out to an emoji persona and an Off persona stores each its own value (%s mode, %s)', async (mode, conversation) => {
+    const h = reactionHarness(mode)
+    await h.receive(bothEvent(h, mode, conversation))
+    expect(h.order.filter(s => s === 'ack')).toEqual(['ack'])
+    expectStored(h, 'alpha', { queued_ack_reaction: 'alpha_queue' })
+    expectStored(h, 'beta', { queued_ack_reaction_off: true })
+    expect(readFileSync(queuePath(dir, h.p('beta').persona.key), 'utf8')).not.toContain('"queued_ack_reaction"')
+  })
+
+  test('a recorded Reactions In Force wins over a differing applied persona at intake', async () => {
+    const h = reactionHarness()
+    recordReactionsInForce({ key: h.p('alpha').persona.key, queued_ack_reaction: false, ack_reaction: 'alpha_done' })
+    recordReactionsInForce({ key: h.p('beta').persona.key, queued_ack_reaction: 'beta_recorded', ack_reaction: false })
+    await h.receive(bothEvent(h, 'declarative', 'channel'))
+    expectStored(h, 'alpha', { queued_ack_reaction_off: true })
+    expectStored(h, 'beta', { queued_ack_reaction: 'beta_recorded' })
+  })
+
+  test('a duplicate keeps what the retained record stored after the Reactions In Force change', async () => {
+    const h = reactionHarness()
+    const event = bothEvent(h, 'declarative', 'channel')
+    await h.receive(event)
+    recordReactionsInForce({ key: h.p('alpha').persona.key, queued_ack_reaction: false, ack_reaction: false })
+    recordReactionsInForce({ key: h.p('beta').persona.key, queued_ack_reaction: 'beta_later', ack_reaction: false })
+    await h.receive(event)
+    expect(h.order.filter(s => s === 'ack')).toEqual(['ack', 'ack'])
+    expectStored(h, 'alpha', { queued_ack_reaction: 'alpha_queue' })
+    expectStored(h, 'beta', { queued_ack_reaction_off: true })
+  })
+
+  test('partial-fanout retry keeps the retained record and stores the newly accepted persona its current value', async () => {
+    const queue = await makeQueue(dir)
+    const config = makeMultiPersonaConfig(specs(), dir, { queued_ack_reaction: SERVER_WIDE })
+    let failing = true
+    const routing = createPersonaRouting({ getPersonaConfig: () => config, getBotIdentity: () => ({ botUserId: 'U0BOT001', botId: 'B0BOT001' }), archive: () => {}, log: () => {}, prepare: async () => {},
+      queue: { lookupSlackKey: queue.lookupSlackKey, accept: async (key, input) => key === 'beta' && failing ? { status: 'failed', error: new Error('EIO') } : queue.accept(key, input) } })
+    try {
+      const event = makeChannelMessage({ channel: CS })
+      await routing.receive(event, () => {}, ['alpha', 'beta'])
+      expect(queue.items('beta')).toEqual([])
+      recordReactionsInForce({ key: 'alpha', queued_ack_reaction: false, ack_reaction: false })
+      recordReactionsInForce({ key: 'beta', queued_ack_reaction: 'beta_later', ack_reaction: false })
+      failing = false
+      await routing.receive(event, () => {}, ['alpha', 'beta'])
+      for (const [key, fields] of [['alpha', { queued_ack_reaction: 'alpha_queue' }], ['beta', { queued_ack_reaction: 'beta_later' }]] as const) {
+        expect(queue.items(key).map(i => reactionFields(i.accepted))).toStrictEqual([fields])
+        expect(acceptedLines(key).map(reactionFields)).toStrictEqual([fields])
+      }
+    } finally { await queue.stop() }
+  })
 })

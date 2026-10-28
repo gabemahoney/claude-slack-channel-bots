@@ -3,13 +3,17 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { _resetAckTracker, addDeliveryAck, consumeAck, createQueuedAckCallback, createDeliveryAckCallback, forgetPersonaAcks } from '../src/ack-tracker.ts'
+import { DEFAULT_ACK_REACTION, DEFAULT_QUEUED_ACK_REACTION } from '../src/config.ts'
 import { buildDeliveryDiagnostic, buildDeliveryDispatchLine, createDeliveryReporting, deliveryIdentity, MESSAGE_DELIVERED, MESSAGE_RECEIVED } from '../src/delivery-notices.ts'
+import { REPLY_REMINDER_TEXT } from '../src/reply-reminder.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { makeDeliveryNoticeHarness, type DeliveryNoticeHarness } from './test-helpers/delivery-notices.ts'
 import { slackInput } from './test-helpers/delivery-queue.ts'
-import { makeQueuedAckHarness, type QueuedAckHarness } from './test-helpers/queued-ack.ts'
+import { makeQueuedAckHarness, type QueuedAckHarness, type QueuedAckOptions, type Reactions } from './test-helpers/queued-ack.ts'
 import { makeStubSlack } from './test-helpers/slack-stub.ts'
+/** The Queued and Delivered Reactions a persona that sets neither inherits (the harness's top level). */
+const Q = DEFAULT_QUEUED_ACK_REACTION, A = DEFAULT_ACK_REACTION
 const engines: EngineHarness[] = [], notices: DeliveryNoticeHarness[] = []
 const queuedHarnesses: QueuedAckHarness[] = []
 beforeEach(_resetAckTracker)
@@ -117,8 +121,8 @@ test('Slack reaction failure cannot block the delivered item or its FIFO success
   expect(n.h.stub('beta').calls.reactionsAdd).toEqual([])
 })
 
-async function queuedSetup() {
-  const h = await makeQueuedAckHarness(); queuedHarnesses.push(h)
+async function queuedSetup(options: QueuedAckOptions = {}) {
+  const h = await makeQueuedAckHarness(options); queuedHarnesses.push(h)
   return h
 }
 function expectOnlyOneStage(h: QueuedAckHarness) {
@@ -136,18 +140,18 @@ test('durable acceptance adds queued while AD working, after envelope ack and be
   const remember = h.e.queue.rememberQueuedReaction
   h.e.queue.rememberQueuedReaction = (...args) => { adoptions++; return remember(...args) }
   await h.receive()
-  expect(h.item().accepted.queued_ack_reaction).toBe(h.settings.queued_ack_reaction)
+  expect(h.item().accepted.queued_ack_reaction).toBe(Q)
   expect(adoptions).toBe(0)
   expect(h.e.records().filter(record => record.kind === 'accepted')).toHaveLength(1)
   expect(h.envelopeAcks).toBe(1)
-  expect(h.visible()).toEqual([h.settings.queued_ack_reaction])
-  expect(h.stub().calls.reactionsAdd).toEqual([{ channel: h.event.channel, timestamp: h.event.ts, name: h.settings.queued_ack_reaction }])
+  expect(h.visible()).toEqual([Q])
+  expect(h.stub().calls.reactionsAdd).toEqual([{ channel: h.event.channel, timestamp: h.event.ts, name: Q }])
   expect(h.order.indexOf('store:alpha:accepted')).toBeLessThan(h.order.indexOf('envelope-ack'))
-  expect(h.order.indexOf('envelope-ack')).toBeLessThan(h.order.indexOf(`add:alpha:${h.settings.queued_ack_reaction}`))
+  expect(h.order.indexOf('envelope-ack')).toBeLessThan(h.order.indexOf(`add:alpha:${Q}`))
   await h.e.advance(60_000)
   expect(h.e.queue.openCount('alpha')).toBe(1)
   expect(h.e.keyCalls()).toEqual([])
-  expect(h.visible()).toEqual([h.settings.queued_ack_reaction])
+  expect(h.visible()).toEqual([Q])
   expect(h.stub('beta').calls.reactionsAdd).toEqual([])
 })
 
@@ -160,13 +164,13 @@ test('successful send/receipt without durable delivered append keeps queued; fin
   await h.e.until(() => h.e.errors.length > 0)
   expect(h.e.keyCalls().length).toBeGreaterThanOrEqual(2)
   expect(h.e.records().filter(record => record.kind === 'delivered')).toEqual([])
-  expect(h.visible()).toEqual([h.settings.queued_ack_reaction])
-  expect(h.stub().calls.reactionsAdd.map(call => call.name)).toEqual([h.settings.queued_ack_reaction])
+  expect(h.visible()).toEqual([Q])
+  expect(h.stub().calls.reactionsAdd.map(call => call.name)).toEqual([Q])
   await h.deliver()
   expect(h.e.records().filter(record => record.kind === 'delivered')).toHaveLength(1)
-  expect(h.visible()).toEqual([h.settings.ack_reaction])
+  expect(h.visible()).toEqual([A])
   expect(h.order.filter(step => /^(add|remove):/.test(step))).toEqual([
-    `add:alpha:${h.settings.queued_ack_reaction}`, `remove:alpha:${h.settings.queued_ack_reaction}`, `add:alpha:${h.settings.ack_reaction}`,
+    `add:alpha:${Q}`, `remove:alpha:${Q}`, `add:alpha:${A}`,
   ])
   expectOnlyOneStage(h)
 })
@@ -182,7 +186,7 @@ test('failed acceptance has no visible or envelope acknowledgement; the successf
   await h.receive()
   expect(h.envelopeAcks).toBe(1)
   expect(h.e.records().filter(record => record.kind === 'accepted')).toHaveLength(1)
-  expect(h.visible()).toEqual([h.settings.queued_ack_reaction])
+  expect(h.visible()).toEqual([Q])
 })
 
 test('partial fanout acknowledges the retained target even while a sibling store suppresses aggregate ack', async () => {
@@ -194,7 +198,7 @@ test('partial fanout acknowledges the retained target even while a sibling store
   expect(aggregateAcks).toBe(0)
   expect(h.e.queue.openCount('alpha')).toBe(1)
   expect(h.e.queue.openCount('beta')).toBe(0)
-  expect(h.visible()).toEqual([h.settings.queued_ack_reaction])
+  expect(h.visible()).toEqual([Q])
   expect(h.stub('beta').calls.reactionsAdd).toEqual([])
   h.failures.delete('beta')
   await h.routing.receive(h.event, async () => { aggregateAcks++ }, ['alpha', 'beta'])
@@ -202,7 +206,7 @@ test('partial fanout acknowledges the retained target even while a sibling store
   expect(aggregateAcks).toBe(1)
   for (const key of ['alpha', 'beta']) {
     expect(h.e.records(key).filter(record => record.kind === 'accepted')).toHaveLength(1)
-    expect(h.stub(key).calls.reactionsAdd.map(call => call.name)).toEqual([h.settings.queued_ack_reaction])
+    expect(h.stub(key).calls.reactionsAdd.map(call => call.name)).toEqual([Q])
     expect(h.item(key).fixed).toBeDefined()
   }
 })
@@ -213,14 +217,14 @@ test('concurrent duplicate envelopes and received/delivered notifications never 
   h.reporting.received('alpha', h.item()); h.reporting.received('alpha', h.item())
   await h.e.clock.flush()
   expect(h.e.records().filter(record => record.kind === 'accepted')).toHaveLength(1)
-  expect(h.stub().calls.reactionsAdd.map(call => call.name)).toEqual([h.settings.queued_ack_reaction])
+  expect(h.stub().calls.reactionsAdd.map(call => call.name)).toEqual([Q])
   const staleAccepted = { ...h.item() }
   await h.deliver()
   const delivered = h.e.events.find(event => event.type === 'item-delivered')!
   h.reporting.engineEvent(delivered); h.reporting.engineEvent(delivered)
   await h.receive()
-  await createQueuedAckCallback({ getReaction: () => h.settings.queued_ack_reaction, clientFor: key => h.stub(key).web })('alpha', staleAccepted)
-  expect(h.stub().calls.reactionsAdd.map(call => call.name)).toEqual([h.settings.queued_ack_reaction, h.settings.ack_reaction])
+  await createQueuedAckCallback({ getReaction: () => Q, clientFor: key => h.stub(key).web })('alpha', staleAccepted)
+  expect(h.stub().calls.reactionsAdd.map(call => call.name)).toEqual([Q, A])
   expectOnlyOneStage(h)
 })
 
@@ -228,7 +232,7 @@ test.each(['queued', 'delivered'] as const)('first successful correlated reply c
   const h = await queuedSetup()
   await h.receive()
   if (stage === 'delivered') await h.deliver()
-  const name = stage === 'queued' ? h.settings.queued_ack_reaction : h.settings.ack_reaction
+  const name = stage === 'queued' ? Q : A
   expect(h.visible()).toEqual([name])
   expect((await h.reply()).isError).toBeUndefined()
   expect(h.visible()).toEqual([])
@@ -242,7 +246,7 @@ test.each(['queued', 'delivered'] as const)('first successful correlated reply c
   await h.e.clock.flush()
   expect(h.visible()).toEqual([])
   expect(h.stub().calls.reactionsAdd.map(call => call.name)).toEqual(stage === 'queued'
-    ? [h.settings.queued_ack_reaction] : [h.settings.queued_ack_reaction, h.settings.ack_reaction])
+    ? [Q] : [Q, A])
   expectOnlyOneStage(h)
 })
 
@@ -251,12 +255,12 @@ test('a failed reply preserves queued, and wrong message/persona correlation can
   await h.receive(); await h.receive('beta')
   h.stub().script.post.push({ kind: 'platform', error: 'not_in_channel' })
   expect((await h.reply()).isError).toBe(true)
-  expect(h.visible()).toEqual([h.settings.queued_ack_reaction])
+  expect(h.visible()).toEqual([Q])
   await h.reply({ message_id: '1700000000.999999' })
-  expect(h.visible()).toEqual([h.settings.queued_ack_reaction])
+  expect(h.visible()).toEqual([Q])
   await h.reply({}, 'beta')
   expect(h.visible('beta')).toEqual([])
-  expect(h.visible()).toEqual([h.settings.queued_ack_reaction])
+  expect(h.visible()).toEqual([Q])
   await h.reply()
   expect(h.visible()).toEqual([])
 })
@@ -266,11 +270,11 @@ test.each(['queued-add', 'queued-remove', 'delivered-add'].flatMap(point => ['re
     const h = await queuedSetup()
     const held = point === 'queued-add' ? h.hold('reactionsAdd') : undefined
     await h.receive()
-    expect(h.stub().calls.reactionsAdd.map(call => call.name)).toEqual([h.settings.queued_ack_reaction])
+    expect(h.stub().calls.reactionsAdd.map(call => call.name)).toEqual([Q])
     const transition = held ?? h.hold(point === 'queued-remove' ? 'reactionsRemove' : 'reactionsAdd')
     await h.deliver()
-    if (point !== 'delivered-add') expect(h.stub().calls.reactionsAdd.map(call => call.name)).toEqual([h.settings.queued_ack_reaction])
-    else expect(h.stub().calls.reactionsAdd.map(call => call.name)).toEqual([h.settings.queued_ack_reaction, h.settings.ack_reaction])
+    if (point !== 'delivered-add') expect(h.stub().calls.reactionsAdd.map(call => call.name)).toEqual([Q])
+    else expect(h.stub().calls.reactionsAdd.map(call => call.name)).toEqual([Q, A])
     // A reply may await serialized cleanup. Start it, let the successful post
     // run, then release the held reaction; do not force reply completion early.
     const reply = race === 'reply' ? h.reply() : undefined
@@ -291,8 +295,8 @@ test('failed queued removal never adds a second visible stage, blocks no deliver
   h.stub().script.reactionsRemove.push({ kind: 'platform', error: 'not_in_channel' })
   await h.deliver()
   expect(h.e.queue.openCount('alpha')).toBe(0)
-  expect(h.visible()).toEqual([h.settings.queued_ack_reaction])
-  expect(h.stub().calls.reactionsAdd.map(call => call.name)).toEqual([h.settings.queued_ack_reaction])
+  expect(h.visible()).toEqual([Q])
+  expect(h.stub().calls.reactionsAdd.map(call => call.name)).toEqual([Q])
   expect((await h.reply()).isError).toBeUndefined()
   expect(h.visible()).toEqual([])
   expectOnlyOneStage(h)
@@ -308,8 +312,8 @@ test.each(['queued', 'delivered'] as const)('Slack %s add rejection cannot block
   await h.deliver(); await h.deliver('beta')
   expect(h.e.events.flatMap(event => event.type === 'item-delivered' && event.key === 'alpha' ? [event.seq] : [])).toEqual([1, 2])
   expect(h.e.queue.openCount('beta')).toBe(0)
-  expect(h.visible('beta')).toEqual([h.settings.ack_reaction])
-  expect(h.stub().calls.reactionsAdd.some(call => call.name === h.settings.queued_ack_reaction)).toBe(true)
+  expect(h.visible('beta')).toEqual([A])
+  expect(h.stub().calls.reactionsAdd.some(call => call.name === Q)).toBe(true)
   expectOnlyOneStage(h)
 })
 
@@ -317,21 +321,21 @@ test('stalled queued Slack add does not block envelope ack, FIFO delivery or a s
   const h = await queuedSetup(), held = h.hold('reactionsAdd')
   await h.receive()
   expect(h.envelopeAcks).toBe(1)
-  expect(h.stub().calls.reactionsAdd.map(call => call.name)).toEqual([h.settings.queued_ack_reaction])
+  expect(h.stub().calls.reactionsAdd.map(call => call.name)).toEqual([Q])
   await h.receive('alpha', { ts: '1700000000.000002', text: 'successor' })
   await h.receive('beta')
   await h.deliver(); await h.deliver('beta')
   expect(h.e.queue.openCount('alpha')).toBe(0)
   expect(h.e.queue.openCount('beta')).toBe(0)
-  expect(h.visible('beta')).toEqual([h.settings.ack_reaction])
+  expect(h.visible('beta')).toEqual([A])
   held.settle(); await h.e.clock.flush()
-  expect(h.visible()).toEqual([h.settings.ack_reaction])
+  expect(h.visible()).toEqual([A])
   expectOnlyOneStage(h)
 })
 
 test('identical stage emojis keep one reaction through delivery and remove it on reply', async () => {
   const h = await queuedSetup()
-  h.settings.queued_ack_reaction = h.settings.ack_reaction = 'same_stage'
+  h.launch('alpha', { queued_ack_reaction: 'same_stage', ack_reaction: 'same_stage' })
   await h.receive(); await h.deliver()
   expect(h.item().accepted.queued_ack_reaction).toBe('same_stage')
   expect(h.visible()).toEqual(['same_stage'])
@@ -347,10 +351,9 @@ test.each(['queued', 'delivered'] as const)('reply removes captured %s emoji on 
   const h = await queuedSetup()
   await h.receive()
   if (stage === 'delivered') await h.deliver()
-  const name = stage === 'queued' ? h.settings.queued_ack_reaction : h.settings.ack_reaction
+  const name = stage === 'queued' ? Q : A
   const removedBefore = h.stub().calls.reactionsRemove.length
-  h.settings.queued_ack_reaction = 'next_queue'
-  h.settings.ack_reaction = 'next_delivery'
+  h.launch('alpha', { queued_ack_reaction: 'next_queue', ack_reaction: 'next_delivery' })
   const replacement = makeStubSlack()
   h.clientOverrides.set('alpha', replacement.web)
   expect((await h.reply()).isError).toBeUndefined()
@@ -366,9 +369,8 @@ test.each(['queued', 'delivered'] as const)('reply removes captured %s emoji on 
 test('delivery removes the captured queued emoji before adding the currently configured delivered emoji', async () => {
   const h = await queuedSetup()
   await h.receive()
-  const queuedName = h.settings.queued_ack_reaction
-  h.settings.queued_ack_reaction = 'next_queue'
-  h.settings.ack_reaction = 'next_delivery'
+  const queuedName = Q
+  h.launch('alpha', { queued_ack_reaction: 'next_queue', ack_reaction: 'next_delivery' })
   await h.deliver()
   expect(h.order.filter(step => /^(add|remove):/.test(step))).toEqual([
     `add:alpha:${queuedName}`, `remove:alpha:${queuedName}`, 'add:alpha:next_delivery',
@@ -381,14 +383,14 @@ test('teardown and reacceptance serialize old cleanup before the new life reacti
   const h = await queuedSetup(), held = h.hold('reactionsAdd')
   await h.receive()
   forgetPersonaAcks('alpha')
-  const newLife = createQueuedAckCallback({ getReaction: () => h.settings.queued_ack_reaction, clientFor: key => h.stub(key).web })('alpha', h.item())
+  const newLife = createQueuedAckCallback({ getReaction: () => Q, clientFor: key => h.stub(key).web })('alpha', h.item())
   await h.e.clock.flush()
   expect(h.stub().calls.reactionsAdd).toHaveLength(1)
   held.settle(); await newLife
   expect(h.order.filter(step => /^(add|remove):/.test(step))).toEqual([
-    `add:alpha:${h.settings.queued_ack_reaction}`, `remove:alpha:${h.settings.queued_ack_reaction}`, `add:alpha:${h.settings.queued_ack_reaction}`,
+    `add:alpha:${Q}`, `remove:alpha:${Q}`, `add:alpha:${Q}`,
   ])
-  expect(h.visible()).toEqual([h.settings.queued_ack_reaction])
+  expect(h.visible()).toEqual([Q])
   await h.reply()
   expect(h.visible()).toEqual([])
   expectOnlyOneStage(h)
@@ -400,7 +402,7 @@ test.each([
 ])('ambiguous add $outcome.kind (applied=$applied) requires removal before replacement, even after removal failure', async ({ outcome, applied }) => {
   const h = await queuedSetup(), held = h.hold('reactionsAdd')
   await h.receive()
-  const args = { channel: h.event.channel, timestamp: h.event.ts, name: h.settings.queued_ack_reaction }
+  const args = { channel: h.event.channel, timestamp: h.event.ts, name: Q }
   // The same lost response can mean Slack changed state or did nothing.
   if (applied) h.applyReaction('alpha', 'add', args)
   held.settle(outcome); await h.e.clock.flush()
@@ -418,7 +420,7 @@ test.each([
 
 test('already_reacted retains cleanup ownership; no_reaction allows the next stage', async () => {
   const h = await queuedSetup()
-  const args = { channel: h.event.channel, timestamp: h.event.ts, name: h.settings.queued_ack_reaction }
+  const args = { channel: h.event.channel, timestamp: h.event.ts, name: Q }
   h.applyReaction('alpha', 'add', args)
   h.stub().script.reactionsAdd.push({ kind: 'platform', error: 'already_reacted' })
   await h.receive()
@@ -428,7 +430,7 @@ test('already_reacted retains cleanup ownership; no_reaction allows the next sta
   h.stub().script.reactionsRemove.push({ kind: 'platform', error: 'no_reaction' })
   await h.deliver()
   expect(h.stub().calls.reactionsRemove).toEqual([args])
-  expect(h.visible()).toEqual([h.settings.ack_reaction])
+  expect(h.visible()).toEqual([A])
   await h.reply()
   expect(h.visible()).toEqual([])
   expectOnlyOneStage(h)
@@ -443,10 +445,10 @@ test('multipart work stays queued until the last durable receipt', async () => {
   await h.e.clock.flush()
   h.e.p().row.state = 'waiting'
   await h.e.tick(); await h.e.until(() => h.e.events.some(event => event.type === 'delivered'))
-  expect(h.visible()).toEqual([h.settings.queued_ack_reaction])
+  expect(h.visible()).toEqual([Q])
   expect(h.stub().calls.reactionsRemove).toEqual([])
   await h.e.until(() => h.e.queue.openCount('alpha') === 0); await h.e.clock.flush()
-  expect(h.visible()).toEqual([h.settings.ack_reaction])
+  expect(h.visible()).toEqual([A])
   expect(h.e.records().filter(record => record.kind === 'delivered')).toHaveLength(2)
   expectOnlyOneStage(h)
 })
@@ -459,10 +461,10 @@ test.each([false, true])('restart: retained sent work removes its actual queued 
   await h.e.tick(); await h.e.until(() => h.e.errors.length > 0)
   expect(h.e.records().some(record => record.kind === 'sent')).toBe(true)
   expect(h.e.records().some(record => record.kind === 'delivered')).toBe(false)
-  expect(h.visible()).toEqual([h.settings.queued_ack_reaction])
+  expect(h.visible()).toEqual([Q])
   const accepted = structuredClone(h.item().accepted)
-  const queuedName = h.settings.queued_ack_reaction
-  if (changed) h.settings.queued_ack_reaction = 'next_queue'
+  const queuedName = Q
+  if (changed) h.apply('alpha', { queued_ack_reaction: 'next_queue' })
   // Production wakes retained sent items before its final preparation.recover().
   await h.restartServer(false)
   expect(h.item().accepted).toMatchObject(JSON.parse(JSON.stringify(accepted)))
@@ -470,7 +472,7 @@ test.each([false, true])('restart: retained sent work removes its actual queued 
   expect(h.e.queue.openCount('alpha')).toBe(0)
   const afterDelivery = h.visible()
   await h.reply()
-  expect({ afterDelivery, afterReply: h.visible() }).toEqual({ afterDelivery: [h.settings.ack_reaction], afterReply: [] })
+  expect({ afterDelivery, afterReply: h.visible() }).toEqual({ afterDelivery: [A], afterReply: [] })
   expect(h.stub().calls.reactionsRemove).toContainEqual({ channel: h.event.channel, timestamp: h.event.ts, name: queuedName })
   expectOnlyOneStage(h)
 })
@@ -479,13 +481,13 @@ test.each([false, true])('restart: startup recovery preserves one stage with a c
   const h = await queuedSetup()
   await h.receive()
   const accepted = structuredClone(h.item().accepted)
-  if (changed) h.settings.queued_ack_reaction = 'next_queue'
+  if (changed) h.apply('alpha', { queued_ack_reaction: 'next_queue' })
   await h.restartServer()
   expect(h.item().accepted).toMatchObject(JSON.parse(JSON.stringify(accepted)))
   expect(h.e.keyCalls()).toEqual([])
   expectOnlyOneStage(h)
   await h.deliver()
-  expect(h.visible()).toEqual([h.settings.ack_reaction])
+  expect(h.visible()).toEqual([A])
   expectOnlyOneStage(h)
 })
 
@@ -529,9 +531,9 @@ test('blocker: reporting forget plus tracker forget restores queued feedback on 
   expect(h.item().accepted).toEqual(accepted)
   expect(h.e.keyCalls()).toEqual([])
   expect(h.n.logs.filter(line => line.includes(MESSAGE_RECEIVED))).toHaveLength(receivedLogs)
-  expect(h.visible()).toEqual([h.settings.queued_ack_reaction])
+  expect(h.visible()).toEqual([Q])
   await h.recover()
-  expect(h.stub().calls.reactionsAdd.map(call => call.name)).toEqual([h.settings.queued_ack_reaction, h.settings.queued_ack_reaction])
+  expect(h.stub().calls.reactionsAdd.map(call => call.name)).toEqual([Q, Q])
   expectOnlyOneStage(h)
 })
 
@@ -546,7 +548,7 @@ test('blocker: unavailable queued client is retried by recovery without duplicat
   h.unavailableClients.delete('alpha')
   await h.recover()
   expect(h.n.logs.filter(line => line.includes(MESSAGE_RECEIVED))).toHaveLength(receivedLogs)
-  expect(h.visible()).toEqual([h.settings.queued_ack_reaction])
+  expect(h.visible()).toEqual([Q])
   await h.recover()
   expect(h.stub().calls.reactionsAdd).toHaveLength(1)
   expect(h.e.keyCalls()).toEqual([])
@@ -563,8 +565,8 @@ test.each(['reply', 'teardown'] as const)('metadata: %s during legacy adoption c
   }
   const accepted = await h.e.queue.accept('alpha', slackInput({ channel: h.event.channel, ts: h.event.ts, key: { chat_id: h.event.channel, ts: h.event.ts } }))
   if (accepted.status === 'failed' || !accepted.item) throw new Error('legacy store failed')
-  const queued = createQueuedAckCallback({ queue: h.e.queue, getReaction: () => h.settings.queued_ack_reaction, clientFor: key => h.stub(key).web })
-  const originalName = h.settings.queued_ack_reaction
+  const queued = createQueuedAckCallback({ queue: h.e.queue, getReaction: key => h.inForce(key).queued_ack_reaction, clientFor: key => h.stub(key).web })
+  const originalName = Q
   const oldLife = queued('alpha', accepted.item)
   let newLife: Promise<void> | undefined
   try {
@@ -579,7 +581,7 @@ test.each(['reply', 'teardown'] as const)('metadata: %s during legacy adoption c
       expect(h.stub().calls.postMessage).toHaveLength(1)
     } else {
       forgetPersonaAcks('alpha')
-      h.settings.queued_ack_reaction = 'next_life_queue'
+      h.launch('alpha', { queued_ack_reaction: 'next_life_queue' })
       newLife = queued('alpha', h.item())
       await h.e.clock.flush()
     }
@@ -600,4 +602,274 @@ test.each(['reply', 'teardown'] as const)('metadata: %s during legacy adoption c
   expect(h.visible()).toEqual([])
   expect(h.stub().calls.reactionsAdd.map(call => call.name)).toEqual(race === 'reply' ? [] : [originalName])
   expectOnlyOneStage(h)
+})
+
+// Per-persona Reactions In Force through intake, both stages and the reply.
+
+const DM_TS = '1700000000.000002'
+const DM_OF: Record<string, string> = { alpha: 'D0ALPHA01', beta: 'D0BETA001' }
+/** Persona `key`'s `reactions.*` calls on one message, in call order, as `add:<name>` / `remove:<name>`. */
+function trail(h: QueuedAckHarness, key = 'alpha', channel = h.event.channel as string, ts = h.event.ts as string) {
+  return h.trail.filter(call => call.key === key && call.channel === channel && call.ts === ts).map(call => `${call.method}:${call.name}`)
+}
+const stagesOf = (queued: string, delivered: string) => [`add:${queued}`, `remove:${queued}`, `add:${delivered}`, `remove:${delivered}`]
+function diagnostics(h: QueuedAckHarness, key: string, kind: typeof MESSAGE_RECEIVED | typeof MESSAGE_DELIVERED) {
+  return h.n.logs.filter(line => line.includes(kind) && line.includes(h.n.ref(key)))
+}
+async function legacyRecord(h: QueuedAckHarness, overrides: Parameters<typeof slackInput>[0] = {}) {
+  const result = await h.e.queue.accept('alpha', slackInput({ channel: h.event.channel as string, ts: h.event.ts as string, key: { chat_id: h.event.channel as string, ts: h.event.ts as string }, ...overrides }))
+  if (result.status === 'failed' || !result.item) throw new Error('legacy store failed')
+  await h.e.queue.append('alpha', { v: 1, kind: 'fixed', seq: result.seq, parts: ['legacy body'] })
+  return result.item
+}
+
+test.each([
+  { alpha: 'both reactions Off', applied: { queued_ack_reaction: false, ack_reaction: false } as const, expected: [] as string[] },
+  { alpha: 'its own reactions', applied: { queued_ack_reaction: 'eyes', ack_reaction: 'white_check_mark' }, expected: stagesOf('eyes', 'white_check_mark') },
+])('one message to two personas, alpha with $alpha and beta inheriting the top level: each persona token sees only its own reactions, in a channel and a DM', async ({ applied, expected }) => {
+  const h = await queuedSetup({ dm: true, applied: { alpha: applied } })
+  await h.receiveAll(['alpha', 'beta'])
+  for (const key of ['alpha', 'beta']) await h.receive(key, { channel: DM_OF[key], channel_type: 'im', ts: DM_TS })
+  for (const key of ['alpha', 'beta']) await h.deliver(key)
+  for (const key of ['alpha', 'beta']) {
+    expect((await h.reply({}, key)).isError).toBeUndefined()
+    expect((await h.reply({ chat_id: DM_OF[key], message_id: DM_TS }, key)).isError).toBeUndefined()
+  }
+  for (const [key, stages] of [['alpha', expected], ['beta', stagesOf(Q, A)]] as const) {
+    expect({ key, channel: trail(h, key), dm: trail(h, key, DM_OF[key], DM_TS) }).toEqual({ key, channel: stages, dm: stages })
+    expect(h.trail.filter(call => call.key === key)).toHaveLength(stages.length * 2)
+    expect(h.e.records(key).filter(record => record.kind === 'delivered')).toHaveLength(2)
+    expect(h.e.queue.openCount(key)).toBe(0)
+    expect(diagnostics(h, key, MESSAGE_RECEIVED)).toHaveLength(2)
+    expect(diagnostics(h, key, MESSAGE_DELIVERED)).toHaveLength(2)
+    expect(h.stub(key).calls.postMessage).toHaveLength(2)
+  }
+  expect([h.visible('alpha'), h.visible('beta'), h.visible('alpha', DM_TS, DM_OF.alpha), h.visible('beta', DM_TS, DM_OF.beta)]).toEqual([[], [], [], []])
+  expectOnlyOneStage(h)
+})
+
+test('only ack_reaction Off: the Queued Reaction stays through delivery with no Slack call, and the first reply removes it', async () => {
+  const h = await queuedSetup({ applied: { alpha: { ack_reaction: false } } })
+  await h.receive()
+  expect(trail(h)).toEqual([`add:${Q}`])
+  await h.deliver()
+  expect(h.e.records().filter(record => record.kind === 'delivered')).toHaveLength(1)
+  expect(trail(h)).toEqual([`add:${Q}`])
+  expect(h.visible()).toEqual([Q])
+  expect((await h.reply()).isError).toBeUndefined()
+  expect(trail(h)).toEqual([`add:${Q}`, `remove:${Q}`])
+  expect(h.visible()).toEqual([])
+  await h.reply()
+  expect(trail(h)).toEqual([`add:${Q}`, `remove:${Q}`])
+})
+
+test('only ack_reaction Off across a restart: delivery takes ownership of the recorded Queued Reaction, which the first reply removes', async () => {
+  const h = await queuedSetup({ applied: { alpha: { ack_reaction: false } } })
+  await h.receive()
+  h.e.failAppend('delivered')
+  h.e.p().row.state = 'waiting'
+  await h.e.tick(); await h.e.until(() => h.e.errors.length > 0)
+  // Production wakes retained sent items before its final preparation.recover().
+  await h.restartServer(false)
+  await h.deliver()
+  expect(h.e.queue.openCount('alpha')).toBe(0)
+  expect(trail(h)).toEqual([`add:${Q}`])
+  expect(h.visible()).toEqual([Q])
+  expect((await h.reply()).isError).toBeUndefined()
+  expect(trail(h)).toEqual([`add:${Q}`, `remove:${Q}`])
+  expect(h.visible()).toEqual([])
+})
+
+test('only ack_reaction Off: a reply after a restart but before delivery has the delivery remove the recorded Queued Reaction', async () => {
+  const h = await queuedSetup({ applied: { alpha: { ack_reaction: false } } })
+  await h.receive()
+  h.e.failAppend('delivered')
+  h.e.p().row.state = 'waiting'
+  await h.e.tick(); await h.e.until(() => h.e.errors.length > 0)
+  await h.restartServer(false)
+  expect((await h.reply()).isError).toBeUndefined()
+  expect(trail(h)).toEqual([`add:${Q}`])
+  await h.deliver()
+  expect(trail(h)).toEqual([`add:${Q}`, `remove:${Q}`])
+  expect(h.visible()).toEqual([])
+})
+
+test('only queued_ack_reaction Off: no queued add; the Delivered Reaction at delivery, removed by the first reply', async () => {
+  const h = await queuedSetup({ applied: { alpha: { queued_ack_reaction: false } } })
+  await h.receive()
+  expect(trail(h)).toEqual([])
+  await h.deliver()
+  expect(trail(h)).toEqual([`add:${A}`])
+  expect((await h.reply()).isError).toBeUndefined()
+  expect(trail(h)).toEqual([`add:${A}`, `remove:${A}`])
+  expect(h.visible()).toEqual([])
+})
+
+test.each(['first runs', 'is retried'] as const)('Delivered Reaction Off: a queued stage that %s after the final receipt adds the recorded Queued Reaction until the first reply; one after the reply adds nothing', async run => {
+  const h = await queuedSetup({ applied: { alpha: { ack_reaction: false } } })
+  if (run === 'first runs') h.unavailableClients.add('alpha')
+  else h.stub().script.reactionsAdd.push({ kind: 'platform', error: 'invalid_name' })
+  await h.receive()
+  const before = run === 'first runs' ? [] : [`add:${Q}`]
+  expect(trail(h)).toEqual(before)
+  expect(h.visible()).toEqual([])
+  await h.deliver()
+  h.unavailableClients.delete('alpha')
+  expect(h.item().delivered).toBe(true)
+  expect(trail(h)).toEqual(before)
+  await h.queuedStage('alpha', h.item())
+  expect(trail(h)).toEqual([...before, `add:${Q}`])
+  expect(h.visible()).toEqual([Q])
+  expect((await h.reply()).isError).toBeUndefined()
+  expect(trail(h)).toEqual([...before, `add:${Q}`, `remove:${Q}`])
+  expect(h.visible()).toEqual([])
+  await h.queuedStage('alpha', h.item())
+  expect(trail(h)).toEqual([...before, `add:${Q}`, `remove:${Q}`])
+})
+
+test.each(['added', 'being added'] as const)('a Delivered Reaction %s blocks a late queued stage, from a current or a stale item', async state => {
+  const h = await queuedSetup()
+  h.stub().script.reactionsAdd.push({ kind: 'platform', error: 'invalid_name' })
+  await h.receive()
+  const stale = structuredClone(h.item())
+  const held = state === 'being added' ? h.hold('reactionsAdd') : undefined
+  await h.deliver()
+  const atDelivery = trail(h)
+  expect(atDelivery.at(-1)).toBe(`add:${A}`)
+  // A queued call for a message whose Delivered Reaction is being added waits on that add.
+  const late = Promise.all([h.queuedStage('alpha', h.item()), h.queuedStage('alpha', stale)])
+  await h.e.clock.flush()
+  held?.settle()
+  await late; await h.e.clock.flush()
+  expect(trail(h)).toEqual(atDelivery)
+  expect(trail(h).filter(call => call === `add:${Q}`)).toHaveLength(1)
+  expect(h.visible()).toEqual([A])
+  await h.reply()
+  expect(trail(h)).toEqual([...atDelivery, `remove:${A}`])
+})
+
+test('after teardown a late queued stage for a delivered message adds nothing', async () => {
+  const h = await queuedSetup()
+  await h.receive(); await h.deliver()
+  forgetPersonaAcks('alpha'); await h.e.clock.flush()
+  const atTeardown = trail(h)
+  expect(atTeardown.at(-1)).toBe(`remove:${A}`)
+  await h.queuedStage('alpha', h.item())
+  expect(trail(h)).toEqual(atTeardown)
+  expect(h.visible()).toEqual([])
+})
+
+test('an Off record gets no Queued Reaction at intake, on reconcile, on recovery or after a restart, even with an emoji in force again', async () => {
+  const h = await queuedSetup({ applied: { alpha: { queued_ack_reaction: false } } })
+  await h.receive()
+  expect(trail(h)).toEqual([])
+  h.launch('alpha', { queued_ack_reaction: 'eyes' })
+  h.reporting.reconcileQueued('alpha'); await h.e.clock.flush()
+  await h.recover()
+  expect(trail(h)).toEqual([])
+  // Without the queue's adoption guard the stage alone must still skip it.
+  await createQueuedAckCallback({ getReaction: () => 'eyes', clientFor: key => h.stub(key).web })('alpha', h.item())
+  expect(trail(h)).toEqual([])
+  h.apply('alpha', { queued_ack_reaction: 'eyes' })
+  await h.restartServer()
+  expect(h.inForce().queued_ack_reaction).toBe('eyes')
+  expect(trail(h)).toEqual([])
+  await h.deliver()
+  expect(trail(h)).toEqual([`add:${A}`])
+  await h.reply()
+  expect(trail(h)).toEqual([`add:${A}`, `remove:${A}`])
+})
+
+test('a record with both the Off field and a name gets that name, which delivery swaps and the reply removes', async () => {
+  const h = await queuedSetup({ applied: { alpha: { queued_ack_reaction: false } } })
+  const item = await legacyRecord(h, { queued_ack_reaction: 'eyes', queued_ack_reaction_off: true })
+  h.reporting.received('alpha', item); await h.e.clock.flush()
+  expect(trail(h)).toEqual([`add:eyes`])
+  await h.deliver()
+  await h.reply()
+  expect(trail(h)).toEqual(stagesOf('eyes', A))
+  expect(h.visible()).toEqual([])
+})
+
+test.each([
+  { inForce: 'eyes' as const, queued: ['add:eyes'] as string[] },
+  { inForce: false as const, queued: [] as string[] },
+])('an unannotated older record adopts the persona\'s current Queued Reaction In Force ($inForce); delivery swaps exactly what it added', async ({ inForce, queued }) => {
+  const h = await queuedSetup({ applied: { alpha: { queued_ack_reaction: inForce } } })
+  let adoptions = 0
+  const remember = h.e.queue.rememberQueuedReaction
+  h.e.queue.rememberQueuedReaction = (...args) => { adoptions++; return remember(...args) }
+  const item = await legacyRecord(h)
+  h.reporting.received('alpha', item); await h.e.clock.flush()
+  expect(trail(h)).toEqual(queued)
+  expect(adoptions).toBe(inForce ? 1 : 0)
+  await h.deliver()
+  expect(trail(h)).toEqual(inForce ? ['add:eyes', 'remove:eyes', `add:${A}`] : [`add:${A}`])
+  await h.reply()
+  expect(trail(h).at(-1)).toBe(`remove:${A}`)
+  expect(h.visible()).toEqual([])
+})
+
+test.each([
+  { change: 'relaunch', next: 'next_delivery' as const, stages: stagesOf(Q, 'next_delivery') },
+  { change: 'relaunch', next: false as const, stages: [`add:${Q}`, `remove:${Q}`] as string[] },
+  { change: 'confirmed apply', next: 'next_delivery' as const, stages: stagesOf(Q, A) },
+])('a message queued under one Delivered Reaction, then a $change with $next: delivery uses the record in force', async ({ change, next, stages }) => {
+  const h = await queuedSetup()
+  await h.receive()
+  if (change === 'relaunch') h.launch('alpha', { ack_reaction: next })
+  else h.apply('alpha', { ack_reaction: next })
+  await h.deliver()
+  expect(trail(h)).toEqual(stages.slice(0, -1))
+  expect(h.visible()).toEqual([stages.at(-1)!.slice('remove:'.length)])
+  expect((await h.reply()).isError).toBeUndefined()
+  expect(trail(h)).toEqual(stages)
+  expect(h.visible()).toEqual([])
+})
+
+/** One run of a Slack message and a DM to alpha across a restart, delivered, optionally replied to, then observed by the reply reminders. */
+async function bothOffRun(applied: Reactions, replied: boolean) {
+  const h = await makeQueuedAckHarness({ dm: true, reminders: true, applied: { alpha: applied } })
+  try {
+    await h.receive()
+    await h.receive('alpha', { channel: DM_OF.alpha, channel_type: 'im', ts: DM_TS })
+    await h.restartServer()
+    await h.deliver()
+    const seqs = [h.item().accepted.seq, h.item('alpha', DM_TS).accepted.seq]
+    const observedAtDelivery = h.replyReminderItems().map(record => [record.seq, record.state])
+    const replies = replied ? [await h.reply(), await h.reply({ chat_id: DM_OF.alpha, message_id: DM_TS })] : []
+    await h.observeRow('alpha', 'working'); await h.observeRow('alpha', 'waiting')
+    const reminders = h.reminded.map(({ key, item }) => [key, item.accepted.reminder_for, item.accepted.text])
+    await h.deliver()
+    return {
+      seqs, trail: h.trail.filter(call => call.key === 'alpha').map(call => `${call.method}:${call.name}`),
+      facts: {
+        observedAtDelivery, reminders, replies: replies.map(result => result.isError),
+        delivered: h.e.events.flatMap(event => event.type === 'item-delivered' && event.key === 'alpha' ? [event.seq] : []),
+        typed: h.e.textCalls().map(call => call.params.text), posts: h.stub().calls.postMessage.length,
+        // The raw-event archive line carries a wall-clock event_ts.
+        logs: h.n.logs.filter(line => !line.startsWith('[slack] RAW ')),
+      },
+    }
+  } finally {
+    await h.cleanup()
+    _resetAckTracker()
+  }
+}
+test.each([false, true])('both reactions Off: delivery, both diagnostics, restart recovery, the reply and the reply reminder are exactly as with reactions on (replied=%p)', async replied => {
+  const on = await bothOffRun({}, replied)
+  const off = await bothOffRun({ queued_ack_reaction: false, ack_reaction: false }, replied)
+  expect(off.trail).toEqual([])
+  expect(on.trail).toContain(`add:${A}`)
+  expect(off.facts).toEqual(on.facts)
+  const [message, dm] = on.seqs
+  expect(on.facts.observedAtDelivery).toEqual([[message, 'observed'], [dm, 'observed']])
+  expect(on.facts.reminders).toEqual(replied ? [] : [['alpha', message, REPLY_REMINDER_TEXT], ['alpha', dm, REPLY_REMINDER_TEXT]])
+  expect(on.facts.typed.filter(text => text?.includes(REPLY_REMINDER_TEXT))).toHaveLength(replied ? 0 : 2)
+  expect(on.facts.replies).toEqual(replied ? [undefined, undefined] : [])
+  expect(on.facts.posts).toBe(replied ? 2 : 0)
+  // Received: each message at intake and again at the restart's replay; delivered: each once; plus each reminder once when unreplied.
+  const reminderLines = replied ? 0 : 2
+  expect(on.facts.logs.filter(line => line.includes(MESSAGE_RECEIVED))).toHaveLength(4 + reminderLines)
+  expect(on.facts.logs.filter(line => line.includes(MESSAGE_DELIVERED))).toHaveLength(2 + reminderLines)
 })

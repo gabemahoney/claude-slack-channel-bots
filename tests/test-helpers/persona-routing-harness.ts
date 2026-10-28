@@ -54,6 +54,7 @@ import { LATCH_ROW_STATE_NO_ROW, REFUSED_OPERATION_PLAIN_SPAWN } from '../../src
 import { createPersonaUpPredicate } from '../../src/persona-start.ts'
 import type { PersonaConnectionStatus } from '../../src/persona-connections.ts'
 import { _resetAckTracker, consumeAck } from '../../src/ack-tracker.ts'
+import { _resetReactionsInForce } from '../../src/reactions-in-force.ts'
 import {
   archiveSlackMessage,
   createNameResolver,
@@ -460,8 +461,6 @@ export interface RoutingHarnessOptions {
   onNotify?: Readonly<Record<string, NotifyHook>>
   /** Per-name stub options, merged over the leak marker. */
   stubOptions?: Readonly<Record<string, StubSlackOptions>>
-  /** The `ack_reaction` the reply settings source (`getReplySettings`) returns to the routing and `h.reply`; default none. */
-  ackReaction?: string
   /** The archive DB the archive seam writes to; the seam is a no-op without one. */
   archiveDb?: Database
   /** Replaces the user-name lookup (default: `users.info` on P's client from `clientFor`, the user ID when it has none). */
@@ -857,8 +856,8 @@ export function makeRoutingHarness(
     getPersonaConfig: () => h.config,
     log,
   })
-  // The one reply settings source for the inbound ack step and `h.reply`, as server.ts.
-  const getReplySettings = (): ReplySettings => ({ ...replySettingsOf(null), ack_reaction: opts.ackReaction })
+  // The reply chunking settings `h.reply` reads, as server.ts.
+  const getReplySettings = (): ReplySettings => replySettingsOf(null)
 
   async function reply(name: string, args: Record<string, unknown>): Promise<void> {
     const { persona } = byName(name)
@@ -1079,16 +1078,18 @@ export function makeRoutingHarness(
 }
 
 /**
- * Reset the registry, restart (timers cancelled), backoff, ack-tracker and
- * outage state the harness drives, and the session manager's old-life hold
- * set and wait bindings a `kill-failed` arrangement installed: afterwards no
- * outage flag is raised, no outage state is installed and no hold is held.
+ * Reset the registry, restart (timers cancelled), backoff, ack-tracker,
+ * Reactions In Force and outage state the harness drives, and the session
+ * manager's old-life hold set and wait bindings a `kill-failed` arrangement
+ * installed: afterwards no outage flag is raised, no outage state is
+ * installed, no hold is held and no Reactions In Force is recorded.
  */
 export function resetRoutingState(): void {
   _resetRestartState()
   _resetRegistry()
   _resetBackoffState()
   _resetAckTracker()
+  _resetReactionsInForce()
   _resetOutageState()
   _resetOldLifeHolds()
   _resetOldLifeWaitBindings()

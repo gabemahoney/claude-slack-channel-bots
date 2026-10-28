@@ -623,19 +623,20 @@ export interface PersonaConfig extends ServerSettings {
 }
 
 /**
- * Server-wide acknowledgement and reply settings. They take effect at server start.
+ * Server-wide reply chunking settings. They take effect at server start. The
+ * acknowledgement reactions are not here: each persona's come from its
+ * Reactions In Force (`reactions-in-force.ts`).
  */
-export type ReplySettings = Pick<PersonaConfig, 'queued_ack_reaction' | 'ack_reaction' | 'reply_chunk_limit' | 'reply_chunk_mode'>
+export type ReplySettings = Pick<PersonaConfig, 'reply_chunk_limit' | 'reply_chunk_mode'>
 
 /**
- * The server-wide reply settings of `config`. With no
- * configuration (before the server's start resolves): no reaction and the
- * default chunking. Pure; does not mutate the input.
+ * The server-wide reply chunking settings of `config`: exactly
+ * `reply_chunk_limit` and `reply_chunk_mode`. With no configuration (before
+ * the server's start resolves): the default chunking. Pure; does not mutate
+ * the input.
  */
 export function replySettingsOf(config: PersonaConfig | null | undefined): ReplySettings {
   return {
-    queued_ack_reaction: config?.queued_ack_reaction,
-    ack_reaction: config?.ack_reaction,
     reply_chunk_limit: config?.reply_chunk_limit ?? DEFAULT_REPLY_CHUNK_LIMIT,
     reply_chunk_mode: config?.reply_chunk_mode ?? DEFAULT_REPLY_CHUNK_MODE,
   }

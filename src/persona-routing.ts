@@ -1,12 +1,13 @@
 /** Durable Slack intake and existing message-triggered recovery. */
 import {
   CHANNEL_ID_RE,
-  DEFAULT_QUEUED_ACK_REACTION,
   channelModeOf,
   type ChannelMode,
   type Persona,
   type PersonaConfig,
+  type PersonaReaction,
 } from './config.ts'
+import { reactionsInForceOf } from './reactions-in-force.ts'
 import type { SlackBotIdentity } from './persona-slack-validation.ts'
 import {
   decideDelivery,
@@ -67,7 +68,18 @@ export type SlackAck = () => Promise<void> | void
  * delay, and the `allow_invited_channels` switch, read through
  * `channelModeOf` at each event.
  */
-export type PersonaRoutingConfig = Pick<PersonaConfig, 'personas' | 'session_restart_delay' | 'allow_invited_channels'> & Partial<Pick<PersonaConfig, 'queued_ack_reaction'>>
+export type PersonaRoutingConfig = Pick<PersonaConfig, 'personas' | 'session_restart_delay' | 'allow_invited_channels'>
+
+/**
+ * The accepted record's reaction fields for the receiving persona's Queued
+ * Reaction In Force `queued`: an emoji name as `queued_ack_reaction`, Off as
+ * `queued_ack_reaction_off: true` with no name key, and none when the
+ * persona has no Reactions In Force.
+ */
+function queuedReactionFields(queued: PersonaReaction | undefined): Pick<AcceptedInput, 'queued_ack_reaction' | 'queued_ack_reaction_off'> {
+  if (queued === false) return { queued_ack_reaction_off: true }
+  return queued === undefined ? {} : { queued_ack_reaction: queued }
+}
 
 /** Dependencies injected into `createPersonaRouting`. */
 export interface PersonaRoutingDeps {
@@ -311,7 +323,7 @@ export function createPersonaRouting(deps: PersonaRoutingDeps): PersonaRouting {
           })) : undefined
           const input: AcceptedInput = {
             source: 'slack', key: slackKey, channel: slackKey.chat_id, ts: slackKey.ts,
-            queued_ack_reaction: config.queued_ack_reaction ?? DEFAULT_QUEUED_ACK_REACTION,
+            ...queuedReactionFields(reactionsInForceOf(key, persona)?.queued_ack_reaction),
             channel_type: stringField('channel_type'), thread_ts: stringField('thread_ts'), edited_ts: slackKey.edited_ts,
             user: stringField('user'), bot_id: stringField('bot_id'), username: stringField('username'),
             bot_profile_name: typeof profile === 'object' && profile !== null && 'name' in profile && typeof profile.name === 'string' ? profile.name : undefined,

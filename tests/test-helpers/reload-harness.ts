@@ -78,6 +78,7 @@ import type { MakeTemplateParams } from 'agent-director'
 import type { SpawnParams } from 'agent-director'
 
 import { _resetAckTracker, consumeAck, forgetPersonaAcks } from '../../src/ack-tracker.ts'
+import { _resetReactionsInForce, forgetReactionsInForce } from '../../src/reactions-in-force.ts'
 import { resetClientForTests, setClientForTests } from '../../src/agent-director-client.ts'
 import { buildTemplateParams, type TemplateRefreshResult } from '../../src/agent-director-template.ts'
 import { bindConflictNotice, createConflictLatch, type ConflictLatch } from '../../src/conflict-latch.ts'
@@ -2279,6 +2280,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         // The real tracker's per-key forget, as server.ts binds it, so a key
         // added again starts with no ack-reaction entry.
         forgetAcks: rec('forgetAcks', (key) => forgetPersonaAcks(key)),
+        forgetReactionsInForce: rec('forgetReactionsInForce', (key) => forgetReactionsInForce(key)),
         // The run's one destination resolver, which the notices post through.
         destinations: { forget: rec('destinations.forget', (key) => noticeStack.destinations.forget(key)) },
         destinationHold: { cancel: rec('destinationHold.cancel') },
@@ -3561,6 +3563,8 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           _resetRegistry()
           _resetAckTracker()
         }
+        // A real Launch Call records the persona's Reactions In Force.
+        _resetReactionsInForce()
         rmSync(root, { recursive: true, force: true })
       }
       if (standInRefusals.length > 0) throw new Error(standInRefusals.join('\n'))

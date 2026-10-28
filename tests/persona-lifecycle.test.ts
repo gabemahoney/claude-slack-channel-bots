@@ -155,6 +155,7 @@ import {
 } from '../src/persona-notifier.ts'
 import { createPersonaSerializer, type PersonaSerializer } from '../src/persona-serializer.ts'
 import type { PersonaBringUpStep } from '../src/persona-start.ts'
+import { _resetReactionsInForce, forgetReactionsInForce, reactionsInForceOf, recordReactionsInForce } from '../src/reactions-in-force.ts'
 import type { InPlaceApplyInput } from '../src/reload-apply.ts'
 import type { InPlaceSetting } from '../src/reload-plan.ts'
 import {
@@ -283,6 +284,7 @@ afterEach(async () => {
   _resetBackoffState()
   _resetOutageState()
   _resetAckTracker()
+  _resetReactionsInForce()
   resetClientForTests()
   consoleSpy?.mockRestore()
   rmSync(dir, { recursive: true, force: true })
@@ -333,7 +335,7 @@ function makeConfig(): PersonaConfig {
 type DepName =
   | 'bringUps.cancel' | 'bringUps.bringUp' | 'bringUps.state' | 'bringUps.changeCredentials' | 'cancelRestartTimer' | 'stopRetryTimer' | 'cancelLaunchWait'
   | 'stopApprover' | 'stopLiveRowSequence' | 'whenLaunchSettled' | 'connections.stop'
-  | 'routing.forget' | 'forgetAcks' | 'destinations.forget' | 'destinationHold.cancel' | 'notifier.forget' | 'forgetPersonaPrompts'
+  | 'routing.forget' | 'forgetAcks' | 'forgetReactionsInForce' | 'destinations.forget' | 'destinationHold.cancel' | 'notifier.forget' | 'forgetPersonaPrompts'
   | 'notifier.notify' | 'notifier.submitTeardown' | 'notifier.settleTeardown' | 'notifier.openTeardownWindow' | 'notifier.closeTeardownWindow'
   | 'dropSession' | 'resetOutageState' | 'killInstance' | 'raiseKillFailureAlert' | 'forgetFailures'
   | 'forgetDisconnectedStreak' | 'forgetNotConnectedEpisode' | 'forgetConflictLatch' | 'forgetInvalidFlagsHold' | 'forgetNoticeEpisodes' | 'forgetReplyReminders'
@@ -464,6 +466,7 @@ function makeFixture(opts: FixtureOptions = {}): Fixture {
     },
     routing: { forget: rec('routing.forget', byKey, () => undefined) },
     forgetAcks: rec('forgetAcks', byKey, () => undefined),
+    forgetReactionsInForce: rec('forgetReactionsInForce', byKey, () => undefined),
     destinations: { forget: rec('destinations.forget', byKey, () => undefined) },
     destinationHold: { cancel: rec('destinationHold.cancel', byKey, () => undefined) },
     notifier: {
@@ -576,7 +579,7 @@ function teardownTurnTrail(p: Persona): string[] {
     `forgetConflictLatch:${k}`, `forgetInvalidFlagsHold:${k}`, `forgetNoticeEpisodes:${k}`,
     `bringUps.cancel:${k}`, `cancelRestartTimer:${k}`, `cancelLaunchWait:${k}`, `whenLaunchSettled:${k}`,
     `stopLiveRowSequence:${k}`, `stopRetryTimer:${k}`, `forgetConflictLatch:${k}`, `forgetInvalidFlagsHold:${k}`, `forgetNoticeEpisodes:${k}`,
-    `connections.stop:${k}`, `routing.forget:${k}`, `forgetAcks:${k}`, `destinations.forget:${k}`, `destinationHold.cancel:${k}`,
+    `connections.stop:${k}`, `routing.forget:${k}`, `forgetAcks:${k}`, `forgetReactionsInForce:${k}`, `destinations.forget:${k}`, `destinationHold.cancel:${k}`,
     `notifier.forget:${k}`, `forgetPersonaPrompts:${k}`, `dropSession:${k}`,
     `killInstance:${k}`, `stopRetryTimer:${k}`,
     `forgetFailures:${k}`, `forgetDisconnectedStreak:${k}`, `forgetNotConnectedEpisode:${k}`, `forgetConflictLatch:${k}`,
@@ -1078,6 +1081,7 @@ describe('persona teardown: every step for the removed key only, in order', () =
     ['connections.stop', ['stopping its Slack connection']],
     ['routing.forget', ['forgetting its ephemeral routing state']],
     ['forgetAcks', ['forgetting its ack-reaction entries']],
+    ['forgetReactionsInForce', ['forgetting its reactions in force']],
     ['destinations.forget', ['forgetting its DM destination']],
     ['destinationHold.cancel', [DESTINATION_HOLD_CANCEL_AT_WINDOW_STEP, 'cancelling its held destination notices']],
     ['notifier.forget', ['dropping its held notices']],
@@ -1406,7 +1410,7 @@ describe('persona teardown: every step for the removed key only, in order', () =
   test('every step failing: the teardown still resolves, runs each step once and reports every one of them; there is no delete step', async () => {
     const all: DepName[] = [
        'stopLiveRowSequence', 'bringUps.cancel', 'cancelRestartTimer', 'stopRetryTimer', 'cancelLaunchWait', 'whenLaunchSettled', 'connections.stop', 'routing.forget',
-      'forgetAcks', 'destinations.forget', 'destinationHold.cancel', 'notifier.forget', 'forgetPersonaPrompts', 'dropSession',
+      'forgetAcks', 'forgetReactionsInForce', 'destinations.forget', 'destinationHold.cancel', 'notifier.forget', 'forgetPersonaPrompts', 'dropSession',
       'resetOutageState', 'killInstance', 'forgetFailures', 'forgetDisconnectedStreak', 'forgetNotConnectedEpisode',
       'forgetConflictLatch', 'forgetInvalidFlagsHold', 'forgetNoticeEpisodes', 'forgetReplyReminders',
       'notifier.openTeardownWindow', 'notifier.closeTeardownWindow',
@@ -1419,7 +1423,7 @@ describe('persona teardown: every step for the removed key only, in order', () =
     expect(f.trail).toEqual(fullTeardownTrail(f.b))
     // Every step of the turn failed once (the repeated stops, forgets and hold cancels each count), the window's open
     // Every teardown step, including reply-reminder cleanup.
-    expect(turn).toHaveLength(34)
+    expect(turn).toHaveLength(35)
     expect(turn.at(-1)).toBe(`notifier.settleTeardown:${f.b.key}`)
     expect(f.lines.at(-1)).toBe(`${teardownPrefix(f.b)}: complete, with ${turn.length - 1} failed step(s)`)
     expect(f.lines.filter((line) => line.includes(' delete '))).toEqual([])
@@ -1542,6 +1546,37 @@ describe('persona teardown: every step for the removed key only, in order', () =
     expect(consumeAck(b, 'D0BETADM01', '1700000000.000200')).toBe(false)
     expect(consumeAck(a, 'C0SHARED01', '1700000000.000100')).toBe(true)
     expect(consumeAck(a, 'C0ALPHA001', '1700000000.000300')).toBe(true)
+  })
+
+  test('over the real Reactions In Force: tearing B down drops B\'s record only after its launch in flight settled, so B added again starts from its applied Effective reactions, and leaves A\'s record untouched', async () => {
+    let settleLaunch!: () => void
+    const launchInFlight = new Promise<void>((resolve) => { settleLaunch = resolve })
+    const f = makeFixture({ launchInFlight: () => launchInFlight, overrides: { forgetReactionsInForce } })
+    const [a, b] = [f.a.key, f.b.key]
+    // Recorded values unlike either persona's Effective ones, so a record and the fallback differ.
+    const recordedA = { queued_ack_reaction: 'alpha_queued', ack_reaction: false } as const
+    const recordedB = { queued_ack_reaction: false, ack_reaction: 'beta_delivered' } as const
+    expect({ queued_ack_reaction: f.a.queued_ack_reaction, ack_reaction: f.a.ack_reaction }).not.toEqual(recordedA)
+    expect({ queued_ack_reaction: f.b.queued_ack_reaction, ack_reaction: f.b.ack_reaction }).not.toEqual(recordedB)
+    recordReactionsInForce({ key: a, ...recordedA })
+    recordReactionsInForce({ key: b, ...recordedB })
+
+    const done = f.lifecycle.teardown(f.b)
+    await flush()
+
+    // Waiting on B's launch in flight: its record is still kept.
+    expect(f.trail.at(-1)).toBe(`whenLaunchSettled:${b}`)
+    expect(reactionsInForceOf(b, undefined)).toEqual(recordedB)
+
+    settleLaunch()
+    await done
+
+    // Every other step still ran, in order (the real forget records no trail entry).
+    expect(f.trail).toEqual(fullTeardownTrail(f.b).filter((c) => c !== `forgetReactionsInForce:${b}`))
+    expect(f.lines).toEqual(cleanTeardownLines(f.b))
+    expect(reactionsInForceOf(b, undefined)).toBeUndefined()
+    expect(reactionsInForceOf(b, f.b)).toEqual({ queued_ack_reaction: f.b.queued_ack_reaction, ack_reaction: f.b.ack_reaction })
+    expect(reactionsInForceOf(a, f.a)).toEqual(recordedA)
   })
 
   // Rows: the forget that fails (notice episodes latch

@@ -22,7 +22,7 @@ A complete `config.json` in declarative mode (`allow_invited_channels` absent), 
 - `reviewer` receives only its @mentions and `@here` / `@channel` broadcasts in the shared channel. It takes DMs, and its prompts and notices go by DM to its contact `U0123456789`. It has its own Claude config directory, turns [Slack reply reminders](bots.md#slack-reply-reminders) off for itself, marks its queued messages with `eyes` and turns its delivered reaction off.
 - `helpdesk` is DM-only: it is in no channel and is reached only by DM. Its prompts and notices go by DM to its contact `U0987654321`.
 
-`planner` and `helpdesk` inherit the top-level `claude_config_dir`, `queued_ack_reaction` and `ack_reaction`. The server-wide settings select queued/delivered reactions and reply splitting. **Custom emoji must exist in the Slack workspace before configuration**; `spinthinking` is custom. Ensure the names below are available, or choose available names; see [Acknowledgement reactions](server-settings.md#acknowledgement-reactions).
+`planner` and `helpdesk` inherit the top-level `claude_config_dir`, `queued_ack_reaction` and `ack_reaction`. The server-wide settings select reply splitting and the default queued and delivered reactions, which a persona's own `queued_ack_reaction` or `ack_reaction` replaces for that persona, or turns off with `false`. **Custom emoji must exist in the Slack workspace before configuration**; `spinthinking` is custom. Ensure the names below are available, or choose available names; see [Acknowledgement reactions](server-settings.md#acknowledgement-reactions).
 
 ```json
 {

@@ -34,6 +34,14 @@ export interface AcceptedInput {
   reminder_for?: number
   /** Original queued emoji, retained with open work across configuration changes. */
   queued_ack_reaction?: string
+  /**
+   * Set by intake on a Slack record when the persona's Queued Reaction In
+   * Force was Off at acceptance; this release never writes it together with
+   * `queued_ack_reaction`. Such a record never gets a Queued Reaction. One
+   * that carries a name as well (an earlier release adopted its own) replays
+   * as a named record: the name wins.
+   */
+  queued_ack_reaction_off?: true
 }
 interface BaseRecord { v: 1; seq: number }
 export interface AcceptedRecord extends BaseRecord, AcceptedInput {
@@ -91,7 +99,13 @@ export interface DeliveryQueue {
   start(): Promise<void>
   accept: QueueAccept
   append(key: string, record: QueueRecord): Promise<void>
-  /** Adopt pre-two-stage accepted work before its first queued Slack mutation. */
+  /**
+   * Adopt pre-two-stage accepted work before its first queued Slack mutation:
+   * an unannotated Slack record gets `name` written durably and returned; a
+   * named record returns its own name; a record marked
+   * `queued_ack_reaction_off` with no name returns undefined and writes
+   * nothing.
+   */
   rememberQueuedReaction(key: string, seq: number, name: string): Promise<string | undefined>
   lookupSlackKey(key: string, slackKey: SlackKey): QueueAcceptResult | undefined
   /** A current snapshot of one item, without cloning the rest of the queue. */
@@ -145,6 +159,7 @@ export function isQueueRecord(value: unknown): value is QueueRecord {
       if (r.reminder_for !== undefined && (!positive(r.reminder_for) || r.source !== 'interject')) return false
       if (r.attempt_high_watermark !== undefined && !integer(r.attempt_high_watermark)) return false
       if (r.queued_ack_reaction !== undefined && (!str(r.queued_ack_reaction) || !r.queued_ack_reaction.trim())) return false
+      if (r.queued_ack_reaction_off !== undefined && (r.queued_ack_reaction_off !== true || r.source !== 'slack')) return false
       for (const k of ['sender', 'channel', 'channel_type', 'thread_ts', 'edited_ts', 'user', 'bot_id', 'username', 'bot_profile_name', 'via']) if (r[k] !== undefined && !str(r[k])) return false
       if (r.files !== undefined && (!Array.isArray(r.files) || !r.files.every(f => object(f) && str(f.name) && (f.mimetype === undefined || str(f.mimetype)) && (f.size === undefined || number(f.size))))) return false
       return r.source === 'slack' ? isSlackKey(r.key) && str(r.channel) && str(r.via) : timestamp(r.ts) && str(r.sender) && r.key === undefined
@@ -605,6 +620,8 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
         const j = journal(key), item = j.items.get(seq)
         if (!item || item.accepted.source !== 'slack') return undefined
         if (item.accepted.queued_ack_reaction) return item.accepted.queued_ack_reaction
+        // Off at acceptance: never adopted, so it never gets a Queued Reaction.
+        if (item.accepted.queued_ack_reaction_off === true) return undefined
         // Delivery may have completed while reporting waited for its turn.
         if (item.delivered) return undefined
         const accepted = { ...item.accepted, queued_ack_reaction: name }

@@ -425,6 +425,9 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
       ['forgetPersonaPrompts', 'forgetPersonaPrompts'],
       // The silent per-key ack-tracker forget, so a key added again starts clean.
       ['forgetAcks', 'forgetPersonaAcks'],
+      // The silent per-key Reactions In Force forget, so a key added again
+      // starts from its applied Effective reactions.
+      ['forgetReactionsInForce', 'forgetReactionsInForce'],
       ['dropSession', 'dropPersonaSessionAndKeepAlive'],
       // optional in the deps, so only this pin makes
       // sure production reads the key's raised outage classes after its kill:
@@ -468,6 +471,7 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
       getOutageFlags: './outage-state.ts',
       forgetPersonaPrompts: './permission-poller.ts',
       forgetPersonaAcks: './ack-tracker.ts',
+      forgetReactionsInForce: './reactions-in-force.ts',
       runPersonaStorageCheck: './jsonl-persistence-check.ts',
       createUnavailableRetryController: './unavailable-retry.ts',
       UNAVAILABLE_RETRY_STOP_TORN_DOWN: './unavailable-retry.ts',
@@ -848,10 +852,11 @@ describe('server-wide settings keep their start-time values after a confirmed ap
   // no consumer can see a confirmed server-wide value before the next start,
   // except the allow_invited_channels switch, the one server-wide setting
   // applied in place.
-  // The acknowledgement reaction and the reply chunk settings reach their
-  // consumers (the two stage callbacks and the reply tool) through the one
-  // accessor getReplySettings, which reads the same holder at call time
-  // (pinned by the last tests of this block).
+  // The reply chunk settings reach their one consumer (the reply tool)
+  // through the one accessor getReplySettings, which reads the same holder at
+  // call time (pinned by the last tests of this block). The acknowledgement
+  // reactions are each persona's Reactions In Force, not a server-wide
+  // setting (tests/server-startup-wiring.test.ts pins their wiring).
   test('configInEffect takes the confirmed persona set and allow_invited_channels switch and keeps every other server-wide setting of the start-time config', () => {
     const startTime = makePersonaConfig({ claude_config_dir: '/start/claude' }, '/start-base')
     const persona = startTime.personas[0]!
@@ -931,23 +936,22 @@ describe('server-wide settings keep their start-time values after a confirmed ap
     }
   })
 
-  // carry: the ack reaction and the reply chunking must not follow a
-  // confirmed server-wide change before the next start. Both consumers get
-  // the accessor itself (not a value taken once, not a stand-in), so each
-  // use reads it again.
+  // carry: the reply chunking must not follow a confirmed server-wide change
+  // before the next start. Its consumer gets the accessor itself (not a value
+  // taken once, not a stand-in), so each use reads it again.
   test.each([
-    ['the MCP session tools (the reply tool\'s chunking and ack removal)', () => constObjectProps('sessionToolDeps')],
+    ['the MCP session tools (the reply tool\'s chunking)', () => constObjectProps('sessionToolDeps')],
   ])('%s get getReplySettings: getReplySettings, the one accessor', (_consumer, props) => {
     expect(props().get('getReplySettings')).toBe('getReplySettings')
-    // Only the two lazy reaction callbacks call the accessor in server.ts;
-    // the session tools receive the accessor itself.
+    // Nothing in server.ts calls the accessor: the session tools receive the
+    // accessor itself, and the stage callbacks read Reactions In Force.
     const reads = anyCallOf('getReplySettings')
     const declaration = indicesOf(/(?<=\bfunction\s+)getReplySettings\s*\(/g, SERVER_CODE)
-    expect(reads).toHaveLength(declaration.length + 2)
+    expect(declaration).toHaveLength(1)
+    expect(reads).toEqual(declaration)
     const reporting = callsOf(SERVER_CODE, 'createDeliveryReporting')[0]!
     const [open, close] = balancedAfter(SERVER_CODE, reporting, '(', ')')
-    expect(reads.filter(at => at > open && at < close)).toHaveLength(2)
-    expect(anyCallOf('getReplySettings')).toHaveLength(3)
+    expect(indicesOf(/\bgetReplySettings\b/g, SERVER_CODE).filter(at => at > open && at < close)).toEqual([])
   })
 
   test('getReplySettings, declared once at module scope, is exactly `return replySettingsOf(<applied config holder>)`, with config.ts\'s replySettingsOf', () => {
@@ -961,7 +965,7 @@ describe('server-wide settings keep their start-time values after a confirmed ap
     expect(SERVER_CODE.slice(paramsEnd + 1, bodyStart - 1).replace(/\s+/g, ' ').trim()).toBe(': ReplySettings')
     // The whole body: the holder onApplied swaps (read at call time), never
     // the reload controller's applied config, a copy taken at start or a
-    // hand-written merge of the four keys.
+    // hand-written merge of the two keys.
     const holder = loadedConfigName(SERVER_CODE)
     expect(SERVER_CODE.slice(bodyStart, bodyEnd).replace(/\s+/g, ' ').trim()).toMatch(
       new RegExp(`^return replySettingsOf\\s*\\(\\s*${holder}\\s*\\)\\s*;?$`),
@@ -971,50 +975,52 @@ describe('server-wide settings keep their start-time values after a confirmed ap
     expect(indicesOf(/\b(?:function|let|const|var)\s+replySettingsOf\b/g, SERVER_CODE)).toEqual([])
   })
 
-  test('replySettingsOf over the holder after a confirmed apply that changes both reaction settings and both chunk settings yields the start-time values', () => {
+  test('replySettingsOf over the holder after a confirmed apply that changes both chunk settings (and both reactions) yields the start-time chunk values and no reaction', () => {
     const startTime = makePersonaConfig({ queued_ack_reaction: 'hourglass', ack_reaction: 'eyes', reply_chunk_limit: 2000, reply_chunk_mode: 'length' }, '/start-base')
     const applied = makePersonaConfig({ queued_ack_reaction: 'bee', ack_reaction: 'thumbsup', reply_chunk_limit: 1000, reply_chunk_mode: 'newline' }, '/applied-base')
-    const startValues: ReplySettings = { queued_ack_reaction: 'hourglass', ack_reaction: 'eyes', reply_chunk_limit: 2000, reply_chunk_mode: 'length' }
-    // The fixture changes all four.
-    expect(replySettingsOf(applied)).toEqual({ queued_ack_reaction: 'bee', ack_reaction: 'thumbsup', reply_chunk_limit: 1000, reply_chunk_mode: 'newline' })
+    const startValues: ReplySettings = { reply_chunk_limit: 2000, reply_chunk_mode: 'length' }
+    // The fixture changes both chunk settings.
+    expect(replySettingsOf(applied)).toEqual({ reply_chunk_limit: 1000, reply_chunk_mode: 'newline' })
 
     // onApplied's `<holder> = configInEffect(<start-time>, <confirmed>)` (pinned above).
     const inEffect = configInEffect(startTime, applied)
 
+    // Exactly the two chunk keys: a reaction key (start-time or confirmed)
+    // would make toEqual fail.
     expect(replySettingsOf(inEffect)).toEqual(startValues)
   })
 
-  test('replySettingsOf retains default reactions and chunking after a confirmed change', () => {
+  test('replySettingsOf retains default chunking after a confirmed change', () => {
     const startTime = makePersonaConfig({}, '/start-base')
     const applied = makePersonaConfig({ queued_ack_reaction: 'hourglass', ack_reaction: 'eyes', reply_chunk_limit: 1000, reply_chunk_mode: 'length' }, '/applied-base')
 
     const settings = replySettingsOf(configInEffect(startTime, applied))
 
     expect(settings).toEqual(replySettingsOf(startTime))
-    expect(settings.queued_ack_reaction).not.toBe(applied.queued_ack_reaction)
-    expect(settings.ack_reaction).not.toBe(applied.ack_reaction)
+    expect(Object.keys(settings).sort()).toEqual(['reply_chunk_limit', 'reply_chunk_mode'])
     expect([settings.reply_chunk_limit, settings.reply_chunk_mode]).not.toEqual([1000, 'length'])
   })
 })
 
 // ---------------------------------------------------------------------------
-// replySettingsOf: the server-wide reply settings of a config
+// replySettingsOf: the server-wide reply chunking settings of a config
 // ---------------------------------------------------------------------------
 
 describe('replySettingsOf', () => {
-  const DEFAULTS: ReplySettings = { queued_ack_reaction: undefined, ack_reaction: undefined, reply_chunk_limit: DEFAULT_REPLY_CHUNK_LIMIT, reply_chunk_mode: DEFAULT_REPLY_CHUNK_MODE }
+  const DEFAULTS: ReplySettings = { reply_chunk_limit: DEFAULT_REPLY_CHUNK_LIMIT, reply_chunk_mode: DEFAULT_REPLY_CHUNK_MODE }
+  const CHUNK_KEYS = ['reply_chunk_limit', 'reply_chunk_mode']
 
   test.each([
     ['null (before the start resolves)', null],
     ['undefined', undefined],
-  ])('with no config (%s): no reaction and the default chunking', (_label, config) => {
+  ])('with no config (%s): exactly the default chunking', (_label, config) => {
     const settings = replySettingsOf(config)
 
     expect(settings).toEqual(DEFAULTS)
-    expect(settings.ack_reaction).toBeUndefined()
+    expect(Object.keys(settings).sort()).toEqual(CHUNK_KEYS)
   })
 
-  test('a config with all four keys: exactly its four values, and the config is not changed', () => {
+  test('a config with both reactions and both chunk keys: exactly its two chunk values, no reaction key, and the config is not changed', () => {
     const config = makePersonaConfig({ queued_ack_reaction: 'hourglass', ack_reaction: 'eyes', reply_chunk_limit: 1234, reply_chunk_mode: 'length' }, '/base')
     // Not the defaults, so a default can't stand in for a value read.
     expect([config.reply_chunk_limit, config.reply_chunk_mode]).not.toEqual([DEFAULT_REPLY_CHUNK_LIMIT, DEFAULT_REPLY_CHUNK_MODE])
@@ -1022,12 +1028,12 @@ describe('replySettingsOf', () => {
 
     const settings = replySettingsOf(config)
 
-    expect(settings).toEqual({ queued_ack_reaction: 'hourglass', ack_reaction: 'eyes', reply_chunk_limit: 1234, reply_chunk_mode: 'length' })
-    expect(Object.keys(settings).sort()).toEqual(['ack_reaction', 'queued_ack_reaction', 'reply_chunk_limit', 'reply_chunk_mode'])
+    expect(settings).toEqual({ reply_chunk_limit: 1234, reply_chunk_mode: 'length' })
+    expect(Object.keys(settings).sort()).toEqual(CHUNK_KEYS)
     expect(config).toEqual(before)
   })
 
-  test('a config missing all four keys: no reaction and the default chunking', () => {
+  test('a config missing both chunk keys and both reactions: the default chunking', () => {
     const { queued_ack_reaction: _q, ack_reaction: _a, reply_chunk_limit: _l, reply_chunk_mode: _m, ...rest } = makePersonaConfig({}, '/base')
     const config = rest as PersonaConfig
     expect(['ack_reaction', 'queued_ack_reaction', 'reply_chunk_limit', 'reply_chunk_mode'].filter((key) => key in config)).toEqual([])
@@ -1035,10 +1041,13 @@ describe('replySettingsOf', () => {
     expect(replySettingsOf(config)).toEqual(DEFAULTS)
   })
 
-  test('a config with reactions but no chunk keys: its reactions, and the defaults fill the missing chunking', () => {
+  test('a config with reactions but no chunk keys: the default chunking, and its reactions not carried', () => {
     const { reply_chunk_limit: _l, reply_chunk_mode: _m, ...rest } = makePersonaConfig({ queued_ack_reaction: 'hourglass', ack_reaction: 'eyes' }, '/base')
 
-    expect(replySettingsOf(rest as PersonaConfig)).toEqual({ ...DEFAULTS, queued_ack_reaction: 'hourglass', ack_reaction: 'eyes' })
+    const settings = replySettingsOf(rest as PersonaConfig)
+
+    expect(settings).toEqual(DEFAULTS)
+    expect(Object.keys(settings).sort()).toEqual(CHUNK_KEYS)
   })
 })
 

@@ -434,6 +434,7 @@ import {
   resolveRealPathStrict,
   tryResolveRealPath,
 } from './config.ts'
+import { recordReactionsInForce } from './reactions-in-force.ts'
 import { checkPersonaConfigDir, type ConfigDirCheckResult } from './persona-bringup.ts'
 import type { PersonaCheckFailure } from './persona-diagnostics.ts'
 import {
@@ -7468,7 +7469,7 @@ export async function plainSpawnOutcomeAt<R>(site: PlainSpawnSite<R>): Promise<S
   const { key } = persona
   let launched: SpawnResult
   try {
-    launched = await launchCallWithWindow(key, persona.working_directory, 'spawn', (client) => client.spawn(params))
+    launched = await launchCallWithWindow(persona, 'spawn', (client) => client.spawn(params))
   } catch (err) {
     const promptFailure = promptFailureResult(key, err)
     if (promptFailure) return promptFailure
@@ -10537,7 +10538,7 @@ function launchPrepared<T>(
   verb: 'spawn' | 'resume',
   call: (client: Client) => Promise<T>,
 ): Promise<T> {
-  return launchCallWithWindow(persona.key, persona.working_directory, verb, call)
+  return launchCallWithWindow(persona, verb, call)
 }
 
 // ---------------------------------------------------------------------------
@@ -10694,8 +10695,12 @@ export function isCscbOwnLaunch(key: string, launchStart: unknown): boolean {
 }
 
 /**
- * One launch call of persona `key` (`client.spawn`, plain or reuse, or
- * `client.resume`, declared as `verb`) through spawn detection
+ * One launch call of `persona` (`client.spawn`, plain or reuse, or
+ * `client.resume`, declared as `verb`), made with that `Persona`, the one its
+ * caller built the call's parameters from: its key, working directory and
+ * reactions come from it, and nothing here looks the persona up again by key,
+ * so a change confirmed during the call cannot mix two versions of the
+ * persona. The call goes through spawn detection
  * (`withSpawnDetection`), recording its window: a new window
  * starts just before the call, on the session manager's clock (`_now`),
  * replacing the persona's earlier one, and the call forgets the persona's
@@ -10706,19 +10711,25 @@ export function isCscbOwnLaunch(key: string, launchStart: unknown): boolean {
  * when the call returns success or, for a launch timeout
  * (`isLaunchTimeoutError`: `ErrCallTimeout`, or `ErrTmuxUnresponsive` whose
  * description carries "the session may have been created"), when the call's
- * error reaches CSCB. Any other error leaves the window with no end. A
- * forced-launch seam's observer set for the persona is told how the call
- * settled (`tellForcedLaunchObserver`; none is set outside those seams). The
- * call's answer or error is passed on unchanged. Every launch call goes
+ * error reaches CSCB. Any other error leaves the window with no end. At
+ * exactly those two ends, and only while the call's window is still the
+ * persona's latest (no later launch call, and no teardown's
+ * `forgetLaunchCalls`, came after it), the persona's Reactions In Force record
+ * is replaced with `persona`'s Effective reactions
+ * (`recordReactionsInForce`); a prompt-preparation failure,
+ * `ErrInstanceIdCollision`, CONFLICT and every other error leave it as it
+ * was. A forced-launch seam's observer set for the persona is told how the
+ * call settled (`tellForcedLaunchObserver`; none is set outside those seams).
+ * The call's answer or error is passed on unchanged. Every launch call goes
  * through here: every plain spawn (`plainSpawnOutcomeAt`) and a reuse spawn
  * directly, and every `resume` through `launchPrepared`.
  */
 async function launchCallWithWindow<T>(
-  key: string,
-  workingDirectory: string | undefined,
+  persona: Persona,
   verb: 'spawn' | 'resume',
   call: (client: Client) => Promise<T>,
 ): Promise<T> {
+  const { key } = persona
   try {
     systemPromptPreparer?.(key)
   } catch (err) {
@@ -10734,16 +10745,27 @@ async function launchCallWithWindow<T>(
   launchCallWindows.set(key, started)
   let result: T
   try {
-    result = await withSpawnDetection(key, workingDirectory, verb, call)
+    result = await withSpawnDetection(key, persona.working_directory, verb, call)
   } catch (err) {
     tellForcedLaunchObserver(key, { threw: true, error: err })
-    if (isLaunchTimeoutError(err, verb)) endLaunchCallWindow(key, started, LAUNCH_CALL_END_LAUNCH_TIMEOUT)
+    if (isLaunchTimeoutError(err, verb)) endLaunchCallRecorded(persona, started, LAUNCH_CALL_END_LAUNCH_TIMEOUT)
     if (isAdErrorInstance(err, ErrInstanceIdCollision)) restoreLaunchRecords(key, started, keptThisLaunchRow, keptOwnLaunch)
     throw err
   }
   tellForcedLaunchObserver(key, { threw: false })
-  endLaunchCallWindow(key, started, LAUNCH_CALL_END_RETURNED)
+  endLaunchCallRecorded(persona, started, LAUNCH_CALL_END_RETURNED)
   return result
+}
+
+/**
+ * End `started`, `persona`'s launch call's window, with `end` and replace the
+ * persona's Reactions In Force record from `persona`, both only while
+ * `started` is still the persona's latest window.
+ */
+function endLaunchCallRecorded(persona: Persona, started: LaunchCallWindowRecord, end: LaunchCallEnd): void {
+  if (launchCallWindows.get(persona.key) !== started) return
+  endLaunchCallWindow(persona.key, started, end)
+  recordReactionsInForce(persona)
 }
 
 /**
@@ -11600,7 +11622,7 @@ export async function reuseSpawnForPersona(
   // gets no mark at the reuse's success (`reuseSuccessAction`).
   const retiredAtStart = options.retiredAtStart ?? retiredKeyAttemptStartOf(key)
   try {
-    launched = await launchCallWithWindow(key, persona.working_directory, 'spawn', (client) => client.spawn(params))
+    launched = await launchCallWithWindow(persona, 'spawn', (client) => client.spawn(params))
   } catch (err) {
     const promptFailure = promptFailureResult(key, err)
     if (promptFailure) return promptFailure

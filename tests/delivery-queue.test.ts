@@ -8,7 +8,7 @@ import { MAX_RELOAD_FILE_BYTES } from '../src/config.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { createDeliveryPreparation } from '../src/delivery-intake.ts'
 import { _resetAckTracker, createQueuedAckCallback } from '../src/ack-tracker.ts'
-import { deliveredRecord, injectedInput, makeQueue, queuePath, readQueue, seedQueue, sentRecord, slackInput } from './test-helpers/delivery-queue.ts'
+import { deliveredRecord, injectedInput, makeQueue, queuePath, reactionFields, readQueue, seedQueue, sentRecord, slackInput } from './test-helpers/delivery-queue.ts'
 import { makeStubSlack } from './test-helpers/slack-stub.ts'
 
 let dir: string
@@ -17,6 +17,7 @@ beforeEach(() => { dir = fs.mkdtempSync(join(tmpdir(), 'delivery-queue-')); queu
 afterEach(async () => { await Promise.all(queues.map(q => q.stop())); _resetAckTracker(); fs.rmSync(dir, { recursive: true, force: true }) })
 async function open(options: Parameters<typeof makeQueue>[1] = {}) { const q = await makeQueue(dir, options); queues.push(q); return q }
 const accepted = (): AcceptedRecord => ({ ...slackInput(), v: 1, kind: 'accepted', seq: 1, received_at: 1000, ts: '1700000000.000001' })
+/** Every own key of `record` naming the Queued Reaction, `undefined`-valued ones included. */
 const kinds: QueueRecord[] = [accepted(), { v: 1, kind: 'fixed', seq: 1, parts: ['exact bytes\n🙂'] }, sentRecord(), deliveredRecord(), { v: 1, kind: 'refused', seq: 1, attempt: 1, at: 1000 }, { v: 1, kind: 'noticed', seq: 1, at: 1000 }, { v: 1, kind: 'reply-reminder', seq: 1, at: 1000, state: 'observed', delivery_attempts: [1] }]
 function recordSyncs() {
   const paths = new Map<number, string>(), synced: string[] = []
@@ -72,6 +73,44 @@ describe('durable record schemas', () => {
 
   test('normal reminder acceptance retains its source sequence on disk', () => {
     const record = { ...accepted(), source: 'interject' as const, sender: 'reply-reminder', key: undefined, reminder_for: 7 }
+    expect(parseQueueRecord(JSON.stringify(record))).toEqual(record)
+  })
+
+  const interjectAccepted = () => ({ ...accepted(), source: 'interject' as const, sender: 'interject', key: undefined })
+  const cronAccepted = () => ({ ...accepted(), source: 'cron' as const, sender: 'cron', key: undefined })
+  test.each([
+    ['Off alone', { queued_ack_reaction_off: true }],
+    ['Off beside a name', { queued_ack_reaction_off: true, queued_ack_reaction: 'older_queue' }],
+  ] as const)('a Slack record with queued_ack_reaction_off: %s replays exactly', (_label, fields) => {
+    const record = { ...accepted(), ...fields }
+    expect(isQueueRecord(record)).toBe(true)
+    expect(parseQueueRecord(JSON.stringify(record))).toStrictEqual(record)
+  })
+  test.each([
+    ['false on Slack', () => ({ ...accepted(), queued_ack_reaction_off: false })],
+    ['1 on Slack', () => ({ ...accepted(), queued_ack_reaction_off: 1 })],
+    ['"true" on Slack', () => ({ ...accepted(), queued_ack_reaction_off: 'true' })],
+    ['null on Slack', () => ({ ...accepted(), queued_ack_reaction_off: null })],
+    ['true on interject', () => ({ ...interjectAccepted(), queued_ack_reaction_off: true })],
+    ['true on cron', () => ({ ...cronAccepted(), queued_ack_reaction_off: true })],
+  ])('rejects queued_ack_reaction_off %s and quarantines it on replay', async (_label, make) => {
+    const bad = JSON.stringify({ ...make(), seq: 2 })
+    expect(parseQueueRecord(bad)).toBeUndefined()
+    const events: QueueEvent[] = []
+    seedQueue(dir, [accepted(), bad + '\n', { ...accepted(), seq: 3, key: { chat_id: 'C0TEST001', ts: '1700000000.000003' } }])
+    const q = await open({ onEvent: e => events.push(e) })
+    expect(q.items('alpha').map(i => i.accepted.seq)).toEqual([1, 3])
+    const unreadable = events.find((e): e is Extract<QueueEvent, { type: 'record-unreadable' }> => e.type === 'record-unreadable')!
+    expect(unreadable).toMatchObject({ key: 'alpha', line: 2 })
+    expect(fs.readFileSync(unreadable.quarantinePath, 'utf8')).toBe(bad + '\n')
+  })
+  test.each([
+    ['unannotated Slack', accepted],
+    ['named Slack', () => ({ ...accepted(), queued_ack_reaction: 'named_queue' })],
+    ['interject', interjectAccepted],
+    ['cron', cronAccepted],
+  ])('a %s record without the Off field still replays', (_label, make) => {
+    const record = make()
     expect(parseQueueRecord(JSON.stringify(record))).toEqual(record)
   })
 })
@@ -137,6 +176,48 @@ describe('durable queued reaction metadata', () => {
     expect(fs.readFileSync(queuePath(dir))).toEqual(bytes)
   })
 
+  test.each([
+    ['an Off record without a name returns undefined', { queued_ack_reaction_off: true }, undefined],
+    ['a named Off record returns its name', { queued_ack_reaction_off: true, queued_ack_reaction: 'older_queue' }, 'older_queue'],
+    ['a named record returns its name', { queued_ack_reaction: 'older_queue' }, 'older_queue'],
+  ] as const)('adoption: %s and leaves the journal bytes unchanged', async (_label, fields, expected) => {
+    seedQueue(dir, [{ ...accepted(), ...fields }])
+    const q = await open(), before = q.item('alpha', 1)!, bytes = fs.readFileSync(queuePath(dir))
+    expect(await q.rememberQueuedReaction('alpha', 1, 'current_queue')).toBe(expected)
+    expect(fs.readFileSync(queuePath(dir))).toEqual(bytes)
+    expect(q.item('alpha', 1)).toStrictEqual(before)
+  })
+
+  test('adoption of an unannotated record writes and returns the given name beside no Off field', async () => {
+    seedQueue(dir, [accepted()])
+    const q = await open()
+    expect(await q.rememberQueuedReaction('alpha', 1, 'current_queue')).toBe('current_queue')
+    expect(reactionFields(q.item('alpha', 1)!.accepted)).toStrictEqual({ queued_ack_reaction: 'current_queue' })
+    expect(readQueue(dir).filter(r => r.kind === 'accepted' && !('compact' in r)).map(reactionFields)).toStrictEqual([{ queued_ack_reaction: 'current_queue' }])
+  })
+
+  test('an Off record survives restart, replay and compaction of other items with the field and no name', async () => {
+    const q = await open({ now: createFakeClock({ start: 1000 }).now })
+    const off = await q.accept('alpha', slackInput({ queued_ack_reaction_off: true }))
+    const other = await q.accept('alpha', slackInput({ key: { chat_id: 'C0TEST001', ts: '1700000000.000002' }, ts: '1700000000.000002', queued_ack_reaction: 'other_queue' }))
+    if (off.status !== 'accepted' || other.status !== 'accepted') throw new Error('fixture acceptance failed')
+    await q.append('alpha', { v: 1, kind: 'fixed', seq: other.seq, parts: ['other'] })
+    await q.append('alpha', deliveredRecord(other.seq))
+    let current = q
+    for (const compact of [false, true]) {
+      if (compact) await current.compact('alpha')
+      await current.stop()
+      current = await open()
+      const item = current.item('alpha', off.seq)!
+      expect(reactionFields(item.accepted)).toStrictEqual({ queued_ack_reaction_off: true })
+      expect(item.delivered).toBe(false)
+      const lines = fs.readFileSync(queuePath(dir), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as Record<string, unknown>)
+      expect(lines.filter(r => r.kind === 'accepted' && r.seq === off.seq && !('compact' in r)).map(reactionFields)).toStrictEqual([{ queued_ack_reaction_off: true }])
+      expect(await current.rememberQueuedReaction('alpha', off.seq, 'current_queue')).toBeUndefined()
+    }
+    expect(current.items('alpha').map(i => i.accepted.seq)).toEqual([off.seq])
+  })
+
   test('adoption reconciles a failed append rollback without reviving its bytes or changing FIFO identity', async () => {
     const clock = createFakeClock({ start: 1000 })
     let failing = false
@@ -193,7 +274,7 @@ describe('durable queued reaction metadata', () => {
     seedQueue(dir, [accepted()])
     const q = await open({ fs: seam }), slack = makeStubSlack()
     const item = q.item('alpha', 1)!, bytes = fs.readFileSync(queuePath(dir))
-    const queued = createQueuedAckCallback({ queue: q, getReaction: () => 'custom_queue', clientFor: () => slack.web })
+    const queued = createQueuedAckCallback({ queue: q, getReaction: key => key === 'alpha' ? 'custom_queue' : undefined, clientFor: () => slack.web })
     failing = true
     await queued('alpha', item)
     expect(failures).toBe(1)

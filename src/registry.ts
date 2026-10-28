@@ -83,6 +83,7 @@ import {
 import { channelDeliveryFor, type ChannelDeliveryResult } from './delivery-decision.ts'
 import { chunkText, sanitizeFilename } from './lib.ts'
 import { renderPersonaRef } from './persona-identity.ts'
+import { reactionsInForceOf } from './reactions-in-force.ts'
 import { describeSlackCallFailure, describeThrownValue, renderLogMessageText, slackPlatformReason } from './persona-connection-errors.ts'
 import { DM_OPEN_SCOPE, MISSING_SCOPE_ERROR, fungibleDestinationsOf } from './persona-destination.ts'
 import { channelDeliverySetCause, formatPersonaDiagnostic, PERSONA_CHANNEL_DELIVERY_SET } from './persona-diagnostics.ts'
@@ -650,8 +651,9 @@ export interface SessionToolDeps {
   /** File exfiltration guard — throws when the file must not be sent */
   assertSendable: (filePath: string) => void
   /**
-   * The server-wide reply settings: reply chunking and the
-   * ack reaction name. Their start-time values; a reload does not change them.
+   * The server-wide reply chunking settings (`reply_chunk_limit`,
+   * `reply_chunk_mode`), their start-time values; a reload does not change
+   * them. The reactions come from each persona's Reactions In Force.
    */
   getReplySettings: () => ReplySettings
   /** The current applied persona with this key, or undefined when there is none */
@@ -1441,13 +1443,16 @@ export function createSessionServer(
 
         const settings = getReplySettings()
         const chunks = chunkText(text, settings.reply_chunk_limit, settings.reply_chunk_mode)
+        // The legacy removal's name: this persona's Delivered Reaction In
+        // Force; none (no Slack call) when it is Off or absent.
+        const deliveredReaction = reactionsInForceOf(persona.key, persona)?.ack_reaction
         // Record the first successful reply immediately; a held reaction call
         // may delay cleanup, but never the remaining content or tool result.
         const clearAck = () => {
           if (!messageId) return
           try {
             void Promise.resolve(consumeAck(persona.key, chatId, messageId, async () => {
-              if (settings.ack_reaction) await web.reactions.remove({ channel: chatId, timestamp: messageId, name: settings.ack_reaction })
+              if (deliveredReaction) await web.reactions.remove({ channel: chatId, timestamp: messageId, name: deliveredReaction })
             })).catch(() => {})
           } catch { /* reaction cleanup cannot fail a successful reply */ }
         }

@@ -418,6 +418,9 @@ tests/
     test-40-fmk-real-downgrade.sh  # R55/the current rule downgrade to published 0.16.1 on native Claude 2.1.280
     test-41-fmk-real-codex.sh      # guarded Codex 0.159.2 D1 receipt-only gate: native observations, FIFO/faults,
                                    # actual harness SIGKILL/recovery and trailing @/$ fidelity; final native gate passed
+    test-42-persona-reactions.sh   # per-persona reactions, shared mode, live against the Slack stub: an Off persona's copies get no reaction call
+                                   # and are delivered and answered, a default persona's get the two-stage sequence, in declarative mode, a DM and
+                                   # fungible mode; the Off journal field, and an undelivered Off record unchanged with no reaction across a restart
     lib/
       real-scenario.sh             # native agent setup, minimal permissions, exact evidence, faults, bounds and once-only EXIT accounting
       scenario.sh                  # shared helper sourced by Test 0 and Tests 5 onwards (see Scenario helper below)

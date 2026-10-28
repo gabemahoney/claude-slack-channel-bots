@@ -451,14 +451,14 @@ retain their existing text excerpts; receipt confirmation has its own line.
 - **Line:** `[slack] message-received: persona="<name>" (key=<key>) source=<source> chat_id="<chat>" ts="<ts>" sender_id="<sender>"`
 - **Meaning:** The item was durably stored. It remains queued until its transcript confirms delivery; a failed sibling store can still withhold the aggregate Slack envelope acknowledgement.
 - **Cause:** An incoming Slack message, injected message or scheduled fire was accepted. Injected sources show sender instead of chat_id.
-- **Fix:** No action is needed. Accepted Slack work requests `queued_ack_reaction` (default `beehive`); find the corresponding message-delivered line to confirm take-in. See [Acknowledgement reaction missing or stuck](#symptom-acknowledgement-reaction-missing-or-stuck) if feedback is absent.
+- **Fix:** No action is needed. Accepted Slack work requests the persona's queued reaction in force: its own `queued_ack_reaction`, else the top-level one (default `beehive`), and none when that is `false`; find the corresponding message-delivered line to confirm take-in. See [Acknowledgement reaction missing or stuck](#symptom-acknowledgement-reaction-missing-or-stuck) if feedback is absent.
 
 ### `message-delivered`
 
 - **Line:** `[slack] message-delivered: persona="<name>" (key=<key>) source=<source> chat_id="<chat>" ts="<ts>" sender_id="<sender>" at=<time> wait_ms=<ms>`
 - **Meaning:** All parts have transcript receipts and the final delivery record is durable. The next item can proceed.
 - **Cause:** The bot took in the typed message; a successful typing call alone does not produce this line.
-- **Fix:** No action is needed. For Slack work, this persona removes its original queued reaction before adding `ack_reaction` (default `spinthinking`), unless a tracked successful reply suppresses it. A failed queued removal can leave queued visible even after delivery; see [Acknowledgement reaction missing or stuck](#symptom-acknowledgement-reaction-missing-or-stuck).
+- **Fix:** No action is needed. For Slack work, this persona removes its original queued reaction before adding its delivered reaction in force: its own `ack_reaction`, else the top-level one (default `spinthinking`), unless a tracked successful reply suppresses it. When that is `false`, nothing is added or removed at delivery, and any queued reaction showing stays until the persona's first reply. A failed queued removal can leave queued visible even after delivery; see [Acknowledgement reaction missing or stuck](#symptom-acknowledgement-reaction-missing-or-stuck).
 
 ### `message-retyped`
 
@@ -6980,6 +6980,14 @@ See [Triage](#triage), [Reading a persona line](#reading-a-persona-line), the [p
 the defaults are queued `beehive` and delivered `spinthinking`. Both settings
 require a server start after a confirmed change; see
 [Acknowledgement reactions](../../docs/server-settings.md#acknowledgement-reactions).
+
+Check the persona's own entry too: its `queued_ack_reaction` or `ack_reaction`
+replaces the top-level value for that persona, and `false` there turns that
+stage off. With its `ack_reaction` `false`, the queued reaction stays after
+delivery until the persona's first reply removes it; that is expected. A message
+accepted while the persona's queued reaction was `false` never gets one, also
+after a restart or a later change. Other personas, even on the same message,
+show their own reactions.
 
 Slack reaction failures do not block message delivery or reply content. Failed
 queued removal keeps the delivered stage from being added beside it, so use

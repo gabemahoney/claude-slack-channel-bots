@@ -2,7 +2,7 @@ import { REPLY_TOOL_PREALLOWED_LABEL } from '../src/reply-reminder.ts'
 import { makePendingRowModel, PENDING_ROW_MODEL_NO_ROW, judgeNotJudged } from './test-helpers/pending-row-model.ts'
 import { errDialogMaybeOpen } from './test-helpers/agent-director-stub.ts'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
-import { recoverDeliveryGone, setDeliveryPersonaLookup } from '../src/session-manager.ts'
+import { LAUNCH_CALL_END_LAUNCH_TIMEOUT, recoverDeliveryGone, setDeliveryPersonaLookup, setSystemPromptPreparer } from '../src/session-manager.ts'
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs'
@@ -227,6 +227,7 @@ import {
   stuckLaunchAbortKillLine, stuckLaunchEpisodeEndedLine, stuckLaunchHeldText, type PendingRowRuleAnswer, type StuckLaunchAbortKillAnswer, type StuckLaunchPosterDeps
 } from '../src/pending-row.ts'
 import { _resetPollerState, stopPermissionPoller, type PollerDeps } from '../src/permission-poller.ts'
+import { _resetReactionsInForce, reactionsInForceOf, recordReactionsInForce, type ReactionsInForce } from '../src/reactions-in-force.ts'
 import {
   createPersonaBringUpController,
   type PersonaBringUpController,
@@ -727,6 +728,8 @@ afterEach(() => {
   _resetConfiguredPersonaQuery()
   // nor a retired-key store.
   _resetRetiredKeyStore()
+  // Every Launch Call records its persona's Reactions In Force.
+  _resetReactionsInForce()
   installedHold?.cancelAll()
   installedHold = undefined
   process.env = savedEnv as NodeJS.ProcessEnv
@@ -23683,6 +23686,231 @@ describe('the forced-launch seams make their one call through the production lau
     expect<unknown>(forced).toStrictEqual({ called: false, result: await sequenceEntryLaunch(FORCED_SEAMS[name].kind)(h, p), counted: false, latched: false })
     expect([forcedCalls, h.stub.callCount(), getFailureCount(p), h.notices]).toEqual([[], 0, 0, []])
     expect(forcedEffects).toMatchObject({ armed: [], failures: 0, latched: false, posts: 0,  })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Each Launch Call's Reactions In Force record (SR-3.1, SR-5.5). A case's
+// Launch Call is made with one `Persona`: P's applied persona carrying
+// reactions unlike the applied persona's and the earlier record's
+// (`CALL_REACTIONS`), so a record taken from anything but that `Persona`
+// shows. The call replaces P's record at its two recorded ends, returning
+// success or ending in a launch timeout, and leaves it exactly as it was (no
+// record, or the earlier one) at every other end.
+// ---------------------------------------------------------------------------
+
+/** The reactions of the `Persona` a case's Launch Call is made with: an emoji Queued Reaction, the Delivered Reaction Off. */
+const CALL_REACTIONS: ReactionsInForce = { queued_ack_reaction: 'eyes', ack_reaction: false }
+/** P's record before a case's Launch Call, when the case keeps one. */
+const EARLIER_REACTIONS: ReactionsInForce = { queued_ack_reaction: 'hourglass', ack_reaction: 'tada' }
+/** The reactions a confirmed change applies to P while its Launch Call is in flight. */
+const CHANGED_REACTIONS: ReactionsInForce = { queued_ack_reaction: false, ack_reaction: 'white_check_mark' }
+
+/** P's applied persona carrying `reactions`: the `Persona` a case's Launch Call is made with. */
+function launchedWith(h: RecoveryHarness, p: string, reactions: ReactionsInForce = CALL_REACTIONS): Persona {
+  return { ...harnessPersona(h, p), ...reactions }
+}
+
+/** P's record before the case's Launch Call: none, or the earlier record. */
+const RECORD_BEFORE = [['no record', false], ['an earlier record', true]] as const
+
+/** Keep P's earlier record when `earlier`, and answer P's record now (undefined for none). */
+function recordBefore(p: string, earlier: boolean): ReactionsInForce | undefined {
+  if (earlier) recordReactionsInForce({ key: p, ...EARLIER_REACTIONS })
+  return reactionsInForceOf(p, undefined)
+}
+
+/** Where P's Launch Call is made, and how it ends there. */
+interface ReactionsLaunchSite {
+  /** Seams the site needs, set before the launch. */
+  setup?(h: RecoveryHarness): void
+  /** Stub answers that bring P's launch to the site and end it there. */
+  script?(h: RecoveryHarness, p: string): RecoveryStubScript
+  /** P's launch made with `persona`, answering what `answer` names. */
+  launch(h: RecoveryHarness, persona: Persona): Promise<unknown>
+  /** The launch's answer: the ladder's or the live-row entry's action, or a forced seam's `called`. */
+  readonly answer: unknown
+  /** P's launch calls (`spawn`, `resume`), in order. */
+  readonly calls: readonly string[]
+}
+
+const viaLadder = async (h: RecoveryHarness, persona: Persona): Promise<unknown> => (await spawnForPersona(persona, h.config, true)).action
+const viaLiveRowEntry = async (h: RecoveryHarness, persona: Persona): Promise<unknown> =>
+  (await launchForLiveRowSequence(persona, h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: ENDED_READ })).action
+const viaForcedResume = async (h: RecoveryHarness, persona: Persona): Promise<unknown> => (await _forceResumeForPersona(persona, h.config)).called
+const viaForcedReuse = async (h: RecoveryHarness, persona: Persona): Promise<unknown> => (await _forceReuseSpawnForPersona(persona, h.config)).called
+
+/** P's ended row with a session, read by the collision get: the ladder resumes it. */
+const resumableRow = (h: RecoveryHarness, p: string): RecoveryStubScript => collided(h, harnessPersona(h, p), ENDED_WITH_SESSION)
+
+/** A CONFLICT answer at the latch site `site`, its first case-table row for the site's verb. */
+function conflictAtSite(site: LatchSite): (h: RecoveryHarness, p: string) => RecoveryStubScript {
+  return (h, p) => {
+    const row = conflictRowsFor(site.verb)[0]!
+    return site.script(h, harnessPersona(h, p), row.build(), row)
+  }
+}
+
+/** The Launch Calls that return success: plain (first, retry and after resume's ErrSpawnNotFound), reuse and resume, through the ladder, the live-row entry and the forced seams. */
+const RETURNING_SITES: ReadonlyArray<readonly [string, ReactionsLaunchSite]> = [
+  ['the ladder\'s first spawn', { launch: viaLadder, answer: 'spawned', calls: ['spawn'] }],
+  ['the retry spawn after the collision get answers ErrSpawnNotFound', { script: (h, p) => PLAIN_SPAWN_SITES.retry.script(h, p, undefined, []), launch: viaLadder, answer: 'spawned', calls: ['spawn', 'spawn'] }],
+  ['the plain spawn after resume answers ErrSpawnNotFound', { script: (h, p) => PLAIN_SPAWN_SITES.resume.script(h, p, undefined, []), launch: viaLadder, answer: 'spawned', calls: ['spawn', 'resume', 'spawn'] }],
+  ['a reuse spawn (the ladder replacing an ended row in another directory)', { script: (h, p) => collided(h, harnessPersona(h, p), { state: LIVENESS_DEAD_ROW_ENDED, cwd: h.home }), launch: viaLadder, answer: 'spawned', calls: ['spawn', 'spawn'] }],
+  ['a resume (the ladder resuming an ended row)', { script: resumableRow, launch: viaLadder, answer: 'resumed', calls: ['spawn', 'resume'] }],
+  ['the live-row sequence\'s launch entry\'s resume', { launch: viaLiveRowEntry, answer: 'resumed', calls: ['resume'] }],
+  ['the forced resume', { launch: viaForcedResume, answer: true, calls: ['resume'] }],
+  ['the forced reuse spawn', { launch: viaForcedReuse, answer: true, calls: ['spawn'] }],
+]
+
+/** Launch Calls refused or failed: ErrInstanceIdCollision, CONFLICT, other errors, and a failed prompt preparation. Each ends with no further Launch Call that returns. */
+const UNRECORDED_SITES: ReadonlyArray<readonly [string, ReactionsLaunchSite]> = [
+  ['ErrInstanceIdCollision at the first spawn, the collision get reading a live row (no further Launch Call)', { script: (h, p) => collided(h, harnessPersona(h, p), { state: 'waiting' }), launch: viaLadder, answer: 'reconnected', calls: ['spawn'] }],
+  ['ErrInstanceIdCollision at the plain spawn after the live-row entry\'s resume answers ErrSpawnNotFound', { script: (h, p) => PLAIN_SPAWN_SITES.entry.script(h, p, errInstanceIdCollision(), []), launch: viaLiveRowEntry, answer: LIVE_ROW_OUTCOME_NOT_LAUNCHED, calls: ['resume', 'spawn'] }],
+  ['ErrInstanceIdCollision at the forced reuse spawn', { script: () => ({ spawnQueue: [cannedErr(errInstanceIdCollision())] }), launch: viaForcedReuse, answer: true, calls: ['spawn'] }],
+  [`a CONFLICT at ${LATCH_SPAWN_SITES[0]!.name}`, { script: conflictAtSite(LATCH_SPAWN_SITES[0]!), launch: viaLadder, answer: 'latched', calls: ['spawn'] }],
+  [`a CONFLICT at ${LATCH_RESUME_SITES[0]!.name}`, { script: conflictAtSite(LATCH_RESUME_SITES[0]!), launch: viaLadder, answer: 'latched', calls: ['spawn', 'resume'] }],
+  ['ErrTmuxUnresponsive (not a launch timeout) at the first spawn', { script: () => ({ spawnError: errTmuxUnresponsive('spawn') }), launch: viaLadder, answer: SPAWN_ACTION_RETRYING, calls: ['spawn'] }],
+  ['ErrTmuxSessionCreate at the first spawn', { script: () => ({ spawnError: errTmuxSessionCreate('spawn') }), launch: viaLadder, answer: 'failed', calls: ['spawn'] }],
+  ['ErrTmuxUnresponsive (not a launch timeout) at the resume of an ended row', { script: (h, p) => ({ ...resumableRow(h, p), resumeError: errTmuxUnresponsive('resume') }), launch: viaLadder, answer: SPAWN_ACTION_RETRYING, calls: ['spawn', 'resume'] }],
+  ['ErrTmuxUnresponsive (not a launch timeout) at the forced resume', { script: () => ({ resumeError: errTmuxUnresponsive('resume') }), launch: viaForcedResume, answer: true, calls: ['resume'] }],
+  ['a failed prompt preparation before the first spawn', { setup: () => setSystemPromptPreparer(() => { throw new Error('injected prompt failure') }), launch: viaLadder, answer: SPAWN_ACTION_RETRYING, calls: [] }],
+  [
+    'a failed prompt preparation before the resume after the first spawn\'s collision',
+    {
+      setup: () => {
+        let prepared = 0
+        setSystemPromptPreparer(() => { if (++prepared === 2) throw new Error('injected prompt failure') })
+      },
+      script: resumableRow,
+      launch: viaLadder,
+      answer: SPAWN_ACTION_RETRYING,
+      calls: ['spawn'],
+    },
+  ],
+]
+
+/** Hold P's next `verb` call until `release()`; `entered` resolves once the call is made. */
+function holdLaunchCall(h: RecoveryHarness, verb: 'spawn' | 'resume'): { entered: Promise<void>; release(): void } {
+  const entered = Promise.withResolvers<void>()
+  const released = Promise.withResolvers<void>()
+  const client = h.stub.client
+  if (verb === 'spawn') {
+    const spawn = client.spawn.bind(client)
+    client.spawn = async (params) => { entered.resolve(); await released.promise; return spawn(params) }
+  } else {
+    const resume = client.resume.bind(client)
+    client.resume = async (params) => { entered.resolve(); await released.promise; return resume(params) }
+  }
+  return { entered: entered.promise, release: () => released.resolve() }
+}
+
+/** Launch Calls held in flight: a plain spawn, a resume and a reuse spawn, each with the verb it holds. */
+const HELD_SITES: ReadonlyArray<readonly [string, ReactionsLaunchSite & { readonly held: 'spawn' | 'resume' }]> = [
+  ['the ladder\'s first spawn', { launch: viaLadder, answer: 'spawned', calls: ['spawn'], held: 'spawn' }],
+  ['a resume (the ladder resuming an ended row)', { script: resumableRow, launch: viaLadder, answer: 'resumed', calls: ['spawn', 'resume'], held: 'resume' }],
+  ['the forced reuse spawn', { launch: viaForcedReuse, answer: true, calls: ['spawn'], held: 'spawn' }],
+]
+
+/** P's launch calls among the calls `order` recorded. */
+const launchCallsIn = (order: readonly string[]): string[] => order.filter((verb) => verb === 'spawn' || verb === 'resume')
+
+describe('each Launch Call replaces its persona\'s Reactions In Force record with its own Persona\'s at its two recorded ends, and leaves the record as it was at every other end', () => {
+  afterEach(() => {
+    setSystemPromptPreparer(undefined)
+    setDeliveryPersonaLookup(() => undefined)
+    expectNoDeleteOrIncludeFinished(recoveryHarness)
+    recoveryAfterEach()
+  })
+
+  test.each(RETURNING_SITES.flatMap(([name, site]) => RECORD_BEFORE.map(([before, earlier]) => [name, before, site, earlier] as const)))(
+    '%s returning success, over %s: P\'s record is the call\'s Persona\'s reactions; B\'s is untouched',
+    async (_name, _before, site, earlier) => {
+      const { h, p, b } = buildRecoveryCase()
+      recordBefore(p, earlier)
+      recordReactionsInForce({ key: b, ...EARLIER_REACTIONS })
+      const bRecord = reactionsInForceOf(b, undefined)
+      site.setup?.(h)
+      if (site.script) h.script(site.script(h, p))
+      const order = recordCallOrder(h)
+
+      expect(await site.launch(h, launchedWith(h, p))).toBe(site.answer)
+
+      expect(launchCallsIn(order)).toEqual([...site.calls])
+      expect(launchCallWindowOf(p)?.end).toBe(LAUNCH_CALL_END_RETURNED)
+      expect(reactionsInForceOf(p, undefined)).toStrictEqual(CALL_REACTIONS)
+      expect(reactionsInForceOf(b, undefined)).toBe(bRecord)
+    },
+  )
+
+  test.each(TIMED_VERBS.flatMap(([name, verb]) => ([LAUNCH_TIMEOUT_FORM_CALL_TIMEOUT, LAUNCH_TIMEOUT_FORM_TMUX_UNRESPONSIVE] as const).flatMap((form) => RECORD_BEFORE.map(([before, earlier]) => [name, form, before, verb, earlier] as const))))(
+    '%s ending in a launch timeout (%s), over %s: P\'s record is the call\'s Persona\'s reactions',
+    async (_name, form, _before, verb, earlier) => {
+      const { h, p } = await timedLaunchBuild()
+      recordBefore(p, earlier)
+      verb.arrange(h, p)
+      scriptTimedLaunch(h, p, { verb: verb.verb, reuse: verb.reuse, takesMs: TIMED_CALL_MS, end: form })
+      const order = recordCallOrder(h)
+
+      await spawnForPersona(launchedWith(h, p), h.config, true)
+
+      expect(order.filter((v) => LAUNCH_AND_READ_VERBS.has(v)).slice(0, verb.calls.length)).toEqual([...verb.calls])
+      expect(launchCallWindowOf(p)).toMatchObject({ verb: verb.verb, end: LAUNCH_CALL_END_LAUNCH_TIMEOUT })
+      expect(reactionsInForceOf(p, undefined)).toStrictEqual(CALL_REACTIONS)
+    },
+  )
+
+  test.each(UNRECORDED_SITES.flatMap(([name, site]) => RECORD_BEFORE.map(([before, earlier]) => [name, before, site, earlier] as const)))(
+    '%s, over %s: P\'s record is left exactly as it was',
+    async (_name, _before, site, earlier) => {
+      const { h, p } = buildRecoveryCase()
+      const before = recordBefore(p, earlier)
+      site.setup?.(h)
+      if (site.script) h.script(site.script(h, p))
+      const order = recordCallOrder(h)
+
+      expect(await site.launch(h, launchedWith(h, p))).toBe(site.answer)
+
+      expect(launchCallsIn(order)).toEqual([...site.calls])
+      expect(reactionsInForceOf(p, undefined)).toBe(before)
+    },
+  )
+
+  test.each(RECORD_BEFORE)('a teardown\'s forgetLaunchCalls while P\'s first spawn is in flight wins, over %s: the call\'s return records nothing', async (_before, earlier) => {
+    const { h, p } = buildRecoveryCase()
+    const before = recordBefore(p, earlier)
+    const hold = holdLaunchCall(h, 'spawn')
+
+    const launched = viaLadder(h, launchedWith(h, p))
+    await hold.entered
+    forgetLaunchCalls(p)
+    hold.release()
+    await launched
+
+    expect(launchCallWindowOf(p)).toBeUndefined()
+    expect(reactionsInForceOf(p, undefined)).toBe(before)
+  })
+
+  // SR-5.5: the call reads no persona by key. The installed persona lookup
+  // answers the applied persona, changed while the call is held, so a record
+  // taken from a lookup by key would carry the changed reactions.
+  test.each(HELD_SITES)('%s held across a confirmed change of P\'s reactions: the record is the reactions of the Persona the call was made with, not the newly applied ones', async (_name, site) => {
+    const { h, p } = buildRecoveryCase()
+    const applied = new Map<string, Persona>([[p, launchedWith(h, p)]])
+    setDeliveryPersonaLookup((key) => applied.get(key))
+    if (site.script) h.script(site.script(h, p))
+    const hold = holdLaunchCall(h, site.held)
+    const order = recordCallOrder(h)
+
+    const launched = site.launch(h, applied.get(p)!)
+    await hold.entered
+    applied.set(p, launchedWith(h, p, CHANGED_REACTIONS))
+    hold.release()
+
+    expect(await launched).toBe(site.answer)
+    expect(launchCallsIn(order)).toEqual([...site.calls])
+    expect(reactionsInForceOf(p, undefined)).toStrictEqual(CALL_REACTIONS)
+    expect(reactionsInForceOf(p, applied.get(p))).toStrictEqual(CALL_REACTIONS)
   })
 })
 

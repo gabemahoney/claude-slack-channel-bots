@@ -511,6 +511,12 @@ export interface PersonaLifecycleDeps {
   /** Drop the key's ack-tracker entries silently (`forgetPersonaAcks`). */
   forgetAcks: (key: string) => void
   /**
+   * Drop the key's Reactions In Force record silently
+   * (`forgetReactionsInForce`), after its launch in flight settled, so a
+   * persona brought up again starts from its applied Effective reactions.
+   */
+  forgetReactionsInForce: (key: string) => void
+  /**
    * Drop the MCP session registered for the key, its registry entry before
    * its transport closes (server.ts: `dropPersonaSessionAndKeepAlive`).
    */
@@ -987,6 +993,7 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
     await step('stopping its Slack connection', () => deps.connections.stop(key))
     await step('forgetting its ephemeral routing state', () => deps.routing.forget(key))
     await step('forgetting its ack-reaction entries', () => deps.forgetAcks(key))
+    await step('forgetting its reactions in force', () => deps.forgetReactionsInForce(key))
     await step('forgetting its DM destination', () => deps.destinations.forget(key))
     // Again: a re-derived prompt's failure in the window can have opened a
     // destination episode for the key, which would hold the new half's first

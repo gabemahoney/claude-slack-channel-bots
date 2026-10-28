@@ -1284,7 +1284,8 @@ describe('loadPersonaConfig', () => {
     test('loaded defaults are queued beehive and delivered spinthinking', () => {
       const config = load(makePersonaConfigInput({}, dir))
       expect(config).toMatchObject({ queued_ack_reaction: 'beehive', ack_reaction: 'spinthinking' })
-      expect(replySettingsOf(config)).toMatchObject({ queued_ack_reaction: 'beehive', ack_reaction: 'spinthinking' })
+      // The reply settings are the chunking only; the reactions are each persona's.
+      expect(Object.keys(replySettingsOf(config)).sort()).toEqual(['reply_chunk_limit', 'reply_chunk_mode'])
     })
 
     test.each([
@@ -1295,7 +1296,7 @@ describe('loadPersonaConfig', () => {
     ])('acknowledgement stages can be configured independently: %j', (settings, expected) => {
       const config = load({ ...makePersonaConfigInput({}, dir), ...settings })
       expect(config).toMatchObject(expected)
-      expect(replySettingsOf(config)).toMatchObject(expected)
+      expect(Object.keys(replySettingsOf(config)).sort()).toEqual(['reply_chunk_limit', 'reply_chunk_mode'])
     })
 
     // The top-level rule, unlike a persona entry's, rejects false (Off).
@@ -1318,8 +1319,11 @@ describe('loadPersonaConfig', () => {
       if (!plan.valid) throw new Error('expected a valid plan')
       expect(plan.settings.map(setting => setting.name).sort()).toEqual(['ack_reaction', 'queued_ack_reaction'])
       expect(plan.noEffectiveChange).toBe(false)
-      expect(replySettingsOf(configInEffect(start, next))).toMatchObject({ queued_ack_reaction: 'start_queue', ack_reaction: 'start_delivery' })
-      expect(replySettingsOf(next)).toMatchObject({ queued_ack_reaction: 'next_queue', ack_reaction: 'next_delivery' })
+      expect(configInEffect(start, next)).toMatchObject({ queued_ack_reaction: 'start_queue', ack_reaction: 'start_delivery' })
+      // The reactions are not reply settings.
+      for (const config of [configInEffect(start, next), next]) {
+        expect(Object.keys(replySettingsOf(config)).sort()).toEqual(['reply_chunk_limit', 'reply_chunk_mode'])
+      }
     })
 
     // Defaults when absent are pinned by 'the default input resolves to the
@@ -2414,9 +2418,9 @@ describe('loadPersonaConfig', () => {
         ['charlie', queued, ack, false, false],
         ['delta', 'tada', false, true, true],
       ])
-      // The top-level values, and what replySettingsOf reports, are not a persona's own.
+      // The top-level values are not a persona's own, and replySettingsOf reports no reaction.
       expect(config).toMatchObject({ queued_ack_reaction: queued, ack_reaction: ack })
-      expect(replySettingsOf(config)).toMatchObject({ queued_ack_reaction: queued, ack_reaction: ack })
+      expect(Object.keys(replySettingsOf(config)).sort()).toEqual(['reply_chunk_limit', 'reply_chunk_mode'])
     })
 
     test.each(inBothModes([
