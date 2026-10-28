@@ -1590,9 +1590,16 @@ expect_prompt_files "${STEP}"
 # A reuse spawn of A's finished row forced through fmk-driver.ts, past the
 # stopping window: its launch names A's Persona Prompt File, which the
 # driver's own launch prompt preparer rewrote from the driver's configuration
-# (no operator file): the Tag Description only.
+# (no operator file): the Tag Description only. The teardown's kill writes
+# no row state and the stub ignores the pause's /exit, so A's row still
+# reads waiting (live) until the harness's find-missing loop marks it missing.
 STEP="leg 8 (forced reuse spawn)"
 wait_until "${KILL_END_WAIT_S}" "${STEP}: session ${SESSION_A} outlived the teardown" no_session "${SESSION_A}"
+wait_until "${KILL_END_WAIT_S}" "${STEP}: A's worker outlived the teardown" worker_gone "${ID_A}"
+run_find_missing_loop "${FM_INTERVAL_S}"
+wait_until "${MARK_WAIT_S}" "${STEP}: the find-missing loop never marked row ${ID_A} missing" row_reads "${ID_A}" missing
+stop_find_missing_loop
+echo "${TEST_NAME}: ${STEP}: row ${ID_A} reads missing after the teardown"
 sleep $(( STOPPING_WINDOW_S + AGE_MARGIN_S ))
 LAUNCH_MARK_F="$(launch_count)"
 MARK_F="$(ad_shim_mark)"

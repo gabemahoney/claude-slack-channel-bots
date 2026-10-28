@@ -2533,8 +2533,8 @@ These hold for every fmk script:
   harness runs (`run_find_missing_loop`, see Harness-only steps), because
   CSCB makes no extra calls for a latched persona. For an unlatched persona,
   CSCB's own pending-row runs mark it, and the harness runs no `find-missing`
-  for it. The exception is scenario 26's decision D2 (see The find-missing
-  loop).
+  for it. The exceptions are scenario 26's decision D2 and test-28's leg 8
+  (forced reuse spawn) (see The find-missing loop).
 - A check that no row was deleted reads the row afterwards: it is present, in
   any state.
 - CSCB's timings are shortened only through its configuration
@@ -3419,6 +3419,12 @@ legs, because names `find-missing`, not CSCB, as what marks those
 rows `missing`. Each of those legs starts the loop after its harness step,
 waits until the row is marked, then stops it. The `pending`-row leg's use is
 the latched one above.
+
+Leg 8 (forced reuse spawn) also starts the loop, after the teardown, for A's
+row before `fmk-driver.ts` reuses it, waits until it is marked and stops it.
+It needs the loop because after `stop --stop-bots` no CSCB process runs,
+`kill` writes no row state and the stub ignores the pause's `/exit`, so the
+row would stay `waiting`.
 
 - The interval defaults to `SCENARIO_FIND_MISSING_INTERVAL_S`, 30 s in
   `/ci`; the host's loop runs every 300 s.
