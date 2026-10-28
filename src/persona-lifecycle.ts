@@ -228,11 +228,13 @@
  * operation (the re-entrancy rule in `persona-serializer.ts`). None touches
  * another persona.
  *
- * A persona with only next-launch changes (`claude_config_dir`, own or inherited) gets no operation: step 1's swap
- * of the applied set is what its next launch reads (the spawn environment and
- * `config_dir` label, the label check before a resume, AD pre-trust,
- * the legacy-hook cleanup record and hook install, the transcript diagnosis), and its
- * running instance keeps what it launched with.
+ * A persona with only next-launch changes (`claude_config_dir`,
+ * `queued_ack_reaction`, `ack_reaction`, own or inherited) gets no operation:
+ * step 1's swap of the applied set is what its next launch reads (the spawn
+ * environment and `config_dir` label, the label check before a resume, AD
+ * pre-trust, the legacy-hook cleanup record and hook install, the transcript
+ * diagnosis, its Reactions In Force) and what the next server start reads,
+ * and its running instance is kept.
  *
  * Logging: plain `[slack]` lines through the injected logger, token-free; a
  * thrown value is rendered only through `describeThrownValue`:

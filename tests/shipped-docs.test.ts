@@ -423,6 +423,7 @@ import {
   INVALID_PREFIX,
   MODE_SWITCH_SETTING,
   modeSwitchLine,
+  nextLaunchClause,
   NEXT_LAUNCH_SETTINGS,
   NO_EFFECTIVE_CHANGE,
   PENDING_PREVIEW_TITLE,
@@ -750,6 +751,36 @@ function completeExample(configuration: string, heading: string = EXAMPLE_HEADIN
 /** The three server-wide settings moved into config.json by the persona format (not exported). */
 const MOVED_SERVER_SETTINGS = ['ack_reaction', 'reply_chunk_limit', 'reply_chunk_mode']
 
+/** The reaction keys: the next-launch settings that also take effect at the next server start. */
+const REACTION_SETTINGS = ['queued_ack_reaction', 'ack_reaction'] as const satisfies readonly NextLaunchSetting[]
+
+/**
+ * The reaction keys' timing as the pages word it, from their own-line clause
+ * (`nextLaunchClause`): "next launch or the next server start, whichever comes
+ * first". Throws when the keys' clauses differ or the clause has another shape,
+ * so a reworded clause fails the rows that read it.
+ */
+function reactionTiming(): string {
+  const [clause, ...others] = REACTION_SETTINGS.map((setting) => nextLaunchClause(setting, 'own'))
+  if (others.some((other) => other !== clause)) throw new Error(`the reaction keys' own clauses differ: ${[clause, ...others].join(' | ')}`)
+  const timing = /^takes effect at its (.+), instance kept$/.exec(clause)?.[1]
+  if (timing === undefined || !/^next launch or the next server start, /.test(timing)) {
+    throw new Error(`nextLaunchClause renders no next-launch-or-server-start timing for the reaction keys: ${clause}`)
+  }
+  return timing
+}
+
+/** `reactionTiming` up to its first comma: "next launch or the next server start". */
+function reactionTimingCore(): string {
+  return reactionTiming().split(', ')[0]
+}
+
+/** Both reaction keys named (`… and …` or `… or …`), then `timing`, in one sentence (no `.` or `;` between). */
+function reactionKeysTiming(timing: string): RegExp {
+  const [queued, delivered] = REACTION_SETTINGS.map((setting) => escapeRegExp(code(setting)))
+  return new RegExp(`${queued} (?:and|or) ${delivered}[^.;]*?${escapeRegExp(timing)}`, 'i')
+}
+
 /**
  * The reference's key tables: each heading with the keys its table must list,
  * one code span per row in the first column, built from the loader's exported
@@ -831,9 +862,11 @@ describe('README.md', () => {
     const naming = (...settings: readonly string[]) => (row: Row) =>
       settings.every((s) => codeSpans(row.change).includes(s))
 
-    /** each next-launch setting keeps the instance, `claude_config_dir` only until the next launch. */
+    /** each next-launch setting keeps the instance: `claude_config_dir` only until its next launch, which starts fresh; the reaction keys throughout. */
     const NEXT_LAUNCH_SESSION: Record<NextLaunchSetting, string> = {
       claude_config_dir: 'Kept until the next launch',
+      queued_ack_reaction: 'Kept',
+      ack_reaction: 'Kept',
     }
 
     /**
@@ -959,6 +992,31 @@ describe('README.md', () => {
       expect(serverWideExceptionProblems(rows)).toEqual([])
     })
 
+    /**
+     * The reaction keys' timing in `all`: their one row's Once confirmed cell
+     * names both halves of `reactionTimingCore` (the next launch, the next
+     * server start), and the server-wide (server-start) row names neither key
+     * in any cell.
+     */
+    function reactionTimingProblems(all: readonly Row[]): string[] {
+      const halves = reactionTimingCore().split(' or the ')
+      if (halves.length !== 2) throw new Error(`the reaction keys' timing "${reactionTimingCore()}" is not "<one> or the <other>"`)
+      const reaction = all.filter(naming(...REACTION_SETTINGS))
+      const serverWide = all.find(SERVER_WIDE_ROW.find)
+      return [
+        ...(reaction.length !== 1
+          ? [`${reaction.length} rows name ${REACTION_SETTINGS.join(' and ')}, expected 1`]
+          : halves.flatMap((half) => (new RegExp(`\\b${escapeRegExp(half)}\\b`).test(reaction[0].confirmed) ? [] : [`the reaction row names no ${half}`]))),
+        ...(serverWide === undefined
+          ? ['no server-wide row']
+          : REACTION_SETTINGS.filter((s) => [serverWide.change, serverWide.confirmed].some((cell) => codeSpans(cell).includes(s))).map((s) => `the server-wide row names \`${s}\``)),
+      ]
+    }
+
+    test(`the ${REACTION_SETTINGS.join(' and ')} row takes effect at the next launch or the next server start, and the server-wide row names neither key`, () => {
+      expect(reactionTimingProblems(rows)).toEqual([])
+    })
+
     /** The recorded row's problems in `all`: its Once confirmed cell names no `reload-noop`. */
     function recordedNoopProblems(all: readonly Row[]): string[] {
       const row = all.find(RECORDED_ROW.find)
@@ -1028,6 +1086,38 @@ describe('README.md', () => {
         const edited = withRowEdited(reloadDoc, RECORDED_ROW, (line) => line.replaceAll(`\`${RELOAD_NOOP}\``, 'a no-op line'))
         expect(edited).not.toBe(reloadDoc)
         expect(recordedNoopProblems(rowsOf(edited))).toEqual([`Once confirmed names no \`${RELOAD_NOOP}\``])
+      })
+
+      /** The reaction keys' expected rows (one table row serves both). */
+      const REACTION_ROWS = EXPECTED.nextLaunch.filter((e) => (REACTION_SETTINGS as readonly string[]).includes(e.label))
+
+      test.each(REACTION_ROWS.flatMap((expected) => [
+        ...EDITS,
+        [`with its Live session "${NEXT_LAUNCH_SESSION.claude_config_dir}"`, (line: string) => line.replace(/\| Kept \|$/, `| ${NEXT_LAUNCH_SESSION.claude_config_dir} |`)] as const,
+      ].map(([how, edit]) => [expected.label, how, expected, edit] as const)))(
+        'the row for %s, %s, fails its case',
+        (_label, _how, expected, edit) => {
+          const edited = withRowEdited(reloadDoc, expected, edit)
+          expect(edited).not.toBe(reloadDoc)
+          expect(rowProblems(rowsOf(edited), expected)).not.toEqual([])
+        },
+      )
+
+      const [firstReaction, secondReaction] = REACTION_SETTINGS
+      test.each([
+        ['the reaction row with its next launch dropped', REACTION_ROWS[0], (line: string) => line.replaceAll('next launch', 'next server start'), ['the reaction row names no next launch']],
+        ['the reaction row with its next server start dropped', REACTION_ROWS[0], (line: string) => line.replaceAll('next server start', 'next restart'), ['the reaction row names no next server start']],
+        [`the server-wide row naming \`${firstReaction}\` in its Change cell`, SERVER_WIDE_ROW, (line: string) => line.replace(/^\| ([^|]*?) \|/, `| $1, or \`${firstReaction}\` |`), [`the server-wide row names \`${firstReaction}\``]],
+        [
+          'the server-wide row naming both reaction keys in its Once confirmed cell',
+          SERVER_WIDE_ROW,
+          (line: string) => line.replace(/^(\|[^|]+\| )/, `$1\`${firstReaction}\` and \`${secondReaction}\` too. `),
+          [`the server-wide row names \`${firstReaction}\``, `the server-wide row names \`${secondReaction}\``],
+        ],
+      ] as const)('%s fails the reaction-timing case', (_how, expected, edit, problems) => {
+        const edited = withRowEdited(reloadDoc, expected, edit)
+        expect(edited).not.toBe(reloadDoc)
+        expect(reactionTimingProblems(rowsOf(edited))).toEqual([...problems])
       })
     })
   })
@@ -7657,6 +7747,53 @@ function recordedLineQuote(section: ChannelMode): string {
 }
 
 /**
+ * The reaction keys' timing, in the user docs and the debugging skill: a
+ * confirmed change, own or inherited, takes effect at the persona's next
+ * launch or the next server start, whichever comes first (`reactionTiming`),
+ * and the preview lines that say so are `nextLaunchClause`'s. Rows of
+ * `README_DEO_ROWS`, so each item is self-checked there.
+ */
+const REACTION_TIMING_ROWS: readonly DocRow[] = [
+  ["Reading the preview: a persona's own reaction line, as nextLaunchClause renders it, for each reaction key", readmeSection('## Reading the preview'), [
+    () => `\`${REACTION_SETTINGS[0]} changed: ${nextLaunchClause(REACTION_SETTINGS[0], 'own')}`,
+    `\`${REACTION_SETTINGS[1]} changed: `,
+  ]],
+  ["Reading the preview: a top-level reaction change's inherited line names both keys and ends with nextLaunchClause's top-level clause", tableRowOf('## Reading the preview', `${code('server-wide setting … inherited by …')} |`), [
+    ...REACTION_SETTINGS.map(code),
+    () => code(`${nextLaunchClause(REACTION_SETTINGS[0], 'top-level')}.`),
+  ]],
+  ['What a confirmation applies: the Inherited defaults bullet gives the reaction keys their next-launch-or-server-start timing', unitOf(USER_DOCS_NAME, '## What a confirmation applies', '- **Inherited defaults.**'), [
+    () => reactionKeysTiming(reactionTiming()),
+  ]],
+  ['When next-launch and server-wide changes take effect: the reaction keys take effect at the next launch or the next server start, whichever comes first', unitOf(USER_DOCS_NAME, '## When next-launch and server-wide changes take effect', "A persona's next launch happens"), [
+    () => reactionKeysTiming(reactionTiming()),
+  ]],
+  ['Next-launch settings: the reaction keys are next-launch settings, taking effect at the next launch or the next server start', readmeSection('### Next-launch settings'), [
+    ...REACTION_SETTINGS.map(code),
+    () => ci(reactionTiming()),
+  ]],
+  ['Acknowledgement reactions: a confirmed change takes effect at the next launch or the next server start, whichever comes first', readmeSection('### Acknowledgement reactions'), [
+    () => ci(reactionTiming()),
+  ]],
+  ['Troubleshooting: the acknowledgement-reaction entry checks the change has reached the persona at its next launch or the next server start', unitOf(USER_DOCS_NAME, '# Troubleshooting', '**Acknowledgement reaction missing or stuck**'), [
+    () => ci(reactionTimingCore()),
+  ]],
+  ["debugging skill, the acknowledgement-reaction symptom: a confirmed change reaches a persona at its next launch or the next server start", sectionOf(REFERENCE_NAME, '### Symptom: Acknowledgement reaction missing or stuck'), [
+    () => ci(reactionTiming()),
+  ]],
+  ["debugging skill, Pending changes: the own and inherited reaction lines, and a persona's claude_config_dir effect before its reaction effect, as nextLaunchClause renders them", sectionOf(REFERENCE_NAME, '### Pending changes'), [
+    () => code(`…: ${REACTION_SETTINGS[0]} changed: ${nextLaunchClause(REACTION_SETTINGS[0], 'own')}.`),
+    () => `; ${nextLaunchClause(REACTION_SETTINGS[0], 'top-level')}.\``,
+    () => `claude_config_dir changed: ${nextLaunchClause('claude_config_dir', 'own')}; ${REACTION_SETTINGS[1]} changed: ${nextLaunchClause(REACTION_SETTINGS[1], 'own')}.\``,
+  ]],
+  ['debugging skill, Next-launch and server-wide settings: the reaction row takes effect at the next launch or the next server start, whichever comes first', tableRowOf('### Next-launch and server-wide settings', `${code(`${REACTION_SETTINGS[0]} changed`)} `), [
+    code(`${REACTION_SETTINGS[1]} changed`),
+    () => code(`takes effect at its ${reactionTimingCore()}`),
+    () => ci(reactionTiming().slice(reactionTimingCore().length + ', '.length)),
+  ]],
+]
+
+/**
  * The README rows of the contract that cases do not read
  * (`DocRow`, read by `docRowProblems`; each item self-checked by
  * `withItemCut`): one row per element, its passage the narrowest section,
@@ -7720,10 +7857,11 @@ const README_DEO_ROWS: readonly DocRow[] = [
   ]],
 
   // the configuration sections cases do not read ( S3).
-  [`Server-wide settings: the opening paragraph names ${MODE_SWITCH_SETTING} and the reminder default as applying immediately`, unitOf(USER_DOCS_NAME, '## Server-wide settings', 'These top-level fields apply'), [
+  [`Server-wide settings: the opening paragraph names ${MODE_SWITCH_SETTING} and the reminder default as applying immediately, and the reaction keys at each inheriting persona's next launch or the next server start`, unitOf(USER_DOCS_NAME, '## Server-wide settings', 'These top-level fields apply'), [
     ci('Confirmed changes take effect at the next server start, with exceptions'),
     ci(`${SWITCH} applies in place at once`),
     ci('`stop_hook_bootstrap` applies immediately to each inheriting persona'),
+    () => reactionKeysTiming(reactionTiming()),
   ]],
   [`Persona fields: ${CHANNELS_KEY} is a declarative-mode field`, tableRowOf('### Persona fields', `${code(CHANNELS_KEY)} |`), [
     ci('in declarative mode, yes unless'),
@@ -7988,6 +8126,7 @@ const README_DEO_ROWS: readonly DocRow[] = [
     ci(`${code(CONFIG_FILE_NAME)} can't list such an ID either, so neither mode serves it`),
   ]],
   ...R55_DOWNGRADE_ROWS,
+  ...REACTION_TIMING_ROWS,
 ]
 
 /** The setup wizard's step on how a change takes effect, found by its title, whatever its number. */
@@ -8098,6 +8237,233 @@ function withLineEdited(readme: string, match: (line: string) => boolean, edit: 
   if (!lines.some(match)) throw new Error('no line to edit')
   return lines.map((line) => (match(line) ? edit(line) : line)).join('\n')
 }
+
+/** The setup wizard's server-wide settings step, found by its title, whatever its number. */
+const WIZARD_SERVER_WIDE_HEADING = /^### Step \d+ — Server-wide settings \(optional\)$/
+
+/** The setup wizard's server-wide settings step: a confirmed reaction change reaches each persona at its next launch or the next server start. */
+const WIZARD_REACTION_TIMING_ROW: DocRow = [
+  `${WIZARD_FILE}: a confirmed reaction change reaches each persona at its next launch or the next server start, whichever comes first`,
+  sectionOf(WIZARD_FILE, WIZARD_SERVER_WIDE_HEADING),
+  [() => ci(reactionTiming())],
+]
+
+/** The pages that state the reaction keys' timing, each read by the server-start-only scan. */
+const REACTION_TIMING_PAGES = [RELOAD_DOC, SERVER_SETTINGS_DOC, CONFIGURATION_DOC, TROUBLESHOOTING_DOC, DEBUG_SKILL_FILE, WIZARD_FILE] as const
+type ReactionTimingPage = (typeof REACTION_TIMING_PAGES)[number]
+
+/** The troubleshooting page's acknowledgement-reaction entry: its bold title line. */
+const TROUBLESHOOTING_REACTION_ENTRY = '**Acknowledgement reaction missing or stuck**'
+
+/**
+ * The entry of `file` titled by the bold line `title`: that line and its body,
+ * the paragraph after it (blank lines between skipped) up to the next blank
+ * line. Throws unless exactly one line is `title`, or when no body line
+ * follows it before a heading, another bold title or the end.
+ */
+function boldEntry(text: string, title: string, file: string): string {
+  const lines = text.split('\n')
+  const at = lines.flatMap((line, i) => (line === title ? [i] : []))
+  if (at.length !== 1) throw new Error(`${file}: ${at.length} lines read "${title}", expected 1`)
+  const start = lines.findIndex((line, i) => i > at[0] && line.trim() !== '')
+  if (start < 0 || /^#{1,6}\s/.test(lines[start].trim()) || /^\*\*[^*]+\*\*$/.test(lines[start].trim())) throw new Error(`${file}: "${title}" has no body`)
+  const end = lines.findIndex((line, i) => i > start && line.trim() === '')
+  return [title, ...lines.slice(start, end < 0 ? lines.length : end)].join('\n')
+}
+
+/**
+ * Each page's passages about the reaction keys alone, where no sentence may
+ * give a server start as its only timing: server-settings' `### Acknowledgement
+ * reactions`, the troubleshooting entry, the debugging skill's symptom and the
+ * wizard's server-wide step.
+ */
+const REACTION_PASSAGES: Record<ReactionTimingPage, readonly ((text: string) => string)[]> = {
+  [RELOAD_DOC]: [],
+  [SERVER_SETTINGS_DOC]: [(text) => requiredSection(text, '### Acknowledgement reactions', SERVER_SETTINGS_DOC)],
+  [CONFIGURATION_DOC]: [],
+  [TROUBLESHOOTING_DOC]: [(text) => boldEntry(text, TROUBLESHOOTING_REACTION_ENTRY, TROUBLESHOOTING_DOC)],
+  [DEBUG_SKILL_FILE]: [(text) => requiredSection(text, '### Symptom: Acknowledgement reaction missing or stuck', DEBUG_SKILL_FILE)],
+  [WIZARD_FILE]: [(text) => requiredSection(text, WIZARD_SERVER_WIDE_HEADING, WIZARD_FILE)],
+}
+
+/** A sentence break: after `.`, `!` or `?` and a space ("e.g." and "i.e." excepted). */
+const SENTENCE_BREAK = /(?<=[.!?])(?<!\b(?:e\.g|i\.e)\.)\s+/
+
+/** `paragraph`'s sentences, split at `SENTENCE_BREAK` only outside backtick code spans. Pure. */
+function splitSentences(paragraph: string): string[] {
+  const sentences = ['']
+  for (const [token] of paragraph.matchAll(/`[^`]*`|[^`]+|`/g)) {
+    const [first, ...rest] = token.startsWith('`') ? [token] : token.split(SENTENCE_BREAK)
+    sentences[sentences.length - 1] += first
+    sentences.push(...rest)
+  }
+  return sentences.map((sentence) => sentence.trim())
+}
+
+/**
+ * `text`'s sentences outside fenced code, flattened: a heading, a line wholly
+ * in bold and each table cell stand alone, a list item opens a new paragraph,
+ * and a paragraph splits after `.`, `!` or `?` and a space ("e.g." and "i.e."
+ * excepted), never inside a code span. Pure.
+ */
+function sentencesOf(text: string): string[] {
+  const units: string[][] = []
+  let open = false
+  for (const line of splitFences(text).prose.split('\n')) {
+    const trimmed = line.trim()
+    if (trimmed === '') {
+      open = false
+      continue
+    }
+    if (trimmed.startsWith('|')) {
+      units.push(...tableCells(trimmed).map((cell) => [cell]))
+      open = false
+      continue
+    }
+    const alone = /^#{1,6}\s/.test(trimmed) || /^\*\*[^*]+\*\*$/.test(trimmed)
+    if (!open || alone || /^(?:[-*]|\d+\.)\s/.test(trimmed)) units.push([line])
+    else units[units.length - 1].push(line)
+    open = !alone
+  }
+  return units.flatMap((lines) => splitSentences(flat(lines.join('\n')))).filter((sentence) => sentence !== '')
+}
+
+/** A server start given as a sentence's timing. */
+const SERVER_START_TIMING: readonly RegExp[] = [
+  /\b(?:take|takes|took|taking) effect (?:only )?(?:at|on) (?:the )?(?:next )?server (?:start(?:up)?|restart)\b/i,
+  /\b(?:apply|applies|applied) (?:only )?at (?:the )?(?:next )?server start(?:up)?\b/i,
+  /\brequires? a server (?:start|restart)\b/i,
+]
+
+/** `sentence` gives a server start as its timing and no next launch. */
+const serverStartOnly = (sentence: string): boolean => SERVER_START_TIMING.some((timing) => timing.test(sentence)) && !/\bnext launch\b/i.test(sentence)
+
+/**
+ * The sentences of `page` (its text `text`) that give the reaction keys a
+ * server start as their only timing, each flattened, once: anywhere, one that
+ * names `queued_ack_reaction` or `ack_reaction` and is server-start-only, or
+ * one saying "every server-wide setting but …" that names neither both keys
+ * nor "the reaction keys"; in the page's reaction passages, any
+ * server-start-only sentence. Pure.
+ */
+function serverStartOnlyClaims(page: ReactionTimingPage, text: string): string[] {
+  const namesKey = (sentence: string) => REACTION_SETTINGS.some((setting) => codeSpans(sentence).includes(setting))
+  const namesKeys = (sentence: string) => REACTION_SETTINGS.every((setting) => codeSpans(sentence).includes(setting)) || /\breaction (?:keys|settings)\b/i.test(sentence)
+  const anywhere = sentencesOf(text).filter((sentence) =>
+    (namesKey(sentence) && serverStartOnly(sentence)) || (/\bevery server-wide setting but\b/i.test(sentence) && !namesKeys(sentence)))
+  const inPassages = REACTION_PASSAGES[page].flatMap((passage) => sentencesOf(passage(text))).filter(serverStartOnly)
+  return [...new Set([...anywhere, ...inPassages])]
+}
+
+/** `text` with `sentence` as new lines right after its one line equal to `line`; throws unless exactly one is. */
+function withSentenceAfter(text: string, line: string | RegExp, sentence: string): string {
+  const lines = text.split('\n')
+  const at = lines.flatMap((l, i) => ((typeof line === 'string' ? l === line : line.test(l)) ? [i] : []))
+  if (at.length !== 1) throw new Error(`${at.length} lines match ${String(line)}, expected 1`)
+  return [...lines.slice(0, at[0] + 1), ...sentence.split('\n'), ...lines.slice(at[0] + 1)].join('\n')
+}
+
+/** The preview line of a setting that takes effect at the next server start after the apply. */
+const SERVER_START_PREVIEW_LINE = /takes effect at the next server start after that\./
+
+/** The preview table of each page that explains the preview's lines. */
+const PREVIEW_TABLES: readonly [file: string, table: (doc: string) => { rows: string[][] }][] = [
+  [RELOAD_DOC, (doc) => firstTable(markdownSection(markdownSection(doc, '# Reload'), '## Reading the preview'))],
+  [DEBUG_SKILL_FILE, (doc) => firstTable(requiredSection(doc, '### Pending changes', DEBUG_SKILL_FILE))],
+]
+
+/**
+ * The reaction keys named, outside a sentence opening "Never", in the preview
+ * table's row of the line that takes effect at the next server start after
+ * the apply (`SERVER_START_PREVIEW_LINE`), or a problem unless exactly one
+ * row quotes that line. Pure.
+ */
+function serverStartPreviewRowProblems(table: (doc: string) => { rows: string[][] }, doc: string): string[] {
+  const rows = table(doc).rows.filter(([line]) => SERVER_START_PREVIEW_LINE.test(line))
+  if (rows.length !== 1) return [`${rows.length} preview rows quote the next-server-start line, expected 1`]
+  const outsideNever = rows[0].flatMap(sentencesOf).filter((sentence) => !/^Never\b/.test(sentence))
+  return REACTION_SETTINGS.filter((setting) => outsideNever.some((sentence) => codeSpans(sentence).includes(setting))).map((setting) => `the next-server-start row names \`${setting}\` outside "Never"`)
+}
+
+describe('the reaction keys take effect at the next launch or the next server start, whichever comes first', () => {
+  const previewRowNamed = REACTION_SETTINGS.map((setting) => `the next-server-start row names \`${setting}\` outside "Never"`)
+  const isPreviewRow = (line: string) => line.startsWith('| ') && SERVER_START_PREVIEW_LINE.test(line)
+
+  test.each(PREVIEW_TABLES)('%s: the preview row of the next-server-start line names the reaction keys only under "Never"', (file, table) => {
+    expect(serverStartPreviewRowProblems(table, operatorText(file))).toEqual([])
+  })
+
+  test.each(PREVIEW_TABLES)(`self-check: %s with the reaction keys put back in that row's examples fails the case`, (file, table) => {
+    const edited = withLineEdited(operatorText(file), isPreviewRow, (line) => line.replace(/ \|$/, ` Also ${REACTION_SETTINGS.map(code).join(' or ')}. |`))
+    expect(serverStartPreviewRowProblems(table, edited)).toEqual(previewRowNamed)
+  })
+
+  test(`self-check: ${DEBUG_SKILL_FILE} with that row's "Never" sentence reworded fails the case`, () => {
+    const table = PREVIEW_TABLES.find(([file]) => file === DEBUG_SKILL_FILE)![1]
+    const doc = operatorText(DEBUG_SKILL_FILE)
+    const edited = withLineEdited(doc, (line) => isPreviewRow(line) && line.includes(`Never ${code(REACTION_SETTINGS[0])}`), (line) => line.replace('Never ', 'Like '))
+    expect(edited).not.toBe(doc)
+    expect(serverStartPreviewRowProblems(table, edited)).toEqual(previewRowNamed)
+  })
+
+  test.each([...REACTION_TIMING_PAGES])('%s gives the reaction keys no server start as their only timing', (page) => {
+    expect(serverStartOnlyClaims(page, operatorText(page))).toEqual([])
+  })
+
+  test.each([
+    [SERVER_SETTINGS_DOC, 'Both settings take effect only at server startup after a [confirmed change](reload.md#what-a-confirmation-applies).', '### Acknowledgement reactions'],
+    [DEBUG_SKILL_FILE, 'Both settings\nrequire a server start after a confirmed change.', '### Symptom: Acknowledgement reaction missing or stuck'],
+    [WIZARD_FILE, 'Both settings require a server start after confirmation.', WIZARD_SERVER_WIDE_HEADING],
+    [TROUBLESHOOTING_DOC, 'Check that the confirmed settings took effect at server start.', TROUBLESHOOTING_REACTION_ENTRY],
+    [DEBUG_SKILL_FILE, 'Like every server-wide setting but the switch `allow_invited_channels`, which applies at once, it takes effect at the next server start.', '### Symptom: Permission relay not working'],
+    [SERVER_SETTINGS_DOC, '`ack_reaction` takes effect at the next server start.', '## Server-wide settings'],
+    [DEBUG_SKILL_FILE, 'Its refusal reads `the file is not readable. To fix: move it` and `ack_reaction` takes effect at the next server start.', '### Symptom: Permission relay not working'],
+  ] as const)('self-check: %s with "%s" put in its own section fails the scan on that sentence', (page, sentence, after) => {
+    const text = operatorText(page)
+    const before = serverStartOnlyClaims(page, text)
+    const added = serverStartOnlyClaims(page, withSentenceAfter(text, after, sentence)).filter((claim) => !before.includes(claim))
+    expect(added).toEqual([flat(sentence)])
+  })
+
+  test.each([
+    [SERVER_SETTINGS_DOC, 'A changed `port` takes effect only at the next server start.', '## Server-wide settings'],
+    [SERVER_SETTINGS_DOC, '`CSCB_AD_VERBOSE` requires a server start after you change it.', '## Environment Variables'],
+    [TROUBLESHOOTING_DOC, 'Check that the confirmed `port` took effect at server start.', '**A fix to config.json is ignored after a failed first start**'],
+    [DEBUG_SKILL_FILE, 'Like every server-wide setting but the switch, `stop_hook_bootstrap` and the reaction keys, it takes effect at the next server start.', '### Symptom: Permission relay not working'],
+  ] as const)('self-check: %s with the true sentence "%s" put in a section of another setting passes the scan', (page, sentence, after) => {
+    const text = operatorText(page)
+    expect(serverStartOnlyClaims(page, withSentenceAfter(text, after, sentence))).toEqual(serverStartOnlyClaims(page, text))
+  })
+
+  test(`self-check: ${TROUBLESHOOTING_DOC} with a blank line after the reaction entry's title still yields its body, and a title with no body throws`, () => {
+    const text = operatorText(TROUBLESHOOTING_DOC)
+    const entry = boldEntry(text, TROUBLESHOOTING_REACTION_ENTRY, TROUBLESHOOTING_DOC)
+    expect(entry.split('\n').length).toBeGreaterThan(1)
+    expect(boldEntry(withSentenceAfter(text, TROUBLESHOOTING_REACTION_ENTRY, ''), TROUBLESHOOTING_REACTION_ENTRY, TROUBLESHOOTING_DOC)).toBe(entry)
+    expect(() => boldEntry(withSentenceAfter(text, TROUBLESHOOTING_REACTION_ENTRY, '\n**Another entry**'), TROUBLESHOOTING_REACTION_ENTRY, TROUBLESHOOTING_DOC)).toThrow('has no body')
+    expect(() => boldEntry(`${TROUBLESHOOTING_REACTION_ENTRY}\n\n`, TROUBLESHOOTING_REACTION_ENTRY, TROUBLESHOOTING_DOC)).toThrow('has no body')
+  })
+
+  test('self-check: a fenced block and a code span holding ". " split no sentence', () => {
+    expect(sentencesOf('Run this:\n```\nfirst. Second\n```\n\nIt reads `a. b` and `c`. Next one.')).toEqual(['Run this:', 'It reads `a. b` and `c`.', 'Next one.'])
+  })
+
+  describe(`the reaction timing in ${WIZARD_FILE}`, () => {
+    const wizard = () => operatorText(WIZARD_FILE)
+    const [element, passage, required] = WIZARD_REACTION_TIMING_ROW
+
+    test(element, () => {
+      expect(docRowProblems(passage, required, wizard())).toEqual([])
+    })
+
+    test('self-check: the timing cut from the step is reported by the row', () => {
+      for (const item of required.map(resolveItem)) {
+        const edited = withItemCut(wizard(), passage, item)
+        expect(docRowProblems(passage, required, edited)).toContain(`lacks ${String(item)}`)
+      }
+    })
+  })
+})
 
 describe('the README describes both channel modes', () => {
   const readme = () => referenceText()

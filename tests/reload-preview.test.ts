@@ -50,6 +50,8 @@ import { join } from 'node:path'
 
 import {
   channelModeOf,
+  DEFAULT_ACK_REACTION,
+  DEFAULT_QUEUED_ACK_REACTION,
   DM_DESTINATION,
   MAX_AGENT_DIRECTOR_CALL_TIMEOUT_MS,
   MIN_AGENT_DIRECTOR_CALL_TIMEOUT_MS,
@@ -79,6 +81,7 @@ import {
   isCredentialsBroken,
   MODE_SWITCH_SETTING,
   modeSwitchLine,
+  nextLaunchClause,
   renderChangePlanCounts,
   renderInvalidLogLine,
   renderPreview,
@@ -907,6 +910,27 @@ describe('several changes to one persona', () => {
     ])
   })
 
+  test('an in-place change and own changes in both next-launch groups join with "; ", counted once as modified in place', () => {
+    const { plan, lines } = preview(
+      edited((c) => {
+        const b = entry(c, 'bravo')
+        b.stop_hook_bootstrap = false
+        b.claude_config_dir = join(root, 'bravo-claude-2')
+        b.ack_reaction = false
+      }),
+    )
+
+    expect(plan.inPlace).toEqual([{ ...ref('bravo', 1), settings: ['stop_hook_bootstrap'] }])
+    expect(plan.nextLaunch).toEqual([{ ...ref('bravo', 1), own: ['claude_config_dir', 'ack_reaction'], inherited: [] }])
+    expect(changePlanCounts(plan)).toEqual(counts({ inPlace: 1 }))
+    expect(lines).toEqual([
+      header({ inPlace: 1 }),
+      'persona "bravo" (key=bravo): stop_hook_bootstrap changed: applied in place immediately, instance kept; ' +
+        `claude_config_dir changed: ${nextLaunchClause('claude_config_dir', 'own')}; ` +
+        `ack_reaction changed: ${nextLaunchClause('ack_reaction', 'own')}.`,
+    ])
+  })
+
   test('a destructive change with in-place, next-launch and credentials changes counts only as destructive', () => {
     const { plan, lines } = preview(
       edited((c) => {
@@ -931,16 +955,58 @@ describe('several changes to one persona', () => {
 // ---------------------------------------------------------------------------
 
 describe('next-launch changes', () => {
-  test.each<[NextLaunchSetting[], (b: PersonaInput) => void, boolean, string]>([
+  const noChange = (): void => {}
+
+  // Rows: the settings changed, bravo's entry in the applied config, its edit
+  // in the candidate, whether the config directories changed, and the effect.
+  test.each<[NextLaunchSetting[], (b: PersonaInput) => void, (b: PersonaInput) => void, boolean, string]>([
     [
       ['claude_config_dir'],
+      noChange,
       (b) => (b.claude_config_dir = join(root, 'bravo-claude-2')),
       true,
       'claude_config_dir changed: takes effect at its next launch, which starts fresh (the conversation is not resumed), ' +
         'instance kept until then.',
     ],
-  ])('a persona\'s own %p takes effect at its next launch and counts as modified in place', (settings, mutate, dirs, effect) => {
-    const { plan, lines } = preview(edited((c) => mutate(entry(c, 'bravo'))))
+    [
+      ['queued_ack_reaction'],
+      noChange,
+      (b) => (b.queued_ack_reaction = 'hourglass'),
+      false,
+      'queued_ack_reaction changed: takes effect at its next launch or the next server start, whichever comes first, instance kept.',
+    ],
+    [
+      ['ack_reaction'],
+      noChange,
+      (b) => (b.ack_reaction = false),
+      false,
+      `ack_reaction changed: ${nextLaunchClause('ack_reaction', 'own')}.`,
+    ],
+    [
+      ['queued_ack_reaction'],
+      (b) => (b.queued_ack_reaction = false),
+      (b) => delete b.queued_ack_reaction,
+      false,
+      `queued_ack_reaction changed: ${nextLaunchClause('queued_ack_reaction', 'own')}.`,
+    ],
+    [
+      ['queued_ack_reaction', 'ack_reaction'],
+      noChange,
+      (b) => {
+        b.ack_reaction = 'eyes'
+        b.queued_ack_reaction = false
+      },
+      false,
+      `queued_ack_reaction, ack_reaction changed: ${nextLaunchClause('ack_reaction', 'own')}.`,
+    ],
+  ])('a persona\'s own %p takes effect at its next launch and counts as modified in place', (settings, before, mutate, dirs, effect) => {
+    const { plan, lines } = previewBetween(
+      edited((c) => before(entry(c, 'bravo'))),
+      edited((c) => {
+        before(entry(c, 'bravo'))
+        mutate(entry(c, 'bravo'))
+      }),
+    )
 
     expect(plan).toEqual(
       planWith({
@@ -952,17 +1018,65 @@ describe('next-launch changes', () => {
     expect(lines).toEqual([header({ inPlace: 1 }), `persona "bravo" (key=bravo): ${effect}`])
   })
 
-  test.each<[NextLaunchSetting, (c: EditableInput) => void, boolean, string]>([
+  test('own changes in both clause groups give one line: the claude_config_dir effect, then the reaction effect, joined with "; "', () => {
+    const { plan, lines } = preview(
+      edited((c) => {
+        const b = entry(c, 'bravo')
+        b.ack_reaction = false
+        b.queued_ack_reaction = 'hourglass'
+        b.claude_config_dir = join(root, 'bravo-claude-2')
+      }),
+    )
+
+    expect(plan.nextLaunch).toEqual([
+      { ...ref('bravo', 1), own: ['claude_config_dir', 'queued_ack_reaction', 'ack_reaction'], inherited: [] },
+    ])
+    expect(plan.configDirsChanged).toBe(true)
+    expect(changePlanCounts(plan)).toEqual(counts({ inPlace: 1 }))
+    expect(lines).toEqual([
+      header({ inPlace: 1 }),
+      'persona "bravo" (key=bravo): claude_config_dir changed: takes effect at its next launch, which starts fresh ' +
+        '(the conversation is not resumed), instance kept until then; queued_ack_reaction, ack_reaction changed: ' +
+        'takes effect at its next launch or the next server start, whichever comes first, instance kept.',
+    ])
+  })
+
+  // Rows: the setting, the applied config's edit (bravo overriding the
+  // reaction default, with its own emoji or Off, in both configurations), the
+  // candidate's top-level change, whether the config directories changed, and
+  // the effect.
+  test.each<[NextLaunchSetting, (c: EditableInput) => void, (c: EditableInput) => void, boolean, string]>([
     [
       'claude_config_dir',
+      noChange,
       (c) => (c.claude_config_dir = join(root, 'claude-default-2')),
       true,
       "takes effect at each one's next launch, which starts fresh (the conversation is not resumed), instance kept until then.",
     ],
+    [
+      'queued_ack_reaction',
+      (c) => (entry(c, 'bravo').queued_ack_reaction = 'hourglass'),
+      (c) => (c.queued_ack_reaction = 'tada'),
+      false,
+      "takes effect at each one's next launch or the next server start, whichever comes first, instance kept.",
+    ],
+    [
+      'ack_reaction',
+      (c) => (entry(c, 'bravo').ack_reaction = false),
+      (c) => (c.ack_reaction = 'eyes'),
+      false,
+      `${nextLaunchClause('ack_reaction', 'top-level')}.`,
+    ],
   ])(
     'a changed top-level %s is one settings line listing exactly its inheritors, with no persona line',
-    (setting, mutate, dirs, effect) => {
-      const { plan, lines } = preview(edited(mutate))
+    (setting, before, mutate, dirs, effect) => {
+      const { plan, lines } = previewBetween(
+        edited(before),
+        edited((c) => {
+          before(c)
+          mutate(c)
+        }),
+      )
 
       expect(plan.configDirsChanged).toBe(dirs)
       expect(plan.settings).toEqual([{ name: setting, inheritedBy: [ref('alpha', 0), ref('charlie', 2)] }])
@@ -997,6 +1111,39 @@ describe('next-launch changes', () => {
     ])
   })
 
+  test.each<[NextLaunchSetting, (c: EditableInput) => void]>([
+    [
+      'queued_ack_reaction',
+      (c) => {
+        c.queued_ack_reaction = 'tada'
+        entry(c, 'charlie').queued_ack_reaction = 'hourglass'
+      },
+    ],
+    [
+      'ack_reaction',
+      (c) => {
+        c.ack_reaction = 'eyes'
+        entry(c, 'charlie').ack_reaction = false
+      },
+    ],
+  ])('a persona that left the old default %s for its own emoji or Off is marked own, not an inheritor', (setting, mutate) => {
+    const { plan, lines } = preview(edited(mutate))
+
+    expect(plan.nextLaunch.map((p) => [p.key, p.own, p.inherited])).toEqual([
+      ['alpha', [], [setting]],
+      ['bravo', [], [setting]],
+      ['charlie', [setting], []],
+    ])
+    expect(plan.settings).toEqual([{ name: setting, inheritedBy: [ref('alpha', 0), ref('bravo', 1)] }])
+    expect(plan.configDirsChanged).toBe(false)
+    expect(changePlanCounts(plan)).toEqual(counts({ inPlace: 1, settings: 1 }))
+    expect(lines).toEqual([
+      header({ inPlace: 1, settings: 1 }),
+      `persona "charlie" (key=charlie): ${setting} changed: ${nextLaunchClause(setting, 'own')}.`,
+      `server-wide setting ${setting} changed: inherited by "alpha" (key=alpha), "bravo" (key=bravo); ${nextLaunchClause(setting, 'top-level')}.`,
+    ])
+  })
+
   test('a persona with its own value that moves to exactly the new default is marked own, not an inheritor', () => {
     const newDefault = join(root, 'claude-default-2')
     const { plan, lines } = preview(
@@ -1023,16 +1170,22 @@ describe('next-launch changes', () => {
     ])
   })
 
-  test('a destructively modified or added persona is not listed as inheriting a changed default', () => {
+  // Rows: the setting, its new top-level value, and the inheritors left
+  // (bravo keeps its own claude_config_dir, but inherits both reactions).
+  test.each<[NextLaunchSetting, () => string, ReturnType<typeof ref>[]]>([
+    ['claude_config_dir', () => join(root, 'claude-default-2'), [ref('alpha', 0)]],
+    ['queued_ack_reaction', () => 'tada', [ref('alpha', 0), ref('bravo', 1)]],
+    ['ack_reaction', () => 'eyes', [ref('alpha', 0), ref('bravo', 1)]],
+  ])('a destructively modified or added persona is not listed as inheriting a changed default %s', (setting, value, inheritedBy) => {
     const { plan } = preview(
       edited((c) => {
-        c.claude_config_dir = join(root, 'claude-default-2')
+        c[setting] = value()
         entry(c, 'charlie').working_directory = join(root, 'new-work')
         c.personas.push(persona('delta', 'C0D0001'))
       }),
     )
 
-    expect(plan.settings).toEqual([{ name: 'claude_config_dir', inheritedBy: [ref('alpha', 0)] }])
+    expect(plan.settings).toEqual([{ name: setting, inheritedBy }])
   })
 
   test.each<[NextLaunchSetting, (c: EditableInput) => void]>([
@@ -1042,6 +1195,20 @@ describe('next-launch changes', () => {
         c.claude_config_dir = join(root, 'claude-default-2')
         entry(c, 'alpha').claude_config_dir = join(root, 'claude-default')
         entry(c, 'charlie').claude_config_dir = join(root, 'claude-default')
+      },
+    ],
+    [
+      'queued_ack_reaction',
+      (c) => {
+        c.queued_ack_reaction = 'tada'
+        for (const p of c.personas) p.queued_ack_reaction = DEFAULT_QUEUED_ACK_REACTION
+      },
+    ],
+    [
+      'ack_reaction',
+      (c) => {
+        c.ack_reaction = 'eyes'
+        for (const p of c.personas) p.ack_reaction = DEFAULT_ACK_REACTION
       },
     ],
   ])('a changed default %s that no persona inherits is recorded and says no instance is affected', (setting, mutate) => {
@@ -1152,6 +1319,23 @@ describe('a changed claude_config_dir that cannot be resolved warns, as an added
       'persona "bravo" (key=bravo): stop_hook_bootstrap changed: applied in place immediately, instance kept; ' +
         `claude_config_dir changed: takes effect at its next launch, ${FRESH}; ` +
         `but at that launch it cannot come up: ${PROBLEM}.`,
+    )
+  })
+
+  test('with a reaction changed too, the directory warning follows only the claude_config_dir effect', () => {
+    const { f } = configDirFacts({ bravo: PROBLEM })
+    const { lines } = preview(
+      edited((c) => {
+        entry(c, 'bravo').claude_config_dir = join(root, 'bravo-claude-2')
+        entry(c, 'bravo').queued_ack_reaction = false
+      }),
+      f,
+    )
+
+    expect(lines[1]).toBe(
+      `persona "bravo" (key=bravo): claude_config_dir changed: ${nextLaunchClause('claude_config_dir', 'own')}; ` +
+        `but at that launch it cannot come up: ${PROBLEM}; ` +
+        `queued_ack_reaction changed: ${nextLaunchClause('queued_ack_reaction', 'own')}.`,
     )
   })
 
@@ -1317,9 +1501,10 @@ describe('server-wide settings', () => {
 
   // Rows: every server-wide setting only the running server reads and no persona
   // inherits (all but the CLI's two above, the call timeout, the inheritable
-  // claude_config_dir and stop_hook_bootstrap, pinned with their inheritors,
-  // and the switch, with its own line below), and a changed value (made when
-  // the test runs: paths are under its root).
+  // claude_config_dir, queued_ack_reaction, ack_reaction and
+  // stop_hook_bootstrap, pinned with their inheritors, and the switch, with
+  // its own line below), and a changed value (made when the test runs: paths
+  // are under its root).
   const NEXT_START_ROWS: Array<[string, () => unknown]> = [
     ['bind', () => '0.0.0.0'],
     ['port', () => 3200],
@@ -1336,19 +1521,19 @@ describe('server-wide settings', () => {
     ['cron_table_path', () => join(root, 'other-crontab')],
     ['cron_log_path', () => join(root, 'other-cron.log')],
     ['cron_log_max_bytes', () => 1024],
-    ['queued_ack_reaction', () => 'hourglass'],
-    ['ack_reaction', () => 'eyes'],
     ['reply_chunk_limit', () => 2000],
     ['reply_chunk_mode', () => 'length'],
   ]
 
-  test('the next-start rows, the CLI\'s two, the call timeout, the two inheritable defaults and the switch are every server-wide setting (a new one needs its wording decided here)', () => {
+  test('the next-start rows, the CLI\'s two, the call timeout, the four inheritable defaults and the switch are every server-wide setting (a new one needs its wording decided here)', () => {
     const covered = [
       ...NEXT_START_ROWS.map(([name]) => name),
       'stop_timeout',
       'exit_timeout',
       CALL_TIMEOUT,
       'claude_config_dir',
+      'queued_ack_reaction',
+      'ack_reaction',
       'stop_hook_bootstrap',
       MODE_SWITCH_SETTING,
     ]

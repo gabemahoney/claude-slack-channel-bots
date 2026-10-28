@@ -1,5 +1,6 @@
 import { createDeliveryQueue, type QueueItem, type QueueEvent } from '../../src/delivery-queue.ts'
 import { createDeliveryPreparation } from '../../src/delivery-intake.ts'
+import { createDeliveryReporting } from '../../src/delivery-notices.ts'
 
 import {
   accessSync,
@@ -77,8 +78,8 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import type { MakeTemplateParams } from 'agent-director'
 import type { SpawnParams } from 'agent-director'
 
-import { _resetAckTracker, consumeAck, forgetPersonaAcks } from '../../src/ack-tracker.ts'
-import { _resetReactionsInForce, forgetReactionsInForce } from '../../src/reactions-in-force.ts'
+import { _resetAckTracker, consumeAck, createDeliveryAckCallback, createQueuedAckCallback, forgetPersonaAcks } from '../../src/ack-tracker.ts'
+import { _resetReactionsInForce, forgetReactionsInForce, reactionsInForceOf, recordReactionsInForce } from '../../src/reactions-in-force.ts'
 import { resetClientForTests, setClientForTests } from '../../src/agent-director-client.ts'
 import { buildTemplateParams, type TemplateRefreshResult } from '../../src/agent-director-template.ts'
 import { bindConflictNotice, createConflictLatch, type ConflictLatch } from '../../src/conflict-latch.ts'
@@ -1036,6 +1037,24 @@ export interface ReloadRunOptions {
    * that reached it must be stopped before the next run is built.
    */
   stopBeforeWrite?: string
+  /**
+   * Wire the received reporting with its two acknowledgement stages, as
+   * `server.ts` does (`createDeliveryReporting` with
+   * `createQueuedAckCallback` and `createDeliveryAckCallback`, each stage
+   * reading the persona's Reactions In Force at call time through
+   * `reactionsInForceOf`, over the run's queue, client lookup, episodes and
+   * notifier): the routing reports each accepted message to it, so its Queued
+   * Reaction is added on the persona's stub, the queue's events reach it, and
+   * `run.deliverQueued` reports a delivery to it. As in `server.ts`, a
+   * connection status `up` reconciles the persona's queued messages
+   * (`reconcileQueued`), and the lifecycle's routing forget also forgets the
+   * key in the reporting. Not mirrored: `server.ts`'s routing forget also
+   * forgets the key in the delivery preparation, engines and lifecycle; the
+   * harness has no delivery engine or delivery lifecycle, and its preparation
+   * is not forgotten. Off by default: the routing then reports nothing, no
+   * stage makes a Slack call, and the `up` listener and forget do nothing more.
+   */
+  ackReactions?: boolean
 }
 
 /** A run's latch, read-only: the latched query and the record. */
@@ -1146,6 +1165,20 @@ export interface ReloadRun {
    * envelope carries `is_ext_shared_channel: false`.
    */
   deliver(name: string, event: SlackEvent, envelope?: EnvelopeOverrides): Promise<void>
+  /**
+   * With `opts.ackReactions`: deliver the persona's oldest undelivered
+   * message as the delivery engine completes one once the final part's
+   * receipt is read: a `delivered` record for each of its fixed parts in the
+   * queue, then the engine's `item-delivered` event to the reporting, which
+   * runs the delivered stage. The typing and the transcript read before it
+   * are not modelled. Needs the persona up with a connected registered
+   * session (the engine's `isUp` and `isConnected`) and the message prepared
+   * (fixed); throws otherwise. Resolves to the delivered item once every
+   * acknowledgement stage started so far has settled.
+   */
+  deliverQueued(name: string): Promise<QueueItem>
+  /** With `opts.ackReactions`: resolves once every acknowledgement stage started so far has settled. */
+  acksSettled(): Promise<void>
   /** Raise a notice for the persona through the real notifier, as a notice site does; read the Slack calls on `run.stub(name).callLog`. */
   notice(name: string, text: string): Promise<void>
   /**
@@ -1179,7 +1212,10 @@ export interface ReloadRun {
   readonly appliedConfigs: readonly PersonaConfig[]
   /** The persona keys of the controller's applied configuration now, in order; undefined before the start applied. */
   appliedKeys(): string[] | undefined
-  /** `controller.resolveStart()`, keeping the outcome as `outcome`. */
+  /**
+   * `controller.resolveStart()`, keeping the outcome as `outcome`; an applied
+   * start records each persona's Reactions In Force from it, as `main()` does.
+   */
   resolveStart(): ReloadStartOutcome
   /** `controller.startDetection()`: whether it armed the tick on `run.ticks`. */
   startDetection(): boolean
@@ -2001,14 +2037,40 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     // (configInEffect). No ack reaction unless the start's config sets one.
     const getReplySettings = (): ReplySettings => replySettingsOf(serverConfig())
     const queueEvents: QueueEvent[] = []
-    const queue = createDeliveryQueue({stateDir, now: connections.clock.now, onEvent: event => queueEvents.push(event)})
+    let reporting: ReturnType<typeof createDeliveryReporting> | undefined
+    const queue = createDeliveryQueue({stateDir, now: connections.clock.now, onEvent: event => { queueEvents.push(event); reporting?.queueEvent(event) }})
     const queueReady = queue.start()
     const preparation = createDeliveryPreparation({queue, clientFor, resolveUserName})
+    /** With `opts.ackReactions`: every acknowledgement stage started and not yet settled (`run.acksSettled`). */
+    const ackWork = new Set<Promise<void>>()
+    const watchAck = (stage: (key: string, item: QueueItem) => Promise<void>) => (key: string, item: QueueItem): Promise<void> => {
+      const work = stage(key, item)
+      ackWork.add(work)
+      void work.finally(() => ackWork.delete(work)).catch(() => undefined)
+      return work
+    }
+    // As server.ts's stageReactionOf: the persona's Reaction In Force for the stage, read at call time.
+    const stageReactionOf = (key: string, stage: 'queued_ack_reaction' | 'ack_reaction') => reactionsInForceOf(key, getAppliedPersona(key))?.[stage]
+    if (runOpts.ackReactions === true) {
+      registryTouched = true
+      reporting = createDeliveryReporting({
+        queue,
+        episodes,
+        persona: getAppliedPersona,
+        state: (key) => ({ up: isPersonaUp(key), latched: latch.isLatched(key), invalidFlags: invalidFlagsHold.isHeld(key) }),
+        log,
+        notify: (key, text) => noticeStack.notifier.notify(key, text),
+        queued: watchAck(createQueuedAckCallback({ getReaction: (key) => stageReactionOf(key, 'queued_ack_reaction'), clientFor, queue })),
+        delivered: watchAck(createDeliveryAckCallback({ getReaction: (key) => stageReactionOf(key, 'ack_reaction'), clientFor, queue })),
+        now: connections.clock.now,
+      })
+    }
     const coreRouting = createPersonaRouting({
       getPersonaConfig: appliedConfig,
       getBotIdentity: identityFor,
       queue,
       prepare: preparation.prepare,
+      ...(reporting === undefined ? {} : { onReceived: (key: string, item: QueueItem) => reporting?.received(key, item) }),
       archive: () => undefined,
       log,
       now: connections.clock.now,
@@ -2027,6 +2089,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     connections.onStatus = composePersonaStatusListeners(
       createPersonaUpFlushListener(noticeStack.notifier),
       (key, status) => bringUps.onConnectionStatus(key, status),
+      (key, status) => { if (status.state === 'up') reporting?.reconcileQueued(key) },
     )
 
     /**
@@ -2275,8 +2338,9 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           },
         },
         // The run's routing's per-key forget, as server.ts binds it, so a
-        // torn-down key's dedupe store and heard set are dropped.
-        routing: { forget: rec('routing.forget', (key) => routing.forget(key)) },
+        // torn-down key's dedupe store and heard set are dropped, and with
+        // `opts.ackReactions` the reporting's per-key state too.
+        routing: { forget: rec('routing.forget', (key) => { routing.forget(key); reporting?.forget(key) }) },
         // The real tracker's per-key forget, as server.ts binds it, so a key
         // added again starts with no ack-reaction entry.
         forgetAcks: rec('forgetAcks', (key) => forgetPersonaAcks(key)),
@@ -2923,6 +2987,28 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         registryTouched = true
         await run.stub(name).socket.deliver(event, envelope)
       },
+      async deliverQueued(name) {
+        if (reporting === undefined) throw new Error('reload-harness: run.deliverQueued() needs opts.ackReactions')
+        const key = personaKey(name)
+        if (!isPersonaUp(key) || getSessionByPersona(key)?.connected !== true) {
+          throw new Error(`reload-harness: deliverQueued(${JSON.stringify(name)}): the persona is not up with a connected session`)
+        }
+        const head = queue.items(key).find((i) => !i.delivered)
+        if (head === undefined) throw new Error(`reload-harness: deliverQueued(${JSON.stringify(name)}): nothing is queued`)
+        if (head.fixed === undefined) throw new Error(`reload-harness: deliverQueued(${JSON.stringify(name)}): the head is not prepared`)
+        const seq = head.accepted.seq
+        for (let part = 1; part <= head.fixed.parts.length; part++) {
+          const receipt = { path: join(root, 'transcripts', `${key}.jsonl`), offset: part - 1 }
+          await queue.append(key, { v: 1, kind: 'delivered', seq, part, at: connections.clock.now(), receipt })
+        }
+        const item = queue.item(key, seq)!
+        reporting.engineEvent({ type: 'item-delivered', key, seq, at: connections.clock.now(), waitMs: Math.max(0, connections.clock.now() - item.accepted.received_at) })
+        await run.acksSettled()
+        return queue.item(key, seq)!
+      },
+      async acksSettled() {
+        while (ackWork.size > 0) await Promise.allSettled([...ackWork])
+      },
       notice: (name, text) => Promise.resolve(noticeStack.notifier.notify(personaKey(name), text)),
       noticeClock: noticeStack.clock,
       async callTool(name, tool, args, session) {
@@ -2939,6 +3025,9 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         outcome = controller.resolveStart()
         if (outcome.kind === 'applied') {
           startConfig = outcome.config
+          // As main() records them: each persona's Reactions In Force from the
+          // start configuration, before any connection or launch.
+          for (const persona of outcome.config.personas) recordReactionsInForce(persona)
           // One store per run, loaded at main()'s point: after the resolution,
           // before the template install and the start bring-up pass.
           if (channelDeliveryStore === undefined) loadChannelDeliveryForStart(outcome.config)
@@ -3097,6 +3186,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       async stop() {
         if (stopped) return
         stopped = true
+        await run.acksSettled()
         await preparation.stop()
         await queue.stop()
         // The server stopped at `opts.stopBeforeWrite`: nothing it wrote after that point survives.
@@ -3563,7 +3653,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           _resetRegistry()
           _resetAckTracker()
         }
-        // A real Launch Call records the persona's Reactions In Force.
+        // A start and a real Launch Call record the persona's Reactions In Force.
         _resetReactionsInForce()
         rmSync(root, { recursive: true, force: true })
       }

@@ -1,5 +1,5 @@
 import { REPLY_TOOL_ALLOW_RULE } from '../src/agent-director-template.ts'
-import { queuePath, readQueue } from './test-helpers/delivery-queue.ts'
+import { queuePath, reactionFields, readQueue } from './test-helpers/delivery-queue.ts'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
 import { IDLE_PANE } from './test-helpers/working-row-panes.ts'
 import { botSystemPromptPath } from '../src/bot-system-prompt.ts'
@@ -24,7 +24,7 @@ import {
   parseChannelDelivery,
   SET_CHANNEL_DELIVERY_TOOL,
 } from '../src/channel-delivery.ts'
-import type { ChannelMode, DeliveryMode, PersonaConfigInput, PersonaInput } from '../src/config.ts'
+import { DEFAULT_ACK_REACTION, DEFAULT_QUEUED_ACK_REACTION, type ChannelMode, type DeliveryMode, type PersonaConfigInput, type PersonaInput, type PersonaReaction } from '../src/config.ts'
 import { INVALID_FLAGS_HOLD_ALERT_TEXT } from '../src/invalid-flags-hold.ts'
 import {
   KILL_FAILURE_CONTEXT_PERSONA_TEARDOWN,
@@ -54,6 +54,7 @@ import { destinationClearedCause, destinationFailedCause, type DestinationFailed
 import { destinationSettingOf, FUNGIBLE_DESTINATION_SETTING } from '../src/persona-destination.ts'
 import {
   formatPersonaDiagnostic,
+  MESSAGE_DELIVERED,
   PERSONA_CONFIG_DIR_UNRESOLVABLE,
   PERSONA_CREDENTIALS_CHANGE_FAILED,
   PERSONA_CREDENTIALS_INVALID,
@@ -78,7 +79,8 @@ import {
   type SessionEntry,
 } from '../src/registry.ts'
 import { renderNoopLogLine } from '../src/reload-apply.ts'
-import { DESTRUCTIVE_SETTINGS, MODE_SWITCH_SETTING, type DestructiveSetting, type InPlaceSetting } from '../src/reload-plan.ts'
+import { reactionsInForceOf, type ReactionsInForce } from '../src/reactions-in-force.ts'
+import { DESTRUCTIVE_SETTINGS, MODE_SWITCH_SETTING, nextLaunchClause, type DestructiveSetting, type InPlaceSetting } from '../src/reload-plan.ts'
 import {
   RELOAD_APPLIED,
   RELOAD_NOOP,
@@ -4815,6 +4817,266 @@ describe('a changed inherited default leaves every instance undisturbed and reac
     }
     expect(run.sessionNotices).toEqual([])
     expectNoPostNoLeak(run)
+  })
+})
+
+/** Persona `name`'s Reactions In Force record alone, with no fallback to an applied persona; undefined when none is kept. */
+function reactionsRecordOf(name: string): ReactionsInForce | undefined {
+  return reactionsInForceOf(h.key(name), undefined)
+}
+
+/** The reactions every persona starts with when neither it nor the top level sets one. */
+const DEFAULT_REACTIONS: ReactionsInForce = { queued_ack_reaction: DEFAULT_QUEUED_ACK_REACTION, ack_reaction: DEFAULT_ACK_REACTION }
+
+/** Deliver a channel message stamped `ts` on persona `name`'s socket and return the accepted record's Queued Reaction fields, the same in memory and in the journal. */
+async function acceptedQueuedReaction(run: ReloadRun, name: string, ts: string): Promise<Record<string, unknown>> {
+  await run.deliver(name, makeChannelMessage({ channel: ownChannel(name), text: `for ${name} at ${ts}`, ts }))
+  return queuedReactionOf(run, name, ts)
+}
+
+/** The Queued Reaction fields of persona `name`'s accepted Slack message `ts`, asserted equal in memory and in the journal. */
+function queuedReactionOf(run: ReloadRun, name: string, ts: string): Record<string, unknown> {
+  const items = run.queued(name).filter((i) => i.accepted.source === 'slack' && i.accepted.ts === ts)
+  expect(items).toHaveLength(1)
+  const durable = readQueue(h.stateDir, h.key(name)).filter((r) => r.kind === 'accepted' && !('compact' in r) && r.ts === ts)
+  expect(durable).toHaveLength(1)
+  expect(reactionFields(durable[0]!)).toEqual(reactionFields(items[0]!.accepted))
+  return reactionFields(items[0]!.accepted)
+}
+
+/** The reactions persona `name`'s Slack stub was asked to add (`+name`) and to remove (`-name`) on its message `ts`, in one list in call order. */
+function stubReactionsOn(run: ReloadRun, name: string, ts: string): string[] {
+  return run.stub(name).callLog.flatMap(({ method, args }) => {
+    if (method !== 'reactions.add' && method !== 'reactions.remove') return []
+    const call = args as { channel?: string; timestamp?: string; name?: string }
+    if (call.channel !== ownChannel(name) || call.timestamp !== ts) return []
+    return [`${method === 'reactions.add' ? '+' : '-'}${call.name!}`]
+  })
+}
+
+describe('a confirmed reaction change keeps every instance, and the new reactions are in force from the next launch or the next server start', () => {
+  test.each<{ what: string; after: PersonaReaction }>([
+    { what: 'an emoji', after: 'white_check_mark' },
+    { what: 'false (Off)', after: false },
+  ])("bravo's own ack_reaction changed to $what is previewed as its next-launch line; confirmed, it records no lifecycle call (no template refresh) and makes no agent-director call, keeps bravo's connection, MCP session and row, leaves alpha untouched, and keeps bravo's Reactions In Force at its start values until its next launch records the new one (real launch)", async ({ after }) => {
+    const { run, personas } = await running(['alpha', 'bravo'], { ...REAL_LAUNCH, sessions: true })
+    const [alpha, bravo] = personas
+    const bravoKey = h.key('bravo')
+    expect(reactionsRecordOf('alpha')).toEqual(DEFAULT_REACTIONS)
+    expect(reactionsRecordOf('bravo')).toEqual(DEFAULT_REACTIONS)
+    const rows = () => ({ alpha: h.rowOf('alpha'), bravo: h.rowOf('bravo') })
+    const rowsBefore = rows()
+    const sessions = { alpha: run.session('alpha'), bravo: run.session('bravo') }
+    const sides = { alpha: slackSideOf(run, 'alpha'), bravo: slackSideOf(run, 'bravo') }
+    const compositionFrom = run.composition!.calls.length
+    const adFrom = run.composition!.agentDirectorCalls.length
+    const cp = run.checkpoint()
+
+    const lines = await previewConfig(run, [alpha!, h.persona('bravo', { ack_reaction: after })])
+    expect(lines).toContain(`persona ${renderPersonaRef('bravo', bravoKey)}: ack_reaction changed: ${nextLaunchClause('ack_reaction', 'own')}.`)
+    expect(lines.filter((l) => l.includes(renderPersonaRef('alpha', h.key('alpha'))))).toEqual([])
+    expect(h.pendingDestructiveLines()).toEqual([])
+    h.confirm()
+    await run.ticks.tick()
+
+    // In no apply step 2 to 6, and no instance call.
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.lifecycle.applyTimeline).toEqual([])
+    expect(run.composition!.calls.slice(compositionFrom)).toEqual([])
+    expect(adCallsSince(run, adFrom)).toEqual([])
+    expect({ alpha: slackSideOf(run, 'alpha'), bravo: slackSideOf(run, 'bravo') }).toEqual(sides)
+    expect(run.session('alpha')).toBe(sessions.alpha!)
+    expect(run.session('bravo')).toBe(sessions.bravo!)
+    expect(rows()).toEqual(rowsBefore)
+    expect(run.logsOf(RELOAD_APPLIED)).toHaveLength(1)
+    // Applied, not yet in force.
+    expect(run.serverConfig()!.personas.find((p) => p.key === bravoKey)!.ack_reaction).toBe(after)
+    expect(reactionsRecordOf('bravo')).toEqual(DEFAULT_REACTIONS)
+    expect(reactionsRecordOf('alpha')).toEqual(DEFAULT_REACTIONS)
+    await expectNothingPendingAfter(run)
+
+    // Its next launch, from an ended row, records the new value; alpha's record and row stay.
+    h.seedRow(bravo!, { state: 'ended' })
+    const bravoFrom = run.composition!.instanceCallsOf('bravo').length
+    const alphaFrom = run.composition!.instanceCallsOf('alpha').length
+    expect(await run.relaunch('bravo')).toBe(LAUNCH_RESUMED_UNREPORTED)
+    expect(instanceCallsSince(run, 'bravo', bravoFrom)).toEqual(['spawn ErrInstanceIdCollision', 'resume ok'])
+    expect(reactionsRecordOf('bravo')).toEqual({ ...DEFAULT_REACTIONS, ack_reaction: after })
+    expect(reactionsRecordOf('alpha')).toEqual(DEFAULT_REACTIONS)
+    expect(run.composition!.instanceCallsOf('alpha')).toHaveLength(alphaFrom)
+    expect(h.rowOf('alpha')).toEqual(rowsBefore.alpha)
+    expectNoPostNoLeak(run)
+  })
+
+  test.each<{ what: string; own: PersonaReaction }>([
+    { what: 'its own emoji', own: 'ballot_box_with_check' },
+    { what: 'false (Off)', own: false },
+  ])("the top-level queued_ack_reaction changed, inherited by alpha and bravo and overridden by charlie with $what, is previewed as one line listing exactly alpha and bravo; confirmed, nothing is done to any persona and every row is kept; alpha's message accepted before its next launch gets the old Queued Reaction on Slack and one accepted after it the new one; each inheritor's next launch records the new value while charlie's keeps its own (real launch, acknowledgement stages wired)", async ({ own }) => {
+    const names = ['alpha', 'bravo', 'charlie']
+    const ref = (name: string) => renderPersonaRef(name, h.key(name))
+    const { run, personas } = await running(['alpha', 'bravo', ['charlie', { queued_ack_reaction: own }]], {
+      ...REAL_LAUNCH,
+      ackReactions: true,
+      sessions: true,
+      top: { queued_ack_reaction: 'hourglass' },
+    })
+    const inherited: ReactionsInForce = { ...DEFAULT_REACTIONS, queued_ack_reaction: 'hourglass' }
+    const charlies: ReactionsInForce = { ...DEFAULT_REACTIONS, queued_ack_reaction: own }
+    const records = () => Object.fromEntries(names.map((n) => [n, reactionsRecordOf(n)]))
+    expect(records()).toEqual({ alpha: inherited, bravo: inherited, charlie: charlies })
+    const snapshot = () => Object.fromEntries(names.map((n) => [n, { row: h.rowOf(n), side: slackSideOf(run, n) }]))
+    const kept = snapshot()
+    const sessions = Object.fromEntries(names.map((n) => [n, run.session(n)]))
+    const adFrom = run.composition!.agentDirectorCalls.length
+    const cp = run.checkpoint()
+
+    const lines = await previewConfig(run, personas, { queued_ack_reaction: 'tada' })
+    expect(lines.filter((l) => l.startsWith('server-wide setting queued_ack_reaction changed:'))).toEqual([
+      `server-wide setting queued_ack_reaction changed: inherited by ${ref('alpha')}, ${ref('bravo')}; ${nextLaunchClause('queued_ack_reaction', 'top-level')}.`,
+    ])
+    expect(lines.filter((l) => l.includes(ref('charlie')))).toEqual([])
+    expect(lines.filter((l) => l.startsWith('persona '))).toEqual([])
+    h.confirm()
+    await run.ticks.tick()
+
+    // Nothing done to any persona: no apply step, no instance call, every row, connection and session kept.
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.lifecycle.applyTimeline).toEqual([])
+    expect(adCallsSince(run, adFrom)).toEqual([])
+    expect(snapshot()).toEqual(kept)
+    for (const name of names) expect(run.session(name)).toBe(sessions[name]!)
+    expect(run.logsOf(RELOAD_APPLIED)).toHaveLength(1)
+    expect(records()).toEqual({ alpha: inherited, bravo: inherited, charlie: charlies })
+    await expectNothingPendingAfter(run)
+
+    // Before alpha's next launch: the old Queued Reaction, stamped and on Slack.
+    expect(await acceptedQueuedReaction(run, 'alpha', '1700000100.000001')).toEqual({ queued_ack_reaction: 'hourglass' })
+    await run.acksSettled()
+    expect(stubReactionsOn(run, 'alpha', '1700000100.000001')).toEqual(['+hourglass'])
+
+    // Each one's next launch, from an ended row.
+    for (const persona of personas) h.seedRow(persona, { state: 'ended' })
+    expect(await run.relaunch('alpha')).toBe(LAUNCH_RESUMED_UNREPORTED)
+    expect(records()).toEqual({ alpha: { ...inherited, queued_ack_reaction: 'tada' }, bravo: inherited, charlie: charlies })
+    // After it: the new one; the message accepted before keeps the one it was stamped with.
+    expect(await acceptedQueuedReaction(run, 'alpha', '1700000100.000002')).toEqual({ queued_ack_reaction: 'tada' })
+    await run.acksSettled()
+    expect(stubReactionsOn(run, 'alpha', '1700000100.000002')).toEqual(['+tada'])
+    expect(stubReactionsOn(run, 'alpha', '1700000100.000001')).toEqual(['+hourglass'])
+    expect(queuedReactionOf(run, 'alpha', '1700000100.000001')).toEqual({ queued_ack_reaction: 'hourglass' })
+    for (const name of ['bravo', 'charlie']) expect(await run.relaunch(name)).toBe(LAUNCH_RESUMED_UNREPORTED)
+    const tada: ReactionsInForce = { ...inherited, queued_ack_reaction: 'tada' }
+    expect(records()).toEqual({ alpha: tada, bravo: tada, charlie: charlies })
+
+    // No other reaction on any persona's Slack side: no Delivered Reaction, none removed.
+    await run.acksSettled()
+    expect(run.stub('alpha').calls.reactionsAdd).toHaveLength(2)
+    expect(run.stub('alpha').calls.reactionsRemove).toEqual([])
+    for (const name of ['bravo', 'charlie']) {
+      expect(run.stub(name).calls.reactionsAdd).toEqual([])
+      expect(run.stub(name).calls.reactionsRemove).toEqual([])
+    }
+    // Both messages stay queued, undelivered, and nothing else was accepted.
+    expect(run.queued('alpha').map((i) => [i.accepted.ts, i.delivered])).toEqual([['1700000100.000001', false], ['1700000100.000002', false]])
+    expect(run.queued('bravo')).toEqual([])
+    expect(run.queued('charlie')).toEqual([])
+    await expectNothingPendingAfter(run)
+    expectNoPostNoLeak(run)
+  })
+
+  test("a confirmed change of alpha's own ack_reaction and the top-level queued_ack_reaction stays out of force in the running server with no launch; a fresh start over the same directories, with no Launch Call, puts both new values in force for every persona", async () => {
+    const { run, personas } = await running(['alpha', 'bravo'], { sessions: true, top: { queued_ack_reaction: 'hourglass' } })
+    const [, bravo] = personas
+    const atStart: ReactionsInForce = { ...DEFAULT_REACTIONS, queued_ack_reaction: 'hourglass' }
+    expect({ alpha: reactionsRecordOf('alpha'), bravo: reactionsRecordOf('bravo') }).toEqual({ alpha: atStart, bravo: atStart })
+    const cp = run.checkpoint()
+
+    await applyConfig(run, [h.persona('alpha', { ack_reaction: false }), bravo!], { queued_ack_reaction: 'tada' })
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.lifecycle.applyTimeline).toEqual([])
+    expect({ alpha: reactionsRecordOf('alpha'), bravo: reactionsRecordOf('bravo') }).toEqual({ alpha: atStart, bravo: atStart })
+    expect(await acceptedQueuedReaction(run, 'bravo', '1700000200.000001')).toEqual({ queued_ack_reaction: 'hourglass' })
+    await expectNothingPendingAfter(run)
+    expectNoPostNoLeak(run)
+
+    // The next server start, without the real launch path: no Launch Call records anything.
+    const restarted = await restartOf(run, {})
+    expect(restarted.composition).toBeUndefined()
+    expect({ alpha: reactionsRecordOf('alpha'), bravo: reactionsRecordOf('bravo') }).toEqual({
+      alpha: { queued_ack_reaction: 'tada', ack_reaction: false },
+      bravo: { ...DEFAULT_REACTIONS, queued_ack_reaction: 'tada' },
+    })
+    expect(await acceptedQueuedReaction(restarted, 'bravo', '1700000200.000002')).toEqual({ queued_ack_reaction: 'tada' })
+    expect(queuedReactionOf(restarted, 'bravo', '1700000200.000001')).toEqual({ queued_ack_reaction: 'hourglass' })
+    expect(restarted.queued('alpha')).toEqual([])
+    await expectNothingPendingAfter(restarted)
+    expectNoPostNoLeak(restarted)
+  })
+
+  test.each<{ what: string; after: PersonaReaction; atDelivery: string[]; atReply: string }>([
+    {
+      what: 'an emoji',
+      after: 'white_check_mark',
+      atDelivery: [`+${DEFAULT_QUEUED_ACK_REACTION}`, `-${DEFAULT_QUEUED_ACK_REACTION}`, '+white_check_mark'],
+      atReply: '-white_check_mark',
+    },
+    { what: 'false (Off)', after: false, atDelivery: [`+${DEFAULT_QUEUED_ACK_REACTION}`], atReply: `-${DEFAULT_QUEUED_ACK_REACTION}` },
+  ])("a message accepted for alpha and still queued when a change of alpha's own ack_reaction to $what is confirmed is delivered after alpha's relaunch with the new Delivered Reaction, never the old one; with Off it gets none and its Queued Reaction stays until alpha's first reply removes it; alpha's reply is the only post (real launch, acknowledgement stages wired)", async ({ after, atDelivery, atReply }) => {
+    const { run, personas } = await running(['alpha', 'bravo'], { ...REAL_LAUNCH, ackReactions: true, sessions: true })
+    const [alpha, bravo] = personas
+    const ts = '1700000300.000001'
+    // Accepted, its Queued Reaction added, and queued undelivered.
+    expect(await acceptedQueuedReaction(run, 'alpha', ts)).toEqual({ queued_ack_reaction: DEFAULT_QUEUED_ACK_REACTION })
+    await run.acksSettled()
+    expect(stubReactionsOn(run, 'alpha', ts)).toEqual([`+${DEFAULT_QUEUED_ACK_REACTION}`])
+    expect(run.queued('alpha').map((i) => [i.accepted.ts, i.delivered])).toEqual([[ts, false]])
+    const rowBefore = h.rowOf('alpha')
+    const session = run.session('alpha')
+    const adFrom = run.composition!.agentDirectorCalls.length
+    const cp = run.checkpoint()
+
+    // Confirmed: nothing done to alpha's instance, and the old reactions stay in force.
+    await applyConfig(run, [h.persona('alpha', { ack_reaction: after }), bravo!])
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.lifecycle.applyTimeline).toEqual([])
+    expect(adCallsSince(run, adFrom)).toEqual([])
+    expect(h.rowOf('alpha')).toEqual(rowBefore)
+    expect(run.session('alpha')).toBe(session!)
+    expect(reactionsRecordOf('alpha')).toEqual(DEFAULT_REACTIONS)
+    expect(run.queued('alpha').map((i) => [i.accepted.ts, i.delivered])).toEqual([[ts, false]])
+    await run.acksSettled()
+    expect(stubReactionsOn(run, 'alpha', ts)).toEqual([`+${DEFAULT_QUEUED_ACK_REACTION}`])
+    expect(run.logsOf(MESSAGE_DELIVERED)).toEqual([])
+
+    // Alpha's relaunch puts the new value in force; then the queued message is delivered.
+    h.seedRow(alpha!, { state: 'ended' })
+    expect(await run.relaunch('alpha')).toBe(LAUNCH_RESUMED_UNREPORTED)
+    expect(reactionsRecordOf('alpha')).toEqual({ ...DEFAULT_REACTIONS, ack_reaction: after })
+    expect((await run.deliverQueued('alpha')).delivered).toBe(true)
+    expect(run.queued('alpha').map((i) => [i.accepted.ts, i.delivered])).toEqual([[ts, true]])
+    // The delivered stage ran: its one message-delivered line for this message.
+    const delivered = run.logsOf(MESSAGE_DELIVERED)
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain(`persona=${renderPersonaRef('alpha', h.key('alpha'))} `)
+    expect(delivered[0]).toContain(` ts=${JSON.stringify(ts)} `)
+    expect(stubReactionsOn(run, 'alpha', ts)).toEqual(atDelivery)
+    expect(run.stub('alpha').calls.reactionsAdd.map((c) => c.name)).not.toContain(DEFAULT_ACK_REACTION)
+
+    // Alpha's first reply removes what is showing: the Delivered Reaction, or with Off the Queued Reaction.
+    const reply = await run.callTool('alpha', 'reply', { chat_id: ownChannel('alpha'), message_id: ts, text: 'answer' })
+    expect(reply.isError).toBe(false)
+    await until(() => stubReactionsOn(run, 'alpha', ts).length > atDelivery.length)
+    await run.acksSettled()
+    expect(stubReactionsOn(run, 'alpha', ts)).toEqual([...atDelivery, atReply])
+    expect(run.logsOf(MESSAGE_DELIVERED)).toEqual(delivered)
+    expect(run.slackPosts().map((c) => {
+      const { channel, text } = c.args as { channel?: string; text?: string }
+      return { channel, text }
+    })).toEqual([{ channel: ownChannel('alpha'), text: 'answer' }])
+    expect(run.stub('bravo').calls.reactionsAdd).toEqual([])
+    expect(run.stub('bravo').calls.reactionsRemove).toEqual([])
+    expect(run.queued('bravo')).toEqual([])
+    assertNoLeak(run.captured())
   })
 })
 

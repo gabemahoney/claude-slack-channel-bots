@@ -5,8 +5,8 @@
  * `buildChangePlan` classifies a candidate configuration against the applied
  * one, persona by persona and setting by setting, in the terms of the
  * table: added, removed, destructively modified, modified in place, changed
- * credentials, next-launch changes (own or inherited) and unchanged, plus the
- * changed server-wide settings. A persona's section settings are classified
+ * credentials, next-launch changes (the `NEXT_LAUNCH_SETTINGS`, own or
+ * inherited) and unchanged, plus the changed server-wide settings. A persona's section settings are classified
  * by the candidate's section in force: a change to the section the
  * candidate's switch does not select is recorded, with no effect, and a change of the switch has a line of its own
  * (`modeSwitchLine`). The reload detection tick builds it every
@@ -241,11 +241,21 @@ export type RecordedSectionKey = (typeof RECORDED_SECTION_KEYS)[number]
 /** The server-wide setting that picks the channel mode; it has a preview line of its own. */
 export const MODE_SWITCH_SETTING = 'allow_invited_channels'
 
-/** The settings that take effect at the persona's next launch, in the order they are reported. */
-export const NEXT_LAUNCH_SETTINGS = ['claude_config_dir'] as const
+/**
+ * The settings that take effect at the persona's next launch (the reaction
+ * keys at its next launch or the next server start, whichever comes first),
+ * in the order they are reported.
+ */
+export const NEXT_LAUNCH_SETTINGS = ['claude_config_dir', 'queued_ack_reaction', 'ack_reaction'] as const
 
 /** A setting that takes effect at the persona's next launch, set on the persona or inherited. */
 export type NextLaunchSetting = (typeof NEXT_LAUNCH_SETTINGS)[number]
+
+const NEXT_LAUNCH_SETTING_SET: ReadonlySet<string> = new Set<string>(NEXT_LAUNCH_SETTINGS)
+
+function isNextLaunchSetting(name: string): name is NextLaunchSetting {
+  return NEXT_LAUNCH_SETTING_SET.has(name)
+}
 
 /** An added persona. */
 export interface AddedPersonaChange extends ChangePlanPersonaRef {
@@ -347,7 +357,10 @@ export interface NextLaunchPersonaChange extends ChangePlanPersonaRef {
   configDirUnresolvable?: ConfigDirUnresolvable
 }
 
-/** A persona an inherited default reaches: its reference, and for `claude_config_dir` whether the new directory stops it. */
+/**
+ * A persona an inherited next-launch default (`NEXT_LAUNCH_SETTINGS`) reaches:
+ * its reference, and for `claude_config_dir` whether the new directory stops it.
+ */
 export interface InheritingPersonaRef extends ChangePlanPersonaRef {
   /** See `NextLaunchPersonaChange.configDirUnresolvable`; only for `claude_config_dir`. */
   configDirUnresolvable?: ConfigDirUnresolvable
@@ -358,10 +371,11 @@ export interface ServerSettingChange {
   /** The top-level key. */
   name: string
   /**
-   * For inherited defaults (`claude_config_dir`, `stop_hook_bootstrap`):
-   * the personas, present in both configurations and not destructively
-   * modified, whose value changes through it, in candidate order. Absent for
-   * any other setting.
+   * For inherited defaults (the `NEXT_LAUNCH_SETTINGS` and
+   * `stop_hook_bootstrap`): the personas, present in both configurations and
+   * not destructively modified, whose Effective value changes through it, in
+   * candidate order; a persona that sets its own value is not listed. Absent
+   * for any other setting.
    */
   inheritedBy?: InheritingPersonaRef[]
   /**
@@ -447,9 +461,6 @@ const SERVER_SETTINGS: readonly string[] = PERSONA_TOP_LEVEL_KEYS.filter((key) =
 
 /** The server-wide settings that hold a path: compared by real path. */
 const SERVER_PATH_SETTING_SET: ReadonlySet<string> = new Set<string>(SERVER_PATH_SETTINGS)
-
-/** The top-level settings a persona inherits when its entry omits them. */
-const INHERITED_DEFAULTS: ReadonlySet<string> = new Set<string>(NEXT_LAUNCH_SETTINGS)
 
 function refOf(persona: Persona): ChangePlanPersonaRef {
   return { key: persona.key, name: persona.name, index: persona.index }
@@ -639,8 +650,9 @@ function configDirsDiffer(applied: PersonaConfig, candidate: PersonaConfig, home
  * - credentials changed: same `credentials_file` by real path, and the
  *   current digest or marker differs from the held one (never in dry run or
  *   with nothing held). May come with in-place changes;
- * - next launch: `claude_config_dir` (by real path)
- *   changed, marked own or inherited (see `nextLaunchChanges`);
+ * - next launch: a `NEXT_LAUNCH_SETTINGS` value (`claude_config_dir` by real
+ *   path, `queued_ack_reaction` and `ack_reaction` by JSON value, Off
+ *   included) changed, marked own or inherited (see `nextLaunchChanges`);
  * - otherwise unchanged.
  *
  * A persona whose effective `claude_config_dir` changed (a next-launch change,
@@ -651,7 +663,7 @@ function configDirsDiffer(applied: PersonaConfig, candidate: PersonaConfig, home
  * is still applied as previewed.
  *
  * Server-wide settings are compared by resolved value, paths by real path. A
- * changed `claude_config_dir` lists the personas
+ * changed `NEXT_LAUNCH_SETTINGS` key lists the personas
  * that inherit the change. A changed `allow_invited_channels` (absent and
  * `false` are the same value) carries the mode it turns on and every persona
  * present in both configurations. `noEffectiveChange` holds
@@ -770,7 +782,7 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
       plan.settings.push({ name, inheritedBy })
       continue
     }
-    if (!INHERITED_DEFAULTS.has(name)) {
+    if (!isNextLaunchSetting(name)) {
       plan.settings.push({ name })
       continue
     }
@@ -923,14 +935,62 @@ function addedLine(p: AddedPersonaChange): string {
 }
 
 /**
- * A next-launch effect. A changed `claude_config_dir` (compared by real path,
- * and the session label is a hash of that real path) makes the next launch
- * fresh, so the conversation is not resumed.
+ * Which line a next-launch clause is on: a persona's own line (`its`) or a
+ * top-level setting's line for the personas inheriting it (`each one's`).
  */
-function nextLaunchEffect(settings: readonly string[], whose: 'its' | "each one's"): string {
-  return settings.includes('claude_config_dir')
-    ? `takes effect at ${whose} next launch, which starts fresh (the conversation is not resumed), instance kept until then`
-    : `takes effect at ${whose} next launch, instance kept`
+export type NextLaunchLine = 'own' | 'top-level'
+
+/** The clause groups of the `NEXT_LAUNCH_SETTINGS`: each setting's effect is worded by its group. */
+type NextLaunchClauseGroup = 'claude_config_dir' | 'reactions'
+
+/** The one clause group of each next-launch setting. */
+const NEXT_LAUNCH_CLAUSE_GROUP: Record<NextLaunchSetting, NextLaunchClauseGroup> = {
+  claude_config_dir: 'claude_config_dir',
+  queued_ack_reaction: 'reactions',
+  ack_reaction: 'reactions',
+}
+
+function nextLaunchWhose(line: NextLaunchLine): string {
+  return line === 'own' ? 'its' : "each one's"
+}
+
+/**
+ * Each group's clause. A changed `claude_config_dir` (compared by real path,
+ * and the session label is a hash of that real path) makes the next launch
+ * fresh, so the conversation is not resumed. The reactions are added by the
+ * server, not the instance, so a server start applies them too.
+ */
+const NEXT_LAUNCH_CLAUSES: Record<NextLaunchClauseGroup, (line: NextLaunchLine) => string> = {
+  claude_config_dir: (line) =>
+    `takes effect at ${nextLaunchWhose(line)} next launch, which starts fresh (the conversation is not resumed), instance kept until then`,
+  reactions: (line) =>
+    `takes effect at ${nextLaunchWhose(line)} next launch or the next server start, whichever comes first, instance kept`,
+}
+
+/**
+ * The effect clause of a next-launch setting on `line`, as the preview words
+ * it: the one builder of these clauses, so tests build their expected lines
+ * from it. Pure.
+ */
+export function nextLaunchClause(setting: NextLaunchSetting, line: NextLaunchLine): string {
+  return NEXT_LAUNCH_CLAUSES[NEXT_LAUNCH_CLAUSE_GROUP[setting]](line)
+}
+
+/**
+ * A persona's own next-launch settings, split by clause group: one entry per
+ * group, groups in `NEXT_LAUNCH_SETTINGS` order of their first setting, each
+ * group's settings in that order.
+ */
+function nextLaunchGroups(
+  settings: readonly NextLaunchSetting[],
+): Array<{ group: NextLaunchClauseGroup; settings: NextLaunchSetting[] }> {
+  const groups = new Map<NextLaunchClauseGroup, NextLaunchSetting[]>()
+  for (const setting of NEXT_LAUNCH_SETTINGS) {
+    if (!settings.includes(setting)) continue
+    const group = NEXT_LAUNCH_CLAUSE_GROUP[setting]
+    groups.set(group, [...(groups.get(group) ?? []), setting])
+  }
+  return [...groups].map(([group, members]) => ({ group, settings: members }))
 }
 
 /**
@@ -969,11 +1029,12 @@ function modifiedLine(
   if (inPlace !== undefined) {
     effects.push(`${inPlace.settings.join(', ')} changed: applied in place immediately, instance kept`)
   }
-  if (nextLaunch !== undefined && nextLaunch.own.length > 0) {
-    const warning = nextLaunch.own.includes('claude_config_dir')
-      ? configDirWarning(nextLaunch.configDirUnresolvable, 'at that launch')
-      : ''
-    effects.push(`${nextLaunch.own.join(', ')} changed: ${nextLaunchEffect(nextLaunch.own, 'its')}${warning}`)
+  if (nextLaunch !== undefined) {
+    for (const { group, settings } of nextLaunchGroups(nextLaunch.own)) {
+      const warning =
+        group === 'claude_config_dir' ? configDirWarning(nextLaunch.configDirUnresolvable, 'at that launch') : ''
+      effects.push(`${settings.join(', ')} changed: ${NEXT_LAUNCH_CLAUSES[group]('own')}${warning}`)
+    }
   }
   if (credentials !== undefined) effects.push(credentialsEffect(credentials))
   return effects.length === 0 ? undefined : `${personaRef(ref)}: ${effects.join('; ')}.`
@@ -1051,8 +1112,10 @@ export function recordedLine(p: Pick<RecordedPersonaChange, 'name' | 'key' | 'fi
  * setting: the switch (`modeSwitchLine`), only the CLI
  * (`CLI_RECORD_SETTINGS`), both the CLI and the running server
  * (`CLI_RECORD_AND_SERVER_START_SETTINGS`), or only the server (every other
- * setting: from the next server start or, for an inherited default, at each
- * inheriting persona's next launch). Pure.
+ * setting: from the next server start or, for an inherited next-launch
+ * default, at each inheriting persona's next launch, the reaction keys at its
+ * next launch or the next server start, whichever comes first, worded by
+ * `nextLaunchClause`). Pure.
  */
 function settingLine(s: ServerSettingChange): string {
   if (s.name === MODE_SWITCH_SETTING && s.mode !== undefined) return modeSwitchLine(s.mode, s.personas ?? [])
@@ -1069,10 +1132,12 @@ function settingLine(s: ServerSettingChange): string {
   if (CLI_RECORD_AND_SERVER_START_SETTINGS.has(s.name)) {
     return `${prefix} ${recorded}, the CLI takes it from the record from then on, and the running server uses it from its next start.`
   }
-  if (s.inheritedBy === undefined) return `${prefix} ${recorded} and takes effect at the next server start after that.`
+  if (s.inheritedBy === undefined || !isNextLaunchSetting(s.name)) {
+    return `${prefix} ${recorded} and takes effect at the next server start after that.`
+  }
   if (s.inheritedBy.length === 0) return `${prefix} ${recorded}; no persona inherits it, so no instance is affected.`
   const who = s.inheritedBy.map((p) => renderPersonaRef(p.name, p.key)).join(', ')
-  return `${prefix} inherited by ${who}; ${nextLaunchEffect([s.name], "each one's")}${inheritedConfigDirWarnings(s.inheritedBy)}.`
+  return `${prefix} inherited by ${who}; ${nextLaunchClause(s.name, 'top-level')}${inheritedConfigDirWarnings(s.inheritedBy)}.`
 }
 
 /**

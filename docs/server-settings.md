@@ -4,7 +4,7 @@ The top-level `config.json` settings that apply to the whole server, the environ
 
 ## Server-wide settings
 
-These top-level fields apply to the whole server. Confirmed changes take effect at the next server start, with exceptions: `allow_invited_channels` applies in place at once; `claude_config_dir` applies at each inheriting persona's next launch; `stop_hook_bootstrap` applies immediately to each inheriting persona; and the CLI reads `stop_timeout`, `exit_timeout` and `agent_director_call_timeout_ms` from the confirmed record at once. See [Reload](reload.md#reload).
+These top-level fields apply to the whole server. Confirmed changes take effect at the next server start, with exceptions: `allow_invited_channels` applies in place at once; `claude_config_dir` applies at each inheriting persona's next launch; `queued_ack_reaction` and `ack_reaction` apply at each inheriting persona's next launch or the next server start, whichever comes first; `stop_hook_bootstrap` applies immediately to each inheriting persona; and the CLI reads `stop_timeout`, `exit_timeout` and `agent_director_call_timeout_ms` from the confirmed record at once. See [Reload](reload.md#reload).
 
 | Field | Type | Default | Description |
 |---|---|---|---|
@@ -46,7 +46,7 @@ With the delivered reaction off, the queued reaction stays after delivery until 
 
 CSCB removes the queued reaction before adding the delivered reaction. Setting both names alike keeps one reaction through both stages; dropped messages and injected messages get neither. The first successful `reply` text post or file upload carrying the original `message_id` clears that persona's actual stage without delaying the rest of the reply.
 
-Both settings take effect only at server startup after a [confirmed change](reload.md#what-a-confirmation-applies). Outstanding work retains its original queued name across restarts and setting changes, including when queued feedback is restored after reconnect; its delivered stage uses the persona's delivered reaction in force at delivery. A message accepted while the persona's queued reaction was off stays without one, including after a restart.
+A [confirmed change](reload.md#what-a-confirmation-applies) to either setting, the persona's own or inherited, takes effect at the persona's next launch or the next server start, whichever comes first, with its instance kept. Outstanding work retains its original queued name across restarts and setting changes, including when queued feedback is restored after reconnect; its delivered stage uses the persona's delivered reaction in force at delivery. A message accepted while the persona's queued reaction was off stays without one, including after a restart.
 
 A reply before delivery suppresses later stages: early replies are remembered for 24 hours and pending/completed reaction tracking lasts 30 days in memory. Restart loses reply suppression, so already answered retained work can acquire a reaction again. For missing or lingering reactions, see [Troubleshooting](troubleshooting.md#troubleshooting).
 

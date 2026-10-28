@@ -389,6 +389,10 @@ Offer these only if the operator wants to override the top-level defaults
   (`--console` for a Console account.) If a persona doesn't come up because
   its `claude_config_dir` can't be resolved, point to the debugging skill's
   `persona-config-dir-unresolvable` entry.
+- **`queued_ack_reaction`** / **`ack_reaction`**: the persona's own queued or
+  delivered reaction, an emoji name, or `false` to turn that reaction off for
+  this persona; unset uses the server-wide value (Step 6). See
+  `docs/configuration.md`'s `### Persona fields`.
 - **`stop_hook_bootstrap`**: boolean compatibility setting; `false` turns Slack
   reply reminders off for this persona. Confirmed changes apply immediately
   and keep its running session. See [Slack reply reminders](../../docs/bots.md#slack-reply-reminders).
@@ -482,7 +486,10 @@ in each persona's Slack workspace, including when using the defaults: queued
 `beehive`, delivered `spinthinking`. **Custom emoji must exist in the Slack
 workspace before configuring them.** `spinthinking` is custom. If a name is
 unavailable, have the operator add it in Slack or choose an available name.
-Both settings require a server start after confirmation; see
+A confirmed change to either setting reaches each persona that doesn't set its
+own value, at its next launch or the next server start, whichever comes first
+(a plain `stop` and `start`
+applies it; no `clean_restart` is needed); see
 [Acknowledgement reactions](../../docs/server-settings.md#acknowledgement-reactions).
 
 The channel-mode switch, `allow_invited_channels`, is a server-wide setting
@@ -595,8 +602,9 @@ changed: turns <mode> mode on, applied in place at once, from the next event,
 tool call, prompt and notice, for …`, naming the mode it turns on and every
 persona it affects. See `docs/channel-modes.md`'s `## Turning fungible mode on or off`.
 
-A change to another server-wide setting, such as `port`, is recorded when
-confirmed and takes effect at the next server start (`docs/reload.md` `## When next-launch and server-wide
+A change to most other server-wide settings, such as `port`, is recorded when
+confirmed and takes effect at the next server start (Step 6 says when the
+reactions do; `docs/reload.md` `## When next-launch and server-wide
 changes take effect`). `append_system_prompt_file` and `system_prompt_mode` from Step 7
 are part of the agent-director template the server registers once, at start.
 On a running server, a confirmation doesn't change that template: every

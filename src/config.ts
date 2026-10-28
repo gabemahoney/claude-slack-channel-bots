@@ -615,7 +615,10 @@ export interface Persona {
 export interface PersonaConfig extends ServerSettings {
   /** In file order. */
   personas: Persona[]
-  /** Startup-only acknowledgement settings, with defaults applied. */
+  /**
+   * The acknowledgement reactions' top-level defaults, with defaults applied:
+   * each persona inherits them where its entry sets none (`Persona`).
+   */
   queued_ack_reaction?: string
   ack_reaction?: string
   reply_chunk_limit: number

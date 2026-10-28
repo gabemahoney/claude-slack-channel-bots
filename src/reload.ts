@@ -629,10 +629,13 @@ export interface ReloadControllerDeps {
  * so the channel mode every consumer reads (`channelModeOf`) is the
  * confirmed one from the next event, tool call, prompt and notice, and it
  * always matches the mode `applied`'s personas were resolved in. The
- * top-level `claude_config_dir` and `stop_hook_bootstrap` are not held back
- * by this either: they act only as inherited defaults, already resolved into
- * each of `applied`'s personas. The config directory applies at the next
- * launch; the legacy reminder opt-out applies immediately. The one place the server derives what it runs from an
+ * top-level `claude_config_dir`, `stop_hook_bootstrap`, `queued_ack_reaction`
+ * and `ack_reaction` are not held back by this either: they act only as
+ * inherited defaults, already resolved into each of `applied`'s personas'
+ * Effective values, so the start-time top-level values are not what a
+ * persona uses after its next launch. The config directory applies at the
+ * next launch, the reactions at the next launch or the next server start,
+ * whichever comes first; the legacy reminder opt-out applies immediately. The one place the server derives what it runs from an
  * applied configuration: after an apply (the `onApplied` of `main()` in
  * `server.ts`), and for the start bring-up pass (its `startBringUp`), whose
  * `startTime` is the server's start-time configuration. Pure: neither input

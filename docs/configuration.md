@@ -179,7 +179,7 @@ Choose a destination with [channel delivery](#channel-delivery) in mind. If two 
 
 ### Next-launch settings
 
-`claude_config_dir` can be set on a persona or at the top level. A persona's own value wins; the top-level value is the default for every persona without one. Once a change is confirmed, it takes effect at the persona's next launch (see [When next-launch and server-wide changes take effect](reload.md#when-next-launch-and-server-wide-changes-take-effect)).
+`claude_config_dir`, `queued_ack_reaction` and `ack_reaction` can be set on a persona or at the top level. A persona's own value (for a reaction, `false` included) wins; the top-level value is the default for every persona without one. A confirmed `claude_config_dir` change takes effect at the persona's next launch, as below; a confirmed reaction change at its next launch or the next server start, whichever comes first, with the instance kept (see [When next-launch and server-wide changes take effect](reload.md#when-next-launch-and-server-wide-changes-take-effect)).
 
 **`claude_config_dir`** is the Claude config directory the persona's instance launches with (`CLAUDE_CONFIG_DIR`), so each persona can authenticate as a different Claude account. Populate each directory before the persona first launches:
 

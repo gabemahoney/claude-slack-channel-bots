@@ -5709,6 +5709,7 @@ line among them.
 | `…: stop_hook_bootstrap changed: applied in place immediately, instance kept.` | The persona's own reminder setting changed. Subsequent checks use the confirmed value, keeping its running session. |
 | `…: claude_config_dir changed: takes effect at its next launch, which starts fresh (the conversation is not resumed), instance kept until then.` | The persona's own `claude_config_dir` changed (by real path). The running instance is kept; its next launch uses the new directory and starts a new conversation. A reminder-setting change alongside it has its own immediate in-place effect. |
 | `…: claude_config_dir changed: …, instance kept until then; but at that launch it cannot come up: claude_config_dir cannot be resolved to a real path (<errno>).` | A warning: the new directory can't be resolved now, with the same check and wording as an added persona's (`(<errno>: a symlink on its path points to nothing)` for a dangling symlink). It is not a refusal: confirming applies the change, and at the persona's next launch it is held as [`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable) (its Slack connection closed, its launch waiting) until the directory resolves. The same warning ends a changed top-level `claude_config_dir` line, naming the inheriting personas it stops (`; but at that launch "<name>" (key=<key>), … cannot come up: …`), and a `DESTRUCTIVE:` line whose persona's `claude_config_dir` changed too (`; but it cannot come up: …`; that persona is held when it is brought up at the confirmation). Fix the directory, or the setting, before confirming. If the check itself failed, the line ends `; whether it can come up at that launch could not be checked` (see the `cannot check` line below). |
+| `…: queued_ack_reaction changed: takes effect at its next launch or the next server start, whichever comes first, instance kept.` | The persona's own `queued_ack_reaction` changed, to or from `false` included; the same for `ack_reaction`, and both on one persona are one effect, `queued_ack_reaction, ack_reaction changed: …`. The running instance and conversation are kept; the persona uses the new value from its next launch or from the next server start, whichever comes first. |
 | `…: credentials file "<path>" changed: a new connection opens, then the old one closes, instance kept.` | The credentials file's content changed at the same path, and the persona is up. The line names the persona and the path, never a token. |
 | `…: credentials file "<path>" changed: it has no connection yet, so it retries with the new content, instance kept.` | The same, for a persona still retrying its bring-up (Slack unreachable, its working directory unusable, or held for its `claude_config_dir`, see [`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable)). |
 | `…: credentials file "<path>" changed: it is broken by its credentials now, so it will be brought up.` | The same, for a persona that is broken by its credentials: its credentials file is missing, unreadable or invalid, or Slack refused its tokens ([`persona-credentials-refused`](#persona-credentials-refused)). |
@@ -5719,15 +5720,21 @@ line among them.
 | `…: credentials file "<path>" changed; whether it is broken by its credentials now could not be checked.` | A credentials change whose persona's bring-up state couldn't be read (see the `cannot check` line below). With bad content it starts `credentials file "<path>" changed, but it cannot be used (<cause>);`. |
 | `persona "<name>" (key=<key>): <fields> changed in the <declarative or fungible> section: recorded, with no effect until allow_invited_channels selects <declarative or fungible> mode.` | A change to the section the edit's mode doesn't read: `channels` or `permission_prompts` (the declarative section) while the edit is in fungible mode, or `invited` (the fungible section) while it is in declarative mode. `<fields>` lists the changed keys, such as `channels, permission_prompts`. The change is written into the record at the confirmation and does nothing until the switch selects that section; it is never validated until then. The persona isn't counted as modified. |
 | `server-wide setting allow_invited_channels changed: turns <fungible or declarative> mode on, applied in place at once, from the next event, tool call, prompt and notice, for "<name>" (key=<key>), ….` | The channel-mode switch changed. Every persona present before and after the edit is named, in `config.json` order; with none, the line ends `; no persona is affected.` instead. It applies in place at the confirmation, with no restart and every session kept (see [Confirming a pending change](#confirming-a-pending-change)). Writing `false` where the switch was absent is no change. Before turning fungible mode on, review each app's channels and past `unclaimed-channel` lines (see [Turning fungible mode on or off](../../docs/channel-modes.md#turning-fungible-mode-on-or-off)). |
-| `server-wide setting <name> changed: once applied, it is recorded and takes effect at the next server start after that.` | A top-level setting such as `port` or `bind`. |
+| `server-wide setting <name> changed: once applied, it is recorded and takes effect at the next server start after that.` | A top-level setting such as `port` or `bind`. Never `queued_ack_reaction` or `ack_reaction`, which have their own lines below. |
 | `server-wide setting <name> changed: once applied, it is recorded, and the CLI takes it from the record from then on (the running server does not use it).` | `stop_timeout` or `exit_timeout`, which only the CLI uses. |
 | `server-wide setting <name> changed: once applied, it is recorded, the CLI takes it from the record from then on, and the running server uses it from its next start.` | `agent_director_call_timeout_ms`, which both the CLI and the server use. |
 | `server-wide setting stop_hook_bootstrap changed: inherited by "<name>" (key=<key>), …; applied in place immediately, instance kept.` | The listed personas inherit the changed reminder default; subsequent checks use it. |
 | `server-wide setting claude_config_dir changed: inherited by "<name>" (key=<key>), …; takes effect at each one's next launch, which starts fresh (the conversation is not resumed), instance kept until then.` | The top-level `claude_config_dir` changed; each listed persona's next launch starts a new conversation. |
-| `server-wide setting <name> changed: once applied, it is recorded; no persona inherits it, so no instance is affected.` | The top-level `claude_config_dir` or `stop_hook_bootstrap` changed, but every persona sets its own value. |
+| `server-wide setting <name> changed: inherited by "<name>" (key=<key>), …; takes effect at each one's next launch or the next server start, whichever comes first, instance kept.` | The top-level `queued_ack_reaction` or `ack_reaction` changed. Each listed persona inherits it and uses the new value from its next launch or from the next server start, whichever comes first, keeping its instance and conversation. A persona that sets its own value, or `false`, is not listed. |
+| `server-wide setting <name> changed: once applied, it is recorded; no persona inherits it, so no instance is affected.` | The top-level `claude_config_dir`, `queued_ack_reaction` or `ack_reaction` changed, but every persona sets its own value. |
+| `server-wide setting stop_hook_bootstrap changed: once applied, it is recorded; no persona inherits the change, so no reply reminder is affected.` | The top-level `stop_hook_bootstrap` changed, but every persona sets its own value. |
 
 One persona's effects share one line, joined by `; `, for example
 `persona "bravo" (key=bravo): channels changed: applied in place immediately, instance kept; credentials file "<path>" changed: a new connection opens, then the old one closes, instance kept.`
+A persona's own next-launch effects come one per group: the
+`claude_config_dir` effect (with its warning, if any) first, then the
+reaction effect, for example
+`persona "bravo" (key=bravo): claude_config_dir changed: takes effect at its next launch, which starts fresh (the conversation is not resumed), instance kept until then; ack_reaction changed: takes effect at its next launch or the next server start, whichever comes first, instance kept.`
 
 **Invalid.** When the edit can't be applied, the preview is one line and
 nothing else, and [`reload-invalid`](#reload-invalid) is logged:
@@ -5901,6 +5908,7 @@ for a server start.
 | Preview line | After the confirmation | To carry it out sooner |
 |---|---|---|
 | `claude_config_dir changed` (`takes effect at its next launch`, or a top-level setting `inherited by …`) | Recorded. It reaches each persona at its next launch: when the bot dies (a crash or a failed health check), at a `clean_restart`, at `stop --stop-bots` then `start`, or after a host reboot. A changed `claude_config_dir` makes that launch start a new conversation on the same instance; nothing is deleted, and the old conversation stays in the old directory. | Relaunch the bots: `claude-slack-channel-bots clean_restart`, or `stop --stop-bots` then `start`. Both cut off the bots' current turns. A plain restart reconnects running bots, which is not a launch. |
+| `queued_ack_reaction changed` or `ack_reaction changed` (`takes effect at its next launch or the next server start`, or a top-level setting `inherited by …`) | Recorded. The persona uses the new value from its next launch or from the next server start, whichever comes first, with its instance and conversation kept. | Restart the server: `claude-slack-channel-bots stop && claude-slack-channel-bots start`, which needs no relaunch, or `clean_restart`. |
 | `server-wide setting <name> changed: once applied, it is recorded and takes effect at the next server start after that.` | Recorded. The running server keeps the value it started with. | Restart. |
 | `server-wide setting <name> changed: once applied, it is recorded, and the CLI takes it from the record from then on (the running server does not use it).` | `stop_timeout` or `exit_timeout`. The next `stop` or `clean_restart` uses it. | Nothing. |
 | `server-wide setting <name> changed: once applied, it is recorded, the CLI takes it from the record from then on, and the running server uses it from its next start.` | `agent_director_call_timeout_ms`. The next `stop --stop-bots` or `clean_restart` uses it; the running server keeps the value it started with. | Restart, or `clean_restart`. |
@@ -5909,7 +5917,7 @@ Wait for `reload-applied`, then, with the operator's say-so, run
 `claude-slack-channel-bots clean_restart`. It covers every row above: the
 server comes back on the record and every bot is relaunched, resuming its
 conversation except where a changed `claude_config_dir` starts it fresh. When
-no next-launch setting changed,
+no `claude_config_dir` changed (a reaction-only change, for example),
 `claude-slack-channel-bots stop && claude-slack-channel-bots start` is
 enough, and bots keep running undisturbed. The record already holds the
 change, so don't delete it.
@@ -6262,10 +6270,14 @@ or a filesystem that doesn't support syncing a directory).
   later start runs it too. A changed server-wide setting is recorded and takes
   effect at the next start, or for the CLI at once (`stop_timeout`,
   `exit_timeout`), or both: the CLI at once and the server at its next start
-  (`agent_director_call_timeout_ms`), as its preview line says. The
-  exception is `allow_invited_channels`: it takes effect at once, in place,
-  from the next event, tool call, prompt and notice, with every session kept
-  and no lifecycle step for any persona.
+  (`agent_director_call_timeout_ms`). An inherited default follows its
+  preview line: `claude_config_dir` at each inheriting persona's next launch,
+  `queued_ack_reaction` and `ack_reaction` at each inheriting persona's next
+  launch or the next server start, whichever comes first, and
+  `stop_hook_bootstrap` at once. Among the rest, the exception is
+  `allow_invited_channels`: it takes effect at once, in place, from the next
+  event, tool call, prompt and notice, with every session kept and no
+  lifecycle step for any persona.
 - **What happens to personas now:** the apply switches the persona set the
   server runs at once. Message delivery, the up check, the notifier and the
   permission poller read that set at each use. Then:
@@ -6977,8 +6989,11 @@ See [Triage](#triage), [Reading a persona line](#reading-a-persona-line), the [p
 
 **Custom emoji must exist in the Slack workspace before you configure them.**
 `spinthinking` is custom. Check both selected names in each persona's workspace;
-the defaults are queued `beehive` and delivered `spinthinking`. Both settings
-require a server start after a confirmed change; see
+the defaults are queued `beehive` and delivered `spinthinking`. A confirmed
+change to either setting reaches a persona at its next launch or the next
+server start, whichever comes first, so a message accepted since
+`reload-applied` that still gets the old reaction means the persona has had
+neither yet; a message accepted before keeps its original queued reaction. See
 [Acknowledgement reactions](../../docs/server-settings.md#acknowledgement-reactions).
 
 Check the persona's own entry too: its `queued_ack_reaction` or `ack_reaction`
@@ -7036,7 +7051,7 @@ See [`unclaimed-channel`](#unclaimed-channel).
 
 ### Symptom: Permission relay not working
 
-Check that the persona's Slack app has interactivity enabled (Interactivity & Shortcuts → toggle on). Verify the bot is in `check_permission` state (on agent-director 0.16 and 0.17.0 an unanswered prompt shows as `needs_intelligence` once its timeout passes) via `agent-director list --state check_permission,needs_intelligence --label service=cscb` (operator CLI). Inspect `server.log` for `permission-poller:` lines — skipped-tick WARNs at 5+ consecutive skips signal that the poll interval is too tight; increase `agent_director_poll_interval_ms` in `config.json` and apply the change (see [Reload](../../docs/reload.md#reload)); like every server-wide setting but the switch `allow_invited_channels`, which applies at once, it takes effect at the next server start.
+Check that the persona's Slack app has interactivity enabled (Interactivity & Shortcuts → toggle on). Verify the bot is in `check_permission` state (on agent-director 0.16 and 0.17.0 an unanswered prompt shows as `needs_intelligence` once its timeout passes) via `agent-director list --state check_permission,needs_intelligence --label service=cscb` (operator CLI). Inspect `server.log` for `permission-poller:` lines — skipped-tick WARNs at 5+ consecutive skips signal that the poll interval is too tight; increase `agent_director_poll_interval_ms` in `config.json` and apply the change (see [Reload](../../docs/reload.md#reload)); like most server-wide settings, it takes effect at the next server start (see [Next-launch and server-wide settings](#next-launch-and-server-wide-settings) for the ones that don't).
 
 ### Symptom: A permission prompt or notice doesn't arrive
 
@@ -7151,7 +7166,7 @@ A bot also starts a new conversation, by design, when its session no longer matc
 
 ### Symptom: Session crashes on resume with "sandbox required but unavailable"
 
-This is a known regression in certain Claude Code releases (e.g. v2.1.120) where `--resume` triggers a sandbox check that fails in headless environments. Set `resume_enabled: false` in `config.json`, apply the change and restart the server (`resume_enabled`, like every server-wide setting but `allow_invited_channels`, takes effect at the next start; see [Reload](../../docs/reload.md#reload)) to disable `--resume` entirely — the bot will always start a fresh Claude session instead of resuming a prior conversation, both on startup and on runtime auto-restart:
+This is a known regression in certain Claude Code releases (e.g. v2.1.120) where `--resume` triggers a sandbox check that fails in headless environments. Set `resume_enabled: false` in `config.json`, apply the change and restart the server (`resume_enabled`, like most server-wide settings, takes effect at the next start; see [Reload](../../docs/reload.md#reload)) to disable `--resume` entirely — the bot will always start a fresh Claude session instead of resuming a prior conversation, both on startup and on runtime auto-restart:
 
 ```json
 {

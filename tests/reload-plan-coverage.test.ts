@@ -117,13 +117,9 @@ const CHANNEL_FIELD_SETTING: Record<string, string> = { id: 'channels', delivery
 /**
  * Persona fields that no plan class compares on purpose: a change to one is
  * rightly `no effective change` (`name` is destructive, so it is not here).
- *
- * Temporary: `queued_ack_reaction` and `ack_reaction` are listed only until
- * Task 3 (`t2.dtm.wm.p4`) classifies them as next-launch settings in
- * `NEXT_LAUNCH_SETTINGS`; that Task must then remove both from this list.
- * Their listing here is a sequencing bridge, not a claim about their effect.
+ * There are none: every persona field's change has an effect.
  */
-const UNCOMPARED_PERSONA_FIELDS: readonly string[] = ['queued_ack_reaction', 'ack_reaction']
+const UNCOMPARED_PERSONA_FIELDS: readonly string[] = []
 
 /**
  * Every leaf field of a persona entry, named as the plan names its setting:
@@ -161,28 +157,28 @@ describe('every persona field the loader accepts is classified', () => {
     const all = [...Object.values(CLASSES).flat(), ...UNCOMPARED_PERSONA_FIELDS]
     expect(all.filter((setting, i) => all.indexOf(setting) !== i)).toEqual([])
   })
+
+  // The preview reports a persona's own next-launch settings in
+  // NEXT_LAUNCH_SETTINGS order, so the order is part of what it shows.
+  // Settings added between these keys do not change it.
+  test('the next-launch settings list claude_config_dir first and queued_ack_reaction before ack_reaction', () => {
+    const order: readonly string[] = NEXT_LAUNCH_SETTINGS
+    expect(order[0]).toBe('claude_config_dir')
+    expect(order).toContain('queued_ack_reaction')
+    expect(order).toContain('ack_reaction')
+    expect(order.indexOf('queued_ack_reaction')).toBeLessThan(order.indexOf('ack_reaction'))
+  })
 })
 
 describe('every top-level key the loader accepts is compared', () => {
   // A top-level key is a persona default when a persona entry accepts it too:
   // the persona inherits it when its entry omits it. When this fails, a key
-  // both levels accept needs an inherited-default rule, with either an
-  // immediate reminder update or a next-launch directory change. The two
-  // reaction keys are persona defaults the plan does not yet classify; they
-  // are listed below only until Task 3 (t2.dtm.wm.p4) adds them to
-  // NEXT_LAUNCH_SETTINGS, which must then remove them from this expectation.
-  test('the persona defaults are the next-launch directory and immediate reminder settings', () => {
+  // both levels accept needs an inherited-default rule: either a next-launch
+  // setting in NEXT_LAUNCH_SETTINGS or the immediate reminder update.
+  test('the persona defaults are the next-launch settings and the immediate reminder setting', () => {
     const entryKeys = new Set<string>(PERSONA_ENTRY_KEYS)
     const defaults = PERSONA_TOP_LEVEL_KEYS.filter((key) => entryKeys.has(key))
-    expect([...defaults].sort()).toEqual(
-      [
-        ...NEXT_LAUNCH_SETTINGS,
-        'stop_hook_bootstrap',
-        // Temporary until Task 3 (t2.dtm.wm.p4) classifies them; remove then.
-        'queued_ack_reaction',
-        'ack_reaction',
-      ].sort(),
-    )
+    expect([...defaults].sort()).toEqual([...NEXT_LAUNCH_SETTINGS, 'stop_hook_bootstrap'].sort())
     expect(IN_PLACE_SETTINGS).toContain('stop_hook_bootstrap')
   })
 
@@ -370,6 +366,24 @@ describe('a persona change is classified by the section in force when both confi
     ],
     ['fungible: a working_directory change', FUNGIBLE_TOP, {}, { working_directory: '~/moved-work' }, 'destructive', 'working_directory'],
     ['fungible: a stop_hook_bootstrap change', FUNGIBLE_TOP, {}, { stop_hook_bootstrap: false }, 'inPlace', 'stop_hook_bootstrap'],
+    ['declarative: an own ack_reaction change', DECLARATIVE_TOP, {}, { ack_reaction: 'eyes' }, 'nextLaunch', 'ack_reaction'],
+    ['fungible: an own ack_reaction change', FUNGIBLE_TOP, {}, { ack_reaction: 'eyes' }, 'nextLaunch', 'ack_reaction'],
+    [
+      'declarative: an own queued_ack_reaction change to Off',
+      DECLARATIVE_TOP,
+      {},
+      { queued_ack_reaction: false },
+      'nextLaunch',
+      'queued_ack_reaction',
+    ],
+    [
+      'fungible: an own queued_ack_reaction change to Off',
+      FUNGIBLE_TOP,
+      {},
+      { queued_ack_reaction: false },
+      'nextLaunch',
+      'queued_ack_reaction',
+    ],
   ])('%s lands in its class', (_label, top, before, after, cls, setting) => {
     expect(PLAN_CLASSES[cls] as readonly string[]).toContain(setting)
     expect(channelModeOf(parse(input(top, after)))).toBe(channelModeOf(parse(input(top, before))))
