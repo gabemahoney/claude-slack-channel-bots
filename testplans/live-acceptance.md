@@ -1959,11 +1959,7 @@ conversation history is best effort.
 
 D sets no `claude_config_dir`, like A, B and C, so D launches with the same
 effective config directory the start already prepared. Don't give D one:
-these checks don't cover it. If a run does, the apply rewrites the
-agent-director template's memory-read rules before D is brought up (one
-`[slack] template refresh:` line). If that line says `failed`, expect a
-permission prompt for each of D's memory reads and note them; they don't
-fail these checks.
+these checks don't cover it.
 
 ### Check 25: a persona added with the wizard on the running server comes up after the confirmation, with no restart
 

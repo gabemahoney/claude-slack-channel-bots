@@ -5917,13 +5917,11 @@ design; saving, restarting and rebooting apply nothing.
    credentials files, the change is applied: the record is rewritten with
    `config.json`'s bytes first. Then removed and destructively modified
    personas are torn down, changed routing settings are updated in place and
-   personas whose credentials file changed are reconnected. The agent-director
-   template's memory-read rules are rewritten when the set of config
-   directories changed. Last, added and destructively modified personas, and
-   personas broken by their credentials whose credentials file changed, are
-   brought up.
-   Otherwise nothing is applied and
-   [`reload-stale-confirmation`](#reload-stale-confirmation) is logged.
+   personas whose credentials file changed are reconnected. Last, added and
+   destructively modified personas, and personas broken by their credentials
+   whose credentials file changed, are brought up. Otherwise nothing is
+   applied and [`reload-stale-confirmation`](#reload-stale-confirmation) is
+   logged.
 5. Watch `server.log` for the outcome:
 
    ```sh
@@ -6025,18 +6023,20 @@ For a reaction-only change,
 enough, and bots keep running undisturbed. The record already holds the
 change, so don't delete it.
 
-**Memory-note reads.** When a confirmed change alters the set of Claude
-config directories the personas use, the server rewrites the agent-director
-template's memory-read rules, logging
-`[slack] template refresh: rewrote the agent-director template '<name>' with the memory-read rules of the applied config directories (<n> rule(s)); its other arguments are the start's`.
-If that fails, it logs
-`[slack] template refresh: refreshing the agent-director template '<name>' failed (<detail>); its memory-read rules stay as last installed until the config directories change again or the server restarts`.
-The change is still applied and no persona is disturbed, but a persona using
-a directory new to the set asks for permission each time it reads its memory
-notes. Nothing retries the rewrite: a later confirmed change that alters the
-set of directories again, or a server restart, rewrites the rules. If the
-failure repeats, check that agent-director is reachable (see
-[Listing instances](#listing-instances)).
+**Memory-note reads.** Each fresh or reuse launch pre-allows the persona to
+read the memory notes in its own config directory and no other; no line is
+logged. A changed `claude_config_dir` takes effect at the persona's next launch.
+Personas sharing a config directory read each other's notes without asking.
+A persona asked to approve a read of its own notes is one of these:
+
+- a resumed conversation (a resume carries no memory-read allowance today);
+- an instance launched by an earlier release, which keeps its old rules
+  until its next launch (`clean_restart` relaunches every bot);
+- a config directory through a symlink (see
+  [Memory-directory reads](../../docs/bots.md#memory-directory-reads)).
+
+A prompt for another persona's notes is expected: deny it unless the
+operator wants that read.
 
 ### I confirmed but nothing happened
 
@@ -6458,17 +6458,14 @@ or a filesystem that doesn't support syncing a directory).
   whose preview said `no effective change`: `config.json`'s bytes differ from
   the record's, but nothing they configure does. A whitespace or key-order
   edit, a setting written out with its default value (`allow_invited_channels`
-  written as `false` included), or an edit made only of recorded changes to
-  the section the mode doesn't read (the preview's
+  written as `false` included), a `claude_config_dir` moved to another path
+  for the same real directory (through a symlink), or an edit made only of
+  recorded changes to the section the mode doesn't read (the preview's
   `recorded, with no effect until …` lines) does this.
 - **Meaning:** The record was rewritten with `config.json`'s bytes, so the two
   match again and nothing is pending. No persona, instance or setting changed.
   The record holds any recorded change, which takes effect only once a
   later confirmed change turns the switch to the mode that reads it.
-  A `claude_config_dir` moved to another path for the same real directory
-  (through a symlink) still logs one `template refresh:` line (see
-  [Memory-note reads](#next-launch-and-server-wide-settings)): the template's
-  rules are written from the path as spelled.
 - **Fix:** None.
 
 ### `reload-stale-confirmation`
@@ -6994,7 +6991,7 @@ Fatal classes you may see:
 - `ad-version-floor-unreadable` — `node_modules/agent-director/dist/version-floor.json` could not be read or parsed, or its `.min_binary_version` is missing or is not a version. This is a packaging defect: check the agent-director npm package installed with CSCB; see the docs/migration.md section "Switching over to agent-director Phase 1". Surfaced by `bun run install-check`; the startup gate itself does not emit this label (it relies on `Client.create()`, which fails differently when the AD package is corrupt).
 - `ad-same-user` — `~/.config/agent-director/state.db` is owned by a different UID than the CSCB process. Run the server as the user that owns `~/.config/agent-director/state.db`; never remove or recreate the file. See the docs/migration.md section "Switching over to agent-director Phase 1".
 - `ad-same-user-stat` — Non-ENOENT stat error on the state DB (permissions, I/O). Investigate the file before re-launching.
-- `ad-template-install` — `client.makeTemplate(...)` rejected the boot-time refresh of the `slack-channel-bot` template. The line names the template and includes agent-director's error name and its description.
+- `ad-template-install` — `client.makeTemplate(...)` rejected the boot-time install of the `slack-channel-bot` template. The line names the template and includes agent-director's error name and its description.
 - `retired-keys-unreadable` — the retired-key record, `retired-keys.json`, exists but can't be read, parsed or validated, so the server doesn't start. See [The retired-key record can't be read or is invalid](#the-retired-key-record-cant-be-read-or-is-invalid).
 - `state-dir-migration` — the start's move of the state directory out of `~/.claude/channels/slack` and `~/.config/cscb` (see [Migration](../../docs/migration.md#migration)) refused to go on: a server of the earlier release is still running on the old directory, or a step of the move failed. Unlike every other class, this entry is written to the `startup-errors.log` of the directory the CLI uses before the move: normally the old directory that holds the configuration or the running server (`~/.claude/channels/slack/startup-errors.log` on a 0.14.0 host, `~/.config/cscb/startup-errors.log` on a 0.15.0 one), or the new directory when that already holds a `config.json` and no old server runs (it must exist, else the stopping step's old directory is used), and the same text goes to stderr. Nothing is lost: what did not move is still in the old directory. Each line and its fix is in [The state directory's location and its move at start](#the-state-directorys-location-and-its-move-at-start).
 

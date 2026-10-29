@@ -2782,10 +2782,9 @@ export async function main(): Promise<void> {
   // closure never depends on declaration order (no temporal dead zone).
   let appliedConfig!: PersonaConfig
   // A confirmed apply's teardowns (step 2, destructive old halves included),
-  // in-place updates (step 3), credentials changes (step 4), template
-  // refresh (step 5) and bring-ups (step 6, recoveries and destructive new
-  // halves included), composed in persona-lifecycle.ts once the bring-up
-  // controller exists (below).
+  // in-place updates (step 3), credentials changes (step 4) and bring-ups
+  // (step 5, recoveries and destructive new halves included), composed in
+  // persona-lifecycle.ts once the bring-up controller exists (below).
   // Declared here for the same reason as appliedConfig; an apply runs only
   // after the start bring-up pass, long after it is set.
   let personaLifecycleOps!: PersonaLifecycle
@@ -2837,7 +2836,6 @@ export async function main(): Promise<void> {
       updateInPlace: (change) => personaLifecycleOps.updateInPlace(change),
       bringUp: (persona, applied, options) => personaLifecycleOps.bringUp(persona, applied, options),
       reconnectCredentials: (persona, applied) => personaLifecycleOps.reconnectCredentials(persona, applied),
-      refreshTemplate: (applied) => personaLifecycleOps.refreshTemplate(applied),
     },
     log: (line) => console.error(line),
     tickDriver: createReloadTickDriver({ log: (line) => console.error(line) }),
@@ -2960,13 +2958,13 @@ export async function main(): Promise<void> {
   // more is started.
   if (shuttingDown) return
 
-  // refresh the slack-channel-bot agent-director template on every
-  // boot, after the persona config is set: its memory-read rules cover the
-  // personas' effective config dirs. Atomic replacement via
+  // install the slack-channel-bot agent-director template on every
+  // boot: its allow holds the reply rule only, and each spawn carries its
+  // persona's own Memory-Read Rule. Atomic replacement via
   // Client.makeTemplate(..., overwrite: true) gives us "ensure post-state"
-  // semantics. Fatal startup error on failure. A confirmed apply's step 5
-  // refreshes its memory-read rules and keeps the rest of what this wrote.
-  const installedTemplate = await installSlackChannelBotTemplate(personaConfig)
+  // semantics. Fatal startup error on failure. A confirmed apply never
+  // rewrites it.
+  await installSlackChannelBotTemplate()
   // A re-check stop may have begun a shutdown during the await above; it has
   // already stopped what it found, so nothing more is started (no poller,
   // no Bun.serve, no scheduler).
@@ -3669,8 +3667,6 @@ export async function main(): Promise<void> {
     forgetReplyReminders: key => replyReminders?.forget(key) ?? Promise.resolve(),
     storageCheck: (persona) => runPersonaStorageCheck(persona, personaNotifier.notify),
     launch: (persona) => spawnForPersona(persona, personaConfig ?? appliedConfig, false),
-    // Step 5 keeps the server-wide arguments the boot install wrote.
-    templateRefresh: { installed: installedTemplate.params, getClient },
   })
 
   // Only a persona that is up may be restarted or relaunched: the health

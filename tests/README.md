@@ -674,9 +674,10 @@ without a permission decision on the pinned Claude version; the existing
 AD waiting, connection, receipt and admission checks remain necessary.
 `real-key-recovery-proof.test.ts` exercises the assertion with production-built
 arguments and canned AD rows, including label-only, identity and malformed
-argument controls; `agent-director-template.test.ts` covers exact build,
-install and refresh arguments, overlay scope and snapshot ordering. Neither
-unit suite establishes effective native permissions after resume.
+argument controls; `agent-director-template.test.ts` covers exact build and
+install arguments, a template carrying the reply rule only, the Memory-Read
+Rule's scope on its derivation, and snapshot ordering. Neither unit suite
+establishes effective native permissions after resume.
 
 Test 32 calls `real_wait_latency_admission` before each of its 20 latency DMs,
 with exactly `33+n-1` prior original inputs for sample `n` (1–20).

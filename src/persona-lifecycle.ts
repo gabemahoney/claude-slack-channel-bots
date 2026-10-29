@@ -4,8 +4,8 @@
  *
  * `createPersonaLifecycle(deps)` composes, over injected dependencies, the
  * operations the reload controller's apply steps fan out to
- * (`ReloadLifecycleOps.teardown`, `.bringUp`, `.reconnectCredentials`,
- * `.updateInPlace` and `.refreshTemplate`, `reload.ts`):
+ * (`ReloadLifecycleOps.teardown`, `.bringUp`, `.reconnectCredentials` and
+ * `.updateInPlace`, `reload.ts`):
  *
  * - **persona teardown** (apply
  * step 2): the server stops everything it runs for one
@@ -125,7 +125,7 @@
  *   notifier's rule for a key no longer applied, and one raised in the
  *   window is written as above. The old half of a destructive
  * modify (a `credentials_file` path or `working_directory` change)
- *   keeps its key applied until step 6 brings its new declaration up, so the
+ *   keeps its key applied until step 5 brings its new declaration up, so the
  *   applied-set guard does not refuse it. Instead:
  *   - its bring-up state and restart timer are cancelled, and its
  *     UNAVAILABLE retry timer stopped, as soon as the teardown is submitted,
@@ -133,7 +133,7 @@
  *     ahead of the teardown for the key (a restart timer's work, a bring-up
  *     retry and its launch) then finds it not up or cancelled and launches
  *     nothing, rather than launching the new declaration only for the
- *     teardown to kill it; from then until step 6 the relaunch gate and
+ *     teardown to kill it; from then until step 5 the relaunch gate and
  *     the up predicate answer not up for it, so no restart, retry or launch
  *     path starts it;
  *   - a notice raised for it between the submit and the turn routes as any
@@ -146,7 +146,7 @@
  *   Dry run: every step runs but the kill, which is skipped with one line,
  *   so no agent-director call is made; the window routes as in a live run.
  *
- * - **apply bring-up** (apply step 6): the start procedure
+ * - **apply bring-up** (apply step 5): the start procedure
  *   for one added persona: the non-persistent-storage check for its
  *   effective config directory only (its warning goes to this persona
  *   alone, held until its client is validated), then the bring-up
@@ -165,7 +165,7 @@
  *
  *   With `{ recovery: true }` it is the recovery bring-up of a persona
  * broken by its credentials whose credentials file changed (
- *   step 6, with or without an instance): decided when it runs, a persona
+ *   step 5, with or without an instance): decided when it runs, a persona
  *   still broken by its credentials first has its bring-up state cancelled,
  *   its connection stopped (a fresh connection and episode latch follow) and
  *   its cached DM conversation forgotten, then goes through the same
@@ -193,7 +193,7 @@
  *   Each line is worded from the persona's state after the attempt (a
  *   persona whose current connection was refused meanwhile is not said to
  *   keep it). A persona broken by its credentials by then is left to step
- *   6's recovery bring-up. Nothing touches another persona; no
+ *   5's recovery bring-up. Nothing touches another persona; no
  *   agent-director call.
  *
  * - **in-place update** (apply step 3): a
@@ -212,14 +212,6 @@
  *   naming what changed. A key no longer applied when the operation runs gets
  *   nothing. Makes no Slack or agent-director call; never rejects. Dry run:
  *   the same.
- *
- * - **template refresh** (step 5): the agent-director template's
- *   memory-read rules rewritten for the applied persona set, its other
- *   arguments kept as the boot install wrote them
- *   (`refreshSlackChannelBotTemplate`, `agent-director-template.ts`). It
- *   belongs to no persona, so it does not go through the serializer. A
- *   failure is logged there and is not fatal; never rejects. Dry run: the
- *   same call, as the boot install makes it in dry run.
  *
  * The four per-persona operations run through the per-persona lifecycle
  * serializer, so each starts only after every operation already
@@ -275,8 +267,7 @@
  * `<outcome>` is the outcome that stands, through `describeKillOutcome`
  * (`src/checked-kill.ts`); each try and each read between tries is logged by
  * the injected kill itself. A credentials change that cannot be used is
- * logged by the bring-up controller (`persona-credentials-change-failed`);
- * the template refresh's one line is `refreshSlackChannelBotTemplate`'s.
+ * logged by the bring-up controller (`persona-credentials-change-failed`).
  *
  * `<settings>` lists the changed setting groups, comma-separated, in the
  * change plan's order (`IN_PLACE_SETTINGS`: `channels`, `delivery`,
@@ -290,8 +281,6 @@
  * SPDX-License-Identifier: MIT
  */
 
-import type { MakeTemplateParams } from 'agent-director'
-import { refreshSlackChannelBotTemplate, type TemplateRefreshResult } from './agent-director-template.ts'
 import {
   AD_ERROR_CLASS_CONFIG,
   AD_ERROR_CLASS_CONFLICT,
@@ -579,19 +568,6 @@ export interface PersonaLifecycleDeps {
    * values), which joins a launch already in flight for it.
    */
   launch: (persona: Persona) => Promise<unknown>
-
-  // --- template refresh (apply step 5) ---
-  /** What the template refresh keeps from the start, and the client it calls. */
-  templateRefresh: {
-    /**
-     * The params the boot install wrote (`installSlackChannelBotTemplate`'s
-     * `params`): the refresh keeps every field but the memory-read rules, so
-     * the start-time server-wide arguments stay until the next start.
-     */
-    installed: MakeTemplateParams
-    /** The agent-director client (production: the singleton `getClient`). */
-    getClient: () => unknown
-  }
 }
 
 /** The lifecycle operations the reload controller's apply steps fan out to. */
@@ -603,7 +579,7 @@ export interface PersonaLifecycle {
    */
   teardown(persona: Persona): Promise<void>
   /**
-   * Apply bring-up of one added persona (apply step 6), with `applied` the
+   * Apply bring-up of one added persona (apply step 5), with `applied` the
    * configuration apply step 1 made current. Resolves with the bring-up
    * outcome once an `up` persona's launch settled. With `options.recovery`,
    * the recovery bring-up of a persona broken by its credentials whose
@@ -620,7 +596,7 @@ export interface PersonaLifecycle {
    * conversation forgotten right before the new connection comes into use.
    * Resolves once
    * its first attempt settled, with `{ kind: 'credentials-broken' }` when it
-   * is broken by its credentials by then (step 6 brings it up instead).
+   * is broken by its credentials by then (step 5 brings it up instead).
    */
   reconnectCredentials(persona: Persona, applied: PersonaConfig): Promise<PersonaCredentialsChangeResult>
   /**
@@ -630,13 +606,6 @@ export interface PersonaLifecycle {
    * Resolves once done; never rejects.
    */
   updateInPlace(change: InPlaceApplyInput): Promise<void>
-  /**
-   * Template refresh (apply step 5): the agent-director template's
-   * memory-read rules for `applied`'s personas, its other arguments as the
-   * boot install wrote them. Not serialized (it belongs to no persona).
-   * Resolves once the call settled, successful or not; never rejects.
-   */
-  refreshTemplate(applied: PersonaConfig): Promise<TemplateRefreshResult>
 }
 
 /**
@@ -1303,10 +1272,5 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
     bringUp: (persona, applied, options) => deps.serialize(persona.key, () => runBringUp(persona, applied, options)),
     reconnectCredentials: (persona, applied) => deps.serialize(persona.key, () => runReconnectCredentials(persona, applied)),
     updateInPlace: (change) => deps.serialize(change.persona.key, () => runUpdateInPlace(change)),
-    refreshTemplate: (applied) =>
-      refreshSlackChannelBotTemplate(applied, deps.templateRefresh.installed, {
-        getClient: deps.templateRefresh.getClient,
-        log,
-      }),
   }
 }

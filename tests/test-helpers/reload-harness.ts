@@ -80,7 +80,6 @@ import type { SpawnParams } from 'agent-director'
 import { _resetAckTracker, consumeAck, createDeliveryAckCallback, createQueuedAckCallback, forgetPersonaAcks } from '../../src/ack-tracker.ts'
 import { _resetReactionsInForce, forgetReactionsInForce, reactionsInForceOf, recordReactionsInForce } from '../../src/reactions-in-force.ts'
 import { resetClientForTests, setClientForTests } from '../../src/agent-director-client.ts'
-import { buildTemplateParams, type TemplateRefreshResult } from '../../src/agent-director-template.ts'
 import { createLaunchPromptPreparer, operatorPromptFileProblem } from '../../src/bot-system-prompt.ts'
 import { bindConflictNotice, createConflictLatch, type ConflictLatch } from '../../src/conflict-latch.ts'
 import { createKillFailureAlerts, createPersonaEpisodes, type KillFailureAlerts } from '../../src/persona-episodes.ts'
@@ -316,11 +315,8 @@ export function createManualTickDriver(): ManualTickDriver {
 // Lifecycle recorder
 // ---------------------------------------------------------------------------
 
-/**
- * A lifecycle call the recorder saw: a per-persona one, or apply step 5's
- * `template-refresh`, which belongs to no persona (its record's key is `''`).
- */
-export type ReloadLifecycleOp = 'bring-up' | 'launch' | 'teardown' | 'reconnect' | 'update-in-place' | 'template-refresh'
+/** A per-persona lifecycle call the recorder saw. */
+export type ReloadLifecycleOp = 'bring-up' | 'launch' | 'teardown' | 'reconnect' | 'update-in-place'
 
 /**
  * What caused it: the start pass (`start`), the bring-up controller's own
@@ -332,9 +328,6 @@ export type ReloadLifecycleOp = 'bring-up' | 'launch' | 'teardown' | 'reconnect'
  */
 export type ReloadLifecycleVia = 'start' | 'retry' | 'apply' | 'restart' | 'unavailable-retry'
 
-/** The key of a `template-refresh` record and timeline entry: it belongs to no persona. */
-export const TEMPLATE_REFRESH_KEY = ''
-
 /** One lifecycle call, in call order. Holds no token. */
 export interface ReloadLifecycleRecord {
   readonly op: ReloadLifecycleOp
@@ -345,7 +338,7 @@ export interface ReloadLifecycleRecord {
   /** In-place update only: the changed settings the controller passed (`InPlaceApplyInput.settings`), in its order. */
   readonly settings?: readonly InPlaceSetting[]
   /**
-   * Apply bring-up only, and only when set: the step-6 recovery bring-up of a
+   * Apply bring-up only, and only when set: the step-5 recovery bring-up of a
    * persona broken by its credentials whose credentials file changed (the
    * controller passed `{ recovery: true }`). Absent for an
    * added persona's bring-up, so its record compares as before.
@@ -369,12 +362,6 @@ export interface ReloadLifecycleRecord {
    * set once resolved.
    */
   restart?: LaunchSessionResult
-  /**
-   * `template-refresh` only, with the real composition: how the refresh
-   * settled (`refreshSlackChannelBotTemplate`'s result). Absent for the
-   * stand-in, which calls nothing.
-   */
-  refresh?: TemplateRefreshResult
 }
 
 export interface ReloadLifecycleRecorder {
@@ -408,40 +395,18 @@ export interface ReloadLifecycleRecorder {
    */
   hold(op: LifecycleGateOp, key: string): LifecycleGate
   /**
-   * Gate the next apply step 5 (`template-refresh`) the same way: recorded
-   * and its `start` entry (in `applyTimeline`) made when it arrives, then
-   * held before its body (with the real composition, the `makeTemplate`
-   * call) runs, so a test can show step 5 comes after step 4 settled and
-   * before step 6 starts. `fail(err)` makes the lifecycle member reject,
-   * which production's never does: to make the refresh itself fail (logged,
-   * not fatal), script `run.composition.failTemplateRefresh(err)` instead.
-   */
-  hold(op: 'template-refresh'): LifecycleGate
-  /**
    * The apply-time `teardown`, `update-in-place`, `reconnect` and `bring-up`
    * calls (a recovery bring-up included) in the
    * order they started and settled (`start`, then `settled` or `rejected`),
-   * across personas and steps, so step order is asserted without timing
+   * across personas and steps 2–5, so step order is asserted without timing.
    * A held call's `start()` comes when it arrives, its
-   * `settled` after its body ran. Start-pass bring-ups are not here, and
-   * neither is step 5 (see `applyTimeline`).
+   * `settled` after its body ran. Start-pass bring-ups are not here.
    */
   readonly timeline: readonly LifecycleTimelineEntry[]
-  /**
-   * `timeline` with step 5 in its place: every apply-time call, the
-   * `template-refresh` included (key `TEMPLATE_REFRESH_KEY`), in the order
-   * they started and settled. For step-order cases that cover step 5.
-   */
-  readonly applyTimeline: readonly ApplyTimelineEntry[]
 }
 
 /** A per-persona apply-time lifecycle call a test can hold (`run.lifecycle.hold(op, key)`). */
 export type LifecycleGateOp = 'teardown' | 'update-in-place' | 'reconnect' | 'bring-up'
-
-/** One entry of `run.lifecycle.applyTimeline`: a per-persona call, or apply step 5. Holds no token. */
-export type ApplyTimelineEntry =
-  | LifecycleTimelineEntry
-  | { readonly op: 'template-refresh'; readonly key: typeof TEMPLATE_REFRESH_KEY; readonly phase: LifecycleTimelineEntry['phase'] }
 
 /** `run.lifecycle.hold(op, key)`'s handle. */
 export interface LifecycleGate {
@@ -477,7 +442,7 @@ export interface RealLifecycleComposition {
   /**
    * Every agent-director call the stub received, in call order, with what a
    * test needs of it (see `AgentDirectorCall`): the teardown kill's tries and
-   * the `status` reads between them, step 5's `makeTemplate`, and with `opts.realLaunch` the launch
+   * the `status` reads between them, any `makeTemplate` (no apply makes one), and with `opts.realLaunch` the launch
    * path's spawn, get, resume, status and the rest. Their full params are on
    * `agentDirector` by verb.
    */
@@ -492,24 +457,6 @@ export interface RealLifecycleComposition {
    * (`ErrInstanceIdCollision`), resume (`ok`).
    */
   instanceCallsOf(name: string): AgentDirectorCall[]
-  /**
-   * What the start's template install wrote, as the step-5 refresh keeps it
-   * (`templateRefresh.installed`): `buildTemplateParams` over the start
-   * configuration (its `mcp_config_path` and system-prompt settings, from the
-   * record or config file the run started from; the append file probed on
-   * the real file system when the start applies, in `run.resolveStart()`,
-   * as `server.ts` installs it at start, never at a later read). No
-   * `makeTemplate` call is made at the start. Undefined until the start
-   * applied.
-   */
-  readonly installedTemplate: MakeTemplateParams | undefined
-  /**
-   * Make the next `makeTemplate` call (step 5's refresh) reject with `err`
-   * (a typed agent-director error such as `errTemplateMalformed()`, or any
-   * `Error`); each call queues one more failure. The refresh logs its one
-   * failure line and settles `{ kind: 'failed' }`; later calls succeed.
-   */
-  failTemplateRefresh(err: Error): void
   /**
    * Hold every `find-missing` call the stub gets from now on until the case
    * settles it (the stub's `holdFindMissing`): with `opts.realLaunch`, a
@@ -988,7 +935,7 @@ export interface ReloadRunOptions {
     path: string,
     check: (path: string) => string | FactUnknown | undefined,
   ) => string | FactUnknown | undefined
-  /** The controller's apply step 2–6 bodies (`ApplyStepSlots`); unbound by default, so a step does nothing. */
+  /** The controller's apply step 2–5 bodies (`ApplyStepSlots`); unbound by default, so a step does nothing. */
   applySteps?: ApplyStepSlots
   /** Also called with every configuration the controller's `onApplied` is told (after `run.appliedConfigs` records it). */
   onApplied?: (config: PersonaConfig) => void
@@ -1940,7 +1887,6 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     let outcome: ReloadStartOutcome | undefined
     /** The configuration the start applied (`run.resolveStart()`): its server-wide settings stay in effect. */
     let startConfig: PersonaConfig | undefined
-    let installedTemplateCache: MakeTemplateParams | undefined
     const sessionNotices: Array<{ key: string; text: string }> = []
 
     /** The start's configuration: what `run.resolveStart()` applied, else the start pass's. */
@@ -2197,7 +2143,6 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       const agentDirector = makeStubCallLog()
       const agentDirectorOrder: string[] = []
       const agentDirectorCalls: AgentDirectorCall[] = []
-      const templateFailures: Error[] = []
       /** Whether a spawn of `id` leaves its row `pending` (`opts.leaveSpawnsPending`); none by default. */
       const spawnsLeftPending = (id: string): boolean => runOpts.leaveSpawnsPending?.(id) === true
       const stub = makeStubClient({ ...runOpts.agentDirector, ...agentDirector })
@@ -2311,13 +2256,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           tracked({ verb: 'readPane', id: params.instance_id }, () => stub.readPane(params)),
         findMissing: (params: Parameters<typeof stub.findMissing>[0]) =>
           tracked({ verb: 'findMissing' }, () => stub.findMissing(params)),
-        makeTemplate: (params: MakeTemplateParams) =>
-          tracked({ verb: 'makeTemplate' }, async () => {
-            const failure = templateFailures.shift()
-            if (failure === undefined) return stub.makeTemplate(params)
-            agentDirector.makeTemplateCalls.push(params)
-            throw failure
-          }),
+        makeTemplate: (params: MakeTemplateParams) => tracked({ verb: 'makeTemplate' }, () => stub.makeTemplate(params)),
       }
       // The real kill and its reads run through withOutageDetection, whose
       // module state this installs (reset by `h.cleanup()`).
@@ -2442,15 +2381,6 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           calls.push(['launch', persona.key])
           await launch(persona, 'apply')
         },
-        // Step 5 keeps what the start's install wrote, read when it runs.
-        templateRefresh: {
-          get installed() {
-            const installed = installedTemplate()
-            if (installed === undefined) throw new Error('reload-harness: a template refresh ran before the start applied')
-            return installed
-          },
-          getClient: () => client,
-        },
       })
       return {
         lifecycle,
@@ -2462,10 +2392,6 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           const id = personaInstanceId(personaKey(name))
           return agentDirectorCalls.filter((c) => c.id === id && INSTANCE_VERBS.has(c.verb))
         },
-        get installedTemplate() {
-          return installedTemplate()
-        },
-        failTemplateRefresh: (err) => void templateFailures.push(err),
         holdFindMissing: () => holdFindMissing(stub),
         holdSpawns: (shouldHold) => holdSpawns(stub, shouldHold),
         killFailureEntries,
@@ -2477,34 +2403,12 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       }
     }
 
-    /**
-     * The template params the start's install writes, over the start
-     * configuration; see `installedTemplate`. Built once, when the start
-     * applies (`run.resolveStart()`), as `server.ts` installs it at start,
-     * never at a later read.
-     */
-    function installTemplateAtStart(start: PersonaConfig): void {
-      installedTemplateCache = buildTemplateParams(start)
-    }
-
-    /** What the start's install wrote; undefined until the start applied. */
-    function installedTemplate(): MakeTemplateParams | undefined {
-      return installedTemplateCache
-    }
-
     const timeline: LifecycleTimelineEntry[] = []
-    const applyTimeline: ApplyTimelineEntry[] = []
     const gates = new Map<string, { enter: () => void; wait: Promise<void> }>()
 
-    /** One `timeline` / `applyTimeline` entry (step 5's only in the latter). */
-    function onTimeline(op: LifecycleGateOp | 'template-refresh', key: string, phase: LifecycleTimelineEntry['phase']): void {
-      if (op === 'template-refresh') {
-        applyTimeline.push({ op, key: TEMPLATE_REFRESH_KEY, phase })
-        return
-      }
-      const entry: LifecycleTimelineEntry = { op, key, phase }
-      timeline.push(entry)
-      applyTimeline.push(entry)
+    /** One `timeline` entry. */
+    function onTimeline(op: LifecycleGateOp, key: string, phase: LifecycleTimelineEntry['phase']): void {
+      timeline.push({ op, key, phase })
     }
 
     /**
@@ -2512,7 +2416,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
      * test's gate (if one was set with `hold`), then `body`, then `settled`
      * or `rejected`.
      */
-    async function gated<T>(op: LifecycleGateOp | 'template-refresh', key: string, body: () => Promise<T>): Promise<T> {
+    async function gated<T>(op: LifecycleGateOp, key: string, body: () => Promise<T>): Promise<T> {
       onTimeline(op, key, 'start')
       let result: T
       try {
@@ -2620,20 +2524,11 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           await connections.manager.stop(persona.key)
         })
       },
-      async refreshTemplate(applied) {
-        const entry = record('template-refresh', TEMPLATE_REFRESH_KEY, 'apply')
-        return gated('template-refresh', TEMPLATE_REFRESH_KEY, async () => {
-          // The stand-in calls nothing: only the record and timeline show it.
-          if (composition === undefined) return undefined
-          entry.refresh = await composition.lifecycle.refreshTemplate(applied)
-          return entry.refresh
-        })
-      },
       async reconnectCredentials(persona, applied) {
         connections.config = applied
         const entry = record('reconnect', persona.key, 'apply')
         // The result goes back to the step bodies: a `credentials-broken` one
-        // leaves the persona to step 6's recovery bring-up.
+        // leaves the persona to step 5's recovery bring-up.
         return gated('reconnect', persona.key, async () => {
           if (composition !== undefined) {
             entry.change = await composition.lifecycle.reconnectCredentials(persona, applied)
@@ -2665,7 +2560,6 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       records,
       startPasses,
       timeline,
-      applyTimeline,
       of: (op) => records.filter((r) => r.op === op),
       keys: (op) => records.filter((r) => r.op === op).map((r) => r.key),
       outcome: (key) => latestResolvedBringUp(key)?.result?.outcome,
@@ -2681,7 +2575,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         startHold.catch(() => undefined)
         return Object.assign(() => release(), { fail })
       },
-      hold(op: LifecycleGateOp | 'template-refresh', key: string = TEMPLATE_REFRESH_KEY) {
+      hold(op: LifecycleGateOp, key: string) {
         let enter!: () => void
         let release!: () => void
         let fail!: (err: Error) => void
@@ -3072,7 +2966,6 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           // One store per run, loaded at main()'s point: after the resolution,
           // before the template install and the start bring-up pass.
           if (channelDeliveryStore === undefined) loadChannelDeliveryForStart(outcome.config)
-          installTemplateAtStart(outcome.config)
         }
         return outcome
       },

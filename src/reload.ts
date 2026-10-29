@@ -58,12 +58,11 @@
  * removed or destructively modified key's `cscb_<key>` at its old working
  * directory, drop the stored choices of each of those keys
  * and mark each destructive modify's key as retiring
- * then swap the applied state and tell `onApplied`), then steps 2–6
+ * then swap the applied state and tell `onApplied`), then steps 2–5
  * of `reload-apply.ts` in order (by default through the
  * lifecycle operations: step 2 tears down each removed persona and the old
  * half of each destructive modify, steps 3 and 4 update in place and
- * reconnect, step 5 refreshes the agent-director template when the config
- * directories changed, and step 6 brings up each added persona and the new
+ * reconnect, and step 5 brings up each added persona and the new
  * half of each destructive modify; the retiring keys are cleared once step 2
  * has settled, before step 3 starts), and logs
  * `reload-applied`, or `reload-noop` when nothing effective changed. A
@@ -379,11 +378,10 @@ export interface ReloadTickDriver {
  * each removed persona and the old half of each destructive modify),
  * `updateInPlace` (step 3, each persona modified in place),
  * `reconnectCredentials` (step 4, each persona whose credentials changed and
- * that is not broken by its credentials), `refreshTemplate` (step 5, once,
- * when the config directories changed) and `bringUp` (step 6, each added
+ * that is not broken by its credentials) and `bringUp` (step 5, each added
  * persona and the new half of each destructive modify, and as a recovery
  * each persona broken by its credentials whose credentials changed);
- * production binds all five through `persona-lifecycle.ts`.
+ * production binds all four through `persona-lifecycle.ts`.
  */
 export interface ReloadLifecycleOps {
   /**
@@ -401,16 +399,16 @@ export interface ReloadLifecycleOps {
    * configuration step 1 made current. Resolves once it has an outcome and,
    * when up, its launch settled. With `options.recovery` the persona is not
    * new: it is broken by its credentials and its credentials file changed
-   * (step 6), and it is brought up afresh the same way;
+   * (step 5), and it is brought up afresh the same way;
    * one that is not broken by its credentials any more when the operation
    * runs gets its changed credentials applied as `reconnectCredentials`
-   * would, so step 4 and step 6 never both skip a confirmed change.
+   * would, so step 4 and step 5 never both skip a confirmed change.
    */
   bringUp(persona: Persona, applied: PersonaConfig, options?: ApplyBringUpOptions): Promise<unknown>
   /**
    * Tear down one persona a confirmed change removed, or the old half of a
    * destructive modify (declared as before the change; its key stays
-   * applied, and step 6 brings its new declaration up fresh).
+   * applied, and step 5 brings its new declaration up fresh).
    */
   teardown(persona: Persona): Promise<unknown>
   /**
@@ -419,7 +417,7 @@ export interface ReloadLifecycleOps {
    * reconnect it (up) or hand its retries the new content (retrying).
    * Resolves once its first attempt settled; resolves with
    * `CredentialsBrokenAtReconnect` when it is broken by its credentials by
-   * the time it runs, and step 6 then brings it up instead.
+   * the time it runs, and step 5 then brings it up instead.
    */
   reconnectCredentials(persona: Persona, applied: PersonaConfig): Promise<unknown>
   /**
@@ -428,15 +426,6 @@ export interface ReloadLifecycleOps {
    * is its entry in the configuration step 1 made current.
    */
   updateInPlace(change: InPlaceApplyInput): Promise<unknown>
-  /**
-   * Refresh the agent-director template's memory-read rules for the persona
-   * set of `applied`, the configuration step 1 made current (
-   * step 5), keeping the template's start-time server-wide arguments. Asked
-   * only when the change plan's `configDirsChanged`. Resolves once the
-   * refresh settled, whether it succeeded or failed: a failure is logged,
-   * never fatal, and not retried.
-   */
-  refreshTemplate(applied: PersonaConfig): Promise<unknown>
 }
 
 /**
@@ -601,14 +590,14 @@ export interface ReloadControllerDeps {
    */
   onApplied?: (config: PersonaConfig) => void
   /**
-   * Test override: the bodies of apply steps 2–6 (`reload-apply.ts`), used
+   * Test override: the bodies of apply steps 2–5 (`reload-apply.ts`), used
    * instead of the default ones; an unbound step then does nothing. Without
    * it the controller runs `lifecycleApplySlots` over `lifecycle` (step 2
    * tears down each removed persona and the old half of each destructive
    * modify, step 3 updates each persona modified in place, step 4 reconnects
-   * each persona whose credentials changed, step 5 refreshes the template,
-   * step 6 brings up each added one, the new half of each destructive modify
-   * and each credentials-broken one whose credentials changed).
+   * each persona whose credentials changed, step 5 brings up each added one,
+   * the new half of each destructive modify and each credentials-broken one
+   * whose credentials changed).
    * Production never sets it.
    */
   applySteps?: ApplyStepSlots
@@ -1175,7 +1164,6 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
     const facts: ChangePlanFacts = {
       realPath: realPathOf,
       queueOpenCount: key => deps.queueOpenCount?.(key) ?? 0,
-      home: deps.home,
       dryRun,
       currentCredentialsDigest: (path) => (dryRun ? undefined : digestOf(path)),
       // Nothing held (no query, or an unknown persona): never counts as changed.
@@ -1436,7 +1424,7 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
 
 /**
  * Apply step 2, the teardowns: a confirmed apply runs it on its own, then
- * clears the retiring keys before steps 3–6.
+ * clears the retiring keys before steps 3–5.
  */
 const TEARDOWNS_STEP: ApplyStepName = 'teardowns'
 
@@ -1502,7 +1490,7 @@ type StartPhase = 'unresolved' | 'refused' | 'applied' | 'bringing-up' | 'brough
 export function createReloadController(deps: ReloadControllerDeps): ReloadController {
   const { paths, lifecycle } = deps
   const write = deps.write ?? durableWriteFileSync
-  // Steps 2–6: the test override, else the fan-outs over the lifecycle
+  // Steps 2–5: the test override, else the fan-outs over the lifecycle
   // members, which log each persona's rejected operation.
   const applySlots =
     deps.applySteps ??
@@ -1803,11 +1791,10 @@ export function createReloadController(deps: ReloadControllerDeps): ReloadContro
    *      stored-choice write, retired-key write or rewrite above drops
    *      nothing and marks nothing;
    *   3. swap the applied state and tell `onApplied`.
-   * Then the bound steps 2–6 run in order (`applyStepsFor`: none but the
-   * template refresh for a no-op, and that only when the config directories
-   * changed): step 2 on its own first, and once it has settled (fulfilled,
+   * Then the bound steps 2–5 run in order (`applyStepsFor`: none for a
+   * no-op): step 2 on its own first, and once it has settled (fulfilled,
    * rejected, unbound or not run) the retiring keys are cleared, before step
-   * 3 starts, on every path out of the apply; then steps 3–6.
+   * 3 starts, on every path out of the apply; then steps 3–5.
    * Then `reload-applied` or `reload-noop` is logged. A candidate
    * whose only changes are recorded ones (the section the switch does not
    * select) has no effective change: it rewrites the record, swaps the

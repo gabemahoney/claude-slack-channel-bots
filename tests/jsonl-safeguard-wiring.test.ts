@@ -12,7 +12,8 @@
  * widens the audit to every start-time pass: the trust patch, the
  * legacy-hook cleanup and the JSONL safeguard all run over the applied persona
  * config before the per-persona bring-up, the agent-director
- * template install covers the personas' config dirs, and the session manager's
+ * template install takes no persona config and runs after the start
+ * resolution sets the applied config, and the session manager's
  * pre-launch trust patcher is installed before anything can launch (the
  * persona Slack connections, Bun.serve, initRestart, the per-persona bring-up).
  *
@@ -95,7 +96,7 @@ function startBringUpAt(): number {
   return bringUpAt
 }
 
-/** Every start-time pass requires to run over the applied personas. */
+/** Every start-time pass that must run after the start resolution sets the applied config. */
 const START_PASSES = [
   'installSlackChannelBotTemplate',
   'runJsonlPersistenceSafeguard',
@@ -151,15 +152,12 @@ describe('server.ts runs every start-time pass over the applied personas', () =>
     },
   )
 
-  test.each([...START_PASSES])(
-    '%s takes exactly the loaded persona config',
-    (pass) => {
-      const loaded = loadedConfigName(SERVER_CODE)
-      const args = firstArgsOf(pass)
-      expect(args.length).toBeGreaterThan(0)
-      for (const arg of args) expect(arg).toBe(loaded)
-    },
-  )
+  test('runJsonlPersistenceSafeguard takes exactly the loaded persona config', () => {
+    const loaded = loadedConfigName(SERVER_CODE)
+    const args = firstArgsOf('runJsonlPersistenceSafeguard')
+    expect(args.length).toBeGreaterThan(0)
+    for (const arg of args) expect(arg).toBe(loaded)
+  })
 })
 
 test('AD owns pre-trust: server installs no native trust writer', () => {

@@ -3,8 +3,9 @@
  * drivers install (`createLaunchPromptPreparer`) runs before every Launch
  * Call with that call's `Persona`, writes its Persona Prompt File and the
  * Shared Prompt File, and fails closed; every plain and reuse spawn names the
- * persona's own file through per-call `agent_args`, and every `resume` sends
- * the instance id only.
+ * persona's own file through per-call `agent_args` and carries the persona's
+ * one Memory-Read Rule, and no other persona's, as its per-call `allow`; and
+ * every `resume` sends the instance id only.
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -83,6 +84,19 @@ function expectedAgentArgs(h: RecoveryHarness, key: string, config: Pick<Persona
     '--allowedTools', `mcp__${MCP_SERVER_NAME}__reply`,
     ...(config.fresh_system_prompt === false ? [] : ['--system-prompt-snapshot', 'off']),
   ]
+}
+
+/** SR-2.2's Memory-Read Rule for the absolute config dir `dir`: built here, never through the derivation under test. */
+function expectedMemoryRule(dir: string): string {
+  return `Read(/${dir}/projects/*/memory/**)`
+}
+
+/** Give persona `key` its own claude_config_dir under the harness's home, where the launch's config-dir check resolves it. */
+function useOwnConfigDir(h: RecoveryHarness, key: string): string {
+  const dir = join(h.home, `claude-config-${key}`)
+  mkdirSync(dir)
+  Object.assign(personaOf(h, key), { claude_config_dir: dir })
+  return dir
 }
 
 /** The file a spawn's `agent_args` names after `--append-system-prompt-file`, if any. */
@@ -219,12 +233,13 @@ const SPAWN_PATHS: readonly SpawnPath[] = [
   },
 ]
 
-describe('per-call agent_args on every plain and reuse spawn; every resume sends the instance id only (SR-5.1, SR-9.1)', () => {
-  const variants = SPAWN_PATHS.flatMap(path => [true, false].map(fresh => [path.name, fresh, path] as const))
+describe('per-call agent_args and allow on every plain and reuse spawn; every resume sends the instance id only (SR-2.1, SR-5.1, SR-6.4, SR-9.1)', () => {
+  const variants = SPAWN_PATHS.flatMap(path => [true, false].flatMap(fresh => (['default', 'own'] as const).map(dir => [path.name, fresh, dir, path] as const)))
 
-  test.each(variants)('%s, fresh_system_prompt %p: the persona\'s own Persona Prompt File, prepared before the call', async (_name, fresh, path) => {
+  test.each(variants)('%s, fresh_system_prompt %p, %s config dir: the persona\'s own Persona Prompt File, prepared before the call, and its one Memory-Read Rule', async (_name, fresh, dir, path) => {
     const h = build(path.options), p = h.keys[0]!
     h.config.fresh_system_prompt = fresh
+    const configDir = dir === 'own' ? useOwnConfigDir(h, p) : join(h.home, '.claude')
     installPreparer(h)
     const snapshots = snapshotEachCall(h)
 
@@ -237,6 +252,7 @@ describe('per-call agent_args on every plain and reuse spawn; every resume sends
     for (const params of spawns) {
       expect(params.instance_id).toBe(personaInstanceId(p))
       expect(params.agent_args).toEqual(expectedAgentArgs(h, p))
+      expect(params.allow).toEqual([expectedMemoryRule(configDir)])
       expect(params.label).toContain('tag_prompt=1')
       expect(params.extra_env).toMatchObject({ DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: '1', CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: 'false' })
     }
@@ -271,6 +287,25 @@ describe('per-call agent_args on every plain and reuse spawn; every resume sends
     const named = h.stub.calls.spawnCalls.map(promptFileOf)
     expect(named).toEqual([personaPromptFilePath(h.stateDir, p), personaPromptFilePath(h.stateDir, q)])
     expect(named).not.toContain(botSystemPromptPath(h.stateDir))
+  })
+
+  test('personas A and B on different own config dirs: A\'s plain and reuse spawns name only A\'s dir, B\'s only B\'s (SR-2.1, SR-2.5)', async () => {
+    const h = build(), [a, b] = h.keys as [string, string]
+    const dirs: Record<string, string> = { [a]: useOwnConfigDir(h, a), [b]: useOwnConfigDir(h, b) }
+    installPreparer(h)
+
+    expect((await h.launch(a)).action).toBe('spawned')
+    expect((await h.launch(b)).action).toBe('spawned')
+    await _forceReuseSpawnForPersona(personaOf(h, a), h.config)
+    await _forceReuseSpawnForPersona(personaOf(h, b), h.config)
+
+    const spawns = h.stub.calls.spawnCalls.map(params => [keyOfInstance(h, params.instance_id), 'reuse_finished' in params, params.allow] as const)
+    expect(spawns).toEqual([
+      [a, false, [expectedMemoryRule(dirs[a]!)]],
+      [b, false, [expectedMemoryRule(dirs[b]!)]],
+      [a, true, [expectedMemoryRule(dirs[a]!)]],
+      [b, true, [expectedMemoryRule(dirs[b]!)]],
+    ])
   })
 })
 

@@ -7930,7 +7930,7 @@ describe('bring-up outcomes ()', () => {
       return { f, a, b, c }
     }
 
-    /** Apply step 1 then step 6 for C: `added` (C's declaration) joins the applied set and is brought up against it. */
+    /** Apply step 1 then step 5 for C: `added` (C's declaration) joins the applied set and is brought up against it. */
     function addC(f: BringUpFixture, a: Persona, b: Persona, added: Persona): Promise<PersonaBringUpResultSummary> {
       f.setApplied([a, b, added])
       return f.controller.bringUp(added, [a, b, added])

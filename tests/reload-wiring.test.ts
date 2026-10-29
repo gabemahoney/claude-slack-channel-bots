@@ -181,7 +181,7 @@ describe('server.ts wires the reload detection tick', () => {
     expectBringUpControllerHandle(bringUpLookup(props, 'heldCredentialsDigest', 'credentialsDigest'))
   })
 
-  // step 6: the preview tells a persona broken by its credentials
+  // step 5: the preview tells a persona broken by its credentials
   // (brought up at apply) from one that is reconnected. Without this binding
   // every credentials change would preview as a reconnect.
   test('the controller gets the bring-up controller\'s states, on the same handle as its held digests', () => {
@@ -283,38 +283,35 @@ function forwardingHolder(lifecycle: Map<string, string>, member: string, arity:
 
 /**
  * The lifecycle holder the controller's `teardown`, `updateInPlace`,
- * `reconnectCredentials`, `refreshTemplate` and `bringUp` members forward to
- * (see the first test below).
+ * `reconnectCredentials` and `bringUp` members forward to (see the first
+ * test below).
  */
 function lifecycleHolder(): string {
   const lifecycle = objectProperties(controllerProps().get('lifecycle') ?? '')
   const teardown = forwardingHolder(lifecycle, 'teardown', 1)
-  // All five on the same holder. bringUp forwards its third parameter, the
-  // options carrying `recovery` (step 6): a binding that drops
+  // All four on the same holder. bringUp forwards its third parameter, the
+  // options carrying `recovery` (step 5): a binding that drops
   // it typechecks, but would bring a credentials-broken persona up as new.
   expect(forwardingHolder(lifecycle, 'updateInPlace', 1)).toBe(teardown)
   expect(forwardingHolder(lifecycle, 'reconnectCredentials', 2)).toBe(teardown)
-  expect(forwardingHolder(lifecycle, 'refreshTemplate', 1)).toBe(teardown)
   expect(forwardingHolder(lifecycle, 'bringUp', 3)).toBe(teardown)
   return teardown
 }
 
-describe('server.ts binds the confirmed apply\'s teardown, in-place update, credentials change, template refresh and bring-up (steps 3 to 6)', () => {
-  // ReloadLifecycleOps.teardown, .updateInPlace, .reconnectCredentials,
-  // .refreshTemplate and .bringUp are required, so the typecheck catches a
-  // missing member; it cannot catch one bound to something that does
-  // nothing, to another member, or one that drops an optional argument.
-  // Without these bindings a
+describe('server.ts binds the confirmed apply\'s teardown, in-place update, credentials change and bring-up (steps 2 to 5)', () => {
+  // ReloadLifecycleOps.teardown, .updateInPlace, .reconnectCredentials and
+  // .bringUp are required, so the typecheck catches a missing member; it
+  // cannot catch one bound to something that does nothing, to another
+  // member, or one that drops an optional argument. Without these bindings a
   // confirmed removal would leave the persona's connection, session and
   // instance running, a confirmed addition would never come up, a confirmed
   // routing change would be recorded as applied while the persona's cached
   // DM conversation stayed and no line was logged, a rotated token would
-  // never reach the persona's connection, a confirmed config-directory
-  // change would leave the template's memory-read rules on the old
-  // directories, and a credentials-broken persona would never recover.
-  test('the controller\'s lifecycle members teardown, updateInPlace, reconnectCredentials, refreshTemplate and bringUp (with its options) forward their arguments to one lifecycle holder, beside the start bring-up', () => {
+  // never reach the persona's connection, and a credentials-broken persona
+  // would never recover.
+  test('the controller\'s lifecycle members teardown, updateInPlace, reconnectCredentials and bringUp (with its options) forward their arguments to one lifecycle holder, beside the start bring-up', () => {
     const lifecycle = objectProperties(controllerProps().get('lifecycle') ?? '')
-    expect([...lifecycle.keys()].sort()).toEqual(['bringUp', 'reconnectCredentials', 'refreshTemplate', 'startBringUp', 'teardown', 'updateInPlace'])
+    expect([...lifecycle.keys()].sort()).toEqual(['bringUp', 'reconnectCredentials', 'startBringUp', 'teardown', 'updateInPlace'])
     expect(lifecycleHolder()).toMatch(/^\w+$/)
   })
 
@@ -349,7 +346,7 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
   })
 
   test('no applySteps override: the controller runs its default fan-out over the lifecycle members', () => {
-    // applySteps replaces the whole step 2–6 fan-out (tests only); passed in
+    // applySteps replaces the whole step 2–5 fan-out (tests only); passed in
     // production it would bypass the teardown and bring-up bound above.
     expect(controllerProps().has('applySteps')).toBe(false)
     expect(indicesOf(/\bapplySteps\b/g, SERVER_CODE)).toEqual([])
@@ -442,9 +439,8 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
       ['forgetOldLifeWaits', 'forgetOldLifeWaits'],
     ])
     // Functions and objects with a parameter name of the source's choosing.
-    // (`templateRefresh` is pinned in the test after this one.)
     const shaped = [
-      'log', 'forgetReplyReminders', 'storageCheck', 'launch', 'templateRefresh',  'stopDelivery', 'stopLiveRowSequence', 'stopRetryTimer',
+      'log', 'forgetReplyReminders', 'storageCheck', 'launch', 'stopDelivery', 'stopLiveRowSequence', 'stopRetryTimer',
       'forgetConflictLatch', 'forgetInvalidFlagsHold', 'forgetNoticeEpisodes', 'killInstance', 'raiseKillFailureAlert',
     ]
     expect([...props.keys()].sort()).toEqual([...expected.keys(), ...shaped].sort())
@@ -591,7 +587,7 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
 
     // the teardown silently forgets the key's latch on the
     // server's one latch (its build and binding count are pinned in the test
-    // after the template refresh's): not a stub, not another instance's
+    // after the boot install's): not a stub, not another instance's
     // forget, not a local shadow of the instance, and never every persona's.
     const latch = constOf('createConflictLatch')
     expect(indicesOf(new RegExp(`\\b(?:let|const|var|function)\\s+${latch}\\b`, 'g'), SERVER_CODE)).toHaveLength(1)
@@ -628,44 +624,38 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
     expect(launch).toBe(onlyCallProps('createPersonaBringUpController').get('launch') ?? '')
   })
 
-  // step 5: the refresh rewrites only the memory-read rules; the
-  // template's server-wide arguments keep their start-time values (the
-  // server-wide row). `templateRefresh` is required, so the typecheck
-  // catches it missing; it cannot catch arguments rebuilt from the applied
-  // config at apply (a confirmed server-wide change would then reach the
-  // template at once), taken from a second install, or a stand-in client.
-  test('step 5\'s template refresh gets exactly the params the one boot install wrote, captured at start, and the agent-director client', () => {
-    const refresh = objectProperties(onlyCallProps('createPersonaLifecycle').get('templateRefresh') ?? '')
-    expect([...refresh.keys()].sort()).toEqual(['getClient', 'installed'])
-    expect(refresh.get('getClient')).toBe('getClient')
-
-    // `installed` is `<boot install>.params`, where the boot install is
-    // `const <name> = await installSlackChannelBotTemplate(<applied config>)`:
-    // the only install, run on every start in main()'s own statement list,
-    // after the start set the applied config and before detection is armed
-    // (so before any apply could change it), and a `const`, so nothing
-    // replaces it later.
-    const installs = [...SERVER_CODE.matchAll(/\bconst\s+(\w+)\s*=\s*await\s+installSlackChannelBotTemplate\s*\(/g)]
-    expect(installs).toHaveLength(1)
-    const installed = installs[0]![1]!
-    expect(refresh.get('installed')).toBe(`${installed}.params`)
-    const installAt = installs[0]!.index!
-    expect(callsOf(SERVER_CODE, 'installSlackChannelBotTemplate')).toEqual([installAt + installs[0]![0].lastIndexOf('installSlackChannelBotTemplate')])
-    expect(onlyCallArguments(SERVER_CODE, 'installSlackChannelBotTemplate').trim()).toBe(loadedConfigName(SERVER_CODE))
-    expect(atMainTopLevel(SERVER_CODE, installAt)).toBe(true)
+  // The template holds the reply rule only and a confirmed apply never
+  // rewrites it, so the boot install's result has no consumer. The
+  // typecheck cannot catch a second install (an apply-time rewrite), its
+  // result bound and handed to a lifecycle dependency, the install itself
+  // passed on as a reference, or an install moved behind a branch or before
+  // the start set the applied config.
+  test('the boot install is one bare `await installSlackChannelBotTemplate()` in main()\'s own statement list, after the start resolution and before detection is armed: no argument, no binding, no other reference, and no template rebuilt or refreshed in server.ts', () => {
+    const calls = callsOf(SERVER_CODE, 'installSlackChannelBotTemplate')
+    expect(calls).toHaveLength(1)
+    const installAt = calls[0]!
+    expect(onlyCallArguments(SERVER_CODE, 'installSlackChannelBotTemplate').trim()).toBe('')
+    // The whole statement is the awaited call: nothing binds, assigns,
+    // chains or passes on its result.
+    const statement = SERVER_CODE.slice(SERVER_CODE.lastIndexOf('\n', installAt) + 1, SERVER_CODE.indexOf('\n', installAt))
+    expect(statement).toMatch(/^\s*await\s+installSlackChannelBotTemplate\s*\(\s*\)\s*;?\s*$/)
+    const awaitAt = SERVER_CODE.lastIndexOf('await', installAt)
+    expect(atMainTopLevel(SERVER_CODE, awaitAt)).toBe(true)
     expect(installAt).toBeGreaterThan(startResolution(SERVER_CODE).assignAt)
     expect(installAt).toBeLessThan(onlyMethodCall('startDetection').at)
-    expect(installAt).toBeLessThan(callsOf(SERVER_CODE, 'createPersonaLifecycle')[0]!)
+    // Named only by its import and that call (no reference handed to a dependency).
+    const imported = SERVER_CODE.match(/\bimport\s*\{[^}]*?(?<![\w$])installSlackChannelBotTemplate\b/)
+    expect(imported).not.toBeNull()
+    const importAt = imported!.index! + imported![0].lastIndexOf('installSlackChannelBotTemplate')
+    expect(indicesOf(/(?<![\w$.])installSlackChannelBotTemplate\b/g, SERVER_CODE)).toEqual([importAt, installAt])
 
-    // The production functions, not local stand-ins; server.ts never
-    // refreshes or rebuilds the template itself (the lifecycle does).
+    // The production function, not a local stand-in; server.ts never
+    // builds or rewrites the template itself.
     expect(importSource(SERVER_CODE, 'installSlackChannelBotTemplate')).toBe('./agent-director-template.ts')
-    expect(importSource(SERVER_CODE, 'getClient')).toBe('./agent-director-client.ts')
-    for (const name of ['installSlackChannelBotTemplate', 'getClient']) {
-      expect([name, indicesOf(new RegExp(`\\b(?:let|const|var|function)\\s+${name}\\b`, 'g'), SERVER_CODE)]).toEqual([name, []])
-    }
-    expect(anyCallOf('refreshSlackChannelBotTemplate')).toEqual([])
+    expect(indicesOf(/\b(?:let|const|var|function)\s+installSlackChannelBotTemplate\b/g, SERVER_CODE)).toEqual([])
     expect(anyCallOf('buildTemplateParams')).toEqual([])
+    expect(anyCallOf('makeTemplate')).toEqual([])
+    expect(indicesOf(/(?<![\w$])\w*[Rr]efresh\w*Template\w*\s*\(/g, SERVER_CODE)).toEqual([])
   })
 
   // `forgetConflictLatch` is required, so the typecheck

@@ -55,7 +55,7 @@ import {
 import { isCredentialsBroken, type PersonaBringUpState } from './persona-bringup-controller.ts'
 import type { CredentialsDigest } from './persona-credentials.ts'
 import { escapeCause } from './persona-diagnostics.ts'
-import { effectiveClaudeConfigDirs, renderPersonaRef } from './persona-identity.ts'
+import { renderPersonaRef } from './persona-identity.ts'
 import { DESTRUCTIVE_PREFIX, DESTRUCTIVE_RETIRED_CLAUSE, REMOVED_RETIRED_CLAUSE } from './reload-preview-clauses.ts'
 
 // ---------------------------------------------------------------------------
@@ -129,12 +129,6 @@ export interface ChangePlanFacts {
    * path.
    */
   realPath(path: string): string
-  /**
-   * The home directory Claude's default config directory (`<home>/.claude`)
-   * is resolved under for `configDirsChanged`: the one the agent-director
-   * template is written with. The OS home, read at call time, when omitted.
-   */
-  home?: string
   /**
    * Dry run: no credentials file is read, and
    * credentials never count as changed. Default false.
@@ -356,7 +350,7 @@ export interface CredentialsPersonaChange extends ChangePlanPersonaRef {
   path: string
   /**
    * The persona is currently broken by its credentials: it is brought up at
-   * apply rather than reconnected (step 6). Undefined when its
+   * apply rather than reconnected (step 5). Undefined when its
    * bring-up state could not be queried.
    */
   credentialsBroken: boolean | undefined
@@ -486,17 +480,6 @@ export interface ValidChangePlan {
    * changed; recorded changes do not count.
    */
   noEffectiveChange: boolean
-  /**
-   * The set of effective config directories differs between the applied and
-   * the candidate personas (each persona's own `claude_config_dir`, else the
-   * inherited one, else `<home>/.claude`): the apply refreshes the
-   * agent-director template (step 5). Not rendered in the
-   * preview. Compared lexically resolved (`effectiveClaudeConfigDirs`), not by
-   * real path: the template's memory-read rules are written from the lexical
-   * paths, so a move to another path that is a symlink to the same directory
-   * still changes the template text and must refresh it.
-   */
-  configDirsChanged: boolean
 }
 
 /** The plan of an invalid candidate: nothing will be applied. */
@@ -505,8 +488,6 @@ export interface InvalidChangePlan {
   candidate: Exclude<ChangePlanCandidate, { kind: 'valid' }>
   /** The full validation error, or the sentence saying the configuration file is missing or unreadable. */
   error: string
-  /** Nothing will be applied, so no template refresh either. */
-  configDirsChanged: false
 }
 
 /** The structured change plan. */
@@ -691,24 +672,9 @@ function credentialsChanged(key: string, path: string, facts: ChangePlanFacts): 
 /**
  * Whether a persona's current bring-up state is credentials-broken; the bring-up controller's rule, which the apply's step bodies and
  * operations use too. Such a persona is brought up at apply rather than
- * reconnected (step 6).
+ * reconnected (step 5).
  */
 export { isCredentialsBroken }
-
-/**
- * Whether the set of effective config directories of `candidate`'s personas
- * differs from `applied`'s (step 5). Both sets come from
- * `effectiveClaudeConfigDirs`, the one rule the agent-director template's
- * memory-read rules are written from: lexically resolved, never by real path,
- * because the template text follows the written path. A persona without one
- * contributes `<home>/.claude` (equal to an explicit `<home>/.claude`), and an
- * empty persona set contributes that default alone.
- */
-function configDirsDiffer(applied: PersonaConfig, candidate: PersonaConfig, home: string | undefined): boolean {
-  const before = effectiveClaudeConfigDirs(applied.personas, home)
-  const after = effectiveClaudeConfigDirs(candidate.personas, home)
-  return before.length !== after.length || before.some((dir, i) => dir !== after[i])
-}
 
 /**
  * Classify `candidate` against the `applied` configuration. Pure: reads no file, calls no Slack or
@@ -769,16 +735,13 @@ function configDirsDiffer(applied: PersonaConfig, candidate: PersonaConfig, home
  * whitespace or key-order edit, a key added with its default value, or
  * recorded changes only.
  *
- * `configDirsChanged` tells the apply whether to refresh the agent-director
- * template (step 5); it is not part of the preview.
- *
  * A fact the caller could not gather (`FACT_UNKNOWN`) is carried as unknown:
  * an added persona's `cannotComeUp`, or a credentials change's
  * `credentialsBroken` and `retrying`, is undefined.
  */
 export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCandidate, facts: ChangePlanFacts): ChangePlan {
   if (candidate.kind !== 'valid') {
-    return { valid: false, candidate, error: invalidCandidateError(candidate), configDirsChanged: false }
+    return { valid: false, candidate, error: invalidCandidateError(candidate) }
   }
 
   const next = candidate.config
@@ -802,7 +765,6 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
     recorded: [],
     settings: [],
     noEffectiveChange: false,
-    configDirsChanged: configDirsDiffer(applied, next, facts.home),
   }
 
   for (const persona of next.personas) {

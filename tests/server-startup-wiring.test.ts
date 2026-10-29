@@ -1560,7 +1560,7 @@ describe('startupSessionManager runs the bring-up over the loaded persona config
     // startupSessionManager (the reload controller's start bring-up). So the
     // holder is set before any status can fire. The one `.bringUp(` in
     // server.ts is the reload controller's `lifecycle.bringUp` member (a
-    // confirmed apply's step 6), which runs only after the start; what it
+    // confirmed apply's step 5), which runs only after the start; what it
     // forwards to is pinned in tests/reload-wiring.test.ts.
     const bringUpCalls = indicesOf(/\.\s*bringUp\s*\(/g, SERVER_CODE)
     expect(bringUpCalls).toHaveLength(1)

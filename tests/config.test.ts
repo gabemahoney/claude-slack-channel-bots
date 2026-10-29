@@ -1314,7 +1314,7 @@ describe('loadPersonaConfig', () => {
       expect(PERSONA_TOP_LEVEL_KEYS).toContain('ack_reaction')
       const start = load({ ...makePersonaConfigInput({}, dir), queued_ack_reaction: 'start_queue', ack_reaction: 'start_delivery' })
       const next = load({ ...makePersonaConfigInput({}, dir), queued_ack_reaction: 'next_queue', ack_reaction: 'next_delivery' })
-      const plan = buildChangePlan(start, { kind: 'valid', config: next }, { realPath: path => path, home, dryRun: true })
+      const plan = buildChangePlan(start, { kind: 'valid', config: next }, { realPath: path => path, dryRun: true })
       expect(plan.valid).toBe(true)
       if (!plan.valid) throw new Error('expected a valid plan')
       expect(plan.settings.map(setting => setting.name).sort()).toEqual(['ack_reaction', 'queued_ack_reaction'])

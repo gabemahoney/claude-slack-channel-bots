@@ -221,7 +221,7 @@ import {
 /**
  * How long `start` waits for the daemon it spawned to get past startup
  * long enough for the agent-director startup gate,
- * the configuration load and the template refresh that precede the PID file.
+ * the configuration load and the template install that precede the PID file.
  */
 export const DAEMON_STARTUP_WAIT_MS = 30_000
 

@@ -1,6 +1,6 @@
 /**
  * persona-credentials-revoked.test.ts — A bot token revoked while a persona
- * runs, end to end, and its recovery (step 6).
+ * runs, end to end, and its recovery (step 5).
  *
  * Personas alpha (A) and bravo (B) run from a byte-equal record and
  * configuration file through `makeReloadHarness` with the real lifecycle
@@ -13,7 +13,7 @@
  * session is dropped, its instance is kept (no agent-director call), nothing
  * more reaches it or is posted for it, and B keeps serving. A recovers only
  * through the confirmed credentials change: a working file at its path, the
- * pending change confirmed, and apply step 6's recovery bring-up.
+ * pending change confirmed, and apply step 5's recovery bring-up.
  *
  * With `opts.realLifecycle` the reload harness hands its connection manager
  * the composition's serializer, as `server.ts` does; no reload case holds
@@ -289,7 +289,7 @@ describe('a Web API call refused with token_revoked marks the persona broken at 
 // ---------------------------------------------------------------------------
 
 describe('recovery through the confirmed credentials change', () => {
-  test('a working file at A’s path is previewed, not applied; once confirmed, step 6’s recovery bring-up brings A up with the new tokens and records its launch, with no reconnect, kill or delete, and admits its MCP registration again; the notice held while broken posts through the new identity only; B is untouched', async () => {
+  test('a working file at A’s path is previewed, not applied; once confirmed, step 5’s recovery bring-up brings A up with the new tokens and records its launch, with no reconnect, kill or delete, and admits its MCP registration again; the notice held while broken posts through the new identity only; B is untouched', async () => {
     const { run, alpha, bravo } = await running()
     const a = applied(run, 'alpha')
     const oldStub = run.stub('alpha')
@@ -310,7 +310,7 @@ describe('recovery through the confirmed credentials change', () => {
     expect(run.isUp('alpha')).toBe(false)
     expectNoLeak(run)
 
-    // Confirmed: step 6 brings A up again as a recovery, with no reconnect and nothing for B.
+    // Confirmed: step 5 brings A up again as a recovery, with no reconnect and nothing for B.
     h.confirm()
     await run.ticks.tick()
 

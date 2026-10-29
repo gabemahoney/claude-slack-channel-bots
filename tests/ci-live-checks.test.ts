@@ -3311,7 +3311,7 @@ describe("the test human's createChannel, kick and archive", () => {
 
 /** The package's change plan from `record` to `config` (both config.json texts), as the server builds it in the container. */
 function srcPlan(record: string, config: string) {
-  const plan = buildChangePlan(loadLive(record), { kind: 'valid', config: loadLive(config) }, { realPath: (p) => p, home: '/home/testuser', dryRun: true })
+  const plan = buildChangePlan(loadLive(record), { kind: 'valid', config: loadLive(config) }, { realPath: (p) => p, dryRun: true })
   if (!plan.valid) throw new Error('the scripted config is invalid')
   return plan
 }
@@ -4360,7 +4360,6 @@ describe('expected texts match the package', () => {
       recorded: [],
       settings: sized(counts.settings),
       noEffectiveChange: false,
-      configDirsChanged: false,
     }
     expect(appliedLine(c)).toBe(renderAppliedLogLine(plan, `${S}/config.json.last-applied`))
   })
@@ -4484,7 +4483,7 @@ describe('expected texts match the package', () => {
     expect(invitedRecordedLine(C_NAME)).toBe(recordedLine({ name: C_NAME, key: C_NAME, fields: ['invited'] }))
     const plan: ValidChangePlan = {
       valid: true, added: [], removed: [], destructive: [], inPlace: [], credentials: [], nextLaunch: [], unchanged: [], recorded: [], settings: [],
-      noEffectiveChange: true, configDirsChanged: false,
+      noEffectiveChange: true,
     }
     expect([NO_EFFECTIVE_CHANGE_PREVIEW]).toEqual(renderPreviewLines(plan))
     expect(NO_EFFECTIVE_CHANGE_PREVIEW).toStartWith(`${PENDING_PREVIEW_TITLE} ${NO_EFFECTIVE_CHANGE}:`)

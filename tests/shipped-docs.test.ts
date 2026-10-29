@@ -171,7 +171,8 @@ import { REPLY_REMINDER_TEXT } from '../src/reply-reminder.ts'
  * - over all seven texts, each hit with file and line: none of
  * `FORBIDDEN_OPERATOR_TERMS` (`has-session`, `tmux-kill`, `agent-director delete`,
  *     `find-missing --timeout`, `include-finished` and `include_finished`,
- *     `kill-pane`, `kill-server`), wrapped or in any case; `tmux kill-session`
+ *     `kill-pane`, `kill-server`, the retired `[slack] template refresh:`
+ *     line (SR-8.2)), wrapped or in any case; `tmux kill-session`
  *     only in switch-over steps 5 and 6 of the two runbook carriers (the
  *     steps' lines cross-checked against `runbookSteps`; `-t =` through the
  *     allow-list); no `tmux attach -t` without `=` outside
@@ -951,7 +952,7 @@ describe('README.md', () => {
      * section keys its Change cell names (`RECORDED_SECTION_KEYS`).
      */
     const EXPECTED: Record<
-      Exclude<keyof ValidChangePlan, 'valid' | 'noEffectiveChange' | 'configDirsChanged' | 'unchanged'>,
+      Exclude<keyof ValidChangePlan, 'valid' | 'noEffectiveChange' | 'unchanged'>,
       Expected[]
     > = {
       inPlace: [
@@ -6023,8 +6024,9 @@ describe('the architecture doc and the engineering guide match the build', () =>
  * design notes): `has-session`, `tmux-kill`, `agent-director delete`,
  * `find-missing --timeout`, the finished-row option in both spellings
  * (`include_finished` beside `include-finished`, the orchestrator's design
- * note), and tmux's two other raw kills, `kill-pane` and `kill-server`
- * (`tmux kill-session` is placed by its own case). Case-insensitive, a space
+ * note), tmux's two other raw kills, `kill-pane` and `kill-server`
+ * (`tmux kill-session` is placed by its own case), and the retired
+ * `[slack] template refresh:` line (SR-8.2). Case-insensitive, a space
  * matching any whitespace, so a term wrapped across lines is found.
  */
 const FORBIDDEN_OPERATOR_TERMS: readonly Term[] = [
@@ -6036,6 +6038,7 @@ const FORBIDDEN_OPERATOR_TERMS: readonly Term[] = [
   ['include_finished', /\binclude_finished\b/gi],
   ['kill-pane', /\bkill-pane\b/gi],
   ['kill-server', /\bkill-server\b/gi],
+  ['[slack] template refresh:', /\[slack\]\s+template\s+refresh:/gi],
 ]
 
 /**
@@ -8932,7 +8935,7 @@ describe('the README describes both channel modes', () => {
         planner[FUNGIBLE_SECTION_KEY] = { [INVITED_DESTINATION_KEY]: planner[PROMPTS_KEY] }
         const reviewer = byName('reviewer')
         reviewer[CHANNELS_KEY] = [...(reviewer[CHANNELS_KEY] as unknown[]), { id: planner[PROMPTS_KEY], [DELIVERY_KEY]: MENTIONS }]
-        const plan = buildChangePlan(applied, { kind: 'valid', config: load('candidate.json', candidate) }, { realPath: (path) => path, home })
+        const plan = buildChangePlan(applied, { kind: 'valid', config: load('candidate.json', candidate) }, { realPath: (path) => path })
         assertNoLeak(plan, 'preview plan')
         const blocks = splitFences(requiredSection(readme(), '## Reading the preview', USER_DOCS_NAME)).blocks
         const excerpts = blocks.filter((block) => block.body.startsWith(PENDING_PREVIEW_TITLE))

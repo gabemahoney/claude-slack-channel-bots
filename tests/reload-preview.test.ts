@@ -3,11 +3,10 @@
  * pending-change preview in src/reload-plan.ts: `buildChangePlan`, `changePlanCounts`,
  * `renderChangePlanCounts`, `renderPreviewLines`, `renderPreview`,
  * `renderPreviewLogLines`, `renderInvalidLogLine` and `isCredentialsBroken`,
- * plus the plan's `configDirsChanged` flag (the agent-director template
- * refresh step 5, never rendered) and facts the caller could not
- * gather (`FACT_UNKNOWN`). A changed claude_config_dir (own, inherited from a
- * changed top-level default, or alongside a destructive modify) that cannot
- * be resolved, or could not be checked, gets a warning on its line, as an
+ * plus facts the caller could not gather (`FACT_UNKNOWN`). A changed
+ * claude_config_dir (own, inherited from a changed top-level default, or
+ * alongside a destructive modify) that cannot be resolved, or could not be
+ * checked, gets a warning on its line, as an
  * added persona that cannot come up does; only such a persona is
  * asked about. A persona's own Operator Prompt File that cannot be read, or
  * could not be checked, warns the same way on each line listing the persona
@@ -203,9 +202,9 @@ beforeEach(() => {
   aliases = new Map()
 })
 
-/** Facts with the alias-map real path, the temp home and whatever else the case sets. */
+/** Facts with the alias-map real path and whatever else the case sets. */
 function facts(extra: Partial<ChangePlanFacts> = {}): ChangePlanFacts {
-  return { realPath: (p) => aliases.get(p) ?? p, home, ...extra }
+  return { realPath: (p) => aliases.get(p) ?? p, ...extra }
 }
 
 /**
@@ -265,7 +264,6 @@ function planWith(overrides: Partial<ValidChangePlan>): ValidChangePlan {
     recorded: [],
     settings: [],
     noEffectiveChange: false,
-    configDirsChanged: false,
     ...overrides,
     removed: (overrides.removed ?? []).map(p => ({ queueOpenCount: 0, ...p })),
   }
@@ -469,10 +467,7 @@ describe('removed and renamed personas', () => {
   test('a removal is one DESTRUCTIVE: line saying the persona will be retired', () => {
     const { plan, lines } = preview(edited((c) => c.personas.splice(1, 1)))
 
-    // bravo was the only user of its own config dir.
-    expect(plan).toEqual(
-      planWith({ removed: [ref('bravo', 1)], unchanged: [ref('alpha', 0), ref('charlie', 1)], configDirsChanged: true }),
-    )
+    expect(plan).toEqual(planWith({ removed: [ref('bravo', 1)], unchanged: [ref('alpha', 0), ref('charlie', 1)] }))
     expect(lines).toEqual([header({ removed: 1 }), removedLine(ref('bravo', 1))])
   })
 
@@ -975,13 +970,12 @@ describe('next-launch changes', () => {
   const noChange = (): void => {}
 
   // Rows: the settings changed, bravo's entry in the applied config, its edit
-  // in the candidate, whether the config directories changed, and the effect.
-  test.each<[NextLaunchSetting[], (b: PersonaInput) => void, (b: PersonaInput) => void, boolean, string]>([
+  // in the candidate, and the effect.
+  test.each<[NextLaunchSetting[], (b: PersonaInput) => void, (b: PersonaInput) => void, string]>([
     [
       ['claude_config_dir'],
       noChange,
       (b) => (b.claude_config_dir = join(root, 'bravo-claude-2')),
-      true,
       'claude_config_dir changed: takes effect at its next launch, which starts fresh (the conversation is not resumed), ' +
         'instance kept until then.',
     ],
@@ -989,21 +983,18 @@ describe('next-launch changes', () => {
       ['queued_ack_reaction'],
       noChange,
       (b) => (b.queued_ack_reaction = 'hourglass'),
-      false,
       'queued_ack_reaction changed: takes effect at its next launch or the next server start, whichever comes first, instance kept.',
     ],
     [
       ['ack_reaction'],
       noChange,
       (b) => (b.ack_reaction = false),
-      false,
       `ack_reaction changed: ${nextLaunchClause('ack_reaction', 'own')}.`,
     ],
     [
       ['queued_ack_reaction'],
       (b) => (b.queued_ack_reaction = false),
       (b) => delete b.queued_ack_reaction,
-      false,
       `queued_ack_reaction changed: ${nextLaunchClause('queued_ack_reaction', 'own')}.`,
     ],
     [
@@ -1013,14 +1004,12 @@ describe('next-launch changes', () => {
         b.ack_reaction = 'eyes'
         b.queued_ack_reaction = false
       },
-      false,
       `queued_ack_reaction, ack_reaction changed: ${nextLaunchClause('ack_reaction', 'own')}.`,
     ],
     [
       ['append_system_prompt_file'],
       noChange,
       (b) => (b.append_system_prompt_file = join(root, 'bravo-prompt.md')),
-      false,
       'append_system_prompt_file changed: takes effect at its next launch, instance kept (a conversation started by an ' +
         'earlier release, or resumed with fresh_system_prompt false, gets it at its next fresh conversation).',
     ],
@@ -1028,7 +1017,6 @@ describe('next-launch changes', () => {
       ['system_prompt_mode'],
       noChange,
       (b) => (b.system_prompt_mode = 'none'),
-      false,
       `system_prompt_mode changed: ${nextLaunchClause('system_prompt_mode', 'own')}.`,
     ],
     [
@@ -1039,7 +1027,6 @@ describe('next-launch changes', () => {
         b.system_prompt_mode = 'none'
         b.append_system_prompt_file = join(root, 'bravo-prompt.md')
       },
-      false,
       `append_system_prompt_file, system_prompt_mode changed: ${nextLaunchClause('append_system_prompt_file', 'own')}.`,
     ],
     [
@@ -1050,10 +1037,9 @@ describe('next-launch changes', () => {
         b.system_prompt_mode = 'append'
         b.append_system_prompt_file = join(root, 'bravo-prompt.md')
       },
-      false,
       `append_system_prompt_file, system_prompt_mode changed: ${nextLaunchClause('append_system_prompt_file', 'own')}.`,
     ],
-  ])('a persona\'s own %p takes effect at its next launch and counts as modified in place', (settings, before, mutate, dirs, effect) => {
+  ])('a persona\'s own %p takes effect at its next launch and counts as modified in place', (settings, before, mutate, effect) => {
     const { plan, lines } = previewBetween(
       edited((c) => before(entry(c, 'bravo'))),
       edited((c) => {
@@ -1066,7 +1052,6 @@ describe('next-launch changes', () => {
       planWith({
         nextLaunch: [{ ...ref('bravo', 1), own: settings, inherited: [] }],
         unchanged: [ref('alpha', 0), ref('charlie', 2)],
-        configDirsChanged: dirs,
       }),
     )
     expect(lines).toEqual([header({ inPlace: 1 }), `persona "bravo" (key=bravo): ${effect}`])
@@ -1085,7 +1070,6 @@ describe('next-launch changes', () => {
     expect(plan.nextLaunch).toEqual([
       { ...ref('bravo', 1), own: ['claude_config_dir', 'queued_ack_reaction', 'ack_reaction'], inherited: [] },
     ])
-    expect(plan.configDirsChanged).toBe(true)
     expect(changePlanCounts(plan)).toEqual(counts({ inPlace: 1 }))
     expect(lines).toEqual([
       header({ inPlace: 1 }),
@@ -1097,30 +1081,27 @@ describe('next-launch changes', () => {
 
   // Rows: the setting, the applied config's edit (bravo overriding the
   // default, with its own value, emoji or Off, in both configurations), the
-  // candidate's top-level change, whether the config directories changed, and
-  // the effect. In the prompt-key rows charlie also adds its own value equal
-  // to the new default, so it still counts as inheriting; the top-level mode
-  // stays append or becomes none, so the earlier-release clause is kept.
-  test.each<[NextLaunchSetting, (c: EditableInput) => void, (c: EditableInput) => void, boolean, string]>([
+  // candidate's top-level change, and the effect. In the prompt-key rows
+  // charlie also adds its own value equal to the new default, so it still
+  // counts as inheriting; the top-level mode stays append or becomes none, so
+  // the earlier-release clause is kept.
+  test.each<[NextLaunchSetting, (c: EditableInput) => void, (c: EditableInput) => void, string]>([
     [
       'claude_config_dir',
       noChange,
       (c) => (c.claude_config_dir = join(root, 'claude-default-2')),
-      true,
       "takes effect at each one's next launch, which starts fresh (the conversation is not resumed), instance kept until then.",
     ],
     [
       'queued_ack_reaction',
       (c) => (entry(c, 'bravo').queued_ack_reaction = 'hourglass'),
       (c) => (c.queued_ack_reaction = 'tada'),
-      false,
       "takes effect at each one's next launch or the next server start, whichever comes first, instance kept.",
     ],
     [
       'ack_reaction',
       (c) => (entry(c, 'bravo').ack_reaction = false),
       (c) => (c.ack_reaction = 'eyes'),
-      false,
       `${nextLaunchClause('ack_reaction', 'top-level')}.`,
     ],
     [
@@ -1130,7 +1111,6 @@ describe('next-launch changes', () => {
         c.append_system_prompt_file = join(root, 'prompt.md')
         entry(c, 'charlie').append_system_prompt_file = join(root, 'prompt.md')
       },
-      false,
       "takes effect at each one's next launch, instance kept (a conversation started by an earlier release, of any " +
         'persona, gets it at its next launch; one resumed with fresh_system_prompt false gets it at its next fresh conversation).',
     ],
@@ -1141,12 +1121,11 @@ describe('next-launch changes', () => {
         c.system_prompt_mode = 'none'
         entry(c, 'charlie').system_prompt_mode = 'none'
       },
-      false,
       `${nextLaunchClause('system_prompt_mode', 'top-level')}.`,
     ],
   ])(
     'a changed top-level %s is one settings line listing exactly its inheritors, with no persona line',
-    (setting, before, mutate, dirs, effect) => {
+    (setting, before, mutate, effect) => {
       const { plan, lines } = previewBetween(
         edited(before),
         edited((c) => {
@@ -1155,7 +1134,6 @@ describe('next-launch changes', () => {
         }),
       )
 
-      expect(plan.configDirsChanged).toBe(dirs)
       expect(plan.settings).toEqual([{ name: setting, inheritedBy: [ref('alpha', 0), ref('charlie', 2)] }])
       expect(plan.nextLaunch.map((p) => [p.key, p.own, p.inherited])).toEqual([
         ['alpha', [], [setting]],
@@ -1219,7 +1197,6 @@ describe('next-launch changes', () => {
       ['charlie', [setting], []],
     ])
     expect(plan.settings).toEqual([{ name: setting, inheritedBy: [ref('alpha', 0), ref('bravo', 1)] }])
-    expect(plan.configDirsChanged).toBe(false)
     expect(changePlanCounts(plan)).toEqual(counts({ inPlace: 1, settings: 1 }))
     expect(lines).toEqual([
       header({ inPlace: 1, settings: 1 }),
@@ -1317,7 +1294,6 @@ describe('next-launch changes', () => {
     const plan = buildChangePlan(applied(), valid(edited(mutate)), facts())
     if (!plan.valid) throw new Error('expected a valid plan')
 
-    expect(plan.configDirsChanged).toBe(false)
     expect(plan.settings).toEqual([{ name: setting, inheritedBy: [] }])
     expect(plan.nextLaunch).toEqual([])
     expect(render(plan)).toEqual([
@@ -1412,7 +1388,6 @@ describe('the prompt keys append_system_prompt_file and system_prompt_mode', () 
     )
 
     expect(plan.settings).toEqual(settings())
-    expect(plan.configDirsChanged).toBe(false)
     // Every persona listed is an inheritor only; none has a line of its own.
     const listed = new Set(plan.settings.flatMap((s) => s.inheritedBy ?? []).map((p) => p.key))
     expect(plan.nextLaunch.filter((p) => p.own.length === 0).map((p) => p.key)).toEqual([...listed])
@@ -1532,7 +1507,6 @@ describe('stop_hook_bootstrap is the immediate reply-reminder switch', () => {
     const { plan, lines } = preview(edited(c => { entry(c, 'bravo').stop_hook_bootstrap = false }))
     expect(plan.inPlace).toEqual([{ ...ref('bravo', 1), settings: ['stop_hook_bootstrap'] }])
     expect(plan.nextLaunch).toEqual([])
-    expect(plan.configDirsChanged).toBe(false)
     expect(lines).toEqual([
       header({ inPlace: 1 }),
       'persona "bravo" (key=bravo): stop_hook_bootstrap changed: applied in place immediately, instance kept.',
@@ -1549,7 +1523,6 @@ describe('stop_hook_bootstrap is the immediate reply-reminder switch', () => {
     ])
     expect(plan.unchanged).toEqual([ref('bravo', 1)])
     expect(plan.nextLaunch).toEqual([])
-    expect(plan.configDirsChanged).toBe(false)
     expect(lines.join('\n')).not.toMatch(/next (?:launch|server start)/)
   })
 
@@ -2108,7 +2081,7 @@ describe("a persona's own Operator Prompt File that cannot be read warns on each
     expect(lines.join('\n')).not.toContain('tag description only')
   })
 
-  test('warnings change nothing else: validity, noEffectiveChange, counts, header, apply inputs and configDirsChanged match the plan without the fact', () => {
+  test('warnings change nothing else: validity, noEffectiveChange, counts, header and apply inputs match the plan without the fact', () => {
     const before = (c: EditableInput) => {
       c.system_prompt_mode = 'none'
       entry(c, 'alpha').append_system_prompt_file = fileOf('alpha')
@@ -2141,7 +2114,6 @@ describe("a persona's own Operator Prompt File that cannot be read warns on each
       'alpha',
     ])
     expect(warned.noEffectiveChange).toBe(plain.noEffectiveChange)
-    expect(warned.configDirsChanged).toBe(plain.configDirsChanged)
     expect(changePlanCounts(warned)).toEqual(changePlanCounts(plain))
     expect(warnedLines[0]).toBe(plainLines[0]!)
     expect(applyStepInputs(warned, previous, candidate)).toEqual(applyStepInputs(plain, previous, candidate))
@@ -2675,6 +2647,13 @@ describe('no effective change', () => {
       },
     ],
     [
+      'an own claude_config_dir written as a symlink to the same directory',
+      () => {
+        aliases.set(join(root, 'link-claude'), join(root, 'bravo-claude'))
+        return edited((c) => (entry(c, 'bravo').claude_config_dir = join(root, 'link-claude')))
+      },
+    ],
+    [
       'a working_directory written in a ~ form of the same directory',
       // The temp home is <root>/home, so this expands to <root>/personas/bravo/work.
       () => edited((c) => (entry(c, 'bravo').working_directory = '~/../personas/bravo/work')),
@@ -2715,111 +2694,6 @@ describe('no effective change', () => {
       facts({ realPath: (p) => (p === unrelated ? target : p) }),
     )
     expect(aliased.valid && aliased.noEffectiveChange).toBe(true)
-  })
-})
-
-// ---------------------------------------------------------------------------
-// configDirsChanged: the template refresh (step 5), never rendered
-// ---------------------------------------------------------------------------
-
-describe('configDirsChanged', () => {
-  /** A file-form config of `personas`, with a top-level `claude_config_dir` only when `top` is given. */
-  const bare = (personas: PersonaInput[], top?: string): PersonaConfigInput => ({
-    personas,
-    ...(top !== undefined ? { claude_config_dir: top } : {}),
-  })
-  const alpha = (overrides: Partial<PersonaInput> = {}): PersonaInput => persona('alpha', 'C0A0001', overrides)
-  const delta = (overrides: Partial<PersonaInput> = {}): PersonaInput => persona('delta', 'C0D0001', overrides)
-  /** alpha alone, with no config dir anywhere: it runs on `<home>/.claude`. */
-  const defaultOnly = (): PersonaConfig => parse(bare([alpha()]))
-  /** A resolved config with no personas (the loader would reject it; the plan takes it as data). */
-  const empty = (): PersonaConfig => ({ ...defaultOnly(), personas: [] })
-
-  test.each<[string, boolean, () => PersonaConfig, () => PersonaConfig]>([
-    ['nothing changed', false, applied, applied],
-    [
-      'an explicit <home>/.claude in place of none',
-      false,
-      defaultOnly,
-      () => parse(bare([alpha({ claude_config_dir: join(home, '.claude') })])),
-    ],
-    ['~/.claude in place of none', false, defaultOnly, () => parse(bare([alpha({ claude_config_dir: '~/.claude' })]))],
-    ['a top-level ~/.claude in place of none', false, defaultOnly, () => parse(bare([alpha()], '~/.claude'))],
-    [
-      'a changed own dir',
-      true,
-      applied,
-      () => edited((c) => (entry(c, 'bravo').claude_config_dir = join(root, 'bravo-claude-2'))),
-    ],
-    [
-      'a changed inherited default',
-      true,
-      applied,
-      () => edited((c) => (c.claude_config_dir = join(root, 'claude-default-2'))),
-    ],
-    ['an added persona on the default', false, defaultOnly, () => parse(bare([alpha(), delta()]))],
-    ['an added persona inheriting a dir already in use', false, applied, () => edited((c) => c.personas.push(delta()))],
-    [
-      'an added persona on a new dir',
-      true,
-      applied,
-      () => edited((c) => c.personas.push(delta({ claude_config_dir: join(root, 'delta-claude') }))),
-    ],
-    [
-      'a removed persona that was the only user of its dir',
-      true,
-      applied,
-      () => edited((c) => c.personas.splice(1, 1)),
-    ],
-    ['a removed persona whose dir another still uses', false, applied, () => edited((c) => c.personas.splice(0, 1))],
-    ['an empty persona set in place of default-only', false, defaultOnly, empty],
-    ['default-only in place of an empty persona set', false, empty, defaultOnly],
-    [
-      'a non-default dir in place of an empty persona set',
-      true,
-      empty,
-      () => parse(bare([alpha()], join(root, 'claude-x'))),
-    ],
-  ])('%s: configDirsChanged is %p', (_label, expected, before, after) => {
-    const plan = buildChangePlan(before(), valid(after()), facts())
-    if (!plan.valid) throw new Error('expected a valid plan')
-
-    expect(plan.configDirsChanged).toBe(expected)
-    render(plan)
-  })
-
-  test('an own claude_config_dir via a symlink to the same dir reads no effective change, yet changes the dirs', () => {
-    aliases.set(join(root, 'link-claude'), join(root, 'bravo-claude'))
-    const { plan, lines } = preview(edited((c) => (entry(c, 'bravo').claude_config_dir = join(root, 'link-claude'))))
-
-    // The preview compares by real path; the template is written from the lexical path.
-    expect(plan).toEqual(
-      planWith({
-        unchanged: [ref('alpha', 0), ref('bravo', 1), ref('charlie', 2)],
-        noEffectiveChange: true,
-        configDirsChanged: true,
-      }),
-    )
-    expect(lines).toEqual([NO_EFFECT_LINE])
-  })
-
-  test('the default dir is resolved under the injected home, not the OS home', () => {
-    const before = defaultOnly()
-    const after = parse(bare([alpha({ claude_config_dir: join(home, '.claude') })]))
-
-    expect(buildChangePlan(before, valid(after), facts()).configDirsChanged).toBe(false)
-    expect(buildChangePlan(before, valid(after), facts({ home: join(root, 'other-home') })).configDirsChanged).toBe(true)
-  })
-
-  test.each<[string, ChangePlanCandidate]>([
-    ['an invalid config', { kind: 'invalid', error: 'e' }],
-    ['a missing config file', { kind: 'unreadable', path: '/nowhere/config.json', missing: true, code: 'ENOENT' }],
-  ])('%s never changes the dirs: nothing will be applied', (_label, candidate) => {
-    // The applied set is non-default, so comparing it against no personas would read as a change.
-    const plan = buildChangePlan(applied(), candidate, facts())
-
-    expect(plan.valid).toBe(false)
-    expect(plan.configDirsChanged).toBe(false)
   })
 })
 

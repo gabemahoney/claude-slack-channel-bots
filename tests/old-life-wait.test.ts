@@ -740,7 +740,7 @@ describe('start 1: apply step 1 holds each key it records at the old declaration
 
   /** The plan of `candidate` over `applied`, paths compared as written. */
   function planOf(applied: PersonaConfig, candidate: PersonaConfig): ValidChangePlan {
-    const plan = buildChangePlan(applied, { kind: 'valid', config: candidate }, { realPath: (p) => p, home: dir })
+    const plan = buildChangePlan(applied, { kind: 'valid', config: candidate }, { realPath: (p) => p })
     if (!plan.valid) throw new Error('the candidate is not valid')
     return plan
   }

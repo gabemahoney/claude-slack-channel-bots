@@ -73,7 +73,7 @@ async function main() {
     removeLegacyReplyHooks: () => {},
     log: (line: string) => console.error(line),
   }))
-  await installSlackChannelBotTemplate(personaCfg)
+  await installSlackChannelBotTemplate()
 
 
   const instanceId = personaInstanceId(key)

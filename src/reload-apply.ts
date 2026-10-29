@@ -2,7 +2,7 @@
  * reload-apply.ts — The step-ordered apply of a confirmed change and its log
  * lines.
  *
- * A confirmed, valid candidate is applied in six steps; each step completes
+ * A confirmed, valid candidate is applied in five steps; each step completes
  * for every persona before the next starts:
  *
  *   1. record the retired keys of removed personas (a renamed persona's old
@@ -18,21 +18,18 @@
  *      modify);
  *   3. in-place updates;
  *   4. credentials reconnects;
- *   5. the agent-director template refresh, only when the set of effective
- *      config directories changed (`configDirsChanged`);
- *   6. bring-ups of added personas (and the new half of a destructive
+ *   5. bring-ups of added personas (and the new half of a destructive
  *      modify).
  *
- * Steps 2–6 are slots (`ApplyStepSlots`): a body per step; an unbound slot
+ * Steps 2–5 are slots (`ApplyStepSlots`): a body per step; an unbound slot
  * does nothing. `applyStepInputs` hands each slot the `Persona` declarations
  * of every class of the change plan (removed, added, the two halves of a
  * destructive modify, in place, credentials, credentials-broken), taken from
  * the plan the detection tick built from the confirmed bytes
  * (`buildChangePlan`, `reload-plan.ts`), never from a second diff; each body
  * binds to the classes its step acts on. `applyStepsFor` decides which slots
- * run: a plan with no effective change runs only slot 5, and only when its
- * config directories changed. `runApplySteps` runs them in order, each
- * awaited before the next.
+ * run: a plan with no effective change runs none. `runApplySteps` runs them
+ * in order, each awaited before the next.
  *
  * The controller's default bodies are `lifecycleApplySlots`: per-step
  * fan-outs (`fanOutPersonas`) over the lifecycle members, step 2 to
@@ -40,8 +37,7 @@
  * modify, step 3 to `updateInPlace` for each persona modified in place (once
  * per persona), step 4 to `reconnectCredentials` for each persona whose
  * credentials changed and that is not broken by its credentials when step 4
- * runs, step 5 to `refreshTemplate` once with the applied configuration, and
- * step 6 to `bringUp` for each added one and the new half of each
+ * runs, and step 5 to `bringUp` for each added one and the new half of each
  * destructive modify and, as a recovery (`{ recovery: true }`), for each
  * persona whose credentials changed and that step 4 did not reconnect
  * because it was broken by its credentials (the recovery re-checks inside
@@ -64,7 +60,7 @@
  * agent-director, arms a timer or logs, and nothing runs at import;
  * `runApplySteps` and the fan-outs only call and await the injected bodies,
  * members and queries. The only state is the default bodies' per-apply set
- * of the personas step 4 reconnected, which step 6 reads. No output holds a
+ * of the personas step 4 reconnected, which step 5 reads. No output holds a
  * token, credentials content, a digest or a fingerprint.
  *
  * SPDX-License-Identifier: MIT
@@ -100,15 +96,14 @@ export const RELOAD_NOOP = 'reload-noop'
 export const RELOAD_STALE_CONFIRMATION = 'reload-stale-confirmation'
 
 // ---------------------------------------------------------------------------
-// Steps 2–6
+// Steps 2–5
 // ---------------------------------------------------------------------------
 
-/** The apply steps after step 1, in the order they run (steps 2–6). */
+/** The apply steps after step 1, in the order they run (steps 2–5). */
 export const APPLY_STEPS = [
   'teardowns',
   'in-place-updates',
   'credentials-reconnects',
-  'template-refresh',
   'bring-ups',
 ] as const
 
@@ -133,10 +128,9 @@ export interface CredentialsApplyInput {
  * plan's classes, each taken from the configuration that declares it. A step
  * binds to the classes it acts on: step 2 tears down `removed` and
  * `destructiveOld`, step 3 updates `inPlace`, step 4 reconnects
- * `credentials` and step 6 brings up `credentialsBroken` (each re-checked
- * when the step runs, so a persona can move from one to the other), step 5
- * runs when `configDirsChanged` and reads `applied`, step 6 brings up `added`
- * and `destructiveNew`. Holds no token or digest.
+ * `credentials` and step 5 brings up `credentialsBroken` (each re-checked
+ * when the step runs, so a persona can move from one to the other) along
+ * with `added` and `destructiveNew`. Holds no token or digest.
  */
 export interface ApplyStepInputs {
   /** The applied configuration before step 1. */
@@ -169,27 +163,25 @@ export interface ApplyStepInputs {
    * candidate order.
    */
   credentialsBroken: CredentialsApplyInput[]
-  /** Whether the set of effective config directories changed (step 5). */
-  configDirsChanged: boolean
 }
 
 /** The body of one step: acts on its inputs for every persona and settles once all of them are done. */
 export type ApplyStepBody = (inputs: ApplyStepInputs) => Promise<unknown>
 
-/** The bodies of steps 2–6; an unbound slot does nothing. */
+/** The bodies of steps 2–5; an unbound slot does nothing. */
 export type ApplyStepSlots = Partial<Record<ApplyStepName, ApplyStepBody>>
 
 /** The per-persona lifecycle members the default step bodies fan out to (`ReloadLifecycleOps` in `reload.ts`). */
 export type ApplyLifecycleMembers = Pick<
   ReloadLifecycleOps,
-  'teardown' | 'updateInPlace' | 'bringUp' | 'reconnectCredentials' | 'refreshTemplate'
+  'teardown' | 'updateInPlace' | 'bringUp' | 'reconnectCredentials'
 >
 
 /** Options of an apply bring-up (`ReloadLifecycleOps.bringUp`). */
 export interface ApplyBringUpOptions {
   /**
    * The persona is not new: it is broken by its credentials and its
-   * credentials file changed (step 6recovery). Its
+   * credentials file changed (step 5's recovery). Its
    * leftover state is cleared before the same bring-up runs; if it is not
    * broken by its credentials any more when the operation runs, its changed
    * credentials are applied as step 4's reconnect would apply them. Absent
@@ -201,7 +193,7 @@ export interface ApplyBringUpOptions {
 /**
  * What `reconnectCredentials` resolves with when the persona is broken by its
  * credentials by the time the operation runs: it was not reconnected, and
- * step 6 brings it up instead. Anything else counts
+ * step 5 brings it up instead. Anything else counts
  * as reconnected.
  */
 export interface CredentialsBrokenAtReconnect {
@@ -210,7 +202,7 @@ export interface CredentialsBrokenAtReconnect {
 
 /**
  * Whether persona `key` is broken by its credentials now,
- * asked by steps 4 and 6 when they run, not at the preview; undefined when
+ * asked by steps 4 and 5 when they run, not at the preview; undefined when
  * it cannot be told, and the plan's
  * `credentialsBroken` decides.
  */
@@ -227,7 +219,7 @@ function personaByKey(config: PersonaConfig, key: string): Persona {
 }
 
 /**
- * The inputs of steps 2–6 for `plan`, the plan of `applied` against
+ * The inputs of steps 2–5 for `plan`, the plan of `applied` against
  * `previous`, split by class: each persona the plan lists, taken by key from
  * the configuration that declares it (a removed persona and the old half of
  * a destructive modify from `previous`, everything else from `applied`). Pure.
@@ -248,7 +240,6 @@ export function applyStepInputs(plan: ValidChangePlan, previous: PersonaConfig, 
     })),
     credentials: credentials.filter((c) => c.change.credentialsBroken !== true),
     credentialsBroken: credentials.filter((c) => c.change.credentialsBroken === true),
-    configDirsChanged: plan.configDirsChanged,
   }
 }
 
@@ -299,10 +290,7 @@ function isCredentialsBrokenAtReconnect(result: unknown): result is CredentialsB
  * half of every destructive modify (as the previous configuration declares
  * it), step 3 updates every persona modified in place (`inputs.inPlace`, one
  * update per persona), step 4 reconnects every persona whose credentials
- * changed and that is not broken by its credentials, step 5 refreshes the
- * agent-director template once from the applied configuration (selected by
- * `applyStepsFor` only when the config directories changed; the refresh
- * reports its own failure, so it settles either way), step 6 brings up every
+ * changed and that is not broken by its credentials, step 5 brings up every
  * added one and the new half of every destructive modify (as the applied
  * configuration declares it; its teardown in step 2 left nothing, so it
  * comes up fresh), and every persona whose credentials changed and that
@@ -313,25 +301,25 @@ function isCredentialsBrokenAtReconnect(result: unknown): result is CredentialsB
  * `credentials` and `credentialsBroken` decides), because a Web API call can
  * break a persona between the preview and the apply; a persona the
  * reconnect found broken by its credentials when it ran
- * (`CredentialsBrokenAtReconnect`) is left to step 6 too. The recovery
+ * (`CredentialsBrokenAtReconnect`) is left to step 5 too. The recovery
  * re-checks inside the persona's serializer turn: a persona that is not
  * broken any more by then (a pending reconnect of an earlier change brought
  * it up) gets the change as step 4 would have applied it. When step 4 did
- * not run in the apply, step 6 asks `credentialsBrokenNow` itself.
+ * not run in the apply, step 5 asks `credentialsBrokenNow` itself.
  * Each step settles once every persona's operation settled, a rejection going
  * to `onFailure`; step 4 settles once every persona's first attempt settled.
  * Step 3 comes before step 4, so a persona modified in place whose
  * credentials also changed is updated before it is reconnected. Next-launch
  * changes have no body: step 1's swap is all they need. Builds the bodies
  * only; the one state they keep is the set of personas step 4 reconnected,
- * per apply (its inputs), for step 6.
+ * per apply (its inputs), for step 5.
  */
 export function lifecycleApplySlots(
   members: ApplyLifecycleMembers,
   onFailure: ApplyPersonaFailure,
   credentialsBrokenNow: CredentialsBrokenNowQuery = () => undefined,
 ): ApplyStepSlots {
-  /** Per apply, the keys step 4 reconnected (or tried to): step 6 does not bring them up. */
+  /** Per apply, the keys step 4 reconnected (or tried to): step 5 does not bring them up. */
   const reconnectedAt = new WeakMap<ApplyStepInputs, Set<string>>()
   const brokenNow = (change: CredentialsApplyInput): boolean =>
     credentialsBrokenNow(change.persona.key) ?? change.change.credentialsBroken === true
@@ -370,7 +358,6 @@ export function lifecycleApplySlots(
         (persona, err) => onFailure('credentials-reconnects', persona, err),
       )
     },
-    'template-refresh': (inputs) => members.refreshTemplate(inputs.applied),
     'bring-ups': async (inputs) => {
       const reconnected = reconnectedAt.get(inputs)
       // Every change step 4 left because the persona was broken by its
@@ -397,15 +384,10 @@ export function lifecycleApplySlots(
 
 /**
  * The steps after step 1 that run for `plan`, in order: every step for a plan
- * with an effect, the template refresh (step 5) only when the config
- * directories changed, and for a plan with no effective change nothing but
- * that refresh (a no-op still refreshes the template whose rule
- * text changed). Pure.
+ * with an effect, none for a plan with no effective change. Pure.
  */
 export function applyStepsFor(plan: ValidChangePlan): ApplyStepName[] {
-  return APPLY_STEPS.filter((step) =>
-    step === 'template-refresh' ? plan.configDirsChanged : !plan.noEffectiveChange,
-  )
+  return plan.noEffectiveChange ? [] : [...APPLY_STEPS]
 }
 
 /**

@@ -186,7 +186,6 @@ describe('every top-level key the loader accepts is compared', () => {
   function plan(top: Record<string, unknown>): ValidChangePlan {
     const result = buildChangePlan(parse(input()), { kind: 'valid', config: parse(input(top)) }, {
       realPath: (p) => p,
-      home: join(root, 'home'),
     })
     if (!result.valid) throw new Error(result.error)
     return result
@@ -262,7 +261,6 @@ describe('every top-level key the loader accepts is compared', () => {
 function planBetween(before: PersonaConfigInput, after: PersonaConfigInput): ValidChangePlan {
   const result = buildChangePlan(parse(before), { kind: 'valid', config: parse(after) }, {
     realPath: (p) => p,
-    home: join(root, 'home'),
   })
   if (!result.valid) throw new Error(result.error)
   return result

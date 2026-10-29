@@ -72,15 +72,15 @@
  *    `redactSlackLogText` (URL-like and token-like text replaced) or a safe
  *    describer that applies it (`SAFE_DESCRIBERS`: `describeThrownValue` and
  *    `describeLogMessage` render it as `message="…"`, the
- *    `describeAgentDirectorFailure` copies and `describeRefreshFailure` the
- *    same). In every file under src/, a log call (a console method, or `log`,
- *    `logFailure`, `logViaDeps`, `logDeps`, `safeLog`, `recordStartupError`
- *    or `fatal`, bare or on an object) therefore never passes a caught error
- *    as an argument,
- *    interpolates it, reads its message or stack outside a describer call,
- *    hands it to a function that is not a safe describer (`String(err)`),
- *    logs an `errDescription` not through `redactSlackLogText` or an
- *    `errName` not checked by `isSafeIdentifier`. Every describer call (its
+ *    `describeAgentDirectorFailure` copies the same). In every file under
+ *    src/, a log call (a console method, or `log`, `logFailure`,
+ *    `logViaDeps`, `logDeps`, `safeLog`, `recordStartupError` or `fatal`,
+ *    bare or on an object) therefore never passes a caught error as an
+ *    argument, interpolates it, reads its message or stack outside a
+ *    describer call, hands it to a function that is not a safe describer
+ *    (`String(err)`), logs an `errDescription` not through
+ *    `redactSlackLogText` or an `errName` not checked by
+ *    `isSafeIdentifier`. Every describer call (its
  *    arguments included) is blanked before the rules run, so
  *    `redactSlackLogText(err.message)` passes and a bare `err.message` beside
  *    it is still flagged. A caught error is a `catch` or `.catch(…)` binding,
@@ -143,7 +143,7 @@ const SOURCE_SURFACES: [RegExp, string][] = [
   [/^src\/health-check\.ts$/, 'the health check, whose lines carry agent-director failure text'],
   [/^src\/cli\.ts$/, 'the CLI, which loads the config and logs agent-director failure text'],
   [/^src\/cli-teardown\.ts$/, "the CLI teardown commands' pure pieces, whose precheck failure lines and teardown verdicts and outcomes carry agent-director failure text (described, redacted) to the terminal and clean_restart.log"],
-  [/^src\/agent-director-template\.ts$/, "the template install and refresh, whose lines and startup error carry agent-director failure text"],
+  [/^src\/agent-director-template\.ts$/, "the boot template install, whose startup error carries agent-director failure text"],
   [/^src\/ad-error-class\.ts$/, "the agent-director error classifier, whose reported message carries agent-director failure text (an error's description) to log lines"],
   [/^src\/ad-settings\.ts$/, "the agent-director settings reader, which reads agent-director's config.toml and logs a refused read's reason"],
   [/^src\/unavailable-retry\.ts$/, "the UNAVAILABLE retry timer, whose lines can carry agent-director failure text (a cause or a failed retry, described)"],
@@ -744,7 +744,6 @@ const SAFE_DESCRIBERS = [
   // describeThrownValue without the stack's frames (src/persona-connection-errors.ts).
   'describeThrownValueWithoutStack',
   'describeCliFailure',
-  'describeRefreshFailure',
   'redactSlackLogText',
   'isSafeIdentifier',
   'slackPlatformReason',

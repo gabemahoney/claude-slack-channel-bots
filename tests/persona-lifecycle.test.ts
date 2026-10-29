@@ -1,6 +1,5 @@
 
 
-import type { MakeTemplateParams } from 'agent-director'
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -390,23 +389,6 @@ interface Fixture {
   connections: PersonaLifecycleDeps['connections']
   /** Every recording `bringUps.changeCredentials` call's connections and hooks, in order. */
   changeCalls: Array<{ connections: CredentialsChangeConnections; hooks: CredentialsChangeHooks | undefined }>
-  /** Every `makeTemplate` call the template refresh made on its stub agent-director client, in order. */
-  templateCalls: MakeTemplateParams[]
-}
-
-/**
- * What the boot install wrote (the template refresh's `installed`): every
- * field but `allow` must reach the refresh unchanged. Its fields differ from
- * what `buildTemplateParams` would give, so a refresh built from anything
- * else shows.
- */
-const INSTALLED_TEMPLATE: MakeTemplateParams = {
-  name: 'slack-channel-bot',
-  label: ['app=cscb'],
-  relay_mode: 'on',
-  agent_args: ['--dangerously-load-development-channels', 'server:slack-channel-router', '--mcp-config', '/start/mcp.json'],
-  allow: ['Read(//start/claude/projects/*/memory/**)'],
-  deny: ['Read(//start/secret/**)'],
 }
 
 function makeFixture(opts: FixtureOptions = {}): Fixture {
@@ -416,7 +398,6 @@ function makeFixture(opts: FixtureOptions = {}): Fixture {
   const lines: string[] = []
   const submitted: string[] = []
   const changeCalls: Fixture['changeCalls'] = []
-  const templateCalls: MakeTemplateParams[] = []
   const applied: Persona[] = [a]
   const serializer = createPersonaSerializer()
   const fails = new Set(opts.fail ?? [])
@@ -501,15 +482,11 @@ function makeFixture(opts: FixtureOptions = {}): Fixture {
     forgetReplyReminders: rec('forgetReplyReminders', byKey, async () => undefined),
     storageCheck: rec('storageCheck', byPersona, () => undefined),
     launch: rec('launch', byPersona, async () => ({ key: 'x', action: 'spawned' })),
-    templateRefresh: {
-      installed: INSTALLED_TEMPLATE,
-      getClient: () => makeStubClient({ makeTemplateCalls: templateCalls }),
-    },
     ...opts.overrides,
   }
   return {
     lifecycle: createPersonaLifecycle(deps), serializer, config, a, b, applied, trail, lines, submitted,
-    connections: deps.connections, changeCalls, templateCalls,
+    connections: deps.connections, changeCalls,
   }
 }
 
@@ -2267,7 +2244,7 @@ describe('persona teardown over the real latch: the key\'s latch and CONFLICT ep
   test('the old half of a destructive modify (B still applied) forgets B\'s latch too: the new half starts unlatched and, meeting the same CONFLICT itself, latches with exactly one post for B', async () => {
     const r = makeLatched()
     const b = r.f.b
-    r.f.applied.push(b) // B keeps its key applied until step 6 brings its new declaration up
+    r.f.applied.push(b) // B keeps its key applied until step 5 brings its new declaration up
     r.latch.set(r.f.a.key, OWN_ID)
     r.latch.set(b.key, LEFTOVER)
     const bNotice = leftoverNotice(r)
@@ -2656,7 +2633,7 @@ describe('persona teardown over the real bounded-retry kill, outage state, notif
   /**
    * Step 1 of a destructive modify: B's key stays applied, its new half's
    * declaration sending notices to another channel than the old half's, its
-   * client validated (the new half is up once step 6 ran). Returns the new
+   * client validated (the new half is up once step 5 ran). Returns the new
    * half.
    */
   function newHalfOfB(r: RealFixture): Persona {
@@ -2921,7 +2898,7 @@ describe('persona teardown over the real bounded-retry kill, outage state, notif
       killQueue: [cannedErr(errTmuxUnresponsive('kill')), cannedOk(cannedKillResult(true))],
       statusResult: cannedStatusResult({ state: 'pending', launch_started_at: SAMPLE_LAUNCH_START_NONE }),
     })
-    r.f.applied.push(r.f.b) // B keeps its key applied until step 6 brings its new declaration up
+    r.f.applied.push(r.f.b) // B keeps its key applied until step 5 brings its new declaration up
 
     await tearDown(r, r.f.b)
     await flush()
@@ -3016,7 +2993,7 @@ describe('persona teardown over the real bounded-retry kill, outage state, notif
     const unreachable = new ErrSystemInstallDisappeared('kill', '/opt/ad/bin')
     const r = makeReal({ killError: unreachable })
     const b = r.f.b
-    const newHalf = newHalfOfB(r) // B keeps its key applied until step 6 brings its new declaration up
+    const newHalf = newHalfOfB(r) // B keeps its key applied until step 5 brings its new declaration up
     r.h.validated.delete(b.key) // its connection is stopped: no validated client, so a notice outside the window would be held
 
     await tearDown(r, b)
@@ -3027,7 +3004,7 @@ describe('persona teardown over the real bounded-retry kill, outage state, notif
     expect(r.startupEntries()).toEqual([teardownNoticeEntry(b, onsetNotice!.text)])
     expect([...getOutageFlags(b.key)]).toEqual(['ad-unreachable'])
 
-    // Step 6: B's new half comes up and its held notices are flushed: none was held.
+    // Step 5: B's new half comes up and its held notices are flushed: none was held.
     r.h.validate(b.key)
     await r.h.notifier.flush(b.key)
     expect(r.h.posts(b.key)).toEqual([])
@@ -3108,7 +3085,7 @@ describe('persona teardown over the real bounded-retry kill, outage state, notif
     const b = r.f.b
     const k = b.key
     const latch = installLatch((key) => configured && key === k)
-    newHalfOfB(r) // B keeps its key applied until step 6 brings its new declaration up
+    newHalfOfB(r) // B keeps its key applied until step 5 brings its new declaration up
     controller.arm(r.f.a.key, { kind: UNAVAILABLE_RETRY_CAUSE_UNAVAILABLE })
 
     await tearDown(r, b)
@@ -3714,7 +3691,7 @@ describe('apply bring-up: storage check, bring-up, then a launch only when up', 
 })
 
 // ---------------------------------------------------------------------------
-// Recovery bring-up (step 6): a persona broken by its
+// Recovery bring-up (step 5): a persona broken by its
 // credentials whose credentials file changed. Decided when it runs.
 // ---------------------------------------------------------------------------
 
@@ -3740,7 +3717,7 @@ const STATES = {
   up: { outcome: 'up', causes: {} },
 } satisfies Record<string, PersonaBringUpState>
 
-describe('recovery bring-up (step 6): a credentials-broken persona is cleared, then brought up afresh', () => {
+describe('recovery bring-up (step 5): a credentials-broken persona is cleared, then brought up afresh', () => {
   const recovery = { recovery: true } as const
 
   /** B's recovery-specific steps, then the apply bring-up's, for an `up` result. */
@@ -4378,7 +4355,7 @@ describe('credentials change over the real controller and manager: the DM forget
     assertNoLeak({ lines: s.h.lines, lifecycle: s.f.lines })
   })
 
-  test('step 6\'s recovery of B, broken by its credentials when step 4 ran, finds it up again (an earlier change\'s pending reconnect swapped meanwhile): the confirmed change C is applied as a credentials change, so B ends on C with no fresh bring-up', async () => {
+  test('step 5\'s recovery of B, broken by its credentials when step 4 ran, finds it up again (an earlier change\'s pending reconnect swapped meanwhile): the confirmed change C is applied as a credentials change, so B ends on C with no fresh bring-up', async () => {
     const s = await makeStatusStack()
     const applied = { ...s.h.config!, personas: [s.a, s.b] }
     // An earlier confirmed change A is left retrying; then B's own connection is refused.
@@ -4386,10 +4363,10 @@ describe('credentials change over the real controller and manager: the DM forget
     await s.f.lifecycle.reconnectCredentials(s.b, applied)
     await s.revokeCurrent()
 
-    // A later confirmed change C: step 4 leaves B to step 6 ...
+    // A later confirmed change C: step 4 leaves B to step 5 ...
     const c = s.rotate('C')
     expect(await s.f.lifecycle.reconnectCredentials(s.b, applied)).toEqual({ kind: 'credentials-broken' })
-    // ... and A's reconnect swaps before step 6 runs.
+    // ... and A's reconnect swaps before step 5 runs.
     await s.h.clock.advance(FIRST_RETRY_MS)
     expect(s.connectedWith()).toBe('A')
     await flush()
@@ -4567,39 +4544,13 @@ describe('in-place update: forget the cached DM when its destination settings ch
 })
 
 // ---------------------------------------------------------------------------
-// Template refresh (step 5) through the lifecycle: its dependencies
-// passed through, not serialized. The refresh itself (the `allow`
-// replacement, the exact lines, token safety, a rejection) is pinned in
-// agent-director-template.test.ts.
+// The composition: the four per-persona operations and nothing else (no
+// template operation; a confirmed apply never rewrites the template).
 // ---------------------------------------------------------------------------
 
-describe('template refresh (step 5) through the lifecycle: the start-time template and client passed through; not serialized', () => {
-  /** The applied config: B alone, whose own config dir gives the only rule (no default dir, so no home is read). */
-  const appliedOf = (f: Fixture): PersonaConfig => ({ ...f.config, personas: [f.b] })
-
-  test.each<[string, boolean]>([['live', false], ['dry run', true]])('%s: one makeTemplate call through templateRefresh.getClient with templateRefresh.installed\'s fields; its line goes to deps.log; no persona operation', async (_label, dryRun) => {
-    const f = makeFixture({ dryRun })
-
-    const result = await f.lifecycle.refreshTemplate(appliedOf(f))
-
-    expect(result).toEqual({ kind: 'refreshed', path: expect.stringMatching(/slack-channel-bot\.toml$/) })
-    expect(f.templateCalls).toEqual([{ ...INSTALLED_TEMPLATE, allow: expect.any(Array), overwrite: true }])
-    expect(f.lines).toEqual([expect.stringMatching(/^\[slack\] template refresh: rewrote /)])
-    expect(f.trail).toEqual([])
-    expect(f.submitted).toEqual([])
-  })
-
-  test('not serialized: it resolves while an operation holds A\'s and B\'s turns', async () => {
-    const f = makeFixture()
-    const blocker = Promise.withResolvers<void>()
-    const held = [f.serializer.run(f.a.key, () => blocker.promise), f.serializer.run(f.b.key, () => blocker.promise)]
-
-    const done = f.lifecycle.refreshTemplate(appliedOf(f))
-    expect(await settled(done)).toBe(true)
-    expect(f.templateCalls).toHaveLength(1)
-
-    blocker.resolve()
-    await Promise.all(held)
+describe('createPersonaLifecycle composition', () => {
+  test('its members are exactly teardown, bringUp, reconnectCredentials and updateInPlace', () => {
+    expect(Object.keys(makeFixture().lifecycle).sort()).toEqual(['bringUp', 'reconnectCredentials', 'teardown', 'updateInPlace'])
   })
 })
 
@@ -4911,7 +4862,7 @@ describe('persona teardown serialization', () => {
       expect(r.h.manager.status(r.b.key)).toMatchObject({ state: 'up' })
       expect(r.launches).toEqual([])
 
-      r.f.applied.push(r.b) // B's key stays applied (its new declaration is brought up at step 6)
+      r.f.applied.push(r.b) // B's key stays applied (its new declaration is brought up at step 5)
       const done = r.f.lifecycle.teardown(r.b)
       await flush()
       expect(r.controller.state(r.b.key)).toBeUndefined()

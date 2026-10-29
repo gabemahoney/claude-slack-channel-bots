@@ -1,11 +1,13 @@
 /**
- * agent-director-template.ts — boot-time template install, and its
- * apply-time refresh (step 5).
+ * agent-director-template.ts — boot-time template install.
  *
- * Builds the `MakeTemplateParams` from the resolved PersonaConfig and calls
+ * Builds the `MakeTemplateParams` (`buildTemplateParams`) and calls
  * `client.makeTemplate({ ..., overwrite: true })`, giving us "ensure
- * post-state" semantics — the slack-channel-bot template exists with
- * the right contents after every boot, regardless of prior state.
+ * post-state" semantics — the slack-channel-bot template exists with the
+ * right contents after every boot, regardless of prior state. Its `allow`
+ * holds only the reply rule; each spawn passes its persona's one Memory-Read
+ * Rule as its own `allow` (`deriveMemoryReadAllowRule`), so no launch
+ * inherits another persona's rule from the template.
  *
  * Atomic replacement is the library's responsibility (sibling-tempfile +
  * rename(2), shipped in agent-director v0.4.3).
@@ -14,22 +16,15 @@
  * other `AgentDirectorError`, or a non-typed throw — the boot install records
  * a fatal startup error and exits non-zero. The template is load-bearing.
  *
- * The refresh (`refreshSlackChannelBotTemplate`) rewrites the same template
- * after a confirmed configuration change whose set of effective config
- * directories changed (the reload apply runs it only then, from the change
- * plan's `configDirsChanged`). Only the memory-read `allow` rules follow the
- * new persona set; every other field is what the boot install wrote (they
- * take effect at the next start). Neither carries `agent_args`: every spawn
- * passes its own (`buildPersonaAgentArgs`, built here and used by the
- * session manager's spawn params). A rejection is logged in one line and is not fatal, and nothing
- * retries it: the rules stay as last installed until the next refresh or
- * start.
+ * Only the boot install writes the template; a confirmed configuration
+ * change never rewrites it. It carries no `agent_args`: every spawn passes
+ * its own (`buildPersonaAgentArgs`, built here and used by the session
+ * manager's spawn params).
  *
  * SPDX-License-Identifier: MIT
  */
 
 import { MCP_SERVER_NAME } from './config.ts'
-import { homedir } from 'node:os'
 import { posix as pathPosix } from 'node:path'
 import type { MakeTemplateParams, MakeTemplateResult } from 'agent-director'
 
@@ -38,9 +33,8 @@ import {
 } from './agent-director-errors.ts'
 import { getClient, DEFAULT_TEMPLATE_NAME } from './agent-director-client.ts'
 import { recordStartupError } from './startup-errors.ts'
-import type { PersonaConfig } from './config.ts'
-import { effectiveClaudeConfigDirs, personaPromptFilePath } from './persona-identity.ts'
-import { describeLogMessage, describeThrownValue, isSafeIdentifier } from './persona-connection-errors.ts'
+import type { Persona, PersonaConfig } from './config.ts'
+import { personaPromptFilePath, resolveClaudeConfigDir } from './persona-identity.ts'
 
 // ---------------------------------------------------------------------------
 // Injectable dependency surface
@@ -66,46 +60,59 @@ function mergeDeps(overrides?: Partial<TemplateInstallDeps>): TemplateInstallDep
 }
 
 // ---------------------------------------------------------------------------
-// F5 — memory-read allow-rule derivation
+// memory-read allow-rule derivation
 // ---------------------------------------------------------------------------
 
 /**
- * F5 — derive the distinct effective Claude config directories across all
- * personas and emit one memory-subdir Read allow rule per dir (the emitted rule
- * is `Read(//<abs-config-dir>/projects/[STAR]/memory/[STARSTAR])`, scoped to
- * the per-project memory subdirectory only — see the security note at the call
- * site for why the config-dir root is deliberately excluded).
+ * The one Memory-Read Rule of one persona: a Read allow rule for the
+ * per-project memory subdirectory of its effective Claude config directory,
+ * `Read(//<abs-config-dir>/projects/[STAR]/memory/[STARSTAR])`. Every spawn
+ * passes it as its own `allow` (`buildSpawnParams`, session-manager.ts), so
+ * memory-note reads (which always require confirmation) never round-trip to
+ * a human as a native TUI prompt — the prompt class that wedged the relay.
  *
- * Each persona contributes its effective `claude_config_dir` (per-persona,
- * else top-level — already resolved on the `Persona`), the directory
- * session-manager.ts buildSpawnParams exports as `CLAUDE_CONFIG_DIR` at spawn
- * time. When a persona has none, no `CLAUDE_CONFIG_DIR` is exported and
- * Claude Code falls back to its own default config dir, `~/.claude` — so that
- * same default must appear here (`resolveClaudeConfigDir`, built from the
- * home directory at call time, not hardcoded), or a subscription-seat persona
- * that relies on the default would get no rule.
+ * The directory is the persona's effective `claude_config_dir` (per-persona,
+ * else top-level — already resolved on the `Persona`), the one
+ * buildSpawnParams exports as `CLAUDE_CONFIG_DIR`, else Claude Code's own
+ * default `<home>/.claude` (`resolveClaudeConfigDir`), so a persona relying
+ * on the default still gets its rule. Pure: it reads only `persona` and
+ * `home`, so two personas with the same lexical directory get the same rule
+ * and no other persona can change it.
  *
- * Persona config dirs are already tilde-expanded and absolute (config.ts), so
- * no `~` can leak into the emitted rule; the default is likewise absolute. The
- * emitted rule uses Claude Code's `//` absolute-path anchor.
+ * Built from the lexical absolute path, never a real path: Claude Code
+ * applies an allow rule to a read through a symlink only when both the
+ * requested and the resolved path match, so a persona whose config
+ * directory goes through a symlink may still be asked to approve reads of
+ * its own notes. No second rule is added for the resolved path.
  *
- * The set is de-duplicated and sorted, so N personas sharing one config dir
- * yield one rule.
+ * Syntax: `//` is Claude Code's absolute-path-from-filesystem-root anchor
+ * for Read/Edit rules (a single leading `/` would instead anchor at the
+ * settings source). `**` is a gitignore-style cross-directory glob.
+ * Verified against https://code.claude.com/docs/en/permissions
+ * ("//path — Absolute path from filesystem root", e.g.
+ * `Read(//Users/alice/secrets/**)`).
  *
- * @param home  Home directory for the default; the OS home, read at call time.
+ * SECURITY — SCOPE IS DELIBERATELY NARROW. Do NOT widen this to the
+ * config-dir ROOT (e.g. `Read(//<config-dir>/**)`). That root holds LIVE
+ * CREDENTIALS: `settings.json` can carry an API gateway key as
+ * ANTHROPIC_API_KEY, and `.claude.json` can carry credential-shaped
+ * OAuth/token content, alongside history.jsonl, sessions/, shell-snapshots/
+ * and backups/. Pre-allowing the root would silently turn "agent reads its
+ * own notes" into "agent reads the API key with no prompt." The rule is
+ * therefore scoped to the `projects/[STAR]/memory/[STARSTAR]` subdirectory —
+ * which holds innocuous markdown notes — and NEVER the config-dir root.
+ *
+ * @param home  Home directory for `~` and the default: the one the launch's
+ *   `config_dir` label uses.
  */
-export function deriveMemoryReadAllowRules(personaConfig: PersonaConfig, home: string = homedir()): string[] {
-  // `effectiveClaudeConfigDirs` also carries the guard: a config with zero
-  // personas still gets the default-dir rule, matching the spawn-time fallback
-  // for any persona that would use the default.
-  return effectiveClaudeConfigDirs(personaConfig.personas, home).map((dir) => {
-    // `dir` is an absolute POSIX path (leading `/`). Claude Code's absolute
-    // anchor is `//<abs-without-leading-slash>`, i.e. exactly two leading
-    // slashes total — so join first, then strip the single leading slash and
-    // re-prefix `//`.
-    const abs = pathPosix.join(dir, 'projects/*/memory/**')
-    return `Read(//${abs.replace(/^\/+/, '')})`
-  })
+export function deriveMemoryReadAllowRule(persona: Pick<Persona, 'claude_config_dir'>, home: string): string {
+  const dir = resolveClaudeConfigDir(persona.claude_config_dir, home)
+  // `dir` is an absolute POSIX path (leading `/`). Claude Code's absolute
+  // anchor is `//<abs-without-leading-slash>`, i.e. exactly two leading
+  // slashes total — so join first, then strip the leading slash and
+  // re-prefix `//`.
+  const abs = pathPosix.join(dir, 'projects/*/memory/**')
+  return `Read(//${abs.replace(/^\/+/, '')})`
 }
 
 // ---------------------------------------------------------------------------
@@ -154,50 +161,20 @@ export function buildPersonaAgentArgs(
  * Build the `MakeTemplateParams` for the slack-channel-bot template.
  * Exported for direct testing.
  *
+ * Its `allow` holds only the reply rule: each spawn passes its persona's
+ * Memory-Read Rule as its own `allow` (`deriveMemoryReadAllowRule`), so the
+ * template, shared by every persona, pre-allows no persona's memory notes.
  * It carries no `agent_args`: every CSCB spawn passes its own
  * (`buildPersonaAgentArgs`), and agent-director replaces the template's
  * wholesale.
  */
-export function buildTemplateParams(personaConfig: PersonaConfig): MakeTemplateParams {
+export function buildTemplateParams(): MakeTemplateParams {
   return {
     name: DEFAULT_TEMPLATE_NAME,
     relay_mode: 'on',
     label: ['service=cscb'],
     deny: ['AskUserQuestion'],
-    // Pre-allow Read of the per-project MEMORY subdirectory only, so
-    // memory-note reads (which always require confirmation) never round-trip
-    // to a human as a native TUI prompt — the prompt class that wedged the
-    // relay in the contract. This template is a single shared artifact installed once
-    // at boot and used by every persona, so we emit ONE rule per DISTINCT
-    // effective config dir across all personas. F5 code-review fix: the
-    // dirs are DERIVED from `personaConfig` (each persona carries its
-    // effective `claude_config_dir`: per-persona, else top-level — see
-    // src/config.ts) by `deriveMemoryReadAllowRules`, the same directory
-    // session-manager.ts buildSpawnParams exports at spawn time (or Claude's
-    // default `~/.claude` when a persona has none). The prior implementation's
-    // claim that the config dir "is only known at spawn time" was factually
-    // wrong; hardcoded home paths also failed on other hosts. All paths are
-    // built from the home directory / already-absolute resolved config values,
-    // so no `~` leaks into an emitted rule.
-    //
-    // Syntax: `//` is Claude Code's absolute-path-from-filesystem-root anchor
-    // for Read/Edit rules (a single leading `/` would instead anchor at the
-    // settings source). `**` is a gitignore-style cross-directory glob.
-    // Verified against https://code.claude.com/docs/en/permissions
-    // ("//path — Absolute path from filesystem root", e.g.
-    // `Read(//Users/alice/secrets/**)`).
-    //
-    // SECURITY — SCOPE IS DELIBERATELY NARROW. Do NOT widen this to the
-    // config-dir ROOT (e.g. `Read(//<config-dir>/**)`), which the ticket
-    // originally proposed. That root holds LIVE CREDENTIALS: `settings.json`
-    // can carry an API gateway key as ANTHROPIC_API_KEY, and `.claude.json`
-    // can carry credential-shaped OAuth/token
-    // content, alongside history.jsonl, sessions/, shell-snapshots/ and
-    // backups/. Pre-allowing the root would silently turn "agent reads its own
-    // notes" into "agent reads the API key with no prompt." Every derived rule
-    // is therefore scoped to the `projects/*/memory/**` subdirectory — which
-    // holds innocuous markdown notes — and NEVER the config-dir root.
-    allow: [REPLY_TOOL_ALLOW_RULE, ...deriveMemoryReadAllowRules(personaConfig)],
+    allow: [REPLY_TOOL_ALLOW_RULE],
     agent: 'claude',
     overwrite: true,
     // `extra_env` is omitted: no installation-wide env-var source in today's
@@ -213,15 +190,6 @@ export function buildTemplateParams(personaConfig: PersonaConfig): MakeTemplateP
 // installer
 // ---------------------------------------------------------------------------
 
-/** What the boot install wrote: agent-director's result and the params it installed. */
-export interface InstalledTemplate extends MakeTemplateResult {
-  /**
-   * The params the boot install passed to `makeTemplate` (no `agent_args`):
-   * every apply-time refresh keeps all of them but `allow`.
-   */
-  params: MakeTemplateParams
-}
-
 /**
  * The boot install's one-line detail of a rejected `makeTemplate`: a typed
  * agent-director error's name and description, else the thrown value's
@@ -232,27 +200,6 @@ function describeTemplateFailure(err: unknown): string {
   return err instanceof AgentDirectorError ? `${err.errName}: ${err.errDescription}` : untypedMessage(err)
 }
 
-/**
- * The refresh's one-line detail of a rejected `makeTemplate`, safe to log: a
- * typed agent-director error's `errName` when it passes `isSafeIdentifier`,
- * then its description as `message="…"` (`describeLogMessage`: through
- * `redactSlackLogText`, on one line, capped at `MAX_LOGGED_MESSAGE_LENGTH`
- * characters) when it has one; any other throw, or a typed error whose
- * `errName` fails the check, only through `describeThrownValue`, which
- * renders the message the same way. Never throws.
- */
-function describeRefreshFailure(err: unknown): string {
-  try {
-    if (err instanceof AgentDirectorError && isSafeIdentifier(err.errName)) {
-      const message = describeLogMessage(err.errDescription)
-      return message === '' ? err.errName : `${err.errName} ${message}`
-    }
-  } catch {
-    /* an unreadable typed error falls back to the describer */
-  }
-  return describeThrownValue(err)
-}
-
 /** The boot install's detail of an untyped throw: its message. */
 function untypedMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
@@ -260,21 +207,18 @@ function untypedMessage(err: unknown): string {
 
 /**
  * Install the slack-channel-bot template at boot. Fatal on any rejection
- * from `client.makeTemplate(...)`. Resolves with agent-director's result and
- * the params it installed (`InstalledTemplate`), which the apply-time
- * refresh keeps every field but `allow` from.
+ * from `client.makeTemplate(...)`. Resolves with agent-director's result.
  */
 export async function installSlackChannelBotTemplate(
-  personaConfig: PersonaConfig,
   deps?: Partial<TemplateInstallDeps>,
-): Promise<InstalledTemplate> {
+): Promise<MakeTemplateResult> {
   const d = mergeDeps(deps)
   const client = d.getClient() as {
     makeTemplate: (p: MakeTemplateParams) => Promise<MakeTemplateResult>
   }
-  const params = buildTemplateParams(personaConfig)
+  const params = buildTemplateParams()
   try {
-    return { ...(await client.makeTemplate(params)), params }
+    return await client.makeTemplate(params)
   } catch (err) {
     d.recordStartupError(
       'ad-template-install',
@@ -282,83 +226,7 @@ export async function installSlackChannelBotTemplate(
     )
     d.exit(1)
     // unreachable; placates TS when exit() is mocked in tests
-    return { path: '', params }
+    return { path: '' }
   }
 }
 
-// ---------------------------------------------------------------------------
-// step 5 — apply-time refresh
-// ---------------------------------------------------------------------------
-
-/** Dependencies of `refreshSlackChannelBotTemplate`. */
-export interface TemplateRefreshDeps {
-  /** Returns the agent-director client (production: the singleton `getClient`). */
-  getClient: () => unknown
-  /** Receives the refresh's one `[slack]` line (the server log). */
-  log: (line: string) => void
-  /** Home directory for the default config dir's rule; the OS home, read at call time, by default. */
-  home?: string
-}
-
-/** How a refresh ended. */
-export type TemplateRefreshResult =
-  | { kind: 'refreshed'; path: string }
-  /** `makeTemplate` rejected or threw; the line is logged, the template stays as last installed. */
-  | { kind: 'failed' }
-
-/**
- * Refresh the slack-channel-bot template after a confirmed configuration
- * change (step 5): `installed` with its memory-read `allow`
- * rules derived afresh from `applied`'s personas (`deriveMemoryReadAllowRules`,
- * the boot install's derivation, so the rule shape and its per-project
- * memory scope are the same, never a config-dir root). The reply-tool allow
- * rule is kept alongside them. Every other field is
- * `installed`'s: `name`, `label`, `deny`, `relay_mode` and `agent` are
- * unchanged, and, as there, no `agent_args` is written. `applied`'s server-wide
- * values are not read. Always overwrites. The caller decides when to refresh
- * (the apply: when the change plan's `configDirsChanged`); this makes the
- * call every time it is asked.
- *
- * Never rejects and never exits: a rejection (a typed agent-director error
- * or any throw) logs one line and resolves `{ kind: 'failed' }`. The line
- * names a typed error by its `errName` (only when it passes
- * `isSafeIdentifier`) and its description as `message="…"` (URL-like and
- * token-like text redacted by `redactSlackLogText`, on one line, capped at
- * `MAX_LOGGED_MESSAGE_LENGTH` characters), and any other throw, or a typed error
- * with an unsafe `errName`, only through `describeThrownValue` (its type, a
- * safe `code`, its message through `redactSlackLogText` and its stack
- * frames), so a token in a message never reaches the log. No startup
- * error is recorded, nothing is posted and no persona's state is touched,
- * and nothing retries it. A success logs one line too.
- */
-export async function refreshSlackChannelBotTemplate(
-  applied: PersonaConfig,
-  installed: MakeTemplateParams,
-  deps: TemplateRefreshDeps,
-): Promise<TemplateRefreshResult> {
-  const memoryRules = deriveMemoryReadAllowRules(applied, deps.home)
-  const params: MakeTemplateParams = { ...installed, allow: [REPLY_TOOL_ALLOW_RULE, ...memoryRules], overwrite: true }
-  const log = (line: string): void => {
-    try {
-      deps.log(line)
-    } catch {
-      /* a failing logger must not fail the refresh */
-    }
-  }
-  try {
-    const client = deps.getClient() as { makeTemplate: (p: MakeTemplateParams) => Promise<MakeTemplateResult> }
-    const result = await client.makeTemplate(params)
-    log(
-      `[slack] template refresh: rewrote the agent-director template '${params.name}' with the memory-read rules ` +
-        `of the applied config directories (${memoryRules.length} rule(s)); its other arguments are the start's`,
-    )
-    return { kind: 'refreshed', path: result.path }
-  } catch (err) {
-    log(
-      `[slack] template refresh: refreshing the agent-director template '${params.name}' failed ` +
-        `(${describeRefreshFailure(err)}); its memory-read rules stay as last installed until the config ` +
-        `directories change again or the server restarts`,
-    )
-    return { kind: 'failed' }
-  }
-}

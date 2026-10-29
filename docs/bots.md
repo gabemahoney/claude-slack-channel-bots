@@ -110,13 +110,15 @@ For fresh or reuse Claude launches, the agent-director template denies `AskUserQ
 
 Fresh or reuse Claude launches save the exact `mcp__slack-channel-router__reply` allowance in their own launch arguments, so it is retained on resume. Deny rules and managed restrictions still take priority; other tool approvals follow the existing permission relay.
 
-Agent-director resume does not restore the template's `AskUserQuestion` denial or memory-read allowances; only the exact reply allowance is also saved in launch arguments. Independently configured permission rules and managed restrictions still apply.
+An agent-director resume does not restore the template's `AskUserQuestion` denial, and today it carries no memory-read allowance either; only the exact reply allowance is also saved in launch arguments. Independently configured permission rules and managed restrictions still apply.
 
 ### Memory-directory reads
 
-On fresh or reuse Claude launches, the template also pre-allows each persona to read its own persistent-memory directory, subject to deny rules and managed restrictions. One `Read(//<config-dir>/projects/*/memory/**)` rule is derived per distinct Claude config directory across your personas (a persona's own `claude_config_dir`, the top-level `claude_config_dir`, or the `~/.claude` default). The rules follow the applied personas: when a confirmed change alters the set of config directories, the server rewrites them.
+Each fresh or reuse Claude launch pre-allows the persona to read the memory notes in its own config directory and no other, subject to deny rules and managed restrictions. The launch carries one `Read(//<config-dir>/projects/*/memory/**)` rule for the persona's config directory: its own `claude_config_dir`, else the top-level one, else `~/.claude`. A read of another persona's notes goes through the permission relay; a resumed conversation gets no memory-read allowance today.
 
-If that rewrite fails, `server.log` shows a `template refresh: … failed` line. Until the directories change again or the server restarts, a persona using a new directory may need permission to read its memory notes, depending on independently configured rules. The rule is scoped to `projects/*/memory/**` only — never the config-dir root, which holds live credentials — so it never pre-authorizes credential reads.
+Personas that use the same config directory share their memory notes, since one rule covers them all. A confirmed `claude_config_dir` change gives the persona the new directory's rule at its next launch; other personas' rules never change with it.
+
+If a persona's config directory goes through a symlink (the path as written is not the directory's real path), it may be asked to approve reads of its own notes; no persona's rule covers another persona's notes then either. The rule is scoped to `projects/*/memory/**` only — never the config-dir root, which holds live credentials — so it never pre-authorizes credential reads.
 
 ---
 

@@ -435,7 +435,7 @@ import {
   resolveServerStateDir,
   tryResolveRealPath,
 } from './config.ts'
-import { buildPersonaAgentArgs } from './agent-director-template.ts'
+import { buildPersonaAgentArgs, deriveMemoryReadAllowRule } from './agent-director-template.ts'
 import { recordReactionsInForce } from './reactions-in-force.ts'
 import { checkPersonaConfigDir, type ConfigDirCheckResult } from './persona-bringup.ts'
 import type { PersonaCheckFailure } from './persona-diagnostics.ts'
@@ -6509,7 +6509,16 @@ function spawnHomeDir(): string {
  * from `config` (the running configuration), and the persona's own Persona
  * Prompt File under the state directory the installed prompt preparer writes
  * it into (`promptStateDir`), so the spawn and the preparation share one
- * source.
+ * source. They hold no Memory-Read Rule.
+ *
+ * `allow` is the call's own, holding exactly one rule: the persona's
+ * Memory-Read Rule (`deriveMemoryReadAllowRule`) for its effective
+ * claude_config_dir, an unset one resolved under `spawnHomeDir()`, the home
+ * the `config_dir` label uses. agent-director appends it after the
+ * template's `allow`, which holds only the reply rule, so the persona's
+ * Claude reads its own memory notes with no prompt and no other persona's.
+ * A resume restores the stored env and arguments but no `allow`, so a
+ * resumed persona gets no Memory-Read Rule today.
  *
  * extra_env also always carries `PROMPT_SUGGESTION_OFF_ENV`
  * (`CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false`; see
@@ -6522,9 +6531,9 @@ function spawnHomeDir(): string {
  * launch after resume's no-transcript answer, sends
  * them with only `reuse_finished: true` added (one
  * derivation, so a reuse carries the same template, `cwd`, labels,
- * `extra_env` and `agent_args` as any launch of the persona), and a resume
- * restores the env and arguments agent-director stored with the row at its
- * spawn, so every launch of the persona's Claude runs with them.
+ * `extra_env`, `agent_args` and `allow` as any launch of the persona), and a
+ * resume restores the env and arguments agent-director stored with the row
+ * at its spawn, so every launch of the persona's Claude runs with them.
  *
  * The params never carry the reuse flag: only the
  * reuse launch adds it, so a first spawn of a key that is not retired is
@@ -6559,6 +6568,7 @@ function buildSpawnParams(persona: Persona, config: PersonaConfig, configDirLabe
       claudeConfigDir: persona.claude_config_dir,
     }),
     agent_args: buildPersonaAgentArgs(key, config, promptStateDir()),
+    allow: [deriveMemoryReadAllowRule(persona, spawnHomeDir())],
   }
 }
 

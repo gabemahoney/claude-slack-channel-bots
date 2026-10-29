@@ -31,7 +31,7 @@ import { queueRetentionClause } from '../src/reload-preview-clauses.ts'
  * only as the writes, deletes and lines each case asserts exactly; what step
  * 1 records and restores is `reload-apply.test.ts`'s), the pending file
  * rewritten after a consumed confirmation,
- * `reload-noop`, and the order of the step 2–6 slots. Confirmed credentials
+ * `reload-noop`, and the order of the step 2–5 slots. Confirmed credentials
  * changes end to end: a persona credentials-broken
  * at start comes up once its file is fixed and the change confirmed, and
  * only then; a failed change stays pending; the held content follows
@@ -3336,12 +3336,8 @@ function outsideLifecycle(activity: ReloadRunActivity): ReloadRunActivity {
   return { ...activity, lifecycle: [] }
 }
 
-/**
- * What one step's inputs name, by class: the keys of each class the step
- * binds to, or the config-directories flag for the template
- * refresh.
- */
-type SlotActedOn = boolean | string[] | Record<string, string[]>
+/** What one step's inputs name, by class: the keys of each class the step binds to. */
+type SlotActedOn = string[] | Record<string, string[]>
 
 /** One call of a recording apply-step slot: its step, what it acted on, and what step 1 had done by then. */
 interface SlotCall {
@@ -3359,12 +3355,12 @@ function keysIn(personas: readonly { key: string }[]): string[] {
 /**
  * Apply-step slots that record each call, in order, with the keys of each
  * class their step acts on (step 2: `removed` and `destructiveOld`; step 3:
- * `inPlace`; step 4: `credentials` and `credentialsBroken`; step 5: the
- * config-directories flag; step 6: `added` and `destructiveNew`), whether the
+ * `inPlace`; step 4: `credentials` and `credentialsBroken`; step 5: `added`
+ * and `destructiveNew`), whether the
  * record already held `candidate()` and the applied keys at that moment.
- * `failing` names a step whose body rejects after recording.
+ * `failing` names the steps whose bodies reject after recording.
  */
-function recordingSlots(run: () => ReloadRun, candidate: () => Buffer | undefined, failing?: ApplyStepName) {
+function recordingSlots(run: () => ReloadRun, candidate: () => Buffer | undefined, failing: readonly ApplyStepName[] = []) {
   const calls: SlotCall[] = []
   const events: string[] = []
   const actedOn = (inputs: ApplyStepInputs, step: ApplyStepName): SlotActedOn => {
@@ -3378,8 +3374,6 @@ function recordingSlots(run: () => ReloadRun, candidate: () => Buffer | undefine
           credentials: keysIn(inputs.credentials.map((c) => c.persona)),
           credentialsBroken: keysIn(inputs.credentialsBroken.map((c) => c.persona)),
         }
-      case 'template-refresh':
-        return inputs.configDirsChanged
       case 'bring-ups':
         return { added: keysIn(inputs.added), destructiveNew: keysIn(inputs.destructiveNew) }
     }
@@ -3396,7 +3390,7 @@ function recordingSlots(run: () => ReloadRun, candidate: () => Buffer | undefine
     // A later step must not start before this one settles.
     await new Promise((done) => setImmediate(done))
     events.push(`end ${step}`)
-    if (step === failing) throw new Error(`slot ${step} failed`)
+    if (failing.includes(step)) throw new Error(`slot ${step} failed`)
   }
   const slots: ApplyStepSlots = Object.fromEntries(APPLY_STEPS.map((step) => [step, slot(step)]))
   return { slots, calls, events }
@@ -3432,7 +3426,6 @@ describe('the default step 3 body updates each persona once (lifecycleApplySlots
         calls.push(`updateInPlace ${change.persona.key}`)
         updates.push(change)
       },
-      refreshTemplate: async () => void calls.push('refreshTemplate'),
     }
     const slots = lifecycleApplySlots(members, (step, persona) => failures.push(`${step} ${persona.key}`))
     const inputs: ApplyStepInputs = {
@@ -3445,7 +3438,6 @@ describe('the default step 3 body updates each persona once (lifecycleApplySlots
       inPlace: [alphaFirst, bravoChange, alphaAgain],
       credentials: [],
       credentialsBroken: [],
-      configDirsChanged: false,
     }
 
     await slots['in-place-updates']!(inputs)
@@ -4105,16 +4097,16 @@ describe('confirmation and apply', () => {
     expectNoPostNoLeak(run)
   })
 
-  test('the apply runs steps 2–6 after step 1, in order, each settled before the next; a failing step is logged and the later ones still run', async () => {
+  test('the apply runs steps 2–5 after step 1, in order, each settled before the next; a failing step is logged by its number and the later ones still run', async () => {
     const charlie = h.persona('charlie', { claude_config_dir: join(h.root, 'charlie-claude') })
     h.materialize(charlie)
     let run!: ReloadRun
     let candidate: Buffer | undefined
-    const slots = recordingSlots(() => run, () => candidate, 'in-place-updates')
+    const slots = recordingSlots(() => run, () => candidate, ['in-place-updates', 'bring-ups'])
     const started = await running(['alpha', 'bravo'], { applySteps: slots.slots })
     run = started.run
     const [alpha] = started.personas
-    // alpha changed in place and its token rotated, bravo removed, charlie added under a new config directory.
+    // alpha changed in place and its token rotated, bravo removed, charlie added under a new config directory (no step of its own).
     h.writeCredentials(alpha!)
     candidate = h.writeConfig(configOf({ ...alpha!, channels: [{ id: alpha!.channels![0]!.id, delivery: 'mentions' }] }, charlie))
     await run.ticks.tick()
@@ -4130,11 +4122,13 @@ describe('confirmation and apply', () => {
       { step: 'teardowns', keys: { removed: [h.key('bravo')], destructiveOld: [] }, ...after },
       { step: 'in-place-updates', keys: [h.key('alpha')], ...after },
       { step: 'credentials-reconnects', keys: { credentials: [h.key('alpha')], credentialsBroken: [] }, ...after },
-      { step: 'template-refresh', keys: true, ...after },
       { step: 'bring-ups', keys: { added: [h.key('charlie')], destructiveNew: [] }, ...after },
     ])
-    expect(slots.events).toEqual(APPLY_STEPS.flatMap((step) => [`start ${step}`, `end ${step}`]))
-    expect(run.logsOf('reload')).toEqual([expect.stringMatching(/^\[slack\] reload: apply step 3 \(in-place-updates\) failed: /)])
+    expect(slots.events).toEqual(['teardowns', 'in-place-updates', 'credentials-reconnects', 'bring-ups'].flatMap((step) => [`start ${step}`, `end ${step}`]))
+    expect(run.logsOf('reload')).toEqual([
+      expect.stringMatching(/^\[slack\] reload: apply step 3 \(in-place-updates\) failed: /),
+      expect.stringMatching(/^\[slack\] reload: apply step 5 \(bring-ups\) failed: /),
+    ])
     expect(run.logsOf(RELOAD_APPLIED)).toEqual([appliedLogged({ added: 1, removed: 1, inPlace: 1, credentials: 1 })])
     expect(run.logs.at(-1)).toBe(appliedLogged({ added: 1, removed: 1, inPlace: 1, credentials: 1 }))
     expectNoPostNoLeak(run)
@@ -4181,7 +4175,7 @@ describe('confirmation and apply', () => {
     expectNoPostNoLeak(run)
   })
 
-  test("a throw from the server's onApplied is logged and the apply goes on: steps 2–6 run and reload-applied is logged", async () => {
+  test("a throw from the server's onApplied is logged and the apply goes on: steps 2–5 run and reload-applied is logged", async () => {
     let run!: ReloadRun
     const slots = recordingSlots(() => run, () => h.readConfig())
     const started = await pendingRemoval(['alpha', 'bravo'], {
@@ -4213,7 +4207,7 @@ describe('confirmation and apply', () => {
       writes: [h.retiredKeysWrite(), h.lastAppliedWrite()],
       removes: [applyRemoved()],
     })
-    // Every step this removal runs (no config directory changed, so no template refresh), after step 1.
+    // Every step, after step 1.
     expect(slots.calls.map((c) => c.step)).toEqual(['teardowns', 'in-place-updates', 'credentials-reconnects', 'bring-ups'])
     expect(slots.calls[0]).toEqual({
       step: 'teardowns',
@@ -4262,7 +4256,7 @@ describe('confirmation and apply', () => {
     expectNoPostNoLeak(run)
   })
 
-  test('a confirmed no-op whose effective config directories changed lexically (a symlink to the same directory) runs only the template refresh and logs reload-noop', async () => {
+  test('a confirmed no-op whose claude_config_dir changed lexically (a symlink to the same directory) runs no apply step and logs reload-noop', async () => {
     const configDir = join(h.home, '.claude')
     mkdirSync(configDir)
     const link = join(h.root, 'claude-link')
@@ -4283,7 +4277,7 @@ describe('confirmation and apply', () => {
     h.confirm()
     await run.ticks.tick()
 
-    expect(slots.calls).toEqual([{ step: 'template-refresh', keys: true, recordIsCandidate: true, applied: keysOf('alpha') }])
+    expect(slots.calls).toEqual([])
     expect(run.logsOf(RELOAD_NOOP)).toEqual([noopLogged()])
     expect(run.logsOf(RELOAD_APPLIED)).toEqual([])
     expect(h.readRecord()).toEqual(candidate)
@@ -4417,7 +4411,7 @@ describe('confirmed credentials changes: recovery of a credentials-broken person
       h.confirm()
       await run.ticks.tick()
 
-      // Step 6's recovery bring-up, then its launch: no reconnect, and nothing for bravo.
+      // Step 5's recovery bring-up, then its launch: no reconnect, and nothing for bravo.
       expect(run.since(applyCp).lifecycle).toEqual([
         { op: 'bring-up', key, via: 'apply', recovery: true, result: { outcome: 'up', failures: [] } },
         { op: 'launch', key, via: 'apply' },
