@@ -24,7 +24,9 @@ import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { decodeCodexHostConfigKeys } from '../src/codex-config-keys.ts'
 import { AI_FAILURE_PREFIX } from './real-agent/ai-failure-diagnostics.ts'
 
-const gateNames = () => GATE_SLUGS.map((slug, i) => `test-${32 + i}-fmk-real-${slug}.sh`)
+const GATE_NUMBERS = [32, 33, 34, 35, 36, 37, 38, 39, 40, 43] as const
+const gateNames = () => GATE_SLUGS.map((slug, i) => `test-${GATE_NUMBERS[i]}-fmk-real-${slug}.sh`)
+const memoryGate = 'integration/test-43-fmk-real-memory.sh'
 const heavyNames = () => [...HEAVY_SCRIPTS, ...AI_CRITERIA.map(ac => `test-${100 + ac}-fmk-real-ai-ac${ac}.sh`)]
 const codexNames = () => CODEX_AI_CRITERIA.map(ac => `test-${100 + ac}-fmk-real-codex-ai-ac${ac}.sh`)
 const codexExtension = () => localCodexExtension(codexNames())
@@ -50,12 +52,13 @@ function jobForArgv(argv: string[]): MatrixJob {
 }
 
 describe('heavy planning and result validation', () => {
-  test('explicit Claude versions require all twenty scenarios at three trials per version', () => {
+  test('explicit Claude versions require all twenty-one scenarios at three trials per version', () => {
     const jobs = selectedClaudePlan(['2.1.304', MIN_CLAUDE_CODE_VERSION], gates(), heavyNames())
     expect(jobs.map(j => j.version)).toEqual(['2.1.304', MIN_CLAUDE_CODE_VERSION])
     for (const job of jobs) {
       expect(job.runtimeLatest).toBe(false)
-      expect(job.invocations).toHaveLength(60)
+      expect(job.invocations).toHaveLength(63)
+      expect(job.invocations.filter(i => i.script === memoryGate)).toEqual([1, 2, 3].map(trial => ({ script: memoryGate, trial, model: 'default' })))
       for (const script of [...gates(), ...heavyNames().map(n => `real-agent/${n}`)]) {
         expect(job.invocations.filter(i => i.script === script).map(i => i.trial)).toEqual([1, 2, 3])
       }
@@ -72,7 +75,9 @@ describe('heavy planning and result validation', () => {
     expect(jobs.map(j => [j.version, j.runtimeLatest])).toEqual([
       [MATRIX_VERSIONS[0], false], [MATRIX_VERSIONS[1], false], [MATRIX_VERSIONS[1], true],
     ])
+    expect(jobs.map(j => j.invocations.length)).toEqual([13, 35, 13])
     for (const job of jobs) {
+      expect(job.invocations.filter(i => i.script === memoryGate)).toEqual([{ script: memoryGate, trial: 1, model: 'default' }])
       const requiredHeavy = [HEAVY_SCRIPTS[0], HEAVY_SCRIPTS[1], HEAVY_SCRIPTS[3],
         ...(!job.runtimeLatest && job.version === MATRIX_VERSIONS[1] ? [HEAVY_SCRIPTS[2]] : [])]
       expect(job.invocations.filter(i => i.model === 'default')).toEqual([
@@ -109,12 +114,38 @@ describe('heavy planning and result validation', () => {
     expect(() => matrixPlan('2.1.999', gates(), heavyNames().filter(n => n !== name))).toThrow(name)
   })
 
-  test('discovers exactly nine Claude gates in stable order, independently of directory order and Codex', () => {
-    expect(discoverGateScripts([...gateNames().reverse(), 'test-41-fmk-real-codex.sh', 'helper.sh']))
-      .toEqual(gateNames().map(n => `integration/${n}`))
-    expect(() => discoverGateScripts(gateNames().slice(1))).toThrow('exactly nine')
-    expect(() => discoverGateScripts([...gateNames(), 'test-99-fmk-real-other.sh'])).toThrow('exactly nine')
+  test('discovers exactly ten Claude gates in stable order, independently of directory order and Codex', () => {
+    expect(GATE_SLUGS).toEqual(['order', 'keys', 'compact', 'restarts', 'crash', 'mcp', 'cron', 'fidelity', 'downgrade', 'memory'])
+    const discovered = discoverGateScripts([...gateNames().reverse(), 'test-41-fmk-real-codex.sh', 'helper.sh'])
+    expect(discovered).toEqual(gateNames().map(n => `integration/${n}`))
+    expect(discovered.at(-1)).toBe(memoryGate)
+    expect(() => discoverGateScripts(gateNames().slice(1))).toThrow('exactly ten')
+    expect(() => discoverGateScripts(gateNames().filter(n => !n.endsWith('-memory.sh')))).toThrow('exactly ten')
+    expect(() => discoverGateScripts([...gateNames(), 'test-99-fmk-real-other.sh'])).toThrow('exactly ten')
+    expect(() => discoverGateScripts([...gateNames(), 'test-44-fmk-real-memory.sh'])).toThrow('exactly ten')
     expect(() => discoverGateScripts([...gateNames().slice(1), 'test-99-fmk-real-keys.sh'])).toThrow('for order')
+    expect(() => discoverGateScripts([...gateNames().filter(n => !n.endsWith('-keys.sh')), 'test-44-fmk-real-memory.sh'])).toThrow('for keys')
+  })
+
+  test('refuses a plan whose gate list omits, reorders or misnames the memory gate', () => {
+    expect(() => matrixPlan('2.1.999', gates().slice(0, -1), heavyNames())).toThrow('Invalid real gate script list')
+    expect(() => matrixPlan('2.1.999', [memoryGate, ...gates().slice(0, -1)], heavyNames())).toThrow('Invalid real gate script list')
+    expect(() => matrixPlan('2.1.999', [...gates().slice(0, -1), 'integration/test-43-fmk-real-other.sh'], heavyNames())).toThrow('Invalid real gate script list')
+  })
+
+  test('the committed integration directory holds exactly the GATE_SLUGS real Claude gates', () => {
+    // Names only: no script runs. A new gate without a GATE_SLUGS entry fails here, not in a paid heavy run.
+    const names = readdirSync(join(import.meta.dir, 'integration'))
+    const real = names.filter(n => /^test-\d+-fmk-real-[a-z0-9-]+\.sh$/.test(n) && !n.endsWith('-codex.sh'))
+    expect(real.map(n => n.replace(/^test-\d+-fmk-real-|\.sh$/g, '')).sort()).toEqual([...GATE_SLUGS].sort())
+    expect(discoverGateScripts(names)).toEqual(gateNames().map(n => `integration/${n}`))
+  })
+
+  test('parses a memory gate result and rejects an unknown gate slug', () => {
+    const result = resultsFor(plan()[0]!).find(r => r.script === memoryGate)!
+    expect(result).toBeDefined()
+    expect(parseResultLine(resultLine(result))).toEqual(result)
+    expect(() => parseResultLine(resultLine({ ...result, script: 'integration/test-43-fmk-real-other.sh' }))).toThrow('Malformed real-agent-result')
   })
 
   test.each([
@@ -469,7 +500,7 @@ describe('heavy execution with fake children', () => {
       expect(calls.some(c => c.argv.includes(CODEX_LOGIN_TARGET))).toBe(false)
       expect(existsSync(join(root, 'absent-login'))).toBe(false)
       expect(JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))).toMatchObject({
-        selection: aiCriteria ? 'claude-ai-selected' : aiOnly ? 'claude-ai-only' : 'claude-only', totalInvocations: aiCriteria ? 6 : aiOnly ? 42 : 120, codexModel: null, localAgents: [], jobs,
+        selection: aiCriteria ? 'claude-ai-selected' : aiOnly ? 'claude-ai-only' : 'claude-only', totalInvocations: aiCriteria ? 6 : aiOnly ? 42 : 126, codexModel: null, localAgents: [], jobs,
       })
       expect(stdout.join('')).toContain(`REAL-AGENT-CLAUDE${aiCriteria ? '-AI-SELECTED' : aiOnly ? '-AI' : ''}-VERDICT ${failed ? 'FAIL' : 'PASS'}`)
       expect(calls.at(-1)!.argv.slice(0, 3)).toEqual(['docker', 'image', 'rm'])
@@ -547,7 +578,7 @@ describe('heavy execution with fake children', () => {
     expect(stdout.at(-1)).toMatch(/^REAL-AGENT-PLAN /)
     expect(stdout.some(l => l.startsWith('REAL-AGENT-VERDICT'))).toBe(false)
     expect(JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8')).jobs).toHaveLength(3)
-    expect(JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))).toMatchObject({ selection: 'full', totalInvocations: 73 })
+    expect(JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))).toMatchObject({ selection: 'full', totalInvocations: 76 })
   })
 
   test.each(['claude', 'codex'])('failed %s job retains scrubbed scenario records after container and context cleanup', async agent => {
@@ -705,7 +736,7 @@ describe('heavy execution with fake children', () => {
     expect(jobsRun().every(c => c.argv.includes('--keep-going'))).toBe(true)
     const retained = readFileSync(join(output, 'real-agent-failures.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
     expect(retained.map(r => [r.job, r.version, r.scenario])).toEqual([[1, MIN_CLAUDE_CODE_VERSION, 'same-scenario'], [2, LIVE_CLAUDE_CODE_VERSION, 'same-scenario']])
-    expect(JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))).toMatchObject({ keepGoing: true, totalInvocations: 73 })
+    expect(JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))).toMatchObject({ keepGoing: true, totalInvocations: 76 })
     for (const index of [1, 2]) {
       expect(existsSync(join(output, `job-${index}.json`))).toBe(false)
       expect(JSON.parse(readFileSync(join(output, `failed-job-${index}.json`), 'utf8')).error).toBeTruthy()

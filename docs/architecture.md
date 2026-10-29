@@ -160,7 +160,7 @@ Real scenarios register a `scenario.sh` before-start observer that captures raw 
 
 Test 101 polls its native busy-turn evidence predicate within the existing 180 s bound for its independent output assertion; operational readiness still comes only from AD. Timeout diagnostics retain the exact assertion snapshot through the shared failure projector. Test 104 injects one uncertain AD text outcome (`unknown-untyped`), queues three messages, and requires their exact receipts in order. It tests durable recovery without native idle/compaction capability detection or capability skips.
 
-The heavy coordinator `scripts/real-agent-matrix.ts` stages the package/tests/docker context and runs three sequential local Docker version jobs. Each includes the uncertain-outcome Test 104, producing 12/34/12 invocations (58 total); seven AI criteria still run three times and the 100-DM step runs once on 2.1.296. See `tests/README.md` for inventory, mandatory final-build/release heavy gates, evidence limits and reporting contracts; these interfaces do not establish a paid CI or heavy acceptance result.
+The heavy coordinator `scripts/real-agent-matrix.ts` stages the package/tests/docker context and runs three sequential local Docker version jobs. Each includes the uncertain-outcome Test 104, producing 13/35/13 invocations (61 total); seven AI criteria still run three times and the 100-DM step runs once on 2.1.296. See `tests/README.md` for inventory, mandatory final-build/release heavy gates, evidence limits and reporting contracts; these interfaces do not establish a paid CI or heavy acceptance result.
 
 Diagnostic `--keep-going` continues remaining Claude invocations and version jobs
 after scenario failures, then reaches the existing local Codex leg. It retains
@@ -339,7 +339,7 @@ Before the gate spawns in the observation's workdir, the harness stops its engin
 
 The dedicated shard has test-1 plus test 41 and one read-write login-file mount; the private scratch home represents the login only by an auth symlink to it. See [Codex admission, login and scratch lifecycle](../docker/README.md#codex-admission-login-and-scratch-lifecycle) for ownership, lock, retirement, token-scan and resource checks, and [Codex gate and heavy AI](../tests/README.md#codex-gate-and-heavy-ai) for the separate receipt-only gate and completed-answer criteria.
 
-The local heavy coordinator's explicit `--codex-only` selection runs just the 15 Codex trials through the same guarded lifecycle, with distinct `REAL-AGENT-CODEX-VERDICT` output. Its default full selection runs 73 invocations and retains `REAL-AGENT-VERDICT`; focused results cannot certify the Claude matrix.
+The local heavy coordinator's explicit `--codex-only` selection runs just the 15 Codex trials through the same guarded lifecycle, with distinct `REAL-AGENT-CODEX-VERDICT` output. Its default full selection runs 76 invocations and retains `REAL-AGENT-VERDICT`; focused results cannot certify the Claude matrix.
 
 ### Delivery reporting and reactions
 

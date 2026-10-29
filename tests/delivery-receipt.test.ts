@@ -152,21 +152,23 @@ describe('real delivery timeout evidence (synthetic, no native launch)', () => {
       assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
     } finally { fs.rmSync(root, { recursive: true, force: true }) }
   })
-  test.each(['success', 'failure', 'diagnostic-failure'])('%s preserves polling arguments, original failure and cleanup order', mode => {
+  test.each(['success', 'failure', 'diagnostic-failure'].flatMap(mode => [[mode, 'HOME'], [mode, 'REAL_PROJECTS_alpha']]))('%s with the %s transcript root preserves polling arguments, original failure and cleanup order', (mode, projects) => {
     const root = fs.mkdtempSync(join(tmpdir(), 'delivery-wait-control-'))
     try {
       const source = fs.readFileSync(join(import.meta.dir, 'integration/lib/real-scenario.sh'), 'utf8')
       const wait = source.match(/^real_wait_delivery\(\) \{[\s\S]*?^\}/m)![0]
-      const script = ['set -euo pipefail', 'REAL_DELIVERY_WAIT_S=180', 'REAL_DELIVERY_MAX_WAIT_S=1800', 'CLOCK_MS=0', 'SCENARIO_POLL_S=1', '_scenario_now_ms() { echo "$CLOCK_MS"; }', 'sleep() { CLOCK_MS=$((CLOCK_MS+180000)); }', 'REAL_RECEIPTS=receipts', 'SLACK_STATE_DIR=state', 'SCENARIO_AD_SHIM_LOG=shim',
+      const own = projects === 'REAL_PROJECTS_alpha' ? ['REAL_PROJECTS_alpha=/scenario/claude-config/alpha/projects', 'REAL_PROJECTS_beta=/scenario/claude-config/beta/projects'] : []
+      const script = ['set -euo pipefail', 'REAL_DELIVERY_WAIT_S=180', 'REAL_DELIVERY_MAX_WAIT_S=1800', 'CLOCK_MS=0', 'SCENARIO_POLL_S=1', '_scenario_now_ms() { echo "$CLOCK_MS"; }', 'sleep() { CLOCK_MS=$((CLOCK_MS+180000)); }', 'REAL_RECEIPTS=receipts', 'SLACK_STATE_DIR=state', 'SCENARIO_AD_SHIM_LOG=shim', ...own,
         'fail() { echo "FAIL: $*"; exit 17; }', '_scenario_check_timeout() { [[ "$1" == 180 || "$1" == 1800 ]]; }',
-        'bun() { if [[ "$2" == progress ]]; then echo 0; return; fi; if ((CLOCK_MS == 0)); then printf "poll:%s:%s:%s:%s:%s:%s:%s\\n" "$1" "$2" "$3" "$4" "$5" "$7" "$8"; fi; [[ "$MODE" == success ]]; }',
+        'bun() { if [[ "$2" == progress ]]; then echo 0; return; fi; if ((CLOCK_MS == 0)); then printf "poll:%s:%s:%s:%s:%s:%s:%s:%s\\n" "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8"; fi; [[ "$MODE" == success ]]; }',
         '_real_delivery_diagnostic() { echo "evidence-before-cleanup:$*"; [[ "$MODE" != diagnostic-failure ]]; }',
         'trap \'echo cleanup\' EXIT', wait, 'real_wait_delivery alpha 13 no-retype', 'echo success'].join('\n')
       const path = join(root, 'control.sh'); fs.writeFileSync(path, script)
       const child = spawnSync('bash', [path], { env: hostSafeChildEnv(root, { tools: ['bash'], extras: { MODE: mode } }), encoding: 'utf8', timeout: 5000 })
       expect(child.error).toBeUndefined(); expect(child.signal).toBeNull(); expect(child.stderr).toBe('')
       const lines = child.stdout.trim().split('\n')
-      expect(lines[0]).toBe('poll:receipts:ready:state:alpha:shim:13:no-retype')
+      const transcripts = own.length ? '/scenario/claude-config/alpha/projects' : join(root, '.claude/projects')
+      expect(lines[0]).toBe(`poll:receipts:ready:state:alpha:shim:${transcripts}:13:no-retype`)
       if (mode === 'success') { expect(child.status).toBe(0); expect(lines.slice(1)).toEqual(['success', 'cleanup']) }
       else {
         expect(child.status).toBe(17)
@@ -195,6 +197,31 @@ describe('real delivery timeout evidence (synthetic, no native launch)', () => {
       expect(lines.slice(-2)).toEqual(['FAIL: real persona alpha has open/unconfirmed deliveries (no-progress watchdog; receipts=0; idle bound=180s; overall bound=1800s)', 'cleanup'])
       expect(child.stdout.includes('private')).toBe(false)
       expect(JSON.parse(fs.readFileSync(join(root, 'real-delivery-status.json'), 'utf8'))).toEqual(mode === 'unreadable' ? {} : { state: 'working', private: 'withheld' })
+    } finally { fs.rmSync(root, { recursive: true, force: true }) }
+  })
+  test.each([
+    ['every root reports', 'all', ['tokens: {"input":111,"output":222,"cache_read":333,"cache_creation":444}', 'duplicates: 3']],
+    ['one root omits its tokens line', 'omit-tokens', ['duplicates: 3']],
+    ['one root omits its duplicates line', 'omit-duplicates', ['tokens: {"input":111,"output":222,"cache_read":333,"cache_creation":444}']],
+  ])('usage report over the default and per-persona transcript roots when %s', (_label, mode, expected) => {
+    const root = fs.mkdtempSync(join(tmpdir(), 'usage-roots-control-'))
+    try {
+      const source = fs.readFileSync(join(import.meta.dir, 'integration/lib/real-scenario.sh'), 'utf8')
+      const declarations = ['real_report', '_real_report_roots'].map(name => source.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'm'))![0]).join('\n')
+      // One report per root; beta's report is the one the mode trims.
+      const report = (input: number, duplicates: number, omit = '') => [omit === 'omit-tokens' ? '' : `echo 'tokens: {"input":${input},"output":${input * 2},"cache_read":${input * 3},"cache_creation":${input * 4}}'`,
+        omit === 'omit-duplicates' ? '' : `echo 'duplicates: ${duplicates}'`, "echo 'receipts: unrelated'"].filter(Boolean).join('; ')
+      const script = ['set -euo pipefail', 'SCENARIO_ROOT="$1"', 'REAL_USAGE_REPORTED=0', 'REAL_RECEIPTS=receipts', 'SLACK_STATE_DIR=state', 'SCENARIO_AD_SHIM_LOG=shim',
+        'REAL_PROJECTS_alpha=/scenario/claude-config/alpha/projects', 'REAL_PROJECTS_beta=/scenario/claude-config/beta/projects',
+        'bun() { [[ "$1 $2 $3 $4 $6" == "receipts report state shim job-arg" && $# == 6 ]] || exit 9; case "$5" in',
+        `  "$HOME/.claude/projects") ${report(1, 1)};;`, `  /scenario/claude-config/alpha/projects) ${report(10, 0)};;`,
+        `  /scenario/claude-config/beta/projects) ${report(100, 2, mode)};;`, '  *) exit 9;; esac; }',
+        declarations, 'real_report job-arg', 'real_report job-arg'].join('\n')
+      const path = join(root, 'control.sh'); fs.writeFileSync(path, script)
+      const child = spawnSync('bash', [path, root], { env: hostSafeChildEnv(root, { tools: ['bash', 'python3', 'mkdir'] }), encoding: 'utf8', timeout: 5000 })
+      expect(child.error).toBeUndefined(); expect(child.signal).toBeNull(); expect(child.stderr).toBe('')
+      expect(child.status).toBe(0)
+      expect(child.stdout.trim().split('\n')).toEqual(expected)
     } finally { fs.rmSync(root, { recursive: true, force: true }) }
   })
 })

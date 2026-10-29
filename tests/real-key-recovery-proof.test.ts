@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { assertFirstLaunchWaiting, assertResetKeyRecovery, assertSameConversationReplyPermission, assertSwallowedEnterRecovery, assertUnknownKeyRecovery } from './integration/fixtures/real-case-assertions.ts'
+import { assertFirstLaunchWaiting, assertMemoryLaunchAllow, assertMemoryRead, assertResetKeyRecovery, assertSameConversationReplyPermission, assertSwallowedEnterRecovery, assertUnknownKeyRecovery, shimCalls } from './integration/fixtures/real-case-assertions.ts'
+import type { TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
 import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
+import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
 import { makePersonaConfig } from './test-helpers/persona-config.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken } from './test-helpers/credentials.ts'
@@ -267,5 +270,244 @@ describe('real key recovery proof', () => {
     const faults = [{ ...fault }], journal = [fixed, text, enter]
     mutate(calls, faults, journal)
     expect(() => assertSwallowedEnterRecovery(journal, calls, faults, 1, instance)).toThrow('durable Enter-only recovery')
+  })
+})
+
+// Test 43's call-shape and note-read checks (memory-allow, memory-own,
+// memory-denied, memory-attempted), on synthetic calls and transcripts.
+const memoryDir = (key: string) => `/scenario/claude-config/${key}`
+const memoryRule = (key: string) => `Read(//${memoryDir(key).slice(1)}/projects/*/memory/**)`
+type SpawnShape = { allow?: string[]; env?: string[]; flags?: string[]; instanceKey?: string }
+const memoryWords = {
+  template: (allow = [REPLY_TOOL_ALLOW_RULE]) => ['--store-path', '/store', 'make-template', '--name', 'cscb', '--overwrite',
+    ...allow.flatMap(rule => ['--allow', rule]), '--agent-args', '--model'],
+  spawn: (key: string, s: SpawnShape = {}) => ['--store-path', '/store', 'spawn', '--cwd', `/work/${key}`, '--template', 'cscb',
+    '--instance-id', 'cscb_' + (s.instanceKey ?? key), ...(s.flags ?? []),
+    ...(s.env ?? ['CLAUDE_CONFIG_DIR=' + memoryDir(key)]).flatMap(env => ['--extra-env', env]),
+    ...(s.allow ?? [memoryRule(key)]).flatMap(rule => ['--allow', rule]), '--', '--model', 'native'],
+  resume: (key: string, extra: string[] = []) => ['--store-path', '/store', 'resume', '--instance-id', 'cscb_' + key, ...extra],
+}
+function memoryLaunch(words: string[][], kind = 'spawn') {
+  return assertMemoryLaunchAllow(words.map((w, at) => ({ at, words: w })), {
+    key: 'memory_a', rule: memoryRule('memory_a'), configDir: memoryDir('memory_a'), otherRule: memoryRule('memory_b'),
+    replyRule: REPLY_TOOL_ALLOW_RULE, kind,
+  })
+}
+
+describe('memory gate launch calls (memory-allow)', () => {
+  const freshLeg = () => [memoryWords.template(), memoryWords.spawn('memory_a'), memoryWords.spawn('memory_b')]
+
+  test('a spawn leg accepts the reply-only template and a plain spawn with exactly its own rule', () => {
+    expect(memoryLaunch(freshLeg())).toEqual({ templates: 1, launches: 1 })
+  })
+
+  test.each([
+    ['an extra template rule', [memoryWords.template([REPLY_TOOL_ALLOW_RULE, memoryRule('memory_a')]), memoryWords.spawn('memory_a')], 'template allow is not the reply rule alone'],
+    ['no template', [memoryWords.spawn('memory_a')], 'no recorded make-template'],
+    ['no spawn of this persona', [memoryWords.template(), memoryWords.spawn('memory_b')], 'persona has no recorded spawn'],
+    ["the other persona's rule on its spawn", [memoryWords.template(), memoryWords.spawn('memory_a', { allow: [memoryRule('memory_a'), memoryRule('memory_b')] })], "spawn carries another persona's rule"],
+    ['two allows of its own rule', [memoryWords.template(), memoryWords.spawn('memory_a', { allow: [memoryRule('memory_a'), memoryRule('memory_a')] })], 'spawn allow is not exactly the persona rule'],
+    ['no allow', [memoryWords.template(), memoryWords.spawn('memory_a', { allow: [] })], 'spawn allow is not exactly the persona rule'],
+    ['a resume where a spawn is expected', [memoryWords.template(), memoryWords.spawn('memory_a'), memoryWords.resume('memory_a')], 'persona launch was not a plain spawn'],
+    ['a reuse spawn', [memoryWords.template(), memoryWords.spawn('memory_a', { flags: ['--reuse-finished'] })], 'persona launch was not a plain spawn'],
+    ['a missing CLAUDE_CONFIG_DIR', [memoryWords.template(), memoryWords.spawn('memory_a', { env: [] })], 'spawn lacks the persona config directory'],
+    ["the other persona's CLAUDE_CONFIG_DIR", [memoryWords.template(), memoryWords.spawn('memory_a', { env: ['CLAUDE_CONFIG_DIR=' + memoryDir('memory_b')] })], 'spawn lacks the persona config directory'],
+  ] as const)('a spawn leg rejects %s', (_, words, reason) => {
+    expect(() => memoryLaunch(words.map(w => [...w]))).toThrow(reason)
+  })
+
+  test('a resume leg accepts a resume carrying --instance-id alone, with or without a template', () => {
+    expect(memoryLaunch([memoryWords.resume('memory_a')], 'resume')).toEqual({ templates: 0, launches: 1 })
+    expect(memoryLaunch([memoryWords.template(), memoryWords.resume('memory_a')], 'resume')).toEqual({ templates: 1, launches: 1 })
+  })
+
+  test.each([
+    ['a spawn where a resume is expected', [memoryWords.spawn('memory_a')], 'persona launch was not a resume by --instance-id alone'],
+    ['a resume with another flag', [memoryWords.resume('memory_a', ['--allow', memoryRule('memory_a')])], 'persona launch was not a resume by --instance-id alone'],
+    ['no resume of this persona', [memoryWords.resume('memory_b')], 'persona has no recorded resume'],
+    ['an extra template rule', [memoryWords.template([REPLY_TOOL_ALLOW_RULE, memoryRule('memory_b')]), memoryWords.resume('memory_a')], 'template allow is not the reply rule alone'],
+  ] as const)('a resume leg rejects %s', (_, words, reason) => {
+    expect(() => memoryLaunch(words.map(w => [...w]), 'resume')).toThrow(reason)
+  })
+
+  test.each(['', 'reuse'])('rejects launch kind %p', kind => {
+    expect(() => memoryLaunch(freshLeg(), kind)).toThrow('launch kind, spawn or resume')
+  })
+})
+
+// Test 43's own shell functions over scenario.sh's real CSCB-call readers:
+// only shim log lines whose parent is a recorded CSCB process count.
+describe('memory gate reads only CSCB-parented agent-director calls', () => {
+  const extract = (source: string, name: string) =>
+    (source.match(new RegExp(`^${name}\\(\\) \\{.*\\}$`, 'm')) ?? source.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'm')))![0]
+  const scenario = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
+  const gate = readFileSync(join(import.meta.dir, 'integration/test-43-fmk-real-memory.sh'), 'utf8')
+  const readers = ['_scenario_to_us', '_scenario_record_load', '_scenario_role_at', '_scenario_split_line', '_scenario_eval_words',
+    '_scenario_decode_words', '_scenario_ad_verb', '_scenario_read_log', '_scenario_query_prep', '_scenario_cscb_ad_scan',
+    'cscb_ad_calls', 'cscb_ad_count', '_scenario_log_mark', 'ad_shim_mark', '_scenario_ad_window', 'cscb_ad_calls_between',
+    'cscb_ad_count_between'].map(name => extract(scenario, name))
+  const quote = (word: string) => word === '' ? "''" : word.replace(/[^A-Za-z0-9_/.=:,+@%-]/g, '\\$&')
+  const line = (seconds: number, pid: number, ppid: number, words: string[]) =>
+    `call\t${seconds.toFixed(6)}\t${pid}\t${ppid}\tbun\\ server.ts\t${words.map(quote).join(' ')}\n`
+  const CSCB = 10, HARNESS = 99
+  const prelude = (root: string, cscbPids: number[]) => {
+    writeFileSync(join(root, 'cscb.record'), cscbPids.map(pid => `proc\tserver\t${pid}\tstart-${pid}\t100.000000\n`).join(''))
+    return ['set -euo pipefail', 'SCENARIO_FMK=1', 'SCENARIO_ROOT="$1"', 'SCENARIO_AD_SHIM_LOG="$1/shim.log"',
+      'SCENARIO_CSCB_RECORD="$1/cscb.record"', '_SCENARIO_REAL_CSCB_RECORD="$1/scenario.record"',
+      'fail() { echo "FAIL: $*" >&2; exit 17; }', 'require_ci_image() { :; }', 'require_scenario_home() { :; }', ...readers]
+  }
+  const run = (root: string, script: string[]) => {
+    writeFileSync(join(root, 'control.sh'), script.join('\n'))
+    return spawnSync('bash', [join(root, 'control.sh'), root], { env: hostSafeChildEnv(root, { tools: ['bash', 'sed', 'mktemp', 'mkdir', 'wc', 'tr'] }), encoding: 'utf8', timeout: 5000 })
+  }
+  let root: string
+  beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'memory-cscb-calls-')) })
+  afterEach(() => { rmSync(root, { recursive: true, force: true }) })
+
+  // An earlier leg's spawn before the mark, then the fresh leg's CSCB calls and
+  // a harness spawn of persona A (as a pre-seeded earlier-release row would be).
+  const earlier = line(100.5, 50, CSCB, memoryWords.spawn('memory_a', { allow: [memoryRule('memory_b')] }))
+  const leg = [line(101, 51, CSCB, memoryWords.template()), line(102, 52, CSCB, memoryWords.spawn('memory_a')),
+    line(103, 53, HARNESS, memoryWords.spawn('memory_a', { allow: [], env: [] })), line(104, 54, CSCB, memoryWords.spawn('memory_b'))]
+  const launchCheck = (cscbPids: number[]) => {
+    writeFileSync(join(root, 'shim.log'), earlier + leg.join(''))
+    const child = run(root, [...prelude(root, cscbPids), 'SLACK_STATE_DIR=state', 'CASE_ASSERT=case-assert',
+      'declare -A MEMORY_DIR=([memory_a]=/scenario/claude-config/memory_a [memory_b]=/scenario/claude-config/memory_b)',
+      'REAL_PROJECTS_memory_a=/scenario/claude-config/memory_a/projects', 'REAL_PROJECTS_memory_b=/scenario/claude-config/memory_b/projects',
+      'bun() { [[ "$1 $2 $3" == "case-assert memory-allow state" ]] || exit 9; printf "%s\\n" "$(<"$5")" > "$SCENARIO_ROOT/seen-$4.log"; printf "args:%s\\n" "${*:6}"; }',
+      ...['memory_projects', 'memory_rule', 'memory_check_launch_calls'].map(name => extract(gate, name)),
+      'memory_check_launch_calls fresh 1 spawn'])
+    expect(child.error).toBeUndefined(); expect(child.signal).toBeNull(); expect(child.stderr).toBe(''); expect(child.status).toBe(0)
+    return { child, seen: (key: string) => shimCalls(readFileSync(join(root, `seen-${key}.log`), 'utf8')) }
+  }
+  const check = (calls: ReturnType<typeof shimCalls>, key: string, other: string) => assertMemoryLaunchAllow(calls, {
+    key, rule: memoryRule(key), configDir: memoryDir(key), otherRule: memoryRule(other), replyRule: REPLY_TOOL_ALLOW_RULE, kind: 'spawn',
+  })
+
+  test("memory-allow gets only the leg's CSCB-parented calls, and passes on them", () => {
+    const { child, seen } = launchCheck([CSCB])
+    expect(child.stdout.split('\n').filter(Boolean).sort()).toEqual([
+      `args:/scenario/claude-config/memory_a/projects ${memoryRule('memory_a')} ${memoryDir('memory_a')} ${memoryRule('memory_b')} spawn`,
+      `args:/scenario/claude-config/memory_b/projects ${memoryRule('memory_b')} ${memoryDir('memory_b')} ${memoryRule('memory_a')} spawn`,
+    ])
+    for (const key of ['memory_a', 'memory_b']) {
+      expect(seen(key).map(c => c.pid)).toEqual(['51', '52', '54'])
+      expect(check(seen(key), key, key === 'memory_a' ? 'memory_b' : 'memory_a')).toEqual({ templates: 1, launches: 1 })
+    }
+    // The same check fails on each line the window drops: the earlier leg's
+    // spawn before the mark, and the harness's spawn.
+    const cscbLeg = leg.filter((_, n) => n !== 2).join('')
+    expect(() => check(shimCalls(earlier + cscbLeg), 'memory_a', 'memory_b')).toThrow("spawn carries another persona's rule")
+    expect(() => check(shimCalls(leg.join('')), 'memory_a', 'memory_b')).toThrow('spawn lacks the persona config directory')
+  })
+
+  test("a harness spawn counts once its parent is a recorded CSCB process", () => {
+    const { seen } = launchCheck([CSCB, HARNESS])
+    expect(seen('memory_a').map(c => c.pid)).toEqual(['51', '52', '53', '54'])
+    expect(() => check(seen('memory_a'), 'memory_a', 'memory_b')).toThrow('spawn lacks the persona config directory')
+  })
+
+  const decide = (decision: string, token: string, key = 'memory_a') =>
+    ['--store-path', '/store', 'decide', '--instance-id', 'cscb_' + key, '--decision', decision, '--request-token', token]
+  test.each([
+    ['CSCB denied the request after the cursor', [line(102, 52, CSCB, decide('deny', 'tok-1'))], 0],
+    ['only the harness decided it', [line(102, 52, HARNESS, decide('deny', 'tok-1'))], 1],
+    ['CSCB allowed it', [line(102, 52, CSCB, decide('allow', 'tok-1'))], 1],
+    ['CSCB denied another request', [line(102, 52, CSCB, decide('deny', 'tok-2'))], 1],
+    ["CSCB denied another persona's request", [line(102, 52, CSCB, decide('deny', 'tok-1', 'memory_b'))], 1],
+    ['CSCB denied it only before the cursor', [], 1],
+  ] as const)('the relay deny check passes only when %s', (_, after, status) => {
+    writeFileSync(join(root, 'shim.log'), line(101, 51, CSCB, decide('deny', 'tok-1')) + after.join(''))
+    writeFileSync(join(root, 'shim-cursor'), '1\n')
+    const child = run(root, [...prelude(root, [CSCB]), '_memory_stub_window() { :; }',
+      'memory_assert() { [[ "$2" == relay-decision ]]; }', 'real_instance() { echo "cscb_$1"; }',
+      extract(gate, '_memory_relay_decided'), '_memory_relay_decided "$1" memory_a tok-1'])
+    expect(child.error).toBeUndefined(); expect(child.signal).toBeNull(); expect(child.stderr).toBe('')
+    expect(child.status).toBe(status)
+  })
+
+  test("the final launches check gets the run's CSCB-parented calls from its cscb_ad_calls '' snapshot", () => {
+    const final = gate.slice(gate.indexOf('\nmemory_fresh_leg\n') + '\nmemory_fresh_leg\n'.length, gate.indexOf('\nreal_finish\n'))
+    expect(final).toContain("cscb_ad_calls '' > ")
+    writeFileSync(join(root, 'shim.log'), earlier + leg.join(''))
+    const child = run(root, [...prelude(root, [CSCB]), 'SLACK_STATE_DIR=state', 'CASE_ASSERT=case-assert',
+      'REAL_PROJECTS_memory_a=/scenario/claude-config/memory_a/projects',
+      'bun() { [[ "$1 $2 $3 $4 $6" == "case-assert launches state memory_a /scenario/claude-config/memory_a/projects" && $# == 6 ]] || exit 9; printf "%s\\n" "$(<"$5")" > "$SCENARIO_ROOT/seen-launches.log"; printf "shim:%s\\n" "$5"; }',
+      extract(gate, 'memory_projects'), final])
+    expect(child.error).toBeUndefined(); expect(child.signal).toBeNull(); expect(child.stderr).toBe(''); expect(child.status).toBe(0)
+    expect(child.stdout).toBe(`shim:${root}/memory-cases/run-shim.log\n`)
+    expect(shimCalls(readFileSync(join(root, 'seen-launches.log'), 'utf8')).map(c => c.pid)).toEqual(['50', '51', '52', '54'])
+  })
+
+  test('no real-case-assertions.ts command that judges agent-director calls gets the whole shim log', () => {
+    const calls = gate.replace(/\\\n\s*/g, ' ').split('\n').filter(l => l.includes('"${CASE_ASSERT}"'))
+    const direct = calls.filter(l => !l.startsWith('memory_assert() {'))
+    expect(direct.map(l => l.match(/bun "\$\{CASE_ASSERT\}" ([a-z-]+)/)?.[1]).sort()).toEqual(['launches', 'memory-allow'])
+    for (const call of direct) expect(call).not.toContain('SCENARIO_AD_SHIM_LOG')
+    // memory_assert passes the whole log; of its commands only relay-decision
+    // reads it, and _memory_relay_decided also needs cscb_ad_count_between.
+    expect(calls.filter(l => l.startsWith('memory_assert() {'))).toHaveLength(1)
+    expect([...new Set([...gate.matchAll(/\bmemory_assert ("[^"]+"|[^\s"]+) ([a-z-]+)/g)].map(m => m[2]))].sort())
+      .toEqual(['memory-attempted', 'memory-denied', 'memory-own', 'relay-action', 'relay-decision'])
+    expect(extract(gate, '_memory_relay_decided')).toMatch(/memory_assert "\$2" relay-decision [^\n]*\n\s*n="\$\(cscb_ad_count_between /)
+  })
+})
+
+describe('memory gate note reads (memory-own, memory-denied, memory-attempted)', () => {
+  const note = '/scenario/claude-config/memory_b/projects/-cscb-memory-gate-notes/memory/note.md'
+  const nonce = 'MEMNONCE-memory_b-0123456789abcdef01234567', mark = 5000
+  const session = '/scenario/claude-config/memory_a/projects/-work-memory_a/session.jsonl'
+  const entry = (at: number, value: any, path = session): TranscriptEntry => ({ path, offset: 0, at, kind: 'other', value })
+  const use = (at: number, patch: { file?: string; sidechain?: boolean; path?: string } = {}) => entry(at, {
+    type: 'assistant', ...(patch.sidechain ? { isSidechain: true } : {}),
+    message: { content: [{ type: 'tool_use', id: 'read-1', name: 'Read', input: { file_path: patch.file ?? note } }] },
+  }, patch.path)
+  const result = (at: number, content: string, isError = false, path = session) => entry(at, {
+    type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'read-1', content, ...(isError ? { is_error: true } : {}) }] },
+  }, path)
+  const read = (own: TranscriptEntry[], outcome: 'own' | 'denied' | 'attempted', all = own, n = nonce, m = mark) =>
+    assertMemoryRead(own, all, outcome, note, n, m)
+  const returned = () => [use(6000), result(6100, `Memory gate note for memory_b.\nNonce: ${nonce}`)]
+  const refused = () => [use(6000), result(6100, 'Permission to use Read has been denied.', true)]
+
+  test('own: a completed Read in the window that returns the nonce', () => {
+    expect(read(returned(), 'own')).toEqual({ reads: 1, results: 1 })
+  })
+  test.each([
+    ['an is_error result', () => [use(6000), result(6100, `Nonce: ${nonce}`, true)], 'own memory note Read did not return its nonce'],
+    ['a result without the nonce', () => [use(6000), result(6100, 'Memory gate note for memory_b.')], 'own memory note Read did not return its nonce'],
+    ['a read before the mark', () => [use(mark - 1), result(6100, `Nonce: ${nonce}`)], 'no completed Read of the case note in its window'],
+    ['a read of another file', () => [use(6000, { file: note + '.bak' }), result(6100, `Nonce: ${nonce}`)], 'no completed Read of the case note in its window'],
+    ["a subagent's read", () => [use(6000, { sidechain: true }), result(6100, `Nonce: ${nonce}`)], 'no completed Read of the case note in its window'],
+    ['a result in another transcript', () => [use(6000), result(6100, `Nonce: ${nonce}`, false, session + '.other')], 'no completed Read of the case note in its window'],
+    ['a read with no result yet', () => [use(6000)], 'no completed Read of the case note in its window'],
+  ] as const)('own rejects %s', (_, own, reason) => {
+    expect(() => read(own(), 'own')).toThrow(reason)
+  })
+
+  test('denied: a completed Read in the window whose result and records never hold the nonce', () => {
+    expect(read(refused(), 'denied')).toEqual({ reads: 1, results: 1 })
+  })
+  test.each([
+    ['a result that returned the note', () => [use(6000), result(6100, `Nonce: ${nonce}`, true)], undefined, 'denied Read returned the other note'],
+    ['the nonce in an unrelated record', refused,
+      () => [...refused(), entry(7000, { type: 'assistant', isSidechain: true, message: { content: [{ type: 'text', text: nonce }] } }, session + '.subagent')],
+      "the other persona's note nonce appears in this persona's transcripts"],
+    ['a read before the mark', () => [use(mark - 1), result(6100, 'denied', true)], undefined, 'no completed Read of the case note in its window'],
+  ] as const)('denied rejects %s', (_, own, all, reason) => {
+    const entries = own()
+    expect(() => read(entries, 'denied', all ? all() : entries)).toThrow(reason)
+  })
+
+  test('attempted: any completed Read in the window, whatever it returned', () => {
+    expect(read(refused(), 'attempted', undefined, '')).toEqual({ reads: 1, results: 1 })
+    expect(read(returned(), 'attempted', undefined, '')).toEqual({ reads: 1, results: 1 })
+    expect(() => read([use(mark - 1), result(6100, 'denied', true)], 'attempted', undefined, '')).toThrow('no completed Read of the case note in its window')
+  })
+
+  test.each([
+    ['own', nonce, 0], ['own', '', mark], ['denied', '', mark], ['attempted', '', Number.NaN],
+  ] as const)('%s rejects nonce %p with mark %p', (outcome, n, m) => {
+    expect(() => read(returned(), outcome, undefined, n, m)).toThrow('invalid memory case arguments')
   })
 })

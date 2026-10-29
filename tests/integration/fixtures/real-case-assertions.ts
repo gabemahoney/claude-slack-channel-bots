@@ -2,7 +2,7 @@
 import { existsSync, readFileSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { GetResult } from 'agent-director'
-import { auditReceipts, captureReceiptJournal, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, receiptJournal, shimWords, transcriptFiles, workloadItem, workloadItems } from './transcript-receipts.ts'
+import { auditReceipts, captureReceiptJournal, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, receiptJournal, shimWords, transcriptFiles, workloadItem, workloadItems, type TranscriptEntry } from './transcript-receipts.ts'
 import { assertBusyProof, emitBusyProofFailure, pollBusyProof, type BusyProofSnapshot } from './busy-proof.ts'
 function check(value: unknown, reason: string): asserts value { if (!value) throw new Error(reason) }
 type KeyCall = { at: number; words: string[]; pid?: string }
@@ -114,18 +114,78 @@ export function assertResetKeyRecovery(journal: any[], calls: KeyCall[], faults:
   return { session: initial.session_id, stages, sends: newer.map(record => ({ kind: record.send_kind, at: record.at })) }
 }
 
+/** The `call` lines of an agent-director shim log, or of a copy of some of them. */
+export function shimCalls(text: string): KeyCall[] {
+  return text.split('\n').filter(l => l.startsWith('call\t')).map(l => { const f=l.split('\t'); return { at:Number(f[1])*1000, pid:f[2], words:shimWords(f[5]!) } })
+}
+function blocks(e:any):any[] { return e.value?.type==='assistant'&&Array.isArray(e.value?.message?.content)?e.value.message.content:[] }
+
+export type MemoryLaunch = { key: string; rule: string; configDir: string; otherRule: string; replyRule: string; kind: string }
+/** One leg's CSCB-parented calls: every template allows the reply rule alone.
+ * A `spawn` leg needs a template and launches the persona only by plain spawn,
+ * with its config directory and exactly its own rule; a `resume` leg only by a
+ * resume that carries `--instance-id` alone. */
+export function assertMemoryLaunchAllow(calls: readonly KeyCall[], e: MemoryLaunch) {
+  const globals=['--store-path','--home','--tmux-command','--create-if-missing'], instance='cscb_'+e.key
+  check(e.rule&&e.configDir&&e.otherRule&&e.rule!==e.otherRule,'memory-allow needs two distinct persona rules and a config directory')
+  check(e.kind==='spawn'||e.kind==='resume','memory-allow takes a launch kind, spawn or resume')
+  const shapes=calls.map(c=>{
+    let i=0
+    while(globals.some(f=>c.words[i]===f||c.words[i]?.startsWith(f+'='))) i+=c.words[i]!.includes('=')?1:2
+    const words=c.words.slice(i), end=words.indexOf('--'), flags=end<0?words:words.slice(0,end)
+    return {verb:words[0],words,flags,values:(flag:string)=>flags.flatMap((w,n)=>w===flag&&n+1<flags.length?[flags[n+1]!]:[])}
+  })
+  const exactly=(values:string[],rule:string)=>values.length===1&&values[0]===rule
+  const templates=shapes.filter(s=>s.verb==='make-template')
+  check(e.kind==='resume'||templates.length>0,'no recorded make-template')
+  check(templates.every(s=>exactly(s.values('--allow'),e.replyRule)),'template allow is not the reply rule alone')
+  const launches=shapes.filter(s=>(s.verb==='spawn'||s.verb==='resume')&&s.values('--instance-id').includes(instance))
+  check(launches.length>0,'persona has no recorded '+e.kind)
+  if(e.kind==='resume') {
+    check(launches.every(s=>s.verb==='resume'&&s.words.length===3&&s.words[1]==='--instance-id'&&s.words[2]===instance),
+      'persona launch was not a resume by --instance-id alone')
+  } else {
+    check(launches.every(s=>s.verb==='spawn'&&!s.flags.includes('--reuse-finished')),'persona launch was not a plain spawn')
+    check(launches.every(s=>s.values('--extra-env').includes('CLAUDE_CONFIG_DIR='+e.configDir)),'spawn lacks the persona config directory')
+    check(!launches.some(s=>s.values('--allow').includes(e.otherRule)),"spawn carries another persona's rule")
+    check(launches.every(s=>exactly(s.values('--allow'),e.rule)),'spawn allow is not exactly the persona rule')
+  }
+  return { templates: templates.length, launches: launches.length }
+}
+
+/** A main-session Read of exactly <note> at or after <mark>, and its tool result.
+ * `own`: a result that is no error and returns <nonce>. `denied`: no result
+ * returns <nonce>, and no record in <all> (subagents included) holds it.
+ * `attempted`: the result exists. */
+export function assertMemoryRead(own: readonly TranscriptEntry[], all: readonly TranscriptEntry[], outcome: 'own'|'denied'|'attempted', note: string, nonce: string, mark: number) {
+  check(Number.isFinite(mark)&&mark>0&&(outcome==='attempted'||nonce.length>0),'invalid memory case arguments')
+  const path=resolve(note), main=own.filter(e=>e.value?.isSidechain!==true)
+  const reads=main.filter(e=>e.at>=mark).flatMap(e=>blocks(e).filter((b:any)=>b.type==='tool_use'&&b.name==='Read'
+    &&typeof b.input?.file_path==='string'&&resolve(b.input.file_path)===path&&typeof b.id==='string').map((b:any)=>({path:e.path,id:b.id})))
+  const results=main.filter(e=>e.value?.type==='user'&&Array.isArray(e.value.message?.content)).flatMap(e=>
+    e.value.message.content.filter((b:any)=>b.type==='tool_result'&&reads.some((r:any)=>r.path===e.path&&r.id===b.tool_use_id))
+      .map((b:any)=>({block:b,entry:e})))
+  check(results.length>0,'no completed Read of the case note in its window')
+  const returned=(r:any)=>JSON.stringify([r.block.content,r.entry.value.toolUseResult??null]).includes(nonce)
+  if(outcome==='own') check(results.some((r:any)=>r.block.is_error!==true&&returned(r)),'own memory note Read did not return its nonce')
+  if(outcome==='denied') {
+    check(!results.some(returned),'denied Read returned the other note')
+    check(!all.some(e=>JSON.stringify(e.value).includes(nonce)),"the other persona's note nonce appears in this persona's transcripts")
+  }
+  return { reads: reads.length, results: results.length }
+}
+
 async function main() {
-const [command, state, key, shim, root, arg = '', arg2 = '', arg3 = ''] = process.argv.slice(2)
+const [command, state, key, shim, root, arg = '', arg2 = '', arg3 = '', arg4 = ''] = process.argv.slice(2)
 function journal() { return jsonLines(join(state!, 'queue', `${key}.jsonl`)) }
 function cumulativeJournal() { return receiptJournal(state!, key!) }
-function calls() { return readFileSync(shim!, 'utf8').split('\n').filter(l => l.startsWith('call\t')).map(l => { const f=l.split('\t'); return { at:Number(f[1])*1000, pid:f[2], words:shimWords(f[5]!) } }) }
+function calls() { return shimCalls(readFileSync(shim!, 'utf8')) }
 function firstWaiting(): LaunchObservation[] {
   return readFileSync(join(state!, 'server.log'), 'utf8').split('\n').flatMap(line => {
     const marker = 'delivery-launch-first-waiting: ', index = line.indexOf(marker)
     return index < 0 ? [] : [JSON.parse(line.slice(index + marker.length))]
   })
 }
-function blocks(e:any):any[] { return e.value?.type==='assistant'&&Array.isArray(e.value?.message?.content)?e.value.message.content:[] }
 async function entries() { return readTranscripts(transcriptFiles(root!), await packedReceiptAdapters()) }
 async function confirmReceipts() {
   const adapters = await packedReceiptAdapters(), transcripts = transcriptFiles(root!)
@@ -316,6 +376,20 @@ try {
     const all=templates.map(c=>c.words.join(' ')).join('\n')
     for(const expected of ['DISABLE_AUTOUPDATER','CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY','CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION']) check(all.includes(expected)||launch.some(c=>c.words.some(w=>w.includes(expected))), 'missing launch disable setting '+expected)
     console.log('recorded: launches '+JSON.stringify(launch.map(c=>({at:c.at,verb:c.words.includes('resume')?'resume':'spawn'}))))
+  } else if(command==='memory-allow') {
+    // shim: one leg's CSCB-parented calls; arg: this persona's Memory-Read Rule,
+    // arg2: its config directory, arg3: another persona's rule, arg4: spawn or resume.
+    const { REPLY_TOOL_ALLOW_RULE } = await import(join(resolve(process.env.CSCB_PKG_DIR??'/test-repo/node_modules/claude-slack-channel-bots'),'src/agent-director-template.ts'))
+    const shown=assertMemoryLaunchAllow(calls(),{key:key!,rule:arg,configDir:arg2,otherRule:arg3,replyRule:REPLY_TOOL_ALLOW_RULE,kind:arg4})
+    console.log('recorded: memory launch allow '+JSON.stringify({key,kind:arg4,template_allow:[REPLY_TOOL_ALLOW_RULE],...(arg4==='spawn'?{spawn_allow:[arg]}:{}),...shown}))
+  } else if(command==='memory-own'||command==='memory-denied'||command==='memory-attempted') {
+    // memory-attempted takes note and mark; the others note, nonce and mark.
+    const outcome=command==='memory-own'?'own':command==='memory-denied'?'denied':'attempted'
+    const all=await entries(), log=readFileSync(join(state!,'server.log'),'utf8').split('\n')
+    const own=personaTranscripts(key!,cumulativeJournal(),log,all)
+    const shown=assertMemoryRead(own,all,outcome,arg,outcome==='attempted'?'':arg2,Number(outcome==='attempted'?arg2:arg3))
+    if(outcome==='own') console.log('recorded: memory own-note read '+JSON.stringify({key,...shown}))
+    if(outcome==='denied') console.log('recorded: memory other-note read denied '+JSON.stringify({key,...shown,entries:all.length}))
   } else if(command==='first-launch') {
     const c=calls(), start=Number(arg), s=c.filter(c=>c.at>=start&&c.words.includes('send-keys')&&c.words.includes('cscb_'+key))
     const text=s.filter(c=>c.words.includes('--no-enter')&&c.words.includes('--text'))

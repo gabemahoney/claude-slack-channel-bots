@@ -131,9 +131,9 @@ Bash scripts that install the packed package, write a persona config and
 start the server in dry run. Test 4, Test 0, Tests 10, 12 and 29 and every
 fmk scenario leave dry run: Test 4 runs its driver, which spawns under a stub
 `claude` and starts no server, and the others start a live server, against
-the loopback Slack stub. Ordinary scenarios use the stub Claude; the nine
-`-fmk-real-` scripts select native Claude Code and make real model calls on
-every full `/ci` run.
+the loopback Slack stub. Ordinary scenarios use the stub Claude; the ten
+`-fmk-real-` Claude scripts select native Claude Code and make real model
+calls on every full `/ci` run.
 
 The `/ci` skill (`.claude/skills/ci/SKILL.md`) launches the host runner,
 `scripts/ci-run.ts`, detached, and polls it with the verdict reader,
@@ -425,8 +425,11 @@ tests/
     test-42-persona-reactions.sh   # per-persona reactions, shared mode, live against the Slack stub: an Off persona's copies get no reaction call
                                    # and are delivered and answered, a default persona's get the two-stage sequence, in declarative mode, a DM and
                                    # fungible mode; the Off journal field, and an undelivered Off record unchanged with no reaction across a restart
+    test-43-fmk-real-memory.sh     # real Claude: two personas on their own config directories; own memory note read with no recorded
+                                   # permission request, the other persona's note relayed and denied
     lib/
-      real-scenario.sh             # native agent setup, minimal permissions, exact evidence, faults, bounds and once-only EXIT accounting
+      real-scenario.sh             # native agent setup, per-persona config directories, minimal permissions, exact evidence, faults,
+                                   # bounds and once-only EXIT accounting
       scenario.sh                  # shared helper sourced by Test 0 and Tests 5 onwards (see Scenario helper below)
     fixtures/
       transcript-receipts.ts       # packed production matcher; scoped receipts, observed pre-restart journal history, order, latency and usage
@@ -569,10 +572,10 @@ applied for diagnostics. `ai-mismatch-diagnostics.test.ts` and the multipart con
 in `real-ai-classifier-stop.test.ts` exercise these distinctions.
 
 
-Tests 32–40 are the nine real Claude gates included in every full `/ci` run.
-They drive the packed CSCB against the loopback Slack stub, select native
-Claude Code 2.1.296 through agent-director's `[launch].claude_path`, and keep
-the stub first on PATH for ordinary scripts. The downgrade gate explicitly
+Tests 32–40 and 43 are the ten real Claude gates included in every full
+`/ci` run. They drive the packed CSCB against the loopback Slack stub, select
+native Claude Code 2.1.296 through agent-director's `[launch].claude_path`,
+and keep the stub first on PATH for ordinary scripts. The downgrade gate explicitly
 selects and verifies 2.1.280 with `real_prepare` before either release starts.
 The helper sets agent-director’s `claude_path`; this retained native selection
 governs startup after installing 0.16.1. The script does not restore a pin
@@ -580,6 +583,15 @@ after package installation. Its four R55 phases match the maintained
 [operator downgrade procedure](../docs/migration.md#downgrading-to-an-earlier-release). Each real script owns an isolated HOME, agent-director
 install/store and tmux server, with onboarding completed, the run's key
 approved and only its required permission allow rules; no bypass mode.
+
+Test 43 runs two personas, each on its own `claude_config_dir` in the
+scenario root beside its HOME, which the helper prepares with onboarding, key
+approval and trust; the script checks that no settings file or project record
+allows a Read. It judges permission requests only by agent-director's
+recorded requests (`get` and `get-permission`), never the pane, and every
+agent-director call it checks in the shim log (the launch shapes, the relay
+`decide` and the final `launches` check) comes from CSCB-parented calls only,
+so the harness's own calls never count.
 
 Supply the run's API key, base URL and model directly as host
 `CI_ANTHROPIC_*` inputs to `/ci` and its verdict reader. Only the disposable
@@ -1009,7 +1021,7 @@ docker run --rm --network none --memory 512m --cpus 1 --pids-limit 128 \
 The controls launch no native agent, model, agent-director or tmux and need
 no API credentials. Remove the scratch package after the check. Their pass
 does not establish paid AI acceptance: all 21 trials at three successes per
-criterion and the complete 58-invocation heavy matrix remain required.
+criterion and the complete 61-invocation heavy matrix remain required.
 
 Test 101 pre-allows `Bash(sleep *)` and the Slack reply tool, and sets exact
 `permissions.ask` rules for `Bash(printf permission-probe)` and
@@ -1092,16 +1104,16 @@ the matrix invokes.
 
 The coordinator resolves latest afresh for each invocation and makes three
 sequential Docker jobs: 2.1.280, 2.1.296 and runtime latest, even when latest
-equals a pin. Each executes all nine gate scripts plus busy/replies and
+equals a pin. Each executes all ten gate scripts plus busy/replies and
 Test 104; the downgrade script retains its explicit 2.1.280 selection. The 2.1.296 job
 alone runs 100 DMs once and seven AI criteria three times each: **21 AI
 trials total**, requiring 3 of 3 for every criterion. Every field-readback case,
 including case_03, requires real completed exact read-back; no classifier
 stop counts as a success.
-The three jobs contain 12, 34 and 12 invocations respectively: **58 total**,
+The three jobs contain 13, 35 and 13 invocations respectively: **61 total**,
 including uncertain-outcome Test 104 on every version, with no native-idle capability detection or skips.
 
-Before the full 58-invocation heavy run, require three fresh independent
+Before the full 61-invocation heavy run, require three fresh independent
 multipart trials with the seeded body on the selected model and native
 2.1.296, with fallback disabled. Preserve the prompts, JSON schema, exact
 receipts/read-back, `messages:1`, response/tool discipline, bounds and all
@@ -1144,7 +1156,7 @@ inventory alone establishes no gate/full-CI or heavy verdict or duration.
 
 Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials verify later exact receipts and durable queue progress; no pane or native compaction marker establishes lifecycle state. Diagnostics omit pane text.
 
-The five additional heavy scripts live under `tests/real-agent/`, outside `/ci` discovery. `codex-ai-scenario.sh` sources the shared scenario guards, validates the selected model and explicit independent trial 1–3, then calls the same D1 driver. The default full selection in `scripts/real-agent-matrix.ts` executes all five at three trials each alongside 58 Claude invocations, 73 invocations total, and requires the host login/model too.
+The five additional heavy scripts live under `tests/real-agent/`, outside `/ci` discovery. `codex-ai-scenario.sh` sources the shared scenario guards, validates the selected model and explicit independent trial 1–3, then calls the same D1 driver. The default full selection in `scripts/real-agent-matrix.ts` executes all five at three trials each alongside 61 Claude invocations, 76 invocations total, and requires the host login/model too.
 
 Use the explicit focused selection for only the 15 Codex trials:
 
