@@ -282,6 +282,7 @@ interface Classes {
   removed: string[]
   destructive: [string, readonly string[]][]
   inPlace: [string, readonly string[]][]
+  credentials: string[]
   /** Own next-launch settings. */
   nextLaunch: [string, readonly string[]][]
   unchanged: string[]
@@ -295,6 +296,7 @@ function classesOf(plan: ValidChangePlan): Classes {
     removed: plan.removed.map((p) => p.key),
     destructive: plan.destructive.map((p) => [p.key, p.settings]),
     inPlace: plan.inPlace.map((p) => [p.key, p.settings]),
+    credentials: plan.credentials.map((p) => p.key),
     nextLaunch: plan.nextLaunch.map((p) => [p.key, p.own]),
     unchanged: plan.unchanged.map((p) => p.key),
     settings: plan.settings,
@@ -309,6 +311,7 @@ function classes(c: Partial<Classes>): Classes {
     removed: [],
     destructive: [],
     inPlace: [],
+    credentials: [],
     nextLaunch: [],
     unchanged: [],
     settings: [],
@@ -320,6 +323,23 @@ function classes(c: Partial<Classes>): Classes {
 /** The top-level settings of each channel mode: the switch absent, and the switch on. */
 const DECLARATIVE_TOP: Record<string, unknown> = {}
 const FUNGIBLE_TOP: Record<string, unknown> = { [MODE_SWITCH_SETTING]: 'open' }
+
+describe.each(['strict', 'open'] as const)('bridge agent declaration in %s mode', (channel_mode) => {
+  test.each([
+    ['added', {}, { agent: 'claude' }],
+    ['removed', { agent: 'claude' }, {}],
+  ] as const)('%s is exactly one in-place setting', (_label, before, after) => {
+    expect(IN_PLACE_SETTINGS).toContain('agent')
+    expect(classesOf(planBetween(input({ channel_mode }, before), input({ channel_mode }, after))))
+      .toEqual(classes({ inPlace: [['alpha', ['agent']]] }))
+  })
+
+  test.each([{}, { agent: 'claude' }] as const)('unchanged declaration %p has no effect', (declaration) => {
+    const file = input({ channel_mode }, declaration)
+    expect(classesOf(planBetween(file, structuredClone(file))))
+      .toEqual(classes({ unchanged: ['alpha'], noEffectiveChange: true }))
+  })
+})
 
 /** The plan class a row lands in, with the `src/` list that class's settings come from. */
 const PLAN_CLASSES = {

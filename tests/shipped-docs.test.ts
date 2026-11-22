@@ -313,6 +313,7 @@ import {
   CLI_TEARDOWN_FAILED_LABEL
 } from '../src/cli-teardown.ts'
 import {
+  BRIDGE_AGENT_INVALID_REASON,
   CHANNEL_ENTRY_KEYS,
   CONFIG_FILE_NAME,
   DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS,
@@ -451,6 +452,7 @@ import { REVIEW_REQUEST_SUFFIX } from '../src/reload-request.ts'
 import { RELOAD_NOOP } from '../src/reload-apply.ts'
 import {
   buildChangePlan,
+  BRIDGE_AGENT_CHANGE_CLAUSE,
   DESTRUCTIVE_PREFIX,
   DESTRUCTIVE_SETTINGS,
   IN_PLACE_SETTINGS,
@@ -985,6 +987,8 @@ describe('README.md', () => {
     /** Shared review also covers same-value assignments, with no ordinary in-place diff. */
     const SHARED_REVIEW_ROW: Expected = { label: 'reviewed channel assignments', find: naming('channels'), session: 'Kept', destructive: false }
 
+    const AGENT_ROW: Expected = { label: 'agent declaration', find: naming('agent'), session: 'Kept', destructive: false }
+
     /**
      * One entry per change kind and shared review the plan classifies,
      * the settings expanded from the plan's exported classes. A new kind in the
@@ -1001,8 +1005,9 @@ describe('README.md', () => {
     > = {
       sharedReview: [SHARED_REVIEW_ROW],
       inPlace: [
-        { label: IN_PLACE_SETTINGS.filter(s => s !== 'stop_hook_bootstrap').join(', '), find: naming(...IN_PLACE_SETTINGS.filter(s => s !== 'stop_hook_bootstrap')), session: 'Kept', destructive: false },
+        { label: IN_PLACE_SETTINGS.filter(s => s !== 'stop_hook_bootstrap' && s !== 'agent').join(', '), find: naming(...IN_PLACE_SETTINGS.filter(s => s !== 'stop_hook_bootstrap' && s !== 'agent')), session: 'Kept', destructive: false },
         { label: 'stop_hook_bootstrap', find: naming('stop_hook_bootstrap'), session: 'Kept', destructive: false },
+        AGENT_ROW,
       ],
       credentials: [
         {
@@ -1087,7 +1092,7 @@ describe('README.md', () => {
      * obligation also fails independently when cut from its row.
      */
     describe('self-checks, on edited copies', () => {
-      const NEW_ROWS: readonly Expected[] = [SWITCH_ROW, SHARED_REVIEW_ROW]
+      const NEW_ROWS: readonly Expected[] = [SWITCH_ROW, SHARED_REVIEW_ROW, AGENT_ROW]
 
       /** `text` with `edit` applied to the raw line of the one table row `expected` finds; an edit to '' removes the line. */
       function withRowEdited(text: string, expected: Expected, edit: (line: string) => string): string {
@@ -1185,8 +1190,8 @@ describe('README.md', () => {
        * the config and any load error are leak-checked; a load error is
        * rethrown with its message.
        */
-      function loadExample(heading: string = EXAMPLE_HEADING): Example {
-        const text = completeExample(configuration, heading)
+      function loadExample(heading: string = EXAMPLE_HEADING, edit: (text: string) => string = text => text): Example {
+        const text = edit(completeExample(configuration, heading))
         assertNoLeak(text, 'example')
         let raw: Example['raw']
         try {
@@ -1213,6 +1218,32 @@ describe('README.md', () => {
       }
 
       const EXAMPLE_HEADINGS = [EXAMPLE_HEADING, OPEN_MODE_EXAMPLE_HEADING]
+
+      /** Complete examples prepare every Bot; the loader still accepts omission. */
+      function bridgeExampleProblems(raw: Example['raw']): number[] {
+        return raw.personas.flatMap((p, i) => p.agent === 'claude' ? [] : [i])
+      }
+
+      test.each(EXAMPLE_HEADINGS)('every Bot in complete example "%s" explicitly declares Claude', heading => {
+        const { raw, config } = loadExample(heading)
+        expect(bridgeExampleProblems(raw)).toEqual([])
+        expect(config.personas.map(p => p.agent)).toEqual(raw.personas.map(() => 'claude'))
+        // A declaration only on the first Bot must not satisfy completeness.
+        for (let i = 0; i < raw.personas.length; i++) {
+          const edited = structuredClone(raw)
+          delete edited.personas[i]!.agent
+          expect(bridgeExampleProblems(edited)).toContain(i)
+        }
+      })
+
+      test.each(EXAMPLE_HEADINGS)('omitting agent outside the advertised complete example "%s" remains valid', heading => {
+        const { config } = loadExample(heading, text => {
+          const raw = JSON.parse(text)
+          for (const persona of raw.personas) delete persona.agent
+          return JSON.stringify(raw)
+        })
+        expect(config.personas.map(p => Object.hasOwn(p, 'agent'))).toEqual(config.personas.map(() => false))
+      })
 
       test.each(EXAMPLE_HEADINGS)('the example under "%s" loads with no error, one resolved persona per entry, in order', (heading) => {
         const { raw, config } = loadExample(heading)
@@ -4806,6 +4837,24 @@ const AD_NAMED_VERSION = /\bagent-director v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\
 /** The release entry's row-deletion note: the one note naming agent-director's admin binary. */
 const ROW_DELETION_ELEMENT = 'the row-deletion note names `agent-director-admin`, and the agent-director version it names is the Phase 1 floor'
 
+const BRIDGE_RELEASE_ELEMENT = 'bridge release note describes preparation and downgrade'
+const BRIDGE_RELEASE_LINK = `(${RUNBOOK_DOC}#upgrading-to-agent-selection)`
+const BRIDGE_RELEASE_ITEMS = [
+  code('agent'), code('"claude"'), /optional/i, /confirm/i,
+  /next release/i, /session/i, /Conversation/i,
+  BRIDGE_RELEASE_LINK,
+  `(${RUNBOOK_DOC}#downgrading-to-an-earlier-release)`,
+]
+
+/** Find this release after publishing as well as while it is Unreleased. */
+function bridgeReleaseEntry(changelog: string): string {
+  const entries = headings(changelog).filter(h => h.level === 2)
+    .map(h => requiredSection(changelog, h.text, CHANGELOG_FILE))
+    .filter(text => text.includes(BRIDGE_RELEASE_LINK))
+  if (entries.length !== 1) throw new Error(`expected one bridge release entry, found ${entries.length}`)
+  return flat(entries[0])
+}
+
 /**
  * One row element of the release entry: its name and its check,
  * which returns the CHANGELOG text's problems (`[]` when the element holds).
@@ -4821,6 +4870,7 @@ const RELEASE_ENTRY_CHECKS: [element: string, problems: (changelog: string) => s
       ...(entries.length > 0 && unreleased.includes(entries[0]) ? [] : [`the first \`##\` entry, "${entries[0]?.text}", is not an unreleased one`]),
     ]
   }],
+  [BRIDGE_RELEASE_ELEMENT, changelog => docRowProblems(bridgeReleaseEntry, BRIDGE_RELEASE_ITEMS, changelog)],
   ...BREAKING_NOTE.map(([part, pattern]): [string, (changelog: string) => string[]] => [
     `the breaking note: ${part}`,
     (changelog) => lacking(flat(linkTexts(releaseNotes(changelog))), [pattern]),
@@ -5006,6 +5056,14 @@ describe('the CHANGELOG release entry, read through OPERATOR_TEXTS (list)', () =
       [RELEASE_ENTRY_CHECKS[0][0], 'an earlier release entry placed first', (text) => text.replace(/^## /m, '## 1.0.0\n\nAn earlier release.\n\n## ')],
       [RELEASE_ENTRY_CHECKS[0][0], 'a second unreleased entry', (text) => `${text}\n## Unreleased (patch)\n\nMore.\n`],
       [RELEASE_ENTRY_CHECKS[0][0], 'the unreleased entry published, none left', (text) => text.replace(/^## Unreleased\b.*$/m, '## 0.11.1 (2026-10-07)')],
+      ...BRIDGE_RELEASE_ITEMS.map((item): [string, string, (text: string) => string] => [
+        BRIDGE_RELEASE_ELEMENT, `bridge note lacking ${String(item)}`, text =>
+          // Removing the locator must fail the carrier lookup itself. Other
+          // omissions keep the carrier findable and test its individual facts.
+          item === BRIDGE_RELEASE_LINK
+            ? text.replaceAll(BRIDGE_RELEASE_LINK, '(bridge-procedure-removed)')
+            : withItemCut(text, bridgeReleaseEntry, item),
+      ]),
       ...BREAKING_NOTE.map(([part]): [string, string, (text: string) => string] => [`the breaking note: ${part}`, "the breaking note dropped, as in the contract entry", breakingNote]),
       ['`access.json` is kept until rollback is no longer wanted, because the previous CSCB reads it', 'the keep sentence dropped', (text) =>
         text.replace(/ Keep `access\.json` until rollback is no longer wanted, because the previous CSCB reads it\./, '')],
@@ -10192,5 +10250,90 @@ describe('the manual upgrade and release guidance', () => {
   test.each([RUNBOOK_DOC, 'README.md'])('self-check: %s cannot describe the old delivery file as a current store', file => {
     const text = `${operatorText(file)}\n\n${code(LEGACY_DELIVERY_FILE)} is the current delivery store.`
     expect(legacyDeliveryReferenceProblems(text)).toHaveLength(1)
+  })
+})
+
+// The optional bridge's public contract lives in the maintained references,
+// not the first-configuration/setup examples reserved for the later release.
+const BRIDGE_UPGRADE_HEADING = '### Upgrading to agent selection'
+
+const BRIDGE_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
+  [CONFIGURATION_DOC, ['optional exact Claude declaration and next-release requirement', sectionOf(CONFIGURATION_DOC, '## Personas (config.json)'), [
+    code('agent'), /optional/i, code('"claude"'), /(?:only|exact)/i,
+    /omission|omit(?:ted)?/i, /every Bot runs on Claude|(?:all|every) Bots?[^.]*Claude/i,
+    /next release requires[^.]*agent[^.]*every Bot/i,
+    '(migration.md#upgrading-to-agent-selection)',
+  ]]],
+  [RUNBOOK_DOC, ['bridge preparation is confirmed before upgrading', sectionOf(RUNBOOK_DOC, BRIDGE_UPGRADE_HEADING), [
+    code('"agent": "claude"'), /every Bot/i, code(CONFIG_FILE_NAME), /preview/i,
+    /confirm/i, /upgrad/i, /running sessions/i, /Conversations/i, /record/i,
+    /sav(?:e|ing)[^.]*alone|saving or restarting alone/i,
+    '(reload.md#confirming-a-change)', '(configuration.md#personas-configjson)',
+  ]]],
+  [RUNBOOK_DOC, ['downgrade removes, confirms and verifies agent on the running bridge', downgradeStep(2), [
+    /0\.19\.1 and earlier/i, /refuse[^.]*configuration[^.]*record/i,
+    /remove[^.]*`agent`/i, /every Bot/i, /confirm/i, /0\.19\.x/,
+    /verif[^.]*applied[^.]*no longer[^.]*`agent`/i,
+  ]]],
+  [RELOAD_DOC, ['agent has a distinct recorded in-place effect with its Conversation kept', text => {
+    const table = firstTable(requiredSection(text, '## What a confirmation applies', RELOAD_DOC))
+    const rows = table.rows.filter(([change]) => codeSpans(change).includes('agent'))
+    if (rows.length !== 1) throw new Error(`expected one agent effect row, found ${rows.length}`)
+    return flat(rows[0].join(' '))
+  }, [/add/i, /remov/i, /in.place/i, /record/i, /Conversation/i, /kept/i]]],
+  [ARCHITECTURE_FILE, ['bridge schema preserves absence and shares record validation', sectionOf(ARCHITECTURE_FILE, '### Persona config'), [
+    code('agent'), /optional/i, /claude/, /absence|absent|omitted/i, /record/i,
+  ]]],
+  [DEBUG_SKILL_FILE, ['bridge rejection quotes its owner and explains refusal and remedy', sectionOf(DEBUG_SKILL_FILE, '### Persona entries'), [
+    BRIDGE_AGENT_INVALID_REASON, /case.sensitive/i, /whole.file/i, /startup/i,
+    code('INVALID'), /never echoed|never echoes|does not echo/i, /omit/i,
+  ]]],
+  [DEBUG_SKILL_FILE, ['bridge preview quotes its owner with cause and action', sectionOf(DEBUG_SKILL_FILE, '### Pending changes'), [
+    `${BRIDGE_AGENT_CHANGE_CLAUSE}.`, /add(?:ed|ition)|remov/i, /confirm/i, /undo|revert/i,
+  ]]],
+]
+
+const BRIDGE_PREPARE_ORDER = [
+  /add[^.]*"agent"\s*:\s*"claude"/i,
+  /read[^.]*preview/i,
+  /\b(?:confirm|apply the change)\b/i,
+  /(?:upgrad|restart)/i,
+]
+
+describe('optional Claude bridge documentation', () => {
+  const cases = BRIDGE_DOC_ROWS.map(([file, [element, passage, required]]) => [file, element, passage, required] as const)
+  test.each(cases)('%s: %s', (file, element, passage, required) => {
+    expect({ element, problems: docRowProblems(passage, required, operatorText(file)) })
+      .toEqual({ element, problems: [] })
+  })
+
+  test.each(cases)('sensitivity: %s: %s loses each omitted obligation', (file, element, passage, required) => {
+    const text = operatorText(file)
+    for (const item of required.map(resolveItem)) {
+      const edited = withItemCut(text, passage, item)
+      expect({ element, item: String(item), rejected: docRowProblems(passage, [item], edited).length > 0 })
+        .toEqual({ element, item: String(item), rejected: true })
+    }
+  })
+
+  test('publishing the bridge entry preserves its release obligations', () => {
+    const text = operatorText(CHANGELOG_FILE)
+    const published = text.replace(/^## Unreleased\b.*$/m, '## Unreleased\n\n## 1.0.0 (2026-11-22)')
+    expect(published).not.toBe(text)
+    expect(releaseCheck(BRIDGE_RELEASE_ELEMENT)(published)).toEqual([])
+  })
+
+  test('bridge procedure orders add, read preview, confirm, then upgrade', () => {
+    const section = sectionOf(RUNBOOK_DOC, BRIDGE_UPGRADE_HEADING)(operatorText(RUNBOOK_DOC))
+    expect(orderedTextProblems(section, BRIDGE_PREPARE_ORDER)).toEqual([])
+  })
+
+  test.each([0, 1, 2])('sensitivity: bridge preparation action %s cannot follow its successor', i => {
+    const section = sectionOf(RUNBOOK_DOC, BRIDGE_UPGRADE_HEADING)(operatorText(RUNBOOK_DOC))
+    const action = section.match(BRIDGE_PREPARE_ORDER[i])
+    expect(action).not.toBeNull()
+    const at = action!.index!
+    const edited = section.slice(0, at) + section.slice(at + action![0].length) + ` ${action![0]}`
+    expect(orderedTextProblems(edited, BRIDGE_PREPARE_ORDER).length).toBeGreaterThan(0)
   })
 })

@@ -204,6 +204,30 @@ describe('spawn start arguments and Start Labels', () => {
     if (model !== undefined) expect(h.stub.calls.spawnCalls.flatMap(params => [...params.label!, ...Object.values(params.extra_env!)]).filter(value => value.includes(model))).toEqual([])
   })
 
+  test.each(SPAWN_ROUTES.flatMap(([name, route]) => [false, true].map(declared => ({ name, route, declared }))))(
+    '$name, bridge agent declared=$declared: keeps the complete launch contract and isolates the neighbour',
+    async ({ route, declared }) => {
+      const values: StartValues = { model: 'bridge-test-model', effort: 'high' }
+      const neighbour: StartValues = { model: 'neighbour-test-model', effort: 'medium' }
+      const h = buildWith([neighbour, { ...values, ...(declared ? { agent: 'claude' as const } : {}) }], route.options)
+      const [q, p] = h.keys as [string, string]
+      expect(Object.hasOwn(personaOf(h, p), 'agent')).toBe(declared)
+      expect(Object.hasOwn(personaOf(h, q), 'agent')).toBe(false)
+      await route.drive(h, p)
+      await h.settle()
+      // Launch the neighbour after a re-check's fake-clock advance, so its
+      // own pending-launch timers are not part of the route under test.
+      expect((await h.launch(q)).action).toBe('spawned')
+      await h.settle()
+      const plain = expectedPlainSpawn(h, p, values)
+      expect(h.stub.calls.spawnCalls).toEqual([
+        ...route.spawns.map(kind => kind === 'reuse' ? { ...plain, reuse_finished: true } : plain),
+        expectedPlainSpawn(h, q, neighbour),
+      ])
+      expect(h.stub.calls.resumeCalls).toEqual(Array(route.resumes).fill({ instance_id: personaInstanceId(p) }))
+    },
+  )
+
   test.each(['-starts-with-a-dash', 'holds some spaces', 'holds=an-equals-sign'])('model %p is the one element --model=<value>, never --model and a value element', async model => {
     const h = buildWith([{ model }, {}]), p = h.keys[0]!
     expect((await h.launch(p)).action).toBe('spawned')

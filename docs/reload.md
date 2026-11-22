@@ -69,7 +69,7 @@ Each accepted operation advances the generation; wait for its `reload-request-re
 
 ## Reading the preview
 
-The first line counts the personas added, removed, destructively modified, modified in place and with changed credentials, and the server-wide settings changed, the switch `channel_mode` among them. Then there is one line per affected persona and one per changed setting. For example:
+The header counts added, removed, destructively modified, modified-in-place and credentials-changed personas, plus changed server-wide settings (`channel_mode` included). Each affected persona and changed setting then has one line:
 
 ```
 claude-slack-channel-bots: pending configuration change (written by the server)
@@ -98,7 +98,7 @@ These excerpts show lifecycle effects; the full preview also includes `Operator 
 
 Open-discovered Slack Connect memberships may already have `mentions` saved; with current verified membership, switching to strict can activate that choice without another listing step, and the preview says `The saved mentions choice becomes eligible in strict; the saved value is unchanged.` Existing `off` choices stay off. If the external audience is unwanted, review and confirm an explicit `off` assignment before switching (see [Turning open mode on or off](channel-modes.md#turning-open-mode-on-or-off)).
 
-Paths in the preview are absolute: a `~` in `config.json` is shown expanded. In `server.log`, each preview line (everything after the `fingerprint:` line and the blank line) is prefixed `[slack] reload-preview:`, and the first one ends with where the preview is written: ` (preview in "<path of config.json.pending>")`.
+Paths expand `~` to absolute paths. In `server.log`, preview lines after the fingerprint and blank line carry `[slack] reload-preview:`; the first ends ` (preview in "<path of config.json.pending>")`. See the debug skill's [Pending changes](../skills/debug-slack-channel-bots/SKILL.md#pending-changes) for line-level diagnostics, including `agent` changes.
 
 | Line | Meaning |
 |---|---|
@@ -150,6 +150,7 @@ grep -E 'reload-(applied|noop|invalid|stale-confirmation|record-write-failed|rev
 | Change | Once confirmed | Live session |
 |---|---|---|
 | `channels`, `delivery`, `permission_prompts`, `dm.enabled`, `dm.contact` or `reaction_notices` changes | Applied in place from the next event or post. Explicit assignments, including the same value, take their position on successful durable application; see [ordering](channel-modes.md#delivery-values-in-both-modes). Copied fields, mode-only and unrelated edits do not reassign channels. Omission retains choices; assign `off` to stop intake. Leaving `thread_hybrid` forgets threads there (see [Starting over](channel-modes.md#starting-over)). A changed DM contact is used for the next prompt; `reaction_notices` changes keep the instance, session and connection. | Kept |
+| `agent` declaration added or removed | Recorded in place; Bot, running session and Conversation kept, with no restart, relaunch or channel reassignment. Formatting or rewriting the same parsed value alone is no effective change. | Kept |
 | A credentials file's content changes (same path), such as a rotated token | Only that persona reconnects: the new connection opens, then the old one closes. If the new file can't be used or Slack refuses it, the old connection keeps running, `server.log` shows `persona-credentials-change-failed`, and the change stays pending. If Slack can't be reached, the old connection stays in use while the new one retries. A persona that is retrying (Slack unreachable, its working directory unusable, or held for its `claude_config_dir` by `persona-config-dir-unresolvable`) has no connection and retries with the new content. A persona down because of its credentials comes up on the confirmed change, with no restart; if its new file can't be used, it stays down with its usual line, such as `persona-credentials-invalid`, and nothing stays pending. | Kept |
 | `claude_config_dir` changes (the persona's own or inherited) | Recorded. The persona's next launch uses it and starts a new conversation on the same instance when the directory changed: the conversation is not resumed, nothing is deleted, and the old transcript stays in the old directory. | Kept until the next launch |
 | `model` or `effort` changes (the persona's own: added, removed or written differently, such as an alias for a full model ID) | Recorded. The persona's next launch uses the new values and starts a new conversation on the same instance unless the values then match the ones its conversation started with: nothing is deleted, and the old conversation is kept. | Kept until the next launch |
@@ -189,7 +190,7 @@ Nothing about the teardown is posted to Slack. Every notice raised for the perso
 
 A confirmation binds the reviewed mode, identity, choices and their order, destination, declared intent, current membership/leave evidence and detected config/credential content. Superseding any dependency invalidates the review, including detected content reversion, cancellation/redeclaration and restart. Matching bytes never restore that permission. An unreadable or malformed confirmation is also refused; see [diagnostics](../skills/debug-slack-channel-bots/SKILL.md#reload-stale-confirmation).
 
-To fix it, wait for the server to write `config.json.pending` again (within about 5 seconds), read it and rename it again. A confirmation is used once. If the same content comes back later, for example after a revert and a redo, confirm it again.
+Wait for the new `config.json.pending` (within about 5 seconds), read it and rename it again. Confirmations are single-use; returning content after a revert needs a fresh confirmation.
 
 ## Size limit
 

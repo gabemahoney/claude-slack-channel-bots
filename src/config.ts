@@ -224,6 +224,9 @@ const MODEL_FORBIDDEN_CHAR_RE = /\p{Cc}/u
 /** The rejection of a persona `model` that is not a non-empty string free of control characters. */
 export const MODEL_INVALID_REASON = 'model must be a non-empty string with no control characters when set.'
 
+/** The fixed rejection for an unsupported bridge agent declaration; never includes its value. */
+export const BRIDGE_AGENT_INVALID_REASON = 'agent: this release runs every Bot on Claude and accepts only "claude".'
+
 /** Default `reply_chunk_mode`: today's reply-tool default. */
 export const DEFAULT_REPLY_CHUNK_MODE: ReplyChunkMode = 'newline'
 
@@ -256,6 +259,7 @@ export const PERSONA_ENTRY_KEYS: readonly (keyof PersonaInput)[] = [
   'model',
   'effort',
   'reaction_notices',
+  'agent',
 ]
 
 /** Keys allowed in a persona's `dm` object. */
@@ -507,6 +511,8 @@ export interface PersonaInput {
   effort?: EffortLevel
   /** Whether the persona receives Reaction Notices, in both modes: per persona only, with no top-level value. Defaults to `true`. */
   reaction_notices?: boolean
+  /** Optional bridge metadata only: never defaulted, inherited or used to select a runtime agent. */
+  agent?: 'claude'
 }
 
 /** The persona configuration file as parsed from disk. */
@@ -564,6 +570,8 @@ export interface Persona {
   effort?: EffortLevel
   /** The persona's own `reaction_notices`, `true` when unset. Never inherited. */
   reaction_notices: boolean
+  /** The validated bridge declaration, absent when omitted; has no runtime effect. */
+  agent?: 'claude'
 }
 
 /** Validated, fully-resolved persona configuration. */
@@ -1407,6 +1415,8 @@ function parsePersonaEntry(
   const destinationDeclaration = { name, key: personaKey(name), credentials_file, working_directory, permission_prompts }
   const trustedMissingDestination = removedDestination?.(destinationDeclaration) === true || resetDestination?.(destinationDeclaration) === true
   checkPersonaCrossSettings({ destination: permission_prompts, channels, dm }, style, trustedMissingDestination)
+  const agent = raw['agent']
+  if (agent !== undefined && agent !== 'claude') throw ruleError(style, BRIDGE_AGENT_INVALID_REASON)
 
   return {
     index,
@@ -1422,6 +1432,7 @@ function parsePersonaEntry(
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort: effort as EffortLevel } : {}),
     reaction_notices: (ownReactionNotices as boolean | undefined) ?? true,
+    ...(agent !== undefined ? { agent } : {}),
   }
 }
 

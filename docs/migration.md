@@ -1,10 +1,8 @@
 # Moving between releases
 
-How to install this release over an earlier one, and how to go back. What changed in each release is in [CHANGELOG.md](../CHANGELOG.md).
-
 ## Migration
 
-For a 0.18.x host, follow [Upgrading from 0.18.x](#upgrading-from-018x). This release requires agent-director 0.12.0 or later; its client and the system-wide CLI move together through the switch-over and rollback runbooks below. The npm dependency is only the client.
+For a 0.18.x host, follow [Upgrading from 0.18.x](#upgrading-from-018x). This release requires agent-director 0.12.0 or later; its client and the system-wide CLI move together through the switch-over and rollback runbooks below. The npm dependency is only the client; release changes are in [CHANGELOG.md](../CHANGELOG.md).
 
 - A periodic `agent-director find-missing` sweep is optional for CSCB recovery; [switch-over step 11](#step-11-schedule-the-daily-expire) schedules one where the host has none, as the workers' user on their tmux socket. The host's sweep schedule can be a cron entry, systemd timer or loop script; as a cron entry:
   ```cron
@@ -15,6 +13,10 @@ For a 0.18.x host, follow [Upgrading from 0.18.x](#upgrading-from-018x). This re
 - **Enable Reaction Notices on each receiving persona's existing app.** Add any missing `reaction_added` and `reaction_removed` bot events under **Event Subscriptions → Subscribe to bot events**, and the `mpim:read` bot scope under **OAuth & Permissions → Bot Token Scopes**, or edit the app's own manifest, then reinstall the app. Follow the [do-not-paste warning](../skills/debug-slack-channel-bots/SKILL.md#the-message-archive-shows-channel-ids-re-install-each-app-to-gain-channelsread-and-groupsread) rather than replacing the app's manifest with [the shipped manifest](../slack-app-manifest.yml). Before the receiving persona's app has the reaction-event subscriptions in place, that persona gets no notices for reactions by people or other apps, though other personas served by this CSCB server deliberately using `react` still bring notices. `mpim:read` enables group-DM recognition, not group-DM message delivery. For new apps see [Quick Start](../README.md#quick-start); for behavior see [Reaction Notices](bots.md#reaction-notices).
 
 Server notices and already-closed permission prompts posted before the upgrade have no server-post marker, so reactions on them can bring notices as if they were the persona's own replies. Still-open old permission prompts remain excluded, and server notices and permission prompts posted after the upgrade are recognised.
+
+### Upgrading to agent selection
+
+On this running bridge 0.19.x release, add `"agent": "claude"` to every Bot in `config.json` (see [Personas (config.json)](configuration.md#personas-configjson)), then wait for and read the current pending preview, one line per changed Bot. Confirm the change using [Confirming a change](reload.md#confirming-a-change) and verify successful application; this agent-only change records the declaration, keeping Bots, running sessions and Conversations without relaunch. Only then upgrade/restart onto the next release, which requires `agent` on every Bot; saving or restarting alone does not apply an edit.
 
 ### Switching over to agent-director Phase 1
 
@@ -308,22 +310,18 @@ A state directory containing `abandoned` records must not be used with a CSCB re
 
 The four phases below apply only to a target that supports the current queue format. Follow all four phases in order, including when the configuration already fits the target release.
 
-An earlier release cannot use `channel_mode`, the shared list or `thread_hybrid`; restore its configuration and applied baseline from the [preserved upgrade references](#upgrading-from-018x). Those references contain no changes made since the upgrade; `channel-delivery.json` is a stale preserved reference that the current release never reads.
-
-An earlier CSCB release without Reaction Notice support quarantines queued Reaction Notices, so undelivered notices cannot be delivered there.
+An earlier release cannot use `channel_mode`, the shared list or `thread_hybrid`; restore its configuration and applied baseline from the [preserved upgrade references](#upgrading-from-018x). Those references contain no changes made since the upgrade; `channel-delivery.json` is a stale preserved reference that the current release never reads. An earlier CSCB release without Reaction Notice support quarantines queued Reaction Notices, so undelivered notices cannot be delivered there.
 
 1. **Stop sending and empty the queues:** while the current release runs, change every `thread_hybrid` channel to another delivery value and confirm; wait until every *Thread Memory not saved* or *Thread Memory unreadable* report has been followed by *Thread Memory recovered*; then restart once with `claude-slack-channel-bots clean_restart --server` to tidy the queues at start. Wait until `server.log` shows every received item delivered or durably abandoned by the operator. Otherwise explicitly accept that remaining undelivered messages and Reaction Notices are lost when using the earlier release.
 
    An item's `message-delivered` line confirms delivery; `message-abandoned` confirms durable operator abandonment, not delivery. A reaction is resolved when its `reaction-received` line is followed by either outcome (delivery carries `source=reaction`), or by `reaction-withdrawn`, which needs no delivered line.
-2. **Disable resume on the current release.** Set `resume_enabled` to `false` in `config.json`, [confirm the pending change](reload.md#confirming-a-change), and verify `config.json.last-applied` holds `resume_enabled: false`. Keep the current server running until this is applied.
+2. **Disable resume on the current release.** Set `resume_enabled` to `false` in `config.json`, [confirm the pending change](reload.md#confirming-a-change), and verify `config.json.last-applied` holds `resume_enabled: false`. Keep the current server running until this is applied. 0.19.1 and earlier refuse a configuration or applied record holding `agent`: remove `agent` from every Bot in `config.json`, confirm on the running bridge 0.19.x release, and verify the applied configuration no longer holds `agent` before installing the earlier release. Never hand-edit the adopted record; removing this key alone does not make an otherwise unsupported downgrade safe.
    If the target release does not support `queued_ack_reaction`, remove it from `config.json`, confirm while the current server is running, and verify it is absent from `config.json.last-applied`.
    If the target release does not support the persona keys `model` and `effort`, remove them from every persona that sets them, confirm while the current server is running, and verify `config.json.last-applied` holds neither. These precautions do not replace any phase.
 3. **Stop with the bots, then install and pin the earlier build.** Run `claude-slack-channel-bots stop --stop-bots` and verify it succeeds, then install the earlier build (for example `bun install -g claude-slack-channel-bots@<version>`). While stopped, save the current `config.json`, `config.json.last-applied`, `config.json.request`, `config.json.pending` and `config.json.apply` outside the state directory for upgrading again. Prepare copies of the old references with `resume_enabled: false` and phase 2's settings precautions, validate them with the earlier release, then restore them as `config.json` and `config.json.last-applied`; keep the current request, pending and apply files out of the state directory. Restore the earlier build's required Claude Code version pin before starting it.
 4. **Start the earlier release fresh with channels, then restore resume.** Run `claude-slack-channel-bots start`; verify every bot starts a new conversation with that release’s channels launch and no configuration load error. Only then set `resume_enabled` back to its previous value and confirm the change.
 
-The earlier release ignores Thread Memory and leaves its files alone. It delivers as ordinary messages replies still waiting for a thread decision, or decided since the queue was last tidied; it sets aside those decisions' records as unreadable and logs each in `server.log`, with no alert.
-
-Before upgrading again, stop with the bots and restore the saved current configuration, applied baseline and pending inputs. CSCB reports *Thread Memory changed while stopped* on upgrading again.
+The earlier release ignores Thread Memory and leaves its files alone. It delivers as ordinary messages replies still waiting for a thread decision, or decided since the queue was last tidied; it sets aside those decisions' records as unreadable and logs each in `server.log`, with no alert. Before upgrading again, stop with the bots and restore the saved current configuration, applied baseline and pending inputs. CSCB reports *Thread Memory changed while stopped* on upgrading again.
 
 ---
 
@@ -339,5 +337,4 @@ Delete `~/.claude/hooks/permission-relay.sh` and `~/.claude/hooks/ask-relay.sh` 
 
 In `~/.claude/settings.json`, remove only the matching stale entries:
 
-- Any object inside `hooks.PermissionRequest` whose `hooks[].command` ends in `permission-relay.sh`.
-- Any object inside `hooks.PreToolUse` with `"matcher": "AskUserQuestion"` whose `hooks[].command` ends in `ask-relay.sh`.
+- Any object inside `hooks.PermissionRequest` whose `hooks[].command` ends in `permission-relay.sh`, or inside `hooks.PreToolUse` with `"matcher": "AskUserQuestion"` whose `hooks[].command` ends in `ask-relay.sh`.

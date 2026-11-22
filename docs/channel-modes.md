@@ -122,6 +122,7 @@ A complete `config.json` in open mode, with two personas. `triage` has a listed 
   "personas": [
     {
       "name": "triage",
+      "agent": "claude",
       "credentials_file": "~/.config/claude-slack-channel-bots/triage-credentials.json",
       "working_directory": "~/projects/triage",
       "channels": [{ "id": "C0123456789", "delivery": "mentions" }],
@@ -129,6 +130,7 @@ A complete `config.json` in open mode, with two personas. `triage` has a listed 
     },
     {
       "name": "concierge",
+      "agent": "claude",
       "credentials_file": "~/.config/claude-slack-channel-bots/concierge-credentials.json",
       "working_directory": "~/projects/concierge",
       "dm": { "enabled": true, "contact": "U0123456789" },

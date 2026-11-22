@@ -7,6 +7,7 @@ import * as nodeFs from 'node:fs'
 import { membershipPage, deliveryAttempt, holdsLifetime, expectCurrent, expectSuperseded } from './test-helpers/shared-channels.ts'
 import { buildOperatorAssignment } from '../src/reload-request.ts'
 import { reviewOutcomeLine } from '../src/reload-review.ts'
+import { parseSharedChannelState, sharedAppliedConfig } from '../src/shared-channels.ts'
 import { REPLY_TOOL_ALLOW_RULE } from '../src/agent-director-template.ts'
 import { createHash } from 'node:crypto'
 import { injectedInput, queuePath, readQueue, slackInput, sentRecord, deliveredRecord } from './test-helpers/delivery-queue.ts'
@@ -93,6 +94,7 @@ import {
   reloadRetiredKeysPutBackClause,
   reloadRetiredKeysPutBackFailedClause,
   reloadSharedAuthorityApplyFailedLine,
+  readAppliedPersonaConfig,
   type ReloadApplyFailure,
 } from '../src/reload.ts'
 import { LAUNCH_RESUMED_UNREPORTED, type LaunchSessionResult } from '../src/restart.ts'
@@ -2602,6 +2604,166 @@ describe('an in-place change keeps the instance (step 3, the in-place row)', () 
     await expectNothingPendingAfter(run)
     expectNoPostNoLeak(run)
   })
+})
+
+describe.each(['strict', 'open'] as const)('%s bridge declarations through real confirmation', channel_mode => {
+  test.each(['add', 'remove'] as const)('%s on bravo keeps every running identity, survives automatic persistence and remains authoritative at restart', async change => {
+    const before = change === 'add' ? {} : { agent: 'claude' as const }
+    const after = change === 'add' ? { agent: 'claude' as const } : {}
+    const { run, personas: [alpha, bravo] } = await running(['alpha', ['bravo', before]], {
+      ...REAL_WITH_SESSIONS, top: { channel_mode },
+    })
+    const edited = [alpha!, h.persona('bravo', after)]
+    const key = h.key('bravo')
+    const rows = [alpha!, bravo!].map(persona => h.seedRow(persona, { state: 'waiting' }))
+    const session = run.session('bravo')!
+    const alphaSession = run.session('alpha')!
+    const identity = identityOf(run.stub('bravo'))
+    const incarnation = run.controller.sharedChannels()!.incarnation(key)
+    const client = run.connections.clientFor(key)
+    const side = slackSideOf(run, 'bravo')
+    const untouched = watchUntouched(run, 'alpha')
+    const cp = run.checkpoint()
+
+    const preview = await previewConfig(run, edited, { channel_mode })
+    expect(preview[0]).toContain('1 modified in place')
+    expect(run.session('bravo')).toBe(session)
+    expect(slackSideOf(run, 'bravo')).toEqual(side)
+    expect(stubCallCount(run.composition!.agentDirector)).toBe(0)
+    expectNoPostNoLeak(run)
+    h.confirm()
+    await run.ticks.tick()
+
+    expect(run.since(cp).lifecycle).toEqual([{ op: 'update-in-place', key, via: 'apply', settings: ['agent'] }])
+    expect(run.lifecycle.timeline).toEqual([
+      { op: 'update-in-place', key, phase: 'start' },
+      { op: 'update-in-place', key, phase: 'settled' },
+    ])
+    expect(run.composition!.calls).toEqual([])
+    expect(stubCallCount(run.composition!.agentDirector)).toBe(0)
+    expect(run.composition!.agentDirectorCalls).toEqual([])
+    expect(run.since(cp).slackBuilds).toBe(0)
+    expect(run.since(cp).slackCalls).toEqual([])
+    expect(slackSideOf(run, 'bravo')).toEqual(side)
+    expect(run.session('bravo')).toBe(session)
+    expect(session.connected).toBe(true)
+    expect(run.session('alpha')).toBe(alphaSession)
+    expect(run.connections.clientFor(key)).toBe(client)
+    expect(identityOf(run.stub('bravo'))).toEqual(identity)
+    expect(run.controller.sharedChannels()!.incarnation(key)).toBe(incarnation)
+    expect(['alpha', 'bravo'].map(name => h.rowOf(name))).toEqual(rows)
+    expect(run.bringUps.state(key)?.outcome).toBe('up')
+    untouched()
+    await expectNothingPendingAfter(run)
+    expectNoPostNoLeak(run)
+
+    // Read the production envelope, not an assumed raw-config layout.
+    const recordedDeclaration = () => {
+      const state = parseSharedChannelState(h.readRecord()!, h.paths.lastApplied, { home: h.home })!
+      expect(state).toBeDefined()
+      for (const raw of [state.source, state.applied]) {
+        const entry = (raw.personas as Array<Record<string, unknown>>).find(p => p.name === 'bravo')!
+        expect(Object.hasOwn(entry, 'agent')).toBe(change === 'add')
+        expect(entry.agent).toBe(after.agent)
+      }
+      for (const config of [sharedAppliedConfig(state, h.paths.lastApplied, { home: h.home }),
+        readAppliedPersonaConfig(h.paths.config, h.home)]) {
+        const persona = config.personas.find(p => p.key === key)!
+        expect(Object.hasOwn(persona, 'agent')).toBe(change === 'add')
+        expect(persona.agent).toBe(after.agent)
+      }
+      return state
+    }
+    const confirmed = recordedDeclaration()
+    // A real automatic inventory transaction writes the authority again.
+    const own = ownChannel('bravo')
+    run.stub('bravo').script.inventory.push(membershipPage([own, EXTRA_CHANNEL]))
+    run.membershipScanner.request(key)
+    await run.membershipClock.runNext()
+    const persisted = recordedDeclaration()
+    expect(persisted.revision).toBeGreaterThan(confirmed.revision)
+    expect(persisted.personas[key]!.membership[EXTRA_CHANNEL]?.member).toBe(true)
+    untouched()
+
+    // Ordinary routing and an MCP read still use the original session/client.
+    expect(await deliverTo(run, 'bravo', makeChannelMessage({ channel: own }))).toEqual([{ chat_id: own, via: 'receive_all' }])
+    expect((await run.callTool('bravo', 'fetch_messages', { channel: own }, session)).isError).toBe(false)
+    expect(run.deliveries('alpha')).toEqual([])
+    expect(run.session('bravo')).toBe(session)
+    expect(run.connections.clientFor(key)).toBe(client)
+    expect(['alpha', 'bravo'].map(name => h.rowOf(name))).toEqual(rows)
+    expect(stubCallCount(run.composition!.agentDirector)).toBe(0)
+    untouched()
+    expectNoPostNoLeak(run)
+
+    // Opposite editable declarations must not override the applied record.
+    h.writeConfig({ channel_mode, personas: [alpha!, bravo!] })
+    recordedDeclaration()
+    await run.stop()
+    const restarted = await h.start()
+    expect(restarted.outcome).toMatchObject({ kind: 'applied', source: 'record' })
+    expect(restarted.controller.applied()!.config.personas.find(p => p.key === key)?.agent).toBe(after.agent)
+    recordedDeclaration()
+    expectNoPostNoLeak(restarted)
+    assertNoLeak(run.captured())
+  })
+
+  test('preparing every Bot in one confirmation updates each exactly once without lifecycle or Slack side effects', async () => {
+    const { run, personas } = await running(['alpha', 'bravo', 'charlie'], { ...REAL_WITH_SESSIONS, top: { channel_mode } })
+    const names = personas.map(p => p.name)
+    const sessions = names.map(name => run.session(name))
+    const sides = names.map(name => slackSideOf(run, name))
+    const cp = run.checkpoint()
+    await applyConfig(run, personas.map(p => ({ ...p, agent: 'claude' })), { channel_mode })
+    expect(run.since(cp).lifecycle).toEqual(names.map(name => ({ op: 'update-in-place', key: h.key(name), via: 'apply', settings: ['agent'] })))
+    expect(run.composition!.calls).toEqual([])
+    expect(stubCallCount(run.composition!.agentDirector)).toBe(0)
+    expect(names.map(name => run.session(name))).toEqual(sessions)
+    for (const [index, name] of names.entries()) expect(run.session(name)).toBe(sessions[index]!)
+    expect(names.map(name => slackSideOf(run, name))).toEqual(sides)
+    expect(run.appliedConfigs.at(-1)!.personas.map(p => p.agent)).toEqual(names.map(() => 'claude'))
+    await expectNothingPendingAfter(run)
+    expectNoPostNoLeak(run)
+  })
+})
+
+test('a bridge declaration mixed with a delivery edit retains the existing next-event effect', async () => {
+  const { run, personas: [alpha, bravo] } = await running(['alpha', 'bravo'], REAL_WITH_SESSIONS)
+  const own = ownChannel('bravo')
+  const session = run.session('bravo')!
+  const untouched = watchUntouched(run, 'alpha')
+  expect(await deliverTo(run, 'bravo', makeChannelMessage({ channel: own }))).toEqual([{ chat_id: own, via: 'receive_all' }])
+  const side = slackSideOf(run, 'bravo')
+  const cp = run.checkpoint()
+  await applyConfig(run, [alpha!, { ...bravo!, agent: 'claude', channels: [{ id: own, delivery: 'mentions' }] }])
+  expect(run.since(cp).lifecycle).toEqual([{ op: 'update-in-place', key: h.key('bravo'), via: 'apply', settings: ['delivery', 'agent'] }])
+  expect(slackSideOf(run, 'bravo')).toEqual(side)
+  expect(run.composition!.calls).toEqual([])
+  expect(await deliverTo(run, 'bravo', makeChannelMessage({ channel: own }))).toEqual([])
+  expect(await deliverTo(run, 'bravo', makeChannelMessage({ channel: own, text: mentionText(run.stub('bravo').identity.botUserId) })))
+    .toEqual([{ chat_id: own, via: 'mention' }])
+  expect(run.deliveries('alpha')).toEqual([])
+  expect(run.session('bravo')).toBe(session)
+  expect(stubCallCount(run.composition!.agentDirector)).toBe(0)
+  untouched()
+  expectNoPostNoLeak(run)
+})
+
+test('a legacy raw bridge record is authoritative for startup and the read-only CLI resolver', async () => {
+  const alpha = h.persona('alpha', { agent: 'claude' })
+  h.materialize(alpha)
+  const input = configOf(alpha)
+  h.writeRecordBytes(JSON.stringify(input))
+  const { agent, ...editable } = alpha
+  h.writeConfig(configOf(editable))
+  expect(readAppliedPersonaConfig(h.paths.config, h.home).personas[0]!.agent).toBe('claude')
+  const run = await h.start()
+  expect(run.outcome).toMatchObject({ kind: 'applied', source: 'record' })
+  expect(run.controller.applied()!.config.personas[0]!.agent).toBe('claude')
+  const state = parseSharedChannelState(h.readRecord()!, h.paths.lastApplied, { home: h.home })!
+  expect(sharedAppliedConfig(state, h.paths.lastApplied, { home: h.home }).personas[0]!.agent).toBe('claude')
+  expect(readAppliedPersonaConfig(h.paths.config, h.home).personas[0]!.agent).toBe('claude')
+  expectNoPostNoLeak(run)
 })
 
 describe('routing, posting scope and destinations follow the new values from the next event or post (real composition)', () => {

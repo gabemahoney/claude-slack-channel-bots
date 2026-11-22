@@ -78,6 +78,7 @@ import { renderPersonaRef } from '../src/persona-identity.ts'
 import type { PersonaBringUpStep } from '../src/persona-start.ts'
 import {
   buildChangePlan,
+  BRIDGE_AGENT_CHANGE_CLAUSE,
   reviewedChannelLine,
   type ReviewedChannelView,
   changePlanCounts,
@@ -884,6 +885,85 @@ describe('credentials changed', () => {
     expect(plan.destructive.map((p) => p.key)).toEqual(['bravo'])
     expect(changePlanCounts(plan)).toEqual(counts({ destructive: 1 }))
     expect(lines.filter((l) => l.includes('credentials file'))).toEqual([])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Optional Claude-only bridge declaration
+// ---------------------------------------------------------------------------
+
+describe('bridge agent preview', () => {
+  test('the bridge clause pins its promise and next-release requirement', () => {
+    expect(BRIDGE_AGENT_CHANGE_CLAUSE).toBe(
+      'agent changed: applied in place; this agent change has no effect on the Bot or its running session, and its Conversation is kept; the next release requires agent on every Bot',
+    )
+  })
+
+  test.each(['add', 'remove'] as const)('%s: one counted Bot line per change, in candidate order', (direction) => {
+    const without = baseInput()
+    const withAgent = structuredClone(without)
+    for (const name of ['alpha', 'bravo']) entry(withAgent, name).agent = 'claude'
+    const before = direction === 'add' ? without : withAgent
+    const after = structuredClone(direction === 'add' ? withAgent : without)
+    after.personas.reverse()
+    const { plan, lines } = previewBetween(parse(before), parse(after))
+    expect(plan.noEffectiveChange).toBe(false)
+    expect(changePlanCounts(plan)).toEqual(counts({ inPlace: 2 }))
+    expect(lines).toEqual([
+      header({ inPlace: 2 }),
+      `persona "bravo" (key=bravo): ${BRIDGE_AGENT_CHANGE_CLAUSE}.`,
+      `persona "alpha" (key=alpha): ${BRIDGE_AGENT_CHANGE_CLAUSE}.`,
+    ])
+  })
+
+  test('an unusual Bot name is escaped on one line, with other in-place and next-launch effects retained', () => {
+    const before = baseInput()
+    const name = 'bravo "quoted"\nnext\\line'
+    entry(before, 'bravo').name = name
+    const after = structuredClone(before)
+    const bot = entry(after, name)
+    bot.agent = 'claude'
+    bot.stop_hook_bootstrap = false
+    bot.model = 'sonnet'
+    const { plan, lines } = previewBetween(parse(before), parse(after))
+    expect(changePlanCounts(plan)).toEqual(counts({ inPlace: 1 }))
+    expect(lines).toEqual([
+      header({ inPlace: 1 }),
+      `persona ${renderPersonaRef(name, plan.inPlace[0]!.key)}: stop_hook_bootstrap changed: applied in place immediately, instance kept; ` +
+        `${BRIDGE_AGENT_CHANGE_CLAUSE}; model changed: ${nextLaunchClause('model', 'own')}.`,
+    ])
+    expect(lines[1]).toContain(JSON.stringify(name))
+    expect(lines.every(line => !/[\r\n]/.test(line))).toBe(true)
+    expect(lines[1]!.split('agent changed:')).toHaveLength(2)
+  })
+
+  test('formatting and escaped spelling of the same parsed declaration retain no effective change', () => {
+    const file = baseInput()
+    entry(file, 'bravo').agent = 'claude'
+    const rewritten = JSON.stringify(file, null, 4).replace('"agent": "claude"', '"agent": "\\u0063laude"')
+    expect(rewritten).not.toBe(JSON.stringify(file))
+    const { plan, lines } = previewBetween(parse(file), parse(undefined, rewritten))
+    expect(plan.noEffectiveChange).toBe(true)
+    expect(lines).toEqual([NO_EFFECT_LINE])
+  })
+
+  test('added, removed and destructively modified Bots keep their existing precedence', () => {
+    const before = baseInput()
+    entry(before, 'alpha').agent = 'claude'
+    const after = structuredClone(before)
+    after.personas = after.personas.filter(p => p.name !== 'alpha')
+    after.personas.push(persona('delta', 'C0D0001', { agent: 'claude' }))
+    entry(after, 'bravo').agent = 'claude'
+    entry(after, 'bravo').working_directory = join(root, 'moved')
+    const { plan, lines } = previewBetween(parse(before), parse(after))
+    expect(changePlanCounts(plan)).toEqual(counts({ added: 1, removed: 1, destructive: 1 }))
+    expect(plan.inPlace).toEqual([])
+    expect(lines.join('\n')).not.toContain(BRIDGE_AGENT_CHANGE_CLAUSE)
+    expect(lines.slice(1)).toEqual([
+      removedLine(plan.removed[0]!),
+      destructiveLine(plan.destructive[0]!),
+      'persona "delta" (key=delta) is added: it will be brought up and launched.',
+    ])
   })
 })
 

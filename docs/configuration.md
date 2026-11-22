@@ -4,13 +4,13 @@ The persona reference for `config.json`: every persona field, credentials files 
 
 ## Personas (config.json)
 
-`config.json` is read from `~/.config/claude-slack-channel-bots/config.json` by default (`$XDG_CONFIG_HOME/claude-slack-channel-bots/config.json` when `XDG_CONFIG_HOME` is an absolute path). Override the directory with `SLACK_STATE_DIR`. The server needs only this file and the credentials files it names.
+`config.json` lives in `~/.config/claude-slack-channel-bots/` by default, or `$XDG_CONFIG_HOME/claude-slack-channel-bots/` for an absolute `XDG_CONFIG_HOME`; `SLACK_STATE_DIR` overrides the directory. The server needs this file and its named credentials files.
 
-Each bot is a **persona**: one Slack app, one Claude instance with its own working directory, and the channels it serves. In both modes, listening follows the shared applied channel choices (see [Channel modes](channel-modes.md#channel-modes), and [Tools](bots.md#tools) for what its tools may target). Create one Slack app per persona (see `slack-app-manifest.yml`); that app gives the persona its own name and avatar in Slack.
+Each bot is a **persona**: one Slack app, one Claude instance with its own working directory, and the channels it serves. In both modes, listening follows the shared applied channel choices (see [Channel modes](channel-modes.md#channel-modes), and [Tools](bots.md#tools) for what its tools may target). Create one app per persona with `slack-app-manifest.yml` for its own Slack name and avatar.
 
-The top level holds a required `personas` array and the [server-wide settings](server-settings.md#server-wide-settings). Unknown keys are rejected at every level: the top level, each persona, its `dm` object and each channel entry. See [Load-time rules](#load-time-rules).
+The top level requires `personas` alongside the [server-wide settings](server-settings.md#server-wide-settings); unknown keys at any level are rejected (see [Load-time rules](#load-time-rules)). Postinstall's `{"personas": []}` skeleton is valid and connects no persona.
 
-The first start of an install applies the file as it stands. After that, the server runs a recorded copy, and an edit changes nothing until you confirm it; a server restart alone doesn't apply it. See [Reload](reload.md#reload), and [What a confirmation applies](reload.md#what-a-confirmation-applies) for how each kind of change is applied. Postinstall creates a skeleton with an empty persona list, `{"personas": []}`, which is valid: the server starts with no persona connected.
+The first start applies the file; later starts run the recorded copy. Edits need confirmation; restarting alone doesn't apply them (see [Reload](reload.md#reload) and [What a confirmation applies](reload.md#what-a-confirmation-applies)).
 
 ### Example
 
@@ -26,13 +26,13 @@ A complete `config.json` in strict mode (`channel_mode` absent, the default), wi
 {
   "personas": [
     {
-      "name": "planner", "credentials_file": "~/.config/claude-slack-channel-bots/planner-credentials.json",
+      "name": "planner", "agent": "claude", "credentials_file": "~/.config/claude-slack-channel-bots/planner-credentials.json",
       "working_directory": "~/projects/alpha",
       "channels": [{ "id": "C0123456789", "delivery": "all" }, { "id": "C0555555555", "delivery": "all" }],
       "permission_prompts": "C0123456789"
     },
     {
-      "name": "reviewer", "credentials_file": "~/.config/claude-slack-channel-bots/reviewer-credentials.json",
+      "name": "reviewer", "agent": "claude", "credentials_file": "~/.config/claude-slack-channel-bots/reviewer-credentials.json",
       "working_directory": "~/projects/beta",
       "channels": [{ "id": "C0555555555", "delivery": "mentions" }, { "id": "C0666666666", "delivery": "off" }, { "id": "C0777777777", "delivery": "thread_hybrid" }],
       "dm": { "enabled": true, "contact": "U0123456789" },
@@ -42,14 +42,13 @@ A complete `config.json` in strict mode (`channel_mode` absent, the default), wi
       "reaction_notices": false, "stop_hook_bootstrap": false
     },
     {
-      "name": "helpdesk", "credentials_file": "~/.config/claude-slack-channel-bots/helpdesk-credentials.json",
+      "name": "helpdesk", "agent": "claude", "credentials_file": "~/.config/claude-slack-channel-bots/helpdesk-credentials.json",
       "working_directory": "~/projects/helpdesk",
       "dm": { "enabled": true, "contact": "U0987654321" },
       "permission_prompts": "dm"
     }
   ],
-  "port": 3100, "session_restart_delay": 60,
-  "claude_config_dir": "~/.claude-bots",
+  "port": 3100, "session_restart_delay": 60, "claude_config_dir": "~/.claude-bots",
   "queued_ack_reaction": "beehive", "ack_reaction": "spinthinking",
   "reply_chunk_limit": 3000, "reply_chunk_mode": "newline"
 }
@@ -60,6 +59,7 @@ A complete `config.json` in strict mode (`channel_mode` absent, the default), wi
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `name` | string | yes | — | Any non-empty string; no format rule. See [Persona name and key](#persona-name-and-key). |
+| `agent` | string | no | none | Optional, persona-only; only exact `"claude"` is accepted. Omission is accepted without inheritance or a default; every Bot runs on Claude. The next release requires `agent` on every Bot; follow [Upgrading to agent selection](migration.md#upgrading-to-agent-selection). |
 | `credentials_file` | path | yes | — | Path to the persona's [credentials file](#credentials-files). |
 | `working_directory` | path | yes | — | Working directory of the persona's Claude instance. It must exist before the persona can come up. |
 | `channels` | array | fresh submission: yes unless `dm.enabled` is `true` | empty | Shared channel choices in both modes, a list of [channel entries](#channel-entries). See [Delivery values](#delivery-values). |
@@ -108,7 +108,7 @@ Give the shorter name a suffix, such as `dev_main` beside `dev_2`, or `team_main
 
 ### Credentials files
 
-Each persona's Slack tokens live in its own credentials file, and `config.json` names that file only by path. The file must exist with its tokens before that persona can come up. It is a JSON object with exactly two keys:
+Each persona needs its own credentials file before it can come up; `config.json` names it only by path. Its JSON object has exactly two keys:
 
 ```json
 {
@@ -129,9 +129,9 @@ Write the file with `claude-slack-channel-bots credentials <persona>` in your ow
 
 To rotate a persona's tokens, run the credentials command for it again (see the wizard's [Rotate a persona's tokens](../skills/setup-slack-channel-bots/SKILL.md#rotate-a-personas-tokens)), then confirm the pending change (see [Confirming a change](reload.md#confirming-a-change)). Only that persona reconnects, and no restart is needed.
 
-The shipped `slack-app-manifest.yml` also grants the `lists:read` and `lists:write` bot scopes, so a bot can read and write, with its own bot token, a Slack List it has been given access to, such as one list shared by all bots. CSCB itself makes no Lists call. An app created from an earlier manifest must have both scopes added and be re-installed; until then, every Lists call fails with `missing_scope`.
+The shipped `slack-app-manifest.yml` grants the `lists:read` and `lists:write` bot scopes for Slack Lists the app can access; CSCB itself makes no Lists call. An app created from an earlier manifest must have both scopes added and be re-installed; until then, calls fail with `missing_scope`.
 
-The `canvases:read` and `canvases:write` bot scopes let a persona read and maintain status canvases. CSCB itself makes no canvas call. An app created from an earlier manifest must have both scopes added and be re-installed; until then, calls requiring the missing scopes fail with `missing_scope`.
+The `canvases:read` and `canvases:write` bot scopes let a persona read and maintain status canvases; CSCB itself makes no canvas call. An existing app must have missing scopes added and be re-installed; until then, calls needing them fail with `missing_scope`.
 
 The `reactions:read` bot scope lets a persona read the owner's reaction answers with `reactions.get`. An app created from an earlier manifest must have this scope added and be re-installed; until then, `reactions.get` fails with `missing_scope`.
 
@@ -171,7 +171,7 @@ Choose with [delivery values](#delivery-values) in mind: if two personas each re
 
 ### Next-launch settings
 
-`claude_config_dir` can be set on a persona or at the top level: a persona's own value wins, and the top-level value is the default for every persona without one. `model` and `effort` are set on each persona only, with no top-level value, so a persona without them inherits nothing. Once a change is confirmed, it takes effect at the persona's next launch (see [When next-launch and server-wide changes take effect](reload.md#when-next-launch-and-server-wide-changes-take-effect)).
+`claude_config_dir` inherits the top-level value unless the persona sets its own; `model` and `effort` are persona-only, without inheritance. Confirmed changes take effect at the [next launch](reload.md#when-next-launch-and-server-wide-changes-take-effect).
 
 **`claude_config_dir`** is the Claude config directory the persona's instance launches with (`CLAUDE_CONFIG_DIR`), so each persona can authenticate as a different Claude account. Populate each directory before the persona first launches:
 
@@ -183,7 +183,7 @@ Use `--console` instead of `--claudeai` for a Console account. When neither the 
 - A persona whose `claude_config_dir` can't be resolved to a real path (for example, a symlink on its path that points to nothing) is held, receiving nothing, until the directory resolves, with no restart; `server.log` shows `persona-config-dir-unresolvable`.
 - A confirmed change to a persona's effective `claude_config_dir` makes it start a new conversation on the same instance at its next launch. Nothing is deleted: the old conversation stays in the old directory, with prior sessions retained in the same AD life.
 
-**`model`** and **`effort`** are the model and effort level the persona's instance starts with, overriding the defaults Claude Code would otherwise choose, an organisation seat's included. A key the persona doesn't set is not passed, so Claude Code chooses it as it does today.
+**`model`** and **`effort`** override Claude Code's launch defaults, an organisation seat's included; unset keys are not passed, leaving Claude Code to choose.
 
 - `model` is any non-empty name with no control characters, compared exactly as written, so an alias and its full ID are different values. A name Claude Code doesn't know is accepted and the persona launches, but its requests fail until the name is corrected.
 - `effort` is one of the five levels, lower-case. An invalid value of either key is rejected naming the persona and the key (see [Load-time rules](#load-time-rules)).

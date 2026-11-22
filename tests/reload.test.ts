@@ -78,6 +78,7 @@ import { SET_CHANNEL_DELIVERY_TOOL } from '../src/channel-delivery.ts'
 import { DurableWriteUnsyncedError } from '../src/atomic-write.ts'
 import { errnoSuffix } from '../src/persona-credentials.ts'
 import {
+  BRIDGE_AGENT_INVALID_REASON,
   channelModeOf,
   DEFAULT_PERSONA_CONFIG_FS,
   parsePersonaConfigBytes,
@@ -2016,6 +2017,34 @@ describe('detection compares each referenced credentials file with what its pers
 // ---------------------------------------------------------------------------
 
 describe('the pending-change preview in the pending file and the server log', () => {
+  test.each(['strict', 'open'] as const)('%s: a bridge declaration edit emits one counted pending preview per new state and leaves all Bots untouched', async channel_mode => {
+    const [alpha, bravo] = materialized('alpha', 'bravo')
+    h.writeRecord({ channel_mode, personas: [alpha!, bravo!] })
+    h.writeConfig({ channel_mode, personas: [alpha!, bravo!] })
+    const run = await h.startDetecting()
+    await run.ticks.tick()
+    const recordBytes = h.readRecord()!
+    for (const [index, name] of ['bravo', 'alpha'].entries()) {
+      const cp = run.checkpoint()
+      h.writeConfig({ channel_mode, personas: [
+        index === 0 ? alpha! : { ...alpha!, agent: 'claude' },
+        index === 0 ? { ...bravo!, agent: 'claude' } : bravo!,
+      ] })
+      await run.ticks.tick()
+      expect(h.pendingHeader()).toBe(previewHeader({ inPlace: 1 }))
+      expect(h.pendingLines()!.some(line => line.startsWith(`${personaRef(name)}:`))).toBe(true)
+      expect(run.lastPreviewText()).toEqual(h.pendingLines())
+      expect(run.since(cp)).toEqual(pendingWritten())
+      expect(run.previewEmissionCount()).toBe(index + 1)
+      expect(applicationState(h.readRecord()!)).toEqual(applicationState(recordBytes))
+      expect(run.appliedConfigs).toEqual([])
+      expectNoPostNoLeak(run)
+      const unchanged = run.checkpoint()
+      await run.ticks.ticks(5)
+      expect(run.since(unchanged)).toEqual(NO_RUN_ACTIVITY)
+    }
+  })
+
   test('removing B and moving C’s working_directory writes a preview with a DESTRUCTIVE line for each, logged once as reload-preview lines equal to the file’s body, and nothing is applied over many ticks', async () => {
     const { run, personas } = await running(['alpha', 'bravo', 'charlie'])
     const [alpha, , charlie] = personas
@@ -4288,6 +4317,27 @@ async function expectInvalidCandidateStaysClean(
   expect(run.since(later)).toEqual(NO_RUN_ACTIVITY)
   return run
 }
+
+describe('bridge agent rejection at the startup and detection consumers', () => {
+  test('startup refuses the entire file for codex on bravo, including an otherwise valid alpha', async () => {
+    const [alpha, bravo] = materialized('alpha', 'bravo')
+    const detail = `personas[1] ${renderPersonaRef('bravo', h.key('bravo'))}: ${BRIDGE_AGENT_INVALID_REASON}`
+    const run = await expectStartRefused('config', {
+      personas: [{ ...alpha!, agent: 'claude' }, { ...bravo!, agent: 'codex' }],
+    }, detail, [alpha!.credentials_file, bravo!.credentials_file])
+    expect(run.logs.join('\n')).not.toContain('codex')
+    expectNoPostNoLeak(run)
+  })
+
+  test('null becomes one INVALID pending preview, applies nothing even if confirmed, and is never echoed', async () => {
+    const detail = `personas[0] ${renderPersonaRef('alpha', h.key('alpha'))}: ${BRIDGE_AGENT_INVALID_REASON}`
+    const run = await expectInvalidCandidateStaysClean(alpha => ({ file: { personas: [{ ...alpha, agent: null }] } }), detail)
+    expect(h.pendingLines()).toEqual(invalidPreview(loaderError(h.paths.config, detail)))
+    expect(run.previewEmissionCount()).toBe(0)
+    expect(JSON.stringify({ pending: h.pendingBody(), logs: run.logs })).not.toContain('null')
+    expectNoPostNoLeak(run)
+  })
+})
 
 // A token pasted as a setting's value: the loader names the key (a plain setting name, the current rule left intact)
 // and never the value; the tick carries that error into the pending file and the log, the confirmation into the log,

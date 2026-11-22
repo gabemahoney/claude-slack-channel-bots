@@ -18,6 +18,7 @@ import { join, relative, resolve } from 'path'
 import { homedir } from 'os'
 import {
   agentDirectorCallTimeoutMsOf,
+  BRIDGE_AGENT_INVALID_REASON,
   CHANNEL_MODES,
   channelModeOf,
   DM_DESTINATION,
@@ -1956,6 +1957,94 @@ describe('loadPersonaConfig', () => {
       expect(actual.personas[0]!.channels).toEqual(channels)
       expect(actual.personas[0]!.permission_prompts).toBe(channels.at(-1)!.id)
       assertNoLeak({ actual, file: writtenFile(path) })
+    })
+  })
+
+  describe('optional bridge agent', () => {
+    const MODES = CHANNEL_MODES.flatMap(mode => [false, true].map(record => ({ mode, record })))
+    const recordPath = () => join(dir, 'config.json.last-applied')
+    const inputIn = (mode: ChannelMode, ...personas: PersonaInput[]) =>
+      makePersonaConfigInput({ channel_mode: mode, personas }, dir)
+    const entry = (overrides: Record<string, unknown> = {}) =>
+      makePersona({ name: 'Ops Bot', ...overrides } as Partial<PersonaInput>, dir)
+    const neighbour = () => makePersona({ name: 'review_bot' }, dir)
+    const parseRecord = (input: unknown) =>
+      parsePersonaConfigBytes(Buffer.from(JSON.stringify(input)), recordPath(), dir, { home, record: true })
+
+    // Use the same record-error boundary as model/effort below; normal errors
+    // go through loadError, so both paths check the complete thrown error.
+    const rejectIn = (input: unknown, record: boolean): string => {
+      if (!record) return loadError(input)
+      try {
+        parseRecord(input)
+      } catch (error) {
+        assertNoLeak(error, 'bridge record rejection')
+        const message = (error as Error).message
+        const causeOf = (text: string) => text.slice(text.indexOf('Persona config validation error: '))
+        expect(causeOf(message)).toBe(causeOf(loadError(input)))
+        return message
+      }
+      throw new Error('expected the bridge record to be rejected')
+    }
+    const expectedRejection = (record: boolean, index: number, name: string, reason: string) =>
+      `loadPersonaConfig: invalid persona config in "${record ? recordPath() : join(dir, 'config.json')}": Persona config validation error: personas[${index}] ${renderPersonaRef(name)}: ${reason}`
+
+    test('the bridge rejection explains the single accepted value without a value interpolation', () => {
+      expect(BRIDGE_AGENT_INVALID_REASON).toBe('agent: this release runs every Bot on Claude and accepts only "claude".')
+    })
+
+    test.each(MODES.flatMap(mode => [false, true].map(declared => ({ ...mode, declared }))))(
+      '$mode, record=$record, declared=$declared: preserves only the supplied declaration, with no sibling default',
+      ({ mode, record, declared }) => {
+        const input = inputIn(mode, entry(declared ? { agent: 'claude' } : {}), neighbour())
+        const config = record ? parseRecord(input) : load(input)
+        const [persona, sibling] = config.personas
+        expect(Object.hasOwn(persona!, 'agent')).toBe(declared)
+        expect(persona!.agent).toBe(declared ? 'claude' : undefined)
+        expect(Object.hasOwn(sibling!, 'agent')).toBe(false)
+        assertNoLeak(config, 'bridge config')
+        if (record) expect(config).toEqual(load(input))
+      },
+    )
+
+    const REFUSED: [string, unknown][] = [
+      ['codex', 'codex'],
+      ['another string carrying the sentinel', `${LEAK_SENTINEL}-agent`],
+      ['another letter case', 'Claude'],
+      ['a non-string number', 1],
+      ['null', null],
+      ['a container carrying the sentinel', { agent: LEAK_SENTINEL }],
+    ]
+    test.each(MODES.flatMap(mode => REFUSED.map(([label, value]) => ({ ...mode, label, value }))))(
+      '$mode, record=$record: rejects $label with the full Bot/index/key reason and no copied value',
+      ({ mode, record, value }) => {
+        const message = rejectIn(inputIn(mode, neighbour(), entry({ agent: value })), record)
+        expect(message).toBe(expectedRejection(record, 1, 'Ops Bot', BRIDGE_AGENT_INVALID_REASON))
+        // Claude, null and 1 can occur in required prose or the entry index.
+        // The full message and sentinel checks cover those rows safely.
+        if (typeof value === 'string' && value !== 'Claude') expect(message).not.toContain(value)
+      },
+    )
+
+    const FIRST_VIOLATIONS = [
+      { label: 'a missing required field in the same entry', first: {}, second: { credentials_file: undefined, agent: 'codex' }, index: 1, name: 'Ops Bot', reason: 'credentials_file is required.' },
+      { label: 'an earlier entry error before a later agent error', first: { model: `${LEAK_SENTINEL}\u0000` }, second: { agent: 'codex' }, index: 0, name: 'review_bot', reason: MODEL_INVALID_REASON },
+      { label: 'an earlier agent error before a later required-field error', first: { agent: 'codex' }, second: { credentials_file: undefined }, index: 0, name: 'review_bot', reason: BRIDGE_AGENT_INVALID_REASON },
+    ]
+    test.each(MODES.flatMap(mode => FIRST_VIOLATIONS.map(row => ({ ...mode, ...row }))))(
+      '$mode, record=$record: reports only $label',
+      ({ mode, record, first, second, index, name, reason }) => {
+        const input = inputIn(mode, makePersona({ name: 'review_bot', ...first } as Partial<PersonaInput>, dir), entry(second))
+        expect(rejectIn(input, record)).toBe(expectedRejection(record, index, name, reason))
+      },
+    )
+
+    test.each(MODES)('$mode, record=$record: top-level agent remains an unknown key and supplies no inherited value', ({ mode, record }) => {
+      const input = { ...inputIn(mode, entry()), agent: LEAK_SENTINEL }
+      const message = rejectIn(input, record)
+      expect(message).toBe(
+        `loadPersonaConfig: invalid persona config in "${record ? recordPath() : join(dir, 'config.json')}": Persona config validation error: unknown top-level field(s) in config.json: "agent".`,
+      )
     })
   })
 
