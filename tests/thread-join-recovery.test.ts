@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import type { ChannelMode, DeliveryMode, PersonaInput } from '../src/config.ts'
+import { buildMessageNotSavedNotice, buildMessageSavedAfterRetryNotice } from '../src/delivery-notices.ts'
 import { QUEUE_COMPACT_INTERVAL_MS } from '../src/delivery-queue.ts'
 import { personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
 import { formatPersonaNotice } from '../src/persona-notifier.ts'
@@ -25,7 +26,7 @@ let engines: EngineHarness[]
 let sequence: number
 let personas: PersonaInput[]
 type ReportKind = 'not-saved' | 'recovered' | 'unclean'
-type ExpectedReport = ReportKind | { kind: ReportKind; channels: string[] }
+type ExpectedReport = ReportKind | { kind: ReportKind; channels: string[] } | { kind: 'message-not-saved'; sender: string }
 let expectedReports: Map<ReloadRun, Record<string, ExpectedReport[]>>
 const afterCrash: Record<string, ExpectedReport[]> = { alpha: ['unclean'], bravo: ['unclean'] }
 
@@ -61,6 +62,7 @@ function expectReports(run: ReloadRun, expected: Record<string, ExpectedReport[]
   for (const persona of run.serverConfig()!.personas) {
     const ref = renderPersonaRef(persona.name, persona.key)
     const texts = (expected[persona.key] ?? []).map(report => {
+      if (typeof report !== 'string' && report.kind === 'message-not-saved') return buildMessageNotSavedNotice(ref, report.sender)
       const kind = typeof report === 'string' ? report : report.kind
       const channels = typeof report === 'string' ? [channel, neighbor] : report.channels
       if (kind === 'unclean') return buildThreadMemoryChangedWhileStoppedNotice(ref, channels, 'unclean')
@@ -206,6 +208,8 @@ describe.each(['strict', 'open'] as const)('%s join recovery', mode => {
     expect(reopened.queue.durabilityPending!('alpha')).toBe(true)
     expect(view(reopened)).toBe('not-joined')
     const acks = reopened.stub('alpha').socket.acks.length, items = reopened.queued('alpha').length
+    const warningTs = '1800000000.000001'
+    reopened.stub('alpha').script.post.push({ kind: 'ok', result: { ts: warningTs } })
     const reply = await intake(reopened, 'reply')
     // The reply needs the untrusted join: it is held, its store fails while the
     // key is unwritable, and the withheld ack makes Slack retry it.
@@ -213,6 +217,11 @@ describe.each(['strict', 'open'] as const)('%s join recovery', mode => {
     expect(reopened.stub('alpha').socket.acks).toHaveLength(acks)
     expect(reopened.queued('alpha')).toHaveLength(items)
     expect(reopened.logs.filter(line => line.includes('dropped message'))).toEqual([])
+    const reports: Record<string, ExpectedReport[]> = {
+      ...afterCrash, alpha: ['unclean', { kind: 'message-not-saved', sender: String(reply.user) }],
+    }
+    expectReports(reopened, reports)
+    expect(reopened.stub('alpha').calls.update).toEqual([])
     queueIo.heal()
     await reopened.deliver('alpha', reply); await reopened.clock.flush()
     expect(reopened.queue.durabilityPending!('alpha')).toBe(false)
@@ -220,8 +229,15 @@ describe.each(['strict', 'open'] as const)('%s join recovery', mode => {
     expect(reopened.stub('alpha').socket.acks).toHaveLength(acks + 1)
     expect(reopened.queued('alpha').at(-1)!.accepted).toMatchObject({ ts: reply.ts, via: 'thread' })
     expect(reopened.queued('alpha').at(-1)!.accepted.hold).toBeUndefined()
+    // The warning already posted: the exact saved retry edits that same DM message.
+    const alpha = reopened.serverConfig()!.personas.find(persona => persona.key === 'alpha')!
+    expect(reopened.stub('alpha').calls.update).toEqual([{
+      channel: stubOpenedDmId('U0OPERATOR'), ts: warningTs,
+      text: formatPersonaNotice(alpha, buildMessageSavedAfterRetryNotice(renderPersonaRef(alpha.name, alpha.key), String(reply.user))),
+    }])
+    expect(reopened.stub('bravo').calls.update).toEqual([])
     expectReports(first, { alpha: ['not-saved'] })
-    expectReports(reopened, afterCrash)
+    expectReports(reopened, reports)
   })
 
   test('delivered unsaved join survives startup and hourly compaction, then becomes a key', async () => {
