@@ -36,6 +36,10 @@
  * anywhere (HO C1, C18, C20).
  * - `removed-identifier`: any of the contract removed names, approver
  * seam names and ladder kill clock seam, in code or a string.
+ * - `agent-ownership`: an exact cooked Agent-name string/template literal,
+ *   or an Agent comparison, switch/case or membership/lookup decision,
+ *   outside `agent-profiles.ts`. Uses the TypeScript parser on the original
+ *   text, including types, keys and executable template substitutions.
  *
  * Log text naming tmux sub-commands (`tmux attach -t`) is no process start.
  *
@@ -316,6 +320,7 @@ type Rule =
   | 'stale-process-start-entry'
   | 'raw-tmux-subcommand'
   | 'removed-identifier'
+  | 'agent-ownership'
 
 interface Finding {
   readonly file: string
@@ -346,6 +351,47 @@ const START_NAMES = new Set(['spawn', 'spawnSync', 'exec', 'execSync', 'execFile
 const PROCESS_MODULE = /^(?:(?:node:)?child_process|bun)$/
 
 const WORD_RULES: ReadonlyArray<readonly [Rule, RegExp]> = SOURCE_WORD_RULES
+
+// The installed client's documented names, not CSCB's supported profiles.
+const AUDITED_AGENT_NAMES = new Set(['claude', 'codex', 'cursor'])
+const AGENT_RULE_OWNER = 'agent-profiles.ts' // paths in auditSources are relative to src/
+
+/** A reference's final name, including cooked bracket keys and optional access. */
+function agentMemberName(expr: ts.Expression): string | undefined {
+  const inner = unwrap(expr)
+  return ts.isElementAccessExpression(inner) ? literalOf(unwrap(inner.argumentExpression)) : memberName(inner)
+}
+
+const isAgentRead = (expr: ts.Expression): boolean => agentMemberName(expr) === 'agent'
+
+/** Only syntax decisions, never raw reads, declarations or pass-through assignments. */
+function isAgentDecision(node: ts.Node): boolean {
+  if (ts.isBinaryExpression(node)) {
+    return (EQUALITY_OPERATORS.has(node.operatorToken.kind) || node.operatorToken.kind === ts.SyntaxKind.InKeyword)
+      && (isAgentRead(node.left) || isAgentRead(node.right))
+  }
+  if (ts.isSwitchStatement(node) || ts.isCaseClause(node)) return isAgentRead(node.expression)
+  if (ts.isElementAccessExpression(node)) return isAgentRead(node.argumentExpression)
+  if (!ts.isCallExpression(node)) return false
+  const callee = unwrap(node.expression)
+  const method = agentMemberName(callee) ?? ''
+  if (!LOOKUP_METHODS.includes(method) && method !== 'hasOwn' && method !== 'hasOwnProperty') return false
+  return node.arguments.some(isAgentRead)
+    || ((ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) && isAgentRead(callee.expression))
+}
+
+/** Kept inside the one audit: only its Agent rule has a module allowance. */
+function agentOwnershipFindings(file: string, text: string): Finding[] {
+  if (file === AGENT_RULE_OWNER) return []
+  const source = parseSource(file, text)
+  const findings: Finding[] = []
+  forEachNode(source, (node) => {
+    if (!AUDITED_AGENT_NAMES.has(literalOf(node) ?? '') && !isAgentDecision(node)) return
+    const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1
+    findings.push({ file, rule: 'agent-ownership', at: `${line}: ${node.getText(source).replace(/\s+/g, ' ').slice(0, 120)}` })
+  })
+  return findings
+}
 
 const squash = (text: string): string => text.replace(/\s+/g, '').replace(/\?\./g, '.')
 
@@ -506,6 +552,7 @@ function auditSources(files: ReadonlyArray<readonly [string, string]>, listed: r
       findings.push({ file, rule, at })
     }
     for (const [rule, re] of WORD_RULES) for (const m of code.matchAll(re)) add(rule, m[0])
+    findings.push(...agentOwnershipFindings(file, text))
 
     for (const m of mask.matchAll(/(?<![\w$])(delete|destroy)\s*(?:\?\.\s*)?\(/g)) {
       const receiver = receiverOf(mask, m.index)
@@ -580,16 +627,34 @@ const NON_LITERAL_STARTS: readonly NonLiteralStart[] = [
 
 const SRC_DIR = join(import.meta.dir, '..', 'src')
 
-/** Every `.ts` file under `src/`, recursively: [path relative to `src/`, text]. */
-const SRC_FILES: ReadonlyArray<readonly [string, string]> = (readdirSync(SRC_DIR, { recursive: true }) as string[])
-  .filter((name) => name.endsWith('.ts'))
-  .sort()
-  .map((name) => [name, readFileSync(join(SRC_DIR, name), 'utf-8')] as const)
+/** Every `.ts` file under a source root, recursively: [relative path, text]. */
+function readSourceFiles(root: string): ReadonlyArray<readonly [string, string]> {
+  return (readdirSync(root, { recursive: true }) as string[])
+    .filter((name) => name.endsWith('.ts'))
+    .sort()
+    .map((name) => [name, readFileSync(join(root, name), 'utf-8')] as const)
+}
+
+const SRC_FILES = readSourceFiles(SRC_DIR)
 
 describe('one source audit over every src/ file', () => {
   test('the real src/ has no finding, every listed non-literal start among them', () => {
-    expect(SRC_FILES.map(([name]) => name)).toEqual(expect.arrayContaining(['cli.ts', 'session-manager.ts', 'server.ts', 'reply-reminder.ts']))
+    expect(SRC_FILES.map(([name]) => name)).toEqual(expect.arrayContaining(['cli.ts', 'session-manager.ts', 'server.ts', 'reply-reminder.ts', AGENT_RULE_OWNER]))
     expect(auditSources(SRC_FILES, NON_LITERAL_STARTS)).toEqual([])
+  })
+
+  test('recursive discovery audits a new nested source, even one with the owner basename', () => {
+    const root = mkdtempSync(join(tmpdir(), 'agent-source-audit-'))
+    const file = 'new/nested/agent-profiles.ts'
+    try {
+      mkdirSync(dirname(join(root, file)), { recursive: true })
+      writeFileSync(join(root, file), 'const changed = before.agent !== after.agent')
+      const discovered = readSourceFiles(root)
+      expect(discovered.map(([name]) => name)).toEqual([file])
+      expect(auditSources(discovered, []).map(({ file, rule }) => ({ file, rule }))).toEqual([{ file, rule: 'agent-ownership' }])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })
 
@@ -599,6 +664,53 @@ describe('one source audit over every src/ file', () => {
 
 /** [what is planted, the synthetic source (one line), the one rule it breaks]. */
 const PLANTED: ReadonlyArray<readonly [string, string, Rule]> = [
+  // Exact cooked Agent literals: all positions, not just values or comparisons.
+  ['Agent single-quoted value', "const selected = 'claude'", 'agent-ownership'],
+  ['Agent double-quoted value', 'const selected = "codex"', 'agent-ownership'],
+  ['Agent no-substitution template', 'const selected = `cursor`', 'agent-ownership'],
+  ['Agent escaped string', 'const selected = "cl\\u0061ude"', 'agent-ownership'],
+  ['Agent escaped template', 'const selected = `co\\x64ex`', 'agent-ownership'],
+  ['Agent code-point escape', 'const selected = "\\u{63}ursor"', 'agent-ownership'],
+  ['Agent literal type', 'type Selected = "claude"', 'agent-ownership'],
+  ['Agent union member', 'type Selected = "codex" | undefined', 'agent-ownership'],
+  ['Agent property key', 'const handlers = { "cursor": handler }', 'agent-ownership'],
+  ['Agent computed property key', 'const handlers = { [`claude`]: handler }', 'agent-ownership'],
+  ['Agent type property key', 'interface Handlers { "codex": Handler }', 'agent-ownership'],
+  ['Agent literal case label', 'switch (value) { case "cursor": break }', 'agent-ownership'],
+  ['Agent literal comparison operand', 'const match = value === "claude"', 'agent-ownership'],
+  ['Agent literal on left of comparison', 'const match = "codex" !== value', 'agent-ownership'],
+  ['pagination Object.hasOwn exact literal', 'Object.hasOwn(args, "cursor")', 'agent-ownership'],
+  ['pagination in exact literal', 'const supplied = "cursor" in args', 'agent-ownership'],
+  ['pagination element exact literal', 'const next = args["cursor"]', 'agent-ownership'],
+  ['pagination optional element exact literal', 'const next = args?.[`cursor`]', 'agent-ownership'],
+  ['Agent literal in executable template interpolation', 'const text = `selected: ${"claude"}`', 'agent-ownership'],
+  ['Agent literal in nested template interpolation', 'const text = `outer ${`inner ${"codex"}`}`', 'agent-ownership'],
+  // No name literal is needed for Agent decisions. Each operator and access form is pinned.
+  ['Agent bare strict equality to constant', 'const match = agent === DEFAULT_AGENT', 'agent-ownership'],
+  ['Agent property strict inequality', 'const changed = before.agent !== after.agent', 'agent-ownership'],
+  ['Agent optional loose equality on right', 'const match = DEFAULT_AGENT == row?.agent', 'agent-ownership'],
+  ['Agent bracket loose inequality on right', 'const match = DEFAULT_AGENT != row["agent"]', 'agent-ownership'],
+  ['Agent optional bracket comparison to profile', 'const match = row?.[`agent`] === CLAUDE_PROFILE.agent', 'agent-ownership'],
+  ['Agent escaped bracket key', 'const match = row["a\\u0067ent"] !== name', 'agent-ownership'],
+  ['Agent comparison through parentheses and cast', 'const match = (row.agent as string) === name', 'agent-ownership'],
+  ['Agent comparison through non-null and satisfies', 'const match = (row.agent! satisfies string) !== name', 'agent-ownership'],
+  ['Agent comparison through type assertion', 'const match = (<string>agent) === name', 'agent-ownership'],
+  ['Agent comparison in executable template interpolation', 'const text = `changed: ${before.agent !== after.agent}`', 'agent-ownership'],
+  ['Agent switch expression', 'switch (row.agent) { case DEFAULT_AGENT: break }', 'agent-ownership'],
+  ['Agent case expression', 'switch (name) { case row.agent: break }', 'agent-ownership'],
+  ['Agent in membership', 'const supported = agent in profiles', 'agent-ownership'],
+  ['Agent on right of in', 'const supported = key in row.agent', 'agent-ownership'],
+  ['Agent keyed dispatch', 'const handler = handlers[row.agent]', 'agent-ownership'],
+  ['Agent optional keyed dispatch', 'const handler = handlers?.[row?.["agent"]]', 'agent-ownership'],
+  ...['get', 'has', 'includes', 'indexOf', 'lastIndexOf', 'hasOwnProperty'].map((method): readonly [string, string, Rule] =>
+    [`Agent ${method} lookup`, `const supported = choices.${method}(row.agent)`, 'agent-ownership']),
+  ['Agent Object.hasOwn membership', 'const supported = Object.hasOwn(profiles, agent)', 'agent-ownership'],
+  ['Agent Reflect.has membership', 'const supported = Reflect.has(profiles, row.agent)', 'agent-ownership'],
+  ['Agent optional membership call', 'const supported = choices?.has?.(row?.agent)', 'agent-ownership'],
+  ['Agent bracket membership call', 'const supported = choices["includes"](row["agent"])', 'agent-ownership'],
+  ['Agent bare membership call', 'const supported = includes(agent)', 'agent-ownership'],
+  ['Agent receiver membership', 'const match = row.agent.includes(name)', 'agent-ownership'],
+  ['Agent bracket receiver membership', 'const match = row["agent"]["includes"](name)', 'agent-ownership'],
   // The agent-director client's delete.
   ['client.delete', 'await client.delete({ instance_id: id })', 'client-delete'],
   ['client . delete with spacing', 'await client . delete ({ instance_id: id })', 'client-delete'],
@@ -687,6 +799,19 @@ const PLANTED: ReadonlyArray<readonly [string, string, Rule]> = [
 
 /** [what the source holds, the synthetic source]: none is a finding. */
 const NEGATIVE: ReadonlyArray<readonly [string, string]> = [
+  ['Agent configuration identifiers', 'const claude_config_dir = config.claude_config_dir; const key = "CLAUDE_CONFIG_DIR"'],
+  ['Agent document and path strings', 'const document = "CLAUDE.md"; const directory = "~/.claude"'],
+  ['Agent sentence and longer strings', 'const help = "Use Claude for this Bot"; const names = ["claude-code", "codex client", "cursor_next"]'],
+  ['Agent-looking code in ordinary text', 'const example = \'row.agent === "claude"\''],
+  ['Agent-looking code in template text', 'const example = `row.agent === "codex"; choices.has(agent)`'],
+  ['Agent regex text', 'const pattern = /claude|codex|cursor|row\\.agent === "claude"/'],
+  ['Agent template text around a harmless substitution', 'const text = `claude${suffix}cursor`'],
+  ['Agent HTTP option', 'const requestOptions = { agent: false }'],
+  ['Agent raw field reads and pass-through', 'const agent = row.agent; const options = { agent }; target.agent = agent; send(row.agent)'],
+  ['Agent optional and bracket pass-through', 'const agent = row?.["agent"]; send({ agent: row?.agent }); target["agent"] = agent'],
+  ['Agent type declarations and queries', 'interface Options { agent: string }; type Agent = Row["agent"]; type Name = typeof agent'],
+  ['pagination ordinary property access', 'const next = args.cursor; const invalid = args.cursor !== undefined && typeof args.cursor !== "string"'],
+  ['non-Agent comparisons and decisions', 'const match = before.state !== after.state; switch (row.state) { case READY: break }; choices.has(row.state); handlers[row.state]'],
   ['a Map delete', 'const pending = new Map<string, number>(); pending.delete(key)'],
   ['a Set delete', 'seen.delete(key)'],
   ['a delete on a map of clients', 'clients.delete(key)'],
@@ -726,6 +851,19 @@ describe('each rule finds its planted violation; negative controls are no findin
   test.each(NEGATIVE)('%s: no finding', (what, source) => {
     expect(findingsOf(plantedFile(what), source)).toEqual([])
   })
+
+  test.each(PLANTED.filter(([, , rule]) => rule === 'agent-ownership'))('%s: permitted only in the profile module', (_what, source) => {
+    expect(findingsOf(AGENT_RULE_OWNER, source)).toEqual([])
+    const file = `nested/${AGENT_RULE_OWNER}`
+    expect(findingsOf(file, source)).toEqual([{ file, rule: 'agent-ownership' }])
+  })
+
+  // One representative of each earlier rule proves the allowance is not a file exemption.
+  test.each([...new Map(PLANTED.filter(([, , rule]) => rule !== 'agent-ownership').map(row => [row[2], row])).values()])(
+    '%s: the profile module still obeys %s', (_what, source, rule) => {
+      expect(findingsOf(AGENT_RULE_OWNER, source)).toEqual([{ file: AGENT_RULE_OWNER, rule }])
+    },
+  )
 })
 
 describe('the lexer stays in step through every real src/ file', () => {
@@ -734,9 +872,14 @@ describe('the lexer stays in step through every real src/ file', () => {
   test.each<readonly [string, Rule]>([
     ['await client.delete(x)', 'client-delete'],
     ["spawn('tmux', ['ls'])", 'tmux-process-start'],
+    ['const selected = "cl\\u0061ude"', 'agent-ownership'],
+    ['const changed = before.agent !== after.agent', 'agent-ownership'],
+    ['switch (row.agent) { case DEFAULT_AGENT: break }', 'agent-ownership'],
+    ['const supported = choices.has(row.agent)', 'agent-ownership'],
   ])('%s appended to each src/ file is its one finding; commented out, none', (planted, rule) => {
-    const appended = SRC_FILES.map(([file, text]) => [file, `${text}\n${planted}\n`] as const)
-    expect(auditSources(appended, NON_LITERAL_STARTS).map(({ file, rule: r }) => [file, r])).toEqual(SRC_FILES.map(([file]) => [file, rule]))
+    const sources = rule === 'agent-ownership' ? SRC_FILES.filter(([file]) => file !== AGENT_RULE_OWNER) : SRC_FILES
+    const appended = sources.map(([file, text]) => [file, `${text}\n${planted}\n`] as const)
+    expect(auditSources(appended, NON_LITERAL_STARTS).map(({ file, rule: r }) => [file, r])).toEqual(sources.map(([file]) => [file, rule]))
     const commented = SRC_FILES.map(([file, text]) => [file, `${text}\n// ${planted}\n/* ${planted} */\n`] as const)
     expect(auditSources(commented, NON_LITERAL_STARTS)).toEqual([])
   })
@@ -1164,6 +1307,7 @@ const BY_NAME_PLANTED: ReadonlyArray<readonly [string, string, ByNameRule]> = [
  * at the kill sites that `SANCTIONED_BY_NAME` does not cover.
  */
 const BY_NAME_PLANTED_AT: ReadonlyArray<readonly [string, string, string, ByNameRule]> = [
+  ['profile owner still cannot recognize an AD class by name', `src/${AGENT_RULE_OWNER}`, "if (err.name === 'ErrTmuxKillFailed') stop()", 'class-name-comparison'],
   ["ErrSpawnNotFound by name beside its class at the checked kill", 'src/checked-kill.ts',
     "if (isAdErrorInstance(error, ErrSpawnNotFound) || error?.errName === 'ErrSpawnNotFound') return { kind: KILL_OUTCOME_ROW_GONE }", 'class-name-comparison'],
   ["ErrSpawnNotFound by name beside its class at the kill retry's read", 'src/kill-retry.ts',

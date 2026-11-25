@@ -51,6 +51,7 @@
  */
 
 import { AgentDirectorError, Client } from 'agent-director'
+import { CLAUDE_PROFILE } from './agent-profiles.ts'
 import type {
   DecideParams as ADDecideParams,
   DecideResult,
@@ -66,7 +67,7 @@ import type {
 export const DEFAULT_STORE_PATH = '~/.config/agent-director/state.db'
 
 /** Name of the CSCB-shipped template. */
-export const DEFAULT_TEMPLATE_NAME = 'slack-channel-bot'
+export const DEFAULT_TEMPLATE_NAME = CLAUDE_PROFILE.templateName
 
 // ---------------------------------------------------------------------------
 // Singleton state

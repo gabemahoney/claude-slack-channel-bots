@@ -37,6 +37,7 @@ import { homedir } from 'os'
 import { basename, dirname, isAbsolute, join, resolve } from 'path'
 
 import { jsonSyntaxErrorOffset, positionAt } from './json-position.ts'
+import { CLAUDE_PROFILE, isBridgeAgentDeclaration, sameAgentDeclaration, type SupportedAgent } from './agent-profiles.ts'
 import {
   expandTilde as expandTildeWith,
   personaKey,
@@ -225,7 +226,7 @@ const MODEL_FORBIDDEN_CHAR_RE = /\p{Cc}/u
 export const MODEL_INVALID_REASON = 'model must be a non-empty string with no control characters when set.'
 
 /** The fixed rejection for an unsupported bridge agent declaration; never includes its value. */
-export const BRIDGE_AGENT_INVALID_REASON = 'agent: this release runs every Bot on Claude and accepts only "claude".'
+export const BRIDGE_AGENT_INVALID_REASON = `agent: this release runs every Bot on Claude and accepts only "${CLAUDE_PROFILE.agent}".`
 
 /** Default `reply_chunk_mode`: today's reply-tool default. */
 export const DEFAULT_REPLY_CHUNK_MODE: ReplyChunkMode = 'newline'
@@ -540,7 +541,7 @@ export interface PersonaInput {
   /** Whether the persona receives Reaction Notices, in both modes: per persona only, with no top-level value. Defaults to `true`. */
   reaction_notices?: boolean
   /** Optional bridge metadata only: never defaulted, inherited or used to select a runtime agent. */
-  agent?: 'claude'
+  agent?: SupportedAgent
   /**
    * The persona's own Operator Prompt File, replacing the server-wide one for
    * this persona. Any string; `~` is expanded and the path made absolute as
@@ -617,7 +618,7 @@ export interface Persona {
   /** The persona's own `reaction_notices`, `true` when unset. Never inherited. */
   reaction_notices: boolean
   /** The validated bridge declaration, absent when omitted; has no runtime effect. */
-  agent?: 'claude'
+  agent?: SupportedAgent
   /**
    * Effective Operator Prompt File: the per-persona value, else the top-level
    * value, else absent. Absolute.
@@ -1525,7 +1526,7 @@ function parsePersonaEntry(
   const trustedMissingDestination = removedDestination?.(destinationDeclaration) === true || resetDestination?.(destinationDeclaration) === true
   checkPersonaCrossSettings({ destination: permission_prompts, channels, dm }, style, trustedMissingDestination)
   const agent = raw['agent']
-  if (agent !== undefined && agent !== 'claude') throw ruleError(style, BRIDGE_AGENT_INVALID_REASON)
+  if (!isBridgeAgentDeclaration(agent)) throw ruleError(style, BRIDGE_AGENT_INVALID_REASON)
 
   return {
     index,
@@ -1541,7 +1542,7 @@ function parsePersonaEntry(
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort: effort as EffortLevel } : {}),
     reaction_notices: (ownReactionNotices as boolean | undefined) ?? true,
-    ...(agent !== undefined ? { agent } : {}),
+    ...(sameAgentDeclaration(agent, undefined) ? {} : { agent }),
     ...(append_system_prompt_file !== undefined ? { append_system_prompt_file } : {}),
     system_prompt_mode: (ownPromptMode as string | undefined) ?? inherited.system_prompt_mode,
     queued_ack_reaction: (ownQueuedAck as PersonaReaction | undefined) ?? inherited.queued_ack_reaction,

@@ -10,6 +10,7 @@ import { submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts, classify
 import { ErrInvalidFlags, ErrSpawnNotFound, ErrSpawnNotInteractive, ErrSendKeysWhileRelayed, ErrRelayFallenBack, ErrDialogMaybeOpen, ErrPaneChanged, ErrSystemInstallDisappeared } from './agent-director-errors.ts'
 import { ENTER_DELAY_MS, RECEIPT_WAIT_MS, RETYPE_BACKOFF_MS, DELIVERY_MAX_AD_CALLS_PER_S, DELIVERY_ROW_POLL_MS } from './delivery-constants.ts'
 import type { DeliveryAgent } from './delivery-receipt.ts'
+import { deliveryAgentOf, canRefreshDeliveryTranscript } from './agent-profiles.ts'
 import { createCoveredDelivery, isCoveredRow, hasUnresolvedCoveredCustody, type CoveredClient } from './covered-delivery.ts'
 import type { AdInputHoldStore } from './ad-input-holds.ts'
 import { AD_INPUT_UNCONFIRMED, captureQueuedInputLaunch, clearDeliveredInputHold, observeQueuedInputLaunch, unresolvedInputBlocks } from './ad-input-custody.ts'
@@ -446,16 +447,14 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     // A fresh capability observation dispatches before any legacy transcript
     // receipt or retype can settle a covered submission.
     if (isCoveredRow(s.row) || hasUnresolvedCoveredCustody(head)) return false
-    const persona = deps.persona(key)
-    const agentOf = (row: GetResult): DeliveryAgent => row.agent === 'codex' ? 'codex' : persona?.agent ?? 'claude'
     let row = s.row
-    const readReceipt = () => s.reader.read(agentOf(row), row, head, part, deps.receiptReader ? deps.queue.items(key) : undefined, s.partialAfterAttempts.get(head.accepted.seq))
+    const readReceipt = () => s.reader.read(deliveryAgentOf(row.agent), row, head, part, deps.receiptReader ? deps.queue.items(key) : undefined, s.partialAfterAttempts.get(head.accepted.seq))
     let receipt = readReceipt()
     // Claude's SessionStart can precede its first transcript write. AD keeps
     // that reference empty until find-missing heals it; get alone cannot.
     // Keep receipts from recorded/prior paths usable without a sweep. Only
     // reconcile after a durable attempt, never before the first input.
-    if (!receipt.receipt && deps.refreshTranscript && row.agent === 'claude' && !row.jsonl_path && row.session_id &&
+    if (!receipt.receipt && deps.refreshTranscript && canRefreshDeliveryTranscript(row.agent) && !row.jsonl_path && row.session_id &&
       row.instance_id === deps.instanceId(key) && !['pending', 'ended', 'missing'].includes(row.state) &&
       (head.unknownSend || effectiveSends(head, part).length > 0)) {
       const client = await deps.clientFor(key)

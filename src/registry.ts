@@ -1748,7 +1748,7 @@ export function createSessionServer(
         const paged = kind === 'channel' && !!threadTs && channelDeliveryFor(persona.key, channel, {
           storedChoices: deps.getChannelDelivery?.(),
         }).delivery === 'thread_hybrid'
-        if (paged && Object.hasOwn(args, 'cursor') && typeof args.cursor !== 'string') {
+        if (paged && args.cursor !== undefined && typeof args.cursor !== 'string') {
           return toolError(fetchMessagesCursorRefusal())
         }
         const cursor = paged && args.cursor ? args.cursor as string : undefined

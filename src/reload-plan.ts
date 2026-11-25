@@ -41,6 +41,7 @@
  */
 
 import { queueRetentionClause } from './reload-preview-clauses.ts'
+import { sameAgentDeclaration } from './agent-profiles.ts'
 import { REVIEW_OMISSION_CLAUSE, REVIEW_FUTURE_CLAUSE, REVIEW_RESET_CLAUSE, REVIEW_RETENTION_CLAUSE, REVIEW_ABSENCE_REPLACEMENT } from './reload-preview-clauses.ts'
 import type { ReviewedChannelEffect } from './shared-channels.ts'
 import type { MembershipReading } from './channel-membership.ts'
@@ -566,7 +567,7 @@ function personaSectionChanges(before: Persona, after: Persona): InPlaceSetting[
     'dm.contact': before.dm.contact !== after.dm.contact,
     stop_hook_bootstrap: before.stop_hook_bootstrap !== after.stop_hook_bootstrap,
     reaction_notices: before.reaction_notices !== after.reaction_notices,
-    agent: before.agent !== after.agent,
+    agent: !sameAgentDeclaration(before.agent, after.agent),
   }
   return IN_PLACE_SETTINGS.filter((setting) => changed[setting])
 }

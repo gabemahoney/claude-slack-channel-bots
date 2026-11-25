@@ -35,7 +35,8 @@ import type { MakeTemplateParams, MakeTemplateResult } from 'agent-director'
 import {
   AgentDirectorError,
 } from './agent-director-errors.ts'
-import { getClient, DEFAULT_TEMPLATE_NAME } from './agent-director-client.ts'
+import { getClient } from './agent-director-client.ts'
+import { CLAUDE_PROFILE } from './agent-profiles.ts'
 import { recordStartupError } from './startup-errors.ts'
 import type { Persona, PersonaConfig } from './config.ts'
 import { personaPromptFilePath, resolveClaudeConfigDir } from './persona-identity.ts'
@@ -199,12 +200,12 @@ export function buildPersonaAgentArgs(
  */
 export function buildTemplateParams(): MakeTemplateParams {
   return {
-    name: DEFAULT_TEMPLATE_NAME,
+    name: CLAUDE_PROFILE.templateName,
     relay_mode: 'on',
     label: ['service=cscb'],
     deny: ['AskUserQuestion'],
     allow: [REPLY_TOOL_ALLOW_RULE],
-    agent: 'claude',
+    agent: CLAUDE_PROFILE.agent,
     overwrite: true,
     // `extra_env` is omitted: no installation-wide env-var source in today's
     // config schema. Per-persona CLAUDE_CONFIG_DIR and CSCB_CRONTABLE_PATH,

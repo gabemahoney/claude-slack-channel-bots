@@ -1,4 +1,5 @@
 import { submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts } from './ad-error-class.ts'
+import { CLAUDE_PROFILE } from './agent-profiles.ts'
 import type { AdInputHoldReading, AdInputHoldStore } from './ad-input-holds.ts'
 import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldClearedLine } from './ad-input-notices.ts'
 /**
@@ -1043,9 +1044,6 @@ export { AGENT_DIRECTOR_LIVE_STATES }
 
 
 export { DIALOG_READY_TIMEOUT_MS }
-
-/** The CSCB-shipped template name (mirrors agent-director-client). */
-const TEMPLATE_NAME = 'slack-channel-bot'
 
 /**
  * Persona reference for log lines and startup-error messages:
@@ -6769,8 +6767,8 @@ function spawnHomeDir(): string {
 function buildSpawnParams(persona: Persona, config: PersonaConfig, configDirLabel: string): SpawnParams {
   const { key } = persona
   return {
-    agent: 'claude',
-    template: TEMPLATE_NAME,
+    agent: CLAUDE_PROFILE.agent,
+    template: CLAUDE_PROFILE.templateName,
     cwd: persona.working_directory,
     instance_id: personaInstanceId(key),
     relay_mode: 'on',

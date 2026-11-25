@@ -1,10 +1,11 @@
-/** Transcript I/O and schemas are private to this adapter. */
+/** Transcript I/O and receipt matching; pure record schemas live in profiles. */
 import * as nodeFs from 'node:fs'
 import { locateTranscript } from './session-transcript.ts'
 import { parseLaunchStart } from './pending-row.ts'
 import { createQueueItemReader, type DeliveryQueue, type QueueItem, type SentRecord, type DeliveredRecord } from './delivery-queue.ts'
+import { parseDeliveryTranscriptRecord, type DeliveryAgent } from './agent-profiles.ts'
 
-export type DeliveryAgent = 'claude' | 'codex'
+export { parseDeliveryTranscriptRecord, type DeliveryAgent } from './agent-profiles.ts'
 
 export interface DeliveryTranscriptRow {
   jsonl_path?: string; session_id?: string; cwd?: string; transcript_status?: string
@@ -22,12 +23,6 @@ const MIN_PARTIAL_BYTES = 128
 const MIN_PARTIAL_NONSPACE_CHARACTERS = 96
 const MIN_PARTIAL_DISTINCT_FOURS = 48
 const object = (v: unknown): Record<string, any> | undefined => typeof v === 'object' && v !== null && !Array.isArray(v) ? v as Record<string, any> : undefined
-function textBlocks(value: unknown, type: string): string | undefined {
-  if (typeof value === 'string') return value
-  if (!Array.isArray(value)) return undefined
-  const blocks = value.filter(b => object(b)?.type === type && typeof b.text === 'string')
-  return blocks.length ? blocks.map(b => b.text).join('') : undefined
-}
 /** Exact match, allowing only optional LFs beside each paste block.
  * Matching against the target bounds the search; no greedy whitespace trim. */
 export function receiptTextMatches(record: string, expected: string): boolean {
@@ -81,19 +76,6 @@ function partialReceiptBytes(record: string, expected: string): number | undefin
     if (distinctiveSuffix(suffix) && receiptTextMatches(record, suffix)) return Buffer.byteLength(suffix)
   }
   return undefined
-}
-export function parseDeliveryTranscriptRecord(agent: DeliveryAgent, value: unknown): { text?: string; kind: string; uuid?: string } {
-  const e = object(value); if (!e) return { kind: 'other' }
-  const uuid = typeof e.uuid === 'string' ? e.uuid : undefined
-  if (agent === 'codex') {
-    const p = object(e.payload)
-    if (e.type === 'response_item' && p?.type === 'message' && p.role === 'user') return { kind: 'take-in', text: textBlocks(p.content, 'input_text'), uuid }
-    return { kind: 'other' }
-  }
-  if (e.isSidechain === true || (e.origin !== undefined && e.origin?.kind !== 'human')) return { kind: 'other' }
-  if (e.type === 'user' && !e.isMeta) return { kind: 'take-in', text: textBlocks(e.message?.content, 'text'), uuid }
-  if (e.type === 'attachment' && e.attachment?.type === 'queued_command' && (e.attachment.origin === undefined || e.attachment.origin?.kind === 'human')) return { kind: 'take-in', text: textBlocks(e.attachment.prompt, 'text'), uuid }
-  return { kind: 'other' }
 }
 export function effectiveSends(item: QueueItem, part: number): SentRecord[] {
   const refused = new Set(item.records.filter(r => r.kind === 'refused').map(r => r.attempt))
