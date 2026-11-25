@@ -1,6 +1,6 @@
 import { startStallAttribution, testSyncWorkStart } from '../src/test-stall-attribution.ts'
 import { createChannelMembership } from '../src/channel-membership.ts'
-import { createMembershipScanner, membershipConnectionListener } from '../src/channel-membership-scan.ts'
+import { createMembershipScanner, membershipConnectionListener, type MembershipScanner } from '../src/channel-membership-scan.ts'
 import { createMembershipReadiness } from '../src/channel-membership-readiness.ts'
 import { makeSharedAuthority } from './test-helpers/shared-channels.ts'
 import { makePersonaConfigInput, makePersona, makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
@@ -21,23 +21,23 @@ import { AD_VERSION_RECHECK_STOP_EXIT_CODE, type AdVersionRecheckDeps } from '..
 import type * as AdStartupModule from '../src/agent-director-startup.ts'
 import type { runAgentDirectorStartupGate, StartupGateOptions } from '../src/agent-director-startup.ts'
 import type * as ChannelDeliveryModule from '../src/channel-delivery.ts'
-import { channelModeOf, type PersonaConfig } from '../src/config.ts'
+import { channelModeOf, type PersonaConfig, type Persona } from '../src/config.ts'
 import type { SharedStateReportingDeps } from '../src/shared-state-reports.ts'
-import type { MembershipScanner } from '../src/channel-membership-scan.ts'
-import { _resetAckTracker, createQueuedAckCallback, forgetPersonaAcks } from '../src/ack-tracker.ts'
+import { _resetAckTracker, createQueuedAckCallback, forgetPersonaAcks, createDeliveryAckCallback } from '../src/ack-tracker.ts'
 import { createDeliveryPreparation } from '../src/delivery-intake.ts'
-import type { DeliveryQueueOptions, QueueEvent, QueueThreadJoin, DeliveryQueue, ReplyReminderQueue } from '../src/delivery-queue.ts'
-import { QUEUE_COMPACT_INTERVAL_MS, QUEUE_GROUP_COMMIT_MAX, REPLY_REMINDER_KEEP_MS } from '../src/delivery-queue.ts'
+import { type DeliveryQueueOptions, type QueueEvent, type QueueThreadJoin, type DeliveryQueue, type ReplyReminderQueue, QUEUE_COMPACT_INTERVAL_MS, QUEUE_GROUP_COMMIT_MAX, REPLY_REMINDER_KEEP_MS, type QueueItem, type QueueAcceptResult, type ReactionKey } from '../src/delivery-queue.ts'
 import { installTestTimerOverrides } from '../src/test-timer-overrides.ts'
 import { TEST_MEASUREMENTS_FILE_NAME, buildTestMeasurementsStartLine, createTestMeasurements, queueEventMeasurement, postHoldEventMeasurement, ackTimingMeasurement, durableAppendMeasurement, threadSaveMeasurement, threadCompactionMeasurement, type TestMeasurements, type TestMeasurementsDeps, type TestMeasurement } from '../src/test-measurements.ts'
 import type { DurableAppendTimer } from '../src/durable-journal.ts'
-import type { AckTiming } from '../src/persona-routing.ts'
-import type { ThreadMemorySave } from '../src/thread-memory.ts'
+import { type AckTiming, createPersonaRouting, type PersonaRouting, type PersonaRoutingDeps } from '../src/persona-routing.ts'
+import { type ThreadMemorySave, createThreadMemory } from '../src/thread-memory.ts'
+import type * as ReactionsInForceModule from '../src/reactions-in-force.ts'
+import { _resetReactionsInForce, forgetReactionsInForce, reactionsInForceOf, recordReactionsInForce } from '../src/reactions-in-force.ts'
 import { createDeliveryReporting, MESSAGE_RECEIVED } from '../src/delivery-notices.ts'
 import { createOriginalConversationPoster } from '../src/notice-correction.ts'
 import { createPersonaBringUpController } from '../src/persona-bringup-controller.ts'
 import { composePersonaStatusListeners, createPersonaUpFlushListener } from '../src/persona-start.ts'
-import { configInEffect } from '../src/reload.ts'
+import { configInEffect, type ReloadControllerDeps } from '../src/reload.ts'
 import type * as ConflictLatchModule from '../src/conflict-latch.ts'
 import type { ConflictLatch, ConflictLatchDeps, ConflictLatchHolds, LatchRecheckController } from '../src/conflict-latch.ts'
 import type { HealthCheckDeps } from '../src/health-check.ts'
@@ -59,16 +59,15 @@ import type * as OwnPostLookupModule from '../src/own-post-lookup.ts'
 import { createOwnPostLookups } from '../src/own-post-lookup.ts'
 import type * as PostHoldsModule from '../src/post-holds.ts'
 import { createMemoryHoldResolver, type MemoryHoldResolver, type MemoryHoldResult } from '../src/memory-holds.ts'
-import { createPersonaLifecycle, forgetPersonaState } from '../src/persona-lifecycle.ts'
+import { createPersonaLifecycle, forgetPersonaState, type PersonaLifecycleDeps } from '../src/persona-lifecycle.ts'
 import { createPersonaSerializer } from '../src/persona-serializer.ts'
 import * as fs from 'node:fs'
 import type * as ThreadMemoryModule from '../src/thread-memory.ts'
-import { createThreadMemory } from '../src/thread-memory.ts'
 import { createThreadMemoryRetries, type ThreadMemoryRetries, type ThreadMemoryRetriesDeps, type ThreadMemoryRetryEvent } from '../src/thread-memory-retry.ts'
 import { createThreadMemoryReporting, buildThreadMemorySealNotSavedLine, buildThreadMemorySealSavedLine, buildThreadMemoryCompactionFailedLine, buildThreadMemoryCompactionRecoveredLine, buildThreadMemoryHoldsNotResolvedLine, buildThreadMemoryHoldsResolvedLine, buildThreadMemoryJoinsLostNotice, buildThreadMemoryUnreadableNotice, buildThreadMemoryNotSavedNotice, buildThreadMemoryRecoveredNotice } from '../src/thread-memory-reports.ts'
 import { createThreadMemorySeal } from '../src/thread-memory-seal.ts'
-import { createPersonaEpisodes } from '../src/persona-episodes.ts'
-import { formatPersonaNotice } from '../src/persona-notifier.ts'
+import { createPersonaEpisodes, type KillFailureAlerts, type KillFailureAlertsDeps, type PersonaEpisodes, type PersonaEpisodesDeps, type TmuxUnresponsiveCondition, type TmuxUnresponsiveConditionDeps, type UnclassifiedErrorEpisodes, type UnclassifiedErrorEpisodesDeps } from '../src/persona-episodes.ts'
+import { formatPersonaNotice, type PersonaNotifier } from '../src/persona-notifier.ts'
 import { THREAD_MEMORY_RETRY_MIN_MS, THREAD_MEMORY_RETRY_MAX_MS, THREAD_MEMORY_NOTICE_MAX_CHARS } from '../src/delivery-constants.ts'
 import type * as ThreadJoinRecoveryModule from '../src/thread-join-recovery.ts'
 import { recoverQueuedJoins } from '../src/thread-join-recovery.ts'
@@ -77,30 +76,15 @@ import type { OutageClass, OutageStateDeps } from '../src/outage-state.ts'
 import type * as PendingRowModule from '../src/pending-row.ts'
 import type * as PersonaConnectionsModule from '../src/persona-connections.ts'
 import type * as PersonaEpisodesModule from '../src/persona-episodes.ts'
-import type {
-  KillFailureAlerts,
-  KillFailureAlertsDeps,
-  PersonaEpisodes,
-  PersonaEpisodesDeps,
-  TmuxUnresponsiveCondition,
-  TmuxUnresponsiveConditionDeps,
-  UnclassifiedErrorEpisodes,
-  UnclassifiedErrorEpisodesDeps,
-} from '../src/persona-episodes.ts'
-import type { PersonaLifecycleDeps } from '../src/persona-lifecycle.ts'
 import type { PollerDeps } from '../src/permission-poller.ts'
 import type * as PersonaNotifierModule from '../src/persona-notifier.ts'
-import type { PersonaNotifier } from '../src/persona-notifier.ts'
-import { createPersonaRouting, type PersonaRouting, type PersonaRoutingDeps } from '../src/persona-routing.ts'
 import type * as ReactHandoffModule from '../src/react-handoff.ts'
 import type { ReactHandoff, ReactHandoffClock, ReactHandoffDeps } from '../src/react-handoff.ts'
 import type { SessionAdmissionOptions, SessionToolDeps } from '../src/registry.ts'
-import type { ReloadControllerDeps } from '../src/reload.ts'
 import type * as RestartModule from '../src/restart.ts'
 import type { RestartDeps } from '../src/restart.ts'
 import type * as RetiredKeysModule from '../src/retired-keys.ts'
-import type { OldLifeHoldSet } from '../src/retired-keys.ts'
-import { RETIRED_KEYS_FILE_NAME } from '../src/retired-keys.ts'
+import { type OldLifeHoldSet, RETIRED_KEYS_FILE_NAME } from '../src/retired-keys.ts'
 import type * as ServerModule from '../src/server.ts'
 import type { RestartDisconnectedPersonaDeps, TmuxUnavailableRetryDeps } from '../src/server.ts'
 import type * as SessionManagerModule from '../src/session-manager.ts'
@@ -110,7 +94,6 @@ import type * as SlowRecoveryModule from '../src/slow-recovery.ts'
 import type { SlowRecoveryTracker, SlowRecoveryTrackerDeps } from '../src/slow-recovery.ts'
 import type * as UnavailableRetryModule from '../src/unavailable-retry.ts'
 import type { FullModeRetryDeps, RetryRunGateDeps, UnavailableRetryController, UnavailableRetryDeps } from '../src/unavailable-retry.ts'
-import type { QueueAcceptResult, ReactionKey } from '../src/delivery-queue.ts'
 import { makeStubCallLog } from './test-helpers/agent-director-stub.ts'
 import { assertNoLeak, writtenFile } from './test-helpers/credentials.ts'
 import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
@@ -1737,7 +1720,7 @@ describe('startupSessionManager runs the bring-up over the loaded persona config
     // startupSessionManager (the reload controller's start bring-up). So the
     // holder is set before any status can fire. The one `.bringUp(` in
     // server.ts is the reload controller's `lifecycle.bringUp` member (a
-    // confirmed apply's step 6), which runs only after the start; what it
+    // confirmed apply's step 5), which runs only after the start; what it
     // forwards to is pinned in tests/reload-wiring.test.ts.
     const bringUpCalls = indicesOf(/\.\s*bringUp\s*\(/g, SERVER_CODE)
     expect(bringUpCalls).toHaveLength(1)
@@ -7723,8 +7706,8 @@ describe('Thread Memory failure wiring', () => {
       stopDelivery: () => delivery.promise, whenLaunchSettled: async () => {}, cancelRestartTimer: noop, stopRetryTimer: noop,
       forgetFailures: noop, forgetDisconnectedStreak: noop, forgetNoticeEpisodes: k => episodes.forget(k),
       forgetConflictLatch: noop, forgetInvalidFlagsHold: noop, resetOutageState: noop, forgetPersonaPrompts: noop,
-      forgetAcks: noop, dropSession: async () => {}, killInstance: unexpected, raiseKillFailureAlert: unexpected,
-      storageCheck: unexpected, launch: unexpected, templateRefresh: { get installed(): never { return unexpected() }, getClient: unexpected },
+      forgetAcks: noop, forgetReactionsInForce: noop, dropSession: async () => {}, killInstance: unexpected, raiseKillFailureAlert: unexpected,
+      storageCheck: unexpected, launch: unexpected,
     })
     const prior = serializer.run(key, () => turn.promise)
     let teardown: Promise<void> | undefined
@@ -8521,6 +8504,27 @@ describe('reply reminders use authoritative rows and the durable delivery path',
   })
 })
 
+/** The one per-persona reaction lookup the stage callbacks read; renaming it fails the typecheck. */
+const STAGE_LOOKUP_SOURCE: keyof typeof ReactionsInForceModule = 'reactionsInForceOf'
+
+/**
+ * The stage callbacks' per-persona lookup, private to server.ts: the
+ * function the queued callback's `getReaction` calls as
+ * `key => <name>(key, 'queued_ack_reaction')`. Fails on any other shape.
+ */
+function stageLookup(): string {
+  const getReaction = onlyCallProps('createQueuedAckCallback').get('getReaction') ?? ''
+  const match = getReaction.match(/^key => (\w+)\(key, 'queued_ack_reaction'\)$/)
+  expect([getReaction, match]).toEqual([getReaction, expect.anything()])
+  return match![1]!
+}
+
+/** The stage lookup's whole declaration in server.ts, to run as an expression. */
+function stageLookupText(): string {
+  const fn = moduleFunction(stageLookup())
+  return SERVER_CODE.slice(fn.at, fn.end + 1)
+}
+
 // main cannot run in units; behavior belongs to the reporting suites.
 describe('typed delivery reporting production wiring', () => {
   test('one reporting consumer uses the live applied lookup, notifier, episodes and timer', () => {
@@ -8559,22 +8563,145 @@ describe('typed delivery reporting production wiring', () => {
   test.each([
     ['queued', 'createQueuedAckCallback', 'queued_ack_reaction'],
     ['delivered', 'createDeliveryAckCallback', 'ack_reaction'],
-  ])('%s reporting uses its configured reaction and the persona client', (stage, factory, setting) => {
+  ])('%s reporting uses the persona key\'s own Reaction In Force and the persona client', (stage, factory, setting) => {
     const effect = onlyCallProps('createDeliveryReporting').get(stage)!
-    expect(effect).toBe(`${factory}({ getReaction: () => getReplySettings().${setting}, clientFor, queue: deliveryQueue! })`)
+    const lookup = stageLookup()
+    expect(effect).toBe(`${factory}({ getReaction: key => ${lookup}(key, '${setting}'), clientFor, queue: deliveryQueue! })`)
     expect(callsOf(factory)).toHaveLength(1)
     expect(importSource(SERVER_CODE, factory)).toBe('./ack-tracker.ts')
     const adapter = onlyCallProps(factory)
-    expect(adapter.get('getReaction')).toBe(`() => getReplySettings().${setting}`)
+    expect(adapter.get('getReaction')).toBe(`key => ${lookup}(key, '${setting}')`)
     expect(adapter.get('clientFor')).toBe('clientFor')
     expect(adapter.get('queue')).toBe('deliveryQueue!')
     expect(effect).not.toContain('consumeAck(')
+    expect(effect).not.toContain('getReplySettings')
+  })
+
+  test('the stage lookup is exactly reactionsInForceOf(key, getAppliedPersona(key))?.[stage], with reactions-in-force.ts\'s lookup: the record, else the applied persona\'s Effective value', () => {
+    const lookup = stageLookup()
+    const fn = moduleFunction(lookup)
+    expect(fn.params).toEqual(['key', 'stage'])
+    expect(fn.body.replace(/\s+/g, ' ').trim()).toMatch(/^return reactionsInForceOf\(key, getAppliedPersona\(key\)\)\?\.\[stage\];?$/)
+    expect(importSource(SERVER_CODE, STAGE_LOOKUP_SOURCE)).toBe('./reactions-in-force.ts')
+    expect(indicesOf(new RegExp(`\\b(?:function|let|const|var)\\s+${STAGE_LOOKUP_SOURCE}\\b`, 'g'), SERVER_CODE)).toEqual([])
+    // The two stage callbacks are its only callers.
+    const reporting = onlyCallOf('createDeliveryReporting')
+    const [open, close] = balancedAfter(SERVER_CODE, reporting, '(', ')')
+    const calls = indicesOf(new RegExp(`(?<![\\w.$]|function\\s+)${lookup}\\s*\\(`, 'g'), SERVER_CODE)
+    expect(calls).toHaveLength(2)
+    for (const at of calls) expect(at > open && at < close).toBe(true)
+  })
+
+  test('the production queued and delivered callbacks, executed, add each persona\'s own Reaction In Force: a recorded one, else its applied Effective one, and nothing for Off', async () => {
+    _resetAckTracker(); _resetReactionsInForce()
+    const config = makeMultiPersonaConfig([
+      { name: 'Alpha', queued_ack_reaction: 'alpha_applied_q', ack_reaction: 'alpha_applied_d' },
+      { name: 'Beta', queued_ack_reaction: false, ack_reaction: 'beta_applied_d' },
+      { name: 'Gamma', queued_ack_reaction: 'gamma_applied_q', ack_reaction: false },
+    ], '/base')
+    const [alpha, beta, gamma] = config.personas as [Persona, Persona, Persona]
+    const keys = [alpha.key, beta.key, gamma.key]
+    // Alpha's record differs from its applied values; Beta and Gamma have none and fall back to their applied ones.
+    recordReactionsInForce({ key: alpha.key, queued_ack_reaction: 'alpha_recorded_q', ack_reaction: 'alpha_recorded_d' })
+    const calls: string[] = []
+    const web = (key: string) => ({ reactions: {
+      add: async ({ name }: { name: string }) => { calls.push(`${key}:add:${name}`) },
+      remove: async ({ name }: { name: string }) => { calls.push(`${key}:remove:${name}`) },
+    } })
+    const remembered: string[] = []
+    const lookup = expression<(key: string, stage: string) => unknown>(stageLookupText(), {
+      reactionsInForceOf, getAppliedPersona: (key: string) => config.personas.find(p => p.key === key),
+    })
+    const bindings = {
+      createQueuedAckCallback, createDeliveryAckCallback, [stageLookup()]: lookup, clientFor: web,
+      deliveryQueue: { rememberQueuedReaction: async (key: string, _seq: number, name: string) => { remembered.push(`${key}:${name}`); return name } },
+    }
+    const reporting = onlyCallProps('createDeliveryReporting')
+    const queued = expression<(key: string, item: QueueItem) => Promise<void>>(reporting.get('queued')!, bindings)
+    const delivered = expression<(key: string, item: QueueItem) => Promise<void>>(reporting.get('delivered')!, bindings)
+    // An unannotated record, so the queued stage adopts the persona's Queued Reaction In Force.
+    const item = (seq: number, isDelivered: boolean): QueueItem => ({
+      accepted: { v: 1, kind: 'accepted', seq, received_at: 1, ...slackInput({ ts: `1700000000.00000${seq}` }), ts: `1700000000.00000${seq}` },
+      records: [], delivered: isDelivered, unknownSend: false, retypeCount: 0, nextAttempt: 1,
+    })
+    try {
+      for (const key of keys) await queued(key, item(1, false))
+      expect(calls).toEqual([`${alpha.key}:add:alpha_recorded_q`, `${gamma.key}:add:gamma_applied_q`])
+      expect(remembered).toEqual([`${alpha.key}:alpha_recorded_q`, `${gamma.key}:gamma_applied_q`])
+      calls.length = 0
+      for (const key of keys) await delivered(key, item(2, true))
+      expect(calls).toEqual([`${alpha.key}:add:alpha_recorded_d`, `${beta.key}:add:beta_applied_d`])
+    } finally {
+      _resetAckTracker(); _resetReactionsInForce()
+    }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Static audit: server start records each persona's Reactions In Force from
+// the start configuration, before anything can connect or launch; a confirmed
+// apply records none (only its bring-ups' Launch Calls do, in
+// session-manager.ts)
+// ---------------------------------------------------------------------------
+
+describe('main() records each persona\'s Reactions In Force from the start configuration, right after the start assignment and before any Slack connection or launch; a confirmed apply records none', () => {
+  const RECORD: keyof typeof ReactionsInForceModule = 'recordReactionsInForce'
+  const recordCalls = (): number[] => indicesOf(new RegExp(`(?<![\\w.$]|function\\s+)${RECORD}\\s*\\(`, 'g'), SERVER_CODE)
+  /** Offset of the `for` statement of server.ts's only record call. */
+  const recordLoop = (): number => {
+    const calls = recordCalls()
+    expect(calls).toHaveLength(1)
+    return SERVER_CODE.lastIndexOf('for', calls[0]!)
+  }
+
+  test('server.ts calls it once, as `for (const <p> of <the start configuration>.personas) recordReactionsInForce(<p>)`, a statement of main()\'s own list (behind no branch, so in dry run too), with reactions-in-force.ts\'s function', () => {
+    const { outcome, loaded } = startResolution(SERVER_CODE)
+    const at = recordLoop()
+    const statement = SERVER_CODE.slice(at, SERVER_CODE.indexOf('\n', at)).trim()
+    expect(statement).toMatch(new RegExp(`^for \\(const (\\w+) of (?:${outcome}\\.config|${loaded})\\.personas\\) ${RECORD}\\(\\1\\);?$`))
+    expect(atMainTopLevel(SERVER_CODE, at)).toBe(true)
+    expect(importSource(SERVER_CODE, RECORD)).toBe('./reactions-in-force.ts')
+    // Its import and that call are its only mentions.
+    expect(indicesOf(new RegExp(`\\b${RECORD}\\b`, 'g'), SERVER_CODE)).toHaveLength(2)
+  })
+
+  test('runs AFTER the start assignment (<loaded> = <outcome>.config), with no await in between', () => {
+    const { assignAt } = startResolution(SERVER_CODE)
+    const at = recordLoop()
+    expect(at).toBeGreaterThan(assignAt)
+    expect(mainExecutionAwaits().filter((offset) => offset > assignAt && offset < at)).toEqual([])
+  })
+
+  test.each<[string, () => number[]]>([
+    ['the connection manager (createPersonaConnectionManager)', () => callsOf('createPersonaConnectionManager')],
+    ['the bring-up controller (createPersonaBringUpController)', () => callsOf('createPersonaBringUpController')],
+    ['the delivery reporting with the stage callbacks (createDeliveryReporting)', () => callsOf('createDeliveryReporting')],
+    ['every launching path (the retry controller, the restart module, the start bring-up and the health check)', latchStartPass],
+    ['Bun.serve', () => callsOf('Bun\\.serve')],
+  ])('runs BEFORE %s', (_label, anchors) => {
+    const later = anchors()
+    expect(later.length).toBeGreaterThan(0)
+    for (const at of later) expect(recordLoop()).toBeLessThan(at)
+  })
+
+  test('a confirmed apply records none: onApplied names no record call, the one call is outside the reload controller, and only server.ts (start) and session-manager.ts (Launch Calls) call it in src/', () => {
+    const onApplied = onlyCallProps('createReloadController').get('onApplied')!
+    expect(onApplied).toBeDefined()
+    expect(onApplied).not.toContain(RECORD)
+    const [open, close] = balancedAfter(SERVER_CODE, onlyCallOf('createReloadController'), '(', ')')
+    expect(recordCalls().filter((at) => at > open && at < close)).toEqual([])
+    const callers = srcFiles()
+      .filter(([path]) => path !== 'src/reactions-in-force.ts')
+      .filter(([, source]) => new RegExp(`(?<![\\w.$]|function\\s+)${RECORD}\\s*\\(`).test(stripComments(source)))
+      .map(([path]) => path)
+      .sort()
+    expect(callers).toEqual(['src/server.ts', 'src/session-manager.ts'])
   })
 })
 
 describe('production bring-up reaction recovery', () => {
   test.each(['remove/re-add', 'destructive modification', 'startup retry'] as const)('%s restores retained queued feedback on actual client bring-up, without an extra manual recovery', async path => {
-    _resetAckTracker()
+    _resetAckTracker(); _resetReactionsInForce()
     const e = await makeEngineHarness()
     e.p().row.state = 'working'
     const n = await makeDeliveryNoticeHarness({ queue: e.queue })
@@ -8584,7 +8711,12 @@ describe('production bring-up reaction recovery', () => {
       files: true, stubOptions: { alpha: { appId: 'A0RESTORE', ...(path === 'startup retry' ? { authTest: [{ kind: 'network' } as const] } : {}) } },
     })
     const persona = conn.p('alpha'), config = conn.config!, stub = conn.stub(persona)
-    const queuedName = config.queued_ack_reaction!
+    // The persona's own Queued Reaction In Force, as server start records it,
+    // unlike its applied (server-wide default) value.
+    const queuedName = 'alpha_in_force'
+    expect(persona.queued_ack_reaction).not.toBe(queuedName)
+    recordReactionsInForce({ key: persona.key, queued_ack_reaction: queuedName, ack_reaction: persona.ack_reaction })
+    const lookup = expression(stageLookupText(), { reactionsInForceOf, getAppliedPersona: conn.getPersona })
     const launches: string[] = []
     const controller = createPersonaBringUpController({
       connections: conn.manager, clock: conn.clock, dryRun: false,
@@ -8600,7 +8732,9 @@ describe('production bring-up reaction recovery', () => {
       postOriginalNotice: createOriginalConversationPoster({ clientFor: conn.clientFor }),
       state: key => ({ up: controller.isUp(key) }), log: line => n.logs.push(line),
       notify: (key, text) => n.h.notifier.notify(key, text),
-      queued: createQueuedAckCallback({ queue: e.queue, getReaction: () => config.queued_ack_reaction, clientFor: conn.clientFor }),
+      queued: expression(onlyCallProps('createDeliveryReporting').get('queued')!, {
+        createQueuedAckCallback, [stageLookup()]: lookup, clientFor: conn.clientFor, deliveryQueue: e.queue,
+      }),
     })
     const preparation = createDeliveryPreparation({
       queue: e.queue, clock: conn.clock, clientFor: conn.clientFor, resolveUserName: async (_key, user) => user,
@@ -8622,11 +8756,12 @@ describe('production bring-up reaction recovery', () => {
     const teardown = async () => {
       controller.cancel(persona.key)
       await conn.manager.stop(persona.key)
-      reporting.forget(persona.key); preparation.forget(persona.key); forgetPersonaAcks(persona.key)
+      reporting.forget(persona.key); preparation.forget(persona.key); forgetPersonaAcks(persona.key); forgetReactionsInForce(persona.key)
       await settle()
     }
     try {
-      const accepted = await e.queue.accept(persona.key, slackInput({ queued_ack_reaction: config.queued_ack_reaction }))
+      // Unannotated, so the queued stage takes the name from the persona's lookup (and keeps it on the record).
+      const accepted = await e.queue.accept(persona.key, slackInput())
       if (accepted.status === 'failed') throw new Error('store failed')
       await e.queue.append(persona.key, { v: 1, kind: 'fixed', seq: accepted.seq, parts: ['retained fixed input'] })
       await controller.bringUp(persona, conn.personas)
@@ -8680,7 +8815,7 @@ describe('production bring-up reaction recovery', () => {
       await preparation.stop()
       expect(conn.clock.pendingCount()).toBe(0)
       assertNoLeak({ lines: conn.lines, logs: n.logs, calls: stub.callLog, authority: writtenFile(authority.path) })
-      await n.cleanup(); await e.cleanup(); _resetAckTracker()
+      await n.cleanup(); await e.cleanup(); _resetAckTracker(); _resetReactionsInForce()
     }
   })
 })

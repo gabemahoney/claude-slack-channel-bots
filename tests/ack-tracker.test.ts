@@ -306,7 +306,7 @@ describe('claimReactAnswer — the react claim', () => {
   async function queuedAck(): Promise<QueuedAckHarness> {
     const h = await makeQueuedAckHarness(); harnesses.push(h)
     await h.receive()
-    expect(h.visible()).toEqual([h.settings.queued_ack_reaction])
+    expect(h.visible()).toEqual([DEFAULT_QUEUED_ACK_REACTION])
     return h
   }
   const acked = (h: QueuedAckHarness): Triple => ['alpha', h.event.channel as string, h.event.ts as string]
@@ -324,13 +324,13 @@ describe('claimReactAnswer — the react claim', () => {
     expect([claimReactAnswer(...acked(h), 'thumbsup'), claimReactAnswer(...acked(h), 'thumbsup')]).toEqual([false, true])
     expect(h.stub().calls.reactionsRemove).toEqual([])
     await h.e.clock.flush()
-    const removal = { channel: h.event.channel, timestamp: h.event.ts, name: h.settings.queued_ack_reaction }
+    const removal = { channel: h.event.channel, timestamp: h.event.ts, name: DEFAULT_QUEUED_ACK_REACTION }
     expect(h.stub().calls.reactionsRemove).toEqual([removal])
     // While that removal is still held, later claims answer at once and start no other cleanup.
     expect([claimReactAnswer(...acked(h), 'thumbsup'), claimReactAnswer(...acked(h), 'tada')]).toEqual([true, false])
     await h.e.clock.flush()
     expect(held.settled).toBe(false)
-    expect(h.visible()).toEqual([h.settings.queued_ack_reaction])
+    expect(h.visible()).toEqual([DEFAULT_QUEUED_ACK_REACTION])
     held.settle(); await h.e.clock.flush()
     expect(h.visible()).toEqual([])
     expect(h.stub().calls.reactionsRemove).toEqual([removal])
@@ -370,7 +370,7 @@ describe('claimReactAnswer — the react claim', () => {
 
   test("a deliberate claim of the visible automatic ack's own emoji is first, keeps that reaction and stops later stages", async () => {
     const h = await queuedAck()
-    const name = h.settings.queued_ack_reaction
+    const name = DEFAULT_QUEUED_ACK_REACTION
     expect([claimReactAnswer(...acked(h), name), claimReactAnswer(...acked(h), name)]).toEqual([false, true])
     await h.deliver()
     expect(h.visible()).toEqual([name])

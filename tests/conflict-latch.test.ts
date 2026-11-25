@@ -3,7 +3,7 @@ import type { RecoveryStubVerb } from './test-helpers/recovery-harness.ts'
 import { CLEAR_LATCH_ROUTE, handleClearLatch } from '../src/clear-latch.ts'
 import { latchClearRestartResetFailedLine, sweepDeadTmuxChannel, type LatchClearSequenceAnswer } from '../src/session-manager.ts'
 import { MCP_SERVER_NAME } from '../src/config.ts'
-import { buildStartAgentArgs } from '../src/agent-director-template.ts'
+import { buildPersonaAgentArgs } from '../src/agent-director-template.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 useImmediateTypingLifecycle()
 
@@ -5486,7 +5486,7 @@ describe('the re-check\'s resume retry compares the Start Values after its prove
     expect([h.reuseSpawns(), h.stub.calls.resumeCalls]).toEqual([[reuseSpawnOf(h, p)], []])
     const persona = personaOf(h, p)
     const reuse = h.reuseSpawns()[0]!
-    expect([startLabelsIn(reuse.label), reuse.agent_args]).toEqual([startValueLabels(persona), buildStartAgentArgs(h.config, persona)])
+    expect([startLabelsIn(reuse.label), reuse.agent_args]).toEqual([startValueLabels(persona), buildPersonaAgentArgs(persona.key, h.config, h.stateDir, persona)])
     expect(freshLinesOf(h, p)).toEqual(differing.length === 0 ? [] : [freshStartLine(personaRefOf(h, p), differing)])
     expect(linesAtSpawn).toEqual([differing.length === 0 ? 0 : 1])
     expect(h.episodeNotices.slice(1)).toEqual([recoveryPost(p, record, LATCH_RECOVERY_REASON_RETRY_NOT_REFUSED)])
@@ -5565,7 +5565,7 @@ describe('the re-check\'s resume retry compares the Start Values after its prove
     expect(personaOf(h, p)).toMatchObject({ model: 'Quoll', effort: 'high' })
     expect(freshLinesOf(h, p)).toEqual([freshStartLine(personaRefOf(h, p), [MODEL_LABEL_KEY])])
     const reuse = h.reuseSpawns()[0]!
-    expect([startLabelsIn(reuse.label), reuse.agent_args]).toEqual([startValueLabels(compared), buildStartAgentArgs(h.config, compared)])
+    expect([startLabelsIn(reuse.label), reuse.agent_args]).toEqual([startValueLabels(compared), buildPersonaAgentArgs(compared.key, h.config, h.stateDir, compared)])
   })
 })
 

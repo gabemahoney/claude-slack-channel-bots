@@ -37,6 +37,28 @@ test -f "${FIXTURES}/stub-claude.sh" \
 test -f "${FIXTURES}/driver.ts" \
     || fail "driver fixture missing at ${FIXTURES}/driver.ts"
 
+test -f "${FIXTURES}/fmk-texts.ts" \
+    || fail "value printer missing at ${FIXTURES}/fmk-texts.ts"
+
+# --- The driver's state directory and its prompt files, from the package ----
+# The driver resolves its state directory from SLACK_STATE_DIR; the key, the
+# Persona Prompt File, the Shared Prompt File and the Tag Description are the
+# installed package's own (fixtures/fmk-texts.ts).
+DRIVER_STATE_DIR="/tmp/test-4-state"
+rm -rf "${DRIVER_STATE_DIR}"
+mkdir -m 700 "${DRIVER_STATE_DIR}"
+printed() {
+    CSCB_PKG_DIR="${PKG_DIR}" bun "${FIXTURES}/fmk-texts.ts" "$@" || fail "fmk-texts could not print $1"
+}
+DRIVER_KEY="$(printed personaKey "${DRIVER_PERSONA}")"
+PROMPT_FILE="$(printed personaPromptFilePath "${DRIVER_STATE_DIR}" "${DRIVER_KEY}")"
+# The stub records each argument shell-quoted (printf %q).
+printf -v PROMPT_FILE_Q '%q' "${PROMPT_FILE}"
+SHARED_PROMPT_FILE="$(printed botSystemPromptPath "${DRIVER_STATE_DIR}")"
+TAG_DESCRIPTION="$(printed TAG_DESCRIPTION)"
+[[ -n "${TAG_DESCRIPTION}" && "${PROMPT_FILE}" == "${DRIVER_STATE_DIR}"/* && "${PROMPT_FILE}" != "${SHARED_PROMPT_FILE}" ]] \
+    || fail "values: the Persona Prompt File '${PROMPT_FILE}' is not a file of its own in ${DRIVER_STATE_DIR} beside the Shared Prompt File '${SHARED_PROMPT_FILE}', or the Tag Description is empty"
+
 # --- Stub `claude` on PATH (ahead of any real claude) ---------------------
 STUB_BIN_DIR="/tmp/test-4-bin"
 mkdir -p "${STUB_BIN_DIR}"
@@ -64,6 +86,7 @@ git -C "${DRIVER_WORKING_DIRECTORY}" init -q 2>/dev/null || true
 # shown on failure; keep stdout (DRIVER: markers) for the phase asserts.
 set +e
 CSCB_PKG_DIR="${PKG_DIR}" \
+SLACK_STATE_DIR="${DRIVER_STATE_DIR}" \
 DRIVER_STUB_MODES_FILE="${STUB_BIN_DIR}/stub-claude-modes" \
 DRIVER_PERSONA="${DRIVER_PERSONA}" \
 DRIVER_PERSONA_CHANNEL="${DRIVER_PERSONA_CHANNEL}" \
@@ -118,7 +141,24 @@ for launch_label in fresh resumed held-startup; do
         || fail "${launch_label}: launch needs exactly one composed prompt path"
     printf '%s\n' "${launch_line}" | grep -Eq '(^| )--system-prompt-snapshot off( |$)' \
         || fail "launch arguments: the ${launch_label} launch lacks adjacent '--system-prompt-snapshot off': ${launch_line}"
+    # The one prompt path is the persona's Persona Prompt File (SR-5.1), the
+    # same for every launch (SR-4.6: it depends only on the key).
+    named=""
+    [[ " ${launch_line} " =~ \ --append-system-prompt-file\ ([^ ]+)\  ]] && named="${BASH_REMATCH[1]}"
+    [[ "${named}" == "${PROMPT_FILE_Q}" ]] \
+        || fail "${launch_label}: launch names --append-system-prompt-file '${named}', not the persona's Persona Prompt File ${PROMPT_FILE} (the Shared Prompt File is ${SHARED_PROMPT_FILE})"
+    [[ -f "${PROMPT_FILE}" && ! -L "${PROMPT_FILE}" ]] \
+        || fail "${launch_label}: the Persona Prompt File ${PROMPT_FILE} the launch names is missing or not a regular file"
 done
+
+# 5. That file was written by the driver's launch prompt preparer
+#    (createLaunchPromptPreparer) as a 0600 file holding the Tag Description
+#    only, since the driver's configuration sets no operator file.
+prompt_mode="$(stat -c %a -- "${PROMPT_FILE}")"
+[[ "${prompt_mode}" == 600 ]] \
+    || fail "prompt file: the Persona Prompt File ${PROMPT_FILE} has mode ${prompt_mode}, not 600"
+printf '%s' "${TAG_DESCRIPTION}" | cmp -s - "${PROMPT_FILE}" \
+    || fail "prompt file: the Persona Prompt File ${PROMPT_FILE} does not hold exactly the Tag Description"
 
 printf '%s\n' "${DRIVER_OUT}" | grep -q '^DRIVER: STARTUP_HOLD_UNANSWERED_OK' \
     || fail "the startup hold was automatically answered"

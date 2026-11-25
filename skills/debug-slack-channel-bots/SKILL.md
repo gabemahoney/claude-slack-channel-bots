@@ -506,14 +506,14 @@ no recovery outcome. See [Message saved after retry](#message-saved-after-retry)
 - **Line:** `[slack] message-received: persona="<name>" (key=<key>) source=<source> chat_id="<chat>" ts="<ts>" sender_id="<sender>"`
 - **Meaning:** The item was durably stored. It remains queued until its transcript confirms delivery or an [operator durably abandons it](#abandoning-a-stuck-head); abandonment is not a delivery receipt. A failed sibling store can still withhold the aggregate Slack envelope acknowledgement.
 - **Cause:** An incoming Slack message, injected message or scheduled fire was accepted. Injected sources show sender instead of chat_id.
-- **Fix:** No action is needed. Accepted Slack work requests `queued_ack_reaction` (default `beehive`); find the corresponding message-delivered line to confirm take-in. See [Acknowledgement reaction missing or stuck](#symptom-acknowledgement-reaction-missing-or-stuck) if feedback is absent.
+- **Fix:** No action is needed. Accepted Slack work requests the persona's queued reaction in force: its own `queued_ack_reaction`, else the top-level one (default `beehive`), and none when that is `false`; find the corresponding message-delivered line to confirm take-in. See [Acknowledgement reaction missing or stuck](#symptom-acknowledgement-reaction-missing-or-stuck) if feedback is absent.
 
 ### `message-delivered`
 
 - **Line:** `[slack] message-delivered: persona="<name>" (key=<key>) source=<source> chat_id="<chat>" ts="<ts>" sender_id="<sender>" at=<time> wait_ms=<ms>`
 - **Meaning:** All parts have transcript receipts and the final delivery record is durable. The next item can proceed.
 - **Cause:** The bot took in the typed message; a successful typing call alone does not produce this line.
-- **Fix:** No action is needed. For Slack work, this persona removes its original queued reaction before adding `ack_reaction` (default `spinthinking`), unless a tracked successful reply or reaction suppresses it. A failed queued removal can leave queued visible even after delivery; see [Acknowledgement reaction missing or stuck](#symptom-acknowledgement-reaction-missing-or-stuck).
+- **Fix:** No action is needed. For Slack work, this persona removes its original queued reaction before adding its delivered reaction in force: its own `ack_reaction`, else the top-level one (default `spinthinking`), unless a tracked successful reply or reaction suppresses it. When that is `false`, nothing is added or removed at delivery, and any queued reaction showing stays until the persona's first successful reply or reaction. A failed queued removal can leave queued visible even after delivery; see [Acknowledgement reaction missing or stuck](#symptom-acknowledgement-reaction-missing-or-stuck).
 
 ### `message-abandoned`
 
@@ -581,10 +581,10 @@ evidence may no longer qualify after restart.
 
 ### `system-prompt-unwritable`
 
-- **Line:** `[slack] system-prompt-unwritable: persona="<name>" (key=<key>) path="<path>" code=<errno>`
-- **Meaning:** CSCB cannot write the shared bot system prompt, so this persona is not launched.
+- **Line:** `[slack] system-prompt-unwritable: persona=<key> path="<path>" code=<errno>`
+- **Meaning:** CSCB could not write the persona's prompt file (`bot-system-prompt.<key>.md`) or the shared prompt file (`bot-system-prompt.md`) in the state directory; `path=` names the one that failed. This persona is not launched, and its launch is retried. At server start the line names `server-start` in place of a persona and the shared prompt file; the start goes on, and each launch writes the file again.
 - **Cause:** The state directory or its disk cannot be written.
-- **Fix:** Check the named file, state directory permissions, mount and free space. Launch retries follow the existing backoff; other personas continue.
+- **Fix:** Check the file `path=` names, the state directory's permissions, mount and free space. Launch retries follow the existing backoff; other personas continue. See [A persona's prompt file can't be read at launch](#a-personas-prompt-file-cant-be-read-at-launch) for what the two files hold.
 
 ### `persona-thread-stamp-undecided`
 
@@ -5295,6 +5295,98 @@ registers again with its history. If the new token is refused too, a new
 
 ---
 
+## A persona's prompt file can't be read at launch
+
+Before each launch the server writes two files in the state directory: the
+persona's prompt file, `bot-system-prompt.<key>.md`, which the launch names,
+and the shared prompt file, `bot-system-prompt.md`, which only conversations
+started by an earlier release use. Each holds the tag description, then, with
+`system_prompt_mode` `append`, an operator prompt file: for the persona's file
+its own `append_system_prompt_file` if it sets one, else the top-level one;
+for the shared file always the confirmed top-level one. A persona's own file
+replaces the top-level file and is never added to it. When that operator
+prompt file can't be read, the generated file holds the tag description only,
+the persona still launches, and one of the lines below is logged. A failed
+write of either generated file is
+[`system-prompt-unwritable`](#system-prompt-unwritable) instead.
+
+### The persona's own file
+
+- **Line:**
+
+  ```text
+  [slack] system prompt: persona "<name>" (key=<key>) append_system_prompt_file not readable; its persona prompt file holds the tag description only: <path>
+  ```
+
+  `<path>` is the persona's own `append_system_prompt_file`, `~` expanded and
+  made absolute.
+- **Meaning:** At that launch the persona's own file could not be read, so it
+  launched with the tag description only. The top-level file is never used in
+  its place. Logged once per launch that agent-director carries out or that
+  times out, whatever the launch went through (the collision ladder or a retry
+  spawn); a launch that is refused or fails logs none. Not logged when the persona's
+  `system_prompt_mode`, its own or the inherited one, is `none`: the file is
+  then not read.
+- **Cause:** The file is missing, can't be read by the server's user, or is
+  not a regular file (a directory or a FIFO; the server never waits on a
+  FIFO).
+- **Fix:** Make it a readable regular file; the persona's next launch reads it
+  again. Or point the persona's `append_system_prompt_file` at another file,
+  or remove the key so the persona uses the top-level file. A confirmed change
+  to the key takes effect at the persona's next launch (see
+  [Next-launch and server-wide settings](#next-launch-and-server-wide-settings)).
+
+**A conversation started by an earlier release** still uses the shared prompt
+file when it resumes, because a resume keeps the launch arguments the
+conversation was started with. It gets the tag description plus the top-level
+file (when the top-level `system_prompt_mode` is `append`; with
+`fresh_system_prompt` `false` it keeps the prompt it started with), never the
+persona's own file or own mode, until its next fresh conversation. The line
+above describes the persona's own prompt file, so it can appear while such a
+conversation is unaffected. `agent-director get --instance-id cscb_<key>`
+shows which file the conversation's arguments name.
+
+To give every persona its own prompt file at once, with the operator's
+say-so: set `resume_enabled` to `false` and confirm the change (see
+[Confirming a pending change](#confirming-a-pending-change)), run
+`claude-slack-channel-bots clean_restart --server`, then set `resume_enabled` back to
+`true` and confirm. Every persona starts a fresh conversation; the old
+conversation context is not kept. This works because `resume_enabled` is a
+server-wide setting: once confirmed it is recorded, the running server keeps
+its current value, and the next server start uses the recorded one (see
+[What a confirmation applies](../../docs/reload.md#what-a-confirmation-applies)).
+`clean_restart --server` brings the server back on the record, so its bring-up runs
+with `resume_enabled` `false`. Setting it back to `true` likewise takes effect
+at the following server start; until then a persona the server relaunches
+starts fresh too.
+
+### The top-level file
+
+- **Line:**
+
+  ```text
+  [slack] template: append_system_prompt_file not readable, omitting flag: <path>
+  ```
+
+  The `omitting flag` wording is kept as it is: the launch still names its
+  prompt file, which holds the tag description only.
+- **Meaning:** The top-level `append_system_prompt_file` could not be read
+  where it is included: at the launch of a persona that inherits it with its
+  `system_prompt_mode` (own or inherited) `append`, for the shared prompt
+  file, which every launch writes, when the top-level `system_prompt_mode` is
+  `append`, or at server start. Logged at most once per path per launch, and
+  once at server start. Each persona that inherits it, and the shared prompt
+  file, holds the tag description only; a persona with its own file is
+  unaffected.
+- **Cause:** As for the own file, for the top-level key.
+- **Fix:** As for the own file: make it a readable regular file (each next
+  launch reads it again), point the top-level `append_system_prompt_file` at
+  another file, or remove it. A confirmed change takes effect at each
+  inheriting persona's next launch, and at the next launch of any
+  conversation started by an earlier release.
+
+---
+
 ## A persona isn't reminded to reply, or is reminded after opting out
 
 - **Symptom:** a persona finishes responding to a delivered Slack message without a `reply` or `react` tool call and no reminder arrives, or a persona with reminders disabled still receives one.
@@ -6981,8 +7073,9 @@ edit, confirm it (see [Confirming a pending change](#confirming-a-pending-change
 Messages about one persona start `personas[<i>] "<name>" (key=<key>): `, or
 just `personas[<i>]: ` when the name itself is the problem. A malformed value
 (a bad channel ID, `dm.contact`, `permission_prompts` or
-`channel_mode`) is never echoed, and neither is a rejected `model`, `effort` or
-`reaction_notices`, and
+`channel_mode`) is never echoed, and neither is a rejected `model`, `effort`,
+`reaction_notices`, persona `append_system_prompt_file`, `system_prompt_mode`,
+`queued_ack_reaction` or `ack_reaction`, and
 no message shows a `bot_token` or `app_token` value. Messages do quote
 persona names (as written) and keys, channel IDs, the configuration file's path and, in the duplicate-path rules, the
 persona paths. An unknown key's name is quoted only when it is a plain setting
@@ -7032,7 +7125,7 @@ This is retained provenance, not an operator-supplied exception flag; only a con
 | `unknown top-level field(s) in config.json: "model".`, `… "effort".` or `… "reaction_notices".` | `model`, `effort` or `reaction_notices` written at the top level: each is set per persona only. | Set it on each persona that should use it, and remove the top-level key. |
 | `claude_director_poll_interval_ms has been renamed to agent_director_poll_interval_ms …` | Old key name. | Rename it. |
 | `personas is required: an array of persona entries, which may be empty.` / `personas must be an array, got <type>.` | Missing or wrong type. | Add `"personas": [ … ]`. |
-| Server-wide type and range errors: `<key> must be a non-negative number.`, `<key> is invalid. Allowed values are: ….`, `<key> must be a boolean.`, `<key> must be a non-empty string when set.`, `<key> must be a string when set.`, `<key> must be a positive integer (>= 1) when set.`, `agent_director_poll_interval_ms must be a positive integer in [200, 3600000].`, `agent_director_call_timeout_ms must be a positive integer in [1000, 3600000].`, `cron_table_path must be a non-empty string.`, `cron_log_path must be a non-empty string.` | A server-wide setting has the wrong type or is out of range. | Correct the named key. |
+| Server-wide type and range errors: `<key> must be a non-negative number.`, `<key> is invalid. Allowed values are: ….`, `<key> must be a boolean.`, `<key> must be a non-empty string when set.`, `<key> must be a string when set.`, `<key> must be a positive integer (>= 1) when set.`, `agent_director_poll_interval_ms must be a positive integer in [200, 3600000].`, `agent_director_call_timeout_ms must be a positive integer in [1000, 3600000].`, `cron_table_path must be a non-empty string.`, `cron_log_path must be a non-empty string.` | A server-wide setting has the wrong type or is out of range. A top-level `queued_ack_reaction` or `ack_reaction` of `false` is rejected with `<key> must be a non-empty string when set.`: only a persona entry can turn a reaction off. | Correct the named key. To turn a reaction off, set it to `false` on each persona that should have it off instead of at the top level. |
 | `channel_mode is invalid. Allowed values are: strict, open.` | Unsupported channel mode. | Use `"strict"` or `"open"`; absence defaults to strict. |
 
 ### Persona entries
@@ -7050,10 +7143,13 @@ For `agent`, the existing prefix gives `Persona config validation error: persona
 | `credentials_file is required.` / `working_directory is required.` | both | Missing path. | Add it. |
 | `<setting> must be an absolute path, "~" or a path starting with "~/".` | both | `credentials_file`, `working_directory` or `claude_config_dir` is relative (or not a string). | Use an absolute path or `~/…`. |
 | `stop_hook_bootstrap must be a boolean.` / `dm.enabled must be a boolean.` | both | Wrong type. | Use `true` or `false`. |
-| `model must be a non-empty string with no control characters when set.` | both | `model` is empty or only whitespace, holds a control character, or isn't a string (`null`, a number, a boolean, an array or an object). The value is never shown. `model`, then `effort`, then `reaction_notices` are checked after `stop_hook_bootstrap` and before the channel, `dm` and destination values, so this error comes ahead of an invalid channel ID or delivery, a non-boolean `dm.enabled` or a bad destination. Shape errors (a [removed configuration key](#removed-configuration-keys), an unknown key, `dm` not a JSON object, `channels` not an array, a `channels` entry not a JSON object) are reported first. | Use a non-empty model name such as `opus`, `opus[1m]` or a full model ID, or remove the key. |
+| `model must be a non-empty string with no control characters when set.` | both | `model` is empty or only whitespace, holds a control character, or isn't a string (`null`, a number, a boolean, an array or an object). The value is never shown. `model`, then `effort`, then `reaction_notices` are checked after the prompt and acknowledgement-reaction keys and before the channel, `dm` and destination values, so this error comes ahead of an invalid channel ID or delivery, a non-boolean `dm.enabled` or a bad destination. Shape errors (a [removed configuration key](#removed-configuration-keys), an unknown key, `dm` not a JSON object, `channels` not an array, a `channels` entry not a JSON object) are reported first. | Use a non-empty model name such as `opus`, `opus[1m]` or a full model ID, or remove the key. |
 | `effort is invalid. Allowed values are: low, medium, high, xhigh, max.` | both | `effort` is another value, such as `ultracode` or `High` (case-sensitive), or isn't a string. The value is never shown. Checked right after `model`, in the same order as the `model` row says, with shape errors reported first. | Use one of `low`, `medium`, `high`, `xhigh`, `max`, lower-case, or remove the key. |
 | `reaction_notices must be a boolean.` | both | The supplied persona value is a string, number, `null`, array or object. The rejected value is never shown. Checked after `effort` and before channel, DM and destination values; shape errors come first. | Use JSON `true` or `false`, or remove the persona key to restore the default `true`. |
 | `agent: this release runs every Bot on Claude and accepts only "claude".` | both | A supplied `agent` is not the exact string `"claude"`; checked after the existing entry rules. | Use exact `"claude"` or omit the key on this release. Use `"claude"` on every Bot to prepare for the next release; follow [Upgrading to agent selection](../../docs/migration.md#upgrading-to-agent-selection). |
+| `append_system_prompt_file must be a string when set.` | both | The persona's own prompt file is `null`, a number, a boolean, an object or an array. Any string loads, a relative one included, and is resolved as the top-level key is (`~` expanded, then made absolute). The value is never shown. Checked after `stop_hook_bootstrap` and before `system_prompt_mode`, the reaction keys and channel, DM and destination values; a malformed `dm` or `channels` shape is reported before it. | Use a path string, or remove the key to use the top-level file. |
+| `system_prompt_mode is invalid. Allowed values are: append, none.` | both | The persona's own mode is anything but `"append"` or `"none"`, `null` included. The value is never shown. Checked after `append_system_prompt_file` and before the reaction keys and channel, DM and destination values. | Use `"append"` or `"none"`, or remove the key to use the top-level mode. |
+| `queued_ack_reaction must be a non-empty string or false when set.` / `ack_reaction must be a non-empty string or false when set.` | both | The persona's own reaction is `true`, `null`, an empty or whitespace-only string, a number, an object or an array. The value is never shown. Checked after `system_prompt_mode` and before `model`, `effort`, `reaction_notices` and channel, DM and destination values, `queued_ack_reaction` first; a malformed `dm` or `channels` shape is reported before it. | Use an emoji name without colons that exists in the workspace, `false` to turn that reaction off for this persona, or remove the key to use the top-level value. |
 | `dm must be a JSON object, got <type>.` | both | Wrong shape. | Fix the shape. |
 | `channels must be an array, got <type>.` / `channels[<j>] must be a JSON object, got <type>.` | both | Wrong shape. | Fix the shape. |
 | `channels[<j>].id is required.` / `channels[<j>].delivery is required.` | both | A channel entry lacks a key. | Every channel needs `id` and `delivery`. |
@@ -7263,6 +7359,9 @@ line among them.
 | `…: claude_config_dir changed: takes effect at its next launch, which starts fresh (the conversation is not resumed), instance kept until then.` | The persona's own `claude_config_dir` changed (by real path). The running instance is kept; its next launch uses the new directory and starts a new conversation. A reminder-setting change alongside it has its own immediate in-place effect. |
 | `…: claude_config_dir changed: …, instance kept until then; but at that launch it cannot come up: claude_config_dir cannot be resolved to a real path (<errno>).` | A warning: the new directory can't be resolved now, with the same check and wording as an added persona's (`(<errno>: a symlink on its path points to nothing)` for a dangling symlink). It is not a refusal: confirming applies the change, and at the persona's next launch it is held as [`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable) (its Slack connection closed, its launch waiting) until the directory resolves. The same warning ends a changed top-level `claude_config_dir` line, naming the inheriting personas it stops (`; but at that launch "<name>" (key=<key>), … cannot come up: …`), and a `DESTRUCTIVE:` line whose persona's `claude_config_dir` changed too (`; but it cannot come up: …`; that persona is held when it is brought up at the confirmation). Fix the directory, or the setting, before confirming. If the check itself failed, the line ends `; whether it can come up at that launch could not be checked` (see the `cannot check` line below). |
 | `…: model changed: takes effect at its next launch, which starts fresh (the conversation is not resumed) unless its model and effort then match the ones its conversation started with, instance kept until then.` (or `effort changed` or `model, effort changed`) | The persona's own `model` or `effort` changed: added, removed or written differently (compared as written, so an alias and a full model ID differ). The running instance is kept; its next launch uses the new values and starts a new conversation unless they then match the ones its conversation started with. The line names the keys, never a value, and carries no warning. A `DESTRUCTIVE:` or `is added` line carries no model or effort wording: that persona starts fresh with the new values. |
+| `…: queued_ack_reaction changed: takes effect at its next launch or the next server start, whichever comes first, instance kept.` | The persona's own `queued_ack_reaction` changed, to or from `false` included; the same for `ack_reaction`, and both on one persona are one effect, `queued_ack_reaction, ack_reaction changed: …`. The running instance and conversation are kept; the persona uses the new value from its next launch or from the next server start, whichever comes first. |
+| `…: append_system_prompt_file changed: takes effect at its next launch, instance kept (a conversation started by an earlier release, or resumed with fresh_system_prompt false, gets it at its next fresh conversation).` | The persona's own `append_system_prompt_file` (compared by real path) changed; the same for `system_prompt_mode`, and both on one persona are one effect, `append_system_prompt_file, system_prompt_mode changed: …`. The running instance is kept; the persona's next launch uses the new prompt settings. A conversation started by an earlier release, or resumed with `fresh_system_prompt` `false`, gets them only at its next fresh conversation. A persona whose mode is `none` before and after the edit is not listed for a change to its file alone. |
+| `…: append_system_prompt_file changed: …, instance kept (…); but at that launch its own append_system_prompt_file <predicate>, so its persona prompt file holds the tag description only.` | A warning: the persona's own `append_system_prompt_file` can't be read now, with its `system_prompt_mode` (own or inherited) `append`, by the same check its launch makes. `<predicate>` is `does not exist`, `cannot be read (<errno>)` or `is not a regular file` (a directory or a FIFO; the check never waits on a FIFO). It is not a refusal: confirming applies the change, and at that launch the persona starts with the tag description only and logs the line under [The persona's own file](#the-personas-own-file). The same warning ends the persona's `DESTRUCTIVE:` line when its own file or mode changes too, and each form of its `is added` line. A changed top-level `append_system_prompt_file` or `system_prompt_mode` line ends with one warning per cause for the inheriting personas whose own file can't be read: `; but at that launch the own append_system_prompt_file of "<name>" (key=<key>), … <predicate>, so each one's persona prompt file holds the tag description only`. A persona whose mode stays `none` gets no warning. Fix the file (a readable regular file), point the persona's `append_system_prompt_file` at another file, or remove its own key, before confirming. If the check itself failed, the warning is `; whether its own append_system_prompt_file can be read at that launch could not be checked`, or on the top-level line `; whether the own append_system_prompt_file of "<name>" (key=<key>), … can be read at that launch could not be checked` (if a `cannot check` line was logged, see below). |
 | `…: credentials file "<path>" changed: a new connection opens, then the old one closes, instance kept.` | The credentials file's content changed at the same path, and the persona is up. The line names the persona and the path, never a token. |
 | `…: credentials file "<path>" changed: it has no connection yet, so it retries with the new content, instance kept.` | The same, for a persona still retrying its bring-up (Slack unreachable, its working directory unusable, or held for its `claude_config_dir`, see [`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable)). |
 | `…: credentials file "<path>" changed: it is broken by its credentials now, so it will be brought up.` | The same, for a persona that is broken by its credentials: its credentials file is missing, unreadable or invalid, or Slack refused its tokens ([`persona-credentials-refused`](#persona-credentials-refused)). |
@@ -7272,18 +7371,23 @@ line among them.
 | `persona "<name>" (key=<key>) is added; whether it can come up could not be checked.` | A new persona whose credentials and working directory the check couldn't examine (see the `cannot check` line below). It isn't counted differently in the header. |
 | `…: credentials file "<path>" changed; whether it is broken by its credentials now could not be checked.` | A credentials change whose persona's bring-up state couldn't be read (see the `cannot check` line below). With bad content it starts `credentials file "<path>" changed, but it cannot be used (<cause>);`. |
 | `server-wide setting channel_mode changed: turns <open or strict> mode on, applied in place at once, from the next event, tool call, prompt and notice, for "<name>" (key=<key>), ….` | The channel-mode switch changed. Every persona present before and after the edit is named, in `config.json` order; with none, the line ends `; no persona is affected.` instead. It applies in place at the confirmation, with no restart and every session kept (see [Confirming a pending change](#confirming-a-pending-change)). Writing `"strict"` where the selector was absent is no effective change. Before turning open mode on, review each app's channels and past `unclaimed-channel` lines (see [Turning open mode on or off](../../docs/channel-modes.md#turning-open-mode-on-or-off)). |
-| `server-wide setting <name> changed: once applied, it is recorded and takes effect at the next server start after that.` | A top-level setting such as `port` or `bind`. |
+| `server-wide setting <name> changed: once applied, it is recorded and takes effect at the next server start after that.` | A top-level setting such as `port` or `bind`. Never `append_system_prompt_file`, `system_prompt_mode`, `queued_ack_reaction` or `ack_reaction`, which have their own lines below. |
 | `server-wide setting <name> changed: once applied, it is recorded, and the CLI takes it from the record from then on (the running server does not use it).` | `stop_timeout` or `exit_timeout`, which only the CLI uses. |
 | `server-wide setting <name> changed: once applied, it is recorded, the CLI takes it from the record from then on, and the running server uses it from its next start.` | `agent_director_call_timeout_ms`, which both the CLI and the server use. |
 | `server-wide setting stop_hook_bootstrap changed: inherited by "<name>" (key=<key>), …; once applied, reply reminders use it immediately.` | The listed personas inherit the changed reminder default; subsequent checks use it. |
 | `server-wide setting claude_config_dir changed: inherited by "<name>" (key=<key>), …; takes effect at each one's next launch, which starts fresh (the conversation is not resumed), instance kept until then.` | The top-level `claude_config_dir` changed; each listed persona's next launch starts a new conversation. |
-| `server-wide setting claude_config_dir changed: once applied, it is recorded; no persona inherits it, so no instance is affected.` | Every persona sets its own directory. A `stop_hook_bootstrap` default with no inheritor instead ends `no persona inherits the change, so no reply reminder is affected.` |
+| `server-wide setting <name> changed: inherited by "<name>" (key=<key>), …; takes effect at each one's next launch, instance kept (a conversation started by an earlier release, of any persona, gets it at its next launch; one resumed with fresh_system_prompt false gets it at its next fresh conversation).` | The top-level `append_system_prompt_file` (compared by real path) or `system_prompt_mode` changed. Each listed persona inherits it and gets it at its next launch, instance kept. A conversation started by an earlier release, of any persona (one that sets its own prompt keys included), gets it at its next launch, since such a conversation uses the top-level prompt settings; one resumed with `fresh_system_prompt` `false` gets it at its next fresh conversation. The preview lists a persona when its effective value equals the old default before the edit and the new default afterward, even if it explicitly sets the new value in that edit; an unchanged overriding value is not listed. When only `append_system_prompt_file` changed and the top-level `system_prompt_mode` is `none` before and after the edit, the line ends `takes effect at each one's next launch, instance kept (a conversation resumed with fresh_system_prompt false gets it at its next fresh conversation).` Such a change leaves what an earlier-release conversation uses the same. |
+| `server-wide setting <name> changed: inherited by "<name>" (key=<key>), …; takes effect at each one's next launch or the next server start, whichever comes first, instance kept.` | The top-level `queued_ack_reaction` or `ack_reaction` changed. Each listed persona inherits it and uses the new value from its next launch or from the next server start, whichever comes first, keeping its instance and conversation. The preview uses the same effective-value rule as the prompt keys: equal to the old default before the edit and the new default afterward, even if the edit explicitly sets the new value on the persona. An unchanged overriding value, including `false`, is not listed. |
+| `server-wide setting <name> changed: once applied, it is recorded; no persona inherits it; any conversation started by an earlier release gets it at its next launch, instance kept.` | The top-level `append_system_prompt_file` or `system_prompt_mode` changed, but no persona is listed for it. A conversation started by an earlier release still uses the top-level prompt settings, so it gets the change at its next launch, if one exists. |
+| `server-wide setting <name> changed: once applied, it is recorded; no persona inherits it, so no instance is affected.` | The top-level `claude_config_dir`, `queued_ack_reaction` or `ack_reaction` changed, but no persona's effective value follows the change from the old default to the new one. A top-level `append_system_prompt_file` change gets this line too when no persona is listed for it and the top-level `system_prompt_mode` is `none` before and after the edit. |
+| `server-wide setting stop_hook_bootstrap changed: once applied, it is recorded; no persona inherits the change, so no reply reminder is affected.` | The top-level `stop_hook_bootstrap` changed, but no persona's effective reminder value follows the change from the old default to the new one. |
 
 One persona's effects share one line, joined by `; `, for example
 `persona "bravo" (key=bravo): channels changed: applied in place immediately, instance kept; credentials file "<path>" changed: a new connection opens, then the old one closes, instance kept.`
-A persona whose `claude_config_dir` and `model` or `effort` both change gets
-both effects on its one line, each with its own clause (the
-`claude_config_dir` warning only on its own), joined by `; `.
+A persona's own next-launch effects come one per group, each with its
+warning, if any: the `claude_config_dir` and `model`/`effort` effects (in that order)
+first, then the prompt-key effect, then the reaction effect, for example
+`persona "bravo" (key=bravo): claude_config_dir changed: takes effect at its next launch, which starts fresh (the conversation is not resumed), instance kept until then; ack_reaction changed: takes effect at its next launch or the next server start, whichever comes first, instance kept.`
 
 **Invalid.** When the edit can't be applied, the preview is one line and
 nothing else, and [`reload-invalid`](#reload-invalid) is logged:
@@ -7313,7 +7417,7 @@ A source-only edit preserves assignment values and order. Confirming it advances
 [`reload-preview`](#reload-preview) (or `reload-invalid`), once each time the
 change differs from the one last logged, not at every check. The file can be
 rewritten without a new log line: if an added persona's directory, or a
-changed `claude_config_dir`, is created later, its line in the file changes,
+changed `claude_config_dir`, is created later, or a persona's own prompt file is fixed, its line in the file changes,
 but the log keeps the old one. The file is the current preview. Confirmation
 can refresh an invalid review and log its pending error again; see
 [`reload-invalid`](#reload-invalid) for ordinary and restart sequences.
@@ -7322,8 +7426,9 @@ If the check can't gather a fact the preview needs, it logs one line, and the
 preview says that fact `could not be checked` instead of guessing:
 `[slack] reload: cannot check <what>: <error>; the preview says it could not be checked`.
 `<what>` is `whether the added persona "<name>" (key=<key>) can come up`,
-`the claude_config_dir of persona "<name>" (key=<key>)` (a changed one) or
-`the bring-up state of persona "<name>" (key=<key>)`. The line is logged once, and again
+`the claude_config_dir of persona "<name>" (key=<key>)` (a changed one),
+`the bring-up state of persona "<name>" (key=<key>)` or
+`the append_system_prompt_file "<path>"` (a persona's own). The line is logged once, and again
 only after a check that gathered every fact. It is an internal error: report
 it as a bug.
 
@@ -7365,7 +7470,7 @@ design; saving, restarting and rebooting apply nothing.
 4. The next check revalidates the review, records its attempted outcome and
    applies the reviewed mode, list, identity and matching intent consumption
    durably together. Publication precedes teardown, in-place updates,
-   reconnects, template work and bring-ups. Cleanup follows successful
+   reconnects and bring-ups. Cleanup follows successful
    activation; deleting a file is not proof of consumption. Definite failure
    preserves pending intent and needs fresh review. An uncertain write keeps
    exact transaction evidence for recovery, never a second assignment.
@@ -7448,6 +7553,8 @@ start (see [Confirming a pending change](#confirming-a-pending-change)).
 |---|---|---|
 | `claude_config_dir changed` (`takes effect at its next launch`, or a top-level setting `inherited by …`) | Recorded. It reaches each persona at its next launch: when the bot dies (a crash or a failed health check), at `clean_restart --server`, or `clean_restart <bot>…` naming it, at `stop --stop-bots` then `start`, or after a host reboot. A changed `claude_config_dir` makes that launch start a new conversation on the same instance; nothing is deleted, and the old conversation stays in the old directory. | Relaunch the bots: `claude-slack-channel-bots clean_restart <bot> [<bot>…]` for the personas it names, `claude-slack-channel-bots clean_restart --server` from a terminal, or `stop --stop-bots` then `start`. Each cuts off the relaunched bots' current turns. A plain restart reconnects running bots, which is not a launch. |
 | `model changed`, `effort changed` or `model, effort changed` (`takes effect at its next launch, which starts fresh … unless its model and effort then match …`) | Recorded. It reaches the persona at its next launch, the same launches as the `claude_config_dir` row. That launch starts a new conversation on the same instance unless the values then match the ones its conversation started with; nothing is deleted, and the old conversation is kept. | The same relaunches as the `claude_config_dir` row. |
+| `append_system_prompt_file changed` or `system_prompt_mode changed` (`takes effect at its next launch`, or a top-level setting `inherited by …`) | Recorded. It reaches each persona at its next launch, the same launch events as for `claude_config_dir`, with its instance and conversation kept. Which conversations get it only later differs for a persona's own change and a top-level change: see their rows in [Pending changes](#pending-changes). | Relaunch the bots: `claude-slack-channel-bots clean_restart --server`, or `stop --stop-bots` then `start`. A plain restart is not a launch. |
+| `queued_ack_reaction changed` or `ack_reaction changed` (`takes effect at its next launch or the next server start`, or a top-level setting `inherited by …`) | Recorded. The persona uses the new value from its next launch or from the next server start, whichever comes first, with its instance and conversation kept. | Restart the server: `claude-slack-channel-bots stop && claude-slack-channel-bots start`, which needs no relaunch, or `clean_restart --server`. |
 | `server-wide setting <name> changed: once applied, it is recorded and takes effect at the next server start after that.` | Recorded. The running server keeps the value it started with. | Restart. |
 | `server-wide setting <name> changed: once applied, it is recorded, and the CLI takes it from the record from then on (the running server does not use it).` | `stop_timeout` or `exit_timeout`. The next `stop` or `clean_restart` uses it. | Nothing. |
 | `server-wide setting <name> changed: once applied, it is recorded, the CLI takes it from the record from then on, and the running server uses it from its next start.` | `agent_director_call_timeout_ms`. The next `stop --stop-bots` or `clean_restart` uses it; the running server keeps the value it started with. | Restart, or `clean_restart --server` from a terminal. |
@@ -7459,7 +7566,8 @@ down). It covers every row above: the
 server comes back on the record and every bot is relaunched, resuming its
 conversation except where a changed `claude_config_dir`, or a `model` or
 `effort` that differs from what its conversation started with, starts it fresh.
-When only next-launch settings of some personas changed,
+A changed `append_system_prompt_file` or `system_prompt_mode` needs that relaunch,
+or `stop --stop-bots` then `start`. When only next-launch settings of some personas changed,
 `claude-slack-channel-bots clean_restart <bot> [<bot>…]` relaunches just
 those, and the server keeps running; a bot running it names only other
 bots. When
@@ -7468,18 +7576,21 @@ no next-launch setting changed,
 enough, and bots keep running undisturbed. The record already holds the
 change, so don't delete it.
 
-**Memory-note reads.** When a confirmed change alters the set of Claude
-config directories the personas use, the server rewrites the agent-director
-template's memory-read rules, logging
-`[slack] template refresh: rewrote the agent-director template '<name>' with the memory-read rules of the applied config directories (<n> rule(s)); its other arguments are the start's`.
-If that fails, it logs
-`[slack] template refresh: refreshing the agent-director template '<name>' failed (<detail>); its memory-read rules stay as last installed until the config directories change again or the server restarts`.
-The change is still applied and no persona is disturbed, but a persona using
-a directory new to the set asks for permission each time it reads its memory
-notes. Nothing retries the rewrite: a later confirmed change that alters the
-set of directories again, or a server restart, rewrites the rules. If the
-failure repeats, check that agent-director is reachable (see
-[Listing instances](#listing-instances)).
+**Memory-note reads.** Each fresh or reuse launch pre-allows the persona to
+read the memory notes in its own config directory and no other; no line is
+logged. A changed `claude_config_dir` takes effect at the persona's next launch.
+Personas sharing a config directory read each other's notes without asking.
+A persona asked to approve a read of its own notes is one of these:
+
+- a resumed conversation (a resume carries no memory-read allowance today);
+- an instance launched by an earlier release, which keeps its old rules
+  until its next launch (run `claude-slack-channel-bots clean_restart --server`
+  from an operator terminal to relaunch every bot);
+- a config directory through a symlink (see
+  [Memory-directory reads](../../docs/bots.md#memory-directory-reads)).
+
+A prompt for another persona's notes is expected: deny it unless the
+operator wants that read.
 
 ### I confirmed but nothing happened
 
@@ -7896,7 +8007,7 @@ Repair never retries an unknown or proven-not-applied assignment, and finite Sla
 
 - **Line:** `[slack] reload-noop: the confirmed configuration has no effective change, so no persona and no server-wide setting changed; the last-applied record "<record path>" was rewritten with it`
 - **When:** A current, unused review confirms a source-only edit such as whitespace, key order or an explicit default (`channel_mode: "strict"` when already strict). A same-value explicit assignment is ordered and is not this case.
-- **Meaning:** Exact reviewed source and the application revision are recorded without changing channel assignment values/order or live sessions. Matching intent is consumed together with the review; automatic choices and unrelated pending input are retained. A `claude_config_dir` spelling change for the same real directory can still refresh template memory-read rules.
+- **Meaning:** Exact reviewed source and the application revision are recorded without changing channel assignment values/order or live sessions. Matching intent is consumed together with the review; automatic choices and unrelated pending input are retained. A `claude_config_dir` spelling change for the same real directory does not relaunch the persona; its next spawn derives its memory-read rule from the newly recorded path.
 - **Fix:** None. A consumed-copy replay applies nothing: it logs [`reload-review-outcome`](#reload-review-outcome) while that review's outcome is still kept, and [`reload-stale-confirmation`](#reload-stale-confirmation) once it is no longer kept.
 
 ### `reload-stale-confirmation`
@@ -8151,7 +8262,7 @@ Fatal classes you may see:
 - `ad-version-floor-unreadable` — `node_modules/agent-director/dist/version-floor.json` could not be read or parsed, or its `.min_binary_version` is missing or is not a version. This is a packaging defect: check the agent-director npm package installed with CSCB; see the docs/migration.md section "Switching over to agent-director Phase 1". Surfaced by `bun run install-check`; the startup gate itself does not emit this label (it relies on `Client.create()`, which fails differently when the AD package is corrupt).
 - `ad-same-user` — `~/.config/agent-director/state.db` is owned by a different UID than the CSCB process. Run the server as the user that owns `~/.config/agent-director/state.db`; never remove or recreate the file. See the docs/migration.md section "Switching over to agent-director Phase 1".
 - `ad-same-user-stat` — Non-ENOENT stat error on the state DB (permissions, I/O). Investigate the file before re-launching.
-- `ad-template-install` — `client.makeTemplate(...)` rejected the boot-time refresh of the `slack-channel-bot` template. The line names the template and includes agent-director's error name and its description.
+- `ad-template-install` — `client.makeTemplate(...)` rejected the boot-time install of the `slack-channel-bot` template. The line names the template and includes agent-director's error name and its description.
 - `retired-keys-unreadable` — the retired-key record, `retired-keys.json`, exists but can't be read, parsed or validated, so the server doesn't start. See [The retired-key record can't be read or is invalid](#the-retired-key-record-cant-be-read-or-is-invalid).
 - `state-dir-migration` — the start's move of the state directory out of `~/.claude/channels/slack` and `~/.config/cscb` (see [Migration](../../docs/migration.md#migration)) refused to go on: a server of the earlier release is still running on the old directory, or a step of the move failed. Unlike every other class, this entry is written to the `startup-errors.log` of the directory the CLI uses before the move: normally the old directory that holds the configuration or the running server (`~/.claude/channels/slack/startup-errors.log` on a 0.14.0 host, `~/.config/cscb/startup-errors.log` on a 0.15.0 one), or the new directory when that already holds a `config.json` and no old server runs (it must exist, else the stopping step's old directory is used), and the same text goes to stderr. Nothing is lost: what did not move is still in the old directory. Each line and its fix is in [The state directory's location and its move at start](#the-state-directorys-location-and-its-move-at-start).
 
@@ -8270,13 +8381,28 @@ CSCB accepts any `model` name it can pass. If Claude Code does not know the name
 2. [Confirm the change](../../docs/reload.md#reload) and wait for `reload-applied`.
 3. With the operator's say-so, run `claude-slack-channel-bots clean_restart <bot>` to relaunch the persona on a fresh conversation; run it from a terminal or another bot's session.
 
+### Symptom: A persona ignores its own prompt file or answers without its operator instructions
+
+See [A persona's prompt file can't be read at launch](#a-personas-prompt-file-cant-be-read-at-launch): an unreadable prompt file, or a conversation started by an earlier release, which still uses the shared prompt file.
+
 ### Symptom: Acknowledgement reaction missing or stuck
 
 **Custom emoji must exist in the Slack workspace before you configure them.**
 `spinthinking` is custom. Check both selected names in each persona's workspace;
-the defaults are queued `beehive` and delivered `spinthinking`. Both settings
-require a server start after a confirmed change; see
+the defaults are queued `beehive` and delivered `spinthinking`. A confirmed
+change to either setting reaches a persona at its next launch or the next
+server start, whichever comes first, so a message accepted since
+`reload-applied` that still gets the old reaction means the persona has had
+neither yet; a message accepted before keeps its original queued reaction. See
 [Acknowledgement reactions](../../docs/server-settings.md#acknowledgement-reactions).
+
+Check the persona's own entry too: its `queued_ack_reaction` or `ack_reaction`
+replaces the top-level value for that persona, and `false` there turns that
+stage off. With its `ack_reaction` `false`, the queued reaction stays after
+delivery until the persona's first reply removes it; that is expected. A message
+accepted while the persona's queued reaction was `false` never gets one, also
+after a restart or a later change. Other personas, even on the same message,
+show their own reactions.
 
 Slack reaction failures do not block message delivery or reply content. Failed
 queued removal keeps the delivered stage from being added beside it, so use

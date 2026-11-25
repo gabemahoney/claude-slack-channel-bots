@@ -17,10 +17,10 @@ The first start applies the file; later starts run the recorded copy. Edits need
 A complete `config.json` in strict mode (`channel_mode` absent, the default), with three personas. Replace the channel IDs, user IDs and paths with your own.
 
 - `planner` receives every message in its home channel `C0123456789` and in the shared channel `C0555555555`. Its permission prompts and notices go to its home channel. It takes no DMs.
-- `reviewer` receives only its @mentions and `@here` / `@channel` broadcasts in the shared channel. Its other channels show the `off` and `thread_hybrid` choices. It takes DMs, and its prompts and notices go by DM to its contact `U0123456789`. It has its own Claude config directory, model and effort level, and turns the [Slack reply reminders](bots.md#slack-reply-reminders) off for itself, and sets `"reaction_notices": false` to receive no new [Reaction Notices](bots.md#reaction-notices).
+- `reviewer` receives only its @mentions and `@here` / `@channel` broadcasts in the shared channel. Its other channels show the `off` and `thread_hybrid` choices. It takes DMs, and its prompts and notices go by DM to its contact `U0123456789`. It has its own Claude config directory, model and effort level, and its own system prompt file in place of the server-wide one. It turns [Slack reply reminders](bots.md#slack-reply-reminders) and [Reaction Notices](bots.md#reaction-notices) off, marks queued messages with `eyes` and turns its delivered reaction off.
 - `helpdesk` is DM-only: it is in no channel and is reached only by DM. Its prompts and notices go by DM to its contact `U0987654321`.
 
-`planner` and `helpdesk` inherit the top-level `claude_config_dir`. The server-wide settings select queued/delivered reactions and reply splitting. **Custom emoji must exist in the Slack workspace before configuration**; `spinthinking` is custom. Ensure both names below are available, or choose available names; see [Acknowledgement reactions](server-settings.md#acknowledgement-reactions).
+`planner` and `helpdesk` inherit the top-level `claude_config_dir`, `append_system_prompt_file`, `queued_ack_reaction` and `ack_reaction`. The server-wide settings select reply splitting and the default queued and delivered reactions, which a persona's own `queued_ack_reaction` or `ack_reaction` replaces for that persona, or turns off with `false`. **Custom emoji must exist in the Slack workspace before configuration**; `spinthinking` is custom. Ensure the names below are available, or choose available names; see [Acknowledgement reactions](server-settings.md#acknowledgement-reactions).
 
 ```json
 {
@@ -39,16 +39,18 @@ A complete `config.json` in strict mode (`channel_mode` absent, the default), wi
       "permission_prompts": "dm",
       "claude_config_dir": "~/.claude-reviewer",
       "model": "opus", "effort": "high",
-      "reaction_notices": false, "stop_hook_bootstrap": false
+      "reaction_notices": false, "stop_hook_bootstrap": false,
+      "queued_ack_reaction": "eyes", "ack_reaction": false,
+      "append_system_prompt_file": "~/.config/claude-slack-channel-bots/reviewer-prompt.md", "system_prompt_mode": "append"
     },
     {
       "name": "helpdesk", "agent": "claude", "credentials_file": "~/.config/claude-slack-channel-bots/helpdesk-credentials.json",
       "working_directory": "~/projects/helpdesk",
-      "dm": { "enabled": true, "contact": "U0987654321" },
-      "permission_prompts": "dm"
+      "dm": { "enabled": true, "contact": "U0987654321" }, "permission_prompts": "dm"
     }
   ],
-  "port": 3100, "session_restart_delay": 60, "claude_config_dir": "~/.claude-bots",
+  "port": 3100, "session_restart_delay": 60,
+  "claude_config_dir": "~/.claude-bots", "append_system_prompt_file": "~/.config/claude-slack-channel-bots/system-prompt.md",
   "queued_ack_reaction": "beehive", "ack_reaction": "spinthinking",
   "reply_chunk_limit": 3000, "reply_chunk_mode": "newline"
 }
@@ -71,6 +73,10 @@ A complete `config.json` in strict mode (`channel_mode` absent, the default), wi
 | `model` | string | no | none (Claude Code chooses) | The Claude model the persona's instance starts with, such as `opus`, `opus[1m]` or a full model ID, used exactly as written. Per persona only. See [Next-launch settings](#next-launch-settings). |
 | `effort` | string | no | none (Claude Code chooses) | The effort level the persona's instance starts with: `low`, `medium`, `high`, `xhigh` or `max`. Per persona only. See [Next-launch settings](#next-launch-settings). |
 | `reaction_notices` | boolean | no | `true` | Reaction Notice switch for this persona in both modes. Persona-only, with no top-level inheritance. See [Reaction Notices](bots.md#reaction-notices). |
+| `append_system_prompt_file` | string | no | top-level `append_system_prompt_file` | This persona's own system prompt file. It replaces the [server-wide file](server-settings.md#server-wide-settings) for this persona only; the two are never combined. `~` is expanded and the path made absolute, as for the top-level setting. See [Next-launch settings](#next-launch-settings). |
+| `system_prompt_mode` | `"append"` or `"none"` | no | top-level `system_prompt_mode` | This persona's own system prompt mode. `"none"` leaves out both its own and the server-wide file for this persona. See the [server-wide setting](server-settings.md#server-wide-settings). |
+| `queued_ack_reaction` | string or `false` | no | top-level `queued_ack_reaction` | This persona's own queued reaction: an emoji name without colons, or `false` to turn it off for this persona only. When unset, the persona uses the server-wide value. See [Acknowledgement reactions](server-settings.md#acknowledgement-reactions). |
+| `ack_reaction` | string or `false` | no | top-level `ack_reaction` | This persona's own delivered reaction: an emoji name without colons, or `false` to turn it off for this persona only. When unset, the persona uses the server-wide value. See [Acknowledgement reactions](server-settings.md#acknowledgement-reactions). |
 
 `dm` is an object holding `enabled` and `contact`: `"dm": { "enabled": true, "contact": "U0123456789" }`. It applies in both modes.
 
@@ -171,7 +177,7 @@ Choose with [delivery values](#delivery-values) in mind: if two personas each re
 
 ### Next-launch settings
 
-`claude_config_dir` inherits the top-level value unless the persona sets its own; `model` and `effort` are persona-only, without inheritance. Confirmed changes take effect at the [next launch](reload.md#when-next-launch-and-server-wide-changes-take-effect).
+`claude_config_dir`, `append_system_prompt_file`, `system_prompt_mode`, `queued_ack_reaction` and `ack_reaction` can be set on a persona or at the top level. A persona's own value (for a reaction, `false` included) wins; the top-level value is the default for every persona without one. A confirmed `claude_config_dir` change takes effect at the persona's next launch, as below; a confirmed `append_system_prompt_file` or `system_prompt_mode` change, own or inherited, at its next launch with the instance kept, though some conversations get it later (see [Reading the preview](reload.md#reading-the-preview)); a confirmed reaction change at its next launch or the next server start, whichever comes first, with the instance kept (see [When next-launch and server-wide changes take effect](reload.md#when-next-launch-and-server-wide-changes-take-effect)). `model` and `effort` are persona-only, without inheritance.
 
 **`claude_config_dir`** is the Claude config directory the persona's instance launches with (`CLAUDE_CONFIG_DIR`), so each persona can authenticate as a different Claude account. Populate each directory before the persona first launches:
 

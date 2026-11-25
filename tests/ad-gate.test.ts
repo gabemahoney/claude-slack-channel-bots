@@ -142,7 +142,7 @@ import { hostSafeChildEnv, resolveToolDir } from './test-helpers/host-safe-env.t
 
 // --- Fixtures ---
 
-/** The shipped tag's integration scripts: the 33 the gate runs, test-13 and three `-fmk-real-` scripts. */
+/** Representative tag inventory, including both displayed-state fixtures and the renumbered persona gates. */
 const LISTING = [
   'test-0-fmk-harness-self-check.sh', 'test-1-install-startup.sh', 'test-2-dryrun-spawn-skip.sh',
   'test-3-cozempic-restart.sh', 'test-4-resume-dialog.sh', 'test-5-two-personas.sh',
@@ -156,7 +156,7 @@ const LISTING = [
   'test-28-fmk-provenance.sh', 'test-29-invited-channels.sh', 'test-30-state-dir-upgrade.sh',
   'test-31-fmk-ack-burst.sh', 'test-32-fmk-real-order.sh', 'test-33-fmk-real-keys.sh',
   'test-41-fmk-real-codex.sh', 'test-42-fmk-displayed-current.sh', 'test-43-fmk-displayed-legacy.sh',
-  'test-49-fmk-model-effort.sh',
+  'test-49-fmk-model-effort.sh', 'test-70-persona-reactions.sh', 'test-71-fmk-real-memory.sh',
 ]
 
 /** The file name of test-<n> in LISTING. */

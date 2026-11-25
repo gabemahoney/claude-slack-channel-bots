@@ -85,29 +85,63 @@ PY
     fi
 }
 
+# real_config_dir <name>: a new Claude config directory for one persona,
+# SCENARIO_ROOT/claude-config/<name>, with its own copy of real_prepare's
+# onboarding, key approval and settings and no project trust yet (native
+# Claude keeps .claude.json under CLAUDE_CONFIG_DIR). Prints the directory;
+# pass it to real_persona. Call after real_prepare.
+real_config_dir() {
+    require_scenario_home real_config_dir
+    [[ "${1:-}" =~ ^[a-z0-9_]+$ ]] || fail 'real_config_dir takes a persona key'
+    local dir="${SCENARIO_ROOT}/claude-config/$1"
+    [[ -f "${HOME}/.claude.json" && -f "${HOME}/.claude/settings.json" ]] || fail 'real_config_dir runs after real_prepare'
+    mkdir -p "${SCENARIO_ROOT}/claude-config" || fail 'real_config_dir: cannot create the config root'
+    mkdir -m 700 -- "${dir}" || fail "real_config_dir: ${dir} already exists"
+    python3 - "${HOME}" "${dir}" <<'PY' || fail "real_config_dir: cannot prepare ${dir}"
+import json, pathlib, sys
+home, target = (pathlib.Path(p) for p in sys.argv[1:])
+config = json.loads((home / '.claude.json').read_text())
+config['projects'] = {}
+path = target / '.claude.json'
+path.write_text(json.dumps(config))
+path.chmod(0o600)
+(target / 'settings.json').write_text((home / '.claude/settings.json').read_text())
+PY
+    printf '%s\n' "${dir}"
+}
+
 # Creates a persona and exposes REAL_{NAME,KEY,WORK,LABEL,CHANNEL,USER,
-# BOT_USER_ID,BOT_ID}; explicit stub identities support the mention cases.
+# BOT_USER_ID,BOT_ID,CONFIG_DIR}; explicit stub identities support the mention cases.
+# An optional fourth argument, a real_config_dir directory, becomes the persona's
+# claude_config_dir: its trust goes there, and the receipt, delivery and usage
+# helpers read its transcripts from REAL_PROJECTS_<key>, that directory's projects.
 # Call in the current shell so those values and the accumulated config survive.
 # Optional third argument selects an isolated work directory within this scenario.
 real_persona() {
     REAL_NAME="$1"
     REAL_KEY="$(persona_key "${REAL_NAME}")"
+    REAL_CONFIG_DIR="${4:-}"
     REAL_LABEL="${REAL_KEY//_/}"
     REAL_CHANNEL="C0${REAL_LABEL^^}"
     REAL_USER="U0${REAL_LABEL^^}"
     REAL_BOT_USER_ID="U0${REAL_LABEL^^}BOT"
     REAL_BOT_ID="B0${REAL_LABEL^^}"
     REAL_WORK="$(make_workdir "${3:-${REAL_KEY}}")"
-    local creds="${SCENARIO_ROOT}/${REAL_KEY}.credentials.json"
+    local creds="${SCENARIO_ROOT}/${REAL_KEY}.credentials.json" trust="${HOME}/.claude.json"
     printf '%s\n' "${2:-Acknowledge every relayed channel message with exactly OK. Do not use tools unless the message explicitly requests one.}" > "${REAL_WORK}/CLAUDE.md"
     jq -n --arg bot "$(fake_token bot "${REAL_LABEL}")" --arg app "$(fake_token app "${REAL_LABEL}")" \
         '{bot_token:$bot,app_token:$app}' | write_file "${creds}" 600
     jq -cn --arg name "${REAL_NAME}" --arg creds "${creds}" --arg work "${REAL_WORK}" \
-        --arg channel "${REAL_CHANNEL}" --arg user "${REAL_USER}" \
-        '{name:$name,credentials_file:$creds,working_directory:$work,channels:[{id:$channel,delivery:"all"}],dm:{enabled:true,contact:$user},permission_prompts:"dm"}' >> "${REAL_PERSONAS}"
+        --arg channel "${REAL_CHANNEL}" --arg user "${REAL_USER}" --arg config "${REAL_CONFIG_DIR}" \
+        '{name:$name,credentials_file:$creds,working_directory:$work,channels:[{id:$channel,delivery:"all"}],dm:{enabled:true,contact:$user},permission_prompts:"dm"}
+         + (if $config == "" then {} else {claude_config_dir:$config} end)' >> "${REAL_PERSONAS}"
     jq -cn --arg token_label "${REAL_LABEL}" --arg user_id "${REAL_BOT_USER_ID}" --arg bot_id "${REAL_BOT_ID}" --arg channel "${REAL_CHANNEL}" \
         '{suffix:$token_label,label:$token_label,user_id:$user_id,bot_id:$bot_id,memberships:[$channel],auth:"ok",connections:"ok"}' >> "${REAL_TOKENS}"
-    python3 - "${HOME}/.claude.json" "${REAL_WORK}" <<'PY'
+    if [[ -n "${REAL_CONFIG_DIR}" ]]; then
+        trust="${REAL_CONFIG_DIR}/.claude.json"
+        printf -v "REAL_PROJECTS_${REAL_KEY}" '%s' "${REAL_CONFIG_DIR}/projects"
+    fi
+    python3 - "${trust}" "${REAL_WORK}" <<'PY'
 import json,sys
 p,work=sys.argv[1:]
 d=json.load(open(p))
@@ -180,8 +214,9 @@ real_wait_idle() {
     fail "real persona $1 never reached AD waiting (not within ${timeout}s)"
 }
 _real_latency_admission() {
+    local projects="REAL_PROJECTS_$1"
     bun "${REAL_RECEIPTS%/*}/ac76-admission.ts" admission "${SLACK_STATE_DIR}" "$1" \
-        "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "$2" "${SCENARIO_ROOT}" \
+        "${SCENARIO_AD_SHIM_LOG}" "${!projects:-${HOME}/.claude/projects}" "$2" "${SCENARIO_ROOT}" \
         "${SCENARIO_AD_ROOT}/bin/agent-director.real" "${SCENARIO_ROOT}/relaunch-$1.json" "${REAL_CONNECTION_LINE_BASE}"
 }
 real_wait_latency_admission() {
@@ -235,12 +270,13 @@ real_wait_delivery() {
     while (( $# )) && [[ "$1" != -- ]]; do wait+=("$1"); shift; done
     if (( $# )); then shift; assertion=("$@"); fi
     set -- "${wait[@]}"
-    local started last_progress now progress most=0 reason status
+    local started last_progress now progress most=0 reason status projects="REAL_PROJECTS_$1"
+    projects="${!projects:-${HOME}/.claude/projects}"
     started="$(_scenario_now_ms)"
     last_progress="${started}"
     while :; do
         # Progress never substitutes for the complete receipt/FIFO audit.
-        if bun "${REAL_RECEIPTS}" ready "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${2:-}" "${3:-}"; then
+        if bun "${REAL_RECEIPTS}" ready "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${projects}" "${2:-}" "${3:-}"; then
             (( ${#assertion[@]} )) || return 0
             status=0
             "${assertion[@]}" || status=$?
@@ -249,7 +285,7 @@ real_wait_delivery() {
         fi
         now="$(_scenario_now_ms)"
         if (( now - started >= REAL_DELIVERY_MAX_WAIT_S * 1000 )); then reason=overall; break; fi
-        progress="$(bun "${REAL_RECEIPTS}" progress "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${2:-}" "${3:-}")" || progress=''
+        progress="$(bun "${REAL_RECEIPTS}" progress "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${projects}" "${2:-}" "${3:-}")" || progress=''
         if [[ "${progress}" =~ ^[0-9]+$ ]] && (( progress > most )); then
             most="${progress}"
             last_progress="${now}"
@@ -262,15 +298,26 @@ real_wait_delivery() {
     fail "real persona $1 has open/unconfirmed deliveries (${reason} watchdog; receipts=${most}; idle bound=${REAL_DELIVERY_WAIT_S}s; overall bound=${REAL_DELIVERY_MAX_WAIT_S}s)"
 }
 _real_delivery_diagnostic() {
-    local status="${SCENARIO_ROOT}/real-delivery-status.json"
+    local status="${SCENARIO_ROOT}/real-delivery-status.json" projects="REAL_PROJECTS_$1"
     real_ad status --instance-id "$(real_instance "$1")" > "${status}" 2>/dev/null || printf '{}\n' > "${status}"
-    bun "${REAL_RECEIPTS}" diagnostic "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${2:-}" "${3:-}" "${status}" \
+    bun "${REAL_RECEIPTS}" diagnostic "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${!projects:-${HOME}/.claude/projects}" "${2:-}" "${3:-}" "${status}" \
         || echo 'recorded: delivery receipt diagnostic unavailable'
     bun "${SCENARIO_FIXTURES}/real-observations.ts" "${status}" \
         || echo 'recorded: delivery AD diagnostic unavailable'
 }
+real_assert_no_retype() {
+    local projects="REAL_PROJECTS_$1"
+    bun "${REAL_RECEIPTS}" ready "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${!projects:-${HOME}/.claude/projects}" "${2:-}" no-retype \
+        || fail 'real fidelity receipt audit found a retype'
+}
+real_assert_delivery() {
+    local projects="REAL_PROJECTS_$1"
+    bun "${REAL_RECEIPTS}" audit "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${!projects:-${HOME}/.claude/projects}" "${2:-}" "${3:-}" \
+        || fail 'real receipt/order/in-flight audit failed'
+}
 real_assert_latency() {
-    bun "${REAL_RECEIPTS}" latency "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "$2" \
+    local projects="REAL_PROJECTS_$1"
+    bun "${REAL_RECEIPTS}" latency "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${!projects:-${HOME}/.claude/projects}" "$2" \
         || fail 'real AC76 latency audit failed'
 }
 # SR-8 uses a fresh state directory: seed before its first server start. Keep
@@ -482,8 +529,41 @@ real_report() {
         bun "${REAL_RECEIPTS}" report-states "${SLACK_STATE_DIR}" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${REAL_PRIOR_STATES[@]}"
         return "$?"
     fi
+    if compgen -v REAL_PROJECTS_ > /dev/null; then _real_report_roots "$@"; return; fi
     bun "${REAL_RECEIPTS}" report "${SLACK_STATE_DIR}" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "$@" \
         || return 1
+}
+# One report per transcript root (the default and each persona's own config
+# directory), summed into the single tokens and duplicates lines a job reads.
+# A line is printed only when every root's report printed it.
+_real_report_roots() {
+    local dir="${SCENARIO_ROOT}/real-usage" name root n=0 rc=0 roots=("${HOME}/.claude/projects")
+    for name in $(compgen -v REAL_PROJECTS_); do roots+=("${!name}"); done
+    mkdir -p "${dir}" || return 1
+    for root in "${roots[@]}"; do
+        n=$((n+1))
+        bun "${REAL_RECEIPTS}" report "${SLACK_STATE_DIR}" "${SCENARIO_AD_SHIM_LOG}" "${root}" "$@" > "${dir}/${n}" || rc=1
+    done
+    python3 - "${dir}" "${n}" <<'PY' || return 1
+import json, pathlib, sys
+directory, count = pathlib.Path(sys.argv[1]), int(sys.argv[2])
+tokens = {'input': 0, 'output': 0, 'cache_read': 0, 'cache_creation': 0}
+duplicates = token_reports = duplicate_reports = 0
+for n in range(1, count + 1):
+    for line in (directory / str(n)).read_text().splitlines():
+        if line.startswith('tokens: '):
+            token_reports += 1
+            for field, value in json.loads(line[len('tokens: '):]).items():
+                tokens[field] += value
+        elif line.startswith('duplicates: '):
+            duplicate_reports += 1
+            duplicates += int(line[len('duplicates: '):])
+if token_reports == count:
+    print('tokens: ' + json.dumps(tokens, separators=(',', ':')))
+if duplicate_reports == count:
+    print(f'duplicates: {duplicates}')
+PY
+    return "${rc}"
 }
 real_finish() {
     assert_no_server_tmux

@@ -1,15 +1,13 @@
 /**
  * persona-identity.test.ts — persona key rule and derived identifiers.
  *
- * Covers (key rule and fit constraints)(instance ID,
- * tmux name, labels, spawn env, with Claude Code's prompt suggestions off in
- * every persona env; a notice's quoted session and the exact attach
- * target), the `model` and `effort` Start Labels (keys, the model's full
- * SHA-256 digest and the label order), the effective config-dir set (
- * step 5)(persona target resolution),
- * (persona-reference rendering) and (no import side effects),
- * plus the test helper's token matcher (`TOKEN_LIKE` / `isTokenLike`), which
- * `assertNoLeak` applies.
+ * Covers the key rule and its fit constraints, the derived identifiers
+ * (instance ID, tmux name, labels, spawn env, with Claude Code's prompt
+ * suggestions off in every persona env; a notice's quoted session and the
+ * exact attach target), the Persona Prompt File path and its key check,
+ * Start Labels (model SHA-256 and effort), persona target resolution, persona-reference rendering and no import side
+ * effects, plus the test helper's token matcher (`TOKEN_LIKE` /
+ * `isTokenLike`), which `assertNoLeak` applies.
  *
  * Expected keys are literals computed independently from the spec (SHA-256
  * of the UTF-8 name, outside this code base), never by calling personaKey:
@@ -26,7 +24,7 @@
 
 import { afterEach, describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import {
@@ -39,12 +37,12 @@ import {
   AUTOUPDATER_OFF_ENV,
   FEEDBACK_SURVEY_OFF_ENV,
   configDirLabelValue,
-  effectiveClaudeConfigDirs,
   effortLabelValue,
   modelLabelValue,
   personaInstanceId,
   personaKey,
   personaLabels,
+  personaPromptFilePath,
   personaSpawnEnv,
   personaTmuxSessionName,
   quotedPersonaSessionName,
@@ -280,53 +278,33 @@ describe('Start Labels', () => {
 })
 
 // ---------------------------------------------------------------------------
-// Effective config-dir set (step 5)
+// Persona Prompt File path (SR-4.6)
 // ---------------------------------------------------------------------------
 
-describe('effectiveClaudeConfigDirs', () => {
-  test('an empty persona set yields the default dir alone', () => {
-    const home = makeTempDir()
-    expect(effectiveClaudeConfigDirs([], home)).toEqual([join(home, '.claude')])
+describe('personaPromptFilePath', () => {
+  // A state dir that exists nowhere: the helper is string work only.
+  const stateDir = '/nonexistent-state-dir-for-test'
+
+  test.each(['ops_bot', 'ops_bot_5e2526f3', 'e84c538e', personaKey('Z'.repeat(200))])(
+    'key %p gives <state dir>/bot-system-prompt.<key>.md',
+    (key) => {
+      expect(personaPromptFilePath(stateDir, key)).toBe(`${stateDir}/bot-system-prompt.${key}.md`)
+    },
+  )
+
+  test('the path depends only on the key: the same key gives the same file, keys that prefix one another stay apart', () => {
+    expect(personaPromptFilePath(stateDir, 'dev')).toBe(personaPromptFilePath(stateDir, 'dev'))
+    expect(personaPromptFilePath(stateDir, 'dev')).not.toBe(personaPromptFilePath(stateDir, 'dev_2'))
   })
 
-  test('a persona with no dir, an empty dir, ~/.claude and an explicit <home>/.claude are one default entry', () => {
-    const home = makeTempDir()
-    const personas = [
-      {},
-      { claude_config_dir: '' },
-      { claude_config_dir: '~/.claude' },
-      { claude_config_dir: join(home, '.claude') },
-      { claude_config_dir: join(home, '.claude') + '/' },
-    ]
-    expect(effectiveClaudeConfigDirs(personas, home)).toEqual([join(home, '.claude')])
-  })
-
-  test('distinct dirs are de-duplicated after lexical resolution and sorted', () => {
-    const home = makeTempDir()
-    const personas = [
-      { claude_config_dir: join(home, 'zeta') },
-      { claude_config_dir: '~/alpha' },
-      {},
-      { claude_config_dir: join(home, 'x', '..', 'alpha') },
-      { claude_config_dir: join(home, 'zeta') },
-    ]
-    expect(effectiveClaudeConfigDirs(personas, home)).toEqual([
-      join(home, '.claude'),
-      join(home, 'alpha'),
-      join(home, 'zeta'),
-    ])
-  })
-
-  test('no symlink is followed: a link to a dir is its own entry beside the dir', () => {
-    const home = makeTempDir()
-    const target = join(home, 'real-claude')
-    const link = join(home, 'link-claude')
-    mkdirSync(target)
-    symlinkSync(target, link)
-    expect(effectiveClaudeConfigDirs([{ claude_config_dir: link }, { claude_config_dir: target }], home)).toEqual([
-      link,
-      target,
-    ])
+  test.each([
+    ['a traversal', '../escape'],
+    ['a path separator', 'a/b'],
+    ['an upper-case key', 'OpsBot'],
+    ['the empty key', ''],
+    ['a key longer than PERSONA_KEY_MAX_LENGTH', 'a'.repeat(PERSONA_KEY_MAX_LENGTH + 1)],
+  ])('throws for %s, a key failing PERSONA_KEY_RE', (_label, key) => {
+    expect(() => personaPromptFilePath(stateDir, key)).toThrow('personaPromptFilePath: not a persona key')
   })
 })
 

@@ -156,7 +156,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { makeMembershipHarness, membershipPage, SHARED_CHANNEL_IDS } from './test-helpers/shared-channels.ts'
+import { makeMembershipHarness, membershipPage, SHARED_CHANNEL_IDS, _assignFixture, fixtureThreadHybridSince } from './test-helpers/shared-channels.ts'
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
@@ -223,23 +223,7 @@ import {
 import * as previewClauses from '../src/reload-preview-clauses.ts'
 import * as summaryEndingModule from '../src/startup-summary-ending.ts'
 import { startupSummaryEnding, startupSummaryLine, type StartupSummaryCounts } from '../src/session-manager.ts'
-import {
-  CHECK12_LIFT,
-  CHECK12_PANE_STOP,
-  CHECK12_STOP,
-  check12,
-  check12Start,
-  CHECK5_PROMPT_1,
-  CHECK5_PROMPT_2,
-  check7,
-  check8,
-  check9,
-  COMPLETE_FIRST_START,
-  expectOneTag,
-  judgeLimitLines,
-  rawShape,
-  tagAttr,
-} from '../ci-live/checks/channel-checks.ts'
+import { CHECK12_LIFT, CHECK12_PANE_STOP, CHECK12_STOP, check12, check12Start, CHECK5_PROMPT_1, CHECK5_PROMPT_2, check7, check8, check9, COMPLETE_FIRST_START, expectOneTag, judgeLimitLines, rawShape, tagAttr, CHANNEL_CHECKS } from '../ci-live/checks/channel-checks.ts'
 import { personaInterruptCommand, personaTextCommand, sendPersonaText } from '../ci-live/checks/agent-control.ts'
 import { DRY_RUN_IDS, liveIdsFrom, type CheckContext } from '../ci-live/checks/context.ts'
 import type { CheckPromptGuard, PromptExpectation } from '../ci-live/checks/prompt-guard.ts'
@@ -357,7 +341,6 @@ import {
   unclaimedChannelCause as runnerUnclaimedChannelCause,
 } from '../ci-live/checks/invited-checks.ts'
 import { FINAL_CHECKS, hostCheck, PLAN_CHECKS, teardownCheck } from '../ci-live/checks/list.ts'
-import { CHANNEL_CHECKS } from '../ci-live/checks/channel-checks.ts'
 import {
   MEMBERSHIP_READINESS_ROUTE as RUNNER_READINESS_ROUTE,
   MEMBERSHIP_REINSTALL_INCOMPLETE as RUNNER_REINSTALL_INCOMPLETE,
@@ -414,7 +397,6 @@ import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { flat, type HeadingMatch, requiredSection } from './test-helpers/markdown.ts'
 import { stripComments } from './test-helpers/source-audit.ts'
 import { makeReloadHarness } from './test-helpers/reload-harness.ts'
-import { _assignFixture, fixtureThreadHybridSince } from './test-helpers/shared-channels.ts'
 import { BELOW_CLIENT_MIN_VERSION, CLIENT_MIN_VERSION, OLD_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 
 // ---------------------------------------------------------------------------
@@ -3442,7 +3424,7 @@ describe("the test human's createChannel, kick and archive", () => {
 function srcPlan(record: string, config: string) {
   const authority = createSharedChannelAuthority(`${S}/config.json.last-applied`, initialSharedChannelState(Buffer.from(record), loadLive(record)), { home: '/home/testuser', write: () => { throw new Error('preview is read-only') } })
   const reviewed = authority.planReviewed(Buffer.from(config))
-  const plan = buildChangePlan(authority.config(), { kind: 'valid', config: reviewed.config }, { realPath: (p) => p, home: '/home/testuser', dryRun: true, sharedReview: { generation: 0, channels: reviewed.channels } })
+  const plan = buildChangePlan(authority.config(), { kind: 'valid', config: reviewed.config }, { realPath: (p) => p, dryRun: true, sharedReview: { generation: 0, channels: reviewed.channels } })
   if (!plan.valid) throw new Error('the scripted config is invalid')
   return plan
 }
@@ -3469,7 +3451,7 @@ function worldAuthority(world: ReloadWorld) {
 function worldPlan(world: ReloadWorld) {
   const authority = worldAuthority(world)
   const reviewed = authority.planReviewed(Buffer.from(world.config))
-  const plan = buildChangePlan(authority.config(), { kind: 'valid', config: reviewed.config }, { realPath: p => p, home: '/home/testuser', dryRun: true, sharedReview: { generation: authority.operatorIntent().generation, channels: reviewed.channels } })
+  const plan = buildChangePlan(authority.config(), { kind: 'valid', config: reviewed.config }, { realPath: p => p, dryRun: true, sharedReview: { generation: authority.operatorIntent().generation, channels: reviewed.channels } })
   if (!plan.valid) throw new Error('the scripted shared configuration is invalid')
   return plan
 }
@@ -4661,7 +4643,6 @@ describe('expected texts match the package', () => {
       unchanged: [],
       settings: sized(counts.settings),
       noEffectiveChange: false,
-      configDirsChanged: false,
     }
     expect(appliedLine(c)).toBe(renderAppliedLogLine(plan, `${S}/config.json.last-applied`))
   })
@@ -4787,7 +4768,7 @@ describe('expected texts match the package', () => {
     expect(invitedRecordedLine(C_NAME)).toContain('permission_prompts changed: applied in place immediately')
     const plan: ValidChangePlan = {
       valid: true, added: [], removed: [], destructive: [], inPlace: [], credentials: [], nextLaunch: [], unchanged: [], settings: [],
-      noEffectiveChange: true, configDirsChanged: false,
+      noEffectiveChange: true,
     }
     expect([NO_EFFECTIVE_CHANGE_PREVIEW]).toEqual(renderPreviewLines(plan))
     expect(NO_EFFECTIVE_CHANGE_PREVIEW).toStartWith(`${PENDING_PREVIEW_TITLE} ${NO_EFFECTIVE_CHANGE}:`)

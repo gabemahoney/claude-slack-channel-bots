@@ -66,8 +66,11 @@
  * working directory anchors the configuration. Then the package's
  * agent-director startup gate (`runAgentDirectorStartupGate`, which installs
  * the client), whose refusal is reported as a DRIVER_FAIL line in place of
- * the gate's own exit and log entry, and the outage state
- * (`initOutageState`, its persona notice logged to stderr only). No latch,
+ * the gate's own exit and log entry, the outage state
+ * (`initOutageState`, its persona notice logged to stderr only), and the
+ * package's launch prompt preparer (`createLaunchPromptPreparer`) over the
+ * one-persona configuration, installed with `setSystemPromptPreparer`, its
+ * lines on stderr. No latch,
  * notifier, retry timer or pre-launch hook is installed.
  *
  * FORCED CALLS AND OUTPUT CONTRACT
@@ -283,11 +286,25 @@ async function preparePersona(context: ForcedCallContext): Promise<PreparedPerso
       console.error(`[${DRIVER_NAME}] outage-notice persona=${noticeKey}: ${text}`)
     },
   })
-  // b.omv SR-7.2: the integration driver installs the daemon's launch gate.
-  const preparePrompt = await packageFunction<(config: unknown, stateDir: string) => string>(context, 'bot-system-prompt.ts', 'prepareBotSystemPrompt')
+  // b.omv SR-7.2: the integration driver installs the daemon's launch gate,
+  // the package's own launch prompt preparer.
+  const createLaunchPrompt = await packageFunction<(deps: object) => (persona: unknown) => readonly string[]>(
+    context,
+    'bot-system-prompt.ts',
+    'createLaunchPromptPreparer',
+  )
   const stateDir = await packageFunction<() => string>(context, 'config.ts', 'resolveServerStateDir')
-  const installPromptGate = await packageFunction<(prepare: (key: string) => void) => void>(context, 'session-manager.ts', 'setSystemPromptPreparer')
-  installPromptGate(() => { preparePrompt(config, stateDir()) })
+  const installPromptGate = await packageFunction<(prepare: (persona: unknown) => readonly string[]) => void>(
+    context,
+    'session-manager.ts',
+    'setSystemPromptPreparer',
+  )
+  installPromptGate(createLaunchPrompt({
+    appliedConfig: () => config,
+    stateDir: stateDir(),
+    removeLegacyReplyHooks: () => {},
+    log: (line: string) => console.error(line),
+  }))
   return { persona, config, key }
 }
 

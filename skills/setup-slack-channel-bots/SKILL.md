@@ -347,6 +347,10 @@ Code's own choice for `model` and `effort`.
   (`--console` for a Console account.) If a persona doesn't come up because
   its `claude_config_dir` can't be resolved, point to the debugging skill's
   `persona-config-dir-unresolvable` entry.
+- **`queued_ack_reaction`** / **`ack_reaction`**: the persona's own queued or
+  delivered reaction, an emoji name, or `false` to turn that reaction off for
+  this persona; unset uses the server-wide value (Step 6). See
+  `docs/configuration.md`'s `### Persona fields`.
 - **`stop_hook_bootstrap`**: boolean compatibility setting; `false` turns Slack
   reply reminders off for this persona. Confirmed changes apply immediately
   and keep its running session. See [Slack reply reminders](../../docs/bots.md#slack-reply-reminders).
@@ -412,7 +416,10 @@ in each persona's Slack workspace, including when using the defaults: queued
 `beehive`, delivered `spinthinking`. **Custom emoji must exist in the Slack
 workspace before configuring them.** `spinthinking` is custom. If a name is
 unavailable, have the operator add it in Slack or choose an available name.
-Both settings require a server start after confirmation; see
+A confirmed change to either setting reaches each persona that doesn't set its
+own value, at its next launch or the next server start, whichever comes first
+(a plain `stop` and `start`
+applies it; no `clean_restart` is needed); see
 [Acknowledgement reactions](../../docs/server-settings.md#acknowledgement-reactions).
 
 The channel-mode switch, `channel_mode`, is a server-wide setting
@@ -423,14 +430,17 @@ checks the rules with it. Never set or change it here.
 
 ### Step 7 — System prompt for the personas
 
-`append_system_prompt_file` names a file appended to every persona's system
-prompt. Without one, a persona may answer in its terminal, which nobody sees,
-instead of in Slack.
+The top-level `append_system_prompt_file` names the server-wide file, appended
+to the system prompt of every persona that sets none of its own. Without one, a
+persona may answer in its terminal, which nobody sees, instead of in Slack.
 
 1. Read the template, `<package-root>/skills/EXAMPLE_CLAUDE.md`, and show it to
    the operator.
-2. Ask what the personas should do. The file is shared by every persona, so
-   keep persona-specific instructions in each working directory's `CLAUDE.md`.
+2. Ask what the personas should do. Keep persona-specific instructions in each
+   working directory's `CLAUDE.md`, or give that persona its own
+   `append_system_prompt_file` in its persona entry, which replaces the
+   server-wide file for it and is not added to it (see `docs/configuration.md`'s
+   `### Persona fields`).
 3. Write `$STATE_DIR/system-prompt.md` from the template, keeping its
    Communication and persona sections and adapting its Role section to the
    operator's answer.
@@ -444,7 +454,8 @@ including to answer through the Slack `reply` tool, the operator can set
 `append_system_prompt_file` is ignored. If the operator skips this step, warn
 them that personas may not answer in Slack.
 
-Both are server-wide settings (Step 10 says when they take effect).
+Both are server-wide defaults, which a persona may override with its own
+value. Step 10 says when a change takes effect.
 
 ---
 
@@ -538,16 +549,14 @@ from the top level, also apply immediately to reminder checks and keep the
 running session; no restart is needed. A confirmed `claude_config_dir` change
 takes effect at each affected persona's next launch.
 
-Most other server-wide changes, such as `port`, are recorded when confirmed
-and take effect at the next server start. See `docs/reload.md`'s
-`## When next-launch and server-wide changes take effect` for these and the
-CLI timeout exceptions. `append_system_prompt_file` and `system_prompt_mode` from Step 7
-are part of the agent-director template the server registers once, at start.
-On a running server, a confirmation doesn't change that template: every
-persona, including one the same change adds, keeps launching with the system
-prompt settings the server started with. So whenever Step 7 changed anything
-on a running server, the operator waits for the `reload-applied` line, then
-runs:
+A change to most other server-wide settings, such as `port`, is recorded when
+confirmed and takes effect at the next server start (Step 6 says when the
+reactions do; `docs/reload.md` `## When next-launch and server-wide
+changes take effect`). On a running server, a confirmed change to
+`append_system_prompt_file` or `system_prompt_mode` from Step 7 reaches each
+persona it affects at that persona's next launch, its instance kept; a persona
+the same change adds launches with it. To carry it out sooner, the operator
+waits for the `reload-applied` line, then runs:
 
 ```bash
 claude-slack-channel-bots clean_restart --server
@@ -608,9 +617,13 @@ Report:
 - settings.json orphan legacy hooks: none, or found (needs cleanup).
 - The next action from Step 10: start the server, or read and confirm
   `config.json.pending`. On a running server where Step 7 changed
-  `append_system_prompt_file`, the system-prompt file or `system_prompt_mode`,
-  add: after `reload-applied`, run `claude-slack-channel-bots clean_restart --server`
-  from a terminal.
+  `append_system_prompt_file` or `system_prompt_mode`, add: each affected
+  persona gets it at its next launch; to carry it out sooner, after
+  `reload-applied`, the operator runs `claude-slack-channel-bots clean_restart --server`.
+  Where Step 7 only edited the prompt file's text, nothing is pending: the edit
+  reaches each persona using that file at its next launch (a resumed
+  conversation only with `fresh_system_prompt` `true`), and `clean_restart --server`
+  carries it out sooner.
 - How to confirm each new persona came up (Step 10).
 
 If a persona doesn't come up or doesn't answer, point the operator to

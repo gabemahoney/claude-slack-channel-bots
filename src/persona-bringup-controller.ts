@@ -28,7 +28,7 @@
  *   a reopen of a running persona, or in a Web API call of a running persona,
  * ; its instance is left running). Not retried: it recovers only
  * through a confirmed change to its credentials file, which
- *   the apply brings up afresh (`persona-lifecycle.ts`, step 6).
+ *   the apply brings up afresh (`persona-lifecycle.ts`, step 5).
  * - `retrying`: Slack-unreachable (retried by the connection manager on its
  * own per-persona timer, the schedule), directory-broken, or held
  *   for an unresolvable claude_config_dir (below).
@@ -321,7 +321,7 @@ export type PersonaCredentialsChangeResult =
    * cause. The change stays pending.
    */
   | { kind: 'failed'; cause: string }
-  /** Broken by its credentials now: not changed here; the apply brings it up afresh (step 6). */
+  /** Broken by its credentials now: not changed here; the apply brings it up afresh (step 5). */
   | { kind: 'credentials-broken' }
   /**
    * Nothing done: dry run, a persona unknown, cancelled or no longer applied,
@@ -339,7 +339,7 @@ export type PersonaCredentialsChangeResult =
  * Slack is unreachable or its directory is unusable, or broken for another
  * reason, is not. Such a persona recovers only through a confirmed change to
  * its credentials file, which the apply brings up rather than reconnects
- * (step 6). Pure.
+ * (step 5). Pure.
  */
 export function isCredentialsBroken(state: Pick<PersonaBringUpState, 'outcome' | 'causes'> | undefined): boolean {
   if (state?.outcome !== 'broken') return false

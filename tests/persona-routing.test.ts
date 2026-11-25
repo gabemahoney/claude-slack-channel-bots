@@ -1,4 +1,4 @@
-import { _assignFixture, fixtureThreadHybridSince } from './test-helpers/shared-channels.ts'
+import { _assignFixture, fixtureThreadHybridSince, configBytes, makeSharedAuthority, makeMembershipHarness, membershipPage, sharedRecoveryRequest } from './test-helpers/shared-channels.ts'
 /** Durable intake of Slack messages and reactions, and of other personas' react-tool reactions: decision wiring, persona isolation, ack boundary and immutable preparation. */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
@@ -10,11 +10,10 @@ import { createPersonaRouting, type AckTiming, type BotToolReactionInput } from 
 import { durableWriteFileSync, DurableWriteUnsyncedError } from '../src/atomic-write.ts'
 import { buildTagParts, NAME_LOOKUP_TIMEOUT_MS, TAG_MAX_BYTES, TAG_MAX_BYTES_MACOS } from '../src/tag-wrapper.ts'
 import { createDeliveryPreparation } from '../src/delivery-intake.ts'
-import type { AcceptedRecord, PostHoldField, QueueEvent } from '../src/delivery-queue.ts'
-import { QUEUE_GROUP_COMMIT_MAX } from '../src/delivery-queue.ts'
+import { type AcceptedRecord, type PostHoldField, type QueueEvent, QUEUE_GROUP_COMMIT_MAX, type QueueRecord, type ReactionAcceptedInput, type ReactionAcceptedRecord, type ReplyReminderQueue } from '../src/delivery-queue.ts'
 import { createDeliveryReporting, MESSAGE_NOT_SAVED, buildMessageNotSavedNotice } from '../src/delivery-notices.ts'
 import { createOriginalConversationPoster } from '../src/notice-correction.ts'
-import { renderPersonaRef } from '../src/persona-identity.ts'
+import { renderPersonaRef, personaKey } from '../src/persona-identity.ts'
 import { formatPersonaNotice } from '../src/persona-notifier.ts'
 import { buildThreadMemoryChangedWhileStoppedNotice } from '../src/thread-memory-reports.ts'
 import { LIVENESS_READING_DEAD_ENDED } from '../src/liveness-reading.ts'
@@ -24,27 +23,24 @@ import { durableIo, heldStep } from './test-helpers/durable-io.ts'
 import { outputDuringAsync } from './test-helpers/slack-logger-probes.ts'
 import { makeRestartDeps, makeRoutingHarness, observedMembership, resetRoutingState, NEVER_FIRE_RESTART_DELAY_S, type RoutingHarness, type RoutingHarnessOptions } from './test-helpers/persona-routing-harness.ts'
 import { asWebClient, broadcastText, makeAppMention, makeChannelMessage, makeDm, makeGroupDmMessage, makeBotMessage, makeOwnFileShare, makeReaction, makeWebhookPost, makeStubSlack, makeDeferredWebApiCall, makeMembershipEvent, mentionText, ENVELOPE_FLAG_FORMS, type EnvelopeOverrides, type OwnFileShareOptions, type SlackEvent } from './test-helpers/slack-stub.ts'
-import type { ChannelMode, Persona } from '../src/config.ts'
+import { type ChannelMode, type Persona } from '../src/config.ts'
 import type { MembershipReading } from '../src/channel-membership.ts'
 import type { PersonaEventProvenance } from '../src/persona-connections.ts'
-import type { QueueRecord, ReactionAcceptedInput, ReactionAcceptedRecord, ReplyReminderQueue } from '../src/delivery-queue.ts'
 import { buildBotToolReactionErrorLine, buildBotToolReactionStoreFailedLine, buildReactionAckFailedLine, buildReactionDroppedLine, buildReactionEventErrorLine, buildReactionPreparationFailedLine, buildReactionReceivedLine, buildReactionStoreFailedLine, REACTION_RECEIVED, type ReactionDroppedInput } from '../src/reaction-intake-diagnostics.ts'
 import { describeSlackCallFailure } from '../src/persona-connection-errors.ts'
-import { personaKey } from '../src/persona-identity.ts'
 import { assertNoLeak, LEAK_SENTINEL, REDACTED_SENTINEL_TAIL, sentinelInMessage, writtenFile } from './test-helpers/credentials.ts'
-import { fixedRecord as queueFixedRecord, deliveredRecord, readQueue, seedQueue, slackInput, injectedInput, queuePath, memoryHold, postHold } from './test-helpers/delivery-queue.ts'
+import { fixedRecord as queueFixedRecord, deliveredRecord, readQueue, seedQueue, slackInput, injectedInput, queuePath, memoryHold, postHold, makeQueue, withoutItemIds, reactionFields } from './test-helpers/delivery-queue.ts'
 import { OWN_ROOT_CLOCK_SKEW_MS, THREAD_REPLY_HOLD_MS } from '../src/delivery-constants.ts'
 import { createChannelDeliveryStore } from '../src/channel-delivery.ts'
-import { configBytes, makeSharedAuthority, makeMembershipHarness, membershipPage, sharedRecoveryRequest } from './test-helpers/shared-channels.ts'
 import { makeReloadHarness } from './test-helpers/reload-harness.ts'
 import { formatPersonaDiagnostic, PERSONA_OPEN_CHANNEL, openChannelCause, PERSONA_THREAD_STAMP_UNDECIDED, threadStampUndecidedCause } from '../src/persona-diagnostics.ts'
 import { createPersonaEpisodes } from '../src/persona-episodes.ts'
 import { makeMultiPersonaConfig, type PersonaSpec } from './test-helpers/persona-config.ts'
-import { makeQueue, withoutItemIds } from './test-helpers/delivery-queue.ts'
 import { initRestart, isRestartPendingOrActive } from '../src/restart.ts'
 import { createQueuedAckCallback, createDeliveryAckCallback } from '../src/ack-tracker.ts'
 import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
 import { THREAD_CHANNELS, THREAD_ROOTS, THREAD_TIME, joinRecord, readThreads, slackTsOfMs, threadPath, threadFsControls, seedThreads, threadHeader, threadConfig } from './test-helpers/thread-memory.ts'
+import { recordReactionsInForce } from '../src/reactions-in-force.ts'
 const CA = 'C0TEST001', CB = 'C0TEST002', CS = 'C0SHARED1', CX = 'C0OTHER01'
 let dir: string; let harnesses: RoutingHarness[]
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'routing-queue-')); harnesses = []; resetRoutingState() })
@@ -64,7 +60,7 @@ function harness(opts: Parameters<typeof makeRoutingHarness>[2] = {}) {
 // Actual shared projection plus explicit current positives for the low-level
 // queue tests. Neither the selector nor the intake algorithm is replaced.
 function selectionInputs(config: ReturnType<typeof makeMultiPersonaConfig>, channels: string[]) {
-  const input = { ...config, personas: config.personas.map(({ key, index, ...p }) => p) }
+  const input = { ...config, personas: config.personas.map(({ key, index, own_settings, ...p }) => p) }
   const store = createChannelDeliveryStore(makeSharedAuthority(dir, input))
   return { getChannelDelivery: () => store, membership: observedMembership(Object.fromEntries(config.personas.map(p => [p.key, channels]))) }
 }
@@ -140,6 +136,33 @@ describe.each(['strict', 'open'] as const)('%s Memory Hold routing', mode => {
     await h.queue.resolveHolds('alpha', [{ seq, outcome, at: h.threads!.memory.clock('alpha') }])
     return h.queue.item('alpha', seq)!
   }
+
+  test.each(['alpha_queue', false] as const)('serial fanout captures each persona reaction; a held %s stays stamped through a reaction change and release', async queued => {
+    const { h, received, settleFeedback } = await unreadable()
+    recordReactionsInForce({ key: 'alpha', queued_ack_reaction: queued, ack_reaction: false })
+    recordReactionsInForce({ key: 'beta', queued_ack_reaction: 'beta_queue', ack_reaction: false })
+    const event = reply({ text: `${mentionText(h.p('beta').stub.identity.botUserId)} beta can take this now` })
+    await h.receive(event)
+    await settleFeedback()
+    const fields = queued === false ? { queued_ack_reaction_off: true } : { queued_ack_reaction: queued }
+    expect(h.order.filter(line => line === 'ack')).toEqual(['ack'])
+    expect(h.queued('alpha')[0]!.hold?.state).toBe('unresolved')
+    expect(reactionFields(h.queued('alpha')[0]!.accepted)).toEqual(fields)
+    expect(reactionFields(readQueue(dir).find(record => record.kind === 'accepted')!)).toEqual(fields)
+    expect(reactionFields(h.queued('beta')[0]!.accepted)).toEqual({ queued_ack_reaction: 'beta_queue' })
+    expect(h.p('alpha').stub.calls.reactionsAdd).toEqual([])
+    expect(h.p('beta').stub.calls.reactionsAdd).toEqual([{ channel: A, timestamp: event.ts as string, name: 'beta_queue' }])
+    expect(received.map(item => item.key)).toEqual(['beta'])
+
+    recordReactionsInForce({ key: 'alpha', queued_ack_reaction: 'changed_queue', ack_reaction: 'changed_ack' })
+    await h.releaseHeld('alpha', await resolve(h, 'released'), 'live')
+    await settleFeedback()
+    expect(reactionFields(h.queued('alpha')[0]!.accepted)).toEqual(fields)
+    expect(reactionFields(readQueue(dir).find(record => record.kind === 'accepted')!)).toEqual(fields)
+    expect(h.p('alpha').stub.calls.reactionsAdd).toEqual(queued === false ? [] : [{ channel: A, timestamp: event.ts as string, name: queued }])
+    expect(received.map(item => item.key)).toEqual(['beta', 'alpha'])
+    expect(h.queued('alpha')[0]!.fixed).toBeDefined()
+  })
 
   test('stores the exact hold before ack and notifies its resolver only after ack, without post-ack work', async () => {
     const { h, received, events } = await unreadable({ sessions: [] }), t = h.threads!
@@ -3603,5 +3626,99 @@ describe('reaction intake', () => {
       expect(await h.receiveBotToolReaction('alpha', input)).toStrictEqual({ status: 'stored', seq: 2 })
       expect(h.queued('alpha')[1]!.accepted).toMatchObject({ channel: CS, message_ts: '1700000000.000999', ts: '1700000099.000999', emoji: 'tada', user: 'U0OTHERBOT', mode: 'open', reactor_persona_name: RENAMED })
     })
+  })
+})
+
+describe('per-persona Queued Reaction In Force at intake', () => {
+  // alpha's own Queued Reaction is an emoji, beta's is Off, and the server-wide value differs from both.
+  const SERVER_WIDE = 'server_wide_queue'
+  const specs = () => [
+    { name: 'alpha', channels: [{ id: CS, delivery: 'all' as const }], dm: { enabled: true }, queued_ack_reaction: 'alpha_queue' },
+    { name: 'beta', channels: [{ id: CS, delivery: 'all' as const }], dm: { enabled: true }, queued_ack_reaction: false as const },
+  ]
+  function reactionHarness(mode: ChannelMode = 'strict') {
+    const h = makeRoutingHarness(specs(), dir, {
+      membership: observedMembership({ alpha: [CS, CX], beta: [CS, CX] }),
+      restartDelayS: NEVER_FIRE_RESTART_DELAY_S, mode, overrides: { queued_ack_reaction: SERVER_WIDE },
+    })
+    if (mode === 'open') for (const { persona } of h.all) {
+      const store = h.channelDelivery!
+      _assignFixture(store.authority, persona.key, store.incarnation(persona.key)!, CX, 'mentions', store.authority.revision, fixtureThreadHybridSince(store.authority.snapshot()))
+    }
+    harnesses.push(h); return h
+  }
+  /** One message both personas accept: shared `all` channel, both mentioned in an unconfigured channel (open), or a DM. */
+  function bothEvent(h: RoutingHarness, mode: ChannelMode, conversation: 'channel' | 'dm'): SlackEvent {
+    if (conversation === 'dm') return makeDm({ text: 'direct' })
+    if (mode === 'strict') return makeChannelMessage({ channel: CS, text: 'both' })
+    return makeChannelMessage({ channel: CX, text: `${mentionText(h.p('alpha').stub.identity.botUserId)} ${mentionText(h.p('beta').stub.identity.botUserId)} both` })
+  }
+  /** Persona `key`'s accepted journal lines as the bytes on disk parse, with no schema check. */
+  const acceptedLines = (key: string) => readFileSync(queuePath(dir, key), 'utf8').split('\n').filter(Boolean)
+    .map(line => JSON.parse(line) as Record<string, unknown>).filter(r => r.kind === 'accepted' && !('compact' in r))
+  /** Persona `name`'s one accepted record has exactly `fields`, in memory and on disk, and every accepted line's name is a non-empty string or absent. */
+  function expectStored(h: RoutingHarness, name: string, fields: Record<string, unknown>) {
+    const key = h.p(name).persona.key
+    expect(h.queued(name)).toHaveLength(1)
+    expect(reactionFields(h.queued(name)[0]!.accepted)).toStrictEqual(fields)
+    const lines = acceptedLines(key)
+    expect(lines.map(reactionFields)).toStrictEqual([fields])
+    for (const line of lines) if ('queued_ack_reaction' in line) expect(typeof line.queued_ack_reaction === 'string' && line.queued_ack_reaction.trim() !== '').toBe(true)
+    expect(readQueue(dir, key).filter(r => r.kind === 'accepted')).toHaveLength(1)
+  }
+
+  test.each([
+    ['strict', 'channel'], ['open', 'channel'], ['strict', 'dm'], ['open', 'dm'],
+  ] as const)('one message fanned out to an emoji persona and an Off persona stores each its own value (%s mode, %s)', async (mode, conversation) => {
+    const h = reactionHarness(mode)
+    await h.receive(bothEvent(h, mode, conversation))
+    expect(h.order.filter(s => s === 'ack')).toEqual(['ack'])
+    expectStored(h, 'alpha', { queued_ack_reaction: 'alpha_queue' })
+    expectStored(h, 'beta', { queued_ack_reaction_off: true })
+    expect(readFileSync(queuePath(dir, h.p('beta').persona.key), 'utf8')).not.toContain('"queued_ack_reaction"')
+  })
+
+  test('a recorded Reactions In Force wins over a differing applied persona at intake', async () => {
+    const h = reactionHarness()
+    recordReactionsInForce({ key: h.p('alpha').persona.key, queued_ack_reaction: false, ack_reaction: 'alpha_done' })
+    recordReactionsInForce({ key: h.p('beta').persona.key, queued_ack_reaction: 'beta_recorded', ack_reaction: false })
+    await h.receive(bothEvent(h, 'strict', 'channel'))
+    expectStored(h, 'alpha', { queued_ack_reaction_off: true })
+    expectStored(h, 'beta', { queued_ack_reaction: 'beta_recorded' })
+  })
+
+  test('a duplicate keeps what the retained record stored after the Reactions In Force change', async () => {
+    const h = reactionHarness()
+    const event = bothEvent(h, 'strict', 'channel')
+    await h.receive(event)
+    recordReactionsInForce({ key: h.p('alpha').persona.key, queued_ack_reaction: false, ack_reaction: false })
+    recordReactionsInForce({ key: h.p('beta').persona.key, queued_ack_reaction: 'beta_later', ack_reaction: false })
+    await h.receive(event)
+    expect(h.order.filter(s => s === 'ack')).toEqual(['ack', 'ack'])
+    expectStored(h, 'alpha', { queued_ack_reaction: 'alpha_queue' })
+    expectStored(h, 'beta', { queued_ack_reaction_off: true })
+  })
+
+  test('partial-fanout retry keeps the retained record and stores the newly accepted persona its current value', async () => {
+    const queue = await makeQueue(dir)
+    const config = makeMultiPersonaConfig(specs(), dir, { queued_ack_reaction: SERVER_WIDE })
+    const authority = makeSharedAuthority(dir, { personas: config.personas.map(({ key, index, own_settings, ...p }) => p) })
+    const choices = createChannelDeliveryStore(authority)
+    let failing = true
+    const routing = createPersonaRouting({ getChannelDelivery: () => choices, membership: observedMembership({ alpha: [CS], beta: [CS] }), getPersonaConfig: () => config, getBotIdentity: () => ({ botUserId: 'U0BOT001', botId: 'B0BOT001' }), archive: () => {}, log: () => {}, prepare: async () => {},
+      queue: { ...queue, accept: async (key, input) => key === 'beta' && failing ? { status: 'failed', error: new Error('EIO') } : queue.accept(key, input) } })
+    try {
+      const event = makeChannelMessage({ channel: CS })
+      await routing.receive(event, () => {}, ['alpha', 'beta'])
+      expect(queue.items('beta')).toEqual([])
+      recordReactionsInForce({ key: 'alpha', queued_ack_reaction: false, ack_reaction: false })
+      recordReactionsInForce({ key: 'beta', queued_ack_reaction: 'beta_later', ack_reaction: false })
+      failing = false
+      await routing.receive(event, () => {}, ['alpha', 'beta'])
+      for (const [key, fields] of [['alpha', { queued_ack_reaction: 'alpha_queue' }], ['beta', { queued_ack_reaction: 'beta_later' }]] as const) {
+        expect(queue.items(key).map(i => reactionFields(i.accepted))).toStrictEqual([fields])
+        expect(acceptedLines(key).map(reactionFields)).toStrictEqual([fields])
+      }
+    } finally { await queue.stop() }
   })
 })

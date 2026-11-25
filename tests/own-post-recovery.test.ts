@@ -14,7 +14,7 @@ import { buildThreadMemoryJoinsLostLine, buildThreadMemoryJoinsLostNotice } from
 import { assertNoLeak, LEAK_SENTINEL, writtenFile } from './test-helpers/credentials.ts'
 import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
 import { queuePath, readQueue } from './test-helpers/delivery-queue.ts'
-import { makeReloadHarness, TEMPLATE_REFRESH_KEY, type ReloadHarness, type ReloadRun, type ReloadRunOptions } from './test-helpers/reload-harness.ts'
+import { makeReloadHarness, type ReloadHarness, type ReloadRun, type ReloadRunOptions } from './test-helpers/reload-harness.ts'
 import { membershipPage, SHARED_CHANNEL_IDS } from './test-helpers/shared-channels.ts'
 import { makeChannelMessage, makeDeferredWebApiCall, makeDm, makeMembershipEvent, makeOwnFileShare, makePagedThread, mentionText, slackFileId, stubOpenedDmId, type PagedMessageSpec, type SlackEvent, type WebApiOutcome } from './test-helpers/slack-stub.ts'
 import { readThreads, threadFsControls, threadPath, THREAD_ROOTS } from './test-helpers/thread-memory.ts'
@@ -422,7 +422,7 @@ describe.each(['strict', 'open'] as const)('%s own-post crash recovery', mode =>
     await run.ticks.tick()
     expect(run.since(preview).lifecycle).toEqual([])
     // Both original page responses stay held across the confirmed removal.
-    const cp = run.checkpoint(), timeline = run.lifecycle.applyTimeline.length
+    const cp = run.checkpoint(), timeline = run.lifecycle.timeline.length
     const sibling = {
       session: run.session('bravo'), socket: run.stub('bravo').socket,
       client: run.connections.clientFor('bravo'),
@@ -441,11 +441,9 @@ describe.each(['strict', 'open'] as const)('%s own-post crash recovery', mode =>
     expect(run.appliedKeys()).toEqual(['bravo'])
     expect(run.since(cp).lifecycle).toEqual([
       { op: 'teardown', key: 'alpha', via: 'apply' },
-      { op: 'template-refresh', key: TEMPLATE_REFRESH_KEY, via: 'apply', refresh: { kind: 'refreshed', path: expect.any(String) } },
     ])
-    expect(run.lifecycle.applyTimeline.slice(timeline)).toEqual([
+    expect(run.lifecycle.timeline.slice(timeline)).toEqual([
       { op: 'teardown', key: 'alpha', phase: 'start' }, { op: 'teardown', key: 'alpha', phase: 'settled' },
-      { op: 'template-refresh', key: TEMPLATE_REFRESH_KEY, phase: 'start' }, { op: 'template-refresh', key: TEMPLATE_REFRESH_KEY, phase: 'settled' },
     ])
     expect(run.composition!.calls.slice(sibling.compositionCalls).filter(([, key]) => key === 'bravo')).toEqual([])
     expect(run.session('bravo')).toBe(sibling.session)

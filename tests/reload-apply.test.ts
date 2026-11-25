@@ -1,25 +1,22 @@
-import { _assignFixture, fixtureThreadHybridSince } from './test-helpers/shared-channels.ts'
-import { activationRecord, applicationState } from './test-helpers/shared-channels.ts'
+import { _assignFixture, fixtureThreadHybridSince, activationRecord, applicationState, membershipPage, deliveryAttempt, holdsLifetime, expectCurrent, expectSuperseded } from './test-helpers/shared-channels.ts'
 import { THREAD_ROOTS, threadPath, threadFsControls, readThreads } from './test-helpers/thread-memory.ts'
-import { THREAD_MEMORY_RETRY_MIN_MS } from '../src/delivery-constants.ts'
+import { THREAD_MEMORY_RETRY_MIN_MS, RETYPE_BACKOFF_MS } from '../src/delivery-constants.ts'
 import { buildThreadMemoryNotSavedNotice } from '../src/thread-memory-reports.ts'
 import * as nodeFs from 'node:fs'
-import { membershipPage, deliveryAttempt, holdsLifetime, expectCurrent, expectSuperseded } from './test-helpers/shared-channels.ts'
 import { buildOperatorAssignment } from '../src/reload-request.ts'
 import { reviewOutcomeLine } from '../src/reload-review.ts'
 import { parseSharedChannelState, sharedAppliedConfig } from '../src/shared-channels.ts'
 import { REPLY_TOOL_ALLOW_RULE } from '../src/agent-director-template.ts'
 import { createHash } from 'node:crypto'
-import { injectedInput, queuePath, readQueue, slackInput, sentRecord, deliveredRecord } from './test-helpers/delivery-queue.ts'
-import { RETYPE_BACKOFF_MS } from '../src/delivery-constants.ts'
+import { injectedInput, queuePath, readQueue, slackInput, sentRecord, deliveredRecord, reactionFields } from './test-helpers/delivery-queue.ts'
 import { describeThrownValue } from '../src/persona-connection-errors.ts'
 import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
 import { createReplyReminders, REPLY_TOOL_PREALLOWED_LABEL, type ReplyReminders } from '../src/reply-reminder.ts'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
 import { IDLE_PANE } from './test-helpers/working-row-panes.ts'
 import { botSystemPromptPath } from '../src/bot-system-prompt.ts'
-import { resolveServerStateDir } from '../src/config.ts'
-import { readPersonaOwnRow } from '../src/session-manager.ts'
+import { resolveServerStateDir, type ChannelMode, type DeliveryMode, type PersonaConfigInput, type PersonaInput, DEFAULT_ACK_REACTION, DEFAULT_QUEUED_ACK_REACTION, type PersonaReaction } from '../src/config.ts'
+import { readPersonaOwnRow, ensureOldLifeWait, LIVE_ROW_START_NOT_INSTALLED, noteOldLifeRowRead, OLD_LIFE_ROW_READ_NO_ROW, oldLifeHoldEndRetryLine, personaConfigDirLabelValue, readPersonaRowState, retiredKeyReadingOf, RETRY_ROW_READ_SITE, REUSE_RECORDED_SINCE_RECORDED_AGAIN, reuseRecordedInFlightLine, SPAWN_ACTION_FRESH_RETIRED, spawnForPersona } from '../src/session-manager.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 useImmediateTypingLifecycle()
 
@@ -27,8 +24,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { existsSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 
-import type { DecideParams } from 'agent-director'
-import type { ChannelMode, DeliveryMode, PersonaConfigInput, PersonaInput } from '../src/config.ts'
+import { type DecideParams, type SpawnParams } from 'agent-director'
 
 import { INVALID_FLAGS_HOLD_ALERT_TEXT } from '../src/invalid-flags-hold.ts'
 import {
@@ -58,6 +54,7 @@ import { isCredentialsBroken, type PersonaBringUpOutcome } from '../src/persona-
 import { destinationClearedCause, destinationFailedCause, type DestinationFailedAt } from '../src/persona-destination-hold.ts'
 import {
   formatPersonaDiagnostic,
+  MESSAGE_DELIVERED,
   PERSONA_CONFIG_DIR_UNRESOLVABLE,
   PERSONA_CREDENTIALS_CHANGE_FAILED,
   PERSONA_CREDENTIALS_INVALID,
@@ -71,7 +68,8 @@ import {
   PERSONA_SLACK_UNREACHABLE,
   UNCLAIMED_CHANNEL,
 } from '../src/persona-diagnostics.ts'
-import { configDirLabelValue, personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
+import { configDirLabelValue, personaInstanceId, personaPromptFilePath, renderPersonaRef } from '../src/persona-identity.ts'
+import { TAG_DESCRIPTION } from '../src/tag-description.ts'
 import { DM_DESTINATION_SETTINGS as LIFECYCLE_DM_DESTINATION_SETTINGS } from '../src/persona-lifecycle.ts'
 import { formatPersonaNotice, PERSONA_TEARDOWN_NOTICE_DURING_WAIT } from '../src/persona-notifier.ts'
 import {
@@ -83,7 +81,8 @@ import {
 import { buildReactionDroppedLine, REACTION_DROPPED } from '../src/reaction-intake-diagnostics.ts'
 import { renderNoopLogLine } from '../src/reload-apply.ts'
 import { errnoSuffix } from '../src/persona-credentials.ts'
-import { DESTRUCTIVE_SETTINGS, MODE_SWITCH_SETTING, type DestructiveSetting, type InPlaceSetting } from '../src/reload-plan.ts'
+import { DESTRUCTIVE_SETTINGS, MODE_SWITCH_SETTING, type DestructiveSetting, type InPlaceSetting, nextLaunchClause } from '../src/reload-plan.ts'
+import { reactionsInForceOf, type ReactionsInForce } from '../src/reactions-in-force.ts'
 import {
   RELOAD_APPLIED,
   RELOAD_NOOP,
@@ -114,7 +113,6 @@ import {
   type RetiredKeyCause,
   type RetiredKeyRecord,
 } from '../src/retired-keys.ts'
-import { ensureOldLifeWait, LIVE_ROW_START_NOT_INSTALLED, noteOldLifeRowRead, OLD_LIFE_ROW_READ_NO_ROW, oldLifeHoldEndRetryLine, personaConfigDirLabelValue, readPersonaRowState, retiredKeyReadingOf, RETRY_ROW_READ_SITE, REUSE_RECORDED_SINCE_RECORDED_AGAIN, reuseRecordedInFlightLine, SPAWN_ACTION_FRESH_RETIRED, spawnForPersona } from '../src/session-manager.ts'
 import {
   cannedErr,
   cannedFindMissing,
@@ -125,7 +123,6 @@ import {
   cannedOk,
   cannedPermissionRequest,
   errInvalidFlags,
-  errTemplateMalformed,
   errTmuxKillFailed,
   errTmuxSessionConflict,
   errTmuxUnresponsive,
@@ -154,9 +151,7 @@ import {
   NO_RUN_ACTIVITY,
   SLACK_AUTH_REJECTED,
   SLACK_UNREACHABLE,
-  TEMPLATE_REFRESH_KEY,
   type AgentDirectorCall,
-  type ApplyTimelineEntry,
   type LifecycleTimelineEntry,
   type PreparedPersonaState,
   type ReloadHarness,
@@ -251,13 +246,13 @@ describe.each(['strict', 'open'] as const)('%s Thread Memory retries at confirme
         { op: 'launch', key: 'charlie', via: 'apply' },
       ] satisfies ReloadLifecycleRecord[]),
     ])
-    expect(run.lifecycle.applyTimeline).toEqual([
+    expect(run.lifecycle.timeline).toEqual([
       { op: 'teardown', key: 'bravo', phase: 'start' },
       { op: 'teardown', key: 'bravo', phase: 'settled' },
       ...(action === 'remove' ? [] : [
         { op: 'bring-up', key: 'charlie', phase: 'start' },
         { op: 'bring-up', key: 'charlie', phase: 'settled' },
-      ] satisfies ApplyTimelineEntry[]),
+      ] satisfies LifecycleTimelineEntry[]),
     ])
     // Apply must leave alpha alone. Its later background recovery is a
     // separate, permitted report, so check isolation before moving time.
@@ -340,7 +335,7 @@ describe.each(['strict', 'open'] as const)('%s Thread Memory retries at confirme
       untouched()
       stop.resolve(); await previousTurn
       await bringUp.entered
-      // The old life is ended but its row still exists while step 6 waits.
+      // The old life is ended but its row still exists while step 5 waits.
       expect(h.rowOf('alpha')).toMatchObject({ state: 'ended', cwd: alpha!.working_directory })
       expect(instanceCallsSince(run, 'alpha', instanceFrom)).toEqual(['kill ok'])
       expect(run.socketActivity('alpha').slice(activityFrom)).toEqual([`discarded ${label}`, `disconnected ${label}`])
@@ -352,7 +347,7 @@ describe.each(['strict', 'open'] as const)('%s Thread Memory retries at confirme
       { op: 'bring-up', key: 'alpha', via: 'apply', result: expect.objectContaining({ outcome: 'up', failures: [] }) },
       { op: 'launch', key: 'alpha', via: 'apply', action: SPAWN_ACTION_FRESH_RETIRED },
     ])
-    expect(run.lifecycle.applyTimeline).toEqual([
+    expect(run.lifecycle.timeline).toEqual([
       { op: 'teardown', key: 'alpha', phase: 'start' },
       { op: 'teardown', key: 'alpha', phase: 'settled' },
       { op: 'bring-up', key: 'alpha', phase: 'start' },
@@ -485,11 +480,11 @@ describe('Thread Memory at confirmed apply', () => {
       ...(destructive ? [{ op: 'launch', key: 'bravo', via: 'restart', restart: 'skipped' } as const] : []),
       { op: 'launch', key: 'bravo', via: 'apply', ...(destructive ? { action: SPAWN_ACTION_FRESH_RETIRED } : {}) },
     ])
-    expect(run.lifecycle.applyTimeline).toEqual([
+    expect(run.lifecycle.timeline).toEqual([
       ...(destructive ? [
         { op: 'teardown', key: 'bravo', phase: 'start' },
         { op: 'teardown', key: 'bravo', phase: 'settled' },
-      ] satisfies ApplyTimelineEntry[] : []),
+      ] satisfies LifecycleTimelineEntry[] : []),
       { op: 'bring-up', key: 'bravo', phase: 'start' },
       { op: 'bring-up', key: 'bravo', phase: 'settled' },
     ])
@@ -526,7 +521,7 @@ describe('Thread Memory at confirmed apply', () => {
       // The identity reset retired the previous channel assignment.
       { op: 'update-in-place', key: 'bravo', via: 'apply', settings: [destructive ? 'channels' : 'delivery'] },
     ])
-    expect(run.lifecycle.applyTimeline.slice(-2)).toEqual([
+    expect(run.lifecycle.timeline.slice(-2)).toEqual([
       { op: 'update-in-place', key: 'bravo', phase: 'start' },
       { op: 'update-in-place', key: 'bravo', phase: 'settled' },
     ])
@@ -626,13 +621,13 @@ describe('Thread Memory at confirmed apply', () => {
         { op: 'launch', key: 'charlie', via: 'apply' },
       ] satisfies ReloadLifecycleRecord[]),
     ])
-    expect(run.lifecycle.applyTimeline).toEqual([
+    expect(run.lifecycle.timeline).toEqual([
       { op: 'teardown', key: 'bravo', phase: 'start' },
       { op: 'teardown', key: 'bravo', phase: 'settled' },
       ...(action === 'remove' ? [] : [
         { op: 'bring-up', key: 'charlie', phase: 'start' },
         { op: 'bring-up', key: 'charlie', phase: 'settled' },
-      ] satisfies ApplyTimelineEntry[]),
+      ] satisfies LifecycleTimelineEntry[]),
     ])
     untouched()
     expect(run.composition!.calls.slice(callsFrom).filter(([, key]) => key === 'alpha')).toEqual([])
@@ -692,7 +687,7 @@ describe('Thread Memory at confirmed apply', () => {
       { op: 'launch', key: 'bravo', via: 'restart', restart: 'skipped' },
       { op: 'launch', key: 'bravo', via: 'apply', action: SPAWN_ACTION_FRESH_RETIRED },
     ])
-    expect(run.lifecycle.applyTimeline).toEqual([
+    expect(run.lifecycle.timeline).toEqual([
       { op: 'teardown', key: 'bravo', phase: 'start' },
       { op: 'teardown', key: 'bravo', phase: 'settled' },
       { op: 'bring-up', key: 'bravo', phase: 'start' },
@@ -750,7 +745,7 @@ describe('Thread Memory at confirmed apply', () => {
     h.confirm()
     await run.ticks.tick()
     expect(run.since(cp).lifecycle).toEqual([{ op: 'teardown', key: 'bravo', via: 'apply' }])
-    expect(run.lifecycle.applyTimeline).toEqual([
+    expect(run.lifecycle.timeline).toEqual([
       { op: 'teardown', key: 'bravo', phase: 'start' },
       { op: 'teardown', key: 'bravo', phase: 'settled' },
     ])
@@ -794,7 +789,7 @@ describe('Thread Memory at confirmed apply', () => {
     h.confirm()
     await dry.ticks.tick()
     expect(dry.since(cp).lifecycle).toEqual([{ op: 'teardown', key: 'bravo', via: 'apply' }])
-    expect(dry.lifecycle.applyTimeline).toEqual([
+    expect(dry.lifecycle.timeline).toEqual([
       { op: 'teardown', key: 'bravo', phase: 'start' },
       { op: 'teardown', key: 'bravo', phase: 'settled' },
     ])
@@ -970,7 +965,7 @@ function indexOf(timeline: readonly LifecycleTimelineEntry[], match: Partial<Lif
 // Additions (at apply)
 // ---------------------------------------------------------------------------
 
-describe('a confirmed addition brings the persona up (at apply step 6)', () => {
+describe('a confirmed addition brings the persona up (at apply step 5)', () => {
   test('a persona whose working directory and credentials file are created while the server runs comes up from its file, never the token environment, and nothing happens to the running persona', async () => {
     const { run, personas } = await running(['alpha'], { realLifecycle: true })
     const [alpha] = personas
@@ -2174,7 +2169,7 @@ describe('a retired key is launched by a reuse spawn at every launch path, never
     await applyConfig(run, [alpha!, renamed])
     await until(() => launchesOf(run, 'bravo2').at(-1)?.action === 'spawned')
 
-    // Step 6's bring-up was held back (no call on its id); the hold's end retried it at once.
+    // Step 5's bring-up was held back (no call on its id); the hold's end retried it at once.
     expect(launchesOf(run, 'bravo2')).toEqual([
       { op: 'launch', key: renamedKey, via: 'apply', action: 'sequence-waiting' },
       { op: 'launch', key: renamedKey, via: 'unavailable-retry', action: 'spawned' },
@@ -2386,7 +2381,7 @@ describe('step order: every teardown settles before any bring-up starts', () => 
     const { applying } = await confirmConfig(run, next)
     await gate.entered
     await until(() => indexOf(run.lifecycle.timeline, { key: deltaKey, phase: 'settled' }) >= 0)
-    // Give a premature step 6 every chance to start.
+    // Give a premature step 5 every chance to start.
     for (let i = 0; i < 20; i++) await new Promise((done) => setImmediate(done))
 
     expect(run.lifecycle.timeline).toEqual([
@@ -2971,7 +2966,7 @@ describe('routing, posting scope and destinations follow the new values from the
   })
 })
 
-describe('step order with teardowns, in-place updates and bring-ups (steps 2, 3 and 6)', () => {
+describe('step order with teardowns, in-place updates and bring-ups (steps 2, 3 and 5)', () => {
   /** alpha, bravo and charlie running; the change removes charlie, adds a channel to bravo and adds delta. */
   async function removeModifyAdd() {
     const { run, personas } = await running(['alpha', 'bravo', 'charlie'])
@@ -3073,7 +3068,7 @@ describe('step order with teardowns, in-place updates and bring-ups (steps 2, 3 
    * alpha, bravo, charlie, delta, golf and hotel running; the change removes
    * bravo and delta (step 2), adds a channel to alpha and to charlie (step
    * 3), rotates golf's and hotel's tokens (step 4), and adds echo and foxtrot
-   * (step 6): two personas in each step.
+   * (step 5): two personas in each step.
    */
   async function twoOfEach(opts: RunningOptions = {}) {
     const { run, personas } = await running(['alpha', 'bravo', 'charlie', 'delta', 'golf', 'hotel'], opts)
@@ -3090,7 +3085,7 @@ describe('step order with teardowns, in-place updates and bring-ups (steps 2, 3 
   }
 
   /** The apply step each timeline op belongs to, in step order. */
-  const STEP_OF: Record<LifecycleTimelineEntry['op'], number> = { teardown: 2, 'update-in-place': 3, reconnect: 4, 'bring-up': 6 }
+  const STEP_OF: Record<LifecycleTimelineEntry['op'], number> = { teardown: 2, 'update-in-place': 3, reconnect: 4, 'bring-up': 5 }
 
   // Each row fails the step's second persona, so the line must name the one that failed.
   // Either way the failure is one controller line with its message redacted, the step's
@@ -3099,7 +3094,7 @@ describe('step order with teardowns, in-place updates and bring-ups (steps 2, 3 
     { label: 'step 2', op: 'teardown', failing: 'delta', step: '2 (teardowns)' },
     { label: 'step 3', op: 'update-in-place', failing: 'charlie', step: '3 (in-place-updates)' },
     { label: 'step 4', op: 'reconnect', failing: 'hotel', step: '4 (credentials-reconnects)' },
-    { label: 'step 6', op: 'bring-up', failing: 'foxtrot', step: '6 (bring-ups)' },
+    { label: 'step 5', op: 'bring-up', failing: 'foxtrot', step: '5 (bring-ups)' },
   ])("$label: when one $op rejects, it is logged once by the controller with its message redacted, the step's other persona still settles, the later steps still run, and the apply finishes, telling its settlement once every step has settled and before reload-applied", async ({ op, failing, step }) => {
     // How far the apply had got each time its settlement was told.
     const settledAt: Array<{ timeline: number; applied: number }> = []
@@ -3238,7 +3233,7 @@ describe('a persona that is not up is still updated in place, and nothing brings
 })
 
 // ---------------------------------------------------------------------------
-// Credentials changes (step 4, step 6's extra case and the
+// Credentials changes (step 4, step 5's extra case and the
 // credentials row reconnect partrecoveryapply part)
 // ---------------------------------------------------------------------------
 
@@ -3382,7 +3377,7 @@ describe('a confirmed token rotation reconnects only that persona (step 4, the c
     assertNoLeak(run.captured())
   })
 
-  test("a reconnect whose start() never settles holds the apply at step 4 until 10 s on the fake clock, while alpha keeps delivering its events; then it is abandoned, the old connection stays open and in use, the reconnect retries (complete for step order), step 5 refreshes the template once (the added persona brings a new config directory), step 6 then brings up the persona added in the same apply, alpha gets no lifecycle call and its Slack side is untouched, and a later tick detects and previews a further edit", async () => {
+  test("a reconnect whose start() never settles holds the apply at step 4 until 10 s on the fake clock, while alpha keeps delivering its events; then it is abandoned, the old connection stays open and in use, the reconnect retries (complete for step order), step 5 then brings up the persona added in the same apply, alpha gets no lifecycle call and its Slack side is untouched, and a later tick detects and previews a further edit", async () => {
     const { run, personas } = await running(['alpha', 'bravo'])
     const [alpha, bravo] = personas
     const [bravoKey, deltaKey] = keysOf('bravo', 'delta')
@@ -3392,8 +3387,7 @@ describe('a confirmed token rotation reconnects only that persona (step 4, the c
     const oldLabel = h.credentialsLabel('bravo')
     const oldIdentity = identityOf(run.stub('bravo'))
     const { label } = h.rotateCredentials(bravo!, { slack: { connect: [{ kind: 'open-never-answers' }] } })
-    // Its own config directory changes the set of effective config directories, so the apply runs step 5.
-    const delta = h.persona('delta', { claude_config_dir: h.configDir('delta') })
+    const delta = h.persona('delta')
     h.materialize(delta)
     h.writeConfig(configOf(alpha!, bravo!, delta))
     const activityFrom = run.socketActivity('bravo').length
@@ -3402,14 +3396,11 @@ describe('a confirmed token rotation reconnects only that persona (step 4, the c
 
     const { applying } = await run.confirmPending()
     await until(() => run.socketActivity('bravo').includes(`started ${label}`))
-    // Just short of the bound: still at step 4, so step 6 has not started.
+    // Just short of the bound: still at step 4, so step 5 has not started.
     await run.clock.advanceTo(t0 + 9_999)
     for (let i = 0; i < 20; i++) await new Promise((done) => setImmediate(done))
     expect(run.lifecycle.timeline).toEqual([{ op: 'reconnect', key: bravoKey, phase: 'start' }])
     expect(run.lifecycle.keys('bring-up').filter((k) => k === deltaKey)).toEqual([])
-    // Step 5 has not been asked either: no template refresh before the bound.
-    expect(run.lifecycle.applyTimeline).toEqual([{ op: 'reconnect', key: bravoKey, phase: 'start' }])
-    expect(run.lifecycle.of('template-refresh')).toEqual([])
     expect(run.logsOf(RELOAD_APPLIED)).toEqual([])
     // Nothing of bravo's hang reaches alpha: untouched so far, and its next event is delivered while step 4 still holds.
     alphaUntouched()
@@ -3430,16 +3421,6 @@ describe('a confirmed token rotation reconnects only that persona (step 4, the c
       { op: 'bring-up', key: deltaKey, phase: 'start' },
       { op: 'bring-up', key: deltaKey, phase: 'settled' },
     ])
-    // Exactly one refresh, after the abandoned reconnect settled and before step 6.
-    expect(run.lifecycle.applyTimeline).toEqual([
-      { op: 'reconnect', key: bravoKey, phase: 'start' },
-      { op: 'reconnect', key: bravoKey, phase: 'settled' },
-      { op: 'template-refresh', key: TEMPLATE_REFRESH_KEY, phase: 'start' },
-      { op: 'template-refresh', key: TEMPLATE_REFRESH_KEY, phase: 'settled' },
-      { op: 'bring-up', key: deltaKey, phase: 'start' },
-      { op: 'bring-up', key: deltaKey, phase: 'settled' },
-    ])
-    expect(run.lifecycle.of('template-refresh')).toHaveLength(1)
     expect(run.lifecycle.of('reconnect')).toEqual([
       { op: 'reconnect', key: bravoKey, via: 'apply', change: { kind: 'retrying', connection: 'kept' } },
     ])
@@ -3688,7 +3669,7 @@ describe('a confirmed token rotation reconnects only that persona (step 4, the c
   })
 })
 
-describe('step 6 brings up a credentials-broken persona whose credentials changed (step 6recovery)', () => {
+describe("step 5 brings up a credentials-broken persona whose credentials changed (step 5's recovery)", () => {
   interface RecoveryRow {
     label: string
     opts: RunningOptions
@@ -3725,7 +3706,7 @@ describe('step 6 brings up a credentials-broken persona whose credentials change
   // records a launch: these rows show the recovery makes no agent-director
   // call (no kill or delete) and asks for a launch, not what the launch does
   // with an existing row.
-  test.each(RECOVERY_ROWS)('bravo $label: a confirmed good file brings it up at step 6 as a recovery (no reconnect), with the new tokens, no agent-director call and a launch recorded, its MCP registration accepted again, and alpha untouched (real composition)', async ({ opts, prepare, breakRunning }) => {
+  test.each(RECOVERY_ROWS)('bravo $label: a confirmed good file brings it up at step 5 as a recovery (no reconnect), with the new tokens, no agent-director call and a launch recorded, its MCP registration accepted again, and alpha untouched (real composition)', async ({ opts, prepare, breakRunning }) => {
     const { run, personas } = await running(['alpha', 'bravo'], opts, prepare)
     const [, bravo] = personas
     const [alphaKey, bravoKey] = keysOf('alpha', 'bravo')
@@ -3771,7 +3752,7 @@ describe('step 6 brings up a credentials-broken persona whose credentials change
     expectNoPostNoLeak(run)
   })
 
-  test("bravo, up when the apply's plan was built (a reconnect), is revoked while step 2 runs; step 4 re-checks it at step time and leaves it, and step 6 brings it up as a recovery with the new tokens (real composition)", async () => {
+  test("bravo, up when the apply's plan was built (a reconnect), is revoked while step 2 runs; step 4 re-checks it at step time and leaves it, and step 5 brings it up as a recovery with the new tokens (real composition)", async () => {
     const { run, personas } = await running(['alpha', 'bravo', 'charlie'], REAL_WITH_SESSIONS)
     const [alpha, bravo] = personas
     const [bravoKey, charlieKey] = keysOf('bravo', 'charlie')
@@ -3803,7 +3784,7 @@ describe('step 6 brings up a credentials-broken persona whose credentials change
     expectNoPostNoLeak(run)
   })
 
-  test("The current rule, at the reconnect itself: bravo, up when step 4 chose it for a reconnect, is revoked by a Web API call while that reconnect waits to start; the reconnect finds it credentials-broken and leaves it, and step 6 brings it up as a recovery with the new tokens (real composition)", async () => {
+  test("The current rule, at the reconnect itself: bravo, up when step 4 chose it for a reconnect, is revoked by a Web API call while that reconnect waits to start; the reconnect finds it credentials-broken and leaves it, and step 5 brings it up as a recovery with the new tokens (real composition)", async () => {
     const { run, personas } = await running(['alpha', 'bravo'], REAL_WITH_SESSIONS)
     const [alphaKey, bravoKey] = keysOf('alpha', 'bravo')
     const { tokens, label } = h.rotateCredentials(personas[1]!)
@@ -3890,7 +3871,7 @@ describe('step 6 brings up a credentials-broken persona whose credentials change
 })
 
 describe('at apply: a credentials file whose real path is another applied persona\'s', () => {
-  test('recovery after a record-start collision: alpha and bravo share a credentials file, so both are broken; a confirmed removal of alpha leaves bravo broken and untouched, and a byte change to the file, confirmed, brings bravo up at step 6 (real composition)', async () => {
+  test('recovery after a record-start collision: alpha and bravo share a credentials file, so both are broken; a confirmed removal of alpha leaves bravo broken and untouched, and a byte change to the file, confirmed, brings bravo up at step 5 (real composition)', async () => {
     const [alpha, charlie] = [h.persona('alpha'), h.persona('charlie')]
     h.materialize(alpha, charlie)
     const bravo = h.persona('bravo', { credentials_file: alpha.credentials_file })
@@ -3913,7 +3894,7 @@ describe('at apply: a credentials file whose real path is another applied person
     expect(run.slack.buildsOf(bravoKey)).toEqual([])
     await expectNothingPendingAfter(run)
 
-    // A re-save with a byte change, confirmed: bravo comes up at step 6.
+    // A re-save with a byte change, confirmed: bravo comes up at step 5.
     const { tokens } = h.rotateCredentials(bravo)
     const cp = run.checkpoint()
     await (await run.confirmPending()).applying
@@ -3958,7 +3939,7 @@ describe('at apply: a credentials file whose real path is another applied person
     return { run, alpha, bravo, own, retarget }
   }
 
-  test("a collision created after validation (the symlink retargeted at step 1): the step-6 recovery bring-up of credentials-broken bravo ends credentials-broken with persona-credentials-invalid naming alpha (real composition)", async () => {
+  test("a collision created after validation (the symlink retargeted at step 1): the step-5 recovery bring-up of credentials-broken bravo ends credentials-broken with persona-credentials-invalid naming alpha (real composition)", async () => {
     const { run, bravo, own, retarget } = await linkedBravo({ realLifecycle: true }, false)
     const [alphaKey, bravoKey] = keysOf('alpha', 'bravo')
     expect(run.lifecycle.outcome(bravoKey)).toBe('broken')
@@ -4076,7 +4057,7 @@ describe('at apply: a credentials file whose real path is another applied person
     expectNoPostNoLeak(run)
   })
 
-  test("a credentials file shared by two personas, fixed in one confirmation: after a record-start collision leaves alpha and bravo both broken, one confirmed edit moves alpha's credentials_file to its own new file and re-saves the shared file (now bravo's alone); alpha's destructive modify brings it up on its new file and bravo's step-6 recovery, checked against the just-applied set, brings it up in the same apply (real composition)", async () => {
+  test("a credentials file shared by two personas, fixed in one confirmation: after a record-start collision leaves alpha and bravo both broken, one confirmed edit moves alpha's credentials_file to its own new file and re-saves the shared file (now bravo's alone); alpha's destructive modify brings it up on its new file and bravo's step-5 recovery, checked against the just-applied set, brings it up in the same apply (real composition)", async () => {
     const [shared, charlie] = [h.persona('alpha'), h.persona('charlie')]
     h.materialize(shared, charlie)
     const bravo = h.persona('bravo', { credentials_file: shared.credentials_file })
@@ -4133,14 +4114,14 @@ describe('at apply: a credentials file whose real path is another applied person
 })
 
 // ---------------------------------------------------------------------------
-// Destructive modifies, next-launch and server-wide settings, and step 5
-// (60, 61table rows and step 5)
+// Destructive modifies, next-launch and server-wide settings
+// (60, 61table rows)
 // ---------------------------------------------------------------------------
 
 /**
  * Replace `h` with a harness whose every persona gets its own temp
  * `claude_config_dir` (`personaConfigDirs`), so a spawn's config directory
- * and the template's memory-read rules name known temp paths.
+ * and its memory-read rule name known temp paths.
  */
 async function useConfigDirs(): Promise<void> {
   await h.cleanup()
@@ -4155,16 +4136,21 @@ function ownConfigDir(name: string): string {
   return h.configDir(h.key(name))
 }
 
+/** The path of the entry named `name` among the temp config directories. */
+function configDirLinkPath(name: string): string {
+  return join(dirname(ownConfigDir('alpha')), name)
+}
+
 /** A symlink named `name` among the temp config directories, pointing at `target`; returns its path. */
 function configDirLink(name: string, target: string): string {
-  const path = join(dirname(ownConfigDir('alpha')), name)
+  const path = configDirLinkPath(name)
   symlinkSync(target, path)
   return path
 }
 
-/** Reply plus one memory-read rule per distinct directory, sorted and scoped to project memory. */
-function templateAllowRules(...dirs: string[]): string[] {
-  return [REPLY_TOOL_ALLOW_RULE, ...[...new Set(dirs)].sort().map((dir) => `Read(/${dir}/projects/*/memory/**)`)]
+/** A spawn's per-call `allow` for the absolute config directory `dir`: its one memory-read rule, scoped to project memory. */
+function spawnAllowFor(dir: string): string[] {
+  return [`Read(/${dir}/projects/*/memory/**)`]
 }
 
 /** The agent-director calls made from `from` (an `agentDirectorCalls` length taken earlier) on. */
@@ -4185,29 +4171,22 @@ function lastSpawnOf(run: ReloadRun, name: string): AgentDirectorCall | undefine
   return run.composition!.instanceCallsOf(name).filter((c) => c.verb === 'spawn').at(-1)
 }
 
-/** Every `makeTemplate` call the stub received (step 5's refreshes; nothing is installed at the start). */
+/** The per-call `allow` of the persona's last spawn (a reuse included), as the stub received it. */
+function lastSpawnAllowOf(run: ReloadRun, name: string): readonly string[] | undefined {
+  return spawnParamsOf(run, name).at(-1)?.allow
+}
+
+/** Every `makeTemplate` call the stub received (nothing is installed at the start, and no apply makes one). */
 function templateCalls(run: ReloadRun) {
   return run.composition!.agentDirector.makeTemplateCalls
 }
 
-/** The step-5 record of a refresh that settled as `refresh` (the stand-in's has none). */
-function refreshRecord(refresh?: 'refreshed' | 'failed'): ReloadLifecycleRecord {
-  const settled = refresh === 'refreshed' ? { kind: 'refreshed' as const, path: expect.any(String) } : { kind: 'failed' as const }
-  return { op: 'template-refresh', key: TEMPLATE_REFRESH_KEY, via: 'apply', ...(refresh === undefined ? {} : { refresh: settled }) }
-}
-
-/** A `applyTimeline` entry of step 5. */
-function refreshEntry(phase: ApplyTimelineEntry['phase']): ApplyTimelineEntry {
-  return { op: 'template-refresh', key: TEMPLATE_REFRESH_KEY, phase }
-}
-
-/** The apply step each `applyTimeline` op belongs to. */
-const APPLY_STEP_OF: Record<ApplyTimelineEntry['op'], number> = {
+/** The apply step each `timeline` op belongs to. */
+const APPLY_STEP_OF: Record<LifecycleTimelineEntry['op'], number> = {
   teardown: 2,
   'update-in-place': 3,
   reconnect: 4,
-  'template-refresh': 5,
-  'bring-up': 6,
+  'bring-up': 5,
 }
 
 /** Yield event-loop turns (no timer), so a step that should wait would have started. */
@@ -4235,7 +4214,7 @@ function movedCredentials(bravo: PersonaInput, write = true): PersonaInput {
   return moved
 }
 
-describe('a destructive modify tears the persona down at step 2 and brings it up fresh at step 6 (the credentials_file path and working_directory rows)', () => {
+describe('a destructive modify tears the persona down at step 2 and brings it up fresh at step 5 (the credentials_file path and working_directory rows)', () => {
   beforeEach(useConfigDirs)
 
   test.each<{ setting: 'working_directory' | 'credentials_file'; move: (bravo: PersonaInput) => PersonaInput }>([
@@ -4267,7 +4246,7 @@ describe('a destructive modify tears the persona down at step 2 and brings it up
     h.confirm()
     await run.ticks.tick()
 
-    // One teardown at step 2, then one bring-up at step 6, launched fresh; nothing else. Its key is retired by step 1,
+    // One teardown at step 2, then one bring-up at step 5, launched fresh; nothing else. Its key is retired by step 1,
     // so the launch is a reuse spawn of the same id over the row the teardown kept `ended`, which resets it to a new
     // life.
     expect(run.since(cp).lifecycle).toEqual([
@@ -4275,7 +4254,7 @@ describe('a destructive modify tears the persona down at step 2 and brings it up
       { op: 'bring-up', key: bravoKey, via: 'apply', result: expect.objectContaining({ outcome: 'up', failures: [] }) },
       { op: 'launch', key: bravoKey, via: 'apply', action: SPAWN_ACTION_FRESH_RETIRED },
     ])
-    expect(run.lifecycle.applyTimeline).toEqual([
+    expect(run.lifecycle.timeline).toEqual([
       { op: 'teardown', key: bravoKey, phase: 'start' },
       { op: 'teardown', key: bravoKey, phase: 'settled' },
       { op: 'bring-up', key: bravoKey, phase: 'start' },
@@ -4299,7 +4278,7 @@ describe('a destructive modify tears the persona down at step 2 and brings it up
     for (const build of builds) expect(build.hasToken(build.kind === 'socket' ? tokens.appToken : tokens.botToken)).toBe(true)
     expect(run.bringUps.state(bravoKey)?.outcome).toBe('up')
     expect(run.bringUps.credentialsDigest(bravoKey)).toBe(h.credentialsDigestOf(moved))
-    // alpha: no lifecycle record, dependency call, agent-director call or Slack activity; no template refresh either.
+    // alpha: no lifecycle record, dependency call, agent-director call or Slack activity.
     alphaUntouched()
     expect(run.composition!.calls.filter(([, key]) => key === alphaKey)).toEqual([])
     expect(run.composition!.instanceCallsOf('alpha')).toHaveLength(alphaInstanceCalls)
@@ -4474,7 +4453,7 @@ describe('a destructive modify tears the persona down at step 2 and brings it up
         await run.clock.advance(3_600_000)
       },
     },
-  ])("between the halves (bravo's step-2 teardown settled, its step-6 bring-up held), $label launches, reconnects and registers nothing; once released, exactly one spawn for its instance (real launch)", async ({ prepare, outcome, trigger }) => {
+  ])("between the halves (bravo's step-2 teardown settled, its step-5 bring-up held), $label launches, reconnects and registers nothing; once released, exactly one spawn for its instance (real launch)", async ({ prepare, outcome, trigger }) => {
     const { run, personas } = await running(['alpha', 'bravo'], REAL_LAUNCH, prepare)
     const [alpha, bravo] = personas
     const bravoKey = h.key('bravo')
@@ -5079,7 +5058,7 @@ describe('no persona is brought up into a directory an old life holds; once the 
     await applying
     await until(() => waitEndLines(run, 'bravo').length === 1)
 
-    // Step 6's bring-up was held back with no call on bravo2's id, started the wait and armed bravo2 only.
+    // Step 5's bring-up was held back with no call on bravo2's id, started the wait and armed bravo2 only.
     expect(launchesOf(run, 'bravo2')).toEqual([{ op: 'launch', key: renamedKey, via: 'apply', action: 'sequence-waiting' }])
     expect(run.logs.filter((line) => line === oldLifeGateLine(spawnForPersona.name, renderPersonaRef('bravo2', renamedKey), realpathSync(bravo!.working_directory), bravoId, LIVE_ROW_START_STARTED))).toHaveLength(1)
     expect(run.retryTimers!.armedKeys()).toEqual([renamedKey])
@@ -5573,7 +5552,6 @@ describe('a claude_config_dir change keeps the session until the next launch', (
     setting: 'claude_config_dir'
     what: string
     change: () => Partial<PersonaInput>
-    refresh: boolean
     nextLaunch: string[]
     /** What the next launch answers: true for a reuse spawn, resumed-unreported for a resume (counted once its row reports in). */
     answer: LaunchSessionResult
@@ -5586,7 +5564,6 @@ describe('a claude_config_dir change keeps the session until the next launch', (
       setting: 'claude_config_dir',
       what: 'claude_config_dir, moved to an existing directory,',
       change: () => ({ claude_config_dir: h.configDir('bravo-moved') }),
-      refresh: true,
       // From an `ended` row labelled with the old directory: replaced by a reuse of the same id with the new one, nothing deleted.
       nextLaunch: ['spawn ErrInstanceIdCollision', 'reuse-spawn ok'],
       answer: true,
@@ -5595,17 +5572,19 @@ describe('a claude_config_dir change keeps the session until the next launch', (
       setting: 'claude_config_dir',
       what: 'claude_config_dir, moved to a directory not created yet under a symlinked parent,',
       change: () => ({ claude_config_dir: join(configDirLink('bravo-parent-link', h.configDir('bravo-parent')), 'fresh', 'nested') }),
-      refresh: true,
       nextLaunch: ['spawn ErrInstanceIdCollision', 'reuse-spawn ok'],
       answer: true,
       // The nearest existing ancestor's real path (the link's target) plus the rest, never the path as written.
       label: () => configDirLabelValue(join(h.configDir('bravo-parent'), 'fresh', 'nested'), h.home),
       uncreated: true,
     },
-  ])("bravo's own $what changed records no teardown, bring-up or reconnect and no agent-director instance call, keeps its connection, MCP session and row; its next launch uses the new value, and running alpha is unaffected (real launch)", async ({ setting, change, refresh, nextLaunch, answer, label: expectedLabel, uncreated }) => {
+  ])("bravo's own $what changed records no lifecycle call and makes no agent-director call (no makeTemplate), keeps its connection, MCP session and row; its next launch uses the new value and carries exactly the new directory's memory-read rule as its allow, and running alpha is unaffected, its next spawn's allow unchanged (real launch)", async ({ setting, change, nextLaunch, answer, label: expectedLabel, uncreated }) => {
     const { run, personas } = await running(['alpha', 'bravo'], { ...REAL_LAUNCH, sessions: true })
     const [alpha, bravo] = personas
     const bravoKey = h.key('bravo')
+    const alphaAllow = spawnAllowFor(ownConfigDir('alpha'))
+    expect(lastSpawnAllowOf(run, 'alpha')).toEqual(alphaAllow)
+    expect(lastSpawnAllowOf(run, 'bravo')).toEqual(spawnAllowFor(ownConfigDir('bravo')))
     const edited = h.persona('bravo', change())
     const rows = () => ({ alpha: h.rowOf('alpha'), bravo: h.rowOf('bravo') })
     const rowsBefore = rows()
@@ -5624,10 +5603,11 @@ describe('a claude_config_dir change keeps the session until the next launch', (
     h.confirm()
     await run.ticks.tick()
 
-    // No lifecycle record for either persona; only step 5's one refresh when the directory set changed.
-    expect(run.since(cp).lifecycle).toEqual(refresh ? [refreshRecord('refreshed')] : [])
+    // No lifecycle record for either persona, no dependency call and no agent-director call: the template is not rewritten.
+    expect(run.since(cp).lifecycle).toEqual([])
     expect(run.composition!.calls.slice(compositionFrom)).toEqual([])
-    expect(adCallsSince(run, adFrom).map((c) => `${c.verb} ${c.result}`)).toEqual(refresh ? ['makeTemplate ok'] : [])
+    expect(adCallsSince(run, adFrom)).toEqual([])
+    expect(templateCalls(run)).toEqual([])
     // Kept: the connection (no socket closed, client built or Slack call), the MCP session, the row and both records.
     expect({ alpha: slackSideOf(run, 'alpha'), bravo: slackSideOf(run, 'bravo') }).toEqual(sides)
     expect(run.session('bravo')).toBe(sessions.bravo!)
@@ -5647,6 +5627,8 @@ describe('a claude_config_dir change keeps the session until the next launch', (
     expect(instanceCallsSince(run, 'bravo', bravoInstanceCalls)).toEqual(nextLaunch)
     const label = expectedLabel?.() ?? personaConfigDirLabelValue(edited.claude_config_dir, h.home)
     expect(lastSpawnOf(run, 'bravo')).toMatchObject({ claudeConfigDir: edited.claude_config_dir, configDirLabel: label })
+    // Its one rule is the new directory's, from the path as written: never the old one's, alpha's or a resolved path's.
+    expect(lastSpawnAllowOf(run, 'bravo')).toEqual(spawnAllowFor(edited.claude_config_dir!))
     expect(h.rowOf('bravo')).toMatchObject({ state: 'waiting', labels: expect.objectContaining({ config_dir: label }) })
     // Never held as unresolvable, at the apply or the launch.
     expect(run.logsOf(PERSONA_CONFIG_DIR_UNRESOLVABLE)).toEqual([])
@@ -5657,6 +5639,11 @@ describe('a claude_config_dir change keeps the session until the next launch', (
     expect(run.composition!.instanceCallsOf('alpha')).toHaveLength(alphaInstanceCalls)
     expect(h.rowOf('alpha')).toEqual(rowsBefore.alpha)
     expect(run.session('alpha')).toBe(sessions.alpha!)
+    // alpha's own next spawn still carries only its own rule.
+    h.seedRow(alpha!, { state: 'ended' })
+    await run.relaunch('alpha')
+    expect(instanceCallsSince(run, 'alpha', alphaInstanceCalls)).toEqual(['spawn ErrInstanceIdCollision', 'resume ok'])
+    expect(lastSpawnAllowOf(run, 'alpha')).toEqual(alphaAllow)
     expectNoPostNoLeak(run)
   })
 
@@ -5693,7 +5680,7 @@ describe('a claude_config_dir change keeps the session until the next launch', (
     const fresh = h.configDir('bravo-fresh')
     const cp = run.checkpoint()
     await applyConfig(run, [alpha!, h.persona('bravo', { claude_config_dir: fresh })])
-    expect(run.since(cp).lifecycle).toEqual([refreshRecord('refreshed')])
+    expect(run.since(cp).lifecycle).toEqual([])
     expect(instanceCallsSince(run, 'bravo', bravoInstanceCalls)).toEqual([])
     expect(run.isUp('bravo')).toBe(false)
 
@@ -5819,7 +5806,6 @@ describe('a changed inherited default leaves every instance undisturbed and reac
     inherit: Partial<PersonaInput>
     /** charlie's overrides: its own value. */
     own: Partial<PersonaInput>
-    refresh: boolean
     /** Each inheriting persona's next launch, and charlie's. */
     inheritorLaunch: string[]
     ownLaunch: string[]
@@ -5835,14 +5821,13 @@ describe('a changed inherited default leaves every instance undisturbed and reac
       after: () => ({ claude_config_dir: h.configDir('default-new') }),
       inherit: { claude_config_dir: undefined },
       own: {},
-      refresh: true,
       inheritorLaunch: ['spawn ErrInstanceIdCollision', 'reuse-spawn ok'],
       ownLaunch: ['spawn ErrInstanceIdCollision', 'resume ok'],
       inheritorAnswer: true,
       ownAnswer: LAUNCH_RESUMED_UNREPORTED,
       launched: (name) => ({ claudeConfigDir: name === 'charlie' ? ownConfigDir('charlie') : h.configDir('default-new') }),
     },
-  ])('the top-level $setting changed, inherited by alpha and bravo and overridden by charlie, is previewed as one line listing exactly alpha and bravo, records no teardown, bring-up or reconnect, and each inheritor\'s next launch uses the new default while charlie\'s keeps its own (real launch)', async ({ setting, before, after, inherit, own, refresh, inheritorLaunch, ownLaunch, inheritorAnswer, ownAnswer, launched }) => {
+  ])('the top-level $setting changed, inherited by alpha and bravo and overridden by charlie, is previewed as one line listing exactly alpha and bravo, records no lifecycle call and makes no agent-director call, and each inheritor\'s next launch uses the new default and its memory-read rule while charlie\'s keeps its own (real launch)', async ({ setting, before, after, inherit, own, inheritorLaunch, ownLaunch, inheritorAnswer, ownAnswer, launched }) => {
     const names = ['alpha', 'bravo', 'charlie']
     const { run, personas } = await running([['alpha', inherit], ['bravo', inherit], ['charlie', own]], { ...REAL_LAUNCH, top: before() })
     const snapshot = () =>
@@ -5862,9 +5847,9 @@ describe('a changed inherited default leaves every instance undisturbed and reac
     h.confirm()
     await run.ticks.tick()
 
-    // Nothing done to any persona; only step 5's refresh when the directory set changed.
-    expect(run.since(cp).lifecycle).toEqual(refresh ? [refreshRecord('refreshed')] : [])
-    expect(adCallsSince(run, adFrom).map((c) => `${c.verb} ${c.result}`)).toEqual(refresh ? ['makeTemplate ok'] : [])
+    // Nothing done to any persona, and no agent-director call (no makeTemplate).
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(adCallsSince(run, adFrom)).toEqual([])
     expect(snapshot()).toEqual(kept)
     expect(run.logsOf(RELOAD_APPLIED)).toHaveLength(1)
     await expectNothingPendingAfter(run)
@@ -5877,8 +5862,567 @@ describe('a changed inherited default leaves every instance undisturbed and reac
       expect(instanceCallsSince(run, name, from)).toEqual(name === 'charlie' ? ownLaunch : inheritorLaunch)
       const { claudeConfigDir } = launched(name)
       expect(lastSpawnOf(run, name)?.claudeConfigDir).toBe(claudeConfigDir)
+      expect(lastSpawnAllowOf(run, name)).toEqual(spawnAllowFor(claudeConfigDir!))
     }
     expect(run.sessionNotices).toEqual([])
+    expectNoPostNoLeak(run)
+  })
+})
+
+/** Persona `name`'s Reactions In Force record alone, with no fallback to an applied persona; undefined when none is kept. */
+function reactionsRecordOf(name: string): ReactionsInForce | undefined {
+  return reactionsInForceOf(h.key(name), undefined)
+}
+
+/** The reactions every persona starts with when neither it nor the top level sets one. */
+const DEFAULT_REACTIONS: ReactionsInForce = { queued_ack_reaction: DEFAULT_QUEUED_ACK_REACTION, ack_reaction: DEFAULT_ACK_REACTION }
+
+/** Deliver a channel message stamped `ts` on persona `name`'s socket and return the accepted record's Queued Reaction fields, the same in memory and in the journal. */
+async function acceptedQueuedReaction(run: ReloadRun, name: string, ts: string): Promise<Record<string, unknown>> {
+  await run.deliver(name, makeChannelMessage({ channel: ownChannel(name), text: `for ${name} at ${ts}`, ts }))
+  return queuedReactionOf(run, name, ts)
+}
+
+/** The Queued Reaction fields of persona `name`'s accepted Slack message `ts`, asserted equal in memory and in the journal. */
+function queuedReactionOf(run: ReloadRun, name: string, ts: string): Record<string, unknown> {
+  const items = run.queued(name).filter((i) => i.accepted.source === 'slack' && i.accepted.ts === ts)
+  expect(items).toHaveLength(1)
+  const durable = readQueue(h.stateDir, h.key(name)).filter((r) => r.kind === 'accepted' && !('compact' in r) && r.ts === ts)
+  expect(durable).toHaveLength(1)
+  expect(reactionFields(durable[0]!)).toEqual(reactionFields(items[0]!.accepted))
+  return reactionFields(items[0]!.accepted)
+}
+
+/** The reactions persona `name`'s Slack stub was asked to add (`+name`) and to remove (`-name`) on its message `ts`, in one list in call order. */
+function stubReactionsOn(run: ReloadRun, name: string, ts: string): string[] {
+  return run.stub(name).callLog.flatMap(({ method, args }) => {
+    if (method !== 'reactions.add' && method !== 'reactions.remove') return []
+    const call = args as { channel?: string; timestamp?: string; name?: string }
+    if (call.channel !== ownChannel(name) || call.timestamp !== ts) return []
+    return [`${method === 'reactions.add' ? '+' : '-'}${call.name!}`]
+  })
+}
+
+describe('a confirmed reaction change keeps every instance, and the new reactions are in force from the next launch or the next server start', () => {
+  test.each<{ what: string; after: PersonaReaction }>([
+    { what: 'an emoji', after: 'white_check_mark' },
+    { what: 'false (Off)', after: false },
+  ])("bravo's own ack_reaction changed to $what is previewed as its next-launch line; confirmed, it records no lifecycle call and makes no agent-director call, keeps bravo's connection, MCP session and row, leaves alpha untouched, and keeps bravo's Reactions In Force at its start values until its next launch records the new one (real launch)", async ({ after }) => {
+    const { run, personas } = await running(['alpha', 'bravo'], { ...REAL_LAUNCH, sessions: true })
+    const [alpha, bravo] = personas
+    const bravoKey = h.key('bravo')
+    expect(reactionsRecordOf('alpha')).toEqual(DEFAULT_REACTIONS)
+    expect(reactionsRecordOf('bravo')).toEqual(DEFAULT_REACTIONS)
+    const rows = () => ({ alpha: h.rowOf('alpha'), bravo: h.rowOf('bravo') })
+    const rowsBefore = rows()
+    const sessions = { alpha: run.session('alpha'), bravo: run.session('bravo') }
+    const sides = { alpha: slackSideOf(run, 'alpha'), bravo: slackSideOf(run, 'bravo') }
+    const compositionFrom = run.composition!.calls.length
+    const adFrom = run.composition!.agentDirectorCalls.length
+    const cp = run.checkpoint()
+
+    const lines = await previewConfig(run, [alpha!, h.persona('bravo', { ack_reaction: after })])
+    expect(lines).toContain(`persona ${renderPersonaRef('bravo', bravoKey)}: ack_reaction changed: ${nextLaunchClause('ack_reaction', 'own')}.`)
+    expect(lines.filter((l) => l.includes(renderPersonaRef('alpha', h.key('alpha'))))).toEqual([])
+    expect(h.pendingDestructiveLines()).toEqual([])
+    h.confirm()
+    await run.ticks.tick()
+
+    // In no apply step 2 to 5, and no instance call.
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.lifecycle.timeline).toEqual([])
+    expect(run.composition!.calls.slice(compositionFrom)).toEqual([])
+    expect(adCallsSince(run, adFrom)).toEqual([])
+    expect({ alpha: slackSideOf(run, 'alpha'), bravo: slackSideOf(run, 'bravo') }).toEqual(sides)
+    expect(run.session('alpha')).toBe(sessions.alpha!)
+    expect(run.session('bravo')).toBe(sessions.bravo!)
+    expect(rows()).toEqual(rowsBefore)
+    expect(run.logsOf(RELOAD_APPLIED)).toHaveLength(1)
+    // Applied, not yet in force.
+    expect(run.serverConfig()!.personas.find((p) => p.key === bravoKey)!.ack_reaction).toBe(after)
+    expect(reactionsRecordOf('bravo')).toEqual(DEFAULT_REACTIONS)
+    expect(reactionsRecordOf('alpha')).toEqual(DEFAULT_REACTIONS)
+    await expectNothingPendingAfter(run)
+
+    // Its next launch, from an ended row, records the new value; alpha's record and row stay.
+    h.seedRow(bravo!, { state: 'ended' })
+    const bravoFrom = run.composition!.instanceCallsOf('bravo').length
+    const alphaFrom = run.composition!.instanceCallsOf('alpha').length
+    expect(await run.relaunch('bravo')).toBe(LAUNCH_RESUMED_UNREPORTED)
+    expect(instanceCallsSince(run, 'bravo', bravoFrom)).toEqual(['spawn ErrInstanceIdCollision', 'resume ok'])
+    expect(reactionsRecordOf('bravo')).toEqual({ ...DEFAULT_REACTIONS, ack_reaction: after })
+    expect(reactionsRecordOf('alpha')).toEqual(DEFAULT_REACTIONS)
+    expect(run.composition!.instanceCallsOf('alpha')).toHaveLength(alphaFrom)
+    expect(h.rowOf('alpha')).toEqual(rowsBefore.alpha)
+    expectNoPostNoLeak(run)
+  })
+
+  test.each<{ what: string; own: PersonaReaction }>([
+    { what: 'its own emoji', own: 'ballot_box_with_check' },
+    { what: 'false (Off)', own: false },
+  ])("the top-level queued_ack_reaction changed, inherited by alpha and bravo and overridden by charlie with $what, is previewed as one line listing exactly alpha and bravo; confirmed, nothing is done to any persona and every row is kept; alpha's message accepted before its next launch gets the old Queued Reaction on Slack and one accepted after it the new one; each inheritor's next launch records the new value while charlie's keeps its own (real launch, acknowledgement stages wired)", async ({ own }) => {
+    const names = ['alpha', 'bravo', 'charlie']
+    const ref = (name: string) => renderPersonaRef(name, h.key(name))
+    const { run, personas } = await running(['alpha', 'bravo', ['charlie', { queued_ack_reaction: own }]], {
+      ...REAL_LAUNCH,
+      ackReactions: true,
+      sessions: true,
+      top: { queued_ack_reaction: 'hourglass' },
+    })
+    const inherited: ReactionsInForce = { ...DEFAULT_REACTIONS, queued_ack_reaction: 'hourglass' }
+    const charlies: ReactionsInForce = { ...DEFAULT_REACTIONS, queued_ack_reaction: own }
+    const records = () => Object.fromEntries(names.map((n) => [n, reactionsRecordOf(n)]))
+    expect(records()).toEqual({ alpha: inherited, bravo: inherited, charlie: charlies })
+    const snapshot = () => Object.fromEntries(names.map((n) => [n, { row: h.rowOf(n), side: slackSideOf(run, n) }]))
+    const kept = snapshot()
+    const sessions = Object.fromEntries(names.map((n) => [n, run.session(n)]))
+    const adFrom = run.composition!.agentDirectorCalls.length
+    const cp = run.checkpoint()
+
+    const lines = await previewConfig(run, personas, { queued_ack_reaction: 'tada' })
+    expect(lines.filter((l) => l.startsWith('server-wide setting queued_ack_reaction changed:'))).toEqual([
+      `server-wide setting queued_ack_reaction changed: inherited by ${ref('alpha')}, ${ref('bravo')}; ${nextLaunchClause('queued_ack_reaction', 'top-level')}.`,
+    ])
+    expect(lines.filter((l) => l.includes(ref('charlie')))).toEqual([])
+    expect(lines.filter((l) => l.startsWith('persona '))).toEqual([])
+    h.confirm()
+    await run.ticks.tick()
+
+    // Nothing done to any persona: no apply step, no instance call, every row, connection and session kept.
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.lifecycle.timeline).toEqual([])
+    expect(adCallsSince(run, adFrom)).toEqual([])
+    expect(snapshot()).toEqual(kept)
+    for (const name of names) expect(run.session(name)).toBe(sessions[name]!)
+    expect(run.logsOf(RELOAD_APPLIED)).toHaveLength(1)
+    expect(records()).toEqual({ alpha: inherited, bravo: inherited, charlie: charlies })
+    await expectNothingPendingAfter(run)
+
+    // Before alpha's next launch: the old Queued Reaction, stamped and on Slack.
+    expect(await acceptedQueuedReaction(run, 'alpha', '1700000100.000001')).toEqual({ queued_ack_reaction: 'hourglass' })
+    await run.acksSettled()
+    expect(stubReactionsOn(run, 'alpha', '1700000100.000001')).toEqual(['+hourglass'])
+
+    // Each one's next launch, from an ended row.
+    for (const persona of personas) h.seedRow(persona, { state: 'ended' })
+    expect(await run.relaunch('alpha')).toBe(LAUNCH_RESUMED_UNREPORTED)
+    expect(records()).toEqual({ alpha: { ...inherited, queued_ack_reaction: 'tada' }, bravo: inherited, charlie: charlies })
+    // After it: the new one; the message accepted before keeps the one it was stamped with.
+    expect(await acceptedQueuedReaction(run, 'alpha', '1700000100.000002')).toEqual({ queued_ack_reaction: 'tada' })
+    await run.acksSettled()
+    expect(stubReactionsOn(run, 'alpha', '1700000100.000002')).toEqual(['+tada'])
+    expect(stubReactionsOn(run, 'alpha', '1700000100.000001')).toEqual(['+hourglass'])
+    expect(queuedReactionOf(run, 'alpha', '1700000100.000001')).toEqual({ queued_ack_reaction: 'hourglass' })
+    for (const name of ['bravo', 'charlie']) expect(await run.relaunch(name)).toBe(LAUNCH_RESUMED_UNREPORTED)
+    const tada: ReactionsInForce = { ...inherited, queued_ack_reaction: 'tada' }
+    expect(records()).toEqual({ alpha: tada, bravo: tada, charlie: charlies })
+
+    // No other reaction on any persona's Slack side: no Delivered Reaction, none removed.
+    await run.acksSettled()
+    expect(run.stub('alpha').calls.reactionsAdd).toHaveLength(2)
+    expect(run.stub('alpha').calls.reactionsRemove).toEqual([])
+    for (const name of ['bravo', 'charlie']) {
+      expect(run.stub(name).calls.reactionsAdd).toEqual([])
+      expect(run.stub(name).calls.reactionsRemove).toEqual([])
+    }
+    // Both messages stay queued, undelivered, and nothing else was accepted.
+    expect(run.queued('alpha').map((i) => [i.accepted.ts, i.delivered])).toEqual([['1700000100.000001', false], ['1700000100.000002', false]])
+    expect(run.queued('bravo')).toEqual([])
+    expect(run.queued('charlie')).toEqual([])
+    await expectNothingPendingAfter(run)
+    expectNoPostNoLeak(run)
+  })
+
+  test("a confirmed change of alpha's own ack_reaction and the top-level queued_ack_reaction stays out of force in the running server with no launch; a fresh start over the same directories, with no Launch Call, puts both new values in force for every persona", async () => {
+    const { run, personas } = await running(['alpha', 'bravo'], { sessions: true, top: { queued_ack_reaction: 'hourglass' } })
+    const [, bravo] = personas
+    const atStart: ReactionsInForce = { ...DEFAULT_REACTIONS, queued_ack_reaction: 'hourglass' }
+    expect({ alpha: reactionsRecordOf('alpha'), bravo: reactionsRecordOf('bravo') }).toEqual({ alpha: atStart, bravo: atStart })
+    const cp = run.checkpoint()
+
+    await applyConfig(run, [h.persona('alpha', { ack_reaction: false }), bravo!], { queued_ack_reaction: 'tada' })
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.lifecycle.timeline).toEqual([])
+    expect({ alpha: reactionsRecordOf('alpha'), bravo: reactionsRecordOf('bravo') }).toEqual({ alpha: atStart, bravo: atStart })
+    expect(await acceptedQueuedReaction(run, 'bravo', '1700000200.000001')).toEqual({ queued_ack_reaction: 'hourglass' })
+    await expectNothingPendingAfter(run)
+    expectNoPostNoLeak(run)
+
+    // The next server start, without the real launch path: no Launch Call records anything.
+    await run.stop()
+    const restarted = await h.startDetecting()
+    for (const persona of personas) {
+      restarted.registerSession(persona.name)
+      restarted.stub(persona.name).script.inventory.push(membershipPage(persona.channels!.map(c => c.id)))
+    }
+    await restarted.membershipClock.runNext()
+    await restarted.ticks.tick()
+    expect(restarted.composition).toBeUndefined()
+    expect({ alpha: reactionsRecordOf('alpha'), bravo: reactionsRecordOf('bravo') }).toEqual({
+      alpha: { queued_ack_reaction: 'tada', ack_reaction: false },
+      bravo: { ...DEFAULT_REACTIONS, queued_ack_reaction: 'tada' },
+    })
+    expect(await acceptedQueuedReaction(restarted, 'bravo', '1700000200.000002')).toEqual({ queued_ack_reaction: 'tada' })
+    expect(queuedReactionOf(restarted, 'bravo', '1700000200.000001')).toEqual({ queued_ack_reaction: 'hourglass' })
+    expect(restarted.queued('alpha')).toEqual([])
+    await expectNothingPendingAfter(restarted)
+    expectNoPostNoLeak(restarted)
+  })
+
+  test.each<{ what: string; after: PersonaReaction; atDelivery: string[]; atReply: string }>([
+    {
+      what: 'an emoji',
+      after: 'white_check_mark',
+      atDelivery: [`+${DEFAULT_QUEUED_ACK_REACTION}`, `-${DEFAULT_QUEUED_ACK_REACTION}`, '+white_check_mark'],
+      atReply: '-white_check_mark',
+    },
+    { what: 'false (Off)', after: false, atDelivery: [`+${DEFAULT_QUEUED_ACK_REACTION}`], atReply: `-${DEFAULT_QUEUED_ACK_REACTION}` },
+  ])("a message accepted for alpha and still queued when a change of alpha's own ack_reaction to $what is confirmed is delivered after alpha's relaunch with the new Delivered Reaction, never the old one; with Off it gets none and its Queued Reaction stays until alpha's first reply removes it; alpha's reply is the only post (real launch, acknowledgement stages wired)", async ({ after, atDelivery, atReply }) => {
+    const { run, personas } = await running(['alpha', 'bravo'], { ...REAL_LAUNCH, ackReactions: true, sessions: true })
+    const [alpha, bravo] = personas
+    const ts = '1700000300.000001'
+    // Accepted, its Queued Reaction added, and queued undelivered.
+    expect(await acceptedQueuedReaction(run, 'alpha', ts)).toEqual({ queued_ack_reaction: DEFAULT_QUEUED_ACK_REACTION })
+    await run.acksSettled()
+    expect(stubReactionsOn(run, 'alpha', ts)).toEqual([`+${DEFAULT_QUEUED_ACK_REACTION}`])
+    expect(run.queued('alpha').map((i) => [i.accepted.ts, i.delivered])).toEqual([[ts, false]])
+    const rowBefore = h.rowOf('alpha')
+    const session = run.session('alpha')
+    const adFrom = run.composition!.agentDirectorCalls.length
+    const cp = run.checkpoint()
+
+    // Confirmed: nothing done to alpha's instance, and the old reactions stay in force.
+    await applyConfig(run, [h.persona('alpha', { ack_reaction: after }), bravo!])
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.lifecycle.timeline).toEqual([])
+    expect(adCallsSince(run, adFrom)).toEqual([])
+    expect(h.rowOf('alpha')).toEqual(rowBefore)
+    expect(run.session('alpha')).toBe(session!)
+    expect(reactionsRecordOf('alpha')).toEqual(DEFAULT_REACTIONS)
+    expect(run.queued('alpha').map((i) => [i.accepted.ts, i.delivered])).toEqual([[ts, false]])
+    await run.acksSettled()
+    expect(stubReactionsOn(run, 'alpha', ts)).toEqual([`+${DEFAULT_QUEUED_ACK_REACTION}`])
+    expect(run.logsOf(MESSAGE_DELIVERED)).toEqual([])
+
+    // Alpha's relaunch puts the new value in force; then the queued message is delivered.
+    h.seedRow(alpha!, { state: 'ended' })
+    expect(await run.relaunch('alpha')).toBe(LAUNCH_RESUMED_UNREPORTED)
+    expect(reactionsRecordOf('alpha')).toEqual({ ...DEFAULT_REACTIONS, ack_reaction: after })
+    expect((await run.deliverQueued('alpha')).delivered).toBe(true)
+    expect(run.queued('alpha').map((i) => [i.accepted.ts, i.delivered])).toEqual([[ts, true]])
+    // The delivered stage ran: its one message-delivered line for this message.
+    const delivered = run.logsOf(MESSAGE_DELIVERED)
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toContain(`persona=${renderPersonaRef('alpha', h.key('alpha'))} `)
+    expect(delivered[0]).toContain(` ts=${JSON.stringify(ts)} `)
+    expect(stubReactionsOn(run, 'alpha', ts)).toEqual(atDelivery)
+    expect(run.stub('alpha').calls.reactionsAdd.map((c) => c.name)).not.toContain(DEFAULT_ACK_REACTION)
+
+    // Alpha's first reply removes what is showing: the Delivered Reaction, or with Off the Queued Reaction.
+    const reply = await run.callTool('alpha', 'reply', { chat_id: ownChannel('alpha'), message_id: ts, text: 'answer' })
+    expect(reply.isError).toBe(false)
+    await until(() => stubReactionsOn(run, 'alpha', ts).length > atDelivery.length)
+    await run.acksSettled()
+    expect(stubReactionsOn(run, 'alpha', ts)).toEqual([...atDelivery, atReply])
+    expect(run.logsOf(MESSAGE_DELIVERED)).toEqual(delivered)
+    expect(run.slackPosts().map((c) => {
+      const { channel, text } = c.args as { channel?: string; text?: string }
+      return { channel, text }
+    })).toEqual([{ channel: ownChannel('alpha'), text: 'answer' }])
+    expect(run.stub('bravo').calls.reactionsAdd).toEqual([])
+    expect(run.stub('bravo').calls.reactionsRemove).toEqual([])
+    expect(run.queued('bravo')).toEqual([])
+    assertNoLeak(run.captured())
+  })
+})
+
+/** The prompt keys, in the order the preview reports them. */
+type PromptKey = 'append_system_prompt_file' | 'system_prompt_mode'
+
+/** A prompt file under the harness root, created so its real path is its own. */
+function promptFile(name: string): string {
+  const path = join(h.root, `${name}.md`)
+  writeFileSync(path, `${name}\n`)
+  return path
+}
+
+/** Persona `name`'s applied prompt-key Effective values and own flags, as `run.serverConfig()` holds them. */
+function appliedPromptOf(run: ReloadRun, name: string) {
+  const persona = run.serverConfig()!.personas.find((p) => p.key === h.key(name))!
+  return {
+    append_system_prompt_file: persona.append_system_prompt_file,
+    system_prompt_mode: persona.system_prompt_mode,
+    own: { append_system_prompt_file: persona.own_settings.append_system_prompt_file, system_prompt_mode: persona.own_settings.system_prompt_mode },
+  }
+}
+
+describe('a confirmed prompt-key change keeps every instance, and takes effect at the persona\'s next launch', () => {
+  test.each<{ what: string; keys: PromptKey[]; own: (files: { own: string }) => Partial<PersonaInput>; mode: string }>([
+    { what: 'append_system_prompt_file', keys: ['append_system_prompt_file'], own: (f) => ({ append_system_prompt_file: f.own }), mode: 'append' },
+    { what: 'system_prompt_mode', keys: ['system_prompt_mode'], own: () => ({ system_prompt_mode: 'none' }), mode: 'none' },
+    {
+      what: 'append_system_prompt_file and system_prompt_mode',
+      keys: ['append_system_prompt_file', 'system_prompt_mode'],
+      own: (f) => ({ append_system_prompt_file: f.own, system_prompt_mode: 'none' }),
+      mode: 'none',
+    },
+  ])("bravo's own $what changed is previewed as its next-launch line; confirmed, it records no lifecycle call and makes no agent-director call, keeps bravo's connection, MCP session and row, leaves alpha untouched, and the applied bravo carries the new Effective value marked own (real launch)", async ({ keys, own, mode }) => {
+    const shared = promptFile('shared')
+    const files = { own: promptFile('bravo-own') }
+    const { run, personas } = await running(['alpha', 'bravo'], { ...REAL_LAUNCH, sessions: true, top: { append_system_prompt_file: shared } })
+    const [alpha] = personas
+    const names = ['alpha', 'bravo']
+    const snapshot = () => Object.fromEntries(names.map((n) => [n, { row: h.rowOf(n), side: slackSideOf(run, n) }]))
+    const kept = snapshot()
+    const sessions = Object.fromEntries(names.map((n) => [n, run.session(n)]))
+    const inherited = { append_system_prompt_file: shared, system_prompt_mode: 'append', own: { append_system_prompt_file: false, system_prompt_mode: false } }
+    expect(appliedPromptOf(run, 'bravo')).toEqual(inherited)
+    const compositionFrom = run.composition!.calls.length
+    const adFrom = run.composition!.agentDirectorCalls.length
+    const cp = run.checkpoint()
+
+    const lines = await previewConfig(run, [alpha!, h.persona('bravo', own(files))], { append_system_prompt_file: shared })
+    expect(lines.filter((l) => l.startsWith('persona '))).toEqual([
+      `persona ${renderPersonaRef('bravo', h.key('bravo'))}: ${keys.join(', ')} changed: ${nextLaunchClause(keys[0]!, 'own')}.`,
+    ])
+    expect(lines.filter((l) => l.includes(renderPersonaRef('alpha', h.key('alpha'))))).toEqual([])
+    expect(lines.filter((l) => l.startsWith('server-wide setting '))).toEqual([])
+    h.confirm()
+    await run.ticks.tick()
+
+    // In no apply step 2 to 5, and no instance call.
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.lifecycle.timeline).toEqual([])
+    expect(run.composition!.calls.slice(compositionFrom)).toEqual([])
+    expect(adCallsSince(run, adFrom)).toEqual([])
+    expect(snapshot()).toEqual(kept)
+    for (const name of names) expect(run.session(name)).toBe(sessions[name]!)
+    expect(run.logsOf(RELOAD_APPLIED)).toHaveLength(1)
+    // Applied: bravo's new Effective values, marked own; alpha's as before.
+    expect(appliedPromptOf(run, 'bravo')).toEqual({
+      append_system_prompt_file: keys.includes('append_system_prompt_file') ? files.own : shared,
+      system_prompt_mode: mode,
+      own: { append_system_prompt_file: keys.includes('append_system_prompt_file'), system_prompt_mode: keys.includes('system_prompt_mode') },
+    })
+    expect(appliedPromptOf(run, 'alpha')).toEqual(inherited)
+    await expectNothingPendingAfter(run)
+    expectNoPostNoLeak(run)
+  })
+
+  test.each<{
+    what: string
+    keys: PromptKey[]
+    after: (files: { shared: string; next: string }) => TopLevel
+    charlie: (files: { charlie: string }) => Partial<PersonaInput>
+    inheritors: (files: { shared: string; next: string }) => { append_system_prompt_file: string; system_prompt_mode: string }
+  }>([
+    {
+      what: 'append_system_prompt_file',
+      keys: ['append_system_prompt_file'],
+      after: (f) => ({ append_system_prompt_file: f.next }),
+      charlie: (f) => ({ append_system_prompt_file: f.charlie }),
+      inheritors: (f) => ({ append_system_prompt_file: f.next, system_prompt_mode: 'append' }),
+    },
+    {
+      what: 'system_prompt_mode',
+      keys: ['system_prompt_mode'],
+      after: (f) => ({ append_system_prompt_file: f.shared, system_prompt_mode: 'none' }),
+      charlie: () => ({ system_prompt_mode: 'append' }),
+      inheritors: (f) => ({ append_system_prompt_file: f.shared, system_prompt_mode: 'none' }),
+    },
+    {
+      what: 'append_system_prompt_file and system_prompt_mode',
+      keys: ['append_system_prompt_file', 'system_prompt_mode'],
+      after: (f) => ({ append_system_prompt_file: f.next, system_prompt_mode: 'none' }),
+      charlie: (f) => ({ append_system_prompt_file: f.charlie, system_prompt_mode: 'append' }),
+      inheritors: (f) => ({ append_system_prompt_file: f.next, system_prompt_mode: 'none' }),
+    },
+  ])("the top-level $what changed, inherited by alpha and bravo and overridden by charlie, is previewed as one line per key listing exactly alpha and bravo and no persona line; confirmed, nothing is done to any persona and every row and session is kept; the applied inheritors carry the new Effective values and charlie its own, while the server's top-level values stay the start-time ones (real launch)", async ({ keys, after, charlie, inheritors }) => {
+    const files = { shared: promptFile('shared'), next: promptFile('shared-next'), charlie: promptFile('charlie-own') }
+    const names = ['alpha', 'bravo', 'charlie']
+    const ref = (name: string) => renderPersonaRef(name, h.key(name))
+    const { run, personas } = await running(['alpha', 'bravo', ['charlie', charlie(files)]], {
+      ...REAL_LAUNCH,
+      sessions: true,
+      top: { append_system_prompt_file: files.shared },
+    })
+    const charlieBefore = appliedPromptOf(run, 'charlie')
+    expect(charlieBefore.own).toEqual({
+      append_system_prompt_file: 'append_system_prompt_file' in charlie(files),
+      system_prompt_mode: 'system_prompt_mode' in charlie(files),
+    })
+    const snapshot = () => Object.fromEntries(names.map((n) => [n, { row: h.rowOf(n), side: slackSideOf(run, n) }]))
+    const kept = snapshot()
+    const sessions = Object.fromEntries(names.map((n) => [n, run.session(n)]))
+    const compositionFrom = run.composition!.calls.length
+    const adFrom = run.composition!.agentDirectorCalls.length
+    const cp = run.checkpoint()
+
+    const lines = await previewConfig(run, personas, after(files))
+    expect(lines.filter((l) => l.startsWith('server-wide setting '))).toEqual(
+      keys.map((key) => `server-wide setting ${key} changed: inherited by ${ref('alpha')}, ${ref('bravo')}; ${nextLaunchClause(key, 'top-level')}.`),
+    )
+    expect(lines.filter((l) => l.includes(ref('charlie')))).toEqual([])
+    expect(lines.filter((l) => l.startsWith('persona '))).toEqual([])
+    h.confirm()
+    await run.ticks.tick()
+
+    // Nothing done to any persona: no apply step, no instance call, every row, connection and session kept.
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.lifecycle.timeline).toEqual([])
+    expect(run.composition!.calls.slice(compositionFrom)).toEqual([])
+    expect(adCallsSince(run, adFrom)).toEqual([])
+    expect(snapshot()).toEqual(kept)
+    for (const name of names) expect(run.session(name)).toBe(sessions[name]!)
+    expect(run.logsOf(RELOAD_APPLIED)).toHaveLength(1)
+    // Applied: the inheritors' new Effective values, charlie's own kept; the
+    // top-level values stay the start-time ones (configInEffect), so the change
+    // reaches a persona only through its Effective value at its next launch.
+    const notOwn = { append_system_prompt_file: false, system_prompt_mode: false }
+    for (const name of ['alpha', 'bravo']) expect(appliedPromptOf(run, name)).toEqual({ ...inheritors(files), own: notOwn })
+    expect(appliedPromptOf(run, 'charlie')).toEqual(charlieBefore)
+    expect(run.serverConfig()!.append_system_prompt_file).toBe(files.shared)
+    expect(run.serverConfig()!.system_prompt_mode).toBe('append')
+    expect(run.appliedConfigs.at(-1)!.append_system_prompt_file).toBe(after(files).append_system_prompt_file)
+    await expectNothingPendingAfter(run)
+    expectNoPostNoLeak(run)
+  })
+})
+
+/** The real launch path with the production launch preparer installed (`opts.launchPromptPreparer`). */
+const REAL_LAUNCH_WITH_PREPARER: RunningOptions = { ...REAL_LAUNCH, launchPromptPreparer: true }
+
+/** The generated file's content with `operator`'s content after the Tag Description, or the Tag Description alone. */
+function promptContent(operator?: string): string {
+  return operator === undefined ? TAG_DESCRIPTION : `${TAG_DESCRIPTION}\n\n${readFileSync(operator, 'utf-8')}`
+}
+
+/** Persona `name`'s Persona Prompt File as the run's preparer wrote it under `h.stateDir`; undefined when absent. */
+function personaPromptOf(name: string): string | undefined {
+  const path = personaPromptFilePath(h.stateDir, h.key(name))
+  return existsSync(path) ? readFileSync(path, 'utf-8') : undefined
+}
+
+/** The Shared Prompt File as the run's preparer wrote it under `h.stateDir`; undefined when absent. */
+function sharedPromptOf(): string | undefined {
+  const path = botSystemPromptPath(h.stateDir)
+  return existsSync(path) ? readFileSync(path, 'utf-8') : undefined
+}
+
+/** Every spawn's params the stub received for persona `name`, in order (collisions included). */
+function spawnParamsOf(run: ReloadRun, name: string): SpawnParams[] {
+  const id = personaInstanceId(h.key(name))
+  return run.composition!.agentDirector.spawnCalls.filter((params) => params.instance_id === id)
+}
+
+/**
+ * The per-call `agent_args` a spawn of persona `name` passes, spelled out
+ * (start-time `mcp`, the snapshot pair unless `fresh` is `false`). The
+ * Persona Prompt File sits under `promptDir`: the installed preparer's
+ * `stateDir` (`h.stateDir` with `REAL_LAUNCH_WITH_PREPARER`), else, with no
+ * preparer installed, `resolveServerStateDir()`.
+ */
+function expectedAgentArgs(name: string, mcp: string, { fresh = true, promptDir = resolveServerStateDir() }: { fresh?: boolean; promptDir?: string } = {}): string[] {
+  return [
+    '--mcp-config', mcp,
+    '--append-system-prompt-file', personaPromptFilePath(promptDir, h.key(name)),
+    '--allowedTools', REPLY_TOOL_ALLOW_RULE,
+    ...(fresh ? ['--system-prompt-snapshot', 'off'] : []),
+  ]
+}
+
+/**
+ * Persona `name`'s next Launch through the restart path: its row is made
+ * `ended` with another directory's `config_dir` label, so the ladder's
+ * optimistic spawn collides and a reuse spawn of its id follows; both
+ * generated files are removed first, so what they hold afterwards is what
+ * this Launch wrote. Returns the reuse spawn's params.
+ */
+async function nextLaunch(run: ReloadRun, persona: PersonaInput): Promise<SpawnParams> {
+  h.seedRow(persona, { state: 'ended', configDir: h.configDir(`${persona.name}-earlier`) })
+  rmSync(personaPromptFilePath(h.stateDir, h.key(persona.name)), { force: true })
+  rmSync(botSystemPromptPath(h.stateDir), { force: true })
+  const from = run.composition!.instanceCallsOf(persona.name).length
+  expect(await run.relaunch(persona.name)).toBe(true)
+  expect(instanceCallsSince(run, persona.name, from)).toEqual(['spawn ErrInstanceIdCollision', 'reuse-spawn ok'])
+  const spawns = spawnParamsOf(run, persona.name).slice(-2)
+  // The collided spawn and the reuse spawn pass the same arguments.
+  expect(spawns[0]!.agent_args).toEqual(spawns[1]!.agent_args)
+  expect(spawns[1]!.reuse_finished).toBe(true)
+  return spawns[1]!
+}
+
+describe('a confirmed prompt change reaches the next Launch through the launch preparer (real launch, production preparer)', () => {
+  test.each<{ what: string; after: (files: { shared: string; next: string }) => TopLevel; inherited: (files: { shared: string; next: string }) => string | undefined }>([
+    { what: 'append_system_prompt_file', after: (f) => ({ append_system_prompt_file: f.next }), inherited: (f) => f.next },
+    { what: 'system_prompt_mode', after: (f) => ({ append_system_prompt_file: f.shared, system_prompt_mode: 'none' }), inherited: () => undefined },
+  ])("a confirmed top-level $what change reaches alpha's next Launch (inheriting) in its Persona Prompt File and the Shared Prompt File; charlie's next Launch (own file and mode) keeps its own content while the Shared Prompt File still follows the top level; run.serverConfig() keeps the start-time values", async ({ after, inherited }) => {
+    const files = { shared: promptFile('shared'), next: promptFile('shared-next'), charlie: promptFile('charlie-own') }
+    const { run, personas } = await running(['alpha', ['charlie', { append_system_prompt_file: files.charlie, system_prompt_mode: 'append' }]], {
+      ...REAL_LAUNCH_WITH_PREPARER,
+      top: { append_system_prompt_file: files.shared },
+    })
+    const [alpha, charlie] = personas
+    // The start's launches wrote each file from the start-time values.
+    expect(personaPromptOf('alpha')).toBe(promptContent(files.shared))
+    expect(personaPromptOf('charlie')).toBe(promptContent(files.charlie))
+    expect(sharedPromptOf()).toBe(promptContent(files.shared))
+
+    await applyConfig(run, personas, after(files))
+    expect(run.serverConfig()!.append_system_prompt_file).toBe(files.shared)
+    expect(run.serverConfig()!.system_prompt_mode).toBe('append')
+
+    const alphaSpawn = await nextLaunch(run, alpha!)
+    expect(personaPromptOf('alpha')).toBe(promptContent(inherited(files)))
+    expect(sharedPromptOf()).toBe(promptContent(inherited(files)))
+    expect(alphaSpawn.agent_args).toContain(personaPromptFilePath(h.stateDir, h.key('alpha')))
+
+    const charlieSpawn = await nextLaunch(run, charlie!)
+    expect(personaPromptOf('charlie')).toBe(promptContent(files.charlie))
+    expect(sharedPromptOf()).toBe(promptContent(inherited(files)))
+    expect(charlieSpawn.agent_args).toContain(personaPromptFilePath(h.stateDir, h.key('charlie')))
+
+    // The running server's top-level values stay the start-time ones.
+    expect(run.serverConfig()!.append_system_prompt_file).toBe(files.shared)
+    expect(run.serverConfig()!.system_prompt_mode).toBe('append')
+    expect(run.logs.filter((l) => l.includes('system-prompt-unwritable'))).toEqual([])
+    expectNoPostNoLeak(run)
+  })
+
+  test("a confirmed change of bravo's own append_system_prompt_file makes no lifecycle call, and only bravo's next Launch writes the new content to its Persona Prompt File; alpha's file and the Shared Prompt File keep the top-level content", async () => {
+    const files = { shared: promptFile('shared'), own: promptFile('bravo-own') }
+    const { run, personas } = await running(['alpha', 'bravo'], { ...REAL_LAUNCH_WITH_PREPARER, top: { append_system_prompt_file: files.shared } })
+    const [alpha] = personas
+    expect(personaPromptOf('bravo')).toBe(promptContent(files.shared))
+    const cp = run.checkpoint()
+
+    const bravo = h.persona('bravo', { append_system_prompt_file: files.own })
+    await applyConfig(run, [alpha!, bravo], { append_system_prompt_file: files.shared })
+    expect(run.since(cp).lifecycle).toEqual([])
+    // Not yet launched: bravo's file is still the start's.
+    expect(personaPromptOf('bravo')).toBe(promptContent(files.shared))
+
+    await nextLaunch(run, bravo)
+    expect(personaPromptOf('bravo')).toBe(promptContent(files.own))
+    expect(sharedPromptOf()).toBe(promptContent(files.shared))
+    expect(personaPromptOf('alpha')).toBe(promptContent(files.shared))
+    expect(spawnParamsOf(run, 'alpha').length).toBe(1)
+    expectNoPostNoLeak(run)
+  })
+
+  test('after a confirmed change of mcp_config_path and fresh_system_prompt, the next spawn still passes the start-time values in its per-call agent_args, naming its own Persona Prompt File', async () => {
+    const start = join(h.root, 'mcp-start.json')
+    const { run, personas } = await running(['alpha', 'bravo'], { ...REAL_LAUNCH_WITH_PREPARER, top: { mcp_config_path: start } })
+    const [, bravo] = personas
+    expect(spawnParamsOf(run, 'bravo').at(-1)!.agent_args).toEqual(expectedAgentArgs('bravo', start, { promptDir: h.stateDir }))
+
+    await applyConfig(run, personas, { mcp_config_path: join(h.root, 'mcp-next.json'), fresh_system_prompt: false })
+    expect(run.appliedConfigs.at(-1)!.mcp_config_path).toBe(join(h.root, 'mcp-next.json'))
+    expect(run.appliedConfigs.at(-1)!.fresh_system_prompt).toBe(false)
+
+    const spawn = await nextLaunch(run, bravo!)
+    expect(spawn.agent_args).toEqual(expectedAgentArgs('bravo', start, { promptDir: h.stateDir }))
+    expect(personaPromptOf('bravo')).toBe(promptContent())
     expectNoPostNoLeak(run)
   })
 })
@@ -5923,21 +6467,11 @@ describe('a changed server-wide setting is recorded and takes effect at the next
   })
 })
 
-describe('step 5: the agent-director template refresh (step 5)', () => {
+describe("a confirmed change never rewrites the template, and each persona's spawn keeps its own memory-read rule", () => {
   beforeEach(useConfigDirs)
 
   /** The top-level default charlie inherits. */
   const DEFAULT_TOP = (): TopLevel => ({ claude_config_dir: h.configDir('default') })
-
-  interface RefreshRow {
-    label: string
-    /** The candidate over the running alpha and bravo (own directories) and charlie (inheriting `DEFAULT_TOP`). */
-    next: (personas: PersonaInput[], top: TopLevel) => { personas: PersonaInput[]; top: TopLevel }
-    /** The effective config directories, as written, after it. */
-    dirs: () => string[]
-    /** The candidate has no effective change: the apply runs step 5 only and logs reload-noop. */
-    noop?: boolean
-  }
 
   /** delta, its files created, added to `personas`. */
   function withDelta(personas: PersonaInput[], overrides: Partial<PersonaInput> = {}): PersonaInput[] {
@@ -5946,127 +6480,73 @@ describe('step 5: the agent-director template refresh (step 5)', () => {
     return [...personas, delta]
   }
 
-  const REFRESH_ROWS: RefreshRow[] = [
+  test.each<{ label: string; next: (personas: PersonaInput[]) => PersonaInput[]; kept: string[]; added?: () => string }>([
+    { label: 'bravo, the only persona using its directory, removed', next: ([alpha, , charlie]) => [alpha!, charlie!], kept: ['alpha', 'charlie'] },
     {
-      label: "bravo's own directory moved to a new one",
-      next: ([alpha, , charlie], top) => ({ personas: [alpha!, h.persona('bravo', { claude_config_dir: h.configDir('bravo-moved') }), charlie!], top }),
-      dirs: () => [ownConfigDir('alpha'), h.configDir('bravo-moved'), h.configDir('default')],
+      label: "delta added whose claude_config_dir is a symlink to alpha's directory",
+      next: (personas) => withDelta(personas, { claude_config_dir: configDirLink('delta-link', ownConfigDir('alpha')) }),
+      kept: ['alpha', 'bravo', 'charlie'],
+      // The rule is built from the path as written, never its real path (alpha's directory).
+      added: () => configDirLinkPath('delta-link'),
     },
-    {
-      label: 'the top-level default charlie inherits changed',
-      next: (personas) => ({ personas, top: { claude_config_dir: h.configDir('default-new') } }),
-      dirs: () => [ownConfigDir('alpha'), ownConfigDir('bravo'), h.configDir('default-new')],
-    },
-    {
-      label: 'delta added with a new directory',
-      next: (personas, top) => ({ personas: withDelta(personas), top }),
-      dirs: () => [ownConfigDir('alpha'), ownConfigDir('bravo'), h.configDir('default'), ownConfigDir('delta')],
-    },
-    {
-      label: 'bravo, the only persona using its directory, removed',
-      next: ([alpha, , charlie], top) => ({ personas: [alpha!, charlie!], top }),
-      dirs: () => [ownConfigDir('alpha'), h.configDir('default')],
-    },
-    {
-      // Director decision (c): the set is compared as written, so a new spelling of a used directory refreshes.
-      label: "delta added whose claude_config_dir is a symlink to alpha's directory (unchanged by real path, changed as written)",
-      next: (personas, top) => ({ personas: withDelta(personas, { claude_config_dir: configDirLink('delta-link', ownConfigDir('alpha')) }), top }),
-      dirs: () => [ownConfigDir('alpha'), ownConfigDir('bravo'), h.configDir('default'), join(dirname(ownConfigDir('alpha')), 'delta-link')],
-    },
-    {
-      label: "bravo's directory rewritten, on its own, as a symlink to the same real path (no effective change)",
-      next: ([alpha, , charlie], top) => ({
-        personas: [alpha!, h.persona('bravo', { claude_config_dir: configDirLink('bravo-link', ownConfigDir('bravo')) }), charlie!],
-        top,
-      }),
-      dirs: () => [ownConfigDir('alpha'), join(dirname(ownConfigDir('alpha')), 'bravo-link'), h.configDir('default')],
-      noop: true,
-    },
-  ]
-
-  test.each(REFRESH_ROWS)('step 5: $label changes the set of effective config directories, so the apply refreshes the template exactly once, its allow rules covering exactly the new set and every other field as installed (real composition)', async ({ next, dirs, noop }) => {
-    const { run, personas } = await running(['alpha', 'bravo', ['charlie', { claude_config_dir: undefined }]], { realLifecycle: true, top: DEFAULT_TOP() })
-    const installed = run.composition!.installedTemplate!
-    expect(installed.allow).toEqual(templateAllowRules(ownConfigDir('alpha'), ownConfigDir('bravo'), h.configDir('default')))
-    const candidate = next(personas, DEFAULT_TOP())
+  ])("$label: the apply makes no makeTemplate call, an added persona's spawn carries only its own rule, and every other persona gets no lifecycle call and its next spawn keeps its own rule (real launch)", async ({ next, kept, added }) => {
+    const { run, personas } = await running(['alpha', 'bravo', ['charlie', { claude_config_dir: undefined }]], { ...REAL_LAUNCH, top: DEFAULT_TOP() })
+    const dirOf: Record<string, string> = { alpha: ownConfigDir('alpha'), bravo: ownConfigDir('bravo'), charlie: h.configDir('default') }
+    for (const name of ['alpha', 'bravo', 'charlie']) expect(lastSpawnAllowOf(run, name)).toEqual(spawnAllowFor(dirOf[name]!))
     const cp = run.checkpoint()
 
-    await applyConfig(run, candidate.personas, candidate.top)
+    await applyConfig(run, next(personas), DEFAULT_TOP())
 
-    expect(run.lifecycle.of('template-refresh')).toEqual([refreshRecord('refreshed')])
-    expect(templateCalls(run)).toEqual([{ ...installed, allow: templateAllowRules(...dirs()), overwrite: true }])
-    expect(run.logs.filter((l) => l.startsWith('[slack] template refresh: '))).toHaveLength(1)
-    if (noop) {
-      expect(run.since(cp).lifecycle).toEqual([refreshRecord('refreshed')])
-      expect(run.logsOf(RELOAD_NOOP)).toHaveLength(1)
-      expect(run.logsOf(RELOAD_APPLIED)).toEqual([])
-    } else {
-      expect(run.logsOf(RELOAD_APPLIED)).toHaveLength(1)
-      expect(run.logsOf(RELOAD_NOOP)).toEqual([])
-    }
-    await expectNothingPendingAfter(run)
-    expectNoPostNoLeak(run)
-  })
-
-  test.each<{ label: string; next: (personas: PersonaInput[]) => PersonaInput[] }>([
-    { label: 'a stop_hook_bootstrap-only change', next: ([a, , c]) => [a!, h.persona('bravo', { stop_hook_bootstrap: false }), c!] },
-    { label: "a destructive modify (bravo's working directory moved)", next: ([a, b, c]) => [a!, movedDirectory(b!), c!] },
-    {
-      label: 'an in-place change',
-      next: ([a, , c]) => [a!, h.persona('bravo', { channels: [{ id: ownChannel('bravo'), delivery: 'all' }, { id: EXTRA_CHANNEL, delivery: 'all' }] }), c!],
-    },
-    {
-      label: "bravo moved into alpha's directory while charlie still uses bravo's old one",
-      next: ([a, , c]) => [a!, h.persona('bravo', { claude_config_dir: ownConfigDir('alpha') }), c!],
-    },
-  ])('step 5: $label leaves the set of effective config directories as it was, so the apply makes no makeTemplate call (real composition)', async ({ next }) => {
-    // charlie shares bravo's directory.
-    const { run, personas } = await running(['alpha', 'bravo', ['charlie', { claude_config_dir: ownConfigDir('bravo') }]], { realLifecycle: true })
-    const cp = run.checkpoint()
-
-    await applyConfig(run, next(personas))
-
-    expect(run.since(cp).lifecycle.filter((r) => r.op === 'template-refresh')).toEqual([])
-    expect(run.lifecycle.applyTimeline.filter((e) => e.op === 'template-refresh')).toEqual([])
     expect(templateCalls(run)).toEqual([])
-    expect(run.logs.filter((l) => l.startsWith('[slack] template refresh: '))).toEqual([])
+    expect(run.since(cp).lifecycle.filter((r) => keysOf(...kept).includes(r.key))).toEqual([])
+    if (added !== undefined) {
+      expect(run.lifecycle.outcome(h.key('delta'))).toBe('up')
+      expect(spawnParamsOf(run, 'delta').map((p) => p.allow)).toEqual([spawnAllowFor(added())])
+    }
     expect(run.logsOf(RELOAD_APPLIED)).toHaveLength(1)
     await expectNothingPendingAfter(run)
+    for (const name of kept) {
+      expect((await nextLaunch(run, personas.find((p) => p.name === name)!)).allow).toEqual(spawnAllowFor(dirOf[name]!))
+    }
     expectNoPostNoLeak(run)
   })
 
-  test("step 5 keeps the template's start-time server-wide arguments: an apply that adds delta with a new directory and also changes mcp_config_path and the system-prompt settings refreshes the allow rules only, without probing the append file again (real composition)", async () => {
+  test("every spawn keeps its start-time per-call arguments: an apply that adds delta with a new directory and also changes mcp_config_path and the system-prompt settings makes no makeTemplate call; delta's spawn passes the start-time mcp_config_path and its own Persona Prompt File, never the operator file, whose absence changes nothing, and only delta's own memory-read rule; alpha's and bravo's next spawns keep their own rules (real launch)", async () => {
     const prompt = join(h.root, 'system-prompt.md')
     writeFileSync(prompt, 'be brief\n')
     const startTop: TopLevel = { mcp_config_path: join(h.root, 'mcp-start.json'), system_prompt_mode: 'append', append_system_prompt_file: prompt }
-    const { run, personas } = await running(['alpha', 'bravo'], { realLifecycle: true, top: startTop })
-    // the template always appends the generated prompt; an
-    // operator file's later absence cannot change the installed arguments.
+    const { run, personas } = await running(['alpha', 'bravo'], { ...REAL_LAUNCH, top: startTop })
+    // every spawn names its own generated prompt file; an
+    // operator file's later absence cannot change a spawn's arguments.
     rmSync(prompt)
-    const installed = run.composition!.installedTemplate!
-    expect(installed.agent_args).toEqual(expect.arrayContaining(['--mcp-config', startTop.mcp_config_path!, '--append-system-prompt-file', botSystemPromptPath(resolveServerStateDir())]))
-    expect(installed.agent_args).not.toContain(prompt)
+    for (const name of ['alpha', 'bravo']) {
+      expect(spawnParamsOf(run, name).at(-1)!.agent_args).toEqual(expectedAgentArgs(name, startTop.mcp_config_path!))
+    }
 
     await applyConfig(run, withDelta(personas), { mcp_config_path: join(h.root, 'mcp-next.json'), system_prompt_mode: 'none' })
 
-    expect(templateCalls(run)).toEqual([
-      { ...installed, allow: templateAllowRules(ownConfigDir('alpha'), ownConfigDir('bravo'), ownConfigDir('delta')), overwrite: true },
-    ])
+    expect(templateCalls(run)).toEqual([])
     expect(run.serverConfig()!.mcp_config_path).toBe(startTop.mcp_config_path!)
     expect(run.serverConfig()!.system_prompt_mode).toBe('append')
     expect(run.lifecycle.outcome(h.key('delta'))).toBe('up')
+    const deltaSpawn = spawnParamsOf(run, 'delta').at(-1)!
+    expect(deltaSpawn.agent_args).toEqual(expectedAgentArgs('delta', startTop.mcp_config_path!))
+    expect(deltaSpawn.agent_args).not.toContain(prompt)
+    expect(deltaSpawn.allow).toEqual(spawnAllowFor(ownConfigDir('delta')))
     expect(run.logsOf(RELOAD_APPLIED)).toHaveLength(1)
     await expectNothingPendingAfter(run)
+    for (const persona of personas) expect((await nextLaunch(run, persona)).allow).toEqual(spawnAllowFor(ownConfigDir(persona.name)))
     expectNoPostNoLeak(run)
   })
 
   // fresh_system_prompt is a start-time server-wide
   // setting. A confirmed change of only it is recorded; the running server keeps
-  // `true` and the template it installed (the pair); the next start runs `false`.
-  test("a confirmed change of only fresh_system_prompt to false is recorded and makes no template call or lifecycle operation: the running server keeps true and the installed pair, and the next start installs the template without it (real composition)", async () => {
-    const { run, personas } = await running(['alpha', 'bravo'], { realLifecycle: true })
-    const installed = run.composition!.installedTemplate!
-    expect(installed.agent_args!.slice(-2)).toEqual(['--system-prompt-snapshot', 'off'])
+  // `true` and its spawns the pair; the next start runs `false`.
+  test("a confirmed change of only fresh_system_prompt to false is recorded and makes no template call or lifecycle operation: the running server keeps true and its next spawn the pair, and the next start's spawns pass no pair (real launch)", async () => {
+    const { run, personas } = await running(['alpha', 'bravo'], REAL_LAUNCH)
+    const [, bravo] = personas
+    const mcp = run.serverConfig()!.mcp_config_path
+    expect(spawnParamsOf(run, 'bravo').at(-1)!.agent_args).toEqual(expectedAgentArgs('bravo', mcp))
     expect(run.serverConfig()!.fresh_system_prompt).toBe(true)
     const cp = run.checkpoint()
 
@@ -6080,95 +6560,31 @@ describe('step 5: the agent-director template refresh (step 5)', () => {
     expect(applied).toHaveLength(1)
     expect(applied[0]).toContain('server-wide settings: 1 changed')
     expect(run.logsOf(RELOAD_NOOP)).toEqual([])
-    // The running server keeps its start-time value and the template as installed ...
-    expect(run.composition!.installedTemplate).toEqual(installed)
-    expect(run.composition!.installedTemplate!.agent_args!.slice(-2)).toEqual(['--system-prompt-snapshot', 'off'])
+    // The running server keeps its start-time value ...
     expect(run.serverConfig()!.fresh_system_prompt).toBe(true)
     // ... and the record holds the change.
     expect(JSON.parse(h.readRecord()!.toString('utf-8')).source.fresh_system_prompt).toBe(false)
     expect(run.appliedConfigs.at(-1)!.fresh_system_prompt).toBe(false)
     await expectNothingPendingAfter(run)
+    // bravo's next spawn still passes the pair.
+    expect((await nextLaunch(run, bravo!)).agent_args).toEqual(expectedAgentArgs('bravo', mcp))
     expectNoPostNoLeak(run)
 
     await run.stop()
-    const restarted = await h.start({ realLifecycle: true })
+    // Each persona's kept row ended under another directory, so the restart's launch is a reuse spawn.
+    for (const persona of personas) h.seedRow(persona, { state: 'ended', configDir: h.configDir(`${persona.name}-earlier`) })
+    const restarted = await h.start(REAL_LAUNCH)
 
     expect(restarted.serverConfig()!.fresh_system_prompt).toBe(false)
-    const restartedTemplate = restarted.composition!.installedTemplate!
-    expect(restartedTemplate.agent_args).not.toContain('--system-prompt-snapshot')
-    expect(restartedTemplate.agent_args).toEqual(installed.agent_args!.slice(0, -2))
+    for (const persona of personas) {
+      const spawn = spawnParamsOf(restarted, persona.name).at(-1)!
+      expect(spawn.reuse_finished).toBe(true)
+      expect(spawn.agent_args).toEqual(expectedAgentArgs(persona.name, mcp, { fresh: false }))
+    }
     expectNoPostNoLeak(restarted)
   })
 
-  test.each<{ label: string; err: () => Error }>([
-    { label: 'a typed agent-director error', err: () => errTemplateMalformed() },
-    // Its message holds a fake token: only a token-free rendering of it may be logged.
-    { label: 'a generic throw', err: () => new Error(`the template store is unavailable ${fakeToken(APP_TOKEN_PREFIX, 'refresh')}`) },
-  ])('step 5: a refresh rejected with $label is logged once, with no token, and is not fatal: the process does not exit, step 6 still brings up the added persona after it, reload-applied is logged and nothing stays pending (real composition)', async ({ err }) => {
-    const { run, personas } = await running(['alpha', 'bravo'], { realLifecycle: true })
-    const deltaKey = h.key('delta')
-    const candidate = withDelta(personas)
-    run.composition!.failTemplateRefresh(err())
-    const exit = spyOn(process, 'exit').mockImplementation((() => undefined) as never)
-    let exits: number
-    try {
-      await applyConfig(run, candidate)
-    } finally {
-      exits = exit.mock.calls.length
-      exit.mockRestore()
-    }
-
-    expect(exits).toBe(0)
-    expect(run.lifecycle.of('template-refresh')).toEqual([refreshRecord('failed')])
-    expect(templateCalls(run)).toHaveLength(1)
-    const refreshLines = run.logs.filter((l) => l.startsWith('[slack] template refresh: '))
-    expect(refreshLines).toHaveLength(1)
-    expect(refreshLines[0]).toContain('failed')
-    // Step 6 ran after it, and no step failed.
-    expect(run.lifecycle.applyTimeline).toEqual([
-      refreshEntry('start'),
-      refreshEntry('settled'),
-      { op: 'bring-up', key: deltaKey, phase: 'start' },
-      { op: 'bring-up', key: deltaKey, phase: 'settled' },
-    ])
-    expect(run.lifecycle.outcome(deltaKey)).toBe('up')
-    expect(run.logsOf('reload')).toEqual([])
-    expect(run.logsOf(RELOAD_APPLIED)).toHaveLength(1)
-    await expectNothingPendingAfter(run)
-    expectNoPostNoLeak(run)
-  })
-
-  test("step 5 settles before step 6: with the refresh held, delta, added with a new directory, is not brought up; released, the makeTemplate call comes before delta's spawn, so it launches with the refreshed template (real launch; section 2's interim gap closed)", async () => {
-    const { run, personas } = await running(['alpha', 'bravo'], REAL_LAUNCH)
-    const deltaKey = h.key('delta')
-    const candidate = withDelta(personas)
-    const refresh = run.lifecycle.hold('template-refresh')
-    const adFrom = run.composition!.agentDirectorCalls.length
-
-    const { applying } = await confirmConfig(run, candidate)
-    await refresh.entered
-    await turns()
-    expect(run.lifecycle.applyTimeline).toEqual([refreshEntry('start')])
-    expect(adCallsSince(run, adFrom)).toEqual([])
-    expect(run.lifecycle.keys('bring-up').filter((k) => k === deltaKey)).toEqual([])
-
-    refresh.release()
-    await applying
-
-    expect(run.lifecycle.applyTimeline).toEqual([
-      refreshEntry('start'),
-      refreshEntry('settled'),
-      { op: 'bring-up', key: deltaKey, phase: 'start' },
-      { op: 'bring-up', key: deltaKey, phase: 'settled' },
-    ])
-    const verbs = adCallsSince(run, adFrom).map((c) => `${c.verb}${c.id === undefined ? '' : ` ${c.id}`} ${c.result}`)
-    expect(verbs[0]).toBe('makeTemplate ok')
-    expect(verbs.filter((v) => v.startsWith('spawn '))).toEqual([`spawn ${personaInstanceId(deltaKey)} ok`])
-    expect(run.lifecycle.of('launch').filter((r) => r.key === deltaKey)).toEqual([{ op: 'launch', key: deltaKey, via: 'apply', action: 'spawned' }])
-    expectNoPostNoLeak(run)
-  })
-
-  test("step order across all six steps in one apply: bravo's removal and charlie's old half (step 2), delta's in-place change (3), golf's rotation (4), the refresh (5), then echo's addition and charlie's new half (6); held members show step 5 starts only once step 4 settled and step 6 only once step 5 settled, and alpha gets nothing", async () => {
+  test("step order across all four steps in one apply: bravo's removal and charlie's old half (step 2), delta's in-place change (3), golf's rotation (4), then echo's addition and charlie's new half (5); held members show step 3 starts only once step 2 settled and step 5 only once step 4 settled, and alpha gets nothing", async () => {
     const { run, personas } = await running(['alpha', 'bravo', 'charlie', 'delta', 'golf'])
     const [alpha, , charlie, , golf] = personas
     const [alphaKey, bravoKey, charlieKey, deltaKey, echoKey, golfKey] = keysOf('alpha', 'bravo', 'charlie', 'delta', 'echo', 'golf')
@@ -6180,13 +6596,12 @@ describe('step 5: the agent-director template refresh (step 5)', () => {
     const alphaUntouched = watchUntouched(run, 'alpha')
     const teardown = run.lifecycle.hold('teardown', bravoKey)
     const reconnect = run.lifecycle.hold('reconnect', golfKey)
-    const refresh = run.lifecycle.hold('template-refresh')
 
     const { applying } = await confirmConfig(run, [alpha!, movedCharlie, editedDelta, golf!, echo])
     await teardown.entered
     await turns()
     // Step 2 holds on bravo's teardown: charlie's old half settled beside it, and nothing later started.
-    expect(run.lifecycle.applyTimeline).toEqual([
+    expect(run.lifecycle.timeline).toEqual([
       { op: 'teardown', key: bravoKey, phase: 'start' },
       { op: 'teardown', key: charlieKey, phase: 'start' },
       { op: 'teardown', key: charlieKey, phase: 'settled' },
@@ -6195,8 +6610,8 @@ describe('step 5: the agent-director template refresh (step 5)', () => {
     teardown.release()
     await reconnect.entered
     await turns()
-    // Step 4 holds on golf's reconnect: step 3 settled, and step 5 has not started.
-    expect(run.lifecycle.applyTimeline.slice(3)).toEqual([
+    // Step 4 holds on golf's reconnect: step 3 settled, and no bring-up has started.
+    expect(run.lifecycle.timeline.slice(3)).toEqual([
       { op: 'teardown', key: bravoKey, phase: 'settled' },
       { op: 'update-in-place', key: deltaKey, phase: 'start' },
       { op: 'update-in-place', key: deltaKey, phase: 'settled' },
@@ -6204,20 +6619,11 @@ describe('step 5: the agent-director template refresh (step 5)', () => {
     ])
 
     reconnect.release()
-    await refresh.entered
-    await turns()
-    // Step 5 holds: step 4 settled first, and no bring-up has started.
-    expect(run.lifecycle.applyTimeline.slice(7)).toEqual([
-      { op: 'reconnect', key: golfKey, phase: 'settled' },
-      refreshEntry('start'),
-    ])
-
-    refresh.release()
     await applying
 
-    const timeline = run.lifecycle.applyTimeline
-    expect(timeline[9]).toEqual(refreshEntry('settled'))
-    expect(timeline.slice(10).map((e) => `${e.op} ${e.key} ${e.phase}`).sort()).toEqual(
+    const timeline = run.lifecycle.timeline
+    expect(timeline[7]).toEqual({ op: 'reconnect', key: golfKey, phase: 'settled' })
+    expect(timeline.slice(8).map((e) => `${e.op} ${e.key} ${e.phase}`).sort()).toEqual(
       [
         `bring-up ${charlieKey} settled`,
         `bring-up ${charlieKey} start`,
@@ -6228,7 +6634,6 @@ describe('step 5: the agent-director template refresh (step 5)', () => {
     const steps = timeline.map((e) => APPLY_STEP_OF[e.op])
     expect(steps).toEqual([...steps].sort((a, b) => a - b))
     expect(run.lifecycle.of('reconnect')).toEqual([{ op: 'reconnect', key: golfKey, via: 'apply', change: { kind: 'swapped' } }])
-    expect(run.lifecycle.of('template-refresh')).toEqual([refreshRecord()])
     expect(run.lifecycle.outcome(charlieKey)).toBe('up')
     expect(run.lifecycle.outcome(echoKey)).toBe('up')
     expect(run.appliedKeys()).toEqual(keysOf('alpha', 'charlie', 'delta', 'golf', 'echo'))
@@ -6447,7 +6852,7 @@ describe('at apply: no credential value in any log line, error, notice, tool res
       pendingAgain: false,
     },
     {
-      label: 'the step-6 recovery bring-up of credentials-broken bravo refused by auth.test',
+      label: 'the step-5 recovery bring-up of credentials-broken bravo refused by auth.test',
       opts: { realLifecycle: true, slack: { bravo: REFUSED_AUTH_TEST } },
       change: ([, bravo]) => {
         h.rotateCredentials(bravo!, { slack: REFUSED_AUTH_TEST })
@@ -6691,31 +7096,6 @@ describe('at apply: no credential value in any log line, error, notice, tool res
     await expectNothingPendingAfter(run)
     expect(run.slackPosts()).toEqual([])
     sweep(run, credentialsFilesOf(...personas))
-  })
-
-  test.each<{ label: string; fail?: () => Error; line: string }>([
-    { label: 'rewrites the template', line: '[slack] template refresh: rewrote ' },
-    // Its message holds a fake token: only a token-free rendering of it may be logged.
-    { label: 'fails with a sentinel-bearing error', fail: () => sentinelError('makeTemplate'), line: '[slack] template refresh: refreshing ' },
-  ])('step 5 $label: its one template refresh line, the makeTemplate params and every file hold no value (real composition)', async ({ fail, line }) => {
-    await useConfigDirs()
-    const { run, personas } = await running(['alpha', 'bravo'], { realLifecycle: true })
-    const delta = h.persona('delta')
-    h.materialize(delta)
-    if (fail !== undefined) run.composition!.failTemplateRefresh(fail())
-    const cp = run.checkpoint()
-
-    await applyConfig(run, [...personas, delta])
-
-    const refreshLines = run.since(cp).logs.filter((l) => l.startsWith('[slack] template refresh: '))
-    expect(refreshLines).toHaveLength(1)
-    expect(refreshLines[0]).toStartWith(line)
-    expect(templateCalls(run)).toHaveLength(1)
-    expect(run.lifecycle.outcome(h.key('delta'))).toBe('up')
-    expectAppliedLineBare(run, cp, credentialsFilesOf(...personas, delta))
-    await expectNothingPendingAfter(run)
-    expect(run.slackPosts()).toEqual([])
-    sweep(run, credentialsFilesOf(...personas, delta))
   })
 
   test("a teardown step before its turn fails with a sentinel-bearing error (bravo's destructive modify): the \"before its turn failed\" line renders its message redacted, and the teardown and fresh bring-up still complete (real composition)", async () => {
@@ -7716,15 +8096,14 @@ describe("a confirmed change of bravo while its preparation is in flight: the en
     const failure = reloadPostApplyFailedLine(describeThrownValue(error))
     expect(failure).toContain(`message="post-apply work failed for ${REDACTED_SENTINEL_TAIL}"`)
 
-    // bravo removed, then added again; each apply's lifecycle records are its own and nothing else's. bravo's own
-    // config directory (`useConfigDirs`) leaves and comes back with it, so each apply also refreshes the template (step 5).
+    // bravo removed, then added again; each apply's lifecycle records are its own and nothing else's.
+    // Its own config directory leaves and comes back with it; spawn carries its own memory rule.
     const applies: Array<{ next: PersonaInput[]; keys: string[]; lifecycle: ReloadLifecycleRecord[] }> = [
-      { next: [alpha!], keys: keysOf('alpha'), lifecycle: [{ op: 'teardown', key: bravoKey, via: 'apply' }, refreshRecord()] },
+      { next: [alpha!], keys: keysOf('alpha'), lifecycle: [{ op: 'teardown', key: bravoKey, via: 'apply' }] },
       {
         next: [alpha!, bravo!],
         keys: keysOf('alpha', 'bravo'),
         lifecycle: [
-          refreshRecord(),
           { op: 'bring-up', key: bravoKey, via: 'apply', result: expect.objectContaining({ outcome: 'up', failures: [] }) },
           { op: 'launch', key: bravoKey, via: 'apply' },
         ],

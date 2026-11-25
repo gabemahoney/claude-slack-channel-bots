@@ -184,7 +184,7 @@ describe('server.ts wires the reload detection tick', () => {
     expectBringUpControllerHandle(bringUpLookup(props, 'heldCredentialsDigest', 'credentialsDigest'))
   })
 
-  // step 6: the preview tells a persona broken by its credentials
+  // step 5: the preview tells a persona broken by its credentials
   // (brought up at apply) from one that is reconnected. Without this binding
   // every credentials change would preview as a reconnect.
   test('the controller gets the bring-up controller\'s states, on the same handle as its held digests', () => {
@@ -324,8 +324,8 @@ function forwardingHolder(lifecycle: Map<string, string>, member: string, arity:
 
 /**
  * The lifecycle holder the controller's `teardown`, `updateInPlace`,
- * `reconnectCredentials`, `refreshTemplate` and `bringUp` members forward to
- * (see the first test below).
+ * `reconnectCredentials` and `bringUp` members forward to (see the first
+ * test below).
  */
 function lifecycleHolder(): string {
   const lifecycle = objectProperties(controllerProps().get('lifecycle') ?? '')
@@ -341,31 +341,28 @@ function lifecycleHolder(): string {
   expect(parameter).not.toBeNull()
   const persona = parameter![1]!
   expect(teardown).toBe(`async (${persona}) => { try { await ${holder}.teardown(${persona}) } finally { if (!${loadedConfigName(SERVER_CODE)}?.personas.some(applied => applied.key === ${persona}.key)) { try { await forgetPersonaState(${persona}.key, [key => ownPostLookups?.forget(key), key => ownPostJoins?.forget(key)]) } finally { try { await forgetPersonaState(${persona}.key, [key => postHolds?.forget(key), key => memoryHolds?.forget(key)]) } finally { try { threadMemoryRetries?.forget(${persona}.key, 'removal') } finally { await threadMemory?.remove(${persona}.key) } } } } } }`)
-  // All five on the same holder. bringUp forwards its third parameter, the
-  // options carrying `recovery` (step 6): a binding that drops
+  // All four on the same holder. bringUp forwards its third parameter, the
+  // options carrying `recovery` (step 5): a binding that drops
   // it typechecks, but would bring a credentials-broken persona up as new.
   expect(forwardingHolder(lifecycle, 'reconnectCredentials', 2)).toBe(holder)
-  expect(forwardingHolder(lifecycle, 'refreshTemplate', 1)).toBe(holder)
   expect(forwardingHolder(lifecycle, 'bringUp', 3)).toBe(holder)
   return holder
 }
 
-describe('server.ts binds the confirmed apply\'s teardown, in-place update, credentials change, template refresh and bring-up (steps 3 to 6)', () => {
-  // ReloadLifecycleOps.teardown, .updateInPlace, .reconnectCredentials,
-  // .refreshTemplate and .bringUp are required, so the typecheck catches a
-  // missing member; it cannot catch one bound to something that does
-  // nothing, to another member, or one that drops an optional argument.
-  // Without these bindings a
+describe('server.ts binds the confirmed apply\'s teardown, in-place update, credentials change and bring-up (steps 2 to 5)', () => {
+  // ReloadLifecycleOps.teardown, .updateInPlace, .reconnectCredentials and
+  // .bringUp are required, so the typecheck catches a missing member; it
+  // cannot catch one bound to something that does nothing, to another
+  // member, or one that drops an optional argument. Without these bindings a
   // confirmed removal would leave the persona's connection, session and
   // instance running, a confirmed addition would never come up, a confirmed
   // routing change would be recorded as applied while the persona's cached
   // DM conversation stayed and no line was logged, a rotated token would
-  // never reach the persona's connection, a confirmed config-directory
-  // change would leave the template's memory-read rules on the old
-  // directories, and a credentials-broken persona would never recover.
-  test('the controller\'s lifecycle members teardown, updateInPlace, reconnectCredentials, refreshTemplate and bringUp (with its options) forward their arguments to one lifecycle holder, beside the start bring-up', () => {
+  // never reach the persona's connection, and a credentials-broken persona
+  // would never recover.
+  test('the controller\'s lifecycle members teardown, updateInPlace, reconnectCredentials and bringUp (with its options) forward their arguments to one lifecycle holder, beside the start bring-up', () => {
     const lifecycle = objectProperties(controllerProps().get('lifecycle') ?? '')
-    expect([...lifecycle.keys()].sort()).toEqual(['bringUp', 'reconnectCredentials', 'refreshTemplate', 'startBringUp', 'teardown', 'updateInPlace'])
+    expect([...lifecycle.keys()].sort()).toEqual(['bringUp', 'reconnectCredentials', 'startBringUp', 'teardown', 'updateInPlace'])
     expect(lifecycleHolder()).toMatch(/^\w+$/)
   })
 
@@ -400,7 +397,7 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
   })
 
   test('no applySteps override: the controller runs its default fan-out over the lifecycle members', () => {
-    // applySteps replaces the whole step 2–6 fan-out (tests only); passed in
+    // applySteps replaces the whole step 2–5 fan-out (tests only); passed in
     // production it would bypass the teardown and bring-up bound above.
     expect(controllerProps().has('applySteps')).toBe(false)
     expect(indicesOf(/\bapplySteps\b/g, SERVER_CODE)).toEqual([])
@@ -485,6 +482,9 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
       ['forgetPersonaPrompts', 'forgetPersonaPrompts'],
       // The silent per-key ack-tracker forget, so a key added again starts clean.
       ['forgetAcks', 'forgetPersonaAcks'],
+      // The silent per-key Reactions In Force forget, so a key added again
+      // starts from its applied Effective reactions.
+      ['forgetReactionsInForce', 'forgetReactionsInForce'],
       ['dropSession', 'dropPersonaSessionAndKeepAlive'],
       // optional in the deps, so only this pin makes
       // sure production reads the key's raised outage classes after its kill:
@@ -499,9 +499,8 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
       ['forgetOldLifeWaits', 'forgetOldLifeWaits'],
     ])
     // Functions and objects with a parameter name of the source's choosing.
-    // (`templateRefresh` is pinned in the test after this one.)
     const shaped = [
-      'log', 'forgetReplyReminders', 'storageCheck', 'launch', 'templateRefresh',  'stopDelivery', 'stopLiveRowSequence', 'stopRetryTimer',
+      'log', 'forgetReplyReminders', 'storageCheck', 'launch', 'stopDelivery', 'stopLiveRowSequence', 'stopRetryTimer',
       'forgetConflictLatch', 'forgetInvalidFlagsHold', 'forgetNoticeEpisodes', 'killInstance', 'raiseKillFailureAlert',
     ]
     expect([...props.keys()].sort()).toEqual([...expected.keys(), ...shaped].sort())
@@ -529,6 +528,7 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
       getOutageFlags: './outage-state.ts',
       forgetPersonaPrompts: './permission-poller.ts',
       forgetPersonaAcks: './ack-tracker.ts',
+      forgetReactionsInForce: './reactions-in-force.ts',
       runPersonaStorageCheck: './jsonl-persistence-check.ts',
       createUnavailableRetryController: './unavailable-retry.ts',
       UNAVAILABLE_RETRY_STOP_TORN_DOWN: './unavailable-retry.ts',
@@ -650,7 +650,7 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
 
     // the teardown silently forgets the key's latch on the
     // server's one latch (its build and binding count are pinned in the test
-    // after the template refresh's): not a stub, not another instance's
+    // after the boot install's): not a stub, not another instance's
     // forget, not a local shadow of the instance, and never every persona's.
     const latch = constOf('createConflictLatch')
     expect(indicesOf(new RegExp(`\\b(?:let|const|var|function)\\s+${latch}\\b`, 'g'), SERVER_CODE)).toHaveLength(1)
@@ -687,44 +687,38 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
     expect(launch).toBe(onlyCallProps('createPersonaBringUpController').get('launch') ?? '')
   })
 
-  // step 5: the refresh rewrites only the memory-read rules; the
-  // template's server-wide arguments keep their start-time values (the
-  // server-wide row). `templateRefresh` is required, so the typecheck
-  // catches it missing; it cannot catch arguments rebuilt from the applied
-  // config at apply (a confirmed server-wide change would then reach the
-  // template at once), taken from a second install, or a stand-in client.
-  test('step 5\'s template refresh gets exactly the params the one boot install wrote, captured at start, and the agent-director client', () => {
-    const refresh = objectProperties(onlyCallProps('createPersonaLifecycle').get('templateRefresh') ?? '')
-    expect([...refresh.keys()].sort()).toEqual(['getClient', 'installed'])
-    expect(refresh.get('getClient')).toBe('getClient')
-
-    // `installed` is `<boot install>.params`, where the boot install is
-    // `const <name> = await installSlackChannelBotTemplate(<applied config>)`:
-    // the only install, run on every start in main()'s own statement list,
-    // after the start set the applied config and before detection is armed
-    // (so before any apply could change it), and a `const`, so nothing
-    // replaces it later.
-    const installs = [...SERVER_CODE.matchAll(/\bconst\s+(\w+)\s*=\s*await\s+installSlackChannelBotTemplate\s*\(/g)]
-    expect(installs).toHaveLength(1)
-    const installed = installs[0]![1]!
-    expect(refresh.get('installed')).toBe(`${installed}.params`)
-    const installAt = installs[0]!.index!
-    expect(callsOf(SERVER_CODE, 'installSlackChannelBotTemplate')).toEqual([installAt + installs[0]![0].lastIndexOf('installSlackChannelBotTemplate')])
-    expect(onlyCallArguments(SERVER_CODE, 'installSlackChannelBotTemplate').trim()).toBe(loadedConfigName(SERVER_CODE))
-    expect(atMainTopLevel(SERVER_CODE, installAt)).toBe(true)
+  // The template holds the reply rule only and a confirmed apply never
+  // rewrites it, so the boot install's result has no consumer. The
+  // typecheck cannot catch a second install (an apply-time rewrite), its
+  // result bound and handed to a lifecycle dependency, the install itself
+  // passed on as a reference, or an install moved behind a branch or before
+  // the start set the applied config.
+  test('the boot install is one bare `await installSlackChannelBotTemplate()` in main()\'s own statement list, after the start resolution and before detection is armed: no argument, no binding, no other reference, and no template rebuilt or refreshed in server.ts', () => {
+    const calls = callsOf(SERVER_CODE, 'installSlackChannelBotTemplate')
+    expect(calls).toHaveLength(1)
+    const installAt = calls[0]!
+    expect(onlyCallArguments(SERVER_CODE, 'installSlackChannelBotTemplate').trim()).toBe('')
+    // The whole statement is the awaited call: nothing binds, assigns,
+    // chains or passes on its result.
+    const statement = SERVER_CODE.slice(SERVER_CODE.lastIndexOf('\n', installAt) + 1, SERVER_CODE.indexOf('\n', installAt))
+    expect(statement).toMatch(/^\s*await\s+installSlackChannelBotTemplate\s*\(\s*\)\s*;?\s*$/)
+    const awaitAt = SERVER_CODE.lastIndexOf('await', installAt)
+    expect(atMainTopLevel(SERVER_CODE, awaitAt)).toBe(true)
     expect(installAt).toBeGreaterThan(startResolution(SERVER_CODE).assignAt)
     expect(installAt).toBeLessThan(onlyMethodCall('startDetection').at)
-    expect(installAt).toBeLessThan(callsOf(SERVER_CODE, 'createPersonaLifecycle')[0]!)
+    // Named only by its import and that call (no reference handed to a dependency).
+    const imported = SERVER_CODE.match(/\bimport\s*\{[^}]*?(?<![\w$])installSlackChannelBotTemplate\b/)
+    expect(imported).not.toBeNull()
+    const importAt = imported!.index! + imported![0].lastIndexOf('installSlackChannelBotTemplate')
+    expect(indicesOf(/(?<![\w$.])installSlackChannelBotTemplate\b/g, SERVER_CODE)).toEqual([importAt, installAt])
 
-    // The production functions, not local stand-ins; server.ts never
-    // refreshes or rebuilds the template itself (the lifecycle does).
+    // The production function, not a local stand-in; server.ts never
+    // builds or rewrites the template itself.
     expect(importSource(SERVER_CODE, 'installSlackChannelBotTemplate')).toBe('./agent-director-template.ts')
-    expect(importSource(SERVER_CODE, 'getClient')).toBe('./agent-director-client.ts')
-    for (const name of ['installSlackChannelBotTemplate', 'getClient']) {
-      expect([name, indicesOf(new RegExp(`\\b(?:let|const|var|function)\\s+${name}\\b`, 'g'), SERVER_CODE)]).toEqual([name, []])
-    }
-    expect(anyCallOf('refreshSlackChannelBotTemplate')).toEqual([])
+    expect(indicesOf(/\b(?:let|const|var|function)\s+installSlackChannelBotTemplate\b/g, SERVER_CODE)).toEqual([])
     expect(anyCallOf('buildTemplateParams')).toEqual([])
+    expect(anyCallOf('makeTemplate')).toEqual([])
+    expect(indicesOf(/(?<![\w$])\w*[Rr]efresh\w*Template\w*\s*\(/g, SERVER_CODE)).toEqual([])
   })
 
   // `forgetConflictLatch` is required, so the typecheck
@@ -911,10 +905,11 @@ describe('server-wide settings keep their start-time values after a confirmed ap
   // no consumer can see a confirmed server-wide value before the next start,
   // except the allow_invited_channels switch, the one server-wide setting
   // applied in place.
-  // The acknowledgement reaction and the reply chunk settings reach their
-  // consumers (the two stage callbacks and the reply tool) through the one
-  // accessor getReplySettings, which reads the same holder at call time
-  // (pinned by the last tests of this block).
+  // The reply chunk settings reach their one consumer (the reply tool)
+  // through the one accessor getReplySettings, which reads the same holder at
+  // call time (pinned by the last tests of this block). The acknowledgement
+  // reactions are each persona's Reactions In Force, not a server-wide
+  // setting (tests/server-startup-wiring.test.ts pins their wiring).
   test('configInEffect takes the confirmed persona set and allow_invited_channels switch and keeps every other server-wide setting of the start-time config', () => {
     const startTime = makePersonaConfig({ claude_config_dir: '/start/claude' }, '/start-base')
     const persona = startTime.personas[0]!
@@ -972,16 +967,24 @@ describe('server-wide settings keep their start-time values after a confirmed ap
     expect(inEffect).not.toBe(applied)
   })
 
-  test('the applied config holder is written only by the start and by onApplied\'s configInEffect, and nothing reads the reload controller\'s own applied config or writes into it', () => {
-    const { loaded, outcome, assignAt } = startResolution(SERVER_CODE)
+  test('the applied config holder is written only by the start and by onApplied\'s configInEffect, and only the launch preparer\'s appliedConfig reads the reload controller\'s own applied config, which nothing writes into', () => {
+    const { controller, loaded, outcome, assignAt } = startResolution(SERVER_CODE)
     const writes = [...SERVER_CODE.matchAll(new RegExp(`(?<![\\w.$])${loaded}\\s*(?:[-+*/|&?]{1,2})?=(?![=>])\\s*([^\\n;]*)`, 'g'))]
     const startTime = startTimeConfig()
     const param = (controllerProps().get('onApplied') ?? '').match(/^\(?\s*(\w+)/)![1]!
     expect(writes.map((w) => w[1]!.trim()).sort()).toEqual([`${outcome}.config`, `configInEffect(${startTime}, ${param})`].sort())
     expect(writes.find((w) => w[1]!.trim() === `${outcome}.config`)!.index).toBe(assignAt)
     // The controller's applied() carries a confirmed change's server-wide
-    // values; a consumer bound to it would apply them at once.
-    expect(indicesOf(/\.\s*applied\s*\(/g, SERVER_CODE)).toEqual([])
+    // values; a consumer bound to it would apply them at once. The one
+    // exception is SR-4.5's Shared Prompt File: the launch preparer's
+    // appliedConfig, read at each Launch Call, and no other reference.
+    const preparerAt = callsOf(SERVER_CODE, 'createLaunchPromptPreparer')
+    expect(preparerAt).toHaveLength(1)
+    expect(onlyCallProps('createLaunchPromptPreparer').get('appliedConfig')).toBe(`() => ${controller}.applied()?.config`)
+    const [preparerOpen, preparerClose] = balancedAfter(SERVER_CODE, preparerAt[0]!, '(', ')')
+    const appliedRefs = indicesOf(/\.\s*applied\b/g, SERVER_CODE)
+    expect(appliedRefs).toHaveLength(1)
+    expect(appliedRefs[0]! > preparerOpen && appliedRefs[0]! < preparerClose).toBe(true)
     // The start's config is the controller's own object until a whole-value
     // write replaces the holder, so a member write through it would change the
     // config detection compares config.json with, and that alone would be a
@@ -994,23 +997,22 @@ describe('server-wide settings keep their start-time values after a confirmed ap
     }
   })
 
-  // carry: the ack reaction and the reply chunking must not follow a
-  // confirmed server-wide change before the next start. Both consumers get
-  // the accessor itself (not a value taken once, not a stand-in), so each
-  // use reads it again.
+  // carry: the reply chunking must not follow a confirmed server-wide change
+  // before the next start. Its consumer gets the accessor itself (not a value
+  // taken once, not a stand-in), so each use reads it again.
   test.each([
-    ['the MCP session tools (the reply tool\'s chunking and ack removal)', () => constObjectProps('sessionToolDeps')],
+    ['the MCP session tools (the reply tool\'s chunking)', () => constObjectProps('sessionToolDeps')],
   ])('%s get getReplySettings: getReplySettings, the one accessor', (_consumer, props) => {
     expect(props().get('getReplySettings')).toBe('getReplySettings')
-    // Only the two lazy reaction callbacks call the accessor in server.ts;
-    // the session tools receive the accessor itself.
+    // Nothing in server.ts calls the accessor: the session tools receive the
+    // accessor itself, and the stage callbacks read Reactions In Force.
     const reads = anyCallOf('getReplySettings')
     const declaration = indicesOf(/(?<=\bfunction\s+)getReplySettings\s*\(/g, SERVER_CODE)
-    expect(reads).toHaveLength(declaration.length + 2)
+    expect(declaration).toHaveLength(1)
+    expect(reads).toEqual(declaration)
     const reporting = callsOf(SERVER_CODE, 'createDeliveryReporting')[0]!
     const [open, close] = balancedAfter(SERVER_CODE, reporting, '(', ')')
-    expect(reads.filter(at => at > open && at < close)).toHaveLength(2)
-    expect(anyCallOf('getReplySettings')).toHaveLength(3)
+    expect(indicesOf(/\bgetReplySettings\b/g, SERVER_CODE).filter(at => at > open && at < close)).toEqual([])
   })
 
   test('getReplySettings, declared once at module scope, is exactly `return replySettingsOf(<applied config holder>)`, with config.ts\'s replySettingsOf', () => {
@@ -1024,7 +1026,7 @@ describe('server-wide settings keep their start-time values after a confirmed ap
     expect(SERVER_CODE.slice(paramsEnd + 1, bodyStart - 1).replace(/\s+/g, ' ').trim()).toBe(': ReplySettings')
     // The whole body: the holder onApplied swaps (read at call time), never
     // the reload controller's applied config, a copy taken at start or a
-    // hand-written merge of the four keys.
+    // hand-written merge of the two keys.
     const holder = loadedConfigName(SERVER_CODE)
     expect(SERVER_CODE.slice(bodyStart, bodyEnd).replace(/\s+/g, ' ').trim()).toMatch(
       new RegExp(`^return replySettingsOf\\s*\\(\\s*${holder}\\s*\\)\\s*;?$`),
@@ -1034,50 +1036,52 @@ describe('server-wide settings keep their start-time values after a confirmed ap
     expect(indicesOf(/\b(?:function|let|const|var)\s+replySettingsOf\b/g, SERVER_CODE)).toEqual([])
   })
 
-  test('replySettingsOf over the holder after a confirmed apply that changes both reaction settings and both chunk settings yields the start-time values', () => {
+  test('replySettingsOf over the holder after a confirmed apply that changes both chunk settings (and both reactions) yields the start-time chunk values and no reaction', () => {
     const startTime = makePersonaConfig({ queued_ack_reaction: 'hourglass', ack_reaction: 'eyes', reply_chunk_limit: 2000, reply_chunk_mode: 'length' }, '/start-base')
     const applied = makePersonaConfig({ queued_ack_reaction: 'bee', ack_reaction: 'thumbsup', reply_chunk_limit: 1000, reply_chunk_mode: 'newline' }, '/applied-base')
-    const startValues: ReplySettings = { queued_ack_reaction: 'hourglass', ack_reaction: 'eyes', reply_chunk_limit: 2000, reply_chunk_mode: 'length' }
-    // The fixture changes all four.
-    expect(replySettingsOf(applied)).toEqual({ queued_ack_reaction: 'bee', ack_reaction: 'thumbsup', reply_chunk_limit: 1000, reply_chunk_mode: 'newline' })
+    const startValues: ReplySettings = { reply_chunk_limit: 2000, reply_chunk_mode: 'length' }
+    // The fixture changes both chunk settings.
+    expect(replySettingsOf(applied)).toEqual({ reply_chunk_limit: 1000, reply_chunk_mode: 'newline' })
 
     // onApplied's `<holder> = configInEffect(<start-time>, <confirmed>)` (pinned above).
     const inEffect = configInEffect(startTime, applied)
 
+    // Exactly the two chunk keys: a reaction key (start-time or confirmed)
+    // would make toEqual fail.
     expect(replySettingsOf(inEffect)).toEqual(startValues)
   })
 
-  test('replySettingsOf retains default reactions and chunking after a confirmed change', () => {
+  test('replySettingsOf retains default chunking after a confirmed change', () => {
     const startTime = makePersonaConfig({}, '/start-base')
     const applied = makePersonaConfig({ queued_ack_reaction: 'hourglass', ack_reaction: 'eyes', reply_chunk_limit: 1000, reply_chunk_mode: 'length' }, '/applied-base')
 
     const settings = replySettingsOf(configInEffect(startTime, applied))
 
     expect(settings).toEqual(replySettingsOf(startTime))
-    expect(settings.queued_ack_reaction).not.toBe(applied.queued_ack_reaction)
-    expect(settings.ack_reaction).not.toBe(applied.ack_reaction)
+    expect(Object.keys(settings).sort()).toEqual(['reply_chunk_limit', 'reply_chunk_mode'])
     expect([settings.reply_chunk_limit, settings.reply_chunk_mode]).not.toEqual([1000, 'length'])
   })
 })
 
 // ---------------------------------------------------------------------------
-// replySettingsOf: the server-wide reply settings of a config
+// replySettingsOf: the server-wide reply chunking settings of a config
 // ---------------------------------------------------------------------------
 
 describe('replySettingsOf', () => {
-  const DEFAULTS: ReplySettings = { queued_ack_reaction: undefined, ack_reaction: undefined, reply_chunk_limit: DEFAULT_REPLY_CHUNK_LIMIT, reply_chunk_mode: DEFAULT_REPLY_CHUNK_MODE }
+  const DEFAULTS: ReplySettings = { reply_chunk_limit: DEFAULT_REPLY_CHUNK_LIMIT, reply_chunk_mode: DEFAULT_REPLY_CHUNK_MODE }
+  const CHUNK_KEYS = ['reply_chunk_limit', 'reply_chunk_mode']
 
   test.each([
     ['null (before the start resolves)', null],
     ['undefined', undefined],
-  ])('with no config (%s): no reaction and the default chunking', (_label, config) => {
+  ])('with no config (%s): exactly the default chunking', (_label, config) => {
     const settings = replySettingsOf(config)
 
     expect(settings).toEqual(DEFAULTS)
-    expect(settings.ack_reaction).toBeUndefined()
+    expect(Object.keys(settings).sort()).toEqual(CHUNK_KEYS)
   })
 
-  test('a config with all four keys: exactly its four values, and the config is not changed', () => {
+  test('a config with both reactions and both chunk keys: exactly its two chunk values, no reaction key, and the config is not changed', () => {
     const config = makePersonaConfig({ queued_ack_reaction: 'hourglass', ack_reaction: 'eyes', reply_chunk_limit: 1234, reply_chunk_mode: 'length' }, '/base')
     // Not the defaults, so a default can't stand in for a value read.
     expect([config.reply_chunk_limit, config.reply_chunk_mode]).not.toEqual([DEFAULT_REPLY_CHUNK_LIMIT, DEFAULT_REPLY_CHUNK_MODE])
@@ -1085,12 +1089,12 @@ describe('replySettingsOf', () => {
 
     const settings = replySettingsOf(config)
 
-    expect(settings).toEqual({ queued_ack_reaction: 'hourglass', ack_reaction: 'eyes', reply_chunk_limit: 1234, reply_chunk_mode: 'length' })
-    expect(Object.keys(settings).sort()).toEqual(['ack_reaction', 'queued_ack_reaction', 'reply_chunk_limit', 'reply_chunk_mode'])
+    expect(settings).toEqual({ reply_chunk_limit: 1234, reply_chunk_mode: 'length' })
+    expect(Object.keys(settings).sort()).toEqual(CHUNK_KEYS)
     expect(config).toEqual(before)
   })
 
-  test('a config missing all four keys: no reaction and the default chunking', () => {
+  test('a config missing both chunk keys and both reactions: the default chunking', () => {
     const { queued_ack_reaction: _q, ack_reaction: _a, reply_chunk_limit: _l, reply_chunk_mode: _m, ...rest } = makePersonaConfig({}, '/base')
     const config = rest as PersonaConfig
     expect(['ack_reaction', 'queued_ack_reaction', 'reply_chunk_limit', 'reply_chunk_mode'].filter((key) => key in config)).toEqual([])
@@ -1098,10 +1102,13 @@ describe('replySettingsOf', () => {
     expect(replySettingsOf(config)).toEqual(DEFAULTS)
   })
 
-  test('a config with reactions but no chunk keys: its reactions, and the defaults fill the missing chunking', () => {
+  test('a config with reactions but no chunk keys: the default chunking, and its reactions not carried', () => {
     const { reply_chunk_limit: _l, reply_chunk_mode: _m, ...rest } = makePersonaConfig({ queued_ack_reaction: 'hourglass', ack_reaction: 'eyes' }, '/base')
 
-    expect(replySettingsOf(rest as PersonaConfig)).toEqual({ ...DEFAULTS, queued_ack_reaction: 'hourglass', ack_reaction: 'eyes' })
+    const settings = replySettingsOf(rest as PersonaConfig)
+
+    expect(settings).toEqual(DEFAULTS)
+    expect(Object.keys(settings).sort()).toEqual(CHUNK_KEYS)
   })
 })
 

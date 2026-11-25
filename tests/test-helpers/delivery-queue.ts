@@ -58,6 +58,8 @@ export function withoutItemIds<T>(value: T): T {
   }
   return value
 }
+/** Every own key of `record` naming the Queued Reaction (the name and the Off field). */
+export const reactionFields = (record: object): Record<string, unknown> => Object.fromEntries(Object.entries(record).filter(([k]) => k.startsWith('queued_ack_reaction')))
 export async function makeQueue(stateDir: string, options: Omit<DeliveryQueueOptions, 'stateDir'> = {}) {
   const queue = createDeliveryQueue({ stateDir, ...options })
   await queue.start()

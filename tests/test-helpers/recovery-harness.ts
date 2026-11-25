@@ -80,6 +80,7 @@ import {
   type StuckLaunchAbort,
 } from '../../src/pending-row.ts'
 import { _resetOutageState, clearOutageFlag, getOutageFlags, initOutageState, resetAllToHealthy, type OutageClass } from '../../src/outage-state.ts'
+import { _resetReactionsInForce } from '../../src/reactions-in-force.ts'
 import type { DeliveryAdScope } from '../../src/delivery-ad-scope.ts'
 import type { PersonaLifecycleDeps } from '../../src/persona-lifecycle.ts'
 import type { PersonaConnectionStatus } from '../../src/persona-connections.ts'
@@ -2046,7 +2047,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     const source = appliedConfig()
     mkdirSync(join(stateDir, 'routing-authority'), { recursive: true })
     const choices = createChannelDeliveryStore(makeSharedAuthority(join(stateDir, 'routing-authority'), {
-      ...source, personas: source.personas.map(({ key, index, ...p }) => p),
+      ...source, personas: source.personas.map(({ key, index, own_settings, ...p }) => p),
     }))
     const core = createPersonaRouting({
       getChannelDelivery: () => choices,
@@ -2567,6 +2568,8 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
       _resetRestartState()
       _resetBackoffState()
       _resetOutageState()
+      // Its real Launch Calls record each persona's Reactions In Force.
+      _resetReactionsInForce()
       setSessionNotifier(undefined)
       setConflictLatch(undefined)
       _resetInvalidFlagsHold()

@@ -85,21 +85,23 @@ Each persona's Slack app must have **interactivity enabled** with **Socket Mode*
 
 For fresh or reuse Claude launches, the agent-director template denies `AskUserQuestion` (`deny: ['AskUserQuestion']`). Bots respond to operator questions via the Slack `reply` MCP tool instead. There is no `ask-relay.sh` hook and no `/ask` HTTP endpoint.
 
-Fresh or reuse Claude launches save the exact `mcp__slack-channel-router__reply` allowance in their launch arguments, so it is retained on resume. Deny rules and managed restrictions still take priority; other tool approvals follow the existing permission relay. Template refreshes preserve this reply rule for subsequent launches.
+Fresh or reuse Claude launches save the exact `mcp__slack-channel-router__reply` allowance in their own launch arguments, so it is retained on resume. Deny rules and managed restrictions still take priority; other tool approvals follow the existing permission relay.
 
-Agent-director resume does not restore the template's `AskUserQuestion` denial or memory-read allowances; only the exact reply allowance is also saved in launch arguments. Independently configured permission rules and managed restrictions still apply.
+An agent-director resume does not restore the template's `AskUserQuestion` denial, and today it carries no memory-read allowance either; only the exact reply allowance is also saved in launch arguments. Independently configured permission rules and managed restrictions still apply.
 
 ### Memory-directory reads
 
-On fresh or reuse Claude launches, the template also pre-allows each persona to read its own persistent-memory directory, subject to deny rules and managed restrictions. One `Read(//<config-dir>/projects/*/memory/**)` rule is derived per distinct Claude config directory across your personas (a persona's own `claude_config_dir`, the top-level `claude_config_dir`, or the `~/.claude` default). The rules follow the applied personas: when a confirmed change alters the set of config directories, the server rewrites them.
+Each fresh or reuse Claude launch pre-allows the persona to read the memory notes in its own config directory and no other, subject to deny rules and managed restrictions. The launch carries one `Read(//<config-dir>/projects/*/memory/**)` rule for the persona's config directory: its own `claude_config_dir`, else the top-level one, else `~/.claude`. A read of another persona's notes goes through the permission relay; a resumed conversation gets no memory-read allowance today.
 
-If that rewrite fails, `server.log` shows a `template refresh: … failed` line. Until the directories change again or the server restarts, a persona using a new directory may need permission to read its memory notes, depending on independently configured rules. The rule is scoped to `projects/*/memory/**` only — never the config-dir root, which holds live credentials — so it never pre-authorizes credential reads.
+Personas that use the same config directory share their memory notes, since one rule covers them all. A confirmed `claude_config_dir` change gives the persona the new directory's rule at its next launch; other personas' rules never change with it.
+
+If a persona's config directory goes through a symlink (the path as written is not the directory's real path), it may be asked to approve reads of its own notes; no persona's rule covers another persona's notes then either. The rule is scoped to `projects/*/memory/**` only — never the config-dir root, which holds live credentials — so it never pre-authorizes credential reads.
 
 ---
 
 ## How a persona receives messages
 
-CSCB stores accepted messages and Reaction Notices, then types their text into the bot’s terminal in a `<channel source="slack-channel-router" …>` tag. Every Slack message carries its sender’s ID; use the shared prompt file to say whose instructions to follow. The bot answers messages through `reply`; [Reaction Notices](#reaction-notices) need no reply.
+CSCB stores accepted messages and Reaction Notices, then types their text into the bot’s terminal in a `<channel source="slack-channel-router" …>` tag. Every Slack message carries its sender’s ID; use the operator prompt file (`append_system_prompt_file`, the server-wide one or a persona's own) to say whose instructions to follow. The bot answers messages through `reply`; [Reaction Notices](#reaction-notices) need no reply.
 
 A message from Slack carries a `via` attribute that says how it reached the persona; an injected message (a scheduled prompt or an `/interject` message) carries no `via`. Which channels a persona serves, and at which delivery, depends on the channel mode (see [Channel modes](channel-modes.md#channel-modes)).
 
@@ -116,7 +118,7 @@ Each decision is saved before the affected reply moves on, and a failed save is 
 
 Delivery and reconnects wait until agent-director reports the bot is `waiting`. If agent-director refuses a key operation, the item stays queued and retries later. Messages and Reaction Notices wait while MCP is disconnected, trigger the configured reconnect, and are delivered once connected again.
 
-Ordinary Slack messages get two feedback stages: queued after durable storage (`beehive` by default), then delivered after the whole message is confirmed (`spinthinking` by default). CSCB removes queued before adding delivered; the first successful correlated reply or reaction clears the actual stage. Both names are configurable; see [Acknowledgement reactions](server-settings.md#acknowledgement-reactions) for the custom-emoji prerequisite and tracking limits. Reaction Notices get neither stage.
+Ordinary Slack messages get two feedback stages: queued after durable storage (`beehive` by default), then delivered after the whole message is confirmed (`spinthinking` by default). CSCB removes queued before adding delivered; the first successful correlated reply or reaction clears the actual stage. The names are per persona: its own `queued_ack_reaction` and `ack_reaction`, else the server-wide ones; `false` on a persona entry turns that stage off for that persona; see [Acknowledgement reactions](server-settings.md#acknowledgement-reactions) for the custom-emoji prerequisite and tracking limits. Reaction Notices get neither stage.
 
 An ordinary message from Slack carries these tag attributes:
 
@@ -186,7 +188,7 @@ You received a Slack message and you haven't replied. If you meant to answer in 
 
 The persona can reply or end its turn. There is at most one reminder per delivered Slack message, including across server restarts. Both Claude and Codex personas are covered, regardless of `claude_config_dir`; no `jq` installation is needed.
 
-Claude reminders require the `reply_tool_preallowed=1` agent-director label; conversations without it receive no new reminders. An existing label alone does not prove that the conversation's saved launch arguments include the reply allowance. Updating the template leaves existing conversations and their saved arguments unchanged; ordinary fresh or reuse launches obtain the current rule, and existing conversations continue receiving ordinary messages.
+Claude reminders require the `reply_tool_preallowed=1` agent-director label; conversations without it receive no new reminders. An existing label alone does not prove that the conversation's saved launch arguments include the reply allowance. Existing conversations and their saved arguments stay unchanged; each fresh or reuse launch passes the current rule in its own arguments, and existing conversations continue receiving ordinary messages.
 
 Only ordinary Slack message deliveries arm reminders. Reaction Notices, scheduled prompts, `/interject` messages and reminders themselves do not. A `reply` or `react` call by that persona suppresses the reminder even if posting fails or the call targets another conversation. Replies through another tool or service can therefore be followed by one harmless reminder.
 

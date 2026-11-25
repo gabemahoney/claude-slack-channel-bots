@@ -13,9 +13,11 @@ import { createDeliveryPreparation } from '../../src/delivery-intake.ts'
  * query (`h.manager.isRunBotIdentity`), `clientFor` from its client lookup
  * (`createPersonaClientLookup`), the user-name lookup on the receiving
  * persona's own client (`users.info`, the ID when it has no client), the
- * archive seam the caller passes (default: none), the server-wide
- * `ack_reaction` from the harness's applied config (`h.config`, read at call
- * time; none unless the harness's `overrides` set one), and as `notify` the real
+ * archive seam the caller passes (default: none), the harness's applied
+ * config (`h.config`, read at call time), from which intake stores each
+ * receiving persona's own Queued Reaction In Force, read through
+ * `reactionsInForceOf` (a recorded value, else that persona's Effective
+ * `queued_ack_reaction` in `h.config`), and as `notify` the real
  * persona notifier, built by `makeNotifierStack`
  * (tests/test-helpers/persona-notifier.ts) over the harness's
  * applied-persona and client lookups, never in dry run, whose destination
@@ -30,7 +32,8 @@ import { createDeliveryPreparation } from '../../src/delivery-intake.ts'
  * deps (`initRestart`), `resetRoutingState()` and `h.manager.stopAll()`.
  *
  * Isolation: session paths are under the caller's `baseDir`;
- * no I/O of its own, no timers, no token literal.
+ * no I/O of its own, no timers, no token literal. It makes no Launch Call and
+ * records no Reactions In Force.
  *
  * SPDX-License-Identifier: MIT
  */

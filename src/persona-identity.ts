@@ -7,7 +7,8 @@
  * by `/interject` and the crontable, and the pure derivations of every
  * agent-director and tmux identifier a persona gets: instance
  * ID, tmux session name, labels (including the `config_dir` label and the
- * `model` and `effort` Start Labels) and the spawn-environment values.
+ * `model` and `effort` Start Labels), the spawn-environment values and the
+ * Persona Prompt File's path.
  *
  * Pure module: no module-scope side effects, no file-system
  * or environment access, and nothing reads the home directory at import.
@@ -23,7 +24,7 @@
 
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
-import { resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 
 // ---------------------------------------------------------------------------
 // Persona key constants
@@ -90,6 +91,12 @@ export const EFFORT_LABEL_PREFIX = `${EFFORT_LABEL_KEY}=`
 
 /** A Start Label's key: `model` or `effort`, which are also the persona keys whose values they record. */
 export type StartLabelKey = typeof MODEL_LABEL_KEY | typeof EFFORT_LABEL_KEY
+
+/** File-name prefix of every Persona Prompt File (`bot-system-prompt.<key>.md`). */
+export const PERSONA_PROMPT_FILE_PREFIX = 'bot-system-prompt.'
+
+/** File-name suffix of every Persona Prompt File. */
+export const PERSONA_PROMPT_FILE_SUFFIX = '.md'
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -191,6 +198,19 @@ export function personaTmuxSessionName(key: string): string {
 }
 
 /**
+ * A persona's Persona Prompt File: `<stateDir>/bot-system-prompt.<key>.md`,
+ * the generated prompt file every plain and reuse spawn of the persona names.
+ * Depends only on the key, so every launch of the persona names the same
+ * path. Throws an `Error` when `key` does not match `PERSONA_KEY_RE`, so no
+ * other value becomes part of the path. Reads neither the file system nor
+ * the environment: the caller passes the state directory.
+ */
+export function personaPromptFilePath(stateDir: string, key: string): string {
+  if (!PERSONA_KEY_RE.test(key)) throw new Error(`personaPromptFilePath: not a persona key: ${JSON.stringify(key)}`)
+  return join(stateDir, `${PERSONA_PROMPT_FILE_PREFIX}${key}${PERSONA_PROMPT_FILE_SUFFIX}`)
+}
+
+/**
  * `<session>` in a notice about persona `key`: its tmux
  * session name in double quotes, `"slack_bot_<key>"`. The one rendering the
  * `tmux-unresponsive` notices and the stuck-launch post share.
@@ -233,26 +253,6 @@ export function tmuxExactSessionTarget(sessionName: string): string {
 export function resolveClaudeConfigDir(configDir?: string, home: string = homedir()): string {
   if (!configDir) return resolve(home, DEFAULT_CLAUDE_CONFIG_SUBDIR)
   return resolve(expandTilde(configDir, home))
-}
-
-/**
- * The distinct effective claude_config_dirs of a persona set, each resolved
- * lexically by `resolveClaudeConfigDir`, sorted. A persona without one
- * contributes `<home>/.claude`, so an absent directory and an explicit
- * `<home>/.claude` are one entry. An empty persona set yields the default
- * alone. The one rule for the directory set the agent-director template's
- * memory-read rules are written from; generic over the persona shape so this
- * module needs no import of the config loader.
- *
- * @param home  As for `resolveClaudeConfigDir`.
- */
-export function effectiveClaudeConfigDirs(
-  personas: readonly { claude_config_dir?: string }[],
-  home?: string,
-): string[] {
-  const dirs = new Set<string>(personas.map((p) => resolveClaudeConfigDir(p.claude_config_dir, home)))
-  if (dirs.size === 0) dirs.add(resolveClaudeConfigDir(undefined, home))
-  return [...dirs].sort()
 }
 
 /**

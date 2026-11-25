@@ -314,7 +314,7 @@ Any explicit CI input selects the whole CI family, including empty inputs;
 missing CI values never borrow personal credentials or routing. The Docker
 child omits the unused native family. Source compatibility for callers with
 only native inputs remains, but this project's host route uses CI names.
-Every full `/ci` run uses the key for real model calls in the nine
+Every full `/ci` run uses the key for real model calls in the ten
 `-fmk-real-` Claude scripts; ordinary scripts keep the stub. Claude uses no OAuth or
 subscription fallback. The Codex gate uses only its separately admitted existing
 login file and selected model (see [Codex admission](#codex-admission-login-and-scratch-lifecycle)). A raw `sk-ant-api…` key needs only `CI_ANTHROPIC_API_KEY` — Claude Code
@@ -561,11 +561,11 @@ into an early `NOT RUN`.
 
 **Resources and heavy execution.** Login-bearing containers set `--ulimit core=0`. Each Codex shard adds 2 GiB to the ordinary cap and reservation, currently 4 GiB memory and memory-swap, retaining 2 CPUs and 2,048 PIDs. Admission, concurrent-run commitments, cap reports and OOM accounting include the extra memory. The local heavy job uses the same 4 GiB/2 CPU/2,048 PID bounds, a 3-hour job timeout, exact login mount and verified final stopped/exit/cap reading. Its five AI criteria run three independent trials each; see [Codex gate and heavy AI](../tests/README.md#codex-gate-and-heavy-ai). Nothing carrying the login goes to a scheduler. `/ci-live` runs in its own container against the test workspace, with its existing credentials and isolation.
 
-The explicit coordinator option `--codex-only` selects those 15 local trials, skipping Claude jobs, runtime-latest fetching and Claude credential admission. It keeps the same Codex lease, UID/inspection, mount, token-scan, cleanup and interruption checks, including lease preservation when retirement is unresolved. Plan/results record `selection: codex-only`, empty Claude jobs and null Claude models/scheduler; its `REAL-AGENT-CODEX-VERDICT` and `REAL-AGENT-CODEX-PLAN` prefixes distinguish it from the default 73-invocation full selection. `--plan` accesses no Codex auth/config and establishes no acceptance.
+The explicit coordinator option `--codex-only` selects those 15 local trials, skipping Claude jobs, runtime-latest fetching and Claude credential admission. It keeps the same Codex lease, UID/inspection, mount, token-scan, cleanup and interruption checks, including lease preservation when retirement is unresolved. Plan/results record `selection: codex-only`, empty Claude jobs and null Claude models/scheduler; its `REAL-AGENT-CODEX-VERDICT` and `REAL-AGENT-CODEX-PLAN` prefixes distinguish it from the default 76-invocation full selection. `--plan` accesses no Codex auth/config and establishes no acceptance.
 
 For a Claude-only compatibility gate, use `--claude-versions 2.1.304,2.1.280`.
-It runs all nine gates, four heavy scenarios and seven AI criteria three times
-per exact version (60 invocations each). It skips runtime-latest lookup and all
+It runs all ten gates, four heavy scenarios and seven AI criteria three times
+per exact version (63 invocations each). It skips runtime-latest lookup and all
 Codex login/config access, and cannot be combined with `--codex-only`.
 Plan/results record `selection: claude-only`, no local Codex jobs and a null
 Codex model. Its `REAL-AGENT-CLAUDE-VERDICT` certifies only those Claude trials.

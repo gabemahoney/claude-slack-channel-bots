@@ -2,7 +2,7 @@ import { _assignFixture, fixtureThreadHybridSince, makeSharedAuthority } from '.
 import { createChannelDeliveryStore } from '../src/channel-delivery.ts'
 import { longLivedWebClientOptions } from '../src/persona-slack-clients.ts'
 import { durableWriteFileSync, DurableWriteUnsyncedError } from '../src/atomic-write.ts'
-import { CHANNEL_TARGET_STATE_UNRESOLVED } from '../src/registry.ts'
+import { CHANNEL_TARGET_STATE_UNRESOLVED, closePendingSession, decideSessionAdmission, dropPersonaSession, sessionHeldRefusalLine, type SessionAdmission, type SessionAdmissionOptions, registerSession, unregisterSession, unregisterByMcpSessionId, getSessionByPersona, registerMcpSessionId, resolveTransportForRequest, createPendingSession, getPendingSession, removePendingSession, getAllPendingSessions, createSessionServer, matchPersonaByRootsPath, checkPersonaTarget, FUNGIBLE_TARGET_REFUSAL, STRICT_TARGET_REFUSAL, THREAD_HYBRID_GLOSS, SET_CHANNEL_DELIVERY_DESCRIPTION, SET_CHANNEL_DELIVERY_DELIVERY_DESCRIPTION, isSlackHostedFileUrl, MCP_INSTRUCTIONS, MCP_INSTRUCTIONS_MAX_CHARS, FETCH_MESSAGES_DESCRIPTION, FETCH_MESSAGES_CURSOR_DESCRIPTION, fetchMessagesCursorRefusal, SET_CHANNEL_DELIVERY_TOOL, slackRefusalToolErrorText, replyPartialFailureText, OWN_POST_UPLOAD_REFUSED, type PersonaTargetAction, type PersonaTargetCheck, _resetRegistry, type ReactClaimContext, type SessionEntry, type SessionToolDeps } from '../src/registry.ts'
 /**
  * registry.test.ts — Persona-keyed MCP session registry, not-up session
  * admission and drop, and persona-scoped Slack tools (
@@ -31,6 +31,9 @@ import { CHANNEL_TARGET_STATE_UNRESOLVED } from '../src/registry.ts'
  * strict channel-list scope bypassed in open mode, through the real loader
  * too; and one instructions text in both modes. `h.deps` binds no mode
  * reader, so every case that opens a session on it runs in strict mode.
+ * The reply tool's ack removal uses the replying persona's Delivered Reaction
+ * In Force (each case resets the module), never the server-wide value every
+ * `getReplySettings` here returns beside the chunk settings.
  * The global `fetch` is stubbed for every test (it throws unless a test sets
  * `h.fetchHandler`), so no test reaches the network, and every tool result
  * and log line is leak-checked in `afterEach`.
@@ -54,8 +57,10 @@ import {
   type ChannelEntry,
   type ChannelMode,
   type Persona,
+  type PersonaReaction,
   type ReplySettings,
 } from '../src/config.ts'
+import { _resetReactionsInForce, recordReactionsInForce } from '../src/reactions-in-force.ts'
 import { assertSendable } from '../src/lib.ts'
 import { personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
 import { describeThrownValue } from '../src/persona-connection-errors.ts'
@@ -75,48 +80,6 @@ import {
 } from '../src/persona-bringup-controller.ts'
 import { checkPersonaConfigDir } from '../src/persona-bringup.ts'
 import { createPersonaUpPredicate } from '../src/persona-start.ts'
-import {
-  closePendingSession,
-  decideSessionAdmission,
-  dropPersonaSession,
-  sessionHeldRefusalLine,
-  type SessionAdmission,
-  type SessionAdmissionOptions,
-  registerSession,
-  unregisterSession,
-  unregisterByMcpSessionId,
-  getSessionByPersona,
-  registerMcpSessionId,
-  resolveTransportForRequest,
-  createPendingSession,
-  getPendingSession,
-  removePendingSession,
-  getAllPendingSessions,
-  createSessionServer,
-  matchPersonaByRootsPath,
-  checkPersonaTarget,
-  FUNGIBLE_TARGET_REFUSAL,
-  STRICT_TARGET_REFUSAL,
-  THREAD_HYBRID_GLOSS,
-  SET_CHANNEL_DELIVERY_DESCRIPTION,
-  SET_CHANNEL_DELIVERY_DELIVERY_DESCRIPTION,
-  isSlackHostedFileUrl,
-  MCP_INSTRUCTIONS,
-  MCP_INSTRUCTIONS_MAX_CHARS,
-  FETCH_MESSAGES_DESCRIPTION,
-  FETCH_MESSAGES_CURSOR_DESCRIPTION,
-  fetchMessagesCursorRefusal,
-  SET_CHANNEL_DELIVERY_TOOL,
-  slackRefusalToolErrorText,
-  replyPartialFailureText,
-  OWN_POST_UPLOAD_REFUSED,
-  type PersonaTargetAction,
-  type PersonaTargetCheck,
-  _resetRegistry,
-  type ReactClaimContext,
-  type SessionEntry,
-  type SessionToolDeps,
-} from '../src/registry.ts'
 import { trackAck, consumeAck, claimReactAnswer, _resetAckTracker, addDeliveryAck } from '../src/ack-tracker.ts'
 import type { BotToolReactionInput, BotToolReactionIntakeResult } from '../src/persona-routing.ts'
 import { buildReactionHandoffFailedLine, type ReactionHandoffFailureReason } from '../src/react-handoff.ts'
@@ -288,22 +251,31 @@ let consoleSpy: ReturnType<typeof spyOn> | undefined
 /** Only authority records created by the fetch_messages reader, never credential fixtures. */
 let fetchAuthorityFiles: string[] = []
 
-/**
- * The server-wide reply settings the harness's `getReplySettings` returns
- * an ack reaction set, and the config's chunking defaults.
- */
+/** The server-wide reply chunking settings: the config's defaults. */
 const REPLY_SETTINGS: ReplySettings = {
-  ack_reaction: 'eyes',
   reply_chunk_limit: DEFAULT_REPLY_CHUNK_LIMIT,
   reply_chunk_mode: DEFAULT_REPLY_CHUNK_MODE,
 }
 
+/** The Delivered Reaction both harness personas set as their own Effective `ack_reaction`. */
+const PERSONA_ACK = 'eyes'
+
 /**
- * The harness's session tool deps with `overrides` applied over
- * `REPLY_SETTINGS`. Pass `ack_reaction: undefined` for no reaction configured.
+ * Server-wide reaction values no persona uses. Every `getReplySettings` in
+ * this file returns them beside the chunk settings, so a reply that took its
+ * reaction from the server-wide settings would remove this name.
  */
+const SERVER_WIDE_ACK = 'hourglass'
+const SERVER_WIDE_REACTIONS = { queued_ack_reaction: SERVER_WIDE_ACK, ack_reaction: SERVER_WIDE_ACK }
+
+/** `settings` as `getReplySettings` returns it, with `SERVER_WIDE_REACTIONS` beside them. */
+function withServerWideReactions(settings: ReplySettings): ReplySettings {
+  return { ...settings, ...SERVER_WIDE_REACTIONS } as ReplySettings
+}
+
+/** The harness's session tool deps with `overrides` applied over `REPLY_SETTINGS`. */
 function depsWithReplySettings(overrides: Partial<ReplySettings>): SessionToolDeps {
-  const settings: ReplySettings = { ...REPLY_SETTINGS, ...overrides }
+  const settings = withServerWideReactions({ ...REPLY_SETTINGS, ...overrides })
   return { ...h.deps, getReplySettings: () => settings }
 }
 
@@ -322,10 +294,11 @@ function makeHarness(): Harness {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'registry-test-')))
   const config = makeMultiPersonaConfig(
     [
-      { name: 'Alpha Bot', channels: [{ id: A_ALL, delivery: 'all' }, { id: A_MENTIONS, delivery: 'mentions' }] },
-      { name: 'Beta Bot', channels: [{ id: B_CHANNEL, delivery: 'all' }] },
+      { name: 'Alpha Bot', channels: [{ id: A_ALL, delivery: 'all' }, { id: A_MENTIONS, delivery: 'mentions' }], ack_reaction: PERSONA_ACK },
+      { name: 'Beta Bot', channels: [{ id: B_CHANNEL, delivery: 'all' }], ack_reaction: PERSONA_ACK },
     ],
     dir,
+    SERVER_WIDE_REACTIONS,
   )
   const [alpha, beta] = config.personas as [Persona, Persona]
   for (const p of config.personas) mkdirSync(p.working_directory, { recursive: true })
@@ -341,7 +314,7 @@ function makeHarness(): Harness {
   ])
   const deps: SessionToolDeps = {
     assertSendable: (p) => assertSendable(p, stateDir, inboxDir, [credentialsFile]),
-    getReplySettings: () => REPLY_SETTINGS,
+    getReplySettings: () => withServerWideReactions(REPLY_SETTINGS),
     getPersona: (key) => personas.get(key),
     clientFor: (key) => {
       const stub = clients.get(key)
@@ -456,6 +429,7 @@ function openModeSession(p: Persona) {
 beforeEach(() => {
   _resetRegistry()
   _resetAckTracker()
+  _resetReactionsInForce()
   savedDryRun = process.env['SLACK_DRY_RUN']
   delete process.env['SLACK_DRY_RUN']
   h = makeHarness()
@@ -3853,20 +3827,35 @@ function shareAlphaChannelWithBeta(): void {
   applyPersona(h.beta, h.beta.dm.enabled, { channels: [...h.beta.channels, { id: A_ALL, delivery: 'all' }] })
 }
 
-/** The one `reactions.remove` a reply to MSG_TS in A_ALL makes, with the harness's `eyes`. */
-const REMOVE_EYES = { channel: A_ALL, timestamp: MSG_TS, name: 'eyes' }
+/** The one `reactions.remove` a reply to MSG_TS in A_ALL makes, with the harness personas' `PERSONA_ACK`. */
+const REMOVE_EYES = { channel: A_ALL, timestamp: MSG_TS, name: PERSONA_ACK }
 
-// The reaction name comes from the server-wide `ack_reaction` setting through
-// the injected `getReplySettings`. The tracker is keyed by
+/** Apply Alpha Bot with its Effective Delivered Reaction `ack`, as `getPersona` returns it now. */
+function applyAlphaAck(ack: PersonaReaction): void {
+  applyPersona(h.alpha, h.alpha.dm.enabled, { ack_reaction: ack })
+}
+
+/** Record Alpha Bot's Reactions In Force with Delivered Reaction `ack`, as its last Launch Call would. */
+function recordAlphaAck(ack: PersonaReaction): void {
+  recordReactionsInForce({ key: h.alpha.key, queued_ack_reaction: 'beehive', ack_reaction: ack })
+}
+
+// The reaction name is the replying persona's Delivered Reaction In Force:
+// its recorded Reactions In Force, else the applied persona's Effective
+// `ack_reaction`; never the server-wide `SERVER_WIDE_ACK` that every
+// `getReplySettings` here also returns. The tracker is keyed by
 // (persona, conversation, ts): a reply consumes only its own
 // persona's entry and removes the reaction through its own client.
 describe('reply — ack reaction removal', () => {
-  test.each<[string, Partial<ReplySettings>, string]>([
-    ['the harness default', {}, 'eyes'],
-    ['another configured name', { ack_reaction: 'hourglass' }, 'hourglass'],
-  ])("a tracked ack is removed once, by the server-wide ack_reaction name (%s), through the persona's client; a second reply does not remove it again", async (_label, overrides, name) => {
+  test.each<[string, () => void, string]>([
+    ['its applied Effective ack_reaction, no record', () => {}, PERSONA_ACK],
+    ['another applied Effective ack_reaction, no record', () => applyAlphaAck('white_check_mark'), 'white_check_mark'],
+    ['its recorded Reactions In Force over a differing applied value', () => recordAlphaAck('tada'), 'tada'],
+    ['a recorded emoji over an applied Off', () => { recordAlphaAck('tada'); applyAlphaAck(false) }, 'tada'],
+  ])("a tracked ack is removed once, by the persona's own Delivered Reaction In Force (%s), through the persona's client; a second reply does not remove it again", async (_label, arrange, name) => {
+    arrange()
     trackAck(h.alpha.key, A_ALL, MSG_TS)
-    const session = await openWithSettings(h.alpha, overrides)
+    const session = await openWithSettings(h.alpha)
 
     await session.call('reply', { chat_id: A_ALL, text: 'first', message_id: MSG_TS })
     await session.call('reply', { chat_id: A_ALL, text: 'second', message_id: MSG_TS })
@@ -3889,21 +3878,39 @@ describe('reply — ack reaction removal', () => {
   })
 
   // Each row tracks an entry for Alpha Bot, so a reply that ignored the
-  // message, the missing message_id or the missing setting would remove it.
-  test.each<[string, string, Partial<ReplySettings>, Record<string, unknown>]>([
-    ['an ack tracked for another message only', '1700000000.000999', {}, { chat_id: A_ALL, text: 'hi', message_id: MSG_TS }],
-    ['reply without message_id', MSG_TS, {}, { chat_id: A_ALL, text: 'hi' }],
-    ['no ack_reaction configured', MSG_TS, { ack_reaction: undefined }, { chat_id: A_ALL, text: 'hi', message_id: MSG_TS }],
-  ])('%s → the reply posts and no reactions.remove call', async (_label, trackedTs, overrides, args) => {
+  // message, the missing message_id or the persona's Delivered Reaction Off
+  // would remove it (an Off removed by name would call Slack with `false`;
+  // one read from the server-wide settings would remove `SERVER_WIDE_ACK`).
+  test.each<[string, string, () => void, Record<string, unknown>]>([
+    ['an ack tracked for another message only', '1700000000.000999', () => {}, { chat_id: A_ALL, text: 'hi', message_id: MSG_TS }],
+    ['reply without message_id', MSG_TS, () => {}, { chat_id: A_ALL, text: 'hi' }],
+    ["the persona's applied Delivered Reaction Off, no record", MSG_TS, () => applyAlphaAck(false), { chat_id: A_ALL, text: 'hi', message_id: MSG_TS }],
+    ["the persona's recorded Delivered Reaction Off over an applied emoji", MSG_TS, () => recordAlphaAck(false), { chat_id: A_ALL, text: 'hi', message_id: MSG_TS }],
+  ])('%s → the reply posts and no reactions.remove call', async (_label, trackedTs, arrange, args) => {
+    arrange()
     trackAck(h.alpha.key, A_ALL, trackedTs)
-    const session = await openWithSettings(h.alpha, overrides)
+    const session = await openWithSettings(h.alpha)
 
     const result = await session.call('reply', args)
 
     expect(result.isError).toBeUndefined()
     expect(stubOf(h.alpha).calls.postMessage).toHaveLength(1)
     expect(stubOf(h.alpha).calls.reactionsRemove).toEqual([])
+    expect(stubOf(h.alpha).callLog.map((c) => c.method)).toEqual(['chat.postMessage'])
     expect(stubOf(h.beta).callLog).toEqual([])
+  })
+
+  test("with the persona's Delivered Reaction Off the reply still consumes its tracked entry: a later reply after the reaction comes back On removes nothing", async () => {
+    applyAlphaAck(false)
+    trackAck(h.alpha.key, A_ALL, MSG_TS)
+    const session = await openWithSettings(h.alpha)
+
+    await session.call('reply', { chat_id: A_ALL, text: 'first', message_id: MSG_TS })
+    applyAlphaAck(PERSONA_ACK)
+    await session.call('reply', { chat_id: A_ALL, text: 'second', message_id: MSG_TS })
+
+    expect(stubOf(h.alpha).calls.postMessage).toHaveLength(2)
+    expect(stubOf(h.alpha).calls.reactionsRemove).toEqual([])
   })
 
   test("two personas tracking one message: A's reply removes only A's reaction, through A's client, then B's reply removes only B's, through B's", async () => {
@@ -3923,6 +3930,25 @@ describe('reply — ack reaction removal', () => {
     expect(stubOf(h.alpha).calls.reactionsRemove).toEqual([REMOVE_EYES])
     expect(stubOf(h.beta).calls.reactionsRemove).toEqual([REMOVE_EYES])
     expect(stubOf(h.beta).calls.postMessage.map((c) => c.channel)).toEqual([A_ALL])
+  })
+
+  // Alpha's Delivered Reaction is applied, Beta's recorded; each differs from
+  // the other and from `SERVER_WIDE_ACK`, so a reply that used another
+  // persona's or the server-wide name would show it.
+  test("two personas with different Delivered Reactions tracking one message: each reply removes only its own persona's name, through its own client", async () => {
+    shareAlphaChannelWithBeta()
+    applyAlphaAck('white_check_mark')
+    recordReactionsInForce({ key: h.beta.key, queued_ack_reaction: 'beehive', ack_reaction: 'tada' })
+    trackAck(h.alpha.key, A_ALL, MSG_TS)
+    trackAck(h.beta.key, A_ALL, MSG_TS)
+    const alpha = await openWithSettings(h.alpha)
+    const beta = await openWithSettings(h.beta)
+
+    await alpha.call('reply', { chat_id: A_ALL, text: 'from alpha', message_id: MSG_TS })
+    await beta.call('reply', { chat_id: A_ALL, text: 'from beta', message_id: MSG_TS })
+
+    expect(stubOf(h.alpha).calls.reactionsRemove).toEqual([{ channel: A_ALL, timestamp: MSG_TS, name: 'white_check_mark' }])
+    expect(stubOf(h.beta).calls.reactionsRemove).toEqual([{ channel: A_ALL, timestamp: MSG_TS, name: 'tada' }])
   })
 
   test("a reply whose message_id only another persona tracked removes nothing on any client; that persona's own reply still removes it", async () => {

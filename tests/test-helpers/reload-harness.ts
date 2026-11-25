@@ -1,7 +1,6 @@
-import { buildChangePlan, reviewedChannelLine } from '../../src/reload-plan.ts'
-import { resolveRealPath } from '../../src/config.ts'
-import { reviewIntentLine } from '../../src/reload-request.ts'
-import { buildReviewRequest, composeReviewRequest, REVIEW_REQUEST_SUFFIX, type ReviewRequest, type OperatorAssignment } from '../../src/reload-request.ts'
+import { buildChangePlan, reviewedChannelLine, DESTRUCTIVE_PREFIX, PENDING_PREVIEW_TITLE, type FactUnknown, type InPlaceSetting } from '../../src/reload-plan.ts'
+import { resolveRealPath, channelModeOf, parsePersonaConfigBytes, DM_DESTINATION, MAX_RELOAD_FILE_BYTES, replySettingsOf, type Persona, type PersonaConfig, type PersonaConfigFs, type PersonaInput, type ReplySettings } from '../../src/config.ts'
+import { reviewIntentLine, buildReviewRequest, composeReviewRequest, REVIEW_REQUEST_SUFFIX, type ReviewRequest, type OperatorAssignment } from '../../src/reload-request.ts'
 import { createChannelMembership, type ChannelMembership } from '../../src/channel-membership.ts'
 import { createMembershipScanner, membershipConnectionListener, type MembershipScanner } from '../../src/channel-membership-scan.ts'
 import { createDeliveryQueue, type AcceptedInput, type QueueAcceptResult, type QueueItem, type QueueEvent, type DeliveryQueueOptions } from '../../src/delivery-queue.ts'
@@ -10,7 +9,7 @@ import { createMemoryHoldResolver, type MemoryHoldResolver, type MemoryHoldEvent
 import { createPostHoldResolver, type PostHoldResolver, type PostHoldEvent, type StoredPostHold } from '../../src/post-holds.ts'
 import { createDeliveryReporting } from '../../src/delivery-notices.ts'
 import { createOriginalConversationPoster } from '../../src/notice-correction.ts'
-import { setDeliveryLifecycle } from '../../src/session-manager.ts'
+import { setDeliveryLifecycle, _resetConfiguredPersonaQuery, _resetFindMissingMemo, _resetInFlightLaunches, _resetInvalidFlagsHold, _resetLiveRowSequenceRegistry, _resetOldLifeHolds, _resetOldLifeWaitBindings, _resetRetiredKeyStore, _resetSpawnHomeDir, _setSpawnHomeDir, buildLiveRowSequenceDeps, checkLaunchConfigDir, createOldLifeHoldEndRetry, forgetOldLifeWaits, isLiveRowSequenceRunning, isOwnRowOldLifeHeld, oldLifeHeldDirectory, personaRetryBlockCause, killPersonaInstanceForTeardown, launchSession, oldLifeHoldStep, personaConfigDirLabelValue, setConfigDirUnresolvableHook, setConfiguredPersonaQuery, setConflictLatch, setInvalidFlagsHold, setLiveRowSequenceRegistry, setOldLifeHolds, setOldLifeWaitBindings, setRetiredKeyStore, setSessionNotifier, SPAWN_ACTION_FRESH_RETIRED, spawnForPersona, startLiveRowSequence, stopLiveRowSequence, waitsOnKillFailedHold, whenLaunchSettled, type SpawnPersonaResult, setSystemPromptPreparer } from '../../src/session-manager.ts'
 import { createThreadMemory, type ThreadMemory, type ThreadMemoryEvent, type ThreadMemoryOptions } from '../../src/thread-memory.ts'
 import { createThreadMemorySeal, type ThreadMemorySeal, type ThreadMemorySealEvent, type ThreadMemorySealOptions } from '../../src/thread-memory-seal.ts'
 import { createThreadMemoryRetries, type ThreadMemoryRetries, type ThreadMemoryRetryEvent } from '../../src/thread-memory-retry.ts'
@@ -24,7 +23,6 @@ import { threadJoin } from './thread-memory.ts'
 import { createDeliveryEngines, createDeliveryLifecycle, DELIVERY_ROW_POLL_MS, type DeliveryEngineEvent, type DeliveryEngines, type DeliveryLifecycle } from '../../src/delivery-engine.ts'
 
 import {
-  accessSync,
   chmodSync,
   closeSync,
   existsSync,
@@ -56,18 +54,6 @@ import {
   type ChannelDeliveryStore,
 } from '../../src/channel-delivery.ts'
 import {
-  channelModeOf,
-  parsePersonaConfigBytes,
-  DM_DESTINATION,
-  MAX_RELOAD_FILE_BYTES,
-  replySettingsOf,
-  type Persona,
-  type PersonaConfig,
-  type PersonaConfigFs,
-  type PersonaInput,
-  type ReplySettings,
-} from '../../src/config.ts'
-import {
   DEFAULT_WORKING_DIRECTORY_FS,
   checkPersonaConfigDir,
   type PersonaBringUpFs,
@@ -95,12 +81,12 @@ import {
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import type { JSONRPCResponse, JSONRPCError } from '@modelcontextprotocol/sdk/types.js'
-import type { MakeTemplateParams } from 'agent-director'
-import type { SendKeysParams, SpawnParams } from 'agent-director'
+import { type MakeTemplateParams, type SendKeysParams, type SpawnParams } from 'agent-director'
 
-import { _resetAckTracker, consumeAck, forgetPersonaAcks, createQueuedAckCallback } from '../../src/ack-tracker.ts'
+import { _resetAckTracker, consumeAck, createDeliveryAckCallback, createQueuedAckCallback, forgetPersonaAcks } from '../../src/ack-tracker.ts'
+import { _resetReactionsInForce, forgetReactionsInForce, reactionsInForceOf, recordReactionsInForce } from '../../src/reactions-in-force.ts'
 import { resetClientForTests, setClientForTests } from '../../src/agent-director-client.ts'
-import { buildTemplateParams, type TemplateRefreshResult } from '../../src/agent-director-template.ts'
+import { createLaunchPromptPreparer, operatorPromptFileProblem } from '../../src/bot-system-prompt.ts'
 import { bindConflictNotice, createConflictLatch, type ConflictLatch } from '../../src/conflict-latch.ts'
 import { createKillFailureAlerts, createPersonaEpisodes, type KillFailureAlerts } from '../../src/persona-episodes.ts'
 import { bindInvalidFlagsHoldSetReaction, createInvalidFlagsHold, type InvalidFlagsHold } from '../../src/invalid-flags-hold.ts'
@@ -157,10 +143,8 @@ import {
   type SessionEntry,
   type SessionToolDeps,
 } from '../../src/registry.ts'
-import { _resetConfiguredPersonaQuery, _resetFindMissingMemo, _resetInFlightLaunches, _resetInvalidFlagsHold, _resetLiveRowSequenceRegistry, _resetOldLifeHolds, _resetOldLifeWaitBindings, _resetRetiredKeyStore, _resetSpawnHomeDir, _setSpawnHomeDir, buildLiveRowSequenceDeps, checkLaunchConfigDir, createOldLifeHoldEndRetry, forgetOldLifeWaits, isLiveRowSequenceRunning, isOwnRowOldLifeHeld, oldLifeHeldDirectory, personaRetryBlockCause, killPersonaInstanceForTeardown, launchSession, oldLifeHoldStep, personaConfigDirLabelValue, setConfigDirUnresolvableHook, setConfiguredPersonaQuery, setConflictLatch, setInvalidFlagsHold, setLiveRowSequenceRegistry, setOldLifeHolds, setOldLifeWaitBindings, setRetiredKeyStore, setSessionNotifier, SPAWN_ACTION_FRESH_RETIRED, spawnForPersona, startLiveRowSequence, stopLiveRowSequence, waitsOnKillFailedHold, whenLaunchSettled, type SpawnPersonaResult } from '../../src/session-manager.ts'
 import type { ApplyBringUpOptions, ApplyStepSlots, InPlaceApplyInput } from '../../src/reload-apply.ts'
 import { composePendingFile, parsePendingFingerprint } from '../../src/reload-fingerprint.ts'
-import { DESTRUCTIVE_PREFIX, PENDING_PREVIEW_TITLE, type InPlaceSetting } from '../../src/reload-plan.ts'
 import {
   configInEffect,
   createReloadController,
@@ -341,11 +325,8 @@ export function createManualTickDriver(): ManualTickDriver {
 // Lifecycle recorder
 // ---------------------------------------------------------------------------
 
-/**
- * A lifecycle call the recorder saw: a per-persona one, or apply step 5's
- * `template-refresh`, which belongs to no persona (its record's key is `''`).
- */
-export type ReloadLifecycleOp = 'bring-up' | 'launch' | 'teardown' | 'reconnect' | 'update-in-place' | 'template-refresh'
+/** A per-persona lifecycle call the recorder saw. */
+export type ReloadLifecycleOp = 'bring-up' | 'launch' | 'teardown' | 'reconnect' | 'update-in-place'
 
 /**
  * What caused it: the start pass (`start`), the bring-up controller's own
@@ -357,9 +338,6 @@ export type ReloadLifecycleOp = 'bring-up' | 'launch' | 'teardown' | 'reconnect'
  */
 export type ReloadLifecycleVia = 'start' | 'retry' | 'apply' | 'restart' | 'unavailable-retry'
 
-/** The key of a `template-refresh` record and timeline entry: it belongs to no persona. */
-export const TEMPLATE_REFRESH_KEY = ''
-
 /** One lifecycle call, in call order. Holds no token. */
 export interface ReloadLifecycleRecord {
   readonly op: ReloadLifecycleOp
@@ -370,7 +348,7 @@ export interface ReloadLifecycleRecord {
   /** In-place update only: the changed settings the controller passed (`InPlaceApplyInput.settings`), in its order. */
   readonly settings?: readonly InPlaceSetting[]
   /**
-   * Apply bring-up only, and only when set: the step-6 recovery bring-up of a
+   * Apply bring-up only, and only when set: the step-5 recovery bring-up of a
    * persona broken by its credentials whose credentials file changed (the
    * controller passed `{ recovery: true }`). Absent for an
    * added persona's bring-up, so its record compares as before.
@@ -394,12 +372,6 @@ export interface ReloadLifecycleRecord {
    * set once resolved.
    */
   restart?: LaunchSessionResult
-  /**
-   * `template-refresh` only, with the real composition: how the refresh
-   * settled (`refreshSlackChannelBotTemplate`'s result). Absent for the
-   * stand-in, which calls nothing.
-   */
-  refresh?: TemplateRefreshResult
 }
 
 export interface ReloadLifecycleRecorder {
@@ -433,40 +405,18 @@ export interface ReloadLifecycleRecorder {
    */
   hold(op: LifecycleGateOp, key: string): LifecycleGate
   /**
-   * Gate the next apply step 5 (`template-refresh`) the same way: recorded
-   * and its `start` entry (in `applyTimeline`) made when it arrives, then
-   * held before its body (with the real composition, the `makeTemplate`
-   * call) runs, so a test can show step 5 comes after step 4 settled and
-   * before step 6 starts. `fail(err)` makes the lifecycle member reject,
-   * which production's never does: to make the refresh itself fail (logged,
-   * not fatal), script `run.composition.failTemplateRefresh(err)` instead.
-   */
-  hold(op: 'template-refresh'): LifecycleGate
-  /**
    * The apply-time `teardown`, `update-in-place`, `reconnect` and `bring-up`
    * calls (a recovery bring-up included) in the
    * order they started and settled (`start`, then `settled` or `rejected`),
-   * across personas and steps, so step order is asserted without timing
+   * across personas and steps 2–5, so step order is asserted without timing.
    * A held call's `start()` comes when it arrives, its
-   * `settled` after its body ran. Start-pass bring-ups are not here, and
-   * neither is step 5 (see `applyTimeline`).
+   * `settled` after its body ran. Start-pass bring-ups are not here.
    */
   readonly timeline: readonly LifecycleTimelineEntry[]
-  /**
-   * `timeline` with step 5 in its place: every apply-time call, the
-   * `template-refresh` included (key `TEMPLATE_REFRESH_KEY`), in the order
-   * they started and settled. For step-order cases that cover step 5.
-   */
-  readonly applyTimeline: readonly ApplyTimelineEntry[]
 }
 
 /** A per-persona apply-time lifecycle call a test can hold (`run.lifecycle.hold(op, key)`). */
 export type LifecycleGateOp = 'teardown' | 'update-in-place' | 'reconnect' | 'bring-up'
-
-/** One entry of `run.lifecycle.applyTimeline`: a per-persona call, or apply step 5. Holds no token. */
-export type ApplyTimelineEntry =
-  | LifecycleTimelineEntry
-  | { readonly op: 'template-refresh'; readonly key: typeof TEMPLATE_REFRESH_KEY; readonly phase: LifecycleTimelineEntry['phase'] }
 
 /** `run.lifecycle.hold(op, key)`'s handle. */
 export interface LifecycleGate {
@@ -502,7 +452,7 @@ export interface RealLifecycleComposition {
   /**
    * Every agent-director call the stub received, in call order, with what a
    * test needs of it (see `AgentDirectorCall`): the teardown kill's tries and
-   * the `status` reads between them, step 5's `makeTemplate`, and with `opts.realLaunch` the launch
+   * the `status` reads between them, any `makeTemplate` (no apply makes one), and with `opts.realLaunch` the launch
    * path's spawn, get, resume, status and the rest. Their full params are on
    * `agentDirector` by verb.
    */
@@ -517,24 +467,6 @@ export interface RealLifecycleComposition {
    * (`ErrInstanceIdCollision`), resume (`ok`).
    */
   instanceCallsOf(name: string): AgentDirectorCall[]
-  /**
-   * What the start's template install wrote, as the step-5 refresh keeps it
-   * (`templateRefresh.installed`): `buildTemplateParams` over the start
-   * configuration (its `mcp_config_path` and system-prompt settings, from the
-   * record or config file the run started from; the append file probed on
-   * the real file system when the start applies, in `run.resolveStart()`,
-   * as `server.ts` installs it at start, never at a later read). No
-   * `makeTemplate` call is made at the start. Undefined until the start
-   * applied.
-   */
-  readonly installedTemplate: MakeTemplateParams | undefined
-  /**
-   * Make the next `makeTemplate` call (step 5's refresh) reject with `err`
-   * (a typed agent-director error such as `errTemplateMalformed()`, or any
-   * `Error`); each call queues one more failure. The refresh logs its one
-   * failure line and settles `{ kind: 'failed' }`; later calls succeed.
-   */
-  failTemplateRefresh(err: Error): void
   /**
    * Hold every `find-missing` call the stub gets from now on until the case
    * settles it (the stub's `holdFindMissing`): with `opts.realLaunch`, a
@@ -1036,7 +968,20 @@ export interface ReloadRunOptions {
     key: string,
     state: (key: string) => PersonaBringUpState | undefined,
   ) => PersonaBringUpState | undefined
-  /** The controller's apply step 2–6 bodies (`ApplyStepSlots`); unbound by default, so a step does nothing. */
+  /**
+   * Wrap the reload controller's check of a persona's own Operator Prompt
+   * File (`ReloadControllerDeps.operatorPromptFileProblem`): called with the
+   * absolute path and the default check (`operatorPromptFileProblem` over the
+   * real file system), e.g. to record, replace or throw. Every call is
+   * recorded in `run.promptFileChecks`. Absent: the controller gets no
+   * override and uses its production default, as `server.ts` binds it, and
+   * nothing is recorded.
+   */
+  operatorPromptFileProblem?: (
+    path: string,
+    check: (path: string) => string | FactUnknown | undefined,
+  ) => string | FactUnknown | undefined
+  /** The controller's apply step 2–5 bodies (`ApplyStepSlots`); unbound by default, so a step does nothing. */
   applySteps?: ApplyStepSlots
   /** Also called with every configuration the controller's `onApplied` is told (after `run.appliedConfigs` records it). */
   onApplied?: (config: PersonaConfig) => void
@@ -1080,6 +1025,20 @@ export interface ReloadRunOptions {
   realLifecycle?: boolean
 
   realLaunch?: boolean
+  /**
+   * With `realLaunch`: install the production launch preparer as `server.ts`
+   * installs it (`setSystemPromptPreparer(createLaunchPromptPreparer(...))`),
+   * its `appliedConfig` reading the run's controller's applied configuration
+   * at each call, its `stateDir` `h.stateDir`, its legacy reply-hook cleanup
+   * a no-op and its `log` `run.logs`. Every Launch Call of the run then
+   * writes the persona's Persona Prompt File and the Shared Prompt File under
+   * `h.stateDir` first, and the session manager logs the returned warning
+   * lines to `run.logs`. The harness holds no preparer logic of its own. Off
+   * by default: a realLaunch run without it installs none (and removes any
+   * an earlier run left installed), so its launches write no prompt file.
+   * Removed at `h.cleanup()`.
+   */
+  launchPromptPreparer?: boolean
   /** With `realLifecycle`: options for the agent-director stub (e.g. `killError`). Its call captures are the harness's own. */
   agentDirector?: StubClientOptions
 
@@ -1127,6 +1086,24 @@ export interface ReloadRunOptions {
    * that reached it must be stopped before the next run is built.
    */
   stopBeforeWrite?: string | ((path: string, bytes: Uint8Array) => boolean)
+  /**
+   * Wire the received reporting with its two acknowledgement stages, as
+   * `server.ts` does (`createDeliveryReporting` with
+   * `createQueuedAckCallback` and `createDeliveryAckCallback`, each stage
+   * reading the persona's Reactions In Force at call time through
+   * `reactionsInForceOf`, over the run's queue, client lookup, episodes and
+   * notifier): the routing reports each accepted message to it, so its Queued
+   * Reaction is added on the persona's stub, the queue's events reach it, and
+   * `run.deliverQueued` reports a delivery to it. As in `server.ts`, a
+   * connection status `up` reconciles the persona's queued messages
+   * (`reconcileQueued`), and the lifecycle's routing forget also forgets the
+   * key in the reporting. Not mirrored: `server.ts`'s routing forget also
+   * forgets the key in the delivery preparation, engines and lifecycle; the
+   * harness has no delivery engine or delivery lifecycle, and its preparation
+   * is not forgotten. Off by default: the routing then reports nothing, no
+   * stage makes a Slack call, and the `up` listener and forget do nothing more.
+   */
+  ackReactions?: boolean
 }
 
 /** A run's latch, read-only: the latched query and the record. */
@@ -1334,6 +1311,20 @@ export interface ReloadRun {
    * envelope carries `is_ext_shared_channel: false`.
    */
   deliver(name: string, event: SlackEvent, envelope?: EnvelopeOverrides): Promise<void>
+  /**
+   * With `opts.ackReactions`: deliver the persona's oldest undelivered
+   * message as the delivery engine completes one once the final part's
+   * receipt is read: a `delivered` record for each of its fixed parts in the
+   * queue, then the engine's `item-delivered` event to the reporting, which
+   * runs the delivered stage. The typing and the transcript read before it
+   * are not modelled. Needs the persona up with a connected registered
+   * session (the engine's `isUp` and `isConnected`) and the message prepared
+   * (fixed); throws otherwise. Resolves to the delivered item once every
+   * acknowledgement stage started so far has settled.
+   */
+  deliverQueued(name: string): Promise<QueueItem>
+  /** With `opts.ackReactions`: resolves once every acknowledgement stage started so far has settled. */
+  acksSettled(): Promise<void>
   /** Raise a notice for the persona through the real notifier, as a notice site does; read the Slack calls on `run.stub(name).callLog`. */
   notice(name: string, text: string): Promise<void>
   /**
@@ -1378,7 +1369,10 @@ export interface ReloadRun {
   readonly settledConfigs: readonly PersonaConfig[]
   /** The persona keys of the controller's applied configuration now, in order; undefined before the start applied. */
   appliedKeys(): string[] | undefined
-  /** `controller.resolveStart()`, keeping the outcome as `outcome`. */
+  /**
+   * `controller.resolveStart()`, keeping the outcome as `outcome`; an applied
+   * start records each persona's Reactions In Force from it, as `main()` does.
+   */
   resolveStart(): ReloadStartOutcome
   /** `controller.startDetection()`: whether it armed the tick on `run.ticks`. */
   startDetection(): boolean
@@ -1420,6 +1414,13 @@ export interface ReloadRun {
    * added personas' directories), in order. Not part of `since`.
    */
   readonly tickDirectoryChecks: readonly string[]
+  /**
+   * Every path the controller asked its Operator Prompt File check about
+   * (through `opts.operatorPromptFileProblem`), in order: at most once per
+   * path per pass, since the controller caches the answer for the pass.
+   * Empty when that option is not given. Not part of `since`.
+   */
+  readonly promptFileChecks: readonly string[]
   /** Where every capture stands now; see `since`. */
   checkpoint(): ReloadRunCheckpoint
   /** Everything captured after `cp` (compare with `NO_RUN_ACTIVITY` for "did nothing"). */
@@ -2096,7 +2097,6 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     let outcome: ReloadStartOutcome | undefined
     /** The configuration the start applied (`run.resolveStart()`): its server-wide settings stay in effect. */
     let startConfig: PersonaConfig | undefined
-    let installedTemplateCache: MakeTemplateParams | undefined
     const sessionNotices: Array<{ key: string; text: string }> = []
 
     /** The start's configuration: what `run.resolveStart()` applied, else the start pass's. */
@@ -2245,6 +2245,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     const queue = createDeliveryQueue({
       stateDir, now: connections.clock.now, fs: queueIo.fs, onEvent: event => {
         queueEvents.push(event)
+        reporting?.queueEvent(event)
         runOpts.threadMemory?.onQueueEvent?.(event)
       },
       ...(runOpts.threadMemory === undefined ? {} : {
@@ -2391,12 +2392,23 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     const deliveryWakes: string[] = []
     let threadMemoryReady = Promise.resolve()
     let unsubscribeThreadMemory: (() => void) | undefined
-    const reporting = threadMemory === undefined ? undefined : createDeliveryReporting({
+    /** With `opts.ackReactions`: every acknowledgement stage started and not yet settled (`run.acksSettled`). */
+    const ackWork = new Set<Promise<void>>()
+    const watchAck = (stage: (key: string, item: QueueItem) => Promise<void>) => (key: string, item: QueueItem): Promise<void> => {
+      const work = stage(key, item)
+      ackWork.add(work)
+      void work.finally(() => ackWork.delete(work)).catch(() => undefined)
+      return work
+    }
+    // As server.ts's stageReactionOf: the persona's Reaction In Force for the stage, read at call time.
+    const stageReactionOf = (key: string, stage: 'queued_ack_reaction' | 'ack_reaction') => reactionsInForceOf(key, getAppliedPersona(key))?.[stage]
+    const reporting = threadMemory === undefined && !runOpts.ackReactions ? undefined : createDeliveryReporting({
       queue, episodes, persona: getAppliedPersona,
       postOriginalNotice: createOriginalConversationPoster({ clientFor, ownPosts }),
       state: key => ({ up: !stopped && isPersonaUp(key) }), log,
       notify: (key, text) => noticeStack.notifier.notify(key, text), now: connections.clock.now,
-      queued: createQueuedAckCallback({ queue, clientFor, getReaction: () => getReplySettings().queued_ack_reaction }),
+      queued: watchAck(createQueuedAckCallback({ queue, clientFor, getReaction: key => stageReactionOf(key, 'queued_ack_reaction') })),
+      ...(runOpts.ackReactions ? { delivered: watchAck(createDeliveryAckCallback({ queue, clientFor, getReaction: key => stageReactionOf(key, 'ack_reaction') })) } : {}),
     })
     // As main builds it: its lookup bounds, retries and an injected item's
     // zero-delay preparation on the run's fake clock, its reaction lines in
@@ -2485,7 +2497,6 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       queue,
       prepare: preparation.prepare,
       ...(threadMemory === undefined ? {} : {
-        onReceived: (key: string, item: QueueItem, mode?: MemoryHoldMode) => reporting!.received(key, item, mode),
         // As server.ts extends k8's hook: both hold owners, then reporting's
         // correction of a posted storage warning by a held exact save, each isolated.
         onHoldStored: (key: string) => {
@@ -2502,6 +2513,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         // As server.ts binds it: no runner in a dry run, so the hook does nothing.
         onOwnMessage: (...args: Parameters<OwnPostLookups['ownMessage']>) => ownPostLookups?.ownMessage(...args),
       }),
+      ...(reporting === undefined ? {} : { onReceived: (key: string, item: QueueItem, mode?: MemoryHoldMode) => reporting.received(key, item, mode) }),
       archive: () => undefined,
       log,
       now: connections.clock.now,
@@ -2559,6 +2571,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       createPersonaUpFlushListener(noticeStack.notifier),
       (key, status) => bringUps.onConnectionStatus(key, status),
       (key, status) => { if (status.state === 'up' && memoryWorkAllowed(key)) ownPostLookups?.kick(key) },
+      (key, status) => { if (status.state === 'up') reporting?.reconcileQueued(key) },
     )
 
     /**
@@ -2763,7 +2776,6 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       const agentDirector = makeStubCallLog()
       const agentDirectorOrder: string[] = []
       const agentDirectorCalls: AgentDirectorCall[] = []
-      const templateFailures: Error[] = []
       /** Whether a spawn of `id` leaves its row `pending` (`opts.leaveSpawnsPending`); none by default. */
       const spawnsLeftPending = (id: string): boolean => runOpts.leaveSpawnsPending?.(id) === true
       const stub = makeStubClient({ ...runOpts.agentDirector, ...agentDirector })
@@ -2877,13 +2889,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           tracked({ verb: 'readPane', id: params.instance_id }, () => stub.readPane(params)),
         findMissing: (params: Parameters<typeof stub.findMissing>[0]) =>
           tracked({ verb: 'findMissing' }, () => stub.findMissing(params)),
-        makeTemplate: (params: MakeTemplateParams) =>
-          tracked({ verb: 'makeTemplate' }, async () => {
-            const failure = templateFailures.shift()
-            if (failure === undefined) return stub.makeTemplate(params)
-            agentDirector.makeTemplateCalls.push(params)
-            throw failure
-          }),
+        makeTemplate: (params: MakeTemplateParams) => tracked({ verb: 'makeTemplate' }, () => stub.makeTemplate(params)),
       }
       // The real kill and its reads run through withOutageDetection, whose
       // module state this installs (reset by `h.cleanup()`).
@@ -2943,6 +2949,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         // retries) and, with `opts.delivery`, its engine and delivery
         // lifecycle stop.
         routing: { forget: rec('routing.forget', (key) => {
+          reporting?.forget(key)
           sharedStateReporting?.forget(key)
           if (threadMemory === undefined) { routing.forget(key); preparation.forget(key) }
           else forgetPersonaState(key, [k => routing.forget(k), k => preparation.forget(k), k => memoryHolds!.forget(k), k => postHolds?.forget(k), k => threadMemoryRetries!.forget(k), k => ownPostLookups?.forget(k), k => ownPostJoins?.forget(k), k => threadMemory.forget(k)])
@@ -2965,6 +2972,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         // The real tracker's per-key forget, as server.ts binds it, so a key
         // added again starts with no ack-reaction entry.
         forgetAcks: rec('forgetAcks', (key) => forgetPersonaAcks(key)),
+        forgetReactionsInForce: rec('forgetReactionsInForce', (key) => forgetReactionsInForce(key)),
         // The run's one destination resolver, which the notices post through.
         destinations: { forget: rec('destinations.forget', (key) => noticeStack.destinations.forget(key)) },
         destinationHold: { cancel: rec('destinationHold.cancel', key => { if (threadMemory || runOpts.sharedStateReports) noticeStack.hold.cancel(key) }) },
@@ -3031,15 +3039,6 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           calls.push(['launch', persona.key])
           await launch(persona, 'apply')
         },
-        // Step 5 keeps what the start's install wrote, read when it runs.
-        templateRefresh: {
-          get installed() {
-            const installed = installedTemplate()
-            if (installed === undefined) throw new Error('reload-harness: a template refresh ran before the start applied')
-            return installed
-          },
-          getClient: () => client,
-        },
       })
       return {
         lifecycle,
@@ -3051,10 +3050,6 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           const id = personaInstanceId(personaKey(name))
           return agentDirectorCalls.filter((c) => c.id === id && INSTANCE_VERBS.has(c.verb))
         },
-        get installedTemplate() {
-          return installedTemplate()
-        },
-        failTemplateRefresh: (err) => void templateFailures.push(err),
         holdFindMissing: () => holdFindMissing(stub),
         holdSpawns: (shouldHold) => holdSpawns(stub, shouldHold),
         killFailureEntries,
@@ -3066,37 +3061,12 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       }
     }
 
-    /**
-     * The template params the start's install writes, over the start
-     * configuration; see `installedTemplate`. Built once, when the start
-     * applies (`run.resolveStart()`), as `server.ts` installs it at start: the
-     * append file is probed then, never at a later read.
-     */
-    function installTemplateAtStart(start: PersonaConfig): void {
-      installedTemplateCache = buildTemplateParams(start, {
-        accessSync: (path, mode) => accessSync(path, mode),
-        stderrWrite: log,
-      })
-    }
-
-    /** What the start's install wrote; undefined until the start applied. */
-    function installedTemplate(): MakeTemplateParams | undefined {
-      return installedTemplateCache
-    }
-
     const timeline: LifecycleTimelineEntry[] = []
-    const applyTimeline: ApplyTimelineEntry[] = []
     const gates = new Map<string, { enter: () => void; wait: Promise<void> }>()
 
-    /** One `timeline` / `applyTimeline` entry (step 5's only in the latter). */
-    function onTimeline(op: LifecycleGateOp | 'template-refresh', key: string, phase: LifecycleTimelineEntry['phase']): void {
-      if (op === 'template-refresh') {
-        applyTimeline.push({ op, key: TEMPLATE_REFRESH_KEY, phase })
-        return
-      }
-      const entry: LifecycleTimelineEntry = { op, key, phase }
-      timeline.push(entry)
-      applyTimeline.push(entry)
+    /** One `timeline` entry. */
+    function onTimeline(op: LifecycleGateOp, key: string, phase: LifecycleTimelineEntry['phase']): void {
+      timeline.push({ op, key, phase })
     }
 
     /**
@@ -3104,7 +3074,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
      * test's gate (if one was set with `hold`), then `body`, then `settled`
      * or `rejected`.
      */
-    async function gated<T>(op: LifecycleGateOp | 'template-refresh', key: string, body: () => Promise<T>): Promise<T> {
+    async function gated<T>(op: LifecycleGateOp, key: string, body: () => Promise<T>): Promise<T> {
       onTimeline(op, key, 'start')
       let result: T
       try {
@@ -3225,20 +3195,11 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           }
         }
       },
-      async refreshTemplate(applied) {
-        const entry = record('template-refresh', TEMPLATE_REFRESH_KEY, 'apply')
-        return gated('template-refresh', TEMPLATE_REFRESH_KEY, async () => {
-          // The stand-in calls nothing: only the record and timeline show it.
-          if (composition === undefined) return undefined
-          entry.refresh = await composition.lifecycle.refreshTemplate(applied)
-          return entry.refresh
-        })
-      },
       async reconnectCredentials(persona, applied) {
         connections.config = applied
         const entry = record('reconnect', persona.key, 'apply')
         // The result goes back to the step bodies: a `credentials-broken` one
-        // leaves the persona to step 6's recovery bring-up.
+        // leaves the persona to step 5's recovery bring-up.
         return gated('reconnect', persona.key, async () => {
           if (composition !== undefined) {
             entry.change = await composition.lifecycle.reconnectCredentials(persona, applied)
@@ -3270,7 +3231,6 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       records,
       startPasses,
       timeline,
-      applyTimeline,
       of: (op) => records.filter((r) => r.op === op),
       keys: (op) => records.filter((r) => r.op === op).map((r) => r.key),
       outcome: (key) => latestResolvedBringUp(key)?.result?.outcome,
@@ -3286,7 +3246,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         startHold.catch(() => undefined)
         return Object.assign(() => release(), { fail })
       },
-      hold(op: LifecycleGateOp | 'template-refresh', key: string = TEMPLATE_REFRESH_KEY) {
+      hold(op: LifecycleGateOp, key: string) {
         let enter!: () => void
         let release!: () => void
         let fail!: (err: Error) => void
@@ -3305,6 +3265,15 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     const ticks = createManualTickDriver()
     const tickCredentialsReads: string[] = []
     const tickDirectoryChecks: string[] = []
+    const promptFileChecks: string[] = []
+    const promptFileOverride = runOpts.operatorPromptFileProblem
+    const checkPromptFile =
+      promptFileOverride === undefined
+        ? undefined
+        : (path: string) => {
+            promptFileChecks.push(path)
+            return promptFileOverride(path, (p) => operatorPromptFileProblem(p))
+          }
     const credentialsFs: Partial<CredentialsFs> = {
       ...runOpts.credentialsFs,
       openFile: (path) => {
@@ -3479,6 +3448,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         const state = (k: string) => bringUps.state(k)
         return runOpts.bringUpState === undefined ? state(key) : runOpts.bringUpState(key, state)
       },
+      operatorPromptFileProblem: checkPromptFile,
       credentialsFs,
       workingDirectoryFs,
       slackClientFactory: connections.slack.factory,
@@ -3785,6 +3755,28 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         registryTouched = true
         await run.stub(name).socket.deliver(event, envelope)
       },
+      async deliverQueued(name) {
+        if (reporting === undefined) throw new Error('reload-harness: run.deliverQueued() needs opts.ackReactions')
+        const key = personaKey(name)
+        if (!isPersonaUp(key) || getSessionByPersona(key)?.connected !== true) {
+          throw new Error(`reload-harness: deliverQueued(${JSON.stringify(name)}): the persona is not up with a connected session`)
+        }
+        const head = queue.items(key).find((i) => !i.delivered)
+        if (head === undefined) throw new Error(`reload-harness: deliverQueued(${JSON.stringify(name)}): nothing is queued`)
+        if (head.fixed === undefined) throw new Error(`reload-harness: deliverQueued(${JSON.stringify(name)}): the head is not prepared`)
+        const seq = head.accepted.seq
+        for (let part = 1; part <= head.fixed.parts.length; part++) {
+          const receipt = { path: join(root, 'transcripts', `${key}.jsonl`), offset: part - 1 }
+          await queue.append(key, { v: 1, kind: 'delivered', seq, part, at: connections.clock.now(), receipt })
+        }
+        const item = queue.item(key, seq)!
+        reporting.engineEvent({ type: 'item-delivered', key, seq, at: connections.clock.now(), waitMs: Math.max(0, connections.clock.now() - item.accepted.received_at) })
+        await run.acksSettled()
+        return queue.item(key, seq)!
+      },
+      async acksSettled() {
+        while (ackWork.size > 0) await Promise.allSettled([...ackWork])
+      },
       notice: (name, text) => Promise.resolve(noticeStack.notifier.notify(personaKey(name), text)),
       noticeClock: noticeStack.clock,
       async callTool(name, tool, args, session) {
@@ -3823,10 +3815,12 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         outcome = controller.resolveStart()
         if (outcome.kind === 'applied') {
           startConfig = outcome.config
+          // As main() records them: each persona's Reactions In Force from the
+          // start configuration, before any connection or launch.
+          for (const persona of outcome.config.personas) recordReactionsInForce(persona)
           // One store per run, loaded at main()'s point: after the resolution,
           // before the template install and the start bring-up pass.
           if (channelDeliveryStore === undefined) loadChannelDeliveryForStart(outcome.config)
-          installTemplateAtStart(outcome.config)
         }
         return outcome
       },
@@ -3844,6 +3838,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       invalidLines: () => run.logsOf(RELOAD_INVALID),
       tickCredentialsReads,
       tickDirectoryChecks,
+      promptFileChecks,
       checkpoint,
       since,
       toolActivities: () => toolActivity.map(activity => activity.finished ?? since(activity.start)),
@@ -3991,6 +3986,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     async function finishRun(graceful: boolean): Promise<void> {
       if (stopped) return
       stopped = true
+      await run.acksSettled()
       // As main, whose shutdown follows its awaited queue start: a start's disk waits never outlive the run.
       // Its failure, if any, is the start's or routing's to report.
       await queueReady.catch(() => {})
@@ -4160,6 +4156,17 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         _resetOldLifeWaitBindings()
         installedWaitBindingsOwner = undefined
       }
+      // As main() installs it (see `opts.launchPromptPreparer`); otherwise none.
+      setSystemPromptPreparer(
+        runOpts.launchPromptPreparer === true
+          ? createLaunchPromptPreparer({
+              appliedConfig: () => controller.applied()?.config,
+              stateDir,
+              removeLegacyReplyHooks: () => undefined,
+              log,
+            })
+          : undefined,
+      )
       // As main() registers it, after the session manager's own end observer
       // (`setOldLifeHolds` above), so a hold's wait is stopped first: once a hold ends, each persona recorded as waiting on it
       // that is still applied and not latched is retried at once through the
@@ -4221,7 +4228,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       const bytes = h.readConfig()!
       const reviewed = authority.planReviewed(bytes, authority.declaredAssignments(bytes))
       const plan = buildChangePlan(authority.config(), { kind: 'valid', config: reviewed.config }, {
-        realPath: resolveRealPath, home, dryRun: true,
+        realPath: resolveRealPath, dryRun: true,
         sharedReview: { generation: authority.operatorIntent().generation, channels: reviewed.channels },
         membership: (key, channel, mode) => run.membership.read(key, channel, mode),
       })
@@ -4512,6 +4519,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           _resetFindMissingMemo()
           setConfigDirUnresolvableHook(undefined)
           setSessionNotifier(undefined)
+          setSystemPromptPreparer(undefined)
           setConflictLatch(undefined)
           _resetInvalidFlagsHold()
           _resetConfiguredPersonaQuery()
@@ -4528,6 +4536,8 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           _resetRegistry()
           _resetAckTracker()
         }
+        // A start and a real Launch Call record the persona's Reactions In Force.
+        _resetReactionsInForce()
         rmSync(root, { recursive: true, force: true })
       }
       if (standInRefusals.length > 0) throw new Error(standInRefusals.join('\n'))

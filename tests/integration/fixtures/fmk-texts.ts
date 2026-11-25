@@ -1427,6 +1427,17 @@
  *                                 src/permission-action-id.ts: a permission
  *                                 prompt button's action_id
  *   REPLY_REMINDER_TEXT           src/reply-reminder.ts, the reply reminder's text
+ * The prompt files (test-4 and test-28; b.o7f SR-4.1, SR-4.6):
+ *   TAG_DESCRIPTION               src/tag-description.ts, the text every prompt file
+ *                                 opens with
+ *   personaKey <name>             src/persona-identity.ts, the key of the persona
+ *                                 named <name>
+ *   personaPromptFilePath <state-dir> <key>
+ *                                 src/persona-identity.ts, persona <key>'s Persona
+ *                                 Prompt File in the state directory <state-dir>
+ *   botSystemPromptPath <state-dir>
+ *                                 src/bot-system-prompt.ts, the Shared Prompt File in
+ *                                 the state directory <state-dir>
  *
  * An entry is one `Entry` in `ENTRIES`: its argument synopsis, the export it
  * prints and a `print` function from its arguments to the value. Constants
@@ -1447,12 +1458,10 @@
  * opens no socket, reads no token and writes no file but the private copy of
  * the shared record that `readSharedConfiguration` reads and removes.
  */
-import { existsSync, readFileSync, openSync, closeSync, fstatSync, readSync, constants, readdirSync, copyFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync, openSync, closeSync, fstatSync, readSync, constants, readdirSync, copyFileSync, mkdtempSync, rmSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, isAbsolute, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { realpathSync } from 'node:fs'
-import { isAbsolute, resolve, sep } from 'node:path'
 
 if (!existsSync('/etc/cscb-ci-image')) {
   console.error('FAIL: fmk-texts: refused: /etc/cscb-ci-image is absent; this printer runs only in a cscb-ci image (/ci)')
@@ -3484,6 +3493,16 @@ const ARGS_ENTRIES: Readonly<Record<string, ArgsEntry>> = {
       const paths = (await fn<(p: string) => { readonly lastApplied: string }>('reload.ts', 'reloadFilePaths'))(configPath)
       return (await fn<(p: object, recordPath: string) => string>('reload-apply.ts', 'renderAppliedLogLine'))(plan, paths.lastApplied)
     },
+  },
+  // The prompt files (test-4 and test-28; b.o7f SR-4.1, SR-4.6).
+  personaKey: { args: ['name'], print: async ([name]) => (await fn<(n: string) => string>('persona-identity.ts', 'personaKey'))(name) },
+  personaPromptFilePath: {
+    args: ['state-dir', 'key'],
+    print: async ([stateDir, key]) => (await fn<(dir: string, k: string) => string>('persona-identity.ts', 'personaPromptFilePath'))(stateDir, key),
+  },
+  botSystemPromptPath: {
+    args: ['state-dir'],
+    print: async ([stateDir]) => (await fn<(dir: string) => string>('bot-system-prompt.ts', 'botSystemPromptPath'))(stateDir),
   },
 }
 

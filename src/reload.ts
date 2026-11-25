@@ -22,8 +22,8 @@
  * combination, then stops retired delivery workers and publishes to consumers.
  * A definite failure restores retirement and retains the input and confirmation;
  * an uncertain post-rename outcome retains its evidence and blocks more writes.
- * Successful application consumes the confirmation. Steps 2–6 tear down,
- * update in place, reconnect, refresh templates and bring up, using the existing
+ * Successful application consumes the confirmation. Steps 2–5 tear down,
+ * update in place, reconnect and bring up, using the existing
  * per-persona lifecycle; once they settle, `onApplySettled` is told the applied
  * configuration, not awaited. Shutdown prevents further operations from starting.
  * No path deletes or reselects accepted queue items.
@@ -67,6 +67,7 @@ import {
   durableWriteFileSync,
   DurableWriteUnsyncedError,
 } from './atomic-write.ts'
+import { operatorPromptFileProblem } from './bot-system-prompt.ts'
 import {
   type ChannelDeliveryStore,
 } from './channel-delivery.ts'
@@ -261,7 +262,7 @@ export function reloadSharedAuthorityApplyFailedLine(
 
 /**
  * The line logged when `onApplySettled`, told that a confirmed apply's steps
- * 2–6 have settled, throws or its returned promise rejects; the apply goes
+ * 2–5 have settled, throws or its returned promise rejects; the apply goes
  * on. `description` is the thrown value as `describeThrownValue` renders it.
  * Pure.
  *
@@ -371,11 +372,10 @@ export interface ReloadTickDriver {
  * each removed persona and the old half of each destructive modify),
  * `updateInPlace` (step 3, each persona modified in place),
  * `reconnectCredentials` (step 4, each persona whose credentials changed and
- * that is not broken by its credentials), `refreshTemplate` (step 5, once,
- * when the config directories changed) and `bringUp` (step 6, each added
+ * that is not broken by its credentials) and `bringUp` (step 5, each added
  * persona and the new half of each destructive modify, and as a recovery
  * each persona broken by its credentials whose credentials changed);
- * production binds all five through `persona-lifecycle.ts`.
+ * production binds all four through `persona-lifecycle.ts`.
  */
 export interface ReloadLifecycleOps {
   /**
@@ -393,16 +393,16 @@ export interface ReloadLifecycleOps {
    * configuration step 1 made current. Resolves once it has an outcome and,
    * when up, its launch settled. With `options.recovery` the persona is not
    * new: it is broken by its credentials and its credentials file changed
-   * (step 6), and it is brought up afresh the same way;
+   * (step 5), and it is brought up afresh the same way;
    * one that is not broken by its credentials any more when the operation
    * runs gets its changed credentials applied as `reconnectCredentials`
-   * would, so step 4 and step 6 never both skip a confirmed change.
+   * would, so step 4 and step 5 never both skip a confirmed change.
    */
   bringUp(persona: Persona, applied: PersonaConfig, options?: ApplyBringUpOptions): Promise<unknown>
   /**
    * Tear down one persona a confirmed change removed, or the old half of a
    * destructive modify (declared as before the change; its key stays
-   * applied, and step 6 brings its new declaration up fresh).
+   * applied, and step 5 brings its new declaration up fresh).
    */
   teardown(persona: Persona): Promise<unknown>
   /**
@@ -411,7 +411,7 @@ export interface ReloadLifecycleOps {
    * reconnect it (up) or hand its retries the new content (retrying).
    * Resolves once its first attempt settled; resolves with
    * `CredentialsBrokenAtReconnect` when it is broken by its credentials by
-   * the time it runs, and step 6 then brings it up instead.
+   * the time it runs, and step 5 then brings it up instead.
    */
   reconnectCredentials(persona: Persona, applied: PersonaConfig): Promise<unknown>
   /**
@@ -420,15 +420,6 @@ export interface ReloadLifecycleOps {
    * is its entry in the configuration step 1 made current.
    */
   updateInPlace(change: InPlaceApplyInput): Promise<unknown>
-  /**
-   * Refresh the agent-director template's memory-read rules for the persona
-   * set of `applied`, the configuration step 1 made current (
-   * step 5), keeping the template's start-time server-wide arguments. Asked
-   * only when the change plan's `configDirsChanged`. Resolves once the
-   * refresh settled, whether it succeeded or failed: a failure is logged,
-   * never fatal, and not retried.
-   */
-  refreshTemplate(applied: PersonaConfig): Promise<unknown>
 }
 
 /**
@@ -562,6 +553,14 @@ export interface ReloadControllerDeps {
    * `checkPersonaConfigDir` against `home` and the real file system.
    */
   checkConfigDir?: (persona: Persona) => ConfigDirCheckResult
+  /**
+   * Test override: the detection tick's check of a persona's own Operator
+   * Prompt File (`ChangePlanFacts.operatorPromptFileProblem`), by its
+   * absolute path. Default `operatorPromptFileProblem` over the real file
+   * system, the opener the launch uses, so the preview and the launch decide
+   * readability the same way; production passes nothing.
+   */
+  operatorPromptFileProblem?: (path: string) => string | FactUnknown | undefined
   /** The Slack client factory; bound by the work that applies a confirmed change. */
   slackClientFactory?: PersonaSlackClientFactory
   /**
@@ -578,7 +577,7 @@ export interface ReloadControllerDeps {
   onApplied?: (config: PersonaConfig) => void
   /**
    * Told the configuration a confirmed apply made the applied one once its
-   * steps 2–6 have settled (each fulfilled, rejected, unbound or not run),
+   * steps 2–5 have settled (each fulfilled, rejected, unbound or not run),
    * right before `reload-applied` or `reload-noop` is logged: on every path
    * that applied, a no-op or recorded-only change included, never after a
    * refused candidate or a step-1 write that applied nothing. Its returned
@@ -591,14 +590,14 @@ export interface ReloadControllerDeps {
    */
   onApplySettled?: (config: PersonaConfig) => unknown
   /**
-   * Test override: the bodies of apply steps 2–6 (`reload-apply.ts`), used
+   * Test override: the bodies of apply steps 2–5 (`reload-apply.ts`), used
    * instead of the default ones; an unbound step then does nothing. Without
    * it the controller runs `lifecycleApplySlots` over `lifecycle` (step 2
    * tears down each removed persona and the old half of each destructive
    * modify, step 3 updates each persona modified in place, step 4 reconnects
-   * each persona whose credentials changed, step 5 refreshes the template,
-   * step 6 brings up each added one, the new half of each destructive modify
-   * and each credentials-broken one whose credentials changed).
+   * each persona whose credentials changed, step 5 brings up each added one,
+   * the new half of each destructive modify and each credentials-broken one
+   * whose credentials changed).
    * Production never sets it.
    */
   applySteps?: ApplyStepSlots
@@ -628,11 +627,19 @@ export interface ReloadControllerDeps {
  * so the channel mode every consumer reads (`channelModeOf`) is the
  * confirmed one from the next event, tool call, prompt and notice, and it
  * always matches the mode `applied`'s personas were resolved in. The
- * top-level `claude_config_dir` and `stop_hook_bootstrap` are not held back
- * by this either: they act only as inherited defaults, already resolved into
- * each of `applied`'s personas. The config directory applies at the next
- * launch; the legacy reminder opt-out applies immediately. The one place the server derives what it runs from an
- * applied configuration: after an apply (the `onApplied` of `main()` in
+ * top-level `claude_config_dir`, `append_system_prompt_file`,
+ * `system_prompt_mode`, `stop_hook_bootstrap`, `queued_ack_reaction` and
+ * `ack_reaction` are not held back by this either: they act as inherited
+ * defaults, already resolved into each of `applied`'s personas' Effective
+ * values, so the start-time top-level values are not what a persona uses
+ * after its next launch. The top-level `append_system_prompt_file` and
+ * `system_prompt_mode` also feed the Shared Prompt File, which must be
+ * built from `applied`'s top-level values, never from the start-time ones
+ * this returns. The config directory and the two prompt keys apply at the
+ * next launch, the reactions at the next launch or the next server start,
+ * whichever comes first; the legacy reminder opt-out applies immediately.
+ * The one place the server derives what it runs from an applied
+ * configuration: after an apply (the `onApplied` of `main()` in
  * `server.ts`), and for the start bring-up pass (its `startBringUp`), whose
  * `startTime` is the server's start-time configuration. Pure: neither input
  * is mutated.
@@ -944,9 +951,11 @@ const UNREADABLE_CONFIRMATION_IDENTITY = 'unreadable'
  * extra I/O: real paths only for paths written differently in the two
  * configurations, for each added persona the credentials content check
  * over the bytes already read (none in dry run), the working-directory
- * check and the claude_config_dir check, and that claude_config_dir check
- * for each persona whose effective claude_config_dir changed. An unchanged
- * persona is not probed. The bring-up state is asked only for a persona
+ * check and the claude_config_dir check, that claude_config_dir check
+ * for each persona whose effective claude_config_dir changed, and the
+ * launch's opener (`operatorPromptFileProblem`, opened and closed unread,
+ * once per path per pass) for each persona whose own Operator Prompt File
+ * the plan consults. An unchanged persona is not probed. The bring-up state is asked only for a persona
  * whose credentials changed.
  *
  * Confirmation: each pass first derives the state, then
@@ -1002,6 +1011,7 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
   const observeReview = createReviewObserver()
   const configDir = dirname(paths.config)
   const checkConfigDir = deps.checkConfigDir ?? ((persona: Persona) => checkPersonaConfigDir(persona, { home: deps.home }))
+  const checkPromptFile = deps.operatorPromptFileProblem ?? ((path: string) => operatorPromptFileProblem(path))
   let logged: LoggedPendingState = { kind: 'initial' }
   /**
    * The state the last pass derived (`'nothing'`, or the fingerprint of the
@@ -1160,10 +1170,38 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
   }
 
   /**
+   * One pass's check of a persona's own Operator Prompt File
+   * (`checkPromptFile`, the launch's opener), cached per path so a file is
+   * opened at most once per pass however often the plan asks. A check that
+   * throws is a fact that could not be gathered (`FACT_UNKNOWN`, logged); a
+   * `FACT_UNKNOWN` the check returns is passed through unlogged. The plan asks
+   * only for the personas it consults, so no other file is opened.
+   */
+  function promptFileProblemOf(): (path: string) => string | FactUnknown | undefined {
+    const answers = new Map<string, string | FactUnknown | undefined>()
+    return (path) => {
+      if (answers.has(path)) return answers.get(path)
+      let answer: string | FactUnknown | undefined
+      try {
+        answer = checkPromptFile(path)
+      } catch (err) {
+        noteFactFailure(`the append_system_prompt_file ${JSON.stringify(path)}`, err)
+        answer = FACT_UNKNOWN
+      }
+      answers.set(path, answer)
+      return answer
+    }
+  }
+
+  /**
    * One pass's pending state. Every credentials file is read and digested at
    * most once, and only outside dry run. The change plan decides whether any
    * credentials changed (`buildChangePlan`), from the digests of this pass's
    * reads and the held ones; the bytes are dropped when the pass returns.
+   * Every plan fact is gathered here, real paths and own Operator Prompt
+   * Files cached per path for the pass; a confirmed apply and the refresh
+   * after it use a plan derived here too, so the apply gathers none a
+   * second time.
    */
   function derive(persist = true): PendingState {
     applied = host.applied()
@@ -1221,7 +1259,6 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
       membership: (key, channel, mode) => deps.membership?.()?.read(key, channel, mode) ?? { kind: 'unresolved', reason: 'current-membership-missing' },
       realPath: realPathOf,
       queueOpenCount: key => deps.queueOpenCount?.(key) ?? 0,
-      home: deps.home,
       dryRun,
       currentCredentialsDigest: (path) => (dryRun ? undefined : digestOf(path)),
       // Nothing held (no query, or an unknown persona): never counts as changed.
@@ -1239,6 +1276,7 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
       },
       addedCannotComeUp: candidate.kind === 'valid' ? addedCannotComeUp(candidate.config, readCredentials) : undefined,
       configDirProblem: changedConfigDirProblem,
+      operatorPromptFileProblem: promptFileProblemOf(),
     }
     const plan = buildChangePlan(applied.config, candidate, facts)
     if (!factFailed) factFailureLatched = false
@@ -1547,7 +1585,7 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
 
 /**
  * Apply step 2, the teardowns: a confirmed apply runs it on its own, then
- * clears the retiring keys before steps 3–6.
+ * clears the retiring keys before steps 3–5.
  */
 const TEARDOWNS_STEP: ApplyStepName = 'teardowns'
 
@@ -1616,7 +1654,7 @@ type StartPhase = 'unresolved' | 'refused' | 'applied' | 'bringing-up' | 'brough
 export function createReloadController(deps: ReloadControllerDeps): ReloadController {
   const { paths, lifecycle } = deps
   const write = deps.write ?? durableWriteFileSync
-  // Steps 2–6: the test override, else the fan-outs over the lifecycle
+  // Steps 2–5: the test override, else the fan-outs over the lifecycle
   // members, which log each persona's rejected operation.
   const applySlots =
     deps.applySteps ??
@@ -1832,7 +1870,7 @@ export function createReloadController(deps: ReloadControllerDeps): ReloadContro
   }
 
   /**
-   * Tell the server the applied configuration's steps 2–6 have settled
+   * Tell the server the applied configuration's steps 2–5 have settled
    * (`deps.onApplySettled`), not awaited; a throw or a rejection is logged,
    * never raised.
    */
@@ -1849,7 +1887,7 @@ export function createReloadController(deps: ReloadControllerDeps): ReloadContro
    * retirement, durably applies the shared authority, then stops retired
    * workers and publishes the whole combination. Definite failure restores
    * retirement without stopping accepted work; an unresolved durability
-   * outcome retains both records for recovery. Steps 2–6 use the reviewed
+   * outcome retains both records for recovery. Steps 2–5 use the reviewed
    * plan and stop scheduling work when the controller stops; once they have
    * settled, `onApplySettled` is told the applied configuration before
    * `reload-applied` or `reload-noop` is logged. */

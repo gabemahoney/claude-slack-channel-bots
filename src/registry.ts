@@ -81,6 +81,7 @@ import {
 import { channelDeliveryFor } from './delivery-decision.ts'
 import { chunkText, sanitizeFilename } from './lib.ts'
 import { renderPersonaRef } from './persona-identity.ts'
+import { reactionsInForceOf } from './reactions-in-force.ts'
 import { describeSlackCallFailure, describeThrownValue, renderLogMessageText, slackPlatformReason } from './persona-connection-errors.ts'
 import { DM_OPEN_SCOPE, MISSING_SCOPE_ERROR } from './persona-destination.ts'
 import { channelDeliverySetCause, formatPersonaDiagnostic, PERSONA_CHANNEL_DELIVERY_SET } from './persona-diagnostics.ts'
@@ -659,8 +660,9 @@ export interface SessionToolDeps {
   /** File exfiltration guard — throws when the file must not be sent */
   assertSendable: (filePath: string) => void
   /**
-   * The server-wide reply settings: reply chunking and the
-   * ack reaction name. Their start-time values; a reload does not change them.
+   * The server-wide reply chunking settings (`reply_chunk_limit`,
+   * `reply_chunk_mode`), their start-time values; a reload does not change
+   * them. The reactions come from each persona's Reactions In Force.
    */
   getReplySettings: () => ReplySettings
   /** The current applied persona with this key, or undefined when there is none */
@@ -1479,7 +1481,7 @@ export function createSessionServer(
   }
 
   /** A legacy tracked ack's removal through the caller's client; `kept` (a react's emoji) is never removed. */
-  function legacyAckRemoval(web: WebClient, chatId: string, messageId: string, ackReaction: string | undefined, kept?: string): () => Promise<unknown> {
+  function legacyAckRemoval(web: WebClient, chatId: string, messageId: string, ackReaction: string | false | undefined, kept?: string): () => Promise<unknown> {
     return async () => {
       if (ackReaction && ackReaction !== kept) await web.reactions.remove({ channel: chatId, timestamp: messageId, name: ackReaction })
     }
@@ -1490,7 +1492,7 @@ export function createSessionServer(
    * own ack reaction, so a held reaction call never delays the remaining
    * content or the tool result.
    */
-  function releaseAck(persona: Persona, web: WebClient, chatId: string, messageId: string, ackReaction: string | undefined): void {
+  function releaseAck(persona: Persona, web: WebClient, chatId: string, messageId: string, ackReaction: string | false | undefined): void {
     try {
       void Promise.resolve(consumeAck(persona.key, chatId, messageId, legacyAckRemoval(web, chatId, messageId, ackReaction))).catch(() => {})
     } catch { /* reaction cleanup cannot fail a successful tool call */ }
@@ -1504,7 +1506,7 @@ export function createSessionServer(
    * change the tool result.
    */
   function claimReact(persona: Persona, web: WebClient, botUserId: string | undefined, chatId: string, messageId: string, emoji: string): void {
-    const removeLegacy = legacyAckRemoval(web, chatId, messageId, getReplySettings().ack_reaction, emoji)
+    const removeLegacy = legacyAckRemoval(web, chatId, messageId, reactionsInForceOf(persona.key, persona)?.ack_reaction, emoji)
     let alreadyHeld = true
     try {
       alreadyHeld = (deps.claimReactAnswer ?? claimReactAnswer)(persona.key, chatId, messageId, emoji, removeLegacy)
@@ -1565,11 +1567,12 @@ export function createSessionServer(
         }
 
         const settings = getReplySettings()
+        const deliveredReaction = reactionsInForceOf(persona.key, persona)?.ack_reaction
         const hasFiles = (files?.length ?? 0) > 0
         const filesOnly = text === '' && hasFiles
         const chunks = filesOnly ? [] : chunkText(text, settings.reply_chunk_limit, settings.reply_chunk_mode)
         const clearAck = () => {
-          if (messageId) releaseAck(persona, web, chatId, messageId, settings.ack_reaction)
+          if (messageId) releaseAck(persona, web, chatId, messageId, deliveredReaction)
         }
 
         let lastTs = ''

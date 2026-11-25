@@ -31,8 +31,9 @@
  * Pure: nothing here reads or writes a file, calls Slack or
  * agent-director, arms a timer, logs or holds state, and nothing runs at
  * import. Every fact that needs I/O (real paths, credentials digests and
- * local validity, the bring-up state, whether an added persona can come up)
- * is passed in by the caller. The same plan always renders the same text.
+ * local validity, the bring-up state, whether an added persona can come up,
+ * whether a persona's own Operator Prompt File can be read) is passed in by
+ * the caller. The same plan always renders the same text.
  * The plan and every output hold persona keys and names, paths and setting
  * names only: never a token, credentials content or a digest.
  *
@@ -56,7 +57,7 @@ import {
 import { isCredentialsBroken, type PersonaBringUpState } from './persona-bringup-controller.ts'
 import type { CredentialsDigest } from './persona-credentials.ts'
 import { escapeCause } from './persona-diagnostics.ts'
-import { effectiveClaudeConfigDirs, renderPersonaRef } from './persona-identity.ts'
+import { renderPersonaRef } from './persona-identity.ts'
 import { DESTRUCTIVE_PREFIX, DESTRUCTIVE_RETIRED_CLAUSE, REMOVED_RETIRED_CLAUSE } from './reload-preview-clauses.ts'
 
 // ---------------------------------------------------------------------------
@@ -133,12 +134,6 @@ export interface ChangePlanFacts {
    */
   realPath(path: string): string
   /**
-   * The home directory Claude's default config directory (`<home>/.claude`)
-   * is resolved under for `configDirsChanged`: the one the agent-director
-   * template is written with. The OS home, read at call time, when omitted.
-   */
-  home?: string
-  /**
    * Dry run: no credentials file is read, and
    * credentials never count as changed. Default false.
    */
@@ -187,6 +182,19 @@ export interface ChangePlanFacts {
    * modify included). Absent: nothing is known to stop them.
    */
   configDirProblem?(persona: Persona): string | FactUnknown | undefined
+  /**
+   * Why the Operator Prompt File at `path` (absolute, as the candidate
+   * persona names it) cannot be read at a launch, as the launch's opener
+   * decides it (its problem; production: `operatorPromptFileProblem`, a
+   * `configReadFailurePredicate` predicate or `is not a regular file`);
+   * undefined when it is readable; `FACT_UNKNOWN` when it could not be
+   * checked. Consulted only for a candidate persona whose Effective
+   * `system_prompt_mode` is `append` and whose file is its own (by its own
+   * flag), when a prompt key of its next launch changed (own or inherited),
+   * its file or Effective mode changed alongside a destructive modify, or it
+   * is added. Absent: nothing is known to stop it.
+   */
+  operatorPromptFileProblem?(path: string): string | FactUnknown | undefined
 }
 
 // ---------------------------------------------------------------------------
@@ -235,11 +243,21 @@ export type InPlaceSetting = (typeof IN_PLACE_SETTINGS)[number]
 export const MODE_SWITCH_SETTING = 'channel_mode'
 
 /**
- * The settings that take effect at the persona's next launch, in the order
- * they are reported. `claude_config_dir` may be set on the persona or
- * inherited; `model` and `effort` are set per persona only.
+ * The settings that take effect at the persona's next launch (reactions at
+ * its next launch or server start, whichever comes first), in report order.
+ * `model` and `effort` are persona-only. The remaining settings inherit
+ * top-level defaults and take effect for each inheriting persona at its next
+ * launch, without requiring a server restart.
  */
-export const NEXT_LAUNCH_SETTINGS = ['claude_config_dir', 'model', 'effort'] as const
+export const NEXT_LAUNCH_SETTINGS = [
+  'claude_config_dir',
+  'model',
+  'effort',
+  'append_system_prompt_file',
+  'system_prompt_mode',
+  'queued_ack_reaction',
+  'ack_reaction',
+] as const
 
 /** A setting that takes effect at the persona's next launch. */
 export type NextLaunchSetting = (typeof NEXT_LAUNCH_SETTINGS)[number]
@@ -248,7 +266,13 @@ export type NextLaunchSetting = (typeof NEXT_LAUNCH_SETTINGS)[number]
  * The next-launch settings in `PERSONA_TOP_LEVEL_KEYS`: the top-level
  * settings a persona inherits when its entry omits them.
  */
-export const INHERITED_DEFAULTS = ['claude_config_dir'] as const satisfies readonly NextLaunchSetting[]
+export const INHERITED_DEFAULTS = [
+  'claude_config_dir',
+  'append_system_prompt_file',
+  'system_prompt_mode',
+  'queued_ack_reaction',
+  'ack_reaction',
+] as const satisfies readonly NextLaunchSetting[]
 
 /** A next-launch setting with a top-level value a persona can inherit. */
 export type InheritedDefault = (typeof INHERITED_DEFAULTS)[number]
@@ -265,6 +289,8 @@ export interface AddedPersonaChange extends ChangePlanPersonaRef {
    * it; undefined when whether it can come up could not be checked.
    */
   cannotComeUp: AddedPersonaCause[] | undefined
+  /** See `OwnPromptFileProblem`. */
+  ownPromptFileProblem?: OwnPromptFileProblem
 }
 
 /**
@@ -274,6 +300,15 @@ export interface AddedPersonaChange extends ChangePlanPersonaRef {
  * did not change or resolves.
  */
 export type ConfigDirUnresolvable = string | FactUnknown
+
+/**
+ * Why a consulted persona's own Operator Prompt File cannot be read at its
+ * next launch, so its Persona Prompt File holds the Tag Description only: the
+ * opener's problem (`ChangePlanFacts.operatorPromptFileProblem`), or
+ * `FACT_UNKNOWN` when it could not be checked. Absent when the plan did not
+ * consult the persona or the file is readable.
+ */
+export type OwnPromptFileProblem = string | FactUnknown
 
 /**
  * A persona whose `name`, `credentials_file` or `working_directory` (by real
@@ -292,6 +327,8 @@ export interface DestructivePersonaChange extends ChangePlanPersonaRef {
    * resolved, or could not be checked: the bring-up at apply holds it.
    */
   configDirUnresolvable?: ConfigDirUnresolvable
+  /** Its own prompt file or Effective mode changed too; see `OwnPromptFileProblem`. */
+  ownPromptFileProblem?: OwnPromptFileProblem
 }
 
 /** A persona with settings applied in place. */
@@ -306,7 +343,7 @@ export interface CredentialsPersonaChange extends ChangePlanPersonaRef {
   path: string
   /**
    * The persona is currently broken by its credentials: it is brought up at
-   * apply rather than reconnected (step 6). Undefined when its
+   * apply rather than reconnected (step 5). Undefined when its
    * bring-up state could not be queried.
    */
   credentialsBroken: boolean | undefined
@@ -348,12 +385,25 @@ export interface NextLaunchPersonaChange extends ChangePlanPersonaRef {
    * resolves) instead of coming up.
    */
   configDirUnresolvable?: ConfigDirUnresolvable
+  /**
+   * `append_system_prompt_file` or `system_prompt_mode` changed (own or
+   * inherited); see `OwnPromptFileProblem`.
+   */
+  ownPromptFileProblem?: OwnPromptFileProblem
 }
 
-/** A persona an inherited default reaches: its reference, and for `claude_config_dir` whether the new directory stops it. */
+/**
+ * A persona an inherited next-launch default (`NEXT_LAUNCH_SETTINGS`) reaches
+ * (one whose Effective value followed the top-level change): its reference,
+ * for `claude_config_dir` whether the new directory stops it, and for
+ * `append_system_prompt_file` and `system_prompt_mode` whether its own
+ * prompt file cannot be read.
+ */
 export interface InheritingPersonaRef extends ChangePlanPersonaRef {
   /** See `NextLaunchPersonaChange.configDirUnresolvable`; only for `claude_config_dir`. */
   configDirUnresolvable?: ConfigDirUnresolvable
+  /** See `NextLaunchPersonaChange.ownPromptFileProblem`; only for the prompt keys. */
+  ownPromptFileProblem?: OwnPromptFileProblem
 }
 
 /** A changed server-wide setting, compared by resolved value (paths by real path). */
@@ -361,14 +411,28 @@ export interface ServerSettingChange {
   /** The top-level key. */
   name: string
   /**
-   * For inherited defaults (`claude_config_dir`, `stop_hook_bootstrap`):
-   * the personas, present in both configurations and not destructively
-   * modified, whose value changes through it, in candidate order. Absent for
-   * any other setting.
+   * For inherited defaults (the `NEXT_LAUNCH_SETTINGS` and
+   * `stop_hook_bootstrap`): the personas, present in both configurations and
+   * not destructively modified, whose Effective value changes through it, in
+   * candidate order; a persona that sets its own value is not listed, nor,
+   * for `append_system_prompt_file`, one whose Effective
+   * `system_prompt_mode` is `none` before and after. Absent for any other
+   * setting.
    */
   inheritedBy?: InheritingPersonaRef[]
   /**
-   * For the switch (`channel_mode`, ) only: the
+   * For `append_system_prompt_file` only: `true` when the candidate's
+   * top-level `system_prompt_mode` is `none` and did not change, so the
+   * shared prompt file a conversation started by an earlier release reads
+   * holds no Operator Prompt File before or after and the change cannot
+   * reach one. Absent otherwise, every other prompt-key change included,
+   * even one that leaves the shared file's content the same (a file that
+   * stays unreadable, a mode change to `none` with no top-level file): the
+   * plan holds no fact about the file's content.
+   */
+  earlierReleaseUnaffected?: true
+  /**
+   * For the switch (`channel_mode`) only: the
    * channel mode the change turns on. Absent for any other setting.
    */
   mode?: ChannelMode
@@ -406,17 +470,6 @@ export interface ValidChangePlan {
    * changed.
    */
   noEffectiveChange: boolean
-  /**
-   * The set of effective config directories differs between the applied and
-   * the candidate personas (each persona's own `claude_config_dir`, else the
-   * inherited one, else `<home>/.claude`): the apply refreshes the
-   * agent-director template (step 5). Not rendered in the
-   * preview. Compared lexically resolved (`effectiveClaudeConfigDirs`), not by
-   * real path: the template's memory-read rules are written from the lexical
-   * paths, so a move to another path that is a symlink to the same directory
-   * still changes the template text and must refresh it.
-   */
-  configDirsChanged: boolean
 }
 
 /** The plan of an invalid candidate: nothing will be applied. */
@@ -425,8 +478,6 @@ export interface InvalidChangePlan {
   candidate: Exclude<ChangePlanCandidate, { kind: 'valid' }>
   /** The full validation error, or the sentence saying the configuration file is missing or unreadable. */
   error: string
-  /** Nothing will be applied, so no template refresh either. */
-  configDirsChanged: false
 }
 
 /** The structured change plan. */
@@ -540,6 +591,9 @@ function settingOf(config: PersonaConfig, name: string): unknown {
  * before and to the candidate default after. Any other change is its own, and
  * so is every change of a setting outside `INHERITED_DEFAULTS` (`model`,
  * `effort`), which has no top-level value.
+ * A changed `append_system_prompt_file` is not a change for a persona whose
+ * Effective `system_prompt_mode` is `none` before and after: no prompt file
+ * is used either way.
  */
 function nextLaunchChanges(
   before: Persona,
@@ -550,7 +604,9 @@ function nextLaunchChanges(
 ): { own: NextLaunchSetting[]; inherited: NextLaunchSetting[] } {
   const own: NextLaunchSetting[] = []
   const inherited: NextLaunchSetting[] = []
+  const promptOffThroughout = before.system_prompt_mode === 'none' && after.system_prompt_mode === 'none'
   for (const setting of NEXT_LAUNCH_SETTINGS) {
+    if (setting === 'append_system_prompt_file' && promptOffThroughout) continue
     const same = (a: unknown, b: unknown): boolean => sameSetting(setting, a, b, samePath)
     if (same(before[setting], after[setting])) continue
     if (!isInheritedDefault(setting)) {
@@ -563,6 +619,25 @@ function nextLaunchChanges(
     ;(followsDefault ? inherited : own).push(setting)
   }
   return { own, inherited }
+}
+
+/** The next-launch settings whose change reaches a persona's Operator Prompt File. */
+const PROMPT_SETTINGS: readonly NextLaunchSetting[] = ['append_system_prompt_file', 'system_prompt_mode']
+
+/**
+ * The consultation rule of `ChangePlanFacts.operatorPromptFileProblem`: when
+ * the place asking has a reason to (`reason`: a prompt key of its next launch
+ * changed, its file or mode changed alongside a destructive modify, or it is
+ * added) and the candidate persona's Effective `system_prompt_mode` is
+ * `append` with an Effective `append_system_prompt_file` its own entry sets
+ * (by its own flag, even when the plan lists it as inheriting), the fact's
+ * answer; otherwise undefined, without asking. So no other persona's file is
+ * opened, and a change leaving the mode `none` is never asked.
+ */
+function ownPromptFileProblem(persona: Persona, reason: boolean, facts: ChangePlanFacts): OwnPromptFileProblem | undefined {
+  if (!reason || persona.system_prompt_mode !== 'append' || !persona.own_settings.append_system_prompt_file) return undefined
+  const file = persona.append_system_prompt_file
+  return file === undefined ? undefined : facts.operatorPromptFileProblem?.(file)
 }
 
 /**
@@ -581,24 +656,9 @@ function credentialsChanged(key: string, path: string, facts: ChangePlanFacts): 
 /**
  * Whether a persona's current bring-up state is credentials-broken; the bring-up controller's rule, which the apply's step bodies and
  * operations use too. Such a persona is brought up at apply rather than
- * reconnected (step 6).
+ * reconnected (step 5).
  */
 export { isCredentialsBroken }
-
-/**
- * Whether the set of effective config directories of `candidate`'s personas
- * differs from `applied`'s (step 5). Both sets come from
- * `effectiveClaudeConfigDirs`, the one rule the agent-director template's
- * memory-read rules are written from: lexically resolved, never by real path,
- * because the template text follows the written path. A persona without one
- * contributes `<home>/.claude` (equal to an explicit `<home>/.claude`), and an
- * empty persona set contributes that default alone.
- */
-function configDirsDiffer(applied: PersonaConfig, candidate: PersonaConfig, home: string | undefined): boolean {
-  const before = effectiveClaudeConfigDirs(applied.personas, home)
-  const after = effectiveClaudeConfigDirs(candidate.personas, home)
-  return before.length !== after.length || before.some((dir, i) => dir !== after[i])
-}
 
 /**
  * Classify `candidate` against the `applied` configuration. Pure: reads no file, calls no Slack or
@@ -620,9 +680,12 @@ function configDirsDiffer(applied: PersonaConfig, candidate: PersonaConfig, home
  * - credentials changed: same `credentials_file` by real path, and the
  *   current digest or marker differs from the held one (never in dry run or
  *   with nothing held). May come with in-place changes;
- * - next launch: `claude_config_dir` (by real path) changed, marked own or
- *   inherited, or `model` or `effort` (as written) changed, always own (see
- *   `nextLaunchChanges`);
+ * - next launch: a `NEXT_LAUNCH_SETTINGS` value (`claude_config_dir` and
+ *   `append_system_prompt_file` by real path, `system_prompt_mode`,
+ *   `queued_ack_reaction` and `ack_reaction` by JSON value, Off included)
+ *   changed, marked own or inherited (see `nextLaunchChanges`; a changed
+ *   file is no change for a persona whose mode stays `none`); `model` and
+ *   `effort` (as written) are always own;
  * - otherwise unchanged.
  *
  * A persona whose effective `claude_config_dir` changed (a next-launch change,
@@ -639,9 +702,26 @@ function configDirsDiffer(applied: PersonaConfig, candidate: PersonaConfig, home
  * present in both configurations. `noEffectiveChange` holds
  * when nothing but unchanged personas remains: a whitespace or key-order
  * edit or a key added with its default value.
+ * A candidate persona whose Effective `system_prompt_mode` is `append` with
+ * its own `append_system_prompt_file` carries `ownPromptFileProblem` when
+ * `facts.operatorPromptFileProblem` says that file cannot be read, or could
+ * not be checked, and the plan consulted it: a next-launch change of a
+ * prompt key (own or inherited; an inheriting ref of a prompt-key setting
+ * copies it), a destructive modify whose Effective file (by real path) or
+ * mode differs from the applied one, or an addition. No other persona is
+ * asked. It is a preview warning only: it never makes the plan invalid and
+ * changes no count, apply input or `noEffectiveChange`.
  *
- * `configDirsChanged` tells the apply whether to refresh the agent-director
- * template (step 5); it is not part of the preview.
+ * Server-wide settings are compared by resolved value, paths by real path. A
+ * changed `NEXT_LAUNCH_SETTINGS` key lists the personas that inherit the
+ * change; a changed `append_system_prompt_file` carries
+ * `earlierReleaseUnaffected` when the candidate's top-level
+ * `system_prompt_mode` is `none` and unchanged. A changed
+ * `allow_invited_channels` (absent and `false` are the same value) carries
+ * the mode it turns on and every persona present in both configurations.
+ * `noEffectiveChange` holds when nothing but unchanged personas remains: a
+ * whitespace or key-order edit, a key added with its default value, or
+ * recorded changes only.
  *
  * A fact the caller could not gather (`FACT_UNKNOWN`) is carried as unknown:
  * an added persona's `cannotComeUp`, or a credentials change's
@@ -649,7 +729,7 @@ function configDirsDiffer(applied: PersonaConfig, candidate: PersonaConfig, home
  */
 export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCandidate, facts: ChangePlanFacts): ChangePlan {
   if (candidate.kind !== 'valid') {
-    return { valid: false, candidate, error: invalidCandidateError(candidate), configDirsChanged: false }
+    return { valid: false, candidate, error: invalidCandidateError(candidate) }
   }
 
   const next = candidate.config
@@ -670,7 +750,6 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
     unchanged: [],
     settings: [],
     noEffectiveChange: false,
-    configDirsChanged: configDirsDiffer(applied, next, facts.home),
     ...(facts.sharedReview ? { sharedReview: { generation: facts.sharedReview.generation, channels: reviewedChannelViews(applied, next, facts) } } : {}),
   }
 
@@ -679,7 +758,10 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
     const before = appliedByKey.get(persona.key)
     if (before === undefined) {
       const causes = facts.addedCannotComeUp?.get(persona.key) ?? []
-      plan.added.push({ ...ref, cannotComeUp: causes === FACT_UNKNOWN ? undefined : [...causes] })
+      const change: AddedPersonaChange = { ...ref, cannotComeUp: causes === FACT_UNKNOWN ? undefined : [...causes] }
+      const promptProblem = ownPromptFileProblem(persona, true, facts)
+      if (promptProblem !== undefined) change.ownPromptFileProblem = promptProblem
+      plan.added.push(change)
       continue
     }
     const destructive = DESTRUCTIVE_SETTINGS.filter((setting) =>
@@ -696,6 +778,11 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
         const unresolvable = facts.configDirProblem?.(persona)
         if (unresolvable !== undefined) change.configDirUnresolvable = unresolvable
       }
+      const promptChanged =
+        !samePath(before.append_system_prompt_file, persona.append_system_prompt_file) ||
+        before.system_prompt_mode !== persona.system_prompt_mode
+      const promptProblem = ownPromptFileProblem(persona, promptChanged, facts)
+      if (promptProblem !== undefined) change.ownPromptFileProblem = promptProblem
       plan.destructive.push(change)
       continue
     }
@@ -720,10 +807,14 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
     const nextLaunch = nextLaunchChanges(before, persona, applied, next, samePath)
     if (nextLaunch.own.length > 0 || nextLaunch.inherited.length > 0) {
       const change: NextLaunchPersonaChange = { ...ref, ...nextLaunch }
-      if ([...nextLaunch.own, ...nextLaunch.inherited].includes('claude_config_dir')) {
+      const changedSettings = [...nextLaunch.own, ...nextLaunch.inherited]
+      if (changedSettings.includes('claude_config_dir')) {
         const unresolvable = facts.configDirProblem?.(persona)
         if (unresolvable !== undefined) change.configDirUnresolvable = unresolvable
       }
+      const promptChanged = changedSettings.some((setting) => PROMPT_SETTINGS.includes(setting))
+      const promptProblem = ownPromptFileProblem(persona, promptChanged, facts)
+      if (promptProblem !== undefined) change.ownPromptFileProblem = promptProblem
       plan.nextLaunch.push(change)
       changed = true
     }
@@ -755,14 +846,25 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
     }
     const inheritedBy = plan.nextLaunch
       .filter((p) => (p.inherited as readonly string[]).includes(name))
-      .map(({ key, name: personaName, index, configDirUnresolvable }): InheritingPersonaRef => {
+      .map(({ key, name: personaName, index, configDirUnresolvable, ownPromptFileProblem }): InheritingPersonaRef => {
         const inheriting: InheritingPersonaRef = { key, name: personaName, index }
         if (name === 'claude_config_dir' && configDirUnresolvable !== undefined) {
           inheriting.configDirUnresolvable = configDirUnresolvable
         }
+        if (PROMPT_SETTINGS.includes(name) && ownPromptFileProblem !== undefined) {
+          inheriting.ownPromptFileProblem = ownPromptFileProblem
+        }
         return inheriting
       })
-    plan.settings.push({ name, inheritedBy })
+    const change: ServerSettingChange = { name, inheritedBy }
+    if (
+      name === 'append_system_prompt_file' &&
+      next.system_prompt_mode === 'none' &&
+      applied.system_prompt_mode === next.system_prompt_mode
+    ) {
+      change.earlierReleaseUnaffected = true
+    }
+    plan.settings.push(change)
   }
 
   plan.noEffectiveChange =
@@ -878,13 +980,78 @@ function configDirWarning(unresolvable: ConfigDirUnresolvable | undefined, when:
 }
 
 /**
+ * The warning for a persona's own Operator Prompt File that cannot be read at
+ * its next launch, starting `; `: `; but at that launch its own
+ * append_system_prompt_file <problem>, so its persona prompt file holds the
+ * tag description only`, or `; whether its own append_system_prompt_file can
+ * be read at that launch could not be checked` for `FACT_UNKNOWN`. Empty for
+ * undefined. The one builder of this warning on a persona's own, destructive
+ * and added lines, so tests build their expected lines from it. Pure.
+ */
+export function ownPromptFileWarning(problem: OwnPromptFileProblem | undefined): string {
+  if (problem === undefined) return ''
+  if (problem === FACT_UNKNOWN) return '; whether its own append_system_prompt_file can be read at that launch could not be checked'
+  return `; but at that launch its own append_system_prompt_file ${problem}, so its persona prompt file holds the tag description only`
+}
+
+/**
+ * The inheriting personas carrying a problem `pick` gives, grouped by it:
+ * each distinct problem with its personas, then those whose fact could not
+ * be checked, every list in candidate order and rendered as
+ * `renderPersonaRef` renders a persona.
+ */
+function groupInheritingByProblem<T extends Pick<ChangePlanPersonaRef, 'name' | 'key'>>(
+  inheritedBy: readonly T[],
+  pick: (p: T) => string | FactUnknown | undefined,
+): { byProblem: Array<[string, string[]]>; unknown: string[] } {
+  const byProblem = new Map<string, string[]>()
+  const unknown: string[] = []
+  for (const p of inheritedBy) {
+    const problem = pick(p)
+    if (problem === undefined) continue
+    const ref = renderPersonaRef(p.name, p.key)
+    if (problem === FACT_UNKNOWN) unknown.push(ref)
+    else byProblem.set(problem, [...(byProblem.get(problem) ?? []), ref])
+  }
+  return { byProblem: [...byProblem], unknown }
+}
+
+/**
+ * The warnings of a changed top-level `append_system_prompt_file` or
+ * `system_prompt_mode` for the inheriting personas whose own prompt file
+ * cannot be read, each starting `; `: `; but at that launch the own
+ * append_system_prompt_file of <personas> <problem>, so each one's persona
+ * prompt file holds the tag description only` for each distinct problem,
+ * then `; whether the own append_system_prompt_file of <personas> can be
+ * read at that launch could not be checked`, grouped as
+ * `inheritedConfigDirWarnings` groups. Empty when none carries a problem.
+ * The one builder of these warnings, so tests build their expected lines
+ * from it. Pure.
+ */
+export function inheritedPromptFileWarnings(
+  inheritedBy: readonly Pick<InheritingPersonaRef, 'name' | 'key' | 'ownPromptFileProblem'>[],
+): string {
+  const { byProblem, unknown } = groupInheritingByProblem(inheritedBy, (p) => p.ownPromptFileProblem)
+  const warnings = byProblem.map(
+    ([problem, refs]) =>
+      `; but at that launch the own append_system_prompt_file of ${refs.join(', ')} ${problem}, ` +
+      "so each one's persona prompt file holds the tag description only",
+  )
+  if (unknown.length > 0) {
+    warnings.push(`; whether the own append_system_prompt_file of ${unknown.join(', ')} can be read at that launch could not be checked`)
+  }
+  return warnings.join('')
+}
+
+/**
  * A destructive modify's preview line: `DESTRUCTIVE: persona
  * "<name>" (key=<key>) <what changed>: the persona will be retired and
- * brought up fresh: its session stopped and never resumed<warning>.`, where
+ * brought up fresh: its session stopped and never resumed<warnings>.`, where
  * `<what changed>` is each changed setting in `DESTRUCTIVE_SETTINGS` order
  * (`name changed`, `<setting> changed to "<path>"`) joined by ` and `, and
- * `<warning>` the claude_config_dir warning (`configDirWarning`), empty when
- * nothing stops it. Pure; unescaped (`renderPreviewLines` escapes).
+ * `<warnings>` the claude_config_dir warning (`configDirWarning`), then the
+ * own prompt file warning (`ownPromptFileWarning`), each empty when nothing
+ * stops it. Pure; unescaped (`renderPreviewLines` escapes).
  */
 export function destructiveLine(p: DestructivePersonaChange): string {
   const what = p.settings.map((setting) =>
@@ -892,14 +1059,16 @@ export function destructiveLine(p: DestructivePersonaChange): string {
   )
   return (
     `${DESTRUCTIVE_PREFIX} ${personaRef(p)} ${what.join(' and ')}: ${DESTRUCTIVE_RETIRED_CLAUSE}` +
-    `${configDirWarning(p.configDirUnresolvable, '')}.`
+    `${configDirWarning(p.configDirUnresolvable, '')}${ownPromptFileWarning(p.ownPromptFileProblem)}.`
   )
 }
 
+/** An addition's preview line, each of its three forms ending with the own prompt file warning (`ownPromptFileWarning`). */
 function addedLine(p: AddedPersonaChange): string {
-  if (p.cannotComeUp === undefined) return `${personaRef(p)} is added; whether it can come up could not be checked.`
-  if (p.cannotComeUp.length === 0) return `${personaRef(p)} is added: it will be brought up and launched.`
-  return `${personaRef(p)} is added but cannot come up: ${p.cannotComeUp.map((c) => c.cause).join('; ')}.`
+  const warning = ownPromptFileWarning(p.ownPromptFileProblem)
+  if (p.cannotComeUp === undefined) return `${personaRef(p)} is added; whether it can come up could not be checked${warning}.`
+  if (p.cannotComeUp.length === 0) return `${personaRef(p)} is added: it will be brought up and launched${warning}.`
+  return `${personaRef(p)} is added but cannot come up: ${p.cannotComeUp.map((c) => c.cause).join('; ')}${warning}.`
 }
 
 /**
@@ -909,16 +1078,20 @@ function addedLine(p: AddedPersonaChange): string {
 export type NextLaunchLine = 'own' | 'top-level'
 
 /** The clause groups of the `NEXT_LAUNCH_SETTINGS`: each setting's effect is worded by its group. */
-type NextLaunchClauseGroup = 'claude_config_dir' | 'model_effort'
+type NextLaunchClauseGroup = 'claude_config_dir' | 'model_effort' | 'prompt' | 'reactions'
 
 /** The one clause group of each next-launch setting. */
 const NEXT_LAUNCH_CLAUSE_GROUP = {
   claude_config_dir: 'claude_config_dir',
   model: 'model_effort',
   effort: 'model_effort',
+  append_system_prompt_file: 'prompt',
+  system_prompt_mode: 'prompt',
+  queued_ack_reaction: 'reactions',
+  ack_reaction: 'reactions',
 } as const satisfies Record<NextLaunchSetting, NextLaunchClauseGroup>
 
-/** The clause groups of the `INHERITED_DEFAULTS`: the only groups with a top-level line. */
+/** The clause groups of the inherited defaults: the only groups with a top-level line. */
 type TopLevelClauseGroup = (typeof NEXT_LAUNCH_CLAUSE_GROUP)[InheritedDefault]
 
 function nextLaunchWhose(line: NextLaunchLine): string {
@@ -926,18 +1099,37 @@ function nextLaunchWhose(line: NextLaunchLine): string {
 }
 
 /**
- * Each group's clause; only the groups of inherited defaults have a
- * top-level form. A changed `claude_config_dir` (compared by real path, and
- * the session label is a hash of that real path) makes the next launch
- * fresh, so the conversation is not resumed. A changed `model` or `effort`
- * makes it fresh unless the values then match the ones the conversation
- * started with.
+ * Each group's clause. A changed `claude_config_dir` (compared by real path,
+ * and the session label is a hash of that real path) makes the next launch
+ * fresh, so the conversation is not resumed. The reactions are added by the
+ * server, not the instance, so a server start applies them too. The prompt
+ * keys reach a conversation only when it starts fresh or is resumed with its
+ * system prompt reread: one resumed with fresh_system_prompt false keeps its
+ * snapshot, and one started by an earlier release reads the shared prompt
+ * file, which holds the top-level values, so on a top-level line it gets the
+ * change at its next launch. `earlierReleaseUnaffected` (top-level line only)
+ * leaves that part out.
  */
 const NEXT_LAUNCH_CLAUSES: {
-  [G in NextLaunchClauseGroup]: (line: G extends TopLevelClauseGroup ? NextLaunchLine : 'own') => string
+  [G in NextLaunchClauseGroup]: (line: G extends TopLevelClauseGroup ? NextLaunchLine : 'own', earlierReleaseUnaffected: boolean) => string
 } = {
   claude_config_dir: (line) =>
     `takes effect at ${nextLaunchWhose(line)} next launch, which starts fresh (the conversation is not resumed), instance kept until then`,
+  prompt: (line, earlierReleaseUnaffected) => {
+    const head = `takes effect at ${nextLaunchWhose(line)} next launch, instance kept`
+    if (line === 'own') {
+      return `${head} (a conversation started by an earlier release, or resumed with fresh_system_prompt false, gets it at its next fresh conversation)`
+    }
+    if (earlierReleaseUnaffected) {
+      return `${head} (a conversation resumed with fresh_system_prompt false gets it at its next fresh conversation)`
+    }
+    return (
+      `${head} (a conversation started by an earlier release, of any persona, gets it at its next launch; ` +
+      'one resumed with fresh_system_prompt false gets it at its next fresh conversation)'
+    )
+  },
+  reactions: (line) =>
+    `takes effect at ${nextLaunchWhose(line)} next launch or the next server start, whichever comes first, instance kept`,
   model_effort: () =>
     'takes effect at its next launch, which starts fresh (the conversation is not resumed) unless its model and ' +
     'effort then match the ones its conversation started with, instance kept until then',
@@ -946,15 +1138,28 @@ const NEXT_LAUNCH_CLAUSES: {
 /**
  * The effect clause of a next-launch setting on `line`, as the preview words
  * it: the one builder of these clauses, so tests build their expected lines
- * from it. Only an inherited default has a top-level form. Pure.
+ * from it. Only an inherited default has a top-level form.
+ * `earlierReleaseUnaffected` selects the top-level prompt-key form without
+ * the earlier-release part; it changes no other clause. Pure.
  */
-export function nextLaunchClause(setting: InheritedDefault, line: NextLaunchLine): string
-export function nextLaunchClause(setting: NextLaunchSetting, line: 'own'): string
-export function nextLaunchClause(setting: NextLaunchSetting, line: NextLaunchLine): string {
-  if (isInheritedDefault(setting)) return NEXT_LAUNCH_CLAUSES[NEXT_LAUNCH_CLAUSE_GROUP[setting]](line)
+export function nextLaunchClause(setting: InheritedDefault, line: NextLaunchLine, earlierReleaseUnaffected?: boolean): string
+export function nextLaunchClause(setting: NextLaunchSetting, line: 'own', earlierReleaseUnaffected?: boolean): string
+export function nextLaunchClause(setting: NextLaunchSetting, line: NextLaunchLine, earlierReleaseUnaffected = false): string {
+  if (isInheritedDefault(setting)) return NEXT_LAUNCH_CLAUSES[NEXT_LAUNCH_CLAUSE_GROUP[setting]](line, earlierReleaseUnaffected)
   if (line !== 'own') throw new Error(`${setting} has no top-level next-launch clause`)
-  return NEXT_LAUNCH_CLAUSES[NEXT_LAUNCH_CLAUSE_GROUP[setting]](line)
+  return NEXT_LAUNCH_CLAUSES[NEXT_LAUNCH_CLAUSE_GROUP[setting]](line, earlierReleaseUnaffected)
 }
+
+/**
+ * What a top-level prompt-key line says when no persona inherits the change
+ * and a conversation started by an earlier release may still get it: the plan
+ * cannot know whether one exists.
+ */
+export const PROMPT_NO_INHERITOR_CLAUSE =
+  'no persona inherits it; any conversation started by an earlier release gets it at its next launch, instance kept'
+
+/** What a top-level next-launch line says when no persona inherits the change and nothing else can get it. */
+const NO_INSTANCE_AFFECTED_CLAUSE = 'no persona inherits it, so no instance is affected'
 
 /**
  * A persona's own next-launch settings, split by clause group: one entry per
@@ -1004,10 +1209,9 @@ export const BRIDGE_AGENT_CHANGE_CLAUSE =
 
 /**
  * One persona's non-destructive effects, or undefined when it has none with a
- * line of its own. Its own next-launch changes state one clause per group
- * (`nextLaunchGroups`), naming the changed keys and never a value; only the
- * `claude_config_dir` clause carries the claude_config_dir warning
- * (`configDirWarning`).
+ * line of its own. Its own `claude_config_dir` clause carries the
+ * claude_config_dir warning (`configDirWarning`), and its own prompt-key
+ * clause the own prompt file warning (`ownPromptFileWarning`).
  */
 function modifiedLine(
   ref: ChangePlanPersonaRef,
@@ -1024,8 +1228,12 @@ function modifiedLine(
   if (nextLaunch !== undefined) {
     for (const { group, settings } of nextLaunchGroups(nextLaunch.own)) {
       const warning =
-        group === 'claude_config_dir' ? configDirWarning(nextLaunch.configDirUnresolvable, 'at that launch') : ''
-      effects.push(`${settings.join(', ')} changed: ${NEXT_LAUNCH_CLAUSES[group]('own')}${warning}`)
+        group === 'claude_config_dir'
+          ? configDirWarning(nextLaunch.configDirUnresolvable, 'at that launch')
+          : group === 'prompt'
+            ? ownPromptFileWarning(nextLaunch.ownPromptFileProblem)
+            : ''
+      effects.push(`${settings.join(', ')} changed: ${NEXT_LAUNCH_CLAUSES[group]('own', false)}${warning}`)
     }
   }
   if (credentials !== undefined) effects.push(credentialsEffect(credentials))
@@ -1084,8 +1292,16 @@ export function modeSwitchLine(
  * setting: the switch (`modeSwitchLine`), only the CLI
  * (`CLI_RECORD_SETTINGS`), both the CLI and the running server
  * (`CLI_RECORD_AND_SERVER_START_SETTINGS`), or only the server (every other
- * setting: from the next server start or, for an inherited default, at each
- * inheriting persona's next launch). Pure.
+ * setting: from the next server start or, for an inherited next-launch
+ * default, at each inheriting persona's next launch, the reaction keys at its
+ * next launch or the next server start, whichever comes first, worded by
+ * `nextLaunchClause`). A next-launch default no persona inherits affects no
+ * instance, except a prompt key's, which a conversation started by an
+ * earlier release may still get (`PROMPT_NO_INHERITOR_CLAUSE`) unless the
+ * change is `earlierReleaseUnaffected`. After the clause, a
+ * `claude_config_dir` line carries `inheritedConfigDirWarnings`, and an
+ * `append_system_prompt_file` or `system_prompt_mode` line
+ * `inheritedPromptFileWarnings`. Pure.
  */
 function settingLine(s: ServerSettingChange): string {
   if (s.name === MODE_SWITCH_SETTING && s.mode !== undefined) return modeSwitchLine(s.mode, s.personas ?? [])
@@ -1105,9 +1321,17 @@ function settingLine(s: ServerSettingChange): string {
   if (s.inheritedBy === undefined || !isInheritedDefault(s.name)) {
     return `${prefix} ${recorded} and takes effect at the next server start after that.`
   }
-  if (s.inheritedBy.length === 0) return `${prefix} ${recorded}; no persona inherits it, so no instance is affected.`
+  const earlierReleaseUnaffected = s.earlierReleaseUnaffected === true
+  if (s.inheritedBy.length === 0) {
+    const reachesEarlierRelease = NEXT_LAUNCH_CLAUSE_GROUP[s.name] === 'prompt' && !earlierReleaseUnaffected
+    return `${prefix} ${recorded}; ${reachesEarlierRelease ? PROMPT_NO_INHERITOR_CLAUSE : NO_INSTANCE_AFFECTED_CLAUSE}.`
+  }
   const who = s.inheritedBy.map((p) => renderPersonaRef(p.name, p.key)).join(', ')
-  return `${prefix} inherited by ${who}; ${nextLaunchClause(s.name, 'top-level')}${inheritedConfigDirWarnings(s.inheritedBy)}.`
+  const warnings =
+    NEXT_LAUNCH_CLAUSE_GROUP[s.name] === 'prompt'
+      ? inheritedPromptFileWarnings(s.inheritedBy)
+      : inheritedConfigDirWarnings(s.inheritedBy)
+  return `${prefix} inherited by ${who}; ${nextLaunchClause(s.name, 'top-level', earlierReleaseUnaffected)}${warnings}.`
 }
 
 /**
@@ -1118,15 +1342,8 @@ function settingLine(s: ServerSettingChange): string {
  * listed in candidate order. Empty when it stops none.
  */
 function inheritedConfigDirWarnings(inheritedBy: readonly InheritingPersonaRef[]): string {
-  const byProblem = new Map<string, string[]>()
-  const unknown: string[] = []
-  for (const p of inheritedBy) {
-    if (p.configDirUnresolvable === undefined) continue
-    const ref = renderPersonaRef(p.name, p.key)
-    if (p.configDirUnresolvable === FACT_UNKNOWN) unknown.push(ref)
-    else byProblem.set(p.configDirUnresolvable, [...(byProblem.get(p.configDirUnresolvable) ?? []), ref])
-  }
-  const warnings = [...byProblem].map(([problem, refs]) => `; but at that launch ${refs.join(', ')} cannot come up: ${problem}`)
+  const { byProblem, unknown } = groupInheritingByProblem(inheritedBy, (p) => p.configDirUnresolvable)
+  const warnings = byProblem.map(([problem, refs]) => `; but at that launch ${refs.join(', ')} cannot come up: ${problem}`)
   if (unknown.length > 0) warnings.push(`; whether ${unknown.join(', ')} can come up at that launch could not be checked`)
   return warnings.join('')
 }

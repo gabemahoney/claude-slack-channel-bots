@@ -31,7 +31,7 @@
  *   Slack retry reached `up`;
  * - the apply's lifecycle operations (`persona-lifecycle.ts`): teardown,
  *   in-place update, credentials change (step 4's reconnect, which awaits
- *   the new connection's first attempt) and bring-up (step 6, the recovery
+ *   the new connection's first attempt) and bring-up (step 5, the recovery
  *   bring-up of a credentials-broken persona included; a recovery that
  *   finds the persona no longer broken runs the credentials change body
  *   directly in the same turn, never through `run` again);

@@ -1685,7 +1685,7 @@ describe('_buildReconnectSessionAdapter', () => {
     // The launch resolves its unset claude_config_dir against a temp home.
     mkdirSync(join(dir, 'home', '.claude'), { recursive: true })
     _setSpawnHomeDir(join(dir, 'home'))
-    const config = makeStandInPersonaConfig({ C1: {} }, dir)
+    const config = makeStandInPersonaConfig({ c1: {} }, dir)
     // GONE: with nothing in flight this row escalates (i-b).
     const { adapter, stub, statusCalls, sendKeysCalls, findMissingCalls, readPaneCalls } = makeHarness({
       statusState: 'working',
@@ -1695,10 +1695,10 @@ describe('_buildReconnectSessionAdapter', () => {
     const held = holdSpawns(stub)
     const launch = spawnForPersona(config.personas[0]!, config, false)
     try {
-      await held.entered('cscb_C1')
-      expect(isLaunchInFlight('C1')).toBe(true)
+      await held.entered('cscb_c1')
+      expect(isLaunchInFlight('c1')).toBe(true)
 
-      const result = await adapter('C1')
+      const result = await adapter('c1')
 
       expect(result).toBe('transient')
       expect(statusCalls).toEqual([])
@@ -2232,16 +2232,16 @@ describe('_buildReconnectSessionAdapter', () => {
       // The launch resolves its unset claude_config_dir against a temp home.
       mkdirSync(join(dir, 'home', '.claude'), { recursive: true })
       _setSpawnHomeDir(join(dir, 'home'))
-      const config = makeStandInPersonaConfig({ C1: {} }, dir)
+      const config = makeStandInPersonaConfig({ c1: {} }, dir)
       const h = makeHarness({ statusState: 'check_permission', paneError: paneGone() })
       // A launch whose tmux session is not created yet: its spawn is held open.
       const held = holdSpawns(h.stub)
       const launch = spawnForPersona(config.personas[0]!, config, false)
       try {
-        await held.entered('cscb_C1')
-        expect(isLaunchInFlight('C1')).toBe(true)
+        await held.entered('cscb_c1')
+        expect(isLaunchInFlight('c1')).toBe(true)
 
-        expect(await h.adapter('C1')).toBe('transient')
+        expect(await h.adapter('c1')).toBe('transient')
 
         expect(h.readPaneCalls).toEqual([])
         expect(h.findMissingCalls).toEqual([])
@@ -4652,21 +4652,21 @@ describe('_buildKillSessionAdapter: the checked kill\'s outcome', () => {
   test('launch in flight: no kill (the skip line only); answers the guard result, even with a kill that would be refused', async () => {
     mkdirSync(join(dir, 'home', '.claude'), { recursive: true })
     _setSpawnHomeDir(join(dir, 'home'))
-    const config = makeStandInPersonaConfig({ C1: {} }, dir)
+    const config = makeStandInPersonaConfig({ c1: {} }, dir)
     const stub = install(errTmuxUnresponsive('kill'))
     const held = holdSpawns(stub)
     const launch = spawnForPersona(config.personas[0]!, config, false)
     try {
-      await held.entered(personaInstanceId('C1'))
-      expect(isLaunchInFlight('C1')).toBe(true)
+      await held.entered(personaInstanceId('c1'))
+      expect(isLaunchInFlight('c1')).toBe(true)
 
-      const { result, errArgs } = await killInAttempt()
+      const { result, errArgs } = await killInAttempt('c1')
 
       expect(result).toBe(KILL_SESSION_NOT_KILLED_GUARD)
       expect(killCalls).toEqual([])
       expect(statusCalls).toEqual([])
       expect(stringLines(errArgs)).toEqual([
-        '[slack] killSession (restart adapter): launch already in flight for persona=C1 — not killing',
+        '[slack] killSession (restart adapter): launch already in flight for persona=c1 — not killing',
       ])
     } finally {
       held.releaseAll()

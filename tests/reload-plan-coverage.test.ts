@@ -116,7 +116,8 @@ const CHANNEL_FIELD_SETTING: Record<string, string> = { id: 'channels', delivery
 
 /**
  * Persona fields that no plan class compares on purpose: a change to one is
- * rightly `no effective change`. Empty today (`name` is destructive).
+ * rightly `no effective change` (`name` is destructive, so it is not here).
+ * There are none: every persona field's change has an effect.
  */
 const UNCOMPARED_PERSONA_FIELDS: readonly string[] = []
 
@@ -154,6 +155,20 @@ describe('every persona field the loader accepts is classified', () => {
   test('no setting is in two classes', () => {
     const all = [...Object.values(CLASSES).flat(), ...UNCOMPARED_PERSONA_FIELDS]
     expect(all.filter((setting, i) => all.indexOf(setting) !== i)).toEqual([])
+  })
+
+  // The preview reports a persona's own next-launch settings in
+  // NEXT_LAUNCH_SETTINGS order, so the order is part of what it shows.
+  test('the next-launch settings are claude_config_dir, model and effort, the prompt keys, then the reaction keys, in that order', () => {
+    expect([...NEXT_LAUNCH_SETTINGS]).toEqual([
+      'claude_config_dir',
+      'model',
+      'effort',
+      'append_system_prompt_file',
+      'system_prompt_mode',
+      'queued_ack_reaction',
+      'ack_reaction',
+    ])
   })
 })
 
@@ -194,7 +209,6 @@ describe('every top-level key the loader accepts is compared', () => {
   function plan(top: Record<string, unknown>): ValidChangePlan {
     const result = buildChangePlan(parse(input()), { kind: 'valid', config: parse(input(top)) }, {
       realPath: (p) => p,
-      home: join(root, 'home'),
     })
     if (!result.valid) throw new Error(result.error)
     return result
@@ -270,7 +284,6 @@ describe('every top-level key the loader accepts is compared', () => {
 function planBetween(before: PersonaConfigInput, after: PersonaConfigInput): ValidChangePlan {
   const result = buildChangePlan(parse(before), { kind: 'valid', config: parse(after) }, {
     realPath: (p) => p,
-    home: join(root, 'home'),
   })
   if (!result.valid) throw new Error(result.error)
   return result
@@ -385,6 +398,42 @@ describe('a persona change is classified by the section in force when both confi
     ['fungible: reaction_notices turned off', FUNGIBLE_TOP, {}, { reaction_notices: false }, 'inPlace', 'reaction_notices'],
     ['declarative: reaction_notices restored by removing false', DECLARATIVE_TOP, { reaction_notices: false }, {}, 'inPlace', 'reaction_notices'],
     ['fungible: reaction_notices restored by writing true', FUNGIBLE_TOP, { reaction_notices: false }, { reaction_notices: true }, 'inPlace', 'reaction_notices'],
+    ['declarative: an own ack_reaction change', DECLARATIVE_TOP, {}, { ack_reaction: 'eyes' }, 'nextLaunch', 'ack_reaction'],
+    ['fungible: an own ack_reaction change', FUNGIBLE_TOP, {}, { ack_reaction: 'eyes' }, 'nextLaunch', 'ack_reaction'],
+    [
+      'declarative: an own queued_ack_reaction change to Off',
+      DECLARATIVE_TOP,
+      {},
+      { queued_ack_reaction: false },
+      'nextLaunch',
+      'queued_ack_reaction',
+    ],
+    [
+      'fungible: an own queued_ack_reaction change to Off',
+      FUNGIBLE_TOP,
+      {},
+      { queued_ack_reaction: false },
+      'nextLaunch',
+      'queued_ack_reaction',
+    ],
+    [
+      'declarative: an own append_system_prompt_file change',
+      DECLARATIVE_TOP,
+      {},
+      { append_system_prompt_file: '~/own-prompt.md' },
+      'nextLaunch',
+      'append_system_prompt_file',
+    ],
+    [
+      'fungible: an own append_system_prompt_file change',
+      FUNGIBLE_TOP,
+      {},
+      { append_system_prompt_file: '~/own-prompt.md' },
+      'nextLaunch',
+      'append_system_prompt_file',
+    ],
+    ['declarative: an own system_prompt_mode change', DECLARATIVE_TOP, {}, { system_prompt_mode: 'none' }, 'nextLaunch', 'system_prompt_mode'],
+    ['fungible: an own system_prompt_mode change', FUNGIBLE_TOP, {}, { system_prompt_mode: 'none' }, 'nextLaunch', 'system_prompt_mode'],
   ])('%s lands in its class', (_label, top, before, after, cls, setting) => {
     expect(PLAN_CLASSES[cls] as readonly string[]).toContain(setting)
     expect(channelModeOf(parse(input(top, after)))).toBe(channelModeOf(parse(input(top, before))))

@@ -25,7 +25,7 @@ import {
   pendingGraceMinimumSeconds,
 } from '../src/ad-settings.ts'
 import { AD_VERSION_RECHECK_STOP_EXIT_CODE } from '../src/ad-version-gate.ts'
-import { buildStartAgentArgs } from '../src/agent-director-template.ts'
+import { buildPersonaAgentArgs } from '../src/agent-director-template.ts'
 import { getFailureCount } from '../src/backoff.ts'
 import { killOutcomeOf, type KillFailureClass } from '../src/checked-kill.ts'
 import { LATCH_ROW_STATE_NO_ROW, latchRowStateRead, REFUSED_OPERATION_RESUME } from '../src/conflict-latch.ts'
@@ -1647,7 +1647,7 @@ describe('step 6\'s Start Values reason: one reuse of the same id with P\'s curr
     expect(outcome).toMatchObject({ kind: LIVE_ROW_OUTCOME_LAUNCHED, launchKind: LIVE_ROW_LAUNCH_REUSE, reason: LIVE_ROW_LAUNCH_REASON_START_VALUES_DIFFER, result: { key: p, action: 'spawned' } })
     expectOneReuseOf(h, p)
     const reuse = h.reuseSpawns()[0]!
-    expect([startLabelsIn(reuse.label), reuse.agent_args]).toEqual([startValueLabels(persona), buildStartAgentArgs(h.config, persona)])
+    expect([startLabelsIn(reuse.label), reuse.agent_args]).toEqual([startValueLabels(persona), buildPersonaAgentArgs(persona.key, h.config, h.stateDir, persona)])
     expect(h.stub.calls.resumeCalls).toEqual([])
     const fresh = freshStartLine(ref, differing)
     expect(freshStartLinesIn(capturedLines(h), ref)).toEqual([fresh])

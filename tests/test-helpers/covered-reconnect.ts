@@ -6,6 +6,7 @@
 import { readFileSync } from 'node:fs'
 import type { GetResult } from 'agent-director'
 import type { DeliveryLifecycle } from '../../src/delivery-lifecycle.ts'
+import type { Persona } from '../../src/config.ts'
 import { AGENT_DIRECTOR_DEAD_STATES } from '../../src/liveness-reading.ts'
 import { OWN_ROW_READ_ROW, type ReconnectResult } from '../../src/session-manager.ts'
 import { personaInstanceId } from '../../src/persona-identity.ts'
@@ -17,6 +18,8 @@ export async function runEnabledReconnectBranch(options: {
   client: ReturnType<typeof makeStubClient>
   readRow(): Promise<GetResult | undefined>
   log: string[]; notices: unknown[]
+  persona?: Persona
+  launches?: Array<{ persona: Persona; verb: string }>
 }) {
   const { createCoveredReconnect } = await import('../../src/covered-delivery.ts')
   const source = stripComments(readFileSync(new URL('../../src/session-manager.ts', import.meta.url), 'utf8'))
@@ -38,7 +41,14 @@ export async function runEnabledReconnectBranch(options: {
       return { kind: OWN_ROW_READ_ROW, row: fresh }
     },
     withOutageDetection: async (_key: string, _unused: unknown, _verb: string, call: (client: typeof options.client) => Promise<unknown>) => call(client),
-    launchCallWithWindow: async (_key: string, _cwd: string, _verb: string, call: (client: typeof options.client) => Promise<unknown>) => call(client),
+    configuredPersonaForDelivery: (key: string) => options.persona?.key === key ? options.persona : undefined,
+    // The common window's preparation and reaction capture are exercised by
+    // session-manager's launch tests. This source-callback harness observes the
+    // exact applied persona handed to that boundary by covered reconnect.
+    launchCallWithWindow: async (persona: Persona, verb: string, call: (client: typeof options.client) => Promise<unknown>) => {
+      options.launches?.push({ persona, verb })
+      return call(client)
+    },
     notifyPersonaNotConnected: (...args: unknown[]) => options.notices.push(args),
     console: { error: (line: string) => options.log.push(line) },
     describeAdFailureForLog: (error: unknown) => String(error),

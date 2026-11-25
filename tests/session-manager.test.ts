@@ -1,9 +1,9 @@
 import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
 import { REPLY_TOOL_PREALLOWED_LABEL } from '../src/reply-reminder.ts'
 import { makePendingRowModel, PENDING_ROW_MODEL_NO_ROW, judgeNotJudged } from './test-helpers/pending-row-model.ts'
-import { errDialogMaybeOpen } from './test-helpers/agent-director-stub.ts'
+import { errDialogMaybeOpen, type ConflictCase as StubConflictCase, type StubDeleteParams, type StubKillResult, type StubSpawnResult, cannedErr, cannedFindMissing, cannedGetResult, cannedKillResult, cannedListRow, cannedOk, cannedPermissionRequest, cannedSpawnResult, cannedStatusResult, errCallTimeout, errConfigMalformed, errCwdNotADirectory, errCwdNotFound, errGeneric, errInstanceIdCollision, errInternal, errInvalidFlags, errJsonlMissing, errJsonlNeverWritten, errNoSessionId, errSchemaMismatch, errSendKeysWhileRelayed, errSpawnNotFound, errSpawnNotInteractive, errSpawnNotInteractiveLeftover, errSpawnNotInteractiveNoLaunchStart, errSpawnNotResumable, errSystemInstallDisappeared, errSystemInstallNotFound, errTmuxCaptureFailed, errTmuxKillFailed, errTmuxNotAvailable, errTmuxNotAvailableDifferentServer, errTmuxNotAvailableNewRowEnded, errTmuxSendKeys, errTmuxSessionConflict, errTmuxSessionCreate, errTmuxSessionCreateStaysPending, errTmuxUnresponsive, errTmuxUnresponsiveAfterDuplicateSession, errUnknownErrorName, errUnusableName, holdFindMissing, holdSpawns, KILL_FAILED_DESCRIPTIONS, makeStubCallLog, makeStubClient, makeStubResolveSystemBinary, nonLatchingNotes, PRE_TRUST_VALUES, provenanceNote, RESTORE_SENTENCES, SAMPLE_LAUNCH_START_DEFAULT, SAMPLE_LAUNCH_START_FRACTIONAL, SAMPLE_LAUNCH_START_NONE, SAMPLE_LAUNCH_START_WHOLE, STUB_INSTANCE_ID, STUB_TMUX_SESSION_NAME, stubCallCount, UNAVAILABLE_FORMS, unavailableForms, unknownNote, UNUSABLE_NAME_FAULTS, withRestoreSentence, type CannedGetResult, type CannedResponse, type CannedRowPersona, type FindMissingRowPlacement, type PersonaGetResultOverrides, type StubClient, type StubClientOptions, type StubResolveSystemBinaryOutcome, errSpawnNotPausable as errConditionalPause } from './test-helpers/agent-director-stub.ts'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
-import { recoverDeliveryGone, setDeliveryPersonaLookup } from '../src/session-manager.ts'
+import { LAUNCH_CALL_END_LAUNCH_TIMEOUT, recoverDeliveryGone, setDeliveryPersonaLookup, setSystemPromptPreparer, _resetConfigDirFs, _resetConfiguredPersonaQuery, _resetFindMissingMemo, _resetInFlightLaunches, _resetLiveRowSequenceRegistry, _resetNotConnectedEpisodes, _resetNow, _resetSpawnHomeDir, _resetWaitForWaitingTimeoutMs, _setConfigDirFs, _setFindMissingMemoTtlMs, _setNow, _setSpawnHomeDir, _setWaitForWaitingTimeoutMs, AGENT_DIRECTOR_LIVE_STATES, buildLiveRowSequenceDeps, bypassingFindMissingSweep, cancelWorkingRowWait, CARRIED_DEAD_EVIDENCE_NONE, carriedDeadEvidenceOf, checkLaunchConfigDir, checkPromptRowDeferral, compareRowToPersona, ConfigDirUnresolvableError, DEAD_EVIDENCE_NONE, DEAD_EVIDENCE_READ_BY_COLLISION_GET, DEAD_EVIDENCE_READ_BY_PATH, DEAD_EVIDENCE_READ_BY_POST_SWEEP_GET, DEAD_EVIDENCE_READ_BY_PROMPT_ROW_REREAD, DEAD_EVIDENCE_VOIDED_BY_RESUME_NOT_FOUND, DEAD_EVIDENCE_VOIDED_BY_RETIRED_KEY_FIRST_LAUNCH, DEAD_EVIDENCE_VOIDED_BY_REUSE_COLLISION_RERUN, DEAD_EVIDENCE_VOIDED_BY_ROW_NOT_INTERACTIVE, DEAD_SESSION_CAUSE_PROMPT_ROW_LADDER_GONE, DEAD_SESSION_CAUSE_ROW_ABSENT, DEAD_SESSION_CAUSE_ROW_NOT_INTERACTIVE, DEAD_SESSION_CAUSE_ROW_READ_FINISHED, DEAD_SESSION_CAUSE_TMUX_GONE, DEAD_SESSION_CAUSES, deadEvidenceReadByCause, deadEvidenceVoidedLine, deadEvidenceVoidingRead, deadSessionRouteLine, decideNotResumable, describeDeadEvidence, describePersonaRowReread, ESCALATE_DEAD_EVIDENCE, ESCALATE_DEAD_ROW_ABSENT_AT_PANE_READ, ESCALATE_DEAD_VERDICTS, escalateDeadSweepLine, escalateDeadVerdictOfCause, FIND_MISSING_LATCHED, FIND_MISSING_MEMO_TTL_MS, FIND_MISSING_REFUSED, FIND_MISSING_ROW_JUDGED_ALIVE, FIND_MISSING_ROW_LEFT_LIVE, FIND_MISSING_ROW_MARKED_MISSING, FIND_MISSING_ROW_NOT_JUDGED, findMissingRunReadName, forgetNotConnectedEpisode, handleDeliveryKeyError, handleDeliveryReadError, isDeadEvidence, isLaunchInFlight, isLiveRowSequenceRunning, joinedLaunchDropsDeadEvidenceLine, JSONL_DIAGNOSIS_INCONCLUSIVE_ENTRY_CLASS, JSONL_DIAGNOSIS_REUSE_WORDING, KILL_CONTEXT_TEARDOWN, killPersonaInstance, killPersonaInstanceForTeardown, LAUNCH_VERB_RESUME, LAUNCH_VERB_REUSE_SPAWN, LAUNCH_VERB_SPAWN, launchForLiveRowSequence, launchSession, LIVE_ROW_START_NOT_INSTALLED, lostRaceOutcome, NOT_RESUMABLE_LATCHED, NOT_RESUMABLE_LOST_RACE, NOT_RESUMABLE_PENDING, NOT_RESUMABLE_PENDING_OUTCOME, NOT_RESUMABLE_SEQUENCE, notifyDisconnectedWithAutoRestartDisabled, notifyPersonaNotConnected, notifyRestartCapReached, notifySpawnFailure, notResumableSequenceOutcome, ORPHAN_CLEANUP_LIST_FAILED_LABEL, OWN_ROW_READ_ABSENT, OWN_ROW_READ_ROW, OWN_ROW_STATUS_ABSENT, OWN_ROW_STATUS_LATCHED, OWN_ROW_STATUS_REFUSED, OWN_ROW_STATUS_STATE, personaConfigDirLabelValue, plainSpawnCollisionLine, PRE_TRUST_LOG_PREFIX, preTrustLogLine, PROMPT_ROW_STATES, PROMPT_ROW_SWEEP_AFTER_MS, promptRowLadderAfterSweepLine, promptRowLadderLatchedLine, promptRowLadderNoActionLine, promptRowLadderNoPaneLine, promptRowLadderStoppingLine, readFindMissingRow, readPersonaOwnRow, readPersonaOwnRowStatus, readPersonaRowState, reconcileOrphans, RECONNECT_NOT_THIS_LAUNCH_NOTE, reconnectConflictLine, reconnectGoneLine, reconnectInvalidFlagsLine, reconnectLatchedLine, reconnectMcp, reconnectMcpWithCause, reconnectNotInteractiveLine, reconnectRowAbsentLine, reconnectStartLine, reconnectTransientLine, reconnectUnusableNameLine, REPLACE_REREAD_FINISHED_OUTCOME, REPLACE_REREAD_PENDING_OUTCOME, REPLACE_REREAD_REFUSED_OUTCOME, replaceRereadLine, resumeNotFoundSpawnLine, ROW_REREAD_FINISHED, ROW_REREAD_LATCHED, ROW_REREAD_LIVE, ROW_REREAD_PENDING, ROW_REREAD_REFUSED, ROW_REREAD_UNKNOWN, SEQUENCE_NOT_RESUMABLE_LOST_RACE_OUTCOME, sequenceLaunchAtCapLine, setConfigDirUnresolvableHook, setConfiguredPersonaQuery, setConflictLatch, setKillFailureAlerts, setSessionNotifier, SPAWN_CAP_REACHED_REMEDIATION, SPAWN_FAILURE_DEFAULT_REMEDIATION, SPAWN_NOT_FOUND_REMEDIATION, spawnFailureNoticeText, spawnForPersona, spawnNotResumableLine, startLiveRowSequence, STARTUP_ERROR_SPAWN_FAILED, startupSessionManager, stopLiveRowSequence, sweepDeadTmuxChannel, transientReconnectLine, WAIT_OUTCOME_LATCHED, waitEndedDisconnectedLine, waitEndedOnStateReport, waitForWaitingAndReconnect, waitForWaitingAndReconnectWithCause, waitPollStatusErrorLine, waitRowAbsentLine, waitRowFinishedLine, waitTimedOutUnreadReport, whenLaunchSettled, type CarriedDeadEvidence, type ConfigDirUnresolvableHook, type DeadEvidenceSource, type DeadSessionCause, type FindMissingRowReading, type LaunchVerb, type NotConnectedNotice, type OwnRowReadSite, type PersonaRowReread, type PersonaTeardownKillResult, type ReconnectResult, type SessionConflictLatch, type SpawnPersonaResult, type StartupPersonaOutcome, ORPHAN_CLEANUP_READ_FAILED_LABEL, startSweepHoldUnavailableLine, startSweepReadFailedLine, setOldLifeHolds, _forceResumeForPersona, _forceReuseSpawnForPersona, _resetInvalidFlagsHold, _resetOldLifeHolds, _resetOldLifeWaitBindings, _resetRetiredKeyStore, abortKillOwnStuckLaunch, buildOldLifeWaitDeps, buildPendingRowRuleDeps, COLLISION_GET_SITE, createOldLifeHoldEndRetry, createOldLifeWaitRecord, ensureOldLifeWait, forgetLaunchCalls, isCscbOwnLaunch, isOldLifeWaitRunningFor, isOwnRowOldLifeHeld, isSequenceOrOldLifeWaitRunning, JSONL_NO_CANDIDATES_TEXT, jsonlCandidatesInconclusiveNoticeText, jsonlCandidatesText, ladderRuleRetryingLine, LATCH_RECHECK_AT_CAP, LATCH_RECHECK_OBSERVER_FAILED, LATCH_RECHECK_STATUS_READ_SITE, latchedElsewhereDuringCallLine, latchedLaunchSkipLine, latchEntryQueryFailedLine, latchRecheckAtCapLine, latchRecheckNotUpLine, latchRecheckObserverFailedLine, LAUNCH_CALL_END_RETURNED, launchCallWindowOf, launchMetSendKeysNotInteractive, launchUnavailableFormText, LIVE_ROW_START_HELD, liveRowSequenceGate, NOT_LAUNCHED_FOR_SHUTDOWN, OLD_LIFE_HOLD_ARM_SKIPPED, OLD_LIFE_HOLD_END_NOT_RETRIED_HELD, OLD_LIFE_HOLD_END_NOT_RETRIED_LATCHED, OLD_LIFE_HOLD_END_NOT_RETRIED_NOT_APPLIED, OLD_LIFE_HOLD_END_NOT_RETRIED_NOT_UP, OLD_LIFE_HOLD_END_RETRY_FAILED_PREFIX, OLD_LIFE_HOLD_SKIPPED_TIMER_PHRASE, OLD_LIFE_WAIT_START_NOT_HELD, OLD_LIFE_WAIT_STOP_CAUSE_SHUTDOWN, OLD_LIFE_WAIT_STOP_CAUSE_TEARDOWN, OLD_LIFE_WAIT_STOP_CAUSE_UNKNOWN, oldLifeHeldDirectory, oldLifeHoldEndRetryLine, oldLifeHoldLaunchLine, oldLifeHoldStep, oldLifeWaitNotAppliedLine, oldLifeWaitNotStartedLine, oldLifeWaitRefusalLine, ownLaunchRecordOf, PERSONA_KILL_STOP_CAUSE_GENERIC, PERSONA_KILL_STOP_CAUSE_NOT_UP, PERSONA_KILL_STOP_CAUSE_RECHECK, PERSONA_KILL_STOP_CAUSE_SHUTDOWN, personaKillStoppedNoAlertsLine, personaRetryBlockCause, raisePersonaKillFailureAlert, reconnectHeldLine, recordSendKeysNotInteractive, retiredKeyReadingOf, REUSE_RECORDED_SINCE_GENERATION_UNREADABLE, REUSE_RECORDED_SINCE_NOT_RECORDED_AT_START, REUSE_RECORDED_SINCE_RECORDED_AGAIN, reuseInvalidFlagsHeldLine, reuseRecordedInFlightLine, reuseSpawnForPersona, runLatchRecheckRound, setInvalidFlagsHold, setLiveRowSequenceRegistry, setPersonaKillKeepGoingQuery, setRetiredKeyStore, setStuckLaunchEpisodes, SPAWN_ACTION_FRESH_RETIRED, SPAWN_ACTION_RETRYING, START_SWEEP_KILL_STATUS_SITE, START_VALUES_DIFFER_WHY, TAG_UPGRADE_WHY, UNREPORTED_RESUME_FALLBACK_AFTER, unreportedResumeFallbackLine, START_SWEEP_KILL_STOP_RECHECK, START_SWEEP_KILL_STOP_SHUTDOWN, START_SWEEP_LIST_SITE, START_SWEEP_SHUTDOWN_STOP_LINE, startLaunchNotStartedForShutdownLine, startStuckLaunchAbortSequence, startSweepKillFailedEntry, startSweepKillSucceededLine, startSweepLatchedFromOwnRowLine, startSweepLatchedLine, startSweepOutageNotRaisedLine, startSweepPostKillFailedLine, startSweepPostKillLine, startSweepStoppedKillLine, startSweepSummaryLine, startSweepSweepingRowLine, startupSummaryEnding, startupSummaryLine, TEARDOWN_KILL_STATUS_SITE, thisLaunchRowOf, type ForcedLaunchOutcome, type JsonlCandidate, type LatchRecheckRoundDeps, type OldLifeHoldWaitStart, type OrphanReconcileResult, type OwnLaunchRecord, type PersonaKillKeepGoingQuery, type ReuseRecordedSince } from '../src/session-manager.ts'
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs'
@@ -11,45 +11,8 @@ import { homedir, tmpdir } from 'os'
 import { join } from 'path'
 import { ENTER_DELAY_MS } from '../src/delivery-constants.ts'
 import { createDeliveryLifecycle, NOT_NOW_RETRY_MS, type DeliveryLifecycle } from '../src/delivery-lifecycle.ts'
-import {
-  createLiveRowSequenceStop,
-  LIVE_ROW_ARM_ENDED,
-  LIVE_ROW_ARM_LOST_RACE,
-  LIVE_ROW_LAUNCH_ANSWER_LAUNCHED,
-  LIVE_ROW_LAUNCH_REASON_KEEPS_CONVERSATION,
-  LIVE_ROW_LAUNCH_REASON_RETIRED_KEY,
-  LIVE_ROW_LAUNCH_RESUME,
-  LIVE_ROW_LAUNCH_REUSE,
-  LIVE_ROW_NOT_LAUNCHED_CAPPED,
-  LIVE_ROW_NOT_LAUNCHED_NOT_APPLIED,
-  LIVE_ROW_NOT_LAUNCHED_NOT_RESUMABLE,
-  LIVE_ROW_NOT_LAUNCHED_REUSE_COLLISION,
-  LIVE_ROW_NOT_LAUNCHED_SPAWN_COLLISION,
-  LIVE_ROW_NOT_LAUNCHED_STOPPED,
-  LIVE_ROW_OUTCOME_ABORTED,
-  LIVE_ROW_OUTCOME_LAUNCHED,
-  LIVE_ROW_OUTCOME_NOT_LAUNCHED,
-  LIVE_ROW_OUTCOME_STOPPED,
-  LIVE_ROW_READ_LATCHED,
-  LIVE_ROW_READ_ROW,
-  LIVE_ROW_RUN_LEFT_LIVE,
-  LIVE_ROW_SEQUENCE_LOG_PREFIX,
-  LIVE_ROW_SEQUENCE_NO_ROW,
-  LIVE_ROW_START_STARTED,
-  LIVE_ROW_STOP_LATCHED,
-  LIVE_ROW_STOP_NOT_UP,
-  LIVE_ROW_STOP_SHUTDOWN,
-  LIVE_ROW_STOP_TEARDOWN,
-  freshStartLine,
-  liveRowSequenceStartLine,
-  liveRowStopCauseText,
-  runLiveRowSequence,
-  type LiveRowSequenceLaunchKind,
-  type LiveRowSequenceRequest,
-  type RetiredKeyAttemptStart,
-} from '../src/live-row-sequence.ts'
+import { createLiveRowSequenceStop, LIVE_ROW_ARM_ENDED, LIVE_ROW_ARM_LOST_RACE, LIVE_ROW_LAUNCH_ANSWER_LAUNCHED, LIVE_ROW_LAUNCH_REASON_KEEPS_CONVERSATION, LIVE_ROW_LAUNCH_REASON_RETIRED_KEY, LIVE_ROW_LAUNCH_RESUME, LIVE_ROW_LAUNCH_REUSE, LIVE_ROW_NOT_LAUNCHED_CAPPED, LIVE_ROW_NOT_LAUNCHED_NOT_APPLIED, LIVE_ROW_NOT_LAUNCHED_NOT_RESUMABLE, LIVE_ROW_NOT_LAUNCHED_REUSE_COLLISION, LIVE_ROW_NOT_LAUNCHED_SPAWN_COLLISION, LIVE_ROW_NOT_LAUNCHED_STOPPED, LIVE_ROW_OUTCOME_ABORTED, LIVE_ROW_OUTCOME_LAUNCHED, LIVE_ROW_OUTCOME_NOT_LAUNCHED, LIVE_ROW_OUTCOME_STOPPED, LIVE_ROW_READ_LATCHED, LIVE_ROW_READ_ROW, LIVE_ROW_RUN_LEFT_LIVE, LIVE_ROW_SEQUENCE_LOG_PREFIX, LIVE_ROW_SEQUENCE_NO_ROW, LIVE_ROW_START_STARTED, LIVE_ROW_STOP_LATCHED, LIVE_ROW_STOP_NOT_UP, LIVE_ROW_STOP_SHUTDOWN, LIVE_ROW_STOP_TEARDOWN, freshStartLine, liveRowSequenceStartLine, liveRowStopCauseText, runLiveRowSequence, type LiveRowSequenceLaunchKind, type LiveRowSequenceRequest, type RetiredKeyAttemptStart, LIVE_ROW_SEQUENCE_ENTRY_GET, LIVE_ROW_START_ALREADY_RUNNING, LIVE_ROW_START_CLOSED, type LiveRowSequenceRegistry } from '../src/live-row-sequence.ts'
 import { _buildReconnectSessionAdapter, _setDeliveryLifecycle as setDeliveryLifecycle } from '../src/server.ts'
-import { _resetConfigDirFs, _resetConfiguredPersonaQuery, _resetFindMissingMemo, _resetInFlightLaunches, _resetLiveRowSequenceRegistry, _resetNotConnectedEpisodes, _resetNow, _resetSpawnHomeDir, _resetWaitForWaitingTimeoutMs, _setConfigDirFs, _setFindMissingMemoTtlMs, _setNow, _setSpawnHomeDir, _setWaitForWaitingTimeoutMs, AGENT_DIRECTOR_LIVE_STATES, buildLiveRowSequenceDeps, bypassingFindMissingSweep, cancelWorkingRowWait, CARRIED_DEAD_EVIDENCE_NONE, carriedDeadEvidenceOf, checkLaunchConfigDir, checkPromptRowDeferral, compareRowToPersona, ConfigDirUnresolvableError, DEAD_EVIDENCE_NONE, DEAD_EVIDENCE_READ_BY_COLLISION_GET, DEAD_EVIDENCE_READ_BY_PATH, DEAD_EVIDENCE_READ_BY_POST_SWEEP_GET, DEAD_EVIDENCE_READ_BY_PROMPT_ROW_REREAD, DEAD_EVIDENCE_VOIDED_BY_RESUME_NOT_FOUND, DEAD_EVIDENCE_VOIDED_BY_RETIRED_KEY_FIRST_LAUNCH, DEAD_EVIDENCE_VOIDED_BY_REUSE_COLLISION_RERUN, DEAD_EVIDENCE_VOIDED_BY_ROW_NOT_INTERACTIVE, DEAD_SESSION_CAUSE_PROMPT_ROW_LADDER_GONE, DEAD_SESSION_CAUSE_ROW_ABSENT, DEAD_SESSION_CAUSE_ROW_NOT_INTERACTIVE, DEAD_SESSION_CAUSE_ROW_READ_FINISHED, DEAD_SESSION_CAUSE_TMUX_GONE, DEAD_SESSION_CAUSES, deadEvidenceReadByCause, deadEvidenceVoidedLine, deadEvidenceVoidingRead, deadSessionRouteLine, decideNotResumable, describeDeadEvidence, describePersonaRowReread, ESCALATE_DEAD_EVIDENCE, ESCALATE_DEAD_ROW_ABSENT_AT_PANE_READ, ESCALATE_DEAD_VERDICTS,  escalateDeadSweepLine, escalateDeadVerdictOfCause, FIND_MISSING_LATCHED, FIND_MISSING_MEMO_TTL_MS, FIND_MISSING_REFUSED, FIND_MISSING_ROW_JUDGED_ALIVE, FIND_MISSING_ROW_LEFT_LIVE, FIND_MISSING_ROW_MARKED_MISSING, FIND_MISSING_ROW_NOT_JUDGED, findMissingRunReadName, forgetNotConnectedEpisode, handleDeliveryKeyError, handleDeliveryReadError, isDeadEvidence, isLaunchInFlight, isLiveRowSequenceRunning, joinedLaunchDropsDeadEvidenceLine, JSONL_DIAGNOSIS_INCONCLUSIVE_ENTRY_CLASS, JSONL_DIAGNOSIS_REUSE_WORDING, KILL_CONTEXT_TEARDOWN, killPersonaInstance, killPersonaInstanceForTeardown, LAUNCH_VERB_RESUME, LAUNCH_VERB_REUSE_SPAWN, LAUNCH_VERB_SPAWN, launchForLiveRowSequence, launchSession, LIVE_ROW_START_NOT_INSTALLED, lostRaceOutcome, NOT_RESUMABLE_LATCHED, NOT_RESUMABLE_LOST_RACE, NOT_RESUMABLE_PENDING, NOT_RESUMABLE_PENDING_OUTCOME, NOT_RESUMABLE_SEQUENCE, notifyDisconnectedWithAutoRestartDisabled, notifyPersonaNotConnected, notifyRestartCapReached, notifySpawnFailure, notResumableSequenceOutcome, ORPHAN_CLEANUP_LIST_FAILED_LABEL, OWN_ROW_READ_ABSENT, OWN_ROW_READ_ROW, OWN_ROW_STATUS_ABSENT, OWN_ROW_STATUS_LATCHED, OWN_ROW_STATUS_REFUSED, OWN_ROW_STATUS_STATE, personaConfigDirLabelValue, plainSpawnCollisionLine, PRE_TRUST_LOG_PREFIX, preTrustLogLine, PROMPT_ROW_STATES, PROMPT_ROW_SWEEP_AFTER_MS, promptRowLadderAfterSweepLine, promptRowLadderLatchedLine, promptRowLadderNoActionLine, promptRowLadderNoPaneLine, promptRowLadderStoppingLine, readFindMissingRow, readPersonaOwnRow, readPersonaOwnRowStatus, readPersonaRowState, reconcileOrphans, RECONNECT_NOT_THIS_LAUNCH_NOTE, reconnectConflictLine, reconnectGoneLine, reconnectInvalidFlagsLine, reconnectLatchedLine, reconnectMcp, reconnectMcpWithCause, reconnectNotInteractiveLine, reconnectRowAbsentLine, reconnectStartLine, reconnectTransientLine, reconnectUnusableNameLine, REPLACE_REREAD_FINISHED_OUTCOME, REPLACE_REREAD_PENDING_OUTCOME, REPLACE_REREAD_REFUSED_OUTCOME, replaceRereadLine, resumeNotFoundSpawnLine, ROW_REREAD_FINISHED, ROW_REREAD_LATCHED, ROW_REREAD_LIVE, ROW_REREAD_PENDING, ROW_REREAD_REFUSED, ROW_REREAD_UNKNOWN, SEQUENCE_NOT_RESUMABLE_LOST_RACE_OUTCOME, sequenceLaunchAtCapLine, setConfigDirUnresolvableHook, setConfiguredPersonaQuery, setConflictLatch, setKillFailureAlerts, setSessionNotifier, SPAWN_CAP_REACHED_REMEDIATION, SPAWN_FAILURE_DEFAULT_REMEDIATION, SPAWN_NOT_FOUND_REMEDIATION, spawnFailureNoticeText, spawnForPersona, spawnNotResumableLine, startLiveRowSequence, STARTUP_ERROR_SPAWN_FAILED, startupSessionManager, stopLiveRowSequence, sweepDeadTmuxChannel, transientReconnectLine, WAIT_OUTCOME_LATCHED, waitEndedDisconnectedLine, waitEndedOnStateReport, waitForWaitingAndReconnect, waitForWaitingAndReconnectWithCause, waitPollStatusErrorLine, waitRowAbsentLine, waitRowFinishedLine, waitTimedOutUnreadReport, whenLaunchSettled, type CarriedDeadEvidence, type ConfigDirUnresolvableHook, type DeadEvidenceSource, type DeadSessionCause, type FindMissingRowReading, type LaunchVerb, type NotConnectedNotice, type OwnRowReadSite, type PersonaRowReread, type PersonaTeardownKillResult, type ReconnectResult, type SessionConflictLatch, type SpawnPersonaResult, type StartupPersonaOutcome } from '../src/session-manager.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 useImmediateTypingLifecycle()
 
@@ -85,8 +48,7 @@ import {
   resetAdVersionRecheckForTests,
 } from '../src/ad-version-gate.ts'
 import { getClient, resetClientForTests, setClientForTests } from '../src/agent-director-client.ts'
-import { ORPHAN_CLEANUP_READ_FAILED_LABEL, startSweepHoldUnavailableLine, startSweepReadFailedLine } from '../src/session-manager.ts'
-import { buildStartAgentArgs, buildTemplateParams, EFFORT_ARG_PREFIX, MODEL_ARG_PREFIX } from '../src/agent-director-template.ts'
+import { buildTemplateParams, EFFORT_ARG_PREFIX, MODEL_ARG_PREFIX, buildPersonaAgentArgs } from '../src/agent-director-template.ts'
 import {
   AgentDirectorError,
   ERR_STORE_OPEN_NAME,
@@ -113,7 +75,7 @@ import {
   killOutcomeOf,
   type KillOutcome,
 } from '../src/checked-kill.ts'
-import { MCP_SERVER_NAME, resolvePersonaConfig, resolveRealPath, type Persona, type PersonaConfig } from '../src/config.ts'
+import { MCP_SERVER_NAME, resolvePersonaConfig, resolveRealPath, resolveServerStateDir, type Persona, type PersonaConfig } from '../src/config.ts'
 import {
   CONFLICT_LATCH_SET_LATCHED,
   CONFLICT_LATCH_SET_RELATCHED,
@@ -206,7 +168,6 @@ import {
   type KillRetryAlert,
   type KillRetryResult,
 } from '../src/kill-retry.ts'
-import { LIVE_ROW_SEQUENCE_ENTRY_GET, LIVE_ROW_START_ALREADY_RUNNING, LIVE_ROW_START_CLOSED, type LiveRowSequenceRegistry } from '../src/live-row-sequence.ts'
 import { AGENT_DIRECTOR_DEAD_STATES, AGENT_DIRECTOR_PENDING_STATE, LIVENESS_DEAD_ROW_ENDED, LIVENESS_DEAD_ROW_MISSING, LIVENESS_DEAD_ROW_NO_ROW, type DeadRowRead } from '../src/liveness-reading.ts'
 import {
   _resetOutageState,
@@ -231,6 +192,7 @@ import {
   stuckLaunchAbortKillLine, stuckLaunchEpisodeEndedLine, stuckLaunchHeldText, type PendingRowRuleAnswer, type StuckLaunchAbortKillAnswer, type StuckLaunchPosterDeps
 } from '../src/pending-row.ts'
 import { _resetPollerState, stopPermissionPoller, type PollerDeps } from '../src/permission-poller.ts'
+import { _resetReactionsInForce, reactionsInForceOf, recordReactionsInForce, type ReactionsInForce } from '../src/reactions-in-force.ts'
 import {
   createPersonaBringUpController,
   type PersonaBringUpController,
@@ -284,64 +246,8 @@ import {
   RESTART_OUTCOME_RECONNECTED, RESTART_OUTCOME_REFUSED, RESTART_OUTCOME_SEQUENCE_WAITING,
   RESTART_OUTCOME_SHUTTING_DOWN, runRestartRetry, type LaunchSessionResult, type RestartRetryOutcome
 } from '../src/restart.ts'
-import {
-  loadRetiredKeyStore,
-  OLD_LIFE_HOLD_CAUSE_START_SWEEP_KILL,
-  OLD_LIFE_HOLD_CAUSE_START_SWEEP_LISTING,
-  OLD_LIFE_HOLD_END_FIND_MISSING_IDS,
-  OLD_LIFE_HOLD_END_READ_ENDED,
-  OLD_LIFE_HOLD_END_READ_MISSING,
-  OLD_LIFE_HOLD_LOG_PREFIX,
-  oldLifeHoldBeganLine,
-  oldLifeHoldEndedLine,
-  RETIRED_KEY_CAUSE_ABSENT_AT_START,
-  RETIRED_KEY_CAUSE_REMOVED,
-  RETIRED_KEYS_LOG_PREFIX,
-  RETIRED_KEYS_WRITTEN,
-  type OldLifeHold,
-  type OldLifeHoldEndReason,
-} from '../src/retired-keys.ts'
+import { loadRetiredKeyStore, OLD_LIFE_HOLD_CAUSE_START_SWEEP_KILL, OLD_LIFE_HOLD_CAUSE_START_SWEEP_LISTING, OLD_LIFE_HOLD_END_FIND_MISSING_IDS, OLD_LIFE_HOLD_END_READ_ENDED, OLD_LIFE_HOLD_END_READ_MISSING, OLD_LIFE_HOLD_LOG_PREFIX, oldLifeHoldBeganLine, oldLifeHoldEndedLine, RETIRED_KEY_CAUSE_ABSENT_AT_START, RETIRED_KEY_CAUSE_REMOVED, RETIRED_KEYS_LOG_PREFIX, RETIRED_KEYS_WRITTEN, type OldLifeHold, type OldLifeHoldEndReason, createOldLifeHoldSet } from '../src/retired-keys.ts'
 import { RETIRED_ENTRY_CLEARING_STATES } from '../src/row-read-rules.ts'
-import { createOldLifeHoldSet } from '../src/retired-keys.ts'
-import { setOldLifeHolds } from '../src/session-manager.ts'
-import {
-  _forceResumeForPersona, _forceReuseSpawnForPersona, _resetInvalidFlagsHold, _resetOldLifeHolds, _resetOldLifeWaitBindings, _resetRetiredKeyStore, abortKillOwnStuckLaunch, buildOldLifeWaitDeps, buildPendingRowRuleDeps, COLLISION_GET_SITE, createOldLifeHoldEndRetry, createOldLifeWaitRecord,
-  ensureOldLifeWait, forgetLaunchCalls, isCscbOwnLaunch, isOldLifeWaitRunningFor, isOwnRowOldLifeHeld, isSequenceOrOldLifeWaitRunning, JSONL_NO_CANDIDATES_TEXT, jsonlCandidatesInconclusiveNoticeText, jsonlCandidatesText, ladderRuleRetryingLine, LATCH_RECHECK_AT_CAP,
-  LATCH_RECHECK_OBSERVER_FAILED,
-  LATCH_RECHECK_STATUS_READ_SITE, latchedElsewhereDuringCallLine, latchedLaunchSkipLine, latchEntryQueryFailedLine, latchRecheckAtCapLine,
-  latchRecheckNotUpLine,
-  latchRecheckObserverFailedLine,
-  LAUNCH_CALL_END_RETURNED,
-  launchCallWindowOf, launchMetSendKeysNotInteractive, launchUnavailableFormText, LIVE_ROW_START_HELD, liveRowSequenceGate, NOT_LAUNCHED_FOR_SHUTDOWN, OLD_LIFE_HOLD_ARM_SKIPPED, OLD_LIFE_HOLD_END_NOT_RETRIED_HELD,
-  OLD_LIFE_HOLD_END_NOT_RETRIED_LATCHED,
-  OLD_LIFE_HOLD_END_NOT_RETRIED_NOT_APPLIED,
-  OLD_LIFE_HOLD_END_NOT_RETRIED_NOT_UP,
-  OLD_LIFE_HOLD_END_RETRY_FAILED_PREFIX, OLD_LIFE_HOLD_SKIPPED_TIMER_PHRASE, OLD_LIFE_WAIT_START_NOT_HELD, OLD_LIFE_WAIT_STOP_CAUSE_SHUTDOWN,
-  OLD_LIFE_WAIT_STOP_CAUSE_TEARDOWN,
-  OLD_LIFE_WAIT_STOP_CAUSE_UNKNOWN, oldLifeHeldDirectory,
-  oldLifeHoldEndRetryLine, oldLifeHoldLaunchLine, oldLifeHoldStep, oldLifeWaitNotAppliedLine,
-  oldLifeWaitNotStartedLine,
-  oldLifeWaitRefusalLine, ownLaunchRecordOf,
-  PERSONA_KILL_STOP_CAUSE_GENERIC,
-  PERSONA_KILL_STOP_CAUSE_NOT_UP,
-  PERSONA_KILL_STOP_CAUSE_RECHECK,
-  PERSONA_KILL_STOP_CAUSE_SHUTDOWN, personaKillStoppedNoAlertsLine, personaRetryBlockCause, raisePersonaKillFailureAlert, reconnectHeldLine, recordSendKeysNotInteractive, retiredKeyReadingOf, REUSE_RECORDED_SINCE_GENERATION_UNREADABLE,
-  REUSE_RECORDED_SINCE_NOT_RECORDED_AT_START,
-  REUSE_RECORDED_SINCE_RECORDED_AGAIN, reuseInvalidFlagsHeldLine, reuseRecordedInFlightLine, reuseSpawnForPersona,
-  runLatchRecheckRound, setInvalidFlagsHold, setLiveRowSequenceRegistry, setPersonaKillKeepGoingQuery, setRetiredKeyStore, setStuckLaunchEpisodes, SPAWN_ACTION_FRESH_RETIRED,
-  SPAWN_ACTION_RETRYING, START_SWEEP_KILL_STATUS_SITE, START_VALUES_DIFFER_WHY, TAG_UPGRADE_WHY, UNREPORTED_RESUME_FALLBACK_AFTER, unreportedResumeFallbackLine,
-  START_SWEEP_KILL_STOP_RECHECK,
-  START_SWEEP_KILL_STOP_SHUTDOWN, START_SWEEP_LIST_SITE, START_SWEEP_SHUTDOWN_STOP_LINE, startLaunchNotStartedForShutdownLine, startStuckLaunchAbortSequence, startSweepKillFailedEntry,
-  startSweepKillSucceededLine,
-  startSweepLatchedFromOwnRowLine,
-  startSweepLatchedLine,
-  startSweepOutageNotRaisedLine, startSweepPostKillFailedLine,
-  startSweepPostKillLine,
-  startSweepStoppedKillLine,
-  startSweepSummaryLine, startSweepSweepingRowLine, startupSummaryEnding,
-  startupSummaryLine, TEARDOWN_KILL_STATUS_SITE, thisLaunchRowOf,
-  type ForcedLaunchOutcome, type JsonlCandidate, type LatchRecheckRoundDeps, type OldLifeHoldWaitStart, type OrphanReconcileResult, type OwnLaunchRecord, type PersonaKillKeepGoingQuery, type ReuseRecordedSince
-} from '../src/session-manager.ts'
 import { REDACTED_TOKEN_PLACEHOLDER, REDACTED_URL_PLACEHOLDER } from '../src/slack-log-redaction.ts'
 import { escapeSlackControlCharacters, unescapeSlackControlCharacters } from '../src/slack-text-escape.ts'
 import {
@@ -370,81 +276,6 @@ import {
   type UnavailableRetryRowRead,
   type UnavailableRetryTriggerSink
 } from '../src/unavailable-retry.ts'
-import type { ConflictCase as StubConflictCase, StubDeleteParams, StubKillResult, StubSpawnResult } from './test-helpers/agent-director-stub.ts'
-import {
-  cannedErr,
-  cannedFindMissing,
-  cannedGetResult,
-  cannedKillResult,
-  cannedListRow,
-  cannedOk,
-  cannedPermissionRequest,
-  cannedSpawnResult,
-  cannedStatusResult,
-  errCallTimeout,
-  errConfigMalformed,
-  errCwdNotADirectory,
-  errCwdNotFound,
-  errGeneric,
-  errInstanceIdCollision,
-  errInternal,
-  errInvalidFlags,
-  errJsonlMissing,
-  errJsonlNeverWritten,
-  errNoSessionId,
-  errSchemaMismatch,
-  errSendKeysWhileRelayed,
-  errSpawnNotFound,
-  errSpawnNotInteractive,
-  errSpawnNotInteractiveLeftover,
-  errSpawnNotInteractiveNoLaunchStart,
-  errSpawnNotResumable,
-  errSystemInstallDisappeared,
-  errSystemInstallNotFound,
-  errTmuxCaptureFailed,
-  errTmuxKillFailed,
-  errTmuxNotAvailable,
-  errTmuxNotAvailableDifferentServer,
-  errTmuxNotAvailableNewRowEnded,
-  errTmuxSendKeys,
-  errTmuxSessionConflict,
-  errTmuxSessionCreate,
-  errTmuxSessionCreateStaysPending,
-  errTmuxUnresponsive,
-  errTmuxUnresponsiveAfterDuplicateSession,
-  errUnknownErrorName,
-  errUnusableName,
-  holdFindMissing,
-  holdSpawns,
-  KILL_FAILED_DESCRIPTIONS,
-  makeStubCallLog,
-  makeStubClient,
-  makeStubResolveSystemBinary,
-  nonLatchingNotes,
-  PRE_TRUST_VALUES,
-  provenanceNote,
-  RESTORE_SENTENCES,
-  SAMPLE_LAUNCH_START_DEFAULT,
-  SAMPLE_LAUNCH_START_FRACTIONAL,
-  SAMPLE_LAUNCH_START_NONE,
-  SAMPLE_LAUNCH_START_WHOLE,
-  STUB_INSTANCE_ID,
-  STUB_TMUX_SESSION_NAME,
-  stubCallCount,
-  UNAVAILABLE_FORMS,
-  unavailableForms,
-  unknownNote,
-  UNUSABLE_NAME_FAULTS,
-  withRestoreSentence,
-  type CannedGetResult,
-  type CannedResponse,
-  type CannedRowPersona,
-  type FindMissingRowPlacement,
-  type PersonaGetResultOverrides,
-  type StubClient,
-  type StubClientOptions,
-  type StubResolveSystemBinaryOutcome
-} from './test-helpers/agent-director-stub.ts'
 import { DEV_PLACEHOLDER_VERSION, PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
 import { buildTempArchiveDb, messagesSince } from './test-helpers/archive-db.ts'
 import {
@@ -739,6 +570,8 @@ afterEach(() => {
   _resetConfiguredPersonaQuery()
   // nor a retired-key store.
   _resetRetiredKeyStore()
+  // Every Launch Call records its persona's Reactions In Force.
+  _resetReactionsInForce()
   installedHold?.cancelAll()
   installedHold = undefined
   process.env = savedEnv as NodeJS.ProcessEnv
@@ -1042,23 +875,22 @@ describe('spawnForPersona: fresh spawn parameters', () => {
       DISABLE_AUTOUPDATER: '1',
       CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: '1',
     })
-    // A plain spawn passes its own start arguments: the template's, for a persona with no start values.
-    expect(params.agent_args).toEqual(buildTemplateParams(cfg).agent_args)
+    expect(params.agent_args).toEqual(buildPersonaAgentArgs(key, cfg, resolveServerStateDir()))
   })
 
   test('no claude_config_dir configured → CLAUDE_CONFIG_DIR absent (not empty), label is that of <home>/.claude', async () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     installStub({ spawnCalls })
     const home = useSpawnHome()
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     expect(cfg.claude_config_dir).toBeUndefined()
 
-    await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    await spawnForPersona(personaOf(cfg, 'c'), cfg)
 
     const env = spawnCalls[0].extra_env!
     expect(env).toEqual({
-      CSCB_PERSONA: 'C',
-      CLAUDE_MANAGED_CHANNEL: 'C',
+      CSCB_PERSONA: 'c',
+      CLAUDE_MANAGED_CHANNEL: 'c',
       CSCB_CRONTABLE_PATH: cfg.cron_table_path,
       CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: 'false',
       DISABLE_AUTOUPDATER: '1',
@@ -1068,7 +900,7 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     expect(spawnCalls[0].label).toEqual([
       'service=cscb',
       'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL,
-      'persona=C',
+      'persona=c',
       `config_dir=${personaConfigDirLabelValue(undefined, home)}`,
     ])
     // Independent of the helper: the hash of the real <home>/.claude.
@@ -1083,9 +915,9 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     const linkedHome = join(fixtureDir, 'linked-home')
     symlinkSync(target, linkedHome)
     _setSpawnHomeDir(linkedHome)
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
 
-    await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    await spawnForPersona(personaOf(cfg, 'c'), cfg)
 
     const label = spawnCalls[0].label!.find((l) => l.startsWith('config_dir='))
     expect(label).toBe(`config_dir=${personaConfigDirLabelValue(undefined, target)}`)
@@ -1100,9 +932,9 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     installStub({ spawnCalls })
     const home = useSpawnHome()
     const configured = fixtureSubdir('absolute-config')
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x', claude_config_dir: configured } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x', claude_config_dir: configured } }, fixtureDir)
 
-    await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    await spawnForPersona(personaOf(cfg, 'c'), cfg)
 
     expect(spawnCalls[0].label).toContain(configDirLabelFor(configured))
     expect(spawnCalls[0].label).not.toContain(`config_dir=${personaConfigDirLabelValue(undefined, home)}`)
@@ -1115,9 +947,9 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     const home = useSpawnHome()
     const expanded = join(home, 'tilde-config')
     mkdirSync(expanded)
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x', claude_config_dir: '~/tilde-config' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x', claude_config_dir: '~/tilde-config' } }, fixtureDir)
 
-    await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    await spawnForPersona(personaOf(cfg, 'c'), cfg)
 
     expect(spawnCalls[0].label).toContain(configDirLabelFor(expanded))
     // Not expanded against the process home.
@@ -1128,11 +960,11 @@ describe('spawnForPersona: fresh spawn parameters', () => {
   test('extra_env passes the already-resolved cron_table_path through untouched (no recomputation)', async () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     installStub({ spawnCalls })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { cron_table_path: '/srv/resolved/absolute/crontable.md' })
-    await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { cron_table_path: '/srv/resolved/absolute/crontable.md' })
+    await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(spawnCalls[0].extra_env).toEqual({
-      CSCB_PERSONA: 'C',
-      CLAUDE_MANAGED_CHANNEL: 'C',
+      CSCB_PERSONA: 'c',
+      CLAUDE_MANAGED_CHANNEL: 'c',
       CSCB_CRONTABLE_PATH: '/srv/resolved/absolute/crontable.md',
       CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: 'false',
       DISABLE_AUTOUPDATER: '1',
@@ -1162,15 +994,15 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     installStub({ spawnCalls })
     const perPersona = fixtureSubdir('per-persona')
     const cfg = makeStandInPersonaConfig(
-      { C: { working_directory: '/x', claude_config_dir: perPersona } },
+      { c: { working_directory: '/x', claude_config_dir: perPersona } },
       fixtureDir,
       { cron_table_path: '/srv/resolved/absolute/crontable.md' },
     )
-    await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(spawnCalls[0].extra_env).toEqual({
       CLAUDE_CONFIG_DIR: perPersona,
-      CSCB_PERSONA: 'C',
-      CLAUDE_MANAGED_CHANNEL: 'C',
+      CSCB_PERSONA: 'c',
+      CLAUDE_MANAGED_CHANNEL: 'c',
       CSCB_CRONTABLE_PATH: '/srv/resolved/absolute/crontable.md',
       CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: 'false',
       DISABLE_AUTOUPDATER: '1',
@@ -1250,8 +1082,8 @@ describe('spawnForPersona: config_dir label', () => {
 
   test('a configured path not created yet, with no symlink on it, gets the label of that path (its nearest existing ancestor\'s real path plus the rest)', async () => {
     const missing = join(fixtureDir, 'not-created', 'claude')
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x', claude_config_dir: missing } }, fixtureDir)
-    const params = (await spawnAll(cfg)).get('C')!
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x', claude_config_dir: missing } }, fixtureDir)
+    const params = (await spawnAll(cfg)).get('c')!
     expect(params.label).toContain(`config_dir=${configDirLabelValue(missing)}`)
   })
 
@@ -1292,29 +1124,29 @@ describe('spawnForPersona: persona identity', () => {
     installStub({ spawnCalls })
     const topLevel = fixtureSubdir('top-level')
     const cfg = makeStandInPersonaConfig(
-      { C0EXAMPLE02: { working_directory: '/repo/general' } },
+      { c0example02: { name: 'C0EXAMPLE02', working_directory: '/repo/general' } },
       fixtureDir,
       { claude_config_dir: topLevel },
     )
 
-    const result = await spawnForPersona(personaOf(cfg, 'C0EXAMPLE02'), cfg)
+    const result = await spawnForPersona(personaOf(cfg, 'c0example02'), cfg)
 
-    expect(result).toEqual({ key: 'C0EXAMPLE02', action: 'spawned' })
+    expect(result).toEqual({ key: 'c0example02', action: 'spawned' })
     const params = spawnCalls[0]
-    expect(params.instance_id).toBe('cscb_C0EXAMPLE02')
-    expect(params.tmux_session_name).toBe('slack_bot_C0EXAMPLE02')
+    expect(params.instance_id).toBe('cscb_c0example02')
+    expect(params.tmux_session_name).toBe('slack_bot_c0example02')
     expect(params.cwd).toBe('/repo/general')
     expect(params.label).toEqual([
       'service=cscb',
       'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL,
-      'persona=C0EXAMPLE02',
+      'persona=c0example02',
       configDirLabelFor(topLevel),
     ])
     // The top-level claude_config_dir reaches the env of a stand-in with none of its own.
     expect(params.extra_env).toEqual({
       CLAUDE_CONFIG_DIR: topLevel,
-      CSCB_PERSONA: 'C0EXAMPLE02',
-      CLAUDE_MANAGED_CHANNEL: 'C0EXAMPLE02',
+      CSCB_PERSONA: 'c0example02',
+      CLAUDE_MANAGED_CHANNEL: 'c0example02',
       CSCB_CRONTABLE_PATH: cfg.cron_table_path,
       CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: 'false',
       DISABLE_AUTOUPDATER: '1',
@@ -1351,18 +1183,18 @@ describe('spawnForPersona: collision-then-act', () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const resumeCalls: import('agent-director').ResumeParams[] = []
     const killCalls: import('agent-director').KillParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     installStub({
       spawnCalls,
       resumeCalls,
       killCalls,
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
-      getResult: personaRow(cfg, 'C', { state }),
+      getResult: personaRow(cfg, 'c', { state }),
     })
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('resumed')
     expect(resumeCalls).toHaveLength(1)
-    expect(resumeCalls[0].instance_id).toBe('cscb_C')
+    expect(resumeCalls[0].instance_id).toBe('cscb_c')
     expect(spawnCalls).toHaveLength(1) // the initial colliding spawn only
     expect(killCalls).toEqual([])
   })
@@ -1372,22 +1204,22 @@ describe('spawnForPersona: collision-then-act', () => {
   test('ended state + ErrNoSessionId on resume → one reuse spawn of the same id, no delete', async () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const deleteCalls: StubDeleteParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     installStub({
       spawnCalls,
       deleteCalls,
       spawnQueue: [
         cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision()),
-        cannedOk<StubSpawnResult>({ instance_id: 'cscb_C' }),
+        cannedOk<StubSpawnResult>({ instance_id: 'cscb_c' }),
       ],
       resumeError: errNoSessionId(),
-      getResult: personaRow(cfg, 'C', { state: 'ended' }),
+      getResult: personaRow(cfg, 'c', { state: 'ended' }),
     })
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('spawned')
     expect(spawnCalls.map((call) => [call.instance_id, call.reuse_finished])).toEqual([
-      ['cscb_C', undefined],
-      ['cscb_C', true],
+      ['cscb_c', undefined],
+      ['cscb_c', true],
     ])
     expect(deleteCalls).toEqual([])
   })
@@ -1399,7 +1231,7 @@ describe('spawnForPersona: collision-then-act', () => {
     const killCalls: import('agent-director').KillParams[] = []
     const deleteCalls: StubDeleteParams[] = []
     const resumeCalls: import('agent-director').ResumeParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { resume_enabled: false })
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { resume_enabled: false })
     installStub({
       spawnCalls,
       killCalls,
@@ -1407,29 +1239,29 @@ describe('spawnForPersona: collision-then-act', () => {
       resumeCalls,
       spawnQueue: [
         cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision()),
-        cannedOk<StubSpawnResult>({ instance_id: 'cscb_C' }),
+        cannedOk<StubSpawnResult>({ instance_id: 'cscb_c' }),
       ],
-      getResult: personaRow(cfg, 'C', { state: 'missing' }),
+      getResult: personaRow(cfg, 'c', { state: 'missing' }),
     })
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('spawned')
     expect(resumeCalls).toHaveLength(0)
     expect(spawnCalls.map((call) => [call.instance_id, call.reuse_finished])).toEqual([
-      ['cscb_C', undefined],
-      ['cscb_C', true],
+      ['cscb_c', undefined],
+      ['cscb_c', true],
     ])
     expect([killCalls, deleteCalls]).toEqual([[], []])
   })
 
   test('waiting state → reconnectMcp (sendKeys with /mcp reconnect)', async () => {
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     installStub({
       sendKeysCalls,
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
-      getResult: personaRow(cfg, 'C', { state: 'waiting' }),
+      getResult: personaRow(cfg, 'c', { state: 'waiting' }),
     })
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('reconnected')
     expect(sendKeysCalls).toHaveLength(2)
     expect(sendKeysCalls[0].text).toContain('/mcp reconnect')
@@ -1437,12 +1269,12 @@ describe('spawnForPersona: collision-then-act', () => {
 
   test('pending/check_permission/ask_user → no-op', async () => {
     for (const state of ['pending', 'check_permission', 'ask_user']) {
-      const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+      const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
       installStub({
         spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
-        getResult: personaRow(cfg, 'C', { state }),
+        getResult: personaRow(cfg, 'c', { state }),
       })
-      const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+      const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
       expect(result.action).toBe('no-op')
       resetClientForTests()
     }
@@ -1459,25 +1291,25 @@ describe('spawnForPersona: collision-then-act', () => {
     const killCalls: import('agent-director').KillParams[] = []
     const deleteCalls: StubDeleteParams[] = []
     const home = useSpawnHome()
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     installStub({
       spawnCalls,
       killCalls,
       deleteCalls,
       spawnQueue: [
         cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision()),
-        cannedOk<StubSpawnResult>({ instance_id: 'cscb_C' }),
+        cannedOk<StubSpawnResult>({ instance_id: 'cscb_c' }),
       ],
       resumeError: errSpawnNotFound(),
-      getResult: personaRow(cfg, 'C', { state: 'ended' }),
+      getResult: personaRow(cfg, 'c', { state: 'ended' }),
     })
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
-    expect(result).toEqual({ key: 'C', action: 'spawned' })
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
+    expect(result).toEqual({ key: 'c', action: 'spawned' })
     // initial collision spawn + the fresh spawn after ErrSpawnNotFound
     expect(spawnCalls).toHaveLength(2)
     // fresh spawn carries the original params (same persona labels / id)
-    expect(spawnCalls[1].instance_id).toBe('cscb_C')
-    expect(spawnCalls[1].label).toEqual(['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=C', `config_dir=${personaConfigDirLabelValue(undefined, home)}`])
+    expect(spawnCalls[1].instance_id).toBe('cscb_c')
+    expect(spawnCalls[1].label).toEqual(['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=c', `config_dir=${personaConfigDirLabelValue(undefined, home)}`])
     // row was already gone — no kill and no delete of a missing row
     expect(killCalls).toHaveLength(0)
     expect(deleteCalls).toHaveLength(0)
@@ -1526,12 +1358,12 @@ describe('spawnForPersona: collision-then-act', () => {
       spawnCalls,
       spawnQueue: [
         cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision()),
-        cannedOk<StubSpawnResult>({ instance_id: 'cscb_C' }),
+        cannedOk<StubSpawnResult>({ instance_id: 'cscb_c' }),
       ],
       getError: errSpawnNotFound(),
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('spawned')
     expect(spawnCalls).toHaveLength(2)
   })
@@ -1584,15 +1416,15 @@ describe('collision ladder: ErrInvalidFlags on resume makes one version re-check
       killCalls: [] as import('agent-director').KillParams[],
       deleteCalls: [] as StubDeleteParams[],
     }
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     installStub({
       ...calls,
       spawnQueue: [
         cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision()),
-        cannedOk<StubSpawnResult>({ instance_id: 'cscb_C' }),
+        cannedOk<StubSpawnResult>({ instance_id: 'cscb_c' }),
       ],
       resumeError,
-      getResult: personaRow(cfg, 'C', { state: 'ended' }),
+      getResult: personaRow(cfg, 'c', { state: 'ended' }),
     })
     return { cfg, calls }
   }
@@ -1627,23 +1459,23 @@ describe('collision ladder: ErrInvalidFlags on resume makes one version re-check
 
     let result: Awaited<ReturnType<typeof spawnForPersona>> | undefined
     await withCapturedErr(async () => {
-      result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+      result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     })
 
-    expect(result).toStrictEqual({ key: 'C', action: SPAWN_ACTION_RETRYING })
+    expect(result).toStrictEqual({ key: 'c', action: SPAWN_ACTION_RETRYING })
     expect(reports).toHaveLength(1)
-    expect(reports[0]!.key).toBe('C')
+    expect(reports[0]!.key).toBe('c')
     expect(reports[0]!.error).toBe(invalidFlags)
     expect(describeAdErrorClassification(reports[0]!.classification as Parameters<typeof describeAdErrorClassification>[0])).toBe(invalidFlagsClassText(invalidFlags))
-    expect(armed).toEqual([{ key: 'C', kind: UNAVAILABLE_RETRY_CAUSE_UNCLASSIFIED }])
+    expect(armed).toEqual([{ key: 'c', kind: UNAVAILABLE_RETRY_CAUSE_UNCLASSIFIED }])
     expect(notices).toEqual([])
   })
 
   test('ErrNoSessionId: no re-check call; one reuse spawn of the same id and no delete', async () => {
     const { cfg, calls } = installEndedRowResumeRejects(errNoSessionId())
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(resolveCalls).toHaveLength(0)
-    expect(result).toEqual({ key: 'C', action: 'spawned' })
+    expect(result).toEqual({ key: 'c', action: 'spawned' })
     expect(calls.resumeCalls).toHaveLength(1)
     expect(calls.deleteCalls).toEqual([])
     expect(calls.spawnCalls.map((call) => call.reuse_finished)).toEqual([undefined, true])
@@ -1669,7 +1501,7 @@ describe('collision ladder: ErrInvalidFlags on resume makes one version re-check
 
   /** The `resume failed` lines for persona C in `log`. */
   function resumeFailedLines(log: string): string[] {
-    return log.split('\n').filter((l) => l.includes(`resume failed for ${renderPersonaRef('C', 'C')}: `))
+    return log.split('\n').filter((l) => l.includes(`resume failed for ${renderPersonaRef('c', 'c')}: `))
   }
 
   test('the re-check answers stop: no spawn-failure notice, { failed, stopping }, the one UNCLASSIFIED line kept, nothing more killed, deleted or launched', async () => {
@@ -1679,15 +1511,15 @@ describe('collision ladder: ErrInvalidFlags on resume makes one version re-check
 
     let result: Awaited<ReturnType<typeof spawnForPersona>> | undefined
     const log = await withCapturedErr(async () => {
-      result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+      result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     })
 
     expect(resolveCalls).toHaveLength(1)
     expect(stops).toHaveLength(1)
-    expect(result).toStrictEqual({ key: 'C', action: 'failed', stopping: true })
+    expect(result).toStrictEqual({ key: 'c', action: 'failed', stopping: true })
     expect(notices).toEqual([])
     expect(resumeFailedLines(log)).toEqual([
-      `[slack] spawnForPersona: resume failed for ${renderPersonaRef('C', 'C')}: ` +
+      `[slack] spawnForPersona: resume failed for ${renderPersonaRef('c', 'c')}: ` +
         `class=${AD_ERROR_CLASS_UNCLASSIFIED} name=${invalidFlags.errName} message=${JSON.stringify(invalidFlags.errDescription)} ` +
         `(after one immediate agent-director version re-check: ${RECHECK_OUTCOME_STOP})`,
     ])
@@ -1703,7 +1535,7 @@ describe('collision ladder: ErrInvalidFlags on resume makes one version re-check
 
     let result: LaunchSessionResult | undefined
     await withCapturedErr(async () => {
-      result = await launchSession('C', cfg)
+      result = await launchSession('c', cfg)
     })
 
     expect(stops).toHaveLength(1)
@@ -1950,7 +1782,7 @@ describe('collision ladder: cwd guard', () => {
   /** Persona `C` with working_directory `work` (a real temp directory by default), the seam home installed. */
   function guardConfig(work = fixtureSubdir('work')): { cfg: PersonaConfig; work: string } {
     useSpawnHome()
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: work } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: work } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
     return { cfg, work }
   }
 
@@ -1960,7 +1792,7 @@ describe('collision ladder: cwd guard', () => {
       ...calls,
       spawnQueue: [
         cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision()),
-        cannedOk<StubSpawnResult>({ instance_id: 'cscb_C' }),
+        cannedOk<StubSpawnResult>({ instance_id: 'cscb_c' }),
       ],
       getResult: row,
       ...extra,
@@ -1969,25 +1801,25 @@ describe('collision ladder: cwd guard', () => {
 
   /** The ladder's line for a row of `C` in `elsewhere` read `state`. */
   const mismatchLine = (elsewhere: string, work: string, state: string) =>
-    `spawnForPersona: ${renderPersonaRef('C', 'C')} row cwd=${elsewhere} differs from working_directory=${work} (state=${state}) — replacing the row by a reuse spawn of the same id; nothing is deleted`
+    `spawnForPersona: ${renderPersonaRef('c', 'c')} row cwd=${elsewhere} differs from working_directory=${work} (state=${state}) — replacing the row by a reuse spawn of the same id; nothing is deleted`
 
   test.each([...AGENT_DIRECTOR_DEAD_STATES])('state=%s, row cwd another existing directory → one reuse spawn of the same id in the persona\'s directory; no kill, delete, resume or reconnect', async (state) => {
     const { cfg, work } = guardConfig()
     const elsewhere = fixtureSubdir('elsewhere')
     const calls = newLadderCalls()
-    installCollision(personaRow(cfg, 'C', { state, cwd: elsewhere }), calls)
+    installCollision(personaRow(cfg, 'c', { state, cwd: elsewhere }), calls)
 
     let result!: Awaited<ReturnType<typeof spawnForPersona>>
     const errLog = await withCapturedErr(async () => {
-      result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+      result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     })
 
-    expect(result).toEqual({ key: 'C', action: 'spawned' })
+    expect(result).toEqual({ key: 'c', action: 'spawned' })
     expect([calls.killCalls, calls.deleteCalls]).toEqual([[], []])
     // The colliding plain spawn, then exactly one reuse spawn of the same id, in the persona's directory.
     expect(calls.spawnCalls.map((call) => [call.instance_id, call.reuse_finished, call.cwd])).toEqual([
-      ['cscb_C', undefined, work],
-      ['cscb_C', true, work],
+      ['cscb_c', undefined, work],
+      ['cscb_c', true, work],
     ])
     // Never resumed, reconnected or reconciled-then-resumed.
     expect(calls.resumeCalls).toHaveLength(0)
@@ -2000,14 +1832,14 @@ describe('collision ladder: cwd guard', () => {
     const { cfg, work } = guardConfig()
     const elsewhere = fixtureSubdir('elsewhere')
     const calls = newLadderCalls()
-    installCollision(personaRow(cfg, 'C', { state, cwd: elsewhere }), calls)
+    installCollision(personaRow(cfg, 'c', { state, cwd: elsewhere }), calls)
 
     let result!: Awaited<ReturnType<typeof spawnForPersona>>
     const errLog = await withCapturedErr(async () => {
-      result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+      result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     })
 
-    expect(result).toEqual({ key: 'C', action: 'sequence-waiting' })
+    expect(result).toEqual({ key: 'c', action: 'sequence-waiting' })
     expect([calls.killCalls, calls.deleteCalls, calls.resumeCalls, calls.sendKeysCalls, calls.findMissingCalls]).toEqual([[], [], [], [], []])
     // Only the colliding plain spawn.
     expect(calls.spawnCalls).toHaveLength(1)
@@ -2026,11 +1858,11 @@ describe('collision ladder: cwd guard', () => {
     const { cfg } = guardConfig(link)
     const calls = newLadderCalls()
     // agent-director records the real path the spawn ran in.
-    installCollision(personaRow(cfg, 'C', { state, cwd: realpathSync(real) }), calls)
+    installCollision(personaRow(cfg, 'c', { state, cwd: realpathSync(real) }), calls)
 
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
 
-    expect(result).toEqual({ key: 'C', action })
+    expect(result).toEqual({ key: 'c', action })
     expect(calls.killCalls).toHaveLength(0)
     expect(calls.deleteCalls).toHaveLength(0)
     expect(calls.spawnCalls).toHaveLength(1)
@@ -2042,11 +1874,11 @@ describe('collision ladder: cwd guard', () => {
     const { cfg, work } = guardConfig()
     const absent = join(fixtureDir, 'never-created')
     const calls = newLadderCalls()
-    installCollision(personaRow(cfg, 'C', { state: 'ended', cwd: absent }), calls)
+    installCollision(personaRow(cfg, 'c', { state: 'ended', cwd: absent }), calls)
 
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
 
-    expect(result).toEqual({ key: 'C', action: 'spawned' })
+    expect(result).toEqual({ key: 'c', action: 'spawned' })
     expect([calls.killCalls, calls.deleteCalls, calls.resumeCalls]).toEqual([[], [], []])
     expect(calls.spawnCalls.map((call) => [call.reuse_finished, call.cwd])).toEqual([[undefined, work], [true, work]])
   })
@@ -2054,16 +1886,16 @@ describe('collision ladder: cwd guard', () => {
   test.each(['empty', 'absent'] as const)('a row with an %s cwd is a mismatch; the log prints cwd=<none>, never cwd=undefined', async (variant) => {
     const { cfg, work } = guardConfig()
     const calls = newLadderCalls()
-    const base = personaRow(cfg, 'C', { state: 'ended' })
+    const base = personaRow(cfg, 'c', { state: 'ended' })
     const { cwd: _cwd, ...withoutCwd } = base
     installCollision(variant === 'empty' ? { ...base, cwd: '' } : (withoutCwd as CannedGetResult), calls)
 
     let result!: Awaited<ReturnType<typeof spawnForPersona>>
     const errLog = await withCapturedErr(async () => {
-      result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+      result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     })
 
-    expect(result).toEqual({ key: 'C', action: 'spawned' })
+    expect(result).toEqual({ key: 'c', action: 'spawned' })
     expect([calls.killCalls, calls.deleteCalls, calls.resumeCalls]).toEqual([[], [], []])
     expect(calls.spawnCalls.map((call) => [call.reuse_finished, call.cwd])).toEqual([[undefined, work], [true, work]])
     expect(errLog).toContain(mismatchLine('<none>', work, 'ended'))
@@ -2094,14 +1926,14 @@ function labelConfig(
   const home = useSpawnHome()
   const configDir = fixtureSubdir('claude-config')
   const cfg = makeStandInPersonaConfig(
-    { C: { working_directory: fixtureSubdir('work'), claude_config_dir: configDir } },
+    { c: { working_directory: fixtureSubdir('work'), claude_config_dir: configDir } },
     fixtureDir,
     { agent_director_poll_interval_ms: 1, ...overrides },
   )
   return { cfg, home, configDir }
 }
 
-function installResumeEntry(entry: ResumeEntry, row: CannedGetResult, calls: LadderCalls, key = 'C'): StubClient {
+function installResumeEntry(entry: ResumeEntry, row: CannedGetResult, calls: LadderCalls, key = 'c'): StubClient {
   const state = entry.split(' ')[0] as 'ended' | 'missing' | 'waiting' | 'working'
   if (state === 'working') _setWaitForWaitingTimeoutMs(30)
   return installStub({
@@ -2132,7 +1964,7 @@ describe('collision ladder: config_dir guard before resume', () => {
 
   /** The row's labels for `variant`. */
   function labelsFor(variant: LabelVariant, cfg: PersonaConfig, home: string): Record<string, string> {
-    const base = { ...personaRow(cfg, 'C').labels }
+    const base = { ...personaRow(cfg, 'c').labels }
     switch (variant) {
       case 'matching':
         return base
@@ -2153,18 +1985,18 @@ describe('collision ladder: config_dir guard before resume', () => {
     const expectedLabel = personaConfigDirLabelValue(configDir, home)
     const labels = labelsFor(variant, cfg, home)
     const calls = newLadderCalls()
-    installResumeEntry(entry, personaRow(cfg, 'C', { labels }), calls)
+    installResumeEntry(entry, personaRow(cfg, 'c', { labels }), calls)
     const dead = entry.includes('dead session')
 
     let result!: Awaited<ReturnType<typeof spawnForPersona>>
     const errLog = await withCapturedErr(async () => {
-      result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+      result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     })
 
     if (variant === 'matching') {
       // Resumed as before the guard existed.
-      expect(result).toEqual({ key: 'C', action: 'resumed' })
-      expect(calls.resumeCalls.map((r) => r.instance_id)).toEqual(['cscb_C'])
+      expect(result).toEqual({ key: 'c', action: 'resumed' })
+      expect(calls.resumeCalls.map((r) => r.instance_id)).toEqual(['cscb_c'])
       expect(calls.deleteCalls).toHaveLength(0)
       expect(calls.spawnCalls).toHaveLength(1)
       expect(errLog).not.toContain('config_dir label')
@@ -2179,12 +2011,12 @@ describe('collision ladder: config_dir guard before resume', () => {
     // follows, carrying the current label and CLAUDE_CONFIG_DIR.
     expect([calls.resumeCalls, calls.killCalls, calls.deleteCalls]).toEqual([[], [], []])
     if (dead && entry.startsWith('waiting')) {
-      expect(result).toEqual({ key: 'C', action: 'sequence-waiting' })
+      expect(result).toEqual({ key: 'c', action: 'sequence-waiting' })
       expect(calls.spawnCalls).toHaveLength(1)
     } else {
-      expect(result).toEqual({ key: 'C', action: 'spawned' })
+      expect(result).toEqual({ key: 'c', action: 'spawned' })
       expect(calls.spawnCalls.map((call) => call.reuse_finished)).toEqual([undefined, true])
-      expect(calls.spawnCalls[1].label).toEqual(['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=C', `config_dir=${expectedLabel}`])
+      expect(calls.spawnCalls[1].label).toEqual(['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=c', `config_dir=${expectedLabel}`])
       expect(calls.spawnCalls[1].extra_env?.['CLAUDE_CONFIG_DIR']).toBe(configDir)
     }
     // A fresh spawn, not amnesia: no transcript diagnosis, record or notice.
@@ -2192,7 +2024,7 @@ describe('collision ladder: config_dir guard before resume', () => {
     expect(log).not.toContain(JSONL_TRANSCRIPT_LOST_ENTRY_CLASS)
     expect(log).not.toContain(JSONL_DIAGNOSIS_INCONCLUSIVE_ENTRY_CLASS)
     expect(notices).toHaveLength(0)
-    const ref = renderPersonaRef('C', 'C')
+    const ref = renderPersonaRef('c', 'c')
     if (variant === 'missing') {
       expect(errLog).toContain(
         `spawnForPersona: ${ref} config_dir label missing (label absent, now=${expectedLabel} for claude_config_dir=${configDir}) — not resuming; replacing its row by a reuse spawn of the same id`,
@@ -2220,21 +2052,21 @@ describe('collision ladder: config_dir guard before resume', () => {
         real = linkClaudeDir(home)
       }
       const cfg = makeStandInPersonaConfig(
-        { C: { working_directory: fixtureSubdir('work'), claude_config_dir: configDir } },
+        { c: { working_directory: fixtureSubdir('work'), claude_config_dir: configDir } },
         fixtureDir,
         { agent_director_poll_interval_ms: 1 },
       )
-      const labels = { ...personaRow(cfg, 'C').labels, config_dir: configDirLabelValue(real) }
+      const labels = { ...personaRow(cfg, 'c').labels, config_dir: configDirLabelValue(real) }
       const calls = newLadderCalls()
-      installResumeEntry('ended', personaRow(cfg, 'C', { labels }), calls)
+      installResumeEntry('ended', personaRow(cfg, 'c', { labels }), calls)
 
       let result!: Awaited<ReturnType<typeof spawnForPersona>>
       const errLog = await withCapturedErr(async () => {
-        result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+        result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
       })
 
-      expect(result).toEqual({ key: 'C', action: 'resumed' })
-      expect(calls.resumeCalls.map((r) => r.instance_id)).toEqual(['cscb_C'])
+      expect(result).toEqual({ key: 'c', action: 'resumed' })
+      expect(calls.resumeCalls.map((r) => r.instance_id)).toEqual(['cscb_c'])
       expect(calls.killCalls).toHaveLength(0)
       expect(calls.deleteCalls).toHaveLength(0)
       expect(calls.spawnCalls).toHaveLength(1)
@@ -2248,12 +2080,12 @@ describe('collision ladder: config_dir guard before resume', () => {
     installStub({
       ...calls,
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
-      getResult: personaRow(cfg, 'C', { state: 'waiting', labels: labelsFor('changed', cfg, home) }),
+      getResult: personaRow(cfg, 'c', { state: 'waiting', labels: labelsFor('changed', cfg, home) }),
     })
 
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
 
-    expect(result).toEqual({ key: 'C', action: 'reconnected' })
+    expect(result).toEqual({ key: 'c', action: 'reconnected' })
     expect(calls.sendKeysCalls.map((s) => s.text)).toEqual([`/mcp reconnect ${MCP_SERVER_NAME}`])
     expect(calls.killCalls).toHaveLength(0)
     expect(calls.deleteCalls).toHaveLength(0)
@@ -2267,20 +2099,20 @@ describe('collision ladder: config_dir guard before resume', () => {
       ...calls,
       spawnQueue: [
         cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision()),
-        cannedOk<StubSpawnResult>({ instance_id: 'cscb_C' }),
+        cannedOk<StubSpawnResult>({ instance_id: 'cscb_c' }),
       ],
-      getResult: personaRow(cfg, 'C', { state: 'ended', labels: labelsFor('changed', cfg, home) }),
+      getResult: personaRow(cfg, 'c', { state: 'ended', labels: labelsFor('changed', cfg, home) }),
     })
 
     let result!: Awaited<ReturnType<typeof spawnForPersona>>
     const errLog = await withCapturedErr(async () => {
-      result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+      result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     })
 
-    expect(result).toEqual({ key: 'C', action: 'spawned' })
+    expect(result).toEqual({ key: 'c', action: 'spawned' })
     expect([calls.resumeCalls, calls.killCalls, calls.deleteCalls]).toEqual([[], [], []])
     expect(calls.spawnCalls.map((call) => call.reuse_finished)).toEqual([undefined, true])
-    expect(errLog).toContain(`resume_enabled=false for ${renderPersonaRef('C', 'C')} — not resuming; replacing its row by a reuse spawn of the same id`)
+    expect(errLog).toContain(`resume_enabled=false for ${renderPersonaRef('c', 'c')} — not resuming; replacing its row by a reuse spawn of the same id`)
     expect(errLog).not.toContain('config_dir label')
   })
 
@@ -2294,12 +2126,12 @@ describe('collision ladder: config_dir guard before resume', () => {
     const work = fixtureSubdir('work')
     const earlier = fixtureSubdir('top-level-config')
     const later = fixtureSubdir('persona-config')
-    const before = makeStandInPersonaConfig({ C: { working_directory: work } }, fixtureDir, { claude_config_dir: earlier })
-    expect(personaOf(before, 'C').claude_config_dir).toBe(earlier) // inherited
-    const after = makeStandInPersonaConfig({ C: { working_directory: work, claude_config_dir: later } }, fixtureDir, { claude_config_dir: earlier })
-    expect(personaOf(after, 'C').claude_config_dir).toBe(later) // overridden
+    const before = makeStandInPersonaConfig({ c: { working_directory: work } }, fixtureDir, { claude_config_dir: earlier })
+    expect(personaOf(before, 'c').claude_config_dir).toBe(earlier) // inherited
+    const after = makeStandInPersonaConfig({ c: { working_directory: work, claude_config_dir: later } }, fixtureDir, { claude_config_dir: earlier })
+    expect(personaOf(after, 'c').claude_config_dir).toBe(later) // overridden
     // The row a spawn under the earlier configuration left behind.
-    const row = personaRow(before, 'C', { state: 'ended' })
+    const row = personaRow(before, 'c', { state: 'ended' })
     expect(row.labels['config_dir']).toBe(personaConfigDirLabelValue(earlier, home))
 
     // Control: under the unchanged configuration the same row resumes.
@@ -2309,7 +2141,7 @@ describe('collision ladder: config_dir guard before resume', () => {
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
       getResult: row,
     })
-    expect(await spawnForPersona(personaOf(before, 'C'), before)).toEqual({ key: 'C', action: 'resumed' })
+    expect(await spawnForPersona(personaOf(before, 'c'), before)).toEqual({ key: 'c', action: 'resumed' })
     expect(controlResume).toHaveLength(1)
     resetClientForTests()
 
@@ -2322,19 +2154,19 @@ describe('collision ladder: config_dir guard before resume', () => {
       resumeCalls,
       spawnQueue: [
         cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision()),
-        cannedOk<StubSpawnResult>({ instance_id: 'cscb_C' }),
+        cannedOk<StubSpawnResult>({ instance_id: 'cscb_c' }),
       ],
       getResult: row,
     })
 
-    const result = await spawnForPersona(personaOf(after, 'C'), after)
+    const result = await spawnForPersona(personaOf(after, 'c'), after)
 
-    expect(result).toEqual({ key: 'C', action: 'spawned' })
+    expect(result).toEqual({ key: 'c', action: 'spawned' })
     expect(resumeCalls).toHaveLength(0)
     expect(deleteCalls).toEqual([])
-    expect(spawnCalls.map((call) => [call.instance_id, call.reuse_finished])).toEqual([['cscb_C', undefined], ['cscb_C', true]])
+    expect(spawnCalls.map((call) => [call.instance_id, call.reuse_finished])).toEqual([['cscb_c', undefined], ['cscb_c', true]])
     expect(spawnCalls[1].extra_env?.['CLAUDE_CONFIG_DIR']).toBe(later)
-    expect(spawnCalls[1].label).toEqual(['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=C', configDirLabelFor(later)])
+    expect(spawnCalls[1].label).toEqual(['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=c', configDirLabelFor(later)])
     expect(spawnCalls[1].label).not.toContain(configDirLabelFor(earlier))
   })
 })
@@ -2353,35 +2185,35 @@ describe('collision ladder: config_dir guard before resume', () => {
 // ---------------------------------------------------------------------------
 
 describe('collision ladder: Start Values guard before resume', () => {
-  /** Persona `C` with `values`, a real working directory and a real per-persona claude_config_dir; `overrides` go to the server-wide settings. */
+  /** Persona `c` with `values`, a real working directory and a real per-persona claude_config_dir; `overrides` go to the server-wide settings. */
   function valuesConfig(values: StartValues, overrides: Partial<Omit<PersonaConfig, 'personas'>> = {}): PersonaConfig {
     useSpawnHome()
     return makeStandInPersonaConfig(
-      { C: { working_directory: fixtureSubdir('work'), claude_config_dir: fixtureSubdir('claude-config'), ...values } },
+      { c: { working_directory: fixtureSubdir('work'), claude_config_dir: fixtureSubdir('claude-config'), ...values } },
       fixtureDir,
       { agent_director_poll_interval_ms: 1, ...overrides },
     )
   }
 
-  /** `C`'s row holding a conversation, its Start Labels written from `rowValues`; `overrides` win. */
+  /** `c`'s row holding a conversation, its Start Labels written from `rowValues`; `overrides` win. */
   function conversationRow(cfg: PersonaConfig, rowValues: StartValues, overrides: PersonaGetResultOverrides = {}): CannedGetResult {
-    return personaRow(cfg, 'C', { session_id: ROW_SESSION_ID, labels: { ...personaRow(cfg, 'C').labels, ...startLabelsOf(rowValues) }, ...overrides })
+    return personaRow(cfg, 'c', { session_id: ROW_SESSION_ID, labels: { ...personaRow(cfg, 'c').labels, ...startLabelsOf(rowValues) }, ...overrides })
   }
 
-  /** One launch of `C` at the start pass, over `entry` meeting `row`: its result, its calls, its lines and startup-errors.log. */
+  /** One launch of `c` at the start pass, over `entry` meeting `row`: its result, its calls, its lines and startup-errors.log. */
   async function launchOver(entry: ResumeEntry, cfg: PersonaConfig, row: CannedGetResult) {
     const readLog = captureStartupErrors()
     const calls = newLadderCalls()
     installResumeEntry(entry, row, calls)
     let result!: SpawnPersonaResult
     const errLog = await withCapturedErr(async () => {
-      result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+      result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     })
     return { result, calls, lines: errLog.split('\n'), log: readLog() }
   }
 
   /**
-   * `C`'s row was replaced for Start Values differing by `differing`, as a
+   * `c`'s row was replaced for Start Values differing by `differing`, as a
    * `config_dir` mismatch replaces it: never resumed; on the dead-session
    * `waiting` entry the sequence first, on every other one reuse spawn of the
    * same id whose labels and arguments are the colliding plain spawn's (both
@@ -2398,18 +2230,18 @@ describe('collision ladder: Start Values guard before resume', () => {
     models: ReadonlyArray<string | undefined>,
   ): void {
     const { result, calls, lines, log } = launched
-    const persona = personaOf(cfg, 'C')
-    const ref = renderPersonaRef('C', 'C')
+    const persona = personaOf(cfg, 'c')
+    const ref = renderPersonaRef('c', 'c')
     expect([calls.resumeCalls, calls.killCalls, calls.deleteCalls]).toEqual([[], [], []])
     if (entry === 'waiting (dead session)') {
-      expect(result).toEqual({ key: 'C', action: 'sequence-waiting' })
+      expect(result).toEqual({ key: 'c', action: 'sequence-waiting' })
       expect(calls.spawnCalls).toHaveLength(1)
     } else {
-      expect(result).toEqual({ key: 'C', action: 'spawned' })
+      expect(result).toEqual({ key: 'c', action: 'spawned' })
       expect(calls.spawnCalls.map((call) => call.reuse_finished)).toEqual([undefined, true])
       const [plain, reuse] = calls.spawnCalls as [SpawnParams, SpawnParams]
       expect(startLabelsIn(reuse.label)).toEqual(startValueLabels(persona))
-      expect([reuse.label, reuse.agent_args]).toEqual([plain.label, buildStartAgentArgs(cfg, persona)])
+      expect([reuse.label, reuse.agent_args]).toEqual([plain.label, buildPersonaAgentArgs(persona.key, cfg, resolveServerStateDir(), persona)])
     }
     const fresh = freshStartLinesIn(lines, ref)
     expect(fresh).toEqual([freshStartLine(ref, differing)])
@@ -2420,12 +2252,12 @@ describe('collision ladder: Start Values guard before resume', () => {
     assertNoLeak({ lines, log })
   }
 
-  /** `C`'s row was resumed as before the guard existed, with no Fresh-Start Line. */
+  /** `c`'s row was resumed as before the guard existed, with no Fresh-Start Line. */
   function expectResumed(launched: Awaited<ReturnType<typeof launchOver>>): void {
-    expect(launched.result).toEqual({ key: 'C', action: 'resumed' })
-    expect(launched.calls.resumeCalls.map((r) => r.instance_id)).toEqual(['cscb_C'])
+    expect(launched.result).toEqual({ key: 'c', action: 'resumed' })
+    expect(launched.calls.resumeCalls.map((r) => r.instance_id)).toEqual(['cscb_c'])
     expect([launched.calls.spawnCalls.length, launched.calls.killCalls, launched.calls.deleteCalls]).toEqual([1, [], []])
-    expect(freshStartLinesIn(launched.lines, renderPersonaRef('C', 'C'))).toEqual([])
+    expect(freshStartLinesIn(launched.lines, renderPersonaRef('c', 'c'))).toEqual([])
     assertNoLeak({ lines: launched.lines, log: launched.log })
   }
 
@@ -2492,11 +2324,11 @@ describe('collision ladder: Start Values guard before resume', () => {
   ])('%s, with Start Labels that differ: the earlier reason decides; no Fresh-Start Line', async (_label, overrides, relabel, reasonLine) => {
     const cfg = valuesConfig({ model: 'Jerboa' }, overrides)
     const row = conversationRow(cfg, { model: 'Kinkajou' })
-    const ref = renderPersonaRef('C', 'C')
+    const ref = renderPersonaRef('c', 'c')
 
     const { result, calls, lines, log } = await launchOver('ended', cfg, { ...row, labels: relabel(row.labels) })
 
-    expect(result).toEqual({ key: 'C', action: 'spawned' })
+    expect(result).toEqual({ key: 'c', action: 'spawned' })
     expect(calls.spawnCalls.map((call) => call.reuse_finished)).toEqual([undefined, true])
     expect([calls.resumeCalls, calls.killCalls, calls.deleteCalls]).toEqual([[], [], []])
     expect(lines.filter((line) => line.includes(reasonLine(ref)))).toHaveLength(1)
@@ -2533,7 +2365,7 @@ describe('AD pre-trust ownership', () => {
     events: LaunchEvent[]
   }
 
-  const spawnC = (cfg: PersonaConfig) => spawnForPersona(personaOf(cfg, 'C'), cfg)
+  const spawnC = (cfg: PersonaConfig) => spawnForPersona(personaOf(cfg, 'c'), cfg)
 
   /**
    * One row per way a ladder reaches agent-director: a fresh spawn, a resume
@@ -2544,24 +2376,24 @@ describe('AD pre-trust ownership', () => {
     ['fresh spawn', {
       install: (_cfg, calls) => installStub({ ...calls }),
       launch: spawnC,
-      expected: { key: 'C', action: 'spawned' },
+      expected: { key: 'c', action: 'spawned' },
       events: ['spawn'],
     }],
     ['resume of an ended row', {
-      install: (cfg, calls) => installResumeEntry('ended', personaRow(cfg, 'C'), calls),
+      install: (cfg, calls) => installResumeEntry('ended', personaRow(cfg, 'c'), calls),
       launch: spawnC,
-      expected: { key: 'C', action: 'resumed' },
+      expected: { key: 'c', action: 'resumed' },
       events: ['spawn', 'resume'],
     }],
     ['dead-session recovery from a waiting row that resumes', {
-      install: (cfg, calls) => installResumeEntry('waiting (dead session)', personaRow(cfg, 'C'), calls),
+      install: (cfg, calls) => installResumeEntry('waiting (dead session)', personaRow(cfg, 'c'), calls),
       launch: spawnC,
-      expected: { key: 'C', action: 'resumed' },
+      expected: { key: 'c', action: 'resumed' },
       events: ['spawn', 'resume'],
     }],
     ['restart launchSession adapter, resume of an ended row', {
-      install: (cfg, calls) => installResumeEntry('ended', personaRow(cfg, 'C'), calls),
-      launch: (cfg) => launchSession('C', cfg),
+      install: (cfg, calls) => installResumeEntry('ended', personaRow(cfg, 'c'), calls),
+      launch: (cfg) => launchSession('c', cfg),
       // counted once its row reports in.
       expected: LAUNCH_RESUMED_UNREPORTED,
       events: ['spawn', 'resume'],
@@ -2572,13 +2404,13 @@ describe('AD pre-trust ownership', () => {
           ...calls,
           spawnQueue: [
             cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision()),
-            cannedOk<StubSpawnResult>({ instance_id: 'cscb_C' }),
+            cannedOk<StubSpawnResult>({ instance_id: 'cscb_c' }),
           ],
-          getResult: personaRow(cfg, 'C', { state: 'ended' }),
+          getResult: personaRow(cfg, 'c', { state: 'ended' }),
           resumeError: errJsonlMissing(),
         }),
       launch: spawnC,
-      expected: { key: 'C', action: 'fresh-after-inconclusive-amnesia' },
+      expected: { key: 'c', action: 'fresh-after-inconclusive-amnesia' },
       events: ['spawn', 'resume', 'spawn'],
     }],
   ]
@@ -2616,7 +2448,7 @@ const GUARD_INSTANCE = `${PERSONA_INSTANCE_ID_PREFIX}${GUARD_KEY}`
 describe('prompt suggestions off on every launch', () => {
   type SpawnResult = import('agent-director').SpawnResult
   const collision = () => cannedErr<SpawnResult>(errInstanceIdCollision())
-  const spawnOk = () => cannedOk<StubSpawnResult>({ instance_id: 'cscb_C' })
+  const spawnOk = () => cannedOk<StubSpawnResult>({ instance_id: 'cscb_c' })
 
   /** The env var and value every persona launch must run with, written out here, not taken from src. */
   const VAR = 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION'
@@ -2632,12 +2464,12 @@ describe('prompt suggestions off on every launch', () => {
     resumes: number
   }
 
-  const spawned = { key: 'C', action: 'spawned' } as const
-  const resumed = { key: 'C', action: 'resumed' } as const
+  const spawned = { key: 'c', action: 'spawned' } as const
+  const resumed = { key: 'c', action: 'resumed' } as const
 
   /** A stub whose first spawn collides with an ended row and whose resume rejects with `resumeError`. */
   function installResumeRejects(cfg: PersonaConfig, calls: LadderCalls, resumeError: Error): StubClient {
-    return installStub({ ...calls, spawnQueue: [collision(), spawnOk()], getResult: personaRow(cfg, 'C', { state: 'ended' }), resumeError })
+    return installStub({ ...calls, spawnQueue: [collision(), spawnOk()], getResult: personaRow(cfg, 'c', { state: 'ended' }), resumeError })
   }
 
   /**
@@ -2652,35 +2484,35 @@ describe('prompt suggestions off on every launch', () => {
    */
   const ENV_PATHS: Array<[string, EnvPath]> = [
     ['fresh spawn', { install: (_cfg, calls) => installStub({ ...calls }), expected: spawned, spawns: 1, resumes: 0 }],
-    ['resume of an ended row', { install: (cfg, calls) => installResumeEntry('ended', personaRow(cfg, 'C'), calls), expected: resumed, spawns: 1, resumes: 1 }],
-    ['resume of a missing row', { install: (cfg, calls) => installResumeEntry('missing', personaRow(cfg, 'C'), calls), expected: resumed, spawns: 1, resumes: 1 }],
+    ['resume of an ended row', { install: (cfg, calls) => installResumeEntry('ended', personaRow(cfg, 'c'), calls), expected: resumed, spawns: 1, resumes: 1 }],
+    ['resume of a missing row', { install: (cfg, calls) => installResumeEntry('missing', personaRow(cfg, 'c'), calls), expected: resumed, spawns: 1, resumes: 1 }],
     ['dead-session recovery from a waiting row', {
-      install: (cfg, calls) => installResumeEntry('waiting (dead session)', personaRow(cfg, 'C'), calls),
+      install: (cfg, calls) => installResumeEntry('waiting (dead session)', personaRow(cfg, 'c'), calls),
       expected: resumed, spawns: 1, resumes: 1,
     }],
     ['dead-session recovery from a working row', {
-      install: (cfg, calls) => installResumeEntry('working (dead session)', personaRow(cfg, 'C'), calls),
+      install: (cfg, calls) => installResumeEntry('working (dead session)', personaRow(cfg, 'c'), calls),
       expected: resumed, spawns: 1, resumes: 1,
     }],
     ['restart relaunch (launchSession), resume of an ended row', {
-      install: (cfg, calls) => installResumeEntry('ended', personaRow(cfg, 'C'), calls),
-      launch: (cfg) => launchSession('C', cfg),
+      install: (cfg, calls) => installResumeEntry('ended', personaRow(cfg, 'c'), calls),
+      launch: (cfg) => launchSession('c', cfg),
       expected: LAUNCH_RESUMED_UNREPORTED, spawns: 1, resumes: 1,
     }],
     ['resume_enabled false: a reuse spawn of the same id', {
       config: { resume_enabled: false },
-      install: (cfg, calls) => installStub({ ...calls, spawnQueue: [collision(), spawnOk()], getResult: personaRow(cfg, 'C', { state: 'ended' }) }),
+      install: (cfg, calls) => installStub({ ...calls, spawnQueue: [collision(), spawnOk()], getResult: personaRow(cfg, 'c', { state: 'ended' }) }),
       expected: spawned, spawns: 2, resumes: 0,
     }],
     ['ended row in another directory (cwd mismatch): a reuse spawn of the same id', {
       install: (cfg, calls) =>
-        installStub({ ...calls, spawnQueue: [collision(), spawnOk()], getResult: personaRow(cfg, 'C', { state: 'ended', cwd: fixtureSubdir('elsewhere') }) }),
+        installStub({ ...calls, spawnQueue: [collision(), spawnOk()], getResult: personaRow(cfg, 'c', { state: 'ended', cwd: fixtureSubdir('elsewhere') }) }),
       expected: spawned, spawns: 2, resumes: 0,
     }],
     ['ended row with a changed config_dir label: a reuse spawn of the same id', {
       install: (cfg, calls) => {
-        const labels = { ...personaRow(cfg, 'C').labels, config_dir: personaConfigDirLabelValue(fixtureSubdir('earlier-config'), ladderHome()) }
-        return installResumeEntry('ended', personaRow(cfg, 'C', { labels }), calls)
+        const labels = { ...personaRow(cfg, 'c').labels, config_dir: personaConfigDirLabelValue(fixtureSubdir('earlier-config'), ladderHome()) }
+        return installResumeEntry('ended', personaRow(cfg, 'c', { labels }), calls)
       },
       expected: spawned, spawns: 2, resumes: 0,
     }],
@@ -2690,7 +2522,7 @@ describe('prompt suggestions off on every launch', () => {
     }],
     ['resume ErrJsonlMissing: the reuse spawn after its diagnosis (fresh after amnesia)', {
       install: (cfg, calls) => installResumeRejects(cfg, calls, errJsonlMissing()),
-      expected: { key: 'C', action: 'fresh-after-inconclusive-amnesia' }, spawns: 2, resumes: 1,
+      expected: { key: 'c', action: 'fresh-after-inconclusive-amnesia' }, spawns: 2, resumes: 1,
     }],
     ['resume ErrNoSessionId: the reuse spawn', {
       install: (cfg, calls) => installResumeRejects(cfg, calls, errNoSessionId()),
@@ -2710,14 +2542,14 @@ describe('prompt suggestions off on every launch', () => {
 
     let result: unknown
     await withCapturedErr(async () => {
-      result = await (path.launch ?? ((c: PersonaConfig) => spawnForPersona(personaOf(c, 'C'), c)))(cfg)
+      result = await (path.launch ?? ((c: PersonaConfig) => spawnForPersona(personaOf(c, 'c'), c)))(cfg)
     })
 
     expect(result).toEqual(path.expected)
     expect(calls.spawnCalls).toHaveLength(path.spawns)
     expect(calls.resumeCalls).toHaveLength(path.resumes)
     for (const params of calls.spawnCalls) expect(params.extra_env?.[VAR]).toBe(OFF)
-    for (const params of calls.resumeCalls) expect(params).toEqual({ instance_id: 'cscb_C' })
+    for (const params of calls.resumeCalls) expect(params).toEqual({ instance_id: 'cscb_c' })
   })
 
   test('a row this version spawned resumes with it: agent-director restores the env stored at the spawn', async () => {
@@ -2745,12 +2577,12 @@ describe('prompt suggestions off on every launch', () => {
     // First launch: a fresh spawn creates the row.
     modelStoredEnv(installStub({ ...newLadderCalls() }))
     await withCapturedErr(async () => {
-      expect(await spawnForPersona(personaOf(cfg, 'C'), cfg)).toEqual(spawned)
+      expect(await spawnForPersona(personaOf(cfg, 'c'), cfg)).toEqual(spawned)
     })
     // The row ends; the next launch meets it and resumes it.
-    modelStoredEnv(installResumeEntry('ended', personaRow(cfg, 'C'), newLadderCalls()))
+    modelStoredEnv(installResumeEntry('ended', personaRow(cfg, 'c'), newLadderCalls()))
     await withCapturedErr(async () => {
-      expect(await spawnForPersona(personaOf(cfg, 'C'), cfg)).toEqual(resumed)
+      expect(await spawnForPersona(personaOf(cfg, 'c'), cfg)).toEqual(resumed)
     })
 
     expect(launches.map((l) => l.call)).toEqual(['spawn', 'spawn', 'resume'])
@@ -2782,11 +2614,11 @@ describe('launchSession: the relaunch gate (canLaunch)', () => {
 
     let result: LaunchSessionResult | undefined
     const errLog = await withCapturedErr(async () => {
-      result = await launchSession('C', f.cfg, { canLaunch: (key) => (asked.push(key), false) })
+      result = await launchSession('c', f.cfg, { canLaunch: (key) => (asked.push(key), false) })
     })
 
     expect(result).toBe('skipped')
-    expect(asked).toEqual(['C'])
+    expect(asked).toEqual(['c'])
     expect(f.events).toEqual([])
     expect(f.calls).toEqual(newLadderCalls())
     expect(notices).toEqual([])
@@ -2799,12 +2631,12 @@ describe('launchSession: the relaunch gate (canLaunch)', () => {
 
     let result: LaunchSessionResult | undefined
     await withCapturedErr(async () => {
-      result = await launchSession('C', f.cfg, { canLaunch: () => true })
+      result = await launchSession('c', f.cfg, { canLaunch: () => true })
     })
 
     expect(result).toBe(true)
     expect(f.events).toEqual(['spawn'])
-    expect(f.calls.spawnCalls.map((p) => p.instance_id)).toEqual(['cscb_C'])
+    expect(f.calls.spawnCalls.map((p) => p.instance_id)).toEqual(['cscb_c'])
   })
 
   // The gate is asked first (a key a confirmed apply removed is
@@ -3009,7 +2841,7 @@ describe('next launch: the applied values at launch time (next-launch rows)', ()
       [GUARD_INSTANCE, true],
     ])
     const persona = personaOf(after, GUARD_KEY)
-    expect([startLabelsIn(second.spawnCalls[1]!.label), second.spawnCalls[1]!.agent_args]).toEqual([startValueLabels(persona), buildStartAgentArgs(after, persona)])
+    expect([startLabelsIn(second.spawnCalls[1]!.label), second.spawnCalls[1]!.agent_args]).toEqual([startValueLabels(persona), buildPersonaAgentArgs(persona.key, after, resolveServerStateDir(), persona)])
     const ref = renderPersonaRef(GUARD_NAME, GUARD_KEY)
     const lines = errLog.split('\n')
     expect(freshStartLinesIn(lines, ref)).toEqual([freshStartLine(ref, [MODEL_LABEL_KEY, EFFORT_LABEL_KEY])])
@@ -3025,7 +2857,7 @@ describe('next launch: the applied values at launch time (next-launch rows)', ()
 
 describe('spawnForPersona: fixed instance ID and one launch in flight per persona', () => {
   test('the same persona spawned twice in turn: both spawns use cscb_<key>; the second meets ErrInstanceIdCollision and resolves through the ladder', async () => {
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const getCalls: import('agent-director').GetParams[] = []
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
@@ -3034,113 +2866,113 @@ describe('spawnForPersona: fixed instance ID and one launch in flight per person
       getCalls,
       sendKeysCalls,
       spawnQueue: [
-        cannedOk<StubSpawnResult>({ instance_id: 'cscb_C' }),
+        cannedOk<StubSpawnResult>({ instance_id: 'cscb_c' }),
         cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision()),
       ],
-      getResult: personaRow(cfg, 'C', { state: 'waiting' }),
+      getResult: personaRow(cfg, 'c', { state: 'waiting' }),
     })
 
-    const first = await spawnForPersona(personaOf(cfg, 'C'), cfg)
-    const second = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const first = await spawnForPersona(personaOf(cfg, 'c'), cfg)
+    const second = await spawnForPersona(personaOf(cfg, 'c'), cfg)
 
-    expect(first).toEqual({ key: 'C', action: 'spawned' })
-    expect(second).toEqual({ key: 'C', action: 'reconnected' })
+    expect(first).toEqual({ key: 'c', action: 'spawned' })
+    expect(second).toEqual({ key: 'c', action: 'reconnected' })
     // No second instance ID is ever requested.
-    expect(spawnCalls.map((p) => p.instance_id)).toEqual(['cscb_C', 'cscb_C'])
-    expect(getCalls.map((g) => g.instance_id)).toEqual(Array(4).fill('cscb_C'))
+    expect(spawnCalls.map((p) => p.instance_id)).toEqual(['cscb_c', 'cscb_c'])
+    expect(getCalls.map((g) => g.instance_id)).toEqual(Array(4).fill('cscb_c'))
     expect(sendKeysCalls.map((s) => s.text)).toEqual([`/mcp reconnect ${MCP_SERVER_NAME}`])
   })
 
   test('two overlapping calls for one persona make exactly one spawn and both get the same result', async () => {
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     const held = holdSpawns(installStub({}))
-    const persona = personaOf(cfg, 'C')
+    const persona = personaOf(cfg, 'c')
 
     let results!: Awaited<ReturnType<typeof spawnForPersona>>[]
     const errLog = await withCapturedErr(async () => {
       const a = spawnForPersona(persona, cfg)
       const b = spawnForPersona(persona, cfg)
-      await held.entered('cscb_C')
-      held.release('cscb_C')
+      await held.entered('cscb_c')
+      held.release('cscb_c')
       results = await Promise.all([a, b])
     })
 
     expect(held.calls).toHaveLength(1)
-    expect(results[0]).toEqual({ key: 'C', action: 'spawned' })
+    expect(results[0]).toEqual({ key: 'c', action: 'spawned' })
     expect(results[1]).toBe(results[0])
-    expect(errLog).toContain(`spawnForPersona: launch already in flight for ${renderPersonaRef('C', 'C')} — joining it`)
+    expect(errLog).toContain(`spawnForPersona: launch already in flight for ${renderPersonaRef('c', 'c')} — joining it`)
   })
 
   test('a launchSession for K issued while startupSessionManager is launching K joins that launch: one spawn in total', async () => {
     captureStartupErrors()
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     const held = holdSpawns(installStub({}))
 
     const start = startupSessionManager(cfg, { concurrency: 1 })
-    await held.entered('cscb_C')
-    const restart = launchSession('C', cfg)
-    held.release('cscb_C')
+    await held.entered('cscb_c')
+    const restart = launchSession('c', cfg)
+    held.release('cscb_c')
     const [startResult, launched] = await Promise.all([start, restart])
 
     expect(held.calls).toHaveLength(1)
     expect(launched).toBe(true)
-    expect(startResult.perPersona).toEqual([{ key: 'C', action: 'spawned' }])
+    expect(startResult.perPersona).toEqual([{ key: 'c', action: 'spawned' }])
   })
 
   test('overlapping calls for two personas make one spawn each, and neither waits for the other', async () => {
-    const cfg = makeStandInPersonaConfig({ K: { working_directory: '/x/k' }, L: { working_directory: '/x/l' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ k: { working_directory: '/x/k' }, l: { working_directory: '/x/l' } }, fixtureDir)
     const held = holdSpawns(installStub({}))
 
-    const k = spawnForPersona(personaOf(cfg, 'K'), cfg)
-    const l = spawnForPersona(personaOf(cfg, 'L'), cfg)
+    const k = spawnForPersona(personaOf(cfg, 'k'), cfg)
+    const l = spawnForPersona(personaOf(cfg, 'l'), cfg)
     // L's spawn starts while K's is still held open.
-    await held.entered('cscb_K')
-    await held.entered('cscb_L')
+    await held.entered('cscb_k')
+    await held.entered('cscb_l')
     // L settles while K is still in flight.
-    held.release('cscb_L')
-    expect(await l).toEqual({ key: 'L', action: 'spawned' })
+    held.release('cscb_l')
+    expect(await l).toEqual({ key: 'l', action: 'spawned' })
     let kSettled = false
     void k.then(() => { kSettled = true })
     await settleNotices()
     expect(kSettled).toBe(false)
-    held.release('cscb_K')
-    expect(await k).toEqual({ key: 'K', action: 'spawned' })
+    held.release('cscb_k')
+    expect(await k).toEqual({ key: 'k', action: 'spawned' })
 
-    expect(held.calls.map((p) => p.instance_id).sort()).toEqual(['cscb_K', 'cscb_L'])
+    expect(held.calls.map((p) => p.instance_id).sort()).toEqual(['cscb_k', 'cscb_l'])
   })
 
   test('isLaunchInFlight is true for a persona only while its launch is unsettled; other keys stay false', async () => {
-    const cfg = makeStandInPersonaConfig({ K: { working_directory: '/x/k' }, L: { working_directory: '/x/l' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ k: { working_directory: '/x/k' }, l: { working_directory: '/x/l' } }, fixtureDir)
     const held = holdSpawns(installStub({}))
-    expect(isLaunchInFlight('K')).toBe(false)
+    expect(isLaunchInFlight('k')).toBe(false)
 
-    const k = spawnForPersona(personaOf(cfg, 'K'), cfg)
-    await held.entered('cscb_K')
-    expect(isLaunchInFlight('K')).toBe(true)
-    expect(isLaunchInFlight('L')).toBe(false)
+    const k = spawnForPersona(personaOf(cfg, 'k'), cfg)
+    await held.entered('cscb_k')
+    expect(isLaunchInFlight('k')).toBe(true)
+    expect(isLaunchInFlight('l')).toBe(false)
 
-    held.release('cscb_K')
-    expect(await k).toEqual({ key: 'K', action: 'spawned' })
-    expect(isLaunchInFlight('K')).toBe(false)
+    held.release('cscb_k')
+    expect(await k).toEqual({ key: 'k', action: 'spawned' })
+    expect(isLaunchInFlight('k')).toBe(false)
   })
 
   test.each(['success', 'failed', 'a throw'] as const)('after a launch settles (%s), the next call for the persona starts a new ladder', async (settlement) => {
     captureStartupErrors()
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const first =
       settlement === 'success'
-        ? cannedOk<StubSpawnResult>({ instance_id: 'cscb_C' })
+        ? cannedOk<StubSpawnResult>({ instance_id: 'cscb_c' })
         : settlement === 'failed'
           ? cannedErr<import('agent-director').SpawnResult>(errGeneric('spawn', 'ErrSpawnBroken'))
           : cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())
     const stub = installStub({
       spawnCalls,
-      spawnQueue: [first, cannedOk<StubSpawnResult>({ instance_id: 'cscb_C' })],
+      spawnQueue: [first, cannedOk<StubSpawnResult>({ instance_id: 'cscb_c' })],
     })
     // 'a throw': the collision get returns no row, so the ladder throws while reading it.
     stub.get = async () => undefined as unknown as import('agent-director').GetResult
-    const persona = personaOf(cfg, 'C')
+    const persona = personaOf(cfg, 'c')
 
     if (settlement === 'a throw') {
       await expect(spawnForPersona(persona, cfg)).rejects.toThrow()
@@ -3149,7 +2981,7 @@ describe('spawnForPersona: fixed instance ID and one launch in flight per person
     }
     const again = await spawnForPersona(persona, cfg)
 
-    expect(again).toEqual({ key: 'C', action: 'spawned' })
+    expect(again).toEqual({ key: 'c', action: 'spawned' })
     expect(spawnCalls).toHaveLength(2)
   })
 })
@@ -3260,7 +3092,7 @@ describe('launch attempt: the retrying result and launchSession\'s \'refused\'',
   function installSpawnRejects(build: () => Error): { cfg: PersonaConfig; spawnCalls: import('agent-director').SpawnParams[] } {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     installStub({ spawnCalls, spawnError: build() })
-    return { cfg: makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir), spawnCalls }
+    return { cfg: makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir), spawnCalls }
   }
 
   test.each(SPAWN_ANSWERS)('the spawn answers %s: retrying iff a refusal armed the timer, for C only', async (_label, build, answer) => {
@@ -3269,11 +3101,11 @@ describe('launch attempt: the retrying result and launchSession\'s \'refused\'',
 
     let result: Awaited<ReturnType<typeof spawnForPersona>> | undefined
     await withCapturedErr(async () => {
-      result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+      result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     })
 
-    expect<unknown>(result).toStrictEqual({ key: 'C', ...answer.result })
-    expect(armed).toEqual(answer.armed.map((kind) => ({ key: 'C', kind })))
+    expect<unknown>(result).toStrictEqual({ key: 'c', ...answer.result })
+    expect(armed).toEqual(answer.armed.map((kind) => ({ key: 'c', kind })))
   })
 
   test.each(SPAWN_ANSWERS)('the spawn answers %s: launchSession answers \'refused\' iff a refusal armed the timer, false otherwise', async (_label, build, answer) => {
@@ -3282,11 +3114,11 @@ describe('launch attempt: the retrying result and launchSession\'s \'refused\'',
 
     let result: LaunchSessionResult | undefined
     await withCapturedErr(async () => {
-      result = await launchSession('C', cfg)
+      result = await launchSession('c', cfg)
     })
 
     expect(result).toBe(answer.launched)
-    expect(armed).toEqual(answer.armed.map((kind) => ({ key: 'C', kind })))
+    expect(armed).toEqual(answer.armed.map((kind) => ({ key: 'c', kind })))
   })
 
   test('no trigger sink installed: an UNAVAILABLE spawn arms nothing and stays failed, never retrying; launchSession answers false as before', async () => {
@@ -3295,70 +3127,70 @@ describe('launch attempt: the retrying result and launchSession\'s \'refused\'',
     let result: Awaited<ReturnType<typeof spawnForPersona>> | undefined
     let launched: LaunchSessionResult | undefined
     await withCapturedErr(async () => {
-      result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
-      launched = await launchSession('C', cfg)
+      result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
+      launched = await launchSession('c', cfg)
     })
 
-    expect(result).toStrictEqual({ key: 'C', action: 'failed' })
+    expect(result).toStrictEqual({ key: 'c', action: 'failed' })
     expect(launched).toBe(false)
   })
 
   test('a `get` error inside the ladder (the collision read, UNCLASSIFIED) arms a read error, and the launch answers retrying', async () => {
     installRecordingSink()
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     installStub({ spawnError: errInstanceIdCollision(), getError: errInternal() })
 
     let result: Awaited<ReturnType<typeof spawnForPersona>> | undefined
     await withCapturedErr(async () => {
-      result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+      result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     })
 
-    expect(result).toStrictEqual({ key: 'C', action: SPAWN_ACTION_RETRYING })
-    expect(armed).toEqual([{ key: 'C', kind: UNAVAILABLE_RETRY_CAUSE_READ_ERROR }])
+    expect(result).toStrictEqual({ key: 'c', action: SPAWN_ACTION_RETRYING })
+    expect(armed).toEqual([{ key: 'c', kind: UNAVAILABLE_RETRY_CAUSE_READ_ERROR }])
   })
 
   test('a joining call gets the ladder\'s retrying result; the timer is armed once', async () => {
     installRecordingSink()
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     const held = holdSpawns(installStub({}))
-    const persona = personaOf(cfg, 'C')
+    const persona = personaOf(cfg, 'c')
 
     let results!: Awaited<ReturnType<typeof spawnForPersona>>[]
     const errLog = await withCapturedErr(async () => {
       const a = spawnForPersona(persona, cfg)
       const b = spawnForPersona(persona, cfg)
-      await held.entered('cscb_C')
-      held.fail('cscb_C', errTmuxUnresponsive('spawn'))
+      await held.entered('cscb_c')
+      held.fail('cscb_c', errTmuxUnresponsive('spawn'))
       results = await Promise.all([a, b])
     })
 
     expect(held.calls).toHaveLength(1)
-    expect(results[0]).toStrictEqual({ key: 'C', action: SPAWN_ACTION_RETRYING })
+    expect(results[0]).toStrictEqual({ key: 'c', action: SPAWN_ACTION_RETRYING })
     expect(results[1]).toBe(results[0])
-    expect(armed).toEqual([{ key: 'C', kind: UNAVAILABLE_RETRY_CAUSE_UNAVAILABLE }])
-    expect(errLog).toContain(`spawnForPersona: launch already in flight for ${renderPersonaRef('C', 'C')} — joining it`)
+    expect(armed).toEqual([{ key: 'c', kind: UNAVAILABLE_RETRY_CAUSE_UNAVAILABLE }])
+    expect(errLog).toContain(`spawnForPersona: launch already in flight for ${renderPersonaRef('c', 'c')} — joining it`)
   })
 
   test('a launchSession that joins the start pass\'s retrying launch answers \'refused\'; the start pass counts it under retrying, never failed', async () => {
     installRecordingSink()
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     const held = holdSpawns(installStub({}))
 
     let startResult!: Awaited<ReturnType<typeof startupSessionManager>>
     let launched: LaunchSessionResult | undefined
     await withCapturedErr(async () => {
       const start = startupSessionManager(cfg, { concurrency: 1 })
-      await held.entered('cscb_C')
-      const restart = launchSession('C', cfg)
-      held.fail('cscb_C', errTmuxUnresponsive('spawn'))
+      await held.entered('cscb_c')
+      const restart = launchSession('c', cfg)
+      held.fail('cscb_c', errTmuxUnresponsive('spawn'))
       ;[startResult, launched] = await Promise.all([start, restart])
     })
 
     expect(held.calls).toHaveLength(1)
     expect(launched).toBe('refused')
     expect([startResult.retrying, startResult.failed, startResult.succeeded]).toEqual([1, 0, 0])
-    expect(startResult.perPersona).toEqual([{ key: 'C', action: SPAWN_ACTION_RETRYING }])
-    expect(armed.map((a) => a.key)).toEqual(['C'])
+    expect(startResult.perPersona).toEqual([{ key: 'c', action: SPAWN_ACTION_RETRYING }])
+    expect(armed.map((a) => a.key)).toEqual(['c'])
   })
 
   test('a start pass where one persona\'s spawn answers UNAVAILABLE counts it retrying, never failed, and the others as before; the controller on a fake clock arms only that persona, due one base wait on, and runs nothing', async () => {
@@ -5676,21 +5508,21 @@ describe('collision ladder: a directory-broken persona keeps its row', () => {
   /** Persona `C` in `workingDirectory`, the seam home installed. */
   function brokenConfig(workingDirectory: string): PersonaConfig {
     useSpawnHome()
-    return makeStandInPersonaConfig({ C: { working_directory: workingDirectory } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    return makeStandInPersonaConfig({ c: { working_directory: workingDirectory } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
   }
 
   /** `n` colliding spawns, then one that succeeds. */
   function collisionsThenOk(n: number): CannedResponse<StubSpawnResult>[] {
     return [
       ...Array.from({ length: n }, () => cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())),
-      cannedOk<StubSpawnResult>({ instance_id: 'cscb_C' }),
+      cannedOk<StubSpawnResult>({ instance_id: 'cscb_c' }),
     ]
   }
 
   async function launch(cfg: PersonaConfig): Promise<{ result: Awaited<ReturnType<typeof spawnForPersona>>; errLog: string }> {
     let result!: Awaited<ReturnType<typeof spawnForPersona>>
     const errLog = await withCapturedErr(async () => {
-      result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+      result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     })
     return { result, errLog }
   }
@@ -5708,11 +5540,11 @@ describe('collision ladder: a directory-broken persona keeps its row', () => {
       const { workingDirectory, rowCwd } = brokenWorkdir('a dangling symlink, row cwd its old real target')
       const cfg = brokenConfig(workingDirectory)
       const calls = newLadderCalls()
-      installStub({ ...calls, spawnQueue: collisionsThenOk(1), getResult: personaRow(cfg, 'C', { state, cwd: rowCwd }) })
+      installStub({ ...calls, spawnQueue: collisionsThenOk(1), getResult: personaRow(cfg, 'c', { state, cwd: rowCwd }) })
 
       const { result, errLog } = await launch(cfg)
 
-      expect(result).toEqual({ key: 'C', action: 'failed' })
+      expect(result).toEqual({ key: 'c', action: 'failed' })
       expect(calls.killCalls).toHaveLength(0)
       expect(calls.deleteCalls).toHaveLength(0)
       expect(calls.spawnCalls).toHaveLength(1) // only the colliding spawn
@@ -5721,11 +5553,11 @@ describe('collision ladder: a directory-broken persona keeps its row', () => {
       expect(calls.findMissingCalls).toHaveLength(0)
       // As a spawn in a missing directory fails: the cwd-unreachable onset
       // naming the working directory, and no spawn-failure notice.
-      expect(getOutageFlags('C').has('cwd-unreachable')).toBe(true)
-      expect(outageEmissions.filter((e) => e.key === 'C' && e.text.includes(workingDirectory))).toHaveLength(1)
+      expect(getOutageFlags('c').has('cwd-unreachable')).toBe(true)
+      expect(outageEmissions.filter((e) => e.key === 'c' && e.text.includes(workingDirectory))).toHaveLength(1)
       expect(notices).toHaveLength(0)
       expect(errLog).toContain(
-        `spawnForPersona: ${renderPersonaRef('C', 'C')} working_directory=${workingDirectory} cannot be resolved to a real path — ` +
+        `spawnForPersona: ${renderPersonaRef('c', 'c')} working_directory=${workingDirectory} cannot be resolved to a real path — ` +
           `keeping its row (cwd=${rowCwd}, state=${state}); the launch fails and is retried by the restart path`,
       )
       expect(errLog).not.toContain('replacing the row')
@@ -5743,18 +5575,18 @@ describe('collision ladder: a directory-broken persona keeps its row', () => {
     installStub({
       ...calls,
       spawnQueue: collisionsThenOk(1),
-      getResult: personaRow(cfg, 'C', { state: 'ended' }),
+      getResult: personaRow(cfg, 'c', { state: 'ended' }),
       resumeError: new ErrCwdNotFound('resume', 'ErrCwdNotFound', `cwd ${work} does not exist`),
     })
 
     const { result } = await launch(cfg)
 
-    expect(result).toEqual({ key: 'C', action: 'failed' })
-    expect(calls.resumeCalls.map((r) => r.instance_id)).toEqual(['cscb_C'])
+    expect(result).toEqual({ key: 'c', action: 'failed' })
+    expect(calls.resumeCalls.map((r) => r.instance_id)).toEqual(['cscb_c'])
     expect(calls.killCalls).toHaveLength(0)
     expect(calls.deleteCalls).toHaveLength(0)
     expect(calls.spawnCalls).toHaveLength(1)
-    expect(getOutageFlags('C').has('cwd-unreachable')).toBe(true)
+    expect(getOutageFlags('c').has('cwd-unreachable')).toBe(true)
     expect(notices).toHaveLength(0)
   })
 
@@ -5775,20 +5607,20 @@ describe('collision ladder: a directory-broken persona keeps its row', () => {
         cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision()),
         cannedErr<import('agent-director').SpawnResult>(new ErrCwdNotFound('spawn', 'ErrCwdNotFound', `cwd ${work} does not exist`)),
       ],
-      getResult: personaRow(cfg, 'C', { state: 'ended', cwd: elsewhere }),
+      getResult: personaRow(cfg, 'c', { state: 'ended', cwd: elsewhere }),
     })
 
     const { result, errLog } = await launch(cfg)
 
-    expect(result).toEqual({ key: 'C', action: 'failed', countedClass: true })
+    expect(result).toEqual({ key: 'c', action: 'failed', countedClass: true })
     expect([calls.killCalls, calls.deleteCalls, calls.resumeCalls]).toEqual([[], [], []])
     // The colliding spawn, then the reuse in the persona's directory.
     expect(calls.spawnCalls.map((call) => [call.reuse_finished, call.cwd])).toEqual([[undefined, work], [true, work]])
     expect(errLog).toContain(
-      `spawnForPersona: ${renderPersonaRef('C', 'C')} row cwd=${elsewhere} differs from working_directory=${work} (state=ended) — replacing the row by a reuse spawn of the same id; nothing is deleted`,
+      `spawnForPersona: ${renderPersonaRef('c', 'c')} row cwd=${elsewhere} differs from working_directory=${work} (state=ended) — replacing the row by a reuse spawn of the same id; nothing is deleted`,
     )
     expect(errLog).not.toContain('cannot be resolved')
-    expect(getOutageFlags('C').has('cwd-unreachable')).toBe(true)
+    expect(getOutageFlags('c').has('cwd-unreachable')).toBe(true)
     expect(notices).toHaveLength(0)
   })
 
@@ -5810,10 +5642,10 @@ describe('collision ladder: a directory-broken persona keeps its row', () => {
       const calls = newLadderCalls()
       installStub({
         ...calls,
-        listResult: { spawns: [cannedListRow({ cwd: broken.rowCwd, state }, personaOf(cfg, 'C'), ladderHome())] },
+        listResult: { spawns: [cannedListRow({ cwd: broken.rowCwd, state }, personaOf(cfg, 'c'), ladderHome())] },
         spawnQueue: collisionsThenOk(1),
-        getQueue: state === 'working' ? [cannedOk(personaRow(cfg, 'C', { state, cwd: broken.rowCwd }))] : undefined,
-        getResult: personaRow(cfg, 'C', { state: state === 'working' ? 'waiting' : state, cwd: broken.rowCwd }),
+        getQueue: state === 'working' ? [cannedOk(personaRow(cfg, 'c', { state, cwd: broken.rowCwd }))] : undefined,
+        getResult: personaRow(cfg, 'c', { state: state === 'working' ? 'waiting' : state, cwd: broken.rowCwd }),
         // A working row reaches waiting on the second poll.
         statusQueue: state === 'working' ? [cannedOk(cannedStatusResult({ state: 'working' }))] : undefined,
       })
@@ -5823,22 +5655,22 @@ describe('collision ladder: a directory-broken persona keeps its row', () => {
         sweep = await reconcileOrphans(cfg)
       })
       expect(sweep).toEqual(sweepResult({ listed: 1, kept: 1 }))
-      expect(sweepLog).toContain(deferredSweepLine('C', 'C', broken.workingDirectory))
+      expect(sweepLog).toContain(deferredSweepLine('c', 'c', broken.workingDirectory))
 
       broken.recreate()
       const { result, errLog } = await launch(cfg)
 
-      expect(result).toEqual({ key: 'C', action })
+      expect(result).toEqual({ key: 'c', action })
       expect(calls.killCalls).toHaveLength(0)
       expect(calls.deleteCalls).toHaveLength(0)
       expect(calls.spawnCalls).toHaveLength(1) // only the colliding spawn
-      expect(calls.resumeCalls.map((r) => r.instance_id)).toEqual(action === 'resumed' ? ['cscb_C'] : [])
+      expect(calls.resumeCalls.map((r) => r.instance_id)).toEqual(action === 'resumed' ? ['cscb_c'] : [])
       expect(calls.sendKeysCalls.map((s) => s.text)).toEqual(action === 'reconnected' ? [`/mcp reconnect ${MCP_SERVER_NAME}`, undefined] : [])
       // The resume passed the config_dir check; neither guard fired.
       expect(errLog).not.toContain('config_dir label')
       expect(errLog).not.toContain('cannot be resolved')
       expect(errLog).not.toContain('replacing the row')
-      expect(getOutageFlags('C').has('cwd-unreachable')).toBe(false)
+      expect(getOutageFlags('c').has('cwd-unreachable')).toBe(false)
     },
   )
 
@@ -5846,17 +5678,17 @@ describe('collision ladder: a directory-broken persona keeps its row', () => {
     const broken = brokenWorkdir('a dangling symlink, row cwd its old real target')
     const cfg = brokenConfig(broken.workingDirectory)
     const stale = personaConfigDirLabelValue(fixtureSubdir('earlier-config'), ladderHome())
-    const row = personaRow(cfg, 'C', { state: 'ended', cwd: broken.rowCwd })
+    const row = personaRow(cfg, 'c', { state: 'ended', cwd: broken.rowCwd })
     const calls = newLadderCalls()
     installStub({ ...calls, spawnQueue: collisionsThenOk(1), getResult: { ...row, labels: { ...row.labels, config_dir: stale } } })
 
     broken.recreate()
     const { result, errLog } = await launch(cfg)
 
-    expect(result).toEqual({ key: 'C', action: 'spawned' })
+    expect(result).toEqual({ key: 'c', action: 'spawned' })
     expect([calls.resumeCalls, calls.killCalls, calls.deleteCalls]).toEqual([[], [], []])
     expect(calls.spawnCalls.map((call) => call.reuse_finished)).toEqual([undefined, true])
-    expect(errLog).toContain(`spawnForPersona: ${renderPersonaRef('C', 'C')} config_dir label changed (was=${stale}`)
+    expect(errLog).toContain(`spawnForPersona: ${renderPersonaRef('c', 'c')} config_dir label changed (was=${stale}`)
   })
 })
 
@@ -6175,7 +6007,7 @@ describe('an unresolvable claude_config_dir keeps the row and skips the launch',
     // A symlink on the path: the lexical label would differ.
     expect(expected).not.toBe(configDirLabelValue(configDir))
     const cfg = makeStandInPersonaConfig(
-      { C: { working_directory: fixtureSubdir('work'), claude_config_dir: configDir } },
+      { c: { working_directory: fixtureSubdir('work'), claude_config_dir: configDir } },
       fixtureDir,
       { agent_director_poll_interval_ms: 1 },
     )
@@ -6183,10 +6015,10 @@ describe('an unresolvable claude_config_dir keeps the row and skips the launch',
     installStub(first)
 
     const errLog = await withCapturedErr(async () => {
-      expect(await spawnForPersona(personaOf(cfg, 'C'), cfg)).toEqual({ key: 'C', action: 'spawned' })
+      expect(await spawnForPersona(personaOf(cfg, 'c'), cfg)).toEqual({ key: 'c', action: 'spawned' })
     })
 
-    expect(first.spawnCalls[0]!.label).toEqual(['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=C', `config_dir=${expected}`])
+    expect(first.spawnCalls[0]!.label).toEqual(['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=c', `config_dir=${expected}`])
     expect(first.spawnCalls[0]!.extra_env?.['CLAUDE_CONFIG_DIR']).toBe(configDir)
     expect(configDirLines(errLog)).toEqual([])
 
@@ -6195,10 +6027,10 @@ describe('an unresolvable claude_config_dir keeps the row and skips the launch',
     expect(personaConfigDirLabelValue(configDir, home)).toBe(expected)
     resetClientForTests()
     const second = makeStubCallLog()
-    installResumeEntry('ended', personaRow(cfg, 'C', { labels: { tag_prompt: '1', service: 'cscb', persona: 'C', config_dir: expected } }), second)
+    installResumeEntry('ended', personaRow(cfg, 'c', { labels: { tag_prompt: '1', service: 'cscb', persona: 'c', config_dir: expected } }), second)
 
-    expect(await spawnForPersona(personaOf(cfg, 'C'), cfg)).toEqual({ key: 'C', action: 'resumed' })
-    expect(second.resumeCalls.map((r) => r.instance_id)).toEqual(['cscb_C'])
+    expect(await spawnForPersona(personaOf(cfg, 'c'), cfg)).toEqual({ key: 'c', action: 'resumed' })
+    expect(second.resumeCalls.map((r) => r.instance_id)).toEqual(['cscb_c'])
     expect(second.deleteCalls).toEqual([])
     assertNoLeak({ errLog })
   })
@@ -6828,9 +6660,9 @@ describe('ErrTmuxSendKeys at the reconnect + reconnect outcome', () => {
   test('reconnectMcp: one ErrTmuxSendKeys → dead-session after one send-keys, no failure notice (HO C20 Verify)', async () => {
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
     installStub({ sendKeysCalls, sendKeysError: errTmuxSendKeys() })
-    const result = await reconnectMcp('C')
+    const result = await reconnectMcp('c')
     expect(result).toBe('dead-session')
-    expect(sendKeysCalls.map((c) => [c.instance_id, c.text])).toEqual([['cscb_C', RECONNECT_TEXT]])
+    expect(sendKeysCalls.map((c) => [c.instance_id, c.text])).toEqual([['cscb_c', RECONNECT_TEXT]])
     // dead-session hands recovery to the caller — no premature failure notice
     expect(notices).toHaveLength(0)
   })
@@ -6839,15 +6671,15 @@ describe('ErrTmuxSendKeys at the reconnect + reconnect outcome', () => {
     const readLog = captureStartupErrors()
     const resumeCalls: import('agent-director').ResumeParams[] = []
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     installStub({
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
-      getResult: personaRow(cfg, 'C', { state: 'waiting' }),
+      getResult: personaRow(cfg, 'c', { state: 'waiting' }),
       sendKeysError: errTmuxSendKeys(),
       sendKeysCalls,
       resumeCalls,
     })
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     // pre-fix this reported 'failed' and gave up; now the dead session
     // falls through to the ended/missing recovery logic (resume-first).
     expect(result.action).toBe('resumed')
@@ -6865,7 +6697,7 @@ describe('ErrTmuxSendKeys at the reconnect + reconnect outcome', () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
     const getCalls: import('agent-director').GetParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     installStub({
       sendKeysCalls,
       spawnCalls,
@@ -6874,15 +6706,15 @@ describe('ErrTmuxSendKeys at the reconnect + reconnect outcome', () => {
       getCalls,
       spawnQueue: [
         cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision()),
-        cannedOk<StubSpawnResult>({ instance_id: 'cscb_C' } as import('agent-director').SpawnResult),
+        cannedOk<StubSpawnResult>({ instance_id: 'cscb_c' } as import('agent-director').SpawnResult),
       ],
-      getQueue: [cannedOk(personaRow(cfg, 'C', { state: 'waiting' })), cannedOk(personaRow(cfg, 'C', { state: 'waiting' })), cannedOk(personaRow(cfg, 'C', { state: 'waiting' }))],
-      getResult: personaRow(cfg, 'C', { state: LIVENESS_DEAD_ROW_ENDED }),
+      getQueue: [cannedOk(personaRow(cfg, 'c', { state: 'waiting' })), cannedOk(personaRow(cfg, 'c', { state: 'waiting' })), cannedOk(personaRow(cfg, 'c', { state: 'waiting' }))],
+      getResult: personaRow(cfg, 'c', { state: LIVENESS_DEAD_ROW_ENDED }),
       sendKeysError: errTmuxSendKeys(),
       resumeError: errSpawnNotResumable(), // stale `waiting` row rejects resume
     })
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
-    expect(result).toEqual({ key: 'C', action: SPAWN_ACTION_RETRYING })
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
+    expect(result).toEqual({ key: 'c', action: SPAWN_ACTION_RETRYING })
     expect(sendKeysCalls).toHaveLength(1)
     // Collision, fresh reconnect proof, then the re-read after ErrSpawnNotResumable.
     expect(getCalls).toHaveLength(4)
@@ -6894,24 +6726,24 @@ describe('ErrTmuxSendKeys at the reconnect + reconnect outcome', () => {
     const readLog = captureStartupErrors()
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
     const spawnCalls: import('agent-director').SpawnParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     installStub({
       sendKeysCalls,
       spawnCalls,
       // Recovery fails too: a LAUNCH FAILURE at the resume, with no spawn in its place.
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
-      getResult: personaRow(cfg, 'C', { state: 'waiting' }),
+      getResult: personaRow(cfg, 'c', { state: 'waiting' }),
       sendKeysError: errTmuxSendKeys(),
       resumeError: errTmuxSessionCreate('resume'),
     })
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('failed')
     expect(sendKeysCalls).toHaveLength(1)
     expect(spawnCalls).toHaveLength(1)
     // The recovery's failure raises a spawn-failure notice and its own one
     // spawn-failed entry (the resume's); no reconnect-failed startup entry.
-    expect(notices.map((n) => n.key)).toEqual(['C'])
-    expect(onlyStartupEntry(readLog(), STARTUP_ERROR_SPAWN_FAILED)).toContain(`resume failed for ${renderPersonaRef('C', 'C')}: `)
+    expect(notices.map((n) => n.key)).toEqual(['c'])
+    expect(onlyStartupEntry(readLog(), STARTUP_ERROR_SPAWN_FAILED)).toContain(`resume failed for ${renderPersonaRef('c', 'c')}: `)
     expect(readLog()).not.toContain('reconnect failed')
   })
 
@@ -6921,7 +6753,7 @@ describe('ErrTmuxSendKeys at the reconnect + reconnect outcome', () => {
     // answers GONE — the 2026-09-18 post-reboot outage shape — AND the
     // resume recovery fails, so both must land in the failed bucket.
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
-    const cfg = makeStandInPersonaConfig({ C1: { working_directory: '/x1' }, C2: { working_directory: '/x2' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c1: { working_directory: '/x1' }, c2: { working_directory: '/x2' } }, fixtureDir)
     const stub = installStub({
       sendKeysCalls,
       spawnQueue: [
@@ -6938,7 +6770,7 @@ describe('ErrTmuxSendKeys at the reconnect + reconnect outcome', () => {
     expect(result.succeeded).toBe(0)
     expect(result.perPersona.every((p) => p.action === 'failed')).toBe(true)
     // One send-keys per persona: no second try.
-    expect(sendKeysCalls.map((c) => c.instance_id).sort()).toEqual(['cscb_C1', 'cscb_C2'])
+    expect(sendKeysCalls.map((c) => c.instance_id).sort()).toEqual(['cscb_c1', 'cscb_c2'])
   })
 })
 
@@ -7018,8 +6850,8 @@ const WAIT_STATUS_ERRORS: readonly WaitStatusError[] = [
   },
 ]
 
-/** How a direct call of the wait (`waitForWaitingAndReconnect('C', …)`) names persona C in its lines. */
-const WAIT_REF_C = 'persona=C'
+/** How a direct call of the wait (`waitForWaitingAndReconnect('c', …)`) names persona c in its lines. */
+const WAIT_REF_C = 'persona=c'
 
 /** `WAIT_STATUS_ERRORS` as `test.each` rows, named by label. */
 const WAIT_STATUS_ERROR_ROWS = WAIT_STATUS_ERRORS.map((e) => [e.label, e] as const)
@@ -7091,8 +6923,8 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
       findMissingResult: cannedFindMissing(), // empty sweep — a genuinely-alive long-turn row is untouched
       statusResult: { state: 'working' } as import('agent-director').StatusResult, // process mid-long-turn
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
-    const result = await waitForWaitingAndReconnect('C', cfg)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const result = await waitForWaitingAndReconnect('c', cfg)
     expect(result).toBe('not-reconnected')
     expect(sendKeysCalls).toEqual([])
     expect(findMissingCalls).toHaveLength(1)
@@ -7110,8 +6942,8 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
       findMissingResult: cannedFindMissing(),
       statusResult: { state: 'working' } as import('agent-director').StatusResult, // stays live → up-front sweep does not short-circuit the loop
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
-    const result = await waitForWaitingAndReconnect('C', cfg)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const result = await waitForWaitingAndReconnect('c', cfg)
     expect(result).toBe('not-reconnected') // status live at timeout → left alive, nothing typed
     // Up-front sweep + fresh timeout sweep = 2 (TTL=0 defeats memo reuse).
     expect(findMissingCalls).toHaveLength(2)
@@ -7128,15 +6960,15 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
     const findMissingCalls: import('agent-director').FindMissingParams[] = []
     installStub({
       findMissingCalls,
-      findMissingResult: cannedFindMissing({ count: 1, ids: ['cscb_C'] }),
+      findMissingResult: cannedFindMissing({ count: 1, ids: ['cscb_c'] }),
       // Poll loop (after the up-front sweep, findMissingCalls===1) still sees a
       // frozen `working`; only after the FRESH timeout sweep (findMissingCalls===2)
       // does the row reconcile to `missing`, so the timeout branch decides.
       statusFn: () =>
         ({ state: findMissingCalls.length >= 2 ? 'missing' : 'working' }) as import('agent-director').StatusResult,
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
-    const result = await waitForWaitingAndReconnect('C', cfg)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const result = await waitForWaitingAndReconnect('c', cfg)
     expect(result).toBe('dead-session')
   })
 
@@ -7150,7 +6982,7 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
 
     let result: string | undefined
     const errLog = await withCapturedErr(async () => {
-      result = await waitForWaitingAndReconnect('C', waitConfig({ session_restart_delay: 0 }))
+      result = await waitForWaitingAndReconnect('c', waitConfig({ session_restart_delay: 0 }))
     })
 
     expect(result).toBe('dead-session')
@@ -7176,26 +7008,26 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
       ...calls,
       findMissingResult: cannedFindMissing(),
       statusFn: () => {
-        if (latch.isLatched('C')) statusAfterLatch++
+        if (latch.isLatched('c')) statusAfterLatch++
         return calls.findMissingCalls.length >= 2 ? errUnusableName() : ({ state: 'working' } as import('agent-director').StatusResult)
       },
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
 
     let result: string | undefined
     const errLog = await withCapturedErr(async () => {
-      result = await waitForWaitingAndReconnect('C', cfg)
+      result = await waitForWaitingAndReconnect('c', cfg)
     })
 
     expect(result).toBe(WAIT_OUTCOME_LATCHED)
     expect(calls.sendKeysCalls).toEqual([])
     expect(calls.findMissingCalls).toHaveLength(2) // the deadline's read decided, not the poll
     expect(statusAfterLatch).toBe(0)
-    expect(latch.record('C')).toMatchObject({ latchCase: LATCH_CASE_UNUSABLE_RECORDED_NAME, refusedOperation: REFUSED_OPERATION_NONE, rowState: LATCH_ROW_STATE_UNREADABLE })
+    expect(latch.record('c')).toMatchObject({ latchCase: LATCH_CASE_UNUSABLE_RECORDED_NAME, refusedOperation: REFUSED_OPERATION_NONE, rowState: LATCH_ROW_STATE_UNREADABLE })
     expect(notices).toEqual([])
-    expect(linesWith(errLog, 'waitForWaitingAndReconnect: timeout: status read for persona=C: ')).toHaveLength(1)
+    expect(linesWith(errLog, 'waitForWaitingAndReconnect: timeout: status read for persona=c: ')).toHaveLength(1)
     expect(linesWith(errLog, ' — UNUSABLE NAME: the persona latched; ')).toHaveLength(1)
-    expect(linesWith(errLog, 'refused for persona=C')).toEqual([])
+    expect(linesWith(errLog, 'refused for persona=c')).toEqual([])
     assertNoLeak({ errLog, notices })
   })
 
@@ -7212,7 +7044,7 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
 
     let result: string | undefined
     const errLog = await withCapturedErr(async () => {
-      result = await waitForWaitingAndReconnect('C', waitConfig({ session_restart_delay: 0 }))
+      result = await waitForWaitingAndReconnect('c', waitConfig({ session_restart_delay: 0 }))
     })
 
     const report = waitTimedOutUnreadReport(WAIT_REF_C, FAKE_WAIT_TIMEOUT_MS, describeAgentDirectorFailure(err), errorClass)
@@ -7221,11 +7053,11 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
     expect(row.findMissingCalls).toHaveLength(2) // the deadline's read decided, not the poll
     expect(linesWith(errLog, 'waitForWaitingAndReconnect: timed out for ')).toEqual([waitEndedDisconnectedLine(report, 0)])
     expect(linesWith(errLog, 'dead session')).toEqual([])
-    expect(linesWith(errLog, 'refused for persona=C')).toEqual([])
-    expect([...getOutageFlags('C')]).toEqual(outage === undefined ? [] : [outage.cls])
-    expect(outageEmissions).toEqual(outage === undefined ? [] : [{ key: 'C', text: outage.onset(err) }])
+    expect(linesWith(errLog, 'refused for persona=c')).toEqual([])
+    expect([...getOutageFlags('c')]).toEqual(outage === undefined ? [] : [outage.cls])
+    expect(outageEmissions).toEqual(outage === undefined ? [] : [{ key: 'c', text: outage.onset(err) }])
     assertNoLeak({ errLog, notices })
-    expect(notices.map((n) => [n.key, n.text])).toEqual([['C', await renderedNotice('C', report.notice)]])
+    expect(notices.map((n) => [n.key, n.text])).toEqual([['c', await renderedNotice('c', report.notice)]])
   })
 
   // the same errors at the POLL let the wait poll on: no
@@ -7243,7 +7075,7 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
 
     let result: string | undefined
     const errLog = await withCapturedErr(async () => {
-      result = await waitForWaitingAndReconnect('C', waitConfig())
+      result = await waitForWaitingAndReconnect('c', waitConfig())
     })
 
     const ref = WAIT_REF_C
@@ -7297,11 +7129,11 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
 
     let result: SpawnPersonaResult | undefined
     const errLog = await withCapturedErr(async () => {
-      result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+      result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     })
 
-    expect(result).toStrictEqual({ key: 'C', action: 'not-reconnected' })
-    expect(armed).toEqual(Array.from({ length: failedReads }, () => ({ key: 'C', kind: cause })))
+    expect(result).toStrictEqual({ key: 'c', action: 'not-reconnected' })
+    expect(armed).toEqual(Array.from({ length: failedReads }, () => ({ key: 'c', kind: cause })))
     expect(row.findMissingCalls).toHaveLength(2)
     expect(row.sendKeysCalls).toEqual([])
     expect(row.spawnCalls).toHaveLength(1) // only the initial colliding spawn
@@ -7310,23 +7142,23 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
     expect(linesWith(errLog, 'waitForWaitingAndReconnect: status read failed for ')).toHaveLength(at === 'every read' ? 1 : 0)
     expect(linesWith(errLog, 'waitForWaitingAndReconnect: timed out for ')).toHaveLength(1)
     expect(linesWith(errLog, 'dead session')).toEqual([])
-    expect(linesWith(errLog, 'refused for persona=C')).toEqual([])
-    expect([...getOutageFlags('C')]).toEqual([outage!.cls])
+    expect(linesWith(errLog, 'refused for persona=c')).toEqual([])
+    expect([...getOutageFlags('c')]).toEqual([outage!.cls])
     // One onset per raise. Failing at every read, the polls raise C's outage
     // and the deadline's sweep, a successful call, clears an agent-director
     // outage before the timeout read raises it again; only a
     // tmux-touching success clears tmux-unavailable.
     const raises = at === 'every read' && outage!.cls !== 'tmux-unavailable' ? 2 : 1
-    expect(outageEmissions.filter((e) => e.key === 'C' && e.text === outage!.onset(err))).toHaveLength(raises)
-    expect(outageEmissions[0]).toEqual({ key: 'C', text: outage!.onset(err) })
+    expect(outageEmissions.filter((e) => e.key === 'c' && e.text === outage!.onset(err))).toHaveLength(raises)
+    expect(outageEmissions[0]).toEqual({ key: 'c', text: outage!.onset(err) })
     expect(outageEmissions.filter((e) => e.text !== outage!.onset(err)).every((e) => e.text.startsWith(':white_check_mark: *All clear.*'))).toBe(true)
     expect(countStartupEntries(readLog(), STARTUP_ERROR_SPAWN_FAILED)).toBe(0)
     expect(readLog()).not.toContain('reconnect failed')
 
     // The restart path's launch over the same row: a launch that did not fail, never counted.
     install()
-    expect(await launchSession('C', cfg)).toBe(true)
-    expect(getFailureCount('C')).toBe(0)
+    expect(await launchSession('c', cfg)).toBe(true)
+    expect(getFailureCount('c')).toBe(0)
     expect(countStartupEntries(readLog(), STARTUP_ERROR_SPAWN_FAILED)).toBe(0)
     assertNoLeak({ errLog, notices, startupErrors: readLog() })
   })
@@ -7341,19 +7173,19 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
     _setWaitForWaitingTimeoutMs(30)
     const resumeCalls: import('agent-director').ResumeParams[] = []
     const findMissingCalls: import('agent-director').FindMissingParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
     installStub({
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
-      getResult: personaRow(cfg, 'C', { state: 'working' }),
+      getResult: personaRow(cfg, 'c', { state: 'working' }),
       // Up-front sweep reconciles the frozen row; the first poll then sees `missing`,
       // so the loop's ended/missing branch returns dead-session before the deadline.
       findMissingCalls,
-      findMissingResult: cannedFindMissing({ count: 1, ids: ['cscb_C'] }),
+      findMissingResult: cannedFindMissing({ count: 1, ids: ['cscb_c'] }),
       statusFn: () =>
         ({ state: findMissingCalls.length >= 1 ? 'missing' : 'working' }) as import('agent-director').StatusResult,
       resumeCalls,
     })
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('resumed')
     expect(resumeCalls).toHaveLength(1)
   })
@@ -7368,7 +7200,7 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
     const killCalls: import('agent-director').KillParams[] = []
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
     installStub({
       spawnCalls,
       killCalls,
@@ -7378,18 +7210,18 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
         cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision()),
         cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision()),
       ],
-      getResult: personaRow(cfg, 'C', { state: 'working' }),
+      getResult: personaRow(cfg, 'c', { state: 'working' }),
       statusResult: { state: 'working' } as import('agent-director').StatusResult,
     })
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
-    expect(result).toEqual({ key: 'C', action: 'not-reconnected' })
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
+    expect(result).toEqual({ key: 'c', action: 'not-reconnected' })
     expect(sendKeysCalls).toEqual([])
     expect(resumeCalls).toHaveLength(0)
     expect(killCalls).toHaveLength(0)
     expect(spawnCalls).toHaveLength(1) // only the initial colliding spawn
 
     // The restart path's launch over the same row.
-    expect(await launchSession('C', cfg)).toBe(true)
+    expect(await launchSession('c', cfg)).toBe(true)
     expect(sendKeysCalls).toEqual([])
   })
 })
@@ -7416,17 +7248,17 @@ describe('findMissing-before-resume on dead-session recovery', () => {
     const callLog: string[] = []
     const findMissingCalls: import('agent-director').FindMissingParams[] = []
     const resumeCalls: import('agent-director').ResumeParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     installStub({
       callLog,
       findMissingCalls,
       resumeCalls,
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
-      getResult: personaRow(cfg, 'C', { state: 'waiting' }),
+      getResult: personaRow(cfg, 'c', { state: 'waiting' }),
       sendKeysError: errTmuxSendKeys(), // persistent → dead session
-      findMissingResult: cannedFindMissing({ count: 1, ids: ['cscb_C'] }),
+      findMissingResult: cannedFindMissing({ count: 1, ids: ['cscb_c'] }),
     })
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('resumed')
     expect(findMissingCalls).toHaveLength(1)
     expect(findMissingCalls[0]).toEqual({})
@@ -7448,20 +7280,20 @@ describe('findMissing-before-resume on dead-session recovery', () => {
     const callLog: string[] = []
     const findMissingCalls: import('agent-director').FindMissingParams[] = []
     const resumeCalls: import('agent-director').ResumeParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
     installStub({
       callLog,
       findMissingCalls,
       resumeCalls,
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
-      getResult: personaRow(cfg, 'C', { state: 'working' }),
+      getResult: personaRow(cfg, 'c', { state: 'working' }),
       // Poll loop stays `working`; only after the fresh timeout sweep does the
       // row reconcile to `missing` → dead-session → resume recovery.
       statusFn: () =>
         ({ state: findMissingCalls.length >= 2 ? 'missing' : 'working' }) as import('agent-director').StatusResult,
-      findMissingResult: cannedFindMissing({ count: 1, ids: ['cscb_C'] }),
+      findMissingResult: cannedFindMissing({ count: 1, ids: ['cscb_c'] }),
     })
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('resumed')
     // findMissing fires and precedes resume. (With TTL=0 the up-front sweep, the
     // timeout sweep, and resumeOrFreshSpawn's reconcileMissingFirst each sweep,
@@ -7478,14 +7310,14 @@ describe('findMissing-before-resume on dead-session recovery', () => {
   test('ended/missing path: resume called with NO findMissing call', async () => {
     const findMissingCalls: import('agent-director').FindMissingParams[] = []
     const resumeCalls: import('agent-director').ResumeParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     installStub({
       findMissingCalls,
       resumeCalls,
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
-      getResult: personaRow(cfg, 'C', { state: 'ended' }),
+      getResult: personaRow(cfg, 'c', { state: 'ended' }),
     })
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('resumed')
     expect(findMissingCalls).toHaveLength(0)
     expect(resumeCalls).toHaveLength(1)
@@ -7504,7 +7336,7 @@ describe('findMissing-before-resume on dead-session recovery', () => {
     const killCalls: import('agent-director').KillParams[] = []
     const deleteCalls: StubDeleteParams[] = []
     const spawnCalls: import('agent-director').SpawnParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     installStub({
       findMissingCalls,
       resumeCalls,
@@ -7513,16 +7345,16 @@ describe('findMissing-before-resume on dead-session recovery', () => {
       spawnCalls,
       spawnQueue: [
         cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision()),
-        cannedOk<StubSpawnResult>({ instance_id: 'cscb_C' } as import('agent-director').SpawnResult),
+        cannedOk<StubSpawnResult>({ instance_id: 'cscb_c' } as import('agent-director').SpawnResult),
       ],
-      getQueue: [cannedOk(personaRow(cfg, 'C', { state: 'waiting' }))],
-      getResult: personaRow(cfg, 'C', { state: LIVENESS_DEAD_ROW_ENDED }),
+      getQueue: [cannedOk(personaRow(cfg, 'c', { state: 'waiting' }))],
+      getResult: personaRow(cfg, 'c', { state: LIVENESS_DEAD_ROW_ENDED }),
       sendKeysError: errTmuxSendKeys(),
       findMissingError: errUnusableName(),
       resumeError: errSpawnNotResumable(), // row still live-state → resume rejects
     })
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
-    expect(result).toEqual({ key: 'C', action: SPAWN_ACTION_RETRYING })
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
+    expect(result).toEqual({ key: 'c', action: SPAWN_ACTION_RETRYING })
     expect(findMissingCalls).toHaveLength(1)
     expect(resumeCalls).toHaveLength(1) // resume still attempted despite findMissing failure
     expect([killCalls, deleteCalls]).toEqual([[], []])
@@ -7538,7 +7370,7 @@ describe('findMissing-before-resume on dead-session recovery', () => {
     const resumeCalls: import('agent-director').ResumeParams[] = []
     const killCalls: import('agent-director').KillParams[] = []
     const deleteCalls: StubDeleteParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { resume_enabled: false })
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { resume_enabled: false })
     installStub({
       findMissingCalls,
       resumeCalls,
@@ -7546,13 +7378,13 @@ describe('findMissing-before-resume on dead-session recovery', () => {
       deleteCalls,
       spawnQueue: [
         cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision()),
-        cannedOk<StubSpawnResult>({ instance_id: 'cscb_C' } as import('agent-director').SpawnResult),
+        cannedOk<StubSpawnResult>({ instance_id: 'cscb_c' } as import('agent-director').SpawnResult),
       ],
-      getResult: personaRow(cfg, 'C', { state: 'waiting' }),
+      getResult: personaRow(cfg, 'c', { state: 'waiting' }),
       sendKeysError: errTmuxSendKeys(),
     })
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
-    expect(result).toEqual({ key: 'C', action: 'sequence-waiting' })
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
+    expect(result).toEqual({ key: 'c', action: 'sequence-waiting' })
     expect(findMissingCalls).toHaveLength(0)
     expect(resumeCalls).toHaveLength(0)
     expect([killCalls, deleteCalls]).toEqual([[], []])
@@ -7565,19 +7397,19 @@ describe('findMissing-before-resume on dead-session recovery', () => {
     const resumeCalls: import('agent-director').ResumeParams[] = []
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const killCalls: import('agent-director').KillParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     installStub({
       findMissingCalls,
       resumeCalls,
       spawnCalls,
       killCalls,
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
-      getResult: personaRow(cfg, 'C', { state: 'waiting' }),
+      getResult: personaRow(cfg, 'c', { state: 'waiting' }),
       sendKeysError: errTmuxSendKeys(),
       resumeError: errTmuxSessionCreate('resume'),
     })
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
-    expect(result).toStrictEqual({ key: 'C', action: 'failed', countedClass: true })
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
+    expect(result).toStrictEqual({ key: 'c', action: 'failed', countedClass: true })
     expect(findMissingCalls).toHaveLength(1) // findMissing still runs once, before resume
     expect(resumeCalls).toHaveLength(1) // resume attempted once, threw ErrTmuxSessionCreate
     expect(killCalls).toEqual([])
@@ -7924,8 +7756,8 @@ describe('waitForWaitingAndReconnect early-abort liveness verdict', () => {
     installStub({
       statusResult: { state } as import('agent-director').StatusResult,
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
-    const result = await waitForWaitingAndReconnect('C', cfg)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const result = await waitForWaitingAndReconnect('c', cfg)
     expect(result).toBe('dead-session')
   })
 
@@ -7937,8 +7769,8 @@ describe('waitForWaitingAndReconnect early-abort liveness verdict', () => {
       sendKeysCalls,
       statusResult: { state: 'ask_user' } as import('agent-director').StatusResult,
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
-    const result = await waitForWaitingAndReconnect('C', cfg)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const result = await waitForWaitingAndReconnect('c', cfg)
     expect(result).toBe('not-reconnected')
     expect(sendKeysCalls).toEqual([])
   })
@@ -7947,8 +7779,8 @@ describe('waitForWaitingAndReconnect early-abort liveness verdict', () => {
     installStub({
       statusResult: { state: 'check_permission' } as import('agent-director').StatusResult,
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
-    const result = await waitForWaitingAndReconnect('C', cfg)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const result = await waitForWaitingAndReconnect('c', cfg)
     expect(result).toBe('not-reconnected')
   })
 
@@ -7960,7 +7792,7 @@ describe('waitForWaitingAndReconnect early-abort liveness verdict', () => {
 
     let result: string | undefined
     const errLog = await withCapturedErr(async () => {
-      result = await waitForWaitingAndReconnect('C', waitConfig({ session_restart_delay: 0 }))
+      result = await waitForWaitingAndReconnect('c', waitConfig({ session_restart_delay: 0 }))
     })
 
     expect(result).toBe('dead-session')
@@ -7973,14 +7805,14 @@ describe('waitForWaitingAndReconnect early-abort liveness verdict', () => {
   test('spawnForPersona working branch: transition to missing → resume recovery instead of misreported ok', async () => {
     captureStartupErrors()
     const resumeCalls: import('agent-director').ResumeParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
     installStub({
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
-      getResult: personaRow(cfg, 'C', { state: 'working' }),
+      getResult: personaRow(cfg, 'c', { state: 'working' }),
       statusResult: { state: 'missing' } as import('agent-director').StatusResult,
       resumeCalls,
     })
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('resumed')
     expect(resumeCalls).toHaveLength(1)
   })
@@ -8034,7 +7866,7 @@ function useFakeNow(): FakeClock {
 
 /** One persona `C` whose wait polls every 1 ms; `overrides` go to the whole config. */
 function waitConfig(overrides: Partial<Omit<PersonaConfig, 'personas'>> = {}): PersonaConfig {
-  return makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1, ...overrides })
+  return makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1, ...overrides })
 }
 
 /** A persona's transcript file and the agent-director row fields that name it. */
@@ -8058,7 +7890,7 @@ function showPane(opts: StubClientOptions, pane: PaneReading): void {
 
 /** Persona `C`'s agent-director row reading `working`, naming `transcript` (without one: no transcript). */
 function workingRowOf(cfg: PersonaConfig, transcript?: Transcript): CannedGetResult {
-  return personaRow(cfg, 'C', { state: 'working', ...transcript?.fields })
+  return personaRow(cfg, 'c', { state: 'working', ...transcript?.fields })
 }
 
 /** The collision fixture for a launch of `C` onto its `working` row. */
@@ -8166,7 +7998,7 @@ describe('the wait-ended reports and the wait\'s lines (one literal pin per buil
 
   test('waitTimedOutUnreadReport: the failed timeout read named with its class, the health check\'s recovery, and a notice saying agent-director could not report the state', () => {
     expect(waitTimedOutUnreadReport(WAIT_REF_C, 10 * 60_000, DESCRIBED, AD_ERROR_CLASS_UNCLASSIFIED)).toEqual({
-      logHead: '[slack] waitForWaitingAndReconnect: timed out for persona=C after 600000ms — its status read failed: ErrTimeout message="timed out" (class=UNCLASSIFIED), so its state is not known — not reconnected',
+      logHead: '[slack] waitForWaitingAndReconnect: timed out for persona=c after 600000ms — its status read failed: ErrTimeout message="timed out" (class=UNCLASSIFIED), so its state is not known — not reconnected',
       enabledFollowUp: 'the health check recovers it from its own reads of the row: once agent-director answers with the row live and the persona disconnected, the tick schedules a reconnect',
       notice: { reason: 'auto-restart-disabled', cause: 'agent-director could not report its state when CSCB stopped waiting for it, 10 min after launching it' },
     })
@@ -8174,7 +8006,7 @@ describe('the wait-ended reports and the wait\'s lines (one literal pin per buil
 
   test('waitEndedOnStateReport: the state the row moved to, the health check\'s recovery, and a notice by state (a prompt: blocked-on-prompt; any other: the state it moved to)', () => {
     expect(waitEndedOnStateReport(WAIT_REF_C, 'ask_user')).toEqual({
-      logHead: '[slack] waitForWaitingAndReconnect: persona=C transitioned to state=ask_user — aborting',
+      logHead: '[slack] waitForWaitingAndReconnect: persona=c transitioned to state=ask_user — aborting',
       enabledFollowUp: 'the health check reconnects it (tick sees alive && !connected on two ticks -> scheduleRestart -> reconnect; an ask_user or check_permission row is never typed into)',
       notice: { reason: 'blocked-on-prompt', autoRestartDisabled: true },
     })
@@ -8195,25 +8027,25 @@ describe('the wait-ended reports and the wait\'s lines (one literal pin per buil
 
   test('waitRowAbsentLine: the absent row at the poll and at the timeout read, a dead session either way, its cause a row read that is not dead evidence', () => {
     expect(waitRowAbsentLine(WAIT_REF_C)).toBe(
-      "[slack] waitForWaitingAndReconnect: persona=C's agent-director row is absent (ErrSpawnNotFound) — dead session (cause=row-absent: not dead evidence); the recovery's spawn classifies any leftover session",
+      "[slack] waitForWaitingAndReconnect: persona=c's agent-director row is absent (ErrSpawnNotFound) — dead session (cause=row-absent: not dead evidence); the recovery's spawn classifies any leftover session",
     )
     expect(waitRowAbsentLine(WAIT_REF_C, 10 * 60_000)).toBe(
-      "[slack] waitForWaitingAndReconnect: timed out for persona=C after 600000ms — agent-director row is absent (ErrSpawnNotFound) — dead session (cause=row-absent: not dead evidence); the recovery's spawn classifies any leftover session",
+      "[slack] waitForWaitingAndReconnect: timed out for persona=c after 600000ms — agent-director row is absent (ErrSpawnNotFound) — dead session (cause=row-absent: not dead evidence); the recovery's spawn classifies any leftover session",
     )
   })
 
   test('waitRowFinishedLine: a row read ended or missing at the poll and at the timeout read, a dead session either way, its cause a row read that is not dead evidence', () => {
     expect(waitRowFinishedLine(WAIT_REF_C, 'missing')).toBe(
-      "[slack] waitForWaitingAndReconnect: persona=C's row reads state=missing — dead session (cause=row-read-finished: not dead evidence); the recovery's resume or spawn decides what holds its name",
+      "[slack] waitForWaitingAndReconnect: persona=c's row reads state=missing — dead session (cause=row-read-finished: not dead evidence); the recovery's resume or spawn decides what holds its name",
     )
     expect(waitRowFinishedLine(WAIT_REF_C, 'ended', 10 * 60_000)).toBe(
-      "[slack] waitForWaitingAndReconnect: timed out for persona=C after 600000ms — its row reads state=ended — dead session (cause=row-read-finished: not dead evidence); the recovery's resume or spawn decides what holds its name",
+      "[slack] waitForWaitingAndReconnect: timed out for persona=c after 600000ms — its row reads state=ended — dead session (cause=row-read-finished: not dead evidence); the recovery's resume or spawn decides what holds its name",
     )
   })
 
   test('waitPollStatusErrorLine: the failed poll read named with its class; the wait goes on and posts nothing', () => {
     expect(waitPollStatusErrorLine(WAIT_REF_C, DESCRIBED, AD_ERROR_CLASS_UNAVAILABLE)).toBe(
-      '[slack] waitForWaitingAndReconnect: status read failed for persona=C: ErrTimeout message="timed out" (class=UNAVAILABLE) — its state is not known; still waiting for its working row, nothing posted',
+      '[slack] waitForWaitingAndReconnect: status read failed for persona=c: ErrTimeout message="timed out" (class=UNAVAILABLE) — its state is not known; still waiting for its working row, nothing posted',
     )
   })
 
@@ -8274,7 +8106,7 @@ describe('a row a findMissing sweep ended just before /mcp reconnect landed (Err
   /** Personas `A` and `B`, each launch polling every 1 ms. */
   function raceConfig(): PersonaConfig {
     return makeStandInPersonaConfig(
-      { A: { working_directory: '/a' }, B: { working_directory: '/b' } },
+      { a: { working_directory: '/a' }, b: { working_directory: '/b' } },
       fixtureDir,
       { agent_director_poll_interval_ms: 1 },
     )
@@ -8294,7 +8126,7 @@ describe('a row a findMissing sweep ended just before /mcp reconnect landed (Err
     sendKeysCalls: import('agent-director').SendKeysParams[]
     resumeCalls: import('agent-director').ResumeParams[]
   } {
-    const rows = new Map<string, string>([['cscb_A', 'waiting'], ['cscb_B', 'working']])
+    const rows = new Map<string, string>([['cscb_a', 'waiting'], ['cscb_b', 'working']])
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
     const resumeCalls: import('agent-director').ResumeParams[] = []
     let swept!: () => void
@@ -8308,14 +8140,14 @@ describe('a row a findMissing sweep ended just before /mcp reconnect landed (Err
     stub.get = async ({ instance_id }) => {
       const key = instance_id.slice(PERSONA_INSTANCE_ID_PREFIX.length)
       const row = personaRow(cfg, key, { state: rows.get(instance_id) })
-      if (key === 'A') await sweep
+      if (key === 'a') await sweep
       return row
     }
     stub.findMissing = async () => {
-      rows.set('cscb_A', 'missing')
-      rows.set('cscb_B', 'waiting')
+      rows.set('cscb_a', 'missing')
+      rows.set('cscb_b', 'waiting')
       swept()
-      return cannedFindMissing({ count: 1, ids: ['cscb_A'] })
+      return cannedFindMissing({ count: 1, ids: ['cscb_a'] })
     }
     stub.status = async ({ instance_id }) =>
       ({ state: rows.get(instance_id) }) as import('agent-director').StatusResult
@@ -8340,19 +8172,19 @@ describe('a row a findMissing sweep ended just before /mcp reconnect landed (Err
 
     let results: Array<Awaited<ReturnType<typeof spawnForPersona>>> = []
     const errLog = await withCapturedErr(async () => {
-      results = await Promise.all([spawnForPersona(personaOf(cfg, 'A'), cfg), spawnForPersona(personaOf(cfg, 'B'), cfg)])
+      results = await Promise.all([spawnForPersona(personaOf(cfg, 'a'), cfg), spawnForPersona(personaOf(cfg, 'b'), cfg)])
     })
 
-    expect(results).toEqual([{ key: 'A', action: 'resumed' }, { key: 'B', action: 'reconnected' }])
+    expect(results).toEqual([{ key: 'a', action: 'resumed' }, { key: 'b', action: 'reconnected' }])
     // A's keystrokes were refused once, with no second try; B's landed.
-    expect(race.sendKeysCalls).toEqual([{ instance_id: 'cscb_B', text: RECONNECT_TEXT, no_enter: true }, { instance_id: 'cscb_B', key: 'Enter' }])
-    expect(race.resumeCalls).toEqual([{ instance_id: 'cscb_A' }])
+    expect(race.sendKeysCalls).toEqual([{ instance_id: 'cscb_b', text: RECONNECT_TEXT, no_enter: true }, { instance_id: 'cscb_b', key: 'Enter' }])
+    expect(race.resumeCalls).toEqual([{ instance_id: 'cscb_a' }])
     expect(readLog()).toBe('')
     expect(notices).toEqual([])
-    expect(errLog.split('\n').filter((line) => line === refusedLine(renderPersonaRef('A', 'A')))).toEqual([])
+    expect(errLog.split('\n').filter((line) => line === refusedLine(renderPersonaRef('a', 'a')))).toEqual([])
     // the route names its own cause, a refusal that is not dead evidence.
     expect(linesWith(errLog, '[slack] spawnForPersona: dead session for ')).toEqual([
-      deadSessionRouteLine(renderPersonaRef('A', 'A'), 'waiting', carriedDeadEvidenceOf(DEAD_SESSION_CAUSE_ROW_NOT_INTERACTIVE), CARRIED_DEAD_EVIDENCE_NONE),
+      deadSessionRouteLine(renderPersonaRef('a', 'a'), 'waiting', carriedDeadEvidenceOf(DEAD_SESSION_CAUSE_ROW_NOT_INTERACTIVE), CARRIED_DEAD_EVIDENCE_NONE),
     ])
   })
 
@@ -8362,13 +8194,13 @@ describe('a row a findMissing sweep ended just before /mcp reconnect landed (Err
 
     let result: string | undefined
     const errLog = await withCapturedErr(async () => {
-      result = await reconnectMcp('C')
+      result = await reconnectMcp('c')
     })
 
     expect(result).toBe('dead-session')
-    expect(sendKeysCalls.map((c) => [c.instance_id, c.text])).toEqual([['cscb_C', RECONNECT_TEXT]])
+    expect(sendKeysCalls.map((c) => [c.instance_id, c.text])).toEqual([['cscb_c', RECONNECT_TEXT]])
     expect(notices).toEqual([])
-    expect(errLog.split('\n').filter((line) => line === refusedLine('persona=C'))).toHaveLength(1)
+    expect(errLog.split('\n').filter((line) => line === refusedLine('persona=c'))).toHaveLength(1)
   })
 
   /**
@@ -8397,13 +8229,13 @@ describe('a row a findMissing sweep ended just before /mcp reconnect landed (Err
 
     let result: string | undefined
     const errLog = await withCapturedErr(async () => {
-      result = await waitForWaitingAndReconnect('C', cfg)
+      result = await waitForWaitingAndReconnect('c', cfg)
     })
 
     expect(result).toBe('dead-session')
     expect(row.sendKeysCalls.map((c) => c.text)).toEqual([RECONNECT_TEXT])
     expect(notices).toEqual([])
-    expect(errLog.split('\n').filter((line) => line === refusedLine('persona=C'))).toHaveLength(1)
+    expect(errLog.split('\n').filter((line) => line === refusedLine('persona=c'))).toHaveLength(1)
   })
 
   test('REPRO: the ladder\'s working branch recovers the refused reconnect through resume: resumed, no [spawn-failed] entry, no notice', async () => {
@@ -8417,11 +8249,11 @@ describe('a row a findMissing sweep ended just before /mcp reconnect landed (Err
       resumeCalls,
     })
 
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
 
-    expect(result).toEqual({ key: 'C', action: 'resumed' })
+    expect(result).toEqual({ key: 'c', action: 'resumed' })
     expect(row.sendKeysCalls.map((c) => c.text)).toEqual([RECONNECT_TEXT])
-    expect(resumeCalls).toEqual([{ instance_id: 'cscb_C' }])
+    expect(resumeCalls).toEqual([{ instance_id: 'cscb_c' }])
     expect(readLog()).toBe('')
     expect(notices).toEqual([])
   })
@@ -8453,7 +8285,7 @@ describe('checkPromptRowDeferral', () => {
   })
 
   test('each persona\'s run starts at its first deferral; from 10 min on each deferral sweeps and reads its row again; a row read missing escalates once and ends the run; no notice of its own', async () => {
-    const rows = new Map<string, string>([['cscb_C', 'check_permission'], ['cscb_D', 'ask_user']])
+    const rows = new Map<string, string>([['cscb_c', 'check_permission'], ['cscb_d', 'ask_user']])
     const findMissingCalls: import('agent-director').FindMissingParams[] = []
     const statusCalls: import('agent-director').StatusParams[] = []
     installStub({
@@ -8464,24 +8296,24 @@ describe('checkPromptRowDeferral', () => {
 
     const verdicts: string[] = []
     await clock.advance(5_000)
-    verdicts.push(await checkPromptRowDeferral('C', 'check_permission')) // the run starts at 5 s
+    verdicts.push(await checkPromptRowDeferral('c', 'check_permission')) // the run starts at 5 s
     await clock.advance(PROMPT_ROW_SWEEP_AFTER_MS - 1)
-    verdicts.push(await checkPromptRowDeferral('C', 'check_permission'))
+    verdicts.push(await checkPromptRowDeferral('c', 'check_permission'))
     expect(findMissingCalls).toEqual([])
     await clock.advance(1)
-    verdicts.push(await checkPromptRowDeferral('C', 'check_permission')) // 10 min: sweeps; still check_permission
+    verdicts.push(await checkPromptRowDeferral('c', 'check_permission')) // 10 min: sweeps; still check_permission
     // Another persona's run is its own.
-    verdicts.push(await checkPromptRowDeferral('D', 'ask_user'))
-    rows.set('cscb_C', 'missing')
+    verdicts.push(await checkPromptRowDeferral('d', 'ask_user'))
+    rows.set('cscb_c', 'missing')
     await clock.advance(min(3))
-    verdicts.push(await checkPromptRowDeferral('C', 'check_permission'))
+    verdicts.push(await checkPromptRowDeferral('c', 'check_permission'))
     // The escalation ended the run: the next deferral starts a new one.
-    verdicts.push(await checkPromptRowDeferral('C', 'check_permission'))
+    verdicts.push(await checkPromptRowDeferral('c', 'check_permission'))
 
     expect(PROMPT_ROW_SWEEP_AFTER_MS).toBe(min(10))
     expect(verdicts).toEqual(['defer', 'defer', 'defer', 'defer', 'escalate', 'defer'])
     expect(findMissingCalls).toHaveLength(2)
-    expect(statusCalls.map((c) => c.instance_id)).toEqual(['cscb_C', 'cscb_C'])
+    expect(statusCalls.map((c) => c.instance_id)).toEqual(['cscb_c', 'cscb_c'])
     expect(notices).toEqual([])
   })
 
@@ -8491,15 +8323,15 @@ describe('checkPromptRowDeferral', () => {
 
     let verdicts: string[] = []
     const errLog = await withCapturedErr(async () => {
-      verdicts = [await checkPromptRowDeferral('C', 'ask_user')]
+      verdicts = [await checkPromptRowDeferral('c', 'ask_user')]
       await clock.advance(min(10))
-      verdicts.push(await checkPromptRowDeferral('C', 'ask_user'))
+      verdicts.push(await checkPromptRowDeferral('c', 'ask_user'))
     })
 
     expect(verdicts).toEqual(['defer', 'defer'])
     expect(findMissingCalls).toHaveLength(1)
     expect(linesWith(errLog, 'after the findMissing sweep failed')).toEqual([
-      `[slack] reconnectSession: prompt row: reading the row of persona=C after the findMissing sweep failed: ErrStatusBroken message="${REDACTED_AD_DESCRIPTION}"`,
+      `[slack] reconnectSession: prompt row: reading the row of persona=c after the findMissing sweep failed: ErrStatusBroken message="${REDACTED_AD_DESCRIPTION}"`,
     ])
     expect(errLog).not.toContain(LEAK_SENTINEL)
   })
@@ -8515,9 +8347,9 @@ describe('checkPromptRowDeferral', () => {
     installStub({ findMissingCalls: [], statusError: err })
 
     const errLog = await withCapturedErr(async () => {
-      await checkPromptRowDeferral('C', 'ask_user')
+      await checkPromptRowDeferral('c', 'ask_user')
       await clock.advance(min(10))
-      await checkPromptRowDeferral('C', 'ask_user')
+      await checkPromptRowDeferral('c', 'ask_user')
     })
 
     const described = describeAdFailureForLog(err)
@@ -8529,19 +8361,19 @@ describe('checkPromptRowDeferral', () => {
   })
 
   test('a launch for the persona ends its run, and so does the end of its not-connected episode', async () => {
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     const findMissingCalls: import('agent-director').FindMissingParams[] = []
     installStub({ findMissingCalls, statusResult: { state: 'waiting' } as import('agent-director').StatusResult })
 
-    expect(await checkPromptRowDeferral('C', 'check_permission')).toBe('defer') // the run starts at 0
+    expect(await checkPromptRowDeferral('c', 'check_permission')).toBe('defer') // the run starts at 0
     await clock.advance(min(9))
-    await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    await spawnForPersona(personaOf(cfg, 'c'), cfg)
     await clock.advance(min(2))
-    expect(await checkPromptRowDeferral('C', 'check_permission')).toBe('defer') // a new run starts at 11 min
+    expect(await checkPromptRowDeferral('c', 'check_permission')).toBe('defer') // a new run starts at 11 min
     await clock.advance(min(9))
-    forgetNotConnectedEpisode('C')
+    forgetNotConnectedEpisode('c')
     await clock.advance(min(2))
-    expect(await checkPromptRowDeferral('C', 'check_permission')).toBe('defer') // a new run starts at 22 min
+    expect(await checkPromptRowDeferral('c', 'check_permission')).toBe('defer') // a new run starts at 22 min
 
     expect(findMissingCalls).toEqual([])
   })
@@ -8560,19 +8392,19 @@ describe('a teardown cancels a launch\'s wait for a working row (cancelWorkingRo
     let result: Awaited<ReturnType<typeof spawnForPersona>> | undefined
     let cancels: boolean[] = []
     const errLog = await withCapturedErr(async () => {
-      const launch = spawnForPersona(personaOf(cfg, 'C'), cfg, false)
+      const launch = spawnForPersona(personaOf(cfg, 'c'), cfg, false)
       await pollUntil(() => row.readPaneCalls.length === 1)
-      cancels = [cancelWorkingRowWait('C'), cancelWorkingRowWait('C')]
+      cancels = [cancelWorkingRowWait('c'), cancelWorkingRowWait('c')]
       result = await launch
     })
 
     expect(cancels).toEqual([true, false])
-    expect(result).toEqual({ key: 'C', action: 'not-reconnected' })
-    expect(isLaunchInFlight('C')).toBe(false)
+    expect(result).toEqual({ key: 'c', action: 'not-reconnected' })
+    expect(isLaunchInFlight('c')).toBe(false)
     expect(row.statusCalls).toHaveLength(1)
     expect(row.sendKeysCalls).toEqual([])
-    expect(linesWith(errLog, 'persona=C — cancelling its launch\'s wait for its working row')).toHaveLength(1)
-    expect(linesWith(errLog, `the wait for ${renderPersonaRef('C', 'C')} was cancelled (its persona is being torn down) — nothing typed`)).toHaveLength(1)
+    expect(linesWith(errLog, 'persona=c — cancelling its launch\'s wait for its working row')).toHaveLength(1)
+    expect(linesWith(errLog, `the wait for ${renderPersonaRef('c', 'c')} was cancelled (its persona is being torn down) — nothing typed`)).toHaveLength(1)
   })
 
   test('a launch in flight whose wait has not started: the wait it starts is cancelled from its first check (no sweep, poll or read, nothing typed), and the cancel ends with that launch', async () => {
@@ -8583,29 +8415,29 @@ describe('a teardown cancels a launch\'s wait for a working row (cancelWorkingRo
     let result: Awaited<ReturnType<typeof spawnForPersona>> | undefined
     let cancels: boolean[] = []
     const errLog = await withCapturedErr(async () => {
-      const launch = spawnForPersona(personaOf(cfg, 'C'), cfg, false)
-      await held.entered('cscb_C')
-      cancels = [cancelWorkingRowWait('C'), cancelWorkingRowWait('C')]
-      held.fail('cscb_C', errInstanceIdCollision())
+      const launch = spawnForPersona(personaOf(cfg, 'c'), cfg, false)
+      await held.entered('cscb_c')
+      cancels = [cancelWorkingRowWait('c'), cancelWorkingRowWait('c')]
+      held.fail('cscb_c', errInstanceIdCollision())
       result = await launch
     })
 
     expect(cancels).toEqual([true, false])
-    expect(result).toEqual({ key: 'C', action: 'not-reconnected' })
+    expect(result).toEqual({ key: 'c', action: 'not-reconnected' })
     expect([row.findMissingCalls, row.statusCalls, row.readPaneCalls, row.sendKeysCalls]).toEqual([[], [], [], []])
-    expect(linesWith(errLog, 'persona=C — its launch in flight will not wait for a working row')).toHaveLength(1)
-    expect(linesWith(errLog, `the wait for ${renderPersonaRef('C', 'C')} was cancelled`)).toHaveLength(1)
+    expect(linesWith(errLog, 'persona=c — its launch in flight will not wait for a working row')).toHaveLength(1)
+    expect(linesWith(errLog, `the wait for ${renderPersonaRef('c', 'c')} was cancelled`)).toHaveLength(1)
     // Nothing in flight now: nothing to cancel, and a later wait runs as usual.
-    expect(cancelWorkingRowWait('C')).toBe(false)
+    expect(cancelWorkingRowWait('c')).toBe(false)
     row.state = 'waiting'
-    expect(await waitForWaitingAndReconnect('C', cfg)).toBe('ok')
+    expect(await waitForWaitingAndReconnect('c', cfg)).toBe('ok')
   })
 
   test('no launch in flight: nothing to cancel, and nothing logged', async () => {
     installStub({})
     let cancelled: boolean | undefined
     const errLog = await withCapturedErr(() => {
-      cancelled = cancelWorkingRowWait('C')
+      cancelled = cancelWorkingRowWait('c')
     })
 
     expect(cancelled).toBe(false)
@@ -8627,7 +8459,7 @@ describe('one persona waiting for its working row does not hold up the start pas
   /** Personas A and B; only A's first spawn collides with its `working` row. A's row reads `aState()`, B's `waiting`; `extra` adds stub answers. */
   function parkedA(pollMs: number, aState: () => RowReading, extra: StubClientOptions = {}) {
     const cfg = makeStandInPersonaConfig(
-      { A: { working_directory: '/x/a' }, B: { working_directory: '/x/b' } },
+      { a: { working_directory: '/x/a' }, b: { working_directory: '/x/b' } },
       fixtureDir,
       { agent_director_poll_interval_ms: pollMs },
     )
@@ -8636,20 +8468,20 @@ describe('one persona waiting for its working row does not hold up the start pas
       ...extra,
       sendKeysCalls,
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
-      getFn: () => { const reading = aState(); return reading instanceof Error ? reading : { ...personaRow(cfg, 'A'), state: reading } },
+      getFn: () => { const reading = aState(); return reading instanceof Error ? reading : { ...personaRow(cfg, 'a'), state: reading } },
       statusFn: (params) => {
-        const reading = params.instance_id === 'cscb_A' ? aState() : 'waiting'
+        const reading = params.instance_id === 'cscb_a' ? aState() : 'waiting'
         return reading instanceof Error ? reading : ({ state: reading } as import('agent-director').StatusResult)
       },
       readPaneFn: () => cannedReadPaneResult(aState() === 'working' ? SPINNER_PANE : IDLE_PANE),
     })
-    return { cfg, sendKeysCalls, ref: renderPersonaRef('A', 'A') }
+    return { cfg, sendKeysCalls, ref: renderPersonaRef('a', 'a') }
   }
 
   test('REPRO: concurrency 1, A\'s working row stuck mid-turn — A\'s launch is parked (its slot freed, still in flight), B and C launch, and the pass returns counting A apart; A\'s outcome is logged when it settles', async () => {
     captureStartupErrors()
     const cfg = makeStandInPersonaConfig(
-      { A: { working_directory: '/x/a' }, B: { working_directory: '/x/b' }, C: { working_directory: '/x/c' } },
+      { a: { working_directory: '/x/a' }, b: { working_directory: '/x/b' }, c: { working_directory: '/x/c' } },
       fixtureDir,
       { agent_director_poll_interval_ms: 1 },
     )
@@ -8661,8 +8493,8 @@ describe('one persona waiting for its working row does not hold up the start pas
       sendKeysCalls,
       // Only A (launched first) collides; B and C spawn fresh.
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
-      getFn: () => personaRow(cfg, 'A', { state: aState }),
-      statusFn: (params) => ({ state: params.instance_id === 'cscb_A' ? aState : 'waiting' }) as import('agent-director').StatusResult,
+      getFn: () => personaRow(cfg, 'a', { state: aState }),
+      statusFn: (params) => ({ state: params.instance_id === 'cscb_a' ? aState : 'waiting' }) as import('agent-director').StatusResult,
       readPaneFn: () => cannedReadPaneResult(aState === 'working' ? SPINNER_PANE : IDLE_PANE),
     })
 
@@ -8674,26 +8506,26 @@ describe('one persona waiting for its working row does not hold up the start pas
       void start.then((r) => { result = r })
       await pollUntil(() => result !== undefined)
       returnedWhileAWaits = result !== undefined
-      aInFlightAtReturn = isLaunchInFlight('A')
+      aInFlightAtReturn = isLaunchInFlight('a')
       // A's turn ends: its row reads waiting, and its background launch reconnects it.
       aState = 'waiting'
       await start
-      await whenLaunchSettled('A')
+      await whenLaunchSettled('a')
     })
 
     expect(returnedWhileAWaits).toBe(true)
     expect(aInFlightAtReturn).toBe(true)
-    expect(isLaunchInFlight('A')).toBe(false)
-    expect(spawnCalls.map((p) => p.instance_id)).toEqual(['cscb_A', 'cscb_B', 'cscb_C'])
+    expect(isLaunchInFlight('a')).toBe(false)
+    expect(spawnCalls.map((p) => p.instance_id)).toEqual(['cscb_a', 'cscb_b', 'cscb_c'])
     expect(result!.perPersona).toEqual([
-      { key: 'A', action: 'waiting-in-background' },
-      { key: 'B', action: 'spawned' },
-      { key: 'C', action: 'spawned' },
+      { key: 'a', action: 'waiting-in-background' },
+      { key: 'b', action: 'spawned' },
+      { key: 'c', action: 'spawned' },
     ])
     // Read once A's launch has settled: the parked launch is counted in none of the contract five counts either.
     expect(result!).toMatchObject({ waitingInBackground: 1, succeeded: 2, freshSpawned: 2, reconnected: 0, notReconnected: 0, failed: 0, latched: 0, retrying: 0, sequenceWaiting: 0, held: 0, freshRetired: 0 })
-    expect(sendKeysCalls).toEqual([{ instance_id: 'cscb_A', text: RECONNECT_TEXT, no_enter: true }, { instance_id: 'cscb_A', key: 'Enter' }])
-    const ref = renderPersonaRef('A', 'A')
+    expect(sendKeysCalls).toEqual([{ instance_id: 'cscb_a', text: RECONNECT_TEXT, no_enter: true }, { instance_id: 'cscb_a', key: 'Enter' }])
+    const ref = renderPersonaRef('a', 'a')
     expect(linesWith(errLog, `startupSessionManager: ${ref} is waiting for its working row to settle`)).toHaveLength(1)
     expect(errLog).toContain('0 reconnected, 0 no-op, 0 failed, 0 not brought up, 0 not reconnected')
     expect(errLog).toContain('startupSessionManager: 1 persona(s) still waiting in the background for a working row')
@@ -8710,14 +8542,14 @@ describe('one persona waiting for its working row does not hold up the start pas
     let cancelled: boolean | undefined
     const errLog = await withCapturedErr(async () => {
       result = await startupSessionManager(cfg, { concurrency: 1 })
-      cancelled = cancelWorkingRowWait('A')
-      await whenLaunchSettled('A')
+      cancelled = cancelWorkingRowWait('a')
+      await whenLaunchSettled('a')
       await settleNotices()
     })
 
-    expect(result!.perPersona).toEqual([{ key: 'A', action: 'waiting-in-background' }, { key: 'B', action: 'spawned' }])
+    expect(result!.perPersona).toEqual([{ key: 'a', action: 'waiting-in-background' }, { key: 'b', action: 'spawned' }])
     expect(cancelled).toBe(true)
-    expect(isLaunchInFlight('A')).toBe(false)
+    expect(isLaunchInFlight('a')).toBe(false)
     expect(sendKeysCalls).toEqual([])
     expect(linesWith(errLog, `startupSessionManager: background launch for ${ref} settled: not-reconnected`)).toHaveLength(1)
   })
@@ -8731,7 +8563,7 @@ describe('one persona waiting for its working row does not hold up the start pas
     // then on, so building the recovery's launch parameters fails.
     const { cfg, sendKeysCalls, ref } = parkedA(1, () => aState, { sendKeysError: errTmuxSendKeys() })
     const launchFailure = Object.assign(new Error(leakyMessage('recovery launch failed', 'parked')), { detail: LEAK_SENTINEL })
-    const personaA = personaOf(cfg, 'A')
+    const personaA = personaOf(cfg, 'a')
     const configDirA = personaA.claude_config_dir
     Object.defineProperty(personaA, 'claude_config_dir', {
       get() {
@@ -8746,13 +8578,13 @@ describe('one persona waiting for its working row does not hold up the start pas
     const errLog = await withCapturedErr(async () => {
       result = await startupSessionManager(cfg, { concurrency: 1 })
       aState = 'waiting'
-      await whenLaunchSettled('A')
+      await whenLaunchSettled('a')
       await settleNotices()
     })
 
-    expect(result!.perPersona).toEqual([{ key: 'A', action: 'waiting-in-background' }, { key: 'B', action: 'spawned' }])
-    expect(isLaunchInFlight('A')).toBe(false)
-    expect(sendKeysCalls.map((c) => [c.instance_id, c.text])).toEqual([['cscb_A', RECONNECT_TEXT]])
+    expect(result!.perPersona).toEqual([{ key: 'a', action: 'waiting-in-background' }, { key: 'b', action: 'spawned' }])
+    expect(isLaunchInFlight('a')).toBe(false)
+    expect(sendKeysCalls.map((c) => [c.instance_id, c.text])).toEqual([['cscb_a', RECONNECT_TEXT]])
     const lines = linesWith(errLog, 'unexpected error in the background launch')
     expect(lines).toHaveLength(1)
     expect(lines[0]).toStartWith(
@@ -8784,17 +8616,17 @@ describe('invariants', () => {
 
   test('every spawn call site emits relay_mode=on', async () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     installStub({
       spawnCalls,
       spawnQueue: [
         cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision()),
-        cannedOk<StubSpawnResult>({ instance_id: 'cscb_C' }),
+        cannedOk<StubSpawnResult>({ instance_id: 'cscb_c' }),
       ],
       resumeError: errNoSessionId(),
-      getResult: personaRow(cfg, 'C', { state: 'ended' }),
+      getResult: personaRow(cfg, 'c', { state: 'ended' }),
     })
-    await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    await spawnForPersona(personaOf(cfg, 'c'), cfg)
     // Both spawns (initial + retry-after-delete) must carry relay_mode='on'.
     expect(spawnCalls.length).toBeGreaterThanOrEqual(1)
     for (const p of spawnCalls) {
@@ -8860,7 +8692,7 @@ describe('invariants', () => {
 // ---------------------------------------------------------------------------
 
 /** The persona every success site launches. */
-const SUCCESS_SITE_KEY = 'C'
+const SUCCESS_SITE_KEY = 'c'
 const SUCCESS_SITE_ID = personaInstanceId(SUCCESS_SITE_KEY)
 
 type SpawnResultOf = import('agent-director').SpawnResult
@@ -8964,17 +8796,17 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
 
   test('site #1: reconnectMcp ErrSystemInstallDisappeared → ad-unreachable, no spawn-failure notice', async () => {
     installStub({ sendKeysError: new ErrSystemInstallDisappeared('send-keys', BIN) })
-    const result = await reconnectMcp('C')
+    const result = await reconnectMcp('c')
     expect(result).toBe('transient')
-    expect(getOutageFlags('C').has('ad-unreachable')).toBe(true)
+    expect(getOutageFlags('c').has('ad-unreachable')).toBe(true)
     expect(notices).toHaveLength(0)
   })
 
   test('site #1b: reconnectMcp ErrTmuxNotAvailable → tmux-unavailable, no spawn-failure notice', async () => {
     installStub({ sendKeysError: new ErrTmuxNotAvailable('send-keys', 'ErrTmuxNotAvailable', 'tmux not available') })
-    const result = await reconnectMcp('C')
+    const result = await reconnectMcp('c')
     expect(result).toBe('transient')
-    expect(getOutageFlags('C').has('tmux-unavailable')).toBe(true)
+    expect(getOutageFlags('c').has('tmux-unavailable')).toBe(true)
     expect(notices).toHaveLength(0)
   })
 
@@ -8987,10 +8819,10 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
   test('site #8: waitForWaitingAndReconnect ErrSystemInstallDisappeared → ad-unreachable, no spawn-failure notice; the wait polls on and ends not-reconnected', async () => {
     const clock = useFakeNow()
     rowFailingAtEveryRead(clock, new ErrSystemInstallDisappeared('status', BIN))
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
-    const result = await waitForWaitingAndReconnect('C', cfg)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const result = await waitForWaitingAndReconnect('c', cfg)
     expect(result).toBe('not-reconnected')
-    expect(getOutageFlags('C').has('ad-unreachable')).toBe(true)
+    expect(getOutageFlags('c').has('ad-unreachable')).toBe(true)
     expect(notices).toHaveLength(0)
   })
 
@@ -9002,18 +8834,18 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
   // -------------------------------------------------------------------------
 
   test('site #9: the reuse spawn replacing a finished row (resume_enabled=false) ErrSystemInstallDisappeared → ad-unreachable, refused: no further launch, no kill or delete, no spawn-failure notice', async () => {
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir, { resume_enabled: false })
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir, { resume_enabled: false })
     const calls = newLadderCalls()
     installStub({
       ...calls,
       spawnQueue: [cannedErr(errInstanceIdCollision()), cannedErr(new ErrSystemInstallDisappeared('spawn', BIN))],
-      getResult: personaRow(cfg, 'C', { state: 'ended' }),
+      getResult: personaRow(cfg, 'c', { state: 'ended' }),
     })
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('failed')
     expect([calls.killCalls, calls.deleteCalls]).toEqual([[], []])
     expect(calls.spawnCalls.map((call) => call.reuse_finished)).toEqual([undefined, true])
-    expect(getOutageFlags('C').has('ad-unreachable')).toBe(true)
+    expect(getOutageFlags('c').has('ad-unreachable')).toBe(true)
     expect(notices).toHaveLength(0)
   })
 
@@ -9023,22 +8855,22 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
 
   test('site #11: initial spawn ErrSystemInstallDisappeared → ad-unreachable, no spawn-failure notice', async () => {
     installStub({ spawnError: new ErrSystemInstallDisappeared('spawn', BIN) })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir)
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('failed')
-    expect(getOutageFlags('C').has('ad-unreachable')).toBe(true)
+    expect(getOutageFlags('c').has('ad-unreachable')).toBe(true)
     expect(notices).toHaveLength(0)
   })
 
   test('site #11b: initial spawn ErrCwdNotFound → cwd-unreachable with the persona working_directory as detail, no spawn-failure notice', async () => {
     installStub({ spawnError: new ErrCwdNotFound('spawn', 'ErrCwdNotFound', `cwd ${CWD} does not exist`) })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir)
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('failed')
-    expect(getOutageFlags('C').has('cwd-unreachable')).toBe(true)
+    expect(getOutageFlags('c').has('cwd-unreachable')).toBe(true)
     // The detail is the persona's working_directory (withSpawnDetection's
     // workingDirectory arg), in an onset notice for the persona key
-    expect(outageEmissions.some(e => e.key === 'C' && e.text.includes(CWD))).toBe(true)
+    expect(outageEmissions.some(e => e.key === 'c' && e.text.includes(CWD))).toBe(true)
     expect(notices).toHaveLength(0)
   })
 
@@ -9051,10 +8883,10 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
       spawnQueue: [cannedErr(errInstanceIdCollision())],
       getError: new ErrSystemInstallDisappeared('get', BIN),
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir)
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('failed')
-    expect(getOutageFlags('C').has('ad-unreachable')).toBe(true)
+    expect(getOutageFlags('c').has('ad-unreachable')).toBe(true)
     expect(notices).toHaveLength(0)
   })
 
@@ -9070,10 +8902,10 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
       ],
       getError: errSpawnNotFound(),
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir)
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('failed')
-    expect(getOutageFlags('C').has('ad-unreachable')).toBe(true)
+    expect(getOutageFlags('c').has('ad-unreachable')).toBe(true)
     expect(notices).toHaveLength(0)
   })
 
@@ -9082,17 +8914,17 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
   // -------------------------------------------------------------------------
 
   test('site #14: the reuse spawn replacing a finished row ErrCwdNotFound → cwd-unreachable, no spawn-failure notice', async () => {
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir, { resume_enabled: false })
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir, { resume_enabled: false })
     installStub({
       spawnQueue: [
         cannedErr(errInstanceIdCollision()),
         cannedErr(new ErrCwdNotFound('spawn', 'ErrCwdNotFound', `cwd ${CWD} does not exist`)),
       ],
-      getResult: personaRow(cfg, 'C', { state: 'ended' }),
+      getResult: personaRow(cfg, 'c', { state: 'ended' }),
     })
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('failed')
-    expect(getOutageFlags('C').has('cwd-unreachable')).toBe(true)
+    expect(getOutageFlags('c').has('cwd-unreachable')).toBe(true)
     expect(notices).toHaveLength(0)
   })
 
@@ -9101,15 +8933,15 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
   // -------------------------------------------------------------------------
 
   test('site #15: resume ErrSystemInstallDisappeared → ad-unreachable, no spawn-failure notice', async () => {
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir)
     installStub({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
-      getResult: personaRow(cfg, 'C', { state: 'ended' }),
+      getResult: personaRow(cfg, 'c', { state: 'ended' }),
       resumeError: new ErrSystemInstallDisappeared('resume', BIN),
     })
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('failed')
-    expect(getOutageFlags('C').has('ad-unreachable')).toBe(true)
+    expect(getOutageFlags('c').has('ad-unreachable')).toBe(true)
     expect(notices).toHaveLength(0)
   })
 
@@ -9118,18 +8950,18 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
   // -------------------------------------------------------------------------
 
   test('site #16: reuse spawn after ErrNoSessionId ErrCwdNotFound → cwd-unreachable, no spawn-failure notice', async () => {
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir)
     installStub({
       spawnQueue: [
         cannedErr(errInstanceIdCollision()),
         cannedErr(new ErrCwdNotFound('spawn', 'ErrCwdNotFound', `cwd ${CWD} does not exist`)),
       ],
-      getResult: personaRow(cfg, 'C', { state: 'ended' }),
+      getResult: personaRow(cfg, 'c', { state: 'ended' }),
       resumeError: errNoSessionId(),
     })
-    const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+    const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('failed')
-    expect(getOutageFlags('C').has('cwd-unreachable')).toBe(true)
+    expect(getOutageFlags('c').has('cwd-unreachable')).toBe(true)
     expect(notices).toHaveLength(0)
   })
 
@@ -9143,7 +8975,7 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
 // ---------------------------------------------------------------------------
 
 describe('wrapper-migration: spawn/resume success-clear (Group C)', () => {
-  const CH = 'C_CLEAR'
+  const CH = 'c_clear'
 
   function setupFlags(): void {
     preSetAllFlags(CH)
@@ -9259,7 +9091,7 @@ describe('wrapper-migration: spawn/resume success-clear (Group C)', () => {
 // ---------------------------------------------------------------------------
 
 describe('ErrJsonlMissing amnesia diagnostic + honest counters', () => {
-  const CH = 'C_WRB'
+  const CH = 'c_wrb'
   const CWD = '/repo/wrb'
 
   // Cleanup handles for temp archive dirs built during this suite (drained in afterEach).
@@ -9411,7 +9243,7 @@ describe('ErrJsonlMissing amnesia diagnostic + honest counters', () => {
 // ---------------------------------------------------------------------------
 
 describe('ErrJsonlNeverWritten → a lossless reuse spawn of the same id', () => {
-  const CH = 'C_JGF'
+  const CH = 'c_jgf'
   const CWD = '/repo/jgf'
 
   beforeEach(() => {
@@ -10828,50 +10660,50 @@ describe('whenLaunchSettled: waits for the key\'s launch in flight, never reject
     const calls = makeStubCallLog()
     installStub(calls)
 
-    expect(await settledNow(whenLaunchSettled('K'))).toBe(true)
+    expect(await settledNow(whenLaunchSettled('k'))).toBe(true)
     expect(stubCallCount(calls)).toBe(0)
-    expect(isLaunchInFlight('K')).toBe(false)
+    expect(isLaunchInFlight('k')).toBe(false)
   })
 
   test('K\'s launch held open: K\'s wait stays pending until the spawn is released, L\'s resolves at once; one spawn in total', async () => {
-    const cfg = makeStandInPersonaConfig({ K: { working_directory: '/x/k' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ k: { working_directory: '/x/k' } }, fixtureDir)
     const held = holdSpawns(installStub({}))
 
-    const launch = spawnForPersona(personaOf(cfg, 'K'), cfg)
-    await held.entered('cscb_K')
-    const waitK = whenLaunchSettled('K')
+    const launch = spawnForPersona(personaOf(cfg, 'k'), cfg)
+    await held.entered('cscb_k')
+    const waitK = whenLaunchSettled('k')
 
     expect(await settledNow(waitK)).toBe(false)
-    expect(await settledNow(whenLaunchSettled('L'))).toBe(true)
+    expect(await settledNow(whenLaunchSettled('l'))).toBe(true)
 
-    held.release('cscb_K')
+    held.release('cscb_k')
     await waitK
-    expect(await launch).toEqual({ key: 'K', action: 'spawned' })
+    expect(await launch).toEqual({ key: 'k', action: 'spawned' })
     expect(held.calls).toHaveLength(1)
   })
 
   test('a launch whose promise rejects: the wait still resolves (never rejects), and a failed spawn settles it too', async () => {
-    const cfg = makeStandInPersonaConfig({ K: { working_directory: '/x/k' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ k: { working_directory: '/x/k' } }, fixtureDir)
     captureStartupErrors()
     const held = holdSpawns(installStub({}))
     // A config whose spawn parameters cannot be built: the ladder itself rejects.
     const broken = Object.defineProperty({ ...cfg }, 'cron_table_path', { get: () => { throw new Error('unreadable') } })
 
     await withCapturedErr(async () => {
-      const rejected = spawnForPersona(personaOf(cfg, 'K'), broken).catch((err: unknown) => err)
-      await expect(whenLaunchSettled('K')).resolves.toBeUndefined()
+      const rejected = spawnForPersona(personaOf(cfg, 'k'), broken).catch((err: unknown) => err)
+      await expect(whenLaunchSettled('k')).resolves.toBeUndefined()
       expect(await rejected).toBeInstanceOf(Error)
 
-      const failing = spawnForPersona(personaOf(cfg, 'K'), cfg)
-      await held.entered('cscb_K')
-      const waitK = whenLaunchSettled('K')
+      const failing = spawnForPersona(personaOf(cfg, 'k'), cfg)
+      await held.entered('cscb_k')
+      const waitK = whenLaunchSettled('k')
       expect(await settledNow(waitK)).toBe(false)
-      held.fail('cscb_K', errGeneric('spawn', 'ErrSpawnBroken'))
+      held.fail('cscb_k', errGeneric('spawn', 'ErrSpawnBroken'))
       await expect(waitK).resolves.toBeUndefined()
       expect((await failing).action).toBe('failed')
       await settleNotices()
     })
-    expect(isLaunchInFlight('K')).toBe(false)
+    expect(isLaunchInFlight('k')).toBe(false)
   })
 })
 
@@ -10954,16 +10786,16 @@ describe('agent-director failure text in startup records and the spawn-failure n
   test('a spawn failing with a base AgentDirectorError whose errName is token-shaped (UNCLASSIFIED) and whose description holds a URL and a fake token is refused: no spawn-failed record and no notice; its one refusal line names its type and the redacted description once; nothing leaks', async () => {
     const readLog = captureStartupErrors()
     installStub({ spawnError: new AgentDirectorError('spawn', tokenErrName(), adDescription()) })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     let result: Awaited<ReturnType<typeof spawnForPersona>> | undefined
     const errLog = await withCapturedErr(async () => {
-      result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
+      result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     })
 
-    expect(result).toEqual({ key: 'C', action: 'failed' })
+    expect(result).toEqual({ key: 'c', action: 'failed' })
     expect(countStartupEntries(readLog(), STARTUP_ERROR_SPAWN_FAILED)).toBe(0)
     expect(notices).toEqual([])
-    const refused = errLog.split('\n').filter((l) => l.startsWith(`[slack] spawnForPersona: spawn refused for ${renderPersonaRef('C', 'C')}: `))
+    const refused = errLog.split('\n').filter((l) => l.startsWith(`[slack] spawnForPersona: spawn refused for ${renderPersonaRef('c', 'c')}: `))
     expect(refused).toHaveLength(1)
     expect(refused[0]).toContain(': AgentDirectorError message="')
     expect(refused[0]).toContain(`${REDACTED_AD_DESCRIPTION}"`)
@@ -10978,13 +10810,13 @@ describe('agent-director failure text in startup records and the spawn-failure n
     const readLog = captureStartupErrors()
     const launchFailureName = errTmuxSessionCreate('spawn').errName
     installStub({ spawnError: new ErrTmuxSessionCreate('spawn', launchFailureName, adDescription()) })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     const errLog = await withCapturedErr(async () => {
-      await spawnForPersona(personaOf(cfg, 'C'), cfg)
+      await spawnForPersona(personaOf(cfg, 'c'), cfg)
     })
 
     const entry = onlyStartupEntry(readLog(), STARTUP_ERROR_SPAWN_FAILED)
-    expect(entry.endsWith(`] [${STARTUP_ERROR_SPAWN_FAILED}] spawn failed for ${renderPersonaRef('C', 'C')}: ${launchFailureName} message=${JSON.stringify(REDACTED_AD_DESCRIPTION)}`)).toBe(true)
+    expect(entry.endsWith(`] [${STARTUP_ERROR_SPAWN_FAILED}] spawn failed for ${renderPersonaRef('c', 'c')}: ${launchFailureName} message=${JSON.stringify(REDACTED_AD_DESCRIPTION)}`)).toBe(true)
     assertNoLeak({ errLog, startupErrorsLog: readLog(), notices })
   })
 
@@ -13256,28 +13088,28 @@ describe('the session manager\'s latch install', () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const statusCalls: import('agent-director').StatusParams[] = []
     installStub({ spawnQueue: [cannedErr(row.build())], spawnCalls, statusCalls })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
 
     let result: SpawnPersonaResult | undefined
     const errLog = await withCapturedErr(async () => {
-      result = await spawnForPersona(personaOf(cfg, 'C'), cfg, true)
+      result = await spawnForPersona(personaOf(cfg, 'c'), cfg, true)
     })
 
-    expect(result).toStrictEqual({ key: 'C', action: 'latched' })
-    const conflictLines = conflictLinesIn(errLog.split('\n'), 'C')
+    expect(result).toStrictEqual({ key: 'c', action: 'latched' })
+    const conflictLines = conflictLinesIn(errLog.split('\n'), 'c')
     expect(conflictLines).toHaveLength(1)
     expect(conflictLines[0]).toContain(' — CONFLICT: no latch is installed, so nothing is latched; ')
     expect(statusCalls).toEqual([])
     expect(spawnCalls).toHaveLength(1)
     expect(notices).toEqual([])
     expect(countStartupEntries(readLog(), STARTUP_ERROR_SPAWN_FAILED)).toBe(0)
-    expect(getFailureCount('C')).toBe(0)
+    expect(getFailureCount('c')).toBe(0)
     assertNoLeak({ errLog, notices })
 
     const secondErrLog = await withCapturedErr(async () => {
-      result = await spawnForPersona(personaOf(cfg, 'C'), cfg, true)
+      result = await spawnForPersona(personaOf(cfg, 'c'), cfg, true)
     })
-    expect(result).toStrictEqual({ key: 'C', action: 'spawned' })
+    expect(result).toStrictEqual({ key: 'c', action: 'spawned' })
     expect(spawnCalls).toHaveLength(2)
     assertNoLeak({ errLog: secondErrLog, notices })
   })
@@ -13300,23 +13132,23 @@ describe('the session manager\'s latch install', () => {
     }
     setConflictLatch(latch)
     installStub({ spawnError: row.build(), statusError: errSpawnNotFound() })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
 
     let result: SpawnPersonaResult | undefined
     const errLog = await withCapturedErr(async () => {
-      result = await spawnForPersona(personaOf(cfg, 'C'), cfg, true)
+      result = await spawnForPersona(personaOf(cfg, 'c'), cfg, true)
     })
 
-    expect(result).toStrictEqual({ key: 'C', action: 'latched' })
-    expect(sets).toEqual(['C'])
+    expect(result).toStrictEqual({ key: 'c', action: 'latched' })
+    expect(sets).toEqual(['c'])
     // The one CONFLICT line says the latch failed (no separate line).
-    const conflictLines = conflictLinesIn(errLog.split('\n'), 'C')
+    const conflictLines = conflictLinesIn(errLog.split('\n'), 'c')
     expect(conflictLines).toHaveLength(1)
     expect(conflictLines[0]).toContain(' — CONFLICT: latching the persona failed: ')
     expect(conflictLines[0]).toContain('latch store broken')
     expect(notices).toEqual([])
     expect(countStartupEntries(readLog(), STARTUP_ERROR_SPAWN_FAILED)).toBe(0)
-    expect(getFailureCount('C')).toBe(0)
+    expect(getFailureCount('c')).toBe(0)
   })
 
   // a provenance_conflict note on P's own row (the
@@ -13343,27 +13175,27 @@ describe('the session manager\'s latch install', () => {
     const sets: string[] = []
     const latch = latchOf(sets)
     setConflictLatch(latch)
-    setConfiguredPersonaQuery((key) => key === 'C')
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    setConfiguredPersonaQuery((key) => key === 'c')
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
     const calls = makeStubCallLog()
-    installStub({ ...calls, spawnQueue: [cannedErr(errInstanceIdCollision())], getResult: personaRow(cfg, 'C', { state: 'ended', liveness_note: provenanceNote }) })
+    installStub({ ...calls, spawnQueue: [cannedErr(errInstanceIdCollision())], getResult: personaRow(cfg, 'c', { state: 'ended', liveness_note: provenanceNote }) })
 
     let result: SpawnPersonaResult | undefined
     const errLog = await withCapturedErr(async () => {
-      result = await spawnForPersona(personaOf(cfg, 'C'), cfg, true)
+      result = await spawnForPersona(personaOf(cfg, 'c'), cfg, true)
     })
 
-    expect(result).toStrictEqual({ key: 'C', action: 'latched' })
+    expect(result).toStrictEqual({ key: 'c', action: 'latched' })
     expect(calls.spawnCalls).toHaveLength(1)
     expect(calls.getCalls).toHaveLength(1)
     expect(stubCallCount(calls)).toBe(2)
-    expect(sets).toEqual(latch === undefined ? [] : ['C'])
+    expect(sets).toEqual(latch === undefined ? [] : ['c'])
     const noteLines = errLog.split('\n').filter((line) => line.includes(': its row carries the liveness note provenance_conflict (state=ended)'))
     expect(noteLines).toHaveLength(1)
     expect(noteLines[0]).toContain(outcome)
     expect(notices).toEqual([])
     expect(countStartupEntries(readLog(), STARTUP_ERROR_SPAWN_FAILED)).toBe(0)
-    expect(getFailureCount('C')).toBe(0)
+    expect(getFailureCount('c')).toBe(0)
     assertNoLeak({ errLog, notices })
   })
 
@@ -13389,27 +13221,27 @@ describe('the session manager\'s latch install', () => {
     setConflictLatch(latch)
     const calls = makeStubCallLog()
     installStub(calls)
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
 
     let started: SpawnPersonaResult | undefined
     let restarted: SpawnPersonaResult | undefined
     let session: LaunchSessionResult | undefined
     const errLog = await withCapturedErr(async () => {
-      started = await spawnForPersona(personaOf(cfg, 'C'), cfg, true)
-      restarted = await spawnForPersona(personaOf(cfg, 'C'), cfg, false)
-      session = await launchSession('C', cfg)
+      started = await spawnForPersona(personaOf(cfg, 'c'), cfg, true)
+      restarted = await spawnForPersona(personaOf(cfg, 'c'), cfg, false)
+      session = await launchSession('c', cfg)
     })
 
-    expect(started).toStrictEqual({ key: 'C', action: 'latched' })
-    expect(restarted).toStrictEqual({ key: 'C', action: 'latched' })
+    expect(started).toStrictEqual({ key: 'c', action: 'latched' })
+    expect(restarted).toStrictEqual({ key: 'c', action: 'latched' })
     expect(session).toBe('skipped')
     expect(stubCallCount(calls)).toBe(0)
-    const gateLines = errLog.split('\n').filter((line) => line.startsWith(`[slack] spawnForPersona: not launching ${renderPersonaRef('C', 'C')} — `))
+    const gateLines = errLog.split('\n').filter((line) => line.startsWith(`[slack] spawnForPersona: not launching ${renderPersonaRef('c', 'c')} — `))
     expect(gateLines).toHaveLength(3)
     expect(gateLines.every((line) => line.includes(logged) && line.includes('case=unknown'))).toBe(true)
     expect(notices).toEqual([])
     expect(countStartupEntries(readLog(), STARTUP_ERROR_SPAWN_FAILED)).toBe(0)
-    expect(getFailureCount('C')).toBe(0)
+    expect(getFailureCount('c')).toBe(0)
     assertNoLeak({ errLog, notices })
   })
 })
@@ -19433,7 +19265,7 @@ describe('the Start Values guard at the resume site, on the recovery harness', (
     expect(h.stub.calls.resumeCalls).toEqual([])
     expect(h.reuseSpawns()).toHaveLength(1)
     const first = h.reuseSpawns()[0]!
-    expect([startLabelsIn(first.label), first.agent_args]).toEqual([startValueLabels(launchedWith), buildStartAgentArgs(h.config, launchedWith)])
+    expect([startLabelsIn(first.label), first.agent_args]).toEqual([startValueLabels(launchedWith), buildPersonaAgentArgs(launchedWith.key, h.config, h.stateDir, launchedWith)])
     expect(freshLinesOf(h, p)).toEqual([freshStartLine(ref, [MODEL_LABEL_KEY])])
 
     h.script({ ...clearedScript(script), ...collided(h, harnessPersona(h, p), { state: LIVENESS_DEAD_ROW_ENDED, session_id: ROW_SESSION_ID, labels: labelsWrittenBy(first) }) })
@@ -19441,7 +19273,7 @@ describe('the Start Values guard at the resume site, on the recovery harness', (
 
     const changed = harnessPersona(h, p)
     const next = h.reuseSpawns()[1]!
-    expect([startLabelsIn(next.label), next.agent_args]).toEqual([startValueLabels(changed), buildStartAgentArgs(h.config, changed)])
+    expect([startLabelsIn(next.label), next.agent_args]).toEqual([startValueLabels(changed), buildPersonaAgentArgs(changed.key, h.config, h.stateDir, changed)])
     expect(freshLinesOf(h, p)).toEqual([freshStartLine(ref, [MODEL_LABEL_KEY]), freshStartLine(ref, [MODEL_LABEL_KEY, EFFORT_LABEL_KEY])])
     expect([...h.errors, ...h.lines].filter((line) => /Tapir|Urial|Vicuna/.test(line))).toEqual([])
   })
@@ -21811,7 +21643,7 @@ describe('the start pass counts each launch result once, in its own count, and l
     initOutageState({ getClient, notify: () => {}, triggerSink: { arm: (key) => { armed.push(key); return true } } })
     const configDir = fixtureSubdir('claude-config')
     const cfg = makeStandInPersonaConfig(
-      { L: { working_directory: '/x/l' }, R: { working_directory: '/x/r' }, D: { working_directory: fixtureSubdir('deferred-work'), claude_config_dir: configDir } },
+      { l: { working_directory: '/x/l' }, r: { working_directory: '/x/r' }, d: { working_directory: fixtureSubdir('deferred-work'), claude_config_dir: configDir } },
       fixtureDir,
     )
     setConfigDirUnresolvableHook(() => false)
@@ -21819,7 +21651,7 @@ describe('the start pass counts each launch result once, in its own count, and l
     const spawnCalls: import('agent-director').SpawnParams[] = []
     installStub({ spawnCalls, spawnError: errTmuxUnresponsive('spawn') })
     const bringUp: NonNullable<NonNullable<Parameters<typeof startupSessionManager>[1]>['bringUp']> = {
-      bringUp: async (persona) => ({ outcome: persona.key === 'R' ? 'retrying' : 'up', failures: [] }),
+      bringUp: async (persona) => ({ outcome: persona.key === 'r' ? 'retrying' : 'up', failures: [] }),
     }
 
     let result!: Awaited<ReturnType<typeof startupSessionManager>>
@@ -21829,12 +21661,12 @@ describe('the start pass counts each launch result once, in its own count, and l
 
     const byKey = (x: { key: string }, y: { key: string }) => x.key.localeCompare(y.key)
     expect([...result.perPersona].sort(byKey)).toEqual([
-      { key: 'D', action: 'not-brought-up', outcome: 'retrying', failures: [expect.objectContaining({ step: 'claude-config-dir' })] },
-      { key: 'L', action: SPAWN_ACTION_RETRYING },
-      { key: 'R', action: 'not-brought-up', outcome: 'retrying', failures: [] },
+      { key: 'd', action: 'not-brought-up', outcome: 'retrying', failures: [expect.objectContaining({ step: 'claude-config-dir' })] },
+      { key: 'l', action: SPAWN_ACTION_RETRYING },
+      { key: 'r', action: 'not-brought-up', outcome: 'retrying', failures: [] },
     ])
     expect(startCountsOf(result)).toEqual({ ...NO_START_COUNTS, retrying: 1, notBroughtUp: 2 })
-    expect([spawnCalls.map((params) => params.instance_id), armed]).toEqual([['cscb_L'], ['L']])
+    expect([spawnCalls.map((params) => params.instance_id), armed]).toEqual([['cscb_l'], ['l']])
     const summary = linesWith(errLog, 'startupSessionManager: complete — ')
     expect(summary).toHaveLength(1)
     expect(summary[0]!.endsWith(
@@ -24403,6 +24235,385 @@ describe('the forced-launch seams make their one call through the production lau
   })
 })
 
+// ---------------------------------------------------------------------------
+// Each Launch Call's Reactions In Force record (SR-3.1, SR-5.5). A case's
+// Launch Call is made with one `Persona`: P's applied persona carrying
+// reactions unlike the applied persona's and the earlier record's
+// (`CALL_REACTIONS`), so a record taken from anything but that `Persona`
+// shows. The call replaces P's record at its two recorded ends, returning
+// success or ending in a launch timeout, and leaves it exactly as it was (no
+// record, or the earlier one) at every other end.
+// ---------------------------------------------------------------------------
+
+/** The reactions of the `Persona` a case's Launch Call is made with: an emoji Queued Reaction, the Delivered Reaction Off. */
+const CALL_REACTIONS: ReactionsInForce = { queued_ack_reaction: 'eyes', ack_reaction: false }
+/** P's record before a case's Launch Call, when the case keeps one. */
+const EARLIER_REACTIONS: ReactionsInForce = { queued_ack_reaction: 'hourglass', ack_reaction: 'tada' }
+/** The reactions a confirmed change applies to P while its Launch Call is in flight. */
+const CHANGED_REACTIONS: ReactionsInForce = { queued_ack_reaction: false, ack_reaction: 'white_check_mark' }
+
+/** P's applied persona carrying `reactions`: the `Persona` a case's Launch Call is made with. */
+function launchedWith(h: RecoveryHarness, p: string, reactions: ReactionsInForce = CALL_REACTIONS): Persona {
+  return { ...harnessPersona(h, p), ...reactions }
+}
+
+/** P's record before the case's Launch Call: none, or the earlier record. */
+const RECORD_BEFORE = [['no record', false], ['an earlier record', true]] as const
+
+/** Keep P's earlier record when `earlier`, and answer P's record now (undefined for none). */
+function recordBefore(p: string, earlier: boolean): ReactionsInForce | undefined {
+  if (earlier) recordReactionsInForce({ key: p, ...EARLIER_REACTIONS })
+  return reactionsInForceOf(p, undefined)
+}
+
+/** Where P's Launch Call is made, and how it ends there. */
+interface ReactionsLaunchSite {
+  /** Seams the site needs, set before the launch. */
+  setup?(h: RecoveryHarness): void
+  /** Stub answers that bring P's launch to the site and end it there. */
+  script?(h: RecoveryHarness, p: string): RecoveryStubScript
+  /** P's launch made with `persona`, answering what `answer` names. */
+  launch(h: RecoveryHarness, persona: Persona): Promise<unknown>
+  /** The launch's answer: the ladder's or the live-row entry's action, or a forced seam's `called`. */
+  readonly answer: unknown
+  /** P's launch calls (`spawn`, `resume`), in order. */
+  readonly calls: readonly string[]
+}
+
+const viaLadder = async (h: RecoveryHarness, persona: Persona): Promise<unknown> => (await spawnForPersona(persona, h.config, true)).action
+const viaLiveRowEntry = async (h: RecoveryHarness, persona: Persona): Promise<unknown> =>
+  (await launchForLiveRowSequence(persona, h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: ENDED_READ })).action
+const viaForcedResume = async (h: RecoveryHarness, persona: Persona): Promise<unknown> => (await _forceResumeForPersona(persona, h.config)).called
+const viaForcedReuse = async (h: RecoveryHarness, persona: Persona): Promise<unknown> => (await _forceReuseSpawnForPersona(persona, h.config)).called
+
+/** P's ended row with a session, read by the collision get: the ladder resumes it. */
+const resumableRow = (h: RecoveryHarness, p: string): RecoveryStubScript => collided(h, harnessPersona(h, p), ENDED_WITH_SESSION)
+
+/** A CONFLICT answer at the latch site `site`, its first case-table row for the site's verb. */
+function conflictAtSite(site: LatchSite): (h: RecoveryHarness, p: string) => RecoveryStubScript {
+  return (h, p) => {
+    const row = conflictRowsFor(site.verb)[0]!
+    return site.script(h, harnessPersona(h, p), row.build(), row)
+  }
+}
+
+/** The Launch Calls that return success: plain (first, retry and after resume's ErrSpawnNotFound), reuse and resume, through the ladder, the live-row entry and the forced seams. */
+const RETURNING_SITES: ReadonlyArray<readonly [string, ReactionsLaunchSite]> = [
+  ['the ladder\'s first spawn', { launch: viaLadder, answer: 'spawned', calls: ['spawn'] }],
+  ['the retry spawn after the collision get answers ErrSpawnNotFound', { script: (h, p) => PLAIN_SPAWN_SITES.retry.script(h, p, undefined, []), launch: viaLadder, answer: 'spawned', calls: ['spawn', 'spawn'] }],
+  ['the plain spawn after resume answers ErrSpawnNotFound', { script: (h, p) => PLAIN_SPAWN_SITES.resume.script(h, p, undefined, []), launch: viaLadder, answer: 'spawned', calls: ['spawn', 'resume', 'spawn'] }],
+  ['a reuse spawn (the ladder replacing an ended row in another directory)', { script: (h, p) => collided(h, harnessPersona(h, p), { state: LIVENESS_DEAD_ROW_ENDED, cwd: h.home }), launch: viaLadder, answer: 'spawned', calls: ['spawn', 'spawn'] }],
+  ['a resume (the ladder resuming an ended row)', { script: resumableRow, launch: viaLadder, answer: 'resumed', calls: ['spawn', 'resume'] }],
+  ['the live-row sequence\'s launch entry\'s resume', { launch: viaLiveRowEntry, answer: 'resumed', calls: ['resume'] }],
+  ['the forced resume', { launch: viaForcedResume, answer: true, calls: ['resume'] }],
+  ['the forced reuse spawn', { launch: viaForcedReuse, answer: true, calls: ['spawn'] }],
+]
+
+/** The start of every warning line `installRecordingPreparer`'s preparer returns. */
+const PROMPT_WARNING_PREFIX = '[test] prompt preparation warning'
+
+/** The warning lines the recording preparer returns at its `n`-th preparation (from 1): two, distinct per preparation. */
+const promptWarningsOf = (n: number): string[] => [`${PROMPT_WARNING_PREFIX} ${n}: first`, `${PROMPT_WARNING_PREFIX} ${n}: second`]
+
+/** Every `Persona` the recording preparer was called with since it was installed, in order. */
+let preparedWith: Persona[] = []
+
+/**
+ * Install a stub prompt preparer (no file I/O) that records the `Persona` of
+ * each call in `preparedWith` and throws when `fails(n)` for its `n`-th
+ * preparation; otherwise it answers `lines(n)`.
+ */
+function installRecordingPreparer(fails: (n: number) => boolean = () => false, lines: (n: number) => readonly string[] = promptWarningsOf): void {
+  preparedWith = []
+  setSystemPromptPreparer((persona) => {
+    preparedWith.push(persona)
+    if (fails(preparedWith.length)) throw new Error('injected prompt failure')
+    return lines(preparedWith.length)
+  })
+}
+
+/** The recording preparer's warning lines among the harness's `console.error` lines, in order. */
+const promptWarningLines = (h: RecoveryHarness): string[] => h.errors.filter((line) => line.startsWith(PROMPT_WARNING_PREFIX))
+
+/** Launch Calls refused or failed: ErrInstanceIdCollision, CONFLICT, other errors, and a failed prompt preparation. Each ends with no further Launch Call that returns. */
+const UNRECORDED_SITES: ReadonlyArray<readonly [string, ReactionsLaunchSite]> = [
+  ['ErrInstanceIdCollision at the first spawn, the collision get reading a live row (no further Launch Call)', { script: (h, p) => collided(h, harnessPersona(h, p), { state: 'waiting' }), launch: viaLadder, answer: 'reconnected', calls: ['spawn'] }],
+  ['ErrInstanceIdCollision at the plain spawn after the live-row entry\'s resume answers ErrSpawnNotFound', { script: (h, p) => PLAIN_SPAWN_SITES.entry.script(h, p, errInstanceIdCollision(), []), launch: viaLiveRowEntry, answer: LIVE_ROW_OUTCOME_NOT_LAUNCHED, calls: ['resume', 'spawn'] }],
+  ['ErrInstanceIdCollision at the forced reuse spawn', { script: () => ({ spawnQueue: [cannedErr(errInstanceIdCollision())] }), launch: viaForcedReuse, answer: true, calls: ['spawn'] }],
+  [`a CONFLICT at ${LATCH_SPAWN_SITES[0]!.name}`, { script: conflictAtSite(LATCH_SPAWN_SITES[0]!), launch: viaLadder, answer: 'latched', calls: ['spawn'] }],
+  [`a CONFLICT at ${LATCH_RESUME_SITES[0]!.name}`, { script: conflictAtSite(LATCH_RESUME_SITES[0]!), launch: viaLadder, answer: 'latched', calls: ['spawn', 'resume'] }],
+  ['ErrTmuxUnresponsive (not a launch timeout) at the first spawn', { script: () => ({ spawnError: errTmuxUnresponsive('spawn') }), launch: viaLadder, answer: SPAWN_ACTION_RETRYING, calls: ['spawn'] }],
+  ['ErrTmuxSessionCreate at the first spawn', { script: () => ({ spawnError: errTmuxSessionCreate('spawn') }), launch: viaLadder, answer: 'failed', calls: ['spawn'] }],
+  ['ErrTmuxUnresponsive (not a launch timeout) at the resume of an ended row', { script: (h, p) => ({ ...resumableRow(h, p), resumeError: errTmuxUnresponsive('resume') }), launch: viaLadder, answer: SPAWN_ACTION_RETRYING, calls: ['spawn', 'resume'] }],
+  ['ErrTmuxUnresponsive (not a launch timeout) at the forced resume', { script: () => ({ resumeError: errTmuxUnresponsive('resume') }), launch: viaForcedResume, answer: true, calls: ['resume'] }],
+  ['a failed prompt preparation before the first spawn', { setup: () => installRecordingPreparer(() => true), launch: viaLadder, answer: SPAWN_ACTION_RETRYING, calls: [] }],
+  [
+    'a failed prompt preparation before the resume after the first spawn\'s collision',
+    {
+      setup: () => installRecordingPreparer((n) => n === 2),
+      script: resumableRow,
+      launch: viaLadder,
+      answer: SPAWN_ACTION_RETRYING,
+      calls: ['spawn'],
+    },
+  ],
+]
+
+/** Hold P's next `verb` call until `release()`; `entered` resolves once the call is made. */
+function holdLaunchCall(h: RecoveryHarness, verb: 'spawn' | 'resume'): { entered: Promise<void>; release(): void } {
+  const entered = Promise.withResolvers<void>()
+  const released = Promise.withResolvers<void>()
+  const client = h.stub.client
+  if (verb === 'spawn') {
+    const spawn = client.spawn.bind(client)
+    client.spawn = async (params) => { entered.resolve(); await released.promise; return spawn(params) }
+  } else {
+    const resume = client.resume.bind(client)
+    client.resume = async (params) => { entered.resolve(); await released.promise; return resume(params) }
+  }
+  return { entered: entered.promise, release: () => released.resolve() }
+}
+
+/** Launch Calls held in flight: a plain spawn, a resume and a reuse spawn, each with the verb it holds. */
+const HELD_SITES: ReadonlyArray<readonly [string, ReactionsLaunchSite & { readonly held: 'spawn' | 'resume' }]> = [
+  ['the ladder\'s first spawn', { launch: viaLadder, answer: 'spawned', calls: ['spawn'], held: 'spawn' }],
+  ['a resume (the ladder resuming an ended row)', { script: resumableRow, launch: viaLadder, answer: 'resumed', calls: ['spawn', 'resume'], held: 'resume' }],
+  ['the forced reuse spawn', { launch: viaForcedReuse, answer: true, calls: ['spawn'], held: 'spawn' }],
+]
+
+/** P's launch calls among the calls `order` recorded. */
+const launchCallsIn = (order: readonly string[]): string[] => order.filter((verb) => verb === 'spawn' || verb === 'resume')
+
+describe('each Launch Call replaces its persona\'s Reactions In Force record with its own Persona\'s at its two recorded ends, and leaves the record as it was at every other end', () => {
+  afterEach(() => {
+    setSystemPromptPreparer(undefined)
+    setDeliveryPersonaLookup(() => undefined)
+    expectNoDeleteOrIncludeFinished(recoveryHarness)
+    recoveryAfterEach()
+  })
+
+  test.each(RETURNING_SITES.flatMap(([name, site]) => RECORD_BEFORE.map(([before, earlier]) => [name, before, site, earlier] as const)))(
+    '%s returning success, over %s: P\'s record is the call\'s Persona\'s reactions; B\'s is untouched',
+    async (_name, _before, site, earlier) => {
+      const { h, p, b } = buildRecoveryCase()
+      recordBefore(p, earlier)
+      recordReactionsInForce({ key: b, ...EARLIER_REACTIONS })
+      const bRecord = reactionsInForceOf(b, undefined)
+      site.setup?.(h)
+      if (site.script) h.script(site.script(h, p))
+      const order = recordCallOrder(h)
+
+      expect(await site.launch(h, launchedWith(h, p))).toBe(site.answer)
+
+      expect(launchCallsIn(order)).toEqual([...site.calls])
+      expect(launchCallWindowOf(p)?.end).toBe(LAUNCH_CALL_END_RETURNED)
+      expect(reactionsInForceOf(p, undefined)).toStrictEqual(CALL_REACTIONS)
+      expect(reactionsInForceOf(b, undefined)).toBe(bRecord)
+    },
+  )
+
+  test.each(TIMED_VERBS.flatMap(([name, verb]) => ([LAUNCH_TIMEOUT_FORM_CALL_TIMEOUT, LAUNCH_TIMEOUT_FORM_TMUX_UNRESPONSIVE] as const).flatMap((form) => RECORD_BEFORE.map(([before, earlier]) => [name, form, before, verb, earlier] as const))))(
+    '%s ending in a launch timeout (%s), over %s: P\'s record is the call\'s Persona\'s reactions',
+    async (_name, form, _before, verb, earlier) => {
+      const { h, p } = await timedLaunchBuild()
+      recordBefore(p, earlier)
+      verb.arrange(h, p)
+      scriptTimedLaunch(h, p, { verb: verb.verb, reuse: verb.reuse, takesMs: TIMED_CALL_MS, end: form })
+      const order = recordCallOrder(h)
+
+      await spawnForPersona(launchedWith(h, p), h.config, true)
+
+      expect(order.filter((v) => LAUNCH_AND_READ_VERBS.has(v)).slice(0, verb.calls.length)).toEqual([...verb.calls])
+      expect(launchCallWindowOf(p)).toMatchObject({ verb: verb.verb, end: LAUNCH_CALL_END_LAUNCH_TIMEOUT })
+      expect(reactionsInForceOf(p, undefined)).toStrictEqual(CALL_REACTIONS)
+    },
+  )
+
+  test.each(UNRECORDED_SITES.flatMap(([name, site]) => RECORD_BEFORE.map(([before, earlier]) => [name, before, site, earlier] as const)))(
+    '%s, over %s: P\'s record is left exactly as it was',
+    async (_name, _before, site, earlier) => {
+      const { h, p } = buildRecoveryCase()
+      const before = recordBefore(p, earlier)
+      site.setup?.(h)
+      if (site.script) h.script(site.script(h, p))
+      const order = recordCallOrder(h)
+
+      expect(await site.launch(h, launchedWith(h, p))).toBe(site.answer)
+
+      expect(launchCallsIn(order)).toEqual([...site.calls])
+      expect(reactionsInForceOf(p, undefined)).toBe(before)
+    },
+  )
+
+  test.each(RECORD_BEFORE)('a teardown\'s forgetLaunchCalls while P\'s first spawn is in flight wins, over %s: the call\'s return records nothing', async (_before, earlier) => {
+    const { h, p } = buildRecoveryCase()
+    const before = recordBefore(p, earlier)
+    const hold = holdLaunchCall(h, 'spawn')
+
+    const launched = viaLadder(h, launchedWith(h, p))
+    await hold.entered
+    forgetLaunchCalls(p)
+    hold.release()
+    await launched
+
+    expect(launchCallWindowOf(p)).toBeUndefined()
+    expect(reactionsInForceOf(p, undefined)).toBe(before)
+  })
+
+  // SR-5.5: the call reads no persona by key. The installed persona lookup
+  // answers the applied persona, changed while the call is held, so a record
+  // taken from a lookup by key would carry the changed reactions.
+  test.each(HELD_SITES)('%s held across a confirmed change of P\'s reactions: the record is the reactions of the Persona the call was made with, not the newly applied ones', async (_name, site) => {
+    const { h, p } = buildRecoveryCase()
+    const applied = new Map<string, Persona>([[p, launchedWith(h, p)]])
+    setDeliveryPersonaLookup((key) => applied.get(key))
+    if (site.script) h.script(site.script(h, p))
+    const hold = holdLaunchCall(h, site.held)
+    const order = recordCallOrder(h)
+
+    const launched = site.launch(h, applied.get(p)!)
+    await hold.entered
+    applied.set(p, launchedWith(h, p, CHANGED_REACTIONS))
+    hold.release()
+
+    expect(await launched).toBe(site.answer)
+    expect(launchCallsIn(order)).toEqual([...site.calls])
+    expect(reactionsInForceOf(p, undefined)).toStrictEqual(CALL_REACTIONS)
+    expect(reactionsInForceOf(p, applied.get(p))).toStrictEqual(CALL_REACTIONS)
+  })
+})
+
+// The prompt preparation's warning lines (SR-4.8) and its `Persona` (SR-5.5),
+// over the Reactions In Force site tables. The recording preparer's lines are
+// distinct per preparation, so the lines logged show which call they came
+// from; the installed persona lookup answers another object for P, so a
+// preparation given a persona looked up by key shows. One warning line per
+// Launch through the collision-then-resume ladder and the retry spawn is
+// tests/launch-contract.test.ts's, so those two returning sites are left out.
+
+/** The returning sites whose one-warning-per-Launch case is tests/launch-contract.test.ts's. */
+const LADDER_SITES_IN_LAUNCH_CONTRACT = new Set(['the retry spawn after the collision get answers ErrSpawnNotFound', 'a resume (the ladder resuming an ended row)'])
+const PROMPT_RETURNING_SITES = RETURNING_SITES.filter(([name]) => !LADDER_SITES_IN_LAUNCH_CONTRACT.has(name))
+
+describe('the prompt preparation of each Launch Call: its warning lines logged at the call\'s two recorded ends only, and its Persona the call\'s own', () => {
+  afterEach(() => {
+    setSystemPromptPreparer(undefined)
+    setDeliveryPersonaLookup(() => undefined)
+    expectNoDeleteOrIncludeFinished(recoveryHarness)
+    recoveryAfterEach()
+  })
+
+  /** Install the recording preparer and a persona lookup answering a copy of P's applied persona; answer the `Persona` P's launch is made with. */
+  function prepareCase(h: RecoveryHarness, p: string): Persona {
+    installRecordingPreparer()
+    const lookedUp = launchedWith(h, p)
+    setDeliveryPersonaLookup((key) => (key === p ? lookedUp : undefined))
+    return launchedWith(h, p)
+  }
+
+  test.each(PROMPT_RETURNING_SITES)('%s returning success: the lines of the call that launched are logged once each, in order; every preparation got the call\'s Persona', async (_name, site) => {
+    const { h, p } = buildRecoveryCase()
+    const persona = prepareCase(h, p)
+    site.setup?.(h)
+    if (site.script) h.script(site.script(h, p))
+
+    expect(await site.launch(h, persona)).toBe(site.answer)
+
+    expect(preparedWith).toHaveLength(site.calls.length)
+    for (const prepared of preparedWith) expect(prepared).toBe(persona)
+    expect(promptWarningLines(h)).toEqual(promptWarningsOf(site.calls.length))
+  })
+
+  test.each(TIMED_VERBS.flatMap(([name, verb]) => ([LAUNCH_TIMEOUT_FORM_CALL_TIMEOUT, LAUNCH_TIMEOUT_FORM_TMUX_UNRESPONSIVE] as const).map((form) => [name, form, verb] as const)))(
+    '%s ending in a launch timeout (%s): the timed call\'s lines are logged once each, in order; every preparation got the call\'s Persona',
+    async (_name, form, verb) => {
+      const { h, p } = await timedLaunchBuild()
+      const persona = prepareCase(h, p)
+      verb.arrange(h, p)
+      scriptTimedLaunch(h, p, { verb: verb.verb, reuse: verb.reuse, takesMs: TIMED_CALL_MS, end: form })
+
+      await spawnForPersona(persona, h.config, true)
+
+      const launches = launchCallsIn(verb.calls).length
+      expect(launchCallWindowOf(p)).toMatchObject({ verb: verb.verb, end: LAUNCH_CALL_END_LAUNCH_TIMEOUT })
+      expect(preparedWith).toHaveLength(launches)
+      for (const prepared of preparedWith) expect(prepared).toBe(persona)
+      expect(promptWarningLines(h)).toEqual(promptWarningsOf(launches))
+    },
+  )
+
+  test.each(UNRECORDED_SITES)('%s: no warning line is logged; every preparation got the call\'s Persona', async (_name, site) => {
+    const { h, p } = buildRecoveryCase()
+    const persona = prepareCase(h, p)
+    site.setup?.(h)
+    if (site.script) h.script(site.script(h, p))
+
+    expect(await site.launch(h, persona)).toBe(site.answer)
+
+    expect(preparedWith.length).toBeGreaterThan(0)
+    for (const prepared of preparedWith) expect(prepared).toBe(persona)
+    expect(promptWarningLines(h)).toEqual([])
+  })
+
+  test('a preparation that returns no line logs nothing: two forced reuse spawns log the same lines but the one warning of the second', async () => {
+    const { h, p } = buildRecoveryCase()
+    const lone = `${PROMPT_WARNING_PREFIX}: the only line`
+    installRecordingPreparer(() => false, (n) => (n === 1 ? [] : [lone]))
+    const linesOf = async (): Promise<string[]> => {
+      const from = h.errors.length
+      expect(await viaForcedReuse(h, launchedWith(h, p))).toBe(true)
+      return h.errors.slice(from)
+    }
+
+    const first = await linesOf()
+    const second = await linesOf()
+
+    expect(preparedWith).toHaveLength(2)
+    expect(second.filter((line) => line !== lone)).toEqual(first)
+    expect(second.filter((line) => line === lone)).toHaveLength(1)
+  })
+
+  test('a teardown\'s forgetLaunchCalls while P\'s first spawn is in flight: the call\'s return still logs its lines, once each', async () => {
+    const { h, p } = buildRecoveryCase()
+    const persona = prepareCase(h, p)
+    const hold = holdLaunchCall(h, 'spawn')
+
+    const launched = viaLadder(h, persona)
+    await hold.entered
+    forgetLaunchCalls(p)
+    expect(promptWarningLines(h)).toEqual([])
+    hold.release()
+    await launched
+
+    expect(launchCallWindowOf(p)).toBeUndefined()
+    expect(promptWarningLines(h)).toEqual(promptWarningsOf(1))
+  })
+
+  // A change confirmed at the ladder's first preparation, so every later
+  // Launch Call of the ladder and the held call itself come after it.
+  test.each(HELD_SITES)('%s held across a change of P confirmed at its first preparation: every preparation and the Reactions In Force record come from the Persona the call was made with', async (_name, site) => {
+    const { h, p } = buildRecoveryCase()
+    const persona = launchedWith(h, p)
+    const applied = new Map<string, Persona>([[p, persona]])
+    setDeliveryPersonaLookup((key) => applied.get(key))
+    installRecordingPreparer(() => false, (n) => {
+      applied.set(p, launchedWith(h, p, CHANGED_REACTIONS))
+      return promptWarningsOf(n)
+    })
+    if (site.script) h.script(site.script(h, p))
+    const hold = holdLaunchCall(h, site.held)
+
+    const launched = site.launch(h, persona)
+    await hold.entered
+    hold.release()
+
+    expect(await launched).toBe(site.answer)
+    expect(preparedWith).toHaveLength(site.calls.length)
+    for (const prepared of preparedWith) expect(prepared).toBe(persona)
+    expect(reactionsInForceOf(p, applied.get(p))).toStrictEqual(CALL_REACTIONS)
+  })
+})
+
 // the extra provenance read is a refusal
 // boundary even though the retry began with the persona already latched.
 describe('guard: latch retry pre-resume provenance read', () => {
@@ -24489,16 +24700,16 @@ describe('automatic reconnect and startup typing entry points', () => {
     const cfg = waitConfig()
     const calls = makeStubCallLog()
     const options: StubClientOptions = {
-      ...calls, getResult: personaRow(cfg, 'C', { state: 'waiting' }),
+      ...calls, getResult: personaRow(cfg, 'c', { state: 'waiting' }),
       statusResult: cannedStatusResult({ state: 'waiting' }),
       spawnQueue: [cannedErr(errInstanceIdCollision())],
     }
     installStub(options)
     const run = async (entry: Entry) => {
-      if (entry === 'direct') return (await reconnectMcpWithCause('C', WAITING_READ)).outcome
-      if (entry === 'launch wait') return waitForWaitingAndReconnect('C', cfg)
-      if (entry === 'launch ladder') return (await spawnForPersona(personaOf(cfg, 'C'), cfg)).action
-      return _buildReconnectSessionAdapter()('C')
+      if (entry === 'direct') return (await reconnectMcpWithCause('c', WAITING_READ)).outcome
+      if (entry === 'launch wait') return waitForWaitingAndReconnect('c', cfg)
+      if (entry === 'launch ladder') return (await spawnForPersona(personaOf(cfg, 'c'), cfg)).action
+      return _buildReconnectSessionAdapter()('c')
     }
     return { cfg, calls, options, run }
   }
@@ -24509,60 +24720,60 @@ describe('automatic reconnect and startup typing entry points', () => {
     f.options.sendKeysFn = () => { sentAt.push(clock.now()); return {} }
     const work = f.run(entry)
     await clock.flush()
-    expect(f.calls.sendKeysCalls).toEqual([{ instance_id: personaInstanceId('C'), text: RECONNECT_TEXT, no_enter: true }])
-    expect(life.owner('C')).toBe('reconnect')
+    expect(f.calls.sendKeysCalls).toEqual([{ instance_id: personaInstanceId('c'), text: RECONNECT_TEXT, no_enter: true }])
+    expect(life.owner('c')).toBe('reconnect')
     await clock.advance(ENTER_DELAY_MS - 1)
     expect(f.calls.sendKeysCalls).toHaveLength(1)
     await clock.advance(1)
     expect(await work).toBe(entry === 'direct' || entry === 'launch wait' ? 'ok' : entry === 'launch ladder' ? 'reconnected' : 'success')
-    expect(f.calls.sendKeysCalls).toEqual([{ instance_id: personaInstanceId('C'), text: RECONNECT_TEXT, no_enter: true }, { instance_id: personaInstanceId('C'), key: 'Enter' }])
+    expect(f.calls.sendKeysCalls).toEqual([{ instance_id: personaInstanceId('c'), text: RECONNECT_TEXT, no_enter: true }, { instance_id: personaInstanceId('c'), key: 'Enter' }])
     expect(sentAt).toEqual([0, ENTER_DELAY_MS])
-    expect(life.owner('C')).toBe('free')
-    expect(life.deferred('C')).toBeUndefined()
+    expect(life.owner('c')).toBe('free')
+    expect(life.deferred('c')).toBeUndefined()
   })
 
   test.each(['direct', 'restart adapter'] as const)('%s returns transient immediately while delivery owns the gate, and recovers retained text before any row or key call', async entry => {
     const f = entryFixture()
-    const release = life.acquire('C', 'delivery')!
+    const release = life.acquire('c', 'delivery')!
     expect(await f.run(entry)).toBe('transient')
     expect(stubCallCount(f.calls)).toBe(entry === 'restart adapter' ? 1 : 0)
-    expect(life.deferred('C')).toBeDefined()
+    expect(life.deferred('c')).toBeDefined()
     release()
     life.setRecovery(async () => false)
     expect(await f.run(entry)).toBe('transient')
     expect(stubCallCount(f.calls)).toBe(entry === 'restart adapter' ? 2 : 0)
-    expect(life.owner('C')).toBe('free')
+    expect(life.owner('c')).toBe('free')
   })
 
   test('a gate-busy reconnect retries through the real adapter on its own timer with health checks disabled', async () => {
     const f = entryFixture()
     const cfg = waitConfig({ health_check_interval: 0 })
-    const persona = personaOf(cfg, 'C')
-    const reconnect = _buildReconnectSessionAdapter(key => key === 'C' ? persona : undefined)
+    const persona = personaOf(cfg, 'c')
+    const reconnect = _buildReconnectSessionAdapter(key => key === 'c' ? persona : undefined)
     const attempts: Array<{ key: string; at: number }> = []
     life.setReconnect(async key => {
       attempts.push({ key, at: clock.now() })
       await reconnect(key)
     })
-    const release = life.acquire('C', 'delivery')!
-    expect(await reconnect('C')).toBe('transient')
-    expect(f.calls.getCalls).toEqual([{ instance_id: 'cscb_C' }])
+    const release = life.acquire('c', 'delivery')!
+    expect(await reconnect('c')).toBe('transient')
+    expect(f.calls.getCalls).toEqual([{ instance_id: 'cscb_c' }])
     expect(stubCallCount(f.calls)).toBe(1)
-    expect(life.deferred('C')).toBeDefined()
+    expect(life.deferred('c')).toBeDefined()
     release()
     await clock.advance(NOT_NOW_RETRY_MS[0] - 1)
     expect(attempts).toEqual([])
     await clock.advance(1)
-    expect(attempts).toEqual([{ key: 'C', at: NOT_NOW_RETRY_MS[0] }])
-    expect(f.calls.sendKeysCalls).toEqual([{ instance_id: personaInstanceId('C'), text: RECONNECT_TEXT, no_enter: true }])
-    expect(life.owner('C')).toBe('reconnect')
+    expect(attempts).toEqual([{ key: 'c', at: NOT_NOW_RETRY_MS[0] }])
+    expect(f.calls.sendKeysCalls).toEqual([{ instance_id: personaInstanceId('c'), text: RECONNECT_TEXT, no_enter: true }])
+    expect(life.owner('c')).toBe('reconnect')
     await clock.advance(ENTER_DELAY_MS)
     expect(f.calls.sendKeysCalls).toEqual([
-      { instance_id: personaInstanceId('C'), text: RECONNECT_TEXT, no_enter: true },
-      { instance_id: personaInstanceId('C'), key: 'Enter' },
+      { instance_id: personaInstanceId('c'), text: RECONNECT_TEXT, no_enter: true },
+      { instance_id: personaInstanceId('c'), key: 'Enter' },
     ])
-    expect(life.deferred('C')).toBeUndefined()
-    expect(life.owner('C')).toBe('free')
+    expect(life.deferred('c')).toBeUndefined()
+    expect(life.owner('c')).toBe('free')
     expect(clock.pendingCount()).toBe(0)
   })
 
@@ -24925,7 +25136,6 @@ describe('CI round 3: create-timeout recovery uses the first retry past B', () =
 })
 
 // b.r6d: production gate stays off until AD E6 is announced.
-import { errSpawnNotPausable as errConditionalPause } from './test-helpers/agent-director-stub.ts'
 
 describe('b.r6d regression: covered production reconnect default off', () => {
   let life: DeliveryLifecycle | undefined
@@ -25131,6 +25341,8 @@ describe('b.r6d enabled production reconnect callbacks: lifecycle leases', () =>
   test.each(['success', 'not_waiting', 'turn_pending', 'pause_in_progress', 'pause_uncertain', 'agent_not_covered'] as const)('%s preserves conditional pause and checked resume ownership', async cause => {
     const clock = createFakeClock()
     const key = 'r6d-enabled', calls = makeStubCallLog()
+    const persona = makeStandInPersonaConfig({ [key]: { queued_ack_reaction: false, ack_reaction: 'tada', system_prompt_mode: 'replace' } }, fixtureDir).personas[0]!
+    const launches: Array<{ persona: Persona; verb: string }> = []
     life = createDeliveryLifecycle({ clock })
     const row = cannedGetResult({ instance_id: personaInstanceId(key), busy_send: 'covered', state: 'waiting' })
     life.observeRow(key, row)
@@ -25145,7 +25357,7 @@ describe('b.r6d enabled production reconnect callbacks: lifecycle leases', () =>
       },
       resumeFn: params => { owners.push(life!.owner(key)); expect(params.instance_id).toBe(row.instance_id); return { instance_id: row.instance_id } },
     })
-    const result = await runEnabledReconnectBranch({ key, row, life, client, log, notices,
+    const result = await runEnabledReconnectBranch({ key, row, life, client, log, notices, persona, launches,
       readRow: async () => {
         if (!paused) return row
         if (cause === 'agent_not_covered') return { ...row, busy_send: 'not_covered' }
@@ -25157,10 +25369,30 @@ describe('b.r6d enabled production reconnect callbacks: lifecycle leases', () =>
     expect(result).toEqual({ outcome: resumes ? 'ok' : 'transient' })
     expect(calls.pauseCalls).toHaveLength(1)
     expect(calls.resumeCalls).toHaveLength(resumes ? 1 : 0)
+    expect(launches).toEqual(resumes ? [{ persona, verb: 'resume' }] : [])
+    if (resumes) expect(launches[0]!.persona).toBe(persona)
     expect(owners).toEqual(resumes ? ['reconnect', 'reconnect'] : ['reconnect'])
     expect(life.owner(key)).toBe('free')
     expect(calls.killCalls).toEqual([]); expect(calls.sendKeysCalls).toEqual([])
     expect(life.deferred(key)).toEqual(resumes ? undefined : { due: false })
+  })
+
+  test('a persona removed before covered resume defers without opening a launch window', async () => {
+    const key = 'r6d-removed', calls = makeStubCallLog()
+    life = createDeliveryLifecycle({ clock: createFakeClock() })
+    const row = cannedGetResult({ instance_id: personaInstanceId(key), busy_send: 'covered', state: 'waiting' })
+    life.observeRow(key, row)
+    const launches: Array<{ persona: Persona; verb: string }> = []
+    let paused = false
+    const client = makeStubClient({ ...calls, pauseFn: () => { paused = true; return {} } })
+    expect(await runEnabledReconnectBranch({ key, row, life, client, log: [], notices: [], launches,
+      readRow: async () => paused ? { ...row, state: 'ended' } : row,
+    })).toEqual({ outcome: 'transient' })
+    expect(calls.pauseCalls).toHaveLength(1)
+    expect(calls.resumeCalls).toEqual([])
+    expect(launches).toEqual([])
+    expect(life.owner(key)).toBe('free')
+    expect(life.deferred(key)).toEqual({ due: false })
   })
 
   test('ownership revoked during paused-row read prevents resume and does not release a newer lease', async () => {

@@ -1,3 +1,4 @@
+import { DEFAULT_QUEUED_ACK_REACTION } from '../src/config.ts'
 /** notice decisions only; engine/intake/ack suites own their transitions. */
 import { SERVER_POST_METADATA, noticePost, expectNoMetadata } from './test-helpers/server-post.ts'
 import { afterEach, describe, expect, test } from 'bun:test'
@@ -247,18 +248,18 @@ describe('b.6cg abandonment reporting', () => {
     try {
       await h.receive()
       const item = h.item()
-      expect(h.visible()).toEqual([h.settings.queued_ack_reaction])
+      expect(h.visible()).toEqual([DEFAULT_QUEUED_ACK_REACTION])
       const before = [...h.stub().callLog]
       expect(await h.e.engine.abandonHead('alpha', item.accepted.seq)).toBe('abandoned')
       await h.e.clock.flush()
-      expect(h.visible()).toEqual([h.settings.queued_ack_reaction])
+      expect(h.visible()).toEqual([DEFAULT_QUEUED_ACK_REACTION])
       expect((h.e.realQueue as ReplyReminderQueue).replyReminderItems('alpha')).toEqual([])
       await h.receive(); await h.recover()
       h.reporting.reconcileQueued('alpha')
       await h.restartServer(); await h.e.clock.flush()
       const extra = h.stub().callLog.slice(before.length).filter(c => c.method.startsWith('reactions.'))
       expect(extra).toEqual([])
-      expect(h.visible()).toEqual([h.settings.queued_ack_reaction])
+      expect(h.visible()).toEqual([DEFAULT_QUEUED_ACK_REACTION])
       expect(h.e.queue.items('alpha')).toHaveLength(1)
       expect(h.e.queue.openCount('alpha')).toBe(0)
       expect(h.e.keyCalls()).toEqual([])

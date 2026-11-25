@@ -18,13 +18,17 @@ The `debug-slack-channel-bots` skill has an entry for every persona log class, e
 
 **A fix to config.json is ignored after a failed first start** Later starts use the recorded `port` and `bind`. Resolve an external cause such as a port conflict, then start; preserve configuration edits for normal review afterward. Damaged-state replacement cannot force an edit to a valid authority's listening setting. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-fix-to-configjson-is-ignored-after-a-failed-first-start).
 
+**A persona ignores its own prompt file or answers without its operator instructions**
+Make its `append_system_prompt_file` (or the top-level one it inherits) a readable regular file; its next launch reads it again. A conversation started by an earlier release still uses the shared prompt file until its next fresh conversation. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-ignores-its-own-prompt-file-or-answers-without-its-operator-instructions).
+
+**Acknowledgement reaction missing or stuck**
+Check that both configured emoji exist in the workspace, whether the persona's own `queued_ack_reaction` / `ack_reaction` or `false` on its entry replaces the top-level value, and that the confirmed change has reached the persona (its next launch or the next server start since `reload-applied`); use `message-delivered` to confirm delivery when Slack reaction calls fail. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-acknowledgement-reaction-missing-or-stuck).
+
 **Session connects but has no persona** `server.log` shows `Session connected with CWD "<path>" — no matching persona`: the session's working directory is no persona's `working_directory`, compared by real path. A `Session refused: …` line instead means an old instance may still run in that directory (see "A persona waits on an old instance in its working directory"). [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-session-connects-but-has-no-persona).
 
 **A persona doesn't come up or doesn't answer** The persona is silent. Accepted messages remain queued while its instance is unavailable. Find its key on its `persona-start` line in `server.log` and read its lines: each names a class (such as `persona-credentials-invalid` or `persona-directory-missing`) and the file or directory to fix. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-doesnt-come-up-or-doesnt-answer).
 
 **A persona seems silent after its `model` was set or changed** Correct the name (or remove `model`) in `config.json`, confirm the change, then run `claude-slack-channel-bots clean_restart <bot>` to start the persona fresh. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-seems-silent-after-its-model-was-set-or-changed).
-
-**Acknowledgement reaction missing or stuck** Check that both configured emoji exist in the workspace and the confirmed settings took effect at server start; use `message-delivered` to confirm delivery when Slack reaction calls fail. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-acknowledgement-reaction-missing-or-stuck).
 
 **A Reaction Notice has no thread timestamp** Check for `reaction-message-unknown` and restore Slack read access; an unthreaded message also omits `thread_ts`. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-reaction-notice-has-no-thread-timestamp).
 

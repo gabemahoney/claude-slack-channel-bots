@@ -11,11 +11,13 @@ import {
   DEFAULT_REPLY_CHUNK_LIMIT,
   DEFAULT_REPLY_CHUNK_MODE,
   DM_DESTINATION,
+  PERSONA_OWN_SETTING_KEYS,
   type ChannelEntry,
   type Persona,
   type PersonaConfig,
   type PersonaConfigInput,
   type PersonaInput,
+  type PersonaOwnSettingKey,
 } from '../../src/config.ts'
 import { personaKey } from '../../src/persona-identity.ts'
 
@@ -70,6 +72,8 @@ export function makePersonaConfig(overrides: Partial<PersonaConfig> = {}, baseDi
     dm: { enabled: false },
     stop_hook_bootstrap: true,
     reaction_notices: true,
+    ...inheritedOwnSettings(overrides),
+    own_settings: ownSettingsOfSpec({}),
   }
   return {
     personas: [persona],
@@ -98,6 +102,25 @@ export function makePersonaConfig(overrides: Partial<PersonaConfig> = {}, baseDi
   }
 }
 
+/** The Effective values a persona that sets none of `PERSONA_OWN_SETTING_KEYS` inherits from the top-level `settings`. */
+function inheritedOwnSettings(settings: Partial<PersonaConfig>): Pick<Persona, PersonaOwnSettingKey> {
+  return {
+    ...(settings.append_system_prompt_file !== undefined
+      ? { append_system_prompt_file: settings.append_system_prompt_file }
+      : {}),
+    system_prompt_mode: settings.system_prompt_mode ?? 'append',
+    queued_ack_reaction: settings.queued_ack_reaction ?? DEFAULT_QUEUED_ACK_REACTION,
+    ack_reaction: settings.ack_reaction ?? DEFAULT_ACK_REACTION,
+  }
+}
+
+/** `own_settings` as the loader records it for an entry that sets the keys `spec` sets. */
+function ownSettingsOfSpec(spec: PersonaSpec): Record<PersonaOwnSettingKey, boolean> {
+  const own = {} as Record<PersonaOwnSettingKey, boolean>
+  for (const key of PERSONA_OWN_SETTING_KEYS) own[key] = spec[key] !== undefined
+  return own
+}
+
 
 export type PersonaSpec = Partial<Omit<Persona, 'index'>>
 
@@ -113,6 +136,7 @@ export function makeMultiPersonaConfig(
     const channels = spec.channels ?? [{ id: `C0TEST${String(index + 1).padStart(3, '0')}`, delivery: 'all' as const }]
     const permissionPrompts = 'permission_prompts' in spec ? spec.permission_prompts! : (channels[0]?.id ?? DM_DESTINATION)
     const claudeConfigDir = 'claude_config_dir' in spec ? spec.claude_config_dir : base.claude_config_dir
+    const inherited = inheritedOwnSettings(base)
     const persona: Persona = {
       index,
       name,
@@ -123,7 +147,14 @@ export function makeMultiPersonaConfig(
       dm: { enabled: false },
       stop_hook_bootstrap: base.stop_hook_bootstrap,
       reaction_notices: true,
+      ...inherited,
+      own_settings: ownSettingsOfSpec(spec),
       ...spec,
+    }
+    for (const key of PERSONA_OWN_SETTING_KEYS) {
+      if (persona[key] !== undefined) continue
+      if (inherited[key] === undefined) delete (persona as Partial<Persona>)[key]
+      else Object.assign(persona, { [key]: inherited[key] })
     }
     if (claudeConfigDir !== undefined) persona.claude_config_dir = claudeConfigDir
     else delete persona.claude_config_dir

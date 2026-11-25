@@ -64,7 +64,7 @@ import { createPostHoldResolver, type PostHoldResolver, type PostHoldClock, type
 import { recoverQueuedJoins } from './thread-join-recovery.ts'
 import { createThreadMemorySeal, type ThreadMemorySeal, type ThreadMemorySealEvent } from './thread-memory-seal.ts'
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
-import { prepareBotSystemPrompt, botSystemPromptPath } from './bot-system-prompt.ts'
+import { createLaunchPromptPreparer, promptFileFailureLine, writeSharedPromptFile } from './bot-system-prompt.ts'
 import { scrubProcessEnv } from './child-env.ts'
 import type { Client } from 'agent-director'
 import { createDeliveryEngines, createDeliveryLifecycle, type DeliveryEngines, type DeliveryLifecycle, type DeliveryEngineEvent } from './delivery-engine.ts'
@@ -84,6 +84,7 @@ import {
   resolveServerStateDir,
   type Persona,
   type PersonaConfig,
+  type PersonaReaction,
   type ReplySettings,
   replySettingsOf,
   agentDirectorCallTimeoutMsOf,
@@ -221,7 +222,7 @@ import { createDeliveryReporting } from './delivery-notices.ts'
 import { createOriginalConversationPoster } from './notice-correction.ts'
 import { ABANDON_MESSAGE_ROUTE, handleAbandonMessage } from './abandon-message.ts'
 import { createSharedStateReporting } from './shared-state-reports.ts'
-import { buildDeliveryDiagnostic, buildQueuedMessageRetryLine, SYSTEM_PROMPT_UNWRITABLE, queueErrorCode } from './persona-diagnostics.ts'
+import { buildQueuedMessageRetryLine } from './persona-diagnostics.ts'
 import { createPersonaRouting, type AckTiming } from './persona-routing.ts'
 import { createDeliveryQueue, isOpenItem, type ReplyReminderQueue, type QueueEvent, type QueueItem } from './delivery-queue.ts'
 import { createOwnPostObserver, createOwnPostJoins, ownPostChoice, ownPostEligibility, ownPostStampState, pendingOwnPostViews, type OwnPostJoins } from './own-post.ts'
@@ -244,7 +245,6 @@ import {
 import { KILL_FAILURE_CONTEXT_PERSONA_TEARDOWN, KILL_FAILURE_CONTEXT_RECOVERY } from './kill-failure-alert.ts'
 import { resolveSlackApiUrlOverride } from './persona-slack-clients.ts'
 import { createUnhandledRejectionHandler, describeThrownValue, renderLogMessageText } from './persona-connection-errors.ts'
-import { redactSlackLogText } from './slack-log-redaction.ts'
 import { createPersonaEventRouter } from './persona-event-router.ts'
 import { createChannelMembership, type ChannelMembership } from './channel-membership.ts'
 import { createMembershipScanner, membershipConnectionListener, type MembershipScanner } from './channel-membership-scan.ts'
@@ -346,6 +346,7 @@ import { forgetFailures, isAtCap as backoffIsAtCap } from './backoff.ts'
 import { isDryRun } from './tokens.ts'
 import { checkPidConflict, writePidFile, removePidFile } from './pid.ts'
 import { createQueuedAckCallback, createDeliveryAckCallback, consumeAck, claimReactAnswer, forgetPersonaAcks } from './ack-tracker.ts'
+import { forgetReactionsInForce, reactionsInForceOf, recordReactionsInForce } from './reactions-in-force.ts'
 import {
   openArchiveDatabase,
   createPersonaArchiveWriter,
@@ -1480,15 +1481,25 @@ function getAppliedPersona(key: string): Persona | undefined {
 }
 
 /**
- * The server-wide reply settings: `queued_ack_reaction`, `ack_reaction`,
- * `reply_chunk_limit` and `reply_chunk_mode`, read from `personaConfig` at
- * call time. A confirmed apply keeps their start-time values (`configInEffect`),
- * so they change only at the next start. Before main resolves
- * the start: no reaction and the default chunking (`replySettingsOf`). The one source for the
- * queued/delivered callbacks and the `reply` tool.
+ * The server-wide reply chunking settings, `reply_chunk_limit` and
+ * `reply_chunk_mode`, read from `personaConfig` at call time. A confirmed
+ * apply keeps their start-time values (`configInEffect`), so they change only
+ * at the next start. Before main resolves the start: the default chunking
+ * (`replySettingsOf`). The `reply` tool's one chunking source; the reactions
+ * come from each persona's Reactions In Force (`stageReactionOf`).
  */
 function getReplySettings(): ReplySettings {
   return replySettingsOf(personaConfig)
+}
+
+/**
+ * Persona `key`'s Queued (`queued_ack_reaction`) or Delivered
+ * (`ack_reaction`) Reaction In Force: an emoji name, `false` for Off, or
+ * undefined when the persona has neither a record nor an applied entry. The
+ * acknowledgement stages' one lookup.
+ */
+function stageReactionOf(key: string, stage: 'queued_ack_reaction' | 'ack_reaction'): PersonaReaction | undefined {
+  return reactionsInForceOf(key, getAppliedPersona(key))?.[stage]
 }
 
 // ---------------------------------------------------------------------------
@@ -3163,10 +3174,9 @@ export async function main(): Promise<void> {
   // closure never depends on declaration order (no temporal dead zone).
   let appliedConfig!: PersonaConfig
   // A confirmed apply's teardowns (step 2, destructive old halves included),
-  // in-place updates (step 3), credentials changes (step 4), template
-  // refresh (step 5) and bring-ups (step 6, recoveries and destructive new
-  // halves included), composed in persona-lifecycle.ts once the bring-up
-  // controller exists (below).
+  // in-place updates (step 3), credentials changes (step 4) and bring-ups
+  // (step 5, recoveries and destructive new halves included), composed in
+  // persona-lifecycle.ts once the bring-up controller exists (below).
   // Declared here for the same reason as appliedConfig; an apply runs only
   // after the start bring-up pass, long after it is set.
   let personaLifecycleOps!: PersonaLifecycle
@@ -3229,7 +3239,6 @@ export async function main(): Promise<void> {
       updateInPlace: (change) => personaLifecycleOps.updateInPlace(change),
       bringUp: (persona, applied, options) => personaLifecycleOps.bringUp(persona, applied, options),
       reconnectCredentials: (persona, applied) => personaLifecycleOps.reconnectCredentials(persona, applied),
-      refreshTemplate: (applied) => personaLifecycleOps.refreshTemplate(applied),
     },
     log: (line) => console.error(line),
     tickDriver: createReloadTickDriver({ log: (line) => console.error(line) }),
@@ -3272,6 +3281,9 @@ export async function main(): Promise<void> {
   const start = reload.resolveStart()
   if (start.kind === 'refused') process.exit(1)
   personaConfig = start.config
+  // each persona's Reactions In Force from the start configuration, before
+  // any Slack connection or launch; a confirmed apply records none itself.
+  for (const persona of start.config.personas) recordReactionsInForce(persona)
   // the test-only timer override block, read once here from the
   // start-time configuration (never again: a reload does not apply a change
   // of it live). Off unless the file has the block; when any override is
@@ -3328,21 +3340,24 @@ export async function main(): Promise<void> {
       threadMemory?.setCompactionObserver(undefined)
     }
   }
-  // startup failure is local; every launch retries the write and fails closed.
-  const prepareSystemPrompt = (key: string): void => {
-    try {
-      if (personaConfig === null) throw new Error('persona configuration unavailable')
-      const persona = personaConfig.personas.find(persona => persona.key === key)
-      if (persona) removeLegacyReplyHooks([persona.claude_config_dir])
-      prepareBotSystemPrompt(personaConfig, STATE_DIR)
-    } catch (err) {
-      const code = redactSlackLogText(queueErrorCode(err))
-      console.error(buildDeliveryDiagnostic(SYSTEM_PROMPT_UNWRITABLE, key, `path=${JSON.stringify(botSystemPromptPath(STATE_DIR))} code=${code}`))
-      throw err
-    }
+  // Before every Launch Call: the Launch Call's Persona Prompt File, from
+  // that Persona's Effective prompt keys, and the Shared Prompt File, from
+  // the reload controller's applied top-level prompt keys (never the
+  // start-time configInEffect values), read at each call. Spawns name the
+  // Persona Prompt File under the preparer's STATE_DIR.
+  setSystemPromptPreparer(createLaunchPromptPreparer({
+    appliedConfig: () => reload.applied()?.config,
+    stateDir: STATE_DIR,
+    removeLegacyReplyHooks,
+    log: line => console.error(line),
+  }))
+  // The Shared Prompt File once at start, from the start's applied
+  // configuration. A failure is local; every launch writes it again and fails closed.
+  try {
+    writeSharedPromptFile(start.config, STATE_DIR)
+  } catch (err) {
+    console.error(promptFileFailureLine('server-start', err, STATE_DIR))
   }
-  setSystemPromptPreparer(prepareSystemPrompt)
-  try { prepareSystemPrompt('server-start') } catch { /* persona launches retry independently */ }
 
   console.error(`[slack] Loaded persona config: ${personaConfig.personas.length} persona(s)`)
   // The start-time applied config (declared before the reload controller).
@@ -3410,13 +3425,13 @@ export async function main(): Promise<void> {
   // more is started.
   if (shuttingDown) return
 
-  // refresh the slack-channel-bot agent-director template on every
-  // boot, after the persona config is set: its memory-read rules cover the
-  // personas' effective config dirs. Atomic replacement via
+  // install the slack-channel-bot agent-director template on every
+  // boot: its allow holds the reply rule only, and each spawn carries its
+  // persona's own Memory-Read Rule. Atomic replacement via
   // Client.makeTemplate(..., overwrite: true) gives us "ensure post-state"
-  // semantics. Fatal startup error on failure. A confirmed apply's step 5
-  // refreshes its memory-read rules and keeps the rest of what this wrote.
-  const installedTemplate = await installSlackChannelBotTemplate(personaConfig)
+  // semantics. Fatal startup error on failure. A confirmed apply never
+  // rewrites it.
+  await installSlackChannelBotTemplate()
   // A re-check stop may have begun a shutdown during the await above; it has
   // already stopped what it found, so nothing more is started (no poller,
   // no Bun.serve, no scheduler).
@@ -3895,8 +3910,8 @@ export async function main(): Promise<void> {
     stuckAfterMs: testTimers.deliveryStuckAfterMs,
     log: line => console.error(line),
     notify: (key, text) => personaNotifier.notify(key, text),
-    queued: createQueuedAckCallback({ getReaction: () => getReplySettings().queued_ack_reaction, clientFor, queue: deliveryQueue! }),
-    delivered: createDeliveryAckCallback({ getReaction: () => getReplySettings().ack_reaction, clientFor, queue: deliveryQueue! }),
+    queued: createQueuedAckCallback({ getReaction: key => stageReactionOf(key, 'queued_ack_reaction'), clientFor, queue: deliveryQueue! }),
+    delivered: createDeliveryAckCallback({ getReaction: key => stageReactionOf(key, 'ack_reaction'), clientFor, queue: deliveryQueue! }),
   })
   sharedStateReporting = createSharedStateReporting({
     episodes: noticeEpisodes, persona: getAppliedPersona,
@@ -4198,6 +4213,7 @@ export async function main(): Promise<void> {
     resetOutageState: resetAllToHealthy,
     forgetPersonaPrompts,
     forgetAcks: forgetPersonaAcks,
+    forgetReactionsInForce,
     dropSession: dropPersonaSessionAndKeepAlive,
     // the teardown's kill, with the bounded
     // retry on the real clock, arming nothing and latching nothing; there is
@@ -4216,8 +4232,6 @@ export async function main(): Promise<void> {
     forgetReplyReminders: key => replyReminders?.forget(key) ?? Promise.resolve(),
     storageCheck: (persona) => runPersonaStorageCheck(persona, personaNotifier.notify),
     launch: (persona) => spawnForPersona(persona, personaConfig ?? appliedConfig, false),
-    // Step 5 keeps the server-wide arguments the boot install wrote.
-    templateRefresh: { installed: installedTemplate.params, getClient },
   })
 
   // Only a persona that is up may be restarted or relaunched: the health

@@ -11,7 +11,7 @@ const { installSlackChannelBotTemplate } = await import(`${PKG}/src/agent-direct
 const { spawnForPersona, setSystemPromptPreparer } = await import(`${PKG}/src/session-manager.ts`)
 const { personaInstanceId, personaKey } = await import(`${PKG}/src/persona-identity.ts`)
 const { resolvePersonaConfig, resolveServerStateDir } = await import(`${PKG}/src/config.ts`)
-const { prepareBotSystemPrompt } = await import(`${PKG}/src/bot-system-prompt.ts`)
+const { createLaunchPromptPreparer } = await import(`${PKG}/src/bot-system-prompt.ts`)
 const { getClient } = await import(`${PKG}/src/agent-director-client.ts`)
 const PERSONA_NAME = process.env.DRIVER_PERSONA ?? 'resume_test'
 const PERSONA_CHANNEL = process.env.DRIVER_PERSONA_CHANNEL ?? 'C0RESUME1'
@@ -80,9 +80,16 @@ async function main() {
     },
   })
 
-  // Exercise the same template and prompt preparation as the daemon.
-  setSystemPromptPreparer(() => prepareBotSystemPrompt(personaCfg, resolveServerStateDir()))
-  await installSlackChannelBotTemplate(personaCfg)
+  // Exercise the same template and launch prompt preparer as the daemon; its
+  // one configuration is both the persona's and the applied top level.
+  if (typeof createLaunchPromptPreparer !== 'function') driverFail('the installed package exports no createLaunchPromptPreparer')
+  setSystemPromptPreparer(createLaunchPromptPreparer({
+    appliedConfig: () => personaCfg,
+    stateDir: resolveServerStateDir(),
+    removeLegacyReplyHooks: () => {},
+    log: (line: string) => console.error(line),
+  }))
+  await installSlackChannelBotTemplate()
 
 
   const instanceId = personaInstanceId(key)

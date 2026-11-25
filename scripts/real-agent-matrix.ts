@@ -15,7 +15,7 @@ import { isDockerInspectCommand, safeDockerInspect } from './safe-docker-inspect
 import { retainFailureLine } from '../tests/real-agent/ai-failure-diagnostics.ts'
 
 export const MATRIX_VERSIONS = ['2.1.280', '2.1.296'] as const
-export const GATE_SLUGS = ['order', 'keys', 'compact', 'restarts', 'crash', 'mcp', 'cron', 'fidelity', 'downgrade'] as const
+export const GATE_SLUGS = ['order', 'keys', 'compact', 'restarts', 'crash', 'mcp', 'cron', 'fidelity', 'downgrade', 'memory'] as const
 export const HEAVY_SCRIPTS = [
   'test-101-fmk-real-busy.sh', 'test-102-fmk-real-replies.sh', 'test-103-fmk-real-latency100.sh',
   'test-104-fmk-real-idle-compact.sh',
@@ -72,7 +72,7 @@ function gateScript(value: string): boolean { return /^integration\/test-[0-9]+-
 function heavyScript(value: string): boolean { return [...HEAVY_SCRIPTS, ...AI_CRITERIA.map(ac => `test-${100 + ac}-fmk-real-ai-ac${ac}.sh`), ...CODEX_AI_CRITERIA.map(ac => `test-${100 + ac}-fmk-real-codex-ai-ac${ac}.sh`)].some(file => value === `real-agent/${file}`) }
 export function discoverGateScripts(names: readonly string[]): string[] {
   const real = names.filter(n => /^test-\d+-fmk-real-[a-z0-9-]+\.sh$/.test(n) && !n.endsWith('-codex.sh'))
-  if (real.length !== GATE_SLUGS.length) throw new Error('Expected exactly nine Claude real gate scripts')
+  if (real.length !== GATE_SLUGS.length) throw new Error('Expected exactly ten Claude real gate scripts')
   return GATE_SLUGS.map(slug => {
     const found = real.filter(n => n.endsWith(`-fmk-real-${slug}.sh`))
     if (found.length !== 1) throw new Error(`Expected one real gate script for ${slug}`)

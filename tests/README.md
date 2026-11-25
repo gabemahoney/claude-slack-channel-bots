@@ -198,12 +198,12 @@ scratch HOME, every `homedir()` path lands in `$S`, never in the real
 ## Docker integration suite
 
 Bash scripts that install the packed package, write a persona config and
-start the server in dry run. Test 4, Test 0, Tests 10, 12 and 29 and every
+start the server in dry run. Test 4, Test 0, Tests 10, 12, 29 and 70, and every
 fmk scenario leave dry run: Test 4 runs its driver, which spawns under a stub
 `claude` and starts no server, and the others start a live server, against
-the loopback Slack stub. Ordinary scenarios use the stub Claude; the nine
-`-fmk-real-` scripts select native Claude Code and make real model calls on
-every full `/ci` run.
+the loopback Slack stub. Ordinary scenarios use the stub Claude; the ten
+`-fmk-real-` Claude scripts select native Claude Code and make real model
+calls on every full `/ci` run.
 
 The `/ci` skill (`.claude/skills/ci/SKILL.md`) launches the host runner,
 `scripts/ci-run.ts`, detached, and polls it with the verdict reader,
@@ -333,7 +333,8 @@ tests/
                                    # then run fixtures/phase1-client-check.ts on the installed package; a pre-persona config fails start; the persona config starts in dry run
     test-2-dryrun-spawn-skip.sh # persona load line, per-persona dry-run spawn skip, /interject 404 and 503
     test-3-cozempic-restart.sh # cozempic probe, stop --stop-bots per persona, clean restart
-    test-4-resume-dialog.sh        # AD row/refusal and lifecycle recovery scenario; startup dialogs receive no CSCB answer
+    test-4-resume-dialog.sh        # AD row/refusal and lifecycle recovery scenario; startup dialogs receive no CSCB answer;
+                                   # every launch names the persona's own prompt file, which the driver's launch preparer wrote
     test-5-two-personas.sh # , dry run: two personas (one with a derived key) each log their own persona-start and cwd; /interject by name and key
     test-6-missing-working-dir.sh # , dry run: a missing working dir, and a dangling claude_config_dir symlink, hold a persona down with no repeated line; each comes up once its dir exists
     test-7-dm-settings.sh # , dry run: DMs switch and `dm` prompt destinations load; six invalid DM settings refuse the start
@@ -489,7 +490,10 @@ tests/
                                    # server (health ticks for that leg only), remain-on-exit, a `pending` row with no launch start, and no CSCB-parented
                                    # tmux line. From AD 0.18.0 the no-launch-start row is marked by CSCB's first active read, with no launch-start
                                    # latch or loop; B must still get a resume decision with no reuse spawn, and other latches are recorded under S8.
-                                   # It runs at agent-director's default settings, holds past the outage's third retry and runs about 22 minutes
+                                   # Every launch names its persona's own prompt file: A has its own `append_system_prompt_file`, B inherits the
+                                   # top-level one, and both personas' prompt files and the shared one are checked byte for byte; a reuse spawn forced
+                                   # through `fmk-driver.ts` then names A's file, which the driver rewrites. It runs at agent-director's default settings,
+                                   # holds past the outage's third retry and runs about 22 minutes
     test-29-invited-channels.sh    # composed strict/open shared channels and threads: explicit membership, retained choices, exact intake/receipts, own posts, holds, paired-event dedupe and DMs
     test-30-state-dir-upgrade.sh #, shared mode, dry run: the state directory's first start of this build from each layout an earlier release left,
                                    # each in a fresh HOME under SCENARIO_ROOT (the container's agent-director install linked in) with no SLACK_STATE_DIR or
@@ -554,6 +558,11 @@ tests/
                                    # native stub receipt counts reject accidental covered input; no native E2 transport or E6 reconnect proof
     test-69-fmk-abandon-head.sh    # real server/CLI with stub agents: abandon a blocked threaded Slack or interject head by logged ts,
                                    # exact refusals, original-conversation/destination notices, retained journal bytes and successor delivery
+    test-70-persona-reactions.sh   # per-persona reactions, shared mode, live against the Slack stub: an Off persona's copies get no reaction call
+                                   # and are delivered and answered, a default persona's get the two-stage sequence, in strict mode, a DM and
+                                   # open mode; the Off journal field, and an undelivered Off record unchanged with no reaction across a restart
+    test-71-fmk-real-memory.sh     # real Claude: two personas on their own config directories; own memory note read with no recorded
+                                   # permission request, the other persona's note relayed and denied
     lib/
       membership-load.sh           # selected strict/open fault group, fresh 100,000-join cases and unchanged per-case verdicts
       shared-channel-recovery.sh   # independent production-path setup, observations and cumulative recovery closure
@@ -580,7 +589,7 @@ tests/
       fmk-driver.ts                # AD row/refusal and lifecycle recovery scenario; startup dialogs receive no CSCB answer
       shared-channel-upgrade-case.ts # scratch fixture materializer and image commands; no source import
       sr8-evidence.ts               # population and fault evidence/measurement verdicts
-      fmk-texts.ts                 # the one value printer of the fmk scenarios and Tests 29, 31 and 50: prints the installed package's own export (a constant, or a builder's output for
+      fmk-texts.ts                 # the one value printer of the fmk scenarios and Tests 4, 29, 31, 50 and 70: prints the installed package's own export (a constant, or a builder's output for
                                    # the given arguments) by entry name, so no script retypes a value src/ exports; refuses to run without the image marker
                                    # /etc/cscb-ci-image and imports the package only after that check (see The value printer)
       ad-version-stand-in.sh       # scenarios 8 and 23's agent-director version stand-in, behind the shim: reports a chosen version (or none a client parses), can turn the
@@ -907,10 +916,10 @@ reload controller, then proves only the tested persona receives the next event.
 It also rejects the wait before application; no native agent or model runs.
 
 
-Tests 32–40 are the nine real Claude gates included in every full `/ci` run.
-They drive the packed CSCB against the loopback Slack stub, select native
-Claude Code 2.1.296 through agent-director's `[launch].claude_path`, and keep
-the stub first on PATH for ordinary scripts. The downgrade gate explicitly
+Tests 32–40 and 71 are the ten real Claude gates included in every full
+`/ci` run. They drive the packed CSCB against the loopback Slack stub, select
+native Claude Code 2.1.296 through agent-director's `[launch].claude_path`,
+and keep the stub first on PATH for ordinary scripts. The downgrade gate explicitly
 selects and verifies 2.1.280 with `real_prepare` before either release starts.
 The helper sets agent-director’s `claude_path`; this retained native selection
 governs startup after installing 0.18.0. The script does not restore a pin
@@ -918,6 +927,15 @@ after package installation. Its four R55 phases match the maintained
 [operator downgrade procedure](../docs/migration.md#downgrading-to-an-earlier-release). Each real script owns an isolated HOME, agent-director
 install/store and tmux server, with onboarding completed, the run's key
 approved and only its required permission allow rules; no bypass mode.
+
+Test 71 runs two personas, each on its own `claude_config_dir` in the
+scenario root beside its HOME, which the helper prepares with onboarding, key
+approval and trust; the script checks that no settings file or project record
+allows a Read. It judges permission requests only by agent-director's
+recorded requests (`get` and `get-permission`), never the pane, and every
+agent-director call it checks in the shim log (the launch shapes, the relay
+`decide` and the final `launches` check) comes from CSCB-parented calls only,
+so the harness's own calls never count.
 
 Supply the run's API key, base URL and model directly as host
 `CI_ANTHROPIC_*` inputs to `/ci` and its verdict reader. Only the disposable
@@ -1048,9 +1066,10 @@ without a permission decision on the pinned Claude version; the existing
 AD waiting, connection, receipt and admission checks remain necessary.
 `real-key-recovery-proof.test.ts` exercises the assertion with production-built
 arguments and canned AD rows, including label-only, identity and malformed
-argument controls; `agent-director-template.test.ts` covers exact build,
-install and refresh arguments, overlay scope and snapshot ordering. Neither
-unit suite establishes effective native permissions after resume.
+argument controls; `agent-director-template.test.ts` covers exact build and
+install arguments, a template carrying the reply rule only, the Memory-Read
+Rule's scope on its derivation, and snapshot ordering. Neither unit suite
+establishes effective native permissions after resume.
 
 Test 32 calls `real_wait_latency_admission` before each of its 20 latency DMs,
 with exactly `33+n-1` prior original inputs for sample `n` (1–20).
@@ -1446,7 +1465,7 @@ docker run --rm --network none --memory 512m --cpus 1 --pids-limit 128 \
 The controls launch no native agent, model, agent-director or tmux and need
 no API credentials. Remove the scratch package after the check. Their pass
 does not establish paid AI acceptance: all 21 trials at three successes per
-criterion and the complete 58-invocation heavy matrix remain required.
+criterion and the complete 61-invocation heavy matrix remain required.
 
 Test 101 pre-allows `Bash(sleep *)` and the Slack reply tool, and sets exact
 `permissions.ask` rules for `Bash(printf permission-probe)` and
@@ -1564,16 +1583,16 @@ the matrix invokes.
 
 The coordinator resolves latest afresh for each invocation and makes three
 sequential Docker jobs: 2.1.280, 2.1.296 and runtime latest, even when latest
-equals a pin. Each executes all nine gate scripts plus busy/replies and
+equals a pin. Each executes all ten gate scripts plus busy/replies and
 Test 104; the downgrade script retains its explicit 2.1.280 selection. The 2.1.296 job
 alone runs the 100-DM latency step once and seven AI criteria three times
 each: **21 AI trials total**, requiring 3 of 3 for every criterion. Every field-readback case,
 including case_03, requires real completed exact read-back; no classifier
 stop counts as a success.
-The three jobs contain 12, 34 and 12 invocations respectively: **58 total**,
+The three jobs contain 13, 35 and 13 invocations respectively: **61 total**,
 including uncertain-outcome Test 104 on every version, with no native-idle capability detection or skips.
 
-Before the full 58-invocation heavy run, require three fresh independent
+Before the full 61-invocation heavy run, require three fresh independent
 multipart trials with the seeded body on the selected model and native
 2.1.296, with fallback disabled. Preserve the prompts, JSON schema, exact
 receipts/read-back, `messages:1`, response/tool discipline, bounds and all
@@ -1616,7 +1635,7 @@ inventory alone establishes no gate/full-CI or heavy verdict or duration.
 
 Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials verify later exact receipts and durable queue progress; no pane or native compaction marker establishes lifecycle state. Diagnostics omit pane text.
 
-The five additional heavy scripts live under `tests/real-agent/`, outside `/ci` discovery. `codex-ai-scenario.sh` sources the shared scenario guards, validates the selected model and explicit independent trial 1–3, then calls the same D1 driver. The default full selection in `scripts/real-agent-matrix.ts` executes all five at three trials each alongside 58 Claude invocations, 73 invocations total, and requires the host login/model too.
+The five additional heavy scripts live under `tests/real-agent/`, outside `/ci` discovery. `codex-ai-scenario.sh` sources the shared scenario guards, validates the selected model and explicit independent trial 1–3, then calls the same D1 driver. The default full selection in `scripts/real-agent-matrix.ts` executes all five at three trials each alongside 61 Claude invocations, 76 invocations total, and requires the host login/model too.
 
 Use the explicit focused selection for only the 15 Codex trials:
 
@@ -2030,9 +2049,9 @@ a config or credentials file from the host:
   a one-persona config in memory and spawns under a stub `claude`.
 - Test 0 and Tests 5 onwards each write their own config into their own
   scratch state dir (see Scenario helper), never the shared one. Tests 5 to
-  12 and Tests 29 and 50 run in their shard container's shared HOME; Test 0 and
-  every fmk scenario run in their own HOME. Test 0, Tests 10, 12, 29 and 50
-  and the fmk scenarios are the scenarios outside dry run (see Slack stub).
+  12 and Tests 29, 50 and 70 run in their shard container's shared HOME; Test 0
+  and every fmk scenario run in their own HOME. Test 0, Tests 10, 12, 29, 50
+  and 70, and the fmk scenarios are the scenarios outside dry run (see Slack stub).
 
 ### Execution model
 
@@ -3377,8 +3396,8 @@ These hold for every fmk script:
   harness runs (`run_find_missing_loop`, see Harness-only steps), because
   CSCB makes no extra calls for a latched persona. For an unlatched persona,
   CSCB's own pending-row runs mark it, and the harness runs no `find-missing`
-  for it. The exception is scenario 26's decision D2 (see The find-missing
-  loop).
+  for it. The exceptions are scenario 26's decision D2 and test-28's leg 8
+  (forced reuse spawn) (see The find-missing loop).
 - A check that no row was deleted reads the row afterwards: it is present, in
   any state.
 - CSCB's timings are shortened only through its configuration
@@ -3932,12 +3951,13 @@ Shared-state entries include `sharedChannelSaved`, `sharedChannelEffective`, `sh
 
 
 `tests/integration/fixtures/fmk-texts.ts` is the one value printer of the
-fmk scenarios and of Tests 29 and 50, which run it in shared mode; its header
-comment is its full statement. A scenario script
-cannot import TypeScript and never retypes a notice text, class label,
-version or settings value that `src/` exports, so it asks the printer, which
-prints the installed package's own export: a constant as it is, or a
-builder's output for the given arguments.
+fmk scenarios, of Test 29, which runs it in shared mode, of Tests 31 and
+50 and 70, and of Test 4, which prints its persona key, prompt-file paths and Tag
+Description with it; its header comment is its full statement. A scenario
+script cannot import TypeScript and never retypes a notice text, class
+label, version or settings value that `src/` exports, so it asks the
+printer, which prints the installed package's own export: a constant as it
+is, or a builder's output for the given arguments.
 
 - Usage: `bun "${SCENARIO_FIXTURES}/fmk-texts.ts" <entry> [<arg>...]`, run in
   the scenario's own shell (the printer is not a CSCB process, so not through
@@ -4299,6 +4319,12 @@ rows `missing`. Each of those legs starts the loop after its harness step,
 waits until the row is marked, then stops it. The `pending`-row leg's use is
 the latched one above before AD 0.18.0; from 0.18.0 CSCB's first read marks
 it missing and that leg starts no loop.
+
+Leg 8 (forced reuse spawn) also starts the loop, after the teardown, for A's
+row before `fmk-driver.ts` reuses it, waits until it is marked and stops it.
+It needs the loop because after `stop --stop-bots` no CSCB process runs,
+`kill` writes no row state and the stub ignores the pause's `/exit`, so the
+row would stay `waiting`.
 
 - The interval defaults to `SCENARIO_FIND_MISSING_INTERVAL_S`, 30 s in
   `/ci`; the host's loop runs every 300 s.
