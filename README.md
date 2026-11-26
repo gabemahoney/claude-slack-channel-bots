@@ -81,6 +81,7 @@ Consult [agent-director's documentation](https://github.com/gabemahoney/agent-di
   "personas": [
     {
       "name": "planner",
+      "agent": "claude",
       "credentials_file": "~/.config/claude-slack-channel-bots/planner-credentials.json",
       "working_directory": "~/projects/alpha",
       "channels": [
@@ -105,11 +106,11 @@ Replace the channel ID and paths with your own. [Configuration](docs/configurati
 
 | Command | What it does |
 |---|---|
-| `claude-slack-channel-bots start` | Starts the server in the background. It brings up every persona's bot. |
+| `claude-slack-channel-bots start` | Starts the server in the background. It brings up each supported persona’s bot. |
 | `claude-slack-channel-bots stop` | Stops the server. The bots keep running and are picked up by the next start. |
 | `claude-slack-channel-bots stop --stop-bots` | Stops the server, then each bot, keeping its conversation for the next start. |
-| `claude-slack-channel-bots clean_restart --server` | Stops the server and every bot, then starts them again. Conversations resume unless a [confirmed next-launch change](docs/reload.md#when-next-launch-and-server-wide-changes-take-effect) starts a persona fresh. Run it from a terminal, not from a bot. |
-| `claude-slack-channel-bots clean_restart <bot> [<bot>…]` | Restarts only the named bots; the running server relaunches them. Naming the bot you run it from takes that bot down too, and the command with it; the server relaunches it. |
+| `claude-slack-channel-bots clean_restart --server` | Stops the server and its supported personas, then starts them again. Conversations resume unless a [confirmed next-launch change](docs/reload.md#when-next-launch-and-server-wide-changes-take-effect) starts a persona fresh. Run it from a terminal, not from a bot. |
+| `claude-slack-channel-bots clean_restart <bot> [<bot>…]` | Restarts only the named supported personas; the running server relaunches them. Naming the bot you run it from takes that bot down too, and the command with it; the server relaunches it. |
 | `claude-slack-channel-bots credentials <persona>` | Writes one persona's credentials file from your terminal. |
 | `claude-slack-channel-bots clear-latch <persona>` | Ends one persona's hold once a human has fixed its cause. |
 

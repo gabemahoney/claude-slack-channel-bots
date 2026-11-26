@@ -1,3 +1,4 @@
+import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { _assignFixture, fixtureThreadHybridSince } from './test-helpers/shared-channels.ts'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
@@ -365,7 +366,7 @@ describe.each(['strict', 'open'] as const)('%s join recovery', mode => {
     expect(view(run)).toBe('not-joined')
     expect(run.isUp('alpha')).toBe(false)
     run.stub('alpha').script.inventory.push(membershipPage([channel, neighbor]))
-    await run.composition!.lifecycle.bringUp(persona, config)
+    await run.composition!.lifecycle.bringUp(requireSupportedPersona(persona), config)
     await run.membershipClock.runNext()
     expect(run.isUp('alpha')).toBe(true)
     expect(authority.channelStamp('alpha', channel)).toEqual(stamp)

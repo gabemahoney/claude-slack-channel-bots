@@ -169,6 +169,9 @@ import {
   agentDirectorCallTimeoutMsOf,
   loadPersonaConfig,
   resolveServerStateDir,
+  isSupportedPersona,
+  isRefusedPersona,
+  type ConfiguredPersona,
   type Persona,
   type PersonaConfig,
 } from './config.ts'
@@ -259,6 +262,7 @@ import {
   teardownStopped,
   type CleanRestartFailedPersona,
   type CliTeardownCommand,
+  type CliTeardownPersona,
   type CliTeardownStartupErrorEntry,
   type PauseAnswer,
   type PauseVerdict,
@@ -868,7 +872,7 @@ interface PersonaTeardown {
 
 /** A persona the precheck could not reach, with its failure. */
 interface PrecheckPersonaFailure {
-  readonly persona: Persona
+  readonly persona: CliTeardownPersona
   readonly failure: PrecheckFailure
 }
 
@@ -890,7 +894,7 @@ export function createCli(deps: CliDeps): CliHandlers {
    * throws. The caller reports them (`reportTeardown`).
    */
   async function teardownBots(
-    personas: readonly Persona[],
+    personas: readonly CliTeardownPersona[],
     exit_timeout: number,
   ): Promise<readonly PersonaTeardownOutcome[]> {
     return (await teardownEach(personas, exit_timeout, false)).map((teardown) => teardown.outcome)
@@ -904,7 +908,7 @@ export function createCli(deps: CliDeps): CliHandlers {
    * life (see `teardownPersona`).
    */
   async function teardownEach(
-    personas: readonly Persona[],
+    personas: readonly CliTeardownPersona[],
     exit_timeout: number,
     serverRelaunches: boolean,
   ): Promise<readonly PersonaTeardown[]> {
@@ -939,7 +943,7 @@ export function createCli(deps: CliDeps): CliHandlers {
    */
   function reportTeardown(
     command: CliTeardownCommand,
-    personas: readonly Persona[],
+    personas: readonly CliTeardownPersona[],
     outcomes: readonly PersonaTeardownOutcome[],
     print: (line: string) => void,
   ): number {
@@ -1013,7 +1017,7 @@ export function createCli(deps: CliDeps): CliHandlers {
    * server's start recovers such a row. Log lines name the persona as its
    * JSON-quoted name with its key.
    */
-  async function teardownPersona(persona: Persona, exit_timeout: number, serverRelaunches: boolean): Promise<PersonaTeardown> {
+  async function teardownPersona(persona: CliTeardownPersona, exit_timeout: number, serverRelaunches: boolean): Promise<PersonaTeardown> {
     const initialAnswer = await teardownStatusAnswer(personaInstanceId(persona.key))
     const launchStartBefore = launchStartOfAnswer(initialAnswer)
     return {
@@ -1024,7 +1028,7 @@ export function createCli(deps: CliDeps): CliHandlers {
 
   /** `teardownPersona` after its state read, which answered `initialAnswer` with `launchStartBefore`. */
   async function teardownPersonaFrom(
-    persona: Persona,
+    persona: CliTeardownPersona,
     exit_timeout: number,
     serverRelaunches: boolean,
     initialAnswer: StateReadAnswer,
@@ -1144,7 +1148,7 @@ export function createCli(deps: CliDeps): CliHandlers {
    * write. Never throws for an agent-director answer.
    */
   async function awaitRelaunch(
-    stopped: readonly { readonly persona: Persona; readonly outcome: TeardownStoppedOutcome; readonly launchStartBefore: number | undefined }[],
+    stopped: readonly { readonly persona: CliTeardownPersona; readonly outcome: TeardownStoppedOutcome; readonly launchStartBefore: number | undefined }[],
     waitMs: number,
   ): Promise<boolean[]> {
     const deadline = deps.now() + waitMs
@@ -1239,7 +1243,7 @@ export function createCli(deps: CliDeps): CliHandlers {
    * has none. Never throws for an agent-director answer.
    */
   async function teardownKill(
-    persona: Persona,
+    persona: CliTeardownPersona,
     lastState: string,
     launchStartBefore: number | undefined,
   ): Promise<PersonaTeardownOutcome> {
@@ -1276,7 +1280,7 @@ export function createCli(deps: CliDeps): CliHandlers {
    * Personas are checked in parallel. Makes only `get` and `read-pane` calls,
    * latches nothing, writes nothing and prints nothing.
    */
-  async function runPrecheck(personas: readonly Persona[]): Promise<PrecheckPersonaFailure[]> {
+  async function runPrecheck(personas: readonly CliTeardownPersona[]): Promise<PrecheckPersonaFailure[]> {
     const results = await Promise.all(personas.map((persona) => precheckPersona(persona)))
     return results.flatMap((failure, i) => (failure === null ? [] : [{ persona: personas[i], failure }]))
   }
@@ -1286,7 +1290,7 @@ export function createCli(deps: CliDeps): CliHandlers {
    * `read-pane` of the one-line count (`PROBE_PANE_READ_LINES`). Answers its
    * failure, or null when it passes.
    */
-  async function precheckPersona(persona: Persona): Promise<PrecheckFailure | null> {
+  async function precheckPersona(persona: CliTeardownPersona): Promise<PrecheckFailure | null> {
     const id = personaInstanceId(persona.key)
     const got = await precheckTries(async (): Promise<PrecheckAnswer> => {
       try {
@@ -1783,7 +1787,11 @@ export function createCli(deps: CliDeps): CliHandlers {
       deps.exit(1)
     }
     const { exit_timeout } = config!
-    const personas = form.kind === 'server' ? config!.personas : namedBotsOrExit(config!, form.targets, fatal)
+    const selected = form.kind === 'server' ? config!.personas : namedBotsOrExit(config!, form.targets, fatal)
+    const refused = form.kind === 'bots' ? selected.filter(isRefusedPersona) : []
+    for (const persona of refused) fatal(persona.refusal.message)
+    const personas = selected.filter(isSupportedPersona)
+    if (form.kind === 'bots' && personas.length === 0) return deps.exit(1)
 
     // Phase 2: initialize the AD Client singleton before the precheck.
     // This CLI process does NOT run the server startup gate, so without
@@ -1793,7 +1801,7 @@ export function createCli(deps: CliDeps): CliHandlers {
     // The client takes the loaded configuration's call timeout
     // and the whole gate runs, CSCB's Phase 1 floor included:
     // every gate refusal, the floor's included, stops nothing.
-    if (deps.initClient) {
+    if (personas.length > 0 && deps.initClient) {
       try {
         await deps.initClient(agentDirectorCallTimeoutMsOf(config!))
       } catch (err) {
@@ -1813,7 +1821,7 @@ export function createCli(deps: CliDeps): CliHandlers {
     }
 
     if (form.kind === 'bots') {
-      return restartNamedBots(personas, exit_timeout, cleanRestartRelaunchWaitMs(config!.session_restart_delay), fatal)
+      return restartNamedBots(personas, exit_timeout, cleanRestartRelaunchWaitMs(config!.session_restart_delay), fatal, refused.length > 0)
     }
 
     // Phase 4: Stop the server daemon
@@ -1885,7 +1893,7 @@ export function createCli(deps: CliDeps): CliHandlers {
    * `session_restart_delay` is 0 (`cleanRestartRestartDisabledLine`): in
    * either of the last two, nothing would relaunch the bots.
    */
-  function namedBotsOrExit(config: PersonaConfig, targets: readonly string[], fatal: (line: string) => void): Persona[] {
+  function namedBotsOrExit(config: PersonaConfig, targets: readonly string[], fatal: (line: string) => void): ConfiguredPersona[] {
     const named = new Set<string>()
     for (const [i, target] of targets.entries()) {
       const persona = resolvePersonaTarget(config, target)
@@ -1929,6 +1937,7 @@ export function createCli(deps: CliDeps): CliHandlers {
     exit_timeout: number,
     waitMs: number,
     fatal: (line: string) => void,
+    hadRefusedTargets = false,
   ): Promise<void> {
     console.error(CLEAN_RESTART_NAMED_BOTS_LINE)
     const teardowns = await teardownEach(personas, exit_timeout, true)
@@ -1946,7 +1955,7 @@ export function createCli(deps: CliDeps): CliHandlers {
       fatal(teardownNotStoppedLine(CLI_COMMAND_CLEAN_RESTART, failed))
       return deps.exit(1)
     }
-    if (relaunched.includes(false)) return deps.exit(1)
+    if (relaunched.includes(false) || hadRefusedTargets) return deps.exit(1)
     console.error('[slack] clean_restart: done')
   }
 

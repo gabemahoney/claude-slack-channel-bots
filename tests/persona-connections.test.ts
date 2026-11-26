@@ -1,3 +1,5 @@
+import { PERSONA_START_TIMEOUT_MS } from '../src/persona-slack-clients.ts'
+import { PERSONA_AGENT_REFUSED } from '../src/persona-diagnostics.ts'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 import { IDLE_PANE } from './test-helpers/working-row-panes.ts'
@@ -1374,6 +1376,7 @@ describe('diagnostic lines', () => {
   test('the persona, typed-delivery, Thread Memory and shared-state diagnostic label set is exactly the declared classes', () => {
     expect(new Set(PERSONA_DIAGNOSTIC_CLASSES).size).toBe(PERSONA_DIAGNOSTIC_CLASSES.length)
     expect([...PERSONA_DIAGNOSTIC_CLASSES].sort()).toEqual(([
+      PERSONA_AGENT_REFUSED,
       'delivery-stuck',
       'message-abandoned',
       'message-delivered',
@@ -2200,6 +2203,7 @@ interface Harness {
 }
 
 interface HarnessOptions {
+  isEligible?: (key: string) => boolean
   dryRun?: boolean
   /** Names of A and B (indices 0 and 1). Default Alpha and Beta. */
   names?: [string, string]
@@ -2268,6 +2272,7 @@ function makeHarness(opts: HarnessOptions = {}): Harness {
   }) as [ManagedPersona, ManagedPersona]
   const manager = createPersonaConnectionManager({
     dryRun,
+    isEligible: opts.isEligible,
     factory: slack.factory,
     clock,
     log: line => void lines.push(line),
@@ -4981,13 +4986,18 @@ function stubStarts(stub: StubSlack): number {
  * identity and Web API client, its one initial socket is open (never closed)
  * and delivers, tagged with `p`.
  */
-async function expectOldConnectionKept(h: Harness, p: ManagedPersona, oldWeb: ManagedWebClient | undefined): Promise<void> {
+async function expectOldConnectionKept(h: Harness, p: ManagedPersona, oldWeb: ManagedWebClient | undefined, serving = true): Promise<void> {
   expect(oldWeb).toBeDefined()
   expect(h.manager.status(p.key)).toEqual({ state: 'up', identity: initialIdentityOf(h, p) })
   expect(h.manager.identity(p.key)).toEqual(initialIdentityOf(h, p))
   expect(h.manager.webClient(p.key)).toBe(oldWeb!)
   expect(stubOf(h, p).sockets.map(socket => [socket.connected, socket.disconnectCalls])).toEqual([[true, 0]])
-  await expectDelivers(h, p)
+  if (serving) await expectDelivers(h, p)
+  else {
+    const before = h.events.length
+    await stubOf(h, p).socket.deliver(makeChannelMessage({ text: 'refused old connection event' }))
+    expect(h.events).toHaveLength(before)
+  }
 }
 
 /**
@@ -5027,6 +5037,146 @@ function laterOutcomes(): { later: PersonaReconnectLaterOutcome[]; listener: (ou
   const later: PersonaReconnectLaterOutcome[] = []
   return { later, listener: outcome => void later.push(outcome) }
 }
+
+describe('connection manager: eligibility loss cancels candidates without dropping the applied connection', () => {
+  test.each([
+    ['auth', 'success'], ['auth', 'error'],
+    ['installation', 'success'], ['installation', 'error'],
+    ['socket', 'success'], ['socket', 'error'], ['socket', 'timeout then late success'],
+  ] as const)('refused during held %s: %s publishes nothing and keeps the old socket, client and identity', async (stage, answer) => {
+    const refusedKeys = new Set<string>()
+    const h = makeHarness({ isEligible: key => !refusedKeys.has(key) })
+    await bringUpBoth(h)
+    const oldWeb = h.manager.webClient(h.a.key)
+    const heldWeb = makeDeferredWebApiCall(), heldSocket = makeDeferredConnect()
+    const rotated = rotateCredentials(h, h.a, ROTATED, {
+      appId: 'A0ROTATED',
+      ...(stage === 'auth' ? { authTest: [heldWeb.outcome] } : {}),
+      ...(stage === 'installation' ? { botsInfo: [heldWeb.outcome] } : {}),
+      ...(stage === 'socket' ? { connect: [heldSocket.outcome] } : {}),
+    })
+    const { later, listener } = laterOutcomes()
+    const swaps: string[] = []
+    const pending = h.manager.reconnectCredentials(h.a.key, rotated.tokens, listener, () => { swaps.push('swap') })
+    await h.clock.flush()
+    expect(rotated.stub.calls.authTest).toHaveLength(1)
+    expect(rotated.stub.calls.botsInfo).toHaveLength(stage === 'auth' ? 0 : 1)
+    expect(stubStarts(rotated.stub)).toBe(stage === 'socket' ? 1 : 0)
+    const before = { statuses: [...h.statuses], lines: [...h.lines], builds: builtFrom(h, h.a, ROTATED) }
+    refusedKeys.add(h.a.key)
+    if (answer === 'timeout then late success') {
+      await h.clock.advance(PERSONA_START_TIMEOUT_MS)
+      expect(await pending).toEqual({ kind: 'cancelled' })
+    }
+    if (stage === 'socket') heldSocket.settle(answer === 'error' ? { kind: 'network' } : { kind: 'ok' })
+    else heldWeb.settle(answer === 'error' ? { kind: 'platform', error: 'invalid_auth' } : { kind: 'ok' })
+    expect(await pending).toEqual({ kind: 'cancelled' })
+    await h.clock.flush()
+    expect({ statuses: h.statuses, lines: h.lines, builds: builtFrom(h, h.a, ROTATED) }).toEqual(before)
+    expect(rotated.stub.calls.botsInfo).toHaveLength(stage === 'auth' ? 0 : 1)
+    expect(rotated.stub.sockets.every(socket => !socket.connected)).toBe(true)
+    expect([swaps, later, h.clock.pending()]).toEqual([[], [], []])
+    await expectOldConnectionKept(h, h.a, oldWeb, false)
+    await h.clock.advance(HOUR_MS)
+    expect([h.statuses, h.lines, builtFrom(h, h.a, ROTATED)]).toEqual([before.statuses, before.lines, before.builds])
+    await expectBUndisturbed(h)
+    assertNoLeak({ later, swaps })
+  })
+
+  test.each(['bring-up', 'reopen'] as const)('an ordinary %s socket answers after refusal: close the candidate without publishing it or retrying', async phase => {
+    const refusedKeys = new Set<string>()
+    const h = makeHarness({ isEligible: key => !refusedKeys.has(key) })
+    const held = makeDeferredConnect()
+    let pending: Promise<unknown> | undefined
+    if (phase === 'reopen') {
+      await bringUpBoth(h)
+      stubOf(h, h.a).script.connect.push(held.outcome)
+      stubOf(h, h.a).socket.drop()
+    } else {
+      expect(await h.manager.bringUp(h.b, h.b.tokens)).toMatchObject({ state: 'up' })
+      stubOf(h, h.a).script.connect.push(held.outcome)
+      pending = h.manager.bringUp(h.a, h.a.tokens)
+    }
+    await h.clock.flush()
+    const candidate = stubOf(h, h.a).socket
+    expect(candidate.startCalls).toBe(1)
+    expect(candidate.connected).toBe(false)
+    const before = { statuses: [...h.statuses], lines: [...h.lines],
+      identity: h.manager.identity(h.a.key), web: h.manager.webClient(h.a.key), builds: h.slack.builds.length }
+    refusedKeys.add(h.a.key)
+    held.settle()
+    await pending
+    await h.clock.flush()
+    expect(candidate.connected).toBe(false)
+    expect(candidate.listenerCount('message')).toBe(0)
+    expect({ statuses: h.statuses, lines: h.lines, identity: h.manager.identity(h.a.key),
+      web: h.manager.webClient(h.a.key), builds: h.slack.builds.length }).toEqual(before)
+    expect(h.clock.pending()).toEqual([])
+    await expectBUndisturbed(h)
+  })
+
+  test.each(['bring-up', 'reopen', 'credentials'] as const)('a scheduled %s retry fires after refusal without starting another attempt or changing saved connection facts', async phase => {
+    const refusedKeys = new Set<string>()
+    const h = makeHarness({ isEligible: key => !refusedKeys.has(key) })
+    let oldWeb: ManagedWebClient | undefined
+    let rotated: RotatedCredentials | undefined
+    if (phase === 'bring-up') {
+      expect(await h.manager.bringUp(h.b, h.b.tokens)).toMatchObject({ state: 'up' })
+      stubOf(h, h.a).script.authTest.push({ kind: 'network' })
+      expect(await h.manager.bringUp(h.a, h.a.tokens)).toMatchObject({ state: 'retrying' })
+    } else {
+      await bringUpBoth(h)
+      oldWeb = h.manager.webClient(h.a.key)
+      if (phase === 'reopen') {
+        stubOf(h, h.a).script.connect.push({ kind: 'network' })
+        stubOf(h, h.a).socket.drop()
+        await h.clock.flush()
+        expect(h.manager.status(h.a.key)).toMatchObject({ state: 'retrying', phase: 'reopen' })
+      } else {
+        rotated = rotateCredentials(h, h.a, ROTATED, { authTest: [{ kind: 'network' }] })
+        expect(await h.manager.reconnectCredentials(h.a.key, rotated.tokens)).toMatchObject({ kind: 'retrying' })
+      }
+    }
+    expect(h.clock.pending()).toHaveLength(1)
+    const before = { statuses: [...h.statuses], lines: [...h.lines], builds: h.slack.builds.length,
+      starts: startsOf(h, h.a), identity: h.manager.identity(h.a.key), web: h.manager.webClient(h.a.key) }
+    refusedKeys.add(h.a.key)
+    await h.clock.runNext()
+    await h.clock.advance(HOUR_MS)
+    expect({ statuses: h.statuses, lines: h.lines, builds: h.slack.builds.length,
+      starts: startsOf(h, h.a), identity: h.manager.identity(h.a.key), web: h.manager.webClient(h.a.key) }).toEqual(before)
+    expect(h.clock.pending()).toEqual([])
+    if (phase === 'credentials') {
+      expect(builtFrom(h, h.a, ROTATED)).toEqual(['validation'])
+      expect(rotated!.stub.sockets).toEqual([])
+      await expectOldConnectionKept(h, h.a, oldWeb, false)
+    }
+    await expectBUndisturbed(h)
+  })
+
+  test('the real beforeSwap hook revokes eligibility after the candidate opens: the manager vetoes publication and keeps the applied connection', async () => {
+    const refusedKeys = new Set<string>()
+    const h = makeHarness({ isEligible: key => !refusedKeys.has(key) })
+    await bringUpBoth(h)
+    const oldWeb = h.manager.webClient(h.a.key)
+    const rotated = rotateCredentials(h, h.a)
+    const before = { statuses: [...h.statuses], lines: [...h.lines] }
+    let hooks = 0
+    const result = await h.manager.reconnectCredentials(h.a.key, rotated.tokens, undefined, () => {
+      hooks++
+      expect(rotated.stub.socket.connected).toBe(true)
+      expect(h.manager.webClient(h.a.key)).toBe(oldWeb)
+      refusedKeys.add(h.a.key)
+    })
+    expect([hooks, result]).toEqual([1, { kind: 'cancelled' }])
+    await h.clock.flush()
+    expect(rotated.stub.socket.connected).toBe(false)
+    expect({ statuses: h.statuses, lines: h.lines }).toEqual(before)
+    expect(h.clock.pending()).toEqual([])
+    await expectOldConnectionKept(h, h.a, oldWeb, false)
+    await expectBUndisturbed(h)
+  })
+})
 
 describe('connection manager: credentials reconnect (credentials row)', () => {
   test('success: the new validation client, Web API client and socket are built and the socket reaches hello before the old socket is let go and closed; identity is the new auth.test result; A stays up; B undisturbed', async () => {
@@ -8030,7 +8180,7 @@ describe('bring-up outcomes ()', () => {
       expect(f.controller.isApplied(a.key)).toBe(false)
       expect(f.controller.isApplied(b.key)).toBe(true)
       expect(f.h.manager.status(a.key)).toMatchObject({ state: 'up' })
-      expect(f.controller.isUp(a.key)).toBe(true)
+      expect(f.controller.isUp(a.key)).toBe(false)
       expect(isPersonaUp(a.key)).toBe(false)
       expect(isPersonaUp(b.key)).toBe(true)
       expect(canRelaunch(a.key)).toBe(false)

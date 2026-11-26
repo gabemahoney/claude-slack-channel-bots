@@ -305,6 +305,7 @@ interface PollerOwnDeps {
    * `createPersonaUpPredicate`. An applied persona that is not up is skipped.
    */
   isPersonaUp: (key: string) => boolean
+  isPersonaEligible?: (key: string) => boolean
   /**
    * The server's conflict latch. Latched rows outside list's check_permission
    * state get no discovery read, preserving the pre-b.92q call pattern.
@@ -1185,7 +1186,7 @@ async function runTick(deps: PollerDeps): Promise<void> {
         // then is skipped exactly as a row naming no applied persona is.
         const reResolve = (): boolean => {
           const current = deps.getPersona(persona.key)
-          if (current) {
+          if (current && deps.isPersonaUp(current.key) && deps.isPersonaEligible?.(current.key) !== false) {
             persona = current
             return true
           }
@@ -1194,6 +1195,7 @@ async function runTick(deps: PollerDeps): Promise<void> {
           wedgeSkippedThisTick.add(row.instance_id)
           return false
         }
+        if (deps.isPersonaEligible?.(persona.key) === false) continue
         if (!deps.isPersonaUp(persona.key)) {
           // no get, no prompt, no wedge tick for a persona that is
           // not up; its requests stay open, so hold its live entries and wedge
@@ -1240,6 +1242,7 @@ async function runTick(deps: PollerDeps): Promise<void> {
           continue
         }
 
+        if (!reResolve()) continue
         if (got.permission_requests === null || got.permission_requests === undefined ||
             got.unproven_requests === null || got.unproven_requests === undefined) {
           logViaDeps(deps, `[slack] permission-poller: non-conforming open-rows response for ${row.instance_id} — skipping`)
@@ -1251,7 +1254,8 @@ async function runTick(deps: PollerDeps): Promise<void> {
           // permission_requests source. Its unknown contents still protect
           // tracked prompts and wedge state from false reconciliation.
           emitRowDecision(deps, 'non_conforming_skipped', row.instance_id, undefined)
-          if (got.permission_requests === null || got.permission_requests === undefined) continue
+          if (!reResolve()) continue
+        if (got.permission_requests === null || got.permission_requests === undefined) continue
         }
 
         // F4: an EMPTY (but conforming) array is a spawn sitting in
@@ -1352,6 +1356,7 @@ async function runTick(deps: PollerDeps): Promise<void> {
     endNotUpSkips(deps)
 
     for (const entry of closedEntries) {
+      if (isHeld(entry.personaKey)) continue
       // a throw while closing this entry is its own: the entry is kept
       // (tried again next tick) and the other closed entries go on.
       try {
@@ -1378,6 +1383,7 @@ async function runTick(deps: PollerDeps): Promise<void> {
           continue
         }
 
+        if (isHeld(entry.personaKey)) continue
         // A recorded verdict does not prove delivery. Keep polling until AD
         // confirms it or reports the request fell back to its pane.
         if (info.delivery === 'not_confirmed') continue
@@ -1431,6 +1437,7 @@ function noteNotUpSkip(deps: PollerDeps, persona: Pick<Persona, 'name' | 'key'>)
  * opened when it is. A persona no longer applied is not held.
  */
 function isHeldForNotUpPersona(deps: PollerDeps, personaKey: string): boolean {
+  if (deps.isPersonaEligible?.(personaKey) === false) return true
   const persona = deps.getPersona(personaKey)
   if (!persona || deps.isPersonaUp(personaKey)) return false
   noteNotUpSkip(deps, persona)

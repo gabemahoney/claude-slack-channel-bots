@@ -120,6 +120,7 @@ emit_config() {
   "personas": [
     {
       "name": "${ALPHA}",
+      "agent": "claude",
       "credentials_file": "${SCENARIO_ROOT}/credentials-alpha.json",
       "working_directory": "${ALPHA_DIR}",
       "channels": [$1],
@@ -127,6 +128,7 @@ emit_config() {
     },
     {
       "name": "${BRAVO}",
+      "agent": "claude",
       "credentials_file": "${SCENARIO_ROOT}/credentials-bravo.json",
       "working_directory": "${BRAVO_DIR}",
       "channels": [{ "id": "${B1}", "delivery": "$2" }],

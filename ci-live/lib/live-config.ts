@@ -35,6 +35,7 @@ export const ROLE_TEXT =
   'You are a test persona in an acceptance run. Answer every Slack message with the reply tool, briefly, and do what it asks.'
 
 export interface PersonaEntry {
+  agent: 'claude'
   name: string
   credentials_file: string
   working_directory: string
@@ -71,9 +72,10 @@ export function switchFilter(on: boolean): string {
 /** Whether a configuration selects open mode, including the strict default. */
 export const SWITCH_VALUE_JQ = `((.${SWITCH_KEY} // "strict") == "open")`
 
-function base(letter: PersonaLetter): Pick<PersonaEntry, 'name' | 'credentials_file' | 'working_directory'> {
+function base(letter: PersonaLetter): Pick<PersonaEntry, 'agent' | 'name' | 'credentials_file' | 'working_directory'> {
   return {
     name: personaName(letter),
+    agent: 'claude',
     credentials_file: `~/.config/cscb-credentials/${credentialsFileName(letter)}`,
     working_directory: `~/cscb-live/${letter}`,
   }

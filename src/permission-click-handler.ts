@@ -69,7 +69,7 @@ import {
   ErrRelayFallenBack,
   ErrSystemInstallDisappeared,
 } from './agent-director-errors.ts'
-import type { Persona } from './config.ts'
+import { isSupportedPersona, type Persona } from './config.ts'
 import { withOutageDetection } from './outage-state.ts'
 import { parsePermissionActionId, type PermissionDecision } from './permission-action-id.ts'
 import { describeSlackCallFailure } from './persona-connection-errors.ts'
@@ -300,6 +300,7 @@ export async function handlePermissionClick(
 
   const receivingKey = deps.receivingPersonaKey
   const persona = receivingKey === undefined ? undefined : deps.getPersona(receivingKey)
+  if (persona && !isSupportedPersona(persona)) return true
   if (!persona) {
     logDeps(
       deps,
@@ -345,6 +346,8 @@ export async function handlePermissionClick(
         request_token: requestToken,
       }),
     )
+    const current = deps.getPersona(persona.key)
+    if (!current || !isSupportedPersona(current)) return true
     // call-side success emission.
     emit({ ...decideEnvelope, result_class: 'ok' satisfies AdDecideResponseClass, delivery: result.delivery, confirm_by: result.confirm_by })
     if (result.delivery !== 'delivered') {
@@ -354,6 +357,8 @@ export async function handlePermissionClick(
       return true
     }
   } catch (err) {
+    const current = deps.getPersona(persona.key)
+    if (!current || !isSupportedPersona(current)) return true
     // The `AgentDirectorError` check only narrows the type for the trail fields.
     if (
       err instanceof AgentDirectorError &&
@@ -492,6 +497,8 @@ export async function handlePermissionClick(
     ? 'click_handler_allow'
     : 'click_handler_deny'
   const ok = await renderPromptUpdate(deps, emit, persona, entry, text, blocks, verdictTag)
+  const current = deps.getPersona(persona.key)
+  if (!current || !isSupportedPersona(current)) return true
   if (ok) markHandled(instanceId, requestToken)
   return true
 }

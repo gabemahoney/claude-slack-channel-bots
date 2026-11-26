@@ -1,3 +1,6 @@
+import { isSupportedPersona, isRefusedPersona } from '../src/config.ts'
+import { requireSupportedPersona, supportedPersonaFor, refusePersona } from './test-helpers/persona-config.ts'
+import { setPersonaEligibilityQuery } from '../src/session-manager.ts'
 /**
  * permission-poller.test.ts — poller behavior
  * under the plural-projection wire, composite-key live map, and verdict-
@@ -406,7 +409,7 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 /** The injected persona lookup; reads `config` on every call. */
-const getPersona = (key: string): Persona | undefined => config.personas.find((p) => p.key === key)
+const getPersona = (key: string): Persona | undefined => supportedPersonaFor(config, key)
 
 /** Remove persona `key` from the applied set (a reload that drops it). */
 function unapply(key: string): void {
@@ -415,7 +418,7 @@ function unapply(key: string): void {
 
 /** Replace fields of applied persona `key` (a reload that changes it; the loader's rules don't apply here). */
 function reconfigure(key: string, patch: Partial<Persona>): void {
-  config = { ...config, personas: config.personas.map((p) => (p.key === key ? { ...p, ...patch } : p)) }
+  config = { ...config, personas: config.personas.map((p) => (p.key === key ? { ...requireSupportedPersona(p), ...patch } : p)) }
 }
 
 /** The Web API methods called on a stub's client, in call order. */
@@ -2263,7 +2266,7 @@ describe('poller tick — a throw while a persona\'s retry is due leaves it retr
     const { makeStubSlack } = await import(R + '/tests/test-helpers/slack-stub.ts')
     const { makeManualInterval, makePersonaClients } = await import(R + '/tests/test-helpers/permission-relay-harness.ts')
     const ad = await import(R + '/tests/test-helpers/agent-director-stub.ts')
-    const { makeMultiPersonaConfig } = await import(R + '/tests/test-helpers/persona-config.ts')
+    const { makeMultiPersonaConfig, supportedPersonaFor } = await import(R + '/tests/test-helpers/persona-config.ts')
 
     const rejections = []
     process.on('unhandledRejection', (err) => { rejections.push(String(err && err.message ? err.message : err)) })
@@ -2276,7 +2279,7 @@ describe('poller tick — a throw while a persona\'s retry is due leaves it retr
       { name: input.nameB, channels: [{ id: input.destB, delivery: 'all' }] },
     ], input.personaDir)
     const [A, B] = config.personas
-    const getPersona = (key) => config.personas.find((p) => p.key === key)
+    const getPersona = (key) => supportedPersonaFor(config, key)
     const stubs = { [A.key]: makeStubSlack(), [B.key]: makeStubSlack() }
     const clients = makePersonaClients((key) => stubs[key])
     const clock = createFakeClock()
@@ -4569,6 +4572,7 @@ const NOT_UP: Array<[string, PersonaConnectionStatus | undefined, boolean]> = [
 function makeNotUpScenario(
   trailFault: (event: CapturedTrailEvent) => Error | undefined = () => undefined,
   extra: Partial<PollerDeps> = {},
+  closedRead?: (params: GetPermissionParams) => Promise<GetPermissionResult>,
 ) {
   const statuses = new Map<string, PersonaConnectionStatus | undefined>([[KEY_A, UP], [KEY_B, UP], [KEY_D, UP]])
   const outcomeUp = new Set<string>([KEY_A, KEY_B, KEY_D])
@@ -4580,7 +4584,7 @@ function makeNotUpScenario(
   const getPermissionCalls: string[] = []
   const logCalls: unknown[][] = []
   const trail = makeTrailCapture()
-  const byInstance = (id: string) => config.personas.find((p) => personaInstanceId(p.key) === id)
+  const byInstance = (id: string) => config.personas.filter(isSupportedPersona).find((p) => personaInstanceId(p.key) === id)
   const ivl = startPoller(() => ({
     list: async () => ({ spawns: [...[...listed].map((p) => checkPermRow(p)), ...extraRows] }),
     get: async ({ instance_id }) => {
@@ -4589,6 +4593,7 @@ function makeNotUpScenario(
     },
     getPermission: async (params: GetPermissionParams): Promise<GetPermissionResult> => {
       getPermissionCalls.push(params.request_token)
+      if (closedRead) return closedRead(params)
       return cannedGetPermissionResponse({ request_token: params.request_token, decision: 'allow', decision_reason: null })
     },
   }), {
@@ -5354,7 +5359,7 @@ describe('a confirmed prompt or warning stays registered and latched through pos
     const h = await makeOwnPostHarness(dir, { members })
     cleanups.push(() => h.close())
     config = h.authority.config()
-    A = config.personas[0]!
+    A = requireSupportedPersona(config.personas[0])
     return h
   }
 
@@ -5375,7 +5380,7 @@ describe('a confirmed prompt or warning stays registered and latched through pos
       if (fault === 'hold settle' && line.includes(': cleared: ')) throw new Error('injected settle failure')
     }
     const currentConfig = () => owner?.authority.config() ?? config
-    const currentPersona = (key: string) => currentConfig().personas.find(p => p.key === key)
+    const currentPersona = (key: string) => supportedPersonaFor(currentConfig(), key)
     const destinations = createPersonaDestinations({ log, getPersonaConfig: currentConfig, ownPosts })
     const clock = owner?.clock ?? createFakeClock()
     const hold = createPersonaDestinationHold({ destinations, getPersona: currentPersona, clientFor: clients.clientFor, clock, log })
@@ -5641,4 +5646,98 @@ describe('a confirmed prompt or warning stays registered and latched through pos
     expectOperations(s.recording, 'warning', [{ kind: 'confirmed', channel: A_DEST, ts: POST_TS }])
     if (fault === 'trail') expect(s.trailFaults()).toBe(1)
   })
+})
+
+describe('refusal retains an already tracked prompt during reconciliation', () => {
+  const eligible = (key: string) => !config.personas.some(persona => persona.key === key && isRefusedPersona(persona))
+  beforeEach(() => setPersonaEligibilityQuery(eligible))
+  afterEach(() => setPersonaEligibilityQuery(undefined))
+
+  test.each(['already refused', 'held success', 'held not-found'] as const)('%s keeps the original prompt while the supported peer posts and reconciles', async timing => {
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    // Stale successful connection/bring-up facts cannot make a refused
+    // declaration up. Keep the full configured membership separate.
+    const isPersonaUp = createPersonaUpPredicate({ status: () => UP }, {
+      isUp: () => true, isApplied: key => config.personas.some(persona => persona.key === key),
+      isEligible: key => getPersona(key) !== undefined,
+    })
+    const s = makeNotUpScenario(undefined, { isPersonaUp, isPersonaEligible: eligible }, async params => {
+      if (params.request_token === TOKEN_A) {
+        entered.resolve()
+        await release.promise
+        if (timing === 'held not-found') throw errPermissionRequestNotFound()
+      }
+      return cannedGetPermissionResponse({ request_token: params.request_token, decision: 'allow', decision_reason: null })
+    })
+    s.open.set(INSTANCE_A, [requestA()])
+    scriptPostTs(stubA, POST_TS)
+    await s.ivl.tick()
+    const entry = getLivePermission(INSTANCE_A, TOKEN_A)
+    expect(entry).toBeDefined()
+    const before = structuredClone(entry!)
+    const slackBefore = [...methods(stubA)]
+    expect(before).toMatchObject({ channelId: A_DEST, messageTs: POST_TS, handled: false })
+    s.listed.delete(A)
+    s.open.delete(INSTANCE_A)
+    s.open.set(INSTANCE_B, [requestB()])
+    const refuse = () => { config = { ...config, personas: [refusePersona(A), B, D] } }
+    if (timing === 'already refused') refuse()
+    const pending = s.ivl.tick()
+    try {
+      if (timing !== 'already refused') {
+        await entered.promise
+        expect(s.getPermissionCalls).toEqual([TOKEN_A])
+        refuse()
+      }
+      release.resolve()
+      await pending
+    } finally { release.resolve(); await pending }
+    expect(getPersona(KEY_A)).toBeUndefined()
+    expect([isPersonaUp(KEY_A), isPersonaUp(KEY_B)]).toEqual([false, true])
+    expect(s.getPermissionCalls).toEqual(timing === 'already refused' ? [] : [TOKEN_A])
+    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toEqual(before)
+    expect(methods(stubA)).toEqual(slackBefore)
+    expect(posts(stubB)).toHaveLength(1)
+    expect(getLivePermission(INSTANCE_B, TOKEN_B)).toBeDefined()
+
+    s.listed.delete(B)
+    s.open.delete(INSTANCE_B)
+    await s.ivl.tick()
+    await s.ivl.tick()
+    expect(s.getPermissionCalls).toEqual(timing === 'already refused' ? [TOKEN_B] : [TOKEN_A, TOKEN_B])
+    expect(s.getCalls.filter(id => id === INSTANCE_A)).toEqual([INSTANCE_A])
+    expect(updates(stubB)).toHaveLength(1)
+    expect(getLivePermission(INSTANCE_B, TOKEN_B)).toBeUndefined()
+    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toEqual(before)
+    expect(methods(stubA)).toEqual(slackBefore)
+    for (const action of ['reconciled_closed', 'not_found_generic_deny']) {
+      expect(rowDecisions(s.trail, action).filter(event => event['instance_id'] === INSTANCE_A)).toEqual([])
+    }
+    assertNoLeak({ config, before, logs: s.logCalls, trail: s.trail.events, calls: s.getPermissionCalls })
+  })
+})
+
+test('eligibility lost during open-row get prevents prompt effects while a supported peer progresses', async () => {
+  let eligible = true, entered!: () => void, release!: () => void
+  const started = new Promise<void>(resolve => { entered = resolve })
+  const held = new Promise<void>(resolve => { release = resolve })
+  const calls: string[] = []
+  const ivl = startPoller(() => ({
+    list: async () => ({ spawns: [checkPermRow(A), checkPermRow(B)] }),
+    get: async ({ instance_id }) => {
+      calls.push(instance_id)
+      if (instance_id === INSTANCE_A) { entered(); await held }
+      return getResult([instance_id === INSTANCE_A ? requestA() : requestB()], instance_id === INSTANCE_A ? A : B)
+    },
+  }), { isPersonaUp: () => true, isPersonaEligible: key => key !== KEY_A || eligible })
+  const pending = ivl.tick()
+  await started
+  eligible = false
+  release()
+  await pending
+  expect(calls).toEqual([INSTANCE_A, INSTANCE_B])
+  expect(posts(stubA)).toEqual([])
+  expect(posts(stubB)).toHaveLength(1)
+  expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
+  assertNoLeak({ posts: posts(stubB) })
 })

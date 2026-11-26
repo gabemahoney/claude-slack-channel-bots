@@ -228,19 +228,23 @@ async function preparePersona(context: ForcedCallContext): Promise<PreparedPerso
   const channel = requiredEnv('DRIVER_PERSONA_CHANNEL')
   const workingDirectory = requiredEnv('DRIVER_WORKING_DIRECTORY')
 
-  const resolvePersonaConfig = await packageFunction<(raw: unknown, configDir: string) => { personas: { key: string }[] }>(
+  const resolvePersonaConfig = await packageFunction<typeof import('../../../src/config.ts').resolvePersonaConfig>(
     context,
     'config.ts',
     'resolvePersonaConfig',
   )
   const personaKey = await packageFunction<(name: string) => string>(context, 'persona-identity.ts', 'personaKey')
-  let config: { personas: { key: string }[] }
+  const isSupportedPersona = await packageFunction<typeof import('../../../src/config.ts').isSupportedPersona>(
+    context, 'config.ts', 'isSupportedPersona',
+  )
+  let config: import('../../../src/config.ts').PersonaConfig
   try {
     config = resolvePersonaConfig(
       {
         personas: [
           {
             name,
+            agent: 'claude',
             credentials_file: UNUSED_CREDENTIALS_FILE,
             working_directory: workingDirectory,
             channels: [{ id: channel, delivery: 'all' }],
@@ -260,6 +264,7 @@ async function preparePersona(context: ForcedCallContext): Promise<PreparedPerso
   if (config.personas.length !== 1 || persona === undefined) {
     driverFail(`config: expected one persona with key ${key}, got ${config.personas.length}`)
   }
+  if (!isSupportedPersona(persona)) driverFail('config: expected a supported persona')
 
   // The production gate installs the client. Its refusal would log a
   // startup-errors entry and exit; here it is one DRIVER_FAIL line instead.

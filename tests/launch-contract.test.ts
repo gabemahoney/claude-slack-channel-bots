@@ -491,7 +491,7 @@ const START_VALUES: ReadonlyArray<readonly [string, StartValues]> = [
 
 /** The template's arguments with the set elements inserted, model then effort, before the trailing snapshot pair. */
 function expectedArgs(h: RecoveryHarness, key: string, values: StartValues): string[] {
-  const base = buildPersonaAgentArgs(key, h.config, h.stateDir)
+  const base = expectedAgentArgs(h, key)
   const pair = base.indexOf('--system-prompt-snapshot')
   expect(pair).toBe(base.length - 2)
   const set = [...(values.model === undefined ? [] : [`${MODEL_ARG_PREFIX}${values.model}`]), ...(values.effort === undefined ? [] : [`${EFFORT_ARG_PREFIX}${values.effort}`])]
@@ -503,13 +503,13 @@ function expectedPlainSpawn(h: RecoveryHarness, key: string, values: StartValues
   const persona = personaOf(h, key)
   return {
     agent: 'claude',
-    template: buildTemplateParams().name,
+    template: 'slack-channel-bot',
     cwd: persona.working_directory,
     instance_id: personaInstanceId(key),
     relay_mode: 'on',
     tmux_session_name: personaTmuxSessionName(key),
     agent_args: expectedArgs(h, key, values),
-    allow: [deriveMemoryReadAllowRule(persona, h.home)],
+    allow: [expectedMemoryRule(persona.claude_config_dir ?? join(h.home, '.claude'))],
     label: [
       SERVICE_LABEL,
       'tag_prompt=1',
@@ -519,7 +519,15 @@ function expectedPlainSpawn(h: RecoveryHarness, key: string, values: StartValues
       ...(values.model === undefined ? [] : [`${MODEL_LABEL_PREFIX}${modelLabelValue(values.model)}`]),
       ...(values.effort === undefined ? [] : [`${EFFORT_LABEL_PREFIX}${effortLabelValue(values.effort)}`]),
     ],
-    extra_env: personaSpawnEnv({ key, crontablePath: h.config.cron_table_path, claudeConfigDir: persona.claude_config_dir }),
+    extra_env: {
+      CSCB_PERSONA: key,
+      CLAUDE_MANAGED_CHANNEL: key,
+      CSCB_CRONTABLE_PATH: h.config.cron_table_path,
+      CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: 'false',
+      DISABLE_AUTOUPDATER: '1',
+      CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: '1',
+      ...(persona.claude_config_dir === undefined ? {} : { CLAUDE_CONFIG_DIR: persona.claude_config_dir }),
+    },
   }
 }
 
@@ -582,15 +590,15 @@ describe('spawn start arguments and Start Labels', () => {
     if (model !== undefined) expect(h.stub.calls.spawnCalls.flatMap(params => [...params.label!, ...Object.values(params.extra_env!)]).filter(value => value.includes(model))).toEqual([])
   })
 
-  test.each(SPAWN_ROUTES.flatMap(([name, route]) => [false, true].map(declared => ({ name, route, declared }))))(
-    '$name, bridge agent declared=$declared: keeps the complete launch contract and isolates the neighbour',
-    async ({ route, declared }) => {
+  test.each(SPAWN_ROUTES.map(([name, route]) => ({ name, route })))(
+    '$name, explicit Claude agent: keeps the complete launch contract and isolates the neighbour',
+    async ({ route }) => {
       const values: StartValues = { model: 'bridge-test-model', effort: 'high' }
       const neighbour: StartValues = { model: 'neighbour-test-model', effort: 'medium' }
-      const h = buildWith([neighbour, { ...values, ...(declared ? { agent: 'claude' as const } : {}) }], route.options)
+      const h = buildWith([neighbour, { ...values, agent: 'claude' }], route.options)
       const [q, p] = h.keys as [string, string]
-      expect(Object.hasOwn(personaOf(h, p), 'agent')).toBe(declared)
-      expect(Object.hasOwn(personaOf(h, q), 'agent')).toBe(false)
+      expect(personaOf(h, p).agent).toBe('claude')
+      expect(personaOf(h, q).agent).toBe('claude')
       await route.drive(h, p)
       await h.settle()
       // Launch the neighbour after a re-check's fake-clock advance, so its

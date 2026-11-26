@@ -1,7 +1,7 @@
+import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { _assignFixture, fixtureThreadHybridSince, configBytes, makeSharedAuthority, makeMembershipHarness, membershipPage, sharedRecoveryRequest } from './test-helpers/shared-channels.ts'
 /** Durable intake of Slack messages and reactions, and of other personas' react-tool reactions: decision wiring, persona isolation, ack boundary and immutable preparation. */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -14,8 +14,6 @@ import { type AcceptedRecord, type PostHoldField, type QueueEvent, QUEUE_GROUP_C
 import { createDeliveryReporting, MESSAGE_NOT_SAVED, buildMessageNotSavedNotice } from '../src/delivery-notices.ts'
 import { createOriginalConversationPoster } from '../src/notice-correction.ts'
 import { renderPersonaRef, personaKey } from '../src/persona-identity.ts'
-import { formatPersonaNotice } from '../src/persona-notifier.ts'
-import { buildThreadMemoryChangedWhileStoppedNotice } from '../src/thread-memory-reports.ts'
 import { LIVENESS_READING_DEAD_ENDED } from '../src/liveness-reading.ts'
 import { sanitizeFilename } from '../src/lib.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
@@ -39,7 +37,7 @@ import { makeMultiPersonaConfig, type PersonaSpec } from './test-helpers/persona
 import { initRestart, isRestartPendingOrActive } from '../src/restart.ts'
 import { createQueuedAckCallback, createDeliveryAckCallback } from '../src/ack-tracker.ts'
 import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
-import { THREAD_CHANNELS, THREAD_ROOTS, THREAD_TIME, joinRecord, readThreads, slackTsOfMs, threadPath, threadFsControls, seedThreads, threadHeader, threadConfig } from './test-helpers/thread-memory.ts'
+import { THREAD_CHANNELS, THREAD_ROOTS, THREAD_TIME, joinRecord, readThreads, readThreadSeal, slackTsOfMs, threadPath, threadFsControls, seedThreads, threadHeader, threadConfig } from './test-helpers/thread-memory.ts'
 import { recordReactionsInForce } from '../src/reactions-in-force.ts'
 const CA = 'C0TEST001', CB = 'C0TEST002', CS = 'C0SHARED1', CX = 'C0OTHER01'
 let dir: string; let harnesses: RoutingHarness[]
@@ -60,7 +58,7 @@ function harness(opts: Parameters<typeof makeRoutingHarness>[2] = {}) {
 // Actual shared projection plus explicit current positives for the low-level
 // queue tests. Neither the selector nor the intake algorithm is replaced.
 function selectionInputs(config: ReturnType<typeof makeMultiPersonaConfig>, channels: string[]) {
-  const input = { ...config, personas: config.personas.map(({ key, index, own_settings, ...p }) => p) }
+  const input = { ...config, personas: config.personas.map(({ key, index, own_settings, agentStatus, refusal, ...p }) => p) }
   const store = createChannelDeliveryStore(makeSharedAuthority(dir, input))
   return { getChannelDelivery: () => store, membership: observedMembership(Object.fromEntries(config.personas.map(p => [p.key, channels]))) }
 }
@@ -1151,12 +1149,19 @@ test.each(['strict', 'open'] as const)('%s staged restoration holds thread-depen
     // Owned restoration is reviewed on the next start; it is never activated
     // by the running owner's ordinary detection tick.
     await preparation.stop(); await run.stop()
+    const gracefulSeal = readFileSync(run.threadMemorySeal!.path)
+    expect(readThreadSeal(h.stateDir).entries.alpha?.clean).toBe(true)
     const review = await h.start({ threadMemory: {} })
     expect(review.outcome.kind).toBe('refused')
+    expect(review.threadMemorySeal!.loadedAtStart()).toBe(false)
+    expect(readFileSync(review.threadMemorySeal!.path)).toEqual(gracefulSeal)
     expect(h.pendingExists()).toBe(true)
     expect(review.slackPosts()).toEqual([])
     assertNoLeak(review.captured())
-    await review.stop(); h.confirm()
+    await review.stop()
+    expect(review.threadMemorySeal!.loadedAtStart()).toBe(false)
+    expect(readFileSync(review.threadMemorySeal!.path)).toEqual(gracefulSeal)
+    h.confirm()
     run = await h.start({ threadMemory: {}, slack })
     initRestart(restart)
     expect(run.outcome.kind).toBe('applied')
@@ -1177,12 +1182,8 @@ test.each(['strict', 'open'] as const)('%s staged restoration holds thread-depen
     expect(restart.launches).toEqual([])
     expect(['alpha', 'beta'].map(isRestartPendingOrActive)).toEqual([false, false])
     expect(notices).toEqual([])
-    expect(run.slackPosts()).toEqual([{ method: 'chat.postMessage', args: {
-      channel: CB,
-      text: formatPersonaNotice({ name: 'alpha', key: 'alpha' },
-        buildThreadMemoryChangedWhileStoppedNotice(renderPersonaRef('alpha', 'alpha'), [CA], 'unclean')),
-      metadata: SERVER_POST_METADATA,
-    } }])
+    expect(run.threadMemorySeal!.startupFindings()).toEqual([])
+    expect(run.slackPosts()).toEqual([])
     assertNoLeak({ logs, captured: run.captured() })
   } finally { await preparation?.stop(); await h.cleanup() }
 })
@@ -3035,7 +3036,7 @@ describe('reaction intake', () => {
   const full = (rs: QueueRecord[]) => rs.filter(r => r.kind === 'accepted' && !('compact' in r))
   const subject = (h: RoutingHarness, name = 'alpha') => ({ key: keyOf(h, name), name: h.p(name).persona.name })
   function withAlpha(h: RoutingHarness, edit: (p: Persona) => Persona): void {
-    h.config = { ...h.config!, personas: h.config!.personas.map(p => p.name === 'alpha' ? edit(p) : p) }
+    h.config = { ...h.config!, personas: h.config!.personas.map(p => p.name === 'alpha' ? edit(requireSupportedPersona(p)) : p) }
   }
   const noticesOff = (h: RoutingHarness) => { withAlpha(h, p => ({ ...p, reaction_notices: false })) }
   function expectNoWork(h: RoutingHarness): void {
@@ -3702,7 +3703,7 @@ describe('per-persona Queued Reaction In Force at intake', () => {
   test('partial-fanout retry keeps the retained record and stores the newly accepted persona its current value', async () => {
     const queue = await makeQueue(dir)
     const config = makeMultiPersonaConfig(specs(), dir, { queued_ack_reaction: SERVER_WIDE })
-    const authority = makeSharedAuthority(dir, { personas: config.personas.map(({ key, index, own_settings, ...p }) => p) })
+    const authority = makeSharedAuthority(dir, { personas: config.personas.map(({ key, index, own_settings, agentStatus, refusal, ...p }) => p) })
     const choices = createChannelDeliveryStore(authority)
     let failing = true
     const routing = createPersonaRouting({ getChannelDelivery: () => choices, membership: observedMembership({ alpha: [CS], beta: [CS] }), getPersonaConfig: () => config, getBotIdentity: () => ({ botUserId: 'U0BOT001', botId: 'B0BOT001' }), archive: () => {}, log: () => {}, prepare: async () => {},

@@ -244,7 +244,7 @@ t49_persona_json() {
     local n="$1_NAME" l="$1_LABEL" w="$1_WORK" ch="$1_CHANNEL" m="$1_MODEL" e="$1_EFFORT"
     jq -nc --arg name "${!n}" --arg creds "${CREDS_DIR}/${!l}.json" --arg work "${!w}" --arg cfg "${T49_CFG}" \
         --arg channel "${!ch}" --arg model "${!m}" --arg effort "${!e}" \
-        '{name: $name, credentials_file: $creds, working_directory: $work, claude_config_dir: $cfg,
+        '{name: $name, agent: "claude", credentials_file: $creds, working_directory: $work, claude_config_dir: $cfg,
           channels: [{id: $channel, delivery: "all"}], permission_prompts: $channel}
          + (if $model == "" then {} else {model: $model} end)
          + (if $effort == "" then {} else {effort: $effort} end)' \

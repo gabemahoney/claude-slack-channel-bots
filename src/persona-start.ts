@@ -67,7 +67,7 @@
 
 import type { WebClient } from '@slack/web-api'
 
-import type { Persona } from './config.ts'
+import { isSupportedPersona, type ConfiguredPersona, type Persona } from './config.ts'
 import {
   checkPersonaLocalBringUp,
   checkPersonaWorkingDirectory,
@@ -80,7 +80,7 @@ import type {
 } from './persona-connections.ts'
 import { describeThrownValue } from './persona-connection-errors.ts'
 import type { CredentialsDigest, PersonaSlackTokens } from './persona-credentials.ts'
-import type { PersonaCheckFailure, PersonaDiagnosticLogger } from './persona-diagnostics.ts'
+import { PERSONA_AGENT_REFUSED, personaAgentRefusedLogLine, type PersonaCheckFailure, type PersonaDiagnosticLogger } from './persona-diagnostics.ts'
 import { renderPersonaRef } from './persona-identity.ts'
 import type { PersonaNotifier } from './persona-notifier.ts'
 import type { SlackBotIdentity } from './persona-slack-validation.ts'
@@ -109,7 +109,7 @@ export interface PersonaBringUpFailure {
 /** Dependencies of steps 1–3 (`checkPersonaLocalSteps`, `connectPersonaSlack`). */
 export interface PersonaConnectDeps {
   /** Every applied persona, for the credentials and working-directory collision rules (the persona's own entry is skipped). */
-  applied: readonly Persona[]
+  applied: readonly ConfiguredPersona[]
   /** Dry run: step 1 is skipped and step 3 is handed no tokens. */
   dryRun: boolean
   /** Receives step 1–2 failure lines (and a line if step 3 throws). */
@@ -125,7 +125,20 @@ export interface PersonaConnectDeps {
 }
 
 /** What the connection seams read about the applied personas. */
-export type AppliedPersonaKeysGetter = () => { personas: readonly Pick<Persona, 'key'>[] } | null | undefined
+export type AppliedPersonaKeysGetter = () => { personas: readonly ConfiguredPersona[] } | null | undefined
+
+/** Called once by process startup, independently of bring-up pools and retries. */
+export function reportRefusedPersonas(
+  personas: readonly ConfiguredPersona[],
+  log: PersonaDiagnosticLogger,
+  recordError: (kind: string, message: string) => void,
+): void {
+  for (const persona of personas) {
+    if (isSupportedPersona(persona)) continue
+    log(personaAgentRefusedLogLine(persona.refusal.message))
+    recordError(PERSONA_AGENT_REFUSED, persona.refusal.message)
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Bring-up procedure
@@ -243,7 +256,7 @@ export function isPersonaClientServing(status: PersonaConnectionStatus | undefin
 
 /** Whether `key` is an applied persona's key right now. */
 function isApplied(getPersonaConfig: AppliedPersonaKeysGetter, key: string): boolean {
-  return getPersonaConfig()?.personas.some((p) => p.key === key) ?? false
+  return getPersonaConfig()?.personas.some((p) => p.key === key && isSupportedPersona(p)) ?? false
 }
 
 /**
@@ -325,6 +338,8 @@ export interface PersonaUpQuery {
    * controller's `isApplied`; a query without it counts every key as applied.
    */
   isApplied?(key: string): boolean
+  /** Current applied Agent eligibility, independently of stale up facts. */
+  isEligible?(key: string): boolean
 }
 
 /**
@@ -360,6 +375,7 @@ function isPersonaUpGiven(
   outcomes: PersonaUpQuery | undefined,
 ): boolean {
   return (
+    (outcomes?.isEligible?.(key) ?? true) &&
     isPersonaClientServing(status) &&
     (outcomes === undefined || (outcomes.isUp(key) && isPersonaApplied(key, outcomes)))
   )
@@ -427,6 +443,7 @@ export function createPersonaRelaunchGate(
       }
       return false
     }
+    if (outcomes?.isEligible?.(key) === false) return false
     // Serving, but the bring-up outcome is not `up` (unknown to the
     // controller, cancelled, broken or retrying there): the connection is
     // fine, so the line names the bring-up instead.

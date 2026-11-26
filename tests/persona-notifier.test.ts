@@ -1,3 +1,5 @@
+import { isRefusedPersona } from '../src/config.ts'
+import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 /**
  * persona-notifier.test.ts — Per-persona server notices.
  *
@@ -1682,7 +1684,7 @@ describe('notices as own-post operations', () => {
       const owner = await makeOwnPostHarness(dir, { membership: {
         channels: [{ id: channel, delivery: scenario === 'off' ? 'off' : 'thread_hybrid' }],
       } })
-      const persona = { ...owner.authority.config().personas[0]!, permission_prompts: scenario === 'dm' ? DM_DESTINATION : channel }
+      const persona = { ...requireSupportedPersona(owner.authority.config().personas[0]), permission_prompts: scenario === 'dm' ? DM_DESTINATION : channel }
       const config = { ...owner.authority.config(), personas: [persona] }
       const baseline = makeNotifierHarness(config, { leakMarker: LEAK_SENTINEL })
       h = makeNotifierHarness(config, { getPersonaConfig: owner.authority.config, ownPosts: owner.observer, leakMarker: LEAK_SENTINEL })
@@ -1742,7 +1744,7 @@ function noticeMemoryDispatch(bindings: Record<string, unknown>): {
 } {
   const code = stripComments(readFileSync(new URL('../src/server.ts', import.meta.url), 'utf8'))
   const tree = ts.createSourceFile('server.ts', code, ts.ScriptTarget.Latest, true)
-  const functions = ['dispatchThreadMemoryReport', 'threadMemoryWorkAllowed'].map(name => {
+  const functions = ['dispatchThreadMemoryReport', 'threadMemoryEligible', 'threadMemoryWorkAllowed'].map(name => {
     const matches = tree.statements.filter(node => ts.isFunctionDeclaration(node) && node.name?.text === name)
     expect(matches).toHaveLength(1)
     return matches[0]!.getText(tree)
@@ -1767,7 +1769,7 @@ async function withNoticeMemory(run: (rig: {
   fail(): Error; recovered(): string; notSaved(error: unknown): string
 }) => Promise<void>): Promise<void> {
   const owner = await makeOwnPostHarness(dir)
-  const persona = { ...owner.authority.config().personas[0]!, permission_prompts: SHARED_CHANNEL_IDS.primary }
+  const persona = { ...requireSupportedPersona(owner.authority.config().personas[0]), permission_prompts: SHARED_CHANNEL_IDS.primary }
   const config = { ...owner.authority.config(), personas: [persona] }, key = persona.key
   h = makeNotifierHarness(config, { clock: owner.clock, getPersonaConfig: () => config,
     ownPosts: owner.observer, leakMarker: LEAK_SENTINEL })
@@ -1777,7 +1779,7 @@ async function withNoticeMemory(run: (rig: {
   const reporting = createThreadMemoryReporting({ episodes, log: line => h.logs.push(line),
     persona: k => config.personas.find(p => p.key === k),
     threadHybridChannels: k => owner.authority.threadView().threadHybridChannels(k), outage: owner.memory.outage })
-  const dispatch = noticeMemoryDispatch({ createThreadMemoryRetries, SYSTEM_PERSONA_CONNECTION_CLOCK: owner.clock,
+  const dispatch = noticeMemoryDispatch({ personaConfig: config, isRefusedPersona, createThreadMemoryRetries, SYSTEM_PERSONA_CONNECTION_CLOCK: owner.clock,
     threadMemory: owner.memory, threadMemoryReporting: reporting, personaEpisodes: episodes,
     getAppliedPersona: (k: string) => config.personas.find(p => p.key === k) })
   // The shared helper exposes its event capture, but no onEvent option. Forward

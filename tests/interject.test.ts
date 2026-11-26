@@ -8,7 +8,7 @@ import { MESSAGE_RECEIVED, buildDeliveryDiagnostic, deliveryIdentity } from '../
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { handleInterject, INTERJECT_BODY_CAP_BYTES, type InterjectDeps } from '../src/interject.ts'
 import { personaKey, renderPersonaRef } from '../src/persona-identity.ts'
-import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
+import { makeMultiPersonaConfig, refusePersona, requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { makeQueue, readQueue } from './test-helpers/delivery-queue.ts'
 import { indicesOf, stripComments } from './test-helpers/source-audit.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
@@ -285,4 +285,26 @@ test('received reporting follows the successful interject response', async () =>
     expect(queue.items(B_KEY)).toEqual([])
     assertNoLeak({ diagnostics, logs })
   } finally { await preparation.stop() }
+})
+
+// Refusal keeps the configured destination available to durable intake.
+test('refused name and key accept in order through preparation and survive queue reopen', async () => {
+  config!.personas[0] = refusePersona(requireSupportedPersona(config!.personas[0]))
+  const clock = createFakeClock()
+  const clients: string[] = []
+  const preparation = createDeliveryPreparation({ queue, clock, clientFor: key => { clients.push(key); return undefined }, resolveUserName: async () => '' })
+  try {
+    for (const [persona, message] of [[A_NAME, 'first'], [A_KEY, 'second'], [B_NAME, 'peer']]) {
+      const response = await handleInterject(new Request('http://127.0.0.1/interject', { method: 'POST', body: JSON.stringify({ persona, message }) }), '127.0.0.1', { ...deps(), accept: preparation.accept })
+      expect(response.status).toBe(200)
+    }
+    await clock.advance(1000)
+    expect(clients).toEqual([])
+    expect(readQueue(dir, A_KEY).every(record => record.kind !== 'sent' && record.kind !== 'delivered')).toBe(true)
+  } finally { await preparation.stop() }
+  await queue.stop()
+  queue = await makeQueue(dir)
+  expect(queue.items(A_KEY).map(item => item.accepted.text)).toEqual(['first', 'second'])
+  expect(queue.items(B_KEY).map(item => item.accepted.text)).toEqual(['peer'])
+  assertNoLeak({ logs, writtenFile: readFileSync(join(dir, 'queue', `${A_KEY}.jsonl`), 'utf8') })
 })

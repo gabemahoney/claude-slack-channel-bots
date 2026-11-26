@@ -207,9 +207,12 @@ export const KILL_RETRY_READ_NO_ROW = 'no-row'
 export const KILL_RETRY_READ_LATCHED = 'latched'
 /** The read failed with `error` and latched nothing. */
 export const KILL_RETRY_READ_FAILED = 'failed'
+/** The caller lost service eligibility; preserve the standing outcome without an alert. */
+export const KILL_RETRY_READ_SKIPPED = 'skipped'
 
 /** What one `status` read of the row between tries answered, as the caller's read reports it. */
 export type KillRetryRead =
+  | { readonly kind: typeof KILL_RETRY_READ_SKIPPED }
   | { readonly kind: typeof KILL_RETRY_READ_STATE; readonly state: string }
   | { readonly kind: typeof KILL_RETRY_READ_NO_ROW }
   | { readonly kind: typeof KILL_RETRY_READ_LATCHED }
@@ -464,6 +467,7 @@ export async function runKillRetry<O extends AnyKillOutcome = KillOutcome>(
     }
     reads++
     const read = await readOnce(options.read)
+    if (read.kind === KILL_RETRY_READ_SKIPPED) return finish(outcome, KILL_RETRY_END_STOPPED)
     const verdict = judgeRead(read, lastRead, configEndsTries)
     emit(options, killRetryReadLine(options.logPrefix, options.instanceId, tries + 1, read, verdict.kind, lastRead))
     if (verdict.kind === KILL_RETRY_VERDICT_FINISHED) {
@@ -761,6 +765,8 @@ function describeRead(read: KillRetryRead): string {
       return 'no row (ErrSpawnNotFound)'
     case KILL_RETRY_READ_LATCHED:
       return 'the read latched the persona'
+    case KILL_RETRY_READ_SKIPPED:
+      return 'skipped'
     case KILL_RETRY_READ_FAILED:
       return `failed: ${describeReadFailure(read.error)}`
   }

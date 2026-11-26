@@ -7,6 +7,8 @@ import {
   DEFAULT_REPLY_CHUNK_MODE,
   MAX_AGENT_DIRECTOR_CALL_TIMEOUT_MS,
   replySettingsOf,
+  isSupportedPersona,
+  type Persona,
   type PersonaConfig,
   type ReplySettings,
 } from '../src/config.ts'
@@ -16,7 +18,7 @@ import type { PersonaNotifier, PersonaNotifierDeps } from '../src/persona-notifi
 import { MODE_SWITCH_SETTING } from '../src/reload-plan.ts'
 import { configInEffect } from '../src/reload.ts'
 import type * as SessionManagerModule from '../src/session-manager.ts'
-import { makePersonaConfig } from './test-helpers/persona-config.ts'
+import { makePersonaConfig, refusePersona } from './test-helpers/persona-config.ts'
 import {
   atMainTopLevel,
   balancedAfter,
@@ -223,7 +225,7 @@ describe('server.ts wires the reload detection tick', () => {
     expect(indicesOf(/\b(?:let|const|var|function)\s+configInEffect\b/g, SERVER_CODE)).toEqual([])
   })
 
-  // Once a confirmed apply's steps have settled, the applied keys' claimed
+  // Once a confirmed apply's steps have settled, its service keys' claimed
   // work is prepared again under their lives now: a destructive modify's
   // teardown ended the life that held it (tests/reload-apply.test.ts drives
   // that through the harness). `onApplySettled` is optional in the
@@ -232,9 +234,9 @@ describe('server.ts wires the reload detection tick', () => {
   // routing forget ends and whose ownership gates the engines' `prepare`, and
   // that nothing prepares at step 1 instead (`onApplied` is pinned to the swap
   // alone by startTimeConfig).
-  test('the controller\'s onApplySettled reclaims every applied key\'s claimed work through the one preparation the teardown forgets and the engines\' prepare is gated on, and only the start recovers every journal', () => {
+  test('the controller\'s onApplySettled reclaims each supplied service key\'s claimed work through the one preparation the teardown forgets and the engines\' prepare is gated on, and only the start recovers every journal', () => {
     const settled = (controllerProps().get('onApplySettled') ?? '').replace(/\s+/g, ' ')
-    const reclaim = settled.match(/^\(?(\w+)\)? => deliveryPreparation\?\.reclaim\(\1\.personas\.map\(\(?(\w+)\)? => \2\.key\)\)$/)
+    const reclaim = settled.match(/^\(\w+, (\w+)\) => deliveryPreparation\?\.reclaim\(\1\)$/)
     expect(reclaim).not.toBeNull()
     expect(startTimeConfig()).toMatch(/^\w+$/)
     // The one preparation: declared once at module scope and built once, in main().
@@ -457,7 +459,7 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
       // queued joins, releases its untracked Post Holds and, once that
       // settles, starts detached Memory Hold resolution before connecting,
       // only while running with both holders.
-      ['loadThreadMemory', "async key => { await threadMemory?.loadKey(key) if (!shuttingDown && deliveryQueue && threadMemory) { recoverQueuedJoins(key, deliveryQueue, threadMemory) void postHolds?.releaseUntracked(key).then(() => { if (threadMemoryWorkAllowed(key)) return memoryHolds?.resolve(key, 'recovered') }).catch(() => {}) ownPostLookups?.kick(key) } }"],
+      ['loadThreadMemory', "async key => { if (!threadMemoryWorkAllowed(key)) return await threadMemory?.loadKey(key) if (threadMemoryWorkAllowed(key) && deliveryQueue && threadMemory) { recoverQueuedJoins(key, deliveryQueue, threadMemory) void postHolds?.releaseUntracked(key).then(() => { if (threadMemoryWorkAllowed(key)) return memoryHolds?.resolve(key, 'recovered') }).catch(() => {}) ownPostLookups?.kick(key) } }"],
       ['destinations', constOf('createPersonaDestinations')],
       ['destinationHold', constOf('createPersonaDestinationHold')],
       ['notifier', notifier],
@@ -866,7 +868,7 @@ describe('in-place consumers read the applied config onApplied swaps, at call ti
     expect(onlyCallProps('createPersonaRouting').get('getPersonaConfig')).toBe(`() => ${loadedConfigName(SERVER_CODE)}`)
   })
 
-  test('getAppliedPersona, declared once at module scope, looks the key up in the holder at call time', () => {
+  test('getAppliedPersona, declared once at module scope, returns only a supported key from the current holder', () => {
     const decls = indicesOf(/\bfunction\s+getAppliedPersona\s*\(/g, SERVER_CODE)
     expect(decls).toHaveLength(1)
     expect(insideMain(SERVER_CODE, decls[0]!)).toBe(false)
@@ -874,13 +876,27 @@ describe('in-place consumers read the applied config onApplied swaps, at call ti
     const [params, paramsEnd] = balancedAfter(SERVER_CODE, decls[0]!, '(', ')')
     const key = SERVER_CODE.slice(params, paramsEnd).match(/^\s*(\w+)\s*:\s*string\s*$/)
     expect(key).not.toBeNull()
-    const [bodyStart, bodyEnd] = balancedAfter(SERVER_CODE, paramsEnd, '{', '}')
-    const body = SERVER_CODE.slice(bodyStart, bodyEnd).replace(/\s+/g, ' ').trim()
-    const find = body.match(
-      new RegExp(`^return ${loadedConfigName(SERVER_CODE)} ?\\?\\. ?personas ?\\. ?find ?\\( ?\\(? ?(\\w+) ?\\)? ?=> ?\\1 ?\\. ?key ?=== ?(\\w+) ?\\) ?;?$`),
+    const [, bodyEnd] = balancedAfter(SERVER_CODE, paramsEnd, '{', '}')
+    // Execute the production lookup over the mutable holder without flattening its body.
+    const lookupCode = new Bun.Transpiler({ loader: 'ts' }).transformSync(
+      `let ${loadedConfigName(SERVER_CODE)}: PersonaConfig | null = null\n` +
+      SERVER_CODE.slice(decls[0]!, bodyEnd + 1) +
+      `\nreturn { get: getAppliedPersona, set: value => { ${loadedConfigName(SERVER_CODE)} = value } }`,
     )
-    expect(find).not.toBeNull()
-    expect(find![2]).toBe(key![1])
+    const lookup = new Function('isSupportedPersona', lookupCode)(isSupportedPersona) as {
+      get(key: string): Persona | undefined
+      set(value: PersonaConfig | null): void
+    }
+    const config = makePersonaConfig()
+    const supported = config.personas[0]!
+    expect(lookup.get(supported.key)).toBeUndefined()
+    lookup.set(config)
+    expect(lookup.get(supported.key)).toBe(supported)
+    expect(lookup.get('absent')).toBeUndefined()
+    lookup.set({ ...config, personas: [refusePersona(supported)] })
+    expect(lookup.get(supported.key)).toBeUndefined()
+    lookup.set(config)
+    expect(lookup.get(supported.key)).toBe(supported)
   })
 
   // The event router's, the permission poller's and the destination hold's

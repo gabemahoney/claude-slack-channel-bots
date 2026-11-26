@@ -14,6 +14,7 @@ import { homedir } from 'node:os'
 import type { GetResult } from 'agent-director'
 import {
   resolveRealPathStrict,
+  isSupportedPersona,
   type Persona,
   type PersonaConfig,
   type StrictRealPathFs,
@@ -102,12 +103,12 @@ function personaJsonlRoot(persona: Pick<Persona, 'claude_config_dir'>, home: str
  */
 export function resolveJsonlRoots(config: PersonaConfig, home: string = homedir()): string[] {
   const roots = new Set<string>()
-  for (const persona of config.personas) {
+  for (const persona of config.personas.filter(isSupportedPersona)) {
     roots.add(personaJsonlRoot(persona, home))
   }
 
   // No personas at all: fall back to the home default.
-  if (roots.size === 0) {
+  if (config.personas.length === 0) {
     roots.add(personaJsonlRoot({}, home))
   }
 
@@ -510,10 +511,10 @@ export async function runJsonlPersistenceSafeguard(
     }
 
     // Layer 1 — non-persistent storage.
-    reportStorageLayer(config.personas, resolveJsonlRoots(config, home), { notify, recordError, readMountinfo, home })
+    reportStorageLayer(config.personas.filter(isSupportedPersona), resolveJsonlRoots(config, home), { notify, recordError, readMountinfo, home })
 
     // Layer 2 — agent-director transcript references. Isolated per persona.
-    for (const persona of config.personas) {
+    for (const persona of config.personas.filter(isSupportedPersona)) {
       if (isShuttingDown()) return
       try {
         await checkPersonaTranscript(persona, fx)

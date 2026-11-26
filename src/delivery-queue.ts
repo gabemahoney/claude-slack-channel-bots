@@ -299,6 +299,8 @@ export interface ReplyReminderQueue extends DeliveryQueue {
   journalOpened(key: string): void
 }
 export interface DeliveryQueueOptions {
+  /** Maintenance may leave a configured but refused Bot's journal untouched. Acceptance remains available. */
+  canMaintain?(key: string): boolean
   stateDir: string
   now?: () => number
   onEvent?: (event: QueueEvent) => void
@@ -680,10 +682,11 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
     }
     return cached
   }
-  async function load(key: string, scope?: TestSyncWorkScope): Promise<void> {
+  async function load(key: string, scope?: TestSyncWorkScope, current: () => boolean = () => true): Promise<void> {
+    if (!current()) return
     const stored = journal(key)
     if (stored.loaded) return
-    if (stored.pendingRecovery) { await finishRecovery(key, stored, scope); return }
+    if (stored.pendingRecovery) { await finishRecovery(key, stored, scope, current); return }
     // Publish only a complete replay after quarantine is durable. Its existing
     // items must remain visible to startup preparation and delivery recovery.
     const j = emptyJournal()
@@ -740,14 +743,15 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
       // the damage; truncating a torn send alone would lose that evidence.
       j.pendingRecovery = true
       journals.set(key, j)
-      await finishRecovery(key, j, scope)
+      await finishRecovery(key, j, scope, current)
       return
     }
     j.loaded = true
     journals.set(key, j)
     loadedAfterStart(key)
   }
-  async function finishRecovery(key: string, stored: Journal, scope?: TestSyncWorkScope): Promise<void> {
+  async function finishRecovery(key: string, stored: Journal, scope?: TestSyncWorkScope, current: () => boolean = () => true): Promise<void> {
+    if (!current()) return
     try { await rewrite(pathFor(key), Buffer.from(stored.records.map(r => JSON.stringify(r) + '\n').join('')), scope) } catch (error) { event({ type: 'recovery-failed', key, error }); throw error }
     // A rename followed by failed directory fsync is still pending: no writer
     // can append until retry makes this same recovered journal durable.
@@ -815,10 +819,14 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
     return [...targets.values()]
   }
   async function compactOne(key: string, current: () => boolean = () => true): Promise<void> {
+    const callerCurrent = current
+    current = () => callerCurrent() && (options.canMaintain?.(key) ?? true)
+    if (!current()) return
     const scope = createTestSyncWorkScope('queue-compact-sync', key)
     try {
       scope?.phase('queue-phase-load')
-      await load(key, scope)
+      await load(key, scope, current)
+      if (!current()) return
       const j = journal(key)
       await reconcileRollback(pathFor(key), j, scope)
       // The caller's lifetime can end while the repair awaits the disk.

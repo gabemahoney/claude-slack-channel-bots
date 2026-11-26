@@ -904,7 +904,7 @@ describe('credentials changed', () => {
 })
 
 // ---------------------------------------------------------------------------
-// Optional Claude-only bridge declaration
+// Epic 1 bridge preview, retained until Task 3 replaces transition policy.
 // ---------------------------------------------------------------------------
 
 describe('bridge agent preview', () => {
@@ -916,6 +916,7 @@ describe('bridge agent preview', () => {
 
   test.each(['add', 'remove'] as const)('%s: one counted Bot line per change, in candidate order', (direction) => {
     const without = baseInput()
+    for (const name of ['alpha', 'bravo']) Reflect.deleteProperty(entry(without, name), 'agent')
     const withAgent = structuredClone(without)
     for (const name of ['alpha', 'bravo']) entry(withAgent, name).agent = 'claude'
     const before = direction === 'add' ? without : withAgent
@@ -933,6 +934,7 @@ describe('bridge agent preview', () => {
 
   test('an unusual Bot name is escaped on one line, with other in-place and next-launch effects retained', () => {
     const before = baseInput()
+    Reflect.deleteProperty(entry(before, 'bravo'), 'agent')
     const name = 'bravo "quoted"\nnext\\line'
     entry(before, 'bravo').name = name
     const after = structuredClone(before)
@@ -965,6 +967,7 @@ describe('bridge agent preview', () => {
   test('added, removed and destructively modified Bots keep their existing precedence', () => {
     const before = baseInput()
     entry(before, 'alpha').agent = 'claude'
+    Reflect.deleteProperty(entry(before, 'bravo'), 'agent')
     const after = structuredClone(before)
     after.personas = after.personas.filter(p => p.name !== 'alpha')
     after.personas.push(persona('delta', 'C0D0001', { agent: 'claude' }))

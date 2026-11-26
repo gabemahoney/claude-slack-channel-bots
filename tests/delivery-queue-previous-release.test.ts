@@ -166,7 +166,7 @@ async function writeWithThisRelease(): Promise<Written> {
   const q = await openCurrent()
   const logs: string[] = []
   const authority = makeSharedAuthority(dir, { ...config,
-    personas: config.personas.map(({ key, index, own_settings, ...persona }) => persona),
+    personas: config.personas.map(({ key, index, own_settings, agentStatus, refusal, ...persona }) => persona),
   })
   const choices = createChannelDeliveryStore(authority)
   const routing = createPersonaRouting({

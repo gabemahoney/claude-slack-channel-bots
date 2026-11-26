@@ -286,7 +286,7 @@ export function makeThreadMemoryHarness(stateDir: string, options: ThreadHarness
   }) : undefined
   const sealOptions = typeof options.seal === 'object' ? options.seal : {}
   const sealIo = sealOptions.fs ?? threadSealFsControls(stateDir), sealEvents: ThreadMemorySealEvent[] = []
-  const seal = options.seal ? createThreadMemorySeal({ stateDir, fs: sealIo.fs,
+  const seal = options.seal ? createThreadMemorySeal({ stateDir, fs: sealIo.fs, canRun: options.canRun,
     queueJournalPath: key => queuePath(stateDir, key),
     // As main() wires it: the seal's read can be a queue journal's first opening.
     onQueueJournalOpened: key => queue?.journalOpened(key),
@@ -304,7 +304,7 @@ export function makeThreadMemoryHarness(stateDir: string, options: ThreadHarness
   }) : undefined
   const queueIo = durableIo({ base: options.queueOptions?.fs })
   clock.settleOn(queueIo)
-  const queue = seal ? createDeliveryQueue({ stateDir, now: clock.now, ...intervalTimers(clock), ...options.queueOptions, fs: queueIo.fs }) : undefined
+  const queue = seal ? createDeliveryQueue({ stateDir, now: clock.now, canMaintain: options.canRun, ...intervalTimers(clock), ...options.queueOptions, fs: queueIo.fs }) : undefined
   const memory = createThreadMemory({
     stateDir, fs: io.fs, now: options.now ?? clock.now, ...intervalTimers(clock), joinSaveClock: clock, dryRun: options.dryRun, seal,
     compactIntervalMs: options.compactIntervalMs,

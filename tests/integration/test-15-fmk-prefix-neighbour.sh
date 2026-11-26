@@ -249,6 +249,7 @@ step_first_life() {
   "personas": [
     {
       "name": "${DEV_NAME}",
+      "agent": "claude",
       "credentials_file": "${creds}/dev.json",
       "working_directory": "${work}",
       "channels": [{ "id": "${DEV_CHANNEL}", "delivery": "all" }],

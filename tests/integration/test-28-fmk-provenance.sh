@@ -536,6 +536,7 @@ write_personas_config() {
   "personas": [
     {
       "name": "${PERSONA_A}",
+      "agent": "claude",
       "credentials_file": "${CREDS}/alpha.json",
       "working_directory": "${WORK_A}",
       "claude_config_dir": "${SCENARIO_ROOT}/claude-config-a",
@@ -545,6 +546,7 @@ write_personas_config() {
     },
     {
       "name": "${PERSONA_B}",
+      "agent": "claude",
       "credentials_file": "${CREDS}/beta.json",
       "working_directory": "${WORK_B}",
       "claude_config_dir": "${SCENARIO_ROOT}/claude-config-b",

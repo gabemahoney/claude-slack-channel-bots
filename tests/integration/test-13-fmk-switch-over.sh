@@ -854,7 +854,7 @@ for cid in "${CHANNELS[@]}"; do
     mkdir -p "${SCENARIO_ROOT}/claude-config/${name}" || fail "step 1: could not create ${name}'s Claude config directory"
     personas="$(jq -c --arg n "${name}" --arg cid "${cid}" --arg w "${CWD_OF[${cid}]}" \
         --arg creds "${OLD_STATE_DIR}/credentials-${name}.json" --arg cfg "${SCENARIO_ROOT}/claude-config/${name}" \
-        '. + [{name: $n, credentials_file: $creds, working_directory: $w, claude_config_dir: $cfg,
+        '. + [{name: $n, agent: "claude", credentials_file: $creds, working_directory: $w, claude_config_dir: $cfg,
                channels: [{id: $cid, delivery: "all"}], permission_prompts: $cid}]' <<< "${personas}")"
 done
 jq -n --argjson p "${personas}" --argjson port "${SCENARIO_PORT}" --argjson tick "${HEALTH_CHECK_INTERVAL_S}" \

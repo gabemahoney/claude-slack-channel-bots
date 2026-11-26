@@ -271,8 +271,23 @@ export interface ReportAgentDirectorErrorOptions {
   reportUnclassified?: boolean
 }
 
+let personaEligibility: ((key: string) => boolean) | undefined
+
+/** Runtime service eligibility; ordinary removed/destructive old-life work is separate. */
+export function setOutageEligibilityQuery(query: ((key: string) => boolean) | undefined): void {
+  personaEligibility = query
+}
+export class PersonaEligibilityChanged extends Error {}
+function callEligible(key: string, options?: OutageDetectionOptions): boolean {
+  if (options?.oldLife === true) return true
+  try { return personaEligibility?.(key) ?? true } catch { return false }
+}
+
 /** Options of {@link withOutageDetection}. */
 export interface OutageDetectionOptions {
+  /** Only the ordinary removed/destructive old-life teardown and wait paths. */
+  readonly oldLife?: true
+
   /** Independent persona delivery client; does not replace the singleton. */
   readonly client?: Client
   /**
@@ -819,6 +834,7 @@ export async function withOutageDetection<T>(
       'outage-state: withOutageDetection called before initOutageState — caller-site bug',
     )
   }
+  if (!callEligible(key, options)) throw new PersonaEligibilityChanged()
   const scoped = deps.deliveryScope?.current(key)
   // Budget exhaustion is a local scheduling decision, never an AD outage.
   scoped?.beforeCall()
@@ -831,6 +847,7 @@ export async function withOutageDetection<T>(
       const result = await fn(deps.getClient())
       answer = result
     }
+    if (!callEligible(key, options)) throw new PersonaEligibilityChanged()
     if (outageCallStopped(options)) return answer
     clearOutageFlag(key, 'ad-unreachable')
     clearOutageFlag(key, AD_CONFIG_MALFORMED)
@@ -842,6 +859,7 @@ export async function withOutageDetection<T>(
     }
     return answer
   } catch (err) {
+    if (!callEligible(key, options)) throw new PersonaEligibilityChanged()
     if (outageCallStopped(options)) throw err
     const { errorClass } = classifyAdError(err)
     const armsNothing = effectiveOptions?.armsNothing
@@ -1192,5 +1210,6 @@ export async function withSpawnDetection<T>(
  */
 export function _resetOutageState(): void {
   deps = undefined
+  personaEligibility = undefined
   entries.clear()
 }

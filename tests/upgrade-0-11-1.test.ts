@@ -1,10 +1,10 @@
 /**
- * upgrade-0-11-1.test.ts — An upgrade from 0.11.1 stays in strict mode.
+ * upgrade-0-11-1.test.ts — Historical strict-mode choices in current-release working copies.
  *
- * What this suite proves: a 0.11.1 `config.json`, with neither the
- * `allow_invited_channels` switch nor any `invited` section, loads unchanged
- * and keeps strict-mode behavior under current membership eligibility. Each
- * fixture below, written into a temp state directory:
+ * Frozen 0.11.1 inputs remain byte-for-byte historical and load as refused
+ * without an Agent. Runtime cases explicitly add Claude to isolated working
+ * copies before establishing their baseline, preserving the strict-mode
+ * choices under current membership eligibility. Each working copy:
  *
  * - keeps its bytes, through `loadPersonaConfig` and through a reload-harness
  *   start, a start over its last-applied record and a confirmed 0.11.1-style
@@ -410,14 +410,22 @@ interface PlacedFixture {
 }
 
 /**
- * Place `fixture` in the harness as an operator would before a start: its raw
- * bytes as `config.json`, and each persona's credentials file (fake tokens)
+ * Stage an explicitly adapted current-release working copy. The frozen 0.11.1
+ * input remains unchanged; these cases protect unrelated strict-mode behavior,
+ * not admission of an unchanged historical file. Write the adapted config, and each persona's credentials file (fake tokens)
  * and working directory at the fixture's paths. The harness's file helpers
  * resolve a relative path against its root, so each `~/` path is expanded
  * under `h.home` first.
  */
+function currentReleaseInput(fixture: UpgradeFixture) {
+  const input = structuredClone(fixture.input)
+  return { ...input, personas: input.personas.map(p => ({ ...p, agent: 'claude' })) }
+}
+function currentReleaseBytes(fixture: UpgradeFixture): Buffer {
+  return Buffer.from(JSON.stringify(currentReleaseInput(fixture), null, 2) + '\n')
+}
 function placeFixture(h: ReloadHarness, fixture: UpgradeFixture): PlacedFixture {
-  h.writeConfigBytes(fixture.bytes)
+  h.writeConfigBytes(currentReleaseBytes(fixture))
   const credentialsFiles: string[] = []
   for (const entry of fixture.input.personas) {
     const files = {
@@ -518,7 +526,7 @@ describe('a 0.11.1 configuration through a reload-harness start stays in strict 
       const { run, placed } = await startFixture(h, fixture)
 
       expect(run.outcome.kind).toBe('applied')
-      expectStrictAndUnchanged(h, run, fixture.bytes)
+      expectStrictAndUnchanged(h, run, currentReleaseBytes(fixture))
       expect(run.logsOf(PERSONA_START)).toHaveLength(fixture.input.personas.length)
 
       const personas = fixture.input.personas
@@ -542,14 +550,14 @@ describe('a 0.11.1 configuration through a reload-harness start stays in strict 
       const run = await h.start()
       expect(run.outcome.kind).toBe('applied')
       expect(run.writes).toEqual([])
-      expectStrictAndUnchanged(h, run, fixture.bytes)
+      expectStrictAndUnchanged(h, run, currentReleaseBytes(fixture))
 
       expect(run.startDetection()).toBe(true)
       const cp = run.checkpoint()
       await run.ticks.ticks(3)
       expect(run.since(cp)).toEqual({ ...NO_RUN_ACTIVITY, writes: [h.lastAppliedWrite()] })
       expect(h.pendingExists()).toBe(false)
-      expectStrictAndUnchanged(h, run, fixture.bytes)
+      expectStrictAndUnchanged(h, run, currentReleaseBytes(fixture))
       expect(run.slackPosts()).toEqual([])
       expectNoTerms(run, PERSONA_START)
       expectNoLeak(h, run, first.placed)
@@ -621,7 +629,7 @@ describe("a 0.11.1-style edit is previewed and confirmed as in 0.11.1 (switch-ab
       const h = makeHarness()
       const { run, placed } = await startWithSessions(h, fixture)
       expect(run.startDetection()).toBe(true)
-      const edited = structuredClone(fixture.input)
+      const edited = currentReleaseInput(fixture)
       const { name, channel } = edit.apply(edited)
       const editedBytes = Buffer.from(`${JSON.stringify(edited, null, 2)}\n`, 'utf-8')
       h.writeConfigBytes(editedBytes)
@@ -855,13 +863,15 @@ describe('a 0.11.1 configuration retains its choices under current membership el
     async (_file, fixture) => {
       const h = makeHarness()
       const { run, placed } = await startWithSessions(h, fixture)
+      expect(run.serverConfig()!.personas.map(p => p.channels)).toEqual(fixture.input.personas.map(p => p.channels ?? []))
+      expect(run.serverConfig()!.personas.map(p => p.channels.map(c => run.channelDelivery.storedChoice(p.key, c.id)))).toEqual(fixture.input.personas.map(p => (p.channels ?? []).map(c => c.delivery)))
       const samples = SAMPLES[fixture.file]!(h, fixture)
 
       const outcomes: SampleOutcome[] = []
       for (const [sample] of samples) outcomes.push(await deliverSample(run, fixture, sample))
 
       expect(outcomes).toEqual(samples.map(([sample, expected]) => ({ event: sample.event, ...expected })))
-      expectStrictAndUnchanged(h, run, fixture.bytes)
+      expectStrictAndUnchanged(h, run, currentReleaseBytes(fixture))
       // Proved absence is a drop; lost current evidence is a hold, not a
       // legacy unclaimed-channel diagnostic or an acknowledgement of loss.
       const name = channelPersonas(fixture)[0]!.name, key = h.key(name), channel = listed(fixture, name, 0)
@@ -908,7 +918,7 @@ describe('set_channel_delivery is listed and refused, and the instructions are M
       }
 
       expect(seen).toEqual(expected)
-      expectStrictAndUnchanged(h, run, fixture.bytes)
+      expectStrictAndUnchanged(h, run, currentReleaseBytes(fixture))
       expectNoTerms(run, PERSONA_START)
       expectNoLeak(h, run, placed, { seen })
     },

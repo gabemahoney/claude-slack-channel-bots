@@ -1,3 +1,5 @@
+import { readAppliedPersonaConfig } from '../src/reload.ts'
+import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { reviewLedger, reviewOutcomeLine, RELOAD_REVIEW_OUTCOME } from '../src/reload-review.ts'
 import { applicationState, withIndependentDestination } from './test-helpers/shared-channels.ts'
 import { queueRetentionClause, RECOVERY_PRESERVATION } from '../src/reload-preview-clauses.ts'
@@ -80,7 +82,6 @@ import { SET_CHANNEL_DELIVERY_TOOL } from '../src/channel-delivery.ts'
 import { DurableWriteUnsyncedError } from '../src/atomic-write.ts'
 import { errnoSuffix, CREDENTIALS_UNREADABLE_MARKER } from '../src/persona-credentials.ts'
 import {
-  BRIDGE_AGENT_INVALID_REASON,
   channelModeOf,
   configReadFailurePredicate,
   DEFAULT_PERSONA_CONFIG_FS,
@@ -833,6 +834,7 @@ describe('a start with a record runs the record', () => {
     expect(run.resolveStart().kind).toBe('applied')
     expect(run.startDetection()).toBe(false)
     // The pass's bring-up and launch are done, but the pass itself has not returned.
+    await run.queueReady
     const release = run.lifecycle.holdStartPass()
     const pass = run.controller.runStartBringUp()
     await until(() => run.lifecycle.keys('launch').length === 1)
@@ -856,6 +858,7 @@ describe('a start with a record runs the record', () => {
     // A start pass that throws has still returned (main() starts detection after a failing pass): it arms, and the first check runs.
     const failing = h.build()
     expect(failing.resolveStart().kind).toBe('applied')
+    await failing.queueReady
     const hold = failing.lifecycle.holdStartPass()
     const failingPass = failing.controller.runStartBringUp()
     await until(() => failing.lifecycle.keys('launch').length === 1)
@@ -1027,13 +1030,14 @@ describe('the controller enforces the start call order', () => {
     await expect(run.controller.runStartBringUp()).rejects.toThrow(BRING_UP_ONCE)
     expect(run.resolveStart().kind).toBe('applied')
     expect(() => run.resolveStart()).toThrow(RESOLVE_ONCE)
+    await run.queueReady
     const release = run.lifecycle.holdStartPass()
     const pass = run.controller.runStartBringUp()
     // A second call while the pass is still running; settled only after the release, so it can't deadlock.
-    const during = run.controller.runStartBringUp()
+    const during = expect(run.controller.runStartBringUp()).rejects.toThrow(BRING_UP_ONCE)
     release()
     await pass
-    await expect(during).rejects.toThrow(BRING_UP_ONCE)
+    await during
     await expect(run.controller.runStartBringUp()).rejects.toThrow(BRING_UP_ONCE)
 
     expect(run.lifecycle.startPasses).toHaveLength(1)
@@ -1319,6 +1323,7 @@ describe('detection keeps the pending file in step with the config file and appl
     const run = h.build()
 
     expect(run.resolveStart()).toMatchObject({ kind: 'applied', source: 'record' })
+    await run.queueReady
     const release = run.lifecycle.holdStartPass()
     const pass = run.controller.runStartBringUp()
     await until(() => run.lifecycle.keys('launch').length === 2)
@@ -2029,34 +2034,6 @@ describe('detection compares each referenced credentials file with what its pers
 // ---------------------------------------------------------------------------
 
 describe('the pending-change preview in the pending file and the server log', () => {
-  test.each(['strict', 'open'] as const)('%s: a bridge declaration edit emits one counted pending preview per new state and leaves all Bots untouched', async channel_mode => {
-    const [alpha, bravo] = materialized('alpha', 'bravo')
-    h.writeRecord({ channel_mode, personas: [alpha!, bravo!] })
-    h.writeConfig({ channel_mode, personas: [alpha!, bravo!] })
-    const run = await h.startDetecting()
-    await run.ticks.tick()
-    const recordBytes = h.readRecord()!
-    for (const [index, name] of ['bravo', 'alpha'].entries()) {
-      const cp = run.checkpoint()
-      h.writeConfig({ channel_mode, personas: [
-        index === 0 ? alpha! : { ...alpha!, agent: 'claude' },
-        index === 0 ? { ...bravo!, agent: 'claude' } : bravo!,
-      ] })
-      await run.ticks.tick()
-      expect(h.pendingHeader()).toBe(previewHeader({ inPlace: 1 }))
-      expect(h.pendingLines()!.some(line => line.startsWith(`${personaRef(name)}:`))).toBe(true)
-      expect(run.lastPreviewText()).toEqual(h.pendingLines())
-      expect(run.since(cp)).toEqual(pendingWritten())
-      expect(run.previewEmissionCount()).toBe(index + 1)
-      expect(applicationState(h.readRecord()!)).toEqual(applicationState(recordBytes))
-      expect(run.appliedConfigs).toEqual([])
-      expectNoPostNoLeak(run)
-      const unchanged = run.checkpoint()
-      await run.ticks.ticks(5)
-      expect(run.since(unchanged)).toEqual(NO_RUN_ACTIVITY)
-    }
-  })
-
   test('removing B and moving C’s working_directory writes a preview with a DESTRUCTIVE line for each, logged once as reload-preview lines equal to the file’s body, and nothing is applied over many ticks', async () => {
     const { run, personas } = await running(['alpha', 'bravo', 'charlie'])
     const [alpha, , charlie] = personas
@@ -3842,7 +3819,7 @@ describe('confirmation and apply', () => {
     ])
     // The old half is the previous declaration, the new half the applied one.
     expect(seen!.destructiveOld[0]).toBe(seen!.previous.personas[0]!)
-    expect(seen!.destructiveNew[0]).toBe(seen!.applied.personas[0]!)
+    expect(seen!.destructiveNew[0]).toBe(requireSupportedPersona(seen!.applied.personas[0]))
     expect(seen!.destructiveNew[0]!.working_directory).not.toBe(seen!.destructiveOld[0]!.working_directory)
     expect(seen!.credentialsBroken[0]!.change.credentialsBroken).toBe(true)
     expectNoPostNoLeak(run)
@@ -4519,23 +4496,59 @@ async function expectInvalidCandidateStaysClean(
   return run
 }
 
-describe('bridge agent rejection at the startup and detection consumers', () => {
-  test('startup refuses the entire file for codex on bravo, including an otherwise valid alpha', async () => {
-    const [alpha, bravo] = materialized('alpha', 'bravo')
-    const detail = `personas[1] ${renderPersonaRef('bravo', h.key('bravo'))}: ${BRIDGE_AGENT_INVALID_REASON}`
-    const run = await expectStartRefused('config', {
-      personas: [{ ...alpha!, agent: 'claude' }, { ...bravo!, agent: 'codex' }],
-    }, detail, [alpha!.credentials_file, bravo!.credentials_file])
-    expect(run.logs.join('\n')).not.toContain('codex')
+describe('refused declarations at startup', () => {
+  test('a supported editable candidate supplies credentials facts without serving its refused applied key', async () => {
+    const [alpha] = materialized('alpha')
+    const { agent, ...missing } = alpha!
+    const raw = { personas: [missing] }
+    h.writeConfig(raw)
+    const run = await h.startDetecting()
+    await run.ticks.tick()
+    expect(run.tickCredentialsReads).toEqual([])
+    const before = JSON.parse(h.readRecord()!.toString())
+    h.writeConfig({ personas: [alpha!] })
+    await run.ticks.tick()
+    expect(run.tickCredentialsReads).toContain(alpha!.credentials_file)
+    expect(run.controller.applied()!.config.personas.map(p => p.agentStatus)).toEqual(['refused'])
+    expect(run.bringUps.state(h.key('alpha'))).toBeUndefined()
+    expect(run.connections.slack.buildsOf(h.key('alpha'))).toEqual([])
+    expect(run.lifecycle.records).toEqual([])
+    const after = JSON.parse(h.readRecord()!.toString())
+    expect({ source: after.source, personas: after.personas }).toEqual({ source: before.source, personas: before.personas })
     expectNoPostNoLeak(run)
   })
 
-  test('null becomes one INVALID pending preview, applies nothing even if confirmed, and is never echoed', async () => {
-    const detail = `personas[0] ${renderPersonaRef('alpha', h.key('alpha'))}: ${BRIDGE_AGENT_INVALID_REASON}`
-    const run = await expectInvalidCandidateStaysClean(alpha => ({ file: { personas: [{ ...alpha, agent: null }] } }), detail)
-    expect(h.pendingLines()).toEqual(invalidPreview(loaderError(h.paths.config, detail)))
-    expect(run.previewEmissionCount()).toBe(0)
-    expect(JSON.stringify({ pending: h.pendingBody(), logs: run.logs })).not.toContain('null')
+  test.each([false, true])('all refused=%s: records the whole configuration, with no refused bring-up or credential read', async allRefused => {
+    const [alpha, bravo] = materialized('alpha', 'bravo')
+    const { agent, ...missing } = bravo!
+    const raw = { personas: [allRefused ? { ...alpha!, agent: null } : alpha!, missing] }
+    h.writeConfig(raw)
+    const run = await h.startDetecting()
+    expect(run.outcome).toMatchObject({ kind: 'applied', source: 'config' })
+    const config = run.controller.applied()!.config
+    expect(config.personas.map(p => p.agentStatus)).toEqual([allRefused ? 'refused' : 'supported', 'refused'])
+    expect(run.bringUps.state(h.key('bravo'))).toBeUndefined()
+    expect(run.connections.slack.buildsOf(h.key('bravo'))).toEqual([])
+    expect(JSON.parse(h.readRecord()!.toString()).source).toEqual(raw)
+    expect(readAppliedPersonaConfig(h.paths.config, h.home)).toEqual(config)
+    expect(run.controller.protectedCredentialsFiles()).toContain(bravo!.credentials_file)
+    await run.ticks.tick()
+    const authorityBefore = h.readRecord()
+    const cp = run.checkpoint()
+    await run.ticks.ticks(3)
+    expect(run.since(cp)).toEqual(NO_RUN_ACTIVITY)
+    expect(run.tickCredentialsReads).not.toContain(bravo!.credentials_file)
+    if (allRefused) expect(run.tickCredentialsReads).toEqual([])
+    expect(h.readRecord()).toEqual(authorityBefore)
+    const editedPath = join(h.root, 'invalid-edit-credentials.json')
+    h.writeConfig({ personas: [{ ...missing, credentials_file: editedPath, unknown_field: true }] })
+    const readsBefore = run.tickCredentialsReads.length
+    await run.ticks.tick()
+    expect(run.tickCredentialsReads.slice(readsBefore)).toEqual([])
+    expect(run.controller.protectedCredentialsFiles()).toEqual(expect.arrayContaining([bravo!.credentials_file, editedPath]))
+    // Detection may persist its review metadata; source, identities and choices stay fixed.
+    const before = JSON.parse(authorityBefore!.toString()), after = JSON.parse(h.readRecord()!.toString())
+    expect({ source: after.source, personas: after.personas }).toEqual({ source: before.source, personas: before.personas })
     expectNoPostNoLeak(run)
   })
 })

@@ -53,7 +53,7 @@ export async function makeQueuedAckHarness(options: QueuedAckOptions = {}) {
   startReactions()
   const inForce = (key: string) => reactionsInForceOf(key, applied(key))
   const authority = makeSharedAuthority(e.root, { ...n.config,
-    personas: n.config.personas.map(({ key, index, own_settings, ...persona }) => persona),
+    personas: n.config.personas.map(({ key, index, own_settings, agentStatus, refusal, ...persona }) => persona),
   })
   const choices = createChannelDeliveryStore(authority)
   // Independent positive observations for the acknowledgement fixture. The

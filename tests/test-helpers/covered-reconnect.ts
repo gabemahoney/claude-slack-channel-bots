@@ -31,6 +31,7 @@ export async function runEnabledReconnectBranch(options: {
     key, row, life, reconnectCovered: createCoveredReconnect({ onlyIfWaiting: true }),
     clearInput: () => life.clearReconnectInput(key),
     defer: () => { life.defer(key); return { outcome: 'transient' } },
+    personaEligibleNow: () => true,
     personaLatchedNow: () => false, isOwnRowOldLifeHeld: () => false,
     heldGateReadingOf: () => undefined, waitsOnKillFailedHold: () => false,
     AGENT_DIRECTOR_DEAD_STATES, OWN_ROW_READ_ROW, personaInstanceId,

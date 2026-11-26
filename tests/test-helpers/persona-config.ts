@@ -12,6 +12,11 @@ import {
   DEFAULT_REPLY_CHUNK_MODE,
   DM_DESTINATION,
   PERSONA_OWN_SETTING_KEYS,
+  isSupportedPersona,
+  isRefusedPersona,
+  parsePersonaConfigBytes,
+  type ConfiguredPersona,
+  type RefusedPersona,
   type ChannelEntry,
   type Persona,
   type PersonaConfig,
@@ -30,6 +35,29 @@ const DEFAULT_CHANNEL_ID = 'C0TEST001'
 
 const CONFIG_FILE_NAME = 'config.json'
 
+/** Fail visibly when a fixture meant to exercise a running persona is refused. */
+export function requireSupportedPersona(persona: ConfiguredPersona | undefined): Persona {
+  if (!persona || !isSupportedPersona(persona)) throw new Error('fixture requires a supported persona')
+  return persona
+}
+
+/** The same live serving lookup used by the server, preserving the full config. */
+export function supportedPersonaFor(config: Pick<PersonaConfig, 'personas'> | null | undefined, key: string): Persona | undefined {
+  const persona = config?.personas.find(p => p.key === key)
+  return persona && isSupportedPersona(persona) ? persona : undefined
+}
+
+/** Preserve a fixture's identity while obtaining an actual loader refusal. */
+export function refusePersona(persona: Persona, kind: 'missing' | 'unsupported' = 'missing'): RefusedPersona {
+  const { index, key, own_settings, agentStatus, refusal, ...fields } = persona
+  const raw: Record<string, unknown> = { ...fields }
+  if (kind === 'missing') delete raw.agent
+  else raw.agent = null
+  const parsed = parsePersonaConfigBytes(JSON.stringify({ personas: [raw] }), join(tmpdir(), CONFIG_FILE_NAME), tmpdir(), { record: true }).personas[0]!
+  if (!isRefusedPersona(parsed)) throw new Error('fixture did not produce a refusal')
+  return parsed
+}
+
 
 function defaultPersonaPaths(name: unknown, baseDir: string): { credentials_file: string; working_directory: string } {
   const dir = join(baseDir, 'personas', personaKey(String(name)))
@@ -41,6 +69,7 @@ export function makePersona(overrides: Partial<PersonaInput> = {}, baseDir: stri
   const name = overrides.name ?? DEFAULT_NAME
   return {
     name,
+    agent: 'claude',
     ...defaultPersonaPaths(name, baseDir),
     channels: [{ id: DEFAULT_CHANNEL_ID, delivery: 'all' }],
     dm: { enabled: false },
@@ -59,10 +88,17 @@ export function makePersonaConfigInput(
 }
 
 
+/** Ordinary builders produce supported personas; raw refusal cases go through the loader. */
+export type SupportedPersonaConfig = Omit<PersonaConfig, 'personas'> & { personas: Persona[] }
+
+export function makePersonaConfig(overrides?: Partial<SupportedPersonaConfig>, baseDir?: string): SupportedPersonaConfig
+export function makePersonaConfig(overrides: Partial<PersonaConfig>, baseDir?: string): PersonaConfig
 export function makePersonaConfig(overrides: Partial<PersonaConfig> = {}, baseDir: string = tmpdir()): PersonaConfig {
   const input = makePersona({}, baseDir)
   const persona: Persona = {
     index: 0,
+    agentStatus: 'supported',
+    agent: input.agent,
     name: input.name,
     key: personaKey(input.name),
     credentials_file: input.credentials_file,
@@ -129,7 +165,7 @@ export function makeMultiPersonaConfig(
   specs: PersonaSpec[],
   baseDir: string,
   overrides: Partial<Omit<PersonaConfig, 'personas'>> = {},
-): PersonaConfig {
+): SupportedPersonaConfig {
   const base = makePersonaConfig(overrides, baseDir)
   const personas: Persona[] = specs.map((spec, index) => {
     const name = spec.name ?? `${DEFAULT_NAME}_${index + 1}`
@@ -139,6 +175,8 @@ export function makeMultiPersonaConfig(
     const inherited = inheritedOwnSettings(base)
     const persona: Persona = {
       index,
+      agentStatus: 'supported',
+      agent: 'claude',
       name,
       key: personaKey(name),
       ...defaultPersonaPaths(name, baseDir),
@@ -175,7 +213,7 @@ export function makeStandInPersonaConfig(
   personas: Record<string, PersonaSpec>,
   baseDir: string,
   overrides: Partial<Omit<PersonaConfig, 'personas'>> = {},
-): PersonaConfig {
+): SupportedPersonaConfig {
   return makeMultiPersonaConfig(
     Object.entries(personas).map(([id, spec]): PersonaSpec => ({
       name: id,

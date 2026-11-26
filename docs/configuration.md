@@ -6,11 +6,13 @@ The persona reference for `config.json`: every persona field, credentials files 
 
 `config.json` lives in `~/.config/claude-slack-channel-bots/` by default, or `$XDG_CONFIG_HOME/claude-slack-channel-bots/` for an absolute `XDG_CONFIG_HOME`; `SLACK_STATE_DIR` overrides the directory. The server needs this file and its named credentials files.
 
-Each bot is a **persona**: one Slack app, one Claude instance with its own working directory, and the channels it serves. In both modes, listening follows the shared applied channel choices (see [Channel modes](channel-modes.md#channel-modes), and [Tools](bots.md#tools) for what its tools may target). Create one app per persona with `slack-app-manifest.yml` for its own Slack name and avatar.
+Each bot is a **persona**: one Slack app, one agent conversation with its own working directory, and the channels it serves. In both modes, listening follows the shared applied channel choices (see [Channel modes](channel-modes.md#channel-modes), and [Tools](bots.md#tools) for what its tools may target). Create one app per persona with `slack-app-manifest.yml` for its own Slack name and avatar.
 
 The top level requires `personas` alongside the [server-wide settings](server-settings.md#server-wide-settings); unknown keys at any level are rejected (see [Load-time rules](#load-time-rules)). Postinstall's `{"personas": []}` skeleton is valid and connects no persona.
 
 The first start applies the file; later starts run the recorded copy. Edits need confirmation; restarting alone doesn't apply them (see [Reload](reload.md#reload) and [What a confirmation applies](reload.md#what-a-confirmation-applies)).
+
+Each persona requires its own `agent`, with no top-level form, inheritance or default. The only supported value is exact `"claude"` (case-sensitive), in strict and open mode and in the recorded configuration. A missing or unsupported value refuses that persona alone: it remains configured, other personas run, and an otherwise valid all-refused file starts with none up. See [the refusal and its fix](../skills/debug-slack-channel-bots/SKILL.md#persona-agent-refused); preparation on the bridge release is in [Upgrading to agent selection](migration.md#upgrading-to-agent-selection).
 
 ### Example
 
@@ -61,7 +63,7 @@ A complete `config.json` in strict mode (`channel_mode` absent, the default), wi
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `name` | string | yes | — | Any non-empty string; no format rule. See [Persona name and key](#persona-name-and-key). |
-| `agent` | string | no | none | Optional, persona-only; only exact `"claude"` is accepted. Omission is accepted without inheritance or a default; every Bot runs on Claude. The next release requires `agent` on every Bot; follow [Upgrading to agent selection](migration.md#upgrading-to-agent-selection). |
+| `agent` | string | yes | none | Required, persona-only; exact `"claude"` is the only supported value. No inheritance or default. See [Personas](#personas-configjson). |
 | `credentials_file` | path | yes | — | Path to the persona's [credentials file](#credentials-files). |
 | `working_directory` | path | yes | — | Working directory of the persona's Claude instance. It must exist before the persona can come up. |
 | `channels` | array | fresh submission: yes unless `dm.enabled` is `true` | empty | Shared channel choices in both modes, a list of [channel entries](#channel-entries). See [Delivery values](#delivery-values). |
@@ -201,6 +203,6 @@ Use `--console` instead of `--claudeai` for a Console account. When neither the 
 
 ### Load-time rules
 
-Before applying `config.json`, the server reports the first violation: names and keys must be unique with no key prefixes, working directories and credentials files cannot be shared, and fields must meet their type/value rules (see [Persona name and key](#persona-name-and-key)). Both modes validate `channels` and `permission_prompts`; `channel_mode` accepts only `strict` or `open`.
+Except for a missing or unsupported `agent`, which refuses only its persona, the server reports the first violation before applying `config.json`: names and keys must be unique with no key prefixes, working directories and credentials files cannot be shared, and fields must meet their type/value rules (see [Persona name and key](#persona-name-and-key)). Both modes validate `channels` and `permission_prompts`; `channel_mode` accepts only `strict` or `open`. Refused personas still participate in every other applicable check, including unique names/keys, key prefixes and real-path collisions; any such violation rejects the whole file.
 
-A configuration still holding a removed key is rejected with an error naming its replacement (see [Removed configuration keys](../skills/debug-slack-channel-bots/SKILL.md#removed-configuration-keys)). A fresh-install violation stops startup and a running edit produces an `INVALID` preview; the debug skill lists [every load-time rule](../skills/debug-slack-channel-bots/SKILL.md#the-load-time-rules) and [rejection with its fix](../skills/debug-slack-channel-bots/SKILL.md#configuration-rejections).
+A configuration still holding a removed key is rejected with an error naming its replacement (see [Removed configuration keys](../skills/debug-slack-channel-bots/SKILL.md#removed-configuration-keys)). A whole-file violation on a fresh install stops startup and a running edit produces an `INVALID` preview; the debug skill lists [every load-time rule](../skills/debug-slack-channel-bots/SKILL.md#the-load-time-rules) and [rejection with its fix](../skills/debug-slack-channel-bots/SKILL.md#configuration-rejections).

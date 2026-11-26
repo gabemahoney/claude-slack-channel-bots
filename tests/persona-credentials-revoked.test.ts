@@ -1,3 +1,4 @@
+import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { parseSharedChannelState } from '../src/shared-channels.ts'
 /**
  * persona-credentials-revoked.test.ts — A bot token revoked while a persona
@@ -121,7 +122,7 @@ function channelOf(persona: PersonaInput): string {
 function applied(run: ReloadRun, name: string): Persona {
   const found = run.controller.applied()?.config.personas.find((p) => p.name === name)
   if (found === undefined) throw new Error(`not applied: ${name}`)
-  return found
+  return requireSupportedPersona(found)
 }
 
 /** The one line a Web API call of `method` refused with `code` logs for the persona: personas[i], name, key and credentials path. */
@@ -449,7 +450,7 @@ describe('the manager wired with the per-persona serializer, as server.ts wires 
     for (const p of [A, B]) expect(await c.bringUp(p)).toMatchObject({ state: 'up' })
     const config = c.config!
     const store = createChannelDeliveryStore(makeSharedAuthority(dir, {
-      ...config, personas: config.personas.map(({ key, index, own_settings, ...p }) => p),
+      ...config, personas: config.personas.map(({ key, index, own_settings, agentStatus, refusal, ...p }) => p),
     }))
     managed = makeManagedRouting(c, dir, {
       getChannelDelivery: () => store,

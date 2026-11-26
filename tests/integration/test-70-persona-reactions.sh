@@ -559,6 +559,7 @@ write_persona_config() {
   "personas": [
     {
       "name": "${ALPHA}",
+      "agent": "claude",
       "credentials_file": "${ALPHA_CREDS}",
       "working_directory": "${ALPHA_DIR}",
       "channels": [{ "id": "${S1}", "delivery": "all" }],
@@ -569,6 +570,7 @@ write_persona_config() {
     },
     {
       "name": "${BRAVO}",
+      "agent": "claude",
       "credentials_file": "${BRAVO_CREDS}",
       "working_directory": "${BRAVO_DIR}",
       "channels": [{ "id": "${S1}", "delivery": "all" }],
@@ -577,6 +579,7 @@ write_persona_config() {
     },
     {
       "name": "${CHARLIE}",
+      "agent": "claude",
       "credentials_file": "${CHARLIE_CREDS}",
       "working_directory": "${CHARLIE_DIR}",
       "channels": [{ "id": "${S1}", "delivery": "all" }],

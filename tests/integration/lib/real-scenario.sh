@@ -133,7 +133,7 @@ real_persona() {
         '{bot_token:$bot,app_token:$app}' | write_file "${creds}" 600
     jq -cn --arg name "${REAL_NAME}" --arg creds "${creds}" --arg work "${REAL_WORK}" \
         --arg channel "${REAL_CHANNEL}" --arg user "${REAL_USER}" --arg config "${REAL_CONFIG_DIR}" \
-        '{name:$name,credentials_file:$creds,working_directory:$work,channels:[{id:$channel,delivery:"all"}],dm:{enabled:true,contact:$user},permission_prompts:"dm"}
+        '{name:$name,agent: "claude", credentials_file:$creds,working_directory:$work,channels:[{id:$channel,delivery:"all"}],dm:{enabled:true,contact:$user},permission_prompts:"dm"}
          + (if $config == "" then {} else {claude_config_dir:$config} end)' >> "${REAL_PERSONAS}"
     jq -cn --arg token_label "${REAL_LABEL}" --arg user_id "${REAL_BOT_USER_ID}" --arg bot_id "${REAL_BOT_ID}" --arg channel "${REAL_CHANNEL}" \
         '{suffix:$token_label,label:$token_label,user_id:$user_id,bot_id:$bot_id,memberships:[$channel],auth:"ok",connections:"ok"}' >> "${REAL_TOKENS}"

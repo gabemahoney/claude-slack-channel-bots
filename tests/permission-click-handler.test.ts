@@ -1,3 +1,4 @@
+import { refusePersona, supportedPersonaFor } from './test-helpers/persona-config.ts'
 import { expectNoMetadata } from './test-helpers/server-post.ts'
 import { cannedDecideResult, stubCallCount } from './test-helpers/agent-director-stub.ts'
 import { makeReloadHarness, type ReloadRun } from './test-helpers/reload-harness.ts'
@@ -867,7 +868,7 @@ describe('handlePermissionClick — stale click', () => {
       ) })
       checkSecrecy()
       const original = run.serverConfig()!.personas[0]!, instance = personaInstanceId(original.key)
-      const getPersona = (key: string) => run!.serverConfig()!.personas.find(p => p.key === key)
+      const getPersona = (key: string) => supportedPersonaFor(run!.serverConfig(), key)
       const clientFor = (key: string) => run!.connections.clientFor(key)
       const decide = makeDecideStub()
       const ad = { ...decide.client,
@@ -2110,4 +2111,27 @@ describe('handlePermissionClick — persona client unavailable', () => {
     expect(logLines[0]).toContain(renderPersonaRef(h.personaA.name, h.personaA.key))
     expect(logLines[0]).toContain(TOKEN_A)
   })
+})
+
+test.each(['delivered', 'error'] as const)('eligibility lost while decide awaits suppresses the %s continuation', async outcome => {
+  await seedLiveEntry({ requestToken: TOKEN_A })
+  let config: import('../src/config.ts').PersonaConfig = makeMultiPersonaConfig([h.personaA, h.personaB], h.dir)
+  let entered!: () => void, release!: () => void
+  const started = new Promise<void>(resolve => { entered = resolve })
+  const held = new Promise<void>(resolve => { release = resolve })
+  const decide = makeDecideStub()
+  const original = decide.client.decide
+  decide.client.decide = async params => { entered(); await held; if (outcome === 'error') throw errNoOpenPermissionRequest(); return original(params) }
+  initOutageState({ getClient: () => decide.client as unknown as Client, notify: () => {} })
+  const entry = getLivePermission(h.instanceA, TOKEN_A)
+  expect(entry).toBeDefined()
+  const before = structuredClone(entry!)
+  const pending = handlePermissionClick(encodePermissionActionId('allow', h.instanceA, TOKEN_A), clickDeps({ getPersona: key => supportedPersonaFor(config, key) }))
+  await started
+  config = { ...config, personas: [refusePersona(h.personaA), h.personaB] }
+  release()
+  expect(await pending).toBe(true)
+  expect(updatesOn(h.stubA)).toEqual([])
+  expect(getLivePermission(h.instanceA, TOKEN_A)).toEqual(before)
+  assertNoLeak({ updates: updatesOn(h.stubA), calls: decide.calls })
 })

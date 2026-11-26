@@ -110,7 +110,7 @@ line_count() {
 # one persona object of the config.
 persona_json() {
     jq -n -c --arg n "$1" --arg c "$2" --arg w "$3" --arg ch "$4" --arg cd "${5:-}" \
-        '{name: $n, credentials_file: $c, working_directory: $w, channels: [{id: $ch, delivery: "all"}], permission_prompts: $ch}
+        '{name: $n, agent: "claude", credentials_file: $c, working_directory: $w, channels: [{id: $ch, delivery: "all"}], permission_prompts: $ch}
          + (if $cd == "" then {} else {claude_config_dir: $cd} end)'
 }
 

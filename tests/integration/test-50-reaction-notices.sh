@@ -1006,6 +1006,7 @@ write_persona_config() {
   "personas": [
     {
       "name": "${ALPHA}",
+      "agent": "claude",
       "credentials_file": "${ALPHA_CREDS}",
       "working_directory": "${ALPHA_DIR}",
       "channels": [
@@ -1022,6 +1023,7 @@ write_persona_config() {
     },
     {
       "name": "${BRAVO}",
+      "agent": "claude",
       "credentials_file": "${BRAVO_CREDS}",
       "working_directory": "${BRAVO_DIR}",
       "channels": [{ "id": "${B1}", "delivery": "mentions" }, { "id": "${BB}", "delivery": "mentions" }],

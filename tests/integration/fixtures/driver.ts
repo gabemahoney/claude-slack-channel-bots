@@ -10,7 +10,7 @@ const { initOutageState } = await import(`${PKG}/src/outage-state.ts`)
 const { installSlackChannelBotTemplate } = await import(`${PKG}/src/agent-director-template.ts`)
 const { spawnForPersona, setSystemPromptPreparer } = await import(`${PKG}/src/session-manager.ts`)
 const { personaInstanceId, personaKey } = await import(`${PKG}/src/persona-identity.ts`)
-const { resolvePersonaConfig, resolveServerStateDir } = await import(`${PKG}/src/config.ts`)
+const { resolvePersonaConfig, resolveServerStateDir, isSupportedPersona } = await import(`${PKG}/src/config.ts`)
 const { createLaunchPromptPreparer } = await import(`${PKG}/src/bot-system-prompt.ts`)
 const { getClient } = await import(`${PKG}/src/agent-director-client.ts`)
 const PERSONA_NAME = process.env.DRIVER_PERSONA ?? 'resume_test'
@@ -46,11 +46,12 @@ async function exitBarrier(phase: string, life: EndedLife) {
   } catch (error) { driverFail(`${phase.toLowerCase()} ${barrierError(error)}`) }
 }
 async function main() {
-  const personaCfg = resolvePersonaConfig(
+  const personaCfg: import('../../../src/config.ts').PersonaConfig = resolvePersonaConfig(
     {
       personas: [
         {
           name: PERSONA_NAME,
+          agent: 'claude',
           credentials_file: UNUSED_CREDENTIALS_FILE,
           working_directory: WORKING_DIRECTORY,
           channels: [{ id: PERSONA_CHANNEL, delivery: 'all' }],
@@ -67,6 +68,7 @@ async function main() {
   if (personaCfg.personas.length !== 1 || !persona) {
     driverFail(`config: expected one persona with key ${key}, got ${personaCfg.personas.length}`)
   }
+  if (!isSupportedPersona(persona)) driverFail('config: expected a supported persona')
 
   // Real AD Client via the production startup gate (installs the singleton).
   await runAgentDirectorStartupGate()

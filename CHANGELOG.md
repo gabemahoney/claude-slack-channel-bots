@@ -6,10 +6,15 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
-### Preparing for agent selection
+### Breaking changes
 
-- Persona `agent` is optional and accepts only exact `"claude"`; every Bot still runs on Claude. Add `"agent": "claude"` to every Bot in `config.json`, read the pending preview, then confirm successfully before upgrading/restarting onto the next release, which requires `agent` on every Bot. Confirmation records the declaration and keeps running sessions and Conversations without a relaunch; follow [Upgrading to agent selection](docs/migration.md#upgrading-to-agent-selection).
-- Before installing 0.19.1 or earlier, remove `agent` from every Bot, confirm on the running bridge 0.19.x release and verify the applied configuration no longer holds it. Those releases refuse configurations and applied records containing it; all other [Downgrading to an earlier release](docs/migration.md#downgrading-to-an-earlier-release) precautions still apply.
+- Every persona now requires `agent`; exact `"claude"` is the only supported value. A missing or unsupported declaration refuses that persona alone while other personas run. The refused persona remains configured, its conversation and stored work are kept, and an all-refused configuration starts with none up. Each refusal is reported once per process start: one normal `persona-agent-refused` diagnostic in `server.log` and one `startup-errors.log` record. The record is also copied to stderr, so the daemon's `server.log` contains both lines; no Slack post is made. See [the diagnostic and fix](skills/debug-slack-channel-bots/SKILL.md#persona-agent-refused).
+
+### Agent declaration compatibility
+
+The preparation bridge made `agent` optional and accepted only exact `"claude"`. Its preparation for the next release was to add `"agent": "claude"` to every Bot, read the preview and confirm: that recorded the declaration while keeping running sessions and Conversations. The maintained bridge procedure is [Upgrading to agent selection](docs/migration.md#upgrading-to-agent-selection).
+
+0.19.1 and earlier refuse configurations and applied records containing `agent`. The bridge’s downgrade procedure removed it from every Bot, confirmed on the running bridge 0.19.x release and verified the applied record before installing the earlier release; see [Downgrading to an earlier release](docs/migration.md#downgrading-to-an-earlier-release).
 
 ### Added
 

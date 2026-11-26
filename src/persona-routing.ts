@@ -7,6 +7,7 @@ import {
   channelModeOf,
   type ChannelMode,
   type Persona,
+  isSupportedPersona,
   type PersonaConfig,
   type PersonaReaction,
 } from './config.ts'
@@ -465,7 +466,7 @@ export function createPersonaRouting(deps: PersonaRoutingDeps): PersonaRouting {
     posted.add(item.accepted.seq); postAcked.set(key, posted)
     const config = deps.getPersonaConfig(), persona = config?.personas.find(p => p.key === key)
     const session = getSessionByPersona(key)
-    if (mode === 'live' && persona && config && (!session || !session.connected)) await handleLostMessage(persona, persona.working_directory, config)
+    if (mode === 'live' && persona && isSupportedPersona(persona) && config && (!session || !session.connected)) await handleLostMessage(persona, persona.working_directory, config)
     if (postAcked.get(key) !== posted) return
     await deps.prepare(key, item)
   }
@@ -571,7 +572,7 @@ export function createPersonaRouting(deps: PersonaRoutingDeps): PersonaRouting {
     const duplicate = slackKey ? deps.queue.lookupSlackKey(key, slackKey) : undefined
     if (duplicate && duplicate.status !== 'failed') { noteStored(run, key, slackKey, duplicate); return }
     const persona = config?.personas.find(p => p.key === key)
-    if (!config || !persona) return
+    if (!config || !persona || !isSupportedPersona(persona)) return
     return independentIntake(run, key, ev, slackKey, config, persona, mode)
   }
 
@@ -747,7 +748,7 @@ export function createPersonaRouting(deps: PersonaRoutingDeps): PersonaRouting {
     if (duplicate && duplicate.status !== 'failed') return duplicate.item
     const config = deps.getPersonaConfig()
     const persona = config?.personas.find(p => p.key === key)
-    if (!config || !persona) return undefined
+    if (!config || !persona || !isSupportedPersona(persona)) return undefined
     const decision = decideReactionFor(event, key, config, persona, 'slack-event', isExtSharedChannel)
     if (decision.action === 'drop') { logReactionDrop(persona, reaction, decision); return undefined }
     if (reactionKey === undefined) return undefined
@@ -795,7 +796,7 @@ export function createPersonaRouting(deps: PersonaRoutingDeps): PersonaRouting {
     if (duplicate) return { result: { status: 'duplicate', seq: duplicate.seq }, retained: duplicate.item }
     const config = deps.getPersonaConfig()
     const persona = config?.personas.find(p => p.key === key)
-    if (!config || !persona) return { result: { status: 'dropped' } }
+    if (!config || !persona || !isSupportedPersona(persona)) return { result: { status: 'dropped' } }
     const decision = decideReactionFor(event, key, config, persona, 'bot-tool')
     if (decision.action === 'drop') { logReactionDrop(persona, reaction, decision); return { result: { status: 'dropped' } } }
     if (reactionKey === undefined) return { result: { status: 'dropped' } }
@@ -887,7 +888,7 @@ export function createPersonaRouting(deps: PersonaRoutingDeps): PersonaRouting {
     extShared: unknown, provenance: PersonaEventProvenance | undefined,
   ): SerialSelection {
     const config = deps.getPersonaConfig(), persona = config?.personas.find(p => p.key === key)
-    if (!config || !persona) return {}
+    if (!config || !persona || !isSupportedPersona(persona)) return {}
     const mode = channelModeOf(config), identity = identityFor(key, provenance)
     const inputs = fungibleInputs(config, mode, extShared, slackKey?.chat_id)
     const decision = decideDelivery(ev, { key, botUserId: identity?.botUserId, botId: identity?.botId, channels: persona.channels, dmEnabled: persona.dm.enabled }, config.personas, inputs)

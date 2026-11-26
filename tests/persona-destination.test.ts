@@ -1,3 +1,4 @@
+import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 /**
  * persona-destination.test.ts — Where a persona's permission prompts and
  * notices go, and the post there.
@@ -809,7 +810,7 @@ describe('destination joins through the production owner', () => {
     const h = await makeOwnPostHarness(dir, { membership: { channels: [{ id: channel, delivery: scenario === 'off' ? 'off' : 'thread_hybrid' }] } })
     const slack = makeStubSlack({ leakMarker: LEAK_SENTINEL }), callbacks: DestinationPosted[] = []
     try {
-      const persona = { ...h.authority.config().personas[0]!, permission_prompts: scenario === 'dm' ? DM_DESTINATION : channel }
+      const persona = { ...requireSupportedPersona(h.authority.config().personas[0]), permission_prompts: scenario === 'dm' ? DM_DESTINATION : channel }
       const resolver = createPersonaDestinations({ log: line => logs.push(line), clock, getPersonaConfig: h.authority.config, ownPosts: h.observer })
       slack.script.post.push(scenario === 'failed' ? { kind: 'platform', error: 'not_in_channel' } : { kind: 'ok', result: { ts } })
       if (scenario === 'intent failure') h.io.fail('writeSync')

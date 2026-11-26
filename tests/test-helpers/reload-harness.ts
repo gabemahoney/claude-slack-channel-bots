@@ -1,5 +1,7 @@
+import { isSupportedPersona, isRefusedPersona } from '../../src/config.ts'
+import { supportedPersonaFor } from './persona-config.ts'
 import { buildChangePlan, reviewedChannelLine, DESTRUCTIVE_PREFIX, PENDING_PREVIEW_TITLE, type FactUnknown, type InPlaceSetting } from '../../src/reload-plan.ts'
-import { resolveRealPath, channelModeOf, parsePersonaConfigBytes, DM_DESTINATION, MAX_RELOAD_FILE_BYTES, replySettingsOf, type Persona, type PersonaConfig, type PersonaConfigFs, type PersonaInput, type ReplySettings } from '../../src/config.ts'
+import { resolveRealPath, channelModeOf, parsePersonaConfigBytes, DM_DESTINATION, MAX_RELOAD_FILE_BYTES, replySettingsOf, type Persona, type PersonaFields, type PersonaConfig, type PersonaConfigFs, type PersonaInput, type ReplySettings } from '../../src/config.ts'
 import { reviewIntentLine, buildReviewRequest, composeReviewRequest, REVIEW_REQUEST_SUFFIX, type ReviewRequest, type OperatorAssignment } from '../../src/reload-request.ts'
 import { createChannelMembership, type ChannelMembership } from '../../src/channel-membership.ts'
 import { createMembershipScanner, membershipConnectionListener, type MembershipScanner } from '../../src/channel-membership-scan.ts'
@@ -1185,7 +1187,7 @@ export interface ReloadRun {
   /** Write a real operator request; a later tick records it. */
   request(action: ReviewRequest['action'], assignments?: OperatorAssignment[], requestId?: string): ReviewRequest
   queue: ReturnType<typeof createDeliveryQueue>
-  /** The Thread Memory seal load, then the queue's start, as main awaits them before resolving the start. */
+  /** After resolveStart installs eligibility: the seal load, then queue recovery, awaited before serving. */
   readonly queueReady: Promise<void>
   queueEvents: QueueEvent[]
   queued(name: string): QueueItem[]
@@ -2172,7 +2174,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     // reads the server's `personaConfig` (the applied persona set over the
     // start's server-wide settings) at call time.
     const appliedConfig = () => serverConfig() ?? null
-    const getAppliedPersona = (key: string): Persona | undefined => appliedConfig()?.personas.find((p) => p.key === key)
+    const getAppliedPersona = (key: string): Persona | undefined => supportedPersonaFor(appliedConfig(), key)
     const clientFor = createPersonaClientLookup(connections.manager, appliedConfig)
     const identityFor = createPersonaIdentityLookup(connections.manager, appliedConfig)
     // server.ts's one up check (MCP admission, the poller's skip, /interject).
@@ -2243,7 +2245,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     const queueIo = durableIo({ base: runOpts.threadMemory?.queueFs })
     connections.clock.settleOn(queueIo)
     const queue = createDeliveryQueue({
-      stateDir, now: connections.clock.now, fs: queueIo.fs, onEvent: event => {
+      stateDir, now: connections.clock.now, fs: queueIo.fs, canMaintain: key => memoryEligible(key), onEvent: event => {
         queueEvents.push(event)
         reporting?.queueEvent(event)
         runOpts.threadMemory?.onQueueEvent?.(event)
@@ -2290,9 +2292,10 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       if (!threadMemoryReporting) bufferedReports.push(report)
       else { try { report() } catch { /* observer isolation */ } }
     }
-    const memoryWorkAllowed = (key: string) => !stopped && !episodes.isClosed() && episodes.teardownWindowState(key) === 'none'
+    const memoryEligible = (key: string) => !serverConfig()?.personas.some(persona => persona.key === key && isRefusedPersona(persona))
+    const memoryWorkAllowed = (key: string) => !stopped && !episodes.isClosed() && episodes.teardownWindowState(key) === 'none' && memoryEligible(key)
     const threadMemorySeal = runOpts.threadMemory === undefined ? undefined : createThreadMemorySeal({
-      stateDir, fs: runOpts.threadMemory.sealFs,
+      stateDir, fs: runOpts.threadMemory.sealFs, canRun: memoryEligible,
       queueJournalPath: key => join(stateDir, 'queue', `${key}.jsonl`),
       appliedKeys: () => serverConfig()?.personas.map(p => p.key) ?? [],
       threadHybrid: key => (controller?.sharedChannels()?.threadView().threadHybridChannels(key).length ?? 0) > 0,
@@ -2380,8 +2383,8 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         dispatchReport(() => threadMemoryReporting?.retryEvent(event, outage))
       },
     })
-    threadMemory?.readAtStart()
-    const queueReady = threadMemory ? threadMemorySeal!.loadAtStart(threadMemory.journalFacts()).then(() => queue.start()) : queue.start()
+    // Recovery waits until resolveStart installs the full applied configuration.
+    let queueReady = Promise.resolve()
     /** With `opts.delivery`, the run's engines and their lifecycle (built with the composition below). */
     let engines: DeliveryEngines | undefined
     let deliveryLifecycle: DeliveryLifecycle | undefined
@@ -2470,7 +2473,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
      * (unknown) or a failed join recovery keeps it from being asked. In a journal's
      * loading turn after start, k8 takes that journal's holds at once. */
     function recoverQueueKeyAtStart(key: string, loadingTurn = false): void {
-      if (!threadMemory || !postHolds) return
+      if (!threadMemory || !postHolds || !memoryWorkAllowed(key)) return
       let joinsRecovered = true
       try { recoverQueuedJoins(key, queue, threadMemory) } catch { joinsRecovered = false }
       const resolveMemory = () => joinsRecovered && memoryWorkAllowed(key) ? memoryHolds?.resolve(key, 'recovered', true) : undefined
@@ -2959,8 +2962,9 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         ...(threadMemory === undefined ? {} : { cancelThreadMemory: (key: string) => forgetPersonaState(key, [
           k => threadMemoryRetries!.forget(k), k => ownPostLookups?.forget(k), k => memoryHolds!.forget(k), k => postHolds?.forget(k),
         ]), loadThreadMemory: async (key: string) => {
+          if (!memoryWorkAllowed(key)) return
           await threadMemory.loadKey(key)
-          if (!stopped) {
+          if (memoryWorkAllowed(key)) {
             recoverQueuedJoins(key, queue, threadMemory)
             // As server.ts: the bring-up's Post Hold release, then k8's resolution.
             void postHolds?.releaseUntracked(key).then(() => {
@@ -3108,7 +3112,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
      * Refuse a stand-in call that would diverge from the lifecycle
      * (`createPersonaLifecycle`): recorded for `h.cleanup()`, then thrown.
      */
-    function needsRealLifecycle(what: string, persona: Persona, reason: string): never {
+    function needsRealLifecycle(what: string, persona: PersonaFields, reason: string): never {
       const message = `reload-harness: the stand-in ${what} of ${JSON.stringify(persona.name)} would diverge from the lifecycle (${reason}): pass opts.realLifecycle`
       standInRefusals.push(message)
       throw new Error(message)
@@ -3121,7 +3125,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
      * which the lifecycle forgets and the stand-ins do not. A channel
      * destination never caches one.
      */
-    function mayHaveCachedDm(persona: Persona): boolean {
+    function mayHaveCachedDm(persona: PersonaFields): boolean {
       const entries = [...startPasses, ...appliedConfigs].flatMap((c) => c.personas.filter((p) => p.key === persona.key))
       return [persona, ...entries].some((p) => p.permission_prompts === DM_DESTINATION)
     }
@@ -3146,11 +3150,12 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
 
     const ops: Required<ReloadLifecycleOps> = {
       async startBringUp(applied) {
+        await queueReady
         if (threadMemory) await threadMemoryReady
         if (runOpts.beforeStartBringUp) await runOpts.beforeStartBringUp(run)
         startPasses.push(applied)
         connections.config = applied
-        await Promise.all(applied.personas.map((persona) => bringUpAndLaunch(persona, applied, 'start')))
+        await Promise.all(applied.personas.filter(isSupportedPersona).map((persona) => bringUpAndLaunch(persona, applied, 'start')))
         if (startHold !== undefined) await startHold
         const sharedStateKeys = controller.applied()?.config.personas.map(persona => persona.key) ?? []
         if (controller.repairActivated()) sharedStateReporting?.repairActivated(sharedStateKeys)
@@ -3350,6 +3355,8 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
      * path over its own failure seam and its deletes the run's delete.
      */
     function loadChannelDeliveryForStart(start: PersonaConfig): void {
+      threadMemory?.readAtStart()
+      queueReady = threadMemory ? threadMemorySeal!.loadAtStart(threadMemory.journalFacts()).then(() => queue.start()) : queue.start()
       const authority = controller.sharedChannels()
       if (!authority) throw new Error('reload-harness: resolved start has no shared authority')
       channelDeliveryStore = createChannelDeliveryStore(authority, (key, channel) =>
@@ -3382,21 +3389,21 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         unsubscribeThreadMemory = authority.subscribeThreadView(() => {
           if (stopped) return
           threadMemory.published()
-          for (const persona of serverConfig()?.personas ?? []) {
+          for (const persona of serverConfig()?.personas.filter(isSupportedPersona) ?? []) {
             ownPostJoins?.onSharedStatePublished(persona.key)
             if (memoryWorkAllowed(persona.key)) ownPostLookups?.kick(persona.key)
           }
           for (const key of queue.keys()) if (getAppliedPersona(key)) void memoryHolds!.retryPending(key)
         })
         threadMemoryReady = queueReady.then(() => {
-          for (const key of queue.keys()) for (const hold of queue.unresolvedHolds(key)) threadMemory.advancePast(key, hold.arrived_at)
+          for (const key of queue.keys()) if (memoryWorkAllowed(key)) for (const hold of queue.unresolvedHolds(key)) threadMemory.advancePast(key, hold.arrived_at)
           threadMemory.startMaintenance()
           return threadMemory.activate()
         }).then(() => {
-          for (const persona of serverConfig()?.personas ?? []) ownPostLookups?.journalRead(persona.key)
+          for (const persona of serverConfig()?.personas.filter(isSupportedPersona) ?? []) ownPostLookups?.journalRead(persona.key)
           for (const key of queue.keys()) recoverQueueKeyAtStart(key)
           queueStartRecovered = true
-          for (const persona of serverConfig()?.personas ?? []) ownPostLookups?.kick(persona.key)
+          for (const persona of serverConfig()?.personas.filter(isSupportedPersona) ?? []) ownPostLookups?.kick(persona.key)
           queue.startMaintenance()
           threadMemoryReporting = createThreadMemoryReporting({
             episodes, persona: getAppliedPersona, log,
@@ -3665,7 +3672,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     }
 
     const run: ReloadRun = {
-      queueReady,
+      get queueReady() { return queueReady },
       ownPostJoins, ownPostEvents, ownPostLookupEvents,
       threadMemory,
       threadMemorySeal, threadMemoryRetries, threadMemoryRetryEvents, threadMemorySealEvents,
@@ -4490,8 +4497,8 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     build,
     async start(runOpts) {
       const run = build(runOpts)
-      await run.queueReady
       const outcome = run.resolveStart()
+      await run.queueReady
       if (outcome.kind === 'applied') await run.controller.runStartBringUp()
       return run as StartedReloadRun
     },

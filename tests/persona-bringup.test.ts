@@ -1,3 +1,4 @@
+import { refusePersona, supportedPersonaFor } from './test-helpers/persona-config.ts'
 /**
  * persona-bringup.test.ts — The per-persona start procedure as
  * the server runs it, and the per-persona flush of held notices.
@@ -73,6 +74,7 @@ import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 
 import type { Persona, PersonaConfig } from '../src/config.ts'
+import { decideSessionAdmission } from '../src/registry.ts'
 import { getClient } from '../src/agent-director-client.ts'
 import { _resetOutageState, initOutageState } from '../src/outage-state.ts'
 import { DEFAULT_WORKING_DIRECTORY_FS, type PersonaBringUpFs } from '../src/persona-bringup.ts'
@@ -102,6 +104,7 @@ import {
   createPersonaClientLookup,
   createPersonaUpFlushListener,
   createPersonaUpPredicate,
+  createPersonaRelaunchGate,
 } from '../src/persona-start.ts'
 import {
   _resetConfigDirFs,
@@ -422,6 +425,55 @@ describe('start pass: order', () => {
   })
 })
 
+describe('configured agent refusals at startup and admission', () => {
+  test.each([false, true])('all refused=%p: no local reads, clients, launch or retry; configured identities remain', async allRefused => {
+    const h = makeHarness({ appliedPersonas: () => cfg.personas })
+    cfg = { ...cfg, personas: [refusePersona(a), allRefused ? refusePersona(b, 'unsupported') : b] }
+    h.forbidReads.add(a.key)
+    if (allRefused) h.forbidReads.add(b.key)
+    const result = await h.startPass()
+    // Direct stale supported input cannot bypass the live configuration guard.
+    await h.controller.bringUp(a, cfg.personas)
+    await h.conn.clock.advance(3_600_000)
+    expect(h.controller.isApplied(a.key)).toBe(true)
+    expect(h.controller.isEligible(a.key)).toBe(false)
+    expect(h.controller.isUp(a.key)).toBe(false)
+    expect(markersOf(h, a.key)).toEqual([])
+    expect(h.reads.has(a.key)).toBe(false)
+    expect(h.conn.slack.buildsOf(a.key, 'validation')).toEqual([])
+    expect(h.conn.slack.buildsOf(a.key, 'socket')).toEqual([])
+    expect(h.stops).toEqual([])
+    expect(h.retryLaunches).toEqual([])
+    expect(h.conn.clock.pendingCount()).toBe(0)
+    expect(decideSessionAdmission(a.working_directory, cfg.personas, { isPersonaUp: () => true, log: line => h.lines.push(line) }).kind).toBe('not-up')
+    if (allRefused) {
+      expect(h.order).toEqual([])
+      expect(ad.callCount()).toBe(0)
+      expect(h.controller.isUp(b.key)).toBe(false)
+    } else {
+      expectBLaunched(h, result)
+      expect(decideSessionAdmission(b.working_directory, cfg.personas, { isPersonaUp: () => true }).kind).toBe('admitted')
+    }
+    assertNoLeak(h.captured({ result }))
+  })
+
+  test('live eligibility overrides stale successful connection and outcome facts', async () => {
+    const h = makeHarness({ appliedPersonas: () => cfg.personas })
+    await h.startPass()
+    const up = createPersonaUpPredicate(h.conn.manager, h.controller)
+    const relaunch = createPersonaRelaunchGate(h.conn.manager, line => h.lines.push(line), h.controller)
+    expect(up(a.key)).toBe(true)
+    cfg = { ...cfg, personas: [refusePersona(a), b] }
+    expect(h.conn.manager.status(a.key)?.state).toBe('up')
+    expect(h.controller.isApplied(a.key)).toBe(true)
+    expect(up(a.key)).toBe(false)
+    expect(relaunch(a.key)).toBe(false)
+    expect(up(b.key)).toBe(true)
+    expect(relaunch(b.key)).toBe(true)
+    assertNoLeak(h.captured())
+  })
+})
+
 // ---------------------------------------------------------------------------
 // Step 3 throws (a programming error, not a Slack outcome)
 // ---------------------------------------------------------------------------
@@ -522,7 +574,7 @@ describe('held notices flush per persona when it is up', () => {
     const h = makeHarness({ slack: { b: { authTest: [{ kind: 'network' }] } } })
     const notifierLines: string[] = []
     const notifier = createPersonaNotifier({
-      getPersona: (key) => cfg.personas.find((p) => p.key === key),
+      getPersona: (key) => supportedPersonaFor(cfg, key),
       clientFor: createPersonaClientLookup(h.conn.manager, () => cfg),
       getPersonaConfig: () => cfg,
       isDryRun: () => false,
@@ -577,7 +629,7 @@ describe('end to end: A\'s connection trouble makes no agent-director call', () 
     const h = makeHarness()
     const clientFor = createPersonaClientLookup(h.conn.manager, () => cfg)
     const notifier: PersonaNotifier = createPersonaNotifier({
-      getPersona: (key) => cfg.personas.find((p) => p.key === key),
+      getPersona: (key) => supportedPersonaFor(cfg, key),
       clientFor,
       getPersonaConfig: () => cfg,
       isDryRun: () => false,
@@ -592,7 +644,7 @@ describe('end to end: A\'s connection trouble makes no agent-director call', () 
         receiveReaction: async (_event, ack) => ack(),
       },
       clientFor,
-      getPersona: (k) => cfg.personas.find((p) => p.key === k),
+      getPersona: (k) => supportedPersonaFor(cfg, k),
       log: (line) => void consoleLines.push(line),
     })
     h.conn.onStatus = composePersonaStatusListeners(
@@ -860,7 +912,7 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
     const h = makeConfigDirHarness()
     const clientFor = createPersonaClientLookup(h.conn.manager, () => cfg)
     const notifier = createPersonaNotifier({
-      getPersona: (key) => cfg.personas.find((p) => p.key === key),
+      getPersona: (key) => supportedPersonaFor(cfg, key),
       clientFor,
       getPersonaConfig: () => cfg,
       isDryRun: () => false,
@@ -875,7 +927,7 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
         receiveReaction: async (_event, ack) => ack(),
       },
       clientFor,
-      getPersona: (k) => cfg.personas.find((p) => p.key === k),
+      getPersona: (k) => supportedPersonaFor(cfg, k),
       log: (line) => void consoleLines.push(line),
     })
     h.conn.onStatus = composePersonaStatusListeners(

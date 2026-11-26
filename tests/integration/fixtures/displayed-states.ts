@@ -49,16 +49,18 @@ const { createDeliveryQueue } = await mod('delivery-queue')
 const name = process.env.DISPLAY_PERSONA!
 const channel = process.env.DISPLAY_CHANNEL!
 const work = process.env.DISPLAY_WORK!
-const config = configModule.resolvePersonaConfig({ personas: [{ name,
+const config = configModule.resolvePersonaConfig({ personas: [{ name, agent: 'claude',
   credentials_file: join(root, 'unused-credentials.json'), working_directory: work,
   channels: [{ id: channel, delivery: 'all' }], permission_prompts: channel,
 }], bind: '127.0.0.1', port: 3100 }, root)
 const persona = config.personas[0]
+assert(configModule.isSupportedPersona(persona), 'expected a supported persona')
 const key = persona.key
 // Explicit fixture connection/outcome/applied queries, using the same
 // production admission predicate for both consumers.
 const isPersonaUp = createPersonaUpPredicate({ status: (wanted: string) => wanted === key ? { state: 'up' } : undefined },
-  { isUp: (wanted: string) => wanted === key, isApplied: (wanted: string) => wanted === key })
+  { isUp: (wanted: string) => wanted === key, isApplied: (wanted: string) => wanted === key,
+    isEligible: (wanted: string) => wanted === key && configModule.isSupportedPersona(persona) })
 assert.equal(isPersonaUp(key), true)
 assert.equal(isPersonaUp(key + '-unknown'), false)
 const instance = identity.personaInstanceId(key)

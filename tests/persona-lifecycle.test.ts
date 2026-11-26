@@ -609,6 +609,7 @@ function makeControllerStack(opts: {
         changeCredentials: (...args) => controller.changeCredentials(...args),
       },
       connections: h.manager,
+      appliedPersonas: () => h.config?.personas ?? [],
       ...opts.overrides,
     },
   })
@@ -3650,7 +3651,8 @@ describe('Thread Memory load at lifecycle bring-up', () => {
       ...(recovery ? [`bringUps.cancel:${k}`, `connections.stop:${k}`, `destinations.forget:${k}`] : []),
       `storageCheck:${k}`, `load:${k}`,
     ]
-    const done = f.lifecycle.bringUp(persona, { ...f.config, personas: [f.a, persona] }, { recovery })
+    f.applied.splice(0, f.applied.length, f.a, persona)
+    const done = f.lifecycle.bringUp(persona, { ...f.config, personas: [...f.applied] }, { recovery })
     expect(await settled(done)).toBe(false)
     expect(f.trail).toEqual(prefix)
     gate.resolve()
@@ -3743,7 +3745,7 @@ describe('Thread Memory load at lifecycle bring-up', () => {
 describe('apply bring-up: storage check, bring-up, then a launch only when up', () => {
   /** An applied config holding A and the added persona B. */
   function appliedOf(f: Fixture): PersonaConfig {
-    return { ...f.config, personas: [f.a, f.b] }
+    return appliedAB(f)
   }
 
   test('an added persona that comes up: its storage check, its bring-up against the applied set, then its launch; the result is the bring-up\'s', async () => {
@@ -3875,9 +3877,10 @@ describe('apply bring-up: storage check, bring-up, then a launch only when up', 
 // credentials whose credentials file changed. Decided when it runs.
 // ---------------------------------------------------------------------------
 
-/** An applied config holding A and B. */
+/** Publish A and B before the lifecycle effect, as apply step 1 does. */
 function appliedAB(f: Fixture): PersonaConfig {
-  return { ...f.config, personas: [f.a, f.b] }
+  f.applied.splice(0, f.applied.length, f.a, f.b)
+  return { ...f.config, personas: [...f.applied] }
 }
 
 /** One cause of `step` and `cls` (the cause text is not read by the lifecycle). */
@@ -4751,6 +4754,8 @@ describe('persona teardown serialization', () => {
     await flush()
     expect(f.trail).toEqual(untilLaunchSettled(fullTeardownTrail(f.b), f.b))
 
+    // Publish B before its new bring-up, after the removed old life's teardown started.
+    f.applied.push(f.b)
     // B's turn is held: a bring-up for B submitted now waits. A is independent.
     const bringUpB = f.lifecycle.bringUp(f.b, applied)
     await f.lifecycle.teardown(f.a)

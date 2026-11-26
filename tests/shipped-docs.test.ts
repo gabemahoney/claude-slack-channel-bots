@@ -1,3 +1,4 @@
+import { SUPPORTED_AGENTS } from '../src/agent-profiles.ts'
 import { deliveryResultSamples, deliveryCurrentSamples } from './test-helpers/shared-channels.ts'
 import * as recoveryClauses from '../src/reload-preview-clauses.ts'
 import { CHANNEL_TARGET_STATE_UNRESOLVED, channelDeliveryChannelRefusal, channelDeliveryDeclarativeRefusal, channelDeliveryUnreadableRefusal, channelDeliveryValueRefusal, FUNGIBLE_TARGET_REFUSAL, MCP_INSTRUCTIONS, MCP_INSTRUCTIONS_MAX_CHARS, STRICT_TARGET_REFUSAL, THREAD_HYBRID_GLOSS, personaNotAppliedRefusal, sessionNotMatchedRefusal, SET_CHANNEL_DELIVERY_CHANNEL_DESCRIPTION, SET_CHANNEL_DELIVERY_DELIVERY_DESCRIPTION, SET_CHANNEL_DELIVERY_DESCRIPTION, SET_CHANNEL_DELIVERY_ATTEMPT_DESCRIPTION, SET_CHANNEL_DELIVERY_INTENT_DESCRIPTION, channelDeliveryAttemptInputRefusal, channelDeliveryDryRunRefusal, channelDeliveryAttemptResultText, channelDeliveryCurrentFactsText } from '../src/registry.ts'
@@ -315,7 +316,9 @@ import {
   CLI_TEARDOWN_FAILED_LABEL
 } from '../src/cli-teardown.ts'
 import {
-  BRIDGE_AGENT_INVALID_REASON,
+  missingPersonaAgentReason,
+  unsupportedPersonaAgentReason,
+  isSupportedPersona,
   CHANNEL_ENTRY_KEYS,
   CONFIG_FILE_NAME,
   configReadFailurePredicate,
@@ -824,6 +827,7 @@ function codeSpans(cell: string): string[] {
 
 /** The persona configuration reference heading (in `CONFIGURATION_DOC`) and its complete-example heading, DOC-1's interface. */
 const PERSONAS_HEADING = '## Personas (config.json)'
+const README_EXAMPLE_HEADING = '## A first configuration'
 const EXAMPLE_HEADING = '### Example'
 /** The heading of the second complete example, in open mode, a section of `CHANNEL_MODES_DOC`. */
 const OPEN_MODE_EXAMPLE_HEADING = '## Example in open mode'
@@ -854,7 +858,9 @@ function personasSection(text: string): string {
  */
 function completeExample(configuration: string, heading: string = EXAMPLE_HEADING): string {
   const example =
-    heading === OPEN_MODE_EXAMPLE_HEADING
+    heading === README_EXAMPLE_HEADING
+      ? requiredSection(readRepoFile('README.md'), heading, 'README.md')
+      : heading === OPEN_MODE_EXAMPLE_HEADING
       ? requiredSection(readRepoFile(CHANNEL_MODES_DOC), heading, CHANNEL_MODES_DOC)
       : requiredSection(personasSection(configuration), heading, IN_PERSONAS)
   const { blocks } = splitFences(example)
@@ -1402,32 +1408,34 @@ describe('README.md', () => {
         return { raw, home, config }
       }
 
-      const EXAMPLE_HEADINGS = [EXAMPLE_HEADING, OPEN_MODE_EXAMPLE_HEADING]
+      const EXAMPLE_HEADINGS = [README_EXAMPLE_HEADING, EXAMPLE_HEADING, OPEN_MODE_EXAMPLE_HEADING]
 
-      /** Complete examples prepare every Bot; the loader still accepts omission. */
-      function bridgeExampleProblems(raw: Example['raw']): number[] {
-        return raw.personas.flatMap((p, i) => p.agent === 'claude' ? [] : [i])
+      /** A successful parse can contain refusals, so completeness checks both representations. */
+      function bridgeExampleProblems(raw: Example['raw'], config: PersonaConfig): number[] {
+        return raw.personas.flatMap((p, i) => SUPPORTED_AGENTS.some(agent => agent === p.agent) && isSupportedPersona(config.personas[i]!) ? [] : [i])
       }
 
       test.each(EXAMPLE_HEADINGS)('every Bot in complete example "%s" explicitly declares Claude', heading => {
         const { raw, config } = loadExample(heading)
-        expect(bridgeExampleProblems(raw)).toEqual([])
+        expect(bridgeExampleProblems(raw, config)).toEqual([])
         expect(config.personas.map(p => p.agent)).toEqual(raw.personas.map(() => 'claude'))
         // A declaration only on the first Bot must not satisfy completeness.
         for (let i = 0; i < raw.personas.length; i++) {
           const edited = structuredClone(raw)
           delete edited.personas[i]!.agent
-          expect(bridgeExampleProblems(edited)).toContain(i)
+          expect(bridgeExampleProblems(edited, config)).toContain(i)
         }
       })
 
-      test.each(EXAMPLE_HEADINGS)('omitting agent outside the advertised complete example "%s" remains valid', heading => {
-        const { config } = loadExample(heading, text => {
+      test.each(EXAMPLE_HEADINGS)('a planted missing Agent makes example "%s" incomplete even though loading succeeds', heading => {
+        const { raw, config } = loadExample(heading, text => {
           const raw = JSON.parse(text)
-          for (const persona of raw.personas) delete persona.agent
+          delete raw.personas[raw.personas.length - 1].agent
           return JSON.stringify(raw)
         })
-        expect(config.personas.map(p => Object.hasOwn(p, 'agent'))).toEqual(config.personas.map(() => false))
+        const index = raw.personas.length - 1
+        expect(config.personas[index]!.agentStatus).toBe('refused')
+        expect(bridgeExampleProblems(raw, config)).toContain(index)
       })
 
       test.each(EXAMPLE_HEADINGS)('the example under "%s" loads with no error, one resolved persona per entry, in order', (heading) => {
@@ -10906,10 +10914,9 @@ describe('the manual upgrade and release guidance', () => {
 const BRIDGE_UPGRADE_HEADING = '### Upgrading to agent selection'
 
 const BRIDGE_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
-  [CONFIGURATION_DOC, ['optional exact Claude declaration and next-release requirement', sectionOf(CONFIGURATION_DOC, '## Personas (config.json)'), [
-    code('agent'), /optional/i, code('"claude"'), /(?:only|exact)/i,
-    /omission|omit(?:ted)?/i, /every Bot runs on Claude|(?:all|every) Bots?[^.]*Claude/i,
-    /next release requires[^.]*agent[^.]*every Bot/i,
+  [CONFIGURATION_DOC, ['required supported declaration and per-persona refusal', sectionOf(CONFIGURATION_DOC, '## Personas (config.json)'), [
+    code('agent'), /required/i, code('"claude"'), /supported/i,
+    /refus/i, /other (?:Bots|personas)/i,
     '(migration.md#upgrading-to-agent-selection)',
   ]]],
   [RUNBOOK_DOC, ['bridge preparation is confirmed before upgrading', sectionOf(RUNBOOK_DOC, BRIDGE_UPGRADE_HEADING), [
@@ -10929,12 +10936,12 @@ const BRIDGE_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
     if (rows.length !== 1) throw new Error(`expected one agent effect row, found ${rows.length}`)
     return flat(rows[0].join(' '))
   }, [/add/i, /remov/i, /in.place/i, /record/i, /Conversation/i, /kept/i]]],
-  [ARCHITECTURE_FILE, ['bridge schema preserves absence and shares record validation', sectionOf(ARCHITECTURE_FILE, '### Persona config'), [
-    code('agent'), /optional/i, /claude/, /absence|absent|omitted/i, /record/i,
+  [ARCHITECTURE_FILE, ['required Agent schema preserves refusals and shares record validation', sectionOf(ARCHITECTURE_FILE, '### Persona config'), [
+    code('agent'), /required/i, /claude/, /refus/i, /record/i,
   ]]],
-  [DEBUG_SKILL_FILE, ['bridge rejection quotes its owner and explains refusal and remedy', sectionOf(DEBUG_SKILL_FILE, '### Persona entries'), [
-    BRIDGE_AGENT_INVALID_REASON, /case.sensitive/i, /whole.file/i, /startup/i,
-    code('INVALID'), /never echoed|never echoes|does not echo/i, /omit/i,
+  [DEBUG_SKILL_FILE, ['Agent refusal quotes its owner and explains the remedy', sectionOf(DEBUG_SKILL_FILE, '### Persona entries'), [
+    missingPersonaAgentReason(), unsupportedPersonaAgentReason(), /case.sensitive/i, /startup/i,
+    /never echoed|never echoes|does not echo/i,
   ]]],
   [DEBUG_SKILL_FILE, ['bridge preview quotes its owner with cause and action', sectionOf(DEBUG_SKILL_FILE, '### Pending changes'), [
     `${BRIDGE_AGENT_CHANGE_CLAUSE}.`, /add(?:ed|ition)|remov/i, /confirm/i, /undo|revert/i,
@@ -10948,7 +10955,7 @@ const BRIDGE_PREPARE_ORDER = [
   /(?:upgrad|restart)/i,
 ]
 
-describe('optional Claude bridge documentation', () => {
+describe('required Agent and retained bridge documentation', () => {
   const cases = BRIDGE_DOC_ROWS.map(([file, [element, passage, required]]) => [file, element, passage, required] as const)
   test.each(cases)('%s: %s', (file, element, passage, required) => {
     expect({ element, problems: docRowProblems(passage, required, operatorText(file)) })

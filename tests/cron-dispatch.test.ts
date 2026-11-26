@@ -9,14 +9,15 @@ import { renderPersonaRef } from '../src/persona-identity.ts'
 import { createCronDispatcher, resolvePromptPath } from '../src/cron-dispatch.ts'
 import { createCronLog } from '../src/cron-log.ts'
 import { INTERJECT_BODY_CAP_BYTES } from '../src/interject.ts'
+import type { PersonaConfig } from '../src/config.ts'
 import type { CronSchedule } from '../src/crontable.ts'
 import { resolvePersonaTarget } from '../src/persona-identity.ts'
-import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
+import { makeMultiPersonaConfig, refusePersona, requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { makeQueue } from './test-helpers/delivery-queue.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
 let dir: string, queue: Awaited<ReturnType<typeof makeQueue>>, clock: ReturnType<typeof createFakeClock>
-let config: ReturnType<typeof makeMultiPersonaConfig>, failures: Set<string>, attempts: string[], logs: string[]
+let config: PersonaConfig, failures: Set<string>, attempts: string[], logs: string[]
 let fire: ReturnType<typeof createCronDispatcher>['fire']
 const timestamp = 1700000000123
 beforeEach(async () => {
@@ -91,4 +92,24 @@ test('each repeated cron fire reports received only after queued is logged', asy
     expect(queue.items(config.personas[0]!.key)).toEqual([])
     assertNoLeak(diagnostics)
   } finally { await preparation.stop() }
+})
+
+test('cron resolves a refused name and key, durably queues both fires beside a supported peer', async () => {
+  const refused = refusePersona(requireSupportedPersona(config.personas[0]))
+  config.personas[0] = refused
+  const clients: string[] = []
+  const preparation = createDeliveryPreparation({ queue, clock, clientFor: key => { clients.push(key); return undefined }, resolveUserName: async () => '' })
+  const dispatch = createCronDispatcher({ accept: preparation.accept, now: clock.now, cronTablePath: join(dir, 'crontab'), resolveTarget: target => resolvePersonaTarget(config, target)?.key, cronLog: createCronLog(join(dir, 'cron.log')) })
+  try {
+    await dispatch.fire(schedule(prompt('first'), [refused.name, 'reviewer']))
+    await dispatch.fire(schedule(prompt('second'), [refused.key]))
+    await clock.advance(1000)
+    expect(clients).toEqual([])
+    expect(lines().filter(line => line.outcome === 'queued')).toHaveLength(3)
+  } finally { await preparation.stop() }
+  await queue.stop()
+  queue = await makeQueue(dir)
+  expect(texts(refused.key)).toEqual(['first', 'second'])
+  expect(texts('reviewer')).toEqual(['first'])
+  assertNoLeak({ writtenFile: readFileSync(join(dir, 'queue', `${refused.key}.jsonl`), 'utf8'), log: readFileSync(join(dir, 'cron.log'), 'utf8') })
 })

@@ -338,17 +338,25 @@ const DECLARATIVE_TOP: Record<string, unknown> = {}
 const FUNGIBLE_TOP: Record<string, unknown> = { [MODE_SWITCH_SETTING]: 'open' }
 
 describe.each(['strict', 'open'] as const)('bridge agent declaration in %s mode', (channel_mode) => {
+  // Preserve Epic 1's bridge classification until Task 3 replaces it. Ordinary
+  // builders now declare Claude, so an omission must be explicit afterward.
+  const bridgeInput = (declaration: Partial<PersonaInput>): PersonaConfigInput => {
+    const file = input({ channel_mode }, declaration)
+    if (!Object.hasOwn(declaration, 'agent')) Reflect.deleteProperty(file.personas[0]!, 'agent')
+    return file
+  }
+
   test.each([
     ['added', {}, { agent: 'claude' }],
     ['removed', { agent: 'claude' }, {}],
   ] as const)('%s is exactly one in-place setting', (_label, before, after) => {
     expect(IN_PLACE_SETTINGS).toContain('agent')
-    expect(classesOf(planBetween(input({ channel_mode }, before), input({ channel_mode }, after))))
+    expect(classesOf(planBetween(bridgeInput(before), bridgeInput(after))))
       .toEqual(classes({ inPlace: [['alpha', ['agent']]] }))
   })
 
   test.each([{}, { agent: 'claude' }] as const)('unchanged declaration %p has no effect', (declaration) => {
-    const file = input({ channel_mode }, declaration)
+    const file = bridgeInput(declaration)
     expect(classesOf(planBetween(file, structuredClone(file))))
       .toEqual(classes({ unchanged: ['alpha'], noEffectiveChange: true }))
   })

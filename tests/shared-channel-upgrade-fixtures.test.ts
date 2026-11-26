@@ -55,7 +55,7 @@ function fixtureDrift(expected: string, actual: string): string[] {
     ...want.filter(p => have.includes(p) && !readFileSync(join(expected, p)).equals(readFileSync(join(actual, p)))).map(p => `differs ${p}`),
   ]
 }
-function materialize(entry: UpgradeManifestCase, extra: Pick<MaterializeOptions, 'settings' | 'personaPrefix'> = {}, materializer = materializeUpgradeCase): MaterializedCase {
+function materialize(entry: UpgradeManifestCase, extra: Pick<MaterializeOptions, 'settings' | 'personaPrefix' | 'currentRelease'> = {}, materializer = materializeUpgradeCase): MaterializedCase {
   const root = join(scratch, entry.name)
   mkdirSync(root)
   return materializer({ fixtureDir: UPGRADE_FIXTURE_DIR, caseName: entry.name, root, stateDir: join(root, 'state'), home: join(root, 'home'), ...extra })
@@ -890,4 +890,26 @@ describe('loading in the image', () => {
       expect(readdirSync(root)).toEqual([])
     }
   }, UPGRADE_ENTRY_CASE_TIMEOUT_MS)
+})
+
+test.each(manifest.cases)('$name: explicit current-release working copies preserve all historical reference bytes', async entry => {
+  const done = materialize(entry, { currentRelease: true })
+  checkVariants(entry, done)
+  expect(pairProblems(entry, done)).toEqual([])
+  for (const file of entry.files) for (const target of file.targets) {
+    const actual = readMaterialized(join(targetDirs(done)[target.to]!, target.path))
+    if (file.group === 'reference') {
+      const expected = file.home_relative ? Buffer.from(fillHome(committedBytes(file.path).toString('utf8'), done.home)) : committedBytes(file.path)
+      expect(actual).toEqual(expected)
+    } else {
+      const raw = JSON.parse(actual.toString('utf8'))
+      expect(raw.personas.every((p: { agent?: unknown }) => p.agent === 'claude')).toBe(true)
+    }
+  }
+  for (const baseline of entry.baselines.filter(b => b.expect.loads)) {
+    const config = load(join(done.dirs.baseline, baseline.name, 'config.json'), done.home).config!
+    expect(config.personas.every(p => p.agentStatus === 'supported')).toBe(true)
+  }
+  await checkQueues(entry, done)
+  assertNoLeak({ writtenFile: writtenFile(done.caseRoot) })
 })

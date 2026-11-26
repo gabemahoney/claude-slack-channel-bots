@@ -15,9 +15,16 @@ export const AGENT_PROFILES = { [CLAUDE_PROFILE.agent]: CLAUDE_PROFILE } as cons
 export type SupportedAgent = keyof typeof AGENT_PROFILES
 export const SUPPORTED_AGENTS: readonly SupportedAgent[] = Object.keys(AGENT_PROFILES) as SupportedAgent[]
 
-/** Optional bridge metadata; absence never supplies a configured Agent. */
-export function isBridgeAgentDeclaration(value: unknown): value is SupportedAgent | undefined {
-  return value === undefined || value === CLAUDE_PROFILE.agent
+/** Keep Agent-keyed selection in the profile owner alongside membership. */
+export function agentProfileFor(agent: SupportedAgent) {
+  return AGENT_PROFILES[agent]
+}
+
+const supportedAgents: ReadonlySet<unknown> = new Set(SUPPORTED_AGENTS)
+
+/** Case-sensitive membership; absence never supplies a configured Agent. */
+export function isSupportedAgent(value: unknown): value is SupportedAgent {
+  return supportedAgents.has(value)
 }
 
 export function sameAgentDeclaration(before: unknown, after: unknown): boolean {

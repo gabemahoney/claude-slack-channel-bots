@@ -369,6 +369,7 @@ Show the operator the entry. In strict mode, for example:
 ```json
 {
   "name": "<name>",
+  "agent": "claude",
   "credentials_file": "<credentials file path>",
   "working_directory": "<working directory>",
   "channels": [
@@ -378,12 +379,12 @@ Show the operator the entry. In strict mode, for example:
 }
 ```
 
-The same entry shape applies in both modes. Add `"dm": { "enabled": true, "contact": "<user ID>" }` and the 5.8 settings only when chosen. A DM-only persona explicitly sets `"permission_prompts": "dm"`.
+The same entry shape applies in both modes. Always include `"agent": "claude"`, the required declaration for the currently supported agent, including for a DM-only persona. Add `"dm": { "enabled": true, "contact": "<user ID>" }` and the 5.8 settings only when chosen. A DM-only persona explicitly sets `"permission_prompts": "dm"`.
 
-Check the entry against the debug skill’s `### The load-time rules`, together with the personas already declared: unique names/keys, working directories and credentials paths; no key prefixes; valid paths and IDs; no duplicate channel IDs; explicit four-value delivery; required shared destination. Use only fields from `docs/configuration.md`’s `### Persona fields` table.
+Check the entry against the debug skill’s `### The load-time rules`, together with the personas already declared: unique names/keys, working directories and credentials paths; no key prefixes; valid paths and IDs; no duplicate channel IDs; explicit four-value delivery; required shared destination; required exact `"agent": "claude"`. Use only fields from `docs/configuration.md`’s `### Persona fields` table.
 
 On the operator's approval, append the entry to `personas` in `config.json`,
-keeping every other field and persona unchanged.
+with its required `"agent": "claude"`, keeping every other field and persona unchanged.
 
 #### 5.10 Write its credentials file
 

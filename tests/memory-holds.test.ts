@@ -1,3 +1,4 @@
+import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { _assignFixture, fixtureThreadHybridSince } from './test-helpers/shared-channels.ts'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
@@ -737,7 +738,7 @@ describe.each(['strict', 'open'] as const)('%s Memory Hold outage', mode => {
     await run.clock.advance(4 * THREAD_MEMORY_RETRY_MIN_MS)
     expect(io.calls).toHaveLength(attempts)
     expect(run.threadMemoryRetryEvents).toContainEqual({ type: 'retry-cancelled', series: failure, key: 'alpha', why: 'teardown' })
-    await run.composition!.lifecycle.bringUp(persona, run.serverConfig()!)
+    await run.composition!.lifecycle.bringUp(requireSupportedPersona(persona), run.serverConfig()!)
     run.registerSession('alpha'); await run.clock.flush()
     if (failure === 'append') await f.intake(run, 'mention', THREAD_ROOTS.third)
     expect(notices(run, title)).toHaveLength(2)
@@ -820,7 +821,7 @@ describe.each(['strict', 'open'] as const)('%s Memory Hold outage', mode => {
     // Keep the channel incarnation: real queue recovery, not a test-injected join,
     // must save the retained fact after the old journal owner was forgotten.
     run.stub('alpha').script.inventory.push(membershipPage([channel, neighbor]))
-    await run.composition!.lifecycle.bringUp(persona, run.serverConfig()!)
+    await run.composition!.lifecycle.bringUp(requireSupportedPersona(persona), run.serverConfig()!)
     run.registerSession('alpha'); await run.membershipClock.runNext(); await run.clock.flush()
     expect(authority.channelStamp('alpha', channel)).toEqual(stamp)
     expect(readThreads(f.h.stateDir).filter(r => r.kind === 'join')).toEqual([
@@ -966,7 +967,7 @@ describe.each(['strict', 'open'] as const)('%s Memory Hold outage', mode => {
         expect(io.writes()).toHaveLength(writes)
         stop.resolve(); await teardown
         atCommit = () => {}; run.queue.resolveHolds = save
-        await run.composition!.lifecycle.bringUp(persona, run.serverConfig()!)
+        await run.composition!.lifecycle.bringUp(requireSupportedPersona(persona), run.serverConfig()!)
         run.registerSession('alpha'); await run.clock.flush()
         expect(run.queue.unresolvedHolds('alpha')).toEqual([])
         expect(run.memoryHoldEvents.filter(e => e.type === 'withdrawn')).toEqual([{
@@ -1117,7 +1118,7 @@ describe.each(['strict', 'open'] as const)('%s Memory Hold outage', mode => {
     const f = await heldRun(), p = f.run.serverConfig()!.personas.find(p => p.key === 'alpha')!
     await f.run.composition!.lifecycle.teardown(p)
     f.io.heal()
-    await f.run.composition!.lifecycle.bringUp(p, f.run.serverConfig()!)
+    await f.run.composition!.lifecycle.bringUp(requireSupportedPersona(p), f.run.serverConfig()!)
     f.run.registerSession('alpha'); await f.run.clock.flush()
     expect(f.run.heldReleases).toEqual([{ key: 'alpha', seq: f.hold.seq, mode: 'recovered' }])
     expect(f.run.threadMemory!.view('alpha', channel, root)).toBe('joined')

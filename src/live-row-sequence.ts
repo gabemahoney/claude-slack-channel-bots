@@ -325,9 +325,11 @@ export const LIVE_ROW_READ_ABSENT = 'absent'
 export const LIVE_ROW_READ_REFUSED = 'refused'
 /** A `get` latched P (a `provenance_conflict` note, a `pending` row with no launch start, an UNUSABLE NAME answer). */
 export const LIVE_ROW_READ_LATCHED = 'latched'
+export const LIVE_ROW_READ_SKIPPED = 'skipped'
 
 /** What one `get` of P's row through the shared own-row read answered. */
 export type LiveRowSequenceRead =
+  | { readonly kind: typeof LIVE_ROW_READ_SKIPPED }
   | { readonly kind: typeof LIVE_ROW_READ_ROW; readonly row: LiveRowSequenceRow }
   | { readonly kind: typeof LIVE_ROW_READ_ABSENT }
   | { readonly kind: typeof LIVE_ROW_READ_REFUSED; readonly error: unknown }
@@ -982,6 +984,8 @@ export function liveRowSequenceGetLine(ref: string, step: 2 | 3 | 4, read: LiveR
 /** A read's answer, in words; a failure through {@link describeReadFailure}. */
 function describeRead(read: LiveRowSequenceRead): string {
   switch (read.kind) {
+    case LIVE_ROW_READ_SKIPPED:
+      return 'the read was skipped'
     case LIVE_ROW_READ_ROW:
       return `state=${renderState(read.row.state)}`
     case LIVE_ROW_READ_ABSENT:
@@ -1426,7 +1430,7 @@ export async function runLiveRowSequence(
           return latchedNow() ? undefined : LIVE_ROW_ARM_LOST_RACE
         }
         // at the restart cap P's retry timer is stopped; nothing is armed.
-        if (body.notLaunched === LIVE_ROW_NOT_LAUNCHED_CAPPED) return undefined
+        if (body.notLaunched === LIVE_ROW_NOT_LAUNCHED_CAPPED || body.notLaunched === LIVE_ROW_NOT_LAUNCHED_STOPPED) return undefined
         break
       case LIVE_ROW_OUTCOME_ROW_FINISHED:
       case LIVE_ROW_OUTCOME_STOPPED:
@@ -1544,6 +1548,7 @@ export async function runLiveRowSequence(
     const stopped = halted()
     if (stopped) return { end: stopped }
     const read = await deps.readRow(key, ref)
+    if (read.kind === LIVE_ROW_READ_SKIPPED) return { end: { kind: LIVE_ROW_OUTCOME_STOPPED, reason: LIVE_ROW_STOP_NOT_UP } }
     log(liveRowSequenceGetLine(ref, step, read))
     const droppedBy = dropStop()
     if (droppedBy !== undefined) {

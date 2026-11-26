@@ -1,3 +1,4 @@
+import { isSupportedPersona } from '../src/config.ts'
 /**
  * Thread Memory journals and authority-driven forgetting, alongside the
  * bounded metadata calls, failure classification and retry spacing.
@@ -5973,4 +5974,32 @@ describe('SR-8 Joined Thread populations (t1.k49.39 SR-8.1, SR-8.3, SR-2.4.4)', 
       expect(keys.map(key => readFileSync(threadPath(s.h.stateDir, key)))).toEqual(written.journals)
     }, POPULATION_CASE_TIMEOUT_MS)
   })
+})
+
+test('refusal-only startup preserves damaged queue, Thread Memory, seal and shared identity bytes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'refused-memory-'))
+  threadDirs.push(dir)
+  const input = threadConfig(dir)
+  Reflect.deleteProperty(input.personas[0]!, 'agent')
+  const authority = makeSharedAuthority(dir, input)
+  const canRun = (key: string) => authority.config().personas.some(p => p.key === key && isSupportedPersona(p))
+  const h = fixture({ authority, seal: true, canRun }, dir)
+  seedThreads(dir, [threadHeader(), damagedThreadLine(joinRecord(h.fact()), 'torn')])
+  seedQueue(dir, ['{"v":1,"kind":"sent"'])
+  seedThreadSeal(dir, { alpha: cleanSealEntry(dir) })
+  const paths = [threadPath(dir), queuePath(dir), threadSealPath(dir), authority.path]
+  const before = paths.map(path => readFileSync(path))
+  await h.start()
+  await h.memory.compact()
+  await h.queue!.compact()
+  await h.clock.advance(QUEUE_COMPACT_INTERVAL_MS)
+  await h.close()
+  expect(paths.map(path => readFileSync(path))).toEqual(before)
+  expect(h.io.calls.filter(call => call.path === threadPath(dir))).toEqual([])
+  expect(h.queueIo.steps.filter(call => call.path === queuePath(dir))).toEqual([])
+  expect(h.markerCalls).toEqual([])
+  // The process-wide seal may be re-emitted; refused entries and bytes stay intact.
+  expect(h.sealEvents.filter(event => event.type !== 'seal-written')).toEqual([])
+  expect(h.posts).toEqual([])
+  assertNoLeak({ files: paths.map(path => writtenFile(path)), logs: h.logs })
 })

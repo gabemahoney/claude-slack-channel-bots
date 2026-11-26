@@ -319,7 +319,7 @@ import {
 import { LEAK_SENTINEL, writtenFile } from './credentials.ts'
 import { createFakeClock, type FakeClock } from './fake-clock.ts'
 import { builtAround } from './line-parts.ts'
-import { makeMultiPersonaConfig, type PersonaSpec } from './persona-config.ts'
+import { makeMultiPersonaConfig, type SupportedPersonaConfig, type PersonaSpec } from './persona-config.ts'
 import { makeNotifierStack } from './persona-notifier.ts'
 import { launchStartText, type PendingRowModel } from './pending-row-model.ts'
 import { makeChannelMessage, makeStubSlack, type StubSlack } from './slack-stub.ts'
@@ -754,7 +754,7 @@ export interface RecoveryHarness {
   /** Whether the session manager's clock (`_setNow`) is the harness clock (`options.harnessNow`). */
   readonly harnessNow: boolean
   readonly controller: UnavailableRetryController
-  readonly config: PersonaConfig
+  readonly config: SupportedPersonaConfig
   readonly keys: readonly string[]
   readonly home: string
   readonly stateDir: string
@@ -1074,7 +1074,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
 
   const appliedPersona = (key: string): Persona | undefined =>
     applied.has(key) ? config.personas.find((persona) => persona.key === key) : undefined
-  const appliedConfig = (): PersonaConfig => ({ ...config, personas: config.personas.filter((persona) => applied.has(persona.key)) })
+  const appliedConfig = (): SupportedPersonaConfig => ({ ...config, personas: config.personas.filter((persona) => applied.has(persona.key)) })
   // As main(): the relaunch gate and the up predicate decide over the same
   // connection status, bring-up outcome and live applied set.
   const upQuery: PersonaUpQuery = {
@@ -2047,7 +2047,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     const source = appliedConfig()
     mkdirSync(join(stateDir, 'routing-authority'), { recursive: true })
     const choices = createChannelDeliveryStore(makeSharedAuthority(join(stateDir, 'routing-authority'), {
-      ...source, personas: source.personas.map(({ key, index, own_settings, ...p }) => p),
+      ...source, personas: source.personas.map(({ key, index, own_settings, agentStatus, refusal, ...p }) => p),
     }))
     const core = createPersonaRouting({
       getChannelDelivery: () => choices,

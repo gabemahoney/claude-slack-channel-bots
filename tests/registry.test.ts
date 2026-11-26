@@ -1,3 +1,4 @@
+import { supportedPersonaFor } from './test-helpers/persona-config.ts'
 import { _assignFixture, fixtureThreadHybridSince, makeSharedAuthority } from './test-helpers/shared-channels.ts'
 import { createChannelDeliveryStore } from '../src/channel-delivery.ts'
 import { longLivedWebClientOptions } from '../src/persona-slack-clients.ts'
@@ -3449,7 +3450,7 @@ describe('reply joins through real Thread Memory', () => {
     observeFileCompletions(stub.web)
     const entry = registerSession(persona.working_directory, key, makeTransport(), makeServer(), owner.authority.incarnation(key))
     const session = await openSession(entry, {
-      ...h.deps, getPersona: owner.sources.persona, getChannelMode: () => channelModeOf(owner.authority.config()),
+      ...h.deps, getPersona: key => supportedPersonaFor(owner.authority.config(), key), getChannelMode: () => channelModeOf(owner.authority.config()),
       getChannelDelivery: () => owner.choices, readChannelMembership: owner.members.membership.read,
       clientFor: owner.members.h.clientFor, ownPosts: owner.observer, ...overrides,
     })

@@ -561,9 +561,9 @@ that the operator starts it. Don't start it yet.
 After the three runs, check what the wizard wrote:
 
 ```sh
-jq -c '.personas[] | {name, channels, dm, permission_prompts}' "$S/config.json"
+jq -c '.personas[] | {name, agent, channels, dm, permission_prompts}' "$S/config.json"
 jq -r '.personas[] | [.name, .credentials_file, .working_directory] | @tsv' "$S/config.json"
-jq -c '[.personas[] | keys - ["name","credentials_file","working_directory","channels","dm","permission_prompts"]]' "$S/config.json"
+jq -c '[.personas[] | keys - ["name","agent","credentials_file","working_directory","channels","dm","permission_prompts"]]' "$S/config.json"
 jq -c '{ack_reaction, session_restart_delay, append_system_prompt_file}' "$S/config.json"
 ls -lL ~/.config/claude-slack-channel-bots/
 ```
@@ -571,9 +571,9 @@ ls -lL ~/.config/claude-slack-channel-bots/
 Expected:
 
 - The first command prints three lines, in this order:
-  - `{"name":"persona_a","channels":[{"id":"<A_HOME_CHANNEL_ID>","delivery":"all"},{"id":"<COORDINATION_CHANNEL_ID>","delivery":"mentions"}],"dm":null,"permission_prompts":"<A_HOME_CHANNEL_ID>"}` (`"dm":{"enabled":false}` is equally correct)
-  - `{"name":"persona_b","channels":[{"id":"<COORDINATION_CHANNEL_ID>","delivery":"mentions"}],"dm":{"enabled":true,"contact":"<OPERATOR_USER_ID>"},"permission_prompts":"dm"}`
-  - `{"name":"persona_c","channels":null,"dm":{"enabled":true,"contact":"<OPERATOR_USER_ID>"},"permission_prompts":"dm"}`
+  - `{"name":"persona_a","agent":"claude","channels":[{"id":"<A_HOME_CHANNEL_ID>","delivery":"all"},{"id":"<COORDINATION_CHANNEL_ID>","delivery":"mentions"}],"dm":null,"permission_prompts":"<A_HOME_CHANNEL_ID>"}` (`"dm":{"enabled":false}` is equally correct)
+  - `{"name":"persona_b","agent":"claude","channels":[{"id":"<COORDINATION_CHANNEL_ID>","delivery":"mentions"}],"dm":{"enabled":true,"contact":"<OPERATOR_USER_ID>"},"permission_prompts":"dm"}`
+  - `{"name":"persona_c","agent":"claude","channels":null,"dm":{"enabled":true,"contact":"<OPERATOR_USER_ID>"},"permission_prompts":"dm"}`
 - The second prints each persona's credentials file and working directory as the table gives them (`~` may be written out as the home directory).
 - The third prints `[[],[],[]]`: no persona has any other key.
 - The fourth prints `{"ack_reaction":"eyes","session_restart_delay":null,"append_system_prompt_file":"<path of the system-prompt file in $S>"}`.

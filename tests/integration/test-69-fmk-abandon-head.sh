@@ -31,7 +31,7 @@ printf '{"bot_token":"%s","app_token":"%s"}\n' \
     "$(fake_token bot "${LABEL}")" "$(fake_token app "${LABEL}")" | write_file "${CREDS}" 600
 jq -n --arg name "${NAME}" --arg creds "${CREDS}" --arg work "${WORK}" --arg cfg "${HOME}/.claude" \
     --arg source "${SOURCE}" --arg dest "${DESTINATION}" --argjson port "${SCENARIO_PORT}" \
-    '{personas:[{name:$name,credentials_file:$creds,working_directory:$work,claude_config_dir:$cfg,
+    '{personas:[{name:$name,agent: "claude", credentials_file:$creds,working_directory:$work,claude_config_dir:$cfg,
       channels:[{id:$source,delivery:"all"},{id:$dest,delivery:"all"}],permission_prompts:$dest}],
       bind:"127.0.0.1",port:$port,health_check_interval:0,exit_timeout:5}' | write_config
 

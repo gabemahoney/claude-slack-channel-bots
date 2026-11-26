@@ -285,7 +285,7 @@ done
 # persona entry: its credentials file, working directory, claude_config_dir
 # and one channel, which also takes its permission prompts (its destination).
 t14_persona_json() {
-    printf '{"name": "%s", "credentials_file": "%s", "working_directory": "%s", "claude_config_dir": "%s", "channels": [{"id": "%s", "delivery": "all"}], "permission_prompts": "%s"}' \
+    printf '{"name": "%s", "agent": "claude", "credentials_file": "%s", "working_directory": "%s", "claude_config_dir": "%s", "channels": [{"id": "%s", "delivery": "all"}], "permission_prompts": "%s"}' \
         "$1" "${CREDS_DIR}/$2.json" "$3" "$4" "$5" "$5"
 }
 

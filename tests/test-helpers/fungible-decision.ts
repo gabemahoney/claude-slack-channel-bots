@@ -1,3 +1,4 @@
+import { requireSupportedPersona } from './persona-config.ts'
 /**
  * test-helpers/fungible-decision.ts — The decision-table rows of the contract
  * read by `tests/delivery-decision-fungible.test.ts`.
@@ -199,7 +200,7 @@ export interface ChannelDeliveryRow extends FungibleDecisionRow {
 function personaOf(config: PersonaConfig, key: string): Persona {
   const persona = config.personas.find((p) => p.key === key)
   if (persona === undefined) throw new Error(`fungible-decision: no persona ${key} in the row's configuration`)
-  return persona
+  return requireSupportedPersona(persona)
 }
 
 /** An object whose `channels` throws when read. */
@@ -267,7 +268,7 @@ function channelDeliveryInputsOf(row: FungibleDecisionRow): ChannelDeliveryInput
  */
 export function decisionArgsOf(row: FungibleDecisionRow, reads: ThreadRead[] = [], ownPostReads: OwnPostRead[] = []): Parameters<typeof decideDelivery> {
   const persona = receivingPersonaOf(row)
-  const applied = row.config.personas.map((p) => appliedViewOf(row, p))
+  const applied = row.config.personas.map((p) => appliedViewOf(row, requireSupportedPersona(p)))
   if (row.omitFungibleInputs) return [row.event, persona, applied]
   const inputs: FungibleDecisionInputs = {
     mode: channelModeOf(row.config),

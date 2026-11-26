@@ -1,3 +1,4 @@
+import { supportedPersonaFor } from './persona-config.ts'
 import { mkdtempSync } from 'node:fs'
 
 import { createDeliveryQueue, type QueueAccept, type QueueItem, type DeliveryQueueOptions } from '../../src/delivery-queue.ts'
@@ -174,7 +175,7 @@ export function putAtRestartCap(key: string): void {
  * `resetRoutingState()` removes both installs.
  */
 export function waitOnKillFailedHold(h: RoutingHarness, key: string): void {
-  const persona = h.config?.personas.find((p) => p.key === key)
+  const persona = supportedPersonaFor(h.config, key)
   if (persona === undefined) throw new Error(`lost-message state arrangement failed: no applied persona ${JSON.stringify(key)}`)
   const holds = createOldLifeHoldSet({ log: () => {} })
   setOldLifeHolds(holds)
@@ -883,7 +884,7 @@ export function makeRoutingHarness(
 ): RoutingHarness {
   if (opts.channelDelivery !== undefined) requireTempStateDir(opts.channelDelivery.stateDir)
   /** The configuration under `mode`'s switch, or the switch `overrides` sets when no mode is given. */
-  const configIn = (mode: ChannelMode | undefined): PersonaConfig =>
+  const configIn = (mode: ChannelMode | undefined) =>
     makeMultiPersonaConfig(specs, baseDir, {
       ...opts.overrides,
       ...(mode === undefined ? {} : { channel_mode: mode }),
@@ -985,7 +986,7 @@ export function makeRoutingHarness(
   // read at call time, the same client lookup as the routing, one log. (`h`
   // is read only when they are called.)
   const log = (line: string): void => { h.logs.push(line); opts.logHook?.(line) }
-  const getPersona = (key: string): Persona | undefined => h.config?.personas.find((p) => p.key === key)
+  const getPersona = (key: string): Persona | undefined => supportedPersonaFor(h.config, key)
   const webClientFor = (key: string) => clients.clientFor(key) as unknown as WebClient | undefined
   // As server.ts: one observer reads the owner built over this harness's memory.
   let ownPostJoins: OwnPostJoins | undefined
@@ -1198,7 +1199,7 @@ export function makeRoutingHarness(
   // its lines in `h.logs` and each write recorded before it is made.
   {
     const stateDir = opts.channelDelivery?.stateDir ?? mkdtempSync(join(baseDir, 'routing-authority-'))
-    const raw = { ...config, personas: config.personas.map(({ index, key, own_settings, ...persona }) => persona) }
+    const raw = { ...config, personas: config.personas.map(({ index, key, own_settings, agentStatus, refusal, ...persona }) => persona) }
     const state = readSharedState(stateDir) ?? initialSharedState(stateDir, raw)
     h.channelDelivery = createChannelDeliveryStore(opts.channelDelivery?.authority ?? createSharedChannelAuthority(sharedChannelPath(stateDir), state, {
       write(path, bytes) { h.channelDeliveryWrites.push(path); durableWriteFileSync(path, bytes) },

@@ -782,7 +782,7 @@ jq -n --arg b "$(fake_token bot "${P_SUFFIX}")" --arg a "$(fake_token app "${P_S
 jq -n --arg name "${P_NAME}" --arg creds "${CREDS_DIR}/p.json" --arg work "${P_WORK}" --arg cfg "${P_CONFIG_DIR}" \
     --arg ch "${P_CHANNEL}" --argjson port "${SCENARIO_PORT}" '{
         personas: [{
-            name: $name, credentials_file: $creds, working_directory: $work, claude_config_dir: $cfg,
+            name: $name, agent: "claude", credentials_file: $creds, working_directory: $work, claude_config_dir: $cfg,
             channels: [{id: $ch, delivery: "all"}], permission_prompts: $ch
         }],
         bind: "127.0.0.1", port: $port,

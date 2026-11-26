@@ -1,3 +1,4 @@
+import { supportedPersonaFor } from './persona-config.ts'
 /**
  * test-helpers/persona-connection-harness.ts — Personas on the real
  * connection manager, with the server's connection seams built from the
@@ -192,7 +193,7 @@ export function makeConnectionHarness(
       if (!found) throw new Error(`persona-connection-harness: no persona ${name}`)
       return found
     },
-    getPersona: (key) => h.config?.personas.find((x) => x.key === key),
+    getPersona: (key) => supportedPersonaFor(h.config, key),
     tokens(persona) {
       const tokens = tokensByKey.get(persona.key)
       if (!tokens) throw new Error(`persona-connection-harness: no tokens for ${persona.name}`)

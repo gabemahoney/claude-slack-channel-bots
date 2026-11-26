@@ -62,7 +62,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { configReadFailurePredicate, type Persona, type PersonaConfig } from './config.ts'
+import { configReadFailurePredicate, isSupportedPersona, type ConfiguredPersona, type PersonaFields, type Persona, type PersonaConfig } from './config.ts'
 import { escapeCause } from './persona-diagnostics.ts'
 import {
   changePlanCounts,
@@ -138,11 +138,11 @@ export interface ApplyStepInputs {
    * its order. A `name` change is a removal of the old key (and an addition
    * of the new one).
    */
-  removed: Persona[]
+  removed: PersonaFields[]
   /** The added personas, as the candidate declares them, in candidate order. */
   added: Persona[]
   /** The destructively modified personas, as the previous configuration declares them (the old half), in candidate order. */
-  destructiveOld: Persona[]
+  destructiveOld: PersonaFields[]
   /** The destructively modified personas, as the candidate declares them (the new half), in candidate order. */
   destructiveNew: Persona[]
   /** The personas modified in place, in candidate order. */
@@ -205,10 +205,10 @@ export interface CredentialsBrokenAtReconnect {
 export type CredentialsBrokenNowQuery = (key: string) => boolean | undefined
 
 /** Told of one persona's rejected lifecycle operation in a step. */
-export type ApplyPersonaFailure = (step: ApplyStepName, persona: Persona, err: unknown) => void
+export type ApplyPersonaFailure = (step: ApplyStepName, persona: PersonaFields, err: unknown) => void
 
 /** `config`'s persona with `key`; throws when there is none (a plan built from another configuration). */
-function personaByKey(config: PersonaConfig, key: string): Persona {
+function personaByKey(config: PersonaConfig, key: string): ConfiguredPersona {
   const persona = config.personas.find((p) => p.key === key)
   if (persona === undefined) throw new Error(`reload apply: the change plan names a persona key the configuration lacks`)
   return persona
@@ -221,21 +221,29 @@ function personaByKey(config: PersonaConfig, key: string): Persona {
  * a destructive modify from `previous`, everything else from `applied`). Pure.
  */
 export function applyStepInputs(plan: ValidChangePlan, previous: PersonaConfig, applied: PersonaConfig): ApplyStepInputs {
-  const credentials = plan.credentials.map((change) => ({ persona: personaByKey(applied, change.key), change }))
+  const supportedPair = (key: string) => {
+    const before = personaByKey(previous, key), persona = personaByKey(applied, key)
+    return isSupportedPersona(before) && isSupportedPersona(persona) ? { previous: before, persona } : undefined
+  }
+  const credentials = plan.credentials.flatMap(change => {
+    const pair = supportedPair(change.key)
+    return pair ? [{ persona: pair.persona, change }] : []
+  })
   return {
     previous,
     applied,
-    removed: plan.removed.map((p) => personaByKey(previous, p.key)),
-    added: plan.added.map((p) => personaByKey(applied, p.key)),
-    destructiveOld: plan.destructive.map((p) => personaByKey(previous, p.key)),
-    destructiveNew: plan.destructive.map((p) => personaByKey(applied, p.key)),
-    inPlace: plan.inPlace.map((p) => ({
-      persona: personaByKey(applied, p.key),
-      previous: personaByKey(previous, p.key),
-      settings: [...p.settings],
-    })),
-    credentials: credentials.filter((c) => c.change.credentialsBroken !== true),
-    credentialsBroken: credentials.filter((c) => c.change.credentialsBroken === true),
+    // Removal and destructive precedence retire the old life regardless of Agent refusal.
+    removed: plan.removed.map(p => personaByKey(previous, p.key)),
+    added: plan.added.map(p => personaByKey(applied, p.key)).filter(isSupportedPersona),
+    destructiveOld: plan.destructive.map(p => personaByKey(previous, p.key)),
+    destructiveNew: plan.destructive.map(p => personaByKey(applied, p.key)).filter(isSupportedPersona),
+    // Identity-preserving transitions involving refusal are owned by Task 3.
+    inPlace: plan.inPlace.flatMap(p => {
+      const pair = supportedPair(p.key)
+      return pair ? [{ ...pair, settings: [...p.settings] }] : []
+    }),
+    credentials: credentials.filter(c => c.change.credentialsBroken !== true),
+    credentialsBroken: credentials.filter(c => c.change.credentialsBroken === true),
   }
 }
 
@@ -247,10 +255,10 @@ export function applyStepInputs(plan: ValidChangePlan, previous: PersonaConfig, 
  * persona, in `personas` order, and the others still complete. Never rejects
  * (unless `onFailure` throws).
  */
-export async function fanOutPersonas(
-  personas: readonly Persona[],
-  operation: (persona: Persona) => Promise<unknown>,
-  onFailure: (persona: Persona, err: unknown) => void,
+export async function fanOutPersonas<T extends PersonaFields>(
+  personas: readonly T[],
+  operation: (persona: T) => Promise<unknown>,
+  onFailure: (persona: T, err: unknown) => void,
   keepGoing: () => boolean = () => true,
 ): Promise<void> {
   const settled = await Promise.allSettled(personas.map(async (persona) => {

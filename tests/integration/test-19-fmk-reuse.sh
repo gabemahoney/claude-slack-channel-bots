@@ -197,7 +197,7 @@ printf '{"bot_token": "%s", "app_token": "%s"}\n' \
 # channel choice with <prefix>_DELIVERY; other legs keep all.
 t19_persona_json() {
     local n="$1_NAME" cr="$1_CREDS" w="$1_WORK" c="$1_CFG" ch="$1_CHANNEL" delivery="$1_DELIVERY"
-    printf '{"name": "%s", "credentials_file": "%s", "working_directory": "%s", "claude_config_dir": "%s", "channels": [{"id": "%s", "delivery": "%s"}], "permission_prompts": "%s"}' \
+    printf '{"name": "%s", "agent": "claude", "credentials_file": "%s", "working_directory": "%s", "claude_config_dir": "%s", "channels": [{"id": "%s", "delivery": "%s"}], "permission_prompts": "%s"}' \
         "${!n}" "${!cr}" "${!w}" "${!c}" "${!ch}" "${!delivery:-all}" "${!ch}"
 }
 

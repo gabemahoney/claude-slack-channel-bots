@@ -1,3 +1,4 @@
+import { supportedPersonaFor } from './test-helpers/persona-config.ts'
 /** fault-route admission, startup capture and real SDK disconnect. */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
@@ -192,7 +193,7 @@ describe('production startup gate and transport lifecycle', () => {
   test('SDK DELETE removes only the selected session and schedules its normal recovery once', async () => {
     const restarts: Array<[string, string]> = []
     const recover = _buildRestartDisconnectedPersona({
-      getPersona: key => config.personas.find(p => p.key === key),
+      getPersona: key => supportedPersonaFor(config, key),
       scheduleRestart: (key, cwd) => { restarts.push([key, cwd]) },
       isShuttingDown: () => false, isTmuxUnavailable: () => false,
       isRetryArmed: () => false, isLatched: () => false, isWorkInFlight: () => false,

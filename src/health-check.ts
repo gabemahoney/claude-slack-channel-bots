@@ -40,7 +40,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-import type { PersonaConfig } from './config.ts'
+import { isSupportedPersona, type PersonaConfig } from './config.ts'
 import { setOutageFlag, clearOutageFlag, getOutageFlags } from './outage-state.ts'
 import { describeThrownValue } from './persona-connection-errors.ts'
 import {
@@ -239,7 +239,7 @@ export function buildPersonaWorkList(
   include?: (key: string) => boolean,
 ): Record<string, string> {
   return Object.fromEntries(
-    config.personas
+    config.personas.filter(isSupportedPersona)
       .filter((persona) => include === undefined || include(persona.key))
       .map((persona) => [persona.key, persona.working_directory]),
   )

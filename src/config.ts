@@ -37,7 +37,7 @@ import { homedir } from 'os'
 import { basename, dirname, isAbsolute, join, resolve } from 'path'
 
 import { jsonSyntaxErrorOffset, positionAt } from './json-position.ts'
-import { CLAUDE_PROFILE, isBridgeAgentDeclaration, sameAgentDeclaration, type SupportedAgent } from './agent-profiles.ts'
+import { CLAUDE_PROFILE, SUPPORTED_AGENTS, isSupportedAgent, type SupportedAgent } from './agent-profiles.ts'
 import {
   expandTilde as expandTildeWith,
   personaKey,
@@ -225,8 +225,18 @@ const MODEL_FORBIDDEN_CHAR_RE = /\p{Cc}/u
 /** The rejection of a persona `model` that is not a non-empty string free of control characters. */
 export const MODEL_INVALID_REASON = 'model must be a non-empty string with no control characters when set.'
 
-/** The fixed rejection for an unsupported bridge agent declaration; never includes its value. */
-export const BRIDGE_AGENT_INVALID_REASON = `agent: this release runs every Bot on Claude and accepts only "${CLAUDE_PROFILE.agent}".`
+/** Safe refusal reasons: callers never pass a rejected declaration. */
+export function missingPersonaAgentReason(): string {
+  const declarations = SUPPORTED_AGENTS.map(agent => `"agent": ${JSON.stringify(agent)}`)
+  const alternatives = declarations.length < 2
+    ? declarations.join('')
+    : `${declarations.slice(0, -1).join(', ')} or ${declarations.at(-1)}`
+  return `agent is required: add ${alternatives}. A persona started by an earlier release runs on Claude, so "agent": ${JSON.stringify(CLAUDE_PROFILE.agent)} keeps its conversation.`
+}
+
+export function unsupportedPersonaAgentReason(): string {
+  return `agent must name a supported agent: ${SUPPORTED_AGENTS.map(agent => JSON.stringify(agent)).join(', ')}.`
+}
 
 /** Default `reply_chunk_mode`: today's reply-tool default. */
 export const DEFAULT_REPLY_CHUNK_MODE: ReplyChunkMode = 'newline'
@@ -540,8 +550,8 @@ export interface PersonaInput {
   effort?: EffortLevel
   /** Whether the persona receives Reaction Notices, in both modes: per persona only, with no top-level value. Defaults to `true`. */
   reaction_notices?: boolean
-  /** Optional bridge metadata only: never defaulted, inherited or used to select a runtime agent. */
-  agent?: SupportedAgent
+  /** Required Agent declaration; never defaulted or inherited. */
+  agent: SupportedAgent
   /**
    * The persona's own Operator Prompt File, replacing the server-wide one for
    * this persona. Any string; `~` is expanded and the path made absolute as
@@ -589,7 +599,7 @@ export interface PersonaDm {
 }
 
 /** A resolved persona with defaults applied and settings inherited. */
-export interface Persona {
+export interface PersonaFields {
   /** Position of the entry in the file's `personas` array, for `personas[i]` in diagnostics. */
   index: number
   name: string
@@ -617,8 +627,6 @@ export interface Persona {
   effort?: EffortLevel
   /** The persona's own `reaction_notices`, `true` when unset. Never inherited. */
   reaction_notices: boolean
-  /** The validated bridge declaration, absent when omitted; has no runtime effect. */
-  agent?: SupportedAgent
   /**
    * Effective Operator Prompt File: the per-persona value, else the top-level
    * value, else absent. Absolute.
@@ -634,10 +642,34 @@ export interface Persona {
   own_settings: Readonly<Record<PersonaOwnSettingKey, boolean>>
 }
 
+/** A configured declaration eligible for service. */
+export interface Persona extends PersonaFields {
+  agentStatus: 'supported'
+  agent: SupportedAgent
+  refusal?: never
+}
+
+/** A configured identity retained without serving it or retaining its rejected Agent value. */
+export interface RefusedPersona extends PersonaFields {
+  agentStatus: 'refused'
+  agent?: never
+  refusal: { reason: 'missing' | 'unsupported'; message: string }
+}
+
+export type ConfiguredPersona = Persona | RefusedPersona
+
+export function isSupportedPersona(persona: ConfiguredPersona): persona is Persona {
+  return persona.agentStatus === 'supported'
+}
+
+export function isRefusedPersona(persona: ConfiguredPersona): persona is RefusedPersona {
+  return persona.agentStatus === 'refused'
+}
+
 /** Validated, fully-resolved persona configuration. */
 export interface PersonaConfig extends ServerSettings {
   /** In file order. */
-  personas: Persona[]
+  personas: ConfiguredPersona[]
   /**
    * The acknowledgement reactions' top-level defaults, with defaults applied:
    * each persona inherits them where its entry sets none (`Persona`).
@@ -926,7 +958,7 @@ export function resolveRealPathStrict(path: string, fs?: Partial<StrictRealPathF
  *   file (`PersonaConfigFs`); unset operations use the real file system.
  */
 export function credentialsFilesToProtect(
-  appliedPersonas: readonly Persona[],
+  appliedPersonas: readonly PersonaFields[],
   configPath: string,
   home?: string,
   fs?: Partial<PersonaConfigFs>,
@@ -1478,7 +1510,7 @@ function parsePersonaEntry(
   home: string,
   removedDestination?: (persona: Pick<Persona, 'name' | 'key' | 'credentials_file' | 'working_directory' | 'permission_prompts'>) => boolean,
   resetDestination?: (persona: Pick<Persona, 'name' | 'key' | 'credentials_file' | 'working_directory' | 'permission_prompts'>) => boolean,
-): Persona {
+): ConfiguredPersona {
   if (!isJsonObject(raw)) {
     throw ruleError(PERSONA_RULE_STYLE, `personas[${index}] must be a JSON object, got ${jsonTypeName(raw)}.`)
   }
@@ -1526,9 +1558,8 @@ function parsePersonaEntry(
   const trustedMissingDestination = removedDestination?.(destinationDeclaration) === true || resetDestination?.(destinationDeclaration) === true
   checkPersonaCrossSettings({ destination: permission_prompts, channels, dm }, style, trustedMissingDestination)
   const agent = raw['agent']
-  if (!isBridgeAgentDeclaration(agent)) throw ruleError(style, BRIDGE_AGENT_INVALID_REASON)
 
-  return {
+  const fields: PersonaFields = {
     index,
     name,
     key: personaKey(name),
@@ -1542,13 +1573,18 @@ function parsePersonaEntry(
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort: effort as EffortLevel } : {}),
     reaction_notices: (ownReactionNotices as boolean | undefined) ?? true,
-    ...(sameAgentDeclaration(agent, undefined) ? {} : { agent }),
     ...(append_system_prompt_file !== undefined ? { append_system_prompt_file } : {}),
     system_prompt_mode: (ownPromptMode as string | undefined) ?? inherited.system_prompt_mode,
     queued_ack_reaction: (ownQueuedAck as PersonaReaction | undefined) ?? inherited.queued_ack_reaction,
     ack_reaction: (ownAck as PersonaReaction | undefined) ?? inherited.ack_reaction,
     own_settings: ownSettingsOf(raw),
   }
+  if (Object.hasOwn(raw, 'agent') && isSupportedAgent(agent)) {
+    return { ...fields, agentStatus: 'supported', agent }
+  }
+  const reason = Object.hasOwn(raw, 'agent') ? 'unsupported' : 'missing'
+  const message = ruleError(style, reason === 'missing' ? missingPersonaAgentReason() : unsupportedPersonaAgentReason()).message
+  return { ...fields, agentStatus: 'refused', refusal: { reason, message } }
 }
 
 // ---------------------------------------------------------------------------
@@ -1556,7 +1592,7 @@ function parsePersonaEntry(
 // ---------------------------------------------------------------------------
 
 /** `personas[i]` plus the persona reference, naming the other persona in a cross-persona error. */
-function renderIndexedPersonaRef(persona: Persona): string {
+function renderIndexedPersonaRef(persona: PersonaFields): string {
   return `personas[${persona.index}] ${renderPersonaRef(persona.name, persona.key)}`
 }
 
@@ -1568,7 +1604,7 @@ const UNIQUE_NAMES_HINT = 'Persona names and keys must be unique.'
  * Compared by exact string equality. Names are JSON-quoted; keys are bare
  * (they are drawn from `a-z0-9_` only).
  */
-function describeNameKeyCollision(earlier: Persona, later: Persona): string | undefined {
+function describeNameKeyCollision(earlier: PersonaFields, later: PersonaFields): string | undefined {
   const other = renderIndexedPersonaRef(earlier)
   if (later.name === earlier.name) {
     return `name ${JSON.stringify(later.name)} is duplicated: ${other} has the same name. ${UNIQUE_NAMES_HINT}`
@@ -1596,7 +1632,7 @@ function describeNameKeyCollision(earlier: Persona, later: Persona): string | un
  * a shared key, then the later name equal to the earlier key, then the later
  * key equal to the earlier name. No file-system access.
  */
-function checkUniqueNamesAndKeys(personas: readonly Persona[]): void {
+function checkUniqueNamesAndKeys(personas: readonly PersonaFields[]): void {
   personas.forEach((later, j) => {
     for (const earlier of personas.slice(0, j)) {
       const collision = describeNameKeyCollision(earlier, later)
@@ -1694,7 +1730,7 @@ export function prefixRelatedKeysReason(
  * `suggestNonPrefixingName` finds one against every other persona in
  * `personas`.
  */
-function describePrefixRelatedKeys(earlier: Persona, later: Persona, personas: readonly Persona[]): string {
+function describePrefixRelatedKeys(earlier: PersonaFields, later: PersonaFields, personas: readonly PersonaFields[]): string {
   const other = renderIndexedPersonaRef(earlier)
   const laterIsLonger = later.key.startsWith(earlier.key)
   const [shorter, longer] = laterIsLonger ? [earlier, later] : [later, earlier]
@@ -1726,7 +1762,7 @@ function describePrefixRelatedKeys(earlier: Persona, later: Persona, personas: r
  * and a start, and a record that has it (written before this rule) stops the
  * start like any invalid record. No file-system access.
  */
-function checkPrefixRelatedKeys(personas: readonly Persona[]): void {
+function checkPrefixRelatedKeys(personas: readonly PersonaFields[]): void {
   personas.forEach((later, j) => {
     for (const earlier of personas.slice(0, j)) {
       if (!personaKeysPrefixRelated(earlier.key, later.key)) continue
@@ -1750,8 +1786,8 @@ type UniquePersonaPathSetting = (typeof UNIQUE_PERSONA_PATH_SETTINGS)[number]
  * show both and the shared real path. Paths are the one value these errors
  * echo: they have already passed the persona path rule.
  */
-function rejectSharedRealPath(personas: readonly Persona[], setting: UniquePersonaPathSetting): void {
-  const firstByRealPath = new Map<string, Persona>()
+function rejectSharedRealPath(personas: readonly PersonaFields[], setting: UniquePersonaPathSetting): void {
+  const firstByRealPath = new Map<string, PersonaFields>()
   for (const persona of personas) {
     const path = persona[setting]
     const realPath = resolveRealPath(path)
@@ -1784,7 +1820,7 @@ function rejectSharedRealPath(personas: readonly Persona[], setting: UniquePerso
  * creates or writes a file. Kept as its own step so a start from the record
  * can treat these collisions differently without restructuring the loader.
  */
-function checkRealPathCollisions(personas: readonly Persona[]): void {
+function checkRealPathCollisions(personas: readonly PersonaFields[]): void {
   for (const setting of UNIQUE_PERSONA_PATH_SETTINGS) rejectSharedRealPath(personas, setting)
 }
 

@@ -4,6 +4,8 @@
 # /ci. Each case is materialized from tests/fixtures/shared-channel-upgrade/
 # by the fixture entry, with its own state directory, home and personas
 # (`${SCENARIO_TAG}_<letter>_<name>`); restarts reopen that same state.
+# Current-release working copies explicitly declare Claude; frozen 0.18.0
+# references and integrity pins remain historical. This checks mode compatibility.
 # The new release reads only the prepared baseline: the preserved 0.18.0
 # references stay manual reference, checked first with 0.18.0's own loader
 # and parsers (the published tarball in the image, installed as test-40 does).
@@ -149,7 +151,7 @@ assert_stopped() {
         wait_until 30 "$1: a bot session is still running before preparation" no_session "${key}"
     done
 }
-# prepare_case <case> <letter> <dir> [<materialize arg>...]: materialize into
+# prepare_case <case> <letter> <dir> [<materialize arg>...]: materialize --current-release into
 # a fresh state dir and home, write each credentials file with a fake token,
 # check every 0.18.0 reference with 0.18.0's own code and record the
 # references' bytes and dates.
@@ -166,11 +168,11 @@ prepare_case() {
     LOG="${SLACK_STATE_DIR}/server.log"
     CASE_HOME="${CASE_DIR}/home"
     out="${EVIDENCE}/$3-materialize.out"
-    bun --no-install "${CASE_ENTRY}" materialize --case "${CASE}" --root "${CASE_DIR}" \
+    bun --no-install "${CASE_ENTRY}" materialize --current-release --case "${CASE}" --root "${CASE_DIR}" \
         --state-dir "${SLACK_STATE_DIR}" --home "${CASE_HOME}" --persona-prefix "${SCENARIO_TAG}_${LETTER}_" \
         --setting bind=127.0.0.1 --setting "port=${SCENARIO_PORT}" --setting health_check_interval=0 \
         --setting session_restart_delay=0 --setting exit_timeout=5 --setting "mcp_config_path=${MCP_CONFIG}" \
-        "${@:4}" > "${out}" || fail "${CASE}: materialize refused"
+        "${@:4}" > "${out}" || fail "${CASE}: materialize --current-release refused"
     P=(); REFERENCE_DIR=''
     while read -r kind first rest; do
         case "${kind}" in

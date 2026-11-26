@@ -1,3 +1,7 @@
+import { setPersonaEligibilityQuery, OWN_ROW_READ_SKIPPED, OWN_ROW_STATUS_SKIPPED } from '../src/session-manager.ts'
+import { isSupportedPersona } from '../src/config.ts'
+import { refusePersona } from './test-helpers/persona-config.ts'
+import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
 import { REPLY_TOOL_PREALLOWED_LABEL } from '../src/reply-reminder.ts'
 import { makePendingRowModel, PENDING_ROW_MODEL_NO_ROW, judgeNotJudged } from './test-helpers/pending-row-model.ts'
@@ -59,7 +63,7 @@ import {
   ErrTmuxNotAvailable,
   ErrTmuxSessionCreate
 } from '../src/agent-director-errors.ts'
-import { getFailureCount, recordFailure } from '../src/backoff.ts'
+import { getFailureCount, recordFailure, isAtCap } from '../src/backoff.ts'
 import {
   describeKillOutcome,
   KILL_OUTCOME_KILLED,
@@ -320,6 +324,8 @@ import {
 } from './test-helpers/credentials.ts'
 import { DEAD_EVIDENCE_OF } from './test-helpers/dead-evidence.ts'
 import { createFakeClock, type FakeClock } from './test-helpers/fake-clock.ts'
+import { LIVE_ROW_READ_REFUSED, LIVE_ROW_RUN_MARKED_MISSING } from '../src/live-row-sequence.ts'
+import { OLD_LIFE_WAIT_SITE } from '../src/old-life-wait.ts'
 import { lineParts } from './test-helpers/line-parts.ts'
 import {
   absentRow,
@@ -434,7 +440,7 @@ let fixtureDir: string
 function personaOf(config: PersonaConfig, key: string): Persona {
   const persona = config.personas.find((p) => p.key === key)
   if (!persona) throw new Error(`test fixture has no persona with key ${key}`)
-  return persona
+  return requireSupportedPersona(persona)
 }
 
 /**
@@ -981,7 +987,7 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     const stateDir = fixtureSubdir(join('home', '.claude', 'channels', 'slack'))
     const cfg = resolvePersonaConfig(makePersonaConfigInput({}, fixtureDir), stateDir, home, { env: {} })
 
-    await spawnForPersona(cfg.personas[0]!, cfg)
+    await spawnForPersona(requireSupportedPersona(cfg.personas[0]), cfg)
 
     const crontab = spawnCalls[0].extra_env?.['CSCB_CRONTABLE_PATH']
     expect(crontab).toBe(join(home, '.config', 'claude-slack-channel-bots', 'crontab'))
@@ -1023,7 +1029,7 @@ describe('spawnForPersona: config_dir label', () => {
   async function spawnAll(cfg: PersonaConfig): Promise<Map<string, import('agent-director').SpawnParams>> {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     installStub({ spawnCalls })
-    for (const persona of cfg.personas) await spawnForPersona(persona, cfg)
+    for (const persona of cfg.personas) await spawnForPersona(requireSupportedPersona(persona), cfg)
     return new Map(spawnCalls.map((p) => [String(p.instance_id).slice('cscb_'.length), p]))
   }
 
@@ -3403,6 +3409,70 @@ function sweepKillFailedEntry(
 
 describe('reconcileOrphans: Light Rows get their sweep details from Full Rows', () => {
   afterEach(recoveryAfterEach)
+
+  test.each(['waiting', 'pending', 'ended'])('refused %s rows are kept before staging, including wrong labels and strays', async state => {
+    const { h, p, b } = buildRecoveryCase()
+    const own = harnessRow(h, harnessPersona(h, p), { state })
+    const sibling = harnessRow(h, harnessPersona(h, b), { state: 'ended' })
+    const config = { ...h.config, personas: [refusePersona(harnessPersona(h, p)), harnessPersona(h, b)] }
+    const rows = [own, { ...own, labels: { service: 'cscb', persona: 'wrong' } },
+      { ...own, labels: { service: 'cscb' } }, { ...own, instance_id: 'refused-stray' }, sibling]
+    h.script({ listResult: { spawns: rows.map(row => cannedListRow(row, 'light')) }, getFn: () => sibling })
+    const order = recordCallOrder(h)
+    expect(await reconcileOrphans(config, h.killRetryClock)).toEqual(sweepResult({ listed: 5, kept: 5 }))
+    expect(order).toEqual(['list', 'get'])
+    expect(h.stub.calls.getCalls).toEqual([{ instance_id: sibling.instance_id }])
+    expect(h.stub.calls.killCalls).toEqual([])
+    expect(h.oldLifeHolds.holdOf(own.instance_id)).toBeUndefined()
+    expect(h.latch.isLatched(p)).toBe(false)
+    expect(h.startupErrors()).toEqual([])
+    assertNoLeak({ calls: h.stub.calls, errors: h.errors })
+  })
+
+  test.each(['ids', 'unverified_ids'] as const)('post-kill sweep %s cannot read or retire a refused own row', async placement => {
+    const { h, p, b } = buildRecoveryCase()
+    const own = harnessRow(h, harnessPersona(h, p), {})
+    const sibling = harnessRow(h, harnessPersona(h, b), { cwd: h.home })
+    const config = { ...h.config, personas: [refusePersona(harnessPersona(h, p)), harnessPersona(h, b)] }
+    h.script({ listResult: { spawns: [own, sibling].map(row => cannedListRow(row, 'light')) },
+      getFn: () => sibling,
+      findMissingResult: cannedFindMissing({ rows: { [own.instance_id]: placement, [sibling.instance_id]: 'ids' } }) })
+    const order = recordCallOrder(h)
+    expect(await reconcileOrphans(config, h.killRetryClock)).toEqual(sweepResult({ listed: 2, kept: 1, killed: 1 }))
+    expect(order).toEqual(['list', 'get', 'kill', 'findMissing'])
+    expect(h.stub.calls.getCalls).toEqual([{ instance_id: sibling.instance_id }])
+    expect(h.stub.calls.killCalls).toEqual([{ instance_id: sibling.instance_id }])
+    expect(h.oldLifeHolds.holdOf(own.instance_id)).toBeUndefined()
+    expect(h.latch.isLatched(p)).toBe(false)
+    expect(h.startupErrors()).toEqual([])
+    assertNoLeak({ calls: h.stub.calls, errors: h.errors })
+  })
+
+  test('persistence safeguard excludes refused roots and own rows, including an all-refused startup', async () => {
+    const { h, p, b } = buildRecoveryCase()
+    const a = refusePersona(harnessPersona(h, p)), peer = harnessPersona(h, b)
+    const notices: unknown[] = [], errors: unknown[] = []
+    h.script({ getFn: () => errSpawnNotFound() })
+    const options = { home: h.home, readMountinfo: () => '', recordStartupError: (...args: unknown[]) => { errors.push(args) } }
+    await runJsonlPersistenceSafeguard({ ...h.config, personas: [a, peer] }, (...args) => { notices.push(args) }, options)
+    expect(h.stub.calls.getCalls).toEqual([{ instance_id: personaInstanceId(b) }])
+    h.stub.calls.getCalls.length = 0
+    await runJsonlPersistenceSafeguard({ ...h.config, personas: [a, refusePersona(peer)] }, (...args) => { notices.push(args) }, options)
+    expect(h.stub.calls.getCalls).toEqual([])
+    expect(notices).toEqual([])
+    assertNoLeak({ errors, notices })
+  })
+
+  test('key-based launch refuses an applied declaration before AD and local preparation', async () => {
+    const { h, p, b } = buildRecoveryCase()
+    const config = { ...h.config, personas: [refusePersona(harnessPersona(h, p)), harnessPersona(h, b)] }
+    const order = recordCallOrder(h)
+    expect(await launchSession(p, config)).toBe('skipped')
+    expect(order).toEqual([])
+    expect(h.startupErrors()).toEqual([])
+    expect(h.latch.isLatched(p)).toBe(false)
+  })
+
 
   test.each(['ended', 'missing'])('a kept %s pre-persona row is never named by get', async (state) => {
     const { h, p } = buildRecoveryCase()
@@ -15406,6 +15476,90 @@ const UNUSABLE_STATUS_SITES: readonly StatusSite[] = [
   },
 ]
 
+describe('eligibility loss during an own-row read is an uncounted skip', () => {
+  afterEach(() => { setPersonaEligibilityQuery(undefined); recoveryAfterEach() })
+
+  function accounting(h: RecoveryHarness, key: string) {
+    return {
+      failures: getFailureCount(key), capped: isAtCap(key, RESTART_FAILURE_CAP), capNotices: [...h.capReached],
+      flags: [...getOutageFlags(key)], notices: [...h.notices], outages: [...h.outageNotices],
+      episodes: [...h.episodeNotices], triggers: [...h.triggers], stops: [...h.stops],
+      timers: h.clock.pending(), armed: h.controller.isArmed(key),
+    }
+  }
+
+  test.each([['get', 'row'], ['get', 'error'], ['status', 'row'], ['status', 'error']] as const)('%s settles with %s after refusal: no row/failure classification, counter reset, cap, outage or retry change', async (verb, answer) => {
+    const { h, p, b } = buildRecoveryCase()
+    let applied: PersonaConfig = h.config
+    setPersonaEligibilityQuery(key => applied.personas.some(persona => persona.key === key && isSupportedPersona(persona)))
+    for (let n = 0; n < RESTART_FAILURE_CAP - 1; n++) recordFailure(p)
+    setOutageFlag(p, 'tmux-unavailable')
+    h.script({ getResult: harnessRow(h, harnessPersona(h, p), { state: 'waiting' }), statusResult: cannedStatusResult({ state: 'waiting' }) })
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    if (verb === 'get') {
+      const get = h.stub.client.get.bind(h.stub.client)
+      h.stub.client.get = async params => {
+        const row = await get(params)
+        entered.resolve(); await release.promise
+        if (answer === 'error') throw errConfigMalformed('get')
+        return row
+      }
+    } else {
+      const status = h.stub.client.status.bind(h.stub.client)
+      h.stub.client.status = async params => {
+        const row = await status(params)
+        entered.resolve(); await release.promise
+        if (answer === 'error') throw errConfigMalformed('status')
+        return row
+      }
+    }
+    const before = accounting(h, p)
+    const pending = verb === 'get' ? readPersonaOwnRow(p, STATUS_READ_SITE) : readPersonaOwnRowStatus(p, STATUS_READ_SITE)
+    await entered.promise
+    applied = { ...h.config, personas: [refusePersona(harnessPersona(h, p)), harnessPersona(h, b)] }
+    release.resolve()
+    expect(await pending).toEqual({ kind: verb === 'get' ? OWN_ROW_READ_SKIPPED : OWN_ROW_STATUS_SKIPPED })
+    expect(accounting(h, p)).toEqual(before)
+    expect(h.stub.callCount()).toBe(1)
+    // No second named read at entry once the key is already refused.
+    expect(await readPersonaOwnRow(p, STATUS_READ_SITE)).toEqual({ kind: OWN_ROW_READ_SKIPPED })
+    expect(await readPersonaOwnRowStatus(p, STATUS_READ_SITE)).toEqual({ kind: OWN_ROW_STATUS_SKIPPED })
+    expect(h.stub.callCount()).toBe(1)
+    expect(await h.launch(b)).toEqual({ key: b, action: 'spawned' })
+    expect([getFailureCount(p), isAtCap(p, RESTART_FAILURE_CAP), [...getOutageFlags(p)], h.controller.isArmed(p)])
+      .toEqual([before.failures, before.capped, before.flags, before.armed])
+  })
+
+  test('a restart collision get loses eligibility one failure below the cap: launch-skipped, with no counted failure, cap notice or retry', async () => {
+    const { h, p, b } = buildRecoveryCase()
+    let applied: PersonaConfig = h.config
+    setPersonaEligibilityQuery(key => applied.personas.some(persona => persona.key === key && isSupportedPersona(persona)))
+    for (let n = 0; n < RESTART_FAILURE_CAP - 1; n++) recordFailure(p)
+    h.script({ ...collided(h, harnessPersona(h, p), { state: 'ended' }), statusResult: cannedStatusResult({ state: 'ended' }) })
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    const get = h.stub.client.get.bind(h.stub.client)
+    h.stub.client.get = async params => {
+      const row = await get(params)
+      entered.resolve(); await release.promise
+      return row
+    }
+    const before = accounting(h, p)
+    const pending = runRestartRetry(p, harnessPersona(h, p).working_directory, () => false)
+    await entered.promise
+    applied = { ...h.config, personas: [refusePersona(harnessPersona(h, p)), harnessPersona(h, b)] }
+    release.resolve()
+    expect(await pending).toBe(RESTART_OUTCOME_LAUNCH_SKIPPED)
+    expect(accounting(h, p)).toEqual(before)
+    expect(h.stub.calls.spawnCalls).toHaveLength(1)
+    expect(h.stub.calls.getCalls).toEqual([{ instance_id: personaInstanceId(p) }])
+    expect([h.stub.calls.resumeCalls, h.stub.calls.killCalls, h.stub.calls.sendKeysCalls]).toEqual([[], [], []])
+    expect(await launchSession(p, h.config)).toBe('skipped')
+    expect(accounting(h, p)).toEqual(before)
+    h.script({})
+    expect(await h.launch(b)).toEqual({ key: b, action: 'spawned' })
+  })
+})
+
 describe('the shared own-row status read, and an UNUSABLE NAME answer at each of its sites', () => {
   afterEach(recoveryAfterEach)
 
@@ -21869,6 +22023,147 @@ describe('(): buildOldLifeWaitDeps reads the old id, with the shared own-row rea
     const deps = buildOldLifeWaitDeps({ target: { instanceId: PRE_PERSONA_ID, oldKey: PRE_PERSONA_ID }, record: createOldLifeWaitRecord(), clock: h.clock, log: () => {} })
 
     expect([h.latch.isLatched(p), deps.isLatched(PRE_PERSONA_ID)]).toEqual([true, false])
+  })
+})
+
+describe('old-life sweep authority survives refusal only for its captured target', () => {
+  afterEach(() => {
+    setPersonaEligibilityQuery(undefined)
+    expect(recoveryHarness?.clock.pendingCount() ?? 0).toBe(0)
+    recoveryAfterEach()
+  })
+
+  function oldLifeDeps(h: RecoveryHarness, key: string) {
+    return buildOldLifeWaitDeps({
+      target: { instanceId: personaInstanceId(key), oldKey: key },
+      record: createOldLifeWaitRecord(), clock: h.clock, log: line => h.lines.push(line),
+    })
+  }
+
+  function sweepEndedLine(hold: OldLifeHold): string {
+    return oldLifeHoldEndedLine(hold, OLD_LIFE_HOLD_END_FIND_MISSING_IDS, findMissingRunReadName(OLD_LIFE_WAIT_SITE, true))
+  }
+
+  test.each([
+    ['already refused before the sweep', 'failed'],
+    ['refused while the sweep is held', 'later-life'],
+  ] as const)('%s: ids ends the hold before a following %s get', async (timing, following) => {
+    const { h, p, b } = buildRecoveryCase()
+    const id = personaInstanceId(p)
+    // A destructive edit left P's old row holding the directory B now needs.
+    const oldHold = beginApplyHold(h, p, b)
+    let applied: PersonaConfig = h.config
+    setPersonaEligibilityQuery(key => applied.personas.some(persona => persona.key === key && isSupportedPersona(persona)))
+    const refuse = () => { applied = { ...h.config, personas: [refusePersona(harnessPersona(h, p)), harnessPersona(h, b)] } }
+    if (following === 'failed') refuse()
+    const deps = oldLifeDeps(h, p)
+    const held = holdFindMissing(h.stub.client)
+    const run = deps.runFindMissing(p, id, 'waiting')
+    try {
+      await held.entered()
+      expect(h.oldLifeHolds.snapshot()).toEqual([oldHold])
+      expect(oldLifeHeldDirectory(harnessPersona(h, b).working_directory)?.instanceIds).toEqual([id])
+      if (following === 'later-life') refuse()
+      held.release(cannedFindMissing({ rows: { [id]: 'ids' } }))
+      expect(await run).toBe(LIVE_ROW_RUN_MARKED_MISSING)
+    } finally { held.releaseAll(); await run }
+
+    expect(held.calls).toEqual([{}])
+    expect(h.stub.calls.getCalls).toEqual([])
+    expect(h.oldLifeHolds.snapshot()).toEqual([])
+    expect(oldLifeHeldDirectory(harnessPersona(h, b).working_directory)).toBeUndefined()
+    expect(holdEndedLines(h)).toEqual([sweepEndedLine(oldHold)])
+
+    // Neither this failure nor a later live row can be the evidence that
+    // ended the hold; in particular the later cwd must not re-point it.
+    const failure = errTmuxUnresponsive('get')
+    const later = harnessRow(h, harnessPersona(h, p), { state: 'working', session_id: 'later-life', cwd: h.home })
+    h.script(following === 'failed' ? { getError: failure } : { getResult: later })
+    expect(await deps.readRow(p, `persona=${p}`)).toEqual(following === 'failed'
+      ? { kind: LIVE_ROW_READ_REFUSED, error: failure }
+      : { kind: LIVE_ROW_READ_ROW, row: later })
+    expect(h.stub.calls.getCalls).toEqual([{ instance_id: id }])
+    expect(h.oldLifeHolds.snapshot()).toEqual([])
+    expect(holdEndedLines(h)).toEqual([sweepEndedLine(oldHold)])
+    expect([h.stub.calls.spawnCalls, h.stub.calls.resumeCalls, h.stub.calls.killCalls, h.stub.calls.statusCalls, h.triggers]).toEqual([[], [], [], [], []])
+  })
+
+  test('an unrelated refused id in the same sweep keeps its hold and receives no post-sweep read exemption', async () => {
+    const { h, p, b } = buildRecoveryCase({ personas: [{ name: 'P' }, { name: 'B' }, { name: 'C' }] })
+    const c = h.keys[2]!, id = personaInstanceId(p), otherId = personaInstanceId(c)
+    const targetHold = beginApplyHold(h, p, b), otherHold = beginApplyHold(h, c)
+    const applied: PersonaConfig = { ...h.config, personas: h.config.personas.map(persona => persona.key === b ? persona : refusePersona(persona)) }
+    setPersonaEligibilityQuery(key => applied.personas.some(persona => persona.key === key && isSupportedPersona(persona)))
+    const deps = oldLifeDeps(h, p)
+    const atReads: Array<{ id: string; holds: readonly OldLifeHold[] }> = []
+    h.script({
+      findMissingResult: cannedFindMissing({ rows: { [id]: 'ids', [otherId]: 'ids', [personaInstanceId(b)]: 'unverified_ids' } }),
+      getFn: params => {
+        atReads.push({ id: params.instance_id, holds: h.oldLifeHolds.snapshot() })
+        return harnessRow(h, harnessPersona(h, params.instance_id === id ? p : b), {
+          state: 'working', session_id: 'later-life', cwd: h.home,
+        })
+      },
+    })
+    expect(await deps.runFindMissing(p, id, 'waiting')).toBe(LIVE_ROW_RUN_MARKED_MISSING)
+    expect(h.oldLifeHolds.snapshot()).toEqual([otherHold])
+    expect(holdEndedLines(h)).toEqual([sweepEndedLine(targetHold)])
+    expect(atReads).toEqual([{ id: personaInstanceId(b), holds: [otherHold] }])
+
+    // A subsequent, consistent result moves only C to unverified_ids,
+    // which actually enters the post-sweep reader's selection boundary.
+    h.script({ findMissingResult: cannedFindMissing({ rows: { [id]: 'ids', [otherId]: 'unverified_ids', [personaInstanceId(b)]: 'unverified_ids' } }) })
+    expect(await deps.runFindMissing(p, id, 'waiting')).toBe(LIVE_ROW_RUN_MARKED_MISSING)
+    expect(h.stub.calls.getCalls).toEqual([{ instance_id: personaInstanceId(b) }, { instance_id: personaInstanceId(b) }])
+    expect(await deps.readRow(p, `persona=${p}`)).toMatchObject({ kind: LIVE_ROW_READ_ROW, row: { state: 'working', session_id: 'later-life', cwd: h.home } })
+    expect(atReads).toEqual([
+      { id: personaInstanceId(b), holds: [otherHold] }, { id: personaInstanceId(b), holds: [otherHold] }, { id, holds: [otherHold] },
+    ])
+    expect(h.stub.calls.findMissingCalls).toEqual([{}, {}])
+    expect(h.stub.calls.getCalls).toEqual([{ instance_id: personaInstanceId(b) }, { instance_id: personaInstanceId(b) }, { instance_id: id }])
+    expect(h.oldLifeHolds.snapshot()).toEqual([otherHold])
+    expect(holdEndedLines(h)).toEqual([sweepEndedLine(targetHold)])
+    expect([h.stub.calls.spawnCalls, h.stub.calls.resumeCalls, h.stub.calls.killCalls, h.stub.calls.statusCalls, h.triggers]).toEqual([[], [], [], [], []])
+  })
+
+  test.each(['ordinary', 'startup'] as const)('%s sweep preserves a refused hold; only a later explicitly authorized old-life sweep ends it', async entry => {
+    const { h, p, b } = buildRecoveryCase()
+    const id = personaInstanceId(p), oldHold = beginApplyHold(h, p)
+    const own = harnessRow(h, harnessPersona(h, p), { state: 'waiting' })
+    const sibling = harnessRow(h, harnessPersona(h, b), { cwd: h.home })
+    const applied: PersonaConfig = { ...h.config, personas: [refusePersona(harnessPersona(h, p)), harnessPersona(h, b)] }
+    // Startup's explicit protected-ID set must win even over a permissive
+    // injected query; ordinary sweeps use the current eligibility query.
+    let permissive = entry === 'startup'
+    setPersonaEligibilityQuery(key => permissive || applied.personas.some(persona => persona.key === key && isSupportedPersona(persona)))
+    h.script({
+      listResult: { spawns: [own, sibling].map(row => cannedListRow(row, 'light')) },
+      getFn: () => sibling,
+      findMissingResult: cannedFindMissing({ rows: { [id]: 'ids', [sibling.instance_id]: 'ids' } }),
+    })
+    if (entry === 'startup') {
+      expect(await reconcileOrphans(applied, h.killRetryClock)).toEqual(sweepResult({ listed: 2, kept: 1, killed: 1 }))
+    } else await sweepDeadTmuxChannel(b, 'dead-session')
+    expect(h.stub.calls.findMissingCalls).toEqual([{}])
+    expect(h.stub.calls.getCalls).toEqual(entry === 'startup' ? [{ instance_id: sibling.instance_id }] : [])
+    expect(h.stub.calls.killCalls).toEqual(entry === 'startup' ? [{ instance_id: sibling.instance_id }] : [])
+    expect(h.oldLifeHolds.snapshot()).toEqual([oldHold])
+    const priorEndLines = holdEndedLines(h)
+    expect(priorEndLines).not.toContain(sweepEndedLine(oldHold))
+
+    permissive = false
+    const deps = oldLifeDeps(h, p)
+    expect(await deps.runFindMissing(p, id, 'waiting')).toBe(LIVE_ROW_RUN_MARKED_MISSING)
+    expect(h.stub.calls.findMissingCalls).toEqual([{}, {}])
+    expect(h.oldLifeHolds.snapshot()).toEqual([])
+    expect(holdEndedLines(h)).toEqual([...priorEndLines, sweepEndedLine(oldHold)])
+    const failure = errTmuxUnresponsive('get')
+    h.script({ getFn: () => failure })
+    expect(await deps.readRow(p, `persona=${p}`)).toEqual({ kind: LIVE_ROW_READ_REFUSED, error: failure })
+    expect(h.oldLifeHolds.snapshot()).toEqual([])
+    expect(holdEndedLines(h)).toEqual([...priorEndLines, sweepEndedLine(oldHold)])
+    expect(h.stub.calls.getCalls).toEqual([...(entry === 'startup' ? [{ instance_id: sibling.instance_id }] : []), { instance_id: id }])
+    expect([h.stub.calls.spawnCalls, h.stub.calls.resumeCalls, h.stub.calls.statusCalls, h.triggers]).toEqual([[], [], [], []])
   })
 })
 

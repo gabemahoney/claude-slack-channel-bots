@@ -138,6 +138,42 @@ const STARTUP_ERRORS_SRC = resolve(import.meta.dir, '..', 'src', 'startup-errors
 /** The log file's name inside its directory. */
 const LOG_NAME = 'startup-errors.log'
 
+import { appendFileSync } from 'node:fs'
+import { parsePersonaConfigBytes, isRefusedPersona } from '../src/config.ts'
+import { reportRefusedPersonas } from '../src/persona-start.ts'
+import { PERSONA_AGENT_REFUSED, personaAgentRefusedLogLine } from '../src/persona-diagnostics.ts'
+import { makePersona } from './test-helpers/persona-config.ts'
+
+test('process startup records each refusal once through the real writer and the normal log sink', () => {
+  const missing: Record<string, unknown> = { ...makePersona({ name: 'missing' }, root) }
+  delete missing.agent
+  const input = { personas: [
+    makePersona({ name: 'supported' }, root),
+    missing,
+    { ...makePersona({ name: 'unsupported' }, root), agent: LEAK_SENTINEL },
+  ] }
+  const config = parsePersonaConfigBytes(Buffer.from(JSON.stringify(input)), join(stateDir, 'config.json'), stateDir, { home })
+  const messages = config.personas.filter(isRefusedPersona).map(p => p.refusal.message)
+  // A later process start repeats reporting once, in its own log directory.
+  for (const start of ['first', 'second']) {
+    const directory = join(logDir, start)
+    mkdirSync(directory, { recursive: true })
+    const normalLog = join(directory, 'server.log')
+    const writes: Array<[string, string]> = []
+    const realWriter = recorderInto(directory)
+    reportRefusedPersonas(config.personas, line => appendFileSync(normalLog, line + '\n'), (kind, message) => {
+      writes.push([kind, message])
+      realWriter(kind, message)
+    })
+    expect(writes).toEqual(messages.map(message => [PERSONA_AGENT_REFUSED, message]))
+    expect(readFileSync(normalLog, 'utf8').trimEnd().split('\n')).toEqual(messages.map(personaAgentRefusedLogLine))
+    const entries = readStartupEntries(directory)
+    expect(entries.map(e => e.classLabel)).toEqual(messages.map(() => PERSONA_AGENT_REFUSED))
+    for (const [i, message] of messages.entries()) expect(entries[i]!.text).toContain(message)
+    assertNoLeak({ config, writes, entries, normalLog: writtenFile(normalLog), startupLog: writtenFile(join(directory, LOG_NAME)) })
+  }
+})
+
 /** An entry message spread over lines, as a failure line followed by an alert is. */
 const MESSAGE = 'first line\nsecond line\r\nthird line\rfourth line'
 

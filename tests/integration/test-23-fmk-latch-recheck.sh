@@ -307,7 +307,7 @@ write_personas_config() {
     for key in "$@"; do
         personas="$(jq -c --arg n "${PERSONA_NAME[${key}]}" --arg c "${PERSONA_CREDS[${key}]}" \
             --arg w "${PERSONA_WORK[${key}]}" --arg ch "${PERSONA_CHANNEL[${key}]}" \
-            '. + [{name: $n, credentials_file: $c, working_directory: $w,
+            '. + [{name: $n, agent: "claude", credentials_file: $c, working_directory: $w,
                    channels: [{id: $ch, delivery: "all"}], permission_prompts: $ch}]' <<< "${personas}")" \
             || fail "config: jq could not add persona ${key}"
     done

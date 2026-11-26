@@ -1817,6 +1817,7 @@ write_persona_config() {
   "personas": [
     {
       "name": "${ALPHA}",
+      "agent": "claude",
       "credentials_file": "${ALPHA_CREDS}",
       "working_directory": "${ALPHA_DIR}",
       "stop_hook_bootstrap": false,
@@ -1833,6 +1834,7 @@ write_persona_config() {
     },
     {
       "name": "${BRAVO}",
+      "agent": "claude",
       "credentials_file": "${BRAVO_CREDS}",
       "working_directory": "${BRAVO_DIR}",
       "stop_hook_bootstrap": false,

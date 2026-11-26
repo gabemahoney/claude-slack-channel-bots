@@ -45,7 +45,7 @@ import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isRealHome } from './host-safe-env.ts'
-import type { DeliveryMode, PersonaConfigInput, PersonaInput } from '../../src/config.ts'
+import type { DeliveryMode, PersonaConfigInput as CurrentConfigInput, PersonaInput as CurrentPersonaInput } from '../../src/config.ts'
 import type { AcceptedInput, QueueRecord, ReplyReminderRecord } from '../../src/delivery-queue.ts'
 
 // ---------------------------------------------------------------------------
@@ -473,6 +473,8 @@ function refreshPendingFingerprint(pending: Buffer, committedConfig: Buffer, ren
 }
 
 export interface MaterializeOptions {
+  /** Adapt only runnable baseline/pending working copies; frozen references remain historical. */
+  currentRelease?: boolean
   fixtureDir?: string
   caseName: string
   /** Scenario root: under the OS temp dir or SCENARIO_ROOT. */
@@ -552,6 +554,13 @@ export function materializeUpgradeCase(options: MaterializeOptions): Materialize
         bytes = refreshPendingFingerprint(bytes, referenceConfig, renameBytes(referenceConfig, rename, file.path), file.path)
       }
     }
+    if (options.currentRelease && SETTING_GROUPS.includes(file.group)) {
+      const input = JSON.parse(bytes.toString('utf8'))
+      if (Array.isArray(input.personas)) {
+        input.personas = input.personas.map((persona: Record<string, unknown>) => ({ ...persona, agent: 'claude' }))
+      }
+      bytes = Buffer.from(JSON.stringify(input, null, 2) + '\n')
+    }
     if (Object.keys(settings).length > 0 && SETTING_GROUPS.includes(file.group)) bytes = withSettings(bytes, settings, file.path)
     if (file.home_relative || HOME_FILL_GROUPS.includes(file.group)) bytes = Buffer.from(fillHome(bytes.toString('utf8'), home))
     for (const target of file.targets) {
@@ -587,7 +596,7 @@ export function materializeUpgradeCase(options: MaterializeOptions): Materialize
 export const UPGRADE_COMMAND_NAME = 'shared-channel-upgrade-case'
 export const UPGRADE_USAGE = [
   `usage: ${UPGRADE_COMMAND_NAME} materialize --case <name> --root <dir> --state-dir <dir> --home <dir>`,
-  '         [--setting <key>=<value>]... [--persona-prefix <prefix>]',
+  '         [--setting <key>=<value>]... [--persona-prefix <prefix>] [--current-release]',
   `       ${UPGRADE_COMMAND_NAME} reference-0.18.0 --out <dir> --mode declarative|fungible --name <name>`,
   '         --credentials-file <path> --working-directory <path> [--channel <id>=all|mentions]...',
   '         [--permission-prompts dm|<id>] [--invited-permission-prompts dm|<id>] [--dm-enabled] [--dm-contact <user>]',
@@ -640,10 +649,10 @@ export function runUpgradeCaseCommand(argv: readonly string[], out: (line: strin
   const [command, ...rest] = argv
   try {
     if (command === 'materialize') {
-      const flags = parseFlags(rest, ['--case', '--root', '--state-dir', '--home', '--persona-prefix'], ['--setting'], [])
+      const flags = parseFlags(rest, ['--case', '--root', '--state-dir', '--home', '--persona-prefix'], ['--setting'], ['--current-release'])
       const done = materializeUpgradeCase({
         fixtureDir, caseName: one(flags, '--case')!, root: one(flags, '--root')!, stateDir: one(flags, '--state-dir')!, home: one(flags, '--home')!,
-        settings: settingsOf(flags), personaPrefix: one(flags, '--persona-prefix', false),
+        settings: settingsOf(flags), personaPrefix: one(flags, '--persona-prefix', false), currentRelease: flags.set.has('--current-release'),
       })
       out(`case ${done.caseName}`)
       out(`state_dir ${done.stateDir}`)
@@ -715,13 +724,20 @@ const ms = (iso: string): number => Date.parse(iso)
 interface CaseFile { path: string; bytes: Buffer; meta: Omit<UpgradeManifestFile, 'path'> }
 interface BuiltCase { manifest: UpgradeManifestCase; files: CaseFile[]; queues: { persona: string; records: QueueRecord[] }[] }
 
+type PersonaInput = Omit<CurrentPersonaInput, 'agent'>
+type PersonaConfigInput = Omit<CurrentConfigInput, 'personas'> & { personas: PersonaInput[] }
+
 type Builders = Awaited<ReturnType<typeof loadBuilders>>
 async function loadBuilders() {
   const personaConfig = await import('./persona-config.ts')
   const queue = await import('./delivery-queue.ts')
   const shared = await import('./shared-channels.ts')
   const identity = await import('../../src/persona-identity.ts')
-  return { ...personaConfig, ...queue, SHARED_CHANNEL_IDS: shared.SHARED_CHANNEL_IDS, configBytes: shared.configBytes, personaKey: identity.personaKey }
+  const historicalPersona = (...args: Parameters<typeof personaConfig.makePersona>): PersonaInput => {
+    const { agent, ...historical } = personaConfig.makePersona(...args)
+    return historical
+  }
+  return { ...personaConfig, makePersona: historicalPersona, ...queue, SHARED_CHANNEL_IDS: shared.SHARED_CHANNEL_IDS, configBytes: shared.configBytes, personaKey: identity.personaKey }
 }
 
 const paths = (name: string) => ({ credentials_file: `~/personas/${name}/credentials.json`, working_directory: `~/personas/${name}/work` })

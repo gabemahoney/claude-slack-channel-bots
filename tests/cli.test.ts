@@ -1,3 +1,4 @@
+import { refusePersona, requireSupportedPersona } from './test-helpers/persona-config.ts'
 /**
  * cli.test.ts — Coverage for the CLI surface (`start`, `stop`,
  * `clean_restart`, `credentials`) at the createCli factory level, with all
@@ -6584,5 +6585,107 @@ describe('unknown subcommand', () => {
         expect(snapshotTree()).toEqual(before)
       },
     )
+  })
+})
+
+describe('agent refusal and explicit CLI target selection', () => {
+  function refusedRecord(all: boolean) {
+    const supported = makeMultiPersonaConfig([{ name: 'Alpha Bot' }, { name: 'beta' }], root)
+    const config: PersonaConfig = { ...supported, personas: [refusePersona(supported.personas[0]!), all ? refusePersona(supported.personas[1]!, 'unsupported') : supported.personas[1]!] }
+    const raw = { personas: config.personas.map(({ index, key, own_settings, agentStatus, refusal, ...entry }) => entry) }
+    writeFileSync(recordPath(), JSON.stringify(raw))
+    // Invalid editable bytes cannot substitute for the authoritative record.
+    writeFileSync(configPath, '{invalid-edit')
+    return readAppliedPersonaConfig(configPath, root)
+  }
+
+  test.each([false, true])('server restart skips refused identities (all=%p) without rewriting either config', async all => {
+    const config = refusedRecord(all)
+    const before = [readFileSync(configPath), readFileSync(recordPath())]
+    const b = makeDeps({ loadConfig: path => readAppliedPersonaConfig(path, root), directorStatus: async () => ({ state: 'ended' }) })
+    await createCli(b.deps).clean_restart(['--server'])
+    const refusedId = personaInstanceId(config.personas[0]!.key)
+    expect(b.directorCallTimes.every(([call]) => !call.includes(refusedId))).toBe(true)
+    expect(b.pauseCalls).toEqual([])
+    expect(b.killCalls).toEqual([])
+    if (all) expect(b.directorCallTimes).toEqual([])
+    else expect(b.statusCalls).toEqual([personaInstanceId(config.personas[1]!.key)])
+    expect(b.spawnCalls.map(call => call.args.at(-1))).toEqual(['stop', 'start'])
+    expect([readFileSync(configPath), readFileSync(recordPath())]).toEqual(before)
+    assertNoLeak({ stderr, calls: b.directorCallTimes, writtenFile: readFileSync(recordPath(), 'utf8') })
+  })
+
+  test('explicit stop includes refused identities in the bounded precheck and teardown', async () => {
+    const config = refusedRecord(true)
+    const b = makeStopDeps({ loadConfig: path => readAppliedPersonaConfig(path, root), directorStatus: async () => ({ state: 'ended' }) })
+    await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
+    const ids = config.personas.map(p => personaInstanceId(p.key)).sort()
+    expectOnePrecheckEach(b, ids)
+    expect([...b.statusCalls].sort()).toEqual(ids)
+    expect(b.exitCodes).toEqual([0])
+    assertNoLeak({ stderr, calls: b.directorCallTimes })
+  })
+
+  test('a refused-only named restart prints the refusal once and exits without initializing AD', async () => {
+    const config = refusedRecord(false), refused = config.personas[0]!
+    if (refused.agentStatus !== 'refused') throw new Error('expected refused fixture')
+    const b = makeDeps({ loadConfig: path => readAppliedPersonaConfig(path, root), serverPid: 4242, isProcessRunning: () => true,
+      initClient: async () => {}, directorGet: async () => ENDED_ROW, directorStatus: async () => ENDED_ROW })
+    await settled(createCli(b.deps).clean_restart([refused.key]))
+    expect(b.exitCodes).toEqual([1])
+    expect(stderr.filter(line => line.includes(refused.refusal.message))).toHaveLength(1)
+    expect(b.directorCallTimes.every(([call]) => !call.includes(personaInstanceId(refused.key)))).toBe(true)
+    expect(b.directorCallTimes).toEqual([])
+    expect(b.initClientCalls).toEqual([])
+    assertNoLeak({ stderr, calls: b.directorCallTimes })
+  })
+
+  test('a mixed named restart completes the supported peer before exiting 1 for the refused target', async () => {
+    const config = refusedRecord(false), refused = config.personas[0]!, peer = config.personas[1]!
+    if (refused.agentStatus !== 'refused') throw new Error('expected refused fixture')
+    const id = personaInstanceId(peer.key)
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    const observed: string[] = []
+    let paused = false, endedSeen = false
+    const b = makeDeps({
+      loadConfig: path => readAppliedPersonaConfig(path, root), serverPid: 4242, isProcessRunning: () => true,
+      initClient: async () => {}, directorGet: async () => WAITING_ROW,
+      directorPause: async () => { paused = true; observed.push('pause') },
+      directorStatus: async () => {
+        if (!paused) { observed.push('old-waiting'); return WAITING_ROW }
+        if (!endedSeen) { endedSeen = true; observed.push('ended'); return ENDED_ROW }
+        entered.resolve()
+        await release.promise
+        observed.push('next-launch')
+        return NEXT_LIFE_PENDING_ROW
+      },
+    })
+    const exit = b.deps.exit
+    b.deps.exit = code => {
+      expect(stderr).toContain(cleanRestartRelaunchedLine(peer))
+      observed.push(`exit:${code}`)
+      return exit(code)
+    }
+    const pending = settled(createCli(b.deps).clean_restart([refused.name, peer.key]))
+    try {
+      await entered.promise
+      expect(observed).toEqual(['old-waiting', 'pause', 'ended'])
+      expect(b.exitCodes).toEqual([])
+      expect(stderr).not.toContain(cleanRestartRelaunchedLine(peer))
+      expect(b.pauseCalls).toEqual([id])
+      release.resolve()
+      await pending
+    } finally { release.resolve(); await pending }
+    expectOnePrecheckEach(b, [id])
+    expect(b.directorCallTimes.map(([call]) => call)).toEqual([
+      `${PRECHECK_CALL_GET}:${id}`, `${PRECHECK_CALL_READ_PANE}:${id}`,
+      `status:${id}`, `pause:${id}`, `status:${id}`, `status:${id}`,
+    ])
+    expect(observed).toEqual(['old-waiting', 'pause', 'ended', 'next-launch', 'exit:1'])
+    expect(stderr.filter(line => line.startsWith(`${CLI_COMMAND_CLEAN_RESTART}: `))).toEqual([cleanRestartRelaunchedLine(peer)])
+    expect(stderr.filter(line => line.includes(refused.refusal.message))).toHaveLength(1)
+    expect(b.exitCodes).toEqual([1])
+    expect([b.killCalls, b.spawnCalls, b.daemonSpawns, b.serverSignals]).toEqual([[], [], [], []])
+    assertNoLeak({ stderr, calls: b.directorCallTimes, observed })
   })
 })

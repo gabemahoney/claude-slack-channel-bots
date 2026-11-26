@@ -12,10 +12,11 @@
 #               prompts/, which L1's `crontab` and `prompts` link to.
 #   0.15.0      L2 real and complete; L1 a symbolic link to L2.
 # N is the new directory. Nothing in any layout is seeded at N: the script
-# seeds exactly what the release left (a persona-shaped config.json, the
-# persona's credentials file, a crontable and its prompts/, server.log and a
-# stale server.pid), then starts the build under test in dry run, as a
-# customer's first start after the upgrade.
+# seeds each historical directory layout with a current-release persona
+# config, the persona's credentials file, a crontable and its prompts/,
+# server.log and a stale server.pid, then starts the build under test in dry
+# run. The active config declares Agent; it is not a frozen earlier-release
+# input or evidence of an unchanged historical config loading in this build.
 #
 # A shared-mode scenario (no `-fmk-` in its name; lib/scenario.sh "Two
 # modes"): its own port and persona name (`<tag>_alpha`, from SCENARIO_TAG),
@@ -121,9 +122,9 @@ stale_pid() {
     fail "setup: no unused PID found for the stale server.pid"
 }
 
-# The files the old release's server and operator made, written once under
-# SEED: what each layout seeds and what N must hold after the start.
-# The configuration names its credentials file at $1.
+# Files for the historical layout, written once under SEED: what each layout
+# seeds and what N must hold after the start. The current-release configuration
+# names its credentials file at $1.
 make_seed() {
     local credentials_path="$1"
     mkdir -p "${SEED}/prompts" || fail "setup: could not create ${SEED}"
@@ -134,6 +135,7 @@ print(json.dumps({
     "personas": [
         {
             "name": name,
+            "agent": "claude",
             "credentials_file": credentials,
             "working_directory": workdir,
             "channels": [{"id": channel, "delivery": "all"}],

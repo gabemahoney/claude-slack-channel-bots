@@ -1,3 +1,4 @@
+import { refusePersona } from './test-helpers/persona-config.ts'
 /**
  * health-check.test.ts — Tests for the periodic liveness poller.
  *
@@ -3219,5 +3220,37 @@ describe('install discovery failure supplies no health recovery evidence', () =>
     await capturingErrors(() => driveTicks(2))
     expect(deps.isSessionAliveCalls).toEqual([KEY, KEY])
     expect([deps.scheduleRestartCalls, deps.isSessionConnectedCalls, deps.armRetryTimerCalls, healthy]).toEqual([[], [], [], []])
+  })
+})
+
+describe('required-agent eligibility at the real health liveness boundary', () => {
+  afterEach(() => resetClientForTests())
+  test.each(['ended', 'error'] as const)('refusal during status %s leaves no recovery or failure effects; peer still schedules', async answer => {
+    const supported = makeMultiPersonaConfig([{ name: 'alpha' }, { name: 'beta' }], baseDir)
+    let config: import('../src/config.ts').PersonaConfig = supported
+    let entered!: () => void, release!: () => void
+    const started = new Promise<void>(resolve => { entered = resolve })
+    const held = new Promise<void>(resolve => { release = resolve })
+    const client = makeStubClient()
+    const original = client.status
+    client.status = async params => {
+      if (params.instance_id !== personaInstanceId('alpha')) return cannedStatusResult({ state: 'ended' })
+      entered(); await held
+      if (answer === 'error') throw errConfigMalformed()
+      return cannedStatusResult({ state: 'ended' })
+    }
+    setClientForTests(client as unknown as Client)
+    const deps = makeDeps({ personas: buildPersonaWorkList(config) })
+    deps.isSessionAlive = _buildIsSessionAliveAdapter(() => config)
+    initHealthCheck(deps)
+    const pending = _runHealthCheckTickForTest()
+    await started
+    config = { ...supported, personas: [refusePersona(supported.personas[0]!), supported.personas[1]!] }
+    release()
+    await pending
+    expect(deps.scheduleRestartCalls.map(call => call.key)).toEqual(['beta'])
+    expect(getOutageFlags('alpha').size).toBe(0)
+    expect(buildPersonaWorkList(config)).toEqual({ beta: supported.personas[1]!.working_directory })
+    client.status = original
   })
 })

@@ -80,8 +80,9 @@ import {
   parsePersonaConfigBytes,
   PersonaConfigReadError,
   readPersonaConfigBytes,
-  referencedCredentialsPaths,
+  isSupportedPersona,
   resolveRealPath,
+  type PersonaFields,
   type Persona,
   type PersonaConfig,
   type PersonaConfigFs,
@@ -404,7 +405,7 @@ export interface ReloadLifecycleOps {
    * destructive modify (declared as before the change; its key stays
    * applied, and step 5 brings its new declaration up fresh).
    */
-  teardown(persona: Persona): Promise<unknown>
+  teardown(persona: PersonaFields): Promise<unknown>
   /**
    * Apply one persona's changed credentials file (step 4,
    * credentials row), `applied` being the configuration step 1 made current:
@@ -588,7 +589,7 @@ export interface ReloadControllerDeps {
    * teardown ended the preparation life that held the key's open work, and
    * only the key's next life, started after that teardown, can fix it.
    */
-  onApplySettled?: (config: PersonaConfig) => unknown
+  onApplySettled?: (config: PersonaConfig, serviceKeys: readonly string[]) => unknown
   /**
    * Test override: the bodies of apply steps 2–5 (`reload-apply.ts`), used
    * instead of the default ones; an unbound step then does nothing. Without
@@ -667,12 +668,13 @@ export function configInEffect(startTime: PersonaConfig, applied: PersonaConfig)
 export function retiredKeysToRecord(
   plan: ValidChangePlan,
   store: Pick<RetiredKeyStore, 'isHeldInMemory' | 'entry'>,
+  candidate?: PersonaConfig,
 ): RetiredKeyToRecord[] {
   return [
     ...plan.removed.map(({ key }): RetiredKeyToRecord => ({ key, cause: RETIRED_KEY_CAUSE_REMOVED })),
     ...plan.destructive.map(({ key }): RetiredKeyToRecord => ({ key, cause: RETIRED_KEY_CAUSE_DESTRUCTIVE_MODIFY })),
     ...plan.added
-      .filter(({ key }) => store.isHeldInMemory(key))
+      .filter(({ key }) => store.isHeldInMemory(key) && (candidate === undefined || candidate.personas.some(p => p.key === key && isSupportedPersona(p))))
       .map(({ key }): RetiredKeyToRecord => ({ key, cause: store.entry(key)?.cause ?? RETIRED_KEY_CAUSE_ABSENT_AT_START })),
   ]
 }
@@ -1042,7 +1044,6 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
   let requestEpisode: string | undefined
   let channelEffects: ReviewedChannelEffect[] = []
   let recoveryPending = false
-  let credentialReferences: { bytes: Buffer; paths: string[] } | undefined
 
   function processRequest(): boolean {
     const authority = host.sharedChannels?.()
@@ -1132,7 +1133,7 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
     readCredentials: (path: string) => CredentialsFileRead,
   ): Map<string, AddedPersonaCause[] | FactUnknown> {
     const result = new Map<string, AddedPersonaCause[] | FactUnknown>()
-    for (const persona of addedPersonas(applied.config, candidate)) {
+    for (const persona of addedPersonas(applied.config, candidate).filter(isSupportedPersona)) {
       try {
         const causes: AddedPersonaCause[] = []
         const credentials = dryRun ? undefined : credentialsReadProblem(readCredentials(persona.credentials_file))
@@ -1244,13 +1245,11 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
     }
 
     const entries: FingerprintCredentialsEntry[] = []
-    if (!dryRun && read.ok) {
-      if (!credentialReferences || !credentialReferences.bytes.equals(read.bytes)) {
-        credentialReferences = { bytes: Buffer.from(read.bytes), paths: [...new Set(referencedCredentialsPaths(read.bytes, deps.home))] }
-      }
-      for (const path of credentialReferences.paths) {
-        entries.push({ path, content: fingerprintContentOf(readCredentials(path)) })
-      }
+    // Invalid bytes alone fingerprint their edit; never guess eligibility from
+    // an invalid declaration. Path protection remains the inclusive extractor.
+    if (!dryRun && candidate.kind === 'valid') {
+      const paths = new Set(candidate.config.personas.filter(isSupportedPersona).map(p => p.credentials_file))
+      for (const path of paths) entries.push({ path, content: fingerprintContentOf(readCredentials(path)) })
     }
 
     factFailed = false
@@ -1722,8 +1721,8 @@ export function createReloadController(deps: ReloadControllerDeps): ReloadContro
       if (!withheldAtStart.delete(key) || detectionStopped) continue
       const config = sharedChannels.config()
       const persona = config.personas.find(p => p.key === key)
-      if (persona) void Promise.resolve().then(() => {
-        if (!detectionStopped) return lifecycle.bringUp(persona, config)
+      if (persona && isSupportedPersona(persona)) void Promise.resolve().then(() => {
+        if (!detectionStopped && sharedChannels?.config().personas.some(p => p.key === key && isSupportedPersona(p))) return lifecycle.bringUp(persona, config)
       }).catch(err => {
         deps.log(reviewRecoveredBringUpFailedLine(err))
       })
@@ -1874,10 +1873,10 @@ export function createReloadController(deps: ReloadControllerDeps): ReloadContro
    * (`deps.onApplySettled`), not awaited; a throw or a rejection is logged,
    * never raised.
    */
-  function notifyApplySettled(config: PersonaConfig): void {
+  function notifyApplySettled(config: PersonaConfig, serviceKeys: readonly string[]): void {
     const failed = (err: unknown): void => deps.log(reloadPostApplyFailedLine(describeThrownValue(err)))
     try {
-      void Promise.resolve(deps.onApplySettled?.(config)).catch(failed)
+      void Promise.resolve(deps.onApplySettled?.(config, serviceKeys)).catch(failed)
     } catch (err) {
       failed(err)
     }
@@ -1909,6 +1908,14 @@ export function createReloadController(deps: ReloadControllerDeps): ReloadContro
     // Resolve every planned persona before any durable mutation. The candidate
     // already includes merged automatic choices at the reviewed revision.
     const mergedInputs = applyStepInputs(plan, current.config, candidate.config)
+    // Post-apply preparation is service work too. Keep its key list separate
+    // from the complete authoritative configuration, with destructive precedence.
+    const destructiveKeys = new Set(plan.destructive.map(p => p.key))
+    const previousByKey = new Map(current.config.personas.map(p => [p.key, p]))
+    const serviceKeys = candidate.config.personas.filter(isSupportedPersona).filter(p => {
+      const before = previousByKey.get(p.key)
+      return !before || isSupportedPersona(before) || destructiveKeys.has(p.key)
+    }).map(p => p.key)
     const reportFailed = (record: ReloadApplyFailure['record'], failure: string): void => {
       const appliedKeys = new Set(current.config.personas.map(persona => persona.key))
       const named = [...new Set([...plan.removed, ...plan.destructive, ...plan.inPlace, ...plan.credentials, ...plan.nextLaunch]
@@ -1923,7 +1930,7 @@ export function createReloadController(deps: ReloadControllerDeps): ReloadContro
     // A definite failure restores retirement; an uncertain durable outcome
     // keeps its retirement evidence for recovery.
     const store = deps.retiredKeys
-    const batch = retiredKeysToRecord(plan, store)
+    const batch = retiredKeysToRecord(plan, store, candidate.config)
     const recovery = batch.length ? retiredReviewRecovery(store, batch.map(entry => entry.key)) : undefined
     const attempt = beginReviewAttempt(sharedChannels, review, recovery)
     if (attempt.kind !== 'applied') {
@@ -1965,7 +1972,7 @@ export function createReloadController(deps: ReloadControllerDeps): ReloadContro
       if (detectionStopped) return
       // Only now: work started from here runs under lives no teardown of this
       // apply can end.
-      if (appliedConfig !== undefined) notifyApplySettled(appliedConfig)
+      if (appliedConfig !== undefined) notifyApplySettled(appliedConfig, serviceKeys)
       deps.log(plan.noEffectiveChange ? renderNoopLogLine(paths.lastApplied) : renderAppliedLogLine(plan, paths.lastApplied))
     }
     applyingReviewed = true

@@ -19,7 +19,7 @@
  * -----
  *   bun --no-install shared-channel-upgrade-case.ts materialize --case <name>
  *       --root <dir> --state-dir <dir> --home <dir>
- *       [--setting <key>=<value>]... [--persona-prefix <prefix>]
+ *       [--setting <key>=<value>]... [--persona-prefix <prefix>] [--current-release]
  *   bun --no-install shared-channel-upgrade-case.ts reference-0.18.0 --out <dir>
  *       --mode declarative|fungible --name <name> --credentials-file <path>
  *       --working-directory <path> [--channel <id>=all|mentions]...
@@ -67,6 +67,9 @@
  *                --setting port=$SCENARIO_PORT --setting health_check_interval=0
  *                --setting session_restart_delay=0 --setting exit_timeout=5
  *                --setting mcp_config_path=<abs path>
+ *   --current-release  adapt only new-baseline/ and pending-edits/ working copies
+ *                with explicit Claude declarations. Historical references and
+ *                frozen fixture bytes are unchanged.
  *   --persona-prefix  a-z, 0-9 and _ only (for example "${SCENARIO_TAG}_d_"):
  *                put before every persona name the case uses, as a whole
  *                word, in every file it writes (configs, applied baselines,

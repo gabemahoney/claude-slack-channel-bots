@@ -4,7 +4,7 @@
 import { randomUUID } from 'node:crypto'
 import { dirname } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { parseConfigJsonBytes, parsePersonaConfigBytes, readPersonaConfigBytes, referencedCredentialsPaths, resolveRealPath, type PersonaConfigFs } from './config.ts'
+import { parseConfigJsonBytes, parsePersonaConfigBytes, readPersonaConfigBytes, isSupportedPersona, resolveRealPath, type PersonaConfigFs } from './config.ts'
 import { errnoSuffix, readCredentialsFile, type CredentialsFs } from './persona-credentials.ts'
 import { composePendingFile, parsePendingFingerprint, reloadFingerprint, reloadReviewBinding } from './reload-fingerprint.ts'
 import { parseReviewRequestBytes, REVIEW_REQUEST_SUFFIX, REVIEW_ID_RE, type OperatorIntent } from './reload-request.ts'
@@ -59,7 +59,7 @@ function stateFrom(bytes: Uint8Array, deps: ReloadRecoveryDeps): SharedChannelSt
   try { return parseSharedChannelState(bytes, deps.paths.lastApplied, { home: deps.home }) } catch { return undefined }
 }
 function fingerprint(deps: ReloadRecoveryDeps, authority: SharedChannelAuthority, input: Buffer, request: Buffer): string {
-  const credentials = deps.dryRun ? [] : referencedCredentialsPaths(authority.sourceBytes(), deps.home).map(path => {
+  const credentials = deps.dryRun ? [] : [...new Set(authority.config().personas.filter(isSupportedPersona).map(p => p.credentials_file))].map(path => {
     const result = readCredentialsFile(path, deps.credentialsFs)
     return { path, content: result.ok ? result.bytes : result.missing ? 'missing' as const : 'unreadable' as const }
   })
