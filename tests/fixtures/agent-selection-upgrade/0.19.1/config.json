@@ -1,0 +1,38 @@
+{
+  "channel_mode": "strict",
+  "resume_enabled": true,
+  "personas": [
+    {
+      "name": "alpha",
+      "credentials_file": "~/personas/alpha/credentials.json",
+      "working_directory": "~/personas/alpha/work",
+      "claude_config_dir": "~/personas/alpha/claude",
+      "channels": [
+        {
+          "id": "CUPGRADE1",
+          "delivery": "thread_hybrid"
+        }
+      ],
+      "permission_prompts": "CUPGRADE1",
+      "dm": {
+        "enabled": false
+      }
+    },
+    {
+      "name": "bravo",
+      "credentials_file": "~/personas/bravo/credentials.json",
+      "working_directory": "~/personas/bravo/work",
+      "claude_config_dir": "~/personas/bravo/claude",
+      "channels": [
+        {
+          "id": "CUPGRADE2",
+          "delivery": "thread_hybrid"
+        }
+      ],
+      "permission_prompts": "CUPGRADE2",
+      "dm": {
+        "enabled": false
+      }
+    }
+  ]
+}

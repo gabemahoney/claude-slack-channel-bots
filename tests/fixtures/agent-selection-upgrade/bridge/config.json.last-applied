@@ -1,0 +1,146 @@
+{
+  "format": "cscb-shared-channels-v1",
+  "revision": 4,
+  "source": {
+    "channel_mode": "strict",
+    "resume_enabled": true,
+    "personas": [
+      {
+        "name": "alpha",
+        "credentials_file": "~/personas/alpha/credentials.json",
+        "working_directory": "~/personas/alpha/work",
+        "claude_config_dir": "~/personas/alpha/claude",
+        "channels": [
+          {
+            "id": "CUPGRADE1",
+            "delivery": "thread_hybrid"
+          }
+        ],
+        "permission_prompts": "CUPGRADE1",
+        "dm": {
+          "enabled": false
+        },
+        "agent": "claude"
+      },
+      {
+        "name": "bravo",
+        "credentials_file": "~/personas/bravo/credentials.json",
+        "working_directory": "~/personas/bravo/work",
+        "claude_config_dir": "~/personas/bravo/claude",
+        "channels": [
+          {
+            "id": "CUPGRADE2",
+            "delivery": "thread_hybrid"
+          }
+        ],
+        "permission_prompts": "CUPGRADE2",
+        "dm": {
+          "enabled": false
+        },
+        "agent": "claude"
+      }
+    ]
+  },
+  "sourceBytesBase64": "ewogICJjaGFubmVsX21vZGUiOiAic3RyaWN0IiwKICAicmVzdW1lX2VuYWJsZWQiOiB0cnVlLAogICJwZXJzb25hcyI6IFsKICAgIHsKICAgICAgIm5hbWUiOiAiYWxwaGEiLAogICAgICAiY3JlZGVudGlhbHNfZmlsZSI6ICJ+L3BlcnNvbmFzL2FscGhhL2NyZWRlbnRpYWxzLmpzb24iLAogICAgICAid29ya2luZ19kaXJlY3RvcnkiOiAifi9wZXJzb25hcy9hbHBoYS93b3JrIiwKICAgICAgImNsYXVkZV9jb25maWdfZGlyIjogIn4vcGVyc29uYXMvYWxwaGEvY2xhdWRlIiwKICAgICAgImNoYW5uZWxzIjogWwogICAgICAgIHsKICAgICAgICAgICJpZCI6ICJDVVBHUkFERTEiLAogICAgICAgICAgImRlbGl2ZXJ5IjogInRocmVhZF9oeWJyaWQiCiAgICAgICAgfQogICAgICBdLAogICAgICAicGVybWlzc2lvbl9wcm9tcHRzIjogIkNVUEdSQURFMSIsCiAgICAgICJkbSI6IHsKICAgICAgICAiZW5hYmxlZCI6IGZhbHNlCiAgICAgIH0sCiAgICAgICJhZ2VudCI6ICJjbGF1ZGUiCiAgICB9LAogICAgewogICAgICAibmFtZSI6ICJicmF2byIsCiAgICAgICJjcmVkZW50aWFsc19maWxlIjogIn4vcGVyc29uYXMvYnJhdm8vY3JlZGVudGlhbHMuanNvbiIsCiAgICAgICJ3b3JraW5nX2RpcmVjdG9yeSI6ICJ+L3BlcnNvbmFzL2JyYXZvL3dvcmsiLAogICAgICAiY2xhdWRlX2NvbmZpZ19kaXIiOiAifi9wZXJzb25hcy9icmF2by9jbGF1ZGUiLAogICAgICAiY2hhbm5lbHMiOiBbCiAgICAgICAgewogICAgICAgICAgImlkIjogIkNVUEdSQURFMiIsCiAgICAgICAgICAiZGVsaXZlcnkiOiAidGhyZWFkX2h5YnJpZCIKICAgICAgICB9CiAgICAgIF0sCiAgICAgICJwZXJtaXNzaW9uX3Byb21wdHMiOiAiQ1VQR1JBREUyIiwKICAgICAgImRtIjogewogICAgICAgICJlbmFibGVkIjogZmFsc2UKICAgICAgfSwKICAgICAgImFnZW50IjogImNsYXVkZSIKICAgIH0KICBdCn0K",
+  "applied": {
+    "channel_mode": "strict",
+    "resume_enabled": true,
+    "personas": [
+      {
+        "name": "alpha",
+        "credentials_file": "~/personas/alpha/credentials.json",
+        "working_directory": "~/personas/alpha/work",
+        "claude_config_dir": "~/personas/alpha/claude",
+        "channels": [
+          {
+            "id": "CUPGRADE1",
+            "delivery": "thread_hybrid"
+          }
+        ],
+        "permission_prompts": "CUPGRADE1",
+        "dm": {
+          "enabled": false
+        },
+        "agent": "claude"
+      },
+      {
+        "name": "bravo",
+        "credentials_file": "~/personas/bravo/credentials.json",
+        "working_directory": "~/personas/bravo/work",
+        "claude_config_dir": "~/personas/bravo/claude",
+        "channels": [
+          {
+            "id": "CUPGRADE2",
+            "delivery": "thread_hybrid"
+          }
+        ],
+        "permission_prompts": "CUPGRADE2",
+        "dm": {
+          "enabled": false
+        },
+        "agent": "claude"
+      }
+    ]
+  },
+  "personas": {
+    "alpha": {
+      "incarnation": "historical-incarnation-1",
+      "resetOrder": 1,
+      "declaration": {
+        "name": "alpha",
+        "credentials_file": "/tmp/sd.c51928134e18.brcpa26m/generated-clean/home-bridge/personas/alpha/credentials.json",
+        "working_directory": "/tmp/sd.c51928134e18.brcpa26m/generated-clean/home-bridge/personas/alpha/work"
+      },
+      "assignments": {
+        "CUPGRADE1": {
+          "delivery": "thread_hybrid",
+          "order": 1,
+          "threadHybridSince": "historical-thread-1"
+        }
+      },
+      "membership": {},
+      "membershipEvents": {},
+      "leaves": {},
+      "removedDestinations": {}
+    },
+    "bravo": {
+      "incarnation": "historical-incarnation-2",
+      "resetOrder": 1,
+      "declaration": {
+        "name": "bravo",
+        "credentials_file": "/tmp/sd.c51928134e18.brcpa26m/generated-clean/home-bridge/personas/bravo/credentials.json",
+        "working_directory": "/tmp/sd.c51928134e18.brcpa26m/generated-clean/home-bridge/personas/bravo/work"
+      },
+      "assignments": {
+        "CUPGRADE2": {
+          "delivery": "thread_hybrid",
+          "order": 1,
+          "threadHybridSince": "historical-thread-2"
+        }
+      },
+      "membership": {},
+      "membershipEvents": {},
+      "leaves": {},
+      "removedDestinations": {}
+    }
+  },
+  "retiredIdentities": {},
+  "pendingIntent": {},
+  "outcomes": {
+    "operatorReviews": {
+      "generation": 1,
+      "observed": "e7871d9203e77ffa0d1b4c2b3847e0f5f26d46d17c8a62927325a6c37f65b84c",
+      "outcomes": {
+        "bd372fa83409dff98bc5c831aefa2464af63dba9d914f272c6752c33fdd9d877": {
+          "generation": 1,
+          "status": "consumed",
+          "revision": 4
+        }
+      }
+    }
+  },
+  "threadMemoryCreated": {
+    "alpha": true,
+    "bravo": true
+  }
+}

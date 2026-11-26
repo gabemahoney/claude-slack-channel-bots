@@ -1,0 +1,137 @@
+{
+  "version": 1,
+  "cases": {
+    "bridge": {
+      "commit": "1589b218b305941fae4d461164bb1e05cd5791e9",
+      "generationHome": "/tmp/sd.c51928134e18.brcpa26m/generated-clean/home-bridge",
+      "bots": [
+        {
+          "key": "alpha",
+          "instanceId": "cscb_alpha",
+          "sessionId": "88be7ac0-526f-4810-89c5-00a11a000001",
+          "state": "waiting",
+          "incarnation": "historical-incarnation-1",
+          "threadHybridSince": "historical-thread-1",
+          "channel": "CUPGRADE1",
+          "root": "1700000000.000001",
+          "messages": [
+            "alpha retained first",
+            "alpha retained second"
+          ],
+          "storeId": "00000000-0000-4000-8000-000000000002"
+        },
+        {
+          "key": "bravo",
+          "instanceId": "cscb_bravo",
+          "sessionId": "39ff7ac0-526f-4810-89c5-00b22b000002",
+          "state": "ended",
+          "incarnation": "historical-incarnation-2",
+          "threadHybridSince": "historical-thread-2",
+          "channel": "CUPGRADE2",
+          "root": "1700000000.000002",
+          "messages": [
+            "bravo retained first",
+            "bravo retained second"
+          ],
+          "storeId": "00000000-0000-4000-8000-000000000003"
+        }
+      ],
+      "files": {
+        "config.json": {
+          "sha256": "8817174ccb2716c94049fef74acd0688a447ed77601b629addaf811b92ad6e6c",
+          "producer": "historical config input, validated by parsePersonaConfigBytes"
+        },
+        "config.json.last-applied": {
+          "sha256": "967b972c5d682bae7b4349d2b0d9879a69395cedbd387ac150b23cb948f726be",
+          "producer": "shared-channels.ts: initialSharedChannelState/serializeSharedChannelState/commitReview/setThreadMemoryCreated"
+        },
+        "state/queue/alpha.jsonl": {
+          "sha256": "ace57ffa7cd78f8ce4213c412afc563a7ec296f6450d51208fe763b8d1df96f6",
+          "producer": "delivery-queue.ts: createDeliveryQueue/accept"
+        },
+        "state/queue/bravo.jsonl": {
+          "sha256": "78abea3787974ecce17a3cb6a9413e0ae6a234c54dc007346157e1de99155fb4",
+          "producer": "delivery-queue.ts: createDeliveryQueue/accept"
+        },
+        "state/thread-memory-seal.json": {
+          "sha256": "0174c1aa983a9f117a9657f63dd71eb634f59d2af251f4c82dcdbb47de8779f1",
+          "producer": "thread-memory-seal.ts: createThreadMemorySeal/loadAtStart/writeShutdown"
+        },
+        "state/threads/alpha.jsonl": {
+          "sha256": "3dbf5b3cf67c6ad5779b63090c917703fbd261cdd07fad4e763dc2b0fc302c07",
+          "producer": "thread-memory.ts: createThreadMemory/activate/saveJoins"
+        },
+        "state/threads/bravo.jsonl": {
+          "sha256": "5ca43418a75c740947aef0e5fc0f5dff7cfd9fb09dce047da33e73c16bd2832a",
+          "producer": "thread-memory.ts: createThreadMemory/activate/saveJoins"
+        }
+      }
+    },
+    "0.19.1": {
+      "commit": "2246c2ff7c94d4286ec93d7b5136ea6570b0e45c",
+      "generationHome": "/tmp/sd.c51928134e18.brcpa26m/generated-clean/home-0.19.1",
+      "bots": [
+        {
+          "key": "alpha",
+          "instanceId": "cscb_alpha",
+          "sessionId": "88be7ac0-526f-4810-89c5-00a11a000001",
+          "state": "waiting",
+          "incarnation": "historical-incarnation-1",
+          "threadHybridSince": "historical-thread-1",
+          "channel": "CUPGRADE1",
+          "root": "1700000000.000001",
+          "messages": [
+            "alpha retained first",
+            "alpha retained second"
+          ],
+          "storeId": "00000000-0000-4000-8000-000000000002"
+        },
+        {
+          "key": "bravo",
+          "instanceId": "cscb_bravo",
+          "sessionId": "39ff7ac0-526f-4810-89c5-00b22b000002",
+          "state": "ended",
+          "incarnation": "historical-incarnation-2",
+          "threadHybridSince": "historical-thread-2",
+          "channel": "CUPGRADE2",
+          "root": "1700000000.000002",
+          "messages": [
+            "bravo retained first",
+            "bravo retained second"
+          ],
+          "storeId": "00000000-0000-4000-8000-000000000003"
+        }
+      ],
+      "files": {
+        "config.json": {
+          "sha256": "8bc444e281142d8f2a39a48185306c58c6cdf6724e39be4db5d1ca0b2acb46bc",
+          "producer": "historical config input, validated by parsePersonaConfigBytes"
+        },
+        "config.json.last-applied": {
+          "sha256": "b596882e0ce5960fcdd7d841294d11839dc4a3a964555973dff717e069f5aa62",
+          "producer": "shared-channels.ts: initialSharedChannelState/serializeSharedChannelState/setThreadMemoryCreated"
+        },
+        "state/queue/alpha.jsonl": {
+          "sha256": "ace57ffa7cd78f8ce4213c412afc563a7ec296f6450d51208fe763b8d1df96f6",
+          "producer": "delivery-queue.ts: createDeliveryQueue/accept"
+        },
+        "state/queue/bravo.jsonl": {
+          "sha256": "78abea3787974ecce17a3cb6a9413e0ae6a234c54dc007346157e1de99155fb4",
+          "producer": "delivery-queue.ts: createDeliveryQueue/accept"
+        },
+        "state/thread-memory-seal.json": {
+          "sha256": "0174c1aa983a9f117a9657f63dd71eb634f59d2af251f4c82dcdbb47de8779f1",
+          "producer": "thread-memory-seal.ts: createThreadMemorySeal/loadAtStart/writeShutdown"
+        },
+        "state/threads/alpha.jsonl": {
+          "sha256": "3dbf5b3cf67c6ad5779b63090c917703fbd261cdd07fad4e763dc2b0fc302c07",
+          "producer": "thread-memory.ts: createThreadMemory/activate/saveJoins"
+        },
+        "state/threads/bravo.jsonl": {
+          "sha256": "5ca43418a75c740947aef0e5fc0f5dff7cfd9fb09dce047da33e73c16bd2832a",
+          "producer": "thread-memory.ts: createThreadMemory/activate/saveJoins"
+        }
+      }
+    }
+  }
+}

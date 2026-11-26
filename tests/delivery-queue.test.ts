@@ -31,6 +31,95 @@ function acceptThreadDecision<T>(q: DeliveryQueue, input: AcceptedInput, decide:
 const accepted = (): AcceptedRecord => ({ ...slackInput(), v: 1, kind: 'accepted', seq: 1, received_at: 1000, ts: '1700000000.000001' })
 const kinds: QueueRecord[] = [accepted(), fixedRecord(1, ['exact bytes\n🙂']), sentRecord(), deliveredRecord(), refusedRecord(1, 1, 1000), noticedRecord(1, 1000), { v: 1, kind: 'reply-reminder', seq: 1, at: 1000, state: 'observed', delivery_attempts: [1] }]
 
+describe('recovery of a journal skipped at start', () => {
+  test.each(['recovery', 'injection'] as const)('%s loads retained work without moving its replay boundary past new acceptance', async firstLoad => {
+    const previous = await open({ now: () => 1000 })
+    for (const text of ['retained first', 'retained second']) await previous.accept('alpha', injectedInput({ text }))
+    await previous.accept('beta', injectedInput({ text: 'untouched sibling' }))
+    await previous.stop()
+    const original = fs.readFileSync(queuePath(dir)), sibling = fs.readFileSync(queuePath(dir, 'beta'))
+    let allowed = false
+    const loaded: string[] = []
+    const q = await open({ now: () => 1000, canMaintain: key => allowed && key === 'alpha', onLoadedAfterStart: key => { loaded.push(key) } })
+    expect(q.items('alpha')).toEqual([])
+    expect(await q.loadForRecovery!('alpha', () => true)).toBeUndefined()
+    expect(loaded).toEqual([])
+    expect(fs.readFileSync(queuePath(dir))).toEqual(original)
+    if (firstLoad === 'injection') {
+      // Explicit intake may load while maintenance is refused; it must allocate after the old FIFO.
+      expect(await q.accept('alpha', injectedInput({ text: 'new intake' }))).toMatchObject({ status: 'accepted', seq: 3 })
+      expect(await q.loadForRecovery!('alpha', () => true)).toBeUndefined()
+    }
+    allowed = true
+    expect(await q.loadForRecovery!('alpha', () => true)).toBe(2)
+    if (firstLoad === 'recovery') expect(await q.accept('alpha', injectedInput({ text: 'new intake' }))).toMatchObject({ status: 'accepted', seq: 3 })
+    await q.compact('alpha')
+    expect(await q.loadForRecovery!('alpha', () => true)).toBe(2)
+    expect(q.items('alpha').map(item => [item.accepted.seq, item.accepted.text])).toEqual([
+      [1, 'retained first'], [2, 'retained second'], [3, 'new intake'],
+    ])
+    const timestamps = q.items('alpha').map(item => item.accepted.ts)
+    expect(timestamps[0]! < timestamps[1]! && timestamps[1]! < timestamps[2]!).toBe(true)
+    expect(loaded).toEqual(['alpha'])
+    expect(q.items('beta')).toEqual([])
+    expect(fs.readFileSync(queuePath(dir, 'beta'))).toEqual(sibling)
+    assertNoLeak([loaded, q.items('alpha')])
+  })
+
+  test('an empty recovery creates no journal, and a stopped queue grants no recovery', async () => {
+    const q = await open()
+    expect(await q.loadForRecovery!('alpha', () => true)).toBe(0)
+    expect(fs.existsSync(queuePath(dir))).toBe(false)
+    await q.stop()
+    expect(await q.loadForRecovery!('alpha', () => true)).toBeUndefined()
+    expect(fs.existsSync(queuePath(dir))).toBe(false)
+  })
+
+  test('a first-read failure rejects before replay; deliberate eligibility or lifetime cancellation does not read', async () => {
+    seedQueue(dir, [accepted()])
+    const original = fs.readFileSync(queuePath(dir))
+    let allowed = false, failing = true, reads = 0
+    const q = await open({ canMaintain: () => allowed, fs: { ...fs,
+      readFileSync(...args: Parameters<typeof fs.readFileSync>) {
+        if (String(args[0]) === queuePath(dir)) {
+          reads++
+          if (failing) throw Object.assign(new Error('injected journal read failure'), { code: 'EIO' })
+        }
+        return fs.readFileSync(...args)
+      },
+    } as typeof fs })
+    expect(await q.loadForRecovery!('alpha', () => true)).toBeUndefined()
+    allowed = true
+    expect(await q.loadForRecovery!('alpha', () => false)).toBeUndefined()
+    expect(reads).toBe(0)
+    await expect(q.loadForRecovery!('alpha', () => true)).rejects.toThrow('injected journal read failure')
+    expect(reads).toBe(1)
+    expect(q.items('alpha')).toEqual([])
+    expect(fs.readFileSync(queuePath(dir))).toEqual(original)
+    failing = false
+    expect(await q.loadForRecovery!('alpha', () => true)).toBe(1)
+    expect(q.items('alpha').map(item => item.accepted.seq)).toEqual([1])
+  })
+
+  test.each(['caller', 'eligibility'] as const)('recovery rechecks %s after an awaited compaction', async cancelled => {
+    seedQueue(dir, [accepted()])
+    let allowed = false, current = true
+    const gate = holdFirstSync(path => path.endsWith('.tmp'))
+    const q = await open({ fs: gate.io.fs, canMaintain: () => allowed })
+    allowed = true
+    const recovering = q.loadForRecovery!('alpha', () => current)
+    try {
+      await gate.reached()
+      if (cancelled === 'caller') current = false
+      else allowed = false
+    } finally { gate.gate.release() }
+    expect(await recovering).toBeUndefined()
+    expect(q.items('alpha').map(item => item.accepted.seq)).toEqual([1])
+    allowed = true; current = true
+    expect(await q.loadForRecovery!('alpha', () => current)).toBe(1)
+  })
+})
+
 describe('b.6cg operator abandonment', () => {
   const abandoned = (seq = 1, at = 2000) => ({ v: 1 as const, kind: 'abandoned' as const, seq, at })
 
@@ -1136,6 +1225,29 @@ describe('b.2is repair composed with the durable journal and thread facts', () =
       expect(io.truncations.filter(path => path === queuePath(dir))).toEqual([])
       expect(clock.pendingCount()).toBe(0)
     } finally { resolver.stop(); await threads.close() }
+  })
+
+  test('recovery retains its replay boundary through a failed repair, then repairs once before new intake', async () => {
+    const torn = tornRecord(acceptedRecord(2, slackInput(), 1002), 'seq')
+    seedQueue(dir, [accepted(), torn])
+    const original = fs.readFileSync(queuePath(dir))
+    let allowed = false, failing = true
+    const loaded: string[] = [], io = recordingFs(() => failing)
+    const q = await open({ fs: io.fs, canMaintain: () => allowed, onLoadedAfterStart: key => { loaded.push(key) } })
+    allowed = true
+    expect(await q.loadForRecovery!('alpha', () => true)).toBe(1)
+    expect(q.items('alpha').map(item => item.accepted.seq)).toEqual([1])
+    expect(q.durabilityPending!('alpha')).toBe(true)
+    expect(fs.readFileSync(queuePath(dir))).toEqual(original)
+    expect(loaded).toEqual([])
+    expect(quarantined()).toEqual([torn])
+    failing = false
+    expect(await q.accept('alpha', injectedInput())).toMatchObject({ status: 'accepted', seq: 2 })
+    expect(q.durabilityPending!('alpha')).toBe(false)
+    expect(loaded).toEqual(['alpha'])
+    expect(quarantined()).toEqual([torn])
+    expect(await q.loadForRecovery!('alpha', () => true)).toBe(1)
+    expect(q.items('alpha').map(item => item.accepted.seq)).toEqual([1, 2])
   })
 
   test('a repair completed during start needs no late step; a damaged journal first read after start repairs and runs it in that turn', async () => {

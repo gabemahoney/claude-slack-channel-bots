@@ -548,6 +548,10 @@ function errorName(err: unknown): string {
 export interface AgentDirectorRow {
   readonly state: string
   readonly cwd: string
+  /** Historical Conversation, when explicitly seeded; survives resume and CSCB-only restarts. */
+  readonly sessionId?: string
+  /** Scratch transcript belonging to that Conversation, never replaced on reconnect. */
+  readonly transcriptPath?: string
   /** The row's labels (`service`, `persona`, `config_dir`, …). */
   readonly labels: Readonly<Record<string, string>>
   /** A `pending` row's launch start (`launch_started_at`); absent for a row in any other state, or a `pending` row with none. */
@@ -559,6 +563,8 @@ export interface AgentDirectorRowSeed {
   /** `ended` (the default for a new row), `missing`, `waiting`, `working`, … */
   state?: string
   cwd?: string
+  sessionId?: string
+  transcriptPath?: string
   /**
    * The `config_dir` label, as the directory it names: its value is
    * `personaConfigDirLabelValue(configDir, h.home)`. `null` removes the
@@ -576,6 +582,8 @@ export interface AgentDirectorRowSeed {
 interface TableRow {
   state: string
   cwd: string
+  sessionId?: string
+  transcriptPath?: string
   labels: Record<string, string>
   launchStartedAt?: string
 }
@@ -2661,11 +2669,11 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         if (life === undefined) {
           const paths = transcripts.get(id) ?? []
           transcripts.set(id, paths)
-          const path = join(root, 'transcripts', `${id}-life-${paths.length + 1}.jsonl`)
+          const path = row.transcriptPath ?? join(root, 'transcripts', `${id}-life-${paths.length + 1}.jsonl`)
           mkdirSync(dirname(path), { recursive: true })
-          writeTranscript(path, endedTurn())
+          if (row.transcriptPath === undefined) writeTranscript(path, endedTurn())
           paths.push(path)
-          life = { session: `${id}-session-${paths.length}`, path, box: '' }
+          life = { session: row.sessionId ?? `${id}-session-${paths.length}`, path, box: '' }
           lives.set(row, life)
         }
         return life
@@ -2874,6 +2882,8 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
               cwd: row.cwd,
               labels: { ...row.labels },
               ...launchStartOf(row),
+              ...(row.sessionId === undefined ? {} : { session_id: row.sessionId }),
+              ...(row.transcriptPath === undefined ? {} : { jsonl_path: row.transcriptPath }),
             })
           })
         },
@@ -4218,6 +4228,8 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       }
       if (seed.state !== undefined) row.state = seed.state
       if (seed.cwd !== undefined) row.cwd = seed.cwd
+      if (seed.sessionId !== undefined) row.sessionId = seed.sessionId
+      if (seed.transcriptPath !== undefined) row.transcriptPath = inside(seed.transcriptPath)
       if (seed.configDir === null) delete row.labels[CONFIG_DIR_LABEL]
       else if (seed.configDir !== undefined) row.labels[CONFIG_DIR_LABEL] = personaConfigDirLabelValue(seed.configDir, home)
       if (seed.labels !== undefined) row.labels = { ...seed.labels }
@@ -4229,7 +4241,10 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     rowOf(name) {
       const row = rows.get(personaInstanceId(personaKey(name)))
       if (row === undefined) return undefined
-      const read = { state: row.state, cwd: row.cwd, labels: { ...row.labels } }
+      const read = { state: row.state, cwd: row.cwd, labels: { ...row.labels },
+        ...(row.sessionId === undefined ? {} : { sessionId: row.sessionId }),
+        ...(row.transcriptPath === undefined ? {} : { transcriptPath: row.transcriptPath }),
+      }
       const { launch_started_at: launchStartedAt } = launchStartOf(row)
       return launchStartedAt === undefined ? read : { ...read, launchStartedAt }
     },

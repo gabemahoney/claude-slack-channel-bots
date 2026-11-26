@@ -34,14 +34,16 @@
  * file, pre-persona keys) lives in tests/shipped-docs.test.ts, which covers
  * this skill with the rest of the shipped text.
  *
- * Reads repo files only; writes nothing.
+ * Reads repo files; extracted jq filters consume synthetic input in scratch homes.
  *
  * SPDX-License-Identifier: MIT
  */
 
 import { describe, expect, test } from 'bun:test'
 
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, statSync, mkdtempSync, rmSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
 import { dirname, resolve } from 'node:path'
 
 import { SET_CHANNEL_DELIVERY_TOOL } from '../src/channel-delivery.ts'
@@ -62,6 +64,7 @@ import {
 } from '../src/channel-membership-readiness.ts'
 import { flat, headingAnchors, headings, requiredSection, sectionRange, splitFences } from './test-helpers/markdown.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
+import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const SKILL_FILE = 'skills/setup-slack-channel-bots/SKILL.md'
@@ -145,6 +148,99 @@ const REINSTALL_LINK = '(#update-and-reinstall-an-existing-app)'
 const MEMBERSHIP_RECORD_LINK = '(../debug-slack-channel-bots/SKILL.md#membership-setup-record-and-readback)'
 const UPGRADE_LINK = '(../../docs/migration.md#upgrading-from-018x)'
 const code = (value: string) => '`' + value + '`'
+const AGENT_UPGRADE_LINK = '(../../docs/migration.md#upgrading-to-agent-selection)'
+const agentInventorySection = (doc: string) => requiredSection(doc, titled(3, 'Detect the server state'), SKILL_FILE)
+const AGENT_INVENTORY_REQUIREMENTS = [
+  /existing setup/i,
+  /before upgrading[^.]*bridge 0\.19\.x/i,
+  /list every Bot whose entry lacks its own `agent` property/i,
+  /add `"agent": "claude"`/i,
+  /keeps its Conversation/i,
+  /explicitly supplied unsupported value is not a missing property/i,
+  /if none are missing[^.]*say so/i,
+  /\[Upgrading to agent selection\]\(\.\.\/\.\.\/docs\/migration\.md#upgrading-to-agent-selection\)/,
+]
+function agentInventoryProblems(doc: string): string[] {
+  const text = flat(agentInventorySection(doc))
+  return AGENT_INVENTORY_REQUIREMENTS.filter(item => !item.test(text)).map(String)
+}
+/** Extract only the shipped read-only jq expression; never run the skill or
+ * its shell block, and never open the path in that command. */
+function agentInventoryFilter(doc: string): string {
+  const commands = splitFences(agentInventorySection(doc)).blocks
+    .filter(block => /^(?:sh|bash)$/.test(block.info))
+    .flatMap(block => block.body.split('\n'))
+    .filter(line => /^jq -r /.test(line))
+  if (commands.length !== 1) throw new Error('expected one existing-setup jq inventory command')
+  const match = /^jq -r '([^'\n]+)' "\$STATE_DIR\/config\.json"$/.exec(commands[0])
+  if (!match) throw new Error('inventory must read config.json with a single jq expression')
+  return match[1]
+}
+function listedAgentNames(filter: string, config: object): string[] {
+  const scratch = mkdtempSync(resolve(tmpdir(), 'agent-inventory-'))
+  try {
+    const result = spawnSync('jq', ['-r', filter], {
+      input: JSON.stringify(config), encoding: 'utf8', timeout: 5000,
+      env: hostSafeChildEnv(scratch, { tools: ['jq'] }),
+    })
+    assertNoLeak(result)
+    expect(result.status).toBe(0)
+    return result.stdout.trim() === '' ? [] : result.stdout.trimEnd().split('\n')
+  } finally { rmSync(scratch, { recursive: true, force: true }) }
+}
+const AGENT_INVENTORY_CASES = [
+  ['all missing', { personas: [{ name: 'alpha' }, { name: 'bravo' }] }, ['alpha', 'bravo']],
+  ['mixed', { personas: [{ name: 'alpha', agent: 'claude' }, { name: 'bravo' },
+    { name: 'charlie', agent: 'unsupported' }, { name: 'delta', agent: null }, { name: 'echo', agent: '' }] }, ['bravo']],
+  ['none missing', { personas: [{ name: 'alpha', agent: 'claude' }, { name: 'bravo', agent: 'unsupported' }] }, []],
+] as const
+const AGENT_INVENTORY_EXAMPLE = '### Detect the server state\n\n' +
+  'For an existing setup, before upgrading prepare on the bridge 0.19.x release, following [Upgrading to agent selection]' + AGENT_UPGRADE_LINK + '. ' +
+  'List every Bot whose entry lacks its own `agent` property. Add `"agent": "claude"`; this keeps its Conversation. ' +
+  'An explicitly supplied unsupported value is not a missing property. If none are missing, say so.\n\n' +
+  '```sh\njq -r \'.personas[] | select(has("agent") | not) | .name\' "$STATE_DIR/config.json"\n```\n'
+
+describe('setup wizard: existing-setup Agent inventory', () => {
+  test('instructions cover every missing own declaration and lead with the linked bridge preparation', () => {
+    expect(agentInventoryProblems(skill)).toEqual([])
+    expect(brokenRepoLinks(agentInventorySection(skill))).toEqual([])
+    // This step points at the maintained procedure, rather than repeating its gesture.
+    expect(agentInventorySection(skill)).not.toMatch(/mv config\.json\.pending config\.json\.apply/)
+  })
+  test.each(AGENT_INVENTORY_CASES)('shipped inventory: %s', (_label, config, expected) => {
+    expect(listedAgentNames(agentInventoryFilter(skill), config)).toEqual([...expected])
+  })
+  test.each(AGENT_INVENTORY_REQUIREMENTS)('sensitivity: inventory cannot lose or mis-scope %s', item => {
+    expect(agentInventoryProblems(AGENT_INVENTORY_EXAMPLE)).toEqual([])
+    const text = flat(agentInventorySection(AGENT_INVENTORY_EXAMPLE))
+    const edited = text.replace(item, '')
+    expect(edited).not.toBe(text)
+    for (const doc of ['### Detect the server state\n' + edited,
+      '### Detect the server state\n' + edited + '\n### Add a persona\n' + text.match(item)![0]]) {
+      expect(agentInventoryProblems(doc)).toContain(String(item))
+    }
+  })
+  test('sensitivity: the shipped-command extractor rejects absent, duplicate and wrong-target commands', () => {
+    expect(agentInventoryFilter(AGENT_INVENTORY_EXAMPLE)).toBe('.personas[] | select(has("agent") | not) | .name')
+    for (const doc of [AGENT_INVENTORY_EXAMPLE.replace('jq -r', '# jq -r'),
+      AGENT_INVENTORY_EXAMPLE + '\n```sh\njq -r \'.name\' "$STATE_DIR/config.json"\n```',
+      AGENT_INVENTORY_EXAMPLE.replace('$STATE_DIR/config.json', '$STATE_DIR/config.json.last-applied')]) {
+      expect(() => agentInventoryFilter(doc)).toThrow()
+    }
+  })
+  test.each([
+    '.personas[:1][] | select(has("agent") | not) | .name',
+    '.personas[] | select(.agent == null) | .name',
+    '.personas[] | select(.agent != "claude") | .name',
+    '.personas[] | .name',
+  ])('sensitivity: input fixtures expose a narrowed or broadened inventory: %s', filter => {
+    expect(AGENT_INVENTORY_CASES.some(([, config, expected]) =>
+      JSON.stringify(listedAgentNames(filter, config)) !== JSON.stringify(expected))).toBe(true)
+    for (const [, config, expected] of AGENT_INVENTORY_CASES) {
+      expect(listedAgentNames(agentInventoryFilter(AGENT_INVENTORY_EXAMPLE), config)).toEqual([...expected])
+    }
+  })
+})
 const SETUP_RECORD_STATES = {
   subscriptions: ['verified', 'missing', 'unknown'],
   reinstall: ['complete', 'incomplete', 'unknown'],

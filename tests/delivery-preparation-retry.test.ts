@@ -5,6 +5,9 @@
  * item keeps its stored mode and reactor name through reopen and recovery. */
 import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
 import { afterEach, describe, expect, test } from 'bun:test'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createDeliveryPreparation, type DeliveryPreparation } from '../src/delivery-intake.ts'
 import type { DeliveryEngineEvent } from '../src/delivery-engine.ts'
 import type { DeliveryQueue, FixedRecord, QueueItem, QueueRecord, ReactionAcceptedInput, WithdrawnRecord } from '../src/delivery-queue.ts'
@@ -13,7 +16,7 @@ import { RETYPE_BACKOFF_MS } from '../src/delivery-constants.ts'
 import { buildReactionMessageUnknownLine, buildReactionWithdrawnLine } from '../src/reaction-preparation-diagnostics.ts'
 import { buildTagParts, NAME_LOOKUP_TIMEOUT_MS, tagByteLength, type TagMessage } from '../src/tag-wrapper.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
-import { heldSlackInput, memoryHold, injectedInput, queuePath, reactionInput, slackInput } from './test-helpers/delivery-queue.ts'
+import { acceptedRecord, heldSlackInput, makeQueue, memoryHold, injectedInput, queuePath, reactionInput, seedQueue, slackInput } from './test-helpers/delivery-queue.ts'
 import { THREAD_ROOTS } from './test-helpers/thread-memory.ts'
 import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { asWebClient, makeChannelMessage, makeDeferredWebApiCall, makeStubSlack, type DeferredWebApiCall, type SettledWebApiOutcome, type StubSlack } from './test-helpers/slack-stub.ts'
@@ -21,7 +24,7 @@ import { assertNoLeak, LEAK_SENTINEL, sentinelInMessage, writtenFile } from './t
 import { makeSharedAuthority } from './test-helpers/shared-channels.ts'
 import { createChannelDeliveryStore } from '../src/channel-delivery.ts'
 import { observedMembership } from './test-helpers/persona-routing-harness.ts'
-import { heldStep } from './test-helpers/durable-io.ts'
+import { durableIo, heldStep } from './test-helpers/durable-io.ts'
 
 const harnesses: EngineHarness[] = []
 const preparations: DeliveryPreparation[] = []
@@ -29,6 +32,7 @@ const preparations: DeliveryPreparation[] = []
 const diagnostics: string[][] = []
 /** Releases for answers and appends a case holds, run first after it so a failed case cannot leave stop waiting on them. */
 const releases: Array<() => void> = []
+const externalQueues: Array<{ root: string; queue: DeliveryQueue }> = []
 afterEach(async () => {
   const lines = diagnostics.splice(0)
   for (const release of releases.splice(0)) release()
@@ -37,7 +41,267 @@ afterEach(async () => {
     assertNoLeak([h.errors, h.events, h.calls, h.order, h.records()])
     await h.cleanup()
   }
+  for (const { root, queue } of externalQueues.splice(0)) { await queue.stop(); rmSync(root, { recursive: true, force: true }) }
   assertNoLeak(lines, 'diagnostics')
+})
+
+/** A real replayed head and a supported peer. The eligibility port signals the
+ * precise cancelled check, so restoration can join before promise finalization
+ * without guessing how many microtask turns the lookup/writer currently takes. */
+async function restorationHarness(input = slackInput({ text: 'retained head' }), preparation: NonNullable<Parameters<typeof makeEngineHarness>[0]>['preparation'] = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'preparation-restoration-'))
+  seedQueue(root, [acceptedRecord(1, input, 1)])
+  const state = { allowed: true, serving: false, holdWrite: false }
+  const cancelled = heldStep(), writing = heldStep(), releaseWrite = heldStep()
+  releases.push(releaseWrite.release)
+  const io = durableIo({ before(step) {
+    if (state.holdWrite && step.op === 'fsync' && step.path === queuePath(root)) {
+      state.holdWrite = false; writing.release(); return releaseWrite.promise
+    }
+  } })
+  const queue = await makeQueue(root, { fs: io.fs, canMaintain: key => {
+    if (key !== 'alpha' || state.allowed) return true
+    cancelled.release(); return false
+  } })
+  externalQueues.push({ root, queue })
+  const h = await harness({ stateDir: root, queue, keys: ['alpha', 'beta'], preparation,
+    isUp: key => key !== 'alpha' || state.serving && state.allowed })
+  h.clock.settleOn(io)
+  const wake = h.engine.wake, wakes: string[] = []
+  h.engine.wake = key => { wakes.push(key); wake(key) }
+  const reports = () => ({ wakes: wakes.filter(key => key === 'alpha'), received: h.received.filter(item => item.key === 'alpha') })
+  return { h, state, cancelled, writing, releaseWrite, reports }
+}
+
+/** Raw acceptance deliberately has no ack or preparation yet. */
+async function pendingAck(h: EngineHarness) {
+  const result = await h.queue.accept('alpha', slackInput({ text: 'new unacked tail', user: 'U0UNACKED',
+    ts: LATER_EVENT_TS, key: { chat_id: 'C0TEST001', ts: LATER_EVENT_TS } }))
+  expect(result).toMatchObject({ status: 'accepted', seq: 2 })
+  return result
+}
+
+function expectUnacked(h: EngineHarness) {
+  expect(h.queue.item('alpha', 2)?.fixed).toBeUndefined()
+  expect(h.preparation.owns('alpha', 2)).toBe(false)
+  expect(h.received.filter(item => item.key === 'alpha' && item.seq === 2)).toEqual([])
+}
+
+async function deliverPeer(h: EngineHarness) {
+  await h.accept('supported neighbour', 'beta')
+  await h.tick('beta')
+  await h.until(() => h.queue.openCount('beta') === 0)
+  expect(h.textCalls('beta').map(call => call.params.text)).toEqual(['supported neighbour'])
+}
+
+const CANCELLED_HANDOFFS = (['lookup', 'queued-append'] as const)
+  .flatMap(boundary => (['restore', 'forget', 'stop'] as const).map(ending => [boundary, ending] as const))
+test.each(CANCELLED_HANDOFFS)('R2-1: cancelled %s completion hands responsibility to %s without stealing pending intake', async (boundary, ending) => {
+  const lookup = heldStep(), started = heldStep(), users: string[] = []
+  releases.push(lookup.release)
+  const { h, state, cancelled, writing, releaseWrite, reports } = await restorationHarness(undefined, {
+    resolveUserName: async (_key, user) => {
+      users.push(user); started.release()
+      if (boundary === 'lookup') await lookup.promise
+      return 'retained sender'
+    },
+  })
+  const submitted = heldStep(), append = h.queue.append
+  h.queue.append = (...args) => {
+    if (args[0] === 'alpha' && args[1].kind === 'fixed' && args[1].seq === 1) submitted.release()
+    return append(...args)
+  }
+  if (boundary === 'queued-append') state.holdWrite = true
+  const accepting = pendingAck(h)
+  if (boundary === 'queued-append') await writing.promise
+  else await accepting
+  const first = h.preparation.reclaim(['alpha'])
+  if (boundary === 'lookup') { await started.promise; await h.clock.flush() }
+  else await submitted.promise
+  expect(h.preparation.owns('alpha', 1)).toBe(true)
+  expect(h.queue.item('alpha', 1)?.fixed).toBeUndefined()
+  await deliverPeer(h)
+  expect(h.preparation.owns('alpha', 1)).toBe(true)
+  expect(h.queue.item('alpha', 1)?.fixed).toBeUndefined()
+  state.allowed = false
+  lookup.release(); releaseWrite.release()
+  await cancelled.promise
+  // We resume from inside the real false eligibility check, before the
+  // cancelled attempt can remove its in-flight entry.
+  expect(h.preparation.owns('alpha', 1)).toBe(true)
+  state.allowed = true
+  const joins: boolean[] = [], items = h.queue.items
+  h.queue.items = key => {
+    if (key === 'alpha') joins.push(h.preparation.owns(key, 1))
+    return items(key)
+  }
+  const restoring = h.preparation.reclaim(['alpha']), concurrent = h.preparation.reclaim(['alpha'])
+  let stopping = Promise.resolve()
+  if (ending === 'forget') h.preparation.forget('alpha')
+  else if (ending === 'stop') stopping = h.preparation.stop()
+  const endedReports = reports()
+  await Promise.all([first, restoring, concurrent, stopping, accepting])
+  h.queue.items = items
+  expect(h.queue.item('alpha', 1)?.fixed).toBeUndefined()
+  expectUnacked(h)
+  expect(users).toEqual(['U0TEST001'])
+  const retryDelays = () => h.clock.pending().filter(timer => RETYPE_BACKOFF_MS.includes(timer.delayMs as typeof RETYPE_BACKOFF_MS[number])).map(timer => timer.delayMs)
+  if (ending !== 'restore') {
+    expect(h.preparation.owns('alpha', 1)).toBe(false)
+    expect(retryDelays()).toEqual([])
+    const bytes = readFileSync(queuePath(h.root))
+    await h.advance(RETYPE_BACKOFF_MS.at(-1)! * 2)
+    expect(readFileSync(queuePath(h.root))).toEqual(bytes)
+    expect(users).toEqual(['U0TEST001']); expect(h.keyCalls()).toEqual([])
+    expect(reports()).toEqual(endedReports)
+    expect(retryDelays()).toEqual([]); expectUnacked(h)
+    return
+  }
+  expect(joins).toEqual([true, true])
+  expect(h.preparation.owns('alpha', 1)).toBe(true)
+  expect(retryDelays()).toEqual([RETYPE_BACKOFF_MS[0]])
+  await h.advance(RETYPE_BACKOFF_MS[0] - 1)
+  expect(users).toEqual(['U0TEST001'])
+  expect(h.queue.item('alpha', 1)?.fixed).toBeUndefined()
+  await h.advance(1)
+  expect(h.queue.item('alpha', 1)?.fixed).toBeDefined()
+  expect(h.preparation.owns('alpha', 1)).toBe(false)
+  expect(retryDelays()).toEqual([])
+  expect(users).toEqual(boundary === 'lookup' ? ['U0TEST001', 'U0TEST001'] : ['U0TEST001'])
+  state.serving = true
+  await h.tick()
+  await h.until(() => h.events.some(event => event.type === 'item-delivered' && event.key === 'alpha' && event.seq === 1))
+  expectUnacked(h)
+  expect(h.textCalls().map(call => call.params.text)).toEqual(h.queue.item('alpha', 1)!.fixed!.parts)
+  // Only the new item's own ack releases its preparation; no new action for the head.
+  await h.preparation.prepare('alpha', h.queue.item('alpha', 2)!)
+  await h.until(() => h.queue.openCount('alpha') === 0)
+  expect(h.records().filter(record => record.kind === 'fixed').map(record => record.seq)).toEqual([1, 2])
+  expect(h.events.filter(event => event.type === 'item-delivered').filter(event => event.key === 'alpha').map(event => event.seq)).toEqual([1, 2])
+  expect(h.records().filter(record => record.kind === 'accepted' && !('compact' in record)).map(record => record.seq)).toEqual([1, 2])
+  expect(h.textCalls().map(call => call.params.text)).toEqual(['retained head', 'new unacked tail'].map(text => expect.stringContaining(text)))
+  expect(h.textCalls('beta').map(call => call.params.text)).toEqual(['supported neighbour'])
+  expect(h.errors).toEqual([])
+})
+
+test.each(['refusal', 'forget', 'stop'] as const)('R2-2: %s before deferred reaction calls cancels all reads without withdrawing open-mode work', async ending => {
+  const stub = makeStubSlack({ leakMarker: LEAK_SENTINEL }), users: string[] = []
+  let clients = 0
+  const { h, state, reports } = await restorationHarness(reaction({ mode: 'open' }), {
+    clientFor: () => { clients++; return asWebClient(stub.web) },
+    resolveUserName: async (_key, user) => { users.push(user); return 'fresh reactor' },
+  })
+  await pendingAck(h)
+  const before = readFileSync(queuePath(h.root))
+  const preparing = h.preparation.prepare('alpha', h.queue.item('alpha', 1)!)
+  expect(clients).toBe(1)
+  expect(stub.callLog).toEqual([]); expect(users).toEqual([])
+  let stopping = Promise.resolve()
+  if (ending === 'refusal') state.allowed = false
+  else if (ending === 'forget') h.preparation.forget('alpha')
+  else stopping = h.preparation.stop()
+  const endedReports = reports()
+  // All three bounded closures get their deferred turn while cancelled.
+  // Eligibility returns before their results are consumed: cancellation must
+  // not be interpreted as an unknown conversation and persisted as withdrawal.
+  await Promise.resolve()
+  state.allowed = true
+  await preparing; await stopping
+  expect({ replies: stub.calls.conversationsReplies, info: stub.calls.conversationsInfo, users })
+    .toEqual({ replies: [], info: [], users: [] })
+  expect(readFileSync(queuePath(h.root))).toEqual(before)
+  expect(h.queue.item('alpha', 1)?.withdrawn).toBeUndefined()
+  expectUnacked(h)
+  await deliverPeer(h)
+  expect(stub.callLog).toEqual([]); expect(users).toEqual([])
+  expect(readFileSync(queuePath(h.root))).toEqual(before)
+  if (ending !== 'refusal') {
+    await h.advance(RETYPE_BACKOFF_MS.at(-1)! * 2)
+    expect(stub.callLog).toEqual([]); expect(users).toEqual([])
+    expect(readFileSync(queuePath(h.root))).toEqual(before)
+    expect(h.preparation.owns('alpha', 1)).toBe(false)
+    expect(h.keyCalls()).toEqual([])
+    expect(reports()).toEqual(endedReports)
+    if (ending === 'stop') return
+  } else expect(h.preparation.owns('alpha', 1)).toBe(true)
+  // Fresh facts are supplied only now; no cancelled closure may have cached them.
+  stub.script.replies.push(exact({ user: 'U0AUTHOR', thread_ts: ROOT_TS }))
+  stub.script.info.push(conversation({ ...PUBLIC, name: 'fresh-general' }))
+  if (ending === 'forget') await h.preparation.reclaim(['alpha'])
+  else await h.advance(RETYPE_BACKOFF_MS[0])
+  const parts = buildTagParts(notice({ channel_name: 'fresh-general', user: 'fresh reactor', thread_ts: ROOT_TS }))
+  expect(h.queue.item('alpha', 1)?.fixed?.parts).toEqual(parts)
+  expect(h.queue.item('alpha', 1)?.withdrawn).toBeUndefined()
+  expect(methods(stub)).toEqual(['conversations.info', 'conversations.replies'])
+  expect(users).toEqual(['U0REACTOR'])
+  expectUnacked(h)
+  state.serving = true
+  await h.tick()
+  await h.until(() => h.events.some(event => event.type === 'item-delivered' && event.key === 'alpha' && event.seq === 1))
+  expect(h.textCalls().map(call => call.params.text)).toEqual(parts)
+  expect(h.records().filter(record => record.kind === 'fixed').map(record => record.seq)).toEqual([1])
+  expect(h.events.filter(event => event.type === 'item-delivered').filter(event => event.key === 'alpha').map(event => event.seq)).toEqual([1])
+  expectUnacked(h)
+  expect(h.textCalls('beta').map(call => call.params.text)).toEqual(['supported neighbour'])
+  expect(h.errors).toEqual([])
+  assertNoLeak(stub.callLog)
+})
+
+test.each(['slack-ack', 'injected-answer'] as const)('reclaim fixes replayed work while a new %s boundary stays with its intake', async boundary => {
+  const h = await harness()
+  for (const text of ['retained first', 'retained second']) await h.queue.accept('alpha', injectedInput({ text }))
+  await h.restartServer()
+  const fresh = boundary === 'slack-ack'
+    ? await h.queue.accept('alpha', slackInput({ text: 'new intake' }))
+    : await h.preparation.accept('alpha', injectedInput({ text: 'new intake' }))
+  expect(fresh).toMatchObject({ status: 'accepted', seq: 3 })
+  // Neither the Slack ack nor the injected zero-delay boundary has run.
+  await h.preparation.reclaim(['alpha'])
+  expect(h.records().filter(r => r.kind === 'fixed').map(r => r.seq)).toEqual([1, 2])
+  expect(h.queue.item('alpha', 3)?.fixed).toBeUndefined()
+  expect(h.preparation.owns('alpha', 3)).toBe(false)
+  expect(h.received).toEqual([{ key: 'alpha', seq: 1 }, { key: 'alpha', seq: 2 }])
+  expect(h.order).not.toContain('lookup')
+  expect(h.keyCalls()).toEqual([])
+  if (boundary === 'slack-ack') await h.preparation.prepare('alpha', h.queue.item('alpha', 3)!)
+  else await h.clock.flush()
+  await h.until(() => h.queue.openCount('alpha') === 0)
+  expect(h.records().filter(r => r.kind === 'accepted' && !('compact' in r)).map(r => r.seq)).toEqual([1, 2, 3])
+  expect(h.records().filter(r => r.kind === 'fixed').map(r => r.seq)).toEqual([1, 2, 3])
+  expect(h.events.filter(event => event.type === 'item-delivered').map(event => event.seq)).toEqual([1, 2, 3])
+  expect(h.textCalls().map(call => call.params.text)).toEqual(
+    ['retained first', 'retained second', 'new intake'].map(text => expect.stringContaining(text)))
+})
+
+test.each(['forget', 'stop'] as const)('%s during a recovery await cannot prepare work in the ended life', async ending => {
+  const h = await harness()
+  await h.queue.accept('alpha', injectedInput({ text: 'retained' }))
+  await h.restartServer()
+  const p = preparer(h), loaded = heldStep(), answer = heldStep()
+  releases.push(answer.release)
+  const load = h.queue.loadForRecovery!
+  h.queue.loadForRecovery = async (key, current) => {
+    const boundary = await load(key, current)
+    loaded.release()
+    await answer.promise
+    return boundary
+  }
+  try {
+    const reclaiming = p.preparation.reclaim(['alpha'])
+    await loaded.promise
+    if (ending === 'forget') p.preparation.forget('alpha')
+    else await p.preparation.stop()
+    answer.release()
+    await reclaiming
+    expect(h.records().filter(r => r.kind === 'fixed')).toEqual([])
+    expect(p.wakes).toEqual([])
+    expect(p.preparation.owns('alpha', 1)).toBe(false)
+    expect(h.keyCalls()).toEqual([])
+  } finally { answer.release(); h.queue.loadForRecovery = load }
+  const next = ending === 'forget' ? p : preparer(h)
+  await next.preparation.reclaim(['alpha'])
+  expect(h.records().filter(r => r.kind === 'fixed').map(r => r.seq)).toEqual([1])
+  expect(next.wakes).toEqual(['alpha'])
 })
 
 test('Memory Hold recovery and failed fixation retries prepare only released work', async () => {

@@ -2,7 +2,7 @@
 
 ## Migration
 
-For a 0.18.x host, follow [Upgrading from 0.18.x](#upgrading-from-018x). This release requires agent-director 0.12.0 or later; its client and the system-wide CLI move together through the switch-over and rollback runbooks below. The npm dependency is only the client; release changes are in [CHANGELOG.md](../CHANGELOG.md).
+For a 0.18.x host, follow [Upgrading from 0.18.x](#upgrading-from-018x). This release requires agent-director 0.12.0 or later; the runbooks below coordinate its client and system-wide CLI. Release changes are in [CHANGELOG.md](../CHANGELOG.md).
 
 - A periodic `agent-director find-missing` sweep is optional for CSCB recovery; [switch-over step 11](#step-11-schedule-the-daily-expire) schedules one where the host has none, as the workers' user on their tmux socket. The host's sweep schedule can be a cron entry, systemd timer or loop script; as a cron entry:
   ```cron
@@ -16,7 +16,9 @@ Server notices and already-closed permission prompts posted before the upgrade h
 
 ### Upgrading to agent selection
 
-On this running bridge 0.19.x release, add `"agent": "claude"` to every Bot in `config.json` (see [Personas (config.json)](configuration.md#personas-configjson)), then wait for and read the current pending preview, one line per changed Bot. Confirm the change using [Confirming a change](reload.md#confirming-a-change) and verify successful application; this agent-only change records the declaration, keeping Bots, running sessions and Conversations without relaunch. Only then upgrade/restart onto the next release, which requires `agent` on every Bot; saving or restarting alone does not apply an edit.
+On the optional-agent bridge 0.19.x release, add `"agent": "claude"` to every Bot in `config.json` ([Personas (config.json)](configuration.md#personas-configjson)); wait for and read the pending preview, [confirm the change](reload.md#confirming-a-change), and verify successful application recorded every declaration. For unchanged identities and compatible Claude history, this agent-only confirmation keeps Bots, running sessions and Conversations without relaunch. Saving or restarting alone does not apply an edit; only then upgrade onto this release and restart the server.
+
+If a Bot is still refused, add its Agent (`"agent": "claude"`) and confirm after reading the preview; supported peers keep running. Restoration keeps its session and Conversation under those same conditions and still requires valid credentials and ordinary bring-up checks; an ended session needs resume enabled and compatible saved history. See [confirmation effects](reload.md#what-a-confirmation-applies) and [the refusal diagnostic and fix](../skills/debug-slack-channel-bots/SKILL.md#persona-agent-refused).
 
 ### Switching over to agent-director Phase 1
 
@@ -315,27 +317,25 @@ An earlier release cannot use `channel_mode`, the shared list or `thread_hybrid`
 1. **Stop sending and empty the queues:** while the current release runs, change every `thread_hybrid` channel to another delivery value and confirm; wait until every *Thread Memory not saved* or *Thread Memory unreadable* report has been followed by *Thread Memory recovered*; then restart once with `claude-slack-channel-bots clean_restart --server` to tidy the queues at start. Wait until `server.log` shows every received item delivered or durably abandoned by the operator. Otherwise explicitly accept that remaining undelivered messages and Reaction Notices are lost when using the earlier release.
 
    An item's `message-delivered` line confirms delivery; `message-abandoned` confirms durable operator abandonment, not delivery. A reaction is resolved when its `reaction-received` line is followed by either outcome (delivery carries `source=reaction`), or by `reaction-withdrawn`, which needs no delivered line.
-2. **Disable resume on the current release.** Set `resume_enabled` to `false` in `config.json`, [confirm the pending change](reload.md#confirming-a-change), and verify `config.json.last-applied` holds `resume_enabled: false`. Keep the current server running until this is applied. 0.19.1 and earlier refuse a configuration or applied record holding `agent`: remove `agent` from every Bot in `config.json`, confirm on the running bridge 0.19.x release, and verify the applied configuration no longer holds `agent` before installing the earlier release. Never hand-edit the adopted record; removing this key alone does not make an otherwise unsupported downgrade safe.
-   Earlier releases reject `append_system_prompt_file`, `system_prompt_mode`, `queued_ack_reaction` and `ack_reaction` on a persona entry, so remove all four from every persona entry; keep the top-level `append_system_prompt_file` and `system_prompt_mode`. Confirm while the current server is running and verify no persona entry in `config.json.last-applied` holds any of the four.
-   If the target release does not support `queued_ack_reaction`, remove it from `config.json`, confirm while the current server is running, and verify it is absent from `config.json.last-applied`.
-   If the target release does not support the persona keys `model` and `effort`, remove them from every persona that sets them, confirm while the current server is running, and verify `config.json.last-applied` holds neither. These precautions do not replace any phase.
-3. **Stop with the bots, then install and pin the earlier build.** Run `claude-slack-channel-bots stop --stop-bots` and verify it succeeds, then install the earlier build (for example `bun install -g claude-slack-channel-bots@<version>`). While stopped, save the current `config.json`, `config.json.last-applied`, `config.json.request`, `config.json.pending` and `config.json.apply` outside the state directory for upgrading again. Prepare copies of the old references with `resume_enabled: false` and phase 2's settings precautions, validate them with the earlier release, then restore them as `config.json` and `config.json.last-applied`; keep the current request, pending and apply files out of the state directory. Restore the earlier build's required Claude Code version pin before starting it.
+2. **Disable resume on the current release:** set `resume_enabled` to `false` in `config.json`, [confirm the pending change](reload.md#confirming-a-change), and verify `config.json.last-applied` holds `resume_enabled: false` while keeping the current server running. Before removing `agent`, save the supported current configuration with matching authority and operator inputs, keeping exact bytes and file presence: copy the five files named in phase 3 outside the state directory. This restoration snapshot must have explicit supported Agents and applied `resume_enabled: false`.
+
+   For 0.19.1 or earlier, which refuse a configuration or applied record holding `agent`, remove `agent` from every Bot in `config.json`, confirm on the running current release, and verify the applied configuration no longer holds `agent` before installing the earlier release. For unchanged identities, the preview says this refuses each Bot on its own, keeps its session and Conversation, and leaves it out of service until the earlier release runs; phase 3's explicit stop ends those sessions.
+
+   For a bridge 0.19.x release, `agent` needs no change because it accepts `"agent": "claude"`. Never hand-edit the adopted record; removing this key alone does not make an otherwise unsupported downgrade safe.
+
+   - Earlier releases reject `append_system_prompt_file`, `system_prompt_mode`, `queued_ack_reaction` and `ack_reaction` on a persona entry, so remove all four from every persona entry; keep the top-level `append_system_prompt_file` and `system_prompt_mode`. Confirm while the current server is running and verify no persona entry in `config.json.last-applied` holds any of the four.
+   - If the target release does not support `queued_ack_reaction`, remove it from `config.json`, confirm while the current server is running, and verify it is absent from `config.json.last-applied`.
+   - If the target release does not support the persona keys `model` and `effort`, remove them from every persona that sets them, confirm while the current server is running, and verify `config.json.last-applied` holds neither. These precautions do not replace any phase.
+3. **Stop with the bots, then install and pin the earlier build.** Run `claude-slack-channel-bots stop --stop-bots` and verify it succeeds, then install the earlier build (for example `bun install -g claude-slack-channel-bots@<version>`). While stopped, save the current `config.json`, `config.json.last-applied`, `config.json.request`, `config.json.pending` and `config.json.apply` outside the state directory for upgrading again as separate post-removal references; never overwrite phase 2's supported snapshot. Prepare copies of the old references with `resume_enabled: false` and phase 2's settings precautions, validate them with the earlier release, then restore them as `config.json` and `config.json.last-applied`; keep the current request, pending and apply files out of the state directory. Restore the earlier build's required Claude Code version pin before starting it.
 4. **Start the earlier release fresh with channels, then restore resume.** Run `claude-slack-channel-bots start`; verify every bot starts a new conversation with that release’s channels launch and no configuration load error. Only then set `resume_enabled` back to its previous value and confirm the change.
 
-The earlier release ignores Thread Memory and leaves its files alone. It delivers as ordinary messages replies still waiting for a thread decision, or decided since the queue was last tidied; it sets aside those decisions' records as unreadable and logs each in `server.log`, with no alert. Before upgrading again, stop with the bots and restore the saved current configuration, applied baseline and pending inputs. CSCB reports *Thread Memory changed while stopped* on upgrading again.
+The earlier release ignores Thread Memory and leaves its files alone. It delivers as ordinary messages replies still waiting for a thread decision, or decided since the queue was last tidied; it sets aside those decisions' records as unreadable and logs each in `server.log`, with no alert.
+
+Before upgrading again, stop with the bots and restore the saved current configuration, applied baseline and pending inputs from phase 2's supported snapshot, first archiving the earlier run's files while stopped. Verify explicit supported Agents and applied `resume_enabled: false` before starting current Bots again. CSCB reports *Thread Memory changed while stopped* on upgrading again.
 
 ---
 
 ## Upgrading from pre-v0.6 (v0.5.x → v0.6.x)
 
-Remove these old relay artifacts by hand; installation does not remove them. The permission relay runs through agent-director.
-
-### 1. Remove old relay hook files
-
-Delete `~/.claude/hooks/permission-relay.sh` and `~/.claude/hooks/ask-relay.sh` if present.
-
-### 2. Remove orphan settings.json hook entries
-
-In `~/.claude/settings.json`, remove only the matching stale entries:
-
-- Any object inside `hooks.PermissionRequest` whose `hooks[].command` ends in `permission-relay.sh`, or inside `hooks.PreToolUse` with `"matcher": "AskUserQuestion"` whose `hooks[].command` ends in `ask-relay.sh`.
+1. **Remove old hook files.** Delete `~/.claude/hooks/permission-relay.sh` and `~/.claude/hooks/ask-relay.sh` if present; installation leaves them in place. The permission relay runs through agent-director.
+2. **Remove stale hook entries.** In `~/.claude/settings.json`, remove only objects inside `hooks.PermissionRequest` whose `hooks[].command` ends in `permission-relay.sh`, or inside `hooks.PreToolUse` with `"matcher": "AskUserQuestion"` whose `hooks[].command` ends in `ask-relay.sh`.

@@ -278,6 +278,8 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { dirname, join, relative, resolve } from 'path'
+import { spawnSync } from 'node:child_process'
+import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 
 import { AD_VERSION_CHECK_FAIL_EXIT_CODE, SR25_NOTE_PREFIX, SR25_PREFIX } from '../scripts/ad-version-check.ts'
 import { AD_ERROR_CLASS_CONFLICT, AD_ERROR_CLASS_UNAVAILABLE } from '../src/ad-error-class.ts'
@@ -5046,20 +5048,49 @@ const ROW_DELETION_ELEMENT = 'the row-deletion note names `agent-director-admin`
 
 const BRIDGE_RELEASE_ELEMENT = 'bridge release note describes preparation and downgrade'
 const BRIDGE_RELEASE_LINK = `(${RUNBOOK_DOC}#upgrading-to-agent-selection)`
+const BRIDGE_RELEASE_HEADING = '### Agent declaration compatibility'
 const BRIDGE_RELEASE_ITEMS = [
   code('agent'), code('"claude"'), /optional/i, /confirm/i,
+  code('"agent": "claude"'), /every Bot/i, /read[^.]*preview/i, /recorded the declaration/i,
   /next release/i, /session/i, /Conversation/i,
   BRIDGE_RELEASE_LINK,
   `(${RUNBOOK_DOC}#downgrading-to-an-earlier-release)`,
 ]
 
-/** Find this release after publishing as well as while it is Unreleased. */
+/** Note identity is independent of its tested prose and shared migration link.
+ * Multiple releases can contain the same subsection title; retain every one. */
+function releaseSubsections(changelog: string, title: string): string[] {
+  return headings(changelog).filter(h => h.text === title).map(h =>
+    requiredSection(changelog.split('\n').slice(h.line).join('\n'), title, CHANGELOG_FILE))
+}
+
 function bridgeReleaseEntry(changelog: string): string {
-  const entries = headings(changelog).filter(h => h.level === 2)
-    .map(h => requiredSection(changelog, h.text, CHANGELOG_FILE))
-    .filter(text => text.includes(BRIDGE_RELEASE_LINK))
+  const entries = releaseSubsections(changelog, BRIDGE_RELEASE_HEADING)
   if (entries.length !== 1) throw new Error(`expected one bridge release entry, found ${entries.length}`)
   return flat(entries[0])
+}
+
+const REQUIRED_AGENT_RELEASE_ELEMENT = 'required Agent note leads with bridge preparation and links the maintained procedure'
+const REQUIRED_AGENT_RELEASE_ITEMS = [
+  /requires `agent`/i, /exact `"claude"`/i, /refuses that persona alone/i,
+  /other personas run/i, /conversation and stored work are kept/i,
+  /before upgrading[^.]*bridge[^.]*0\.19\.x/i,
+  /add `"agent": "claude"` to every Bot/i, /read[^.]*preview/i, /confirm/i,
+  `[Upgrading to agent selection]${BRIDGE_RELEASE_LINK}`,
+]
+function requiredAgentReleaseEntry(changelog: string): string {
+  const notes = releaseSubsections(changelog, '### Breaking changes')
+    .flatMap(textUnits).filter(unit => /^- Every persona now\b/.test(unit))
+  if (notes.length !== 1) throw new Error(`expected one required Agent note, found ${notes.length}`)
+  return flat(notes[0])
+}
+function requiredAgentReleaseProblems(changelog: string): string[] {
+  const missing = docRowProblems(requiredAgentReleaseEntry, REQUIRED_AGENT_RELEASE_ITEMS, changelog)
+  if (missing.length) return missing
+  return orderedTextProblems(requiredAgentReleaseEntry(changelog), [
+    /before upgrading[^.]*bridge[^.]*0\.19\.x/i, /add `"agent": "claude"` to every Bot/i,
+    /read[^.]*preview/i, /confirm/i,
+  ])
 }
 
 /**
@@ -5078,6 +5109,7 @@ const RELEASE_ENTRY_CHECKS: [element: string, problems: (changelog: string) => s
     ]
   }],
   [BRIDGE_RELEASE_ELEMENT, changelog => docRowProblems(bridgeReleaseEntry, BRIDGE_RELEASE_ITEMS, changelog)],
+  [REQUIRED_AGENT_RELEASE_ELEMENT, requiredAgentReleaseProblems],
   ...BREAKING_NOTE.map(([part, pattern]): [string, (changelog: string) => string[]] => [
     `the breaking note: ${part}`,
     (changelog) => lacking(flat(linkTexts(releaseNotes(changelog))), [pattern]),
@@ -5265,12 +5297,10 @@ describe('the CHANGELOG release entry, read through OPERATOR_TEXTS (list)', () =
       [RELEASE_ENTRY_CHECKS[0][0], 'the unreleased entry published, none left', (text) => text.replace(/^## Unreleased\b.*$/m, '## 0.11.1 (2026-10-07)')],
       ...BRIDGE_RELEASE_ITEMS.map((item): [string, string, (text: string) => string] => [
         BRIDGE_RELEASE_ELEMENT, `bridge note lacking ${String(item)}`, text =>
-          // Removing the locator must fail the carrier lookup itself. Other
-          // omissions keep the carrier findable and test its individual facts.
-          item === BRIDGE_RELEASE_LINK
-            ? text.replaceAll(BRIDGE_RELEASE_LINK, '(bridge-procedure-removed)')
-            : withItemCut(text, bridgeReleaseEntry, item),
+          withItemCut(text, bridgeReleaseEntry, item),
       ]),
+      [REQUIRED_AGENT_RELEASE_ELEMENT, 'the required declaration removed', text =>
+        withItemCut(text, requiredAgentReleaseEntry, /requires `agent`/i)],
       ...BREAKING_NOTE.map(([part]): [string, string, (text: string) => string] => [`the breaking note: ${part}`, "the breaking note dropped, as in the contract entry", breakingNote]),
       ['`access.json` is kept until rollback is no longer wanted, because the previous CSCB reads it', 'the keep sentence dropped', (text) =>
         text.replace(/ Keep `access\.json` until rollback is no longer wanted, because the previous CSCB reads it\./, '')],
@@ -8457,9 +8487,10 @@ const kindRowOf = (via: Via) => tableRowOf(RECEIVING_HEADING, `${VIA_ROWS[via]} 
 /** The tools table's row of `tool` (a row's passage). */
 const toolRowOf = (tool: string) => tableRowOf(TOOLS_HEADING, `${code(tool)} |`)
 
-/** The numbered steps of "Downgrading to an earlier release", one line each, link targets dropped. */
+/** Numbered downgrade steps, including continuations through the next step or section end; link targets dropped. */
 function downgradeSteps(readme: string): string[] {
-  return requiredSection(readme, DOWNGRADE_HEADING, USER_DOCS_NAME).split('\n').filter((line) => /^\d+\. /.test(line)).map((line) => linkTexts(flat(line)))
+  return requiredSection(readme, DOWNGRADE_HEADING, USER_DOCS_NAME)
+    .split(/(?=^\d+\. )/m).filter(step => /^\d+\. /.test(step)).map(step => linkTexts(flat(step.trim())))
 }
 
 /** Downgrade step `n` (a row's passage); throws when the `n`th numbered step is missing or not numbered `n`. */
@@ -9952,6 +9983,25 @@ describe('the README describes both channel modes', () => {
     /** The numbers of the downgrade steps, in order, comma-separated. */
     const stepNumbers = (text: string) => downgradeSteps(text).map((step) => /^\d+/.exec(step)![0]).join(',')
 
+    test.each(['', 'Procedure introduction.\n\n'])('downgrade step reader retains continuations within step and section boundaries: %p', introduction => {
+      const text = DOWNGRADE_HEADING + '\n' + introduction +
+        '1. First phase.\n   First continuation.\n\n' +
+        '2. Second phase.\n\n   Read the [preview](reload.md#reading-the-preview).\n' +
+        '   - Nested precaution.\n   1. Nested numbered precaution.\n\n   Confirm the change.\n' +
+        '3. Third phase.\n   Stop before installation.\n' +
+        '4. Fourth phase.\n\n   Last continuation.\n' +
+        '### Another procedure\n1. This phase is outside the downgrade.'
+      expect(downgradeSteps(text)).toEqual([
+        '1. First phase. First continuation.',
+        '2. Second phase. Read the preview. - Nested precaution. 1. Nested numbered precaution. Confirm the change.',
+        '3. Third phase. Stop before installation.',
+        '4. Fourth phase. Last continuation.',
+      ])
+      expect(downgradeStep(4)(text.split('\n### Another procedure')[0])).toBe('4. Fourth phase. Last continuation.')
+      expect(() => downgradeStep(5)(text)).toThrow('no step 5 in place')
+      expect(() => downgradeStep(2)(text.replace('\n2. Second phase.', '\n3. Second phase.'))).toThrow('no step 2 in place')
+    })
+
     test('"Downgrading to an earlier release" has exactly four numbered steps, 1 to 4', () => {
       expect(stepNumbers(readme())).toBe('1,2,3,4')
     })
@@ -10519,6 +10569,29 @@ describe('MCP-loss wording sensitivity', () => {
   })
 })
 
+/** Exact lines for narrow executable controls, with no new shell parser. */
+const downgradeLines = (...lines: string[]) => new RegExp('^' + lines.map(escapeRegExp).join('\n') + '$', 'm')
+const AGENT_REMOVAL_OPERATIONS: readonly (readonly [string, RegExp])[] = [
+  ['supported completed confirmation before the restore snapshot', /^wait_until 30 '[^']+' confirmation_settled supported$/m],
+  ['supported restore point saved before removal', /^snapshot_current_downgrade$/m],
+  ['live session captured before removal', /^capture_live_downgrade_session "\$\{EVIDENCE\}\/before-agent-removal\.json" \|\| fail /m],
+  ['refusal window opens', downgradeLines('REFUSAL_MARK="$(ad_shim_mark)"')],
+  ['Agent removed from every actual editable persona', downgradeLines('jq \'.personas |= map(del(.agent))\' "$' + '{SLACK_STATE_DIR}/config.json" | write_config')],
+  ['removal preview awaited', /^wait_for_file "\$\{SLACK_STATE_DIR\}\/config\.json\.pending" 30 'Agent removal preview absent'$/m],
+  ['removal preview saved for review', downgradeLines('cp -- "$' + '{SLACK_STATE_DIR}/config.json.pending" "$' + '{EVIDENCE}/agent-removal.preview"')],
+  ['removal preview read for the production refusal clause', /^bun -e 'const fs = await import\("node:fs"\); const \{ REFUSED_AGENT_KEPT_CLAUSE \} = await import\(process\.argv\[1\]\); if \(!fs\.readFileSync\(process\.argv\[2\], "utf8"\)\.includes\(REFUSED_AGENT_KEPT_CLAUSE\)\) process\.exit\(1\)' \\\n    "\$\{CSCB_PKG_DIR\}\/src\/reload-preview-clauses\.ts" "\$\{EVIDENCE\}\/agent-removal\.preview" \|\| fail /m],
+  ['Agent removal confirmed by the real gesture', /^mv "\$\{SLACK_STATE_DIR\}\/config\.json\.pending" "\$\{SLACK_STATE_DIR\}\/config\.json\.apply"$/m],
+  ['Agentless confirmation settles', /^wait_until 30 '[^']+' confirmation_settled missing$/m],
+  ['Agentless source and applied declarations observed with resume=false', /^current_agents_are missing \|\| fail /m],
+  ['live session captured after refusal', /^capture_live_downgrade_session "\$\{EVIDENCE\}\/after-agent-removal\.json" \|\| fail /m],
+  ['refusal kept exactly the original live instance and session', /^cmp -s -- "\$\{EVIDENCE\}\/before-agent-removal\.json" "\$\{EVIDENCE\}\/after-agent-removal\.json" \|\| fail /m],
+  ['refusal window closes', downgradeLines('REFUSAL_END="$(ad_shim_mark)"')],
+  ['refusal made no CSCB stop, replacement or key call', downgradeLines(
+    'for verb in kill pause spawn resume send-keys; do',
+    '    [[ "$(cscb_ad_count_between "$' + '{REFUSAL_MARK}" "$' + '{REFUSAL_END}" "$' + '{verb}")" == 0 ]] || fail "refusal made a CSCB $' + '{verb} call"',
+    'done')],
+]
+
 /** Ordered executable evidence, deliberately excluding comments and status text. */
 const DOWNGRADE_OPERATIONS: readonly (readonly [label: string, pattern: RegExp])[] = [
   [`native ${MIN_CLAUDE_CODE_VERSION} selected before either start`, new RegExp(`^real_prepare ${escapeRegExp(MIN_CLAUDE_CODE_VERSION)}$`, 'm')],
@@ -10536,7 +10609,10 @@ const DOWNGRADE_OPERATIONS: readonly (readonly [label: string, pattern: RegExp])
   ['disable-resume change is confirmed', /^mv .*config\.json\.pending" .*config\.json\.apply"$/m],
   ['last-applied false is observed before stopping', /^wait_until .*configuration_applied_is "\$\{SLACK_STATE_DIR\}\/config\.json" "\$\{SLACK_STATE_DIR\}\/config\.json\.last-applied" resume_enabled false$/m],
   ['reviewed bytes and applied configuration are verified before stopping', /^configuration_record_matches "\$\{SLACK_STATE_DIR\}\/config\.json" "\$\{SLACK_STATE_DIR\}\/config\.json\.last-applied" applied \\\n    \|\| fail 'disable-resume confirmation did not preserve reviewed bytes and applied configuration'$/m],
+  ...AGENT_REMOVAL_OPERATIONS,
   ['server and bots stop', /^stop_server --stop-bots$/m],
+  ['refused session ends only after explicit stop', /^wait_until 30 '[^']+' downgrade_session_finished$/m],
+  ['explicit stop reaches the refused session', /^\[\[ "\$\(cscb_ad_count_between "\$\{REFUSAL_END\}" - kill\)" -ge 1 \]\] \|\| fail /m],
   ['previous tarball is selected', /^PREVIOUS="\/opt\/claude-slack-channel-bots-0\.18\.0\/claude-slack-channel-bots-0\.18\.0\.tgz"$/m],
   ['previous tarball is bound to the installed package manifest', /^printf '\{"private":true,"dependencies":\{"claude-slack-channel-bots":"file:%s"\}\}\\n' "\$\{PREVIOUS\}" > "\$\{INSTALL\}\/package\.json"$/m],
   ['previous package is installed', /^\(cd "\$\{INSTALL\}" && bun install --ignore-scripts .*\)$/m],
@@ -10559,23 +10635,47 @@ const DOWNGRADE_OPERATIONS: readonly (readonly [label: string, pattern: RegExp])
   ['restore-resume change is confirmed', /^mv .*config\.json\.pending" .*config\.json\.apply"$/m],
   ['last-applied true is observed', /^wait_until .*jq -e '\.resume_enabled == true' .*config\.json\.last-applied"$/m],
   ['the stopped current-format authority is restored', /^restore_stopped_downgrade$/m],
+  ['restored current Bots retain supported Agents and resume=false', /^current_agents_are supported \|\| fail /m],
   ['CLI changes back to the current build before upgrading again', /^SCENARIO_CLI="\$\{CURRENT_CLI\}"$/m],
   ['current release starts again after the downgrade', /^start_server --live$/m],
+  ['restored current bot actually launches and connects', /^real_wait_launch "\$\{REAL_KEY\}"$/m],
 ]
 
 function downgradeExecutableText(text: string): string {
   return text.split('\n').filter(line => !/^\s*(?:#|echo\b|printf\s+['"]recorded:)/.test(line)).join('\n')
 }
 
+const DOWNGRADE_HELPER_OPERATIONS: readonly (readonly [helper: string, label: string, pattern: RegExp])[] = [
+  ['prepare_stopped_downgrade', 'reuse the earlier restore snapshot, never overwrite it', /if \[\[ -z "\$\{DOWNGRADE_SNAPSHOT:-\}" \]\]; then snapshot_current_downgrade; fi/],
+  ['snapshot_current_downgrade', 'refuse overwriting a saved snapshot', /\[\[ -z "\$\{DOWNGRADE_SNAPSHOT:-\}" \]\] \|\| fail /],
+  ['snapshot_current_downgrade', 'save exact bytes of every operator input', /for name in config\.json config\.json\.last-applied config\.json\.request config\.json\.pending config\.json\.apply; do\n        if \[\[ -e "\$\{SLACK_STATE_DIR\}\/\$\{name\}" \]\]; then/],
+  ['snapshot_current_downgrade', 'copy each present input', /cp -p -- "\$\{SLACK_STATE_DIR\}\/\$\{name\}" "\$\{DOWNGRADE_SNAPSHOT\}\/\$\{name\}"/],
+  ['snapshot_current_downgrade', 'verify snapshot bytes at a coherent point', /cmp -s -- "\$\{SLACK_STATE_DIR\}\/\$\{name\}" "\$\{DOWNGRADE_SNAPSHOT\}\/\$\{name\}" \|\| fail /],
+  ['snapshot_current_downgrade', 'verify absent inputs stayed absent during snapshot', /\[\[ ! -e "\$\{SLACK_STATE_DIR\}\/\$\{name\}" \]\] \|\| fail /],
+  ['current_agents_are', 'validate production applied authority and reviewed bytes', /configuration_record_matches "\$\{SLACK_STATE_DIR\}\/config\.json" "\$\{SLACK_STATE_DIR\}\/config\.json\.last-applied" applied \|\| return 1/],
+  ['current_agents_are', 'check every declaration, a nonempty Bot set and own Agent absence', /def declarations: \.personas \| length > 0 and all\(\.\[\];\n        if \$state == "supported" then has\("agent"\) and \.agent == "claude" else has\("agent"\) \| not end\);/],
+  ['current_agents_are', 'check editable, reviewed and applied declarations together', /\(\$config\[0\] \| declarations\) and \(\.source \| declarations\) and \(\.applied \| declarations\)/],
+  ['current_agents_are', 'retain disabled resume in source and authority', /and \$config\[0\]\.resume_enabled == false and \.applied\.resume_enabled == false/],
+  ['confirmation_settled', 'wait until pending and apply have been consumed', /\[\[ ! -e "\$\{SLACK_STATE_DIR\}\/config\.json\.pending" && ! -e "\$\{SLACK_STATE_DIR\}\/config\.json\.apply" \]\] \|\| return 1/],
+  ['confirmation_settled', 'observe the requested Agent state', /current_agents_are "\$1"/],
+  ['capture_live_downgrade_session', 'read the exact instance through harness AD', /real_ad get --instance-id "\$\{DOWNGRADE_INSTANCE\}"/],
+  ['capture_live_downgrade_session', 'require a live exact row with a meaningful session', /select\(\.instance_id == \$id and \(\.state == "waiting" or \.state == "working"\)\n        and \(\.session_id \| type == "string" and length > 0\)\)/],
+  ['capture_live_downgrade_session', 'compare both instance and session identity', /\| \{instance_id, session_id\}/],
+  ['downgrade_session_finished', 'explicit stop finishes the exact refused row', /\.instance_id == \$id and \(\.state == "ended" or \.state == "missing"\)/],
+]
+function downgradeHelperBody(text: string, name: string): string {
+  return text.split(name + '() {')[1]?.split('\n}')[0] ?? ''
+}
 function downgradeOperationProblems(script: string): string[] {
   const executable = downgradeExecutableText(script)
   let after = 0
-  return DOWNGRADE_OPERATIONS.flatMap(([label, pattern]) => {
+  return [...DOWNGRADE_OPERATIONS.flatMap(([label, pattern]) => {
     const found = pattern.exec(executable.slice(after))
     if (found === null) return [`missing or out of order: ${label}`]
     after += found.index + found[0].length
     return []
-  })
+  }), ...DOWNGRADE_HELPER_OPERATIONS.filter(([name, , pattern]) =>
+    !pattern.test(downgradeHelperBody(executable, name))).map(([, label]) => 'missing helper operation: ' + label)]
 }
 
 describe('R55: documented downgrade matches the executed safety barriers', () => {
@@ -10608,6 +10708,141 @@ describe('R55: documented downgrade matches the executed safety barriers', () =>
     const edited = script().replace(new RegExp(pattern.source, `${pattern.flags}g`), match => `# ${match}`)
     expect(edited).not.toBe(script())
     expect(downgradeOperationProblems(edited).length).toBeGreaterThan(0)
+  })
+  test.each(DOWNGRADE_HELPER_OPERATIONS)('sensitivity: %s cannot lose %s or retain it only in comments', (name, label, pattern) => {
+    const text = script()
+    const body = downgradeHelperBody(text, name)
+    expect(body).toMatch(pattern)
+    for (const replace of ['', '\n' + body.match(pattern)![0].split('\n').map(line => '# ' + line).join('\n') + '\n']) {
+      const edited = text.replace(body, body.replace(pattern, replace))
+      expect(downgradeOperationProblems(edited)).toContain('missing helper operation: ' + label)
+    }
+  })
+  test('sensitivity: Agent removal and confirmation cannot move after stop or installation', () => {
+    const text = script()
+    const start = text.indexOf('\nREFUSAL_MARK=')
+    const end = text.indexOf('\nREFUSAL_END=', start)
+    expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start)
+    const phase = text.slice(start, end)
+    for (const boundary of [/^stop_server --stop-bots$/m, /^\(cd "\$\{INSTALL\}".*$/m]) {
+      const edited = text.replace(phase, '').replace(boundary, line => line + phase)
+      expect(downgradeOperationProblems(edited).length).toBeGreaterThan(0)
+    }
+  })
+  test.each([false, true])('extracted snapshot preserves supported bytes and input absence through an agentless downgrade: inputs=%s', present => {
+    const root = mkdtempSync(join(tmpdir(), 'downgrade-restore-'))
+    const state = join(root, 'state'), reference = join(root, 'reference')
+    mkdirSync(state); mkdirSync(reference)
+    const names = ['config.json', 'config.json.last-applied', 'config.json.request', 'config.json.pending', 'config.json.apply']
+    const originals = names.map((name, index) => index < 2 || present ? Buffer.from('supported current ' + name + '\n') : undefined)
+    for (const [i, name] of names.entries()) if (originals[i]) writeFileSync(join(state, name), originals[i]!)
+    for (const name of names.slice(0, 2)) writeFileSync(join(reference, name), 'old reference\n')
+    const source = script()
+    const functions = source.slice(source.indexOf('prepare_stopped_downgrade()'), source.indexOf('real_prepare ' + MIN_CLAUDE_CODE_VERSION))
+    try {
+      const result = spawnSync('bash', ['-eu', '-c', [
+        'SCENARIO_ROOT=$1 SLACK_STATE_DIR=$1/state OLD_REFERENCE=$1/reference EARLIER_PKG=$1',
+        'fail() { echo "$*" >&2; exit 1; }',
+        'server_pid() { :; }',
+        'queue_all_delivered() { return 0; }',
+        'bun() { [[ $1 == -e ]]; }', // only the old-loader boundary, exercised separately in reload-fixtures
+        'configuration_applied_is() { cmp -s "$1.last-applied" "$' + '{DOWNGRADE_SNAPSHOT}/config.json.last-applied"; }',
+        functions,
+        'snapshot_current_downgrade',
+        'for name in config.json config.json.last-applied config.json.request config.json.pending config.json.apply; do printf "agentless %s\\n" "$name" > "$SLACK_STATE_DIR/$name"; done',
+        'prepare_stopped_downgrade',
+        'for name in config.json config.json.last-applied config.json.request config.json.pending config.json.apply; do printf "old-run %s\\n" "$name" > "$SLACK_STATE_DIR/$name"; done',
+        'restore_stopped_downgrade',
+      ].join('\n'), 'fixture', root], {
+        encoding: 'utf8', timeout: 5000,
+        env: hostSafeChildEnv(root, { tools: ['bash', 'mkdir', 'cp', 'cmp', 'mv'] }),
+      })
+      assertNoLeak(result)
+      expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' })
+      const snapshot = join(root, 'current-format-before-downgrade')
+      const read = (path: string) => existsSync(path) ? readFileSync(path) : undefined
+      for (const [i, name] of names.entries()) {
+        expect(read(join(state, name))).toEqual(originals[i])
+        expect(read(join(snapshot, name))).toEqual(originals[i])
+        expect(read(join(snapshot, 'old-run', name))).toEqual(Buffer.from('old-run ' + name + '\n'))
+        if (i >= 2) expect(read(join(snapshot, name + '.withheld'))).toEqual(Buffer.from('agentless ' + name + '\n'))
+      }
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+  test.each([
+    ['waiting', 'cscb_alpha', 'session-alpha', 0],
+    ['working', 'cscb_alpha', 'session-alpha', 0],
+    ['ended', 'cscb_alpha', 'session-alpha', 1],
+    ['missing', 'cscb_alpha', 'session-alpha', 1],
+    ['waiting', 'cscb_bravo', 'session-alpha', 1],
+    ['waiting', 'cscb_alpha', '', 1],
+    ['waiting', 'cscb_alpha', null, 1],
+  ] as const)('extracted AD evidence requires a live exact session: %s %s %s', (state, instance_id, session_id, status) => {
+    const root = mkdtempSync(join(tmpdir(), 'downgrade-session-'))
+    const row = join(root, 'row.json'), out = join(root, 'projection.json')
+    writeFileSync(row, JSON.stringify({ state, instance_id, session_id }))
+    const body = downgradeHelperBody(script(), 'capture_live_downgrade_session')
+    try {
+      const result = spawnSync('bash', ['-euo', 'pipefail', '-c', [
+        'DOWNGRADE_INSTANCE=cscb_alpha ROW=$1',
+        'real_ad() { cat "$ROW"; }', // canned AD response only; never invoke a native binary
+        'capture_live_downgrade_session() {' + body + '\n}',
+        'capture_live_downgrade_session "$2"',
+      ].join('\n'), 'fixture', row, out], {
+        encoding: 'utf8', timeout: 5000,
+        env: hostSafeChildEnv(root, { tools: ['bash', 'cat', 'jq'] }),
+      })
+      assertNoLeak(result)
+      expect(result.status === 0).toBe(status === 0)
+      if (status === 0) expect(JSON.parse(readFileSync(out, 'utf8'))).toEqual({ instance_id, session_id })
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+  test.each([
+    ['missing everywhere', 'missing', [{ name: 'alpha' }, { name: 'bravo' }], undefined, false, true],
+    ['supported everywhere', 'supported', [{ name: 'alpha', agent: 'claude' }], undefined, false, true],
+    ['one Bot still declares Agent', 'missing', [{ name: 'alpha' }, { name: 'bravo', agent: 'claude' }], undefined, false, false],
+    ['a present null is not missing', 'missing', [{ name: 'alpha', agent: null }], undefined, false, false],
+    ['no Bots is not evidence', 'missing', [], undefined, false, false],
+    ['editable changed but authority did not', 'missing', [{ name: 'alpha' }], [{ name: 'alpha', agent: 'claude' }], false, false],
+    ['supported restoration lost Agent', 'supported', [{ name: 'alpha' }], undefined, false, false],
+    ['restoration turned resume back on', 'supported', [{ name: 'alpha', agent: 'claude' }], undefined, true, false],
+  ] as const)('extracted declaration check: %s', (_label, wanted, personas, appliedPersonas, resume, passes) => {
+    const root = mkdtempSync(join(tmpdir(), 'downgrade-declarations-'))
+    const config = { personas, resume_enabled: resume }
+    writeFileSync(join(root, 'config.json'), JSON.stringify(config))
+    writeFileSync(join(root, 'config.json.last-applied'), JSON.stringify({
+      source: config, applied: { ...config, personas: appliedPersonas ?? personas },
+    }))
+    const body = downgradeHelperBody(script(), 'current_agents_are')
+    try {
+      // Exercise just the jq projection; the production-reader binding and
+      // its fail-closed return are independently pinned above.
+      const result = spawnSync('bash', ['-euo', 'pipefail', '-c', [
+        'SLACK_STATE_DIR=$1',
+        'configuration_record_matches() { return 0; }',
+        'current_agents_are() {' + body + '\n}',
+        'current_agents_are "$2"',
+      ].join('\n'), 'fixture', root, wanted], {
+        encoding: 'utf8', timeout: 5000,
+        env: hostSafeChildEnv(root, { tools: ['bash', 'jq'] }),
+      })
+      assertNoLeak(result)
+      expect(result.status === 0).toBe(passes)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+  test('sensitivity: changing only the old reference, stopping during refusal, or restoring agentless input fails', () => {
+    const text = script()
+    const edits = [
+      text.replace(AGENT_REMOVAL_OPERATIONS[4][1], 'write_old_reference "$' + '{OLD_REFERENCE}"'),
+      text.replace('for verb in kill pause spawn resume send-keys;', 'for verb in get status;'),
+      text.replace('else has("agent") | not end', 'else true end'),
+      text.replace('current_agents_are supported || fail', 'current_agents_are missing || fail'),
+      text.replace('if [[ -z "$' + '{DOWNGRADE_SNAPSHOT:-}" ]]; then snapshot_current_downgrade; fi', 'snapshot_current_downgrade'),
+    ]
+    for (const edited of edits) {
+      expect(edited).not.toBe(text)
+      expect(downgradeOperationProblems(edited).length).toBeGreaterThan(0)
+    }
   })
 
   test.each([
@@ -10910,9 +11145,38 @@ describe('the manual upgrade and release guidance', () => {
   })
 })
 
-// The optional bridge's public contract lives in the maintained references,
-// not the first-configuration/setup examples reserved for the later release.
+// Historical bridge prose is checked separately from the maintained upgrade.
 const BRIDGE_UPGRADE_HEADING = '### Upgrading to agent selection'
+const AGENT_UPGRADE_ITEMS = [
+  code('"agent": "claude"'), /every Bot/i, code(CONFIG_FILE_NAME), /preview/i,
+  /confirm/i, /record/i, /running sessions/i, /Conversations/i,
+  /unchanged identit/i, /compatible Claude/i,
+  /saving or restarting alone does not (?:confirm|apply)/i,
+  '(reload.md#confirming-a-change)', '(configuration.md#personas-configjson)',
+]
+const AGENT_DOWNGRADE_ITEMS = [
+  /0\.19\.1 (?:and|or) earlier/i, /refuse[^.]*configuration[^.]*record/i,
+  /remove `agent` from every Bot/i, /confirm on the running current release/i,
+  /verif[^.]*applied[^.]*no longer[^.]*`agent`/i,
+  /refuses each Bot on its own/i, /keeps its session and Conversation/i,
+  /out of service until the earlier release runs/i,
+  /bridge 0\.19\.x[^.]*`agent` needs no change/i,
+  /never hand.edit the adopted record/i,
+  /before removing `agent`, save the supported current configuration/i,
+  /matching authority and operator inputs/i, /exact bytes and file presence/i,
+]
+// Minimal prose for independent omission/order controls before .g2 lands.
+const AGENT_UPGRADE_EXAMPLE = BRIDGE_UPGRADE_HEADING + '\n\n' +
+  'On the optional-agent bridge 0.19.x release, add `"agent": "claude"` to every Bot in `config.json` (see [Personas](configuration.md#personas-configjson)). ' +
+  'Read the pending preview. Confirm using [Confirming a change](reload.md#confirming-a-change). Verify successful application recorded every declaration. ' +
+  'Only then upgrade onto this release and restart the server. If a Bot is still refused, add its Agent and confirm the change. ' +
+  'For unchanged identities and compatible Claude history, running sessions and Conversations are kept. Saving or restarting alone does not confirm an edit.'
+const AGENT_DOWNGRADE_EXAMPLE = DOWNGRADE_HEADING + '\n\n1. Drain.\n2. ' +
+  'Before removing `agent`, save the supported current configuration with matching authority and operator inputs, keeping exact bytes and file presence. ' +
+  '0.19.1 or earlier refuse a configuration or applied record holding `agent`: remove `agent` from every Bot, confirm on the running current release, ' +
+  'and verify the applied configuration no longer holds `agent` before installing the earlier release. ' +
+  'This refuses each Bot on its own, keeps its session and Conversation, and takes it out of service until the earlier release runs. ' +
+  'For a bridge 0.19.x release, `agent` needs no change. Never hand-edit the adopted record.\n3. Stop and install.\n4. Start fresh.\n'
 
 const BRIDGE_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
   [CONFIGURATION_DOC, ['required supported declaration and per-persona refusal', sectionOf(CONFIGURATION_DOC, '## Personas (config.json)'), [
@@ -10921,15 +11185,10 @@ const BRIDGE_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
     '(migration.md#upgrading-to-agent-selection)',
   ]]],
   [RUNBOOK_DOC, ['bridge preparation is confirmed before upgrading', sectionOf(RUNBOOK_DOC, BRIDGE_UPGRADE_HEADING), [
-    code('"agent": "claude"'), /every Bot/i, code(CONFIG_FILE_NAME), /preview/i,
-    /confirm/i, /upgrad/i, /running sessions/i, /Conversations/i, /record/i,
-    /sav(?:e|ing)[^.]*alone|saving or restarting alone/i,
-    '(reload.md#confirming-a-change)', '(configuration.md#personas-configjson)',
+    ...AGENT_UPGRADE_ITEMS,
   ]]],
-  [RUNBOOK_DOC, ['downgrade removes, confirms and verifies agent on the running bridge', downgradeStep(2), [
-    /0\.19\.1 and earlier/i, /refuse[^.]*configuration[^.]*record/i,
-    /remove[^.]*`agent`/i, /every Bot/i, /confirm/i, /0\.19\.x/,
-    /verif[^.]*applied[^.]*no longer[^.]*`agent`/i,
+  [RUNBOOK_DOC, ['downgrade confirms Agent removal on current and leaves bridge declarations unchanged', downgradeStep(2), [
+    ...AGENT_DOWNGRADE_ITEMS,
   ]]],
   [RELOAD_DOC, ['unchanged-identity agent edits restore or refuse service with the Conversation kept', text => {
     const table = firstTable(requiredSection(text, '## What a confirmation applies', RELOAD_DOC))
@@ -10964,13 +11223,73 @@ const BRIDGE_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
 ]
 
 const BRIDGE_PREPARE_ORDER = [
-  /add[^.]*"agent"\s*:\s*"claude"/i,
+  /on the optional.agent bridge 0\.19\.x/i,
+  /add[^.]*"agent"\s*:\s*"claude"[^.]*every Bot/i,
   /read[^.]*preview/i,
   /\b(?:confirm|apply the change)\b/i,
-  /(?:upgrad|restart)/i,
+  /verif[^.]*successful[^.]*record/i,
+  /upgrade[^.]*onto this release/i,
+  /restart[^.]*server/i,
+  /still refused[^.]*add[^.]*Agent[^.]*confirm/i,
+]
+const AGENT_DOWNGRADE_ORDER = [
+  /before removing `agent`, save the supported current configuration/i,
+  /remove `agent` from every Bot/i, /confirm on the running current release/i,
+  /verif[^.]*applied[^.]*no longer[^.]*`agent`/i, /before installing the earlier release/i,
 ]
 
 describe('required Agent and retained bridge documentation', () => {
+  // Historical text is the shipped note. A minimal current note keeps these
+  // controls independent of the doc pass; the actual two-note check is below.
+  const bothNotes = () => '# Changelog\n\n## Unreleased\n\n### Breaking changes\n\n' +
+    '- Every persona now requires `agent`; exact `"claude"` is supported. A missing or unsupported declaration refuses that persona alone while other personas run; its conversation and stored work are kept.' +
+    ' Before upgrading, prepare on the bridge 0.19.x release: add `"agent": "claude"` to every Bot, read the preview and confirm. ' +
+    '[Upgrading to agent selection]' + BRIDGE_RELEASE_LINK + '.\n\n' +
+    BRIDGE_RELEASE_HEADING + '\n\n' + bridgeReleaseEntry(operatorText(CHANGELOG_FILE))
+  test('same-link note selectors keep independent obligations across publication and separate release entries', () => {
+    const original = bothNotes()
+    const published = original.replace('## Unreleased', '## Unreleased\n\n## Published current release')
+    const separate = published.replace(BRIDGE_RELEASE_HEADING, '## Historical bridge\n\n' + BRIDGE_RELEASE_HEADING)
+    for (const doc of [original, published, separate]) {
+      expect(releaseCheck(BRIDGE_RELEASE_ELEMENT)(doc)).toEqual([])
+      expect(releaseCheck(REQUIRED_AGENT_RELEASE_ELEMENT)(doc)).toEqual([])
+      expect(RELEASE_ENTRY_CHECKS[0][1](doc)).toEqual([])
+    }
+  })
+  test.each([
+    [BRIDGE_RELEASE_ELEMENT, bridgeReleaseEntry, BRIDGE_RELEASE_ITEMS, REQUIRED_AGENT_RELEASE_ELEMENT],
+    [REQUIRED_AGENT_RELEASE_ELEMENT, requiredAgentReleaseEntry, REQUIRED_AGENT_RELEASE_ITEMS, BRIDGE_RELEASE_ELEMENT],
+  ] as const)('sensitivity: %s loses each obligation while its same-link neighbor stays valid', (element, passage, items, other) => {
+    const text = bothNotes()
+    for (const item of items) {
+      const edited = withItemCut(text, passage, item)
+      expect(passage(edited)).not.toBe(passage(text)) // identity survived the cut
+      expect(releaseCheck(element)(edited).length).toBeGreaterThan(0)
+      expect(releaseCheck(other)(edited)).toEqual([])
+    }
+  })
+  test.each(['bridge', 'required'] as const)('sensitivity: missing or ambiguous %s note never borrows its neighbor', which => {
+    const text = bothNotes()
+    const note = which === 'bridge' ? BRIDGE_RELEASE_HEADING + '\n\n' + bridgeReleaseEntry(text) : requiredAgentReleaseEntry(text)
+    const element = which === 'bridge' ? BRIDGE_RELEASE_ELEMENT : REQUIRED_AGENT_RELEASE_ELEMENT
+    const other = which === 'bridge' ? REQUIRED_AGENT_RELEASE_ELEMENT : BRIDGE_RELEASE_ELEMENT
+    for (const edited of [text.replace(note, ''), text + '\n\n## Duplicate carrier\n\n' +
+      (which === 'required' ? '### Breaking changes\n\n' : '') + note]) {
+      expect(releaseCheck(element)(edited).length).toBeGreaterThan(0)
+      expect(releaseCheck(other)(edited)).toEqual([])
+    }
+  })
+  test('sensitivity: the required note rejects wrong preparation, value or confirmation order', () => {
+    const text = bothNotes()
+    for (const edited of [
+      withItemCut(text, requiredAgentReleaseEntry, /bridge[^.]*0\.19\.x/i),
+      text.replace('read the preview and confirm', 'confirm and read the preview'),
+      text.replace('add `"agent": "claude"` to every Bot', 'add `"agent": "unsupported"` to every Bot'),
+    ]) {
+      expect(releaseCheck(REQUIRED_AGENT_RELEASE_ELEMENT)(edited).length).toBeGreaterThan(0)
+      expect(releaseCheck(BRIDGE_RELEASE_ELEMENT)(edited)).toEqual([])
+    }
+  })
   const cases = BRIDGE_DOC_ROWS.map(([file, [element, passage, required]]) => [file, element, passage, required] as const)
   test.each(cases)('%s: %s', (file, element, passage, required) => {
     expect({ element, problems: docRowProblems(passage, required, operatorText(file)) })
@@ -10978,7 +11297,9 @@ describe('required Agent and retained bridge documentation', () => {
   })
 
   test.each(cases)('sensitivity: %s: %s loses each omitted obligation', (file, element, passage, required) => {
-    const text = operatorText(file)
+    const text = element === 'bridge preparation is confirmed before upgrading' ? AGENT_UPGRADE_EXAMPLE
+      : element.startsWith('downgrade confirms Agent removal') ? AGENT_DOWNGRADE_EXAMPLE : operatorText(file)
+    expect(docRowProblems(passage, required, text)).toEqual([])
     for (const item of required.map(resolveItem)) {
       const edited = withItemCut(text, passage, item)
       expect({ element, item: String(item), rejected: docRowProblems(passage, [item], edited).length > 0 })
@@ -10986,24 +11307,63 @@ describe('required Agent and retained bridge documentation', () => {
     }
   })
 
-  test('publishing the bridge entry preserves its release obligations', () => {
+  test('both shipped notes share the migration link and survive publishing', () => {
     const text = operatorText(CHANGELOG_FILE)
     const published = text.replace(/^## Unreleased\b.*$/m, '## Unreleased\n\n## 1.0.0 (2026-11-22)')
     expect(published).not.toBe(text)
-    expect(releaseCheck(BRIDGE_RELEASE_ELEMENT)(published)).toEqual([])
+    for (const doc of [text, published]) {
+      expect(bridgeReleaseEntry(doc)).toContain(BRIDGE_RELEASE_LINK)
+      expect(requiredAgentReleaseEntry(doc)).toContain(BRIDGE_RELEASE_LINK)
+      expect(releaseCheck(BRIDGE_RELEASE_ELEMENT)(doc)).toEqual([])
+      expect(releaseCheck(REQUIRED_AGENT_RELEASE_ELEMENT)(doc)).toEqual([])
+      expect(RELEASE_ENTRY_CHECKS[0][1](doc)).toEqual([])
+    }
   })
 
-  test('bridge procedure orders add, read preview, confirm, then upgrade', () => {
+  test('bridge procedure orders preparation, upgrade AND restart, then refused recovery', () => {
     const section = sectionOf(RUNBOOK_DOC, BRIDGE_UPGRADE_HEADING)(operatorText(RUNBOOK_DOC))
     expect(orderedTextProblems(section, BRIDGE_PREPARE_ORDER)).toEqual([])
+    expect(section).not.toMatch(/on this running bridge|onto the next release/i)
   })
 
-  test.each([0, 1, 2])('sensitivity: bridge preparation action %s cannot follow its successor', i => {
-    const section = sectionOf(RUNBOOK_DOC, BRIDGE_UPGRADE_HEADING)(operatorText(RUNBOOK_DOC))
-    const action = section.match(BRIDGE_PREPARE_ORDER[i])
-    expect(action).not.toBeNull()
-    const at = action!.index!
-    const edited = section.slice(0, at) + section.slice(at + action![0].length) + ` ${action![0]}`
-    expect(orderedTextProblems(edited, BRIDGE_PREPARE_ORDER).length).toBeGreaterThan(0)
+  test('downgrade preparation removes and confirms before installation on current', () => {
+    expect(orderedTextProblems(downgradeStep(2)(operatorText(RUNBOOK_DOC)), AGENT_DOWNGRADE_ORDER)).toEqual([])
+  })
+
+  test('downgrade step reader rejects a phase-2 continuation fact omitted or moved into phase 3', () => {
+    const text = operatorText(RUNBOOK_DOC)
+    const row = BRIDGE_DOC_ROWS.find(([, [element]]) => element.startsWith('downgrade confirms Agent removal'))![1]
+    const [, passage, required] = row
+    const fact = 'confirm on the running current release'
+    expect(docRowProblems(passage, required, text)).toEqual([])
+    expect(orderedTextProblems(downgradeStep(2)(text), AGENT_DOWNGRADE_ORDER)).toEqual([])
+    const body = requiredSection(text, DOWNGRADE_HEADING, RUNBOOK_DOC)
+    const omitted = body.replace(rawLiteral(fact), '')
+    expect(omitted).not.toBe(body)
+    const moved = omitted.replace(/\n3\. /, '\n3. ' + fact + '. ')
+    expect(downgradeStep(3)(text.replace(body, moved))).toContain(fact)
+    for (const edited of [omitted, moved]) {
+      const doc = text.replace(body, edited)
+      expect(downgradeStep(2)(doc)).not.toContain(fact)
+      expect(docRowProblems(passage, required, doc)).toContain('lacks /confirm on the running current release/i')
+      expect(orderedTextProblems(downgradeStep(2)(doc), AGENT_DOWNGRADE_ORDER))
+        .toContain('missing or out of order: /confirm on the running current release/i')
+    }
+  })
+
+  test.each([
+    ['upgrade', AGENT_UPGRADE_EXAMPLE, BRIDGE_PREPARE_ORDER],
+    ['downgrade', AGENT_DOWNGRADE_EXAMPLE, AGENT_DOWNGRADE_ORDER],
+  ] as const)('sensitivity: %s rejects every omitted action and each adjacent reversal', (_label, example, order) => {
+    const text = flat(example)
+    expect(orderedTextProblems(text, order)).toEqual([])
+    for (const [i, item] of order.entries()) {
+      const action = text.match(item)![0]
+      expect(orderedTextProblems(text.replace(action, ''), order).length).toBeGreaterThan(0)
+      if (i === order.length - 1) continue
+      const next = text.match(order[i + 1])![0]
+      const swapped = text.replace(action, 'SWAP_ACTION').replace(next, action).replace('SWAP_ACTION', next)
+      expect(orderedTextProblems(swapped, order).length).toBeGreaterThan(0)
+    }
   })
 })

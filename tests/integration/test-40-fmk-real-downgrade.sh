@@ -21,15 +21,10 @@ printed() { bun "${PRINTER}" "$@" || fail "printer entry $1 failed"; }
 prepare_stopped_downgrade() {
     [[ -z "$(server_pid)" ]] || fail 'manual downgrade requires a stopped server'
     queue_all_delivered || fail 'manual downgrade requires every received item delivered'
-    DOWNGRADE_SNAPSHOT="${SCENARIO_ROOT}/current-format-before-downgrade"
-    mkdir "${DOWNGRADE_SNAPSHOT}"
+    # A caller may save before a deliberate edit. Never replace that restore
+    # point with the agentless configuration observed at the stopped boundary.
+    if [[ -z "${DOWNGRADE_SNAPSHOT:-}" ]]; then snapshot_current_downgrade; fi
     local name
-    for name in config.json config.json.last-applied config.json.request config.json.pending config.json.apply; do
-        if [[ -e "${SLACK_STATE_DIR}/${name}" ]]; then
-            cp -p -- "${SLACK_STATE_DIR}/${name}" "${DOWNGRADE_SNAPSHOT}/${name}"
-            cmp -s -- "${SLACK_STATE_DIR}/${name}" "${DOWNGRADE_SNAPSHOT}/${name}" || fail 'manual downgrade snapshot differs'
-        fi
-    done
     # The old loader, not an emulated compatibility schema, must accept the
     # preserved 0.18.0 reference before either active file is replaced.
     bun -e 'const m = await import(process.argv[1]); const c = m.loadPersonaConfig(process.argv[2], process.argv[3]); if (c.resume_enabled !== false) process.exit(1)' \
@@ -43,6 +38,25 @@ prepare_stopped_downgrade() {
     done
     for name in config.json.request config.json.pending config.json.apply; do
         if [[ -e "${SLACK_STATE_DIR}/${name}" ]]; then mv -- "${SLACK_STATE_DIR}/${name}" "${DOWNGRADE_SNAPSHOT}/${name}.withheld"; fi
+    done
+}
+snapshot_current_downgrade() {
+    [[ -z "${DOWNGRADE_SNAPSHOT:-}" ]] || fail 'current restore point already saved'
+    DOWNGRADE_SNAPSHOT="${SCENARIO_ROOT}/current-format-before-downgrade"
+    mkdir "${DOWNGRADE_SNAPSHOT}"
+    local name
+    for name in config.json config.json.last-applied config.json.request config.json.pending config.json.apply; do
+        if [[ -e "${SLACK_STATE_DIR}/${name}" ]]; then
+            cp -p -- "${SLACK_STATE_DIR}/${name}" "${DOWNGRADE_SNAPSHOT}/${name}"
+        fi
+    done
+    # Check the whole set after copying: a concurrent change invalidates it.
+    for name in config.json config.json.last-applied config.json.request config.json.pending config.json.apply; do
+        if [[ -e "${DOWNGRADE_SNAPSHOT}/${name}" ]]; then
+            cmp -s -- "${SLACK_STATE_DIR}/${name}" "${DOWNGRADE_SNAPSHOT}/${name}" || fail 'manual downgrade snapshot differs'
+        else
+            [[ ! -e "${SLACK_STATE_DIR}/${name}" ]] || fail 'manual downgrade snapshot presence differs'
+        fi
     done
 }
 restore_stopped_downgrade() {
@@ -238,6 +252,31 @@ old_reference_with_phase_two() {
         '$old[0].resume_enabled == $resume and ($old[0] | del(.resume_enabled)) == $kept[0]' > /dev/null \
         || fail 'downgrade reference differs from the kept reference beyond resume_enabled'
 }
+# The shared reader validates the real authority and its exact reviewed bytes
+# before these raw declaration checks. No adopted record is reconstructed.
+current_agents_are() {
+    configuration_record_matches "${SLACK_STATE_DIR}/config.json" "${SLACK_STATE_DIR}/config.json.last-applied" applied || return 1
+    jq -e --arg state "$1" --slurpfile config "${SLACK_STATE_DIR}/config.json" '
+      def declarations: .personas | length > 0 and all(.[];
+        if $state == "supported" then has("agent") and .agent == "claude" else has("agent") | not end);
+      ($config[0] | declarations) and (.source | declarations) and (.applied | declarations)
+      and $config[0].resume_enabled == false and .applied.resume_enabled == false
+    ' "${SLACK_STATE_DIR}/config.json.last-applied" > /dev/null
+}
+confirmation_settled() {
+    [[ ! -e "${SLACK_STATE_DIR}/config.json.pending" && ! -e "${SLACK_STATE_DIR}/config.json.apply" ]] || return 1
+    current_agents_are "$1"
+}
+capture_live_downgrade_session() {
+    real_ad get --instance-id "${DOWNGRADE_INSTANCE}" | jq -ce --arg id "${DOWNGRADE_INSTANCE}" '
+      select(.instance_id == $id and (.state == "waiting" or .state == "working")
+        and (.session_id | type == "string" and length > 0))
+      | {instance_id, session_id}' > "$1"
+}
+downgrade_session_finished() {
+    real_ad get --instance-id "${DOWNGRADE_INSTANCE}" | jq -e --arg id "${DOWNGRADE_INSTANCE}" \
+        '.instance_id == $id and (.state == "ended" or .state == "missing")' > /dev/null
+}
 # As the upgrade to this release kept it: no resume_enabled setting.
 KEPT_REFERENCE="${SCENARIO_ROOT}/reference-0.18.0-kept"
 OLD_REFERENCE="${SCENARIO_ROOT}/reference-0.18.0"
@@ -380,7 +419,31 @@ wait_until 30 'resume=false was not confirmed' configuration_applied_is "${SLACK
 configuration_record_matches "${SLACK_STATE_DIR}/config.json" "${SLACK_STATE_DIR}/config.json.last-applied" applied \
     || fail 'disable-resume confirmation did not preserve reviewed bytes and applied configuration'
 echo 'recorded: R55 step 2 resume_enabled=false confirmed'
+wait_until 30 'supported current confirmation not settled' confirmation_settled supported
+snapshot_current_downgrade
+real_wait_idle "${REAL_KEY}"
+DOWNGRADE_INSTANCE="$(real_instance "${REAL_KEY}")"
+capture_live_downgrade_session "${EVIDENCE}/before-agent-removal.json" || fail 'no live session before Agent removal'
+REFUSAL_MARK="$(ad_shim_mark)"
+jq '.personas |= map(del(.agent))' "${SLACK_STATE_DIR}/config.json" | write_config
+wait_for_file "${SLACK_STATE_DIR}/config.json.pending" 30 'Agent removal preview absent'
+cp -- "${SLACK_STATE_DIR}/config.json.pending" "${EVIDENCE}/agent-removal.preview"
+[[ -s "${EVIDENCE}/agent-removal.preview" ]] || fail 'Agent removal preview empty'
+bun -e 'const fs = await import("node:fs"); const { REFUSED_AGENT_KEPT_CLAUSE } = await import(process.argv[1]); if (!fs.readFileSync(process.argv[2], "utf8").includes(REFUSED_AGENT_KEPT_CLAUSE)) process.exit(1)' \
+    "${CSCB_PKG_DIR}/src/reload-preview-clauses.ts" "${EVIDENCE}/agent-removal.preview" || fail 'preview does not explain refusal with the session kept'
+mv "${SLACK_STATE_DIR}/config.json.pending" "${SLACK_STATE_DIR}/config.json.apply"
+wait_until 30 'Agent removal was not confirmed and applied' confirmation_settled missing
+current_agents_are missing || fail 'confirmed source or applied declarations retain Agent or lost resume=false'
+capture_live_downgrade_session "${EVIDENCE}/after-agent-removal.json" || fail 'refusal stopped the live session'
+cmp -s -- "${EVIDENCE}/before-agent-removal.json" "${EVIDENCE}/after-agent-removal.json" || fail 'refusal replaced the live session'
+REFUSAL_END="$(ad_shim_mark)"
+for verb in kill pause spawn resume send-keys; do
+    [[ "$(cscb_ad_count_between "${REFUSAL_MARK}" "${REFUSAL_END}" "${verb}")" == 0 ]] || fail "refusal made a CSCB ${verb} call"
+done
+[[ -f "${DOWNGRADE_SNAPSHOT}/config.json.last-applied" ]] || fail 'supported current restore point missing'
 stop_server --stop-bots
+wait_until 30 'explicit stop left the refused session live' downgrade_session_finished
+[[ "$(cscb_ad_count_between "${REFUSAL_END}" - kill)" -ge 1 ]] || fail 'explicit stop never killed the refused session'
 PREVIOUS="/opt/claude-slack-channel-bots-0.18.0/claude-slack-channel-bots-0.18.0.tgz"
 [[ -f "${PREVIOUS}" ]] || fail 'previous release tarball missing'
 INSTALL="${SCENARIO_ROOT}/downgrade-install"
@@ -478,6 +541,7 @@ stop_server --stop-bots
 sha256sum -c --quiet "${EVIDENCE}/thread-memory.sha256" || fail 'earlier release changed Thread Memory'
 ls -A "${SLACK_STATE_DIR}/threads" | cmp -s - "${EVIDENCE}/thread-memory-files" || fail 'earlier release changed the Thread Memory directory'
 restore_stopped_downgrade
+current_agents_are supported || fail 'current restoration lost supported Agents or applied resume=false'
 # Upgrading again runs the current build: the earlier loader rejects the
 # restored current-format authority.
 SCENARIO_CLI="${CURRENT_CLI}"

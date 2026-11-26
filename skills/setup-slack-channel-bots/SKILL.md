@@ -112,6 +112,14 @@ ls -l "$STATE_DIR/config.json" 2>/dev/null || echo "NOT_FOUND"
 
 ### Step 3 — Detect the server state
 
+For an existing setup, before upgrading prepare on the optional-agent bridge 0.19.x release, following [Upgrading to agent selection](../../docs/migration.md#upgrading-to-agent-selection). List every Bot whose entry lacks its own `agent` property. Add `"agent": "claude"`; this keeps its Conversation. An explicitly supplied unsupported value is not a missing property; use [the refusal diagnostic](../debug-slack-channel-bots/SKILL.md#persona-agent-refused) for it. If none are missing, say so.
+
+Use this read-only inventory on the existing configuration; it lists every missing declaration in configuration order, including when all Bots need one:
+
+```sh
+jq -r '.personas[] | select(has("agent") | not) | .name' "$STATE_DIR/config.json"
+```
+
 Before any edit, record whether a server is running and whether the
 last-applied record exists. Steps 4 and 10 use both.
 
