@@ -68,7 +68,7 @@ import { refusePersona, supportedPersonaFor } from './test-helpers/persona-confi
  */
 
 import { noticePost } from './test-helpers/server-post.ts'
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
@@ -222,6 +222,7 @@ interface LaunchRecord {
 }
 
 interface HarnessOptions {
+  isShuttingDown?: PersonaBringUpControllerDeps['isShuttingDown']
   /** Per-persona stub options (scripts); the leak marker is always on. */
   slack?: Partial<Record<'a' | 'b', StubSlackOptions>>
   /** Replaces the controller's step 3 (the harness's recording `bringUp` by default). */
@@ -356,6 +357,7 @@ function makeHarness(opts: HarnessOptions = {}): Harness {
       return launched
     },
     checkConfigDir: opts.checkConfigDir ?? checkLaunchConfigDir,
+    isShuttingDown: opts.isShuttingDown,
     ...(opts.serialize === undefined ? {} : { serialize: opts.serialize }),
     ...(opts.onLeftUp === undefined ? {} : { onLeftUp: opts.onLeftUp }),
     ...(opts.appliedPersonas === undefined ? {} : { appliedPersonas: opts.appliedPersonas }),
@@ -1687,4 +1689,75 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
     expect(h.conn.clock.pendingCount()).toBe(0)
     assertNoLeak(h.captured({ leftUp }))
   })
+})
+
+
+
+describe('Agent refusal at the shared bring-up controller', () => {
+  test('restoring a stale up entry stops it and rechecks local credentials and refuses invalid replacement tokens', async () => {
+    const h = makeHarness({ appliedPersonas: () => cfg.personas })
+    await h.startPass()
+    const old = h.controller.credentialsDigest(a.key)
+    const reads = h.reads.get(a.key)!
+    cfg = { ...cfg, personas: [refusePersona(a), b] }
+    // Publication may precede the serialized refusal turn. A return must not
+    // mistake this old up cache or its tokens for confirmed current service.
+    const bad = writeCredentialsFile(dir, relative(dir, a.credentials_file), { bot_token: undefined })
+    expect(bad).toBe(a.credentials_file)
+    cfg = { ...cfg, personas: [a, b] }
+    const result = await h.controller.bringUp(a, cfg.personas, { returnFromRefusal: true })
+    expect(result.outcome).toBe('broken')
+    expect(h.controller.isUp(a.key)).toBe(false)
+    expect(h.stops).toEqual([a.key])
+    expect(h.reads.get(a.key)).toBe(reads + 1)
+    expect(h.controller.credentialsDigest(a.key)).not.toBe(old)
+    expect(h.controller.isUp(b.key)).toBe(true)
+    expect(h.retryLaunches).toEqual([])
+    assertNoLeak(h.captured({ result }))
+  })
+
+  test('refusal attempts the connection close and not-up drop independently even when the drop fails', async () => {
+    const drops: string[] = []
+    const h = makeHarness({
+      appliedPersonas: () => cfg.personas,
+      onLeftUp: p => { drops.push(p.key); throw new Error(sentinelInMessage('drop')) },
+    })
+    await h.startPass()
+    const calls = ad.callCount()
+    const refused = refusePersona(a)
+    cfg = { ...cfg, personas: [refused, b] }
+    await expect(h.controller.bringUp(refused, cfg.personas)).rejects.toThrow()
+    expect(drops).toEqual([a.key])
+    expect(h.stops).toEqual([a.key])
+    expect(h.conn.manager.status(a.key)).toBeUndefined()
+    expect(h.controller.isUp(a.key)).toBe(false)
+    expect(h.controller.isUp(b.key)).toBe(true)
+    expect(ad.callCount()).toBe(calls)
+    assertNoLeak(h.captured())
+  })
+})
+
+
+
+test.each(['refused-again', 'shutdown'] as const)('restoration rechecks %s after waiting for the stale connection to stop', async boundary => {
+  let shuttingDown = false
+  const h = makeHarness({ appliedPersonas: () => cfg.personas, isShuttingDown: () => shuttingDown })
+  await h.startPass()
+  const stop = h.conn.manager.stop.bind(h.conn.manager)
+  const gate = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>()
+  const held = spyOn(h.conn.manager, 'stop').mockImplementation(async (key, reason) => {
+    await stop(key, reason); entered.resolve(); await gate.promise
+  })
+  const reads = h.reads.get(a.key)
+  const restoring = h.controller.bringUp(a, cfg.personas, { returnFromRefusal: true })
+  try {
+    await entered.promise
+    if (boundary === 'shutdown') shuttingDown = true
+    else cfg = { ...cfg, personas: [refusePersona(a), b] }
+  } finally { gate.resolve(); await restoring; held.mockRestore() }
+  expect(h.reads.get(a.key)).toBe(reads)
+  expect(h.conn.manager.status(a.key)).toBeUndefined()
+  expect(h.retryLaunches).toEqual([])
+  expect(h.controller.isUp(a.key)).toBe(false)
+  assertNoLeak(h.captured())
 })

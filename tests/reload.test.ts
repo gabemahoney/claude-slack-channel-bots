@@ -3071,6 +3071,7 @@ describe('the default step 3 body updates each persona once (lifecycleApplySlots
     const inputs: ApplyStepInputs = {
       previous,
       applied,
+      refused: [],
       removed: [],
       added: [],
       destructiveOld: [],
@@ -4722,4 +4723,68 @@ describe('module import', () => {
     expect(child.stderr).toBe('')
     expect(readdirSync(home)).toEqual([])
   }, 15_000)
+})
+
+
+
+describe('Agent service detection stays pure until confirmation', () => {
+  test.each(['restore', 'refuse', 'all-refused', 'refused-noop'] as const)('%s: one safe pending emission, no AD fact or lifecycle work, and silent unchanged ticks', async kind => {
+    const personas = materialized('alpha', 'bravo')
+    if (kind === 'restore' || kind === 'refused-noop') personas.forEach(p => Reflect.deleteProperty(p, 'agent'))
+    h.writeRecord(configOf(...personas))
+    h.writeConfig(configOf(...personas))
+    const run = await h.startDetecting({ realLifecycle: true })
+    await run.ticks.tick()
+    const before = JSON.parse(h.readRecord()!.toString())
+    const after = structuredClone(personas)
+    if (kind === 'restore') after[0]!.agent = 'claude'
+    else if (kind === 'refuse') Reflect.deleteProperty(after[0]!, 'agent')
+    else if (kind === 'all-refused') after.forEach(p => Reflect.deleteProperty(p, 'agent'))
+    const reads = run.tickCredentialsReads.length
+    const ad = run.composition!.agentDirectorCalls.length
+    const cp = run.checkpoint()
+    h.writeConfigBytes(JSON.stringify({ personas: after }, null, 4))
+    await run.ticks.tick()
+    expect(run.since(cp)).toEqual(pendingWritten())
+    expect(h.pendingHeader()).toBe(kind === 'refused-noop' ? NO_EFFECTIVE_CHANGE_PREVIEW : previewHeader({ inPlace: kind === 'all-refused' ? 2 : 1 }))
+    expect(run.lastPreviewText()).toEqual(h.pendingLines())
+    expect(run.composition!.agentDirectorCalls.slice(ad)).toEqual([])
+    if (kind !== 'restore') expect(run.tickCredentialsReads.slice(reads)).not.toContain(after[0]!.credentials_file)
+    else expect(run.tickCredentialsReads.slice(reads)).toContain(after[0]!.credentials_file)
+    expect(run.controller.applied()!.config.personas[0]!.agentStatus).toBe(kind === 'restore' || kind === 'refused-noop' ? 'refused' : 'supported')
+    const current = JSON.parse(h.readRecord()!.toString())
+    expect({ source: current.source, applied: current.applied }).toEqual({ source: before.source, applied: before.applied })
+    expectNoPostNoLeak(run)
+    const unchanged = run.checkpoint()
+    await run.ticks.ticks(3)
+    expect(run.since(unchanged)).toEqual(NO_RUN_ACTIVITY)
+    expect(run.composition!.agentDirectorCalls.slice(ad)).toEqual([])
+    expectNoPostNoLeak(run)
+  })
+
+  test('an independent validation error still blocks an all-refused candidate and confirmation', async () => {
+    const personas = materialized('alpha', 'bravo')
+    h.writeRecord(configOf(...personas))
+    h.writeConfig(configOf(...personas))
+    const run = await h.startDetecting({ realLifecycle: true })
+    await run.ticks.tick()
+    const before = applicationState(h.readRecord()!)
+    const calls = run.composition!.agentDirectorCalls.length
+    const after = personas.map(p => { const refused = { ...p }; Reflect.deleteProperty(refused, 'agent'); return refused })
+    const cp = run.checkpoint()
+    h.writeConfig({ personas: after, unknown_setting: true })
+    await run.ticks.tick()
+    expect(h.pendingHeader()).toStartWith('INVALID: ')
+    expect(run.invalidLines()).toHaveLength(1)
+    expect(run.since(cp).lifecycle).toEqual([])
+    expectNoPostNoLeak(run)
+    h.confirm()
+    await run.ticks.tick()
+    expect(h.pendingHeader()).toStartWith('INVALID: ')
+    expect(applicationState(h.readRecord()!)).toEqual(before)
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.composition!.agentDirectorCalls.slice(calls)).toEqual([])
+    expectNoPostNoLeak(run)
+  })
+
 })

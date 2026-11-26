@@ -66,6 +66,11 @@ export interface ConnectionHarnessOptions {
   /** Dry run: no stub is registered and no token is handed to the manager. */
   incarnationFor?: (key: string) => string | undefined
   canRevalidateMembership?: (key: string) => boolean
+  /**
+   * Current service eligibility, as server.ts checks its applied supported
+   * persona. Omitted: retain the manager's unrestricted default.
+   */
+  isEligible?: (key: string) => boolean
   dryRun?: boolean
   /** Per-persona-name stub options, merged over the leak marker. */
   stubOptions?: Readonly<Record<string, StubSlackOptions>>
@@ -175,6 +180,7 @@ export function makeConnectionHarness(
     factory: slack.factory,
     incarnationFor: opts.incarnationFor,
     canRevalidateMembership: opts.canRevalidateMembership,
+    isEligible: opts.isEligible,
     clock,
     log: (line) => void lines.push(line),
     onStatus: (key, status) => {

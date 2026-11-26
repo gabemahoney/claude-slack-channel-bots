@@ -450,6 +450,7 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
       // change nothing the server serves.
       ['bringUps', constOf('createPersonaBringUpController')],
       ['connections', constOf('createPersonaConnectionManager')],
+      ['suspendService', 'key => { deliveryLifecycle?.clearDeferred(key) cancelRestartTimer(key) retryTimers.stop(key, UNAVAILABLE_RETRY_STOP_NOT_UP) }'],
       // Cancel retries and both hold resolvers (Memory, then Post) through the
       // isolation helper at teardown submission; the later routing cleanup
       // still includes them all.
@@ -534,6 +535,7 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
       runPersonaStorageCheck: './jsonl-persistence-check.ts',
       createUnavailableRetryController: './unavailable-retry.ts',
       UNAVAILABLE_RETRY_STOP_TORN_DOWN: './unavailable-retry.ts',
+      UNAVAILABLE_RETRY_STOP_NOT_UP: './unavailable-retry.ts',
       createPersonaEpisodes: './persona-episodes.ts',
       createTmuxUnresponsiveCondition: './persona-episodes.ts',
       createConflictLatch: './conflict-latch.ts',

@@ -69,6 +69,8 @@ import {
   RELOAD_INVALID,
   renderChangePlanCounts,
   type CredentialsPersonaChange,
+  type AgentServiceChange,
+  type RefusedPersonaChange,
   type InPlaceSetting,
   type InvalidChangePlan,
   type ValidChangePlan,
@@ -108,9 +110,10 @@ export type ApplyStepName = (typeof APPLY_STEPS)[number]
 
 /** A persona modified in place: its new and its previous declaration, and what changed. */
 export interface InPlaceApplyInput {
-  persona: Persona
-  previous: Persona
+  persona: ConfiguredPersona
+  previous: ConfiguredPersona
   settings: InPlaceSetting[]
+  agentChange?: AgentServiceChange
 }
 
 /** A persona whose credentials content changed: its declaration and the plan's entry for it. */
@@ -133,6 +136,8 @@ export interface ApplyStepInputs {
   previous: PersonaConfig
   /** The configuration step 1 applied (the confirmed candidate). */
   applied: PersonaConfig
+  /** Informational plan metadata; it selects no lifecycle operation. */
+  refused: readonly RefusedPersonaChange[]
   /**
    * The removed personas, as the previous configuration declares them, in
    * its order. A `name` change is a removal of the old key (and an addition
@@ -140,11 +145,11 @@ export interface ApplyStepInputs {
    */
   removed: PersonaFields[]
   /** The added personas, as the candidate declares them, in candidate order. */
-  added: Persona[]
+  added: ConfiguredPersona[]
   /** The destructively modified personas, as the previous configuration declares them (the old half), in candidate order. */
   destructiveOld: PersonaFields[]
   /** The destructively modified personas, as the candidate declares them (the new half), in candidate order. */
-  destructiveNew: Persona[]
+  destructiveNew: ConfiguredPersona[]
   /** The personas modified in place, in candidate order. */
   inPlace: InPlaceApplyInput[]
   /**
@@ -175,6 +180,8 @@ export type ApplyLifecycleMembers = Pick<
 
 /** Options of an apply bring-up (`ReloadLifecycleOps.bringUp`). */
 export interface ApplyBringUpOptions {
+  /** Unchanged identity returning from Agent refusal, without recovery cleanup. */
+  returnFromRefusal?: boolean
   /**
    * The persona is not new: it is broken by its credentials and its
    * credentials file changed (step 5's recovery). Its
@@ -232,16 +239,18 @@ export function applyStepInputs(plan: ValidChangePlan, previous: PersonaConfig, 
   return {
     previous,
     applied,
+    refused: plan.refused,
     // Removal and destructive precedence retire the old life regardless of Agent refusal.
     removed: plan.removed.map(p => personaByKey(previous, p.key)),
-    added: plan.added.map(p => personaByKey(applied, p.key)).filter(isSupportedPersona),
+    added: plan.added.map(p => personaByKey(applied, p.key)),
     destructiveOld: plan.destructive.map(p => personaByKey(previous, p.key)),
-    destructiveNew: plan.destructive.map(p => personaByKey(applied, p.key)).filter(isSupportedPersona),
-    // Identity-preserving transitions involving refusal are owned by Task 3.
-    inPlace: plan.inPlace.flatMap(p => {
-      const pair = supportedPair(p.key)
-      return pair ? [{ ...pair, settings: [...p.settings] }] : []
-    }),
+    destructiveNew: plan.destructive.map(p => personaByKey(applied, p.key)),
+    inPlace: plan.inPlace.map(p => ({
+      persona: personaByKey(applied, p.key),
+      previous: personaByKey(previous, p.key),
+      settings: [...p.settings],
+      ...(p.agentChange ? { agentChange: p.agentChange } : {}),
+    })),
     credentials: credentials.filter(c => c.change.credentialsBroken !== true),
     credentialsBroken: credentials.filter(c => c.change.credentialsBroken === true),
   }
@@ -346,7 +355,10 @@ export function lifecycleApplySlots(
         keepGoing,
       ),
     'in-place-updates': async (inputs) => {
-      const changes = onePerPersona(inputs.inPlace)
+      const changes = onePerPersona(inputs.inPlace).filter(change =>
+        change.agentChange?.kind === 'bring-up' || change.agentChange?.kind === 'refuse' ||
+        (isSupportedPersona(change.persona) && isSupportedPersona(change.previous)),
+      )
       const byKey = new Map(changes.map((change) => [change.persona.key, change]))
       await fanOutPersonas(
         changes.map((change) => change.persona),
@@ -384,7 +396,7 @@ export function lifecycleApplySlots(
       const onBringUpFailure = (persona: Persona, err: unknown) => onFailure('bring-ups', persona, err)
       await Promise.all([
         fanOutPersonas(
-          [...inputs.added, ...inputs.destructiveNew],
+          [...inputs.added, ...inputs.destructiveNew].filter(isSupportedPersona),
           (persona) => members.bringUp(persona, inputs.applied),
           onBringUpFailure,
           keepGoing,

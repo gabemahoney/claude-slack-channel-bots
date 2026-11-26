@@ -41,7 +41,8 @@
  */
 
 import { queueRetentionClause } from './reload-preview-clauses.ts'
-import { sameAgentDeclaration } from './agent-profiles.ts'
+import { CLAUDE_PROFILE, sameAgentDeclaration, type SupportedAgent } from './agent-profiles.ts'
+import { restoredAgentClause, REFUSED_AGENT_KEPT_CLAUSE } from './reload-preview-clauses.ts'
 import { REVIEW_OMISSION_CLAUSE, REVIEW_FUTURE_CLAUSE, REVIEW_RESET_CLAUSE, REVIEW_RETENTION_CLAUSE, REVIEW_ABSENCE_REPLACEMENT } from './reload-preview-clauses.ts'
 import type { ReviewedChannelEffect } from './shared-channels.ts'
 import type { MembershipReading } from './channel-membership.ts'
@@ -53,6 +54,10 @@ import {
   SERVER_PATH_SETTINGS,
   type ChannelMode,
   isSupportedPersona,
+  isRefusedPersona,
+  missingPersonaAgentReason,
+  unsupportedPersonaAgentReason,
+  type RefusedPersona,
   type ConfiguredPersona,
   type PersonaFields,
   type Persona,
@@ -227,7 +232,7 @@ export type DestructiveSetting = (typeof DESTRUCTIVE_SETTINGS)[number]
 /**
  * The settings applied in place, immediately,
  * in the order they are reported. Both modes use the same channel list,
- * destination, DM, reply reminder, Reaction Notice and bridge agent settings.
+ * destination, DM, reply reminder, Reaction Notice and agent settings.
  */
 export const IN_PLACE_SETTINGS = [
   'channels',
@@ -339,6 +344,20 @@ export interface DestructivePersonaChange extends ChangePlanPersonaRef {
 export interface InPlacePersonaChange extends ChangePlanPersonaRef {
   /** The changed settings, in `IN_PLACE_SETTINGS` order. */
   settings: InPlaceSetting[]
+  /** Identity-unchanged service transition, classified once with the settings. */
+  agentChange?: AgentServiceChange
+}
+
+export type AgentServiceChange =
+  | { kind: 'bring-up'; agent: SupportedAgent }
+  | { kind: 'refuse' }
+  | { kind: 'refusal-changed' }
+
+/** Informational only: never an additional change or lifecycle action. */
+export interface RefusedPersonaChange extends ChangePlanPersonaRef {
+  reason: RefusedPersona['refusal']['reason']
+  /** The config owner's safe reason sentences, without the indexed reference. */
+  reasonText: string
 }
 
 /** A persona whose credentials file, at the same path, has changed content. */
@@ -453,6 +472,8 @@ export interface ValidChangePlan {
   /** Safe, deterministic facts from the same authority merge used at apply. */
   sharedReview?: { generation: number; channels: ReviewedChannelView[] }
   valid: true
+  /** Every candidate refusal, in candidate order, including unchanged entries. */
+  refused: RefusedPersonaChange[]
   /** Candidate personas whose key the applied set lacks, in candidate order. */
   added: AddedPersonaChange[]
   /** Applied personas whose key the candidate lacks, in applied order. */
@@ -558,7 +579,7 @@ function samePathWith(facts: ChangePlanFacts): (a: string | undefined, b: string
   return (a, b) => a === b || (a !== undefined && b !== undefined && facts.realPath(a) === facts.realPath(b))
 }
 
-/** Shared channel, destination, DM, reminder, Reaction Notice and bridge agent settings apply in place in either mode. */
+/** Shared channel, destination, DM, reminder, Reaction Notice and Agent settings apply in place in either mode. */
 function personaSectionChanges(before: ConfiguredPersona, after: ConfiguredPersona): InPlaceSetting[] {
   const was = new Map(before.channels.map((c) => [c.id, c.delivery]))
   const now = new Map(after.channels.map((c) => [c.id, c.delivery]))
@@ -573,6 +594,15 @@ function personaSectionChanges(before: ConfiguredPersona, after: ConfiguredPerso
     agent: before.agentStatus !== after.agentStatus || before.refusal?.reason !== after.refusal?.reason || !sameAgentDeclaration(before.agent, after.agent),
   }
   return IN_PLACE_SETTINGS.filter((setting) => changed[setting])
+}
+
+/** Refusal structure is normalized by config; rejected values never reach the plan. */
+function agentServiceChange(before: ConfiguredPersona, after: ConfiguredPersona): AgentServiceChange | undefined {
+  if (isSupportedPersona(after)) {
+    return isRefusedPersona(before) ? { kind: 'bring-up', agent: after.agent } : undefined
+  }
+  if (isSupportedPersona(before)) return { kind: 'refuse' }
+  return before.refusal.reason !== after.refusal.reason ? { kind: 'refusal-changed' } : undefined
 }
 
 /** Two values of one server-wide setting are equal (paths by real path, anything else by JSON value). */
@@ -679,7 +709,7 @@ export { isCredentialsBroken }
  *   everything fresh;
  * - modified in place: `channels` (the set of IDs), a kept channel's
  *   `delivery`, `permission_prompts`, `dm.enabled`, `dm.contact` or
- *   `stop_hook_bootstrap`, `reaction_notices` or the optional bridge `agent`
+ *   `stop_hook_bootstrap`, `reaction_notices` or the `agent`
  *   declaration changed. The same fields apply in both modes;
  * - credentials changed: same `credentials_file` by real path, and the
  *   current digest or marker differs from the held one (never in dry run or
@@ -745,6 +775,7 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
 
   const plan: ValidChangePlan = {
     valid: true,
+    refused: [],
     added: [],
     removed: applied.personas.filter((p) => !nextKeys.has(p.key)).map(p => ({ ...refOf(p), queueOpenCount: facts.queueOpenCount?.(p.key) ?? 0 })),
     destructive: [],
@@ -759,6 +790,13 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
 
   for (const persona of next.personas) {
     const ref = refOf(persona)
+    if (isRefusedPersona(persona)) {
+      plan.refused.push({
+        ...ref,
+        reason: persona.refusal.reason,
+        reasonText: persona.refusal.reason === 'missing' ? missingPersonaAgentReason() : unsupportedPersonaAgentReason(),
+      })
+    }
     const before = appliedByKey.get(persona.key)
     if (before === undefined) {
       const causes = facts.addedCannotComeUp?.get(persona.key) ?? []
@@ -793,7 +831,8 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
     let changed = false
     const settings = personaSectionChanges(before, persona)
     if (settings.length > 0) {
-      plan.inPlace.push({ ...ref, settings })
+      const agentChange = agentServiceChange(before, persona)
+      plan.inPlace.push({ ...ref, settings, ...(agentChange ? { agentChange } : {}) })
       changed = true
     }
     if (isSupportedPersona(persona) && credentialsChanged(persona.key, persona.credentials_file, facts)) {
@@ -950,6 +989,7 @@ export const NO_EFFECTIVE_CHANGE = 'no effective change'
  * their expected lines from them; re-exported here unchanged.
  */
 export { DESTRUCTIVE_PREFIX, DESTRUCTIVE_RETIRED_CLAUSE, REMOVED_RETIRED_CLAUSE }
+export { restoredAgentClause, REFUSED_AGENT_KEPT_CLAUSE }
 
 /** Start of an invalid candidate's preview. */
 export const INVALID_PREFIX = 'INVALID:'
@@ -959,6 +999,20 @@ const NOTHING_WILL_BE_APPLIED = 'Nothing will be applied.'
 
 function personaRef(p: Pick<ChangePlanPersonaRef, 'name' | 'key'>): string {
   return `persona ${renderPersonaRef(p.name, p.key)}`
+}
+
+/** Complete unescaped line; only renderPreviewLines applies escaping. */
+export function restoredAgentLine(p: ChangePlanPersonaRef, agent: SupportedAgent): string {
+  return `${personaRef(p)}: ${restoredAgentClause(agent, CLAUDE_PROFILE.agent)}.`
+}
+
+function refusedAgentExplanation(p: RefusedPersonaChange): string {
+  return `${p.reasonText} ${REFUSED_AGENT_KEPT_CLAUSE}.`
+}
+
+/** Complete unescaped line using the config owner's reason sentences. */
+export function refusedAgentLine(p: RefusedPersonaChange): string {
+  return `${personaRef(p)}: ${refusedAgentExplanation(p)}`
 }
 
 /**
@@ -1057,10 +1111,14 @@ export function inheritedPromptFileWarnings(
  * own prompt file warning (`ownPromptFileWarning`), each empty when nothing
  * stops it. Pure; unescaped (`renderPreviewLines` escapes).
  */
-export function destructiveLine(p: DestructivePersonaChange): string {
+export function destructiveLine(p: DestructivePersonaChange, refused?: RefusedPersonaChange): string {
   const what = p.settings.map((setting) =>
     setting === 'name' ? 'name changed' : `${setting} changed to ${JSON.stringify(p[setting])}`,
   )
+  if (refused) {
+    return `${DESTRUCTIVE_PREFIX} ${personaRef(p)} ${what.join(' and ')}: the old identity will be retired: its session stopped and never resumed. ` +
+      `The new identity is recorded: ${refusedAgentExplanation(refused)}`
+  }
   return (
     `${DESTRUCTIVE_PREFIX} ${personaRef(p)} ${what.join(' and ')}: ${DESTRUCTIVE_RETIRED_CLAUSE}` +
     `${configDirWarning(p.configDirUnresolvable, '')}${ownPromptFileWarning(p.ownPromptFileProblem)}.`
@@ -1068,7 +1126,8 @@ export function destructiveLine(p: DestructivePersonaChange): string {
 }
 
 /** An addition's preview line, each of its three forms ending with the own prompt file warning (`ownPromptFileWarning`). */
-function addedLine(p: AddedPersonaChange): string {
+function addedLine(p: AddedPersonaChange, refused?: RefusedPersonaChange): string {
+  if (refused) return `${personaRef(p)} is added: ${refusedAgentExplanation(refused)}`
   const warning = ownPromptFileWarning(p.ownPromptFileProblem)
   if (p.cannotComeUp === undefined) return `${personaRef(p)} is added; whether it can come up could not be checked${warning}.`
   if (p.cannotComeUp.length === 0) return `${personaRef(p)} is added: it will be brought up and launched${warning}.`
@@ -1207,10 +1266,6 @@ function credentialsEffect(c: CredentialsPersonaChange): string {
     : `${unusable}: the current connection is kept, instance kept`
 }
 
-/** The preview effect of a bridge agent declaration change; never describes other edits. */
-export const BRIDGE_AGENT_CHANGE_CLAUSE =
-  'agent changed: applied in place; this agent change has no effect on the Bot or its running session, and its Conversation is kept; the next release requires agent on every Bot'
-
 /**
  * One persona's non-destructive effects, or undefined when it has none with a
  * line of its own. Its own `claude_config_dir` clause carries the
@@ -1222,12 +1277,15 @@ function modifiedLine(
   inPlace: InPlacePersonaChange | undefined,
   nextLaunch: NextLaunchPersonaChange | undefined,
   credentials: CredentialsPersonaChange | undefined,
+  refused: RefusedPersonaChange | undefined,
 ): string | undefined {
   const effects: string[] = []
   if (inPlace !== undefined) {
     const settings = inPlace.settings.filter((setting) => setting !== 'agent')
     if (settings.length > 0) effects.push(`${settings.join(', ')} changed: applied in place immediately, instance kept`)
-    if (inPlace.settings.includes('agent')) effects.push(BRIDGE_AGENT_CHANGE_CLAUSE)
+    if (inPlace.agentChange?.kind === 'bring-up') {
+      effects.push(restoredAgentClause(inPlace.agentChange.agent, CLAUDE_PROFILE.agent))
+    }
   }
   if (nextLaunch !== undefined) {
     for (const { group, settings } of nextLaunchGroups(nextLaunch.own)) {
@@ -1240,8 +1298,15 @@ function modifiedLine(
       effects.push(`${settings.join(', ')} changed: ${NEXT_LAUNCH_CLAUSES[group]('own', false)}${warning}`)
     }
   }
-  if (credentials !== undefined) effects.push(credentialsEffect(credentials))
-  return effects.length === 0 ? undefined : `${personaRef(ref)}: ${effects.join('; ')}.`
+  if (credentials !== undefined) {
+    effects.push(inPlace?.agentChange?.kind === 'bring-up'
+      ? `credentials file ${JSON.stringify(credentials.path)} changed: ${credentials.problem === undefined
+        ? 'the new content is used for bring-up'
+        : `it cannot be used (${credentials.problem})`}`
+      : credentialsEffect(credentials))
+  }
+  if (effects.length === 0) return refused ? refusedAgentLine(refused) : undefined
+  return `${personaRef(ref)}: ${effects.join('; ')}.${refused ? ` ${refusedAgentExplanation(refused)}` : ''}`
 }
 
 /**
@@ -1374,22 +1439,26 @@ export function renderPreviewLines(plan: ChangePlan): string[] {
   if (plan.noEffectiveChange) {
     return [
       `${PENDING_PREVIEW_TITLE} ${NO_EFFECTIVE_CHANGE}: applying it would change no persona and no server-wide setting.`,
+      ...plan.refused.map(refusedAgentLine),
       ...sharedLines,
     ].map(escapeCause)
   }
   const lines = [`${PENDING_PREVIEW_TITLE} ${renderChangePlanCounts(changePlanCounts(plan))}.`]
+  const refusedByKey = new Map(plan.refused.map(p => [p.key, p]))
   lines.push(...plan.removed.map(removedLine))
-  lines.push(...plan.destructive.map(destructiveLine))
-  lines.push(...plan.added.map(addedLine))
+  lines.push(...plan.destructive.map(p => destructiveLine(p, refusedByKey.get(p.key))))
+  lines.push(...plan.added.map(p => addedLine(p, refusedByKey.get(p.key))))
 
   const inPlaceByKey = new Map(plan.inPlace.map((p) => [p.key, p]))
   const nextLaunchByKey = new Map(plan.nextLaunch.map((p) => [p.key, p]))
   const credentialsByKey = new Map(plan.credentials.map((p) => [p.key, p]))
   const modified = new Map<string, ChangePlanPersonaRef>()
   for (const p of [...plan.inPlace, ...plan.nextLaunch, ...plan.credentials]) modified.set(p.key, p)
+  const separateLines = new Set([...plan.added, ...plan.destructive].map(p => p.key))
+  for (const p of plan.refused) if (!separateLines.has(p.key)) modified.set(p.key, p)
   const inCandidateOrder = [...modified.values()].sort((a, b) => a.index - b.index)
   for (const ref of inCandidateOrder) {
-    const line = modifiedLine(ref, inPlaceByKey.get(ref.key), nextLaunchByKey.get(ref.key), credentialsByKey.get(ref.key))
+    const line = modifiedLine(ref, inPlaceByKey.get(ref.key), nextLaunchByKey.get(ref.key), credentialsByKey.get(ref.key), refusedByKey.get(ref.key))
     if (line !== undefined) lines.push(line)
   }
 

@@ -196,8 +196,8 @@
  *   5's recovery bring-up. Nothing touches another persona; no
  *   agent-director call.
  *
- * - **in-place update** (apply step 3): a
- *   persona whose channel list or a kept channel's `delivery`, common
+ * - **in-place update** (apply step 3): for ordinary supported-to-supported
+ *   updates, a persona whose channel list or a kept channel's `delivery`, common
  *   `permission_prompts`, `dm.*`,
  *   `stop_hook_bootstrap` or `reaction_notices` changed
  *   keeps its instance, Slack connection, Web API client, MCP session, restart,
@@ -212,6 +212,19 @@
  *   naming what changed. A key no longer applied when the operation runs gets
  *   nothing. Makes no Slack or agent-director call; never rejects. Dry run:
  *   the same.
+ *   Identity-unchanged Agent transitions are exceptions, including when
+ *   combined with those other settings. Restoration forgets the cached DM
+ *   conversation and logs `agentServiceRestoredLine`, then calls the bring-up
+ *   body in the same serialized turn, without credentials-recovery cleanup.
+ *   The shared controller supersedes stale service state and credentials,
+ *   performs ordinary local/Slack checks and, once up, reaches the session
+ *   through the ordinary start collision ladder. Refusal cancels service
+ *   timers and controller retries, closes Slack and drops MCP through
+ *   `createNotUpSessionDropper`, then logs `personaAgentRefusedLogLine`.
+ *   Refusal makes no agent-director call and starts no recovery. Neither
+ *   transition tears down or retires the identity, clears unrelated holds,
+ *   or forgets its queue or Thread Memory. Current declaration and shutdown
+ *   guards still apply inside the turn and across bring-up awaits.
  *
  * The four per-persona operations run through the per-persona lifecycle
  * serializer, so each starts only after every operation already
@@ -251,6 +264,7 @@
  *   [slack] persona "<name>" (key=<key>): storage check at apply failed: <thrown value>
  *   [slack] persona "<name>" (key=<key>): not brought up — the server is shutting down
  *   [slack] persona "<name>" (key=<key>): updated in place (<settings>); its instance, Slack connection and MCP session are kept[; its cached DM conversation is forgotten | ; forgetting its cached DM conversation failed: <thrown value>]
+ *   [slack] persona "<name>" (key=<key>): updated in place (<settings>); its instance is kept; bringing it up through the ordinary checks[; forgetting its cached DM conversation failed: <thrown value>]
  *   [slack] persona "<name>" (key=<key>): in-place update failed: <thrown value>
  *   [slack] persona "<name>" (key=<key>): broken by its credentials and its credentials file changed — bringing it up again
  *   [slack] persona "<name>" (key=<key>): not brought up again — it is not broken by its credentials now, so its changed credentials are applied as a credentials change
@@ -299,7 +313,8 @@ import {
   teardownKillRefusalNoticeText,
   type KillFailure,
 } from './checked-kill.ts'
-import { isSupportedPersona, type ConfiguredPersona, type PersonaFields, type Persona, type PersonaConfig } from './config.ts'
+import { isSupportedPersona, isRefusedPersona, type ConfiguredPersona, type PersonaFields, type Persona, type PersonaConfig } from './config.ts'
+import { personaAgentRefusedLogLine } from './persona-diagnostics.ts'
 import {
   KILL_RETRY_ALERT_NONE,
   KILL_RETRY_ALERT_ORDINARY,
@@ -343,6 +358,11 @@ export function threadMemoryLoadAtApplyFailedLine(persona: Pick<Persona, 'name' 
   return `[slack] persona ${renderPersonaRef(persona.name, persona.key)}: Thread Memory load at apply failed: ${describeThrownValue(error)}`
 }
 
+/** A service transition keeps the identity; it makes no connection-kept promise. */
+export function agentServiceRestoredLine(persona: PersonaFields, settings: readonly InPlaceSetting[]): string {
+  return `[slack] persona ${renderPersonaRef(persona.name, persona.key)}: updated in place (${settings.join(', ')}); its instance is kept; bringing it up through the ordinary checks`
+}
+
 /** Dependencies of `createPersonaLifecycle`. */
 export interface PersonaLifecycleDeps {
   /** The per-persona lifecycle serializer's `run` (the server's one shared instance). */
@@ -365,6 +385,8 @@ export interface PersonaLifecycleDeps {
   /** Cancel Thread Memory retries and hold resolution synchronously at teardown
    * submission, before any awaited step. Later routing cleanup repeats it. */
   cancelThreadMemory?(key: string): void
+  /** Cancel service-only delayed work without retiring workers or forgetting durable/input state. */
+  suspendService?(key: string): void
   /** Load before opening this persona's Socket Mode connection. */
   loadThreadMemory?(key: string): void | Promise<void>
   /**
@@ -1112,7 +1134,7 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
 
   async function runBringUp(
     persona: Persona,
-    applied: PersonaConfig,
+    applied: Pick<PersonaConfig, 'personas'>,
     options: ApplyBringUpOptions = {},
   ): Promise<PersonaBringUpResultSummary> {
     if (!eligible(persona)) return { outcome: 'broken', failures: [] }
@@ -1145,7 +1167,7 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
     }
     if (!eligible(persona)) return { outcome: 'broken', failures: [] }
     if (deps.isShuttingDown()) { log(skipLine); return { outcome: 'broken', failures: [] } }
-    const result = await deps.bringUps.bringUp(persona, applied.personas)
+    const result = await deps.bringUps.bringUp(persona, applied.personas, { returnFromRefusal: options.returnFromRefusal })
     if (result.outcome !== 'up' || !eligible(persona)) return result
     // Shutdown may have begun during the bring-up: no instance is launched.
     if (deps.isShuttingDown()) {
@@ -1178,7 +1200,7 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
    * broken by its credentials again, when the preparation goes ahead. A
    * failed step is logged and the rest still run.
    */
-  async function prepareRecovery(persona: Persona, applied: PersonaConfig): Promise<PersonaBringUpResultSummary | undefined> {
+  async function prepareRecovery(persona: Persona, applied: Pick<PersonaConfig, 'personas'>): Promise<PersonaBringUpResultSummary | undefined> {
     const { key } = persona
     const prefix = `[slack] persona ${renderPersonaRef(persona.name, key)}`
     if (!isCredentialsBroken(deps.bringUps.state(key))) {
@@ -1213,7 +1235,7 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
    * bring-up that found the persona no longer broken by its credentials
    * (never through the serializer again: the re-entrancy rule).
    */
-  async function runReconnectCredentials(persona: Persona, applied: PersonaConfig): Promise<PersonaCredentialsChangeResult> {
+  async function runReconnectCredentials(persona: Persona, applied: Pick<PersonaConfig, 'personas'>): Promise<PersonaCredentialsChangeResult> {
     if (!eligible(persona)) return { kind: 'skipped' }
     const { key } = persona
     const prefix = `[slack] persona ${renderPersonaRef(persona.name, key)}`
@@ -1276,13 +1298,38 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
   // -------------------------------------------------------------------------
 
   async function runUpdateInPlace(change: InPlaceApplyInput): Promise<void> {
-    const { persona, settings } = change
-    const { key } = persona
+    const { settings } = change
+    const { key } = change.persona
+    let persona: ConfiguredPersona | undefined
     try {
-      // Keep lookup failures visible; removal and refusal both skip effects.
-      if (!isSupportedPersona(persona) || !deps.appliedPersonas().some(p => p.key === key && isSupportedPersona(p))) return
+      if (deps.isShuttingDown()) return
+      persona = deps.appliedPersonas().find(p => p.key === key)
+      if (!persona) return
+      if (change.agentChange?.kind === 'refuse') {
+        if (!isRefusedPersona(persona)) return
+        try { deps.suspendService?.(key) } catch (err) {
+          log(`[slack] persona ${renderPersonaRef(persona.name, key)}: in-place update failed: ${describeThrownValue(err)}`)
+        }
+        await deps.bringUps.bringUp(persona, deps.appliedPersonas())
+        if (!deps.isShuttingDown() && deps.appliedPersonas().some(p => p.key === key && isRefusedPersona(p))) {
+          log(personaAgentRefusedLogLine(persona.refusal.message))
+        }
+        return
+      }
+      if (!isSupportedPersona(persona)) return
+      if (change.agentChange?.kind === 'bring-up') {
+        // A fresh connection can represent changed credentials even at the
+        // same path; discard only its cached DM, never identity or holds.
+        let line = agentServiceRestoredLine(persona, settings)
+        try { deps.destinations.forget(key) } catch (err) {
+          line += `; forgetting its cached DM conversation failed: ${describeThrownValue(err)}`
+        }
+        log(line)
+        await runBringUp(persona, { personas: [...deps.appliedPersonas()] }, { returnFromRefusal: true })
+        return
+      }
     } catch (err) {
-      log(`[slack] persona ${renderPersonaRef(persona.name, key)}: in-place update failed: ${describeThrownValue(err)}`)
+      log(`[slack] persona ${renderPersonaRef(change.persona.name, key)}: in-place update failed: ${describeThrownValue(err)}`)
       return
     }
     const changed = settings.length > 0 ? settings.join(', ') : 'no setting'

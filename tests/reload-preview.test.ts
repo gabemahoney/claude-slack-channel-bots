@@ -53,9 +53,13 @@ import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync,
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { CLAUDE_PROFILE } from '../src/agent-profiles.ts'
+import { restoredAgentClause as importFreeRestored, REFUSED_AGENT_KEPT_CLAUSE as importFreeRefused } from '../src/reload-preview-clauses.ts'
 import { OPERATOR_PROMPT_FILE_NOT_REGULAR } from '../src/bot-system-prompt.ts'
 import {
   channelModeOf,
+  missingPersonaAgentReason,
+  unsupportedPersonaAgentReason,
   configReadFailurePredicate,
   DEFAULT_ACK_REACTION,
   DEFAULT_QUEUED_ACK_REACTION,
@@ -86,7 +90,10 @@ import type { PersonaBringUpStep } from '../src/persona-start.ts'
 import { applyStepInputs } from '../src/reload-apply.ts'
 import {
   buildChangePlan,
-  BRIDGE_AGENT_CHANGE_CLAUSE,
+  restoredAgentClause,
+  restoredAgentLine,
+  refusedAgentLine,
+  REFUSED_AGENT_KEPT_CLAUSE,
   reviewedChannelLine,
   type ReviewedChannelView,
   changePlanCounts,
@@ -262,6 +269,7 @@ function bravoRotated(extra: { broken?: string[]; problem?: string } = {}): Chan
 function planWith(overrides: Partial<ValidChangePlan>): ValidChangePlan {
   return {
     valid: true,
+    refused: [],
     added: [],
     destructive: [],
     inPlace: [],
@@ -904,14 +912,23 @@ describe('credentials changed', () => {
 })
 
 // ---------------------------------------------------------------------------
-// Epic 1 bridge preview, retained until Task 3 replaces transition policy.
+// Agent service transitions.
 // ---------------------------------------------------------------------------
 
-describe('bridge agent preview', () => {
-  test('the bridge clause pins its promise and next-release requirement', () => {
-    expect(BRIDGE_AGENT_CHANGE_CLAUSE).toBe(
-      'agent changed: applied in place; this agent change has no effect on the Bot or its running session, and its Conversation is kept; the next release requires agent on every Bot',
+describe('Agent service preview', () => {
+  test('the clauses pin the conditional conversation promise and own no final punctuation', () => {
+    expect(restoredAgentClause('claude', 'claude')).toBe(
+      'agent set to "claude": applied in place; it will be brought up when this change is confirmed; ' +
+      'its conversation is kept if it runs on "claude" (every conversation started by an earlier release runs on "claude"); ' +
+      'otherwise its next launch is an agent switch: it starts a new conversation on "claude", and the earlier conversation is not resumed, even after switching back',
     )
+    expect(REFUSED_AGENT_KEPT_CLAUSE).toBe('It will not run until a supported agent is added; its session and conversation are kept')
+    expect(restoredAgentClause).toBe(importFreeRestored)
+    expect(REFUSED_AGENT_KEPT_CLAUSE).toBe(importFreeRefused)
+    expect(restoredAgentLine(ref('alpha', 0), CLAUDE_PROFILE.agent))
+      .toBe('persona "alpha" (key=alpha): ' + restoredAgentClause(CLAUDE_PROFILE.agent, CLAUDE_PROFILE.agent) + '.')
+    expect(refusedAgentLine({ ...ref('alpha', 0), reason: 'missing', reasonText: missingPersonaAgentReason() }))
+      .toBe('persona "alpha" (key=alpha): ' + missingPersonaAgentReason() + ' ' + REFUSED_AGENT_KEPT_CLAUSE + '.')
   })
 
   test.each(['add', 'remove'] as const)('%s: one counted Bot line per change, in candidate order', (direction) => {
@@ -927,8 +944,9 @@ describe('bridge agent preview', () => {
     expect(changePlanCounts(plan)).toEqual(counts({ inPlace: 2 }))
     expect(lines).toEqual([
       header({ inPlace: 2 }),
-      `persona "bravo" (key=bravo): ${BRIDGE_AGENT_CHANGE_CLAUSE}.`,
-      `persona "alpha" (key=alpha): ${BRIDGE_AGENT_CHANGE_CLAUSE}.`,
+      ...['bravo', 'alpha'].map((name, index) => direction === 'add'
+        ? restoredAgentLine(ref(name, index + 1), CLAUDE_PROFILE.agent)
+        : refusedAgentLine({ ...ref(name, index + 1), reason: 'missing', reasonText: missingPersonaAgentReason() })),
     ])
   })
 
@@ -947,11 +965,11 @@ describe('bridge agent preview', () => {
     expect(lines).toEqual([
       header({ inPlace: 1 }),
       `persona ${renderPersonaRef(name, plan.inPlace[0]!.key)}: stop_hook_bootstrap changed: applied in place immediately, instance kept; ` +
-        `${BRIDGE_AGENT_CHANGE_CLAUSE}; model changed: ${nextLaunchClause('model', 'own')}.`,
+        `${restoredAgentClause(CLAUDE_PROFILE.agent, CLAUDE_PROFILE.agent)}; model changed: ${nextLaunchClause('model', 'own')}.`,
     ])
     expect(lines[1]).toContain(JSON.stringify(name))
     expect(lines.every(line => !/[\r\n]/.test(line))).toBe(true)
-    expect(lines[1]!.split('agent changed:')).toHaveLength(2)
+    expect(lines[1]!.split('agent set to')).toHaveLength(2)
   })
 
   test('formatting and escaped spelling of the same parsed declaration retain no effective change', () => {
@@ -976,12 +994,118 @@ describe('bridge agent preview', () => {
     const { plan, lines } = previewBetween(parse(before), parse(after))
     expect(changePlanCounts(plan)).toEqual(counts({ added: 1, removed: 1, destructive: 1 }))
     expect(plan.inPlace).toEqual([])
-    expect(lines.join('\n')).not.toContain(BRIDGE_AGENT_CHANGE_CLAUSE)
+    expect(lines.join('\n')).not.toContain(restoredAgentClause(CLAUDE_PROFILE.agent, CLAUDE_PROFILE.agent))
     expect(lines.slice(1)).toEqual([
       removedLine(plan.removed[0]!),
       destructiveLine(plan.destructive[0]!),
       'persona "delta" (key=delta) is added: it will be brought up and launched.',
     ])
+  })
+})
+
+// ---------------------------------------------------------------------------
+describe('refused candidate preview forms', () => {
+  test.each(['missing', 'unsupported'] as const)('%s: unchanged, newly refused and all-refused candidates remain valid with one explanation each', reason => {
+    const before = baseInput()
+    const after = structuredClone(before)
+    for (const bot of after.personas) {
+      if (reason === 'missing') Reflect.deleteProperty(bot, 'agent')
+      else Object.assign(bot, { agent: fakeToken(BOT_TOKEN_PREFIX, 'rejected-agent') })
+    }
+    for (const old of [before, after]) {
+      const { plan, lines } = previewBetween(parse(old), parse(after))
+      const unchanged = old === after
+      expect(plan.valid).toBe(true)
+      expect(plan.noEffectiveChange).toBe(unchanged)
+      expect(changePlanCounts(plan)).toEqual(counts({ inPlace: unchanged ? 0 : 3 }))
+      expect(lines).toEqual([
+        unchanged ? NO_EFFECT_LINE : header({ inPlace: 3 }),
+        ...after.personas.map((p, index) => refusedAgentLine({
+          ...ref(p.name, index), reason,
+          reasonText: reason === 'missing' ? missingPersonaAgentReason() : unsupportedPersonaAgentReason(),
+        })),
+      ])
+      expect(lines.join(' ')).not.toContain('refused:')
+      expect(lines.join(' ')).not.toContain('personas[')
+      expect(lines.join(' ')).not.toMatch(/connection|launched/)
+    }
+  })
+
+  test('mixed refusal and restoration retain independent effects in one line per persona', () => {
+    const before = baseInput()
+    Reflect.deleteProperty(entry(before, 'bravo'), 'agent')
+    const after = structuredClone(before)
+    entry(after, 'bravo').agent = 'claude'
+    Reflect.deleteProperty(entry(after, 'alpha'), 'agent')
+    entry(after, 'alpha').stop_hook_bootstrap = false
+    const { plan, lines } = previewBetween(parse(before), parse(after), bravoRotated())
+    expect(changePlanCounts(plan)).toEqual(counts({ inPlace: 2, credentials: 1 }))
+    expect(lines).toEqual([
+      header({ inPlace: 2, credentials: 1 }),
+      'persona "alpha" (key=alpha): stop_hook_bootstrap changed: applied in place immediately, instance kept. ' +
+        missingPersonaAgentReason() + ' ' + REFUSED_AGENT_KEPT_CLAUSE + '.',
+      restoredAgentLine(ref('bravo', 1), CLAUDE_PROFILE.agent).slice(0, -1) +
+        '; credentials file ' + JSON.stringify(credentialsOf('bravo')) + ' changed: the new content is used for bring-up.',
+    ])
+    expect(lines.join(' ')).not.toContain('new connection opens')
+  })
+
+  test.each([
+    ['refused to supported', undefined, 'claude'],
+    ['supported to refused', 'claude', undefined],
+    ['refused to refused', undefined, 'unsupported'],
+  ] as const)('%s replacement retires the old identity instead of promising restoration', (_label, oldAgent, newAgent) => {
+    const before = baseInput()
+    Object.assign(entry(before, 'bravo'), { agent: oldAgent })
+    const after = structuredClone(before)
+    Object.assign(entry(after, 'bravo'), { agent: newAgent, working_directory: join(root, 'replacement') })
+    const { plan, lines } = previewBetween(parse(before), parse(after))
+    expect(changePlanCounts(plan)).toEqual(counts({ destructive: 1 }))
+    expect(plan.inPlace).toEqual([])
+    expect(lines).toEqual([header({ destructive: 1 }), destructiveLine(plan.destructive[0]!, plan.refused[0])])
+    expect(lines.join(' ')).not.toContain('agent set to')
+    if (newAgent !== 'claude') {
+      expect(lines[1]).toBe(
+        'DESTRUCTIVE: persona "bravo" (key=bravo) working_directory changed to ' + JSON.stringify(join(root, 'replacement')) +
+        ': the old identity will be retired: its session stopped and never resumed. The new identity is recorded: ' +
+        (newAgent === undefined ? missingPersonaAgentReason() : unsupportedPersonaAgentReason()) + ' ' + REFUSED_AGENT_KEPT_CLAUSE + '.',
+      )
+      expect(lines.join(' ')).not.toContain('brought up fresh')
+    }
+  })
+
+  test('a refused rename retains original-key queued work and explains the new refused addition once', () => {
+    const before = baseInput()
+    Reflect.deleteProperty(entry(before, 'bravo'), 'agent')
+    const after = structuredClone(before)
+    entry(after, 'bravo').name = 'delta'
+    const { plan, lines } = previewBetween(parse(before), parse(after), facts({ queueOpenCount: () => 2 }))
+    expect(changePlanCounts(plan)).toEqual(counts({ added: 1, removed: 1 }))
+    expect(plan.removed[0]!.queueOpenCount).toBe(2)
+    expect(lines).toEqual([
+      header({ added: 1, removed: 1 }), removedLine(plan.removed[0]!),
+      'persona "delta" (key=delta) is added: ' + missingPersonaAgentReason() + ' ' + REFUSED_AGENT_KEPT_CLAUSE + '.',
+    ])
+    expect(lines.join(' ')).not.toContain('launched')
+  })
+
+  test('a refused unusual name is escaped once and an independent violation still yields INVALID', () => {
+    const before = baseInput()
+    const after = structuredClone(before)
+    const name = 'bravo "quoted"' + String.fromCharCode(10) + 'next'
+    entry(before, 'bravo').name = name
+    entry(after, 'bravo').name = name
+    Reflect.deleteProperty(entry(after, name), 'agent')
+    const { lines } = previewBetween(parse(before), parse(after))
+    expect(lines[1]).toContain(JSON.stringify(name))
+    expect(lines).toHaveLength(2)
+    expect(lines[1]!.split(JSON.stringify(name))).toHaveLength(2)
+    expect(lines.every(line => !line.includes(String.fromCharCode(10)))).toBe(true)
+    Object.assign(after, { unknown_setting: true })
+    expect(() => parse(after)).toThrow()
+    const invalid = buildChangePlan(parse(before), { kind: 'invalid', error: 'independent configuration violation' }, facts())
+    expect(invalid.valid).toBe(false)
+    expect(render(invalid)[0]).toStartWith('INVALID:')
   })
 })
 

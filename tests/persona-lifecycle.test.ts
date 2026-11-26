@@ -1,3 +1,5 @@
+import { refusePersona } from './test-helpers/persona-config.ts'
+import type { ConfiguredPersona } from '../src/config.ts'
 
 
 import { noticePost } from './test-helpers/server-post.ts'
@@ -596,14 +598,18 @@ function makeControllerStack(opts: {
   /** Further lifecycle dependency overrides. */
   overrides?: Partial<PersonaLifecycleDeps>
 } = {}): ControllerStack {
-  const h = makeConnectionHarness([{ name: NAME_A }, { name: NAME_B }], dir, { files: true, stubOptions: opts.stubOptions })
+  const h: ConnectionHarness = makeConnectionHarness([{ name: NAME_A }, { name: NAME_B }], dir, {
+    files: true,
+    stubOptions: opts.stubOptions,
+    isEligible: key => h.getPersona(key) !== undefined,
+  })
   const [a, b] = h.personas as [Persona, Persona]
   const launches: string[] = []
   let controller!: PersonaBringUpController
   const f = makeFixture({
     overrides: {
       bringUps: {
-        bringUp: (p, set) => controller.bringUp(p, set),
+        bringUp: (p, set, options) => controller.bringUp(p, set, options),
         cancel: (k) => controller.cancel(k),
         state: (k) => controller.state(k),
         changeCredentials: (...args) => controller.changeCredentials(...args),
@@ -622,6 +628,7 @@ function makeControllerStack(opts: {
     log: (line) => void h.lines.push(line),
     appliedPersonas: () => h.config?.personas ?? [],
     serialize: f.serializer.run,
+    isShuttingDown: opts.overrides?.isShuttingDown,
     checkConfigDir: configDirCheckUnder(dir),
     launch: async (p) => {
       launches.push(p.key)
@@ -5082,5 +5089,109 @@ describe('persona teardown serialization', () => {
       expect(r.h.clock.pendingCount()).toBe(0)
       assertNoLeak({ lines: r.h.lines, teardown: r.f.lines })
     })
+  })
+})
+
+
+
+describe('serialized Agent service transitions', () => {
+  function transition(previous: ConfiguredPersona, persona: ConfiguredPersona): InPlaceApplyInput {
+    return { previous, persona, settings: ['agent'], agentChange: persona.agentStatus === 'supported'
+      ? { kind: 'bring-up', agent: persona.agent } : { kind: 'refuse' } }
+  }
+
+  test('a queued restoration reads the refused current declaration; a peer completes while the key is held', async () => {
+    const { h, controller, f, a, b } = makeControllerStack()
+    const refused = refusePersona(b)
+    h.config!.personas = [a, refused]
+    const blocker = Promise.withResolvers<void>()
+    const held = f.serializer.run(b.key, () => blocker.promise)
+    const restore = f.lifecycle.updateInPlace(transition(refused, b))
+    try {
+      await f.lifecycle.updateInPlace({ previous: a, persona: a, settings: ['stop_hook_bootstrap'] })
+      expect(await settled(restore)).toBe(false)
+      expect(h.bringUpCalls).toEqual([])
+    } finally { blocker.resolve(); await held; await restore }
+    expect(h.bringUpCalls).toEqual([])
+    expect(f.trail).toEqual([])
+    h.config!.personas = [a, b]
+    await f.lifecycle.updateInPlace(transition(refused, b))
+    expect(controller.isUp(b.key)).toBe(true)
+    expect(h.bringUpCalls.map(c => c.key)).toEqual([b.key])
+    expect(f.submitted).toEqual([b.key, a.key, b.key])
+    expect(f.trail).toEqual(['destinations.forget:' + b.key, 'storageCheck:' + b.key, 'launch:' + b.key])
+    assertNoLeak({ lines: h.lines, lifecycle: f.lines })
+  })
+
+  test('a delayed Slack validation cannot reopen or launch after refusal publication; later restoration runs once', async () => {
+    const validation = makeDeferredWebApiCall()
+    const { h, controller, f, a, b, launches } = makeControllerStack({
+      stubOptions: { [NAME_B]: { authTest: [validation.outcome] } },
+    })
+    const refused = refusePersona(b)
+    const restore = f.lifecycle.updateInPlace(transition(refused, b))
+    await flush()
+    expect(h.stub(b).calls.authTest).toHaveLength(1)
+    h.config!.personas = [a, refused]
+    const refusal = f.lifecycle.updateInPlace(transition(b, refused))
+    try {
+      await f.lifecycle.updateInPlace({ previous: a, persona: a, settings: ['stop_hook_bootstrap'] })
+      expect(controller.isUp(b.key)).toBe(false)
+    } finally { validation.settle(); await restore; await refusal }
+    expect(h.stub(b).sockets).toEqual([])
+    expect(f.trail.filter(x => x.startsWith('launch:'))).toEqual([])
+    expect(launches).toEqual([])
+    h.config!.personas = [a, b]
+    await f.lifecycle.updateInPlace(transition(refused, b))
+    expect(controller.isUp(b.key)).toBe(true)
+    expect(h.stub(b).calls.authTest).toHaveLength(2)
+    expect(f.trail.filter(x => x.startsWith('launch:'))).toEqual(['launch:' + b.key])
+    assertNoLeak({ lines: h.lines, lifecycle: f.lines })
+  })
+
+  test('shutdown during restoration validation prevents its launch and all queued restoration work', async () => {
+    let shuttingDown = false
+    const validation = makeDeferredWebApiCall()
+    const { h, controller, f, b } = makeControllerStack({
+      stubOptions: { [NAME_B]: { authTest: [validation.outcome] } },
+      overrides: { isShuttingDown: () => shuttingDown },
+    })
+    const refused = refusePersona(b)
+    const restore = f.lifecycle.updateInPlace(transition(refused, b))
+    await flush()
+    shuttingDown = true
+    controller.cancelAll()
+    const close = h.manager.stopAll()
+    validation.settle()
+    await Promise.all([restore, close])
+    await f.lifecycle.updateInPlace(transition(refused, b))
+    expect(controller.isUp(b.key)).toBe(false)
+    expect(h.stub(b).sockets.every(socket => !socket.connected)).toBe(true)
+    expect(h.stub(b).calls.authTest).toHaveLength(1)
+    expect(f.trail.filter(x => x.startsWith('launch:'))).toEqual([])
+    assertNoLeak({ lines: h.lines, lifecycle: f.lines })
+  })
+
+  test('refusal cancels a pending Slack retry; restoring retains ordinary retry behavior', async () => {
+    const { h, controller, f, a, b, launches } = makeControllerStack({
+      stubOptions: { [NAME_B]: { authTest: [{ kind: 'network' }, { kind: 'network' }] } },
+    })
+    const refused = refusePersona(b)
+    await f.lifecycle.updateInPlace(transition(refused, b))
+    expect(controller.state(b.key)?.outcome).toBe('retrying')
+    h.config!.personas = [a, refused]
+    await f.lifecycle.updateInPlace(transition(b, refused))
+    await h.clock.advance(FIRST_RETRY_MS * 4)
+    expect(h.stub(b).calls.authTest).toHaveLength(1)
+    expect(launches).toEqual([])
+    h.config!.personas = [a, b]
+    await f.lifecycle.updateInPlace(transition(refused, b))
+    expect(controller.state(b.key)?.outcome).toBe('retrying')
+    await h.clock.advance(FIRST_RETRY_MS)
+    expect(controller.isUp(b.key)).toBe(true)
+    expect(h.stub(b).calls.authTest).toHaveLength(3)
+    expect(launches).toEqual([b.key])
+    expect(f.trail.filter(x => x.startsWith('launch:'))).toEqual([])
+    assertNoLeak({ lines: h.lines, lifecycle: f.lines })
   })
 })

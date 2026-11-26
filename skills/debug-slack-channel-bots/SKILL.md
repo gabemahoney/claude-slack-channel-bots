@@ -452,7 +452,7 @@ running, is kept but not served. Healthy personas are unaffected.
 
 **Personas added at runtime.** When a confirmed change adds a supported persona,
 the running server uses the same applicable bring-up diagnostics and fixes as
-at startup. Startup-only reporting, including [`persona-agent-refused`](#persona-agent-refused),
+at startup. Startup reporting, including [`persona-agent-refused`](#persona-agent-refused),
 is separate. Personas that were already running are not affected. See
 [A persona was added or removed by a confirmed change](#a-persona-was-added-or-removed-by-a-confirmed-change).
 
@@ -632,9 +632,15 @@ evidence may no longer qualify after restart.
 ### `persona-agent-refused`
 
 - **Line:** `[slack] persona-agent-refused: <message>`, where `<message>` is the full indexed refusal shown under [Persona entries](#persona-entries), including `Persona config validation error: personas[<i>] "<name>" (key=<key>): <reason>` with the safely rendered persona reference.
-- **Meaning:** This persona remains configured but is not up. Reporting occurs once per refused persona per process start: one normal diagnostic and one non-fatal `startup-errors.log` record with the same full message. The record is also copied to stderr, so the daemon's `server.log` contains both the normal diagnostic and that copy. It posts nothing to Slack and does not repeat the diagnostic through bring-up retries. Other supported personas continue; an all-refused configuration starts with none up.
+- **Meaning:** This persona remains configured but is not up. Startup reporting occurs once per refused persona per process start: one normal diagnostic and one non-fatal `startup-errors.log` record with the same full message. The record is also copied to stderr, so the daemon's `server.log` contains both the normal diagnostic and that copy.
+
+  A confirmed supported-to-refused service change logs the same diagnostic after closing service, with no additional startup-error record. It posts nothing to Slack and does not repeat the diagnostic through bring-up retries. Other supported personas continue; an all-refused configuration starts with none up.
 - **Cause:** The persona’s `agent` key is missing or its value is unsupported. This is separate from a credentials, directory or Slack failure; the refused persona never enters those bring-up checks.
-- **Fix:** Declare exact `"agent": "claude"` on that persona. Read the matching reason under [Persona entries](#persona-entries); do not kill its instance or delete its row to fix the declaration. Startup/service work preserves its session, queued work, Thread Memory and saved channel choices; `/interject` and cron can still queue for its configured identity.
+- **Fix:** Declare exact `"agent": "claude"` on that persona, then review and [confirm the pending change](#confirming-a-pending-change). Read the matching reason under [Persona entries](#persona-entries); do not kill its instance or delete its row to fix the declaration.
+
+  With identity unchanged, refusal preserves its session, queued work, Thread Memory and saved channel choices; `/interject` and cron can still queue for it.
+
+  Removing the entry, destructively editing its identity or changing its key follows ordinary retirement instead (see [Pending changes](#pending-changes)).
 
 ### `persona-start`
 
@@ -1996,6 +2002,12 @@ keep answering each other: keep at most one at `all` (see
 A persona that isn't up (`broken` or `retrying`) keeps its agent-director row
 and its running Claude instance, so its conversation history survives. While
 it's down the server doesn't serve that instance:
+
+This includes a confirmed Agent refusal with identity unchanged: Slack closes,
+MCP drops with `broken: <full indexed refusal>` as its cause, and the running
+instance stays. See [`persona-agent-refused`](#persona-agent-refused) for the
+cause and declaration fix. This is service removal; deleting or replacing
+the identity still retires its old life.
 
 | What | Line or result |
 |---|---|
@@ -5126,9 +5138,15 @@ A change of `channel_mode` also applies in place, keeping every session (see
 [Confirming a pending change](#confirming-a-pending-change)). The persona's
 instance, conversation, Slack connection and MCP session are kept. The new
 values govern its next message, tool call, permission prompt and notice.
-This holds for a persona that is `retrying` or `broken` too: it uses the new
+This holds for a supported persona that is `retrying` or `broken` too: it uses the new
 values once it is up. Own or inherited `stop_hook_bootstrap` changes also
 reach subsequent AD-state reminder checks immediately with the same session.
+
+An unchanged-identity Agent transition has a different service effect:
+restoration runs ordinary bring-up checks, and refusal closes Slack/MCP while
+keeping the agent-director session. Refusal logs [`persona-agent-refused`](#persona-agent-refused);
+restoration logs the line below. A declaration that stays refused has no
+service update. See [Pending changes](#pending-changes) before confirming.
 
 - **Prompts already posted** stay where they were posted and can still be
   answered, including a prompt in the persona's DM after `dm.enabled` is
@@ -5142,6 +5160,7 @@ reach subsequent AD-state reminder checks immediately with the same session.
 | Line | Meaning |
 |---|---|
 | `[slack] persona "<name>" (key=<key>): updated in place (<settings>); its instance, Slack connection and MCP session are kept` | The change was applied. `<settings>` lists what changed, such as `channels, dm.contact` or `permission_prompts, dm.enabled`, in either mode. Normal. The same line is logged for a persona that is `retrying` or `broken`, though it has no instance, connection or session yet; it serves with the new values once it comes up. |
+| `[slack] persona "<name>" (key=<key>): updated in place (<settings>); its instance is kept; bringing it up through the ordinary checks` | A confirmed supported agent declaration restores a refused persona without changing identity. Normal: follow the ordinary bring-up lines to see whether it comes up or needs a credentials/directory/Slack fix; this line alone does not mean it is up. Its cached DM conversation is forgotten. If the line ends `; forgetting its cached DM conversation failed: <error>`, report that internal error; bring-up still proceeds. |
 | … the same line ending `; its cached DM conversation is forgotten` | The destination setting (`permission_prompts`) or `dm.*` changed, so the next post to a DM destination opens the DM again. Normal. |
 | … the same line ending `; forgetting its cached DM conversation failed: <error>` | An internal error. The new values still apply. Report it as a bug. |
 | `[slack] persona "<name>" (key=<key>): in-place update failed: <error>` | An internal error. The new values still apply, because the server reads them at each use. Report it as a bug. |
@@ -7331,7 +7350,7 @@ operations changes applied values or the original `config.json` bytes.
 - **Saving, restarting or rebooting applies nothing.** Every start runs the
   last-applied record, so a `config.json` edit stays pending across restarts
   and reboots. A pending credentials-file change is the exception: every start
-  reads credentials files as they stand, so the next start applies it.
+  reads supported personas' credentials files as they stand, so the next start applies it.
 - **Dry run.** With `SLACK_DRY_RUN` set, no credentials file is read: a
   changed credentials file never shows as pending, and an added persona's
   credentials file isn't checked.
@@ -7391,11 +7410,13 @@ line among them.
 |---|---|
 | `DESTRUCTIVE: persona "<name>" (key=<key>) is removed: the persona will be retired: its session stopped and never resumed; <n> open queued items kept, delivered only if a persona with the same key is added again.` | The persona is gone from `config.json`. At the confirmation it is retired: its session is stopped and never resumed. Accepted work stays under its original key; the count uses `item` when it is one. Renaming a persona changes its key, so a rename shows as this line for the old name plus an `is added` line for the new one. |
 | `DESTRUCTIVE: persona "<name>" (key=<key>) working_directory changed to "<path>": the persona will be retired and brought up fresh: its session stopped and never resumed.` | Its `credentials_file` or `working_directory` (compared by real path) changed, or its `name` changed without changing its key (`name changed`). Several are joined by ` and `, e.g. `credentials_file changed to "<path>" and working_directory changed to "<path>"`. At the confirmation the persona is retired (its session stopped and never resumed) and brought up fresh: the instance is replaced and loses its session history. |
-| `persona "<name>" (key=<key>) is added: it will be brought up and launched.` | A new persona. |
+| `persona "<name>" (key=<key>) is added: it will be brought up and launched.` | A new supported persona. A refused new entry instead uses the refusal composite below and is not served. |
 | `persona "<name>" (key=<key>) is added but cannot come up: <cause>; <cause>.` | A new persona whose bring-up would fail now. The causes, in this order, are the credentials and working-directory cause texts under [Persona diagnostic classes](#persona-diagnostic-classes) (for example `credentials file does not exist`, `credentials file is invalid: …`, `working directory does not exist`), then `claude_config_dir cannot be resolved to a real path (<errno>)`, or `(<errno>: a symlink on its path points to nothing)` for a dangling symlink (see [`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable)). Every check runs, so one cause never hides another. A `claude_config_dir` not created yet under an existing parent is not listed. Fix them before the change is applied. |
 | `persona "<name>" (key=<key>): <settings> changed: applied in place immediately, instance kept.` | `<settings>` lists one or more of the in-place settings of the mode the edit's own `channel_mode` picks. In both modes: `channels` (a channel added or removed), `delivery`, `permission_prompts`, `dm.enabled` `dm.contact` and `stop_hook_bootstrap`, `reaction_notices`. Reordering channels isn't a change. A mode-only switch preserves the shared choices and destination. |
 | `…: stop_hook_bootstrap changed: applied in place immediately, instance kept.` | The persona's own reminder setting changed. Subsequent checks use the confirmed value, keeping its running session. |
-| `persona "<name>" (key=<key>): agent changed: applied in place; this agent change has no effect on the Bot or its running session, and its Conversation is kept; the next release requires agent on every Bot.` | The parsed `agent` declaration was added or removed. Confirmation records it in place, preserving its presence or absence; read the current preview and confirm if intended, otherwise undo the edit. Formatting or rewriting the same parsed value alone is no effective change. Follow [Confirming a change](../../docs/reload.md#confirming-a-change) and [Upgrading to agent selection](../../docs/migration.md#upgrading-to-agent-selection). Mixed edits retain every other clause on that same Bot line; the no-effect promise concerns the agent change only. |
+| `persona "alpha" (key=alpha): agent set to "claude": applied in place; it will be brought up when this change is confirmed; its conversation is kept if it runs on "claude" (every conversation started by an earlier release runs on "claude"); otherwise its next launch is an agent switch: it starts a new conversation on "claude", and the earlier conversation is not resumed, even after switching back.` | The missing or unsupported declaration is now supported, with identity unchanged. Review all effects, then confirm to restore service, or revert an unwanted edit. Ordinary local/Slack checks and retries still apply; reaching a compatible live session requires no launch. |
+| `persona "alpha" (key=alpha): agent is required: add "agent": "claude". A persona started by an earlier release runs on Claude, so "agent": "claude" keeps its conversation. It will not run until a supported agent is added; its session and conversation are kept.` | The candidate has no `agent` key. With identity unchanged, confirmation takes a running persona out of service while keeping its session. To restore service, add the supported declaration, review and confirm; to undo unwanted service removal, restore the declaration before confirming. |
+| `persona "alpha" (key=alpha): agent must name a supported agent: "claude". It will not run until a supported agent is added; its session and conversation are kept.` | A supplied value is unsupported and is never echoed. Use the supported declaration, review and confirm to restore service, or revert the unwanted edit before confirming. The service effect is the same as for a missing key. |
 | `…: claude_config_dir changed: takes effect at its next launch, which starts fresh (the conversation is not resumed), instance kept until then.` | The persona's own `claude_config_dir` changed (by real path). The running instance is kept; its next launch uses the new directory and starts a new conversation. A reminder-setting change alongside it has its own immediate in-place effect. |
 | `…: claude_config_dir changed: …, instance kept until then; but at that launch it cannot come up: claude_config_dir cannot be resolved to a real path (<errno>).` | A warning: the new directory can't be resolved now, with the same check and wording as an added persona's (`(<errno>: a symlink on its path points to nothing)` for a dangling symlink). It is not a refusal: confirming applies the change, and at the persona's next launch it is held as [`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable) (its Slack connection closed, its launch waiting) until the directory resolves. The same warning ends a changed top-level `claude_config_dir` line, naming the inheriting personas it stops (`; but at that launch "<name>" (key=<key>), … cannot come up: …`), and a `DESTRUCTIVE:` line whose persona's `claude_config_dir` changed too (`; but it cannot come up: …`; that persona is held when it is brought up at the confirmation). Fix the directory, or the setting, before confirming. If the check itself failed, the line ends `; whether it can come up at that launch could not be checked` (see the `cannot check` line below). |
 | `…: model changed: takes effect at its next launch, which starts fresh (the conversation is not resumed) unless its model and effort then match the ones its conversation started with, instance kept until then.` (or `effort changed` or `model, effort changed`) | The persona's own `model` or `effort` changed: added, removed or written differently (compared as written, so an alias and a full model ID differ). The running instance is kept; its next launch uses the new values and starts a new conversation unless they then match the ones its conversation started with. The line names the keys, never a value, and carries no warning. A `DESTRUCTIVE:` or `is added` line carries no model or effort wording: that persona starts fresh with the new values. |
@@ -7421,6 +7442,49 @@ line among them.
 | `server-wide setting <name> changed: once applied, it is recorded; no persona inherits it; any conversation started by an earlier release gets it at its next launch, instance kept.` | The top-level `append_system_prompt_file` or `system_prompt_mode` changed, but no persona is listed for it. A conversation started by an earlier release still uses the top-level prompt settings, so it gets the change at its next launch, if one exists. |
 | `server-wide setting <name> changed: once applied, it is recorded; no persona inherits it, so no instance is affected.` | The top-level `claude_config_dir`, `queued_ack_reaction` or `ack_reaction` changed, but no persona's effective value follows the change from the old default to the new one. A top-level `append_system_prompt_file` change gets this line too when no persona is listed for it and the top-level `system_prompt_mode` is `none` before and after the edit. |
 | `server-wide setting stop_hook_bootstrap changed: once applied, it is recorded; no persona inherits the change, so no reply reminder is affected.` | The top-level `stop_hook_bootstrap` changed, but no persona's effective reminder value follows the change from the old default to the new one. |
+
+**Agent refusal and identity.** These previews use the configured declarations,
+with no agent-director read or observation of the current conversation. Only
+Claude is supported. The startup/CLI message deliberately retains its indexed
+reference; see [`persona-agent-refused`](#persona-agent-refused) for that diagnostic.
+
+With identity unchanged, refusal closes Slack and MCP without kill, pause,
+teardown, retirement or recovery. Restoration uses current credentials once
+through normal bring-up, so local failures or Slack retries can still keep it
+down. Saving alone does none of this.
+
+Queues, Thread Memory and saved choices stay; accepted `/interject` and cron
+work waits for restored service.
+
+Every candidate refusal is explained once, even if unchanged, newly added,
+all-refused or part of a `no effective change` preview. Informational refusal
+lines add no count or action, and confirming an unchanged refused entry cannot
+make it run.
+
+Missing ↔ unsupported is one in-place agent change; same-kind
+refused edits and same supported-value rewrites have no effective agent change.
+Refusal alone never makes the preview `INVALID`; another validation error does.
+
+Removal, destructive identity edits and key-changing renames follow ordinary
+retirement even if either entry is refused. A rename removes the old key and
+adds the new one; accepted work stays under its original key. Destructive
+replacement resets identity/incarnation and choices.
+
+A refused new identity is recorded but never served; its kept-session wording
+does not preserve the retired old identity's conversation. Read both halves before confirming, or
+revert the identity edit. For example:
+
+```text
+persona "alpha" (key=alpha) is added: agent must name a supported agent: "claude". It will not run until a supported agent is added; its session and conversation are kept.
+DESTRUCTIVE: persona "alpha" (key=alpha) working_directory changed to "/srv/work/alpha2": the old identity will be retired: its session stopped and never resumed. The new identity is recorded: agent must name a supported agent: "claude". It will not run until a supported agent is added; its session and conversation are kept.
+persona "alpha" (key=alpha): channels changed: applied in place immediately, instance kept. agent must name a supported agent: "claude". It will not run until a supported agent is added; its session and conversation are kept.
+```
+
+The missing-key composites use the missing-key reason from the table instead.
+In a restoration combined with changed credentials, the credentials clause is
+`credentials file "<path>" changed: the new content is used for bring-up`, or
+`credentials file "<path>" changed: it cannot be used (<cause>)`; no separate
+connection swap is promised. Fix an unusable file before confirming.
 
 One persona's effects share one line, joined by `; `, for example
 `persona "bravo" (key=bravo): channels changed: applied in place immediately, instance kept; credentials file "<path>" changed: a new connection opens, then the old one closes, instance kept.`
@@ -7603,7 +7667,7 @@ Wait for `reload-applied`, then, with the operator's say-so, run
 `claude-slack-channel-bots clean_restart --server` from a terminal, never
 from a bot's own session (it would end that session and leave the server
 down). It covers every row above: the
-server comes back on the record and every bot is relaunched, resuming its
+server comes back on the record and supported personas are relaunched, resuming each
 conversation except where a changed `claude_config_dir`, or a `model` or
 `effort` that differs from what its conversation started with, starts it fresh.
 A changed `append_system_prompt_file` or `system_prompt_mode` needs that relaunch,

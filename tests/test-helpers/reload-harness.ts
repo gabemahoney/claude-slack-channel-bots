@@ -134,7 +134,7 @@ import {
   createPersonaUpPredicate,
 } from '../../src/persona-start.ts'
 import { _resetOutageState, initOutageState } from '../../src/outage-state.ts'
-import type { LaunchSessionResult } from '../../src/restart.ts'
+import { cancelRestartTimer, type LaunchSessionResult } from '../../src/restart.ts'
 import {
   _resetRegistry,
   createSessionServer,
@@ -2154,6 +2154,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       dryRun,
       log,
       fs: runOpts.bringUpFs,
+      isShuttingDown: () => stopped,
       launch: (persona) => launch(persona, 'retry'),
       // As server.ts wires it: a persona's claude_config_dir is checked
       // before its Slack step, and re-checked while it is held, exactly as
@@ -2922,9 +2923,9 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       const lifecycle = createPersonaLifecycle({
         serialize: serializer!.run,
         bringUps: {
-          bringUp: (persona, applied) => {
+          bringUp: (persona, applied, options) => {
             calls.push(['bringUps.bringUp', persona.key])
-            return bringUps.bringUp(persona, applied)
+            return bringUps.bringUp(persona, applied, options)
           },
           cancel: rec('bringUps.cancel', (key) => bringUps.cancel(key)),
           // A query (a recovery's re-check): not recorded.
@@ -2983,8 +2984,12 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         notifier: threadMemory || runOpts.sharedStateReports ? noticeStack.notifier : { forget: rec('notifier.forget', () => 0) },
         appliedPersonas: () => controller.applied()?.config.personas ?? [],
         dryRun,
-        // An apply here never runs during shutdown.
-        isShuttingDown: () => false,
+        isShuttingDown: () => stopped,
+        suspendService: rec('suspendService', key => {
+          deliveryLifecycle?.clearDeferred(key)
+          cancelRestartTimer(key)
+          retryTimers?.stop(key, UNAVAILABLE_RETRY_STOP_NOT_UP)
+        }),
         log,
         // As main binds it: a teardown stops the
 
@@ -3925,7 +3930,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       isUp: (name) => isPersonaUp(personaKey(name)),
       admitSession(name) {
         const key = personaKey(name)
-        const persona = getAppliedPersona(key)
+        const persona = serverConfig()?.personas.find(p => p.key === key)
         if (persona === undefined) throw new Error(`reload-harness: admitSession(${JSON.stringify(name)}): not applied`)
         registryTouched = true
         const admission = decideSessionAdmission(persona.working_directory, appliedConfig()?.personas ?? [], {

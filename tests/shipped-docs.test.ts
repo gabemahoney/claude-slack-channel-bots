@@ -1,4 +1,4 @@
-import { SUPPORTED_AGENTS } from '../src/agent-profiles.ts'
+import { CLAUDE_PROFILE, SUPPORTED_AGENTS } from '../src/agent-profiles.ts'
 import { deliveryResultSamples, deliveryCurrentSamples } from './test-helpers/shared-channels.ts'
 import * as recoveryClauses from '../src/reload-preview-clauses.ts'
 import { CHANNEL_TARGET_STATE_UNRESOLVED, channelDeliveryChannelRefusal, channelDeliveryDeclarativeRefusal, channelDeliveryUnreadableRefusal, channelDeliveryValueRefusal, FUNGIBLE_TARGET_REFUSAL, MCP_INSTRUCTIONS, MCP_INSTRUCTIONS_MAX_CHARS, STRICT_TARGET_REFUSAL, THREAD_HYBRID_GLOSS, personaNotAppliedRefusal, sessionNotMatchedRefusal, SET_CHANNEL_DELIVERY_CHANNEL_DESCRIPTION, SET_CHANNEL_DELIVERY_DELIVERY_DESCRIPTION, SET_CHANNEL_DELIVERY_DESCRIPTION, SET_CHANNEL_DELIVERY_ATTEMPT_DESCRIPTION, SET_CHANNEL_DELIVERY_INTENT_DESCRIPTION, channelDeliveryAttemptInputRefusal, channelDeliveryDryRunRefusal, channelDeliveryAttemptResultText, channelDeliveryCurrentFactsText } from '../src/registry.ts'
@@ -439,7 +439,8 @@ import { REVIEW_REQUEST_SUFFIX } from '../src/reload-request.ts'
 import { RELOAD_NOOP } from '../src/reload-apply.ts'
 import {
   buildChangePlan,
-  BRIDGE_AGENT_CHANGE_CLAUSE,
+  restoredAgentClause,
+  REFUSED_AGENT_KEPT_CLAUSE,
   DESTRUCTIVE_PREFIX,
   DESTRUCTIVE_SETTINGS,
   FACT_UNKNOWN,
@@ -1060,7 +1061,7 @@ describe('README.md', () => {
      * confirmed cell, as its exception, so each finder matches one row.
      */
     const EXPECTED: Record<
-      Exclude<keyof ValidChangePlan, 'valid' | 'noEffectiveChange' | 'unchanged'>,
+      Exclude<keyof ValidChangePlan, 'valid' | 'noEffectiveChange' | 'unchanged' | 'refused'>,
       Expected[]
     > = {
       sharedReview: [SHARED_REVIEW_ROW],
@@ -10930,12 +10931,12 @@ const BRIDGE_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
     /remove[^.]*`agent`/i, /every Bot/i, /confirm/i, /0\.19\.x/,
     /verif[^.]*applied[^.]*no longer[^.]*`agent`/i,
   ]]],
-  [RELOAD_DOC, ['agent has a distinct recorded in-place effect with its Conversation kept', text => {
+  [RELOAD_DOC, ['unchanged-identity agent edits restore or refuse service with the Conversation kept', text => {
     const table = firstTable(requiredSection(text, '## What a confirmation applies', RELOAD_DOC))
     const rows = table.rows.filter(([change]) => codeSpans(change).includes('agent'))
     if (rows.length !== 1) throw new Error(`expected one agent effect row, found ${rows.length}`)
     return flat(rows[0].join(' '))
-  }, [/add/i, /remov/i, /in.place/i, /record/i, /Conversation/i, /kept/i]]],
+  }, [/supported/i, /refus/i, /in.place/i, /identity/i, /Conversation/i, /kept/i]]],
   [ARCHITECTURE_FILE, ['required Agent schema preserves refusals and shares record validation', sectionOf(ARCHITECTURE_FILE, '### Persona config'), [
     code('agent'), /required/i, /claude/, /refus/i, /record/i,
   ]]],
@@ -10943,8 +10944,22 @@ const BRIDGE_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
     missingPersonaAgentReason(), unsupportedPersonaAgentReason(), /case.sensitive/i, /startup/i,
     /never echoed|never echoes|does not echo/i,
   ]]],
-  [DEBUG_SKILL_FILE, ['bridge preview quotes its owner with cause and action', sectionOf(DEBUG_SKILL_FILE, '### Pending changes'), [
-    `${BRIDGE_AGENT_CHANGE_CLAUSE}.`, /add(?:ed|ition)|remov/i, /confirm/i, /undo|revert/i,
+  [RELOAD_DOC, ['refused identity changes use ordinary removal and replacement rules', sectionOf(RELOAD_DOC, '## What a confirmation applies'), [
+    /refus/i, /identity/i, /remov/i, /destructive/i, /retir/i,
+  ]]],
+  [ARCHITECTURE_FILE, ['Agent in-place class distinguishes restored and refused service', text => {
+    const table = firstTable(requiredSection(text, '#### The change plan', ARCHITECTURE_FILE))
+    const row = table.rows.find(([name]) => name === 'Modified in place')
+    if (!row) throw new Error('missing modified-in-place class')
+    return flat(row.join(' '))
+  }, [code('agent'), /supported/i, /refus/i, /bring.up/i, /kept/i]]],
+  [ARCHITECTURE_FILE, ['Agent transition metadata reaches the shared serialized controller', sectionOf(ARCHITECTURE_FILE, '### Reload Detection Tick'), [
+    code('agentChange'), code('returnFromRefusal'), code('suspendService'), /serializ/i,
+  ]]],
+  [DEBUG_SKILL_FILE, ['Agent service previews quote their owners with cause and action', sectionOf(DEBUG_SKILL_FILE, '### Pending changes'), [
+    `${restoredAgentClause(CLAUDE_PROFILE.agent, CLAUDE_PROFILE.agent)}.`,
+    `${REFUSED_AGENT_KEPT_CLAUSE}.`, missingPersonaAgentReason(), unsupportedPersonaAgentReason(),
+    /identity/i, /retir/i, /confirm/i, /undo|revert/i,
   ]]],
 ]
 

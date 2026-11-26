@@ -28,6 +28,17 @@ export const REMOVED_RETIRED_CLAUSE = 'the persona will be retired: its session 
 export const DESTRUCTIVE_RETIRED_CLAUSE =
   'the persona will be retired and brought up fresh: its session stopped and never resumed'
 
+/** An unchanged identity returns to service with its confirmed Agent. */
+export function restoredAgentClause(agent: string, earlierReleaseAgent: string): string {
+  const selected = JSON.stringify(agent)
+  return `agent set to ${selected}: applied in place; it will be brought up when this change is confirmed; ` +
+    `its conversation is kept if it runs on ${selected} (every conversation started by an earlier release runs on ${JSON.stringify(earlierReleaseAgent)}); ` +
+    `otherwise its next launch is an agent switch: it starts a new conversation on ${selected}, and the earlier conversation is not resumed, even after switching back`
+}
+
+export const REFUSED_AGENT_KEPT_CLAUSE =
+  'It will not run until a supported agent is added; its session and conversation are kept'
+
 /** retained work remains bound to its original key. */
 export function queueRetentionClause(count: number): string {
   return `${count} open queued item${count === 1 ? '' : 's'} kept, delivered only if a persona with the same key is added again`

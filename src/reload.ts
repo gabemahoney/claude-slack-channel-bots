@@ -674,7 +674,7 @@ export function retiredKeysToRecord(
     ...plan.removed.map(({ key }): RetiredKeyToRecord => ({ key, cause: RETIRED_KEY_CAUSE_REMOVED })),
     ...plan.destructive.map(({ key }): RetiredKeyToRecord => ({ key, cause: RETIRED_KEY_CAUSE_DESTRUCTIVE_MODIFY })),
     ...plan.added
-      .filter(({ key }) => store.isHeldInMemory(key) && (candidate === undefined || candidate.personas.some(p => p.key === key && isSupportedPersona(p))))
+      .filter(({ key }) => store.isHeldInMemory(key) && (candidate === undefined || candidate.personas.some(p => p.key === key)))
       .map(({ key }): RetiredKeyToRecord => ({ key, cause: store.entry(key)?.cause ?? RETIRED_KEY_CAUSE_ABSENT_AT_START })),
   ]
 }
@@ -1910,12 +1910,7 @@ export function createReloadController(deps: ReloadControllerDeps): ReloadContro
     const mergedInputs = applyStepInputs(plan, current.config, candidate.config)
     // Post-apply preparation is service work too. Keep its key list separate
     // from the complete authoritative configuration, with destructive precedence.
-    const destructiveKeys = new Set(plan.destructive.map(p => p.key))
-    const previousByKey = new Map(current.config.personas.map(p => [p.key, p]))
-    const serviceKeys = candidate.config.personas.filter(isSupportedPersona).filter(p => {
-      const before = previousByKey.get(p.key)
-      return !before || isSupportedPersona(before) || destructiveKeys.has(p.key)
-    }).map(p => p.key)
+    const serviceKeys = candidate.config.personas.filter(isSupportedPersona).map(p => p.key)
     const reportFailed = (record: ReloadApplyFailure['record'], failure: string): void => {
       const appliedKeys = new Set(current.config.personas.map(persona => persona.key))
       const named = [...new Set([...plan.removed, ...plan.destructive, ...plan.inPlace, ...plan.credentials, ...plan.nextLaunch]

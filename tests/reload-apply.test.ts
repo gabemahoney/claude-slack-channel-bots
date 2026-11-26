@@ -1,3 +1,4 @@
+import { handleInterject } from '../src/interject.ts'
 import { _assignFixture, fixtureThreadHybridSince, activationRecord, applicationState, membershipPage, deliveryAttempt, holdsLifetime, expectCurrent, expectSuperseded } from './test-helpers/shared-channels.ts'
 import { THREAD_ROOTS, threadPath, threadFsControls, readThreads } from './test-helpers/thread-memory.ts'
 import { THREAD_MEMORY_RETRY_MIN_MS, RETYPE_BACKOFF_MS } from '../src/delivery-constants.ts'
@@ -8015,6 +8016,466 @@ describe("a confirmed change of bravo while its preparation is in flight: the en
     expect(run.appliedConfigs).toEqual([])
     expect(run.settledConfigs).toEqual([])
     expect(run.logsOf(RELOAD_APPLIED)).toEqual([])
+    expectNoPostNoLeak(run)
+  })
+})
+
+
+
+// Confirmed Agent edits keep the same durable identity; removal/replacement below
+// deliberately use the ordinary retirement path.
+describe.each(['strict', 'open'] as const)('confirmed Agent service in %s mode', mode => {
+  beforeEach(useConfigDirs)
+
+  test('refusal drops real Slack/MCP service; interjects remain durable and restore to the same live session in FIFO order', async () => {
+    const channel = ownChannel('bravo')
+    const { run, personas: [alpha, bravo] } = await running([
+      'alpha', ['bravo', { channels: [{ id: channel, delivery: 'thread_hybrid' }], permission_prompts: channel }],
+    ], {
+      ...REAL_DELIVERY, top: { channel_mode: mode }, threadMemory: {},
+    })
+    await run.joinThread('bravo', channel, THREAD_ROOTS.primary)
+    const memoryPath = join(h.stateDir, 'threads', 'bravo.jsonl')
+    const memory = readFileSync(memoryPath)
+    const store = run.threadMemory!.store('bravo')
+    const key = h.key('bravo'), id = personaInstanceId(key)
+    const authority = run.controller.sharedChannels()!
+    const incarnation = authority.incarnation(key)
+    const choices = authority.snapshot().personas[key]
+    const row = h.rowOf('bravo')
+    const session = run.session('bravo')!
+    const peer = watchUntouched(run, 'alpha')
+    const refused = { ...bravo! }
+    if (mode === 'strict') Reflect.deleteProperty(refused, 'agent')
+    else Object.assign(refused, { agent: 'unsupported' })
+    const beforeCalls = run.composition!.agentDirectorCalls.length
+    const beforeDeps = run.composition!.calls.length
+    const sockets = run.socketActivity('bravo').length
+    const cp = run.checkpoint()
+    await previewConfig(run, [alpha!, refused], { channel_mode: mode })
+    expect(run.isUp('bravo')).toBe(true)
+    expect(session.connected).toBe(true)
+    h.confirm(); await run.ticks.tick()
+    expect(run.since(cp).lifecycle).toEqual([{ op: 'update-in-place', key, via: 'apply', settings: ['agent'] }])
+    expect(run.composition!.calls.slice(beforeDeps)).toEqual([['suspendService', key], ['bringUps.bringUp', key]])
+    expect(adCallsSince(run, beforeCalls)).toEqual([])
+    expect(run.isUp('bravo')).toBe(false)
+    expect(run.bringUps.state(key)?.outcome).toBe('broken')
+    expect(session.connected).toBe(false)
+    expect(run.session('bravo')).toBeUndefined()
+    expect(run.admitSession('bravo').kind).toBe('not-up')
+    expect(run.socketActivity('bravo').slice(sockets)).toEqual([
+      'discarded ' + h.credentialsLabel('bravo'), 'disconnected ' + h.credentialsLabel('bravo'),
+    ])
+    expect(h.rowOf('bravo')).toEqual(row)
+    expect(authority.incarnation(key)).toBe(incarnation)
+    expect(authority.snapshot().personas[key]).toEqual(choices)
+    expect(readFileSync(memoryPath)).toEqual(memory)
+    expect(run.threadMemory!.store(key)).toEqual(store)
+    expect(run.threadMemory!.view(key, channel, THREAD_ROOTS.primary)).toBe('joined')
+    expect(run.oldLifeHolds.snapshot()).toEqual([])
+    expect(run.retiredKeys.isRecorded(key)).toBe(false)
+    peer()
+
+    for (const message of ['first while refused', 'second while refused']) {
+      const response = await handleInterject(new Request('http://127.0.0.1/interject', {
+        method: 'POST', body: JSON.stringify({ persona: key, message }),
+      }), '127.0.0.1', {
+        getPersonaConfig: () => run.serverConfig() ?? null,
+        accept: (target, input) => run.accept(target, input), now: run.clock.now,
+        log: line => run.logs.push(line),
+      })
+      expect(response.status).toBe(200)
+    }
+    await run.clock.advance(1_000)
+    expect(readQueue(h.stateDir, key).flatMap(r => r.kind === 'accepted' && 'text' in r ? [r.text] : [])).toEqual(['first while refused', 'second while refused'])
+    expect(readQueue(h.stateDir, key).some(r => r.kind === 'sent' || r.kind === 'delivered')).toBe(false)
+    expect(run.delivery!.texts('bravo')).toEqual([])
+    expect(run.delivery!.texts('alpha')).toEqual([])
+    expect(adCallsSince(run, beforeCalls)).toEqual([])
+    const raw = JSON.parse(h.readRecord()!.toString())
+    expect(raw.source.personas[1]).toEqual(refused)
+    expect(raw.applied.personas[1]).toEqual(refused)
+    expect(JSON.stringify(raw.source)).not.toContain('agentStatus')
+    assertNoLeak(run.captured())
+
+    // Restoring alongside a content rotation must perform exactly one ordinary
+    // bring-up, not a second credentials-recovery/reconnect pass.
+    h.rotateCredentials(bravo!)
+    const restoring = run.checkpoint()
+    const restoreDeps = run.composition!.calls.length
+    const instanceFrom = run.composition!.instanceCallsOf('bravo').length
+    await previewConfig(run, [alpha!, bravo!], { channel_mode: mode })
+    expect(run.isUp('bravo')).toBe(false)
+    h.confirm(); await run.ticks.tick()
+    expect(run.isUp('bravo')).toBe(true)
+    expect(run.since(restoring).lifecycle).toEqual([
+      { op: 'update-in-place', key, via: 'apply', settings: ['agent'] },
+      { op: 'launch', key, via: 'apply', action: 'reconnected' },
+    ])
+    expect(run.composition!.calls.slice(restoreDeps)).toEqual([
+      ['destinations.forget', key], ['storageCheck', key], ['bringUps.bringUp', key], ['launch', key],
+    ])
+    const instanceCalls = run.composition!.instanceCallsOf('bravo').slice(instanceFrom)
+    expect(instanceCalls).toHaveLength(1)
+    expect(instanceCalls[0]).toMatchObject({ verb: 'spawn', id, result: 'ErrInstanceIdCollision' })
+    expect(instanceCalls[0]!.reuse).not.toBe(true)
+    expect(h.rowOf('bravo')).toEqual(row)
+    expect(authority.incarnation(key)).toBe(incarnation)
+    expect(authority.snapshot().personas[key]).toEqual(choices)
+    expect(readFileSync(memoryPath)).toEqual(memory)
+    expect(run.threadMemory!.store(key)).toEqual(store)
+    expect(run.threadMemory!.view(key, channel, THREAD_ROOTS.primary)).toBe('joined')
+    expect(run.oldLifeHolds.snapshot()).toEqual([])
+    expect(run.retiredKeys.isRecorded(key)).toBe(false)
+    peer()
+    run.registerSession('bravo')
+    await run.delivery!.until(() => run.queue.openCount(key) === 0, DRIVE_LIMIT_MS)
+    expect(itemsDelivered(run, 'bravo')).toEqual([1, 2])
+    const parts = [fixedParts('bravo', 1)[0]!, fixedParts('bravo', 2)[0]!]
+    expect(parts[0]!.join('')).toContain('first while refused')
+    expect(parts[1]!.join('')).toContain('second while refused')
+    expect(run.delivery!.texts('bravo')).toEqual(parts.flat())
+    expect(run.delivery!.texts('alpha')).toEqual([])
+    expect(run.delivery!.transcripts('bravo')).toHaveLength(1)
+    expect(run.delivery!.errors).toEqual([])
+    expect(readQueue(h.stateDir, key).filter(r => r.kind === 'delivered').map(r => r.seq)).toEqual([1, 2])
+    expectNoPostNoLeak(run)
+  })
+
+  test('a startup-refused declaration restores through the normal collision ladder with its seeded row retained', async () => {
+    const { run, personas: [alpha, bravo] } = await running(['alpha', 'bravo'], {
+      ...REAL_LAUNCH, top: { channel_mode: mode },
+    }, personas => {
+      h.seedRow(personas[1]!, { state: 'waiting' })
+      Reflect.deleteProperty(personas[1]!, 'agent')
+    })
+    const row = h.rowOf('bravo'), incarnation = run.controller.sharedChannels()!.incarnation('bravo')
+    const from = run.composition!.instanceCallsOf('bravo').length
+    expect(from).toBe(0)
+    expect(run.isUp('bravo')).toBe(false)
+    const peer = watchUntouched(run, 'alpha')
+    const cp = run.checkpoint()
+    await previewConfig(run, [alpha!, { ...bravo!, agent: 'claude' }], { channel_mode: mode })
+    expect(run.composition!.instanceCallsOf('bravo')).toHaveLength(from)
+    expect(run.isUp('bravo')).toBe(false)
+    h.confirm(); await run.ticks.tick()
+    expect(run.since(cp).lifecycle).toEqual([
+      { op: 'update-in-place', key: h.key('bravo'), via: 'apply', settings: ['agent'] },
+      { op: 'launch', key: h.key('bravo'), via: 'apply', action: 'reconnected' },
+    ])
+    expect(run.isUp('bravo')).toBe(true)
+    expect(instanceCallsSince(run, 'bravo', from)).toEqual(['spawn ErrInstanceIdCollision'])
+    expect(h.rowOf('bravo')).toEqual(row)
+    expect(run.controller.sharedChannels()!.incarnation('bravo')).toBe(incarnation)
+    expect(run.retiredKeys.isRecorded('bravo')).toBe(false)
+    expect(run.oldLifeHolds.snapshot()).toEqual([])
+    peer()
+    expectNoPostNoLeak(run)
+  })
+
+  test('refused category changes and no-op rewrites persist raw authority without service work, even with rotated credentials', async () => {
+    const { run, personas } = await running(['alpha', 'bravo'], {
+      ...REAL_LAUNCH, top: { channel_mode: mode },
+    }, entries => entries.forEach(p => Reflect.deleteProperty(p, 'agent')))
+    const before = run.controller.sharedChannels()!.snapshot().personas
+    const after = personas.map(p => Object.assign({ ...p }, { agent: 'unsupported', stop_hook_bootstrap: false }))
+    h.rotateCredentials(personas[1]!)
+    const reads = run.tickCredentialsReads.length
+    await applyConfig(run, after, { channel_mode: mode })
+    expect(run.composition!.agentDirectorCalls).toEqual([])
+    expect(run.composition!.calls).toEqual([])
+    expect(run.tickCredentialsReads.slice(reads)).toEqual([])
+    expect(run.controller.sharedChannels()!.snapshot().personas).toEqual(before)
+    expect(run.isUp('alpha')).toBe(false)
+    expect(run.isUp('bravo')).toBe(false)
+    expect(JSON.parse(h.readRecord()!.toString()).source.personas).toEqual(after)
+    const cp = run.checkpoint()
+    h.writeConfigBytes(Buffer.from(JSON.stringify({ personas: after, channel_mode: mode }, null, 4)))
+    await run.ticks.tick()
+    h.confirm(); await run.ticks.tick()
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.logsOf(RELOAD_NOOP)).toHaveLength(1)
+    expect(run.retiredKeys.isRecorded('alpha')).toBe(false)
+    const source = JSON.parse(h.readRecord()!.toString()).source
+    await run.stop()
+    h.writeConfig({ personas: personas.map(p => ({ ...p, agent: 'claude' })) })
+    const restarted = await h.start(REAL_LAUNCH)
+    expect(restarted.controller.applied()!.config.personas.map(p => p.agentStatus)).toEqual(['refused', 'refused'])
+    expect(JSON.parse(h.readRecord()!.toString()).source).toEqual(source)
+    expect(readAppliedPersonaConfig(h.paths.config, h.home).personas.map(p => p.agentStatus)).toEqual(['refused', 'refused'])
+    expectNoPostNoLeak(restarted)
+    assertNoLeak(run.captured())
+  })
+})
+
+
+describe('Agent refusal preserves ordinary identity retirement boundaries', () => {
+  beforeEach(useConfigDirs)
+
+  test.each<{
+    label: string; oldRefused: boolean; newRefused: boolean
+    change: 'remove' | 'replace' | 'rename'; allRefused?: boolean
+  }>([
+    { label: 'remove refused', oldRefused: true, newRefused: true, change: 'remove' },
+    { label: 'replace refused with supported', oldRefused: true, newRefused: false, change: 'replace' },
+    { label: 'replace supported with refused', oldRefused: false, newRefused: true, change: 'replace' },
+    { label: 'replace refused with refused', oldRefused: true, newRefused: true, change: 'replace' },
+    { label: 'rename refused to supported', oldRefused: true, newRefused: false, change: 'rename' },
+    { label: 'rename refused to refused', oldRefused: true, newRefused: true, change: 'rename' },
+    { label: 'all-refused candidate removes refused', oldRefused: true, newRefused: true, change: 'remove', allRefused: true },
+    { label: 'all-refused candidate replaces supported with refused', oldRefused: false, newRefused: true, change: 'replace', allRefused: true },
+  ])('$label retains original-key work and retires only the old life before selecting new service', async ({ oldRefused, newRefused, change, allRefused }) => {
+    const stoppedWorkers: string[] = []
+    const channel = ownChannel('bravo')
+    const { run, personas: [initialAlpha, bravo] } = await running([
+      'alpha', ['bravo', { channels: [{ id: channel, delivery: 'thread_hybrid' }], permission_prompts: channel }],
+    ], { ...REAL_LAUNCH, sessions: true, threadMemory: {}, stopDelivery: key => void stoppedWorkers.push(key) })
+    await run.joinThread('bravo', channel, THREAD_ROOTS.primary)
+    const journalPath = join(h.stateDir, 'threads', 'bravo.jsonl')
+    const memory = readFileSync(journalPath)
+    const alpha = { ...initialAlpha! }
+    if (allRefused) {
+      Reflect.deleteProperty(alpha, 'agent')
+      const bravoUntouched = watchUntouched(run, 'bravo')
+      const refusingAlpha = run.checkpoint()
+      await (await confirmPreviewed(run, [alpha, bravo!])).applying
+      expect(run.since(refusingAlpha).lifecycle).toEqual([
+        { op: 'update-in-place', key: h.key('alpha'), via: 'apply', settings: ['agent'] },
+      ])
+      expect(run.isUp('alpha')).toBe(false)
+      bravoUntouched()
+    }
+    const oldLabel = h.credentialsLabel('bravo')
+    const oldSockets = run.socketActivity('bravo').length
+    if (oldRefused) {
+      const refused = { ...bravo! }; Reflect.deleteProperty(refused, 'agent')
+      const peer = watchUntouched(run, 'alpha')
+      const refusingBravo = run.checkpoint()
+      await (await confirmPreviewed(run, [alpha, refused])).applying
+      expect(run.since(refusingBravo).lifecycle).toEqual([
+        { op: 'update-in-place', key: h.key('bravo'), via: 'apply', settings: ['agent'] },
+      ])
+      peer()
+    }
+    expect(stoppedWorkers).toEqual([])
+    expect(readFileSync(journalPath)).toEqual(memory)
+    expect(await run.accept('bravo', injectedInput({ text: 'retained under original key', sender: 'ops' }))).toMatchObject({ status: 'accepted', seq: 1 })
+    const incarnation = run.controller.sharedChannels()!.incarnation('bravo')
+    const candidate = change === 'replace' ? movedDirectory(bravo!) : h.persona('delta')
+    h.materialize(candidate)
+    if (newRefused) Reflect.deleteProperty(candidate, 'agent')
+    const next = change === 'remove' ? [alpha!] : [alpha!, candidate]
+    if (allRefused) expect(next.every(persona => persona.agent === undefined)).toBe(true)
+    const peer = watchUntouched(run, 'alpha')
+    const cp = run.checkpoint(), ad = run.composition!.agentDirectorCalls.length
+    const oldRow = h.rowOf('bravo')!
+    expect(oldRow.state).toBe('waiting')
+    const instanceFrom = run.composition!.instanceCallsOf('bravo').length
+    const candidateFrom = run.composition!.instanceCallsOf(candidate.name).length
+    const candidateSockets = run.socketActivity(candidate.name).length
+    const builds = run.connections.slack.buildsOf(h.key(candidate.name)).length
+    const gate = run.lifecycle.hold('teardown', 'bravo')
+    let applying: Promise<void> | undefined
+    try {
+      applying = (await confirmPreviewed(run, next)).applying
+      await gate.entered
+      expect(stoppedWorkers).toEqual(['bravo'])
+      expect(run.retiredKeys.isRecorded('bravo')).toBe(true)
+      expect([...readRetiredKeysRecord(h.stateDir)!.keys()]).toEqual(['bravo'])
+      expect(readRetiredKeysRecord(h.stateDir)!.get('bravo')!.cause).toBe(change === 'replace' ? RETIRED_KEY_CAUSE_DESTRUCTIVE_MODIFY : RETIRED_KEY_CAUSE_REMOVED)
+      expect(run.since(cp).writes).toContainEqual(h.retiredKeysWrite())
+      expect(run.oldLifeHolds.holdOf(personaInstanceId('bravo'))).toBeDefined()
+      expect(run.since(cp).lifecycle).toEqual([{ op: 'teardown', key: h.key('bravo'), via: 'apply' }])
+      expect(run.composition!.instanceCallsOf(candidate.name).filter(c => c.reuse)).toEqual([])
+      expect(run.socketActivity(candidate.name)).toHaveLength(candidateSockets)
+      if (oldRefused) expect(run.socketActivity('bravo').slice(oldSockets)).toEqual([
+        `discarded ${oldLabel}`, `disconnected ${oldLabel}`,
+      ])
+      expect(await run.relaunch('bravo')).toBe('skipped')
+      expectNoPostNoLeak(run)
+    } finally { gate.release(); await applying }
+    const expectedLifecycle: ReloadLifecycleRecord[] = [
+      { op: 'teardown', key: h.key('bravo'), via: 'apply' },
+      { op: 'launch', key: h.key('bravo'), via: 'restart', restart: 'skipped' },
+    ]
+    if (change !== 'remove' && !newRefused) expectedLifecycle.push(
+      { op: 'bring-up', key: h.key(candidate.name), via: 'apply', result: expect.objectContaining({ outcome: 'up', failures: [] }) },
+      { op: 'launch', key: h.key(candidate.name), via: 'apply', action: change === 'replace' ? SPAWN_ACTION_FRESH_RETIRED : 'spawned' },
+    )
+    expect(run.since(cp).lifecycle).toEqual(expectedLifecycle)
+    expect(stoppedWorkers).toEqual(['bravo'])
+    expect(adCallsSince(run, ad).filter(c => c.verb === 'kill')).toEqual([expect.objectContaining({ id: personaInstanceId('bravo'), result: 'ok' })])
+    expect(adCallsSince(run, ad).some(c => c.verb === 'delete' || c.verb === 'resume')).toBe(false)
+    expect(run.queued('bravo').map(item => item.accepted.text)).toEqual(['retained under original key'])
+    expect(readQueue(h.stateDir, h.key('bravo')).filter(record => record.kind === 'accepted')).toEqual([
+      expect.objectContaining({ kind: 'accepted', seq: 1, text: 'retained under original key' }),
+    ])
+    if (change === 'replace') {
+      expect(existsSync(journalPath)).toBe(true)
+      expect(run.threadMemory!.view('bravo', channel, THREAD_ROOTS.primary)).not.toBe('joined')
+    } else expect(existsSync(journalPath)).toBe(false)
+    if (change === 'replace') {
+      expect(run.controller.sharedChannels()!.incarnation('bravo')).toBeDefined()
+      expect(run.controller.sharedChannels()!.incarnation('bravo')).not.toBe(incarnation)
+    } else expect(run.controller.sharedChannels()!.incarnation('bravo')).toBeUndefined()
+    expect(JSON.parse(h.readRecord()!.toString()).applied.personas).toEqual(next)
+    if (change === 'remove' || newRefused) {
+      expect(h.rowOf('bravo')).toEqual({ ...oldRow, state: 'ended' })
+      expect(instanceCallsSince(run, 'bravo', instanceFrom)).toEqual(['kill ok'])
+      expect(run.retiredKeys.isMarked('bravo')).toBe(false)
+    }
+    if (change !== 'remove' && !newRefused) {
+      const candidateId = personaInstanceId(h.key(candidate.name))
+      expect(adCallsSince(run, ad).filter(c => ['kill', 'spawn', 'resume', 'delete'].includes(c.verb))).toEqual([
+        { verb: 'kill', id: personaInstanceId('bravo'), result: 'ok' },
+        expect.objectContaining({ verb: 'spawn', id: candidateId, result: 'ok', reuse: change === 'replace', cwd: candidate.working_directory }),
+      ])
+      expect(instanceCallsSince(run, 'bravo', instanceFrom)).toEqual(change === 'replace' ? ['kill ok', 'reuse-spawn ok'] : ['kill ok'])
+      if (change === 'rename') {
+        expect(instanceCallsSince(run, candidate.name, candidateFrom)).toEqual(['spawn ok'])
+        expect(h.rowOf('bravo')).toEqual({ ...oldRow, state: 'ended' })
+      }
+      expect(lastSpawnOf(run, candidate.name)).toMatchObject({
+        id: candidateId, cwd: candidate.working_directory, reuse: change === 'replace', result: 'ok',
+        claudeConfigDir: ownConfigDir(candidate.name),
+      })
+      expect(run.isUp(candidate.name)).toBe(true)
+      expect(h.rowOf(candidate.name)).toMatchObject({ state: 'waiting', cwd: candidate.working_directory, labels: { persona: h.key(candidate.name) } })
+      const newLabel = h.credentialsLabel(candidate.name)
+      const opened = [`built ${newLabel}`, `started ${newLabel}`, `connected ${newLabel}`]
+      expect(run.socketActivity('bravo').slice(oldSockets)).toEqual([
+        `discarded ${oldLabel}`, `disconnected ${oldLabel}`, ...(change === 'replace' ? opened : []),
+      ])
+      if (change === 'rename') expect(run.socketActivity(candidate.name).slice(candidateSockets)).toEqual(opened)
+    }
+    if (change !== 'remove' && newRefused) {
+      expect(run.isUp(candidate.name)).toBe(false)
+      expect(adCallsSince(run, ad).filter(c => c.verb === 'spawn')).toEqual([])
+      expect(run.connections.slack.buildsOf(h.key(candidate.name))).toHaveLength(builds)
+      expect(run.socketActivity(candidate.name).slice(candidateSockets)).toEqual(change === 'replace' && !oldRefused
+        ? [`discarded ${oldLabel}`, `disconnected ${oldLabel}`] : [])
+    }
+    if (allRefused) expect(run.controller.applied()!.config.personas.every(persona => persona.agentStatus === 'refused')).toBe(true)
+    if (change === 'rename') expect(run.queued('delta')).toEqual([])
+    peer()
+    if (change === 'remove') {
+      const readded = withIndependentDestination(bravo!)
+      const from = run.composition!.instanceCallsOf('bravo').length
+      const readdPeer = watchUntouched(run, 'alpha')
+      const readd = run.checkpoint()
+      await (await confirmPreviewed(run, [alpha!, readded])).applying
+      expect(run.since(readd).lifecycle).toEqual([
+        { op: 'bring-up', key: h.key('bravo'), via: 'apply', result: expect.objectContaining({ outcome: 'up', failures: [] }) },
+        { op: 'launch', key: h.key('bravo'), via: 'apply', action: SPAWN_ACTION_FRESH_RETIRED },
+      ])
+      expect(instanceCallsSince(run, 'bravo', from)).toEqual(['reuse-spawn ok'])
+      expect(run.isUp('bravo')).toBe(true)
+      expect(run.queued('bravo').map(item => item.accepted.text)).toEqual(['retained under original key'])
+      readdPeer()
+    }
+    expectNoPostNoLeak(run)
+  })
+
+  test('a refused added identity carries held retirement evidence to disk without serving it', async () => {
+    const { run, personas } = await running(['alpha'], REAL_LAUNCH)
+    const added = h.persona('bravo')
+    h.materialize(added)
+    Reflect.deleteProperty(added, 'agent')
+    holdInMemory(run, 'bravo')
+    const peer = watchUntouched(run, 'alpha')
+    const cp = run.checkpoint(), calls = run.composition!.agentDirectorCalls.length
+    await (await confirmPreviewed(run, [...personas, added])).applying
+    expect(run.retiredKeys.isHeldInMemory('bravo')).toBe(false)
+    expect(readRetiredKeysRecord(h.stateDir)!.get('bravo')!.cause).toBe(RETIRED_KEY_CAUSE_ABSENT_AT_START)
+    expect(run.since(cp).writes).toContainEqual(h.retiredKeysWrite())
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(adCallsSince(run, calls)).toEqual([])
+    expect(run.isUp('bravo')).toBe(false)
+    expect(run.connections.slack.buildsOf('bravo')).toEqual([])
+    peer()
+    expectNoPostNoLeak(run)
+  })
+})
+
+
+
+describe('Agent service changes retain independent holds and cancel service retry timers', () => {
+  beforeEach(useConfigDirs)
+
+  test('an invalid-flags hold survives refusal and restoration without retirement or another launch', async () => {
+    const spawnQueue: SpawnQueue = []
+    const { run, personas: [alpha, bravo] } = await running(['alpha', 'bravo'], { realLaunch: true, agentDirector: { spawnQueue } })
+    h.seedRow(bravo!, { state: 'ended', cwd: join(h.root, 'earlier-working-directory') })
+    spawnQueue.push(cannedErr(errInvalidFlags('spawn')))
+    await run.relaunch('bravo')
+    expect(run.invalidFlagsHold.isHeld('bravo')).toBe(true)
+    const row = h.rowOf('bravo')
+    const refused = { ...bravo! }; Reflect.deleteProperty(refused, 'agent')
+    const posts = run.slackPosts()
+    const calls = run.composition!.agentDirectorCalls.length
+    const refusalPeer = watchUntouched(run, 'alpha')
+    const refusing = run.checkpoint()
+    await (await confirmPreviewed(run, [alpha!, refused])).applying
+    expect(run.since(refusing).lifecycle).toEqual([
+      { op: 'update-in-place', key: h.key('bravo'), via: 'apply', settings: ['agent'] },
+    ])
+    expect(run.invalidFlagsHold.isHeld('bravo')).toBe(true)
+    expect(adCallsSince(run, calls)).toEqual([])
+    expect(h.rowOf('bravo')).toEqual(row)
+    expect(run.retiredKeys.isRecorded('bravo')).toBe(false)
+    refusalPeer()
+    const restorePeer = watchUntouched(run, 'alpha')
+    const restoring = run.checkpoint()
+    await (await confirmPreviewed(run, [alpha!, bravo!])).applying
+    expect(run.since(restoring).lifecycle).toEqual([
+      { op: 'update-in-place', key: h.key('bravo'), via: 'apply', settings: ['agent'] },
+      { op: 'launch', key: h.key('bravo'), via: 'apply', action: 'held' },
+    ])
+    expect(run.invalidFlagsHold.isHeld('bravo')).toBe(true)
+    expect(adCallsSince(run, calls)).toEqual([])
+    expect(run.composition!.calls.some(([member]) => member === 'forgetInvalidFlagsHold')).toBe(false)
+    expect(run.slackPosts()).toEqual(posts)
+    restorePeer()
+    assertNoLeak(run.captured())
+  })
+
+  test('refusal stops an armed old-life UNAVAILABLE retry without clearing its independent hold', async () => {
+    const killQueue: KillQueue = []
+    const { run, personas: [alpha, bravo] } = await running(['alpha', 'bravo'], { realLaunch: true, agentDirector: { killQueue } })
+    const renamed = { ...withIndependentDestination(bravo!), name: 'bravo2' }
+    killQueue.push(...failedKills(), cannedErr(errTmuxSessionConflict('kill', 'different-id')))
+    const renamePeer = watchUntouched(run, 'alpha')
+    const renaming = run.checkpoint()
+    const { applying } = await confirmPreviewed(run, [alpha!, renamed])
+    await driveTeardownKillTries(run, KILL_RETRY_TRIES)
+    await applying
+    await until(() => waitEndLines(run, 'bravo').length === 1)
+    expect(run.since(renaming).lifecycle).toEqual([
+      { op: 'teardown', key: h.key('bravo'), via: 'apply' },
+      { op: 'bring-up', key: h.key('bravo2'), via: 'apply', result: expect.objectContaining({ outcome: 'up', failures: [] }) },
+      { op: 'launch', key: h.key('bravo2'), via: 'apply', action: 'sequence-waiting' },
+    ])
+    renamePeer()
+    expect(run.retryTimers!.armedKeys()).toEqual(['bravo2'])
+    const holds = run.oldLifeHolds.snapshot()
+    const row = h.rowOf('bravo')
+    const refused = { ...renamed }; Reflect.deleteProperty(refused, 'agent')
+    const calls = run.composition!.agentDirectorCalls.length
+    const refusalPeer = watchUntouched(run, 'alpha')
+    const refusing = run.checkpoint()
+    await (await confirmPreviewed(run, [alpha!, refused])).applying
+    expect(run.retryTimers!.armedKeys()).toEqual([])
+    await run.clock.advance(60_000)
+    expect(adCallsSince(run, calls)).toEqual([])
+    expect(h.rowOf('bravo')).toEqual(row)
+    expect(run.oldLifeHolds.snapshot()).toEqual(holds)
+    expect(run.retiredKeys.isRecorded('bravo2')).toBe(false)
+    expect(run.isUp('bravo2')).toBe(false)
+    expect(run.since(refusing).lifecycle).toEqual([
+      { op: 'update-in-place', key: h.key('bravo2'), via: 'apply', settings: ['agent'] },
+    ])
+    refusalPeer()
     expectNoPostNoLeak(run)
   })
 })

@@ -674,8 +674,6 @@ const EXEMPT: Record<string, string> = {
     'loads cron settings through the loader from makePersonaConfigInput inputs, which hold no token or credentials content, so no error or result can carry one',
   'tests/postinstall.test.ts':
     'loads the postinstall skeleton config ({"personas": []}) and checks it is not overwritten; no input holds a token or credentials content',
-  'tests/reload-plan-coverage.test.ts':
-    "holds the loader's key tables against the change plan's classes; inputs are makePersona entries (credentials_file is only a path) and it captures no log, error or file",
   'tests/reload-wiring.test.ts':
     "a source-text audit of src/server.ts plus the pure configInEffect and replySettingsOf over makePersonaConfig fixtures; it reads no credentials and runs no reload controller",
   'tests/persona-identity.test.ts':

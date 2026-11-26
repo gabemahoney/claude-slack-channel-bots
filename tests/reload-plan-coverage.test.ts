@@ -52,6 +52,7 @@ import {
 } from '../src/config.ts'
 import {
   buildChangePlan,
+  changePlanCounts,
   DESTRUCTIVE_SETTINGS,
   IN_PLACE_SETTINGS,
   MODE_SWITCH_SETTING,
@@ -59,6 +60,8 @@ import {
   type ServerSettingChange,
   type ValidChangePlan,
 } from '../src/reload-plan.ts'
+import { applyStepInputs } from '../src/reload-apply.ts'
+import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX } from './test-helpers/credentials.ts'
 import { makePersona } from './test-helpers/persona-config.ts'
 
 let root: string
@@ -337,28 +340,55 @@ function classes(c: Partial<Classes>): Classes {
 const DECLARATIVE_TOP: Record<string, unknown> = {}
 const FUNGIBLE_TOP: Record<string, unknown> = { [MODE_SWITCH_SETTING]: 'open' }
 
-describe.each(['strict', 'open'] as const)('bridge agent declaration in %s mode', (channel_mode) => {
-  // Preserve Epic 1's bridge classification until Task 3 replaces it. Ordinary
-  // builders now declare Claude, so an omission must be explicit afterward.
-  const bridgeInput = (declaration: Partial<PersonaInput>): PersonaConfigInput => {
-    const file = input({ channel_mode }, declaration)
-    if (!Object.hasOwn(declaration, 'agent')) Reflect.deleteProperty(file.personas[0]!, 'agent')
+describe.each(['strict', 'open'] as const)('Agent service classification in %s mode', (channel_mode) => {
+  const agentInput = (agent: unknown): PersonaConfigInput => {
+    const file = input({ channel_mode })
+    if (agent === undefined) Reflect.deleteProperty(file.personas[0]!, 'agent')
+    else Object.assign(file.personas[0]!, { agent })
     return file
   }
 
   test.each([
-    ['added', {}, { agent: 'claude' }],
-    ['removed', { agent: 'claude' }, {}],
-  ] as const)('%s is exactly one in-place setting', (_label, before, after) => {
-    expect(IN_PLACE_SETTINGS).toContain('agent')
-    expect(classesOf(planBetween(bridgeInput(before), bridgeInput(after))))
-      .toEqual(classes({ inPlace: [['alpha', ['agent']]] }))
+    ['missing to supported', undefined, 'claude', 'bring-up'],
+    ['unsupported to supported', 'unknown', 'claude', 'bring-up'],
+    ['supported to missing', 'claude', undefined, 'refuse'],
+    ['supported to unsupported', 'claude', 'unknown', 'refuse'],
+    ['missing to unsupported', undefined, 'unknown', 'refusal-changed'],
+    ['unsupported to missing', 'unknown', undefined, 'refusal-changed'],
+  ] as const)('%s counts Agent once and forwards the confirmed transition', (_label, before, after, kind) => {
+    const previous = parse(agentInput(before))
+    const candidate = parse(agentInput(after))
+    const plan = planBetween(agentInput(before), agentInput(after))
+    expect(classesOf(plan)).toEqual(classes({ inPlace: [['alpha', ['agent']]] }))
+    expect(changePlanCounts(plan)).toEqual({ added: 0, removed: 0, destructive: 0, inPlace: 1, credentials: 0, settings: 0 })
+    const change = plan.inPlace[0]!.agentChange
+    expect(change?.kind).toBe(kind)
+    expect(plan.refused.map(p => [p.key, p.reason])).toEqual(after === 'claude' ? [] : [['alpha', after === undefined ? 'missing' : 'unsupported']])
+    const inputs = applyStepInputs(plan, previous, candidate)
+    expect(inputs.inPlace[0]!.agentChange).toEqual(change)
+    expect(inputs.refused).toEqual(plan.refused)
+    expect([inputs.credentials, inputs.credentialsBroken, inputs.removed, inputs.added, inputs.destructiveOld, inputs.destructiveNew]).toEqual([[], [], [], [], [], []])
+    assertNoLeak({ plan, inputs })
   })
 
-  test.each([{}, { agent: 'claude' }] as const)('unchanged declaration %p has no effect', (declaration) => {
-    const file = bridgeInput(declaration)
-    expect(classesOf(planBetween(file, structuredClone(file))))
-      .toEqual(classes({ unchanged: ['alpha'], noEffectiveChange: true }))
+  test.each([
+    ['missing', undefined, undefined],
+    ['supported', 'claude', 'claude'],
+    ['unsupported spellings', 'unknown', 'another'],
+    ['unsupported types', { rejected: true }, false],
+  ] as const)('%s rewrites have no effective Agent change', (_label, before, after) => {
+    const plan = planBetween(agentInput(before), agentInput(after))
+    expect(classesOf(plan)).toEqual(classes({ unchanged: ['alpha'], noEffectiveChange: true }))
+    expect(changePlanCounts(plan)).toEqual({ added: 0, removed: 0, destructive: 0, inPlace: 0, credentials: 0, settings: 0 })
+    expect(plan.refused).toHaveLength(after === 'claude' ? 0 : 1)
+    assertNoLeak(plan)
+  })
+
+  test('rejected secret-bearing Agent values are never plan facts', () => {
+    const plan = planBetween(agentInput('claude'), agentInput(fakeToken(BOT_TOKEN_PREFIX, 'rejected-agent')))
+    expect(plan.inPlace[0]!.agentChange?.kind).toBe('refuse')
+    expect(plan.refused[0]!.reason).toBe('unsupported')
+    assertNoLeak(plan)
   })
 })
 
