@@ -247,7 +247,7 @@ test.each([false, true].flatMap(keepGoing => ['exit', 'missing report'].map(fail
   const root = mkdtempSync(join(tmpdir(), 'claude-job-loop-'))
   try {
     const entrypoint = readFileSync(join(import.meta.dir, '..', 'docker/real-agent-job.sh'), 'utf8')
-    const loop = entrypoint.slice(entrypoint.indexOf('failed=0\n')).replace('log="/tmp/real-agent-script.log"', 'log="$trial_log"')
+    const loop = entrypoint.slice(entrypoint.indexOf('failed=0\n')).replace('log="/tmp/real-agent-script.log"', 'log="$trial_log"').replace('evidence_root=/tmp/cscb-real-evidence', 'evidence_root="$HOME/evidence"')
     expect(loop.startsWith('failed=0\n')).toBe(true)
     // Execute the actual scenario/report loop. Only the scenario launch is
     // stubbed; no install, Docker, agent, model or host state is involved.
@@ -260,7 +260,10 @@ shift 4
 version=${MIN_CLAUDE_CODE_VERSION}
 default_model=test/model
 ai_model=test/ai
+install() { mkdir -p "\${@: -1}"; }
 gosu() {
+  [[ "$1" == testuser && "$2" == env && "$3" == "REAL_AGENT_EVIDENCE_DIR=$evidence_dir" && -d "$evidence_dir" ]] || return 9
+  printf 'debug kept\\n' > "$evidence_dir/debug.log"
   printf '%s\\n' "$script" >> "$visited"
   if [[ "$script" == *test-101-* && "$failure" == 'missing report' ]]; then return 0; fi
   printf 'duplicates: 0\\ntokens: {"input":1,"output":1,"cache_read":0,"cache_creation":0}\\n'
@@ -270,7 +273,7 @@ ${loop}`
     const scripts = ['test-101-fmk-real-busy.sh', 'test-102-fmk-real-replies.sh', 'test-104-fmk-real-idle-compact.sh'].map(name => `real-agent/${name}`)
     const visited = join(root, 'visited'), log = join(root, 'trial.log')
     const child = spawnSync('bash', ['-c', program, 'job-loop', keepGoing ? '1' : '0', failure, visited, log,
-      ...scripts.map(script => `${script}:1:default`)], { env: hostSafeChildEnv(root, { tools: ['bash', 'python3', 'cat', 'rm'] }), encoding: 'utf8', timeout: 10000 })
+      ...scripts.map(script => `${script}:1:default`)], { env: hostSafeChildEnv(root, { tools: ['bash', 'python3', 'cat', 'rm', 'mkdir'] }), encoding: 'utf8', timeout: 10000 })
     expect(child.error).toBeUndefined(); expect(child.signal).toBeNull(); expect(child.status).toBe(1)
     expect(child.stderr).toBe('')
     expect(readFileSync(visited, 'utf8').trim().split('\n')).toEqual(keepGoing ? scripts : scripts.slice(0, 1))
@@ -279,6 +282,7 @@ ${loop}`
     expect(results[0]).toMatchObject({ exit: failure === 'exit' ? 7 : 0, reported: failure === 'exit' })
     if (keepGoing) expect(results.slice(1).every(row => row!.exit === 0 && row!.reported)).toBe(true)
     expect(existsSync(log)).toBe(false)
+    for (const script of (keepGoing ? scripts : scripts.slice(0, 1))) expect(readFileSync(join(root, 'evidence', `${script.split('/').at(-1)}-trial-1`, 'debug.log'), 'utf8')).toBe('debug kept\n')
     assertNoLeak({ stdout: child.stdout, stderr: child.stderr, results, visited: writtenFile(visited) })
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
@@ -445,6 +449,39 @@ describe('heavy execution with fake children', () => {
   const run = (planOnly = false, codexOnly = false, keepGoing = false) => runMatrix({ repo, output, planOnly, codexOnly, keepGoing })
   const jobsRun = () => calls.filter(c => c.argv[1] === 'run' && !c.argv.includes('id') && !c.argv.includes('/opt/cscb-ci/real-agent-codex-job.sh'))
   const codexRuns = () => calls.filter(c => c.argv.includes('/opt/cscb-ci/real-agent-codex-job.sh'))
+  test('b.61y keeps Claude debug/pane evidence before removing a failed job container', async () => {
+    response = argv => argv[1] === 'run' && !argv.includes('id') ? { code: 1 } : {}
+    expect(await run()).toBe(false)
+    const copy = calls.findIndex(c => c.argv[0] === 'docker' && c.argv[1] === 'cp')
+    const removal = calls.findIndex(c => c.argv[0] === 'docker' && c.argv[1] === 'rm')
+    expect(copy).toBeGreaterThan(-1)
+    expect(copy).toBeLessThan(removal)
+    expect(calls[copy]!.argv[2]).toMatch(/:\/tmp\/cscb-real-evidence\/\.$/)
+    expect(calls[copy]!.argv[3]).toBe(join(output, 'evidence-job-1'))
+    const job = readFileSync(join(import.meta.dir, '../docker/real-agent-job.sh'), 'utf8')
+    expect(job).toContain('REAL_AGENT_EVIDENCE_DIR=')
+    const helper = readFileSync(join(import.meta.dir, 'integration/lib/real-scenario.sh'), 'utf8')
+    expect(helper).toContain('--debug-to-stderr')
+  })
+  test.each(['complete', 'missing', 'failed', 'copy failure'] as const)('b.61y %s debug evidence is reported without changing a passing matrix verdict', async mode => {
+    response = argv => {
+      if (argv[0] !== 'docker' || argv[1] !== 'cp') return {}
+      if (mode === 'copy failure') return { code: 1 }
+      if (mode !== 'missing') {
+        const directory = join(argv[3]!, 'script-trial-1')
+        mkdirSync(directory)
+        writeFileSync(join(directory, 'native.log'), 'opaque debug evidence\n')
+        writeFileSync(join(directory, 'native.log.status.json'), JSON.stringify({
+          opened: true, complete: mode === 'complete', failed: mode === 'failed', drained: true,
+          drained_bytes: 100, dropped_lines: 0, dropped_bytes: 0,
+        }))
+      }
+      return {}
+    }
+    expect(await run()).toBe(true)
+    expect(stdout.join('').includes('recorded: evidence incomplete (Claude debug)')).toBe(mode !== 'complete')
+    expect(calls.filter(c => c.argv[0] === 'docker' && c.argv[1] === 'rm').length).toBeGreaterThanOrEqual(3)
+  })
   test.each([[false, false, undefined], [true, false, undefined], [false, true, undefined], [true, true, undefined], [false, true, [15]], [true, true, [15]]] as [boolean, boolean, number[] | undefined][])('explicit Claude execution skips Codex login and latest lookup, failed=%s, aiOnly=%s, criteria=%j', (failed, aiOnly, aiCriteria) => {
     return (async () => {
       const versions = ['2.1.304', MIN_CLAUDE_CODE_VERSION]

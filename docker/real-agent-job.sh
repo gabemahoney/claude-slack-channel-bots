@@ -32,6 +32,8 @@ export ANTHROPIC_API_KEY ANTHROPIC_BASE_URL
 gosu testuser bun install /tmp/package.tgz > /tmp/real-agent-install.log 2>&1
 gosu testuser /opt/agent-director/check/ad-client-check.sh --package /test-repo/node_modules/claude-slack-channel-bots
 failed=0
+evidence_root=/tmp/cscb-real-evidence
+install -d -m 700 -o testuser -g testuser "$evidence_root"
 for spec in "$@"; do
     IFS=: read -r script trial model_kind <<< "$spec"
     [[ "$script" =~ ^(integration|real-agent)/test-[0-9]+-fmk-real-[a-z0-9-]+\.sh$ && "$trial" =~ ^[123]$ && "$model_kind" =~ ^(default|opus)$ ]] || exit 64
@@ -39,8 +41,10 @@ for spec in "$@"; do
     if [[ "$model_kind" == opus ]]; then model="$ai_model"; fi
     printf 'recorded: matrix invocation %s trial=%s model=%s; refusal fallback disabled\n' "$script" "$trial" "$model"
     log="/tmp/real-agent-script.log"
+    evidence_dir="$evidence_root/${script##*/}-trial-$trial"
+    install -d -m 700 -o testuser -g testuser "$evidence_dir"
     rc=0
-    gosu testuser env REAL_AGENT_TRIAL="$trial" ANTHROPIC_MODEL="$model" REAL_AGENT_MODEL_PIN="$model" bash "/tests/$script" > "$log" 2>&1 || rc=$?
+    gosu testuser env REAL_AGENT_EVIDENCE_DIR="$evidence_dir" REAL_AGENT_TRIAL="$trial" ANTHROPIC_MODEL="$model" REAL_AGENT_MODEL_PIN="$model" bash "/tests/$script" > "$log" 2>&1 || rc=$?
     cat "$log"
     status=0
     python3 - "$script" "$trial" "$version" "$model" "$rc" "$log" <<'PY' || status=$?

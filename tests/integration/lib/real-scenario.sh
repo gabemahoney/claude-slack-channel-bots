@@ -27,6 +27,15 @@ _real_usage_on_exit() {
 }
 on_exit _real_usage_on_exit
 
+_real_debug_evidence_on_exit() {
+    [[ -n "${REAL_AGENT_EVIDENCE_DIR:-}" ]] || return 0
+    # Metadata only, after native teardown; collection loss is informational.
+    bun "${SCENARIO_FIXTURES}/../../real-agent/real-debug-log.ts" check "${REAL_AGENT_EVIDENCE_DIR}" \
+        || echo 'recorded: evidence incomplete (Claude debug)'
+    return 0
+}
+on_exit _real_debug_evidence_on_exit
+
 _real_capture_before_start() {
     bun "${REAL_RECEIPTS}" capture "${SLACK_STATE_DIR}"
 }
@@ -79,6 +88,35 @@ if model_pin:
                     switchModelsOnFlag=False, fallbackModel=[])
 pathlib.Path(home, '.claude/settings.json').write_text(json.dumps(settings))
 PY
+    if [[ -n "${REAL_AGENT_EVIDENCE_DIR:-}" ]]; then
+        # Heavy jobs keep this directory outside the disposable scenario HOME.
+        # The native process still execs in AD's pane with the same PID and
+        # terminal. Raw debug crosses only a pipe; the sink removes credentials
+        # before writing. No debug or pane content enters admission policy.
+        export REAL_DEBUG_HELPER="${SCENARIO_FIXTURES}/../../real-agent/real-debug-log.ts"
+        export REAL_DEBUG_NATIVE="${REAL_CLAUDE}"
+        local wrapper="${SCENARIO_ROOT}/bin/real-debug-native"
+        cat > "${wrapper}" <<'WRAPPER'
+#!/usr/bin/env bash
+exec "${REAL_DEBUG_NATIVE}" --debug-to-stderr "$@" \
+    2> >(
+        log="${REAL_AGENT_EVIDENCE_DIR}/claude-debug-$$.log"
+        # Record the expected collector without putting disk I/O on the
+        # reader path. If Bun cannot start, cat still drains the same pipe.
+        ( umask 077; : > "${log}.expected" ) </dev/null >/dev/null 2>&1 &
+        bun "${REAL_DEBUG_HELPER}" "${log}" >/dev/null 2>&1
+        cat >/dev/null
+    )
+WRAPPER
+        chmod 700 "${wrapper}"
+        python3 - "${SCENARIO_AD_ROOT}/config.toml" "${wrapper}" <<'CONFIG'
+import json,pathlib,re,sys
+p=pathlib.Path(sys.argv[1]);s=p.read_text()
+s,n=re.subn(r'(?m)^claude_path = .*$', 'claude_path = '+json.dumps(sys.argv[2]),s)
+assert n==1
+p.write_text(s)
+CONFIG
+    fi
     if [[ "${REAL_AGENT_AC20_DIAGNOSTICS:-}" == decision21c ]]; then
         source "${BASH_SOURCE[0]%/*}/../../real-agent/ac20-diagnostics.sh"
         real_ac20_diagnostics_start
@@ -197,6 +235,15 @@ real_wait_latency_admission() {
         | head -c 1048577 > "${row}" ) || printf '{}\n' > "${row}"
     [[ "$(wc -c < "${row}")" -le 1048576 ]] || printf '{}\n' > "${row}"
     bun "${REAL_RECEIPTS%/*}/ac76-admission.ts" row "${row}" || echo 'recorded: AC76 AD row unavailable'
+    # The timeout reuses that single AD observation, audits exact delivered
+    # receipts and never grants admission, even if evidence changes meanwhile.
+    bun "${REAL_RECEIPTS%/*}/ac76-admission.ts" timeout "${SLACK_STATE_DIR}" "$1" \
+        "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "$2" "${SCENARIO_ROOT}" \
+        "${SCENARIO_AD_ROOT}/bin/agent-director.real" "${SCENARIO_ROOT}/relaunch-$1.json" "${REAL_CONNECTION_LINE_BASE}" "${row}" || true
+    # Opaque evidence for a human only: never read, print or interpret this file.
+    local pane="${REAL_AGENT_EVIDENCE_DIR:-${SCENARIO_ROOT}}/ac76-timeout-pane.json"
+    ( umask 077; timeout 10 "${SCENARIO_AD_ROOT}/bin/agent-director.real" read-pane --instance-id "$(real_instance "$1")" --n-lines 80 \
+        > "${pane}" 2>/dev/null ) || echo 'recorded: AC76 pane capture unavailable'
     fail 'AC76 pre-sample admission timed out (see reason codes and counts)'
 }
 real_record_state() {

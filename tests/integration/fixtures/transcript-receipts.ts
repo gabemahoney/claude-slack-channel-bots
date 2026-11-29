@@ -322,6 +322,21 @@ function durableCoveredReceipt(journal: readonly any[], key: string, delivered: 
     && Number.isFinite(r.at) && take.at >= r.at
     && !journal.some(other => other.kind === 'refused' && other.seq === r.seq && other.attempt === r.attempt))
 }
+/** The latest own user take-in, only if its exact legacy or confirmed-AD
+ * receipt proves a completed delivery. Shared by timeout attribution so it
+ * cannot guess a covered wrapper or confuse tool results with a user turn. */
+export function lastDeliveredUserTurn(key: string, journal: readonly any[], own: readonly TranscriptEntry[], adapters: ReceiptAdapters): TranscriptEntry | undefined {
+  const turn = receiptTakes(own).at(-1)
+  if (!turn || turn.value?.type !== 'user' || !Number.isFinite(turn.at)) return undefined
+  return journal.some(delivered => {
+    if (delivered.kind !== 'delivered') return false
+    const covered = coveredPart(journal, delivered.seq, delivered.part, delivered)
+    const text = journal.find(r => r.kind === 'fixed' && r.seq === delivered.seq)?.parts?.[delivered.part - 1]
+    if (typeof text !== 'string' || !textMatches(turn, text, covered, adapters)) return false
+    return covered ? durableCoveredReceipt(journal, key, delivered, turn) : delivered.receipt?.path === turn.path
+      && (delivered.receipt.uuid ? delivered.receipt.uuid === turn.uuid : delivered.receipt.offset === turn.offset)
+  }) ? turn : undefined
+}
 /** Only distinct original-workload parts with a durable, exact, own-session
  * take-in advance the functional watchdog. Retries, reminders and duplicates
  * cannot keep a stuck batch alive. Success still requires auditReceipts. */

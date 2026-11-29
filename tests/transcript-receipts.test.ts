@@ -466,9 +466,9 @@ async function fixture(seed = true, projects = false) {
 // literals are independent fixtures for its measured Claude Wait Turn shape.
 const wakePrefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "FileChanged": '
 const wakeSuffix = '\n</system-reminder>'
-async function coveredReceiptFixture(count = 2, batched = false) {
+async function coveredReceiptFixture(count = 2, batched = false, input = (i: number) => injectedInput({ text: `covered ${i}` })) {
   const h = await fixture(false)
-  for (let i = 0; i < count; i++) await h.send(injectedInput({ text: `covered ${i}` }))
+  for (let i = 0; i < count; i++) await h.send(input(i))
   h.options.expectedCount = count
   const original = jsonLines(h.transcript)
   const body = (texts: string[]) => texts.map((text, i) => `[agent-director: message ${i + 1} of ${texts.length}]\n${text}`).join('\n\n')
@@ -600,6 +600,105 @@ function admissionFor(h: Awaited<ReturnType<typeof fixture>>, row = cannedGetRes
   return { options, adapters, row, log, connection, connect,
     check: (overrides: Partial<AdmissionAdapters> = {}) => checkAc76Admission(options, { ...adapters, ...overrides }) }
 }
+
+test.each(['hung', 'open work', 'refused input', 'missing receipt', 'missing delivery', 'assistant answered', 'foreign assistant', 'wrong life', 'old working', 'not timed out'] as const)(
+  'b.61y timeout classifies only an evidenced hung delivered turn: %s', async mode => {
+    const h = await fixture(false)
+    await h.send(slackInput())
+    h.options.expectedCount = 1
+    const turnAt = h.entries()[0]!.at
+    const a = admissionFor(h)
+    const row = { ...a.row, state: 'working', state_changed_at: new Date(turnAt + 5).toISOString() }
+    const options = { ...a.options, timedOut: mode !== 'not timed out', now: () => turnAt + 180000 }
+    if (mode === 'open work') await h.queue.accept('alpha', injectedInput())
+    if (mode === 'refused input') {
+      const sent = jsonLines(h.journal).find(r => r.kind === 'sent')
+      appendFileSync(h.journal, JSON.stringify({ v: 1, kind: 'refused', seq: 1, attempt: sent.attempt, at: sent.at + 1 }) + '\n')
+    }
+    if (mode === 'missing receipt') writeFileSync(h.transcript, '')
+    if (mode === 'missing delivery') writeFileSync(h.journal, jsonLines(h.journal).filter(r => r.kind !== 'delivered').map(r => JSON.stringify(r)).join('\n') + '\n')
+    if (mode === 'assistant answered' || mode === 'foreign assistant') appendFileSync(h.transcript,
+      JSON.stringify({ type: 'assistant', sessionId: mode === 'foreign assistant' ? 'foreign' : 'session', timestamp: new Date(turnAt + 1000).toISOString(), message: { role: 'assistant', content: [] } }) + '\n')
+    if (mode === 'wrong life') row.session_id = 'foreign'
+    if (mode === 'old working') row.state_changed_at = new Date(turnAt - 1).toISOString()
+    const result = await checkAc76Admission(options, { ...a.adapters, getRow: async () => row })
+    expect(result.ready).toBe(false)
+    if (mode === 'hung' || mode === 'foreign assistant') expect(result).toEqual({ ready: false, reason: 'agent-turn-hung', candidates: 1, open: 0, turn_age_ms: 180000 })
+    else expect(result.reason).toBe(mode === 'wrong life' ? 'life-changed' : 'candidates')
+  },
+)
+
+test('b.61y hung-turn attribution also binds confirmed AD delivery to its documented user wrapper', async () => {
+  const h = await coveredReceiptFixture(1, false, () => slackInput())
+  const a = admissionFor(h), turnAt = h.entries()[0]!.at
+  const row = { ...a.row, state: 'working', state_changed_at: new Date(turnAt + 5).toISOString() }
+  expect(await checkAc76Admission({ ...a.options, timedOut: true, now: () => turnAt + 180000 },
+    { ...a.adapters, getRow: async () => row })).toEqual({ ready: false, reason: 'agent-turn-hung', candidates: 1, open: 0, turn_age_ms: 180000 })
+})
+
+test('b.61y timeout saves an opaque pane through AD and still fails', async () => {
+  const h = await fixture(false), calls: string[][] = []
+  const pane = '{"pane":"opaque human evidence"}'
+  const result = await runRealShell(h.options.stateDir, [
+    'REAL_KEY=alpha', 'REAL_RECEIPTS=receipts', 'REAL_CONNECTION_LINE_BASE=0',
+    'require_scenario_home() { :; }',
+    '_real_latency_admission() { return 1; }',
+    '_scenario_poll_until() { return 1; }',
+    'timeout() { shift; bridge "$@"; }',
+    'bun() { bridge bun "$@" >/dev/null; }',
+  ], 'real_wait_latency_admission alpha 1', async request => {
+    calls.push(request)
+    return request.includes('read-pane') ? pane : '{}'
+  })
+  expect(result).toMatchObject({ code: 1, signal: null, stderr: 'AC76 pre-sample admission timed out (see reason codes and counts)\n' })
+  expect(calls.filter(c => c.includes('read-pane')).map(c => c.slice(1))).toEqual([['read-pane', '--instance-id', 'cscb_alpha', '--n-lines', '80']])
+  expect(readFileSync(join(h.options.stateDir, 'ac76-timeout-pane.json'), 'utf8')).toBe(pane + '\n')
+  expect(calls.some(c => c.includes('timeout') && c[0] === 'bun')).toBe(true)
+})
+
+test('b.61y teardown reports unavailable debug evidence without failing the script', async () => {
+  const h = await fixture(false), calls: string[][] = []
+  const result = await runRealShell(h.options.stateDir, [
+    'REAL_AGENT_EVIDENCE_DIR="$SCENARIO_ROOT/evidence"', 'SCENARIO_FIXTURES=fixtures',
+    'bun() { bridge "$@" >/dev/null; return 1; }',
+  ], '_real_debug_evidence_on_exit', async request => { calls.push(request); return 'unavailable' })
+  expect(result).toMatchObject({ code: 0, signal: null, stderr: '' })
+  expect(calls).toEqual([['fixtures/../../real-agent/real-debug-log.ts', 'check', join(h.options.stateDir, 'evidence')]])
+})
+
+test('b.61y normal slow reply resolves before timeout and admits exactly one next DM', async () => {
+  const h = await fixture(false)
+  await h.send(slackInput())
+  h.options.expectedCount = 1
+  const a = admissionFor(h), working = { ...a.row, state: 'working' }
+  let polls = 0, dms = 0
+  const reasons: string[] = []
+  await firstLatencyAdmission(h.options.stateDir, async request => {
+    if (request === 'now') return String(polls * 1000)
+    if (request === 'poll') {
+      polls++
+      appendFileSync(h.transcript, JSON.stringify({ type: 'assistant', sessionId: 'session',
+        timestamp: new Date(h.now()).toISOString(), message: { role: 'assistant', content: [] } }) + '\n')
+      await h.queue.observeReplyReminders('alpha', working, REPLY_REMINDER_TEXT, true, () => true)
+      const [reminder] = await h.queue.observeReplyReminders('alpha', a.row, REPLY_REMINDER_TEXT, true, () => true)
+      if (!reminder) throw new Error('Missing production reminder')
+      await h.complete(reminder)
+      // complete() writes its synthetic records; retain the assistant reply too.
+      appendFileSync(h.transcript, JSON.stringify({ type: 'assistant', sessionId: 'session',
+        timestamp: new Date(h.now()).toISOString(), message: { role: 'assistant', content: [] } }) + '\n')
+      a.connect()
+      return 'ok'
+    }
+    if (request === 'admission') {
+      const result = await a.check()
+      reasons.push(result.reason)
+      return result.ready ? 'ok' : 'wait'
+    }
+    if (request === 'dm') { dms++; return 'ok' }
+    throw new Error(`Unexpected boundary: ${request}`)
+  })
+  expect({ polls, dms, reasons }).toEqual({ polls: 1, dms: 1, reasons: ['candidates', 'ready'] })
+})
 
 // A whole run costs at most about 0.5 s here (test103's ~100 bridged samples),
 // so its tests keep Bun's 5 s default. The child's limit sits below that with
@@ -762,7 +861,7 @@ async function firstLatencyAdmission(home: string, reply: (request: string) => P
     'require_scenario_home() { :; }',
     // The timeout's diagnostic read must be the real AD binary under a 10 s bound.
     // STREAM writes without end: only a capture bounded while reading lets it stop.
-    'timeout() { local answer; [[ "$1" == 10 && "$2" == "$SCENARIO_AD_ROOT/bin/agent-director.real" ]] || { echo "unbounded diagnostic read" >&2; exit 9; }; shift 2; answer="$(bridge ad "$@")"; [[ "$answer" != FAIL ]] || return 124; if [[ "$answer" == STREAM ]]; then printf "{\\"pad\\":\\""; while :; do printf "%04096d" 0; done; fi; printf "%s\\n" "$answer"; }',
+    'timeout() { local answer; [[ "$1" == 10 && "$2" == "$SCENARIO_AD_ROOT/bin/agent-director.real" ]] || { echo "unbounded diagnostic read" >&2; exit 9; }; shift 2; answer="$(bridge "$( [[ "$1" == read-pane ]] && echo pane || echo ad )" "$@")"; [[ "$answer" != FAIL ]] || return 124; if [[ "$answer" == STREAM ]]; then printf "{\\"pad\\":\\""; while :; do printf "%04096d" 0; done; fi; printf "%s\\n" "$answer"; }',
   ], script.slice(start, end), ([request]) => reply(request!))
   expect({ code: result.code, signal: result.signal }).toEqual({ code: timeout ? 1 : 0, signal: null })
   expect(result.stderr).toBe(timeout ? 'AC76 pre-sample admission timed out (see reason codes and counts)\n' : '')
@@ -1239,6 +1338,8 @@ test.each(['readable row', 'row over 1 MB', 'endless row', 'failed read'] as con
     // The timeout reads the AD row once, after the last attempt, and projects it.
     if (request === 'ad') { expect(attempts).toBe(5); reads++; return mode === 'failed read' ? 'FAIL' : mode === 'endless row' ? 'STREAM' : row }
     if (request === 'row') { expect(reads).toBe(1); dumps++; return 'ok' }
+    if (request === 'timeout') return 'wait' // Attribution cannot admit after the watchdog.
+    if (request === 'pane') return '{}' // Opaque evidence, a separate bounded AD read.
     throw new Error(`Unexpected test boundary: ${request}`)
   }, true)
   expect(polls).toBe(3)

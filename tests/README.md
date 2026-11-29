@@ -1054,6 +1054,37 @@ unit suite establishes effective native permissions after resume.
 
 Test 32 calls `real_wait_latency_admission` before each of its 20 latency DMs,
 with exactly `33+n-1` prior original inputs for sample `n` (1–20).
+At the admission deadline, the helper may record `reason: agent-turn-hung`
+with `turn_age_ms`. This requires candidates>0, open=0, exact delivery/receipt
+proof, AD `working` since the delivered user turn and no later assistant
+record in that transcript. The timeout still fails with the same message;
+there is no retry, recovery or changed tolerance. An AD `read-pane` result
+is saved as `ac76-timeout-pane.json` for human inspection only and is never
+read or interpreted by the harness.
+
+Heavy Claude jobs retain per-script/per-trial evidence under the matrix
+output's `evidence-job-N/` directories, copied before container removal on
+success and failure. Claude debug stderr passes through
+`tests/real-agent/real-debug-log.ts` before disk writes: environment credentials,
+credential header lines and token-shaped strings are removed; oversized lines
+are withheld whole. A 256 KiB queue (including the in-flight line) keeps
+asynchronous file writes separate from input consumption. Sink open/write
+failures continue draining and discard input; queue overflow drops evidence
+instead of blocking the native process. The wrapper also drains after a
+collector startup failure. No raw debug file is created.
+
+Each `claude-debug-PID.log` has a `.status.json` companion with fixed booleans
+for opened/complete/failed/drained and numeric drain/drop counts; `.expected`
+markers let teardown detect a collector that never wrote status. Teardown and
+the matrix inspect only this metadata, including per-script subdirectories.
+Missing, failed, dropped, unfinished or uncopied evidence prints
+`recorded: evidence incomplete (Claude debug)` and preserves the script/matrix
+verdict. A collector killed during teardown may remain incomplete; it never
+claims full evidence before its input, writes and close finish. Debug text
+enters neither stdout nor admission policy. Ordinary
+`/ci` keeps its existing artifact ownership; the extra kept directory belongs
+to the separate heavy runner.
+
 `fixtures/ac76-admission.ts` replays and compacts the production queue in a
 private journal copy, requiring zero unresolved reply-reminder candidates and
 zero open items, then the complete reminder-inclusive receipt/FIFO audit.

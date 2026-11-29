@@ -13,6 +13,7 @@ import { acquireCodexLogin, realCodexLoginDeps, assertCodexMounts, assertNoCodex
 import { openLockFile, secretScan, createRunnerLog } from './ci-run.ts'
 import { isDockerInspectCommand, safeDockerInspect } from './safe-docker-inspect.ts'
 import { retainFailureLine } from '../tests/real-agent/ai-failure-diagnostics.ts'
+import { debugEvidenceIncomplete } from '../tests/real-agent/real-debug-log.ts'
 
 export const MATRIX_VERSIONS = ['2.1.280', '2.1.296'] as const
 export const GATE_SLUGS = ['order', 'keys', 'compact', 'restarts', 'crash', 'mcp', 'cron', 'fidelity', 'downgrade'] as const
@@ -424,8 +425,20 @@ export async function runMatrix(options: MatrixOptions): Promise<boolean> {
             runtimeLatest: job.runtimeLatest, packageSha256, exit: jobExit,
             error: error instanceof Error ? error.message : 'Matrix job failed', results }, null, 2) + '\n', secrets)
         } finally {
-          const cleanup = await run(['docker', 'rm', '-f', name], 30_000, false, true)
-          if (cleanup.code !== 0) throw new Error('Matrix container cleanup failed')
+          // Scenario HOME teardown leaves the job-owned evidence untouched.
+          // Copy it before removal on success and failure, including interrupts.
+          // It never goes through stdout/run.log or /test-results ownership.
+          try {
+            const destination = join(output, `evidence-job-${index + 1}`)
+            mkdirSync(destination, { mode: 0o700 })
+            const evidence = await run(['docker', 'cp', `${name}:/tmp/cscb-real-evidence/.`, destination], 30_000, false, true)
+            if (evidence.code !== 0 || debugEvidenceIncomplete(destination)) say('recorded: evidence incomplete (Claude debug)')
+          } catch {
+            say('recorded: evidence incomplete (Claude debug)')
+          } finally {
+            const cleanup = await run(['docker', 'rm', '-f', name], 30_000, false, true)
+            if (cleanup.code !== 0) throw new Error('Matrix container cleanup failed')
+          }
         }
       }
       if (claudeOnly) { passed = !jobFailed; return passed }
