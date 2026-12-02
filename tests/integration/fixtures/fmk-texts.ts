@@ -1447,7 +1447,7 @@
  * opens no socket, reads no token and writes no file but the private copy of
  * the shared record that `readSharedConfiguration` reads and removes.
  */
-import { existsSync, readFileSync, openSync, closeSync, fstatSync, readSync, constants, readdirSync, copyFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync, openSync, closeSync, fstatSync, readSync, constants, readdirSync, copyFileSync, mkdtempSync, rmSync, opendirSync, lstatSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -5197,13 +5197,46 @@ function sharedLogPaths(path: string): string[] {
   evidenceAssert(paths.length > 0 && paths.length <= 32 && paths.includes(path), 'missing or excessive diagnostic rotations')
   return paths
 }
+/** Validate the HOME root before enumeration, then inspect only exact submitted
+ * filenames in direct project directories. Never traverse project contents. */
+function sharedCoveredTranscriptPaths(home: string, sessions: ReadonlySet<string>): string[] {
+  const limit = 256, root = resolve(home, '.claude', 'projects'), paths: string[] = []
+  let directory: ReturnType<typeof opendirSync> | undefined
+  try {
+    if (sessions.size > limit || [...sessions].some(session => !session || basename(session) !== session || /[\\\0]/.test(session))) throw new Error()
+    let actualRoot: string
+    try { actualRoot = realpathSync(root) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error }
+    if (actualRoot !== join(realpathSync(home), '.claude', 'projects')) throw new Error()
+    directory = opendirSync(root)
+    let visited = 0
+    for (let project = directory.readSync(); project; project = directory.readSync()) {
+      if (++visited > limit) throw new Error()
+      if (!project.isDirectory()) continue
+      for (const session of sessions) {
+        const path = join(root, project.name, session + '.jsonl')
+        let stat: ReturnType<typeof lstatSync>
+        try { stat = lstatSync(path) }
+        catch (error) {
+          if (['ENOENT', 'ENOTDIR', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) continue
+          throw error
+        }
+        if (!stat.isFile()) continue
+        if (paths.length >= limit) throw new Error()
+        paths.push(path)
+      }
+    }
+    return paths
+  } catch { throw new PrinterFailure('missing, unsafe or excessive covered transcript discovery', PRINTER_FAIL_EXIT) }
+  finally { directory?.closeSync() }
+}
 async function sharedReceiptView(context: EntryContext, key: string, log: string, rows: SharedQueueRecord[],
   readTranscript?: (path: string, logs: string[]) => Promise<string>) {
   const adapters = {
     parseDeliveryTranscriptRecord: await packageFunction<typeof import('../../../src/delivery-receipt.ts').parseDeliveryTranscriptRecord>(context, 'delivery-receipt.ts', 'parseDeliveryTranscriptRecord'),
     receiptTextMatches: await packageFunction<typeof import('../../../src/delivery-receipt.ts').receiptTextMatches>(context, 'delivery-receipt.ts', 'receiptTextMatches'),
   }
-  const { personaTranscripts } = await import('./transcript-receipts.ts')
+  const { personaTranscripts, receiptTakes, coveredPart, durableCoveredReceipt } = await import('./transcript-receipts.ts')
   const logs = sharedLogPaths(log).flatMap(path => sharedLines(path))
   const paths = [...new Set(rows.flatMap(r => r.kind === 'sent' && !('unknown_outcome' in r) && r.transcript_path ? [r.transcript_path] : []))]
   // AD can publish a transcript reference after the attempt. The existing
@@ -5216,23 +5249,38 @@ async function sharedReceiptView(context: EntryContext, key: string, log: string
   }
   evidenceAssert(paths.length <= 256, 'excessive transcript paths')
   // Bound the actual reads, not merely a stat before an unbounded second read.
-  // Transcript classification/text/UUID stay exclusively with the production
-  // parser; the existing evidence adapter supplies persona/session ownership.
+  // Native classification/text/UUID stay with the production parser;
+  // covered take-ins use the shared audit below. Both retain session ownership.
   const captured: import('./transcript-receipts.ts').TranscriptEntry[] = []
-  for (const path of paths) {
+  const capture = (path: string, bytes: string, target: typeof captured) => {
     let offset = 0
-    const bytes = readTranscript ? await readTranscript(path, logs) : sharedEvidenceBytes(path)
     for (const line of bytes.slice(0, bytes.lastIndexOf('\n') + 1).split('\n')) {
       if (line) {
         const value = sharedParseJSON(line)
         const parsed = adapters.parseDeliveryTranscriptRecord('claude', value)
-        captured.push({ path, offset, value, at: typeof value.timestamp === 'number' ? value.timestamp : Date.parse(value.timestamp ?? ''), ...parsed })
+        target.push({ path, offset, value, at: typeof value.timestamp === 'number' ? value.timestamp : Date.parse(value.timestamp ?? ''), ...parsed })
       }
       offset += Buffer.byteLength(line) + 1
     }
   }
+  for (const path of paths) capture(path, readTranscript ? await readTranscript(path, logs) : sharedEvidenceBytes(path), captured)
   const entries = personaTranscripts(key, rows, logs, captured)
     .filter(r => r.kind === 'take-in' && r.text !== undefined)
+  // Covered discovery is separate: adding it must not broaden or restrict
+  // the existing native-path branch. An AD receipt alone owns no transcript.
+  const submittedSessions = new Set(rows.flatMap(r => r.kind === 'submitted' && r.instance_id === `cscb_${key}` &&
+    !rows.some(other => other.kind === 'refused' && other.seq === r.seq && other.attempt === r.attempt) ? [r.session_id] : []))
+  const coveredCaptured: typeof captured = []
+  const home = process.env['HOME']
+  if (submittedSessions.size && home) {
+    for (const path of sharedCoveredTranscriptPaths(home, submittedSessions)) capture(path,
+      readTranscript ? await readTranscript(path, logs) : await sharedInjectedTranscriptBytes(path, key, rows, logs), coveredCaptured)
+  }
+  const coveredTakes = receiptTakes(personaTranscripts(key, rows, logs, coveredCaptured))
+    .filter(e => e.kind === 'covered-take-in')
+    .sort((a, b) => a.at - b.at || a.path.localeCompare(b.path) || a.offset - b.offset)
+  const usedCovered = new Set<number>()
+  let previousCovered = -1
   const accepted = sharedAccepts(rows)
   const items = accepted.map(item => {
     const fixed = rows.filter((r): r is import('../../../src/delivery-queue.ts').FixedRecord => r.kind === 'fixed' && r.seq === item.seq)
@@ -5240,6 +5288,20 @@ async function sharedReceiptView(context: EntryContext, key: string, log: string
     const parts = fixed[0]?.parts ?? []
     const received = parts.flatMap((text, index) => {
       const matches = rows.filter((r): r is import('../../../src/delivery-queue.ts').DeliveredRecord => r.kind === 'delivered' && r.seq === item.seq && r.part === index + 1)
+      if (coveredPart(rows, item.seq, index + 1, matches[0])) {
+        // Each exact batch slot is credited once and in acceptance/part order.
+        for (const receipt of matches) {
+          if (receipt.at < item.received_at) continue
+          const slot = coveredTakes.findIndex((e, i) => i > previousCovered && !usedCovered.has(i) && e.text === text &&
+            e.at >= item.received_at && durableCoveredReceipt(rows, key, receipt, e))
+          if (slot < 0) continue
+          usedCovered.add(slot); previousCovered = slot
+          const entry = coveredTakes[slot]!
+          return [{ part: index + 1, at: receipt.at, receipt: receipt.receipt,
+            transcript: { path: entry.path, offset: entry.offset, uuid: entry.value?.uuid, at: entry.at, session_id: entry.value.sessionId } }]
+        }
+        return []
+      }
       const receipt = matches.find(r => r.at >= item.received_at && entries.some(e => e.path === r.receipt.path &&
         e.at >= item.received_at && e.at <= r.at && (r.receipt.uuid ? e.uuid === r.receipt.uuid : e.offset === r.receipt.offset) &&
         adapters.receiptTextMatches(e.text!, text)))
@@ -5524,7 +5586,7 @@ const sharedInjectedExpectedParts: Entry = {
     return JSON.stringify(build({ user, ts, text }))
   },
 }
-/** Shared-mode stubs keep transcripts in the container HOME, separate from
+/** Shared scenarios keep transcripts in the container HOME, separate from
  * SCENARIO_ROOT. The existing adapter owns project/session identity; this
  * reader adds the exact HOME layout and descriptor safety before reading. */
 async function sharedInjectedTranscriptBytes(path: string, key: string, rows: SharedQueueRecord[], logs: string[]): Promise<string> {
@@ -5538,7 +5600,7 @@ async function sharedInjectedTranscriptBytes(path: string, key: string, rows: Sh
     const { personaTranscripts } = await import('./transcript-receipts.ts')
     // A metadata-only candidate uses the adapter's established attempt/log
     // binding. The actual parsed record still passes that adapter below.
-    if (personaTranscripts(key, rows, logs, [{ path, offset: 0, at: 0, kind: 'other', value: {} }]).length !== 1) throw new Error()
+    if (personaTranscripts(key, rows, logs, [{ path, offset: 0, at: 0, kind: 'other', value: { sessionId: basename(path, '.jsonl') } }]).length !== 1) throw new Error()
     fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW)
     const stat = fstatSync(fd)
     if (!stat.isFile() || stat.size > SHARED_EVIDENCE_BYTES) throw new Error()

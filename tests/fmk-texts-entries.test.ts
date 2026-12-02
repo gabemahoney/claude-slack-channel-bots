@@ -817,8 +817,8 @@ function sharedPrinterEvidence() {
   return { value, call, wrap, files, methods, scan: () => assertNoLeak(captured, 'shared printer results and errors') }
 }
 async function sharedPrinterControl(run: (fixture: {
-  scratch: string; pkg: string; body: string; printer: any; evidence: ReturnType<typeof sharedPrinterEvidence>
-}) => Promise<void>, isolated = false) {
+  scratch: string; pkg: string; body: string; printer: any; evidence: ReturnType<typeof sharedPrinterEvidence>; variant?: string
+}) => Promise<void>, isolated = false, variant?: string) {
   mkdirSync('/tmp/c9', { recursive: true })
   const scratch = mkdtempSync('/tmp/c9/shared-printer-audit-'), pkg = REPO_ROOT
   const previousRoot = process.env.SCENARIO_ROOT
@@ -856,7 +856,7 @@ async function sharedPrinterControl(run: (fixture: {
         `const scratch = ${JSON.stringify(scenario)}, pkg = ${JSON.stringify(pkg)}`,
         `const body = readFileSync(${JSON.stringify(join(scratch, 'declarations.ts'))}, 'utf8')`,
         `const evidence = sharedPrinterEvidence(), printer = evidence.wrap(await import(${JSON.stringify(path)}))`,
-        `try { await evidence.call(() => (${run.toString()})({ scratch, pkg, body, printer, evidence })) } finally { evidence.scan() }`,
+        `try { await evidence.call(() => (${run.toString()})({ scratch, pkg, body, printer, evidence, variant: ${JSON.stringify(variant)} })) } finally { evidence.scan() }`,
         "console.log('recovery/content controls complete')",
       ].join('\n'))
       const result = spawnSync(process.execPath, ['--preload', join(REPO_ROOT, 'tests/test-helpers/host-safety-preload.ts'), control], {
@@ -1969,6 +1969,108 @@ test('shared queue archive lifecycle refuses unsupported Post Hold parking', () 
       'retained parking resolutions must agree')
   } finally { await h.q.stop() }
 }))
+
+test.each(['form-a', 'form-b', 'late-form-a', 'late-form-b', 'legacy', 'legacy-outside', 'legacy-late',
+  'irrelevant-deep', 'symlink-root', 'batch', 'reused-slot', 'reverse-order',
+  'wrong-request', 'wrong-prefix', 'form-b-producer', 'outside-fence',
+  'wrong-session', 'missing-intent', 'refused-intent', 'wrong-body'])(
+  'b.cny shared content receipts with a same-session reply reminder: %s', variant => sharedPrinterControl(async ({ scratch, pkg, printer, evidence, variant }) => {
+    const f = await import(join(pkg, 'tests/test-helpers/delivery-queue.ts'))
+    const versions = await import(join(pkg, 'tests/fixtures/claude-covered-versions.ts'))
+    const { entryValue: print } = printer
+    const key = 'alpha', session = 'covered-session', log = join(scratch, 'server.log'), journal = join(scratch, 'queue.jsonl')
+    const project = join(process.env.HOME!, '.claude/projects/covered-work')
+    mkdirSync(project, { recursive: true })
+    const path = variant === 'legacy-outside' ? join(scratch, session + '.jsonl') : join(project, session + '.jsonl')
+    const mention = f.slackInput({ text: 'covered mention', via: 'mention' })
+    const reminder = f.injectedInput({ sender: 'reply-reminder', text: 'covered reminder', reminder_for: 1, ts: '1700000000.000002' })
+    const parts = JSON.parse(await print('sharedExpectedParts', [mention.text, mention.ts, mention.user, 'Human', mention.channel, 'channel', 'mention', '-', '-']))
+    const reminderParts = JSON.parse(await print('sharedInjectedExpectedParts', [reminder.text, reminder.ts, reminder.sender]))
+    const legacy = variant === 'legacy' || variant === 'legacy-outside' || variant === 'legacy-late'
+    const formA = variant === 'form-a' || variant === 'late-form-a'
+    const rows: any[] = [f.acceptedRecord(1, mention, 100), f.fixedRecord(1, parts),
+      f.acceptedRecord(2, reminder, 120), f.fixedRecord(2, reminderParts)]
+    const prefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "FileChanged": '
+    const suffix = '\n</system-reminder>'
+    const takes = [parts[0], reminderParts[0]].map((text, i) => ({
+      type: 'user', uuid: `take-${i + 1}`, sessionId: session, isSidechain: false, timestamp: 105 + i * 20,
+      version: formA ? versions.CLAUDE_COVERED_FORM_A_FIXTURE_VERSION : versions.CLAUDE_COVERED_FORM_B_VERSION,
+      ...(legacy ? {} : { origin: formA ? { kind: 'task-notification', producer: 'session-task' } : { kind: 'task-notification' } }),
+      message: { role: 'user', content: legacy ? text : prefix + '[agent-director: message 1 of 1]\n' + text + suffix },
+    }))
+    for (let seq = 1; seq <= 2; seq++) {
+      rows.push(legacy ? { ...f.sentRecord(seq), at: 101 + (seq - 1) * 20, session_id: session, transcript_path: path }
+        : { v: 1, kind: 'submitted', seq, part: 1, attempt: 1, at: 101 + (seq - 1) * 20,
+          caller_uuid: 'caller', delivery_request_id: `request-${seq}`, instance_id: `cscb_${key}`, session_id: session })
+      rows.push({ ...f.deliveredRecord(seq, 110 + (seq - 1) * 20),
+        receipt: legacy ? { path, uuid: `take-${seq}` } : { path: 'agent-director:get-delivery', uuid: `request-${seq}` },
+        ...(legacy ? {} : { ad: { session_id: session, launch_token: 'launch', evidence_kind: null } }) })
+    }
+    if (variant === 'wrong-request') rows.find(r => r.kind === 'delivered' && r.seq === 1).receipt.uuid = 'foreign-request'
+    if (variant === 'wrong-prefix') takes[0].message.content = 'extra' + takes[0].message.content
+    if (variant === 'form-b-producer') (takes[0] as any).origin.producer = 'session-task'
+    if (variant === 'wrong-session') takes[0].sessionId = 'foreign-session'
+    if (variant === 'wrong-body') takes[0].message.content = takes[0].message.content.replace('covered mention', 'foreign mention')
+    if (variant === 'missing-intent') rows.splice(rows.findIndex(r => r.kind === 'submitted' && r.seq === 1), 1)
+    if (variant === 'refused-intent') rows.push({ v: 1, kind: 'refused', seq: 1, attempt: 1, at: 103 })
+    if (variant === 'batch' || variant === 'reused-slot') {
+      takes[0].timestamp = 125
+      rows.find(r => r.kind === 'delivered' && r.seq === 1).at = 130
+      if (variant === 'batch') takes[0].message.content = prefix + '[agent-director: message 1 of 2]\n' + parts[0] + '\n\n[agent-director: message 2 of 2]\n' + reminderParts[0] + suffix
+      else rows.find(r => r.kind === 'fixed' && r.seq === 2).parts = parts
+      takes.splice(1)
+    }
+    if (variant === 'reverse-order') {
+      takes[0].timestamp = 125; takes[1].timestamp = 124
+      rows.find(r => r.kind === 'delivered' && r.seq === 1).at = 130
+    }
+    if (variant?.startsWith('late-') || variant === 'legacy-late') takes.forEach((take, i) => { take.timestamp = 111 + i * 20 })
+    const transcript = variant === 'outside-fence' ? join(scratch, session + '.jsonl') : path
+    writeFileSync(transcript, takes.map(r => JSON.stringify(r)).join('\n') + '\n')
+    writeFileSync(log, '[slack] delivery-launch-first-waiting: ' + JSON.stringify({ key, session_id: session, at: 99 }) + '\n')
+    writeFileSync(journal, rows.map(r => JSON.stringify(r)).join('\n') + '\n')
+    evidence.files(transcript, log, journal)
+    const args = [key, log, journal, mention.channel, mention.ts, mention.text, JSON.stringify(parts), '-']
+    if (variant?.startsWith('late-')) {
+      const audit = await import(join(pkg, 'tests/integration/fixtures/transcript-receipts.ts'))
+      const adapters = await import(join(pkg, 'src/delivery-receipt.ts'))
+      const state = join(scratch, 'standard'), shim = join(state, 'shim.log')
+      mkdirSync(join(state, 'queue'), { recursive: true })
+      writeFileSync(join(state, 'queue', key + '.jsonl'), readFileSync(journal))
+      const diagnostics = [mention, reminder].flatMap((item, i) => ['message-received', 'message-delivered'].map((kind, j) =>
+        `[${new Date(100 + i * 20 + j * 10).toISOString()}] [slack] ${kind}: persona="alpha" (key=alpha) source=${item.source} ${i ? 'sender' : 'chat_id'}=${JSON.stringify(i ? item.sender : item.channel)} ts=${JSON.stringify(item.ts)} sender_id=${JSON.stringify(i ? item.sender : item.user)}`))
+      writeFileSync(join(state, 'server.log'), diagnostics.join('\n') + '\n')
+      const shellWord = (text: string) => text.replace(/[^a-zA-Z0-9]/g, c => '\\' + c)
+      writeFileSync(shim, [parts[0], reminderParts[0]].map((text, i) => `call\t${(101 + i * 20) / 1000}\t${i + 1}\t1\tbun\tsend-keys --instance-id cscb_alpha --text ${shellWord(text)} --send-mode wait_turn`).join('\n') + '\n')
+      const standard = audit.auditReceipts({ stateDir: state, key, shimLog: shim, transcripts: [path], expectedCount: 1 }, audit.readTranscripts([path], adapters), adapters)
+      assert.equal(standard.items, 1); assert.equal(standard.reminders, 1)
+      evidence.value(standard)
+    }
+    const fs = await import('node:fs')
+    let locked: string | undefined
+    if (variant === 'irrelevant-deep') {
+      locked = join(project, 'subagents/irrelevant/deep')
+      mkdirSync(locked, { recursive: true }); fs.chmodSync(locked, 0)
+    }
+    if (variant === 'symlink-root') {
+      const root = join(process.env.HOME!, '.claude/projects')
+      locked = join(scratch, 'foreign-projects')
+      fs.renameSync(root, locked); fs.symlinkSync(locked, root); fs.chmodSync(locked, 0)
+    }
+    try {
+    if (['form-a', 'form-b', 'late-form-a', 'late-form-b', 'irrelevant-deep', 'legacy', 'legacy-outside', 'batch', 'reused-slot', 'reverse-order'].includes(variant!)) {
+      const result = JSON.parse(await print('sharedAssertContent', args))
+      assert.equal(result.complete, true)
+      assert.equal(result.receipted_parts, 1)
+      assert.equal(result.receipts[0].transcript.uuid, 'take-1')
+      const view = JSON.parse(await print('sharedQueueReceipts', [key, log, journal, journal]))
+      assert.equal(view.complete, !['reused-slot', 'reverse-order'].includes(variant!))
+      assert.equal(view.progress, 1)
+      assert.equal(view.accepted, 2)
+    } else await assert.rejects(print('sharedAssertContent', args), variant === 'symlink-root' ? /unsafe.*covered transcript discovery/ : /exact transcript receipts/)
+    } finally { if (locked) fs.chmodSync(locked, 0o700) }
+  }, true, variant),
+)
 
 test('shared receipt archives, saved joins, accounting and recorded buttons need exact independent evidence', () => sharedPrinterControl(async ({ scratch, pkg, printer, evidence: audit }) => {
   const { entryValue: print } = printer

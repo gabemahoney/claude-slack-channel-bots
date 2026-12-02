@@ -500,6 +500,25 @@ Batch slots preserve order and cannot be reused; extra exact take-ins still coun
 as duplicates. Watchdog progress, failure diagnostics and final usage use
 the same classification. Production transcript matching stays unchanged.
 
+The shared content and queue-receipt printers in `fmk-texts.ts` reuse
+`receiptTakes`, `coveredPart` and `durableCoveredReceipt` from that audit.
+Covered candidates come from `HOME/.claude/projects/<project>/<session>.jsonl`
+for an unrefused intent belonging to the persona. Before enumeration, validate
+the transcript root's realpath against HOME. Stream at most 256 root entries,
+probe only exact submitted-session filenames in direct project directories,
+and keep at most 256 sessions/candidates; never recurse into unrelated or
+subagent trees. Missing or inaccessible candidate paths supply no proof.
+Require the existing descriptor-safe, no-symlink HOME fence and recheck the parsed row's session
+ownership before matching exact parts to AD request receipts. Credit each
+covered batch slot once, in acceptance order, including reply reminders.
+The wake must follow its acceptance and submitted intent; the saved AD
+hand-over receipt does not impose a deadline on that native take-in.
+The native receipt branch keeps its existing sent-path discovery, production
+parser, exact/paste matcher and native UUID/offset proof. Printer controls in
+`tests/fmk-texts-entries.test.ts` cover both measured wake forms, a same-session
+mention/reminder pair, batches, ownership/refusal/body negatives and native
+receipts outside the additional covered-only discovery fence.
+
 Host-safe controls in `tests/transcript-receipts.test.ts` cover the retained
 13-message shape, a 13-part batch, missing/wrong receipt or take-in evidence,
 wrapping changes, session/instance mismatch, duplicates and path separation.

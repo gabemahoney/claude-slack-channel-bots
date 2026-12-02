@@ -307,14 +307,14 @@ function coveredTexts(entry: TranscriptEntry): string[] {
   // An unexpected separator is an ambiguous batch, never a substring match.
   return texts.some(t => !t || /(?:^|\n\n)\[agent-director: message \d+ of \d+\]\n/.test(t)) ? [] : texts
 }
-function receiptTakes(entries: readonly TranscriptEntry[]): TranscriptEntry[] {
+export function receiptTakes(entries: readonly TranscriptEntry[]): TranscriptEntry[] {
   return entries.flatMap(e => {
     const covered = coveredTexts(e)
     if (covered.length) return covered.map(text => ({ ...e, kind: 'covered-take-in', text }))
     return e.kind === 'take-in' && e.text !== undefined ? [e] : []
   })
 }
-function coveredPart(journal: readonly any[], seq: number, part: number, delivered: any): boolean {
+export function coveredPart(journal: readonly any[], seq: number, part: number, delivered: any): boolean {
   return delivered?.ad !== undefined || delivered?.receipt?.path === 'agent-director:get-delivery'
     || journal.some(r => r.kind === 'submitted' && r.seq === seq && r.part === part
       && !journal.some(other => other.kind === 'refused' && other.seq === seq && other.attempt === r.attempt))
@@ -323,7 +323,7 @@ function textMatches(e: TranscriptEntry, text: string, covered: boolean, adapter
   return covered ? e.kind === 'covered-take-in' && e.text === text
     : e.kind === 'take-in' && adapters.receiptTextMatches(e.text!, text)
 }
-function durableCoveredReceipt(journal: readonly any[], key: string, delivered: any, take: TranscriptEntry): boolean {
+export function durableCoveredReceipt(journal: readonly any[], key: string, delivered: any, take: TranscriptEntry): boolean {
   if (delivered?.receipt?.path !== 'agent-director:get-delivery' || typeof delivered.receipt.uuid !== 'string' || !delivered.receipt.uuid
     || typeof delivered.ad?.session_id !== 'string' || !delivered.ad.session_id
     || delivered.ad?.session_id !== take.value?.sessionId || basename(take.path, '.jsonl') !== delivered.ad.session_id) return false
