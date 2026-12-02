@@ -8,6 +8,7 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ### Fixed
 
+- Messages sent through agent-director's covered busy-send path no longer wait an extra second after their text is prepared (b.9ty).
 - Refused delivery text calls now write a metadata-only `[slack] delivery:` outcome/class line for validated `not_started`, `ErrSpawnNotInteractive`, `ErrSpawnNotFound` and `ErrInvalidFlags`, once per kind per item/part episode. Messages stay queued and retry behavior is unchanged; Enter and reconnect handling are unchanged (b.2hb).
 - `/ci` and release preparation now use the existing `gh` sign-in when GitHub refuses anonymous access, preserving strict latest/provenance validation. See [sign-in setup and failure recovery](docker/README.md#strict-latest-agent-director-check) (b.jgg).
 - Reduced repeated work and event-loop stalls during bot assignments and writing reload review ticks by avoiding reparsing, cloning or revalidating retained attempts; idle ticks do no whole-authority work. Ordinary membership scan pages and inventory completion avoid repeated processing of unchanged personas and configuration; inventory completion without absence or recovery effects avoids copying unchanged membership data. Synchronous byte emission and durable whole-file writes still block the event loop in proportion to retained history (b.o83).

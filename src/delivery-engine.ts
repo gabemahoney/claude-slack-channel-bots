@@ -612,7 +612,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
         }
         if (!s.pending && (!deps.isUp(key) || deps.isLatched(key) || deps.isHeld(key))) { release(s); wait(key, s, 'held'); break }
         if (!s.pending && deps.queue.isWritable?.(key) === false) { release(s); wait(key, s, 'queue-unwritable'); nextDelay = RETYPE_BACKOFF_MS[0]; break }
-        // Covered dispatch takes the open FIFO head once per run, after the
+        // Covered dispatch takes the open FIFO head after the
         // held and writability gates, before any legacy observation. Typed
         // text keeps its Enter step; pressEnter refuses a covered row itself.
         const coveredHead = head
@@ -620,7 +620,13 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
           coveredChecked = true
           if (!await readRow(key, s) || !s.row) { release(s); return }
           if (isCoveredRow(s.row) || hasUnresolvedCoveredCustody(coveredHead)) {
-            if (!coveredHead.fixed) { await deps.prepare(key, coveredHead); return }
+            if (!coveredHead.fixed) {
+              await deps.prepare(key, coveredHead)
+              // Preparation's wake arrives while this run is busy. Rebuild
+              // from the durable head now, unless preparation still needs retry.
+              if (deps.queue.item(key, coveredHead.accepted.seq)?.fixed) { coveredChecked = false; continue }
+              return
+            }
             const part = coveredHead.fixed.parts.findIndex((_, i) => !coveredHead.records.some(r => r.kind === 'delivered' && r.part === i + 1)) + 1
             if (s.e.target[0] !== coveredHead.accepted.seq || s.e.target[1] !== part) emit({ type: 'input-target-changed', key, seq: coveredHead.accepted.seq, part })
             s.e.target = [coveredHead.accepted.seq, part]
