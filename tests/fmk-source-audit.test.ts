@@ -3636,6 +3636,206 @@ test('test29 restart authority assertion accepts fresh inventory but detects cha
 
 // Execute only extracted shell declarations with inert AD/receipt/Slack stubs.
 // These controls never source a scenario, start a native agent or grant readiness.
+describe('test-34 compaction trigger by coverage', () => {
+  const integration = join(import.meta.dir, 'integration')
+  const scenario = readFileSync(join(integration, 'test-34-fmk-real-compact.sh'), 'utf8')
+  const helpers = readFileSync(join(integration, 'lib/real-scenario.sh'), 'utf8')
+  const shell = readFileSync(join(integration, 'lib/scenario.sh'), 'utf8')
+  let home: string
+  beforeEach(() => { home = mkdtempSync(join(tmpdir(), 'cscb-compact-wiring-')) })
+  afterEach(() => { rmSync(home, { recursive: true, force: true }) })
+  const declaration = (source: string, name: string) => {
+    const block = source.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'm'))?.[0]
+    if (!block) throw new Error(`Missing shell helper ${name}`)
+    return block
+  }
+  const run = (code: string) => spawnSync('/bin/bash', ['--noprofile', '--norc', '-c', `set -euo pipefail\n${code}`, 'control', home], {
+    encoding: 'utf8', timeout: 5000, env: hostSafeChildEnv(home),
+  })
+  const phase = (source: string) => {
+    const begin = source.indexOf('\nreal_wait_idle "${REAL_KEY}"\n')
+    if (begin < 0) throw new Error('Missing compact phase')
+    return source.slice(begin)
+  }
+  const branch = (source: string, coverage?: string, proof = true) => run(`
+SCENARIO_ROOT="$1"; REAL_KEY=alpha; REAL_LABEL=alpha; TEST_NAME=compact
+real_wait_idle() { :; }
+real_instance() { printf 'cscb_alpha'; }
+real_ad() {
+    if [[ "$1" == get ]]; then printf '%s' '${JSON.stringify({ session_id: 'session', ...(coverage === undefined ? {} : { busy_send: coverage }) })}';
+    else printf 'ad:%s\\n' "$*" >> "$SCENARIO_ROOT/ad.calls"; fi
+}
+_real_session_starts() { printf '1'; }
+real_type_agent_command() { printf 'typed:%s:%s\\n' "$1" "$2"; }
+real_wait_compact() { printf 'proof:%s:%s:%s\\n' "$1" "$2" "$3"; ${proof ? ':' : 'return 1'}; }
+real_dm() { printf 'dm:%s\\n' "$2"; }
+real_wait_delivery() { printf 'delivery:%s\\n' "$2"; }
+case_assert() { printf 'assert:%s\\n' "$1"; }
+real_finish() { printf 'finish:%s\\n' "$1"; }
+fail() { printf '%s\\n' "$*" >&2; exit 1; }
+${phase(source)}
+`)
+  const afterProof = ['dm:during compact 1', 'dm:during compact 2', 'dm:during compact 3', 'delivery:4', 'assert:launches', 'finish:alpha', 'PASS: compact', ''].join('\n')
+  test('disables automatic reply reminders before starting the scenario', () => {
+    const configured = scenario.match(/^real_write_config(?: .*)?$/m)?.[0]
+    expect(configured).toBe(`real_write_config '{"stop_hook_bootstrap":false}'`)
+    expect(scenario.indexOf(configured!)).toBeLessThan(scenario.indexOf('start_server --live'))
+  })
+  test.each(['covered', 'not_covered', undefined])('routes %s and proves compaction before all three original DMs', coverage => {
+    const result = branch(scenario, coverage)
+    expect(result.status).toBe(0)
+    // The legacy call redirects stdout; its exact bytes are also pinned below.
+    expect(result.stdout).toBe((coverage === 'covered' ? 'typed:alpha:/compact\n' : '') + 'proof:alpha:session:1\n' + afterProof)
+    const calls = join(home, 'ad.calls')
+    expect(existsSync(calls) ? readFileSync(calls, 'utf8') : '').toBe(coverage === 'covered' ? '' : 'ad:send-keys --instance-id cscb_alpha --text /compact\n')
+    expect(scenario).toContain(`real_ad send-keys --instance-id "$(real_instance "\${REAL_KEY}")" --text '/compact' >/dev/null`)
+  })
+  test('unknown coverage fails and missing compaction proof admits no DM', () => {
+    expect(branch(scenario, 'future').status).not.toBe(0)
+    expect(branch(scenario, 'future').stdout).toBe('')
+    const blocked = branch(scenario, 'covered', false)
+    expect(blocked.status).not.toBe(0)
+    expect(blocked.stdout).toBe('typed:alpha:/compact\nproof:alpha:session:1\n')
+  })
+  test.each(['drop covered', 'drop legacy', 'covered AD command'])('branch controls detect %s', mutation => {
+    let changed = scenario
+    if (mutation === 'drop covered') changed = changed.replace('\ncovered)', '\nremoved)')
+    if (mutation === 'drop legacy') changed = changed.replace('not_covered)', 'removed)')
+    if (mutation === 'covered AD command') changed = changed.replace('real_type_agent_command "${REAL_KEY}" /compact', "real_ad send-keys --instance-id cscb_alpha --text /compact")
+    expect(changed).not.toBe(scenario)
+    const result = branch(changed, mutation === 'drop legacy' ? 'not_covered' : 'covered')
+    if (mutation === 'covered AD command') {
+      expect(result.stdout).not.toStartWith('typed:alpha:/compact\n')
+      expect(readFileSync(join(home, 'ad.calls'), 'utf8')).toContain('--text /compact')
+    }
+    else expect(result.status).not.toBe(0)
+  })
+  const idleRow = () => ({ instance_id: 'cscb_alpha', session_id: 'session', busy_send: 'covered', state: 'waiting',
+    tmux_session_name: 'cscb_alpha', tmux_socket: `${home}/tmux/default`,
+    delivery: { held_count: 0, handover_count: 0, awaiting_turn_start: 0, startup_wait: null },
+    confirmations: { state: { status: 'confirmed', confirmed_at: '2026-12-02T00:00:00Z', source: 'agent_event', reason: null } },
+  })
+  const typeLine = (fault = '', source = helpers) => {
+    const row = idleRow()
+    if (fault === 'no confirmations') Reflect.deleteProperty(row, 'confirmations')
+    if (fault === 'foreign socket') row.tmux_socket = '/foreign/default'
+    if (fault === 'working') row.state = 'working'
+    if (fault === 'wrong instance') row.instance_id = 'foreign'
+    for (const key of ['held_count', 'handover_count', 'awaiting_turn_start'] as const) if (fault === key) row.delivery[key] = 1
+    if (fault === 'startup_wait') Object.assign(row.delivery, { startup_wait: { reason: 'starting' } })
+    if (fault.startsWith('confirmation:')) row.confirmations.state.status = fault.split(':')[1]!
+    if (fault === 'confirmation time') row.confirmations.state.confirmed_at = ''
+    writeFileSync(join(home, 'row.json'), JSON.stringify(row))
+    return run(`
+SCENARIO_ROOT="$1"; SCENARIO_FMK=1; TMUX_TMPDIR="$1/tmux"; unset TMUX
+SCENARIO_REAL_TMUX=control_tmux; REAL_COMPACT_WAIT_S=1
+${fault === 'TMUX_TMPDIR' ? 'TMUX_TMPDIR=/foreign' : ''}
+${fault === 'TMUX' ? 'TMUX=/foreign,1,1' : fault === 'empty TMUX' ? "TMUX=''" : ''}
+require_ci_image() { :; }; require_scenario_home() { :; }
+fail() { printf '%s\\n' "$*" >&2; exit 1; }
+real_instance() { printf cscb_alpha; }
+real_ad() { cat "$SCENARIO_ROOT/row.json"; }
+wait_until() { shift 2; "$@" || "$@" || fail undrained; }
+ad_store_id() { printf '1111111111111111'; }
+control_tmux() {
+    printf '%s\\n' "$*" >> "$SCENARIO_ROOT/tmux.calls"
+    case " $* " in
+        *' display-message '*) printf '%s/tmux/default\\n' "$SCENARIO_ROOT" ;;
+        *' list-sessions '*) printf '$7 cscb_alpha\\n' ;;
+        *' show-options '*) printf 'ad1 0123456789abcdef $7 ${fault === 'owner instance' ? 'foreign' : 'cscb_alpha'} ${fault === 'owner store' ? '2222222222222222' : '1111111111111111'}${fault === 'owner extra' ? ' extra' : ''}\\n' ;;
+        *' list-panes '*) printf '%s\\n' '%8 ${fault === 'pane token' ? 'bad' : '0123456789abcdef'} ${fault === 'pane id' ? '%9' : '%8'}' ;;
+    esac
+}
+${declaration(shell, '_scenario_tmux_check')}
+${declaration(source, '_real_agent_command_ready')}
+${declaration(source, 'real_type_agent_command')}
+real_type_agent_command alpha ${fault === 'blank' ? "'   '" : fault === 'control' ? "$'/compact\\nmore'" : "'/compact'"}
+`)
+  }
+  test('types literal /compact and Enter only into the owned pane on the scenario socket', () => {
+    const result = typeLine()
+    expect(result.stderr).toBe('')
+    expect(result.status).toBe(0)
+    const calls = readFileSync(join(home, 'tmux.calls'), 'utf8')
+    expect(calls).toContain('send-keys -t %8 -l -- /compact\n')
+    expect(calls).toContain('send-keys -t %8 Enter\n')
+    expect(calls).not.toMatch(/capture|read-pane/)
+    expect(declaration(helpers, 'real_type_agent_command')).not.toMatch(/capture-pane|read-pane/)
+  })
+  test('permits an otherwise drained row when the optional confirmations field is absent', () => {
+    expect(typeLine('no confirmations').status).toBe(0)
+    expect(readFileSync(join(home, 'tmux.calls'), 'utf8')).toContain('send-keys -t %8 Enter')
+  })
+  test.each(['TMUX_TMPDIR', 'TMUX', 'empty TMUX', 'foreign socket', 'owner instance', 'owner store', 'owner extra', 'pane token', 'pane id',
+    'blank', 'control', 'working', 'wrong instance', 'held_count', 'handover_count', 'awaiting_turn_start', 'startup_wait',
+    'confirmation:pending', 'confirmation:unknown', 'confirmation:not_confirmed', 'confirmation time'])('refuses %s without typing', fault => {
+    expect(typeLine(fault).status).not.toBe(0)
+    const path = join(home, 'tmux.calls')
+    expect(existsSync(path) ? readFileSync(path, 'utf8') : '').not.toContain('send-keys')
+  })
+  test('mutation removing the drained wait exposes the unsafe send', () => {
+    const changed = helpers.replace(/wait_until "\$\{REAL_COMPACT_WAIT_S\}"[^\n]*\n\s*_real_agent_command_ready[^\n]*/, 'real_ad get --instance-id "${instance}" > "${row}"')
+    expect(changed).not.toBe(helpers)
+    expect(typeLine('held_count', changed).status).toBe(0)
+    expect(readFileSync(join(home, 'tmux.calls'), 'utf8')).toContain('send-keys')
+  })
+  test('compact hook is installed only in the scenario settings and logs its JSON payload', () => {
+    const result = run(`
+SCENARIO_ROOT="$1"; HOME="$1/home"; mkdir -p "$HOME/.claude"
+printf '{"permissions":{"allow":["existing"]},"hooks":{"Stop":[{"matcher":"kept"}]}}' > "$HOME/.claude/settings.json"
+require_scenario_home() { :; }
+fail() { exit 1; }
+${declaration(helpers, 'real_install_compact_hook')}
+real_install_compact_hook
+printf '%s\\n' "$REAL_COMPACT_PROOF"
+`)
+    expect(result.status).toBe(0)
+    const settings = JSON.parse(readFileSync(join(home, 'home/.claude/settings.json'), 'utf8'))
+    expect(settings.permissions.allow).toEqual(['existing'])
+    expect(settings.hooks.Stop).toEqual([{ matcher: 'kept' }])
+    expect(settings.hooks.SessionStart[0].matcher).toBe('compact')
+    const payload = { source: 'compact', session_id: 'session', hook_event_name: 'SessionStart' }
+    const hook = spawnSync('/bin/bash', ['-c', settings.hooks.SessionStart[0].hooks[0].command], {
+      input: JSON.stringify(payload), encoding: 'utf8', timeout: 5000, env: hostSafeChildEnv(home),
+    })
+    expect(hook.status).toBe(0)
+    expect(JSON.parse(readFileSync(result.stdout.trim(), 'utf8'))).toEqual(payload)
+    expect(scenario.indexOf('real_install_compact_hook')).toBeGreaterThan(scenario.indexOf('real_prepare'))
+    expect(scenario.indexOf('real_install_compact_hook')).toBeLessThan(scenario.indexOf('start_server --live'))
+  })
+  test.each(['complete', 'missing', 'wrong source', 'wrong session', 'AD not reached'])('compaction proof: %s', fault => {
+    writeFileSync(join(home, 'proof.jsonl'), fault === 'missing' ? '' : JSON.stringify({ source: fault === 'wrong source' ? 'startup' : 'compact', session_id: fault === 'wrong session' ? 'foreign' : 'session' }) + '\n')
+    const result = run(`
+REAL_COMPACT_PROOF="$1/proof.jsonl"; REAL_COMPACT_WAIT_S=1
+fail() { exit 1; }
+wait_until() { shift 2; "$@" || fail no-proof; }
+real_instance() { printf cscb_alpha; }
+ad_trail_events() { printf '%s\\n' '${JSON.stringify({ event_name: 'SessionStart', session_id: 'session', upsert_outcome: 'updated' })}'; ${fault === 'AD not reached' ? ':' : "printf '%s\\n' '{\"event_name\":\"SessionStart\",\"session_id\":\"session\",\"upsert_outcome\":\"updated\"}'"}; }
+${declaration(helpers, '_real_session_starts')}
+${declaration(helpers, '_real_compact_observed')}
+${declaration(helpers, 'real_wait_compact')}
+real_wait_compact alpha session 1
+`)
+    expect(result.status === 0).toBe(fault === 'complete')
+  })
+  const unsafeCommands = (source: string) => {
+    let legacy = false
+    return source.split('\n').filter(line => {
+      if (/^\s*not_covered\)/.test(line)) legacy = true
+      else if (/^\s*(;;|esac|covered\))/.test(line)) legacy = false
+      return /^\s*real_ad\s+send-keys\b/.test(line) && /--text\s+['"]?\s*[\/!]/.test(line) && !legacy
+    })
+  }
+  test('all integration scripts keep raw slash/bang AD sends within not_covered branches', () => {
+    for (const name of readdirSync(integration).filter(name => name.endsWith('.sh'))) {
+      expect(unsafeCommands(readFileSync(join(integration, name), 'utf8'))).toEqual([])
+    }
+    expect(unsafeCommands("real_ad send-keys --text '/compact'")).toHaveLength(1)
+    expect(unsafeCommands('real_ad send-keys --text "!command"')).toHaveLength(1)
+    expect(unsafeCommands("not_covered)\nreal_ad send-keys --text '/compact'\n;;")).toEqual([])
+  })
+})
+
 describe('latency admission wiring', () => {
   const realScenario = readFileSync(join(import.meta.dir, 'integration/lib/real-scenario.sh'), 'utf8')
   const orderScenario = readFileSync(join(import.meta.dir, 'integration/test-32-fmk-real-order.sh'), 'utf8')
