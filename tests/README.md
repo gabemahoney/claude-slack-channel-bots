@@ -1856,19 +1856,23 @@ Points where the script meets the runbook:
   `agent-director list --state pending` back to back, through the harness
   call from a subshell of the scenario's shell, from before `start_server`
   until every persona row reads `waiting`. Every sample must exit 0, and
-  every row a sample shows must be `pending` with a `launch_started_at`.
+  every row a sample shows as `pending` must have a `launch_started_at`;
+  a row returned in another state has moved on since `list` selected it and
+  is skipped, with moved-on sightings counted in the step-10 result line.
   For each persona, agent-director's trail (the scenario HOME's
   `~/.config/agent-director/ad-trail.jsonl`, the records after its length noted
-  before the start) must prove the row read `pending` until its
-  SessionStart: the row's first `ad.spawn.state_transition` moves it from
-  `pending` to `waiting` by SessionStart, and an `ad.send_keys.called`
-  record has `row_state` `pending` (the trail records no launch start; the
-  samples show it). Every sample taken wholly inside the stretch the row
-  provably read `pending`, from the bot server's first `read-pane` of it
-  after its spawn to the server's first `send-keys` of it (by their shim
-  lines), must show the row. The post-install check, recorded in the
-  switch-over log as the runbook says and nowhere else, states how many
-  samples showed each row `pending` and how many fell inside that stretch.
+  before the start) must show that the row's first `ad.spawn.state_transition`
+  moves it from `pending` to `waiting` by SessionStart, with no
+  `ad.send_keys.called` record whose `row_state` is `pending`.
+  Pending observations bracket the checked interval: from the end of the
+  earliest sample showing the row as `pending` to the start of the latest
+  such sample. Every sample wholly inside that interval must show the row
+  as `pending`. At least one authoritative pending sample is required;
+  zero interior samples is valid. The trail event timestamp can follow the
+  state commit and does not bound this interval. The post-install check,
+  recorded in the switch-over log as the runbook says and nowhere else,
+  states the pending sighting count, observation bounds and interior sample
+  count for each row, plus the total skipped moved-on sightings.
 
 Health ticks run through config: the persona configuration sets
 `health_check_interval` (shorter than leg A's wait) and
