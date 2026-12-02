@@ -1753,6 +1753,77 @@ printf '%s|%s|%s|%s|%s' "$SCENARIO_AD_ROOT" "$SCENARIO_AD_ID_FLAG" "$SCENARIO_AD
   // run the actual pre-upgrade proofs against the old row
   // shape; current-field fallbacks must not hide missing or injected argv.
   test.each([
+    ['delayed', 'working', 3, true], ['immediate', 'waiting', 1, true],
+    ['never', 'working', 4, false], ['terminal', 'ended', 4, false],
+    ['non-string', 'waiting', 4, false], ['current-key-only', 'waiting', 4, false],
+    ['immediate-working', 'working', 1, true], ['immediate-ask', 'ask_user', 1, true],
+    ['immediate-permission', 'check_permission', 1, true],
+  ] as const)('test-13 E4 waits for a fresh live row with its old identity: %s', (mode, lastState, reads, accepted) => {
+    const source = readFileSync(join(import.meta.dir, 'integration/test-13-fmk-switch-over.sh'), 'utf8')
+    const start = source.indexOf('    seed_010_row "${id}"', source.indexOf('# E4_EARLIER_RELEASE_PROVENANCE'))
+    const end = source.indexOf('    E4_MEMORY[', start)
+    expect(start).toBeGreaterThan(-1)
+    expect(end).toBeGreaterThan(start)
+    // The pre-fix block has no readiness helper, so it can run unchanged
+    // for the red proof. Any helper called by the extracted block must exist.
+    const readiness = source.match(/^e4_seed_identity_ready\(\) \{\n[\s\S]*?^\}/m)?.[0] ?? ''
+    const output = shell(`${helper('_scenario_ad_contract')}
+${['_scenario_poll_until', '_scenario_check_timeout', 'wait_until'].map(name => helper(name)).join('\n')}
+${readiness}
+_scenario_ad_contract 0.10.0
+SCENARIO_ROOT="$HOME"
+SCENARIO_SEED_REPORT_S=2
+SCENARIO_POLL_S=1
+MODE='${mode}'
+LAST_STATE='${lastState}'
+NOW_MS=0
+printf '0\\n' > "$HOME/reads"
+printf '0\\n' > "$HOME/clock"
+AD_OUT="$HOME/stale.json"
+printf '%s' '{"state":"waiting","claude_session_id":"stale-session"}' > "$AD_OUT"
+id=old-persona
+key=fixture
+declare -A E4_OLD_SESSION WORKDIR_OF
+WORKDIR_OF[fixture]="$HOME"
+name=fixture
+e4_old_labels=()
+seed_010_row() { :; }
+_scenario_now_ms() { printf '%s' "$NOW_MS"; }
+sleep() { NOW_MS=$((NOW_MS + 1000)); printf '%s\\n' "$NOW_MS" > "$HOME/clock"; }
+row_get() {
+    [[ "$1 $2" == 'E4 earlier-release provenance old-persona' ]] || exit 9
+    local n state="$LAST_STATE" session='"published-session"'
+    read -r n < "$HOME/reads"
+    n=$((n + 1))
+    printf '%s\\n' "$n" > "$HOME/reads"
+    if [[ "$MODE" == delayed && "$n" -lt 3 ]]; then state=waiting; session='""'; fi
+    if [[ "$MODE" == never ]]; then
+        session='""'
+        if (( n == 1 )); then state=waiting; fi
+    fi
+    if [[ "$MODE" == non-string ]]; then session=17; fi
+    if [[ "$MODE" == current-key-only ]]; then session='""'; fi
+    AD_OUT="$HOME/observed-$n.json"
+    printf '{"state":"%s","claude_session_id":%s,"session_id":"current-session","claude_args":[],"labels":{}}' "$state" "$session" > "$AD_OUT"
+}
+fail() { printf 'REFUSED: %s\\n' "$*"; exit 1; }
+(
+${source.slice(start, end)}
+printf 'SESSION=%s\\n' "\${E4_OLD_SESSION[$id]}"
+)
+rc=$?
+read -r n < "$HOME/reads"
+read -r elapsed < "$HOME/clock"
+printf 'READS=%s\\nCLOCK=%s\\nRESULT=%s' "$n" "$elapsed" "$rc"`, ['jq', 'cp'])
+    expect(output).toContain(`READS=${reads}\nCLOCK=${mode === 'delayed' || !accepted ? 2000 : 0}\nRESULT=${accepted ? 0 : 1}`)
+    if (accepted) expect(output).toContain('SESSION=published-session\n')
+    else {
+      expect(output).toContain('identity was never published')
+      expect(output).toContain(`last state: ${lastState}`)
+      expect(output).toContain('within 2s')
+    }
+  })
+  test.each([
     ['old row', { claude_session_id: 'old-session', claude_args: [], labels: {} }, true],
     ['appended prompt', { claude_session_id: 'old-session', claude_args: ['--append-system-prompt-file', '/prompt'], agent_args: [], labels: {} }, false],
     ['missing old args', { claude_session_id: 'old-session', agent_args: [], labels: {} }, false],
@@ -1762,7 +1833,7 @@ printf '%s|%s|%s|%s|%s' "$SCENARIO_AD_ROOT" "$SCENARIO_AD_ID_FLAG" "$SCENARIO_AD
     ['empty old session', { claude_session_id: '', claude_args: [], labels: {} }, false],
   ] as const)('test-13 earlier-release provenance: %s', (_label, row, accepted) => {
     const source = readFileSync(join(import.meta.dir, 'integration/test-13-fmk-switch-over.sh'), 'utf8')
-    const start = source.indexOf('    row_get "E4 earlier-release provenance"')
+    const start = source.indexOf('    jq -e --arg args_key "${SCENARIO_AD_ARGS_KEY}"', source.indexOf('# E4_EARLIER_RELEASE_PROVENANCE'))
     const end = source.indexOf('    E4_MEMORY[', start)
     expect(start).toBeGreaterThan(-1)
     expect(end).toBeGreaterThan(start)
@@ -1772,7 +1843,6 @@ _scenario_ad_contract 0.10.0
 AD_OUT="$HOME/row.json"
 id=old-persona
 declare -A E4_OLD_SESSION
-row_get() { :; }
 fail() { exit 1; }
 (${source.slice(start, end)}
 printf 'SESSION=%s\\n' "\${E4_OLD_SESSION[$id]}")
