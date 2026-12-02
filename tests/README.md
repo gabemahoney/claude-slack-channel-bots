@@ -986,7 +986,7 @@ AC106 `at-least-one-duplicate`; test 39's last receipt check re-polls
 until the typed copy reaches the transcript; the `--` form would fail at once
 on 1 before then.
 
-Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials verify later exact receipts and durable queue progress; no pane or native compaction marker establishes lifecycle state. Diagnostics omit pane text.
+Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials verify later exact receipts and durable queue progress; no pane or native compaction marker establishes lifecycle state. Automated diagnostics omit pane text; admission-timeout pane files are opaque and for human inspection only (see [Delivery audits](#delivery-audits)).
 
 `fixtures/transcript-receipts.ts` loads the installed tarball's
 `src/delivery-receipt.ts` parser and exact matcher. It correlates a persona's
@@ -998,7 +998,7 @@ call log and the Slack stub record. Gate cases assert no particular model
 answer. Outcome-only probes go through agent-director `read-pane`, using the
 structured AD observation via `real-observations.ts`.
 
-Action waits use AD `waiting` and typed outcomes. Failure diagnostics retain structured AD and exact receipt evidence, with no pane text.
+Action waits use AD `waiting` and typed outcomes. Automated failure diagnostics retain structured AD and exact receipt evidence without pane text; admission-timeout pane files are saved for human inspection only and never read or interpreted by the harness.
 
 #### Receipt history
 
@@ -1098,6 +1098,37 @@ establishes effective native permissions after resume.
 
 Test 32 calls `real_wait_latency_admission` before each of its 20 latency DMs,
 with exactly `33+n-1` prior original inputs for sample `n` (1–20).
+At the admission deadline, the helper may record `reason: agent-turn-hung`
+with `turn_age_ms`. This requires candidates>0, open=0, exact delivery/receipt
+proof, AD `working` since the delivered user turn and no later assistant
+record in that transcript. The timeout still fails with the same message;
+there is no retry, recovery or changed tolerance. An AD `read-pane` result
+is saved as `ac76-timeout-pane.json` for human inspection only and is never
+read or interpreted by the harness.
+
+Heavy Claude jobs retain per-script/per-trial evidence under the matrix
+output's `evidence-job-N/` directories, copied before container removal on
+success and failure. Claude debug stderr passes through
+`tests/real-agent/real-debug-log.ts` before disk writes: environment credentials,
+credential header lines and token-shaped strings are removed; oversized lines
+are withheld whole. A 256 KiB queue (including the in-flight line) keeps
+asynchronous file writes separate from input consumption. Sink open/write
+failures continue draining and discard input; queue overflow drops evidence
+instead of blocking the native process. The wrapper also drains after a
+collector startup failure. No raw debug file is created.
+
+Each `claude-debug-PID.log` has a `.status.json` companion with fixed booleans
+for opened/complete/failed/drained and numeric drain/drop counts; `.expected`
+markers let teardown detect a collector that never wrote status. Teardown and
+the matrix inspect only this metadata, including per-script subdirectories.
+Missing, failed, dropped, unfinished or uncopied evidence prints
+`recorded: evidence incomplete (Claude debug)` and preserves the script/matrix
+verdict. A collector killed during teardown may remain incomplete; it never
+claims full evidence before its input, writes and close finish. Debug text
+enters neither stdout nor admission policy. Ordinary
+`/ci` keeps its existing artifact ownership; the extra kept directory belongs
+to the separate heavy runner.
+
 `fixtures/ac76-admission.ts` replays and compacts the production queue in a
 private journal copy, requiring zero unresolved reply-reminder candidates and
 zero open items, then the complete reminder-inclusive receipt/FIFO audit.
@@ -1167,7 +1198,7 @@ rewrite, with one `fault` log line per application.
 | `unknown-typed` | Run the binary, then answer the captured unresponsive envelope |
 | `unknown-untyped` | Answer that envelope without running the binary |
 
-Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials verify later exact receipts and durable queue progress; no pane or native compaction marker establishes lifecycle state. Diagnostics omit pane text.
+Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials verify later exact receipts and durable queue progress; no pane or native compaction marker establishes lifecycle state. Automated diagnostics omit pane text; admission-timeout pane files are opaque and for human inspection only (see [Delivery audits](#delivery-audits)).
 
 Test 32 installs counted `unknown-untyped` spawn/resume faults before pausing
 the bot, so message-triggered recovery cannot relaunch it during intake.
@@ -1682,7 +1713,7 @@ this inventory alone establishes no gate/full-CI or heavy verdict or duration.
 
 `tests/integration/test-41-fmk-real-codex.sh` is the final D1 gate implementation, discovered by `/ci`. It drives the installed packed wrapper, queue, preparation, engine and Codex receipt matcher through `tests/real-agent/codex-delivery.ts`, with injected persona readings and the existing agent-director shim. It starts no CSCB server or MCP session, passes no home/store override, and launches no production Codex persona. The tag description in `AGENTS.md` and first prompt includes D1's exact sentence: “In this test there is no reply tool; answer only as the test's instructions say.” Fixed product notices and certified fixtures remain unchanged.
 
-Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials verify later exact receipts and durable queue progress; no pane or native compaction marker establishes lifecycle state. Diagnostics omit pane text.
+Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials verify later exact receipts and durable queue progress; no pane or native compaction marker establishes lifecycle state. Automated diagnostics omit pane text; admission-timeout pane files are opaque and for human inspection only (see [Delivery audits](#delivery-audits)).
 
 The five additional heavy scripts live under `tests/real-agent/`, outside `/ci` discovery. `codex-ai-scenario.sh` sources the shared scenario guards, validates the selected model and explicit independent trial 1–3, then calls the same D1 driver. The default full selection in `scripts/real-agent-matrix.ts` executes all five at three trials each alongside 61 Claude invocations, 76 invocations total, and requires the host login/model too.
 
@@ -1731,7 +1762,7 @@ Pending observations retain the 180 s bound, measured from the durable send for 
 
 Each trial emits exactly one `duplicates:` line, `tokens:` with input/output/cache-read/cache-creation counts, `recorded: codex-model <name>`, `recorded: codex-completed true` and `recorded: codex-auth-symlink true`. The coordinator validates native version, actual model, completion, usage and trial identity, records `job-codex.json`, and includes observed duplicate/token totals on failure too. Bounded polls use 120 s ordinarily, 180 s for delivery/completion and 300 s for launch; no unchanged automatic paid retry is permitted.
 
-Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials verify later exact receipts and durable queue progress; no pane or native compaction marker establishes lifecycle state. Diagnostics omit pane text.
+Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials verify later exact receipts and durable queue progress; no pane or native compaction marker establishes lifecycle state. Automated diagnostics omit pane text; admission-timeout pane files are opaque and for human inspection only (see [Delivery audits](#delivery-audits)).
 
 Codex fixtures verify exact receipt matching independently of AD readiness and typed refusals. Native composer ownership and soft-wrap presentation are not CSCB contracts.
 
@@ -1893,19 +1924,23 @@ Points where the script meets the runbook:
   `agent-director list --state pending` back to back, through the harness
   call from a subshell of the scenario's shell, from before `start_server`
   until every persona row reads `waiting`. Every sample must exit 0, and
-  every row a sample shows must be `pending` with a `launch_started_at`.
+  every row a sample shows as `pending` must have a `launch_started_at`;
+  a row returned in another state has moved on since `list` selected it and
+  is skipped, with moved-on sightings counted in the step-10 result line.
   For each persona, agent-director's trail (the scenario HOME's
   `~/.config/agent-director/ad-trail.jsonl`, the records after its length noted
-  before the start) must prove the row read `pending` until its
-  SessionStart: the row's first `ad.spawn.state_transition` moves it from
-  `pending` to `waiting` by SessionStart, and an `ad.send_keys.called`
-  record has `row_state` `pending` (the trail records no launch start; the
-  samples show it). Every sample taken wholly inside the stretch the row
-  provably read `pending`, from the bot server's first `read-pane` of it
-  after its spawn to the server's first `send-keys` of it (by their shim
-  lines), must show the row. The post-install check, recorded in the
-  switch-over log as the runbook says and nowhere else, states how many
-  samples showed each row `pending` and how many fell inside that stretch.
+  before the start) must show that the row's first `ad.spawn.state_transition`
+  moves it from `pending` to `waiting` by SessionStart, with no
+  `ad.send_keys.called` record whose `row_state` is `pending`.
+  Pending observations bracket the checked interval: from the end of the
+  earliest sample showing the row as `pending` to the start of the latest
+  such sample. Every sample wholly inside that interval must show the row
+  as `pending`. At least one authoritative pending sample is required;
+  zero interior samples is valid. The trail event timestamp can follow the
+  state commit and does not bound this interval. The post-install check,
+  recorded in the switch-over log as the runbook says and nowhere else,
+  states the pending sighting count, observation bounds and interior sample
+  count for each row, plus the total skipped moved-on sightings.
 
 Health ticks run through config: the persona configuration sets
 `health_check_interval` (shorter than leg A's wait) and

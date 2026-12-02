@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import type { DeliveryQueueOptions, ReplyReminderQueue } from '../../../src/delivery-queue.ts'
-import { auditReceipts, packedReceiptAdapters, readTranscripts, transcriptFiles, type AuditOptions, type ReceiptAdapters } from './transcript-receipts.ts'
+import { auditReceipts, lastDeliveredUserTurn, packedReceiptAdapters, personaTranscripts, readTranscripts, receiptJournal, transcriptFiles, type AuditOptions, type ReceiptAdapters } from './transcript-receipts.ts'
 
 export interface AdmissionRow {
   instance_id: string
@@ -14,6 +14,7 @@ export interface AdmissionRow {
   session_id: string
   started_at: string
   launch_started_at?: string | null
+  state_changed_at?: string | null
   labels: Record<string, string>
 }
 export interface AdmissionOptions extends AuditOptions {
@@ -22,6 +23,7 @@ export interface AdmissionOptions extends AuditOptions {
   expectedRow: AdmissionRow
   connectionLineBase: number
   now: () => number
+  timedOut?: boolean
 }
 export interface AdmissionAdapters {
   createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminderQueue
@@ -30,8 +32,29 @@ export interface AdmissionAdapters {
 }
 export type AdmissionReason = 'ready' | 'invalid-input' | 'connection-unavailable' | 'connection-changed'
   | 'ad-unavailable' | 'life-changed' | `ad-state:${string}` | 'ad-not-waiting' | 'journal-unreadable' | 'journal-changed'
-  | 'replay-failed' | 'candidates' | 'open-work' | 'receipts'
-export interface AdmissionResult { ready: boolean; reason: AdmissionReason; candidates: number | null; open: number | null }
+  | 'replay-failed' | 'candidates' | 'open-work' | 'receipts' | 'agent-turn-hung'
+export interface AdmissionResult { ready: boolean; reason: AdmissionReason; candidates: number | null; open: number | null; turn_age_ms?: number }
+
+/** Timeout attribution only, never permission to admit or recover. Receipt/FIFO
+ * proof must succeed before an absent assistant can be attributed upstream. */
+function hungTurnAge(options: AdmissionOptions, adapters: AdmissionAdapters, row: AdmissionRow): number | undefined {
+  if (row.state !== 'working') return undefined
+  const entries = readTranscripts(options.transcripts, adapters.receipts)
+  auditReceipts(options, entries, adapters.receipts)
+  const journal = receiptJournal(options.stateDir, options.key)
+  const own = personaTranscripts(options.key, journal,
+    readFileSync(join(options.stateDir, 'server.log'), 'utf8').split('\n'), entries)
+    .filter(e => e.value?.sessionId === row.session_id)
+  const turn = lastDeliveredUserTurn(options.key, journal, own, adapters.receipts)
+  if (!turn) return undefined
+  // The receipt audit above binds this user record to a completed delivery.
+  // Ignore other sessions/subagent files; an assistant of any content in this
+  // transcript after the user record prevents this narrow classification.
+  if (own.some(e => e.path === turn.path && e.offset > turn.offset && e.value?.type === 'assistant')) return undefined
+  const changed = Date.parse(row.state_changed_at ?? ''), now = options.now()
+  if (!Number.isFinite(changed) || !Number.isFinite(now) || changed < turn.at || changed > now || turn.at > now) return undefined
+  return now - turn.at
+}
 
 /** The same native life: instance, session, start, launch and tagged prompt. */
 function sameLife(row: AdmissionRow, expected: AdmissionRow, key: string): boolean {
@@ -142,7 +165,13 @@ export async function checkAc76Admission(options: AdmissionOptions, adapters: Ad
     reason = 'journal-changed'
     if (!readFileSync(journal).equals(bytes)) return closed()
     reason = 'candidates'
-    if (candidates !== 0) return closed()
+    if (candidates !== 0) {
+      if (options.timedOut && candidates > 0 && open === 0) {
+        const age = hungTurnAge(options, adapters, before)
+        if (age !== undefined) return { ...closed(), reason: 'agent-turn-hung', turn_age_ms: age }
+      }
+      return closed()
+    }
     reason = 'open-work'
     if (open !== 0) return closed()
     reason = 'receipts'
@@ -178,14 +207,16 @@ if (import.meta.main) {
       console.log(`recorded: AC76 AD row ${JSON.stringify(projectAdmissionRow(row))}`)
       process.exit(0)
     }
-    const [command, stateDir, key, shimLog, root, count, scratchDir, adBinary, rowFile, lineBase] = process.argv.slice(2)
+    const [command, stateDir, key, shimLog, root, count, scratchDir, adBinary, rowFile, lineBase, timeoutRow] = process.argv.slice(2)
     const home = process.env.HOME
-    if (command !== 'admission' || !stateDir || !key || !shimLog || !root || !count || !scratchDir || !adBinary || !rowFile
+    if (!['admission', 'timeout'].includes(command ?? '') || !stateDir || !key || !shimLog || !root || !count || !scratchDir || !adBinary || !rowFile
       || !home || !within(scratchDir, home) || !within(scratchDir, stateDir) || !within(home, adBinary)) throw new Error('Invalid scenario containment')
     const pkg = resolve(process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots')
     const { createDeliveryQueue } = await import(join(pkg, 'src/delivery-queue.ts'))
     const receipts = await packedReceiptAdapters(pkg)
-    const getRow = (): Promise<AdmissionRow> => new Promise((resolveRow, reject) => {
+    const getRow = (): Promise<AdmissionRow> => command === 'timeout'
+      ? Promise.resolve(JSON.parse(readFileSync(timeoutRow!, 'utf8')))
+      : new Promise((resolveRow, reject) => {
       execFile(adBinary, ['get', '--instance-id', `cscb_${key}`], {
         timeout: 10000, maxBuffer: 1024 * 1024,
         env: { HOME: home, PATH: process.env.PATH, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME },
@@ -196,11 +227,11 @@ if (import.meta.main) {
     })
     const result = await checkAc76Admission({ stateDir, key, shimLog, transcripts: transcriptFiles(root),
       expectedCount: Number(count), scratchDir, expectedRow: JSON.parse(readFileSync(rowFile, 'utf8')),
-      connectionLineBase: Number(lineBase), now: Date.now,
+      connectionLineBase: Number(lineBase), now: Date.now, timedOut: command === 'timeout',
     }, { createDeliveryQueue, receipts, getRow })
     // Fixed reason codes and numeric counts only; no journal, AD or error payloads.
     console.log(`recorded: AC76 admission ${JSON.stringify(result)}`)
-    process.exit(result.ready ? 0 : 1)
+    process.exit(command === 'timeout' ? 1 : result.ready ? 0 : 1)
   } catch {
     console.error('recorded: AC76 admission unavailable')
     process.exit(1)
