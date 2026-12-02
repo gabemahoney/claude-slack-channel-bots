@@ -2308,6 +2308,47 @@ write_stop_line fixture-instance fixture-reason 2> "$HOME/fallback.log"`)
     else expect(readFileSync(join(home, 'fallback.log'), 'utf8')).toBe('')
     assertNoLeak(actual)
   })
+  test.each([
+    ['colocated', true], ['legacy', true], ['versioned', true],
+    ['foreign-root', false], ['uppercase-version', false], ['short-version', false],
+    ['nested-version', false], ['wrong-name', false], ['version-directory-log', false],
+    ['wrong-log-name', false], ['bare-command', false], ['missing-args', false],
+  ] as const)('re-fire hold accepts only hook paths mapping to its shim log: %s', (mode, accepted) => {
+    const root = join(home, 'scenario home/.config/agent-director')
+    let bin = `${root}/bin/agent-director.real`
+    let log = `${root}/bin/agent-director-shim.log`
+    if (mode === 'legacy') { bin = `${home}/scenario/.agent-director/bin/agent-director.real`; log = `${dirname(bin)}/agent-director-shim.log` }
+    if (['versioned', 'version-directory-log'].includes(mode)) bin = `${root}/versions/${versionId}/agent-director`
+    if (mode === 'foreign-root') bin = `${home}/other/.config/agent-director/versions/${versionId}/agent-director`
+    if (mode === 'uppercase-version') bin = `${root}/versions/${'A'.repeat(64)}/agent-director`
+    if (mode === 'short-version') bin = `${root}/versions/${versionId.slice(1)}/agent-director`
+    if (mode === 'nested-version') bin = `${root}/versions/${versionId}/nested/agent-director`
+    if (mode === 'wrong-name') bin = `${root}/versions/${versionId}/agent-director-admin`
+    if (mode === 'version-directory-log') log = `${dirname(bin)}/agent-director-shim.log`
+    if (mode === 'wrong-log-name') log = `${root}/bin/other.log`
+    if (mode === 'bare-command') bin = 'agent-director'
+    const settings = { hooks: { SessionStart: [{ hooks: [{ command: bin, ...(mode === 'missing-args' ? {} : { args: ['hook'] }) }] }] } }
+    const output = shell(`${helper('leg_refire_hold', selfCheck)}
+SCENARIO_AD_ROOT="$HOME/no-install"
+SCENARIO_AD_SHIM_LOG="${log}"
+FIXTURE_SETTINGS='${JSON.stringify(settings)}'
+REFIRE_GRACE_S=60
+REFIRE_PERIOD_S=2
+REFIRE_ID=fixture-instance
+line_count() { printf '0'; }
+cscb_ad_count() { printf '0'; }
+hold_row() { HELD_PID=123; HELD_LS=1; HELD_LAUNCH=fixture; HELD_SETTINGS="$FIXTURE_SETTINGS"; }
+seconds_plus() { printf '0'; }
+sleep() { :; }
+stub_running() { :; }
+trail_read() { :; }
+expect_row_state() { [[ "$*" == 're-fire hold fixture-instance pending' ]] || exit 9; printf 'CHECKED\\n'; }
+fail() { printf 'REFUSED: %s\\n' "$*"; exit 1; }
+(leg_refire_hold)
+printf 'RESULT=%s' "$?"`, ['jq'])
+    expect(output).toContain(accepted ? 'CHECKED\nRESULT=0' : 'RESULT=1')
+    if (!accepted) expect(output).toContain(mode === 'missing-args' ? 'not exec form' : 'SessionStart hook names')
+  })
   test('shim self-check checks and rejects corruption in its alternate HOME', () => {
     const output = shell(`${fixturePrelude}
 ${helper('leg_shim_check', selfCheck)}

@@ -396,8 +396,9 @@ DEFAULT_PENDING_GRACE_S=60
 # The re-fire's period, in milliseconds.
 REFIRE_PERIOD_MS=2000
 
-# The program the first registered SessionStart entry names: the status
-# reads run it, and its directory holds the shim's log in an fmk HOME.
+# The program the first registered SessionStart entry names: status reads
+# run it directly. write_stop_line maps its versioned or older path to the
+# fmk shim log; a versioned executable's own directory holds no shim log.
 STATUS_BIN="${START_HOOKS[1]:-}"
 STATUS_OUT="${TMPDIR:-/tmp}/stub-claude-status-$$"
 REFIRE_ON=0

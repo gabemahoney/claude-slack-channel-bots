@@ -2365,7 +2365,7 @@ with_tmux_tmpdir() {
 }
 
 leg_refire_hold() {
-    local step="re-fire hold" times=() bin
+    local step="re-fire hold" times=() bin hook_log=""
     [[ ! -e "${SCENARIO_AD_ROOT}/config.toml" ]] \
         || fail "${step}: ${SCENARIO_AD_ROOT}/config.toml exists, so G may not be the default ${REFIRE_GRACE_S}s"
     REFIRE_AD_BEFORE="$(line_count "${SCENARIO_AD_SHIM_LOG}")"
@@ -2375,13 +2375,19 @@ leg_refire_hold() {
     REFIRE_LS="${HELD_LS}"
     REFIRE_LAUNCH="${HELD_LAUNCH}"
     REFIRE_SETTINGS="${HELD_SETTINGS}"
-    # The worker's hooks are exec form and name the real binary, beside the
-    # shim's log, where the stub writes its stop lines.
+    # The worker's hooks are exec form. Match write_stop_line's mapping:
+    # versioned executables log under the same AD root's bin/, while older
+    # hook binaries log beside themselves. Other roots/layouts fail closed.
     bin="$(jq -r '.hooks.SessionStart[0].hooks[0].command // empty' <<< "${REFIRE_SETTINGS}")"
     jq -e '.hooks.SessionStart[0].hooks[0].args | type == "array"' <<< "${REFIRE_SETTINGS}" > /dev/null \
         || fail "${step}: the worker's SessionStart hook is not exec form (no args)"
-    [[ "${bin%/*}" == "${SCENARIO_AD_SHIM_LOG%/*}" ]] \
-        || fail "${step}: the SessionStart hook names ${bin}, not a binary beside the shim log ${SCENARIO_AD_SHIM_LOG}"
+    if [[ "${bin}" =~ ^(.*/\.config/agent-director)/versions/[0-9a-f]{64}/agent-director$ ]]; then
+        hook_log="${BASH_REMATCH[1]}/bin/agent-director-shim.log"
+    elif [[ "${bin}" == */* ]]; then
+        hook_log="${bin%/*}/agent-director-shim.log"
+    fi
+    [[ "${hook_log}" == "${SCENARIO_AD_SHIM_LOG}" ]] \
+        || fail "${step}: the SessionStart hook names ${bin}, which does not map to the shim log ${SCENARIO_AD_SHIM_LOG}"
 
     # The silent worker stays alive without firing hooks for longer than a period.
     sleep "$(seconds_plus "${REFIRE_PERIOD_S}" 0.5)"
