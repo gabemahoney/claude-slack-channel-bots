@@ -2293,9 +2293,10 @@ printf 'RESULT=%s' "$?"`)
   test.each([
     ['covered', true], ['uncovered', true], ['old-release', true], ['already-exited', true],
     ['exit-timeout', false], ['wrong-refusal', false], ['changed-row', false],
-    ['foreign-label', false], ['shared-pane', true],
+    ['foreign-label', false], ['shared-pane', true], ['label-mismatch', true], ['absent-labels', true],
+    ['other-instance', false], ['other-pane-label', false], ['no-pane', false], ['duplicate-pane', false], ['pid-reused', true],
   ] as const)('scenario-25 delete establishes process exit before removal: %s', (mode, accepted) => {
-    const declarations = ['_scenario_delete_pid_exited', '_scenario_delete_processes_exited']
+    const declarations = ['_scenario_delete_pid_exited', '_scenario_delete_processes_exited', '_scenario_delete_check_labels']
       .map(name => scenario.match(new RegExp(`^${name}\\(\\) \\{\n[\\s\\S]*?^\\}`, 'm'))?.[0] ?? '').join('\n')
     const output = shell(`${declarations}
 ${helper('ad_delete_unusable_row')}
@@ -2308,7 +2309,7 @@ NOW_MS=0
 TOKEN=0123456789abcdef
 STORE=fedcba9876543210
 printf 'live' > "$HOME/life"
-if [[ "$MODE" == already-exited ]]; then printf 'gone' > "$HOME/life"; fi
+if [[ "$MODE" == already-exited || "$MODE" == pid-reused ]]; then printf 'gone' > "$HOME/life"; fi
 printf '0' > "$HOME/polls"
 printf '0' > "$HOME/deletes"
 printf '0' > "$HOME/revision"
@@ -2322,12 +2323,13 @@ ad_store_id() { printf '%s' "$STORE"; }
 _scenario_tmux_err() { printf 'fixture failure'; }
 fail() { printf 'REFUSED: %s\\n' "$*"; exit 1; }
 _scenario_now_ms() { printf '%s' "$NOW_MS"; }
-sleep() { NOW_MS=$((NOW_MS + 1000)); }
+sleep() { NOW_MS=$((NOW_MS + 1000)); printf 'poll-sleep\\n' >> "$HOME/events"; }
 _scenario_row_json() { local revision; read -r revision < "$HOME/revision" || :; printf '[{"row_version":%s}]' "$revision"; }
 _scenario_store_read() {
     case "$2" in
         *'SELECT tmux_session_name'*) printf 'fixture.unusable' ;;
         *'SELECT launch_token'*) printf '%s' "$TOKEN" ;;
+        *'SELECT pane_id'*) printf '[{"pane_id":"%%8","pane_pid":999999991,"pane_starttime":"10"}]' ;;
         *'SELECT count(*)'*) printf '0' ;;
         *)
             [[ "$2" == *"'row pid' AS source"* && "$2" == *"'row pane_pid'"* ]] || exit 9
@@ -2351,12 +2353,43 @@ _scenario_tmux() {
     case "$1" in
         list-sessions)
             [[ "$MODE" != already-exited ]] || return 0
-            printf '$4\\tad1 %s $4 fixture %s\\n' "$TOKEN" "$([[ "$MODE" == foreign-label ]] && printf 'other-store' || printf '%s' "$STORE")" ;;
-        list-panes) printf '%%8 %s %%8\\n' "$TOKEN" ;;
-        show-options) if [[ "$*" == *'-p '* ]]; then printf '%s %%8' "$TOKEN"; else printf 'ad1 %s $4 fixture %s' "$TOKEN" "$STORE"; fi ;;
-        display-message) if [[ "$*" == *'#{pane_pid}'* ]]; then printf '999999991'; elif [[ "$MODE" == shared-pane ]]; then printf '%%8 %s %%8' "$TOKEN"; else return 1; fi ;;
+            printf '$4\\t'; fixture_owner; printf '\\n' ;;
+        list-panes)
+            if [[ "$*" == *' -a '* ]]; then
+                [[ "$MODE" != already-exited ]] || return 0
+                if [[ "$MODE" == no-pane ]]; then printf '$9\\t%%9\\t999999999\\t'; fixture_pane_label
+                else printf '$4\\t%%8\\t999999991\\t'; fixture_pane_label; fi
+                printf '\\n'
+                if [[ "$MODE" == duplicate-pane ]]; then printf '$5\\t%%8\\t999999991\\t'; fixture_pane_label; printf '\\n'; fi
+            else printf '%%8 %s %%8\\n' "$TOKEN"; fi ;;
+        show-options) if [[ "$*" == *'-p '* ]]; then fixture_pane_label; else fixture_owner; fi ;;
+        display-message)
+            if [[ "$*" == *'#{session_id}'* ]]; then printf '$4\\t%%8\\t999999991'
+            elif [[ "$*" == *'#{pane_pid}'* && "$*" == *'#{pane_id}'* ]]; then
+                [[ "$MODE" == shared-pane ]] || return 1
+                printf '%%8\\t999999991\\t'; fixture_pane_label
+            elif [[ "$*" == *'#{pane_pid}'* ]]; then printf '999999991'
+            elif [[ "$MODE" == shared-pane ]]; then printf '%%8 %s %%8' "$TOKEN"; else return 1; fi ;;
         kill-pane) printf 'gone' > "$HOME/life"; printf 'pane-ended\\n' >> "$HOME/events" ;;
         *) exit 9 ;;
+    esac
+}
+fixture_owner() {
+    case "$MODE" in
+        label-mismatch) printf 'ad1 aaaaaaaaaaaaaaaa $4 fixture %s' "$STORE" ;;
+        absent-labels) : ;;
+        foreign-label) printf 'ad1 %s $4 fixture 1111111111111111' "$TOKEN" ;;
+        other-instance) printf 'ad1 %s $4 other-instance %s' "$TOKEN" "$STORE" ;;
+        no-pane) printf 'ad1 aaaaaaaaaaaaaaaa $9 fixture %s' "$STORE" ;;
+        *) printf 'ad1 %s $4 fixture %s' "$TOKEN" "$STORE" ;;
+    esac
+}
+fixture_pane_label() {
+    case "$MODE" in
+        label-mismatch) printf 'aaaaaaaaaaaaaaaa %%8' ;;
+        absent-labels) : ;;
+        other-pane-label) printf '%s %%9' "$TOKEN" ;;
+        *) printf '%s %%8' "$TOKEN" ;;
     esac
 }
 end_session() {
@@ -2364,7 +2397,7 @@ end_session() {
     printf 'session-ended:$4\\n' >> "$HOME/events"
     if [[ "$MODE" != shared-pane ]]; then printf 'gone' > "$HOME/life"; fi
 }
-_scenario_proc_starttime() { [[ "$1" == 999999991 ]] && printf '10' || printf '20'; }
+_scenario_proc_starttime() { if [[ "$MODE" == pid-reused ]]; then printf '11'; elif [[ "$1" == 999999991 ]]; then printf '10'; else printf '20'; fi; }
 pid_alive() {
     local life n
     read -r life < "$HOME/life" || :
@@ -2378,8 +2411,10 @@ _scenario_pid_gone() { ! pid_alive "$1"; }
 _scenario_delete_proc_snapshot() {
     _SCENARIO_DELETE_OBS_KNOWN=1; _SCENARIO_DELETE_OBS_ALIVE=0
     case "$1" in 999999991) _SCENARIO_DELETE_OBS_START=10 ;; 999999992) _SCENARIO_DELETE_OBS_START=20 ;; *) _SCENARIO_DELETE_OBS_START=30 ;; esac
+    if [[ "$MODE" == pid-reused && "$1" == 999999991 ]]; then _SCENARIO_DELETE_OBS_START=11; fi
     _SCENARIO_DELETE_OBS_STATE=Z
     if pid_alive "$1"; then _SCENARIO_DELETE_OBS_ALIVE=1; _SCENARIO_DELETE_OBS_STATE=S; fi
+    if [[ "$MODE" == pid-reused && "$1" == 999999991 ]]; then _SCENARIO_DELETE_OBS_ALIVE=1; _SCENARIO_DELETE_OBS_STATE=S; fi
     _SCENARIO_DELETE_OBS_COMM=$'fixture ) worker\\nname'
     _SCENARIO_DELETE_OBS_PPID=11; _SCENARIO_DELETE_OBS_PGID=12; _SCENARIO_DELETE_OBS_SID=13
 }
@@ -2403,20 +2438,30 @@ printf 'RESULT=%s\\n' "$?"
 while IFS= read -r event; do printf '%s\\n' "$event"; done < "$HOME/events"`, ['jq', 'tr'])
     expect(output).toContain(`RESULT=${accepted ? 0 : 1}`)
     if (accepted) {
-      expect(output).toContain(mode === 'already-exited' ? 'delete:gone' : 'session-ended:$4')
+      expect(output).toContain(mode === 'already-exited' || mode === 'pid-reused' ? 'delete:gone' : 'session-ended:$4')
+      if (mode === 'pid-reused') expect(output).not.toContain('session-ended:')
+      if (mode === 'label-mismatch' || mode === 'absent-labels') expect(output).toContain('label difference:')
       expect(output).toContain('delete:gone')
       if (mode === 'covered' || mode === 'shared-pane') expect(output).toContain('delete:live\nsession-ended:$4')
       if (mode === 'uncovered' || mode === 'old-release') expect(output).not.toContain('delete:live')
-    } else if (mode === 'exit-timeout' || mode === 'foreign-label') {
+    } else if (['foreign-label', 'other-instance', 'other-pane-label', 'no-pane', 'duplicate-pane'].includes(mode)) {
+      expect(output).toContain(mode === 'no-pane' || mode === 'duplicate-pane' ? 'identity-matched session count' : 'foreign')
+      expect(output).not.toContain('poll-sleep')
+      expect(output).not.toContain('session-ended:')
+      expect(output).not.toContain('delete:')
+      if (mode === 'no-pane') {
+        expect(output).toContain('"session_id":"$9"')
+        expect(output).toContain('"pane_id":"%9"')
+        expect(output).toContain('"pane_pid":"999999999"')
+        expect(output).toContain('"owner":"ad1 aaaaaaaaaaaaaaaa $9 fixture fedcba9876543210"')
+      }
+    } else if (mode === 'exit-timeout') {
       expect(output).toContain('owned processes did not exit')
       expect(output).not.toContain('delete:gone')
-      if (mode === 'foreign-label') expect(output).not.toContain('session-ended:')
-      expect(output).toContain(mode === 'foreign-label' ? 'labelled_session=not_found session_ended=no' : 'labelled_session=$4 session_ended=yes')
+      expect(output).toContain('labelled_session=$4 session_ended=yes')
       const blockers = output.split('\n').filter(line => line.startsWith('  blocking process: '))
         .map(line => JSON.parse(line.slice('  blocking process: '.length)))
-      expect(blockers.map(blocker => blocker.source)).toEqual(mode === 'foreign-label'
-        ? ['row pid', 'row pane_pid', 'launch fixture role helper']
-        : ['row pid', 'row pane_pid', 'launch fixture role helper', 'captured pane'])
+      expect(blockers.map(blocker => blocker.source)).toEqual(['row pid', 'row pane_pid', 'launch fixture role helper', 'captured pane'])
       for (const [index, blocker] of blockers.entries()) expect(blocker).toEqual({
         source: blocker.source, pid: String(999999991 + index % 3),
         recorded_start: String(10 + index % 3 * 10), observed_start: String(10 + index % 3 * 10),

@@ -897,8 +897,12 @@
 #                                      holds the `.` `ad_store_unusable_name` wrote. Reads AD's
 #                                      busy_send coverage; only a covered, still-running worker gets
 #                                      a negative delete control (ErrSpawnNotDeletable, row unchanged).
-#                                      Checks launch/store labels, ends the real session by $N (and
-#                                      an owned shared pane by %N), then waits SCENARIO_WORKER_END_S
+#                                      Finds exactly one session by recorded pane id, PID and live
+#                                      start identity, failing fast with pane/owner metadata otherwise.
+#                                      Foreign instance/store or pane labels refuse; missing labels
+#                                      and token differences print expected/actual diagnostics.
+#                                      Rechecks identity, ends the session by $N (and a surviving
+#                                      identity-matched pane by %N), then waits SCENARIO_WORKER_END_S
 #                                      for all recorded agent/issuer process identities to exit.
 #                                      Uses AD's opaque start-identity and zombie/dead judgements;
 #                                      on timeout reports every blocking stat identity and whether
@@ -4649,8 +4653,34 @@ _scenario_delete_processes_exited() {
     (( ${#_SCENARIO_DELETE_BLOCKERS[@]} == 0 ))
 }
 
+# The process identity authorizes this operator action. Labels still veto a
+# foreign owner/pane; missing labels or a changed launch token are evidence
+# to print, not a reason to strand this identity-verified scenario worker.
+_scenario_delete_check_labels() {
+    local step="$1" id="$2" store="$3" token="$4" sid="$5" pane="$6" owner="$7" pane_label="$8" diagnostic label_sid label_id label_store
+    if [[ "${owner}" != "ad1 ${token} ${sid} ${id} ${store}" || "${pane_label}" != "${token} ${pane}" ]]; then
+        diagnostic="$(jq -cn --arg expected_owner "ad1 ${token} ${sid} ${id} ${store}" --arg owner "${owner}" \
+            --arg expected_pane_label "${token} ${pane}" --arg pane_label "${pane_label}" \
+            '{expected_owner:$expected_owner,owner:$owner,expected_pane_label:$expected_pane_label,pane_label:$pane_label}')" \
+            || fail "${step}: could not encode the label diagnostic"
+        printf '%s: label difference: %s\n' "${step}" "${diagnostic}"
+    fi
+    if [[ "${owner}" =~ ^ad1\ ([0-9a-f]{16})\ (\$[0-9]+)\ (.+)\ ([0-9a-f]{16})$ ]]; then
+        label_sid="${BASH_REMATCH[2]}" label_id="${BASH_REMATCH[3]}" label_store="${BASH_REMATCH[4]}"
+        if [[ "${label_sid}" == "${sid}" && ! "${label_id}" =~ [[:cntrl:]] ]]; then
+            [[ "${label_id}" == "${id}" && "${label_store}" == "${store}" ]] \
+                || fail "${step}: foreign instance or store owns the identity-matched session"
+        fi
+    fi
+    if [[ "${pane_label}" =~ (^|[[:space:]])(%[0-9]+)$ ]]; then
+        [[ "${BASH_REMATCH[2]}" == "${pane}" ]] || fail "${step}: foreign pane named by @ad_pane"
+    fi
+}
+
 ad_delete_unusable_row() {
-    local id="${1:-}" step name n token store sessions sid owner expected pane="" pane_pid="" pane_start="" phase before coverage found="" got session_ended=no
+    local id="${1:-}" step name n token store panes sid owner pane="" pane_pid="" pane_start="" phase before coverage found="" got session_ended=no
+    local recorded_pane recorded_pid recorded_start listed_pane listed_pid pane_label matched_label identity count=0 diagnostic
+    local -a listing=()
     step="ad_delete_unusable_row ${id}"
     require_ci_image "${step}"
     require_scenario_home "${step}"
@@ -4671,23 +4701,37 @@ ad_delete_unusable_row() {
     token="$(_scenario_store_read "${step}" "SELECT launch_token FROM spawns WHERE instance_id = '${id}'")" || exit 1
     [[ "${token}" =~ ^[0-9a-f]{16}$ ]] || fail "${step}: no valid launch token"
     store="$(ad_store_id)" || exit 1
-    sessions="$(_scenario_tmux list-sessions -F $'#{session_id}\t#{@ad_owner}')" \
-        || fail "${step}: could not list the scenario's sessions: $(_scenario_tmux_err)"
-    while IFS=$'\t' read -r sid owner; do
-        [[ "${sid}" =~ ^\$[0-9]+$ ]] || continue
-        expected="ad1 ${token} ${sid} ${id} ${store}"
-        [[ "${owner}" == "${expected}" ]] || continue
-        [[ -z "${found}" ]] || fail "${step}: multiple sessions carry this launch's label"
-        found="${sid}"
-    done <<< "${sessions}"
-    if [[ -n "${found}" ]]; then
-        expected="ad1 ${token} ${found} ${id} ${store}"
-        pane="$(_scenario_worker_pane "${step}" "${found}" "${token}")" || exit 1
-        _scenario_check_labels "${step}" "${found}" "${pane}" - "${expected}" "${token} ${pane}"
-        pane_pid="$(_scenario_tmux display-message -p -t "${pane}" '#{pane_pid}')" \
-            || fail "${step}: could not read the owned pane's process"
-        [[ "${pane_pid}" =~ ^[1-9][0-9]*$ ]] || fail "${step}: invalid pane process identity"
-        pane_start="$(_scenario_proc_starttime "${pane_pid}")"
+    identity="$(_scenario_store_read "${step}" "SELECT pane_id, pane_pid, COALESCE(pane_starttime, '') AS pane_starttime FROM spawns WHERE instance_id = '${id}'" json)" || exit 1
+    got="$(jq -er 'select(type == "array" and length == 1) | .[0] | [(.pane_id // ""), (.pane_pid // "" | tostring), .pane_starttime] | @tsv' <<< "${identity}")" \
+        || fail "${step}: could not read the recorded worker identity"
+    got="${got//$'\t'/$'\x1f'}"
+    IFS=$'\x1f' read -r recorded_pane recorded_pid recorded_start <<< "${got}"
+    if ! _scenario_delete_pid_exited "${recorded_pid}" "${recorded_start}"; then
+        panes="$(_scenario_tmux list-panes -a -F $'#{session_id}\t#{pane_id}\t#{pane_pid}\t#{@ad_pane}')" \
+            || fail "${step}: could not list the scenario's panes: $(_scenario_tmux_err)"
+        while IFS=$'\t' read -r sid listed_pane listed_pid pane_label; do
+            [[ -n "${sid}" ]] || continue
+            [[ "${sid}" =~ ^\$[0-9]+$ ]] || fail "${step}: invalid session id in the pane listing"
+            # Read this session's option directly, avoiding format option shadowing.
+            owner="$(_scenario_tmux show-options -qv -t "${sid}" @ad_owner)" \
+                || fail "${step}: could not read the session's owner label"
+            diagnostic="$(jq -cn --arg session_id "${sid}" --arg pane_id "${listed_pane}" --arg pane_pid "${listed_pid}" \
+                --arg pane_label "${pane_label}" --arg owner "${owner}" \
+                '{session_id:$session_id,pane_id:$pane_id,pane_pid:$pane_pid,pane_label:$pane_label,owner:$owner}')" \
+                || fail "${step}: could not encode the pane listing"
+            listing+=("${diagnostic}")
+            [[ "${listed_pane}" == "${recorded_pane}" && "${listed_pid}" == "${recorded_pid}" \
+                && "${listed_pane}" =~ ^%[0-9]+$ && "${listed_pid}" =~ ^[1-9][0-9]*$ && -n "${recorded_start}" ]] || continue
+            [[ "$(_scenario_proc_starttime "${listed_pid}")" == "${recorded_start}" ]] || continue
+            count=$((count + 1))
+            found="${sid}" pane="${listed_pane}" pane_pid="${listed_pid}" pane_start="${recorded_start}" matched_label="${pane_label}"
+        done <<< "${panes}"
+        if (( count != 1 )); then
+            printf '  scenario pane: %s\n' "${listing[@]}"
+            fail "${step}: identity-matched session count ${count}, expected exactly one for ${recorded_pane}/${recorded_pid}/${recorded_start}"
+        fi
+        owner="$(_scenario_tmux show-options -qv -t "${found}" @ad_owner)" || fail "${step}: could not read the matched session's owner"
+        _scenario_delete_check_labels "${step}" "${id}" "${store}" "${token}" "${found}" "${pane}" "${owner}" "${matched_label}"
     fi
     # Keep one audited delete site for both the covered/live refusal control
     # and the final removal. Never probe an uncovered row with a live delete.
@@ -4698,13 +4742,22 @@ ad_delete_unusable_row() {
             before="$(_scenario_row_json "${step}" "${id}")" || exit 1
         else
             if [[ -n "${found}" ]]; then
-                _scenario_check_labels "${step}" "${found}" "${pane}" - "${expected}" "${token} ${pane}"
+                got="$(_scenario_tmux display-message -p -t "${pane}" $'#{session_id}\t#{pane_id}\t#{pane_pid}')" \
+                    || fail "${step}: could not recheck the matched pane"
+                [[ "${got}" == "${found}"$'\t'"${pane}"$'\t'"${pane_pid}" && "$(_scenario_proc_starttime "${pane_pid}")" == "${pane_start}" ]] \
+                    || fail "${step}: matched pane identity changed before ending its session"
+                owner="$(_scenario_tmux show-options -qv -t "${found}" @ad_owner)" || fail "${step}: could not recheck the session's owner"
+                pane_label="$(_scenario_tmux show-options -p -qv -t "${pane}" @ad_pane)" || fail "${step}: could not recheck the pane's label"
+                _scenario_delete_check_labels "${step}" "${id}" "${store}" "${token}" "${found}" "${pane}" "${owner}" "${pane_label}"
                 end_session "${found}"
                 session_ended=yes
                 # A shared window can survive its session. End only the pane
-                # still carrying this launch's exact pane label.
-                if got="$(_scenario_tmux display-message -p -t "${pane}" '#{pane_id} #{@ad_pane}')"; then
-                    [[ "${got}" == "${pane} ${token} ${pane}" ]] || fail "${step}: surviving pane has another launch's label"
+                # still running the exact captured worker process identity.
+                if got="$(_scenario_tmux display-message -p -t "${pane}" $'#{pane_id}\t#{pane_pid}\t#{@ad_pane}')"; then
+                    IFS=$'\t' read -r listed_pane listed_pid pane_label <<< "${got}"
+                    [[ "${listed_pane}" == "${pane}" && "${listed_pid}" == "${pane_pid}" && "$(_scenario_proc_starttime "${listed_pid}")" == "${pane_start}" ]] \
+                        || fail "${step}: surviving pane process identity changed"
+                    _scenario_delete_check_labels "${step}" "${id}" "${store}" "${token}" "${found}" "${pane}" "${owner}" "${pane_label}"
                     _scenario_tmux kill-pane -t "${pane}" || fail "${step}: could not end the owned shared pane"
                 fi
             fi

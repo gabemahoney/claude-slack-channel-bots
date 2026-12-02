@@ -4323,8 +4323,13 @@ than the session's creation.
   only a covered, still-running worker gets a negative delete control,
   requiring `ErrSpawnNotDeletable` and an unchanged row. Uncovered rows and
   the base release skip that control because their delete is unconditional.
-  It identifies the real session by its `$N` and launch/store label, ends
-  that session (and a surviving owned shared pane by `%N`), and waits up to
+  It finds exactly one session on the scenario server by the row's pane id,
+  PID and live start identity, reading each session's owner option directly.
+  Foreign instance/store or pane labels refuse; absent labels and token
+  differences print expected/actual labels. A live worker with no unique
+  matching session fails immediately with all pane/owner metadata. It
+  rechecks the identity, ends that session by `$N` (and a surviving pane
+  with the same process identity by `%N`), and waits up to
   `SCENARIO_WORKER_END_S` for agent and registered issuer identities to exit.
   Exit judgement follows AD: starts are opaque identities, and zombies/dead
   tasks count as exited. Unknown process identity or namespace is not exit
