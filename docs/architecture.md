@@ -5006,11 +5006,13 @@ capacity stays held until whole-run cleanup, including queued Track B.
 
 An account-local `performance.lock` shares the admission directory but has
 separate ownership: packing/builds and ordinary scripts hold shared locks;
-test-32 verifies quiescence, including its baseline daemon, then holds an
-exclusive lock for latency. Each shard mounts the same regular inode read-only
+test-31's ACK burst and test-32's native latency workload each retire the
+baseline daemon and verify quiescence before taking exclusive ownership.
+Each shard mounts the same regular inode read-only
 at `/run/cscb-ci-performance.lock`; integrity checks require the exact mount.
-This coordinates participating `/ci` workloads, preserves the native sample
-count/thresholds and keeps existing deadlines on waits.
+This coordinates participating `/ci` workloads, not unrelated host work;
+it preserves the ACK deadline, native sample count/thresholds and existing
+deadlines on waits.
 
 `tests/runner.sh` defaults to per-shard fail-fast. Explicit `--keep-going`
 continues only independent assigned scripts after process cleanup using

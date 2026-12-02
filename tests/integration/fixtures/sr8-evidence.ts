@@ -195,6 +195,14 @@
  *     their paths a write-only open reached, and how many it could not probe;
  *     missing unless driverCpuVerdict passes every run and every present file
  *     was refused.
+ *   ack-burst-pressure <snapshot-file> [<before-snapshot>]
+ *     Capture host and container I/O PSI before/after test-31's burst; absent
+ *     counters print unavailable. Uses only fixed kernel pressure paths.
+ *   ack-burst-diagnostics <measurements> <submitted-jsonl> <key>
+ *     One live-file read per poll: validate only complete JSONL lines and emit
+ *     bounded append-cost/server ACK evidence. Exit 0 only for complete required
+ *     evidence; retain that output before test-31's deadline verdict. Ignore an
+ *     unfinished trailing write, never a corrupt complete row. Missing evidence exits 1.
  *   diag-ack C <burst-dir> <measurement-file> <byte-mark>
  *     Membership-load observation only, always exit 0 on readable inputs. Reads
  *     original fault-plan/ledger identities (or undurable's burst.jsonl), times.jsonl
@@ -3071,16 +3079,19 @@ function membershipAppendCost(own: DiagnosticAppend[], window: AppendWindow, per
   const selected = own.filter(inside), overlap = own.filter(a => complete && !inside(a)
     && a.at_mono_ms > window.start! && a.at_mono_ms - a.append_ms < window.end!)
   const sum = (ns: number[]) => complete ? round3(ns.reduce((n, v) => n + v, 0)) : 'none'
-  const costs = (prefix: string, ns: number[]) => ({ [`${prefix}_sum_ms`]: sum(ns), ...spread(prefix, ns, percentile) })
+  const costs = (prefix: string, ns: number[]) => ({ [`${prefix}_sum_ms`]: sum(ns), ...spread(prefix, ns, percentile), [`${prefix}_p95_ms`]: ns.length ? round3(percentile(ns, .95)) : 'none' })
   const wall = complete ? window.end! - window.start! : undefined, records = selected.map(a => a.records)
   const append = selected.map(a => a.append_ms), fsync = selected.map(a => a.file_fsync_ms + a.dir_fsync_ms)
   return { window_complete: complete ? 'yes' : 'no', window_events: window.events, window_acked: window.acked,
     window_start_mono_ms: complete ? round3(window.start!) : 'none', window_end_mono_ms: complete ? round3(window.end!) : 'none',
     wall_ms: wall === undefined ? 'none' : round3(wall), appends: selected.length, boundary_appends: overlap.length,
-    records_total: records.reduce((n, v) => n + v, 0), records_min: records.length ? Math.min(...records) : 'none',
+    records_total: records.reduce((n, v) => n + v, 0),
+    ...Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`records_${i + 1}`, records.filter(n => n === i + 1).length])),
+    records_min: records.length ? Math.min(...records) : 'none',
     records_p50: records.length ? percentile(records, .5) : 'none', records_max: records.length ? maximum(records) : 'none',
     ...costs('append', append), ...costs('fsync', fsync), ...costs('non_fsync', selected.map((a, n) => a.append_ms - fsync[n])),
     file_fsync_sum_ms: sum(selected.map(a => a.file_fsync_ms)), dir_fsync_sum_ms: sum(selected.map(a => a.dir_fsync_ms)),
+    fsync_append_ratio: append.reduce((n, v) => n + v, 0) > 0 ? round3(fsync.reduce((n, v) => n + v, 0) / append.reduce((n, v) => n + v, 0)) : 'none',
     fsync_calls: selected.reduce((n, a) => n + a.fsyncs, 0),
     append_wall_ratio: wall !== undefined && wall > 0 && append.length ? round3(append.reduce((n, v) => n + v, 0) / wall) : 'none' }
 }
@@ -3101,6 +3112,78 @@ export function membershipAppendDiagnostics(items: BurstItem[], rows: any[], per
           ? { unclassified_queue_appends: unknown.appends, unclassified_boundary_appends: unknown.boundary_appends } : {}) }, 'none', 'recorded')
     })
   }))
+}
+
+
+/** Bounded ACK-only evidence; use the membership append classifier and server
+ * window so group counts and fsync accounting have one implementation. */
+export function ackBurstDiagnostics(items: BurstItem[], rows: any[] | undefined, percentile: Percentile): { lines: string[]; complete: boolean } {
+  const unavailable = { lines: ['recorded: ack-burst measurements unavailable'], complete: false }
+  if (!items.length || !rows?.length) return unavailable
+  try {
+    const append = membershipAppendDiagnostics(items, rows, percentile).find(r =>
+      r.stats.window === 'burst' && r.stats.journal === 'queue-acceptance')
+    const samples = ackClockSamples(items, [], rows), values = samples.flatMap(s => s.server === undefined ? [] : [s.server])
+    if (!append || append.stats.window_complete !== 'yes' || !Number(append.stats.appends)
+      || append.stats.records_total !== items.length || append.stats.unclassified_queue_appends !== 0
+      || values.length !== items.length) return unavailable
+    return { complete: true, lines: [
+      'recorded: ack-burst append-cost ' + Object.entries(append.stats).map(([k, v]) => `${k}=${v}`).join(' '),
+      `recorded: ack-burst ack samples=${values.length} receive_to_ack_p95_ms=${round3(percentile(values, .95))} receive_to_ack_max_ms=${round3(maximum(values))}`,
+    ] }
+  } catch { return unavailable }
+}
+/** Read once per observation. An active recorder may be midway through its
+ * next write: only newline-terminated rows belong to this snapshot. Required
+ * ACKs and append groups must all be in that prefix before it can complete. */
+export function readAckBurstDiagnostics(file: string, items: BurstItem[], percentile: Percentile): { lines: string[]; complete: boolean } {
+  try {
+    const bytes = readFileSync(file), end = bytes.lastIndexOf(10)
+    const rows = bytes.subarray(0, end + 1).toString('utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+    return ackBurstDiagnostics(items, rows, percentile)
+  } catch { return ackBurstDiagnostics(items, undefined, percentile) }
+}
+
+interface IoPressure { some: number; full: number }
+function ioPressureTotals(text: string | undefined): IoPressure | undefined {
+  if (!text) return undefined
+  const total = (kind: string) => {
+    const value = text.match(new RegExp(`^${kind} .*?\\btotal=([0-9]+)$`, 'm'))?.[1]
+    return value === undefined ? NaN : Number(value)
+  }
+  const some = total('some'), full = total('full')
+  return Number.isSafeInteger(some) && Number.isSafeInteger(full) ? { some, full } : undefined
+}
+export function ackBurstPressureDelta(source: 'host' | 'container', before: string | undefined, after: string | undefined): string {
+  const a = ioPressureTotals(before), b = ioPressureTotals(after)
+  const prefix = `recorded: ack-burst io-pressure source=${source}`
+  return !a || !b || b.some < a.some || b.full < a.full ? `${prefix} unavailable`
+    : `${prefix} some_delta_us=${b.some - a.some} full_delta_us=${b.full - a.full}`
+}
+const ACK_BURST_PRESSURE_PATHS = { host: '/proc/pressure/io', container: '/sys/fs/cgroup/io.pressure' }
+function pressureSnapshot(file: string): Record<string, string | undefined> {
+  try { return JSON.parse(readFileSync(file, 'utf8')) } catch { return {} }
+}
+function captureAckBurstPressure(file: string, before?: string): void {
+  const snapshot: Record<string, string | undefined> = {}
+  for (const [source, path] of Object.entries(ACK_BURST_PRESSURE_PATHS)) {
+    try { snapshot[source] = readFileSync(path, 'utf8') } catch { /* reported explicitly below */ }
+    if (!ioPressureTotals(snapshot[source])) console.log(`recorded: ack-burst io-pressure source=${source} unavailable`)
+  }
+  writeFileSync(file, JSON.stringify(snapshot))
+  if (before) {
+    const a = pressureSnapshot(before)
+    for (const source of ['host', 'container'] as const) console.log(ackBurstPressureDelta(source, a[source], snapshot[source]))
+  }
+}
+async function ackBurstDiagnosticCommand(args: string[]): Promise<number> {
+  countArgs(args, 3)
+  const [file, submitted, key] = args
+  const items = jsonl(submitted)?.map(row => ({ key, phase: 'roots', channel: row.channel, ts: row.ts, sender: '' }))
+  const { percentile } = await import('./transcript-receipts.ts')
+  const observed = readAckBurstDiagnostics(file, items ?? [], percentile)
+  for (const line of observed.lines) console.log(line)
+  return observed.complete ? 0 : 1
 }
 
 async function membershipAckObservation(c: Context, args: string[]): Promise<Result[]> {
@@ -3435,6 +3518,11 @@ async function memberCpuCommand(args: string[]): Promise<number> {
 async function main(args: string[]): Promise<number> {
   if (!existsSync('/etc/cscb-ci-image')) { console.error('FAIL: sr8-evidence requires the CI image'); return 2 }
   const command = args.shift()
+  if (command === 'ack-burst-pressure') {
+    if (args.length !== 1 && args.length !== 2) throw new Error('usage: ack-burst-pressure')
+    captureAckBurstPressure(args[0], args[1]); return 0
+  }
+  if (command === 'ack-burst-diagnostics') return ackBurstDiagnosticCommand(args)
   if (command === 'member-cpu') return memberCpuCommand(args)
   if (command === 'config') { await config(args); return 0 }
   if (command === 'seed') { await seed(args); return 0 }
