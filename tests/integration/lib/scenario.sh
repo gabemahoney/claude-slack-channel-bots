@@ -514,14 +514,16 @@
 #   the standard path to check)
 #   install_ad_shim [<step>]           put the binary installed at the standard path behind the shim:
 #                                      it is copied to <standard path>.real, then the shim is renamed
-#                                      over the standard path (which so always holds the binary or
-#                                      the shim); fails when the standard path is missing, a symlink
-#                                      or already the shim
+#                                      over the standard path. Accepts a regular binary or a link
+#                                      resolving to the same executable name in the scenario's
+#                                      versions/<64 lowercase hex>/ store; never changes its target,
+#                                      current or layout metadata. Missing, dangling, out-of-layout
+#                                      and shim links fail, as does an entry already holding the shim
 #   install_ad_admin_shim [<step>]     the same for the agent-director-admin installed at the admin
 #                                      path
 #   reshim_ad [<step>]                 the re-shim after any install.sh run (the harness's or a
 #                                      runbook's own install command): `install_ad_shim`, then
-#                                      `install_ad_admin_shim` when a file is at the admin path
+#                                      `install_ad_admin_shim` when a file or link is at the admin path
 #   install_ad_release [<step>]        run the release's install.sh in the scenario HOME
 #                                      (`--binary <release binary> --admin-binary <release
 #                                      agent-director-admin> --no-symlink --no-hooks`, stdin from
@@ -576,7 +578,7 @@
 #                                      the step fails; then both checks
 #   check_ad_shim [<step>]             fail unless the standard path holds a regular file, not a
 #                                      symlink, executable and carrying the shim's marker, with an
-#                                      executable binary beside it that is not the shim
+#                                      executable regular binary copy beside it that is not the shim
 #   check_ad_admin_shim [<step>]       the same check at the admin path
 #
 #   Harness agent-director calls (fmk mode; both guards first; run the standard path, the shim)
@@ -2842,7 +2844,8 @@ _scenario_place() {
 
 # _scenario_check_shim_at <path> <step>: fail unless <path> holds a regular
 # file, not a symlink, carrying the shim's marker and executable, with an
-# executable regular file that is not the shim at <path>.real.
+# executable regular-file copy that is not the shim at <path>.real. This is
+# the post-shim shape for both regular-file and versioned-link installs.
 _scenario_check_shim_at() {
     local path="$1" step="$2"
     local real="${path}.real"
@@ -2871,19 +2874,41 @@ check_ad_admin_shim() {
     _scenario_check_shim_at "${SCENARIO_AD_ROOT}/admin/agent-director-admin" "${step}"
 }
 
-# _scenario_shim_over <path> <step>: put the binary installed at <path>
-# behind the shim. The caller has run both guards.
+# _scenario_shim_over <path> <step>: copy the installed binary behind the
+# shim, accepting regular files and validated version-store links. Only the
+# entry and .real change; versions/, current and layout metadata stay intact.
+# The caller has run both guards.
 _scenario_shim_over() {
-    local path="$1" step="$2"
+    local path="$1" step="$2" resolved ad_root scenario_root version
     [[ -f "${SCENARIO_AD_SHIM_SRC}" ]] && _scenario_is_shim "${SCENARIO_AD_SHIM_SRC}" \
         || fail "${step}: the shim ${SCENARIO_AD_SHIM_SRC} is missing or carries no marker"
     [[ -e "${path}" || -L "${path}" ]] || fail "${step}: no binary installed at ${path}"
-    [[ ! -L "${path}" ]] || fail "${step}: ${path} is a symlink, not an installed binary"
+    if [[ -L "${path}" ]]; then
+        resolved="$(realpath -e -- "${path}" 2> /dev/null)" \
+            || fail "${step}: ${path} is a dangling or unresolvable symlink"
+        [[ -f "${resolved}" && -x "${resolved}" ]] \
+            || fail "${step}: symlink target for ${path} is not a regular executable file"
+        [[ "${resolved##*/}" == "${path##*/}" ]] \
+            || fail "${step}: symlink target basename does not match ${path}"
+        ad_root="$(realpath -e -- "${SCENARIO_AD_ROOT}" 2> /dev/null)" \
+            || fail "${step}: could not resolve SCENARIO_AD_ROOT"
+        scenario_root="$(realpath -e -- "${SCENARIO_ROOT}" 2> /dev/null)" \
+            || fail "${step}: could not resolve SCENARIO_ROOT"
+        [[ "${ad_root}" == "${scenario_root}"/* && "${resolved}" == "${scenario_root}"/* ]] \
+            || fail "${step}: symlink target for ${path} is outside SCENARIO_ROOT"
+        version="${resolved%/*}"
+        version="${version#"${ad_root}/versions/"}"
+        [[ "${resolved%/*}" == "${ad_root}/versions/${version}" && "${version}" =~ ^[0-9a-f]{64}$ ]] \
+            || fail "${step}: symlink target for ${path} is outside the versioned install layout"
+        ! _scenario_is_shim "${resolved}" \
+            || fail "${step}: symlink target for ${path} is the shim itself"
+    fi
     [[ -f "${path}" ]] || fail "${step}: ${path} is not a regular file"
     ! _scenario_is_shim "${path}" || fail "${step}: ${path} is already the shim; no binary to put behind it"
     # Copy the binary to .real, then rename the shim over the standard path:
-    # each is a copy-and-rename, so the standard path always holds the binary
-    # or the shim, and a failure at either leaves the binary in place.
+    # cp follows an accepted link into a regular .real copy; mv replaces the
+    # entry itself, never the immutable target. A failed placement leaves the
+    # installed binary or link at the standard path until the shim is ready.
     _scenario_place "${path}" "${path}.real" "${step}"
     _scenario_place "${SCENARIO_AD_SHIM_SRC}" "${path}" "${step}"
     _scenario_check_shim_at "${path}" "${step}"
@@ -2911,7 +2936,7 @@ reshim_ad() {
     require_scenario_home "${step}"
     install_ad_shim "${step}"
     # install.sh installs agent-director-admin too; 0.10.0 had none.
-    if [[ -e "${SCENARIO_AD_ROOT}/admin/agent-director-admin" ]]; then
+    if [[ -e "${SCENARIO_AD_ROOT}/admin/agent-director-admin" || -L "${SCENARIO_AD_ROOT}/admin/agent-director-admin" ]]; then
         install_ad_admin_shim "${step}: agent-director-admin"
     fi
 }

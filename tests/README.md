@@ -2838,18 +2838,32 @@ The agent-director shim (`fixtures/agent-director-shim.sh`):
   restore runs it after its change. `check_ad_admin_shim` makes the same
   check at the admin path.
 
+Hook commands name the executable behind the shim: `.real` on older AD
+releases, or `versions/<id>/agent-director` on AD 0.19.0 and later. These
+hook calls bypass the shim. The stub maps a versioned hook path back to the
+install's `bin/agent-director-shim.log` when writing its `stop` lines.
+
 Each change to the install goes through one helper:
 
 - `install_ad_shim` puts the binary installed at the standard path behind the
   shim: it copies the binary to `agent-director.real`, then renames the shim
-  over the standard path, so the standard path always holds the binary or the
-  shim. It fails when the standard path is missing, a symlink or already the
-  shim. `install_ad_admin_shim` does the same at the admin path.
-- `install.sh` replaces whatever is at the standard path with its binary, so
+  over the standard path. A link is accepted only when `realpath -e` resolves
+  to a regular executable of the same basename inside the scenario's
+  `<resolved AD root>/versions/<64 lowercase hex>/` directory and the target
+  is not the shim. The `.real` copy stays a regular file; the versioned
+  target, `current` and layout metadata are only read. Missing, dangling,
+  out-of-layout and shim links fail with a reason and keep their entry;
+  an entry already holding the shim also fails. `install_ad_admin_shim`
+  does the same at the admin path.
+- `install.sh` leaves a regular binary or a versioned link at each entry, so
   every `install.sh` run is followed by `reshim_ad`, which puts the shim back
   at the standard path, and at the admin path when agent-director-admin is
   installed, and re-checks it. `install_ad_release` does this itself; a
   runbook step that runs its own install command calls `reshim_ad` after it.
+  A dangling admin link is checked and refused too. Test 0's
+  `versioned_reshim` leg builds a private versioned runtime/admin fixture
+  from the image's release artifacts, so both the 0.18.8 base and candidate
+  images exercise re-shimming this layout.
 - `swap_ad_binary <release|0.10.0|<abs-path>>` replaces only the binary behind
   the shim at the standard path (the release's, 0.10.0's, or a stand-in
   file), checking the shim before and after; agent-director-admin stays as

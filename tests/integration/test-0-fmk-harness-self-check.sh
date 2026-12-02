@@ -1302,6 +1302,34 @@ leg_shim_check() {
     expect_fails_in_home "${step}" "${home}" "does not carry the shim's marker" check_ad_shim
 }
 
+leg_versioned_reshim() {
+    local step="versioned re-shim" home="${SCENARIO_ROOT}/home-versioned-reshim" root version
+    version=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    root="${home}/.config/agent-director"
+    mkdir -p "${root}/versions/${version}" "${root}/bin" "${root}/admin"
+    # Build a private fixture even on the pre-versioned base image. Never
+    # change the scenario's active install or the image's release artifacts.
+    cp -- "${SCENARIO_RELEASE_BIN}" "${root}/versions/${version}/agent-director"
+    cp -- "${SCENARIO_RELEASE_ADMIN}" "${root}/versions/${version}/agent-director-admin"
+    chmod 0755 "${root}/versions/${version}/agent-director" "${root}/versions/${version}/agent-director-admin"
+    ln -s -- "versions/${version}" "${root}/current"
+    ln -s -- ../current/agent-director "${root}/bin/agent-director"
+    ln -s -- ../current/agent-director-admin "${root}/admin/agent-director-admin"
+    (
+        export HOME="${home}"
+        _scenario_ad_contract release
+        reshim_ad "${step}"
+        check_ad_shim "${step}: runtime"
+        check_ad_admin_shim "${step}: admin"
+    ) || fail "${step}: versioned runtime or admin re-shim failed"
+    cmp -s -- "${root}/bin/agent-director.real" "${root}/versions/${version}/agent-director" \
+        || fail "${step}: runtime copy differs from its versioned target"
+    cmp -s -- "${root}/admin/agent-director-admin.real" "${root}/versions/${version}/agent-director-admin" \
+        || fail "${step}: admin copy differs from its versioned target"
+    [[ "$(readlink -- "${root}/current")" == "versions/${version}" ]] \
+        || fail "${step}: current link changed"
+}
+
 leg_tmux_shim_log() {
     local step="tmux shim log" session="t0-shim-log" before t_before t_after got mine=()
     local want=(new-session -d -P -F '#{session_name}' -s "${session}" -e "T0_SHIM_WORDS=a b" -- sleep 600)
@@ -4134,6 +4162,7 @@ LEGS=(
     store_rows
     guard_refusals
     shim_check
+    versioned_reshim
     tmux_shim_log
     fail_kill
     fail_kill_targets

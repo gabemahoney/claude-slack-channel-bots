@@ -107,7 +107,7 @@ import { pathToFileURL } from 'node:url'
 import { Client as MCPClient } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import ts from 'typescript'
@@ -2166,6 +2166,97 @@ printf 'RESULT=%s' "$?"`, ['jq'])
     expect(output).toContain(mode === 'matching-session' ? 'RESULT=0' : 'RESULT=1')
   })
   const shimHelpers = ['_scenario_ad_contract', '_scenario_is_shim', '_scenario_check_shim_at', 'check_ad_shim'].map((name) => helper(name)).join('\n')
+  const reshimHelpers = ['_scenario_place', '_scenario_is_shim', '_scenario_check_shim_at', '_scenario_shim_over', 'install_ad_shim', 'install_ad_admin_shim', 'reshim_ad'].map(name => helper(name)).join('\n')
+  const versionId = 'a1'.repeat(32)
+  const reShimFixture = (versioned: boolean) => {
+    const root = join(home, 'scenario')
+    const adRoot = join(root, 'home/.config/agent-director')
+    const versionDir = join(adRoot, 'versions', versionId)
+    mkdirSync(versionDir, { recursive: true })
+    mkdirSync(join(adRoot, 'bin'))
+    mkdirSync(join(adRoot, 'admin'))
+    const shim = join(root, 'shim-source')
+    writeFileSync(shim, '# inert fixture shim\nexit 97\n', { mode: 0o755 })
+    writeFileSync(join(root, 'agent-director-unresponsive.json'), '{}')
+    symlinkSync(`versions/${versionId}`, join(adRoot, 'current'))
+    const entries = ['bin/agent-director', 'admin/agent-director-admin'].map(relative => {
+      const name = relative.split('/').at(-1)!
+      const target = join(versionDir, name)
+      const entry = join(adRoot, relative)
+      writeFileSync(target, `# inert ${name}\nexit 98\n`, { mode: 0o755 })
+      if (versioned) symlinkSync(`../current/${name}`, entry)
+      else copyFileSync(target, entry)
+      return { entry, target }
+    })
+    const code = `${reshimHelpers}
+require_ci_image() { :; }
+require_scenario_home() { :; }
+fail() { printf 'REFUSED: %s\\n' "$*"; exit 1; }
+SCENARIO_ROOT="$HOME/scenario"
+SCENARIO_AD_ROOT="$SCENARIO_ROOT/home/.config/agent-director"
+SCENARIO_AD_SHIM_SRC="$SCENARIO_ROOT/shim-source"
+SCENARIO_AD_SHIM_MARKER='# inert fixture shim'
+SCENARIO_FIXTURES="$SCENARIO_ROOT"
+(reshim_ad fixture)
+printf 'RESULT=%s' "$?"`
+    return { root, adRoot, versionDir, shim, entries, code }
+  }
+  const immutableFile = (path: string) => ({ bytes: readFileSync(path, 'utf8'), mode: lstatSync(path).mode, inode: lstatSync(path).ino })
+  const reshimTools = ['cp', 'chmod', 'mv', 'mktemp', 'dirname', 'realpath', 'grep']
+  test.each([true, false])('re-shim preserves installed bytes and immutable layout (versioned=%s)', versioned => {
+    const fixture = reShimFixture(versioned)
+    const before = fixture.entries.map(({ target }) => immutableFile(target))
+    const current = join(fixture.adRoot, 'current')
+    const currentInode = lstatSync(current).ino
+    expect(shell(fixture.code, reshimTools)).toBe('RESULT=0')
+    for (const [index, { entry, target }] of fixture.entries.entries()) {
+      expect(lstatSync(entry).isFile()).toBe(true)
+      expect(lstatSync(entry).isSymbolicLink()).toBe(false)
+      expect(readFileSync(entry, 'utf8')).toBe(readFileSync(fixture.shim, 'utf8'))
+      expect(lstatSync(`${entry}.real`).isFile()).toBe(true)
+      expect(lstatSync(`${entry}.real`).isSymbolicLink()).toBe(false)
+      expect(readFileSync(`${entry}.real`)).toEqual(readFileSync(target))
+      expect(immutableFile(target)).toEqual(before[index])
+    }
+    expect(readdirSync(fixture.versionDir).sort()).toEqual(['agent-director', 'agent-director-admin'])
+    expect(readlinkSync(current)).toBe(`versions/${versionId}`)
+    expect(lstatSync(current).ino).toBe(currentInode)
+  })
+  test.each(['runtime', 'admin'].flatMap(entry => [
+    ['dangling', 'dangling or unresolvable symlink'],
+    ['outside-version', 'outside the versioned install layout'],
+    ['shim', 'is the shim itself'],
+    ['outside-scenario', 'outside SCENARIO_ROOT'],
+    ['wrong-basename', 'basename does not match'],
+    ['not-executable', 'not a regular executable file'],
+    ['invalid-version', 'outside the versioned install layout'],
+  ].map(([mode, reason]) => [entry, mode, reason])))('re-shim refuses %s %s link without replacing it', (entryKind, mode, reason) => {
+    const fixture = reShimFixture(true)
+    const { entry, target } = fixture.entries[entryKind === 'runtime' ? 0 : 1]!
+    const name = entry.split('/').at(-1)!
+    let destination = target
+    if (mode === 'dangling') destination = join(fixture.adRoot, 'missing', name)
+    if (mode === 'outside-version') destination = join(fixture.adRoot, 'other', name)
+    if (mode === 'outside-scenario') destination = join(home, 'outside', name)
+    if (mode === 'wrong-basename') destination = join(fixture.versionDir, 'other-name')
+    if (mode === 'invalid-version') destination = join(fixture.adRoot, 'versions', 'A'.repeat(64), name)
+    if (destination !== target && mode !== 'dangling') {
+      mkdirSync(dirname(destination), { recursive: true })
+      copyFileSync(target, destination)
+    }
+    if (mode === 'shim') copyFileSync(fixture.shim, destination)
+    if (mode === 'not-executable') chmodSync(destination, 0o644)
+    rmSync(entry)
+    symlinkSync(destination, entry)
+    const before = mode === 'dangling' ? undefined : immutableFile(destination)
+    const output = shell(fixture.code, reshimTools)
+    expect(output).toContain(reason!)
+    expect(output).toContain('RESULT=1')
+    expect(lstatSync(entry).isSymbolicLink()).toBe(true)
+    expect(readlinkSync(entry)).toBe(destination)
+    expect(existsSync(`${entry}.real`)).toBe(false)
+    if (before) expect(immutableFile(destination)).toEqual(before)
+  })
   const fixturePrelude = `${shimHelpers}
 ${helper('expect_fails_in_home', selfCheck)}
 require_ci_image() { :; }
@@ -2178,6 +2269,45 @@ SCENARIO_AD_SHIM_SRC="$HOME/shim-source"
 SCENARIO_RELEASE_BIN="$HOME/inert-binary"
 printf '%s\\n' "$SCENARIO_AD_SHIM_MARKER" 'exit 97' > "$SCENARIO_AD_SHIM_SRC"
 printf '%s\\n' 'exit 98' > "$SCENARIO_RELEASE_BIN"`
+  test('versioned re-shim self-check uses an alternate HOME for both entries', () => {
+    const output = shell(`${fixturePrelude}
+${reshimHelpers}
+${helper('check_ad_admin_shim')}
+${helper('leg_versioned_reshim', selfCheck)}
+SCENARIO_RELEASE_ADMIN="$HOME/inert-admin"
+SCENARIO_FIXTURES="$HOME"
+printf '%s\\n' 'exit 96' > "$SCENARIO_RELEASE_ADMIN"
+printf '{}' > "$HOME/agent-director-unresponsive.json"
+_scenario_ad_contract release
+original_root="$SCENARIO_AD_ROOT"
+leg_versioned_reshim
+[[ "$SCENARIO_AD_ROOT" == "$original_root" ]] || exit 2
+printf 'RESULT=0'`, [...reshimTools, 'mkdir', 'ln', 'cmp', 'readlink'])
+    expect(output).toBe('RESULT=0')
+  })
+  test.each(['versioned', 'regular', 'legacy', 'invalid-version', 'unrelated-root', 'bare'])('stub stop line finds the shim log for %s hook paths', mode => {
+    const relativeRoot = 'scenario space/home/.config/agent-director'
+    const relativeBin = mode === 'versioned' ? `${relativeRoot}/versions/${versionId}/agent-director`
+      : mode === 'invalid-version' ? `${relativeRoot}/versions/${'A'.repeat(64)}/agent-director`
+      : mode === 'unrelated-root' ? `scenario/other/versions/${versionId}/agent-director`
+      : mode === 'legacy' ? 'scenario/home/.agent-director/bin/agent-director.real'
+      : mode === 'bare' ? 'agent-director' : `${relativeRoot}/bin/agent-director.real`
+    const relativeLog = mode === 'versioned' ? `${relativeRoot}/bin/agent-director-shim.log`
+      : `${dirname(relativeBin)}/agent-director-shim.log`
+    const log = join(home, relativeLog)
+    mkdirSync(dirname(log), { recursive: true })
+    writeFileSync(log, '')
+    shell(`${helper('write_stop_line', worker)}
+STATUS_BIN=${mode === 'bare' ? 'agent-director' : `"$HOME/${relativeBin}"`}
+write_stop_line fixture-instance fixture-reason 2> "$HOME/fallback.log"`)
+    const actual = readFileSync(mode === 'bare' ? join(home, 'fallback.log') : log, 'utf8')
+    expect(actual).toMatch(/^stop\t[^\n]+\n$/)
+    expect(actual.split('\t')).toHaveLength(6)
+    expect(actual).toContain('fixture-instance: fixture-reason')
+    if (mode === 'bare') expect(readFileSync(log, 'utf8')).toBe('')
+    else expect(readFileSync(join(home, 'fallback.log'), 'utf8')).toBe('')
+    assertNoLeak(actual)
+  })
   test('shim self-check checks and rejects corruption in its alternate HOME', () => {
     const output = shell(`${fixturePrelude}
 ${helper('leg_shim_check', selfCheck)}

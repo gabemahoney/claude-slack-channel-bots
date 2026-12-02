@@ -451,7 +451,11 @@ write_stop_line() {
     printf -v line 'stop\t%s\t%s\t%s\t%s\t%s' \
         "${EPOCHREALTIME/,/.}" "$$" "${PPID}" "${parent}" "${words}"
     log=""
-    if [[ "${STATUS_BIN}" == */* ]]; then
+    # Versioned AD captures its immutable executable in hook commands. The
+    # harness log still lives beside the entry shim in bin/.
+    if [[ "${STATUS_BIN}" =~ ^(.*/\.config/agent-director)/versions/[0-9a-f]{64}/agent-director$ ]]; then
+        log="${BASH_REMATCH[1]}/bin/agent-director-shim.log"
+    elif [[ "${STATUS_BIN}" == */* ]]; then
         log="${STATUS_BIN%/*}/agent-director-shim.log"
     fi
     if [[ -n "${log}" && -f "${log}" ]] \
