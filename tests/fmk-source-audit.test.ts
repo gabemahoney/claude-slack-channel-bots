@@ -2289,6 +2289,27 @@ _scenario_delete_pid_exited 999999991 unrecorded fixture-ns
 printf 'RESULT=%s' "$?"`)
     expect(output).toBe(`RESULT=${exited ? 0 : 1}`)
   })
+  // Without a UTF-8 client, tmux 3.2a sanitizes controls in formatted
+  // records to underscores. Record-separating newlines are still emitted.
+  const tmuxFormatTabFindings = (source: string) => [...source.matchAll(/'[^'\n]*'|"(?:\\.|[^"\\\n])*"/g)]
+    .filter(match => match[0].includes('#{') && /\\t|\t/.test(match[0]))
+    .map(match => source.slice(0, match.index).split('\n').length)
+  test('tmux format strings in integration libraries and scenarios contain no tab delimiter', () => {
+    const integration = join(import.meta.dir, 'integration')
+    const files = (readdirSync(integration, { recursive: true }) as string[])
+      .filter(file => /^(?:lib\/[^/]+|test-[^/]+)\.sh$/.test(file))
+    expect(files).toContain('lib/scenario.sh')
+    const findings = files.flatMap(file => tmuxFormatTabFindings(readFileSync(join(integration, file), 'utf8'))
+      .map(line => `${file}:${line}: tab in tmux format`))
+    expect(findings).toEqual([])
+  })
+  test('tmux format tab guard catches ANSI-C and literal tabs without rejecting unrelated TSV', () => {
+    expect(tmuxFormatTabFindings("tmux list-panes -F $'#{session_id}\\t#{pane_id}'")).toEqual([1])
+    expect(tmuxFormatTabFindings("tmux display-message -p '#{pane_id}\t#{pane_pid}'")).toEqual([1])
+    expect(tmuxFormatTabFindings('out="$(tmux display-message -p $\'#{pane_id}\\t#{pane_pid}\')"')).toEqual([1])
+    expect(tmuxFormatTabFindings("tmux list-panes -F '#{session_id} #{pane_id} #{pane_pid} #{@ad_pane}'")).toEqual([])
+    expect(tmuxFormatTabFindings("IFS=$'\\t' read -r pid start; printf '%s\\t%s' pid start")).toEqual([])
+  })
   const shimHelpers = ['_scenario_ad_contract', '_scenario_is_shim', '_scenario_check_shim_at', 'check_ad_shim'].map((name) => helper(name)).join('\n')
   test.each([
     ['covered', true], ['uncovered', true], ['old-release', true], ['already-exited', true],
@@ -2353,26 +2374,36 @@ _scenario_tmux() {
     case "$1" in
         list-sessions)
             [[ "$MODE" != already-exited ]] || return 0
-            printf '$4\\t'; fixture_owner; printf '\\n' ;;
+            fixture_format "\${@: -1}" '$4' '%8' 999999991 ;;
         list-panes)
             if [[ "$*" == *' -a '* ]]; then
                 [[ "$MODE" != already-exited ]] || return 0
-                if [[ "$MODE" == no-pane ]]; then printf '$9\\t%%9\\t999999999\\t'; fixture_pane_label
-                else printf '$4\\t%%8\\t999999991\\t'; fixture_pane_label; fi
-                printf '\\n'
-                if [[ "$MODE" == duplicate-pane ]]; then printf '$5\\t%%8\\t999999991\\t'; fixture_pane_label; printf '\\n'; fi
-            else printf '%%8 %s %%8\\n' "$TOKEN"; fi ;;
+                if [[ "$MODE" == no-pane ]]; then fixture_format "\${@: -1}" '$9' '%9' 999999999
+                else fixture_format "\${@: -1}" '$4' '%8' 999999991; fi
+                if [[ "$MODE" == duplicate-pane ]]; then fixture_format "\${@: -1}" '$5' '%8' 999999991; fi
+            else fixture_format "\${@: -1}" '$4' '%8' 999999991; fi ;;
         show-options) if [[ "$*" == *'-p '* ]]; then fixture_pane_label; else fixture_owner; fi ;;
         display-message)
-            if [[ "$*" == *'#{session_id}'* ]]; then printf '$4\\t%%8\\t999999991'
+            if [[ "$*" == *'#{session_id}'* ]]; then fixture_format "\${@: -1}" '$4' '%8' 999999991
             elif [[ "$*" == *'#{pane_pid}'* && "$*" == *'#{pane_id}'* ]]; then
                 [[ "$MODE" == shared-pane ]] || return 1
-                printf '%%8\\t999999991\\t'; fixture_pane_label
-            elif [[ "$*" == *'#{pane_pid}'* ]]; then printf '999999991'
-            elif [[ "$MODE" == shared-pane ]]; then printf '%%8 %s %%8' "$TOKEN"; else return 1; fi ;;
+                fixture_format "\${@: -1}" '$4' '%8' 999999991
+            elif [[ "$*" == *'#{pane_pid}'* ]]; then fixture_format "\${@: -1}" '$4' '%8' 999999991
+            elif [[ "$MODE" == shared-pane ]]; then fixture_format "\${@: -1}" '$4' '%8' 999999991; else return 1; fi ;;
         kill-pane) printf 'gone' > "$HOME/life"; printf 'pane-ended\\n' >> "$HOME/events" ;;
         *) exit 9 ;;
     esac
+}
+fixture_format() {
+    local value="$1" owner label
+    owner="$(fixture_owner)"; label="$(fixture_pane_label)"
+    value="\${value//'#{session_id}'/$2}"
+    value="\${value//'#{pane_id}'/$3}"
+    value="\${value//'#{pane_pid}'/$4}"
+    value="\${value//'#{@ad_owner}'/$owner}"
+    value="\${value//'#{@ad_pane}'/$label}"
+    value="\${value//[[:cntrl:]]/_}"
+    printf '%s\\n' "$value"
 }
 fixture_owner() {
     case "$MODE" in

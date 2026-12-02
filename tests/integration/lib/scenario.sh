@@ -4707,9 +4707,9 @@ ad_delete_unusable_row() {
     got="${got//$'\t'/$'\x1f'}"
     IFS=$'\x1f' read -r recorded_pane recorded_pid recorded_start <<< "${got}"
     if ! _scenario_delete_pid_exited "${recorded_pid}" "${recorded_start}"; then
-        panes="$(_scenario_tmux list-panes -a -F $'#{session_id}\t#{pane_id}\t#{pane_pid}\t#{@ad_pane}')" \
+        panes="$(_scenario_tmux list-panes -a -F '#{session_id} #{pane_id} #{pane_pid} #{@ad_pane}')" \
             || fail "${step}: could not list the scenario's panes: $(_scenario_tmux_err)"
-        while IFS=$'\t' read -r sid listed_pane listed_pid pane_label; do
+        while read -r sid listed_pane listed_pid pane_label; do
             [[ -n "${sid}" ]] || continue
             [[ "${sid}" =~ ^\$[0-9]+$ ]] || fail "${step}: invalid session id in the pane listing"
             # Read this session's option directly, avoiding format option shadowing.
@@ -4742,9 +4742,9 @@ ad_delete_unusable_row() {
             before="$(_scenario_row_json "${step}" "${id}")" || exit 1
         else
             if [[ -n "${found}" ]]; then
-                got="$(_scenario_tmux display-message -p -t "${pane}" $'#{session_id}\t#{pane_id}\t#{pane_pid}')" \
+                got="$(_scenario_tmux display-message -p -t "${pane}" '#{session_id} #{pane_id} #{pane_pid}')" \
                     || fail "${step}: could not recheck the matched pane"
-                [[ "${got}" == "${found}"$'\t'"${pane}"$'\t'"${pane_pid}" && "$(_scenario_proc_starttime "${pane_pid}")" == "${pane_start}" ]] \
+                [[ "${got}" == "${found} ${pane} ${pane_pid}" && "$(_scenario_proc_starttime "${pane_pid}")" == "${pane_start}" ]] \
                     || fail "${step}: matched pane identity changed before ending its session"
                 owner="$(_scenario_tmux show-options -qv -t "${found}" @ad_owner)" || fail "${step}: could not recheck the session's owner"
                 pane_label="$(_scenario_tmux show-options -p -qv -t "${pane}" @ad_pane)" || fail "${step}: could not recheck the pane's label"
@@ -4753,8 +4753,8 @@ ad_delete_unusable_row() {
                 session_ended=yes
                 # A shared window can survive its session. End only the pane
                 # still running the exact captured worker process identity.
-                if got="$(_scenario_tmux display-message -p -t "${pane}" $'#{pane_id}\t#{pane_pid}\t#{@ad_pane}')"; then
-                    IFS=$'\t' read -r listed_pane listed_pid pane_label <<< "${got}"
+                if got="$(_scenario_tmux display-message -p -t "${pane}" '#{pane_id} #{pane_pid} #{@ad_pane}')"; then
+                    read -r listed_pane listed_pid pane_label <<< "${got}"
                     [[ "${listed_pane}" == "${pane}" && "${listed_pid}" == "${pane_pid}" && "$(_scenario_proc_starttime "${listed_pid}")" == "${pane_start}" ]] \
                         || fail "${step}: surviving pane process identity changed"
                     _scenario_delete_check_labels "${step}" "${id}" "${store}" "${token}" "${found}" "${pane}" "${owner}" "${pane_label}"

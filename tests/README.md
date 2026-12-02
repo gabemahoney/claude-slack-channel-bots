@@ -4329,6 +4329,7 @@ than the session's creation.
   the base release skip that control because their delete is unconditional.
   It finds exactly one session on the scenario server by the row's pane id,
   PID and live start identity, reading each session's owner option directly.
+  Tmux format records use spaces, with the free-text pane label last, so control-character sanitizing cannot change the delimiter.
   Foreign instance/store or pane labels refuse; absent labels and token
   differences print expected/actual labels. A live worker with no unique
   matching session fails immediately with all pane/owner metadata. It
