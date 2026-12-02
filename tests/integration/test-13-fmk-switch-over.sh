@@ -527,14 +527,17 @@ persona_slack_traffic() {
 }
 
 # check_pending_samples: over the sampler's samples, fail unless each exited
-# 0 with a spawns array, and every row a sample shows has state pending and a
-# launch_started_at. Sets SAMPLES (how many) and SEEN_PENDING (instance id to
-# how many samples showed it).
+# 0 with a spawns array, and every row still pending has a launch_started_at.
+# AD caller-contract.md:110-113: list returns its fixed selection after recovery,
+# so rows in other states have moved on; skip and count those sightings.
+# Sets SAMPLES, MOVED_ON (row sightings) and SEEN_PENDING (pending sightings by id).
 declare -A SEEN_PENDING=()
 SAMPLES=0
+MOVED_ON=0
 check_pending_samples() {
-    local at from to rc n out bad id
+    local at from to rc n out bad id moved
     SAMPLES=0
+    MOVED_ON=0
     SEEN_PENDING=()
     for at in "${PENDING_SAMPLES}"/*.at; do
         [[ -f "${at}" ]] || continue
@@ -545,14 +548,17 @@ check_pending_samples() {
         (( rc == 0 )) || fail "step 10: the pending sample ${n} (agent-director list --state pending) exited ${rc}: $(head -c 300 "${PENDING_SAMPLES}/${n}.err")"
         jq -e '.spawns | type == "array"' "${out}" > /dev/null 2>&1 \
             || fail "step 10: the pending sample ${n} printed no spawns array: $(head -c 300 "${out}")"
-        bad="$(jq -r '[.spawns[] | select(.state != "pending" or (.launch_started_at // null) == null)
+        bad="$(jq -r '[.spawns[] | select(.state == "pending" and (.launch_started_at // null) == null)
             | "\(.instance_id) (\(.state), launch_started_at \(.launch_started_at // "none"))"] | join(", ")' "${out}")" \
             || fail "step 10: could not read the pending sample ${n}"
-        [[ -z "${bad}" ]] || fail "step 10: the pending sample ${n} (${from} to ${to}) shows row(s) not pending with a launch_started_at: ${bad}"
+        [[ -z "${bad}" ]] || fail "step 10: the pending sample ${n} (${from} to ${to}) shows pending row(s) without a launch_started_at: ${bad}"
+        moved="$(jq '[.spawns[] | select(.state != "pending")] | length' "${out}")" \
+            || fail "step 10: could not count moved-on rows in the pending sample ${n}"
+        MOVED_ON=$(( MOVED_ON + moved ))
         while IFS= read -r id; do
             [[ -n "${id}" ]] || continue
             SEEN_PENDING["${id}"]=$(( ${SEEN_PENDING[${id}]:-0} + 1 ))
-        done < <(jq -r '.spawns[].instance_id' "${out}")
+        done < <(jq -r '.spawns[] | select(.state == "pending") | .instance_id' "${out}")
         SAMPLES=$(( SAMPLES + 1 ))
     done
     (( SAMPLES > 0 )) || fail "step 10: the pending sampler took no sample"
@@ -583,21 +589,24 @@ trail_fresh_pending() {
     [[ "${a}" == pending && "${b}" == waiting && "${c}" == SessionStart ]] \
         || fail "step 10: row ${id}'s first state transition in the trail after the start (${ts}) is ${a} to ${b} by ${c}, not pending to waiting by SessionStart"
     (( keys == 0 )) || fail "step 10: the trail records ${keys} automatic pending startup key call(s) of ${id}"
-    TRAIL_WAITING_US="$(date -u -d "${ts}" +%s%6N)" || fail "step 10: invalid SessionStart transition time ${ts}"
     TRAIL_NOTE="no startup keys; first AD state transition moves pending to waiting by SessionStart at ${ts}"
 }
 
+# Bracket the interior by pending observations: earliest sample end to latest
+# sample start. A lone sighting gives no interior. The trail event is emitted
+# after the state commit, so its timestamp cannot bound this interval.
 samples_inside_pending() {
     local id="$1" at n from to rc
     PENDING_FROM_US=""
-    PENDING_TO_US="${TRAIL_WAITING_US}"
+    PENDING_TO_US=""
     for at in "${PENDING_SAMPLES}"/*.at; do
         [[ -f "${at}" ]] || continue
         n="${at##*/}"
         n="${n%.at}"
-        if jq -e --arg id "${id}" 'any(.spawns[]; .instance_id == $id)' "${PENDING_SAMPLES}/${n}.out" > /dev/null; then
+        if jq -e --arg id "${id}" 'any(.spawns[]; .instance_id == $id and .state == "pending")' "${PENDING_SAMPLES}/${n}.out" > /dev/null; then
             read -r from to rc < "${at}"
             if [[ -z "${PENDING_FROM_US}" ]] || (( to < PENDING_FROM_US )); then PENDING_FROM_US="${to}"; fi
+            if [[ -z "${PENDING_TO_US}" ]] || (( from > PENDING_TO_US )); then PENDING_TO_US="${from}"; fi
         fi
     done
     [[ -n "${PENDING_FROM_US}" ]] || fail "step 10: no authoritative pending sample for ${id}"
@@ -608,7 +617,7 @@ samples_inside_pending() {
         n="${n%.at}"
         read -r from to rc < "${at}" || fail "step 10: the pending sample ${n} has no times"
         (( from >= PENDING_FROM_US && to <= PENDING_TO_US )) || continue
-        jq -e --arg id "${id}" 'any(.spawns[]; .instance_id == $id)' "${PENDING_SAMPLES}/${n}.out" > /dev/null \
+        jq -e --arg id "${id}" 'any(.spawns[]; .instance_id == $id and .state == "pending")' "${PENDING_SAMPLES}/${n}.out" > /dev/null \
             || fail "step 10: the pending sample ${n} (${from} to ${to}), taken while row ${id} provably read pending, does not show it"
         INSIDE=$(( INSIDE + 1 ))
     done
@@ -1310,10 +1319,10 @@ seen=""
 for id in "${PERSONA_IDS[@]}"; do
     trail_fresh_pending "${id}"
     samples_inside_pending "${id}"
-    seen+="${seen:+; }${id}: seen pending in ${SEEN_PENDING[${id}]:-0}, ${INSIDE} of them taken wholly inside its provable pending stretch (${PENDING_FROM_US} to ${PENDING_TO_US} epoch microseconds)"
+    seen+="${seen:+; }${id}: seen pending in ${SEEN_PENDING[${id}]:-0}, ${INSIDE} sample(s) wholly between its earliest pending sample end (${PENDING_FROM_US}) and latest pending sample start (${PENDING_TO_US} epoch microseconds)"
     record "the trail for row ${id}: ${TRAIL_NOTE}"
 done
-result="every pending row in ${SAMPLES} sample(s) of agent-director list --state pending has a launch_started_at; ${seen}"
+result="every pending row in ${SAMPLES} sample(s) of agent-director list --state pending has a launch_started_at; skipped ${MOVED_ON} moved-on row sighting(s); ${seen}"
 # The post-install check's result goes to the switch-over log, as the runbook
 # says, and nowhere else.
 record "post-install check: ${result}"

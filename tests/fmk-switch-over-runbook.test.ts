@@ -272,6 +272,101 @@ test('test-13 explicitly proves earlier-release provenance before the fresh upgr
   expect(script.slice(resume)).toContain('tag_prompt')
 })
 
+describe('b.knz: test-13 authoritative pending samples', () => {
+  // Run only the sampler checks over synthetic AD replies, never the scenario.
+  const script = readRepoFile(SCRIPT_FILE)
+  const checks = script.slice(script.indexOf('declare -A SEEN_PENDING=()'), script.indexOf('\ntrail_fresh_pending()'))
+  const insideStart = script.indexOf('samples_inside_pending()')
+  const inside = script.slice(insideStart, script.indexOf('\n}\n', insideStart) + 3)
+  if (!checks.startsWith('declare -A') || !inside.endsWith('\n}\n')) throw new Error('pending sample checks not found')
+
+  function runSamples(rows: object[][], commands: string) {
+    const root = mkdtempSync('/tmp/cscb-pending-regression-')
+    try {
+      for (const [index, spawns] of rows.entries()) {
+        const n = index + 1
+        writeFileSync(join(root, `${n}.out`), JSON.stringify({ spawns }))
+        writeFileSync(join(root, `${n}.at`), `${n * 10} ${n * 10 + 1} 0\n`)
+        writeFileSync(join(root, `${n}.err`), '')
+      }
+      return spawnSync('bash', ['-c', [
+        'set -euo pipefail',
+        'PENDING_SAMPLES="$HOME"',
+        'TRAIL_WAITING_US=35',
+        'fail() { printf "FAIL: test-13-fmk-switch-over: %s\\n" "$*" >&2; exit 1; }',
+        checks, inside, commands,
+      ].join('\n')], {
+        env: hostSafeChildEnv(root, { tools: ['bash', 'jq', 'head'], extras: { SLACK_STATE_DIR: join(root, 'state') } }),
+        encoding: 'utf8', timeout: 2000,
+      })
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  }
+
+  const id = 'cscb_t13_bravo'
+  const pending = { instance_id: id, state: 'pending', launch_started_at: '2026-12-02T17:15:48Z' }
+  const moved = { instance_id: id, state: 'waiting' }
+
+  test('moved-on rows pass and only pending sightings count or start the pending stretch', () => {
+    const result = runSamples([[moved], [pending], [pending], [moved]], [
+      'check_pending_samples',
+      `samples_inside_pending ${id}`,
+      'printf "samples=%s pending=%s moved=%s from=%s to=%s inside=%s\\n" "$SAMPLES" "${SEEN_PENDING[cscb_t13_bravo]:-0}" "$MOVED_ON" "$PENDING_FROM_US" "$PENDING_TO_US" "$INSIDE"',
+    ].join('\n'))
+    expect(result.error).toBeUndefined()
+    expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' })
+    expect(result.stdout).toBe('samples=4 pending=2 moved=2 from=21 to=30 inside=0\n')
+  })
+
+  test('a moved-on sample before the trail emission passes with zero interior samples', () => {
+    // Sample 2 ends at 21, before TRAIL_WAITING_US=35. That emission time
+    // can follow the state commit and must not bound the pending interval.
+    const result = runSamples([[pending], [moved]], [
+      'check_pending_samples',
+      `samples_inside_pending ${id}`,
+      'printf "from=%s to=%s inside=%s\\n" "$PENDING_FROM_US" "$PENDING_TO_US" "$INSIDE"',
+    ].join('\n'))
+    expect(result.error).toBeUndefined()
+    expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' })
+    expect(result.stdout).toBe('from=11 to=10 inside=0\n')
+  })
+
+  test('pending observations bracket a valid interior sample', () => {
+    const result = runSamples([[pending], [pending], [pending]], [
+      `samples_inside_pending ${id}`,
+      'printf "from=%s to=%s inside=%s\\n" "$PENDING_FROM_US" "$PENDING_TO_US" "$INSIDE"',
+    ].join('\n'))
+    expect(result.error).toBeUndefined()
+    expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' })
+    expect(result.stdout).toBe('from=11 to=30 inside=1\n')
+  })
+
+  test('a pending row without launch_started_at still fails', () => {
+    const result = runSamples([[{ instance_id: id, state: 'pending' }]], 'check_pending_samples')
+    expect(result.error).toBeUndefined()
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('FAIL: test-13-fmk-switch-over: step 10: the pending sample 1')
+    expect(result.stderr).toContain(`${id} (pending, launch_started_at none)`)
+  })
+
+  test('an id seen only as moved-on has no authoritative pending sample', () => {
+    const result = runSamples([[moved]], `samples_inside_pending ${id}`)
+    expect(result.error).toBeUndefined()
+    expect({ status: result.status, stderr: result.stderr }).toEqual({
+      status: 1, stderr: `FAIL: test-13-fmk-switch-over: step 10: no authoritative pending sample for ${id}\n`,
+    })
+  })
+
+  test.each([['moved-on', [moved]], ['absent', []]] as const)('a %s row cannot satisfy a sample bracketed by pending observations', (_label, middle) => {
+    const result = runSamples([[pending], [...middle], [pending]], `samples_inside_pending ${id}`)
+    expect(result.error).toBeUndefined()
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('the pending sample 2 (20 to 21), taken while row')
+    expect(result.stderr).toContain('does not show it')
+  })
+})
+
 describe('b.92v: test-13 installed content verification', () => {
   // Execute only the real comparison and refusal block over scratch trees.
   // Never source the scenario or run an install, Docker, CSCB or agent-director.
