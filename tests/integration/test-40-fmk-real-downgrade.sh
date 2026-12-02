@@ -277,6 +277,24 @@ downgrade_session_finished() {
     real_ad get --instance-id "${DOWNGRADE_INSTANCE}" | jq -e --arg id "${DOWNGRADE_INSTANCE}" \
         '.instance_id == $id and (.state == "ended" or .state == "missing")' > /dev/null
 }
+downgrade_stop_addressed() {
+    local verb calls line i
+    for verb in pause kill; do
+        calls="$(cscb_ad_calls_between "${REFUSAL_END}" - "${verb}" "--instance-id ${DOWNGRADE_INSTANCE}")" || return 1
+        # The selector matches fragments; decode again to require the exact ID,
+        # not a different instance whose name merely starts with this one.
+        while IFS= read -r line; do
+            [[ -n "${line}" ]] || continue
+            _scenario_split_line "${line}"
+            _scenario_decode_words
+            _scenario_ad_verb
+            for i in "${!_L_ARGS[@]}"; do
+                if [[ "${_L_ARGS[i]}" == --instance-id && "${_L_ARGS[i+1]-}" == "${DOWNGRADE_INSTANCE}" ]]; then return 0; fi
+            done
+        done <<< "${calls}"
+    done
+    return 1
+}
 # As the upgrade to this release kept it: no resume_enabled setting.
 KEPT_REFERENCE="${SCENARIO_ROOT}/reference-0.18.0-kept"
 OLD_REFERENCE="${SCENARIO_ROOT}/reference-0.18.0"
@@ -443,7 +461,7 @@ done
 [[ -f "${DOWNGRADE_SNAPSHOT}/config.json.last-applied" ]] || fail 'supported current restore point missing'
 stop_server --stop-bots
 wait_until 30 'explicit stop left the refused session live' downgrade_session_finished
-[[ "$(cscb_ad_count_between "${REFUSAL_END}" - kill)" -ge 1 ]] || fail 'explicit stop never killed the refused session'
+downgrade_stop_addressed || fail 'explicit stop made no CSCB pause or kill for the refused instance'
 PREVIOUS="/opt/claude-slack-channel-bots-0.18.0/claude-slack-channel-bots-0.18.0.tgz"
 [[ -f "${PREVIOUS}" ]] || fail 'previous release tarball missing'
 INSTALL="${SCENARIO_ROOT}/downgrade-install"

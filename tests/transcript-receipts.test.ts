@@ -6,19 +6,20 @@ import * as fs from 'node:fs'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { createDeliveryQueue, type AcceptedInput, type QueueItem } from '../src/delivery-queue.ts'
+import { createDeliveryQueue, QUEUE_KEY_KEEP_MS, type AcceptedInput, type QueueItem } from '../src/delivery-queue.ts'
+import { createDeliveryPreparation } from '../src/delivery-intake.ts'
 import { parseDeliveryTranscriptRecord, receiptTextMatches } from '../src/delivery-receipt.ts'
 import { buildTagParts } from '../src/tag-wrapper.ts'
 import { createReplyReminders, REPLY_REMINDER_TEXT } from '../src/reply-reminder.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
-import { acceptedRecord, deliveredRecord, fixedRecord, injectedInput, sentRecord, slackInput } from './test-helpers/delivery-queue.ts'
+import { acceptedRecord, deliveredRecord, fixedRecord, heldSlackInput, injectedInput, memoryHold, postHold, sentRecord, slackInput } from './test-helpers/delivery-queue.ts'
 import { eligibleChannels, populationChannels, SR8_POPULATION_CHANNEL_COUNT } from './test-helpers/thread-memory.ts'
 import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
 import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { promptEntry } from './test-helpers/working-row-panes.ts'
-import { auditReceipts, deliveryFailureEvidence, jsonLines, readTranscripts, receiptJournal, receiptProgress, threadLatency, threadSampleIntervals, THREAD_N2_MIN_SAMPLES, THREAD_N2_TYPING_MS, THREAD_N2_DELIVERY_MS, workloadItem, workloadItems, type ShimSend, type ThreadLatencyOptions } from './integration/fixtures/transcript-receipts.ts'
+import { auditReceipts, captureReceiptJournal, deliveryFailureEvidence, jsonLines, readTranscripts, receiptJournal, receiptProgress, reportUsage, threadLatency, threadSampleIntervals, THREAD_N2_MIN_SAMPLES, THREAD_N2_TYPING_MS, THREAD_N2_DELIVERY_MS, workloadItem, workloadItems, type ShimSend, type ThreadLatencyOptions } from './integration/fixtures/transcript-receipts.ts'
 import { ADMISSION_ROW_MAX_REQUESTS, checkAc76Admission, connectionVersion, projectAdmissionRow, type AdmissionAdapters, type AdmissionOptions } from './integration/fixtures/ac76-admission.ts'
 import { runFixture, runRealSlice, runTest33Slice, SITE_SLICES, type RealSlice, type Site, type Test33Leg, type Test33Result } from './test-helpers/test33-receipt-boundary.ts'
 
@@ -1250,6 +1251,209 @@ test.each(['readable row', 'row over 1 MB', 'endless row', 'failed read'] as con
     .toBe(mode === 'readable row' ? `${row}\n` : '{}\n')
   expect(readFileSync(h.journal)).toEqual(bytes)
   expect(h.queue.replyReminderItems('alpha')).toHaveLength(1)
+})
+
+/** Test 40's real queue/preparation boundary: an earlier restart, then delivered
+ * and withdrawn holds, pre-tidy capture, startup compaction and refused upkeep.
+ * Only transcript take-ins are synthetic; no native lifecycle is claimed. */
+async function downgradeReceiptFixture(kind: 'memory' | 'post' | 'released', tidy = true, expired = false) {
+  const stateDir = mkdtempSync(join(tmpdir(), 'downgrade-receipts-')), key = 'downgrade'
+  const path = join(stateDir, 'queue', key + '.jsonl'), historyPath = join(stateDir, 'receipt-history', key + '.jsonl')
+  const transcript = join(stateDir, 'session.jsonl'), adapters = { parseDeliveryTranscriptRecord, receiptTextMatches }
+  let at = 1_795_700_000_000, eligible = true, nextTs = 1
+  const now = () => ++at
+  const queues: ReturnType<typeof createDeliveryQueue>[] = [], preparations: ReturnType<typeof createDeliveryPreparation>[] = []
+  cleanups.push(async () => {
+    for (const preparation of preparations) await preparation.stop()
+    for (const queue of queues) await queue.stop()
+    rmSync(stateDir, { recursive: true, force: true })
+  })
+  const open = async () => {
+    const queue = createDeliveryQueue({ stateDir, now, canMaintain: () => eligible })
+    queues.push(queue)
+    await queue.start()
+    const preparation = createDeliveryPreparation({ queue, now, clientFor: () => undefined, resolveUserName: async () => 'Human' })
+    preparations.push(preparation)
+    return { queue, preparation }
+  }
+  let { queue, preparation } = await open()
+  const accept = async (input: AcceptedInput) => {
+    const ts = '1795700000.' + String(nextTs++).padStart(6, '0')
+    // Keep an edit identity on the withdrawn item to exercise the entire key.
+    const edited_ts = input.hold ? ts : undefined
+    const result = await queue.accept(key, { ...input, ts, edited_ts, key: { chat_id: input.channel!, ts, edited_ts } })
+    expect(result.status).toBe('accepted')
+    if (result.status !== 'accepted') throw new Error('fixture acceptance failed')
+    return result.seq
+  }
+  const deliver = async (seq: number) => {
+    await preparation.prepare(key, queue.item(key, seq)!)
+    const fixed = queue.item(key, seq)!.fixed!
+    expect(fixed.parts.length).toBeGreaterThan(0)
+    await preparation.prepare(key, queue.item(key, seq)!)
+    for (const [i, text] of fixed.parts.entries()) {
+      const part = i + 1, uuid = `take-${seq}-${part}`
+      await queue.append(key, sentRecord(seq, part, 'text', { part, at: now(), transcript_path: transcript }))
+      appendFileSync(transcript, JSON.stringify({ ...promptEntry(text), uuid, sessionId: 'session', timestamp: new Date(now()).toISOString() }) + '\n')
+      await queue.append(key, deliveredRecord(seq, now(), { part, receipt: { path: transcript, uuid } }))
+    }
+  }
+  const restart = async () => {
+    await preparation.stop(); await queue.stop()
+    captureReceiptJournal(stateDir, key) // The scenario's on_before_start hook.
+    ;({ queue, preparation } = await open())
+    await preparation.recover([key])
+  }
+  expect(await accept(slackInput({ text: 'joined root', via: 'mention' }))).toBe(1)
+  await deliver(1)
+  await queue.observeReplyReminders(key, { state: 'working', session_id: 'session', launch_started_at: 'launch' }, REPLY_REMINDER_TEXT, true, () => true)
+  const reminder = await queue.observeReplyReminders(key, { state: 'waiting', session_id: 'session', launch_started_at: 'launch' }, REPLY_REMINDER_TEXT, true, () => true)
+  expect(reminder.map(item => item.accepted.seq)).toEqual([2])
+  await deliver(2)
+  await restart()
+  expect(await accept(heldSlackInput(postHold(now()), { text: 'released post' }))).toBe(3)
+  await queue.resolveHolds(key, [{ seq: 3, outcome: 'released', at: now() }])
+  await deliver(3)
+  expect(await accept(heldSlackInput(kind === 'post' ? postHold(now()) : memoryHold(now()), { text: 'hold four' }))).toBe(4)
+  await preparation.prepare(key, queue.item(key, 4)!)
+  expect(queue.item(key, 4)!.fixed).toBeUndefined()
+  expect(await accept(heldSlackInput(memoryHold(now()), { text: 'released memory' }))).toBe(5)
+  expect(await accept(heldSlackInput(postHold(now()), { text: 'hold six' }))).toBe(6)
+  await queue.resolveHolds(key, [4, 5, 6].map(seq => ({ seq, outcome: seq === 5 || kind === 'released' ? 'released' : 'withdrawn', at: now() })))
+  for (const seq of kind === 'released' ? [4, 5, 6] : [5]) await deliver(seq)
+  if (kind !== 'released') for (const seq of [4, 6]) {
+    await preparation.prepare(key, queue.item(key, seq)!)
+    expect(queue.item(key, seq)!).toMatchObject({ delivered: false, hold: { state: 'withdrawn' } })
+    expect(queue.item(key, seq)!.fixed).toBeUndefined()
+  }
+  expect(queue.openCount(key)).toBe(0)
+  const full = jsonLines(path)
+  if (tidy) {
+    if (expired) at += QUEUE_KEY_KEEP_MS
+    await restart()
+    const compacted = jsonLines(path)
+    expect(compacted.filter(r => r.compact === 'key').map(r => r.seq)).toEqual(expired ? [] : [1, 3, 4, 5, 6])
+    expect(compacted.some(r => r.hold || r.kind === 'hold-withdrawn' || r.kind === 'released')).toBe(false)
+  }
+  eligible = false
+  const bytes = readFileSync(path)
+  await preparation.reclaim([key]); await queue.compact(key)
+  await preparation.stop(); await queue.stop()
+  expect(readFileSync(path)).toEqual(bytes)
+  const entries = () => readTranscripts([transcript], adapters)
+  return { stateDir, key, path, historyPath, full, transcript, entries, adapters,
+    journal: () => receiptJournal(stateDir, key), usage: () => reportUsage(stateDir, entries(), adapters) }
+}
+const emptyUsage = { duplicates: 0, tokens: { input: 0, output: 0, cache_read: 0, cache_creation: 0 } }
+
+test.each((['memory', 'post'] as const).flatMap(kind => [false, true].flatMap(expired =>
+  (['journal', 'usage'] as const).map(reader => ({ kind, expired, reader })))))('Test 40 compacted $kind withdrawal: $reader, expired key=$expired', async ({ kind, expired, reader }) => {
+  const h = await downgradeReceiptFixture(kind, true, expired), before = readFileSync(h.path)
+  if (reader === 'usage') {
+    expect(h.usage()).toEqual(emptyUsage)
+    // A real duplicate of delivered text still counts; withdrawn text gets no fabricated receipt.
+    const take = jsonLines(h.transcript)[0]
+    appendFileSync(h.transcript, JSON.stringify({ ...take, uuid: 'duplicate-root', timestamp: new Date(Date.parse(take.timestamp) + 1).toISOString() }) + '\n')
+    expect(h.usage()).toEqual({ ...emptyUsage, duplicates: 1 })
+  } else {
+    const records = h.journal()
+    expect(records.filter(r => r.kind === 'accepted' && !r.compact).map(r => r.seq)).toEqual([1, 2, 3, 4, 5, 6])
+    expect(workloadItems(records).map(r => r.seq)).toEqual([1, 3, 4, 5, 6])
+    for (const seq of [4, 6]) expect(records.filter(r => r.seq === seq && !r.compact)).toEqual(h.full.filter(r => r.seq === seq))
+    for (const seq of [1, 2, 3, 5]) expect(records.filter(r => r.seq === seq && r.kind === 'fixed')).toHaveLength(1)
+    captureReceiptJournal(h.stateDir, h.key)
+    expect(h.journal()).toEqual(records)
+  }
+  expect(readFileSync(h.path)).toEqual(before)
+})
+
+test.each(['memory', 'post'] as const)('Test 40 full-journal %s withdrawal already has the same accounting', async kind => {
+  const h = await downgradeReceiptFixture(kind, false)
+  for (const seq of [4, 6]) expect(h.journal().filter(r => r.seq === seq)).toEqual(h.full.filter(r => r.seq === seq))
+  expect(h.usage()).toEqual(emptyUsage)
+})
+
+test('Test 40 released holds retain fixed text and delivery across both actual restarts', async () => {
+  const h = await downgradeReceiptFixture('released'), records = h.journal()
+  for (const seq of [1, 2, 3, 4, 5, 6]) {
+    expect(records.filter(r => r.seq === seq && r.kind === 'fixed')).toHaveLength(1)
+    expect(records.filter(r => r.seq === seq && r.kind === 'delivered')).toHaveLength(1)
+  }
+  expect(h.usage()).toEqual(emptyUsage)
+})
+
+test('Test 40 current open hold takes precedence over archived terminal withdrawal', async () => {
+  const h = await downgradeReceiptFixture('memory')
+  const accepted = h.full.find(r => r.seq === 4 && r.kind === 'accepted')
+  const current = jsonLines(h.path).filter(r => r.seq !== 4)
+  writeFileSync(h.path, [...current, accepted].map(r => JSON.stringify(r)).join('\n') + '\n')
+  expect(h.journal().filter(r => r.seq === 4)).toEqual([accepted])
+  expect(h.usage()).toEqual(emptyUsage)
+})
+
+test.each(['missing withdrawal', 'missing history', 'ambiguous acceptance', 'missing hold', 'invalid hold kind', 'invalid stamp',
+  'invalid hold time', 'invalid post operations', 'non-slack acceptance', 'non-thread acceptance', 'invalid withdrawal time',
+  'conflicting withdrawals', 'released', 'released acceptance', 'attempt watermark', 'fixed', 'ambiguous fixed', 'sent', 'submitted',
+  'submission-blocked', 'refused', 'delivered', 'reaction withdrawal', 'marker channel', 'marker timestamp', 'marker edit',
+  'marker received time', 'marker withdrawal time', 'missing compaction evidence'])(
+  'Test 40 compacted withdrawal rejects %s', async fault => {
+    const h = await downgradeReceiptFixture('post')
+    let history = jsonLines(h.historyPath), current = jsonLines(h.path)
+    const accepted = history.find(r => r.seq === 4 && r.kind === 'accepted'), withdrawal = history.find(r => r.seq === 4 && r.kind === 'hold-withdrawn')
+    const marker = current.find(r => r.seq === 4)
+    let error = 'Compacted item 4 has conflicting withdrawal evidence'
+    if (fault === 'missing withdrawal') { history = history.filter(r => r !== withdrawal); error = 'Compacted item 4 has no unambiguous observed fixed parts' }
+    if (fault === 'missing history') { history = history.filter(r => r.seq !== 4); error = 'Compacted item 4 has no unambiguous observed acceptance' }
+    if (fault === 'ambiguous acceptance') { history.push({ ...accepted, text: 'different' }); error = 'Compacted item 4 has no unambiguous observed acceptance' }
+    if (fault === 'missing hold') delete accepted.hold
+    if (fault === 'invalid hold kind') accepted.hold.on = 'other'
+    if (fault === 'invalid stamp') accepted.hold.stamp.incarnation = ''
+    if (fault === 'invalid hold time') accepted.hold.arrived_at = null
+    if (fault === 'invalid post operations') accepted.hold.operations = []
+    if (fault === 'non-slack acceptance') accepted.source = 'interject'
+    if (fault === 'non-thread acceptance') accepted.via = 'all'
+    if (fault === 'invalid withdrawal time') withdrawal.at = null
+    if (fault === 'conflicting withdrawals') history.push({ ...withdrawal, at: withdrawal.at + 1 })
+    if (fault === 'released') history.push({ ...withdrawal, kind: 'released' })
+    if (fault === 'released acceptance') accepted.released_at = withdrawal.at
+    if (fault === 'attempt watermark') accepted.attempt_high_watermark = 1
+    if (fault === 'fixed' || fault === 'ambiguous fixed') history.push(fixedRecord(4))
+    if (fault === 'ambiguous fixed') history.push(fixedRecord(4, ['different']))
+    if (fault === 'sent') history.push(sentRecord(4, 1, 'text', { transcript_path: h.transcript }))
+    if (fault === 'submitted' || fault === 'submission-blocked' || fault === 'refused') history.push({ v: 1, seq: 4, kind: fault, attempt: 1, at: withdrawal.at })
+    if (fault === 'delivered') history.push(deliveredRecord(4, withdrawal.at, { receipt: { path: h.transcript, uuid: 'unobserved' } }))
+    if (fault === 'reaction withdrawal') history.push({ ...withdrawal, kind: 'withdrawn', reason: 'server-post' })
+    if (fault === 'marker channel') marker.key.chat_id += 'other'
+    if (fault === 'marker timestamp') marker.key.ts += 'other'
+    if (fault === 'marker edit') delete marker.key.edited_ts
+    if (fault === 'marker received time') marker.received_at++
+    if (fault === 'marker withdrawal time') marker.delivered_at++
+    if (fault.startsWith('marker ')) error = 'Compacted key 4 disagrees with observed hold withdrawal'
+    if (fault === 'missing compaction evidence') {
+      current = current.filter(r => r.seq !== 4 && r.compact !== 'allocation')
+      // Keep the removed reminder's allocation evidence, but not the hold's.
+      current.push({ v: 1, kind: 'accepted', seq: 2, compact: 'allocation' })
+      error = 'Item 4 has no compaction evidence'
+    }
+    writeFileSync(h.historyPath, history.map(r => JSON.stringify(r)).join('\n') + '\n')
+    writeFileSync(h.path, current.map(r => JSON.stringify(r)).join('\n') + '\n')
+    expect(h.journal).toThrow(error)
+    expect(h.usage).toThrow(error)
+  },
+)
+
+test.each(['missing fixed', 'ambiguous fixed', 'missing delivery', 'incomplete multipart'] as const)('Test 40 ordinary compacted delivery still rejects %s', async fault => {
+  const h = await downgradeReceiptFixture('released')
+  let history = jsonLines(h.historyPath)
+  const fixed = history.find(r => r.seq === 4 && r.kind === 'fixed')
+  if (fault === 'missing fixed') history = history.filter(r => r !== fixed)
+  if (fault === 'ambiguous fixed') history.push({ ...fixed, parts: ['different'] })
+  if (fault === 'missing delivery') history = history.filter(r => r.seq !== 4 || r.kind !== 'delivered')
+  if (fault === 'incomplete multipart') fixed.parts.push('no receipt for this part')
+  writeFileSync(h.historyPath, history.map(r => JSON.stringify(r)).join('\n') + '\n')
+  const error = fault.includes('fixed') ? 'Compacted item 4 has no unambiguous observed fixed parts' : 'Compacted item 4 has no observed durable completion'
+  expect(h.journal).toThrow(error)
+  expect(h.usage).toThrow(error)
 })
 
 test('original Slack and injected inputs retain exact counts and latency samples across reminder delivery and compaction', async () => {

@@ -1000,16 +1000,41 @@ structured AD observation via `real-observations.ts`.
 
 Action waits use AD `waiting` and typed outcomes. Failure diagnostics retain structured AD and exact receipt evidence, with no pane text.
 
-Before each real scenario's server start and each receipt audit, the helper
-observes the real durable journal into private scenario state at
-`receipt-history/<key>.jsonl`. Recovery can compact completed entries out of
-the queue; an audit restores their observed proof only when current compact
-keys or allocation records authorize it. A current full/open item wins over
-archived completion. Removed injected items need both observed durable
-completion and current allocation evidence. The helper never writes the
-product queue or invents a receipt; restored evidence still passes the exact
-own-session/path, FIFO, predecessor-delivered, single-flight and no-open-work
-checks. This history is not a new assertion source or a retained result artifact.
+#### Receipt history
+
+Before each real scenario's server start and each receipt audit,
+`fixtures/transcript-receipts.ts` captures durable records in private
+`receipt-history/<key>.jsonl`. Restoration requires current compact-key/allocation
+evidence; a current full/open item always takes precedence.
+
+Ordinary delivered items, including released-and-delivered holds, require
+unambiguous observed acceptance, fixed parts and durable completion of every
+part. Removed injected items need both observed completion and current
+allocation evidence.
+
+A compacted withdrawn Memory/Post Hold requires an unambiguous observed Slack
+thread acceptance with valid hold metadata and a finite, unambiguous terminal
+`hold-withdrawn` record. Its key (including edit identity), received time and
+withdrawal time must match any retained key marker; an expired key still needs
+observed history and current allocation evidence.
+
+Conflicting acceptance, release, attempt, fixed, send or delivery evidence
+rejects a purported never-delivered withdrawal. Restore one observed acceptance
+per sequence with its resolution, without inventing fixed text, sends or receipts.
+
+Withdrawal restoration supports history and `reportUsage`; it supplies no
+delivery proof. Delivered items still need exact own-session/path receipts,
+FIFO, predecessor delivery, single-flight and no open work in the
+[delivery audit](#delivery-audits).
+
+The helper never writes the product queue; history supplies no new assertion
+source or retained result artifact. Test 40's mixed real-queue regression in
+`tests/transcript-receipts.test.ts` captures history before two fresh-queue
+restarts, covering delivered inputs, a reply reminder and released/withdrawn
+holds with retained/expired keys and rejection controls; it establishes no
+native lifecycle evidence.
+
+#### Delivery audits
 
 A pass requires every accepted part to appear at least once, first
 appearances in accept order, no successor send before the prior delivery
@@ -1622,12 +1647,36 @@ missing; totals retain observed usage even on failure. A real run ends with
 one `REAL-AGENT-VERDICT PASS|FAIL <run-id>` line; plan-only ends with
 `REAL-AGENT-PLAN`. Do not interpret a plan or missing report as a pass.
 
-The downgrade scenario requires the safe downgrade order: empty queues, confirm
-`resume_enabled:false`, stop server/bots, restore native 2.1.280 and install
-the published 0.18.0 tarball, start fresh with channels, then confirm resume
-on again. `docs/migration.md` describes the operator procedure. Measured script
-durations belong in `tests/ci-durations.tsv` after an actual run; this
-inventory alone establishes no gate/full-CI or heavy verdict or duration.
+#### Downgrade scenario (Test 40)
+
+Test 40 tidies Thread Memory, drains queues, confirms/applies
+`resume_enabled:false` and saves the supported config/authority/request/pending/apply
+snapshot with exact bytes and presence. On the running current release it removes
+Agent from every Bot through preview and confirmation, requiring applied omission
+and unchanged live AD sessions with no CSCB stop/replace/input calls before the
+explicit bot stop.
+
+That stop must record a CSCB `pause` or `kill` after `REFUSAL_END` whose complete
+`--instance-id` equals `DOWNGRADE_INSTANCE`, and AD must report that instance
+`ended` or `missing`. The scenario then installs the published 0.18.0 tarball,
+starts fresh with channels and confirms resume on again; the separately validated
+agentless reference does not prove current-release removal or confirmation.
+
+Post-removal inputs are withheld separately. After the old run, stop, archive its
+files and restore the supported snapshot exactly, checking explicit Agents and
+resume=false before serving current Bots again. Live processes, nonempty queues,
+outstanding intent, resume=true and loader refusal block the stopped transition.
+
+Synthetic shell controls check snapshot/restoration, confirmation order and the
+exact-instance stop, accepting either verb and rejecting wrong IDs, verbs,
+callers or pre-boundary-only calls. They establish no native lifecycle evidence
+or runtime schema conversion; execute Test 40 only through guarded container `/ci`.
+
+The [operator downgrade procedure](../docs/migration.md#downgrading-to-an-earlier-release)
+sets the installation order; Test 40's native 2.1.280 selection is described under
+[Real Claude gate and heavy legs](#real-claude-gate-and-heavy-legs).
+Measured durations belong in `tests/ci-durations.tsv` after an actual run;
+this inventory alone establishes no gate/full-CI or heavy verdict or duration.
 
 ### Codex gate and heavy AI
 

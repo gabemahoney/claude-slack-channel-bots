@@ -59,10 +59,29 @@ export function captureReceiptJournals(stateDir: string): void {
   if (!existsSync(directory)) return
   for (const name of readdirSync(directory)) if (name.endsWith('.jsonl')) captureReceiptJournal(stateDir, basename(name, '.jsonl'))
 }
+/** Validate the hold evidence locally: this import-safe fixture cannot load the
+ * source queue (real scenarios use the packed product, units use this module).
+ * These are the durable Memory/Post Hold fields, not a compact-key inference. */
+function observedSlackHold(accepted: any): boolean {
+  const object = (v: any) => v !== null && typeof v === 'object' && !Array.isArray(v)
+  const nonempty = (v: any) => typeof v === 'string' && v.length > 0
+  const hold = accepted.hold, key = accepted.key
+  if (accepted.source !== 'slack' || accepted.via !== 'thread' || accepted.thread_join !== undefined
+    || !Number.isFinite(accepted.received_at) || !object(key) || !nonempty(key.chat_id) || !nonempty(key.ts)
+    || (key.edited_ts !== undefined && typeof key.edited_ts !== 'string')
+    || !object(hold) || !Number.isFinite(hold.arrived_at) || typeof hold.thread_ts !== 'string' || !/^\d+\.\d{6}$/.test(hold.thread_ts)
+    || !object(hold.stamp) || !nonempty(hold.stamp.incarnation) || !nonempty(hold.stamp.threadHybridSince)
+    || Object.keys(hold.stamp).some(k => !['incarnation', 'threadHybridSince'].includes(k))) return false
+  const common = ['on', 'thread_ts', 'stamp', 'arrived_at']
+  if (hold.on === 'memory') return Object.keys(hold).every(k => common.includes(k))
+  return hold.on === 'post' && typeof hold.root_unknown === 'boolean' && Array.isArray(hold.operations)
+    && hold.operations.length > 0 && hold.operations.every(nonempty) && new Set(hold.operations).size === hold.operations.length
+    && Object.keys(hold).every(k => [...common, 'operations', 'root_unknown'].includes(k))
+}
 /** A current full item always owns its state. Restore historical records only
- * for an item the current journal proves was compacted, and only if the
- * observed durable records prove every part completed. A compact:key marker
- * alone is insufficient, and allocation never invents an injected item.
+ * for an item the current journal proves was compacted, with observed durable
+ * completion of every part or an observed terminal hold withdrawal. A compact
+ * key alone is insufficient, and allocation never invents an item or outcome.
  */
 export function receiptJournal(stateDir: string, key: string): any[] {
   const current = captureReceiptJournal(stateDir, key)
@@ -83,10 +102,26 @@ export function receiptJournal(stateDir: string, key: string): any[] {
     const accepted = accepts[0], fixed = records.find(r => r.kind === 'fixed')
     const identity = (r: any) => JSON.stringify({ ...r, attempt_high_watermark: undefined })
     if (!accepted || accepts.some(r => identity(r) !== identity(accepted))) throw new Error(`Compacted item ${seq} has no unambiguous observed acceptance`)
+    const slackIdentity = (r: any) => JSON.stringify([r?.chat_id, r?.ts, r?.edited_ts ?? null])
+    const withdrawals = records.filter(r => r.kind === 'hold-withdrawn'), withdrawn = withdrawals[0]
+    if (withdrawn) {
+      if (!observedSlackHold(accepted) || accepted.released_at !== undefined
+        || accepts.some(r => r.attempt_high_watermark !== undefined && r.attempt_high_watermark !== 0)
+        || withdrawals.some(r => r.v !== 1 || !Number.isFinite(r.at) || Object.keys(r).some(k => !['v', 'kind', 'seq', 'at'].includes(k))
+          || JSON.stringify(r) !== JSON.stringify(withdrawn))
+        || records.some(r => ['released', 'fixed', 'sent', 'submitted', 'submission-blocked', 'refused', 'delivered', 'withdrawn', 'abandoned', 'reply-reminder'].includes(r.kind))) {
+        throw new Error(`Compacted item ${seq} has conflicting withdrawal evidence`)
+      }
+      if (marker && (slackIdentity(marker.key) !== slackIdentity(accepted.key)
+        || marker.received_at !== accepted.received_at || marker.delivered_at !== withdrawn.at)) throw new Error(`Compacted key ${seq} disagrees with observed hold withdrawal`)
+      // Retain only observed records. In particular, a hold's terminal marker
+      // is not a delivered receipt and does not license fixed text or an attempt.
+      restored.push(accepted, ...records.filter(r => r.kind !== 'accepted'))
+      continue
+    }
     if (!fixed?.parts?.length || records.filter(r => r.kind === 'fixed').some(r => JSON.stringify(r) !== JSON.stringify(fixed))) throw new Error(`Compacted item ${seq} has no unambiguous observed fixed parts`)
     const delivered = fixed.parts.map((_: string, i: number) => records.find(r => r.kind === 'delivered' && r.part === i + 1))
     if (delivered.some((r: any) => !r || !Number.isFinite(r.at))) throw new Error(`Compacted item ${seq} has no observed durable completion`)
-    const slackIdentity = (r: any) => JSON.stringify([r?.chat_id, r?.ts, r?.edited_ts ?? null])
     if (marker && (accepted.source !== 'slack' || slackIdentity(marker.key) !== slackIdentity(accepted.key)
       || marker.received_at !== accepted.received_at || marker.delivered_at !== Math.max(...records.filter(r => r.kind === 'delivered').map(r => r.at)))) throw new Error(`Compacted key ${seq} disagrees with observed durable completion`)
     // Accept metadata may gain an attempt watermark across recovery. Include

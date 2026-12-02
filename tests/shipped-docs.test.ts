@@ -10612,7 +10612,7 @@ const DOWNGRADE_OPERATIONS: readonly (readonly [label: string, pattern: RegExp])
   ...AGENT_REMOVAL_OPERATIONS,
   ['server and bots stop', /^stop_server --stop-bots$/m],
   ['refused session ends only after explicit stop', /^wait_until 30 '[^']+' downgrade_session_finished$/m],
-  ['explicit stop reaches the refused session', /^\[\[ "\$\(cscb_ad_count_between "\$\{REFUSAL_END\}" - kill\)" -ge 1 \]\] \|\| fail /m],
+  ['explicit stop pauses or kills the exact refused instance', /^downgrade_stop_addressed \|\| fail 'explicit stop made no CSCB pause or kill for the refused instance'$/m],
   ['previous tarball is selected', /^PREVIOUS="\/opt\/claude-slack-channel-bots-0\.18\.0\/claude-slack-channel-bots-0\.18\.0\.tgz"$/m],
   ['previous tarball is bound to the installed package manifest', /^printf '\{"private":true,"dependencies":\{"claude-slack-channel-bots":"file:%s"\}\}\\n' "\$\{PREVIOUS\}" > "\$\{INSTALL\}\/package\.json"$/m],
   ['previous package is installed', /^\(cd "\$\{INSTALL\}" && bun install --ignore-scripts .*\)$/m],
@@ -10662,6 +10662,9 @@ const DOWNGRADE_HELPER_OPERATIONS: readonly (readonly [helper: string, label: st
   ['capture_live_downgrade_session', 'require a live exact row with a meaningful session', /select\(\.instance_id == \$id and \(\.state == "waiting" or \.state == "working"\)\n        and \(\.session_id \| type == "string" and length > 0\)\)/],
   ['capture_live_downgrade_session', 'compare both instance and session identity', /\| \{instance_id, session_id\}/],
   ['downgrade_session_finished', 'explicit stop finishes the exact refused row', /\.instance_id == \$id and \(\.state == "ended" or \.state == "missing"\)/],
+  ['downgrade_stop_addressed', 'accept either graceful pause or timeout kill', /for verb in pause kill; do/],
+  ['downgrade_stop_addressed', 'select only CSCB calls after refusal ended', /cscb_ad_calls_between "\$\{REFUSAL_END\}" - "\$\{verb\}" "--instance-id \$\{DOWNGRADE_INSTANCE\}"/],
+  ['downgrade_stop_addressed', 'require the exact decoded instance argument', /"\$\{_L_ARGS\[i\]\}" == --instance-id && "\$\{_L_ARGS\[i\+1\]-\}" == "\$\{DOWNGRADE_INSTANCE\}"/],
 ]
 function downgradeHelperBody(text: string, name: string): string {
   return text.split(name + '() {')[1]?.split('\n}')[0] ?? ''
@@ -10685,6 +10688,45 @@ describe('R55: documented downgrade matches the executed safety barriers', () =>
   test('test-40 performs the four safety phases in order', () => {
     expect(downgradeOperationProblems(script())).toEqual([])
     expect(downgradeOperationProblems(downgradeExecutableText(script()))).toEqual([])
+  })
+
+  test.each([
+    ['graceful pause', 'pause --instance-id refused', 10, 0],
+    ['timeout kill', 'kill --instance-id refused', 10, 0],
+    ['same prefix', 'pause --instance-id refused_other', 10, 1],
+    ['foreign instance', 'kill --instance-id other', 10, 1],
+    ['wrong verb', 'get --instance-id refused', 10, 1],
+    ['non-CSCB caller', 'pause --instance-id refused', 11, 1],
+    ['only before refusal end', '', 10, 1],
+  ] as const)('explicit-stop shim evidence: %s', (_name, words, parent, status) => {
+    const root = mkdtempSync(join(tmpdir(), 'downgrade-stop-'))
+    const scenario = readRepoFile('tests/integration/lib/scenario.sh')
+    // Only extracted reader declarations run, against synthetic shim records.
+    // The sole process-role seam recognizes our fake CSCB parent, never /proc.
+    const names = ['_scenario_to_us', '_scenario_split_line', '_scenario_eval_words', '_scenario_decode_words',
+      '_scenario_ad_verb', '_scenario_read_log', '_scenario_cscb_ad_scan', 'cscb_ad_calls', '_scenario_ad_window', 'cscb_ad_calls_between']
+    const declarations = names.map(name => {
+      const body = scenario.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'm'))?.[0]
+      if (!body) throw new Error('Missing shell function ' + name)
+      return body
+    }).join('\n')
+    const call = (args: string, ppid = 10) => `call\t1.000000\t20\t${ppid}\tbun\t${args}\n`
+    writeFileSync(join(root, 'shim.log'), call('kill --instance-id refused') + (words ? call(words, parent) : ''))
+    try {
+      const child = spawnSync('bash', ['-eu', '-c', [
+        declarations, 'downgrade_stop_addressed() {' + downgradeHelperBody(script(), 'downgrade_stop_addressed') + '\n}',
+        'SCENARIO_ROOT=$1 SCENARIO_AD_SHIM_LOG=$1/shim.log REFUSAL_END=1 DOWNGRADE_INSTANCE=refused',
+        'require_ci_image() { :; }', 'require_scenario_home() { :; }', '_scenario_query_prep() { :; }',
+        '_scenario_role_at() { [[ $1 == 10 ]]; }',
+        'ad_shim_mark() { local rows=(); mapfile -t rows < "$SCENARIO_AD_SHIM_LOG"; printf "%s\\n" "${#rows[@]}"; }',
+        'fail() { printf "%s\\n" "$1" >&2; exit 1; }', '_scenario_shim_diagnostic() { :; }',
+        'downgrade_stop_addressed',
+      ].join('\n'), 'control', root], {
+        encoding: 'utf8', timeout: 5000, env: hostSafeChildEnv(root, { tools: ['bash', 'mkdir', 'mktemp', 'sed'] }),
+      })
+      expect(child.error).toBeUndefined(); expect(child.signal).toBeNull()
+      expect(child.stderr).toBe(''); expect(child.status).toBe(status)
+    } finally { rmSync(root, { recursive: true, force: true }) }
   })
 
   const documentedPhases = `${DOWNGRADE_HEADING}\n
