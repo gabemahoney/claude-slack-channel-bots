@@ -900,6 +900,9 @@
 #                                      Checks launch/store labels, ends the real session by $N (and
 #                                      an owned shared pane by %N), then waits SCENARIO_WORKER_END_S
 #                                      for all recorded agent/issuer process identities to exit.
+#                                      Uses AD's opaque start-identity and zombie/dead judgements;
+#                                      on timeout reports every blocking stat identity and whether
+#                                      the labelled session was found and ended (no cmdline/env).
 #                                      Never targets the unusable name or signals a PID. Fails unless
 #                                      `delete` exits 0 reporting the id `ok` and the row is gone
 #
@@ -4549,52 +4552,105 @@ ad_kill_include_finished() {
     cat -- "${AD_KILL_OUT}"
 }
 
-# Read-only identity check: missing/reused PIDs and zombies are exited;
-# an unreadable identity or a foreign/unknown namespace is never exit proof.
+# AD's Linux StartTime semantics, with only stat metadata retained for a
+# timeout report. Read the whole file: comm may contain ')' and newlines.
+# An absent/unmounted proc root or an unreadable/malformed stat is unknown.
+_scenario_delete_proc_snapshot() {
+    local pid="$1" root="${2:-/proc}" stat tail
+    local -a fields=()
+    _SCENARIO_DELETE_OBS_KNOWN=0 _SCENARIO_DELETE_OBS_ALIVE=0
+    _SCENARIO_DELETE_OBS_START=unknown _SCENARIO_DELETE_OBS_STATE=unknown
+    _SCENARIO_DELETE_OBS_COMM=unknown _SCENARIO_DELETE_OBS_PPID=unknown
+    _SCENARIO_DELETE_OBS_PGID=unknown _SCENARIO_DELETE_OBS_SID=unknown
+    [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || return 0
+    if ! { stat="$(< "${root}/${pid}/stat")"; } 2> /dev/null; then
+        if [[ -r "${root}" && -x "${root}" && -d "${root}/self" && ! -e "${root}/${pid}" && ! -L "${root}/${pid}" ]]; then
+            _SCENARIO_DELETE_OBS_KNOWN=1
+            _SCENARIO_DELETE_OBS_STATE=absent
+        fi
+        return 0
+    fi
+    tail="${stat##*)}"
+    [[ "${tail}" != "${stat}" ]] || return 0
+    IFS=$' \t\n' read -r -a fields <<< "${tail}"
+    (( ${#fields[@]} >= 20 )) || return 0
+    # AD validates state and PPID, and keeps field 22 verbatim. Diagnostic
+    # PGID/SID fields must not add a stricter exit-judgement condition.
+    [[ "${fields[0]}" =~ ^[A-Za-z]$ && "${fields[1]}" =~ ^[+-]?[0-9]+$ ]] || return 0
+    _SCENARIO_DELETE_OBS_COMM="${stat%"${tail}"}"
+    _SCENARIO_DELETE_OBS_COMM="${_SCENARIO_DELETE_OBS_COMM#* (}"
+    _SCENARIO_DELETE_OBS_COMM="${_SCENARIO_DELETE_OBS_COMM%')'}"
+    _SCENARIO_DELETE_OBS_START="${fields[19]}" _SCENARIO_DELETE_OBS_STATE="${fields[0]}"
+    _SCENARIO_DELETE_OBS_PPID="${fields[1]}" _SCENARIO_DELETE_OBS_PGID="${fields[2]}" _SCENARIO_DELETE_OBS_SID="${fields[3]}"
+    _SCENARIO_DELETE_OBS_KNOWN=1
+    [[ "${fields[0]}" == Z || "${fields[0]}" == X ]] || _SCENARIO_DELETE_OBS_ALIVE=1
+    return 0
+}
+
+# Match AD JudgeProcess: known death precedes the recorded-start check;
+# nonempty starts are opaque identities (including AD's "unrecorded").
+# A foreign/unknown namespace or unreadable identity is never exit proof.
 _scenario_delete_pid_exited() {
-    local pid="$1" start="$2" namespace="${3:-}" actual ours
+    local pid="$1" start="$2" namespace="${3:-}" ours
+    _scenario_delete_proc_snapshot "${pid}"
+    _SCENARIO_DELETE_NS_MATCH=not_recorded
     [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || return 1
     if [[ -n "${namespace}" ]]; then
+        _SCENARIO_DELETE_NS_MATCH=unknown
         ours="$(readlink /proc/self/ns/pid 2> /dev/null)" || return 1
+        _SCENARIO_DELETE_NS_MATCH=mismatch
         [[ "${ours}" == "${namespace}" ]] || return 1
+        _SCENARIO_DELETE_NS_MATCH=match
     fi
-    actual="$(_scenario_proc_starttime "${pid}")"
-    if [[ -z "${actual}" ]]; then
-        [[ ! -d "/proc/${pid}" ]] && _scenario_pid_gone "${pid}"
-        return
-    fi
-    [[ "${start}" =~ ^[0-9]+$ ]] || return 1
-    [[ "${actual}" != "${start}" ]] || _scenario_pid_gone "${pid}"
+    (( _SCENARIO_DELETE_OBS_KNOWN )) || return 1
+    (( _SCENARIO_DELETE_OBS_ALIVE )) || return 0
+    [[ -n "${start}" && "${_SCENARIO_DELETE_OBS_START}" != "${start}" ]]
 }
 
 # Refresh the exit scope on every poll, including AD's registered issuers
 # for every published Launch of a covered conversation. No store writes.
 _scenario_delete_processes_exited() {
-    local id="$1" coverage="$2" pane_pid="${3:-}" pane_start="${4:-}" step query rows fields pid start namespace
+    local id="$1" coverage="$2" pane_pid="${3:-}" pane_start="${4:-}" step query rows fields pid start namespace source diagnostic
     step="scenario 25 process exit ${id}"
     require_ci_image "${step}"
     require_scenario_home "${step}"
     _scenario_check_instance_id "${step}" "${id}"
-    query="SELECT pid, COALESCE(proc_starttime, '') AS start_time, '' AS pid_namespace FROM spawns WHERE instance_id = '${id}' AND pid IS NOT NULL
-        UNION SELECT pane_pid, COALESCE(pane_starttime, ''), '' FROM spawns WHERE instance_id = '${id}' AND pane_pid IS NOT NULL"
+    query="SELECT pid, COALESCE(proc_starttime, '') AS start_time, '' AS pid_namespace, 'row pid' AS source FROM spawns WHERE instance_id = '${id}' AND pid IS NOT NULL
+        UNION ALL SELECT pane_pid, COALESCE(pane_starttime, ''), '', 'row pane_pid' FROM spawns WHERE instance_id = '${id}' AND pane_pid IS NOT NULL"
     if [[ "${coverage}" == covered ]]; then
-        query+=" UNION SELECT p.pid, p.start_time, COALESCE(p.pid_namespace, '') FROM busy_send_launch_processes p
+        query+=" UNION ALL SELECT p.pid, p.start_time, COALESCE(p.pid_namespace, ''), 'launch ' || l.launch_id || ' role ' || p.role FROM busy_send_launch_processes p
             JOIN busy_send_launches l ON l.launch_id = p.launch_id JOIN spawns s ON s.busy_conversation_id = l.conversation_id
             WHERE s.instance_id = '${id}' AND l.instance_id = s.instance_id
                 AND l.phase IN ('current', 'superseded') AND (l.phase = 'current' OR l.end_cause IS NOT 'candidate_replaced')"
     fi
     rows="$(_scenario_store_read "${step}" "${query}" json)" || exit 1
-    fields="$(jq -er 'if type == "array" then map([(.pid | tostring), .start_time, .pid_namespace] | @tsv) | join("\n") else error("invalid process scope") end' <<< "${rows:-[]}")" \
+    fields="$(jq -er 'if type == "array" then map([(.pid | tostring), .start_time, .pid_namespace, .source] | @tsv) | join("\n") else error("invalid process scope") end' <<< "${rows:-[]}")" \
         || fail "${step}: could not read the owned process identities"
-    while IFS=$'\t' read -r pid start namespace; do
+    # Non-whitespace IFS preserves empty start/namespace columns; @tsv escapes
+    # embedded delimiters. Keep duplicate PIDs with their distinct sources.
+    fields="${fields//$'\t'/$'\x1f'}"
+    if [[ -n "${pane_pid}" ]]; then
+        fields+=$'\n'"${pane_pid}"$'\x1f'"${pane_start}"$'\x1f'$'\x1f''captured pane'
+    fi
+    _SCENARIO_DELETE_BLOCKERS=()
+    while IFS=$'\x1f' read -r pid start namespace source; do
         [[ -n "${pid}" ]] || continue
-        _scenario_delete_pid_exited "${pid}" "${start}" "${namespace}" || return 1
+        if ! _scenario_delete_pid_exited "${pid}" "${start}" "${namespace}"; then
+            diagnostic="$(jq -cn --arg source "${source}" --arg pid "${pid}" \
+                --arg recorded_start "${start}" --arg observed_start "${_SCENARIO_DELETE_OBS_START}" \
+                --arg state "${_SCENARIO_DELETE_OBS_STATE}" --arg comm "${_SCENARIO_DELETE_OBS_COMM}" \
+                --arg ppid "${_SCENARIO_DELETE_OBS_PPID}" --arg pgid "${_SCENARIO_DELETE_OBS_PGID}" --arg sid "${_SCENARIO_DELETE_OBS_SID}" \
+                --arg namespace_match "${_SCENARIO_DELETE_NS_MATCH}" \
+                '{source:$source,pid:$pid,recorded_start:$recorded_start,observed_start:$observed_start,state:$state,comm:$comm,ppid:$ppid,pgid:$pgid,sid:$sid,namespace_match:$namespace_match}')" \
+                || fail "${step}: could not encode the blocking process metadata"
+            _SCENARIO_DELETE_BLOCKERS+=("${diagnostic}")
+        fi
     done <<< "${fields}"
-    [[ -z "${pane_pid}" ]] || _scenario_delete_pid_exited "${pane_pid}" "${pane_start}"
+    (( ${#_SCENARIO_DELETE_BLOCKERS[@]} == 0 ))
 }
 
 ad_delete_unusable_row() {
-    local id="${1:-}" step name n token store sessions sid owner expected pane="" pane_pid="" pane_start="" phase before coverage found="" got
+    local id="${1:-}" step name n token store sessions sid owner expected pane="" pane_pid="" pane_start="" phase before coverage found="" got session_ended=no
     step="ad_delete_unusable_row ${id}"
     require_ci_image "${step}"
     require_scenario_home "${step}"
@@ -4644,6 +4700,7 @@ ad_delete_unusable_row() {
             if [[ -n "${found}" ]]; then
                 _scenario_check_labels "${step}" "${found}" "${pane}" - "${expected}" "${token} ${pane}"
                 end_session "${found}"
+                session_ended=yes
                 # A shared window can survive its session. End only the pane
                 # still carrying this launch's exact pane label.
                 if got="$(_scenario_tmux display-message -p -t "${pane}" '#{pane_id} #{@ad_pane}')"; then
@@ -4651,8 +4708,12 @@ ad_delete_unusable_row() {
                     _scenario_tmux kill-pane -t "${pane}" || fail "${step}: could not end the owned shared pane"
                 fi
             fi
-            wait_until "${SCENARIO_WORKER_END_S}" "${step}: owned processes did not exit or could not be verified" \
-                _scenario_delete_processes_exited "${id}" "${coverage}" "${pane_pid}" "${pane_start}"
+            _scenario_check_timeout "${SCENARIO_WORKER_END_S}" "${step}"
+            if ! _scenario_poll_until "${SCENARIO_WORKER_END_S}" _scenario_delete_processes_exited "${id}" "${coverage}" "${pane_pid}" "${pane_start}"; then
+                printf '%s: labelled_session=%s session_ended=%s\n' "${step}" "${found:-not_found}" "${session_ended}"
+                printf '  blocking process: %s\n' "${_SCENARIO_DELETE_BLOCKERS[@]}"
+                fail "${step}: owned processes did not exit or could not be verified (not within ${SCENARIO_WORKER_END_S}s)"
+            fi
         fi
         ad_admin_capture delete --instance-id "${id}"
         if (( AD_RC != 0 )); then

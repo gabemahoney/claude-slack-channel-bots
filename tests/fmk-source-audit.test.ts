@@ -2235,6 +2235,60 @@ cscb_calls_between() { [[ "$*" == '10 20 send-keys --instance-id cscb_fixture' ]
 printf 'RESULT=%s' "$?"`, ['jq'])
     expect(output).toContain(mode === 'matching-session' ? 'RESULT=0' : 'RESULT=1')
   })
+  test.each([
+    ['opaque sentinel', 'unrecorded', 'S', true],
+    ['zombie without recorded start', '', 'Z', true],
+    ['dead task without recorded start', '', 'X', true],
+    ['same process', '20', 'S', false],
+    ['reused pid', '19', 'S', true],
+    ['unknown recorded start', '', 'S', false],
+    ['malformed stat', '20', 'malformed', false],
+    ['absent pid', '20', 'absent', true],
+    ['unmounted proc', '20', 'unmounted', false],
+  ] as const)('scenario-25 exit judgement follows AD: %s', (_label, recorded, state, exited) => {
+    const proc = join(home, 'proc')
+    mkdirSync(join(proc, 'self'), { recursive: true })
+    if (state === 'unmounted') rmSync(join(proc, 'self'), { recursive: true })
+    else if (state !== 'absent') {
+      mkdirSync(join(proc, '999999991'))
+      // comm contains both a close parenthesis and a newline, legal in Linux stat.
+      writeFileSync(join(proc, '999999991/stat'), state === 'malformed' ? 'unreadable identity' :
+        `999999991 (fixture ) worker\nname) ${state} 11 12 13 ${Array(15).fill('0').join(' ')} 20\n`)
+    }
+    const snapshot = scenario.match(/^_scenario_delete_proc_snapshot\(\) \{\n[\s\S]*?^\}/m)?.[0] ?? ''
+    const output = shell(`${snapshot.replace('_scenario_delete_proc_snapshot()', '_fixture_snapshot()')}
+_scenario_delete_proc_snapshot() { _fixture_snapshot "$1" "$HOME/proc"; }
+${helper('_scenario_delete_pid_exited')}
+# The pre-fix helper uses these probes; never inspect a host PID in this control.
+_scenario_proc_starttime() { [[ '${state}' == absent || '${state}' == unmounted || '${state}' == malformed ]] || printf '20'; }
+_scenario_pid_gone() { [[ '${state}' == absent || '${state}' == Z || '${state}' == X ]]; }
+_scenario_delete_pid_exited 999999991 '${recorded}'
+printf 'RESULT=%s' "$?"`)
+    expect(output).toBe(`RESULT=${exited ? 0 : 1}`)
+  })
+  test('scenario-25 stat diagnostics retain only identity metadata and escape comm controls', () => {
+    mkdirSync(join(home, 'proc/999999991'), { recursive: true })
+    writeFileSync(join(home, 'proc/999999991/stat'),
+      `999999991 (fixture ) worker\nname) S 11 12 13 ${Array(15).fill('0').join(' ')} 20\n`)
+    const output = shell(`${helper('_scenario_delete_proc_snapshot')}
+_scenario_delete_proc_snapshot 999999991 "$HOME/proc"
+jq -cn --arg start "$_SCENARIO_DELETE_OBS_START" --arg state "$_SCENARIO_DELETE_OBS_STATE" \\
+  --arg comm "$_SCENARIO_DELETE_OBS_COMM" --arg ppid "$_SCENARIO_DELETE_OBS_PPID" \\
+  --arg pgid "$_SCENARIO_DELETE_OBS_PGID" --arg sid "$_SCENARIO_DELETE_OBS_SID" \\
+  '{start:$start,state:$state,comm:$comm,ppid:$ppid,pgid:$pgid,sid:$sid}'`, ['jq'])
+    expect(output.split('\n')).toHaveLength(1)
+    expect(JSON.parse(output)).toEqual({ start: '20', state: 'S', comm: 'fixture ) worker\nname', ppid: '11', pgid: '12', sid: '13' })
+  })
+  test.each([
+    ['matching', 'fixture-ns', true], ['foreign', 'other-ns', false], ['unreadable', 'unreadable', false],
+  ] as const)('scenario-25 checks the recorded namespace before accepting death: %s', (_label, observed, exited) => {
+    const output = shell(`${helper('_scenario_delete_pid_exited')}
+_scenario_delete_proc_snapshot() { _SCENARIO_DELETE_OBS_KNOWN=1; _SCENARIO_DELETE_OBS_ALIVE=0; }
+readlink() { [[ '${observed}' != unreadable ]] || return 1; printf '%s' '${observed}'; }
+_scenario_delete_pid_exited 999999991 unrecorded fixture-ns
+printf 'RESULT=%s' "$?"`)
+    expect(output).toBe(`RESULT=${exited ? 0 : 1}`)
+  })
   const shimHelpers = ['_scenario_ad_contract', '_scenario_is_shim', '_scenario_check_shim_at', 'check_ad_shim'].map((name) => helper(name)).join('\n')
   test.each([
     ['covered', true], ['uncovered', true], ['old-release', true], ['already-exited', true],
@@ -2275,7 +2329,15 @@ _scenario_store_read() {
         *'SELECT tmux_session_name'*) printf 'fixture.unusable' ;;
         *'SELECT launch_token'*) printf '%s' "$TOKEN" ;;
         *'SELECT count(*)'*) printf '0' ;;
-        *) printf '[{"pid":999999991,"start_time":"10","pid_namespace":""},{"pid":999999992,"start_time":"20","pid_namespace":""}]' ;;
+        *)
+            [[ "$2" == *"'row pid' AS source"* && "$2" == *"'row pane_pid'"* ]] || exit 9
+            if [[ "$2" == *busy_send_launch_processes* ]]; then
+                [[ "$MODE" != uncovered && "$MODE" != old-release ]] || exit 9
+                printf '[{"pid":999999991,"start_time":"10","pid_namespace":"","source":"row pid"},{"pid":999999992,"start_time":"20","pid_namespace":"","source":"row pane_pid"},{"pid":999999993,"start_time":"30","pid_namespace":"","source":"launch fixture role helper"}]'
+            else
+                [[ "$MODE" == uncovered || "$MODE" == old-release ]] || exit 9
+                printf '[{"pid":999999991,"start_time":"10","pid_namespace":"","source":"row pid"},{"pid":999999992,"start_time":"20","pid_namespace":"","source":"row pane_pid"}]'
+            fi ;;
     esac
 }
 ad_capture() {
@@ -2313,6 +2375,14 @@ pid_alive() {
     (( n < 3 ))
 }
 _scenario_pid_gone() { ! pid_alive "$1"; }
+_scenario_delete_proc_snapshot() {
+    _SCENARIO_DELETE_OBS_KNOWN=1; _SCENARIO_DELETE_OBS_ALIVE=0
+    case "$1" in 999999991) _SCENARIO_DELETE_OBS_START=10 ;; 999999992) _SCENARIO_DELETE_OBS_START=20 ;; *) _SCENARIO_DELETE_OBS_START=30 ;; esac
+    _SCENARIO_DELETE_OBS_STATE=Z
+    if pid_alive "$1"; then _SCENARIO_DELETE_OBS_ALIVE=1; _SCENARIO_DELETE_OBS_STATE=S; fi
+    _SCENARIO_DELETE_OBS_COMM=$'fixture ) worker\\nname'
+    _SCENARIO_DELETE_OBS_PPID=11; _SCENARIO_DELETE_OBS_PGID=12; _SCENARIO_DELETE_OBS_SID=13
+}
 ad_admin_capture() {
     [[ "$*" == 'delete --instance-id fixture' ]] || exit 9
     local life n; read -r life < "$HOME/life" || :
@@ -2341,6 +2411,17 @@ while IFS= read -r event; do printf '%s\\n' "$event"; done < "$HOME/events"`, ['
       expect(output).toContain('owned processes did not exit')
       expect(output).not.toContain('delete:gone')
       if (mode === 'foreign-label') expect(output).not.toContain('session-ended:')
+      expect(output).toContain(mode === 'foreign-label' ? 'labelled_session=not_found session_ended=no' : 'labelled_session=$4 session_ended=yes')
+      const blockers = output.split('\n').filter(line => line.startsWith('  blocking process: '))
+        .map(line => JSON.parse(line.slice('  blocking process: '.length)))
+      expect(blockers.map(blocker => blocker.source)).toEqual(mode === 'foreign-label'
+        ? ['row pid', 'row pane_pid', 'launch fixture role helper']
+        : ['row pid', 'row pane_pid', 'launch fixture role helper', 'captured pane'])
+      for (const [index, blocker] of blockers.entries()) expect(blocker).toEqual({
+        source: blocker.source, pid: String(999999991 + index % 3),
+        recorded_start: String(10 + index % 3 * 10), observed_start: String(10 + index % 3 * 10),
+        state: 'S', comm: 'fixture ) worker\nname', ppid: '11', pgid: '12', sid: '13', namespace_match: 'not_recorded',
+      })
     } else expect(output).toContain(mode === 'changed-row' ? 'changed the row' : 'ErrSpawnNotDeletable')
   })
   const reshimHelpers = ['_scenario_place', '_scenario_is_shim', '_scenario_check_shim_at', '_scenario_shim_over', 'install_ad_shim', 'install_ad_admin_shim', 'reshim_ad'].map(name => helper(name)).join('\n')

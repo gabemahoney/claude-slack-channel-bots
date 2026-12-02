@@ -4326,7 +4326,11 @@ than the session's creation.
   It identifies the real session by its `$N` and launch/store label, ends
   that session (and a surviving owned shared pane by `%N`), and waits up to
   `SCENARIO_WORKER_END_S` for agent and registered issuer identities to exit.
-  Unknown process identity or namespace is not exit proof. A covered scope
+  Exit judgement follows AD: starts are opaque identities, and zombies/dead
+  tasks count as exited. Unknown process identity or namespace is not exit
+  proof. A timeout names every blocking source, PID, recorded/observed start,
+  state, comm, PPID/PGID/SID and namespace match, plus whether the labelled
+  session was found and ended; it reads no cmdline or environment. A covered scope
   is refreshed from the read-only store on every poll, including prior
   published Launches; no AD input or layout records are changed.
   Only then must agent-director-admin's `delete` (through `ad_admin_capture`)
