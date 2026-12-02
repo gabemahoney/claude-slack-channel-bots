@@ -4336,6 +4336,12 @@ than the session's creation.
   rechecks the identity, ends that session by `$N` (and a surviving pane
   with the same process identity by `%N`), and waits up to
   `SCENARIO_WORKER_END_S` for agent and registered issuer identities to exit.
+  Both stop checks establish pane existence with `list-panes -a`: tmux 3.2a
+  can return success with empty fields for `display-message`/`show-options`
+  on gone targets. An absent pane or stopped server needs no stop; other
+  listing errors fail, and a surviving shared pane still needs the captured
+  PID/start and label checks. A worker that ended before the stop is logged
+  as already gone and still goes through the process exit barrier.
   Exit judgement follows AD: starts are opaque identities, and zombies/dead
   tasks count as exited. Unknown process identity or namespace is not exit
   proof. A timeout names every blocking source, PID, recorded/observed start,

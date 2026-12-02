@@ -904,6 +904,10 @@
 #                                      Rechecks identity, ends the session by $N (and a surviving
 #                                      identity-matched pane by %N), then waits SCENARIO_WORKER_END_S
 #                                      for all recorded agent/issuer process identities to exit.
+#                                      Existence comes from list-panes -a: tmux 3.2a can return 0
+#                                      with empty fields from display-message/show-options on gone
+#                                      targets. An absent pane or stopped server skips the stop;
+#                                      other listing errors fail, and process exit still needs proof.
 #                                      Uses AD's opaque start-identity and zombie/dead judgements;
 #                                      on timeout reports every blocking stat identity and whether
 #                                      the labelled session was found and ended (no cmdline/env).
@@ -4653,6 +4657,32 @@ _scenario_delete_processes_exited() {
     (( ${#_SCENARIO_DELETE_BLOCKERS[@]} == 0 ))
 }
 
+# A successful display-message/show-options is not existence proof on tmux
+# 3.2a. A listing contains only existing panes; a stopped server has none.
+# Return 0 with the unique matching record, 1 for gone, and fail on errors.
+_scenario_delete_find_pane() {
+    local step="$1" pane="$2" out line listed_pane rest error rc count=0
+    require_ci_image "${step}"
+    require_scenario_home "${step}"
+    _scenario_tmux_check "${step}"
+    _SCENARIO_DELETE_PANE=""
+    if out="$(_scenario_tmux list-panes -a -F '#{pane_id} #{pane_pid} #{@ad_pane}')"; then
+        while IFS= read -r line; do
+            read -r listed_pane rest <<< "${line}"
+            [[ "${listed_pane}" == "${pane}" ]] || continue
+            count=$((count + 1))
+            _SCENARIO_DELETE_PANE="${line}"
+        done <<< "${out}"
+        (( count <= 1 )) || fail "${step}: multiple listing records for pane ${pane}"
+        (( count == 1 ))
+    else
+        rc=$?
+        error="$(_scenario_tmux_err)"
+        if (( rc == 1 )) && [[ "${error}" == 'no server running on '* ]]; then return 1; fi
+        fail "${step}: could not list the scenario's panes: ${error}"
+    fi
+}
+
 # The process identity authorizes this operator action. Labels still veto a
 # foreign owner/pane; missing labels or a changed launch token are evidence
 # to print, not a reason to strand this identity-verified scenario worker.
@@ -4679,7 +4709,7 @@ _scenario_delete_check_labels() {
 
 ad_delete_unusable_row() {
     local id="${1:-}" step name n token store panes sid owner pane="" pane_pid="" pane_start="" phase before coverage found="" got session_ended=no
-    local recorded_pane recorded_pid recorded_start listed_pane listed_pid pane_label matched_label identity count=0 diagnostic
+    local recorded_pane recorded_pid recorded_start listed_pane listed_pid pane_label matched_label identity count=0 diagnostic error rc
     local -a listing=()
     step="ad_delete_unusable_row ${id}"
     require_ci_image "${step}"
@@ -4731,6 +4761,7 @@ ad_delete_unusable_row() {
             fail "${step}: identity-matched session count ${count}, expected exactly one for ${recorded_pane}/${recorded_pid}/${recorded_start}"
         fi
         owner="$(_scenario_tmux show-options -qv -t "${found}" @ad_owner)" || fail "${step}: could not read the matched session's owner"
+        matched_label="$(_scenario_tmux show-options -p -qv -t "${pane}" @ad_pane)" || fail "${step}: could not read the matched pane's label"
         _scenario_delete_check_labels "${step}" "${id}" "${store}" "${token}" "${found}" "${pane}" "${owner}" "${matched_label}"
     fi
     # Keep one audited delete site for both the covered/live refusal control
@@ -4742,23 +4773,39 @@ ad_delete_unusable_row() {
             before="$(_scenario_row_json "${step}" "${id}")" || exit 1
         else
             if [[ -n "${found}" ]]; then
-                got="$(_scenario_tmux display-message -p -t "${pane}" '#{session_id} #{pane_id} #{pane_pid}')" \
-                    || fail "${step}: could not recheck the matched pane"
-                [[ "${got}" == "${found} ${pane} ${pane_pid}" && "$(_scenario_proc_starttime "${pane_pid}")" == "${pane_start}" ]] \
-                    || fail "${step}: matched pane identity changed before ending its session"
-                owner="$(_scenario_tmux show-options -qv -t "${found}" @ad_owner)" || fail "${step}: could not recheck the session's owner"
-                pane_label="$(_scenario_tmux show-options -p -qv -t "${pane}" @ad_pane)" || fail "${step}: could not recheck the pane's label"
-                _scenario_delete_check_labels "${step}" "${id}" "${store}" "${token}" "${found}" "${pane}" "${owner}" "${pane_label}"
-                end_session "${found}"
-                session_ended=yes
-                # A shared window can survive its session. End only the pane
-                # still running the exact captured worker process identity.
-                if got="$(_scenario_tmux display-message -p -t "${pane}" '#{pane_id} #{pane_pid} #{@ad_pane}')"; then
-                    read -r listed_pane listed_pid pane_label <<< "${got}"
+                if _scenario_delete_find_pane "${step} pre-stop" "${pane}"; then
+                    read -r listed_pane listed_pid pane_label <<< "${_SCENARIO_DELETE_PANE}"
                     [[ "${listed_pane}" == "${pane}" && "${listed_pid}" == "${pane_pid}" && "$(_scenario_proc_starttime "${listed_pid}")" == "${pane_start}" ]] \
-                        || fail "${step}: surviving pane process identity changed"
-                    _scenario_delete_check_labels "${step}" "${id}" "${store}" "${token}" "${found}" "${pane}" "${owner}" "${pane_label}"
-                    _scenario_tmux kill-pane -t "${pane}" || fail "${step}: could not end the owned shared pane"
+                        || fail "${step}: worker process identity changed before ending its session"
+                    # Pane and session existence are separate: a shared pane
+                    # can remain after the worker's own session has ended.
+                    if _scenario_tmux has-session -t "${found}"; then
+                        owner="$(_scenario_tmux show-options -qv -t "${found}" @ad_owner)" || fail "${step}: could not recheck the session's owner"
+                        pane_label="$(_scenario_tmux show-options -p -qv -t "${pane}" @ad_pane)" || fail "${step}: could not recheck the pane's label"
+                        _scenario_delete_check_labels "${step}" "${id}" "${store}" "${token}" "${found}" "${pane}" "${owner}" "${pane_label}"
+                        end_session "${found}"
+                        session_ended=yes
+                    else
+                        rc=$?
+                        error="$(_scenario_tmux_err)"
+                        (( rc == 1 )) && [[ "${error}" == "can't find session: ${found}"* || "${error}" == 'no server running on '* ]] \
+                            || fail "${step}: could not check the worker's session: ${error}"
+                        session_ended=already_gone
+                        printf '%s: session %s already gone before stop; checking process exit\n' "${step}" "${found}"
+                    fi
+                    # A shared window can survive its session under a viewer.
+                    # Select by pane id, never by that viewer's session id.
+                    if _scenario_delete_find_pane "${step} surviving pane" "${pane}"; then
+                        read -r listed_pane listed_pid pane_label <<< "${_SCENARIO_DELETE_PANE}"
+                        [[ "${listed_pane}" == "${pane}" && "${listed_pid}" == "${pane_pid}" && "$(_scenario_proc_starttime "${listed_pid}")" == "${pane_start}" ]] \
+                            || fail "${step}: surviving pane process identity changed"
+                        pane_label="$(_scenario_tmux show-options -p -qv -t "${pane}" @ad_pane)" || fail "${step}: could not read the surviving pane's label"
+                        _scenario_delete_check_labels "${step}" "${id}" "${store}" "${token}" "${found}" "${pane}" "${owner}" "${pane_label}"
+                        _scenario_tmux kill-pane -t "${pane}" || fail "${step}: could not end the owned shared pane"
+                    fi
+                else
+                    session_ended=already_gone
+                    printf '%s: pane %s already gone before stop; checking process exit\n' "${step}" "${pane}"
                 fi
             fi
             _scenario_check_timeout "${SCENARIO_WORKER_END_S}" "${step}"

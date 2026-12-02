@@ -2316,12 +2316,15 @@ printf 'RESULT=%s' "$?"`)
     ['exit-timeout', false], ['wrong-refusal', false], ['changed-row', false],
     ['foreign-label', false], ['shared-pane', true], ['label-mismatch', true], ['absent-labels', true],
     ['other-instance', false], ['other-pane-label', false], ['no-pane', false], ['duplicate-pane', false], ['pid-reused', true],
+    ['shared-pid-changed', false], ['shared-start-changed', false], ['shared-foreign-label', false], ['duplicate-survivor', false],
+    ['last-session', true], ['worker-ended', true], ['worker-ended-last', true], ['worker-ended-live', false],
+    ['prestop-pid-changed', false], ['prestop-start-changed', false], ['listing-error', false], ['survivor-listing-error', false],
   ] as const)('scenario-25 delete establishes process exit before removal: %s', (mode, accepted) => {
-    const declarations = ['_scenario_delete_pid_exited', '_scenario_delete_processes_exited', '_scenario_delete_check_labels']
+    const declarations = ['_scenario_delete_pid_exited', '_scenario_delete_processes_exited', '_scenario_delete_check_labels', '_scenario_delete_find_pane']
       .map(name => scenario.match(new RegExp(`^${name}\\(\\) \\{\n[\\s\\S]*?^\\}`, 'm'))?.[0] ?? '').join('\n')
     const output = shell(`${declarations}
 ${helper('ad_delete_unusable_row')}
-${['_scenario_poll_until', '_scenario_check_timeout', 'wait_until', '_scenario_worker_pane', '_scenario_check_labels'].map(name => helper(name)).join('\n')}
+${['_scenario_poll_until', '_scenario_check_timeout', 'wait_until', '_scenario_worker_pane', '_scenario_check_labels', 'end_session'].map(name => helper(name)).join('\n')}
 SCENARIO_ROOT="$HOME"
 SCENARIO_WORKER_END_S=2
 SCENARIO_POLL_S=1
@@ -2334,6 +2337,12 @@ if [[ "$MODE" == already-exited || "$MODE" == pid-reused ]]; then printf 'gone' 
 printf '0' > "$HOME/polls"
 printf '0' > "$HOME/deletes"
 printf '0' > "$HOME/revision"
+printf '0' > "$HOME/listings"
+printf 'live' > "$HOME/worker"
+printf 'live' > "$HOME/server"
+printf 'live' > "$HOME/pane"
+if [[ "$MODE" == already-exited ]]; then printf 'gone' > "$HOME/worker"; printf 'gone' > "$HOME/pane"; fi
+if [[ "$MODE" == no-pane ]]; then printf 'gone' > "$HOME/pane"; fi
 : > "$HOME/events"
 require_ci_image() { :; }
 require_scenario_home() { :; }
@@ -2341,7 +2350,7 @@ _scenario_check_instance_id() { :; }
 _scenario_tmux_check() { :; }
 check_ad_admin_shim() { :; }
 ad_store_id() { printf '%s' "$STORE"; }
-_scenario_tmux_err() { printf 'fixture failure'; }
+_scenario_tmux_err() { local error=''; IFS= read -r error < "$HOME/tmux.err" || :; printf '%s' "$error"; }
 fail() { printf 'REFUSED: %s\\n' "$*"; exit 1; }
 _scenario_now_ms() { printf '%s' "$NOW_MS"; }
 sleep() { NOW_MS=$((NOW_MS + 1000)); printf 'poll-sleep\\n' >> "$HOME/events"; }
@@ -2371,32 +2380,76 @@ ad_capture() {
     else printf '{"busy_send":"covered"}' > "$AD_OUT"; fi
 }
 _scenario_tmux() {
+    fixture_tmux "$@" 2> "$HOME/tmux.err"
+}
+fixture_tmux() {
+    local server worker pane_state target='' arg previous='' n=0 sid='$4' pid=999999991 session_exists=0
+    read -r server < "$HOME/server" || :
+    [[ "$server" == live ]] || { printf 'no server running on /fixture/socket\\n' >&2; return 1; }
+    for arg in "$@"; do [[ "$previous" != -t ]] || target="$arg"; previous="$arg"; done
+    read -r worker < "$HOME/worker" || :
+    read -r pane_state < "$HOME/pane" || :
+    if [[ "$worker" != live ]]; then sid='$5'; fi
+    if [[ "$target" == '$4' && "$worker" == live || "$target" == '$5' && "$worker" != live && "$pane_state" == live \
+        || "$target" == '$9' && "$MODE" != last-session && "$MODE" != worker-ended-last ]]; then session_exists=1; fi
     case "$1" in
         list-sessions)
-            [[ "$MODE" != already-exited ]] || return 0
-            fixture_format "\${@: -1}" '$4' '%8' 999999991 ;;
+            [[ "$worker" != live ]] || fixture_format "\${@: -1}" '$4' '%8' 999999991
+            if [[ "$worker" != live && "$pane_state" == live ]]; then fixture_format "\${@: -1}" '$5' '%8' 999999991; fi
+            [[ "$MODE" == last-session || "$MODE" == worker-ended-last ]] || fixture_format "\${@: -1}" '$9' '%9' 999999999 ;;
         list-panes)
             if [[ "$*" == *' -a '* ]]; then
-                [[ "$MODE" != already-exited ]] || return 0
-                if [[ "$MODE" == no-pane ]]; then fixture_format "\${@: -1}" '$9' '%9' 999999999
-                else fixture_format "\${@: -1}" '$4' '%8' 999999991; fi
-                if [[ "$MODE" == duplicate-pane ]]; then fixture_format "\${@: -1}" '$5' '%8' 999999991; fi
-            else fixture_format "\${@: -1}" '$4' '%8' 999999991; fi ;;
-        show-options) if [[ "$*" == *'-p '* ]]; then fixture_pane_label; else fixture_owner; fi ;;
+                read -r n < "$HOME/listings" || :; n=$((n + 1)); printf '%s' "$n" > "$HOME/listings"
+                if [[ "$MODE" == listing-error && "$n" -ge 2 || "$MODE" == survivor-listing-error && "$n" -ge 3 ]]; then printf 'connection refused\\n' >&2; return 1; fi
+                if [[ "$MODE" == worker-ended* && "$n" -ge 2 ]]; then
+                    printf 'gone' > "$HOME/worker"; printf 'gone' > "$HOME/pane"; worker=gone; pane_state=gone
+                    [[ "$MODE" == worker-ended-live ]] || printf 'gone' > "$HOME/life"
+                    if [[ "$MODE" == worker-ended-last ]]; then printf 'gone' > "$HOME/server"; printf 'no server running on /fixture/socket\\n' >&2; return 1; fi
+                fi
+                if [[ "$pane_state" == live && "$MODE" != no-pane ]]; then
+                    if [[ "$MODE" == shared-pid-changed && "$worker" != live || "$MODE" == prestop-pid-changed && "$n" -ge 2 ]]; then pid=999999997; fi
+                    fixture_format "\${@: -1}" "$sid" '%8' "$pid"
+                    if [[ "$MODE" == duplicate-pane || "$MODE" == duplicate-survivor && "$worker" != live ]]; then fixture_format "\${@: -1}" '$5' '%8' "$pid"; fi
+                fi
+                [[ "$MODE" == last-session || "$MODE" == worker-ended-last ]] || fixture_format "\${@: -1}" '$9' '%9' 999999999
+            else
+                (( session_exists )) || { printf "can't find session: %s\\n" "$target" >&2; return 1; }
+                if [[ "$target" == '$9' ]]; then fixture_format "\${@: -1}" '$9' '%9' 999999999
+                else fixture_format "\${@: -1}" "$target" '%8' 999999991; fi
+            fi ;;
+        show-options)
+            if [[ "$*" == *'-p '* ]]; then
+                [[ "$target" != '%8' || "$pane_state" == live ]] || return 0
+                [[ "$target" == '%8' || "$target" == '%9' && "$MODE" != last-session && "$MODE" != worker-ended-last ]] || return 0
+                fixture_pane_label "$target"
+            else
+                (( session_exists )) || return 0
+                fixture_owner "$target"
+            fi ;;
         display-message)
-            if [[ "$*" == *'#{session_id}'* ]]; then fixture_format "\${@: -1}" '$4' '%8' 999999991
-            elif [[ "$*" == *'#{pane_pid}'* && "$*" == *'#{pane_id}'* ]]; then
-                [[ "$MODE" == shared-pane ]] || return 1
-                fixture_format "\${@: -1}" '$4' '%8' 999999991
-            elif [[ "$*" == *'#{pane_pid}'* ]]; then fixture_format "\${@: -1}" '$4' '%8' 999999991
-            elif [[ "$MODE" == shared-pane ]]; then fixture_format "\${@: -1}" '$4' '%8' 999999991; else return 1; fi ;;
-        kill-pane) printf 'gone' > "$HOME/life"; printf 'pane-ended\\n' >> "$HOME/events" ;;
+            if [[ "$target" == '%8' && "$pane_state" == live ]]; then
+                [[ "$MODE" != shared-pid-changed || "$worker" == live ]] || pid=999999997
+                fixture_format "\${@: -1}" "$sid" '%8' "$pid"
+            elif [[ "$target" == '%9' && "$MODE" != last-session && "$MODE" != worker-ended-last ]]; then fixture_format "\${@: -1}" '$9' '%9' 999999999
+            else fixture_format "\${@: -1}" '' '' ''; fi ;;
+        has-session|kill-session)
+            (( session_exists )) || { printf "can't find session: %s\\n" "$target" >&2; return 1; }
+            [[ "$1" == kill-session ]] || return 0
+            [[ "$target" == '$4' ]] || exit 9
+            printf 'gone' > "$HOME/worker"; printf 'session-ended:$4\\n' >> "$HOME/events"
+            case "$MODE" in shared-*|duplicate-survivor) : ;; *) printf 'gone' > "$HOME/pane"; printf 'gone' > "$HOME/life" ;; esac
+            [[ "$MODE" != last-session ]] || printf 'gone' > "$HOME/server" ;;
+        kill-pane)
+            [[ "$target" == '%8' && "$pane_state" == live ]] || { printf "can't find pane: %s\\n" "$target" >&2; return 1; }
+            printf 'gone' > "$HOME/pane"; printf 'gone' > "$HOME/life"; printf 'pane-ended\\n' >> "$HOME/events" ;;
         *) exit 9 ;;
     esac
 }
 fixture_format() {
     local value="$1" owner label
-    owner="$(fixture_owner)"; label="$(fixture_pane_label)"
+    owner=''; label=''
+    [[ -z "$2" ]] || owner="$(fixture_owner "$2")"
+    [[ -z "$3" ]] || label="$(fixture_pane_label "$3")"
     value="\${value//'#{session_id}'/$2}"
     value="\${value//'#{pane_id}'/$3}"
     value="\${value//'#{pane_pid}'/$4}"
@@ -2406,6 +2459,8 @@ fixture_format() {
     printf '%s\\n' "$value"
 }
 fixture_owner() {
+    if [[ "\${1:-}" == '$5' ]]; then printf 'ad1 %s $5 viewer %s' "$TOKEN" "$STORE"; return; fi
+    if [[ "\${1:-}" == '$9' && "$MODE" != no-pane ]]; then printf 'ad1 %s $9 other-worker %s' "$TOKEN" "$STORE"; return; fi
     case "$MODE" in
         label-mismatch) printf 'ad1 aaaaaaaaaaaaaaaa $4 fixture %s' "$STORE" ;;
         absent-labels) : ;;
@@ -2416,6 +2471,9 @@ fixture_owner() {
     esac
 }
 fixture_pane_label() {
+    if [[ "\${1:-}" == '%9' ]]; then printf '%s %%9' "$TOKEN"; return; fi
+    local worker; read -r worker < "$HOME/worker" || :
+    if [[ "$MODE" == shared-foreign-label && "$worker" != live ]]; then printf '%s %%9' "$TOKEN"; return; fi
     case "$MODE" in
         label-mismatch) printf 'aaaaaaaaaaaaaaaa %%8' ;;
         absent-labels) : ;;
@@ -2423,12 +2481,11 @@ fixture_pane_label() {
         *) printf '%s %%8' "$TOKEN" ;;
     esac
 }
-end_session() {
-    [[ "$1" == '$4' ]] || exit 9
-    printf 'session-ended:$4\\n' >> "$HOME/events"
-    if [[ "$MODE" != shared-pane ]]; then printf 'gone' > "$HOME/life"; fi
+_scenario_proc_starttime() {
+    local worker n; read -r worker < "$HOME/worker" || :; read -r n < "$HOME/listings" || :
+    if [[ "$MODE" == pid-reused || "$MODE" == shared-start-changed && "$worker" != live || "$MODE" == prestop-start-changed && "$n" -ge 2 ]]; then printf '11'
+    elif [[ "$1" == 999999991 ]]; then printf '10'; else printf '20'; fi
 }
-_scenario_proc_starttime() { if [[ "$MODE" == pid-reused ]]; then printf '11'; elif [[ "$1" == 999999991 ]]; then printf '10'; else printf '20'; fi; }
 pid_alive() {
     local life n
     read -r life < "$HOME/life" || :
@@ -2464,13 +2521,28 @@ ad_admin_capture() {
         if [[ "$MODE" == changed-row ]]; then printf '1' > "$HOME/revision"; fi
     else printf '{"results":{"fixture":"ok"}}' > "$AD_OUT"; fi
 }
+# P3/P5: a gone target is not an error for reads, but is for actions/list -s.
+[[ "$(_scenario_tmux display-message -p -t %404 '#{pane_id} #{pane_pid}')" == ' ' ]] || exit 9
+[[ -z "$(_scenario_tmux show-options -qv -t '$404' @ad_owner)" ]] || exit 9
+[[ -z "$(_scenario_tmux show-options -p -qv -t %404 @ad_pane)" ]] || exit 9
+for verb in kill-pane kill-session has-session; do if _scenario_tmux "$verb" -t %404; then exit 9; fi; done
+if _scenario_tmux list-panes -s -t '$404' -F '#{pane_id}'; then exit 9; fi
+printf 'gone' > "$HOME/server"
+for verb in display-message show-options has-session kill-pane list-panes; do
+    if _scenario_tmux "$verb" -t %404; then exit 9; fi
+    [[ "$(_scenario_tmux_err)" == 'no server running on '* ]] || exit 9
+done
+printf 'live' > "$HOME/server"
 (ad_delete_unusable_row fixture)
 printf 'RESULT=%s\\n' "$?"
 while IFS= read -r event; do printf '%s\\n' "$event"; done < "$HOME/events"`, ['jq', 'tr'])
     expect(output).toContain(`RESULT=${accepted ? 0 : 1}`)
     if (accepted) {
-      expect(output).toContain(mode === 'already-exited' || mode === 'pid-reused' ? 'delete:gone' : 'session-ended:$4')
-      if (mode === 'pid-reused') expect(output).not.toContain('session-ended:')
+      expect(output).toContain(mode === 'already-exited' || mode === 'pid-reused' || mode.startsWith('worker-ended') ? 'delete:gone' : 'session-ended:$4')
+      if (mode === 'pid-reused' || mode.startsWith('worker-ended')) expect(output).not.toContain('session-ended:')
+      if (mode.startsWith('worker-ended')) expect(output).toContain('already gone before stop')
+      if (mode === 'shared-pane') expect(output).toContain('pane-ended')
+      else expect(output).not.toContain('pane-ended')
       if (mode === 'label-mismatch' || mode === 'absent-labels') expect(output).toContain('label difference:')
       expect(output).toContain('delete:gone')
       if (mode === 'covered' || mode === 'shared-pane') expect(output).toContain('delete:live\nsession-ended:$4')
@@ -2486,6 +2558,17 @@ while IFS= read -r event; do printf '%s\\n' "$event"; done < "$HOME/events"`, ['
         expect(output).toContain('"pane_pid":"999999999"')
         expect(output).toContain('"owner":"ad1 aaaaaaaaaaaaaaaa $9 fixture fedcba9876543210"')
       }
+    } else if (['shared-pid-changed', 'shared-start-changed', 'shared-foreign-label', 'duplicate-survivor', 'prestop-pid-changed', 'prestop-start-changed', 'listing-error', 'survivor-listing-error'].includes(mode)) {
+      expect(output).not.toContain('delete:gone')
+      expect(output).not.toContain('pane-ended')
+      if (mode.startsWith('prestop-') || mode === 'listing-error') expect(output).not.toContain('session-ended:')
+      expect(output).toContain(mode.includes('listing-error') ? 'could not list' : mode === 'duplicate-survivor' ? 'multiple' : mode === 'shared-foreign-label' ? 'foreign' : 'process identity changed')
+    } else if (mode === 'worker-ended-live') {
+      expect(output).toContain('already gone before stop')
+      expect(output).toContain('owned processes did not exit')
+      expect(output).toContain('session_ended=already_gone')
+      expect(output).not.toContain('session-ended:')
+      expect(output).not.toContain('delete:gone')
     } else if (mode === 'exit-timeout') {
       expect(output).toContain('owned processes did not exit')
       expect(output).not.toContain('delete:gone')
