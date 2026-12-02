@@ -75,6 +75,8 @@ Keep the queue and read `server.log`; covered delivery holds unknown outcomes wi
 **Recovery is unconfirmed**
 Automatic reconnect checks have stopped after an uncertain resume. The persona may already be connected; keep the queue and check `server.log` before restarting it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-recovery-is-unconfirmed).
 
+Covered reconnect handles a missing or never-written current transcript by bringing the same persona up fresh; a missing transcript also gets the usual history-uncertainty diagnosis. Fresh-launch failures follow ordinary recovery, including its five-failure cap. [Details](../skills/debug-slack-channel-bots/SKILL.md#a-personas-instance-runs-but-isnt-connected).
+
 **Automatic input is paused or delivery is unconfirmed**
 A human resolves the input through agent-director, then releases only the reviewed persona hold; retained deliveries need a separate review before resend. A CSCB-only restart on the same live launch keeps the hold. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-automatic-input-is-paused-or-delivery-is-unconfirmed).
 

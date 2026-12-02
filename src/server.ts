@@ -3959,7 +3959,7 @@ export async function main(): Promise<void> {
     noticeEpisodes.begin(key, 'ad-input-unconfirmed')
     noticeEpisodes.post(key, 'ad-input-unconfirmed', text)
   } })
-  setDeliveryPersonaLookup(getAppliedPersona)
+  setDeliveryPersonaLookup(getAppliedPersona, () => personaConfig ?? undefined)
   deliveryClients = createDeliveryClientFactory(agentDirectorCallTimeoutMsOf(personaConfig))
   const deferredReconnect = _buildReconnectSessionAdapter(getAppliedPersona, key => conflictLatch.isLatched(key), getAppliedPersona, { noNotice: true })
   deliveryEngines = createDeliveryEngines({

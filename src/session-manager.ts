@@ -878,6 +878,7 @@ import {
   LAUNCH_RESUMED_UNREPORTED,
   holdRestartActive,
   recordLaunchResultOutsideRestartWork,
+  scheduleRestart,
   runRestartRetryInTurn,
   runRestartWorkInTurn,
   type LaunchSessionResult,
@@ -3804,6 +3805,7 @@ export async function reconnectMcpWithCause(
   key: string,
   lastRead: LatchRowState,
   ref: string = keyRef(key),
+  options: { isStartup?: boolean } = {},
 ): Promise<ReconnectResult> {
   if (stopExpiredCoveredReconnect(key)) return { outcome: 'transient', retryDisabled: true }
   prepareSubmissionInput(key)
@@ -3875,10 +3877,49 @@ export async function reconnectMcpWithCause(
     const reconnectRun = life?.beginCoveredReconnect(key, row.session_id)
     let release = life?.acquire(key, 'reconnect'), coveredState = row.state
     if (life && !release) return defer()
+    const ready = () => (!reconnectRun || life?.coveredReconnectRun(key) === reconnectRun) && (!routeRequest || life?.coveredReconnect(key) === routeRequest) && !personaLatchedNow(key) && !isOwnRowOldLifeHeld(key) && heldGateReadingOf(key) === undefined && !waitsOnKillFailedHold(key) && (!life || (life.active(key) && (life.owner(key) === 'reconnect' || (life.owner(key) === 'free' && AGENT_DIRECTOR_DEAD_STATES.has(coveredState)))))
+    const finish = () => {
+      if (routeRequest) life?.finishCoveredReconnect(key, routeRequest)
+      if (reconnectRun) life?.finishCoveredReconnectRun(key, reconnectRun)
+      else if (!life?.coveredReconnect(key) && !life?.coveredReconnectRun(key)) life?.clearDeferred(key)
+    }
+    const reuse = async (error: AgentDirectorError): Promise<ReconnectResult> => {
+      const retire = () => {
+        const matchingRun = life?.coveredReconnectRun(key) === reconnectRun
+        finish()
+        if (matchingRun) life?.clearDeferred(key)
+      }
+      if (isAtCap(key, RESTART_FAILURE_CAP)) {
+        retire()
+        return { outcome: 'transient', retryDisabled: true }
+      }
+      const handoff = await reuseCoveredWithoutTranscript(key, error, coveredState, ready, options.isStartup === true)
+      if (handoff) {
+        const { reused, attempted } = handoff
+        if (!isReuseSpawnCollided(reused) && LIVE_ROW_LAUNCH_SUCCESS_ACTIONS.has(reused.action)) {
+          finish()
+          return { outcome: 'ok' }
+        }
+        // Once the launch policy owns the answer, the covered timer must
+        // not compete with its pending-only/full retry, hold or stop. A
+        // newer request survives; only this run's deadline is retired.
+        if (attempted || !ready() || isAtCap(key, RESTART_FAILURE_CAP) || currentAttemptLastError(key)?.armed === true || reused.action === 'latched' || reused.action === 'held' || (!isReuseSpawnCollided(reused) && reused.stopping)) {
+          retire()
+          return { outcome: 'transient', retryDisabled: true,
+            ...(reused.action === 'latched' ? { latched: true } : {}),
+            ...(!isReuseSpawnCollided(reused) && reused.stopping ? { stopping: true } : {}),
+          }
+        }
+      }
+      if (life && life.coveredReconnectRun(key) !== reconnectRun) return { outcome: 'transient', retryDisabled: true }
+      return defer()
+    }
     try {
+      if (isNoTranscriptResumeError(reconnectRun?.resumeRefused)) return await reuse(reconnectRun.resumeRefused)
       const answer = await reconnectCovered({ key, row, client, continuation: reconnectRun, now: _now,
+        definiteResumeFailure: isNoTranscriptResumeError,
         connection: () => getSessionByPersona(key),
-        ready: () => (!reconnectRun || life?.coveredReconnectRun(key) === reconnectRun) && (!routeRequest || life?.coveredReconnect(key) === routeRequest) && !personaLatchedNow(key) && !isOwnRowOldLifeHeld(key) && heldGateReadingOf(key) === undefined && !waitsOnKillFailedHold(key) && (!life || (life.active(key) && (life.owner(key) === 'reconnect' || (life.owner(key) === 'free' && AGENT_DIRECTOR_DEAD_STATES.has(coveredState))))),
+        ready,
         readRow: async () => {
           const fresh = await readPersonaOwnRow(key, { site: 'reconnect', what: 'covered reconnect' })
           if (fresh.kind !== OWN_ROW_READ_ROW || fresh.latched) return undefined
@@ -3897,20 +3938,20 @@ export async function reconnectMcpWithCause(
         notify: () => { notifyPersonaNotConnected(key, { reason: 'auto-restart-disabled', cause: 'covered reconnect unavailable', covered: true }) },
       })
       if (answer === 'ok') {
-        if (routeRequest) life?.finishCoveredReconnect(key, routeRequest)
-        if (reconnectRun) life?.finishCoveredReconnectRun(key, reconnectRun)
-        else if (!life?.coveredReconnect(key) && !life?.coveredReconnectRun(key)) life?.clearDeferred(key)
+        finish()
         return { outcome: 'ok' }
       }
       // Unsupported clients and malformed calls never become automatic pause loops.
       if (answer === 'restart-required') {
-        if (routeRequest) life?.finishCoveredReconnect(key, routeRequest)
-        if (reconnectRun) life?.finishCoveredReconnectRun(key, reconnectRun)
-        else if (!life?.coveredReconnect(key) && !life?.coveredReconnectRun(key)) life?.clearDeferred(key)
+        finish()
         return { outcome: 'transient', retryDisabled: true }
       }
       return defer()
     } catch (error) {
+      if (isNoTranscriptResumeError(error)) {
+        if (reconnectRun) reconnectRun.resumeRefused = error
+        return await reuse(error)
+      }
       // Covered errors never count as death evidence. A subsequent row read
       // alone permits the caller's existing recovery policy to run.
       console.error(`[slack] covered reconnect persona=${key}: ${describeAdFailureForLog(error)}`)
@@ -7866,7 +7907,8 @@ async function diagnoseJsonlMissing(
   err: AgentDirectorError,
   isStartup: boolean,
   read: { lastRead?: LatchRowState },
-): Promise<JsonlDiagnosis | RefusedSiteResult | LatchedSiteResult> {
+  ready?: () => boolean,
+): Promise<JsonlDiagnosis | RefusedSiteResult | LatchedSiteResult | { key: string; action: typeof SPAWN_ACTION_RETRYING }> {
   const { key } = persona
   const ref = personaRef(persona)
   // --- 1. What paths did AD try, and from where? -------------------------
@@ -7881,6 +7923,7 @@ async function diagnoseJsonlMissing(
   const instanceId = personaInstanceId(key)
   const what = 'ErrJsonlMissing diagnosis get'
   const ownRead = await readPersonaOwnRow(key, { site: 'spawnForPersona', what, ref })
+  if (ready?.() === false) return { key, action: SPAWN_ACTION_RETRYING }
   if (ownRead.kind === OWN_ROW_READ_LATCHED) {
     // an UNUSABLE NAME answer latched the persona.
     // No diagnosis is reported; the caller launches nothing.
@@ -8023,12 +8066,16 @@ const NO_TRANSCRIPT_RESUME_ERROR_CLASSES = [ErrNoSessionId, ErrJsonlMissing, Err
  * `ErrJsonlMissing`, `ErrJsonlNeverWritten`), decided by class
  * (`isAdErrorInstance`, `src/ad-error-class.ts`).
  */
-function isNoTranscriptResumeError(err: unknown): err is AgentDirectorError {
+export function isNoTranscriptResumeError(err: unknown): err is AgentDirectorError {
   return NO_TRANSCRIPT_RESUME_ERROR_CLASSES.some((errorClass) => isAdErrorInstance(err, errorClass))
 }
 
 /** What the no-transcript step is told by its caller. */
 interface NoTranscriptReuseOptions {
+  /** A covered reconnect must still own its run/request after the diagnosis read. */
+  readonly ready?: () => boolean
+  /** Covered reconnect enters launch policy only after the diagnosis succeeds. */
+  readonly reuse?: (options: ReuseSpawnOptions) => Promise<ReuseSpawnResult>
   /** Whether the launch is part of the start pass (startup-errors entries are written only then). */
   readonly isStartup: boolean
   /** The row state the caller last read before the `resume` (the diagnosis's read replaces it when it makes one); `NOTHING_READ` at the forced `resume`, which read nothing. */
@@ -8049,7 +8096,7 @@ interface NoTranscriptReuseOptions {
  * `ErrJsonlNeverWritten` or `ErrJsonlMissing` (`err`, by class;
  * `isNoTranscriptResumeError`). The collision ladder (`resumeOrFreshSpawn`)
  * and the live-row sequence's launch entry's `resume` leg
- * (`sequenceLaunchCall`) both use it. The row `resume` refused for these
+ * (`sequenceLaunchCall`), as well as covered reconnect, use it. The row `resume` refused for these
  * reasons is finished, so no live-row sequence is needed first.
  *   - `ErrJsonlMissing`: the lost-transcript diagnosis runs first
  *     (`diagnoseJsonlMissing`), because the reuse spawn resets the row it
@@ -8080,20 +8127,23 @@ async function noTranscriptReuse(
   options: NoTranscriptReuseOptions,
 ): Promise<ReuseSpawnResult> {
   const { key } = persona
+  if (options.ready?.() === false) return { key, action: SPAWN_ACTION_RETRYING }
   let diagnosis: JsonlDiagnosis | undefined
   // the diagnosis `get`, when made, is the last read before the reuse.
   const diagnosisRead: { lastRead?: LatchRowState } = {}
   if (isAdErrorInstance(err, ErrJsonlMissing)) {
-    const diagnosed = await diagnoseJsonlMissing(persona, err, options.isStartup, diagnosisRead)
+    const diagnosed = await diagnoseJsonlMissing(persona, err, options.isStartup, diagnosisRead, options.ready)
     if ('action' in diagnosed) return diagnosed
     diagnosis = diagnosed
   }
-  const result = await reuseSpawnForPersona(persona, config, {
+  if (options.ready?.() === false) return { key, action: SPAWN_ACTION_RETRYING }
+  const reuseOptions: ReuseSpawnOptions = {
     isStartup: options.isStartup,
     lastRead: diagnosisRead.lastRead ?? options.lastRead,
     retiredAtStart: options.retiredAtStart,
     forcedWhat: options.forcedWhat,
-  })
+  }
+  const result = await (options.reuse ? options.reuse(reuseOptions) : reuseSpawnForPersona(persona, config, reuseOptions))
   // success row: a retired key's success is `fresh-retired`,
   // its mark set by the reuse; the amnesia results are for any other key.
   if (result.action === SPAWN_ACTION_FRESH_RETIRED) {
@@ -8112,6 +8162,47 @@ async function noTranscriptReuse(
     key,
     action: 'fresh-after-inconclusive-amnesia',
   }
+}
+
+/** The same definite no-transcript step as the collision ladder, under reconnect ownership. */
+async function reuseCoveredWithoutTranscript(key: string, error: AgentDirectorError, state: string, ready: () => boolean, isStartup: boolean): Promise<{ reused: ReuseSpawnResult; attempted: boolean } | undefined> {
+  if (!ready() || !AGENT_DIRECTOR_DEAD_STATES.has(state)) return undefined
+  const config = configuredDeliveryConfig(), persona = config?.personas.find(p => p.key === key)
+  if (!config || !persona) return undefined
+  console.error(`[slack] spawnForPersona: ${describeAgentDirectorFailure(error)} on resume for ${personaRef(persona)} — a reuse spawn of the same id follows; nothing is deleted`)
+  let attempted = false
+  const reused = await noTranscriptReuse(persona, config, error, {
+    isStartup, lastRead: latchRowStateRead(state), retiredAtStart: undefined,
+    ready: () => ready() && !isAtCap(key, RESTART_FAILURE_CAP),
+    reuse: async reuseOptions => {
+      attempted = true
+      const previousLaunch = inFlightLaunches.get(key)
+      const launch = runInAttempt(key, 'launch', async (attempt): Promise<SpawnPersonaResult> => {
+        const reused = await reuseSpawnForPersona(persona, config, reuseOptions)
+        if (isReuseSpawnCollided(reused)) {
+          reportReuseCollisionAtSite(key)
+          return { key, action: SPAWN_ACTION_RETRYING }
+        }
+        return retryingWhenArmed(reused, attempt)
+      })
+      inFlightLaunches.set(key, launch)
+      try { return await launch } finally {
+        if (inFlightLaunches.get(key) === launch) {
+          if (previousLaunch) inFlightLaunches.set(key, previousLaunch)
+          else { inFlightLaunches.delete(key); cancelledLaunchWaits.delete(key) }
+        }
+      }
+    },
+  })
+  if (attempted && !isReuseSpawnCollided(reused)) {
+    countLaunchOutsideRestartWork(key, personaRef(persona), reused, '[slack] covered reconnect:')
+    // LAUNCH FAILURE already armed pending-only. A counted DIRECTORY (or
+    // absent retry sink) uses the ordinary configured restart/backoff gate.
+    if (sequenceLaunchCounted(reused) && !reused.pendingOnlyArmed && !isAtCap(key, RESTART_FAILURE_CAP) && ready()) {
+      scheduleRestart(key, persona.working_directory)
+    }
+  }
+  return { reused, attempted }
 }
 
 // ---------------------------------------------------------------------------
@@ -10782,7 +10873,8 @@ function noteTagPromptReading(key: string, row: Pick<GetResult, 'labels'>): bool
   return missing
 }
 let configuredPersonaForDelivery: (key: string) => Persona | undefined = () => undefined
-export function setDeliveryPersonaLookup(lookup: (key: string) => Persona | undefined): void { configuredPersonaForDelivery = lookup }
+let configuredDeliveryConfig: () => PersonaConfig | undefined = () => undefined
+export function setDeliveryPersonaLookup(lookup: (key: string) => Persona | undefined, config: () => PersonaConfig | undefined = () => undefined): void { configuredPersonaForDelivery = lookup; configuredDeliveryConfig = config }
 
 export type TagUpgradeInspection = 'current' | 'deferred' | 'replacing' | 'unreadable'
 /** Shared reader for health/restart and . It always re-reads provenance before replacement. */
@@ -11724,7 +11816,7 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
     // `row-not-interactive` and `row-absent` are never taken as proof that
     // the worker is gone. A 'transient' answer types
     // nothing and counts nothing.
-    const result = await reconnectMcpWithCause(key, lastRead, ref)
+    const result = await reconnectMcpWithCause(key, lastRead, ref, { isStartup })
     if (result.outcome === 'dead-session') return deadSessionRoute(run, row, state, result.deadCause, result.finishedState, lastRead)
     if (result.outcome === 'input-unconfirmed') return { key, action: SPAWN_ACTION_RETRYING }
     if (result.outcome === 'transient') return transientReconnectResult(key, ref, state, result)

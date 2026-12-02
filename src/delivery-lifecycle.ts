@@ -19,6 +19,7 @@ export interface CoveredReconnectRun {
   readonly request?: CoveredReconnectRequest
   exhausted?: boolean
   resumePending?: boolean
+  resumeRefused?: unknown
   priorConnection?: object
   resumeAttempt?: { instance: string; rowStartedAt: string; pausedAt?: string | null; connection?: object; unknown: boolean; reconcileBy?: number }
   replacementLaunch?: { instance: string; rowStartedAt: string; startedAt: string }

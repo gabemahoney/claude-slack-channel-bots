@@ -3130,6 +3130,19 @@ agent-director delivery route recover this way even at
 `session_restart_delay: 0`. Messages already held by agent-director keep
 their original identity across resume and are not resent.
 
+If resume instead reports `ErrNoSessionId`, `ErrJsonlNeverWritten` or
+`ErrJsonlMissing`, nothing was launched: CSCB brings up the same persona fresh
+on its existing instance id. `ErrJsonlMissing` first runs the usual diagnosis
+and posts its history-uncertainty warning only after the fresh launch succeeds;
+the other two refusals have no history to lose. These definite refusals do not
+enter the one-minute unconfirmed-recovery window or repeat that pause/resume.
+If the fresh launch fails, ordinary launch recovery owns its retries: counted
+failures retain backoff and stop at five consecutive failures with the existing
+cap notice. A launch still pending is observed through its pending-only retry;
+holds and latches retain their usual operator remedy. Reconnect adds no competing retry.
+Held requests from the replaced conversation keep their lookup identity; only
+agent-director's explicit safe-new-id result permits offering them anew.
+
 The bundled 0.18.8 client cannot perform conditional covered reconnect.
 Unsupported clients, malformed pause calls, or inconsistent coverage retain
 the restart notice above. Follow that request; restarting only the server

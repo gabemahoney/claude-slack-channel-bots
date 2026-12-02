@@ -243,6 +243,7 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
     client: BusySendClient & { binaryVersion?: string }
     continuation?: CoveredReconnectRun
     now?(): number
+    definiteResumeFailure?(error: unknown): boolean
     connection?(): { connected: boolean } | undefined
     pause(): Promise<unknown>; resume(): Promise<unknown>; ready(): boolean
     log(reason: string): void; notify(text: string): void
@@ -306,9 +307,9 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
       pausedAt: row.ended_at ?? row.state_changed_at, connection: continuation.priorConnection, unknown: true }
     try { await input.resume() }
     catch (error) {
-      // A definite create failure permits a later checked resume. Every
-      // other error conservatively retains unknown outcome for reconciliation.
-      if (classifyAdError(error).errorClass === AD_ERROR_CLASS_LAUNCH_FAILURE) continuation.resumeAttempt.unknown = false
+      // A definite create failure permits a later checked resume; the caller
+      // handles definite no-transcript refusals. Other errors stay unknown.
+      if (classifyAdError(error).errorClass === AD_ERROR_CLASS_LAUNCH_FAILURE || input.definiteResumeFailure?.(error)) continuation.resumeAttempt.unknown = false
       else continuation.resumeAttempt.reconcileBy = (input.now?.() ?? Date.now()) + COVERED_RECONNECT_RECONCILE_MS
       throw error
     }
