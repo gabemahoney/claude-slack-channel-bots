@@ -261,6 +261,16 @@ export function assertResetKeyRecovery(journal: any[], calls: KeyCall[], faults:
 }
 
 const isTypedReconnect = (call: KeyCall) => call.words.includes('send-keys') && call.words.some(word => word.startsWith('/mcp reconnect'))
+export function coveredReconnectPairs(calls: KeyCall[], instance: string, after = -Infinity, before = Infinity) {
+  const pairs: Array<{ pause: KeyCall; resume: KeyCall }> = []
+  let pause: KeyCall | undefined
+  for (const call of calls) {
+    if (callArgument(call, '--instance-id') !== instance || !Number.isFinite(call.at) || call.at < after || call.at >= before) continue
+    if (call.words[0] === 'pause' && call.words.includes('--only-if-waiting')) pause = call
+    if (call.words[0] === 'resume' && pause && call.at >= pause.at) { pairs.push({ pause, resume: call }); pause = undefined }
+  }
+  return pairs
+}
 /** Start of a server-log line's stamp in ms; NaN unless the line has the
  * logger's millisecond ISO stamp (`Date.now()`, src/logging.ts). The stamp is
  * floored: the event lies somewhere in [start, start + 1), while shim times
@@ -294,6 +304,19 @@ export function assertReconnectProof(fixedText: string, calls: KeyCall[], logLin
     check(Number.isFinite(holdStart) && holdStart >= 0 && holdStart < after, 'invalid gate hold interval')
     // NaN times count as inside the hold.
     check(!calls.some(c => isTypedReconnect(c) && !(c.at < holdStart || c.at >= after)), 'MCP reconnect typed inside the gate hold')
+  }
+  const covered = callArgument(sent, '--send-mode') === 'wait_turn' && sent.words.includes('--confirmed-delivery')
+  if (covered) {
+    const instance = 'cscb_' + key
+    check(callArgument(sent, '--instance-id') === instance && !!callArgument(sent, '--caller-uuid') && !!callArgument(sent, '--delivery-request-id'), 'covered send identity missing or foreign')
+    if (gated) check(!calls.some(c => callArgument(c, '--instance-id') === instance && ['pause', 'resume'].includes(c.words[0]!) && !(c.at < holdStart! || c.at >= after)), 'covered reconnect inside the gate hold')
+    const pairs = coveredReconnectPairs(calls, instance, after, sent.at)
+    check(pairs.length > 0, 'covered delivery lacks conditional pause then resume')
+    const connected = logLines.map(line => ({ line, at: logLineAt(line) })).find(l =>
+      l.line.includes('[slack] Session connected: persona ') && l.line.includes(`(key=${key})`) &&
+      Number.isFinite(l.at) && l.at >= pairs.at(-1)!.resume.at && l.at + LOG_STAMP_MS <= sent.at)
+    check(connected, 'covered delivery lacks fresh MCP connection after resume')
+    return { path: 'covered' as const, at: pairs.at(-1)!.pause.at, sent: sent.at }
   }
   const typed = calls.filter(c => isTypedReconnect(c) && c.at >= after && c.at < sent.at)
   if (typed.length >= 1) return { path: 'typed' as const, at: typed[0]!.at, sent: sent.at }
@@ -512,15 +535,18 @@ try {
     const fixed=j.find(r=>r.kind==='fixed'&&r.seq===target?.seq);check(fixed,'reconnect target not fixed')
     // arg3, given only by the gate-held case, is its hold start (see assertReconnectProof).
     const hold=arg3===''?undefined:Number(arg3)
-    const proof=assertReconnectProof(fixed.parts?.[0],calls(),readFileSync(join(state!,'server.log'),'utf8').split('\n'),key!,Number(arg2),hold)
+    const ownCalls = calls(), submitted=j.find(r=>r.kind==='submitted'&&r.seq===target.seq&&r.part===1)
+    if(submitted) check(ownCalls.some(c=>callArgument(c,'--instance-id')==='cscb_'+key&&callArgument(c,'--caller-uuid')===submitted.caller_uuid&&callArgument(c,'--delivery-request-id')===submitted.delivery_request_id&&callArgument(c,'--text')===fixed.parts?.[0]),'covered reconnect send lacks matching durable intent')
+    const proof=assertReconnectProof(fixed.parts?.[0],ownCalls,readFileSync(join(state!,'server.log'),'utf8').split('\n'),key!,Number(arg2),hold)
     const inHold=hold===undefined?'':', none typed inside the hold from '+arg3
-    console.log(proof.path==='typed'?'recorded: MCP reconnect precedes item '+arg+' after hold '+arg2+inHold
+    console.log(proof.path==='covered'?'recorded: covered MCP reconnect precedes item '+arg+' after hold '+arg2+inHold:proof.path==='typed'?'recorded: MCP reconnect precedes item '+arg+' after hold '+arg2+inHold
       :'recorded: native MCP session reconnect precedes item '+arg+' after hold '+arg2+inHold+'; no CSCB reconnect in the window')
   } else if(command==='reconnects') {
     // 4 typed variants; 3 only when the gate-held case proved the native path
     // (cases 1, 2 and 5 each proved their own typed reconnect in disjoint windows).
     const want=arg===''?4:Number(arg);check(want===4||want===3,'invalid reconnect variant count')
-    check(calls().filter(isTypedReconnect).length>=want,'not all MCP reconnect variants typed')
+    if(arg2==='covered') check(coveredReconnectPairs(calls(),'cscb_'+key).length>=want,'not all covered MCP reconnect variants completed')
+    else check(calls().filter(isTypedReconnect).length>=want,'not all MCP reconnect variants typed')
   } else if(command==='socket-tickets'||command==='socket-reopened') {
     // arg: the Slack stub's record file; arg2: the persona label;
     // socket-reopened's arg3: socket-tickets' JSON output after the stop.

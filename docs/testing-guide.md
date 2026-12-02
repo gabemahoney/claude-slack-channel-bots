@@ -534,10 +534,10 @@ receipts for absent `busy_send`, projected `not_covered`, and safe
 launch explicitly skips those legacy legs; projecting an uncovered field
 cannot change its transport.
 
-Covered held-to-Final, unknown lookup and default-off reconnect checks use
+Covered held-to-Final, unknown lookup and unsupported-client reconnect checks use
 synthetic custody facts through an explicit fixture adapter. They check
 submitted-before-send, lookup-only recovery after queue/engine recreation,
-no duplicate/raw send, and no automatic pause/resume before E6. Native stub
+no duplicate/raw send, and no automatic pause/resume through a client lacking the conditional capability. Native stub
 receipt counts guard against accidental input from synthetic covered cases.
 After removing the custody shim's control file, fixture cleanup runs a real
 AD `kill` through `cscb_run`, with a shell retained as AD's recorded parent.
@@ -550,7 +550,7 @@ logs; missing tmux evidence, a failed kill and direct server tmux evidence
 must fail closure. The full logging shims and native AD-to-tmux chain are
 exercised only by the container test-68 rerun.
 These checks do not prove E2 client serialization, Claude busy-send transport,
-native holds/turn-start confirmation, an OS crash during send, or E6 reconnect.
+native holds/turn-start confirmation, an OS crash during send, or native conditional reconnect.
 Those need the matching candidate/client and real Claude; the stub has no
 FileChanged/asyncRewake route.
 
@@ -602,6 +602,14 @@ the release record has boolean `candidate_overlay: true`. Ordinary records
 still require a plain release; string `"true"` grants no exception. The shell
 controls in `fixtures/ci-candidate-controls.ts` execute `check_ad_runtime`
 with an inert executable and retain exact version/commit/digest checks.
+
+Conditional covered reconnect has production-wiring unit checks for the effective
+client/binary guard, fresh finished-row evidence, busy refusals, route-request
+deduplication and lease handoff. Test-37's covered proof requires the persona's
+conditional pause, resume and new MCP connection before its matching covered
+send; its covered count uses ordered pause/resume pairs. Synthetic controls
+reject foreign, unconditional, reversed and out-of-window evidence. Native
+test-37/38 with the matching candidate runtime and client establish acceptance.
 
 ### Asynchronous AD recovery assertions
 

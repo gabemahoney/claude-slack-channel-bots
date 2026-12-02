@@ -9,8 +9,9 @@ import { spawnSync } from 'node:child_process'
 
 const repo = resolve(import.meta.dir, '../../..')
 const clientEntry = process.argv[2] ? join(resolve(process.argv[2]), 'dist/index.js') : Bun.resolveSync('agent-director', repo)
-mkdirSync(join(repo, '.scratch'), { recursive: true })
-const root = mkdtempSync(join(repo, '.scratch/busy-client-'))
+const scratch = process.env.CSCB_CLIENT_CONTROL_SCRATCH ?? join(repo, '.scratch')
+mkdirSync(scratch, { recursive: true })
+const root = mkdtempSync(join(scratch, 'busy-client-'))
 try {
   const built = await Bun.build({ entrypoints: [join(import.meta.dir, 'busy-send-client-cases.ts')],
     target: 'bun', packages: 'external', outdir: root,

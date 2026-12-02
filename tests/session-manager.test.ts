@@ -53,7 +53,7 @@ import { _resetConfigDirFs, _resetConfiguredPersonaQuery, _resetFindMissingMemo,
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 useImmediateTypingLifecycle()
 
-import type { GetResult, ListRow, SpawnParams, StatusResult } from 'agent-director'
+import type { Client, GetResult, ListRow, SpawnParams, StatusResult } from 'agent-director'
 import { UNUSABLE_RECORDED_NAME_PHRASE } from '../src/ad-description-phrases.ts'
 import {
   AD_ERROR_CLASS_CONFIG,
@@ -24924,12 +24924,117 @@ describe('CI round 3: create-timeout recovery uses the first retry past B', () =
   })
 })
 
-// b.r6d: production gate stays off until AD E6 is announced.
+// Covered reconnect keeps unsupported clients on the notice-only path.
 import { errSpawnNotPausable as errConditionalPause } from './test-helpers/agent-director-stub.ts'
+import { CI_AD_RUNTIME_VERSION, COVERED_AD_VERSION } from './test-helpers/agent-director-versions.ts'
+import { createDeliveryAdScope } from '../src/delivery-ad-scope.ts'
+import { registerSession, unregisterSession } from '../src/registry.ts'
+import { makeTransport as reconnectTransport, makeSessionServer as reconnectServer } from './test-helpers/persona-routing-harness.ts'
 
-describe('b.r6d regression: covered production reconnect default off', () => {
+describe('covered production reconnect and compatibility fallback', () => {
   let life: DeliveryLifecycle | undefined
   afterEach(async () => { await life?.stop(); life = undefined; setDeliveryLifecycle(undefined); recoveryAfterEach() })
+  test.each(['not_waiting', 'turn_pending'] as const)('b.6hj %s retains its deferred retry and conditionally pauses again', async cause => {
+    const { h, p } = buildRecoveryCase()
+    life = createDeliveryLifecycle({ clock: h.clock }); setDeliveryLifecycle(life)
+    const row = harnessRow(h, harnessPersona(h, p), { state: 'waiting', busy_send: 'covered' })
+    let attempts = 0, paused = false
+    h.script({ binaryVersion: COVERED_AD_VERSION,
+      getFn: () => ({ ...row, state: paused ? 'ended' : 'waiting' }),
+      pauseFn: () => { if (++attempts === 1) return errConditionalPause('pause', cause); paused = true; return {} },
+    })
+    life.setReconnect(async () => { await reconnectMcpWithCause(p, WAITING_READ) })
+    expect(await reconnectMcpWithCause(p, WAITING_READ)).toEqual({ outcome: 'transient' })
+    expect(life.deferred(p)).toEqual({ due: false })
+    await h.clock.advance(NOT_NOW_RETRY_MS[0] - 1); expect(attempts).toBe(1)
+    await h.clock.advance(1); expect(attempts).toBe(2)
+    expect(h.stub.calls.resumeCalls).toHaveLength(1)
+    expect(life.deferred(p)).toBeUndefined(); expect(h.notices).toEqual([])
+  })
+  test('b.6hj server adapter does not rearm an unsupported covered pause', async () => {
+    const { h, p } = buildRecoveryCase()
+    life = createDeliveryLifecycle({ clock: h.clock }); setDeliveryLifecycle(life)
+    h.script({ getResult: harnessRow(h, harnessPersona(h, p), { state: 'waiting', busy_send: 'covered' }), statusResult: cannedStatusResult({ state: 'waiting' }) })
+    life.defer(p)
+    expect(await _buildReconnectSessionAdapter(key => harnessPersona(h, key))(p)).toBe('transient')
+    expect(life.deferred(p)).toBeUndefined()
+    expect(h.stub.calls.pauseCalls).toEqual([]); expect(h.notices).toHaveLength(1)
+  })
+  test.each([false, true])('b.6hj effective scoped capability %s controls pause independently of singleton', async capable => {
+    const scope = createDeliveryAdScope()
+    const { h, p } = buildRecoveryCase({ deliveryScope: scope })
+    life = createDeliveryLifecycle({ clock: h.clock }); setDeliveryLifecycle(life)
+    const row = harnessRow(h, harnessPersona(h, p), { state: 'waiting', busy_send: 'covered' })
+    h.script({ binaryVersion: capable ? undefined : COVERED_AD_VERSION })
+    let paused = false, pauses = 0, resumes = 0
+    const scoped = makeStubClient({
+      binaryVersion: capable ? COVERED_AD_VERSION : CI_AD_RUNTIME_VERSION,
+      getFn: () => ({ ...row, state: paused ? 'ended' : 'waiting' }),
+      pauseFn: () => { paused = true; pauses++; return {} },
+      resumeFn: () => { resumes++; return { instance_id: row.instance_id } },
+    })
+    await scope.run(p, scoped as unknown as Client, () => {}, () => reconnectMcpWithCause(p, WAITING_READ))
+    expect([pauses, resumes]).toEqual(capable ? [1, 1] : [0, 0])
+    expect(h.stub.calls.pauseCalls).toEqual([])
+    expect(h.notices).toHaveLength(capable ? 0 : 1)
+  })
+  test('b.6hj a connected route request traverses the real server adapter and health bookkeeping cannot retrigger it', async () => {
+    const { h, p } = buildRecoveryCase()
+    life = createDeliveryLifecycle({ clock: h.clock }); setDeliveryLifecycle(life)
+    const persona = harnessPersona(h, p)
+    const row = harnessRow(h, persona, { state: 'waiting', busy_send: 'covered' })
+    let paused = false
+    h.script({ binaryVersion: COVERED_AD_VERSION, statusResult: cannedStatusResult({ state: 'waiting' }),
+      getFn: () => ({ ...row, state: paused ? 'ended' : 'waiting' }),
+      pauseFn: () => { paused = true; return {} },
+    })
+    registerSession(persona.working_directory, p, reconnectTransport('route-mcp'), reconnectServer([]))
+    try {
+      life.requestCoveredReconnect(p, 'held-request', row.session_id)
+      const run = _buildReconnectSessionAdapter(key => harnessPersona(h, key))
+      expect(await run(p)).toBe('success')
+      expect(h.stub.calls.pauseCalls).toEqual([{ instance_id: row.instance_id, only_if_waiting: true }])
+      expect(h.stub.calls.resumeCalls).toHaveLength(1)
+      forgetNotConnectedEpisode(p)
+      life.requestCoveredReconnect(p, 'held-request', row.session_id)
+      expect(life.coveredReconnect(p)).toBeUndefined()
+      expect(await run(p)).toBe('success')
+      expect(h.stub.calls.pauseCalls).toHaveLength(1)
+      expect(h.stub.calls.sendKeysCalls).toEqual([]); expect(h.notices).toEqual([])
+    } finally { unregisterSession(p) }
+  })
+  test('b.6hj an older resume completion preserves a newer route request and its timer', async () => {
+    const { h, p } = buildRecoveryCase()
+    life = createDeliveryLifecycle({ clock: h.clock }); setDeliveryLifecycle(life)
+    const persona = harnessPersona(h, p), row = harnessRow(h, persona, { state: 'waiting', busy_send: 'covered' })
+    let paused = false
+    h.script({ binaryVersion: COVERED_AD_VERSION, statusResult: cannedStatusResult({ state: 'waiting' }),
+      getFn: () => ({ ...row, state: paused ? 'ended' : 'waiting' }),
+      pauseFn: () => { paused = true; return {} },
+      resumeFn: () => { life!.requestCoveredReconnect(p, 'new-request', row.session_id); return { instance_id: row.instance_id } },
+    })
+    life.requestCoveredReconnect(p, 'old-request', row.session_id)
+    expect(await _buildReconnectSessionAdapter(key => harnessPersona(h, key))(p)).toBe('success')
+    expect(life.coveredReconnect(p)?.identity).toBe('new-request')
+    expect(life.deferred(p)).toEqual({ due: false })
+  })
+  test('b.6hj default production reconnect pauses conditionally then resumes only after a fresh ended read', async () => {
+    const { h, p } = buildRecoveryCase()
+    expect(h.config.session_restart_delay).toBe(0)
+    life = createDeliveryLifecycle({ clock: h.clock }); setDeliveryLifecycle(life)
+    const row = harnessRow(h, harnessPersona(h, p), { state: 'waiting', busy_send: 'covered' })
+    let paused = false
+    const order: string[] = []
+    h.script({ binaryVersion: COVERED_AD_VERSION,
+      getFn: () => { order.push(paused ? 'get-ended' : 'get-waiting'); return { ...row, state: paused ? 'ended' : 'waiting' } },
+      pauseFn: params => { order.push('pause'); expect(params.only_if_waiting).toBe(true); paused = true; return {} },
+      resumeFn: () => { order.push('resume'); expect(order.at(-2)).toBe('get-ended'); return { instance_id: row.instance_id } },
+    })
+    expect(await reconnectMcpWithCause(p, WAITING_READ)).toEqual({ outcome: 'ok' })
+    expect(order).toEqual(['get-waiting', 'get-waiting', 'pause', 'get-ended', 'resume'])
+    expect(h.stub.calls.sendKeysCalls).toEqual([]); expect(h.stub.calls.killCalls).toEqual([])
+    expect(h.notices).toEqual([]); expect(life.owner(p)).toBe('free')
+  })
   test('b.r6d C5 C6 configured notice identity survives only for active keys; retire/re-add and global clear drop coverage', async () => {
     const { h, p, b } = buildRecoveryCase()
     const { buildCoveredRestartNotice } = await import('../src/covered-delivery.ts')
@@ -24969,8 +25074,8 @@ describe('b.r6d regression: covered production reconnect default off', () => {
       if (h.stub.calls.sendKeysCalls.length) await life.stop()
       await first
     }
-    expect(await first).toEqual({ outcome: 'transient' })
-    expect(await reconnectMcpWithCause(p, WAITING_READ)).toEqual({ outcome: 'transient' })
+    expect(await first).toEqual({ outcome: 'transient', retryDisabled: true })
+    expect(await reconnectMcpWithCause(p, WAITING_READ)).toEqual({ outcome: 'transient', retryDisabled: true })
     expect(h.stub.calls.sendKeysCalls).toEqual([])
     expect(h.stub.calls.pauseCalls).toEqual([])
     expect(h.stub.calls.resumeCalls).toEqual([])
@@ -24993,7 +25098,7 @@ describe('b.r6d covered reconnect factory E6 seam', () => {
     const calls: string[] = [], logs: string[] = [], notices: string[] = []
     let current: GetResult | undefined = row, ready = true, pauseError: Error | undefined
     const run = createCoveredReconnect(enabled === undefined ? {} : { onlyIfWaiting: enabled })
-    const input = { key: 'test', row, ready: () => ready,
+    const input = { key: 'test', row, client: makeStubClient({ binaryVersion: COVERED_AD_VERSION }), ready: () => ready,
       readRow: async () => { calls.push('get'); return current },
       pause: async () => { calls.push('pause'); if (pauseError) throw pauseError; current = { ...row, state: 'ended' } },
       resume: async () => { calls.push('resume') },
@@ -25003,15 +25108,11 @@ describe('b.r6d covered reconnect factory E6 seam', () => {
       row(value: GetResult | undefined) { current = value }, ready(value: boolean) { ready = value }, error(value: Error) { pauseError = value } }
   }
 
-  test('default off announces once per persona and conversation with no reads, pause or resume', async () => {
+  test('default on conditionally pauses and resumes with no notice', async () => {
     const h = await fixture()
-    expect(await h.run()).toBe('restart-required')
-    expect(await h.run()).toBe('restart-required')
-    expect(h.calls).toEqual([])
-    expect(h.notices).toEqual([h.notice]); expect(h.logs).toHaveLength(1)
-    h.input.row = { ...h.input.row, session_id: 'session-b' }
-    expect(await h.run()).toBe('restart-required')
-    expect(h.notices).toEqual([h.notice, h.notice]); expect(h.logs).toHaveLength(2)
+    expect(await h.run()).toBe('ok')
+    expect(h.calls).toEqual(['get', 'pause', 'get', 'resume'])
+    expect(h.notices).toEqual([])
   })
   test('b.r6d C6 forget/re-add only resets one disabled persona; clear resets both', async () => {
     const h = await fixture(true); h.error(errInvalidFlags('pause'))
@@ -25136,7 +25237,7 @@ describe('b.r6d enabled production reconnect callbacks: lifecycle leases', () =>
     life.observeRow(key, row)
     const log: string[] = [], notices: unknown[] = [], owners: string[] = []
     let paused = false
-    const client = makeStubClient({ ...calls,
+    const client = makeStubClient({ ...calls, binaryVersion: COVERED_AD_VERSION,
       pauseFn: params => {
         owners.push(life!.owner(key))
         expect(params).toEqual({ instance_id: row.instance_id, only_if_waiting: true })
@@ -25169,7 +25270,7 @@ describe('b.r6d enabled production reconnect callbacks: lifecycle leases', () =>
     const row = cannedGetResult({ instance_id: personaInstanceId(key), busy_send: 'covered', state: 'waiting' })
     life.observeRow(key, row)
     let reads = 0, releaseOther: (() => void) | undefined
-    const client = makeStubClient(calls)
+    const client = makeStubClient({ ...calls, binaryVersion: COVERED_AD_VERSION })
     await runEnabledReconnectBranch({ key, row, life, client, log: [], notices: [],
       readRow: async () => {
         if (++reads === 2) {

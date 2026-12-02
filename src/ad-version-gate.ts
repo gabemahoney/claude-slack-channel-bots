@@ -257,6 +257,16 @@ const FLOOR_CORE: VersionCore = (() => {
   return core
 })()
 
+/** Feature gates compare strict numeric cores, counting release candidates as their release. */
+export function meetsAdFeatureVersion(version: unknown, minimum: string): boolean {
+  if (typeof version !== 'string') return false
+  const core = parseStrict(version), floor = parseStrict(minimum)
+  if (!core || !floor) return false
+  if (core.major !== floor.major) return core.major > floor.major
+  if (core.minor !== floor.minor) return core.minor > floor.minor
+  return core.patch >= floor.patch
+}
+
 /**
  * True when `version` meets CSCB's Phase 1 floor.
  *

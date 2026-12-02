@@ -2570,6 +2570,49 @@ afterEach(async () => { for (const h of busyHarnesses.splice(0)) await h.cleanup
 async function busy(options: Parameters<typeof makeBusyHarness>[0] = {}) { const h = await makeBusyHarness(options); busyHarnesses.push(h); return h }
 
 describe('b.r6d covered factory custody', () => {
+  test('b.6hj connected route_unavailable retries after releasing delivery ownership, then never pause-loops that identity', async () => {
+    let h!: EngineHarness, reconnects = 0
+    const client = makeStubClient({
+      getFn: () => h.p().row,
+      sendKeysResult: cannedBusyResult({ reason: 'route_unavailable', wait: { reason: 'route_unavailable', since: '' } }),
+      getDeliveryResult: cannedDeliveryLookup(cannedBusyResult({ reason: 'route_unavailable', wait: { reason: 'route_unavailable', since: '' } })),
+    })
+    h = await harness({ clientFor: async () => client, reconnect: async key => {
+      expect(h.lifecycle.owner(key)).toBe('free')
+      reconnects++
+      const request = h.lifecycle.coveredReconnect(key)!
+      expect(request).toBeDefined()
+      h.lifecycle.finishCoveredReconnect(key, request)
+    } })
+    h.p().row.busy_send = 'covered'
+    await h.accept('head'); await h.accept('tail')
+    await h.tick()
+    expect(h.p().connected).toBe(true)
+    expect(h.lifecycle.coveredReconnect('alpha')).toBeDefined()
+    expect(reconnects).toBe(0)
+    await h.advance(NOT_NOW_RETRY_MS[0] - 1); expect(reconnects).toBe(0)
+    await h.advance(1); expect(reconnects).toBe(1)
+    await h.advance(NOT_NOW_RETRY_MS[0] * 3); expect(reconnects).toBe(1)
+    expect(h.queue.openCount('alpha')).toBe(2)
+    expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(1)
+  })
+
+  test('b.6hj disconnected covered FIFO does not send until reconnect restores MCP', async () => {
+    let h!: EngineHarness
+    const sent: string[] = []
+    const client = makeStubClient({ getFn: () => h.p().row, sendKeysFn: params => {
+      sent.push(params.text!)
+      return cannedBusyResult({ class: 'delivered_confirmed', final: true })
+    } })
+    h = await harness({ clientFor: async () => client, reconnect: async key => { h.p(key).connected = true; h.lifecycle.clearDeferred(key) } })
+    h.p().row.busy_send = 'covered'; h.p().connected = false
+    await h.accept('first'); await h.accept('second')
+    h.lifecycle.defer('alpha')
+    await h.tick(); expect(sent).toEqual([])
+    await h.advance(NOT_NOW_RETRY_MS[0] + DELIVERY_ROW_POLL_MS * 3)
+    expect(sent).toEqual(['first', 'second'])
+    expect(h.queue.openCount('alpha')).toBe(0)
+  })
   test('covered waiting row without launch identity still sends', async () => {
     const h = await busy()
     delete h.row.launch_started_at
@@ -2639,7 +2682,7 @@ describe('b.r6d covered factory custody', () => {
     expect(h.queue.openCount('alpha')).toBe(1)
     expect(h.completions).toBe(0)
     expect(h.notices).toEqual([])
-    if (reason === 'route_unavailable') expect(h.logs).toHaveLength(1)
+    if (reason === 'route_unavailable') { expect(h.logs).toEqual([h.module.COVERED_ROUTE_RECONNECT_LOG]); assertNoLeak(h.logs) }
   })
   test.each(['queued', 'sent_unconfirmed'] as const)('non-Final %s is custody, never a receipt', async klass => {
     const h = await busy(); h.script.sendKeysResult = cannedBusyResult({ class: klass })

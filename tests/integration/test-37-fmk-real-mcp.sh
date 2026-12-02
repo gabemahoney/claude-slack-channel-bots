@@ -27,7 +27,10 @@ start_server --live
 wait_socket_reopened "${SOCKETS}"
 real_dm "${REAL_LABEL}" 'server restart reconnect'
 real_wait_delivery "${REAL_KEY}" 1
-case_assert reconnect-proof 1 "${RESTART_MARK}"
+CASE1="$(case_assert reconnect-proof 1 "${RESTART_MARK}")"
+echo "${CASE1}"
+RECONNECT_MODE=typed
+if [[ "${CASE1}" == 'recorded: covered MCP reconnect '* ]]; then RECONNECT_MODE=covered; fi
 real_wait_idle "${REAL_KEY}"
 DROP_MARK="$(date +%s%3N)"
 real_drop_mcp "${REAL_KEY}"
@@ -62,7 +65,7 @@ wait_socket_reopened "${SOCKETS}"
 real_dm "${REAL_LABEL}" 'reconnect after empty queue restart'
 real_wait_delivery "${REAL_KEY}" 5
 case_assert reconnect-proof 5 "${MARK}"
-case_assert reconnects "${RECONNECT_VARIANTS}"
+case_assert reconnects "${RECONNECT_VARIANTS}" "${RECONNECT_MODE}"
 
 case_assert launches
 real_finish "${REAL_KEY}"

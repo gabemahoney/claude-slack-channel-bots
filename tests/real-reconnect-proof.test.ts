@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { assertReconnectProof, hasNewOpenSocket, socketTickets, stubSocketRecords } from './integration/fixtures/real-case-assertions.ts'
+import { coveredReconnectPairs, assertReconnectProof, hasNewOpenSocket, socketTickets, stubSocketRecords } from './integration/fixtures/real-case-assertions.ts'
 import { runFixture } from './test-helpers/test33-receipt-boundary.ts'
 
 // test-37's reconnect proofs. Case 4 (gate held) accepts the native client's
@@ -36,6 +36,30 @@ const r37aCalls = () => [...earlier, call(TEXT, ITEM)]
 const prove = (calls: Call[], log: string[], hold: number | null = HOLD, after = RELEASE, key = KEY) =>
   assertReconnectProof(ITEM, calls, log, key, after, hold ?? undefined)
 const reason = (f: () => unknown) => { try { f() } catch (e) { return (e as Error).message } return 'accepted' }
+
+describe('b.6hj covered reconnect proof', () => {
+  const pause: Call = { at: RELEASE + 1, words: ['pause', '--instance-id', 'cscb_' + KEY, '--only-if-waiting'] }
+  const resume: Call = { at: RELEASE + 100, words: ['resume', '--instance-id', 'cscb_' + KEY] }
+  const send: Call = { at: TEXT, words: ['send-keys', '--instance-id', 'cscb_' + KEY, '--send-mode', 'wait_turn', '--confirmed-delivery', '--caller-uuid', 'caller', '--delivery-request-id', 'request', '--text', ITEM] }
+  test('counts completed conditional pairs, never refused pauses or foreign resumes', () => {
+    expect(coveredReconnectPairs([pause, { ...pause, at: pause.at + 1 }, resume], 'cscb_' + KEY)).toHaveLength(1)
+    expect(coveredReconnectPairs([pause, { ...resume, words: ['resume', '--instance-id', 'other'] }], 'cscb_' + KEY)).toEqual([])
+    expect(coveredReconnectPairs([{ ...pause, words: pause.words.slice(0, -1) }, resume], 'cscb_' + KEY)).toEqual([])
+    expect(coveredReconnectPairs([pause, resume], 'cscb_' + KEY, resume.at + 1)).toEqual([])
+  })
+  test('requires conditional pause, ordered resume and fresh connected evidence before the covered send', () => {
+    expect(prove([pause, resume, send], r37aLog).path).toBe('covered')
+  })
+  test.each(['plain', 'reversed', 'foreign', 'late', 'no-connect', 'in-hold'] as const)('rejects %s evidence', fault => {
+    const p = { ...pause, words: [...pause.words] }, r = { ...resume, words: [...resume.words] }
+    if (fault === 'plain') p.words.pop()
+    if (fault === 'reversed') r.at = p.at - 1
+    if (fault === 'foreign') p.words[2] += 'other'
+    if (fault === 'late') r.at = TEXT + 1
+    if (fault === 'in-hold') p.at = HOLD + 1
+    expect(reason(() => prove([p, r, send], fault === 'no-connect' ? [] : r37aLog))).not.toBe('accepted')
+  })
+})
 
 describe('gate-held reconnect proof (case 4)', () => {
   test('typed reconnect after the release passes as before and records the typed path', () => {
