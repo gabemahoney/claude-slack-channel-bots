@@ -894,7 +894,13 @@
 # harness makes, through agent-director-admin
 #                                      (`ad_admin_capture`): a human removing the row with the
 #                                      unusable name; refuses unless the row's recorded session name
-#                                      holds the `.` `ad_store_unusable_name` wrote; fails unless
+#                                      holds the `.` `ad_store_unusable_name` wrote. Reads AD's
+#                                      busy_send coverage; only a covered, still-running worker gets
+#                                      a negative delete control (ErrSpawnNotDeletable, row unchanged).
+#                                      Checks launch/store labels, ends the real session by $N (and
+#                                      an owned shared pane by %N), then waits SCENARIO_WORKER_END_S
+#                                      for all recorded agent/issuer process identities to exit.
+#                                      Never targets the unusable name or signals a PID. Fails unless
 #                                      `delete` exits 0 reporting the id `ok` and the row is gone
 #
 # The find-missing loop (fmk mode; only for a latched persona's row, which CSCB
@@ -4543,8 +4549,52 @@ ad_kill_include_finished() {
     cat -- "${AD_KILL_OUT}"
 }
 
+# Read-only identity check: missing/reused PIDs and zombies are exited;
+# an unreadable identity or a foreign/unknown namespace is never exit proof.
+_scenario_delete_pid_exited() {
+    local pid="$1" start="$2" namespace="${3:-}" actual ours
+    [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || return 1
+    if [[ -n "${namespace}" ]]; then
+        ours="$(readlink /proc/self/ns/pid 2> /dev/null)" || return 1
+        [[ "${ours}" == "${namespace}" ]] || return 1
+    fi
+    actual="$(_scenario_proc_starttime "${pid}")"
+    if [[ -z "${actual}" ]]; then
+        [[ ! -d "/proc/${pid}" ]] && _scenario_pid_gone "${pid}"
+        return
+    fi
+    [[ "${start}" =~ ^[0-9]+$ ]] || return 1
+    [[ "${actual}" != "${start}" ]] || _scenario_pid_gone "${pid}"
+}
+
+# Refresh the exit scope on every poll, including AD's registered issuers
+# for every published Launch of a covered conversation. No store writes.
+_scenario_delete_processes_exited() {
+    local id="$1" coverage="$2" pane_pid="${3:-}" pane_start="${4:-}" step query rows fields pid start namespace
+    step="scenario 25 process exit ${id}"
+    require_ci_image "${step}"
+    require_scenario_home "${step}"
+    _scenario_check_instance_id "${step}" "${id}"
+    query="SELECT pid, COALESCE(proc_starttime, '') AS start_time, '' AS pid_namespace FROM spawns WHERE instance_id = '${id}' AND pid IS NOT NULL
+        UNION SELECT pane_pid, COALESCE(pane_starttime, ''), '' FROM spawns WHERE instance_id = '${id}' AND pane_pid IS NOT NULL"
+    if [[ "${coverage}" == covered ]]; then
+        query+=" UNION SELECT p.pid, p.start_time, COALESCE(p.pid_namespace, '') FROM busy_send_launch_processes p
+            JOIN busy_send_launches l ON l.launch_id = p.launch_id JOIN spawns s ON s.busy_conversation_id = l.conversation_id
+            WHERE s.instance_id = '${id}' AND l.instance_id = s.instance_id
+                AND l.phase IN ('current', 'superseded') AND (l.phase = 'current' OR l.end_cause IS NOT 'candidate_replaced')"
+    fi
+    rows="$(_scenario_store_read "${step}" "${query}" json)" || exit 1
+    fields="$(jq -er 'if type == "array" then map([(.pid | tostring), .start_time, .pid_namespace] | @tsv) | join("\n") else error("invalid process scope") end' <<< "${rows:-[]}")" \
+        || fail "${step}: could not read the owned process identities"
+    while IFS=$'\t' read -r pid start namespace; do
+        [[ -n "${pid}" ]] || continue
+        _scenario_delete_pid_exited "${pid}" "${start}" "${namespace}" || return 1
+    done <<< "${fields}"
+    [[ -z "${pane_pid}" ]] || _scenario_delete_pid_exited "${pane_pid}" "${pane_start}"
+}
+
 ad_delete_unusable_row() {
-    local id="${1:-}" step name n
+    local id="${1:-}" step name n token store sessions sid owner expected pane="" pane_pid="" pane_start="" phase before coverage found="" got
     step="ad_delete_unusable_row ${id}"
     require_ci_image "${step}"
     require_scenario_home "${step}"
@@ -4556,14 +4606,68 @@ ad_delete_unusable_row() {
     # whose recorded name ad_store_unusable_name made unusable.
     [[ "${name}" == *.* ]] \
         || fail "${step}: refused: the row's recorded session name '${name}' holds no '.'; this step removes only the row scenario 25 made unusable"
+    _scenario_tmux_check "${step}"
     check_ad_admin_shim "${step}"
-    ad_admin_capture delete --instance-id "${id}"
-    if (( AD_RC != 0 )); then
-        sed 's/^/  | /' "${AD_OUT}" "${AD_ERR}" >&2
-        fail "${step}: agent-director-admin delete exited ${AD_RC}"
+    ad_capture get --instance-id "${id}"
+    (( AD_RC == 0 )) || fail "${step}: could not read AD's reported coverage"
+    coverage="$(jq -er '.busy_send // "not_covered" | select(. == "covered" or . == "not_covered")' "${AD_OUT}")" \
+        || fail "${step}: AD reported invalid coverage"
+    token="$(_scenario_store_read "${step}" "SELECT launch_token FROM spawns WHERE instance_id = '${id}'")" || exit 1
+    [[ "${token}" =~ ^[0-9a-f]{16}$ ]] || fail "${step}: no valid launch token"
+    store="$(ad_store_id)" || exit 1
+    sessions="$(_scenario_tmux list-sessions -F $'#{session_id}\t#{@ad_owner}')" \
+        || fail "${step}: could not list the scenario's sessions: $(_scenario_tmux_err)"
+    while IFS=$'\t' read -r sid owner; do
+        [[ "${sid}" =~ ^\$[0-9]+$ ]] || continue
+        expected="ad1 ${token} ${sid} ${id} ${store}"
+        [[ "${owner}" == "${expected}" ]] || continue
+        [[ -z "${found}" ]] || fail "${step}: multiple sessions carry this launch's label"
+        found="${sid}"
+    done <<< "${sessions}"
+    if [[ -n "${found}" ]]; then
+        expected="ad1 ${token} ${found} ${id} ${store}"
+        pane="$(_scenario_worker_pane "${step}" "${found}" "${token}")" || exit 1
+        _scenario_check_labels "${step}" "${found}" "${pane}" - "${expected}" "${token} ${pane}"
+        pane_pid="$(_scenario_tmux display-message -p -t "${pane}" '#{pane_pid}')" \
+            || fail "${step}: could not read the owned pane's process"
+        [[ "${pane_pid}" =~ ^[1-9][0-9]*$ ]] || fail "${step}: invalid pane process identity"
+        pane_start="$(_scenario_proc_starttime "${pane_pid}")"
     fi
-    jq -e --arg id "${id}" '.results[$id] == "ok"' "${AD_OUT}" > /dev/null 2>&1 \
-        || fail "${step}: agent-director-admin delete did not report ${id} ok: $(tr '\n' ' ' < "${AD_OUT}")"
+    # Keep one audited delete site for both the covered/live refusal control
+    # and the final removal. Never probe an uncovered row with a live delete.
+    for phase in refusal remove; do
+        if [[ "${phase}" == refusal ]]; then
+            [[ "${coverage}" == covered && -n "${found}" ]] || continue
+            if _scenario_delete_pid_exited "${pane_pid}" "${pane_start}"; then continue; fi
+            before="$(_scenario_row_json "${step}" "${id}")" || exit 1
+        else
+            if [[ -n "${found}" ]]; then
+                _scenario_check_labels "${step}" "${found}" "${pane}" - "${expected}" "${token} ${pane}"
+                end_session "${found}"
+                # A shared window can survive its session. End only the pane
+                # still carrying this launch's exact pane label.
+                if got="$(_scenario_tmux display-message -p -t "${pane}" '#{pane_id} #{@ad_pane}')"; then
+                    [[ "${got}" == "${pane} ${token} ${pane}" ]] || fail "${step}: surviving pane has another launch's label"
+                    _scenario_tmux kill-pane -t "${pane}" || fail "${step}: could not end the owned shared pane"
+                fi
+            fi
+            wait_until "${SCENARIO_WORKER_END_S}" "${step}: owned processes did not exit or could not be verified" \
+                _scenario_delete_processes_exited "${id}" "${coverage}" "${pane_pid}" "${pane_start}"
+        fi
+        ad_admin_capture delete --instance-id "${id}"
+        if (( AD_RC != 0 )); then
+            sed 's/^/  | /' "${AD_OUT}" "${AD_ERR}" >&2
+            fail "${step}: agent-director-admin delete exited ${AD_RC}"
+        fi
+        if [[ "${phase}" == refusal ]]; then
+            jq -e --arg id "${id}" '.results[$id] == "ErrSpawnNotDeletable"' "${AD_OUT}" > /dev/null 2>&1 \
+                || fail "${step}: live covered delete did not report ErrSpawnNotDeletable"
+            [[ "$(_scenario_row_json "${step}" "${id}")" == "${before}" ]] || fail "${step}: refused delete changed the row"
+        else
+            jq -e --arg id "${id}" '.results[$id] == "ok"' "${AD_OUT}" > /dev/null 2>&1 \
+                || fail "${step}: agent-director-admin delete did not report ${id} ok: $(tr '\n' ' ' < "${AD_OUT}")"
+        fi
+    done
     n="$(_scenario_store_read "${step}" "SELECT count(*) FROM spawns WHERE instance_id = '${id}'")" || exit 1
     [[ "${n}" == 0 ]] || fail "${step}: the row is still in the store after delete: $(tr '\n' ' ' < "${AD_OUT}")"
 }

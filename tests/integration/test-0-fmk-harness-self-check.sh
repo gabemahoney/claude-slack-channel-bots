@@ -3359,8 +3359,9 @@ leg_operator_actions() {
     (( AD_RC == 0 )) && jq -e '.state == "pending" and (.launch_started_at | type == "string")' "${AD_OUT}" > /dev/null \
         || fail "${step}: a harness status read of ${T4_KILL_ID} answered $(tr '\n' ' ' < "${AD_OUT}")"
 
-    # Scenario 25's delete: the row the statement made unusable, from the
-    # scenario's shell.
+    # Scenario 25: the helper checks a covered live-delete refusal, ends the
+    # label-verified real session/pane, waits for owned process exit, then
+    # removes the unusable row from the scenario's own shell.
     ad_delete_unusable_row "${T4_FIN_ID}"
     want=(delete --instance-id "${T4_FIN_ID}")
     expect_last_call "${step}: the delete" want

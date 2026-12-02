@@ -4319,9 +4319,20 @@ than the session's creation.
   (scenario 10) or waits 300 s.
 - `ad_delete_unusable_row <id>` is scenario 25's step, a human removing the
   row whose recorded name `ad_store_unusable_name` made unusable. It refuses
-  unless that name holds a `.`, and fails unless agent-director-admin's
-  `delete` (through `ad_admin_capture`) exits 0 reporting the id `ok` and
-  the row is gone. It is the only agent-director `delete` under
+  unless that name holds a `.`. It reads AD's reported `busy_send` coverage;
+  only a covered, still-running worker gets a negative delete control,
+  requiring `ErrSpawnNotDeletable` and an unchanged row. Uncovered rows and
+  the base release skip that control because their delete is unconditional.
+  It identifies the real session by its `$N` and launch/store label, ends
+  that session (and a surviving owned shared pane by `%N`), and waits up to
+  `SCENARIO_WORKER_END_S` for agent and registered issuer identities to exit.
+  Unknown process identity or namespace is not exit proof. A covered scope
+  is refreshed from the read-only store on every poll, including prior
+  published Launches; no AD input or layout records are changed.
+  Only then must agent-director-admin's `delete` (through `ad_admin_capture`)
+  exit 0 reporting the id `ok` and the row be gone. This also works when
+  the worker already exited, as in Test 27. It is the only audited
+  agent-director `delete` site under
   `tests/integration`: no fixture calls `delete`, and
   `tests/host-safety.test.ts` audits that statically over every shell and
   TypeScript file there. It runs from the scenario's own shell, as

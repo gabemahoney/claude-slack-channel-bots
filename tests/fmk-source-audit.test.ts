@@ -2236,6 +2236,113 @@ printf 'RESULT=%s' "$?"`, ['jq'])
     expect(output).toContain(mode === 'matching-session' ? 'RESULT=0' : 'RESULT=1')
   })
   const shimHelpers = ['_scenario_ad_contract', '_scenario_is_shim', '_scenario_check_shim_at', 'check_ad_shim'].map((name) => helper(name)).join('\n')
+  test.each([
+    ['covered', true], ['uncovered', true], ['old-release', true], ['already-exited', true],
+    ['exit-timeout', false], ['wrong-refusal', false], ['changed-row', false],
+    ['foreign-label', false], ['shared-pane', true],
+  ] as const)('scenario-25 delete establishes process exit before removal: %s', (mode, accepted) => {
+    const declarations = ['_scenario_delete_pid_exited', '_scenario_delete_processes_exited']
+      .map(name => scenario.match(new RegExp(`^${name}\\(\\) \\{\n[\\s\\S]*?^\\}`, 'm'))?.[0] ?? '').join('\n')
+    const output = shell(`${declarations}
+${helper('ad_delete_unusable_row')}
+${['_scenario_poll_until', '_scenario_check_timeout', 'wait_until', '_scenario_worker_pane', '_scenario_check_labels'].map(name => helper(name)).join('\n')}
+SCENARIO_ROOT="$HOME"
+SCENARIO_WORKER_END_S=2
+SCENARIO_POLL_S=1
+MODE='${mode}'
+NOW_MS=0
+TOKEN=0123456789abcdef
+STORE=fedcba9876543210
+printf 'live' > "$HOME/life"
+if [[ "$MODE" == already-exited ]]; then printf 'gone' > "$HOME/life"; fi
+printf '0' > "$HOME/polls"
+printf '0' > "$HOME/deletes"
+printf '0' > "$HOME/revision"
+: > "$HOME/events"
+require_ci_image() { :; }
+require_scenario_home() { :; }
+_scenario_check_instance_id() { :; }
+_scenario_tmux_check() { :; }
+check_ad_admin_shim() { :; }
+ad_store_id() { printf '%s' "$STORE"; }
+_scenario_tmux_err() { printf 'fixture failure'; }
+fail() { printf 'REFUSED: %s\\n' "$*"; exit 1; }
+_scenario_now_ms() { printf '%s' "$NOW_MS"; }
+sleep() { NOW_MS=$((NOW_MS + 1000)); }
+_scenario_row_json() { local revision; read -r revision < "$HOME/revision" || :; printf '[{"row_version":%s}]' "$revision"; }
+_scenario_store_read() {
+    case "$2" in
+        *'SELECT tmux_session_name'*) printf 'fixture.unusable' ;;
+        *'SELECT launch_token'*) printf '%s' "$TOKEN" ;;
+        *'SELECT count(*)'*) printf '0' ;;
+        *) printf '[{"pid":999999991,"start_time":"10","pid_namespace":""},{"pid":999999992,"start_time":"20","pid_namespace":""}]' ;;
+    esac
+}
+ad_capture() {
+    [[ "$*" == 'get --instance-id fixture' ]] || exit 9
+    AD_OUT="$HOME/row.json"; AD_RC=0
+    if [[ "$MODE" == old-release ]]; then printf '{}' > "$AD_OUT"
+    elif [[ "$MODE" == uncovered ]]; then printf '{"busy_send":"not_covered"}' > "$AD_OUT"
+    else printf '{"busy_send":"covered"}' > "$AD_OUT"; fi
+}
+_scenario_tmux() {
+    case "$1" in
+        list-sessions)
+            [[ "$MODE" != already-exited ]] || return 0
+            printf '$4\\tad1 %s $4 fixture %s\\n' "$TOKEN" "$([[ "$MODE" == foreign-label ]] && printf 'other-store' || printf '%s' "$STORE")" ;;
+        list-panes) printf '%%8 %s %%8\\n' "$TOKEN" ;;
+        show-options) if [[ "$*" == *'-p '* ]]; then printf '%s %%8' "$TOKEN"; else printf 'ad1 %s $4 fixture %s' "$TOKEN" "$STORE"; fi ;;
+        display-message) if [[ "$*" == *'#{pane_pid}'* ]]; then printf '999999991'; elif [[ "$MODE" == shared-pane ]]; then printf '%%8 %s %%8' "$TOKEN"; else return 1; fi ;;
+        kill-pane) printf 'gone' > "$HOME/life"; printf 'pane-ended\\n' >> "$HOME/events" ;;
+        *) exit 9 ;;
+    esac
+}
+end_session() {
+    [[ "$1" == '$4' ]] || exit 9
+    printf 'session-ended:$4\\n' >> "$HOME/events"
+    if [[ "$MODE" != shared-pane ]]; then printf 'gone' > "$HOME/life"; fi
+}
+_scenario_proc_starttime() { [[ "$1" == 999999991 ]] && printf '10' || printf '20'; }
+pid_alive() {
+    local life n
+    read -r life < "$HOME/life" || :
+    [[ "$life" == gone ]] || return 0
+    [[ "$MODE" != exit-timeout ]] || return 0
+    [[ "$1" == 999999992 ]] || return 1
+    read -r n < "$HOME/polls" || :; n=$((n + 1)); printf '%s' "$n" > "$HOME/polls"
+    (( n < 3 ))
+}
+_scenario_pid_gone() { ! pid_alive "$1"; }
+ad_admin_capture() {
+    [[ "$*" == 'delete --instance-id fixture' ]] || exit 9
+    local life n; read -r life < "$HOME/life" || :
+    read -r n < "$HOME/deletes" || :; printf '%s' "$((n + 1))" > "$HOME/deletes"
+    printf 'delete:%s\\n' "$life" >> "$HOME/events"
+    AD_OUT="$HOME/delete.json"; AD_ERR="$HOME/delete.err"; AD_RC=0
+    if [[ "$life" == gone ]]; then
+        read -r n < "$HOME/polls" || :
+        (( n >= 3 )) || { printf '{"results":{"fixture":"ErrSpawnNotDeletable"}}' > "$AD_OUT"; return; }
+    fi
+    if [[ "$life" != gone && "$MODE" != uncovered && "$MODE" != old-release && "$MODE" != wrong-refusal ]]; then
+        printf '{"results":{"fixture":"ErrSpawnNotDeletable"}}' > "$AD_OUT"
+        if [[ "$MODE" == changed-row ]]; then printf '1' > "$HOME/revision"; fi
+    else printf '{"results":{"fixture":"ok"}}' > "$AD_OUT"; fi
+}
+(ad_delete_unusable_row fixture)
+printf 'RESULT=%s\\n' "$?"
+while IFS= read -r event; do printf '%s\\n' "$event"; done < "$HOME/events"`, ['jq', 'tr'])
+    expect(output).toContain(`RESULT=${accepted ? 0 : 1}`)
+    if (accepted) {
+      expect(output).toContain(mode === 'already-exited' ? 'delete:gone' : 'session-ended:$4')
+      expect(output).toContain('delete:gone')
+      if (mode === 'covered' || mode === 'shared-pane') expect(output).toContain('delete:live\nsession-ended:$4')
+      if (mode === 'uncovered' || mode === 'old-release') expect(output).not.toContain('delete:live')
+    } else if (mode === 'exit-timeout' || mode === 'foreign-label') {
+      expect(output).toContain('owned processes did not exit')
+      expect(output).not.toContain('delete:gone')
+      if (mode === 'foreign-label') expect(output).not.toContain('session-ended:')
+    } else expect(output).toContain(mode === 'changed-row' ? 'changed the row' : 'ErrSpawnNotDeletable')
+  })
   const reshimHelpers = ['_scenario_place', '_scenario_is_shim', '_scenario_check_shim_at', '_scenario_shim_over', 'install_ad_shim', 'install_ad_admin_shim', 'reshim_ad'].map(name => helper(name)).join('\n')
   const versionId = 'a1'.repeat(32)
   const reShimFixture = (versioned: boolean) => {
