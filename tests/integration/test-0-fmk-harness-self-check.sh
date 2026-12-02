@@ -3705,6 +3705,22 @@ REAL
         cmp "${dir}/err" "${SCENARIO_FIXTURES}/agent-director-unresponsive.json" || fail 'unknown envelope differs from real capture'
     done
     [[ "$(wc -l < "${dir}/effects")" == 2 ]] || fail 'unknown typed/untyped effects differ'
+    for reason in held_count held_bytes; do
+        printf 'send-keys send_mode=wait_turn cant-send=%s 1\n' "${reason}" > "${faults}"
+        local fault_count="$(awk -F '\t' '$1=="fault" {n++} END {print n+0}' "${dir}/agent-director-shim.log")"
+        rc=0
+        "${shim}" send-keys --instance-id inert --text refused --send-mode wait_turn > "${dir}/out" 2> "${dir}/err" || rc=$?
+        [[ "${rc}" == 1 && ! -s "${dir}/out" ]] || fail 'cant-send did not refuse on stderr'
+        jq -e --arg reason "${reason}" '.err_name=="ErrCantSend" and .err_details=={class:"cant_send",reason:$reason,resend_safe:true,retry_with:"new_send",limit:{actual:2,allowed:1}}' "${dir}/err" >/dev/null || fail 'cant-send envelope differs'
+        [[ "$(wc -l < "${dir}/effects")" == 2 ]] || fail 'cant-send ran the real binary'
+        [[ "$(cat "${faults}")" == "send-keys send_mode=wait_turn cant-send=${reason} 0" ]] || fail 'cant-send count not consumed'
+        [[ "$(awk -F '\t' '$1=="fault" {n++} END {print n+0}' "${dir}/agent-director-shim.log")" == "$((fault_count+1))" ]] || fail 'cant-send fault log count differs'
+    done
+    printf 'send-keys send_mode=wait_turn cant-send=invalid 1\n' > "${faults}"
+    rc=0
+    "${shim}" send-keys --text invalid --send-mode wait_turn > "${dir}/out" 2> "${dir}/err" || rc=$?
+    [[ "${rc}" == 70 ]] || fail 'invalid cant-send reason did not fail closed'
+    echo 'recorded: cant-send refusals consume/log once, never run .real; invalid reason exits 70'
     printf 'send-keys key=Enter delay=250 1\n' > "${faults}"
     start="$(date +%s%3N)"
     "${shim}" send-keys --key Enter > "${dir}/out"

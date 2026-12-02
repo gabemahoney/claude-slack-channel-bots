@@ -63,6 +63,8 @@ export const CI_AD_CLIENT_VERSION = '0.18.8'
 /** Unequal released identities for latest-check and exact-pin rejection controls. */
 export const AD_FIXTURE_OTHER_VERSION = '0.18.7'
 export const AD_FIXTURE_NEWER_VERSION = '0.18.9'
+/** Inert CLI probe identity for the busy-send candidate decoder controls. */
+export const BUSY_SEND_AD_CANDIDATE_VERSION = '0.19.0-rc.kii.e2'
 export const CI_AD_BINARY_SHA256 = '39a2ee907d5561b7a16764a7a919f6cf381596f21741e3505565cb7866085e82'
 export const CI_AD_ADMIN_SHA256 = '7c6a27da2eb513361616d3a98f9e563360305a24f3f11f20face8e36a9d3730c'
 export const CI_AD_INSTALLER_SHA256 = '696dde6e05f421c9bb4d2b0450944de588d5397522737d35762c519318903eec'

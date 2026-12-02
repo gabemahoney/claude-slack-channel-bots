@@ -289,6 +289,7 @@ if [[ -f "${faults}" ]]; then
         case "${candidate}" in
             swallow|unknown-typed|unknown-untyped|launch-reply-timeout) ;;
             delay=*) [[ "${candidate#delay=}" =~ ^[0-9]{1,6}$ ]] || exit 70 ;;
+            cant-send=held_count|cant-send=held_bytes) ;;
             *) exit 70 ;;
         esac
         if [[ "${candidate}" == launch-reply-timeout ]]; then
@@ -350,6 +351,9 @@ case "${action}" in
         /usr/bin/rm -f "${reply}.out" "${reply}.err" || exit 70
         exit "${rc}" ;;
     swallow) printf '{}\n'; exit 0 ;;
+    cant-send=*)
+        printf '{"err_name":"ErrCantSend","err_description":"counted capacity refusal","err_details":{"class":"cant_send","reason":"%s","resend_safe":true,"retry_with":"new_send","limit":{"actual":2,"allowed":1}}}\n' "${action#cant-send=}" >&2
+        exit 1 ;;
     delay=*) ms="${action#delay=}"; printf -v seconds '%d.%03d' "$((10#${ms}/1000))" "$((10#${ms}%1000))"; /usr/bin/sleep "${seconds}" ;;
     unknown-typed) "${real}" "$@" >/dev/null 2>/dev/null || true ;;
 esac

@@ -543,3 +543,14 @@ real_drop_mcp() {
         --data-binary "$(jq -cn --arg persona "$1" '{persona:$persona}')" "http://127.0.0.1:${SCENARIO_PORT}/test/drop-mcp")"
     [[ "${status}" == 200 ]] || fail "test MCP drop returned ${status}"
 }
+
+# Read immediately before arming each fault: a relaunch can change coverage.
+real_busy_send() {
+    local row coverage
+    row="$(real_ad get --instance-id "$(real_instance "$1")")" || fail 'cannot read AD coverage for fault'
+    coverage="$(jq -r '.busy_send // "not_covered"' <<< "${row}")" || fail 'invalid AD row for fault'
+    case "${coverage}" in
+        covered|not_covered) printf '%s\n' "${coverage}" ;;
+        *) fail 'unknown AD busy_send for fault' ;;
+    esac
+}

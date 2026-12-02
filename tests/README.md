@@ -1143,13 +1143,24 @@ watchdog and lock controls prove no native result.
 
 The shim reads `agent-director-shim.faults` beside its log on every call,
 without fault environment variables. Each line is
-`<verb> <match> <action> <count>`; matching forms include `*`, `key=Enter`
-and `no_enter`. Rules are consumed by count under a stable lock and an atomic
-rewrite, with one `fault` log line per application.
+`<verb> <match> <action> <count> [<instance>:<ts>]`. Matchers are `*`,
+`key=Enter`, `no_enter`, `send_mode=wait_turn` (the actual `--send-mode`
+argument) and `instance=<id>` (the actual `--instance-id` argument).
+The optional target is for `send-keys` only: it binds the instance and the
+Slack message's six-decimal timestamp in the channel header. An Enter-only
+call uses that instance's last text header. Rules are consumed by count under
+a stable lock and an atomic rewrite, with one `fault` log line per application.
+
+Read the row's `busy_send` with `real_busy_send` immediately before each fault
+step. Route `covered` to `send_mode=wait_turn`; `key=Enter` and `no_enter`
+match only the uncovered two-call path. An absent field means `not_covered`;
+an unknown value fails. Every leg must prove its own fault was consumed before
+recovery or delivery can complete. A covered leg never skips that proof.
 
 | Action | Effect |
 |---|---|
 | `swallow` | Return success without running the binary |
+| `cant-send=held_count` / `cant-send=held_bytes` | Return AD `ErrCantSend` on stderr, exit 1, without running the binary; resend-safe with a new request id. Other reasons exit 70. |
 | `delay=3000` | Delay the real call by the given milliseconds |
 | `unknown-typed` | Run the binary, then answer the captured unresponsive envelope |
 | `unknown-untyped` | Answer that envelope without running the binary |

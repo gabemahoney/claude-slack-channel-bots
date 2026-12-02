@@ -23,7 +23,7 @@ try {
     } }],
   })
   assert(built.success, built.logs.map(String).join('\n'))
-  const child = spawnSync(process.execPath, [join(root, 'busy-send-client-cases.js'), root, process.argv[2] ? 'native' : 'legacy-envelope'], { encoding: 'utf8', timeout: 30000 })
+  const child = spawnSync(process.execPath, [join(root, 'busy-send-client-cases.js'), root, process.argv[2] ? 'native' : 'legacy-envelope', join(import.meta.dir, 'agent-director-shim.sh')], { encoding: 'utf8', timeout: 30000 })
   process.stdout.write(child.stdout)
   process.stderr.write(child.stderr)
   assert.equal(child.status, 0, 'real-client refusal controls failed')
