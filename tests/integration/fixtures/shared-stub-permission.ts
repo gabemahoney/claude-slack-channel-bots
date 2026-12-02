@@ -32,7 +32,7 @@ if (!existsSync('/etc/cscb-ci-image')) {
   process.exit(2)
 }
 const { captureLiveLife, waitForLifeExit } = await import('./ended-life.ts')
-const { pairReceipt, auditSubmissions, formatSubmissionIssues } = await import('./stub-submission-audit.ts')
+const { pairReceipt, auditSubmissions, formatSubmissionIssues, readStubHooks } = await import('./stub-submission-audit.ts')
 
 // The redacted failure line's fixed step label and last bound AD row state.
 let failureStep = 'prerequisites'
@@ -364,15 +364,16 @@ async function run() {
       })
       const target = token ? JSON.parse(token) : undefined
       if (target) requireFact(typeof target.channel === 'string' && typeof target.ts === 'string')
-      const held = () => {
-        const all = observe(), rows = queue()
+      const held = async () => {
+        const current = observe(), rows = queue()
+        const all = first.busy_send === 'covered' ? await readStubHooks(root, id) : current
         // The scenario archive preserves accepts removed by compaction.
         if (archive) {
           const issues = auditSubmissions(rows, all)
           for (const line of formatSubmissionIssues(issues)) console.error(line)
           requireFact(!issues.length)
         }
-        try { return pairReceipt(rows, all, target) }
+        try { return pairReceipt(rows, all, target, first) }
         catch (error) {
           const issues = (error as { issues?: import('./stub-submission-audit.ts').SubmissionIssue[] }).issues ?? auditSubmissions(rows, all)
           for (const line of formatSubmissionIssues(issues)) console.error(line)
@@ -383,7 +384,7 @@ async function run() {
       }
       failureStep = 'receipt: no submitted record'
       let submission
-      while (!(submission = held())) {
+      while (!(submission = await held())) {
         failureFacts.elapsed_ms = Date.now() - waitStarted
         requireFact(Date.now() < deadline)
         bind(await client.get({ instance_id: id }))

@@ -19,9 +19,9 @@
 # `receipt-only` writes the record and leaves the turn open (no Stop) until a
 # later `stop` fires Stop. While a turn is open no new message may be typed,
 # and `stop` without an open turn is refused (the stub exits 1).
-# This worker implements only the legacy terminal transport. Synthetic covered
-# custody lives in agent-director-busy-send.ts and never sends text here. It
-# cannot prove FileChanged/asyncRewake or Claude's native busy-send route.
+# FileChanged settings enable covered wait_turn transport: wake-file take-in,
+# exact Message receipts, wrapped UserPromptSubmit sightings and Stop. This
+# does not model the real composer or PostToolBatch steer (CSCB uses wait_turn).
 # Launch argv are recorded under flock, shell-quoted in stub-claude-launch-args
 # and as one JSON object per launch (cwd, instance_id, argv elements whole) in
 # stub-claude-launches.jsonl; --version only prints its pinned line.
@@ -192,6 +192,12 @@ END_HOOKS=()
 PROMPT_HOOKS=()
 STOP_HOOKS=()
 PERMISSION_HOOKS=()
+WAKE_HOOKS=()
+COVERED=0
+WAKE_PATHS=()
+declare -A WAKE_MTIMES=()
+CAPTURE_START=0
+COVERED_TAKING=0
 if [[ -n "${SETTINGS_JSON}" ]]; then
     if jq -nj --argjson s "${SETTINGS_JSON}" --arg ev SessionStart \
         "${HOOK_ARGV_JQ}" > "${HOOK_FILE}" 2>/dev/null; then
@@ -200,6 +206,20 @@ if [[ -n "${SETTINGS_JSON}" ]]; then
     if jq -nj --argjson s "${SETTINGS_JSON}" --arg ev SessionEnd \
         "${HOOK_ARGV_JQ}" > "${HOOK_FILE}" 2>/dev/null; then
         mapfile -d '' -t END_HOOKS < "${HOOK_FILE}"
+    fi
+    if jq -nj --argjson s "${SETTINGS_JSON}" --arg ev FileChanged "${HOOK_ARGV_JQ}" > "${HOOK_FILE}" 2>/dev/null; then
+        mapfile -d '' -t WAKE_HOOKS < "${HOOK_FILE}"
+    fi
+    if (( ${#WAKE_HOOKS[@]} > 0 )); then
+        COVERED=1
+        for event in UserPromptSubmit Stop; do
+            jq -nj --argjson s "${SETTINGS_JSON}" --arg ev "${event}" "${HOOK_ARGV_JQ}" > "${HOOK_FILE}" || exit 1
+            case "${event}" in
+                UserPromptSubmit) mapfile -d '' -t PROMPT_HOOKS < "${HOOK_FILE}" ;;
+                Stop) mapfile -d '' -t STOP_HOOKS < "${HOOK_FILE}" ;;
+            esac
+        done
+        (( ${#PROMPT_HOOKS[@]} > 0 && ${#STOP_HOOKS[@]} > 0 )) || exit 1
     fi
     if [[ "${MODE}" == "${MODE_DISPLAYED_STATES}" ]]; then
         for event in UserPromptSubmit Stop PermissionRequest; do
@@ -228,19 +248,36 @@ fire_hooks() {
         if [[ ! "${n}" =~ ^[0-9]+$ ]] || (( n < 1 || n > $# )); then
             return 0
         fi
-        "${@:1:n}" < "${HOOK_FILE}" >/dev/null 2>&1
+        if (( ${CAPTURE_START:-0} )); then
+            "${@:1:n}" < "${HOOK_FILE}" > "${HOOK_FILE}.out" 2>/dev/null
+            # SessionStart can refire. Merge its paths without resetting mtime
+            # observations, so a refire cannot deliver the same wake twice.
+            local path
+            while IFS= read -r -d '' path; do
+                [[ -n "${path}" ]] || continue
+                if [[ ! -v 'WAKE_MTIMES[${path}]' ]]; then
+                    WAKE_PATHS+=("${path}")
+                    WAKE_MTIMES["${path}"]=""
+                fi
+            done < <(jq -sj '[.[] | .hookSpecificOutput.watchPaths[]? | select(type == "string")] | unique[] | . + "\u0000"' "${HOOK_FILE}.out" 2>/dev/null)
+            rm -f "${HOOK_FILE}.out"
+        else
+            "${@:1:n}" < "${HOOK_FILE}" >/dev/null 2>&1
+        fi
         shift "${n}"
     done
 }
 
 fire_session_start() {
     ensure_transcript
+    CAPTURE_START="${COVERED:-0}"
     if (( ${#START_HOOKS[@]} > 0 )); then
         printf '{"hook_event_name":"SessionStart","session_id":"%s","cwd":"%s","transcript_path":"%s","source":"startup"}\n' \
             "${SESSION_ID}" "${REALCWD}" "${TRANSCRIPT}" > "${HOOK_FILE}" \
             && fire_hooks "${START_HOOKS[@]}"
         rm -f "${HOOK_FILE}"
     fi
+    CAPTURE_START=0
 }
 
 fire_session_end() {
@@ -699,8 +736,8 @@ exit_on_pause() {
     exit 0
 }
 
-# handle_line <line>: the complete submitted composer (literal LFs retained).
-handle_line() {
+# take_in <line>: shared exact take-in for terminal and covered Messages.
+take_in() {
     local line="$1"
     if [[ "${line}" == *"${SENTINEL}"* ]]; then
         [[ "${MODE}" == "${MODE_SILENT}" ]] || fire_session_end
@@ -729,16 +766,23 @@ handle_line() {
             fi
             DISPLAY_TEXT="${line}"
             DISPLAY_TEXT_HASH="${submitted_hash}"
-            display_payload UserPromptSubmit
-            fire_hooks "${PROMPT_HOOKS[@]}"
+            if (( ! ${COVERED_TAKING:-0} )); then
+                display_payload UserPromptSubmit
+                fire_hooks "${PROMPT_HOOKS[@]}"
+            fi
             display_record submitted UserPromptSubmit
         else
-            if [[ -f "${STUB_DIR:-}/stub-claude-audit-submissions" ]]; then
+            if (( ${COVERED_TAKING:-0} )) || [[ -f "${STUB_DIR:-}/stub-claude-audit-submissions" ]]; then
                 DISPLAY_TEXT_HASH="$(printf '%s' "${line}" | sha256sum)" || exit 1
                 DISPLAY_TEXT_HASH="${DISPLAY_TEXT_HASH%% *}"
                 display_record submitted none
             fi
             append_user_receipt "${line}"
+            local receipt_rc=$?
+            if (( ${COVERED_TAKING:-0} )); then
+                (( receipt_rc == 0 )) || exit 1
+                display_record ordinary-receipt none || exit 1
+            fi
             # Metadata-only receipt counter for the dual-path scenario: one
             # record per complete legacy prompt, never per text/Enter call.
             if [[ -n "${STUB_DIR:-}" && -f "${STUB_DIR}/stub-claude-count-prompts" ]]; then
@@ -747,12 +791,97 @@ handle_line() {
             fi
         fi
     fi
+}
+
+# handle_line <line>: the complete submitted composer (literal LFs retained).
+handle_line() {
+    local line="$1"
+    take_in "${line}"
     if (( AWAITING_ENTER )); then
         clear_manual_start
         report_in
     elif (( REPORTED )) && [[ "${line}" == '/mcp reconnect' || "${line}" == '/mcp reconnect '?* ]]; then
         reconnect_mcp_session
     fi
+}
+
+# AD 4f2b16da, internal/store/busy_send_capabilities.go:247-255 (verbatim):
+# var claudeWakeWrapping = BusySendWrapping{
+# 	Prefix: "<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\n" +
+# 		`Stop hook blocking error from command "FileChanged": `,
+# 	Suffix: "\n</system-reminder>",
+# 	Escapes: []BusySendEscape{
+# 		{Raw: "</system-reminder>", Escaped: "&lt;/system-reminder>"},
+# 		{Raw: "</task-notification>", Escaped: `<\/task-notification>`},
+# 	},
+# }
+covered_take_body() {
+    local body="$1" escaped prefix suffix count rest separator text i
+    local messages=()
+    # AD's BusySendSeparator/RenderBusySendPromptBody: strip only each exact
+    # ordinal separator and the two joining LFs, never trim Message bytes.
+    [[ "${body}" =~ ^\[agent-director:\ message\ 1\ of\ ([1-9][0-9]*)\]$'\n' ]] || exit 1
+    count="${BASH_REMATCH[1]}"
+    (( ${#count} < 9 && count <= ${#body} )) || exit 1
+    prefix="[agent-director: message 1 of ${count}]"$'\n'
+    rest="${body#"${prefix}"}"
+    for (( i=2; i<=count; i++ )); do
+        separator=$'\n\n'"[agent-director: message ${i} of ${count}]"$'\n'
+        [[ "${rest}" == *"${separator}"* ]] || exit 1
+        messages+=("${rest%%"${separator}"*}")
+        rest="${rest#*"${separator}"}"
+    done
+    messages+=("${rest}")
+    escaped="${body//<\/system-reminder>/\&lt;\/system-reminder>}"
+    escaped="${escaped//<\/task-notification>/<\\/task-notification>}"
+    prefix=$'<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "FileChanged": '
+    suffix=$'\n</system-reminder>'
+    jq -nc --arg session "${SESSION_ID}" --arg cwd "${REALCWD}" --arg path "${TRANSCRIPT}" --arg prompt "${prefix}${escaped}${suffix}" \
+        '{hook_event_name:"UserPromptSubmit",session_id:$session,cwd:$cwd,transcript_path:$path,prompt:$prompt}' > "${HOOK_FILE}" || exit 1
+    fire_hooks "${PROMPT_HOOKS[@]}"
+    COVERED_TAKING=1
+    for text in "${messages[@]}"; do take_in "${text}"; done
+    COVERED_TAKING=0
+    if [[ "${MODE}" != "${MODE_DISPLAYED_STATES}" ]]; then
+        display_payload Stop
+        fire_hooks "${STOP_HOOKS[@]}"
+        display_record ordinary-stop Stop || exit 1
+    fi
+}
+fire_file_changed() {
+    local wake="$1" n rc body known=0 path
+    for path in "${WAKE_PATHS[@]}"; do [[ "${path}" != "${wake}" ]] || known=1; done
+    (( known )) || return 0
+    local hooks=("${WAKE_HOOKS[@]}")
+    while (( ${#hooks[@]} )); do
+        n="${hooks[0]}"
+        (( n > 0 && n < ${#hooks[@]} )) || exit 1
+        jq -nc --arg session "${SESSION_ID}" --arg cwd "${REALCWD}" --arg transcript "${TRANSCRIPT}" --arg file "${wake}" \
+            '{hook_event_name:"FileChanged",session_id:$session,cwd:$cwd,transcript_path:$transcript,file_path:$file}' > "${HOOK_FILE}" || exit 1
+        # Direct child: AD checks the process identity. Exit-2 stderr alone is
+        # the body; read -d '' preserves trailing LFs lost by $(cat ...).
+        "${hooks[@]:1:n}" < "${HOOK_FILE}" >/dev/null 2> "${HOOK_FILE}.wake"
+        rc=$?
+        if (( rc == 2 )); then
+            body=""
+            IFS= read -r -d '' body < "${HOOK_FILE}.wake" || true
+            covered_take_body "${body}"
+        elif (( rc != 0 )); then
+            exit 1
+        fi
+        hooks=("${hooks[@]:n+1}")
+    done
+    rm -f "${HOOK_FILE}.wake"
+}
+poll_wakes() {
+    local path mtime
+    for path in "${WAKE_PATHS[@]}"; do
+        mtime="$(stat -c '%y' -- "${path}" 2>/dev/null)" || continue
+        if [[ "${WAKE_MTIMES[${path}]}" != "${mtime}" ]]; then
+            WAKE_MTIMES["${path}"]="${mtime}"
+            fire_file_changed "${path}"
+        fi
+    done
 }
 
 # Read loop. While report-in is delayed, each read waits until SessionStart
@@ -788,6 +917,7 @@ handle_key() {
 # consumption barrier without exposing message contents or reading the TUI.
 INPUT_CONSUMED_RECORD="${STUB_DIR}/stub-claude-input-consumed.$$"
 while :; do
+    if (( COVERED && REPORTED )); then poll_wakes; fi
     key=""
     if (( REPORT_DUE_MS > 0 )); then
         now_ms
@@ -797,6 +927,7 @@ while :; do
             report_in
             continue
         fi
+        if (( COVERED && wait_ms > 100 )); then wait_ms=100; fi
         printf -v wait_s '%d.%03d' $(( wait_ms / 1000 )) $(( wait_ms % 1000 ))
         IFS= read -r -N 1 -t "${wait_s}" key
         rc=$?
@@ -812,6 +943,7 @@ while :; do
             NEXT_TICK_MS=$(( NOW_MS + REFIRE_PERIOD_MS ))
             continue
         fi
+        if (( COVERED && wait_ms > 100 )); then wait_ms=100; fi
         printf -v wait_s '%d.%03d' $(( wait_ms / 1000 )) $(( wait_ms % 1000 ))
         IFS= read -r -N 1 -t "${wait_s}" key
         rc=$?
@@ -820,6 +952,10 @@ while :; do
         fi
     elif [[ "${MODE}" == "${MODE_DISPLAYED_STATES}" ]]; then
         display_controls
+        IFS= read -r -N 1 -t 0.1 key
+        rc=$?
+        (( rc > 128 )) && continue
+    elif (( COVERED )); then
         IFS= read -r -N 1 -t 0.1 key
         rc=$?
         (( rc > 128 )) && continue

@@ -213,6 +213,10 @@ receipt() {
 delivered_original() {
     local who="$1" ts="$2"
     snapshot "${who}"
+    local route
+    route="$(bun "${SCENARIO_FIXTURES}/stub-submission-audit.ts" worker-scenario "${KEY[${who}]}" "${SNAP[${who}]}" completed "${ts}")" || return 1
+    [[ "${route}" != covered ]] || return 0
+    [[ "${route}" == legacy ]] || return 1
     jq -se --arg ts "${ts}" '
       . as $rows | [.[]|select(.kind=="accepted" and (has("compact")|not) and .ts==$ts)] as $original |
       ($original|length)==1 and any($rows[]; .kind=="delivered" and .seq==$original[0].seq)

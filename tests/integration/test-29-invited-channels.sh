@@ -1634,7 +1634,7 @@ exit_observe() {
     # fields cross this boundary; rejected values retain their exact identity.
     local sanitize='
 import hashlib, json, re, sys
-commands = {"subagent", "main-agent", "receipt", "receipt-only", "stop", "receipt-mismatch", "submitted"}
+commands = {"subagent", "main-agent", "receipt", "receipt-only", "stop", "receipt-mismatch", "submitted", "ordinary-receipt", "ordinary-stop"}
 commands.update(f"{verb}-{n}" for verb in ("permission", "complete", "fallback") for n in (1, 2))
 vocabulary = dict(
     kind=set("accepted fixed submitted submission-blocked sent delivered refused reply-reminder noticed abandoned withdrawn released hold-withdrawn parked".split()),
@@ -1652,7 +1652,7 @@ def safe(value, field):
     if field in vocabulary:
         valid = valid and text in vocabulary[field]
     if field == "control":
-        valid = (text in commands - {"submitted", "receipt-mismatch"} or re.fullmatch(r"receipt:[a-f0-9]{64}", text)) and not re.search(r"(?:xox|xapp-)", text)
+        valid = (text in commands - {"submitted", "receipt-mismatch", "ordinary-receipt", "ordinary-stop"} or re.fullmatch(r"receipt:[a-f0-9]{64}", text)) and not re.search(r"(?:xox|xapp-)", text)
     if valid:
         return value
     data = text.encode("utf-8")

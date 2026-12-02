@@ -4447,6 +4447,30 @@ the notice evidence journal retains the pre-sentinel live identity for resume.
 
 `tests/integration/fixtures/stub-claude.sh` runs only in the scenario's isolated environment. Its mode controls test input and hook timing, never CSCB readiness. AD row state and typed outcomes control CSCB progression. Test operators may answer explicit fixture dialogs; CSCB sends no startup answer.
 
+FileChanged in the launch settings enables the covered `wait_turn` fixture:
+SessionStart (including refires) supplies wake paths, mtime changes run the
+registered FileChanged directly, and exit-2 stderr is split into exact AD
+Messages. The shared take-in writes each hash/receipt once; UserPromptSubmit
+sees AD 4f2b16da's escaped wrapper and Stop ends an ordinary turn. Covered
+ordinary workers record `ordinary-receipt` after a successful transcript write
+and `ordinary-stop` after Stop; neither is an input control. Displayed
+states retain their explicit receipt/Stop controls. Missing UPS/Stop fails
+closed. Without FileChanged the legacy typed-input path and hook I/O remain.
+PostToolBatch steer and the real Claude composer are outside this fixture.
+
+The route-aware observers read `busy_send` from the actual AD row. Covered
+completion needs a prior submitted request matching the delivered UUID and
+part, plus the stub's same-session take-in hash; a delivered fact alone never
+proves worker receipt. Test 50 also verifies the exact transcript content after
+its receipt control. Test 29's drain uses the same shared receipt view as
+Tests 46/47/65/66/67. No scenario pins its launch to the legacy route.
+
+| Regression | Coverage |
+|---|---|
+| `fmk-source-audit.test.ts` | Fake-hook covered loop, exact wrapper/escapes, batch boundaries/trailing LF, repeated wake, Stop, sentinel, missing hooks, foreign path, displayed hold/release and legacy typed input; actual covered/legacy held-head, FIFO, negative-custody, completion and pending predicates across Tests 46/47/50/65/66/67, including overtaking and missing receipt/Stop negatives. Refiring is inert in host controls; no AD, tmux or MCP runs. |
+| `stub-submission-audit.test.ts`, `fmk-texts-entries.test.ts` | AD-selected route with matching request/part/session/hash/time, missing/foreign take-in refusal, covered FIFO release controls, proven ordinary-to-manual history, receipt/control timing, recovery history and unchanged legacy evidence. |
+| Test 0 `stub_covered_transport` | Complete worker and fake registered direct-child hooks in the image: ordered batch receipts, exact UPS wrapper, Stop and sentinel SessionEnd. |
+
 | Mode | Fixture behavior |
 |---|---|
 | `at-once` | Reports in immediately; default for ordinary launches. |

@@ -30,6 +30,10 @@ ack "$(push p "${A}" "${tail_ts}" "${tail_text}")"
 accepted p "${A}" "${tail_ts}" receive_all_shared "${tail_text}"
 head_only() {
     snapshot p
+    local route
+    route="$(bun "${SCENARIO_FIXTURES}/stub-submission-audit.ts" worker-scenario "${KEY[p]}" "${SNAP[p]}" held "${head_ts}" "${tail_ts}" 2)" || return 1
+    [[ "${route}" != covered ]] || return 0
+    [[ "${route}" == legacy ]] || return 1
     jq -se --arg head "${head_ts}" --arg tail "${tail_ts}" '
       . as $rows | (map(select(.kind=="accepted" and .ts==$head))[0].seq) as $h |
       (map(select(.kind=="accepted" and .ts==$tail))[0].seq) as $t |

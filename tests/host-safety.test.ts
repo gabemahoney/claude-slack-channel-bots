@@ -4976,7 +4976,7 @@ describe('displayed-states stub ends an allowed permission turn only through its
   // Runs the stub's own control declarations in bash with fake registered
   // hooks; no AD, tmux or pane is involved.
   const stub = readFileSync(join(INTEGRATION_DIR, 'fixtures/stub-claude.sh'), 'utf8')
-  const declarations = ['fire_hooks', 'display_record', 'display_payload', 'display_controls', 'handle_line'].map(name => {
+  const declarations = ['fire_hooks', 'display_record', 'display_payload', 'display_controls', 'take_in', 'handle_line'].map(name => {
     const match = stub.match(new RegExp(`^${name}\\(\\) \\{\n[\\s\\S]*?^\\}`, 'm'))
     if (!match) throw new Error(`missing stub declaration ${name}`)
     return match[0]

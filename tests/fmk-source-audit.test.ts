@@ -100,7 +100,7 @@
 
 import * as agentDirectorClient from 'agent-director'
 import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { pathToFileURL } from 'node:url'
@@ -1727,7 +1727,7 @@ describe('deliberate pre-0.12 integration contracts', () => {
   const helper = (name: string, source = scenario): string => {
     const match = source.match(new RegExp(`^${name}\\(\\) \\{\n[\\s\\S]*?^\\}`, 'm'))
     expect(match).not.toBeNull()
-    return match![0]
+    return (name === 'handle_line' ? helper('take_in', source) + '\n' : '') + match![0]
   }
   let home: string
   beforeEach(() => { home = mkdtempSync(join(tmpdir(), 'cscb-old-release-contract-')) })
@@ -4263,4 +4263,300 @@ describe('shared MCP client transport, grouping and session evidence', () => {
     expect(h.observed('results')).toHaveLength(2)
     expect(h.closed).toContain('probe-1')
   })
+})
+
+
+// No AD, tmux, MCP or live worker: the fixture's own hook/read-loop bytes run
+// with fake hook executables and an inert refire under a fenced scratch HOME.
+describe('stub covered FileChanged transport', () => {
+  let root: string
+  beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'cscb-covered-stub-')) })
+  afterEach(() => { rmSync(root, { recursive: true, force: true }) })
+  async function fixture(covered = true, omit?: string, mode = 'at-once') {
+    const worker = readFileSync(join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), 'utf8')
+    const script = join(root, 'worker.sh')
+    // The production status/refire path is deliberately not exercised on host.
+    writeFileSync(script, worker.replace(/^start_refire\(\) \{\n[\s\S]*?^\}/m, 'start_refire() { :; }'))
+    writeFileSync(join(root, 'stub-claude-modes'), `${mode}\t${root}\n`)
+    writeFileSync(join(root, 'stub-claude-audit-submissions'), '')
+    const fake = join(root, 'hook.sh')
+    writeFileSync(fake, `#!/bin/bash
+payload=$(cat)
+printf '%s\\n' "$payload" >> "$2/$1.jsonl"
+case "$1" in
+SessionStart) printf '{"hookSpecificOutput":{"watchPaths":["%s/wake"]}}\\n' "$2" ;;
+FileChanged) if [[ -f "$2/body" ]]; then cat "$2/body" >&2; rm "$2/body"; exit 2; fi ;;
+esac
+`)
+    const hooks = Object.fromEntries(['SessionStart', 'SessionEnd', 'UserPromptSubmit', 'Stop', 'PermissionRequest', ...(covered ? ['FileChanged'] : [])]
+      .filter(e => e !== omit).map(e => [e, [{ hooks: [{ type: 'command', command: '/bin/bash', args: [fake, e, root] }] }]]))
+    const child = spawn('/bin/bash', [script, '--settings', JSON.stringify({ hooks })], {
+      cwd: root, timeout: 4000, env: hostSafeChildEnv(root, { tools: ['jq', 'cat', 'rm', 'mkdir', 'sed', 'sha256sum', 'date', 'stat'] }),
+      stdio: ['pipe', 'ignore', 'pipe'],
+    })
+    let error = ''
+    child.stderr.on('data', chunk => { error += chunk })
+    const ended = new Promise<number | null>(resolve => child.on('exit', resolve))
+    const rows = (event: string) => existsSync(join(root, `${event}.jsonl`))
+      ? readFileSync(join(root, `${event}.jsonl`), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
+    const submissions = () => readdirSync(root).filter(n => /^stub-claude-hooks\..*\.jsonl$/.test(n))
+      .flatMap(n => readFileSync(join(root, n), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)))
+      .filter(r => r.command === 'submitted')
+    const wait = async (check: () => boolean) => {
+      const deadline = Date.now() + 1800
+      while (!check() && Date.now() < deadline && child.exitCode === null) await Bun.sleep(10)
+      expect({ ready: check(), error }).toEqual({ ready: true, error: '' })
+    }
+    const send = async (texts: string[]) => {
+      const body = texts.map((t, i) => `[agent-director: message ${i + 1} of ${texts.length}]\n${t}`).join('\n\n')
+      writeFileSync(join(root, 'body'), body)
+      writeFileSync(join(root, 'wake'), String(Date.now()))
+      return body
+    }
+    return { child, ended, rows, submissions, wait, send }
+  }
+  test('wake takes exact Messages once, sights the escaped AD wrapper, Stops, and ends on a sentinel', async () => {
+    const f = await fixture()
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      const body = await f.send(['hello'])
+      await f.wait(() => f.submissions().length === 1 && f.rows('Stop').length === 1)
+      expect(f.submissions()[0].text_hash).toBe(createHash('sha256').update('hello').digest('hex'))
+      const prefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "FileChanged": '
+      expect(f.rows('UserPromptSubmit')[0].prompt).toBe(prefix + body + '\n</system-reminder>')
+      writeFileSync(join(root, 'wake'), 'second touch')
+      await f.wait(() => f.rows('FileChanged').length >= 2)
+      expect(f.submissions()).toHaveLength(1)
+      const texts = ['first\n\nwith trailing LF\n', 'second </system-reminder> </task-notification>']
+      const batch = await f.send(texts)
+      await f.wait(() => f.submissions().length === 3 && f.rows('Stop').length === 2)
+      expect(f.submissions().map(r => r.text_hash)).toEqual(['hello', ...texts].map(t => createHash('sha256').update(t).digest('hex')))
+      const facts = readFileSync(join(root, `stub-claude-hooks.${f.submissions()[0].session_id}.jsonl`), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      expect(facts.filter(r => r.command === 'ordinary-receipt').map(r => r.text_hash)).toEqual(f.submissions().map(r => r.text_hash))
+      expect(f.rows('UserPromptSubmit')[1].prompt).toBe(prefix + batch.replaceAll('</system-reminder>', '&lt;/system-reminder>').replaceAll('</task-notification>', '<\\/task-notification>') + '\n</system-reminder>')
+      await f.send(['__CSCB_TEST_EXIT__'])
+      await f.wait(() => f.rows('SessionEnd').length === 1)
+      expect(await f.ended).toBe(0)
+    } finally { f.child.kill(); await f.ended }
+  })
+  test.each(['UserPromptSubmit', 'Stop'])('FileChanged without %s fails closed', async omit => {
+    const f = await fixture(true, omit)
+    expect(await f.ended).toBe(1)
+    expect(f.submissions()).toEqual([])
+  })
+  test('SessionStart refires merge watch paths without resetting an observed wake', () => {
+    const worker = readFileSync(join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), 'utf8')
+    const declarations = ['fire_hooks', 'fire_session_start'].map(name => worker.match(new RegExp(`^${name}\\(\\) \\{\n[\\s\\S]*?^\\}`, 'm'))![0]).join('\n')
+    writeFileSync(join(root, 'start-hook'), 'cat "$HOME/response"\nprintf ignored >&2\n')
+    const result = spawnSync('/bin/bash', ['-c', `set -u
+${declarations}
+ensure_transcript() { :; }
+COVERED=1; HOOK_FILE="$HOME/payload"; SESSION_ID=session; REALCWD="$HOME"; TRANSCRIPT="$HOME/transcript"
+WAKE_PATHS=(); declare -A WAKE_MTIMES=(); START_HOOKS=(2 /bin/bash "$HOME/start-hook")
+printf '{"hookSpecificOutput":{"watchPaths":["%s/one"]}}' "$HOME" > "$HOME/response"
+fire_session_start
+WAKE_MTIMES["$HOME/one"]=observed
+printf '{"hookSpecificOutput":{"watchPaths":["%s/one","%s/two"]}}' "$HOME" "$HOME" > "$HOME/response"
+fire_session_start
+[[ "\${#WAKE_PATHS[@]}" == 2 && "\${WAKE_MTIMES[$HOME/one]}" == observed && "\${WAKE_MTIMES[$HOME/two]}" == '' ]]
+`], { encoding: 'utf8', timeout: 1000, env: hostSafeChildEnv(root, { tools: ['cat', 'jq', 'rm'] }) })
+    expect({ status: result.status, stdout: result.stdout, stderr: result.stderr }).toEqual({ status: 0, stdout: '', stderr: '' })
+  })
+  test('a non-wake file path never invokes the FileChanged executable', () => {
+    const worker = readFileSync(join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), 'utf8')
+    const declaration = worker.match(/^fire_file_changed\(\) \{\n[\s\S]*?^\}/m)?.[0]
+    expect(declaration).toBeDefined()
+    const result = spawnSync('/bin/bash', ['-c', `set -u\n${declaration}\nWAKE_PATHS=("$HOME/wake")\nfire_file_changed "$HOME/unrelated"`], {
+      encoding: 'utf8', timeout: 1000, env: hostSafeChildEnv(root, { tools: [] }),
+    })
+    expect({ status: result.status, stdout: result.stdout, stderr: result.stderr }).toEqual({ status: 0, stdout: '', stderr: '' })
+  })
+  test('displayed states hold the covered take-in until its exact receipt control fires Stop', async () => {
+    const f = await fixture(true, undefined, 'displayed-states')
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      await f.send(['held'])
+      await f.wait(() => f.submissions().length === 1)
+      expect(f.rows('UserPromptSubmit')).toHaveLength(1)
+      expect(f.rows('Stop')).toEqual([])
+      const held = f.submissions()[0]
+      writeFileSync(join(root, `stub-claude-hooks.${held.session_id}`), `receipt:${held.text_hash}\n`)
+      await f.wait(() => f.rows('Stop').length === 1)
+      await f.send(['__CSCB_TEST_EXIT__'])
+      expect(await f.ended).toBe(0)
+    } finally { f.child.kill(); await f.ended }
+  })
+  test('without FileChanged typed CR keeps legacy hook I/O and exact take-in', async () => {
+    const f = await fixture(false)
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      f.child.stdin.write('hello\r__CSCB_TEST_EXIT__\r')
+      expect(await f.ended).toBe(0)
+      expect(f.submissions().map(r => r.text_hash)).toEqual([createHash('sha256').update('hello').digest('hex')])
+      expect(f.rows('UserPromptSubmit')).toEqual([])
+      expect(f.rows('Stop')).toEqual([])
+      expect(f.rows('SessionEnd')).toHaveLength(1)
+    } finally { f.child.kill(); await f.ended }
+  })
+})
+
+
+describe('reaction alpha_typed route evidence', () => {
+  test('covered submissions need exact worker take-in; legacy still waits for sent', async () => {
+    const { workerTypedPart, textHash } = await import('./integration/fixtures/stub-submission-audit.ts')
+    const source = readFileSync(join(import.meta.dir, 'integration/test-50-reaction-notices.sh'), 'utf8')
+    const declaration = source.match(/^alpha_typed\(\) \{\n[\s\S]*?^\}/m)![0]
+    const root = mkdtempSync(join(tmpdir(), 'cscb-typed-route-'))
+    try {
+      for (const covered of [false, true]) for (const taken of [false, true]) {
+        const row = { busy_send: covered ? 'covered' : undefined, instance_id: 'cscb_alpha', session_id: 'session' }
+        const queue = [{ kind: 'fixed', seq: 1, parts: ['hello'] }, { kind: covered ? 'submitted' : 'sent', seq: 1,
+          part: 1, at: 1000, instance_id: row.instance_id, session_id: row.session_id, delivery_request_id: 'request' }]
+        const hooks = taken ? [{ command: 'submitted', text_hash: textHash('hello'), at: '1.1', ...row }] : []
+        const typed = workerTypedPart(row, queue, hooks, 1)
+        const result = spawnSync('/bin/bash', ['-c', `${declaration}
+TURN_WAIT_S=1; ALPHA_TURNS=0; ALPHA_KEY=alpha; ALPHA_JOURNAL=queue; ALPHA_HOOK_RECORD=hooks; SUBMITTED_COMMAND=submitted; SCENARIO_FIXTURES=fixtures
+wait_until() { shift 2; "$@" || exit 7; }
+has_kind() { [[ "$2" == sent && '${covered}' == false ]]; }
+bun() { [[ '${typed}' == true ]]; }
+hooks_at_least() { [[ '${taken}' == true ]]; }
+ev() { printf '${taken ? 1 : 0}'; }
+fail() { exit 8; }
+alpha_typed fixture 1`], { encoding: 'utf8', timeout: 1000, env: hostSafeChildEnv(root, { tools: [] }) })
+        expect({ covered, taken, status: result.status, stderr: result.stderr }).toEqual({ covered, taken, status: taken ? 0 : 7, stderr: '' })
+      }
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+})
+
+
+// Actual scenario declarations, synthetic journals and fake process transport.
+// The covered assertion implementation runs in-process; no native AD is loaded.
+describe('F1 route-aware held, FIFO and negative scenario predicates', () => {
+  const declaration = (source: string, name: string) => source.match(new RegExp(`^${name}\\(\\) \\{\n[\\s\\S]*?^\\}`, 'm'))?.[0]
+  const script = (number: number) => readFileSync(join(import.meta.dir, 'integration', readdirSync(join(import.meta.dir, 'integration')).find(n => n.startsWith(`test-${number}-`))!), 'utf8')
+  function fixture(covered: boolean, count: number, held = false, manual = held) {
+    const row = { busy_send: covered ? 'covered' : undefined, instance_id: 'cscb_alpha', session_id: 'session' }
+    const queue: any[] = [], hooks: any[] = []
+    for (let seq = 1; seq <= count; seq++) {
+      const text = `item-${seq}`, at = seq * 1000
+      queue.push({ kind: 'accepted', seq, source: 'interject', sender: 'fixture', ts: `${seq}.001`, text, received_at: at - 100 },
+        { kind: 'fixed', seq, parts: [text] })
+      if (held && seq > 1) continue
+      queue.push(covered ? { kind: 'submitted', seq, part: 1, attempt: seq, at, ...row, delivery_request_id: `request-${seq}` } :
+        { kind: 'sent', seq, part: 1, at })
+      hooks.push({ command: 'submitted', event: manual ? 'UserPromptSubmit' : 'none', text_hash: createHash('sha256').update(text).digest('hex'),
+        ...row, at: String((at + 10) / 1000) })
+      if (!held || covered) queue.push({ kind: 'delivered', seq, part: 1, at: at + 30,
+        receipt: { path: covered ? 'agent-director:get-delivery' : 'transcript', uuid: `request-${seq}` }, ad: { session_id: row.session_id } })
+      if (!held) hooks.push({ ...hooks.at(-1), command: manual ? 'receipt' : 'ordinary-receipt', event: manual ? 'Stop' : 'none', at: String((at + 50) / 1000) })
+      if (!held && !manual) hooks.push({ ...hooks.at(-1), command: 'ordinary-stop', event: 'Stop', at: String((at + 60) / 1000) })
+    }
+    return { row, queue, hooks }
+  }
+  async function check(kind: string, covered: boolean, mutation: string) {
+    const held = ['head46', 'head66', 'negative50', 'pending67'].includes(kind)
+    const f = fixture(covered, kind.endsWith('66') ? 7 : kind === 'order47' ? 3 : 2, held, held || kind === 'order66')
+    const reference = f.queue.filter(r => r.kind === 'accepted').map(r => ({ ...r }))
+    const mode = kind.startsWith('head') ? 'held' : kind.startsWith('order') ? 'fifo' : kind === 'completed65' ? 'completed' : kind === 'drained50' ? 'drained' : kind === 'pending67' ? 'pending' : 'undispatched'
+    const args = kind === 'head46' ? ['1.001', '2.001', '2'] : kind === 'head66' ? ['1.001', '-', '7'] : kind === 'order47' ? ['open'] : kind === 'order66' ? ['1.001', '7'] : ['negative50', 'withdrawn50', 'restart50', 'fungible50'].includes(kind) ? ['2'] : kind === 'pending67' ? ['1.001'] : kind === 'completed65' ? ['1.001'] : []
+    if (['withdrawn50', 'restart50', 'fungible50'].includes(kind)) { f.queue = f.queue.filter(r => r.kind === 'accepted' && r.seq === 2); f.hooks = [] }
+    if (kind === 'negative50') { f.queue = f.queue.filter(r => r.seq === 2); f.hooks = [] }
+    if (kind === 'pending67') {
+      f.queue = [{ kind: 'accepted', seq: 1, source: 'slack', channel: 'CROOM', key: { chat_id: 'CROOM', ts: '1.001' }, ts: '1.001', text: 'item-1', user: 'HUMAN', via: 'receive_all_shared' }]; f.hooks = []
+    }
+    if (mutation === 'early') {
+      if (mode === 'fifo') f.queue.find(r => r.seq === 2 && ['sent', 'submitted'].includes(r.kind))!.at = 1020
+      else f.queue.push({ kind: covered ? 'submitted' : 'sent', seq: kind === 'pending67' ? 1 : 2, part: 1, at: 1010, ...f.row, delivery_request_id: 'early' })
+    }
+    if (mutation === 'foreign-request') f.queue.filter(r => r.kind === 'delivered').forEach(r => { r.receipt.uuid = 'foreign-request' })
+    if (mutation === 'before-control') f.queue.find(r => r.seq === 2 && r.kind === 'submitted')!.at = 1040
+    if (mutation === 'released-head') f.hooks.push({ ...f.hooks[0], command: 'receipt', event: 'Stop', at: '1.05' })
+    if (mutation === 'missing-stop') f.hooks = f.hooks.filter(h => h.command !== 'ordinary-stop').map(h => h.command === 'receipt' ? { ...h, event: 'none' } : h)
+    if (kind === 'pending67' && !covered && mutation === 'early') f.queue.at(-1).kind = 'delivered'
+    if (mutation === 'missing-take') f.hooks = []
+    if (mutation === 'missing-receipt') f.hooks = f.hooks.filter(h => !['ordinary-receipt', 'receipt'].includes(h.command))
+    if (mutation === 'foreign-take') f.hooks = f.hooks.map(h => ({ ...h, session_id: 'foreign' }))
+    const module = await import('./integration/fixtures/stub-submission-audit.ts') as any
+    // Before repair the original declarations never call this transport; their
+    // own jq checks still run, exposing both false negatives and false positives.
+    const okay = typeof module.coveredScenarioAssertion === 'function'
+      ? module.coveredScenarioAssertion(mode, f.row, f.queue, f.hooks, args, reference) : true
+    const root = mkdtempSync(join(tmpdir(), 'cscb-f1-predicate-'))
+    try {
+      const path = join(root, 'queue.jsonl'), ref = join(root, 'reference.jsonl')
+      writeFileSync(path, f.queue.map(r => JSON.stringify(r)).join('\n') + '\n')
+      writeFileSync(ref, reference.map(r => JSON.stringify(r)).join('\n') + '\n')
+      let body = ''
+      if (kind === 'head46') body = declaration(script(46), 'head_only')! + '\nhead_only'
+      if (kind === 'order47') body = declaration(script(47), 'old_queue_delivered')! + '\nold_queue_delivered alpha "$HOME/reference.jsonl"'
+      if (kind === 'head66' || kind === 'order66') {
+        const source = script(66), name = kind === 'head66' ? 'live_head_only' : 'live_fifo_order'
+        const declared = declaration(source, name)
+        const jq = [...source.matchAll(/jq -se --arg ts "\$\{hold_ts\}" '[\s\S]*? > \/dev\/null \|\| fail '[^']+'/g)]
+        body = declared ? declared + `\n${name}` : jq[kind === 'head66' ? 0 : 1]![0]
+      }
+      if (['withdrawn50', 'restart50', 'fungible50'].includes(kind)) { f.queue = f.queue.filter(r => r.kind === 'accepted' && r.seq === 2); f.hooks = [] }
+    if (kind === 'negative50') {
+        const source = script(50), start = source.indexOf('# Durable and held:')
+        body = (declaration(source, 'expect_undispatched') ?? '') + '\n' + source.slice(start, source.indexOf('[[ "$(ev hooks', start))
+      }
+      if (['withdrawn50', 'restart50', 'fungible50'].includes(kind)) {
+        const source = script(50)
+        let start: number, end: number
+        if (kind === 'restart50') {
+          const at = source.indexOf('expect_kind "AC3: after the restart"')
+          start = source.lastIndexOf('expect_undispatched "AC3: after the restart"', at)
+          if (start < 0) start = source.lastIndexOf('for kind in fixed sent delivered', at)
+          end = source.indexOf('\ndone', at) + 5
+        } else {
+          const at = source.indexOf(`expect_kind "${kind === 'withdrawn50' ? 'AC5' : 'fungible'}: withdrawn seq`)
+          start = source.lastIndexOf('for seq in "${WITHDRAWN_SEQS[@]}"', at)
+          end = source.indexOf('\ndone', at) + 5
+        }
+        body = (declaration(source, 'expect_undispatched') ?? '') + '\n' + source.slice(start, end)
+      }
+      if (kind === 'completed65') body = declaration(readFileSync(join(import.meta.dir, 'integration/lib/shared-channel-recovery.sh'), 'utf8'), 'delivered_original')! + '\ndelivered_original p 1.001'
+      if (kind === 'drained50') {
+        const source = script(50)
+        body = [declaration(source, 'alpha_drained'), declaration(source, 'expect_drained')].filter(Boolean).join('\n') + '\nexpect_drained fixture'
+      }
+      if (kind === 'pending67') {
+        writeFileSync(join(root, 'restoration-case-live.jsonl'), readFileSync(path))
+        writeFileSync(join(root, 'restoration-queue-before.jsonl'), JSON.stringify(f.queue[0]) + '\n')
+        writeFileSync(join(root, 'restoration-completed-before.jsonl'), '')
+        body = declaration(script(67), 'restoration_pending_preserved')! + '\nrestoration_pending_preserved case'
+      }
+      expect(body).not.toContain('undefined')
+      const result = spawnSync('/bin/bash', ['-c', `set -eu
+SCENARIO_FIXTURES=fixtures; ALPHA_KEY=alpha; ALPHA_JOURNAL="$HOME/queue.jsonl"; EVIDENCE="$HOME"; LOG=unused; CASE=case; RECORD_WAIT_S=1; TURN_WAIT_S=1
+declare -A SNAP=([p]="$HOME/queue.jsonl" [alpha]="$HOME/queue.jsonl") KEY=([p]=alpha) LABEL=([alpha]=alpha)
+head_ts=1.001; tail_ts=2.001; hold_ts=1.001; restore_queue_ts=1.001; restore_queue_text=item-1; HUMAN=HUMAN; A=CROOM
+AC2_SEQS=(2); AC2_MID_SEQ=2; WITHDRAWN_SEQS=(2); DUP_SEQ=2
+snapshot() { :; }; drain() { :; }; retained_queue_keys() { :; }
+fail() { exit 7; }; wait_until() { shift 2; "$@" || exit 7; }
+bun() { [[ "$2" == worker-scenario && "$5" == '${mode}' ]] || exit 8; ${covered && !okay ? 'return 1' : `printf '${covered ? 'covered' : 'legacy'}'`}; }
+ev() { if [[ "$1" == drained ]]; then return 0; fi; shift; jq -sr --argjson s "$2" --arg k "$3" '[.[]|select(.seq==$s and .kind==$k)]|length' "$1"; }
+expect_kind() { local n; n=$(ev count "$ALPHA_JOURNAL" "$2" "$3"); [[ "$n" == "$4" ]] || fail; }
+shared_queue_receipts() { printf '{"complete":false,"incomplete":1,"first_incomplete":[{"seq":1,"receipted_parts":0}]}'; }
+${body}`], { encoding: 'utf8', timeout: 2000, env: hostSafeChildEnv(root, { tools: ['jq', 'cat'] }) })
+      expect({ kind, covered, mutation, passed: result.status === 0, stderr: result.stderr }).toEqual({ kind, covered, mutation,
+        passed: mutation === 'valid', stderr: '' })
+      expect(result.status).not.toBe(8)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  }
+  for (const kind of ['head46', 'order47', 'head66', 'order66', 'negative50', 'withdrawn50', 'restart50', 'fungible50', 'completed65', 'drained50', 'pending67']) {
+    for (const covered of [false, true]) {
+      test(`${kind}: ${covered ? 'covered' : 'legacy'} valid history`, () => check(kind, covered, 'valid'))
+      if (!['completed65', 'drained50'].includes(kind)) test(`${kind}: ${covered ? 'covered' : 'legacy'} early/overtaking negative`, () => check(kind, covered, 'early'))
+    }
+    if (kind.startsWith('order')) test(`${kind}: covered rejects custody before predecessor receipt/control`, () => check(kind, true, 'before-control'))
+    if (kind.startsWith('head')) test(`${kind}: covered refuses a head already released by its control`, () => check(kind, true, 'released-head'))
+    if (kind.startsWith('order')) test(`${kind}: covered requires its recorded Stop`, () => check(kind, true, 'missing-stop'))
+    if (['head46', 'head66', 'order47', 'order66', 'completed65', 'drained50'].includes(kind)) {
+      test(`${kind}: covered rejects a foreign delivery request`, () => check(kind, true, 'foreign-request'))
+      test(`${kind}: covered rejects foreign take-in`, () => check(kind, true, 'foreign-take'))
+      if (!kind.startsWith('head')) test(`${kind}: covered rejects missing receipt`, () => check(kind, true, 'missing-receipt'))
+    }
+  }
 })

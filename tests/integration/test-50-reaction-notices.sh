@@ -714,8 +714,25 @@ expect_kind() {
     got="$(ev count "${ALPHA_JOURNAL}" "$2" "$3")"
     [[ "${got}" == "$4" ]] || fail "$1: seq $2 has ${got} '$3' record(s), expected $4"
 }
+# AD custody and a fixture receipt are different observations on covered rows.
+expect_undispatched() {
+    local route
+    route="$(bun "${SCENARIO_FIXTURES}/stub-submission-audit.ts" worker-scenario "${ALPHA_KEY}" "${ALPHA_JOURNAL}" undispatched "$2")" \
+        || fail "$1: seq $2 was dispatched before its turn"
+    if [[ "${route}" == legacy ]]; then
+        expect_kind "$1" "$2" sent 0
+        expect_kind "$1" "$2" delivered 0
+    else [[ "${route}" == covered ]] || fail "$1: invalid observed route"; fi
+}
+alpha_drained() {
+    local route
+    route="$(bun "${SCENARIO_FIXTURES}/stub-submission-audit.ts" worker-scenario "${ALPHA_KEY}" "${ALPHA_JOURNAL}" drained)" || return 1
+    [[ "${route}" != covered ]] || return 0
+    [[ "${route}" == legacy ]] || return 1
+    ev drained "${ALPHA_JOURNAL}"
+}
 expect_drained() {
-    wait_until "${TURN_WAIT_S}" "$1: alpha's accepted items are not all withdrawn or receipted" ev drained "${ALPHA_JOURNAL}"
+    wait_until "${TURN_WAIT_S}" "$1: alpha's accepted items are not all withdrawn or receipted" alpha_drained
 }
 
 # --- Expected tags, written out attribute by attribute (SR-7.1) -------------
@@ -786,7 +803,8 @@ TURN_ENDS=("${RECEIPT_COMMAND}" "${STOP_COMMAND}")
 # alpha_typed <step> <seq>: the next turn began on seq (its send record and
 # the stub's UserPromptSubmit record), and nothing else was typed.
 alpha_typed() {
-    wait_until "${TURN_WAIT_S}" "$1: seq $2 was never typed into alpha" has_kind "$2" sent
+    wait_until "${TURN_WAIT_S}" "$1: seq $2 was never taken in by alpha" \
+        bun "${SCENARIO_FIXTURES}/stub-submission-audit.ts" worker-typed "${ALPHA_KEY}" "$2" "${ALPHA_JOURNAL}"
     wait_until "${TURN_WAIT_S}" "$1: alpha's stub never held seq $2 (no UserPromptSubmit record)" \
         hooks_at_least $(( ALPHA_TURNS + 1 )) "${SUBMITTED_COMMAND}"
     [[ "$(ev hooks "${ALPHA_HOOK_RECORD}" "${SUBMITTED_COMMAND}")" == $(( ALPHA_TURNS + 1 )) ]] \
@@ -810,7 +828,9 @@ alpha_stopped() {
 expect_receipt() {
     local step="$1" seq="$2" json
     wait_until "${TURN_WAIT_S}" "${step}: seq ${seq} never received its receipt" has_kind "${seq}" delivered
-    json="$(ev receipt "${ALPHA_JOURNAL}" "${seq}")" || fail "${step}: seq ${seq}'s receipt names no single transcript record"
+    json="$(bun "${SCENARIO_FIXTURES}/stub-submission-audit.ts" worker-receipt "${ALPHA_KEY}" "${seq}" "${ALPHA_JOURNAL}")" || fail "${step}: covered worker receipt missing"
+    if [[ "${json}" == legacy ]]; then json="$(ev receipt "${ALPHA_JOURNAL}" "${seq}")"; fi
+    [[ -n "${json}" ]] || fail "${step}: seq ${seq}'s receipt names no single transcript record"
     [[ "$(jq -r '.content' <<< "${json}")" == "$3" ]] \
         || fail "${step}: seq ${seq}'s transcript record reads '$(jq -r '.content' <<< "${json}")', expected '$3'"
     [[ "$(jq -r '.type' <<< "${json}")" == user && "$(jq -r '.sessionId' <<< "${json}")" == "${ALPHA_SESSION}" ]] \
@@ -1294,8 +1314,7 @@ for change_ts in "added ${AC2_TSS[0]}" "removed ${AC2_TSS[3]}"; do
 done
 # Durable and held: nothing typed or receipted early.
 for seq in "${AC2_SEQS[@]}" "${AC2_MID_SEQ}"; do
-    expect_kind "AC2: held" "${seq}" sent 0
-    expect_kind "AC2: held" "${seq}" delivered 0
+    expect_undispatched "AC2: held" "${seq}"
 done
 [[ "$(ev hooks "${ALPHA_HOOK_RECORD}" "${SUBMITTED_COMMAND}")" == $(( ALPHA_TURNS + 1 )) ]] \
     || fail "AC2: alpha's stub was typed into while held"
@@ -1413,6 +1432,7 @@ withdrawn_leg "AC5: defensive group DM (inventory private, conversations.info gr
 # served-channel control for the drops above.
 notice_leg "AC5: successor" added "${LA}" "${LA_NAME}" "${P1}" - tada "${HUMAN}" "${HUMAN_NAME}" 1
 for seq in "${WITHDRAWN_SEQS[@]}"; do
+    expect_undispatched "AC5: withdrawn seq ${seq}" "${seq}"
     for kind in fixed sent delivered; do
         expect_kind "AC5: withdrawn seq ${seq}" "${seq}" "${kind}" 0
     done
@@ -1515,6 +1535,7 @@ done
 [[ "$(log_has_count "[slack] ${REACTION_RECEIVED}: " "message_ts=\"${P3}\"")" == 1 ]] || fail "AC3: another reaction-received line names the message"
 expect_api "AC3: the reaction's one preparation" 0 1 method=conversations.replies request_ts="${P3}"
 [[ "$(ev count "${JOURNAL_BEFORE}" "${DUP_SEQ}" delivered)" == 1 ]] || fail "AC3: the saved journal holds other than one receipt"
+expect_undispatched "AC3: after the restart" "${DUP_SEQ}"
 for kind in fixed sent delivered; do
     expect_kind "AC3: after the restart" "${DUP_SEQ}" "${kind}" 0
 done
@@ -1806,6 +1827,7 @@ withdrawn_leg "fungible: shared by conversations.info" "${FS}" "${PFS}" "${WITHD
 withdrawn_leg "fungible: conversations.info fails" "${FU}" "${PFU}" "${WITHDRAWN_UNKNOWN}"
 notice_leg "fungible: successor" added "${FP}" "$(stub_name "${FP}")" "${PFP}" - tada "${HUMAN}" "${HUMAN_NAME}" 1
 for seq in "${WITHDRAWN_SEQS[@]}"; do
+    expect_undispatched "fungible: withdrawn seq ${seq}" "${seq}"
     for kind in fixed sent delivered; do
         expect_kind "fungible: withdrawn seq ${seq}" "${seq}" "${kind}" 0
     done

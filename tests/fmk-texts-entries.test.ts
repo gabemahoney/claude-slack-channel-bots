@@ -829,13 +829,15 @@ async function sharedPrinterControl(run: (fixture: {
     ts.isVariableStatement(n) || ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n) || ts.isClassDeclaration(n))
     .map(n => n.getText(ast)).join('\n')
   body = body.replace("process.env['CSCB_PKG_DIR'] ?? '/test-repo/node_modules/claude-slack-channel-bots'", JSON.stringify(pkg))
+    .replaceAll("import('./stub-submission-audit.ts')", `import(${JSON.stringify(join(REPO_ROOT, 'tests/integration/fixtures/stub-submission-audit.ts'))})`)
     .replaceAll("import('./transcript-receipts.ts')", `import(${JSON.stringify(join(REPO_ROOT, 'tests/integration/fixtures/transcript-receipts.ts'))})`)
     .replace("return await import(Bun.resolveSync('agent-director', join(PKG_DIR, 'src')))", "throw new Error('native client forbidden in declaration audit')")
     .replace('process.exit(code)', 'throw new PrinterFailure(reason, code)')
     .replaceAll('console.error(', 'auditLog(')
   body = 'let auditLog = (..._args: unknown[]) => {}; export function setAuditLog(log: typeof auditLog) { auditLog = log }\n' + body
+  body += '\ncontext.readWorkerEvidence = async (key: string) => ({ row: { instance_id: `cscb_${key}`, session_id: \"fixture\" }, hooks: [] });\n'
   const path = join(scratch, 'printer.ts')
-  writeFileSync(path, body + '\nexport { entryValue, ENTRIES, sharedOwnPostState, membershipRetryDelay };\n')
+  writeFileSync(path, body + '\nexport { entryValue, ENTRIES, sharedOwnPostState, membershipRetryDelay, context };\n')
   try {
     if (isolated) {
       // Recovery uses the guarded shared-authority writer. Its OS temp root
@@ -2480,3 +2482,42 @@ describe("test-47's refused starts and test-40's earlier release", () => {
       notices.buildQueueRecordUnreadableNotice(ref, 2, '/scratch/alpha.unreadable-start'))
   }))
 })
+
+
+test('shared covered receipts require AD request identity plus the worker take-in, across conversation recovery', () => sharedPrinterControl(async ({ scratch, pkg, printer, evidence }) => {
+  const { entryValue: print } = printer
+  const f = await import(join(pkg, 'tests/test-helpers/delivery-queue.ts'))
+  const { textHash } = await import(join(pkg, 'tests/integration/fixtures/stub-submission-audit.ts'))
+  const dir = mkdtempSync(join(scratch, 'covered-')), key = 'alpha'
+  const journal = f.queuePath(dir, key), log = join(dir, 'server.log'), original = join(dir, 'original.jsonl')
+  writeFileSync(log, '')
+  const q = evidence.methods(await f.makeQueue(dir), () => [journal].filter(existsSync))
+  const session = 'covered-session', instance = 'cscb_alpha', text = 'exact covered text\n'
+  const row = { busy_send: 'covered', instance_id: instance, session_id: 'resumed-session' }
+  let hooks: any[] = []
+  printer.context.readWorkerEvidence = async () => ({ row, hooks })
+  try {
+    await q.accept(key, f.slackInput({ received_at: 100 }))
+    await q.append(key, f.fixedRecord(1, [text]))
+    await q.append(key, { v: 1, kind: 'submitted', seq: 1, part: 1, attempt: 1, at: 101,
+      caller_uuid: 'caller', delivery_request_id: 'delivery', instance_id: instance, session_id: session })
+    await q.append(key, { v: 1, kind: 'delivered', seq: 1, part: 1, at: 110,
+      receipt: { path: 'agent-director:get-delivery', uuid: 'delivery' }, ad: { launch_token: 'launch', session_id: session, evidence_kind: 'sighting' } })
+    writeFileSync(original, await print('sharedQueueSnapshot', [journal])); evidence.files(original)
+    const view = async () => JSON.parse(await print('sharedQueueReceipts', [key, log, journal, original]))
+    assert.equal((await view()).progress, 0)
+    const take = { command: 'submitted', event: 'none', text_hash: textHash(text), instance_id: instance, session_id: session, at: '0.105' }
+    for (const bad of [{ ...take, session_id: 'foreign' }, { ...take, text_hash: textHash('wrong') }, { ...take, at: '0.09' }]) {
+      hooks = [bad]; assert.equal((await view()).progress, 0)
+    }
+    hooks = [take]
+    assert.equal((await view()).progress, 0) // UPS sighting alone is not a fixture receipt.
+    hooks = [take, { ...take, command: 'ordinary-receipt', at: '0.106' }]
+    assert.equal((await view()).complete, true)
+    assert.equal((await view()).progress, 1)
+    // A synthetic transcript-only delivered fact must never authorize the
+    // covered route selected by the AD row.
+    row.busy_send = 'uncovered'
+    assert.equal((await view()).progress, 0)
+  } finally { await q.stop() }
+}))

@@ -19,10 +19,11 @@ export function test29EvidencePrinter(): string {
     ts.isVariableStatement(n) || ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n) || ts.isClassDeclaration(n))
     .map(n => n.getText(ast)).join('\n')
     .replace("process.env['CSCB_PKG_DIR'] ?? '/test-repo/node_modules/claude-slack-channel-bots'", JSON.stringify(pkg))
+    .replaceAll("import('./stub-submission-audit.ts')", `import(${JSON.stringify(join(pkg, 'tests/integration/fixtures/stub-submission-audit.ts'))})`)
     .replaceAll("import('./transcript-receipts.ts')", `import(${JSON.stringify(join(pkg, 'tests/integration/fixtures/transcript-receipts.ts'))})`)
     .replace("return await import(Bun.resolveSync('agent-director', join(PKG_DIR, 'src')))", "throw new Error('native client forbidden in declaration audit')")
     .replace('process.exit(code)', 'throw new PrinterFailure(reason, code)')
-  return body + `\ntry { process.stdout.write(await entryValue(process.argv[2], process.argv.slice(3)) + '\\n') }
+  return body + `\ncontext.readWorkerEvidence = async key => ({row: {instance_id: "cscb_" + key, session_id: "fixture"}, hooks: []});\ntry { process.stdout.write(await entryValue(process.argv[2], process.argv.slice(3)) + '\\n') }
 catch (error) { console.error(error.message); process.exitCode = error.exitCode ?? 1 }\n`
 }
 

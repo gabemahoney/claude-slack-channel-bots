@@ -522,7 +522,10 @@ messages_waiting() {
 old_queue_delivered() {
     local key="$1" ref="$2" seq source channel ts text user via emoji parts listing rows=() row
     drain "${key}"
-    jq -se --slurpfile ref "${ref}" '
+    local route
+    route="$(bun "${SCENARIO_FIXTURES}/stub-submission-audit.ts" worker-scenario "${key}" "${SNAP[${key}]}" fifo open "${ref}")" \
+        || fail "${CASE}: covered old queue receipt/dispatch order violated"
+    jq -se --arg route "${route}" --slurpfile ref "${ref}" '
       def facts: {seq,source,sender,text,channel,channel_type,user,key,ts,via,queued_ack_reaction,reminder_for};
       . as $rows |
       ([$ref[]|select(.kind=="accepted")|.seq] - [$ref[]|select(.kind=="delivered")|.seq]|sort) as $open |
@@ -530,9 +533,9 @@ old_queue_delivered() {
       ([$rows[]|select(.kind=="accepted" and (has("compact")|not) and (.seq as $s|$open|index($s)!=null))|facts]|sort_by(.seq)) ==
         ([$ref[]|select(.kind=="accepted" and (.seq as $s|$open|index($s)!=null))|facts]|sort_by(.seq)) and
       all($open[]; . as $s|any($rows[]; .kind=="delivered" and .seq==$s)) and
-      all(range(1; $open|length); . as $i |
+      ($route=="covered" or all(range(1; $open|length); . as $i |
         ([$rows[]|select(.kind=="delivered" and .seq==$open[$i-1])|.at]|max) <=
-        ([$rows[]|select(.kind=="sent" and .seq==$open[$i])|.at]|min))
+        ([$rows[]|select(.kind=="sent" and .seq==$open[$i])|.at]|min)))
     ' "${SNAP[${key}]}" > /dev/null || fail "${CASE}: 0.18.0 queue not delivered intact and in order"
     listing="$(jq -sr '[.[]|select(.kind=="delivered")|.seq] as $done | .[] |
         select(.kind=="accepted" and (.seq as $s|$done|index($s)==null)) |

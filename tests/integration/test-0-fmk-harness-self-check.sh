@@ -4114,6 +4114,63 @@ CHECK_USAGE
     done
 }
 
+# Real worker loop, fake registered hooks: this leg is independent of which
+# transport the image's AD release supports. Every hook must be a direct child.
+leg_stub_covered_transport() {
+    local step='stub covered transport' dir mark settings fake body hash rc=0
+    dir="$(make_workdir stub-covered)"
+    mark="${SCENARIO_ROOT}/stub-covered"
+    fake="${mark}.hook.sh"
+    cat > "${fake}" <<'COVERED_HOOK'
+#!/bin/bash
+payload=$(cat)
+printf '%s\n' "$payload" >> "$2.$1.jsonl"
+printf '%s\n' "$PPID" >> "$2.parents"
+case "$1" in
+SessionStart) printf '{"hookSpecificOutput":{"watchPaths":["%s.wake"]}}\n' "$2" ;;
+FileChanged) if [[ -f "$2.body" ]]; then cat "$2.body" >&2; rm "$2.body"; exit 2; fi ;;
+esac
+COVERED_HOOK
+    settings="$(jq -nc --arg script "${fake}" --arg mark "${mark}" '
+        {hooks: (["SessionStart","SessionEnd","FileChanged","UserPromptSubmit","Stop"] |
+        map({key:.,value:[{hooks:[{type:"command",command:"/bin/bash",args:[$script,.,$mark]}]}]}) | from_entries)}')"
+    stub_mode "${dir}" "${STUB_MODE_AT_ONCE}"
+    fifo_stub "${step}" "${dir}" stub-covered "${settings}"
+    wait_until 10 "${step}: SessionStart not fired" test -s "${mark}.SessionStart.jsonl"
+    body=$'[agent-director: message 1 of 2]\nhello\n\n[agent-director: message 2 of 2]\nsecond\n'
+    printf '%s' "${body}" > "${mark}.body"
+    touch "${mark}.wake"
+    wait_until 10 "${step}: no covered Stop" test -s "${mark}.Stop.jsonl"
+    jq -se --arg body "${body}" '
+        length == 1 and .[0].prompt ==
+        ("<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command \"FileChanged\": " + $body + "\n</system-reminder>")
+    ' "${mark}.UserPromptSubmit.jsonl" > /dev/null || fail "${step}: UPS wrapper differs from AD"
+    hash="$(printf hello | sha256sum)"; hash="${hash%% *}"
+    local session key record
+    key="$(printf '%s' "$(realpath -e -- "${dir}")" | sed 's#[/._]#-#g')"
+    local files=("${HOME}/.claude/projects/${key}/"*.jsonl)
+    (( ${#files[@]} == 1 )) || fail "${step}: no unique worker transcript"
+    session="$(basename "${files[0]}" .jsonl)"
+    record="${SCENARIO_BIN}/stub-claude-hooks.${session}.jsonl"
+    jq -se --arg hash "${hash}" '[.[] | select(.command == "submitted")] | length == 2 and .[0].text_hash == $hash' "${record}" > /dev/null \
+        || fail "${step}: Messages not taken in exactly once"
+    jq -se '[.[] | select(.type == "user") | .message.content] == ["hello","second\n"]' "${files[0]}" > /dev/null \
+        || fail "${step}: Message order or trailing LF lost"
+    touch "${mark}.wake"
+    # A second empty wake followed by the sentinel provides a consumption
+    # barrier: no sleeps or TUI observation establish duplicate-free delivery.
+    printf '%s' $'[agent-director: message 1 of 1]\n__CSCB_TEST_EXIT__' > "${mark}.body"
+    touch "${mark}.wake"
+    wait_until 10 "${step}: sentinel did not fire SessionEnd" test -s "${mark}.SessionEnd.jsonl"
+    wait "${FIFO_PID}" || rc=$?
+    exec {FIFO_FD}>&-
+    (( rc == 0 )) || fail "${step}: sentinel exited ${rc}"
+    jq -se '[.[] | select(.command == "submitted")] | length == 2' "${record}" > /dev/null \
+        || fail "${step}: duplicate covered submission"
+    while IFS= read -r parent; do [[ "${parent}" == "${FIFO_PID}" ]] || fail "${step}: hook was not a direct child"; done < "${mark}.parents"
+    echo 'recorded: covered wake, batch take-in, exact UPS, Stop and sentinel SessionEnd'
+}
+
 LEGS=(
     real_fault_contract
     ad_call_ends
@@ -4174,6 +4231,7 @@ LEGS=(
     fmk_driver_resume
     seeders_010
     tmux_server_steps
+    stub_covered_transport
 )
 
 for leg in "${LEGS[@]}"; do
