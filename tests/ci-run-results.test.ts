@@ -2378,9 +2378,12 @@ describe('result rendering: outcomes, verdict and results ()', () => {
     test('a complete scheduler lane, each local workload, and even an explicit whole-list selection remain SELECTIVE through reader exit 3', () => {
       const workloads = resultHelpers.realScriptFileNames().filter(file => file !== script(1))
       const local = workloads.filter(file => file.includes('-fmk-real-') || e10.isBurstDriverScript(file))
-      const scheduler = workloads.filter(file => !local.includes(file))
+      const exclusive = workloads.filter(e10.isAckBurstScript)
+      const scheduler = workloads.filter(file => !local.includes(file) && !exclusive.includes(file))
+      expect(exclusive).toEqual([script(31)])
+      expect(scheduler).not.toContain(script(31))
       const runDir = newRunDir()
-      for (const selected of [scheduler, ...local.map(file => [file]), workloads]) {
+      for (const selected of [scheduler, ...[...local, ...exclusive].map(file => [file]), workloads]) {
         const assigned = e10.sortCanonical([script(1), ...selected])
         const run = decideRun({ args: selected, shards: [passingShard(1, assigned)] })
         expect(run.passed).toBe(true)
@@ -4778,7 +4781,7 @@ function lifecycleRunLoop(top: readonly LifecycleLine[]): LifecycleLine[] | unde
 }
 
 /** The runner's own uppercase names: its forms built from the exported names. */
-const LIFECYCLE_OWN_NAMES = ['SHARD_NUMBER_PATTERN', 'CANARY_PATTERN', 'SHA256_HEX_PATTERN', 'NODE_MODULES_DIR', 'PACKAGE_JSON_PATH_PATTERN']
+const LIFECYCLE_OWN_NAMES = ['PERFORMANCE_EXCLUSIVE_PATTERN', 'SHARD_NUMBER_PATTERN', 'CANARY_PATTERN', 'SHA256_HEX_PATTERN', 'NODE_MODULES_DIR', 'PACKAGE_JSON_PATH_PATTERN']
 
 /** Where the `NAME=value` word that starts at `at` in `masked` ends: at a blank, `;`, `|` or `&` outside quotes and parentheses, or an unmatched `)`. */
 function lifecycleValueEnd(masked: string, at: number): number {

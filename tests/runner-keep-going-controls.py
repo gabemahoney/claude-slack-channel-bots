@@ -118,7 +118,7 @@ def runner_fixture(prefix):
 
 
 def run_case(name, keep_going=True, *, orphan=False, unsafe=False,
-             bootstrap_failure=False, injected=False, all_pass=False, final_cleanup=False):
+             bootstrap_failure=False, injected=False, all_pass=False, final_cleanup=False, ordinary_only=False):
     with runner_fixture("runner-pb8-") as fixture:
         root, home, tests = fixture.root, fixture.home, fixture.tests
         integration, results = fixture.integration, fixture.results
@@ -158,6 +158,14 @@ exit 0
             # The parent creates the root process after the runner's initial
             # baseline, then acknowledges it. No test-only cleanup seam exists.
             bodies[2] = f"touch '{trigger}'\nwhile [[ ! -e '{ready}' ]]; do sleep 0.01; done\nexit 1\n"
+        if ordinary_only:
+            for n in bodies:
+                bodies[n] = ("exec 8< /run/cscb-ci-performance.lock\n"
+                             "flock -s -n 8 || exit 1\n"
+                             "flock -u 8\n"
+                             "if flock -x -n 8; then exit 1; fi\n"
+                             "exec 8<&-\n"
+                             + bodies[n])
         for n, filename in names.items():
             dependency = "# ci-requires: test-2\n" if n == 3 else f"# ci-requires: {names[3]}\n" if n == 5 else ""
             (integration / filename).write_text(
@@ -252,16 +260,16 @@ def lock_available(mode):
         return True
 
 
-def run_performance_case(name, *, failed=False, unsafe=False, cancel=False, cancel_active=False):
+def run_performance_case(name, *, failed=False, unsafe=False, cancel=False, cancel_active=False, measurement=32):
     with runner_fixture("runner-lock-pb8-") as fixture:
         root, home, tests = fixture.root, fixture.home, fixture.tests
         integration, results = fixture.integration, fixture.results
-        names = {n: f"test-{n}-runner-lock.sh" for n in (1, 2, 32, 33)}
+        names = {n: f"test-{n}-runner-lock.sh" for n in (1, 2, measurement, 33)}
         for n, filename in names.items():
             body = f"touch '{home}/{n}.entered'\n"
-            if n in (2, 32, 33):
+            if n in (2, measurement, 33):
                 body += f"while [[ ! -f '{home}/{n}.release' ]]; do sleep 0.01; done\n"
-            body += f"exit {1 if n == 32 and (failed or unsafe) else 0}\n"
+            body += f"exit {1 if n == measurement and (failed or unsafe) else 0}\n"
             (integration / filename).write_text("#!/usr/bin/env bash\nset -eu\n" + body)
         output = root / "output"
         observed = []
@@ -281,12 +289,12 @@ def run_performance_case(name, *, failed=False, unsafe=False, cancel=False, canc
                     fcntl.flock(external, fcntl.LOCK_SH)
                     observed.append("shared")
                     (home / "2.release").touch()
-                # test-32's pre-measurement cleanup is durable evidence that
+                # The measurement's pre-measurement cleanup is durable evidence that
                 # the runner reached the exclusive transition. Our shared
                 # lock forbids its body from entering until we release it.
-                measurement_log = results / (names[32] + ".log")
+                measurement_log = results / (names[measurement] + ".log")
                 if measurement_log.exists() and "cleanup: verified" in measurement_log.read_text() and not released:
-                    require(not (home / "32.entered").exists(), "measurement overlapped ordinary lease")
+                    require(not (home / f"{measurement}.entered").exists(), "measurement overlapped ordinary lease")
                     observed.append("waited-for-shared")
                     if cancel:
                         # Container retirement kills the whole owned process
@@ -299,7 +307,7 @@ def run_performance_case(name, *, failed=False, unsafe=False, cancel=False, canc
                         break
                     fcntl.flock(external, fcntl.LOCK_UN)
                     released = True
-                if (home / "32.entered").exists() and "exclusive" not in observed:
+                if (home / f"{measurement}.entered").exists() and "exclusive" not in observed:
                     require(not lock_available(fcntl.LOCK_SH), "measurement admits ordinary work")
                     require(not lock_available(fcntl.LOCK_EX), "measurement admits another measurement")
                     observed.append("exclusive")
@@ -311,7 +319,7 @@ def run_performance_case(name, *, failed=False, unsafe=False, cancel=False, canc
                     if unsafe:
                         fixture.survivor = subprocess.Popen(["sleep", "300"], env=fixture.child_env,
                                                            start_new_session=True)
-                    (home / "32.release").touch()
+                    (home / f"{measurement}.release").touch()
                 if (home / "33.entered").exists() and "shared-again" not in observed:
                     require(not unsafe, "unsafe measurement cleanup admitted more work")
                     require(lock_available(fcntl.LOCK_SH), "post-measurement work retains exclusive guard")
@@ -325,13 +333,13 @@ def run_performance_case(name, *, failed=False, unsafe=False, cancel=False, canc
                     starts = [event[1] for event in events if event[0] == "start"]
                     ends = {event[1]: event[2] for event in events if event[0] == "end"}
                     skipped = {event[1]: event[2:] for event in events if event[0] == "notrun"}
-                    executed = [names[n] for n in ((1, 2, 32) if unsafe else names)]
+                    executed = [names[n] for n in ((1, 2, measurement) if unsafe else names)]
                     require(starts == executed, f"unexpected performance script execution: {starts}")
                     expected_ends = {file: "pass" for file in executed}
-                    expected_ends[names[32]] = "fail" if failed or unsafe else "pass"
+                    expected_ends[names[measurement]] = "fail" if failed or unsafe else "pass"
                     require(ends == expected_ends, f"wrong performance outcomes: {ends}")
-                    measurement = [event[2] for event in events if event[:2] == ["end", names[32]]]
-                    require(measurement == [expected_ends[names[32]]], "measurement must have exactly one outcome")
+                    outcomes = [event[2] for event in events if event[:2] == ["end", names[measurement]]]
+                    require(outcomes == [expected_ends[names[measurement]]], "measurement must have exactly one outcome")
                     if unsafe:
                         require(skipped == {names[33]: ["unsafe-cleanup"]}, f"unsafe cleanup reasons: {skipped}")
                         require(not (home / "33.entered").exists(), "unsafe cleanup executed later work")
@@ -362,6 +370,7 @@ def main():
         print("runner controls refuse outside a cscb-ci image", file=sys.stderr)
         return 2
     cases = [
+        ("ordinary scripts never take exclusive", {"all_pass": True, "ordinary_only": True}),
         ("default all-pass control", {"keep_going": False, "all_pass": True}),
         ("default fail-fast control", {"keep_going": False}),
         ("keep-going all-pass", {"all_pass": True}),
@@ -380,7 +389,8 @@ def main():
         ("cancellation during exclusive measurement releases the guard", {"cancel_active": True}),
     ]
     cases = [(run_case, name, options) for name, options in cases] + [
-        (run_performance_case, name, options) for name, options in performance_cases]
+        (run_performance_case, f"test-{number}: {name}", {**options, "measurement": number})
+        for number in (31, 32) for name, options in performance_cases]
     if len(sys.argv) > 1:
         cases = [case for case in cases if sys.argv[1] in case[1]]
         require(bool(cases), "unknown control selector")
