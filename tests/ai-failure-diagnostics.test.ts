@@ -8,6 +8,7 @@ import { captureFailureEvidence, claudeFailureRecords, diagnosticValue, emitFail
 import type { TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
 import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, writtenFile } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { CLAUDE_COVERED_FORM_B_VERSION } from './fixtures/claude-covered-versions.ts'
 
 const model = 'test/model'
 const valid = (): any => ({ uuid: 'response', message: { role: 'assistant', model, content: [{ type: 'text', text: 'PRIVATE MESSAGE' }], stop_reason: 'end_turn' } })
@@ -64,6 +65,41 @@ test('metadata diagnostics withhold message-shaped values and scrub tokens', () 
 function entry(offset: number, value: any, path = '/private/session.jsonl'): TranscriptEntry {
   return { offset, path, value, at: offset, kind: 'other' }
 }
+
+test('b.cny Claude wake diagnostics retain version and only exact wrapper booleans', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'wake-evidence-'))
+  try {
+    const prefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "FileChanged": '
+    const suffix = '\n</system-reminder>', secret = fakeToken('sk-'), body = 'PRIVATE WAKE ' + secret
+    const cases: [unknown, boolean, boolean][] = [
+      [prefix + body + suffix, true, true],
+      ['extra' + prefix + body + suffix, false, true],
+      [prefix + body + suffix + 'extra', true, false],
+      [body, false, false], [null, false, false], [undefined, false, false],
+      [[{ type: 'text', text: prefix + body + suffix }], false, false],
+    ]
+    const transcripts = join(root, 'transcripts'); mkdirSync(transcripts)
+    writeFileSync(join(transcripts, 'session.jsonl'), cases.map(([content]) => JSON.stringify({
+      type: 'user', version: CLAUDE_COVERED_FORM_B_VERSION, origin: { kind: 'task-notification' }, message: { role: 'user', content },
+    })).join('\n') + '\n')
+    const records = await scenarioFailureRecords(transcripts, 'claude')
+    for (const record of records) retainFailureLine(root, 'real-agent-failure-evidence: ' + JSON.stringify({ record }), v => v)
+    const output = readFileSync(join(root, 'real-agent-failures.jsonl'), 'utf8')
+    const retained = output.trim().split('\n').map(line => JSON.parse(line).record)
+    expect(retained).toHaveLength(cases.length)
+    for (const [i, [, starts, ends]] of cases.entries()) {
+      expect(retained[i]).toMatchObject({ version: CLAUDE_COVERED_FORM_B_VERSION, message: {
+        contentStartsWithClaudeWakePrefix: starts, contentEndsWithClaudeWakeSuffix: ends,
+      } })
+      expect(Object.keys(retained[i].message).sort()).toEqual([
+        'content', 'contentEndsWithClaudeWakeSuffix', 'contentStartsWithClaudeWakePrefix', 'role',
+      ])
+    }
+    expect(retained[0].message.content).toBe('<text withheld>')
+    for (const absent of ['PRIVATE WAKE', secret, prefix, suffix]) expect(output).not.toContain(absent)
+    assertNoLeak({ records, retained, output, file: writtenFile(join(root, 'real-agent-failures.jsonl')) })
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
 
 test.each(['user string', 'user blocks', 'queued string', 'queued blocks'])('%s notification retention keeps linkage only and scrubs IDs', async shape => {
   const root = mkdtempSync(join(tmpdir(), 'notification-evidence-'))

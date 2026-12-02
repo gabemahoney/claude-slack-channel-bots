@@ -31,7 +31,8 @@
  * recorded version, the runbook and supported-minimum docs)
  * imports it from here. `tests/ad-version-gate.test.ts` checks that no other
  * `tests/` TypeScript file, and no `src/` TypeScript file, writes its value
- * in code (comments stripped).
+ * in code (comments stripped), except the three measured audit constants in
+ * `tests/fixtures/claude-covered-versions.ts`, whose complete code is pinned.
  *
  * Starts no process and holds no value import of `Client` or
  * `resolveSystemBinary` (host-safety audit). It imports only
@@ -84,7 +85,8 @@ export const DEV_UNPARSEABLE_VERSION = 'dev'
  * install, spawn, reuse and resume checks, and the version the fleet runs
  * Exec-form hooks
  * (`command` with `args`) need Claude Code 2.1.139 or later. The one place
- * this value is written in `tests/` or `src/` code.
+ * the supported minimum is defined; fixed historical audit measurements
+ * live separately in `tests/fixtures/claude-covered-versions.ts`.
  */
 export const MIN_CLAUDE_CODE_VERSION = '2.1.280'
 

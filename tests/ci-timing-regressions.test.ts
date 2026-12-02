@@ -2574,6 +2574,8 @@ describe('SR-8 additional cases (synthetic evidence only)', () => {
       writeFileSync(join(dir, 'sr8-evidence.ts'), source('fixtures/sr8-evidence.ts').replace("existsSync('/etc/cscb-ci-image')", `existsSync(${JSON.stringify(marker)})`))
       writeFileSync(join(dir, 'sr8-attribution.ts'), source('fixtures/sr8-attribution.ts'))
       writeFileSync(join(dir, 'transcript-receipts.ts'), source('fixtures/transcript-receipts.ts'))
+      mkdirSync(join(root, 'tests/fixtures'), { recursive: true })
+      writeFileSync(join(root, 'tests/fixtures/claude-covered-versions.ts'), readFileSync(join(import.meta.dir, 'fixtures/claude-covered-versions.ts')))
       writeFileSync(join(root, 'tests/test-helpers/thread-populations.ts'), readFileSync(join(import.meta.dir, 'test-helpers/thread-populations.ts')))
       // Only the package-value printer is substituted. The actual command
       // dispatcher, file readers, verdicts, formatting and exit path execute.
@@ -4069,6 +4071,8 @@ describe('SR-8 fault-aware composition and hold overlap (synthetic only)', () =>
       writeFileSync(join(dir, 'sr8-evidence.ts'), prefix + source('fixtures/sr8-evidence.ts').replace("existsSync('/etc/cscb-ci-image')", `existsSync(${JSON.stringify(marker)})`))
       writeFileSync(join(dir, 'sr8-attribution.ts'), source('fixtures/sr8-attribution.ts'))
       writeFileSync(join(dir, 'transcript-receipts.ts'), source('fixtures/transcript-receipts.ts'))
+      mkdirSync(join(root, 'tests/fixtures'), { recursive: true })
+      writeFileSync(join(root, 'tests/fixtures/claude-covered-versions.ts'), readFileSync(join(import.meta.dir, 'fixtures/claude-covered-versions.ts')))
       writeFileSync(join(root, 'tests/test-helpers/thread-populations.ts'), readFileSync(join(import.meta.dir, 'test-helpers/thread-populations.ts')))
       writeFileSync(join(dir, 'fmk-texts.ts'), `import {readFileSync} from 'node:fs'; if(process.argv[2]==='sharedQueueSnapshot') console.log(readFileSync(process.argv[3],'utf8')); else console.log(${JSON.stringify({ THREAD_REPLY_HOLD_MS, DELIVERY_MAX_AD_CALLS_PER_S, NAME_LOOKUP_TIMEOUT_MS })}[process.argv[2]]);`)
       const cli = (command: string, args: string[], population = 0) => {

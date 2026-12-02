@@ -3,7 +3,7 @@
  * comparison, the shared test versions (the
  * Claude Code minimum `MIN_CLAUDE_CODE_VERSION` by its form, and by a scan
  * that finds its value in the code, comments stripped, of no `tests/`
- * TypeScript file but the helper's) and the runtime re-check of the host binary: its one
+ * TypeScript file but the helper's and the pinned pure audit-version leaf) and the runtime re-check of the host binary: its one
  * log line per run of could-not-run results, the
  * immediate trigger (first half) and the version-changed signal;
  * the host-version decision shared by `/publish`'s check and the
@@ -28,8 +28,9 @@
  * the `ErrInvalidFlags` step's trigger the only extra re-check.
  *
  * Every version is built from the floor constant's parts or imported from
- * `tests/test-helpers/agent-director-versions.ts`, so a change to
- * `PHASE1_FLOOR_VERSION` moves every case with it. Every class label,
+ * `tests/test-helpers/agent-director-versions.ts` or the pure measured-audit
+ * leaf. Floor comparison cases move with `PHASE1_FLOOR_VERSION`; historical
+ * audit measurements stay fixed. Every class label,
  * interval, time limit, runbook title and the runtime phrase is imported from
  * `src/`; one case pins the interval constant to 120 s.
  *
@@ -185,6 +186,7 @@ import { createFakeClock, type FakeClock } from './test-helpers/fake-clock.ts'
 import { STALE_VERSION, UNREACHABLE_REASONS } from './test-helpers/install-check-fixtures.ts'
 import { flat } from './test-helpers/markdown.ts'
 import { importSource, stripComments } from './test-helpers/source-audit.ts'
+import { CLAUDE_COVERED_FORM_B_VERSION, CLAUDE_COVERED_FORM_A_FIXTURE_VERSION, CLAUDE_COVERED_UNEXAMINED_VERSION } from './fixtures/claude-covered-versions.ts'
 import { UPGRADE_FORMS } from './test-helpers/upgrade-forms.ts'
 import { expectRuntimeEntryPointsToDebugSkill } from './test-helpers/ad-version-entries.ts'
 
@@ -351,13 +353,24 @@ describe('agent-director-versions helper', () => {
     return { files, codeOf: (rel) => stripComments(readFileSync(join(dir, rel), 'utf-8')) }
   }
 
-  test('no tests/ TypeScript file but the helper writes MIN_CLAUDE_CODE_VERSION in code (comments stripped)', () => {
+  test('only canonical version definitions write MIN_CLAUDE_CODE_VERSION in tests/ code (comments stripped)', () => {
     const helper = join('test-helpers', 'agent-director-versions.ts')
+    const leaf = join('fixtures', 'claude-covered-versions.ts')
+    // Recognize only these three literal declarations in this one pure leaf;
+    // any extra code, including another version spelling, fails the inventory.
+    const measured = [
+      ['CLAUDE_COVERED_FORM_B_VERSION', CLAUDE_COVERED_FORM_B_VERSION],
+      ['CLAUDE_COVERED_FORM_A_FIXTURE_VERSION', CLAUDE_COVERED_FORM_A_FIXTURE_VERSION],
+      ['CLAUDE_COVERED_UNEXAMINED_VERSION', CLAUDE_COVERED_UNEXAMINED_VERSION],
+    ]
     const { files, codeOf } = typeScriptCodeIn(import.meta.dir)
     // Not vacuous: the scan reads the helper, and the needle is found in its code.
     expect(files).toContain(helper)
     expect(codeOf(helper)).toContain(MIN_CLAUDE_CODE_VERSION)
-    expect(files.filter((rel) => rel !== helper && codeOf(rel).includes(MIN_CLAUDE_CODE_VERSION)).sort()).toEqual([])
+    expect(files).toContain(leaf)
+    expect(codeOf(leaf).split('\n').map(line => line.trim()).filter(Boolean).join('\n'))
+      .toBe(measured.map(([name, value]) => `export const ${name} = '${value}'`).join('\n'))
+    expect(files.filter((rel) => rel !== helper && rel !== leaf && codeOf(rel).includes(MIN_CLAUDE_CODE_VERSION)).sort()).toEqual([])
   })
 
   test('no src/ TypeScript file writes MIN_CLAUDE_CODE_VERSION in code (comments stripped): no src/ module defines or reads a Claude Code version', () => {

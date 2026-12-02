@@ -5,6 +5,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
+import { CLAUDE_COVERED_FORM_B_VERSION } from '../../fixtures/claude-covered-versions.ts'
 
 export interface TranscriptEntry { path: string; offset: number; at: number; value: any; kind: string; text?: string; uuid?: string }
 export interface TokenTotals { input: number; output: number; cache_read: number; cache_creation: number }
@@ -268,14 +269,23 @@ function diagnosticTime(log: readonly string[], kind: string, key: string, item:
 }
 export interface AuditOptions { stateDir: string; key: string; shimLog: string; transcripts: string[]; expectedCount?: number; noRetype?: boolean }
 // AD 8e95f63a: internal/store/busy_send_capabilities.go:119-126,190-194;
-// internal/hook/busy_send_claude.go:35-54. No trimming, guessed envelopes or
-// decoding ambiguous escapes. This is test evidence, never agent state.
-const claudeWakePrefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "FileChanged": '
-const claudeWakeSuffix = '\n</system-reminder>'
+// internal/hook/busy_send_claude.go:35-54. b.cny's static 2.1.280 evidence
+// (artifacts/claude-binary-fragments.md) establishes its kind-only origin;
+// artifacts/real-wake-rows.md supplies the real test-32 row recipe.
+// No trimming, guessed envelopes or decoding ambiguous escapes.
+// This is test evidence, never agent state.
+export const claudeWakePrefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "FileChanged": '
+export const claudeWakeSuffix = '\n</system-reminder>'
 function coveredTexts(entry: TranscriptEntry): string[] {
   const v = entry.value
   if (v?.type !== 'user' || v.isSidechain === true || v.isMeta || v.message?.role !== 'user' ||
-    v.origin?.kind !== 'task-notification' || v.origin?.producer !== 'session-task' || typeof v.message.content !== 'string') return []
+    typeof v.message.content !== 'string') return []
+  const origin = v.origin
+  if (origin?.kind !== 'task-notification') return []
+  if (v.version === CLAUDE_COVERED_FORM_B_VERSION) {
+    if (typeof origin !== 'object' || origin === null || Object.getPrototypeOf(origin) !== Object.prototype ||
+      Reflect.ownKeys(origin).length !== 1 || !Object.hasOwn(origin, 'kind')) return []
+  } else if (origin.producer !== 'session-task') return []
   const text = v.message.content
   if (!text.startsWith(claudeWakePrefix) || !text.endsWith(claudeWakeSuffix)) return []
   const body = text.slice(claudeWakePrefix.length, -claudeWakeSuffix.length)
