@@ -73,6 +73,7 @@ import {
   DURATION_TABLE_PATH,
   fileNameNumber,
   fileNameNumberForm,
+  isAckBurstScript,
   isBurstDriverScript,
   matchScript,
   parseDurationTable,
@@ -123,7 +124,7 @@ export interface PlanInput {
   readonly durations: string | null
   /** The gate's own measured times, same `script<TAB>seconds` form; its entries win. */
   readonly measured?: string | null
-  /** The requested N, 1 to 6. */
+  /** The requested N, 1 to 6; a mixed ACK-only/ordinary selection needs at least two jobs. */
   readonly shards: number
   /** A subset (test-<n> or file names): plans these, their prerequisites and test-1. */
   readonly only?: readonly string[]
@@ -230,9 +231,18 @@ export function planShardsWithNotes(input: PlanInput): { plan: ShardPlan; notes:
   const run = withPrerequisites([test1, ...roots], all, check.prerequisites)
   const names = sortCanonical(run.map((script) => script.fileName))
   const units = schedulingUnits(run, check.prerequisites)
-  const count = Math.max(1, Math.min(input.shards, units.length))
+  const isolated = units.filter(unit => unit.scripts.some(script => isAckBurstScript(script.fileName)))
+  if (isolated.some(unit => unit.scripts.length !== 1)) throw new Error('ad-gate: test-31 must have only test-1 as a prerequisite')
+  const ordinary = units.filter(unit => !isolated.includes(unit))
+  // Even --shards 1 needs a second job when both workload classes are selected.
+  const count = Math.max(1, Math.min(Math.max(1, input.shards - isolated.length), ordinary.length))
   const { estimates, notes } = scriptEstimates(input, all.map((script) => script.fileName))
-  const assignment = assignShards(test1.fileName, estimates, units, count, null)
+  const shared = ordinary.length || !isolated.length ? assignShards(test1.fileName, estimates, ordinary, count, null) : []
+  const assignment = [...shared, ...isolated.map((unit, index) => ({
+    shard: shared.length + index + 1,
+    assigned: [test1.fileName, unit.scripts[0]!.fileName],
+    expectedSeconds: (estimates.get(test1.fileName) ?? 0) + (estimates.get(unit.scripts[0]!.fileName) ?? 0),
+  }))]
 
   const smallest = Math.min(...assignment.map((entry) => entry.expectedSeconds))
   const filterShard = input.filterRegression ? assignment.find((entry) => entry.expectedSeconds === smallest)?.shard : undefined
@@ -250,8 +260,9 @@ export function planShardsWithNotes(input: PlanInput): { plan: ShardPlan; notes:
 
 /**
  * Plans a gate run with ci-run.ts's planner: the default set (or `only`),
- * every prerequisite and test-1; scheduling units placed longest first in
- * min(N, units) shards, each test-1 first. With `filterRegression`, the shard
+ * every prerequisite and test-1; test-31 alone with test-1 in an exclusive
+ * job, other scheduling units placed longest first in the remaining shards.
+ * A mixed selection needs at least two jobs even when N is 1. With `filterRegression`, the shard
  * with the smallest total (lowest k on a tie) runs the filter regression.
  * Throws for N outside 1 to 6, a prerequisite header ci-run refuses, and a
  * subset name that matches no script the gate can run.
@@ -779,6 +790,7 @@ export function submitCommands(settings: SubmitSettings, plan: ShardPlan): strin
       '--name', shardJobName(settings.cscbVersion, settings.role, shard.shard),
       '--channel', settings.channel,
       '--network', 'off',
+      ...(shard.scripts.some(isAckBurstScript) ? ['--exclusive'] : []),
       ...(burst ? ['--cgroups', BURST_SHARD_CGROUPS] : []),
       '--cpus', burst ? String(burstDriver!.cpus) : SHARD_CPUS,
       '--memory', SHARD_MEMORY,

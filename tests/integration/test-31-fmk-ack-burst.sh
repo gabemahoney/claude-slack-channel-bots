@@ -47,7 +47,8 @@ SCENARIO_SLACK_STUB_URL="${CSCB_SLACK_API_URL%/api/}"
 jq -n --arg name "${PERSONA}" --arg creds "${CREDS}" --arg work "${WORK}" --arg channel "${CHANNEL}" \
     --argjson port "${SCENARIO_PORT}" '{personas:[{name:$name,credentials_file:$creds,working_directory:$work,
       channels:[{id:$channel,delivery:"all"}],permission_prompts:$channel,dm:{enabled:false}}],
-      bind:"127.0.0.1",port:$port,health_check_interval:0,exit_timeout:5}' | write_config
+      bind:"127.0.0.1",port:$port,health_check_interval:0,exit_timeout:5,
+      test_measurements:true,test_measurement_timings:true}' | write_config
 
 start_server --live
 wait_for_log "$(completion_match 1)" 150 "silent persona startup never completed"
@@ -85,8 +86,26 @@ const requests = intended.map(async item => {
 const submitted = await Promise.all(requests)
 await Bun.write(output, submitted.map(item => JSON.stringify(item)).join('\n') + '\n')
 EOF
+bun "${SCENARIO_FIXTURES}/sr8-evidence.ts" ack-burst-pressure "${SCENARIO_ROOT}/io-before.json"
 bun "${SCENARIO_ROOT}/submit.ts" "${SCENARIO_SLACK_STUB_URL}" "${LABEL}" "${CHANNEL}" "${HUMAN}" \
     "${SCENARIO_ROOT}/submitted.jsonl" || fail "burst submission failed"
+
+# Each bounded poll reads the active recorder once and validates all required
+# ACK/append evidence in its complete lines. Retain the successful summary;
+# later writes to the recorder cannot invalidate that accepted observation.
+burst_measurements_flushed() {
+    bun "${SCENARIO_FIXTURES}/sr8-evidence.ts" ack-burst-diagnostics \
+        "${SLACK_STATE_DIR}/test-measurements.jsonl" "${SCENARIO_ROOT}/submitted.jsonl" "${KEY}" \
+        > "${SCENARIO_ROOT}/ack-burst-evidence.txt"
+}
+burst_storage_evidence() {
+    bun "${SCENARIO_FIXTURES}/sr8-evidence.ts" ack-burst-pressure "${SCENARIO_ROOT}/io-after.json" "${SCENARIO_ROOT}/io-before.json"
+    if ! (wait_until 10 "required ACK/append measurements did not flush" burst_measurements_flushed); then
+        echo "recorded: ack-burst measurements unavailable reason=flush-timeout"
+        return 1
+    fi
+    cat "${SCENARIO_ROOT}/ack-burst-evidence.txt"
+}
 
 # Poll only for positive completion. A generous observation bound never
 # relaxes the per-event 3,000 ms measurement from pre-send to actual ACK.
@@ -94,7 +113,12 @@ burst_acked() {
     jq -se --arg token_label "${LABEL}" '[.[] | select(.event == "ws-message" and .label == $token_label)] | length >= 1000' \
         "${SCENARIO_SLACK_RECORD}" > /dev/null
 }
-wait_until 30 "not all 1,000 actual WebSocket ACKs arrived" burst_acked
+if ! (wait_until 30 "not all 1,000 actual WebSocket ACKs arrived" burst_acked); then
+    burst_storage_evidence || :
+    fail "not all 1,000 actual WebSocket ACKs arrived"
+fi
+STORAGE_EVIDENCE_OK=1
+burst_storage_evidence || STORAGE_EVIDENCE_OK=0
 # Reactions are detached from envelope ACKs. Wait for successful queued adds,
 # then compare their exact identities; ACK timing remains measured above.
 burst_reacted() {
@@ -163,6 +187,8 @@ assert collections.Counter((r.get("channel"), r.get("timestamp")) for r in react
 assert not any(r["event"] == "api" and r.get("method") == "reactions.remove" for r in stub), "queued reaction removed before reply/delivery"
 print(f"ACK burst: sent=1000 acked=1000 outstanding=1000 max_ms={maximum:.3f} p95_ms={p95:.3f} over_limit={over_limit}")
 EOF
+
+(( STORAGE_EVIDENCE_OK )) || fail "storage measurement evidence is missing or invalid"
 
 # Positive ACK and queued-reaction completion settle these checks; no quiet sleep.
 [[ "$(cscb_ad_count send-keys)" == 0 ]] || fail "CSCB typed into the silent worker"

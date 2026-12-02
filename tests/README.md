@@ -498,7 +498,7 @@ tests/
                                    # ~/.config/claude-slack-channel-bots. Each layout checks the files at the new directory, each old name a link to it (the
                                    # 0.15.0 link to ~/.config/cscb repointed straight at it), exactly the layout's `state-migrate:` lines and no state-migrate
                                    # warning, and that the CLI's `stop` finds the server
-    test-31-fmk-ack-burst.sh # /, fmk mode: explicit membership/readiness before 1,000 concurrent Slack events for one silent stub persona, every actual WebSocket ACK
+    test-31-fmk-ack-burst.sh # /, exclusive performance guard; isolated test-1 + test-31 --exclusive scheduler job; fmk mode: explicit membership/readiness before 1,000 concurrent Slack events for one silent stub persona, every actual WebSocket ACK
                                    # within 3,000 ms of its pre-send monotonic timestamp; exactly 1,000 items remain outstanding with no typing, receipts or model calls
     test-32-fmk-real-order.sh      # real Claude: down-queue FIFO/faults/restart, 20-DM and strict/open thread-selected latency at 100,000 threads with two personas
     test-33-fmk-real-keys.sh       # swallowed text/Enter, repeated misses, unknown outcomes and 5,000-byte multipart recovery
@@ -642,6 +642,9 @@ test-4, each when present; then every other script by ascending number, so
 `test-0-fmk-harness-self-check.sh` follows Test 4 and test-9 comes before
 test-12. Each shard runs test-1 first, then its assigned scripts in that
 order (see Script names, prerequisites and canonical order, and Sharding).
+Test-31 takes the exclusive performance guard after retiring test-1's
+baseline daemon; scheduler lane 1 gives test-1 + test-31 its own `--exclusive`
+job, including ad-gate. It appears in no ordinary scheduler shard.
 Test 69 follows Test 68 in canonical order and belongs to scheduler lane 1:
 no native model, burst driver or network install, and only universal test-1
 as a prerequisite. Its duration-table value of 180 seconds is an **unmeasured
@@ -1134,7 +1137,7 @@ receipt/FIFO audit covers all 101). Reminders remain enabled, and no slow
 sample is filtered, discarded or retried. The separate stub-only 3 s Slack
 Socket Mode acknowledgement check
 measures intake/ACK, not those receipt-confirmed latency limits.
-Test-32 runs under the exclusive [performance guard](../docker/README.md#performance-measurement-guard).
+Test-31 and Test-32 run under the exclusive [performance guard](../docker/README.md#performance-measurement-guard).
 Functional receipt progress cannot waive either latency limit or reduce the
 native sample count (Test 32: 20; Test 103: 100). Synthetic admission,
 watchdog and lock controls prove no native result.
@@ -2469,7 +2472,7 @@ format below.
 
 When a complete integration run is authorized across two lanes, use the
 current `tests/integration/test-*.sh` listing and the runner's
-`isBurstDriverScript` classifier and take scheduler network access into account,
+`isBurstDriverScript` and `isAckBurstScript` classifiers and take scheduler network access into account,
 then resolve transitive prerequisite closure before launching either lane.
 While scheduler jobs run with the network off, Test 13 and Test 47 run locally
 because they install packages from the npm registry. Every other workload keeps
@@ -2479,7 +2482,8 @@ is excluded from workload partition counts.
 
 | Lane | Explicit SCRIPT selection and execution |
 |---|---|
-| Scheduler | One selected `/ci` invocation on the job scheduler containing every workload whose filename lacks `-fmk-real-` and whose driver classification is false, except Test 13 and Test 47 while scheduler jobs run with the network off. Include recovery 46/65/66/67. Test 49 exercises model arguments with a stub and belongs here. |
+| Scheduler | One selected `/ci` invocation on the job scheduler containing every workload whose filename lacks `-fmk-real-` and whose driver classification is false, except test-31 (its own exclusive job), and Test 13 and Test 47 while scheduler jobs run with the network off. Include recovery 46/65/66/67. Test 49 exercises model arguments with a stub and belongs here. |
+| Scheduler exclusive | One `--exclusive` job containing exactly test-1 then test-31; no burst driver. Exclude test-31 from the ordinary scheduler selection. |
 | Local | One disposable-container `/ci` invocation per workload whose filename contains `-fmk-real-` or whose driver classification is true (Test 44 and every strict/open membership group), plus Test 13 and Test 47 while scheduler jobs run with the network off because they install packages from the npm registry. Finish each invocation before starting the next. Retain normal admission, memory/resource guards, performance locks and native credential/login isolation; an independent selection can use `--shards 1`, including Codex-only. |
 
 Compare the selections with the whole current manifest for complete,
@@ -4653,7 +4657,9 @@ transcript tag before cleanup.
 
 ### Slack acknowledgement burst
 
-`test-31-fmk-ack-burst.sh` runs through `/ci` containers with one silent
+`test-31-fmk-ack-burst.sh` runs through CI containers with an exclusive
+performance guard under `/ci`, or test-1 + test-31 alone in a scheduler
+`--exclusive` job. It uses no burst driver. It has one silent
 stub bot and production delivery timers. It submits 1,000 distinct events
 concurrently, without waiting for an ACK between submissions. Each has a
 unique envelope ID and event ID; the intended channel/timestamp set must
@@ -4673,7 +4679,18 @@ that bound. The `/_push` HTTP response proves submission only.
 Before asserting the deadline, the script prints every numeric elapsed
 interval in push order and a timing summary, including the maximum, p95,
 over-limit count and negative count. These lines remain available on a
-deadline failure. A successful check also prints the outstanding-item
+deadline failure. Timing measurements are enabled and the summarizer waits
+positively for complete ACK/append evidence for all 1,000 events from one
+read per poll. Only newline-terminated rows enter that observation; an
+unfinished unrelated tail is ignored. The accepted numeric summary is
+retained and printed without reopening the live recorder. Bounded
+`recorded: ack-burst` lines
+print append count, group-size distribution, fsync p50/p95/max/sum and share
+of append time, append-wall ratio, receive_to_ack p95/max and host/container
+`io-pressure` some/full deltas (microseconds), sampled before and after the
+burst. Absent pressure counters print `unavailable`; missing/empty/invalid
+measurement records explicitly fail. The 3,000 ms limit is unchanged and
+there is no retry. A successful check also prints the outstanding-item
 summary and a final elapsed wall time:
 
 ```text

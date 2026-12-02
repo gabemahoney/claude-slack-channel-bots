@@ -896,6 +896,28 @@ function shardOf(plan: ShardPlan, argv: readonly string[]): PlannedShard {
 }
 
 describe('submitCommands (dry run)', () => {
+  test.each([1, 2, 6])('test-31 has its own exclusive job with test-1 first (%s requested shards)', count => {
+    const p = plan({ shards: count })
+    const isolated = p.shards.filter(s => s.scripts.includes(f(31)))
+    expect(isolated).toHaveLength(1)
+    expect(isolated[0]!.scripts).toEqual([f(1), f(31)])
+    expect(planProblems(p)).toEqual([])
+    expect(sortCanonical(p.shards.flatMap(s => s.scripts.slice(1)))).toEqual(sortCanonical(DEFAULT_SET.filter(n => n !== f(1))))
+    const commands = submitCommands(SETTINGS, p)
+    for (const command of commands) {
+      const scripts = command.slice(command.indexOf('--') + 1)
+      expect(command.includes('--exclusive')).toBe(scripts.includes(f(31)))
+      if (scripts.includes(f(31))) expect(scripts).toEqual([f(1), f(31)])
+    }
+  })
+
+  test('selecting only test-31 produces one exclusive job without a burst driver', () => {
+    const p = plan({ only: ['test-31'], shards: 1, filterRegression: false })
+    expect(p.shards.map(s => s.scripts)).toEqual([[f(1), f(31)]])
+    const [command] = submitCommands(SETTINGS, p)
+    expect(command).toContain('--exclusive')
+    expect(command).not.toContain('--cgroups')
+  })
   test('one submit per shard, the longest expected total first, the lowest k on a tie', () => {
     const p: ShardPlan = {
       scripts: [f(1), f(5), f(24), f(26)],
