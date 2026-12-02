@@ -32,7 +32,7 @@ if (!existsSync('/etc/cscb-ci-image')) {
   process.exit(2)
 }
 const { captureLiveLife, waitForLifeExit } = await import('./ended-life.ts')
-const { pairReceipt, auditSubmissions, formatSubmissionIssues, readStubHooks } = await import('./stub-submission-audit.ts')
+const { pairReceipt, auditSubmissions, formatSubmissionIssues, readStubHooks, textHash } = await import('./stub-submission-audit.ts')
 
 // The redacted failure line's fixed step label and last bound AD row state.
 let failureStep = 'prerequisites'
@@ -147,6 +147,8 @@ async function noticeControl(client: NoticeClient, command: string, id: string, 
   const save = (phase: string, row: typeof first, exclusive = false) =>
     writeNoticeEvidence(evidence, { ...identity, phase, state: row.state, last_seen_at: row.last_seen_at, old_life: oldLife }, exclusive)
   let startupResumed = false
+  let coveredEndTaken: (() => boolean) | undefined
+  let coveredResumeTaken: ((row: typeof first) => boolean) | undefined
   if (command === 'notice-end') {
     noticeFact('end-waiting', first.state === 'waiting'); clean(first)
     noticeFact('evidence-absent', !existsSync(evidence))
@@ -158,6 +160,20 @@ async function noticeControl(client: NoticeClient, command: string, id: string, 
     failureFacts.check = 'end-live-life'
     try { oldLife = captureLiveLife(fresh) }
     catch (error) { Object.assign(failureFacts, barrierFacts(error)); throw error }
+    if (first.busy_send === 'covered') {
+      noticeFact('end-route', fresh.busy_send === 'covered')
+      const record = scratchPath(realpathSync(process.env.SCENARIO_ROOT!),
+        join(modes, '..', `stub-claude-hooks.${first.session_id}.jsonl`))
+      const before = boundedText(record, true), hash = textHash(sentinel)
+      noticeFact('end-hook-history', !before || before.endsWith('\n'))
+      coveredEndTaken = () => {
+        const current = boundedText(record, true)
+        noticeFact('end-hook-history', current.startsWith(before))
+        return current.slice(before.length).split('\n').slice(0, -1).filter(Boolean).map(line => JSON.parse(line))
+          .filter(h => h.command === 'covered-end-take-in' && h.event === 'FileChanged' &&
+            h.instance_id === id && h.session_id === first.session_id && h.pid === oldLife.pid && h.text_hash === hash).length === 1
+      }
+    }
     save('end-requested', fresh, true)
     failureFacts.check = 'send-keys'
     await client.sendKeys({ instance_id: id, text: sentinel })
@@ -197,6 +213,39 @@ async function noticeControl(client: NoticeClient, command: string, id: string, 
       }
       const fresh = await read()
       noticeFact('resume-fresh-ended', fresh.state === 'ended' && fresh.last_seen_at === first.last_seen_at); clean(fresh)
+      if (first.busy_send === 'covered') {
+        noticeFact('resume-route', fresh.busy_send === 'covered')
+        const root = realpathSync(process.env.SCENARIO_ROOT!)
+        const record = scratchPath(root, join(modes, '..', `stub-claude-hooks.${first.session_id}.jsonl`))
+        const queuePath = scratchPath(root, join(process.env.SLACK_STATE_DIR!, 'queue', key + '.jsonl'))
+        const records = (text: string) => text.split('\n').slice(0, -1).filter(Boolean).map(line => JSON.parse(line))
+        const before = boundedText(record, true), resumedAt = Date.now()
+        noticeFact('resume-hook-history', !before || before.endsWith('\n'))
+        const earlierRequests = new Set(records(boundedText(queuePath, true))
+          .filter(r => r.kind === 'submitted').map(r => r.delivery_request_id))
+        let worker: ReturnType<typeof captureLiveLife> | undefined
+        coveredResumeTaken = row => {
+          failureFacts.check = 'resume-live-life'
+          const live = captureLiveLife(row)
+          noticeFact('resume-worker', live.pid !== oldLife.pid && live.tmux_session_id !== oldLife.tmux_session_id &&
+            (!worker || (live.pid === worker.pid && live.tmux_session_id === worker.tmux_session_id)))
+          worker = live
+          const current = boundedText(record, true)
+          noticeFact('resume-hook-history', current.startsWith(before))
+          const hooks = records(current.slice(before.length)).filter(h => h.command === 'covered-take-in' &&
+            h.event === 'FileChanged' && h.instance_id === id && h.session_id === first.session_id && h.pid === live.pid)
+          const queue = records(boundedText(queuePath, true))
+          // A new AD request intent binds the exact part to this conversation;
+          // the worker's decoded FileChanged body independently proves take-in.
+          return queue.some(r => r.kind === 'submitted' && r.instance_id === id && r.session_id === first.session_id &&
+            typeof r.delivery_request_id === 'string' && !!r.delivery_request_id && !earlierRequests.has(r.delivery_request_id) &&
+            typeof r.caller_uuid === 'string' && !!r.caller_uuid && Number.isFinite(r.at) && r.at >= resumedAt &&
+            Number.isSafeInteger(r.part) && r.part > 0 &&
+            !queue.some(other => other.kind === 'refused' && other.seq === r.seq && other.attempt === r.attempt) &&
+            queue.some(fixed => fixed.kind === 'fixed' && fixed.seq === r.seq && typeof fixed.parts?.[r.part - 1] === 'string' &&
+              hooks.some(h => h.text_hash === textHash(fixed.parts[r.part - 1]) && Number.isFinite(Number(h.at)) && Number(h.at) * 1000 >= r.at)))
+        }
+      }
       save('resume-requested', fresh)
       // AD owns the launch and refuses any still-held/conflicting session. Any
       // error (including an uncertain create) fails without automatic retry.
@@ -229,7 +278,13 @@ async function noticeControl(client: NoticeClient, command: string, id: string, 
       console.log(JSON.stringify({ ...identity, state: row.state }))
       return
     }
-    noticeFact('transition-state', passing.includes(row.state))
+    if (command === 'notice-end' && row.state === 'working' && coveredEndTaken) {
+      noticeFact('end-take-in', row.busy_send === 'covered' && coveredEndTaken())
+      clean(row)
+    } else if (command === 'notice-resume' && !startupResumed && row.state === 'working' && coveredResumeTaken) {
+      noticeFact('resume-take-in', row.busy_send === 'covered' && coveredResumeTaken(row))
+      clean(row)
+    } else noticeFact('transition-state', passing.includes(row.state))
     if (!last) await Bun.sleep(100)
   } while (!last)
   failureFacts.check = 'transition-timeout'

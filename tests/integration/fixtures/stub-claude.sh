@@ -816,7 +816,7 @@ handle_line() {
 # 	},
 # }
 covered_take_body() {
-    local body="$1" escaped prefix suffix count rest separator text i
+    local body="$1" escaped prefix suffix count rest separator text i hash
     local messages=()
     # AD's BusySendSeparator/RenderBusySendPromptBody: strip only each exact
     # ordinal separator and the two joining LFs, never trim Message bytes.
@@ -832,6 +832,21 @@ covered_take_body() {
         rest="${rest#*"${separator}"}"
     done
     messages+=("${rest}")
+    # Record this exact, sole sentinel after decoding its covered take-in and
+    # before UPS can publish working. Observers bind only new records from the
+    # same worker; older end records in a resumed conversation prove nothing.
+    if (( ${#messages[@]} == 1 )) && [[ "${messages[0]}" == "${SENTINEL}" ]]; then
+        hash="$(printf '%s' "${messages[0]}" | sha256sum)" || exit 1
+        display_record covered-end-take-in FileChanged "$$" "${hash%% *}" || exit 1
+    else
+        # Resume observers can see AD working as soon as UPS applies. Publish
+        # each decoded Message first; ordinary submitted/receipt records below
+        # still describe their later common take-in and transcript writes.
+        for text in "${messages[@]}"; do
+            hash="$(printf '%s' "${text}" | sha256sum)" || exit 1
+            display_record covered-take-in FileChanged "$$" "${hash%% *}" || exit 1
+        done
+    fi
     escaped="${body//<\/system-reminder>/\&lt;\/system-reminder>}"
     escaped="${escaped//<\/task-notification>/<\\/task-notification>}"
     prefix=$'<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "FileChanged": '

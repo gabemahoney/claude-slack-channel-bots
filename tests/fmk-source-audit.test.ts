@@ -4285,6 +4285,7 @@ payload=$(cat)
 printf '%s\\n' "$payload" >> "$2/$1.jsonl"
 case "$1" in
 SessionStart) printf '{"hookSpecificOutput":{"watchPaths":["%s/wake"]}}\\n' "$2" ;;
+UserPromptSubmit) cat "$2"/stub-claude-hooks.*.jsonl > "$2/at-ups" 2>/dev/null || : ;;
 FileChanged)
   # AD's boundedOutput refuses regular files before issuing any body.
   [[ -p /dev/stderr ]] || exit 0
@@ -4332,6 +4333,24 @@ esac
       expect(await f.ended).toBe(0)
     } finally { f.child.kill(); await f.ended }
   })
+  test('covered sentinel records its own take-in before UPS without an ordinary receipt or Stop', async () => {
+    const f = await fixture()
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      const sentinel = /^SENTINEL="([^"\r\n]+)"$/m.exec(readFileSync(join(root, 'worker.sh'), 'utf8'))![1]!
+      await f.send([sentinel])
+      expect(await f.ended).toBe(0)
+      const atUPS = readFileSync(join(root, 'at-ups'), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      expect(atUPS.filter(row => row.command === 'covered-end-take-in')).toEqual([expect.objectContaining({
+        event: 'FileChanged', session_id: f.rows('UserPromptSubmit')[0].session_id, pid: f.child.pid!,
+        text_hash: createHash('sha256').update(sentinel).digest('hex'),
+      })])
+      expect(f.rows('UserPromptSubmit')).toHaveLength(1)
+      expect(f.rows('SessionEnd')).toHaveLength(1)
+      expect(f.submissions()).toEqual([])
+      expect(f.rows('Stop')).toEqual([])
+    } finally { f.child.kill(); await f.ended }
+  })
   test('wake takes exact Messages once, sights the escaped AD wrapper, Stops, and ends on a sentinel', async () => {
     const f = await fixture()
     try {
@@ -4339,6 +4358,11 @@ esac
       const body = await f.send(['hello'])
       await f.wait(() => f.submissions().length === 1 && f.rows('Stop').length === 1)
       expect(f.submissions()[0].text_hash).toBe(createHash('sha256').update('hello').digest('hex'))
+      const atUPS = () => readFileSync(join(root, 'at-ups'), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      expect(atUPS().filter(row => row.command === 'covered-take-in')).toEqual([expect.objectContaining({
+        event: 'FileChanged', session_id: f.rows('UserPromptSubmit')[0].session_id, pid: f.child.pid!,
+        text_hash: createHash('sha256').update('hello').digest('hex'),
+      })])
       const prefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "FileChanged": '
       expect(f.rows('UserPromptSubmit')[0].prompt).toBe(prefix + body + '\n</system-reminder>')
       writeFileSync(join(root, 'wake'), 'second touch')
@@ -4348,6 +4372,8 @@ esac
       const batch = await f.send(texts)
       await f.wait(() => f.submissions().length === 3 && f.rows('Stop').length === 2)
       expect(f.submissions().map(r => r.text_hash)).toEqual(['hello', ...texts].map(t => createHash('sha256').update(t).digest('hex')))
+      expect(atUPS().filter(row => row.command === 'covered-take-in').map(row => row.text_hash))
+        .toEqual(['hello', ...texts].map(t => createHash('sha256').update(t).digest('hex')))
       const facts = readFileSync(join(root, `stub-claude-hooks.${f.submissions()[0].session_id}.jsonl`), 'utf8').trim().split('\n').map(line => JSON.parse(line))
       expect(facts.filter(r => r.command === 'ordinary-receipt').map(r => r.text_hash)).toEqual(f.submissions().map(r => r.text_hash))
       expect(f.rows('UserPromptSubmit')[1].prompt).toBe(prefix + batch.replaceAll('</system-reminder>', '&lt;/system-reminder>').replaceAll('</task-notification>', '<\\/task-notification>') + '\n</system-reminder>')
