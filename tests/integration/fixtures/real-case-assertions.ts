@@ -16,6 +16,14 @@ function callArgument(call: KeyCall, flag: string): string | undefined {
   const at = call.words.indexOf(flag)
   return at >= 0 ? call.words[at + 1] : call.words.find(word => word.startsWith(flag + '='))?.slice(flag.length + 1)
 }
+/** Native busy-send booleans use =true; conditional pause/reuse use a bare
+ * flag. Ambiguous, false or unknown values cannot prove either operation. */
+function trueCallFlag(call: KeyCall, flag: string): boolean {
+  const entries = call.words.flatMap((word, at) => word === flag || word.startsWith(flag + '=') ? [{ word, at }] : [])
+  if (entries.length !== 1) return false
+  const { word, at } = entries[0]!
+  return word === flag + '=true' || (word === flag && (call.words[at + 1] === undefined || call.words[at + 1]!.startsWith('--')))
+}
 /** Bind a consumed reply-loss fault to the actual covered send and its
  * pre-existing durable intent. No native screen or inferred state. */
 export function assertCoveredSendFault(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string) {
@@ -266,7 +274,7 @@ export function coveredReconnectPairs(calls: KeyCall[], instance: string, after 
   let pause: KeyCall | undefined
   for (const call of calls) {
     if (callArgument(call, '--instance-id') !== instance || !Number.isFinite(call.at) || call.at < after || call.at >= before) continue
-    if (call.words[0] === 'pause' && call.words.includes('--only-if-waiting')) pause = call
+    if (call.words[0] === 'pause') pause = trueCallFlag(call, '--only-if-waiting') ? call : undefined
     if (call.words[0] === 'resume' && pause && call.at >= pause.at) { pairs.push({ pause, resume: call }); pause = undefined }
   }
   return pairs
@@ -282,6 +290,11 @@ function logLineAt(line: string): number {
 }
 const LOG_STAMP_MS = 1
 /** test-37 reconnect proof for the item whose first fixed part is `fixedText`:
+ * Covered sends require a conditional pause, ordered resume and fresh MCP
+ * connection. A definite no-transcript resume refusal instead requires its
+ * same-id reuse call and successful reuse log before the fresh connection.
+ * Every reconnect operation remains outside the gate-held interval.
+ * Uncovered sends require
  * a typed `/mcp reconnect` in [after, the item's first text call).
  * A gate-held case passes `holdStart`, the consumed Enter-delay fault's time
  * (`after` is its release). It always fails for a reconnect typed inside
@@ -305,18 +318,40 @@ export function assertReconnectProof(fixedText: string, calls: KeyCall[], logLin
     // NaN times count as inside the hold.
     check(!calls.some(c => isTypedReconnect(c) && !(c.at < holdStart || c.at >= after)), 'MCP reconnect typed inside the gate hold')
   }
-  const covered = callArgument(sent, '--send-mode') === 'wait_turn' && sent.words.includes('--confirmed-delivery')
+  const covered = callArgument(sent, '--send-mode') === 'wait_turn'
   if (covered) {
+    check(trueCallFlag(sent, '--confirmed-delivery'), 'covered send is not confirmed-delivery=true')
     const instance = 'cscb_' + key
     check(callArgument(sent, '--instance-id') === instance && !!callArgument(sent, '--caller-uuid') && !!callArgument(sent, '--delivery-request-id'), 'covered send identity missing or foreign')
-    if (gated) check(!calls.some(c => callArgument(c, '--instance-id') === instance && ['pause', 'resume'].includes(c.words[0]!) && !(c.at < holdStart! || c.at >= after)), 'covered reconnect inside the gate hold')
+    if (gated) check(!calls.some(c => callArgument(c, '--instance-id') === instance && ['pause', 'resume', 'spawn'].includes(c.words[0]!) && !(c.at < holdStart! || c.at >= after)), 'covered reconnect inside the gate hold')
+    check(!calls.some(c => callArgument(c, '--instance-id') === instance && c.words[0] === 'pause'
+      && c.at >= after && c.at < sent.at && !trueCallFlag(c, '--only-if-waiting')), 'covered reconnect used an unconditional pause')
     const pairs = coveredReconnectPairs(calls, instance, after, sent.at)
     check(pairs.length > 0, 'covered delivery lacks conditional pause then resume')
-    const connected = logLines.map(line => ({ line, at: logLineAt(line) })).find(l =>
+    const pair = pairs.at(-1)!, lines = logLines.map(line => ({ line, at: logLineAt(line) }))
+    let launchAt = pair.resume.at
+    // Server logs record the native no-launch class and the completed reuse;
+    // neither a screen nor a guessed agent state supplies this evidence.
+    const refused = lines.filter(l => /\[slack\] spawnForPersona: Err(?:NoSessionId|JsonlNeverWritten|JsonlMissing) message=/.test(l.line)
+      && l.line.includes(`on resume for `) && l.line.includes(`(key=${key})`)
+      && Number.isFinite(l.at) && l.at >= pair.resume.at && l.at + LOG_STAMP_MS <= sent.at)
+    const spawns = calls.filter(c => c.words[0] === 'spawn' && callArgument(c, '--instance-id') === instance
+      && Number.isFinite(c.at) && c.at >= pair.resume.at && c.at < sent.at)
+    if (refused.length || spawns.length) {
+      check(spawns.length === 1 && trueCallFlag(spawns[0]!, '--reuse-finished'), 'covered no-transcript resume lacks one same-id reuse spawn')
+      const spawn = spawns[0]!
+      check(refused.some(l => l.at + LOG_STAMP_MS <= spawn.at), 'covered reuse lacks a definite no-transcript resume refusal')
+      const reused = lines.find(l => l.line.includes('[slack] reuseSpawnForPersona: reuse-spawned ')
+        && l.line.includes(`(key=${key}) instanceId=${instance} `) && Number.isFinite(l.at)
+        && l.at >= spawn.at && l.at + LOG_STAMP_MS <= sent.at)
+      check(reused, 'covered reuse lacks its successful same-id launch log')
+      launchAt = reused.at + LOG_STAMP_MS
+    }
+    const connected = lines.find(l =>
       l.line.includes('[slack] Session connected: persona ') && l.line.includes(`(key=${key})`) &&
-      Number.isFinite(l.at) && l.at >= pairs.at(-1)!.resume.at && l.at + LOG_STAMP_MS <= sent.at)
-    check(connected, 'covered delivery lacks fresh MCP connection after resume')
-    return { path: 'covered' as const, at: pairs.at(-1)!.pause.at, sent: sent.at }
+      Number.isFinite(l.at) && l.at >= launchAt && l.at + LOG_STAMP_MS <= sent.at)
+    check(connected, 'covered delivery lacks fresh MCP connection after its launch')
+    return { path: 'covered' as const, at: pair.pause.at, sent: sent.at }
   }
   const typed = calls.filter(c => isTypedReconnect(c) && c.at >= after && c.at < sent.at)
   if (typed.length >= 1) return { path: 'typed' as const, at: typed[0]!.at, sent: sent.at }
