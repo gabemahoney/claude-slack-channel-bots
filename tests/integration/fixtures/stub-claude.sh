@@ -858,10 +858,14 @@ fire_file_changed() {
         (( n > 0 && n < ${#hooks[@]} )) || exit 1
         jq -nc --arg session "${SESSION_ID}" --arg cwd "${REALCWD}" --arg transcript "${TRANSCRIPT}" --arg file "${wake}" \
             '{hook_event_name:"FileChanged",session_id:$session,cwd:$cwd,transcript_path:$transcript,file_path:$file}' > "${HOOK_FILE}" || exit 1
-        # Direct child: AD checks the process identity. Exit-2 stderr alone is
-        # the body; read -d '' preserves trailing LFs lost by $(cat ...).
-        "${hooks[@]:1:n}" < "${HOOK_FILE}" >/dev/null 2> "${HOOK_FILE}.wake"
-        rc=$?
+        # Both pipeline processes are direct children of this worker. AD's
+        # hookStderr/boundedOutput (4f2b16da) requires a pollable pipe for its
+        # write deadline; a regular file silently leaves delivery waiting.
+        # Redirect stderr into the pipe before discarding stdout. Waiting for
+        # cat drains it completely; keep the hook's status, not cat's. read -d
+        # '' below preserves trailing LFs lost by command substitution.
+        "${hooks[@]:1:n}" < "${HOOK_FILE}" 2>&1 >/dev/null | cat > "${HOOK_FILE}.wake"
+        rc=${PIPESTATUS[0]}
         if (( rc == 2 )); then
             body=""
             IFS= read -r -d '' body < "${HOOK_FILE}.wake" || true

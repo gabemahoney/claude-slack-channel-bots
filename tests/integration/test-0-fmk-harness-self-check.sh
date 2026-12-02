@@ -4128,7 +4128,10 @@ printf '%s\n' "$payload" >> "$2.$1.jsonl"
 printf '%s\n' "$PPID" >> "$2.parents"
 case "$1" in
 SessionStart) printf '{"hookSpecificOutput":{"watchPaths":["%s.wake"]}}\n' "$2" ;;
-FileChanged) if [[ -f "$2.body" ]]; then cat "$2.body" >&2; rm "$2.body"; exit 2; fi ;;
+FileChanged)
+    [[ -p /dev/stderr ]] || exit 1
+    printf 'ignored stdout'
+    if [[ -f "$2.body" ]]; then cat "$2.body" >&2; rm "$2.body"; exit 2; fi ;;
 esac
 COVERED_HOOK
     settings="$(jq -nc --arg script "${fake}" --arg mark "${mark}" '

@@ -4285,7 +4285,12 @@ payload=$(cat)
 printf '%s\\n' "$payload" >> "$2/$1.jsonl"
 case "$1" in
 SessionStart) printf '{"hookSpecificOutput":{"watchPaths":["%s/wake"]}}\\n' "$2" ;;
-FileChanged) if [[ -f "$2/body" ]]; then cat "$2/body" >&2; rm "$2/body"; exit 2; fi ;;
+FileChanged)
+  # AD's boundedOutput refuses regular files before issuing any body.
+  [[ -p /dev/stderr ]] || exit 0
+  printf '%s\\n' "$PPID" > "$2/wake-parent"
+  printf 'ignored stdout'
+  if [[ -f "$2/body" ]]; then cat "$2/body" >&2; rm "$2/body"; exit 2; fi ;;
 esac
 `)
     const hooks = Object.fromEntries(['SessionStart', 'SessionEnd', 'UserPromptSubmit', 'Stop', 'PermissionRequest', ...(covered ? ['FileChanged'] : [])]
@@ -4315,6 +4320,18 @@ esac
     }
     return { child, ended, rows, submissions, wait, send }
   }
+  test('FileChanged gets a deadline-capable stderr pipe as a direct child and discards stdout', async () => {
+    const f = await fixture()
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      await f.send(['pipe contract'])
+      await f.wait(() => f.submissions().length === 1 && f.rows('Stop').length === 1)
+      expect(f.submissions()[0].text_hash).toBe(createHash('sha256').update('pipe contract').digest('hex'))
+      expect(Number(readFileSync(join(root, 'wake-parent'), 'utf8').trim())).toBe(f.child.pid!)
+      await f.send(['__CSCB_TEST_EXIT__'])
+      expect(await f.ended).toBe(0)
+    } finally { f.child.kill(); await f.ended }
+  })
   test('wake takes exact Messages once, sights the escaped AD wrapper, Stops, and ends on a sentinel', async () => {
     const f = await fixture()
     try {

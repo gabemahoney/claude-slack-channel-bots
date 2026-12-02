@@ -4467,9 +4467,9 @@ Tests 46/47/65/66/67. No scenario pins its launch to the legacy route.
 
 | Regression | Coverage |
 |---|---|
-| `fmk-source-audit.test.ts` | Fake-hook covered loop, exact wrapper/escapes, batch boundaries/trailing LF, repeated wake, Stop, sentinel, missing hooks, foreign path, displayed hold/release and legacy typed input; actual covered/legacy held-head, FIFO, negative-custody, completion and pending predicates across Tests 46/47/50/65/66/67, including overtaking and missing receipt/Stop negatives. Refiring is inert in host controls; no AD, tmux or MCP runs. |
+| `fmk-source-audit.test.ts` | Fake-hook covered loop with a direct-child stderr pipe (AD write deadlines), discarded stdout and exact hook exit status, exact wrapper/escapes, batch boundaries/trailing LF, repeated wake, Stop, sentinel, missing hooks, foreign path, displayed hold/release and legacy typed input; actual covered/legacy held-head, FIFO, negative-custody, completion and pending predicates across Tests 46/47/50/65/66/67, including overtaking and missing receipt/Stop negatives. Refiring is inert in host controls; no AD, tmux or MCP runs. |
 | `stub-submission-audit.test.ts`, `fmk-texts-entries.test.ts` | AD-selected route with matching request/part/session/hash/time, missing/foreign take-in refusal, covered FIFO release controls, proven ordinary-to-manual history, receipt/control timing, recovery history and unchanged legacy evidence. |
-| Test 0 `stub_covered_transport` | Complete worker and fake registered direct-child hooks in the image: ordered batch receipts, exact UPS wrapper, Stop and sentinel SessionEnd. |
+| Test 0 `stub_covered_transport` | Complete worker and fake registered direct-child hooks in the image requiring a stderr pipe and ignoring stdout: ordered batch receipts, exact UPS wrapper, Stop and sentinel SessionEnd. |
 
 | Mode | Fixture behavior |
 |---|---|
