@@ -205,8 +205,8 @@ else
 real_wait_delivery "${REAL_KEY}" 7 -- case_assert key-proof 7 enter
 fi
 
-# D-1: a never-received covered send remains held, with no automatic resend.
-# Keep it last: the held head intentionally prevents a delivery drain.
+# A never-received covered send recovers with its original pair; its queued
+# successor must drain afterwards under the ordinary receipt watchdogs.
 real_wait_idle "${REAL_KEY}"
 FAULT_COVERAGE="$(real_busy_send "${REAL_KEY}")" || exit 1
 if [[ "${FAULT_COVERAGE}" == covered ]]; then
@@ -214,7 +214,8 @@ if [[ "${FAULT_COVERAGE}" == covered ]]; then
     key_fault send_mode=wait_turn unknown-untyped 1
     real_dm "${REAL_LABEL}" 'unknown outcome unknown-untyped' "${KEY_FAULT_TS}"
     wait_until 180 'covered untyped fault not consumed' case_assert covered-send-fault "${FAULT_MARK}" unknown-untyped
-    wait_until 180 'covered untyped hold not proven across two lookup cycles' case_assert covered-hold-proof "$((UNKNOWN_COUNT+2))" "${FAULT_MARK}" "${SCENARIO_SLACK_RECORD}"
+    real_dm "${REAL_LABEL}" 'after covered unknown recovery'
+    real_wait_delivery "${REAL_KEY}" "$((UNKNOWN_COUNT+3))" -- case_assert covered-unknown-recovery-proof "$((UNKNOWN_COUNT+2))" "${FAULT_MARK}" "${SCENARIO_SLACK_RECORD}"
 fi
 
 case_assert launches

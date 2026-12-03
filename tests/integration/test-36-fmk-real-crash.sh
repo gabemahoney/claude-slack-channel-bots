@@ -25,6 +25,8 @@ esac
 real_dm "${REAL_LABEL}" 'crash between text and Enter'
 wait_until 180 'delayed Enter never reached' case_assert fault delay=10000
 # Real SIGKILL of the server, not graceful stop or a simulated exit.
+# A delayed covered child can outlive it: allow identical-pair repeats while
+# requiring one receipted delivery and no duplicate native take-in.
 CRASH_PID="$(server_pid)"
 kill -KILL "${CRASH_PID}"
 wait_until 30 'killed server remains live' _scenario_pid_gone "${CRASH_PID}"

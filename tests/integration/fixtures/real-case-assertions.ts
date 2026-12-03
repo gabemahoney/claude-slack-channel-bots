@@ -45,17 +45,16 @@ export function assertCoveredSendFault(journal: any[], calls: KeyCall[], faults:
 
 export interface CoveredProofContracts {
   refusalRetryMs: readonly number[]
-  lookupRetryMs: number
   postedBlockedNotice(persona: {key: string; name: string}): string
 }
 /** Read policy from the package under test, not the checkout beside /tests. */
 async function packedCoveredProofContracts(): Promise<CoveredProofContracts> {
   const pkg=resolve(process.env.CSCB_PKG_DIR??'/test-repo/node_modules/claude-slack-channel-bots')
-  const [{NOT_NOW_RETRY_MS},{COVERED_DELIVERY_RETRY_MS,buildCoveredDeliveryBlockedNotice},{formatPersonaNotice}]=await Promise.all([
+  const [{NOT_NOW_RETRY_MS},{buildCoveredDeliveryBlockedNotice},{formatPersonaNotice}]=await Promise.all([
     import(join(pkg,'src/delivery-constants.ts')), import(join(pkg,'src/covered-delivery.ts')),
     import(join(pkg,'src/persona-notifier.ts')),
   ])
-  return {refusalRetryMs:NOT_NOW_RETRY_MS,lookupRetryMs:COVERED_DELIVERY_RETRY_MS,
+  return {refusalRetryMs:NOT_NOW_RETRY_MS,
     postedBlockedNotice:persona=>formatPersonaNotice(persona,buildCoveredDeliveryBlockedNotice(persona))}
 }
 
@@ -63,30 +62,36 @@ function pairMatches(call: KeyCall, intent: any) {
   return callArgument(call, '--caller-uuid') === intent.caller_uuid
     && callArgument(call, '--delivery-request-id') === intent.delivery_request_id
 }
-function assertOneCoveredSend(calls: KeyCall[], instance: string, intent: any, text: string) {
-  const sends = calls.filter(c => shimCommand(c.words).verb === 'send-keys' && callArgument(c, '--instance-id') === instance)
-  check(sends.filter(c => callArgument(c, '--text') === text || pairMatches(c, intent)).length === 1,
-    'covered pair or fixed text was resent')
-  check(!sends.some(c => c.at >= intent.at && (c.words.includes('--key') || c.words.includes('--no-enter'))),
-    'covered send used legacy key recovery')
+function assertCoveredPairSends(calls: KeyCall[], instance: string, intent: any, text: string) {
+  // Count by pair OR exact bytes across all instances: changing either owner
+  // cannot hide an extra delivery attempt.
+  const sends = calls.filter(c => shimCommand(c.words).verb === 'send-keys')
+  const owned = sends.filter(c => callArgument(c, '--text') === text || pairMatches(c, intent))
+  check(owned.length > 0 && owned.every(c => pairMatches(c, intent)
+    && callArgument(c, '--instance-id') === instance && callArgument(c, '--text') === text
+    && callArgument(c, '--send-mode') === 'wait_turn'), 'covered repeat changed pair, target or fixed text')
+  check(!sends.some(c => c.at >= intent.at && callArgument(c, '--instance-id') === instance
+    && (c.words.includes('--key') || c.words.includes('--no-enter'))), 'covered send used legacy key recovery')
 }
 function assertCoveredReceipt(journal: any[], intent: any) {
   // The preceding complete receipt audit proves actual-session ownership and
   // exact native text. This scenario proof binds its own pair; the session
   // sampled before dispatch need not be AD's eventual hand-over session.
-  check(journal.some(r => r.kind === 'delivered' && r.seq === intent.seq && r.part === intent.part
-    && r.receipt?.path === 'agent-director:get-delivery' && r.receipt.uuid === intent.delivery_request_id
+  const deliveries = journal.filter(r => r.kind === 'delivered' && r.seq === intent.seq && r.part === intent.part)
+  check(deliveries.length === 1, 'covered send needs exactly one durable AD receipt')
+  check(deliveries.some(r => r.receipt?.path === 'agent-director:get-delivery' && r.receipt.uuid === intent.delivery_request_id
     && typeof r.ad?.session_id === 'string' && r.ad.session_id.length > 0)
     && !journal.some(r => r.kind === 'refused' && r.seq === intent.seq && r.attempt === intent.attempt),
     'covered send lacks its durable AD receipt')
+  return deliveries[0]!
 }
-export function assertCoveredCrash(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string, restart: number) {
+export function assertOneCoveredSend(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string, restart: number) {
   const { fault, send, intent, text } = assertCoveredSendFault(journal, calls, faults, instance, 'delay=10000')
   check(Number.isFinite(restart) && restart > fault.at, 'crash proof lacks a post-fault restart boundary')
   check(send.ppid && calls.some(c => c.at >= restart && c.ppid && c.ppid !== send.ppid
     && shimCommand(c.words).verb === 'get-delivery' && pairMatches(c, intent)),
     'covered crash has no post-restart pair lookup')
-  assertOneCoveredSend(calls, instance, intent, text)
+  assertCoveredPairSends(calls, instance, intent, text)
   assertCoveredReceipt(journal, intent)
 }
 
@@ -139,22 +144,28 @@ export function assertCoveredHoldWindow(calls: KeyCall[], instance: string, hold
     && ['pause', 'resume'].includes(shimCommand(c.words).verb!)), 'covered reconnect occurred inside delivery hold')
 }
 
-export function assertCoveredHold(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string, seq: number, notices: any[], key: string, contracts: Pick<CoveredProofContracts, 'lookupRetryMs' | 'postedBlockedNotice'>) {
-  const {fault,intent,text} = assertCoveredSendFault(journal,calls,faults,instance,'unknown-untyped')
-  check(intent.seq === seq, 'covered hold fault belongs to another item')
-  const lookups = calls.filter(c=>c.at >= fault.at && shimCommand(c.words).verb === 'get-delivery' && pairMatches(c,intent)).sort((a,b)=>a.at-b.at)
-  let boundary=lookups[0]?.at??Infinity, cycles=0
-  for(const lookup of lookups.slice(1)) if(lookup.at-boundary >= contracts.lookupRetryMs) { boundary=lookup.at; cycles++ }
-  check(cycles>=2, 'covered hold needs initial lookup and two retry cycles')
-  assertOneCoveredSend(calls,instance,intent,text)
-  check(!journal.some(r=>r.seq === seq && ['delivered','refused','abandoned'].includes(r.kind)), 'covered hold head was completed or retired')
-  // This script's last leg has the only held head. Scope the generic persona
-  // notice to its label and the consumed fault's time, since it has no item id.
-  const posts = notices.filter(r=>r.event === 'api' && r.method === 'chat.postMessage' && r.label === key.replaceAll('_','')
-    && Date.parse(r.ts) >= fault.at && r.response_ts && typeof r.text === 'string'
-    && r.text === contracts.postedBlockedNotice({key,name:key}))
-  check(posts.length === 1, 'covered hold must post exactly one held notice')
-  return {intent,text}
+/** Same-pair recovery never grants a new delivery identity. The caller also
+ * runs the complete shared receipt audit, including exact native takes/FIFO. */
+export function assertCoveredUnknownRecovery(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string,
+  seq: number, notices: any[], key: string, contracts: Pick<CoveredProofContracts, 'postedBlockedNotice'>, followSeq: number) {
+  const {fault, intent, text} = assertCoveredSendFault(journal, calls, faults, instance, 'unknown-untyped')
+  check(intent.seq === seq, 'covered recovery fault belongs to another item')
+  assertCoveredPairSends(calls, instance, intent, text)
+  check(calls.some((lookup, index) => lookup.at >= fault.at && shimCommand(lookup.words).verb === 'get-delivery'
+    && pairMatches(lookup, intent) && calls.slice(index + 1).some(send => send.at >= lookup.at && send.at > fault.at
+      && shimCommand(send.words).verb === 'send-keys' && pairMatches(send, intent))),
+    'covered unknown recovery has no same-pair repeat after lookup')
+  const delivered = assertCoveredReceipt(journal, intent)
+  const fixed = journal.find(r => r.kind === 'fixed' && r.seq === followSeq)
+  const follow = journal.filter(r => r.kind === 'delivered' && r.seq === followSeq)
+  check(followSeq > seq && fixed?.parts?.length > 0 && fixed.parts.every((_: unknown, i: number) =>
+    follow.some(r => r.part === i + 1 && r.at >= delivered.at))
+    && journal.some(r => r.kind === 'submitted' && r.seq === followSeq && r.at >= delivered.at),
+    'covered follow-up was not delivered after recovered head')
+  check(!notices.some(r => r.event === 'api' && r.method === 'chat.postMessage' && r.label === key.replaceAll('_','')
+    && Date.parse(r.ts) >= fault.at && r.response_ts
+    && r.text === contracts.postedBlockedNotice({key,name:key})), 'covered unknown recovery posted a blocked notice')
+  return {intent, text}
 }
 export function assertCoveredLostReply(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string) {
   const { fault, send, intent, text } = assertCoveredSendFault(journal, calls, faults, instance)
@@ -647,9 +658,9 @@ try {
     for(const fault of f) assertCoveredSendFault(cumulativeJournal(),calls(),[fault],'cscb_'+key,'cant-send=held_count')
   } else if(command==='covered-crash-proof') {
     const result=await confirmReceipts(2)
-    assertCoveredCrash(cumulativeJournal(),calls(),faultsSince(arg),'cscb_'+key,Number(arg2))
+    assertOneCoveredSend(cumulativeJournal(),calls(),faultsSince(arg),'cscb_'+key,Number(arg2))
     check(result.duplicates===0,'covered crash produced duplicate take-ins')
-    console.log('recorded: covered crash recovered by post-restart lookup, one send and no duplicates')
+    console.log('recorded: covered crash recovered by post-restart lookup, same-pair sends, one delivery and no duplicates')
   } else if(command==='covered-refusal-proof'||command==='covered-reset-proof') {
     const count=Number(arg),result=await confirmReceipts(count),j=cumulativeJournal(),seq=workloadItem(j,count).seq
     const contracts=await packedCoveredProofContracts()
@@ -660,14 +671,13 @@ try {
   } else if(command==='covered-hold-window') {
     assertCoveredHoldWindow(calls(),'cscb_'+key,Number(arg),Number(arg2))
     console.log('recorded: no covered pause or resume inside delivery hold')
-  } else if(command==='covered-hold-proof') {
-    const j=cumulativeJournal(),seq=workloadItem(j,Number(arg)).seq
-    const {intent,text}=assertCoveredHold(j,calls(),faultsSince(arg2),'cscb_'+key,seq,jsonLines(arg3),key!,await packedCoveredProofContracts())
-    // Unknown-untyped must not have reached the native conversation at all.
-    const own=personaTranscripts(key!,j,readFileSync(join(state!,'server.log'),'utf8').split('\n'),await entries())
-    check(!own.some(e=>e.value?.type==='user'&&e.value?.sessionId===intent.session_id
-      && typeof e.value.message?.content==='string'&&e.value.message.content.includes(text)), 'covered held message has a native take-in')
-    console.log('recorded: covered untyped head held through two lookup cycles, one notice, no resend or delivery')
+  } else if(command==='covered-unknown-recovery-proof') {
+    const count=Number(arg);check(Number.isSafeInteger(count)&&count>0,'covered recovery needs a positive head ordinal')
+    const result=await confirmReceipts(count+1), j=cumulativeJournal()
+    assertCoveredUnknownRecovery(j,calls(),faultsSince(arg2),'cscb_'+key,workloadItem(j,count).seq,
+      jsonLines(arg3),key!,await packedCoveredProofContracts(),workloadItem(j,count+1).seq)
+    check(result.duplicates===0,'covered unknown recovery produced duplicate take-ins')
+    console.log('recorded: covered unknown recovered by same-pair repeat after lookup, one delivery, no blocked notice or duplicates, follow-up FIFO complete')
   } else if(command==='covered-lost-reply-proof') {
     const count=Number(arg);check(Number.isSafeInteger(count)&&count>0,'covered proof needs a positive original count')
     const result=await confirmReceipts(count)
