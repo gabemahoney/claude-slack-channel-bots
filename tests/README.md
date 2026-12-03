@@ -4556,8 +4556,13 @@ the notice evidence journal retains the pre-sentinel live identity for resume.
 
 FileChanged in the launch settings enables the covered `wait_turn` fixture:
 SessionStart (including refires) supplies wake paths, mtime changes run the
-registered FileChanged directly, and exit-2 stderr is split into exact AD
-Messages. The shared take-in writes each hash/receipt once; UserPromptSubmit
+registered FileChanged asynchronously as a direct child. The main loop reaps
+its status and fully drained stderr, then splits exit-2 output into exact AD
+Messages. This mirrors asyncRewake so busy wake hooks cannot stall displayed
+controls. Groups remain sequential; mtime changes in flight refire after reap.
+Exit never waits for in-flight hooks or takes in their later output; their own
+budgets and container cleanup bound the remaining work and scratch files.
+The shared take-in writes each hash/receipt once; UserPromptSubmit
 sees AD 4f2b16da's escaped wrapper and Stop ends an ordinary turn. Covered
 ordinary workers record `ordinary-receipt` after a successful transcript write
 and `ordinary-stop` after Stop; neither is an input control. Displayed

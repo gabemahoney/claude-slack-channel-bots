@@ -107,7 +107,7 @@ import { pathToFileURL } from 'node:url'
 import { Client as MCPClient } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import ts from 'typescript'
@@ -5496,7 +5496,7 @@ describe('stub covered FileChanged transport', () => {
   beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'cscb-covered-stub-')) })
   afterEach(() => { rmSync(root, { recursive: true, force: true }) })
   async function fixture(covered = true, omit?: string, mode = 'at-once', resume?: string, fault?: string,
-    signalControl?: 'idle' | 'hook') {
+    signalControl?: 'idle' | 'hook', wakeGroups = 1) {
     const worker = readFileSync(join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), 'utf8')
     const script = join(root, 'worker.sh')
     // The production status/refire path is deliberately not exercised on host.
@@ -5519,15 +5519,31 @@ SessionStart)
 UserPromptSubmit) cat "$2"/stub-claude-hooks.*.jsonl > "$2/at-ups" 2>/dev/null || : ;;
 FileChanged)
   ${fault === 'nonzero-hook' ? 'exit 3' : ''}
+  trap 'printf done > "$2/wake-finished"' EXIT
+  printf '%s\\n' "$3" >> "$2/wake-groups"
   # AD's boundedOutput refuses regular files before issuing any body.
   [[ -p /dev/stderr ]] || exit 0
   printf '%s\\n' "$PPID" > "$2/wake-parent"
   printf 'ignored stdout'
+  if [[ -f "$2/stderr-descendant.sh" && ! -f "$2/wake-descendant" ]]; then
+    printf '%s\\n' "$$" > "$2/wake-blocked"
+    /bin/bash "$2/stderr-descendant.sh" "$2" &
+    printf '%s\\n' "$!" > "$2/wake-descendant"
+    exit 2
+  fi
+  if [[ -f "$2/block-wake" ]]; then
+    printf '%s\\n' "$$" > "$2/wake-blocked"
+    while [[ ! -f "$2/release-wake" ]]; do /bin/sleep 0.01; done
+  fi
+  if [[ -f "$2/wake-zero" ]]; then
+    rm "$2/wake-zero"; printf done > "$2/wake-zero-finished"; exit 0
+  fi
   if [[ -f "$2/body" ]]; then cat "$2/body" >&2; rm "$2/body"; exit 2; fi ;;
 esac
 `)
     const hooks = Object.fromEntries(['SessionStart', 'SessionEnd', 'UserPromptSubmit', 'Stop', 'PermissionRequest', ...(covered ? ['FileChanged'] : [])]
-      .filter(e => e !== omit).map(e => [e, [{ hooks: [{ type: 'command', command: '/bin/bash', args: [fake, e, root] }] }]]))
+      .filter(e => e !== omit).map(e => [e, Array.from({ length: e === 'FileChanged' ? wakeGroups : 1 }, (_, i) =>
+        ({ hooks: [{ type: 'command', command: '/bin/bash', args: [fake, e, root, String(i + 1)] }] }))]))
     const child = spawn('/bin/bash', [script, '--settings', JSON.stringify({ hooks }), ...(resume ? ['--resume', resume] : [])], {
       detached: !!signalControl, // Match the probes' separate session, still signal only this PID.
       cwd: root, timeout: signalControl ? undefined : 4000, env: hostSafeChildEnv(root, { tools: ['jq', 'cat', 'rm', 'mkdir', 'sed', 'sha256sum', 'date', 'stat', 'mv'] }),
@@ -5556,6 +5572,13 @@ esac
   }
   const exitRows = () => existsSync(join(root, 'stub-claude-exits.jsonl'))
     ? readFileSync(join(root, 'stub-claude-exits.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)) : []
+  function cleanupBlockedWake() {
+    for (const marker of ['wake-blocked', 'wake-descendant']) {
+      if (!existsSync(join(root, marker))) continue
+      const pid = Number(readFileSync(join(root, marker), 'utf8').trim())
+      try { process.kill(pid, 'SIGKILL') } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error }
+    }
+  }
   async function waitForMainLoopRead(f: Awaited<ReturnType<typeof fixture>>) {
     // SessionStart is recorded by a foreground hook. Bash may ignore a
     // single-PID SIGINT while waiting for that hook to finish normally.
@@ -5814,6 +5837,188 @@ fire_session_start
       expect(await f.ended).toBe(0)
     } finally { f.child.kill(); await f.ended }
   })
+  test.each([0, 2])('async FileChanged exit %s keeps displayed controls moving while the hook is blocked', async wakeExit => {
+    const f = await fixture(true, undefined, 'displayed-states')
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      await f.send(['held before wake'])
+      await f.wait(() => f.submissions().length === 1)
+      const session = f.submissions()[0].session_id
+      const control = join(root, `stub-claude-hooks.${session}`)
+      const facts = () => readFileSync(`${control}.jsonl`, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      const consumed = (ordinal: number, command: string) => existsSync(`${control}.cursor`) &&
+        readFileSync(`${control}.cursor`, 'utf8') === `${ordinal}\n` && facts().some(row => row.command === command)
+      // The registered permission hook returns immediately; complete-1 still
+      // has to dispatch Stop from the main loop, as in test-29's complete-N.
+      writeFileSync(control, 'permission-1\n')
+      await f.wait(() => consumed(1, 'permission-1'))
+      writeFileSync(join(root, 'block-wake'), '')
+      const text = 'after blocked hook\n\n'
+      if (wakeExit === 2) await f.send([text])
+      else {
+        writeFileSync(join(root, 'wake-zero'), '')
+        writeFileSync(join(root, 'wake'), 'no wake body')
+      }
+      await f.wait(() => existsSync(join(root, 'wake-blocked')))
+      appendFileSync(control, 'complete-1\n')
+      await f.wait(() => consumed(2, 'complete-1'))
+      expect(existsSync(join(root, 'release-wake'))).toBe(false)
+      expect(f.submissions()).toHaveLength(1)
+      expect(f.rows('UserPromptSubmit')).toHaveLength(1)
+      appendFileSync(control, `receipt:${f.submissions()[0].text_hash}\n`)
+      await f.wait(() => consumed(3, 'receipt'))
+      writeFileSync(join(root, 'release-wake'), '')
+      if (wakeExit === 0) {
+        // The zero-status firing adds no take-in; a later firing still works.
+        await f.wait(() => existsSync(join(root, 'wake-zero-finished')))
+        await f.send([text])
+      }
+      await f.wait(() => f.submissions().length === 2)
+      const hash = createHash('sha256').update(text).digest('hex')
+      expect(f.rows('UserPromptSubmit')).toHaveLength(2)
+      const atUPS = readFileSync(join(root, 'at-ups'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      expect(atUPS.filter(row => row.text_hash === hash).map(row => row.command)).toEqual(['covered-take-in'])
+      appendFileSync(control, `receipt:${hash}\n`)
+      await f.wait(() => consumed(4, 'receipt') && facts().filter(row => row.command === 'receipt').length === 2)
+      expect(facts().filter(row => row.text_hash === hash).map(row => row.command))
+        .toEqual(['covered-take-in', 'submitted', 'receipt'])
+      expect(facts().filter(row => row.command === 'covered-take-in')).toHaveLength(2)
+      expect(f.rows('Stop')).toHaveLength(3)
+      await f.send(['__CSCB_TEST_EXIT__'])
+      expect(await f.ended).toBe(0)
+    } finally {
+      // Release/clean up a red-run hook too; no hook may outlive root removal.
+      writeFileSync(join(root, 'release-wake'), '')
+      f.child.kill(); await f.ended
+      cleanupBlockedWake()
+    }
+  })
+  test('async FileChanged waits for a stderr-holding descendant after the direct hook exits', async () => {
+    const f = await fixture(true, undefined, 'displayed-states')
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      const session = f.rows('SessionStart')[0].session_id
+      const control = join(root, `stub-claude-hooks.${session}`)
+      const facts = () => existsSync(`${control}.jsonl`)
+        ? readFileSync(`${control}.jsonl`, 'utf8').split('\n').slice(0, -1).map(line => JSON.parse(line)) : []
+      const consumed = (ordinal: number, command: string) => existsSync(`${control}.cursor`) &&
+        readFileSync(`${control}.cursor`, 'utf8') === `${ordinal}\n` && facts().some(row => row.command === command)
+      writeFileSync(join(root, 'stderr-descendant.sh'), `#!/bin/bash
+printf '[agent-director: message 1 of 1]\\nfirst\\n' >&2
+printf ready > "$1/descendant-ready"
+while [[ ! -f "$1/release-descendant" ]]; do /bin/sleep 0.01; done
+printf 'tail\\n\\n' >&2
+`)
+      writeFileSync(join(root, 'wake'), 'descendant wake')
+      await f.wait(() => existsSync(join(root, 'descendant-ready')) && existsSync(join(root, 'wake-finished')))
+      const hookPid = Number(readFileSync(join(root, 'wake-blocked'), 'utf8').trim())
+      // The direct hook must really be gone, not merely about to exit. Its
+      // descendant still owns the stderr pipe and withholds the final bytes.
+      await f.wait(() => {
+        try { process.kill(hookPid, 0); return false }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; return true }
+      })
+      const descendantPid = Number(readFileSync(join(root, 'wake-descendant'), 'utf8').trim())
+      process.kill(descendantPid, 0)
+      appendFileSync(control, 'main-agent\n')
+      await f.wait(() => consumed(1, 'main-agent'))
+      // display_controls snapshots its input on entry, so this separately
+      // appended second control needs another loop iteration: a reap check
+      // strictly after the hook was observed gone, with the descendant still
+      // holding stderr. A pid-only reaper takes in the partial body here.
+      appendFileSync(control, 'main-agent\n')
+      await f.wait(() => consumed(2, 'main-agent') &&
+        facts().filter(row => row.command === 'main-agent').length === 2)
+      expect(existsSync(join(root, 'release-descendant'))).toBe(false)
+      expect(facts().filter(row => row.command === 'covered-take-in')).toEqual([])
+      expect(f.submissions()).toEqual([])
+      expect(f.rows('UserPromptSubmit')).toEqual([])
+      writeFileSync(join(root, 'release-descendant'), '')
+      await f.wait(() => f.submissions().length === 1)
+      const hash = createHash('sha256').update('first\ntail\n\n').digest('hex')
+      expect(f.submissions().map(row => row.text_hash)).toEqual([hash])
+      expect(f.rows('UserPromptSubmit')).toHaveLength(1)
+      const atUPS = readFileSync(join(root, 'at-ups'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      expect(atUPS.filter(row => row.text_hash === hash).map(row => row.command)).toEqual(['covered-take-in'])
+      appendFileSync(control, `receipt:${hash}\n`)
+      await f.wait(() => consumed(3, 'receipt'))
+      expect(facts().map(row => row.command))
+        .toEqual(['main-agent', 'main-agent', 'covered-take-in', 'submitted', 'receipt'])
+      expect(facts().filter(row => row.text_hash === hash).map(row => row.command))
+        .toEqual(['covered-take-in', 'submitted', 'receipt'])
+      await f.send(['__CSCB_TEST_EXIT__'])
+      expect(await f.ended).toBe(0)
+      expect(f.submissions()).toHaveLength(1)
+    } finally {
+      // Kill both known fixture processes even on a red run with the gate
+      // still closed, before afterEach removes their scratch files.
+      f.child.kill('SIGKILL'); await f.ended
+      cleanupBlockedWake()
+    }
+  })
+  test('async FileChanged serializes groups and refires an mtime change during an in-flight hook', async () => {
+    const f = await fixture(true, undefined, 'at-once', undefined, undefined, undefined, 2)
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      writeFileSync(join(root, 'block-wake'), '')
+      await f.send(['one take-in'])
+      await f.wait(() => existsSync(join(root, 'wake-blocked')))
+      // Cross another main-loop tick after the mtime moves. No overlapping
+      // firing or second group may start while the first hook is blocked.
+      writeFileSync(join(root, 'wake'), 'changed while in flight')
+      await waitForMainLoopRead(f)
+      expect(f.rows('FileChanged')).toHaveLength(1)
+      writeFileSync(join(root, 'release-wake'), '')
+      await f.wait(() => f.rows('FileChanged').length === 4)
+      expect(readFileSync(join(root, 'wake-groups'), 'utf8')).toBe('1\n2\n1\n2\n')
+      expect(f.submissions()).toHaveLength(1)
+      expect(f.rows('UserPromptSubmit')).toHaveLength(1)
+      expect(f.rows('Stop')).toHaveLength(1)
+      expect(f.rows('UserPromptSubmit')[0].prompt).toContain('one take-in')
+      await f.send(['__CSCB_TEST_EXIT__'])
+      expect(await f.ended).toBe(0)
+    } finally {
+      writeFileSync(join(root, 'release-wake'), '')
+      f.child.kill(); await f.ended
+      cleanupBlockedWake()
+    }
+  })
+  test.each(['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGKILL', 'sentinel'] as const)(
+    'async FileChanged in-flight hook does not hold up %s exit or take in after exit', async signal => {
+      const f = await fixture(true, undefined, 'at-once', undefined, undefined, 'idle')
+      try {
+        await f.wait(() => f.rows('SessionStart').length === 1)
+        writeFileSync(join(root, 'block-wake'), '')
+        await f.send(['abandoned wake'])
+        await f.wait(() => existsSync(join(root, 'wake-blocked')))
+        if (signal === 'sentinel') {
+          f.child.stdin.write('__CSCB_TEST_EXIT__\r')
+          let timer: ReturnType<typeof setTimeout> | undefined
+          const deadline = new Promise(resolve => { timer = setTimeout(resolve, 1000) })
+          try { expect(await Promise.race([f.ended, deadline])).toBe(0) }
+          finally { clearTimeout(timer) }
+        } else {
+          await waitForMainLoopRead(f)
+          await expectSingleSignalExit(f, signal)
+        }
+        expect(existsSync(join(root, 'release-wake'))).toBe(false)
+        // The hook may finish under its own budget; its output is never
+        // dispatched from an EXIT trap or any other background process.
+        writeFileSync(join(root, 'release-wake'), '')
+        const deadline = Date.now() + 1000
+        while (!existsSync(join(root, 'wake-finished')) && Date.now() < deadline) await Bun.sleep(10)
+        expect(existsSync(join(root, 'wake-finished'))).toBe(true)
+        expect(existsSync(join(root, 'body'))).toBe(false)
+        expect(f.submissions()).toEqual([])
+        expect(f.rows('UserPromptSubmit')).toEqual([])
+        expect(exitRows().map(row => row.cause)).toEqual(signal === 'SIGKILL' ? [] :
+          [signal === 'sentinel' ? 'self-exit:sentinel' : 'exit-unattributed'])
+      } finally {
+        writeFileSync(join(root, 'release-wake'), '')
+        f.child.kill('SIGKILL'); await f.ended
+        cleanupBlockedWake()
+      }
+    })
   test('covered same-session reconnect retains consumed controls and accepts one fresh receipt', async () => {
     const first = await fixture(true, undefined, 'displayed-states', undefined, undefined, 'idle')
     let resumed: Awaited<ReturnType<typeof fixture>> | undefined

@@ -229,6 +229,9 @@ stub_arm_exit_record() {
 
 WAKE_PATHS=()
 declare -A WAKE_MTIMES=()
+# One asynchronous firing per path; offsets keep its hook groups sequential.
+declare -A WAKE_PIDS=() WAKE_OFFSETS=() WAKE_FILES=()
+WAKE_SEQUENCE=0
 CAPTURE_START=0
 COVERED_TAKING=0
 if [[ -n "${SETTINGS_JSON}" ]]; then
@@ -923,37 +926,69 @@ covered_take_body() {
     fi
 }
 fire_file_changed() {
-    local wake="$1" n rc body known=0 path
+    local wake="$1" known=0 path
     for path in "${WAKE_PATHS[@]}"; do [[ "${path}" != "${wake}" ]] || known=1; done
     (( known )) || return 0
-    local hooks=("${WAKE_HOOKS[@]}")
-    while (( ${#hooks[@]} )); do
-        n="${hooks[0]}"
-        (( n > 0 && n < ${#hooks[@]} )) || stub_self_exit nonzero-hook 1
-        jq -nc --arg session "${SESSION_ID}" --arg cwd "${REALCWD}" --arg transcript "${TRANSCRIPT}" --arg file "${wake}" \
-            '{hook_event_name:"FileChanged",session_id:$session,cwd:$cwd,transcript_path:$transcript,file_path:$file}' > "${HOOK_FILE}" || stub_self_exit fixture-io 1
-        # Both pipeline processes are direct children of this worker. AD's
-        # hookStderr/boundedOutput (4f2b16da) requires a pollable pipe for its
-        # write deadline; a regular file silently leaves delivery waiting.
-        # Redirect stderr into the pipe before discarding stdout. Waiting for
-        # cat drains it completely; keep the hook's status, not cat's. read -d
-        # '' below preserves trailing LFs lost by command substitution.
-        "${hooks[@]:1:n}" < "${HOOK_FILE}" 2>&1 >/dev/null | cat > "${HOOK_FILE}.wake"
-        rc=${PIPESTATUS[0]}
-        if (( rc == 2 )); then
-            body=""
-            IFS= read -r -d '' body < "${HOOK_FILE}.wake" || true
-            covered_take_body "${body}"
-        elif (( rc != 0 )); then
-            stub_self_exit nonzero-hook 1
-        fi
-        hooks=("${hooks[@]:n+1}")
-    done
-    rm -f "${HOOK_FILE}.wake"
+    [[ -z "${WAKE_PIDS[${wake}]:-}" ]] || return 0
+    WAKE_SEQUENCE=$(( WAKE_SEQUENCE + 1 ))
+    WAKE_FILES["${wake}"]="${HOOK_FILE}.wake-${WAKE_SEQUENCE}"
+    WAKE_OFFSETS["${wake}"]=0
+    start_file_changed_hook "${wake}"
+}
+start_file_changed_hook() {
+    local wake="$1" offset n file
+    offset="${WAKE_OFFSETS[${wake}]}"
+    n="${WAKE_HOOKS[offset]}"
+    (( n > 0 && offset + n < ${#WAKE_HOOKS[@]} )) || stub_self_exit nonzero-hook 1
+    file="${WAKE_FILES[${wake}]}"
+    # A private payload cannot be overwritten by a control's foreground hook
+    # before the background child opens stdin.
+    jq -nc --arg session "${SESSION_ID}" --arg cwd "${REALCWD}" --arg transcript "${TRANSCRIPT}" --arg file "${wake}" \
+        '{hook_event_name:"FileChanged",session_id:$session,cwd:$cwd,transcript_path:$transcript,file_path:$file}' > "${file}.input" || stub_self_exit fixture-io 1
+    rm -f "${file}.done" "${file}.failed"
+    # Keep the hook a direct child and give AD hookStderr/boundedOutput a
+    # pollable pipe, not a regular file. The reader marks the full drain;
+    # wait in reap_file_changed supplies the hook's status, never cat's.
+    "${WAKE_HOOKS[@]:offset+1:n}" < "${file}.input" >/dev/null 2> >(
+        cat > "${file}.body" || : > "${file}.failed"
+        : > "${file}.done"
+    ) &
+    WAKE_PIDS["${wake}"]=$!
+    WAKE_OFFSETS["${wake}"]=$(( offset + n + 1 ))
+    # On stub exit these children finish independently under the hook's own
+    # budget. No wait, signal trap or EXIT reads: unread scratch output stays
+    # for container cleanup, and only the live main loop can perform take-in.
+}
+reap_file_changed() {
+    local wake="$1" pid file rc=0 body=""
+    pid="${WAKE_PIDS[${wake}]:-}"
+    [[ -n "${pid}" ]] || return 0
+    file="${WAKE_FILES[${wake}]}"
+    [[ -f "${file}.done" ]] && ! kill -0 "${pid}" 2>/dev/null || return 0
+    # The child has exited and stderr is fully drained; this wait cannot hold
+    # up display_controls. Preserve every trailing LF in the wake body.
+    wait "${pid}" || rc=$?
+    [[ ! -f "${file}.failed" ]] || stub_self_exit fixture-io 1
+    if (( rc == 2 )); then
+        IFS= read -r -d '' body < "${file}.body" || true
+        covered_take_body "${body}"
+    elif (( rc != 0 )); then
+        stub_self_exit nonzero-hook 1
+    fi
+    if (( WAKE_OFFSETS[${wake}] < ${#WAKE_HOOKS[@]} )); then
+        start_file_changed_hook "${wake}"
+    else
+        rm -f "${file}.input" "${file}.body" "${file}.done" "${file}.failed"
+        unset 'WAKE_PIDS['"${wake}"']' 'WAKE_OFFSETS['"${wake}"']' 'WAKE_FILES['"${wake}"']'
+    fi
 }
 poll_wakes() {
     local path mtime
     for path in "${WAKE_PATHS[@]}"; do
+        reap_file_changed "${path}"
+        # Do not acknowledge mtime changes until the previous firing's last
+        # group is reaped, so a change while it was running triggers a refire.
+        [[ -z "${WAKE_PIDS[${path}]:-}" ]] || continue
         mtime="$(stat -c '%y' -- "${path}" 2>/dev/null)" || continue
         if [[ "${WAKE_MTIMES[${path}]}" != "${mtime}" ]]; then
             WAKE_MTIMES["${path}"]="${mtime}"
