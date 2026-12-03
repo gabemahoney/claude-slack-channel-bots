@@ -194,6 +194,44 @@ STOP_HOOKS=()
 PERMISSION_HOOKS=()
 WAKE_HOOKS=()
 COVERED=0
+# Covered-only diagnostic journal. Each process appends at most one fixed,
+# bounded record. Failures are silent and never affect the worker's status.
+STUB_EXIT_CAUSE=normal
+STUB_EXIT_RECORDED=0
+STUB_EXIT_HASH=""
+stub_record_exit() {
+    (( ${COVERED:-0} && BASHPID == $$ && ! STUB_EXIT_RECORDED )) || return 0
+    STUB_EXIT_RECORDED=1
+    [[ "${STUB_EXIT_HASH}" =~ ^[a-f0-9]{64}$ ]] || return 0
+    local file="${STUB_DIR}/stub-claude-exits.jsonl"
+    [[ ! -L "${file}" && ( ! -e "${file}" || -f "${file}" ) ]] || return 0
+    { /usr/bin/flock -w 0.2 -x 9 &&
+        [[ $(stat -c %s -- "${file}") -le 65280 ]] &&
+        printf '{"cause":"%s","pid":%s,"session_hash":"%s","at":"%s"}\n' \
+            "${STUB_EXIT_CAUSE}" "$$" "${STUB_EXIT_HASH}" "${EPOCHREALTIME}" >&9;
+    } 9>> "${file}" 2>/dev/null || true
+}
+stub_self_exit() {
+    if (( ${COVERED:-0} )); then STUB_EXIT_CAUSE="self-exit:$1"; fi
+    exit "$2"
+}
+stub_signal_exit() {
+    STUB_EXIT_CAUSE="signal-$1"
+    stub_record_exit
+    # Restore the original default disposition and terminate by that signal,
+    # rather than converting it into an ordinary exit or running EXIT cleanup.
+    trap - "$1"
+    kill -s "$1" "$$"
+}
+stub_arm_exit_record() {
+    STUB_EXIT_HASH="$(printf '%s' "${SESSION_ID}" | sha256sum)"
+    STUB_EXIT_HASH="${STUB_EXIT_HASH%% *}"
+    trap 'stub_record_exit' EXIT
+    trap 'stub_signal_exit TERM' TERM
+    trap 'stub_signal_exit INT' INT
+    trap 'stub_signal_exit HUP' HUP
+}
+
 WAKE_PATHS=()
 declare -A WAKE_MTIMES=()
 CAPTURE_START=0
@@ -212,25 +250,26 @@ if [[ -n "${SETTINGS_JSON}" ]]; then
     fi
     if (( ${#WAKE_HOOKS[@]} > 0 )); then
         COVERED=1
+        stub_arm_exit_record
         for event in UserPromptSubmit Stop; do
-            jq -nj --argjson s "${SETTINGS_JSON}" --arg ev "${event}" "${HOOK_ARGV_JQ}" > "${HOOK_FILE}" || exit 1
+            jq -nj --argjson s "${SETTINGS_JSON}" --arg ev "${event}" "${HOOK_ARGV_JQ}" > "${HOOK_FILE}" || stub_self_exit hook-settings 1
             case "${event}" in
                 UserPromptSubmit) mapfile -d '' -t PROMPT_HOOKS < "${HOOK_FILE}" ;;
                 Stop) mapfile -d '' -t STOP_HOOKS < "${HOOK_FILE}" ;;
             esac
         done
-        (( ${#PROMPT_HOOKS[@]} > 0 && ${#STOP_HOOKS[@]} > 0 )) || exit 1
+        (( ${#PROMPT_HOOKS[@]} > 0 && ${#STOP_HOOKS[@]} > 0 )) || stub_self_exit hook-settings 1
     fi
     if [[ "${MODE}" == "${MODE_DISPLAYED_STATES}" ]]; then
         for event in UserPromptSubmit Stop PermissionRequest; do
-            jq -nj --argjson s "${SETTINGS_JSON}" --arg ev "${event}" "${HOOK_ARGV_JQ}" > "${HOOK_FILE}" || exit 1
+            jq -nj --argjson s "${SETTINGS_JSON}" --arg ev "${event}" "${HOOK_ARGV_JQ}" > "${HOOK_FILE}" || stub_self_exit hook-settings 1
             case "${event}" in
                 UserPromptSubmit) mapfile -d '' -t PROMPT_HOOKS < "${HOOK_FILE}" ;;
                 Stop) mapfile -d '' -t STOP_HOOKS < "${HOOK_FILE}" ;;
                 PermissionRequest) mapfile -d '' -t PERMISSION_HOOKS < "${HOOK_FILE}" ;;
             esac
         done
-        (( ${#PROMPT_HOOKS[@]} > 0 && ${#STOP_HOOKS[@]} > 0 && ${#PERMISSION_HOOKS[@]} > 0 )) || exit 1
+        (( ${#PROMPT_HOOKS[@]} > 0 && ${#STOP_HOOKS[@]} > 0 && ${#PERMISSION_HOOKS[@]} > 0 )) || stub_self_exit hook-settings 1
     fi
     rm -f "${HOOK_FILE}"
 fi
@@ -301,9 +340,9 @@ DISPLAY_NEXT=0
 # The legacy route keeps its original per-process cursor and file I/O.
 DISPLAY_CURSOR="${DISPLAY_CONTROL}.cursor"
 if (( COVERED )) && [[ -n "${RESUME_SID}" && "${MODE}" == "${MODE_DISPLAYED_STATES}" && -f "${DISPLAY_CURSOR}" ]]; then
-    [[ -f "${DISPLAY_CONTROL}" ]] || exit 1
+    [[ -f "${DISPLAY_CONTROL}" ]] || stub_self_exit cursor 1
     mapfile -t cursor_lines < "${DISPLAY_CURSOR}"
-    (( ${#cursor_lines[@]} == 1 )) && [[ "${cursor_lines[0]}" =~ ^(0|[1-9][0-9]{0,8})$ ]] || exit 1
+    (( ${#cursor_lines[@]} == 1 )) && [[ "${cursor_lines[0]}" =~ ^(0|[1-9][0-9]{0,8})$ ]] || stub_self_exit cursor 1
     DISPLAY_NEXT="${cursor_lines[0]}"
 fi
 DISPLAY_TEXT=""
@@ -330,7 +369,7 @@ display_controls() {
     # never advance DISPLAY_NEXT past a partial identity.
     while IFS= read -r command; do commands+=("${command}"); done < "${DISPLAY_CONTROL}"
     if (( ${COVERED:-0} )); then
-        (( DISPLAY_NEXT <= ${#commands[@]} )) || exit 1
+        (( DISPLAY_NEXT <= ${#commands[@]} )) || stub_self_exit cursor 1
     fi
     while (( DISPLAY_NEXT < ${#commands[@]} )); do
         index="${DISPLAY_NEXT}"
@@ -341,7 +380,7 @@ display_controls() {
             # conditional pause. Atomic replacement retains a complete cursor
             # even when SIGTERM lands here; receipt proof still needs its record.
             printf '%s\n' "${DISPLAY_NEXT}" > "${DISPLAY_CURSOR}.$$" &&
-                mv -f -- "${DISPLAY_CURSOR}.$$" "${DISPLAY_CURSOR}" || exit 1
+                mv -f -- "${DISPLAY_CURSOR}.$$" "${DISPLAY_CURSOR}" || stub_self_exit cursor 1
         fi
         case "${command}" in
             subagent)
@@ -353,10 +392,10 @@ display_controls() {
                 display_record "${command}" none
                 ;;
             receipt|receipt:*)
-                [[ -n "${DISPLAY_TEXT}" ]] || exit 1
+                [[ -n "${DISPLAY_TEXT}" ]] || stub_self_exit control 1
                 if [[ "${command}" != receipt && "${command}" != "receipt:${DISPLAY_TEXT_HASH}" ]]; then
                     display_record receipt-mismatch none
-                    exit 1
+                    stub_self_exit receipt-mismatch 1
                 fi
                 command=receipt
                 append_user_receipt "${DISPLAY_TEXT}"
@@ -366,14 +405,14 @@ display_controls() {
                 display_record "${command}" Stop
                 ;;
             receipt-only)
-                [[ -n "${DISPLAY_TEXT}" ]] || exit 1
+                [[ -n "${DISPLAY_TEXT}" ]] || stub_self_exit control 1
                 append_user_receipt "${DISPLAY_TEXT}"
                 DISPLAY_TEXT=""
                 DISPLAY_STOP_DUE=1
                 display_record "${command}" none
                 ;;
             stop)
-                if (( DISPLAY_STOP_DUE != 1 )) && [[ -z "${DISPLAY_AGENT_ID:-}" || -z "${DISPLAY_HOOK_PIDS[1]:-}" ]]; then exit 1; fi
+                if (( DISPLAY_STOP_DUE != 1 )) && [[ -z "${DISPLAY_AGENT_ID:-}" || -z "${DISPLAY_HOOK_PIDS[1]:-}" ]]; then stub_self_exit control 1; fi
                 DISPLAY_STOP_DUE=0
                 display_payload Stop
                 fire_hooks "${STOP_HOOKS[@]}"
@@ -381,12 +420,12 @@ display_controls() {
                 ;;
             permission-1|permission-2)
                 token="${command#permission-}"
-                [[ -z "${DISPLAY_HOOK_PIDS[${token}]:-}" ]] || exit 1
+                [[ -z "${DISPLAY_HOOK_PIDS[${token}]:-}" ]] || stub_self_exit control 1
                 display_payload PermissionRequest "${token}"
                 # Exactly one registered AD command; refuse an unexpected
                 # registration instead of running a different hook topology.
                 n="${PERMISSION_HOOKS[0]}"
-                (( n + 1 == ${#PERMISSION_HOOKS[@]} )) || exit 1
+                (( n + 1 == ${#PERMISSION_HOOKS[@]} )) || stub_self_exit control 1
                 "${PERMISSION_HOOKS[@]:1:n}" < "${HOOK_FILE}" > "${DISPLAY_CONTROL}.${token}.out" 2> "${DISPLAY_CONTROL}.${token}.err" &
                 pid=$!
                 DISPLAY_HOOK_PIDS["${token}"]="${pid}"
@@ -395,11 +434,11 @@ display_controls() {
             complete-1|complete-2)
                 token="${command#complete-}"
                 pid="${DISPLAY_HOOK_PIDS[${token}]:-}"
-                [[ -n "${pid}" ]] || exit 1
+                [[ -n "${pid}" ]] || stub_self_exit control 1
                 # The allowed fixture tool's turn ends only after this
                 # registered hook has returned its decision; AD, through the
                 # registered Stop, alone decides the row's next state.
-                wait "${pid}" || exit 1
+                wait "${pid}" || stub_self_exit control 1
                 unset 'DISPLAY_HOOK_PIDS['"${token}"']'
                 display_payload Stop
                 fire_hooks "${STOP_HOOKS[@]}"
@@ -408,15 +447,15 @@ display_controls() {
             fallback-1|fallback-2)
                 token="${command#fallback-}"
                 pid="${DISPLAY_HOOK_PIDS[${token}]:-}"
-                [[ -n "${pid}" ]] || exit 1
+                [[ -n "${pid}" ]] || stub_self_exit control 1
                 # End only this fixture's outstanding registered hook. AD's
                 # next real read must independently confirm fallen_back.
-                kill -TERM "${pid}" || exit 1
+                kill -TERM "${pid}" || stub_self_exit control 1
                 wait "${pid}" 2>/dev/null || true
                 unset 'DISPLAY_HOOK_PIDS['"${token}"']'
                 display_record "${command}" hook-exited "${pid}"
                 ;;
-            *) exit 1 ;;
+            *) stub_self_exit control 1 ;;
         esac
     done
 }
@@ -654,7 +693,7 @@ close_key_reader() {
     fi
 }
 
-trap 'close_key_reader; close_mcp_session; rm -f "${HOOK_FILE}" "${STATUS_OUT}" "${STATUS_OUT}.err"' EXIT
+trap 'close_key_reader; close_mcp_session; rm -f "${HOOK_FILE}" "${STATUS_OUT}" "${STATUS_OUT}.err"; if (( COVERED )); then stub_record_exit; fi' EXIT
 
 # ---------------------------------------------------------------------------
 # Reporting in, and the read loop
@@ -737,7 +776,7 @@ RELEASED=0
 linger_after_exit() {
     local rc
     trap 'RELEASED=1' USR1
-    trap 'close_key_reader; close_mcp_session; rm -f "${HOOK_FILE}" "${STATUS_OUT}" "${STATUS_OUT}.err" "${LINGER_MARKER}"' EXIT
+    trap 'close_key_reader; close_mcp_session; rm -f "${HOOK_FILE}" "${STATUS_OUT}" "${STATUS_OUT}.err" "${LINGER_MARKER}"; if (( COVERED )); then stub_record_exit; fi' EXIT
     { printf '%s\n' "${REALCWD}" > "${LINGER_MARKER}.tmp" && mv -f -- "${LINGER_MARKER}.tmp" "${LINGER_MARKER}"; } 2> /dev/null \
         || printf 'stub-claude[%s]: could not write %s\n' "$$" "${LINGER_MARKER}" >&2
     fire_session_end
@@ -749,7 +788,7 @@ linger_after_exit() {
         # A line or a timeout (or the release) goes round again; stdin closed ends it.
         (( rc == 0 || rc > 128 )) || break
     done
-    exit 0
+    stub_self_exit linger 0
 }
 
 # `exit-on-pause`: end the session as Claude Code does on `/exit`: SessionEnd
@@ -758,7 +797,7 @@ linger_after_exit() {
 exit_on_pause() {
     fire_session_end
     close_mcp_session
-    exit 0
+    stub_self_exit pause 0
 }
 
 # take_in <line>: shared exact take-in for terminal and covered Messages.
@@ -767,7 +806,7 @@ take_in() {
     if [[ "${line}" == *"${SENTINEL}"* ]]; then
         [[ "${MODE}" == "${MODE_SILENT}" ]] || fire_session_end
         if [[ "${MODE}" == "${MODE_SLOW_EXIT}" ]]; then sleep 3; fi
-        exit 0
+        stub_self_exit sentinel 0
     fi
     if [[ "${MODE}" == "${MODE_LINGER_ON_EXIT}" && "${line}" == "${PAUSE_EXIT_LINE}" ]] && (( REPORTED )); then
         linger_after_exit
@@ -781,13 +820,13 @@ take_in() {
     if (( REPORTED )) && [[ "${line}" =~ [^[:space:]] && ! "${line}" =~ ^[[:space:]]*/ ]]; then
         if [[ "${MODE}" == "${MODE_DISPLAYED_STATES}" ]]; then
             local submitted_hash
-            submitted_hash="$(printf '%s' "${line}" | sha256sum)" || exit 1
+            submitted_hash="$(printf '%s' "${line}" | sha256sum)" || stub_self_exit fixture-io 1
             submitted_hash="${submitted_hash%% *}"
             if [[ -n "${DISPLAY_TEXT}" ]] || (( DISPLAY_STOP_DUE )); then
                 # Preserve the refused input without overwriting the held text's
                 # identity or firing any hook/receipt for the second input.
                 display_record submitted none "$$" "${submitted_hash}"
-                exit 1
+                stub_self_exit duplicate-held-input 1
             fi
             DISPLAY_TEXT="${line}"
             DISPLAY_TEXT_HASH="${submitted_hash}"
@@ -798,21 +837,21 @@ take_in() {
             display_record submitted UserPromptSubmit
         else
             if (( ${COVERED_TAKING:-0} )) || [[ -f "${STUB_DIR:-}/stub-claude-audit-submissions" ]]; then
-                DISPLAY_TEXT_HASH="$(printf '%s' "${line}" | sha256sum)" || exit 1
+                DISPLAY_TEXT_HASH="$(printf '%s' "${line}" | sha256sum)" || stub_self_exit fixture-io 1
                 DISPLAY_TEXT_HASH="${DISPLAY_TEXT_HASH%% *}"
                 display_record submitted none
             fi
             append_user_receipt "${line}"
             local receipt_rc=$?
             if (( ${COVERED_TAKING:-0} )); then
-                (( receipt_rc == 0 )) || exit 1
-                display_record ordinary-receipt none || exit 1
+                (( receipt_rc == 0 )) || stub_self_exit fixture-io 1
+                display_record ordinary-receipt none || stub_self_exit fixture-io 1
             fi
             # Metadata-only receipt counter for the dual-path scenario: one
             # record per complete legacy prompt, never per text/Enter call.
             if [[ -n "${STUB_DIR:-}" && -f "${STUB_DIR}/stub-claude-count-prompts" ]]; then
                 { /usr/bin/flock -x 9 && printf '%s\t%s\n' "${AGENT_DIRECTOR_INSTANCE_ID:-}" "${SESSION_ID}" >&9; } \
-                    9>> "${STUB_DIR}/stub-claude-prompt-receipts" || exit 1
+                    9>> "${STUB_DIR}/stub-claude-prompt-receipts" || stub_self_exit fixture-io 1
             fi
         fi
     fi
@@ -845,14 +884,14 @@ covered_take_body() {
     local messages=()
     # AD's BusySendSeparator/RenderBusySendPromptBody: strip only each exact
     # ordinal separator and the two joining LFs, never trim Message bytes.
-    [[ "${body}" =~ ^\[agent-director:\ message\ 1\ of\ ([1-9][0-9]*)\]$'\n' ]] || exit 1
+    [[ "${body}" =~ ^\[agent-director:\ message\ 1\ of\ ([1-9][0-9]*)\]$'\n' ]] || stub_self_exit malformed-wake 1
     count="${BASH_REMATCH[1]}"
-    (( ${#count} < 9 && count <= ${#body} )) || exit 1
+    (( ${#count} < 9 && count <= ${#body} )) || stub_self_exit malformed-wake 1
     prefix="[agent-director: message 1 of ${count}]"$'\n'
     rest="${body#"${prefix}"}"
     for (( i=2; i<=count; i++ )); do
         separator=$'\n\n'"[agent-director: message ${i} of ${count}]"$'\n'
-        [[ "${rest}" == *"${separator}"* ]] || exit 1
+        [[ "${rest}" == *"${separator}"* ]] || stub_self_exit malformed-wake 1
         messages+=("${rest%%"${separator}"*}")
         rest="${rest#*"${separator}"}"
     done
@@ -861,15 +900,15 @@ covered_take_body() {
     # before UPS can publish working. Observers bind only new records from the
     # same worker; older end records in a resumed conversation prove nothing.
     if (( ${#messages[@]} == 1 )) && [[ "${messages[0]}" == "${SENTINEL}" ]]; then
-        hash="$(printf '%s' "${messages[0]}" | sha256sum)" || exit 1
-        display_record covered-end-take-in FileChanged "$$" "${hash%% *}" || exit 1
+        hash="$(printf '%s' "${messages[0]}" | sha256sum)" || stub_self_exit fixture-io 1
+        display_record covered-end-take-in FileChanged "$$" "${hash%% *}" || stub_self_exit fixture-io 1
     else
         # Resume observers can see AD working as soon as UPS applies. Publish
         # each decoded Message first; ordinary submitted/receipt records below
         # still describe their later common take-in and transcript writes.
         for text in "${messages[@]}"; do
-            hash="$(printf '%s' "${text}" | sha256sum)" || exit 1
-            display_record covered-take-in FileChanged "$$" "${hash%% *}" || exit 1
+            hash="$(printf '%s' "${text}" | sha256sum)" || stub_self_exit fixture-io 1
+            display_record covered-take-in FileChanged "$$" "${hash%% *}" || stub_self_exit fixture-io 1
         done
     fi
     escaped="${body//<\/system-reminder>/\&lt;\/system-reminder>}"
@@ -877,7 +916,7 @@ covered_take_body() {
     prefix=$'<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "FileChanged": '
     suffix=$'\n</system-reminder>'
     jq -nc --arg session "${SESSION_ID}" --arg cwd "${REALCWD}" --arg path "${TRANSCRIPT}" --arg prompt "${prefix}${escaped}${suffix}" \
-        '{hook_event_name:"UserPromptSubmit",session_id:$session,cwd:$cwd,transcript_path:$path,prompt:$prompt}' > "${HOOK_FILE}" || exit 1
+        '{hook_event_name:"UserPromptSubmit",session_id:$session,cwd:$cwd,transcript_path:$path,prompt:$prompt}' > "${HOOK_FILE}" || stub_self_exit fixture-io 1
     fire_hooks "${PROMPT_HOOKS[@]}"
     COVERED_TAKING=1
     for text in "${messages[@]}"; do take_in "${text}"; done
@@ -885,7 +924,7 @@ covered_take_body() {
     if [[ "${MODE}" != "${MODE_DISPLAYED_STATES}" ]]; then
         display_payload Stop
         fire_hooks "${STOP_HOOKS[@]}"
-        display_record ordinary-stop Stop || exit 1
+        display_record ordinary-stop Stop || stub_self_exit fixture-io 1
     fi
 }
 fire_file_changed() {
@@ -895,9 +934,9 @@ fire_file_changed() {
     local hooks=("${WAKE_HOOKS[@]}")
     while (( ${#hooks[@]} )); do
         n="${hooks[0]}"
-        (( n > 0 && n < ${#hooks[@]} )) || exit 1
+        (( n > 0 && n < ${#hooks[@]} )) || stub_self_exit nonzero-hook 1
         jq -nc --arg session "${SESSION_ID}" --arg cwd "${REALCWD}" --arg transcript "${TRANSCRIPT}" --arg file "${wake}" \
-            '{hook_event_name:"FileChanged",session_id:$session,cwd:$cwd,transcript_path:$transcript,file_path:$file}' > "${HOOK_FILE}" || exit 1
+            '{hook_event_name:"FileChanged",session_id:$session,cwd:$cwd,transcript_path:$transcript,file_path:$file}' > "${HOOK_FILE}" || stub_self_exit fixture-io 1
         # Both pipeline processes are direct children of this worker. AD's
         # hookStderr/boundedOutput (4f2b16da) requires a pollable pipe for its
         # write deadline; a regular file silently leaves delivery waiting.
@@ -911,7 +950,7 @@ fire_file_changed() {
             IFS= read -r -d '' body < "${HOOK_FILE}.wake" || true
             covered_take_body "${body}"
         elif (( rc != 0 )); then
-            exit 1
+            stub_self_exit nonzero-hook 1
         fi
         hooks=("${hooks[@]:n+1}")
     done
@@ -1015,4 +1054,4 @@ while :; do
     fi
 done
 
-exit 0
+stub_self_exit closed-stdin 0

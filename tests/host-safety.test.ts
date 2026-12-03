@@ -1706,7 +1706,7 @@ const FMK_TEXTS_PATH = join(INTEGRATION_DIR, 'fixtures', 'fmk-texts.ts')
  */
 const CODEX_DELIVERY_PATH = join(TESTS_DIR, 'real-agent', 'codex-delivery.ts')
 const UPGRADE_ENTRY_PATH = join(INTEGRATION_DIR, 'fixtures', 'shared-channel-upgrade-case.ts')
-const IMAGE_GUARDED_TS_PATHS: readonly string[] = [FMK_DRIVER_PATH, STUB_MCP_SESSION_PATH, SWITCH_OVER_PATH, FMK_TEXTS_PATH, CODEX_DELIVERY_PATH, join(INTEGRATION_DIR, 'fixtures', 'displayed-states.ts'), join(INTEGRATION_DIR, 'fixtures', 'shared-stub-permission.ts'), UPGRADE_ENTRY_PATH, join(INTEGRATION_DIR, 'fixtures', 'shared-stub-lifecycle-trace.ts')]
+const IMAGE_GUARDED_TS_PATHS: readonly string[] = [FMK_DRIVER_PATH, STUB_MCP_SESSION_PATH, SWITCH_OVER_PATH, FMK_TEXTS_PATH, CODEX_DELIVERY_PATH, join(INTEGRATION_DIR, 'fixtures', 'displayed-states.ts'), join(INTEGRATION_DIR, 'fixtures', 'shared-stub-permission.ts'), UPGRADE_ENTRY_PATH]
 const CODEX_IMPORT_ONLY_PATHS = ['codex-guards.ts', 'codex-evidence.ts', 'codex-ai.ts', 'codex-gate.ts', 'codex-crash-barrier.ts'].map(name => join(TESTS_DIR, 'real-agent', name))
 // Every non-node static edge is exact and its destination is audited too.
 const CODEX_IMPORT_GRAPH: Record<string, readonly string[]> = {
@@ -2862,7 +2862,7 @@ describe('static audit: the /ci image marker and SCENARIO_ROOT checks come first
     })
 
     test('the audited files: the forced-call driver, the stub’s MCP session, the switch-over fixture, the scenario value printer and the upgrade entry, all present', () => {
-      expect(FILES).toEqual(['fmk-driver.ts', 'stub-mcp-session.ts', 'switch-over.ts', 'fmk-texts.ts', 'codex-delivery.ts', 'displayed-states.ts', 'shared-stub-permission.ts', 'shared-channel-upgrade-case.ts', 'shared-stub-lifecycle-trace.ts'])
+      expect(FILES).toEqual(['fmk-driver.ts', 'stub-mcp-session.ts', 'switch-over.ts', 'fmk-texts.ts', 'codex-delivery.ts', 'displayed-states.ts', 'shared-stub-permission.ts', 'shared-channel-upgrade-case.ts'])
       for (const path of IMAGE_GUARDED_TS_PATHS) expect(existsSync(path)).toBe(true)
     })
 
@@ -4437,7 +4437,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
   expect(declarations.split(native)).toHaveLength(2)
   declarations = declarations.replace(native, `({ Client: { create: async (options) => {
     if (options.createIfMissing !== false || options.callTimeoutMs !== 5000) throw Error('client guard changed');
-    return auditClient;
+    return Object.create(auditClient);
   } } })`).replace("process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots'", JSON.stringify(pkg))
   declarations = declarations.replaceAll('process.env', 'auditContext.env').replaceAll('process.argv', 'auditContext.argv')
     .replaceAll('Bun.spawn(', 'auditContext.spawn(').replaceAll('console.log', 'auditContext.log').replaceAll('Date.now()', 'auditContext.now()').replaceAll('Bun.sleep(', 'auditContext.sleep(')
@@ -5107,6 +5107,9 @@ test('shared registered-hook controls bind the actual row and fail closed withou
     })
     await check('covered reconnect commands observe the resumed own MCP worker without releasing or resuming', async () => {
       mkdirSync(join(root, 'evidence'), { recursive: true })
+      const logStamp = '2026-12-03T07:20:06.000Z'
+      writeFileSync(join(context.env.SLACK_STATE_DIR!, 'server.log'),
+        `[${logStamp}] [slack] covered reconnect persona=${key}: ErrCallTimeout PRIVATE\n`)
       const control = join(bin, `stub-claude-hooks.${session}`), mcp = join(bin, `stub-mcp-sessions.${textHash(work)}.jsonl`)
       const oldMcp = '22222222-2222-4222-8222-222222222222', newMcp = '33333333-3333-4333-8333-333333333333'
       reset(); row.busy_send = 'covered'; row.state = 'working'
@@ -5114,6 +5117,9 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       writeFileSync(control + '.jsonl', '')
       writeFileSync(mcp, JSON.stringify({ event: 'connected', session_id: oldMcp, pid: 77 }) + '\n')
       const evidence = await invoke('reconnect-mark')
+      const exits = join(bin, 'stub-claude-exits.jsonl')
+      const exit = { cause: 'signal-TERM', pid: 123, session_hash: textHash(session), at: String(clock.now() / 1000) }
+      writeFileSync(exits, JSON.stringify({ ...exit, text: 'PRIVATE', path: '/PRIVATE', env: 'PRIVATE' }) + '\n')
       // The existing receipt command released the retained head exactly once.
       const commands = `receipt:${receiptHash}\nreceipt:${receiptHash}\n`
       writeFileSync(control, commands); writeFileSync(control + '.cursor', '2\n')
@@ -5130,11 +5136,38 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       expect(readFileSync(control, 'utf8')).toBe(commands)
       const observed = readFileSync(evidence + '.trace.jsonl', 'utf8').trim().split('\n').map(line => JSON.parse(line))
       expect(observed.filter(r => r.event === 'ad-read').map(r => r.state)).toEqual(['working', 'missing', 'ended', 'pending', 'working'])
-      expect(observed.at(-1)).toMatchObject({ pid: 456, launch: '$8', cursor: 2, controls: 2, session_id: session })
+      expect(observed.filter(r => r.event === 'ad-read').at(-1)).toMatchObject({ pid: 456, launch: '$8', cursor: 2, controls: 2, session_id: session })
+      const summary = () => JSON.parse(readFileSync(evidence + '.summary.json', 'utf8'))
+      expect(summary()).toMatchObject({ class: 'stub-signalled', cause: 'signal-TERM', replacement_live: true })
+      expect(observed.filter(r => r.event === 'server-reconnect')).toEqual([
+        { event: 'server-reconnect', phase: 'result', at: Date.parse(logStamp), result_class: 'ErrCallTimeout' },
+        { event: 'server-reconnect', phase: 'result', at: Date.parse(logStamp), result_class: 'ErrCallTimeout' },
+      ])
+      const helperReads = readFileSync(join(root, 'evidence/covered-lifecycle.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      expect(helperReads.map(r => r.state)).toEqual(['working', 'waiting', 'missing', 'ended', 'pending', 'working'])
+      expect(calls.filter(c => c === 'get')).toHaveLength(helperReads.length)
+      expect(helperReads.every(r => r.event === 'ad-call' && r.verb === 'get' && r.phase === 'result')).toBe(true)
+      expect(JSON.stringify(observed)).not.toContain('PRIVATE')
       const started = clock.now()
+      writeFileSync(exits, JSON.stringify({ ...exit, cause: 'self-exit:receipt-mismatch' }) + '\n')
       change = () => { row.state = 'missing' }
       await assert.rejects(invoke('reconnect-wait', evidence), /reconnect-timeout/)
+      expect(summary()).toMatchObject({ class: 'stub-self-exit:receipt-mismatch', replacement_live: false })
       expect(clock.now() - started).toBe(20000)
+      writeFileSync(exits, '')
+      await invoke('reconnect-observe', evidence)
+      expect(summary().class).toBe('no durable pause/resume evidence in window')
+      writeFileSync(exits, 'not JSON: PRIVATE\n')
+      await assert.rejects(invoke('reconnect-wait', evidence), /reconnect-timeout/)
+      expect(summary()).toEqual({ collection: 'unavailable' })
+      writeFileSync(exits, '')
+      await invoke('reconnect-observe', evidence)
+      const prior = readFileSync(evidence + '.summary.json', 'utf8')
+      row.busy_send = 'not_covered'
+      writeFileSync(exits, 'not JSON: legacy must not collect\n')
+      await invoke('reconnect-observe', evidence)
+      expect(readFileSync(evidence + '.summary.json', 'utf8')).toBe(prior)
+      expect(JSON.stringify(summary())).not.toContain('PRIVATE')
       expect(readFileSync(control, 'utf8')).toBe(commands)
       expect(calls.every(c => c === 'get' || c === 'close')).toBe(true)
       assertNoLeak(observed)
@@ -5150,7 +5183,7 @@ describe('displayed-states stub ends an allowed permission turn only through its
   // Runs the stub's own control declarations in bash with fake registered
   // hooks; no AD, tmux or pane is involved.
   const stub = readFileSync(join(INTEGRATION_DIR, 'fixtures/stub-claude.sh'), 'utf8')
-  const declarations = ['fire_hooks', 'display_record', 'display_payload', 'display_controls', 'take_in', 'handle_line'].map(name => {
+  const declarations = ['stub_self_exit', 'fire_hooks', 'display_record', 'display_payload', 'display_controls', 'take_in', 'handle_line'].map(name => {
     const match = stub.match(new RegExp(`^${name}\\(\\) \\{\n[\\s\\S]*?^\\}`, 'm'))
     if (!match) throw new Error(`missing stub declaration ${name}`)
     return match[0]

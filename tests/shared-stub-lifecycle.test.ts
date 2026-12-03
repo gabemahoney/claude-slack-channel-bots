@@ -1,13 +1,52 @@
 import { expect, test } from 'bun:test'
-import { installLifecycleTrace, lifecycleProjection, waitForCoveredReconnect, type LifecycleSnapshot } from './integration/fixtures/shared-stub-lifecycle.ts'
+import { installLifecycleTrace, lifecycleProjection, reconnectLogProjection, waitForCoveredReconnect, type LifecycleSnapshot } from './integration/fixtures/shared-stub-lifecycle.ts'
 import { createCoveredReconnect } from '../src/covered-delivery.ts'
 import { pairReceipt, textHash } from './integration/fixtures/stub-submission-audit.ts'
 import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX } from './test-helpers/credentials.ts'
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { tmpdir } from 'node:os'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
-import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
+import * as lifecycle from './integration/fixtures/shared-stub-lifecycle.ts'
+
+test('R12 reconnect summary joins only the covered predecessor PID/session/time and never implies an absent attempt', () => {
+  const summarize = (lifecycle as any).reconnectWindowSummary
+  expect(typeof summarize).toBe('function')
+  const before = snapshot(), after = snapshot('working', true)
+  const sessionHash = textHash(before.row.session_id)
+  const exit = { cause: 'signal-TERM', pid: 10, session_hash: sessionHash, at: '1.5' }
+  const options = { covered: true, before, after, from: 1000, to: 2000, exits: [exit], observations: [] }
+  expect(summarize(options)).toMatchObject({ class: 'stub-signalled', cause: 'signal-TERM', replacement_live: true })
+  expect(summarize({ ...options, after: snapshot('missing'), exits: [{ ...exit, cause: 'self-exit:receipt-mismatch' }] }))
+    .toMatchObject({ class: 'stub-self-exit:receipt-mismatch', replacement_live: false })
+  for (const exits of [[], [{ ...exit, pid: 99 }], [{ ...exit, session_hash: textHash('foreign') }],
+    [{ ...exit, at: '0.999' }], [{ ...exit, at: '2.001' }], [{ ...exit, cause: 'private' }]]) {
+    expect(summarize({ ...options, after: snapshot('missing'), exits }).class).toBe('no durable pause/resume evidence in window')
+  }
+  expect(summarize({ ...options, exits: [] }).class).toBe('replacement-live')
+  expect(summarize({ ...options, covered: false })).toBeUndefined()
+  const secret = fakeToken(BOT_TOKEN_PREFIX, 'exit-window')
+  const output = summarize({ ...options, observations: [
+    { event: 'ad-call', at: 1500, verb: 'pause', phase: 'result', result_class: 'ok', text: secret },
+    { event: 'ad-call', at: 999, verb: 'resume', phase: 'result', result_class: 'ok' },
+    { event: 'server-reconnect', at: 1500, result_class: 'ErrCallTimeout', path: '/private', env: secret },
+  ], exits: [{ ...exit, text: secret, path: '/private', env: secret }] })
+  expect(output.ad_operations).toEqual([{ verb: 'pause', phase: 'result', result: 'ok', at: 1500 }])
+  expect(output.server_failures).toEqual([{ result_class: 'ErrCallTimeout', at: 1500 }])
+  expect(JSON.stringify(output)).not.toMatch(/private|env|text|never.attempt/)
+  assertNoLeak(output)
+})
+
+test('shared recovery scripts and libraries never set or export BUN_OPTIONS', () => {
+  const root = join(import.meta.dir, 'integration')
+  const scripts = readdirSync(root).filter(name => /^test-(46|65|66|67)-.*\.sh$/.test(name))
+    .map(name => join(root, name))
+  scripts.push(join(root, 'lib/shared-channel-recovery.sh'))
+  expect(scripts).toHaveLength(5)
+  for (const path of scripts) {
+    expect({ path, assignments: readFileSync(path, 'utf8').match(/\bBUN_OPTIONS\s*(?:\+?=|\b)/g) ?? [] })
+      .toEqual({ path, assignments: [] })
+  }
+})
 
 const snapshot = (state = 'working', resumed = false): LifecycleSnapshot => ({
   row: { instance_id: 'cscb_p', session_id: 'same-session', state, cwd: '/scratch/work', labels: { persona: 'p', service: 'cscb' } },
@@ -73,9 +112,10 @@ test('lifecycle trace whitelists hook, AD, worker and cursor facts without text 
   const secret = fakeToken(BOT_TOKEN_PREFIX, 'lifecycle-projection')
   const output = lifecycleProjection({ event: 'Stop', command: 'receipt', at: '1.5', text_hash: textHash('body'),
     session_id: 'same-session', pid: 20, launch: '$2', cursor: 2, controls: 2, connections: 1, text: secret, env: { token: secret },
-    error: secret, result_class: secret })
+    error: secret, result_class: secret, state_changed_at: secret, failure_reason: secret, process_liveness: secret })
   expect(output).toEqual({ event: 'Stop', command: 'receipt', at: '1.5', text_hash: textHash('body'),
-    session_id: 'invalid', pid: 20, launch: '$2', cursor: 2, controls: 2, connections: 1, result_class: 'invalid' })
+    session_id: 'invalid', pid: 20, launch: '$2', cursor: 2, controls: 2, connections: 1, result_class: 'invalid',
+    state_changed_at: 'invalid', failure_reason: 'other', process_liveness: 'other' })
   assertNoLeak(output)
 })
 test.each(['no-resume', 'dead', 'old-connection', 'session', 'persona', 'cwd', 'cursor'])(
@@ -125,18 +165,25 @@ test.each(['pause', 'resume'] as const)('client trace preserves %s arguments, re
   const clock = createFakeClock({ start: 1000 })
   const trace: object[] = [], params = { instance_id: 'cscb_p' }, result = {}, error = Object.assign(new Error('private body'), { name: 'ErrNotPausable' })
   let refused = false, route = 'not_covered'
+  const stamp = new Date(clock.now()).toISOString()
   class InertClient {
-    async get() { return { ...params, busy_send: route, state: 'waiting', session_id: 'same-session' } }
+    async get() { return { ...params, busy_send: route, state: 'waiting', session_id: 'same-session',
+      process_liveness: 'alive', launch_started_at: stamp, prior_sessions: [{ private_path: 'never project' }], failure_reason: 'private body' } }
     async pause(p: unknown) { expect(this).toBe(client); expect(p).toBe(params); if (refused) throw error; return result }
   }
-  // Same inherited prototype shape as the real AD Client, without native AD.
+  // Instrument one helper-owned instance, leaving other clients untouched.
   Object.defineProperty(InertClient.prototype, 'resume', { value: InertClient.prototype.pause, writable: true })
   const client: any = new InertClient()
-  installLifecycleTrace(InertClient.prototype, r => trace.push(r), clock.now)
+  installLifecycleTrace(client, r => trace.push(r), clock.now)
+  const sibling: any = new InertClient()
+  route = 'covered'; await sibling.get(params); route = 'not_covered'
+  expect(trace).toEqual([])
   await client.get(params)
   expect(await client[verb](params)).toBe(result)
   expect(trace).toEqual([])
   route = 'covered'; await client.get(params)
+  expect(trace[0]).toMatchObject({ process_liveness: 'alive', launch_started_at: stamp, prior_sessions: 1, failure_reason: 'present' })
+  expect(JSON.stringify(trace)).not.toContain('never project')
   expect(await client[verb](params)).toBe(result)
   refused = true
   await expect(client[verb](params)).rejects.toBe(error)
@@ -162,7 +209,7 @@ test.each(['not_covered', undefined])('R9 trace disarms on a matching current le
     expect(p).toBe(params); expect(this).toBe(client); calls.push('resume'); if (refused) throw error; return answer
   }, writable: true })
   const client: any = new InertClient()
-  installLifecycleTrace(InertClient.prototype, value => trace.push(value), clock.now)
+  installLifecycleTrace(client, value => trace.push(value), clock.now)
   expect(await client.get(params)).toBe(current)
   expect(trace).toHaveLength(1)
   route = legacy; current = row()
@@ -176,18 +223,25 @@ test.each(['not_covered', undefined])('R9 trace disarms on a matching current le
   assertNoLeak(trace)
   expect(clock.pendingCount()).toBe(0)
 })
-test('actual lifecycle preload refuses outside the image before loading a native client', () => {
-  const root = mkdtempSync(join(tmpdir(), 'stub-lifecycle-preload-'))
-  try {
-    const entry = join(root, 'entry.ts')
-    writeFileSync(entry, 'throw Error("must not run")\n')
-    const answer = runInFakeHome({ home: root, scriptPath: entry, timeoutMs: 2000,
-      env: { BUN_OPTIONS: `--preload=${join(import.meta.dir, 'integration/fixtures/shared-stub-lifecycle-trace.ts')}` } })
-    expect(answer.status).toBe(2)
-    expect(answer.payloadStdout).toBe('')
-    if (answer.observedHomedir !== '') expect(answer.observedHomedir).toBe(root)
-    expect(answer.stderr).toContain('lifecycle trace requires CI image')
-    expect(answer.stderr).not.toContain('must not run')
-    assertNoLeak(answer)
-  } finally { rmSync(root, { recursive: true, force: true }) }
+test('server reconnect projection retains only this persona outcome class and log time', () => {
+  const secret = fakeToken(BOT_TOKEN_PREFIX, 'reconnect-log')
+  const stamp = '2026-12-03T07:20:06.000Z'
+  const prefix = `[${stamp}] [slack] `
+  const lines = [
+    `${prefix}covered reconnect persona=p: ErrCallTimeout private ${secret}`,
+    `${prefix}covered reconnect persona=other: ErrCallTimeout private`,
+    `${prefix}reconnect persona=p: covered reconnect unavailable: restart the persona`,
+    `${prefix}reconnect persona=p: CSCB bug: malformed covered pause; retry disabled`,
+    `${prefix}covered reconnect persona=p: ${secret}`,
+    `${prefix}other persona=p: ErrCallTimeout`,
+    `${prefix}covered reconnect persona=p: ErrCallTimeoutSuffix${secret}`,
+  ]
+  expect(lines.flatMap(line => reconnectLogProjection(line, 'p'))).toEqual([
+    { event: 'server-reconnect', at: Date.parse(stamp), phase: 'result', result_class: 'ErrCallTimeout' },
+    { event: 'server-reconnect', at: Date.parse(stamp), phase: 'result', result_class: 'restart-required' },
+    { event: 'server-reconnect', at: Date.parse(stamp), phase: 'result', result_class: 'malformed-pause' },
+    { event: 'server-reconnect', at: Date.parse(stamp), phase: 'result', result_class: 'unknown-error' },
+    { event: 'server-reconnect', at: Date.parse(stamp), phase: 'result', result_class: 'unknown-error' },
+  ])
+  assertNoLeak(lines.flatMap(line => reconnectLogProjection(line, 'p')))
 })

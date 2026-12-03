@@ -20,9 +20,6 @@ LAST="${CONFIG}.last-applied"
 LOG="${SLACK_STATE_DIR}/server.log"
 EVIDENCE="${SCENARIO_ROOT}/evidence"
 mkdir -p "${EVIDENCE}"
-# Observe the real client's covered lifecycle calls in this disposable image.
-# This preload never replaces AD, changes its store or initiates a call.
-export BUN_OPTIONS="${BUN_OPTIONS:+${BUN_OPTIONS} }--preload=${FIXTURES}/shared-stub-lifecycle-trace.ts"
 EXPECTED="${EVIDENCE}/expected.jsonl"
 ACKS="${EVIDENCE}/acks"
 NO_ACKS="${EVIDENCE}/no-acks"
@@ -382,7 +379,9 @@ repair_modes() {
 }
 on_exit repair_modes
 # Logs are retained by both collectors as test-results/<script>.log. Keep the
-# same safe trace even when a strict receipt fails before its next barrier.
+# same safe trace and per-window exit summary even when a strict receipt fails
+# before its next barrier. The observer reads only our scratch stub records and
+# its existing AD verbs; neither observation changes this script's verdict.
 recovery_lifecycle_observe() {
     local who
     for who in p q; do

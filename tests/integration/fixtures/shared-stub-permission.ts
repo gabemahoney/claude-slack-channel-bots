@@ -33,7 +33,7 @@ if (!existsSync('/etc/cscb-ci-image')) {
 }
 const { captureLiveLife, waitForLifeExit, pidAlive } = await import('./ended-life.ts')
 const { pairReceipt, auditSubmissions, formatSubmissionIssues, readStubHooks, textHash } = await import('./stub-submission-audit.ts')
-const { waitForCoveredReconnect } = await import('./shared-stub-lifecycle.ts')
+const { waitForCoveredReconnect, installLifecycleTrace, reconnectLogProjection, reconnectWindowSummary } = await import('./shared-stub-lifecycle.ts')
 
 // The redacted failure line's fixed step label and last bound AD row state.
 let failureStep = 'prerequisites'
@@ -302,13 +302,27 @@ async function reconnectControl(client: Pick<NoticeClient, 'get'>, command: stri
   const mcp = scratchPath(root, join(bin, `stub-mcp-sessions.${textHash(work)}.jsonl`))
   const callTrace = scratchPath(root, join(root, 'evidence/covered-lifecycle.jsonl'))
   const seen = new Set<string>()
+  const observations: Record<string, unknown>[] = []
   let priorLife: { pid: number; launch: string } | undefined
   const trace = (value: object) => {
-    const line = JSON.stringify(lifecycleProjection(value as Record<string, unknown>))
+    const safe = lifecycleProjection(value as Record<string, unknown>)
+    observations.push(safe)
+    const line = JSON.stringify(safe)
     appendControl(tracePath, line + '\n')
     console.error('stub-lifecycle: ' + line)
   }
   const rows = (text: string) => text.slice(0, text.lastIndexOf('\n') + 1).split('\n').filter(Boolean).map(line => JSON.parse(line))
+  const saveSummary = (summary: object) => {
+    const path = scratchPath(root, evidence + '.summary.json'), temp = scratchPath(root, path + '.tmp')
+    const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NONBLOCK | constants.O_NOFOLLOW, 0o600)
+    try {
+      requireFact(fstatSync(fd).isFile())
+      const text = JSON.stringify(summary) + '\n'
+      requireFact(writeSync(fd, text) === Buffer.byteLength(text))
+    } finally { closeSync(fd) }
+    renameSync(temp, path)
+    console.error('stub-lifecycle-summary: ' + JSON.stringify(summary))
+  }
   const observe = async (initial?: any): Promise<import('./shared-stub-lifecycle.ts').LifecycleSnapshot> => {
     const row = initial ?? await client.get({ instance_id: first.instance_id })
     failureState = ['waiting', 'working', 'ask_user', 'check_permission', 'pending', 'missing', 'ended'].includes(row.state) ? row.state : 'invalid'
@@ -348,7 +362,14 @@ async function reconnectControl(client: Pick<NoticeClient, 'get'>, command: stri
       const projected = lifecycleProjection({ event: 'ad-call', ...call }), line = JSON.stringify(projected)
       if (!seen.has(line)) { seen.add(line); trace(projected) }
     }
-    return { row: identity, life, connections, controls, cursor }
+    const serverLog = scratchPath(root, join(process.env.SLACK_STATE_DIR!, 'server.log'))
+    for (const line of boundedText(serverLog, true, 16 * 1024 * 1024).split('\n').slice(0, -1)) {
+      for (const projected of reconnectLogProjection(line, key)) {
+        const safe = JSON.stringify(projected)
+        if (!seen.has(safe)) { seen.add(safe); trace(projected) }
+      }
+    }
+    return { row: identity, life, connections, controls, cursor, observedAt: Date.now() }
   }
   const saveRead = (s: import('./shared-stub-lifecycle.ts').LifecycleSnapshot) => trace(lifecycleProjection({
     event: 'ad-read', at: Date.now(), state: s.row.state, session_id: s.row.session_id,
@@ -361,17 +382,33 @@ async function reconnectControl(client: Pick<NoticeClient, 'get'>, command: stri
     requireFact(before.life && !['pending', 'ended', 'missing'].includes(first.state))
     saveRead(before)
     writeNoticeEvidence(evidence, before, true)
-  } else if (command === 'reconnect-observe') {
-    const saved = rows(boundedText(evidence))
-    requireFact(saved.length === 1)
-    priorLife = saved[0].life
-    saveRead(await observe(first))
   } else {
     const saved = rows(boundedText(evidence))
     requireFact(saved.length === 1 && saved[0].row?.instance_id === first.instance_id && saved[0].row?.cwd === work)
-    priorLife = saved[0].life
-    const after = await waitForCoveredReconnect(saved[0], { observe, trace: saveRead, now: () => Date.now(), sleep: ms => Bun.sleep(ms) })
-    requireFact(after.row.session_id === saved[0].row.session_id)
+    const before = saved[0]
+    priorLife = before.life
+    let last: import('./shared-stub-lifecycle.ts').LifecycleSnapshot | undefined
+    try {
+      if (command === 'reconnect-observe') { last = await observe(first); saveRead(last) }
+      else {
+        const after = await waitForCoveredReconnect(before, { observe, trace: s => { last = s; saveRead(s) },
+          now: () => Date.now(), sleep: ms => Bun.sleep(ms) })
+        requireFact(after.row.session_id === before.row.session_id)
+      }
+    } finally {
+      // Collect even when the barrier fails. This journal is ours, beside the
+      // scratch stub; AD is consulted only through the existing client verbs.
+      // A diagnostic failure cannot change the barrier/receipt's verdict.
+      try {
+        const exits = rows(boundedText(scratchPath(root, join(bin, 'stub-claude-exits.jsonl')), true, 65536))
+        const summary = reconnectWindowSummary({ covered: true, before, after: last,
+          from: before.observedAt, to: Date.now(), exits, observations })
+        saveSummary(summary!)
+      } catch {
+        try { saveSummary({ collection: 'unavailable' }) }
+        catch { console.error('stub-lifecycle-summary: {"collection":"unavailable"}') }
+      }
+    }
   }
   console.log('covered')
 }
@@ -426,6 +463,12 @@ async function run() {
   const client = await Client.create({ createIfMissing: false, callTimeoutMs: 5000,
     logger: { debug() {}, info() {}, warn() {}, error() {} } })
   try {
+    // Only this helper's client is instrumented, after its image/scratch guards.
+    // Scenarios without a recovery evidence directory retain their normal path.
+    if (existsSync(join(root, 'evidence'))) {
+      const callTrace = scratchPath(root, join(root, 'evidence/covered-lifecycle.jsonl'))
+      installLifecycleTrace(client, row => appendControl(callTrace, JSON.stringify(row) + '\n'))
+    }
     const id = personaInstanceId(key)
     failureStep = 'session binding'
     const first = await client.get({ instance_id: id })
