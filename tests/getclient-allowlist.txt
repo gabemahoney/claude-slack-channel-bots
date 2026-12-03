@@ -41,7 +41,7 @@ src/agent-director-client.ts | getClient | export function getClient(): Client {
 src/agent-director-client.ts | getClient | 'agent-director-client: getClient() called before the startup gate installed a Client — caller-site bug. The startup gate must run first (via runAgentDirectorStartupGate).',  # error-message string literal naming getClient() in the throw body — not a call
 src/outage-state.ts | OutageStateDeps | /** Return the singleton AD Client. Same semantics as getClient() in agent-director-client.ts. */  # single-line JSDoc on OutageStateDeps.getClient() — type-surface reference, not a call
 src/outage-state.ts | OutageStateDeps | getClient(): Client  # OutageStateDeps interface property declaration — type-surface, not a call
-src/outage-state.ts | withOutageDetection | const result = await fn(deps.getClient())  # wrapper's deps.getClient() — sanctioned single entry point
+src/outage-state.ts | outageClientFor | return options?.client ?? deps.deliveryScope?.current(key)?.client ?? deps.getClient()  # wrapper's shared effective-client selector — same sanctioned single entry point
 src/server.ts | _buildIsSessionAliveAdapter | const r = await getClient().status({ instance_id })  # isSessionAliveAdapter tick-path bare getClient() — sanctioned tick-path exception
 src/agent-director-template.ts | prodDeps | getClient: () => getClient(),  # production-deps factory wiring: getClient hook returns the singleton getClient()
 src/agent-director-template.ts | installSlackChannelBotTemplate | const client = d.getClient() as {  # startup-fatal makeTemplate install: const client = d.getClient()

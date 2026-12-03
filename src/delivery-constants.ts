@@ -4,6 +4,8 @@ export const ENTER_DELAY_MS = 500
 export const RECEIPT_WAIT_MS = 10000
 export const RETYPE_BACKOFF_MS = [10000, 30000, 60000, 120000, 300000, 900000] as const
 export const NOT_NOW_RETRY_MS = [5000, 10000, 20000, 40000, 60000] as const
+/** After an unknown resume reply, allow one minute to reconcile AD launch evidence. */
+export const COVERED_RECONNECT_RECONCILE_MS = 60_000
 export const DELIVERY_MAX_AD_CALLS_PER_S = 4
 export const DELIVERY_ROW_POLL_MS = 1000
 

@@ -67,10 +67,15 @@ The server retries the persona on its own (after 30, 60, 120 and 240 s, then eve
 After a removal, rename or path change, or a start whose clean-up could not end an old instance, no persona comes up in that directory until the old instance has ended; the server keeps ending it. If its kill keeps failing, a human follows the "Operator actions" section of agent-director's README. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-waits-on-an-old-instance-in-its-working-directory).
 
 **Bot alive but silently unresponsive (MCP disconnected)**
-Accepted messages remain queued. For an uncovered instance the health check normally reconnects it within 3–5 minutes; covered automatic reconnect is unavailable in this build and its notice asks a human to restart the persona. With `session_restart_delay` set to `0`, a *Not connected* notice reports the disconnection. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-bot-alive-but-silently-unresponsive-mcp-disconnected).
+Accepted messages remain queued. For an uncovered instance the health check normally reconnects it within 3–5 minutes; covered instances with a matching client and agent-director 0.19.0 or later reconnect by conditional pause and resume. Unsupported clients ask a human to restart the persona. With `session_restart_delay` set to `0`, a *Not connected* notice reports the disconnection. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-bot-alive-but-silently-unresponsive-mcp-disconnected).
 
 **Delivery is blocked or its hand-over is unconfirmed**
 Keep the queue and read `server.log`; covered delivery holds unknown outcomes without resending, and the pinned client needs a matching busy-send client for covered instances. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-is-blocked-or-its-hand-over-is-unconfirmed).
+
+**Recovery is unconfirmed**
+Automatic reconnect checks have stopped after an uncertain resume. The persona may already be connected; keep the queue and check `server.log` before restarting it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-recovery-is-unconfirmed).
+
+Covered reconnect handles a missing or never-written current transcript by bringing the same persona up fresh; a missing transcript also gets the usual history-uncertainty diagnosis. Fresh-launch failures follow ordinary recovery, including its five-failure cap. [Details](../skills/debug-slack-channel-bots/SKILL.md#a-personas-instance-runs-but-isnt-connected).
 
 **Automatic input is paused or delivery is unconfirmed**
 A human resolves the input through agent-director, then releases only the reviewed persona hold; retained deliveries need a separate review before resend. A CSCB-only restart on the same live launch keeps the hold. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-automatic-input-is-paused-or-delivery-is-unconfirmed).
@@ -117,7 +122,7 @@ Only reviewed recovery settles a history gap; for a scan problem, make the named
 No further repair is needed; send again any message Slack stopped retrying meanwhile. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-channel-state-recovered-notice).
 
 **A persona posts a *Waiting on a prompt* or *Not connected* notice**
-The instance is disconnected; accepted messages are kept. Follow the notice: a covered instance asks for a persona restart; an uncovered instance can be reconnected manually by a human after answering any prompt. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-waiting-on-a-prompt-or-not-connected-notice).
+The instance is disconnected; accepted messages are kept. Follow the notice: a covered instance asks for a persona restart when conditional recovery is unavailable; an uncovered instance can be reconnected manually by a human after answering any prompt. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-waiting-on-a-prompt-or-not-connected-notice).
 
 **A persona posts a *Not answering*, *Still not answering* or *Answering again* notice**
 agent-director or tmux is not answering for this persona's session; the server keeps retrying and posts *Answering again* when it recovers. After *Still not answering*, a human checks tmux and agent-director with read-only commands only. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-not-answering-still-not-answering-or-answering-again-notice).
@@ -135,7 +140,7 @@ The launch did not start in time. *Launch stuck*: the server ended its own launc
 The server holds the persona and launches nothing for it. A human follows the "Operator actions" section of agent-director's README for the session the notice names; the server's check every 2 minutes, or `claude-slack-channel-bots clear-latch <persona>`, then ends the hold. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-held-tmux-session-conflict-notice).
 
 **A persona posts a *Held: unusable tmux session name* notice**
-The persona's row, `cscb_<key>`, records a tmux session name that can't be used (a hand edit of agent-director's store). A human follows the "Operator actions" section of agent-director's README; the hold clears once the row is gone. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-held-unusable-tmux-session-name-notice).
+The persona's row, `cscb_<key>`, records a tmux session name that can't be used (a hand edit of agent-director's store). A human follows the "Operator actions" section of agent-director's README, ending its processes first and verifying their exit before removing the row; a finished row alone does not prove exit. The hold clears once the row is gone. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-held-unusable-tmux-session-name-notice).
 
 **A persona posts a *Held: launch start not recorded* notice**
 The persona's row reads pending with no launch start (an older agent-director process or a hand edit). A human follows the "Operator actions" section of agent-director's README; the hold clears when the row reads running, ended or missing, or is gone. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-held-launch-start-not-recorded-notice).

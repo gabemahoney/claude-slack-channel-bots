@@ -6,20 +6,29 @@ import type { GetResult, SendKeysParams, SendKeysResult } from 'agent-director'
 import { createHash } from 'node:crypto'
 import type { BusySendClient, BusyDeliveryResult, BusyDeliveryLookup, CantSendDetails } from './ad-busy-send-types.ts'
 import type { DeliveryQueue, QueueItem, SubmittedRecord } from './delivery-queue.ts'
-import { cantSendDetailsOf, isInvalidFlagsError, notPausableCauseOf } from './ad-error-class.ts'
-import { NOT_NOW_RETRY_MS } from './delivery-constants.ts'
+import { AD_ERROR_CLASS_LAUNCH_FAILURE, cantSendDetailsOf, classifyAdError, isInvalidFlagsError, notPausableCauseOf } from './ad-error-class.ts'
+import type { CoveredReconnectRun } from './delivery-lifecycle.ts'
+import { COVERED_RECONNECT_RECONCILE_MS, NOT_NOW_RETRY_MS } from './delivery-constants.ts'
+import { meetsAdFeatureVersion } from './ad-version-gate.ts'
 import { renderPersonaRef } from './persona-identity.ts'
 import { isLegacyInputCustodyReason, unresolvedInputBlocks } from './ad-input-custody.ts'
 
-/** AD E6 is not released. Flip only after its only_if_waiting capability lands.
- * Never infer this capability from the AD version or busy_send coverage.
- */
-export const COVERED_RECONNECT_ONLY_IF_WAITING = false
+/** Conditional pause additionally requires the matching client and binary. */
+export const COVERED_RECONNECT_ONLY_IF_WAITING = true
+export const COVERED_RECONNECT_MIN_VERSION = '0.19.0'
+export const COVERED_ROUTE_RECONNECT_LOG = 'route_unavailable: requesting conditional covered reconnect'
+export function supportsCoveredReconnect(client: BusySendClient & { binaryVersion?: string }): boolean {
+  return typeof client.getDelivery === 'function' && meetsAdFeatureVersion(client.binaryVersion, COVERED_RECONNECT_MIN_VERSION)
+}
 export const COVERED_DELIVERY_POLL_MS = 1000
 export const COVERED_DELIVERY_RETRY_MS = 60000
 export function buildCoveredRestartNotice(persona: { key: string; name?: string }): string {
   const ref = persona.name === undefined ? `persona=${persona.key}` : renderPersonaRef(persona.name, persona.key)
   return `:warning: Persona ${ref} is not connected. Restart the persona to reconnect it. Queued messages are kept until it is connected again.`
+}
+export function buildCoveredRecoveryUnconfirmedNotice(persona: { key: string; name?: string }): string {
+  const ref = persona.name === undefined ? `persona=${persona.key}` : renderPersonaRef(persona.name, persona.key)
+  return `:warning: Recovery for persona ${ref} is unconfirmed. CSCB has stopped automatic reconnect attempts for this conversation. Queued messages keep their delivery status. Check server.log before restarting the persona.`
 }
 export function buildCoveredDeliveryBlockedNotice(persona: { key: string; name?: string }): string {
   const ref = persona.name === undefined ? `persona=${persona.key}` : renderPersonaRef(persona.name, persona.key)
@@ -53,6 +62,7 @@ export interface CoveredDeliveryStep {
   /** Capability check before journalling or sending with the older client. */
   client(): Promise<CoveredClient>
   delivered(): void
+  requestReconnect?(identity: string, session: string): void
 }
 export interface CoveredDelivery {
   step(input: CoveredDeliveryStep): Promise<CoveredDeliveryAction>
@@ -117,7 +127,10 @@ export function createCoveredDelivery(deps: {
     }
     if (r.final) return blocked(input, submitted, `final-${r.class}`)
     const reason = r.wait?.reason ?? r.reason
-    if (reason === 'route_unavailable') log(input.key, submitted.delivery_request_id, 'route_unavailable: holding; no automatic relaunch')
+    if (reason === 'route_unavailable') {
+      log(input.key, submitted.delivery_request_id, COVERED_ROUTE_RECONNECT_LOG, 'info')
+      input.requestReconnect?.(JSON.stringify([submitted.caller_uuid, submitted.delivery_request_id]), submitted.session_id)
+    }
     // Row reads, performed by the engine on every tick, alone drive recovery.
     // launch_ended is a reason to read the row, never proof of agent death.
     return 'waiting'
@@ -220,50 +233,88 @@ export function createCoveredDelivery(deps: {
 }
 
 export type CoveredReconnectAction = 'legacy' | 'ok' | 'deferred' | 'restart-required'
-/** E6 path has an explicit test seam. Production uses the default-off flag.
- * Session IDs guard conversation changes, not launches. After conditional pause,
- * only a fresh ended/missing row of that conversation permits resume. Revisit
- * this path against E6's final contract before enabling it.
+/** Session IDs guard conversation changes, not launches. A fresh finished
+ * row permits resume; an unknown resume requires replacement-launch evidence.
  */
 export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}) {
-  const states = new Map<string, { session: string; disabled: boolean; announced: boolean }>()
+  const states = new Map<string, CoveredReconnectRun & { disabled: boolean; announced: boolean }>()
   const run = async (input: {
     key: string; row: GetResult; readRow(): Promise<GetResult | undefined>
+    client: BusySendClient & { binaryVersion?: string }
+    continuation?: CoveredReconnectRun
+    now?(): number
+    definiteResumeFailure?(error: unknown): boolean
+    connection?(): { connected: boolean } | undefined
     pause(): Promise<unknown>; resume(): Promise<unknown>; ready(): boolean
     log(reason: string): void; notify(text: string): void
   }): Promise<CoveredReconnectAction> => {
     if (!isCoveredRow(input.row)) { states.delete(input.key); return 'legacy' }
     const session = input.row.session_id
     let state = states.get(input.key)
-    if (!state || state.session !== session) { state = { session, disabled: false, announced: false }; states.set(input.key, state) }
+    if (!state || state.session !== session) { state = { session, disabled: false, announced: false, resumePending: false }; states.set(input.key, state) }
     const current = state
-    const ready = () => states.get(input.key) === current && input.ready()
+    const continuation = input.continuation ?? current
+    const ready = () => states.get(input.key) === current && !continuation.exhausted && input.ready()
     const announce = () => {
       if (states.get(input.key) !== current) return 'deferred' as const
       if (!current.announced) { current.announced = true; input.log('covered reconnect unavailable: restart the persona'); input.notify(buildCoveredRestartNotice({ key: input.key })) }
       return 'restart-required' as const
     }
-    if (!(options.onlyIfWaiting ?? COVERED_RECONNECT_ONLY_IF_WAITING) || current.disabled) return announce()
     if (!ready()) return 'deferred'
+    if (!(options.onlyIfWaiting ?? COVERED_RECONNECT_ONLY_IF_WAITING) || current.disabled || !supportsCoveredReconnect(input.client)) return announce()
     let row = await input.readRow()
     if (!row || row.session_id !== session || !ready()) return 'deferred'
     if (!isCoveredRow(row)) return 'legacy'
-    try { await input.pause() }
-    catch (error) {
-      if (!ready()) return 'deferred'
-      if (isInvalidFlagsError(error)) { current.disabled = true; input.log('CSCB bug: malformed covered pause; retry disabled'); return announce() }
-      const cause = notPausableCauseOf(error)
-      if (cause === 'not_waiting' || cause === 'turn_pending') return 'deferred'
-      if (!cause) throw error
-      row = await input.readRow()
-      if (!row || !ready()) return 'deferred'
-      if (cause === 'agent_not_covered') return !isCoveredRow(row) ? 'legacy' : announce()
-      // pause_in_progress/pause_uncertain: only the row can prove completion.
-      if (row.session_id !== session || !['ended', 'missing'].includes(row.state)) return 'deferred'
+    const attempt = continuation.resumeAttempt
+    if (attempt?.unknown) {
+      // A timed-out verb may still be running. Neither a live row nor the
+      // previous MCP connected flag grants permission to pause or resume again.
+      const launch = continuation.replacementLaunch
+      const pausedAt = Date.parse(attempt.pausedAt ?? '')
+      const newRow = row.instance_id !== attempt.instance || Date.parse(row.started_at) > Date.parse(attempt.rowStartedAt)
+      const newerLaunch = pausedAt > 0 && launch?.instance === row.instance_id && launch.rowStartedAt === row.started_at &&
+        Date.parse(launch.startedAt) > pausedAt
+      const connection = input.connection?.()
+      if (['waiting', 'working', 'ask_user', 'check_permission'].includes(row.state) && (newRow || newerLaunch) &&
+          connection?.connected && connection !== attempt.connection) {
+        continuation.resumePending = false
+        continuation.resumeAttempt = undefined
+        return 'ok'
+      }
+      return 'deferred'
+    }
+    if (!continuation.resumePending) {
+      continuation.priorConnection = input.connection?.()
+      try { await input.pause(); continuation.resumePending = true }
+      catch (error) {
+        if (!ready()) return 'deferred'
+        if (isInvalidFlagsError(error)) { current.disabled = true; input.log('CSCB bug: malformed covered pause; retry disabled'); return announce() }
+        const cause = notPausableCauseOf(error)
+        if (cause === 'not_waiting' || cause === 'turn_pending') return 'deferred'
+        if (!cause) throw error
+        row = await input.readRow()
+        if (!row || !ready()) return 'deferred'
+        if (cause === 'agent_not_covered') return !isCoveredRow(row) ? 'legacy' : announce()
+        // pause_in_progress/pause_uncertain: only the row can prove completion.
+        if (row.session_id !== session || !['ended', 'missing'].includes(row.state)) return 'deferred'
+        continuation.resumePending = true
+      }
     }
     row = await input.readRow()
     if (!row || !ready() || row.session_id !== session || !['ended', 'missing'].includes(row.state)) return 'deferred'
-    await input.resume()
+    continuation.replacementLaunch = undefined
+    continuation.resumeAttempt = { instance: row.instance_id, rowStartedAt: row.started_at,
+      pausedAt: row.ended_at ?? row.state_changed_at, connection: continuation.priorConnection, unknown: true }
+    try { await input.resume() }
+    catch (error) {
+      // A definite create failure permits a later checked resume; the caller
+      // handles definite no-transcript refusals. Other errors stay unknown.
+      if (classifyAdError(error).errorClass === AD_ERROR_CLASS_LAUNCH_FAILURE || input.definiteResumeFailure?.(error)) continuation.resumeAttempt.unknown = false
+      else continuation.resumeAttempt.reconcileBy = (input.now?.() ?? Date.now()) + COVERED_RECONNECT_RECONCILE_MS
+      throw error
+    }
+    continuation.resumePending = false
+    continuation.resumeAttempt = undefined
     return 'ok'
   }
   return Object.assign(run, {

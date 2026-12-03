@@ -105,8 +105,8 @@ real_wait_launch "${REAL_KEY}"
 real_dm "${REAL_LABEL}" 'order before-pause turn'
 real_wait_delivery "${REAL_KEY}" 1
 real_wait_idle "${REAL_KEY}"
-# A pause alone permits message-triggered relaunch during intake. Refuse
-# launches before pausing; these faults never invoke the real launch binary.
+# Refuse the start pass's relaunch and any pending-only retry before pausing;
+# these faults never invoke the real launch binary.
 real_fault spawn '*' unknown-untyped 999999
 real_fault resume '*' unknown-untyped 999999
 DOWN_ROW="${SCENARIO_ROOT}/order-down-row.json"
@@ -118,6 +118,12 @@ printf '%s\n' "$(real_instance "${REAL_KEY}")" > "${DOWN_ROW}.pause-succeeded"
 real_ad get --instance-id "$(real_instance "${REAL_KEY}")" > "${DOWN_ROW}"
 case_assert down-start "${DOWN_ROW}"
 DOWN_MARK="$(ad_shim_mark)"
+stop_server
+# The stub refuses pushes without an open socket. Snapshot after stop so
+# the first DM waits for this start's socket, rather than the old one.
+DOWN_SOCKETS="$(case_assert socket-tickets "${SCENARIO_SLACK_RECORD}" "${REAL_LABEL}")"
+start_server --live
+wait_until 60 'restarted server opened no new Slack socket while down' case_assert socket-reopened "${SCENARIO_SLACK_RECORD}" "${REAL_LABEL}" "${DOWN_SOCKETS}"
 # Ten DMs interleaved with interject and a real minute fire while down.
 printf 'order cron fire\n' > "${SCENARIO_ROOT}/order.prompt"
 printf '* * * * * %s %s\n' "${SCENARIO_ROOT}/order.prompt" "${REAL_NAME}" > "${SLACK_STATE_DIR}/crontab"
@@ -127,9 +133,9 @@ for n in {1..10}; do
 done
 wait_until 180 'scheduled item not durably accepted while down' case_assert accepted 14
 printf '' > "${SLACK_STATE_DIR}/crontab"
-# The first minute fire can precede the production retry's first attempt.
-# Keep the bot down until that attempt has exercised the counted refusal.
-wait_until 180 'message-triggered relaunch was not refused while down' case_assert fault unknown-untyped 1
+# The start pass triggers the counted refusal; the launch-armed pending-only
+# retry may also make an extra attempt that is refused while down.
+wait_until 180 'relaunch was not refused while down' case_assert fault unknown-untyped 1
 stop_server
 real_ad get --instance-id "$(real_instance "${REAL_KEY}")" > "${DOWN_ROW}.end"
 case_assert down "${DOWN_ROW}" "${DOWN_MARK}" 13

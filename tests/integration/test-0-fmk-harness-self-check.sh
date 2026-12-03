@@ -1302,6 +1302,34 @@ leg_shim_check() {
     expect_fails_in_home "${step}" "${home}" "does not carry the shim's marker" check_ad_shim
 }
 
+leg_versioned_reshim() {
+    local step="versioned re-shim" home="${SCENARIO_ROOT}/home-versioned-reshim" root version
+    version=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    root="${home}/.config/agent-director"
+    mkdir -p "${root}/versions/${version}" "${root}/bin" "${root}/admin"
+    # Build a private fixture even on the pre-versioned base image. Never
+    # change the scenario's active install or the image's release artifacts.
+    cp -- "${SCENARIO_RELEASE_BIN}" "${root}/versions/${version}/agent-director"
+    cp -- "${SCENARIO_RELEASE_ADMIN}" "${root}/versions/${version}/agent-director-admin"
+    chmod 0755 "${root}/versions/${version}/agent-director" "${root}/versions/${version}/agent-director-admin"
+    ln -s -- "versions/${version}" "${root}/current"
+    ln -s -- ../current/agent-director "${root}/bin/agent-director"
+    ln -s -- ../current/agent-director-admin "${root}/admin/agent-director-admin"
+    (
+        export HOME="${home}"
+        _scenario_ad_contract release
+        reshim_ad "${step}"
+        check_ad_shim "${step}: runtime"
+        check_ad_admin_shim "${step}: admin"
+    ) || fail "${step}: versioned runtime or admin re-shim failed"
+    cmp -s -- "${root}/bin/agent-director.real" "${root}/versions/${version}/agent-director" \
+        || fail "${step}: runtime copy differs from its versioned target"
+    cmp -s -- "${root}/admin/agent-director-admin.real" "${root}/versions/${version}/agent-director-admin" \
+        || fail "${step}: admin copy differs from its versioned target"
+    [[ "$(readlink -- "${root}/current")" == "versions/${version}" ]] \
+        || fail "${step}: current link changed"
+}
+
 leg_tmux_shim_log() {
     local step="tmux shim log" session="t0-shim-log" before t_before t_after got mine=()
     local want=(new-session -d -P -F '#{session_name}' -s "${session}" -e "T0_SHIM_WORDS=a b" -- sleep 600)
@@ -2337,7 +2365,7 @@ with_tmux_tmpdir() {
 }
 
 leg_refire_hold() {
-    local step="re-fire hold" times=() bin
+    local step="re-fire hold" times=() bin hook_log=""
     [[ ! -e "${SCENARIO_AD_ROOT}/config.toml" ]] \
         || fail "${step}: ${SCENARIO_AD_ROOT}/config.toml exists, so G may not be the default ${REFIRE_GRACE_S}s"
     REFIRE_AD_BEFORE="$(line_count "${SCENARIO_AD_SHIM_LOG}")"
@@ -2347,13 +2375,19 @@ leg_refire_hold() {
     REFIRE_LS="${HELD_LS}"
     REFIRE_LAUNCH="${HELD_LAUNCH}"
     REFIRE_SETTINGS="${HELD_SETTINGS}"
-    # The worker's hooks are exec form and name the real binary, beside the
-    # shim's log, where the stub writes its stop lines.
+    # The worker's hooks are exec form. Match write_stop_line's mapping:
+    # versioned executables log under the same AD root's bin/, while older
+    # hook binaries log beside themselves. Other roots/layouts fail closed.
     bin="$(jq -r '.hooks.SessionStart[0].hooks[0].command // empty' <<< "${REFIRE_SETTINGS}")"
     jq -e '.hooks.SessionStart[0].hooks[0].args | type == "array"' <<< "${REFIRE_SETTINGS}" > /dev/null \
         || fail "${step}: the worker's SessionStart hook is not exec form (no args)"
-    [[ "${bin%/*}" == "${SCENARIO_AD_SHIM_LOG%/*}" ]] \
-        || fail "${step}: the SessionStart hook names ${bin}, not a binary beside the shim log ${SCENARIO_AD_SHIM_LOG}"
+    if [[ "${bin}" =~ ^(.*/\.config/agent-director)/versions/[0-9a-f]{64}/agent-director$ ]]; then
+        hook_log="${BASH_REMATCH[1]}/bin/agent-director-shim.log"
+    elif [[ "${bin}" == */* ]]; then
+        hook_log="${bin%/*}/agent-director-shim.log"
+    fi
+    [[ "${hook_log}" == "${SCENARIO_AD_SHIM_LOG}" ]] \
+        || fail "${step}: the SessionStart hook names ${bin}, which does not map to the shim log ${SCENARIO_AD_SHIM_LOG}"
 
     # The silent worker stays alive without firing hooks for longer than a period.
     sleep "$(seconds_plus "${REFIRE_PERIOD_S}" 0.5)"
@@ -3325,8 +3359,9 @@ leg_operator_actions() {
     (( AD_RC == 0 )) && jq -e '.state == "pending" and (.launch_started_at | type == "string")' "${AD_OUT}" > /dev/null \
         || fail "${step}: a harness status read of ${T4_KILL_ID} answered $(tr '\n' ' ' < "${AD_OUT}")"
 
-    # Scenario 25's delete: the row the statement made unusable, from the
-    # scenario's shell.
+    # Scenario 25: the helper checks a covered live-delete refusal, ends the
+    # label-verified real session/pane, waits for owned process exit, then
+    # removes the unusable row from the scenario's own shell.
     ad_delete_unusable_row "${T4_FIN_ID}"
     want=(delete --instance-id "${T4_FIN_ID}")
     expect_last_call "${step}: the delete" want
@@ -4134,6 +4169,7 @@ LEGS=(
     store_rows
     guard_refusals
     shim_check
+    versioned_reshim
     tmux_shim_log
     fail_kill
     fail_kill_targets

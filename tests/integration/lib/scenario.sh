@@ -514,14 +514,16 @@
 #   the standard path to check)
 #   install_ad_shim [<step>]           put the binary installed at the standard path behind the shim:
 #                                      it is copied to <standard path>.real, then the shim is renamed
-#                                      over the standard path (which so always holds the binary or
-#                                      the shim); fails when the standard path is missing, a symlink
-#                                      or already the shim
+#                                      over the standard path. Accepts a regular binary or a link
+#                                      resolving to the same executable name in the scenario's
+#                                      versions/<64 lowercase hex>/ store; never changes its target,
+#                                      current or layout metadata. Missing, dangling, out-of-layout
+#                                      and shim links fail, as does an entry already holding the shim
 #   install_ad_admin_shim [<step>]     the same for the agent-director-admin installed at the admin
 #                                      path
 #   reshim_ad [<step>]                 the re-shim after any install.sh run (the harness's or a
 #                                      runbook's own install command): `install_ad_shim`, then
-#                                      `install_ad_admin_shim` when a file is at the admin path
+#                                      `install_ad_admin_shim` when a file or link is at the admin path
 #   install_ad_release [<step>]        run the release's install.sh in the scenario HOME
 #                                      (`--binary <release binary> --admin-binary <release
 #                                      agent-director-admin> --no-symlink --no-hooks`, stdin from
@@ -576,7 +578,7 @@
 #                                      the step fails; then both checks
 #   check_ad_shim [<step>]             fail unless the standard path holds a regular file, not a
 #                                      symlink, executable and carrying the shim's marker, with an
-#                                      executable binary beside it that is not the shim
+#                                      executable regular binary copy beside it that is not the shim
 #   check_ad_admin_shim [<step>]       the same check at the admin path
 #
 #   Harness agent-director calls (fmk mode; both guards first; run the standard path, the shim)
@@ -892,7 +894,24 @@
 # harness makes, through agent-director-admin
 #                                      (`ad_admin_capture`): a human removing the row with the
 #                                      unusable name; refuses unless the row's recorded session name
-#                                      holds the `.` `ad_store_unusable_name` wrote; fails unless
+#                                      holds the `.` `ad_store_unusable_name` wrote. Reads AD's
+#                                      busy_send coverage; only a covered, still-running worker gets
+#                                      a negative delete control (ErrSpawnNotDeletable, row unchanged).
+#                                      Finds exactly one session by recorded pane id, PID and live
+#                                      start identity, failing fast with pane/owner metadata otherwise.
+#                                      Foreign instance/store or pane labels refuse; missing labels
+#                                      and token differences print expected/actual diagnostics.
+#                                      Rechecks identity, ends the session by $N (and a surviving
+#                                      identity-matched pane by %N), then waits SCENARIO_WORKER_END_S
+#                                      for all recorded agent/issuer process identities to exit.
+#                                      Existence comes from list-panes -a: tmux 3.2a can return 0
+#                                      with empty fields from display-message/show-options on gone
+#                                      targets. An absent pane or stopped server skips the stop;
+#                                      other listing errors fail, and process exit still needs proof.
+#                                      Uses AD's opaque start-identity and zombie/dead judgements;
+#                                      on timeout reports every blocking stat identity and whether
+#                                      the labelled session was found and ended (no cmdline/env).
+#                                      Never targets the unusable name or signals a PID. Fails unless
 #                                      `delete` exits 0 reporting the id `ok` and the row is gone
 #
 # The find-missing loop (fmk mode; only for a latched persona's row, which CSCB
@@ -2842,7 +2861,8 @@ _scenario_place() {
 
 # _scenario_check_shim_at <path> <step>: fail unless <path> holds a regular
 # file, not a symlink, carrying the shim's marker and executable, with an
-# executable regular file that is not the shim at <path>.real.
+# executable regular-file copy that is not the shim at <path>.real. This is
+# the post-shim shape for both regular-file and versioned-link installs.
 _scenario_check_shim_at() {
     local path="$1" step="$2"
     local real="${path}.real"
@@ -2871,19 +2891,41 @@ check_ad_admin_shim() {
     _scenario_check_shim_at "${SCENARIO_AD_ROOT}/admin/agent-director-admin" "${step}"
 }
 
-# _scenario_shim_over <path> <step>: put the binary installed at <path>
-# behind the shim. The caller has run both guards.
+# _scenario_shim_over <path> <step>: copy the installed binary behind the
+# shim, accepting regular files and validated version-store links. Only the
+# entry and .real change; versions/, current and layout metadata stay intact.
+# The caller has run both guards.
 _scenario_shim_over() {
-    local path="$1" step="$2"
+    local path="$1" step="$2" resolved ad_root scenario_root version
     [[ -f "${SCENARIO_AD_SHIM_SRC}" ]] && _scenario_is_shim "${SCENARIO_AD_SHIM_SRC}" \
         || fail "${step}: the shim ${SCENARIO_AD_SHIM_SRC} is missing or carries no marker"
     [[ -e "${path}" || -L "${path}" ]] || fail "${step}: no binary installed at ${path}"
-    [[ ! -L "${path}" ]] || fail "${step}: ${path} is a symlink, not an installed binary"
+    if [[ -L "${path}" ]]; then
+        resolved="$(realpath -e -- "${path}" 2> /dev/null)" \
+            || fail "${step}: ${path} is a dangling or unresolvable symlink"
+        [[ -f "${resolved}" && -x "${resolved}" ]] \
+            || fail "${step}: symlink target for ${path} is not a regular executable file"
+        [[ "${resolved##*/}" == "${path##*/}" ]] \
+            || fail "${step}: symlink target basename does not match ${path}"
+        ad_root="$(realpath -e -- "${SCENARIO_AD_ROOT}" 2> /dev/null)" \
+            || fail "${step}: could not resolve SCENARIO_AD_ROOT"
+        scenario_root="$(realpath -e -- "${SCENARIO_ROOT}" 2> /dev/null)" \
+            || fail "${step}: could not resolve SCENARIO_ROOT"
+        [[ "${ad_root}" == "${scenario_root}"/* && "${resolved}" == "${scenario_root}"/* ]] \
+            || fail "${step}: symlink target for ${path} is outside SCENARIO_ROOT"
+        version="${resolved%/*}"
+        version="${version#"${ad_root}/versions/"}"
+        [[ "${resolved%/*}" == "${ad_root}/versions/${version}" && "${version}" =~ ^[0-9a-f]{64}$ ]] \
+            || fail "${step}: symlink target for ${path} is outside the versioned install layout"
+        ! _scenario_is_shim "${resolved}" \
+            || fail "${step}: symlink target for ${path} is the shim itself"
+    fi
     [[ -f "${path}" ]] || fail "${step}: ${path} is not a regular file"
     ! _scenario_is_shim "${path}" || fail "${step}: ${path} is already the shim; no binary to put behind it"
     # Copy the binary to .real, then rename the shim over the standard path:
-    # each is a copy-and-rename, so the standard path always holds the binary
-    # or the shim, and a failure at either leaves the binary in place.
+    # cp follows an accepted link into a regular .real copy; mv replaces the
+    # entry itself, never the immutable target. A failed placement leaves the
+    # installed binary or link at the standard path until the shim is ready.
     _scenario_place "${path}" "${path}.real" "${step}"
     _scenario_place "${SCENARIO_AD_SHIM_SRC}" "${path}" "${step}"
     _scenario_check_shim_at "${path}" "${step}"
@@ -2911,7 +2953,7 @@ reshim_ad() {
     require_scenario_home "${step}"
     install_ad_shim "${step}"
     # install.sh installs agent-director-admin too; 0.10.0 had none.
-    if [[ -e "${SCENARIO_AD_ROOT}/admin/agent-director-admin" ]]; then
+    if [[ -e "${SCENARIO_AD_ROOT}/admin/agent-director-admin" || -L "${SCENARIO_AD_ROOT}/admin/agent-director-admin" ]]; then
         install_ad_admin_shim "${step}: agent-director-admin"
     fi
 }
@@ -4518,8 +4560,157 @@ ad_kill_include_finished() {
     cat -- "${AD_KILL_OUT}"
 }
 
+# AD's Linux StartTime semantics, with only stat metadata retained for a
+# timeout report. Read the whole file: comm may contain ')' and newlines.
+# An absent/unmounted proc root or an unreadable/malformed stat is unknown.
+_scenario_delete_proc_snapshot() {
+    local pid="$1" root="${2:-/proc}" stat tail
+    local -a fields=()
+    _SCENARIO_DELETE_OBS_KNOWN=0 _SCENARIO_DELETE_OBS_ALIVE=0
+    _SCENARIO_DELETE_OBS_START=unknown _SCENARIO_DELETE_OBS_STATE=unknown
+    _SCENARIO_DELETE_OBS_COMM=unknown _SCENARIO_DELETE_OBS_PPID=unknown
+    _SCENARIO_DELETE_OBS_PGID=unknown _SCENARIO_DELETE_OBS_SID=unknown
+    [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || return 0
+    if ! { stat="$(< "${root}/${pid}/stat")"; } 2> /dev/null; then
+        if [[ -r "${root}" && -x "${root}" && -d "${root}/self" && ! -e "${root}/${pid}" && ! -L "${root}/${pid}" ]]; then
+            _SCENARIO_DELETE_OBS_KNOWN=1
+            _SCENARIO_DELETE_OBS_STATE=absent
+        fi
+        return 0
+    fi
+    tail="${stat##*)}"
+    [[ "${tail}" != "${stat}" ]] || return 0
+    IFS=$' \t\n' read -r -a fields <<< "${tail}"
+    (( ${#fields[@]} >= 20 )) || return 0
+    # AD validates state and PPID, and keeps field 22 verbatim. Diagnostic
+    # PGID/SID fields must not add a stricter exit-judgement condition.
+    [[ "${fields[0]}" =~ ^[A-Za-z]$ && "${fields[1]}" =~ ^[+-]?[0-9]+$ ]] || return 0
+    _SCENARIO_DELETE_OBS_COMM="${stat%"${tail}"}"
+    _SCENARIO_DELETE_OBS_COMM="${_SCENARIO_DELETE_OBS_COMM#* (}"
+    _SCENARIO_DELETE_OBS_COMM="${_SCENARIO_DELETE_OBS_COMM%')'}"
+    _SCENARIO_DELETE_OBS_START="${fields[19]}" _SCENARIO_DELETE_OBS_STATE="${fields[0]}"
+    _SCENARIO_DELETE_OBS_PPID="${fields[1]}" _SCENARIO_DELETE_OBS_PGID="${fields[2]}" _SCENARIO_DELETE_OBS_SID="${fields[3]}"
+    _SCENARIO_DELETE_OBS_KNOWN=1
+    [[ "${fields[0]}" == Z || "${fields[0]}" == X ]] || _SCENARIO_DELETE_OBS_ALIVE=1
+    return 0
+}
+
+# Match AD JudgeProcess: known death precedes the recorded-start check;
+# nonempty starts are opaque identities (including AD's "unrecorded").
+# A foreign/unknown namespace or unreadable identity is never exit proof.
+_scenario_delete_pid_exited() {
+    local pid="$1" start="$2" namespace="${3:-}" ours
+    _scenario_delete_proc_snapshot "${pid}"
+    _SCENARIO_DELETE_NS_MATCH=not_recorded
+    [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || return 1
+    if [[ -n "${namespace}" ]]; then
+        _SCENARIO_DELETE_NS_MATCH=unknown
+        ours="$(readlink /proc/self/ns/pid 2> /dev/null)" || return 1
+        _SCENARIO_DELETE_NS_MATCH=mismatch
+        [[ "${ours}" == "${namespace}" ]] || return 1
+        _SCENARIO_DELETE_NS_MATCH=match
+    fi
+    (( _SCENARIO_DELETE_OBS_KNOWN )) || return 1
+    (( _SCENARIO_DELETE_OBS_ALIVE )) || return 0
+    [[ -n "${start}" && "${_SCENARIO_DELETE_OBS_START}" != "${start}" ]]
+}
+
+# Refresh the exit scope on every poll, including AD's registered issuers
+# for every published Launch of a covered conversation. No store writes.
+_scenario_delete_processes_exited() {
+    local id="$1" coverage="$2" pane_pid="${3:-}" pane_start="${4:-}" step query rows fields pid start namespace source diagnostic
+    step="scenario 25 process exit ${id}"
+    require_ci_image "${step}"
+    require_scenario_home "${step}"
+    _scenario_check_instance_id "${step}" "${id}"
+    query="SELECT pid, COALESCE(proc_starttime, '') AS start_time, '' AS pid_namespace, 'row pid' AS source FROM spawns WHERE instance_id = '${id}' AND pid IS NOT NULL
+        UNION ALL SELECT pane_pid, COALESCE(pane_starttime, ''), '', 'row pane_pid' FROM spawns WHERE instance_id = '${id}' AND pane_pid IS NOT NULL"
+    if [[ "${coverage}" == covered ]]; then
+        query+=" UNION ALL SELECT p.pid, p.start_time, COALESCE(p.pid_namespace, ''), 'launch ' || l.launch_id || ' role ' || p.role FROM busy_send_launch_processes p
+            JOIN busy_send_launches l ON l.launch_id = p.launch_id JOIN spawns s ON s.busy_conversation_id = l.conversation_id
+            WHERE s.instance_id = '${id}' AND l.instance_id = s.instance_id
+                AND l.phase IN ('current', 'superseded') AND (l.phase = 'current' OR l.end_cause IS NOT 'candidate_replaced')"
+    fi
+    rows="$(_scenario_store_read "${step}" "${query}" json)" || exit 1
+    fields="$(jq -er 'if type == "array" then map([(.pid | tostring), .start_time, .pid_namespace, .source] | @tsv) | join("\n") else error("invalid process scope") end' <<< "${rows:-[]}")" \
+        || fail "${step}: could not read the owned process identities"
+    # Non-whitespace IFS preserves empty start/namespace columns; @tsv escapes
+    # embedded delimiters. Keep duplicate PIDs with their distinct sources.
+    fields="${fields//$'\t'/$'\x1f'}"
+    if [[ -n "${pane_pid}" ]]; then
+        fields+=$'\n'"${pane_pid}"$'\x1f'"${pane_start}"$'\x1f'$'\x1f''captured pane'
+    fi
+    _SCENARIO_DELETE_BLOCKERS=()
+    while IFS=$'\x1f' read -r pid start namespace source; do
+        [[ -n "${pid}" ]] || continue
+        if ! _scenario_delete_pid_exited "${pid}" "${start}" "${namespace}"; then
+            diagnostic="$(jq -cn --arg source "${source}" --arg pid "${pid}" \
+                --arg recorded_start "${start}" --arg observed_start "${_SCENARIO_DELETE_OBS_START}" \
+                --arg state "${_SCENARIO_DELETE_OBS_STATE}" --arg comm "${_SCENARIO_DELETE_OBS_COMM}" \
+                --arg ppid "${_SCENARIO_DELETE_OBS_PPID}" --arg pgid "${_SCENARIO_DELETE_OBS_PGID}" --arg sid "${_SCENARIO_DELETE_OBS_SID}" \
+                --arg namespace_match "${_SCENARIO_DELETE_NS_MATCH}" \
+                '{source:$source,pid:$pid,recorded_start:$recorded_start,observed_start:$observed_start,state:$state,comm:$comm,ppid:$ppid,pgid:$pgid,sid:$sid,namespace_match:$namespace_match}')" \
+                || fail "${step}: could not encode the blocking process metadata"
+            _SCENARIO_DELETE_BLOCKERS+=("${diagnostic}")
+        fi
+    done <<< "${fields}"
+    (( ${#_SCENARIO_DELETE_BLOCKERS[@]} == 0 ))
+}
+
+# A successful display-message/show-options is not existence proof on tmux
+# 3.2a. A listing contains only existing panes; a stopped server has none.
+# Return 0 with the unique matching record, 1 for gone, and fail on errors.
+_scenario_delete_find_pane() {
+    local step="$1" pane="$2" out line listed_pane rest error rc count=0
+    require_ci_image "${step}"
+    require_scenario_home "${step}"
+    _scenario_tmux_check "${step}"
+    _SCENARIO_DELETE_PANE=""
+    if out="$(_scenario_tmux list-panes -a -F '#{pane_id} #{pane_pid} #{@ad_pane}')"; then
+        while IFS= read -r line; do
+            read -r listed_pane rest <<< "${line}"
+            [[ "${listed_pane}" == "${pane}" ]] || continue
+            count=$((count + 1))
+            _SCENARIO_DELETE_PANE="${line}"
+        done <<< "${out}"
+        (( count <= 1 )) || fail "${step}: multiple listing records for pane ${pane}"
+        (( count == 1 ))
+    else
+        rc=$?
+        error="$(_scenario_tmux_err)"
+        if (( rc == 1 )) && [[ "${error}" == 'no server running on '* ]]; then return 1; fi
+        fail "${step}: could not list the scenario's panes: ${error}"
+    fi
+}
+
+# The process identity authorizes this operator action. Labels still veto a
+# foreign owner/pane; missing labels or a changed launch token are evidence
+# to print, not a reason to strand this identity-verified scenario worker.
+_scenario_delete_check_labels() {
+    local step="$1" id="$2" store="$3" token="$4" sid="$5" pane="$6" owner="$7" pane_label="$8" diagnostic label_sid label_id label_store
+    if [[ "${owner}" != "ad1 ${token} ${sid} ${id} ${store}" || "${pane_label}" != "${token} ${pane}" ]]; then
+        diagnostic="$(jq -cn --arg expected_owner "ad1 ${token} ${sid} ${id} ${store}" --arg owner "${owner}" \
+            --arg expected_pane_label "${token} ${pane}" --arg pane_label "${pane_label}" \
+            '{expected_owner:$expected_owner,owner:$owner,expected_pane_label:$expected_pane_label,pane_label:$pane_label}')" \
+            || fail "${step}: could not encode the label diagnostic"
+        printf '%s: label difference: %s\n' "${step}" "${diagnostic}"
+    fi
+    if [[ "${owner}" =~ ^ad1\ ([0-9a-f]{16})\ (\$[0-9]+)\ (.+)\ ([0-9a-f]{16})$ ]]; then
+        label_sid="${BASH_REMATCH[2]}" label_id="${BASH_REMATCH[3]}" label_store="${BASH_REMATCH[4]}"
+        if [[ "${label_sid}" == "${sid}" && ! "${label_id}" =~ [[:cntrl:]] ]]; then
+            [[ "${label_id}" == "${id}" && "${label_store}" == "${store}" ]] \
+                || fail "${step}: foreign instance or store owns the identity-matched session"
+        fi
+    fi
+    if [[ "${pane_label}" =~ (^|[[:space:]])(%[0-9]+)$ ]]; then
+        [[ "${BASH_REMATCH[2]}" == "${pane}" ]] || fail "${step}: foreign pane named by @ad_pane"
+    fi
+}
+
 ad_delete_unusable_row() {
-    local id="${1:-}" step name n
+    local id="${1:-}" step name n token store panes sid owner pane="" pane_pid="" pane_start="" phase before coverage found="" got session_ended=no
+    local recorded_pane recorded_pid recorded_start listed_pane listed_pid pane_label matched_label identity count=0 diagnostic error rc
+    local -a listing=()
     step="ad_delete_unusable_row ${id}"
     require_ci_image "${step}"
     require_scenario_home "${step}"
@@ -4531,14 +4722,113 @@ ad_delete_unusable_row() {
     # whose recorded name ad_store_unusable_name made unusable.
     [[ "${name}" == *.* ]] \
         || fail "${step}: refused: the row's recorded session name '${name}' holds no '.'; this step removes only the row scenario 25 made unusable"
+    _scenario_tmux_check "${step}"
     check_ad_admin_shim "${step}"
-    ad_admin_capture delete --instance-id "${id}"
-    if (( AD_RC != 0 )); then
-        sed 's/^/  | /' "${AD_OUT}" "${AD_ERR}" >&2
-        fail "${step}: agent-director-admin delete exited ${AD_RC}"
+    ad_capture get --instance-id "${id}"
+    (( AD_RC == 0 )) || fail "${step}: could not read AD's reported coverage"
+    coverage="$(jq -er '.busy_send // "not_covered" | select(. == "covered" or . == "not_covered")' "${AD_OUT}")" \
+        || fail "${step}: AD reported invalid coverage"
+    token="$(_scenario_store_read "${step}" "SELECT launch_token FROM spawns WHERE instance_id = '${id}'")" || exit 1
+    [[ "${token}" =~ ^[0-9a-f]{16}$ ]] || fail "${step}: no valid launch token"
+    store="$(ad_store_id)" || exit 1
+    identity="$(_scenario_store_read "${step}" "SELECT pane_id, pane_pid, COALESCE(pane_starttime, '') AS pane_starttime FROM spawns WHERE instance_id = '${id}'" json)" || exit 1
+    got="$(jq -er 'select(type == "array" and length == 1) | .[0] | [(.pane_id // ""), (.pane_pid // "" | tostring), .pane_starttime] | @tsv' <<< "${identity}")" \
+        || fail "${step}: could not read the recorded worker identity"
+    got="${got//$'\t'/$'\x1f'}"
+    IFS=$'\x1f' read -r recorded_pane recorded_pid recorded_start <<< "${got}"
+    if ! _scenario_delete_pid_exited "${recorded_pid}" "${recorded_start}"; then
+        panes="$(_scenario_tmux list-panes -a -F '#{session_id} #{pane_id} #{pane_pid} #{@ad_pane}')" \
+            || fail "${step}: could not list the scenario's panes: $(_scenario_tmux_err)"
+        while read -r sid listed_pane listed_pid pane_label; do
+            [[ -n "${sid}" ]] || continue
+            [[ "${sid}" =~ ^\$[0-9]+$ ]] || fail "${step}: invalid session id in the pane listing"
+            # Read this session's option directly, avoiding format option shadowing.
+            owner="$(_scenario_tmux show-options -qv -t "${sid}" @ad_owner)" \
+                || fail "${step}: could not read the session's owner label"
+            diagnostic="$(jq -cn --arg session_id "${sid}" --arg pane_id "${listed_pane}" --arg pane_pid "${listed_pid}" \
+                --arg pane_label "${pane_label}" --arg owner "${owner}" \
+                '{session_id:$session_id,pane_id:$pane_id,pane_pid:$pane_pid,pane_label:$pane_label,owner:$owner}')" \
+                || fail "${step}: could not encode the pane listing"
+            listing+=("${diagnostic}")
+            [[ "${listed_pane}" == "${recorded_pane}" && "${listed_pid}" == "${recorded_pid}" \
+                && "${listed_pane}" =~ ^%[0-9]+$ && "${listed_pid}" =~ ^[1-9][0-9]*$ && -n "${recorded_start}" ]] || continue
+            [[ "$(_scenario_proc_starttime "${listed_pid}")" == "${recorded_start}" ]] || continue
+            count=$((count + 1))
+            found="${sid}" pane="${listed_pane}" pane_pid="${listed_pid}" pane_start="${recorded_start}" matched_label="${pane_label}"
+        done <<< "${panes}"
+        if (( count != 1 )); then
+            printf '  scenario pane: %s\n' "${listing[@]}"
+            fail "${step}: identity-matched session count ${count}, expected exactly one for ${recorded_pane}/${recorded_pid}/${recorded_start}"
+        fi
+        owner="$(_scenario_tmux show-options -qv -t "${found}" @ad_owner)" || fail "${step}: could not read the matched session's owner"
+        matched_label="$(_scenario_tmux show-options -p -qv -t "${pane}" @ad_pane)" || fail "${step}: could not read the matched pane's label"
+        _scenario_delete_check_labels "${step}" "${id}" "${store}" "${token}" "${found}" "${pane}" "${owner}" "${matched_label}"
     fi
-    jq -e --arg id "${id}" '.results[$id] == "ok"' "${AD_OUT}" > /dev/null 2>&1 \
-        || fail "${step}: agent-director-admin delete did not report ${id} ok: $(tr '\n' ' ' < "${AD_OUT}")"
+    # Keep one audited delete site for both the covered/live refusal control
+    # and the final removal. Never probe an uncovered row with a live delete.
+    for phase in refusal remove; do
+        if [[ "${phase}" == refusal ]]; then
+            [[ "${coverage}" == covered && -n "${found}" ]] || continue
+            if _scenario_delete_pid_exited "${pane_pid}" "${pane_start}"; then continue; fi
+            before="$(_scenario_row_json "${step}" "${id}")" || exit 1
+        else
+            if [[ -n "${found}" ]]; then
+                if _scenario_delete_find_pane "${step} pre-stop" "${pane}"; then
+                    read -r listed_pane listed_pid pane_label <<< "${_SCENARIO_DELETE_PANE}"
+                    [[ "${listed_pane}" == "${pane}" && "${listed_pid}" == "${pane_pid}" && "$(_scenario_proc_starttime "${listed_pid}")" == "${pane_start}" ]] \
+                        || fail "${step}: worker process identity changed before ending its session"
+                    # Pane and session existence are separate: a shared pane
+                    # can remain after the worker's own session has ended.
+                    if _scenario_tmux has-session -t "${found}"; then
+                        owner="$(_scenario_tmux show-options -qv -t "${found}" @ad_owner)" || fail "${step}: could not recheck the session's owner"
+                        pane_label="$(_scenario_tmux show-options -p -qv -t "${pane}" @ad_pane)" || fail "${step}: could not recheck the pane's label"
+                        _scenario_delete_check_labels "${step}" "${id}" "${store}" "${token}" "${found}" "${pane}" "${owner}" "${pane_label}"
+                        end_session "${found}"
+                        session_ended=yes
+                    else
+                        rc=$?
+                        error="$(_scenario_tmux_err)"
+                        (( rc == 1 )) && [[ "${error}" == "can't find session: ${found}"* || "${error}" == 'no server running on '* ]] \
+                            || fail "${step}: could not check the worker's session: ${error}"
+                        session_ended=already_gone
+                        printf '%s: session %s already gone before stop; checking process exit\n' "${step}" "${found}"
+                    fi
+                    # A shared window can survive its session under a viewer.
+                    # Select by pane id, never by that viewer's session id.
+                    if _scenario_delete_find_pane "${step} surviving pane" "${pane}"; then
+                        read -r listed_pane listed_pid pane_label <<< "${_SCENARIO_DELETE_PANE}"
+                        [[ "${listed_pane}" == "${pane}" && "${listed_pid}" == "${pane_pid}" && "$(_scenario_proc_starttime "${listed_pid}")" == "${pane_start}" ]] \
+                            || fail "${step}: surviving pane process identity changed"
+                        pane_label="$(_scenario_tmux show-options -p -qv -t "${pane}" @ad_pane)" || fail "${step}: could not read the surviving pane's label"
+                        _scenario_delete_check_labels "${step}" "${id}" "${store}" "${token}" "${found}" "${pane}" "${owner}" "${pane_label}"
+                        _scenario_tmux kill-pane -t "${pane}" || fail "${step}: could not end the owned shared pane"
+                    fi
+                else
+                    session_ended=already_gone
+                    printf '%s: pane %s already gone before stop; checking process exit\n' "${step}" "${pane}"
+                fi
+            fi
+            _scenario_check_timeout "${SCENARIO_WORKER_END_S}" "${step}"
+            if ! _scenario_poll_until "${SCENARIO_WORKER_END_S}" _scenario_delete_processes_exited "${id}" "${coverage}" "${pane_pid}" "${pane_start}"; then
+                printf '%s: labelled_session=%s session_ended=%s\n' "${step}" "${found:-not_found}" "${session_ended}"
+                printf '  blocking process: %s\n' "${_SCENARIO_DELETE_BLOCKERS[@]}"
+                fail "${step}: owned processes did not exit or could not be verified (not within ${SCENARIO_WORKER_END_S}s)"
+            fi
+        fi
+        ad_admin_capture delete --instance-id "${id}"
+        if (( AD_RC != 0 )); then
+            sed 's/^/  | /' "${AD_OUT}" "${AD_ERR}" >&2
+            fail "${step}: agent-director-admin delete exited ${AD_RC}"
+        fi
+        if [[ "${phase}" == refusal ]]; then
+            jq -e --arg id "${id}" '.results[$id] == "ErrSpawnNotDeletable"' "${AD_OUT}" > /dev/null 2>&1 \
+                || fail "${step}: live covered delete did not report ErrSpawnNotDeletable"
+            [[ "$(_scenario_row_json "${step}" "${id}")" == "${before}" ]] || fail "${step}: refused delete changed the row"
+        else
+            jq -e --arg id "${id}" '.results[$id] == "ok"' "${AD_OUT}" > /dev/null 2>&1 \
+                || fail "${step}: agent-director-admin delete did not report ${id} ok: $(tr '\n' ' ' < "${AD_OUT}")"
+        fi
+    done
     n="$(_scenario_store_read "${step}" "SELECT count(*) FROM spawns WHERE instance_id = '${id}'")" || exit 1
     [[ "${n}" == 0 ]] || fail "${step}: the row is still in the store after delete: $(tr '\n' ' ' < "${AD_OUT}")"
 }

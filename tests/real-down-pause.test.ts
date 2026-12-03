@@ -27,6 +27,50 @@ function fixture(state: 'ended' | 'missing' = 'missing', proof = true) {
   return { root, down, row, live, save, run: () => runFixture('fixtures/real-case-assertions.ts', ['down', root, 'order', shim, root, down, '0', '13']) }
 }
 
+function assertDownRestart(script: string) {
+  const mark = script.indexOf('DOWN_MARK=')
+  const firstDm = script.indexOf('real_dm "${REAL_LABEL}" "order DM', mark)
+  expect(mark).toBeGreaterThan(0)
+  expect(firstDm).toBeGreaterThan(mark)
+  const beforeDm = script.slice(mark, firstDm)
+  expect(beforeDm, 'DOWN must stop then start live before the first DM')
+    .toMatch(/^stop_server\n(?:[^\n]*\n)*?start_server --live$/m)
+  expect(beforeDm, 'DOWN must not wait for a refused launch').not.toContain('real_wait_launch')
+  const accepted = script.indexOf('case_assert accepted 14', firstDm)
+  const wait = script.indexOf("wait_until 180 'relaunch was not refused while down' case_assert fault unknown-untyped 1", accepted)
+  expect(accepted).toBeGreaterThan(firstDm)
+  expect(wait, 'DOWN retains its 180 s refusal wait after acceptance and before stop').toBeGreaterThan(accepted)
+  expect(wait).toBeLessThan(script.indexOf('\nstop_server', accepted))
+}
+
+test('regression: test-32 restarts inside DOWN before intake and retains the bounded refusal wait', async () => {
+  assertDownRestart(await Bun.file(join(import.meta.dir, 'integration/test-32-fmk-real-order.sh')).text())
+})
+
+test.each(['removed-restart', 'wait-for-launch'])(
+  'test-32 DOWN restart guard rejects %s', async mutation => {
+    const script = await Bun.file(join(import.meta.dir, 'integration/test-32-fmk-real-order.sh')).text()
+    const mark = script.indexOf('DOWN_MARK='), dm = script.indexOf('real_dm "${REAL_LABEL}" "order DM', mark)
+    const boundary = script.slice(mark, dm)
+    const changed = mutation === 'removed-restart'
+      ? boundary.replace(/^stop_server\n/m, '').replace(/^start_server --live\n/m, '')
+      : boundary + 'real_wait_launch "${REAL_KEY}"\n'
+    expect(() => assertDownRestart(script.slice(0, mark) + changed + script.slice(dm))).toThrow()
+  },
+)
+
+test.each([true, false])('test-32 DOWN start-pass resume requires a refusal: fault=%s', async refused => {
+  const h = fixture('ended')
+  // The only launch in this synthetic start pass is resume; no pending-only
+  // retry or message-triggered launch is needed to satisfy the DOWN assertion.
+  writeFileSync(join(h.root, 'shim.log'), 'call\t1\t11\t1\tbun\tresume --instance-id cscb_order\n'
+    + (refused ? 'fault\t1\t11\t1\tbun\tresume * unknown-untyped 1\n' : ''))
+  const result = await h.run()
+  expect(result.code).toBe(refused ? 0 : 1)
+  if (refused) expect(result.out.join('\n')).toContain('"refused_launches":1')
+  else expect(result.err.join('\n')).toContain('unblocked native launch during DOWN interval')
+})
+
 test('regression: test-32 accepts missing only after its successful pause with the native session kept', async () => {
   const h = fixture()
   const answer = await h.run()

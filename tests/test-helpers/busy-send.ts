@@ -21,7 +21,7 @@ export async function makeBusyHarness(options: { fs?: DeliveryQueueOptions['fs']
   let read: () => Promise<GetResult | undefined> = async () => row
   let call: CoveredDeliveryStep['call'] = async (_verb, run) => run(client)
   const module = await import('../../src/covered-delivery.ts')
-  let adapter = module.createCoveredDelivery({ queue, now: clock.now, log: (_key, reason) => logs.push(reason), notify: (_key, reason) => notices.push(reason) })
+  let adapter = module.createCoveredDelivery({ queue, now: clock.now, log: (_key, reason) => logs.push(reason), info: (_key, reason) => logs.push(reason), notify: (_key, reason) => notices.push(reason) })
   const accepted = await queue.accept('alpha', injectedInput({ text: 'exact\n🙂 <tag>\tbytes' }))
   if (accepted.status !== 'accepted') throw new Error('busy fixture acceptance failed')
   const seq = accepted.seq
@@ -35,12 +35,12 @@ export async function makeBusyHarness(options: { fs?: DeliveryQueueOptions['fs']
     read(fn: typeof read) { read = fn }, call(fn: typeof call) { call = fn },
     records() { return readQueue(root) },
     intent() { return queue.item('alpha', seq)!.records.find((r): r is SubmittedRecord => r.kind === 'submitted')! },
-    resetAdapter() { adapter = module.createCoveredDelivery({ queue, now: clock.now, log: (_key, reason) => logs.push(reason), notify: (_key, reason) => notices.push(reason) }) },
+    resetAdapter() { adapter = module.createCoveredDelivery({ queue, now: clock.now, log: (_key, reason) => logs.push(reason), info: (_key, reason) => logs.push(reason), notify: (_key, reason) => notices.push(reason) }) },
     step(overrides: Partial<CoveredDeliveryStep> = {}) {
       return adapter.step({ key: 'alpha', row, item: queue.item('alpha', seq)!, part: 1, readRow: () => read(), ready: () => ready,
         client: async () => client as CoveredClient, call: (verb, run) => call(verb, run), delivered: () => { completions++ }, ...overrides })
     },
-    async restart() { await queue.stop(); queue = await makeQueue(root, { ...options, now: clock.now }); adapter = module.createCoveredDelivery({ queue, now: clock.now, log: (_key, reason) => logs.push(reason), notify: (_key, reason) => notices.push(reason) }) },
+    async restart() { await queue.stop(); queue = await makeQueue(root, { ...options, now: clock.now }); adapter = module.createCoveredDelivery({ queue, now: clock.now, log: (_key, reason) => logs.push(reason), info: (_key, reason) => logs.push(reason), notify: (_key, reason) => notices.push(reason) }) },
     async cleanup() { await queue.stop(); fs.rmSync(root, { recursive: true, force: true }) },
   }
 }

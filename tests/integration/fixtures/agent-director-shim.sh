@@ -9,9 +9,10 @@
 # HOME's agent-director client resolves first, the standard path
 # $HOME/.config/agent-director/bin/agent-director, as a regular file (the client
 # follows symlinks, so a symlink there would bypass the shim): it copies the
-# binary that was installed there beside it, as
+# installed binary's bytes (following a validated version-store link) beside it, as
 # $HOME/.config/agent-director/bin/agent-director.real, then renames the shim over
-# the standard path, so that path always holds the binary or the shim. The
+# the standard path, replacing the entry itself. The versioned target,
+# current link and layout metadata stay intact. The
 # line above is the shim's marker; scenario.sh's `check_ad_shim` checks for
 # it after every install, re-shim, swap and restore.
 #
@@ -41,9 +42,10 @@
 # shim and the real binary ($HOME/.config/agent-director/bin under the scenario
 # HOME); run as agent-director-admin, the shim writes to that same file, in
 # the bin directory beside its own admin directory, so one log holds every
-# invocation of either binary. agent-director registers hook commands that name the real binary, so
-# a process run as a hook, or one reading such a command (stub-claude.sh),
-# derives the log from that command's directory. Installs, re-shims, swaps
+# invocation of either binary. Hook commands name .real on older releases
+# and versions/<id>/agent-director on 0.19.0 and later. Hooks bypass this shim;
+# stub-claude.sh maps the versioned hook path back to this bin log for its
+# stop lines, and otherwise uses the hook command's directory. Installs, re-shims, swaps
 # and scenario 8's hide and restore move only the shim and the binary: the
 # log stays where it is and keeps every line.
 #
