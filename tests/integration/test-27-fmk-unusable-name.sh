@@ -667,7 +667,9 @@ step_no_tmux_nothing_counted() {
     done
 }
 
-# Step 3g [harness]: the human's last procedure step, the row's removal.
+# Step 3g [harness]: the helper verifies owned process exit before removing
+# the row. U already ended in the first life; any remaining labelled session
+# is ended by its real id. A covered live worker alone gets the refusal probe.
 step_delete() {
     local step="step 3g: the harness's delete"
     DELETE_MARK="$(ad_shim_mark)"

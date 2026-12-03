@@ -296,6 +296,16 @@ fire_session_end() {
 DISPLAY_CONTROL="${STUB_DIR}/stub-claude-hooks.${SESSION_ID}"
 DISPLAY_RECORD="${DISPLAY_CONTROL}.jsonl"
 DISPLAY_NEXT=0
+# Covered reconnect resumes this conversation after a keyless pause. Controls
+# belong to the conversation, so never replay its consumed prefix in a new PID.
+# The legacy route keeps its original per-process cursor and file I/O.
+DISPLAY_CURSOR="${DISPLAY_CONTROL}.cursor"
+if (( COVERED )) && [[ -n "${RESUME_SID}" && "${MODE}" == "${MODE_DISPLAYED_STATES}" && -f "${DISPLAY_CURSOR}" ]]; then
+    [[ -f "${DISPLAY_CONTROL}" ]] || exit 1
+    mapfile -t cursor_lines < "${DISPLAY_CURSOR}"
+    (( ${#cursor_lines[@]} == 1 )) && [[ "${cursor_lines[0]}" =~ ^(0|[1-9][0-9]{0,8})$ ]] || exit 1
+    DISPLAY_NEXT="${cursor_lines[0]}"
+fi
 DISPLAY_TEXT=""
 DISPLAY_TEXT_HASH=""
 # 1 between `receipt-only` and `stop`: the receipt written, Stop not yet fired.
@@ -319,10 +329,20 @@ display_controls() {
     # Consume only newline-terminated controls; an append in progress must
     # never advance DISPLAY_NEXT past a partial identity.
     while IFS= read -r command; do commands+=("${command}"); done < "${DISPLAY_CONTROL}"
+    if (( ${COVERED:-0} )); then
+        (( DISPLAY_NEXT <= ${#commands[@]} )) || exit 1
+    fi
     while (( DISPLAY_NEXT < ${#commands[@]} )); do
         index="${DISPLAY_NEXT}"
         DISPLAY_NEXT=$(( DISPLAY_NEXT + 1 ))
         command="${commands[index]}"
+        if (( ${COVERED:-0} )); then
+            # Publish consumption before a hook can expose waiting and permit
+            # conditional pause. Atomic replacement retains a complete cursor
+            # even when SIGTERM lands here; receipt proof still needs its record.
+            printf '%s\n' "${DISPLAY_NEXT}" > "${DISPLAY_CURSOR}.$$" &&
+                mv -f -- "${DISPLAY_CURSOR}.$$" "${DISPLAY_CURSOR}" || exit 1
+        fi
         case "${command}" in
             subagent)
                 DISPLAY_AGENT_ID="fixture-background-subagent"
@@ -433,8 +453,9 @@ DEFAULT_PENDING_GRACE_S=60
 # The re-fire's period, in milliseconds.
 REFIRE_PERIOD_MS=2000
 
-# The program the first registered SessionStart entry names: the status
-# reads run it, and its directory holds the shim's log in an fmk HOME.
+# The program the first registered SessionStart entry names: status reads
+# run it directly. write_stop_line maps its versioned or older path to the
+# fmk shim log; a versioned executable's own directory holds no shim log.
 STATUS_BIN="${START_HOOKS[1]:-}"
 STATUS_OUT="${TMPDIR:-/tmp}/stub-claude-status-$$"
 REFIRE_ON=0
@@ -488,7 +509,11 @@ write_stop_line() {
     printf -v line 'stop\t%s\t%s\t%s\t%s\t%s' \
         "${EPOCHREALTIME/,/.}" "$$" "${PPID}" "${parent}" "${words}"
     log=""
-    if [[ "${STATUS_BIN}" == */* ]]; then
+    # Versioned AD captures its immutable executable in hook commands. The
+    # harness log still lives beside the entry shim in bin/.
+    if [[ "${STATUS_BIN}" =~ ^(.*/\.config/agent-director)/versions/[0-9a-f]{64}/agent-director$ ]]; then
+        log="${BASH_REMATCH[1]}/bin/agent-director-shim.log"
+    elif [[ "${STATUS_BIN}" == */* ]]; then
         log="${STATUS_BIN%/*}/agent-director-shim.log"
     fi
     if [[ -n "${log}" && -f "${log}" ]] \
