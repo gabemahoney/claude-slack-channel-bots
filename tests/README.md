@@ -502,7 +502,7 @@ tests/
                                    # within 3,000 ms of its pre-send monotonic timestamp; exactly 1,000 items remain outstanding with no typing, receipts or model calls
     test-32-fmk-real-order.sh      # real Claude: start-pass refusal while down, queued FIFO/faults/restart, 20-DM and strict/open thread-selected latency at 100,000 threads with two personas
     test-33-fmk-real-keys.sh       # swallowed text/Enter, repeated misses, unknown outcomes and 5,000-byte multipart recovery
-    test-34-fmk-real-compact.sh    # explicit /compact on every gate run proves post-compaction delivery with ordered exact receipts
+    test-34-fmk-real-compact.sh    # coverage-aware /compact with SessionStart proof on every gate run, then ordered exact receipts
     test-35-fmk-real-restarts.sh   # restart, resume, new conversation and markerless upgrade replacement
     test-36-fmk-real-crash.sh      # server SIGKILL between text and Enter, then durable recovery
     test-37-fmk-real-mcp.sh        # server restart, test-only MCP drop, deferred reconnect and an occupied draft; failure logs retain redacted recorded AD calls
@@ -971,7 +971,7 @@ AC106 `at-least-one-duplicate`; test 39's last receipt check re-polls
 until the typed copy reaches the transcript; the `--` form would fail at once
 on 1 before then.
 
-Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials verify later exact receipts and durable queue progress; no pane or native compaction marker establishes lifecycle state. Diagnostics omit pane text.
+Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials use the [coverage-aware trigger and hook proof](#explicit-compact-trials) before verifying later exact receipts and durable queue progress. AD supplies lifecycle state; diagnostics omit pane text.
 
 `fixtures/transcript-receipts.ts` loads the installed tarball's
 `src/delivery-receipt.ts` parser and exact matcher. It correlates a persona's
@@ -1157,7 +1157,7 @@ rewrite, with one `fault` log line per application.
 | `unknown-typed` | Run the binary, then answer the captured unresponsive envelope |
 | `unknown-untyped` | Answer that envelope without running the binary |
 
-Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials verify later exact receipts and durable queue progress; no pane or native compaction marker establishes lifecycle state. Diagnostics omit pane text.
+Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials use the [coverage-aware trigger and hook proof](#explicit-compact-trials) before verifying later exact receipts and durable queue progress. AD supplies lifecycle state; diagnostics omit pane text.
 
 Test 32 installs counted `unknown-untyped` spawn/resume faults before pausing
 the bot, records the DOWN baseline, then restarts the server so the start
@@ -1645,11 +1645,54 @@ on again. `docs/migration.md` describes the operator procedure. Measured script
 durations belong in `tests/ci-durations.tsv` after an actual run; this
 inventory alone establishes no gate/full-CI or heavy verdict or duration.
 
+#### Explicit `/compact` trials
+
+Test 34 reads AD `get.busy_send`: `covered` calls
+`real_type_agent_command <key> /compact`; `not_covered` (including an absent
+field on AD 0.18.8) keeps the original AD `send-keys` call. Unknown coverage
+fails the scenario.
+
+The helper in `integration/lib/real-scenario.sh` waits up to
+`REAL_COMPACT_WAIT_S` (120 s) for AD `waiting`, zero `delivery.held_count`,
+`handover_count` and `awaiting_turn_start`, and no `delivery.startup_wait`.
+When confirmations are present, state must be confirmed with a confirmation
+time and no uncertainty reason. It refuses a set `TMUX`, a foreign
+`TMUX_TMPDIR` or row socket, blank input and control characters.
+
+On the scenario server it matches the exact session name, verifies the
+five-field `@ad_owner` against the session ID, instance and scenario store,
+and selects exactly one pane with the launch token and its own pane ID in
+`@ad_pane`. It types literal keys and Enter, reading only ownership metadata.
+This is a test harness action; it cannot serialize with AD hand-overs.
+
+Before launching Claude, `real_install_compact_hook` appends a test-owned
+SessionStart hook with matcher `compact` to the isolated scenario HOME’s
+`.claude/settings.json`. The hook logs its JSON payload in
+`$SCENARIO_ROOT/compact-session-start.jsonl`. Both coverage branches wait up
+to 120 s for a payload with `source: "compact"` and the expected session ID,
+and for an additional applied AD `ad.hook.fired` SessionStart for that
+instance and session after the pre-trigger baseline.
+
+User hooks run before AD’s hook, so the payload alone cannot establish that
+AD received SessionStart. Test 34 disables automatic reply reminders with
+`stop_hook_bootstrap: false` in its scenario config. No DM is submitted
+between the trigger and both observations. The original three DMs, four total exact receipts and launch
+assertion follow the proof wait. This proves compaction and later delivery;
+it does not claim delivery during the compaction window. Pane contents and
+native terminal markers supply no evidence.
+
+The no-model controls in `fmk-source-audit.test.ts` execute extracted shell
+code with inert AD and tmux functions. They cover routing, ownership and
+drained-idle refusals, the hook payload and AD report-in wait, mutations that
+remove guards, and the integration-wide ban on slash/bang AD sends outside
+`not_covered` branches. Real-Claude runs on both AD versions remain the
+integration check.
+
 ### Codex gate and heavy AI
 
 `tests/integration/test-41-fmk-real-codex.sh` is the final D1 gate implementation, discovered by `/ci`. It drives the installed packed wrapper, queue, preparation, engine and Codex receipt matcher through `tests/real-agent/codex-delivery.ts`, with injected persona readings and the existing agent-director shim. It starts no CSCB server or MCP session, passes no home/store override, and launches no production Codex persona. The tag description in `AGENTS.md` and first prompt includes D1's exact sentence: “In this test there is no reply tool; answer only as the test's instructions say.” Fixed product notices and certified fixtures remain unchanged.
 
-Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials verify later exact receipts and durable queue progress; no pane or native compaction marker establishes lifecycle state. Diagnostics omit pane text.
+Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials use the [coverage-aware trigger and hook proof](#explicit-compact-trials) before verifying later exact receipts and durable queue progress. AD supplies lifecycle state; diagnostics omit pane text.
 
 The five additional heavy scripts live under `tests/real-agent/`, outside `/ci` discovery. `codex-ai-scenario.sh` sources the shared scenario guards, validates the selected model and explicit independent trial 1–3, then calls the same D1 driver. The default full selection in `scripts/real-agent-matrix.ts` executes all five at three trials each alongside 58 Claude invocations, 73 invocations total, and requires the host login/model too.
 
@@ -1698,7 +1741,7 @@ Pending observations retain the 180 s bound, measured from the durable send for 
 
 Each trial emits exactly one `duplicates:` line, `tokens:` with input/output/cache-read/cache-creation counts, `recorded: codex-model <name>`, `recorded: codex-completed true` and `recorded: codex-auth-symlink true`. The coordinator validates native version, actual model, completion, usage and trial identity, records `job-codex.json`, and includes observed duplicate/token totals on failure too. Bounded polls use 120 s ordinarily, 180 s for delivery/completion and 300 s for launch; no unchanged automatic paid retry is permitted.
 
-Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials verify later exact receipts and durable queue progress; no pane or native compaction marker establishes lifecycle state. Diagnostics omit pane text.
+Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials use the [coverage-aware trigger and hook proof](#explicit-compact-trials) before verifying later exact receipts and durable queue progress. AD supplies lifecycle state; diagnostics omit pane text.
 
 Codex fixtures verify exact receipt matching independently of AD readiness and typed refusals. Native composer ownership and soft-wrap presentation are not CSCB contracts.
 
