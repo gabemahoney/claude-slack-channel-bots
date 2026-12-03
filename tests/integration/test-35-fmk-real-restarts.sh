@@ -28,11 +28,25 @@ for mode in restart resume fresh upgrade; do
             || fail 'resume confirmation did not preserve reviewed bytes and applied configuration'
     fi
     # Block a pending head so the lifecycle transition really is mid-queue.
+RESTART_COVERAGE="$(real_busy_send "${REAL_KEY}")" || exit 1
+case "${RESTART_COVERAGE}" in
+    covered)
+        FAULT_MARK="$(ad_shim_mark)"
+        real_fault send-keys send_mode=wait_turn cant-send=held_count 2
+        ;;
+    not_covered)
     real_fault send-keys no_enter swallow 1
+        ;;
+esac
     for n in {1..3}; do real_dm "${REAL_LABEL}" "${mode} item ${n}"; done
     MODE_COUNT=$((MODE_COUNT+1))
     wait_until 180 'lifecycle items not accepted' case_assert accepted "$((COUNT+3))"
+    if [[ "${RESTART_COVERAGE}" == covered ]]; then
+        wait_until 180 'this lifecycle head refusal not consumed' case_assert covered-refusal-fault "${FAULT_MARK}" 1
+        wait_until 180 'old covered head fault not consumed' case_assert fault cant-send=held_count "${MODE_COUNT}"
+    else
     wait_until 180 'old head fault not consumed' case_assert no-enter-fault "${MODE_COUNT}"
+    fi
     case_assert open "$((COUNT+1))"
     OLD_SESSION="$(real_ad get --instance-id "$(real_instance "${REAL_KEY}")" | jq -r .session_id)"
     [[ -n "${OLD_SESSION}" && "${OLD_SESSION}" != null ]] || fail 'old conversation was not reported by AD'

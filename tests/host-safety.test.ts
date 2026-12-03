@@ -1716,7 +1716,10 @@ const CODEX_IMPORT_GRAPH: Record<string, readonly string[]> = {
   'tests/real-agent/codex-gate.ts': ['../integration/fixtures/transcript-receipts.ts', './codex-evidence.ts', './codex-ai.ts'],
   'tests/real-agent/codex-crash-barrier.ts': [],
   'tests/real-agent/ai-fixture-audit.ts': [],
-  'tests/integration/fixtures/transcript-receipts.ts': [],
+  'tests/integration/fixtures/transcript-receipts.ts': ['../../fixtures/claude-covered-versions.ts'],
+  'tests/integration/fixtures/downgrade-set-aside.ts': [],
+  'tests/integration/fixtures/downgrade-covered-limit.ts': [],
+  'tests/fixtures/claude-covered-versions.ts': [],
   'src/codex-config-keys.ts': [],
 }
 
@@ -3232,7 +3235,8 @@ describe('Codex executable inventory and import safety', () => {
     }
     expect(audit(source)).toEqual([])
     // The sole runtime edge is already checked transitively above.
-    expect(CODEX_IMPORT_GRAPH['tests/integration/fixtures/transcript-receipts.ts']).toEqual([])
+    expect(CODEX_IMPORT_GRAPH['tests/integration/fixtures/transcript-receipts.ts']).toEqual(['../../fixtures/claude-covered-versions.ts'])
+    expect(CODEX_IMPORT_GRAPH['tests/fixtures/claude-covered-versions.ts']).toEqual([])
     for (const changed of [source.replace('import type', 'import'),
       source.replace('if (import.meta.main)', 'if (true)'),
       source.replace('if (import.meta.main)', 'if (!import.meta.main)'),

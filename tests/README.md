@@ -501,10 +501,13 @@ tests/
     test-31-fmk-ack-burst.sh # /, exclusive performance guard; isolated test-1 + test-31 --exclusive scheduler job; fmk mode: explicit membership/readiness before 1,000 concurrent Slack events for one silent stub persona, every actual WebSocket ACK
                                    # within 3,000 ms of its pre-send monotonic timestamp; exactly 1,000 items remain outstanding with no typing, receipts or model calls
     test-32-fmk-real-order.sh      # real Claude: start-pass refusal while down, queued FIFO/faults/restart, 20-DM and strict/open thread-selected latency at 100,000 threads with two personas
-    test-33-fmk-real-keys.sh       # swallowed text/Enter, repeated misses, unknown outcomes and 5,000-byte multipart recovery
+    test-33-fmk-real-keys.sh       # swallowed text/Enter, repeated misses, unknown outcomes and 5,000-byte multipart recovery;
+                                   # covered unknown-untyped: lookup then identical-pair repeat, one receipt, no blocked notice/duplicates, FIFO follow-up
     test-34-fmk-real-compact.sh    # coverage-aware /compact with SessionStart proof on every gate run, then ordered exact receipts
     test-35-fmk-real-restarts.sh   # restart, resume, new conversation and markerless upgrade replacement
-    test-36-fmk-real-crash.sh      # server SIGKILL between text and Enter, then durable recovery
+    test-36-fmk-real-crash.sh      # server SIGKILL during input, then wait for a new open Slack socket before the next DM;
+                                   # durable recovery; covered delayed children may repeat
+                                   # the original pair/bytes after restart lookup, with one delivery and no duplicate take-in
     test-37-fmk-real-mcp.sh        # server restart, test-only MCP drop, deferred reconnect and an occupied draft; failure logs retain redacted recorded AD calls
     test-38-fmk-real-cron.sh       # three down-persona fires in order, fire-time timestamps and non-loopback bind
     test-39-fmk-real-fidelity.sh   # Unicode body/attribute rewrites, NFD attachment/display names, paste frames, 850/1,400/1,900-byte bodies; exact receipts, no retype (a send AD refused inside its attempt's window typed nothing), one take-in per part
@@ -550,7 +553,7 @@ tests/
     test-66-shared-channel-recovery-own-post.sh # shared mode, phases 12–18: unresolved posts, FIFO, lookup deadlines, leave and ambiguous roots
     test-67-shared-channel-recovery-identity-repair.sh # shared mode, phases 19–29: chunks, identity resets, crash recovery, restoration and replacement
     test-68-fmk-busy-send.sh       # packed queue/engine: actual legacy text/Enter and receipts on uncovered launches; synthetic covered custody,
-                                   # safe fallback after a fresh get, held-to-Final and unknown lookup recovery without resend, unsupported-client reconnect fallback;
+                                   # safe fallback after a fresh get, held-to-Final, same-pair unknown recovery and bounded lookup-only hold, unsupported-client reconnect fallback;
                                    # native stub receipt counts reject accidental covered input; no native E2 transport or conditional reconnect proof
     test-69-fmk-abandon-head.sh    # real server/CLI with stub agents: abandon a blocked threaded Slack or interject head by logged ts,
                                    # exact refusals, original-conversation/destination notices, retained journal bytes and successor delivery
@@ -1146,13 +1149,24 @@ watchdog and lock controls prove no native result.
 
 The shim reads `agent-director-shim.faults` beside its log on every call,
 without fault environment variables. Each line is
-`<verb> <match> <action> <count>`; matching forms include `*`, `key=Enter`
-and `no_enter`. Rules are consumed by count under a stable lock and an atomic
-rewrite, with one `fault` log line per application.
+`<verb> <match> <action> <count> [<instance>:<ts>]`. Matchers are `*`,
+`key=Enter`, `no_enter`, `send_mode=wait_turn` (the actual `--send-mode`
+argument) and `instance=<id>` (the actual `--instance-id` argument).
+The optional target is for `send-keys` only: it binds the instance and the
+Slack message's six-decimal timestamp in the channel header. An Enter-only
+call uses that instance's last text header. Rules are consumed by count under
+a stable lock and an atomic rewrite, with one `fault` log line per application.
+
+Read the row's `busy_send` with `real_busy_send` immediately before each fault
+step. Route `covered` to `send_mode=wait_turn`; `key=Enter` and `no_enter`
+match only the uncovered two-call path. An absent field means `not_covered`;
+an unknown value fails. Every leg must prove its own fault was consumed before
+recovery or delivery can complete. A covered leg never skips that proof.
 
 | Action | Effect |
 |---|---|
 | `swallow` | Return success without running the binary |
+| `cant-send=held_count` / `cant-send=held_bytes` | Return AD `ErrCantSend` on stderr, exit 1, without running the binary; resend-safe with a new request id. Other reasons exit 70. |
 | `delay=3000` | Delay the real call by the given milliseconds |
 | `unknown-typed` | Run the binary, then answer the captured unresponsive envelope |
 | `unknown-untyped` | Answer that envelope without running the binary |

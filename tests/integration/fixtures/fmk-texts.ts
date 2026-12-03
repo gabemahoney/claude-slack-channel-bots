@@ -1447,7 +1447,7 @@
  * opens no socket, reads no token and writes no file but the private copy of
  * the shared record that `readSharedConfiguration` reads and removes.
  */
-import { existsSync, readFileSync, openSync, closeSync, fstatSync, readSync, constants, readdirSync, copyFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync, openSync, closeSync, fstatSync, readSync, constants, readdirSync, copyFileSync, mkdtempSync, rmSync, opendirSync, lstatSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -5198,6 +5198,39 @@ function sharedLogPaths(path: string): string[] {
   evidenceAssert(paths.length > 0 && paths.length <= 32 && paths.includes(path), 'missing or excessive diagnostic rotations')
   return paths
 }
+/** Validate the HOME root before enumeration, then inspect only exact submitted
+ * filenames in direct project directories. Never traverse project contents. */
+function sharedCoveredTranscriptPaths(home: string, sessions: ReadonlySet<string>): string[] {
+  const limit = 256, root = resolve(home, '.claude', 'projects'), paths: string[] = []
+  let directory: ReturnType<typeof opendirSync> | undefined
+  try {
+    if (sessions.size > limit || [...sessions].some(session => !session || basename(session) !== session || /[\\\0]/.test(session))) throw new Error()
+    let actualRoot: string
+    try { actualRoot = realpathSync(root) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error }
+    if (actualRoot !== join(realpathSync(home), '.claude', 'projects')) throw new Error()
+    directory = opendirSync(root)
+    let visited = 0
+    for (let project = directory.readSync(); project; project = directory.readSync()) {
+      if (++visited > limit) throw new Error()
+      if (!project.isDirectory()) continue
+      for (const session of sessions) {
+        const path = join(root, project.name, session + '.jsonl')
+        let stat: ReturnType<typeof lstatSync>
+        try { stat = lstatSync(path) }
+        catch (error) {
+          if (['ENOENT', 'ENOTDIR', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) continue
+          throw error
+        }
+        if (!stat.isFile()) continue
+        if (paths.length >= limit) throw new Error()
+        paths.push(path)
+      }
+    }
+    return paths
+  } catch { throw new PrinterFailure('missing, unsafe or excessive covered transcript discovery', PRINTER_FAIL_EXIT) }
+  finally { directory?.closeSync() }
+}
 async function sharedReceiptView(context: EntryContext, key: string, log: string, rows: SharedQueueRecord[],
   readTranscript?: (path: string, logs: string[]) => Promise<string>) {
   const worker = await context.readWorkerEvidence(key)
@@ -5206,7 +5239,7 @@ async function sharedReceiptView(context: EntryContext, key: string, log: string
     parseDeliveryTranscriptRecord: await packageFunction<typeof import('../../../src/delivery-receipt.ts').parseDeliveryTranscriptRecord>(context, 'delivery-receipt.ts', 'parseDeliveryTranscriptRecord'),
     receiptTextMatches: await packageFunction<typeof import('../../../src/delivery-receipt.ts').receiptTextMatches>(context, 'delivery-receipt.ts', 'receiptTextMatches'),
   }
-  const { personaTranscripts } = await import('./transcript-receipts.ts')
+  const { personaTranscripts, receiptTakes, coveredPart, durableCoveredReceipt } = await import('./transcript-receipts.ts')
   const logs = sharedLogPaths(log).flatMap(path => sharedLines(path))
   const paths = [...new Set(rows.flatMap(r => r.kind === 'sent' && !('unknown_outcome' in r) && r.transcript_path ? [r.transcript_path] : []))]
   // AD can publish a transcript reference after the attempt. The existing
@@ -5219,30 +5252,79 @@ async function sharedReceiptView(context: EntryContext, key: string, log: string
   }
   evidenceAssert(paths.length <= 256, 'excessive transcript paths')
   // Bound the actual reads, not merely a stat before an unbounded second read.
-  // Transcript classification/text/UUID stay exclusively with the production
-  // parser; the existing evidence adapter supplies persona/session ownership.
+  // Native classification/text/UUID stay with the production parser;
+  // covered take-ins use the shared audit below. Both retain session ownership.
   const captured: import('./transcript-receipts.ts').TranscriptEntry[] = []
-  for (const path of paths) {
+  const capture = (path: string, bytes: string, target: typeof captured) => {
     let offset = 0
-    const bytes = readTranscript ? await readTranscript(path, logs) : sharedEvidenceBytes(path)
     for (const line of bytes.slice(0, bytes.lastIndexOf('\n') + 1).split('\n')) {
       if (line) {
         const value = sharedParseJSON(line)
         const parsed = adapters.parseDeliveryTranscriptRecord('claude', value)
-        captured.push({ path, offset, value, at: typeof value.timestamp === 'number' ? value.timestamp : Date.parse(value.timestamp ?? ''), ...parsed })
+        target.push({ path, offset, value, at: typeof value.timestamp === 'number' ? value.timestamp : Date.parse(value.timestamp ?? ''), ...parsed })
       }
       offset += Buffer.byteLength(line) + 1
     }
   }
+  for (const path of paths) capture(path, readTranscript ? await readTranscript(path, logs) : sharedEvidenceBytes(path), captured)
   const entries = personaTranscripts(key, rows, logs, captured)
     .filter(r => r.kind === 'take-in' && r.text !== undefined)
+  // Covered discovery is separate: adding it must not broaden or restrict
+  // the existing native-path branch. An AD receipt alone owns no transcript.
+  const submittedSessions = new Set(rows.flatMap(r => r.kind === 'submitted' && r.instance_id === `cscb_${key}` &&
+    !rows.some(other => other.kind === 'refused' && other.seq === r.seq && other.attempt === r.attempt) ? [r.session_id] : []))
+  const coveredCaptured: typeof captured = []
+  const home = process.env['HOME']
+  if (submittedSessions.size && home) {
+    for (const path of sharedCoveredTranscriptPaths(home, submittedSessions)) capture(path,
+      readTranscript ? await readTranscript(path, logs) : await sharedInjectedTranscriptBytes(path, key, rows, logs), coveredCaptured)
+  }
+  const coveredTakes = receiptTakes(personaTranscripts(key, rows, logs, coveredCaptured))
+    .filter(e => e.kind === 'covered-take-in')
+    .sort((a, b) => a.at - b.at || a.path.localeCompare(b.path) || a.offset - b.offset)
+  const usedCovered = new Set<number>()
+  let previousCovered = -1
   const accepted = sharedAccepts(rows)
+  const coveredReceipts = new Map<string, { part: number; at: number; receipt: unknown; transcript: any }>()
+  const coveredJobs = accepted.flatMap(item => {
+    const fixed = rows.filter((r): r is import('../../../src/delivery-queue.ts').FixedRecord => r.kind === 'fixed' && r.seq === item.seq)
+    evidenceAssert(fixed.length <= 1, 'conflicting fixed parts')
+    return (fixed[0]?.parts ?? []).flatMap((text, index) => rows.flatMap(receipt => {
+      if (receipt.kind !== 'delivered' || receipt.seq !== item.seq || receipt.part !== index + 1 ||
+        !coveredPart(rows, item.seq, index + 1, receipt)) return []
+      const intents = rows.filter(r => r.kind === 'submitted' && r.seq === item.seq && r.part === index + 1 &&
+        r.instance_id === `cscb_${key}` && r.delivery_request_id === receipt.receipt.uuid && Number.isFinite(r.at) &&
+        !rows.some(other => other.kind === 'refused' && other.seq === r.seq && other.attempt === r.attempt))
+      return intents.map(intent => ({ item, text, receipt, intent }))
+    }))
+  }).sort((a, b) => a.intent.at - b.intent.at || a.item.seq - b.item.seq || a.receipt.part - b.receipt.part)
+  // Each exact batch slot is credited once, in intent time then acceptance/part
+  // order within a hand-over. Holds can put intent order ahead of lower seqs.
+  for (const { item, text, receipt, intent } of coveredJobs) {
+    const id = `${item.seq}:${receipt.part}`
+    if (coveredReceipts.has(id) || receipt.at < item.received_at) continue
+    const slot = coveredTakes.findIndex((e, i) => i > previousCovered && !usedCovered.has(i) && e.text === text &&
+      e.at >= item.received_at && durableCoveredReceipt(rows.filter(r => r.kind !== 'submitted' ||
+        r.seq !== item.seq || r.part !== receipt.part || r === intent), key, receipt, e))
+    if (slot < 0) continue
+    usedCovered.add(slot); previousCovered = slot
+    const entry = coveredTakes[slot]!
+    coveredReceipts.set(id, { part: receipt.part, at: receipt.at, receipt: receipt.receipt,
+      transcript: { path: entry.path, offset: entry.offset, uuid: entry.value?.uuid, at: entry.at, session_id: entry.value.sessionId } })
+  }
   const items = accepted.map(item => {
     const fixed = rows.filter((r): r is import('../../../src/delivery-queue.ts').FixedRecord => r.kind === 'fixed' && r.seq === item.seq)
     evidenceAssert(fixed.length <= 1, 'conflicting fixed parts')
     const parts = fixed[0]?.parts ?? []
     const received = parts.flatMap((text, index) => {
       const matches = rows.filter((r): r is import('../../../src/delivery-queue.ts').DeliveredRecord => r.kind === 'delivered' && r.seq === item.seq && r.part === index + 1)
+      if (coveredPart(rows, item.seq, index + 1, matches[0])) {
+        const receipt = coveredReceipts.get(`${item.seq}:${index + 1}`)
+        if (receipt) return [receipt]
+        // A covered part without a bound transcript may still have the
+        // stub's independent request/take-in/receipt proof below.
+        if (worker.row.busy_send !== 'covered') return []
+      }
       if (worker.row.busy_send === 'covered') {
         const receipt = matches.find(r => r.at >= item.received_at && coveredPartCompletion(worker.row, rows, worker.hooks, r, text) !== undefined)
         if (!receipt) return []
@@ -5286,7 +5368,7 @@ const sharedQueueReceipts: Entry = {
     // exact receipt proof before allowing a historical item to complete.
     for (const item of accepted) if (!currentSeqs.has(item.seq)) {
       const proof = items.find(r => r.seq === item.seq)!
-      evidenceAssert(proof.complete, 'archived item lacks complete observed receipts')
+      evidenceAssert(proof.complete, `archived item lacks complete observed receipts seq=${item.seq} part=${Array.from({ length: proof.parts }, (_, i) => i + 1).find(part => !proof.receipts.some(r => r.part === part)) ?? 0}`)
       const marker = current.find(r => r.kind === 'accepted' && 'compact' in r && r.compact === 'key' && r.seq === item.seq)
       const allocated = current.some(r => r.kind === 'accepted' && 'compact' in r && r.compact === 'allocation' && r.seq >= item.seq)
       const deliveredAt = Math.max(...proof.receipts.map(r => r.at))
@@ -5297,7 +5379,7 @@ const sharedQueueReceipts: Entry = {
         : deliveredAt - item.received_at >= (keyKeepMs as number) ? !marker && allocated
         : marker && 'key' in marker && 'delivered_at' in marker && isDeepStrictEqual(marker.key, item.key) &&
           marker.received_at === item.received_at && marker.delivered_at === deliveredAt
-      evidenceAssert(retained, 'archived item lacks matching live compaction evidence')
+      evidenceAssert(retained, `archived item lacks matching live compaction evidence seq=${item.seq}`)
     }
     const progress = items.filter(r => originals.some(a => a.seq === r.seq)).reduce((n, r) => n + r.receipted_parts, 0)
     const pending = items.filter(r => !r.complete)
@@ -5534,7 +5616,7 @@ const sharedInjectedExpectedParts: Entry = {
     return JSON.stringify(build({ user, ts, text }))
   },
 }
-/** Shared-mode stubs keep transcripts in the container HOME, separate from
+/** Shared scenarios keep transcripts in the container HOME, separate from
  * SCENARIO_ROOT. The existing adapter owns project/session identity; this
  * reader adds the exact HOME layout and descriptor safety before reading. */
 async function sharedInjectedTranscriptBytes(path: string, key: string, rows: SharedQueueRecord[], logs: string[]): Promise<string> {
@@ -5548,7 +5630,7 @@ async function sharedInjectedTranscriptBytes(path: string, key: string, rows: Sh
     const { personaTranscripts } = await import('./transcript-receipts.ts')
     // A metadata-only candidate uses the adapter's established attempt/log
     // binding. The actual parsed record still passes that adapter below.
-    if (personaTranscripts(key, rows, logs, [{ path, offset: 0, at: 0, kind: 'other', value: {} }]).length !== 1) throw new Error()
+    if (personaTranscripts(key, rows, logs, [{ path, offset: 0, at: 0, kind: 'other', value: { sessionId: basename(path, '.jsonl') } }]).length !== 1) throw new Error()
     fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW)
     const stat = fstatSync(fd)
     if (!stat.isFile() || stat.size > SHARED_EVIDENCE_BYTES) throw new Error()
