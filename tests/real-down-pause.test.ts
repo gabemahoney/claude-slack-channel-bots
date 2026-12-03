@@ -1,4 +1,4 @@
-/** Synthetic test-32 DOWN evidence; no native agent or credentials. */
+/** Synthetic DOWN evidence and test-36 socket ordering; no native agent or credentials. */
 import { afterEach, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -8,6 +8,43 @@ import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
+
+function assertCrashSocketWait(script: string) {
+  const kill = script.indexOf('kill -KILL "${CRASH_PID}"')
+  const baseline = script.indexOf('DOWN_SOCKETS="$(case_assert socket-tickets "${SCENARIO_SLACK_RECORD}" "${REAL_LABEL}")"')
+  expect(baseline, 'test-36 needs a pre-kill socket baseline').toBeGreaterThan(0)
+  expect(baseline, 'test-36 socket baseline must precede SIGKILL').toBeLessThan(kill)
+  const restart = script.indexOf('start_server --live', kill)
+  const launch = script.indexOf('real_wait_launch "${REAL_KEY}"', restart)
+  const dm = script.indexOf('real_dm "${REAL_LABEL}"', launch)
+  expect(restart).toBeGreaterThan(kill)
+  expect(launch).toBeGreaterThan(restart)
+  expect(dm).toBeGreaterThan(launch)
+  expect(script.slice(launch, dm), 'test-36 must wait for a new open socket before the post-restart DM')
+    .toMatch(/^wait_until 60 '[^'\n]+' case_assert socket-reopened "\$\{SCENARIO_SLACK_RECORD\}" "\$\{REAL_LABEL\}" "\$\{DOWN_SOCKETS\}"$/m)
+}
+
+test('test-36 waits for its restarted Slack socket before pushing the next DM', async () => {
+  assertCrashSocketWait(await Bun.file(join(import.meta.dir, 'integration/test-36-fmk-real-crash.sh')).text())
+})
+
+test.each(['no-baseline', 'late-baseline', 'no-wait', 'late-wait', 'wrong-label', 'wrong-baseline'])(
+  'test-36 socket restart guard rejects %s', async mutation => {
+    const script = await Bun.file(join(import.meta.dir, 'integration/test-36-fmk-real-crash.sh')).text()
+    const baseline = script.split('\n').find(line => line.startsWith('DOWN_SOCKETS='))!
+    const wait = script.split('\n').find(line => line.includes('case_assert socket-reopened'))!
+    expect(baseline).toBeDefined(); expect(wait).toBeDefined()
+    let changed = script
+    if(mutation==='no-baseline') changed=script.replace(baseline+'\n','')
+    if(mutation==='late-baseline') changed=script.replace(baseline+'\n','').replace('kill -KILL "${CRASH_PID}"','kill -KILL "${CRASH_PID}"\n'+baseline)
+    if(mutation==='no-wait') changed=script.replace(wait+'\n','')
+    if(mutation==='late-wait') changed=script.replace(wait+'\n','').replace('real_dm "${REAL_LABEL}" \'after crash queued item\'',
+      'real_dm "${REAL_LABEL}" \'after crash queued item\'\n'+wait)
+    if(mutation==='wrong-label') changed=script.replace(wait,wait.replace('"${REAL_LABEL}"','"other-label"'))
+    if(mutation==='wrong-baseline') changed=script.replace(wait,wait.replace('"${DOWN_SOCKETS}"','"[]"'))
+    expect(()=>assertCrashSocketWait(changed)).toThrow()
+  },
+)
 
 function fixture(state: 'ended' | 'missing' = 'missing', proof = true) {
   const root = mkdtempSync(join(tmpdir(), 'down-pause-')); roots.push(root)
@@ -26,6 +63,50 @@ function fixture(state: 'ended' | 'missing' = 'missing', proof = true) {
   writeFileSync(shim, 'call\t1\t11\t1\tbun\tresume --instance-id cscb_order\nfault\t1\t11\t1\tbun\tresume * unknown-untyped 1\n')
   return { root, down, row, live, save, run: () => runFixture('fixtures/real-case-assertions.ts', ['down', root, 'order', shim, root, down, '0', '13']) }
 }
+
+function assertDownRestart(script: string) {
+  const mark = script.indexOf('DOWN_MARK=')
+  const firstDm = script.indexOf('real_dm "${REAL_LABEL}" "order DM', mark)
+  expect(mark).toBeGreaterThan(0)
+  expect(firstDm).toBeGreaterThan(mark)
+  const beforeDm = script.slice(mark, firstDm)
+  expect(beforeDm, 'DOWN must stop then start live before the first DM')
+    .toMatch(/^stop_server\n(?:[^\n]*\n)*?start_server --live$/m)
+  expect(beforeDm, 'DOWN must not wait for a refused launch').not.toContain('real_wait_launch')
+  const accepted = script.indexOf('case_assert accepted 14', firstDm)
+  const wait = script.indexOf("wait_until 180 'relaunch was not refused while down' case_assert fault unknown-untyped 1", accepted)
+  expect(accepted).toBeGreaterThan(firstDm)
+  expect(wait, 'DOWN retains its 180 s refusal wait after acceptance and before stop').toBeGreaterThan(accepted)
+  expect(wait).toBeLessThan(script.indexOf('\nstop_server', accepted))
+}
+
+test('regression: test-32 restarts inside DOWN before intake and retains the bounded refusal wait', async () => {
+  assertDownRestart(await Bun.file(join(import.meta.dir, 'integration/test-32-fmk-real-order.sh')).text())
+})
+
+test.each(['removed-restart', 'wait-for-launch'])(
+  'test-32 DOWN restart guard rejects %s', async mutation => {
+    const script = await Bun.file(join(import.meta.dir, 'integration/test-32-fmk-real-order.sh')).text()
+    const mark = script.indexOf('DOWN_MARK='), dm = script.indexOf('real_dm "${REAL_LABEL}" "order DM', mark)
+    const boundary = script.slice(mark, dm)
+    const changed = mutation === 'removed-restart'
+      ? boundary.replace(/^stop_server\n/m, '').replace(/^start_server --live\n/m, '')
+      : boundary + 'real_wait_launch "${REAL_KEY}"\n'
+    expect(() => assertDownRestart(script.slice(0, mark) + changed + script.slice(dm))).toThrow()
+  },
+)
+
+test.each([true, false])('test-32 DOWN start-pass resume requires a refusal: fault=%s', async refused => {
+  const h = fixture('ended')
+  // The only launch in this synthetic start pass is resume; no pending-only
+  // retry or message-triggered launch is needed to satisfy the DOWN assertion.
+  writeFileSync(join(h.root, 'shim.log'), 'call\t1\t11\t1\tbun\tresume --instance-id cscb_order\n'
+    + (refused ? 'fault\t1\t11\t1\tbun\tresume * unknown-untyped 1\n' : ''))
+  const result = await h.run()
+  expect(result.code).toBe(refused ? 0 : 1)
+  if (refused) expect(result.out.join('\n')).toContain('"refused_launches":1')
+  else expect(result.err.join('\n')).toContain('unblocked native launch during DOWN interval')
+})
 
 test('regression: test-32 accepts missing only after its successful pause with the native session kept', async () => {
   const h = fixture()

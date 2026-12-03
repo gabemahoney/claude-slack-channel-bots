@@ -19,7 +19,7 @@
  *     (which survives a resume, unlike the template's allow overlay), then
  *     `--system-prompt-snapshot off` unless fresh_system_prompt is false;
  *     two keys name two files; the prompt mode and operator file never change
- *     it; no Memory-Read Rule or other `Read(` rule.
+ *     it; only the persona's own Memory-Read Rule, plus the durable denial.
  * - installSlackChannelBotTemplate: one client.makeTemplate(...) call with
  *     exactly buildTemplateParams(), resolving with agent-director's result;
  *     every rejection (typed AgentDirectorError or generic Error) records a
@@ -32,7 +32,7 @@
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test'
 
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { MakeTemplateParams } from 'agent-director'
 
@@ -161,6 +161,17 @@ const freshSystemPromptSettings = [
 ] as const
 
 describe('buildPersonaAgentArgs', () => {
+  test('b.6hj permission overlay survives through stored persona arguments, using the launch home', () => {
+    const cfg = makePersonaConfig({ fresh_system_prompt: false }, baseDir)
+    const persona = cfg.personas[0]!
+    const params = buildTemplateParams()
+    const args = buildPersonaAgentArgs(persona.key, cfg, baseDir, persona, baseDir)
+    expect(args.slice(args.indexOf('--allowedTools') + 1, args.indexOf('--disallowedTools'))).toEqual([...params.allow!, memoryRule(join(baseDir, '.claude'))])
+    expect(args.slice(args.indexOf('--disallowedTools') + 1)).toEqual(params.deny!)
+    expect(params.agent_args).toBeUndefined()
+    assertNoLeak({ params, args })
+  })
+
   // operator readability affects composition (the preparer), never argv.
   const FILE = '/etc/cscb/extra.md'
   const rows: [string, Partial<PersonaConfig>][] = [
@@ -185,12 +196,12 @@ describe('buildPersonaAgentArgs', () => {
       else cfg.fresh_system_prompt = value
       const key = cfg.personas[0]!.key
       const got = buildPersonaAgentArgs(key, cfg, stateDir)
-      const args = ['--mcp-config', '/abs/mcp.json', '--append-system-prompt-file', personaPromptFilePath(stateDir, key), '--allowedTools', REPLY_TOOL_ALLOW_RULE]
+      const args = ['--mcp-config', '/abs/mcp.json', '--append-system-prompt-file', personaPromptFilePath(stateDir, key), '--allowedTools', REPLY_TOOL_ALLOW_RULE, memoryRule(join(homedir(), '.claude')), '--disallowedTools', 'AskUserQuestion']
       expect(got).toEqual(pair ? [...args, ...PAIR] : args)
       expect(got.filter(a => a === '--append-system-prompt-file')).toHaveLength(1)
       expect(got).not.toContain('--dangerously-load-development-channels')
       expect(got).not.toContain('server:slack-channel-router')
-      expect(got.filter(a => a.includes('Read('))).toEqual([])
+      expect(got.filter(a => a.includes('Read('))).toEqual([memoryRule(join(homedir(), '.claude'))])
     },
   )
 
@@ -206,7 +217,7 @@ describe('buildPersonaAgentArgs', () => {
     expect(others(a)).toEqual(others(b))
   })
 
-  test('holds no Memory-Read Rule or other Read( rule, for an own and an inherited config dir', () => {
+  test('b.6hj each persona stores only its own memory rule for resume, for an own and an inherited config dir', () => {
     const infhub = join(baseDir, '.claude-infhub')
     const cfg = makeMultiPersonaConfig(
       [{ name: 'Infhub Bot', claude_config_dir: infhub }, { name: 'Default Bot' }],
@@ -214,8 +225,11 @@ describe('buildPersonaAgentArgs', () => {
       { mcp_config_path: '/abs/mcp.json', claude_config_dir: join(baseDir, 'shared-config') },
     )
     for (const persona of cfg.personas) {
-      const args = buildPersonaAgentArgs(persona.key, cfg, join(baseDir, 'state'))
-      expect(args.filter((arg) => arg.includes('Read(') || arg.includes('/memory/'))).toEqual([])
+      const args = buildPersonaAgentArgs(persona.key, cfg, join(baseDir, 'state'), persona, baseDir)
+      expect(args.filter((arg) => arg.includes('Read(') || arg.includes('/memory/'))).toEqual([memoryRule(persona.claude_config_dir!)])
+      expect(args).toContain('--disallowedTools')
+      expect(args).toContain('AskUserQuestion')
+      assertNoLeak(args)
     }
   })
 })
@@ -250,7 +264,7 @@ describe('buildPersonaAgentArgs', () => {
       const cfg = makeMultiPersonaConfig([{ name: 'A Bot', ...keys }], baseDir, { mcp_config_path: '/abs/mcp.json' })
       if (value === undefined) delete (cfg as Partial<PersonaConfig>).fresh_system_prompt
       else cfg.fresh_system_prompt = value
-      const base = ['--mcp-config', '/abs/mcp.json', '--append-system-prompt-file', personaPromptFilePath(baseDir, cfg.personas[0]!.key), '--allowedTools', REPLY_TOOL_ALLOW_RULE]
+      const base = ['--mcp-config', '/abs/mcp.json', '--append-system-prompt-file', personaPromptFilePath(baseDir, cfg.personas[0]!.key), '--allowedTools', REPLY_TOOL_ALLOW_RULE, memoryRule(join(homedir(), '.claude')), '--disallowedTools', 'AskUserQuestion']
       const tail = pair ? PAIR : []
       const persona = cfg.personas[0]!
       expect(buildTemplateParams().agent_args).toBeUndefined()

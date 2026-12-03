@@ -168,6 +168,46 @@ const queueControls = [
 const restartAssertion = block(test29, 'bun "${SCENARIO_FIXTURES}/fmk-texts.ts" sharedAuthorityPreserved', '\npreserved_four_values')
 
 describe('retained timing regressions', () => {
+  test.each([true, false])('shared queue drain emits evidence only on failure (complete=%s)', complete => {
+    const result = shell([
+      polling, declaration(scenario, 'shared_wait_queue_drained'),
+      'require_ci_image() { :; }', 'DELIVERY_IDLE_WAIT_S=2', 'DELIVERY_MAX_WAIT_S=8',
+      `shared_queue_receipts() { printf '%s\\n' '${JSON.stringify({ complete, progress: 1 })}'; }`,
+      'shared_wait_queue_drained alpha original archive',
+    ].join('\n'))
+    expect(result.status).toBe(complete ? 0 : 1)
+    expect(result.stdout).toBe(complete ? '' : 'recorded: queue receipt evidence {"complete":false,"progress":1}\n')
+    expect(result.stderr).toBe(complete ? '' : 'shared_wait_queue_drained: incomplete receipts for alpha (progress=1, idle=2s, overall=8s)\n')
+  })
+
+  test.each(['fails', 'long', 'recovers', 'redirected'])('shared queue drain retains bounded printer failure only on timeout (%s)', mode => {
+    const recovers = mode === 'recovers'
+    const result = shell([
+      polling, declaration(scenario, 'shared_wait_queue_drained'),
+      'require_ci_image() { :; }', 'DELIVERY_IDLE_WAIT_S=2', 'DELIVERY_MAX_WAIT_S=8',
+      // Substitutions run in a subshell: a file retains the first-call marker.
+      `shared_queue_receipts() { if [[ ! -f "$HOME/failed" || "${mode}" == long ]]; then touch "$HOME/failed"; printf 'earlier stderr\\n%s\\n' "$(printf '%1100s' x)" >&2; return 1; fi; ${recovers ? "printf '%s\\n' '{\"complete\":true,\"progress\":2}'" : "printf 'last printer failure\\n' >&2; return 1"}; }`,
+      // A caller that discards stdout (shared-channel-recovery.sh drain) still keeps the failure.
+      `shared_wait_queue_drained alpha original archive${mode === 'redirected' ? ' > /dev/null' : ''}`,
+    ].join('\n'))
+    expect(result.status).toBe(recovers ? 0 : 1)
+    expect(result.stdout).toBe('')
+    expect(result.stderr).toBe(recovers ? '' : `recorded: queue receipt failure ${mode === 'long' ? ' '.repeat(1024) : 'last printer failure'}\n`
+      + 'shared_wait_queue_drained: incomplete receipts for alpha (progress=0, idle=2s, overall=8s)\n')
+  })
+
+  test('shared queue drain drops a printer failure once a later poll succeeds incomplete', () => {
+    const result = shell([
+      polling, declaration(scenario, 'shared_wait_queue_drained'),
+      'require_ci_image() { :; }', 'DELIVERY_IDLE_WAIT_S=2', 'DELIVERY_MAX_WAIT_S=8',
+      `shared_queue_receipts() { if [[ ! -f "$HOME/failed" ]]; then touch "$HOME/failed"; printf 'transient printer failure\\n' >&2; return 1; fi; printf '%s\\n' '{"complete":false,"progress":1}'; }`,
+      'shared_wait_queue_drained alpha original archive',
+    ].join('\n'))
+    expect(result.status).toBe(1)
+    expect(result.stdout).toBe('recorded: queue receipt evidence {"complete":false,"progress":1}\n')
+    expect(result.stderr).toBe('shared_wait_queue_drained: incomplete receipts for alpha (progress=1, idle=2s, overall=8s)\n')
+  })
+
   test.each([0, 1].flatMap(index => ['valid', 'missing-first', 'missing-middle', 'missing-last', 'non-string'].map(variant => [index, variant] as const)))
   ('test-44 envelope lookup %i validates every row: %s', (index, variant) => {
     const lookups = source('test-44-fmk-thread-burst.sh').split('\n').filter(line => line.includes('> "${RESULTS}/envelopes"'))
@@ -2574,6 +2614,8 @@ describe('SR-8 additional cases (synthetic evidence only)', () => {
       writeFileSync(join(dir, 'sr8-evidence.ts'), source('fixtures/sr8-evidence.ts').replace("existsSync('/etc/cscb-ci-image')", `existsSync(${JSON.stringify(marker)})`))
       writeFileSync(join(dir, 'sr8-attribution.ts'), source('fixtures/sr8-attribution.ts'))
       writeFileSync(join(dir, 'transcript-receipts.ts'), source('fixtures/transcript-receipts.ts'))
+      mkdirSync(join(root, 'tests/fixtures'), { recursive: true })
+      writeFileSync(join(root, 'tests/fixtures/claude-covered-versions.ts'), readFileSync(join(import.meta.dir, 'fixtures/claude-covered-versions.ts')))
       writeFileSync(join(root, 'tests/test-helpers/thread-populations.ts'), readFileSync(join(import.meta.dir, 'test-helpers/thread-populations.ts')))
       // Only the package-value printer is substituted. The actual command
       // dispatcher, file readers, verdicts, formatting and exit path execute.
@@ -4069,6 +4111,8 @@ describe('SR-8 fault-aware composition and hold overlap (synthetic only)', () =>
       writeFileSync(join(dir, 'sr8-evidence.ts'), prefix + source('fixtures/sr8-evidence.ts').replace("existsSync('/etc/cscb-ci-image')", `existsSync(${JSON.stringify(marker)})`))
       writeFileSync(join(dir, 'sr8-attribution.ts'), source('fixtures/sr8-attribution.ts'))
       writeFileSync(join(dir, 'transcript-receipts.ts'), source('fixtures/transcript-receipts.ts'))
+      mkdirSync(join(root, 'tests/fixtures'), { recursive: true })
+      writeFileSync(join(root, 'tests/fixtures/claude-covered-versions.ts'), readFileSync(join(import.meta.dir, 'fixtures/claude-covered-versions.ts')))
       writeFileSync(join(root, 'tests/test-helpers/thread-populations.ts'), readFileSync(join(import.meta.dir, 'test-helpers/thread-populations.ts')))
       writeFileSync(join(dir, 'fmk-texts.ts'), `import {readFileSync} from 'node:fs'; if(process.argv[2]==='sharedQueueSnapshot') console.log(readFileSync(process.argv[3],'utf8')); else console.log(${JSON.stringify({ THREAD_REPLY_HOLD_MS, DELIVERY_MAX_AD_CALLS_PER_S, NAME_LOOKUP_TIMEOUT_MS })}[process.argv[2]]);`)
       const cli = (command: string, args: string[], population = 0) => {

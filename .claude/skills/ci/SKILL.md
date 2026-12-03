@@ -70,6 +70,12 @@ Supply a trusted Linux amd64 dist directory containing regular files:
   installer artifacts. If absent, the base image's versions are retained;
   supply them when the candidate needs changed install/migration behavior.
 
+AD 0.19.0 and later installers create versioned entry links. The harness
+re-shim validates those links, copies the resolved runtime/admin bytes to
+regular `.real` files and replaces only the entry with its logging shim;
+the version store, `current` and layout metadata stay intact. Test 0's
+`versioned_reshim` leg exercises this shape on both base and candidate images.
+
 The runner passes the directory as BuildKit's read-only `ad-candidate` named
 context to `docker/Dockerfile.test.candidate`. It runs no candidate on the
 host. The image records runtime version, commit, binary/admin/installer and

@@ -30,6 +30,7 @@
 
 import { MCP_SERVER_NAME } from './config.ts'
 import { posix as pathPosix } from 'node:path'
+import { homedir } from 'node:os'
 import type { MakeTemplateParams, MakeTemplateResult } from 'agent-director'
 
 import {
@@ -154,14 +155,17 @@ export const EFFORT_ARG_PREFIX = '--effort='
  * `--model=<value>` and `--effort=<level>` when set (each one argument), then
  * `--system-prompt-snapshot off` unless `fresh_system_prompt` is exactly
  * `false`; a configuration without the field gets the pair. It does not
- * depend on `system_prompt_mode` or on dry run. No memory-read rule.
+ * depend on `system_prompt_mode` or on dry run. The persona's memory-read
+ * rule and AskUserQuestion denial also live in these stored arguments so
+ * they survive resume, which does not restore the permissions overlay.
  * Exported for direct testing.
  */
 export function buildPersonaAgentArgs(
   key: string,
   config: Pick<PersonaConfig, 'mcp_config_path' | 'fresh_system_prompt'>,
   stateDir: string,
-  startValues: { model?: string; effort?: string } = {},
+  startValues: { model?: string; effort?: string; claude_config_dir?: string } = {},
+  home: string = homedir(),
 ): string[] {
   const agent_args: string[] = [
     '--mcp-config',
@@ -171,12 +175,13 @@ export function buildPersonaAgentArgs(
   // the persona's generated prompt file is mandatory in every mode.
   agent_args.push('--append-system-prompt-file', personaPromptFilePath(stateDir, key))
 
-  // AD preserves agent_args on resume, but not the template's allow overlay.
-  agent_args.push('--allowedTools', REPLY_TOOL_ALLOW_RULE)
+  // AD preserves agent_args on resume, but not the template's permissions overlay.
+  agent_args.push('--allowedTools', REPLY_TOOL_ALLOW_RULE, deriveMemoryReadAllowRule(startValues, home))
+  agent_args.push('--disallowedTools', 'AskUserQuestion')
 
   // the persona's start options, before the optional trailing pair.
-  if (startValues.model !== undefined) agent_args.push(`${MODEL_ARG_PREFIX}${startValues.model}`)
-  if (startValues.effort !== undefined) agent_args.push(`${EFFORT_ARG_PREFIX}${startValues.effort}`)
+  if (startValues?.model !== undefined) agent_args.push(`${MODEL_ARG_PREFIX}${startValues.model}`)
+  if (startValues?.effort !== undefined) agent_args.push(`${EFFORT_ARG_PREFIX}${startValues.effort}`)
 
   // last, after the mandatory composed prompt, so a
   // resumed or restarted bot reloads the current system prompt file and

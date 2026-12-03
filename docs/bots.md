@@ -85,13 +85,13 @@ Each persona's Slack app must have **interactivity enabled** with **Socket Mode*
 
 For fresh or reuse Claude launches, the agent-director template denies `AskUserQuestion` (`deny: ['AskUserQuestion']`). Bots respond to operator questions via the Slack `reply` MCP tool instead. There is no `ask-relay.sh` hook and no `/ask` HTTP endpoint.
 
-Fresh or reuse Claude launches save the exact `mcp__slack-channel-router__reply` allowance in their own launch arguments, so it is retained on resume. Deny rules and managed restrictions still take priority; other tool approvals follow the existing permission relay.
+Fresh or reuse Claude launches save the exact `mcp__slack-channel-router__reply` allowance and the `AskUserQuestion` denial in their own launch arguments, so both are retained on resume. Deny rules and managed restrictions still take priority; other tool approvals follow the existing permission relay.
 
-An agent-director resume does not restore the template's `AskUserQuestion` denial, and today it carries no memory-read allowance either; only the exact reply allowance is also saved in launch arguments. Independently configured permission rules and managed restrictions still apply.
+Conversations launched by an earlier release keep their original saved permissions on resume. Updating the template does not retrofit those conversations; start one fresh to apply the current launch permissions.
 
 ### Memory-directory reads
 
-Each fresh or reuse Claude launch pre-allows the persona to read the memory notes in its own config directory and no other, subject to deny rules and managed restrictions. The launch carries one `Read(//<config-dir>/projects/*/memory/**)` rule for the persona's config directory: its own `claude_config_dir`, else the top-level one, else `~/.claude`. A read of another persona's notes goes through the permission relay; a resumed conversation gets no memory-read allowance today.
+Each fresh or reuse Claude launch pre-allows the persona to read the memory notes in its own config directory and no other, subject to deny rules and managed restrictions. The launch carries one `Read(//<config-dir>/projects/*/memory/**)` rule for the persona's config directory: its own `claude_config_dir`, else the top-level one, else `~/.claude`. This scoped allowance is saved in its launch arguments and retained on resume. A read of another persona's notes goes through the permission relay.
 
 Personas that use the same config directory share their memory notes, since one rule covers them all. A confirmed `claude_config_dir` change gives the persona the new directory's rule at its next launch; other personas' rules never change with it.
 

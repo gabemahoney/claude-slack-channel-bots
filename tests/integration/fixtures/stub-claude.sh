@@ -396,8 +396,9 @@ DEFAULT_PENDING_GRACE_S=60
 # The re-fire's period, in milliseconds.
 REFIRE_PERIOD_MS=2000
 
-# The program the first registered SessionStart entry names: the status
-# reads run it, and its directory holds the shim's log in an fmk HOME.
+# The program the first registered SessionStart entry names: status reads
+# run it directly. write_stop_line maps its versioned or older path to the
+# fmk shim log; a versioned executable's own directory holds no shim log.
 STATUS_BIN="${START_HOOKS[1]:-}"
 STATUS_OUT="${TMPDIR:-/tmp}/stub-claude-status-$$"
 REFIRE_ON=0
@@ -451,7 +452,11 @@ write_stop_line() {
     printf -v line 'stop\t%s\t%s\t%s\t%s\t%s' \
         "${EPOCHREALTIME/,/.}" "$$" "${PPID}" "${parent}" "${words}"
     log=""
-    if [[ "${STATUS_BIN}" == */* ]]; then
+    # Versioned AD captures its immutable executable in hook commands. The
+    # harness log still lives beside the entry shim in bin/.
+    if [[ "${STATUS_BIN}" =~ ^(.*/\.config/agent-director)/versions/[0-9a-f]{64}/agent-director$ ]]; then
+        log="${BASH_REMATCH[1]}/bin/agent-director-shim.log"
+    elif [[ "${STATUS_BIN}" == */* ]]; then
         log="${STATUS_BIN%/*}/agent-director-shim.log"
     fi
     if [[ -n "${log}" && -f "${log}" ]] \

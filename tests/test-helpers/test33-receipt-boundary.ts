@@ -38,11 +38,11 @@ export interface RealSlice {
 
 /** Each test33 leg that waits for receipts, then runs its case audit. */
 export const TEST33_SLICES = {
-  'reset-spacing': { after: 'real_wait_relaunch "${REAL_KEY}"\n', before: 'UNKNOWN_COUNT=4\n', preset: [] },
-  'key-proof': { after: `real_dm "\${REAL_LABEL}" 'one swallowed text' "\${KEY_FAULT_TS}"\n`, before: 'real_wait_idle', preset: [] },
+  'reset-spacing': { after: 'real_wait_relaunch "${REAL_KEY}"\n', before: 'UNKNOWN_COUNT=4\n', preset: ['FAULT_COVERAGE=not_covered'] },
+  'key-proof': { after: `real_dm "\${REAL_LABEL}" 'one swallowed text' "\${KEY_FAULT_TS}"\n`, before: 'real_wait_idle', preset: ['FAULT_COVERAGE=not_covered'] },
   // The loop's first unknown outcome, renumbered to a two-input fixture.
   'unknown-proof': { after: 'real_dm "${REAL_LABEL}" "unknown outcome ${outcome}" "${KEY_FAULT_TS}"\n', before: 'done\n',
-    preset: ['UNKNOWN_COUNT=1', 'outcome=unknown-typed'] },
+    preset: ['UNKNOWN_COUNT=1', 'outcome=unknown-typed', 'FAULT_COVERAGE=not_covered'] },
 } as const
 export type Test33Leg = keyof typeof TEST33_SLICES
 
@@ -55,8 +55,8 @@ export const SITE_SLICES = {
   test39: { script: 'integration/test-39-fmk-real-fidelity.sh', after: 'INPUT\n)\n', before: 'case_assert fidelity-shapes',
     requires: ['real_dm "${REAL_LABEL}" "${BODY}"', 'real_wait_delivery "${REAL_KEY}" "${COUNT}" no-retype'],
     preset: [`INPUTS=('["synthetic-one","fidelity one"]' '["synthetic-two","fidelity two"]')`], tools: ['jq', 'python3'] },
-  test104: { script: 'real-agent/test-104-fmk-real-idle-compact.sh', after: 'real_fault send-keys no_enter unknown-untyped 1\n', before: 'real_finish',
-    requires: ['real_dm "${REAL_LABEL}"', 'real_wait_delivery "${REAL_KEY}" 3'], preset: [], tools: [] },
+  test104: { script: 'real-agent/test-104-fmk-real-idle-compact.sh', after: ['real_wait_launch "${REAL_KEY}"\n','esac\n'], before: 'real_finish',
+    requires: ['real_dm "${REAL_LABEL}"', 'real_wait_delivery "${REAL_KEY}" 3'], preset: ['CONTRACT_COVERAGE=not_covered'], tools: [] },
   // AC106 after its duplicate copy exists: the counting query and its checks.
   ai106: { script: 'real-agent/ai-scenario.sh',
     after: ["'second exact DM copy never reached transcript' case_assert at-least-one-duplicate\n", 'real_wait_idle "${REAL_KEY}"\n'],

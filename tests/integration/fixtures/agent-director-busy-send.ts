@@ -19,8 +19,7 @@ for (let i = Number(verbIndex) + 1; i < argv.length; i++) {
   else options[arg] = true
 }
 const config = JSON.parse(readFileSync(control, 'utf8'))
-if (!['get', 'send-keys', 'get-delivery'].includes(verb) ||
-    (verb !== 'get-delivery' && options['--instance-id'] !== config.instance_id)) process.exit(75)
+if (!['get', 'send-keys', 'get-delivery'].includes(verb)) process.exit(75)
 function save() {
   const temporary = `${control}.${process.pid}`
   writeFileSync(temporary, JSON.stringify(config))
@@ -31,6 +30,17 @@ function error(name: string, details?: unknown): never {
   process.exit(1)
 }
 function answer(value: unknown): never { console.log(JSON.stringify(value)); process.exit(0) }
+const caller = options['--caller-uuid'], request = options['--delivery-request-id']
+const pair = JSON.stringify([caller, request])
+const owned = config.pairs?.[pair]
+// Ownership is store-wide and precedes target/coverage admission checks.
+if (verb === 'send-keys' && owned) {
+  if (owned.text !== options['--text'] || owned.instance_id !== options['--instance-id']) {
+    error('ErrCantSend', { class: 'cant_send', reason: 'id_conflict', resend_safe: false, retry_with: 'none' })
+  }
+  answer(owned.result)
+}
+if (verb !== 'get-delivery' && options['--instance-id'] !== config.instance_id) process.exit(75)
 if (verb === 'get') {
   const result = spawnSync(real, argv, { encoding: 'utf8' })
   if (result.status !== 0) {
@@ -55,18 +65,29 @@ if (verb === 'send-keys') {
   if (forbidden.some(key => key in options) || !options['--text']) error('ErrInvalidFlags')
   assert.equal(options['--send-mode'], 'wait_turn', 'missing wait_turn')
   assert.equal(options['--confirmed-delivery'], true, 'missing confirmation')
-  const caller = options['--caller-uuid'], request = options['--delivery-request-id']
   assert(caller && request, 'missing custody identity')
   if (config.send === 'agent_not_covered') {
     config.busy_send = 'not_covered'; config.fallback_needs_get = true; save()
     error('ErrCantSend', { class: 'cant_send', reason: 'agent_not_covered', resend_safe: true, retry_with: 'new_send' })
   }
-  assert(!('request' in config), 'duplicate covered submission')
-  config.caller = caller; config.request = request; save()
-  answer(fixtureBusyResult({ instance_id: config.instance_id, caller_uuid: String(caller), request_id: String(request) }, false))
+  if (['unknown', 'unknown_bound'].includes(config.lookup)) {
+    // Simulate a lost pre-admission call, separately from admitted ownership.
+    config.faults ??= {}
+    const attempt = (config.faults[pair] ?? 0) + 1
+    config.faults[pair] = attempt
+    save()
+    if (config.lookup === 'unknown_bound' || attempt === 1) error('ErrInternal')
+  }
+  config.pairs ??= {}
+  const result = fixtureBusyResult({ instance_id: config.instance_id, caller_uuid: String(caller), request_id: String(request) }, false)
+  config.pairs[pair] = { text: options['--text'], instance_id: options['--instance-id'], result }
+  config.message_count = (config.message_count ?? 0) + 1
+  save()
+  answer(result)
 }
-assert.equal(options['--caller-uuid'], config.caller, 'wrong caller lookup')
-assert.equal(options['--delivery-request-id'], config.request, 'wrong request lookup')
-if (config.lookup === 'unknown') answer({ lookup: 'unknown', result: null })
-answer({ lookup: 'found', result: fixtureBusyResult({ instance_id: config.instance_id,
-  caller_uuid: config.caller, request_id: config.request }, true) })
+if (!owned) answer({ lookup: 'unknown', result: null })
+if (!owned.result.final) {
+  owned.result = fixtureBusyResult({ instance_id: owned.instance_id, caller_uuid: String(caller), request_id: String(request) }, true)
+  save()
+}
+answer({ lookup: 'found', result: owned.result })

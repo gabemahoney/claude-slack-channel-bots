@@ -317,6 +317,18 @@ row_get() {
     (( AD_RC == 0 )) || fail "$1: harness get of ${2} exited ${AD_RC}: $(head -c 300 "${AD_ERR}")"
 }
 
+# AD 0.10 publishes live state before conversation identity. Retain each
+# fresh row in E4's scratch snapshot: wait_until exits on timeout, so its
+# subshell must leave both the successful row and the last failed row readable.
+e4_seed_identity_ready() {
+    local id="$1" snapshot="$2"
+    row_get "E4 earlier-release provenance" "${id}"
+    cp -- "${AD_OUT}" "${snapshot}" || fail "E4: could not retain the readiness row for ${id}"
+    jq -e --arg session_key "${SCENARIO_AD_SESSION_KEY}" '
+        (.state == "waiting" or .state == "working" or .state == "ask_user" or .state == "check_permission")
+        and (.[$session_key] | type == "string" and length > 0)' "${snapshot}" > /dev/null
+}
+
 # row_state <instance-id>: print the row's state (empty when the get fails).
 # Deliberate pre-0.12 argv: select the installed stage on either side of step 8.
 row_state() {
@@ -1087,6 +1099,8 @@ record "install check refuses the pre-0.12 install (exit ${rc}); step 8 installs
 # create real 0.10.0 worker conversations, with persona
 # identity but no tag_prompt and no appended system prompt. Merely relabelling
 # a current-build conversation would not establish earlier-release provenance.
+# Wait for identity as well as live state, then check provenance and save the
+# conversation ID from that same successful observation.
 declare -A E4_OLD_SESSION=() E4_MEMORY=()
 for cid in "${CHANNELS[@]}"; do
     name="${PERSONA_OF[${cid}]}"
@@ -1099,7 +1113,13 @@ for cid in "${CHANNELS[@]}"; do
     done
     stub_mode "${WORKDIR_OF[${name}]}" "${STUB_MODE_AT_ONCE}"
     seed_010_row "${id}" "slack_bot_${key}" "${WORKDIR_OF[${name}]}" "${e4_old_labels[@]}" > "${SCENARIO_ROOT}/e4-seed-${key}"
-    row_get "E4 earlier-release provenance" "${id}"
+    e4_identity_row="${SCENARIO_ROOT}/e4-identity-${key}.json"
+    if ! (wait_until "${SCENARIO_SEED_REPORT_S}" "E4: seed ${id} identity was never published in a live row" \
+        e4_seed_identity_ready "${id}" "${e4_identity_row}"); then
+        e4_last_state="$(jq -r '.state // "unavailable"' "${e4_identity_row}" 2> /dev/null)" || e4_last_state=unavailable
+        fail "E4: seed ${id} identity was never published in a live row within ${SCENARIO_SEED_REPORT_S}s (last state: ${e4_last_state})"
+    fi
+    AD_OUT="${e4_identity_row}"
     jq -e --arg args_key "${SCENARIO_AD_ARGS_KEY}" \
         '.labels.tag_prompt == null and (.[$args_key] | type == "array" and (index("--append-system-prompt-file") | not))' "${AD_OUT}" >/dev/null \
         || fail "E4: seed ${id} unexpectedly has the current contract"

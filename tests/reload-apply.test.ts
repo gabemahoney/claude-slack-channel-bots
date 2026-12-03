@@ -6202,11 +6202,12 @@ function spawnParamsOf(run: ReloadRun, name: string): SpawnParams[] {
  * `stateDir` (`h.stateDir` with `REAL_LAUNCH_WITH_PREPARER`), else, with no
  * preparer installed, `resolveServerStateDir()`.
  */
-function expectedAgentArgs(name: string, mcp: string, { fresh = true, promptDir = resolveServerStateDir() }: { fresh?: boolean; promptDir?: string } = {}): string[] {
+function expectedAgentArgs(name: string, mcp: string, { fresh = true, promptDir = resolveServerStateDir(), configDir = join(h.home, '.claude') }: { fresh?: boolean; promptDir?: string; configDir?: string } = {}): string[] {
   return [
     '--mcp-config', mcp,
     '--append-system-prompt-file', personaPromptFilePath(promptDir, h.key(name)),
-    '--allowedTools', REPLY_TOOL_ALLOW_RULE,
+    '--allowedTools', REPLY_TOOL_ALLOW_RULE, `Read(/${configDir}/projects/*/memory/**)`,
+    '--disallowedTools', 'AskUserQuestion',
     ...(fresh ? ['--system-prompt-snapshot', 'off'] : []),
   ]
 }
@@ -6400,7 +6401,7 @@ describe("a confirmed change never rewrites the template, and each persona's spa
     // operator file's later absence cannot change a spawn's arguments.
     rmSync(prompt)
     for (const name of ['alpha', 'bravo']) {
-      expect(spawnParamsOf(run, name).at(-1)!.agent_args).toEqual(expectedAgentArgs(name, startTop.mcp_config_path!))
+      expect(spawnParamsOf(run, name).at(-1)!.agent_args).toEqual(expectedAgentArgs(name, startTop.mcp_config_path!, { configDir: ownConfigDir(name) }))
     }
 
     await applyConfig(run, withDelta(personas), { mcp_config_path: join(h.root, 'mcp-next.json'), system_prompt_mode: 'none' })
@@ -6410,7 +6411,7 @@ describe("a confirmed change never rewrites the template, and each persona's spa
     expect(run.serverConfig()!.system_prompt_mode).toBe('append')
     expect(run.lifecycle.outcome(h.key('delta'))).toBe('up')
     const deltaSpawn = spawnParamsOf(run, 'delta').at(-1)!
-    expect(deltaSpawn.agent_args).toEqual(expectedAgentArgs('delta', startTop.mcp_config_path!))
+    expect(deltaSpawn.agent_args).toEqual(expectedAgentArgs('delta', startTop.mcp_config_path!, { configDir: ownConfigDir('delta') }))
     expect(deltaSpawn.agent_args).not.toContain(prompt)
     expect(deltaSpawn.allow).toEqual(spawnAllowFor(ownConfigDir('delta')))
     expect(run.logsOf(RELOAD_APPLIED)).toHaveLength(1)
@@ -6426,7 +6427,7 @@ describe("a confirmed change never rewrites the template, and each persona's spa
     const { run, personas } = await running(['alpha', 'bravo'], REAL_LAUNCH)
     const [, bravo] = personas
     const mcp = run.serverConfig()!.mcp_config_path
-    expect(spawnParamsOf(run, 'bravo').at(-1)!.agent_args).toEqual(expectedAgentArgs('bravo', mcp))
+    expect(spawnParamsOf(run, 'bravo').at(-1)!.agent_args).toEqual(expectedAgentArgs('bravo', mcp, { configDir: ownConfigDir('bravo') }))
     expect(run.serverConfig()!.fresh_system_prompt).toBe(true)
     const cp = run.checkpoint()
 
@@ -6447,7 +6448,7 @@ describe("a confirmed change never rewrites the template, and each persona's spa
     expect(run.appliedConfigs.at(-1)!.fresh_system_prompt).toBe(false)
     await expectNothingPendingAfter(run)
     // bravo's next spawn still passes the pair.
-    expect((await nextLaunch(run, bravo!)).agent_args).toEqual(expectedAgentArgs('bravo', mcp))
+    expect((await nextLaunch(run, bravo!)).agent_args).toEqual(expectedAgentArgs('bravo', mcp, { configDir: ownConfigDir('bravo') }))
     expectNoPostNoLeak(run)
 
     await run.stop()
@@ -6459,7 +6460,7 @@ describe("a confirmed change never rewrites the template, and each persona's spa
     for (const persona of personas) {
       const spawn = spawnParamsOf(restarted, persona.name).at(-1)!
       expect(spawn.reuse_finished).toBe(true)
-      expect(spawn.agent_args).toEqual(expectedAgentArgs(persona.name, mcp, { fresh: false }))
+      expect(spawn.agent_args).toEqual(expectedAgentArgs(persona.name, mcp, { fresh: false, configDir: ownConfigDir(persona.name) }))
     }
     expectNoPostNoLeak(restarted)
   })

@@ -54,6 +54,8 @@ function expectedAgentArgs(h: RecoveryHarness, key: string, config: Pick<Persona
     '--mcp-config', config.mcp_config_path,
     '--append-system-prompt-file', personaPromptFilePath(h.stateDir, key),
     '--allowedTools', `mcp__${MCP_SERVER_NAME}__reply`,
+    expectedMemoryRule(personaOf(h, key).claude_config_dir ?? join(h.home, '.claude')),
+    '--disallowedTools', 'AskUserQuestion',
     ...(config.fresh_system_prompt === false ? [] : ['--system-prompt-snapshot', 'off']),
   ]
 }

@@ -2570,6 +2570,49 @@ afterEach(async () => { for (const h of busyHarnesses.splice(0)) await h.cleanup
 async function busy(options: Parameters<typeof makeBusyHarness>[0] = {}) { const h = await makeBusyHarness(options); busyHarnesses.push(h); return h }
 
 describe('b.r6d covered factory custody', () => {
+  test('b.6hj connected route_unavailable retries after releasing delivery ownership, then never pause-loops that identity', async () => {
+    let h!: EngineHarness, reconnects = 0
+    const client = makeStubClient({
+      getFn: () => h.p().row,
+      sendKeysResult: cannedBusyResult({ reason: 'route_unavailable', wait: { reason: 'route_unavailable', since: '' } }),
+      getDeliveryResult: cannedDeliveryLookup(cannedBusyResult({ reason: 'route_unavailable', wait: { reason: 'route_unavailable', since: '' } })),
+    })
+    h = await harness({ clientFor: async () => client, reconnect: async key => {
+      expect(h.lifecycle.owner(key)).toBe('free')
+      reconnects++
+      const request = h.lifecycle.coveredReconnect(key)!
+      expect(request).toBeDefined()
+      h.lifecycle.finishCoveredReconnect(key, request)
+    } })
+    h.p().row.busy_send = 'covered'
+    await h.accept('head'); await h.accept('tail')
+    await h.tick()
+    expect(h.p().connected).toBe(true)
+    expect(h.lifecycle.coveredReconnect('alpha')).toBeDefined()
+    expect(reconnects).toBe(0)
+    await h.advance(NOT_NOW_RETRY_MS[0] - 1); expect(reconnects).toBe(0)
+    await h.advance(1); expect(reconnects).toBe(1)
+    await h.advance(NOT_NOW_RETRY_MS[0] * 3); expect(reconnects).toBe(1)
+    expect(h.queue.openCount('alpha')).toBe(2)
+    expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(1)
+  })
+
+  test('b.6hj disconnected covered FIFO does not send until reconnect restores MCP', async () => {
+    let h!: EngineHarness
+    const sent: string[] = []
+    const client = makeStubClient({ getFn: () => h.p().row, sendKeysFn: params => {
+      sent.push(params.text!)
+      return cannedBusyResult({ class: 'delivered_confirmed', final: true })
+    } })
+    h = await harness({ clientFor: async () => client, reconnect: async key => { h.p(key).connected = true; h.lifecycle.clearDeferred(key) } })
+    h.p().row.busy_send = 'covered'; h.p().connected = false
+    await h.accept('first'); await h.accept('second')
+    h.lifecycle.defer('alpha')
+    await h.tick(); expect(sent).toEqual([])
+    await h.advance(NOT_NOW_RETRY_MS[0] + DELIVERY_ROW_POLL_MS * 3)
+    expect(sent).toEqual(['first', 'second'])
+    expect(h.queue.openCount('alpha')).toBe(0)
+  })
   test('covered waiting row without launch identity still sends', async () => {
     const h = await busy()
     delete h.row.launch_started_at
@@ -2639,7 +2682,7 @@ describe('b.r6d covered factory custody', () => {
     expect(h.queue.openCount('alpha')).toBe(1)
     expect(h.completions).toBe(0)
     expect(h.notices).toEqual([])
-    if (reason === 'route_unavailable') expect(h.logs).toHaveLength(1)
+    if (reason === 'route_unavailable') { expect(h.infos).toEqual([h.module.COVERED_ROUTE_RECONNECT_LOG]); expect(h.logs).toEqual([]); assertNoLeak([h.infos, h.logs]) }
   })
   test.each(['queued', 'sent_unconfirmed'] as const)('non-Final %s is custody, never a receipt', async klass => {
     const h = await busy(); h.script.sendKeysResult = cannedBusyResult({ class: klass })
@@ -2753,6 +2796,7 @@ describe('b.r6d covered factory custody', () => {
     await expect(h.step()).rejects.toThrow()
     expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(mode === 'local-budget' ? 1 : 0)
     h.call(async (_verb, run) => run(h.client)); h.script.sendKeysError = undefined
+    if (mode === 'uncertain-dispatch') h.script.getDeliveryResult = cannedDeliveryLookup(cannedBusyResult())
     await h.advance(); await h.step()
     expect(h.calls.getDeliveryCalls).toHaveLength(mode === 'local-budget' ? 0 : 1)
     expect(h.calls.sendKeysCalls).toHaveLength(1)
@@ -2882,8 +2926,279 @@ describe('b.r6d regression: production engine path selection', () => {
   })
 })
 
+describe('b.b7m unknown covered delivery recovery', () => {
+  const delivered = () => cannedBusyResult({ class: 'delivered_confirmed', final: true, wait: null })
+  async function uncertain() {
+    const h = await busy()
+    h.script.sendKeysError = errCallTimeout('send-keys')
+    await expect(h.step()).rejects.toThrow()
+    h.script.sendKeysError = undefined
+    h.script.getDeliveryResult = cannedDeliveryLookup(null, 'unknown')
+    await h.advance()
+    return h
+  }
+  test.each(['not-ready', 'missing-row', 'throwing-read', 'changed-guard'] as const)('F1 transient %s waits without notice or spent budget, then recovers', async mode => {
+    const h = await uncertain()
+    if (mode === 'not-ready') h.ready(false)
+    else h.read(async () => {
+      if (mode === 'throwing-read') throw new Error('fresh row unavailable')
+      if (mode === 'changed-guard') h.ready(false)
+      return mode === 'missing-row' ? undefined : h.row
+    })
+    expect(await h.step()).toBe('waiting')
+    expect(h.notices).toEqual([])
+    expect(h.infos).toEqual([])
+    expect(h.calls.sendKeysCalls).toHaveLength(1)
+    await h.advance(h.module.COVERED_DELIVERY_RETRY_MS - 1)
+    expect(await h.step()).toBe('waiting')
+    expect(h.calls.getDeliveryCalls).toHaveLength(1)
+    h.ready(true); h.read(async () => h.row); h.script.sendKeysResult = delivered()
+    await h.advance(1); expect(await h.step()).toBe('delivered')
+    expect(h.notices).toEqual([])
+    expect(h.infos).toEqual([h.module.buildCoveredUnknownRepeatLog(h.intent().delivery_request_id, 1)])
+  })
+  test('F1 a transient wait followed by exhausted repeats posts exactly one notice', async () => {
+    const h = await uncertain()
+    h.ready(false); await h.step(); h.ready(true)
+    await h.advance(h.module.COVERED_DELIVERY_RETRY_MS)
+    h.script.sendKeysError = errCallTimeout('send-keys')
+    for (const delay of NOT_NOW_RETRY_MS) { await expect(h.step()).rejects.toThrow(); await h.advance(delay) }
+    await h.step(); await h.advance(h.module.COVERED_DELIVERY_RETRY_MS); await h.step()
+    expect(h.notices).toHaveLength(1)
+    expect(h.calls.sendKeysCalls).toHaveLength(1 + h.module.COVERED_UNKNOWN_REPEAT_LIMIT)
+  })
+  test.each(['uncovered', 'fresh-uncovered', 'missing-fixed'] as const)('F1 %s exhausts repeat authority permanently and shares bound notice dedup', async mode => {
+    const h = await uncertain()
+    if (mode === 'uncovered') h.row = { ...h.row, busy_send: 'not_covered' }
+    if (mode === 'fresh-uncovered') h.read(async () => ({ ...h.row, busy_send: 'not_covered' }))
+    const step = () => h.step(mode === 'missing-fixed' ? { item: { ...h.queue.item('alpha', h.seq)!, fixed: undefined } } : {})
+    expect(await step()).toBe('waiting')
+    expect(h.notices).toHaveLength(1)
+    h.row = { ...h.row, busy_send: 'covered' }; h.read(async () => h.row)
+    h.script.sendKeysResult = delivered()
+    await h.advance(h.module.COVERED_DELIVERY_RETRY_MS); expect(await h.step()).toBe('waiting')
+    expect(h.calls.sendKeysCalls).toHaveLength(1)
+    expect(h.notices).toHaveLength(1)
+    await h.advance(h.module.COVERED_DELIVERY_RETRY_MS); await step()
+    expect(h.notices).toHaveLength(1)
+    h.script.getDeliveryResult = cannedDeliveryLookup(delivered())
+    await h.advance(h.module.COVERED_DELIVERY_RETRY_MS); expect(await h.step()).toBe('delivered')
+    expect(h.records().some(r => ['refused', 'submission-blocked', 'sent'].includes(r.kind))).toBe(false)
+  })
+  test('F1 the bound and a later uncovered lookup share one notice', async () => {
+    const h = await uncertain(); h.script.sendKeysError = errCallTimeout('send-keys')
+    for (const delay of NOT_NOW_RETRY_MS) { await expect(h.step()).rejects.toThrow(); await h.advance(delay) }
+    await h.step()
+    h.row = { ...h.row, busy_send: 'not_covered' }
+    await h.advance(h.module.COVERED_DELIVERY_RETRY_MS); await h.step()
+    expect(h.notices).toHaveLength(1)
+    h.script.getDeliveryResult = cannedDeliveryLookup(cannedBusyResult({ class: 'sent_unconfirmed', final: true, reason: 'admission_unknown', wait: null }))
+    await h.advance(h.module.COVERED_DELIVERY_RETRY_MS); expect(await h.step()).toBe('blocked')
+    expect(h.notices).toHaveLength(1)
+  })
+  test('F1 a missing-client notice for a submitted pair also forbids later repeats', async () => {
+    const h = await uncertain()
+    expect(await h.step({ client: async () => ({ ...h.client, getDelivery: undefined }) })).toBe('blocked')
+    expect(h.notices).toHaveLength(1)
+    h.script.sendKeysResult = delivered()
+    await h.advance(h.module.COVERED_DELIVERY_RETRY_MS); expect(await h.step()).toBe('waiting')
+    expect(h.calls.sendKeysCalls).toHaveLength(1)
+    h.script.getDeliveryResult = cannedDeliveryLookup(delivered())
+    await h.advance(h.module.COVERED_DELIVERY_RETRY_MS); expect(await h.step()).toBe('delivered')
+    expect(h.notices).toHaveLength(1)
+  })
+  test.each(['budget', 'client', 'wrapper'] as const)('F2 pre-dispatch %s failures spend no repeat slots or info lines', async mode => {
+    const h = await uncertain()
+    h.call(async (verb, run) => {
+      if (verb === 'send-keys') throw mode === 'budget' ? new DeliveryBudgetWait(1) : new Error(`${mode} unavailable before dispatch`)
+      return run(h.client)
+    })
+    for (const delay of NOT_NOW_RETRY_MS) { await expect(h.step()).rejects.toThrow(); await h.advance(delay) }
+    expect(h.calls.sendKeysCalls).toHaveLength(1)
+    expect(h.infos).toEqual([]); expect(h.notices).toEqual([])
+    h.call(async (_verb, run) => run(h.client)); h.script.sendKeysResult = delivered()
+    expect(await h.step()).toBe('delivered')
+    expect(h.infos).toEqual([h.module.buildCoveredUnknownRepeatLog(h.intent().delivery_request_id, 1)])
+    expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(1)
+    expect(h.records().filter(r => r.kind === 'refused')).toEqual([])
+  })
+  test.each(['uncertain', 'refused'] as const)('F3 slow %s failures wait the full backoff after completion', async mode => {
+    const h = await uncertain()
+    let duration: number = NOT_NOW_RETRY_MS[0]
+    h.script.sendKeysFn = async () => {
+      await h.advance(duration)
+      throw mode === 'uncertain' ? errCallTimeout('send-keys') : errCantSend({ reason: 'held_count', resend_safe: true, retry_with: 'new_send' })
+    }
+    for (const [index, delay] of NOT_NOW_RETRY_MS.entries()) {
+      duration = delay
+      if (mode === 'uncertain') await expect(h.step()).rejects.toThrow()
+      else expect(await h.step()).toBe('waiting')
+      expect(h.calls.sendKeysCalls).toHaveLength(index + 2)
+      expect(await h.step()).toBe('waiting')
+      await h.advance(delay - 1); expect(await h.step()).toBe('waiting')
+      expect(h.calls.getDeliveryCalls).toHaveLength(index + 1)
+      await h.advance(1)
+    }
+    expect(await h.step()).toBe('waiting')
+    expect(h.calls.sendKeysCalls).toHaveLength(1 + h.module.COVERED_UNKNOWN_REPEAT_LIMIT)
+    expect(h.notices).toHaveLength(1)
+  })
+  test('U1 repeats exact params without new custody records, then delivers FIFO successor', async () => {
+    const h = await uncertain(), original = { ...h.calls.sendKeysCalls[0]! }
+    const next = await h.queue.accept('alpha', injectedInput({ text: 'FIFO successor' }))
+    if (next.status !== 'accepted') throw new Error('accept failed')
+    await h.queue.append('alpha', { v: 1, kind: 'fixed', seq: next.seq, parts: ['FIFO successor'] })
+    h.script.sendKeysResult = delivered()
+    expect(await h.step()).toBe('delivered')
+    expect(h.calls.sendKeysCalls).toEqual([original, original])
+    expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(1)
+    expect(h.records().filter(r => r.kind === 'refused')).toEqual([])
+    expect(h.records().filter(r => r.kind === 'delivered')).toHaveLength(1)
+    expect(h.notices).toEqual([])
+    await h.advance()
+    expect(await h.step({ item: h.queue.item('alpha', next.seq)! })).toBe('delivered')
+    expect(h.calls.sendKeysCalls.map(p => p.text)).toEqual([original.text, original.text, 'FIFO successor'])
+    expect(h.records().filter(r => r.kind === 'delivered').map(r => r.seq)).toEqual([h.seq, next.seq])
+    expect(h.queue.openCount('alpha')).toBe(0)
+  })
+  test('U2 a held repeat is reconciled by found lookups without further repeats', async () => {
+    const h = await uncertain()
+    h.script.sendKeysResult = cannedBusyResult()
+    expect(await h.step()).toBe('waiting')
+    expect(h.calls.sendKeysCalls).toHaveLength(2)
+    h.script.getDeliveryResult = cannedDeliveryLookup(cannedBusyResult())
+    await h.advance(NOT_NOW_RETRY_MS[0]); expect(await h.step()).toBe('waiting')
+    h.script.getDeliveryResult = cannedDeliveryLookup(delivered())
+    await h.advance(); expect(await h.step()).toBe('delivered')
+    expect(h.calls.sendKeysCalls).toHaveLength(2)
+    expect(h.calls.getDeliveryCalls).toHaveLength(3)
+    expect(h.completions).toBe(1)
+  })
+  test('U3 five uncertain repeats back off, then hold with one notice and lookup-only recovery', async () => {
+    const h = await uncertain(), original = { ...h.calls.sendKeysCalls[0]! }
+    expect(h.module.COVERED_UNKNOWN_REPEAT_LIMIT).toBe(5)
+    h.script.sendKeysError = errCallTimeout('send-keys')
+    for (const [index, delay] of NOT_NOW_RETRY_MS.entries()) {
+      await expect(h.step()).rejects.toThrow()
+      expect(h.calls.sendKeysCalls).toHaveLength(index + 2)
+      expect(h.calls.getDeliveryCalls).toHaveLength(index + 1)
+      expect(h.notices).toEqual([])
+      await h.advance(delay - 1); expect(await h.step()).toBe('waiting')
+      expect(h.calls.sendKeysCalls).toHaveLength(index + 2)
+      await h.advance(1)
+    }
+    expect(await h.step()).toBe('waiting')
+    for (let cycle = 0; cycle < 2; cycle++) { await h.advance(h.module.COVERED_DELIVERY_RETRY_MS); expect(await h.step()).toBe('waiting') }
+    expect(h.calls.sendKeysCalls).toEqual(Array(6).fill(original))
+    expect(h.calls.getDeliveryCalls).toHaveLength(8)
+    expect(h.infos).toHaveLength(5)
+    h.infos.forEach((line, i) => { expect(line).toBe(h.module.buildCoveredUnknownRepeatLog(original.delivery_request_id!, i + 1)); expect(line).not.toContain(original.text!) })
+    expect(h.logs.filter(line => line.includes('repeat limit'))).toHaveLength(1)
+    expect(h.notices).toHaveLength(1)
+    assertNoLeak([h.infos, h.logs, h.notices])
+    expect(h.records().filter(r => ['refused', 'submission-blocked', 'sent'].includes(r.kind))).toEqual([])
+    expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(1)
+    h.script.getDeliveryResult = cannedDeliveryLookup(delivered())
+    await h.advance(h.module.COVERED_DELIVERY_RETRY_MS); expect(await h.step()).toBe('delivered')
+    expect(h.calls.sendKeysCalls).toHaveLength(6)
+  })
+  test.each(['held_count', 'held_bytes', 'agent_not_covered'])('U4 repeat %s backs off without retiring original or using legacy', async reason => {
+    const h = await uncertain()
+    h.script.sendKeysError = errCantSend({ reason, resend_safe: true, retry_with: 'new_send' })
+    expect(await h.step()).toBe('waiting')
+    await h.advance(NOT_NOW_RETRY_MS[0] - 1); expect(await h.step()).toBe('waiting')
+    expect(h.calls.sendKeysCalls).toHaveLength(2)
+    await h.advance(1); expect(await h.step()).toBe('waiting')
+    expect(h.calls.sendKeysCalls).toEqual(Array(3).fill(h.calls.sendKeysCalls[0]))
+    expect(h.logs).toContain(h.module.buildCoveredRepeatRefusalLog(h.intent().delivery_request_id, reason))
+    assertNoLeak([h.logs, h.infos, h.notices])
+    expect(h.records().filter(r => ['refused', 'submission-blocked', 'sent'].includes(r.kind))).toEqual([])
+    expect(h.notices).toEqual([])
+  })
+  test.each([
+    { reason: 'retention_expired', resend_safe: true },
+    { reason: 'id_conflict', resend_safe: true },
+    { reason: 'held_count', resend_safe: false },
+  ])('U4 unsafe repeat refusal %j blocks durably once', async details => {
+    const h = await uncertain()
+    h.script.sendKeysError = errCantSend({ ...details, retry_with: 'new_send' })
+    expect(await h.step()).toBe('blocked')
+    await h.advance(600000); expect(await h.step()).toBe('blocked')
+    expect(h.records().filter(r => r.kind === 'submission-blocked')).toHaveLength(1)
+    expect(h.records().filter(r => r.kind === 'refused')).toEqual([])
+    expect(h.notices).toHaveLength(1)
+    expect(h.calls.sendKeysCalls).toHaveLength(2)
+  })
+  test('U4 malformed repeat blocks as a CSCB bug', async () => {
+    const h = await uncertain(); h.script.sendKeysError = errInvalidFlags('send-keys')
+    expect(await h.step()).toBe('blocked')
+    expect(h.logs.join()).toContain('CSCB bug: malformed covered send-keys')
+    expect(h.records().filter(r => r.kind === 'submission-blocked')).toHaveLength(1)
+    expect(h.notices).toHaveLength(1)
+  })
+  test('U4 Final not_started from the repeat preserves the new-ID path', async () => {
+    const h = await uncertain()
+    h.script.sendKeysResult = cannedBusyResult({ class: 'not_started', final: true, resend_safe: true, retry_with: 'new_id', wait: null })
+    expect(await h.step()).toBe('waiting')
+    expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(1)
+    h.script.sendKeysResult = delivered()
+    await h.advance(h.module.COVERED_DELIVERY_RETRY_MS); expect(await h.step()).toBe('delivered')
+    expect(h.calls.sendKeysCalls[2]!.delivery_request_id).toContain('/retry-')
+  })
+  test('U5 a late original and repeat share one AD Message and one delivered record', async () => {
+    const h = await busy(), owners = new Map<string, ReturnType<typeof delivered>>()
+    const admit = (params: typeof h.calls.sendKeysCalls[number]) => {
+      const pair = JSON.stringify([params.caller_uuid, params.delivery_request_id])
+      if (!owners.has(pair)) owners.set(pair, delivered())
+      return owners.get(pair)!
+    }
+    h.script.sendKeysError = errCallTimeout('send-keys')
+    await expect(h.step()).rejects.toThrow()
+    const lateOriginal = h.calls.sendKeysCalls[0]!
+    h.script.sendKeysError = undefined
+    h.script.sendKeysFn = admit
+    h.script.getDeliveryFn = params => cannedDeliveryLookup(owners.get(JSON.stringify([params.caller_uuid, params.delivery_request_id])) ?? null, owners.size ? 'found' : 'unknown')
+    await h.advance(); expect(await h.step()).toBe('delivered')
+    admit(lateOriginal)
+    expect(owners.size).toBe(1)
+    expect(h.calls.sendKeysCalls).toEqual([lateOriginal, lateOriginal])
+    expect(h.records().filter(r => r.kind === 'delivered')).toHaveLength(1)
+    expect(h.completions).toBe(1)
+  })
+  test.each(['uncovered', 'not-ready', 'fresh-uncovered', 'guard-changed'] as const)('U6 %s keeps lookup-only', async mode => {
+    const h = await uncertain()
+    if (mode === 'uncovered') h.row = { ...h.row, busy_send: 'not_covered' }
+    if (mode === 'not-ready') h.ready(false)
+    if (mode === 'fresh-uncovered') h.read(async () => ({ ...h.row, busy_send: 'not_covered' }))
+    if (mode === 'guard-changed') h.read(async () => { h.ready(false); return h.row })
+    expect(await h.step()).toBe('waiting')
+    await h.advance(h.module.COVERED_DELIVERY_RETRY_MS); expect(await h.step()).toBe('waiting')
+    expect(h.calls.sendKeysCalls).toHaveLength(1)
+    expect(h.calls.getDeliveryCalls).toHaveLength(2)
+    expect(h.records().filter(r => r.kind === 'refused')).toEqual([])
+  })
+  test('U7 a new head resets the same-pair repeat budget', async () => {
+    const h = await uncertain()
+    h.script.sendKeysError = errCallTimeout('send-keys')
+    for (const delay of NOT_NOW_RETRY_MS) { await expect(h.step()).rejects.toThrow(); await h.advance(delay) }
+    expect(await h.step()).toBe('waiting')
+    h.script.getDeliveryResult = cannedDeliveryLookup(delivered())
+    await h.advance(h.module.COVERED_DELIVERY_RETRY_MS); expect(await h.step()).toBe('delivered')
+    const next = await h.queue.accept('alpha', injectedInput({ text: 'next head' }))
+    if (next.status !== 'accepted') throw new Error('accept failed')
+    await h.queue.append('alpha', { v: 1, kind: 'fixed', seq: next.seq, parts: ['next head'] })
+    const stepNext = () => h.step({ item: h.queue.item('alpha', next.seq)! })
+    await h.advance(); await expect(stepNext()).rejects.toThrow()
+    h.script.sendKeysError = undefined; h.script.sendKeysResult = delivered()
+    h.script.getDeliveryResult = cannedDeliveryLookup(null, 'unknown')
+    await h.advance(); expect(await stepNext()).toBe('delivered')
+    expect(h.calls.sendKeysCalls.slice(-2).map(p => p.delivery_request_id)).toEqual(Array(2).fill(h.calls.sendKeysCalls.at(-1)!.delivery_request_id))
+    expect(h.queue.openCount('alpha')).toBe(0)
+  })
+})
+
 describe('b.r6d covered journal failure boundaries', () => {
-  test.each(['before-send', 'after-send'] as const)('process loss %s leaves only lookup authority after durable queue reopen', async boundary => {
+  test.each(['before-send', 'after-send'] as const)('process loss %s repeats the same pair after unknown and delivers after durable queue reopen', async boundary => {
     const h = await busy()
     if (boundary === 'before-send') {
       await h.queue.append('alpha', { v: 1, kind: 'submitted', seq: h.seq, part: 1, attempt: 1, at: 1000,
@@ -2892,10 +3207,13 @@ describe('b.r6d covered journal failure boundaries', () => {
     const pair = h.intent()
     await h.restart()
     h.script.getDeliveryResult = cannedDeliveryLookup(null, 'unknown')
-    expect(await h.step()).toBe('waiting')
-    expect(h.calls.sendKeysCalls).toHaveLength(boundary === 'after-send' ? 1 : 0)
+    h.script.sendKeysError = undefined
+    h.script.sendKeysResult = cannedBusyResult({ class: 'delivered_confirmed', final: true, wait: null })
+    expect(await h.step()).toBe('delivered')
+    expect(h.calls.sendKeysCalls).toHaveLength(boundary === 'after-send' ? 2 : 1)
+    expect(h.calls.sendKeysCalls.at(-1)).toMatchObject({ caller_uuid: pair.caller_uuid, delivery_request_id: pair.delivery_request_id, text: h.queue.item('alpha', h.seq)!.fixed!.parts[0] })
     expect(h.calls.getDeliveryCalls).toEqual([{ caller_uuid: pair.caller_uuid, delivery_request_id: pair.delivery_request_id }])
-    expect(h.queue.openCount('alpha')).toBe(1)
+    expect(h.queue.openCount('alpha')).toBe(0)
   })
 
   test('a completed handover recovered after a lost send reply completes once without sending again', async () => {
@@ -2935,12 +3253,13 @@ describe('b.r6d covered journal failure boundaries', () => {
     const original = h.queue.append.bind(h.queue)
     let fail = true
     h.queue.append = async (key, record) => { if (record.kind === kind && fail) throw new Error('EIO journal'); await original(key, record) }
-    h.script.sendKeysResult = cannedBusyResult({ class: 'delivered_confirmed', final: true, reason: 'exact_intake', wait: null })
+    const final = cannedBusyResult({ class: 'delivered_confirmed', final: true, reason: 'exact_intake', wait: null })
+    h.script.sendKeysResult = final
     await expect(h.step()).rejects.toThrow('EIO journal')
     expect(h.completions).toBe(0)
     expect(h.calls.sendKeysCalls).toHaveLength(kind === 'submitted' ? 0 : 1)
     fail = false; await h.restart()
-    h.script.getDeliveryResult = cannedDeliveryLookup(null, 'unknown')
+    h.script.getDeliveryResult = cannedDeliveryLookup(final)
     await h.step()
     expect(h.calls.getDeliveryCalls).toHaveLength(kind === 'delivered' ? 1 : 0)
     expect(h.calls.sendKeysCalls).toHaveLength(1)
@@ -2977,6 +3296,135 @@ describe('b.r6d covered journal failure boundaries', () => {
 })
 
 describe('b.r6d regression: covered production engine outcomes', () => {
+  async function preparingCovered(resolveUserName: () => Promise<string>) {
+    const calls = makeStubCallLog(), getAt: number[] = [], sendAt: number[] = []
+    const terminal = cannedBusyResult({ class: 'delivered_confirmed', final: true, reason: 'exact_intake', wait: null })
+    const script = { ...calls, sendKeysResult: terminal, getDeliveryResult: cannedDeliveryLookup(terminal) }
+    const client = makeStubClient(script)
+    const h = await harness({ clientFor: async () => client, preparation: { resolveUserName } })
+    client.get = async params => {
+      calls.getCalls.push(params); getAt.push(h.clock.now())
+      return { ...h.p().row, busy_send: 'covered' }
+    }
+    const send = client.sendKeys.bind(client)
+    client.sendKeys = async params => { sendAt.push(h.clock.now()); return send(params) }
+    const accepted = await h.queue.accept('alpha', slackInput())
+    if (accepted.status !== 'accepted') throw new Error('fixture Slack acceptance failed')
+    return { h, client, calls, script, getAt, sendAt, terminal, item: accepted.item! }
+  }
+
+  test.each([0, 500])('b.9ty: covered fixation during the first tick sends after %s ms without a row poll', async delay => {
+    const name = Promise.withResolvers<string>(), reading = Promise.withResolvers<void>()
+    const { h, client, calls, sendAt, item } = await preparingCovered(() => name.promise)
+    const preparing = h.preparation.prepare('alpha', item)
+    const get = client.get.bind(client)
+    let first = true
+    client.get = async params => {
+      if (first) {
+        first = false; reading.resolve()
+        if (delay === 0) { name.resolve('sender'); await preparing }
+      }
+      return get(params)
+    }
+    const ticking = h.tick()
+    await reading.promise
+    if (delay > 0) {
+      await h.clock.flush()
+      expect(h.queue.item('alpha', item.accepted.seq)!.fixed).toBeUndefined()
+      expect(calls.sendKeysCalls).toEqual([])
+      h.clock.setTimeout(() => name.resolve('sender'), delay)
+      await h.clock.advance(delay - 1)
+      expect(calls.sendKeysCalls).toEqual([])
+      await h.clock.advance(1)
+    }
+    await preparing; await ticking
+    expect(h.clock.now()).toBe(delay)
+    expect(h.queue.item('alpha', item.accepted.seq)!.fixed).toBeDefined()
+    expect(calls.sendKeysCalls).toHaveLength(1)
+    expect(sendAt).toEqual([delay])
+    expect(calls.sendKeysCalls[0]).toMatchObject({ send_mode: 'wait_turn', confirmed_delivery: true })
+    expect(calls.sendKeysCalls[0]).not.toHaveProperty('no_enter')
+    expect(calls.sendKeysCalls[0]).not.toHaveProperty('key')
+    expect(h.errors).toEqual([])
+  })
+
+  test.each(['rejected', 'retry-pending'] as const)('b.9ty: %s covered preparation keeps poll cadence and never submits', async outcome => {
+    const name = Promise.withResolvers<string>()
+    const { h, calls, getAt, item } = await preparingCovered(() => name.promise)
+    h.failAppend('fixed')
+    const preparing = h.preparation.prepare('alpha', item).catch(error => error)
+    const prepare = h.preparation.prepare.bind(h.preparation), prepareAt: number[] = []
+    h.preparation.prepare = (key, item) => { prepareAt.push(h.clock.now()); return prepare(key, item) }
+    const ticking = outcome === 'rejected' ? h.tick() : undefined
+    await h.clock.flush()
+    name.resolve('sender')
+    expect(await preparing).toMatchObject({ code: 'ENOSPC' })
+    if (ticking) await ticking
+    else await h.tick()
+    expect(h.preparation.owns('alpha', item.accepted.seq)).toBe(true)
+    expect(prepareAt).toEqual([0])
+    for (let poll = 1; poll <= 3; poll++) {
+      await h.clock.advance(DELIVERY_ROW_POLL_MS - 1)
+      expect(getAt).toHaveLength(poll)
+      await h.clock.advance(1)
+      expect(getAt).toEqual(Array.from({ length: poll + 1 }, (_, i) => i * DELIVERY_ROW_POLL_MS))
+      expect(prepareAt).toEqual(getAt)
+    }
+    expect(h.queue.item('alpha', item.accepted.seq)!.fixed).toBeUndefined()
+    expect(h.records().filter(r => r.kind === 'submitted')).toEqual([])
+    expect(calls.sendKeysCalls).toEqual([])
+    expect(calls.getDeliveryCalls).toEqual([])
+    expect(h.errors).toHaveLength(outcome === 'rejected' ? 1 : 0)
+  })
+
+  test('b.9ty: one covered delivery stays within the pre-fix AD call count', async () => {
+    const name = Promise.withResolvers<string>()
+    const { h, calls, item } = await preparingCovered(() => name.promise)
+    const preparing = h.preparation.prepare('alpha', item)
+    const ticking = h.tick()
+    await h.clock.flush()
+    name.resolve('sender')
+    await preparing; await ticking
+    // The base needs one initial get, one post-fixation poll and two guarded
+    // gets before its single send. Allow that baseline without requiring it.
+    await h.clock.advance(DELIVERY_ROW_POLL_MS)
+    expect(calls.getCalls.length).toBeLessThanOrEqual(4)
+    expect(calls.sendKeysCalls).toHaveLength(1)
+    expect(calls.getDeliveryCalls).toEqual([])
+    expect(calls.readPaneCalls).toEqual([])
+    expect(h.queue.openCount('alpha')).toBe(0)
+    expect(h.errors).toEqual([])
+  })
+
+  test('b.9ty: same-run fixation preserves covered FIFO and one durable submission per item', async () => {
+    const name = Promise.withResolvers<string>()
+    const { h, calls, script, terminal, item } = await preparingCovered(() => name.promise)
+    script.sendKeysResult = cannedBusyResult()
+    script.getDeliveryResult = cannedDeliveryLookup(cannedBusyResult())
+    const successor = await h.accept('FIFO successor')
+    const preparing = h.preparation.prepare('alpha', item)
+    const ticking = h.tick()
+    await h.clock.flush()
+    name.resolve('sender')
+    await preparing; await ticking
+    await h.clock.advance(DELIVERY_ROW_POLL_MS)
+    const fixedHead = h.queue.item('alpha', item.accepted.seq)!.fixed!.parts[0]
+    expect(calls.sendKeysCalls.map(p => p.text)).toEqual([fixedHead])
+    expect(h.records().filter(r => r.kind === 'submitted').map(r => r.seq)).toEqual([item.accepted.seq])
+    await h.clock.advance(DELIVERY_ROW_POLL_MS * 2)
+    expect(calls.sendKeysCalls.map(p => p.text)).toEqual([fixedHead])
+    expect(h.queue.item('alpha', successor.accepted.seq)!.delivered).toBe(false)
+    script.getDeliveryResult = cannedDeliveryLookup(terminal)
+    script.sendKeysResult = terminal
+    await h.clock.advance(DELIVERY_ROW_POLL_MS * 3)
+    expect(calls.sendKeysCalls.map(p => p.text)).toEqual([fixedHead, 'FIFO successor'])
+    expect(h.records().filter(r => r.kind === 'submitted').map(r => r.seq)).toEqual([item.accepted.seq, successor.accepted.seq])
+    expect(h.records().filter(r => r.kind === 'delivered').map(r => r.seq)).toEqual([item.accepted.seq, successor.accepted.seq])
+    expect(h.records().filter(r => r.kind === 'sent')).toEqual([])
+    expect(h.queue.openCount('alpha')).toBe(0)
+    expect(h.errors).toEqual([])
+  })
+
   test('covered reply loss after acceptance recovers by lookup across restart with FIFO and one send per item', async () => {
     let loseReply = true
     const acceptedInAd: string[] = [], calls = makeStubCallLog()

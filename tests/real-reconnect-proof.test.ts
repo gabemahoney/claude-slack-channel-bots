@@ -1,9 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { assertReconnectProof, hasNewOpenSocket, socketTickets, stubSocketRecords } from './integration/fixtures/real-case-assertions.ts'
+import { coveredReconnectPairs, assertReconnectProof, hasNewOpenSocket, socketTickets, stubSocketRecords } from './integration/fixtures/real-case-assertions.ts'
 import { runFixture } from './test-helpers/test33-receipt-boundary.ts'
+import { DEFAULT_STORE_PATH } from '../src/agent-director-startup.ts'
+import { shimCommand } from './integration/fixtures/transcript-receipts.ts'
+import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 
 // test-37's reconnect proofs. Case 4 (gate held) accepts the native client's
 // own MCP re-init as well as a typed reconnect: b.88t decision 7, a proof
@@ -15,7 +19,20 @@ const at = (clock: string) => Date.parse(`2026-11-21T03:${clock}Z`)
 const KEY = 'mcp', ITEM = '<channel>gate held second</channel>', RECONNECT = '/mcp reconnect slack-channel-router'
 const HOLD = at('44:48.950'), RELEASE = HOLD + 5000, TEXT = at('45:01.300')
 type Call = { at: number; pid?: string; words: string[] }
-const call = (when: number, text: string): Call => ({ at: when, pid: String(when), words: ['send-keys', '--instance-id', 'cscb_' + KEY, '--text', text, '--no-enter'] })
+// CSCB buildAdClientOptions -> SubprocessClient -> buildArgv: storePath is
+// forwarded verbatim, and createIfMissing:true adds no flag (argv.ts:161-169).
+// Import only the candidate's pure builder. Without its source, the exact
+// output snapshots below include the same global prefix, never a fake client.
+const candidateArgv = process.env.CSCB_TEST_AD_CLIENT_PACKAGE
+  ? join(process.env.CSCB_TEST_AD_CLIENT_PACKAGE, 'src/internal/argv.ts') : undefined
+const buildRealArgv: ((path: string, verb: string, params: object, globals: object) => string[]) | undefined = candidateArgv && existsSync(candidateArgv)
+  ? (await import(candidateArgv)).buildArgv : undefined
+const clientCall = (when: number, verb: string, params: object, snapshot: string[]): Call => ({ at: when,
+  words: buildRealArgv ? buildRealArgv('/inert/never-executed-ad', verb, params, { storePath: DEFAULT_STORE_PATH, createIfMissing: true }).slice(1)
+    : ['--store-path', DEFAULT_STORE_PATH, ...snapshot],
+})
+const call = (when: number, text: string): Call => ({ ...clientCall(when, 'send-keys', { instance_id: 'cscb_' + KEY, text, no_enter: true },
+  ['send-keys', '--instance-id', 'cscb_' + KEY, '--text', text, '--no-enter']), pid: String(when) })
 const line = (clock: string, body: string) => `[2026-11-21T03:${clock}Z] [slack] ${body}`
 const connected = (clock: string, key = KEY) => line(clock, `Session connected: persona "${key}" (key=${key}) cwd="/tmp/t/work/${key}"`)
 const cscbReconnect = (clock: string) => line(clock, `reconnecting MCP server "slack-channel-router": persona=${KEY}`)
@@ -36,6 +53,110 @@ const r37aCalls = () => [...earlier, call(TEXT, ITEM)]
 const prove = (calls: Call[], log: string[], hold: number | null = HOLD, after = RELEASE, key = KEY) =>
   assertReconnectProof(ITEM, calls, log, key, after, hold ?? undefined)
 const reason = (f: () => unknown) => { try { f() } catch (e) { return (e as Error).message } return 'accepted' }
+
+// Exact 0.19.0 verb-output snapshots (src/internal/argv.ts:377-399,
+// :477-479, :552-556 and :255-268); pinned 0.18.8 lacks covered-send flags.
+const INSTANCE = 'cscb_' + KEY
+const coveredPause = clientCall(RELEASE + 1, 'pause', { instance_id: INSTANCE, only_if_waiting: true }, ['pause', '--instance-id', INSTANCE, '--only-if-waiting'])
+const coveredResume = clientCall(RELEASE + 100, 'resume', { instance_id: INSTANCE }, ['resume', '--instance-id', INSTANCE])
+const coveredSend = clientCall(TEXT, 'send-keys', { instance_id: INSTANCE, text: ITEM, delivery_request_id: 'request', send_mode: 'wait_turn', confirmed_delivery: true, caller_uuid: 'caller' },
+  ['send-keys', '--instance-id', INSTANCE, '--text', ITEM, '--delivery-request-id', 'request', '--send-mode', 'wait_turn', '--confirmed-delivery=true', '--caller-uuid', 'caller'])
+const coveredReuse = clientCall(RELEASE + 300, 'spawn', { cwd: '/tmp/t/work/mcp', agent: 'claude', instance_id: INSTANCE, reuse_finished: true },
+  ['spawn', '--cwd', '/tmp/t/work/mcp', '--agent', 'claude', '--instance-id', INSTANCE, '--reuse-finished'])
+const noTranscriptLog = [
+  line('44:54.100', 'spawnForPersona: ErrJsonlNeverWritten message="spawn cscb_mcp has produced no transcript on disk" on resume for "mcp" (key=mcp) — a reuse spawn of the same id follows; nothing is deleted'),
+  line('44:54.300', 'reuseSpawnForPersona: reuse-spawned "mcp" (key=mcp) instanceId=cscb_mcp — a fresh conversation on its own id; its Claude row retains its AD life and prior sessions'),
+  connected('44:55.752'),
+]
+// j20261202223953-e8116c, test-37 case 1: these server-log stamps and
+// no-transcript/reuse/connect sequence are from the native failure. The
+// archived output contains no shim log, so call times are modeled within
+// those recorded intervals; argv comes from the real builder above.
+const nativeAt = (clock: string) => Date.parse('2026-12-02T22:41:' + clock + 'Z')
+const nativeReuseCalls = [
+  { ...coveredPause, at: nativeAt('04.100') }, { ...coveredResume, at: nativeAt('04.300') },
+  { ...coveredReuse, at: nativeAt('04.340') }, { ...coveredSend, at: nativeAt('06.480') },
+]
+const nativeReuseLog = [
+  '[2026-12-02T22:41:04.328Z] [slack] spawnForPersona: ErrJsonlNeverWritten message="spawn cscb_mcp session 242197a3-a6c9-4050-ac6a-d25de5582eb4 has produced no transcript on disk" on resume for "mcp" (key=mcp) — a reuse spawn of the same id follows; nothing is deleted',
+  '[2026-12-02T22:41:04.369Z] [slack] reuseSpawnForPersona: reuse-spawned "mcp" (key=mcp) instanceId=cscb_mcp — a fresh conversation on its own id; its Claude row retains its AD life and prior sessions',
+  '[2026-12-02T22:41:04.881Z] [slack] Session connected: persona "mcp" (key=mcp) cwd="/tmp/t/work/mcp"',
+]
+
+describe('b.6hj covered reconnect proof', () => {
+  const pause = coveredPause, resume = coveredResume, send = coveredSend
+  test.each(['--store-path', '--home', '--tmux-command', '--create-if-missing'])('reads %s in both global spellings before the verb', flag => {
+    for (const prefix of [[flag, 'value'], [flag + '=value'], ['--home=h', flag, 'value', '--create-if-missing=false']]) {
+      const prefixed = [pause, resume, send].map(c => ({ ...c, words: [...prefix, ...c.words.slice(2)] }))
+      expect(shimCommand(prefixed[0]!.words).verb).toBe('pause')
+      expect(prove(prefixed, r37aLog).path).toBe('covered')
+    }
+    // A value that looks like a verb flag is still only a global value.
+    const prefixed = [pause, resume, send].map(c => ({ ...c, words: [flag, '--only-if-waiting', ...c.words.slice(2)] }))
+    expect(prove(prefixed, r37aLog).path).toBe('covered')
+  })
+  test('uses the real candidate argv and accepts its covered send in an ungated case', () => {
+    for (const c of [pause, resume, coveredReuse, send]) expect(c.words.slice(0, 2)).toEqual(['--store-path', DEFAULT_STORE_PATH])
+    expect(send.words).toContain('--confirmed-delivery=true')
+    expect(pause.words).toContain('--only-if-waiting')
+    expect(prove([pause, resume, send], r37aLog, null).path).toBe('covered')
+  })
+  test('also accepts the bare confirmed flag used by the synthetic custody transport', () => {
+    const bare = { ...send, words: send.words.map(w => w === '--confirmed-delivery=true' ? '--confirmed-delivery' : w) }
+    expect(prove([pause, resume, bare], r37aLog).path).toBe('covered')
+  })
+  test.each(['false', '1', 'TRUE', '', 'future'] as const)('rejects confirmed-delivery=%s without falling through to native recovery', value => {
+    const invalid = { ...send, words: send.words.map(w => w === '--confirmed-delivery=true' ? '--confirmed-delivery=' + value : w) }
+    expect(reason(() => prove([pause, resume, invalid], r37aLog))).not.toBe('accepted')
+  })
+  test.each(['ErrJsonlNeverWritten', 'ErrJsonlMissing', 'ErrNoSessionId'])('accepts conditional pause, %s resume, same-id reuse and a fresh connection', refusal => {
+    const logs = noTranscriptLog.map(l => l.replace('ErrJsonlNeverWritten', refusal))
+    expect(prove([pause, resume, coveredReuse, send], logs, null).path).toBe('covered')
+  })
+  test('accepts native test-37 never-written recovery chronology with the actual client wire spelling', () => {
+    expect(prove(nativeReuseCalls, nativeReuseLog, null, nativeAt('03.900'))).toEqual({ path: 'covered', at: nativeAt('04.100'), sent: nativeAt('06.480') })
+  })
+  test.each(['plain-reuse', 'false-reuse', 'foreign-reuse', 'late-reuse', 'connect-before-reuse', 'no-refusal', 'foreign-refusal', 'unknown-refusal', 'no-reuse-log', 'foreign-reuse-log', 'foreign-connect', 'unconditional-extra-pause', 'pause-in-hold', 'resume-in-hold', 'spawn-in-hold', 'no-reuse', 'two-reuses'] as const)('rejects no-transcript %s evidence', fault => {
+    const reuse = { ...coveredReuse, words: [...coveredReuse.words] }
+    let logs = [...noTranscriptLog], calls = [pause, resume, reuse, send]
+    if (fault === 'plain-reuse') reuse.words.pop()
+    if (fault === 'false-reuse') reuse.words[reuse.words.indexOf('--reuse-finished')] = '--reuse-finished=false'
+    if (fault === 'foreign-reuse') reuse.words[reuse.words.indexOf('--instance-id') + 1] = 'cscb_foreign'
+    if (fault === 'late-reuse') reuse.at = TEXT + 1
+    if (fault === 'connect-before-reuse') reuse.at = at('44:56.000')
+    if (fault === 'no-refusal') logs.shift()
+    if (fault === 'foreign-refusal') logs[0] = logs[0]!.replace('(key=mcp)', '(key=foreign)')
+    if (fault === 'unknown-refusal') logs[0] = logs[0]!.replace('ErrJsonlNeverWritten', 'ErrCallTimeout')
+    if (fault === 'no-reuse-log') logs.splice(1, 1)
+    if (fault === 'foreign-reuse-log') logs[1] = logs[1]!.replace('instanceId=cscb_mcp', 'instanceId=cscb_foreign')
+    if (fault === 'foreign-connect') logs[2] = logs[2]!.replace('(key=mcp)', '(key=foreign)')
+    if (fault === 'unconditional-extra-pause') calls = [pause, { ...pause, at: pause.at + 1, words: pause.words.slice(0, -1) }, resume, reuse, send]
+    if (fault === 'resume-in-hold') calls = [pause, { ...resume, at: HOLD + 1 }, reuse, send]
+    if (fault === 'pause-in-hold') calls = [{ ...pause, at: HOLD + 1 }, pause, resume, reuse, send]
+    if (fault === 'spawn-in-hold') calls = [{ ...reuse, at: HOLD + 1 }, pause, resume, reuse, send]
+    if (fault === 'no-reuse') calls = [pause, resume, send]
+    if (fault === 'two-reuses') calls = [pause, resume, reuse, { ...reuse, at: reuse.at + 1 }, send]
+    expect(reason(() => prove(calls, logs))).not.toBe('accepted')
+  })
+  test('counts completed conditional pairs, never refused pauses or foreign resumes', () => {
+    expect(coveredReconnectPairs([pause, { ...pause, at: pause.at + 1 }, resume], 'cscb_' + KEY)).toHaveLength(1)
+    expect(coveredReconnectPairs([pause, { ...resume, words: resume.words.map(w => w === INSTANCE ? 'other' : w) }], 'cscb_' + KEY)).toEqual([])
+    expect(coveredReconnectPairs([{ ...pause, words: pause.words.slice(0, -1) }, resume], 'cscb_' + KEY)).toEqual([])
+    expect(coveredReconnectPairs([pause, resume], 'cscb_' + KEY, resume.at + 1)).toEqual([])
+  })
+  test('requires conditional pause, ordered resume and fresh connected evidence before the covered send', () => {
+    expect(prove([pause, resume, send], r37aLog).path).toBe('covered')
+  })
+  test.each(['plain', 'reversed', 'foreign', 'late', 'no-connect', 'in-hold'] as const)('rejects %s evidence', fault => {
+    const p = { ...pause, words: [...pause.words] }, r = { ...resume, words: [...resume.words] }
+    if (fault === 'plain') p.words.pop()
+    if (fault === 'reversed') r.at = p.at - 1
+    if (fault === 'foreign') p.words[p.words.indexOf('--instance-id') + 1] += 'other'
+    if (fault === 'late') r.at = TEXT + 1
+    if (fault === 'in-hold') p.at = HOLD + 1
+    expect(reason(() => prove([p, r, send], fault === 'no-connect' ? [] : r37aLog))).not.toBe('accepted')
+  })
+})
 
 describe('gate-held reconnect proof (case 4)', () => {
   test('typed reconnect after the release passes as before and records the typed path', () => {
@@ -188,6 +309,47 @@ describe('reconnect-proof and reconnects CLI', () => {
     writeFileSync(join(home, 'shim.log'), calls.map(c => ['call', c.at / 1000, c.pid, '1', 'bun', c.words.map(quote).join(' ')].join('\t')).join('\n') + '\n')
   }
   const cli = (...args: string[]) => runFixture('fixtures/real-case-assertions.ts', [args[0]!, home, KEY, join(home, 'shim.log'), join(home, 'projects'), ...args.slice(1)])
+  test('a failed proof dumps only this instance since its mark, without bodies or environment values', async () => {
+    const send = { ...coveredSend, words: [...coveredSend.words, '--env', 'PRIVATE=hidden-environment-value', '--agent-args', 'hidden-agent-token'] }
+    write([{ ...coveredPause, at: RELEASE - 1 }, send,
+      { ...send, words: send.words.map(w => w === INSTANCE ? 'cscb_foreign' : w) }], [])
+    const failed = await cli('reconnect-proof', '1', String(RELEASE))
+    expect(failed.code).toBe(1)
+    expect(failed.err).toEqual(['real-case-assertions: covered delivery lacks conditional pause then resume'])
+    const dump = failed.out.find(l => l.startsWith('recorded: reconnect-proof AD calls '))!
+    const calls = JSON.parse(dump.slice('recorded: reconnect-proof AD calls '.length))
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatchObject({ at: TEXT, verb: 'send-keys' })
+    expect(calls[0].words).toContain('--store-path'); expect(calls[0].words).toContain('--text')
+    expect(dump).not.toContain(ITEM); expect(dump).not.toContain('hidden-environment-value'); expect(dump).not.toContain('hidden-agent-token')
+    expect(dump).toContain('[redacted]')
+    // Case 1/4 use command substitution: a stdout dump would otherwise be
+    // swallowed when set -e exits the failed assignment. Run the exact shell
+    // wrapper with the real proof's output and status behind an inert bun.
+    const script = readFileSync(join(import.meta.dir, 'integration/test-37-fmk-real-mcp.sh'), 'utf8')
+    const wrapper = script.slice(script.indexOf('case_assert()'), script.indexOf('\n# start_server'))
+    const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'"
+    const program = ['set -euo pipefail', 'CASE_ASSERT=inert', 'SLACK_STATE_DIR=inert', 'REAL_KEY=mcp', 'SCENARIO_AD_SHIM_LOG=inert', wrapper,
+      `bun() { printf '%s\\n' ${quote(failed.out.join('\n'))}; printf '%s\\n' ${quote(failed.err.join('\n'))} >&2; return 1; }`,
+      'captured="$(case_assert reconnect-proof 1 0)"', 'echo should-not-reach'].join('\n')
+    const shell = spawnSync('/bin/bash', ['--noprofile', '--norc', '-c', program], {
+      env: hostSafeChildEnv(home, { tools: [] }), encoding: 'utf8', timeout: 2000,
+    })
+    expect(shell.status).toBe(1)
+    expect(shell.stderr).toContain(failed.err[0]!)
+    expect(shell.stderr).toContain(dump)
+    expect(shell.stdout).not.toContain('should-not-reach')
+  })
+  test('records covered recovery for the native never-written timeline and counts its conditional pair', async () => {
+    write(nativeReuseCalls, nativeReuseLog)
+    const covered = await cli('reconnect-proof', '1', String(nativeAt('03.900')))
+    expect(covered.code).toBe(0)
+    expect(covered.out.join('\n')).toContain('recorded: covered MCP reconnect precedes item 1 after hold ')
+    const pairs = [0, 10_000, 20_000, 30_000].flatMap(offset => nativeReuseCalls.map(c => ({ ...c, at: c.at + offset })))
+    write(pairs, nativeReuseLog)
+    expect((await cli('reconnects', '4', 'covered')).code).toBe(0)
+    expect((await cli('reconnects', '4')).code).not.toBe(0)
+  })
   test('case 4 records the native path; ungated use of the same evidence fails', async () => {
     write(r37aCalls(), r37aLog)
     const native = await cli('reconnect-proof', '1', String(RELEASE), String(HOLD))

@@ -18,11 +18,14 @@ export async function makeEngineHarness(options: { onInfo?(key: string, message:
   onKeyError?: DeliveryEngineDeps['onKeyError']
   receiptReader?: DeliveryEngineDeps['receiptReader']
   inputHolds?: DeliveryEngineDeps['inputHolds']
+  reconnect?: DeliveryEngineDeps['reconnect']
+  clock?: ReturnType<typeof createFakeClock>
+  scheduleRestart?: DeliveryEngineDeps['scheduleRestart']
   /** Preparation's Slack client and name lookup, withdrawal time, log, persona and part limit; `clientFor` above is the engine's AD client. */
   preparation?: Partial<Pick<DeliveryPreparationDeps, 'clientFor' | 'resolveUserName' | 'now' | 'log' | 'persona' | 'tagMaxBytes'>> } = {}) {
   if (options.queue && !options.stateDir) throw new Error('an external queue needs its owned stateDir')
   const root = options.stateDir ?? mkdtempSync(join(tmpdir(), 'delivery-engine-'))
-  const clock = createFakeClock(), events: DeliveryEngineEvent[] = [], errors: unknown[] = []
+  const clock = options.clock ?? createFakeClock(), events: DeliveryEngineEvent[] = [], errors: unknown[] = []
   const calls: { key: string; verb: string; at: number; params: unknown }[] = []
   const restarts: { key: string; cwd: string }[] = [], order: string[] = [], failures = new Map<string, number>()
   const received: { key: string; seq: number }[] = []
@@ -87,8 +90,8 @@ export async function makeEngineHarness(options: { onInfo?(key: string, message:
       isUp: options.isUp ?? (key => personas.get(key)?.state.up ?? false), isLatched: key => personas.get(key)?.state.latched ?? false,
       isHeld: key => personas.get(key)?.state.held ?? false, isConnected: key => personas.get(key)?.state.connected ?? false,
       prepare: (key, item) => preparation.owns(key, item.accepted.seq) ? preparation.prepare(key, item) : Promise.resolve(),
-      isRestartPendingOrActive: key => personas.get(key)?.state.restartPending ?? false, scheduleRestart: (key, cwd) => restarts.push({ key, cwd }),
-      reconnect: async (key, _client, beforeCall) => { beforeCall(); calls.push({ key, verb: 'reconnect', at: clock.now(), params: {} }) },
+      isRestartPendingOrActive: key => personas.get(key)?.state.restartPending ?? false, scheduleRestart: options.scheduleRestart ?? ((key, cwd) => restarts.push({ key, cwd })),
+      reconnect: options.reconnect ?? (async (key, _client, beforeCall) => { beforeCall(); calls.push({ key, verb: 'reconnect', at: clock.now(), params: {} }) }),
       onInfo: options.onInfo, onCoveredBlocked: options.onCoveredBlocked, onSubmissionUnconfirmed: options.onSubmissionUnconfirmed, onRow: options.onRow, inspectUpgrade: options.inspectUpgrade, refreshTranscript: options.refreshTranscript, onEvent: event => { events.push(event); options.onEvent?.(event) }, onError: (_key, error) => errors.push(error),
       onKeyError: options.onKeyError ?? (async (_key, error) => { errors.push(error) }),
     })

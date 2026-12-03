@@ -1647,7 +1647,7 @@ describe('step 6\'s Start Values reason: one reuse of the same id with P\'s curr
     expect(outcome).toMatchObject({ kind: LIVE_ROW_OUTCOME_LAUNCHED, launchKind: LIVE_ROW_LAUNCH_REUSE, reason: LIVE_ROW_LAUNCH_REASON_START_VALUES_DIFFER, result: { key: p, action: 'spawned' } })
     expectOneReuseOf(h, p)
     const reuse = h.reuseSpawns()[0]!
-    expect([startLabelsIn(reuse.label), reuse.agent_args]).toEqual([startValueLabels(persona), buildPersonaAgentArgs(persona.key, h.config, h.stateDir, persona)])
+    expect([startLabelsIn(reuse.label), reuse.agent_args]).toEqual([startValueLabels(persona), buildPersonaAgentArgs(persona.key, h.config, h.stateDir, persona, h.home)])
     expect(h.stub.calls.resumeCalls).toEqual([])
     const fresh = freshStartLine(ref, differing)
     expect(freshStartLinesIn(capturedLines(h), ref)).toEqual([fresh])
