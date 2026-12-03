@@ -2,7 +2,7 @@
 # Standalone identity-only capture; the caller supplies the 4 s deadline.
 # No harness sourcing or native agents; scratch arguments support host controls.
 exec python3 - "$@" <<'PYTHON'
-"""Best-effort test-66 capture. The caller bounds the whole process to 4 s.
+"""Best-effort test-29/66 capture. The caller bounds the whole process to 4 s.
 
 Identity-only proc reads; no agent state inference, AD calls/store, terminal,
 arguments, environment or descriptor targets. Safe to run alone in scratch.
@@ -196,10 +196,45 @@ def capture_tmux(out, record, tmux):
     return panes
 
 
+def capture_controls(out, stub):
+    # Only fixture conversation files; never AD state, settings or transcripts.
+    # Bound directory entries, sessions and each regular-file read independently.
+    names = []
+    try:
+        with os.scandir(stub) as entries:
+            for index, entry in enumerate(entries):
+                if index >= 512:
+                    out.write("[stub directory entry cap reached]\n")
+                    break
+                if re.fullmatch(r"stub-claude-hooks\.[a-f0-9-]{36}", entry.name):
+                    names.append(entry.name)
+    except OSError:
+        out.section("stub controls", "[absent or unreadable]")
+        return
+    out.section("stub controls", "sessions=" + str(len(names)))
+    for name in sorted(names)[:32]:
+        control = stub / name
+        data = read_file(control, 65536)
+        complete = not data.startswith(b"[absent or unreadable]") and not data.startswith(b"[unavailable:") and not data.endswith(b"\n[truncated from tail]\n")
+        count = str(data.count(b"\n")) if complete else "unavailable-or-truncated"
+        cursor = read_file(stub / (name + ".cursor"), 256).decode(errors="replace")
+        cursor = cursor.strip() if re.fullmatch(r"(?:0|[1-9][0-9]{0,8})\n", cursor) else "absent-or-invalid"
+        out.section(name + " controls=" + count + " cursor=" + cursor, data)
+        # Registered PermissionRequest/Stop records retain their original PIDs;
+        # the independent live subtree above shows surviving hook/pipe children.
+        out.section(name + ".jsonl (registered hooks, tail)", read_file(stub / (name + ".jsonl"), 65536, tail=True))
+        for number in ("1", "2"):
+            for suffix in ("out", "err"):
+                filename = name + "." + number + "." + suffix
+                out.section(filename + " (permission hook outcome, tail)", read_file(stub / filename, 4096, tail=True))
+    if len(names) > 32:
+        out.write("[stub session cap reached]\n")
+
+
 def main():
     root, state, work_p, work_q, stub, results = map(Path, sys.argv[1:7])
     script, tmux = sys.argv[7:9]
-    if script != "test-66-shared-channel-recovery-own-post.sh":
+    if script not in ("test-66-shared-channel-recovery-own-post.sh", "test-29-invited-channels.sh"):
         return
     # runner.sh's fixed /test-results mount holds <script>.log beside this file.
     # A caller supplies a scratch results dir only for the host-safe controls.
@@ -215,7 +250,8 @@ def main():
     print("reconnect diagnostic: " + str(path), flush=True)
     out = Capture(fd)
     try:
-        out.write("test-66 phase-12 reconnect wait failed; best-effort pre-cleanup capture\n")
+        failure = "test-29 permission phase" if script == "test-29-invited-channels.sh" else "test-66 phase-12 reconnect wait"
+        out.write(failure + " failed; best-effort pre-cleanup capture\n")
         try:
             (root / "harness-tmux").lstat()
             has_record = True
@@ -236,6 +272,8 @@ def main():
         panes = capture_tmux(out, record, tmux)
         capture_processes(out, {str(work_p), str(work_q)}, record, panes, refusal)
         out.section("stub-claude-exits.jsonl (optional)", read_file(stub / "stub-claude-exits.jsonl", 65536))
+        if script == "test-29-invited-channels.sh":
+            capture_controls(out, stub)
         # Both persona workers use STUB_BIN, hence one shared MCP log in this
         # scenario (also with the e16ff82f stub). Retain per-work logs if present.
         for name, directory in (("persona p", work_p), ("persona q", work_q), ("shared stub bin: p and q", stub)):

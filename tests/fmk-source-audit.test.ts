@@ -5063,6 +5063,8 @@ describe('test-66 phase-12 reconnect diagnostic', () => {
   const capture = join(import.meta.dir, 'integration/fixtures/recovery-reconnect-diagnostic.sh')
   const hook = lib.match(/^recovery_phase12_reconnect_diagnostic\(\) \{\n[\s\S]*?^\}/m)![0]
   const script = 'test-66-shared-channel-recovery-own-post.sh'
+  const permissionEntry = readFileSync(join(import.meta.dir, 'integration/test-29-invited-channels.sh'), 'utf8')
+  const permissionScript = 'test-29-invited-channels.sh'
   let root: string
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'cscb-reconnect-diag-'))
@@ -5100,7 +5102,7 @@ printf inert`], { encoding: 'utf8', timeout: 1000, env: hostSafeChildEnv(root, {
     expect(readdirSync(join(root, 'results'))).toEqual([])
   })
 
-  test('standalone capture keeps optional old-stub logs, redacts secrets and caps server tail', () => {
+  test.each([script, permissionScript])('%s standalone capture keeps optional old-stub logs, redacts secrets and caps server tail', (script) => {
     const secret = fakeToken(BOT_TOKEN_PREFIX, 'reconnect-diagnostic')
     const log = Array.from({ length: 90 }, (_, n) => `mcp-line-${n}`).join('\n') + '\n' + secret + '\n'
     writeFileSync(join(root, 'stub/stub-mcp-session.log'), log)
@@ -5261,10 +5263,10 @@ finally:
     expect(result.stdout).toContain('PASS: env-bash script discovered')
   })
 
-  function sharedModeSetup(): string {
+  function sharedModeSetup(activeEntry = entry): string {
     const scenario = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
     const setup = scenario.match(/^if \[\[ "\$\{TEST_NAME\}" == \*-fmk-\* \]\]; then\n[\s\S]*?^fi/m)![0]
-    const name = entry.match(/^TEST_NAME=.+$/m)![0]
+    const name = activeEntry.match(/^TEST_NAME=.+$/m)![0]
     const initialMode = scenario.match(/^SCENARIO_FMK=0$/m)![0]
     return `${name}\n${initialMode}\nunset SCENARIO_REAL_TMUX SCENARIO_HOME SCENARIO_AD_START
 _scenario_fmk_setup() { printf unexpected-fmk; return 1; }
@@ -5275,7 +5277,7 @@ printf 'setup: fmk=%s real_tmux=%s home=%s\n' "$SCENARIO_FMK" "\${SCENARIO_REAL_
   }
 
   test('R14b-F1 shared test-66 setup gates the real hook before any host capture', () => {
-    const mode = sharedModeSetup()
+    const mode = sharedModeSetup(entry)
     const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-euc', `${mode}
 ${hook}
 RECOVERY_PHASE12_RECONNECT_WAIT=1
@@ -5290,16 +5292,20 @@ recovery_phase12_reconnect_diagnostic --test-only-fixture "$FIXTURE_ROOT"`], {
     expect(result.stdout).toBe('setup: fmk=0 real_tmux=unset home=unset\n')
   })
 
-  test('R14b-F1 real shared-mode hook discovers bash on the CI default socket', () => {
+  test.each([script, permissionScript])('%s real shared-mode hook discovers bash on the CI default socket', (script) => {
+    const isPermission = script === permissionScript
+    const activeEntry = isPermission ? permissionEntry : entry
+    const activeHook = isPermission ? permissionEntry.match(/^permission_failure_diagnostic\(\) \{\n[\s\S]*?^\}/m)![0] : hook
     const caller = join(root, 'call-hook.sh')
     writeFileSync(caller, `#!/bin/bash
 set -euo pipefail
-${sharedModeSetup()}
-${hook}
-RECOVERY_PHASE12_RECONNECT_WAIT=1
+${sharedModeSetup(activeEntry)}
+${activeHook}
+RECOVERY_PHASE12_RECONNECT_WAIT=1 PERMISSION_PHASE_WAIT=1
 SCENARIO_ROOT="$1" SLACK_STATE_DIR="$1/state" STUB_BIN="$1/stub" FIXTURES="$2"
 declare -A WORK=([p]="$1/p" [q]="$1/q")
-recovery_phase12_reconnect_diagnostic --test-only-fixture "$1"
+ALPHA_DIR="$1/p" BRAVO_DIR="$1/q"
+${isPermission ? 'permission_failure_diagnostic' : 'recovery_phase12_reconnect_diagnostic'} --test-only-fixture "$1"
 `)
     const sharedChecks = String.raw`    # The shell file embeds scenario.sh's actual mode decision and the actual
     # registered hook declaration. Only its explicit fixture argument changes
@@ -5330,6 +5336,10 @@ recovery_phase12_reconnect_diagnostic --test-only-fixture "$1"
         before = set((root / 'results').iterdir())
         queries = (root / 'tmux-query').read_text()
         run = subprocess.run(['/bin/bash', sys.argv[3], str(root), str(capture.parent)], capture_output=True, text=True, timeout=1.5)
+${isPermission ? `        if gate:
+            assert run.stderr.startswith('reconnect diagnostic: ') and len(run.stderr.splitlines()) == 1, run.stderr
+            run.stdout += run.stderr
+            run.stderr = ''` : ''}
         assert run.returncode == 0 and not run.stderr, (run.returncode, run.stderr)
         assert run.stdout.startswith('setup: fmk=0 real_tmux=unset home=unset\n'), run.stdout
         created = set((root / 'results').iterdir()) - before
@@ -5376,16 +5386,19 @@ recovery_phase12_reconnect_diagnostic --test-only-fixture "$1"
   // The production deadline is 4 s. Allow another 1.5 s for the observing
   // spawn timeout and 1.5 s for Bun/host overhead; no native processes run.
   const DIAGNOSTIC_CONTROL_TIMEOUT_MS = 7000
-  test('triggered hook kills a stuck collector within its four-second bound and preserves failure', () => {
+  test.each([script, permissionScript])('%s triggered hook kills a stuck collector within its four-second bound and preserves failure', (script) => {
+    const isPermission = script === permissionScript
+    const activeHook = isPermission ? permissionEntry.match(/^permission_failure_diagnostic\(\) \{\n[\s\S]*?^\}/m)![0] : hook
     writeFileSync(join(root, 'ci-image'), '')
     writeFileSync(join(root, 'recovery-reconnect-diagnostic.sh'), '#!/bin/bash\nprintf "collector-pid=%s\\n" "$$"\nexec /bin/sleep 20\n')
     const before = performance.now()
-    const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-euc', `${hook}
-RECOVERY_PHASE12_RECONNECT_WAIT=1 TEST_NAME=test-66-shared-channel-recovery-own-post
+    const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-euc', `${activeHook}
+RECOVERY_PHASE12_RECONNECT_WAIT=1 PERMISSION_PHASE_WAIT=1 TEST_NAME=${script.slice(0, -3)}
 FIXTURES="$FIXTURE_ROOT" SCENARIO_ROOT="$FIXTURE_ROOT" SLACK_STATE_DIR="$FIXTURE_ROOT/state"
 STUB_BIN="$FIXTURE_ROOT/stub"
 declare -A WORK=([p]="$FIXTURE_ROOT/p" [q]="$FIXTURE_ROOT/q")
-recovery_phase12_reconnect_diagnostic --test-only-fixture "$FIXTURE_ROOT"
+ALPHA_DIR="$FIXTURE_ROOT/p" BRAVO_DIR="$FIXTURE_ROOT/q"
+${isPermission ? 'permission_failure_diagnostic' : 'recovery_phase12_reconnect_diagnostic'} --test-only-fixture "$FIXTURE_ROOT"
 printf 'original-failure\n'
 exit 37`], {
       encoding: 'utf8', timeout: 5500,
@@ -5394,11 +5407,86 @@ exit 37`], {
     expect(performance.now() - before).toBeLessThan(5000)
     expect(result.status).toBe(37)
     expect(result.stdout).toContain('original-failure\n')
-    const pid = Number(result.stdout.match(/collector-pid=(\d+)/)?.[1])
+    const pid = Number((result.stdout + result.stderr).match(/collector-pid=(\d+)/)?.[1])
     expect(pid).toBeGreaterThan(0)
     expect(() => process.kill(pid, 0)).toThrow()
     assertNoLeak({ stdout: result.stdout, stderr: result.stderr })
   }, DIAGNOSTIC_CONTROL_TIMEOUT_MS)
+
+  test('test-29 actual permission phase arms failure capture and disarms success; gates stay inert', () => {
+    const hook = permissionEntry.match(/^permission_failure_diagnostic\(\) \{\n[\s\S]*?^\}/m)?.[0]
+    expect(hook).toBeDefined()
+    expect(permissionEntry).toContain('on_before_cleanup permission_failure_diagnostic')
+    expect(permissionEntry.indexOf('on_before_cleanup permission_failure_diagnostic')).toBeLessThan(permissionEntry.indexOf('on_before_cleanup exit_observe_stderr'))
+    const phase = permissionEntry.match(/^permission_phase\(\) \{\n[\s\S]*?^\}/m)![0]
+    for (const mode of ['success', 'complete-2', 'other-phase', 'missing-marker', 'wrong-name', 'unarmed', 'foreign-root', 'unexpected-arg']) {
+      if (mode === 'missing-marker') rmSync(join(root, 'ci-image'), { force: true })
+      else writeFileSync(join(root, 'ci-image'), '')
+      const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-euc', `${hook}
+${phase}
+TEST_NAME=test-29-invited-channels SCENARIO_ROOT="$FIXTURE_ROOT"
+ALPHA=alpha ALPHA_KEY=alpha A1=original DEST=dest PROMPT_POST=post PROMPT_TS=1
+own_posts_phase() { :; }
+permission_post() { if [[ "$MODE" == complete-2 && "$3" == 2 ]]; then exit 37; fi; }
+destination_post_matrix() { if [[ "$MODE" == other-phase ]]; then exit 37; fi; }
+matrix_message() { :; }
+edit_input() { :; }
+review_assign() { :; }
+timeout() { printf 'captured:%s\\n' "$*"; return 9; }
+FIXTURES="$FIXTURE_ROOT" SLACK_STATE_DIR="$FIXTURE_ROOT/state" STUB_BIN="$FIXTURE_ROOT/stub"
+ALPHA_DIR="$FIXTURE_ROOT/p" BRAVO_DIR="$FIXTURE_ROOT/q"
+fixture_arg="$FIXTURE_ROOT"
+[[ "$MODE" != foreign-root ]] || fixture_arg="$FIXTURE_ROOT/other"
+if [[ "$MODE" == unexpected-arg ]]; then
+ trap 'permission_failure_diagnostic unexpected' EXIT
+else
+ trap 'permission_failure_diagnostic --test-only-fixture "$fixture_arg"' EXIT
+fi
+case "$MODE" in
+ missing-marker) PERMISSION_PHASE_WAIT=1 ;;
+ wrong-name) PERMISSION_PHASE_WAIT=1; TEST_NAME=test-66-shared-channel-recovery-own-post ;;
+ unarmed) : ;;
+ foreign-root|unexpected-arg) PERMISSION_PHASE_WAIT=1 ;;
+ *) permission_phase strict alpha ;;
+esac`], { encoding: 'utf8', timeout: 1000, env: hostSafeChildEnv(root, { tools: [], extras: { FIXTURE_ROOT: root, MODE: mode } }) })
+      expect(result.status).toBe(['complete-2', 'other-phase'].includes(mode) ? 37 : 0)
+      expect(result.stdout).toBe('')
+      if (['complete-2', 'other-phase'].includes(mode)) {
+        expect(result.stderr).toContain('captured:--signal=KILL 4s bash ')
+        expect(result.stderr).toContain(`${root}/p ${root}/q ${root}/stub ${root}/results ${permissionScript}`)
+      } else expect(result.stderr).toBe('')
+    }
+  })
+
+  test('test-29 capture retains control/cursor, registered hook PIDs/outcomes and live descendants', () => {
+    const seed = String.raw`    control = root / 'stub/stub-claude-hooks.11111111-1111-4111-8111-111111111111'
+    control.write_text('permission-1\ncomplete-1\npermission-2\ncomplete-2\n')
+    Path(str(control) + '.cursor').write_text('3\n')
+    Path(str(control) + '.jsonl').write_text(json.dumps({'command':'permission-2','event':'PermissionRequest','pid':int(identity['nested_worker'])}) + '\n')
+    Path(str(control) + '.2.out').write_text('{"decision":"allow","delivery":"delivered"}\n')
+    Path(str(control) + '.2.err').write_text('https://capture.invalid/private\n')
+    (root / 'stub/stub-claude-exits.jsonl').write_text('{"cause":"signal","exit_code":143}\n')
+`
+    const checks = String.raw`    assert 'controls=4 cursor=3' in text
+    assert 'complete-2' in text and '"event": "PermissionRequest"' in text
+    assert '"pid": ' + identity['nested_worker'] in text
+    assert '"decision":"allow","delivery":"delivered"' in text
+    assert '"cause":"signal","exit_code":143' in text
+    assert 'State:' in text and all(name + ':' in text for name in ('SigBlk','SigIgn','SigCgt')) and 'wchan=' in text
+    assert 'https://capture.invalid/private' not in text and '<redacted-url>' in text
+    print('PASS: test-29 control cursor and hook/EXIT evidence with live descendants')
+`
+    const probe = discoveryProbe.replaceAll('test-66-shared-channel-recovery-own-post.sh', permissionScript)
+      .replace('    record.write_text(valid)', seed + '    record.write_text(valid)')
+      .replace('    # Pane metadata is observation only', checks + '    # Pane metadata is observation only')
+    const result = spawnSync('/usr/bin/python3', ['-c', probe, root, capture], {
+      encoding: 'utf8', timeout: 4000, env: hostSafeChildEnv(root, { tools: ['bash', 'env'] }),
+    })
+    expect(result.status).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(result.stdout).toContain('PASS: test-29 control cursor and hook/EXIT evidence with live descendants')
+    assertNoLeak({ stdout: result.stdout, stderr: result.stderr })
+  })
 })
 
 // No AD, tmux, MCP or live worker: the fixture's own hook/read-loop bytes run
