@@ -5468,6 +5468,15 @@ esac
   }
   const exitRows = () => existsSync(join(root, 'stub-claude-exits.jsonl'))
     ? readFileSync(join(root, 'stub-claude-exits.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)) : []
+  async function waitForMainLoopRead(f: Awaited<ReturnType<typeof fixture>>) {
+    // SessionStart is recorded by a foreground hook. Bash may ignore a
+    // single-PID SIGINT while waiting for that hook to finish normally.
+    const consumed = join(root, `stub-claude-input-consumed.${f.child.pid}`)
+    writeFileSync(consumed, '')
+    f.child.stdin.write('x')
+    await f.wait(() => readFileSync(consumed, 'utf8') === 'consumed\n')
+    await Bun.sleep(30) // Past post-key work, inside the next read.
+  }
   async function expectSingleSignalExit(f: Awaited<ReturnType<typeof fixture>>, signal: NodeJS.Signals = 'SIGTERM') {
     const started = performance.now()
     let timer: number | undefined
@@ -5492,11 +5501,7 @@ esac
       if (state === 'hook') {
         await f.wait(() => existsSync(join(root, 'sleeping-hook')))
       } else {
-        // Wait until report-in and a real main-loop iteration have completed.
-        writeFileSync(join(root, `stub-claude-input-consumed.${f.child.pid}`), '')
-        f.child.stdin.write('x')
-        await f.wait(() => readFileSync(join(root, `stub-claude-input-consumed.${f.child.pid}`), 'utf8') === 'consumed\n')
-        await Bun.sleep(30) // Past post-key work, inside the next 100 ms read.
+        await waitForMainLoopRead(f)
       }
       await expectSingleSignalExit(f)
       expect(exitRows()).toEqual(covered ? [{ cause: 'exit-unattributed', pid: f.child.pid,
@@ -5529,6 +5534,7 @@ esac
     const f = await fixture(true, undefined, 'at-once', undefined, undefined, 'idle')
     try {
       await f.wait(() => f.rows('SessionStart').length === 1)
+      await waitForMainLoopRead(f)
       await expectSingleSignalExit(f, `SIG${signal}`)
       const session = f.rows('SessionStart')[0].session_id
       expect(exitRows()).toEqual([{ cause: 'exit-unattributed', pid: f.child.pid,
@@ -5540,6 +5546,7 @@ esac
     const f = await fixture(true, undefined, 'at-once', undefined, undefined, 'idle')
     try {
       await f.wait(() => f.rows('SessionStart').length === 1)
+      await waitForMainLoopRead(f)
       await expectSingleSignalExit(f, 'SIGKILL')
       expect(exitRows()).toEqual([])
     } finally { f.child.kill('SIGKILL'); await f.ended }
@@ -5585,7 +5592,10 @@ esac
         signalled ? 'idle' : undefined)
       try {
         await f.wait(() => f.rows('SessionStart').length === 1)
-        if (signalled) await expectSingleSignalExit(f, `SIG${cause}` as NodeJS.Signals)
+        if (signalled) {
+          await waitForMainLoopRead(f)
+          await expectSingleSignalExit(f, `SIG${cause}` as NodeJS.Signals)
+        }
         else if (cause === 'closed-stdin') f.child.stdin.end()
         else if (cause === 'sentinel') f.child.stdin.write('__CSCB_TEST_EXIT__\r')
         else writeFileSync(join(root, `stub-claude-hooks.${f.rows('SessionStart')[0].session_id}`), 'invalid\n')
@@ -5731,6 +5741,7 @@ fire_session_start
       await first.wait(() => first.rows('Stop').length === 1 && receipts().length === 1)
       // AD's conditional covered pause is keyless SIGTERM, then resume of
       // the same conversation. No native AD, tmux or agent runs here.
+      await waitForMainLoopRead(first)
       await expectSingleSignalExit(first)
       const predecessorExit = exitRows()
       expect(predecessorExit).toEqual([{ cause: 'exit-unattributed', pid: old.pid,
