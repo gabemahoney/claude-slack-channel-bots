@@ -1,16 +1,21 @@
 /** Worker for busy-send-client-controls.ts; all subprocesses are inert. */
 import assert from 'node:assert/strict'
-import { writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { BUSY_SEND_AD_CANDIDATE_VERSION } from '../../test-helpers/agent-director-versions.ts'
 import { Client, AgentDirectorError, ErrUnknownErrorName, ErrSpawnNotPausable } from 'agent-director'
 import { createCoveredDelivery, createCoveredReconnect, type CoveredClient } from '../../../src/covered-delivery.ts'
 import { cantSendDetailsOf, classifyAdError, notPausableCauseOf } from '../../../src/ad-error-class.ts'
 import { createDeliveryQueue } from '../../../src/delivery-queue.ts'
+import { NOT_NOW_RETRY_MS } from '../../../src/delivery-constants.ts'
 
 const root = process.argv[2]
 assert(root, 'run through busy-send-client-controls.ts')
 const binary = join(root, 'inert-ad'), envelope = join(root, 'error.json')
-writeFileSync(binary, '#!/bin/bash\nif [[ "$1" == "--version" || "$1" == "version" ]]; then printf \'{"version":"0.19.0-rc.kii.e2"}\\n\'; exit 0; fi\ncat -- "${0%/*}/error.json" >&2\nexit 1\n', { mode: 0o700 })
+const versionProbe = `#!/bin/bash
+if [[ "$1" == --version || "$1" == version ]]; then printf '%s\\n' '${JSON.stringify({version:BUSY_SEND_AD_CANDIDATE_VERSION})}'; exit 0; fi
+`
+writeFileSync(binary, versionProbe + 'cat -- "${0%/*}/error.json" >&2\nexit 1\n', { mode: 0o700 })
 const cliOptions = { _cliPath: binary }
 const decoder = await Client.create(cliOptions as Parameters<typeof Client.create>[0])
 async function decoded(name: string, details: unknown, verb: 'send-keys' | 'pause' = 'send-keys') {
@@ -53,8 +58,8 @@ try {
         assert.deepEqual(cantSendDetailsOf(error), facts)
         assert.equal(classifyAdError(error).errorClass, 'STATE')
         if (reason !== 'agent_not_covered') {
-          now += 4999; await step(); assert.equal(sends, 1)
-          now++; await step(); assert.equal(sends, 2, 'capacity refusal must retry at five seconds')
+          now += NOT_NOW_RETRY_MS[0]-1; await step(); assert.equal(sends, 1)
+          now++; await step(); assert.equal(sends, 2, 'capacity refusal must retry at the base step')
           const intents = queue.item('fixture', accepted.seq)!.records.filter(r => r.kind === 'submitted')
           assert.equal(intents.length, 2)
           assert.notEqual(intents[0]!.delivery_request_id, intents[1]!.delivery_request_id)
@@ -68,6 +73,23 @@ try {
     }
   }
   assert.deepEqual(failures, [], 'safe refusal cases must all reach policy')
+  // Decode the shim's actual action, rather than a second envelope fixture.
+  // Only this dispatch slice runs; no shim startup, native AD or store exists.
+  const shim = readFileSync(process.argv[4]!, 'utf8')
+  const action = shim.match(/^    cant-send=\*\)[\s\S]*?;;/m)?.[0]
+  assert(action, 'shim lacks its cant-send dispatch')
+  for (const reason of ['held_count', 'held_bytes']) {
+    writeFileSync(binary, versionProbe
+      + `action=cant-send=${reason}\ncase "$action" in\n${action}\nesac\n`, { mode: 0o700 })
+    let error: unknown
+    try { await decoder.sendKeys({ instance_id: 'own', text: 'exact' }) } catch (e) { error = e }
+    assert(error instanceof AgentDirectorError)
+    assert.equal(error instanceof ErrUnknownErrorName ? 'legacy-envelope' : 'native', process.argv[3])
+    assert.deepEqual(cantSendDetailsOf(error), { class: 'cant_send', reason, resend_safe: true, retry_with: 'new_send', limit: { actual: 2, allowed: 1 } })
+    assert.equal(classifyAdError(error).errorClass, 'STATE')
+    console.log(`PASS shim decoder: ${reason} ${process.argv[3]} STATE with resend-safe new_send`)
+  }
+  writeFileSync(binary, '#!/bin/bash\ncat -- "${0%/*}/error.json" >&2\nexit 1\n', { mode: 0o700 })
   for (const details of [null, [], { class: 'wrong', reason: 'held_count', resend_safe: true, retry_with: 'new_send' },
     { class: 'cant_send', reason: '', resend_safe: true, retry_with: 'new_send' },
     { class: 'cant_send', reason: 'held_count', resend_safe: 'true', retry_with: 'new_send' },

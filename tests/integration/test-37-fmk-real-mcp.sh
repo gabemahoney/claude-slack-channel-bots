@@ -50,13 +50,24 @@ real_wait_delivery "${REAL_KEY}" 2
 case_assert reconnect-proof 2 "${DROP_MARK}"
 # Session loss while the delivery attempt owns the typing gate.
 real_wait_idle "${REAL_KEY}"
+GATE_COVERAGE="$(real_busy_send "${REAL_KEY}")" || exit 1
+case "${GATE_COVERAGE}" in
+    covered)
+        real_fault send-keys send_mode=wait_turn delay=5000 1
+        ;;
+    not_covered)
 real_fault send-keys key=Enter delay=5000 1
+        ;;
+esac
 real_dm "${REAL_LABEL}" 'gate held first'
 wait_until 180 'delivery gate delay not applied' case_assert fault delay=5000
 real_drop_mcp "${REAL_KEY}"
 real_dm "${REAL_LABEL}" 'gate held second'
 real_wait_delivery "${REAL_KEY}" 4
 GATE_HOLD="$(case_assert fault-at delay=5000)"
+if [[ "${GATE_COVERAGE}" == covered ]]; then
+    case_assert covered-hold-window "${GATE_HOLD}" 5000
+fi
 GATE_RELEASE="$(python3 -c 'import sys; print(float(sys.argv[1])+5000)' "${GATE_HOLD}")"
 # No reconnect may be typed inside the hold. After it, CSCB types the reconnect,
 # or the native client re-initializes its MCP session itself and CSCB rightly

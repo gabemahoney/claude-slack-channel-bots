@@ -11,7 +11,7 @@ function check(value: unknown, reason: string): asserts value { if (!value) thro
  * case's verdict. */
 const RECEIPTS_PENDING_EXIT = 75
 class ReceiptsPending extends Error {}
-type KeyCall = { at: number; words: string[]; pid?: string }
+type KeyCall = { at: number; words: string[]; pid?: string; ppid?: string }
 function callArgument(call: KeyCall, flag: string): string | undefined {
   const { args } = shimCommand(call.words), at = args.indexOf(flag)
   return at >= 0 ? args[at + 1] : args.find(word => word.startsWith(flag + '='))?.slice(flag.length + 1)
@@ -25,13 +25,13 @@ function trueCallFlag(call: KeyCall, flag: string): boolean {
   const { word, at } = entries[0]!
   return word === flag + '=true' || (word === flag && (args[at + 1] === undefined || args[at + 1]!.startsWith('--')))
 }
-/** Bind a consumed reply-loss fault to the actual covered send and its
+/** Bind a consumed fault to the actual covered send and its
  * pre-existing durable intent. No native screen or inferred state. */
-export function assertCoveredSendFault(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string) {
+export function assertCoveredSendFault(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string, action = 'unknown-typed') {
   const fault = faults.find(f => shimCommand(f.words).verb === 'send-keys' && f.words[1] === 'send_mode=wait_turn'
-    && f.words[2] === 'unknown-typed' && Number(f.words[3]) > 0 && f.pid)
+    && f.words[2] === action && Number(f.words[3]) > 0 && f.pid)
   check(fault, 'covered send reply fault not consumed')
-  const send = calls.find(c => c.pid === fault.pid && c.at <= fault.at && c.words.includes('send-keys')
+  const send = calls.find(c => c.pid === fault.pid && c.at <= fault.at && shimCommand(c.words).verb === 'send-keys'
     && callArgument(c, '--instance-id') === instance && callArgument(c, '--send-mode') === 'wait_turn')
   check(send, 'covered reply fault has no matching send call')
   const intent = journal.find(r => r.kind === 'submitted' && r.instance_id === instance
@@ -42,12 +42,126 @@ export function assertCoveredSendFault(journal: any[], calls: KeyCall[], faults:
   check(typeof text === 'string' && callArgument(send, '--text') === text, 'covered reply fault sent different fixed text')
   return { fault, send, intent, text }
 }
+
+export interface CoveredProofContracts {
+  refusalRetryMs: readonly number[]
+  lookupRetryMs: number
+  postedBlockedNotice(persona: {key: string; name: string}): string
+}
+/** Read policy from the package under test, not the checkout beside /tests. */
+async function packedCoveredProofContracts(): Promise<CoveredProofContracts> {
+  const pkg=resolve(process.env.CSCB_PKG_DIR??'/test-repo/node_modules/claude-slack-channel-bots')
+  const [{NOT_NOW_RETRY_MS},{COVERED_DELIVERY_RETRY_MS,buildCoveredDeliveryBlockedNotice},{formatPersonaNotice}]=await Promise.all([
+    import(join(pkg,'src/delivery-constants.ts')), import(join(pkg,'src/covered-delivery.ts')),
+    import(join(pkg,'src/persona-notifier.ts')),
+  ])
+  return {refusalRetryMs:NOT_NOW_RETRY_MS,lookupRetryMs:COVERED_DELIVERY_RETRY_MS,
+    postedBlockedNotice:persona=>formatPersonaNotice(persona,buildCoveredDeliveryBlockedNotice(persona))}
+}
+
+function pairMatches(call: KeyCall, intent: any) {
+  return callArgument(call, '--caller-uuid') === intent.caller_uuid
+    && callArgument(call, '--delivery-request-id') === intent.delivery_request_id
+}
+function assertOneCoveredSend(calls: KeyCall[], instance: string, intent: any, text: string) {
+  const sends = calls.filter(c => shimCommand(c.words).verb === 'send-keys' && callArgument(c, '--instance-id') === instance)
+  check(sends.filter(c => callArgument(c, '--text') === text || pairMatches(c, intent)).length === 1,
+    'covered pair or fixed text was resent')
+  check(!sends.some(c => c.at >= intent.at && (c.words.includes('--key') || c.words.includes('--no-enter'))),
+    'covered send used legacy key recovery')
+}
+function assertCoveredReceipt(journal: any[], intent: any) {
+  // The preceding complete receipt audit proves actual-session ownership and
+  // exact native text. This scenario proof binds its own pair; the session
+  // sampled before dispatch need not be AD's eventual hand-over session.
+  check(journal.some(r => r.kind === 'delivered' && r.seq === intent.seq && r.part === intent.part
+    && r.receipt?.path === 'agent-director:get-delivery' && r.receipt.uuid === intent.delivery_request_id
+    && typeof r.ad?.session_id === 'string' && r.ad.session_id.length > 0)
+    && !journal.some(r => r.kind === 'refused' && r.seq === intent.seq && r.attempt === intent.attempt),
+    'covered send lacks its durable AD receipt')
+}
+export function assertCoveredCrash(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string, restart: number) {
+  const { fault, send, intent, text } = assertCoveredSendFault(journal, calls, faults, instance, 'delay=10000')
+  check(Number.isFinite(restart) && restart > fault.at, 'crash proof lacks a post-fault restart boundary')
+  check(send.ppid && calls.some(c => c.at >= restart && c.ppid && c.ppid !== send.ppid
+    && shimCommand(c.words).verb === 'get-delivery' && pairMatches(c, intent)),
+    'covered crash has no post-restart pair lookup')
+  assertOneCoveredSend(calls, instance, intent, text)
+  assertCoveredReceipt(journal, intent)
+}
+
+/** Each refusal must retire its own pre-existing intent; only the last intent
+ * may be taken in. A post-relaunch mark intentionally starts a new episode. */
+export function assertCoveredRefusals(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string, seq: number, count: number, contracts: Pick<CoveredProofContracts, 'refusalRetryMs'>) {
+  check(Number.isSafeInteger(count) && count > 0, 'invalid covered refusal count')
+  const refusedFaults = faults.filter(f => f.words[2] === 'cant-send=held_count')
+  check(refusedFaults.length === count, 'covered refusal fault count differs')
+  const bindings = refusedFaults.map(f => assertCoveredSendFault(journal, calls, [f], instance, 'cant-send=held_count'))
+  check(bindings.every(b => b.intent.seq === seq && b.intent.part === bindings[0]!.intent.part), 'covered refusal consumed by another item')
+  const intents = journal.filter(r => r.kind === 'submitted' && r.seq === seq && r.part === bindings[0]!.intent.part
+    && r.at >= bindings[0]!.intent.at).sort((a,b) => a.at-b.at)
+  check(intents.length === count + 1, 'covered refusal has extra or missing accepted intents')
+  check(new Set(intents.map(r => r.delivery_request_id)).size === intents.length, 'covered refusal reused a request id')
+  for (let i=0;i<intents.length;i++) {
+    const intent = intents[i]!, refusal = journal.filter(r => r.kind === 'refused' && r.seq === seq && r.attempt === intent.attempt)
+    check(intent.instance_id === instance && intent.caller_uuid === intents[0]!.caller_uuid, 'covered refusal changed pair owner')
+    if (i) {
+      check(/\/retry-\d+$/.test(intent.delivery_request_id), 'covered retry lacks a new retry-N request id')
+      check(intent.at-intents[i-1]!.at >= contracts.refusalRetryMs[Math.min(i-1,contracts.refusalRetryMs.length-1)]!, 'covered refusal retry gap below backoff')
+    }
+    if (i<count) {
+      const binding = bindings[i]!
+      check(binding.intent === intent && refusal.length === 1 && refusal[0].at >= binding.fault.at
+        && refusal[0].at <= intents[i+1]!.at, 'covered refusal lacks its ordered refused record')
+    } else {
+      check(refusal.length === 0, 'covered final intent was refused')
+      const text = journal.find(r => r.kind === 'fixed' && r.seq === seq)?.parts?.[intent.part-1]
+      check(calls.filter(c => shimCommand(c.words).verb === 'send-keys' && callArgument(c,'--instance-id') === instance && pairMatches(c,intent)
+        && callArgument(c,'--text') === text && callArgument(c,'--send-mode') === 'wait_turn').length === 1,
+        'covered final intent lacks exactly one accepted send')
+      assertCoveredReceipt(journal,intent)
+    }
+  }
+}
+
+export function assertCoveredReset(journal: any[], waiting: LaunchObservation[], seq: number, key: string, restart: number, contracts: Pick<CoveredProofContracts, 'refusalRetryMs'>) {
+  const launch = waiting.find(w => w.key === key && w.at >= restart)
+  check(launch, 'covered reset lacks the relaunched session observation')
+  const intents = journal.filter(r => r.kind === 'submitted' && r.seq === seq && r.at >= restart).sort((a,b)=>a.at-b.at)
+  check(intents.length >= 2 && intents.every(r=>r.session_id === launch.session_id), 'covered reset intent carries an old session')
+  check(intents[1]!.at-intents[0]!.at >= contracts.refusalRetryMs[0]! && intents[1]!.at-intents[0]!.at < contracts.refusalRetryMs[2]!,
+    'covered reset retained or skipped the base retry step')
+}
+
+export function assertCoveredHoldWindow(calls: KeyCall[], instance: string, hold: number, duration: number) {
+  check(Number.isFinite(hold) && duration > 0, 'invalid covered hold window')
+  check(!calls.some(c => c.at >= hold && c.at < hold+duration && callArgument(c,'--instance-id') === instance
+    && ['pause', 'resume'].includes(shimCommand(c.words).verb!)), 'covered reconnect occurred inside delivery hold')
+}
+
+export function assertCoveredHold(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string, seq: number, notices: any[], key: string, contracts: Pick<CoveredProofContracts, 'lookupRetryMs' | 'postedBlockedNotice'>) {
+  const {fault,intent,text} = assertCoveredSendFault(journal,calls,faults,instance,'unknown-untyped')
+  check(intent.seq === seq, 'covered hold fault belongs to another item')
+  const lookups = calls.filter(c=>c.at >= fault.at && shimCommand(c.words).verb === 'get-delivery' && pairMatches(c,intent)).sort((a,b)=>a.at-b.at)
+  let boundary=lookups[0]?.at??Infinity, cycles=0
+  for(const lookup of lookups.slice(1)) if(lookup.at-boundary >= contracts.lookupRetryMs) { boundary=lookup.at; cycles++ }
+  check(cycles>=2, 'covered hold needs initial lookup and two retry cycles')
+  assertOneCoveredSend(calls,instance,intent,text)
+  check(!journal.some(r=>r.seq === seq && ['delivered','refused','abandoned'].includes(r.kind)), 'covered hold head was completed or retired')
+  // This script's last leg has the only held head. Scope the generic persona
+  // notice to its label and the consumed fault's time, since it has no item id.
+  const posts = notices.filter(r=>r.event === 'api' && r.method === 'chat.postMessage' && r.label === key.replaceAll('_','')
+    && Date.parse(r.ts) >= fault.at && r.response_ts && typeof r.text === 'string'
+    && r.text === contracts.postedBlockedNotice({key,name:key}))
+  check(posts.length === 1, 'covered hold must post exactly one held notice')
+  return {intent,text}
+}
 export function assertCoveredLostReply(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string) {
   const { fault, send, intent, text } = assertCoveredSendFault(journal, calls, faults, instance)
-  check(calls.some(c => c.at >= fault.at && c.words.includes('get-delivery')
+  check(calls.some(c => c.at >= fault.at && shimCommand(c.words).verb === 'get-delivery'
     && callArgument(c, '--caller-uuid') === intent.caller_uuid && callArgument(c, '--delivery-request-id') === intent.delivery_request_id),
     'covered lost reply was not recovered by pair lookup')
-  const sends = calls.filter(c => c.words.includes('send-keys') && callArgument(c, '--instance-id') === instance)
+  const sends = calls.filter(c => shimCommand(c.words).verb === 'send-keys' && callArgument(c, '--instance-id') === instance)
   check(sends.filter(c => callArgument(c, '--text') === text ||
     (callArgument(c, '--caller-uuid') === intent.caller_uuid && callArgument(c, '--delivery-request-id') === intent.delivery_request_id)).length === 1,
     'covered lost reply was resent')
@@ -429,7 +543,7 @@ async function main() {
 const [command, state, key, shim, root, arg = '', arg2 = '', arg3 = ''] = process.argv.slice(2)
 function journal() { return jsonLines(join(state!, 'queue', `${key}.jsonl`)) }
 function cumulativeJournal() { return receiptJournal(state!, key!) }
-function calls() { return readShimLog(shim!).split('\n').filter(l => l.startsWith('call\t')).map(l => { const f=l.split('\t'); return { at:Number(f[1])*1000, pid:f[2], words:shimWords(f[5]!) } }) }
+function calls() { return readShimLog(shim!).split('\n').filter(l => l.startsWith('call\t')).map(l => { const f=l.split('\t'); return { at:Number(f[1])*1000, pid:f[2], ppid:f[3], words:shimWords(f[5]!) } }) }
 function faultsSince(mark: string): KeyCall[] {
   const lines=readShimLog(shim!).split('\n').filter(Boolean), start=Number(mark)
   check(Number.isSafeInteger(start)&&start>=0&&start<=lines.length,'invalid covered fault mark')
@@ -526,7 +640,34 @@ try {
   } else if(command==='enter-fault') {
     check(readShimLog(shim!).split('\n').filter(l=>l.startsWith('fault\t')&&shimWords(l.split('\t')[5]!)[1]==='key=Enter').length>=Number(arg),'Enter fault not yet applied')
   } else if(command==='covered-send-fault') {
-    assertCoveredSendFault(cumulativeJournal(),calls(),faultsSince(arg),'cscb_'+key)
+    assertCoveredSendFault(cumulativeJournal(),calls(),faultsSince(arg),'cscb_'+key,arg2||'unknown-typed')
+  } else if(command==='covered-refusal-fault') {
+    const f=faultsSince(arg).filter(f=>f.words[2]==='cant-send=held_count')
+    check(f.length>=Number(arg2),'covered refusal fault not yet consumed')
+    for(const fault of f) assertCoveredSendFault(cumulativeJournal(),calls(),[fault],'cscb_'+key,'cant-send=held_count')
+  } else if(command==='covered-crash-proof') {
+    const result=await confirmReceipts(2)
+    assertCoveredCrash(cumulativeJournal(),calls(),faultsSince(arg),'cscb_'+key,Number(arg2))
+    check(result.duplicates===0,'covered crash produced duplicate take-ins')
+    console.log('recorded: covered crash recovered by post-restart lookup, one send and no duplicates')
+  } else if(command==='covered-refusal-proof'||command==='covered-reset-proof') {
+    const count=Number(arg),result=await confirmReceipts(count),j=cumulativeJournal(),seq=workloadItem(j,count).seq
+    const contracts=await packedCoveredProofContracts()
+    assertCoveredRefusals(j,calls(),faultsSince(arg2),'cscb_'+key,seq,command==='covered-reset-proof'?1:Number(arg3),contracts)
+    if(command==='covered-reset-proof') assertCoveredReset(j,firstWaiting(),seq,key!,Number(arg3),contracts)
+    check(result.duplicates===0,'covered refusal produced duplicate take-ins')
+    console.log('recorded: '+command+' fresh retry intents, exact receipt FIFO, no duplicates')
+  } else if(command==='covered-hold-window') {
+    assertCoveredHoldWindow(calls(),'cscb_'+key,Number(arg),Number(arg2))
+    console.log('recorded: no covered pause or resume inside delivery hold')
+  } else if(command==='covered-hold-proof') {
+    const j=cumulativeJournal(),seq=workloadItem(j,Number(arg)).seq
+    const {intent,text}=assertCoveredHold(j,calls(),faultsSince(arg2),'cscb_'+key,seq,jsonLines(arg3),key!,await packedCoveredProofContracts())
+    // Unknown-untyped must not have reached the native conversation at all.
+    const own=personaTranscripts(key!,j,readFileSync(join(state!,'server.log'),'utf8').split('\n'),await entries())
+    check(!own.some(e=>e.value?.type==='user'&&e.value?.sessionId===intent.session_id
+      && typeof e.value.message?.content==='string'&&e.value.message.content.includes(text)), 'covered held message has a native take-in')
+    console.log('recorded: covered untyped head held through two lookup cycles, one notice, no resend or delivery')
   } else if(command==='covered-lost-reply-proof') {
     const count=Number(arg);check(Number.isSafeInteger(count)&&count>0,'covered proof needs a positive original count')
     const result=await confirmReceipts(count)

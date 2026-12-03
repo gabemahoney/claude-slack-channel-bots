@@ -222,11 +222,19 @@ export function shimSends(log: string): ShimSend[] {
     return [{ at: Number(fields[1]) * 1000, text, words, instanceId: argument(command.args, '--instance-id') }]
   })
 }
+// Selection evidence travels with a take-in when receiptTakes splits a batch.
+// This entry metadata is created by selection, never copied from native JSON
+// (entry.value) or a delivered row. Keep module initialization side-effect free.
+const coveredOwnership = 'coveredReceiptOwnership'
+type OwnedTranscriptEntry = TranscriptEntry & { [coveredOwnership]?: {
+  key: string; observations: { session: string; at: number }[]
+} }
 /** Session ownership comes from this persona's durable attempts and engine
  * observations, never from a delivered record pointing at an arbitrary file.
  * Session IDs survive resume, and each new launch adds its own identity. */
 export function personaTranscripts(key: string, journal: readonly any[], log: readonly string[], entries: readonly TranscriptEntry[]): TranscriptEntry[] {
   const sessions = new Set<string>(), directories = new Set<string>()
+  const observations: { session: string; at: number }[] = []
   // Covered attempts have no transcript_path. Their independently recorded
   // conversation ID binds the native file and its embedded session identity;
   // a delivered record alone never establishes transcript ownership.
@@ -250,15 +258,23 @@ export function personaTranscripts(key: string, journal: readonly any[], log: re
     const index = line.indexOf(marker)
     if (index < 0) continue
     const observation = JSON.parse(line.slice(index + marker.length))
-    if (observation.key === key && typeof observation.session_id === 'string' && observation.session_id) sessions.add(observation.session_id)
+    if (observation.key === key && typeof observation.session_id === 'string' && observation.session_id) {
+      sessions.add(observation.session_id)
+      if (Number.isFinite(observation.at) && observation.at >= 0) observations.push({ session: observation.session_id, at: observation.at })
+    }
   }
-  return entries.filter(entry => {
-    if (entry.path.includes('/subagents/')) return false
+  return entries.flatMap(entry => {
+    if (entry.path.includes('/subagents/')) return []
     const session = basename(entry.path, '.jsonl')
-    if (coveredSessions.has(session) && entry.value?.sessionId === session &&
-      (entry.value?.session_id === undefined || entry.value.session_id === session)) return true
+    // A launch observation owns a replacement even with no later submission.
+    // It must precede the native row; a later observation cannot repair it.
+    const covered = coveredSessions.has(session) || (coveredSessions.size > 0 && observations.some(o => o.session === session && o.at <= entry.at))
+    if (covered && entry.value?.sessionId === session && (entry.value?.session_id === undefined || entry.value.session_id === session)) {
+      return [{ ...entry, [coveredOwnership]: { key, observations } }]
+    }
     return sessions.has(session) && directories.has(dirname(resolve(entry.path)))
       && (entry.value?.sessionId === undefined || entry.value.sessionId === session)
+      ? [entry] : []
   })
 }
 const jsonString = '"(?:[^"\\\\]|\\\\.)*"'
@@ -335,10 +351,7 @@ export function durableCoveredReceipt(journal: readonly any[], key: string, deli
   if (delivered?.receipt?.path !== 'agent-director:get-delivery' || typeof delivered.receipt.uuid !== 'string' || !delivered.receipt.uuid
     || typeof delivered.ad?.session_id !== 'string' || !delivered.ad.session_id
     || delivered.ad?.session_id !== take.value?.sessionId || basename(take.path, '.jsonl') !== delivered.ad.session_id) return false
-  return journal.some(r => r.kind === 'submitted' && r.seq === delivered.seq && r.part === delivered.part
-    && r.instance_id === `cscb_${key}` && r.session_id === delivered.ad.session_id && r.delivery_request_id === delivered.receipt.uuid
-    && Number.isFinite(r.at) && take.at >= r.at
-    && !journal.some(other => other.kind === 'refused' && other.seq === r.seq && other.attempt === r.attempt))
+  return coveredReceiptBindingFailure(journal, key, delivered, take) === undefined
 }
 /** The latest own user take-in, only if its exact legacy or confirmed-AD
  * receipt proves a completed delivery. Shared by timeout attribution so it
@@ -390,6 +403,81 @@ export function receiptProgress(options: AuditOptions, entries: readonly Transcr
     if (match >= 0 && (!covered || [...used].every(i => i < match))) { used.add(match); completed++ }
   }
   return completed
+}
+
+/** Keep pair, chronology and replacement ownership in one predicate for the
+ * audit, watchdog, last-turn attribution and failure diagnostic. */
+function coveredReceiptBindingFailure(journal: readonly any[], key: string, delivered: any, take: TranscriptEntry): string | undefined {
+  if (!delivered) return 'missing-completion'
+  if (delivered.receipt?.path !== 'agent-director:get-delivery') return 'receipt-path'
+  if (typeof delivered.receipt.uuid !== 'string' || !delivered.receipt.uuid) return 'receipt-request'
+  if (!delivered.ad?.session_id || delivered.ad.session_id !== take.value?.sessionId
+    || basename(take.path, '.jsonl') !== delivered.ad.session_id) return 'completion-session'
+  const intents = journal.filter(r => r.kind === 'submitted' && r.seq === delivered.seq && r.part === delivered.part
+    && r.instance_id === `cscb_${key}` && r.delivery_request_id === delivered.receipt.uuid)
+  if (!intents.length) return 'intent-pair'
+  const live = intents.filter(r => !journal.some(other => other.kind === 'refused' && other.seq === r.seq && other.attempt === r.attempt))
+  if (!live.length) return 'refused-intent'
+  const earlier = live.filter(r => Number.isFinite(r.at) && take.at >= r.at)
+  if (!earlier.length) return 'intent-chronology'
+  const ownership = (take as OwnedTranscriptEntry)[coveredOwnership]
+  if (!earlier.some(r => r.session_id === delivered.ad.session_id || (ownership?.key === key
+    // Independently corroborate the sampled old session too: an arbitrary
+    // foreign submission cannot borrow a later own intent's native receipt.
+    && ownership.observations.some(o => o.session === r.session_id && o.at <= take.at)
+    && (ownership.observations.some(o => o.session === delivered.ad.session_id && o.at <= take.at)
+      || journal.some(other => other.kind === 'submitted' && other.instance_id === `cscb_${key}`
+        && other.session_id === delivered.ad.session_id && Number.isFinite(other.at)
+        && !journal.some(refused => refused.kind === 'refused' && refused.seq === other.seq && refused.attempt === other.attempt)))))) return 'session-ownership'
+  return undefined
+}
+
+type CoveredReceiptAuditError = Error & { seq: number; part: number; clause: string }
+function coveredAuditError(message: string, seq: number, part: number, clause: string): CoveredReceiptAuditError {
+  const error = new Error(message) as CoveredReceiptAuditError
+  error.name = 'CoveredReceiptAuditError'
+  error.seq = seq; error.part = part; error.clause = clause
+  return error
+}
+
+/** A bounded identity-only projection. Never emit arbitrary paths, bodies,
+ * malformed IDs, error strings or credential-shaped values from damaged data. */
+function coveredFailureBinding(error: CoveredReceiptAuditError, key: string, journal: readonly any[], entries: readonly TranscriptEntry[], own: readonly TranscriptEntry[]) {
+  // This standalone fixture has an audited zero-dependency import boundary.
+  // Match credentials.ts TOKEN_LIKE (case-insensitively, hence stricter),
+  // without importing its filesystem/production helpers into that boundary.
+  const tokenLike = /(?<![A-Za-z0-9])(?:xox[a-z]|xapp)-[A-Za-z0-9]/i
+  const uuid = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+  // persona-identity.ts: PERSONA_KEY_RE allows 1..49 lower-case key bytes.
+  // covered-delivery.ts: queueItemId is an allocated UUID or legacy SHA-256;
+  // only request IDs have slashes, in these fixed structural positions.
+  const formats = { session: new RegExp(`^${uuid}$`), basename: new RegExp(`^${uuid}\\.jsonl$`),
+    instance: /^cscb_[a-z0-9_]{1,49}$/,
+    request: new RegExp(`^cscb/[a-z0-9_]{1,49}/(?:${uuid}|[0-9a-f]{64})/[1-9][0-9]*(?:/retry-[1-9][0-9]*)?$`) }
+  const delivered = journal.find(r => r.kind === 'delivered' && r.seq === error.seq && r.part === error.part)
+  const text = journal.find(r => r.kind === 'fixed' && r.seq === error.seq)?.parts?.[error.part - 1]
+  const candidates = receiptTakes(entries).filter(e => e.text === text || e.value?.sessionId === delivered?.ad?.session_id).slice(0, 8)
+  const id = (value: unknown, kind: keyof typeof formats) => {
+    if (typeof value === 'string' && !tokenLike.test(value) && value.length <= 256 && formats[kind].test(value)) return value
+    // Preserve equality/mismatch evidence without retaining rejected bytes,
+    // including two matching rejected sessions or a mismatched request ID.
+    return { rejected: true, length: typeof value === 'string' ? value.length : null,
+      equals_completion_session: typeof value === 'string' && value === (kind === 'basename' ? `${delivered?.ad?.session_id}.jsonl` : delivered?.ad?.session_id),
+      equals_take_session: typeof value === 'string' && candidates.some(e => value === (kind === 'basename' ? `${e.value?.sessionId}.jsonl` : e.value?.sessionId)),
+      equals_completion_request: typeof value === 'string' && value === delivered?.receipt?.uuid }
+  }
+  const selected = receiptTakes(own).find(e => e.text === text)
+  let clause = selected && error.clause === 'durable-binding'
+    ? coveredReceiptBindingFailure(journal, key, delivered, selected) ?? error.clause : error.clause
+  if (clause === 'exact-text-or-ownership') clause = receiptTakes(entries).some(e => e.text === text)
+    ? 'session-ownership' : 'exact-text'
+  const ordinal = (value: number) => Number.isSafeInteger(value) && value > 0 ? value : null
+  return { seq: ordinal(error.seq), part: ordinal(error.part), clause,
+    intents: journal.filter(r => r.kind === 'submitted' && r.seq === error.seq && r.part === error.part).slice(-8)
+      .map(r => ({ session_id: id(r.session_id, 'session'), instance_id: id(r.instance_id, 'instance'), delivery_request_id: id(r.delivery_request_id, 'request') })),
+    completion: delivered ? { session_id: id(delivered.ad?.session_id, 'session'),
+      path: delivered.receipt?.path === 'agent-director:get-delivery' ? 'agent-director:get-delivery' : 'other', uuid: id(delivered.receipt?.uuid, 'request') } : null,
+    candidates: candidates.map(e => ({ basename: id(basename(e.path), 'basename'), sessionId: id(e.value?.sessionId, 'session'), at: Number.isFinite(e.at) && e.at >= 0 ? e.at : null })) }
 }
 /** The indices of a part's shim text sends AD refused, so nothing was typed
  * (b.88t). A send counts only when it lies inside one refused attempt's
@@ -450,20 +538,24 @@ export function auditReceipts(options: AuditOptions, entries: readonly Transcrip
       const text = fixed.parts[part - 1]
       const delivered = journal.find(r => r.seq === item.seq && r.kind === 'delivered' && r.part === part)
       const covered = coveredPart(journal, item.seq, part, delivered)
+      const fail = (message: string, clause: string): never => {
+        if (covered) throw coveredAuditError(message, item.seq, part, clause)
+        throw new Error(message)
+      }
       const matches = takes.flatMap((r, i) => textMatches(r, text, covered, adapters) && r.at >= item.received_at ? [i] : [])
-      if (!matches.length) throw new Error(`Item ${item.seq} part ${part} has no exact transcript receipt`)
+      if (!matches.length) fail(`Item ${item.seq} part ${part} has no exact transcript receipt`, 'exact-text-or-ownership')
       const first = matches[0]!
-      if (first <= previousAppearance) throw new Error(`Item ${item.seq} first appearance is out of accept order`)
+      if (first <= previousAppearance) fail(`Item ${item.seq} first appearance is out of accept order`, 'receipt-order')
       previousAppearance = first
       duplicates += matches.length - 1
-      if (!delivered) throw new Error(`Item ${item.seq} part ${part} is still open`)
+      if (!delivered) fail(`Item ${item.seq} part ${part} is still open`, 'missing-completion')
       const receipt = covered ? undefined : takes.find(r => r.kind === 'take-in' && r.path === delivered.receipt?.path &&
         (delivered.receipt.uuid ? r.uuid === delivered.receipt.uuid : r.offset === delivered.receipt?.offset))
       const validReceipt = covered ? durableCoveredReceipt(journal, options.key, delivered, takes[first]!)
         : receipt && adapters.receiptTextMatches(receipt.text!, text)
-      if (!validReceipt) throw new Error('Durable receipt does not identify matching take-in')
+      if (!validReceipt) fail('Durable receipt does not identify matching take-in', 'durable-binding')
       const typed = sends.filter(s => s.text === text)
-      if (!typed.length) throw new Error(`Item ${item.seq} part ${part} has no shim send`)
+      if (!typed.length) fail(`Item ${item.seq} part ${part} has no shim send`, 'shim-send')
       if (typed.some(s => !Number.isFinite(s.at) || s.at < receivedAt)) throw new Error('Missing, invalid or negative typing measurement')
       if (typed.some(s => s.at < partDelivered)) throw new Error('Successor send preceded prior receipt/delivery log')
       // Validity and order checks above cover every send; timing uses only sends AD did not refuse.
@@ -471,7 +563,7 @@ export function auditReceipts(options: AuditOptions, entries: readonly Transcrip
       const keyed = typed.filter((_, i) => !refused.has(i))
       if (!keyed.length) throw new Error(`Item ${item.seq} part ${part} has no unrefused shim send`)
       if (options.noRetype && keyed.length !== 1) throw new Error('Text fidelity case retyped')
-      if (options.noRetype && matches.length !== 1) throw new Error('Text fidelity case taken in more than once')
+      if (options.noRetype && matches.length !== 1) fail('Text fidelity case taken in more than once', 'duplicate-take-in')
       if (options.noRetype && journal.some(r => r.kind === 'sent' && r.seq === item.seq && r.part === part && r.send_kind === 'enter')) {
         throw new Error('Text fidelity case needed Enter-only recovery')
       }
@@ -565,13 +657,15 @@ export function threadLatency(options: ThreadLatencyOptions, timings: { seq: num
   print(`recorded: sr8 n2 scenario=${scenario} mode=${mode} population=100000 key=${key} samples=${selected.length} typing_p95_ms=${Number.isFinite(typing) ? typing : 'missing'} delivery_p95_ms=${Number.isFinite(delivery) ? delivery : 'missing'} typing_limit_ms=${THREAD_N2_TYPING_MS} delivery_limit_ms=${THREAD_N2_DELIVERY_MS} verdict=${verdict}`)
   return verdict === 'pass' ? 0 : 1
 }
-/** Failure-only projection: no message bodies, paths, IDs, raw errors or AD
- * objects escape. All counters are bounded independently of queue size. */
+/** Failure-only projection: bounded identities and timestamps, never message
+ * bodies, private paths, raw errors or AD objects. */
 export function deliveryFailureEvidence(options: AuditOptions, entries: readonly TranscriptEntry[], adapters: ReceiptAdapters,
   row: any = {}) {
   const numeric = (n: any) => Number.isSafeInteger(n) && n >= 0 ? n : null
   let reason = 'audit-unavailable'
+  let bindingError: CoveredReceiptAuditError | undefined
   try { auditReceipts(options, entries, adapters); reason = 'audit-now-ready-after-deadline' } catch (error) {
+    if (error instanceof Error && error.name === 'CoveredReceiptAuditError') bindingError = error as CoveredReceiptAuditError
     const message = error instanceof Error ? error.message : ''
     // Only audit-owned, complete fixed strings survive, never arbitrary error
     // messages (JSON/parser and filesystem errors can contain private bytes).
@@ -599,7 +693,9 @@ export function deliveryFailureEvidence(options: AuditOptions, entries: readonly
   let ownEntries: TranscriptEntry[] = [], sessionEvidenceReadable = true
   try { ownEntries = personaTranscripts(options.key, journal, readFileSync(join(options.stateDir, 'server.log'), 'utf8').split('\n'), entries) } catch { sessionEvidenceReadable = false }
   const attempts = head ? journal.filter(r => (r.kind === 'sent' || r.kind === 'submitted') && r.seq === head.seq) : []
-  return { reason, journalReadable, accepted: accepted.filter(r => r.reminder_for === undefined).length,
+  return { reason, journalReadable,
+    binding: bindingError ? coveredFailureBinding(bindingError, options.key, journal, entries, ownEntries) : null,
+    accepted: accepted.filter(r => r.reminder_for === undefined).length,
     reminders: accepted.filter(r => r.reminder_for !== undefined).length, expected: numeric(options.expectedCount), open: open.length,
     head: head ? { seq: numeric(head.seq), parts: fixed.length, part, attempts: attempts.length,
       recentAttempts: attempts.slice(-8).map(r => ({ attempt: numeric(r.attempt), part: numeric(r.part), at: numeric(r.at),
