@@ -520,7 +520,7 @@ export function cantSendDetailsOf(value: unknown): CantSendDetails | undefined {
 export function notPausableCauseOf(value: unknown): NotPausableCause | undefined {
   if (!isAdErrorInstance(value, ErrSpawnNotPausable)) return undefined
   const cause = readProp(readProp(value, 'errDetails'), 'cause')
-  return typeof cause === 'string' && ['not_waiting', 'turn_pending', 'pause_in_progress', 'pause_uncertain', 'agent_not_covered'].includes(cause) ? cause as NotPausableCause : undefined
+  return typeof cause === 'string' && ['not_waiting', 'turn_pending', 'pause_in_progress', 'pause_uncertain', 'exit_uncertain', 'agent_not_covered'].includes(cause) ? cause as NotPausableCause : undefined
 }
 
 /**

@@ -26,10 +26,10 @@ export async function runEnabledReconnectBranch(options: {
   const [open, close] = balancedAfter(source, start, '{', '}')
   const { key, row, life, client } = options
   const deps = {
-    key, row, life, routeRequest: undefined, outageClientFor: () => client, reconnectCovered: createCoveredReconnect(), getSessionByPersona, _now: Date.now, isNoTranscriptResumeError,
+    key, row, life, routeRequest: undefined, coveredReconnectRefusals: undefined, outageClientFor: () => client, reconnectCovered: createCoveredReconnect(), getSessionByPersona, _now: Date.now, isNoTranscriptResumeError,
     clearInput: () => life.clearReconnectInput(key),
     defer: () => { life.defer(key); return { outcome: 'transient' } },
-    personaLatchedNow: () => false, isOwnRowOldLifeHeld: () => false,
+    personaLatchedNow: () => false, hasOpenKillFailureAlert: () => false, isOwnRowOldLifeHeld: () => false,
     heldGateReadingOf: () => undefined, waitsOnKillFailedHold: () => false,
     AGENT_DIRECTOR_DEAD_STATES, OWN_ROW_READ_ROW, personaInstanceId,
     readPersonaOwnRow: async () => {

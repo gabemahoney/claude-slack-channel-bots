@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { createCoveredReconnect } from '../src/covered-delivery.ts'
 import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
-import { cannedGetResult, errCallTimeout, errTmuxSessionCreate, makeStubClient } from './test-helpers/agent-director-stub.ts'
+import { cannedGetResult, errCallTimeout, errSpawnNotPausableExitUncertain, errTmuxSessionCreate, makeStubClient } from './test-helpers/agent-director-stub.ts'
 import { CI_AD_RUNTIME_VERSION, COVERED_AD_VERSION, COVERED_AD_RC_VERSION, DEV_UNPARSEABLE_VERSION } from './test-helpers/agent-director-versions.ts'
 
 function fixture(binaryVersion: string | undefined = COVERED_AD_VERSION, capability = true) {
@@ -20,6 +20,15 @@ function fixture(binaryVersion: string | undefined = COVERED_AD_VERSION, capabil
 }
 
 describe('b.6hj conditional reconnect runtime guard', () => {
+  test.each(['waiting', 'working'] as const)('b.1w4 B: exit_uncertain re-reads the still-%s row and answers deferred', async state => {
+    const h = fixture()
+    h.input.pause = async () => { h.calls.push('pause'); throw errSpawnNotPausableExitUncertain() }
+    h.input.readRow = async () => { h.calls.push('get'); return { ...h.input.row, state: h.calls.includes('pause') ? state : 'waiting' } }
+    expect(await h.run()).toBe('deferred')
+    expect(h.calls).toEqual(['get', 'pause', 'get'])
+    expect(h.notices).toEqual([])
+  })
+
   test.each(['missing launch start', 'old launch start', 'old MCP entry'] as const)('unknown resume defers without more mutations with %s', async missing => {
     const h = fixture(), life = createDeliveryLifecycle({})
     const continuation = life.beginCoveredReconnect(h.input.key, h.input.row.session_id)!
@@ -84,5 +93,28 @@ describe('b.6hj conditional reconnect runtime guard', () => {
     const h = fixture(COVERED_AD_VERSION, false)
     expect(await h.run()).toBe('restart-required')
     expect(h.calls).toEqual([]); expect(h.notices).toHaveLength(1)
+  })
+})
+
+
+import { nativePauseRefusal, REFUSAL_CAUSES } from './test-helpers/covered-reconnect-refusals.ts'
+describe('b.1w4 C native pause observation seam', () => {
+  test.each([...REFUSAL_CAUSES])('%s reports each actual native refusal once before busy-return or fresh-row recovery', async cause => {
+    const h = fixture(), observed: string[] = []
+    h.input.pause = async () => { h.calls.push('pause'); throw nativePauseRefusal(cause) }
+    const input = { ...h.input, onPauseRefused: (label: string) => observed.push(label) }
+    let answer: string | undefined, thrown: unknown
+    try { answer = await createCoveredReconnect()(input) } catch (error) { thrown = error }
+    expect(observed).toEqual([cause === 'future-cause' ? 'unknown' : cause])
+    if (cause === 'future-cause') { expect(thrown).toBeInstanceOf(nativePauseRefusal(cause).constructor); expect(answer).toBeUndefined() }
+    else { expect(answer).toBe('deferred'); expect(thrown).toBeUndefined() }
+    expect(h.calls.includes('resume')).toBe(false)
+  })
+
+  test('successful conditional pause reports progress once before resume', async () => {
+    const h = fixture(), progress: string[] = []
+    const input = { ...h.input, onPauseAccepted: () => { progress.push('accepted'); expect(h.calls.includes('resume')).toBe(false) } }
+    expect(await createCoveredReconnect()(input)).toBe('ok')
+    expect(progress).toEqual(['accepted'])
   })
 })

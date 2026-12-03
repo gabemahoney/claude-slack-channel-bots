@@ -660,8 +660,22 @@ controls in `fixtures/ci-candidate-controls.ts` execute `check_ad_runtime`
 with an inert executable and retain exact version/commit/digest checks.
 
 Conditional covered reconnect has production-wiring unit checks for the effective
-client/binary guard, fresh finished-row evidence, busy refusals, route-request
-deduplication and lease handoff. Test-37's covered proof requires the persona's
+client/binary guard, fresh finished-row evidence (including `exit_uncertain`),
+busy refusals, route-request deduplication and lease handoff.
+`tests/covered-reconnect-recovery.test.ts` checks disabled-attempt outcomes,
+working-wait propagation, startup buckets and relaunch skipping; disabled
+attempts must claim neither timer ownership nor launch success/failure.
+Together with `tests/covered-reconnect.test.ts` and `tests/notice-texts.test.ts`,
+it covers actual native pause-refusal counting, first/every-fifth logs, one
+fifth-refusal notice and all cause variants, 5/10/20/40/60-second spacing with
+continued 60-second retries, run isolation/cleanup, plain-defer preservation
+and engine/timer handoff, including connected route recovery and delay zero.
+Kill-failure hold tests cover entry and awaited mutation boundaries, sibling
+isolation, clearing and fail-closed query errors; parked engine suppression
+remains intentional while held. These unit checks do not establish that a
+stub exits after pause or that test-66 passes.
+
+Test-37's covered proof requires the persona's
 conditional pause, resume and new MCP connection before its matching covered
 send. A definite no-transcript resume refusal instead requires the same-id
 `--reuse-finished` spawn and its successful reuse log before that connection.

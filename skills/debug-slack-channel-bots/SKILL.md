@@ -2251,6 +2251,7 @@ a message whose outcome is unknown.
 | `covered delivery requires AD E2 client getDelivery` | The bundled `agent-director@0.18.8` client cannot deliver to covered instances. Hold delivery until a matching client is supplied and validated; an already-submitted pair stays lookup-only after its no-resend warning, even after client restoration. See [Compatibility](../../docs/agent-director.md#delivery-and-reconnect-compatibility). |
 | Non-Final `held`, `queued`, `sent_unconfirmed` | AD still owns the outcome. CSCB polls without a second send. |
 | `route_unavailable: requesting conditional covered reconnect` | AD retains the message while CSCB requests conditional pause and resume, even with MCP connected. Busy refusals retry; successful recovery runs once for that held delivery. It is not death evidence and never authorizes resending. |
+| `conditional pause refused (cause=<cause>, count=<n>); reconnect deferred; retry in <ms>ms; queued messages kept` | Reconnect keeps retrying after its fifth-refusal notice; it has no refusal exhaustion bound. This differs from the exhausted same-pair resends below. See [Repeated conditional-pause refusals](#repeated-conditional-pause-refusals). |
 | `lookup-unknown: repeating the same pair (n/5)` | One info line per dispatched repeat, with the request ID and no text. Local pre-dispatch failures do not count. CSCB repeats only the original pair and bytes after a fresh lookup and covered capability check. Wait for recovery; do not duplicate the message. |
 | `lookup-unknown: same-pair repeat limit reached; holding for operator` | Five repeats were used. One warning is posted; CSCB keeps the head and looks up every 60 seconds. Preserve the queue and report the lines if the hold persists. |
 | `lookup-unknown: outcome unknown; automatic resend forbidden` | The row was read as uncovered, or fixed text is unavailable. CSCB posts the warning once, exhausts that pair's repeat authority for this process and looks up every 60 seconds. Coverage returning permits no more repeats; a late found outcome can still complete. |
@@ -3136,7 +3137,8 @@ After an activated reviewed restoration or replacement (`repair`):
 
 The persona is up and its Claude instance runs, but it is not connected.
 Accepted messages remain queued. Read `agent-director get --instance-id cscb_<key>`
-for `busy_send`. For persona `Alpha` (key `alpha`), a covered reconnect attempt gets:
+for `busy_send`. When conditional covered recovery is unavailable, persona
+`Alpha` (key `alpha`) gets the restart fallback:
 
 ```text
 :warning: Persona "Alpha" (key=alpha) is not connected. Restart the persona to reconnect it. Queued messages are kept until it is connected again.
@@ -3165,8 +3167,100 @@ agent-director's explicit safe-new-id result permits offering them anew.
 
 The bundled 0.18.8 client cannot perform conditional covered reconnect.
 Unsupported clients, malformed pause calls, or inconsistent coverage retain
-the restart notice above. Follow that request; restarting only the server
-does not guarantee a new persona launch.
+the restart notice above and disable this reconnect attempt's automatic retry.
+Follow that request with `claude-slack-channel-bots clean_restart <bot>`.
+At `session_restart_delay: 0`, a named restart stops nothing: use
+`claude-slack-channel-bots clean_restart --server`, which restarts the server
+and all bots. See [CLI restart forms](../../docs/cli.md#claude-slack-channel-bots-clean_restart).
+
+### Repeated conditional-pause refusals
+
+Actual conditional-pause refusals are counted across startup and background
+recovery, whether a queued delivery or the reconnect timer drives them.
+After each refused attempt finishes, CSCB waits 5, 10, 20, 40, then 60 seconds;
+later attempts keep that 60-second spacing while normal recovery gates permit.
+The fifth refusal raises one notice at the persona's Notice Destination under
+its Slack identity, keeping queued messages. It can occur even with MCP connected
+when agent-director reports a missing delivery route.
+
+The uncertainty variants (`pause_uncertain` or `exit_uncertain`) read:
+
+```text
+:warning: Persona "Alpha" (key=alpha) can't reconnect: agent-director hasn't confirmed its previous agent exited (cause=pause_uncertain), and retrying can't clear that; restart it. CSCB keeps retrying every 60 seconds and keeps queued messages.
+```
+
+The other notice variants are:
+
+```text
+:warning: Persona "Alpha" (key=alpha) can't reconnect: agent-director reported it busy or a turn pending (cause=not_waiting); if this persists, restart it. CSCB keeps retrying every 60 seconds and keeps queued messages.
+:warning: Persona "Alpha" (key=alpha) can't reconnect: agent-director reported its previous pause still in progress (cause=pause_in_progress); if this persists, restart it. CSCB keeps retrying every 60 seconds and keeps queued messages.
+:warning: Persona "Alpha" (key=alpha) can't reconnect: agent-director refused its conditional pause (cause=unknown); check server.log and, if this persists, restart it. CSCB keeps retrying every 60 seconds and keeps queued messages.
+```
+
+`turn_pending` uses the busy variant; `exit_uncertain` uses the uncertainty
+variant. `agent_not_covered` uses the generic variant with that cause and
+retains its coverage recheck/restart policy. Unrecognized native causes are
+labelled `unknown`. When the name is unavailable, the reference is
+`Persona persona=<key>`.
+
+| Cause | Meaning and next step |
+|---|---|
+| `pause_uncertain`, `exit_uncertain` | AD has not confirmed the previous exit. This proves neither a running agent nor a completed exit; retrying cannot clear AD's standing pause uncertainty. Follow the restart remedy below. |
+| `not_waiting`, `turn_pending` | AD reported a busy instance or pending turn. Allow it to settle; restart if it persists. |
+| `pause_in_progress` | AD reported its previous pause still in progress. Allow it to settle; restart if it persists. Only a fresh finished instance in the same conversation permits continuation after an in-progress/uncertain pause. |
+| `agent_not_covered` | AD refused covered pause. CSCB rechecks coverage; it does not gain permission to type into a covered instance. Follow any separate restart notice. |
+| `unknown` | AD returned an unrecognized or malformed native pause-refusal cause. Check the surrounding log and report a persistent refusal; the label grants no automatic resume authority. |
+
+**Restart remedy:** `restart it` means a human runs
+`claude-slack-channel-bots clean_restart <bot>` (name or key).
+On `session_restart_delay: 0` installs, named restart stops nothing; use
+`claude-slack-channel-bots clean_restart --server`, which restarts the server
+and all bots. Follow any failure reported by the command; neither the notice
+nor another retry confirms exit, and the refusal bound triggers no automatic kill.
+
+`server.log` samples the first refusal, then every fifth (5, 10, 15, …),
+including the cumulative count. Example lines and transition variants:
+
+```text
+[slack] covered reconnect persona=alpha: conditional pause refused (cause=exit_uncertain, count=1); reconnect deferred; retry in 5000ms; queued messages kept
+[slack] covered reconnect persona=alpha: conditional pause refused (cause=pause_uncertain, count=5); reconnect deferred; retry in 60000ms; queued messages kept
+[slack] covered reconnect persona=alpha: refusal notice handed to persona notifier; refusals=5; automatic retries continue
+[slack] covered reconnect persona=alpha: refusal notice muted by submitted teardown; refusals=5; automatic retries continue
+[slack] covered reconnect persona=alpha: refusal episode cleared after 5 refusal(s); reason=conditional pause completed
+```
+
+Handoff means the notifier owns delivery, not that Slack received the post.
+Destination holds, teardown routing and dry run still apply. Counts and the
+notice clear on successful pause, fresh same-conversation finished evidence,
+successful reconnect, a new recovery run/conversation, teardown or shutdown;
+later resume-reconciliation expiry also clears remaining refusal reporting.
+Cause changes, plain deferrals, MCP registration and retry-owner changes do
+not reset them. There is no Slack recovery post.
+
+Unlike [exhausted same-pair resends](#covered-delivery-is-held-or-unconfirmed),
+this notice does not stop retrying. An uncertain resume's one-minute
+unconfirmed-recovery notice and capability/malformed-call restart notices
+still stop their reconnect attempts. An independent open kill-failure episode can
+defer reconnect; follow its [notice remedy](#a-persona-posts-a-kill-failed-or-process-outlived-kill-notice).
+A failed internal hold query can also withhold reconnect without opening that
+episode; see the diagnostic below.
+
+### Reconnect withheld after an internal hold-query failure
+
+```text
+[slack] reconnect persona=<key>: kill-failure hold query failed; held: <safe error>
+```
+
+An internal query failed, so CSCB conservatively withheld reconnect. This is
+not evidence of agent exit or an actual failed kill, and the query error does
+not create a kill-failure notice. It can affect either reconnect path.
+
+Report persistent failures with the persona's surrounding `server.log` lines.
+If a separate *Kill failed* or *Process outlived kill* notice exists, follow
+[that notice's remedy](#a-persona-posts-a-kill-failed-or-process-outlived-kill-notice);
+the query diagnostic alone does not authorize that action.
+
+### Uncovered reconnect
 
 The rest of this entry's automatic text/Enter recovery and notice table
 describe an uncovered instance (`busy_send` absent or `not_covered`). Usually
@@ -3326,7 +3420,7 @@ Those retained-item diagnostics do not carry the reconnect table's
 | `[slack] reconnectMcp: send-keys refused for <ref>: <error> — <CLASS>: transient; nothing was typed, no spawn-failure notice, nothing counted` | agent-director couldn't carry out the reconnect right now: `<CLASS>` is `UNAVAILABLE` (unreachable or timed out), `ENVIRONMENT` (tmux isn't available), `CONFIG` (it refuses its config file) or `UNCLASSIFIED` (an answer the server doesn't handle, such as `ErrSendKeysWhileRelayed`, sent while the persona waits on a permission prompt relayed to Slack). Nothing is typed, the reconnect posts no failure notice of its own, and nothing counts toward the restart limit; the persona's retries or a later health check try again. The outage itself is reported as for any other refused call: `ENVIRONMENT` posts the *tmux unavailable* (or *tmux server changed*) notice and `CONFIG` the *agent-director refuses its config file* notice at once, and an `UNAVAILABLE` or `UNCLASSIFIED` answer that keeps coming can later post *Not answering* or the *Unclassified agent-director error* notice. If it repeats, see [agent-director refuses a persona: it is retried on its own](#agent-director-refuses-a-persona-it-is-retried-on-its-own). |
 | `[slack] reconnectMcp: send-keys for <ref> answered <classification> — UNCLASSIFIED after one immediate agent-director version re-check: <answer>; transient, nothing typed` | The reconnect got `ErrInvalidFlags`, and the server checked agent-director's version once. With `stop` the server stops: see [Found while the server was running](#found-while-the-server-was-running). Otherwise it is handled as an answer the server can't classify (the line above). |
 | `[slack] reconnectMcp: <ref> is latched — no send-keys; transient, nothing typed` | The persona is held, so nothing was typed. Follow its *Held:* notice: see [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice) or [A persona posts a Held: unusable tmux session name notice](#a-persona-posts-a-held-unusable-tmux-session-name-notice). |
-| `[slack] spawnForPersona: the reconnect for <ref> (state=<state>) was transient: nothing was typed; <what>; no spawn-failure notice, no spawn-failed entry, nothing counted` | At a start or relaunch, the reconnect (or the wait for a `working` row before it) ended with nothing typed. `<what>` says the launch's result: `the persona is latched — answering latched` (it is held), `a version re-check decided that the server stops — answering failed, marked stopping`, or `answering retrying` (the persona's retries take over). No `Spawn failure:` notice and no `spawn-failed` entry. |
+| `[slack] spawnForPersona: the reconnect for <ref> (state=<state>) was transient: nothing was typed; <what>; no spawn-failure notice, no spawn-failed entry, nothing counted` | At a start or relaunch, the reconnect (or the wait for a `working` row before it) ended with nothing typed. `<what>` says the launch's result: `the persona is latched — answering latched` (it is held), `a version re-check decided that the server stops — answering failed, marked stopping`, or `answering retrying; the per-persona deferred-reconnect timer owns its retry` (recovery is deferred), or `answering reconnect-disabled; automatic retries for this reconnect attempt are disabled` (no timer-ownership claim). No `Spawn failure:` notice and no `spawn-failed` entry. |
 
 ### A persona whose instance died under a prompt
 
@@ -3437,9 +3531,9 @@ the check for pending changes start as usual.
 | Line | Meaning |
 |---|---|
 | `[slack] startupSessionManager: "<name>" (key=<key>) is waiting for its working row to settle — the start pass goes on without it; its launch stays in flight in the background` | Normal. Until the launch ends, the health check still checks this persona but never restarts, reconnects or reports it. |
-| `[slack] startupSessionManager: complete — <N> persona(s): <n> resumed, <n> fresh-spawned, <n> fresh-after-amnesia, <n> fresh-after-inconclusive-amnesia, <n> reconnected, <n> no-op, <n> failed, <n> not brought up, <n> not reconnected, <n> latched, <n> retrying, <n> waiting on a live-row sequence, <n> held on invalid flags, <n> fresh as retired keys` | The start summary. Each persona's launch is counted once, in one count, except one still waiting in the background: it is in no count, and the next line gives how many. `not reconnected` counts instances left running without a reconnect (see the lines above). `latched` counts launches that held the persona for a human, or found it held (see [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice) and the two Held sections after it). `retrying` counts launches agent-director refused, now in the persona's automatic retries (see [agent-director refuses a persona: it is retried on its own](#agent-director-refuses-a-persona-it-is-retried-on-its-own)). `waiting on a live-row sequence` counts launches waiting while the server replaces the persona's old instance (the `replacing the row of …` and `not launching … — its live-row sequence runs` lines under [Other lines you may see](#other-lines-you-may-see)). `held on invalid flags` counts launches of a persona held because agent-director rejected its launch flags (see [A persona posts a Cannot launch notice](#a-persona-posts-a-cannot-launch-notice)). `fresh as retired keys` counts personas whose key is retired, brought up on a new conversation (see [Added again or renamed back](#added-again-or-renamed-back)). None of these five is a failure, and none is counted as `fresh-spawned`. A persona held before its launch (missing credentials, a missing working directory, a `claude_config_dir` that can't be resolved yet, or Slack refusing or unreachable, still being retried) is counted under `not brought up`, never under `retrying`. |
+| `[slack] startupSessionManager: complete — <N> persona(s): <n> resumed, <n> fresh-spawned, <n> fresh-after-amnesia, <n> fresh-after-inconclusive-amnesia, <n> reconnected, <n> no-op, <n> failed, <n> not brought up, <n> not reconnected, <n> latched, <n> retrying, <n> waiting on a live-row sequence, <n> held on invalid flags, <n> fresh as retired keys` | The start summary. Each persona's launch is counted once, in one count, except one still waiting in the background: it is in no count, and the next line gives how many. `not reconnected` includes instances left without a reconnect and attempts whose automatic reconnect was disabled; disabled attempts count as neither a successful launch nor a failure and are not `retrying` (see the lines above). `latched` counts launches that held the persona for a human, or found it held (see [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice) and the two Held sections after it). `retrying` counts deferred launches/reconnects with automatic retry ownership retained (see [agent-director refuses a persona: it is retried on its own](#agent-director-refuses-a-persona-it-is-retried-on-its-own)). `waiting on a live-row sequence` counts launches waiting while the server replaces the persona's old instance (the `replacing the row of …` and `not launching … — its live-row sequence runs` lines under [Other lines you may see](#other-lines-you-may-see)). `held on invalid flags` counts launches of a persona held because agent-director rejected its launch flags (see [A persona posts a Cannot launch notice](#a-persona-posts-a-cannot-launch-notice)). `fresh as retired keys` counts personas whose key is retired, brought up on a new conversation (see [Added again or renamed back](#added-again-or-renamed-back)). None of these five is a failure, and none is counted as `fresh-spawned`. A persona held before its launch (missing credentials, a missing working directory, a `claude_config_dir` that can't be resolved yet, or Slack refusing or unreachable, still being retried) is counted under `not brought up`, never under `retrying`. |
 | `[slack] startupSessionManager: <n> persona(s) still waiting in the background for a working row to settle — not counted above; each logs its outcome when it settles` | Launches still waiting when the summary was logged. |
-| `[slack] startupSessionManager: background launch for "<name>" (key=<key>) settled: <outcome>` | The launch ended. `reconnected`: the reconnect was typed. `not-reconnected`: the instance was left running without it (the line before says what happens next), or the persona's removal cancelled the wait. A relaunch action (`resumed`, `spawned`, `fresh-after-amnesia` or `fresh-after-inconclusive-amnesia`): the instance had died and was relaunched; for the two amnesia actions, its transcript was missing, so the persona was brought up fresh on the same instance and its agent-director row was kept, and the persona's `[slack] ErrJsonlMissing diagnostic:` line reports agent-director's transcript fields and candidate/refusal details; whether earlier conversation history remains readable is unknown. `deferred`: its `claude_config_dir` stopped resolving, and the persona is held until it does. `latched`: the wait or the relaunch met a tmux session conflict, an unusable recorded tmux session name, or a row pending with no launch start, and the persona is held (see [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice), [A persona posts a Held: unusable tmux session name notice](#a-persona-posts-a-held-unusable-tmux-session-name-notice) and [A persona posts a Held: launch start not recorded notice](#a-persona-posts-a-held-launch-start-not-recorded-notice)). `failed`: see the persona's spawn-failure lines; after a *version re-check decided that the server stops* line, the server is stopping. |
+| `[slack] startupSessionManager: background launch for "<name>" (key=<key>) settled: <outcome>` | The launch ended. `reconnected`: guarded text/Enter or conditional covered pause/resume completed. `not-reconnected`: the instance was left running without it (the line before says what happens next), or the persona's removal cancelled the wait. `reconnect-disabled`: automatic retries for this reconnect attempt were retired; follow its preceding notice/log. It is not a successful launch, failed launch or promise of a later timer; ordinary relaunch handling skips it. `retrying`: the deferred reconnect retains its retry owner. A relaunch action (`resumed`, `spawned`, `fresh-after-amnesia` or `fresh-after-inconclusive-amnesia`): the instance had died and was relaunched; for the two amnesia actions, its transcript was missing, so the persona was brought up fresh on the same instance and its agent-director row was kept, and the persona's `[slack] ErrJsonlMissing diagnostic:` line reports agent-director's transcript fields and candidate/refusal details; whether earlier conversation history remains readable is unknown. `deferred`: its `claude_config_dir` stopped resolving, and the persona is held until it does. `latched`: the wait or the relaunch met a tmux session conflict, an unusable recorded tmux session name, or a row pending with no launch start, and the persona is held (see [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice), [A persona posts a Held: unusable tmux session name notice](#a-persona-posts-a-held-unusable-tmux-session-name-notice) and [A persona posts a Held: launch start not recorded notice](#a-persona-posts-a-held-launch-start-not-recorded-notice)). `failed`: see the persona's spawn-failure lines; after a *version re-check decided that the server stops* line, the server is stopping. |
 | `[slack] startupSessionManager: unexpected error in the background launch for "<name>" (key=<key>): <error>` | An internal error, also recorded as `spawn-failed` in `startup-errors.log`. Report it as a bug, with the persona's lines. |
 
 ---
@@ -8481,6 +8575,12 @@ CSCB has retained a covered submission whose outcome is unknown or needs repair.
 Read the persona's `server.log` lines and keep the queue; do not resend uncertain
 work. The pinned client also holds covered delivery until a matching client is
 available. See [Covered delivery is held or unconfirmed](#covered-delivery-is-held-or-unconfirmed).
+
+### Symptom: A persona can't reconnect: conditional pause refused
+
+Check the cause and use the notice's restart remedy; CSCB retains queued
+messages and keeps retrying after one fifth-refusal notice. See
+[Repeated conditional-pause refusals](#repeated-conditional-pause-refusals).
 
 ### Symptom: Recovery is unconfirmed
 

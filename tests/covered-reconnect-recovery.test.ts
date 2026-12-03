@@ -2,7 +2,7 @@
 import type { Client, SendKeysParams } from 'agent-director'
 import { describe, expect, test } from 'bun:test'
 import { _buildReconnectSessionAdapter, _setDeliveryLifecycle } from '../src/server.ts'
-import { applyDeliveryOwnRowRead, clearNotConnectedEpisodes, forgetNotConnectedEpisode, reconnectMcpWithCause, restartCapReachedNoticeText, setDeliveryPersonaLookup } from '../src/session-manager.ts'
+import { applyDeliveryOwnRowRead, clearNotConnectedEpisodes, forgetNotConnectedEpisode, reconnectMcpWithCause, restartCapReachedNoticeText, setDeliveryPersonaLookup, startupSessionManager, launchSession, waitForWaitingAndReconnectWithCause, SPAWN_ACTION_RECONNECT_DISABLED } from '../src/session-manager.ts'
 import { createDeliveryAdScope } from '../src/delivery-ad-scope.ts'
 import { createDeliveryLifecycle, NOT_NOW_RETRY_MS } from '../src/delivery-lifecycle.ts'
 import { RESTART_FAILURE_CAP, recordLaunchResultOutsideRestartWork, scheduleRestart } from '../src/restart.ts'
@@ -14,10 +14,124 @@ import { latchRowStateRead } from '../src/conflict-latch.ts'
 import { registerSession, unregisterSession } from '../src/registry.ts'
 import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
 import { expectPendingOnlyWatch, makeRecoveryHarness, personaOf, personaRow, retryNow, retryWaitMs } from './test-helpers/recovery-harness.ts'
-import { cannedBusyResult, cannedDeliveryLookup, cannedSpawnResult, cannedStatusResult, errCallTimeout, errCwdNotFound, errInstanceIdCollision, errInvalidFlags, errJsonlMissing, errJsonlNeverWritten, errNoSessionId, errTmuxSessionConflict, errTmuxSessionCreate } from './test-helpers/agent-director-stub.ts'
-import { COVERED_AD_VERSION } from './test-helpers/agent-director-versions.ts'
+import { cannedBusyResult, cannedDeliveryLookup, cannedSpawnResult, cannedStatusResult, errCallTimeout, errCwdNotFound, errInstanceIdCollision, errInvalidFlags, errJsonlMissing, errJsonlNeverWritten, errNoSessionId, errSpawnNotPausableExitUncertain, errTmuxSessionConflict, errTmuxSessionCreate } from './test-helpers/agent-director-stub.ts'
+import { CI_AD_RUNTIME_VERSION, COVERED_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { makeTransport, makeSessionServer } from './test-helpers/persona-routing-harness.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
+
+describe('b.1w4 reconnect regression', () => {
+  test.each(['restart-required', 'stale conversation', 'exhausted resume'] as const)('A: retryDisabled from %s is never answered or counted as retrying and promises no timer', async reason => {
+    const h = makeRecoveryHarness({ personas: [{}], harnessNow: true })
+    const key = h.keys[0]!
+    const row = personaRow(h, key, { state: 'waiting', busy_send: 'covered' })
+    const life = createDeliveryLifecycle({ clock: h.clock })
+    // The stale route belongs to the ladder's first row. AD replaces that
+    // conversation before reconnect's required fresh read.
+    let starting = false, startupReads = 0
+    h.script({ binaryVersion: reason === 'restart-required' ? CI_AD_RUNTIME_VERSION : COVERED_AD_VERSION,
+      spawnFn: () => { throw errInstanceIdCollision() },
+      getFn: () => reason === 'stale conversation' && starting && startupReads++ === 0 ? { ...row, session_id: 'old-conversation' } : row,
+      statusFn: () => cannedStatusResult({ state: 'waiting' }),
+    })
+    _setDeliveryLifecycle(life); setDeliveryPersonaLookup(k => personaOf(h, k), () => h.config)
+    const arrange = () => {
+      if (reason === 'stale conversation') {
+        life.observeRow(key, { state: 'waiting', session_id: 'old-conversation' })
+        life.requestCoveredReconnect(key, 'old-route', 'old-conversation')
+      }
+      if (reason === 'exhausted resume') {
+        const run = life.beginCoveredReconnect(key, row.session_id)!
+        run.resumeAttempt = { instance: row.instance_id, rowStartedAt: row.started_at, unknown: true, reconcileBy: h.clock.now() - 1 }
+      }
+    }
+    try {
+      arrange()
+      expect(await reconnectMcpWithCause(key, latchRowStateRead('waiting'))).toEqual({ outcome: 'transient', retryDisabled: true })
+      arrange(); starting = true
+      const result = await startupSessionManager(h.config, { concurrency: 1 })
+      expect(result.perPersona).toHaveLength(1)
+      expect(result.perPersona).toEqual([{ key, action: SPAWN_ACTION_RECONNECT_DISABLED }])
+      expect({ notReconnected: result.notReconnected, succeeded: result.succeeded, failed: result.failed })
+        .toEqual({ notReconnected: 1, succeeded: 0, failed: 0 })
+      expect(life.deferred(key)).toBeUndefined()
+      expect(h.controller.isArmed(key)).toBe(false)
+      expect(h.stub.calls.pauseCalls).toEqual([]); expect(h.stub.calls.resumeCalls).toEqual([])
+      expect(h.stub.calls.killCalls).toEqual([]); expect(h.stub.calls.sendKeysCalls).toEqual([])
+      assertNoLeak([result, h.errors, h.notices])
+      expect({
+        retrying: result.retrying,
+        retryingPersonas: result.perPersona.filter(p => p.action === 'retrying'),
+        timerPromises: h.errors.filter(line => line.includes('the per-persona deferred-reconnect timer owns its retry')),
+      }).toEqual({ retrying: 0, retryingPersonas: [], timerPromises: [] })
+    } finally {
+      await life.stop(); _setDeliveryLifecycle(undefined); setDeliveryPersonaLookup(() => undefined)
+      clearNotConnectedEpisodes(); h.cleanup()
+    }
+  })
+
+  test.each(['wait result', 'working ladder', 'launchSession waiting', 'launchSession working'] as const)('A: %s preserves disabled reconnect metadata without claiming success or a retry owner', async entry => {
+    const h = makeRecoveryHarness({ personas: [{}], harnessNow: true })
+    const key = h.keys[0]!
+    const waiting = personaRow(h, key, { state: 'waiting', busy_send: 'covered' })
+    const life = createDeliveryLifecycle({ clock: h.clock })
+    let reads = 0
+    h.script({ binaryVersion: CI_AD_RUNTIME_VERSION,
+      spawnFn: () => { throw errInstanceIdCollision() },
+      // Only the collision ladder sees working. Its sweep/status and fresh
+      // upgrade/reconnect reads then observe AD's waiting transition.
+      getFn: () => ++reads === 1 && (entry === 'working ladder' || entry === 'launchSession working') ? { ...waiting, state: 'working' } : waiting,
+      statusFn: () => cannedStatusResult({ state: 'waiting' }),
+    })
+    _setDeliveryLifecycle(life); setDeliveryPersonaLookup(k => personaOf(h, k), () => h.config)
+    try {
+      if (entry === 'wait result') {
+        expect(await waitForWaitingAndReconnectWithCause(key, h.config))
+          .toEqual({ outcome: 'transient', retryDisabled: true, lastRead: latchRowStateRead('waiting') })
+      } else if (entry === 'working ladder') {
+        expect(await h.drive(h.launch(key))).toEqual({ key, action: SPAWN_ACTION_RECONNECT_DISABLED })
+      } else {
+        expect(await h.drive(launchSession(key, h.config))).toBe('skipped')
+      }
+      expect(getFailureCount(key)).toBe(0)
+      expect(h.controller.isArmed(key)).toBe(false); expect(life.deferred(key)).toBeUndefined()
+      expect(h.stub.calls.pauseCalls).toEqual([]); expect(h.stub.calls.resumeCalls).toEqual([])
+      expect(h.stub.calls.killCalls).toEqual([]); expect(h.stub.calls.sendKeysCalls).toEqual([])
+      expect(h.errors.filter(line => line.includes('the per-persona deferred-reconnect timer owns its retry'))).toEqual([])
+      assertNoLeak([h.errors, h.notices])
+    } finally {
+      await life.stop(); _setDeliveryLifecycle(undefined); setDeliveryPersonaLookup(() => undefined)
+      clearNotConnectedEpisodes(); h.cleanup()
+    }
+  })
+
+  test('B: exit_uncertain follows the known-cause row reread without a raw covered-reconnect error log', async () => {
+    const h = makeRecoveryHarness({ personas: [{}], harnessNow: true })
+    const key = h.keys[0]!
+    let paused = false, afterPauseReads = 0
+    const row = personaRow(h, key, { state: 'waiting', busy_send: 'covered' })
+    const life = createDeliveryLifecycle({ clock: h.clock })
+    h.script({ binaryVersion: COVERED_AD_VERSION,
+      getFn: () => { if (paused) afterPauseReads++; return { ...row, state: paused ? 'working' : 'waiting' } },
+      pauseFn: () => { paused = true; throw errSpawnNotPausableExitUncertain() },
+    })
+    _setDeliveryLifecycle(life); setDeliveryPersonaLookup(k => personaOf(h, k), () => h.config)
+    try {
+      expect(await reconnectMcpWithCause(key, latchRowStateRead('waiting'))).toEqual({ outcome: 'transient' })
+      expect(h.stub.calls.pauseCalls).toEqual([{ instance_id: row.instance_id, only_if_waiting: true }])
+      expect(life.deferred(key)).toEqual({ due: false })
+      expect(life.owner(key)).toBe('free')
+      expect(h.stub.calls.resumeCalls).toEqual([]); expect(h.stub.calls.sendKeysCalls).toEqual([])
+      expect(h.stub.calls.killCalls).toEqual([]); expect(h.stub.calls.spawnCalls).toEqual([])
+      expect(getFailureCount(key)).toBe(0)
+      assertNoLeak([h.errors, h.notices])
+      expect({ afterPauseReads, rawFailures: h.errors.filter(line => line.includes('ErrSpawnNotPausable')) })
+        .toEqual({ afterPauseReads: 1, rawFailures: [] })
+    } finally {
+      await life.stop(); _setDeliveryLifecycle(undefined); setDeliveryPersonaLookup(() => undefined)
+      clearNotConnectedEpisodes(); h.cleanup()
+    }
+  })
+})
 
 describe('b.6hj CR1 interrupted conditional reconnect', () => {
   test.each(['ended', 'pending'] as const)('no-transcript reuse preserves launch failure policy with the row %s', async failedState => {
@@ -574,4 +688,326 @@ describe('b.6hj CR1 interrupted conditional reconnect', () => {
       assertNoLeak(h.errors)
     } finally { await life.stop(); _setDeliveryLifecycle(undefined); clearNotConnectedEpisodes(); h.cleanup() }
   })
+})
+
+// b.1w4 C and Decision 3 option 2: one counter above both retry owners,
+// and one installed kill-failure hold below every reconnect entry.
+import { afterEach } from 'bun:test'
+import { makeRefusalHarness, REFUSAL_KIND, REFUSAL_CAUSES, type RefusalHarness } from './test-helpers/covered-reconnect-refusals.ts'
+import { NOT_NOW_RETRY_MS as REFUSAL_RETRY_MS, ENTER_DELAY_MS as REFUSAL_ENTER_DELAY_MS } from '../src/delivery-constants.ts'
+import { errTmuxSessionCreate as refusalResumeFailure } from './test-helpers/agent-director-stub.ts'
+import { formatPersonaNotice } from '../src/persona-notifier.ts'
+const refusalHarnesses: RefusalHarness[] = []
+afterEach(async () => { for (const f of refusalHarnesses.splice(0).reverse()) await f.cleanup() })
+async function refusalHarness(options: Parameters<typeof makeRefusalHarness>[0] = {}) {
+  const f = await makeRefusalHarness(options); refusalHarnesses.push(f); return f
+}
+async function refuse(f: RefusalHarness, count: number, key = 'alpha') {
+  for (let i = 0; i < count; i++) await f.run(key)
+  await f.h.clock.flush()
+}
+const sampledCounts = (f: RefusalHarness) => f.refusalLines().map(line => Number(line.match(/count[=: ]+(\d+)/)?.[1]))
+function expectNoRefusalRecoveryMutations(f: RefusalHarness) {
+  expect(f.h.stub.calls.killCalls).toEqual([])
+  expect(f.h.stub.calls.spawnCalls).toEqual([])
+  expect(f.h.stub.calls.resumeCalls).toEqual([])
+  expect(f.h.stub.calls.sendKeysCalls).toEqual([])
+  expect(f.h.restartAsks).toEqual([])
+  if (f.engine) expect(f.engine.restarts).toEqual([])
+}
+
+describe('b.1w4 C counted covered-pause refusals', () => {
+  test.each([...REFUSAL_CAUSES])('%s logs only refusal 1 and each fifth with cumulative count, without raw error duplicates', async cause => {
+    const f = await refusalHarness({ cause })
+    await refuse(f, 10)
+    expect(f.pauses).toHaveLength(10)
+    expect(sampledCounts(f)).toEqual([1, 5, 10])
+    expect(f.refusalLines()).toEqual([1, 5, 10].map(count => f.api.buildCoveredReconnectRefusalLog?.('alpha', cause === 'future-cause' ? 'unknown' : cause, count, REFUSAL_RETRY_MS[Math.min(count - 1, REFUSAL_RETRY_MS.length - 1)]!) ?? ''))
+    expect(f.refusalLines().every(line => line.includes(`cause=${cause === 'future-cause' ? 'unknown' : cause}`))).toBe(true)
+    expect(f.h.errors.filter(line => line.includes('ErrSpawnNotPausable'))).toEqual([])
+    expect(f.api.COVERED_RECONNECT_REFUSAL_LOG_EVERY).toBe(5)
+    expect(f.count()).toBe(10)
+    expectNoRefusalRecoveryMutations(f)
+  })
+
+  test.each([...REFUSAL_CAUSES])('%s posts exactly once at refusal five through its episode and persona Notice Destination', async cause => {
+    const f = await refusalHarness({ cause })
+    let clears = 0
+    const clearDeferred = f.life.clearDeferred.bind(f.life)
+    f.life.clearDeferred = key => { clears++; clearDeferred(key) }
+    await refuse(f, 4)
+    expect(f.posts).toEqual([]); expect(f.notifier.totalPosts()).toBe(0)
+    expectNoRefusalRecoveryMutations(f)
+    await refuse(f, 1)
+    expectNoRefusalRecoveryMutations(f)
+    expect(f.posts).toHaveLength(1)
+    expect(f.posts[0]).toMatchObject({ key: 'alpha', kindOpen: true })
+    const text = f.api.buildCoveredReconnectRefusedNotice?.(personaOf(f.h, 'alpha'), cause === 'future-cause' ? 'unknown' : cause)
+    expect(f.posts[0]!.text).toBe(text!)
+    expect(f.notifier.posts('alpha')).toMatchObject([{ channel: personaOf(f.h, 'alpha').permission_prompts,
+      text: formatPersonaNotice(personaOf(f.h, 'alpha'), text!) }])
+    expect(f.notifier.posts('beta')).toEqual([])
+    expect(f.api.COVERED_RECONNECT_REFUSAL_NOTICE_AFTER).toBe(5)
+    await refuse(f, 7)
+    expect(f.posts).toHaveLength(1); expect(f.notifier.totalPosts()).toBe(1)
+    expect(clears).toBe(0)
+    expect(f.life.coveredReconnectRun('alpha')?.exhausted).toBeUndefined()
+    expect(f.life.deferred('alpha')).toBeDefined()
+    expectNoRefusalRecoveryMutations(f)
+  })
+
+  test.each(['timer', 'engine'] as const)('%s owner uses refusal-count 5/10/20/40/60-second spacing and keeps retrying at the ceiling', async owner => {
+    const f = await refusalHarness({ engine: owner === 'engine' })
+    if (f.engine) { await f.engine.accept('queued work'); f.engine.engine.wake('alpha'); await f.engine.tick() }
+    expect(await f.run()).toEqual({ outcome: 'transient' })
+    expectNoRefusalRecoveryMutations(f)
+    for (let completed = 1; completed <= 9; completed++) {
+      const before = f.pauses.length, lastAt = f.pauses.at(-1)!.at
+      const delay = REFUSAL_RETRY_MS[Math.min(completed - 1, REFUSAL_RETRY_MS.length - 1)]!
+      await f.advance(delay - 1)
+      expect(f.pauses).toHaveLength(before)
+      await f.advance(1)
+      expect(f.pauses).toHaveLength(before + 1)
+      expect(f.pauses.at(-1)!.at - lastAt).toBe(delay)
+      expect(f.life.deferred('alpha')).toBeDefined()
+      expect(f.life.coveredReconnectRun('alpha')?.exhausted).toBeUndefined()
+      expectNoRefusalRecoveryMutations(f)
+    }
+    expect(f.count()).toBe(10)
+    expect(f.posts).toHaveLength(1)
+    expect(await f.run()).toEqual({ outcome: 'transient' })
+    expect(getFailureCount('alpha')).toBe(0)
+    if (f.engine) expect(f.engine.queue.openCount('alpha')).toBe(1)
+    expectNoRefusalRecoveryMutations(f)
+  })
+
+  test('owner swap and an intermediate plain defer retain one refusal count, selected delay and notice episode', async () => {
+    const f = await refusalHarness({ engine: true })
+    await f.engine!.accept('head'); f.engine!.engine.wake('alpha'); await f.engine!.tick()
+    await f.run(); await f.advance(REFUSAL_RETRY_MS[0])
+    expect(f.pauses).toHaveLength(2)
+    // Abandoning the open head transfers the reconnect to the lifecycle timer.
+    expect(await f.engine!.engine.abandonHead('alpha', 1)).toBe('abandoned')
+    await f.h.clock.flush()
+    f.life.defer('alpha')
+    const before = f.pauses.length
+    await f.advance(REFUSAL_RETRY_MS[1] - 1)
+    expect(f.pauses).toHaveLength(before)
+    await f.advance(1)
+    expect(f.pauses).toHaveLength(before + 1)
+    expect(f.count()).toBe(3)
+    await f.advance(REFUSAL_RETRY_MS[2]); await f.advance(REFUSAL_RETRY_MS[3])
+    expect(f.count()).toBe(5); expect(f.posts).toHaveLength(1)
+    expect(sampledCounts(f)).toEqual([1, 5])
+    expectNoRefusalRecoveryMutations(f)
+  })
+
+  test('a cause change or plain defer does not restart the count or duplicate the notice', async () => {
+    const f = await refusalHarness()
+    await refuse(f, 4)
+    f.setCause('turn_pending'); f.life.defer('alpha')
+    await refuse(f, 1)
+    expect(f.count()).toBe(5); expect(f.posts).toHaveLength(1)
+    const episode = f.episodes.view('alpha', REFUSAL_KIND)?.episode
+    f.setCause('pause_in_progress'); await refuse(f, 5)
+    expect(f.count()).toBe(10); expect(f.posts).toHaveLength(1)
+    expect(f.episodes.view('alpha', REFUSAL_KIND)?.episode).toBe(episode)
+    expectNoRefusalRecoveryMutations(f)
+  })
+
+  test.each(['pause accepted', 'reconnect success', 'new conversation', 'new run'] as const)('%s clears count, backoff and episode; the next refusal starts at one', async progress => {
+    const f = await refusalHarness()
+    await refuse(f, 5)
+    const old = f.life.coveredReconnectRun('alpha')!
+    const oldEpisode = f.episodes.view('alpha', REFUSAL_KIND)?.episode
+    if (progress === 'pause accepted' || progress === 'reconnect success') {
+      f.setCause(undefined)
+      if (progress === 'pause accepted') f.setResumeError(refusalResumeFailure())
+      await f.run()
+    } else if (progress === 'new conversation') {
+      const row = { ...f.rows.get('alpha')!, session_id: 'new-conversation' }
+      f.rows.set('alpha', row); f.life.observeRow('alpha', row)
+    } else f.life.finishCoveredReconnectRun('alpha', old)
+    expect(f.count()).toBe(0); expect(f.open()).toBe(false)
+    expect((f.life.coveredReconnectRun('alpha') as { retryDelayMs?: number } | undefined)?.retryDelayMs).toBeUndefined()
+    f.setResumeError(undefined); f.setCause('pause_uncertain')
+    // A failed resume has its own retained continuation; start a fresh pause run.
+    if (progress === 'pause accepted') {
+      const retained = f.life.coveredReconnectRun('alpha')!
+      expect(retained).toBeDefined()
+      f.life.finishCoveredReconnectRun('alpha', retained)
+    }
+    f.rows.set('alpha', { ...f.rows.get('alpha')!, state: 'waiting' })
+    await f.run()
+    expect(f.count()).toBe(1); expect(f.posts).toHaveLength(1)
+    expect(f.episodes.view('alpha', REFUSAL_KIND)?.episode).not.toBe(oldEpisode)
+    const at = f.pauses.at(-1)!.at
+    await f.advance(REFUSAL_RETRY_MS[0])
+    expect(f.pauses.at(-1)!.at - at).toBe(REFUSAL_RETRY_MS[0])
+    expect(f.count()).toBe(2)
+  })
+
+  test('fresh same-conversation finished evidence clears refusal state before checked resume', async () => {
+    const f = await refusalHarness()
+    await refuse(f, 5)
+    f.setBeforePause(key => { f.rows.set(key, { ...f.rows.get(key)!, state: 'ended' }) })
+    const before = f.pauses.length
+    expect(await f.run()).toEqual({ outcome: 'ok' })
+    expect(f.pauses).toHaveLength(before + 1)
+    expect(f.h.stub.calls.resumeCalls).toHaveLength(1)
+    expect(f.count()).toBe(0); expect(f.open()).toBe(false)
+    expect(f.life.coveredReconnectRun('alpha')).toBeUndefined()
+    expect(f.life.deferred('alpha')).toBeUndefined()
+    expect(f.posts).toHaveLength(1)
+  })
+
+  test('a stale completion cannot clear a newer run, its delay or its notice episode', async () => {
+    const f = await refusalHarness()
+    await refuse(f, 5)
+    const old = f.life.coveredReconnectRun('alpha')!
+    f.life.finishCoveredReconnectRun('alpha', old)
+    expect(f.count()).toBe(0); expect(f.open()).toBe(false)
+    await refuse(f, 5)
+    const current = f.life.coveredReconnectRun('alpha')!
+    const episode = f.episodes.view('alpha', REFUSAL_KIND)?.episode
+    f.tracker?.clear('alpha', old, 'pause accepted')
+    expect(f.count()).toBe(5); expect(f.open()).toBe(true)
+    expect(f.life.coveredReconnectRun('alpha')).toBe(current)
+    expect(f.episodes.view('alpha', REFUSAL_KIND)?.episode).toBe(episode)
+    const at = f.pauses.at(-1)!.at
+    await f.advance(REFUSAL_RETRY_MS.at(-1)!)
+    expect(f.pauses.at(-1)!.at - at).toBe(REFUSAL_RETRY_MS.at(-1)!)
+    expect(f.posts).toHaveLength(2)
+    expectNoRefusalRecoveryMutations(f)
+  })
+
+  test('a late successful pause from an invalidated run cannot clear the replacement conversation refusal episode', async () => {
+    const f = await refusalHarness()
+    await refuse(f, 5)
+    let release!: () => void, entered!: () => void
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    const reached = new Promise<void>(resolve => { entered = resolve })
+    f.setCause(undefined)
+    f.setBeforePause(async () => { entered(); await blocked })
+    const staleWork = f.run()
+    await reached
+    try {
+      const fresh = { ...f.rows.get('alpha')!, session_id: 'replacement-conversation' }
+      f.rows.set('alpha', fresh); f.life.observeRow('alpha', fresh)
+      expect(f.count()).toBe(0); expect(f.open()).toBe(false)
+      f.setBeforePause(undefined); f.setCause('pause_uncertain')
+      await refuse(f, 5)
+      const replacement = f.life.coveredReconnectRun('alpha')!
+      const episode = f.episodes.view('alpha', REFUSAL_KIND)?.episode
+      release(); await staleWork
+      expect(f.count()).toBe(5); expect(f.open()).toBe(true)
+      expect(f.life.coveredReconnectRun('alpha')).toBe(replacement)
+      expect(f.episodes.view('alpha', REFUSAL_KIND)?.episode).toBe(episode)
+      expect(f.posts).toHaveLength(2)
+      expectNoRefusalRecoveryMutations(f)
+    } finally { release(); await staleWork }
+  })
+
+  test.each(['forget', 'shutdown'] as const)('%s clears the refusal episode and cancels further retry work', async stop => {
+    const f = await refusalHarness()
+    await refuse(f, 5)
+    if (stop === 'forget') f.life.forget('alpha')
+    else await f.life.stop()
+    expect(f.count()).toBe(0); expect(f.open()).toBe(false)
+    if (stop === 'forget') f.episodes.forget('alpha')
+    else f.episodes.close()
+    const attempts = f.pauses.length
+    await f.advance(REFUSAL_RETRY_MS.at(-1)! * 3)
+    expect(f.pauses).toHaveLength(attempts)
+    expect(f.posts).toHaveLength(1)
+    expectNoRefusalRecoveryMutations(f)
+    if (stop === 'forget') {
+      f.life.activate('alpha')
+      await refuse(f, 1)
+      expect(f.count()).toBe(1); expect(f.posts).toHaveLength(1)
+      await refuse(f, 4)
+      expect(f.count()).toBe(5); expect(f.posts).toHaveLength(2)
+    }
+  })
+
+  test('persona counts, notice episodes and retry delays are independent', async () => {
+    const f = await refusalHarness()
+    await refuse(f, 5, 'alpha'); await refuse(f, 1, 'beta')
+    expect([f.count('alpha'), f.count('beta')]).toEqual([5, 1])
+    expect(f.posts.map(p => p.key)).toEqual(['alpha'])
+    const alphaAttempts = f.pauses.filter(p => p.key === 'alpha').length
+    await f.advance(REFUSAL_RETRY_MS[0])
+    expect(f.pauses.filter(p => p.key === 'alpha')).toHaveLength(alphaAttempts)
+    expect(f.pauses.filter(p => p.key === 'beta')).toHaveLength(2)
+    expectNoRefusalRecoveryMutations(f)
+  })
+})
+
+describe('b.1w4 :613 installed kill-failure alert guard', () => {
+  test.each(['direct', 'timer'] as const)('%s entry stays transient and performs no pause/resume/keys while held; a sibling proceeds and ending the alert releases retry', async entry => {
+    const f = await refusalHarness()
+    f.hold('alpha'); expect(f.alerts.isOpen('alpha')).toBe(true)
+    f.setCause(undefined)
+    if (entry === 'direct') expect(await f.run()).toEqual({ outcome: 'transient' })
+    else { f.life.defer('alpha'); await f.advance(REFUSAL_RETRY_MS[0] + DELIVERY_ROW_POLL_MS) }
+    expect(f.h.stub.calls.pauseCalls).toEqual([])
+    expect(f.h.stub.calls.resumeCalls).toEqual([]); expect(f.h.stub.calls.sendKeysCalls).toEqual([])
+    expect(f.life.deferred('alpha')).toBeDefined()
+    expect(await f.run('beta')).toEqual({ outcome: 'ok' })
+    expect(f.h.stub.calls.pauseCalls.map(p => p.instance_id)).toEqual(['cscb_beta'])
+    f.release('alpha'); expect(f.alerts.isOpen('alpha')).toBe(false)
+    await f.advance(REFUSAL_RETRY_MS[0] + DELIVERY_ROW_POLL_MS)
+    expect(f.h.stub.calls.pauseCalls.filter(p => p.instance_id === 'cscb_alpha')).toHaveLength(1)
+    expect(f.h.stub.calls.resumeCalls.filter(p => p.instance_id === 'cscb_alpha')).toHaveLength(1)
+    expect(f.h.stub.calls.sendKeysCalls).toEqual([])
+  })
+
+  test.each(['recovery', 'fresh get', 'pause'] as const)('an alert opening during awaited %s stops subsequent reconnect mutations and preserves retry', async step => {
+    const f = await refusalHarness()
+    f.setCause(undefined)
+    let reads = 0
+    f.setBeforeRead(() => { reads++; if (step === 'fresh get') f.hold() })
+    if (step === 'recovery') f.life.setRecovery(async () => { await Promise.resolve(); f.hold(); return true })
+    if (step === 'pause') f.setBeforePause(async () => { await Promise.resolve(); f.hold() })
+    expect(await f.run()).toEqual({ outcome: 'transient' })
+    expect(f.h.stub.calls.pauseCalls).toHaveLength(step === 'pause' ? 1 : 0)
+    expect(reads).toBe(step === 'recovery' ? 0 : step === 'fresh get' ? 1 : 2)
+    expect(f.h.stub.calls.resumeCalls).toEqual([]); expect(f.h.stub.calls.sendKeysCalls).toEqual([])
+    expect(f.life.deferred('alpha')).toBeDefined()
+    expect(f.alerts.isOpen('alpha')).toBe(true)
+  })
+
+  test('engine retry rechecks an alert opened during its awaited recovery, and resumes after the alert ends', async () => {
+    const f = await refusalHarness({ engine: true })
+    f.setCause(undefined)
+    await f.engine!.accept('queued work'); f.engine!.engine.wake('alpha'); await f.engine!.tick()
+    f.life.setRecovery(async key => { await Promise.resolve(); if (key === 'alpha') f.hold(key); return true })
+    f.life.defer('alpha')
+    await f.advance(REFUSAL_RETRY_MS[0])
+    expect(f.h.stub.calls.pauseCalls).toEqual([])
+    expect(f.alerts.isOpen('alpha')).toBe(true)
+    expect(f.h.stub.calls.resumeCalls).toEqual([]); expect(f.h.stub.calls.sendKeysCalls).toEqual([])
+    expect(f.life.deferred('alpha')).toBeDefined()
+    expect(await f.run('beta')).toEqual({ outcome: 'ok' })
+    f.life.setRecovery(async () => true); f.release('alpha')
+    await f.advance(REFUSAL_RETRY_MS[0] + DELIVERY_ROW_POLL_MS)
+    expect(f.h.stub.calls.pauseCalls.filter(p => p.instance_id === 'cscb_alpha')).toHaveLength(1)
+    expect(f.h.stub.calls.resumeCalls.filter(p => p.instance_id === 'cscb_alpha')).toHaveLength(1)
+  })
+
+  test.each(['before text', 'before Enter'] as const)('legacy reconnect rechecks an alert opened %s and preserves the guarded continuation', async step => {
+    const f = await refusalHarness()
+    f.rows.set('alpha', { ...f.rows.get('alpha')!, busy_send: undefined })
+    let reads = 0
+    f.setBeforeRead(key => { if (key === 'alpha' && ++reads === (step === 'before text' ? 2 : 3)) f.hold(key) })
+    const work = f.run()
+    await f.h.clock.flush(); await f.advance(REFUSAL_ENTER_DELAY_MS)
+    expect(await work).toEqual({ outcome: 'transient' })
+    expect(reads).toBe(step === 'before text' ? 2 : 3)
+    expect(f.h.stub.calls.sendKeysCalls.filter(call => call.key === 'Enter')).toEqual([])
+    expect(f.h.stub.calls.sendKeysCalls.filter(call => call.no_enter)).toHaveLength(step === 'before text' ? 0 : 1)
+    expect(f.h.stub.calls.pauseCalls).toEqual([]); expect(f.h.stub.calls.resumeCalls).toEqual([])
+    expect(f.life.deferred('alpha')).toBeDefined()
+  })
+
 })

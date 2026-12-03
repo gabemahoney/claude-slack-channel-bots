@@ -2314,6 +2314,14 @@ describe('classifyAdError: pure', () => {
 import { errCantSend } from './test-helpers/agent-director-stub.ts'
 import { ErrCantSend } from '../src/agent-director-errors.ts'
 describe('b.r6d regression: structured busy-send errors', () => {
+  test('b.1w4 B: AD exit_uncertain with signal_sent true is a known not-pausable cause', async () => {
+    const { notPausableCauseOf } = await import('../src/ad-error-class.ts')
+    const { errSpawnNotPausableExitUncertain } = await import('./test-helpers/agent-director-stub.ts')
+    const error = errSpawnNotPausableExitUncertain()
+    expect(error.errDetails).toEqual({ cause: 'exit_uncertain', signal_sent: true })
+    expect<string | undefined>(notPausableCauseOf(error)).toBe('exit_uncertain')
+  })
+
   test.each(['fixture-envelope', 'direct-envelope'] as const)('%s pinned-client CantSend preserves machine facts and limit/result without description parsing', async form => {
     const { cantSendDetailsOf } = await import('../src/ad-error-class.ts')
     const facts = { class: 'cant_send' as const, reason: 'held_bytes', resend_safe: true, retry_with: 'new_send', limit: { actual: 101, allowed: 100 } }
