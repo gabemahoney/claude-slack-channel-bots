@@ -550,7 +550,7 @@ tests/
     test-66-shared-channel-recovery-own-post.sh # shared mode, phases 12–18: unresolved posts, FIFO, lookup deadlines, leave and ambiguous roots
     test-67-shared-channel-recovery-identity-repair.sh # shared mode, phases 19–29: chunks, identity resets, crash recovery, restoration and replacement
     test-68-fmk-busy-send.sh       # packed queue/engine: actual legacy text/Enter and receipts on uncovered launches; synthetic covered custody,
-                                   # safe fallback after a fresh get, held-to-Final and unknown lookup recovery without resend, default-off reconnect;
+                                   # safe fallback after a fresh get, held-to-Final, same-pair unknown recovery and bounded lookup-only hold, default-off reconnect;
                                    # native stub receipt counts reject accidental covered input; no native E2 transport or E6 reconnect proof
     test-69-fmk-abandon-head.sh    # real server/CLI with stub agents: abandon a blocked threaded Slack or interject head by logged ts,
                                    # exact refusals, original-conversation/destination notices, retained journal bytes and successor delivery

@@ -42,6 +42,7 @@ Each source module has a corresponding test file under `tests/`. Every `tests/*.
 
 | Source | Test File | What It Tests |
 |--------|-----------|---------------|
+| covered-delivery.ts; integration/fixtures/agent-director-busy-send.ts and busy-send controls | busy-send-fixtures.test.ts | Host-safe synthetic shim/production-engine coverage: held-to-Final reconciliation, immutable Final replay, store-wide pair conflict checks, one Message across repeats/late original, unknown-before-admission recovery and bounded unknown hold. Uses inert executables and scratch state; no native AD, tmux, Slack or model proof. |
 | tests/real-agent/real-debug-log.ts | real-debug-log.test.ts | Heavy debug sink preserves request timing/errors and UTF-8, masks environment credentials and token-shaped text before disk writes across arbitrary chunk boundaries, and drops oversized lines whole; a 256 KiB queue includes the in-flight write, and open/write failures drain and discard while stalled writes cause counted overflow. Inert-native controls check unchanged PID, full stderr drain and normal exit on open/write or collector startup failure. Fixed `.log.status.json` metadata records opened/complete/failed, drain and drop counts; missing/failed/pending evidence is reported at teardown and after matrix copy without changing a passing verdict. The wrapper config uses `writeAgentDirectorConfig`. Synthetic streams/executables only. |
 | tests/integration/fixtures/stub-submission-audit.ts | stub-submission-audit.test.ts | The manual stub receipt pairing and submission audit over synthetic queue/hook records: c1d282's 33 submissions and 32 accepted, duplicates, unknown text, mismatched releases, ambiguous identities, accepted reminder interjects, archive deduplication and escaped diagnostics. |
 | shared-channels.ts, channel-delivery-attempt.ts, reload.ts, reload-review.ts | authority-cost.test.ts | Guard 1: deterministic assignment/writing-tick/idle-tick work at 0 and +4,000 retained attempts, no history-dependent parsing/traversal or idle whole-authority snapshots, synchronous pending/terminal writes, full-reader acceptance and reopen of every retained outcome, no external calls and empty lifecycle per tick. Intermediate writes and complete MCP results/rejections are leak-checked immediately after each operation, outside counted work, then released; setup writes are checked during setup. Runs in the ordinary suite. |
@@ -537,8 +538,10 @@ cannot change its transport.
 
 Covered held-to-Final, unknown lookup and default-off reconnect checks use
 synthetic custody facts through an explicit fixture adapter. They check
-submitted-before-send, lookup-only recovery after queue/engine recreation,
-no duplicate/raw send, and no automatic pause/resume before E6. Native stub
+submitted-before-send, lookup-first recovery after queue/engine recreation,
+one identical-pair repeat after an unknown lookup, and five dispatched uncertain repeats
+before a single warning and 60-second lookup-only hold, with no new ID or raw
+send. They also check no automatic pause/resume before E6. Native stub
 receipt counts guard against accidental input from synthetic covered cases.
 After removing the custody shim's control file, fixture cleanup runs a real
 AD `kill` through `cscb_run`, with a shell retained as AD's recorded parent.
@@ -588,6 +591,7 @@ and `evidence_kind` (nullable), and `wait`; unknown lookup returns `result: null
 `fixtures/busy-send-consumer-controls.ts` feeds these responses through the
 production queue/engine with covered waiting rows that omit both launch fields.
 No shim adds a synthetic row launch token; only the hand-over Result sets it.
+The shim retains the owner's current Result and replays it unchanged on a matching repeat, including after Final; owned-pair target/byte conflicts precede unrelated-target passthrough. Fault scheduling is separate from admission: the unknown modes fail calls before admission, and recovery admits one Message. Controls require the message count to stay one across repeats and a late original.
 The controls require a complete Final to finish durably and the old missing-launch-token Final to fail the actual journal
 consumer, rather than weakening its validator. They can also use the packed
 package via `CSCB_PKG_DIR`; this remains synthetic evidence.

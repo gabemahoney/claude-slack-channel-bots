@@ -2217,17 +2217,37 @@ For configured persona name `Alpha` and key `alpha`, the warning is:
 If the configured name is unavailable, the notice uses `persona=<key>`.
 
 Keep the queue and inspect the persona's `server.log` lines before any recovery.
-A restart does not authorize replay of an uncertain submission. There is no
+For an `unknown` lookup on a ready covered persona, CSCB first repeats the
+same caller/request pair, target and exact text, up to five times per pair
+per process. Only dispatched repeats count; local scheduling/client failures
+spend no slot and produce no repeating info line. After each failed repeat
+completes, uncertain replies and safe capacity/coverage refusals wait
+5/10/20/40/60 seconds, then look up again before another repeat.
+A found outcome is processed without repeating. Transient readiness failures
+or unavailable fresh row reads wait 60 seconds without a blocked notice or
+spending repeat authority; their connection/read diagnostics still apply.
+An uncovered row or unavailable fixed text instead exhausts that pair's
+repeat authority and posts the warning once, even if coverage later returns.
+Reaching five dispatched repeats also exhausts the budget with one warning.
+CSCB then only looks up the pair every 60 seconds, so a late outcome can
+still complete delivery. A restart gives a fresh repeat budget, never
+authority for a new request ID. A no-automatic-resend warning means no further
+repeat of that pair in this process, with at most one such warning per pair.
+There is no
 unblock, migration or replay command for it; report a persistent block with
 the relevant lines instead of deleting records or asking the sender to duplicate
 a message whose outcome is unknown.
 
 | Log text or AD outcome | Meaning and next step |
 |---|---|
-| `covered delivery requires AD E2 client getDelivery` | The bundled `agent-director@0.18.8` client cannot deliver to covered instances. Hold delivery until a matching client is supplied and validated; see [Compatibility](../../docs/agent-director.md#delivery-and-reconnect-compatibility). |
+| `covered delivery requires AD E2 client getDelivery` | The bundled `agent-director@0.18.8` client cannot deliver to covered instances. Hold delivery until a matching client is supplied and validated; an already-submitted pair stays lookup-only after its no-resend warning, even after client restoration. See [Compatibility](../../docs/agent-director.md#delivery-and-reconnect-compatibility). |
 | Non-Final `held`, `queued`, `sent_unconfirmed` | AD still owns the outcome. CSCB polls without a second send. |
 | `route_unavailable: holding; no automatic relaunch` | AD reports a delivery hold. This alone neither proves the instance dead nor triggers a relaunch. |
-| `lookup-unknown` or `lookup-retention_expired` | Outcome remains unknown. CSCB keeps the original caller/request pair and looks it up again without resending. |
+| `lookup-unknown: repeating the same pair (n/5)` | One info line per dispatched repeat, with the request ID and no text. Local pre-dispatch failures do not count. CSCB repeats only the original pair and bytes after a fresh lookup and covered capability check. Wait for recovery; do not duplicate the message. |
+| `lookup-unknown: same-pair repeat limit reached; holding for operator` | Five repeats were used. One warning is posted; CSCB keeps the head and looks up every 60 seconds. Preserve the queue and report the lines if the hold persists. |
+| `lookup-unknown: outcome unknown; automatic resend forbidden` | The row was read as uncovered, or fixed text is unavailable. CSCB posts the warning once, exhausts that pair's repeat authority for this process and looks up every 60 seconds. Coverage returning permits no more repeats; a late found outcome can still complete. |
+| `lookup-retention_expired` | Lookup retention expired. CSCB keeps its existing warning and lookup-only checks every 60 seconds. |
+| `cant_send:…: same-pair repeat refused; original outcome unknown` | A safe capacity/coverage refusal of a repeat consumes its budget and backs off. It does not prove that the original submission was refused and permits no new ID or raw-key fallback. |
 | `cant_send:…`, `final-…`, or `CSCB bug: malformed covered …` | The attempt is retained as blocked. Report repair-required or malformed calls with the log lines; unchanged retries are disabled. |
 | `unresolved legacy input` or `damaged-submission` | Previous input or submission identity is uncertain. Keep the journal and any quarantine file for investigation; do not replay it. |
 

@@ -55,7 +55,7 @@ if [[ "${coverage}" == absent ]]; then
 else
     echo "recorded: actual runtime reports busy_send=${coverage}; absent-field proof requires the legacy run"
 fi
-modes=(covered unknown)
+modes=(covered unknown unknown_bound)
 if [[ "${coverage}" != covered ]]; then modes=(not_covered fallback "${modes[@]}"); fi
 for mode in "${modes[@]}"; do
     cscb_run bun "${SCENARIO_FIXTURES}/busy-send-driver.ts" "${SCENARIO_ROOT}" "${instance}" "${work}" "${mode}" \

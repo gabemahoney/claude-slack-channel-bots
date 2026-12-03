@@ -1,5 +1,5 @@
 /** AD busy-send adapter (SRD t1.kii.kn). No pane reads or transcript receipts.
- * A submitted journal entry is custody uncertainty, never permission to replay.
+ * Uncertain custody permits bounded same-pair repeats, never a fresh send ID.
  * All AD calls use the engine's injected client, outage wrapper and budget.
  */
 import type { GetResult, SendKeysParams, SendKeysResult } from 'agent-director'
@@ -17,6 +17,16 @@ import { isLegacyInputCustodyReason, unresolvedInputBlocks } from './ad-input-cu
 export const COVERED_RECONNECT_ONLY_IF_WAITING = false
 export const COVERED_DELIVERY_POLL_MS = 1000
 export const COVERED_DELIVERY_RETRY_MS = 60000
+export const COVERED_UNKNOWN_REPEAT_LIMIT = 5
+export function buildCoveredUnknownRepeatLog(requestId: string, count: number): string {
+  return `lookup-unknown: repeating the same pair (${count}/${COVERED_UNKNOWN_REPEAT_LIMIT}) (${requestId})`
+}
+export function buildCoveredUnknownRepeatLimitLog(requestId: string): string {
+  return `lookup-unknown: same-pair repeat limit reached; holding for operator (${requestId})`
+}
+export function buildCoveredRepeatRefusalLog(requestId: string, reason: string): string {
+  return `cant_send:${reason}: same-pair repeat refused; original outcome unknown (${requestId})`
+}
 export function buildCoveredRestartNotice(persona: { key: string; name?: string }): string {
   const ref = persona.name === undefined ? `persona=${persona.key}` : renderPersonaRef(persona.name, persona.key)
   return `:warning: Persona ${ref} is not connected. Restart the persona to reconnect it. Queued messages are kept until it is connected again.`
@@ -84,7 +94,18 @@ export function createCoveredDelivery(deps: {
   notify?(key: string, reason: string): void
 }): CoveredDelivery {
   const after = new Map<string, number>(), logged = new Set<string>(), retrySteps = new Map<string, number>(), heads = new Map<string, string>()
-  function clearLogs(key: string): void { for (const id of logged) if (id.startsWith(`${key}/`)) logged.delete(id) }
+  const unknownRepeats = new Map<string, Map<string, number>>(), notified = new Set<string>()
+  const pairId = (submitted: SubmittedRecord) => JSON.stringify([submitted.caller_uuid, submitted.delivery_request_id])
+  const noticeId = (input: CoveredDeliveryStep, submitted: SubmittedRecord) => `${input.key}/${pairId(submitted)}`
+  function clearHead(key: string): void {
+    for (const ids of [logged, notified]) for (const id of ids) if (id.startsWith(`${key}/`)) ids.delete(id)
+  }
+  function notifyOnce(input: CoveredDeliveryStep, submitted: SubmittedRecord, reason: string): void {
+    const id = noticeId(input, submitted)
+    if (notified.has(id)) return
+    notified.add(id)
+    deps.notify?.(input.key, reason)
+  }
   function log(key: string, identity: string, reason: string, level: 'error' | 'info' = 'error'): boolean {
     const id = `${key}/${identity}/${reason}`
     if (logged.has(id)) return false
@@ -96,7 +117,7 @@ export function createCoveredDelivery(deps: {
   async function blocked(input: CoveredDeliveryStep, submitted: SubmittedRecord, reason: string): Promise<CoveredDeliveryAction> {
     log(input.key, submitted.delivery_request_id, reason)
     await deps.queue.append(input.key, { v: 1, kind: 'submission-blocked', seq: submitted.seq, attempt: submitted.attempt, at: deps.now(), reason })
-    deps.notify?.(input.key, reason)
+    notifyOnce(input, submitted, reason)
     return 'blocked'
   }
   async function refused(input: CoveredDeliveryStep, submitted: SubmittedRecord): Promise<void> {
@@ -122,11 +143,54 @@ export function createCoveredDelivery(deps: {
     // launch_ended is a reason to read the row, never proof of agent death.
     return 'waiting'
   }
+  function holdUnknown(input: CoveredDeliveryStep, submitted: SubmittedRecord, reason?: string): CoveredDeliveryAction {
+    after.set(input.key, deps.now() + COVERED_DELIVERY_RETRY_MS)
+    if (reason !== undefined) {
+      unknownRepeats.get(input.key)!.set(pairId(submitted), COVERED_UNKNOWN_REPEAT_LIMIT)
+      if (!notified.has(noticeId(input, submitted))) {
+        log(input.key, submitted.delivery_request_id, reason)
+        notifyOnce(input, submitted, reason)
+      }
+    }
+    return 'waiting'
+  }
+  async function repeatUnknown(input: CoveredDeliveryStep, submitted: SubmittedRecord): Promise<CoveredDeliveryAction> {
+    const { key } = input
+    const pair = pairId(submitted)
+    const counts = unknownRepeats.get(key)!
+    const count = counts.get(pair) ?? 0
+    if (count >= COVERED_UNKNOWN_REPEAT_LIMIT) return holdUnknown(input, submitted, buildCoveredUnknownRepeatLimitLog(submitted.delivery_request_id))
+    const delay = NOT_NOW_RETRY_MS[Math.min(count, NOT_NOW_RETRY_MS.length - 1)]!
+    let dispatched = false
+    try {
+      const answer = await input.call('send-keys', c => {
+        dispatched = true
+        counts.set(pair, count + 1)
+        log(key, submitted.delivery_request_id, buildCoveredUnknownRepeatLog(submitted.delivery_request_id, count + 1), 'info')
+        return c.sendKeys({ instance_id: submitted.instance_id,
+          text: input.item.fixed!.parts[submitted.part - 1]!, send_mode: 'wait_turn', confirmed_delivery: true,
+          caller_uuid: submitted.caller_uuid, delivery_request_id: submitted.delivery_request_id })
+      })
+      const r = deliveryResult(answer)
+      after.set(key, deps.now() + (r ? COVERED_DELIVERY_POLL_MS : delay))
+      return r ? result(input, submitted, r) : 'waiting'
+    } catch (error) {
+      if (!dispatched) throw error
+      after.set(key, deps.now() + delay)
+      if (isInvalidFlagsError(error)) return blocked(input, submitted, 'CSCB bug: malformed covered send-keys; automatic retry disabled')
+      const details = cantSendDetailsOf(error)
+      if (!details) throw error // The original may still commit; retain its custody and backoff.
+      if (!details.resend_safe || !['held_count', 'held_bytes', 'agent_not_covered'].includes(details.reason)) return blocked(input, submitted, `cant_send:${details.reason}`)
+      log(key, submitted.delivery_request_id, buildCoveredRepeatRefusalLog(submitted.delivery_request_id, details.reason))
+      // A refused repeat cannot retire the original, mint a new ID or authorize legacy keys.
+      return 'waiting'
+    }
+  }
   return {
     async step(input) {
       const { key, item, part, row } = input
       const headId = queueItemId(item)
-      if (heads.get(key) !== headId) { clearLogs(key); heads.set(key, headId); retrySteps.delete(key) }
+      if (heads.get(key) !== headId) { clearHead(key); heads.set(key, headId); retrySteps.delete(key); unknownRepeats.set(key, new Map()) }
       if (unresolvedInputBlocks(item).length || item.records.some(r => r.kind === 'submission-blocked' && !isLegacyInputCustodyReason(r.reason))) return 'blocked'
       const refusedAttempts = new Set(item.records.flatMap(r => r.kind === 'refused' ? [r.attempt] : []))
       const submitted = item.records.filter((r): r is SubmittedRecord => r.kind === 'submitted' && r.part === part && !refusedAttempts.has(r.attempt) && !item.records.some(done => done.kind === 'delivered' && done.part === r.part)).at(-1)
@@ -135,12 +199,14 @@ export function createCoveredDelivery(deps: {
       after.set(key, deps.now() + COVERED_DELIVERY_POLL_MS)
       const client = await input.client()
       if (typeof client.getDelivery !== 'function') {
-        if (log(key, headId, 'CSCB compatibility bug: covered delivery requires AD E2 client getDelivery; install the matching client')) deps.notify?.(key, 'matching AD client required')
+        const reason = 'CSCB compatibility bug: covered delivery requires AD E2 client getDelivery; install the matching client'
+        if (submitted) holdUnknown(input, submitted, reason)
+        else if (log(key, headId, reason)) deps.notify?.(key, 'matching AD client required')
         return 'blocked'
       }
       if (submitted) {
-        // A restart always looks up, even if the process died between durable
-        // intent and send-keys. Unknown/expired is never permission to resend.
+        // Look up first, including after a crash between intent and send-keys.
+        // Unknown permits only bounded repeats of the identical pair and bytes.
         let lookup: BusyDeliveryLookup
         try {
           lookup = await input.call('get-delivery', c => c.getDelivery!({ caller_uuid: submitted.caller_uuid, delivery_request_id: submitted.delivery_request_id }))
@@ -150,6 +216,19 @@ export function createCoveredDelivery(deps: {
         }
         const r = deliveryResult(lookup.result)
         if (lookup.lookup === 'found' && r) return result(input, submitted, r)
+        if (lookup.lookup === 'unknown') {
+          if ((unknownRepeats.get(key)!.get(pairId(submitted)) ?? 0) >= COVERED_UNKNOWN_REPEAT_LIMIT) return holdUnknown(input, submitted, buildCoveredUnknownRepeatLimitLog(submitted.delivery_request_id))
+          const noRepeat = 'lookup-unknown: outcome unknown; automatic resend forbidden'
+          if (!item.fixed || !isCoveredRow(row)) return holdUnknown(input, submitted, noRepeat)
+          if (!input.ready()) return holdUnknown(input, submitted)
+          let fresh: GetResult | undefined
+          try { fresh = await input.readRow() }
+          catch { return holdUnknown(input, submitted) } // The read/outage owner reports its failure.
+          if (!fresh) return holdUnknown(input, submitted)
+          if (!isCoveredRow(fresh)) return holdUnknown(input, submitted, noRepeat)
+          if (!input.ready()) return holdUnknown(input, submitted)
+          return repeatUnknown(input, submitted)
+        }
         if (log(key, submitted.delivery_request_id, `lookup-${lookup.lookup}: outcome unknown; automatic resend forbidden`)) deps.notify?.(key, 'delivery lookup is unknown; automatic resend forbidden')
         after.set(key, deps.now() + COVERED_DELIVERY_RETRY_MS)
         return 'waiting'
@@ -174,7 +253,7 @@ export function createCoveredDelivery(deps: {
       await deps.queue.append(key, intent)
       // This live caller can prove it has not invoked send-keys yet. Retire
       // that intent if a guard/read/budget refuses before dispatch. A crash
-      // here instead leaves the durable intent lookup-only on recovery.
+      // here instead leaves the durable intent for lookup/same-pair recovery.
       if (!input.ready()) { await refused(input, intent); return 'waiting' }
       let beforeSend: GetResult | undefined
       try { beforeSend = await input.readRow() }
@@ -195,7 +274,7 @@ export function createCoveredDelivery(deps: {
         if (!dispatched) { await refused(input, intent); throw error }
         if (isInvalidFlagsError(error)) return blocked(input, intent, 'CSCB bug: malformed covered send-keys; automatic retry disabled')
         const details = cantSendDetailsOf(error)
-        if (!details) throw error // uncertain submission: next step only polls
+        if (!details) throw error // uncertain submission: next step looks up first
         const action = cantSendAction(details)
         if (action === 'blocked') return blocked(input, intent, `cant_send:${details.reason}`)
         if (action === 'reread') {
@@ -215,7 +294,7 @@ export function createCoveredDelivery(deps: {
         return 'waiting'
       }
     },
-    forget(key) { after.delete(key); retrySteps.delete(key); heads.delete(key); clearLogs(key) },
+    forget(key) { after.delete(key); retrySteps.delete(key); unknownRepeats.delete(key); heads.delete(key); clearHead(key) },
   }
 }
 
