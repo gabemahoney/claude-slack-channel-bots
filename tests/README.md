@@ -4554,6 +4554,59 @@ the notice evidence journal retains the pre-sentinel live identity for resume.
 
 `tests/integration/fixtures/stub-claude.sh` runs only in the scenario's isolated environment. Its mode controls test input and hook timing, never CSCB readiness. AD row state and typed outcomes control CSCB progression. Test operators may answer explicit fixture dialogs; CSCB sends no startup answer.
 
+FileChanged in the launch settings enables the covered `wait_turn` fixture:
+SessionStart (including refires) supplies wake paths, mtime changes run the
+registered FileChanged asynchronously as a direct child. The main loop reaps
+its status and fully drained stderr, then splits exit-2 output into exact AD
+Messages. This mirrors asyncRewake so busy wake hooks cannot stall displayed
+controls. Groups remain sequential; mtime changes in flight refire after reap.
+Exit never waits for in-flight hooks or takes in their later output; their own
+budgets and container cleanup bound the remaining work and scratch files.
+The shared take-in writes each hash/receipt once; UserPromptSubmit
+sees AD 4f2b16da's escaped wrapper and Stop ends an ordinary turn. Covered
+ordinary workers record `ordinary-receipt` after a successful transcript write
+and `ordinary-stop` after Stop; neither is an input control. Displayed
+states retain their explicit receipt/Stop controls. Missing UPS/Stop fails
+closed. Without FileChanged the legacy typed-input path and hook I/O remain.
+PostToolBatch steer and the real Claude composer are outside this fixture.
+
+The route-aware observers read `busy_send` from the actual AD row. Covered
+completion needs a prior submitted request matching the delivered UUID and
+part, plus the stub's same-session take-in hash; a delivered fact alone never
+proves worker receipt. Test 50 also verifies the exact transcript content after
+its receipt control. Test 29's drain uses the same shared receipt view as
+Tests 46/47/65/66/67. No scenario pins its launch to the legacy route.
+
+Covered Held custody is legal before the predecessor finishes only with the exact pair's affirmative durable AD Result (`get-delivery`); unknown/missing Results and pairs reused across queue items/parts fail. Successor hand-over/take-in must follow predecessor receipt and Stop.
+
+Test 46 and the shared recovery helper mark manual workers before crash, then observe the reconnect after the head release before another strict receipt. `shared-stub-lifecycle.ts` requires a replacement live worker and a new own MCP connection with unchanged identity/cwd; it never sends controls or resumes.
+
+The helper instruments only its own AD client by import and retains whitelisted lifecycle JSONL beside the mark and in the script log, which collectors keep in test-results. The server receives no test injection.
+
+Existing server reconnect failure logs contribute only time and outcome class; successful server pause/resume calls have no per-verb log. Helper reads retain state, session, AD process liveness, lifecycle times, prior-session count and failure-reason presence, plus worker PID/launch, cursor/control counts, MCP connections and hook hashes/times.
+
+Covered stubs append one bounded exit record containing only a fixed cause, PID, session hash and time; legacy stubs write none. The collector joins the predecessor PID/session/time window with helper AD-verb observations and server failure classes, keeping one current `.summary.json` beside each mark and printing it into the retained script log, including on barrier failure and collect-on-exit. An unattributed exit yields `stub-exit-unattributed` (plus any observed replacement); a named self-exit yields `stub-self-exit:<reason>`; a replacement without an exit record yields `replacement-live`.
+
+The EXIT-only journal leaves signal dispositions unchanged. An `exit-unattributed` cause means a fatal signal or an uncaught failure; the stub does not name signals, and SIGKILL leaves no record.
+
+Keep the EXIT path free of Bash reads and command substitutions: Bash 5.1 can longjmp out of it through a stale `read -t` alarm. Under the 0.2 s flock, an external Python process checks the open journal's size and appends the fixed record within the 64 KiB cap.
+
+With neither an exit record, replacement nor an AD pause/resume observation, the class is exactly `no durable pause/resume evidence in window`. This cannot distinguish no invocation from a silent precondition-refused pause, identify a signal or its sender, or establish that AD judged liveness incorrectly.
+
+No AD store file is read. Diagnostics never satisfy a failed barrier or receipt; the strict binding, AD install and scenario re-shim remain unchanged.
+
+If test-66’s phase-12 “restarted worker did not reconnect” wait fails, a best-effort capture runs before cleanup and names `test-66-shared-channel-recovery-own-post.sh.diag-<n>.txt` beside its log in `test-results/`. Within four seconds and 2 MiB it retains topmost matching persona work-directory process identities and descendants under the scenario tmux server identified by a valid PID/start record, or, only in the CI image when no record exists, one distinct server PID queried on the inherited default socket (`identity=harness-record` or `identity=ci-default-socket`), signal masks/pending signals and wait channels, scenario tmux session names/pane PIDs and matching root pane marks, the optional stub exit journal, the last 80 lines of persona/shared MCP logs, and server.log (oldest lines dropped when needed, with a notice); token/URL text is redacted, and no argv, environment, descriptor targets, terminal output or AD store is read.
+
+Test 29 arms the same pre-cleanup collector only during `permission_phase`, including the `complete-N` observation. Failure retains `test-29-invited-channels.sh.diag-<n>.txt` under the same CI gate, four-second deadline, redaction and 2 MiB cap. In addition to process descendants, signal masks, wait channels and the covered EXIT journal, it keeps per-session control counts versus persisted cursors, registered hook PIDs/events and permission hook outcomes (bounded regular-file reads; at most 32 sessions). A passing phase disarms capture; missing diagnostics never change the verdict.
+
+| Regression | Coverage |
+|---|---|
+| `fmk-source-audit.test.ts` | Fake-hook covered loop with ordered ordinary Message hashes and a sole-sentinel take-in record before UPS, no ordinary receipt/Stop for that sentinel, a direct-child stderr pipe (AD write deadlines), discarded stdout and exact hook exit status, exact wrapper/escapes, batch boundaries/trailing LF, repeated wake, Stop, sentinel, missing hooks, foreign path, displayed hold/release, same-session covered reconnect without consumed-control replay, invalid/truncated control-history refusal and legacy typed input; covered-only unattributed exit records for TERM/INT/HUP (original signal status), single-PID SIGTERM within one second in covered and legacy read-loop/foreground-hook states with no spawn timeout, plus pty TERM/HUP controls holding the journal lock past the read alarm (survivor State/SigBlk on failure), uncaught failure and SIGKILL no-record controls, hook settings, cursor/control refusal, receipt mismatch, duplicate held input, fixture I/O, malformed wake, nonzero hook, closed stdin, sentinel, pause, linger and explicitly assigned normal exit; no legacy exit records; actual covered/legacy held-head, FIFO, negative-custody, completion and pending predicates across Tests 46/47/50/65/66/67, including overtaking and missing receipt/Stop negatives. Refiring is inert in host controls; no AD, tmux or MCP runs. |
+| `host-safety.test.ts` | Notice end keeps legacy waiting-only transitions; covered working requires a fresh exact-sentinel record from the same session, instance and worker. Explicit covered resume requires fresh queued-work take-in from the new worker PID/session matched to a new AD request intent and exact fixed part, then actual waiting. Foreign/stale/missing/refused evidence, changed row/request facts and failure to reach the final state remain failures; legacy and server-start resume stay unchanged. Reconnect collection covers an unattributed predecessor exit plus replacement, self-exit without replacement, absent evidence, legacy no-collection, safe projection and timeout remaining a failure. |
+| `stub-submission-audit.test.ts`, `fmk-texts-entries.test.ts` | AD-selected route with matching request/part/session/hash/time, missing/foreign take-in refusal, covered FIFO release controls, proven ordinary-to-manual history, receipt/control timing, recovery history and unchanged legacy evidence. |
+| `shared-stub-lifecycle.test.ts` | Covered reconnect through transient missing/ended/pending to a replacement worker and new MCP connection, same identity/cwd, bounded no-resume/dead-worker failures, invalid cursor, strict wrong-hash/duplicate receipt refusal, shared-clock deadline/timer checks, no runtime injection in shared-recovery scripts, per-client in-process tracing with no extra AD calls, server-log outcome projection, PID/session/time-bound exit summaries, absent-evidence wording without inferring an unattempted reconnect, leakage controls and covered-to-legacy trace disarming for both legacy row shapes. Synthetic evidence only. |
+| Test 0 `stub_covered_transport` | Complete worker and fake registered direct-child hooks in the image requiring a stderr pipe and ignoring stdout: ordered batch receipts, exact UPS wrapper, Stop and sentinel SessionEnd. |
+
 | Mode | Fixture behavior |
 |---|---|
 | `at-once` | Reports in immediately; default for ordinary launches. |

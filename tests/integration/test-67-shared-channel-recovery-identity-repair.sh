@@ -505,6 +505,8 @@ cp "${SNAP[p]}" "${EVIDENCE}/restoration-queue-before.jsonl"
 restoration_pending_preserved() {
     local current="${EVIDENCE}/restoration-${1}-live.jsonl" receipts="${EVIDENCE}/restoration-${1}-receipts.json"
     retained_queue_keys p "${EVIDENCE}/restoration-queue-before.jsonl" "${current}"
+    bun "${SCENARIO_FIXTURES}/stub-submission-audit.ts" worker-scenario "${KEY[p]}" "${current}" pending "${restore_queue_ts}" > /dev/null \
+        || fail 'repair dispatched pending work into covered custody'
     jq -se --slurpfile before "${EVIDENCE}/restoration-queue-before.jsonl" \
         --slurpfile completed "${EVIDENCE}/restoration-completed-before.jsonl" \
         --arg channel "${A}" --arg ts "${restore_queue_ts}" --arg text "${restore_queue_text}" --arg user "${HUMAN}" '

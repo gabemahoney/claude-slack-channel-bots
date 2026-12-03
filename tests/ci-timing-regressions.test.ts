@@ -78,7 +78,7 @@ function sharedPrinterControl(root: string, printerPath = join(root, 'printer.ts
 }
 function submissionEvidenceProgram(): string {
   const body = source('fixtures/stub-submission-audit.ts').split('if (import.meta.main)')[0]!
-    .replace("process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots'", JSON.stringify(join(import.meta.dir, '..')))
+    .replaceAll("process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots'", JSON.stringify(join(import.meta.dir, '..')))
   return body + '\nawait runEvidence()\n'
 }
 function declaration(text: string, name: string): string {

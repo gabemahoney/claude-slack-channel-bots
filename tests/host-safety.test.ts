@@ -4403,7 +4403,8 @@ test('shared registered-hook controls bind the actual row and fail closed withou
   let snapshotEntry: ((name: string, args: readonly string[]) => Promise<string>) | undefined
   // The copied declaration receives its own context; production imports and
   // the preload retain the process HOME, argv, console and clock untouched.
-  const context = { env: { HOME: join(scratch, 'home') } as Record<string, string>, argv: [] as string[],
+  const context = { env: { HOME: join(scratch, 'home') } as Record<string, string>, argv: [] as string[], lifePid: 123, lifeSession: '$7',
+    procStat: (pid: number): string => `${pid} (fixture) S ${context.lifePid} 0 0`,
     log: (...args: unknown[]) => captured.push(args), now: clock.now, sleep: clock.advance,
     // Drive the real printer entry in-process. Only the process transport is
     // replaced; production queue parsing, merge validation and receipts run.
@@ -4422,7 +4423,8 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       oldLifeExited = true; duringLifeExit?.()
     } }
   mkdirSync(context.env.HOME!)
-  const receiptHash = (await import('./integration/fixtures/stub-submission-audit.ts')).textHash('fixture receipt')
+  const { textHash } = await import('./integration/fixtures/stub-submission-audit.ts')
+  const receiptHash = textHash('fixture receipt')
   const source = readFileSync(join(INTEGRATION_DIR, 'fixtures/shared-stub-permission.ts'), 'utf8')
   writeFileSync(join(scratch, 'permission-source.ts'), source)
   const ast = parse(source, 'permission.ts')
@@ -4431,23 +4433,26 @@ test('shared registered-hook controls bind the actual row and fail closed withou
     .filter(n => !n.getText(ast).startsWith('const watchdog =')).map(n => n.getText(ast)).join('\n')
   // The imported barrier has separate probe-driven coverage in ended-life.test.ts.
   // Never let this declaration audit query the host's tmux or process table.
-  declarations = declarations.replace("const { captureLiveLife, waitForLifeExit } = await import('./ended-life.ts')",
-    `const captureLiveLife = row => ({ tmux_session_name: row.tmux_session_name, tmux_session_id: '$7', tmux_socket: row.tmux_socket ?? null, pid: 123 });
+  declarations = declarations.replace("const { captureLiveLife, waitForLifeExit, pidAlive } = await import('./ended-life.ts')",
+    `const captureLiveLife = row => ({ tmux_session_name: row.tmux_session_name, tmux_session_id: auditContext.lifeSession, tmux_socket: row.tmux_socket ?? null, pid: auditContext.lifePid });
+     const pidAlive = () => true;
      const waitForLifeExit = async life => { if (life.pid !== 123) throw Error('wrong life'); await auditContext.waitLifeExit() };`)
   const native = "await import(import.meta.resolve('agent-director', join(pkg, 'src/agent-director-client.ts')))"
   expect(declarations.split(native)).toHaveLength(2)
   declarations = declarations.replace(native, `({ Client: { create: async (options) => {
     if (options.createIfMissing !== false || options.callTimeoutMs !== 5000) throw Error('client guard changed');
-    return auditClient;
+    return Object.create(auditClient);
   } } })`).replace("process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots'", JSON.stringify(pkg))
   declarations = declarations.replaceAll('process.env', 'auditContext.env').replaceAll('process.argv', 'auditContext.argv')
     .replaceAll('Bun.spawn(', 'auditContext.spawn(').replaceAll('console.log', 'auditContext.log').replaceAll('Date.now()', 'auditContext.now()').replaceAll('Bun.sleep(', 'auditContext.sleep(')
+    .replaceAll('console.error', 'auditContext.log').replace("readFileSync(`/proc/${r.pid}/stat`, 'utf8')", 'auditContext.procStat(r.pid)')
   declarations += '\nlet auditClient, auditContext; export function setAuditClient(client) { auditClient = client }; export function setAuditContext(context) { auditContext = context }; export { run };\n'
     + 'export function auditFailure() { return { step: failureStep, state: failureState } }\n'
     + 'export function auditMetadata() { return failureMetadata() }\n'
   const path = join(scratch, 'controls.ts'); writeFileSync(path, declarations)
   copyFileSync(join(INTEGRATION_DIR, 'fixtures/stub-claude.sh'), join(scratch, 'stub-claude.sh'))
   copyFileSync(join(INTEGRATION_DIR, 'fixtures/stub-submission-audit.ts'), join(scratch, 'stub-submission-audit.ts'))
+  copyFileSync(join(INTEGRATION_DIR, 'fixtures/shared-stub-lifecycle.ts'), join(scratch, 'shared-stub-lifecycle.ts'))
   const sentinel = /^SENTINEL="([^"\r\n]+)"$/m.exec(readFileSync(join(scratch, 'stub-claude.sh'), 'utf8'))![1]
   const { run, setAuditClient, setAuditContext, auditFailure, auditMetadata } = await import(path)
   setAuditContext(context)
@@ -4483,6 +4488,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
         tmux_session_name:'notice-fixture',tmux_socket:'/scratch/notice-socket',
         jsonl_path:transcript,permission_requests:[],unproven_requests:[],last_seen_at:'recorded-hook'}
       calls=[];gets=0;change=undefined;resumeError=false;sendError=false;stays=false;configFor(0)
+      context.lifePid=123;context.lifeSession='$7'
       writeFileSync(join(stateDir,'queue',key+'.jsonl'), [{kind:'accepted',seq:1},{kind:'fixed',seq:1,parts:['fixture receipt']}].map(r=>JSON.stringify(r)).join('\n')+'\n')
       oldLifeExited=false;oldLifeExitError=false
       duringLifeExit=undefined
@@ -4510,6 +4516,66 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       assert(readFileSync(join(bin,'stub-claude-modes'),'utf8').endsWith('at-once\t'+work+'\n'))
       assert.deepEqual(readFileSync(record),stateBefore)
       await assert.rejects(invoke('notice-resume',evidence));assert.equal(calls.filter(c=>c==='resume').length,1)
+    })
+    const endRecord = join(bin, `stub-claude-hooks.${session}.jsonl`)
+    const sentinelFact = () => ({ command: 'covered-end-take-in', event: 'FileChanged', instance_id: id,
+      session_id: session, pid: 123, text_hash: textHash(sentinel) })
+    function endingThroughWorking(fact: object | undefined, route = 'covered', stale = false) {
+      reset(); row.busy_send = route; stays = true
+      const line = fact ? JSON.stringify(fact) + '\n' : ''
+      writeFileSync(endRecord, stale ? line : '')
+      let observed = false
+      change = () => {
+        if (!calls.includes('send')) return
+        if (!observed) {
+          observed = true; row.state = 'working'
+          if (!stale) writeFileSync(endRecord, readFileSync(endRecord, 'utf8') + line)
+        } else row.state = 'ended'
+      }
+    }
+    await check('covered sentinel admits its own working transition before ended', async () => {
+      endingThroughWorking(sentinelFact())
+      const evidence = await invoke('notice-end')
+      expect(readFileSync(evidence, 'utf8').trim().split('\n').map(line => JSON.parse(line).phase)).toEqual(['end-requested', 'ended'])
+      expect(calls.filter(c => c !== 'get')).toEqual(['send', 'close'])
+    })
+    const invalidEndFacts: [string, object | undefined, string?, boolean?][] = [
+      ['missing take-in', undefined],
+      ['foreign session', { ...sentinelFact(), session_id: '22222222-2222-4222-8222-222222222222' }],
+      ['foreign instance', { ...sentinelFact(), instance_id: 'cscb_foreign' }],
+      ['foreign worker', { ...sentinelFact(), pid: 456 }],
+      ['another prompt', { ...sentinelFact(), text_hash: receiptHash }],
+      ['another event', { ...sentinelFact(), event: 'Stop' }],
+      ['ordinary submission', { ...sentinelFact(), command: 'submitted' }],
+      ['old take-in from this conversation', sentinelFact(), 'covered', true],
+      ['legacy with covered evidence', sentinelFact(), 'legacy'],
+    ]
+    for (const [label, fact, route, stale] of invalidEndFacts) await check('sentinel working refuses ' + label, async () => {
+      endingThroughWorking(fact, route, stale)
+      const evidence = join(root, 'invalid-end-' + (++n))
+      await assert.rejects(invoke('notice-end', evidence))
+      expect(readFileSync(evidence, 'utf8').trim().split('\n').map(line => JSON.parse(line).phase)).toEqual(['end-requested'])
+      expect(calls.filter(c => c !== 'get')).toEqual(['send', 'close'])
+    })
+    for (const field of ['instance_id', 'session_id', 'jsonl_path', 'busy_send', 'permission_requests', 'unproven_requests']) {
+      await check('covered sentinel keeps the working-row ' + field + ' guard', async () => {
+        endingThroughWorking(sentinelFact())
+        const advance = change!
+        change = () => {
+          advance()
+          if (row.state === 'working') row[field] = field.endsWith('_requests') ? [{}] : 'foreign'
+        }
+        await assert.rejects(invoke('notice-end'))
+        expect(calls.filter(c => c !== 'get')).toEqual(['send', 'close'])
+      })
+    }
+    await check('a bound covered working transition still needs ended before the unchanged deadline', async () => {
+      endingThroughWorking(sentinelFact())
+      const advance = change!, started = clock.now()
+      change = () => { advance(); if (calls.includes('send')) row.state = 'working' }
+      await assert.rejects(invoke('notice-end'), /transition not observed/)
+      expect(clock.now() - started).toBe(20000)
+      expect(calls.filter(c => c !== 'get')).toEqual(['send', 'close'])
     })
     await check('an old-life barrier failure fails explicitly, with its cause, before any resume request',async()=>{
       reset();const evidence=await invoke('notice-end');oldLifeExitError=true
@@ -4886,6 +4952,80 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       expect(auditMetadata()).not.toContain('PRIVATE')
       late.done()
     })
+    const explicitCoveredResume = async (options: { hook?: object | null; intent?: object | null; stale?: boolean; staleHook?: boolean; staleRequest?: boolean; refused?: boolean; legacy?: boolean; neverWaiting?: boolean; oldWorker?: boolean } = {}) => {
+      reset()
+      const evidence = await invoke('notice-end')
+      row.busy_send = options.legacy ? 'not_covered' : 'covered'
+      stays = true; calls = []; gets = 0
+      const pid = options.oldWorker ? 123 : 456, now = clock.now()
+      const hook = options.hook === null ? undefined : { command: 'covered-take-in', event: 'FileChanged',
+        instance_id: id, session_id: session, pid, at: String(now / 1000), text_hash: receiptHash, ...options.hook }
+      const intent = options.intent === null ? undefined : { kind: 'submitted', seq: 1, attempt: 1, part: 1, at: now,
+        instance_id: id, session_id: session, caller_uuid: 'fixture-caller', delivery_request_id: 'resumed-request', ...options.intent }
+      const queue = join(stateDir, 'queue', key + '.jsonl')
+      const publishHook = () => { if (hook) writeFileSync(endRecord, readFileSync(endRecord, 'utf8') + JSON.stringify(hook) + '\n') }
+      const publishRequest = () => {
+        if (intent) writeFileSync(queue, readFileSync(queue, 'utf8') + JSON.stringify(intent) + '\n' +
+          (options.refused ? JSON.stringify({ kind: 'refused', seq: 1, attempt: 1 }) + '\n' : ''))
+      }
+      writeFileSync(endRecord, '')
+      if (options.stale || options.staleHook) publishHook()
+      if (options.stale || options.staleRequest) publishRequest()
+      let step = 0
+      change = () => {
+        if (!calls.includes('resume')) return
+        step++
+        if (step === 1) row.state = 'pending'
+        else if (step === 2) {
+          row.state = 'working'; context.lifePid = pid; context.lifeSession = '$8'
+          if (!options.stale && !options.staleHook) publishHook()
+          if (!options.stale && !options.staleRequest) publishRequest()
+        } else row.state = options.neverWaiting ? 'working' : 'waiting'
+      }
+      return evidence
+    }
+    await check('explicit covered resume passes pending then its bound queued-work working then waiting', async () => {
+      const evidence = await explicitCoveredResume()
+      await invoke('notice-resume', evidence)
+      expect(readFileSync(evidence, 'utf8').trim().split('\n').map(line => JSON.parse(line).phase)).toEqual(['end-requested', 'ended', 'resume-requested', 'resumed'])
+      expect(calls.filter(c => c !== 'get')).toEqual(['resume', 'close'])
+      expect(row.state).toBe('waiting')
+    })
+    const badResumeEvidence: [string, Parameters<typeof explicitCoveredResume>[0]][] = [
+      ['no take-in', { hook: null }], ['no AD request', { intent: null }],
+      ['foreign session', { hook: { session_id: 'foreign' } }], ['foreign instance', { hook: { instance_id: 'foreign' } }],
+      ['foreign worker', { hook: { pid: 999 } }], ['old worker', { oldWorker: true }],
+      ['old sentinel record', { hook: { command: 'covered-end-take-in', text_hash: textHash(sentinel), pid: 123 } }],
+      ['another prompt', { hook: { text_hash: textHash('foreign prompt') } }],
+      ['wrong event', { hook: { event: 'Stop' } }], ['stale request and record', { stale: true }],
+      ['stale record with fresh request', { staleHook: true }], ['stale request with fresh record', { staleRequest: true }],
+      ['foreign request session', { intent: { session_id: 'foreign' } }],
+      ['foreign request instance', { intent: { instance_id: 'foreign' } }],
+      ['missing request id', { intent: { delivery_request_id: '' } }],
+      ['missing caller id', { intent: { caller_uuid: '' } }], ['refused request', { refused: true }],
+      ['foreign part', { intent: { part: 2 } }], ['record older than request', { hook: { at: '0' } }],
+      ['legacy working', { legacy: true }],
+    ]
+    for (const [label, options] of badResumeEvidence) await check('explicit resume working refuses ' + label, async () => {
+      const evidence = await explicitCoveredResume(options)
+      await assert.rejects(invoke('notice-resume', evidence))
+      expect(readFileSync(evidence, 'utf8').trim().split('\n').at(-1)).not.toContain('"phase":"resumed"')
+      expect(calls.filter(c => c !== 'get')).toEqual(['resume', 'close'])
+    })
+    for (const field of ['instance_id', 'session_id', 'jsonl_path', 'busy_send', 'permission_requests', 'unproven_requests']) {
+      await check('explicit covered resume keeps the working-row ' + field + ' guard', async () => {
+        const evidence = await explicitCoveredResume(), advance = change!
+        change = () => { advance(); if (row.state === 'working') row[field] = field.endsWith('_requests') ? [{}] : 'foreign' }
+        await assert.rejects(invoke('notice-resume', evidence))
+        expect(calls.filter(c => c !== 'get')).toEqual(['resume', 'close'])
+      })
+    }
+    await check('explicit covered resume with bound working must still reach waiting by the deadline', async () => {
+      const evidence = await explicitCoveredResume({ neverWaiting: true }), started = clock.now()
+      await assert.rejects(invoke('notice-resume', evidence), /transition not observed/)
+      expect(clock.now() - started).toBe(20000)
+      expect(calls.filter(c => c !== 'get')).toEqual(['resume', 'close'])
+    })
     // Test 46's notice recovery across a server start: the server's own resume
     // of the ended row is observed, never repeated or fabricated.
     const modesPath = join(bin, 'stub-claude-modes')
@@ -4969,6 +5109,73 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       await assert.rejects(invoke('notice-resume', evidence))
       expect(auditMetadata()).toBe(`shared-stub-permission: failure metadata command=notice-resume key=${key} check=resume-call ad_state=ended`)
     })
+    await check('covered reconnect commands observe the resumed own MCP worker without releasing or resuming', async () => {
+      mkdirSync(join(root, 'evidence'), { recursive: true })
+      const logStamp = '2026-12-03T07:20:06.000Z'
+      writeFileSync(join(context.env.SLACK_STATE_DIR!, 'server.log'),
+        `[${logStamp}] [slack] covered reconnect persona=${key}: ErrCallTimeout PRIVATE\n`)
+      const control = join(bin, `stub-claude-hooks.${session}`), mcp = join(bin, `stub-mcp-sessions.${textHash(work)}.jsonl`)
+      const oldMcp = '22222222-2222-4222-8222-222222222222', newMcp = '33333333-3333-4333-8333-333333333333'
+      reset(); row.busy_send = 'covered'; row.state = 'working'
+      writeFileSync(control, `receipt:${receiptHash}\n`); writeFileSync(control + '.cursor', '1\n')
+      writeFileSync(control + '.jsonl', '')
+      writeFileSync(mcp, JSON.stringify({ event: 'connected', session_id: oldMcp, pid: 77 }) + '\n')
+      const evidence = await invoke('reconnect-mark')
+      const exits = join(bin, 'stub-claude-exits.jsonl')
+      const exit = { cause: 'exit-unattributed', pid: 123, session_hash: textHash(session), at: String(clock.now() / 1000) }
+      writeFileSync(exits, JSON.stringify({ ...exit, text: 'PRIVATE', path: '/PRIVATE', env: 'PRIVATE' }) + '\n')
+      // The existing receipt command released the retained head exactly once.
+      const commands = `receipt:${receiptHash}\nreceipt:${receiptHash}\n`
+      writeFileSync(control, commands); writeFileSync(control + '.cursor', '2\n')
+      gets = 0
+      change = () => {
+        row.state = ['waiting', 'missing', 'ended', 'pending', 'working'][Math.min(gets - 1, 4)]
+        if (row.state === 'working') {
+          context.lifePid = 456; context.lifeSession = '$8'
+          writeFileSync(mcp, JSON.stringify({ event: 'connected', session_id: newMcp, pid: 78 }) + '\n')
+        }
+      }
+      await invoke('reconnect-wait', evidence)
+      expect(calls.filter(c => c !== 'get')).toEqual(['close', 'close'])
+      expect(readFileSync(control, 'utf8')).toBe(commands)
+      const observed = readFileSync(evidence + '.trace.jsonl', 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      expect(observed.filter(r => r.event === 'ad-read').map(r => r.state)).toEqual(['working', 'missing', 'ended', 'pending', 'working'])
+      expect(observed.filter(r => r.event === 'ad-read').at(-1)).toMatchObject({ pid: 456, launch: '$8', cursor: 2, controls: 2, session_id: session })
+      const summary = () => JSON.parse(readFileSync(evidence + '.summary.json', 'utf8'))
+      expect(summary()).toMatchObject({ class: 'stub-exit-unattributed', cause: 'exit-unattributed', replacement_live: true })
+      expect(observed.filter(r => r.event === 'server-reconnect')).toEqual([
+        { event: 'server-reconnect', phase: 'result', at: Date.parse(logStamp), result_class: 'ErrCallTimeout' },
+        { event: 'server-reconnect', phase: 'result', at: Date.parse(logStamp), result_class: 'ErrCallTimeout' },
+      ])
+      const helperReads = readFileSync(join(root, 'evidence/covered-lifecycle.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      expect(helperReads.map(r => r.state)).toEqual(['working', 'waiting', 'missing', 'ended', 'pending', 'working'])
+      expect(calls.filter(c => c === 'get')).toHaveLength(helperReads.length)
+      expect(helperReads.every(r => r.event === 'ad-call' && r.verb === 'get' && r.phase === 'result')).toBe(true)
+      expect(JSON.stringify(observed)).not.toContain('PRIVATE')
+      const started = clock.now()
+      writeFileSync(exits, JSON.stringify({ ...exit, cause: 'self-exit:receipt-mismatch' }) + '\n')
+      change = () => { row.state = 'missing' }
+      await assert.rejects(invoke('reconnect-wait', evidence), /reconnect-timeout/)
+      expect(summary()).toMatchObject({ class: 'stub-self-exit:receipt-mismatch', replacement_live: false })
+      expect(clock.now() - started).toBe(20000)
+      writeFileSync(exits, '')
+      await invoke('reconnect-observe', evidence)
+      expect(summary().class).toBe('no durable pause/resume evidence in window')
+      writeFileSync(exits, 'not JSON: PRIVATE\n')
+      await assert.rejects(invoke('reconnect-wait', evidence), /reconnect-timeout/)
+      expect(summary()).toEqual({ collection: 'unavailable' })
+      writeFileSync(exits, '')
+      await invoke('reconnect-observe', evidence)
+      const prior = readFileSync(evidence + '.summary.json', 'utf8')
+      row.busy_send = 'not_covered'
+      writeFileSync(exits, 'not JSON: legacy must not collect\n')
+      await invoke('reconnect-observe', evidence)
+      expect(readFileSync(evidence + '.summary.json', 'utf8')).toBe(prior)
+      expect(JSON.stringify(summary())).not.toContain('PRIVATE')
+      expect(readFileSync(control, 'utf8')).toBe(commands)
+      expect(calls.every(c => c === 'get' || c === 'close')).toBe(true)
+      assertNoLeak(observed)
+    })
     assertNoLeak({ captured, checks })
   } finally {
     expect(clock.pendingCount()).toBe(0)
@@ -4980,7 +5187,7 @@ describe('displayed-states stub ends an allowed permission turn only through its
   // Runs the stub's own control declarations in bash with fake registered
   // hooks; no AD, tmux or pane is involved.
   const stub = readFileSync(join(INTEGRATION_DIR, 'fixtures/stub-claude.sh'), 'utf8')
-  const declarations = ['fire_hooks', 'display_record', 'display_payload', 'display_controls', 'handle_line'].map(name => {
+  const declarations = ['stub_self_exit', 'fire_hooks', 'display_record', 'display_payload', 'display_controls', 'take_in', 'handle_line'].map(name => {
     const match = stub.match(new RegExp(`^${name}\\(\\) \\{\n[\\s\\S]*?^\\}`, 'm'))
     if (!match) throw new Error(`missing stub declaration ${name}`)
     return match[0]

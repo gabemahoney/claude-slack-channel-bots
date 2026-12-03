@@ -100,14 +100,14 @@
 
 import * as agentDirectorClient from 'agent-director'
 import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { pathToFileURL } from 'node:url'
 import { Client as MCPClient } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import ts from 'typescript'
@@ -1727,7 +1727,8 @@ describe('deliberate pre-0.12 integration contracts', () => {
   const helper = (name: string, source = scenario): string => {
     const match = source.match(new RegExp(`^${name}\\(\\) \\{\n[\\s\\S]*?^\\}`, 'm'))
     expect(match).not.toBeNull()
-    return match![0]
+    return (name === 'handle_line' ? helper('take_in', source) + '\n' : '') +
+      (['take_in', 'exit_on_pause'].includes(name) ? helper('stub_self_exit', source) + '\n' : '') + match![0]
   }
   let home: string
   beforeEach(() => { home = mkdtempSync(join(tmpdir(), 'cscb-old-release-contract-')) })
@@ -5051,4 +5052,1202 @@ describe('shared MCP client transport, grouping and session evidence', () => {
     expect(h.observed('results')).toHaveLength(2)
     expect(h.closed).toContain('probe-1')
   })
+})
+
+
+// Only extracted declarations and the standalone data collector run here.
+// No integration setup, AD, native agent, MCP or real tmux server is started.
+describe('test-66 phase-12 reconnect diagnostic', () => {
+  const lib = readFileSync(join(import.meta.dir, 'integration/lib/shared-channel-recovery.sh'), 'utf8')
+  const entry = readFileSync(join(import.meta.dir, 'integration/test-66-shared-channel-recovery-own-post.sh'), 'utf8')
+  const capture = join(import.meta.dir, 'integration/fixtures/recovery-reconnect-diagnostic.sh')
+  const hook = lib.match(/^recovery_phase12_reconnect_diagnostic\(\) \{\n[\s\S]*?^\}/m)![0]
+  const script = 'test-66-shared-channel-recovery-own-post.sh'
+  const permissionEntry = readFileSync(join(import.meta.dir, 'integration/test-29-invited-channels.sh'), 'utf8')
+  const permissionScript = 'test-29-invited-channels.sh'
+  let root: string
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'cscb-reconnect-diag-'))
+    for (const dir of ['state', 'p', 'q', 'stub', 'results']) mkdirSync(join(root, dir))
+  })
+  afterEach(() => { rmSync(root, { recursive: true, force: true }) })
+
+  test('passing wait is inert; only the phase-12 wait is armed before cleanup', () => {
+    expect(lib).toContain('on_before_cleanup recovery_phase12_reconnect_diagnostic')
+    const armed = entry.match(/    RECOVERY_PHASE12_RECONNECT_WAIT=1\n([\s\S]*?)    RECOVERY_PHASE12_RECONNECT_WAIT=0/g)
+    expect(armed).toHaveLength(1)
+    expect(armed![0]).toContain("'restarted worker did not reconnect'\n")
+    expect(entry.indexOf(armed![0]!)).toBeLessThan(entry.indexOf('# Phase 13:'))
+    writeFileSync(join(root, 'ci-image'), '')
+    const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-euc', `${hook}
+# A capture attempt would leave a visible marker even though failures are ignored.
+timeout() { printf unexpected-capture; return 1; }
+TEST_NAME=test-66-shared-channel-recovery-own-post
+SCENARIO_ROOT="$FIXTURE_ROOT"
+recovery_phase12_reconnect_diagnostic --test-only-fixture "$FIXTURE_ROOT"
+# Execute the entrypoint's actual arm/wait/disarm span with a passing wait.
+session_connected() { printf connection; }
+persona_ref() { printf persona; }
+wait_for_count() { :; }
+declare -A NAME=([p]=fixture)
+connected=0 START_WAIT_S=1
+${armed![0]}
+recovery_phase12_reconnect_diagnostic --test-only-fixture "$FIXTURE_ROOT"
+RECOVERY_PHASE12_RECONNECT_WAIT=1 TEST_NAME=test-65-shared-channel-recovery-authority
+recovery_phase12_reconnect_diagnostic --test-only-fixture "$FIXTURE_ROOT"
+printf inert`], { encoding: 'utf8', timeout: 1000, env: hostSafeChildEnv(root, { tools: [], extras: { FIXTURE_ROOT: root } }) })
+    expect(result.status).toBe(0)
+    expect(result.stdout).toBe('inert')
+    expect(result.stderr).toBe('')
+    expect(readdirSync(join(root, 'results'))).toEqual([])
+  })
+
+  test.each([script, permissionScript])('%s standalone capture keeps optional old-stub logs, redacts secrets and caps server tail', (script) => {
+    const secret = fakeToken(BOT_TOKEN_PREFIX, 'reconnect-diagnostic')
+    const log = Array.from({ length: 90 }, (_, n) => `mcp-line-${n}`).join('\n') + '\n' + secret + '\n'
+    writeFileSync(join(root, 'stub/stub-mcp-session.log'), log)
+    writeFileSync(join(root, 'p/stub-mcp-session.log'), log)
+    writeFileSync(join(root, 'q/stub-mcp-session.log'), log)
+    writeFileSync(join(root, 'state/server.log'), 'discarded-server-head\n' +
+      'safe-server-line\n'.repeat(140000) + `https://capture.invalid/?ticket=${secret}\n` + secret + '\nserver-tail\n')
+    const run = () => spawnSync('/bin/bash', [capture, root, join(root, 'state'), join(root, 'p'), join(root, 'q'),
+      join(root, 'stub'), join(root, 'results'), script, ''], {
+      encoding: 'utf8', timeout: 2000, env: hostSafeChildEnv(root, { tools: ['python3'] }),
+    })
+    const first = run()
+    expect(first.status).toBe(0)
+    expect(first.stderr).toBe('')
+    const path = join(root, 'results', `${script}.diag-1.txt`)
+    expect(first.stdout).toBe(`reconnect diagnostic: ${path}\n`)
+    const text = readFileSync(path, 'utf8')
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(2 * 1024 * 1024)
+    expect(Buffer.byteLength(text)).toBeGreaterThan(2 * 1024 * 1024 - 500)
+    expect(text).toContain('[no live scenario tmux server record]')
+    expect(text).toContain('stub-claude-exits.jsonl (optional) ---\n[absent or unreadable]')
+    expect(text).toContain('no live scenario tmux server record or executable')
+    expect(text).toContain('truncated from head')
+    expect(text).not.toContain('discarded-server-head')
+    expect(text).toContain('server-tail')
+    for (const persona of ['persona p', 'persona q', 'shared stub bin: p and q']) {
+      expect(text).toContain(`${persona} stub-mcp-session.log (last 80 lines)`)
+    }
+    expect(text).not.toContain('mcp-line-10\n')
+    expect(text).toContain('mcp-line-11\n')
+    expect(text).toContain('mcp-line-89\n')
+    assertNoLeak({ text, stdout: first.stdout, stderr: first.stderr })
+    // Full server logs fit unchanged (aside from redaction), and an absent
+    // pre-journal stub needs no special route or input-control behavior.
+    writeFileSync(join(root, 'state/server.log'), 'whole-server-start\nwhole-server-end\n')
+    const second = run()
+    expect(second.status).toBe(0)
+    expect(readFileSync(path, 'utf8')).toBe(text)
+    const next = readFileSync(join(root, 'results', `${script}.diag-2.txt`), 'utf8')
+    expect(next).toContain('whole-server-start\nwhole-server-end\n')
+    expect(next).not.toContain('[truncated from head')
+    expect(next).not.toContain('[server.log truncated')
+    assertNoLeak({ next, stdout: second.stdout, stderr: second.stderr })
+    // A token cut by the read window must not leave its suffix behind.
+    writeFileSync(join(root, 'state/server.log'), secret + 'z'.repeat(2 * 1024 * 1024) + '\nserver-tail\n')
+    const third = run()
+    expect(third.status).toBe(0)
+    const cut = readFileSync(join(root, 'results', `${script}.diag-3.txt`), 'utf8')
+    expect(cut).toContain('partial first line discarded')
+    expect(cut).toContain('server-tail')
+    assertNoLeak({ cut, stdout: third.stdout, stderr: third.stderr })
+  })
+
+  const discoveryProbe = String.raw`from pathlib import Path
+import json, signal, subprocess, sys, time
+root, capture = map(Path, sys.argv[1:3])
+for name in ('state', 'p', 'q', 'stub', 'results', 'tmux'):
+    (root / name).mkdir(exist_ok=True)
+worker = root / 'claude'
+worker.write_text('#!/usr/bin/env bash\nIFS=" " read -r pid rest < /proc/self/stat\nprintf "%s\\n" "$pid"\nIFS= read -r _\n')
+worker.chmod(0o700)
+server_code = '''from pathlib import Path
+import json,signal,subprocess,sys
+children = []
+def stop(*args): raise SystemExit(0)
+signal.signal(signal.SIGTERM, stop)
+try:
+    child = subprocess.Popen([sys.argv[1]], cwd=sys.argv[2], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    children.append(child)
+    worker_pid = child.stdout.readline().strip()
+    raw = Path('/proc/self/stat').read_text()
+    identity = {'server':raw.split()[0], 'start':raw.rsplit(') ',1)[1].split()[19], 'worker':worker_pid}
+    if sys.argv[3] == 'outer':
+        nested = subprocess.Popen([sys.executable, '-u', '-c', sys.argv[4], sys.argv[1], sys.argv[2], 'inner'], cwd=sys.argv[5], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        children.append(nested)
+        nested_identity = json.loads(nested.stdout.readline())
+        identity.update(nested=nested_identity['server'], nested_worker=nested_identity['worker'])
+    print(json.dumps(identity), flush=True)
+    sys.stdin.read(1)
+finally:
+    for child in children: child.stdin.close()
+    for child in children:
+        try: child.wait(timeout=1)
+        except subprocess.TimeoutExpired: child.kill(); child.wait()
+'''
+server = outsider = None
+def stop(*args): raise SystemExit(1)
+signal.signal(signal.SIGTERM, stop)
+try:
+    server = subprocess.Popen([sys.executable, '-u', '-c', server_code, str(worker), str(root / 'p'), 'outer', server_code, str(root / 'q')], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    identity = json.loads(server.stdout.readline())
+    outsider = subprocess.Popen([str(worker)], cwd=root / 'p', stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    outside_pid = outsider.stdout.readline().strip()
+    comm = (Path('/proc') / identity['worker'] / 'comm').read_text().strip()
+    assert comm == 'bash', comm
+    tmux = root / 'fake-tmux'
+    tmux.write_text('#!/bin/bash\nif [[ "$3" == list-sessions ]]; then printf "probe_session\\n"; else printf "probe_session\\t' + identity['worker'] + '\\n"; fi\nprintf "%s\\n" "$@" >> "' + str(root / 'tmux-query') + '"\n')
+    tmux.chmod(0o700)
+    (root / 'state/server.log').write_text('full-server-begin\nfull-server-end\n')
+    (root / 'stub/stub-mcp-session.log').write_text('shared fake MCP log\n')
+    record = root / 'harness-tmux'
+    valid = identity['server'] + '\t' + identity['start'] + '\t' + str(root / 'tmux/default') + '\n'
+    record.write_text(valid)
+    def collect(number):
+        start = time.monotonic()
+        run = subprocess.run(['/bin/bash', str(capture), str(root), str(root / 'state'), str(root / 'p'), str(root / 'q'), str(root / 'stub'), str(root / 'results'), 'test-66-shared-channel-recovery-own-post.sh', str(tmux)], capture_output=True, text=True, timeout=1.5)
+        assert run.returncode == 0 and not run.stderr, (run.returncode, run.stderr)
+        text = (root / 'results' / ('test-66-shared-channel-recovery-own-post.sh.diag-' + str(number) + '.txt')).read_text()
+        print(run.stdout, end='')
+        print('elapsed_s=' + str(round(time.monotonic()-start,6)))
+        print(text)
+        return text
+    print('server=' + identity['server'] + ' start_ticks=' + identity['start'] + ' worker=' + identity['worker'] + ' comm=' + comm + ' same-cwd-outsider=' + outside_pid)
+    text = collect(1)
+    expected_roots = 'roots=' + json.dumps(sorted([identity['worker'], identity['nested']], key=int))
+    assert expected_roots in text, 'interpreter-backed worker missing from roots or descendant chosen as another root'
+    assert 'pid=' + identity['nested_worker'] + ' comm=\"bash\"' in text, 'nested child omitted from topmost root subtree'
+    assert 'pid=' + identity['worker'] + ' comm="bash"' in text
+    assert 'pane=probe_session' in text
+    assert 'pid=' + outside_pid + ' comm=' not in text
+    assert (root / 'tmux-query').read_text().splitlines() == ['-S', str(root / 'tmux/default'), 'list-sessions', '-F', '#{session_name}', '-S', str(root / 'tmux/default'), 'list-panes', '-a', '-F', '#{session_name}\t#{pane_pid}']
+    # Pane metadata is observation only, never a discovery input.
+    original_tmux = tmux.read_text()
+    tmux.write_text(original_tmux.replace(identity['worker'], '999999999'))
+    mismatch = collect(2)
+    assert expected_roots in mismatch and 'pane=probe_session' not in mismatch
+    assert 'probe_session\t999999999' in mismatch
+    tmux.write_text(original_tmux)
+    queries = (root / 'tmux-query').read_text()
+    variants = [None, 'malformed\n', identity['server']+'\t'+str(int(identity['start'])+1)+'\t'+str(root/'tmux/default')+'\n', identity['server']+'\t'+identity['start']+'\t'+str(root/'outside-socket')+'\n', identity['server']+'\t'+identity['start']+'\t'+str(root/'tmux/../outside-socket')+'\n']
+    for number, value in enumerate(variants, 3):
+        if value is None: record.unlink()
+        else: record.write_text(value)
+        missing = collect(number)
+        assert 'roots=[]\n[no live scenario tmux server record]' in missing
+    assert (root / 'tmux-query').read_text() == queries, 'invalid records queried tmux'
+    print('PASS: env-bash script discovered, same-cwd outsider excluded, pane marked; topmost roots retain descendants; pane disagreement is observation only; missing/malformed/stale/outside/traversal records fail closed.')
+finally:
+    if outsider is not None:
+        outsider.stdin.close()
+        try: outsider.wait(timeout=1)
+        except subprocess.TimeoutExpired: outsider.kill(); outsider.wait()
+    if server is not None:
+        server.stdin.close()
+        try: server.wait(timeout=2)
+        except subprocess.TimeoutExpired: server.terminate(); server.wait(timeout=2)
+`
+
+  test('R14-F1 env-bash worker requires live scenario ancestry and gets its pane mark', () => {
+    const probe = discoveryProbe
+    const result = spawnSync('/usr/bin/python3', ['-c', probe, root, capture], {
+      encoding: 'utf8', timeout: 4000, env: hostSafeChildEnv(root, { tools: ['bash', 'env'] }),
+    })
+    assertNoLeak({ stdout: result.stdout, stderr: result.stderr })
+    expect(result.stderr).toBe('')
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('comm=bash')
+    expect(result.stdout).toContain('PASS: env-bash script discovered')
+  })
+
+  function sharedModeSetup(activeEntry = entry): string {
+    const scenario = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
+    const setup = scenario.match(/^if \[\[ "\$\{TEST_NAME\}" == \*-fmk-\* \]\]; then\n[\s\S]*?^fi/m)![0]
+    const name = activeEntry.match(/^TEST_NAME=.+$/m)![0]
+    const initialMode = scenario.match(/^SCENARIO_FMK=0$/m)![0]
+    return `${name}\n${initialMode}\nunset SCENARIO_REAL_TMUX SCENARIO_HOME SCENARIO_AD_START
+_scenario_fmk_setup() { printf unexpected-fmk; return 1; }
+fail() { printf 'setup-failed\n'; exit 1; }
+${setup}
+printf 'setup: fmk=%s real_tmux=%s home=%s\n' "$SCENARIO_FMK" "\${SCENARIO_REAL_TMUX-unset}" "\${SCENARIO_HOME-unset}"
+`
+  }
+
+  test('R14b-F1 shared test-66 setup gates the real hook before any host capture', () => {
+    const mode = sharedModeSetup(entry)
+    const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-euc', `${mode}
+${hook}
+RECOVERY_PHASE12_RECONNECT_WAIT=1
+SCENARIO_ROOT="$FIXTURE_ROOT" SLACK_STATE_DIR="$FIXTURE_ROOT/state" STUB_BIN="$FIXTURE_ROOT/stub" FIXTURES="$FIXTURE_ROOT"
+declare -A WORK=([p]="$FIXTURE_ROOT/p" [q]="$FIXTURE_ROOT/q")
+timeout() { printf unexpected-capture; }
+recovery_phase12_reconnect_diagnostic --test-only-fixture "$FIXTURE_ROOT"`], {
+      encoding: 'utf8', timeout: 1000, env: hostSafeChildEnv(root, { tools: [], extras: { FIXTURE_ROOT: root } }),
+    })
+    expect(result.status).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(result.stdout).toBe('setup: fmk=0 real_tmux=unset home=unset\n')
+  })
+
+  test.each([script, permissionScript])('%s real shared-mode hook discovers bash on the CI default socket', (script) => {
+    const isPermission = script === permissionScript
+    const activeEntry = isPermission ? permissionEntry : entry
+    const activeHook = isPermission ? permissionEntry.match(/^permission_failure_diagnostic\(\) \{\n[\s\S]*?^\}/m)![0] : hook
+    const caller = join(root, 'call-hook.sh')
+    writeFileSync(caller, `#!/bin/bash
+set -euo pipefail
+${sharedModeSetup(activeEntry)}
+${activeHook}
+RECOVERY_PHASE12_RECONNECT_WAIT=1 PERMISSION_PHASE_WAIT=1
+SCENARIO_ROOT="$1" SLACK_STATE_DIR="$1/state" STUB_BIN="$1/stub" FIXTURES="$2"
+declare -A WORK=([p]="$1/p" [q]="$1/q")
+ALPHA_DIR="$1/p" BRAVO_DIR="$1/q"
+${isPermission ? 'permission_failure_diagnostic' : 'recovery_phase12_reconnect_diagnostic'} --test-only-fixture "$1"
+`)
+    const sharedChecks = String.raw`    # The shell file embeds scenario.sh's actual mode decision and the actual
+    # registered hook declaration. Only its explicit fixture argument changes
+    # the image marker, tmux executable and result destination for this control.
+    record.unlink()
+    marker = root / 'ci-image'
+    answer = root / 'server-answer'
+    tmux.write_text('#!/bin/bash\n'
+        'printf "%s\\n" "$@" >> "' + str(root / 'tmux-query') + '"\n'
+        'if [[ "$1" == list-sessions && "$3" == "#{pid}" ]]; then\n'
+        ' IFS= read -r answer < "' + str(answer) + '"\n'
+        ' case "$answer" in\n'
+        '  one) printf "' + identity['server'] + '\\n' + identity['server'] + '\\n" ;;\n'
+        '  zero) : ;;\n'
+        '  two) printf "' + identity['server'] + '\\n999999999\\n" ;;\n'
+        '  fail) exit 3 ;;\n'
+        ' esac\n'
+        'elif [[ "$1" == list-sessions || "$3" == list-sessions ]]; then printf "probe_session\\n"\n'
+        'else printf "probe_session\\t' + identity['worker'] + '\\n"; fi\n')
+    def hook_collect(server_answer, gate=True, saved_record=None):
+        if saved_record is None:
+            if record.exists(): record.unlink()
+        else:
+            record.write_text(saved_record)
+        if gate: marker.touch()
+        elif marker.exists(): marker.unlink()
+        answer.write_text(server_answer + '\n')
+        before = set((root / 'results').iterdir())
+        queries = (root / 'tmux-query').read_text()
+        run = subprocess.run(['/bin/bash', sys.argv[3], str(root), str(capture.parent)], capture_output=True, text=True, timeout=1.5)
+${isPermission ? `        if gate:
+            assert run.stderr.startswith('reconnect diagnostic: ') and len(run.stderr.splitlines()) == 1, run.stderr
+            run.stdout += run.stderr
+            run.stderr = ''` : ''}
+        assert run.returncode == 0 and not run.stderr, (run.returncode, run.stderr)
+        assert run.stdout.startswith('setup: fmk=0 real_tmux=unset home=unset\n'), run.stdout
+        created = set((root / 'results').iterdir()) - before
+        if not gate:
+            assert not created and run.stdout == 'setup: fmk=0 real_tmux=unset home=unset\n'
+            assert (root / 'tmux-query').read_text() == queries
+            print('PASS: absent CI marker leaves the real shared-mode hook inert')
+            return ''
+        assert len(created) == 1, 'shared-mode hook did not retain a capture'
+        text = created.pop().read_text()
+        print(run.stdout, end='')
+        print(text)
+        return text
+    hook_collect('one', gate=False)
+    shared = hook_collect('one')
+    assert 'identity=ci-default-socket\n' in shared and expected_roots in shared
+    assert 'pid=' + identity['worker'] + ' comm="bash"' in shared and 'pane=probe_session' in shared
+    assert 'pid=' + outside_pid + ' comm=' not in shared
+    # Exactly these three query shapes, on the inherited default socket; no
+    # -S guess, start command, AD call or other server is queried.
+    queried = (root / 'tmux-query').read_text().splitlines()
+    assert queried[-10:] == ['list-sessions', '-F', '#{pid}', 'list-sessions', '-F', '#{session_name}', 'list-panes', '-a', '-F', '#{session_name}\t#{pane_pid}']
+    for bad in ('zero', 'two', 'fail'):
+        refused = hook_collect(bad)
+        assert 'identity=ci-default-socket\n' in refused and 'roots=[]\n' in refused
+        assert ('[ci default socket needs one server PID]' if bad != 'fail' else '[ci default socket server query failed]') in refused
+    saved = hook_collect('fail', saved_record=valid)
+    assert 'identity=harness-record\n' in saved and expected_roots in saved
+    invalid = hook_collect('one', saved_record='malformed\n')
+    assert 'identity=harness-record\n' in invalid and 'roots=[]\n[no live scenario tmux server record]' in invalid
+    print('PASS: actual shared-mode setup finds bash through ci-default-socket; absent gate is inert; zero/two/failed server answers refuse; valid record wins and invalid record never falls back.')
+`
+    const probe = discoveryProbe.replace("    print('PASS: env-bash script discovered", sharedChecks + "    print('PASS: env-bash script discovered")
+    const result = spawnSync('/usr/bin/python3', ['-c', probe, root, capture, caller], {
+      encoding: 'utf8', timeout: 4000, env: hostSafeChildEnv(root, { tools: ['bash', 'env', 'timeout'] }),
+    })
+    assertNoLeak({ stdout: result.stdout, stderr: result.stderr })
+    expect(result.stderr).toBe('')
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('identity=ci-default-socket')
+    expect(result.stdout).toContain('PASS: actual shared-mode setup finds bash')
+  })
+
+  // The production deadline is 4 s. Allow another 1.5 s for the observing
+  // spawn timeout and 1.5 s for Bun/host overhead; no native processes run.
+  const DIAGNOSTIC_CONTROL_TIMEOUT_MS = 7000
+  test.each([script, permissionScript])('%s triggered hook kills a stuck collector within its four-second bound and preserves failure', (script) => {
+    const isPermission = script === permissionScript
+    const activeHook = isPermission ? permissionEntry.match(/^permission_failure_diagnostic\(\) \{\n[\s\S]*?^\}/m)![0] : hook
+    writeFileSync(join(root, 'ci-image'), '')
+    writeFileSync(join(root, 'recovery-reconnect-diagnostic.sh'), '#!/bin/bash\nprintf "collector-pid=%s\\n" "$$"\nexec /bin/sleep 20\n')
+    const before = performance.now()
+    const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-euc', `${activeHook}
+RECOVERY_PHASE12_RECONNECT_WAIT=1 PERMISSION_PHASE_WAIT=1 TEST_NAME=${script.slice(0, -3)}
+FIXTURES="$FIXTURE_ROOT" SCENARIO_ROOT="$FIXTURE_ROOT" SLACK_STATE_DIR="$FIXTURE_ROOT/state"
+STUB_BIN="$FIXTURE_ROOT/stub"
+declare -A WORK=([p]="$FIXTURE_ROOT/p" [q]="$FIXTURE_ROOT/q")
+ALPHA_DIR="$FIXTURE_ROOT/p" BRAVO_DIR="$FIXTURE_ROOT/q"
+${isPermission ? 'permission_failure_diagnostic' : 'recovery_phase12_reconnect_diagnostic'} --test-only-fixture "$FIXTURE_ROOT"
+printf 'original-failure\n'
+exit 37`], {
+      encoding: 'utf8', timeout: 5500,
+      env: hostSafeChildEnv(root, { tools: ['bash', 'timeout'], extras: { FIXTURE_ROOT: root } }),
+    })
+    expect(performance.now() - before).toBeLessThan(5000)
+    expect(result.status).toBe(37)
+    expect(result.stdout).toContain('original-failure\n')
+    const pid = Number((result.stdout + result.stderr).match(/collector-pid=(\d+)/)?.[1])
+    expect(pid).toBeGreaterThan(0)
+    expect(() => process.kill(pid, 0)).toThrow()
+    assertNoLeak({ stdout: result.stdout, stderr: result.stderr })
+  }, DIAGNOSTIC_CONTROL_TIMEOUT_MS)
+
+  test('test-29 actual permission phase arms failure capture and disarms success; gates stay inert', () => {
+    const hook = permissionEntry.match(/^permission_failure_diagnostic\(\) \{\n[\s\S]*?^\}/m)?.[0]
+    expect(hook).toBeDefined()
+    expect(permissionEntry).toContain('on_before_cleanup permission_failure_diagnostic')
+    expect(permissionEntry.indexOf('on_before_cleanup permission_failure_diagnostic')).toBeLessThan(permissionEntry.indexOf('on_before_cleanup exit_observe_stderr'))
+    const phase = permissionEntry.match(/^permission_phase\(\) \{\n[\s\S]*?^\}/m)![0]
+    for (const mode of ['success', 'complete-2', 'other-phase', 'missing-marker', 'wrong-name', 'unarmed', 'foreign-root', 'unexpected-arg']) {
+      if (mode === 'missing-marker') rmSync(join(root, 'ci-image'), { force: true })
+      else writeFileSync(join(root, 'ci-image'), '')
+      const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-euc', `${hook}
+${phase}
+TEST_NAME=test-29-invited-channels SCENARIO_ROOT="$FIXTURE_ROOT"
+ALPHA=alpha ALPHA_KEY=alpha A1=original DEST=dest PROMPT_POST=post PROMPT_TS=1
+own_posts_phase() { :; }
+permission_post() { if [[ "$MODE" == complete-2 && "$3" == 2 ]]; then exit 37; fi; }
+destination_post_matrix() { if [[ "$MODE" == other-phase ]]; then exit 37; fi; }
+matrix_message() { :; }
+edit_input() { :; }
+review_assign() { :; }
+timeout() { printf 'captured:%s\\n' "$*"; return 9; }
+FIXTURES="$FIXTURE_ROOT" SLACK_STATE_DIR="$FIXTURE_ROOT/state" STUB_BIN="$FIXTURE_ROOT/stub"
+ALPHA_DIR="$FIXTURE_ROOT/p" BRAVO_DIR="$FIXTURE_ROOT/q"
+fixture_arg="$FIXTURE_ROOT"
+[[ "$MODE" != foreign-root ]] || fixture_arg="$FIXTURE_ROOT/other"
+if [[ "$MODE" == unexpected-arg ]]; then
+ trap 'permission_failure_diagnostic unexpected' EXIT
+else
+ trap 'permission_failure_diagnostic --test-only-fixture "$fixture_arg"' EXIT
+fi
+case "$MODE" in
+ missing-marker) PERMISSION_PHASE_WAIT=1 ;;
+ wrong-name) PERMISSION_PHASE_WAIT=1; TEST_NAME=test-66-shared-channel-recovery-own-post ;;
+ unarmed) : ;;
+ foreign-root|unexpected-arg) PERMISSION_PHASE_WAIT=1 ;;
+ *) permission_phase strict alpha ;;
+esac`], { encoding: 'utf8', timeout: 1000, env: hostSafeChildEnv(root, { tools: [], extras: { FIXTURE_ROOT: root, MODE: mode } }) })
+      expect(result.status).toBe(['complete-2', 'other-phase'].includes(mode) ? 37 : 0)
+      expect(result.stdout).toBe('')
+      if (['complete-2', 'other-phase'].includes(mode)) {
+        expect(result.stderr).toContain('captured:--signal=KILL 4s bash ')
+        expect(result.stderr).toContain(`${root}/p ${root}/q ${root}/stub ${root}/results ${permissionScript}`)
+      } else expect(result.stderr).toBe('')
+    }
+  })
+
+  test('test-29 capture retains control/cursor, registered hook PIDs/outcomes and live descendants', () => {
+    const seed = String.raw`    control = root / 'stub/stub-claude-hooks.11111111-1111-4111-8111-111111111111'
+    control.write_text('permission-1\ncomplete-1\npermission-2\ncomplete-2\n')
+    Path(str(control) + '.cursor').write_text('3\n')
+    Path(str(control) + '.jsonl').write_text(json.dumps({'command':'permission-2','event':'PermissionRequest','pid':int(identity['nested_worker'])}) + '\n')
+    Path(str(control) + '.2.out').write_text('{"decision":"allow","delivery":"delivered"}\n')
+    Path(str(control) + '.2.err').write_text('https://capture.invalid/private\n')
+    (root / 'stub/stub-claude-exits.jsonl').write_text('{"cause":"signal","exit_code":143}\n')
+`
+    const checks = String.raw`    assert 'controls=4 cursor=3' in text
+    assert 'complete-2' in text and '"event": "PermissionRequest"' in text
+    assert '"pid": ' + identity['nested_worker'] in text
+    assert '"decision":"allow","delivery":"delivered"' in text
+    assert '"cause":"signal","exit_code":143' in text
+    assert 'State:' in text and all(name + ':' in text for name in ('SigBlk','SigIgn','SigCgt')) and 'wchan=' in text
+    assert 'https://capture.invalid/private' not in text and '<redacted-url>' in text
+    print('PASS: test-29 control cursor and hook/EXIT evidence with live descendants')
+`
+    const probe = discoveryProbe.replaceAll('test-66-shared-channel-recovery-own-post.sh', permissionScript)
+      .replace('    record.write_text(valid)', seed + '    record.write_text(valid)')
+      .replace('    # Pane metadata is observation only', checks + '    # Pane metadata is observation only')
+    const result = spawnSync('/usr/bin/python3', ['-c', probe, root, capture], {
+      encoding: 'utf8', timeout: 4000, env: hostSafeChildEnv(root, { tools: ['bash', 'env'] }),
+    })
+    expect(result.status).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(result.stdout).toContain('PASS: test-29 control cursor and hook/EXIT evidence with live descendants')
+    assertNoLeak({ stdout: result.stdout, stderr: result.stderr })
+  })
+})
+
+// No AD, tmux, MCP or live worker: the fixture's own hook/read-loop bytes run
+// with fake hook executables and an inert refire under a fenced scratch HOME.
+describe('stub covered FileChanged transport', () => {
+  let root: string
+  beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'cscb-covered-stub-')) })
+  afterEach(() => { rmSync(root, { recursive: true, force: true }) })
+  async function fixture(covered = true, omit?: string, mode = 'at-once', resume?: string, fault?: string,
+    signalControl?: 'idle' | 'hook', wakeGroups = 1) {
+    const worker = readFileSync(join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), 'utf8')
+    const script = join(root, 'worker.sh')
+    // The production status/refire path is deliberately not exercised on host.
+    let source = worker.replace(/^start_refire\(\) \{\n[\s\S]*?^\}/m, 'start_refire() { :; }')
+    if (fault === 'fixture-io') source = source.replace('display_record ordinary-stop Stop', 'false')
+    // Exercise explicit normal and uncaught exits without a production control.
+    if (fault === 'normal') source = source.replace('    key=""\n', '    STUB_EXIT_CAUSE=normal; exit 0\n    key=""\n')
+    if (fault === 'exit-unattributed') source = source.replace('    key=""\n', '    set -e; false\n    key=""\n')
+    writeFileSync(script, source)
+    writeFileSync(join(root, 'stub-claude-modes'), `${mode}\t${root}\n`)
+    writeFileSync(join(root, 'stub-claude-audit-submissions'), '')
+    const fake = join(root, 'hook.sh')
+    writeFileSync(fake, `#!/bin/bash
+payload=$(cat)
+printf '%s\\n' "$payload" >> "$2/$1.jsonl"
+case "$1" in
+SessionStart)
+  ${signalControl === 'hook' ? 'printf \'%s\\n\' "$$" > "$2/sleeping-hook"; exec /bin/sleep 20' : ''}
+  printf '{"hookSpecificOutput":{"watchPaths":["%s/wake"]}}\\n' "$2" ;;
+UserPromptSubmit) cat "$2"/stub-claude-hooks.*.jsonl > "$2/at-ups" 2>/dev/null || : ;;
+FileChanged)
+  ${fault === 'nonzero-hook' ? 'exit 3' : ''}
+  trap 'printf done > "$2/wake-finished"' EXIT
+  printf '%s\\n' "$3" >> "$2/wake-groups"
+  # AD's boundedOutput refuses regular files before issuing any body.
+  [[ -p /dev/stderr ]] || exit 0
+  printf '%s\\n' "$PPID" > "$2/wake-parent"
+  printf 'ignored stdout'
+  if [[ -f "$2/stderr-descendant.sh" && ! -f "$2/wake-descendant" ]]; then
+    printf '%s\\n' "$$" > "$2/wake-blocked"
+    /bin/bash "$2/stderr-descendant.sh" "$2" &
+    printf '%s\\n' "$!" > "$2/wake-descendant"
+    exit 2
+  fi
+  if [[ -f "$2/block-wake" ]]; then
+    printf '%s\\n' "$$" > "$2/wake-blocked"
+    while [[ ! -f "$2/release-wake" ]]; do /bin/sleep 0.01; done
+  fi
+  if [[ -f "$2/wake-zero" ]]; then
+    rm "$2/wake-zero"; printf done > "$2/wake-zero-finished"; exit 0
+  fi
+  if [[ -f "$2/body" ]]; then cat "$2/body" >&2; rm "$2/body"; exit 2; fi ;;
+esac
+`)
+    const hooks = Object.fromEntries(['SessionStart', 'SessionEnd', 'UserPromptSubmit', 'Stop', 'PermissionRequest', ...(covered ? ['FileChanged'] : [])]
+      .filter(e => e !== omit).map(e => [e, Array.from({ length: e === 'FileChanged' ? wakeGroups : 1 }, (_, i) =>
+        ({ hooks: [{ type: 'command', command: '/bin/bash', args: [fake, e, root, String(i + 1)] }] }))]))
+    const child = spawn('/bin/bash', [script, '--settings', JSON.stringify({ hooks }), ...(resume ? ['--resume', resume] : [])], {
+      detached: !!signalControl, // Match the probes' separate session, still signal only this PID.
+      cwd: root, timeout: signalControl ? undefined : 4000, env: hostSafeChildEnv(root, { tools: ['jq', 'cat', 'rm', 'mkdir', 'sed', 'sha256sum', 'date', 'stat', 'mv'] }),
+      stdio: ['pipe', 'ignore', 'pipe'],
+    })
+    let error = ''
+    child.stderr.on('data', chunk => { error += chunk })
+    const ended = new Promise<number | null>(resolve => child.on('exit', resolve))
+    const rows = (event: string) => existsSync(join(root, `${event}.jsonl`))
+      ? readFileSync(join(root, `${event}.jsonl`), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
+    const submissions = () => readdirSync(root).filter(n => /^stub-claude-hooks\..*\.jsonl$/.test(n))
+      .flatMap(n => readFileSync(join(root, n), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)))
+      .filter(r => r.command === 'submitted')
+    const wait = async (check: () => boolean) => {
+      const deadline = Date.now() + 1800
+      while (!check() && Date.now() < deadline && child.exitCode === null) await Bun.sleep(10)
+      expect({ ready: check(), error }).toEqual({ ready: true, error: '' })
+    }
+    const send = async (texts: string[]) => {
+      const body = texts.map((t, i) => `[agent-director: message ${i + 1} of ${texts.length}]\n${t}`).join('\n\n')
+      writeFileSync(join(root, 'body'), body)
+      writeFileSync(join(root, 'wake'), String(Date.now()))
+      return body
+    }
+    return { child, ended, rows, submissions, wait, send }
+  }
+  const exitRows = () => existsSync(join(root, 'stub-claude-exits.jsonl'))
+    ? readFileSync(join(root, 'stub-claude-exits.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)) : []
+  function cleanupBlockedWake() {
+    for (const marker of ['wake-blocked', 'wake-descendant']) {
+      if (!existsSync(join(root, marker))) continue
+      const pid = Number(readFileSync(join(root, marker), 'utf8').trim())
+      try { process.kill(pid, 'SIGKILL') } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error }
+    }
+  }
+  async function waitForMainLoopRead(f: Awaited<ReturnType<typeof fixture>>) {
+    // SessionStart is recorded by a foreground hook. Bash may ignore a
+    // single-PID SIGINT while waiting for that hook to finish normally.
+    const consumed = join(root, `stub-claude-input-consumed.${f.child.pid}`)
+    writeFileSync(consumed, '')
+    f.child.stdin.write('x')
+    await f.wait(() => readFileSync(consumed, 'utf8') === 'consumed\n')
+    await Bun.sleep(30) // Past post-key work, inside the next read.
+  }
+  async function expectSingleSignalExit(f: Awaited<ReturnType<typeof fixture>>, signal: NodeJS.Signals = 'SIGTERM') {
+    const started = performance.now()
+    let timer: number | undefined
+    // This timer only observes the deadline. Only finally may send a cleanup
+    // SIGKILL, after the assertions; no timeout can supply the asserted death.
+    const deadline = new Promise<undefined>(resolve => { timer = setTimeout(resolve, 1000) })
+    try {
+      process.kill(f.child.pid!, signal) // One PID, never a process group.
+      const exit = await Promise.race([f.ended.then(code => ({ code, signal: f.child.signalCode,
+        elapsedMs: performance.now() - started })), deadline])
+      expect(exit).toBeDefined()
+      expect(exit).toMatchObject({ code: null, signal })
+      expect(exit!.elapsedMs).toBeLessThanOrEqual(1000)
+    } finally { clearTimeout(timer) }
+  }
+  test.each([
+    [true, 'idle'], [true, 'hook'], [false, 'idle'], [false, 'hook'],
+  ] as const)('R13 single-PID SIGTERM covered=%s state=%s exits within one second', async (covered, state) => {
+    const f = await fixture(covered, undefined, 'at-once', undefined, undefined, state)
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      if (state === 'hook') {
+        await f.wait(() => existsSync(join(root, 'sleeping-hook')))
+      } else {
+        await waitForMainLoopRead(f)
+      }
+      await expectSingleSignalExit(f)
+      expect(exitRows()).toEqual(covered ? [{ cause: 'exit-unattributed', pid: f.child.pid,
+        session_hash: createHash('sha256').update(f.rows('SessionStart')[0].session_id).digest('hex'), at: expect.any(String) }] : [])
+    } finally {
+      f.child.kill('SIGKILL'); await f.ended
+      // SIGTERM targets only the stub; its deliberately long hook can outlive
+      // it. Reap that known fixture child even when the regression is red.
+      if (existsSync(join(root, 'sleeping-hook'))) {
+        const pid = Number(readFileSync(join(root, 'sleeping-hook'), 'utf8').trim())
+        try { process.kill(pid, 'SIGKILL') } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error }
+      }
+    }
+  })
+  test.each([
+    ['covered', 'SIGTERM', 15], ['legacy', 'SIGTERM', 15],
+    ['covered', 'SIGHUP', 1], ['legacy', 'SIGHUP', 1],
+  ] as const)('R15 single-PID %s %s exits after the read alarm expires in EXIT', (route, signal, number) => {
+    const result = spawnSync('/usr/bin/python3', [join(import.meta.dir, 'fixtures/stub-signal-exit.py'), root,
+      join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), route, signal], {
+      encoding: 'utf8', // The driver owns observation and SIGKILL cleanup; no spawn timeout.
+      env: hostSafeChildEnv(root, { tools: ['bash', 'jq', 'cat', 'rm', 'mkdir', 'sed', 'sha256sum', 'date', 'stat', 'mv', 'stty'] }),
+    })
+    assertNoLeak({ stdout: result.stdout, stderr: result.stderr })
+    expect({ status: result.status, stdout: result.stdout, stderr: result.stderr }).toEqual({
+      status: 0, stdout: expect.stringContaining(`rc=-${number}`), stderr: '',
+    })
+  })
+  test.each(['TERM', 'INT', 'HUP'] as const)('R12 covered fatal %s records unattributed once and preserves signal termination', async signal => {
+    const f = await fixture(true, undefined, 'at-once', undefined, undefined, 'idle')
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      await waitForMainLoopRead(f)
+      await expectSingleSignalExit(f, `SIG${signal}`)
+      const session = f.rows('SessionStart')[0].session_id
+      expect(exitRows()).toEqual([{ cause: 'exit-unattributed', pid: f.child.pid,
+        session_hash: createHash('sha256').update(session).digest('hex'), at: expect.any(String) }])
+      expect(Number(exitRows()[0].at)).toBeGreaterThan(0)
+    } finally { f.child.kill('SIGKILL'); await f.ended }
+  })
+  test('R13 covered SIGKILL leaves no EXIT record', async () => {
+    const f = await fixture(true, undefined, 'at-once', undefined, undefined, 'idle')
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      await waitForMainLoopRead(f)
+      await expectSingleSignalExit(f, 'SIGKILL')
+      expect(exitRows()).toEqual([])
+    } finally { f.child.kill('SIGKILL'); await f.ended }
+  })
+  test.each(['hook-settings', 'cursor', 'control', 'receipt-mismatch', 'duplicate-held-input', 'fixture-io',
+    'malformed-wake', 'nonzero-hook', 'closed-stdin', 'sentinel', 'pause', 'linger', 'normal', 'exit-unattributed'])(
+    'R12 covered exit cause %s is bounded and contains no text, paths or environment', async cause => {
+      const session = '11111111-1111-4111-8111-111111111111'
+      const displayed = ['cursor', 'control', 'receipt-mismatch', 'duplicate-held-input'].includes(cause)
+      if (cause === 'cursor') writeFileSync(join(root, `stub-claude-hooks.${session}.cursor`), 'bad\n')
+      const mode = cause === 'pause' ? 'exit-on-pause' : cause === 'linger' ? 'linger-on-exit' : displayed ? 'displayed-states' : 'at-once'
+      const f = await fixture(true, cause === 'hook-settings' ? 'Stop' : undefined, mode, session, cause)
+      try {
+        if (!['hook-settings', 'cursor', 'normal', 'exit-unattributed'].includes(cause)) {
+          await f.wait(() => f.rows('SessionStart').length === 1)
+          if (['closed-stdin', 'linger'].includes(cause)) {
+            if (cause === 'linger') f.child.stdin.write('/exit\r')
+            f.child.stdin.end()
+          } else if (['pause', 'sentinel'].includes(cause)) f.child.stdin.write(cause === 'pause' ? '/exit\r' : '__CSCB_TEST_EXIT__\r')
+          else if (cause === 'control') writeFileSync(join(root, `stub-claude-hooks.${session}`), 'invalid-control\n')
+          else if (cause === 'receipt-mismatch' || cause === 'duplicate-held-input') {
+            f.child.stdin.write('private-first\r')
+            await f.wait(() => f.submissions().length === 1)
+            if (cause === 'duplicate-held-input') f.child.stdin.write('private-second\r')
+            else writeFileSync(join(root, `stub-claude-hooks.${session}`), 'receipt:wrong\n')
+          } else if (cause === 'malformed-wake') {
+            writeFileSync(join(root, 'body'), 'private-malformed')
+            writeFileSync(join(root, 'wake'), 'wake')
+          } else await f.send(['private-message'])
+        }
+        expect(await f.ended).toBe(['closed-stdin', 'sentinel', 'pause', 'linger', 'normal'].includes(cause) ? 0 : 1)
+        const records = exitRows()
+        expect(records).toEqual([{ cause: ['normal', 'exit-unattributed'].includes(cause) ? cause : `self-exit:${cause}`, pid: f.child.pid,
+          session_hash: createHash('sha256').update(session).digest('hex'), at: expect.any(String) }])
+        expect(JSON.stringify(records)).not.toMatch(/private|\/tmp|HOME|ANTHROPIC|11111111/)
+        assertNoLeak(records)
+      } finally { f.child.kill(); await f.ended }
+    })
+  test.each(['TERM', 'INT', 'HUP', 'closed-stdin', 'sentinel', 'control'])(
+    'R12 legacy exit %s writes no exit record', async cause => {
+      const signalled = ['TERM', 'INT', 'HUP'].includes(cause)
+      const f = await fixture(false, undefined, cause === 'control' ? 'displayed-states' : 'at-once', undefined, undefined,
+        signalled ? 'idle' : undefined)
+      try {
+        await f.wait(() => f.rows('SessionStart').length === 1)
+        if (signalled) {
+          await waitForMainLoopRead(f)
+          await expectSingleSignalExit(f, `SIG${cause}` as NodeJS.Signals)
+        }
+        else if (cause === 'closed-stdin') f.child.stdin.end()
+        else if (cause === 'sentinel') f.child.stdin.write('__CSCB_TEST_EXIT__\r')
+        else writeFileSync(join(root, `stub-claude-hooks.${f.rows('SessionStart')[0].session_id}`), 'invalid\n')
+        expect(await f.ended).toBe(['TERM', 'INT', 'HUP'].includes(cause) ? null : cause === 'control' ? 1 : 0)
+        expect(exitRows()).toEqual([])
+      } finally { f.child.kill('SIGKILL'); await f.ended }
+    })
+  test.each(['full', 'directory', 'symlink'])('R12 exit journal refuses %s without changing the worker exit', async kind => {
+    const path = join(root, 'stub-claude-exits.jsonl'), target = join(root, 'unchanged')
+    if (kind === 'full') writeFileSync(path, 'x'.repeat(65536))
+    else if (kind === 'directory') mkdirSync(path)
+    else { writeFileSync(target, 'unchanged'); symlinkSync(target, path) }
+    const f = await fixture()
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      f.child.stdin.write('__CSCB_TEST_EXIT__\r')
+      expect(await f.ended).toBe(0)
+      if (kind === 'full') expect(readFileSync(path, 'utf8')).toBe('x'.repeat(65536))
+      else if (kind === 'directory') expect(readdirSync(path)).toEqual([])
+      else expect(readFileSync(target, 'utf8')).toBe('unchanged')
+    } finally { f.child.kill(); await f.ended }
+  })
+  test('FileChanged gets a deadline-capable stderr pipe as a direct child and discards stdout', async () => {
+    const f = await fixture()
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      await f.send(['pipe contract'])
+      await f.wait(() => f.submissions().length === 1 && f.rows('Stop').length === 1)
+      expect(f.submissions()[0].text_hash).toBe(createHash('sha256').update('pipe contract').digest('hex'))
+      expect(Number(readFileSync(join(root, 'wake-parent'), 'utf8').trim())).toBe(f.child.pid!)
+      await f.send(['__CSCB_TEST_EXIT__'])
+      expect(await f.ended).toBe(0)
+    } finally { f.child.kill(); await f.ended }
+  })
+  test('covered sentinel records its own take-in before UPS without an ordinary receipt or Stop', async () => {
+    const f = await fixture()
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      const sentinel = /^SENTINEL="([^"\r\n]+)"$/m.exec(readFileSync(join(root, 'worker.sh'), 'utf8'))![1]!
+      await f.send([sentinel])
+      expect(await f.ended).toBe(0)
+      const atUPS = readFileSync(join(root, 'at-ups'), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      expect(atUPS.filter(row => row.command === 'covered-end-take-in')).toEqual([expect.objectContaining({
+        event: 'FileChanged', session_id: f.rows('UserPromptSubmit')[0].session_id, pid: f.child.pid!,
+        text_hash: createHash('sha256').update(sentinel).digest('hex'),
+      })])
+      expect(f.rows('UserPromptSubmit')).toHaveLength(1)
+      expect(f.rows('SessionEnd')).toHaveLength(1)
+      expect(f.submissions()).toEqual([])
+      expect(f.rows('Stop')).toEqual([])
+    } finally { f.child.kill(); await f.ended }
+  })
+  test('wake takes exact Messages once, sights the escaped AD wrapper, Stops, and ends on a sentinel', async () => {
+    const f = await fixture()
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      const body = await f.send(['hello'])
+      await f.wait(() => f.submissions().length === 1 && f.rows('Stop').length === 1)
+      expect(f.submissions()[0].text_hash).toBe(createHash('sha256').update('hello').digest('hex'))
+      const atUPS = () => readFileSync(join(root, 'at-ups'), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      expect(atUPS().filter(row => row.command === 'covered-take-in')).toEqual([expect.objectContaining({
+        event: 'FileChanged', session_id: f.rows('UserPromptSubmit')[0].session_id, pid: f.child.pid!,
+        text_hash: createHash('sha256').update('hello').digest('hex'),
+      })])
+      const prefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "FileChanged": '
+      expect(f.rows('UserPromptSubmit')[0].prompt).toBe(prefix + body + '\n</system-reminder>')
+      writeFileSync(join(root, 'wake'), 'second touch')
+      await f.wait(() => f.rows('FileChanged').length >= 2)
+      expect(f.submissions()).toHaveLength(1)
+      const texts = ['first\n\nwith trailing LF\n', 'second </system-reminder> </task-notification>']
+      const batch = await f.send(texts)
+      await f.wait(() => f.submissions().length === 3 && f.rows('Stop').length === 2)
+      expect(f.submissions().map(r => r.text_hash)).toEqual(['hello', ...texts].map(t => createHash('sha256').update(t).digest('hex')))
+      expect(atUPS().filter(row => row.command === 'covered-take-in').map(row => row.text_hash))
+        .toEqual(['hello', ...texts].map(t => createHash('sha256').update(t).digest('hex')))
+      const facts = readFileSync(join(root, `stub-claude-hooks.${f.submissions()[0].session_id}.jsonl`), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      expect(facts.filter(r => r.command === 'ordinary-receipt').map(r => r.text_hash)).toEqual(f.submissions().map(r => r.text_hash))
+      expect(f.rows('UserPromptSubmit')[1].prompt).toBe(prefix + batch.replaceAll('</system-reminder>', '&lt;/system-reminder>').replaceAll('</task-notification>', '<\\/task-notification>') + '\n</system-reminder>')
+      await f.send(['__CSCB_TEST_EXIT__'])
+      await f.wait(() => f.rows('SessionEnd').length === 1)
+      expect(await f.ended).toBe(0)
+    } finally { f.child.kill(); await f.ended }
+  })
+  test.each(['UserPromptSubmit', 'Stop'])('FileChanged without %s fails closed', async omit => {
+    const f = await fixture(true, omit)
+    expect(await f.ended).toBe(1)
+    expect(f.submissions()).toEqual([])
+  })
+  test('SessionStart refires merge watch paths without resetting an observed wake', () => {
+    const worker = readFileSync(join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), 'utf8')
+    const declarations = ['fire_hooks', 'fire_session_start'].map(name => worker.match(new RegExp(`^${name}\\(\\) \\{\n[\\s\\S]*?^\\}`, 'm'))![0]).join('\n')
+    writeFileSync(join(root, 'start-hook'), 'cat "$HOME/response"\nprintf ignored >&2\n')
+    const result = spawnSync('/bin/bash', ['-c', `set -u
+${declarations}
+ensure_transcript() { :; }
+COVERED=1; HOOK_FILE="$HOME/payload"; SESSION_ID=session; REALCWD="$HOME"; TRANSCRIPT="$HOME/transcript"
+WAKE_PATHS=(); declare -A WAKE_MTIMES=(); START_HOOKS=(2 /bin/bash "$HOME/start-hook")
+printf '{"hookSpecificOutput":{"watchPaths":["%s/one"]}}' "$HOME" > "$HOME/response"
+fire_session_start
+WAKE_MTIMES["$HOME/one"]=observed
+printf '{"hookSpecificOutput":{"watchPaths":["%s/one","%s/two"]}}' "$HOME" "$HOME" > "$HOME/response"
+fire_session_start
+[[ "\${#WAKE_PATHS[@]}" == 2 && "\${WAKE_MTIMES[$HOME/one]}" == observed && "\${WAKE_MTIMES[$HOME/two]}" == '' ]]
+`], { encoding: 'utf8', timeout: 1000, env: hostSafeChildEnv(root, { tools: ['cat', 'jq', 'rm'] }) })
+    expect({ status: result.status, stdout: result.stdout, stderr: result.stderr }).toEqual({ status: 0, stdout: '', stderr: '' })
+  })
+  test('a non-wake file path never invokes the FileChanged executable', () => {
+    const worker = readFileSync(join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), 'utf8')
+    const declaration = worker.match(/^fire_file_changed\(\) \{\n[\s\S]*?^\}/m)?.[0]
+    expect(declaration).toBeDefined()
+    const result = spawnSync('/bin/bash', ['-c', `set -u\n${declaration}\nWAKE_PATHS=("$HOME/wake")\nfire_file_changed "$HOME/unrelated"`], {
+      encoding: 'utf8', timeout: 1000, env: hostSafeChildEnv(root, { tools: [] }),
+    })
+    expect({ status: result.status, stdout: result.stdout, stderr: result.stderr }).toEqual({ status: 0, stdout: '', stderr: '' })
+  })
+  test('displayed states hold the covered take-in until its exact receipt control fires Stop', async () => {
+    const f = await fixture(true, undefined, 'displayed-states')
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      await f.send(['held'])
+      await f.wait(() => f.submissions().length === 1)
+      expect(f.rows('UserPromptSubmit')).toHaveLength(1)
+      expect(f.rows('Stop')).toEqual([])
+      const held = f.submissions()[0]
+      writeFileSync(join(root, `stub-claude-hooks.${held.session_id}`), `receipt:${held.text_hash}\n`)
+      await f.wait(() => f.rows('Stop').length === 1)
+      await f.send(['__CSCB_TEST_EXIT__'])
+      expect(await f.ended).toBe(0)
+    } finally { f.child.kill(); await f.ended }
+  })
+  test.each([0, 2])('async FileChanged exit %s keeps displayed controls moving while the hook is blocked', async wakeExit => {
+    const f = await fixture(true, undefined, 'displayed-states')
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      await f.send(['held before wake'])
+      await f.wait(() => f.submissions().length === 1)
+      const session = f.submissions()[0].session_id
+      const control = join(root, `stub-claude-hooks.${session}`)
+      const facts = () => readFileSync(`${control}.jsonl`, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      const consumed = (ordinal: number, command: string) => existsSync(`${control}.cursor`) &&
+        readFileSync(`${control}.cursor`, 'utf8') === `${ordinal}\n` && facts().some(row => row.command === command)
+      // The registered permission hook returns immediately; complete-1 still
+      // has to dispatch Stop from the main loop, as in test-29's complete-N.
+      writeFileSync(control, 'permission-1\n')
+      await f.wait(() => consumed(1, 'permission-1'))
+      writeFileSync(join(root, 'block-wake'), '')
+      const text = 'after blocked hook\n\n'
+      if (wakeExit === 2) await f.send([text])
+      else {
+        writeFileSync(join(root, 'wake-zero'), '')
+        writeFileSync(join(root, 'wake'), 'no wake body')
+      }
+      await f.wait(() => existsSync(join(root, 'wake-blocked')))
+      appendFileSync(control, 'complete-1\n')
+      await f.wait(() => consumed(2, 'complete-1'))
+      expect(existsSync(join(root, 'release-wake'))).toBe(false)
+      expect(f.submissions()).toHaveLength(1)
+      expect(f.rows('UserPromptSubmit')).toHaveLength(1)
+      appendFileSync(control, `receipt:${f.submissions()[0].text_hash}\n`)
+      await f.wait(() => consumed(3, 'receipt'))
+      writeFileSync(join(root, 'release-wake'), '')
+      if (wakeExit === 0) {
+        // The zero-status firing adds no take-in; a later firing still works.
+        await f.wait(() => existsSync(join(root, 'wake-zero-finished')))
+        await f.send([text])
+      }
+      await f.wait(() => f.submissions().length === 2)
+      const hash = createHash('sha256').update(text).digest('hex')
+      expect(f.rows('UserPromptSubmit')).toHaveLength(2)
+      const atUPS = readFileSync(join(root, 'at-ups'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      expect(atUPS.filter(row => row.text_hash === hash).map(row => row.command)).toEqual(['covered-take-in'])
+      appendFileSync(control, `receipt:${hash}\n`)
+      await f.wait(() => consumed(4, 'receipt') && facts().filter(row => row.command === 'receipt').length === 2)
+      expect(facts().filter(row => row.text_hash === hash).map(row => row.command))
+        .toEqual(['covered-take-in', 'submitted', 'receipt'])
+      expect(facts().filter(row => row.command === 'covered-take-in')).toHaveLength(2)
+      expect(f.rows('Stop')).toHaveLength(3)
+      await f.send(['__CSCB_TEST_EXIT__'])
+      expect(await f.ended).toBe(0)
+    } finally {
+      // Release/clean up a red-run hook too; no hook may outlive root removal.
+      writeFileSync(join(root, 'release-wake'), '')
+      f.child.kill(); await f.ended
+      cleanupBlockedWake()
+    }
+  })
+  test('async FileChanged waits for a stderr-holding descendant after the direct hook exits', async () => {
+    const f = await fixture(true, undefined, 'displayed-states')
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      const session = f.rows('SessionStart')[0].session_id
+      const control = join(root, `stub-claude-hooks.${session}`)
+      const facts = () => existsSync(`${control}.jsonl`)
+        ? readFileSync(`${control}.jsonl`, 'utf8').split('\n').slice(0, -1).map(line => JSON.parse(line)) : []
+      const consumed = (ordinal: number, command: string) => existsSync(`${control}.cursor`) &&
+        readFileSync(`${control}.cursor`, 'utf8') === `${ordinal}\n` && facts().some(row => row.command === command)
+      writeFileSync(join(root, 'stderr-descendant.sh'), `#!/bin/bash
+printf '[agent-director: message 1 of 1]\\nfirst\\n' >&2
+printf ready > "$1/descendant-ready"
+while [[ ! -f "$1/release-descendant" ]]; do /bin/sleep 0.01; done
+printf 'tail\\n\\n' >&2
+`)
+      writeFileSync(join(root, 'wake'), 'descendant wake')
+      await f.wait(() => existsSync(join(root, 'descendant-ready')) && existsSync(join(root, 'wake-finished')))
+      const hookPid = Number(readFileSync(join(root, 'wake-blocked'), 'utf8').trim())
+      // The direct hook must really be gone, not merely about to exit. Its
+      // descendant still owns the stderr pipe and withholds the final bytes.
+      await f.wait(() => {
+        try { process.kill(hookPid, 0); return false }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; return true }
+      })
+      const descendantPid = Number(readFileSync(join(root, 'wake-descendant'), 'utf8').trim())
+      process.kill(descendantPid, 0)
+      appendFileSync(control, 'main-agent\n')
+      await f.wait(() => consumed(1, 'main-agent'))
+      // display_controls snapshots its input on entry, so this separately
+      // appended second control needs another loop iteration: a reap check
+      // strictly after the hook was observed gone, with the descendant still
+      // holding stderr. A pid-only reaper takes in the partial body here.
+      appendFileSync(control, 'main-agent\n')
+      await f.wait(() => consumed(2, 'main-agent') &&
+        facts().filter(row => row.command === 'main-agent').length === 2)
+      expect(existsSync(join(root, 'release-descendant'))).toBe(false)
+      expect(facts().filter(row => row.command === 'covered-take-in')).toEqual([])
+      expect(f.submissions()).toEqual([])
+      expect(f.rows('UserPromptSubmit')).toEqual([])
+      writeFileSync(join(root, 'release-descendant'), '')
+      await f.wait(() => f.submissions().length === 1)
+      const hash = createHash('sha256').update('first\ntail\n\n').digest('hex')
+      expect(f.submissions().map(row => row.text_hash)).toEqual([hash])
+      expect(f.rows('UserPromptSubmit')).toHaveLength(1)
+      const atUPS = readFileSync(join(root, 'at-ups'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      expect(atUPS.filter(row => row.text_hash === hash).map(row => row.command)).toEqual(['covered-take-in'])
+      appendFileSync(control, `receipt:${hash}\n`)
+      await f.wait(() => consumed(3, 'receipt'))
+      expect(facts().map(row => row.command))
+        .toEqual(['main-agent', 'main-agent', 'covered-take-in', 'submitted', 'receipt'])
+      expect(facts().filter(row => row.text_hash === hash).map(row => row.command))
+        .toEqual(['covered-take-in', 'submitted', 'receipt'])
+      await f.send(['__CSCB_TEST_EXIT__'])
+      expect(await f.ended).toBe(0)
+      expect(f.submissions()).toHaveLength(1)
+    } finally {
+      // Kill both known fixture processes even on a red run with the gate
+      // still closed, before afterEach removes their scratch files.
+      f.child.kill('SIGKILL'); await f.ended
+      cleanupBlockedWake()
+    }
+  })
+  test('async FileChanged serializes groups and refires an mtime change during an in-flight hook', async () => {
+    const f = await fixture(true, undefined, 'at-once', undefined, undefined, undefined, 2)
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      writeFileSync(join(root, 'block-wake'), '')
+      await f.send(['one take-in'])
+      await f.wait(() => existsSync(join(root, 'wake-blocked')))
+      // Cross another main-loop tick after the mtime moves. No overlapping
+      // firing or second group may start while the first hook is blocked.
+      writeFileSync(join(root, 'wake'), 'changed while in flight')
+      await waitForMainLoopRead(f)
+      expect(f.rows('FileChanged')).toHaveLength(1)
+      writeFileSync(join(root, 'release-wake'), '')
+      await f.wait(() => f.rows('FileChanged').length === 4)
+      expect(readFileSync(join(root, 'wake-groups'), 'utf8')).toBe('1\n2\n1\n2\n')
+      expect(f.submissions()).toHaveLength(1)
+      expect(f.rows('UserPromptSubmit')).toHaveLength(1)
+      expect(f.rows('Stop')).toHaveLength(1)
+      expect(f.rows('UserPromptSubmit')[0].prompt).toContain('one take-in')
+      await f.send(['__CSCB_TEST_EXIT__'])
+      expect(await f.ended).toBe(0)
+    } finally {
+      writeFileSync(join(root, 'release-wake'), '')
+      f.child.kill(); await f.ended
+      cleanupBlockedWake()
+    }
+  })
+  test.each(['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGKILL', 'sentinel'] as const)(
+    'async FileChanged in-flight hook does not hold up %s exit or take in after exit', async signal => {
+      const f = await fixture(true, undefined, 'at-once', undefined, undefined, 'idle')
+      try {
+        await f.wait(() => f.rows('SessionStart').length === 1)
+        writeFileSync(join(root, 'block-wake'), '')
+        await f.send(['abandoned wake'])
+        await f.wait(() => existsSync(join(root, 'wake-blocked')))
+        if (signal === 'sentinel') {
+          f.child.stdin.write('__CSCB_TEST_EXIT__\r')
+          let timer: ReturnType<typeof setTimeout> | undefined
+          const deadline = new Promise(resolve => { timer = setTimeout(resolve, 1000) })
+          try { expect(await Promise.race([f.ended, deadline])).toBe(0) }
+          finally { clearTimeout(timer) }
+        } else {
+          await waitForMainLoopRead(f)
+          await expectSingleSignalExit(f, signal)
+        }
+        expect(existsSync(join(root, 'release-wake'))).toBe(false)
+        // The hook may finish under its own budget; its output is never
+        // dispatched from an EXIT trap or any other background process.
+        writeFileSync(join(root, 'release-wake'), '')
+        const deadline = Date.now() + 1000
+        while (!existsSync(join(root, 'wake-finished')) && Date.now() < deadline) await Bun.sleep(10)
+        expect(existsSync(join(root, 'wake-finished'))).toBe(true)
+        expect(existsSync(join(root, 'body'))).toBe(false)
+        expect(f.submissions()).toEqual([])
+        expect(f.rows('UserPromptSubmit')).toEqual([])
+        expect(exitRows().map(row => row.cause)).toEqual(signal === 'SIGKILL' ? [] :
+          [signal === 'sentinel' ? 'self-exit:sentinel' : 'exit-unattributed'])
+      } finally {
+        writeFileSync(join(root, 'release-wake'), '')
+        f.child.kill('SIGKILL'); await f.ended
+        cleanupBlockedWake()
+      }
+    })
+  test('covered same-session reconnect retains consumed controls and accepts one fresh receipt', async () => {
+    const first = await fixture(true, undefined, 'displayed-states', undefined, undefined, 'idle')
+    let resumed: Awaited<ReturnType<typeof fixture>> | undefined
+    try {
+      await first.wait(() => first.rows('SessionStart').length === 1)
+      await first.send(['before reconnect'])
+      await first.wait(() => first.submissions().length === 1)
+      const old = first.submissions()[0]
+      const control = join(root, `stub-claude-hooks.${old.session_id}`)
+      writeFileSync(control, `receipt:${old.text_hash}\n`)
+      const receipts = () => readFileSync(join(root, `stub-claude-hooks.${old.session_id}.jsonl`), 'utf8')
+        .trim().split('\n').map(line => JSON.parse(line)).filter(r => r.command === 'receipt')
+      await first.wait(() => first.rows('Stop').length === 1 && receipts().length === 1)
+      // AD's conditional covered pause is keyless SIGTERM, then resume of
+      // the same conversation. No native AD, tmux or agent runs here.
+      await waitForMainLoopRead(first)
+      await expectSingleSignalExit(first)
+      const predecessorExit = exitRows()
+      expect(predecessorExit).toEqual([{ cause: 'exit-unattributed', pid: old.pid,
+        session_hash: createHash('sha256').update(old.session_id).digest('hex'), at: expect.any(String) }])
+      resumed = await fixture(true, undefined, 'displayed-states', old.session_id)
+      const next = resumed
+      await next.wait(() => next.rows('SessionStart').length === 2)
+      await next.send(['after reconnect'])
+      await next.wait(() => next.submissions().length === 2)
+      const current = next.submissions()[1]
+      expect(current.session_id).toBe(old.session_id)
+      expect(current.pid).not.toBe(old.pid)
+      expect(next.rows('Stop')).toHaveLength(1)
+      writeFileSync(control, readFileSync(control, 'utf8') + `receipt:${current.text_hash}\n`)
+      await next.wait(() => next.rows('Stop').length === 2 && receipts().length === 2)
+      const records = readFileSync(join(root, `stub-claude-hooks.${old.session_id}.jsonl`), 'utf8')
+        .trim().split('\n').map(line => JSON.parse(line))
+      expect(records.filter(r => r.command === 'receipt').map(r => r.text_hash)).toEqual([old.text_hash, current.text_hash])
+      expect(records.filter(r => r.command === 'receipt-mismatch')).toEqual([])
+      await next.send(['__CSCB_TEST_EXIT__'])
+      expect(await next.ended).toBe(0)
+      expect(exitRows()).toEqual([...predecessorExit, { cause: 'self-exit:sentinel', pid: current.pid,
+        session_hash: predecessorExit[0].session_hash, at: expect.any(String) }])
+    } finally {
+      first.child.kill('SIGKILL'); await first.ended
+      if (resumed) { resumed.child.kill(); await resumed.ended }
+    }
+  })
+  test.each(['', 'bad\n', '1\n2\n', '2\n'])('covered resume refuses invalid or truncated control history: %j', async cursor => {
+    const session = '11111111-1111-4111-8111-111111111111'
+    writeFileSync(join(root, `stub-claude-hooks.${session}`), 'main-agent\n')
+    writeFileSync(join(root, `stub-claude-hooks.${session}.cursor`), cursor)
+    const f = await fixture(true, undefined, 'displayed-states', session)
+    expect(await f.ended).toBe(1)
+    expect(f.submissions()).toEqual([])
+  })
+  test('without FileChanged typed CR keeps legacy hook I/O and exact take-in', async () => {
+    const f = await fixture(false)
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      f.child.stdin.write('hello\r__CSCB_TEST_EXIT__\r')
+      expect(await f.ended).toBe(0)
+      expect(f.submissions().map(r => r.text_hash)).toEqual([createHash('sha256').update('hello').digest('hex')])
+      expect(f.rows('UserPromptSubmit')).toEqual([])
+      expect(f.rows('Stop')).toEqual([])
+      expect(f.rows('SessionEnd')).toHaveLength(1)
+    } finally { f.child.kill(); await f.ended }
+  })
+})
+
+
+describe('reaction alpha_typed route evidence', () => {
+  test('covered submissions need exact worker take-in; legacy still waits for sent', async () => {
+    const { workerTypedPart, textHash } = await import('./integration/fixtures/stub-submission-audit.ts')
+    const source = readFileSync(join(import.meta.dir, 'integration/test-50-reaction-notices.sh'), 'utf8')
+    const declaration = source.match(/^alpha_typed\(\) \{\n[\s\S]*?^\}/m)![0]
+    const root = mkdtempSync(join(tmpdir(), 'cscb-typed-route-'))
+    try {
+      for (const covered of [false, true]) for (const taken of [false, true]) {
+        const row = { busy_send: covered ? 'covered' : undefined, instance_id: 'cscb_alpha', session_id: 'session' }
+        const queue = [{ kind: 'fixed', seq: 1, parts: ['hello'] }, { kind: covered ? 'submitted' : 'sent', seq: 1,
+          part: 1, at: 1000, instance_id: row.instance_id, session_id: row.session_id, delivery_request_id: 'request' }]
+        const hooks = taken ? [{ command: 'submitted', text_hash: textHash('hello'), at: '1.1', ...row }] : []
+        const typed = workerTypedPart(row, queue, hooks, 1)
+        const result = spawnSync('/bin/bash', ['-c', `${declaration}
+TURN_WAIT_S=1; ALPHA_TURNS=0; ALPHA_KEY=alpha; ALPHA_JOURNAL=queue; ALPHA_HOOK_RECORD=hooks; SUBMITTED_COMMAND=submitted; SCENARIO_FIXTURES=fixtures
+wait_until() { shift 2; "$@" || exit 7; }
+has_kind() { [[ "$2" == sent && '${covered}' == false ]]; }
+bun() { [[ '${typed}' == true ]]; }
+hooks_at_least() { [[ '${taken}' == true ]]; }
+ev() { printf '${taken ? 1 : 0}'; }
+fail() { exit 8; }
+alpha_typed fixture 1`], { encoding: 'utf8', timeout: 1000, env: hostSafeChildEnv(root, { tools: [] }) })
+        expect({ covered, taken, status: result.status, stderr: result.stderr }).toEqual({ covered, taken, status: taken ? 0 : 7, stderr: '' })
+      }
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+})
+
+
+// Actual scenario declarations, synthetic journals and fake process transport.
+// The covered assertion implementation runs in-process; no native AD is loaded.
+describe('F1 route-aware held, FIFO and negative scenario predicates', () => {
+  const declaration = (source: string, name: string) => source.match(new RegExp(`^${name}\\(\\) \\{\n[\\s\\S]*?^\\}`, 'm'))?.[0]
+  const script = (number: number) => readFileSync(join(import.meta.dir, 'integration', readdirSync(join(import.meta.dir, 'integration')).find(n => n.startsWith(`test-${number}-`))!), 'utf8')
+  function fixture(covered: boolean, count: number, held = false, manual = held) {
+    const row = { busy_send: covered ? 'covered' : undefined, instance_id: 'cscb_alpha', session_id: 'session' }
+    const queue: any[] = [], hooks: any[] = []
+    for (let seq = 1; seq <= count; seq++) {
+      const text = `item-${seq}`, at = seq * 1000
+      queue.push({ kind: 'accepted', seq, source: 'interject', sender: 'fixture', ts: `${seq}.001`, text, received_at: at - 100 },
+        { kind: 'fixed', seq, parts: [text] })
+      if (held && seq > 1) continue
+      queue.push(covered ? { kind: 'submitted', seq, part: 1, attempt: seq, at, ...row, delivery_request_id: `request-${seq}` } :
+        { kind: 'sent', seq, part: 1, at })
+      hooks.push({ command: 'submitted', event: manual ? 'UserPromptSubmit' : 'none', text_hash: createHash('sha256').update(text).digest('hex'),
+        ...row, at: String((at + 10) / 1000) })
+      if (!held || covered) queue.push({ kind: 'delivered', seq, part: 1, at: at + 30,
+        receipt: { path: covered ? 'agent-director:get-delivery' : 'transcript', uuid: `request-${seq}` }, ad: { session_id: row.session_id } })
+      if (!held) hooks.push({ ...hooks.at(-1), command: manual ? 'receipt' : 'ordinary-receipt', event: manual ? 'Stop' : 'none', at: String((at + 50) / 1000) })
+      if (!held && !manual) hooks.push({ ...hooks.at(-1), command: 'ordinary-stop', event: 'Stop', at: String((at + 60) / 1000) })
+    }
+    return { row, queue, hooks }
+  }
+  async function check(kind: string, covered: boolean, mutation: string) {
+    const held = ['head46', 'head66', 'negative50', 'pending67'].includes(kind)
+    const f = fixture(covered, kind.endsWith('66') ? 7 : kind === 'order47' ? 3 : 2, held, held || kind === 'order66')
+    const reference = f.queue.filter(r => r.kind === 'accepted').map(r => ({ ...r }))
+    const mode = kind.startsWith('head') ? 'held' : kind.startsWith('order') ? 'fifo' : kind === 'completed65' ? 'completed' : kind === 'drained50' ? 'drained' : kind === 'pending67' ? 'pending' : 'undispatched'
+    const args = kind === 'head46' ? ['1.001', '2.001', '2'] : kind === 'head66' ? ['1.001', '-', '7'] : kind === 'order47' ? ['open'] : kind === 'order66' ? ['1.001', '7'] : ['negative50', 'withdrawn50', 'restart50', 'fungible50'].includes(kind) ? ['2'] : kind === 'pending67' ? ['1.001'] : kind === 'completed65' ? ['1.001'] : []
+    if (['withdrawn50', 'restart50', 'fungible50'].includes(kind)) { f.queue = f.queue.filter(r => r.kind === 'accepted' && r.seq === 2); f.hooks = [] }
+    if (kind === 'negative50') { f.queue = f.queue.filter(r => r.seq === 2); f.hooks = [] }
+    if (kind === 'pending67') {
+      f.queue = [{ kind: 'accepted', seq: 1, source: 'slack', channel: 'CROOM', key: { chat_id: 'CROOM', ts: '1.001' }, ts: '1.001', text: 'item-1', user: 'HUMAN', via: 'receive_all_shared' }]; f.hooks = []
+    }
+    if (mutation === 'early') {
+      if (mode === 'fifo') {
+        f.queue.find(r => r.seq === 2 && ['sent', 'submitted'].includes(r.kind))!.at = 1020
+        if (covered) f.hooks.find(h => h.command === 'submitted' && h.text_hash === createHash('sha256').update('item-2').digest('hex'))!.at = '1.02'
+      }
+      else f.queue.push({ kind: covered ? 'submitted' : 'sent', seq: kind === 'pending67' ? 1 : 2, part: 1, at: 1010, ...f.row, delivery_request_id: 'early' })
+    }
+    if (mutation === 'foreign-request') f.queue.filter(r => r.kind === 'delivered').forEach(r => { r.receipt.uuid = 'foreign-request' })
+    if (mutation === 'before-control') {
+      f.queue.find(r => r.seq === 2 && r.kind === 'submitted')!.at = 1040
+      f.hooks.find(h => h.command === 'submitted' && h.text_hash === createHash('sha256').update('item-2').digest('hex'))!.at = '1.04'
+    }
+    if (mutation === 'released-head') f.hooks.push({ ...f.hooks[0], command: 'receipt', event: 'Stop', at: '1.05' })
+    if (mutation === 'missing-stop') f.hooks = f.hooks.filter(h => h.command !== 'ordinary-stop').map(h => h.command === 'receipt' ? { ...h, event: 'none' } : h)
+    if (kind === 'pending67' && !covered && mutation === 'early') f.queue.at(-1).kind = 'delivered'
+    if (mutation === 'missing-take') f.hooks = []
+    if (mutation === 'missing-receipt') f.hooks = f.hooks.filter(h => !['ordinary-receipt', 'receipt'].includes(h.command))
+    if (mutation === 'foreign-take') f.hooks = f.hooks.map(h => ({ ...h, session_id: 'foreign' }))
+    const module = await import('./integration/fixtures/stub-submission-audit.ts') as any
+    // Before repair the original declarations never call this transport; their
+    // own jq checks still run, exposing both false negatives and false positives.
+    const okay = typeof module.coveredScenarioAssertion === 'function'
+      ? module.coveredScenarioAssertion(mode, f.row, f.queue, f.hooks, args, reference) : true
+    const root = mkdtempSync(join(tmpdir(), 'cscb-f1-predicate-'))
+    try {
+      const path = join(root, 'queue.jsonl'), ref = join(root, 'reference.jsonl')
+      writeFileSync(path, f.queue.map(r => JSON.stringify(r)).join('\n') + '\n')
+      writeFileSync(ref, reference.map(r => JSON.stringify(r)).join('\n') + '\n')
+      let body = ''
+      if (kind === 'head46') body = declaration(script(46), 'head_only')! + '\nhead_only'
+      if (kind === 'order47') body = declaration(script(47), 'old_queue_delivered')! + '\nold_queue_delivered alpha "$HOME/reference.jsonl"'
+      if (kind === 'head66' || kind === 'order66') {
+        const source = script(66), name = kind === 'head66' ? 'live_head_only' : 'live_fifo_order'
+        const declared = declaration(source, name)
+        const jq = [...source.matchAll(/jq -se --arg ts "\$\{hold_ts\}" '[\s\S]*? > \/dev\/null \|\| fail '[^']+'/g)]
+        body = declared ? declared + `\n${name}` : jq[kind === 'head66' ? 0 : 1]![0]
+      }
+      if (['withdrawn50', 'restart50', 'fungible50'].includes(kind)) { f.queue = f.queue.filter(r => r.kind === 'accepted' && r.seq === 2); f.hooks = [] }
+    if (kind === 'negative50') {
+        const source = script(50), start = source.indexOf('# Durable and held:')
+        body = (declaration(source, 'expect_undispatched') ?? '') + '\n' + source.slice(start, source.indexOf('[[ "$(ev hooks', start))
+      }
+      if (['withdrawn50', 'restart50', 'fungible50'].includes(kind)) {
+        const source = script(50)
+        let start: number, end: number
+        if (kind === 'restart50') {
+          const at = source.indexOf('expect_kind "AC3: after the restart"')
+          start = source.lastIndexOf('expect_undispatched "AC3: after the restart"', at)
+          if (start < 0) start = source.lastIndexOf('for kind in fixed sent delivered', at)
+          end = source.indexOf('\ndone', at) + 5
+        } else {
+          const at = source.indexOf(`expect_kind "${kind === 'withdrawn50' ? 'AC5' : 'fungible'}: withdrawn seq`)
+          start = source.lastIndexOf('for seq in "${WITHDRAWN_SEQS[@]}"', at)
+          end = source.indexOf('\ndone', at) + 5
+        }
+        body = (declaration(source, 'expect_undispatched') ?? '') + '\n' + source.slice(start, end)
+      }
+      if (kind === 'completed65') body = declaration(readFileSync(join(import.meta.dir, 'integration/lib/shared-channel-recovery.sh'), 'utf8'), 'delivered_original')! + '\ndelivered_original p 1.001'
+      if (kind === 'drained50') {
+        const source = script(50)
+        body = [declaration(source, 'alpha_drained'), declaration(source, 'expect_drained')].filter(Boolean).join('\n') + '\nexpect_drained fixture'
+      }
+      if (kind === 'pending67') {
+        writeFileSync(join(root, 'restoration-case-live.jsonl'), readFileSync(path))
+        writeFileSync(join(root, 'restoration-queue-before.jsonl'), JSON.stringify(f.queue[0]) + '\n')
+        writeFileSync(join(root, 'restoration-completed-before.jsonl'), '')
+        body = declaration(script(67), 'restoration_pending_preserved')! + '\nrestoration_pending_preserved case'
+      }
+      expect(body).not.toContain('undefined')
+      const result = spawnSync('/bin/bash', ['-c', `set -eu
+SCENARIO_FIXTURES=fixtures; ALPHA_KEY=alpha; ALPHA_JOURNAL="$HOME/queue.jsonl"; EVIDENCE="$HOME"; LOG=unused; CASE=case; RECORD_WAIT_S=1; TURN_WAIT_S=1
+declare -A SNAP=([p]="$HOME/queue.jsonl" [alpha]="$HOME/queue.jsonl") KEY=([p]=alpha) LABEL=([alpha]=alpha)
+head_ts=1.001; tail_ts=2.001; hold_ts=1.001; restore_queue_ts=1.001; restore_queue_text=item-1; HUMAN=HUMAN; A=CROOM
+AC2_SEQS=(2); AC2_MID_SEQ=2; WITHDRAWN_SEQS=(2); DUP_SEQ=2
+snapshot() { :; }; drain() { :; }; retained_queue_keys() { :; }
+fail() { exit 7; }; wait_until() { shift 2; "$@" || exit 7; }
+bun() { [[ "$2" == worker-scenario && "$5" == '${mode}' ]] || exit 8; ${covered && !okay ? 'return 1' : `printf '${covered ? 'covered' : 'legacy'}'`}; }
+ev() { if [[ "$1" == drained ]]; then return 0; fi; shift; jq -sr --argjson s "$2" --arg k "$3" '[.[]|select(.seq==$s and .kind==$k)]|length' "$1"; }
+expect_kind() { local n; n=$(ev count "$ALPHA_JOURNAL" "$2" "$3"); [[ "$n" == "$4" ]] || fail; }
+shared_queue_receipts() { printf '{"complete":false,"incomplete":1,"first_incomplete":[{"seq":1,"receipted_parts":0}]}'; }
+${body}`], { encoding: 'utf8', timeout: 2000, env: hostSafeChildEnv(root, { tools: ['jq', 'cat'] }) })
+      expect({ kind, covered, mutation, passed: result.status === 0, stderr: result.stderr }).toEqual({ kind, covered, mutation,
+        passed: mutation === 'valid', stderr: '' })
+      expect(result.status).not.toBe(8)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  }
+  for (const kind of ['head46', 'order47', 'head66', 'order66', 'negative50', 'withdrawn50', 'restart50', 'fungible50', 'completed65', 'drained50', 'pending67']) {
+    for (const covered of [false, true]) {
+      test(`${kind}: ${covered ? 'covered' : 'legacy'} valid history`, () => check(kind, covered, 'valid'))
+      if (!['completed65', 'drained50'].includes(kind)) test(`${kind}: ${covered ? 'covered' : 'legacy'} early/overtaking negative`, () => check(kind, covered, 'early'))
+    }
+    if (kind.startsWith('order')) test(`${kind}: covered rejects custody before predecessor receipt/control`, () => check(kind, true, 'before-control'))
+    if (kind.startsWith('head')) test(`${kind}: covered refuses a head already released by its control`, () => check(kind, true, 'released-head'))
+    if (kind.startsWith('order')) test(`${kind}: covered requires its recorded Stop`, () => check(kind, true, 'missing-stop'))
+    if (['head46', 'head66', 'order47', 'order66', 'completed65', 'drained50'].includes(kind)) {
+      test(`${kind}: covered rejects a foreign delivery request`, () => check(kind, true, 'foreign-request'))
+      test(`${kind}: covered rejects foreign take-in`, () => check(kind, true, 'foreign-take'))
+      if (!kind.startsWith('head')) test(`${kind}: covered rejects missing receipt`, () => check(kind, true, 'missing-receipt'))
+    }
+  }
 })

@@ -27,7 +27,9 @@ for performed in true false; do
     connected="$(count_log "$(session_connected "$(persona_ref "${NAME[p]}")")")"
     crash
     start
+    RECOVERY_PHASE12_RECONNECT_WAIT=1
     wait_for_count "$(session_connected "$(persona_ref "${NAME[p]}")")" "$((connected + 1))" "${START_WAIT_S}" 'restarted worker did not reconnect'
+    RECOVERY_PHASE12_RECONNECT_WAIT=0
     wait_until 30 'restart did not attempt the saved own-post lookup' has_record_after \
         "${OP_MARK}" fault "label=${LABEL[p]}" method=conversations.history outcome=hang
     # First successful queue load releases the durable Post Hold as recovered
@@ -109,12 +111,20 @@ cron_sender="$(shared_cron_identity "${EVIDENCE}/fifo-crontab" "${cron_prompt}")
 injected p cron "${cron_sender}" "${cron_text}"
 : > "${SLACK_STATE_DIR}/crontab"
 snapshot p
+live_head_only() {
+    local route
+    route="$(bun "${SCENARIO_FIXTURES}/stub-submission-audit.ts" worker-scenario "${KEY[p]}" "${SNAP[p]}" held "${hold_ts}" - 7)" || return 1
+    [[ "${route}" != covered ]] || return 0
+    [[ "${route}" == legacy ]] || return 1
 jq -se --arg ts "${hold_ts}" '
   . as $rows | (map(select(.kind=="accepted" and .ts==$ts))[0].seq) as $head |
   $head!=null and any($rows[]; .kind=="sent" and .seq==$head) and
   ([.[]|select(.kind=="accepted" and (has("compact")|not) and .seq>=$head and (has("reminder_for")|not))]|length)==7 and
   all($rows[]; ((.kind=="sent" or .kind=="delivered") and .seq>$head)|not)
 ' "${SNAP[p]}" > /dev/null || fail 'later source overtook the unanswered-post head before its receipt'
+}
+live_head_only || fail 'later source overtook the unanswered-post head before its receipt'
+
 for _receipt_number in 1 2 3 4 5 6 7; do
     shared_stub_permission receipt "${WORK[p]}" "${KEY[p]}" > /dev/null
 done
@@ -124,8 +134,14 @@ shared_wait_own_post_state "${KEY[p]}" "${OP_ID}" "${OP_CHANNEL}" "${OP_STAMP}" 
 # The successful receipts above precede any Slack answer, independently of
 # tu's precise 3-second measurement. Snapshots sort by seq, so array order is
 # not execution evidence. Compare each predecessor's last durable receipt time
-# with the next original's first send time; the common receipt audit verifies
+# with the next original's first dispatch (covered also checks worker receipt
+# and the manual Stop control); the common receipt audit verifies
 # those receipts against the actual session transcript.
+live_fifo_order() {
+    local route
+    route="$(bun "${SCENARIO_FIXTURES}/stub-submission-audit.ts" worker-scenario "${KEY[p]}" "${SNAP[p]}" fifo "${hold_ts}" 7)" || return 1
+    [[ "${route}" != covered ]] || return 0
+    [[ "${route}" == legacy ]] || return 1
 jq -se --arg ts "${hold_ts}" '
   . as $rows | (map(select(.kind=="accepted" and .ts==$ts))[0].seq) as $head |
   [ .[]|select(.kind=="accepted" and (has("compact")|not) and .seq >= $head and (has("reminder_for")|not))|.seq ] as $seqs |
@@ -134,6 +150,9 @@ jq -se --arg ts "${hold_ts}" '
     ([$rows[]|select(.kind=="sent" and .seq==$seqs[$i])|.at]|min) as $sent |
     $done!=null and $sent!=null and $done<=$sent)
 ' "${SNAP[p]}" > /dev/null || fail 'all-source FIFO receipt/send order violated'
+}
+live_fifo_order || fail 'all-source FIFO receipt/send order violated'
+
 connected="$(count_log "$(session_connected "$(persona_ref "${NAME[p]}")")")"
 crash
 start

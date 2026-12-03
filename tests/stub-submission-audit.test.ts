@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
-import { auditSubmissions, formatSubmissionIssues, fixtureEvidenceRow, pairReceipt, textHash, type HookRecord, type QueueRow } from './integration/fixtures/stub-submission-audit.ts'
+import { observeHeldResults, scenarioFailureEvidence, coveredScenarioAssertion, coveredReceiptPart, workerTypedPart, auditSubmissions, formatSubmissionIssues, fixtureEvidenceRow, pairReceipt, textHash, type HookRecord, type QueueRow } from './integration/fixtures/stub-submission-audit.ts'
+import { createCoveredDelivery } from '../src/covered-delivery.ts'
 import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, APP_TOKEN_PREFIX } from './test-helpers/credentials.ts'
 
 const queue = (n: number): QueueRow[] => Array.from({ length: n }, (_, i) => i + 1).flatMap(seq => [
@@ -119,3 +120,239 @@ test.each([BOT_TOKEN_PREFIX, APP_TOKEN_PREFIX])('evidence enum fields redact sho
     for (const field of fields) expect(output[field]).toBe(`invalid:sha256:${textHash(text)}:bytes:${Buffer.byteLength(text)}`)
   }
 })
+
+
+test('covered AD completion cannot release the FIFO head before its worker receipt control', () => {
+  const rows = [...queue(2), { kind: 'submitted', seq: 1, part: 1, instance_id: 'cscb_alpha', session_id: 'session' }, { kind: 'delivered', seq: 1, part: 1 }]
+  const row = { busy_send: 'covered', instance_id: 'cscb_alpha', session_id: 'session' }
+  const held = { ...submitted(1), instance_id: row.instance_id, session_id: row.session_id }
+  // An AD UPS sighting can finish delivery while the stub still holds this turn.
+  expect(pairReceipt(rows, [held], undefined, row)).toEqual(held)
+  expect(pairReceipt(rows, [held, { ...held, command: 'receipt' }, { ...submitted(2), ...row }], undefined, row)?.text_hash).toBe(textHash('item-2'))
+  expect(() => pairReceipt(rows, [{ ...submitted(2), ...row }], undefined, row)).toThrow(/not-yet-released/)
+})
+
+
+const coveredFixture = () => {
+  const row = { busy_send: 'covered', instance_id: 'cscb_alpha', session_id: 'session' }
+  const rows: any[] = [...queue(1).filter(r => r.kind !== 'sent'),
+    { kind: 'submitted', seq: 1, part: 1, attempt: 1, at: 1000, instance_id: row.instance_id, session_id: row.session_id, delivery_request_id: 'request' },
+    { kind: 'delivered', seq: 1, part: 1, at: 1100, receipt: { path: 'agent-director:get-delivery', uuid: 'request' }, ad: { session_id: row.session_id } }]
+  const hook = { ...submitted(1, '1.05'), instance_id: row.instance_id, session_id: row.session_id }
+  return { row, rows, hook, delivered: rows.at(-1) }
+}
+test('covered typed evidence requires its exact worker hash and same AD conversation', () => {
+  const { row, rows, hook } = coveredFixture()
+  expect(workerTypedPart(row, rows, [hook], 1)).toBe(true)
+  for (const hooks of [[], [{ ...hook, text_hash: textHash('other') }], [{ ...hook, session_id: 'foreign' }], [{ ...hook, instance_id: 'cscb_other' }]]) {
+    expect(workerTypedPart(row, rows, hooks, 1)).toBe(false)
+  }
+  expect(workerTypedPart(row, rows.filter(r => r.kind !== 'submitted'), [hook], 1)).toBe(false)
+  expect(workerTypedPart({ ...row, busy_send: undefined }, rows, [hook], 1)).toBe(false)
+  expect(workerTypedPart({ ...row, busy_send: undefined }, queue(1), [], 1)).toBe(true)
+})
+test('covered receipt binds prior intent, part, request, hash, time and session together', () => {
+  const { row, rows, hook, delivered } = coveredFixture()
+  expect(coveredReceiptPart(row, rows, [hook], delivered, 'item-1')).toEqual(hook)
+  for (const hooks of [[], [{ ...hook, text_hash: textHash('other') }], [{ ...hook, session_id: 'foreign' }], [{ ...hook, at: '0.5' }]]) {
+    expect(coveredReceiptPart(row, rows, hooks, delivered, 'item-1')).toBeUndefined()
+  }
+  for (const bad of [{ ...delivered, part: 2 }, { ...delivered, receipt: { ...delivered.receipt, uuid: 'other' } },
+    { ...delivered, at: 999 }, { ...delivered, ad: { session_id: 'foreign' } }]) {
+    expect(coveredReceiptPart(row, rows, [hook], bad, 'item-1')).toBeUndefined()
+  }
+  expect(coveredReceiptPart(row, [...rows, { kind: 'refused', seq: 1, attempt: 1 }], [hook], delivered, 'item-1')).toBeUndefined()
+})
+
+
+test('covered FIFO pairs a current held item past a prior conversation only with its own worker receipt', () => {
+  const row = { busy_send: 'covered', instance_id: 'cscb_alpha', session_id: 'new-session' }
+  const rows = [...queue(2), { kind: 'submitted', seq: 1, part: 1, instance_id: row.instance_id, session_id: 'old-session' },
+    { kind: 'delivered', seq: 1, part: 1 }]
+  const old = { ...submitted(1), instance_id: row.instance_id, session_id: 'old-session' }
+  const held = { ...submitted(2), instance_id: row.instance_id, session_id: row.session_id }
+  expect(pairReceipt(rows, [old, { ...old, command: 'receipt' }, held], undefined, row)).toEqual(held)
+  expect(() => pairReceipt(rows, [old, held], undefined, row)).toThrow(/not-yet-released/)
+  expect(() => pairReceipt(rows, [old, { ...old, command: 'receipt', session_id: 'foreign' }, held], undefined, row)).toThrow(/not-yet-released/)
+})
+
+
+test('F2 covered ordinary history completes before a new manual worker without a fabricated receipt control', () => {
+  const { row: oldRow, rows, hook, delivered } = coveredFixture()
+  const row = { ...oldRow, session_id: 'manual-session' }
+  const held = { ...submitted(2, '2.01'), instance_id: row.instance_id, session_id: row.session_id, event: 'UserPromptSubmit' }
+  const ordinary = { ...hook, event: 'none' }
+  const complete = { ...ordinary, command: 'ordinary-receipt', at: '1.06' }
+  const history = [...rows, ...queue(2).filter(r => r.seq === 2)]
+  expect(pairReceipt(history, [ordinary, complete, held], undefined, row)).toEqual(held)
+  for (const invalid of [[], [{ ...complete, session_id: 'foreign' }], [{ ...complete, text_hash: textHash('wrong') }], [{ ...complete, at: '0.5' }]]) {
+    expect(() => pairReceipt(history, [ordinary, ...invalid, held], undefined, row)).toThrow(/not-yet-released/)
+  }
+  // A sighting from the manual route cannot borrow an ordinary completion.
+  expect(() => pairReceipt(history, [{ ...ordinary, event: 'UserPromptSubmit' }, complete, held], undefined, row)).toThrow(/not-yet-released/)
+  expect(() => pairReceipt(history.filter(r => r !== delivered), [ordinary, complete, held], undefined, row)).toThrow(/not-yet-released/)
+  expect(() => pairReceipt([...history, { ...delivered, receipt: { path: 'agent-director:get-delivery', uuid: 'foreign' } }]
+    .filter(r => r !== delivered), [ordinary, complete, held], undefined, row)).toThrow(/not-yet-released/)
+})
+
+// D1: a real covered producer can acquire Held custody before Stop. That is
+// distinct from handing the successor to the worker before the predecessor.
+async function heldProducer() {
+  const row: any = { busy_send: 'covered', instance_id: 'cscb_probe', session_id: 'same-session', state: 'working' }
+  const rows: any[] = Array.from({ length: 7 }, (_, i) => ({ kind: 'accepted', seq: i + 1,
+    item_id: `item-${i + 1}`, ts: `${i + 1}.000001`, text: `part-${i + 1}`, received_at: 900 }))
+  rows.push({ kind: 'fixed', seq: 1, parts: ['part-1'] },
+    { kind: 'submitted', seq: 1, part: 1, attempt: 1, at: 1000, instance_id: row.instance_id,
+      session_id: row.session_id, caller_uuid: 'caller', delivery_request_id: 'request-1' },
+    { kind: 'delivered', seq: 1, part: 1, at: 1300, receipt: { path: 'agent-director:get-delivery', uuid: 'request-1' }, ad: { session_id: row.session_id } })
+  const hooks: any[] = [{ command: 'submitted', event: 'UserPromptSubmit', instance_id: row.instance_id,
+    session_id: row.session_id, text_hash: textHash('part-1'), at: '1.2' }]
+  const fixed = { kind: 'fixed', seq: 2, parts: ['part-2'] }
+  rows.push(fixed)
+  const item: any = { accepted: rows[1], fixed, records: [], nextAttempt: 1 }, calls: any[] = []
+  let durable: any
+  const client: any = { async getDelivery(pair: any) {
+    return { lookup: durable?.caller_uuid === pair.caller_uuid && durable?.request_id === pair.delivery_request_id ? 'found' : 'unknown', result: durable ?? null }
+  }, async sendKeys(params: any) {
+    calls.push(params)
+    durable = { caller_uuid: params.caller_uuid, request_id: params.delivery_request_id, instance_id: params.instance_id,
+      class: 'held', final: false, resend_safe: false, retry_with: 'none', launch_token: null, reason: 'turn_running' }
+    return durable
+  } }
+  const adapter = createCoveredDelivery({ queue: { callerUuid: () => 'caller', async append(_key: string, r: any) { rows.push(r); item.records.push(r) } } as any, now: () => 1500, log() {} })
+  expect(await adapter.step({ key: 'probe', row, item, part: 1, readRow: async () => row, ready: () => true,
+    client: async () => client, call: async (_verb, run) => run(client), delivered() { throw Error('unexpected delivery') } })).toBe('waiting')
+  expect(calls.map(c => c.send_mode)).toEqual(['wait_turn'])
+  const intent = item.records[0]
+  const results = await observeHeldResults(client, [intent], () => 1600)
+  const check = (mode = 'held') => coveredScenarioAssertion(mode, row, rows, hooks,
+    mode === 'held' ? ['1.000001', '-', '7'] : ['1.000001', '7'], [], results)
+  return { row, rows, hooks, intent, results, check }
+}
+
+test('D1 real producer: exact durable Held successor custody passes the seven-original held proof', async () => {
+  const f = await heldProducer()
+  expect(f.check()).toBe(true)
+  expect(f.hooks).toHaveLength(1)
+  expect(f.rows.filter(r => r.seq === 2 && r.kind === 'delivered')).toHaveLength(0)
+})
+
+test('R9 Held cannot reuse one durable Result for differently hashed successors', async () => {
+  const f = await heldProducer()
+  expect(f.check()).toBe(true)
+  expect(textHash('part-2')).not.toBe(textHash('part-3'))
+  f.rows.push({ kind: 'fixed', seq: 3, parts: ['part-3'] }, { ...f.intent, seq: 3 })
+  expect(f.results).toHaveLength(1)
+  expect(f.check()).toBe(false)
+})
+test('R9 independent callers may use the same request ID with independent Held evidence', async () => {
+  const f = await heldProducer()
+  const other = { ...f.intent, seq: 3, caller_uuid: 'other-caller' }
+  f.rows.push({ kind: 'fixed', seq: 3, parts: ['part-3'] }, other)
+  f.results.push({ ...f.results[0]!, caller_uuid: other.caller_uuid, result: { ...f.results[0]!.result!, caller_uuid: other.caller_uuid } })
+  expect(f.check()).toBe(true)
+})
+
+test.each(['item', 'part', 'caller-case'] as const)('R9 durable observer rejects confirmed pair reuse across %s before any lookup', async owner => {
+  const f = await heldProducer(), calls: unknown[] = []
+  f.intent.caller_uuid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+  const other = { ...f.intent, ...(owner === 'part' ? { part: 2 } : { seq: 3 }),
+    ...(owner === 'caller-case' ? { caller_uuid: f.intent.caller_uuid.toUpperCase() } : {}) }
+  await expect(observeHeldResults({ async getDelivery(pair) { calls.push(pair); return f.results[0] } }, [f.intent, other]))
+    .rejects.toThrow('ambiguous confirmed pair ownership')
+  expect(calls).toEqual([])
+})
+
+test.each(['missing-result', 'unknown', 'wrong-pair', 'foreign', 'not-held', 'refused', 'early', 'duplicate-intent',
+  'take-in', 'handover', 'sent', 'delivered', 'head-receipt', 'duplicate-head', 'wrong-head-hash', 'count'])(
+  'D1 held remains strict: %s', async fault => {
+    const f = await heldProducer(), result = f.results[0]!
+    if (fault === 'missing-result') f.results.length = 0
+    if (fault === 'unknown') result.lookup = 'unknown'
+    if (fault === 'wrong-pair') result.result!.request_id = 'foreign'
+    if (fault === 'foreign') f.intent.instance_id = 'cscb_other'
+    if (fault === 'not-held') result.result!.class = 'queued'
+    if (fault === 'refused') f.rows.push({ kind: 'refused', seq: 2, attempt: 1 })
+    if (fault === 'early') f.intent.at = 999
+    if (fault === 'duplicate-intent') f.rows.push({ ...f.intent })
+    if (fault === 'take-in' || fault === 'handover') f.hooks.push({ ...f.hooks[0], command: fault === 'take-in' ? 'submitted' : 'covered-take-in', text_hash: textHash('part-2'), at: '1.6' })
+    if (fault === 'sent' || fault === 'delivered') f.rows.push({ kind: fault, seq: 2, part: 1, at: 1600 })
+    if (fault === 'head-receipt') f.hooks.push({ ...f.hooks[0], command: 'receipt' })
+    if (fault === 'duplicate-head') f.hooks.push({ ...f.hooks[0] })
+    if (fault === 'wrong-head-hash') f.hooks[0].text_hash = textHash('wrong')
+    if (fault === 'count') f.rows.pop() // remove the successor intent first, then an acceptance
+    if (fault === 'count') f.rows.splice(f.rows.findIndex(r => r.kind === 'accepted' && r.seq === 7), 1)
+    expect(f.check()).toBe(false)
+  })
+
+test.each(['missing-result', 'take-in', 'count'])( 'covered worker-scenario names the safe failure reason: %s', async fault => {
+  const f = await heldProducer()
+  if (fault === 'missing-result') f.results.length = 0
+  if (fault === 'take-in') f.hooks.push({ ...f.hooks[0], text_hash: textHash('part-2') })
+  if (fault === 'count') f.rows.splice(f.rows.findIndex(r => r.kind === 'accepted' && r.seq === 7), 1)
+  let reason = ''
+  expect(coveredScenarioAssertion('held', f.row, f.rows, f.hooks, ['1.000001', '-', '7'], [], f.results, r => { reason = r })).toBe(false)
+  expect(reason).toBe(fault === 'missing-result' ? 'successor-intent' : fault === 'take-in' ? 'overtake' : 'count/head-binding')
+  const output = JSON.stringify(scenarioFailureEvidence(reason, f.row, f.rows, f.hooks, f.results))
+  expect(output).not.toContain('part-1'); expect(output).not.toContain('request-1')
+  expect(output).toContain(textHash('part-1'))
+  assertNoLeak(output)
+})
+test('read-instability is distinct and arbitrary evidence payloads cannot leak', () => {
+  const secret = fakeToken(BOT_TOKEN_PREFIX, 'scenario-evidence')
+  const output = JSON.stringify(scenarioFailureEvidence('read-instability', { instance_id: secret, session_id: secret },
+    [{ kind: secret, text: secret }], [{ command: secret, text_hash: secret }], [{ caller_uuid: secret,
+      delivery_request_id: secret, at: 1, lookup: secret, result: { class: secret, final: false, resend_safe: false } }]))
+  expect(output).toContain('read-instability')
+  assertNoLeak(output)
+})
+
+function completeProducer(f: Awaited<ReturnType<typeof heldProducer>>) {
+  f.hooks.push({ ...f.hooks[0], command: 'receipt', event: 'Stop', at: '2.0' })
+  for (let seq = 2; seq <= 7; seq++) {
+    const at = 2000 + (seq - 2) * 1000
+    if (seq !== 2) f.rows.push({ kind: 'fixed', seq, parts: [`part-${seq}`] }, { ...f.intent, seq, at, delivery_request_id: `request-${seq}` })
+    const intent = f.rows.find(r => r.kind === 'submitted' && r.seq === seq)
+    f.rows.push({ kind: 'delivered', seq, part: 1, at: at + 200, receipt: { path: 'agent-director:get-delivery', uuid: intent.delivery_request_id }, ad: { session_id: f.row.session_id } })
+    const take = { ...f.hooks[0], text_hash: textHash(`part-${seq}`), at: String((at + 100) / 1000) }
+    f.hooks.push({ ...take, command: 'covered-take-in', event: 'FileChanged' }, take,
+      { ...take, command: 'receipt', event: 'Stop', at: String((at + 900) / 1000) })
+  }
+}
+test('D1 same-session FIFO compares actual worker take-in with predecessor receipt and Stop, allowing earlier intent', async () => {
+  const f = await heldProducer(); completeProducer(f)
+  expect(f.check('fifo')).toBe(true)
+})
+test.each(['item', 'part', 'caller-case'] as const)('R9 FIFO rejects confirmed pair reuse across %s despite complete worker evidence', async owner => {
+  const f = await heldProducer(); completeProducer(f)
+  f.intent.caller_uuid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+  if (owner === 'part') {
+    f.rows.find(r => r.seq === 2 && r.kind === 'fixed')!.parts.push('part-2-extra')
+    const intent = { ...f.intent, part: 2, delivery_request_id: 'request-2-extra' }
+    f.rows.push(intent, { kind: 'delivered', seq: 2, part: 2, at: 2500,
+      receipt: { path: 'agent-director:get-delivery', uuid: intent.delivery_request_id }, ad: { session_id: f.row.session_id } })
+    const take = { ...f.hooks[0], text_hash: textHash('part-2-extra'), at: '2.4' }
+    f.hooks.push(take, { ...take, command: 'receipt', event: 'Stop', at: '2.6' })
+  }
+  expect(f.check('fifo')).toBe(true)
+  const seq = owner === 'part' ? 2 : 3, part = owner === 'part' ? 2 : 1
+  const other = f.rows.find(r => r.kind === 'submitted' && r.seq === seq && r.part === part)!
+  other.caller_uuid = f.intent.caller_uuid; other.delivery_request_id = f.intent.delivery_request_id
+  if (owner === 'caller-case') other.caller_uuid = other.caller_uuid.toUpperCase()
+  f.rows.find(r => r.kind === 'delivered' && r.seq === seq && r.part === part)!.receipt.uuid = f.intent.delivery_request_id
+  expect(f.check('fifo')).toBe(false)
+})
+test.each(['take-in', 'handover', 'missing-stop', 'missing-receipt', 'duplicate', 'wrong-hash', 'refused', 'wrong-pair'])(
+  'D1 FIFO rejects %s even with a later delivered record', async fault => {
+    const f = await heldProducer(); completeProducer(f)
+    const tailHash = textHash('part-2')
+    if (fault === 'take-in') f.hooks.find(h => h.command === 'submitted' && h.text_hash === tailHash)!.at = '1.9'
+    if (fault === 'handover') f.hooks.find(h => h.command === 'covered-take-in' && h.text_hash === tailHash)!.at = '1.9'
+    if (fault === 'missing-stop') f.hooks.find(h => h.command === 'receipt')!.event = 'none'
+    if (fault === 'missing-receipt') f.hooks.splice(f.hooks.findIndex(h => h.command === 'receipt'), 1)
+    if (fault === 'duplicate') f.hooks.push({ ...f.hooks[0] })
+    if (fault === 'wrong-hash') f.hooks.find(h => h.command === 'submitted' && h.text_hash === tailHash)!.text_hash = textHash('wrong')
+    if (fault === 'refused') f.rows.push({ kind: 'refused', seq: 2, attempt: 1 })
+    if (fault === 'wrong-pair') f.rows.find(r => r.kind === 'delivered' && r.seq === 2)!.receipt.uuid = 'wrong'
+    expect(f.check('fifo')).toBe(false)
+  })

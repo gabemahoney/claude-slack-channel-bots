@@ -1479,6 +1479,7 @@ interface EntryContext {
   importAgentDirectorClient(): Promise<Record<string, unknown>>
   /** The value another entry prints for `args` (for an entry that wraps one). */
   entryValue(name: string, args: readonly string[]): Promise<string>
+  readWorkerEvidence(key: string): Promise<import('./stub-submission-audit.ts').WorkerEvidence>
 }
 
 /** One named entry of the printer. */
@@ -5232,6 +5233,8 @@ function sharedCoveredTranscriptPaths(home: string, sessions: ReadonlySet<string
 }
 async function sharedReceiptView(context: EntryContext, key: string, log: string, rows: SharedQueueRecord[],
   readTranscript?: (path: string, logs: string[]) => Promise<string>) {
+  const worker = await context.readWorkerEvidence(key)
+  const { coveredReceiptPart, coveredPartCompletion } = await import('./stub-submission-audit.ts')
   const adapters = {
     parseDeliveryTranscriptRecord: await packageFunction<typeof import('../../../src/delivery-receipt.ts').parseDeliveryTranscriptRecord>(context, 'delivery-receipt.ts', 'parseDeliveryTranscriptRecord'),
     receiptTextMatches: await packageFunction<typeof import('../../../src/delivery-receipt.ts').receiptTextMatches>(context, 'delivery-receipt.ts', 'receiptTextMatches'),
@@ -5317,7 +5320,17 @@ async function sharedReceiptView(context: EntryContext, key: string, log: string
       const matches = rows.filter((r): r is import('../../../src/delivery-queue.ts').DeliveredRecord => r.kind === 'delivered' && r.seq === item.seq && r.part === index + 1)
       if (coveredPart(rows, item.seq, index + 1, matches[0])) {
         const receipt = coveredReceipts.get(`${item.seq}:${index + 1}`)
-        return receipt ? [receipt] : []
+        if (receipt) return [receipt]
+        // A covered part without a bound transcript may still have the
+        // stub's independent request/take-in/receipt proof below.
+        if (worker.row.busy_send !== 'covered') return []
+      }
+      if (worker.row.busy_send === 'covered') {
+        const receipt = matches.find(r => r.at >= item.received_at && coveredPartCompletion(worker.row, rows, worker.hooks, r, text) !== undefined)
+        if (!receipt) return []
+        const take = coveredReceiptPart(worker.row, rows, worker.hooks, receipt, text)!
+        return [{ part: index + 1, at: receipt.at, receipt: receipt.receipt,
+          transcript: { path: 'stub:submitted', offset: 0, uuid: undefined, at: Number(take.at) * 1000, session_id: take.session_id } }]
       }
       const receipt = matches.find(r => r.at >= item.received_at && entries.some(e => e.path === r.receipt.path &&
         e.at >= item.received_at && e.at <= r.at && (r.receipt.uuid ? e.uuid === r.receipt.uuid : e.offset === r.receipt.offset) &&
@@ -5330,7 +5343,7 @@ async function sharedReceiptView(context: EntryContext, key: string, log: string
     })
     return { seq: item.seq, received_at: item.received_at, parts: parts.length, receipted_parts: received.length,
       complete: parts.length > 0 && received.length === parts.length, receipts: received,
-      recent: rows.filter(r => r.seq === item.seq && ['sent', 'refused', 'delivered'].includes(r.kind)).slice(-8).map(r => ({
+      recent: rows.filter(r => r.seq === item.seq && ['sent', 'submitted', 'refused', 'delivered'].includes(r.kind)).slice(-8).map(r => ({
         kind: r.kind, ...('part' in r ? { part: r.part } : {}), ...('attempt' in r ? { attempt: r.attempt } : {}),
         ...('at' in r ? { at: r.at } : {}), ...('send_kind' in r ? { send_kind: r.send_kind } : {}),
       })) }
@@ -6327,6 +6340,10 @@ const context: EntryContext = {
     return await import(Bun.resolveSync('agent-director', join(PKG_DIR, 'src')))
   },
   entryValue,
+  async readWorkerEvidence(key) {
+    const { readWorkerEvidence } = await import('./stub-submission-audit.ts')
+    return readWorkerEvidence(key)
+  },
 }
 
 async function main(argv: readonly string[]): Promise<void> {
