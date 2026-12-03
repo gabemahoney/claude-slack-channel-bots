@@ -50,6 +50,13 @@ try {
   assertBusyFixtureResult(final)
   assert.equal(final.class, 'delivered_confirmed')
   assert.equal(final.launch_token, 'fixture-handover')
+  assert.deepEqual(run(request), final, 'F4 matching repeat after Final must replay the current Result')
+  const changedTarget = [...request]; changedTarget[changedTarget.indexOf('--instance-id') + 1] = 'other'
+  assert.equal(run(changedTarget, 1).err_details.reason, 'id_conflict', 'F4 target conflicts precede passthrough')
+  const changed = [...request]; changed[changed.indexOf('--text') + 1] = 'different bytes'
+  assert.equal(run(changed, 1).err_details.reason, 'id_conflict')
+  assert.deepEqual(run(request), final, 'F4 late original replays the sole owner')
+  assert.equal(JSON.parse(readFileSync(control, 'utf8')).message_count, 1, 'F4 repeats and late original admit one Message')
   for (const field of ['instance_id', 'launch_token', 'wait', 'session_id', 'caller_uuid', 'request_id', 'evidence_kind']) {
     const incomplete = { ...final }; delete incomplete[field]
     assert.throws(() => assertBusyFixtureResult(incomplete), `accepted incomplete ${field}`)
@@ -58,16 +65,18 @@ try {
   const incompleteFinal = { ...final }; delete incompleteFinal.launch_token
   await assert.rejects(() => checkBusyPackedConsumer(root, held, incompleteFinal), /shim Final must pass the production journal validator/)
   console.log('recorded: packed queue/engine accepts complete held/Final and rejects the pre-repair incomplete Final')
-  configure({ ...JSON.parse(readFileSync(control, 'utf8')), lookup: 'unknown' })
+  configure({ instance_id: 'own', busy_send: 'covered', lookup: 'unknown' })
+  assert.equal(run(request, 1).err_name, 'ErrInternal', 'unknown fault precedes admission')
   assert.deepEqual(run(lookup), { lookup: 'unknown', result: null })
-  for (const args of [['get-delivery', '--caller-uuid', 'foreign', '--delivery-request-id', 'request'], request]) {
-    const result = spawnSync(shim, args, { encoding: 'utf8', timeout: 3000 })
-    assert.equal(result.status, 1, 'wrong identity or duplicate submission was accepted')
-  }
+  assert.deepEqual(run(['get-delivery', '--caller-uuid', 'foreign', '--delivery-request-id', 'request']), { lookup: 'unknown', result: null })
+  assert.equal(run(request).class, 'held', 'same-pair repeat must be idempotent')
+  assert.equal(run(lookup).result.class, 'delivered_confirmed', 'repeat must make its pair findable')
+  assert.equal(run(changed, 1).err_details.reason, 'id_conflict')
+  assert.equal(JSON.parse(readFileSync(control, 'utf8')).message_count, 1)
   const calls = readFileSync(join(root, 'agent-director-shim.log'), 'utf8').trimEnd().split('\n')
-  assert.equal(calls.length, 13)
+  assert.equal(calls.length, 20)
   assert(calls.every(line => line.startsWith('call\t')))
-  console.log('recorded: busy-send shim controls passed (scope, absent/not_covered, fresh-get barrier, no raw keys, held/final/unknown, wrong ID and duplicate negatives)')
+  console.log('recorded: busy-send shim controls passed (scope, absent/not_covered, fresh-get barrier, no raw keys, held/final/unknown, same-pair repeat, foreign pair and changed-byte controls)')
   // Covered waiting get rows, like legacy waiting rows, omit launch identity.
   const legacyRow = { instance_id: 'own', state: 'waiting', session_id: 'legacy-session', agent: 'claude',
     cwd: root, relay_mode: 'on', labels: { tag_prompt: '1' }, jsonl_path: join(root, 'legacy-transcript.jsonl') }
@@ -91,9 +100,9 @@ try {
     assert(result.status === 0 || result.status === 1, result.stderr)
     return JSON.parse(result.status === 0 ? result.stdout : result.stderr)
   }
-  for (const mode of ['fallback', 'covered', 'unknown']) {
+  for (const mode of ['fallback', 'covered', 'unknown', 'unknown_bound']) {
     configure({ instance_id: 'own', busy_send: 'covered',
-      send: mode === 'fallback' ? 'agent_not_covered' : 'held', lookup: mode === 'unknown' ? 'unknown' : 'final' })
+      send: mode === 'fallback' ? 'agent_not_covered' : 'held', lookup: mode.startsWith('unknown') ? mode : 'final' })
     writeFileSync(legacyRow.jsonl_path, '')
     await checkBusyShimConsumer(root, mode, invoke)
   }

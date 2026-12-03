@@ -70,7 +70,7 @@ After a removal, rename or path change, or a start whose clean-up could not end 
 Accepted messages remain queued. For an uncovered instance the health check normally reconnects it within 3–5 minutes; covered instances with a matching client and agent-director 0.19.0 or later reconnect by conditional pause and resume. Unsupported clients ask a human to restart the persona. With `session_restart_delay` set to `0`, a *Not connected* notice reports the disconnection. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-bot-alive-but-silently-unresponsive-mcp-disconnected).
 
 **Delivery is blocked or its hand-over is unconfirmed**
-Keep the queue and read `server.log`; covered delivery holds unknown outcomes without resending, and the pinned client needs a matching busy-send client for covered instances. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-is-blocked-or-its-hand-over-is-unconfirmed).
+Keep the queue and read `server.log`; after five bounded repeats of the identical caller/request pair, covered delivery holds an unknown outcome and continues lookups. The pinned client needs a matching busy-send client for covered instances. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-is-blocked-or-its-hand-over-is-unconfirmed).
 
 **Recovery is unconfirmed**
 Automatic reconnect checks have stopped after an uncertain resume. The persona may already be connected; keep the queue and check `server.log` before restarting it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-recovery-is-unconfirmed).

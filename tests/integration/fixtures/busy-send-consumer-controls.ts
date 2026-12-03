@@ -1,7 +1,7 @@
 /** Cheap real queue/engine consumer of the shim's actual Results. In CI this
  * imports the installed tarball via CSCB_PKG_DIR. No native process or Slack. */
 import assert from 'node:assert/strict'
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 export async function checkBusyPackedConsumer(root: string, held: any, final: any) {
   const pkg = process.env.CSCB_PKG_DIR ?? resolve(import.meta.dir, '../../..')
@@ -41,9 +41,11 @@ export async function checkBusyShimConsumer(root: string, mode: string, invoke: 
   const pkg = process.env.CSCB_PKG_DIR ?? resolve(import.meta.dir, '../../..')
   const { createDeliveryQueue } = await import(join(pkg, 'src/delivery-queue.ts'))
   const { createDeliveryEngines, createDeliveryLifecycle } = await import(join(pkg, 'src/delivery-engine.ts'))
-  const { ErrCantSend, ErrUnknownErrorName } = await import(join(pkg, 'src/agent-director-errors.ts'))
+  const { NOT_NOW_RETRY_MS } = await import(join(pkg, 'src/delivery-constants.ts'))
+  const { COVERED_DELIVERY_RETRY_MS } = await import(join(pkg, 'src/covered-delivery.ts'))
+  const { ErrCantSend, ErrUnknownErrorName, ErrInternal } = await import(join(pkg, 'src/agent-director-errors.ts'))
   let now = 1000, coveredSends = 0, lookups = 0, completions = 0, composer = ''
-  const rawCalls: any[] = []
+  const rawCalls: any[] = [], coveredCalls: any[] = [], notices: string[] = [], errors: unknown[] = []
   const clock = { now: () => now, setTimeout: () => 0, clearTimeout: () => {} }
   const queue = createDeliveryQueue({ stateDir: join(root, `shim-consumer-${mode}`), now: clock.now })
   await queue.start()
@@ -51,9 +53,10 @@ export async function checkBusyShimConsumer(root: string, mode: string, invoke: 
     get: async (params: any) => invoke('get', params),
     sendKeys: async (params: any) => {
       const reply = invoke('send-keys', params)
-      if (params.send_mode) coveredSends++
+      if (params.send_mode) { coveredSends++; coveredCalls.push(params) }
       else rawCalls.push(params)
       if (reply.err_name) {
+        if (reply.err_name === 'ErrInternal') throw new ErrInternal('send-keys', reply.err_name, reply.err_description)
         assert.equal(reply.err_name, 'ErrCantSend')
         throw ErrCantSend ? new ErrCantSend('send-keys', reply.err_name, reply.err_description, reply.err_details)
           : new ErrUnknownErrorName(reply.err_name, { status: 'error', ...reply })
@@ -74,6 +77,8 @@ export async function checkBusyShimConsumer(root: string, mode: string, invoke: 
     prepare: async () => { throw new Error('missing fixed fixture') }, reconnect: async () => { throw new Error('unexpected reconnect') },
     isRestartPendingOrActive: () => false, scheduleRestart: () => { throw new Error('unexpected restart') },
     onEvent: (event: any) => { if (event.type === 'item-delivered') completions++ },
+    onCoveredBlocked: (_key: string, reason: string) => notices.push(reason),
+    onError: (_key: string, error: unknown) => errors.push(error),
   })
   try {
     const text = `shim ${mode}\nexact 🙂 bytes`
@@ -82,11 +87,31 @@ export async function checkBusyShimConsumer(root: string, mode: string, invoke: 
     await queue.append('fixture', { v: 1, kind: 'fixed', seq: accepted.seq, parts: [text] })
     await engine.tick('fixture')
     assert.equal(coveredSends, 1, `${mode}: shim-covered legacy waiting row never reached custody send`)
-    for (let i = 0; i < 6; i++) { now += 1000; await engine.tick('fixture') }
+    if (mode === 'unknown_bound') {
+      now += 1000; await engine.tick('fixture')
+      assert.equal(notices.length, 0)
+      for (const delay of NOT_NOW_RETRY_MS) { now += delay; await engine.tick('fixture') }
+      assert.equal(coveredSends, 6)
+      assert.equal(notices.length, 1)
+      const before = lookups
+      for (let i = 0; i < 2; i++) { now += COVERED_DELIVERY_RETRY_MS; await engine.tick('fixture') }
+      assert.equal(lookups, before + 2)
+      assert.equal(notices.length, 1)
+      assert.equal(errors.filter(e => e instanceof Error && e.message.includes('repeat limit')).length, 1)
+    } else for (let i = 0; i < 6; i++) { now += 1000; await engine.tick('fixture') }
     const item = queue.item('fixture', accepted.seq)
-    assert.equal(item.delivered, mode !== 'unknown', `${mode}: shim response did not reach expected completion`)
-    assert.equal(completions, mode === 'unknown' ? 0 : 1)
-    assert.equal(coveredSends, 1, `${mode}: duplicate custody send`)
+    assert.equal(item.delivered, mode !== 'unknown_bound', `${mode}: shim response did not reach expected completion`)
+    assert.equal(completions, mode === 'unknown_bound' ? 0 : 1)
+    assert.equal(coveredSends, mode === 'unknown_bound' ? 6 : mode === 'unknown' ? 2 : 1, `${mode}: wrong repeat count`)
+    for (const call of coveredCalls) assert.deepEqual(call, coveredCalls[0], 'repeat changed pair, target or text')
+    if (mode !== 'unknown_bound') assert.deepEqual(notices, [])
+    if (mode !== 'fallback') {
+      const custody = JSON.parse(readFileSync(join(root, 'agent-director-busy-send.json'), 'utf8'))
+      assert.equal(custody.message_count ?? 0, mode === 'unknown_bound' ? 0 : 1)
+      assert.equal(Object.keys(custody.pairs ?? {}).length, mode === 'unknown_bound' ? 0 : 1)
+      assert.equal(item.records.filter((r: any) => r.kind === 'submitted').length, 1)
+      assert(!item.records.some((r: any) => ['refused', 'submission-blocked', 'sent'].includes(r.kind)))
+    }
     if (mode === 'fallback') {
       assert.deepEqual(rawCalls.map(call => call.no_enter ? 'text' : call.key), ['text', 'Enter'])
       assert.equal(rawCalls[0].text, text)

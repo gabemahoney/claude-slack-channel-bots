@@ -26,7 +26,7 @@ import { auditReceipts, deliveryFailureEvidence, jsonLines, readTranscripts, rec
 import { ADMISSION_ROW_MAX_REQUESTS, checkAc76Admission, connectionVersion, projectAdmissionRow, type AdmissionAdapters, type AdmissionOptions } from './integration/fixtures/ac76-admission.ts'
 import { runFixture, runRealSlice, runTest33Slice, SITE_SLICES, type RealSlice, type Site, type Test33Leg, type Test33Result } from './test-helpers/test33-receipt-boundary.ts'
 
-const coveredProofContracts = { refusalRetryMs: NOT_NOW_RETRY_MS, lookupRetryMs: COVERED_DELIVERY_RETRY_MS,
+const coveredProofContracts = { refusalRetryMs: NOT_NOW_RETRY_MS,
   postedBlockedNotice: (persona: {key:string;name:string}) => formatPersonaNotice(persona,buildCoveredDeliveryBlockedNotice(persona)) }
 
 const cleanups: (() => Promise<void>)[] = []
@@ -897,7 +897,7 @@ for (const script of [33, 35, 36, 37, 104]) {
     }
     expect(rules).toEqual(want[script]!)
     if (covered) {
-      const modes: Record<number, string[]> = { 33: ['covered-lost-reply-proof','covered-refusal-proof','covered-reset-proof','covered-hold-proof'],
+      const modes: Record<number, string[]> = { 33: ['covered-lost-reply-proof','covered-refusal-proof','covered-reset-proof','covered-unknown-recovery-proof'],
         35: ['fault'], 36: ['covered-crash-proof'], 37: ['covered-hold-window'], 104: ['covered-lost-reply-proof'] }
       for (const mode of modes[script]!) expect(r.requests.some(r => r[0] === 'assertion' && r[1] === mode)).toBe(true)
     }
@@ -1002,35 +1002,89 @@ test('b.it1 verb reader send-fault ignores a global value spelling send-keys',as
   expect(()=>assertCoveredSendFault(h.journal,[decoy],[h.fault('unknown-typed')],'cscb_alpha')).toThrow('no matching send call')
 })
 
-test.each(['crash','lost-reply','hold'] as const)('b.it1 verb reader %s excludes non-send calls from resend counts',async proof=>{
+function coveredRecoveryVerbFixture() {
+  const h = coveredVerbFixture()
+  const repeat = {...h.send, at: h.lookup.at + NOT_NOW_RETRY_MS[0], pid: 'repeat', ppid: 'new'}
+  const done = {...h.delivered, at: repeat.at + 10}
+  const follow = {kind: 'submitted', seq: 2, part: 1, attempt: 2, at: done.at + 1,
+    instance_id: 'cscb_alpha', session_id: 'session', caller_uuid: 'caller', delivery_request_id: 'follow'}
+  const journal: any[] = [...h.journal.slice(0, 2), done, follow, {kind: 'fixed', seq: 2, parts: ['follow-up']},
+    {...done, seq: 2, at: done.at + 20, receipt: {...done.receipt, uuid: 'follow'}}]
+  return {...h, repeat, done, follow, journal, calls: [h.send, h.lookup, repeat]}
+}
+
+test.each(['complete', 'no-repeat', 'different-pair', 'new-id', 'other-instance', 'different-bytes',
+  'lookup-after-repeat', 'no-lookup', 'duplicate-delivery', 'wrong-receipt', 'blocked-notice', 'follow-out-of-order', 'fault-not-consumed', 'observed-hold'])(
+  'b.b7m unknown recovery evidence: %s', async mode => {
+    const m = await import('./integration/fixtures/real-case-assertions.ts') as any, h = coveredRecoveryVerbFixture()
+    const calls = structuredClone(h.calls), journal = structuredClone(h.journal)
+    const faults = mode === 'fault-not-consumed' ? [] : [h.fault('unknown-untyped')]
+    const notice = {event:'api',method:'chat.postMessage',label:'alpha',ts:new Date(12000).toISOString(),
+      response_ts:'12.000001',text:coveredProofContracts.postedBlockedNotice({key:'alpha',name:'alpha'})}
+    if (mode === 'no-repeat') calls.pop()
+    if (mode === 'different-pair') calls[2]!.words = calls[2]!.words.map(w => w === 'caller' ? 'foreign' : w)
+    if (mode === 'new-id') calls[2]!.words = calls[2]!.words.map(w => w === 'pair' ? 'different' : w)
+    if (mode === 'other-instance') calls[2]!.words = calls[2]!.words.map(w => w === 'cscb_alpha' ? 'foreign' : w)
+    if (mode === 'different-bytes') calls[2]!.words = calls[2]!.words.map(w => w === h.text ? 'changed' : w)
+    if (mode === 'lookup-after-repeat') calls.reverse()
+    if (mode === 'no-lookup') calls.splice(1, 1)
+    if (mode === 'duplicate-delivery') journal.push({...h.done})
+    if (mode === 'wrong-receipt') journal.find(r=>r.kind==='delivered')!.receipt!.uuid = 'other'
+    if (mode === 'follow-out-of-order') journal.find(r=>r.kind==='delivered' && r.seq===2)!.at = h.done.at - 1
+    if (mode === 'observed-hold') {
+      calls.pop(); journal.splice(0, journal.length, ...h.journal.filter(r=>r.kind!=='delivered' && r.seq===1))
+      calls.push(...[1,2].map(n=>({...h.lookup,at:h.lookup.at+n*COVERED_DELIVERY_RETRY_MS})))
+    }
+    const run=()=> m.assertCoveredUnknownRecovery(journal,calls,faults,'cscb_alpha',1,
+      ['blocked-notice','observed-hold'].includes(mode)?[notice]:[],'alpha',coveredProofContracts,2)
+    const errors:Record<string,string> = {'no-repeat':'no same-pair repeat after lookup','different-pair':'changed pair, target or fixed text',
+      'new-id':'changed pair, target or fixed text','other-instance':'changed pair, target or fixed text','different-bytes':'changed pair, target or fixed text',
+      'lookup-after-repeat':'no same-pair repeat after lookup','no-lookup':'no same-pair repeat after lookup',
+      'duplicate-delivery':'exactly one durable AD receipt','wrong-receipt':'durable AD receipt','blocked-notice':'posted a blocked notice',
+      'follow-out-of-order':'follow-up was not delivered after','fault-not-consumed':'fault not consumed','observed-hold':'no same-pair repeat after lookup'}
+    if (mode==='complete') expect(run).not.toThrow()
+    else expect(run).toThrow(errors[mode])
+  },
+)
+
+test.each(['same-pair','second-request'])('b.b7m crash pair ownership: %s',async mode=>{
+  const m=await import('./integration/fixtures/real-case-assertions.ts'),h=coveredRecoveryVerbFixture()
+  if(mode==='second-request') h.calls[2]!.words=h.calls[2]!.words.map(w=>w==='pair'?'second-request':w)
+  const run=()=>m.assertOneCoveredSend(h.journal,h.calls,[h.fault('delay=10000')],'cscb_alpha',11000)
+  if(mode==='same-pair') expect(run).not.toThrow()
+  else expect(run).toThrow('changed pair, target or fixed text')
+})
+
+test.each(['crash','lost-reply','recovery'] as const)('b.it1 verb reader %s excludes non-send calls from resend counts',async proof=>{
   const m=await import('./integration/fixtures/real-case-assertions.ts'), h=coveredVerbFixture()
   const decoy={...h.send,at:14000,pid:'query',words:['--store-path','send-keys','get',...h.send.words.slice(3)]}
   const calls=[h.send,h.lookup,decoy]
-  if(proof==='crash') expect(()=>m.assertCoveredCrash(h.journal,calls,[h.fault('delay=10000')],'cscb_alpha',11000)).not.toThrow()
+  if(proof==='crash') expect(()=>m.assertOneCoveredSend(h.journal,calls,[h.fault('delay=10000')],'cscb_alpha',11000)).not.toThrow()
   if(proof==='lost-reply') expect(()=>m.assertCoveredLostReply(h.journal,calls,[h.fault('unknown-typed')],'cscb_alpha')).not.toThrow()
-  if(proof==='hold') {
-    const notice={event:'api',method:'chat.postMessage',label:'alpha',ts:new Date(12000).toISOString(),response_ts:'12.000001',text:coveredProofContracts.postedBlockedNotice({key:'alpha',name:'alpha'})}
-    const lookups=[0,1,2].map(n=>({...h.lookup,at:12000+n*COVERED_DELIVERY_RETRY_MS}))
-    expect(()=>m.assertCoveredHold(h.journal.slice(0,2),[h.send,decoy,...lookups],[h.fault('unknown-untyped')],'cscb_alpha',1,[notice],'alpha',coveredProofContracts)).not.toThrow()
+  if(proof==='recovery') {
+    const recovery=coveredRecoveryVerbFixture()
+    expect(()=>m.assertCoveredUnknownRecovery(recovery.journal,[...recovery.calls,decoy],[h.fault('unknown-untyped')],
+      'cscb_alpha',1,[],'alpha',coveredProofContracts,2)).not.toThrow()
   }
 })
 
-test.each(['crash','lost-reply','hold'] as const)('b.it1 verb reader %s requires actual pair lookups after global flags',async proof=>{
+test.each(['crash','lost-reply','recovery'] as const)('b.it1 verb reader %s requires actual pair lookups after global flags',async proof=>{
   const m=await import('./integration/fixtures/real-case-assertions.ts'), h=coveredVerbFixture()
   const decoy={...h.lookup,words:['--store-path','get-delivery','get',...h.pair]}
   if(proof==='crash') {
-    expect(()=>m.assertCoveredCrash(h.journal,[h.send,h.lookup],[h.fault('delay=10000')],'cscb_alpha',11000)).not.toThrow()
-    expect(()=>m.assertCoveredCrash(h.journal,[h.send,decoy],[h.fault('delay=10000')],'cscb_alpha',11000)).toThrow('no post-restart pair lookup')
+    expect(()=>m.assertOneCoveredSend(h.journal,[h.send,h.lookup],[h.fault('delay=10000')],'cscb_alpha',11000)).not.toThrow()
+    expect(()=>m.assertOneCoveredSend(h.journal,[h.send,decoy],[h.fault('delay=10000')],'cscb_alpha',11000)).toThrow('no post-restart pair lookup')
   }
   if(proof==='lost-reply') {
     expect(()=>m.assertCoveredLostReply(h.journal,[h.send,h.lookup],[h.fault('unknown-typed')],'cscb_alpha')).not.toThrow()
     expect(()=>m.assertCoveredLostReply(h.journal,[h.send,decoy],[h.fault('unknown-typed')],'cscb_alpha')).toThrow('not recovered by pair lookup')
   }
-  if(proof==='hold') {
-    const notice={event:'api',method:'chat.postMessage',label:'alpha',ts:new Date(12000).toISOString(),response_ts:'12.000001',text:coveredProofContracts.postedBlockedNotice({key:'alpha',name:'alpha'})}
-    const run=(lookup:typeof h.lookup)=>m.assertCoveredHold(h.journal.slice(0,2),[h.send,...[0,1,2].map(n=>({...lookup,at:12000+n*COVERED_DELIVERY_RETRY_MS}))],[h.fault('unknown-untyped')],'cscb_alpha',1,[notice],'alpha',coveredProofContracts)
+  if(proof==='recovery') {
+    const recovery=coveredRecoveryVerbFixture()
+    const run=(lookup:typeof h.lookup)=>m.assertCoveredUnknownRecovery(recovery.journal,[h.send,lookup,recovery.repeat],
+      [h.fault('unknown-untyped')],'cscb_alpha',1,[],'alpha',coveredProofContracts,2)
     expect(()=>run(h.lookup)).not.toThrow()
-    expect(()=>run(decoy)).toThrow('two retry cycles')
+    expect(()=>run(decoy)).toThrow('no same-pair repeat after lookup')
   }
 })
 
@@ -1053,12 +1107,13 @@ test.each(['pause','resume'])('b.it1 verb reader hold-window ignores global %s v
   expect(()=>assertCoveredHoldWindow(calls,'cscb_alpha',1000,5000)).toThrow('inside delivery hold')
 })
 
-test.each(['complete','store-prefix','no-lookup','pre-restart-lookup','old-server-lookup','duplicate-pair','duplicate-text','duplicate-take','legacy-key','no-delivered','wrong-fault-pid'])(
+test.each(['complete','store-prefix','no-lookup','pre-restart-lookup','old-server-lookup','same-pair-repeat','duplicate-pair','duplicate-text','duplicate-take','legacy-key','no-delivered','wrong-fault-pid'])(
   'b.it1 covered-crash-proof: %s', async mode => {
     const h = await coveredReceiptFixture(2), lines = readFileSync(h.shimLog,'utf8').trim().split('\n')
     const pid = lines[0]!.split('\t')[2]
     lines.push(`fault\t1.011\t${mode === 'wrong-fault-pid' ? 'foreign' : pid}\t1\tbun\tsend-keys send_mode=wait_turn delay=10000 1`)
     if (mode !== 'no-lookup') lines.push(`call\t${mode === 'pre-restart-lookup' ? 2 : 12}\tpost-crash\t${mode === 'old-server-lookup' ? 1 : 2}\tbun\tget-delivery --caller-uuid caller --delivery-request-id delivery-1`)
+    if (mode === 'same-pair-repeat') lines.push(lines[0]!.replace(/^call\t[^\t]+\t[^\t]+/, 'call\t12.001\trepeat'))
     if (mode.startsWith('duplicate')) lines.push(lines[0]!.replace('delivery-1',mode === 'duplicate-text' ? 'different' : 'delivery-1').replace(/\t[^\t]+\t1\tbun/, '\tpost-crash\t1\tbun'))
     if (mode === 'legacy-key') lines.push('call\t12\tpost-crash\t1\tbun\tsend-keys --instance-id cscb_alpha --key Enter')
     if (mode === 'duplicate-take') { h.takes.push({...h.takes[0],uuid:'extra'}) }
@@ -1067,7 +1122,7 @@ test.each(['complete','store-prefix','no-lookup','pre-restart-lookup','old-serve
     // The script supplies a wall-clock boundary immediately before restart.
     writeFileSync(h.shimLog,mode==='store-prefix'?prefixedShimCalls(lines.join('\n')+'\n'):lines.join('\n')+'\n'); h.save()
     const r = await runFixture('fixtures/real-case-assertions.ts', ['covered-crash-proof',h.options.stateDir,'alpha',h.shimLog,h.options.stateDir,'0','11000'])
-    expect(r.code).toBe(['complete','store-prefix'].includes(mode) ? 0 : mode === 'no-delivered' ? 75 : 1)
+    expect(r.code).toBe(['complete','store-prefix','duplicate-pair','same-pair-repeat'].includes(mode) ? 0 : mode === 'no-delivered' ? 75 : 1)
   },
 )
 
@@ -1116,32 +1171,42 @@ test.each(['complete','old-session','old-gap','short-gap'])( 'b.it1 covered-rese
   if (mode === 'complete') expect(run).not.toThrow(); else expect(run).toThrow()
 })
 
-test.each(['complete','store-prefix','posted-text-cli','raw-body','altered-text','foreign-label','pre-fault-notice','duplicate-pair','duplicate-text','one-lookup','one-retry','zero-notices','two-notices','delivered','lookups-too-close','second-cycle-resend','second-cycle-notice'])(
-  'b.it1 covered-hold-proof: %s', async mode => {
-    const h = await coveredReceiptFixture(1), log = readFileSync(h.shimLog,'utf8').trim().split('\n'), pid = log[0]!.split('\t')[2]
-    h.rows.splice(h.rows.findIndex(r => r.kind === 'delivered'),mode === 'delivered' ? 0 : 1); h.takes.splice(0)
-    log.push(`fault\t1.011\t${pid}\t1\tbun\tsend-keys send_mode=wait_turn unknown-untyped 1`)
-    log.push('call\t2\tlookup\t1\tbun\tget-delivery --caller-uuid caller --delivery-request-id delivery-1')
-    if (mode !== 'one-lookup') log.push(`call\t${mode === 'lookups-too-close' ? 3 : (2000+COVERED_DELIVERY_RETRY_MS)/1000}\tlookup\t1\tbun\tget-delivery --caller-uuid caller --delivery-request-id delivery-1`)
-    if (!['one-lookup','one-retry'].includes(mode)) log.push(`call\t${(2000+2*COVERED_DELIVERY_RETRY_MS)/1000}\tlookup\t1\tbun\tget-delivery --caller-uuid caller --delivery-request-id delivery-1`)
-    if (mode === 'second-cycle-resend') log.push(log[0]!.replace(/^call\t[^\t]+/,`call\t${(2000+2*COVERED_DELIVERY_RETRY_MS)/1000}`))
-    if (mode.startsWith('duplicate')) log.push(log[0]!.replace('delivery-1',mode === 'duplicate-text' ? 'new-pair' : 'delivery-1'))
-    const notices = join(h.options.stateDir,'slack.jsonl')
-    const persona={key:'alpha',name:'alpha'}, body=buildCoveredDeliveryBlockedNotice(persona)
-    const notice = {event:'api',method:'chat.postMessage',label:mode === 'foreign-label' ? 'other' : 'alpha',
-      ts:new Date(mode === 'pre-fault-notice' ? 1000 : 2000).toISOString(),response_ts:'2.000001',
-      text:mode === 'raw-body' ? body : formatPersonaNotice(persona,body)+(mode === 'altered-text' ? ' changed' : '')}
-    const secondNotice={...notice,ts:new Date(2000+2*COVERED_DELIVERY_RETRY_MS).toISOString()}
-    writeFileSync(notices,(mode === 'zero-notices' ? [] : mode === 'two-notices' ? [notice,notice] : mode === 'second-cycle-notice' ? [notice,secondNotice] : [notice]).map(r=>JSON.stringify(r)).join('\n'))
-    writeFileSync(h.shimLog,mode==='store-prefix'?prefixedShimCalls(log.join('\n')+'\n'):log.join('\n')+'\n');h.save()
-    const args=['covered-hold-proof',h.options.stateDir,'alpha',h.shimLog,h.options.stateDir,'1','0',notices]
-    if(mode === 'posted-text-cli') {
-      // Run the complete CLI, including its package contract loader and native
-      // take-in exclusion. Only relocate the image marker and fixture imports.
-      const fixtures=join(import.meta.dir,'integration/fixtures'), cli=join(h.options.stateDir,'tests/integration/fixtures/hold-proof.ts')
+test.each(['complete','store-prefix','posted-text-cli','no-repeat','different-pair','new-id','other-instance','different-bytes',
+  'duplicate-take','duplicate-delivery','blocked-notice','raw-body','foreign-label','pre-fault-notice','no-receipt','fault-not-consumed','observed-hold'])(
+  'b.b7m covered-unknown-recovery-proof: %s', async mode => {
+    const h=await coveredReceiptFixture(2), log=readFileSync(h.shimLog,'utf8').trim().split('\n')
+    const send=log[0]!, pid=send.split('\t')[2]
+    const repeat=send.replace(/^call\t[^\t]+\t[^\t]+/,'call\t1.014\trepeat')
+    const scoped=[send, ...(mode==='fault-not-consumed'?[]:['fault\t1.011\t'+pid+'\t1\tbun\tsend-keys send_mode=wait_turn unknown-untyped 1']),
+      'call\t1.012\tlookup\t1\tbun\tget-delivery --caller-uuid caller --delivery-request-id delivery-1']
+    if (!['no-repeat','observed-hold'].includes(mode)) scoped.push(
+      mode==='different-pair'?repeat.replace('caller','foreign'):
+      mode==='new-id'?repeat.replace('delivery-1','different'):
+      mode==='other-instance'?repeat.replace('cscb_alpha','cscb_other'):
+      mode==='different-bytes'?repeat.replace('--text ','--text changed'):repeat)
+    scoped.push(...log.slice(1))
+    if(mode==='duplicate-take') h.takes.push({...h.takes[0],uuid:'extra'})
+    if(mode==='duplicate-delivery') h.rows.push({...h.rows.find(r=>r.kind==='delivered')!})
+    if(mode==='no-receipt') h.rows.find(r=>r.kind==='delivered')!.receipt.uuid='wrong'
+    if(mode==='observed-hold') {
+      h.rows.splice(0,h.rows.length,...h.rows.filter(r=>r.seq===1 && r.kind!=='delivered')); h.takes.splice(0)
+      scoped.splice(3)
+      for(const n of [1,2]) scoped.push('call\t'+(1.012+n*COVERED_DELIVERY_RETRY_MS/1000)+'\tlookup\t1\tbun\tget-delivery --caller-uuid caller --delivery-request-id delivery-1')
+    }
+    const notices=join(h.options.stateDir,'slack.jsonl'), persona={key:'alpha',name:'alpha'}, body=buildCoveredDeliveryBlockedNotice(persona)
+    const notice={event:'api',method:'chat.postMessage',label:mode==='foreign-label'?'other':'alpha',
+      ts:new Date(mode==='pre-fault-notice'?1000:1015).toISOString(),response_ts:'1.015',
+      text:mode==='raw-body'?body:formatPersonaNotice(persona,body)}
+    writeFileSync(notices, ['blocked-notice','raw-body','foreign-label','pre-fault-notice','observed-hold'].includes(mode)?JSON.stringify(notice)+'\n':'')
+    writeFileSync(h.shimLog,mode==='store-prefix'?prefixedShimCalls(scoped.join('\n')+'\n'):scoped.join('\n')+'\n');h.save()
+    const args=['covered-unknown-recovery-proof',h.options.stateDir,'alpha',h.shimLog,h.options.stateDir,'1','0',notices]
+    const passes=['complete','store-prefix','posted-text-cli','raw-body','foreign-label','pre-fault-notice'].includes(mode)
+    if(mode==='posted-text-cli') {
+      // Complete CLI with only marker/import relocation; actual package policy
+      // loader, native wrapper parser and shared FIFO receipt audit all run.
+      const fixtures=join(import.meta.dir,'integration/fixtures'),cli=join(h.options.stateDir,'tests/integration/fixtures/recovery-proof.ts')
       const marker=join(h.options.stateDir,'ci-image')
-      mkdirSync(dirname(cli),{recursive:true})
-      mkdirSync(join(h.options.stateDir,'tests/fixtures'),{recursive:true})
+      mkdirSync(dirname(cli),{recursive:true});mkdirSync(join(h.options.stateDir,'tests/fixtures'),{recursive:true})
       writeFileSync(join(h.options.stateDir,'tests/fixtures/claude-covered-versions.ts'),readFileSync(join(import.meta.dir,'fixtures/claude-covered-versions.ts')))
       writeFileSync(marker,'')
       writeFileSync(join(dirname(cli),'transcript-receipts.ts'),readFileSync(join(fixtures,'transcript-receipts.ts'),'utf8')
@@ -1151,15 +1216,15 @@ test.each(['complete','store-prefix','posted-text-cli','raw-body','altered-text'
         .replaceAll("'./busy-proof.ts'",JSON.stringify(join(fixtures,'busy-proof.ts'))))
       const r=Bun.spawnSync([process.execPath,cli,...args],{
         env:hostSafeChildEnv(h.options.stateDir,{extras:{CSCB_PKG_DIR:dirname(import.meta.dir),SLACK_STATE_DIR:h.options.stateDir}}),
-        stdout:'pipe',stderr:'pipe',timeout:3000,
-      })
+        stdout:'pipe',stderr:'pipe',timeout:3000})
       expect({code:r.exitCode,err:r.stderr.toString()}).toEqual({code:0,err:''})
-      expect(r.stdout.toString()).toContain('recorded: covered untyped head held through two lookup cycles, one notice, no resend or delivery')
+      expect(r.stdout.toString()).toContain('covered unknown recovered by same-pair repeat after lookup')
     } else {
       const r=await runFixture('fixtures/real-case-assertions.ts',args)
-      expect(r.code).toBe(['complete','store-prefix'].includes(mode) ? 0 : 1)
-      if(['raw-body','altered-text','foreign-label','pre-fault-notice','second-cycle-notice'].includes(mode))
-        expect(r.err).toEqual(['real-case-assertions: covered hold must post exactly one held notice'])
+      expect({code:r.code,err:r.err}).toMatchObject({code:passes?0:['no-receipt','observed-hold'].includes(mode)?75:1})
+      if(mode==='no-repeat') expect(r.err).toEqual(['real-case-assertions: covered unknown recovery has no same-pair repeat after lookup'])
+      if(mode==='blocked-notice') expect(r.err).toEqual(['real-case-assertions: covered unknown recovery posted a blocked notice'])
+      if(mode==='duplicate-take') expect(r.err).toEqual(['real-case-assertions: covered unknown recovery produced duplicate take-ins'])
     }
   },
 )
@@ -1209,16 +1274,15 @@ test('b.it1 F3 reset honors supplied production retry bounds', async()=>{
   expect(()=>module.assertCoveredReset(rows,[{key:'alpha',session_id:'new',at:39000}],1,'alpha',39000,contract)).toThrow()
 })
 
-test('b.it1 F3 hold honors the supplied posted blocked-notice builder',async()=>{
-  const module=await import('./integration/fixtures/real-case-assertions.ts') as any
-  const intent={kind:'submitted',seq:1,part:1,at:1000,instance_id:'cscb_alpha',session_id:'session',caller_uuid:'caller',delivery_request_id:'pair'}
-  const text='fixed text', fault={at:1002,pid:'send',words:['send-keys','send_mode=wait_turn','unknown-untyped','1']}
-  const calls=[{at:1001,pid:'send',words:['send-keys','--instance-id','cscb_alpha','--send-mode','wait_turn','--text',text,'--caller-uuid','caller','--delivery-request-id','pair']},
-    ...[0,1,2].map(n=>({at:2000+n*COVERED_DELIVERY_RETRY_MS,words:['get-delivery','--caller-uuid','caller','--delivery-request-id','pair']}))]
+test('b.b7m recovery honors the supplied posted blocked-notice builder',async()=>{
+  const module=await import('./integration/fixtures/real-case-assertions.ts'),h=coveredRecoveryVerbFixture()
   const builder=(persona:{key:string;name:string})=>formatPersonaNotice(persona,'fixture-owned blocked notice')
-  const notice={event:'api',method:'chat.postMessage',label:'alpha',ts:new Date(2000).toISOString(),response_ts:'2.000001',text:builder({key:'alpha',name:'alpha'})}
-  expect(()=>module.assertCoveredHold([intent,{kind:'fixed',seq:1,parts:[text]}],calls,[fault],'cscb_alpha',1,[notice],'alpha',
-    {lookupRetryMs:COVERED_DELIVERY_RETRY_MS,postedBlockedNotice:builder})).not.toThrow()
+  const notice={event:'api',method:'chat.postMessage',label:'alpha',ts:new Date(12000).toISOString(),
+    response_ts:'12.000001',text:builder({key:'alpha',name:'alpha'})}
+  const run=(notices:any[])=>module.assertCoveredUnknownRecovery(h.journal,h.calls,[h.fault('unknown-untyped')],
+    'cscb_alpha',1,notices,'alpha',{postedBlockedNotice:builder},2)
+  expect(()=>run([])).not.toThrow()
+  expect(()=>run([notice])).toThrow('posted a blocked notice')
 })
 
 test.each(['complete','pause','resume','foreign','at-release'])( 'b.it1 covered reconnect hold window: %s', async mode => {
@@ -2650,8 +2714,8 @@ test.each(['wrong-item', 'wrong-part', 'wrong-instance', 'wrong-request', 'forei
 
 test('b.it1 replacement crash proof accepts the producer pair after reuse', async () => {
   const h = await replacementReceiptFixture()
-  const { assertCoveredCrash } = await import('./integration/fixtures/real-case-assertions.ts')
-  expect(() => assertCoveredCrash(h.rows(), h.calls, h.faults, 'cscb_alpha', 1020)).not.toThrow()
+  const { assertOneCoveredSend } = await import('./integration/fixtures/real-case-assertions.ts')
+  expect(() => assertOneCoveredSend(h.rows(), h.calls, h.faults, 'cscb_alpha', 1020)).not.toThrow()
 })
 
 test('b.it1 replacement diagnostic retains safe failing-part bindings in the CLI log', async () => {
