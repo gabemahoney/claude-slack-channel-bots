@@ -20,6 +20,9 @@ LAST="${CONFIG}.last-applied"
 LOG="${SLACK_STATE_DIR}/server.log"
 EVIDENCE="${SCENARIO_ROOT}/evidence"
 mkdir -p "${EVIDENCE}"
+# Observe the real client's covered lifecycle calls in this disposable image.
+# This preload never replaces AD, changes its store or initiates a call.
+export BUN_OPTIONS="${BUN_OPTIONS:+${BUN_OPTIONS} }--preload=${FIXTURES}/shared-stub-lifecycle-trace.ts"
 EXPECTED="${EVIDENCE}/expected.jsonl"
 ACKS="${EVIDENCE}/acks"
 NO_ACKS="${EVIDENCE}/no-acks"
@@ -33,6 +36,8 @@ session_connected() {
     matcher "[slack] Session connected: persona $1"
 }
 declare -A NAME KEY WORK CREDS LABEL SNAP MANUAL INPUTS INJECTED RESTART_RELEASED=()
+declare -A RECONNECT_MARK=()
+RECONNECT_ROUND=0
 for who in p q; do
     NAME[${who}]="${SCENARIO_TAG}_${who}"
     KEY[${who}]="$(persona_key "${NAME[${who}]}")"
@@ -208,7 +213,16 @@ injected() {
 }
 receipt() {
     if [[ "${MANUAL[$1]}" == true ]]; then shared_stub_permission receipt "${WORK[$1]}" "${KEY[$1]}" > /dev/null; fi
+    reconnect_after_receipt "$1"
     drain "$1"
+}
+# A manual head can keep startup's covered reconnect deferred until its Stop.
+# Wait only after that release, then use the original strict next receipt.
+reconnect_after_receipt() {
+    local who="$1"
+    if [[ "${MANUAL[${who}]}" == true && -n "${RECONNECT_MARK[${who}]:-}" ]]; then
+        shared_stub_permission reconnect-wait "${WORK[${who}]}" "${KEY[${who}]}" "${RECONNECT_MARK[${who}]}" > /dev/null
+    fi
 }
 delivered_original() {
     local who="$1" ts="$2"
@@ -310,9 +324,16 @@ start() {
     assert_stamps
 }
 crash() {
-    local pid
+    local pid who
     snapshot p
     snapshot q
+    RECONNECT_ROUND=$(( RECONNECT_ROUND + 1 ))
+    for who in p q; do
+        if [[ "${MANUAL[${who}]}" == true ]]; then
+            RECONNECT_MARK[${who}]="${EVIDENCE}/${who}-reconnect-${RECONNECT_ROUND}.jsonl"
+            shared_stub_permission reconnect-mark "${WORK[${who}]}" "${KEY[${who}]}" "${RECONNECT_MARK[${who}]}" > /dev/null
+        fi
+    done
     pid="$(server_pid)"
     [[ "${pid}" == "${SERVER_PID}" ]] || fail 'server identity changed before crash'
     _scenario_pid_ours "${pid}" || fail 'crash target does not belong to scenario'
@@ -360,6 +381,17 @@ repair_modes() {
     done
 }
 on_exit repair_modes
+# Logs are retained by both collectors as test-results/<script>.log. Keep the
+# same safe trace even when a strict receipt fails before its next barrier.
+recovery_lifecycle_observe() {
+    local who
+    for who in p q; do
+        if [[ -n "${RECONNECT_MARK[${who}]:-}" && -f "${RECONNECT_MARK[${who}]}" ]]; then
+            shared_stub_permission reconnect-observe "${WORK[${who}]}" "${KEY[${who}]}" "${RECONNECT_MARK[${who}]}" > /dev/null || true
+        fi
+    done
+}
+on_exit recovery_lifecycle_observe
 
 record_after() {
     local mark="$1" event="$2"; shift 2

@@ -1706,7 +1706,7 @@ const FMK_TEXTS_PATH = join(INTEGRATION_DIR, 'fixtures', 'fmk-texts.ts')
  */
 const CODEX_DELIVERY_PATH = join(TESTS_DIR, 'real-agent', 'codex-delivery.ts')
 const UPGRADE_ENTRY_PATH = join(INTEGRATION_DIR, 'fixtures', 'shared-channel-upgrade-case.ts')
-const IMAGE_GUARDED_TS_PATHS: readonly string[] = [FMK_DRIVER_PATH, STUB_MCP_SESSION_PATH, SWITCH_OVER_PATH, FMK_TEXTS_PATH, CODEX_DELIVERY_PATH, join(INTEGRATION_DIR, 'fixtures', 'displayed-states.ts'), join(INTEGRATION_DIR, 'fixtures', 'shared-stub-permission.ts'), UPGRADE_ENTRY_PATH]
+const IMAGE_GUARDED_TS_PATHS: readonly string[] = [FMK_DRIVER_PATH, STUB_MCP_SESSION_PATH, SWITCH_OVER_PATH, FMK_TEXTS_PATH, CODEX_DELIVERY_PATH, join(INTEGRATION_DIR, 'fixtures', 'displayed-states.ts'), join(INTEGRATION_DIR, 'fixtures', 'shared-stub-permission.ts'), UPGRADE_ENTRY_PATH, join(INTEGRATION_DIR, 'fixtures', 'shared-stub-lifecycle-trace.ts')]
 const CODEX_IMPORT_ONLY_PATHS = ['codex-guards.ts', 'codex-evidence.ts', 'codex-ai.ts', 'codex-gate.ts', 'codex-crash-barrier.ts'].map(name => join(TESTS_DIR, 'real-agent', name))
 // Every non-node static edge is exact and its destination is audited too.
 const CODEX_IMPORT_GRAPH: Record<string, readonly string[]> = {
@@ -2862,7 +2862,7 @@ describe('static audit: the /ci image marker and SCENARIO_ROOT checks come first
     })
 
     test('the audited files: the forced-call driver, the stub’s MCP session, the switch-over fixture, the scenario value printer and the upgrade entry, all present', () => {
-      expect(FILES).toEqual(['fmk-driver.ts', 'stub-mcp-session.ts', 'switch-over.ts', 'fmk-texts.ts', 'codex-delivery.ts', 'displayed-states.ts', 'shared-stub-permission.ts', 'shared-channel-upgrade-case.ts'])
+      expect(FILES).toEqual(['fmk-driver.ts', 'stub-mcp-session.ts', 'switch-over.ts', 'fmk-texts.ts', 'codex-delivery.ts', 'displayed-states.ts', 'shared-stub-permission.ts', 'shared-channel-upgrade-case.ts', 'shared-stub-lifecycle-trace.ts'])
       for (const path of IMAGE_GUARDED_TS_PATHS) expect(existsSync(path)).toBe(true)
     })
 
@@ -4400,6 +4400,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
   // The copied declaration receives its own context; production imports and
   // the preload retain the process HOME, argv, console and clock untouched.
   const context = { env: { HOME: join(scratch, 'home') } as Record<string, string>, argv: [] as string[], lifePid: 123, lifeSession: '$7',
+    procStat: (pid: number): string => `${pid} (fixture) S ${context.lifePid} 0 0`,
     log: (...args: unknown[]) => captured.push(args), now: clock.now, sleep: clock.advance,
     // Drive the real printer entry in-process. Only the process transport is
     // replaced; production queue parsing, merge validation and receipts run.
@@ -4428,8 +4429,9 @@ test('shared registered-hook controls bind the actual row and fail closed withou
     .filter(n => !n.getText(ast).startsWith('const watchdog =')).map(n => n.getText(ast)).join('\n')
   // The imported barrier has separate probe-driven coverage in ended-life.test.ts.
   // Never let this declaration audit query the host's tmux or process table.
-  declarations = declarations.replace("const { captureLiveLife, waitForLifeExit } = await import('./ended-life.ts')",
+  declarations = declarations.replace("const { captureLiveLife, waitForLifeExit, pidAlive } = await import('./ended-life.ts')",
     `const captureLiveLife = row => ({ tmux_session_name: row.tmux_session_name, tmux_session_id: auditContext.lifeSession, tmux_socket: row.tmux_socket ?? null, pid: auditContext.lifePid });
+     const pidAlive = () => true;
      const waitForLifeExit = async life => { if (life.pid !== 123) throw Error('wrong life'); await auditContext.waitLifeExit() };`)
   const native = "await import(import.meta.resolve('agent-director', join(pkg, 'src/agent-director-client.ts')))"
   expect(declarations.split(native)).toHaveLength(2)
@@ -4439,12 +4441,14 @@ test('shared registered-hook controls bind the actual row and fail closed withou
   } } })`).replace("process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots'", JSON.stringify(pkg))
   declarations = declarations.replaceAll('process.env', 'auditContext.env').replaceAll('process.argv', 'auditContext.argv')
     .replaceAll('Bun.spawn(', 'auditContext.spawn(').replaceAll('console.log', 'auditContext.log').replaceAll('Date.now()', 'auditContext.now()').replaceAll('Bun.sleep(', 'auditContext.sleep(')
+    .replaceAll('console.error', 'auditContext.log').replace("readFileSync(`/proc/${r.pid}/stat`, 'utf8')", 'auditContext.procStat(r.pid)')
   declarations += '\nlet auditClient, auditContext; export function setAuditClient(client) { auditClient = client }; export function setAuditContext(context) { auditContext = context }; export { run };\n'
     + 'export function auditFailure() { return { step: failureStep, state: failureState } }\n'
     + 'export function auditMetadata() { return failureMetadata() }\n'
   const path = join(scratch, 'controls.ts'); writeFileSync(path, declarations)
   copyFileSync(join(INTEGRATION_DIR, 'fixtures/stub-claude.sh'), join(scratch, 'stub-claude.sh'))
   copyFileSync(join(INTEGRATION_DIR, 'fixtures/stub-submission-audit.ts'), join(scratch, 'stub-submission-audit.ts'))
+  copyFileSync(join(INTEGRATION_DIR, 'fixtures/shared-stub-lifecycle.ts'), join(scratch, 'shared-stub-lifecycle.ts'))
   const sentinel = /^SENTINEL="([^"\r\n]+)"$/m.exec(readFileSync(join(scratch, 'stub-claude.sh'), 'utf8'))![1]
   const { run, setAuditClient, setAuditContext, auditFailure, auditMetadata } = await import(path)
   setAuditContext(context)
@@ -5100,6 +5104,40 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       reset(); const evidence = await invoke('notice-end'); resumeError = true
       await assert.rejects(invoke('notice-resume', evidence))
       expect(auditMetadata()).toBe(`shared-stub-permission: failure metadata command=notice-resume key=${key} check=resume-call ad_state=ended`)
+    })
+    await check('covered reconnect commands observe the resumed own MCP worker without releasing or resuming', async () => {
+      mkdirSync(join(root, 'evidence'), { recursive: true })
+      const control = join(bin, `stub-claude-hooks.${session}`), mcp = join(bin, `stub-mcp-sessions.${textHash(work)}.jsonl`)
+      const oldMcp = '22222222-2222-4222-8222-222222222222', newMcp = '33333333-3333-4333-8333-333333333333'
+      reset(); row.busy_send = 'covered'; row.state = 'working'
+      writeFileSync(control, `receipt:${receiptHash}\n`); writeFileSync(control + '.cursor', '1\n')
+      writeFileSync(control + '.jsonl', '')
+      writeFileSync(mcp, JSON.stringify({ event: 'connected', session_id: oldMcp, pid: 77 }) + '\n')
+      const evidence = await invoke('reconnect-mark')
+      // The existing receipt command released the retained head exactly once.
+      const commands = `receipt:${receiptHash}\nreceipt:${receiptHash}\n`
+      writeFileSync(control, commands); writeFileSync(control + '.cursor', '2\n')
+      gets = 0
+      change = () => {
+        row.state = ['waiting', 'missing', 'ended', 'pending', 'working'][Math.min(gets - 1, 4)]
+        if (row.state === 'working') {
+          context.lifePid = 456; context.lifeSession = '$8'
+          writeFileSync(mcp, JSON.stringify({ event: 'connected', session_id: newMcp, pid: 78 }) + '\n')
+        }
+      }
+      await invoke('reconnect-wait', evidence)
+      expect(calls.filter(c => c !== 'get')).toEqual(['close', 'close'])
+      expect(readFileSync(control, 'utf8')).toBe(commands)
+      const observed = readFileSync(evidence + '.trace.jsonl', 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      expect(observed.filter(r => r.event === 'ad-read').map(r => r.state)).toEqual(['working', 'missing', 'ended', 'pending', 'working'])
+      expect(observed.at(-1)).toMatchObject({ pid: 456, launch: '$8', cursor: 2, controls: 2, session_id: session })
+      const started = clock.now()
+      change = () => { row.state = 'missing' }
+      await assert.rejects(invoke('reconnect-wait', evidence), /reconnect-timeout/)
+      expect(clock.now() - started).toBe(20000)
+      expect(readFileSync(control, 'utf8')).toBe(commands)
+      expect(calls.every(c => c === 'get' || c === 'close')).toBe(true)
+      assertNoLeak(observed)
     })
     assertNoLeak({ captured, checks })
   } finally {

@@ -46,6 +46,7 @@ crash
 start
 head_only || fail 'restart let tail overtake unreceipted head'
 shared_stub_permission receipt "${WORK[p]}" "${KEY[p]}" > /dev/null
+reconnect_after_receipt p
 shared_stub_permission receipt "${WORK[p]}" "${KEY[p]}" > /dev/null
 drain p
 

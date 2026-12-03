@@ -5344,11 +5344,17 @@ describe('F1 route-aware held, FIFO and negative scenario predicates', () => {
       f.queue = [{ kind: 'accepted', seq: 1, source: 'slack', channel: 'CROOM', key: { chat_id: 'CROOM', ts: '1.001' }, ts: '1.001', text: 'item-1', user: 'HUMAN', via: 'receive_all_shared' }]; f.hooks = []
     }
     if (mutation === 'early') {
-      if (mode === 'fifo') f.queue.find(r => r.seq === 2 && ['sent', 'submitted'].includes(r.kind))!.at = 1020
+      if (mode === 'fifo') {
+        f.queue.find(r => r.seq === 2 && ['sent', 'submitted'].includes(r.kind))!.at = 1020
+        if (covered) f.hooks.find(h => h.command === 'submitted' && h.text_hash === createHash('sha256').update('item-2').digest('hex'))!.at = '1.02'
+      }
       else f.queue.push({ kind: covered ? 'submitted' : 'sent', seq: kind === 'pending67' ? 1 : 2, part: 1, at: 1010, ...f.row, delivery_request_id: 'early' })
     }
     if (mutation === 'foreign-request') f.queue.filter(r => r.kind === 'delivered').forEach(r => { r.receipt.uuid = 'foreign-request' })
-    if (mutation === 'before-control') f.queue.find(r => r.seq === 2 && r.kind === 'submitted')!.at = 1040
+    if (mutation === 'before-control') {
+      f.queue.find(r => r.seq === 2 && r.kind === 'submitted')!.at = 1040
+      f.hooks.find(h => h.command === 'submitted' && h.text_hash === createHash('sha256').update('item-2').digest('hex'))!.at = '1.04'
+    }
     if (mutation === 'released-head') f.hooks.push({ ...f.hooks[0], command: 'receipt', event: 'Stop', at: '1.05' })
     if (mutation === 'missing-stop') f.hooks = f.hooks.filter(h => h.command !== 'ordinary-stop').map(h => h.command === 'receipt' ? { ...h, event: 'none' } : h)
     if (kind === 'pending67' && !covered && mutation === 'early') f.queue.at(-1).kind = 'delivered'

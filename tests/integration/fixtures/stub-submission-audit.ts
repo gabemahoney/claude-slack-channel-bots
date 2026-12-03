@@ -96,8 +96,49 @@ export function pairReceipt(queue: QueueRow[], hooks: HookRecord[], target?: { c
 
 /** Route selection is always an observed AD row, never a queue-shape guess.
  * Older AD rows omit busy_send and therefore use its legacy input contract. */
-export interface WorkerEvidence { row: WorkerRow; hooks: HookRecord[] }
+export interface WorkerEvidence { row: WorkerRow; hooks: HookRecord[]; results?: DeliveryObservation[] }
 export interface WorkerRow { busy_send?: string; instance_id: string; session_id: string; jsonl_path?: string }
+export interface DeliveryObservation {
+  caller_uuid: string; delivery_request_id: string; at: number
+  lookup: string; result: null | { caller_uuid?: string; request_id?: string; instance_id?: string;
+    class: string; final: boolean; resend_safe: boolean; launch_token?: string | null }
+}
+/** AD's confirmed pair names exactly one Message, not one Result per hash.
+ * Repeated observations of the same owner may be deduplicated; different
+ * queue item/part owners must never share that evidence. */
+function confirmedPairsHaveSingleOwner(queue: readonly any[]): boolean {
+  const owners = new Map<string, string>()
+  for (const intent of queue) {
+    if (intent.kind !== 'submitted' || typeof intent.caller_uuid !== 'string' || !intent.caller_uuid ||
+      typeof intent.delivery_request_id !== 'string' || !intent.delivery_request_id) continue
+    // AD canonicalizes caller UUID hex case; Message IDs remain case-sensitive.
+    const pair = JSON.stringify([intent.caller_uuid.toLowerCase(), intent.delivery_request_id])
+    const owner = JSON.stringify([intent.seq, intent.part])
+    if (owners.has(pair) && owners.get(pair) !== owner) return false
+    owners.set(pair, owner)
+  }
+  return true
+}
+/** get-delivery reads AD's durable Result by the exact confirmed pair. It
+ * starts no work (AD 4f2b16da pkg/api/get_delivery.go). Intent is not proof. */
+export async function observeHeldResults(client: { getDelivery?(pair: { caller_uuid: string; delivery_request_id: string }): Promise<any> },
+  queue: readonly any[], now = Date.now): Promise<DeliveryObservation[]> {
+  if (!confirmedPairsHaveSingleOwner(queue)) throw new Error('ambiguous confirmed pair ownership')
+  const intents = queue.filter(r => r.kind === 'submitted')
+  if (intents.length > 256) throw new Error('excessive delivery observations')
+  const pairs = [...new Map(intents.filter(r => typeof r.caller_uuid === 'string' && typeof r.delivery_request_id === 'string')
+    .map(r => [JSON.stringify([r.caller_uuid, r.delivery_request_id]), r])).values()]
+  if (!pairs.length) return []
+  if (!client.getDelivery) throw new Error('durable delivery lookup unavailable')
+  const observations: DeliveryObservation[] = []
+  const deadline = now() + 20000
+  for (const { caller_uuid, delivery_request_id } of pairs) {
+    if (now() >= deadline) throw new Error('delivery observation deadline')
+    const answer = await client.getDelivery({ caller_uuid, delivery_request_id })
+    observations.push({ caller_uuid, delivery_request_id, at: now(), lookup: answer?.lookup, result: answer?.result ?? null })
+  }
+  return observations
+}
 export function coveredReceiptPart(row: WorkerRow, queue: readonly any[], hooks: HookRecord[], delivered: any, text: string): HookRecord | undefined {
   if (row.busy_send !== 'covered' || delivered.receipt?.path !== 'agent-director:get-delivery' ||
     typeof delivered.receipt.uuid !== 'string' || !delivered.receipt.uuid || !Number.isFinite(delivered.at)) return undefined
@@ -139,7 +180,9 @@ export function coveredPartCompletion(row: WorkerRow, queue: readonly any[], hoo
       (manual ? h.text_hash === take.text_hash && ['receipt', 'stop'].includes(h.command) : h.command === 'ordinary-stop') && h.event === 'Stop' &&
       Number.isFinite(Number(h.at)) && Number(h.at) >= Number(receipt.at))
     if (!stop) return undefined
-    completed = Math.max(completed, Number(stop.at) * 1000)
+    // FIFO's boundary is receipt + Stop, not when CSCB happened to journal
+    // its independent AD delivery observation.
+    completed = Math.max(Number(receipt.at) * 1000, Number(stop.at) * 1000)
   }
   return completed
 }
@@ -157,7 +200,9 @@ function coveredItemCompletion(row: WorkerRow, queue: readonly any[], hooks: Hoo
  * a negative check. Positive evidence binds request, part, exact worker hash
  * and session. The caller runs its original jq predicate on legacy rows. */
 export function coveredScenarioAssertion(mode: string, row: WorkerRow, queue: readonly any[], hooks: HookRecord[],
-  args: readonly string[], reference: readonly any[] = []): boolean {
+  args: readonly string[], reference: readonly any[] = [], results: readonly DeliveryObservation[] = [],
+  failure: (reason: string) => void = () => {}): boolean {
+  const reject = (reason: string) => { failure(reason); return false }
   const accepted = queue.filter(r => r.kind === 'accepted' && !r.compact)
   const seqAt = (ts: string) => {
     const items = accepted.filter(r => r.ts === ts)
@@ -169,23 +214,48 @@ export function coveredScenarioAssertion(mode: string, row: WorkerRow, queue: re
   if (mode === 'undispatched') return args.length > 0 && args.every(arg => undispatched(Number(arg)))
   if (mode === 'pending') { const seq = seqAt(args[0]!); return seq !== undefined && undispatched(seq) }
   if (mode === 'held') {
+    if (!confirmedPairsHaveSingleOwner(queue)) return reject('successor-intent')
     const head = seqAt(args[0]!), tail = args[1] === '-' ? undefined : seqAt(args[1]!)
-    if (head === undefined || (args[1] !== '-' && tail === undefined) || !workerTypedPart(row, queue, hooks, head)) return false
+    if (head === undefined || (args[1] !== '-' && tail === undefined) || !workerTypedPart(row, queue, hooks, head)) return reject('count/head-binding')
     const text = queue.find(r => r.kind === 'fixed' && r.seq === head)?.parts?.[0]
     const take = hooks.find(h => h.command === 'submitted' && h.event === 'UserPromptSubmit' &&
       h.instance_id === row.instance_id && h.session_id === row.session_id && h.text_hash === textHash(text))
     const deliveries = queue.filter(r => r.kind === 'delivered' && r.seq === head)
-    if (deliveries.length && !deliveries.some(r => coveredReceiptPart(row, queue, hooks, r, text))) return false
+    if (deliveries.length && !deliveries.some(r => coveredReceiptPart(row, queue, hooks, r, text))) return reject('count/head-binding')
     if (!take || hooks.some(h => h.instance_id === take.instance_id && h.session_id === take.session_id &&
-      h.text_hash === take.text_hash && ['receipt', 'receipt-only'].includes(h.command))) return false
+      h.text_hash === take.text_hash && ['receipt', 'receipt-only'].includes(h.command))) return reject('count/head-binding')
     const successors = accepted.filter(r => r.seq > head && (tail === undefined || r.seq === tail))
-    return (tail === undefined ? accepted.filter(r => r.seq >= head && r.reminder_for === undefined).length === Number(args[2]) : successors.length === 1) &&
-      successors.every(r => undispatched(r.seq))
+    if (!(tail === undefined ? accepted.filter(r => r.seq >= head && r.reminder_for === undefined).length === Number(args[2]) : successors.length === 1) ||
+      hooks.filter(h => h.command === 'submitted' && h.instance_id === row.instance_id && h.text_hash === take.text_hash).length !== 1) return reject('count/head-binding')
+    if (auditSubmissions(queue.filter(r => r.seq >= head), hooks.filter(h => h.instance_id === row.instance_id &&
+      h.command === 'submitted' && Number(h.at) >= Number(take.at))).length) return reject('count/head-binding')
+    for (const item of successors) {
+      const facts = queue.filter(r => r.seq === item.seq), fixed = facts.filter(r => r.kind === 'fixed')
+      const hashes = fixed.flatMap(r => (r.parts ?? []).map(textHash))
+      if (facts.some(r => ['sent', 'delivered'].includes(r.kind)) || hooks.some(h =>
+        h.instance_id === row.instance_id && ['submitted', 'covered-take-in'].includes(h.command) && hashes.includes(h.text_hash))) return reject('overtake')
+      if (facts.some(r => ['refused', 'submission-blocked'].includes(r.kind))) return reject('successor-intent')
+      const intents = facts.filter(r => r.kind === 'submitted')
+      if (!intents.length) continue
+      if (intents.length !== 1 || fixed.length !== 1 || fixed[0].parts?.length !== 1 || facts.some(r =>
+        ['refused', 'submission-blocked'].includes(r.kind))) return reject('successor-intent')
+      const intent = intents[0]
+      const evidence = results.filter(r => r.caller_uuid === intent.caller_uuid && r.delivery_request_id === intent.delivery_request_id)
+      const answer = evidence[0], result = answer?.result
+      if (intent.instance_id !== row.instance_id || intent.session_id !== row.session_id || intent.part !== 1 ||
+        !Number.isSafeInteger(intent.attempt) || intent.attempt < 1 || !Number.isFinite(intent.at) || intent.at < Number(take.at) * 1000 ||
+        typeof intent.caller_uuid !== 'string' || !intent.caller_uuid || typeof intent.delivery_request_id !== 'string' || !intent.delivery_request_id ||
+        evidence.length !== 1 || !Number.isFinite(answer?.at) || answer!.at < intent.at || answer?.lookup !== 'found' ||
+        result?.caller_uuid !== intent.caller_uuid || result?.request_id !== intent.delivery_request_id || result?.instance_id !== row.instance_id ||
+        result?.class !== 'held' || result.final !== false || result.resend_safe !== false || result.launch_token !== null) return reject('successor-intent')
+    }
+    return true
   }
   if (mode === 'completed') { const seq = seqAt(args[0]!); return seq !== undefined && coveredItemCompletion(row, queue, hooks, seq) !== undefined }
   if (mode === 'drained') return accepted.every(item => queue.some(r => r.seq === item.seq && r.kind === 'withdrawn') ||
     coveredItemCompletion(row, queue, hooks, item.seq) !== undefined)
   if (mode === 'fifo') {
+    if (!confirmedPairsHaveSingleOwner(queue)) return reject('count/head-binding')
     const head = args[0] === 'open' ? undefined : seqAt(args[0]!)
     if (args[0] !== 'open' && head === undefined) return false
     const seqs: number[] = args[0] === 'open'
@@ -194,10 +264,30 @@ export function coveredScenarioAssertion(mode: string, row: WorkerRow, queue: re
     seqs.sort((a, b) => a - b)
     if (!seqs.length || (args[0] !== 'open' && seqs.length !== Number(args[1]))) return false
     const completions = seqs.map(seq => coveredItemCompletion(row, queue, hooks, seq, true))
-    if (completions.some(at => at === undefined)) return false
+    if (completions.some(at => at === undefined)) return reject('count/head-binding')
+    const scoped = queue.filter(r => seqs.includes(r.seq))
+    if (scoped.some(r => ['refused', 'sent', 'submission-blocked'].includes(r.kind)) ||
+      auditSubmissions(scoped, hooks.filter(h => h.instance_id === row.instance_id &&
+        scoped.some(r => r.kind === 'fixed' && r.parts?.some((text: string) => textHash(text) === h.text_hash)))).length) return reject('count/head-binding')
+    for (const seq of seqs) {
+      const parts = queue.filter(r => r.seq === seq && r.kind === 'fixed')
+      const intents = queue.filter(r => r.seq === seq && r.kind === 'submitted')
+      if (parts.length !== 1 || intents.length !== parts[0].parts.length || new Set(intents.map(r => r.part)).size !== intents.length ||
+        intents.some(r => r.instance_id !== row.instance_id || !Number.isFinite(r.at))) return reject('count/head-binding')
+    }
     return seqs.slice(1).every((seq, i) => {
-      const attempts = queue.filter(r => r.seq === seq && ['submitted', 'sent'].includes(r.kind))
-      return attempts.length > 0 && attempts.every(r => Number.isFinite(r.at) && completions[i]! <= r.at)
+      const fixed = queue.find(r => r.seq === seq && r.kind === 'fixed')
+      const attempts = queue.filter(r => r.seq === seq && r.kind === 'submitted')
+      if (!fixed || attempts.length !== fixed.parts.length || new Set(attempts.map(r => r.part)).size !== attempts.length) return reject('count/head-binding')
+      // A submitted intent may precede completion while AD holds custody.
+      // Compare every actual FileChanged take-in and worker submission, never
+      // the intent or the later delivered-journal publication time.
+      return fixed.parts.every((text: string, index: number) => {
+        const intent = attempts.find(r => r.part === index + 1)
+        const takes = hooks.filter(h => h.instance_id === row.instance_id && h.session_id === intent?.session_id &&
+          h.text_hash === textHash(text) && ['submitted', 'covered-take-in'].includes(h.command))
+        return takes.length > 0 && takes.every(h => Number.isFinite(Number(h.at)) && Number(h.at) * 1000 >= completions[i]!) || reject('overtake')
+      })
     })
   }
   return false
@@ -221,7 +311,7 @@ async function fixtureRows(path: string, root?: string, limit = 16 * 1024 * 1024
       offset += count
     }
     const after = fstatSync(fd)
-    if (after.size !== st.size || after.mtimeMs !== st.mtimeMs) throw new Error('fixture evidence changed')
+    if (after.size !== st.size || after.mtimeMs !== st.mtimeMs) throw Object.assign(new Error('fixture evidence changed'), { evidenceReason: 'read-instability' })
     const text = bytes.toString('utf8')
     return text.slice(0, text.lastIndexOf('\n') + 1).split('\n').filter(Boolean).map(line => JSON.parse(line))
   } finally { closeSync(fd) }
@@ -240,7 +330,7 @@ export async function readStubHooks(root: string, instance: string): Promise<Hoo
 }
 /** Image-only observer. A bounded AD get selects the route; complete worker
  * records from every conversation preserve receipt evidence across recovery. */
-export async function readWorkerEvidence(key: string): Promise<WorkerEvidence> {
+export async function readWorkerEvidence(key: string, queue?: readonly any[]): Promise<WorkerEvidence> {
   const { existsSync, realpathSync } = await import('node:fs')
   const { join } = await import('node:path')
   if (!existsSync('/etc/cscb-ci-image') || !/^[a-z0-9_]+$/.test(key)) throw new Error('worker evidence requires CI image and persona key')
@@ -253,12 +343,32 @@ export async function readWorkerEvidence(key: string): Promise<WorkerEvidence> {
     const row = await client.get({ instance_id: `cscb_${key}` })
     if (row.instance_id !== `cscb_${key}` || row.agent !== 'claude' || !row.session_id ||
       row.labels?.service !== 'cscb' || row.labels?.persona !== key) throw new Error('worker evidence binding failed')
-    return { row, hooks: await readStubHooks(root, row.instance_id) }
+    if (row.busy_send === 'covered' && queue && !confirmedPairsHaveSingleOwner(queue)) throw new Error('ambiguous confirmed pair ownership')
+    return { row, hooks: await readStubHooks(root, row.instance_id), results: row.busy_send === 'covered' && queue
+      ? await observeHeldResults(client, queue.filter(r => r.kind === 'submitted' && !queue.some(d =>
+        d.seq === r.seq && (d.kind === 'delivered' && d.part === r.part || d.kind === 'refused' && d.attempt === r.attempt)))) : [] }
   } finally { client.close() }
 }
 
 const safe = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value :
   typeof value === 'string' && /^[A-Za-z0-9_.:+-]{1,64}$/.test(value) && !/(?:xox|xapp-)/.test(value) ? value : 'invalid'
+/** Fixed vocabulary and hashes only. No queue text, free error or AD payload. */
+export function scenarioFailureEvidence(reason: string, row?: WorkerRow, queue: readonly any[] = [],
+  hooks: HookRecord[] = [], results: readonly DeliveryObservation[] = []): object {
+  const digest = (value: unknown) => textHash(typeof value === 'string' ? value : '')
+  return { reason: ['successor-intent', 'overtake', 'count/head-binding', 'read-instability'].includes(reason) ? reason : 'count/head-binding',
+    instance_hash: digest(row?.instance_id), session_hash: digest(row?.session_id),
+    queue: queue.filter(r => ['accepted', 'fixed', 'submitted', 'sent', 'delivered', 'refused'].includes(r.kind)).map(r => ({
+      kind: r.kind, seq: safe(r.seq), part: safe(r.part), attempt: safe(r.attempt), at: safe(r.at),
+      pair_hash: digest(JSON.stringify([r.caller_uuid, r.delivery_request_id])),
+      text_hashes: r.kind === 'fixed' && Array.isArray(r.parts) ? r.parts.map(digest) : undefined })),
+    hooks: hooks.map(h => ({ command: ['submitted', 'covered-take-in', 'receipt', 'receipt-only', 'stop', 'ordinary-receipt', 'ordinary-stop'].includes(h.command) ? h.command : 'other',
+      event: ['UserPromptSubmit', 'FileChanged', 'Stop', 'none'].includes(h.event ?? '') ? h.event : 'other',
+      text_hash: /^[a-f0-9]{64}$/.test(h.text_hash ?? '') ? h.text_hash : digest(h.text_hash), at: safe(h.at), session_hash: digest(h.session_id) })),
+    results: results.map(r => ({ pair_hash: digest(JSON.stringify([r.caller_uuid, r.delivery_request_id])), at: safe(r.at),
+      lookup: ['found', 'unknown', 'retention_expired'].includes(r.lookup) ? r.lookup : 'invalid',
+      class: ['held', 'queued', 'delivered_confirmed', 'sent_unconfirmed', 'not_started'].includes(r.result?.class ?? '') ? r.result?.class : 'invalid' })) }
+}
 export function formatSubmissionIssues(issues: SubmissionIssue[]): string[] {
   return issues.map(row => 'stub-submission-audit: ' + JSON.stringify({ reason: safe(row.reason), identity: safe(row.identity), at: safe(row.at),
     matches: row.matches.map(m => ({ seq: safe(m.seq), part: safe(m.part), sent: m.sent.map(s => ({
@@ -355,6 +465,8 @@ async function runEvidence(): Promise<void> {
 }
 
 if (import.meta.main) {
+  let scenarioReason = 'count/head-binding'
+  let scenarioEvidence: { row?: WorkerRow; queue?: any[]; hooks?: HookRecord[]; results?: DeliveryObservation[] } = {}
   try {
     if (process.argv[2] === 'worker-scenario') {
       const { realpathSync } = await import('node:fs')
@@ -363,9 +475,16 @@ if (import.meta.main) {
       if (row.busy_send !== 'covered') console.log('legacy')
       else {
         const root = realpathSync(process.env.SCENARIO_ROOT!)
+        scenarioEvidence = { row, hooks }
+        scenarioReason = 'read-instability'
         const queue = await fixtureRows(path!, root)
+        scenarioEvidence.queue = queue
         const reference = mode === 'fifo' && args[0] === 'open' ? await fixtureRows(args[1]!, root) : []
-        if (!coveredScenarioAssertion(mode!, row, queue, hooks, args, reference)) throw new Error('covered scenario evidence failed')
+        scenarioReason = 'successor-intent'
+        const results = mode === 'held' ? (await readWorkerEvidence(key!, queue)).results ?? [] : []
+        scenarioEvidence.results = results
+        scenarioReason = 'count/head-binding'
+        if (!coveredScenarioAssertion(mode!, row, queue, hooks, args, reference, results, reason => { scenarioReason = reason })) throw new Error('covered scenario evidence failed')
         console.log('covered')
       }
     } else if (process.argv[2] === 'worker-typed' || process.argv[2] === 'worker-receipt') {
@@ -394,7 +513,12 @@ if (import.meta.main) {
       await runEvidence()
     } else await runAudit()
   }
-  catch {
+  catch (error) {
+    if (process.argv[2] === 'worker-scenario') {
+      const e = scenarioEvidence
+      if ((error as { evidenceReason?: string })?.evidenceReason === 'read-instability') scenarioReason = 'read-instability'
+      console.error('stub-submission-audit: ' + JSON.stringify(scenarioFailureEvidence(scenarioReason, e.row, e.queue, e.hooks, e.results)))
+    }
     console.error('FAIL: stub-submission-audit: unreadable or invalid fixture evidence')
     process.exitCode = 1
   }

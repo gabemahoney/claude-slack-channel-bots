@@ -31,8 +31,9 @@ if (!existsSync('/etc/cscb-ci-image')) {
   console.error('FAIL: shared-stub-permission: refused outside the CI image')
   process.exit(2)
 }
-const { captureLiveLife, waitForLifeExit } = await import('./ended-life.ts')
+const { captureLiveLife, waitForLifeExit, pidAlive } = await import('./ended-life.ts')
 const { pairReceipt, auditSubmissions, formatSubmissionIssues, readStubHooks, textHash } = await import('./stub-submission-audit.ts')
+const { waitForCoveredReconnect } = await import('./shared-stub-lifecycle.ts')
 
 // The redacted failure line's fixed step label and last bound AD row state.
 let failureStep = 'prerequisites'
@@ -75,12 +76,12 @@ function scratchPath(root: string, path: string, directory = false): string {
   } else requireFact(!directory)
   return path
 }
-function boundedText(path: string, absent = false): string {
+function boundedText(path: string, absent = false, limit = 1024 * 1024): string {
   if (absent && !existsSync(path)) return ''
   const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW)
   try {
     const st = fstatSync(fd)
-    requireFact(st.isFile() && st.size <= 1024 * 1024)
+    requireFact(st.isFile() && st.size <= limit)
     const bytes = Buffer.alloc(st.size)
     requireFact(readSync(fd, bytes, 0, bytes.length, 0) === bytes.length)
     return bytes.toString('utf8')
@@ -290,13 +291,97 @@ async function noticeControl(client: NoticeClient, command: string, id: string, 
   failureFacts.check = 'transition-timeout'
   throw new Error('notice worker transition not observed')
 }
+/** A restart can defer its reconnect until the held head fires Stop. Observe
+ * that owner's new launch/connection before the next strict receipt call. */
+async function reconnectControl(client: Pick<NoticeClient, 'get'>, command: string, first: any,
+  root: string, bin: string, work: string, key: string, evidenceArg: string) {
+  if (first.busy_send !== 'covered') { console.log('legacy'); return }
+  const { lifecycleProjection } = await import('./shared-stub-lifecycle.ts')
+  const evidence = scratchPath(root, evidenceArg), tracePath = scratchPath(root, evidence + '.trace.jsonl')
+  const control = scratchPath(root, join(bin, `stub-claude-hooks.${first.session_id}`))
+  const mcp = scratchPath(root, join(bin, `stub-mcp-sessions.${textHash(work)}.jsonl`))
+  const callTrace = scratchPath(root, join(root, 'evidence/covered-lifecycle.jsonl'))
+  const seen = new Set<string>()
+  let priorLife: { pid: number; launch: string } | undefined
+  const trace = (value: object) => {
+    const line = JSON.stringify(lifecycleProjection(value as Record<string, unknown>))
+    appendControl(tracePath, line + '\n')
+    console.error('stub-lifecycle: ' + line)
+  }
+  const rows = (text: string) => text.slice(0, text.lastIndexOf('\n') + 1).split('\n').filter(Boolean).map(line => JSON.parse(line))
+  const observe = async (initial?: any): Promise<import('./shared-stub-lifecycle.ts').LifecycleSnapshot> => {
+    const row = initial ?? await client.get({ instance_id: first.instance_id })
+    failureState = ['waiting', 'working', 'ask_user', 'check_permission', 'pending', 'missing', 'ended'].includes(row.state) ? row.state : 'invalid'
+    requireFact(row.instance_id === first.instance_id && row.agent === 'claude' && row.busy_send === 'covered')
+    const identity = { instance_id: row.instance_id, session_id: row.session_id, state: row.state,
+      cwd: realpathSync(row.cwd), labels: { persona: row.labels?.persona, service: row.labels?.service } }
+    requireFact(identity.cwd === work && identity.labels.persona === key && identity.labels.service === 'cscb')
+    if (priorLife) trace({ event: 'prior-worker', at: Date.now(), pid: priorLife.pid, launch: priorLife.launch,
+      process: pidAlive(priorLife.pid) ? 'alive' : 'gone' })
+    let life: { pid: number; launch: string } | undefined
+    if (['waiting', 'working', 'ask_user', 'check_permission'].includes(row.state)) {
+      try { const live = captureLiveLife(row); life = { pid: live.pid, launch: live.tmux_session_id } }
+      catch { trace({ event: 'life-unavailable', at: Date.now(), state: row.state }) }
+    }
+    const controlsText = boundedText(control, true)
+    const controls = controlsText.split('\n').slice(0, -1).length
+    const cursorText = boundedText(scratchPath(root, control + '.cursor'), true)
+    requireFact(cursorText === '' && controls === 0 || /^(0|[1-9][0-9]{0,8})\n$/.test(cursorText))
+    const cursor = cursorText ? Number(cursorText.trim()) : 0
+    const connections = rows(boundedText(mcp, true)).filter(r => r.event === 'connected').map(r => {
+      requireFact(typeof r.session_id === 'string' && /^[a-f0-9-]{36}$/.test(r.session_id))
+      let worker = 0
+      if (Number.isSafeInteger(r.pid) && r.pid > 0) {
+        try {
+          const stat = readFileSync(`/proc/${r.pid}/stat`, 'utf8'), fields = stat.slice(stat.lastIndexOf(') ') + 2).split(' ')
+          if (fields[0] !== 'Z') worker = Number(fields[1])
+        } catch {} // An old MCP child may already have exited.
+      }
+      return { session_id: r.session_id, worker }
+    })
+    for (const hook of rows(boundedText(scratchPath(root, control + '.jsonl'), true))) {
+      const projected = lifecycleProjection({ event: 'hook', ...hook })
+      const line = JSON.stringify(projected)
+      if (!seen.has(line)) { seen.add(line); trace(projected) }
+    }
+    for (const call of rows(boundedText(callTrace, true, 4 * 1024 * 1024)).filter(r => r.instance_id === first.instance_id)) {
+      const projected = lifecycleProjection({ event: 'ad-call', ...call }), line = JSON.stringify(projected)
+      if (!seen.has(line)) { seen.add(line); trace(projected) }
+    }
+    return { row: identity, life, connections, controls, cursor }
+  }
+  const saveRead = (s: import('./shared-stub-lifecycle.ts').LifecycleSnapshot) => trace(lifecycleProjection({
+    event: 'ad-read', at: Date.now(), state: s.row.state, session_id: s.row.session_id,
+    pid: s.life?.pid, launch: s.life?.launch, controls: s.controls, cursor: s.cursor,
+    connections: s.connections.length,
+  }))
+  if (command === 'reconnect-mark') {
+    requireFact(!existsSync(evidence))
+    const before = await observe(first)
+    requireFact(before.life && !['pending', 'ended', 'missing'].includes(first.state))
+    saveRead(before)
+    writeNoticeEvidence(evidence, before, true)
+  } else if (command === 'reconnect-observe') {
+    const saved = rows(boundedText(evidence))
+    requireFact(saved.length === 1)
+    priorLife = saved[0].life
+    saveRead(await observe(first))
+  } else {
+    const saved = rows(boundedText(evidence))
+    requireFact(saved.length === 1 && saved[0].row?.instance_id === first.instance_id && saved[0].row?.cwd === work)
+    priorLife = saved[0].life
+    const after = await waitForCoveredReconnect(saved[0], { observe, trace: saveRead, now: () => Date.now(), sleep: ms => Bun.sleep(ms) })
+    requireFact(after.row.session_id === saved[0].row.session_id)
+  }
+  console.log('covered')
+}
 async function run() {
   failureStep = 'prerequisites'
   failureState = undefined
   failureFacts = {}
   const [binArg, command, workArg, key, token, archive] = process.argv.slice(2)
   requireFact(binArg && workArg && ['setup', 'permission-1', 'permission-2', 'receipt', 'outcome',
-    'complete-1', 'complete-2', 'notice-setup', 'notice-end', 'notice-ended', 'notice-resume'].includes(command))
+    'complete-1', 'complete-2', 'notice-setup', 'notice-end', 'notice-ended', 'notice-resume', 'reconnect-mark', 'reconnect-wait', 'reconnect-observe'].includes(command))
   const root = realpathSync(process.env.SCENARIO_ROOT!)
   const bin = realpathSync(scratchPath(root, binArg, true))
   const work = realpathSync(scratchPath(root, workArg, true))
@@ -346,6 +431,12 @@ async function run() {
     const first = await client.get({ instance_id: id })
     const session = first.session_id
     requireFact(/^[a-f0-9-]{36}$/.test(session))
+    if (command.startsWith('reconnect-')) {
+      failureStep = 'covered reconnect observer'
+      requireFact(token && !archive && process.argv.slice(2).length === 5)
+      await reconnectControl(client, command, first, root, bin, work, key, token)
+      return
+    }
     const bind = (row: typeof first) => {
       failureState = typeof row?.state === 'string' && /^[a-z_]{1,32}$/.test(row.state) ? row.state : 'invalid'
       requireFact(row.instance_id === id && row.session_id === session && row.agent === 'claude' &&
