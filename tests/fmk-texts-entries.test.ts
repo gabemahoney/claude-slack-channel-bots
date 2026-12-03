@@ -1970,7 +1970,7 @@ test('shared queue archive lifecycle refuses unsupported Post Hold parking', () 
   } finally { await h.q.stop() }
 }))
 
-test.each(['form-a', 'form-b', 'late-form-a', 'late-form-b', 'legacy', 'legacy-outside', 'legacy-late',
+test.each(['held-live', 'held-archived', 'form-a', 'form-b', 'late-form-a', 'late-form-b', 'legacy', 'legacy-outside', 'legacy-late',
   'irrelevant-deep', 'symlink-root', 'batch', 'reused-slot', 'reverse-order',
   'wrong-request', 'wrong-prefix', 'form-b-producer', 'outside-fence',
   'wrong-session', 'missing-intent', 'refused-intent', 'wrong-body'])(
@@ -2006,6 +2006,14 @@ test.each(['form-a', 'form-b', 'late-form-a', 'late-form-b', 'legacy', 'legacy-o
         receipt: legacy ? { path, uuid: `take-${seq}` } : { path: 'agent-director:get-delivery', uuid: `request-${seq}` },
         ...(legacy ? {} : { ad: { session_id: session, launch_token: 'launch', evidence_kind: null } }) })
     }
+    const held = variant === 'held-live' || variant === 'held-archived'
+    if (held) {
+      // The higher seq is handed over before the held lower seq is released.
+      rows.find(r => r.kind === 'submitted' && r.seq === 1).at = 141
+      rows.find(r => r.kind === 'delivered' && r.seq === 1).at = 150
+      takes[0].timestamp = 145
+      takes.reverse()
+    }
     if (variant === 'wrong-request') rows.find(r => r.kind === 'delivered' && r.seq === 1).receipt.uuid = 'foreign-request'
     if (variant === 'wrong-prefix') takes[0].message.content = 'extra' + takes[0].message.content
     if (variant === 'form-b-producer') (takes[0] as any).origin.producer = 'session-task'
@@ -2030,6 +2038,32 @@ test.each(['form-a', 'form-b', 'late-form-a', 'late-form-b', 'legacy', 'legacy-o
     writeFileSync(log, '[slack] delivery-launch-first-waiting: ' + JSON.stringify({ key, session_id: session, at: 99 }) + '\n')
     writeFileSync(journal, rows.map(r => JSON.stringify(r)).join('\n') + '\n')
     evidence.files(transcript, log, journal)
+    if (held) {
+      const original = join(scratch, 'original.jsonl')
+      writeFileSync(original, readFileSync(journal))
+      evidence.files(original)
+      if (variant === 'held-archived') {
+        const live = rows.filter(r => r.seq !== 2)
+        live.push({ v: 1, kind: 'accepted', compact: 'allocation', seq: 2 })
+        writeFileSync(journal, live.map(r => JSON.stringify(r)).join('\n') + '\n')
+      }
+      const view = JSON.parse(await print('sharedQueueReceipts', [key, log, journal, original, original]))
+      assert.equal(view.complete, true)
+      assert.equal(view.progress, 1) // The reminder completes but never advances original progress.
+      assert.equal(view.incomplete, 0)
+      assert.equal(view.accepted, 2)
+      if (variant === 'held-archived') {
+        const bytes = readFileSync(transcript)
+        writeFileSync(transcript, JSON.stringify(takes[1]) + '\n')
+        await assert.rejects(print('sharedQueueReceipts', [key, log, journal, original, original]),
+          /^Error: archived item lacks complete observed receipts seq=2 part=1$/)
+        writeFileSync(transcript, bytes)
+        writeFileSync(journal, rows.filter(r => r.seq !== 2).map(r => JSON.stringify(r)).join('\n') + '\n')
+        await assert.rejects(print('sharedQueueReceipts', [key, log, journal, original, original]),
+          /^Error: archived item lacks matching live compaction evidence seq=2$/)
+      }
+      return
+    }
     const args = [key, log, journal, mention.channel, mention.ts, mention.text, JSON.stringify(parts), '-']
     if (variant?.startsWith('late-')) {
       const audit = await import(join(pkg, 'tests/integration/fixtures/transcript-receipts.ts'))

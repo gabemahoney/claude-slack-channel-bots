@@ -364,16 +364,30 @@ export function receiptProgress(options: AuditOptions, entries: readonly Transcr
   const takes = receiptTakes(personaTranscripts(options.key, journal, log, entries))
   const used = new Set<number>()
   let completed = 0
-  for (const item of workloadItems(journal)) {
+  const boundIntent = (intent: any, delivered: any, take: TranscriptEntry) => durableCoveredReceipt(
+    journal.filter(r => r.kind !== 'submitted' || r.seq !== delivered.seq || r.part !== delivered.part || r === intent),
+    options.key, delivered, take)
+  const parts = workloadItems(journal).flatMap(item => {
     const fixed = journal.find(r => r.kind === 'fixed' && r.seq === item.seq)
-    for (const [index, text] of (fixed?.parts ?? []).entries()) {
+    return (fixed?.parts ?? []).map((text: string, index: number) => {
       const delivered = journal.find(r => r.kind === 'delivered' && r.seq === item.seq && r.part === index + 1)
       const covered = coveredPart(journal, item.seq, index + 1, delivered)
-      const match = takes.findIndex((e, i) => !used.has(i) && e.at >= item.received_at && textMatches(e, text, covered, adapters)
-        && (covered ? durableCoveredReceipt(journal, options.key, delivered, e) : e.path === delivered?.receipt?.path &&
-          (delivered.receipt.uuid ? e.uuid === delivered.receipt.uuid : e.offset === delivered.receipt?.offset)))
-      if (match >= 0 && (!covered || [...used].every(i => i < match))) { used.add(match); completed++ }
-    }
+      const intent = journal.filter(r => r.kind === 'submitted' && r.seq === item.seq && r.part === index + 1
+        && r.instance_id === `cscb_${options.key}` && r.delivery_request_id === delivered?.receipt?.uuid && Number.isFinite(r.at)
+        && !journal.some(other => other.kind === 'refused' && other.seq === r.seq && other.attempt === r.attempt)
+        && takes.some(e => e.at >= item.received_at && textMatches(e, text, true, adapters) && boundIntent(r, delivered, e))).sort((a, b) => a.at - b.at)[0]
+      return { item, text, delivered, covered, intent, intentAt: intent?.at ?? Infinity, index }
+    })
+  })
+  // Reorder covered work only; native parts keep their existing traversal.
+  const ordered = parts.filter(p => p.covered).sort((a, b) => a.intentAt - b.intentAt || a.item.seq - b.item.seq || a.index - b.index)
+  let nextCovered = 0
+  for (const part of parts) {
+    const { item, text, delivered, covered, intent } = part.covered ? ordered[nextCovered++]! : part
+    const match = takes.findIndex((e, i) => !used.has(i) && e.at >= item.received_at && textMatches(e, text, covered, adapters)
+      && (covered ? intent && boundIntent(intent, delivered, e) : e.path === delivered?.receipt?.path &&
+        (delivered.receipt.uuid ? e.uuid === delivered.receipt.uuid : e.offset === delivered.receipt?.offset)))
+    if (match >= 0 && (!covered || [...used].every(i => i < match))) { used.add(match); completed++ }
   }
   return completed
 }

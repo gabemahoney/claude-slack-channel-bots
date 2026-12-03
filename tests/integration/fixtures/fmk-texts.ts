@@ -5282,6 +5282,33 @@ async function sharedReceiptView(context: EntryContext, key: string, log: string
   const usedCovered = new Set<number>()
   let previousCovered = -1
   const accepted = sharedAccepts(rows)
+  const coveredReceipts = new Map<string, { part: number; at: number; receipt: unknown; transcript: any }>()
+  const coveredJobs = accepted.flatMap(item => {
+    const fixed = rows.filter((r): r is import('../../../src/delivery-queue.ts').FixedRecord => r.kind === 'fixed' && r.seq === item.seq)
+    evidenceAssert(fixed.length <= 1, 'conflicting fixed parts')
+    return (fixed[0]?.parts ?? []).flatMap((text, index) => rows.flatMap(receipt => {
+      if (receipt.kind !== 'delivered' || receipt.seq !== item.seq || receipt.part !== index + 1 ||
+        !coveredPart(rows, item.seq, index + 1, receipt)) return []
+      const intents = rows.filter(r => r.kind === 'submitted' && r.seq === item.seq && r.part === index + 1 &&
+        r.instance_id === `cscb_${key}` && r.delivery_request_id === receipt.receipt.uuid && Number.isFinite(r.at) &&
+        !rows.some(other => other.kind === 'refused' && other.seq === r.seq && other.attempt === r.attempt))
+      return intents.map(intent => ({ item, text, receipt, intent }))
+    }))
+  }).sort((a, b) => a.intent.at - b.intent.at || a.item.seq - b.item.seq || a.receipt.part - b.receipt.part)
+  // Each exact batch slot is credited once, in intent time then acceptance/part
+  // order within a hand-over. Holds can put intent order ahead of lower seqs.
+  for (const { item, text, receipt, intent } of coveredJobs) {
+    const id = `${item.seq}:${receipt.part}`
+    if (coveredReceipts.has(id) || receipt.at < item.received_at) continue
+    const slot = coveredTakes.findIndex((e, i) => i > previousCovered && !usedCovered.has(i) && e.text === text &&
+      e.at >= item.received_at && durableCoveredReceipt(rows.filter(r => r.kind !== 'submitted' ||
+        r.seq !== item.seq || r.part !== receipt.part || r === intent), key, receipt, e))
+    if (slot < 0) continue
+    usedCovered.add(slot); previousCovered = slot
+    const entry = coveredTakes[slot]!
+    coveredReceipts.set(id, { part: receipt.part, at: receipt.at, receipt: receipt.receipt,
+      transcript: { path: entry.path, offset: entry.offset, uuid: entry.value?.uuid, at: entry.at, session_id: entry.value.sessionId } })
+  }
   const items = accepted.map(item => {
     const fixed = rows.filter((r): r is import('../../../src/delivery-queue.ts').FixedRecord => r.kind === 'fixed' && r.seq === item.seq)
     evidenceAssert(fixed.length <= 1, 'conflicting fixed parts')
@@ -5289,18 +5316,8 @@ async function sharedReceiptView(context: EntryContext, key: string, log: string
     const received = parts.flatMap((text, index) => {
       const matches = rows.filter((r): r is import('../../../src/delivery-queue.ts').DeliveredRecord => r.kind === 'delivered' && r.seq === item.seq && r.part === index + 1)
       if (coveredPart(rows, item.seq, index + 1, matches[0])) {
-        // Each exact batch slot is credited once and in acceptance/part order.
-        for (const receipt of matches) {
-          if (receipt.at < item.received_at) continue
-          const slot = coveredTakes.findIndex((e, i) => i > previousCovered && !usedCovered.has(i) && e.text === text &&
-            e.at >= item.received_at && durableCoveredReceipt(rows, key, receipt, e))
-          if (slot < 0) continue
-          usedCovered.add(slot); previousCovered = slot
-          const entry = coveredTakes[slot]!
-          return [{ part: index + 1, at: receipt.at, receipt: receipt.receipt,
-            transcript: { path: entry.path, offset: entry.offset, uuid: entry.value?.uuid, at: entry.at, session_id: entry.value.sessionId } }]
-        }
-        return []
+        const receipt = coveredReceipts.get(`${item.seq}:${index + 1}`)
+        return receipt ? [receipt] : []
       }
       const receipt = matches.find(r => r.at >= item.received_at && entries.some(e => e.path === r.receipt.path &&
         e.at >= item.received_at && e.at <= r.at && (r.receipt.uuid ? e.uuid === r.receipt.uuid : e.offset === r.receipt.offset) &&
@@ -5338,7 +5355,7 @@ const sharedQueueReceipts: Entry = {
     // exact receipt proof before allowing a historical item to complete.
     for (const item of accepted) if (!currentSeqs.has(item.seq)) {
       const proof = items.find(r => r.seq === item.seq)!
-      evidenceAssert(proof.complete, 'archived item lacks complete observed receipts')
+      evidenceAssert(proof.complete, `archived item lacks complete observed receipts seq=${item.seq} part=${Array.from({ length: proof.parts }, (_, i) => i + 1).find(part => !proof.receipts.some(r => r.part === part)) ?? 0}`)
       const marker = current.find(r => r.kind === 'accepted' && 'compact' in r && r.compact === 'key' && r.seq === item.seq)
       const allocated = current.some(r => r.kind === 'accepted' && 'compact' in r && r.compact === 'allocation' && r.seq >= item.seq)
       const deliveredAt = Math.max(...proof.receipts.map(r => r.at))
@@ -5349,7 +5366,7 @@ const sharedQueueReceipts: Entry = {
         : deliveredAt - item.received_at >= (keyKeepMs as number) ? !marker && allocated
         : marker && 'key' in marker && 'delivered_at' in marker && isDeepStrictEqual(marker.key, item.key) &&
           marker.received_at === item.received_at && marker.delivered_at === deliveredAt
-      evidenceAssert(retained, 'archived item lacks matching live compaction evidence')
+      evidenceAssert(retained, `archived item lacks matching live compaction evidence seq=${item.seq}`)
     }
     const progress = items.filter(r => originals.some(a => a.seq === r.seq)).reduce((n, r) => n + r.receipted_parts, 0)
     const pending = items.filter(r => !r.complete)

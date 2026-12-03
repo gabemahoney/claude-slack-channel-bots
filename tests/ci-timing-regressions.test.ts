@@ -180,6 +180,34 @@ describe('retained timing regressions', () => {
     expect(result.stderr).toBe(complete ? '' : 'shared_wait_queue_drained: incomplete receipts for alpha (progress=1, idle=2s, overall=8s)\n')
   })
 
+  test.each(['fails', 'long', 'recovers', 'redirected'])('shared queue drain retains bounded printer failure only on timeout (%s)', mode => {
+    const recovers = mode === 'recovers'
+    const result = shell([
+      polling, declaration(scenario, 'shared_wait_queue_drained'),
+      'require_ci_image() { :; }', 'DELIVERY_IDLE_WAIT_S=2', 'DELIVERY_MAX_WAIT_S=8',
+      // Substitutions run in a subshell: a file retains the first-call marker.
+      `shared_queue_receipts() { if [[ ! -f "$HOME/failed" || "${mode}" == long ]]; then touch "$HOME/failed"; printf 'earlier stderr\\n%s\\n' "$(printf '%1100s' x)" >&2; return 1; fi; ${recovers ? "printf '%s\\n' '{\"complete\":true,\"progress\":2}'" : "printf 'last printer failure\\n' >&2; return 1"}; }`,
+      // A caller that discards stdout (shared-channel-recovery.sh drain) still keeps the failure.
+      `shared_wait_queue_drained alpha original archive${mode === 'redirected' ? ' > /dev/null' : ''}`,
+    ].join('\n'))
+    expect(result.status).toBe(recovers ? 0 : 1)
+    expect(result.stdout).toBe('')
+    expect(result.stderr).toBe(recovers ? '' : `recorded: queue receipt failure ${mode === 'long' ? ' '.repeat(1024) : 'last printer failure'}\n`
+      + 'shared_wait_queue_drained: incomplete receipts for alpha (progress=0, idle=2s, overall=8s)\n')
+  })
+
+  test('shared queue drain drops a printer failure once a later poll succeeds incomplete', () => {
+    const result = shell([
+      polling, declaration(scenario, 'shared_wait_queue_drained'),
+      'require_ci_image() { :; }', 'DELIVERY_IDLE_WAIT_S=2', 'DELIVERY_MAX_WAIT_S=8',
+      `shared_queue_receipts() { if [[ ! -f "$HOME/failed" ]]; then touch "$HOME/failed"; printf 'transient printer failure\\n' >&2; return 1; fi; printf '%s\\n' '{"complete":false,"progress":1}'; }`,
+      'shared_wait_queue_drained alpha original archive',
+    ].join('\n'))
+    expect(result.status).toBe(1)
+    expect(result.stdout).toBe('recorded: queue receipt evidence {"complete":false,"progress":1}\n')
+    expect(result.stderr).toBe('shared_wait_queue_drained: incomplete receipts for alpha (progress=1, idle=2s, overall=8s)\n')
+  })
+
   test.each([0, 1].flatMap(index => ['valid', 'missing-first', 'missing-middle', 'missing-last', 'non-string'].map(variant => [index, variant] as const)))
   ('test-44 envelope lookup %i validates every row: %s', (index, variant) => {
     const lookups = source('test-44-fmk-thread-burst.sh').split('\n').filter(line => line.includes('> "${RESULTS}/envelopes"'))

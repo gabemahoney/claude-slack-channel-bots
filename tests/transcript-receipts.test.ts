@@ -523,6 +523,19 @@ async function real280ReceiptFixture() {
   return h
 }
 
+test('b.cny covered progress follows held intent order rather than seq order', async () => {
+  const h = await coveredReceiptFixture(2, false, undefined, {
+    version: CLAUDE_COVERED_FORM_B_VERSION, origin: { kind: 'task-notification' },
+  })
+  const later = Math.max(...h.rows.filter(r => r.kind === 'delivered').map(r => r.at)) + 100
+  h.rows.find(r => r.kind === 'submitted' && r.seq === 1).at = later
+  h.rows.find(r => r.kind === 'delivered' && r.seq === 1).at = later + 20
+  h.takes[0].timestamp = later + 10
+  h.takes.reverse()
+  h.save()
+  expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(2)
+})
+
 test('b.cny covered receipt audit accepts the real Form B test-32 row recipe', async () => {
   const h = await real280ReceiptFixture()
   expect(h.audit()).toMatchObject({ items: 1, duplicates: 0 })
