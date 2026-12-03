@@ -566,7 +566,7 @@ defines the reasons and final-cleanup failure behavior.
 
 Participating `/ci` runs share `performance.lock` in the account's admission
 directory. Host packing/builds and shard workloads hold shared `flock`s;
-waiting for a Codex login holds no performance lock. Before test-32, its
+waiting for a Codex login holds no performance lock. Before test-31 and test-32, their
 runner removes the intentional baseline daemon and verifies quiescence,
 releases shared ownership, and takes exclusive ownership for that script.
 After verified cleanup it returns to shared ownership for later work.
@@ -574,7 +574,11 @@ After verified cleanup it returns to shared ownership for later work.
 The guard coordinates these managed builds and scripts, not unrelated host
 work or the heavy coordinator. It preserves native latency's 20 samples and
 p95 limits (typing start 2 s, delivery 10 s). Lock controls do not establish
-native latency acceptance; use actual native results. Existing shard/run
+native latency acceptance; use actual native results. Test-31 keeps its
+3,000 ms ACK deadline and records append/fsync/ACK and host/container
+`io-pressure` evidence before asserting it; unavailable pressure files are
+explicit. Scheduler runs, including ad-gate, put test-1 + test-31 alone in a
+`--exclusive` job, absent from ordinary shards. Existing shard/run
 deadlines bound guard waits, so contention can still fail a run.
 
 On unsafe cleanup the shard does not unlock for subsequent work. Final
@@ -1145,7 +1149,9 @@ burst load driver, the test's own load generator, off the CPU quota of the
 server it measures. `BURST_DRIVER_SCRIPTS` in `scripts/ci-run.ts` recognizes
 the thread-burst and membership-load filename families, including suffixed
 membership groups; see the canonical [suite inventory](../tests/README.md#layout).
-Recovery groups, ACK-only test-31 and model scripts do not use this driver. Its `docker run` adds
+Recovery groups, ACK-only test-31 and model scripts do not use this driver.
+Test-31 uses the exclusive performance guard and its own `--exclusive`
+scheduler job instead. Its `docker run` adds
 four things to an ordinary shard's:
 
 | Flag | Why |
@@ -1658,6 +1664,9 @@ one verdict.
   the log and `report.md`. `--resume` reuses a recorded choice without
   rereading slots. A dry run reads and prints the choice without recording
   it, so a real `--resume` after it reads slots again at submission.
+- Test-31 has a dedicated job with test-1 first and `--exclusive`, absent
+  from every ordinary shard. This reserves one requested shard; a mixed
+  selection with `--shards 1` needs two jobs. ACK-only runs use one job.
 - The filter regression runs in exactly one candidate shard: the one with
   the smallest expected total, the lowest k on a tie.
 - A subset (a reference run, or `--only`) plans the named scripts, their

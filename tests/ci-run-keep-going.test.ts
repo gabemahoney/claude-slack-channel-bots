@@ -1,6 +1,6 @@
 /** public runner contracts. No ambient credentials or external processes. */
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as runner from '../scripts/ci-run.ts'
@@ -147,6 +147,15 @@ describe('durable notrun reasons', () => {
 })
 
 describe('performance guard uses one shared/exclusive flock inode', () => {
+  test('test-31 and test-32 use the same named pattern at both shell lock transitions', () => {
+    const shell = readFileSync(join(import.meta.dir, 'runner.sh'), 'utf8')
+    const pattern = shell.match(/^PERFORMANCE_EXCLUSIVE_PATTERN='([^']+)'$/m)?.[1]
+    expect(pattern).toBe('^test-(31|32)-')
+    expect(pattern).toBe(runner.PERFORMANCE_EXCLUSIVE_PATTERN.source)
+    expect(shell.match(/\[\[ \$\{name\} =~ \$\{PERFORMANCE_EXCLUSIVE_PATTERN\} \]\]/g)).toHaveLength(2)
+    for (const number of [31, 32]) expect(runner.PERFORMANCE_EXCLUSIVE_PATTERN.test(`test-${number}-control.sh`)).toBe(true)
+    for (const number of [3, 30, 33, 310]) expect(runner.PERFORMANCE_EXCLUSIVE_PATTERN.test(`test-${number}-control.sh`)).toBe(false)
+  })
   test('shared work overlaps, exclusive measurement waits for every reader, and release permits the next run', () => {
     const root = mkdtempSync(join(tmpdir(), 'ci-pb8-lock-'))
     roots.push(root)

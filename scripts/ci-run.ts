@@ -11666,6 +11666,11 @@ export const SHARD_ENV_NAMES = ['CI_ANTHROPIC_API_KEY', 'CI_ANTHROPIC_BASE_URL',
 export const SECRET_CREDENTIAL_NAMES = ['CI_ANTHROPIC_API_KEY', 'ANTHROPIC_API_KEY', 'GH_TOKEN'] as const
 /** The in-container runner's option that names a script to fail, as `--fail <file name>` pairs. */
 export const RUNNER_FAIL_OPTION = '--fail'
+/** Shell runner uses the same regex at both performance-lock transitions. */
+export const PERFORMANCE_EXCLUSIVE_PATTERN = /^test-(31|32)-/
+/** ACK-only storage deadline: an isolated scheduler workload, without a burst driver. */
+export function isAckBurstScript(file: string): boolean { return /^test-31-/.test(file) }
+
 export const PERFORMANCE_LOCK_TARGET = '/run/cscb-ci-performance.lock'
 export const PERFORMANCE_LOCK_FILE = 'performance.lock'
 /** The random bytes drawn for one canary: two hex characters each. */

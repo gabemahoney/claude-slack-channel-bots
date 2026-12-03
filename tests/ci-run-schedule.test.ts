@@ -59,6 +59,7 @@ import {
   durationTableWrongHeaderNote,
   fileNameNumberForm,
   isWholeNumber,
+  isAckBurstScript,
   isBurstDriverScript,
   isGateEligible,
   numberFormOf,
@@ -1264,17 +1265,20 @@ describe('current integration entrypoints: split discovery and scheduling', () =
     const full = validated(REPO_ROOT)
     const workloads = full.scripts.map(script => script.fileName).filter(file => file !== bootstrap)
     const local = workloads.filter(file => file.includes('-fmk-real-') || isBurstDriverScript(file))
-    const scheduler = workloads.filter(file => !local.includes(file))
+    const exclusive = workloads.filter(isAckBurstScript)
+    const scheduler = workloads.filter(file => !local.includes(file) && !exclusive.includes(file))
+    expect(exclusive).toEqual([scriptFile(31)])
+    expect(scheduler).not.toContain(scriptFile(31))
     expect(scheduler).toContain(scriptFile(13))
     expect(local).toEqual(expect.arrayContaining(realScriptFileNames().filter(isBurstDriverScript)))
-    expect(sortCanonical([...scheduler, ...local])).toEqual(sortCanonical(workloads))
+    expect(sortCanonical([...scheduler, ...local, ...exclusive])).toEqual(sortCanonical(workloads))
     const schedulerRun = validated(REPO_ROOT, scheduler)
     expect(schedulerRun.runScripts.map(script => script.fileName).filter(file => file !== bootstrap)).toEqual(sortCanonical(scheduler))
     expect(isGateEligible(schedulerRun.invocation)).toBe(false)
     const scheduled = scheduleFor(schedulerRun)
     expect(scheduled.assignment.every(shard => shard.assigned[0] === bootstrap)).toBe(true)
     expect(sortCanonical(scheduled.assignment.flatMap(shard => shard.assigned.slice(1)))).toEqual(sortCanonical(scheduler))
-    for (const file of local) {
+    for (const file of [...local, ...exclusive]) {
       const run = validated(REPO_ROOT, ['--shards', '1', file])
       expect(run.runScripts.map(script => script.fileName)).toEqual([bootstrap, file])
       expect(run.units.map(unit => unit.scripts.map(script => script.fileName))).toEqual([[file]])

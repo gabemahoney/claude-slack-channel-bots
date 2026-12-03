@@ -5230,3 +5230,104 @@ describe('SR-8 evidence verdicts (synthetic evidence, no runtime performance cla
     assertNoLeak(lines.join('\n'), sentinel)
   })
 })
+
+describe('test-31 storage evidence', () => {
+  const key = 'alpha'
+  const items: BurstItem[] = [1, 2].map(n => ({ key, phase: 'roots', channel: 'C123', ts: String(n), sender: 'U123' }))
+  const rows = (fsync = 2, appendMs = 4) => [
+    { kind: 'append', journal: 'queue', key, records: 1, bytes: 10, fsyncs: 1, at_mono_ms: 110 + appendMs, append_ms: appendMs, file_fsync_ms: fsync, dir_fsync_ms: 0 },
+    { kind: 'store', key, seq: 1, store: 'accepted', at_mono_ms: 111 + appendMs },
+    { kind: 'append', journal: 'queue', key, records: 1, bytes: 10, fsyncs: 1, at_mono_ms: 120 + 2 * appendMs, append_ms: appendMs, file_fsync_ms: fsync, dir_fsync_ms: 0 },
+    { kind: 'store', key, seq: 2, store: 'accepted', at_mono_ms: 121 + 2 * appendMs },
+    ...items.map(i => ({ kind: 'ack', keys: [key], ts: i.ts, outcome: 'acked', receive_to_ack_ms: 30 + 2 * appendMs, ack_call_ms: 0, at_mono_ms: 130 + 2 * appendMs })),
+  ]
+  test('normal and forced slow-fsync rows print bounded numeric append and ACK evidence', () => {
+    const normal = sr8Evidence.ackBurstDiagnostics(items, rows(), percentile)
+    expect(normal.complete).toBe(true)
+    expect(normal.lines).toHaveLength(2)
+    expect(normal.lines[0]).toContain('appends=2')
+    expect(normal.lines[0]).toContain('records_1=2')
+    expect(normal.lines[0]).toContain('fsync_p95_ms=2')
+    expect(normal.lines[0]).toContain('fsync_sum_ms=4')
+    expect(normal.lines[0]).toContain('append_wall_ratio=0.211')
+    expect(normal.lines[1]).toContain('receive_to_ack_p95_ms=38')
+    expect(normal.lines[1]).toContain('receive_to_ack_max_ms=38')
+    const slow = sr8Evidence.ackBurstDiagnostics(items, rows(150, 151), percentile)
+    expect(slow.complete).toBe(true)
+    expect(slow.lines[0]).toContain('fsync_p95_ms=150')
+    expect(slow.lines[0]).toContain('fsync_append_ratio=0.993')
+    expect(slow.lines.every(l => l.startsWith('recorded: ack-burst '))).toBe(true)
+  })
+  test('missing, empty and incomplete measurement files are explicit and never complete', () => {
+    const root = mkdtempSync(join(tmpdir(), 'ack-burst-evidence-'))
+    try {
+      const path = join(root, 'measurements.jsonl')
+      for (const content of [undefined, '', JSON.stringify(rows()[0]) + '\n', '{bad json}\n']) {
+        if (content !== undefined) writeFileSync(path, content)
+        const observed = sr8Evidence.readAckBurstDiagnostics(path, items, percentile)
+        expect(observed.complete).toBe(false)
+        expect(observed.lines.join('\n')).toContain('unavailable')
+      }
+      writeFileSync(path, rows().map(r => JSON.stringify(r)).join('\n') + '\n')
+      expect(sr8Evidence.readAckBurstDiagnostics(path, items, percentile)).toEqual(sr8Evidence.ackBurstDiagnostics(items, rows(), percentile))
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+  test('a complete burst snapshot survives an unfinished unrelated trailing write', () => {
+    const root = mkdtempSync(join(tmpdir(), 'ack-burst-snapshot-'))
+    try {
+      const path = join(root, 'measurements.jsonl')
+      const complete = jsonl(rows())
+      writeFileSync(path, complete)
+      const retained = sr8Evidence.readAckBurstDiagnostics(path, items, percentile)
+      expect(retained.complete).toBe(true)
+      writeFileSync(path, complete + '{"kind":"append","journal":"thread-memory"')
+      expect(sr8Evidence.readAckBurstDiagnostics(path, items, percentile)).toEqual(retained)
+      // An incomplete required row cannot complete the burst; a corrupt
+      // newline-terminated row remains fatal, even after a complete burst.
+      const required = rows()
+      writeFileSync(path, jsonl(required.slice(0, -1)) + JSON.stringify(required.at(-1)).slice(0, -1))
+      expect(sr8Evidence.readAckBurstDiagnostics(path, items, percentile).complete).toBe(false)
+      writeFileSync(path, complete + '{bad json}\n')
+      expect(sr8Evidence.readAckBurstDiagnostics(path, items, percentile).complete).toBe(false)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+  test('PSI deltas use numeric totals; missing, invalid and reset counters are unavailable', () => {
+    const before = 'some avg10=0.00 avg60=0.00 avg300=0.00 total=100\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=20\n'
+    const after = before.replace('total=100', 'total=250').replace('total=20', 'total=80')
+    expect(sr8Evidence.ackBurstPressureDelta('host', before, after)).toBe('recorded: ack-burst io-pressure source=host some_delta_us=150 full_delta_us=60')
+    for (const invalid of [undefined, '', 'some total=3', before.replace('total=100', 'total=NaN'), before.replace('total=100', 'total=99')]) {
+      expect(sr8Evidence.ackBurstPressureDelta('container', before, invalid)).toBe('recorded: ack-burst io-pressure source=container unavailable')
+    }
+  })
+  test('test-31 enables timing records, waits for flush, and prints evidence before the deadline assertion', () => {
+    const script = source('test-31-fmk-ack-burst.sh')
+    expect(script).toContain('test_measurements:true,test_measurement_timings:true')
+    expect(script).toContain('burst_measurements_flushed')
+    const poll = declaration(script, 'burst_measurements_flushed')
+    const evidence = declaration(script, 'burst_storage_evidence')
+    expect(poll).toContain('ack-burst-diagnostics')
+    expect(poll).toContain('> "${SCENARIO_ROOT}/ack-burst-evidence.txt"')
+    expect(evidence).toContain('cat "${SCENARIO_ROOT}/ack-burst-evidence.txt"')
+    expect(evidence.includes('test-measurements.jsonl')).toBe(false)
+    expect(script.indexOf('ack-burst-diagnostics')).toBeGreaterThan(0)
+    expect(script.indexOf('ack-burst-diagnostics')).toBeLessThan(script.indexOf('assert over_limit == negative == 0'))
+    expect(script.match(/ack-burst-pressure/g)).toHaveLength(2)
+    expect(script).toContain('elapsed > 3000')
+  })
+  test('docs describe test-31 exclusive placement, evidence and the unchanged driver boundary', () => {
+    const guide = readFileSync(join(import.meta.dir, '../docs/testing-guide.md'), 'utf8')
+    const readme = readFileSync(join(import.meta.dir, 'README.md'), 'utf8')
+    const docker = readFileSync(join(import.meta.dir, '../docker/README.md'), 'utf8')
+    for (const text of [guide, readme, docker]) {
+      expect(text).toContain('test-31')
+      expect(text).toContain('--exclusive')
+      expect(text).toContain('io-pressure')
+    }
+    expect(docker).toContain('ACK-only test-31')
+    const architecture = readFileSync(join(import.meta.dir, '../docs/architecture.md'), 'utf8')
+    const guard = block(architecture, 'An account-local `performance.lock`', '`tests/runner.sh`').replace(/\s+/g, ' ')
+    for (const required of ['test-31', 'test-32', 'baseline daemon', 'exclusive', 'participating `/ci`', 'unrelated host work']) {
+      expect(guard.includes(required)).toBe(true)
+    }
+  })
+})
