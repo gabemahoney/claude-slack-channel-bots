@@ -506,7 +506,7 @@ try {
     const calls=interval.filter(r=>r.kind==='call')
     check(!calls.some(r=>verb(r.words)==='send-keys'),'keys typed during DOWN interval')
     const launches=calls.filter(r=>['spawn','resume'].includes(verb(r.words)!))
-    check(launches.length>0,'DOWN interval never exercised message-triggered relaunch')
+    check(launches.length>0,'DOWN interval never exercised relaunch')
     for(const call of launches) {
       const index=interval.indexOf(call), next=interval.findIndex((r,i)=>i>index&&r.kind==='call'&&r.pid===call.pid)
       const effects=interval.slice(index+1,next<0?undefined:next)
@@ -904,7 +904,7 @@ try {
       ['another verb launch fault',()=>writeDown(downItems,downCalls.replace('spawn \\*','resume \\*')),'unblocked native launch'],
       ['stale launch fault before call',()=>{const lines=downCalls.trimEnd().split('\n');writeDown(downItems,[lines[0],lines[2],lines[1],...lines.slice(3)].join('\n')+'\n')},'unblocked native launch'],
       ['exhausted launch fault',()=>writeDown(downItems,downCalls.replace('999999','0')),'unblocked native launch'],
-      ['no relaunch exercise',()=>writeDown(downItems,downCalls.split('\n')[0]+'\n'),'never exercised message-triggered relaunch'],
+      ['no relaunch exercise',()=>writeDown(downItems,downCalls.split('\n')[0]+'\n'),'never exercised relaunch'],
       ['native bot came up',()=>writeDown(downItems,downCalls,{...paused,state:'waiting'}),'live or wrong native row'],
       ['native bot restarted then ended',()=>writeDown(downItems,downCalls,{...paused,session_id:'new-session'}),'native launch changed'],
       ['wrong native row',()=>writeDown(downItems,downCalls,{...paused,instance_id:'cscb_other'}),'live or wrong native row'],

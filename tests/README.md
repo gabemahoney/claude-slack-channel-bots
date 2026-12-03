@@ -500,7 +500,7 @@ tests/
                                    # warning, and that the CLI's `stop` finds the server
     test-31-fmk-ack-burst.sh # /, exclusive performance guard; isolated test-1 + test-31 --exclusive scheduler job; fmk mode: explicit membership/readiness before 1,000 concurrent Slack events for one silent stub persona, every actual WebSocket ACK
                                    # within 3,000 ms of its pre-send monotonic timestamp; exactly 1,000 items remain outstanding with no typing, receipts or model calls
-    test-32-fmk-real-order.sh      # real Claude: down-queue FIFO/faults/restart, 20-DM and strict/open thread-selected latency at 100,000 threads with two personas
+    test-32-fmk-real-order.sh      # real Claude: start-pass refusal while down, queued FIFO/faults/restart, 20-DM and strict/open thread-selected latency at 100,000 threads with two personas
     test-33-fmk-real-keys.sh       # swallowed text/Enter, repeated misses, unknown outcomes and 5,000-byte multipart recovery
     test-34-fmk-real-compact.sh    # explicit /compact on every gate run proves post-compaction delivery with ordered exact receipts
     test-35-fmk-real-restarts.sh   # restart, resume, new conversation and markerless upgrade replacement
@@ -1160,13 +1160,14 @@ rewrite, with one `fault` log line per application.
 Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials verify later exact receipts and durable queue progress; no pane or native compaction marker establishes lifecycle state. Diagnostics omit pane text.
 
 Test 32 installs counted `unknown-untyped` spawn/resume faults before pausing
-the bot, so message-triggered recovery cannot relaunch it during intake.
-It proves all 13 items (10 Slack, two interject and one cron) were accepted
-while the actual agent-director row stayed ended and unchanged, every
-attempted relaunch was refused before execution, and no send or delivery
-occurred. Only after this proof, with the server stopped, does it release the
-faults under their lock and restart; cumulative delivery checks remain
-13, 33 and 53 items.
+the bot, records the DOWN baseline, then restarts the server so the start
+pass exercises a refused relaunch. It waits for the new Slack socket before
+intake. It proves all 13 items (10 Slack, two interject and one cron) were
+accepted while the actual agent-director row stayed ended (or proved missing)
+and unchanged, every attempted relaunch was refused before execution, and no
+send or delivery occurred. Only after this proof, with the server stopped,
+does it release the faults under their lock and restart; including the
+receipted pre-pause turn, cumulative delivery checks remain 14, 34 and 54 items.
 
 #### Heavy inventory and invocation
 
