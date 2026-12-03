@@ -5,7 +5,17 @@ TEST_NAME="test-37-fmk-real-mcp"
 source "$(dirname "$0")/lib/scenario.sh"
 source "$(dirname "$0")/lib/real-scenario.sh"
 CASE_ASSERT="${SCENARIO_FIXTURES}/real-case-assertions.ts"
-case_assert() { bun "${CASE_ASSERT}" "$1" "${SLACK_STATE_DIR}" "${REAL_KEY}" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${@:2}"; }
+case_assert() {
+    local assertion_output assertion_rc=0
+    assertion_output="$(bun "${CASE_ASSERT}" "$1" "${SLACK_STATE_DIR}" "${REAL_KEY}" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${@:2}")" || assertion_rc=$?
+    if (( assertion_rc )); then
+        # CASE1/CASE4 capture stdout. Preserve the proof's failure evidence
+        # outside that capture while returning its original exit status.
+        [[ -z "${assertion_output}" ]] || printf '%s\n' "${assertion_output}" >&2
+        return "${assertion_rc}"
+    fi
+    printf '%s\n' "${assertion_output}"
+}
 # start_server returns once the PID file exists; the persona's Slack socket
 # opens after that, and the stub refuses a DM push while the label has no open
 # socket (409 no-open-socket). After the stop, record every socket ticket the

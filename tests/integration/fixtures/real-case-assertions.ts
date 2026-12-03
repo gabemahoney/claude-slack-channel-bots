@@ -2,7 +2,7 @@
 import { existsSync, readFileSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { GetResult } from 'agent-director'
-import { auditReceipts, captureReceiptJournal, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, readShimLog, receiptJournal, receiptsRecord, shimWords, transcriptFiles, workloadItem, workloadItems } from './transcript-receipts.ts'
+import { auditReceipts, captureReceiptJournal, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, readShimLog, receiptJournal, receiptsRecord, shimWords, shimCommand, transcriptFiles, workloadItem, workloadItems } from './transcript-receipts.ts'
 import { assertBusyProof, emitBusyProofFailure, pollBusyProof, type BusyProofSnapshot } from './busy-proof.ts'
 function check(value: unknown, reason: string): asserts value { if (!value) throw new Error(reason) }
 /** Exit status for a case whose complete receipt audit does not pass yet; its
@@ -13,21 +13,22 @@ const RECEIPTS_PENDING_EXIT = 75
 class ReceiptsPending extends Error {}
 type KeyCall = { at: number; words: string[]; pid?: string }
 function callArgument(call: KeyCall, flag: string): string | undefined {
-  const at = call.words.indexOf(flag)
-  return at >= 0 ? call.words[at + 1] : call.words.find(word => word.startsWith(flag + '='))?.slice(flag.length + 1)
+  const { args } = shimCommand(call.words), at = args.indexOf(flag)
+  return at >= 0 ? args[at + 1] : args.find(word => word.startsWith(flag + '='))?.slice(flag.length + 1)
 }
 /** Native busy-send booleans use =true; conditional pause/reuse use a bare
  * flag. Ambiguous, false or unknown values cannot prove either operation. */
 function trueCallFlag(call: KeyCall, flag: string): boolean {
-  const entries = call.words.flatMap((word, at) => word === flag || word.startsWith(flag + '=') ? [{ word, at }] : [])
+  const { args } = shimCommand(call.words)
+  const entries = args.flatMap((word, at) => word === flag || word.startsWith(flag + '=') ? [{ word, at }] : [])
   if (entries.length !== 1) return false
   const { word, at } = entries[0]!
-  return word === flag + '=true' || (word === flag && (call.words[at + 1] === undefined || call.words[at + 1]!.startsWith('--')))
+  return word === flag + '=true' || (word === flag && (args[at + 1] === undefined || args[at + 1]!.startsWith('--')))
 }
 /** Bind a consumed reply-loss fault to the actual covered send and its
  * pre-existing durable intent. No native screen or inferred state. */
 export function assertCoveredSendFault(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string) {
-  const fault = faults.find(f => f.words[0] === 'send-keys' && f.words[1] === 'send_mode=wait_turn'
+  const fault = faults.find(f => shimCommand(f.words).verb === 'send-keys' && f.words[1] === 'send_mode=wait_turn'
     && f.words[2] === 'unknown-typed' && Number(f.words[3]) > 0 && f.pid)
   check(fault, 'covered send reply fault not consumed')
   const send = calls.find(c => c.pid === fault.pid && c.at <= fault.at && c.words.includes('send-keys')
@@ -256,7 +257,7 @@ export function assertResetKeyRecovery(journal: any[], calls: KeyCall[], faults:
   check(normalEnter && normalEnter.at - firstKey.at >= 500, 'reset text lacks its guarded delayed Enter')
   check(faults.some(fault => fault.at >= firstKey.at && fault.at < normalEnter.at
     && !!fault.pid && fault.pid === firstKey.pid
-    && fault.words[0] === 'send-keys' && fault.words[1] === 'no_enter' && fault.words[2] === 'swallow'),
+    && shimCommand(fault.words).verb === 'send-keys' && fault.words[1] === 'no_enter' && fault.words[2] === 'swallow'),
     'reset first retype was not swallowed by the injected text fault')
   const stages = [first.at - initialKey.at, recovery.at - normalEnter.at, second.at - recoveryKeyCall.at]
   for (const [n, elapsed] of stages.entries()) {
@@ -268,14 +269,14 @@ export function assertResetKeyRecovery(journal: any[], calls: KeyCall[], faults:
   return { session: initial.session_id, stages, sends: newer.map(record => ({ kind: record.send_kind, at: record.at })) }
 }
 
-const isTypedReconnect = (call: KeyCall) => call.words.includes('send-keys') && call.words.some(word => word.startsWith('/mcp reconnect'))
+const isTypedReconnect = (call: KeyCall) => shimCommand(call.words).verb === 'send-keys' && callArgument(call, '--text')?.startsWith('/mcp reconnect') === true
 export function coveredReconnectPairs(calls: KeyCall[], instance: string, after = -Infinity, before = Infinity) {
   const pairs: Array<{ pause: KeyCall; resume: KeyCall }> = []
   let pause: KeyCall | undefined
   for (const call of calls) {
     if (callArgument(call, '--instance-id') !== instance || !Number.isFinite(call.at) || call.at < after || call.at >= before) continue
-    if (call.words[0] === 'pause') pause = trueCallFlag(call, '--only-if-waiting') ? call : undefined
-    if (call.words[0] === 'resume' && pause && call.at >= pause.at) { pairs.push({ pause, resume: call }); pause = undefined }
+    if (shimCommand(call.words).verb === 'pause') pause = trueCallFlag(call, '--only-if-waiting') ? call : undefined
+    if (shimCommand(call.words).verb === 'resume' && pause && call.at >= pause.at) { pairs.push({ pause, resume: call }); pause = undefined }
   }
   return pairs
 }
@@ -289,6 +290,32 @@ function logLineAt(line: string): number {
   return stamp === undefined ? NaN : Date.parse(stamp)
 }
 const LOG_STAMP_MS = 1
+/** Failure-only projection of recorded calls. Never include shim parent argv,
+ * environment/agent arguments, text, paths or other free-form values. */
+function reconnectCallEvidence(calls: KeyCall[], key: string, after: number) {
+  const flags = new Set(['--store-path', '--home', '--tmux-command', '--create-if-missing', '--instance-id', '--cwd', '--agent', '--template',
+    '--relay-mode', '--only-if-waiting', '--reuse-finished', '--text', '--send-mode', '--confirmed-delivery', '--caller-uuid', '--delivery-request-id',
+    '--no-enter', '--key', '--allow-pending', '--n-lines', '--request-token', '--expect-pane-sha256', '--env', '--extra-env', '--agent-args'])
+  const booleans = new Set(['--create-if-missing', '--only-if-waiting', '--reuse-finished', '--confirmed-delivery', '--no-enter', '--allow-pending'])
+  const verbs = new Set(['pause', 'resume', 'spawn', 'send-keys', 'status', 'get', 'list', 'get-many', 'find-missing', 'sweep', 'read-pane',
+    'kill', 'get-delivery', 'get-permission', 'decide', 'make-template', 'list-subagents', 'record-pane-answer'])
+  return calls.filter(c => Number.isFinite(c.at) && c.at >= after && callArgument(c, '--instance-id') === 'cscb_' + key).map(c => {
+    const command = shimCommand(c.words), safe: string[] = [], verb = verbs.has(command.verb!) ? command.verb : '[redacted]'
+    for (let at = 0; at < c.words.length; at++) {
+      const word = c.words[at]!, flag = word.split('=', 1)[0]!
+      if (word === command.verb) { safe.push(verb!); continue }
+      if (!flags.has(flag)) { safe.push('[redacted]'); continue }
+      const equals = word.indexOf('='), value = equals >= 0 ? word.slice(equals + 1) : undefined
+      if (booleans.has(flag)) {
+        safe.push(value === undefined ? flag : flag + '=' + (['true', 'false'].includes(value) ? value : '[redacted]'))
+      } else {
+        safe.push(flag, '[redacted]')
+        if (equals < 0 && c.words[at + 1] !== undefined) at++
+      }
+    }
+    return { at: c.at, verb, words: safe }
+  })
+}
 /** test-37 reconnect proof for the item whose first fixed part is `fixedText`:
  * Covered sends require a conditional pause, ordered resume and fresh MCP
  * connection. A definite no-transcript resume refusal instead requires its
@@ -323,8 +350,8 @@ export function assertReconnectProof(fixedText: string, calls: KeyCall[], logLin
     check(trueCallFlag(sent, '--confirmed-delivery'), 'covered send is not confirmed-delivery=true')
     const instance = 'cscb_' + key
     check(callArgument(sent, '--instance-id') === instance && !!callArgument(sent, '--caller-uuid') && !!callArgument(sent, '--delivery-request-id'), 'covered send identity missing or foreign')
-    if (gated) check(!calls.some(c => callArgument(c, '--instance-id') === instance && ['pause', 'resume', 'spawn'].includes(c.words[0]!) && !(c.at < holdStart! || c.at >= after)), 'covered reconnect inside the gate hold')
-    check(!calls.some(c => callArgument(c, '--instance-id') === instance && c.words[0] === 'pause'
+    if (gated) check(!calls.some(c => callArgument(c, '--instance-id') === instance && ['pause', 'resume', 'spawn'].includes(shimCommand(c.words).verb!) && !(c.at < holdStart! || c.at >= after)), 'covered reconnect inside the gate hold')
+    check(!calls.some(c => callArgument(c, '--instance-id') === instance && shimCommand(c.words).verb === 'pause'
       && c.at >= after && c.at < sent.at && !trueCallFlag(c, '--only-if-waiting')), 'covered reconnect used an unconditional pause')
     const pairs = coveredReconnectPairs(calls, instance, after, sent.at)
     check(pairs.length > 0, 'covered delivery lacks conditional pause then resume')
@@ -335,7 +362,7 @@ export function assertReconnectProof(fixedText: string, calls: KeyCall[], logLin
     const refused = lines.filter(l => /\[slack\] spawnForPersona: Err(?:NoSessionId|JsonlNeverWritten|JsonlMissing) message=/.test(l.line)
       && l.line.includes(`on resume for `) && l.line.includes(`(key=${key})`)
       && Number.isFinite(l.at) && l.at >= pair.resume.at && l.at + LOG_STAMP_MS <= sent.at)
-    const spawns = calls.filter(c => c.words[0] === 'spawn' && callArgument(c, '--instance-id') === instance
+    const spawns = calls.filter(c => shimCommand(c.words).verb === 'spawn' && callArgument(c, '--instance-id') === instance
       && Number.isFinite(c.at) && c.at >= pair.resume.at && c.at < sent.at)
     if (refused.length || spawns.length) {
       check(spawns.length === 1 && trueCallFlag(spawns[0]!, '--reuse-finished'), 'covered no-transcript resume lacks one same-id reuse spawn')
@@ -475,7 +502,7 @@ try {
     const lines=readShimLog(shim!).split('\n').filter(Boolean), mark=Number(arg2)
     check(Number.isSafeInteger(mark)&&mark>=0&&mark<=lines.length,'invalid DOWN interval shim mark')
     const interval=lines.slice(mark).map(line=>{const f=line.split('\t');return {kind:f[0],pid:f[2],ppid:f[3],parent:f[4],words:shimWords(f[5]!)}})
-    const verb=(words:string[])=>{let i=0;while(words[i]?.startsWith('--')) i+=words[i]!.includes('=')?1:2;return words[i]}
+    const verb=(words:string[])=>shimCommand(words).verb
     const calls=interval.filter(r=>r.kind==='call')
     check(!calls.some(r=>verb(r.words)==='send-keys'),'keys typed during DOWN interval')
     const launches=calls.filter(r=>['spawn','resume'].includes(verb(r.words)!))
@@ -483,7 +510,7 @@ try {
     for(const call of launches) {
       const index=interval.indexOf(call), next=interval.findIndex((r,i)=>i>index&&r.kind==='call'&&r.pid===call.pid)
       const effects=interval.slice(index+1,next<0?undefined:next)
-      check(effects.some(f=>f.kind==='fault'&&f.pid===call.pid&&f.ppid===call.ppid&&f.parent===call.parent&&f.words[0]===verb(call.words)&&f.words[1]==='*'&&f.words[2]==='unknown-untyped'&&Number(f.words[3])>0),'unblocked native launch during DOWN interval')
+      check(effects.some(f=>f.kind==='fault'&&f.pid===call.pid&&f.ppid===call.ppid&&f.parent===call.parent&&shimCommand(f.words).verb===verb(call.words)&&f.words[1]==='*'&&f.words[2]==='unknown-untyped'&&Number(f.words[3])>0),'unblocked native launch during DOWN interval')
     }
     const log=readFileSync(join(state!,'server.log'),'utf8').split('\n').filter(Boolean)
     check(log.length>=baseline.logLines,'DOWN interval lost diagnostic baseline')
@@ -1148,7 +1175,15 @@ try {
     } finally {await queue.stop()}
     rmSync(dir,{recursive:true,force:true})
   } else throw new Error('unknown lane-1 assertion')
-} catch(error) { console.error('real-case-assertions: '+(error instanceof Error?error.message:'unknown'));process.exit(error instanceof ReceiptsPending?RECEIPTS_PENDING_EXIT:1) }
+} catch(error) {
+  if (command === 'reconnect-proof') {
+    try {
+      check(typeof key === 'string' && Number.isFinite(Number(arg2)), 'unusable evidence mark')
+      console.log('recorded: reconnect-proof AD calls ' + JSON.stringify(reconnectCallEvidence(calls(), key, Number(arg2))))
+    } catch { console.log('recorded: reconnect-proof AD calls unavailable') }
+  }
+  console.error('real-case-assertions: '+(error instanceof Error?error.message:'unknown'));process.exit(error instanceof ReceiptsPending?RECEIPTS_PENDING_EXIT:1)
+}
 
 }
 if (import.meta.main) await main()
