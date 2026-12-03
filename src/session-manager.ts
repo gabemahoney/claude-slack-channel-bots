@@ -2632,15 +2632,16 @@ export const COLLISION_GET_SITE: OwnRowReadSite = Object.freeze({ site: 'spawnFo
  */
 let killFailureAlerts: KillFailureAlerts | undefined
 
-export function buildReconnectKillFailureHoldQueryFailedLog(key: string, error: unknown): string {
-  return `[slack] reconnect persona=${key}: kill-failure hold query failed; held: ${describeThrownValue(error)}`
+/** `failure` is already-redacted text (the caller's `describeThrownValue(err)`), never a raw caught error. */
+export function buildReconnectKillFailureHoldQueryFailedLog(key: string, failure: string): string {
+  return `[slack] reconnect persona=${key}: kill-failure hold query failed; held: ${failure}`
 }
 
 /** Match the engine's kill-failure hold at every reconnect mutation boundary. */
 function hasOpenKillFailureAlert(key: string): boolean {
   try { return killFailureAlerts?.isOpen(key) === true }
   catch (error) {
-    console.error(buildReconnectKillFailureHoldQueryFailedLog(key, error))
+    console.error(buildReconnectKillFailureHoldQueryFailedLog(key, describeThrownValue(error)))
     return true
   }
 }
