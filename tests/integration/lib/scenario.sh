@@ -7225,12 +7225,20 @@ shared_queue_receipts() {
 shared_wait_queue_drained() {
     require_ci_image shared_wait_queue_drained
     local key="$1" originals="$2"; shift 2
-    local idle="${DELIVERY_IDLE_WAIT_S:?}" overall="${DELIVERY_MAX_WAIT_S:?}" started last now status progress most=0
+    local idle="${DELIVERY_IDLE_WAIT_S:?}" overall="${DELIVERY_MAX_WAIT_S:?}" started last now status progress most=0 failure=''
+    local stderr_file="${SCENARIO_ROOT:?}/queue-receipt-${BASHPID}-${RANDOM}.stderr"
+    ( set -C; : > "${stderr_file}" ) || fail 'shared_wait_queue_drained: could not create stderr evidence'
     _scenario_check_timeout "${idle}" shared_wait_queue_drained
     _scenario_check_timeout "${overall}" shared_wait_queue_drained
     started="$(_scenario_now_ms)"; last="${started}"
     while :; do
-        status="$(shared_queue_receipts "${key}" "${originals}" "$@")" || status=''
+        if status="$(shared_queue_receipts "${key}" "${originals}" "$@" 2> "${stderr_file}")"; then
+            cat "${stderr_file}" >&2
+            failure=''
+        else
+            failure="$(tail -n 1 "${stderr_file}")"; failure="${failure:0:1024}"
+            status=''
+        fi
         now="$(_scenario_now_ms)"
         (( now - started < overall * 1000 )) || break
         if [[ -n "${status}" ]]; then
@@ -7242,6 +7250,8 @@ shared_wait_queue_drained() {
         sleep "${SCENARIO_POLL_S}"
     done
     [[ -z "${status}" ]] || printf 'recorded: queue receipt evidence %s\n' "${status}"
+    # Stderr: some callers discard this helper's stdout evidence.
+    [[ -z "${failure}" ]] || printf 'recorded: queue receipt failure %s\n' "${failure}" >&2
     fail "shared_wait_queue_drained: incomplete receipts for ${key} (progress=${most}, idle=${idle}s, overall=${overall}s)"
 }
 shared_thread_joins() {

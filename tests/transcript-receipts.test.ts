@@ -12,6 +12,7 @@ import { buildTagParts } from '../src/tag-wrapper.ts'
 import { createReplyReminders, REPLY_REMINDER_TEXT } from '../src/reply-reminder.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { CLAUDE_COVERED_FORM_A_FIXTURE_VERSION, CLAUDE_COVERED_FORM_B_VERSION, CLAUDE_COVERED_UNEXAMINED_VERSION } from './fixtures/claude-covered-versions.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
 import { acceptedRecord, deliveredRecord, fixedRecord, injectedInput, sentRecord, slackInput } from './test-helpers/delivery-queue.ts'
 import { eligibleChannels, populationChannels, SR8_POPULATION_CHANNEL_COUNT } from './test-helpers/thread-memory.ts'
@@ -245,12 +246,16 @@ test.each((['strict', 'open'] as const).flatMap(mode =>
   h.options.mode = mode
   const home = mkdtempSync(join(tmpdir(), 'thread-cli-'))
   cleanups.push(async () => rmSync(home, { recursive: true, force: true }))
-  const transcript = join(home, 'session.jsonl'), shim = join(home, 'shim.log'), marker = join(home, 'image-marker'), cli = join(home, 'receipts.ts')
+  const transcript = join(home, 'session.jsonl'), shim = join(home, 'shim.log'), marker = join(home, 'image-marker'), cli = join(home, 'tests/integration/fixtures/transcript-receipts.ts')
   mkdirSync(join(home, 'queue'))
+  mkdirSync(dirname(cli), { recursive: true })
+  mkdirSync(join(home, 'tests/fixtures'), { recursive: true })
+  writeFileSync(join(home, 'tests/fixtures/claude-covered-versions.ts'), readFileSync(join(import.meta.dir, 'fixtures/claude-covered-versions.ts')))
   writeFileSync(marker, '')
-  // Only the copied entrypoint's marker location changes. The complete
-  // audit, packed matcher, selection, printing and exit path execute as shipped.
-  writeFileSync(cli, readFileSync(join(import.meta.dir, 'integration/fixtures/transcript-receipts.ts'), 'utf8').replaceAll("'/etc/cscb-ci-image'", JSON.stringify(marker)))
+  // Preserve the /tests relative layout with its pure leaf dependency.
+  // Only the marker location changes; the complete CLI executes as shipped.
+  writeFileSync(cli, readFileSync(join(import.meta.dir, 'integration/fixtures/transcript-receipts.ts'), 'utf8')
+    .replaceAll("'/etc/cscb-ci-image'", JSON.stringify(marker)))
   if (change === 'wrong via') h.journal[0].via = 'dm'
   if (change === 'absent hung') h.options.hung = '1800000001.000001'
   if (change === 'resolved hung') {
@@ -390,7 +395,7 @@ const plans = {
   refused: { stages: [[10, 'text'], [5010, 'text']], refused: [10, 40] },
 } satisfies Record<string, { stages: [number, SendKind][]; fault?: [number, string]; waiting?: number; refused?: [number, number] }>
 type Plan = keyof typeof plans
-async function fixture(seed = true, projects = false) {
+async function fixture(seed = true, projects = false, sessionId = 'session') {
   const stateDir = mkdtempSync(join(tmpdir(), 'reminder-receipts-'))
   let now = 1000
   const queue = createDeliveryQueue({ stateDir, now: () => now })
@@ -399,7 +404,7 @@ async function fixture(seed = true, projects = false) {
   // test33 slices find transcripts under the scenario's HOME/.claude/projects.
   const transcriptDir = projects ? join(stateDir, '.claude/projects/work') : stateDir
   mkdirSync(transcriptDir, { recursive: true })
-  const transcript = join(transcriptDir, 'session.jsonl'), shimLog = join(stateDir, 'shim.log'), journal = join(stateDir, 'queue/alpha.jsonl')
+  const transcript = join(transcriptDir, `${sessionId}.jsonl`), shimLog = join(stateDir, 'shim.log'), journal = join(stateDir, 'queue/alpha.jsonl')
   const takes: object[] = [], calls: string[] = [], lines: string[] = []
   const adapters = { parseDeliveryTranscriptRecord, receiptTextMatches }
   const persona = makeMultiPersonaConfig([{ name: 'alpha' }], stateDir).personas[0]!
@@ -411,7 +416,7 @@ async function fixture(seed = true, projects = false) {
     const base = now, { stages, fault, waiting, refused } = plans[plan] as { stages: [number, SendKind][]; fault?: [number, string]; waiting?: number; refused?: [number, number] }
     for (const [attempt, [offset, send_kind]] of stages.entries()) {
       now = base + offset
-      await queue.append('alpha', { v: 1, kind: 'sent', seq, part: 1, attempt: attempt + 1, send_kind, at: now, session_id: 'session', transcript_path: transcript, transcript_size: 0 })
+      await queue.append('alpha', { v: 1, kind: 'sent', seq, part: 1, attempt: attempt + 1, send_kind, at: now, session_id: sessionId, transcript_path: transcript, transcript_size: 0 })
       const words = send_kind === 'enter' ? '--key Enter'
         : `--text ${text.replace(/[^a-zA-Z0-9]/g, c => '\\' + c)} --no-enter`
       calls.push(`call\t${now / 1000}\t${seq}-${attempt}\t1\tbun\tsend-keys --instance-id cscb_alpha ${words}`)
@@ -424,7 +429,7 @@ async function fixture(seed = true, projects = false) {
     }
     if (waiting !== undefined) lines.push('[slack] delivery-launch-first-waiting: ' + JSON.stringify({ key: 'alpha', session_id: 'session', at: base + waiting }))
     now += 10
-    takes.push({ ...promptEntry(text), uuid: `take-${seq}`, sessionId: 'session', timestamp: new Date(now).toISOString() })
+    takes.push({ ...promptEntry(text), uuid: `take-${seq}`, sessionId, timestamp: new Date(now).toISOString() })
     await queue.append('alpha', { v: 1, kind: 'delivered', seq, part: 1, at: now, receipt: { path: transcript, uuid: `take-${seq}` } })
     lines.push(diagnostic('message-delivered'))
     now += 10
@@ -466,23 +471,26 @@ async function fixture(seed = true, projects = false) {
 // literals are independent fixtures for its measured Claude Wait Turn shape.
 const wakePrefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "FileChanged": '
 const wakeSuffix = '\n</system-reminder>'
-async function coveredReceiptFixture(count = 2, batched = false, input = (i: number) => injectedInput({ text: `covered ${i}` })) {
-  const h = await fixture(false)
+async function coveredReceiptFixture(count = 2, batched = false, input = (i: number) => injectedInput({ text: `covered ${i}` }),
+  rowOverrides: Record<string, any> = {}) {
+  const h = await fixture(false, false, rowOverrides.sessionId)
   for (let i = 0; i < count; i++) await h.send(input(i))
   h.options.expectedCount = count
   const original = jsonLines(h.transcript)
   const body = (texts: string[]) => texts.map((text, i) => `[agent-director: message ${i + 1} of ${texts.length}]\n${text}`).join('\n\n')
   const wrapped = (entry: any, texts: string[]) => ({ ...entry,
+    // The producer-stamped fixture models 2.1.296, independent of promptEntry's minimum version.
+    version: CLAUDE_COVERED_FORM_A_FIXTURE_VERSION,
     origin: { kind: 'task-notification', producer: 'session-task' },
-    message: { role: 'user', content: wakePrefix + body(texts) + wakeSuffix },
+    message: { role: 'user', content: wakePrefix + body(texts) + wakeSuffix }, ...rowOverrides,
   })
   const takes = batched ? [wrapped(original.at(-1), original.map(e => e.message.content))]
     : original.map(e => wrapped(e, [e.message.content]))
   const rows = jsonLines(h.journal).map(r => r.kind === 'sent'
     ? { v: 1, kind: 'submitted', seq: r.seq, part: r.part, attempt: r.attempt, at: r.at,
-      instance_id: 'cscb_alpha', session_id: 'session', caller_uuid: 'caller', delivery_request_id: `delivery-${r.seq}` }
+      instance_id: 'cscb_alpha', session_id: original[0].sessionId, caller_uuid: 'caller', delivery_request_id: `delivery-${r.seq}` }
     : r.kind === 'delivered' ? { ...r, receipt: { path: 'agent-director:get-delivery', uuid: `delivery-${r.seq}` },
-      ad: { session_id: 'session', launch_token: 'launch', evidence_kind: null } } : r)
+      ad: { session_id: original[0].sessionId, launch_token: 'launch', evidence_kind: null } } : r)
   writeFileSync(h.shimLog, readFileSync(h.shimLog, 'utf8').split('\n').map(line => {
     if (!line) return line
     const seq = line.split('\t')[2]!.split('-')[0]
@@ -495,6 +503,62 @@ async function coveredReceiptFixture(count = 2, batched = false, input = (i: num
   save()
   return { ...h, rows, takes, original, save }
 }
+
+// b.cny artifacts/real-wake-rows.md: test-32 heavy2 identity and decoded
+// FileChanged stderr. Version comes from its job/billing header; the old
+// failure projection withheld the real row's content and version.
+const real280Part = '<channel source="slack-channel-router" chat_id="D0ORDER" channel_name="dm" message_id="1796234776.897087" user="stub-u0order" user_id="U0ORDER" ts="1796234776.897087" via="dm">order before-pause turn</channel>'
+async function real280ReceiptFixture() {
+  const h = await coveredReceiptFixture(1, false, undefined, {
+    type: 'user', uuid: '1be28ad5-da09-4f04-81be-112116581be9', parentUuid: 'a5c7543e-9c5f-4c4f-83f0-b35def86db3a',
+    sessionId: '12a2165d-8644-46df-a08d-aea6206bf63f', isSidechain: false, permissionMode: 'default',
+    version: CLAUDE_COVERED_FORM_B_VERSION, origin: { kind: 'task-notification' },
+    message: { role: 'user', content: wakePrefix + '[agent-director: message 1 of 1]\n' + real280Part + wakeSuffix },
+  })
+  // Bind synthetic queue/shim evidence to the real part without changing bytes.
+  h.rows.find(r => r.kind === 'fixed')!.parts = [real280Part]
+  const shellWord = (text: string) => text.replace(/[^a-zA-Z0-9]/g, c => '\\' + c)
+  writeFileSync(h.shimLog, readFileSync(h.shimLog, 'utf8').replace(shellWord(h.original[0].message.content), shellWord(real280Part)))
+  h.save()
+  return h
+}
+
+test('b.cny covered progress follows held intent order rather than seq order', async () => {
+  const h = await coveredReceiptFixture(2, false, undefined, {
+    version: CLAUDE_COVERED_FORM_B_VERSION, origin: { kind: 'task-notification' },
+  })
+  const later = Math.max(...h.rows.filter(r => r.kind === 'delivered').map(r => r.at)) + 100
+  h.rows.find(r => r.kind === 'submitted' && r.seq === 1).at = later
+  h.rows.find(r => r.kind === 'delivered' && r.seq === 1).at = later + 20
+  h.takes[0].timestamp = later + 10
+  h.takes.reverse()
+  h.save()
+  expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(2)
+})
+
+test('b.cny covered receipt audit accepts the real Form B test-32 row recipe', async () => {
+  const h = await real280ReceiptFixture()
+  expect(h.audit()).toMatchObject({ items: 1, duplicates: 0 })
+  expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(1)
+  expect(deliveryFailureEvidence(h.options, h.entries(), h.adapters).sessionTakeins).toBe(1)
+})
+
+test.each(['missing-version', 'form-a-kind-only', 'unexamined-version-kind-only', 'form-b-producer',
+  'form-b-extra-origin-key', 'form-b-wrong-prefix', 'form-b-sidechain'])(
+  'b.cny covered receipt audit rejects %s', async fault => {
+    const h = await real280ReceiptFixture(), take = h.takes[0]!
+    if (fault === 'missing-version') delete take.version
+    if (fault === 'form-a-kind-only') take.version = CLAUDE_COVERED_FORM_A_FIXTURE_VERSION
+    if (fault === 'unexamined-version-kind-only') take.version = CLAUDE_COVERED_UNEXAMINED_VERSION
+    if (fault === 'form-b-producer') take.origin.producer = 'session-task'
+    if (fault === 'form-b-extra-origin-key') take.origin.subkind = 'other'
+    if (fault === 'form-b-wrong-prefix') take.message.content = 'extra' + take.message.content
+    if (fault === 'form-b-sidechain') take.isSidechain = true
+    h.save()
+    expect(h.audit).toThrow()
+    expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(0)
+  },
+)
 
 test.each([false, true])('covered receipt audit proves 13 exact parts through documented wrapping (batch=%s)', async batched => {
   const h = await coveredReceiptFixture(13, batched)
@@ -582,7 +646,9 @@ test('legacy record cannot borrow a documented covered take-in', async () => {
   const takes = jsonLines(h.transcript)
   takes[0].message.content = wakePrefix + '[agent-director: message 1 of 1]\n' + takes[0].message.content + wakeSuffix
   takes[0].origin = { kind: 'task-notification', producer: 'session-task' }
+  takes[0].version = CLAUDE_COVERED_FORM_A_FIXTURE_VERSION
   writeFileSync(h.transcript, takes.map(r => JSON.stringify(r)).join('\n') + '\n')
+  expect(deliveryFailureEvidence(h.options, h.entries(), h.adapters).sessionTakeins).toBe(1)
   expect(h.audit).toThrow('no exact transcript receipt')
   expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(0)
 })

@@ -5,6 +5,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
+import { CLAUDE_COVERED_FORM_B_VERSION } from '../../fixtures/claude-covered-versions.ts'
 
 export interface TranscriptEntry { path: string; offset: number; at: number; value: any; kind: string; text?: string; uuid?: string }
 export interface TokenTotals { input: number; output: number; cache_read: number; cache_creation: number }
@@ -276,14 +277,23 @@ function diagnosticTime(log: readonly string[], kind: string, key: string, item:
 }
 export interface AuditOptions { stateDir: string; key: string; shimLog: string; transcripts: string[]; expectedCount?: number; noRetype?: boolean }
 // AD 8e95f63a: internal/store/busy_send_capabilities.go:119-126,190-194;
-// internal/hook/busy_send_claude.go:35-54. No trimming, guessed envelopes or
-// decoding ambiguous escapes. This is test evidence, never agent state.
-const claudeWakePrefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "FileChanged": '
-const claudeWakeSuffix = '\n</system-reminder>'
+// internal/hook/busy_send_claude.go:35-54. b.cny's static 2.1.280 evidence
+// (artifacts/claude-binary-fragments.md) establishes its kind-only origin;
+// artifacts/real-wake-rows.md supplies the real test-32 row recipe.
+// No trimming, guessed envelopes or decoding ambiguous escapes.
+// This is test evidence, never agent state.
+export const claudeWakePrefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "FileChanged": '
+export const claudeWakeSuffix = '\n</system-reminder>'
 function coveredTexts(entry: TranscriptEntry): string[] {
   const v = entry.value
   if (v?.type !== 'user' || v.isSidechain === true || v.isMeta || v.message?.role !== 'user' ||
-    v.origin?.kind !== 'task-notification' || v.origin?.producer !== 'session-task' || typeof v.message.content !== 'string') return []
+    typeof v.message.content !== 'string') return []
+  const origin = v.origin
+  if (origin?.kind !== 'task-notification') return []
+  if (v.version === CLAUDE_COVERED_FORM_B_VERSION) {
+    if (typeof origin !== 'object' || origin === null || Object.getPrototypeOf(origin) !== Object.prototype ||
+      Reflect.ownKeys(origin).length !== 1 || !Object.hasOwn(origin, 'kind')) return []
+  } else if (origin.producer !== 'session-task') return []
   const text = v.message.content
   if (!text.startsWith(claudeWakePrefix) || !text.endsWith(claudeWakeSuffix)) return []
   const body = text.slice(claudeWakePrefix.length, -claudeWakeSuffix.length)
@@ -305,14 +315,14 @@ function coveredTexts(entry: TranscriptEntry): string[] {
   // An unexpected separator is an ambiguous batch, never a substring match.
   return texts.some(t => !t || /(?:^|\n\n)\[agent-director: message \d+ of \d+\]\n/.test(t)) ? [] : texts
 }
-function receiptTakes(entries: readonly TranscriptEntry[]): TranscriptEntry[] {
+export function receiptTakes(entries: readonly TranscriptEntry[]): TranscriptEntry[] {
   return entries.flatMap(e => {
     const covered = coveredTexts(e)
     if (covered.length) return covered.map(text => ({ ...e, kind: 'covered-take-in', text }))
     return e.kind === 'take-in' && e.text !== undefined ? [e] : []
   })
 }
-function coveredPart(journal: readonly any[], seq: number, part: number, delivered: any): boolean {
+export function coveredPart(journal: readonly any[], seq: number, part: number, delivered: any): boolean {
   return delivered?.ad !== undefined || delivered?.receipt?.path === 'agent-director:get-delivery'
     || journal.some(r => r.kind === 'submitted' && r.seq === seq && r.part === part
       && !journal.some(other => other.kind === 'refused' && other.seq === seq && other.attempt === r.attempt))
@@ -321,7 +331,7 @@ function textMatches(e: TranscriptEntry, text: string, covered: boolean, adapter
   return covered ? e.kind === 'covered-take-in' && e.text === text
     : e.kind === 'take-in' && adapters.receiptTextMatches(e.text!, text)
 }
-function durableCoveredReceipt(journal: readonly any[], key: string, delivered: any, take: TranscriptEntry): boolean {
+export function durableCoveredReceipt(journal: readonly any[], key: string, delivered: any, take: TranscriptEntry): boolean {
   if (delivered?.receipt?.path !== 'agent-director:get-delivery' || typeof delivered.receipt.uuid !== 'string' || !delivered.receipt.uuid
     || typeof delivered.ad?.session_id !== 'string' || !delivered.ad.session_id
     || delivered.ad?.session_id !== take.value?.sessionId || basename(take.path, '.jsonl') !== delivered.ad.session_id) return false
@@ -354,16 +364,30 @@ export function receiptProgress(options: AuditOptions, entries: readonly Transcr
   const takes = receiptTakes(personaTranscripts(options.key, journal, log, entries))
   const used = new Set<number>()
   let completed = 0
-  for (const item of workloadItems(journal)) {
+  const boundIntent = (intent: any, delivered: any, take: TranscriptEntry) => durableCoveredReceipt(
+    journal.filter(r => r.kind !== 'submitted' || r.seq !== delivered.seq || r.part !== delivered.part || r === intent),
+    options.key, delivered, take)
+  const parts = workloadItems(journal).flatMap(item => {
     const fixed = journal.find(r => r.kind === 'fixed' && r.seq === item.seq)
-    for (const [index, text] of (fixed?.parts ?? []).entries()) {
+    return (fixed?.parts ?? []).map((text: string, index: number) => {
       const delivered = journal.find(r => r.kind === 'delivered' && r.seq === item.seq && r.part === index + 1)
       const covered = coveredPart(journal, item.seq, index + 1, delivered)
-      const match = takes.findIndex((e, i) => !used.has(i) && e.at >= item.received_at && textMatches(e, text, covered, adapters)
-        && (covered ? durableCoveredReceipt(journal, options.key, delivered, e) : e.path === delivered?.receipt?.path &&
-          (delivered.receipt.uuid ? e.uuid === delivered.receipt.uuid : e.offset === delivered.receipt?.offset)))
-      if (match >= 0 && (!covered || [...used].every(i => i < match))) { used.add(match); completed++ }
-    }
+      const intent = journal.filter(r => r.kind === 'submitted' && r.seq === item.seq && r.part === index + 1
+        && r.instance_id === `cscb_${options.key}` && r.delivery_request_id === delivered?.receipt?.uuid && Number.isFinite(r.at)
+        && !journal.some(other => other.kind === 'refused' && other.seq === r.seq && other.attempt === r.attempt)
+        && takes.some(e => e.at >= item.received_at && textMatches(e, text, true, adapters) && boundIntent(r, delivered, e))).sort((a, b) => a.at - b.at)[0]
+      return { item, text, delivered, covered, intent, intentAt: intent?.at ?? Infinity, index }
+    })
+  })
+  // Reorder covered work only; native parts keep their existing traversal.
+  const ordered = parts.filter(p => p.covered).sort((a, b) => a.intentAt - b.intentAt || a.item.seq - b.item.seq || a.index - b.index)
+  let nextCovered = 0
+  for (const part of parts) {
+    const { item, text, delivered, covered, intent } = part.covered ? ordered[nextCovered++]! : part
+    const match = takes.findIndex((e, i) => !used.has(i) && e.at >= item.received_at && textMatches(e, text, covered, adapters)
+      && (covered ? intent && boundIntent(intent, delivered, e) : e.path === delivered?.receipt?.path &&
+        (delivered.receipt.uuid ? e.uuid === delivered.receipt.uuid : e.offset === delivered.receipt?.offset)))
+    if (match >= 0 && (!covered || [...used].every(i => i < match))) { used.add(match); completed++ }
   }
   return completed
 }
