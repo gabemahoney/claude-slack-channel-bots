@@ -6,6 +6,10 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+---
+
+## 0.19.2 (2026-12-03)
+
 ### Fixed
 
 - Refused delivery text calls now write a metadata-only `[slack] delivery:` outcome/class line for validated `not_started`, `ErrSpawnNotInteractive`, `ErrSpawnNotFound` and `ErrInvalidFlags`, once per kind per item/part episode. Messages stay queued and retry behavior is unchanged; Enter and reconnect handling are unchanged (b.2hb).
