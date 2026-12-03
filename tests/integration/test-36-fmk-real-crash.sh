@@ -28,11 +28,13 @@ wait_until 180 'delayed Enter never reached' case_assert fault delay=10000
 # A delayed covered child can outlive it: allow identical-pair repeats while
 # requiring one receipted delivery and no duplicate native take-in.
 CRASH_PID="$(server_pid)"
+DOWN_SOCKETS="$(case_assert socket-tickets "${SCENARIO_SLACK_RECORD}" "${REAL_LABEL}")"
 kill -KILL "${CRASH_PID}"
 wait_until 30 'killed server remains live' _scenario_pid_gone "${CRASH_PID}"
 CRASH_RESTART_MARK="$(date +%s%3N)"
 start_server --live
 real_wait_launch "${REAL_KEY}"
+wait_until 60 'restarted server opened no new Slack socket after crash' case_assert socket-reopened "${SCENARIO_SLACK_RECORD}" "${REAL_LABEL}" "${DOWN_SOCKETS}"
 real_dm "${REAL_LABEL}" 'after crash queued item'
 if [[ "${CRASH_COVERAGE}" == covered ]]; then
     real_wait_delivery "${REAL_KEY}" 2 -- case_assert covered-crash-proof "${FAULT_MARK}" "${CRASH_RESTART_MARK}"

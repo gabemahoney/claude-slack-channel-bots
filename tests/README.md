@@ -505,7 +505,8 @@ tests/
                                    # covered unknown-untyped: lookup then identical-pair repeat, one receipt, no blocked notice/duplicates, FIFO follow-up
     test-34-fmk-real-compact.sh    # coverage-aware /compact with SessionStart proof on every gate run, then ordered exact receipts
     test-35-fmk-real-restarts.sh   # restart, resume, new conversation and markerless upgrade replacement
-    test-36-fmk-real-crash.sh      # server SIGKILL during input, then durable recovery; covered delayed children may repeat
+    test-36-fmk-real-crash.sh      # server SIGKILL during input, then wait for a new open Slack socket before the next DM;
+                                   # durable recovery; covered delayed children may repeat
                                    # the original pair/bytes after restart lookup, with one delivery and no duplicate take-in
     test-37-fmk-real-mcp.sh        # server restart, test-only MCP drop, deferred reconnect and an occupied draft; failure logs retain redacted recorded AD calls
     test-38-fmk-real-cron.sh       # three down-persona fires in order, fire-time timestamps and non-loopback bind

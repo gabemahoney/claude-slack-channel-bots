@@ -164,7 +164,7 @@ for outcome in unknown-typed unknown-untyped; do
     FAULT_COVERAGE="$(real_busy_send "${REAL_KEY}")" || exit 1
     case "${FAULT_COVERAGE}" in
         covered)
-            # The untyped hold is exercised last, after the large-part leg.
+            # The untyped recovery is exercised last, after the large-part leg.
             [[ "${outcome}" != unknown-untyped ]] || break
             FAULT_MARK="$(ad_shim_mark)"
             key_fault send_mode=wait_turn unknown-typed 1 ;;

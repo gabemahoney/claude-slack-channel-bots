@@ -1,4 +1,4 @@
-/** Synthetic test-32 DOWN evidence; no native agent or credentials. */
+/** Synthetic DOWN evidence and test-36 socket ordering; no native agent or credentials. */
 import { afterEach, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -8,6 +8,43 @@ import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
+
+function assertCrashSocketWait(script: string) {
+  const kill = script.indexOf('kill -KILL "${CRASH_PID}"')
+  const baseline = script.indexOf('DOWN_SOCKETS="$(case_assert socket-tickets "${SCENARIO_SLACK_RECORD}" "${REAL_LABEL}")"')
+  expect(baseline, 'test-36 needs a pre-kill socket baseline').toBeGreaterThan(0)
+  expect(baseline, 'test-36 socket baseline must precede SIGKILL').toBeLessThan(kill)
+  const restart = script.indexOf('start_server --live', kill)
+  const launch = script.indexOf('real_wait_launch "${REAL_KEY}"', restart)
+  const dm = script.indexOf('real_dm "${REAL_LABEL}"', launch)
+  expect(restart).toBeGreaterThan(kill)
+  expect(launch).toBeGreaterThan(restart)
+  expect(dm).toBeGreaterThan(launch)
+  expect(script.slice(launch, dm), 'test-36 must wait for a new open socket before the post-restart DM')
+    .toMatch(/^wait_until 60 '[^'\n]+' case_assert socket-reopened "\$\{SCENARIO_SLACK_RECORD\}" "\$\{REAL_LABEL\}" "\$\{DOWN_SOCKETS\}"$/m)
+}
+
+test('test-36 waits for its restarted Slack socket before pushing the next DM', async () => {
+  assertCrashSocketWait(await Bun.file(join(import.meta.dir, 'integration/test-36-fmk-real-crash.sh')).text())
+})
+
+test.each(['no-baseline', 'late-baseline', 'no-wait', 'late-wait', 'wrong-label', 'wrong-baseline'])(
+  'test-36 socket restart guard rejects %s', async mutation => {
+    const script = await Bun.file(join(import.meta.dir, 'integration/test-36-fmk-real-crash.sh')).text()
+    const baseline = script.split('\n').find(line => line.startsWith('DOWN_SOCKETS='))!
+    const wait = script.split('\n').find(line => line.includes('case_assert socket-reopened'))!
+    expect(baseline).toBeDefined(); expect(wait).toBeDefined()
+    let changed = script
+    if(mutation==='no-baseline') changed=script.replace(baseline+'\n','')
+    if(mutation==='late-baseline') changed=script.replace(baseline+'\n','').replace('kill -KILL "${CRASH_PID}"','kill -KILL "${CRASH_PID}"\n'+baseline)
+    if(mutation==='no-wait') changed=script.replace(wait+'\n','')
+    if(mutation==='late-wait') changed=script.replace(wait+'\n','').replace('real_dm "${REAL_LABEL}" \'after crash queued item\'',
+      'real_dm "${REAL_LABEL}" \'after crash queued item\'\n'+wait)
+    if(mutation==='wrong-label') changed=script.replace(wait,wait.replace('"${REAL_LABEL}"','"other-label"'))
+    if(mutation==='wrong-baseline') changed=script.replace(wait,wait.replace('"${DOWN_SOCKETS}"','"[]"'))
+    expect(()=>assertCrashSocketWait(changed)).toThrow()
+  },
+)
 
 function fixture(state: 'ended' | 'missing' = 'missing', proof = true) {
   const root = mkdtempSync(join(tmpdir(), 'down-pause-')); roots.push(root)
