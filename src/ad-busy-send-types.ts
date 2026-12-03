@@ -21,7 +21,7 @@ export interface CantSendDetails {
   limit?: { actual: number; allowed: number }
   result?: BusyDeliveryResult
 }
-export type NotPausableCause = 'not_waiting' | 'turn_pending' | 'pause_in_progress' | 'pause_uncertain' | 'agent_not_covered'
+export type NotPausableCause = 'not_waiting' | 'turn_pending' | 'pause_in_progress' | 'pause_uncertain' | 'exit_uncertain' | 'agent_not_covered'
 
 declare module 'agent-director' {
   interface GetResult {

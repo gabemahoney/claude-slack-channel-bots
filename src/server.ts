@@ -110,6 +110,7 @@ import {
   type EscalateDeadVerdict,
   endPromptRowDeferral,
   forgetNotConnectedEpisode,
+  setCoveredReconnectRefusals,
   stopExpiredCoveredReconnect,
   clearNotConnectedEpisodes,
   holdLaunchIfConfigDirUnresolvable,
@@ -218,6 +219,7 @@ import {
 import { createPersonaDestinations } from './persona-destination.ts'
 import { createPersonaDestinationHold } from './persona-destination-hold.ts'
 import { createSlowRecoveryTracker } from './slow-recovery.ts'
+import { createCoveredReconnectRefusals } from './covered-reconnect-refusals.ts'
 import { createDeliveryReporting } from './delivery-notices.ts'
 import { createOriginalConversationPoster } from './notice-correction.ts'
 import { ABANDON_MESSAGE_ROUTE, handleAbandonMessage } from './abandon-message.ts'
@@ -3469,6 +3471,11 @@ export async function main(): Promise<void> {
   // read live out of `pending` (installed before the start pass, so the
   // first read already ends it). Shutdown's `close` ends every episode.
   setStuckLaunchEpisodes(noticeEpisodes)
+  setCoveredReconnectRefusals(createCoveredReconnectRefusals({
+    episodes: noticeEpisodes,
+    log: line => console.error(line),
+    persona: getAppliedPersona,
+  }))
 
   // the server's one per-persona latch, in
   // memory only (nothing is loaded from a file), built before the start pass

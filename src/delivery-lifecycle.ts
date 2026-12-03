@@ -17,6 +17,10 @@ export interface CoveredReconnectRequest { readonly identity: string; readonly s
 export interface CoveredReconnectRun {
   readonly session: string
   readonly request?: CoveredReconnectRequest
+  /** Selected by actual pause refusals; plain deferrals preserve this spacing. */
+  retryDelayMs?: number
+  /** Dispose refusal reporting when this run completes or is invalidated. */
+  onRetired?(): void
   exhausted?: boolean
   resumePending?: boolean
   resumeRefused?: unknown
@@ -71,6 +75,15 @@ export function createDeliveryLifecycle(options: {
   const pauses = new Map<unknown, () => void>()
   function state(key: string): State { let s = states.get(key); if (!s) { s = { waited: false, owner: 'free', running: false }; states.set(key, s) }; return s }
   function cancel(s: State): void { if (s.timer !== undefined) clock.clearTimeout(s.timer); s.timer = undefined }
+  function retireRun(s: State): void {
+    const run = s.coveredRun
+    s.coveredRun = undefined
+    if (!run) return
+    const retire = run.onRetired
+    delete run.retryDelayMs
+    delete run.onRetired
+    retire?.()
+  }
   function arm(key: string, s: State): void {
     cancel(s)
     // A retained control draft owns its continuation even if MCP connects
@@ -82,14 +95,14 @@ export function createDeliveryLifecycle(options: {
     beginCoveredReconnect(key, session) {
       if (!api.active(key)) return undefined
       const s = state(key)
-      if (!s.coveredRun || s.coveredRun.session !== session) s.coveredRun = { session, request: api.coveredReconnect(key) }
+      if (!s.coveredRun || s.coveredRun.session !== session) { retireRun(s); s.coveredRun = { session, request: api.coveredReconnect(key) } }
       return s.coveredRun
     },
     coveredReconnectRun: key => state(key).coveredRun,
     finishCoveredReconnectRun(key, run) {
       const s = state(key)
       if (s.coveredRun !== run || run.exhausted) return
-      s.coveredRun = undefined
+      retireRun(s)
       if (!api.coveredReconnect(key)) api.clearDeferred(key)
     },
     requestCoveredReconnect(key, identity, session) {
@@ -124,7 +137,7 @@ export function createDeliveryLifecycle(options: {
         api.clearDeferred(key)
       }
       if (s.coveredRun && row.session_id !== undefined && row.session_id !== s.coveredRun.session) {
-        s.coveredRun = undefined
+        retireRun(s)
         api.clearDeferred(key)
       }
       // AD exposes the launch start only while pending. Keep that fresh row
@@ -174,7 +187,7 @@ export function createDeliveryLifecycle(options: {
     defer(key) {
       if (stopped || state(key).disabled || state(key).coveredRun?.exhausted) return
       const s = state(key)
-      s.deferred = { dueAt: clock.now() + NOT_NOW_RETRY_MS[0] }
+      s.deferred = { dueAt: clock.now() + (s.coveredRun?.retryDelayMs ?? NOT_NOW_RETRY_MS[0]) }
       arm(key, s)
     },
     clearDeferred(key) { const s = state(key); cancel(s); s.deferred = undefined },
@@ -184,14 +197,14 @@ export function createDeliveryLifecycle(options: {
       const s = state(key)
       if (stopped || s.disabled || s.coveredRun?.exhausted || s.inputHeld || !s.deferred || s.deferred.dueAt > clock.now() || !reconnect) return
       if (s.reconnecting) return s.reconnecting
-      s.deferred.dueAt = clock.now() + NOT_NOW_RETRY_MS[0]
+      s.deferred.dueAt = clock.now() + (s.coveredRun?.retryDelayMs ?? NOT_NOW_RETRY_MS[0])
       s.reconnecting = Promise.resolve().then(() => reconnect!(key)).finally(() => { s.reconnecting = undefined })
       await s.reconnecting
     },
     setRecovery(callback) { recovery = callback },
     recoverBeforeReconnect: key => recovery?.(key) ?? Promise.resolve(true),
-    forget(key) { const s = state(key); s.coveredRun = undefined; s.covered = undefined; s.disabled = true; cancel(s); s.deferred = undefined; s.reconnectInput = undefined; s.running = false; s.lease = undefined; s.owner = 'free' },
-    async stop() { stopped = true; for (const s of states.values()) { cancel(s); s.coveredRun = undefined; s.covered = undefined; s.deferred = undefined } for (const [timer, resolve] of pauses) { clock.clearTimeout(timer); resolve() }; pauses.clear(); await Promise.allSettled([...states.values()].flatMap(s => s.reconnecting ? [s.reconnecting] : [])) },
+    forget(key) { const s = state(key); retireRun(s); s.covered = undefined; s.disabled = true; cancel(s); s.deferred = undefined; s.reconnectInput = undefined; s.running = false; s.lease = undefined; s.owner = 'free' },
+    async stop() { stopped = true; for (const s of states.values()) { cancel(s); retireRun(s); s.covered = undefined; s.deferred = undefined } for (const [timer, resolve] of pauses) { clock.clearTimeout(timer); resolve() }; pauses.clear(); await Promise.allSettled([...states.values()].flatMap(s => s.reconnecting ? [s.reconnecting] : [])) },
   }
   return api
 }

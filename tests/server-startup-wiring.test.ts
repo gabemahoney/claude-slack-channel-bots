@@ -77,6 +77,7 @@ import type { OutageClass, OutageStateDeps } from '../src/outage-state.ts'
 import type * as PendingRowModule from '../src/pending-row.ts'
 import type * as PersonaConnectionsModule from '../src/persona-connections.ts'
 import type * as PersonaEpisodesModule from '../src/persona-episodes.ts'
+import type * as CoveredReconnectRefusalsModule from '../src/covered-reconnect-refusals.ts'
 import type {
   KillFailureAlerts,
   KillFailureAlertsDeps,
@@ -2867,6 +2868,31 @@ describe('main() builds the one pending-row rule through its factory over the se
         .filter(([, text]) => new RegExp(`(?<!function\\s)\\b${name}\\s*\\(`).test(stripComments(text)))
         .map(([path]) => path)
     expect([FACTORY, INSTALL].map(callers)).toEqual([['src/server.ts'], ['src/server.ts']])
+  })
+})
+
+describe('main() installs covered reconnect refusal reporting before startup can reconnect', () => {
+  const FACTORY: keyof typeof CoveredReconnectRefusalsModule = 'createCoveredReconnectRefusals'
+  const INSTALL: keyof typeof SessionManagerModule = 'setCoveredReconnectRefusals'
+
+  test('builds and installs exactly one tracker in main with shared episodes, the live persona lookup and server logging', () => {
+    expect(importSource(SERVER_CODE, FACTORY)).toBe('./covered-reconnect-refusals.ts')
+    expect(importSource(SERVER_CODE, INSTALL)).toBe('./session-manager.ts')
+    const factoryAt = onlyCallOf(FACTORY), installAt = onlyCallOf(INSTALL)
+    expect(insideMain(factoryAt)).toBe(true)
+    expect(atMainTopLevel(SERVER_CODE, installAt)).toBe(true)
+    expect(onlyCallArgs(INSTALL)).toEqual(splitTopLevel(`${FACTORY}(${onlyCallArguments(SERVER_CODE, FACTORY)})`))
+    expect(Object.fromEntries(onlyCallProps(FACTORY))).toEqual({
+      episodes: constOf('createPersonaEpisodes'),
+      persona: 'getAppliedPersona',
+      log: 'line => console.error(line)',
+    })
+    declaredOnce('getAppliedPersona')
+    expect(installAt).toBeGreaterThan(onlyCallOf('createPersonaEpisodes'))
+    for (const later of [onlyCallOf('initRestart'), onlyCallOf('reconcileOrphans'), startResolution(SERVER_CODE).bringUpAt, onlyCallOf('initHealthCheck')]) {
+      expect(factoryAt).toBeLessThan(later)
+      expect(installAt).toBeLessThan(later)
+    }
   })
 })
 
