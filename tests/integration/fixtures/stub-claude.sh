@@ -196,7 +196,9 @@ WAKE_HOOKS=()
 COVERED=0
 # Covered-only diagnostic journal. Each process appends at most one fixed,
 # bounded record. Failures are silent and never affect the worker's status.
-STUB_EXIT_CAUSE=normal
+# A fatal signal or uncaught failure has no stub-assigned cause. The EXIT
+# trap cannot identify a signal, and must leave its default disposition alone.
+STUB_EXIT_CAUSE=exit-unattributed
 STUB_EXIT_RECORDED=0
 STUB_EXIT_HASH=""
 stub_record_exit() {
@@ -215,21 +217,10 @@ stub_self_exit() {
     if (( ${COVERED:-0} )); then STUB_EXIT_CAUSE="self-exit:$1"; fi
     exit "$2"
 }
-stub_signal_exit() {
-    STUB_EXIT_CAUSE="signal-$1"
-    stub_record_exit
-    # Restore the original default disposition and terminate by that signal,
-    # rather than converting it into an ordinary exit or running EXIT cleanup.
-    trap - "$1"
-    kill -s "$1" "$$"
-}
 stub_arm_exit_record() {
     STUB_EXIT_HASH="$(printf '%s' "${SESSION_ID}" | sha256sum)"
     STUB_EXIT_HASH="${STUB_EXIT_HASH%% *}"
     trap 'stub_record_exit' EXIT
-    trap 'stub_signal_exit TERM' TERM
-    trap 'stub_signal_exit INT' INT
-    trap 'stub_signal_exit HUP' HUP
 }
 
 WAKE_PATHS=()

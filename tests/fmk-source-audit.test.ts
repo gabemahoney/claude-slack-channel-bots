@@ -5061,14 +5061,16 @@ describe('stub covered FileChanged transport', () => {
   let root: string
   beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'cscb-covered-stub-')) })
   afterEach(() => { rmSync(root, { recursive: true, force: true }) })
-  async function fixture(covered = true, omit?: string, mode = 'at-once', resume?: string, fault?: string) {
+  async function fixture(covered = true, omit?: string, mode = 'at-once', resume?: string, fault?: string,
+    signalControl?: 'idle' | 'hook') {
     const worker = readFileSync(join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), 'utf8')
     const script = join(root, 'worker.sh')
     // The production status/refire path is deliberately not exercised on host.
     let source = worker.replace(/^start_refire\(\) \{\n[\s\S]*?^\}/m, 'start_refire() { :; }')
     if (fault === 'fixture-io') source = source.replace('display_record ordinary-stop Stop', 'false')
-    // The normal EXIT fallback is exercised without adding a production control.
-    if (fault === 'normal') source = source.replace('    key=""\n', '    exit 0\n    key=""\n')
+    // Exercise explicit normal and uncaught exits without a production control.
+    if (fault === 'normal') source = source.replace('    key=""\n', '    STUB_EXIT_CAUSE=normal; exit 0\n    key=""\n')
+    if (fault === 'exit-unattributed') source = source.replace('    key=""\n', '    set -e; false\n    key=""\n')
     writeFileSync(script, source)
     writeFileSync(join(root, 'stub-claude-modes'), `${mode}\t${root}\n`)
     writeFileSync(join(root, 'stub-claude-audit-submissions'), '')
@@ -5077,7 +5079,9 @@ describe('stub covered FileChanged transport', () => {
 payload=$(cat)
 printf '%s\\n' "$payload" >> "$2/$1.jsonl"
 case "$1" in
-SessionStart) printf '{"hookSpecificOutput":{"watchPaths":["%s/wake"]}}\\n' "$2" ;;
+SessionStart)
+  ${signalControl === 'hook' ? 'printf \'%s\\n\' "$$" > "$2/sleeping-hook"; exec /bin/sleep 20' : ''}
+  printf '{"hookSpecificOutput":{"watchPaths":["%s/wake"]}}\\n' "$2" ;;
 UserPromptSubmit) cat "$2"/stub-claude-hooks.*.jsonl > "$2/at-ups" 2>/dev/null || : ;;
 FileChanged)
   ${fault === 'nonzero-hook' ? 'exit 3' : ''}
@@ -5091,7 +5095,8 @@ esac
     const hooks = Object.fromEntries(['SessionStart', 'SessionEnd', 'UserPromptSubmit', 'Stop', 'PermissionRequest', ...(covered ? ['FileChanged'] : [])]
       .filter(e => e !== omit).map(e => [e, [{ hooks: [{ type: 'command', command: '/bin/bash', args: [fake, e, root] }] }]]))
     const child = spawn('/bin/bash', [script, '--settings', JSON.stringify({ hooks }), ...(resume ? ['--resume', resume] : [])], {
-      cwd: root, timeout: 4000, env: hostSafeChildEnv(root, { tools: ['jq', 'cat', 'rm', 'mkdir', 'sed', 'sha256sum', 'date', 'stat', 'mv'] }),
+      detached: !!signalControl, // Match the probes' separate session, still signal only this PID.
+      cwd: root, timeout: signalControl ? undefined : 4000, env: hostSafeChildEnv(root, { tools: ['jq', 'cat', 'rm', 'mkdir', 'sed', 'sha256sum', 'date', 'stat', 'mv'] }),
       stdio: ['pipe', 'ignore', 'pipe'],
     })
     let error = ''
@@ -5117,21 +5122,70 @@ esac
   }
   const exitRows = () => existsSync(join(root, 'stub-claude-exits.jsonl'))
     ? readFileSync(join(root, 'stub-claude-exits.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)) : []
-  test.each(['TERM', 'INT', 'HUP'] as const)('R12 covered signal-%s records once and preserves signal termination', async signal => {
-    const f = await fixture()
+  async function expectSingleSignalExit(f: Awaited<ReturnType<typeof fixture>>, signal: NodeJS.Signals = 'SIGTERM') {
+    const started = performance.now()
+    let timer: number | undefined
+    // This timer only observes the deadline. Only finally may send a cleanup
+    // SIGKILL, after the assertions; no timeout can supply the asserted death.
+    const deadline = new Promise<undefined>(resolve => { timer = setTimeout(resolve, 1000) })
+    try {
+      process.kill(f.child.pid!, signal) // One PID, never a process group.
+      const exit = await Promise.race([f.ended.then(code => ({ code, signal: f.child.signalCode,
+        elapsedMs: performance.now() - started })), deadline])
+      expect(exit).toBeDefined()
+      expect(exit).toMatchObject({ code: null, signal })
+      expect(exit!.elapsedMs).toBeLessThanOrEqual(1000)
+    } finally { clearTimeout(timer) }
+  }
+  test.each([
+    [true, 'idle'], [true, 'hook'], [false, 'idle'], [false, 'hook'],
+  ] as const)('R13 single-PID SIGTERM covered=%s state=%s exits within one second', async (covered, state) => {
+    const f = await fixture(covered, undefined, 'at-once', undefined, undefined, state)
     try {
       await f.wait(() => f.rows('SessionStart').length === 1)
-      f.child.kill(`SIG${signal}`)
-      expect(await f.ended).toBeNull()
-      expect(f.child.signalCode).toBe(`SIG${signal}`)
+      if (state === 'hook') {
+        await f.wait(() => existsSync(join(root, 'sleeping-hook')))
+      } else {
+        // Wait until report-in and a real main-loop iteration have completed.
+        writeFileSync(join(root, `stub-claude-input-consumed.${f.child.pid}`), '')
+        f.child.stdin.write('x')
+        await f.wait(() => readFileSync(join(root, `stub-claude-input-consumed.${f.child.pid}`), 'utf8') === 'consumed\n')
+        await Bun.sleep(30) // Past post-key work, inside the next 100 ms read.
+      }
+      await expectSingleSignalExit(f)
+      expect(exitRows()).toEqual(covered ? [{ cause: 'exit-unattributed', pid: f.child.pid,
+        session_hash: createHash('sha256').update(f.rows('SessionStart')[0].session_id).digest('hex'), at: expect.any(String) }] : [])
+    } finally {
+      f.child.kill('SIGKILL'); await f.ended
+      // SIGTERM targets only the stub; its deliberately long hook can outlive
+      // it. Reap that known fixture child even when the regression is red.
+      if (existsSync(join(root, 'sleeping-hook'))) {
+        const pid = Number(readFileSync(join(root, 'sleeping-hook'), 'utf8').trim())
+        try { process.kill(pid, 'SIGKILL') } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error }
+      }
+    }
+  })
+  test.each(['TERM', 'INT', 'HUP'] as const)('R12 covered fatal %s records unattributed once and preserves signal termination', async signal => {
+    const f = await fixture(true, undefined, 'at-once', undefined, undefined, 'idle')
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      await expectSingleSignalExit(f, `SIG${signal}`)
       const session = f.rows('SessionStart')[0].session_id
-      expect(exitRows()).toEqual([{ cause: `signal-${signal}`, pid: f.child.pid,
+      expect(exitRows()).toEqual([{ cause: 'exit-unattributed', pid: f.child.pid,
         session_hash: createHash('sha256').update(session).digest('hex'), at: expect.any(String) }])
       expect(Number(exitRows()[0].at)).toBeGreaterThan(0)
-    } finally { f.child.kill(); await f.ended }
+    } finally { f.child.kill('SIGKILL'); await f.ended }
+  })
+  test('R13 covered SIGKILL leaves no EXIT record', async () => {
+    const f = await fixture(true, undefined, 'at-once', undefined, undefined, 'idle')
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      await expectSingleSignalExit(f, 'SIGKILL')
+      expect(exitRows()).toEqual([])
+    } finally { f.child.kill('SIGKILL'); await f.ended }
   })
   test.each(['hook-settings', 'cursor', 'control', 'receipt-mismatch', 'duplicate-held-input', 'fixture-io',
-    'malformed-wake', 'nonzero-hook', 'closed-stdin', 'sentinel', 'pause', 'linger', 'normal'])(
+    'malformed-wake', 'nonzero-hook', 'closed-stdin', 'sentinel', 'pause', 'linger', 'normal', 'exit-unattributed'])(
     'R12 covered exit cause %s is bounded and contains no text, paths or environment', async cause => {
       const session = '11111111-1111-4111-8111-111111111111'
       const displayed = ['cursor', 'control', 'receipt-mismatch', 'duplicate-held-input'].includes(cause)
@@ -5139,7 +5193,7 @@ esac
       const mode = cause === 'pause' ? 'exit-on-pause' : cause === 'linger' ? 'linger-on-exit' : displayed ? 'displayed-states' : 'at-once'
       const f = await fixture(true, cause === 'hook-settings' ? 'Stop' : undefined, mode, session, cause)
       try {
-        if (!['hook-settings', 'cursor', 'normal'].includes(cause)) {
+        if (!['hook-settings', 'cursor', 'normal', 'exit-unattributed'].includes(cause)) {
           await f.wait(() => f.rows('SessionStart').length === 1)
           if (['closed-stdin', 'linger'].includes(cause)) {
             if (cause === 'linger') f.child.stdin.write('/exit\r')
@@ -5158,7 +5212,7 @@ esac
         }
         expect(await f.ended).toBe(['closed-stdin', 'sentinel', 'pause', 'linger', 'normal'].includes(cause) ? 0 : 1)
         const records = exitRows()
-        expect(records).toEqual([{ cause: cause === 'normal' ? 'normal' : `self-exit:${cause}`, pid: f.child.pid,
+        expect(records).toEqual([{ cause: ['normal', 'exit-unattributed'].includes(cause) ? cause : `self-exit:${cause}`, pid: f.child.pid,
           session_hash: createHash('sha256').update(session).digest('hex'), at: expect.any(String) }])
         expect(JSON.stringify(records)).not.toMatch(/private|\/tmp|HOME|ANTHROPIC|11111111/)
         assertNoLeak(records)
@@ -5166,16 +5220,18 @@ esac
     })
   test.each(['TERM', 'INT', 'HUP', 'closed-stdin', 'sentinel', 'control'])(
     'R12 legacy exit %s writes no exit record', async cause => {
-      const f = await fixture(false, undefined, cause === 'control' ? 'displayed-states' : 'at-once')
+      const signalled = ['TERM', 'INT', 'HUP'].includes(cause)
+      const f = await fixture(false, undefined, cause === 'control' ? 'displayed-states' : 'at-once', undefined, undefined,
+        signalled ? 'idle' : undefined)
       try {
         await f.wait(() => f.rows('SessionStart').length === 1)
-        if (['TERM', 'INT', 'HUP'].includes(cause)) f.child.kill(`SIG${cause}` as NodeJS.Signals)
+        if (signalled) await expectSingleSignalExit(f, `SIG${cause}` as NodeJS.Signals)
         else if (cause === 'closed-stdin') f.child.stdin.end()
         else if (cause === 'sentinel') f.child.stdin.write('__CSCB_TEST_EXIT__\r')
         else writeFileSync(join(root, `stub-claude-hooks.${f.rows('SessionStart')[0].session_id}`), 'invalid\n')
         expect(await f.ended).toBe(['TERM', 'INT', 'HUP'].includes(cause) ? null : cause === 'control' ? 1 : 0)
         expect(exitRows()).toEqual([])
-      } finally { f.child.kill(); await f.ended }
+      } finally { f.child.kill('SIGKILL'); await f.ended }
     })
   test.each(['full', 'directory', 'symlink'])('R12 exit journal refuses %s without changing the worker exit', async kind => {
     const path = join(root, 'stub-claude-exits.jsonl'), target = join(root, 'unchanged')
@@ -5301,7 +5357,7 @@ fire_session_start
     } finally { f.child.kill(); await f.ended }
   })
   test('covered same-session reconnect retains consumed controls and accepts one fresh receipt', async () => {
-    const first = await fixture(true, undefined, 'displayed-states')
+    const first = await fixture(true, undefined, 'displayed-states', undefined, undefined, 'idle')
     let resumed: Awaited<ReturnType<typeof fixture>> | undefined
     try {
       await first.wait(() => first.rows('SessionStart').length === 1)
@@ -5315,10 +5371,9 @@ fire_session_start
       await first.wait(() => first.rows('Stop').length === 1 && receipts().length === 1)
       // AD's conditional covered pause is keyless SIGTERM, then resume of
       // the same conversation. No native AD, tmux or agent runs here.
-      first.child.kill('SIGTERM')
-      await first.ended
+      await expectSingleSignalExit(first)
       const predecessorExit = exitRows()
-      expect(predecessorExit).toEqual([{ cause: 'signal-TERM', pid: old.pid,
+      expect(predecessorExit).toEqual([{ cause: 'exit-unattributed', pid: old.pid,
         session_hash: createHash('sha256').update(old.session_id).digest('hex'), at: expect.any(String) }])
       resumed = await fixture(true, undefined, 'displayed-states', old.session_id)
       const next = resumed
@@ -5340,7 +5395,7 @@ fire_session_start
       expect(exitRows()).toEqual([...predecessorExit, { cause: 'self-exit:sentinel', pid: current.pid,
         session_hash: predecessorExit[0].session_hash, at: expect.any(String) }])
     } finally {
-      first.child.kill(); await first.ended
+      first.child.kill('SIGKILL'); await first.ended
       if (resumed) { resumed.child.kill(); await resumed.ended }
     }
   })

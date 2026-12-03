@@ -5118,7 +5118,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       writeFileSync(mcp, JSON.stringify({ event: 'connected', session_id: oldMcp, pid: 77 }) + '\n')
       const evidence = await invoke('reconnect-mark')
       const exits = join(bin, 'stub-claude-exits.jsonl')
-      const exit = { cause: 'signal-TERM', pid: 123, session_hash: textHash(session), at: String(clock.now() / 1000) }
+      const exit = { cause: 'exit-unattributed', pid: 123, session_hash: textHash(session), at: String(clock.now() / 1000) }
       writeFileSync(exits, JSON.stringify({ ...exit, text: 'PRIVATE', path: '/PRIVATE', env: 'PRIVATE' }) + '\n')
       // The existing receipt command released the retained head exactly once.
       const commands = `receipt:${receiptHash}\nreceipt:${receiptHash}\n`
@@ -5138,7 +5138,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       expect(observed.filter(r => r.event === 'ad-read').map(r => r.state)).toEqual(['working', 'missing', 'ended', 'pending', 'working'])
       expect(observed.filter(r => r.event === 'ad-read').at(-1)).toMatchObject({ pid: 456, launch: '$8', cursor: 2, controls: 2, session_id: session })
       const summary = () => JSON.parse(readFileSync(evidence + '.summary.json', 'utf8'))
-      expect(summary()).toMatchObject({ class: 'stub-signalled', cause: 'signal-TERM', replacement_live: true })
+      expect(summary()).toMatchObject({ class: 'stub-exit-unattributed', cause: 'exit-unattributed', replacement_live: true })
       expect(observed.filter(r => r.event === 'server-reconnect')).toEqual([
         { event: 'server-reconnect', phase: 'result', at: Date.parse(logStamp), result_class: 'ErrCallTimeout' },
         { event: 'server-reconnect', phase: 'result', at: Date.parse(logStamp), result_class: 'ErrCallTimeout' },

@@ -10,7 +10,7 @@ export interface LifecycleSnapshot {
 }
 const SELF_EXIT_REASONS = ['hook-settings', 'cursor', 'control', 'receipt-mismatch', 'duplicate-held-input',
   'fixture-io', 'malformed-wake', 'nonzero-hook', 'closed-stdin', 'sentinel', 'pause', 'linger'] as const
-const EXIT_CAUSES: readonly string[] = ['normal', 'signal-TERM', 'signal-INT', 'signal-HUP', ...SELF_EXIT_REASONS.map(r => `self-exit:${r}`)]
+const EXIT_CAUSES: readonly string[] = ['normal', 'exit-unattributed', ...SELF_EXIT_REASONS.map(r => `self-exit:${r}`)]
 /** Join only this predecessor's facts in the marked window. These records
  * diagnose exits; neither they nor this summary authorize a receipt/recovery. */
 export function reconnectWindowSummary(input: {
@@ -41,7 +41,7 @@ export function reconnectWindowSummary(input: {
     at: r.at as number, result_class: ['restart-required', 'malformed-pause'].includes(r.result_class as string) ||
       /^Err[A-Za-z0-9]{1,64}$/.test(String(r.result_class)) && !/(?:xox|xapp)/i.test(String(r.result_class)) ? String(r.result_class) : 'unknown-error',
   }))
-  return { class: cause?.startsWith('signal-') ? 'stub-signalled' : cause?.startsWith('self-exit:') ? `stub-${cause}` :
+  return { class: cause === 'exit-unattributed' ? 'stub-exit-unattributed' : cause?.startsWith('self-exit:') ? `stub-${cause}` :
     cause === 'normal' ? 'stub-normal-exit' : replacement ? 'replacement-live' : operations.length ? 'ad-operation-observed' :
       'no durable pause/resume evidence in window',
     ...(cause ? { cause, pid: before.life!.pid, session_hash: sessionHash, exit_at: Number(exits[0]!.at) * 1000 } : {}),

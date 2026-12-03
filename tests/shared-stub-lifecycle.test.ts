@@ -13,16 +13,18 @@ test('R12 reconnect summary joins only the covered predecessor PID/session/time 
   expect(typeof summarize).toBe('function')
   const before = snapshot(), after = snapshot('working', true)
   const sessionHash = textHash(before.row.session_id)
-  const exit = { cause: 'signal-TERM', pid: 10, session_hash: sessionHash, at: '1.5' }
+  const exit = { cause: 'exit-unattributed', pid: 10, session_hash: sessionHash, at: '1.5' }
   const options = { covered: true, before, after, from: 1000, to: 2000, exits: [exit], observations: [] }
-  expect(summarize(options)).toMatchObject({ class: 'stub-signalled', cause: 'signal-TERM', replacement_live: true })
+  expect(summarize(options)).toMatchObject({ class: 'stub-exit-unattributed', cause: 'exit-unattributed', replacement_live: true })
   expect(summarize({ ...options, after: snapshot('missing'), exits: [{ ...exit, cause: 'self-exit:receipt-mismatch' }] }))
     .toMatchObject({ class: 'stub-self-exit:receipt-mismatch', replacement_live: false })
   for (const exits of [[], [{ ...exit, pid: 99 }], [{ ...exit, session_hash: textHash('foreign') }],
-    [{ ...exit, at: '0.999' }], [{ ...exit, at: '2.001' }], [{ ...exit, cause: 'private' }]]) {
+    [{ ...exit, at: '0.999' }], [{ ...exit, at: '2.001' }], [{ ...exit, cause: 'private' }],
+    ...['signal-TERM', 'signal-INT', 'signal-HUP'].map(cause => [{ ...exit, cause }])]) {
     expect(summarize({ ...options, after: snapshot('missing'), exits }).class).toBe('no durable pause/resume evidence in window')
   }
   expect(summarize({ ...options, exits: [] }).class).toBe('replacement-live')
+  expect(summarize({ ...options, exits: [{ ...exit, cause: 'normal' }] }).class).toBe('stub-normal-exit')
   expect(summarize({ ...options, covered: false })).toBeUndefined()
   const secret = fakeToken(BOT_TOKEN_PREFIX, 'exit-window')
   const output = summarize({ ...options, observations: [
