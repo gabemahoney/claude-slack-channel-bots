@@ -57,7 +57,7 @@ async function custody(verb: string, params: Record<string, unknown>) {
 }
 let now = Date.now()
 const clock = { now: () => now, setTimeout: () => 0, clearTimeout: () => {} }
-let queue: any, engine: any
+let queue: any, engine: any, lifecycle: any
 const events: any[] = [], errors: unknown[] = [], blockedNotices: string[] = [], infos: string[] = []
 const key = 'busy_fixture', stateDir = join(root, mode)
 const legacyCalls: any[] = []
@@ -73,12 +73,12 @@ const client = {
 async function open() {
   queue = createDeliveryQueue({ stateDir, now: clock.now })
   await queue.start()
-  engine = createDeliveryEngines({ queue, clock, lifecycle: createDeliveryLifecycle({ clock }),
+  engine = createDeliveryEngines({ queue, clock, lifecycle: (lifecycle = createDeliveryLifecycle({ clock })),
     clientFor: async () => client, instanceId: () => instance, persona: () => ({ cwd, agent: 'claude' }),
     isUp: () => true, isLatched: () => false, isHeld: () => false, isConnected: () => true,
     prepare: async () => { throw new Error('fixed record missing') },
     isRestartPendingOrActive: () => false, scheduleRestart: () => { throw new Error('unexpected restart') },
-    reconnect: async () => { throw new Error('unexpected delivery reconnect') },
+    reconnect: async () => { lifecycle.clearDeferred(key) },
     onError: (_key: string, error: unknown) => errors.push(error), onEvent: (event: any) => events.push(event),
     onCoveredBlocked: (_key: string, reason: string) => blockedNotices.push(reason),
     onInfo: (_key: string, message: string) => infos.push(message),
@@ -151,7 +151,7 @@ try {
     assert.equal(legacyCalls.length, 0, 'covered delivery escaped into raw keys')
     let pauses = 0, resumes = 0, notices = 0
     const reconnect = createCoveredReconnect()
-    const input = { key, row, readRow: async () => row, ready: () => true,
+    const input = { key, row, client, readRow: async () => row, ready: () => true,
       pause: async () => { pauses++ }, resume: async () => { resumes++ }, log: () => {}, notify: () => { notices++ } }
     assert.equal(await reconnect(input), 'restart-required')
     assert.equal(await reconnect(input), 'restart-required')
@@ -173,7 +173,7 @@ try {
       assert(records.some((r: any) => r.kind === 'refused'), 'safe refusal was not persisted')
     }
   }
-  // route_unavailable is an expected held diagnostic, never a restart.
+  // Route requests preserve custody; this synthetic client has no binary capability.
   assert(errors.every(e => e instanceof Error &&
     (e.message.startsWith('route_unavailable:') || (mode.startsWith('unknown') && e instanceof ErrInternal) ||
       (mode === 'unknown_bound' && e.message.startsWith('lookup-unknown:')))))

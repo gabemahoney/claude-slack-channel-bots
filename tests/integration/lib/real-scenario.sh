@@ -217,6 +217,104 @@ real_wait_idle() {
     bun "${SCENARIO_FIXTURES}/real-observations.ts" "${status}" || echo 'recorded: AD state diagnostic unavailable'
     fail "real persona $1 never reached AD waiting (not within ${timeout}s)"
 }
+
+# Test-harness-only operator typing. No pane content is read: AD supplies idle
+# and delivery facts, and tmux supplies only socket/session/pane ownership.
+_real_agent_command_ready() {
+    real_ad get --instance-id "$1" > "$2" 2>/dev/null || return 1
+    jq -e --arg instance "$1" '
+        .instance_id == $instance and .busy_send == "covered" and .state == "waiting"
+        and .delivery.held_count == 0 and .delivery.handover_count == 0
+        and .delivery.awaiting_turn_start == 0 and .delivery.startup_wait == null
+        and (if has("confirmations") then
+            .confirmations.state.status == "confirmed" and .confirmations.state.reason == null
+            and (.confirmations.state.confirmed_at | type == "string" and length > 0)
+            else true end)' "$2" >/dev/null
+}
+
+# real_type_agent_command <key> <line>: only while this scenario admits no
+# Messages. The caller must wait for the command's hook and AD report-in before
+# accepting more Messages; this write cannot take AD's hand-over lock.
+real_type_agent_command() {
+    local key="${1:-}" text="${2:-}" instance row socket own_socket name sessions sid owner
+    local version token owner_sid owner_id store extra pane pane_token pane_id target='' count=0
+    require_ci_image real_type_agent_command
+    require_scenario_home real_type_agent_command
+    (( $# == 2 )) || fail 'real_type_agent_command takes <key> <line>'
+    _scenario_tmux_check real_type_agent_command
+    [[ ! -v TMUX ]] || fail 'real_type_agent_command: TMUX is set'
+    [[ "${text}" =~ [^[:space:]] ]] || fail 'real_type_agent_command: blank line'
+    [[ "${text}" != *[[:cntrl:]]* ]] || fail 'real_type_agent_command: control character'
+    instance="$(real_instance "${key}")"
+    row="${SCENARIO_ROOT}/agent-command-row.json"
+    wait_until "${REAL_COMPACT_WAIT_S}" 'agent command requires a drained, confirmed AD waiting row' \
+        _real_agent_command_ready "${instance}" "${row}"
+    socket="$(jq -er '.tmux_socket | select(type == "string" and length > 0)' "${row}")"
+    name="$(jq -er '.tmux_session_name | select(type == "string" and length > 0)' "${row}")"
+    own_socket="$("${SCENARIO_REAL_TMUX}" display-message -p '#{socket_path}')"
+    [[ "${socket}" == "${own_socket}" && "${socket}" == "${SCENARIO_ROOT}/tmux/"* ]] \
+        || fail 'real_type_agent_command: foreign tmux socket'
+    local -a tmux=("${SCENARIO_REAL_TMUX}" -u -S "${socket}")
+    sessions="$("${tmux[@]}" list-sessions -F '#{session_id} #{session_name}')"
+    sid=''
+    while read -r owner_sid owner_id; do
+        [[ "${owner_id}" == "${name}" ]] || continue
+        [[ -z "${sid}" && "${owner_sid}" =~ ^\$[0-9]+$ ]] || fail 'ambiguous tmux session'
+        sid="${owner_sid}"
+    done <<< "${sessions}"
+    [[ -n "${sid}" ]] || fail 'real_type_agent_command: no exact session'
+    owner="$("${tmux[@]}" show-options -t "${sid}" -v @ad_owner)"
+    read -r version token owner_sid owner_id store extra <<< "${owner}"
+    [[ "${version}" == ad1 && "${token}" =~ ^[0-9a-f]{16}$ && "${owner_sid}" == "${sid}" \
+        && "${owner_id}" == "${instance}" && "${store}" == "$(ad_store_id)" && -z "${extra}" \
+        && "${owner}" == "ad1 ${token} ${sid} ${instance} ${store}" ]] \
+        || fail 'real_type_agent_command: wrong @ad_owner'
+    sessions="$("${tmux[@]}" list-panes -s -t "${sid}" -F '#{pane_id} #{@ad_pane}')"
+    while read -r pane pane_token pane_id extra; do
+        [[ "${pane}" =~ ^%[0-9]+$ && "${pane_token}" == "${token}" && "${pane_id}" == "${pane}" && -z "${extra}" ]] || continue
+        target="${pane}"; count=$((count+1))
+    done <<< "${sessions}"
+    (( count == 1 )) || fail 'real_type_agent_command: no unique owned @ad_pane'
+    "${tmux[@]}" send-keys -t "${target}" -l -- "${text}"
+    "${tmux[@]}" send-keys -t "${target}" Enter
+}
+
+# Install only for test-34, after real_prepare and before Claude starts. Claude
+# runs user hooks before AD's; the payload alone does not prove AD has updated.
+real_install_compact_hook() {
+    require_scenario_home real_install_compact_hook
+    REAL_COMPACT_PROOF="${SCENARIO_ROOT}/compact-session-start.jsonl"
+    python3 - "${HOME}/.claude/settings.json" "${REAL_COMPACT_PROOF}" <<'PY'
+import json, pathlib, shlex, sys
+settings, proof = map(pathlib.Path, sys.argv[1:])
+proof.touch(mode=0o600, exist_ok=False)
+code = 'import json,sys; payload=json.load(sys.stdin); f=open(sys.argv[1],"a"); f.write(json.dumps(payload)+"\\n"); f.close()'
+data = json.loads(settings.read_text())
+data.setdefault('hooks', {}).setdefault('SessionStart', []).append({
+    'matcher': 'compact', 'hooks': [{'type': 'command', 'command': shlex.join(['python3', '-c', code, str(proof)])}]})
+settings.write_text(json.dumps(data))
+PY
+}
+
+_real_session_starts() {
+    local events
+    events="$(ad_trail_events ad.hook.fired "$1")" || return 1
+    jq -s --arg session "$2" '[.[] | select(.event_name == "SessionStart"
+        and .session_id == $session and .upsert_outcome == "updated")] | length' <<< "${events}"
+}
+
+_real_compact_observed() {
+    local starts
+    jq -e -s --arg session "$2" 'any(.[]; .source == "compact" and .session_id == $session)' \
+        "${REAL_COMPACT_PROOF}" >/dev/null || return 1
+    starts="$(_real_session_starts "$1" "$2")" || return 1
+    (( starts > $3 ))
+}
+
+real_wait_compact() {
+    wait_until "${REAL_COMPACT_WAIT_S}" 'compact SessionStart payload and AD report-in not observed' \
+        _real_compact_observed "$(real_instance "$1")" "$2" "$3"
+}
 _real_latency_admission() {
     bun "${REAL_RECEIPTS%/*}/ac76-admission.ts" admission "${SLACK_STATE_DIR}" "$1" \
         "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "$2" "${SCENARIO_ROOT}" \
@@ -542,4 +640,15 @@ real_drop_mcp() {
     status="$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
         --data-binary "$(jq -cn --arg persona "$1" '{persona:$persona}')" "http://127.0.0.1:${SCENARIO_PORT}/test/drop-mcp")"
     [[ "${status}" == 200 ]] || fail "test MCP drop returned ${status}"
+}
+
+# Read immediately before arming each fault: a relaunch can change coverage.
+real_busy_send() {
+    local row coverage
+    row="$(real_ad get --instance-id "$(real_instance "$1")")" || fail 'cannot read AD coverage for fault'
+    coverage="$(jq -r '.busy_send // "not_covered"' <<< "${row}")" || fail 'invalid AD row for fault'
+    case "${coverage}" in
+        covered|not_covered) printf '%s\n' "${coverage}" ;;
+        *) fail 'unknown AD busy_send for fault' ;;
+    esac
 }

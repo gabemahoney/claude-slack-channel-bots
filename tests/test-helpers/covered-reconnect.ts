@@ -1,5 +1,5 @@
-/** Execute session-manager's exact covered branch with the E6 factory enabled.
- * Production deliberately provides no flag override. This evaluates its actual
+/** Execute session-manager's exact covered branch with the default conditional factory.
+ * Production and this seam use the same default factory. This evaluates its actual
  * callbacks, rather than duplicating pause/lease/resume wiring in a fake.
  * Row reads and AD wrappers are injected; no process or runtime client starts.
  */
@@ -7,8 +7,9 @@ import { readFileSync } from 'node:fs'
 import type { GetResult } from 'agent-director'
 import type { DeliveryLifecycle } from '../../src/delivery-lifecycle.ts'
 import { AGENT_DIRECTOR_DEAD_STATES } from '../../src/liveness-reading.ts'
-import { OWN_ROW_READ_ROW, type ReconnectResult } from '../../src/session-manager.ts'
+import { isNoTranscriptResumeError, OWN_ROW_READ_ROW, type ReconnectResult } from '../../src/session-manager.ts'
 import { personaInstanceId } from '../../src/persona-identity.ts'
+import { getSessionByPersona } from '../../src/registry.ts'
 import { makeStubClient } from './agent-director-stub.ts'
 import { balancedAfter, stripComments } from './source-audit.ts'
 
@@ -25,7 +26,7 @@ export async function runEnabledReconnectBranch(options: {
   const [open, close] = balancedAfter(source, start, '{', '}')
   const { key, row, life, client } = options
   const deps = {
-    key, row, life, reconnectCovered: createCoveredReconnect({ onlyIfWaiting: true }),
+    key, row, life, routeRequest: undefined, outageClientFor: () => client, reconnectCovered: createCoveredReconnect(), getSessionByPersona, _now: Date.now, isNoTranscriptResumeError,
     clearInput: () => life.clearReconnectInput(key),
     defer: () => { life.defer(key); return { outcome: 'transient' } },
     personaLatchedNow: () => false, isOwnRowOldLifeHeld: () => false,
@@ -43,6 +44,7 @@ export async function runEnabledReconnectBranch(options: {
     console: { error: (line: string) => options.log.push(line) },
     describeAdFailureForLog: (error: unknown) => String(error),
   }
-  const execute = new Function(...Object.keys(deps), 'return (async () => {' + source.slice(open + 1, close) + '})()')
+  const body = new Bun.Transpiler({ loader: 'ts' }).transformSync('async function executeBranch() {' + source.slice(open + 1, close) + '}')
+  const execute = new Function(...Object.keys(deps), body + '\nreturn executeBranch()')
   return await execute(...Object.values(deps)) as ReconnectResult
 }

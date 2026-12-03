@@ -110,6 +110,7 @@ import {
   type EscalateDeadVerdict,
   endPromptRowDeferral,
   forgetNotConnectedEpisode,
+  stopExpiredCoveredReconnect,
   clearNotConnectedEpisodes,
   holdLaunchIfConfigDirUnresolvable,
   isLaunchInFlight,
@@ -2078,11 +2079,12 @@ export function _buildReconnectSessionAdapter(
   options: { noNotice?: boolean } = {},
 ):(key: string) => Promise<'success' | ReconnectEscalateDead | 'transient' | 'pending'> {
   // `key` is the persona key.
-  const run: (key: string) => Promise<'success' | ReconnectEscalateDead | 'transient' | 'pending'> = async (key: string) => {
+  const run: (key: string) => Promise<'success' | ReconnectEscalateDead | 'transient' | 'pending' | 'retry-disabled'> = async (key: string) => {
+    if (stopExpiredCoveredReconnect(key)) return 'retry-disabled'
     prepareSubmissionInput(key)
     const upgrade = await inspectPersonaUpgrade(key, getPersona?.(key) ?? appliedPersona(key))
     if (upgrade !== 'current') { if (!isLiveRowSequenceRunning(key)) deliveryLifecycle?.defer(key); return 'transient' }
-    if (getSessionByPersona(key)?.connected === true && !deliveryLifecycle?.reconnectInput(key) && !deliveryLifecycle?.inputHeld(key)) { deliveryLifecycle?.clearDeferred(key); return 'success' }
+    if (getSessionByPersona(key)?.connected === true && !deliveryLifecycle?.reconnectInput(key) && !deliveryLifecycle?.inputHeld(key) && !deliveryLifecycle?.coveredReconnect(key) && !deliveryLifecycle?.coveredReconnectRun(key)) { deliveryLifecycle?.clearDeferred(key); return 'success' }
     if (deliveryLifecycle?.owner(key) !== undefined && deliveryLifecycle.owner(key) !== 'free') { deliveryLifecycle.defer(key); return 'transient' }
     if (deliveryLifecycle && !await deliveryLifecycle.recoverBeforeReconnect(key)) { if (!isLiveRowSequenceRunning(key)) deliveryLifecycle.defer(key); return 'transient' }
     let state: string
@@ -2182,6 +2184,7 @@ export function _buildReconnectSessionAdapter(
     // `status` read; the fresh waiting row still decides before keys.
     const result = await reconnectMcpWithCause(key, latchRowStateRead(state))
     if (result.outcome === 'ok') return 'success'
+    if (result.outcome === 'transient' && result.retryDisabled) return 'retry-disabled'
     if (result.outcome === 'dead-session') {
       // trigger the internal memoized findMissing sweep before
       // returning the verdict. The escalate-dead return value is unchanged
@@ -2216,9 +2219,10 @@ export function _buildReconnectSessionAdapter(
   return async key => {
     if (deliveryLifecycle?.deferred(key)) deliveryLifecycle.defer(key)
     const result = await run(key)
+    if (result === 'retry-disabled') { if (!deliveryLifecycle?.coveredReconnect(key) && !deliveryLifecycle?.coveredReconnectRun(key)) deliveryLifecycle?.clearDeferred(key); return 'transient' }
     if (result === 'transient' || result === 'pending') {
       if (!isLiveRowSequenceRunning(key) && !deliveryLifecycle?.deferred(key)) deliveryLifecycle?.defer(key)
-    } else deliveryLifecycle?.clearDeferred(key)
+    } else if (!deliveryLifecycle?.coveredReconnect(key) && !deliveryLifecycle?.coveredReconnectRun(key)) deliveryLifecycle?.clearDeferred(key)
     return result
   }
 }
@@ -3955,7 +3959,7 @@ export async function main(): Promise<void> {
     noticeEpisodes.begin(key, 'ad-input-unconfirmed')
     noticeEpisodes.post(key, 'ad-input-unconfirmed', text)
   } })
-  setDeliveryPersonaLookup(getAppliedPersona)
+  setDeliveryPersonaLookup(getAppliedPersona, () => personaConfig ?? undefined)
   deliveryClients = createDeliveryClientFactory(agentDirectorCallTimeoutMsOf(personaConfig))
   const deferredReconnect = _buildReconnectSessionAdapter(getAppliedPersona, key => conflictLatch.isLatched(key), getAppliedPersona, { noNotice: true })
   deliveryEngines = createDeliveryEngines({

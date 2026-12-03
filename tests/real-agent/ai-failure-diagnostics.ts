@@ -2,6 +2,7 @@
 import { closeSync, constants, existsSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, join, relative } from 'node:path'
 import type { TranscriptEntry } from '../integration/fixtures/transcript-receipts.ts'
+import { claudeWakePrefix, claudeWakeSuffix } from '../integration/fixtures/transcript-receipts.ts'
 import { taskNotificationFields } from './native-task-notification.ts'
 
 export const AI_FAILURE_PREFIX = 'real-agent-failure-evidence: '
@@ -58,7 +59,7 @@ function errorFields(value: any, depth = 0): Record<string, unknown> {
 const identityFields = ['type', 'subtype', 'uuid', 'parentUuid', 'sessionId', 'session_id', 'agentId', 'agent_id', 'parentAgentId', 'isSidechain',
   'requestedModel', 'isMeta', 'isApiErrorMessage', 'error', 'isSynthetic', 'refusedUserMessageUuid', 'sourceToolAssistantUUID',
   'toolDenialKind', 'toolDenialEndsTurn', 'toolDenialMonitorBlocked', 'toolDenialUnanswered', 'toolEndsTurn', 'permissionMode',
-  'stop_reason', 'terminal_reason', 'is_error', 'toolUseID', 'parentToolUseID'] as const
+  'stop_reason', 'terminal_reason', 'is_error', 'toolUseID', 'parentToolUseID', 'version'] as const
 const MAX_RETAINED_TEXT_CHARS = 4096
 function retainedText(value: unknown): unknown {
   if (typeof value !== 'string') return diagnosticValue(value)
@@ -156,6 +157,8 @@ export function projectClaudeFailure(entry: TranscriptEntry) {
     permission_denials: Array.isArray(v?.permission_denials) ? v.permission_denials.map((d: unknown) => fields(d, ['tool_name', 'tool_use_id'])) : undefined,
     notification: notificationMetadata(v?.type === 'attachment' && v.attachment?.type === 'queued_command' ? v.attachment.prompt : m?.content),
     message: { ...fields(m, ['id', 'role', 'model', 'stop_reason']), ...errorFields(m),
+      contentStartsWithClaudeWakePrefix: typeof m?.content === 'string' && m.content.startsWith(claudeWakePrefix),
+      contentEndsWithClaudeWakeSuffix: typeof m?.content === 'string' && m.content.endsWith(claudeWakeSuffix),
       content: contentMetadata(m?.content, v?.type === 'assistant' && m?.role === 'assistant') } }, m?.content)
 }
 export function projectCodexFailure(entry: TranscriptEntry) {

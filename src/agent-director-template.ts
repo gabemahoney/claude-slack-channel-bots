@@ -13,7 +13,7 @@
  * reuse spawn passes its own: the same builder over the configuration in
  * effect since start, plus the persona's `model` and `effort` start
  * options. So the template's `agent_args` are not what launches use; they
- * keep their contents, and a spawn's base arguments cannot differ from them.
+ * keep their boot contents. Each spawn stores its own persona's memory rule.
  *
  * Atomic replacement is the library's responsibility (sibling-tempfile +
  * rename(2), shipped in agent-director v0.4.3).
@@ -115,7 +115,7 @@ function mergeDeps(overrides?: Partial<TemplateInstallDeps>): TemplateInstallDep
  *
  * @param home  Home directory for the default; the OS home, read at call time.
  */
-export function deriveMemoryReadAllowRules(personaConfig: PersonaConfig, home: string = homedir()): string[] {
+export function deriveMemoryReadAllowRules(personaConfig: { personas: readonly { claude_config_dir?: string }[] }, home: string = homedir()): string[] {
   // `effectiveClaudeConfigDirs` also carries the guard: a config with zero
   // personas still gets the default-dir rule, matching the spawn-time fallback
   // for any persona that would use the default.
@@ -160,7 +160,8 @@ export const EFFORT_ARG_PREFIX = '--effort='
  * `agent_args` (`buildTemplateParams`, with no start values) and every plain
  * and reuse spawn's own (`buildSpawnParams` in session-manager.ts, from the
  * configuration in effect since start and the persona's start values), so
- * the two cannot differ in their base arguments. Exported for direct testing.
+ * the two share their options. The template carries all configured memory rules;
+ * an individual spawn stores only its persona's rule. Exported for direct testing.
  *
  * MCP tools without channel arguments, and one
  * mandatory appended prompt file shared by every persona.
@@ -176,8 +177,8 @@ export const EFFORT_ARG_PREFIX = '--effort='
  * file probe or on dry run, and is always the last two elements.
  */
 export function buildStartAgentArgs(
-  config: Pick<PersonaConfig, 'mcp_config_path' | 'fresh_system_prompt'>,
-  startValues: { model?: string; effort?: string } = {},
+  config: Pick<PersonaConfig, 'mcp_config_path' | 'fresh_system_prompt' | 'personas'>,
+  startValues?: { model?: string; effort?: string; claude_config_dir?: string },
 ): string[] {
   const agent_args: string[] = [
     '--mcp-config',
@@ -187,12 +188,13 @@ export function buildStartAgentArgs(
   // the shared composed file is mandatory in every mode.
   agent_args.push('--append-system-prompt-file', botSystemPromptPath(resolveServerStateDir()))
 
-  // AD preserves agent_args on resume, but not the template's allow overlay.
-  agent_args.push('--allowedTools', REPLY_TOOL_ALLOW_RULE)
+  // AD preserves agent_args on resume, but not the template's permissions overlay.
+  agent_args.push('--allowedTools', REPLY_TOOL_ALLOW_RULE, ...deriveMemoryReadAllowRules({ personas: startValues ? [startValues] : config.personas }))
+  agent_args.push('--disallowedTools', 'AskUserQuestion')
 
   // the persona's start options, before the optional trailing pair.
-  if (startValues.model !== undefined) agent_args.push(`${MODEL_ARG_PREFIX}${startValues.model}`)
-  if (startValues.effort !== undefined) agent_args.push(`${EFFORT_ARG_PREFIX}${startValues.effort}`)
+  if (startValues?.model !== undefined) agent_args.push(`${MODEL_ARG_PREFIX}${startValues.model}`)
+  if (startValues?.effort !== undefined) agent_args.push(`${EFFORT_ARG_PREFIX}${startValues.effort}`)
 
   // last, after the mandatory composed prompt, so a
   // resumed or restarted bot reloads the current system prompt file and
