@@ -1718,6 +1718,7 @@ const CODEX_IMPORT_GRAPH: Record<string, readonly string[]> = {
   'tests/real-agent/ai-fixture-audit.ts': [],
   'tests/integration/fixtures/transcript-receipts.ts': ['../../fixtures/claude-covered-versions.ts'],
   'tests/integration/fixtures/downgrade-set-aside.ts': [],
+  'tests/integration/fixtures/downgrade-covered-limit.ts': [],
   'tests/fixtures/claude-covered-versions.ts': [],
   'src/codex-config-keys.ts': [],
 }

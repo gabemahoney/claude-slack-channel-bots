@@ -214,6 +214,28 @@ earlier_rejected_lines() {
     bun -e 'const fs = await import("node:fs"); const m = await import(process.argv[1]); const lines = fs.readFileSync(process.argv[2], "utf8").split("\n"); if (lines.pop() !== "") process.exit(2); lines.forEach((line, i) => { if (!m.parseQueueRecord(line)) console.log(i + 1) })' \
         "${EARLIER_PKG}/src/delivery-queue.ts" "$1"
 }
+downgrade_coverage() {
+    local instance row
+    instance="$(real_instance "${REAL_KEY}")" || return 1
+    row="$(real_ad get --instance-id "${instance}")" || return 1
+    bun -e 'const { downgradeCoverage } = await import(process.argv[2]); console.log(downgradeCoverage(process.argv[1]))' \
+        "${row}" "${SCENARIO_FIXTURES}/downgrade-covered-limit.ts"
+}
+covered_downgrade_kept_queued() {
+    shared_queue_snapshot "${EVIDENCE}/covered-limit-live.jsonl" "${REAL_KEY}"
+    bun -e '
+const { readFileSync } = await import("node:fs")
+const { coveredDowngradeLimit } = await import(process.argv[3])
+const rows = path => readFileSync(path, "utf8").trimEnd().split("\n").map(line => JSON.parse(line))
+process.exit(coveredDowngradeLimit(rows(process.argv[1]), rows(process.argv[2])) ? 0 : 1)
+' "${COVERED_LIMIT_BASELINE}" "${EVIDENCE}/covered-limit-live.jsonl" "${SCENARIO_FIXTURES}/downgrade-covered-limit.ts"
+}
+downgrade_upgrade_drain() {
+    if [[ "${DOWNGRADE_COVERAGE}" == covered ]]; then
+        shared_wait_queue_drained "${REAL_KEY}" "${PRE_TIDY_SNAPSHOT}" "${PRE_TIDY_SNAPSHOT}"
+    fi
+}
+# End covered downgrade helpers
 # <out> [--setting <key>=<value>]: the persona's preserved 0.18.0 reference.
 write_old_reference() {
     bun --no-install "${SCENARIO_FIXTURES}/shared-channel-upgrade-case.ts" reference-0.18.0 --out "$1" \
@@ -423,6 +445,10 @@ SCENARIO_CLI="${INSTALL}/node_modules/.bin/claude-slack-channel-bots"
 OLD_MARK="$(ad_shim_mark)"
 EARLIER_MARK="$(slack_post_mark)"
 echo 'recorded: R55 step 3 server and bot stopped; prior release installed; native 2.1.280 pin restored'
+# Capture the live, restored journal before startup can append a false delivery.
+# The production-format snapshot reader validates records without replaying holds.
+COVERED_LIMIT_BASELINE="${EVIDENCE}/covered-limit-before-start.jsonl"
+shared_queue_snapshot "${COVERED_LIMIT_BASELINE}" "${REAL_KEY}"
 start_server --live
 real_wait_launch "${REAL_KEY}"
 # Its actual recorded templates must be its own launch contract (its router
@@ -455,6 +481,8 @@ process.exit(ok ? 0 : 1)' \
     || fail 'prior release template is not its own launch contract'
 ! grep -Ei 'failed to load config|invalid persona config|load error' "${START_OUT}" || fail 'previous release load error'
 echo 'recorded: R55 step 4 prior release started fresh with its router route'
+DOWNGRADE_COVERAGE="$(downgrade_coverage)" || fail 'cannot read earlier-release AD coverage'
+echo "recorded: earlier-release AD coverage branch ${DOWNGRADE_COVERAGE}"
 # The earlier release logs each set-aside record and keeps its exact bytes.
 QUARANTINE_GLOB="${SLACK_STATE_DIR}/queue/${REAL_KEY}.unreadable-*"
 wait_until 30 'earlier release set no record aside' quarantined
@@ -471,15 +499,26 @@ for number in "${SET_ASIDE[@]}"; do
     wait_for_log "${line}" 30 'earlier release did not log a set-aside record'
     expect_count "${line}" 1 'earlier release logged a set-aside record more than once'
 done
-# The waiting reply and the decided ones arrive as ordinary messages.
-shared_wait_queue_drained "${REAL_KEY}" "${PRE_TIDY_SNAPSHOT}" "${PRE_TIDY_SNAPSHOT}"
-real_wait_idle "${REAL_KEY}"
-shared_wait_queue_drained "${REAL_KEY}" "${PRE_TIDY_SNAPSHOT}" "${PRE_TIDY_SNAPSHOT}"
+if [[ "${DOWNGRADE_COVERAGE}" == covered ]]; then
+    # The existing 180s idle-delivery bound covers the first legacy send plus
+    # its 20/40/60s retry steps (120s total), leaving 60s for AD/startup scheduling.
+    wait_until "${DELIVERY_IDLE_WAIT_S}" 'earlier release did not keep covered items queued with matching sent/refused attempts' covered_downgrade_kept_queued
+    covered_downgrade_kept_queued || fail 'earlier release wrote a false delivery on covered AD'
+else
+    # The waiting reply and the decided ones arrive as ordinary messages.
+    shared_wait_queue_drained "${REAL_KEY}" "${PRE_TIDY_SNAPSHOT}" "${PRE_TIDY_SNAPSHOT}"
+    real_wait_idle "${REAL_KEY}"
+    shared_wait_queue_drained "${REAL_KEY}" "${PRE_TIDY_SNAPSHOT}" "${PRE_TIDY_SNAPSHOT}"
+fi
 EARLIER_NOTICE="$(printed earlierQueueRecordUnreadableNotice "${EARLIER_PKG}" "${REAL_NAME}" "${REAL_KEY}" "${#SET_ASIDE[@]}" "${QUARANTINES[0]}")"
 slack_stub_records api "label=${REAL_LABEL}" method=chat.postMessage | jq -se --argjson mark "${EARLIER_MARK}" --arg notice "${EARLIER_NOTICE}" \
     '[.[] | select(.seq > $mark and ((.text // "") | contains(":warning:") or contains($notice)))] | length == 0' > /dev/null \
     || fail 'earlier release posted an alert'
-echo 'recorded: earlier release delivered waiting replies, logged each set-aside record and posted no alert'
+if [[ "${DOWNGRADE_COVERAGE}" == covered ]]; then
+    echo 'recorded: earlier release kept waiting replies queued on covered AD (sent, refused, none delivered), logged each set-aside record and posted no alert'
+else
+    echo 'recorded: earlier release delivered waiting replies, logged each set-aside record and posted no alert'
+fi
 jq '.resume_enabled = true' "${SLACK_STATE_DIR}/config.json" | write_config
 wait_for_file "${SLACK_STATE_DIR}/config.json.pending" 30 'resume=true preview absent'
 mv "${SLACK_STATE_DIR}/config.json.pending" "${SLACK_STATE_DIR}/config.json.apply"
@@ -511,6 +550,7 @@ RECORD_WAIT_S=60 slack_wait_successful_post "${REAL_LABEL}" "${REAL_CHANNEL}" "$
     > "${EVIDENCE}/changed-while-stopped-notice.json"
 expect_count "$(memory_match "${CHANGED}")" 1 'Thread Memory changed while stopped was not logged once'
 echo 'recorded: upgrading again reported Thread Memory changed while stopped once'
+downgrade_upgrade_drain
 # The shared EXIT hook reports launch usage once, after bot teardown.
 real_finish "${REAL_KEY}"
 echo "PASS: ${TEST_NAME}"
