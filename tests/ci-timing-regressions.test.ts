@@ -168,6 +168,18 @@ const queueControls = [
 const restartAssertion = block(test29, 'bun "${SCENARIO_FIXTURES}/fmk-texts.ts" sharedAuthorityPreserved', '\npreserved_four_values')
 
 describe('retained timing regressions', () => {
+  test.each([true, false])('shared queue drain emits evidence only on failure (complete=%s)', complete => {
+    const result = shell([
+      polling, declaration(scenario, 'shared_wait_queue_drained'),
+      'require_ci_image() { :; }', 'DELIVERY_IDLE_WAIT_S=2', 'DELIVERY_MAX_WAIT_S=8',
+      `shared_queue_receipts() { printf '%s\\n' '${JSON.stringify({ complete, progress: 1 })}'; }`,
+      'shared_wait_queue_drained alpha original archive',
+    ].join('\n'))
+    expect(result.status).toBe(complete ? 0 : 1)
+    expect(result.stdout).toBe(complete ? '' : 'recorded: queue receipt evidence {"complete":false,"progress":1}\n')
+    expect(result.stderr).toBe(complete ? '' : 'shared_wait_queue_drained: incomplete receipts for alpha (progress=1, idle=2s, overall=8s)\n')
+  })
+
   test.each([0, 1].flatMap(index => ['valid', 'missing-first', 'missing-middle', 'missing-last', 'non-string'].map(variant => [index, variant] as const)))
   ('test-44 envelope lookup %i validates every row: %s', (index, variant) => {
     const lookups = source('test-44-fmk-thread-burst.sh').split('\n').filter(line => line.includes('> "${RESULTS}/envelopes"'))

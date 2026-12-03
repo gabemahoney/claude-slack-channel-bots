@@ -472,9 +472,9 @@ for number in "${SET_ASIDE[@]}"; do
     expect_count "${line}" 1 'earlier release logged a set-aside record more than once'
 done
 # The waiting reply and the decided ones arrive as ordinary messages.
-shared_wait_queue_drained "${REAL_KEY}" "${PRE_TIDY_SNAPSHOT}" "${PRE_TIDY_SNAPSHOT}" > /dev/null
+shared_wait_queue_drained "${REAL_KEY}" "${PRE_TIDY_SNAPSHOT}" "${PRE_TIDY_SNAPSHOT}"
 real_wait_idle "${REAL_KEY}"
-shared_wait_queue_drained "${REAL_KEY}" "${PRE_TIDY_SNAPSHOT}" "${PRE_TIDY_SNAPSHOT}" > /dev/null
+shared_wait_queue_drained "${REAL_KEY}" "${PRE_TIDY_SNAPSHOT}" "${PRE_TIDY_SNAPSHOT}"
 EARLIER_NOTICE="$(printed earlierQueueRecordUnreadableNotice "${EARLIER_PKG}" "${REAL_NAME}" "${REAL_KEY}" "${#SET_ASIDE[@]}" "${QUARANTINES[0]}")"
 slack_stub_records api "label=${REAL_LABEL}" method=chat.postMessage | jq -se --argjson mark "${EARLIER_MARK}" --arg notice "${EARLIER_NOTICE}" \
     '[.[] | select(.seq > $mark and ((.text // "") | contains(":warning:") or contains($notice)))] | length == 0' > /dev/null \
