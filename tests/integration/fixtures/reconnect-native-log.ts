@@ -24,4 +24,3 @@ export const nativeReconnectLog = {
     "[2026-12-02T23:20:50.548Z] [slack] message-delivered: persona=\"mcp\" (key=mcp) source=slack chat_id=\"D0MCP\" ts=\"1796253648.137626\" sender_id=\"U0MCP\" at=1796253650548 wait_ms=2370"
   ]
 } as const
-
