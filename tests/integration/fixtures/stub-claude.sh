@@ -205,12 +205,16 @@ stub_record_exit() {
     (( ${COVERED:-0} && BASHPID == $$ && ! STUB_EXIT_RECORDED )) || return 0
     STUB_EXIT_RECORDED=1
     [[ "${STUB_EXIT_HASH}" =~ ^[a-f0-9]{64}$ ]] || return 0
-    local file="${STUB_DIR}/stub-claude-exits.jsonl"
+    local file="${STUB_DIR}/stub-claude-exits.jsonl" record
     [[ ! -L "${file}" && ( ! -e "${file}" || -f "${file}" ) ]] || return 0
+    printf -v record '{"cause":"%s","pid":%s,"session_hash":"%s","at":"%s"}\n' \
+        "${STUB_EXIT_CAUSE}" "$$" "${STUB_EXIT_HASH}" "${EPOCHREALTIME}"
+    # Never read or use command substitution in EXIT: bash 5.1's still-armed
+    # read -t alarm can longjmp out of the trap through any bash zread caller.
     { /usr/bin/flock -w 0.2 -x 9 &&
-        [[ $(stat -c %s -- "${file}") -le 65280 ]] &&
-        printf '{"cause":"%s","pid":%s,"session_hash":"%s","at":"%s"}\n' \
-            "${STUB_EXIT_CAUSE}" "$$" "${STUB_EXIT_HASH}" "${EPOCHREALTIME}" >&9;
+        python3 -I -c 'import os, sys
+if os.fstat(9).st_size <= 65280:
+    os.write(9, sys.argv[1].encode("ascii"))' "${record}";
     } 9>> "${file}" 2>/dev/null || true
 }
 stub_self_exit() {

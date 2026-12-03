@@ -5511,6 +5511,20 @@ esac
       }
     }
   })
+  test.each([
+    ['covered', 'SIGTERM', 15], ['legacy', 'SIGTERM', 15],
+    ['covered', 'SIGHUP', 1], ['legacy', 'SIGHUP', 1],
+  ] as const)('R15 single-PID %s %s exits after the read alarm expires in EXIT', (route, signal, number) => {
+    const result = spawnSync('/usr/bin/python3', [join(import.meta.dir, 'fixtures/stub-signal-exit.py'), root,
+      join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), route, signal], {
+      encoding: 'utf8', // The driver owns observation and SIGKILL cleanup; no spawn timeout.
+      env: hostSafeChildEnv(root, { tools: ['bash', 'jq', 'cat', 'rm', 'mkdir', 'sed', 'sha256sum', 'date', 'stat', 'mv', 'stty'] }),
+    })
+    assertNoLeak({ stdout: result.stdout, stderr: result.stderr })
+    expect({ status: result.status, stdout: result.stdout, stderr: result.stderr }).toEqual({
+      status: 0, stdout: expect.stringContaining(`rc=-${number}`), stderr: '',
+    })
+  })
   test.each(['TERM', 'INT', 'HUP'] as const)('R12 covered fatal %s records unattributed once and preserves signal termination', async signal => {
     const f = await fixture(true, undefined, 'at-once', undefined, undefined, 'idle')
     try {
