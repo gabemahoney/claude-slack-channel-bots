@@ -5055,6 +5055,352 @@ describe('shared MCP client transport, grouping and session evidence', () => {
 })
 
 
+// Only extracted declarations and the standalone data collector run here.
+// No integration setup, AD, native agent, MCP or real tmux server is started.
+describe('test-66 phase-12 reconnect diagnostic', () => {
+  const lib = readFileSync(join(import.meta.dir, 'integration/lib/shared-channel-recovery.sh'), 'utf8')
+  const entry = readFileSync(join(import.meta.dir, 'integration/test-66-shared-channel-recovery-own-post.sh'), 'utf8')
+  const capture = join(import.meta.dir, 'integration/fixtures/recovery-reconnect-diagnostic.sh')
+  const hook = lib.match(/^recovery_phase12_reconnect_diagnostic\(\) \{\n[\s\S]*?^\}/m)![0]
+  const script = 'test-66-shared-channel-recovery-own-post.sh'
+  let root: string
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'cscb-reconnect-diag-'))
+    for (const dir of ['state', 'p', 'q', 'stub', 'results']) mkdirSync(join(root, dir))
+  })
+  afterEach(() => { rmSync(root, { recursive: true, force: true }) })
+
+  test('passing wait is inert; only the phase-12 wait is armed before cleanup', () => {
+    expect(lib).toContain('on_before_cleanup recovery_phase12_reconnect_diagnostic')
+    const armed = entry.match(/    RECOVERY_PHASE12_RECONNECT_WAIT=1\n([\s\S]*?)    RECOVERY_PHASE12_RECONNECT_WAIT=0/g)
+    expect(armed).toHaveLength(1)
+    expect(armed![0]).toContain("'restarted worker did not reconnect'\n")
+    expect(entry.indexOf(armed![0]!)).toBeLessThan(entry.indexOf('# Phase 13:'))
+    writeFileSync(join(root, 'ci-image'), '')
+    const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-euc', `${hook}
+# A capture attempt would leave a visible marker even though failures are ignored.
+timeout() { printf unexpected-capture; return 1; }
+TEST_NAME=test-66-shared-channel-recovery-own-post
+SCENARIO_ROOT="$FIXTURE_ROOT"
+recovery_phase12_reconnect_diagnostic --test-only-fixture "$FIXTURE_ROOT"
+# Execute the entrypoint's actual arm/wait/disarm span with a passing wait.
+session_connected() { printf connection; }
+persona_ref() { printf persona; }
+wait_for_count() { :; }
+declare -A NAME=([p]=fixture)
+connected=0 START_WAIT_S=1
+${armed![0]}
+recovery_phase12_reconnect_diagnostic --test-only-fixture "$FIXTURE_ROOT"
+RECOVERY_PHASE12_RECONNECT_WAIT=1 TEST_NAME=test-65-shared-channel-recovery-authority
+recovery_phase12_reconnect_diagnostic --test-only-fixture "$FIXTURE_ROOT"
+printf inert`], { encoding: 'utf8', timeout: 1000, env: hostSafeChildEnv(root, { tools: [], extras: { FIXTURE_ROOT: root } }) })
+    expect(result.status).toBe(0)
+    expect(result.stdout).toBe('inert')
+    expect(result.stderr).toBe('')
+    expect(readdirSync(join(root, 'results'))).toEqual([])
+  })
+
+  test('standalone capture keeps optional old-stub logs, redacts secrets and caps server tail', () => {
+    const secret = fakeToken(BOT_TOKEN_PREFIX, 'reconnect-diagnostic')
+    const log = Array.from({ length: 90 }, (_, n) => `mcp-line-${n}`).join('\n') + '\n' + secret + '\n'
+    writeFileSync(join(root, 'stub/stub-mcp-session.log'), log)
+    writeFileSync(join(root, 'p/stub-mcp-session.log'), log)
+    writeFileSync(join(root, 'q/stub-mcp-session.log'), log)
+    writeFileSync(join(root, 'state/server.log'), 'discarded-server-head\n' +
+      'safe-server-line\n'.repeat(140000) + `https://capture.invalid/?ticket=${secret}\n` + secret + '\nserver-tail\n')
+    const run = () => spawnSync('/bin/bash', [capture, root, join(root, 'state'), join(root, 'p'), join(root, 'q'),
+      join(root, 'stub'), join(root, 'results'), script, ''], {
+      encoding: 'utf8', timeout: 2000, env: hostSafeChildEnv(root, { tools: ['python3'] }),
+    })
+    const first = run()
+    expect(first.status).toBe(0)
+    expect(first.stderr).toBe('')
+    const path = join(root, 'results', `${script}.diag-1.txt`)
+    expect(first.stdout).toBe(`reconnect diagnostic: ${path}\n`)
+    const text = readFileSync(path, 'utf8')
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(2 * 1024 * 1024)
+    expect(Buffer.byteLength(text)).toBeGreaterThan(2 * 1024 * 1024 - 500)
+    expect(text).toContain('[no live scenario tmux server record]')
+    expect(text).toContain('stub-claude-exits.jsonl (optional) ---\n[absent or unreadable]')
+    expect(text).toContain('no live scenario tmux server record or executable')
+    expect(text).toContain('truncated from head')
+    expect(text).not.toContain('discarded-server-head')
+    expect(text).toContain('server-tail')
+    for (const persona of ['persona p', 'persona q', 'shared stub bin: p and q']) {
+      expect(text).toContain(`${persona} stub-mcp-session.log (last 80 lines)`)
+    }
+    expect(text).not.toContain('mcp-line-10\n')
+    expect(text).toContain('mcp-line-11\n')
+    expect(text).toContain('mcp-line-89\n')
+    assertNoLeak({ text, stdout: first.stdout, stderr: first.stderr })
+    // Full server logs fit unchanged (aside from redaction), and an absent
+    // pre-journal stub needs no special route or input-control behavior.
+    writeFileSync(join(root, 'state/server.log'), 'whole-server-start\nwhole-server-end\n')
+    const second = run()
+    expect(second.status).toBe(0)
+    expect(readFileSync(path, 'utf8')).toBe(text)
+    const next = readFileSync(join(root, 'results', `${script}.diag-2.txt`), 'utf8')
+    expect(next).toContain('whole-server-start\nwhole-server-end\n')
+    expect(next).not.toContain('[truncated from head')
+    expect(next).not.toContain('[server.log truncated')
+    assertNoLeak({ next, stdout: second.stdout, stderr: second.stderr })
+    // A token cut by the read window must not leave its suffix behind.
+    writeFileSync(join(root, 'state/server.log'), secret + 'z'.repeat(2 * 1024 * 1024) + '\nserver-tail\n')
+    const third = run()
+    expect(third.status).toBe(0)
+    const cut = readFileSync(join(root, 'results', `${script}.diag-3.txt`), 'utf8')
+    expect(cut).toContain('partial first line discarded')
+    expect(cut).toContain('server-tail')
+    assertNoLeak({ cut, stdout: third.stdout, stderr: third.stderr })
+  })
+
+  const discoveryProbe = String.raw`from pathlib import Path
+import json, signal, subprocess, sys, time
+root, capture = map(Path, sys.argv[1:3])
+for name in ('state', 'p', 'q', 'stub', 'results', 'tmux'):
+    (root / name).mkdir(exist_ok=True)
+worker = root / 'claude'
+worker.write_text('#!/usr/bin/env bash\nIFS=" " read -r pid rest < /proc/self/stat\nprintf "%s\\n" "$pid"\nIFS= read -r _\n')
+worker.chmod(0o700)
+server_code = '''from pathlib import Path
+import json,signal,subprocess,sys
+children = []
+def stop(*args): raise SystemExit(0)
+signal.signal(signal.SIGTERM, stop)
+try:
+    child = subprocess.Popen([sys.argv[1]], cwd=sys.argv[2], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    children.append(child)
+    worker_pid = child.stdout.readline().strip()
+    raw = Path('/proc/self/stat').read_text()
+    identity = {'server':raw.split()[0], 'start':raw.rsplit(') ',1)[1].split()[19], 'worker':worker_pid}
+    if sys.argv[3] == 'outer':
+        nested = subprocess.Popen([sys.executable, '-u', '-c', sys.argv[4], sys.argv[1], sys.argv[2], 'inner'], cwd=sys.argv[5], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        children.append(nested)
+        nested_identity = json.loads(nested.stdout.readline())
+        identity.update(nested=nested_identity['server'], nested_worker=nested_identity['worker'])
+    print(json.dumps(identity), flush=True)
+    sys.stdin.read(1)
+finally:
+    for child in children: child.stdin.close()
+    for child in children:
+        try: child.wait(timeout=1)
+        except subprocess.TimeoutExpired: child.kill(); child.wait()
+'''
+server = outsider = None
+def stop(*args): raise SystemExit(1)
+signal.signal(signal.SIGTERM, stop)
+try:
+    server = subprocess.Popen([sys.executable, '-u', '-c', server_code, str(worker), str(root / 'p'), 'outer', server_code, str(root / 'q')], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    identity = json.loads(server.stdout.readline())
+    outsider = subprocess.Popen([str(worker)], cwd=root / 'p', stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    outside_pid = outsider.stdout.readline().strip()
+    comm = (Path('/proc') / identity['worker'] / 'comm').read_text().strip()
+    assert comm == 'bash', comm
+    tmux = root / 'fake-tmux'
+    tmux.write_text('#!/bin/bash\nif [[ "$3" == list-sessions ]]; then printf "probe_session\\n"; else printf "probe_session\\t' + identity['worker'] + '\\n"; fi\nprintf "%s\\n" "$@" >> "' + str(root / 'tmux-query') + '"\n')
+    tmux.chmod(0o700)
+    (root / 'state/server.log').write_text('full-server-begin\nfull-server-end\n')
+    (root / 'stub/stub-mcp-session.log').write_text('shared fake MCP log\n')
+    record = root / 'harness-tmux'
+    valid = identity['server'] + '\t' + identity['start'] + '\t' + str(root / 'tmux/default') + '\n'
+    record.write_text(valid)
+    def collect(number):
+        start = time.monotonic()
+        run = subprocess.run(['/bin/bash', str(capture), str(root), str(root / 'state'), str(root / 'p'), str(root / 'q'), str(root / 'stub'), str(root / 'results'), 'test-66-shared-channel-recovery-own-post.sh', str(tmux)], capture_output=True, text=True, timeout=1.5)
+        assert run.returncode == 0 and not run.stderr, (run.returncode, run.stderr)
+        text = (root / 'results' / ('test-66-shared-channel-recovery-own-post.sh.diag-' + str(number) + '.txt')).read_text()
+        print(run.stdout, end='')
+        print('elapsed_s=' + str(round(time.monotonic()-start,6)))
+        print(text)
+        return text
+    print('server=' + identity['server'] + ' start_ticks=' + identity['start'] + ' worker=' + identity['worker'] + ' comm=' + comm + ' same-cwd-outsider=' + outside_pid)
+    text = collect(1)
+    expected_roots = 'roots=' + json.dumps(sorted([identity['worker'], identity['nested']], key=int))
+    assert expected_roots in text, 'interpreter-backed worker missing from roots or descendant chosen as another root'
+    assert 'pid=' + identity['nested_worker'] + ' comm=\"bash\"' in text, 'nested child omitted from topmost root subtree'
+    assert 'pid=' + identity['worker'] + ' comm="bash"' in text
+    assert 'pane=probe_session' in text
+    assert 'pid=' + outside_pid + ' comm=' not in text
+    assert (root / 'tmux-query').read_text().splitlines() == ['-S', str(root / 'tmux/default'), 'list-sessions', '-F', '#{session_name}', '-S', str(root / 'tmux/default'), 'list-panes', '-a', '-F', '#{session_name}\t#{pane_pid}']
+    # Pane metadata is observation only, never a discovery input.
+    original_tmux = tmux.read_text()
+    tmux.write_text(original_tmux.replace(identity['worker'], '999999999'))
+    mismatch = collect(2)
+    assert expected_roots in mismatch and 'pane=probe_session' not in mismatch
+    assert 'probe_session\t999999999' in mismatch
+    tmux.write_text(original_tmux)
+    queries = (root / 'tmux-query').read_text()
+    variants = [None, 'malformed\n', identity['server']+'\t'+str(int(identity['start'])+1)+'\t'+str(root/'tmux/default')+'\n', identity['server']+'\t'+identity['start']+'\t'+str(root/'outside-socket')+'\n', identity['server']+'\t'+identity['start']+'\t'+str(root/'tmux/../outside-socket')+'\n']
+    for number, value in enumerate(variants, 3):
+        if value is None: record.unlink()
+        else: record.write_text(value)
+        missing = collect(number)
+        assert 'roots=[]\n[no live scenario tmux server record]' in missing
+    assert (root / 'tmux-query').read_text() == queries, 'invalid records queried tmux'
+    print('PASS: env-bash script discovered, same-cwd outsider excluded, pane marked; topmost roots retain descendants; pane disagreement is observation only; missing/malformed/stale/outside/traversal records fail closed.')
+finally:
+    if outsider is not None:
+        outsider.stdin.close()
+        try: outsider.wait(timeout=1)
+        except subprocess.TimeoutExpired: outsider.kill(); outsider.wait()
+    if server is not None:
+        server.stdin.close()
+        try: server.wait(timeout=2)
+        except subprocess.TimeoutExpired: server.terminate(); server.wait(timeout=2)
+`
+
+  test('R14-F1 env-bash worker requires live scenario ancestry and gets its pane mark', () => {
+    const probe = discoveryProbe
+    const result = spawnSync('/usr/bin/python3', ['-c', probe, root, capture], {
+      encoding: 'utf8', timeout: 4000, env: hostSafeChildEnv(root, { tools: ['bash', 'env'] }),
+    })
+    assertNoLeak({ stdout: result.stdout, stderr: result.stderr })
+    expect(result.stderr).toBe('')
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('comm=bash')
+    expect(result.stdout).toContain('PASS: env-bash script discovered')
+  })
+
+  function sharedModeSetup(): string {
+    const scenario = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
+    const setup = scenario.match(/^if \[\[ "\$\{TEST_NAME\}" == \*-fmk-\* \]\]; then\n[\s\S]*?^fi/m)![0]
+    const name = entry.match(/^TEST_NAME=.+$/m)![0]
+    const initialMode = scenario.match(/^SCENARIO_FMK=0$/m)![0]
+    return `${name}\n${initialMode}\nunset SCENARIO_REAL_TMUX SCENARIO_HOME SCENARIO_AD_START
+_scenario_fmk_setup() { printf unexpected-fmk; return 1; }
+fail() { printf 'setup-failed\n'; exit 1; }
+${setup}
+printf 'setup: fmk=%s real_tmux=%s home=%s\n' "$SCENARIO_FMK" "\${SCENARIO_REAL_TMUX-unset}" "\${SCENARIO_HOME-unset}"
+`
+  }
+
+  test('R14b-F1 shared test-66 setup gates the real hook before any host capture', () => {
+    const mode = sharedModeSetup()
+    const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-euc', `${mode}
+${hook}
+RECOVERY_PHASE12_RECONNECT_WAIT=1
+SCENARIO_ROOT="$FIXTURE_ROOT" SLACK_STATE_DIR="$FIXTURE_ROOT/state" STUB_BIN="$FIXTURE_ROOT/stub" FIXTURES="$FIXTURE_ROOT"
+declare -A WORK=([p]="$FIXTURE_ROOT/p" [q]="$FIXTURE_ROOT/q")
+timeout() { printf unexpected-capture; }
+recovery_phase12_reconnect_diagnostic --test-only-fixture "$FIXTURE_ROOT"`], {
+      encoding: 'utf8', timeout: 1000, env: hostSafeChildEnv(root, { tools: [], extras: { FIXTURE_ROOT: root } }),
+    })
+    expect(result.status).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(result.stdout).toBe('setup: fmk=0 real_tmux=unset home=unset\n')
+  })
+
+  test('R14b-F1 real shared-mode hook discovers bash on the CI default socket', () => {
+    const caller = join(root, 'call-hook.sh')
+    writeFileSync(caller, `#!/bin/bash
+set -euo pipefail
+${sharedModeSetup()}
+${hook}
+RECOVERY_PHASE12_RECONNECT_WAIT=1
+SCENARIO_ROOT="$1" SLACK_STATE_DIR="$1/state" STUB_BIN="$1/stub" FIXTURES="$2"
+declare -A WORK=([p]="$1/p" [q]="$1/q")
+recovery_phase12_reconnect_diagnostic --test-only-fixture "$1"
+`)
+    const sharedChecks = String.raw`    # The shell file embeds scenario.sh's actual mode decision and the actual
+    # registered hook declaration. Only its explicit fixture argument changes
+    # the image marker, tmux executable and result destination for this control.
+    record.unlink()
+    marker = root / 'ci-image'
+    answer = root / 'server-answer'
+    tmux.write_text('#!/bin/bash\n'
+        'printf "%s\\n" "$@" >> "' + str(root / 'tmux-query') + '"\n'
+        'if [[ "$1" == list-sessions && "$3" == "#{pid}" ]]; then\n'
+        ' IFS= read -r answer < "' + str(answer) + '"\n'
+        ' case "$answer" in\n'
+        '  one) printf "' + identity['server'] + '\\n' + identity['server'] + '\\n" ;;\n'
+        '  zero) : ;;\n'
+        '  two) printf "' + identity['server'] + '\\n999999999\\n" ;;\n'
+        '  fail) exit 3 ;;\n'
+        ' esac\n'
+        'elif [[ "$1" == list-sessions || "$3" == list-sessions ]]; then printf "probe_session\\n"\n'
+        'else printf "probe_session\\t' + identity['worker'] + '\\n"; fi\n')
+    def hook_collect(server_answer, gate=True, saved_record=None):
+        if saved_record is None:
+            if record.exists(): record.unlink()
+        else:
+            record.write_text(saved_record)
+        if gate: marker.touch()
+        elif marker.exists(): marker.unlink()
+        answer.write_text(server_answer + '\n')
+        before = set((root / 'results').iterdir())
+        queries = (root / 'tmux-query').read_text()
+        run = subprocess.run(['/bin/bash', sys.argv[3], str(root), str(capture.parent)], capture_output=True, text=True, timeout=1.5)
+        assert run.returncode == 0 and not run.stderr, (run.returncode, run.stderr)
+        assert run.stdout.startswith('setup: fmk=0 real_tmux=unset home=unset\n'), run.stdout
+        created = set((root / 'results').iterdir()) - before
+        if not gate:
+            assert not created and run.stdout == 'setup: fmk=0 real_tmux=unset home=unset\n'
+            assert (root / 'tmux-query').read_text() == queries
+            print('PASS: absent CI marker leaves the real shared-mode hook inert')
+            return ''
+        assert len(created) == 1, 'shared-mode hook did not retain a capture'
+        text = created.pop().read_text()
+        print(run.stdout, end='')
+        print(text)
+        return text
+    hook_collect('one', gate=False)
+    shared = hook_collect('one')
+    assert 'identity=ci-default-socket\n' in shared and expected_roots in shared
+    assert 'pid=' + identity['worker'] + ' comm="bash"' in shared and 'pane=probe_session' in shared
+    assert 'pid=' + outside_pid + ' comm=' not in shared
+    # Exactly these three query shapes, on the inherited default socket; no
+    # -S guess, start command, AD call or other server is queried.
+    queried = (root / 'tmux-query').read_text().splitlines()
+    assert queried[-10:] == ['list-sessions', '-F', '#{pid}', 'list-sessions', '-F', '#{session_name}', 'list-panes', '-a', '-F', '#{session_name}\t#{pane_pid}']
+    for bad in ('zero', 'two', 'fail'):
+        refused = hook_collect(bad)
+        assert 'identity=ci-default-socket\n' in refused and 'roots=[]\n' in refused
+        assert ('[ci default socket needs one server PID]' if bad != 'fail' else '[ci default socket server query failed]') in refused
+    saved = hook_collect('fail', saved_record=valid)
+    assert 'identity=harness-record\n' in saved and expected_roots in saved
+    invalid = hook_collect('one', saved_record='malformed\n')
+    assert 'identity=harness-record\n' in invalid and 'roots=[]\n[no live scenario tmux server record]' in invalid
+    print('PASS: actual shared-mode setup finds bash through ci-default-socket; absent gate is inert; zero/two/failed server answers refuse; valid record wins and invalid record never falls back.')
+`
+    const probe = discoveryProbe.replace("    print('PASS: env-bash script discovered", sharedChecks + "    print('PASS: env-bash script discovered")
+    const result = spawnSync('/usr/bin/python3', ['-c', probe, root, capture, caller], {
+      encoding: 'utf8', timeout: 4000, env: hostSafeChildEnv(root, { tools: ['bash', 'env', 'timeout'] }),
+    })
+    assertNoLeak({ stdout: result.stdout, stderr: result.stderr })
+    expect(result.stderr).toBe('')
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('identity=ci-default-socket')
+    expect(result.stdout).toContain('PASS: actual shared-mode setup finds bash')
+  })
+
+  // The production deadline is 4 s. Allow another 1.5 s for the observing
+  // spawn timeout and 1.5 s for Bun/host overhead; no native processes run.
+  const DIAGNOSTIC_CONTROL_TIMEOUT_MS = 7000
+  test('triggered hook kills a stuck collector within its four-second bound and preserves failure', () => {
+    writeFileSync(join(root, 'ci-image'), '')
+    writeFileSync(join(root, 'recovery-reconnect-diagnostic.sh'), '#!/bin/bash\nprintf "collector-pid=%s\\n" "$$"\nexec /bin/sleep 20\n')
+    const before = performance.now()
+    const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-euc', `${hook}
+RECOVERY_PHASE12_RECONNECT_WAIT=1 TEST_NAME=test-66-shared-channel-recovery-own-post
+FIXTURES="$FIXTURE_ROOT" SCENARIO_ROOT="$FIXTURE_ROOT" SLACK_STATE_DIR="$FIXTURE_ROOT/state"
+STUB_BIN="$FIXTURE_ROOT/stub"
+declare -A WORK=([p]="$FIXTURE_ROOT/p" [q]="$FIXTURE_ROOT/q")
+recovery_phase12_reconnect_diagnostic --test-only-fixture "$FIXTURE_ROOT"
+printf 'original-failure\n'
+exit 37`], {
+      encoding: 'utf8', timeout: 5500,
+      env: hostSafeChildEnv(root, { tools: ['bash', 'timeout'], extras: { FIXTURE_ROOT: root } }),
+    })
+    expect(performance.now() - before).toBeLessThan(5000)
+    expect(result.status).toBe(37)
+    expect(result.stdout).toContain('original-failure\n')
+    const pid = Number(result.stdout.match(/collector-pid=(\d+)/)?.[1])
+    expect(pid).toBeGreaterThan(0)
+    expect(() => process.kill(pid, 0)).toThrow()
+    assertNoLeak({ stdout: result.stdout, stderr: result.stderr })
+  }, DIAGNOSTIC_CONTROL_TIMEOUT_MS)
+})
+
 // No AD, tmux, MCP or live worker: the fixture's own hook/read-loop bytes run
 // with fake hook executables and an inert refire under a fenced scratch HOME.
 describe('stub covered FileChanged transport', () => {

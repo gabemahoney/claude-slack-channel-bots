@@ -27,7 +27,9 @@ for performed in true false; do
     connected="$(count_log "$(session_connected "$(persona_ref "${NAME[p]}")")")"
     crash
     start
+    RECOVERY_PHASE12_RECONNECT_WAIT=1
     wait_for_count "$(session_connected "$(persona_ref "${NAME[p]}")")" "$((connected + 1))" "${START_WAIT_S}" 'restarted worker did not reconnect'
+    RECOVERY_PHASE12_RECONNECT_WAIT=0
     wait_until 30 'restart did not attempt the saved own-post lookup' has_record_after \
         "${OP_MARK}" fault "label=${LABEL[p]}" method=conversations.history outcome=hang
     # First successful queue load releases the durable Post Hold as recovered

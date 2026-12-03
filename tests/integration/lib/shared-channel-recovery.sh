@@ -18,6 +18,25 @@ DELIVERY_MAX_WAIT_S=1800
 CONFIG="${SLACK_STATE_DIR}/config.json"
 LAST="${CONFIG}.last-applied"
 LOG="${SLACK_STATE_DIR}/server.log"
+# Armed only around test-66's phase-12 wait. before_cleanup runs before any
+# server/agent/tmux teardown; diagnostic failure cannot change the verdict.
+recovery_phase12_reconnect_diagnostic() {
+    [[ "${RECOVERY_PHASE12_RECONNECT_WAIT:-0}" == 1 ]] || return 0
+    [[ "${TEST_NAME:-}" == test-66-shared-channel-recovery-own-post ]] || return 0
+    local marker=/etc/cscb-ci-image results=/test-results tmux="${SCENARIO_REAL_TMUX:-/usr/bin/tmux}"
+    # Only extracted host controls pass this explicit argument. The registered
+    # production hook gets no arguments and always checks the fixed image marker.
+    if [[ "${1:-}" == --test-only-fixture && -n "${2:-}" && "${2:-}" == "${SCENARIO_ROOT:-}" ]]; then
+        marker="$2/ci-image" results="$2/results" tmux="$2/fake-tmux"
+    elif (( $# )); then
+        return 0
+    fi
+    [[ -e "${marker}" ]] || return 0
+    timeout --signal=KILL 4s bash "${FIXTURES}/recovery-reconnect-diagnostic.sh" \
+        "${SCENARIO_ROOT}" "${SLACK_STATE_DIR}" "${WORK[p]}" "${WORK[q]}" \
+        "${STUB_BIN}" "${results}" "${TEST_NAME}.sh" "${tmux}" ci-default-socket 2>/dev/null || true
+}
+on_before_cleanup recovery_phase12_reconnect_diagnostic
 EVIDENCE="${SCENARIO_ROOT}/evidence"
 mkdir -p "${EVIDENCE}"
 EXPECTED="${EVIDENCE}/expected.jsonl"
