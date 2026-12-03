@@ -394,14 +394,26 @@ prepare_stopped_downgrade
 earlier_rejected_lines "${QUEUE_JOURNAL}" > "${EVIDENCE}/tidied-rejected-lines" || fail 'earlier queue reader failed'
 [[ ! -s "${EVIDENCE}/tidied-rejected-lines" ]] || fail 'earlier release cannot read a tidied queue record'
 restore_pre_tidy_queue
-earlier_rejected_lines "${PRE_TIDY}" > "${EVIDENCE}/set-aside-lines" || fail 'earlier queue reader failed'
-python3 - "${PRE_TIDY}" > "${EVIDENCE}/decision-lines" <<'PY'
-import json, sys
-for number, line in enumerate(open(sys.argv[1], 'rb').read().split(b'\n')[:-1], 1):
-    if json.loads(line)['kind'] in ('released', 'hold-withdrawn', 'parked'): print(number)
-PY
-[[ -s "${EVIDENCE}/set-aside-lines" ]] || fail 'earlier release would set no record aside'
-cmp -s "${EVIDENCE}/set-aside-lines" "${EVIDENCE}/decision-lines" || fail 'earlier release would set aside other than the hold decisions'
+set_aside_failure() {
+    local name
+    for name in set-aside-lines decision-lines queue-pre-tidy.jsonl; do
+        printf '\n--- BEGIN %s ---\n' "${name}"
+        cat "${EVIDENCE}/${name}" || true
+        printf '\n--- END %s ---\n' "${name}"
+    done
+    fail "$@"
+}
+: > "${EVIDENCE}/decision-lines" || set_aside_failure 'cannot initialize downgrade set-aside expectation'
+earlier_rejected_lines "${PRE_TIDY}" > "${EVIDENCE}/set-aside-lines" || set_aside_failure 'earlier queue reader failed'
+# Keep the evidence filename; expected lines now also include fully delivered covered submissions.
+bun -e '
+const { readFileSync } = await import("node:fs")
+const { expectedSetAsideLines } = await import(process.argv[2])
+for (const line of expectedSetAsideLines(readFileSync(process.argv[1], "utf8"))) console.log(line)
+' "${PRE_TIDY}" "${SCENARIO_FIXTURES}/downgrade-set-aside.ts" > "${EVIDENCE}/decision-lines" \
+    || set_aside_failure 'invalid downgrade set-aside expectation'
+[[ -s "${EVIDENCE}/set-aside-lines" ]] || set_aside_failure 'earlier release would set no record aside'
+cmp -s "${EVIDENCE}/set-aside-lines" "${EVIDENCE}/decision-lines" || set_aside_failure 'earlier release would set aside other than hold decisions and fully delivered covered submissions'
 mapfile -t SET_ASIDE < "${EVIDENCE}/set-aside-lines"
 SEAL="${SLACK_STATE_DIR}/$(printed THREAD_MEMORY_SEAL_FILE)"
 sha256sum "${THREAD_JOURNAL}" "${SEAL}" > "${EVIDENCE}/thread-memory.sha256"
