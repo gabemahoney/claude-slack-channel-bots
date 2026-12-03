@@ -71,9 +71,14 @@ function assertOneCoveredSend(calls: KeyCall[], instance: string, intent: any, t
     'covered send used legacy key recovery')
 }
 function assertCoveredReceipt(journal: any[], intent: any) {
+  // The preceding complete receipt audit proves actual-session ownership and
+  // exact native text. This scenario proof binds its own pair; the session
+  // sampled before dispatch need not be AD's eventual hand-over session.
   check(journal.some(r => r.kind === 'delivered' && r.seq === intent.seq && r.part === intent.part
     && r.receipt?.path === 'agent-director:get-delivery' && r.receipt.uuid === intent.delivery_request_id
-    && r.ad?.session_id === intent.session_id), 'covered send lacks its durable AD receipt')
+    && typeof r.ad?.session_id === 'string' && r.ad.session_id.length > 0)
+    && !journal.some(r => r.kind === 'refused' && r.seq === intent.seq && r.attempt === intent.attempt),
+    'covered send lacks its durable AD receipt')
 }
 export function assertCoveredCrash(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string, restart: number) {
   const { fault, send, intent, text } = assertCoveredSendFault(journal, calls, faults, instance, 'delay=10000')

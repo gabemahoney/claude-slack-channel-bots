@@ -2417,3 +2417,271 @@ test('test39, test104 and AC106 audit receipts after their last delivery only in
 function rewriteRows(path: string, map: (row: any) => any) {
   writeFileSync(path, jsonLines(path).map(map).filter(row => row !== undefined).map(row => JSON.stringify(row)).join('\n') + '\n')
 }
+
+// b.it1 round 7: produce both intent and completion through the real covered
+// adapter. Only AD's structured replies and native transcript rows are fake.
+async function replacementReceiptFixture(replacement = true, followers = false, observe = true) {
+  const { createCoveredDelivery } = await import('../src/covered-delivery.ts')
+  const receipts = await import('./integration/fixtures/transcript-receipts.ts')
+  const root = mkdtempSync(join(tmpdir(), 'replacement-receipts-'))
+  let now = 1000, session = 'session-old', adapter: ReturnType<typeof createCoveredDelivery>
+  const queue = createDeliveryQueue({ stateDir: root, now: () => now })
+  await queue.start()
+  cleanups.push(async () => { await queue.stop(); rmSync(root, { recursive: true, force: true }) })
+  const journal = join(root, 'queue/alpha.jsonl'), shimLog = join(root, 'shim.log'), serverLog = join(root, 'server.log')
+  let transcript = join(root, `${replacement ? 'session-new' : session}.jsonl`)
+  const takes: any[] = [], lines: string[] = [], calls: { at: number; words: string[]; pid: string; ppid: string }[] = []
+  const faults: typeof calls = []
+  const adapters = { parseDeliveryTranscriptRecord, receiptTextMatches }
+  const row = () => cannedGetResult({ instance_id: 'cscb_alpha', session_id: session, busy_send: 'covered', state: 'waiting' })
+  const makeAdapter = () => createCoveredDelivery({ queue, now: () => now, log() {} })
+  adapter = makeAdapter()
+  const observation = (id: string, at: number, key = 'alpha') => '[slack] delivery-launch-observed: ' + JSON.stringify({ key, session_id: id, at })
+  if (observe) lines.push(observation(session, now))
+  const save = () => {
+    writeFileSync(transcript, takes.map(r => JSON.stringify(r)).join('\n') + '\n')
+    const shellWord = (s: string) => s.replace(/[^a-zA-Z0-9_./=-]/g, c => '\\' + c)
+    writeFileSync(shimLog, calls.map(c => `call\t${c.at / 1000}\t${c.pid}\t${c.ppid}\tbun\t${c.words.map(shellWord).join(' ')}`).join('\n') + '\n')
+    writeFileSync(serverLog, lines.join('\n') + '\n')
+  }
+  async function complete(item: QueueItem, replace: boolean) {
+    if (item.accepted.seq > 1) now += COVERED_DELIVERY_RETRY_MS
+    const a = item.accepted, text = `<channel seq="${a.seq}">${a.text}</channel>`
+    const diagnostic = (kind: string) => `[${new Date(now).toISOString()}] [slack] ${kind}: persona="alpha" (key=alpha) source=${a.source} ${a.source === 'slack' ? 'chat_id' : 'sender'}=${JSON.stringify(a.channel ?? a.sender)} ts=${JSON.stringify(a.ts)} sender_id=${JSON.stringify(a.user ?? a.sender)}`
+    if (a.reminder_for === undefined) lines.push(diagnostic('message-received'))
+    await queue.append('alpha', { v: 1, kind: 'fixed', seq: a.seq, parts: [text] })
+    let pending: any
+    const client = {
+      async sendKeys(params: any) {
+        pending = params
+        calls.push({ at: now, words: ['send-keys', '--instance-id', params.instance_id, '--text', params.text,
+          '--send-mode', params.send_mode, '--confirmed-delivery=true', '--caller-uuid', params.caller_uuid,
+          '--delivery-request-id', params.delivery_request_id], pid: `send-${a.seq}`, ppid: a.seq === 1 ? 'before-crash' : 'after-crash' })
+        return { class: 'held', final: false, reason: 'agent_starting', resend_safe: false }
+      },
+      async getDelivery(params: any) {
+        expect(params).toEqual({ caller_uuid: pending.caller_uuid, delivery_request_id: pending.delivery_request_id })
+        calls.push({ at: now, words: ['get-delivery', '--caller-uuid', params.caller_uuid,
+          '--delivery-request-id', params.delivery_request_id], pid: `lookup-${a.seq}`, ppid: 'after-crash' })
+        return { lookup: 'found', result: { class: 'sent_unconfirmed', final: true, reason: 'wait_turn_raced',
+          resend_safe: false, session_id: session, launch_token: `launch-${session}`, evidence_kind: null } }
+      },
+    }
+    const step = () => adapter.step({ key: 'alpha', row: row(), item: queue.item('alpha', a.seq)!, part: 1,
+      readRow: async () => row(), ready: () => true, client: async () => client as any,
+      call: async (_verb, run) => run(client as any), delivered() {} })
+    now += 10
+    expect(await step()).toBe('waiting')
+    if (a.seq === 1) faults.push({ at: now + 1, pid: 'send-1', ppid: 'before-crash',
+      words: ['send-keys', 'send_mode=wait_turn', 'delay=10000', '1'] })
+    // Lose the adapter's in-memory state, then resolve the same pair by lookup.
+    adapter = makeAdapter()
+    now += 10_000
+    if (replace) {
+      session = 'session-new'
+      if (observe) lines.push(observation(session, now))
+    }
+    now += 10
+    takes.push({ ...promptEntry(text), version: '2.1.296', uuid: `take-${a.seq}`, sessionId: session,
+      timestamp: new Date(now).toISOString(), origin: { kind: 'task-notification', producer: 'session-task' },
+      message: { role: 'user', content: wakePrefix + '[agent-director: message 1 of 1]\n' + text + wakeSuffix } })
+    now += 10
+    expect(await step()).toBe('delivered')
+    lines.push(diagnostic('message-delivered'))
+    now += 10
+    save()
+  }
+  async function send(ts: string, replace = false) {
+    const accepted = await queue.accept('alpha', slackInput({ ts, key: { chat_id: 'C0TEST001', ts }, text: `private-body-${ts}` }))
+    if (accepted.status !== 'accepted' || !accepted.item) throw new Error('replacement fixture acceptance failed')
+    await complete(accepted.item, replace)
+  }
+  await send('1700000000.000001', replacement)
+  if (followers) {
+    await send('1700000000.000002')
+    const observed = { ...row(), delivery: { awaiting_turn_start: 0 } }
+    const reminders = await queue.observeReplyReminders('alpha', { ...observed, state: 'working' }, REPLY_REMINDER_TEXT, true, () => true)
+    // A waiting observation after working injects the real reminder acceptances.
+    const waitingReminders = await queue.observeReplyReminders('alpha', observed, REPLY_REMINDER_TEXT, true, () => true)
+    expect([...reminders, ...waitingReminders]).toHaveLength(2)
+    for (const reminder of [...reminders, ...waitingReminders]) await complete(reminder, false)
+  }
+  const options = { stateDir: root, key: 'alpha', shimLog, transcripts: [transcript], expectedCount: followers ? 2 : 1 }
+  const entries = () => readTranscripts([transcript], adapters)
+  const rows = () => jsonLines(journal)
+  return { root, journal, shimLog, serverLog, takes, lines, calls, faults, options, entries, rows, save, adapters,
+    setTranscript(sessionId: string) {
+      const next = join(root, `${sessionId}.jsonl`)
+      if (next !== transcript) fs.renameSync(transcript, next)
+      transcript = next; options.transcripts = [transcript]
+    },
+    audit: (noRetype = false) => auditReceipts({ ...options, noRetype }, entries(), adapters),
+    progress: () => receiptProgress(options, entries(), adapters),
+    last: () => receipts.lastDeliveredUserTurn('alpha', rows(), receipts.personaTranscripts('alpha', rows(), lines, entries()), adapters),
+    evidence: () => deliveryFailureEvidence(options, entries(), adapters) }
+}
+
+test('b.it1 replacement P1: producer receipt audits two originals and two real reminders', async () => {
+  const h = await replacementReceiptFixture(true, true)
+  // Exercise ownership from later independent intents; P2 separately needs
+  // the new launch observation because it has no successor submission.
+  h.lines.splice(h.lines.findIndex(l => l.includes('"session_id":"session-new"')), 1)
+  h.save()
+  expect(h.rows().filter(r => r.kind === 'submitted').map(r => r.session_id)).toEqual(['session-old', 'session-new', 'session-new', 'session-new'])
+  expect(h.rows().filter(r => r.kind === 'delivered').map(r => r.ad.session_id)).toEqual(Array(4).fill('session-new'))
+  expect(h.audit(true)).toMatchObject({ items: 2, reminders: 2, duplicates: 0 })
+  expect(h.progress()).toBe(2)
+  expect(h.last()?.value.uuid).toBe('take-4')
+})
+
+test('b.it1 replacement P2: single producer receipt owns its observed new session without a later intent', async () => {
+  const h = await replacementReceiptFixture()
+  expect(h.rows().filter(r => r.kind === 'submitted').map(r => r.session_id)).toEqual(['session-old'])
+  expect(h.audit(true)).toMatchObject({ items: 1, reminders: 0, duplicates: 0 })
+  expect(h.progress()).toBe(1)
+  expect(h.last()?.value.uuid).toBe('take-1')
+})
+
+test('b.it1 replacement same-session producer baseline accepts', async () => {
+  const h = await replacementReceiptFixture(false)
+  expect(h.audit(true)).toMatchObject({ items: 1, duplicates: 0 })
+  expect(h.progress()).toBe(1)
+  expect(h.last()?.value.uuid).toBe('take-1')
+})
+
+test.each(['wrong-item', 'wrong-part', 'wrong-instance', 'wrong-request', 'foreign-session', 'unobserved-session',
+  'foreign-observation', 'late-observation', 'wrong-text', 'refused', 'before-intent', 'duplicates'])(
+  'b.it1 replacement negative rejects %s', async fault => {
+    // Corrupt real producer output; an honest producer cannot create a
+    // completed receipt for a refused intent or the wrong item/pair.
+    const replacement = ['unobserved-session', 'foreign-observation', 'late-observation'].includes(fault)
+    const h = await replacementReceiptFixture(replacement, false, fault !== 'unobserved-session')
+    const field = ({ 'wrong-item': 'seq', 'wrong-part': 'part', 'wrong-instance': 'instance_id', 'wrong-request': 'delivery_request_id' } as Record<string, string>)[fault]
+    if (field) rewriteRows(h.journal, r => r.kind === 'submitted' ? { ...r, [field]: field === 'seq' || field === 'part' ? 99 : 'foreign' } : r)
+    if (fault === 'foreign-session') {
+      rewriteRows(h.journal, r => r.kind === 'delivered' ? { ...r, ad: { ...r.ad, session_id: 'foreign' } } : r)
+      h.takes[0].sessionId = 'foreign'; h.setTranscript('foreign')
+    }
+    if (fault === 'foreign-observation' || fault === 'late-observation') h.lines.splice(h.lines.findIndex(l => l.includes('"session_id":"session-new"')), 1,
+      '[slack] delivery-launch-observed: ' + JSON.stringify({ key: fault === 'foreign-observation' ? 'bravo' : 'alpha',
+        session_id: 'session-new', at: fault === 'late-observation' ? 999999 : 11010 }))
+    if (fault === 'wrong-text') h.takes[0].message.content = h.takes[0].message.content.replace('private-body-', 'different-body-')
+    if (fault === 'refused') {
+      const intent = h.rows().find(r => r.kind === 'submitted')!
+      appendFileSync(h.journal, JSON.stringify({ v: 1, kind: 'refused', seq: intent.seq, attempt: intent.attempt, at: intent.at }) + '\n')
+    }
+    if (fault === 'before-intent') h.takes[0].timestamp = new Date(1001).toISOString()
+    if (fault === 'duplicates') h.takes.push({ ...h.takes[0], uuid: 'duplicate', timestamp: new Date(12000).toISOString() })
+    h.save()
+    expect(() => h.audit(true)).toThrow()
+    if (fault !== 'duplicates') expect(h.progress()).toBe(0)
+    if (fault !== 'duplicates') expect(h.last()).toBeUndefined()
+  },
+)
+
+test('b.it1 replacement crash proof accepts the producer pair after reuse', async () => {
+  const h = await replacementReceiptFixture()
+  const { assertCoveredCrash } = await import('./integration/fixtures/real-case-assertions.ts')
+  expect(() => assertCoveredCrash(h.rows(), h.calls, h.faults, 'cscb_alpha', 1020)).not.toThrow()
+})
+
+test('b.it1 replacement diagnostic retains safe failing-part bindings in the CLI log', async () => {
+  const h = await replacementReceiptFixture(false)
+  rewriteRows(h.journal, r => r.kind === 'delivered' ? { ...r, receipt: { ...r.receipt, uuid: 'wrong-request' } } : r)
+  const intent = h.rows().find(r => r.kind === 'submitted')!
+  const rejectedSession = { rejected: true, length: 'session-old'.length, equals_completion_session: true, equals_take_session: true }
+  const expected = { seq: 1, part: 1, clause: 'intent-pair',
+    intents: [{ session_id: rejectedSession, instance_id: 'cscb_alpha', delivery_request_id: intent.delivery_request_id }],
+    completion: { session_id: rejectedSession, path: 'agent-director:get-delivery', uuid: { rejected: true, length: 'wrong-request'.length, equals_completion_request: true } },
+    candidates: [{ basename: { ...rejectedSession, length: 'session-old.jsonl'.length }, sessionId: rejectedSession, at: 11020 }] }
+  const initial = h.evidence()
+  const result = await runFixture('fixtures/transcript-receipts.ts', ['diagnostic', h.root, 'alpha', h.shimLog, h.root, '1'])
+  assertNoLeak({ initial, result })
+  expect(initial).toMatchObject({ reason: 'durable-receipt-mismatch', binding: expected })
+  expect(result.code).toBe(0)
+  const printed = result.out.find(line => line.startsWith('recorded: delivery diagnostic '))!
+  expect(JSON.parse(printed.slice('recorded: delivery diagnostic '.length))).toMatchObject({ binding: expected })
+  expect(printed).not.toContain('private-body-')
+  expect(printed).not.toContain(h.root)
+  // Damaged metadata must not turn this identity-only diagnostic into a
+  // credential/path leak. The helper makes synthetic credentials only.
+  const { fakeToken, BOT_TOKEN_PREFIX } = await import('./test-helpers/credentials.ts')
+  const secret = fakeToken(BOT_TOKEN_PREFIX, 'receiptbinding')
+  rewriteRows(h.journal, r => r.kind === 'submitted' ? { ...r, session_id: secret, instance_id: secret, delivery_request_id: secret }
+    : r.kind === 'delivered' ? { ...r, ad: { ...r.ad, session_id: secret }, receipt: { path: join(h.root, 'private-path'), uuid: secret } } : r)
+  h.takes[0].sessionId = secret; h.setTranscript(secret); h.save()
+  const safe = h.evidence()
+  const safeResult = await runFixture('fixtures/transcript-receipts.ts', ['diagnostic', h.root, 'alpha', h.shimLog, h.root, '1'])
+  assertNoLeak({ initial, result, printed, safe, safeResult })
+  expect(safeResult.code).toBe(0)
+  expect(safe.binding).toMatchObject({ seq: 1, part: 1,
+    intents: [{ session_id: { rejected: true }, instance_id: { rejected: true }, delivery_request_id: { rejected: true } }],
+    completion: { session_id: { rejected: true }, path: 'other', uuid: { rejected: true } },
+    candidates: [{ basename: { rejected: true }, sessionId: { rejected: true } }] })
+  expect(JSON.stringify(safe)).not.toContain(secret)
+  expect(JSON.stringify(safe)).not.toContain('private-body-')
+  expect(JSON.stringify(safe)).not.toContain(h.root)
+  assertNoLeak({ initial, safe, result, printed, safeResult })
+})
+
+// R7-F1: cover the complete shared token contract, not just the prefixes the
+// former projection denylist happened to name. Captured fakes never reach
+// an assertion that could print their bytes before assertNoLeak runs.
+test.each([...Array.from({ length: 26 }, (_, i) => `slack-${String.fromCharCode(97 + i)}`), 'app',
+  'file-uri', 'absolute-path', 'drive-slash', 'drive-backslash', 'session-slash', 'instance-slash'])(
+  'b.it1 R7-F1 projection and CLI reject %s identities', async kind => {
+    const { fakeToken, BOT_TOKEN_PREFIX, APP_TOKEN_PREFIX } = await import('./test-helpers/credentials.ts')
+    const paths: Record<string, string> = { 'file-uri': 'file:/synthetic-private/root/report.txt',
+      'absolute-path': '/synthetic-private/root/report.txt', 'drive-slash': 'C:/synthetic-private/report.txt',
+      'drive-backslash': 'C:\\synthetic-private\\report.txt', 'session-slash': 'session/foreign', 'instance-slash': 'cscb_alpha/foreign' }
+    const value = paths[kind] ?? fakeToken(kind === 'app' ? APP_TOKEN_PREFIX : BOT_TOKEN_PREFIX.replace('b-', kind.slice(-1) + '-'), 'binding')
+    const h = await replacementReceiptFixture(false)
+    rewriteRows(h.journal, r => r.kind === 'submitted' ? { ...r, session_id: value, instance_id: value, delivery_request_id: value }
+      : r.kind === 'delivered' ? { ...r, ad: { ...r.ad, session_id: value }, receipt: { ...r.receipt, uuid: value } } : r)
+    h.takes[0].sessionId = value
+    // Token-shaped and colon-containing basenames are real Unix names. Path
+    // inputs stay in metadata; never write a path supplied by the test case.
+    h.setTranscript(kind.startsWith('slack-') || kind === 'app' ? value : 'file:invalid')
+    h.save()
+    const evidence = h.evidence()
+    const result = await runFixture('fixtures/transcript-receipts.ts', ['diagnostic', h.root, 'alpha', h.shimLog, h.root, '1'])
+    assertNoLeak({ evidence, result })
+    expect(result.code).toBe(0)
+    const line = result.out.find(l => l.startsWith('recorded: delivery diagnostic '))!
+    const printed = JSON.parse(line.slice('recorded: delivery diagnostic '.length))
+    for (const output of [evidence, printed]) {
+      const binding = output.binding as any
+      expect(binding).toMatchObject({ seq: 1, part: 1 })
+      const rejected = { rejected: true, length: value.length, equals_completion_session: true, equals_take_session: true,
+        equals_completion_request: true }
+      expect(binding.intents[0]).toMatchObject({ session_id: rejected, instance_id: rejected, delivery_request_id: rejected })
+      expect(binding.completion).toMatchObject({ session_id: rejected, uuid: rejected })
+      expect(binding.candidates[0]).toMatchObject({ sessionId: rejected, basename: { rejected: true } })
+      expect(JSON.stringify(output).includes(value)).toBe(false)
+      expect(JSON.stringify(output).includes('private-body-')).toBe(false)
+      expect(JSON.stringify(output).includes(h.root)).toBe(false)
+    }
+    assertNoLeak({ evidence, result, printed })
+  },
+)
+
+test.each(['uuid', 'legacy-digest-retry'])( 'b.it1 R7-F1 valid %s identities remain diagnosable', async kind => {
+  const h = await replacementReceiptFixture(false)
+  const session = '46a835fd-f5c7-43d4-a7a3-4ae0fb5767ca'
+  const request = kind === 'uuid' ? h.rows().find(r => r.kind === 'submitted')!.delivery_request_id
+    : `cscb/alpha/${'a'.repeat(64)}/1/retry-2`
+  const completionRequest = 'cscb/alpha/5548ff45-f8d2-4317-a495-033628b3358f/1'
+  rewriteRows(h.journal, r => r.kind === 'submitted' ? { ...r, session_id: session, delivery_request_id: request }
+    : r.kind === 'delivered' ? { ...r, ad: { ...r.ad, session_id: session }, receipt: { ...r.receipt, uuid: completionRequest } } : r)
+  h.takes[0].sessionId = session; h.setTranscript(session); h.save()
+  const evidence = h.evidence()
+  const result = await runFixture('fixtures/transcript-receipts.ts', ['diagnostic', h.root, 'alpha', h.shimLog, h.root, '1'])
+  assertNoLeak({ evidence, result })
+  expect(result.code).toBe(0)
+  const printed = JSON.parse(result.out.find(l => l.startsWith('recorded: delivery diagnostic '))!.slice('recorded: delivery diagnostic '.length))
+  for (const output of [evidence, printed]) expect(output.binding).toMatchObject({ clause: 'intent-pair',
+    intents: [{ session_id: session, instance_id: 'cscb_alpha', delivery_request_id: request }],
+    completion: { session_id: session, path: 'agent-director:get-delivery', uuid: completionRequest },
+    candidates: [{ basename: session + '.jsonl', sessionId: session, at: 11020 }] })
+  assertNoLeak({ evidence, result, printed })
+})
