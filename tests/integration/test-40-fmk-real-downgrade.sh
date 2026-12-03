@@ -81,23 +81,22 @@ restore_stopped_downgrade() {
 # a reply still waits for its thread decision (Thread Memory unreadable) and a
 # hold decision has been made since the queue was last tidied. The real run
 # keeps the documented first phase; only the earlier release reads this copy.
-# The earlier release continues the copy's sequence numbers, which the tidied
-# journal also used after the copy. So the receipt evidence real-scenario.sh
-# captures (receipt-history/) keeps only records up to the copy's last
-# sequence number; the rest belongs to the set-aside journal and is kept here.
+# Restore the matching receipt-history snapshot too: the tidied run can append
+# later outcomes even for sequences already present in the pre-tidy copy.
+# Keep that discarded run's queue and history separately as evidence.
 restore_pre_tidy_queue() {
     [[ -z "$(server_pid)" ]] || fail 'pre-tidy queue restoration requires a stopped server'
     mv -- "${QUEUE_JOURNAL}" "${DOWNGRADE_SNAPSHOT}/queue-tidied.jsonl"
     local history="${SLACK_STATE_DIR}/receipt-history/${REAL_KEY}.jsonl"
     if [[ -e "${history}" ]]; then
         mv -- "${history}" "${DOWNGRADE_SNAPSHOT}/receipt-history-tidied.jsonl"
-        python3 - "${PRE_TIDY}" "${DOWNGRADE_SNAPSHOT}/receipt-history-tidied.jsonl" > "${history}" <<'PY' \
-            || fail 'cannot keep the receipt evidence of the pre-tidy journal'
-import json, sys
-last = max(json.loads(line)['seq'] for line in open(sys.argv[1]) if line.strip())
-for line in open(sys.argv[2]):
-    if line.strip() and json.loads(line)['seq'] <= last: print(line, end='')
-PY
+    fi
+    if [[ -e "${PRE_TIDY_HISTORY}" ]]; then
+        mkdir -p -- "${SLACK_STATE_DIR}/receipt-history"
+        cp -p -- "${PRE_TIDY_HISTORY}" "${history}"
+        cmp -s -- "${PRE_TIDY_HISTORY}" "${history}" || fail 'pre-tidy receipt history restoration differs'
+    else
+        [[ ! -e "${history}" ]] || fail 'pre-tidy restoration invented receipt history'
     fi
     cp -- "${PRE_TIDY}" "${QUEUE_JOURNAL}"
     chmod 600 "${QUEUE_JOURNAL}"
@@ -219,7 +218,17 @@ PY
 }
 # Only the waiting reply is open, so neither release delivers an item twice.
 copy_pre_tidy() {
-    cp -- "${QUEUE_JOURNAL}" "${PRE_TIDY}"
+    local history="${SLACK_STATE_DIR}/receipt-history/${REAL_KEY}.jsonl"
+    cp -- "${QUEUE_JOURNAL}" "${PRE_TIDY}" || fail 'cannot copy pre-tidy queue'
+    # Capture before tidying can discard fixed/completion evidence. A queue
+    # change across either capture or copy makes wait_until retry the whole pair.
+    bun "${REAL_RECEIPTS}" capture "${SLACK_STATE_DIR}" || fail 'cannot capture pre-tidy receipt history'
+    cmp -s -- "${QUEUE_JOURNAL}" "${PRE_TIDY}" || return 1
+    if [[ -e "${history}" ]]; then
+        cp -p -- "${history}" "${PRE_TIDY_HISTORY}" || fail 'cannot copy pre-tidy receipt history'
+    else
+        rm -f -- "${PRE_TIDY_HISTORY}" || fail 'cannot clear stale pre-tidy receipt history'
+    fi
     shared_queue_snapshot "${PRE_TIDY_SNAPSHOT}" "${REAL_KEY}"
     cmp -s -- "${QUEUE_JOURNAL}" "${PRE_TIDY}" && all_delivered_in "${PRE_TIDY_SNAPSHOT}" waiting
 }
@@ -364,6 +373,7 @@ slack_wait_successful_post "${REAL_LABEL}" "${REAL_CHANNEL}" "${UNREADABLE_MARK}
 real_wait_idle "${REAL_KEY}"
 PRE_TIDY="${EVIDENCE}/queue-pre-tidy.jsonl"
 PRE_TIDY_SNAPSHOT="${EVIDENCE}/queue-pre-tidy-snapshot.jsonl"
+PRE_TIDY_HISTORY="${EVIDENCE}/receipt-history-pre-tidy.jsonl"
 # A reply reminder may still append; retake the copy until the journal holds still.
 wait_until 180 'queue never held still for its pre-tidy copy' copy_pre_tidy
 python3 - "${PRE_TIDY}" <<'PY' || fail 'pre-tidy journal lacks a waiting reply or a hold decision'
@@ -462,6 +472,9 @@ done
 stop_server --stop-bots
 wait_until 30 'explicit stop left the refused session live' downgrade_session_finished
 downgrade_stop_addressed || fail 'explicit stop made no CSCB pause or kill for the refused instance'
+SEAL="${SLACK_STATE_DIR}/$(printed THREAD_MEMORY_SEAL_FILE)"
+jq -e --arg key "${REAL_KEY}" '.entries[$key].clean == false' "${SEAL}" > /dev/null \
+    || fail 'explicit stop incorrectly sealed refused Thread Memory clean'
 PREVIOUS="/opt/claude-slack-channel-bots-0.18.0/claude-slack-channel-bots-0.18.0.tgz"
 [[ -f "${PREVIOUS}" ]] || fail 'previous release tarball missing'
 INSTALL="${SCENARIO_ROOT}/downgrade-install"
@@ -484,7 +497,6 @@ PY
 [[ -s "${EVIDENCE}/set-aside-lines" ]] || fail 'earlier release would set no record aside'
 cmp -s "${EVIDENCE}/set-aside-lines" "${EVIDENCE}/decision-lines" || fail 'earlier release would set aside other than the hold decisions'
 mapfile -t SET_ASIDE < "${EVIDENCE}/set-aside-lines"
-SEAL="${SLACK_STATE_DIR}/$(printed THREAD_MEMORY_SEAL_FILE)"
 sha256sum "${THREAD_JOURNAL}" "${SEAL}" > "${EVIDENCE}/thread-memory.sha256"
 ls -A "${SLACK_STATE_DIR}/threads" > "${EVIDENCE}/thread-memory-files"
 CURRENT_CLI="${SCENARIO_CLI}"
@@ -571,8 +583,9 @@ echo 'recorded: exact current-format authority and pending inputs restored while
 [[ "$(count_log "$(memory_match "${CHANGED}")")" == 0 ]] || fail 'Thread Memory changed while stopped reported before the upgrade'
 UPGRADE_CHANNELS="$(shared_persona_facts "${REAL_KEY}" | jq -r '[.assignments | to_entries[] | select(.value.delivery == "thread_hybrid") | .key] | sort | if length == 0 then "-" else join(",") end')"
 [[ "${UPGRADE_CHANNELS}" == - ]] || fail 'a thread_hybrid channel was kept through the downgrade without a via-thread check'
-CHANGED_LINE="$(printed buildThreadMemoryChangedWhileStoppedLine "${REAL_KEY}" "${UPGRADE_CHANNELS}" queue-changed changed)"
-CHANGED_NOTICE="$(printed formatPersonaNotice "${REAL_NAME}" buildThreadMemoryChangedWhileStoppedNotice "${REF}" "${UPGRADE_CHANNELS}" changed)"
+# Refusal left the running seal unclean; that finding precedes queue changes.
+CHANGED_LINE="$(printed buildThreadMemoryChangedWhileStoppedLine "${REAL_KEY}" "${UPGRADE_CHANNELS}" unclean-stop unclean)"
+CHANGED_NOTICE="$(printed formatPersonaNotice "${REAL_NAME}" buildThreadMemoryChangedWhileStoppedNotice "${REF}" "${UPGRADE_CHANNELS}" unclean)"
 UPGRADE_MARK="$(slack_post_mark)"
 start_server --live
 real_wait_launch "${REAL_KEY}"

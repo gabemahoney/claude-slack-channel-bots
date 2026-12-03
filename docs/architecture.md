@@ -544,7 +544,7 @@ Work-charged slices use `THREAD_MEMORY_COMPACTION_SLICE` (1024): a chunk needing
 
 A skipped compaction requests no seal write because store ID and last record number are unchanged. Failed seal writes keep an independent retry and do not undo a completed rewrite or its proof.
 
-Startup reports an unclean stop, missing or changed journal identity/high-water mark, missing seal entry, hybrid/created marker without a store, or changed clean queue identity; unknown queue identity proves no change. The found memory remains in use. Operator reports are *Thread Memory not saved*, *Thread Memory unreadable*, *Joins lost*, *Thread Memory changed while stopped* and *Thread Memory recovered*; [Logging](#logging) gives their lines.
+Startup reports missing clean-shutdown evidence for a persona, missing or changed journal identity/high-water mark, missing seal entry, hybrid/created marker without a store, or changed clean queue identity; unknown queue identity proves no change. The found memory remains in use. Operator reports are *Thread Memory not saved*, *Thread Memory unreadable*, *Joins lost*, *Thread Memory changed while stopped* and *Thread Memory recovered*; [Logging](#logging) gives their lines.
 
 `thread-memory-retry.ts` independently retries append, read and shared seal work. Own-post recovery in `own-post-lookup.ts` uses only `conversations.history` and `conversations.replies`, each attempt bounded end to end by `THREAD_MEMORY_LOOKUP_DEADLINE_MS` (15,000 ms), including SDK queueing, retries and rate limits. Local spacing uses `THREAD_MEMORY_RETRY_MIN_MS` (5,000 ms) and `THREAD_MEMORY_RETRY_MAX_MS` (60,000 ms), with a valid longer `Retry-After` honored.
 

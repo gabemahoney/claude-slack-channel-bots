@@ -91,7 +91,7 @@ export function buildThreadMemoryJoinsLostNotice(persona: { name: string; key: s
 }
 export function buildThreadMemoryChangedWhileStoppedNotice(persona: string, channels: readonly string[], wording: ThreadMemoryChangedWording): string {
   const change = wording === 'unclean'
-    ? "CSCB didn't shut down cleanly, so it can't tell whether Thread Memory changed."
+    ? "CSCB has no clean-shutdown record for this bot's Thread Memory, so it can't tell whether Thread Memory changed."
     : 'Some Joined Threads may be missing, or may be ones the bot should have forgotten.'
   return `:warning: *Thread Memory changed while stopped* — ${configuredSlack(persona)}; channels: ${channelsText(channels)}. ${change} CSCB uses the Thread Memory it found. Check the threads the bot should be in; a new @mention puts it back in a thread.`
 }
@@ -119,7 +119,7 @@ export function buildThreadMemoryJoinsLostLine(persona: { name: string; key: str
 }
 export function buildThreadMemoryChangedWhileStoppedLine(key: string, channels: readonly string[], finding: ThreadMemorySealCase, wording: ThreadMemoryChangedWording): string {
   return buildThreadMemoryDiagnostic(THREAD_MEMORY_CHANGED_WHILE_STOPPED, key, `${channelIdentity(channels)} case=${finding} wording=${wording}`,
-    wording === 'unclean' ? "CSCB didn't shut down cleanly; cannot tell whether Thread Memory changed; check threads, a new @mention puts the bot back"
+    wording === 'unclean' ? "no clean-shutdown record for this bot's Thread Memory; cannot tell whether Thread Memory changed; check threads, a new @mention puts the bot back"
       : 'Joined Threads may be missing or ones the bot should have forgotten; check threads, a new @mention puts the bot back')
 }
 export function buildThreadMemoryRecoveredLine(key: string, channels: readonly string[]): string {

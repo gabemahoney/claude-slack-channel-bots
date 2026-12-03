@@ -1844,7 +1844,7 @@ describe('Thread Memory catalogue content and loss budget', () => {
     )
     for (const [wording, sentence] of [
       ['changed', 'Some Joined Threads may be missing, or may be ones the bot should have forgotten.'],
-      ['unclean', "CSCB didn't shut down cleanly, so it can't tell whether Thread Memory changed."],
+      ['unclean', "CSCB has no clean-shutdown record for this bot's Thread Memory, so it can't tell whether Thread Memory changed."],
     ] as const) {
       expect(buildThreadMemoryChangedWhileStoppedNotice(ref, MEMORY_CHANNELS, wording)).toBe(
         `:warning: *Thread Memory changed while stopped* — ${ref}; channels: ${channels}. ${sentence} CSCB uses the Thread Memory it found. Check the threads the bot should be in; a new @mention puts it back in a thread.`,
@@ -2101,7 +2101,7 @@ describe('Thread Memory diagnostic builders', () => {
       `${c} ${p} journal missing on retry; Thread Memory stays unknown until the next start; waiting replies remain saved`,
       `threads=[channel=${THREAD_CHANNELS.primary} root=${THREAD_ROOTS.primary}] messages=[channel=${THREAD_CHANNELS.secondary} ts=${THREAD_ROOTS.secondary}] unreadable_lines=3 bot no longer in these threads; a new @mention puts it back; send each listed message again if meant for the bot bot=${memoryRef()}`,
       `${c} case=journal-changed wording=changed Joined Threads may be missing or ones the bot should have forgotten; check threads, a new @mention puts the bot back`,
-      `${c} case=unclean-stop wording=unclean CSCB didn't shut down cleanly; cannot tell whether Thread Memory changed; check threads, a new @mention puts the bot back`,
+      `${c} case=unclean-stop wording=unclean no clean-shutdown record for this bot's Thread Memory; cannot tell whether Thread Memory changed; check threads, a new @mention puts the bot back`,
       `${c} Thread Memory readable; every kept join saved`,
       `lines=4 invalid_final_lines=1 ${p} invalid lines quarantined; an invalid final line has no Joins lost report`,
       `step=journal-rewrite ${p} ${cause}; compaction not confirmed; journal retained, retried at maintenance`,

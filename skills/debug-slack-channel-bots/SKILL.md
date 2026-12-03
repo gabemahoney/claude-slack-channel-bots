@@ -2755,7 +2755,7 @@ Changed wording:
 Unclean wording:
 
 ```text
-:warning: *Thread Memory changed while stopped* — "Alpha" (key=alpha); channels: C0123. CSCB didn't shut down cleanly, so it can't tell whether Thread Memory changed. CSCB uses the Thread Memory it found. Check the threads the bot should be in; a new @mention puts it back in a thread.
+:warning: *Thread Memory changed while stopped* — "Alpha" (key=alpha); channels: C0123. CSCB has no clean-shutdown record for this bot's Thread Memory, so it can't tell whether Thread Memory changed. CSCB uses the Thread Memory it found. Check the threads the bot should be in; a new @mention puts it back in a thread.
 ```
 
 - **Line:** The log uses the following form (both forms where shown):
@@ -2765,7 +2765,7 @@ Unclean wording:
   ```
 
   ```text
-  [slack] thread-memory-changed-while-stopped: persona=alpha channels=["C0123"] case=unclean-stop wording=unclean CSCB didn't shut down cleanly; cannot tell whether Thread Memory changed; check threads, a new @mention puts the bot back
+  [slack] thread-memory-changed-while-stopped: persona=alpha channels=["C0123"] case=unclean-stop wording=unclean no clean-shutdown record for this bot's Thread Memory; cannot tell whether Thread Memory changed; check threads, a new @mention puts the bot back
   ```
 
 - **Meaning:** CSCB uses the Thread Memory it found, but cannot guarantee that its Joined Threads match what should remain. This report appears at most once per persona per server run, whether detected at start or on the first successful read; a later matching observation does not post again.
@@ -2778,7 +2778,7 @@ Unclean wording:
 | `journal-missing` | The seal names Thread Memory whose journal is missing or has no created store. | `changed` |
 | `journal-changed` | The journal's store identity differs or its last record number is lower than the seal records. | `changed` |
 | `entry-missing` | A journal is present but the seal has no entry for it. | `changed` |
-| `hybrid-without-store` | A persona has a `thread_hybrid` channel, a seal existed, but neither its journal nor its seal entry is present. | `unclean` if a previous seal entry records an unclean stop; otherwise `changed` |
+| `hybrid-without-store` | A persona has a `thread_hybrid` channel, a seal existed, but neither its journal nor its seal entry is present. | `unclean` if a previous seal entry does not certify a clean shutdown; otherwise `changed` |
 | `marker-without-store` | The saved created marker says Thread Memory existed, but its journal and seal entry are absent. | `changed` |
 | `queue-changed` | After a recorded clean stop, the queue journal's identity or contents differ from what the seal saved. | `changed` |
 
@@ -2880,7 +2880,7 @@ Restoring the entire state directory can go undetected when its Thread Memory jo
 
 - **Meaning:** Nothing is posted for this label. `persona=all` identifies the shared seal; `written_but_not_synced=true` means the write happened but durability was not confirmed, which still counts as a failure.
 - **Cause:** Writing or syncing the seal failed. One shared retry series uses the 5-to-60-second spacing above without stopping any persona's intake, delivery or independent Thread Memory retries; a new journal waiting for its seal entry keeps its joins in memory meanwhile.
-- **Fix:** Check the named seal's disk, mount and permissions; [`thread-memory-seal-saved`](#thread-memory-seal-saved) confirms recovery. One final failed or unsynced shutdown write logs this line after ordinary episodes close, even if an earlier onset already logged. That final line promises no retry after exit, and the next start may report an unclean stop.
+- **Fix:** Check the named seal's disk, mount and permissions; [`thread-memory-seal-saved`](#thread-memory-seal-saved) confirms recovery. One final failed or unsynced shutdown write logs this line after ordinary episodes close, even if an earlier onset already logged. That final line promises no retry after exit, and the next start may report [*Thread Memory changed while stopped*](#thread-memory-changed-while-stopped) because clean-shutdown evidence was not saved.
 
 ### `thread-memory-seal-saved`
 
