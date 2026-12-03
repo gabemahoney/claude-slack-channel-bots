@@ -2846,18 +2846,32 @@ The agent-director shim (`fixtures/agent-director-shim.sh`):
   restore runs it after its change. `check_ad_admin_shim` makes the same
   check at the admin path.
 
+Hook commands name the executable behind the shim: `.real` on older AD
+releases, or `versions/<id>/agent-director` on AD 0.19.0 and later. These
+hook calls bypass the shim. The stub maps a versioned hook path back to the
+install's `bin/agent-director-shim.log` when writing its `stop` lines.
+
 Each change to the install goes through one helper:
 
 - `install_ad_shim` puts the binary installed at the standard path behind the
   shim: it copies the binary to `agent-director.real`, then renames the shim
-  over the standard path, so the standard path always holds the binary or the
-  shim. It fails when the standard path is missing, a symlink or already the
-  shim. `install_ad_admin_shim` does the same at the admin path.
-- `install.sh` replaces whatever is at the standard path with its binary, so
+  over the standard path. A link is accepted only when `realpath -e` resolves
+  to a regular executable of the same basename inside the scenario's
+  `<resolved AD root>/versions/<64 lowercase hex>/` directory and the target
+  is not the shim. The `.real` copy stays a regular file; the versioned
+  target, `current` and layout metadata are only read. Missing, dangling,
+  out-of-layout and shim links fail with a reason and keep their entry;
+  an entry already holding the shim also fails. `install_ad_admin_shim`
+  does the same at the admin path.
+- `install.sh` leaves a regular binary or a versioned link at each entry, so
   every `install.sh` run is followed by `reshim_ad`, which puts the shim back
   at the standard path, and at the admin path when agent-director-admin is
   installed, and re-checks it. `install_ad_release` does this itself; a
   runbook step that runs its own install command calls `reshim_ad` after it.
+  A dangling admin link is checked and refused too. Test 0's
+  `versioned_reshim` leg builds a private versioned runtime/admin fixture
+  from the image's release artifacts, so both the 0.18.8 base and candidate
+  images exercise re-shimming this layout.
 - `swap_ad_binary <release|0.10.0|<abs-path>>` replaces only the binary behind
   the shim at the standard path (the release's, 0.10.0's, or a stand-in
   file), checking the shim before and after; agent-director-admin stays as
@@ -4309,9 +4323,36 @@ than the session's creation.
   (scenario 10) or waits 300 s.
 - `ad_delete_unusable_row <id>` is scenario 25's step, a human removing the
   row whose recorded name `ad_store_unusable_name` made unusable. It refuses
-  unless that name holds a `.`, and fails unless agent-director-admin's
-  `delete` (through `ad_admin_capture`) exits 0 reporting the id `ok` and
-  the row is gone. It is the only agent-director `delete` under
+  unless that name holds a `.`. It reads AD's reported `busy_send` coverage;
+  only a covered, still-running worker gets a negative delete control,
+  requiring `ErrSpawnNotDeletable` and an unchanged row. Uncovered rows and
+  the base release skip that control because their delete is unconditional.
+  It finds exactly one session on the scenario server by the row's pane id,
+  PID and live start identity, reading each session's owner option directly.
+  Tmux format records use spaces, with the free-text pane label last, so control-character sanitizing cannot change the delimiter.
+  Foreign instance/store or pane labels refuse; absent labels and token
+  differences print expected/actual labels. A live worker with no unique
+  matching session fails immediately with all pane/owner metadata. It
+  rechecks the identity, ends that session by `$N` (and a surviving pane
+  with the same process identity by `%N`), and waits up to
+  `SCENARIO_WORKER_END_S` for agent and registered issuer identities to exit.
+  Both stop checks establish pane existence with `list-panes -a`: tmux 3.2a
+  can return success with empty fields for `display-message`/`show-options`
+  on gone targets. An absent pane or stopped server needs no stop; other
+  listing errors fail, and a surviving shared pane still needs the captured
+  PID/start and label checks. A worker that ended before the stop is logged
+  as already gone and still goes through the process exit barrier.
+  Exit judgement follows AD: starts are opaque identities, and zombies/dead
+  tasks count as exited. Unknown process identity or namespace is not exit
+  proof. A timeout names every blocking source, PID, recorded/observed start,
+  state, comm, PPID/PGID/SID and namespace match, plus whether the labelled
+  session was found and ended; it reads no cmdline or environment. A covered scope
+  is refreshed from the read-only store on every poll, including prior
+  published Launches; no AD input or layout records are changed.
+  Only then must agent-director-admin's `delete` (through `ad_admin_capture`)
+  exit 0 reporting the id `ok` and the row be gone. This also works when
+  the worker already exited, as in Test 27. It is the only audited
+  agent-director `delete` site under
   `tests/integration`: no fixture calls `delete`, and
   `tests/host-safety.test.ts` audits that statically over every shell and
   TypeScript file there. It runs from the scenario's own shell, as

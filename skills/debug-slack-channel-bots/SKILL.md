@@ -4291,6 +4291,11 @@ and the persona comes up fresh at once, after one `find-missing` run (its
 `latch-clear:` lines), unless it is at the restart limit, when nothing is
 launched (see **A held persona at the restart limit** under
 [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice)).
+Before removing the unusable row, a human ends its processes first and
+verifies their exit, following "Inspect and end a session by hand" in
+agent-director's "Operator actions". A finished row alone does not prove
+process exit; a covered row's removal is refused while an owned process
+still runs or cannot be checked.
 Once a human has removed the row, the operator can
 also clear the hold at once by hand (see
 [Clearing a hold by hand: `clear-latch`](#clearing-a-hold-by-hand-clear-latch));
