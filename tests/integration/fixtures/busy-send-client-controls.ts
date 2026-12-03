@@ -3,14 +3,15 @@
  * Bundling gives CSCB and the decoder the same client class identities.
  */
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 
 const repo = resolve(import.meta.dir, '../../..')
 const clientEntry = process.argv[2] ? join(resolve(process.argv[2]), 'dist/index.js') : Bun.resolveSync('agent-director', repo)
-mkdirSync(join(repo, '.scratch'), { recursive: true })
-const root = mkdtempSync(join(repo, '.scratch/busy-client-'))
+const scratch = process.env.CSCB_CLIENT_CONTROL_SCRATCH ?? join(repo, '.scratch')
+mkdirSync(scratch, { recursive: true })
+const root = mkdtempSync(join(scratch, 'busy-client-'))
 try {
   const built = await Bun.build({ entrypoints: [join(import.meta.dir, 'busy-send-client-cases.ts')],
     target: 'bun', packages: 'external', outdir: root,
@@ -23,7 +24,10 @@ try {
     } }],
   })
   assert(built.success, built.logs.map(String).join('\n'))
-  const child = spawnSync(process.execPath, [join(root, 'busy-send-client-cases.js'), root, process.argv[2] ? 'native' : 'legacy-envelope', join(import.meta.dir, 'agent-director-shim.sh')], { encoding: 'utf8', timeout: 30000 })
+  // External imports resolve beside the bundle, even with an out-of-repo
+  // scratch root. Reuse the installed tree; never auto-install dependencies.
+  symlinkSync(join(repo, 'node_modules'), join(root, 'node_modules'), 'dir')
+  const child = spawnSync(process.execPath, ['--no-install', join(root, 'busy-send-client-cases.js'), root, process.argv[2] ? 'native' : 'legacy-envelope', join(import.meta.dir, 'agent-director-shim.sh')], { encoding: 'utf8', timeout: 30000 })
   process.stdout.write(child.stdout)
   process.stderr.write(child.stderr)
   assert.equal(child.status, 0, 'real-client refusal controls failed')

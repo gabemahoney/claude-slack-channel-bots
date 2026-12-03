@@ -908,7 +908,86 @@ test.each(['held_count','held_bytes','invalid'])('b.it1 cant-send action validat
   } })
 })
 
-test.each(['complete','no-lookup','pre-restart-lookup','old-server-lookup','duplicate-pair','duplicate-text','duplicate-take','legacy-key','no-delivered','wrong-fault-pid'])(
+// Native clients prefix argv with --store-path. Its value is opaque, even
+// when it spells an AD verb; only the command after global options counts.
+function prefixedShimCalls(log: string): string {
+  return log.split('\n').map(line=>{
+    const fields=line.split('\t')
+    if(fields[0]==='call') fields[5]='--store-path /scratch/state.db '+fields[5]
+    return fields.join('\t')
+  }).join('\n')
+}
+
+function coveredVerbFixture() {
+  const intent = {kind:'submitted',seq:1,part:1,attempt:1,at:1000,instance_id:'cscb_alpha',session_id:'session',caller_uuid:'caller',delivery_request_id:'pair'}
+  const text='fixed text', pair=['--caller-uuid','caller','--delivery-request-id','pair']
+  const send={at:1001,pid:'send',ppid:'old',words:['--store-path','/scratch/state.db','send-keys','--instance-id','cscb_alpha','--send-mode','wait_turn','--text',text,...pair]}
+  const lookup={at:12000,pid:'lookup',ppid:'new',words:['--store-path','/scratch/state.db','get-delivery',...pair]}
+  const fault=(action:string)=>({at:1002,pid:'send',words:['send-keys','send_mode=wait_turn',action,'1']})
+  const delivered={kind:'delivered',seq:1,part:1,at:13000,receipt:{path:'agent-director:get-delivery',uuid:'pair'},ad:{session_id:'session'}}
+  return {intent,text,pair,send,lookup,fault,delivered,journal:[intent,{kind:'fixed',seq:1,parts:[text]},delivered]}
+}
+
+test('b.it1 verb reader send-fault ignores a global value spelling send-keys',async()=>{
+  const {assertCoveredSendFault}=await import('./integration/fixtures/real-case-assertions.ts')
+  const h=coveredVerbFixture()
+  expect(()=>assertCoveredSendFault(h.journal,[h.send],[h.fault('unknown-typed')],'cscb_alpha')).not.toThrow()
+  const decoy={...h.send,words:['--store-path','send-keys','get',...h.send.words.slice(3)]}
+  expect(()=>assertCoveredSendFault(h.journal,[decoy],[h.fault('unknown-typed')],'cscb_alpha')).toThrow('no matching send call')
+})
+
+test.each(['crash','lost-reply','hold'] as const)('b.it1 verb reader %s excludes non-send calls from resend counts',async proof=>{
+  const m=await import('./integration/fixtures/real-case-assertions.ts'), h=coveredVerbFixture()
+  const decoy={...h.send,at:14000,pid:'query',words:['--store-path','send-keys','get',...h.send.words.slice(3)]}
+  const calls=[h.send,h.lookup,decoy]
+  if(proof==='crash') expect(()=>m.assertCoveredCrash(h.journal,calls,[h.fault('delay=10000')],'cscb_alpha',11000)).not.toThrow()
+  if(proof==='lost-reply') expect(()=>m.assertCoveredLostReply(h.journal,calls,[h.fault('unknown-typed')],'cscb_alpha')).not.toThrow()
+  if(proof==='hold') {
+    const notice={event:'api',method:'chat.postMessage',label:'alpha',ts:new Date(12000).toISOString(),response_ts:'12.000001',text:coveredProofContracts.postedBlockedNotice({key:'alpha',name:'alpha'})}
+    const lookups=[0,1,2].map(n=>({...h.lookup,at:12000+n*COVERED_DELIVERY_RETRY_MS}))
+    expect(()=>m.assertCoveredHold(h.journal.slice(0,2),[h.send,decoy,...lookups],[h.fault('unknown-untyped')],'cscb_alpha',1,[notice],'alpha',coveredProofContracts)).not.toThrow()
+  }
+})
+
+test.each(['crash','lost-reply','hold'] as const)('b.it1 verb reader %s requires actual pair lookups after global flags',async proof=>{
+  const m=await import('./integration/fixtures/real-case-assertions.ts'), h=coveredVerbFixture()
+  const decoy={...h.lookup,words:['--store-path','get-delivery','get',...h.pair]}
+  if(proof==='crash') {
+    expect(()=>m.assertCoveredCrash(h.journal,[h.send,h.lookup],[h.fault('delay=10000')],'cscb_alpha',11000)).not.toThrow()
+    expect(()=>m.assertCoveredCrash(h.journal,[h.send,decoy],[h.fault('delay=10000')],'cscb_alpha',11000)).toThrow('no post-restart pair lookup')
+  }
+  if(proof==='lost-reply') {
+    expect(()=>m.assertCoveredLostReply(h.journal,[h.send,h.lookup],[h.fault('unknown-typed')],'cscb_alpha')).not.toThrow()
+    expect(()=>m.assertCoveredLostReply(h.journal,[h.send,decoy],[h.fault('unknown-typed')],'cscb_alpha')).toThrow('not recovered by pair lookup')
+  }
+  if(proof==='hold') {
+    const notice={event:'api',method:'chat.postMessage',label:'alpha',ts:new Date(12000).toISOString(),response_ts:'12.000001',text:coveredProofContracts.postedBlockedNotice({key:'alpha',name:'alpha'})}
+    const run=(lookup:typeof h.lookup)=>m.assertCoveredHold(h.journal.slice(0,2),[h.send,...[0,1,2].map(n=>({...lookup,at:12000+n*COVERED_DELIVERY_RETRY_MS}))],[h.fault('unknown-untyped')],'cscb_alpha',1,[notice],'alpha',coveredProofContracts)
+    expect(()=>run(h.lookup)).not.toThrow()
+    expect(()=>run(decoy)).toThrow('two retry cycles')
+  }
+})
+
+test('b.it1 verb reader refusal and reset require an actual final send after global flags',async()=>{
+  const {assertCoveredRefusals}=await import('./integration/fixtures/real-case-assertions.ts'),h=coveredVerbFixture()
+  const retry={...h.intent,at:1000+NOT_NOW_RETRY_MS[0],attempt:2,delivery_request_id:'pair/retry-2'}
+  const rows=[h.intent,h.journal[1],{kind:'refused',seq:1,attempt:1,at:1003},retry,
+    {...h.delivered,receipt:{...h.delivered.receipt,uuid:retry.delivery_request_id}}]
+  const accepted={...h.send,at:retry.at+1,pid:'accepted',words:h.send.words.map(w=>w==='pair'?retry.delivery_request_id:w)}
+  const run=(call:typeof h.send)=>assertCoveredRefusals(rows,[h.send,call],[h.fault('cant-send=held_count')],'cscb_alpha',1,1,coveredProofContracts)
+  expect(()=>run(accepted)).not.toThrow()
+  expect(()=>run({...accepted,words:['--store-path','send-keys','get',...accepted.words.slice(3)]})).toThrow('exactly one accepted send')
+})
+
+test.each(['pause','resume'])('b.it1 verb reader hold-window ignores global %s value and rejects the actual verb',async verb=>{
+  const {assertCoveredHoldWindow}=await import('./integration/fixtures/real-case-assertions.ts')
+  const calls=[{at:1000,words:['--store-path',verb,'get','--instance-id','cscb_alpha']}]
+  expect(()=>assertCoveredHoldWindow(calls,'cscb_alpha',1000,5000)).not.toThrow()
+  calls[0]!.words=['--store-path','/scratch/state.db',verb,'--instance-id','cscb_alpha']
+  expect(()=>assertCoveredHoldWindow(calls,'cscb_alpha',1000,5000)).toThrow('inside delivery hold')
+})
+
+test.each(['complete','store-prefix','no-lookup','pre-restart-lookup','old-server-lookup','duplicate-pair','duplicate-text','duplicate-take','legacy-key','no-delivered','wrong-fault-pid'])(
   'b.it1 covered-crash-proof: %s', async mode => {
     const h = await coveredReceiptFixture(2), lines = readFileSync(h.shimLog,'utf8').trim().split('\n')
     const pid = lines[0]!.split('\t')[2]
@@ -920,13 +999,13 @@ test.each(['complete','no-lookup','pre-restart-lookup','old-server-lookup','dupl
     if (mode === 'no-delivered') h.rows.splice(h.rows.findIndex(r => r.kind === 'delivered'),1)
     appendFileSync(join(h.options.stateDir,'server.log'), `[${new Date(11000).toISOString()}] [slack] server-started\n`)
     // The script supplies a wall-clock boundary immediately before restart.
-    writeFileSync(h.shimLog,lines.join('\n')+'\n'); h.save()
+    writeFileSync(h.shimLog,mode==='store-prefix'?prefixedShimCalls(lines.join('\n')+'\n'):lines.join('\n')+'\n'); h.save()
     const r = await runFixture('fixtures/real-case-assertions.ts', ['covered-crash-proof',h.options.stateDir,'alpha',h.shimLog,h.options.stateDir,'0','11000'])
-    expect(r.code).toBe(mode === 'complete' ? 0 : mode === 'no-delivered' ? 75 : 1)
+    expect(r.code).toBe(['complete','store-prefix'].includes(mode) ? 0 : mode === 'no-delivered' ? 75 : 1)
   },
 )
 
-test.each(['complete','short-base','short-second','short-third','reused-id','missing-refused','two-accepted','extra-take'])(
+test.each(['complete','store-prefix','short-base','short-second','short-third','reused-id','missing-refused','two-accepted','extra-take'])(
   'b.it1 covered-refusal-proof: %s', async mode => {
     const h = await coveredReceiptFixture(1), original = h.rows.find(r => r.kind === 'submitted')!, done = h.rows.find(r => r.kind === 'delivered')!
     const send = readFileSync(h.shimLog,'utf8').trim().split('\n')[0]!
@@ -950,12 +1029,12 @@ test.each(['complete','short-base','short-second','short-third','reused-id','mis
     h.takes[0]!.timestamp = new Date(completed-5).toISOString()
     if (mode === 'two-accepted') h.rows.push({...original,attempt:5,at:completed-5,delivery_request_id:'extra'})
     if (mode === 'extra-take') h.takes.push({...h.takes[0],uuid:'extra'})
-    writeFileSync(h.shimLog,lines.join('\n')+'\n')
+    writeFileSync(h.shimLog,mode==='store-prefix'?prefixedShimCalls(lines.join('\n')+'\n'):lines.join('\n')+'\n')
     const log = join(h.options.stateDir,'server.log')
     writeFileSync(log,readFileSync(log,'utf8').replace(/\[[^\]]+\](?= \[slack\] message-delivered:)/g,`[${new Date(completed+5).toISOString()}]`))
     h.save()
     const r = await runFixture('fixtures/real-case-assertions.ts',['covered-refusal-proof',h.options.stateDir,'alpha',h.shimLog,h.options.stateDir,'1','0','3'])
-    expect(r.code).toBe(mode === 'complete' ? 0 : 1)
+    expect(r.code).toBe(['complete','store-prefix'].includes(mode) ? 0 : 1)
   },
 )
 
@@ -971,7 +1050,7 @@ test.each(['complete','old-session','old-gap','short-gap'])( 'b.it1 covered-rese
   if (mode === 'complete') expect(run).not.toThrow(); else expect(run).toThrow()
 })
 
-test.each(['complete','posted-text-cli','raw-body','altered-text','foreign-label','pre-fault-notice','duplicate-pair','duplicate-text','one-lookup','one-retry','zero-notices','two-notices','delivered','lookups-too-close','second-cycle-resend','second-cycle-notice'])(
+test.each(['complete','store-prefix','posted-text-cli','raw-body','altered-text','foreign-label','pre-fault-notice','duplicate-pair','duplicate-text','one-lookup','one-retry','zero-notices','two-notices','delivered','lookups-too-close','second-cycle-resend','second-cycle-notice'])(
   'b.it1 covered-hold-proof: %s', async mode => {
     const h = await coveredReceiptFixture(1), log = readFileSync(h.shimLog,'utf8').trim().split('\n'), pid = log[0]!.split('\t')[2]
     h.rows.splice(h.rows.findIndex(r => r.kind === 'delivered'),mode === 'delivered' ? 0 : 1); h.takes.splice(0)
@@ -988,7 +1067,7 @@ test.each(['complete','posted-text-cli','raw-body','altered-text','foreign-label
       text:mode === 'raw-body' ? body : formatPersonaNotice(persona,body)+(mode === 'altered-text' ? ' changed' : '')}
     const secondNotice={...notice,ts:new Date(2000+2*COVERED_DELIVERY_RETRY_MS).toISOString()}
     writeFileSync(notices,(mode === 'zero-notices' ? [] : mode === 'two-notices' ? [notice,notice] : mode === 'second-cycle-notice' ? [notice,secondNotice] : [notice]).map(r=>JSON.stringify(r)).join('\n'))
-    writeFileSync(h.shimLog,log.join('\n')+'\n');h.save()
+    writeFileSync(h.shimLog,mode==='store-prefix'?prefixedShimCalls(log.join('\n')+'\n'):log.join('\n')+'\n');h.save()
     const args=['covered-hold-proof',h.options.stateDir,'alpha',h.shimLog,h.options.stateDir,'1','0',notices]
     if(mode === 'posted-text-cli') {
       // Run the complete CLI, including its package contract loader and native
@@ -1009,7 +1088,7 @@ test.each(['complete','posted-text-cli','raw-body','altered-text','foreign-label
       expect(r.stdout.toString()).toContain('recorded: covered untyped head held through two lookup cycles, one notice, no resend or delivery')
     } else {
       const r=await runFixture('fixtures/real-case-assertions.ts',args)
-      expect(r.code).toBe(mode === 'complete' ? 0 : 1)
+      expect(r.code).toBe(['complete','store-prefix'].includes(mode) ? 0 : 1)
       if(['raw-body','altered-text','foreign-label','pre-fault-notice','second-cycle-notice'].includes(mode))
         expect(r.err).toEqual(['real-case-assertions: covered hold must post exactly one held notice'])
     }
@@ -1026,7 +1105,7 @@ test.each(['working-before-waiting','early-old-session'])('b.it1 F2 reset select
   if(mode==='working-before-waiting') expect(run).not.toThrow(); else expect(run).toThrow('old session')
 })
 
-test.each(['working-before-waiting','early-old-session'])('b.it1 F2 complete covered-reset-proof: %s', async mode => {
+test.each(['working-before-waiting','early-old-session','store-prefix'])('b.it1 F2 complete covered-reset-proof: %s', async mode => {
   const h=await coveredReceiptFixture(1), original=h.rows.find(r=>r.kind==='submitted')!, delivered=h.rows.find(r=>r.kind==='delivered')!
   const send=readFileSync(h.shimLog,'utf8').trim().split('\n')[0]!, early=mode==='early-old-session'
   const first=early?42000:40000, retry=first+NOT_NOW_RETRY_MS[0], done=retry+10
@@ -1044,7 +1123,7 @@ test.each(['working-before-waiting','early-old-session'])('b.it1 F2 complete cov
   // Mark starts at this post-restart refusal. The early old-session intent is
   // outside that fault mark but inside the restart window and must be checked.
   const lines=[call(first,'refused',id),`fault\t${(first+1)/1000}\trefused\t1\tbun\tsend-keys send_mode=wait_turn cant-send=held_count 1`,call(retry,'accepted',finalId)]
-  writeFileSync(h.shimLog,lines.join('\n')+'\n');h.save()
+  writeFileSync(h.shimLog,mode==='store-prefix'?prefixedShimCalls(lines.join('\n')+'\n'):lines.join('\n')+'\n');h.save()
   writeFileSync(join(h.options.stateDir,'new.jsonl'),readFileSync(h.transcript))
   const server=join(h.options.stateDir,'server.log')
   writeFileSync(server,readFileSync(server,'utf8').replace(/\[[^\]]+\](?= \[slack\] message-delivered:)/g,`[${new Date(done+5).toISOString()}]`)
@@ -1157,7 +1236,7 @@ test.each([
   expect(result.stdout.toString()).toBe(String(expected))
 })
 
-test.each(['complete', 'no-fault', 'no-lookup', 'wrong-lookup-pair', 'duplicate-send', 'duplicate-take', 'legacy-recovery', 'wrong-fault-pid'])(
+test.each(['complete', 'store-prefix', 'no-fault', 'no-lookup', 'wrong-lookup-pair', 'duplicate-send', 'duplicate-take', 'legacy-recovery', 'wrong-fault-pid'])(
   'test32 covered lost-reply proof: %s', async mode => {
     const h = await coveredReceiptFixture(1)
     let log = readFileSync(h.shimLog, 'utf8')
@@ -1168,10 +1247,10 @@ test.each(['complete', 'no-fault', 'no-lookup', 'wrong-lookup-pair', 'duplicate-
     if (mode === 'duplicate-send') log += log.split('\n')[0] + '\n'
     if (mode === 'legacy-recovery') log += 'call\t1.013\traw\t1\tbun\tsend-keys --instance-id cscb_alpha --key Enter\n'
     if (mode === 'duplicate-take') { h.takes.push({ ...h.takes[0], uuid: 'extra' }); h.save() }
-    writeFileSync(h.shimLog, log)
+    writeFileSync(h.shimLog, mode==='store-prefix'?prefixedShimCalls(log):log)
     const r = await runFixture('fixtures/real-case-assertions.ts', ['covered-lost-reply-proof', h.options.stateDir, 'alpha', h.shimLog,
       h.options.stateDir, '1', '0'])
-    expect(r.code).toBe(mode === 'complete' ? 0 : 1)
+    expect(r.code).toBe(['complete','store-prefix'].includes(mode) ? 0 : 1)
     if (mode === 'complete') expect(r.out.join('\n')).toContain('recorded: covered lost reply recovered by lookup')
   },
 )

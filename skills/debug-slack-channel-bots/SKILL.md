@@ -2013,7 +2013,7 @@ for healthy personas. Uncovered instances then register again through the launch
 or, failing that, the health check: two consecutive ticks of
 `health_check_interval` (120 s by default), then the restart delay
 (`session_restart_delay`, 60 s by default), about 3–5 minutes with default
-settings. Covered instances have no automatic MCP reconnect in this build; follow their persona-restart notice. With `session_restart_delay` 0 the health check reconnects nothing;
+settings. Covered instances with a matching client and agent-director 0.19.0 or later conditionally pause and resume the same conversation at startup, even with restart delay zero. Other covered instances keep the persona-restart notice. With `session_restart_delay` 0 the health check reconnects nothing;
 see [A persona's instance runs but isn't connected](#a-personas-instance-runs-but-isnt-connected).
 A few refused lines right after a start are
 normal. If a refused instance keeps reconnecting in a loop while its persona is
@@ -2195,6 +2195,14 @@ a duplicate, but never authorizes a blind retype without those checks.
 
 ### Covered delivery is held or unconfirmed
 
+A notice saying recovery is unconfirmed means an uncertain resume could not be
+verified within one minute. The persona may already be connected and delivering;
+CSCB stops automatic reconnect checks and further pause/resume attempts for that
+conversation. Keep the queue and check `server.log` before restarting the persona;
+later delivery-route results or another connection do not clear this stop.
+Submitted messages keep their original delivery identity and are never replayed
+merely because reconnect verification stopped.
+
 Read the persona's own capability with:
 
 ```sh
@@ -2226,7 +2234,7 @@ a message whose outcome is unknown.
 |---|---|
 | `covered delivery requires AD E2 client getDelivery` | The bundled `agent-director@0.18.8` client cannot deliver to covered instances. Hold delivery until a matching client is supplied and validated; see [Compatibility](../../docs/agent-director.md#delivery-and-reconnect-compatibility). |
 | Non-Final `held`, `queued`, `sent_unconfirmed` | AD still owns the outcome. CSCB polls without a second send. |
-| `route_unavailable: holding; no automatic relaunch` | AD reports a delivery hold. This alone neither proves the instance dead nor triggers a relaunch. |
+| `route_unavailable: requesting conditional covered reconnect` | AD retains the message while CSCB requests conditional pause and resume, even with MCP connected. Busy refusals retry; successful recovery runs once for that held delivery. It is not death evidence and never authorizes resending. |
 | `lookup-unknown` or `lookup-retention_expired` | Outcome remains unknown. CSCB keeps the original caller/request pair and looks it up again without resending. |
 | `cant_send:…`, `final-…`, or `CSCB bug: malformed covered …` | The attempt is retained as blocked. Report repair-required or malformed calls with the log lines; unchanged retries are disabled. |
 | `unresolved legacy input` or `damaged-submission` | Previous input or submission identity is uncertain. Keep the journal and any quarantine file for investigation; do not replay it. |
@@ -3114,10 +3122,31 @@ for `busy_send`. For persona `Alpha` (key `alpha`), a covered reconnect attempt 
 :warning: Persona "Alpha" (key=alpha) is not connected. Restart the persona to reconnect it. Queued messages are kept until it is connected again.
 ```
 
-Covered automatic reconnect is unavailable in this build. It sends no `/mcp reconnect` text, pause or
-resume; this path clears its deferred retry rather than looping on an
-unsupported pause option. A human follows the persona restart request.
-Restarting only the server does not guarantee a new persona launch.
+With a matching busy-send client and agent-director 0.19.0 or later (release
+candidates included), CSCB reconnects by conditionally pausing a waiting
+instance and resuming the same conversation. Busy or turn-pending refusals
+retry later; no plain pause is attempted. Startup recovery and a missing
+agent-director delivery route recover this way even at
+`session_restart_delay: 0`. Messages already held by agent-director keep
+their original identity across resume and are not resent.
+
+If resume instead reports `ErrNoSessionId`, `ErrJsonlNeverWritten` or
+`ErrJsonlMissing`, nothing was launched: CSCB brings up the same persona fresh
+on its existing instance id. `ErrJsonlMissing` first runs the usual diagnosis
+and posts its history-uncertainty warning only after the fresh launch succeeds;
+the other two refusals have no history to lose. These definite refusals do not
+enter the one-minute unconfirmed-recovery window or repeat that pause/resume.
+If the fresh launch fails, ordinary launch recovery owns its retries: counted
+failures retain backoff and stop at five consecutive failures with the existing
+cap notice. A launch still pending is observed through its pending-only retry;
+holds and latches retain their usual operator remedy. Reconnect adds no competing retry.
+Held requests from the replaced conversation keep their lookup identity; only
+agent-director's explicit safe-new-id result permits offering them anew.
+
+The bundled 0.18.8 client cannot perform conditional covered reconnect.
+Unsupported clients, malformed pause calls, or inconsistent coverage retain
+the restart notice above. Follow that request; restarting only the server
+does not guarantee a new persona launch.
 
 The rest of this entry's automatic text/Enter recovery and notice table
 describe an uncovered instance (`busy_send` absent or `not_covered`). Usually
@@ -4262,6 +4291,11 @@ and the persona comes up fresh at once, after one `find-missing` run (its
 `latch-clear:` lines), unless it is at the restart limit, when nothing is
 launched (see **A held persona at the restart limit** under
 [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice)).
+Before removing the unusable row, a human ends its processes first and
+verifies their exit, following "Inspect and end a session by hand" in
+agent-director's "Operator actions". A finished row alone does not prove
+process exit; a covered row's removal is refused while an owned process
+still runs or cannot be checked.
 Once a human has removed the row, the operator can
 also clear the hold at once by hand (see
 [Clearing a hold by hand: `clear-latch`](#clearing-a-hold-by-hand-clear-latch));
@@ -5368,7 +5402,7 @@ Instead it retries the persona on its own: 30 s after the refusal, then after
 It does this whatever `session_restart_delay` and `health_check_interval`
 are, `0` included. Each retry reads the persona's state first, never starts a
 second instance over one that is running, and reconnects or relaunches it as
-the restart path would. Once agent-director answers again, the next retry can recover an uncovered instance or relaunch a finished one. A live covered instance still requires the persona-restart notice; see [Compatibility](../../docs/agent-director.md#delivery-and-reconnect-compatibility).
+the restart path would. Once agent-director answers again, the next retry can recover an uncovered instance or relaunch a finished one. A live covered instance uses conditional reconnect when the matching client and binary support it; otherwise follow its persona-restart notice; see [Compatibility](../../docs/agent-director.md#delivery-and-reconnect-compatibility).
 A launch that timed out, or that agent-director refused as not answering or
 not able to act right now, is followed by one read of the persona's row and
 no further launch in that attempt (see
@@ -5648,7 +5682,7 @@ grep -h -E 'persona-episodes: persona=ops_bot unclassified-error |unavailable-re
 | `[slack] <step>: <call> refused for "<name>" (key=<key>): <error> — no spawn-failure notice; nothing more is called` | While the persona was being launched, agent-director refused a call (`<call>` names it, such as `spawn`, `resume`, `kill`, `delete`, `collision get` or `findMissing sweep`), or couldn't report the persona's state (`ErrJsonlMissing diagnosis get`: the read of the persona's old row before bringing it up fresh after a missing transcript). An `<error>` naming `ErrConfigMalformed` is agent-director refusing its config file (see **agent-director refuses its config file** above); one the server can't classify, such as an `ErrInternal`, a store agent-director can't open or `ErrSystemInstallDisappeared`, is covered under **agent-director returns an error the server can't classify** above. The launch stops there with no `Spawn failure:` notice, no `spawn-failed` entry and nothing counted; nothing is deleted, killed or launched after it. After `ErrJsonlMissing diagnosis get` there is also no `jsonl-diagnosis-inconclusive` entry and no uncertainty warning to the persona: nothing was diagnosed. The retries above take over. A reconnect that agent-director can't carry out right now logs its own line instead, `reconnectMcp: send-keys refused for <ref>: <error> — <CLASS>: transient; …` (see [A row that reads `working` while the instance sits idle](#a-row-that-reads-working-while-the-instance-sits-idle)): nothing is typed or counted, and the retries above take over the same way. A refused `findMissing sweep` on the restart path logs `escalate-dead: findMissing sweep refused for persona=<key>: <error> — …` (after its `escalate-dead:` line) or `reconnectSession: prompt row: findMissing sweep refused for persona=<key>: <error> — …`: the restart does nothing more this time (nothing is checked again, stopped or relaunched, and no notice is posted). After a `findMissing sweep` that succeeded, `<step>: post-sweep get refused for <persona>: <error> — …` means the server's follow-up read of the persona's own row failed (it comes after the sweep's `one get of each configured persona's own row` line, which shows that persona as `refused (<error>)`); the persona's launch or restart stops the same way. A `reconnectMcp: send-keys refused` line naming `ErrSpawnNotInteractive` and saying `dead session (row-not-interactive)` is not a refusal: the restart or the launch decides what happens to the persona next. | Nothing. If it keeps happening, see **It never clears** below. |
 | `[slack] reuseSpawnForPersona: reuse spawn refused for "<name>" (key=<key>): <error> — no spawn-failure notice; nothing more is called` | agent-director refused the spawn that brings the persona up fresh on its own instance id (after a resume that found no conversation, or a replacement's launch): it can't act right now, tmux isn't available, it refuses its config file, or an error the server can't classify (an `ErrInvalidFlags` after a version re-check that let the server run on ends `<error>` with `(after one immediate agent-director version re-check: <answer>)`). Nothing else is launched, killed or deleted, no `Spawn failure:` notice is posted and nothing is counted; the retries above take over. | Nothing. If it keeps happening, see **It never clears** below. |
 | `[slack] spawnForPersona: collision get failed for "<name>" (key=<key>): <error> — nothing more is called`, `[slack] spawnForPersona: ErrJsonlMissing diagnosis get failed for "<name>" (key=<key>): <error> — nothing more is called` | Not expected: a read of the persona's row during a launch failed with an error the server neither refuses nor recognises. The launch stops there (after the `ErrJsonlMissing diagnosis get`, nothing is diagnosed or launched), with no `Spawn failure:` notice and no `spawn-failed` entry. | Report it as a bug, with the persona's lines. |
-| `[slack] unavailable-retry: persona=<key> retry <n> — rerunning its recovery` | Retry `<n>` runs: it reads the persona's state, then attempts recovery. Uncovered instances can reconnect; a covered live instance still needs the persona-restart notice. | Nothing. |
+| `[slack] unavailable-retry: persona=<key> retry <n> — rerunning its recovery` | Retry `<n>` runs: it reads the persona's state, then attempts recovery. Uncovered instances can reconnect; covered instances use conditional reconnect with the matching client and binary, or retain the persona-restart fallback. | Nothing. |
 | `[slack] unavailable-retry: persona=<key> retry <n> (pending-only) — reading its row` | Retry `<n>` runs after a launch, or while the instance is still starting: it only reads the persona's state (and, when it is still starting, reads its row once more to tell whether it is the persona's own launch), and types nothing and launches nothing. | Nothing. |
 | `[slack] unavailable-retry: persona=<key> retry <n>[ (pending-only)]: <reason> — re-armed[ in <mode> mode], next retry in <s> s` | The retry didn't finish the recovery; the next is due in `<s>` s. ` (pending-only)`: the retry only read the state. ` in pending-only mode`: the next retries only read the state; ` in full mode`: they recover the persona again. `<reason>`: a `<cause>` as above (agent-director still refuses), `launch-in-flight`, `live-row-sequence-in-flight` or `old-life-wait-in-flight` (a launch for the persona was already running, the server was replacing its old instance, or the server was ending an old instance the persona waits on, see [An old instance the server is ending](#an-old-instance-the-server-is-ending), so the retry did nothing; with or without ` (pending-only)`), `live-row-sequence-waiting` (the server began replacing the persona's old instance while the retry waited its turn, so the retry did nothing), `launch-failed` (the relaunch failed and was counted toward the restart limit), `reconnect-deferred` (the instance runs but couldn't be reconnected yet), `pending-deferred` (the instance is still starting, so nothing was typed), `launched` (the relaunch succeeded; the next retries only read the state until the new session has started, unless agent-director refused another call during that retry or a kill failed, when they recover the persona again), `row-pending` (the instance is still starting, and it is the persona's own launch), `live-row-sequence-started` (the instance is still starting but is an old one, a retired persona's or one in another working directory or config directory, so the server began replacing it: the `live-row-sequence:` lines follow, and the retry itself launched and typed nothing), `restart-not-initialised` (the server was still starting), `liveness-unknown` (agent-director couldn't report the persona's state, so nothing was done; see [agent-director can't report a persona's state](#agent-director-cant-report-a-personas-state)). A `<cause>` after ` (pending-only)`, with ` in full mode`: agent-director refused another call for the persona while the retry read its state, so the retries go on and the next one recovers the persona again, whatever the state read. `the retry failed: <error>` after ` (pending-only)`: agent-director couldn't report the state; it is usually followed by ` in full mode`, and the next retry recovers the persona again. `the retry failed: <error>`, `the retry gave no answer`, `no cause given` or `unnamed` mean an internal error, and the retries go on. | Nothing while it is agent-director refusing: see below if it never clears. `launch-failed` repeating: read the `Session relaunch failed` and spawn-failure lines for the persona. An internal error that repeats: report it as a bug, with the persona's lines. |
 | `[slack] Restart retry skipped for persona=<key> — <a launch is in flight\|its live-row sequence runs\|an old-life wait step it waits on runs>; no agent-director call` | A retry found work for the persona already running and made no call: a launch of it, the server replacing its old instance, or the server ending an old instance it waits on (see [An old instance the server is ending](#an-old-instance-the-server-is-ending)). That work decides the outcome; the retry comes back later. | Nothing. |
@@ -5706,7 +5740,7 @@ is ended, and the retries start as for any refusal:
 - **A still-starting old instance** (a retired persona's, or one in another
   working directory or with another config directory): replaced as any old
   instance is, never typed into (`live-row-sequence` lines).
-- **A running instance:** never launched over. The next retry can reconnect an uncovered instance; a covered instance receives the persona-restart notice.
+- **A running instance:** never launched over. The next retry can reconnect an uncovered instance, or conditionally pause and resume a covered instance with the matching client and binary. Unsupported covered recovery keeps the persona-restart notice.
 - **Ended, missing or no row:** the next retry launches the persona again.
 
 After a timed-out reuse of a retired persona's key that read its own new
@@ -7887,7 +7921,7 @@ Repair never retries an unknown or proven-not-applied assignment, and finite Sla
     in both modes, with the same session;
   - a kept persona's `claude_config_dir`, `model` or `effort` change takes effect at its next launch (a relaunch after the bot dies, a
     `clean_restart --server`, or `clean_restart <bot>…` naming it, `stop --stop-bots` then `start`, or a host reboot; a
-    plain `stop` and `start` only attempts reconnect and cannot reconnect a covered instance), which launches the new
+    plain `stop` and `start` attempts reconnect of the existing conversation using its saved launch arguments), which launches the new
     declaration; until then its instance runs as launched. A changed
     `model` or `effort` makes that launch start a new conversation only when
     the values then differ from the ones its conversation started with;
@@ -8124,7 +8158,7 @@ Read the row's state with the persona's server-log lines:
 |---|---|---|
 | Live state (`working`, `waiting`, `pending`, `check_permission`, `ask_user`) | The persona is `broken` or `retrying` | Down persona with a live instance: kept, not served. Fix the persona's cause. Once it is up, an uncovered live instance can reconnect; a covered live instance can still require a persona restart. |
 | Live state | The persona is up, `Session connected: …` | Healthy. |
-| Live state | The persona is up, but no `Session connected` since the start | Waiting to re-register. For an uncovered instance the health check normally reconnects it within about 3–5 minutes with default settings. A covered instance needs the persona-restart notice; automatic MCP reconnect is unavailable in this build. A `working` row waits for its turn to end, and AD prompt states or `session_restart_delay` 0 can post a notice: see [A persona's instance runs but isn't connected](#a-personas-instance-runs-but-isnt-connected). |
+| Live state | The persona is up, but no `Session connected` since the start | Waiting to re-register. For an uncovered instance the health check normally reconnects it within about 3–5 minutes with default settings. A covered instance uses conditional pause and resume with a matching client and agent-director 0.19.0 or later; unsupported clients keep the persona-restart notice. A `working` row waits for its turn to end, and AD prompt states or `session_restart_delay` 0 can post a notice: see [A persona's instance runs but isn't connected](#a-personas-instance-runs-but-isnt-connected). |
 | `ended`, `missing`, or no row | The persona is up | The instance reads dead. Restart and the health check relaunch it; look for `Scheduling restart for persona=<key>` and `Relaunching session`. An `ended` row (a clean exit, such as `agent-director pause`) is relaunched about 3 s after the disconnect (`ended cleanly … relaunching now`); a `missing` or absent row waits `session_restart_delay` (`Clean-exit check … the full <N>s restart delay stands`). |
 | `ended`, `missing`, or no row | The persona is down | Nothing to serve; it's launched once the persona comes up. |
 | `ended` or `missing` | `persona teardown of … agent-director kill of cscb_<key>: … the row is kept`, then `…: complete` | The persona was removed or destructively modified by a confirmed change: its instance was ended and its row kept as its old life. Its key is retired, so the row is never resumed. Expected. A removed persona's row is kept until agent-director's `expire` removes it; a server start's clean-up never deletes it. |
@@ -8413,7 +8447,7 @@ A persona stays silent and is not brought up, with no post about it, while an ol
 
 ### Symptom: Bot alive but silently unresponsive (MCP disconnected)
 
-A bot's process runs but it stops answering: it lost its MCP connection with no disconnect event; its accepted messages are retained until it reconnects. The bot cannot reply or use Slack tools until connected. On an uncovered instance, a Slack message triggers the configured reconnect too and the health check normally recovers it within 3–5 minutes, waiting for AD `waiting` and never typing into a prompt. At `session_restart_delay: 0`, messages wait for manual reconnect or restart. A covered instance instead requests a persona restart: automatic covered reconnect is unavailable in this build. See [A persona's instance runs but isn't connected](#a-personas-instance-runs-but-isnt-connected) for both paths, [A row that reads `working` while the instance sits idle](#a-row-that-reads-working-while-the-instance-sits-idle) for stale AD state, and [A persona whose recovery is slow](#a-persona-whose-recovery-is-slow) for delayed recovery.
+A bot's process runs but it stops answering: it lost its MCP connection with no disconnect event; its accepted messages are retained until it reconnects. The bot cannot reply or use Slack tools until connected. On an uncovered instance, a Slack message triggers the configured reconnect too and the health check normally recovers it within 3–5 minutes, waiting for AD `waiting` and never typing into a prompt. At `session_restart_delay: 0`, messages wait for manual reconnect or restart. A covered instance can reconnect through conditional pause and resume at startup or when agent-director reports a missing delivery route, including at restart delay zero, with a matching client and agent-director 0.19.0 or later. Otherwise follow its persona-restart notice. See [A persona's instance runs but isn't connected](#a-personas-instance-runs-but-isnt-connected) for both paths, [A row that reads `working` while the instance sits idle](#a-row-that-reads-working-while-the-instance-sits-idle) for stale AD state, and [A persona whose recovery is slow](#a-persona-whose-recovery-is-slow) for delayed recovery.
 
 ### Symptom: Automatic input is paused or delivery is unconfirmed
 
@@ -8427,6 +8461,13 @@ CSCB has retained a covered submission whose outcome is unknown or needs repair.
 Read the persona's `server.log` lines and keep the queue; do not resend uncertain
 work. The pinned client also holds covered delivery until a matching client is
 available. See [Covered delivery is held or unconfirmed](#covered-delivery-is-held-or-unconfirmed).
+
+### Symptom: Recovery is unconfirmed
+
+The uncertain resume's verification window has ended. The persona may already
+be connected; keep the queue and inspect `server.log` before restarting it.
+See [Covered delivery is held or unconfirmed](#covered-delivery-is-held-or-unconfirmed)
+for the automatic reconnect stop and retained delivery identities.
 
 ### Symptom: Reading the start summary
 

@@ -328,6 +328,7 @@ read_dependencies
     echo 'runner.sh: performance guard mount missing or invalid' >&2
     exit 2
 }
+PERFORMANCE_EXCLUSIVE_PATTERN='^test-(31|32)-'
 exec 9< "${PERFORMANCE_LOCK_TARGET}" || exit 2
 flock -s 9 || exit 2
 capture_infrastructure || exit 2
@@ -369,7 +370,7 @@ for (( index = 0; index < ${#assigned[@]}; index++ )); do
     : > "${INTEGRITY_RESULTS_MOUNT_TARGET}/${name}${SCRIPT_LOG_SUFFIX}" || exit 1
     # Keep all ordinary work shared; measure with no other managed
     # script/build running. Stop the intentional dry-run baseline first.
-    if [[ ${name} == test-32-* ]]; then
+    if [[ ${name} =~ ${PERFORMANCE_EXCLUSIVE_PATTERN} ]]; then
         daemon_pid=''; daemon_start=''
         if ! verified_cleanup >> "${INTEGRITY_RESULTS_MOUNT_TARGET}/${name}${SCRIPT_LOG_SUFFIX}" 2>&1; then
             unsafe_cleanup=1
@@ -419,7 +420,7 @@ for (( index = 0; index < ${#assigned[@]}; index++ )); do
             fi
         fi
     fi
-    if [[ ${name} == test-32-* ]] && (( ! unsafe_cleanup )); then
+    if [[ ${name} =~ ${PERFORMANCE_EXCLUSIVE_PATTERN} ]] && (( ! unsafe_cleanup )); then
         flock -u 9 || exit 1
         flock -s 9 || exit 1
     fi

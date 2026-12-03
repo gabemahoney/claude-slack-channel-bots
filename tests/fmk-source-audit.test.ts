@@ -107,7 +107,7 @@ import { pathToFileURL } from 'node:url'
 import { Client as MCPClient } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import ts from 'typescript'
@@ -1753,6 +1753,77 @@ printf '%s|%s|%s|%s|%s' "$SCENARIO_AD_ROOT" "$SCENARIO_AD_ID_FLAG" "$SCENARIO_AD
   // run the actual pre-upgrade proofs against the old row
   // shape; current-field fallbacks must not hide missing or injected argv.
   test.each([
+    ['delayed', 'working', 3, true], ['immediate', 'waiting', 1, true],
+    ['never', 'working', 4, false], ['terminal', 'ended', 4, false],
+    ['non-string', 'waiting', 4, false], ['current-key-only', 'waiting', 4, false],
+    ['immediate-working', 'working', 1, true], ['immediate-ask', 'ask_user', 1, true],
+    ['immediate-permission', 'check_permission', 1, true],
+  ] as const)('test-13 E4 waits for a fresh live row with its old identity: %s', (mode, lastState, reads, accepted) => {
+    const source = readFileSync(join(import.meta.dir, 'integration/test-13-fmk-switch-over.sh'), 'utf8')
+    const start = source.indexOf('    seed_010_row "${id}"', source.indexOf('# E4_EARLIER_RELEASE_PROVENANCE'))
+    const end = source.indexOf('    E4_MEMORY[', start)
+    expect(start).toBeGreaterThan(-1)
+    expect(end).toBeGreaterThan(start)
+    // The pre-fix block has no readiness helper, so it can run unchanged
+    // for the red proof. Any helper called by the extracted block must exist.
+    const readiness = source.match(/^e4_seed_identity_ready\(\) \{\n[\s\S]*?^\}/m)?.[0] ?? ''
+    const output = shell(`${helper('_scenario_ad_contract')}
+${['_scenario_poll_until', '_scenario_check_timeout', 'wait_until'].map(name => helper(name)).join('\n')}
+${readiness}
+_scenario_ad_contract 0.10.0
+SCENARIO_ROOT="$HOME"
+SCENARIO_SEED_REPORT_S=2
+SCENARIO_POLL_S=1
+MODE='${mode}'
+LAST_STATE='${lastState}'
+NOW_MS=0
+printf '0\\n' > "$HOME/reads"
+printf '0\\n' > "$HOME/clock"
+AD_OUT="$HOME/stale.json"
+printf '%s' '{"state":"waiting","claude_session_id":"stale-session"}' > "$AD_OUT"
+id=old-persona
+key=fixture
+declare -A E4_OLD_SESSION WORKDIR_OF
+WORKDIR_OF[fixture]="$HOME"
+name=fixture
+e4_old_labels=()
+seed_010_row() { :; }
+_scenario_now_ms() { printf '%s' "$NOW_MS"; }
+sleep() { NOW_MS=$((NOW_MS + 1000)); printf '%s\\n' "$NOW_MS" > "$HOME/clock"; }
+row_get() {
+    [[ "$1 $2" == 'E4 earlier-release provenance old-persona' ]] || exit 9
+    local n state="$LAST_STATE" session='"published-session"'
+    read -r n < "$HOME/reads"
+    n=$((n + 1))
+    printf '%s\\n' "$n" > "$HOME/reads"
+    if [[ "$MODE" == delayed && "$n" -lt 3 ]]; then state=waiting; session='""'; fi
+    if [[ "$MODE" == never ]]; then
+        session='""'
+        if (( n == 1 )); then state=waiting; fi
+    fi
+    if [[ "$MODE" == non-string ]]; then session=17; fi
+    if [[ "$MODE" == current-key-only ]]; then session='""'; fi
+    AD_OUT="$HOME/observed-$n.json"
+    printf '{"state":"%s","claude_session_id":%s,"session_id":"current-session","claude_args":[],"labels":{}}' "$state" "$session" > "$AD_OUT"
+}
+fail() { printf 'REFUSED: %s\\n' "$*"; exit 1; }
+(
+${source.slice(start, end)}
+printf 'SESSION=%s\\n' "\${E4_OLD_SESSION[$id]}"
+)
+rc=$?
+read -r n < "$HOME/reads"
+read -r elapsed < "$HOME/clock"
+printf 'READS=%s\\nCLOCK=%s\\nRESULT=%s' "$n" "$elapsed" "$rc"`, ['jq', 'cp'])
+    expect(output).toContain(`READS=${reads}\nCLOCK=${mode === 'delayed' || !accepted ? 2000 : 0}\nRESULT=${accepted ? 0 : 1}`)
+    if (accepted) expect(output).toContain('SESSION=published-session\n')
+    else {
+      expect(output).toContain('identity was never published')
+      expect(output).toContain(`last state: ${lastState}`)
+      expect(output).toContain('within 2s')
+    }
+  })
+  test.each([
     ['old row', { claude_session_id: 'old-session', claude_args: [], labels: {} }, true],
     ['appended prompt', { claude_session_id: 'old-session', claude_args: ['--append-system-prompt-file', '/prompt'], agent_args: [], labels: {} }, false],
     ['missing old args', { claude_session_id: 'old-session', agent_args: [], labels: {} }, false],
@@ -1762,7 +1833,7 @@ printf '%s|%s|%s|%s|%s' "$SCENARIO_AD_ROOT" "$SCENARIO_AD_ID_FLAG" "$SCENARIO_AD
     ['empty old session', { claude_session_id: '', claude_args: [], labels: {} }, false],
   ] as const)('test-13 earlier-release provenance: %s', (_label, row, accepted) => {
     const source = readFileSync(join(import.meta.dir, 'integration/test-13-fmk-switch-over.sh'), 'utf8')
-    const start = source.indexOf('    row_get "E4 earlier-release provenance"')
+    const start = source.indexOf('    jq -e --arg args_key "${SCENARIO_AD_ARGS_KEY}"', source.indexOf('# E4_EARLIER_RELEASE_PROVENANCE'))
     const end = source.indexOf('    E4_MEMORY[', start)
     expect(start).toBeGreaterThan(-1)
     expect(end).toBeGreaterThan(start)
@@ -1772,7 +1843,6 @@ _scenario_ad_contract 0.10.0
 AD_OUT="$HOME/row.json"
 id=old-persona
 declare -A E4_OLD_SESSION
-row_get() { :; }
 fail() { exit 1; }
 (${source.slice(start, end)}
 printf 'SESSION=%s\\n' "\${E4_OLD_SESSION[$id]}")
@@ -2165,7 +2235,445 @@ cscb_calls_between() { [[ "$*" == '10 20 send-keys --instance-id cscb_fixture' ]
 printf 'RESULT=%s' "$?"`, ['jq'])
     expect(output).toContain(mode === 'matching-session' ? 'RESULT=0' : 'RESULT=1')
   })
+  test.each([
+    ['opaque sentinel', 'unrecorded', 'S', true],
+    ['zombie without recorded start', '', 'Z', true],
+    ['dead task without recorded start', '', 'X', true],
+    ['same process', '20', 'S', false],
+    ['reused pid', '19', 'S', true],
+    ['unknown recorded start', '', 'S', false],
+    ['malformed stat', '20', 'malformed', false],
+    ['absent pid', '20', 'absent', true],
+    ['unmounted proc', '20', 'unmounted', false],
+  ] as const)('scenario-25 exit judgement follows AD: %s', (_label, recorded, state, exited) => {
+    const proc = join(home, 'proc')
+    mkdirSync(join(proc, 'self'), { recursive: true })
+    if (state === 'unmounted') rmSync(join(proc, 'self'), { recursive: true })
+    else if (state !== 'absent') {
+      mkdirSync(join(proc, '999999991'))
+      // comm contains both a close parenthesis and a newline, legal in Linux stat.
+      writeFileSync(join(proc, '999999991/stat'), state === 'malformed' ? 'unreadable identity' :
+        `999999991 (fixture ) worker\nname) ${state} 11 12 13 ${Array(15).fill('0').join(' ')} 20\n`)
+    }
+    const snapshot = scenario.match(/^_scenario_delete_proc_snapshot\(\) \{\n[\s\S]*?^\}/m)?.[0] ?? ''
+    const output = shell(`${snapshot.replace('_scenario_delete_proc_snapshot()', '_fixture_snapshot()')}
+_scenario_delete_proc_snapshot() { _fixture_snapshot "$1" "$HOME/proc"; }
+${helper('_scenario_delete_pid_exited')}
+# The pre-fix helper uses these probes; never inspect a host PID in this control.
+_scenario_proc_starttime() { [[ '${state}' == absent || '${state}' == unmounted || '${state}' == malformed ]] || printf '20'; }
+_scenario_pid_gone() { [[ '${state}' == absent || '${state}' == Z || '${state}' == X ]]; }
+_scenario_delete_pid_exited 999999991 '${recorded}'
+printf 'RESULT=%s' "$?"`)
+    expect(output).toBe(`RESULT=${exited ? 0 : 1}`)
+  })
+  test('scenario-25 stat diagnostics retain only identity metadata and escape comm controls', () => {
+    mkdirSync(join(home, 'proc/999999991'), { recursive: true })
+    writeFileSync(join(home, 'proc/999999991/stat'),
+      `999999991 (fixture ) worker\nname) S 11 12 13 ${Array(15).fill('0').join(' ')} 20\n`)
+    const output = shell(`${helper('_scenario_delete_proc_snapshot')}
+_scenario_delete_proc_snapshot 999999991 "$HOME/proc"
+jq -cn --arg start "$_SCENARIO_DELETE_OBS_START" --arg state "$_SCENARIO_DELETE_OBS_STATE" \\
+  --arg comm "$_SCENARIO_DELETE_OBS_COMM" --arg ppid "$_SCENARIO_DELETE_OBS_PPID" \\
+  --arg pgid "$_SCENARIO_DELETE_OBS_PGID" --arg sid "$_SCENARIO_DELETE_OBS_SID" \\
+  '{start:$start,state:$state,comm:$comm,ppid:$ppid,pgid:$pgid,sid:$sid}'`, ['jq'])
+    expect(output.split('\n')).toHaveLength(1)
+    expect(JSON.parse(output)).toEqual({ start: '20', state: 'S', comm: 'fixture ) worker\nname', ppid: '11', pgid: '12', sid: '13' })
+  })
+  test.each([
+    ['matching', 'fixture-ns', true], ['foreign', 'other-ns', false], ['unreadable', 'unreadable', false],
+  ] as const)('scenario-25 checks the recorded namespace before accepting death: %s', (_label, observed, exited) => {
+    const output = shell(`${helper('_scenario_delete_pid_exited')}
+_scenario_delete_proc_snapshot() { _SCENARIO_DELETE_OBS_KNOWN=1; _SCENARIO_DELETE_OBS_ALIVE=0; }
+readlink() { [[ '${observed}' != unreadable ]] || return 1; printf '%s' '${observed}'; }
+_scenario_delete_pid_exited 999999991 unrecorded fixture-ns
+printf 'RESULT=%s' "$?"`)
+    expect(output).toBe(`RESULT=${exited ? 0 : 1}`)
+  })
+  // Without a UTF-8 client, tmux 3.2a sanitizes controls in formatted
+  // records to underscores. Record-separating newlines are still emitted.
+  const tmuxFormatTabFindings = (source: string) => [...source.matchAll(/'[^'\n]*'|"(?:\\.|[^"\\\n])*"/g)]
+    .filter(match => match[0].includes('#{') && /\\t|\t/.test(match[0]))
+    .map(match => source.slice(0, match.index).split('\n').length)
+  test('tmux format strings in integration libraries and scenarios contain no tab delimiter', () => {
+    const integration = join(import.meta.dir, 'integration')
+    const files = (readdirSync(integration, { recursive: true }) as string[])
+      .filter(file => /^(?:lib\/[^/]+|test-[^/]+)\.sh$/.test(file))
+    expect(files).toContain('lib/scenario.sh')
+    const findings = files.flatMap(file => tmuxFormatTabFindings(readFileSync(join(integration, file), 'utf8'))
+      .map(line => `${file}:${line}: tab in tmux format`))
+    expect(findings).toEqual([])
+  })
+  test('tmux format tab guard catches ANSI-C and literal tabs without rejecting unrelated TSV', () => {
+    expect(tmuxFormatTabFindings("tmux list-panes -F $'#{session_id}\\t#{pane_id}'")).toEqual([1])
+    expect(tmuxFormatTabFindings("tmux display-message -p '#{pane_id}\t#{pane_pid}'")).toEqual([1])
+    expect(tmuxFormatTabFindings('out="$(tmux display-message -p $\'#{pane_id}\\t#{pane_pid}\')"')).toEqual([1])
+    expect(tmuxFormatTabFindings("tmux list-panes -F '#{session_id} #{pane_id} #{pane_pid} #{@ad_pane}'")).toEqual([])
+    expect(tmuxFormatTabFindings("IFS=$'\\t' read -r pid start; printf '%s\\t%s' pid start")).toEqual([])
+  })
   const shimHelpers = ['_scenario_ad_contract', '_scenario_is_shim', '_scenario_check_shim_at', 'check_ad_shim'].map((name) => helper(name)).join('\n')
+  test.each([
+    ['covered', true], ['uncovered', true], ['old-release', true], ['already-exited', true],
+    ['exit-timeout', false], ['wrong-refusal', false], ['changed-row', false],
+    ['foreign-label', false], ['shared-pane', true], ['label-mismatch', true], ['absent-labels', true],
+    ['other-instance', false], ['other-pane-label', false], ['no-pane', false], ['duplicate-pane', false], ['pid-reused', true],
+    ['shared-pid-changed', false], ['shared-start-changed', false], ['shared-foreign-label', false], ['duplicate-survivor', false],
+    ['last-session', true], ['worker-ended', true], ['worker-ended-last', true], ['worker-ended-live', false],
+    ['prestop-pid-changed', false], ['prestop-start-changed', false], ['listing-error', false], ['survivor-listing-error', false],
+  ] as const)('scenario-25 delete establishes process exit before removal: %s', (mode, accepted) => {
+    const declarations = ['_scenario_delete_pid_exited', '_scenario_delete_processes_exited', '_scenario_delete_check_labels', '_scenario_delete_find_pane']
+      .map(name => scenario.match(new RegExp(`^${name}\\(\\) \\{\n[\\s\\S]*?^\\}`, 'm'))?.[0] ?? '').join('\n')
+    const output = shell(`${declarations}
+${helper('ad_delete_unusable_row')}
+${['_scenario_poll_until', '_scenario_check_timeout', 'wait_until', '_scenario_worker_pane', '_scenario_check_labels', 'end_session'].map(name => helper(name)).join('\n')}
+SCENARIO_ROOT="$HOME"
+SCENARIO_WORKER_END_S=2
+SCENARIO_POLL_S=1
+MODE='${mode}'
+NOW_MS=0
+TOKEN=0123456789abcdef
+STORE=fedcba9876543210
+printf 'live' > "$HOME/life"
+if [[ "$MODE" == already-exited || "$MODE" == pid-reused ]]; then printf 'gone' > "$HOME/life"; fi
+printf '0' > "$HOME/polls"
+printf '0' > "$HOME/deletes"
+printf '0' > "$HOME/revision"
+printf '0' > "$HOME/listings"
+printf 'live' > "$HOME/worker"
+printf 'live' > "$HOME/server"
+printf 'live' > "$HOME/pane"
+if [[ "$MODE" == already-exited ]]; then printf 'gone' > "$HOME/worker"; printf 'gone' > "$HOME/pane"; fi
+if [[ "$MODE" == no-pane ]]; then printf 'gone' > "$HOME/pane"; fi
+: > "$HOME/events"
+require_ci_image() { :; }
+require_scenario_home() { :; }
+_scenario_check_instance_id() { :; }
+_scenario_tmux_check() { :; }
+check_ad_admin_shim() { :; }
+ad_store_id() { printf '%s' "$STORE"; }
+_scenario_tmux_err() { local error=''; IFS= read -r error < "$HOME/tmux.err" || :; printf '%s' "$error"; }
+fail() { printf 'REFUSED: %s\\n' "$*"; exit 1; }
+_scenario_now_ms() { printf '%s' "$NOW_MS"; }
+sleep() { NOW_MS=$((NOW_MS + 1000)); printf 'poll-sleep\\n' >> "$HOME/events"; }
+_scenario_row_json() { local revision; read -r revision < "$HOME/revision" || :; printf '[{"row_version":%s}]' "$revision"; }
+_scenario_store_read() {
+    case "$2" in
+        *'SELECT tmux_session_name'*) printf 'fixture.unusable' ;;
+        *'SELECT launch_token'*) printf '%s' "$TOKEN" ;;
+        *'SELECT pane_id'*) printf '[{"pane_id":"%%8","pane_pid":999999991,"pane_starttime":"10"}]' ;;
+        *'SELECT count(*)'*) printf '0' ;;
+        *)
+            [[ "$2" == *"'row pid' AS source"* && "$2" == *"'row pane_pid'"* ]] || exit 9
+            if [[ "$2" == *busy_send_launch_processes* ]]; then
+                [[ "$MODE" != uncovered && "$MODE" != old-release ]] || exit 9
+                printf '[{"pid":999999991,"start_time":"10","pid_namespace":"","source":"row pid"},{"pid":999999992,"start_time":"20","pid_namespace":"","source":"row pane_pid"},{"pid":999999993,"start_time":"30","pid_namespace":"","source":"launch fixture role helper"}]'
+            else
+                [[ "$MODE" == uncovered || "$MODE" == old-release ]] || exit 9
+                printf '[{"pid":999999991,"start_time":"10","pid_namespace":"","source":"row pid"},{"pid":999999992,"start_time":"20","pid_namespace":"","source":"row pane_pid"}]'
+            fi ;;
+    esac
+}
+ad_capture() {
+    [[ "$*" == 'get --instance-id fixture' ]] || exit 9
+    AD_OUT="$HOME/row.json"; AD_RC=0
+    if [[ "$MODE" == old-release ]]; then printf '{}' > "$AD_OUT"
+    elif [[ "$MODE" == uncovered ]]; then printf '{"busy_send":"not_covered"}' > "$AD_OUT"
+    else printf '{"busy_send":"covered"}' > "$AD_OUT"; fi
+}
+_scenario_tmux() {
+    fixture_tmux "$@" 2> "$HOME/tmux.err"
+}
+fixture_tmux() {
+    local server worker pane_state target='' arg previous='' n=0 sid='$4' pid=999999991 session_exists=0
+    read -r server < "$HOME/server" || :
+    [[ "$server" == live ]] || { printf 'no server running on /fixture/socket\\n' >&2; return 1; }
+    for arg in "$@"; do [[ "$previous" != -t ]] || target="$arg"; previous="$arg"; done
+    read -r worker < "$HOME/worker" || :
+    read -r pane_state < "$HOME/pane" || :
+    if [[ "$worker" != live ]]; then sid='$5'; fi
+    if [[ "$target" == '$4' && "$worker" == live || "$target" == '$5' && "$worker" != live && "$pane_state" == live \
+        || "$target" == '$9' && "$MODE" != last-session && "$MODE" != worker-ended-last ]]; then session_exists=1; fi
+    case "$1" in
+        list-sessions)
+            [[ "$worker" != live ]] || fixture_format "\${@: -1}" '$4' '%8' 999999991
+            if [[ "$worker" != live && "$pane_state" == live ]]; then fixture_format "\${@: -1}" '$5' '%8' 999999991; fi
+            [[ "$MODE" == last-session || "$MODE" == worker-ended-last ]] || fixture_format "\${@: -1}" '$9' '%9' 999999999 ;;
+        list-panes)
+            if [[ "$*" == *' -a '* ]]; then
+                read -r n < "$HOME/listings" || :; n=$((n + 1)); printf '%s' "$n" > "$HOME/listings"
+                if [[ "$MODE" == listing-error && "$n" -ge 2 || "$MODE" == survivor-listing-error && "$n" -ge 3 ]]; then printf 'connection refused\\n' >&2; return 1; fi
+                if [[ "$MODE" == worker-ended* && "$n" -ge 2 ]]; then
+                    printf 'gone' > "$HOME/worker"; printf 'gone' > "$HOME/pane"; worker=gone; pane_state=gone
+                    [[ "$MODE" == worker-ended-live ]] || printf 'gone' > "$HOME/life"
+                    if [[ "$MODE" == worker-ended-last ]]; then printf 'gone' > "$HOME/server"; printf 'no server running on /fixture/socket\\n' >&2; return 1; fi
+                fi
+                if [[ "$pane_state" == live && "$MODE" != no-pane ]]; then
+                    if [[ "$MODE" == shared-pid-changed && "$worker" != live || "$MODE" == prestop-pid-changed && "$n" -ge 2 ]]; then pid=999999997; fi
+                    fixture_format "\${@: -1}" "$sid" '%8' "$pid"
+                    if [[ "$MODE" == duplicate-pane || "$MODE" == duplicate-survivor && "$worker" != live ]]; then fixture_format "\${@: -1}" '$5' '%8' "$pid"; fi
+                fi
+                [[ "$MODE" == last-session || "$MODE" == worker-ended-last ]] || fixture_format "\${@: -1}" '$9' '%9' 999999999
+            else
+                (( session_exists )) || { printf "can't find session: %s\\n" "$target" >&2; return 1; }
+                if [[ "$target" == '$9' ]]; then fixture_format "\${@: -1}" '$9' '%9' 999999999
+                else fixture_format "\${@: -1}" "$target" '%8' 999999991; fi
+            fi ;;
+        show-options)
+            if [[ "$*" == *'-p '* ]]; then
+                [[ "$target" != '%8' || "$pane_state" == live ]] || return 0
+                [[ "$target" == '%8' || "$target" == '%9' && "$MODE" != last-session && "$MODE" != worker-ended-last ]] || return 0
+                fixture_pane_label "$target"
+            else
+                (( session_exists )) || return 0
+                fixture_owner "$target"
+            fi ;;
+        display-message)
+            if [[ "$target" == '%8' && "$pane_state" == live ]]; then
+                [[ "$MODE" != shared-pid-changed || "$worker" == live ]] || pid=999999997
+                fixture_format "\${@: -1}" "$sid" '%8' "$pid"
+            elif [[ "$target" == '%9' && "$MODE" != last-session && "$MODE" != worker-ended-last ]]; then fixture_format "\${@: -1}" '$9' '%9' 999999999
+            else fixture_format "\${@: -1}" '' '' ''; fi ;;
+        has-session|kill-session)
+            (( session_exists )) || { printf "can't find session: %s\\n" "$target" >&2; return 1; }
+            [[ "$1" == kill-session ]] || return 0
+            [[ "$target" == '$4' ]] || exit 9
+            printf 'gone' > "$HOME/worker"; printf 'session-ended:$4\\n' >> "$HOME/events"
+            case "$MODE" in shared-*|duplicate-survivor) : ;; *) printf 'gone' > "$HOME/pane"; printf 'gone' > "$HOME/life" ;; esac
+            [[ "$MODE" != last-session ]] || printf 'gone' > "$HOME/server" ;;
+        kill-pane)
+            [[ "$target" == '%8' && "$pane_state" == live ]] || { printf "can't find pane: %s\\n" "$target" >&2; return 1; }
+            printf 'gone' > "$HOME/pane"; printf 'gone' > "$HOME/life"; printf 'pane-ended\\n' >> "$HOME/events" ;;
+        *) exit 9 ;;
+    esac
+}
+fixture_format() {
+    local value="$1" owner label
+    owner=''; label=''
+    [[ -z "$2" ]] || owner="$(fixture_owner "$2")"
+    [[ -z "$3" ]] || label="$(fixture_pane_label "$3")"
+    value="\${value//'#{session_id}'/$2}"
+    value="\${value//'#{pane_id}'/$3}"
+    value="\${value//'#{pane_pid}'/$4}"
+    value="\${value//'#{@ad_owner}'/$owner}"
+    value="\${value//'#{@ad_pane}'/$label}"
+    value="\${value//[[:cntrl:]]/_}"
+    printf '%s\\n' "$value"
+}
+fixture_owner() {
+    if [[ "\${1:-}" == '$5' ]]; then printf 'ad1 %s $5 viewer %s' "$TOKEN" "$STORE"; return; fi
+    if [[ "\${1:-}" == '$9' && "$MODE" != no-pane ]]; then printf 'ad1 %s $9 other-worker %s' "$TOKEN" "$STORE"; return; fi
+    case "$MODE" in
+        label-mismatch) printf 'ad1 aaaaaaaaaaaaaaaa $4 fixture %s' "$STORE" ;;
+        absent-labels) : ;;
+        foreign-label) printf 'ad1 %s $4 fixture 1111111111111111' "$TOKEN" ;;
+        other-instance) printf 'ad1 %s $4 other-instance %s' "$TOKEN" "$STORE" ;;
+        no-pane) printf 'ad1 aaaaaaaaaaaaaaaa $9 fixture %s' "$STORE" ;;
+        *) printf 'ad1 %s $4 fixture %s' "$TOKEN" "$STORE" ;;
+    esac
+}
+fixture_pane_label() {
+    if [[ "\${1:-}" == '%9' ]]; then printf '%s %%9' "$TOKEN"; return; fi
+    local worker; read -r worker < "$HOME/worker" || :
+    if [[ "$MODE" == shared-foreign-label && "$worker" != live ]]; then printf '%s %%9' "$TOKEN"; return; fi
+    case "$MODE" in
+        label-mismatch) printf 'aaaaaaaaaaaaaaaa %%8' ;;
+        absent-labels) : ;;
+        other-pane-label) printf '%s %%9' "$TOKEN" ;;
+        *) printf '%s %%8' "$TOKEN" ;;
+    esac
+}
+_scenario_proc_starttime() {
+    local worker n; read -r worker < "$HOME/worker" || :; read -r n < "$HOME/listings" || :
+    if [[ "$MODE" == pid-reused || "$MODE" == shared-start-changed && "$worker" != live || "$MODE" == prestop-start-changed && "$n" -ge 2 ]]; then printf '11'
+    elif [[ "$1" == 999999991 ]]; then printf '10'; else printf '20'; fi
+}
+pid_alive() {
+    local life n
+    read -r life < "$HOME/life" || :
+    [[ "$life" == gone ]] || return 0
+    [[ "$MODE" != exit-timeout ]] || return 0
+    [[ "$1" == 999999992 ]] || return 1
+    read -r n < "$HOME/polls" || :; n=$((n + 1)); printf '%s' "$n" > "$HOME/polls"
+    (( n < 3 ))
+}
+_scenario_pid_gone() { ! pid_alive "$1"; }
+_scenario_delete_proc_snapshot() {
+    _SCENARIO_DELETE_OBS_KNOWN=1; _SCENARIO_DELETE_OBS_ALIVE=0
+    case "$1" in 999999991) _SCENARIO_DELETE_OBS_START=10 ;; 999999992) _SCENARIO_DELETE_OBS_START=20 ;; *) _SCENARIO_DELETE_OBS_START=30 ;; esac
+    if [[ "$MODE" == pid-reused && "$1" == 999999991 ]]; then _SCENARIO_DELETE_OBS_START=11; fi
+    _SCENARIO_DELETE_OBS_STATE=Z
+    if pid_alive "$1"; then _SCENARIO_DELETE_OBS_ALIVE=1; _SCENARIO_DELETE_OBS_STATE=S; fi
+    if [[ "$MODE" == pid-reused && "$1" == 999999991 ]]; then _SCENARIO_DELETE_OBS_ALIVE=1; _SCENARIO_DELETE_OBS_STATE=S; fi
+    _SCENARIO_DELETE_OBS_COMM=$'fixture ) worker\\nname'
+    _SCENARIO_DELETE_OBS_PPID=11; _SCENARIO_DELETE_OBS_PGID=12; _SCENARIO_DELETE_OBS_SID=13
+}
+ad_admin_capture() {
+    [[ "$*" == 'delete --instance-id fixture' ]] || exit 9
+    local life n; read -r life < "$HOME/life" || :
+    read -r n < "$HOME/deletes" || :; printf '%s' "$((n + 1))" > "$HOME/deletes"
+    printf 'delete:%s\\n' "$life" >> "$HOME/events"
+    AD_OUT="$HOME/delete.json"; AD_ERR="$HOME/delete.err"; AD_RC=0
+    if [[ "$life" == gone ]]; then
+        read -r n < "$HOME/polls" || :
+        (( n >= 3 )) || { printf '{"results":{"fixture":"ErrSpawnNotDeletable"}}' > "$AD_OUT"; return; }
+    fi
+    if [[ "$life" != gone && "$MODE" != uncovered && "$MODE" != old-release && "$MODE" != wrong-refusal ]]; then
+        printf '{"results":{"fixture":"ErrSpawnNotDeletable"}}' > "$AD_OUT"
+        if [[ "$MODE" == changed-row ]]; then printf '1' > "$HOME/revision"; fi
+    else printf '{"results":{"fixture":"ok"}}' > "$AD_OUT"; fi
+}
+# P3/P5: a gone target is not an error for reads, but is for actions/list -s.
+[[ "$(_scenario_tmux display-message -p -t %404 '#{pane_id} #{pane_pid}')" == ' ' ]] || exit 9
+[[ -z "$(_scenario_tmux show-options -qv -t '$404' @ad_owner)" ]] || exit 9
+[[ -z "$(_scenario_tmux show-options -p -qv -t %404 @ad_pane)" ]] || exit 9
+for verb in kill-pane kill-session has-session; do if _scenario_tmux "$verb" -t %404; then exit 9; fi; done
+if _scenario_tmux list-panes -s -t '$404' -F '#{pane_id}'; then exit 9; fi
+printf 'gone' > "$HOME/server"
+for verb in display-message show-options has-session kill-pane list-panes; do
+    if _scenario_tmux "$verb" -t %404; then exit 9; fi
+    [[ "$(_scenario_tmux_err)" == 'no server running on '* ]] || exit 9
+done
+printf 'live' > "$HOME/server"
+(ad_delete_unusable_row fixture)
+printf 'RESULT=%s\\n' "$?"
+while IFS= read -r event; do printf '%s\\n' "$event"; done < "$HOME/events"`, ['jq', 'tr'])
+    expect(output).toContain(`RESULT=${accepted ? 0 : 1}`)
+    if (accepted) {
+      expect(output).toContain(mode === 'already-exited' || mode === 'pid-reused' || mode.startsWith('worker-ended') ? 'delete:gone' : 'session-ended:$4')
+      if (mode === 'pid-reused' || mode.startsWith('worker-ended')) expect(output).not.toContain('session-ended:')
+      if (mode.startsWith('worker-ended')) expect(output).toContain('already gone before stop')
+      if (mode === 'shared-pane') expect(output).toContain('pane-ended')
+      else expect(output).not.toContain('pane-ended')
+      if (mode === 'label-mismatch' || mode === 'absent-labels') expect(output).toContain('label difference:')
+      expect(output).toContain('delete:gone')
+      if (mode === 'covered' || mode === 'shared-pane') expect(output).toContain('delete:live\nsession-ended:$4')
+      if (mode === 'uncovered' || mode === 'old-release') expect(output).not.toContain('delete:live')
+    } else if (['foreign-label', 'other-instance', 'other-pane-label', 'no-pane', 'duplicate-pane'].includes(mode)) {
+      expect(output).toContain(mode === 'no-pane' || mode === 'duplicate-pane' ? 'identity-matched session count' : 'foreign')
+      expect(output).not.toContain('poll-sleep')
+      expect(output).not.toContain('session-ended:')
+      expect(output).not.toContain('delete:')
+      if (mode === 'no-pane') {
+        expect(output).toContain('"session_id":"$9"')
+        expect(output).toContain('"pane_id":"%9"')
+        expect(output).toContain('"pane_pid":"999999999"')
+        expect(output).toContain('"owner":"ad1 aaaaaaaaaaaaaaaa $9 fixture fedcba9876543210"')
+      }
+    } else if (['shared-pid-changed', 'shared-start-changed', 'shared-foreign-label', 'duplicate-survivor', 'prestop-pid-changed', 'prestop-start-changed', 'listing-error', 'survivor-listing-error'].includes(mode)) {
+      expect(output).not.toContain('delete:gone')
+      expect(output).not.toContain('pane-ended')
+      if (mode.startsWith('prestop-') || mode === 'listing-error') expect(output).not.toContain('session-ended:')
+      expect(output).toContain(mode.includes('listing-error') ? 'could not list' : mode === 'duplicate-survivor' ? 'multiple' : mode === 'shared-foreign-label' ? 'foreign' : 'process identity changed')
+    } else if (mode === 'worker-ended-live') {
+      expect(output).toContain('already gone before stop')
+      expect(output).toContain('owned processes did not exit')
+      expect(output).toContain('session_ended=already_gone')
+      expect(output).not.toContain('session-ended:')
+      expect(output).not.toContain('delete:gone')
+    } else if (mode === 'exit-timeout') {
+      expect(output).toContain('owned processes did not exit')
+      expect(output).not.toContain('delete:gone')
+      expect(output).toContain('labelled_session=$4 session_ended=yes')
+      const blockers = output.split('\n').filter(line => line.startsWith('  blocking process: '))
+        .map(line => JSON.parse(line.slice('  blocking process: '.length)))
+      expect(blockers.map(blocker => blocker.source)).toEqual(['row pid', 'row pane_pid', 'launch fixture role helper', 'captured pane'])
+      for (const [index, blocker] of blockers.entries()) expect(blocker).toEqual({
+        source: blocker.source, pid: String(999999991 + index % 3),
+        recorded_start: String(10 + index % 3 * 10), observed_start: String(10 + index % 3 * 10),
+        state: 'S', comm: 'fixture ) worker\nname', ppid: '11', pgid: '12', sid: '13', namespace_match: 'not_recorded',
+      })
+    } else expect(output).toContain(mode === 'changed-row' ? 'changed the row' : 'ErrSpawnNotDeletable')
+  })
+  const reshimHelpers = ['_scenario_place', '_scenario_is_shim', '_scenario_check_shim_at', '_scenario_shim_over', 'install_ad_shim', 'install_ad_admin_shim', 'reshim_ad'].map(name => helper(name)).join('\n')
+  const versionId = 'a1'.repeat(32)
+  const reShimFixture = (versioned: boolean) => {
+    const root = join(home, 'scenario')
+    const adRoot = join(root, 'home/.config/agent-director')
+    const versionDir = join(adRoot, 'versions', versionId)
+    mkdirSync(versionDir, { recursive: true })
+    mkdirSync(join(adRoot, 'bin'))
+    mkdirSync(join(adRoot, 'admin'))
+    const shim = join(root, 'shim-source')
+    writeFileSync(shim, '# inert fixture shim\nexit 97\n', { mode: 0o755 })
+    writeFileSync(join(root, 'agent-director-unresponsive.json'), '{}')
+    symlinkSync(`versions/${versionId}`, join(adRoot, 'current'))
+    const entries = ['bin/agent-director', 'admin/agent-director-admin'].map(relative => {
+      const name = relative.split('/').at(-1)!
+      const target = join(versionDir, name)
+      const entry = join(adRoot, relative)
+      writeFileSync(target, `# inert ${name}\nexit 98\n`, { mode: 0o755 })
+      if (versioned) symlinkSync(`../current/${name}`, entry)
+      else copyFileSync(target, entry)
+      return { entry, target }
+    })
+    const code = `${reshimHelpers}
+require_ci_image() { :; }
+require_scenario_home() { :; }
+fail() { printf 'REFUSED: %s\\n' "$*"; exit 1; }
+SCENARIO_ROOT="$HOME/scenario"
+SCENARIO_AD_ROOT="$SCENARIO_ROOT/home/.config/agent-director"
+SCENARIO_AD_SHIM_SRC="$SCENARIO_ROOT/shim-source"
+SCENARIO_AD_SHIM_MARKER='# inert fixture shim'
+SCENARIO_FIXTURES="$SCENARIO_ROOT"
+(reshim_ad fixture)
+printf 'RESULT=%s' "$?"`
+    return { root, adRoot, versionDir, shim, entries, code }
+  }
+  const immutableFile = (path: string) => ({ bytes: readFileSync(path, 'utf8'), mode: lstatSync(path).mode, inode: lstatSync(path).ino })
+  const reshimTools = ['cp', 'chmod', 'mv', 'mktemp', 'dirname', 'realpath', 'grep']
+  test.each([true, false])('re-shim preserves installed bytes and immutable layout (versioned=%s)', versioned => {
+    const fixture = reShimFixture(versioned)
+    const before = fixture.entries.map(({ target }) => immutableFile(target))
+    const current = join(fixture.adRoot, 'current')
+    const currentInode = lstatSync(current).ino
+    expect(shell(fixture.code, reshimTools)).toBe('RESULT=0')
+    for (const [index, { entry, target }] of fixture.entries.entries()) {
+      expect(lstatSync(entry).isFile()).toBe(true)
+      expect(lstatSync(entry).isSymbolicLink()).toBe(false)
+      expect(readFileSync(entry, 'utf8')).toBe(readFileSync(fixture.shim, 'utf8'))
+      expect(lstatSync(`${entry}.real`).isFile()).toBe(true)
+      expect(lstatSync(`${entry}.real`).isSymbolicLink()).toBe(false)
+      expect(readFileSync(`${entry}.real`)).toEqual(readFileSync(target))
+      expect(immutableFile(target)).toEqual(before[index])
+    }
+    expect(readdirSync(fixture.versionDir).sort()).toEqual(['agent-director', 'agent-director-admin'])
+    expect(readlinkSync(current)).toBe(`versions/${versionId}`)
+    expect(lstatSync(current).ino).toBe(currentInode)
+  })
+  test.each(['runtime', 'admin'].flatMap(entry => [
+    ['dangling', 'dangling or unresolvable symlink'],
+    ['outside-version', 'outside the versioned install layout'],
+    ['shim', 'is the shim itself'],
+    ['outside-scenario', 'outside SCENARIO_ROOT'],
+    ['wrong-basename', 'basename does not match'],
+    ['not-executable', 'not a regular executable file'],
+    ['invalid-version', 'outside the versioned install layout'],
+  ].map(([mode, reason]) => [entry, mode, reason])))('re-shim refuses %s %s link without replacing it', (entryKind, mode, reason) => {
+    const fixture = reShimFixture(true)
+    const { entry, target } = fixture.entries[entryKind === 'runtime' ? 0 : 1]!
+    const name = entry.split('/').at(-1)!
+    let destination = target
+    if (mode === 'dangling') destination = join(fixture.adRoot, 'missing', name)
+    if (mode === 'outside-version') destination = join(fixture.adRoot, 'other', name)
+    if (mode === 'outside-scenario') destination = join(home, 'outside', name)
+    if (mode === 'wrong-basename') destination = join(fixture.versionDir, 'other-name')
+    if (mode === 'invalid-version') destination = join(fixture.adRoot, 'versions', 'A'.repeat(64), name)
+    if (destination !== target && mode !== 'dangling') {
+      mkdirSync(dirname(destination), { recursive: true })
+      copyFileSync(target, destination)
+    }
+    if (mode === 'shim') copyFileSync(fixture.shim, destination)
+    if (mode === 'not-executable') chmodSync(destination, 0o644)
+    rmSync(entry)
+    symlinkSync(destination, entry)
+    const before = mode === 'dangling' ? undefined : immutableFile(destination)
+    const output = shell(fixture.code, reshimTools)
+    expect(output).toContain(reason!)
+    expect(output).toContain('RESULT=1')
+    expect(lstatSync(entry).isSymbolicLink()).toBe(true)
+    expect(readlinkSync(entry)).toBe(destination)
+    expect(existsSync(`${entry}.real`)).toBe(false)
+    if (before) expect(immutableFile(destination)).toEqual(before)
+  })
   const fixturePrelude = `${shimHelpers}
 ${helper('expect_fails_in_home', selfCheck)}
 require_ci_image() { :; }
@@ -2178,6 +2686,86 @@ SCENARIO_AD_SHIM_SRC="$HOME/shim-source"
 SCENARIO_RELEASE_BIN="$HOME/inert-binary"
 printf '%s\\n' "$SCENARIO_AD_SHIM_MARKER" 'exit 97' > "$SCENARIO_AD_SHIM_SRC"
 printf '%s\\n' 'exit 98' > "$SCENARIO_RELEASE_BIN"`
+  test('versioned re-shim self-check uses an alternate HOME for both entries', () => {
+    const output = shell(`${fixturePrelude}
+${reshimHelpers}
+${helper('check_ad_admin_shim')}
+${helper('leg_versioned_reshim', selfCheck)}
+SCENARIO_RELEASE_ADMIN="$HOME/inert-admin"
+SCENARIO_FIXTURES="$HOME"
+printf '%s\\n' 'exit 96' > "$SCENARIO_RELEASE_ADMIN"
+printf '{}' > "$HOME/agent-director-unresponsive.json"
+_scenario_ad_contract release
+original_root="$SCENARIO_AD_ROOT"
+leg_versioned_reshim
+[[ "$SCENARIO_AD_ROOT" == "$original_root" ]] || exit 2
+printf 'RESULT=0'`, [...reshimTools, 'mkdir', 'ln', 'cmp', 'readlink'])
+    expect(output).toBe('RESULT=0')
+  })
+  test.each(['versioned', 'regular', 'legacy', 'invalid-version', 'unrelated-root', 'bare'])('stub stop line finds the shim log for %s hook paths', mode => {
+    const relativeRoot = 'scenario space/home/.config/agent-director'
+    const relativeBin = mode === 'versioned' ? `${relativeRoot}/versions/${versionId}/agent-director`
+      : mode === 'invalid-version' ? `${relativeRoot}/versions/${'A'.repeat(64)}/agent-director`
+      : mode === 'unrelated-root' ? `scenario/other/versions/${versionId}/agent-director`
+      : mode === 'legacy' ? 'scenario/home/.agent-director/bin/agent-director.real'
+      : mode === 'bare' ? 'agent-director' : `${relativeRoot}/bin/agent-director.real`
+    const relativeLog = mode === 'versioned' ? `${relativeRoot}/bin/agent-director-shim.log`
+      : `${dirname(relativeBin)}/agent-director-shim.log`
+    const log = join(home, relativeLog)
+    mkdirSync(dirname(log), { recursive: true })
+    writeFileSync(log, '')
+    shell(`${helper('write_stop_line', worker)}
+STATUS_BIN=${mode === 'bare' ? 'agent-director' : `"$HOME/${relativeBin}"`}
+write_stop_line fixture-instance fixture-reason 2> "$HOME/fallback.log"`)
+    const actual = readFileSync(mode === 'bare' ? join(home, 'fallback.log') : log, 'utf8')
+    expect(actual).toMatch(/^stop\t[^\n]+\n$/)
+    expect(actual.split('\t')).toHaveLength(6)
+    expect(actual).toContain('fixture-instance: fixture-reason')
+    if (mode === 'bare') expect(readFileSync(log, 'utf8')).toBe('')
+    else expect(readFileSync(join(home, 'fallback.log'), 'utf8')).toBe('')
+    assertNoLeak(actual)
+  })
+  test.each([
+    ['colocated', true], ['legacy', true], ['versioned', true],
+    ['foreign-root', false], ['uppercase-version', false], ['short-version', false],
+    ['nested-version', false], ['wrong-name', false], ['version-directory-log', false],
+    ['wrong-log-name', false], ['bare-command', false], ['missing-args', false],
+  ] as const)('re-fire hold accepts only hook paths mapping to its shim log: %s', (mode, accepted) => {
+    const root = join(home, 'scenario home/.config/agent-director')
+    let bin = `${root}/bin/agent-director.real`
+    let log = `${root}/bin/agent-director-shim.log`
+    if (mode === 'legacy') { bin = `${home}/scenario/.agent-director/bin/agent-director.real`; log = `${dirname(bin)}/agent-director-shim.log` }
+    if (['versioned', 'version-directory-log'].includes(mode)) bin = `${root}/versions/${versionId}/agent-director`
+    if (mode === 'foreign-root') bin = `${home}/other/.config/agent-director/versions/${versionId}/agent-director`
+    if (mode === 'uppercase-version') bin = `${root}/versions/${'A'.repeat(64)}/agent-director`
+    if (mode === 'short-version') bin = `${root}/versions/${versionId.slice(1)}/agent-director`
+    if (mode === 'nested-version') bin = `${root}/versions/${versionId}/nested/agent-director`
+    if (mode === 'wrong-name') bin = `${root}/versions/${versionId}/agent-director-admin`
+    if (mode === 'version-directory-log') log = `${dirname(bin)}/agent-director-shim.log`
+    if (mode === 'wrong-log-name') log = `${root}/bin/other.log`
+    if (mode === 'bare-command') bin = 'agent-director'
+    const settings = { hooks: { SessionStart: [{ hooks: [{ command: bin, ...(mode === 'missing-args' ? {} : { args: ['hook'] }) }] }] } }
+    const output = shell(`${helper('leg_refire_hold', selfCheck)}
+SCENARIO_AD_ROOT="$HOME/no-install"
+SCENARIO_AD_SHIM_LOG="${log}"
+FIXTURE_SETTINGS='${JSON.stringify(settings)}'
+REFIRE_GRACE_S=60
+REFIRE_PERIOD_S=2
+REFIRE_ID=fixture-instance
+line_count() { printf '0'; }
+cscb_ad_count() { printf '0'; }
+hold_row() { HELD_PID=123; HELD_LS=1; HELD_LAUNCH=fixture; HELD_SETTINGS="$FIXTURE_SETTINGS"; }
+seconds_plus() { printf '0'; }
+sleep() { :; }
+stub_running() { :; }
+trail_read() { :; }
+expect_row_state() { [[ "$*" == 're-fire hold fixture-instance pending' ]] || exit 9; printf 'CHECKED\\n'; }
+fail() { printf 'REFUSED: %s\\n' "$*"; exit 1; }
+(leg_refire_hold)
+printf 'RESULT=%s' "$?"`, ['jq'])
+    expect(output).toContain(accepted ? 'CHECKED\nRESULT=0' : 'RESULT=1')
+    if (!accepted) expect(output).toContain(mode === 'missing-args' ? 'not exec form' : 'SessionStart hook names')
+  })
   test('shim self-check checks and rejects corruption in its alternate HOME', () => {
     const output = shell(`${fixturePrelude}
 ${helper('leg_shim_check', selfCheck)}
@@ -3636,6 +4224,206 @@ test('test29 restart authority assertion accepts fresh inventory but detects cha
 
 // Execute only extracted shell declarations with inert AD/receipt/Slack stubs.
 // These controls never source a scenario, start a native agent or grant readiness.
+describe('test-34 compaction trigger by coverage', () => {
+  const integration = join(import.meta.dir, 'integration')
+  const scenario = readFileSync(join(integration, 'test-34-fmk-real-compact.sh'), 'utf8')
+  const helpers = readFileSync(join(integration, 'lib/real-scenario.sh'), 'utf8')
+  const shell = readFileSync(join(integration, 'lib/scenario.sh'), 'utf8')
+  let home: string
+  beforeEach(() => { home = mkdtempSync(join(tmpdir(), 'cscb-compact-wiring-')) })
+  afterEach(() => { rmSync(home, { recursive: true, force: true }) })
+  const declaration = (source: string, name: string) => {
+    const block = source.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'm'))?.[0]
+    if (!block) throw new Error(`Missing shell helper ${name}`)
+    return block
+  }
+  const run = (code: string) => spawnSync('/bin/bash', ['--noprofile', '--norc', '-c', `set -euo pipefail\n${code}`, 'control', home], {
+    encoding: 'utf8', timeout: 5000, env: hostSafeChildEnv(home),
+  })
+  const phase = (source: string) => {
+    const begin = source.indexOf('\nreal_wait_idle "${REAL_KEY}"\n')
+    if (begin < 0) throw new Error('Missing compact phase')
+    return source.slice(begin)
+  }
+  const branch = (source: string, coverage?: string, proof = true) => run(`
+SCENARIO_ROOT="$1"; REAL_KEY=alpha; REAL_LABEL=alpha; TEST_NAME=compact
+real_wait_idle() { :; }
+real_instance() { printf 'cscb_alpha'; }
+real_ad() {
+    if [[ "$1" == get ]]; then printf '%s' '${JSON.stringify({ session_id: 'session', ...(coverage === undefined ? {} : { busy_send: coverage }) })}';
+    else printf 'ad:%s\\n' "$*" >> "$SCENARIO_ROOT/ad.calls"; fi
+}
+_real_session_starts() { printf '1'; }
+real_type_agent_command() { printf 'typed:%s:%s\\n' "$1" "$2"; }
+real_wait_compact() { printf 'proof:%s:%s:%s\\n' "$1" "$2" "$3"; ${proof ? ':' : 'return 1'}; }
+real_dm() { printf 'dm:%s\\n' "$2"; }
+real_wait_delivery() { printf 'delivery:%s\\n' "$2"; }
+case_assert() { printf 'assert:%s\\n' "$1"; }
+real_finish() { printf 'finish:%s\\n' "$1"; }
+fail() { printf '%s\\n' "$*" >&2; exit 1; }
+${phase(source)}
+`)
+  const afterProof = ['dm:during compact 1', 'dm:during compact 2', 'dm:during compact 3', 'delivery:4', 'assert:launches', 'finish:alpha', 'PASS: compact', ''].join('\n')
+  test('disables automatic reply reminders before starting the scenario', () => {
+    const configured = scenario.match(/^real_write_config(?: .*)?$/m)?.[0]
+    expect(configured).toBe(`real_write_config '{"stop_hook_bootstrap":false}'`)
+    expect(scenario.indexOf(configured!)).toBeLessThan(scenario.indexOf('start_server --live'))
+  })
+  test.each(['covered', 'not_covered', undefined])('routes %s and proves compaction before all three original DMs', coverage => {
+    const result = branch(scenario, coverage)
+    expect(result.status).toBe(0)
+    // The legacy call redirects stdout; its exact bytes are also pinned below.
+    expect(result.stdout).toBe((coverage === 'covered' ? 'typed:alpha:/compact\n' : '') + 'proof:alpha:session:1\n' + afterProof)
+    const calls = join(home, 'ad.calls')
+    expect(existsSync(calls) ? readFileSync(calls, 'utf8') : '').toBe(coverage === 'covered' ? '' : 'ad:send-keys --instance-id cscb_alpha --text /compact\n')
+    expect(scenario).toContain(`real_ad send-keys --instance-id "$(real_instance "\${REAL_KEY}")" --text '/compact' >/dev/null`)
+  })
+  test('unknown coverage fails and missing compaction proof admits no DM', () => {
+    expect(branch(scenario, 'future').status).not.toBe(0)
+    expect(branch(scenario, 'future').stdout).toBe('')
+    const blocked = branch(scenario, 'covered', false)
+    expect(blocked.status).not.toBe(0)
+    expect(blocked.stdout).toBe('typed:alpha:/compact\nproof:alpha:session:1\n')
+  })
+  test.each(['drop covered', 'drop legacy', 'covered AD command'])('branch controls detect %s', mutation => {
+    let changed = scenario
+    if (mutation === 'drop covered') changed = changed.replace('\ncovered)', '\nremoved)')
+    if (mutation === 'drop legacy') changed = changed.replace('not_covered)', 'removed)')
+    if (mutation === 'covered AD command') changed = changed.replace('real_type_agent_command "${REAL_KEY}" /compact', "real_ad send-keys --instance-id cscb_alpha --text /compact")
+    expect(changed).not.toBe(scenario)
+    const result = branch(changed, mutation === 'drop legacy' ? 'not_covered' : 'covered')
+    if (mutation === 'covered AD command') {
+      expect(result.stdout).not.toStartWith('typed:alpha:/compact\n')
+      expect(readFileSync(join(home, 'ad.calls'), 'utf8')).toContain('--text /compact')
+    }
+    else expect(result.status).not.toBe(0)
+  })
+  const idleRow = () => ({ instance_id: 'cscb_alpha', session_id: 'session', busy_send: 'covered', state: 'waiting',
+    tmux_session_name: 'cscb_alpha', tmux_socket: `${home}/tmux/default`,
+    delivery: { held_count: 0, handover_count: 0, awaiting_turn_start: 0, startup_wait: null },
+    confirmations: { state: { status: 'confirmed', confirmed_at: '2026-12-02T00:00:00Z', source: 'agent_event', reason: null } },
+  })
+  const typeLine = (fault = '', source = helpers) => {
+    const row = idleRow()
+    if (fault === 'no confirmations') Reflect.deleteProperty(row, 'confirmations')
+    if (fault === 'foreign socket') row.tmux_socket = '/foreign/default'
+    if (fault === 'working') row.state = 'working'
+    if (fault === 'wrong instance') row.instance_id = 'foreign'
+    for (const key of ['held_count', 'handover_count', 'awaiting_turn_start'] as const) if (fault === key) row.delivery[key] = 1
+    if (fault === 'startup_wait') Object.assign(row.delivery, { startup_wait: { reason: 'starting' } })
+    if (fault.startsWith('confirmation:')) row.confirmations.state.status = fault.split(':')[1]!
+    if (fault === 'confirmation time') row.confirmations.state.confirmed_at = ''
+    writeFileSync(join(home, 'row.json'), JSON.stringify(row))
+    return run(`
+SCENARIO_ROOT="$1"; SCENARIO_FMK=1; TMUX_TMPDIR="$1/tmux"; unset TMUX
+SCENARIO_REAL_TMUX=control_tmux; REAL_COMPACT_WAIT_S=1
+${fault === 'TMUX_TMPDIR' ? 'TMUX_TMPDIR=/foreign' : ''}
+${fault === 'TMUX' ? 'TMUX=/foreign,1,1' : fault === 'empty TMUX' ? "TMUX=''" : ''}
+require_ci_image() { :; }; require_scenario_home() { :; }
+fail() { printf '%s\\n' "$*" >&2; exit 1; }
+real_instance() { printf cscb_alpha; }
+real_ad() { cat "$SCENARIO_ROOT/row.json"; }
+wait_until() { shift 2; "$@" || "$@" || fail undrained; }
+ad_store_id() { printf '1111111111111111'; }
+control_tmux() {
+    printf '%s\\n' "$*" >> "$SCENARIO_ROOT/tmux.calls"
+    case " $* " in
+        *' display-message '*) printf '%s/tmux/default\\n' "$SCENARIO_ROOT" ;;
+        *' list-sessions '*) printf '$7 cscb_alpha\\n' ;;
+        *' show-options '*) printf 'ad1 0123456789abcdef $7 ${fault === 'owner instance' ? 'foreign' : 'cscb_alpha'} ${fault === 'owner store' ? '2222222222222222' : '1111111111111111'}${fault === 'owner extra' ? ' extra' : ''}\\n' ;;
+        *' list-panes '*) printf '%s\\n' '%8 ${fault === 'pane token' ? 'bad' : '0123456789abcdef'} ${fault === 'pane id' ? '%9' : '%8'}' ;;
+    esac
+}
+${declaration(shell, '_scenario_tmux_check')}
+${declaration(source, '_real_agent_command_ready')}
+${declaration(source, 'real_type_agent_command')}
+real_type_agent_command alpha ${fault === 'blank' ? "'   '" : fault === 'control' ? "$'/compact\\nmore'" : "'/compact'"}
+`)
+  }
+  test('types literal /compact and Enter only into the owned pane on the scenario socket', () => {
+    const result = typeLine()
+    expect(result.stderr).toBe('')
+    expect(result.status).toBe(0)
+    const calls = readFileSync(join(home, 'tmux.calls'), 'utf8')
+    expect(calls).toContain('send-keys -t %8 -l -- /compact\n')
+    expect(calls).toContain('send-keys -t %8 Enter\n')
+    expect(calls).not.toMatch(/capture|read-pane/)
+    expect(declaration(helpers, 'real_type_agent_command')).not.toMatch(/capture-pane|read-pane/)
+  })
+  test('permits an otherwise drained row when the optional confirmations field is absent', () => {
+    expect(typeLine('no confirmations').status).toBe(0)
+    expect(readFileSync(join(home, 'tmux.calls'), 'utf8')).toContain('send-keys -t %8 Enter')
+  })
+  test.each(['TMUX_TMPDIR', 'TMUX', 'empty TMUX', 'foreign socket', 'owner instance', 'owner store', 'owner extra', 'pane token', 'pane id',
+    'blank', 'control', 'working', 'wrong instance', 'held_count', 'handover_count', 'awaiting_turn_start', 'startup_wait',
+    'confirmation:pending', 'confirmation:unknown', 'confirmation:not_confirmed', 'confirmation time'])('refuses %s without typing', fault => {
+    expect(typeLine(fault).status).not.toBe(0)
+    const path = join(home, 'tmux.calls')
+    expect(existsSync(path) ? readFileSync(path, 'utf8') : '').not.toContain('send-keys')
+  })
+  test('mutation removing the drained wait exposes the unsafe send', () => {
+    const changed = helpers.replace(/wait_until "\$\{REAL_COMPACT_WAIT_S\}"[^\n]*\n\s*_real_agent_command_ready[^\n]*/, 'real_ad get --instance-id "${instance}" > "${row}"')
+    expect(changed).not.toBe(helpers)
+    expect(typeLine('held_count', changed).status).toBe(0)
+    expect(readFileSync(join(home, 'tmux.calls'), 'utf8')).toContain('send-keys')
+  })
+  test('compact hook is installed only in the scenario settings and logs its JSON payload', () => {
+    const result = run(`
+SCENARIO_ROOT="$1"; HOME="$1/home"; mkdir -p "$HOME/.claude"
+printf '{"permissions":{"allow":["existing"]},"hooks":{"Stop":[{"matcher":"kept"}]}}' > "$HOME/.claude/settings.json"
+require_scenario_home() { :; }
+fail() { exit 1; }
+${declaration(helpers, 'real_install_compact_hook')}
+real_install_compact_hook
+printf '%s\\n' "$REAL_COMPACT_PROOF"
+`)
+    expect(result.status).toBe(0)
+    const settings = JSON.parse(readFileSync(join(home, 'home/.claude/settings.json'), 'utf8'))
+    expect(settings.permissions.allow).toEqual(['existing'])
+    expect(settings.hooks.Stop).toEqual([{ matcher: 'kept' }])
+    expect(settings.hooks.SessionStart[0].matcher).toBe('compact')
+    const payload = { source: 'compact', session_id: 'session', hook_event_name: 'SessionStart' }
+    const hook = spawnSync('/bin/bash', ['-c', settings.hooks.SessionStart[0].hooks[0].command], {
+      input: JSON.stringify(payload), encoding: 'utf8', timeout: 5000, env: hostSafeChildEnv(home),
+    })
+    expect(hook.status).toBe(0)
+    expect(JSON.parse(readFileSync(result.stdout.trim(), 'utf8'))).toEqual(payload)
+    expect(scenario.indexOf('real_install_compact_hook')).toBeGreaterThan(scenario.indexOf('real_prepare'))
+    expect(scenario.indexOf('real_install_compact_hook')).toBeLessThan(scenario.indexOf('start_server --live'))
+  })
+  test.each(['complete', 'missing', 'wrong source', 'wrong session', 'AD not reached'])('compaction proof: %s', fault => {
+    writeFileSync(join(home, 'proof.jsonl'), fault === 'missing' ? '' : JSON.stringify({ source: fault === 'wrong source' ? 'startup' : 'compact', session_id: fault === 'wrong session' ? 'foreign' : 'session' }) + '\n')
+    const result = run(`
+REAL_COMPACT_PROOF="$1/proof.jsonl"; REAL_COMPACT_WAIT_S=1
+fail() { exit 1; }
+wait_until() { shift 2; "$@" || fail no-proof; }
+real_instance() { printf cscb_alpha; }
+ad_trail_events() { printf '%s\\n' '${JSON.stringify({ event_name: 'SessionStart', session_id: 'session', upsert_outcome: 'updated' })}'; ${fault === 'AD not reached' ? ':' : "printf '%s\\n' '{\"event_name\":\"SessionStart\",\"session_id\":\"session\",\"upsert_outcome\":\"updated\"}'"}; }
+${declaration(helpers, '_real_session_starts')}
+${declaration(helpers, '_real_compact_observed')}
+${declaration(helpers, 'real_wait_compact')}
+real_wait_compact alpha session 1
+`)
+    expect(result.status === 0).toBe(fault === 'complete')
+  })
+  const unsafeCommands = (source: string) => {
+    let legacy = false
+    return source.split('\n').filter(line => {
+      if (/^\s*not_covered\)/.test(line)) legacy = true
+      else if (/^\s*(;;|esac|covered\))/.test(line)) legacy = false
+      return /^\s*real_ad\s+send-keys\b/.test(line) && /--text\s+['"]?\s*[\/!]/.test(line) && !legacy
+    })
+  }
+  test('all integration scripts keep raw slash/bang AD sends within not_covered branches', () => {
+    for (const name of readdirSync(integration).filter(name => name.endsWith('.sh'))) {
+      expect(unsafeCommands(readFileSync(join(integration, name), 'utf8'))).toEqual([])
+    }
+    expect(unsafeCommands("real_ad send-keys --text '/compact'")).toHaveLength(1)
+    expect(unsafeCommands('real_ad send-keys --text "!command"')).toHaveLength(1)
+    expect(unsafeCommands("not_covered)\nreal_ad send-keys --text '/compact'\n;;")).toEqual([])
+  })
+})
+
 describe('latency admission wiring', () => {
   const realScenario = readFileSync(join(import.meta.dir, 'integration/lib/real-scenario.sh'), 'utf8')
   const orderScenario = readFileSync(join(import.meta.dir, 'integration/test-32-fmk-real-order.sh'), 'utf8')

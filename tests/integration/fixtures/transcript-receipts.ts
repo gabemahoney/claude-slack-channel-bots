@@ -200,17 +200,25 @@ function argument(words: readonly string[], flag: string): string | undefined {
   const index = words.indexOf(flag)
   return index >= 0 ? words[index + 1] : words.find(w => w.startsWith(flag + '='))?.slice(flag.length + 1)
 }
+/** The command in the shim's unchanged argv, after AD's four global options.
+ * Matches argv.ts GLOBAL_FLAGS and agent-director-shim.sh's prefix reader;
+ * never treats a global option's value as a verb or a verb argument. */
+export function shimCommand(words: readonly string[]): { verb: string | undefined; args: string[] } {
+  let at = 0
+  while (['--store-path', '--home', '--tmux-command', '--create-if-missing'].some(flag => words[at] === flag || words[at]?.startsWith(flag + '='))) {
+    at += words[at]!.includes('=') ? 1 : 2
+  }
+  return { verb: words[at], args: words.slice(at + 1) }
+}
 export function shimSends(log: string): ShimSend[] {
   return log.split('\n').filter(Boolean).flatMap(line => {
     const fields = line.split('\t')
     if (fields[0] !== 'call') return []
     if (fields.length !== 6) throw new Error('Malformed shim record')
     const words = shimWords(fields[5]!)
-    let verb = 0
-    while (['--store-path', '--home', '--tmux-command', '--create-if-missing'].some(flag => words[verb] === flag || words[verb]?.startsWith(flag + '='))) verb += words[verb]!.includes('=') ? 1 : 2
-    const text = argument(words, '--text')
-    if (words[verb] !== 'send-keys' || text === undefined) return []
-    return [{ at: Number(fields[1]) * 1000, text, words, instanceId: argument(words, '--instance-id') }]
+    const command = shimCommand(words), text = argument(command.args, '--text')
+    if (command.verb !== 'send-keys' || text === undefined) return []
+    return [{ at: Number(fields[1]) * 1000, text, words, instanceId: argument(command.args, '--instance-id') }]
   })
 }
 /** Session ownership comes from this persona's durable attempts and engine

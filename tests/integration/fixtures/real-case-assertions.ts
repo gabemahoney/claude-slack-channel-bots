@@ -2,7 +2,7 @@
 import { existsSync, readFileSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { GetResult } from 'agent-director'
-import { auditReceipts, captureReceiptJournal, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, readShimLog, receiptJournal, receiptsRecord, shimWords, transcriptFiles, workloadItem, workloadItems } from './transcript-receipts.ts'
+import { auditReceipts, captureReceiptJournal, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, readShimLog, receiptJournal, receiptsRecord, shimWords, shimCommand, transcriptFiles, workloadItem, workloadItems } from './transcript-receipts.ts'
 import { assertBusyProof, emitBusyProofFailure, pollBusyProof, type BusyProofSnapshot } from './busy-proof.ts'
 function check(value: unknown, reason: string): asserts value { if (!value) throw new Error(reason) }
 /** Exit status for a case whose complete receipt audit does not pass yet; its
@@ -13,16 +13,25 @@ const RECEIPTS_PENDING_EXIT = 75
 class ReceiptsPending extends Error {}
 type KeyCall = { at: number; words: string[]; pid?: string; ppid?: string }
 function callArgument(call: KeyCall, flag: string): string | undefined {
-  const at = call.words.indexOf(flag)
-  return at >= 0 ? call.words[at + 1] : call.words.find(word => word.startsWith(flag + '='))?.slice(flag.length + 1)
+  const { args } = shimCommand(call.words), at = args.indexOf(flag)
+  return at >= 0 ? args[at + 1] : args.find(word => word.startsWith(flag + '='))?.slice(flag.length + 1)
+}
+/** Native busy-send booleans use =true; conditional pause/reuse use a bare
+ * flag. Ambiguous, false or unknown values cannot prove either operation. */
+function trueCallFlag(call: KeyCall, flag: string): boolean {
+  const { args } = shimCommand(call.words)
+  const entries = args.flatMap((word, at) => word === flag || word.startsWith(flag + '=') ? [{ word, at }] : [])
+  if (entries.length !== 1) return false
+  const { word, at } = entries[0]!
+  return word === flag + '=true' || (word === flag && (args[at + 1] === undefined || args[at + 1]!.startsWith('--')))
 }
 /** Bind a consumed fault to the actual covered send and its
  * pre-existing durable intent. No native screen or inferred state. */
 export function assertCoveredSendFault(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string, action = 'unknown-typed') {
-  const fault = faults.find(f => f.words[0] === 'send-keys' && f.words[1] === 'send_mode=wait_turn'
+  const fault = faults.find(f => shimCommand(f.words).verb === 'send-keys' && f.words[1] === 'send_mode=wait_turn'
     && f.words[2] === action && Number(f.words[3]) > 0 && f.pid)
   check(fault, 'covered send reply fault not consumed')
-  const send = calls.find(c => c.pid === fault.pid && c.at <= fault.at && c.words.includes('send-keys')
+  const send = calls.find(c => c.pid === fault.pid && c.at <= fault.at && shimCommand(c.words).verb === 'send-keys'
     && callArgument(c, '--instance-id') === instance && callArgument(c, '--send-mode') === 'wait_turn')
   check(send, 'covered reply fault has no matching send call')
   const intent = journal.find(r => r.kind === 'submitted' && r.instance_id === instance
@@ -55,7 +64,7 @@ function pairMatches(call: KeyCall, intent: any) {
     && callArgument(call, '--delivery-request-id') === intent.delivery_request_id
 }
 function assertOneCoveredSend(calls: KeyCall[], instance: string, intent: any, text: string) {
-  const sends = calls.filter(c => c.words.includes('send-keys') && callArgument(c, '--instance-id') === instance)
+  const sends = calls.filter(c => shimCommand(c.words).verb === 'send-keys' && callArgument(c, '--instance-id') === instance)
   check(sends.filter(c => callArgument(c, '--text') === text || pairMatches(c, intent)).length === 1,
     'covered pair or fixed text was resent')
   check(!sends.some(c => c.at >= intent.at && (c.words.includes('--key') || c.words.includes('--no-enter'))),
@@ -70,7 +79,7 @@ export function assertCoveredCrash(journal: any[], calls: KeyCall[], faults: Key
   const { fault, send, intent, text } = assertCoveredSendFault(journal, calls, faults, instance, 'delay=10000')
   check(Number.isFinite(restart) && restart > fault.at, 'crash proof lacks a post-fault restart boundary')
   check(send.ppid && calls.some(c => c.at >= restart && c.ppid && c.ppid !== send.ppid
-    && c.words.includes('get-delivery') && pairMatches(c, intent)),
+    && shimCommand(c.words).verb === 'get-delivery' && pairMatches(c, intent)),
     'covered crash has no post-restart pair lookup')
   assertOneCoveredSend(calls, instance, intent, text)
   assertCoveredReceipt(journal, intent)
@@ -102,7 +111,7 @@ export function assertCoveredRefusals(journal: any[], calls: KeyCall[], faults: 
     } else {
       check(refusal.length === 0, 'covered final intent was refused')
       const text = journal.find(r => r.kind === 'fixed' && r.seq === seq)?.parts?.[intent.part-1]
-      check(calls.filter(c => c.words.includes('send-keys') && callArgument(c,'--instance-id') === instance && pairMatches(c,intent)
+      check(calls.filter(c => shimCommand(c.words).verb === 'send-keys' && callArgument(c,'--instance-id') === instance && pairMatches(c,intent)
         && callArgument(c,'--text') === text && callArgument(c,'--send-mode') === 'wait_turn').length === 1,
         'covered final intent lacks exactly one accepted send')
       assertCoveredReceipt(journal,intent)
@@ -122,13 +131,13 @@ export function assertCoveredReset(journal: any[], waiting: LaunchObservation[],
 export function assertCoveredHoldWindow(calls: KeyCall[], instance: string, hold: number, duration: number) {
   check(Number.isFinite(hold) && duration > 0, 'invalid covered hold window')
   check(!calls.some(c => c.at >= hold && c.at < hold+duration && callArgument(c,'--instance-id') === instance
-    && (c.words.includes('pause') || c.words.includes('resume'))), 'covered reconnect occurred inside delivery hold')
+    && ['pause', 'resume'].includes(shimCommand(c.words).verb!)), 'covered reconnect occurred inside delivery hold')
 }
 
 export function assertCoveredHold(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string, seq: number, notices: any[], key: string, contracts: Pick<CoveredProofContracts, 'lookupRetryMs' | 'postedBlockedNotice'>) {
   const {fault,intent,text} = assertCoveredSendFault(journal,calls,faults,instance,'unknown-untyped')
   check(intent.seq === seq, 'covered hold fault belongs to another item')
-  const lookups = calls.filter(c=>c.at >= fault.at && c.words.includes('get-delivery') && pairMatches(c,intent)).sort((a,b)=>a.at-b.at)
+  const lookups = calls.filter(c=>c.at >= fault.at && shimCommand(c.words).verb === 'get-delivery' && pairMatches(c,intent)).sort((a,b)=>a.at-b.at)
   let boundary=lookups[0]?.at??Infinity, cycles=0
   for(const lookup of lookups.slice(1)) if(lookup.at-boundary >= contracts.lookupRetryMs) { boundary=lookup.at; cycles++ }
   check(cycles>=2, 'covered hold needs initial lookup and two retry cycles')
@@ -144,10 +153,10 @@ export function assertCoveredHold(journal: any[], calls: KeyCall[], faults: KeyC
 }
 export function assertCoveredLostReply(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string) {
   const { fault, send, intent, text } = assertCoveredSendFault(journal, calls, faults, instance)
-  check(calls.some(c => c.at >= fault.at && c.words.includes('get-delivery')
+  check(calls.some(c => c.at >= fault.at && shimCommand(c.words).verb === 'get-delivery'
     && callArgument(c, '--caller-uuid') === intent.caller_uuid && callArgument(c, '--delivery-request-id') === intent.delivery_request_id),
     'covered lost reply was not recovered by pair lookup')
-  const sends = calls.filter(c => c.words.includes('send-keys') && callArgument(c, '--instance-id') === instance)
+  const sends = calls.filter(c => shimCommand(c.words).verb === 'send-keys' && callArgument(c, '--instance-id') === instance)
   check(sends.filter(c => callArgument(c, '--text') === text ||
     (callArgument(c, '--caller-uuid') === intent.caller_uuid && callArgument(c, '--delivery-request-id') === intent.delivery_request_id)).length === 1,
     'covered lost reply was resent')
@@ -357,7 +366,7 @@ export function assertResetKeyRecovery(journal: any[], calls: KeyCall[], faults:
   check(normalEnter && normalEnter.at - firstKey.at >= 500, 'reset text lacks its guarded delayed Enter')
   check(faults.some(fault => fault.at >= firstKey.at && fault.at < normalEnter.at
     && !!fault.pid && fault.pid === firstKey.pid
-    && fault.words[0] === 'send-keys' && fault.words[1] === 'no_enter' && fault.words[2] === 'swallow'),
+    && shimCommand(fault.words).verb === 'send-keys' && fault.words[1] === 'no_enter' && fault.words[2] === 'swallow'),
     'reset first retype was not swallowed by the injected text fault')
   const stages = [first.at - initialKey.at, recovery.at - normalEnter.at, second.at - recoveryKeyCall.at]
   for (const [n, elapsed] of stages.entries()) {
@@ -369,7 +378,17 @@ export function assertResetKeyRecovery(journal: any[], calls: KeyCall[], faults:
   return { session: initial.session_id, stages, sends: newer.map(record => ({ kind: record.send_kind, at: record.at })) }
 }
 
-const isTypedReconnect = (call: KeyCall) => call.words.includes('send-keys') && call.words.some(word => word.startsWith('/mcp reconnect'))
+const isTypedReconnect = (call: KeyCall) => shimCommand(call.words).verb === 'send-keys' && callArgument(call, '--text')?.startsWith('/mcp reconnect') === true
+export function coveredReconnectPairs(calls: KeyCall[], instance: string, after = -Infinity, before = Infinity) {
+  const pairs: Array<{ pause: KeyCall; resume: KeyCall }> = []
+  let pause: KeyCall | undefined
+  for (const call of calls) {
+    if (callArgument(call, '--instance-id') !== instance || !Number.isFinite(call.at) || call.at < after || call.at >= before) continue
+    if (shimCommand(call.words).verb === 'pause') pause = trueCallFlag(call, '--only-if-waiting') ? call : undefined
+    if (shimCommand(call.words).verb === 'resume' && pause && call.at >= pause.at) { pairs.push({ pause, resume: call }); pause = undefined }
+  }
+  return pairs
+}
 /** Start of a server-log line's stamp in ms; NaN unless the line has the
  * logger's millisecond ISO stamp (`Date.now()`, src/logging.ts). The stamp is
  * floored: the event lies somewhere in [start, start + 1), while shim times
@@ -380,7 +399,38 @@ function logLineAt(line: string): number {
   return stamp === undefined ? NaN : Date.parse(stamp)
 }
 const LOG_STAMP_MS = 1
+/** Failure-only projection of recorded calls. Never include shim parent argv,
+ * environment/agent arguments, text, paths or other free-form values. */
+function reconnectCallEvidence(calls: KeyCall[], key: string, after: number) {
+  const flags = new Set(['--store-path', '--home', '--tmux-command', '--create-if-missing', '--instance-id', '--cwd', '--agent', '--template',
+    '--relay-mode', '--only-if-waiting', '--reuse-finished', '--text', '--send-mode', '--confirmed-delivery', '--caller-uuid', '--delivery-request-id',
+    '--no-enter', '--key', '--allow-pending', '--n-lines', '--request-token', '--expect-pane-sha256', '--env', '--extra-env', '--agent-args'])
+  const booleans = new Set(['--create-if-missing', '--only-if-waiting', '--reuse-finished', '--confirmed-delivery', '--no-enter', '--allow-pending'])
+  const verbs = new Set(['pause', 'resume', 'spawn', 'send-keys', 'status', 'get', 'list', 'get-many', 'find-missing', 'sweep', 'read-pane',
+    'kill', 'get-delivery', 'get-permission', 'decide', 'make-template', 'list-subagents', 'record-pane-answer'])
+  return calls.filter(c => Number.isFinite(c.at) && c.at >= after && callArgument(c, '--instance-id') === 'cscb_' + key).map(c => {
+    const command = shimCommand(c.words), safe: string[] = [], verb = verbs.has(command.verb!) ? command.verb : '[redacted]'
+    for (let at = 0; at < c.words.length; at++) {
+      const word = c.words[at]!, flag = word.split('=', 1)[0]!
+      if (word === command.verb) { safe.push(verb!); continue }
+      if (!flags.has(flag)) { safe.push('[redacted]'); continue }
+      const equals = word.indexOf('='), value = equals >= 0 ? word.slice(equals + 1) : undefined
+      if (booleans.has(flag)) {
+        safe.push(value === undefined ? flag : flag + '=' + (['true', 'false'].includes(value) ? value : '[redacted]'))
+      } else {
+        safe.push(flag, '[redacted]')
+        if (equals < 0 && c.words[at + 1] !== undefined) at++
+      }
+    }
+    return { at: c.at, verb, words: safe }
+  })
+}
 /** test-37 reconnect proof for the item whose first fixed part is `fixedText`:
+ * Covered sends require a conditional pause, ordered resume and fresh MCP
+ * connection. A definite no-transcript resume refusal instead requires its
+ * same-id reuse call and successful reuse log before the fresh connection.
+ * Every reconnect operation remains outside the gate-held interval.
+ * Uncovered sends require
  * a typed `/mcp reconnect` in [after, the item's first text call).
  * A gate-held case passes `holdStart`, the consumed Enter-delay fault's time
  * (`after` is its release). It always fails for a reconnect typed inside
@@ -403,6 +453,41 @@ export function assertReconnectProof(fixedText: string, calls: KeyCall[], logLin
     check(Number.isFinite(holdStart) && holdStart >= 0 && holdStart < after, 'invalid gate hold interval')
     // NaN times count as inside the hold.
     check(!calls.some(c => isTypedReconnect(c) && !(c.at < holdStart || c.at >= after)), 'MCP reconnect typed inside the gate hold')
+  }
+  const covered = callArgument(sent, '--send-mode') === 'wait_turn'
+  if (covered) {
+    check(trueCallFlag(sent, '--confirmed-delivery'), 'covered send is not confirmed-delivery=true')
+    const instance = 'cscb_' + key
+    check(callArgument(sent, '--instance-id') === instance && !!callArgument(sent, '--caller-uuid') && !!callArgument(sent, '--delivery-request-id'), 'covered send identity missing or foreign')
+    if (gated) check(!calls.some(c => callArgument(c, '--instance-id') === instance && ['pause', 'resume', 'spawn'].includes(shimCommand(c.words).verb!) && !(c.at < holdStart! || c.at >= after)), 'covered reconnect inside the gate hold')
+    check(!calls.some(c => callArgument(c, '--instance-id') === instance && shimCommand(c.words).verb === 'pause'
+      && c.at >= after && c.at < sent.at && !trueCallFlag(c, '--only-if-waiting')), 'covered reconnect used an unconditional pause')
+    const pairs = coveredReconnectPairs(calls, instance, after, sent.at)
+    check(pairs.length > 0, 'covered delivery lacks conditional pause then resume')
+    const pair = pairs.at(-1)!, lines = logLines.map(line => ({ line, at: logLineAt(line) }))
+    let launchAt = pair.resume.at
+    // Server logs record the native no-launch class and the completed reuse;
+    // neither a screen nor a guessed agent state supplies this evidence.
+    const refused = lines.filter(l => /\[slack\] spawnForPersona: Err(?:NoSessionId|JsonlNeverWritten|JsonlMissing) message=/.test(l.line)
+      && l.line.includes(`on resume for `) && l.line.includes(`(key=${key})`)
+      && Number.isFinite(l.at) && l.at >= pair.resume.at && l.at + LOG_STAMP_MS <= sent.at)
+    const spawns = calls.filter(c => shimCommand(c.words).verb === 'spawn' && callArgument(c, '--instance-id') === instance
+      && Number.isFinite(c.at) && c.at >= pair.resume.at && c.at < sent.at)
+    if (refused.length || spawns.length) {
+      check(spawns.length === 1 && trueCallFlag(spawns[0]!, '--reuse-finished'), 'covered no-transcript resume lacks one same-id reuse spawn')
+      const spawn = spawns[0]!
+      check(refused.some(l => l.at + LOG_STAMP_MS <= spawn.at), 'covered reuse lacks a definite no-transcript resume refusal')
+      const reused = lines.find(l => l.line.includes('[slack] reuseSpawnForPersona: reuse-spawned ')
+        && l.line.includes(`(key=${key}) instanceId=${instance} `) && Number.isFinite(l.at)
+        && l.at >= spawn.at && l.at + LOG_STAMP_MS <= sent.at)
+      check(reused, 'covered reuse lacks its successful same-id launch log')
+      launchAt = reused.at + LOG_STAMP_MS
+    }
+    const connected = lines.find(l =>
+      l.line.includes('[slack] Session connected: persona ') && l.line.includes(`(key=${key})`) &&
+      Number.isFinite(l.at) && l.at >= launchAt && l.at + LOG_STAMP_MS <= sent.at)
+    check(connected, 'covered delivery lacks fresh MCP connection after its launch')
+    return { path: 'covered' as const, at: pair.pause.at, sent: sent.at }
   }
   const typed = calls.filter(c => isTypedReconnect(c) && c.at >= after && c.at < sent.at)
   if (typed.length >= 1) return { path: 'typed' as const, at: typed[0]!.at, sent: sent.at }
@@ -526,15 +611,15 @@ try {
     const lines=readShimLog(shim!).split('\n').filter(Boolean), mark=Number(arg2)
     check(Number.isSafeInteger(mark)&&mark>=0&&mark<=lines.length,'invalid DOWN interval shim mark')
     const interval=lines.slice(mark).map(line=>{const f=line.split('\t');return {kind:f[0],pid:f[2],ppid:f[3],parent:f[4],words:shimWords(f[5]!)}})
-    const verb=(words:string[])=>{let i=0;while(words[i]?.startsWith('--')) i+=words[i]!.includes('=')?1:2;return words[i]}
+    const verb=(words:string[])=>shimCommand(words).verb
     const calls=interval.filter(r=>r.kind==='call')
     check(!calls.some(r=>verb(r.words)==='send-keys'),'keys typed during DOWN interval')
     const launches=calls.filter(r=>['spawn','resume'].includes(verb(r.words)!))
-    check(launches.length>0,'DOWN interval never exercised message-triggered relaunch')
+    check(launches.length>0,'DOWN interval never exercised relaunch')
     for(const call of launches) {
       const index=interval.indexOf(call), next=interval.findIndex((r,i)=>i>index&&r.kind==='call'&&r.pid===call.pid)
       const effects=interval.slice(index+1,next<0?undefined:next)
-      check(effects.some(f=>f.kind==='fault'&&f.pid===call.pid&&f.ppid===call.ppid&&f.parent===call.parent&&f.words[0]===verb(call.words)&&f.words[1]==='*'&&f.words[2]==='unknown-untyped'&&Number(f.words[3])>0),'unblocked native launch during DOWN interval')
+      check(effects.some(f=>f.kind==='fault'&&f.pid===call.pid&&f.ppid===call.ppid&&f.parent===call.parent&&shimCommand(f.words).verb===verb(call.words)&&f.words[1]==='*'&&f.words[2]==='unknown-untyped'&&Number(f.words[3])>0),'unblocked native launch during DOWN interval')
     }
     const log=readFileSync(join(state!,'server.log'),'utf8').split('\n').filter(Boolean)
     check(log.length>=baseline.logLines,'DOWN interval lost diagnostic baseline')
@@ -648,15 +733,18 @@ try {
     const fixed=j.find(r=>r.kind==='fixed'&&r.seq===target?.seq);check(fixed,'reconnect target not fixed')
     // arg3, given only by the gate-held case, is its hold start (see assertReconnectProof).
     const hold=arg3===''?undefined:Number(arg3)
-    const proof=assertReconnectProof(fixed.parts?.[0],calls(),readFileSync(join(state!,'server.log'),'utf8').split('\n'),key!,Number(arg2),hold)
+    const ownCalls = calls(), submitted=j.find(r=>r.kind==='submitted'&&r.seq===target.seq&&r.part===1)
+    if(submitted) check(ownCalls.some(c=>callArgument(c,'--instance-id')==='cscb_'+key&&callArgument(c,'--caller-uuid')===submitted.caller_uuid&&callArgument(c,'--delivery-request-id')===submitted.delivery_request_id&&callArgument(c,'--text')===fixed.parts?.[0]),'covered reconnect send lacks matching durable intent')
+    const proof=assertReconnectProof(fixed.parts?.[0],ownCalls,readFileSync(join(state!,'server.log'),'utf8').split('\n'),key!,Number(arg2),hold)
     const inHold=hold===undefined?'':', none typed inside the hold from '+arg3
-    console.log(proof.path==='typed'?'recorded: MCP reconnect precedes item '+arg+' after hold '+arg2+inHold
+    console.log(proof.path==='covered'?'recorded: covered MCP reconnect precedes item '+arg+' after hold '+arg2+inHold:proof.path==='typed'?'recorded: MCP reconnect precedes item '+arg+' after hold '+arg2+inHold
       :'recorded: native MCP session reconnect precedes item '+arg+' after hold '+arg2+inHold+'; no CSCB reconnect in the window')
   } else if(command==='reconnects') {
     // 4 typed variants; 3 only when the gate-held case proved the native path
     // (cases 1, 2 and 5 each proved their own typed reconnect in disjoint windows).
     const want=arg===''?4:Number(arg);check(want===4||want===3,'invalid reconnect variant count')
-    check(calls().filter(isTypedReconnect).length>=want,'not all MCP reconnect variants typed')
+    if(arg2==='covered') check(coveredReconnectPairs(calls(),'cscb_'+key).length>=want,'not all covered MCP reconnect variants completed')
+    else check(calls().filter(isTypedReconnect).length>=want,'not all MCP reconnect variants typed')
   } else if(command==='socket-tickets'||command==='socket-reopened') {
     // arg: the Slack stub's record file; arg2: the persona label;
     // socket-reopened's arg3: socket-tickets' JSON output after the stop.
@@ -952,7 +1040,7 @@ try {
       ['another verb launch fault',()=>writeDown(downItems,downCalls.replace('spawn \\*','resume \\*')),'unblocked native launch'],
       ['stale launch fault before call',()=>{const lines=downCalls.trimEnd().split('\n');writeDown(downItems,[lines[0],lines[2],lines[1],...lines.slice(3)].join('\n')+'\n')},'unblocked native launch'],
       ['exhausted launch fault',()=>writeDown(downItems,downCalls.replace('999999','0')),'unblocked native launch'],
-      ['no relaunch exercise',()=>writeDown(downItems,downCalls.split('\n')[0]+'\n'),'never exercised message-triggered relaunch'],
+      ['no relaunch exercise',()=>writeDown(downItems,downCalls.split('\n')[0]+'\n'),'never exercised relaunch'],
       ['native bot came up',()=>writeDown(downItems,downCalls,{...paused,state:'waiting'}),'live or wrong native row'],
       ['native bot restarted then ended',()=>writeDown(downItems,downCalls,{...paused,session_id:'new-session'}),'native launch changed'],
       ['wrong native row',()=>writeDown(downItems,downCalls,{...paused,instance_id:'cscb_other'}),'live or wrong native row'],
@@ -1223,7 +1311,15 @@ try {
     } finally {await queue.stop()}
     rmSync(dir,{recursive:true,force:true})
   } else throw new Error('unknown lane-1 assertion')
-} catch(error) { console.error('real-case-assertions: '+(error instanceof Error?error.message:'unknown'));process.exit(error instanceof ReceiptsPending?RECEIPTS_PENDING_EXIT:1) }
+} catch(error) {
+  if (command === 'reconnect-proof') {
+    try {
+      check(typeof key === 'string' && Number.isFinite(Number(arg2)), 'unusable evidence mark')
+      console.log('recorded: reconnect-proof AD calls ' + JSON.stringify(reconnectCallEvidence(calls(), key, Number(arg2))))
+    } catch { console.log('recorded: reconnect-proof AD calls unavailable') }
+  }
+  console.error('real-case-assertions: '+(error instanceof Error?error.message:'unknown'));process.exit(error instanceof ReceiptsPending?RECEIPTS_PENDING_EXIT:1)
+}
 
 }
 if (import.meta.main) await main()
