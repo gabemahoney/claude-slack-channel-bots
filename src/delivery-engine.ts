@@ -349,7 +349,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       }
       if (row.state !== 'waiting' || !row.unproven_requests?.length || row.unproven_requests.some(r => r.decision === null)) s.dialogHold = false
       life.observeRow(key, row)
-      if (row.state === 'ended' || row.state === 'missing') restart(key, s)
+      if ((row.state === 'ended' || row.state === 'missing') && !life.coveredReconnectRun(key)) restart(key, s)
       if (deps.onRow?.(key, row)) { wait(key, s, 'held'); return false }
       const markerMissing = row.labels?.tag_prompt !== '1'
       // this fresh own-row get already proves the current
@@ -435,7 +435,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     s.e.appendBlocked = !!s.pending && s.e.appendBlocked || deps.queue.isWritable?.(key) === false
     refreshQueue(s)
     s.queue.receiptOffsets(s.receiptTarget, s.receiptAttempt ?? 0, s.reading.records.length)
-    if (deps.isConnected(key) && !life.reconnectInput(key)) life.clearDeferred(key)
+    if (deps.isConnected(key) && !life.reconnectInput(key) && !life.coveredReconnect(key) && !life.coveredReconnectRun(key)) life.clearDeferred(key)
     s.reading = { ...s.reading, gate: life.owner(key), up: deps.isUp(key) && !!deps.persona(key), latched: deps.isLatched(key), held: deps.isHeld(key) || life.inputHeld(key) || s.restarted === true, mcp: deps.isConnected(key), relaunch: s.relaunch }
     const k = knowledge(key, s)
     s.snapshot = k; return k
@@ -629,6 +629,9 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
             try {
               coveredAction = await covered.step({ key, item: coveredHead, row: s.row, part,
                 client: () => deps.clientFor(key),
+                requestReconnect: (identity, session) => {
+                  if (!stopped && !s.stopped && states.get(key) === s && life.active(key)) life.requestCoveredReconnect(key, identity, session)
+                },
                 readRow: async () => await readRow(key, s, true) ? s.row : undefined,
                 ready: () => !stopped && !s.stopped && life.active(key) && life.owner(key) === 'delivery' && deps.isUp(key) && !deps.isLatched(key) && !deps.isHeld(key) && !life.inputHeld(key) && deps.isConnected(key) && s.row?.labels?.tag_prompt === '1' && s.row.relay_mode === 'on' && !['ended', 'missing', 'pending'].includes(s.row.state),
                 call: (verb, run) => ad(key, s, verb, run),
@@ -640,7 +643,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
               })
             } finally { release(s); s.e.phase = 'ready' }
             if (coveredAction !== 'legacy') {
-              if (!deps.isConnected(key) && life.deferred(key)?.due && !s.recoveringReconnect) await life.retryReconnect(key)
+              if ((!deps.isConnected(key) || life.coveredReconnect(key) || life.coveredReconnectRun(key)) && life.deferred(key)?.due && !s.recoveringReconnect) await life.retryReconnect(key)
               wait(key, s, coveredAction === 'blocked' ? 'held' : 'receipt'); return
             }
           }
@@ -975,7 +978,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
   })
   life.setRecovery(api.recoverBeforeReconnect)
   life.setReconnect(async key => {
-    if (stopped || !deps.persona(key) || (deps.isConnected(key) && !life.reconnectInput(key))) { life.clearDeferred(key); return }
+    if (stopped || !deps.persona(key) || (deps.isConnected(key) && !life.reconnectInput(key) && !life.coveredReconnect(key) && !life.coveredReconnectRun(key))) { life.clearDeferred(key); return }
     // only the latch re-check may call
     // agent-director while latched. Keep the reconnect for after the clear,
     // and recheck after client creation awaits.

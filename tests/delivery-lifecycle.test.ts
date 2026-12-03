@@ -119,6 +119,81 @@ describe('AD relaunch observations and typing leases', () => {
 })
 
 describe('deferred reconnect ownership', () => {
+  test('exhausted recovery cannot rearm or complete a newer request, and a new conversation clears it', async () => {
+    const { clock, life, calls } = harness(), key = 'exhausted'
+    life.requestCoveredReconnect(key, 'original', 'conversation')
+    const original = life.coveredReconnect(key)!, run = life.beginCoveredReconnect(key, 'conversation')!
+    life.requestCoveredReconnect(key, 'newer', 'conversation')
+    const newer = life.coveredReconnect(key)!
+    run.exhausted = true; life.clearDeferred(key)
+    life.finishCoveredReconnect(key, original); life.finishCoveredReconnectRun(key, run)
+    life.requestCoveredReconnect(key, 'newer', 'conversation'); life.requestCoveredReconnect(key, 'original', 'conversation'); life.defer(key)
+    life.engineRunning(key, true); life.engineRunning(key, false)
+    await clock.advance(NOT_NOW_RETRY_MS[0] * 4)
+    expect(life.coveredReconnect(key)).toBe(newer)
+    expect(life.coveredReconnectRun(key)).toBe(run)
+    expect(life.deferred(key)).toBeUndefined(); expect(calls).toEqual([])
+    life.observeRow(key, { state: 'waiting', session_id: 'independent-conversation' })
+    const replacement = life.beginCoveredReconnect(key, 'independent-conversation')!
+    life.finishCoveredReconnectRun(key, run)
+    expect(life.coveredReconnectRun(key)).toBe(replacement)
+    expect(replacement.exhausted).toBeUndefined()
+    life.forget(key); life.activate(key)
+    expect(life.beginCoveredReconnect(key, 'independent-conversation')!.exhausted).toBeUndefined()
+  })
+  test.each(['ended', 'missing'] as const)('CR1 same-conversation %s releases the lease but retains resume ownership and retry', async state => {
+    const { life } = harness()
+    life.observeRow('alpha', { state: 'waiting', session_id: 'original' })
+    const run = life.beginCoveredReconnect('alpha', 'original')!
+    life.defer('alpha'); life.acquire('alpha', 'reconnect')
+    life.observeRow('alpha', { state, session_id: 'original' })
+    life.observeRow('alpha', { state, session_id: 'original' })
+    expect(life.owner('alpha')).toBe('free')
+    expect(life.coveredReconnectRun('alpha')).toBe(run)
+    expect(life.deferred('alpha')).toEqual({ due: false })
+    life.observeRow('alpha', { state: 'waiting', session_id: 'replacement' })
+    expect(life.coveredReconnectRun('alpha')).toBeUndefined()
+    expect(life.deferred('alpha')).toBeUndefined()
+    const newer = life.beginCoveredReconnect('alpha', 'replacement')!
+    life.defer('alpha'); life.finishCoveredReconnectRun('alpha', run)
+    expect(life.coveredReconnectRun('alpha')).toBe(newer)
+    expect(life.deferred('alpha')).toEqual({ due: false })
+    life.forget('alpha'); life.activate('alpha')
+    expect(life.coveredReconnectRun('alpha')).toBeUndefined()
+    life.beginCoveredReconnect('alpha', 'replacement'); life.defer('alpha')
+    await life.stop()
+    expect(life.coveredReconnectRun('alpha')).toBeUndefined()
+    expect(life.deferred('alpha')).toBeUndefined()
+  })
+
+  test('b.6hj route requests retain their deadline, deduplicate completion, and invalidate stale continuations', async () => {
+    const { life, clock, calls } = harness()
+    life.requestCoveredReconnect('alpha', 'request-a', 'session')
+    const request = life.coveredReconnect('alpha')!
+    await clock.advance(NOT_NOW_RETRY_MS[0] - 1)
+    life.requestCoveredReconnect('alpha', 'request-a', 'session')
+    await clock.advance(1)
+    expect(calls).toHaveLength(1)
+    life.clearDeferred('alpha')
+    life.requestCoveredReconnect('alpha', 'request-a', 'session')
+    expect(life.deferred('alpha')).toEqual({ due: false })
+    life.observeRow('alpha', { state: 'ended', session_id: 'session' })
+    expect(life.deferred('alpha')).toEqual({ due: false })
+    life.finishCoveredReconnect('alpha', request)
+    life.requestCoveredReconnect('alpha', 'request-a', 'session')
+    expect(life.coveredReconnect('alpha')).toBeUndefined()
+    expect(life.deferred('alpha')).toBeUndefined()
+    life.requestCoveredReconnect('alpha', 'request-b', 'session')
+    const newer = life.coveredReconnect('alpha')!
+    life.finishCoveredReconnect('alpha', request)
+    expect(life.coveredReconnect('alpha')).toBe(newer)
+    life.observeRow('alpha', { state: 'ended', session_id: 'session' })
+    expect(life.coveredReconnect('alpha')).toBe(newer)
+    life.forget('alpha'); life.activate('alpha')
+    life.requestCoveredReconnect('alpha', 'request-b', 'session')
+    life.finishCoveredReconnect('alpha', newer)
+    expect(life.coveredReconnect('alpha')).toBeDefined()
+  })
   test('a no-engine deferral retries on its own clock with no health tick and deduplicates concurrent retry work', async () => {
     const { life, clock, calls } = harness()
     let finish!: () => void

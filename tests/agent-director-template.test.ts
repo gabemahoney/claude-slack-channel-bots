@@ -86,6 +86,22 @@ function memoryRule(dir: string): string {
 // ---------------------------------------------------------------------------
 
 describe('buildTemplateParams', () => {
+  test('b.6hj each persona stores only its own memory rule for resume', () => {
+    const a = join(baseDir, 'config-a'), b = join(baseDir, 'config-b')
+    const cfg = makeMultiPersonaConfig([{ name: 'Alpha', claude_config_dir: a }, { name: 'Beta', claude_config_dir: b }], baseDir)
+    for (const [index, own, other] of [[0, a, b], [1, b, a]] as const) {
+      const args = buildStartAgentArgs(cfg, cfg.personas[index]!)
+      expect(args).toContain(memoryRule(own))
+      expect(args).not.toContain(memoryRule(other))
+      expect(args).toContain('--disallowedTools'); expect(args).toContain('AskUserQuestion')
+    }
+  })
+  test('b.6hj template permission overlay survives through stored Claude arguments', () => {
+    const cfg = makePersonaConfig({ fresh_system_prompt: false }, baseDir)
+    const params = buildTemplateParams(cfg), args = params.agent_args!
+    expect(args.slice(args.indexOf('--allowedTools') + 1, args.indexOf('--disallowedTools'))).toEqual(params.allow!)
+    expect(args.slice(args.indexOf('--disallowedTools') + 1)).toEqual(params.deny!)
+  })
   test('produces the canonical shape with overwrite=true', () => {
     // fresh_system_prompt: false keeps the array without the pair, which its own block pins.
     const cfg = makePersonaConfig({
@@ -104,7 +120,7 @@ describe('buildTemplateParams', () => {
       '--mcp-config',
       '/abs/mcp.json',
       '--append-system-prompt-file', botSystemPromptPath(resolveServerStateDir()),
-      '--allowedTools', REPLY_TOOL_ALLOW_RULE,
+      '--allowedTools', REPLY_TOOL_ALLOW_RULE, memoryRule(join(os.homedir(), '.claude')), '--disallowedTools', 'AskUserQuestion',
     ])
     // CSCB_CRONTABLE_PATH is spawn-time-only env (buildSpawnParams' extra_env),
     // never template env — the template omits env entirely by design.
@@ -237,7 +253,7 @@ describe('buildTemplateParams: --system-prompt-snapshot off', () => {
         accessSync: () => { throw new Error('operator reads belong to composition') },
         stderrWrite: () => { throw new Error('composition owns warnings') },
       })
-      const args = ['--mcp-config', '/abs/mcp.json', '--append-system-prompt-file', botSystemPromptPath(resolveServerStateDir()), '--allowedTools', REPLY_TOOL_ALLOW_RULE]
+      const args = ['--mcp-config', '/abs/mcp.json', '--append-system-prompt-file', botSystemPromptPath(resolveServerStateDir()), '--allowedTools', REPLY_TOOL_ALLOW_RULE, memoryRule(join(os.homedir(), '.claude')), '--disallowedTools', 'AskUserQuestion']
       expect(params.agent_args).toEqual(pair ? [...args, ...PAIR] : args)
       expect(params.agent_args!.filter(a => a === '--append-system-prompt-file')).toHaveLength(1)
       expect(params.agent_args).not.toContain('--dangerously-load-development-channels')
@@ -276,7 +292,7 @@ describe('buildStartAgentArgs', () => {
       const cfg = makeMultiPersonaConfig([{ name: 'A Bot', ...keys }], baseDir, { mcp_config_path: '/abs/mcp.json' })
       if (value === undefined) delete (cfg as Partial<PersonaConfig>).fresh_system_prompt
       else cfg.fresh_system_prompt = value
-      const base = ['--mcp-config', '/abs/mcp.json', '--append-system-prompt-file', botSystemPromptPath(resolveServerStateDir()), '--allowedTools', REPLY_TOOL_ALLOW_RULE]
+      const base = ['--mcp-config', '/abs/mcp.json', '--append-system-prompt-file', botSystemPromptPath(resolveServerStateDir()), '--allowedTools', REPLY_TOOL_ALLOW_RULE, memoryRule(join(os.homedir(), '.claude')), '--disallowedTools', 'AskUserQuestion']
       const tail = pair ? PAIR : []
       const templateArgs = buildTemplateParams(cfg).agent_args
       expect(templateArgs).toEqual([...base, ...tail])
@@ -320,7 +336,7 @@ describe('installSlackChannelBotTemplate', () => {
       '--mcp-config',
       '/abs/mcp.json',
       '--append-system-prompt-file', botSystemPromptPath(resolveServerStateDir()),
-      '--allowedTools', REPLY_TOOL_ALLOW_RULE,
+      '--allowedTools', REPLY_TOOL_ALLOW_RULE, memoryRule(join(os.homedir(), '.claude')), '--disallowedTools', 'AskUserQuestion',
     ])
   })
 
@@ -345,7 +361,7 @@ describe('installSlackChannelBotTemplate', () => {
       '/abs/mcp.json',
       '--append-system-prompt-file',
       botSystemPromptPath(resolveServerStateDir()),
-      '--allowedTools', REPLY_TOOL_ALLOW_RULE,
+      '--allowedTools', REPLY_TOOL_ALLOW_RULE, memoryRule(join(os.homedir(), '.claude')), '--disallowedTools', 'AskUserQuestion',
       '--system-prompt-snapshot',
       'off',
     ])
@@ -487,19 +503,19 @@ describe('refreshSlackChannelBotTemplate (step 5)', () => {
       (b) => ({ mcp_config_path: join(b, 'applied-mcp.json'), system_prompt_mode: 'none', append_system_prompt_file: join(b, 'applied-append.md') }),
       (b) => ['--mcp-config', join(b, 'boot-mcp.json'),
         '--append-system-prompt-file', botSystemPromptPath(resolveServerStateDir()),
-        '--allowedTools', REPLY_TOOL_ALLOW_RULE]],
+        '--allowedTools', REPLY_TOOL_ALLOW_RULE, memoryRule(join(os.homedir(), '.claude')), '--disallowedTools', 'AskUserQuestion']],
     ['start omitted an unreadable append file; the applied config names a readable one (not probed again)',
       (b) => [{ mcp_config_path: join(b, 'boot-mcp.json'), system_prompt_mode: 'append', append_system_prompt_file: join(b, 'boot-append.md'), fresh_system_prompt: false }, false],
       (b) => ({ mcp_config_path: join(b, 'applied-mcp.json'), system_prompt_mode: 'append', append_system_prompt_file: join(b, 'applied-append.md') }),
       (b) => ['--mcp-config', join(b, 'boot-mcp.json'), '--append-system-prompt-file', botSystemPromptPath(resolveServerStateDir()),
-        '--allowedTools', REPLY_TOOL_ALLOW_RULE]],
+        '--allowedTools', REPLY_TOOL_ALLOW_RULE, memoryRule(join(os.homedir(), '.claude')), '--disallowedTools', 'AskUserQuestion']],
     // fresh_system_prompt is start-time-only; the pair the start installed survives the applied config turning it off.
     ['start installed the snapshot pair; the applied config turns fresh_system_prompt off (the pair is kept)',
       (b) => [{ mcp_config_path: join(b, 'boot-mcp.json'), system_prompt_mode: 'none', fresh_system_prompt: true }, true],
       (b) => ({ mcp_config_path: join(b, 'applied-mcp.json'), system_prompt_mode: 'none', fresh_system_prompt: false }),
       (b) => ['--mcp-config', join(b, 'boot-mcp.json'),
         '--append-system-prompt-file', botSystemPromptPath(resolveServerStateDir()),
-        '--allowedTools', REPLY_TOOL_ALLOW_RULE,
+        '--allowedTools', REPLY_TOOL_ALLOW_RULE, memoryRule(join(os.homedir(), '.claude')), '--disallowedTools', 'AskUserQuestion',
         '--system-prompt-snapshot', 'off']],
   ]
 

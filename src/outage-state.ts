@@ -740,6 +740,12 @@ export function resetAllToHealthy(keys: string[]): void {
 // Public API — AD verb wrappers
 // ---------------------------------------------------------------------------
 
+/** The same effective client for capability checks and wrapped calls. No I/O. */
+export function outageClientFor(key: string, options?: OutageDetectionOptions): Client {
+  if (!deps) throw new Error('outage-state: client requested before initialization')
+  return options?.client ?? deps.deliveryScope?.current(key)?.client ?? deps.getClient()
+}
+
 /**
  * withOutageDetection — centralized wrapper for AD verb calls that should
  * participate in outage detection. `call` is the verb `fn` calls, declared by
@@ -824,13 +830,7 @@ export async function withOutageDetection<T>(
   scoped?.beforeCall()
   const effectiveOptions = scoped ? { ...options, armsNothing: options?.armsNothing ?? { personaConfigured: () => true } } : options
   try {
-    const selected = options?.client ?? scoped?.client
-    let answer: T
-    if (selected) answer = await fn(selected)
-    else {
-      const result = await fn(deps.getClient())
-      answer = result
-    }
+    const answer = await fn(outageClientFor(key, options))
     if (outageCallStopped(options)) return answer
     clearOutageFlag(key, 'ad-unreachable')
     clearOutageFlag(key, AD_CONFIG_MALFORMED)

@@ -312,7 +312,7 @@ interface NoticeEntry {
 }
 
 /** The persona the notices concern. */
-import { buildCoveredRestartNotice, buildCoveredDeliveryBlockedNotice } from '../src/covered-delivery.ts'
+import { buildCoveredRestartNotice, buildCoveredDeliveryBlockedNotice, buildCoveredRecoveryUnconfirmedNotice } from '../src/covered-delivery.ts'
 const KEY = 'alpha'
 const PERSONA = { name: 'Alpha', key: KEY } as const
 /** An old key's persona (a renamed persona's earlier key), for the kill-failure alert's instance id. */
@@ -760,13 +760,16 @@ function notConnectedVariants(): readonly (readonly [label: string, notice: NotC
 }
 
 describe('b.r6d C5/T3 covered notice identity', () => {
-  test.each([buildCoveredRestartNotice, buildCoveredDeliveryBlockedNotice])('%s uses configured rendered identity and key-only fallback', builder => {
+  test.each([buildCoveredRestartNotice, buildCoveredDeliveryBlockedNotice, buildCoveredRecoveryUnconfirmedNotice])('%s uses configured rendered identity and key-only fallback', builder => {
     const name = 'Support "primary"\nteam'
     const text = builder({ key: KEY, name })
     expect(text).toContain(renderPersonaRef(name, KEY))
     expect(builder({ key: KEY })).toContain(`persona=${KEY}`)
     expect(builder(PERSONA)).toContain(renderPersonaRef(PERSONA.name, KEY))
     assertNoLeak(text)
+  })
+  test('unconfirmed recovery notice is connection-neutral and its wording is pinned', () => {
+    expect(buildCoveredRecoveryUnconfirmedNotice({ key: KEY })).toBe(`:warning: Recovery for persona persona=${KEY} is unconfirmed. CSCB has stopped automatic reconnect attempts for this conversation. Queued messages keep their delivery status. Check server.log before restarting the persona.`)
   })
 })
 
@@ -1195,7 +1198,7 @@ const NOTICE_CATALOGUE: readonly NoticeEntry[] = Object.freeze([
   ...commonEntries(),
   ...spawnFailureEntries(),
   ...notConnectedEntries(),
-  ...[buildCoveredRestartNotice, buildCoveredDeliveryBlockedNotice].flatMap(builder => [
+  ...[buildCoveredRestartNotice, buildCoveredDeliveryBlockedNotice, buildCoveredRecoveryUnconfirmedNotice].flatMap(builder => [
     entry('common', builder.name, 'configured persona', () => builder(PERSONA)),
     entry('common', builder.name, 'key-only persona', () => builder({ key: KEY })),
     entry('common', builder.name, 'quoted control-character name', () => builder({ key: KEY, name: 'Alpha "quoted"\nname' })),
@@ -1253,6 +1256,7 @@ const NAMED_SLACK_NOTICES: readonly string[] = Object.freeze([
   buildNotConnectedNotice.name,
   buildCoveredRestartNotice.name,
   buildCoveredDeliveryBlockedNotice.name,
+  buildCoveredRecoveryUnconfirmedNotice.name,
   buildMessageNotSavedNotice.name,
   buildMessageSavedAfterRetryNotice.name,
   abandonmentNotices.buildMessageAbandonedNotice.name,

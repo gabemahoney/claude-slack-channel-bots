@@ -44,7 +44,8 @@ try {
         let reads = 0
         const client = { sendKeys: async () => { sends++; throw error }, getDelivery: async () => { assert.fail('refused input must not become lookup-only') } } as unknown as CoveredClient
         const adapter = createCoveredDelivery({ queue, now: () => now, log: () => {} })
-        const step = () => adapter.step({ key: 'fixture', row: row as any, part: 1, item: queue.item('fixture', accepted.seq)!,
+        const step = () => adapter.step({ key: 'fixture', row: row as any,
+          part: 1, item: queue.item('fixture', accepted.seq)!,
           readRow: async () => ({ ...row, busy_send: ++reads >= 3 && reason === 'agent_not_covered' ? 'not_covered' : 'covered' }) as any,
           ready: () => true, client: async () => client, call: async (_verb, run) => run(client), delivered: () => assert.fail('refusal is not delivery') })
         assert.equal(await step(), reason === 'agent_not_covered' ? 'legacy' : 'waiting')
@@ -82,6 +83,8 @@ try {
   let ended = false, resumed = false
   const row = { instance_id: 'own', session_id: 'session', busy_send: 'covered', state: 'waiting' } as const
   assert.equal(await createCoveredReconnect({ onlyIfWaiting: true })({ key: 'fixture', row: row as any,
+    // Policy-only capability fixture; this control does not prove native forwarding.
+    client: { binaryVersion: decoder.binaryVersion, getDelivery: async () => { throw new Error('unexpected lookup') } },
     readRow: async () => ({ ...row, state: ended ? 'ended' : 'waiting' }) as any,
     pause: async () => { ended = true; throw pauseError }, resume: async () => { resumed = true },
     ready: () => true, log: () => {}, notify: () => assert.fail('unexpected notice') }), 'ok')

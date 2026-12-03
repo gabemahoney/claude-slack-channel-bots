@@ -56,6 +56,9 @@ export const OLD_AD_VERSION = '0.10.0'
 
 /** b.iy3's approved release-gate runtime, independent of CSCB's client/floor. */
 export const CI_AD_RUNTIME_VERSION = '0.18.8'
+/** Conditional covered pause and busy-send client fixture. */
+export const COVERED_AD_VERSION = '0.19.0'
+export const COVERED_AD_RC_VERSION = `${COVERED_AD_VERSION}-rc.1`
 /** Peeled release tag; a checkout's HEAD is not runtime provenance. */
 export const CI_AD_RUNTIME_COMMIT = 'f2c9ce525e3c37e41e4884818354ffe8e793c8fb'
 /** Published client identity, independent of the host compatibility floor. */

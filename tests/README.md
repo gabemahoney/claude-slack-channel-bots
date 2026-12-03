@@ -505,7 +505,7 @@ tests/
     test-34-fmk-real-compact.sh    # explicit /compact on every gate run proves post-compaction delivery with ordered exact receipts
     test-35-fmk-real-restarts.sh   # restart, resume, new conversation and markerless upgrade replacement
     test-36-fmk-real-crash.sh      # server SIGKILL between text and Enter, then durable recovery
-    test-37-fmk-real-mcp.sh        # server restart, test-only MCP drop, deferred reconnect and an occupied draft
+    test-37-fmk-real-mcp.sh        # server restart, test-only MCP drop, deferred reconnect and an occupied draft; failure logs retain redacted recorded AD calls
     test-38-fmk-real-cron.sh       # three down-persona fires in order, fire-time timestamps and non-loopback bind
     test-39-fmk-real-fidelity.sh   # Unicode body/attribute rewrites, NFD attachment/display names, paste frames, 850/1,400/1,900-byte bodies; exact receipts, no retype (a send AD refused inside its attempt's window typed nothing), one take-in per part
     test-40-fmk-real-downgrade.sh  # operator downgrade to published 0.18.0 on native Claude 2.1.280, preserved references, held/queued content and untouched Thread Memory
@@ -550,8 +550,8 @@ tests/
     test-66-shared-channel-recovery-own-post.sh # shared mode, phases 12–18: unresolved posts, FIFO, lookup deadlines, leave and ambiguous roots
     test-67-shared-channel-recovery-identity-repair.sh # shared mode, phases 19–29: chunks, identity resets, crash recovery, restoration and replacement
     test-68-fmk-busy-send.sh       # packed queue/engine: actual legacy text/Enter and receipts on uncovered launches; synthetic covered custody,
-                                   # safe fallback after a fresh get, held-to-Final and unknown lookup recovery without resend, default-off reconnect;
-                                   # native stub receipt counts reject accidental covered input; no native E2 transport or E6 reconnect proof
+                                   # safe fallback after a fresh get, held-to-Final and unknown lookup recovery without resend, unsupported-client reconnect fallback;
+                                   # native stub receipt counts reject accidental covered input; no native E2 transport or conditional reconnect proof
     test-69-fmk-abandon-head.sh    # real server/CLI with stub agents: abandon a blocked threaded Slack or interject head by logged ts,
                                    # exact refusals, original-conversation/destination notices, retained journal bytes and successor delivery
     lib/
