@@ -1138,10 +1138,13 @@ test.each(['complete','store-prefix','posted-text-cli','raw-body','altered-text'
     if(mode === 'posted-text-cli') {
       // Run the complete CLI, including its package contract loader and native
       // take-in exclusion. Only relocate the image marker and fixture imports.
-      const fixtures=join(import.meta.dir,'integration/fixtures'), cli=join(h.options.stateDir,'hold-proof.ts')
+      const fixtures=join(import.meta.dir,'integration/fixtures'), cli=join(h.options.stateDir,'tests/integration/fixtures/hold-proof.ts')
       const marker=join(h.options.stateDir,'ci-image')
+      mkdirSync(dirname(cli),{recursive:true})
+      mkdirSync(join(h.options.stateDir,'tests/fixtures'),{recursive:true})
+      writeFileSync(join(h.options.stateDir,'tests/fixtures/claude-covered-versions.ts'),readFileSync(join(import.meta.dir,'fixtures/claude-covered-versions.ts')))
       writeFileSync(marker,'')
-      writeFileSync(join(h.options.stateDir,'transcript-receipts.ts'),readFileSync(join(fixtures,'transcript-receipts.ts'),'utf8')
+      writeFileSync(join(dirname(cli),'transcript-receipts.ts'),readFileSync(join(fixtures,'transcript-receipts.ts'),'utf8')
         .replaceAll("'/etc/cscb-ci-image'",JSON.stringify(marker)))
       writeFileSync(cli,readFileSync(join(fixtures,'real-case-assertions.ts'),'utf8')
         .replaceAll("'/etc/cscb-ci-image'",JSON.stringify(marker))
