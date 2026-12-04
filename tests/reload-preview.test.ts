@@ -2732,12 +2732,39 @@ describe('Codex configuration previews', () => {
     expect(eligible.map(p => p.name)).toEqual(['New Bot', 'restored', 'kept'])
     const { plan, lines } = previewBetween(before, after)
     const setting = plan.settings.find(s => s.name === name)!
-    expect(setting.mcpUrlChangedFor?.map(p => p.name)).toEqual(eligible.map(p => p.name))
+    expect(setting.mcpUrlChangedFor?.map(p => p.name)).toEqual(name === 'bind' ? undefined : eligible.map(p => p.name))
     const original = `server-wide setting ${name} changed: once applied, it is recorded and takes effect at the next server start after that.`
-    expect(lines.find(line => line.startsWith(`server-wide setting ${name} `))).toBe(`${original} ${mcpUrlChangeClause(eligible.map(p => renderPersonaRef(p.name, p.key)))}`)
+    expect(lines.find(line => line.startsWith(`server-wide setting ${name} `))).toBe(name === 'bind' ? original : `${original} ${mcpUrlChangeClause(eligible.map(p => renderPersonaRef(p.name, p.key)))}`)
     expect(lines).toContain(restoredAgentLine(ref('restored', 2), CODEX_PROFILE.agent))
     const noEligible = parse({ [name]: name === 'port' ? 3200 : '0.0.0.0', personas: [makePersona({ name: 'claude_bot' }, root), restored] })
     expect(previewBetween(before, noEligible).lines.find(line => line.startsWith(`server-wide setting ${name} `))).toBe(original)
+  })
+
+  test.each([
+    { label: 'port changes the URL', before: { port: 3100, bind: '127.0.0.1' }, after: { port: 3200, bind: '127.0.0.1' }, name: 'port', urlChanged: true },
+    { label: 'bind changes the URL', before: { port: 3100, bind: '127.0.0.1' }, after: { port: 3100, bind: '127.0.0.2' }, name: 'bind', urlChanged: true },
+    { label: 'loopback to wildcard keeps the URL', before: { port: 3100, bind: '127.0.0.1' }, after: { port: 3100, bind: '0.0.0.0' }, name: 'bind', urlChanged: false },
+    { label: 'wildcard to loopback keeps the URL', before: { port: 3100, bind: '0.0.0.0' }, after: { port: 3100, bind: '127.0.0.1' }, name: 'bind', urlChanged: false },
+    { label: 'IPv6 loopback to wildcard keeps the URL', before: { port: 3100, bind: '::1' }, after: { port: 3100, bind: '::' }, name: 'bind', urlChanged: false },
+    { label: 'IPv6 wildcard to loopback keeps the URL', before: { port: 3100, bind: '::' }, after: { port: 3100, bind: '::1' }, name: 'bind', urlChanged: false },
+    // Writing the implicit port explicitly edits both keys without changing the URL.
+    { label: 'explicit default port and wildcard bind keep the URL', before: { bind: '127.0.0.1' }, after: { port: 3100, bind: '0.0.0.0' }, name: 'bind', urlChanged: false },
+  ])('$label names only affected profiles in candidate order', ({ before, after, name, urlChanged }) => {
+    const bots = [codex('zulu'), makePersona({ name: 'claude_bot' }, root), codex('alpha')]
+    const { plan, lines } = previewBetween(parse({ ...before, personas: bots }), parse({ ...after, personas: bots }))
+    expect(plan.settings).toEqual([urlChanged ? {
+      name,
+      mcpUrlChangedFor: [{ key: 'zulu', name: 'zulu', index: 0 }, { key: 'alpha', name: 'alpha', index: 2 }],
+    } : { name }])
+    const original = `server-wide setting ${name} changed: once applied, it is recorded and takes effect at the next server start after that.`
+    expect(lines).toEqual([header({ settings: 1 }), urlChanged
+      ? `${original} After that server start, the next launch of each of these personas starts a new conversation: "zulu" (key=zulu), "alpha" (key=alpha).`
+      : original])
+
+    const claudeOnly = [makePersona({ name: 'claude_bot' }, root)]
+    const unchanged = previewBetween(parse({ ...before, personas: claudeOnly }), parse({ ...after, personas: claudeOnly }))
+    expect(unchanged.plan.settings).toEqual([{ name }])
+    expect(unchanged.lines).toEqual([header({ settings: 1 }), original])
   })
 })
 

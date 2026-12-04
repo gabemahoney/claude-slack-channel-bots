@@ -5067,8 +5067,12 @@ describe('a confirmed Agent Switch and Bot MCP URL change take effect at the nex
     }
     seedBoth()
     const changed = { ...running, ...(edit.port === undefined ? {} : { port: running.port + edit.port }), ...(edit.bind === undefined ? {} : { bind: edit.bind }) }
+    const previewCheckpoint = first.checkpoint()
+    const previewCalls = first.composition!.agentDirectorCalls.length
     h.writeConfig({ ...configOf(codex, claude), ...changed })
     await first.ticks.tick()
+    expect(first.since(previewCheckpoint).lifecycle).toEqual([])
+    expect(first.composition!.agentDirectorCalls.slice(previewCalls)).toEqual([])
     expectNoPostNoLeak(first)
     expect(h.pendingExists()).toBe(true)
     h.confirm()

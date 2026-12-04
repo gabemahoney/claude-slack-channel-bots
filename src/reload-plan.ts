@@ -41,6 +41,7 @@
  */
 
 import { queueRetentionClause } from './reload-preview-clauses.ts'
+import { botMcpUrl } from './bot-mcp-url.ts'
 import { AGENT_ONLY_SETTINGS, CLAUDE_PROFILE, agentProfileFor, sameAgentDeclaration, type SupportedAgent } from './agent-profiles.ts'
 import { agentSwitchClause, AGENT_FOLDER_NEXT_LAUNCH_CLAUSE, mcpUrlChangeClause } from './reload-preview-clauses.ts'
 export { agentSwitchClause, AGENT_FOLDER_NEXT_LAUNCH_CLAUSE, mcpUrlChangeClause } from './reload-preview-clauses.ts'
@@ -940,7 +941,7 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
       continue
     }
     if (!isInheritedDefault(name)) {
-      const mcpUrlChangedFor = name === 'port' || name === 'bind'
+      const mcpUrlChangedFor = (name === 'port' || name === 'bind') && botMcpUrl(applied) !== botMcpUrl(next)
         ? next.personas.filter(isSupportedPersona).filter(p => agentProfileFor(p.agent).mcpUrlChangeStartsNewConversation).map(refOf)
         : undefined
       plan.settings.push({ name, ...(mcpUrlChangedFor?.length ? { mcpUrlChangedFor } : {}) })
