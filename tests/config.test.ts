@@ -17,6 +17,8 @@ import { tmpdir } from 'os'
 import { join, relative, resolve } from 'path'
 import { homedir } from 'os'
 import {
+  AGENT_DELIVERY_VALUES,
+  buildAgentDeliveryInvalidReason,
   agentDirectorCallTimeoutMsOf,
   CHANNEL_MODES,
   channelModeOf,
@@ -2178,6 +2180,75 @@ describe('loadPersonaConfig', () => {
       for (const fragment of absent) expect(message).not.toContain(fragment)
       expect(message.split('Persona config validation error: ')).toHaveLength(2)
       expect(recordError(input)).toBe(`loadPersonaConfig: invalid persona config in "${recordPath()}": ${causeOf(message)}`)
+    })
+  })
+
+  describe('optional agent_delivery bridge declaration', () => {
+    const contexts = CHANNEL_MODES.flatMap(channel_mode => [false, true].map(record => ({ channel_mode, record })))
+    const declaration = (value: unknown) => value === undefined ? {} : { agent_delivery: value }
+    const inputFor = (channel_mode: ChannelMode, value: unknown) => makePersonaConfigInput({
+      channel_mode,
+      personas: [makePersona({ name: 'neighbour' }, dir), makePersona({ name: 'Ops Bot', ...declaration(value) } as PersonaInput, dir)],
+    }, dir)
+    const sourceFor = (record: boolean) => join(dir, record ? 'config.json.last-applied' : 'config.json')
+    const parse = (input: unknown, record: boolean) => record
+      ? parsePersonaConfigBytes(Buffer.from(JSON.stringify(input)), sourceFor(true), dir, { home, record: true })
+      : load(input)
+    const rejection = (input: unknown, record: boolean): string => {
+      if (!record) return loadError(input)
+      try { parse(input, true) } catch (error) {
+        assertNoLeak(error, 'agent_delivery record rejection')
+        return (error as Error).message
+      }
+      throw new Error('expected the whole record to be rejected')
+    }
+
+    test('the exported accepted values and safe reason are pinned', () => {
+      expect(AGENT_DELIVERY_VALUES).toEqual(['typed', 'busy_send'])
+      expect(buildAgentDeliveryInvalidReason()).toBe('agent_delivery is invalid. Allowed values are: typed, busy_send.')
+    })
+
+    test.each(contexts.flatMap(context => [undefined, ...AGENT_DELIVERY_VALUES].map(value => ({ ...context, value }))))(
+      '$channel_mode, record=$record, declaration=$value: exact preservation and no sibling inheritance',
+      ({ channel_mode, record, value }) => {
+        const [neighbour, bot] = parse(inputFor(channel_mode, value), record).personas
+        expect(Object.hasOwn(neighbour!, 'agent_delivery')).toBe(false)
+        expect(Object.hasOwn(bot!, 'agent_delivery')).toBe(value !== undefined)
+        expect(bot!.agent_delivery).toBe(value)
+      },
+    )
+
+    const refused = [
+      { label: 'another string with secret-shaped data', value: sentinelInMessage('agent-delivery') },
+      { label: 'another letter case', value: 'Typed' },
+      { label: 'empty string', value: '' },
+      { label: 'a non-string', value: 1 },
+      { label: 'null', value: null },
+    ]
+    test.each(contexts.flatMap(context => refused.map(row => ({ ...context, ...row }))))(
+      '$channel_mode, record=$record: $label rejects the whole file with its exact indexed Bot reference and no value echo',
+      ({ channel_mode, record, value }) => {
+        const message = rejection(inputFor(channel_mode, value), record)
+        expect(message).toBe(`loadPersonaConfig: invalid persona config in "${sourceFor(record)}": Persona config validation error: personas[1] ${renderPersonaRef('Ops Bot')}: ${buildAgentDeliveryInvalidReason()}`)
+      },
+    )
+
+    test.each(contexts)('$channel_mode, record=$record: a top-level declaration follows the unknown-key rejection', ({ channel_mode, record }) => {
+      const message = rejection({ ...inputFor(channel_mode, undefined), agent_delivery: sentinelInMessage('top-level') }, record)
+      expect(message).toBe(`loadPersonaConfig: invalid persona config in "${sourceFor(record)}": Persona config validation error: unknown top-level field(s) in config.json: "agent_delivery".`)
+    })
+
+    test.each(contexts)('$channel_mode, record=$record: earlier entry rules and the first invalid entry retain precedence', ({ channel_mode, record }) => {
+      for (const earlier of [{ model: '' }, { permission_prompts: DM_DESTINATION, dm: { enabled: false } }]) {
+        const input = inputFor(channel_mode, undefined)
+        Object.assign(input.personas[1]!, earlier)
+        const before = rejection(input, record)
+        Object.assign(input.personas[1]!, { agent_delivery: sentinelInMessage('later-rule') })
+        expect(rejection(input, record)).toBe(before)
+      }
+      const input = inputFor(channel_mode, sentinelInMessage('second-entry'))
+      Object.assign(input.personas[0]!, { model: '' })
+      expect(rejection(input, record)).toBe(`loadPersonaConfig: invalid persona config in "${sourceFor(record)}": Persona config validation error: personas[0] ${renderPersonaRef('neighbour')}: ${MODEL_INVALID_REASON}`)
     })
   })
 

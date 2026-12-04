@@ -115,7 +115,9 @@ A validated unchanged channel destination stays selected after a verified leave 
 
 ## Example in open mode
 
-A complete `config.json` in open mode, with two personas. `triage` has a listed destination channel set to `mentions` and takes no DMs. `concierge` takes DMs and explicitly sends prompts and notices to its contact. Invite each app to the channels it should use; listening requires a non-off applied choice.
+A complete `config.json` in open mode, with two personas. `triage` has a listed destination channel set to `mentions` and takes no DMs; `concierge` takes DMs and explicitly sends prompts and notices to its contact. Invite each app to the channels it should use; listening requires a non-off applied choice.
+
+Both personas show optional [Agent Delivery preparation](configuration.md#personas-configjson); these values have no effect on 0.19.3.
 
 ```json
 {
@@ -124,6 +126,7 @@ A complete `config.json` in open mode, with two personas. `triage` has a listed 
       "name": "triage",
       "credentials_file": "~/.config/claude-slack-channel-bots/triage-credentials.json",
       "working_directory": "~/projects/triage",
+      "agent_delivery": "typed",
       "channels": [{ "id": "C0123456789", "delivery": "mentions" }],
       "permission_prompts": "C0123456789"
     },
@@ -131,6 +134,7 @@ A complete `config.json` in open mode, with two personas. `triage` has a listed 
       "name": "concierge",
       "credentials_file": "~/.config/claude-slack-channel-bots/concierge-credentials.json",
       "working_directory": "~/projects/concierge",
+      "agent_delivery": "busy_send",
       "dm": { "enabled": true, "contact": "U0123456789" },
       "permission_prompts": "dm"
     }

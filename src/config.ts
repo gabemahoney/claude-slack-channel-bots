@@ -218,6 +218,14 @@ export const REPLY_CHUNK_MODES = ['length', 'newline'] as const
 /** Allowed persona `effort` values, in order: the one list of levels. */
 export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 
+/** Allowed persona `agent_delivery` declarations; bridge metadata with no runtime effect. */
+export const AGENT_DELIVERY_VALUES = ['typed', 'busy_send'] as const
+
+/** The invalid-setting reason, derived only from the allowed values and never from rejected input. */
+export function buildAgentDeliveryInvalidReason(): string {
+  return `agent_delivery is invalid. Allowed values are: ${AGENT_DELIVERY_VALUES.join(', ')}.`
+}
+
 /** The control characters a persona `model` must not hold (Unicode category Cc: C0, DEL and C1). */
 const MODEL_FORBIDDEN_CHAR_RE = /\p{Cc}/u
 
@@ -256,6 +264,7 @@ export const PERSONA_ENTRY_KEYS: readonly (keyof PersonaInput)[] = [
   'model',
   'effort',
   'reaction_notices',
+  'agent_delivery',
 ]
 
 /** Keys allowed in a persona's `dm` object. */
@@ -469,6 +478,9 @@ export type ReplyChunkMode = (typeof REPLY_CHUNK_MODES)[number]
 /** A persona's effort level. */
 export type EffortLevel = (typeof EFFORT_LEVELS)[number]
 
+/** A persona's optional Agent Delivery declaration. */
+export type AgentDelivery = (typeof AGENT_DELIVERY_VALUES)[number]
+
 /** A channel entry as written in the file. Both keys are required. */
 export interface ChannelEntryInput {
   /** Slack channel ID matching `CHANNEL_ID_RE`. */
@@ -507,6 +519,8 @@ export interface PersonaInput {
   effort?: EffortLevel
   /** Whether the persona receives Reaction Notices, in both modes: per persona only, with no top-level value. Defaults to `true`. */
   reaction_notices?: boolean
+  /** Optional bridge metadata: never defaulted, inherited or used for runtime delivery. */
+  agent_delivery?: AgentDelivery
 }
 
 /** The persona configuration file as parsed from disk. */
@@ -564,6 +578,8 @@ export interface Persona {
   effort?: EffortLevel
   /** The persona's own `reaction_notices`, `true` when unset. Never inherited. */
   reaction_notices: boolean
+  /** The validated bridge declaration, absent when omitted; has no runtime effect. */
+  agent_delivery?: AgentDelivery
 }
 
 /** Validated, fully-resolved persona configuration. */
@@ -1407,6 +1423,10 @@ function parsePersonaEntry(
   const destinationDeclaration = { name, key: personaKey(name), credentials_file, working_directory, permission_prompts }
   const trustedMissingDestination = removedDestination?.(destinationDeclaration) === true || resetDestination?.(destinationDeclaration) === true
   checkPersonaCrossSettings({ destination: permission_prompts, channels, dm }, style, trustedMissingDestination)
+  const agentDelivery = raw['agent_delivery']
+  if (agentDelivery !== undefined && !(typeof agentDelivery === 'string' && AGENT_DELIVERY_VALUES.includes(agentDelivery as AgentDelivery))) {
+    throw ruleError(style, buildAgentDeliveryInvalidReason())
+  }
 
   return {
     index,
@@ -1422,6 +1442,7 @@ function parsePersonaEntry(
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort: effort as EffortLevel } : {}),
     reaction_notices: (ownReactionNotices as boolean | undefined) ?? true,
+    ...(agentDelivery !== undefined ? { agent_delivery: agentDelivery as AgentDelivery } : {}),
   }
 }
 
