@@ -3,7 +3,9 @@ import { REPLY_TOOL_PREALLOWED_LABEL } from '../src/reply-reminder.ts'
 import { makePendingRowModel, PENDING_ROW_MODEL_NO_ROW, judgeNotJudged } from './test-helpers/pending-row-model.ts'
 import { errDialogMaybeOpen } from './test-helpers/agent-director-stub.ts'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
-import { recoverDeliveryGone, setDeliveryPersonaLookup } from '../src/session-manager.ts'
+import { recoverDeliveryGone, setDeliveryPersonaLookup, setSubmissionInputServices } from '../src/session-manager.ts'
+import { DeliveryBudgetWait } from '../src/delivery-engine.ts'
+import { makeInputHoldFixture } from './test-helpers/ad-input-holds.ts'
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs'
@@ -529,6 +531,7 @@ import {
   killFailureStoppedEntry,
   killFailureStoppedEntryLine,
   launchThroughSequence,
+  installRecoverySubmissionInputServices,
   makeRecoveryHarness,
   launchOwnPending,
   scriptModelLaunch,
@@ -24803,6 +24806,131 @@ describe('reconnect continuation preserves partial command input', () => {
       expect(input).toBe('')
       expect(life.reconnectInput(p)).toBeUndefined()
       expect(h.stub.calls.readPaneCalls).toEqual([])
+    },
+  )
+})
+
+describe('b.6ik reconnect call-budget refusals', () => {
+  let life: DeliveryLifecycle | undefined
+  afterEach(async () => {
+    setSubmissionInputServices(undefined)
+    await life?.stop(); life = undefined
+    setDeliveryLifecycle(undefined)
+    recoveryAfterEach()
+  })
+
+  async function budgetCase(boundary: 'text' | 'Enter' | 'admission' | 'before-text', durable: boolean) {
+    const scope = createDeliveryAdScope(), { h, p } = buildRecoveryCase({ deliveryScope: scope })
+    const clock = createFakeClock(), lifecycle = life = createDeliveryLifecycle({ clock })
+    setDeliveryLifecycle(lifecycle)
+    const row = harnessRow(h, harnessPersona(h, p), { state: 'waiting' })
+    const trace: { kind: string; budget: number }[] = [], submitted: string[] = []
+    let budgetCalls = 0, refuseAt = 0, refused = 0, input = ''
+    h.script({
+      getFn: () => { trace.push({ kind: 'get', budget: budgetCalls }); return { ...row } },
+      sendKeysFn: params => {
+        trace.push({ kind: params.no_enter ? 'text' : 'Enter', budget: budgetCalls })
+        if (params.no_enter) input += params.text
+        else if (params.key === 'Enter') { submitted.push(input); input = '' }
+        return {}
+      },
+    })
+    const run = async () => {
+      const work = scope.run(p, h.stub.client as unknown as Client, () => {
+        if (++budgetCalls === refuseAt) { refused++; throw new DeliveryBudgetWait(NOT_NOW_RETRY_MS[0]) }
+      }, () => reconnectMcpWithCause(p, WAITING_READ))
+      await clock.flush(); await clock.advance(ENTER_DELAY_MS)
+      return work
+    }
+    // Calibrate the actual pre-call hook boundary, without fixed call ordinals.
+    expect((await run()).outcome).toBe('ok')
+    const target = boundary === 'admission' || boundary === 'before-text'
+      ? trace.filter(call => call.kind === 'get')[boundary === 'admission' ? 0 : 1]
+      : trace.find(call => call.kind === boundary)
+    expect(target).toBeDefined()
+    refuseAt = target!.budget; budgetCalls = 0; submitted.length = 0
+    const keyStart = h.stub.calls.sendKeysCalls.length
+    const disk = durable ? await makeInputHoldFixture(h.stateDir, clock.now) : undefined
+    if (disk) {
+      for (const key of h.keys) disk.store.load(key)
+      await installRecoverySubmissionInputServices(h, disk.store)
+    }
+    return { h, p, life: lifecycle, disk, run, submitted, refused: () => refused, input: () => input,
+      keys: () => h.stub.calls.sendKeysCalls.slice(keyStart).map(params => params.text ?? params.key),
+    }
+  }
+
+  function noRecovery(f: Awaited<ReturnType<typeof budgetCase>>) {
+    expect(f.h.stub.calls.readPaneCalls).toHaveLength(0)
+    expect(f.h.stub.calls.spawnCalls).toHaveLength(0)
+    expect(f.h.stub.calls.resumeCalls).toHaveLength(0)
+    expect(f.h.stub.calls.killCalls).toHaveLength(0)
+    expect(getFailureCount(f.p)).toBe(0)
+    expect(f.h.triggers).toHaveLength(0)
+    expect(f.refused()).toBe(1)
+  }
+
+  test.each([false, true].map(durable => ({ durable })))('text refusal, durable=$durable: retry types and submits the complete command', async ({ durable }) => {
+    const f = await budgetCase('text', durable)
+    expect((await f.run()).outcome).toBe('transient')
+    expect(f.keys()).toHaveLength(0)
+    expect(f.input()).toBe('')
+    expect(f.submitted).toHaveLength(0)
+    const draftAfterRefusal = f.life.reconnectInput(f.p)
+    const holdAfterRefusal = f.disk?.fresh().load(f.p)
+    expect((await f.run()).outcome).toBe('ok')
+    expect(f.submitted).toEqual([RECONNECT_TEXT])
+    expect(f.keys()).toEqual([RECONNECT_TEXT, 'Enter'])
+    expect(draftAfterRefusal).toBeUndefined()
+    if (f.disk) {
+      expect(holdAfterRefusal).toEqual({ kind: 'clear' })
+      expect(f.disk.store.get(f.p)).toEqual({ kind: 'clear' })
+      expect(f.disk.fresh().load(f.p)).toEqual({ kind: 'clear' })
+    }
+    expect(f.life.reconnectInput(f.p)).toBeUndefined()
+    expect(f.life.deferred(f.p)).toBeUndefined()
+    expect(f.life.inputHeld(f.p)).toBe(false)
+    noRecovery(f)
+  })
+
+  test('text refusal with failed durable removal holds input without submitting', async () => {
+    const f = await budgetCase('text', true)
+    f.disk!.faults.remove = true
+    expect((await f.run()).outcome).toBe('input-unconfirmed')
+    expect(f.life.inputHeld(f.p)).toBe(true)
+    expect(f.disk!.store.get(f.p)).toMatchObject({ kind: 'blocked', code: 'INPUT_HOLD_CLEAR_FAILED' })
+    expect(f.disk!.fresh().load(f.p)).toMatchObject({ kind: 'record', record: { step: 'text-intent' } })
+    expect((await f.run()).outcome).toBe('input-unconfirmed')
+    expect(f.keys()).toHaveLength(0)
+    expect(f.input()).toBe('')
+    expect(f.submitted).toHaveLength(0)
+    noRecovery(f)
+  })
+
+  test.each([false, true].flatMap(durable => (['Enter', 'admission', 'before-text'] as const).map(boundary => ({ durable, boundary }))))(
+    '$boundary refusal, durable=$durable: retry preserves only successfully typed input', async ({ durable, boundary }) => {
+      const f = await budgetCase(boundary, durable), typed = boundary === 'Enter'
+      expect((await f.run()).outcome).toBe('transient')
+      expect(f.keys()).toHaveLength(typed ? 1 : 0)
+      expect(f.keys()).toEqual(typed ? [RECONNECT_TEXT] : [])
+      expect(f.submitted).toHaveLength(0)
+      expect(f.input()).toBe(typed ? RECONNECT_TEXT : '')
+      expect(f.life.reconnectInput(f.p) === undefined).toBe(!typed)
+      const lease = f.life.acquire(f.p, 'delivery')
+      expect(lease === undefined).toBe(typed)
+      lease?.()
+      if (f.disk) {
+        const expected = typed ? { kind: 'record', record: { step: 'enter-intent' } } : { kind: 'clear' }
+        expect(f.disk.store.get(f.p)).toMatchObject(expected)
+        expect(f.disk.fresh().load(f.p)).toMatchObject(expected)
+      }
+      expect((await f.run()).outcome).toBe('ok')
+      expect(f.keys()).toEqual([RECONNECT_TEXT, 'Enter'])
+      expect(f.submitted).toEqual([RECONNECT_TEXT])
+      expect(f.life.reconnectInput(f.p)).toBeUndefined()
+      expect(f.life.deferred(f.p)).toBeUndefined()
+      if (f.disk) expect(f.disk.fresh().load(f.p)).toEqual({ kind: 'clear' })
+      noRecovery(f)
     },
   )
 })
