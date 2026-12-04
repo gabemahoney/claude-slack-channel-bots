@@ -25,6 +25,10 @@
 # Launch argv are recorded under flock, shell-quoted in stub-claude-launch-args
 # and as one JSON object per launch (cwd, instance_id, argv elements whole) in
 # stub-claude-launches.jsonl; --version only prints its pinned line.
+# An opt-in stub-claude-record-config-dir file beside the stub enables a
+# separate startup projection in stub-claude-config-dirs.jsonl: launch identity
+# and only CLAUDE_CONFIG_DIR's presence/value (absent is false/null). No other
+# environment values are recorded by this projection.
 
 set -uo pipefail
 
@@ -132,6 +136,21 @@ if launch_record="$(jq -nc --arg cwd "${REALCWD}" --arg instance_id "${AGENT_DIR
         || printf 'stub-claude[%s]: could not record the launch in %s\n' "$$" "${STUB_LAUNCHES_FILE}" >&2
 else
     printf 'stub-claude[%s]: could not build the launch record for %s\n' "$$" "${STUB_LAUNCHES_FILE}" >&2
+fi
+
+if [[ -f "${STUB_DIR}/stub-claude-record-config-dir" ]]; then
+    config_dir_present=false
+    config_dir_value=null
+    if [[ -v CLAUDE_CONFIG_DIR ]]; then
+        config_dir_present=true
+        config_dir_value="$(printf '%s' "${CLAUDE_CONFIG_DIR}" | jq -Rs .)" || exit 1
+    fi
+    config_dir_record="$(jq -nc --arg cwd "${REALCWD}" \
+        --arg instance_id "${AGENT_DIRECTOR_INSTANCE_ID:-}" --arg session_id "${SESSION_ID}" \
+        --argjson present "${config_dir_present}" --argjson value "${config_dir_value}" \
+        '{cwd: $cwd, instance_id: $instance_id, session_id: $session_id, present: $present, value: $value}')" || exit 1
+    { /usr/bin/flock -x 9 && printf '%s\n' "${config_dir_record}" >&9; } \
+        9>> "${STUB_DIR}/stub-claude-config-dirs.jsonl" || exit 1
 fi
 
 MODE="${MODE_AT_ONCE}"

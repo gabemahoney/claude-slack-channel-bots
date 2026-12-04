@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AD pre-trust diagnostics for migrated resume, fresh spawn and custom config dir.
+# AD pre-trust diagnostics and server-env isolation for default/custom config dirs.
 # Keep pre_trust logging and no-opt-out coverage; startup UI is never answered.
 
 set -euo pipefail
@@ -496,10 +496,58 @@ leg_migrated_row() {
 }
 
 
+# Check saved launch input and process-written evidence independently. All store
+# access stays in the image/HOME-guarded scenario helper; no API row exposes env.
+expect_config_dir_env() {
+    local step="$1" id="$2" work="$3" key="$4" configured="${5:-}"
+    local row record labels_text labels_json sid failed=0
+    row="$(ad_store_row "${id}")" || fail "${step}: could not read the scenario row"
+    row="$(jq -ce '.[0] | .extra_env |= (if type == "string" then fromjson else . end)
+        | .labels |= (if type == "string" then fromjson else . end)
+        | select((.extra_env | type) == "object" and (.labels | type) == "object")' <<< "${row}")" \
+        || fail "${step}: scenario row has no valid saved env/labels objects"
+    sid="$(jq -er '.session_id | select(type == "string" and length > 0)' <<< "${row}")" \
+        || fail "${step}: scenario row has no session id"
+    record="$(jq -sce --arg id "${id}" --arg cwd "${work}" --arg sid "${sid}" \
+        '[.[] | select(.instance_id == $id and .cwd == $cwd and .session_id == $sid)]
+         | if length == 1 then .[0] else error("expected exactly one selector projection for this launch") end' \
+        "${SCENARIO_STUB_DIR}/stub-claude-config-dirs.jsonl")" \
+        || fail "${step}: no unique process-written selector projection"
+
+    if [[ -z "${configured}" ]]; then
+        if ! jq -e '.extra_env | has("CLAUDE_CONFIG_DIR") | not' <<< "${row}" > /dev/null; then
+            echo "FAIL: ${TEST_NAME}: ${step}: saved extra_env contains CLAUDE_CONFIG_DIR" >&2
+            failed=1
+        fi
+        if ! jq -e '.present == false and .value == null' <<< "${record}" > /dev/null; then
+            echo "FAIL: ${TEST_NAME}: ${step}: launched stub inherited CLAUDE_CONFIG_DIR" >&2
+            failed=1
+        fi
+        labels_text="$(fmk_text personaDefaultConfigDirLabels "${key}" "${HOME}")" \
+            || fail "${step}: could not derive default config-dir labels"
+    else
+        jq -e --arg dir "${configured}" '.extra_env.CLAUDE_CONFIG_DIR == $dir' <<< "${row}" > /dev/null \
+            || fail "${step}: saved extra_env lost the configured selector"
+        jq -e --arg dir "${configured}" '.present == true and .value == $dir' <<< "${record}" > /dev/null \
+            || fail "${step}: launched stub lost the configured selector"
+        labels_text="$(fmk_text personaConfigDirLabels "${key}" "${HOME}" "${configured}")" \
+            || fail "${step}: could not derive configured config-dir labels"
+    fi
+    labels_json="$(jq -Rsc 'split("\n") | map(select(length > 0)
+        | capture("^(?<k>[^=]+)=(?<v>.*)$") | {(.k): .v}) | add' <<< "${labels_text}")" \
+        || fail "${step}: could not parse expected labels"
+    jq -e --argjson want "${labels_json}" '.labels as $labels
+        | $want | all(to_entries[]; $labels[.key] == .value)' <<< "${row}" > /dev/null \
+        || fail "${step}: config_dir label disagrees with the resolved persona folder"
+    (( failed == 0 )) || fail "${step}: server-env isolation regression (saved row and launched process checked)"
+    echo "${TEST_NAME}: ${step}: saved row, launched stub and config_dir labels agree"
+}
+
 legs_new_personas() {
     local step="new personas" creds="${SCENARIO_ROOT}/credentials-new" b_work c_work c_config="${SCENARIO_ROOT}/claude-config-fresh"
     local b_creds c_creds srv log0 leg_start table="${SCENARIO_ROOT}/new-calls.tsv" want sends spawn_at b_sid c_sid
     local b_pane="${SCENARIO_ROOT}/pane-spawned.txt" c_pane="${SCENARIO_ROOT}/pane-configdir.txt" b_session c_session
+    local inherited="${SCENARIO_ROOT}/inherited"
 
     b_work="$(make_workdir spawned)"
     c_work="$(make_workdir configdir)"
@@ -520,6 +568,15 @@ legs_new_personas() {
     stub_mode "${b_work}" "${STUB_MODE_AT_ONCE}"
     stub_mode "${c_work}" "${STUB_MODE_AT_ONCE}"
 
+    # b.o72: inject only into the real CLI start, never the harness or a
+    # direct tmux global-environment edit. B has no configured selector; C
+    # remains an explicit-config control. The stub projects just this variable.
+    require_scenario_home "${step}: inherited selector fixture"
+    mkdir -m 700 "${inherited}" || fail "${step}: could not create the inherited folder"
+    [[ "${inherited}" != "${HOME}/.claude" && "${inherited}" != "${c_config}" ]] \
+        || fail "${step}: inherited selector fixture is not distinct"
+    printf 'enabled\n' | write_file "${SCENARIO_STUB_DIR}/stub-claude-record-config-dir"
+
     # Step 3: the live start spawns both.
     new_state_dir new
     mkdir -m 700 "${creds}"
@@ -530,7 +587,9 @@ legs_new_personas() {
         "$(persona_json "${C_NAME}" "${c_creds}" "${c_work}" "${C_CHANNEL}" "${c_config}")"
     log0="$(line_count "${SLACK_STATE_DIR}/server.log")"
     leg_start="$(now_s)"
+    local SCENARIO_START_ENV=("CLAUDE_CONFIG_DIR=${inherited}")
     start_server --live
+    SCENARIO_START_ENV=()
     srv="${SERVER_PID}"
     wait_for_log "$(completion_match 2)" "${START_WAIT_S}" "${step}: the start pass never completed"
 
@@ -544,6 +603,9 @@ legs_new_personas() {
     wait_until "${CONNECT_WAIT_S}" "${step}: the server never registered C's session" \
         log_fragment_seen "${log0}" "[slack] Session connected: persona ${C_REF}"
     echo "${TEST_NAME}: ${step}: B reads waiting (session_id ${b_sid}), C reads waiting (session_id ${c_sid})"
+
+    expect_config_dir_env "${step}: B's default config dir" "${B_ID}" "${b_work}" "${B_KEY}"
+    expect_config_dir_env "${step}: C's configured control" "${C_ID}" "${c_work}" "${C_KEY}" "${c_config}"
 
     call_table "${table}"
     echo "${TEST_NAME}: ${step}: the start pass's summary (recorded): $(log_hits "${log0}" "$(completion_match 2)" | tail -n 1 | cut -f3)"

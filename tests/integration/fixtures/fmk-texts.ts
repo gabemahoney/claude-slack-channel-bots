@@ -1371,6 +1371,8 @@
  *                                 `<home>/.claude` to its real path (the one
  *                                 derivation the spawn labels and the collision
  *                                 ladder's `config_dir` comparison share)
+ *   personaConfigDirLabels <key> <home> <config-dir>
+ *                                 the same labels for an explicitly configured directory
  *
  * The per-persona model and effort entries (test-49; b.fx2):
  *   MODEL_ARG_PREFIX              src/agent-director-template.ts MODEL_ARG_PREFIX:
@@ -4074,11 +4076,15 @@ async function preTrustLogLine(entry: string, ref: string, verb: string, value: 
 
 /** The labels a spawn of persona `key` with no claude_config_dir carries under `home`, one per line. */
 async function personaDefaultConfigDirLabels(key: string, home: string): Promise<string> {
+  return personaConfigDirLabels(key, home)
+}
+
+async function personaConfigDirLabels(key: string, home: string, configDir?: string): Promise<string> {
   const service = await stringExport('persona-identity.ts', 'SERVICE_LABEL')
   const personaPrefix = await stringExport('persona-identity.ts', 'PERSONA_LABEL_PREFIX')
   const configDirPrefix = await stringExport('persona-identity.ts', 'CONFIG_DIR_LABEL_PREFIX')
   const labelOf = await functionExport('session-manager.ts', 'personaConfigDirLabelValue')
-  const label = builtText('session-manager.ts', 'personaConfigDirLabelValue', labelOf(undefined, home))
+  const label = builtText('session-manager.ts', 'personaConfigDirLabelValue', labelOf(configDir, home))
   return [service, 'tag_prompt=1', `${personaPrefix}${key}`, `${configDirPrefix}${label}`].join('\n')
 }
 
@@ -4174,6 +4180,9 @@ const FN_ENTRIES: Readonly<Record<string, FnEntry>> = {
   ),
   personaDefaultConfigDirLabels: exactArguments('personaDefaultConfigDirLabels', ['key', 'home'], ([key, home]) =>
     personaDefaultConfigDirLabels(key!, home!),
+  ),
+  personaConfigDirLabels: exactArguments('personaConfigDirLabels', ['key', 'home', 'config-dir'], ([key, home, configDir]) =>
+    personaConfigDirLabels(key!, home!, configDir!),
   ),
 }
 

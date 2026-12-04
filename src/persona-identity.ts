@@ -364,10 +364,10 @@ export interface PersonaSpawnEnvInput {
  * always, last. No variable name uses
  * agent-director's reserved `AGENT_DIRECTOR_` prefix.
  *
- * Every launch of a persona's Claude takes its environment from here: each
- * spawn passes it as `extra_env`, and agent-director's resume, which takes
- * only the instance ID, restores the environment stored with the row at its
- * spawn.
+ * Each spawn passes these explicit overrides as `extra_env`. CSCB's executable
+ * entries scrub the starter's CLAUDE_CONFIG_DIR before agent-director calls.
+ * Existing tmux globals can still supply an omitted selector; resume takes
+ * only the instance ID and restores the environment saved with the row.
  */
 export function personaSpawnEnv(input: PersonaSpawnEnvInput): Record<string, string> {
   return {

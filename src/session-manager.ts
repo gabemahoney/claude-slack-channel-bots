@@ -6851,6 +6851,8 @@ function spawnHomeDir(): string {
  * as configured and is absent when none is; the `config_dir` label is
  * `configDirLabel`, the hash of its real path from the launch's pre-launch
  * check (`checkLaunchConfigDir`), never of its lexical path.
+ * The executable entries scrub the starter's selector; existing tmux globals
+ * and a resume's saved environment remain outside that scrub.
  *
  * extra_env unconditionally carries CSCB_CRONTABLE_PATH (the resolved,
  * tilde-expanded, absolute cron_table_path from the config) so bots can

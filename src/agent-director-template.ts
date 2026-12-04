@@ -100,10 +100,11 @@ function mergeDeps(overrides?: Partial<TemplateInstallDeps>): TemplateInstallDep
  * Each persona contributes its effective `claude_config_dir` (per-persona,
  * else top-level — already resolved on the `Persona`), the directory
  * session-manager.ts buildSpawnParams exports as `CLAUDE_CONFIG_DIR` at spawn
- * time. When a persona has none, no `CLAUDE_CONFIG_DIR` is exported and
- * Claude Code falls back to its own default config dir, `~/.claude` — so that
- * same default must appear here (`resolveClaudeConfigDir`, built from the
- * home directory at call time, not hardcoded), or a subscription-seat persona
+ * time. When a persona has none, no `CLAUDE_CONFIG_DIR` override is exported;
+ * CSCB's entries scrub the starter's selector. The expected default is
+ * `~/.claude`; existing tmux globals and saved resume environments are not
+ * changed by that scrub. The default must appear here (`resolveClaudeConfigDir`,
+ * built from the home directory at call time, not hardcoded), or a subscription-seat persona
  * that relies on the default would get no rule.
  *
  * Persona config dirs are already tilde-expanded and absolute (config.ts), so
