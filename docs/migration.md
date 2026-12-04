@@ -300,30 +300,31 @@ For a pre-persona host, do steps 1, 2, 3, 5 and 6 in the separate staged file at
 7. **Rewrite crontable lines to name personas.** A crontable target that names a channel matches no persona, and the line is logged `unknown-persona` each time it fires. Rewrite each target as a persona's name or key (see [Scheduled Prompts](scheduled-prompts.md#scheduled-prompts-cscb_cron)).
 8. **Update `/interject` callers to send `persona`.** A request without `persona` is refused with 400, and a successful response holds only `ok` and `persona`. Change every script that calls `/interject`, including host crontab `curl` lines, to name a persona by name or key (see [Interject](bots.md#interject)).
 
+### Upgrading to per-Bot Agent Delivery
+
+On the running 0.19.3 bridge, add `"agent_delivery": "typed"` or `"agent_delivery": "busy_send"` to every Claude Bot in `config.json`; [Configuration](configuration.md#personas-configjson) explains the choices. Wait for and read the current preview. Then [confirm](reload.md#confirming-a-change) and verify the successful `reload-applied` outcome before upgrading.
+
+An Agent Delivery-only confirmation has no effect on the Bot or its running session, with its Conversation kept; the record retains the confirmed values. Saving or restarting alone does not confirm an edit. The next release requires `agent_delivery` on every Claude Bot and uses it from that Bot's first Launch there.
+
 ### Downgrading to an earlier release
 
-Once a release with the queue record kinds `submitted` and `submission-blocked` has run, going back to an older CSCB that cannot read that format is unsupported. Do not follow the phases below for such a target, even after draining the queues. There is no migration or replay workaround; see [Delivery and reconnect compatibility](agent-director.md#delivery-and-reconnect-compatibility).
+Once a release with the queue record kinds `submitted` and `submission-blocked` has run, going back to an older CSCB that cannot read that format is unsupported, even after draining the queues; there is no migration or replay workaround (see [Delivery and reconnect compatibility](agent-director.md#delivery-and-reconnect-compatibility)). Follow all four phases below in order only for a target that supports the current queue format, including when the configuration already fits.
 
-A state directory containing `abandoned` records must not be used with a CSCB release that cannot read them. That release quarantines the unknown abandonment record and replays the retained message as open, re-offering the very message the operator stopped. Draining or compaction does not make that downgrade safe; keep the abandonment records and retained history intact.
-
-The four phases below apply only to a target that supports the current queue format. Follow all four phases in order, including when the configuration already fits the target release.
+A state directory containing `abandoned` records must not be used with a CSCB release that cannot read them: it quarantines the unknown abandonment record and replays the retained message as open, re-offering the very message the operator stopped. Draining or compaction does not make that downgrade safe; keep the abandonment records and retained history intact. An earlier CSCB release without Reaction Notice support quarantines queued Reaction Notices, so undelivered notices cannot be delivered there.
 
 An earlier release cannot use `channel_mode`, the shared list or `thread_hybrid`; restore its configuration and applied baseline from the [preserved upgrade references](#upgrading-from-018x). Those references contain no changes made since the upgrade; `channel-delivery.json` is a stale preserved reference that the current release never reads.
-
-An earlier CSCB release without Reaction Notice support quarantines queued Reaction Notices, so undelivered notices cannot be delivered there.
 
 1. **Stop sending and empty the queues:** while the current release runs, change every `thread_hybrid` channel to another delivery value and confirm; wait until every *Thread Memory not saved* or *Thread Memory unreadable* report has been followed by *Thread Memory recovered*; then restart once with `claude-slack-channel-bots clean_restart --server` to tidy the queues at start. Wait until `server.log` shows every received item delivered or durably abandoned by the operator. Otherwise explicitly accept that remaining undelivered messages and Reaction Notices are lost when using the earlier release.
 
    An item's `message-delivered` line confirms delivery; `message-abandoned` confirms durable operator abandonment, not delivery. A reaction is resolved when its `reaction-received` line is followed by either outcome (delivery carries `source=reaction`), or by `reaction-withdrawn`, which needs no delivered line.
 2. **Disable resume on the current release.** Set `resume_enabled` to `false` in `config.json`, [confirm the pending change](reload.md#confirming-a-change), and verify `config.json.last-applied` holds `resume_enabled: false`. Keep the current server running until this is applied.
+   For 0.19.2 and earlier, which refuse a configuration or record containing `agent_delivery`, remove `agent_delivery` from every Bot in `config.json` and confirm on the still-running 0.19.3 before an earlier release reads either file; verify `config.json.last-applied` no longer holds `agent_delivery`. Removing it does not make an otherwise unsupported downgrade safe.
    If the target release does not support `queued_ack_reaction`, remove it from `config.json`, confirm while the current server is running, and verify it is absent from `config.json.last-applied`.
    If the target release does not support the persona keys `model` and `effort`, remove them from every persona that sets them, confirm while the current server is running, and verify `config.json.last-applied` holds neither. These precautions do not replace any phase.
 3. **Stop with the bots, then install and pin the earlier build.** Run `claude-slack-channel-bots stop --stop-bots` and verify it succeeds, then install the earlier build (for example `bun install -g claude-slack-channel-bots@<version>`). While stopped, save the current `config.json`, `config.json.last-applied`, `config.json.request`, `config.json.pending` and `config.json.apply` outside the state directory for upgrading again. Prepare copies of the old references with `resume_enabled: false` and phase 2's settings precautions, validate them with the earlier release, then restore them as `config.json` and `config.json.last-applied`; keep the current request, pending and apply files out of the state directory. Restore the earlier build's required Claude Code version pin before starting it.
 4. **Start the earlier release fresh with channels, then restore resume.** Run `claude-slack-channel-bots start`; verify every bot starts a new conversation with that release’s channels launch and no configuration load error. Only then set `resume_enabled` back to its previous value and confirm the change.
 
-The earlier release ignores Thread Memory and leaves its files alone. It delivers as ordinary messages replies still waiting for a thread decision, or decided since the queue was last tidied; it sets aside those decisions' records as unreadable and logs each in `server.log`, with no alert.
-
-Before upgrading again, stop with the bots and restore the saved current configuration, applied baseline and pending inputs. CSCB reports *Thread Memory changed while stopped* on upgrading again.
+The earlier release ignores Thread Memory and leaves its files alone; it delivers as ordinary messages replies still waiting for a thread decision, or decided since the queue was last tidied, it sets aside those decisions' records as unreadable and logs each in `server.log`, with no alert. Before upgrading again, stop with the bots and restore the saved current configuration, applied baseline and pending inputs. CSCB reports *Thread Memory changed while stopped* on upgrading again.
 
 ---
 

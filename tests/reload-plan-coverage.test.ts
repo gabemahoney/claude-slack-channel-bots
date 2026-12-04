@@ -38,6 +38,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import {
+  AGENT_DELIVERY_VALUES,
+  CHANNEL_MODES,
   CHANNEL_ENTRY_KEYS,
   channelModeOf,
   DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS,
@@ -316,6 +318,23 @@ function classes(c: Partial<Classes>): Classes {
     ...c,
   }
 }
+
+describe('optional agent_delivery declarations', () => {
+  const declarations = [undefined, ...AGENT_DELIVERY_VALUES]
+  test.each(CHANNEL_MODES.flatMap(channel_mode => declarations.flatMap(before => declarations.map(after => ({ channel_mode, before, after })))))(
+    '$channel_mode, $before to $after: parsed declarations belong only to the in-place class',
+    ({ channel_mode, before, after }) => {
+      const declared = (value: typeof before): Partial<PersonaInput> => value === undefined ? {} : { agent_delivery: value }
+      const changed = before !== after
+      expect(IN_PLACE_SETTINGS).toContain('agent_delivery')
+      expect(UNCOMPARED_PERSONA_FIELDS).not.toContain('agent_delivery')
+      expect(classesOf(planBetween(input({ channel_mode }, declared(before)), input({ channel_mode }, declared(after)))))
+        .toEqual(classes(changed
+          ? { inPlace: [['alpha', ['agent_delivery']]] }
+          : { unchanged: ['alpha'], noEffectiveChange: true }))
+    },
+  )
+})
 
 /** The top-level settings of each channel mode: the switch absent, and the switch on. */
 const DECLARATIVE_TOP: Record<string, unknown> = {}

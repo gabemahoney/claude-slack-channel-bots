@@ -215,7 +215,7 @@ export type DestructiveSetting = (typeof DESTRUCTIVE_SETTINGS)[number]
 /**
  * The settings applied in place, immediately,
  * in the order they are reported. Both modes use the same channel list,
- * destination, DM, reply reminder and Reaction Notice settings.
+ * destination, DM, reply reminder, Reaction Notice and bridge Agent Delivery settings.
  */
 export const IN_PLACE_SETTINGS = [
   'channels',
@@ -225,6 +225,7 @@ export const IN_PLACE_SETTINGS = [
   'dm.contact',
   'stop_hook_bootstrap',
   'reaction_notices',
+  'agent_delivery',
 ] as const
 
 /** A setting applied in place. `channels`: the set of channel IDs; `delivery`: a kept channel's mode. */
@@ -502,7 +503,7 @@ function samePathWith(facts: ChangePlanFacts): (a: string | undefined, b: string
   return (a, b) => a === b || (a !== undefined && b !== undefined && facts.realPath(a) === facts.realPath(b))
 }
 
-/** Shared channel, destination, DM, reminder and Reaction Notice settings apply in place in either mode. */
+/** Shared channel, destination, DM, reminder, Reaction Notice and bridge Agent Delivery settings apply in place in either mode. */
 function personaSectionChanges(before: Persona, after: Persona): InPlaceSetting[] {
   const was = new Map(before.channels.map((c) => [c.id, c.delivery]))
   const now = new Map(after.channels.map((c) => [c.id, c.delivery]))
@@ -514,6 +515,7 @@ function personaSectionChanges(before: Persona, after: Persona): InPlaceSetting[
     'dm.contact': before.dm.contact !== after.dm.contact,
     stop_hook_bootstrap: before.stop_hook_bootstrap !== after.stop_hook_bootstrap,
     reaction_notices: before.reaction_notices !== after.reaction_notices,
+    agent_delivery: before.agent_delivery !== after.agent_delivery,
   }
   return IN_PLACE_SETTINGS.filter((setting) => changed[setting])
 }
@@ -613,7 +615,8 @@ function configDirsDiffer(applied: PersonaConfig, candidate: PersonaConfig, home
  *   everything fresh;
  * - modified in place: `channels` (the set of IDs), a kept channel's
  *   `delivery`, `permission_prompts`, `dm.enabled`, `dm.contact` or
- *   `stop_hook_bootstrap` changed. The same fields apply in both modes;
+ *   `stop_hook_bootstrap`, `reaction_notices` or the optional bridge
+ *   `agent_delivery` declaration changed. The same fields apply in both modes;
  * - credentials changed: same `credentials_file` by real path, and the
  *   current digest or marker differs from the held one (never in dry run or
  *   with nothing held). May come with in-place changes;
@@ -995,6 +998,10 @@ function credentialsEffect(c: CredentialsPersonaChange): string {
     : `${unusable}: the current connection is kept, instance kept`
 }
 
+/** The preview effect of a bridge Agent Delivery declaration change; never describes other edits. */
+export const BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE =
+  'agent_delivery changed: applied in place; this agent_delivery change has no effect on the Bot or its running session on this release, and its Conversation is kept; the next release requires agent_delivery on every Claude Bot and uses it from that Bot\'s first Launch there'
+
 /**
  * One persona's non-destructive effects, or undefined when it has none with a
  * line of its own. Its own next-launch changes state one clause per group
@@ -1010,7 +1017,9 @@ function modifiedLine(
 ): string | undefined {
   const effects: string[] = []
   if (inPlace !== undefined) {
-    effects.push(`${inPlace.settings.join(', ')} changed: applied in place immediately, instance kept`)
+    const settings = inPlace.settings.filter((setting) => setting !== 'agent_delivery')
+    if (settings.length > 0) effects.push(`${settings.join(', ')} changed: applied in place immediately, instance kept`)
+    if (inPlace.settings.includes('agent_delivery')) effects.push(BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE)
   }
   if (nextLaunch !== undefined) {
     for (const { group, settings } of nextLaunchGroups(nextLaunch.own)) {

@@ -51,6 +51,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import {
+  AGENT_DELIVERY_VALUES,
   channelModeOf,
   DM_DESTINATION,
   MAX_AGENT_DIRECTOR_CALL_TIMEOUT_MS,
@@ -77,6 +78,7 @@ import { REVIEW_OMISSION_CLAUSE, REVIEW_FUTURE_CLAUSE, REVIEW_RESET_CLAUSE, REVI
 import { renderPersonaRef } from '../src/persona-identity.ts'
 import type { PersonaBringUpStep } from '../src/persona-start.ts'
 import {
+  BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE,
   buildChangePlan,
   reviewedChannelLine,
   type ReviewedChannelView,
@@ -529,6 +531,72 @@ describe('destructive modify', () => {
 // ---------------------------------------------------------------------------
 // In place
 // ---------------------------------------------------------------------------
+
+describe('agent_delivery bridge preview', () => {
+  test('the bridge clause pins the current effect and the next-release first-Launch requirement', () => {
+    expect(BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE).toBe("agent_delivery changed: applied in place; this agent_delivery change has no effect on the Bot or its running session on this release, and its Conversation is kept; the next release requires agent_delivery on every Claude Bot and uses it from that Bot's first Launch there")
+  })
+
+  test('one counted line per affected Bot in candidate order, escaped once, with no generic clause', () => {
+    const unusual = 'quo"te\\bot'
+    const before = baseInput()
+    before.personas[1]!.name = unusual
+    const after = structuredClone(before)
+    after.personas[0]!.agent_delivery = AGENT_DELIVERY_VALUES[0]
+    after.personas[1]!.agent_delivery = AGENT_DELIVERY_VALUES[1]
+    after.personas.reverse()
+    const { plan, lines } = previewBetween(parse(before), parse(after))
+    expect(plan.noEffectiveChange).toBe(false)
+    expect(changePlanCounts(plan)).toEqual(counts({ inPlace: 2 }))
+    expect(lines).toEqual([
+      header({ inPlace: 2 }),
+      `persona ${renderPersonaRef(unusual)}: ${BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE}.`,
+      `persona ${renderPersonaRef('alpha')}: ${BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE}.`,
+    ])
+  })
+
+  test('same parsed declaration after whitespace, key-order and escaped-spelling rewrites keeps no-effective-change wording', () => {
+    const before = baseInput()
+    before.personas[0]!.agent_delivery = AGENT_DELIVERY_VALUES[0]
+    const rewritten = { ...before, personas: before.personas.map(p => Object.fromEntries(Object.entries(p).reverse())) }
+    const bytes = JSON.stringify(rewritten, null, 4).replace('"typed"', '"t\\u0079ped"')
+    expect(bytes).not.toBe(JSON.stringify(before))
+    expect(previewBetween(parse(before), parse(undefined, bytes)).lines).toEqual([NO_EFFECT_LINE])
+  })
+
+  test('mixed edits retain their other effects on one Bot line, with no-effect wording scoped to agent_delivery', () => {
+    const { plan, lines } = preview(edited(c => {
+      const b = entry(c, 'bravo')
+      b.agent_delivery = AGENT_DELIVERY_VALUES[0]
+      b.channels![1]!.delivery = 'all'
+      b.model = SENTINEL_MODEL
+    }), bravoRotated())
+    expect(changePlanCounts(plan)).toEqual(counts({ inPlace: 1, credentials: 1 }))
+    expect(lines).toEqual([
+      header({ inPlace: 1, credentials: 1 }),
+      'persona "bravo" (key=bravo): delivery changed: applied in place immediately, instance kept; ' +
+        `${BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE}; ${ownNextLaunchEffect(['model'])}; ` +
+        `credentials file ${JSON.stringify(credentialsOf('bravo'))} changed: a new connection opens, then the old one closes, instance kept.`,
+    ])
+  })
+
+  test('added, removed and destructive Bots keep their ordinary precedence without a bridge clause', () => {
+    const before = baseInput()
+    before.personas[0]!.agent_delivery = AGENT_DELIVERY_VALUES[0]
+    const after = structuredClone(before)
+    after.personas.shift()
+    entry(after, 'bravo').agent_delivery = AGENT_DELIVERY_VALUES[1]
+    entry(after, 'bravo').working_directory = join(root, 'moved')
+    after.personas.push(persona('delta', 'C0D0001', { agent_delivery: AGENT_DELIVERY_VALUES[0] }))
+    const { plan, lines } = previewBetween(parse(before), parse(after))
+    expect(changePlanCounts(plan)).toEqual(counts({ added: 1, removed: 1, destructive: 1 }))
+    expect(lines).toHaveLength(4)
+    expect(lines[1]).toStartWith('DESTRUCTIVE: persona "alpha" (key=alpha) is removed')
+    expect(lines[2]).toStartWith('DESTRUCTIVE: persona "bravo" (key=bravo) working_directory changed')
+    expect(lines[3]).toBe('persona "delta" (key=delta) is added: it will be brought up and launched.')
+    expect(lines.join('\n')).not.toContain(BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE)
+  })
+})
 
 describe('in-place changes', () => {
   test.each<[InPlaceSetting, (b: PersonaInput) => void]>([

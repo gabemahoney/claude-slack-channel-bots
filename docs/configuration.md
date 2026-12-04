@@ -12,6 +12,10 @@ The top level holds a required `personas` array and the [server-wide settings](s
 
 The first start of an install applies the file as it stands. After that, the server runs a recorded copy, and an edit changes nothing until you confirm it; a server restart alone doesn't apply it. See [Reload](reload.md#reload), and [What a confirmation applies](reload.md#what-a-confirmation-applies) for how each kind of change is applied. Postinstall creates a skeleton with an empty persona list, `{"personas": []}`, which is valid: the server starts with no persona connected.
 
+Per-persona `agent_delivery` is optional on 0.19.3: `"typed"` and `"busy_send"` are accepted exactly as written, with no effect on the Bot or its running session. Without a value, the key stays absent, with no default or inheritance; the next release requires it on every Claude Bot and uses it from that Bot's first Launch there. Follow [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery) to prepare.
+
+For the next release, **Busy Send** holds messages and hands them over when the Bot is ready; **Typed** types them in as a person would and is needed where Busy Send is refused, such as the InferenceHub/Bedrock endpoint. This choice is separate from each channel's `delivery` below.
+
 ### Example
 
 A complete `config.json` in strict mode (`channel_mode` absent, the default), with three personas. Replace the channel IDs, user IDs and paths with your own.
@@ -27,31 +31,24 @@ A complete `config.json` in strict mode (`channel_mode` absent, the default), wi
   "personas": [
     {
       "name": "planner", "credentials_file": "~/.config/claude-slack-channel-bots/planner-credentials.json",
-      "working_directory": "~/projects/alpha",
+      "working_directory": "~/projects/alpha", "agent_delivery": "typed",
       "channels": [{ "id": "C0123456789", "delivery": "all" }, { "id": "C0555555555", "delivery": "all" }],
       "permission_prompts": "C0123456789"
     },
     {
       "name": "reviewer", "credentials_file": "~/.config/claude-slack-channel-bots/reviewer-credentials.json",
-      "working_directory": "~/projects/beta",
+      "working_directory": "~/projects/beta", "agent_delivery": "busy_send",
       "channels": [{ "id": "C0555555555", "delivery": "mentions" }, { "id": "C0666666666", "delivery": "off" }, { "id": "C0777777777", "delivery": "thread_hybrid" }],
-      "dm": { "enabled": true, "contact": "U0123456789" },
-      "permission_prompts": "dm",
-      "claude_config_dir": "~/.claude-reviewer",
-      "model": "opus", "effort": "high",
-      "reaction_notices": false, "stop_hook_bootstrap": false
+      "dm": { "enabled": true, "contact": "U0123456789" }, "permission_prompts": "dm",
+      "claude_config_dir": "~/.claude-reviewer", "model": "opus", "effort": "high", "reaction_notices": false, "stop_hook_bootstrap": false
     },
     {
       "name": "helpdesk", "credentials_file": "~/.config/claude-slack-channel-bots/helpdesk-credentials.json",
-      "working_directory": "~/projects/helpdesk",
-      "dm": { "enabled": true, "contact": "U0987654321" },
-      "permission_prompts": "dm"
+      "working_directory": "~/projects/helpdesk", "agent_delivery": "typed", "dm": { "enabled": true, "contact": "U0987654321" }, "permission_prompts": "dm"
     }
   ],
-  "port": 3100, "session_restart_delay": 60,
-  "claude_config_dir": "~/.claude-bots",
-  "queued_ack_reaction": "beehive", "ack_reaction": "spinthinking",
-  "reply_chunk_limit": 3000, "reply_chunk_mode": "newline"
+  "port": 3100, "session_restart_delay": 60, "claude_config_dir": "~/.claude-bots",
+  "queued_ack_reaction": "beehive", "ack_reaction": "spinthinking", "reply_chunk_limit": 3000, "reply_chunk_mode": "newline"
 }
 ```
 
@@ -71,8 +68,7 @@ A complete `config.json` in strict mode (`channel_mode` absent, the default), wi
 | `model` | string | no | none (Claude Code chooses) | The Claude model the persona's instance starts with, such as `opus`, `opus[1m]` or a full model ID, used exactly as written. Per persona only. See [Next-launch settings](#next-launch-settings). |
 | `effort` | string | no | none (Claude Code chooses) | The effort level the persona's instance starts with: `low`, `medium`, `high`, `xhigh` or `max`. Per persona only. See [Next-launch settings](#next-launch-settings). |
 | `reaction_notices` | boolean | no | `true` | Reaction Notice switch for this persona in both modes. Persona-only, with no top-level inheritance. See [Reaction Notices](bots.md#reaction-notices). |
-
-`dm` is an object holding `enabled` and `contact`: `"dm": { "enabled": true, "contact": "U0123456789" }`. It applies in both modes.
+| `agent_delivery` | string | no | none | Optional preparation in both modes: `"typed"` or `"busy_send"`, case-sensitive, per persona only. No effect in 0.19.3; see the explanation above. |
 
 A path is absolute, `~` or starts with `~/`. Structured configured-path fields in Slack notices, logs and previews show the full path, with `~` expanded and safe quoting and escaping, even when token-shaped. Actual credentials and untrusted failure text remain redacted, including a configured path quoted inside that text.
 

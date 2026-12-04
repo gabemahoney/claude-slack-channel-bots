@@ -313,6 +313,8 @@ import {
   CLI_TEARDOWN_FAILED_LABEL
 } from '../src/cli-teardown.ts'
 import {
+  AGENT_DELIVERY_VALUES,
+  buildAgentDeliveryInvalidReason,
   CHANNEL_ENTRY_KEYS,
   CONFIG_FILE_NAME,
   DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS,
@@ -450,6 +452,7 @@ import { APPLY_FILE_SUFFIX, PENDING_FILE_SUFFIX } from '../src/reload.ts'
 import { REVIEW_REQUEST_SUFFIX } from '../src/reload-request.ts'
 import { RELOAD_NOOP } from '../src/reload-apply.ts'
 import {
+  BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE,
   buildChangePlan,
   DESTRUCTIVE_PREFIX,
   DESTRUCTIVE_SETTINGS,
@@ -985,6 +988,8 @@ describe('README.md', () => {
     /** Shared review also covers same-value assignments, with no ordinary in-place diff. */
     const SHARED_REVIEW_ROW: Expected = { label: 'reviewed channel assignments', find: naming('channels'), session: 'Kept', destructive: false }
 
+    const AGENT_DELIVERY_ROW: Expected = { label: 'agent_delivery declaration', find: naming('agent_delivery'), session: 'Kept', destructive: false }
+
     /**
      * One entry per change kind and shared review the plan classifies,
      * the settings expanded from the plan's exported classes. A new kind in the
@@ -1001,8 +1006,9 @@ describe('README.md', () => {
     > = {
       sharedReview: [SHARED_REVIEW_ROW],
       inPlace: [
-        { label: IN_PLACE_SETTINGS.filter(s => s !== 'stop_hook_bootstrap').join(', '), find: naming(...IN_PLACE_SETTINGS.filter(s => s !== 'stop_hook_bootstrap')), session: 'Kept', destructive: false },
+        { label: IN_PLACE_SETTINGS.filter(s => s !== 'stop_hook_bootstrap' && s !== 'agent_delivery').join(', '), find: naming(...IN_PLACE_SETTINGS.filter(s => s !== 'stop_hook_bootstrap' && s !== 'agent_delivery')), session: 'Kept', destructive: false },
         { label: 'stop_hook_bootstrap', find: naming('stop_hook_bootstrap'), session: 'Kept', destructive: false },
+        AGENT_DELIVERY_ROW,
       ],
       credentials: [
         {
@@ -1087,7 +1093,7 @@ describe('README.md', () => {
      * obligation also fails independently when cut from its row.
      */
     describe('self-checks, on edited copies', () => {
-      const NEW_ROWS: readonly Expected[] = [SWITCH_ROW, SHARED_REVIEW_ROW]
+      const NEW_ROWS: readonly Expected[] = [SWITCH_ROW, SHARED_REVIEW_ROW, AGENT_DELIVERY_ROW]
 
       /** `text` with `edit` applied to the raw line of the one table row `expected` finds; an edit to '' removes the line. */
       function withRowEdited(text: string, expected: Expected, edit: (line: string) => string): string {
@@ -1213,6 +1219,21 @@ describe('README.md', () => {
       }
 
       const EXAMPLE_HEADINGS = [EXAMPLE_HEADING, OPEN_MODE_EXAMPLE_HEADING]
+
+      /** Complete examples prepare every Bot; ordinary omission is tested in config.test.ts. */
+      const unpreparedBots = (personas: RawPersona[]) => personas.flatMap((p, i) =>
+        AGENT_DELIVERY_VALUES.includes(p.agent_delivery as (typeof AGENT_DELIVERY_VALUES)[number]) ? [] : [i])
+
+      test.each(EXAMPLE_HEADINGS)('every Bot in complete example "%s" explicitly declares an accepted agent_delivery', heading => {
+        const { raw, config } = loadExample(heading)
+        expect(unpreparedBots(raw.personas)).toEqual([])
+        expect(raw.personas.map(p => p.agent_delivery)).toEqual(config.personas.map(p => p.agent_delivery))
+        for (let i = 0; i < raw.personas.length; i++) {
+          const edited = structuredClone(raw.personas)
+          delete edited[i]!.agent_delivery
+          expect(unpreparedBots(edited)).toEqual([i])
+        }
+      })
 
       test.each(EXAMPLE_HEADINGS)('the example under "%s" loads with no error, one resolved persona per entry, in order', (heading) => {
         const { raw, config } = loadExample(heading)
@@ -4806,6 +4827,25 @@ const AD_NAMED_VERSION = /\bagent-director v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\
 /** The release entry's row-deletion note: the one note naming agent-director's admin binary. */
 const ROW_DELETION_ELEMENT = 'the row-deletion note names `agent-director-admin`, and the agent-director version it names is the Phase 1 floor'
 
+const AGENT_DELIVERY_RELEASE_ELEMENT = 'Agent Delivery bridge release note describes optional preparation and downgrade'
+const AGENT_DELIVERY_RELEASE_LINK = `(${RUNBOOK_DOC}#upgrading-to-per-bot-agent-delivery)`
+const AGENT_DELIVERY_RELEASE_ITEMS = [
+  code('agent_delivery'), ...AGENT_DELIVERY_VALUES.map(value => code(JSON.stringify(value))), /optional/i,
+  /no effect/i, /running session/i, /Conversation(?: is)? kept/i,
+  /next release requires[^.]*every Claude Bot/i, /first Launch/i,
+  /add/i, /preview/i, /confirm/i, /0\.19\.2 and earlier/i, /remove/i,
+  AGENT_DELIVERY_RELEASE_LINK, `(${RUNBOOK_DOC}#downgrading-to-an-earlier-release)`,
+]
+
+/** The bridge entry remains audited after publishing; its procedure link identifies it. */
+function agentDeliveryReleaseEntry(changelog: string): string {
+  const entries = headings(changelog).filter(h => h.level === 2)
+    .map(h => requiredSection(changelog, h.text, CHANGELOG_FILE))
+    .filter(text => text.includes(AGENT_DELIVERY_RELEASE_LINK))
+  if (entries.length !== 1) throw new Error(`expected one Agent Delivery bridge release entry, found ${entries.length}`)
+  return flat(entries[0])
+}
+
 /**
  * One row element of the release entry: its name and its check,
  * which returns the CHANGELOG text's problems (`[]` when the element holds).
@@ -4821,6 +4861,7 @@ const RELEASE_ENTRY_CHECKS: [element: string, problems: (changelog: string) => s
       ...(entries.length > 0 && unreleased.includes(entries[0]) ? [] : [`the first \`##\` entry, "${entries[0]?.text}", is not an unreleased one`]),
     ]
   }],
+  [AGENT_DELIVERY_RELEASE_ELEMENT, changelog => docRowProblems(agentDeliveryReleaseEntry, AGENT_DELIVERY_RELEASE_ITEMS, changelog)],
   ...BREAKING_NOTE.map(([part, pattern]): [string, (changelog: string) => string[]] => [
     `the breaking note: ${part}`,
     (changelog) => lacking(flat(linkTexts(releaseNotes(changelog))), [pattern]),
@@ -5006,6 +5047,12 @@ describe('the CHANGELOG release entry, read through OPERATOR_TEXTS (list)', () =
       [RELEASE_ENTRY_CHECKS[0][0], 'an earlier release entry placed first', (text) => text.replace(/^## /m, '## 1.0.0\n\nAn earlier release.\n\n## ')],
       [RELEASE_ENTRY_CHECKS[0][0], 'a second unreleased entry', (text) => `${text}\n## Unreleased (patch)\n\nMore.\n`],
       [RELEASE_ENTRY_CHECKS[0][0], 'the unreleased entry published, none left', (text) => text.replace(/^## Unreleased\b.*$/m, '## 0.11.1 (2026-10-07)')],
+      ...AGENT_DELIVERY_RELEASE_ITEMS.map((item): [string, string, (text: string) => string] => [
+        AGENT_DELIVERY_RELEASE_ELEMENT, `bridge note lacking ${String(item)}`, text =>
+          item === AGENT_DELIVERY_RELEASE_LINK
+            ? text.replaceAll(AGENT_DELIVERY_RELEASE_LINK, '(bridge-procedure-removed)')
+            : withItemCut(text, agentDeliveryReleaseEntry, item),
+      ]),
       ...BREAKING_NOTE.map(([part]): [string, string, (text: string) => string] => [`the breaking note: ${part}`, "the breaking note dropped, as in the contract entry", breakingNote]),
       ['`access.json` is kept until rollback is no longer wanted, because the previous CSCB reads it', 'the keep sentence dropped', (text) =>
         text.replace(/ Keep `access\.json` until rollback is no longer wanted, because the previous CSCB reads it\./, '')],
@@ -8132,6 +8179,7 @@ const QUEUED_ACK_KEY = 'queued_ack_reaction' satisfies (typeof PERSONA_TOP_LEVEL
 const LEGACY_DELIVERY_FILE = 'channel-delivery.json'
 const REMOVED_MODE_KEY = 'allow_invited_channels'
 const UPGRADE_HEADING = '### Upgrading from 0.18.x'
+const AGENT_DELIVERY_UPGRADE_HEADING = '### Upgrading to per-Bot Agent Delivery'
 const UPGRADE_ANCHOR = headingSlug(UPGRADE_HEADING.replace(/^#+ /, ''))
 const REINSTALL_ANCHOR = headingSlug('Update and reinstall an existing app')
 const CONFIG_REVIEW_FILES = [CONFIG_FILE_NAME, CHANNEL_DELIVERY_FILE_NAME,
@@ -8795,7 +8843,8 @@ const README_DEO_PLACEMENTS: readonly Placement[] = [
     previous: i === 0 ? THREADS_HEADING : THREADS_SUBSECTIONS[i - 1],
   })),
   { heading: UPGRADE_HEADING, parent: MIGRATION_HEADING, previous: ROLLBACK_HEADING, next: `### ${UPGRADING_TITLE}` },
-  { heading: DOWNGRADE_HEADING, parent: MIGRATION_HEADING, previous: `### ${UPGRADING_TITLE}` },
+  { heading: AGENT_DELIVERY_UPGRADE_HEADING, parent: MIGRATION_HEADING, previous: `### ${UPGRADING_TITLE}`, next: DOWNGRADE_HEADING },
+  { heading: DOWNGRADE_HEADING, parent: MIGRATION_HEADING, previous: AGENT_DELIVERY_UPGRADE_HEADING },
 ]
 
 /** Each configuration section on the shared list and destination, and the channel-modes page's section each of its pointers must link. */
@@ -10192,5 +10241,86 @@ describe('the manual upgrade and release guidance', () => {
   test.each([RUNBOOK_DOC, 'README.md'])('self-check: %s cannot describe the old delivery file as a current store', file => {
     const text = `${operatorText(file)}\n\n${code(LEGACY_DELIVERY_FILE)} is the current delivery store.`
     expect(legacyDeliveryReferenceProblems(text)).toHaveLength(1)
+  })
+})
+
+// Bridge-only obligations. Later required-key/runtime/floor changes do not
+// belong here. Existing key tables, example loaders and term scans stay intact.
+const AGENT_DELIVERY_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
+  [CONFIGURATION_DOC, ['optional declaration, exact values, no current effect and next-release preparation', sectionOf(CONFIGURATION_DOC, '## Personas (config.json)'), [
+    code('agent_delivery'), ...AGENT_DELIVERY_VALUES.map(value => code(JSON.stringify(value))),
+    /optional/i, /omit(?:ted)?|absence|absent/i, /no effect/i, /running session/i,
+    /next release requires[^.]*every Claude Bot/i, /first Launch/i,
+    '(migration.md#upgrading-to-per-bot-agent-delivery)',
+  ]]],
+  [RUNBOOK_DOC, ['bridge preparation adds, reads the preview and confirms before the upgrade', sectionOf(RUNBOOK_DOC, AGENT_DELIVERY_UPGRADE_HEADING), [
+    code(`"agent_delivery": "${AGENT_DELIVERY_VALUES[0]}"`), /every Claude Bot/i,
+    code(CONFIG_FILE_NAME), /read[^.]*preview/i, /confirm/i, /before[^.]*upgrad/i,
+    /no effect/i, /running session/i, /Conversation(?: is)? kept/i, /record/i,
+    /sav(?:e|ing)[^.]*alone|saving or restarting alone/i,
+    '(reload.md#confirming-a-change)',
+  ]]],
+  [RUNBOOK_DOC, ['downgrade removes and confirms on 0.19.3 before an earlier loader reads configuration or record', sectionOf(RUNBOOK_DOC, DOWNGRADE_HEADING), [
+    /0\.19\.2 and earlier/i, /refuse[^.]*configuration[^.]*record/i,
+    /remove[^.]*`agent_delivery`/i, /every (?:Claude )?Bot/i,
+    /0\.19\.3[^.]*confirm|confirm[^.]*0\.19\.3/i,
+    /before[^.]*earlier[^.]*read/i,
+    /verif[^.]*`config\.json\.last-applied`[^.]*no longer[^.]*`agent_delivery`/i,
+  ]]],
+  [RELOAD_DOC, ['agent_delivery has its own recorded in-place effect with its Conversation kept', text => {
+    const table = firstTable(requiredSection(text, '## What a confirmation applies', RELOAD_DOC))
+    const rows = table.rows.filter(([change]) => codeSpans(change).includes('agent_delivery'))
+    if (rows.length !== 1) throw new Error(`expected one agent_delivery effect row, found ${rows.length}`)
+    return flat(rows[0].join(' '))
+  }, [/add/i, /remov/i, /chang/i, /in.place/i, /record/i, /no effect/i, /Conversation(?: is)? kept/i]]],
+  [RELOAD_DOC, ['preview scopes the bridge effect and links to its exact diagnostic', sectionOf(RELOAD_DOC, '## Reading the preview'), [
+    code('agent_delivery'), /no effect/i,
+    '(../skills/debug-slack-channel-bots/SKILL.md#pending-changes)',
+  ]]],
+  [ARCHITECTURE_FILE, ['bridge schema preserves omission and validates the record', sectionOf(ARCHITECTURE_FILE, '### Persona config'), [
+    code('agent_delivery'), /optional/i, ...AGENT_DELIVERY_VALUES.map(value => code(JSON.stringify(value))),
+    /absence|absent|omitted/i, /record/i,
+  ]]],
+  [ARCHITECTURE_FILE, ['bridge parsed-declaration changes are in place with no lifecycle effect', sectionOf(ARCHITECTURE_FILE, '#### The change plan'), [
+    code('agent_delivery'), /in.place/i, /no effect/i, /running session/i,
+    /parsed declaration/i, /add/i, /remov/i, /same[^.]*no effective change/i,
+  ]]],
+  [DEBUG_SKILL_FILE, ['bridge rejection quotes the shared safe reason and explains the remedy', sectionOf(DEBUG_SKILL_FILE, '### Persona entries'), [
+    buildAgentDeliveryInvalidReason(), /case.sensitive/i, /whole.file/i, /startup/i,
+    code('INVALID'), /never echoed|never echoes|does not echo/i, /omit/i,
+  ]]],
+  [DEBUG_SKILL_FILE, ['bridge preview quotes its owner with cause and action', sectionOf(DEBUG_SKILL_FILE, '### Pending changes'), [
+    `${BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE}.`, /add(?:ed|ition)|remov/i, /confirm/i, /undo|revert/i,
+  ]]],
+]
+
+const AGENT_DELIVERY_PREPARE_ORDER = [
+  /add[^.]*"agent_delivery"\s*:\s*"typed"/i,
+  /read[^.]*preview/i,
+  /\bconfirm\b/i,
+]
+
+describe('optional Agent Delivery bridge documentation', () => {
+  const cases = AGENT_DELIVERY_DOC_ROWS.map(([file, [element, passage, required]]) => [file, element, passage, required] as const)
+  test.each(cases)('%s: %s (with omission sensitivity)', (file, element, passage, required) => {
+    const text = operatorText(file)
+    expect({ element, problems: docRowProblems(passage, required, text) }).toEqual({ element, problems: [] })
+    for (const item of required.map(resolveItem)) {
+      const edited = withItemCut(text, passage, item)
+      expect({ element, item: String(item), rejected: docRowProblems(passage, [item], edited).length > 0 })
+        .toEqual({ element, item: String(item), rejected: true })
+    }
+  })
+
+  test('preparation orders add, read preview, confirm and rejects reordered actions', () => {
+    const section = sectionOf(RUNBOOK_DOC, AGENT_DELIVERY_UPGRADE_HEADING)(operatorText(RUNBOOK_DOC))
+    expect(orderedTextProblems(section, AGENT_DELIVERY_PREPARE_ORDER)).toEqual([])
+    for (const pattern of AGENT_DELIVERY_PREPARE_ORDER.slice(0, -1)) {
+      const action = section.match(pattern)!
+      expect(action).not.toBeNull()
+      const at = action.index!
+      const edited = section.slice(0, at) + section.slice(at + action[0].length) + ` ${action[0]}`
+      expect(orderedTextProblems(edited, AGENT_DELIVERY_PREPARE_ORDER).length).toBeGreaterThan(0)
+    }
   })
 })

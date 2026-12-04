@@ -7230,6 +7230,8 @@ This is retained provenance, not an operator-supplied exception flag; only a con
 
 Every row below applies to submitted configuration in both modes; shared persona fields are always validated.
 
+`agent_delivery` is checked in both ordinary configuration and the applied record after the other entry and cross-setting rules. The first violation causes whole-file startup refusal or an `INVALID` pending preview, with the existing `personas[i]` and Bot name/key prefix; rejected data is never echoed. A top-level occurrence uses the existing unknown-key rejection, not a per-Bot refusal.
+
 | Message (after the persona prefix) | Mode | Cause | Fix |
 |---|---|---|---|
 | `personas[<i>] must be a JSON object, got <type>.` | both | An array element isn't an object. | Make it a persona object. |
@@ -7243,6 +7245,7 @@ Every row below applies to submitted configuration in both modes; shared persona
 | `effort is invalid. Allowed values are: low, medium, high, xhigh, max.` | both | `effort` is another value, such as `ultracode` or `High` (case-sensitive), or isn't a string. The value is never shown. Checked right after `model`, in the same order as the `model` row says, with shape errors reported first. | Use one of `low`, `medium`, `high`, `xhigh`, `max`, lower-case, or remove the key. |
 | `reaction_notices must be a boolean.` | both | The supplied persona value is a string, number, `null`, array or object. The rejected value is never shown. Checked after `effort` and before channel, DM and destination values; shape errors come first. | Use JSON `true` or `false`, or remove the persona key to restore the default `true`. |
 | `dm must be a JSON object, got <type>.` | both | Wrong shape. | Fix the shape. |
+| `agent_delivery is invalid. Allowed values are: typed, busy_send.` | both | Only the case-sensitive strings `"typed"` and `"busy_send"` are accepted; other strings or case, the empty string, non-strings and `null` fail. | Use an exact allowed string or omit the key on 0.19.3; set one on every Claude Bot to prepare for the next release. See [Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery). |
 | `channels must be an array, got <type>.` / `channels[<j>] must be a JSON object, got <type>.` | both | Wrong shape. | Fix the shape. |
 | `channels[<j>].id is required.` / `channels[<j>].delivery is required.` | both | A channel entry lacks a key. | Every channel needs `id` and `delivery`. |
 | `channels[<j>].id must be a Slack channel ID matching ^[CG][A-Z0-9]+$.` | both | Malformed channel ID (a name, a lower-case ID, a URL). | Use the channel ID, e.g. `C0123ABCD`. |
@@ -7434,6 +7437,16 @@ inherits a changed top-level default isn't counted there; the setting counts
 under `server-wide settings`. A persona with both an in-place change and
 changed credentials counts in both.
 `channel_mode` counts under `server-wide settings`.
+
+**Agent Delivery preparation.** A parsed addition, removal or value change gives this persona-prefixed line:
+
+```text
+persona "<name>" (key=<key>): agent_delivery changed: applied in place; this agent_delivery change has no effect on the Bot or its running session on this release, and its Conversation is kept; the next release requires agent_delivery on every Claude Bot and uses it from that Bot's first Launch there.
+```
+
+Confirmation records the value, or its absence after removal, without changing the Bot on 0.19.3. A byte rewrite with the same parsed value is `no effective change`. Read the preview and confirm if intended, or undo/revert the edit; use [Confirming a change](../../docs/reload.md#confirming-a-change) and [Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery) for the maintained procedures.
+
+Mixed edits keep every other effect clause on that same Bot line; only the Agent Delivery change has this no-effect promise.
 
 **Line order and kinds.** After the header: removals, destructive modifies,
 additions, other changed personas (in `config.json` order), then server-wide settings, the switch's

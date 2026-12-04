@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import type { SpawnParams } from 'agent-director'
 import { buildTemplateParams, EFFORT_ARG_PREFIX, MODEL_ARG_PREFIX } from '../src/agent-director-template.ts'
 import { prepareBotSystemPrompt, botSystemPromptPath } from '../src/bot-system-prompt.ts'
-import type { EffortLevel } from '../src/config.ts'
+import { AGENT_DELIVERY_VALUES, type EffortLevel } from '../src/config.ts'
 import { LATCH_CASE_LEFTOVER, LATCH_CASE_NO_VALID_ID, LATCH_ROW_STATE_NO_ROW, latchRowStateRead, REFUSED_OPERATION_PLAIN_SPAWN, REFUSED_OPERATION_RESUME, REFUSED_OPERATION_REUSE_SPAWN, type ConflictLatchSetInput } from '../src/conflict-latch.ts'
 import { LIVENESS_DEAD_ROW_ENDED } from '../src/liveness-reading.ts'
 import { CONFIG_DIR_LABEL_PREFIX, EFFORT_LABEL_KEY, EFFORT_LABEL_PREFIX, effortLabelValue, MODEL_LABEL_KEY, MODEL_LABEL_PREFIX, modelLabelValue, PERSONA_LABEL_PREFIX, personaInstanceId, personaSpawnEnv, personaTmuxSessionName, SERVICE_LABEL } from '../src/persona-identity.ts'
@@ -193,6 +193,37 @@ const SPAWN_ROUTES: ReadonlyArray<readonly [string, SpawnRoute]> = [
 ]
 
 describe('spawn start arguments and Start Labels', () => {
+  // Three routes cover the three call contracts; the unrelated model/effort
+  // matrix below remains separate from this optional metadata.
+  const bridgeRoutes = [SPAWN_ROUTES[0]!, SPAWN_ROUTES[2]!, SPAWN_ROUTES[4]!]
+  test.each(bridgeRoutes.flatMap(([label, route]) => [undefined, ...AGENT_DELIVERY_VALUES].map(agent_delivery => ({ label, route, agent_delivery }))))(
+    '$label, agent_delivery=$agent_delivery: the complete launch contract and neighbour stay unchanged',
+    async ({ route, agent_delivery }) => {
+      const own: StartValues = { model: 'own-test-model', effort: 'high' }
+      const neighbour: StartValues = { model: 'neighbour-test-model', effort: 'medium' }
+      const h = buildWith([neighbour, { ...own, ...(agent_delivery === undefined ? {} : { agent_delivery }) }], route.options)
+      // Keep the oracle independent of bridge-sensitive shared builders,
+      // with identical paths and every persona's declaration removed.
+      const baselineConfig = {
+        ...h.config,
+        personas: h.config.personas.map(({ agent_delivery: _bridge, ...persona }) => persona),
+      }
+      const baseline = { ...h, config: baselineConfig }
+      expect(buildTemplateParams(h.config)).toEqual(buildTemplateParams(baselineConfig))
+      const [q, p] = h.keys as [string, string]
+      await route.drive(h, p)
+      await h.settle()
+      const plain = expectedPlainSpawn(baseline, p, own)
+      expect(h.stub.calls.spawnCalls).toEqual(route.spawns.map(kind => kind === 'reuse' ? { ...plain, reuse_finished: true } : plain))
+      expect(h.stub.calls.resumeCalls).toEqual(Array(route.resumes).fill({ instance_id: personaInstanceId(p) }))
+      h.script({})
+      expect((await h.launch(q)).action).toBe('spawned')
+      await h.settle()
+      expect(h.stub.calls.spawnCalls.at(-1)).toEqual(expectedPlainSpawn(baseline, q, neighbour))
+      expect(Object.hasOwn(personaOf(h, q), 'agent_delivery')).toBe(false)
+    },
+  )
+
   test.each(SPAWN_ROUTES.flatMap(([route, spec]) => START_VALUES.map(([set, values]) => [route, set, spec, values] as const)))('%s, %s: each spawn is the plain spawn (a reuse adds only reuse_finished); resume passes only the instance id', async (_route, _set, route, values) => {
     const h = buildWith([{ model: 'neighbour-test-model', effort: 'medium' }, values], route.options), p = h.keys[1]!
     await route.drive(h, p)

@@ -78,6 +78,7 @@ import { SET_CHANNEL_DELIVERY_TOOL } from '../src/channel-delivery.ts'
 import { DurableWriteUnsyncedError } from '../src/atomic-write.ts'
 import { errnoSuffix } from '../src/persona-credentials.ts'
 import {
+  buildAgentDeliveryInvalidReason,
   channelModeOf,
   DEFAULT_PERSONA_CONFIG_FS,
   parsePersonaConfigBytes,
@@ -1586,6 +1587,7 @@ async function expectHeldInvalidAppliesNothing(
   candidate: unknown,
   error: string,
   mode: ChannelMode,
+  operatorWritten?: string[],
 ): Promise<void> {
   const applied = run.controller.applied()
   const cp = run.checkpoint()
@@ -1594,7 +1596,7 @@ async function expectHeldInvalidAppliesNothing(
   await run.ticks.ticks(20)
 
   // Checked first, while the pending file exists: captured() holds it as a written file.
-  assertNoLeak(run.captured())
+  assertNoLeak({ ...run.captured(), ...(operatorWritten ? { server: h.serverSideFiles(...operatorWritten) } : {}) })
   expect(h.pendingLines()).toEqual(invalidPreview(error))
   expect(run.since(cp)).toEqual(pendingWritten([invalidLogged(error)]))
   expect(run.logsOf(RELOAD_PREVIEW)).toEqual([])
@@ -1616,6 +1618,7 @@ async function expectHeldInvalidAppliesNothing(
   expect(h.pendingLines()).toEqual(invalidPreview(error))
   // The rewritten pending file is checked while it exists.
   expectNoPostNoLeak(run)
+  if (operatorWritten) assertNoLeak(h.serverSideFiles(...operatorWritten))
 
   const later = run.checkpoint()
   await run.ticks.ticks(5)
@@ -4288,6 +4291,60 @@ async function expectInvalidCandidateStaysClean(
   expect(run.since(later)).toEqual(NO_RUN_ACTIVITY)
   return run
 }
+
+describe('agent_delivery at the startup and pending-change consumers', () => {
+  test('startup refuses the whole file for a rejected declaration beside a valid Bot without echoing it', async () => {
+    const [alpha, bravo] = materialized('alpha', 'bravo')
+    const rejected = fakeToken(BOT_TOKEN_PREFIX, 'agent-delivery-start')
+    const detail = `personas[1] ${renderPersonaRef('bravo', h.key('bravo'))}: ${buildAgentDeliveryInvalidReason()}`
+    const run = await expectStartRefused('config', {
+      personas: [{ ...alpha!, agent_delivery: 'typed' }, { ...bravo!, agent_delivery: rejected }],
+    }, detail, [alpha!.credentials_file, bravo!.credentials_file])
+    expectNoPostNoLeak(run)
+  })
+
+  test('an INVALID declaration beside a valid edit applies neither Bot, even when confirmed, and unchanged ticks stay silent', async () => {
+    const { run, personas: [alpha, bravo], recordBytes } = await running(['alpha', 'bravo'])
+    const rejected = fakeToken(APP_TOKEN_PREFIX, 'agent-delivery-pending')
+    const detail = `personas[1] ${renderPersonaRef('bravo', h.key('bravo'))}: ${buildAgentDeliveryInvalidReason()}`
+    await expectHeldInvalidAppliesNothing(run, recordBytes, {
+      personas: [{ ...alpha!, agent_delivery: 'busy_send' }, { ...bravo!, agent_delivery: rejected }],
+    }, loaderError(h.paths.config, detail), 'strict', [h.paths.config, alpha!.credentials_file, bravo!.credentials_file])
+    expect(run.previewEmissionCount()).toBe(0)
+    expect(run.invalidLines()).toEqual([
+      invalidLogged(loaderError(h.paths.config, detail)),
+      confirmedInvalidLogged(loaderError(h.paths.config, detail)),
+      invalidLogged(loaderError(h.paths.config, detail)),
+    ])
+    assertNoLeak({ ...run.captured(), server: h.serverSideFiles(h.paths.config, alpha!.credentials_file, bravo!.credentials_file) })
+    expectNoPostNoLeak(run)
+  })
+
+  test.each(['strict', 'open'] as const)('%s: each new agent_delivery-only pending state emits one complete counted preview without applying', async channel_mode => {
+    const [alpha, bravo] = materialized('alpha', 'bravo')
+    h.writeRecord({ channel_mode, personas: [alpha!, bravo!] })
+    h.writeConfig({ channel_mode, personas: [alpha!, bravo!] })
+    const run = await h.startDetecting()
+    await run.ticks.tick()
+    const before = applicationState(h.readRecord()!)
+    for (const [index, value] of (['typed', 'busy_send'] as const).entries()) {
+      const cp = run.checkpoint()
+      h.writeConfig({ channel_mode, personas: [alpha!, { ...bravo!, agent_delivery: value }] })
+      await run.ticks.tick()
+      expect(h.pendingHeader()).toBe(previewHeader({ inPlace: 1 }))
+      expect(h.pendingLines()!.filter(line => line.startsWith(`${personaRef('bravo')}:`))).toHaveLength(1)
+      expect(run.lastPreviewText()).toEqual(h.pendingLines())
+      expect(run.since(cp)).toEqual(pendingWritten())
+      expect(run.previewEmissionCount()).toBe(index + 1)
+      expect(applicationState(h.readRecord()!)).toEqual(before)
+      expect(run.appliedConfigs).toEqual([])
+      expectNoPostNoLeak(run)
+      const unchanged = run.checkpoint()
+      await run.ticks.ticks(5)
+      expect(run.since(unchanged)).toEqual(NO_RUN_ACTIVITY)
+    }
+  })
+})
 
 // A token pasted as a setting's value: the loader names the key (a plain setting name, the current rule left intact)
 // and never the value; the tick carries that error into the pending file and the log, the confirmation into the log,
