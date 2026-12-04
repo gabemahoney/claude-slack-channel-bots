@@ -127,6 +127,16 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { CLAUDE_PROFILE, CODEX_PROFILE, agentProfileFor, type SupportedAgent } from '../src/agent-profiles.ts'
+import { createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
+import { agentSwitchFreshStartLine } from '../src/live-row-sequence.ts'
+import { launchSession, setSystemPromptPreparer } from '../src/session-manager.ts'
+import type { LaunchSessionResult } from '../src/restart.ts'
+import { cannedSpawnResult, errInstanceIdCollision } from './test-helpers/agent-director-stub.ts'
+import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
+import { makeQueue } from './test-helpers/delivery-queue.ts'
+import { makeRecoveryHarness, personaOf as harnessPersonaOf, personaRow, type RecoveryHarness } from './test-helpers/recovery-harness.ts'
+import { endedTurn, writeTranscript } from './test-helpers/working-row-panes.ts'
 import { basename, join, relative, resolve } from 'node:path'
 import {
   AD_ERROR_CLASS_CONFIG,
@@ -6687,5 +6697,122 @@ describe('agent refusal and explicit CLI target selection', () => {
     expect(b.exitCodes).toEqual([1])
     expect([b.killCalls, b.spawnCalls, b.daemonSpawns, b.serverSignals]).toEqual([[], [], [], []])
     assertNoLeak({ stderr, calls: b.directorCallTimes, observed })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// SR-4.7: `clean_restart <bot>` applies a confirmed Agent Switch at once
+// through its ordinary stop and the server's ordinary relaunch, composed over
+// one row: the CLI's existing precheck, pause and answer check; then the
+// production restart launch (`launchSession`, on the recovery harness whose
+// applied Bot names the new Agent) reads the old Agent's row and replaces it
+// by one reuse spawn naming the configured Agent, never a resume. The queue
+// is the real durable one under the real delivery engine (`makeEngineHarness`
+// with an owned external queue, its `isUp` the relaunch's result): accepted
+// items survive the stop and the replacement unchanged, the replacement
+// alone sends or completes nothing, and once the new session is up the
+// engine sends each item once, in order, with its durable delivered record;
+// the sibling gets nothing.
+// ---------------------------------------------------------------------------
+
+describe('clean_restart <bot> applies a confirmed Agent Switch through its ordinary stop and relaunch; queued work is then delivered', () => {
+  const OTHER = { [CLAUDE_PROFILE.agent]: CODEX_PROFILE.agent, [CODEX_PROFILE.agent]: CLAUDE_PROFILE.agent } as Record<SupportedAgent, SupportedAgent>
+  let recovery: RecoveryHarness | undefined
+  let engine: EngineHarness | undefined
+  let queueDir: string | undefined
+  afterEach(async () => {
+    setSystemPromptPreparer(undefined)
+    try {
+      if (recovery !== undefined) assertNoLeak(recovery.captured())
+    } finally {
+      await engine?.cleanup(); await engine?.queue.stop()
+      recovery?.cleanup()
+      if (queueDir !== undefined) rmSync(queueDir, { recursive: true, force: true })
+      recovery = engine = queueDir = undefined
+    }
+  })
+
+  test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent])('a Bot switched from %s: one pause, the old row ended, one reuse naming the new Agent and one switch line; the queue kept, then delivered once each, in order', async (oldAgent) => {
+    const newAgent = OTHER[oldAgent]
+    // The server side: the applied configuration already names the new Agent (the confirmed switch).
+    const h = (recovery = makeRecoveryHarness({ personas: [{ agent: newAgent }, {}] }))
+    setSystemPromptPreparer(createLaunchPromptPreparer({ appliedConfig: () => h.config, stateDir: h.stateDir, removeLegacyReplyHooks: () => {}, log: line => h.errors.push(line) }))
+    const [p, q] = h.keys as [string, string]
+    const id = personaInstanceId(p)
+    // The durable queue and delivery engine over the same row the launch reads and replaces.
+    queueDir = mkdtempSync(join(tmpdir(), 'clean-restart-switch-'))
+    const clock = createFakeClock()
+    let relaunched = false
+    const eng = (engine = await makeEngineHarness({ keys: [p, q], stateDir: queueDir, queue: await makeQueue(queueDir, { now: clock.now }), clock, configuredAgent: newAgent, isUp: key => key === q || relaunched }))
+    // one working directory for the Bot, its rows and the engine's persona.
+    harnessPersonaOf(h, p).working_directory = queueDir
+    // P's own row (its cwd and labels) on the old Agent, holding the old Conversation, its transcript the engine's.
+    eng.p(p).row = { ...personaRow(h, p, { state: 'waiting', agent: oldAgent, session_id: 'old-conversation', jsonl_path: eng.p(p).row.jsonl_path }), transcript_status: 'present' }
+    const contents = ['first queued', 'second queued', 'third queued']
+    for (const text of contents) await eng.accept(text, p)
+    const queued = eng.records(p)
+    // agent-director as the launch sees it: P's row, the shared one.
+    h.script({
+      getFn: params => params.instance_id === id ? eng.p(p).row : undefined,
+      statusFn: params => params.instance_id === id ? cannedStatusResult({ state: eng.p(p).row.state }) : undefined,
+      spawnFn: params => {
+        if (params.instance_id !== id) return undefined
+        if (params.reuse_finished !== true) return errInstanceIdCollision()
+        // the new life's own transcript, where the engine's stub records its turns from now on.
+        const path = join(queueDir!, 'replacement-session.jsonl')
+        writeTranscript(path, endedTurn())
+        eng.p(p).path = path
+        eng.p(p).row ={ ...personaRow(h, p, { state: 'waiting', agent: String(params.agent), session_id: 'replacement-session', jsonl_path: path }), transcript_status: 'present' }
+        return cannedSpawnResult(id)
+      },
+    })
+    // The CLI side: its existing named-bot stop over the same row; the server relaunches once it reads the row ended.
+    let relaunch: Promise<LaunchSessionResult> | undefined
+    let endedSeen = false
+    const b = makeDeps({
+      // as the operator's server runs it: a clean exit is relaunched after its delay.
+      config: { ...h.config, session_restart_delay: 1 }, serverPid: 4242, isProcessRunning: () => true, initClient: async () => {},
+      directorGet: async () => ({ state: eng.p(p).row.state }),
+      directorPause: async () => { eng.p(p).row = { ...eng.p(p).row, state: 'ended' } },
+      directorStatus: async () => {
+        if (eng.p(p).row.state === 'ended' && !endedSeen) {
+          endedSeen = true
+          relaunch = launchSession(p, h.config)
+          return ENDED_ROW
+        }
+        if (relaunch !== undefined) relaunched = (await relaunch) === true
+        return { state: eng.p(p).row.state }
+      },
+    })
+
+    await settled(createCli(b.deps).clean_restart([p]))
+
+    // The CLI's ordinary stop: one pause, no kill, no server stop or start, the sibling untouched.
+    expect(b.exitCodes).toEqual([])
+    expect([b.pauseCalls, b.killCalls, b.spawnCalls, b.daemonSpawns, b.serverSignals]).toEqual([[id], [], [], [], []])
+    expect(b.directorCallTimes.filter(([call]) => call.endsWith(`:${personaInstanceId(q)}`))).toEqual([])
+    // The server's relaunch: the old row replaced by one reuse naming the new Agent; no resume.
+    expect(relaunched).toBe(true)
+    expect(h.stub.calls.spawnCalls.map(call => [call.reuse_finished === true, call.agent, call.template])).toEqual([
+      [false, newAgent, agentProfileFor(newAgent).templateName],
+      [true, newAgent, agentProfileFor(newAgent).templateName],
+    ])
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    // the server's line, wherever this file's console capture put it.
+    expect([...h.errors, ...stderr].filter(line => line.includes(' agent changed from '))).toEqual([agentSwitchFreshStartLine(renderPersonaRef(harnessPersonaOf(h, p).name, p), oldAgent, newAgent)])
+    // The replacement alone sent and completed nothing: the queue is as it was.
+    expect(eng.records(p)).toEqual(queued)
+    expect(eng.textCalls(p)).toEqual([])
+
+    // The new session up: the ordinary engine delivers the accepted work, once each, in order.
+    await eng.tick(p)
+    await eng.until(() => eng.records(p).filter(r => r.kind === 'delivered').length === contents.length)
+    const seqs = queued.filter(r => r.kind === 'fixed').map(r => r.seq)
+    expect(eng.records(p).filter(r => r.kind === 'sent').map(r => r.seq)).toEqual(seqs)
+    expect(eng.records(p).filter(r => r.kind === 'delivered').map(r => r.seq)).toEqual(seqs)
+    expect(eng.textCalls(p).map(call => contents.findIndex(text => call.params.text?.includes(text)))).toEqual([0, 1, 2])
+    expect(eng.records(p).slice(0, queued.length)).toEqual(queued)
+    expect(eng.textCalls(q)).toEqual([])
+    assertNoLeak({ stderr, calls: b.directorCallTimes })
   })
 })

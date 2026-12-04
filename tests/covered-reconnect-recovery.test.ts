@@ -13,8 +13,8 @@ import { buildCoveredRecoveryUnconfirmedNotice, COVERED_DELIVERY_RETRY_MS } from
 import { latchRowStateRead } from '../src/conflict-latch.ts'
 import { registerSession, unregisterSession } from '../src/registry.ts'
 import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
-import { expectPendingOnlyWatch, makeRecoveryHarness, personaOf, personaRow, retryNow, retryWaitMs } from './test-helpers/recovery-harness.ts'
-import { cannedBusyResult, cannedDeliveryLookup, cannedSpawnResult, cannedStatusResult, errCallTimeout, errCwdNotFound, errInstanceIdCollision, errInvalidFlags, errJsonlMissing, errJsonlNeverWritten, errNoSessionId, errSpawnNotPausableExitUncertain, errTmuxSessionConflict, errTmuxSessionCreate } from './test-helpers/agent-director-stub.ts'
+import { expectPendingOnlyWatch, makeRecoveryHarness, personaOf, personaRow, recordCallOrder, retryNow, retryWaitMs } from './test-helpers/recovery-harness.ts'
+import { cannedBusyResult, cannedDeliveryLookup, cannedSpawnResult, cannedStatusResult, errCallTimeout, errCwdNotFound, errInstanceIdCollision, errInvalidFlags, errJsonlMissing, errJsonlNeverWritten, errNoSessionId, errSpawnNotFound, errSpawnNotPausableExitUncertain, errTmuxSessionConflict, errTmuxSessionCreate } from './test-helpers/agent-director-stub.ts'
 import { CI_AD_RUNTIME_VERSION, COVERED_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { makeTransport, makeSessionServer } from './test-helpers/persona-routing-harness.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
@@ -413,6 +413,76 @@ describe('b.6hj CR1 interrupted conditional reconnect', () => {
       expect(h.stub.calls).toEqual(calls)
       expect([h.stub.calls.pauseCalls.length, h.stub.calls.resumeCalls.length, h.stub.calls.spawnCalls.length]).toEqual([1, 1, 1])
       expect(h.stub.calls.killCalls).toEqual([]); expect(h.stub.calls.readPaneCalls).toEqual([])
+      assertNoLeak([h.errors, engine.errors, h.notices])
+    } finally {
+      await engine?.cleanup(); _setDeliveryLifecycle(undefined); setDeliveryPersonaLookup(() => undefined)
+      unregisterSession(key); clearNotConnectedEpisodes(); h.cleanup()
+    }
+  })
+
+  // R5-CR4: the covered reconnect's no-transcript reuse after ErrJsonlMissing
+  // reports on the row its diagnosis get read (the newest read before the
+  // reuse), not on the matching row its resume was decided on; a diagnosis
+  // that read no row gives the no-row clause. The run above, to its reuse.
+  test.each([
+    ['the other Agent\'s row', 'switch'],
+    ['an unreadable Agent\'s row', 'switch'],
+    ['its matching row', 'same'],
+    ['no row', 'no-row'],
+  ] as const)('R5-CR4: startup hands ErrJsonlMissing to same-id reuse and the diagnosis get reads %s: the reuse\'s history clause follows that read', async (label, clause) => {
+    const scope = createDeliveryAdScope()
+    const h = makeRecoveryHarness({ deliveryScope: scope, sessionRestartDelay: 0, healthCheckInterval: 0, harnessNow: true })
+    const key = h.keys[0]!, persona = personaOf(h, key)
+    const oldSession = 'cr-r5-old'
+    let row = personaRow(h, key, { busy_send: 'covered', session_id: oldSession, transcript_status: 'never_written' })
+    let original: SendKeysParams | undefined, resumed = false, spawned = false
+    let engine: Awaited<ReturnType<typeof makeEngineHarness>> | undefined
+    const session = registerSession(persona.working_directory, key, makeTransport('cr-r5-old'), makeSessionServer([]))
+    const held = () => cannedBusyResult({ instance_id: row.instance_id, session_id: oldSession, class: 'held', final: false, reason: 'launch_ended', wait: { reason: 'launch_ended', since: '' } })
+    h.script({ binaryVersion: COVERED_AD_VERSION,
+      getFn: () => {
+        if (!resumed || spawned) return row
+        // the diagnosis get, after the resume answered ErrJsonlMissing and before the reuse.
+        if (clause === 'no-row') return errSpawnNotFound()
+        if (clause === 'same') return row
+        return label === 'an unreadable Agent\'s row' ? { ...row, agent: undefined } as unknown as typeof row : { ...row, agent: 'codex' }
+      },
+      statusFn: () => cannedStatusResult({ state: row.state }),
+      pauseFn: () => {
+        row = { ...row, state: 'ended' }; session.connected = false; engine!.p(key).connected = false
+        return {}
+      },
+      resumeFn: () => { resumed = true; throw errJsonlMissing() },
+      spawnFn: () => {
+        spawned = true
+        row = { ...row, state: 'pending', session_id: '' }
+        return cannedSpawnResult(row.instance_id)
+      },
+      sendKeysFn: params => {
+        if (!original) original = params
+        return held()
+      },
+      getDeliveryFn: () => cannedDeliveryLookup(spawned ? cannedBusyResult({ instance_id: row.instance_id, session_id: oldSession,
+        class: 'not_started', final: true, reason: 'conversation_replaced', resend_safe: true, retry_with: 'new_id' }) : held()),
+    })
+    try {
+      const adapter = _buildReconnectSessionAdapter(k => personaOf(h, k))
+      engine = await makeEngineHarness({ keys: [key], clock: h.clock, clientFor: async () => h.stub.client, scheduleRestart,
+        onRow: applyDeliveryOwnRowRead,
+        reconnect: (k, client, beforeCall) => scope.run(k, client as unknown as Client, beforeCall, async () => { await adapter(k) }),
+      })
+      _setDeliveryLifecycle(engine.lifecycle); setDeliveryPersonaLookup(k => personaOf(h, k), () => h.config)
+      await engine.accept('head', key); await engine.tick(key)
+      await reconnectMcpWithCause(key, latchRowStateRead('waiting'), undefined, { isStartup: true })
+      for (let elapsed = 0; elapsed < NOT_NOW_RETRY_MS[0] * 2 && !spawned; elapsed += DELIVERY_ROW_POLL_MS) await h.clock.advance(DELIVERY_ROW_POLL_MS)
+      expect([h.stub.calls.pauseCalls.length, h.stub.calls.resumeCalls.length, h.stub.calls.spawnCalls.length]).toEqual([1, 1, 1])
+      expect(h.stub.calls.spawnCalls[0]).toMatchObject({ instance_id: row.instance_id, reuse_finished: true })
+      const lines = h.errors.filter(line => line.includes('reuseSpawnForPersona: reuse-spawned ') && line.includes(`instanceId=${row.instance_id} `))
+      expect(lines).toHaveLength(1)
+      const switchClause = 'earlier history and records stay inspectable; an Agent switch starts a new life and never resumes the earlier conversation, even after switching back'
+      if (clause === 'switch') expect(lines[0]!.endsWith(`; ${switchClause}`)).toBe(true)
+      else if (clause === 'same') expect(lines[0]!.endsWith('; its Claude row retains its AD life and prior sessions')).toBe(true)
+      else expect(lines[0]!.endsWith('; the id had no row when last read (an ordinary fresh spawn), so no prior sessions are kept')).toBe(true)
       assertNoLeak([h.errors, engine.errors, h.notices])
     } finally {
       await engine?.cleanup(); _setDeliveryLifecycle(undefined); setDeliveryPersonaLookup(() => undefined)
@@ -1010,4 +1080,151 @@ describe('b.1w4 :613 installed kill-failure alert guard', () => {
     expect(f.life.deferred('alpha')).toBeDefined()
   })
 
+})
+
+// ---------------------------------------------------------------------------
+// SR-4.6 / SR-4.8 at the covered reconnect: the production callback decides on
+// the fresh finished same-session row read after the conditional pause. A
+// different Row Agent (or, for Codex, a missing Bot MCP URL label) is not
+// resumed: one line and the shared finished replacement, a reuse naming the
+// Bot's Agent, under this run's ownership; only this run's continuation is
+// retired and a newer request survives. An unreadable Agent defers with its
+// one line and no launch. A matching row resumes with the instance id only.
+// ---------------------------------------------------------------------------
+
+import { CLAUDE_PROFILE, CODEX_PROFILE, agentProfileFor, type SupportedAgent } from '../src/agent-profiles.ts'
+import { createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
+import { BOT_MCP_URL_LABEL_KEY, botMcpUrl, botMcpUrlLabelValue } from '../src/bot-mcp-url.ts'
+import { agentSwitchFreshStartLine, agentUnreadableDeferLine, mcpUrlFreshStartLine } from '../src/live-row-sequence.ts'
+import { renderPersonaRef } from '../src/persona-identity.ts'
+import { AGENT_SWITCH_WHY, MCP_URL_DIFFER_WHY, setSystemPromptPreparer } from '../src/session-manager.ts'
+import type { PersonaGetResultOverrides } from './test-helpers/agent-director-stub.ts'
+
+describe('the covered reconnect\'s resume decision on the row read after its pause', () => {
+  const OTHER = { [CLAUDE_PROFILE.agent]: CODEX_PROFILE.agent, [CODEX_PROFILE.agent]: CLAUDE_PROFILE.agent } as Record<SupportedAgent, SupportedAgent>
+
+  type IdentityChange = Pick<PersonaGetResultOverrides, 'agent' | 'labels'>
+  type IdentityOf = (h: ReturnType<typeof makeRecoveryHarness>, key: string) => IdentityChange
+  /** `afterPause` changes identity on the same instance/session; `newerAtSpawn` adds a newer request during replacement. */
+  async function coveredRun(agent: SupportedAgent, overrides: IdentityOf, options: { newerAtSpawn?: boolean; afterPause?: IdentityOf } = {}) {
+    const h = makeRecoveryHarness({ sessionRestartDelay: 0, healthCheckInterval: 0, harnessNow: true, personas: [{ agent }, {}] })
+    const key = h.keys[0]!
+    setSystemPromptPreparer(createLaunchPromptPreparer({ appliedConfig: () => h.config, stateDir: h.stateDir, removeLegacyReplyHooks: () => {}, log: line => h.errors.push(line) }))
+    const url: Record<string, string> = agentProfileFor(agent).mcpUrlChangeStartsNewConversation ? { [BOT_MCP_URL_LABEL_KEY]: botMcpUrlLabelValue(botMcpUrl(h.config)) } : {}
+    let row = personaRow(h, key, { state: 'waiting', busy_send: 'covered', session_id: 'covered-switch', labels: { ...personaRow(h, key).labels, ...url }, ...overrides(h, key) })
+    const life = createDeliveryLifecycle({ clock: h.clock })
+    life.requestCoveredReconnect(key, 'original', row.session_id)
+    const request = life.coveredReconnect(key)!
+    let newer: ReturnType<typeof life.coveredReconnect>
+    h.script({ binaryVersion: COVERED_AD_VERSION, getFn: () => row,
+      statusFn: () => cannedStatusResult({ state: row.state }),
+      pauseFn: params => {
+        expect(params.only_if_waiting).toBe(true)
+        row = { ...row, ...options.afterPause?.(h, key), state: 'ended' }
+        return {}
+      },
+      spawnFn: params => {
+        if (options.newerAtSpawn) { life.requestCoveredReconnect(key, 'newer', row.session_id); newer = life.coveredReconnect(key) }
+        row = { ...row, state: 'waiting', agent, session_id: 'replacement-session' }
+        return cannedSpawnResult(params.instance_id)
+      },
+    })
+    const order = recordCallOrder(h)
+    _setDeliveryLifecycle(life); setDeliveryPersonaLookup(k => personaOf(h, k), () => h.config)
+    const result = await reconnectMcpWithCause(key, latchRowStateRead('waiting'))
+    return { h, key, life, result, request, order, row: () => row,
+      setIdentity: (identity: IdentityChange) => { row = { ...row, ...identity } },
+      newer: () => newer, ref: renderPersonaRef(personaOf(h, key).name, key) }
+  }
+
+  async function done(f: Awaited<ReturnType<typeof coveredRun>>) {
+    try { assertNoLeak([f.h.errors, f.h.notices]) } finally {
+      await f.life.stop(); _setDeliveryLifecycle(undefined); setDeliveryPersonaLookup(() => undefined); setSystemPromptPreparer(undefined)
+      clearNotConnectedEpisodes(); f.h.cleanup()
+    }
+  }
+
+  const switchAndUrlLines = (f: Awaited<ReturnType<typeof coveredRun>>) => f.h.errors.filter(line => line.startsWith(`[slack] spawnForPersona: ${f.ref} agent changed from `) || line === agentUnreadableDeferLine(f.ref) || line === mcpUrlFreshStartLine(f.ref))
+
+  test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent].flatMap(agent => [false, true].map(matchedBefore => [agent, matchedBefore] as const)))('a %s Bot whose paused row is the other Agent\'s (matched before pause: %p): one switch line, no resume, one reuse naming the Bot\'s Agent under the run; only this run is retired, a newer request survives', async (agent, matchedBefore) => {
+    const f = await coveredRun(agent, () => ({ agent: matchedBefore ? agent : OTHER[agent] }), { afterPause: () => ({ agent: OTHER[agent] }), newerAtSpawn: true })
+    try {
+      const profile = agentProfileFor(agent)
+      expect(f.h.stub.calls.resumeCalls).toEqual([])
+      expect(f.h.stub.calls.pauseCalls).toHaveLength(1)
+      expect(f.h.stub.calls.pauseCalls).toEqual([{ instance_id: `cscb_${f.key}`, only_if_waiting: true }])
+      expect(f.order).toEqual(['get', 'get', 'pause', 'get', 'spawn'])
+      expect(f.h.stub.calls.spawnCalls).toEqual([expect.objectContaining({ instance_id: `cscb_${f.key}`, agent: profile.agent, template: profile.templateName, reuse_finished: true })])
+      expect(switchAndUrlLines(f)).toEqual([agentSwitchFreshStartLine(f.ref, OTHER[agent], agent)])
+      expect(f.h.errors.filter(line => line.includes(`(${AGENT_SWITCH_WHY}; `))).toHaveLength(1)
+      // the existing handoff precedent: the reuse is the launch policy's answer, never a reconnect of the old session.
+      expect(f.result).toEqual({ outcome: 'ok' })
+      expect(f.life.coveredReconnectRun(f.key)).toBeUndefined()
+      expect(f.life.coveredReconnect(f.key)).toBe(f.newer())
+      expect(f.h.stub.calls.killCalls).toEqual([])
+      expect(getFailureCount(f.key)).toBe(0)
+    } finally { await done(f) }
+  })
+
+  test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent].flatMap(agent => [false, true].map(matchedBefore => [agent, matchedBefore] as const)))('a %s Bot whose paused row\'s Agent cannot be read (matched before pause: %p): one defer line, no resume and no launch; the completed pause is kept for a later reading', async (agent, matchedBefore) => {
+    const f = await coveredRun(agent, () => ({ agent: matchedBefore ? agent : undefined }), { afterPause: () => ({ agent: undefined }) })
+    try {
+      expect([f.h.stub.calls.resumeCalls, f.h.stub.calls.spawnCalls, f.h.stub.calls.killCalls]).toEqual([[], [], []])
+      expect(f.h.stub.calls.pauseCalls).toHaveLength(1)
+      expect(f.h.stub.calls.pauseCalls).toEqual([{ instance_id: `cscb_${f.key}`, only_if_waiting: true }])
+      expect(f.order).toEqual(['get', 'get', 'pause', 'get'])
+      expect(switchAndUrlLines(f)).toEqual([agentUnreadableDeferLine(f.ref)])
+      expect(f.result).not.toEqual({ outcome: 'ok' })
+      expect(f.result).toEqual({ outcome: 'transient' })
+      expect(f.row()).toMatchObject({ instance_id: `cscb_${f.key}`, session_id: 'covered-switch', state: 'ended', agent: undefined })
+      const continuation = f.life.coveredReconnectRun(f.key)
+      expect(continuation).toMatchObject({ session: 'covered-switch', request: f.request, resumePending: true })
+      expect(continuation?.resumeAttempt).toBeUndefined()
+      expect(f.life.coveredReconnect(f.key)).toBe(f.request)
+      expect(f.life.deferred(f.key)).toEqual({ due: false })
+      expect(f.life.owner(f.key)).toBe('free')
+      expect(f.h.controller.isArmed(f.key)).toBe(false)
+      expect(getFailureCount(f.key)).toBe(0)
+
+      f.setIdentity({ agent })
+      expect(f.life.coveredReconnectRun(f.key)).toBe(continuation)
+      expect(await reconnectMcpWithCause(f.key, latchRowStateRead('ended'))).toEqual({ outcome: 'ok' })
+      expect(f.order).toEqual(['get', 'get', 'pause', 'get', 'get', 'get', 'get', 'resume'])
+      expect(f.h.stub.calls.pauseCalls).toEqual([{ instance_id: `cscb_${f.key}`, only_if_waiting: true }])
+      expect(f.h.stub.calls.resumeCalls).toEqual([{ instance_id: `cscb_${f.key}` }])
+      expect([f.h.stub.calls.spawnCalls, f.h.stub.calls.killCalls]).toEqual([[], []])
+      expect(switchAndUrlLines(f)).toEqual([agentUnreadableDeferLine(f.ref)])
+      expect(f.life.coveredReconnectRun(f.key)).toBeUndefined()
+      expect(f.life.coveredReconnect(f.key)).toBeUndefined()
+      expect(f.life.deferred(f.key)).toBeUndefined()
+      expect(getFailureCount(f.key)).toBe(0)
+    } finally { await done(f) }
+  })
+
+  test.each([false, true])('a Codex Bot whose paused matching row has no Bot MCP URL label (matched before pause: %p): one URL line, no resume, one reuse naming Codex', async matchedBefore => {
+    const withoutUrl: IdentityOf = (h, key) => { const { [BOT_MCP_URL_LABEL_KEY]: _url, ...labels } = personaRow(h, key).labels; return { labels } }
+    const f = await coveredRun(CODEX_PROFILE.agent, matchedBefore ? () => ({}) : withoutUrl, { afterPause: withoutUrl })
+    try {
+      expect(f.h.stub.calls.resumeCalls).toEqual([])
+      expect(f.h.stub.calls.spawnCalls).toEqual([expect.objectContaining({ agent: CODEX_PROFILE.agent, reuse_finished: true })])
+      expect(f.h.stub.calls.spawnCalls).toEqual([expect.objectContaining({ instance_id: `cscb_${f.key}`, agent: CODEX_PROFILE.agent, template: CODEX_PROFILE.templateName, reuse_finished: true })])
+      expect(f.h.stub.calls.pauseCalls).toEqual([{ instance_id: `cscb_${f.key}`, only_if_waiting: true }])
+      expect(f.order).toEqual(['get', 'get', 'pause', 'get', 'spawn'])
+      expect(f.result).toEqual({ outcome: 'ok' })
+      expect(switchAndUrlLines(f)).toEqual([mcpUrlFreshStartLine(f.ref)])
+      expect(f.h.errors.filter(line => line.includes(`(${MCP_URL_DIFFER_WHY}; `))).toHaveLength(1)
+    } finally { await done(f) }
+  })
+
+  test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent].flatMap(agent => [false, true].map(differedBefore => [agent, differedBefore] as const)))('the control: a %s Bot whose paused row matches (differed before pause: %p) resumes it with the instance id only; no spawn and no line', async (agent, differedBefore) => {
+    const f = await coveredRun(agent, () => ({ agent: differedBefore ? OTHER[agent] : agent }), { afterPause: () => ({ agent }) })
+    try {
+      expect(f.h.stub.calls.resumeCalls).toEqual([{ instance_id: `cscb_${f.key}` }])
+      expect([f.h.stub.calls.spawnCalls, switchAndUrlLines(f)]).toEqual([[], []])
+      expect(f.result).toEqual({ outcome: 'ok' })
+      expect(f.h.stub.calls.pauseCalls).toEqual([{ instance_id: `cscb_${f.key}`, only_if_waiting: true }])
+      expect(f.order).toEqual(['get', 'get', 'pause', 'get', 'resume'])
+      expect(f.row()).toMatchObject({ instance_id: `cscb_${f.key}`, session_id: 'covered-switch', agent })
+    } finally { await done(f) }
+  })
 })

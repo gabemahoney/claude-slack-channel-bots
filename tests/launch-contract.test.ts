@@ -4,7 +4,15 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, realpathSync, symli
 import { createHash } from 'node:crypto'
 import { parse } from 'smol-toml'
 import * as adSettings from '../src/ad-settings.ts'
-import { CODEX_PROFILE } from '../src/agent-profiles.ts'
+import { CLAUDE_PROFILE, CODEX_PROFILE, type SupportedAgent } from '../src/agent-profiles.ts'
+import { REUSE_SWITCH_HISTORY_CLAUSE, switchDroppedArgsLine } from '../src/session-manager.ts'
+import { agentSwitchFreshStartLine } from '../src/live-row-sequence.ts'
+import { renderPersonaRef } from '../src/persona-identity.ts'
+import { MAX_LOGGED_MESSAGE_LENGTH } from '../src/persona-connection-errors.ts'
+import { REDACTED_TOKEN_PLACEHOLDER, REDACTED_URL_PLACEHOLDER } from '../src/slack-log-redaction.ts'
+import { BOT_TOKEN_PREFIX, fakeToken, sentinelTicketUrl } from './test-helpers/credentials.ts'
+import { cannedSpawnResult } from './test-helpers/agent-director-stub.ts'
+import type { SpawnResult } from 'agent-director'
 import { MAX_LAUNCH_ARGUMENT_BYTES } from '../src/codex-launch-args.ts'
 import { writeAgentDirectorConfig } from './test-helpers/ad-settings.ts'
 import { personaPromptFileOversizedLine } from '../src/bot-system-prompt.ts'
@@ -133,6 +141,11 @@ interface SpawnPath {
 const ENDED_WITH_SESSION = { state: LIVENESS_DEAD_ROW_ENDED, session_id: 'a-session-id' } as const
 const ENDED_READ = latchRowStateRead(LIVENESS_DEAD_ROW_ENDED)
 
+/** Persona `p`'s ended row with a session, labelled as its spawn wrote it under `config`, the Bot MCP URL label included (a Claude row ignores it). */
+function endedWithSessionAsSpawned(h: RecoveryHarness, p: string, config: PersonaConfig) {
+  return { ...ENDED_WITH_SESSION, labels: { ...personaRow(h, p).labels, mcp_url: hashLaunchText(`http://${config.bind}:${config.port}/mcp`) } }
+}
+
 const SPAWN_PATHS: readonly SpawnPath[] = [
   { name: 'the ladder\'s first spawn', drive: (h, p) => h.launch(p), calls: ['spawn'] },
   {
@@ -142,7 +155,7 @@ const SPAWN_PATHS: readonly SpawnPath[] = [
   },
   {
     name: 'the ladder\'s plain spawn after its resume answers ErrSpawnNotFound',
-    drive: (h, p) => { h.script({ ...collided(h, personaOf(h, p), ENDED_WITH_SESSION), resumeError: errSpawnNotFound() }); return h.launch(p) },
+    drive: (h, p, config) => { h.script({ ...collided(h, personaOf(h, p), endedWithSessionAsSpawned(h, p, config)), resumeError: errSpawnNotFound() }); return h.launch(p) },
     calls: ['spawn', 'resume', 'spawn'],
   },
   {
@@ -152,7 +165,7 @@ const SPAWN_PATHS: readonly SpawnPath[] = [
   },
   {
     name: 'the ladder\'s reuse spawn after its resume\'s no-transcript answer (ErrNoSessionId)',
-    drive: (h, p) => { h.script({ ...collided(h, personaOf(h, p), ENDED_WITH_SESSION), resumeError: errNoSessionId() }); return h.launch(p) },
+    drive: (h, p, config) => { h.script({ ...collided(h, personaOf(h, p), endedWithSessionAsSpawned(h, p, config)), resumeError: errNoSessionId() }); return h.launch(p) },
     calls: ['spawn', 'resume', 'reuse'],
   },
   { name: 'a retired key\'s first launch (a reuse spawn)', drive: (h, p) => { h.retireKey(p); return h.launch(p) }, calls: ['reuse'] },
@@ -511,7 +524,10 @@ describe('Codex actual launch contracts', () => {
     writeFileSync(own, changed)
     Object.assign(persona, { system_prompt_mode: 'append', append_system_prompt_file: own,
       own_settings: { ...persona.own_settings, append_system_prompt_file: true } })
-    const row = personaRow(h, p, { state: LIVENESS_DEAD_ROW_ENDED, session_id: 'kept-conversation' })
+    // The row that spawn wrote carries its Bot MCP URL label, as agent-director keeps it.
+    const mcpUrl = saved.label!.find(label => label.startsWith('mcp_url='))!.slice('mcp_url='.length)
+    const row = personaRow(h, p, { state: LIVENESS_DEAD_ROW_ENDED, session_id: 'kept-conversation',
+      labels: { ...personaRow(h, p).labels, mcp_url: mcpUrl } })
     if (route === 'ordinary') {
       h.script(collided(h, persona, row))
       expect((await h.launch(p)).action).toBe('resumed')
@@ -533,7 +549,7 @@ describe('Codex actual launch contracts', () => {
       try {
         expect(await runEnabledReconnectBranch({ key: p, row: waiting, life, client: h.stub.client,
           readRow: async () => paused ? { ...waiting, state: LIVENESS_DEAD_ROW_ENDED } : waiting,
-          log, notices, persona })).toEqual({ outcome: 'ok' })
+          log, notices, persona, config: h.config })).toEqual({ outcome: 'ok' })
         assertNoLeak({ log, notices })
       } finally { await life.stop() }
     }
@@ -572,6 +588,128 @@ describe('Codex actual launch contracts', () => {
     expect(snapshots.map(s => s.personaFile)).toEqual(snapshots.map(() => TAG_DESCRIPTION))
     expect(h.stub.calls.spawnCalls).toEqual(snapshots.map(s => ({ ...expectedCodexSpawn(h, p, TAG_DESCRIPTION), ...(s.verb === 'reuse' ? { reuse_finished: true } : {}) })))
     expect(preparerLog).toEqual([])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// SR-4.6 / SR-17.1: an Agent Switch at each production Resume Decision, both
+// directions, through the production preparer: the replacement is one reuse
+// spawn whose complete payload is the Bot's configured Agent's (Task 2's
+// independent oracles plus reuse_finished), never a resume; one switch line.
+// agent-director's `dropped_args` is logged once, redacted, bounded and on one
+// line, only beside a successful reuse; it is never read for any decision.
+// ---------------------------------------------------------------------------
+
+const SWITCH_OTHER = { [CLAUDE_PROFILE.agent]: CODEX_PROFILE.agent, [CODEX_PROFILE.agent]: CLAUDE_PROFILE.agent } as Record<SupportedAgent, SupportedAgent>
+
+describe('an Agent Switch at each production Resume Decision: the configured Agent\'s complete reuse payload, one switch line, no resume', () => {
+  const realQuestionReader = adSettings.readAdDisableAskUser
+  let questionSpy: ReturnType<typeof spyOn<typeof adSettings, 'readAdDisableAskUser'>> | undefined
+  afterEach(() => { questionSpy?.mockRestore(); questionSpy = undefined })
+
+  /** P on `agent` (a Claude neighbour beside it), the production preparer installed and the question setting read from the harness home. */
+  function buildOn(agent: SupportedAgent, options: RecoveryHarnessOptions = {}): { h: RecoveryHarness; p: string; ref: string } {
+    const h = buildWith([{ agent }, {}], options), p = h.keys[0]!
+    questionSpy = spyOn(adSettings, 'readAdDisableAskUser').mockImplementation(() => realQuestionReader({ home: () => h.home }))
+    installPreparer(h)
+    return { h, p, ref: renderPersonaRef(personaOf(h, p).name, p) }
+  }
+
+  /** P's plain spawn for its configured Agent: Task 2's independent oracles. */
+  function plainOf(h: RecoveryHarness, p: string): SpawnParams {
+    return personaOf(h, p).agent === CODEX_PROFILE.agent ? expectedCodexSpawn(h, p, TAG_DESCRIPTION) : expectedPlainSpawn(h, p, {})
+  }
+
+  /** P's ended row holding a conversation, written by the other Agent. */
+  const switchedRow = (h: RecoveryHarness, p: string): PersonaGetResultOverrides => ({ ...ENDED_WITH_SESSION, agent: SWITCH_OTHER[personaOf(h, p).agent] })
+
+  const SWITCH_ROUTES: ReadonlyArray<readonly [string, RecoveryHarnessOptions, ReadonlyArray<'plain' | 'reuse'>, (h: RecoveryHarness, p: string) => Promise<unknown>]> = [
+    ['the collision ladder\'s resume site', {}, ['plain', 'reuse'], (h, p) => { h.script(collided(h, personaOf(h, p), switchedRow(h, p))); return h.launch(p) }],
+    ['the live-row sequence\'s step 6 (the conversation kept)', {}, ['reuse'], (h, p) => { h.script({ getResult: personaRow(h, p, switchedRow(h, p)) }); return h.runSequence(p, { lastReadState: cannedStatusResult().state, keepsConversation: true }) }],
+    ['the latch re-check\'s resume, on its provenance read', RECHECK, ['reuse'], (h, p) => recheck(h, p, RESUME_LATCH, { ...ENDED_STATUS, getResult: personaRow(h, p, switchedRow(h, p)) })],
+  ]
+
+  test.each(SWITCH_ROUTES.flatMap(([route, options, spawns, drive]) => [CLAUDE_PROFILE.agent, CODEX_PROFILE.agent].map(agent => [route, agent, options, spawns, drive] as const)))('%s, a %s Bot over the other Agent\'s ended row: the complete payload, reuse_finished, no resume; one switch line', async (_route, agent, options, spawns, drive) => {
+    const { h, p, ref } = buildOn(agent, options)
+    await drive(h, p)
+    await h.settle()
+    const plain = plainOf(h, p)
+    expect(h.stub.calls.spawnCalls).toEqual(spawns.map(kind => kind === 'reuse' ? { ...plain, reuse_finished: true } : plain))
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    // one switch line, from the builder, under the deciding site's reference (the sequence logs P's own).
+    const switches = [...h.errors, ...h.lines].filter(line => line.includes(' agent changed from '))
+    expect(switches).toHaveLength(1)
+    expect([ref, `persona=${p}`].map(at => agentSwitchFreshStartLine(at, SWITCH_OTHER[agent], agent))).toContain(switches[0]!)
+    // no kill of the switch's own: only a sequence started on a live read makes its step-1 kill.
+    expect(h.stub.calls.killCalls).toHaveLength(spawns.length === 1 && options !== RECHECK ? 1 : 0)
+  })
+
+  test('the history clauses, pinned: a switch or an unread row, and a Codex Bot\'s same-Agent reuse (its matching row\'s resume answering ErrNoSessionId)', async () => {
+    expect(REUSE_SWITCH_HISTORY_CLAUSE).toBe('earlier history and records stay inspectable; an Agent switch starts a new life and never resumes the earlier conversation, even after switching back')
+    const { h, p, ref } = buildOn(CODEX_PROFILE.agent)
+    const url = expectedCodexSpawn(h, p, TAG_DESCRIPTION).label!.find(label => label.startsWith('mcp_url='))!.slice('mcp_url='.length)
+    h.script({ ...collided(h, personaOf(h, p), { ...ENDED_WITH_SESSION, labels: { ...personaRow(h, p).labels, mcp_url: url } }), resumeError: errNoSessionId() })
+    await h.launch(p)
+    expect(h.errors.filter(line => line.startsWith(`[slack] reuseSpawnForPersona: reuse-spawned ${ref} `))).toEqual([
+      `[slack] reuseSpawnForPersona: reuse-spawned ${ref} instanceId=${personaInstanceId(p)} — a fresh conversation on its own id; its Codex row retains its AD life and prior sessions`,
+    ])
+  })
+
+  const DROPPED = ['--model=gpt-old', '--disable=goals']
+  test('switchDroppedArgsLine, pinned: the tokens in order as a JSON array', () => {
+    expect(switchDroppedArgsLine('"Ops Desk" (key=ops)', DROPPED)).toBe('[slack] reuseSpawnForPersona: "Ops Desk" (key=ops) switching reuse dropped_args=["--model=gpt-old","--disable=goals"] — the switch starts fresh and resumes nothing')
+  })
+
+  test('switchDroppedArgsLine with sentinel-bearing tokens, a URL, control characters and an over-cap list: redacted, one line, capped, order kept', () => {
+    // line and paragraph separators, a newline and a bell, built from their code points.
+    const [lineSeparator, paragraphSeparator, bell] = [0x2028, 0x2029, 0x07].map(code => String.fromCharCode(code))
+    const hostile = ['--model=first', `--config=token="${fakeToken(BOT_TOKEN_PREFIX, 'dropped')}"`, `--config=url="${sentinelTicketUrl()}"`, `split${lineSeparator}line${paragraphSeparator}and\nthe${bell}bell`, 'x'.repeat(MAX_LOGGED_MESSAGE_LENGTH)]
+    const line = switchDroppedArgsLine('"Ops Desk" (key=ops)', hostile)
+    assertNoLeak(line)
+    expect([lineSeparator, paragraphSeparator, '\n', '\r', bell].filter(control => line.includes(control))).toEqual([])
+    const [head, tail] = ['[slack] reuseSpawnForPersona: "Ops Desk" (key=ops) switching reuse dropped_args=', ' — the switch starts fresh and resumes nothing']
+    expect(line.startsWith(head) && line.endsWith(tail)).toBe(true)
+    const rendered = line.slice(head.length, line.length - tail.length)
+    expect(rendered.length).toBeLessThanOrEqual(MAX_LOGGED_MESSAGE_LENGTH)
+    expect(rendered.endsWith('…')).toBe(true)
+    expect(rendered.indexOf('--model=first')).toBeLessThan(rendered.indexOf(REDACTED_TOKEN_PLACEHOLDER))
+    expect(rendered.indexOf(REDACTED_TOKEN_PLACEHOLDER)).toBeLessThan(rendered.indexOf(REDACTED_URL_PLACEHOLDER))
+  })
+
+  /** A Codex Bot's ladder over the Claude row, its reuse answering `answers(id)` in order (a collision's re-run takes the next). */
+  async function droppedRun(answers: (id: string) => ReadonlyArray<SpawnResult | Error>): Promise<{ h: RecoveryHarness; p: string; ref: string; calls: string[] }> {
+    const { h, p, ref } = buildOn(CODEX_PROFILE.agent)
+    h.script({ spawnQueue: [cannedErr(errInstanceIdCollision()), ...answers(personaInstanceId(p)).map(answer => answer instanceof Error ? cannedErr<SpawnResult>(answer) : cannedOk<SpawnResult>(answer))], getResult: personaRow(h, p, switchedRow(h, p)) })
+    const calls: string[] = []
+    const client = h.stub.client
+    const spawn = client.spawn.bind(client), get = client.get.bind(client)
+    client.spawn = async params => { calls.push('spawn'); return spawn(params) }
+    client.get = async params => { calls.push('get'); return get(params) }
+    await h.launch(p)
+    await h.settle()
+    return { h, p, ref, calls }
+  }
+  const droppedLines = (h: RecoveryHarness, ref: string): string[] => h.errors.filter(line => line.startsWith(`[slack] reuseSpawnForPersona: ${ref} switching reuse dropped_args=`))
+
+  test('a successful switching reuse whose result names dropped_args: one line, from the builder, after its success line; no confirming read', async () => {
+    const { h, p, ref, calls } = await droppedRun(id => [{ ...cannedSpawnResult(id), dropped_args: DROPPED } as SpawnResult])
+    expect(droppedLines(h, ref)).toEqual([switchDroppedArgsLine(ref, DROPPED)])
+    const success = h.errors.findIndex(line => line.startsWith(`[slack] reuseSpawnForPersona: reuse-spawned ${ref} `))
+    expect(success).toBeGreaterThanOrEqual(0)
+    expect(h.errors.indexOf(droppedLines(h, ref)[0]!)).toBeGreaterThan(success)
+    expect(calls).toEqual(['spawn', 'get', 'spawn'])
+    expect(h.stub.calls.spawnCalls[1]!.instance_id).toBe(personaInstanceId(p))
+  })
+
+  test.each<[string, (id: string) => ReadonlyArray<SpawnResult | Error>]>([
+    ['no dropped_args', id => [cannedSpawnResult(id) as SpawnResult]],
+    ['an empty dropped_args', id => [{ ...cannedSpawnResult(id), dropped_args: [] } as SpawnResult]],
+    ['a failed reuse', () => [errTmuxSessionCreate('spawn')]],
+    ['a reuse timing out with no result', id => [errTmuxUnresponsiveLaunchTimeout('spawn', id)]],
+    ['a colliding reuse (its re-run succeeding with none)', id => [errInstanceIdCollision(), cannedSpawnResult(id) as SpawnResult]],
+  ])('%s: no dropped_args line', async (_label, answers) => {
+    const { h, ref } = await droppedRun(answers)
+    expect(droppedLines(h, ref)).toEqual([])
   })
 })
 

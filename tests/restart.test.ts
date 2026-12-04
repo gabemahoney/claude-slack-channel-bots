@@ -2,8 +2,10 @@ import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
 import { REPLY_TOOL_PREALLOWED_LABEL } from '../src/reply-reminder.ts'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
-import { CODEX_PROFILE } from '../src/agent-profiles.ts'
+import { CLAUDE_PROFILE, CODEX_PROFILE, agentProfileFor, type SupportedAgent } from '../src/agent-profiles.ts'
+import { agentSwitchFreshStartLine, agentUnreadableDeferLine } from '../src/live-row-sequence.ts'
 import { createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
+import { botMcpUrl, botMcpUrlLabelValue } from '../src/bot-mcp-url.ts'
 import { setSystemPromptPreparer } from '../src/session-manager.ts'
 import { restartCapReachedNoticeText } from '../src/session-manager.ts'
 import { IDLE_PANE } from './test-helpers/working-row-panes.ts'
@@ -3338,15 +3340,18 @@ describe('the restart path\'s relaunch after each escalate-dead verdict meets Er
     if (h.config.personas.some(p => p.agent === CODEX_PROFILE.agent)) setSystemPromptPreparer(createLaunchPromptPreparer({ appliedConfig: () => h.config, stateDir: h.stateDir, removeLegacyReplyHooks: () => {}, log: line => h.errors.push(line) }))
     const persona = h.config.personas[0]!
     const calls = h.stub.calls
+    // P's row as its spawn wrote it, its Bot MCP URL label included (a Claude row ignores it).
+    const spawnedLabels = { ...cannedGetResult({}, persona, h.home).labels, mcp_url: botMcpUrlLabelValue(botMcpUrl(h.config)) }
+    const spawnedRow = (overrides: Record<string, unknown>) => cannedGetResult({ labels: spawnedLabels, ...overrides }, persona, h.home)
     h.script({
       spawnQueue: [cannedErr<SpawnResult>(errInstanceIdCollision())],
       getQueue: [
-        cannedOk(cannedGetResult({ state: reach.state }, persona, h.home)),
-        ...(reach.script.sendKeysError ? Array(2).fill(cannedOk(cannedGetResult({ state: 'waiting' }, persona, h.home))) : []),
-        cannedOk(cannedGetResult({ state: LIVENESS_DEAD_ROW_ENDED }, persona, h.home)),
-        cannedOk(cannedGetResult(reread(h, persona), persona, h.home)),
+        cannedOk(spawnedRow({ state: reach.state })),
+        ...(reach.script.sendKeysError ? Array(2).fill(cannedOk(spawnedRow({ state: 'waiting' }))) : []),
+        cannedOk(spawnedRow({ state: LIVENESS_DEAD_ROW_ENDED })),
+        cannedOk(spawnedRow(reread(h, persona))),
       ],
-      getResult: cannedGetResult({ state: LIVENESS_DEAD_ROW_ENDED, session_id: 'a-session-id' }, persona, h.home),
+      getResult: spawnedRow({ state: LIVENESS_DEAD_ROW_ENDED, session_id: 'a-session-id' }),
       statusFn: () => cannedStatusResult({ state: calls.findMissingCalls.length > 0 ? LIVENESS_DEAD_ROW_MISSING : reach.state }),
       resumeQueue: [cannedErr(errSpawnNotResumable())],
       ...reach.script,
@@ -8835,7 +8840,9 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
         const key = keyOf.get(params.instance_id)
         if (key === undefined) return undefined
         const row = rowOf(params.instance_id)
-        return row instanceof Error ? row : personaRow(h, key, { state: row, session_id: 'a-session-id' })
+        // As its spawn wrote it, its Bot MCP URL label included (a Claude row ignores it).
+        const labels = { ...personaRow(h, key).labels, mcp_url: botMcpUrlLabelValue(botMcpUrl(h.config)) }
+        return row instanceof Error ? row : personaRow(h, key, { state: row, session_id: 'a-session-id', labels })
       },
       statusFn: (params) => {
         if (!keyOf.has(params.instance_id)) return undefined
@@ -9450,5 +9457,76 @@ describe('installation failure defers recovery until authoritative agent state',
     expect([...getOutageFlags(p.key)]).toEqual([])
     expect(getFailureCount(p.key)).toBe(0)
     expect([slow.count(p.key), slow.isOpen(p.key)]).toEqual([0, false])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// SR-4.6 through the restart path (the health check's and retry's relaunch,
+// `runRestartRetry`) on the recovery harness: a finished row written by the
+// other Agent is relaunched by the ordinary run, whose collision get finds the
+// switch: one switch line and one reuse naming the Bot's configured Agent,
+// never a resume; nothing counted; the Claude neighbour untouched. An
+// unreadable Agent defers with its one line and no launch call; a matching
+// row resumes (the control).
+// ---------------------------------------------------------------------------
+
+describe('an Agent Switch through the restart path\'s relaunch, both directions', () => {
+  let harness: RecoveryHarness | undefined
+  afterEach(() => {
+    const h = harness
+    harness = undefined
+    setSystemPromptPreparer(undefined)
+    if (h === undefined) return
+    try {
+      expect(h.stub.calls.deleteCalls).toEqual([])
+      assertNoLeak(h.captured())
+    } finally { h.cleanup() }
+  })
+
+  const OTHER = { [CLAUDE_PROFILE.agent]: CODEX_PROFILE.agent, [CODEX_PROFILE.agent]: CLAUDE_PROFILE.agent } as Record<SupportedAgent, SupportedAgent>
+
+  /** One restart run for P on `agent`, its finished row's `agent` reading `rowAgent` until a reuse starts a new life. */
+  async function relaunchOver(agent: SupportedAgent, rowAgent: unknown) {
+    const h = (harness = makeRecoveryHarness({ alertThresholdMs: false, personas: [{ agent }, {}] }))
+    setSystemPromptPreparer(createLaunchPromptPreparer({ appliedConfig: () => h.config, stateDir: h.stateDir, removeLegacyReplyHooks: () => {}, log: line => h.errors.push(line) }))
+    const p = h.keys[0]!, q = h.keys[1]!, id = personaInstanceId(p)
+    let replaced = false
+    const url: Record<string, string> = agentProfileFor(agent).mcpUrlChangeStartsNewConversation ? { mcp_url: botMcpUrlLabelValue(botMcpUrl(h.config)) } : {}
+    h.script({
+      spawnFn: (params) => params.instance_id !== id ? undefined : params.reuse_finished === true ? ((replaced = true), cannedSpawnResult(id, 'ok')) : errInstanceIdCollision(),
+      getFn: (params) => params.instance_id !== id ? undefined : replaced
+        ? personaRow(h, p, { state: 'waiting' })
+        : personaRow(h, p, { state: LIVENESS_DEAD_ROW_MISSING, session_id: 'a-session-id', agent: rowAgent as string, labels: { ...personaRow(h, p).labels, ...url } }),
+      statusFn: (params) => params.instance_id !== id ? undefined : cannedStatusResult({ state: replaced ? 'waiting' : LIVENESS_DEAD_ROW_MISSING }),
+    })
+    const outcome = await runRestartRetry(p, personaOf(h, p).working_directory, isLaunchInFlight)
+    await h.settle()
+    const ref = renderPersonaRef(personaOf(h, p).name, p)
+    const agentLines = [...h.errors, ...h.lines].filter((line) => line.includes(' agent changed from ') || line.includes("its row's agent could not be read"))
+    return { h, p, q, outcome, ref, agentLines }
+  }
+
+  test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent])('a %s Bot whose finished row is the other Agent\'s: the run relaunches with one reuse naming the Bot\'s Agent; one switch line; no resume, nothing counted', async (agent) => {
+    const { h, p, q, outcome, ref, agentLines } = await relaunchOver(agent, OTHER[agent])
+    expect(outcome).toBe(RESTART_OUTCOME_LAUNCHED)
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    expect(h.stub.calls.spawnCalls.filter((call) => call.reuse_finished === true)).toEqual([expect.objectContaining({ instance_id: personaInstanceId(p), agent, template: agentProfileFor(agent).templateName })])
+    expect(agentLines).toEqual([agentSwitchFreshStartLine(ref, OTHER[agent], agent)])
+    expect(getFailureCount(p)).toBe(0)
+    expect(h.stub.calls.spawnCalls.filter((call) => call.instance_id === personaInstanceId(q))).toEqual([])
+  })
+
+  test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent])('a %s Bot whose finished row\'s Agent cannot be read: one defer line, no reuse and no resume', async (agent) => {
+    const { h, outcome, ref, agentLines } = await relaunchOver(agent, undefined)
+    expect(outcome).not.toBe(RESTART_OUTCOME_LAUNCHED)
+    expect([h.stub.calls.resumeCalls, h.stub.calls.spawnCalls.filter((call) => call.reuse_finished === true)]).toEqual([[], []])
+    expect(agentLines).toEqual([agentUnreadableDeferLine(ref)])
+  })
+
+  test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent])('the control: a %s Bot whose finished row matches resumes it with the instance id only', async (agent) => {
+    const { h, p, outcome, agentLines } = await relaunchOver(agent, agent)
+    expect(outcome).toBe(RESTART_OUTCOME_LAUNCHED)
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p) }])
+    expect(agentLines).toEqual([])
   })
 })

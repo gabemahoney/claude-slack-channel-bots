@@ -1,5 +1,14 @@
 import { submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts } from './ad-error-class.ts'
-import { agentProfileFor, type SupportedPersonaAgentFields } from './agent-profiles.ts'
+import {
+  ROW_AGENT_DIFFERENT,
+  ROW_AGENT_MATCH,
+  ROW_AGENT_UNREADABLE,
+  agentProfileFor,
+  compareRowAgent,
+  sameRowAgentComparison,
+  type RowAgentComparison,
+  type SupportedPersonaAgentFields,
+} from './agent-profiles.ts'
 import type { AdInputHoldReading, AdInputHoldStore } from './ad-input-holds.ts'
 import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldClearedLine } from './ad-input-notices.ts'
 /**
@@ -420,7 +429,16 @@ import { ENTER_DELAY_MS } from './delivery-constants.ts'
 import { REPLY_TOOL_PREALLOWED_LABEL } from './reply-reminder.ts'
 import type { DeliveryLifecycle, ReconnectInput } from './delivery-lifecycle.ts'
 import { deliveryTextWasRefused } from './delivery-engine.ts'
-import { createCoveredReconnect, isCoveredRow, buildCoveredRestartNotice, buildCoveredRecoveryUnconfirmedNotice } from './covered-delivery.ts'
+import {
+  COVERED_RESUME_DEFERRED,
+  COVERED_RESUME_REPLACEMENT,
+  COVERED_RESUME_RESUMED,
+  createCoveredReconnect,
+  isCoveredRow,
+  buildCoveredRestartNotice,
+  buildCoveredRecoveryUnconfirmedNotice,
+  type CoveredResumeDecision,
+} from './covered-delivery.ts'
 import type { CoveredReconnectRefusals } from './covered-reconnect-refusals.ts'
 import { decideGate, createDeliveryPolicyState, type DeliveryReading } from './delivery-policy.ts'
 import type {
@@ -451,7 +469,7 @@ import {
 import { REPLY_TOOL_ALLOW_RULE } from './agent-director-template.ts'
 import type { LaunchPromptContext, LaunchPromptPreparation } from './bot-system-prompt.ts'
 export type { LaunchPromptPreparation } from './bot-system-prompt.ts'
-import { botMcpUrl } from './bot-mcp-url.ts'
+import { BOT_MCP_URL_LABEL_KEY, botMcpUrl, botMcpUrlLabelValue } from './bot-mcp-url.ts'
 import { recordReactionsInForce } from './reactions-in-force.ts'
 import { checkPersonaConfigDir, type ConfigDirCheckResult } from './persona-bringup.ts'
 import type { PersonaCheckFailure } from './persona-diagnostics.ts'
@@ -827,14 +845,18 @@ import {
   LIVE_ROW_STOP_LATCHED,
   LIVE_ROW_STOP_SHUTDOWN,
   LIVE_ROW_STOP_TEARDOWN,
+  agentSwitchFreshStartLine,
+  agentUnreadableDeferLine,
   freshStartLine,
   liveRowStopCauseText,
+  mcpUrlFreshStartLine,
   type LiveRowSequenceArmCause,
   type LiveRowSequenceDeps,
   type LiveRowSequenceLastRead,
   type LiveRowSequenceLaunchKind,
   type LiveRowSequenceNotLaunchedReason,
   type LiveRowSequenceOutcome,
+  type LiveRowSequencePersonaFacts,
   type LiveRowSequenceRead,
   type LiveRowSequenceRegistry,
   type LiveRowSequenceRequest,
@@ -1160,17 +1182,27 @@ export interface RowPersonaComparison {
    */
   cwdCheckDeferred: boolean
   /**
+   * The row's own `agent` against the persona's Agent, through the
+   * profiles' comparison (`compareRowAgent`): `match`, `different` (an
+   * identifiable Row Agent, supported or not) or `unreadable` (absent, not a
+   * string, empty). The `config_dir`, Start Values and MCP URL comparisons
+   * below are made only on `match`; otherwise each is inapplicable (no
+   * verdict), never a match or a mismatch.
+   */
+  agentComparison: RowAgentComparison
+  /**
    * The persona's Agent Folder resolved to a real path (or to
    * the one it will have once created; `resolveRealPathStrict`). When it did
-   * not, there is no `config_dir` verdict: `configDirMatches` and
+   * not (false), there is no `config_dir` verdict: `configDirMatches` and
    * `expectedConfigDirLabel` are undefined, and a caller keeps the row rather
-   * than treat it as a mismatch.
+   * than treat it as a mismatch. Undefined when the comparison does not apply
+   * (the Agents do not match), which is not a folder that failed to resolve.
    */
-  configDirResolved: boolean
+  configDirResolved: boolean | undefined
   /**
    * The row carries a `config_dir` label equal to `expectedConfigDirLabel`;
-   * undefined (no verdict) when the directory is unresolvable. Check
-   * `configDirResolved` before acting on it.
+   * undefined (no verdict) when the directory is unresolvable or the
+   * comparison does not apply. Check `configDirResolved` before acting on it.
    */
   configDirMatches: boolean | undefined
   /** The row's `config_dir` label value; undefined when the label is absent. */
@@ -1178,15 +1210,72 @@ export interface RowPersonaComparison {
   /**
    * The `config_dir` label a spawn of the persona carries now
    * (`personaConfigDirLabelValue`); undefined when the directory is
-   * unresolvable, since no label is ever derived from its lexical path.
+   * unresolvable or the comparison does not apply, since no label is ever
+   * derived from its lexical path.
    */
   expectedConfigDirLabel: string | undefined
   /**
    * The Start Values whose row label differs from the persona's value,
-   * `model` before `effort`; empty when none do. Read by the three Resume
+   * `model` before `effort`; empty when none do; undefined when the
+   * comparison does not apply (the Agents do not match). Read by the Resume
    * Decisions only, never by the pending-row rule.
    */
-  startValuesDiffering: readonly StartLabelKey[]
+  startValuesDiffering: readonly StartLabelKey[] | undefined
+  /**
+   * The Bot MCP URL comparison applies: the Agents match and the matched
+   * profile starts a new conversation on a Bot MCP URL change
+   * (`mcpUrlChangeStartsNewConversation`). False for every other row.
+   */
+  mcpUrlApplies: boolean
+  /**
+   * Where it applies, whether the row's `mcp_url` label equals the label of
+   * the Bot MCP URL the running server settings give
+   * (`botMcpUrlLabelValue(botMcpUrl(...))`, as the spawn writes it): false
+   * for a missing or different label. Undefined when it does not apply, and
+   * when it applies but the caller gave no running settings: no verdict,
+   * which never permits a resume (`mcpUrlDiffers`).
+   */
+  mcpUrlMatches: boolean | undefined
+}
+
+/**
+ * The running server settings a Launch decision compares the Bot MCP URL
+ * against: the bind address and port the server listens on now (the
+ * configuration a launch at that site spawns with, start-time values kept
+ * by `configInEffect`), never a confirmed edit not yet started.
+ */
+export type BotMcpUrlComparisonContext = Pick<PersonaConfig, 'bind' | 'port'>
+
+/** What a reading showed of a row's Agent against the persona's (`RowAgentComparison`'s kind). */
+export type RowAgentKind = RowAgentComparison['kind']
+
+/**
+ * Whether `comparison`'s Bot MCP URL keeps a resume from being made: the
+ * comparison applies and the row's label was not shown to match (missing,
+ * different, or not compared for want of running settings). Pure.
+ */
+export function mcpUrlDiffers(comparison: Pick<RowPersonaComparison, 'mcpUrlApplies' | 'mcpUrlMatches'>): boolean {
+  return comparison.mcpUrlApplies && comparison.mcpUrlMatches !== true
+}
+
+/**
+ * `compareRowToPersona`'s `cwd` facts alone (`cwdMatches`,
+ * `workingDirectoryResolved`, `cwdCheckDeferred`, as described there), for a
+ * guard that needs no other comparison. Side-effect free.
+ */
+export function compareRowCwd(
+  row: { cwd?: string },
+  persona: Pick<Persona, 'working_directory'>,
+  realpath: (path: string) => string = realpathSync,
+): Pick<RowPersonaComparison, 'cwdMatches' | 'workingDirectoryResolved' | 'cwdCheckDeferred'> {
+  const workingDirectory = tryResolveRealPath(persona.working_directory, realpath)
+  const configuredLexical = resolvePath(persona.working_directory)
+  const rowCwdReal = row.cwd ? tryResolveRealPath(row.cwd, realpath) : undefined
+  const cwdMatches = !!row.cwd && (rowCwdReal ?? resolvePath(row.cwd)) === (workingDirectory ?? configuredLexical)
+  const cwdCheckDeferred =
+    workingDirectory === undefined &&
+    (rowCwdReal === undefined || resolvePath(row.cwd!) === configuredLexical)
+  return { cwdMatches, workingDirectoryResolved: workingDirectory !== undefined, cwdCheckDeferred }
 }
 
 /**
@@ -1207,6 +1296,13 @@ export interface RowPersonaComparison {
  *   skip the `cwd` condition for such a row rather than act on the lexical
  * comparison; a row whose `cwd` resolves to an existing
  *   directory is compared as usual and so mismatches.
+ * - `agentComparison`: the row's own `agent` field against the persona's
+ *   Agent (`compareRowAgent`), never inferred from labels, template,
+ *   environment, transcript or the configured Agent. The four comparisons
+ *   below are made only when it is `match`; otherwise each answers no
+ *   verdict (`configDirResolved`, `configDirMatches`,
+ *   `expectedConfigDirLabel`, `startValuesDiffering` and `mcpUrlMatches`
+ *   undefined, `mcpUrlApplies` false), and nothing is resolved or hashed.
  * - `configDirResolved`: the persona's Agent Folder has a real
  * path (`resolveRealPathStrict`, no lexical fallback).
  * - `configDirMatches`: the row's `config_dir` label is present and equals
@@ -1219,43 +1315,68 @@ export interface RowPersonaComparison {
  *   another spelling of the same model differs). A row with neither label
  *   (an earlier release's, or a persona's that set neither) differs on
  *   exactly the keys the persona sets.
+ * - `mcpUrlApplies` / `mcpUrlMatches`: for a profile that starts a new
+ *   conversation on a Bot MCP URL change, the row's `mcp_url` label against
+ *   `botMcpUrlLabelValue(botMcpUrl(urlContext))`, the label the spawn
+ *   writes; a missing label differs. With no `urlContext` there is no verdict.
+ *   A profile that does not compare it ignores an absent or stray label.
  *
- * @param row          The row's `cwd` and `labels` (from `get` or `list`).
+ * @param row          The row's `cwd`, `labels` and `agent` (from `get` or
+ *   `list`), the `agent` as read, even when absent.
  * @param persona      The resolved persona.
  * @param home         Home directory for the Agent Folder default; defaults
  *   to the OS home, read at call time.
  * @param realpath     Realpath function; defaults to `fs.realpathSync`.
  * @param configDirFs  Realpath and lstat for the Agent Folder; default
  *   `realpath` and the real `lstat`.
+ * @param urlContext   The running server settings a Launch decision compares
+ *   the Bot MCP URL against (`BotMcpUrlComparisonContext`); absent for a
+ *   caller that compares no URL (the start sweep, the pending-row cover).
  */
 export function compareRowToPersona(
-  row: { cwd?: string; labels?: Record<string, string> },
+  row: { cwd?: string; labels?: Record<string, string>; agent: unknown },
   persona: Pick<Persona, 'working_directory'> & SupportedPersonaAgentFields,
   home: string = homedir(),
   realpath: (path: string) => string = realpathSync,
   configDirFs: Partial<StrictRealPathFs> = { realpath },
+  urlContext?: BotMcpUrlComparisonContext,
 ): RowPersonaComparison {
-  const workingDirectory = tryResolveRealPath(persona.working_directory, realpath)
-  const configuredLexical = resolvePath(persona.working_directory)
-  const rowCwdReal = row.cwd ? tryResolveRealPath(row.cwd, realpath) : undefined
-  const cwdMatches = !!row.cwd && (rowCwdReal ?? resolvePath(row.cwd)) === (workingDirectory ?? configuredLexical)
-  const cwdCheckDeferred =
-    workingDirectory === undefined &&
-    (rowCwdReal === undefined || resolvePath(row.cwd!) === configuredLexical)
+  const { cwdMatches, workingDirectoryResolved, cwdCheckDeferred } = compareRowCwd(row, persona, realpath)
   const configDirLabel = row.labels?.[CONFIG_DIR_LABEL_KEY]
-  const expected = strictConfigDirLabel(resolvePersonaAgentFolder(persona, home), home, configDirFs)
-  const expectedConfigDirLabel = 'label' in expected ? expected.label : undefined
-  return {
+  const agentComparison = compareRowAgent(row.agent, persona.agent)
+  const independent = {
     tagPrompt: row.labels?.tag_prompt === '1',
     cwdMatches,
-    workingDirectoryResolved: workingDirectory !== undefined,
+    workingDirectoryResolved,
     cwdCheckDeferred,
+    agentComparison,
+    configDirLabel,
+  }
+  if (agentComparison.kind !== ROW_AGENT_MATCH) {
+    return {
+      ...independent,
+      configDirResolved: undefined,
+      configDirMatches: undefined,
+      expectedConfigDirLabel: undefined,
+      startValuesDiffering: undefined,
+      mcpUrlApplies: false,
+      mcpUrlMatches: undefined,
+    }
+  }
+  const expected = strictConfigDirLabel(resolvePersonaAgentFolder(persona, home), home, configDirFs)
+  const expectedConfigDirLabel = 'label' in expected ? expected.label : undefined
+  const mcpUrlApplies = agentProfileFor(agentComparison.configuredAgent).mcpUrlChangeStartsNewConversation
+  return {
+    ...independent,
     configDirResolved: expectedConfigDirLabel !== undefined,
     configDirMatches:
       expectedConfigDirLabel === undefined ? undefined : configDirLabel !== undefined && configDirLabel === expectedConfigDirLabel,
-    configDirLabel,
     expectedConfigDirLabel,
     startValuesDiffering: startValuesDifferingOf(row.labels, persona),
+    mcpUrlApplies,
+    mcpUrlMatches: mcpUrlApplies && urlContext !== undefined
+      ? row.labels?.[BOT_MCP_URL_LABEL_KEY] === botMcpUrlLabelValue(botMcpUrl(urlContext))
+      : undefined,
   }
 }
 
@@ -3732,6 +3853,30 @@ export interface WaitDeadSession {
   readonly deadCause: DeadSessionCause
   /** With `row-read-finished` only: the state read, `ended` or `missing`. */
   readonly finishedState?: string
+  /**
+   * The newest Full Row the wait read beyond its caller's (its reconnect's,
+   * its provenance read's, or a post-run `get` of its sweeps), by
+   * `foldRowReading`: the newest reading of the row's Agent, labels and
+   * session; absent when it read none newer.
+   */
+  readonly row?: GetResult
+  /** With `row`: its `get`'s span in the order of compared row reads. */
+  readonly rowSpan?: RowReadSpan
+  /**
+   * With a carried or held reading: the latest point at which a Full Row the
+   * wait took in returned, when later than `rowSpan` (or the caller's
+   * reading) shows (`HeldRowEvidence.returnedBy`): a reading taken in as
+   * alike. No `get`'s span.
+   */
+  readonly readsReturnedBy?: number
+  /**
+   * None may decide, so no `row` is carried, the wait logs no line of its own
+   * for this end, and the ladder answers its existing `deferred`: the Full
+   * Rows the wait holds overlapped and differ (`HeldRowEvidence.unordered`),
+   * or the row it would carry was read live and is not proven older than the
+   * finished or absent state this end reads.
+   */
+  readonly rowsUnordered?: true
 }
 
 /** How the launch wait's body ends: a `dead-session` always carries its cause (`WaitDeadSession`). */
@@ -3838,6 +3983,16 @@ export type ReconnectResult =
       deadCause: ReconnectDeadSessionCause
       /** State read after reconciling a dialog-held disconnected launch. */
       finishedState?: string
+      /**
+       * The Full Row the reconnect's own `get` returned when it read the row
+       * finished (its fresh get, or the get after a dialog-held sweep): the
+       * newest reading of the row's Agent, labels and session, which the
+       * resume decision compares in place of an older row. Absent when the
+       * answer read no row.
+       */
+      row?: GetResult
+      /** With `row`: its `get`'s span in the order of compared row reads. */
+      rowSpan?: RowReadSpan
     }
   | {
       outcome: 'transient'
@@ -3916,7 +4071,10 @@ export async function reconnectMcpWithCause(
   if (!personaEligibleNow(key)) return { outcome: 'transient' }
   if (personaLatchedNow(key)) { life?.defer(key); return { outcome: 'transient', latched: true } }
   if (isOwnRowOldLifeHeld(key) || heldGateReadingOf(key) !== undefined || waitsOnKillFailedHold(key) || hasOpenKillFailureAlert(key)) return defer()
+  // its span, which a later shared reading of the row is ordered against.
+  const freshIssued = nextRowReadOrder()
   const read = await readPersonaOwnRow(key, { site: 'reconnect', what: 'fresh get' })
+  const freshSpan: RowReadSpan = { issued: freshIssued, returned: nextRowReadOrder() }
   if (read.kind === OWN_ROW_READ_SKIPPED) return { outcome: 'transient' }
   if (read.kind === OWN_ROW_READ_ABSENT) { clearInput(); life?.clearDeferred(key); return { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_ABSENT } }
   if (read.kind !== OWN_ROW_READ_ROW || read.latched) return defer()
@@ -3953,7 +4111,7 @@ export async function reconnectMcpWithCause(
   if (life && !await life.recoverBeforeReconnect(key)) return defer()
   if (!personaEligibleNow(key)) return { outcome: 'transient' }
   if (hasOpenKillFailureAlert(key)) return defer()
-  if (AGENT_DIRECTOR_DEAD_STATES.has(row.state) && !routeRequest && !pendingRun) { clearInput(); life?.clearDeferred(key); return { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_NOT_INTERACTIVE } }
+  if (AGENT_DIRECTOR_DEAD_STATES.has(row.state) && !routeRequest && !pendingRun) { clearInput(); life?.clearDeferred(key); return { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_NOT_INTERACTIVE, row, rowSpan: freshSpan } }
   if (isCoveredRow(row)) {
     clearInput()
     const client = outageClientFor(key)
@@ -3966,17 +4124,20 @@ export async function reconnectMcpWithCause(
       if (reconnectRun) life?.finishCoveredReconnectRun(key, reconnectRun)
       else if (!life?.coveredReconnect(key) && !life?.coveredReconnectRun(key)) life?.clearDeferred(key)
     }
-    const reuse = async (error: AgentDirectorError): Promise<ReconnectResult> => {
-      const retire = () => {
-        const matchingRun = life?.coveredReconnectRun(key) === reconnectRun
-        finish()
-        if (matchingRun) life?.clearDeferred(key)
-      }
+    // Retire only this run's continuation and request; a newer request survives.
+    const retire = () => {
+      const matchingRun = life?.coveredReconnectRun(key) === reconnectRun
+      finish()
+      if (matchingRun) life?.clearDeferred(key)
+    }
+    // A launch-policy handoff (a no-transcript reuse, or a replacement of a
+    // row that differs from the Bot): its answer, read alike for both.
+    const handOff = async (make: () => Promise<CoveredReuseHandoff | undefined>): Promise<ReconnectResult> => {
       if (isAtCap(key, RESTART_FAILURE_CAP)) {
         retire()
         return { outcome: 'transient', retryDisabled: true }
       }
-      const handoff = await reuseCoveredWithoutTranscript(key, error, coveredState, ready, options.isStartup === true)
+      const handoff = await make()
       if (handoff) {
         const { reused, attempted } = handoff
         if (!isReuseSpawnCollided(reused) && LIVE_ROW_LAUNCH_SUCCESS_ACTIONS.has(reused.action)) {
@@ -3997,6 +4158,12 @@ export async function reconnectMcpWithCause(
       if (life && life.coveredReconnectRun(key) !== reconnectRun) return { outcome: 'transient', retryDisabled: true }
       return defer()
     }
+    // The Agent reading this run's resume was decided on; none when this run decided none.
+    let resumedRowAgent: RowAgentKind | undefined
+    const reuse = (error: AgentDirectorError): Promise<ReconnectResult> =>
+      handOff(() => reuseCoveredWithoutTranscript(key, error, coveredState, ready, options.isStartup === true, resumedRowAgent))
+    // The resume decision's replacement, made after the run has answered it.
+    let replacement: Extract<CoveredResumeStep, { readonly kind: typeof COVERED_RESUME_REPLACEMENT }> | undefined
     let pauseRefusalObserved = false
     try {
       if (isNoTranscriptResumeError(reconnectRun?.resumeRefused)) return await reuse(reconnectRun.resumeRefused)
@@ -4020,14 +4187,20 @@ export async function reconnectMcpWithCause(
           return fresh.row
         },
         pause: () => withOutageDetection(key, undefined, 'pause', client => client.pause({ instance_id: personaInstanceId(key), only_if_waiting: true }), { client }),
-        resume: () => {
+        resume: async (finished): Promise<CoveredResumeDecision> => {
           // AD's observed end releases the old lease. Reacquire it before
           // resume and use the existing tracked launch/outage boundary.
           if (life?.owner(key) === 'free') release = life.acquire(key, 'reconnect')
           if (life && !release) throw new Error('Covered reconnect lost lifecycle ownership')
           const persona = configuredPersonaForDelivery(key)
           if (!persona) throw new Error('Covered reconnect persona is no longer applied')
-          return launchCallWithWindow(persona, 'resume', client => client.resume({ instance_id: personaInstanceId(key) }))
+          // Decide on exactly the finished row read after the pause, before any Launch.
+          const step = coveredResumeStepOf(persona, finished, configuredDeliveryConfig())
+          if (step.kind === COVERED_RESUME_REPLACEMENT) replacement = step
+          if (step.kind !== COVERED_RESUME_RESUMED) return step.kind
+          resumedRowAgent = step.rowAgent
+          await launchCallWithWindow(persona, 'resume', client => client.resume({ instance_id: personaInstanceId(key) }))
+          return COVERED_RESUME_RESUMED
         },
         log: reason => console.error(`[slack] reconnect persona=${key}: ${reason}`),
         notify: () => { notifyPersonaNotConnected(key, { reason: 'auto-restart-disabled', cause: 'covered reconnect unavailable', covered: true }) },
@@ -4036,6 +4209,12 @@ export async function reconnectMcpWithCause(
       if (answer === 'ok') {
         finish()
         return { outcome: 'ok' }
+      }
+      // The paused session is not reconnected: the launch policy replaces
+      // its row under this run's ownership, and its answer is the handoff's.
+      if (answer === COVERED_RESUME_REPLACEMENT && replacement !== undefined) {
+        const { replacing, rowAgent } = replacement
+        return await handOff(() => replaceCoveredRow(key, replacing, rowAgent, coveredState, ready, options.isStartup === true))
       }
       // Unsupported clients and malformed calls never become automatic pause loops.
       if (answer === 'restart-required') {
@@ -4071,8 +4250,14 @@ export async function reconnectMcpWithCause(
     return inputHoldAdvance.ok
   }
   const clearRecord = (): boolean => !holds || (holdRevision !== undefined && holds.clear(key, holdRevision).ok)
+  // The newest Full Row this reconnect read, with its span: a `dead-session`
+  // answer to its keystrokes carries it, as the resume decision compares the
+  // newest Full Row read of the row. No read is added.
+  let newest: OrderedRowReading = { row, span: freshSpan }
   try {
+    const textIssued = nextRowReadOrder()
     const textRow = await readPersonaOwnRow(key, { site: 'reconnect', what: 'before text' })
+    const textSpan: RowReadSpan = { issued: textIssued, returned: nextRowReadOrder() }
     if (textRow.kind === OWN_ROW_READ_SKIPPED) return { outcome: 'transient' }
     if (textRow.kind !== OWN_ROW_READ_ROW || textRow.latched || textRow.row.labels?.tag_prompt !== '1' || textRow.row.relay_mode !== 'on' ||
         isCoveredRow(textRow.row) ||
@@ -4080,6 +4265,7 @@ export async function reconnectMcpWithCause(
         textRow.row.state !== 'waiting' || personaLatchedNow(key) ||
         isOwnRowOldLifeHeld(key) || heldGateReadingOf(key) !== undefined || waitsOnKillFailedHold(key) || hasOpenKillFailureAlert(key) ||
         (life && (!life.active(key) || life.inputHeld(key) || life.owner(key) !== 'reconnect'))) return defer()
+    newest = { row: textRow.row, span: textSpan }
     if (!input) {
       if (holds) {
         const saved = holds.begin(key, { instanceId: row.instance_id, rowStartedAt: row.started_at, sessionId: row.session_id, launchStartedAt: row.launch_started_at ?? null })
@@ -4102,7 +4288,9 @@ export async function reconnectMcpWithCause(
     }
     if (life && (!life.active(key) || life.owner(key) !== 'reconnect')) return { outcome: 'transient' }
     if (personaLatchedNow(key) || isOwnRowOldLifeHeld(key) || hasOpenKillFailureAlert(key)) return defer()
+    const enterIssued = nextRowReadOrder()
     const enterRow = await readPersonaOwnRow(key, { site: 'reconnect', what: 'before Enter' })
+    const enterSpan: RowReadSpan = { issued: enterIssued, returned: nextRowReadOrder() }
     if (enterRow.kind === OWN_ROW_READ_SKIPPED) return { outcome: 'transient' }
     // the final read is awaited; a teardown, shutdown or
     // concurrent latch/hold during it must still prevent the control key.
@@ -4112,6 +4300,7 @@ export async function reconnectMcpWithCause(
         enterRow.row.state !== 'waiting' || personaLatchedNow(key) ||
         isOwnRowOldLifeHeld(key) || heldGateReadingOf(key) !== undefined || waitsOnKillFailedHold(key) || hasOpenKillFailureAlert(key) ||
         (life && (!life.active(key) || life.inputHeld(key) || life.owner(key) !== 'reconnect' || getInput() !== input))) return defer()
+    newest = { row: enterRow.row, span: enterSpan }
     if (!saveStep('enter-intent')) return holdSubmissionInput(key, unknownInputFacts())
     await withOutageDetection(key, undefined, 'send-keys', client => client.sendKeys({ instance_id: personaInstanceId(key), key: 'Enter' }))
     if (!personaEligibleNow(key)) return { outcome: "transient" }
@@ -4143,8 +4332,12 @@ export async function reconnectMcpWithCause(
     if (textCall && deliveryTextWasRefused(err) && getInput() === input) clearInput()
     const deliveryKeyFailureOutcome = await reconnectAnswerTo(key, lastRead, ref, err)
     if (!personaEligibleNow(key)) return { outcome: 'transient' }
-    if (deliveryKeyFailureOutcome.outcome === 'dead-session') { if (getInput() === input) clearInput(); life?.clearDeferred(key) }
-    else life?.defer(key)
+    if (deliveryKeyFailureOutcome.outcome === 'dead-session') {
+      if (getInput() === input) clearInput()
+      life?.clearDeferred(key)
+      // an answer with no Full Row of its own carries this reconnect's newest one.
+      if (deliveryKeyFailureOutcome.row === undefined) return { ...deliveryKeyFailureOutcome, row: newest.row, rowSpan: newest.span }
+    } else life?.defer(key)
     return deliveryKeyFailureOutcome
   } finally { release?.() }
 }
@@ -4203,12 +4396,15 @@ async function reconnectAnswerTo(key: string, lastRead: LatchRowState, ref: stri
     const sweep = await reconcileMissingSweep(key, 'reconnect dialog hold', ref, { nextStepGetKey: key })
     if (sweep === FIND_MISSING_LATCHED) return { outcome: 'transient', latched: true }
     if (sweep === FIND_MISSING_REFUSED) return { outcome: 'transient' }
+    // this reconnect's own `get`, issued after the sweep, with its span.
+    const issued = nextRowReadOrder()
     const read = await readPersonaOwnRow(key, { site: 'reconnect', what: 'get after dialog-held sweep', ref })
+    const rowSpan: RowReadSpan = { issued, returned: nextRowReadOrder() }
     if (personaLatchedNow(key) || read.kind === OWN_ROW_READ_LATCHED || (read.kind === OWN_ROW_READ_ROW && read.latched)) {
       return { outcome: 'transient', latched: true }
     }
     if (read.kind === OWN_ROW_READ_ROW && AGENT_DIRECTOR_DEAD_STATES.has(read.row.state)) {
-      return { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_READ_FINISHED, finishedState: read.row.state }
+      return { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_READ_FINISHED, finishedState: read.row.state, row: read.row, rowSpan }
     }
     // A live/unverified or unreadable row remains held. No retry key,
     // Enter, pane read, kill, or launch is authorized by the refusal.
@@ -4770,9 +4966,24 @@ interface FindMissingSweepOptions {
    * latch the persona (a read of the row after the
    * path's own find-missing run). Never told on a memo hit, a failed run, a
    * refused `get` or a row not listed in `unverified_ids`. A sink that throws
-   * is ignored. Absent: nothing is told.
+   * is ignored. Absent: nothing is told. The observation carries that
+   * `get`'s span, and its Full Row when it read one; the run may have been
+   * started, and its `get` issued, before the caller joined it, so a caller
+   * orders it against what it holds before acting on it.
    */
-  readonly onOwnRowRead?: (read: LatchRowState) => void
+  readonly onOwnRowRead?: (observation: OwnRowObservation) => void
+}
+
+/**
+ * What one post-run `get` of a caller's own row read
+ * (`FindMissingSweepOptions.onOwnRowRead`): its state, or no row, with the
+ * `get`'s span in the order of compared row reads, and its Full Row with
+ * that span when it read a row.
+ */
+export interface OwnRowObservation {
+  readonly read: LatchRowState
+  readonly span: RowReadSpan
+  readonly reading?: OrderedRowReading
 }
 
 /** The context an UNUSABLE NAME answer to the start sweep's post-run `get`s is routed in. */
@@ -4804,6 +5015,17 @@ interface PostRunReads {
    * persona's own caller is told it (`FindMissingSweepOptions.onOwnRowRead`).
    */
   readonly readStates: ReadonlyMap<string, LatchRowState>
+  /** Each such `get`'s span in the order of compared row reads, for a row or no row alike. */
+  readonly readSpans: ReadonlyMap<string, RowReadSpan>
+  /**
+   * The Full Row each such `get` returned, for a row it read (never for no
+   * row), with that `get`'s span in the order of compared row reads: its
+   * whole reading, Agent, labels and session with its state. A caller that
+   * joined the run may hold a reading newer than it, so it orders the two
+   * (`orderRowReadings`) before letting it replace its own. Only the
+   * persona's own caller is told it (`onOwnRowRead`).
+   */
+  readonly readRows: ReadonlyMap<string, OrderedRowReading>
 }
 
 /** What a run that resolved hands every caller awaiting it: its result and its post-run reads. */
@@ -5116,19 +5338,24 @@ async function sharedFindMissingSweep(
   if (key !== undefined && postRunGetRefusal(key, outcome.refusedReads, joined !== null, logPrefix, ref)) {
     return FIND_MISSING_REFUSED
   }
-  if (key !== undefined) tellOwnRowRead(opts, outcome.readStates.get(key))
+  if (key !== undefined) tellOwnRowRead(opts, outcome.readStates.get(key), outcome.readSpans.get(key), outcome.readRows.get(key))
   return latchedOr(key, outcome.result, outcome.latchedKeys)
 }
 
 /**
  * Tell the caller's `opts.onOwnRowRead` what the post-run `get` of its own
- * row read, when one was made (`read` defined). A sink that throws is
- * ignored. Never throws.
+ * row read, when one was made (`read` and its `span` defined), with its Full
+ * Row when it read one. A sink that throws is ignored. Never throws.
  */
-function tellOwnRowRead(opts: FindMissingSweepOptions, read: LatchRowState | undefined): void {
-  if (read === undefined || opts.onOwnRowRead === undefined) return
+function tellOwnRowRead(
+  opts: FindMissingSweepOptions,
+  read: LatchRowState | undefined,
+  span: RowReadSpan | undefined,
+  reading: OrderedRowReading | undefined,
+): void {
+  if (read === undefined || span === undefined || opts.onOwnRowRead === undefined) return
   try {
-    opts.onOwnRowRead(read)
+    opts.onOwnRowRead(reading === undefined ? { read, span } : { read, span, reading })
   } catch {
     /* the sink's own failure changes nothing about the run */
   }
@@ -5256,7 +5483,7 @@ function startFindMissingRun(
       : noPostRunReads(logPrefix, `${words} for ${ref}`)
     if (_findMissingLast === null || _findMissingLast.seq < seq) _findMissingLast = { result, at, seq }
     if (_findMissingInFlight === run) _findMissingInFlight = null
-    return { result, latchedKeys: reads.latchedKeys, refusedReads: reads.refusedReads, readStates: reads.readStates }
+    return { result, latchedKeys: reads.latchedKeys, refusedReads: reads.refusedReads, readStates: reads.readStates, readSpans: reads.readSpans, readRows: reads.readRows }
   })()
   run = { seq, kind, promise }
   return run
@@ -5282,7 +5509,7 @@ function postRunGetsGo(opts: FindMissingSweepOptions): boolean {
  */
 function noPostRunReads(logPrefix: string, run: string): PostRunReads {
   console.error(`[slack] ${logPrefix}: after the ${run} — no post-sweep get is made: its caller stopped`)
-  return { latchedKeys: NO_LATCHED_KEYS, refusedReads: new Map<string, unknown>(), readStates: new Map<string, LatchRowState>() }
+  return { latchedKeys: NO_LATCHED_KEYS, refusedReads: new Map<string, unknown>(), readStates: new Map<string, LatchRowState>(), readSpans: new Map<string, RowReadSpan>(), readRows: new Map<string, OrderedRowReading>() }
 }
 
 /**
@@ -5369,6 +5596,8 @@ async function readListedPersonaRows(
   const latchedKeys = new Set<string>()
   const refusedReads = new Map<string, unknown>()
   const readStates = new Map<string, LatchRowState>()
+  const readSpans = new Map<string, RowReadSpan>()
+  const readRows = new Map<string, OrderedRowReading>()
   // The personas whose `get` settled after the starter stopped: not acted on.
   const notActed = new Set<string>()
   const siteFor = (key: string): OwnRowReadSite => {
@@ -5398,7 +5627,14 @@ async function readListedPersonaRows(
       listed.push({ key, skipped: personaLatchedNow(key) })
     }
     const toRead = listed.filter((l) => !l.skipped).map((l) => l.key)
-    const settled = await Promise.allSettled(toRead.map((key) => readPersonaOwnRow(key, siteFor(key))))
+    // each `get`'s span, so a caller that joined this run can order its row against its own readings.
+    const spans = new Map<string, RowReadSpan>()
+    const settled = await Promise.allSettled(toRead.map(async (key) => {
+      const issued = nextRowReadOrder()
+      const read = await readPersonaOwnRow(key, siteFor(key))
+      spans.set(key, { issued, returned: nextRowReadOrder() })
+      return read
+    }))
     const entryOf = new Map<string, string>()
     settled.forEach((outcome, i) => {
       const key = toRead[i]
@@ -5416,7 +5652,15 @@ async function readListedPersonaRows(
       if (ownRead.kind === OWN_ROW_READ_SKIPPED) return
       if (ownRead.kind === OWN_ROW_READ_ROW) {
         if (ownRead.latched) latchedKeys.add(key)
-        else readStates.set(key, latchRowStateRead(ownRead.row.state))
+        else {
+          readStates.set(key, latchRowStateRead(ownRead.row.state))
+          // the whole reading with its span, for the caller to order against its own.
+          const span = spans.get(key)
+          if (span !== undefined) {
+            readSpans.set(key, span)
+            readRows.set(key, { row: ownRead.row, span })
+          }
+        }
         entryOf.set(key, `${keyRef(key)} ${ownRead.latched ? 'latched' : 'read'}`)
       } else if (ownRead.kind === OWN_ROW_READ_LATCHED) {
         // an UNUSABLE NAME answer latched the persona, so its caller stops.
@@ -5424,6 +5668,9 @@ async function readListedPersonaRows(
         entryOf.set(key, `${keyRef(key)} latched`)
       } else if (ownRead.kind === OWN_ROW_READ_ABSENT) {
         readStates.set(key, LATCH_ROW_STATE_NO_ROW)
+        // no row, with its span: the caller orders it too before it replaces a last read.
+        const span = spans.get(key)
+        if (span !== undefined) readSpans.set(key, span)
         entryOf.set(key, `${keyRef(key)} absent`)
       } else {
         refusedReads.set(key, ownRead.error)
@@ -5443,7 +5690,7 @@ async function readListedPersonaRows(
       `[slack] ${logPrefix}: after the ${run} — one get of each configured persona's own row in unverified_ids: ${entries.join(', ')}`,
     )
   }
-  return { latchedKeys, refusedReads, readStates }
+  return { latchedKeys, refusedReads, readStates, readSpans, readRows }
 }
 
 /**
@@ -6035,8 +6282,11 @@ async function reconcileAndReadRowState(
   key: string,
   logPrefix: string,
   ref: string,
+  onOwnRowRead?: (observation: OwnRowObservation) => void,
 ): Promise<string | typeof FIND_MISSING_REFUSED | typeof FIND_MISSING_LATCHED | undefined> {
-  const sweep = await reconcileMissingSweep(key, logPrefix, ref)
+  // `onOwnRowRead`, when given, is told what the sweep's post-run `get` of
+  // the row read, with its span and Full Row; the status read stays state-only.
+  const sweep = await reconcileMissingSweep(key, logPrefix, ref, onOwnRowRead === undefined ? {} : { onOwnRowRead })
   if (sweep === FIND_MISSING_REFUSED) return FIND_MISSING_REFUSED
   if (sweep === FIND_MISSING_LATCHED) {
     console.error(
@@ -6217,7 +6467,7 @@ export function promptRowSweepFinishedLine(ref: string, state: string, heldMs: n
  */
 async function launchOnPromptRow(
   run: LadderRun,
-  row: Pick<GetResult, 'cwd' | 'labels' | 'session_id'>,
+  held: HeldReading,
   state: string,
 ): Promise<SpawnPersonaResult> {
   const { persona, config, ref } = run
@@ -6258,11 +6508,22 @@ async function launchOnPromptRow(
     console.error(promptRowLadderLatchedLine(ref, state))
     return { key, action: 'latched' }
   }
-  const after = await reconcileAndReadRowState(key, 'spawnForPersona: prompt row', ref)
+  // the sweep's post-run `get` of the row, when it made one, may belong to a
+  // run this path joined: its Full Row is ordered against `held` below.
+  const sweepRead: { observation?: OwnRowObservation } = {}
+  const after = await reconcileAndReadRowState(key, 'spawnForPersona: prompt row', ref, (observation) => {
+    sweepRead.observation = observation
+  })
   if (after === FIND_MISSING_REFUSED) return { key, action: 'failed' }
   // a persona latched after the sweep gets no further call.
   if (after === FIND_MISSING_LATCHED) return { key, action: 'latched' }
   if (isDeadRowState(after)) {
+    // the decision compares the newest Full Row: the sweep's, only when proven
+    // newer than `held`; an older or alike one leaves `held` deciding; one that
+    // overlapped it and differs lets neither decide: the existing `deferred`
+    // answer, uncounted, nothing armed or logged, no resume or replacement.
+    const evidence = foldRowReading(held, sweepRead.observation?.reading, persona)
+    if (evidence.unordered !== undefined || evidence.reading === undefined) return { key, action: 'deferred' }
     // a GONE read is dead evidence
     // (`prompt-row-ladder-gone`); an absent row is a row read (`row-absent`)
     // and is not.
@@ -6273,7 +6534,7 @@ async function launchOnPromptRow(
     // path's dead evidence, its own GONE and any carried verdict alike
     // (`resumeOrFreshSpawn`'s gate); the route's line says so.
     console.error(deadSessionRouteLine(ref, state, own, run.carriedDeadEvidence, deadEvidenceVoidingRead(DEAD_EVIDENCE_READ_BY_PROMPT_ROW_REREAD, lastRead)))
-    return resumeOrFreshSpawn(run, row, {
+    return resumeOrFreshSpawn(run, { ...evidence, reading: evidence.reading }, {
       lastRead,
       lastReadBy: DEAD_EVIDENCE_READ_BY_PROMPT_ROW_REREAD,
       deadEvidence: heldDeadEvidence(own, run.carriedDeadEvidence),
@@ -6384,17 +6645,23 @@ export async function waitForWaitingAndReconnect(
  * reconnect latched it or found it latched) or the server
  * stops (`stopping`, a version re-check, the evidence read's
  * or the reconnect's, decided it). `lastRead` is the row state the wait's
- * last read gave, absent when none answered.
+ * last read gave, absent when none answered. `compared`, when given, is the
+ * Full Row the caller's decision holds (the collision `get`'s) with its
+ * span: each Full Row the wait reads (its sweeps' post-run `get`s, its
+ * provenance inspections, its reconnect's) is taken in by
+ * `foldRowReading`, and a `dead-session` end carries the newest one beyond
+ * `compared`, or is marked `rowsUnordered` when readings overlapped and differ.
  */
 export async function waitForWaitingAndReconnectWithCause(
   key: string,
   config: PersonaConfig,
   ref: string = keyRef(key),
+  compared?: HeldRowEvidence,
 ): Promise<WaitReconnectResult> {
   const wait: WorkingRowWait = { cancelled: cancelledLaunchWaits.has(key), wake: () => {} }
   workingRowWaits.set(key, wait)
   try {
-    const end = await waitForWorkingRow(key, config, ref, wait)
+    const end = await waitForWorkingRow(key, config, ref, wait, compared)
     const lastRead = wait.lastRead === undefined ? {} : { lastRead: wait.lastRead }
     if (typeof end !== 'string') return { ...end, ...lastRead }
     if (end !== 'transient') return { outcome: end, ...lastRead }
@@ -6414,12 +6681,26 @@ export async function waitForWaitingAndReconnectWithCause(
  * The wait's reconnect: `reconnectMcpWithCause` with
  * `lastRead`, the waiting row state the wait read just before, answering
  * its outcome unchanged, a
- * `dead-session` with the reconnect's cause, and noting on
- * `wait` a `transient` one's latch, stop or disabled retry.
+ * `dead-session` with the reconnect's cause through the wait's `deadEnd`
+ * (which takes in the reconnect's own Full Row, when it read one), and noting
+ * on `wait` a `transient` one's latch, stop or disabled retry.
  */
-async function reconnectInWait(key: string, ref: string, wait: WorkingRowWait, lastRead: LatchRowState): Promise<WaitEnd> {
+async function reconnectInWait(
+  key: string,
+  ref: string,
+  wait: WorkingRowWait,
+  lastRead: LatchRowState,
+  deadEnd: WaitDeadEnd,
+): Promise<WaitEnd> {
   const result = await reconnectMcpWithCause(key, lastRead, ref)
-  if (result.outcome === 'dead-session') return { outcome: 'dead-session', deadCause: result.deadCause, ...(result.finishedState === undefined ? {} : { finishedState: result.finishedState }) }
+  if (result.outcome === 'dead-session') {
+    const end: WaitDeadSession = {
+      outcome: 'dead-session',
+      deadCause: result.deadCause,
+      ...(result.finishedState === undefined ? {} : { finishedState: result.finishedState }),
+    }
+    return deadEnd(end, undefined, result.row === undefined || result.rowSpan === undefined ? undefined : { row: result.row, span: result.rowSpan })
+  }
   if (result.outcome === 'transient') {
     if (result.latched) wait.latched = true
     if (result.stopping) wait.stopping = true
@@ -6441,6 +6722,15 @@ function refusedWaitSweep(key: string, ref: string, wait: WorkingRowWait): 'canc
 }
 
 /**
+ * How the wait ends `dead-session` (`waitForWorkingRow`'s `deadEnd`): `end`
+ * with its cause, the end's own line (`line`, logged only when the end is
+ * not unordered), a later Full Row the end's own reads returned (`later`,
+ * the reconnect's), taken in first, and the span of the `status` read whose
+ * finished or absent state the end reads (`stateSpan`).
+ */
+type WaitDeadEnd = (end: WaitDeadSession, line?: string, later?: OrderedRowReading, stateSpan?: RowReadSpan) => WaitDeadSession
+
+/**
  * `waitForWaitingAndReconnect`'s body, with its cancellable `wait`.
  * Each `dead-session` end carries its cause (`WaitDeadSession`
  *).
@@ -6450,12 +6740,52 @@ async function waitForWorkingRow(
   config: PersonaConfig,
   ref: string,
   wait: WorkingRowWait,
+  compared?: HeldRowEvidence,
 ): Promise<WaitEnd> {
   const pollIntervalMs = config.agent_director_poll_interval_ms
   const waitStartedAt = _now()
   const deadline = waitStartedAt + _waitForWaitingTimeoutMs
   /** The class of the poll's last logged `status` error; undefined before the first. */
   let loggedStatusErrorClass: AdErrorClass | undefined
+  // The Full Row evidence the wait holds: the caller's, then each Full Row a
+  // `get` of the wait read (its sweeps' post-run `get`s, its provenance
+  // inspections, its reconnect's), taken in as it arrives, since a joined
+  // `get` may predate what the wait holds. Status reads stay state-only;
+  // only their order points are kept, to order a carried row against them.
+  const persona = config.personas.filter(isSupportedPersona).find(p => p.key === key)
+  let evidence: HeldRowEvidence = compared ?? {}
+  const takeIn = (reading: OrderedRowReading | undefined): void => {
+    evidence = foldRowReading(evidence, reading, persona)
+  }
+  const sweepOpts: FindMissingSweepOptions = { onOwnRowRead: (observation) => takeIn(observation.reading) }
+  // A `dead-session` end carries the newest Full Row beyond the caller's,
+  // with the bound of every reading taken in when that is later. None may
+  // decide, so the end is marked unordered, carries no row and logs no line
+  // of its own, when readings overlapped and differ, or when the row it would
+  // carry was read live and is not proven older than the finished or absent
+  // state the end reads: a live row is never paired with a finished state.
+  const deadEnd: WaitDeadEnd = (end, line, later, stateSpan) => {
+    takeIn(later)
+    const { reading } = evidence
+    const carried = reading !== undefined && reading !== compared?.reading ? reading : undefined
+    const liveAfterState = carried !== undefined && stateSpan !== undefined &&
+      !isDeadRowState(carried.row.state) && carried.span.returned >= stateSpan.issued
+    if (evidence.unordered !== undefined || liveAfterState) return { ...end, rowsUnordered: true }
+    if (line !== undefined) console.error(line)
+    const bound = evidenceBound(evidence)
+    const shown = carried?.span.returned ?? (compared === undefined ? undefined : evidenceBound(compared))
+    return {
+      ...end,
+      ...(carried === undefined ? {} : { row: carried.row, rowSpan: carried.span }),
+      ...(bound !== undefined && shown !== undefined && bound > shown ? { readsReturnedBy: bound } : {}),
+    }
+  }
+  // Each `status` read's span in the order of compared row reads (no `get`).
+  const statusRead = async <T>(read: () => Promise<T>): Promise<{ readonly answer: T; readonly span: RowReadSpan }> => {
+    const issued = nextRowReadOrder()
+    const answer = await read()
+    return { answer, span: { issued, returned: nextRowReadOrder() } }
+  }
 
 
   // a bot killed mid-turn never fires SessionEnd, so its AD row freezes
@@ -6476,7 +6806,7 @@ async function waitForWorkingRow(
   // behavior), except a refused sweep: nothing more is
   // called, and the wait answers 'transient'.
   if (waitMustEnd(key, wait)) return endWait(ref, wait)
-  const upFrontSweep = await reconcileMissingSweep(key, 'waitForWaitingAndReconnect', ref)
+  const upFrontSweep = await reconcileMissingSweep(key, 'waitForWaitingAndReconnect', ref, sweepOpts)
   if (upFrontSweep === FIND_MISSING_REFUSED) return refusedWaitSweep(key, ref, wait)
   // a persona latched once the sweep is done ends the wait.
   if (upFrontSweep === FIND_MISSING_LATCHED) return endWait(ref, wait)
@@ -6484,7 +6814,7 @@ async function waitForWorkingRow(
   while (_now() < deadline) {
     if (waitMustEnd(key, wait)) return endWait(ref, wait)
     // P's own row through the shared own-row `status` read.
-    const read = await readPersonaOwnRowStatus(key, { ...WORKING_WAIT_STATUS_SITE, ref })
+    const { answer: read, span: statusSpan } = await statusRead(() => readPersonaOwnRowStatus(key, { ...WORKING_WAIT_STATUS_SITE, ref }))
     if (read.kind === OWN_ROW_STATUS_SKIPPED) { wait.cancelled = true; return endWait(ref, wait) }
     // the read latched P (an UNUSABLE NAME
     // answer, recorded unreadable, or its own row reading `pending` with no
@@ -6506,8 +6836,7 @@ async function waitForWorkingRow(
         // session. A row read, so not dead evidence: cause
         // `row-absent`.
         wait.lastRead = LATCH_ROW_STATE_NO_ROW
-        console.error(waitRowAbsentLine(ref))
-        return { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_ABSENT }
+        return deadEnd({ outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_ABSENT }, waitRowAbsentLine(ref), undefined, statusSpan)
       }
       // any other `status` error (UNAVAILABLE, ENVIRONMENT,
       // CONFIG, UNCLASSIFIED, `ErrSystemInstallDisappeared` included) is
@@ -6525,7 +6854,10 @@ async function waitForWorkingRow(
     }
     if (waitMustEnd(key, wait)) return endWait(ref, wait)
     // status has no provenance; read the current row before any old-row action.
-    const upgrade = await inspectPersonaUpgrade(key, config.personas.filter(isSupportedPersona).find(p => p.key === key), true)
+    // Its Full Row, when the inspection read one (this call's own or the
+    // in-flight one it joined), is taken in like every other (`takeIn`),
+    // since a joined `get` may predate what the wait holds.
+    const upgrade = await inspectPersonaUpgrade(key, persona, true, (row, span) => takeIn({ row, span }))
     if (waitMustEnd(key, wait)) return endWait(ref, wait)
     if (upgrade === 'replacing') return 'transient'
     if (upgrade !== 'current' && !AGENT_DIRECTOR_DEAD_STATES.has(state)) {
@@ -6533,7 +6865,7 @@ async function waitForWorkingRow(
       continue
     }
     if (state === 'waiting') {
-      return reconnectInWait(key, ref, wait, latchRowStateRead(state))
+      return reconnectInWait(key, ref, wait, latchRowStateRead(state), deadEnd)
     }
 
     if (state === 'working') {
@@ -6552,8 +6884,10 @@ async function waitForWorkingRow(
     // (ask_user, check_permission, pending) fall through to 'not-reconnected'
     // below.
     if (state === 'ended' || state === 'missing') {
-      console.error(waitRowFinishedLine(ref, state))
-      return { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_READ_FINISHED, finishedState: state }
+      // the newest Full Row the wait holds is carried; readings that
+      // overlapped and differ let none decide (`deadEnd`): nothing typed,
+      // nothing resumed or replaced, and no line of the wait's own.
+      return deadEnd({ outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_READ_FINISHED, finishedState: state }, waitRowFinishedLine(ref, state), undefined, statusSpan)
     }
 
     return reportWaitEndedDisconnected(key, config, waitEndedOnStateReport(ref, state))
@@ -6578,17 +6912,17 @@ async function waitForWorkingRow(
   // .
   // - a refused sweep → 'transient' with no status read.
   if (waitMustEnd(key, wait)) return endWait(ref, wait)
-  const timeoutSweep = await reconcileMissingSweep(key, 'waitForWaitingAndReconnect: timeout', ref)
+  const timeoutSweep = await reconcileMissingSweep(key, 'waitForWaitingAndReconnect: timeout', ref, sweepOpts)
   if (timeoutSweep === FIND_MISSING_REFUSED) return refusedWaitSweep(key, ref, wait)
   // a persona latched once the sweep is done ends the wait.
   if (timeoutSweep === FIND_MISSING_LATCHED) return endWait(ref, wait)
   if (waitMustEnd(key, wait)) return endWait(ref, wait)
   // P's own row through the shared own-row `status` read.
-  const timeoutRead = await readPersonaOwnRowStatus(key, {
+  const { answer: timeoutRead, span: timeoutSpan } = await statusRead(() => readPersonaOwnRowStatus(key, {
     site: 'waitForWaitingAndReconnect: timeout',
     what: 'status read',
     ref,
-  })
+  }))
   // the read latched P (an UNUSABLE NAME
   // answer, recorded unreadable, or its own row reading `pending` with no
   // launch start, recorded `pending`): the wait ends
@@ -6604,8 +6938,7 @@ async function waitForWorkingRow(
       // the row is absent: 'dead-session' with no tmux probe,
       // as at the poll; cause `row-absent`, not dead evidence.
       wait.lastRead = LATCH_ROW_STATE_NO_ROW
-      console.error(waitRowAbsentLine(ref, _waitForWaitingTimeoutMs))
-      return { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_ABSENT }
+      return deadEnd({ outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_ABSENT }, waitRowAbsentLine(ref, _waitForWaitingTimeoutMs), undefined, timeoutSpan)
     }
     // any other `status` error (`ErrSystemInstallDisappeared`
     // included) ends the wait 'not-reconnected', never 'dead-session' or
@@ -6622,11 +6955,15 @@ async function waitForWorkingRow(
   if (waitMustEnd(key, wait)) return endWait(ref, wait)
 
   if (timeoutState === 'ended' || timeoutState === 'missing') {
-    console.error(waitRowFinishedLine(ref, timeoutState, _waitForWaitingTimeoutMs))
-    return { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_READ_FINISHED, finishedState: timeoutState }
+    return deadEnd(
+      { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_READ_FINISHED, finishedState: timeoutState },
+      waitRowFinishedLine(ref, timeoutState, _waitForWaitingTimeoutMs),
+      undefined,
+      timeoutSpan,
+    )
   }
   // the row settled at the deadline — reconnect, as the loop would have.
-  if (timeoutState === 'waiting') return reconnectInWait(key, ref, wait, latchRowStateRead(timeoutState))
+  if (timeoutState === 'waiting') return reconnectInWait(key, ref, wait, latchRowStateRead(timeoutState), deadEnd)
 
   return reportWaitEndedDisconnected(
     key,
@@ -8065,7 +8402,7 @@ async function diagnoseJsonlMissing(
   persona: Persona,
   err: AgentDirectorError,
   isStartup: boolean,
-  read: { lastRead?: LatchRowState },
+  read: { lastRead?: LatchRowState; rowAgent?: RowAgentKind },
   ready?: () => boolean,
 ): Promise<JsonlDiagnosis | RefusedSiteResult | LatchedSiteResult | { key: string; action: typeof SPAWN_ACTION_RETRYING | 'deferred' }> {
   const { key } = persona
@@ -8120,6 +8457,9 @@ async function diagnoseJsonlMissing(
   }
   const row = ownRead.row
   read.lastRead = latchRowStateRead(row.state)
+  // this newer read's own Agent reading, for the reuse's success line: the
+  // row it replaces is the one read here, not the one the `resume` was decided on.
+  read.rowAgent = compareRowAgent(row.agent, persona.agent).kind
   // a persona this read latched is not brought up fresh, so
   // the diagnosis, whose texts say it is, is not reported either.
   if (ownRead.latched) return { key, action: 'latched' }
@@ -8248,6 +8588,8 @@ interface NoTranscriptReuseOptions {
    * (`ReuseSpawnOptions.forcedWhat`).
    */
   readonly forcedWhat?: string
+  /** What the reading that decided the `resume` showed of the row's Agent, for the reuse's success line (`ReuseSpawnOptions.rowAgent`). */
+  readonly rowAgent?: RowAgentKind
 }
 
 /**
@@ -8289,19 +8631,26 @@ async function noTranscriptReuse(
   const { key } = persona
   if (options.ready?.() === false) return { key, action: SPAWN_ACTION_RETRYING }
   let diagnosis: JsonlDiagnosis | undefined
-  // the diagnosis `get`, when made, is the last read before the reuse.
-  const diagnosisRead: { lastRead?: LatchRowState } = {}
+  // the diagnosis `get`, when made, is the last read before the reuse, and
+  // its row's own Agent reading is the one the reuse reports on.
+  const diagnosisRead: { lastRead?: LatchRowState; rowAgent?: RowAgentKind } = {}
   if (isAdErrorInstance(err, ErrJsonlMissing)) {
     const diagnosed = await diagnoseJsonlMissing(persona, err, options.isStartup, diagnosisRead, options.ready)
     if ('action' in diagnosed) return diagnosed
     diagnosis = diagnosed
   }
   if (options.ready?.() === false) return { key, action: SPAWN_ACTION_RETRYING }
+  // A diagnosis `get` that read the row reports its own Agent reading; one
+  // that read no row leaves none (its no-row clause needs none), so an older
+  // match is never reported for a row read since. With no diagnosis `get`,
+  // the reading that decided the `resume` is the newest.
+  const rowAgent = diagnosisRead.lastRead === undefined ? options.rowAgent : diagnosisRead.rowAgent
   const reuseOptions: ReuseSpawnOptions = {
     isStartup: options.isStartup,
     lastRead: diagnosisRead.lastRead ?? options.lastRead,
     retiredAtStart: options.retiredAtStart,
     forcedWhat: options.forcedWhat,
+    rowAgent,
   }
   const result = await (options.reuse ? options.reuse(reuseOptions) : reuseSpawnForPersona(persona, config, reuseOptions))
   // success row: a retired key's success is `fresh-retired`,
@@ -8324,45 +8673,140 @@ async function noTranscriptReuse(
   }
 }
 
-/** The same definite no-transcript step as the collision ladder, under reconnect ownership. */
-async function reuseCoveredWithoutTranscript(key: string, error: AgentDirectorError, state: string, ready: () => boolean, isStartup: boolean): Promise<{ reused: ReuseSpawnResult; attempted: boolean } | undefined> {
+/** A covered reconnect's handoff to the launch policy: the reuse's answer, and whether its call was made. */
+interface CoveredReuseHandoff {
+  readonly reused: ReuseSpawnResult
+  readonly attempted: boolean
+}
+
+/**
+ * The same definite no-transcript step as the collision ladder, under
+ * reconnect ownership. `rowAgent` is the Agent reading of the row the
+ * refused `resume` was decided on, when this run made that decision.
+ */
+async function reuseCoveredWithoutTranscript(
+  key: string,
+  error: AgentDirectorError,
+  state: string,
+  ready: () => boolean,
+  isStartup: boolean,
+  rowAgent?: RowAgentKind,
+): Promise<CoveredReuseHandoff | undefined> {
   if (!ready() || !AGENT_DIRECTOR_DEAD_STATES.has(state)) return undefined
   const config = configuredDeliveryConfig(), persona = config?.personas.find(p => p.key === key)
   if (!config || !persona || !isSupportedPersona(persona)) return undefined
   console.error(`[slack] spawnForPersona: ${describeAgentDirectorFailure(error)} on resume for ${personaRef(persona)} — a reuse spawn of the same id follows; nothing is deleted`)
   let attempted = false
   const reused = await noTranscriptReuse(persona, config, error, {
-    isStartup, lastRead: latchRowStateRead(state), retiredAtStart: undefined,
+    isStartup, lastRead: latchRowStateRead(state), retiredAtStart: undefined, rowAgent,
     ready: () => ready() && !isAtCap(key, RESTART_FAILURE_CAP),
     reuse: async reuseOptions => {
       attempted = true
-      const previousLaunch = inFlightLaunches.get(key)
-      const launch = runInAttempt(key, 'launch', async (attempt): Promise<SpawnPersonaResult> => {
-        const reused = await reuseSpawnForPersona(persona, config, reuseOptions)
-        if (isReuseSpawnCollided(reused)) {
-          reportReuseCollisionAtSite(key)
-          return { key, action: SPAWN_ACTION_RETRYING }
-        }
-        return retryingWhenArmed(reused, attempt)
-      })
-      inFlightLaunches.set(key, launch)
-      try { return await launch } finally {
-        if (inFlightLaunches.get(key) === launch) {
-          if (previousLaunch) inFlightLaunches.set(key, previousLaunch)
-          else { inFlightLaunches.delete(key); cancelledLaunchWaits.delete(key) }
-        }
-      }
+      return coveredReuseLaunch(key, persona, config, reuseOptions)
     },
   })
-  if (attempted && !isReuseSpawnCollided(reused)) {
-    countLaunchOutsideRestartWork(key, personaRef(persona), reused, '[slack] covered reconnect:')
-    // LAUNCH FAILURE already armed pending-only. A counted DIRECTORY (or
-    // absent retry sink) uses the ordinary configured restart/backoff gate.
-    if (sequenceLaunchCounted(reused) && !reused.pendingOnlyArmed && !isAtCap(key, RESTART_FAILURE_CAP) && ready()) {
-      scheduleRestart(key, persona.working_directory)
+  if (attempted) settleCoveredReuse(key, persona, reused, ready)
+  return { reused, attempted }
+}
+
+/**
+ * The shared finished replacement under reconnect ownership, for the covered
+ * reconnect's resume decision that found the paused row differs from the
+ * Bot (`replacing`: `AGENT_SWITCH_WHY` or `MCP_URL_DIFFER_WHY`; its
+ * Fresh-Start Line was logged by the decision): the replace step's line,
+ * then one reuse spawn of the same id over the finished row, as the
+ * no-transcript step's (`coveredReuseLaunch`), with no read, pause, kill or
+ * sequence of its own. Undefined, with nothing called, when the reconnect no
+ * longer owns the persona, the row was not read finished, or the persona is
+ * no longer applied. Never throws.
+ */
+async function replaceCoveredRow(
+  key: string,
+  replacing: string,
+  rowAgent: RowAgentKind,
+  state: string,
+  ready: () => boolean,
+  isStartup: boolean,
+): Promise<CoveredReuseHandoff | undefined> {
+  if (!ready() || isAtCap(key, RESTART_FAILURE_CAP) || !AGENT_DIRECTOR_DEAD_STATES.has(state)) return undefined
+  const config = configuredDeliveryConfig(), persona = config?.personas.find(p => p.key === key)
+  if (!config || !persona || !isSupportedPersona(persona)) return undefined
+  const lastRead = latchRowStateRead(state)
+  console.error(replacingFinishedRowLine(personaRef(persona), replacing, lastRead))
+  const reused = await coveredReuseLaunch(key, persona, config, { isStartup, lastRead, retiredAtStart: undefined, rowAgent })
+  settleCoveredReuse(key, persona, reused, ready)
+  return { reused, attempted: true }
+}
+
+/**
+ * A covered reconnect's one reuse spawn of the persona's own id, as a launch
+ * attempt registered as its launch in flight: a collision arms the
+ * collision cause and answers `retrying`; any other answer is the reuse's,
+ * `retrying` when the attempt armed the retry timer. Never throws.
+ */
+async function coveredReuseLaunch(key: string, persona: Persona, config: PersonaConfig, reuseOptions: ReuseSpawnOptions): Promise<SpawnPersonaResult> {
+  const previousLaunch = inFlightLaunches.get(key)
+  const launch = runInAttempt(key, 'launch', async (attempt): Promise<SpawnPersonaResult> => {
+    const reused = await reuseSpawnForPersona(persona, config, reuseOptions)
+    if (isReuseSpawnCollided(reused)) {
+      reportReuseCollisionAtSite(key)
+      return { key, action: SPAWN_ACTION_RETRYING }
+    }
+    return retryingWhenArmed(reused, attempt)
+  })
+  inFlightLaunches.set(key, launch)
+  try { return await launch } finally {
+    if (inFlightLaunches.get(key) === launch) {
+      if (previousLaunch) inFlightLaunches.set(key, previousLaunch)
+      else { inFlightLaunches.delete(key); cancelledLaunchWaits.delete(key) }
     }
   }
-  return { reused, attempted }
+}
+
+/** Count a covered reconnect's attempted reuse once, and give a counted DIRECTORY its ordinary restart. Never throws. */
+function settleCoveredReuse(key: string, persona: Persona, reused: ReuseSpawnResult, ready: () => boolean): void {
+  if (isReuseSpawnCollided(reused)) return
+  countLaunchOutsideRestartWork(key, personaRef(persona), reused, '[slack] covered reconnect:')
+  // LAUNCH FAILURE already armed pending-only. A counted DIRECTORY (or
+  // absent retry sink) uses the ordinary configured restart/backoff gate.
+  if (sequenceLaunchCounted(reused) && !reused.pendingOnlyArmed && !isAtCap(key, RESTART_FAILURE_CAP) && ready()) {
+    scheduleRestart(key, persona.working_directory)
+  }
+}
+
+/** The covered reconnect's resume decision (`coveredResumeStepOf`). */
+export type CoveredResumeStep =
+  | { readonly kind: typeof COVERED_RESUME_RESUMED; readonly rowAgent: RowAgentKind }
+  | { readonly kind: typeof COVERED_RESUME_REPLACEMENT; readonly replacing: string; readonly rowAgent: RowAgentKind }
+  | { readonly kind: typeof COVERED_RESUME_DEFERRED }
+
+/**
+ * The covered reconnect's resume decision on the fresh finished same-session
+ * row it read after its pause (`row`), against the persona applied now and
+ * the running server settings (`running`, the delivery configuration), with
+ * no read of its own: the Agent step (`agentStepAt`: a different Row Agent
+ * is replaced, one that cannot be read defers, each with its one line),
+ * then, for a matching Agent whose profile compares it, the Bot MCP URL
+ * (missing, different, or not compared for want of `running`: one
+ * Fresh-Start Line and a replacement); otherwise the resume.
+ */
+export function coveredResumeStepOf(persona: Persona, row: GetResult, running: BotMcpUrlComparisonContext | undefined): CoveredResumeStep {
+  const ref = personaRef(persona)
+  const comparison = compareRowToPersona(row, persona, spawnHomeDir(), undefined, _configDirFs, running)
+  const rowAgent = comparison.agentComparison.kind
+  switch (agentStepAt(ref, comparison.agentComparison)) {
+    case 'replace':
+      return { kind: COVERED_RESUME_REPLACEMENT, replacing: AGENT_SWITCH_WHY, rowAgent }
+    case 'defer':
+      return { kind: COVERED_RESUME_DEFERRED }
+    case 'match':
+      break
+  }
+  if (mcpUrlDiffers(comparison)) {
+    console.error(mcpUrlFreshStartLine(ref))
+    return { kind: COVERED_RESUME_REPLACEMENT, replacing: MCP_URL_DIFFER_WHY, rowAgent }
+  }
+  return { kind: COVERED_RESUME_RESUMED, rowAgent }
 }
 
 // ---------------------------------------------------------------------------
@@ -8511,7 +8955,7 @@ function deadSessionLastRead(cause: DeadSessionCause, finishedState: string | un
  */
 function deadSessionRoute(
   run: LadderRun,
-  row: Pick<GetResult, 'cwd' | 'labels' | 'session_id'>,
+  held: HeldReading,
   state: string,
   cause: DeadSessionCause,
   finishedState: string | undefined,
@@ -8532,7 +8976,7 @@ function deadSessionRoute(
   // `row-not-interactive` voids the carried verdict for the
   // rest of the attempt; the route's own cause is no dead evidence either.
   const routed = notInteractive ? voidDeadEvidence(run, CARRIED_DEAD_EVIDENCE_NONE, DEAD_EVIDENCE_VOIDED_BY_ROW_NOT_INTERACTIVE).run : run
-  return resumeOrFreshSpawn(routed, row, {
+  return resumeOrFreshSpawn(routed, held, {
     reconcileMissingFirst: true,
     lastRead,
     lastReadBy,
@@ -8653,15 +9097,14 @@ async function replacePersonaRow(
   lastRead: LatchRowState,
   replacing: string,
   retiredKey?: boolean,
+  rowAgent?: RowAgentKind,
 ): Promise<SpawnPersonaResult> {
   const { persona, config, isStartup, ref } = run
   const { key } = persona
   if (lastReadIsFinished(lastRead)) {
-    console.error(
-      `[slack] spawnForPersona: replacing the row of ${ref} (${replacing}; last read ${describeLatchRowState(lastRead)}): a reuse spawn of the same id; nothing is deleted`,
-    )
+    console.error(replacingFinishedRowLine(ref, replacing, lastRead))
     return reuseFinishedRow(run, REUSE_SPAWN_WHAT, () =>
-      reuseSpawnForPersona(persona, config, { isStartup, lastRead, retiredAtStart: run.retiredAtStart }),
+      reuseSpawnForPersona(persona, config, { isStartup, lastRead, retiredAtStart: run.retiredAtStart, rowAgent }),
     )
   }
   const retired = retiredKey ?? retiredKeyReadingOf(key).recorded
@@ -8670,6 +9113,11 @@ async function replacePersonaRow(
     `[slack] spawnForPersona: replacing the row of ${ref} (${replacing}; last read ${describeLatchRowState(lastRead)}): a live row goes through the live-row sequence first${retired ? ' (its key is retired)' : ''}, which ends in a reuse spawn of the same id; start answered ${startAnswer} — answering ${action}; no other call, nothing counted (${retired ? '' : ''})`,
   )
   return result
+}
+
+/** The replace step's line for a row last read finished (`replacing` says why): its reuse spawn of the same id follows. Pure. */
+function replacingFinishedRowLine(ref: string, replacing: string, lastRead: LatchRowState): string {
+  return `[slack] spawnForPersona: replacing the row of ${ref} (${replacing}; last read ${describeLatchRowState(lastRead)}): a reuse spawn of the same id; nothing is deleted`
 }
 
 /**
@@ -8904,10 +9352,29 @@ function plainSpawnCollisionAtLadder(run: LadderRun, what: string): Promise<Spaw
  * directory that cannot be resolved keeps the row and answers `deferred`
  * with no call.
  *
- * Start Values guard: the last check before the `resume`, after the
- * `resume_enabled` false, retired-key, missing `tag_prompt`, `config_dir`
- * and repeated-unreported-resume steps, each of which keeps precedence and
- * logs no Fresh-Start Line. A `resume` replays the row's stored start
+ * Agent step: after the `resume_enabled` false, retired-key and missing
+ * `tag_prompt` steps and before every step that applies only to a matching
+ * Agent, the row's own `agent` is compared with the persona's
+ * (`compareRowToPersona`, `compareRowAgent`). An identifiable Row Agent
+ * that differs, supported or not, is not resumed: one Fresh-Start Line
+ * (`agentSwitchFreshStartLine`, naming the old Agent only when supported),
+ * then the row is replaced (`replaceAtResumeSite`, `AGENT_SWITCH_WHY`),
+ * whose reuse spawn names the persona's Agent, with no session-id
+ * exemption. A missing, non-string or empty `agent` is neither resumed nor
+ * replaced: one line (`agentUnreadableDeferLine`) and `deferred`, uncounted,
+ * with no read, timer or notice; a later reading decides.
+ *
+ * Bot MCP URL step: the last check before the `resume`, for a matching
+ * Agent whose profile starts a new conversation on a Bot MCP URL change: a
+ * row whose `mcp_url` label is missing or differs from the running server's
+ * Bot MCP URL's is not resumed, whatever its session id: one Fresh-Start
+ * Line (`mcpUrlFreshStartLine`), then the replacement with
+ * `MCP_URL_DIFFER_WHY`. Any other Agent's row is unaffected by the label.
+ *
+ * Start Values guard: after the `resume_enabled` false, retired-key,
+ * missing `tag_prompt`, Agent, `config_dir` and
+ * repeated-unreported-resume steps, each of which keeps precedence and
+ * logs no Fresh-Start Line but its own. A `resume` replays the row's stored start
  * arguments, so a row whose `session_id` is non-empty and whose Start
  * Labels differ from the persona's `model` or `effort` (the same
  * `compareRowToPersona` result's `startValuesDiffering`) is not resumed: one
@@ -8986,15 +9453,23 @@ function plainSpawnCollisionAtLadder(run: LadderRun, what: string): Promise<Spaw
  * the latching note, or the latch answers it latched) answers `latched` with
  * one line and no `resume`, sequence or spawn.
  *
- * @param row  The row returned by the collision `get` (its `labels` and `session_id`).
+ * @param held  The newest Full Row read of the row on the way here (the
+ *   collision `get`'s, or a later `get`'s a dead-session route hands in),
+ *   with that `get`'s span and the bound of every reading taken in before
+ *   it. A post-sweep `get` of it replaces it whole only when proven newer
+ *   (`foldRowReading`): the run may have been joined, its `get` issued
+ *   before `held`'s returned. Whichever row decides goes through the
+ *   ladder's guards in the ladder's order: tag, then `cwd` (`cwdGuardAt`),
+ *   then the retired key and `resume_enabled`.
  */
 async function resumeOrFreshSpawn(
   runIn: LadderRun,
-  row: Pick<GetResult, 'cwd' | 'labels' | 'session_id'>,
+  held: HeldReading,
   opts: { reconcileMissingFirst?: boolean; lastRead: LatchRowState; lastReadBy?: string; deadEvidence?: CarriedDeadEvidence },
 ): Promise<SpawnPersonaResult> {
   const { persona, config, isStartup, ref } = runIn
   const { key } = persona
+  const { row } = held.reading
   let { lastRead } = opts
   // dead evidence covers one life. A path whose state last
   // read is finished (`ended`, `missing` or no row) holds none from here on,
@@ -9003,11 +9478,23 @@ async function resumeOrFreshSpawn(
   let { run, deadEvidence } = lastReadIsFinished(lastRead)
     ? voidDeadEvidence(runIn, opts.deadEvidence ?? CARRIED_DEAD_EVIDENCE_NONE, deadEvidenceVoidingRead(opts.lastReadBy ?? DEAD_EVIDENCE_READ_BY_PATH, lastRead))
     : { run: runIn, deadEvidence: opts.deadEvidence ?? CARRIED_DEAD_EVIDENCE_NONE }
+  // the row that decides a launch, the collision row or a later reading
+  // handed in or made after the sweep, goes through the ladder's guards in the
+  // ladder's order at each exit below that resumes or replaces: its tag step,
+  // then its `cwd` guard (with this site's replacement, `replaceAtResumeSite`),
+  // then the retired key and `resume_enabled`.
+  const cwdStepFor = (deciding: GetResult, comparison: Pick<RowPersonaComparison, 'cwdMatches' | 'cwdCheckDeferred'> & { readonly agentComparison: RowAgentComparison }) =>
+    cwdGuardAt(run, deciding, comparison, () => replaceAtResumeSite(run, lastRead, CWD_MISMATCH_WHY, deadEvidence, comparison.agentComparison.kind))
   // a retired key is never resumed; its rule runs below,
   // after the sweep and the unresolvable-directory deferral, on a reading
-  // taken there. This reading decides only the `resume_enabled` false step.
+  // taken there. This reading decides only the `resume_enabled` false step,
+  // after the tag and `cwd` steps, as in the ladder.
   if (config.resume_enabled === false && !retiredKeyReadingOf(key).recorded) {
-    return resumeDisabledAtResumeSite(run, lastRead, deadEvidence)
+    const heldCwd = { ...compareRowCwd(row, persona), agentComparison: compareRowAgent(row.agent, persona.agent) }
+    if (row.labels?.tag_prompt !== '1') return replaceAtResumeSite(run, lastRead, TAG_UPGRADE_WHY, deadEvidence, heldCwd.agentComparison.kind)
+    const cwdStep = cwdStepFor(row, heldCwd)
+    if (cwdStep !== undefined) return cwdStep
+    return resumeDisabledAtResumeSite(run, lastRead, deadEvidence, heldCwd.agentComparison.kind)
   }
 
   // dead-session callers (state=waiting/working, whatever the
@@ -9030,11 +9517,18 @@ async function resumeOrFreshSpawn(
   // step). Agent-director's findMissing verb is the reconcile, and CSCB
   // starts no tmux process (docs/engineering-guide.md,
   // "Layering: agent-director Owns tmux").
+  // The row the decision compares: the newest Full Row read of it, replaced
+  // whole (Agent, labels, session) by a later `get`'s only when that one is
+  // proven newer; a state-only reading never replaces it.
+  let compared = row
   if (opts.reconcileMissingFirst) {
-    const postSweep: { ownRowRead?: LatchRowState } = {}
+    // every reading and dead evidence this path holds was taken before this
+    // point: only a `get` issued after it is newer than all of them.
+    const heldUntil = nextRowReadOrder()
+    const postSweep: { observation?: OwnRowObservation } = {}
     const sweep = await reconcileMissingSweep(key, 'spawnForPersona: before resume', ref, {
-      onOwnRowRead: (read) => {
-        postSweep.ownRowRead = read
+      onOwnRowRead: (observation) => {
+        postSweep.observation = observation
       },
     })
     if (sweep === FIND_MISSING_REFUSED) return { key, action: 'failed' }
@@ -9047,37 +9541,86 @@ async function resumeOrFreshSpawn(
       )
       return { key, action: 'latched' }
     }
-    // the post-run `get` of P's own row (made only
-    // for a row the run left in `unverified_ids`, never on a memo hit) is a
-    // read of the row: finished or gone, it voids the path's dead evidence
-    // before the `resume`, and it becomes the path's last read, so the latch
-    // state and the replacement step below act on it, not on the earlier
-    // live read. The run's own listing voids nothing.
-    const { ownRowRead } = postSweep
-    if (ownRowRead !== undefined && lastReadIsFinished(ownRowRead)) {
-      const voided = voidDeadEvidence(run, deadEvidence, deadEvidenceVoidingRead(DEAD_EVIDENCE_READ_BY_POST_SWEEP_GET, ownRowRead))
-      run = voided.run
-      deadEvidence = voided.deadEvidence
-      lastRead = ownRowRead
+    // the post-run `get` of P's own row (made only for a row the run left in
+    // `unverified_ids`, never on a memo hit) may belong to a run this path
+    // joined, so it is ordered before it touches anything.
+    const own = postSweep.observation
+    if (own !== undefined) {
+      // Its Full Row is taken in (`foldRowReading`): it replaces the compared
+      // row whole, never one field of it, only when proven newer than every
+      // reading `held` took in. An older or alike reading leaves `held`'s
+      // deciding; one that overlapped and differs lets neither decide: the
+      // existing `deferred` answer, uncounted, nothing armed, no resume or
+      // replacement, and nothing voided or replaced first.
+      let adopted = false
+      if (own.reading !== undefined) {
+        const evidence = foldRowReading(held, own.reading, persona)
+        if (evidence.unordered !== undefined || evidence.reading === undefined) return { key, action: 'deferred' }
+        adopted = evidence.reading === own.reading
+        compared = evidence.reading.row
+      }
+      if (own.span.issued > heldUntil) {
+        // That `get` was issued after every reading and dead evidence the path
+        // holds, so its state, a row's or no row, live or finished, is the
+        // path's last read: the latch state and the replacement step below act
+        // on it, its live-row safeguard included. Finished or gone, it also
+        // voids the path's dead evidence before the `resume`.
+        if (lastReadIsFinished(own.read)) {
+          const voided = voidDeadEvidence(run, deadEvidence, deadEvidenceVoidingRead(DEAD_EVIDENCE_READ_BY_POST_SWEEP_GET, own.read))
+          run = voided.run
+          deadEvidence = voided.deadEvidence
+        }
+        lastRead = own.read
+      } else if (adopted && !isDeadRowState(compared.state) && lastReadIsFinished(lastRead)) {
+        // a row read live, newer than the held row but not proven later than
+        // the finished state the path last read: the two are never paired, so
+        // neither decides: the existing `deferred` answer, as above.
+        return { key, action: 'deferred' }
+      }
+      // An older or overlapping one leaves the path's last read and evidence
+      // as they are. The run's own listing voids nothing.
     }
   }
 
-  // a resume keeps the row's old
-  // CLAUDE_CONFIG_DIR, so resume only a row labelled with the persona's
-  // current effective config dir.
-  const comparison = compareRowToPersona(row, persona, spawnHomeDir(), undefined, _configDirFs)
-  if (!comparison.configDirResolved) return deferForUnresolvedConfigDir(persona, ref)
+  // a resume keeps the row's old Agent, Agent Folder, start arguments and
+  // Bot MCP URL, so resume only a row whose own `agent` is the persona's and,
+  // for that Agent, whose labels match the persona's current values and the
+  // running server's Bot MCP URL. The row compared is the newest Full Row
+  // read of it (the collision `get`'s, or a later `get`'s handed in or made
+  // after the sweep); a state-only reading never stands in for its Agent,
+  // labels or session.
+  const comparison = compareRowToPersona(compared, persona, spawnHomeDir(), undefined, _configDirFs, config)
+  const rowAgent = comparison.agentComparison.kind
+  if (comparison.configDirResolved === false) return deferForUnresolvedConfigDir(persona, ref)
+  // the guards in the ladder's order on the row that decides, whichever
+  // reading supplied it: its tag step, then its `cwd` guard (a row in another
+  // directory, or one whose directory cannot be shown, is never resumed),
+  // then the retired key and `resume_enabled`.
+  if (!comparison.tagPrompt) return replaceAtResumeSite(run, lastRead, TAG_UPGRADE_WHY, deadEvidence, rowAgent)
+  const cwdStep = cwdStepFor(compared, comparison)
+  if (cwdStep !== undefined) return cwdStep
   // no `resume` while the key is recorded, marked or not,
   // read after the sweep's await, so a key recorded during it is never resumed.
   const retired = retiredKeyReadingOf(key)
-  if (retired.recorded) return retiredKeyAtResumeSite(run, lastRead, retired)
+  if (retired.recorded) return retiredKeyAtResumeSite(run, lastRead, retired, rowAgent)
   // A key read recorded above whose entry was cleared during the sweep
   // still takes the `resume_enabled` false step.
-  if (config.resume_enabled === false) return resumeDisabledAtResumeSite(run, lastRead, deadEvidence)
-  if (!comparison.tagPrompt) return replaceAtResumeSite(run, lastRead, TAG_UPGRADE_WHY, deadEvidence)
+  if (config.resume_enabled === false) return resumeDisabledAtResumeSite(run, lastRead, deadEvidence, rowAgent)
+  // the Agent step, before every comparison that applies only to a matching
+  // Agent: a different Row Agent (supported or not) is replaced with one
+  // Fresh-Start Line; one that cannot be read is neither resumed nor
+  // replaced (no read, timer or count; a later reading decides).
+  switch (agentStepAt(ref, comparison.agentComparison)) {
+    case 'replace':
+      return replaceAtResumeSite(run, lastRead, AGENT_SWITCH_WHY, deadEvidence, rowAgent)
+    case 'defer':
+      return { key, action: 'deferred' }
+    case 'match':
+      break
+  }
   if (!comparison.configDirMatches) {
     console.error(`[slack] spawnForPersona: ${configDirMismatchText(persona, ref, comparison)} — not resuming; replacing its row by a reuse spawn of the same id`)
-    return replaceAtResumeSite(run, lastRead, CONFIG_DIR_MISMATCH_WHY, deadEvidence)
+    return replaceAtResumeSite(run, lastRead, CONFIG_DIR_MISMATCH_WHY, deadEvidence, rowAgent)
   }
 
   // a transcript whose last resumes in a row all ended before their
@@ -9090,18 +9633,27 @@ async function resumeOrFreshSpawn(
   if (endedInARow >= UNREPORTED_RESUME_FALLBACK_AFTER) {
     console.error(unreportedResumeFallbackLine(ref, endedInARow))
     return reuseFinishedRow(run, UNREPORTED_RESUME_REUSE_WHAT, () =>
-      reuseSpawnForPersona(persona, config, { isStartup, lastRead, retiredAtStart: run.retiredAtStart }),
+      reuseSpawnForPersona(persona, config, { isStartup, lastRead, retiredAtStart: run.retiredAtStart, rowAgent }),
     )
   }
 
-  // the last check before the `resume`: a resume replays the row's stored
-  // start arguments, so a conversation started with another `model` or
-  // `effort` is not resumed. One Fresh-Start Line, then the row is replaced
-  // as for a `config_dir` mismatch; the replace step's own lines follow. A
-  // row with no session id holds no conversation and keeps today's path.
-  if (rowHasSessionId(row) && comparison.startValuesDiffering.length > 0) {
+  // a resume replays the row's stored start arguments, so a conversation
+  // started with another `model` or `effort` is not resumed. One Fresh-Start
+  // Line, then the row is replaced as for a `config_dir` mismatch; the
+  // replace step's own lines follow. A row with no session id holds no
+  // conversation and skips this check only.
+  if (rowHasSessionId(compared) && comparison.startValuesDiffering !== undefined && comparison.startValuesDiffering.length > 0) {
     console.error(freshStartLine(ref, comparison.startValuesDiffering))
-    return replaceAtResumeSite(run, lastRead, START_VALUES_DIFFER_WHY, deadEvidence)
+    return replaceAtResumeSite(run, lastRead, START_VALUES_DIFFER_WHY, deadEvidence, rowAgent)
+  }
+
+  // the last check before the `resume`: for an Agent whose profile starts a
+  // new conversation on a Bot MCP URL change, a missing or different label,
+  // or none compared, is not resumed, whatever the session id. One
+  // Fresh-Start Line, then the row is replaced as for differing Start Values.
+  if (mcpUrlDiffers(comparison)) {
+    console.error(mcpUrlFreshStartLine(ref))
+    return replaceAtResumeSite(run, lastRead, MCP_URL_DIFFER_WHY, deadEvidence, rowAgent)
   }
 
   // resume_enabled: attempt resume
@@ -9128,7 +9680,7 @@ async function resumeOrFreshSpawn(
       // success answers `spawned`. The reuse spawn's outcomes are
       // a CONFLICT latches with the refused operation "reuse spawn"; a collision re-runs get-then-act once.
       return reuseFinishedRow(run, `${REUSE_SPAWN_WHAT} after its resume's no-transcript answer`, () =>
-        noTranscriptReuse(persona, config, err, { isStartup, lastRead, retiredAtStart: run.retiredAtStart }),
+        noTranscriptReuse(persona, config, err, { isStartup, lastRead, retiredAtStart: run.retiredAtStart, rowAgent }),
       )
     },
     notResumable: (err) => spawnNotResumableAtLadder(run, err, deadEvidence),
@@ -9163,13 +9715,13 @@ async function resumeOrFreshSpawn(
  * collision cause and answers `retrying`, uncounted. Nothing is
  * deleted or killed here. Never throws.
  */
-function retiredKeyAtResumeSite(run: LadderRun, lastRead: LatchRowState, retired: RetiredKeyReading): Promise<SpawnPersonaResult> {
+function retiredKeyAtResumeSite(run: LadderRun, lastRead: LatchRowState, retired: RetiredKeyReading, rowAgent: RowAgentKind): Promise<SpawnPersonaResult> {
   const { persona, config, isStartup, ref } = run
   console.error(
     `[slack] spawnForPersona: ${ref}'s key is retired (${describeRetiredMark(retired)}; last read ${describeLatchRowState(lastRead)}) — not resuming: a reuse spawn of the same id first; nothing is deleted`,
   )
   return reuseFinishedRow(run, RETIRED_KEY_REUSE_WHAT, () =>
-    reuseSpawnForPersona(persona, config, { isStartup, lastRead, retiredAtStart: run.retiredAtStart }),
+    reuseSpawnForPersona(persona, config, { isStartup, lastRead, retiredAtStart: run.retiredAtStart, rowAgent }),
   )
 }
 
@@ -9178,9 +9730,14 @@ function retiredKeyAtResumeSite(run: LadderRun, lastRead: LatchRowState, retired
  * decides on the state last read and the path's evidence
  * (`replaceAtResumeSite`). Never throws.
  */
-function resumeDisabledAtResumeSite(run: LadderRun, lastRead: LatchRowState, deadEvidence: CarriedDeadEvidence): Promise<SpawnPersonaResult> {
+function resumeDisabledAtResumeSite(
+  run: LadderRun,
+  lastRead: LatchRowState,
+  deadEvidence: CarriedDeadEvidence,
+  rowAgent: RowAgentKind,
+): Promise<SpawnPersonaResult> {
   console.error(`[slack] spawnForPersona: resume_enabled=false for ${run.ref} — not resuming; replacing its row by a reuse spawn of the same id`)
-  return replaceAtResumeSite(run, lastRead, RESUME_DISABLED_WHY, deadEvidence)
+  return replaceAtResumeSite(run, lastRead, RESUME_DISABLED_WHY, deadEvidence, rowAgent)
 }
 
 /** The head of the collision ladder's lines. */
@@ -9194,6 +9751,34 @@ const CONFIG_DIR_MISMATCH_WHY = 'its config_dir label is missing or differs'
 
 /** The replace step's reason for a row whose Start Labels differ from the persona's `model` or `effort`. */
 export const START_VALUES_DIFFER_WHY = 'its model or effort differs from what its conversation started with'
+
+/** The replace step's reason for a row whose own `agent` names another Agent than the persona's, supported or not. */
+export const AGENT_SWITCH_WHY = "its agent differs from the persona's configured agent"
+
+/** The replace step's reason for a matching-Agent row whose Bot MCP URL label is missing or differs, for an Agent that compares it. */
+export const MCP_URL_DIFFER_WHY = 'its Bot MCP URL label is missing or differs'
+
+/**
+ * A Resume Decision's Agent step on `comparison` (`compareRowAgent`'s answer
+ * for the row the decision reads), for persona `ref`: a differing Row Agent
+ * logs its one Fresh-Start Line (`agentSwitchFreshStartLine`, the old Agent
+ * named only when supported) and answers `replace`; an unreadable one logs
+ * `agentUnreadableDeferLine` once and answers `defer`, neither resuming nor
+ * replacing the row; a matching one answers `match`, logging nothing. Never
+ * echoes the row's value.
+ */
+function agentStepAt(ref: string, agentComparison: RowAgentComparison): 'match' | 'replace' | 'defer' {
+  switch (agentComparison.kind) {
+    case ROW_AGENT_MATCH:
+      return 'match'
+    case ROW_AGENT_DIFFERENT:
+      console.error(agentSwitchFreshStartLine(ref, agentComparison.rowAgent, agentComparison.configuredAgent))
+      return 'replace'
+    case ROW_AGENT_UNREADABLE:
+      console.error(agentUnreadableDeferLine(ref))
+      return 'defer'
+  }
+}
 
 /** Whether a row read by `get` holds a conversation: its `session_id` is a non-empty string. Pure. */
 function rowHasSessionId(row: Pick<GetResult, 'session_id'>): boolean {
@@ -9646,7 +10231,13 @@ export function describePersonaRowReread(reread: PersonaRowReread): string {
  * one included) by its state, with the state read as the state last read.
  * Never throws.
  */
-async function rereadPersonaRow(key: string, ref: string, site: string, what: string): Promise<PersonaRowReread> {
+async function rereadPersonaRow(
+  key: string,
+  ref: string,
+  site: string,
+  what: string,
+  onFinishedRow?: (row: GetResult) => void,
+): Promise<PersonaRowReread> {
   const read = await readPersonaOwnRow(key, { site, what, ref })
   if (read.kind === OWN_ROW_READ_SKIPPED) return { kind: ROW_REREAD_SKIPPED }
   if (read.kind === OWN_ROW_READ_LATCHED || (read.kind === OWN_ROW_READ_ROW && read.latched)) return { kind: ROW_REREAD_LATCHED }
@@ -9662,7 +10253,11 @@ async function rereadPersonaRow(key: string, ref: string, site: string, what: st
   }
   const { row } = read
   const lastRead = latchRowStateRead(row.state)
-  if (AGENT_DIRECTOR_DEAD_STATES.has(row.state)) return { kind: ROW_REREAD_FINISHED, lastRead }
+  if (AGENT_DIRECTOR_DEAD_STATES.has(row.state)) {
+    // the finished row itself, for a caller that reports on it; the answer's shape is unchanged.
+    try { onFinishedRow?.(row) } catch { /* a sink's failure changes nothing about the re-read */ }
+    return { kind: ROW_REREAD_FINISHED, lastRead }
+  }
   if (row.state === AGENT_DIRECTOR_PENDING_STATE) return { kind: ROW_REREAD_PENDING, row, lastRead }
   if (AGENT_DIRECTOR_LIVE_STATES.has(row.state)) return { kind: ROW_REREAD_LIVE, row, lastRead }
   return { kind: ROW_REREAD_UNKNOWN, row, lastRead }
@@ -10000,10 +10595,19 @@ function armPendingRowWatch(key: string, ref: string): boolean {
  * makes it covered. The collision ladder passes false: its own `cwd` guard
  * has run before its `pending` branch, and a `cwd` mismatch is checked
  * first. Answers the decision. Never throws.
+ *
+ * A row whose own `agent` is not the persona's configured Agent (an Agent
+ * Switch confirmed but not yet launched) or cannot be read gets the Agent
+ * Folder comparison as inapplicable (`configDirResolved` and
+ * `configDirMatches` undefined, from `compareRowToPersona`): never an Agent
+ * Folder that failed to resolve nor a `config_dir` mismatch, so the switch
+ * alone neither holds the row nor replaces or kills it; the `cwd`, retired-key,
+ * `tag_prompt` and launch-start conditions and the watch stay as they are,
+ * and the persona's next Launch decides the switch. No URL is compared here.
  */
 function pendingRowCoverOf(
   persona: Persona,
-  row: PendingRowFields & Pick<GetResult, 'cwd' | 'labels'>,
+  row: PendingRowFields & Pick<GetResult, 'cwd' | 'labels' | 'agent'>,
   statusOnlySite: boolean,
 ): PendingRowCover {
   const comparison = compareRowToPersona(row, persona, spawnHomeDir(), undefined, _configDirFs)
@@ -10033,7 +10637,7 @@ export function pendingRowComparisonFor(comparison: RowPersonaComparison): RowPe
 function pendingRowStep(
   persona: Persona,
   ref: string,
-  row: PendingRowFields & Pick<GetResult, 'cwd' | 'labels'>,
+  row: PendingRowFields & Pick<GetResult, 'cwd' | 'labels' | 'agent'>,
   statusOnlySite: boolean,
 ): { readonly cover: PendingRowCover; readonly armed: boolean } {
   const cover = pendingRowCoverOf(persona, row, statusOnlySite)
@@ -10702,11 +11306,16 @@ async function replaceAtResumeSite(
   lastRead: LatchRowState,
   replacing: string,
   deadEvidence: CarriedDeadEvidence,
+  rowAgent?: RowAgentKind,
 ): Promise<SpawnPersonaResult> {
-  if (lastReadIsFinished(lastRead) || isDeadEvidence(deadEvidence.source)) return replacePersonaRow(run, lastRead, replacing)
+  if (lastReadIsFinished(lastRead) || isDeadEvidence(deadEvidence.source)) return replacePersonaRow(run, lastRead, replacing, undefined, rowAgent)
   const { persona, ref } = run
   const { key } = persona
-  const reread = await rereadPersonaRow(key, ref, 'spawnForPersona', REPLACE_REREAD_WHAT)
+  // the finished re-read's own Full Row, for the reuse's success line only; the decision stays the earlier reading's.
+  let rereadRowAgent: RowAgentKind | undefined
+  const reread = await rereadPersonaRow(key, ref, 'spawnForPersona', REPLACE_REREAD_WHAT, (row) => {
+    rereadRowAgent = compareRowAgent(row.agent, persona.agent).kind
+  })
   const log = (outcome: string): void => {
     console.error(replaceRereadLine(ref, replacing, lastRead, deadEvidence, reread, outcome))
   }
@@ -10721,7 +11330,9 @@ async function replaceAtResumeSite(
       return { key, action: 'failed' }
     case ROW_REREAD_FINISHED:
       log(REPLACE_REREAD_FINISHED_OUTCOME)
-      return replacePersonaRow(run, reread.lastRead, replacing)
+      // the reuse reports on the row it replaces: the re-read's own Agent
+      // reading (none with no row, whose reuse is an ordinary fresh spawn).
+      return replacePersonaRow(run, reread.lastRead, replacing, undefined, rereadRowAgent)
     case ROW_REREAD_PENDING:
       log(REPLACE_REREAD_PENDING_OUTCOME)
       return ladderPendingRowStep(run, reread.row, reread.lastRead)
@@ -11062,19 +11673,263 @@ let configuredDeliveryConfig: () => PersonaConfig | undefined = () => undefined
 export function setDeliveryPersonaLookup(lookup: (key: string) => Persona | undefined, config: () => PersonaConfig | undefined = () => undefined): void { configuredPersonaForDelivery = lookup; configuredDeliveryConfig = config }
 
 export type TagUpgradeInspection = 'current' | 'deferred' | 'replacing' | 'unreadable'
-/** Shared reader for health/restart and . It always re-reads provenance before replacement. */
+
+// ---------------------------------------------------------------------------
+// The order of compared row reads
+// ---------------------------------------------------------------------------
+
+/**
+ * A process-local, monotonic count of the points at which a compared row
+ * `get` was issued or returned. It proves which of two readings is newer
+ * with no agent-director field, call or timer: a `get` issued after another
+ * returned read the row later.
+ */
+let rowReadOrder = 0
+
+/** The next point in the order of compared row reads. */
+function nextRowReadOrder(): number {
+  rowReadOrder += 1
+  return rowReadOrder
+}
+
+/** When one compared row `get` was issued and when it returned, in the order of compared row reads. */
+export interface RowReadSpan {
+  readonly issued: number
+  readonly returned: number
+}
+
+/** A Full Row a decision compares, with the span of the `get` that read it. */
+export interface OrderedRowReading {
+  readonly row: GetResult
+  readonly span: RowReadSpan
+}
+
+/**
+ * What to do with a later Full Row (`candidate`, read in `span`) against the
+ * row a decision already holds (`held`):
+ *   - `newer`: its `get` was issued after `held`'s returned; it replaces `held`;
+ *   - `older`: its `get` returned before `held`'s was issued; `held` stays;
+ *   - `same`: the two `get`s overlapped, and both rows give the same Agent
+ *     reading against `persona` (`sameRowAgentComparison`), labels and
+ *     session; `held` stays, as either would decide alike;
+ *   - `unorderable`: they overlapped and differ (or no supported persona
+ *     reads them): neither may decide.
+ * With no `held` reading, the candidate stands, as before. Pure; never throws.
+ */
+export function orderRowReadings(
+  held: OrderedRowReading | undefined,
+  candidate: GetResult,
+  span: RowReadSpan,
+  persona: Persona | undefined,
+): 'newer' | 'older' | 'same' | 'unorderable' {
+  if (held === undefined || span.issued > held.span.returned) return 'newer'
+  if (span.returned < held.span.issued) return 'older'
+  if (persona === undefined || !isSupportedPersona(persona)) return 'unorderable'
+  return sameComparedFacts(held.row, candidate, persona) ? 'same' : 'unorderable'
+}
+
+/**
+ * The collision ladder's `cwd` guard on the row that decides a launch
+ * (`row`, compared as `comparison`), at the collision `get` and again at
+ * `resumeOrFreshSpawn` for whatever row decides there. A row in another
+ * directory (by real path) is never resumed, reconnected or waited on,
+ * whatever its state and resume_enabled: one line, then `replace` (the
+ * site's replacement for `CWD_MISMATCH_WHY`), with no row deleted. When
+ * neither the working directory nor the row's cwd has a real path, the row
+ * cannot be shown to be in another directory: it is kept (its instance and
+ * history) and the launch fails as a spawn in a missing directory would,
+ * with the cwd-unreachable notice, then restart recovery; a row whose cwd
+ * resolves to an existing directory is not deferred and is replaced.
+ * Undefined when the row's cwd matches.
+ */
+function cwdGuardAt(
+  run: LadderRun,
+  row: GetResult,
+  comparison: Pick<RowPersonaComparison, 'cwdMatches' | 'cwdCheckDeferred'>,
+  replace: () => Promise<SpawnPersonaResult>,
+): SpawnPersonaResult | Promise<SpawnPersonaResult> | undefined {
+  if (comparison.cwdMatches) return undefined
+  const { persona, ref } = run
+  if (comparison.cwdCheckDeferred) {
+    console.error(
+      `[slack] spawnForPersona: ${ref} working_directory=${persona.working_directory} cannot be resolved to a real path — ` +
+        `keeping its row (cwd=${row.cwd || '<none>'}, state=${row.state}); the launch fails and is retried by the restart path`,
+    )
+    setOutageFlag(persona.key, 'cwd-unreachable', persona.working_directory)
+    return { key: persona.key, action: 'failed' }
+  }
+  console.error(
+    `[slack] spawnForPersona: ${ref} row cwd=${row.cwd || '<none>'} differs from working_directory=${persona.working_directory} (state=${row.state}) — replacing the row by a reuse spawn of the same id; nothing is deleted`,
+  )
+  return replace()
+}
+
+/**
+ * The Full Row evidence a wait or route holds of a row: the selected
+ * reading (`reading`, one real `get` with its own span), or, once two
+ * readings overlapped and differ, the span both cover (`unordered`): neither
+ * may decide until a reading proven newer than every reading taken in
+ * replaces them. `returnedBy`, when present, is the latest point at which a
+ * reading taken in returned, later than the selected reading's and the
+ * covering span's: a reading that read alike with the selected one leaves it
+ * selected but keeps its return point here. It bounds what is newer and is
+ * no `get`'s span.
+ */
+export interface HeldRowEvidence {
+  readonly reading?: OrderedRowReading
+  readonly unordered?: RowReadSpan
+  readonly returnedBy?: number
+}
+
+/** Evidence that holds a selected reading: what a launch decision takes. */
+export type HeldReading = HeldRowEvidence & { readonly reading: OrderedRowReading }
+
+/** The span from the earlier issue point of `a` and `b` to the later return point. Pure. */
+function spanCovering(a: RowReadSpan, b: RowReadSpan): RowReadSpan {
+  return { issued: Math.min(a.issued, b.issued), returned: Math.max(a.returned, b.returned) }
+}
+
+/** The latest point at which a reading `held` took in returned; undefined when it took in none. Pure. */
+function evidenceBound(held: HeldRowEvidence): number | undefined {
+  const points = [held.returnedBy, held.reading?.span.returned, held.unordered?.returned].filter((point): point is number => point !== undefined)
+  return points.length === 0 ? undefined : Math.max(...points)
+}
+
+/** Evidence of `reading` and `unordered`, with `returnedBy` kept only when later than both show. Pure. */
+function boundedEvidence(reading: OrderedRowReading | undefined, unordered: RowReadSpan | undefined, returnedBy: number): HeldRowEvidence {
+  const shown = Math.max(reading?.span.returned ?? -Infinity, unordered?.returned ?? -Infinity)
+  return {
+    ...(reading === undefined ? {} : { reading }),
+    ...(unordered === undefined ? {} : { unordered }),
+    ...(returnedBy > shown ? { returnedBy } : {}),
+  }
+}
+
+/**
+ * `held` with a later Full Row (`candidate`) taken in, against `persona`:
+ *   - issued after every reading taken in returned (`evidenceBound`): it is
+ *     the newest, and replaces the selection;
+ *   - otherwise ordered against the selected reading (`orderRowReadings`):
+ *     an older one changes nothing; an alike one (overlapping the selected
+ *     reading, or one read alike with it) keeps the selection, its return
+ *     point kept in `returnedBy`; one that differs leaves the evidence
+ *     unordered.
+ * Unordered evidence ignores a reading older than both and stays unordered
+ * for any other that is not newer than every reading taken in. No
+ * candidate: `held`. Pure; never throws.
+ */
+export function foldRowReading(held: HeldRowEvidence, candidate: OrderedRowReading | undefined, persona: Persona | undefined): HeldRowEvidence {
+  if (candidate === undefined) return held
+  const { span } = candidate
+  const bound = evidenceBound(held)
+  if (bound === undefined || span.issued > bound) return { reading: candidate }
+  const returnedBy = Math.max(bound, span.returned)
+  if (held.unordered !== undefined) {
+    if (span.returned < held.unordered.issued) return held
+    return boundedEvidence(held.reading, spanCovering(held.unordered, span), returnedBy)
+  }
+  const selected = held.reading
+  if (selected === undefined) return { reading: candidate }
+  const alike = (): boolean => persona !== undefined && isSupportedPersona(persona) && sameComparedFacts(selected.row, candidate.row, persona)
+  switch (orderRowReadings(selected, candidate.row, span, persona)) {
+    case 'older':
+      return held
+    case 'same':
+      return boundedEvidence(selected, undefined, returnedBy)
+    case 'unorderable':
+      return boundedEvidence(selected, spanCovering(selected.span, span), returnedBy)
+    case 'newer':
+      // issued after the selected reading returned but not after the bound: it
+      // overlaps a reading taken in as alike with the selected one, so it
+      // decides only when it reads alike too.
+      return alike() ? boundedEvidence(selected, undefined, returnedBy) : boundedEvidence(selected, spanCovering(selected.span, span), returnedBy)
+  }
+}
+
+/**
+ * The evidence a dead-session route hands on: `held`, with the answer's own
+ * Full Row and span selected when it carries them (the reconnect's `get`s
+ * and the wait's selection are issued after `held`'s), and the answer's
+ * bound (`readsReturnedBy`) kept. Pure.
+ */
+function evidenceAfter(
+  held: HeldReading,
+  answer: { readonly row?: GetResult; readonly rowSpan?: RowReadSpan; readonly readsReturnedBy?: number },
+): HeldReading {
+  const reading = answer.row !== undefined && answer.rowSpan !== undefined ? { row: answer.row, span: answer.rowSpan } : held.reading
+  const points = [evidenceBound(held), answer.rowSpan?.returned, answer.readsReturnedBy].filter((point): point is number => point !== undefined)
+  const bounded = boundedEvidence(reading, undefined, Math.max(...points))
+  return { ...bounded, reading }
+}
+
+/** Whether two rows give `persona` the same Agent reading, labels, session and cwd: every fact the guards before a resume read. Pure. */
+function sameComparedFacts(a: GetResult, b: GetResult, persona: Persona): boolean {
+  if (!sameRowAgentComparison(compareRowAgent(a.agent, persona.agent), compareRowAgent(b.agent, persona.agent))) return false
+  if (a.session_id !== b.session_id) return false
+  if (a.cwd !== b.cwd) return false
+  const aLabels = a.labels ?? {}, bLabels = b.labels ?? {}
+  const keys = new Set([...Object.keys(aLabels), ...Object.keys(bLabels)])
+  for (const label of keys) if (aLabels[label] !== bLabels[label]) return false
+  return true
+}
+
+/** What a shared inspection's one `get` read: its Full Row and the `get`'s span, once it read one. */
+interface TagUpgradeReading {
+  row?: GetResult
+  span?: RowReadSpan
+}
+
+/**
+ * The Full Row each shared inspection's one `get` returned, with that
+ * `get`'s span, by its promise, so every caller relying on that
+ * inspection's answer, a joining one included, can be told the same
+ * reading and order it.
+ */
+const tagUpgradeRows = new WeakMap<Promise<TagUpgradeInspection>, TagUpgradeReading>()
+
+/** Tell `onRow` the Full Row and span `holder` records, when there is one. A sink's failure changes nothing. Never throws. */
+function tellTagUpgradeRow(holder: TagUpgradeReading | undefined, onRow: ((row: GetResult, span: RowReadSpan) => void) | undefined): void {
+  if (holder?.row === undefined || holder.span === undefined || onRow === undefined) return
+  try { onRow(holder.row, holder.span) } catch { /* a sink's failure changes nothing about the inspection */ }
+}
+
+/**
+ * Shared reader for health/restart and . It always re-reads provenance before replacement.
+ * `onRow`, when given, is told the Full Row the inspection's one `get`
+ * returned, with that `get`'s span in the order of compared row reads:
+ * this call's own, or, for a call that joins an inspection already in
+ * flight, that inspection's, before the call's answer settles. A caller
+ * that compares the row orders it against its own readings
+ * (`orderRowReadings`), since a joined `get` may have been issued before
+ * them. No read is added.
+ */
 export function inspectPersonaUpgrade(
   key: string,
   persona: Persona | undefined = configuredPersonaForDelivery(key),
   withinOwnLaunch = false,
+  onRow?: (row: GetResult, span: RowReadSpan) => void,
 ): Promise<TagUpgradeInspection> {
   const running = tagUpgradeReads.get(key)
-  if (running) return running
+  if (running) {
+    if (onRow === undefined) return running
+    // a joining caller relies on the same inspection, so it is told the same row.
+    const holder = tagUpgradeRows.get(running)
+    return running.then((inspection) => {
+      tellTagUpgradeRow(holder, onRow)
+      return inspection
+    })
+  }
+  const holder: TagUpgradeReading = {}
   const promise = (async (): Promise<TagUpgradeInspection> => {
     if (personaLatchedNow(key) || heldGateReadingOf(key) !== undefined || isKnownUnapplied(key)) return 'unreadable'
     if ((!withinOwnLaunch && isLaunchInFlight(key)) || isLiveRowSequenceRunning(key)) return 'deferred'
+    const issued = nextRowReadOrder()
     const read = await readPersonaOwnRow(key, { site: 'tag upgrade', what: 'fresh get' })
+    const returned = nextRowReadOrder()
     if (read.kind !== OWN_ROW_READ_ROW || read.latched) return 'unreadable'
+    holder.row = read.row
+    holder.span = { issued, returned }
+    tellTagUpgradeRow(holder, onRow)
     if (!noteTagPromptReading(key, read.row)) return 'current'
     if (AGENT_DIRECTOR_DEAD_STATES.has(read.row.state)) return 'current'
     if (persona === undefined || !['waiting', 'pending', 'ask_user'].includes(read.row.state)) return 'deferred'
@@ -11087,6 +11942,7 @@ export function inspectPersonaUpgrade(
     const { startAnswer } = startRecoverySequence({ persona, ref: personaRef(persona) }, latchRowStateRead(read.row.state), false, false, true)
     return startAnswer === LIVE_ROW_START_STARTED || startAnswer === LIVE_ROW_START_ALREADY_RUNNING ? 'replacing' : 'deferred'
   })()
+  tagUpgradeRows.set(promise, holder)
   tagUpgradeReads.set(key, promise)
   void promise.finally(() => { if (tagUpgradeReads.get(key) === promise) tagUpgradeReads.delete(key) }).catch(() => {})
   return promise
@@ -11901,9 +12757,11 @@ function retiredKeyAtCollision(
   run: LadderRun,
   retired: RetiredKeyReading,
   lastRead: LatchRowState,
+  rowAgent?: RowAgentKind,
 ): Promise<SpawnPersonaResult> | undefined {
   if (retired.marked && !lastReadIsFinished(lastRead)) return undefined
-  return replacePersonaRow(run, lastRead, `${RETIRED_KEY_WHY} and ${describeRetiredMark(retired)}`, true)
+  // `rowAgent`: the collision row's Agent reading, for the reuse's success line only.
+  return replacePersonaRow(run, lastRead, `${RETIRED_KEY_WHY} and ${describeRetiredMark(retired)}`, true, rowAgent)
 }
 
 /**
@@ -11925,7 +12783,10 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
   // note on it) ends the ladder here, before the `cwd` and `config_dir` guards and the
   // state branches: no wait, sweep, reconnect, sequence or launch, no
   // notice, nothing counted.
+  // the collision `get`'s span, so a later reading is used only when proven newer.
+  const collisionIssued = nextRowReadOrder()
   const collisionRead = await readPersonaOwnRow(key, { ...COLLISION_GET_SITE, ref })
+  const collisionSpan: RowReadSpan = { issued: collisionIssued, returned: nextRowReadOrder() }
   if (collisionRead.kind === OWN_ROW_READ_SKIPPED) return { key, action: 'deferred' }
   // an UNUSABLE NAME answer latched the persona: no
   // retry spawn, sequence or launch, no notice, nothing counted.
@@ -11975,6 +12836,8 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
   }
   if (collisionRead.latched) return { key, action: 'latched' }
   const { row } = collisionRead
+  // the collision `get`'s reading with its span: what a later reading is ordered against.
+  const held: HeldReading = { reading: { row, span: collisionSpan } }
 
   const { state } = row
   console.error(`[slack] spawnForPersona: collision resolved, state=${state} for ${ref}`)
@@ -11996,7 +12859,7 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
   const comparison = compareRowToPersona(row, persona, spawnHomeDir())
   noteTagPromptReading(key, row)
   if (!comparison.tagPrompt && (AGENT_DIRECTOR_DEAD_STATES.has(state) || ['waiting', 'pending', 'ask_user'].includes(state))) {
-    return replacePersonaRow(run, lastRead, TAG_UPGRADE_WHY)
+    return replacePersonaRow(run, lastRead, TAG_UPGRADE_WHY, undefined, comparison.agentComparison.kind)
   }
   if (!comparison.tagPrompt) {
     // working/check_permission wait for a fresh eligible read.
@@ -12007,26 +12870,8 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
     if (waited.stopping) return { key, action: 'failed', stopping: true }
     return { key, action: isLiveRowSequenceRunning(key) ? 'sequence-waiting' : SPAWN_ACTION_RETRYING }
   }
-  if (!comparison.cwdMatches) {
-    if (comparison.cwdCheckDeferred) {
-      // neither the working directory nor the row's cwd has a
-      // real path right now, so the row cannot be shown to be in another
-      // directory. Keep it (its instance and history) and fail the launch as a
-      // spawn in a missing directory would: the cwd-unreachable notice, then
-      // restart recovery. A row whose cwd resolves to an existing directory is
-      // not deferred and is replaced below.
-      console.error(
-        `[slack] spawnForPersona: ${ref} working_directory=${persona.working_directory} cannot be resolved to a real path — ` +
-          `keeping its row (cwd=${row.cwd || '<none>'}, state=${state}); the launch fails and is retried by the restart path`,
-      )
-      setOutageFlag(key, 'cwd-unreachable', persona.working_directory)
-      return { key, action: 'failed' }
-    }
-    console.error(
-      `[slack] spawnForPersona: ${ref} row cwd=${row.cwd || '<none>'} differs from working_directory=${persona.working_directory} (state=${state}) — replacing the row by a reuse spawn of the same id; nothing is deleted`,
-    )
-    return replacePersonaRow(run, lastRead, CWD_MISMATCH_WHY)
-  }
+  const cwdStep = cwdGuardAt(run, row, comparison, () => replacePersonaRow(run, lastRead, CWD_MISMATCH_WHY, undefined, comparison.agentComparison.kind))
+  if (cwdStep !== undefined) return cwdStep
 
   // while the key is recorded the collision `get` decides by
   // the retired-key rule (read after it, since that read may have cleared
@@ -12034,7 +12879,7 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
   // old life the live-row sequence; a new life (mark set) that is live
   // goes on to the live branches below as any live row.
   const retired = retiredKeyReadingOf(key)
-  const retiredStep = retired.recorded ? retiredKeyAtCollision(run, retired, lastRead) : undefined
+  const retiredStep = retired.recorded ? retiredKeyAtCollision(run, retired, lastRead, comparison.agentComparison.kind) : undefined
   if (retiredStep !== undefined) return retiredStep
 
   if (state === 'ended' || state === 'missing') {
@@ -12045,7 +12890,7 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
     if (carriedIn.source !== DEAD_EVIDENCE_NONE) {
       console.error(deadSessionRouteLine(ref, state, CARRIED_DEAD_EVIDENCE_NONE, carriedIn, collisionVoidedBy))
     }
-    return resumeOrFreshSpawn(run, row, {
+    return resumeOrFreshSpawn(run, held, {
       lastRead,
       lastReadBy: DEAD_EVIDENCE_READ_BY_COLLISION_GET,
       deadEvidence: run.carriedDeadEvidence,
@@ -12063,7 +12908,8 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
     // the worker is gone. A 'transient' answer types
     // nothing and counts nothing.
     const result = await reconnectMcpWithCause(key, lastRead, ref, { isStartup })
-    if (result.outcome === 'dead-session') return deadSessionRoute(run, row, state, result.deadCause, result.finishedState, lastRead)
+    // the reconnect's own Full Row, when it read one, replaces the collision row whole.
+    if (result.outcome === 'dead-session') return deadSessionRoute(run, evidenceAfter(held, result), state, result.deadCause, result.finishedState, lastRead)
     if (result.outcome === 'input-unconfirmed') return { key, action: SPAWN_ACTION_RETRYING }
     if (result.outcome === 'transient') return transientReconnectResult(key, ref, state, result)
     return { key, action: 'reconnected' }
@@ -12087,14 +12933,22 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
     // the wait can take up to WAIT_FOR_WAITING_TIMEOUT_MS; tell the
     // caller (the start pass lets the launch go on in the background).
     hooks?.onWorkingRowWait?.()
-    const waited = await waitForWaitingAndReconnectWithCause(key, config, ref)
+    // the collision row and its span: the wait carries a later row only when proven newer.
+    const waited = await waitForWaitingAndReconnectWithCause(key, config, ref, held)
     const { outcome } = waited
     // the persona latched during the wait (a CONFLICT
     // or UNUSABLE NAME at a read, a note its transcript `get` read, or a
     // latch set elsewhere): nothing more for it.
     if (outcome === WAIT_OUTCOME_LATCHED) return { key, action: 'latched' }
     if (waited.outcome === 'dead-session') {
-      return deadSessionRoute(run, row, state, waited.deadCause, waited.finishedState, waited.lastRead ?? lastRead)
+      // Full Rows the wait held overlapped and differ, or one read live cannot
+      // be ordered against the finished state it ended on, so none may decide:
+      // the existing `deferred` answer, uncounted, nothing armed and no line,
+      // no resume or replacement; a later ordinary reading decides.
+      if (waited.rowsUnordered === true) return { key, action: 'deferred' }
+      // the wait's newest Full Row, when one of its reads returned one,
+      // replaces the collision row whole; its bound (`readsReturnedBy`) travels with it.
+      return deadSessionRoute(run, evidenceAfter(held, waited), state, waited.deadCause, waited.finishedState, waited.lastRead ?? lastRead)
     }
     // the evidence read's version re-check decided the stop:
     // no post, no `spawn-failed` entry, nothing counted (as at a resume).
@@ -12113,7 +12967,7 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
 
   if (PROMPT_ROW_STATES.has(state)) {
     // never typed into, but its session may be gone.
-    return launchOnPromptRow(run, row, state)
+    return launchOnPromptRow(run, held, state)
   }
 
   if (state === 'pending') {
@@ -12212,6 +13066,67 @@ export interface ReuseSpawnOptions {
    * attempt context: read just before the call.
    */
   readonly retiredAtStart?: RetiredKeyAttemptStart
+  /**
+   * What the reading that decided this reuse showed of the row's Agent
+   * against the persona's (`compareRowAgent`), for the success line's
+   * history clause only, never a decision: `match` keeps the same-Agent
+   * wording; `different` (an Agent Switch, whose reuse starts a new life)
+   * and `unreadable` take `REUSE_SWITCH_HISTORY_CLAUSE`. Absent: no reading
+   * of the row's Agent was given, which is never taken as a match and takes
+   * `REUSE_SWITCH_HISTORY_CLAUSE` too. Every caller that read the row
+   * passes its reading.
+   */
+  readonly rowAgent?: RowAgentKind
+}
+
+/**
+ * The reuse success line's history clause for a proven Agent Switch, a row
+ * whose Agent could not be read, and a reuse that read nothing of the row,
+ * in place of a claim that its earlier life was kept.
+ */
+export const REUSE_SWITCH_HISTORY_CLAUSE =
+  'earlier history and records stay inspectable; an Agent switch starts a new life and never resumes the earlier conversation, even after switching back'
+
+/**
+ * The reuse success line's account of the row's earlier history, from what
+ * the caller read before it (`options`), with no read of its own: no row, an
+ * ordinary fresh spawn; nothing read, `REUSE_SWITCH_HISTORY_CLAUSE` after
+ * what was read; a reading that showed the row's Agent matching, the
+ * same-Agent wording, naming `persona`'s Agent by its profile's registry
+ * name with its first letter capitalized (`Claude`, `Codex`); any other
+ * (a different or unreadable Agent, or no reading of it given),
+ * `REUSE_SWITCH_HISTORY_CLAUSE`: an omitted reading is never taken as a
+ * match. Pure.
+ */
+function reuseHistoryClause(options: ReuseSpawnOptions, persona: Persona): string {
+  if (options.lastRead === LATCH_ROW_STATE_NO_ROW) return 'the id had no row when last read (an ordinary fresh spawn), so no prior sessions are kept'
+  if (options.lastRead === NOTHING_READ) {
+    const what = options.forcedWhat !== undefined ? `the ${options.forcedWhat}, made through its test seam` : "a retired key's first launch"
+    return `nothing of its row was read before it (${what}); ${REUSE_SWITCH_HISTORY_CLAUSE}`
+  }
+  if (options.rowAgent !== ROW_AGENT_MATCH) return REUSE_SWITCH_HISTORY_CLAUSE
+  const name = agentProfileFor(persona.agent).agent
+  return `its ${name.charAt(0).toUpperCase()}${name.slice(1)} row retains its AD life and prior sessions`
+}
+
+/**
+ * The line a successful reuse spawn logs once, beside its launch and
+ * pre-trust lines, when agent-director's result names the original
+ * arguments it removed for an Agent Switch (`SpawnResult.dropped_args`,
+ * nonempty): the tokens in their order as a JSON array, through the shared
+ * redacting, single-line, capped renderer. A record for the operator only,
+ * never an input to any decision. Pure:
+ *
+ * [slack] reuseSpawnForPersona: <ref> switching reuse dropped_args=<safe-json-array> — the switch starts fresh and resumes nothing
+ */
+export function switchDroppedArgsLine(ref: string, args: readonly string[]): string {
+  return `[slack] ${REUSE_SPAWN_SITE}: ${ref} switching reuse dropped_args=${renderLogMessageText(JSON.stringify(args))} — the switch starts fresh and resumes nothing`
+}
+
+/** The `dropped_args` a successful launch's result names, when it names one or more; undefined otherwise. Pure; never throws. */
+function droppedArgsOf(launched: SpawnResult): readonly string[] | undefined {
+  const dropped: unknown = launched?.dropped_args
+  return Array.isArray(dropped) && dropped.length > 0 ? dropped.map((token: unknown) => String(token)) : undefined
 }
 
 
@@ -12247,17 +13162,12 @@ export async function reuseSpawnForPersona(
   // a latch re-check's retry that was not refused clears the
   clearLatchBeforeOutcome(key)
   // a reuse of an id with no row is an ordinary fresh spawn; no prior sessions are kept.
-  const retainedHistory =
-    options.lastRead === LATCH_ROW_STATE_NO_ROW
-      ? 'the id had no row when last read (an ordinary fresh spawn), so no prior sessions are kept'
-      : options.lastRead === NOTHING_READ
-        ? options.forcedWhat !== undefined
-          ? `nothing of its row was read before it (the ${options.forcedWhat}, made through its test seam), so any finished Claude row retains its AD life and prior sessions`
-          : "nothing of its row was read before it (a retired key's first launch), so any finished Claude row retains its AD life and prior sessions"
-        : 'its Claude row retains its AD life and prior sessions'
   console.error(
-    `[slack] ${REUSE_SPAWN_SITE}: reuse-spawned ${ref} instanceId=${personaInstanceId(key)} — a fresh conversation on its own id; ${retainedHistory}`,
+    `[slack] ${REUSE_SPAWN_SITE}: reuse-spawned ${ref} instanceId=${personaInstanceId(key)} — a fresh conversation on its own id; ${reuseHistoryClause(options, persona)}`,
   )
+  // agent-director's own report of a switch's removed arguments, logged once; never read for any decision.
+  const dropped = droppedArgsOf(launched)
+  if (dropped !== undefined) console.error(switchDroppedArgsLine(ref, dropped))
   // for a retired key the new life has begun; its mark is set.
   const action = reuseSuccessAction(key, ref, retiredAtStart)
   afterLaunchSucceeded(key, ref, LAUNCH_VERB_REUSE_SPAWN, launched)
@@ -13065,6 +13975,12 @@ export interface LiveRowSequenceLaunchRequest {
    * when the persona is at the cap now. False or absent: no cap check.
    */
   readonly belowCapAtStart?: boolean
+  /**
+   * What the sequence's final row showed of its Agent against the
+   * persona's, for the reuse's success line only (`ReuseSpawnOptions.rowAgent`);
+   * absent with no row.
+   */
+  readonly rowAgent?: RowAgentKind
 }
 
 /** The entry's answer when it made no launch: a reuse collision, a collision of the plain spawn after `resume`'s `ErrSpawnNotFound`, `ErrSpawnNotResumable`, the sequence stopped, the persona reached the restart cap while the sequence ran. */
@@ -13256,7 +14172,7 @@ async function sequenceLaunchCall(
   ref: string,
 ): Promise<LiveRowSequenceLaunchEntryResult> {
   const { key } = persona
-  if (request.kind === LIVE_ROW_LAUNCH_REUSE) return sequenceReuse(persona, config, request.lastRead, request.retiredAtStart)
+  if (request.kind === LIVE_ROW_LAUNCH_REUSE) return sequenceReuse(persona, config, request.lastRead, request.retiredAtStart, request.rowAgent)
   console.error(`${LIVE_ROW_SEQUENCE_LOG_PREFIX} resuming ${ref}`)
   // (HO rev 28): the handler's
   // `resumeFailedAt` marks an `ErrTmuxSessionCreate` result `countedClass`
@@ -13280,6 +14196,7 @@ async function sequenceLaunchCall(
         isStartup: false,
         lastRead: request.lastRead,
         retiredAtStart: request.retiredAtStart,
+        rowAgent: request.rowAgent,
       })
       return sequenceReuseAnswer(persona, reused)
     },
@@ -13360,10 +14277,11 @@ async function sequenceReuse(
   config: PersonaConfig,
   lastRead: LatchRowState,
   retiredAtStart: RetiredKeyAttemptStart | undefined,
+  rowAgent: RowAgentKind | undefined,
 ): Promise<LiveRowSequenceLaunchEntryResult> {
   return sequenceReuseAnswer(
     persona,
-    await reuseSpawnForPersona(persona, config, { isStartup: false, lastRead, retiredAtStart }),
+    await reuseSpawnForPersona(persona, config, { isStartup: false, lastRead, retiredAtStart, rowAgent }),
   )
 }
 
@@ -13471,17 +14389,33 @@ export function buildLiveRowSequenceDeps(input: LiveRowSequenceDepsInput): LiveR
       // the store read at step 6, so a key recorded while the sequence ran never ends in a `resume`.
       const retired = retiredKeyReadingOf(key).recorded
       if (row === undefined) return { resumeEnabled, cwdMatches: true, configDirMatches: true, retired }
-      const comparison = compareRowToPersona({ cwd: row.cwd, labels: row.labels }, found.persona, spawnHomeDir(), undefined, _configDirFs)
+      // the final row's own `agent`, labels and cwd, and the applied persona
+      // and running server settings the launch spawns with, in this one
+      // synchronous turn (no read is added).
+      const comparison = compareRowToPersona(
+        { cwd: row.cwd, labels: row.labels, agent: row.agent },
+        found.persona,
+        spawnHomeDir(),
+        undefined,
+        _configDirFs,
+        found.config,
+      )
       const { startValuesDiffering } = comparison
       return {
         resumeEnabled,
         retired,
         // a `cwd` check that cannot be made now is no mismatch.
         cwdMatches: comparison.cwdMatches || comparison.cwdCheckDeferred,
-        // an unresolvable directory gives no verdict; the launch's own check holds it.
-        configDirMatches: comparison.tagPrompt && (!comparison.configDirResolved || comparison.configDirMatches === true),
+        // an unresolvable directory gives no verdict; the launch's own check
+        // holds it. A comparison that does not apply (the Agents differ) is
+        // no verdict either: the Agent facts below decide first.
+        configDirMatches: comparison.configDirResolved !== true || comparison.configDirMatches === true,
+        // the row's provenance, decided before its Agent at step 6.
+        ...(comparison.tagPrompt ? {} : { tagPromptMissing: true as const }),
         // absent when no Start Value differs, as with no row.
-        ...(startValuesDiffering.length > 0 ? { startValuesDiffering } : {}),
+        ...(startValuesDiffering !== undefined && startValuesDiffering.length > 0 ? { startValuesDiffering } : {}),
+        ...liveRowAgentFactsOf(comparison.agentComparison),
+        ...(mcpUrlDiffers(comparison) ? { mcpUrlDiffers: true as const } : {}),
       }
     },
     launch: async (key, kind, lastRead, ref, stop, retiredAtStart, belowCapAtStart) => {
@@ -13492,12 +14426,15 @@ export function buildLiveRowSequenceDeps(input: LiveRowSequenceDepsInput): LiveR
         )
         return { kind: LIVE_ROW_OUTCOME_NOT_LAUNCHED, reason: LIVE_ROW_NOT_LAUNCHED_NOT_APPLIED }
       }
+      // the final row the decision read, for the reuse's success line only.
+      const finalRow = lastRead.kind === LIVE_ROW_SEQUENCE_NO_ROW ? undefined : lastRead.row
       const result = await launchForLiveRowSequence(found.persona, found.config, {
         kind,
         lastRead: latchRowStateOfSequenceRead(lastRead),
         stop,
         retiredAtStart,
         belowCapAtStart,
+        ...(finalRow === undefined ? {} : { rowAgent: compareRowAgent(finalRow.agent, found.persona.agent).kind }),
       })
       return result.action === LIVE_ROW_OUTCOME_NOT_LAUNCHED
         ? { kind: LIVE_ROW_OUTCOME_NOT_LAUNCHED, reason: result.reason }
@@ -13511,6 +14448,23 @@ export function buildLiveRowSequenceDeps(input: LiveRowSequenceDepsInput): LiveR
         console.error(`${LIVE_ROW_SEQUENCE_LOG_PREFIX} persona=${key}: arming the retry timer failed: ${describeThrownValue(err)}`)
       }
     },
+  }
+}
+
+/**
+ * Step 6's Agent facts from the profiles' comparison of the final row's
+ * Agent: `agentDiffers` with the validated names for an identifiable Row
+ * Agent that differs (no name for an unsupported one), `agentUnreadable` for
+ * one that names no Agent, none for a match. Pure.
+ */
+function liveRowAgentFactsOf(agentComparison: RowAgentComparison): Pick<LiveRowSequencePersonaFacts, 'agentDiffers' | 'agentUnreadable'> {
+  switch (agentComparison.kind) {
+    case ROW_AGENT_MATCH:
+      return {}
+    case ROW_AGENT_DIFFERENT:
+      return { agentDiffers: { rowAgent: agentComparison.rowAgent, configuredAgent: agentComparison.configuredAgent } }
+    case ROW_AGENT_UNREADABLE:
+      return { agentUnreadable: true }
   }
 }
 
@@ -17642,14 +18596,64 @@ function latchRecheckAtCap(deps: Pick<LatchRecheckRoundDeps, 'isAtCap'>, key: st
 /**
  * `latchRecheckLaunch`'s one call through its handler. Before its `resume`,
  * a provenance read of the row: a row missing its `tag_prompt` label, or
- * after that a row whose `session_id` is non-empty and whose Start Labels
- * differ from `found.persona`'s `model` or `effort` (`compareRowToPersona`),
- * is not resumed. A finished row (`AGENT_DIRECTOR_DEAD_STATES`) gets the
- * re-check's reuse spawn of the same id, after one Fresh-Start Line
- * (`freshStartLine`) for differing Start Values; a live row gets no call
- * and answers `retrying`, with no Fresh-Start Line. An absent row, an empty
- * `session_id` or matching values take the `resume`. Never throws.
+ * after that a row whose own `agent` is not the persona's, or, for a
+ * matching Agent, a row whose `session_id` is non-empty and whose Start
+ * Labels differ from `found.persona`'s `model` or `effort`, or whose Bot MCP
+ * URL label is missing or differs for an Agent that compares it
+ * (`latchRecheckResumeDecisionOf`), is not resumed. A finished row
+ * (`AGENT_DIRECTOR_DEAD_STATES`) gets the re-check's reuse spawn of the same
+ * id, after its reason's one Fresh-Start Line (none for the `tag_prompt`
+ * marker); a finished row whose Agent cannot be read gets no call, one
+ * line (`agentUnreadableDeferLine`) and `retrying`; a live row gets no call
+ * and answers `retrying`, with no line. An absent row, or a matching row
+ * whose values match, takes the `resume`. Never throws.
  */
+/**
+ * The latch re-check's Resume Decision on its one provenance read of a row
+ * whose `tag_prompt` marker is present: `resume`; `reuse` with its reason's
+ * one Fresh-Start Line (an Agent Switch, differing Start Values on a row
+ * holding a conversation, or a Bot MCP URL label missing or different for
+ * an Agent that compares it); or `defer` with the unreadable-Agent line. The
+ * lines are built, not logged: only a finished row logs one.
+ */
+type LatchRecheckResumeDecision =
+  | { readonly kind: 'resume'; readonly rowAgent: RowAgentKind }
+  | { readonly kind: 'reuse'; readonly line?: (ref: string) => string; readonly rowAgent: RowAgentKind }
+  | { readonly kind: 'defer'; readonly line: (ref: string) => string }
+
+/**
+ * `LatchRecheckResumeDecision` for `row` against `persona` and the running
+ * server settings in `config`, through the one row comparison
+ * (`compareRowToPersona`): a row missing its `tag_prompt` marker
+ * (`tagPromptMissing`) is reused first, with no Fresh-Start Line; then the
+ * Agent step; then, for a matching Agent only, the Start Values (a row with
+ * a session id) and the Bot MCP URL. Each answer carries the row's Agent
+ * reading for the reuse's success line. No read. Pure but for the
+ * comparison's file-system resolution.
+ */
+function latchRecheckResumeDecisionOf(row: GetResult, persona: Persona, config: PersonaConfig, tagPromptMissing: boolean): LatchRecheckResumeDecision {
+  const comparison = compareRowToPersona(row, persona, spawnHomeDir(), undefined, _configDirFs, config)
+  const { agentComparison } = comparison
+  // the `tag_prompt` branch keeps precedence over every later step.
+  if (tagPromptMissing) return { kind: 'reuse', rowAgent: agentComparison.kind }
+  switch (agentComparison.kind) {
+    case ROW_AGENT_DIFFERENT:
+      return {
+        kind: 'reuse',
+        line: (ref) => agentSwitchFreshStartLine(ref, agentComparison.rowAgent, agentComparison.configuredAgent),
+        rowAgent: agentComparison.kind,
+      }
+    case ROW_AGENT_UNREADABLE:
+      return { kind: 'defer', line: agentUnreadableDeferLine }
+    case ROW_AGENT_MATCH:
+      break
+  }
+  const differing = rowHasSessionId(row) ? comparison.startValuesDiffering ?? [] : []
+  if (differing.length > 0) return { kind: 'reuse', line: (ref) => freshStartLine(ref, differing), rowAgent: agentComparison.kind }
+  if (mcpUrlDiffers(comparison)) return { kind: 'reuse', line: mcpUrlFreshStartLine, rowAgent: agentComparison.kind }
+  return { kind: 'resume', rowAgent: agentComparison.kind }
+}
+
 async function latchRecheckLaunchCall(
   call: LatchRecheckCall,
   found: { readonly persona: Persona; readonly config: PersonaConfig },
@@ -17697,21 +18701,30 @@ async function latchRecheckLaunchCall(
   }
   if (provenance.kind === OWN_ROW_READ_SKIPPED) return { key, action: 'deferred' }
   if (relatched || (provenance.kind === OWN_ROW_READ_ROW && provenance.latched)) return { key, action: 'latched' }
+  // The provenance read's Agent reading, for a reuse after the resume's no-transcript answer; none with no row.
+  let resumeRowAgent: RowAgentKind | undefined
   if (provenance.kind === OWN_ROW_READ_ROW) {
     const { row } = provenance
     const tagPromptMissing = noteTagPromptReading(key, row)
-    // after the `tag_prompt` branch, which keeps precedence: a row holding a
-    // conversation started with another `model` or `effort` is not resumed.
-    const differing = tagPromptMissing || !rowHasSessionId(row)
-      ? []
-      : compareRowToPersona(row, persona, spawnHomeDir(), undefined, _configDirFs).startValuesDiffering
-    if (!tagPromptMissing && differing.length === 0) {
+    // the `tag_prompt` branch keeps precedence; then the Agent step, then,
+    // for a matching Agent, a conversation started with another `model` or
+    // `effort`, or a Bot MCP URL label missing or different for an Agent
+    // that compares it, is not resumed. All from this one provenance read.
+    const decision = latchRecheckResumeDecisionOf(row, persona, config, tagPromptMissing)
+    if (decision.kind === 'resume') {
       // The shared resume handler below keeps its existing outcome table.
+      resumeRowAgent = decision.rowAgent
     } else if (AGENT_DIRECTOR_DEAD_STATES.has(row.state)) {
-      if (differing.length > 0) console.error(freshStartLine(ref, differing))
-      const reused = await reuseSpawnForPersona(persona, config, { isStartup: false, lastRead: latchRowStateRead(row.state) })
+      // a finished row: its reason's one line, then the shared reuse; a row
+      // whose Agent cannot be read keeps the no-call retry, with its line.
+      const line = decision.line?.(ref)
+      if (line !== undefined) console.error(line)
+      if (decision.kind === 'defer') return { key, action: SPAWN_ACTION_RETRYING }
+      const reused = await reuseSpawnForPersona(persona, config, { isStartup: false, lastRead: latchRowStateRead(row.state), rowAgent: decision.rowAgent })
       return isReuseSpawnCollided(reused) ? latchRecheckCollided(key, ref, REUSE_SPAWN_WHAT) : reused
     } else {
+      // a live or unknown-state row gets no call and no line; a later
+      // legitimate Launch applies the difference.
       return { key, action: SPAWN_ACTION_RETRYING }
     }
   } else if (provenance.kind !== OWN_ROW_READ_ABSENT) {
@@ -17729,7 +18742,7 @@ async function latchRecheckLaunchCall(
       console.error(
         `${LATCH_RECHECK_RESUME_HEAD} ${describeAgentDirectorFailure(err)} on the re-check's resume of ${ref} — a reuse spawn of the same id follows; nothing is deleted`,
       )
-      const reused = await noTranscriptReuse(persona, config, err, { isStartup: false, lastRead, retiredAtStart: undefined })
+      const reused = await noTranscriptReuse(persona, config, err, { isStartup: false, lastRead, retiredAtStart: undefined, rowAgent: resumeRowAgent })
       return isReuseSpawnCollided(reused) ? latchRecheckCollided(key, ref, REUSE_SPAWN_WHAT) : reused
     },
     notResumable: () => {

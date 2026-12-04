@@ -250,9 +250,15 @@ export interface PendingRowComparison {
   readonly cwdMatches: boolean
   /** The `cwd` condition cannot be evaluated now. */
   readonly cwdCheckDeferred: boolean
-  /** The persona's `claude_config_dir` resolved to a real path. */
-  readonly configDirResolved: boolean
-  /** The row carries the persona's `config_dir` label; no verdict while the directory is unresolved. */
+  /**
+   * The persona's Agent Folder resolved to a real path (true) or failed to
+   * (false). Undefined when the comparison does not apply: the row's Agent
+   * is not the persona's (an Agent Switch not yet launched) or cannot be
+   * read. That is neither an unresolved folder nor a mismatch: the row is
+   * decided on its other conditions.
+   */
+  readonly configDirResolved: boolean | undefined
+  /** The row carries the persona's `config_dir` label; no verdict while the directory is unresolved or the comparison does not apply. */
   readonly configDirMatches: boolean | undefined
 }
 
@@ -298,7 +304,9 @@ export interface PendingRowCoverInput {
  *      {@link PENDING_ROW_REASON_CONFIG_DIR_MISMATCH};
  *   7. otherwise {@link PENDING_ROW_COVERED}.
  * An unresolved directory is decided before the retired-key and label checks,
- * as the collision ladder decides it before them. At a status-only site
+ * as the collision ladder decides it before them. Steps 4 and 6 apply only
+ * to a comparison whose Agent Folder check applies (`configDirResolved` not
+ * undefined); an inapplicable one skips both. At a status-only site
  * (`statusOnlySite` true), steps 3 and 4 come before step 2: a
  * working directory or `claude_config_dir` that cannot be resolved leaves
  * the row undecided before any mismatch is checked, so the order there is
@@ -309,17 +317,19 @@ export function decidePendingRowCover(input: PendingRowCoverInput): PendingRowCo
   const { row, ownConfigured, retired, comparison } = input
   if (ownConfigured && isPendingWithNoLaunchStart(row)) return { answer: PENDING_ROW_NO_LAUNCH_START }
   const cwdUnresolved = !comparison.cwdMatches && comparison.cwdCheckDeferred
+  // undefined: the Agent Folder comparison does not apply (not a failure to resolve).
+  const configDirUnresolved = comparison.configDirResolved === false
   if (input.statusOnlySite === true) {
     if (cwdUnresolved) return { answer: PENDING_ROW_UNDECIDED, reason: PENDING_ROW_REASON_CWD_UNRESOLVED }
-    if (!comparison.configDirResolved) return { answer: PENDING_ROW_UNDECIDED, reason: PENDING_ROW_REASON_CONFIG_DIR_UNRESOLVED }
+    if (configDirUnresolved) return { answer: PENDING_ROW_UNDECIDED, reason: PENDING_ROW_REASON_CONFIG_DIR_UNRESOLVED }
   }
   if (!comparison.cwdMatches && !comparison.cwdCheckDeferred) {
     return { answer: PENDING_ROW_NOT_COVERED, reason: PENDING_ROW_REASON_CWD_MISMATCH }
   }
   if (cwdUnresolved) return { answer: PENDING_ROW_UNDECIDED, reason: PENDING_ROW_REASON_CWD_UNRESOLVED }
-  if (!comparison.configDirResolved) return { answer: PENDING_ROW_UNDECIDED, reason: PENDING_ROW_REASON_CONFIG_DIR_UNRESOLVED }
+  if (configDirUnresolved) return { answer: PENDING_ROW_UNDECIDED, reason: PENDING_ROW_REASON_CONFIG_DIR_UNRESOLVED }
   if (retired.recorded && !retired.marked) return { answer: PENDING_ROW_NOT_COVERED, reason: PENDING_ROW_REASON_RETIRED_OLD_LIFE }
-  if (comparison.configDirMatches !== true) {
+  if (comparison.configDirResolved === true && comparison.configDirMatches !== true) {
     return { answer: PENDING_ROW_NOT_COVERED, reason: PENDING_ROW_REASON_CONFIG_DIR_MISMATCH }
   }
   if (comparison.tagPrompt === false) return { answer: PENDING_ROW_NOT_COVERED, reason: PENDING_ROW_REASON_TAG_PROMPT_MISSING }

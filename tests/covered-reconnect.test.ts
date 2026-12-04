@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
-import { createCoveredReconnect } from '../src/covered-delivery.ts'
+import { COVERED_RESUME_DEFERRED, COVERED_RESUME_REPLACEMENT, COVERED_RESUME_RESUMED, createCoveredReconnect, type CoveredResumeDecision } from '../src/covered-delivery.ts'
 import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
+import type { GetResult } from 'agent-director'
 import { cannedGetResult, errCallTimeout, errSpawnNotPausableExitUncertain, errTmuxSessionCreate, makeStubClient } from './test-helpers/agent-director-stub.ts'
 import { CI_AD_RUNTIME_VERSION, COVERED_AD_VERSION, COVERED_AD_RC_VERSION, DEV_UNPARSEABLE_VERSION } from './test-helpers/agent-director-versions.ts'
 
@@ -13,7 +14,7 @@ function fixture(binaryVersion: string | undefined = COVERED_AD_VERSION, capabil
   const input = { key: 'test', row, client, ready: () => true,
     readRow: async () => { calls.push('get'); return fresh },
     pause: async () => { calls.push('pause'); fresh = { ...row, state: 'ended' } },
-    resume: async () => { calls.push('resume') },
+    resume: async (): Promise<CoveredResumeDecision> => { calls.push('resume'); return COVERED_RESUME_RESUMED },
     log: () => {}, notify: (text: string) => notices.push(text),
   }
   return { input, calls, notices, run: () => run(input) }
@@ -63,7 +64,7 @@ describe('b.6hj conditional reconnect runtime guard', () => {
   test('CR1 definite create failure retries only resume after fresh same-conversation finished evidence', async () => {
     const h = fixture()
     let attempts = 0
-    h.input.resume = async () => { h.calls.push('resume'); if (++attempts === 1) throw errTmuxSessionCreate() }
+    h.input.resume = async () => { h.calls.push('resume'); if (++attempts === 1) throw errTmuxSessionCreate(); return COVERED_RESUME_RESUMED }
     await expect(h.run()).rejects.toBeInstanceOf(errTmuxSessionCreate().constructor)
     expect(await h.run()).toBe('ok')
     expect(h.calls.filter(call => call === 'pause')).toHaveLength(1)
@@ -84,6 +85,43 @@ describe('b.6hj conditional reconnect runtime guard', () => {
     expect(h.calls).toEqual([])
     expect(h.notices).toHaveLength(1)
   })
+  // SR-4.6: the callback decides on exactly the fresh finished same-session
+  // row read after the pause. Only a resume ends the run `ok`; a replacement
+  // is a new session, never the old one reconnected; a deferral keeps the
+  // completed pause, so a later run reads the row again and pauses no more.
+  test('the resume callback is given exactly the fresh finished row read after the pause', async () => {
+    const h = fixture()
+    const given: unknown[] = []
+    let finished: unknown
+    h.input.pause = async () => { h.calls.push('pause') }
+    h.input.readRow = async () => { h.calls.push('get'); return (finished = h.calls.includes('pause') ? { ...h.input.row, state: 'ended' } : h.input.row) as typeof h.input.row }
+    const input = { ...h.input, resume: async (row: GetResult): Promise<CoveredResumeDecision> => { given.push(row); return COVERED_RESUME_RESUMED } }
+    expect(await createCoveredReconnect()(input)).toBe('ok')
+    expect(given).toHaveLength(1)
+    expect(given[0]).toBe(finished)
+  })
+
+  test('a replacement answers replacement, never ok, and is not resumed again by a later run', async () => {
+    const h = fixture()
+    h.input.resume = async (): Promise<CoveredResumeDecision> => { h.calls.push('resume'); return COVERED_RESUME_REPLACEMENT }
+    expect(await h.run()).toBe(COVERED_RESUME_REPLACEMENT)
+    expect(COVERED_RESUME_REPLACEMENT).toBe('replacement')
+    expect(h.calls).toEqual(['get', 'pause', 'get', 'resume'])
+    expect(h.notices).toEqual([])
+  })
+
+  test('a deferral answers deferred and keeps the completed pause: the next run reads the row again and decides, with no second pause', async () => {
+    const h = fixture()
+    const decisions: CoveredResumeDecision[] = [COVERED_RESUME_DEFERRED, COVERED_RESUME_RESUMED]
+    h.input.resume = async () => { h.calls.push('resume'); return decisions.shift()! }
+    expect(await h.run()).toBe('deferred')
+    expect(await h.run()).toBe('ok')
+    expect(h.calls.filter(call => call === 'pause')).toHaveLength(1)
+    // the next run's own read and its fresh finished read, as after a definite create failure (CR1 above).
+    expect(h.calls).toEqual(['get', 'pause', 'get', 'resume', 'get', 'get', 'resume'])
+    expect([COVERED_RESUME_RESUMED, COVERED_RESUME_DEFERRED]).toEqual(['resumed', 'deferred'])
+  })
+
   test('missing binaryVersion never pauses', async () => {
     const h = fixture(); h.input.client.binaryVersion = undefined
     expect(await h.run()).toBe('restart-required')

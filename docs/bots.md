@@ -115,7 +115,7 @@ CSCB sends the composed persona prompt as `developer_instructions`, added to Cod
 
 Codex reads `AGENTS.md` itself, including the instruction file in its Agent Folder; CSCB does not pass, copy, generate or edit any Agent Instruction File. An `AGENTS.md` edit reaches Codex on cold resume. A CSCB Instructions edit reaches it only in its next fresh Conversation, because resume replays the stored `developer_instructions`, including any fallback. Reconnecting to an already running session is not a cold resume, and `fresh_system_prompt` applies only to Claude.
 
-Configure composition through the [persona prompt settings](configuration.md#persona-fields) and [confirm changes](reload.md#confirming-a-change). When new inline instructions must take effect, follow the [fresh-Conversation procedure](../skills/debug-slack-channel-bots/SKILL.md#the-personas-own-file); `clean_restart` alone can resume the existing Conversation.
+Use the [prompt settings](configuration.md#persona-fields) and [fresh-Conversation procedure](../skills/debug-slack-channel-bots/SKILL.md#the-personas-own-file) for inline instruction edits; `clean_restart` alone can resume the existing Conversation. For Agent-switch and `port`/`bind` effects, see [Reload's next-launch and server-wide timing](reload.md#when-next-launch-and-server-wide-changes-take-effect): `clean_restart <bot>` applies a confirmed Agent switch immediately, while listener changes need a server restart.
 
 ---
 

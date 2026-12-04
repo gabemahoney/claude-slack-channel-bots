@@ -24,12 +24,12 @@ import { withOutageDetection } from './outage-state.ts'
 import { ErrSpawnNotFound } from './agent-director-errors.ts'
 import { isAdErrorInstance } from './ad-error-class.ts'
 import { personaInstanceId, renderPersonaRef, resolveClaudeConfigDir, resolvePersonaAgentFolder } from './persona-identity.ts'
-import { agentProfileFor, type SupportedPersonaAgentFields } from './agent-profiles.ts'
+import { agentProfileFor, ROW_AGENT_DIFFERENT, type SupportedPersonaAgentFields } from './agent-profiles.ts'
 import { describeThrownValue } from './persona-connection-errors.ts'
 import { describeTranscriptReference, type TranscriptRowFields } from './session-transcript.ts'
 import { notifySafely, type PersonaNotify } from './persona-notifier.ts'
 // Import cycle with session-manager.ts: use these imports only inside functions, never at module top level.
-import { compareRowToPersona } from './session-manager.ts'
+import { AGENT_SWITCH_WHY, compareRowToPersona } from './session-manager.ts'
 
 // ---------------------------------------------------------------------------
 // Types
@@ -307,7 +307,10 @@ interface Layer2Effects {
  * Why the collision ladder will replace this row with a fresh spawn instead
  * of resuming it (the guards of `compareRowToPersona`), or undefined
  * when the row matches the persona. An Agent Folder with no real path
- * gives no `config_dir` verdict, so no mismatch.
+ * gives no `config_dir` verdict, so no mismatch. A row whose own `agent`
+ * names another Agent is replaced (`AGENT_SWITCH_WHY`); one whose Agent
+ * cannot be read gets no reason, since the ladder neither resumes nor
+ * replaces it.
  */
 function rowReplacementReason(
   row: GetResult,
@@ -320,6 +323,8 @@ function rowReplacementReason(
     return `row cwd=${row.cwd || '<none>'} differs from working_directory=${persona.working_directory}`
   }
   if (!cmp.tagPrompt) return 'row tag_prompt marker missing'
+  // the ladder's Agent step, before the comparisons that apply only to a matching Agent.
+  if (cmp.agentComparison.kind === ROW_AGENT_DIFFERENT) return AGENT_SWITCH_WHY
   if (cmp.configDirMatches === false) {
     const was = cmp.configDirLabel === undefined ? 'missing' : `was=${cmp.configDirLabel}`
     return `row config_dir label ${was}, now=${cmp.expectedConfigDirLabel}`

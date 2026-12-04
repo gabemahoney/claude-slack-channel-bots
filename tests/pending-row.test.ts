@@ -1,13 +1,15 @@
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 useImmediateTypingLifecycle()
 
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { AD_ERROR_CLASS_UNAVAILABLE, LAUNCH_TIMEOUT_FORM_CALL_TIMEOUT } from '../src/ad-error-class.ts'
-import { CODEX_PROFILE } from '../src/agent-profiles.ts'
+import { CLAUDE_PROFILE, CODEX_PROFILE, ROW_AGENT_MATCH } from '../src/agent-profiles.ts'
+import { PENDING_ROW_REASON_TAG_PROMPT_MISSING } from '../src/pending-row.ts'
+import { compareRowToPersona } from '../src/session-manager.ts'
 import { createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
 import { setSystemPromptPreparer } from '../src/session-manager.ts'
 import {
@@ -800,9 +802,12 @@ function rowComparison(overrides: Partial<RowPersonaComparison> = {}): RowPerson
     ...MATCHING,
     workingDirectoryResolved: true,
     tagPrompt: true,
+    agentComparison: { kind: ROW_AGENT_MATCH, configuredAgent: CLAUDE_PROFILE.agent },
     configDirLabel: 'the label',
     expectedConfigDirLabel: 'the label',
     startValuesDiffering: [],
+    mcpUrlApplies: false,
+    mcpUrlMatches: undefined,
     ...overrides,
   }
 }
@@ -840,6 +845,45 @@ describe('decidePendingRowCover never reads the Start Values a row comparison li
       expect([decide([MODEL_LABEL_KEY, EFFORT_LABEL_KEY]), decide([])]).toEqual([cover, cover])
     },
   )
+})
+
+// The pending adapter's Agent compatibility (Task 4's minimal change): a
+// confirmed-but-unlaunched Agent Switch, or an unreadable Row Agent, makes
+// the real comparison's Agent Folder fields inapplicable (undefined), which
+// the pending rule reads as neither an unresolved folder nor a config_dir
+// mismatch: the row is decided on cwd, the retired key and tag_prompt, so a
+// switch alone never holds, replaces or kills a pending row. The comparison is
+// the production one (`compareRowToPersona` through `pendingRowComparisonFor`),
+// over a row whose config_dir label is the other Agent's folder.
+describe('the pending adapter: an Agent Switch not yet launched, or an unreadable Row Agent, is no folder hold and no config_dir mismatch', () => {
+  const OTHER = { [CLAUDE_PROFILE.agent]: CODEX_PROFILE.agent, [CODEX_PROFILE.agent]: CLAUDE_PROFILE.agent } as const
+  let root: string | undefined
+  beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'pending-agent-')) })
+  afterEach(() => { if (root !== undefined) rmSync(root, { recursive: true, force: true }); root = undefined })
+
+  function realComparison(agent: typeof CLAUDE_PROFILE.agent | typeof CODEX_PROFILE.agent, rowAgent: unknown, labels: Record<string, string>): RowPersonaComparison {
+    if (root === undefined) throw new Error('pending comparison has no scratch root')
+    const persona = { agent, working_directory: root } as Parameters<typeof compareRowToPersona>[1]
+    // no Agent Folder exists under this home: a matching row's folder is unresolved.
+    return compareRowToPersona({ cwd: root, labels, agent: rowAgent }, persona, join(root, 'home'))
+  }
+
+  test.each(([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent] as const).flatMap(agent => [['the other Agent\'s row', OTHER[agent]], ['a row with no agent', undefined], ['a row whose agent is not a string', 7]].map(([label, rowAgent]) => [agent, label, rowAgent] as const)).flatMap(row => SITES.map(([site, flag]) => [...row, site, flag] as const)))(
+    'a %s Bot, %s (agent %p) carrying a foreign config_dir label, at %s: covered, as a launch in progress',
+    (agent, _label, rowAgent, _site, statusOnlySite) => {
+      const comparison = pendingRowComparisonFor(realComparison(agent, rowAgent, { tag_prompt: '1', config_dir: 'aaaaaaaaaaaa' }))
+      expect([comparison.configDirResolved, comparison.configDirMatches]).toEqual([undefined, undefined])
+      expect(decidePendingRowCover({ ...coverInput({ statusOnlySite }), comparison })).toEqual(COVERED)
+    },
+  )
+
+  test.each(SITES)('the controls at %s: a matching row with the same foreign label is a config_dir mismatch; a switch keeps cwd, retired-key and tag_prompt decisions', (_site, statusOnlySite) => {
+    expect(decidePendingRowCover({ ...coverInput({ statusOnlySite }), comparison: pendingRowComparisonFor(realComparison(CODEX_PROFILE.agent, CODEX_PROFILE.agent, { tag_prompt: '1', config_dir: 'aaaaaaaaaaaa' })) })).toEqual(notCovered(PENDING_ROW_REASON_CONFIG_DIR_MISMATCH))
+    const switched = pendingRowComparisonFor(realComparison(CLAUDE_PROFILE.agent, CODEX_PROFILE.agent, { config_dir: 'aaaaaaaaaaaa' }))
+    expect(decidePendingRowCover({ ...coverInput({ statusOnlySite }), comparison: switched })).toEqual(notCovered(PENDING_ROW_REASON_TAG_PROMPT_MISSING))
+    expect(decidePendingRowCover({ ...coverInput({ statusOnlySite, retired: RECORDED_UNMARKED }), comparison: switched })).toEqual(notCovered(PENDING_ROW_REASON_RETIRED_OLD_LIFE))
+    expect(decidePendingRowCover({ ...coverInput({ statusOnlySite }), comparison: { ...switched, cwdMatches: false } })).toEqual(notCovered(PENDING_ROW_REASON_CWD_MISMATCH))
+  })
 })
 
 // ---------------------------------------------------------------------------

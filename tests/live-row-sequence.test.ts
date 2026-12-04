@@ -45,9 +45,16 @@ import {
 } from '../src/kill-failure-alert.ts'
 import { KILL_RETRY_ALERT_NONE, KILL_RETRY_ALERT_ORDINARY, KILL_RETRY_END_SETTLED, KILL_RETRY_END_STOPPED, KILL_RETRY_SPACING_MS, KILL_RETRY_TRIES, type KillRetryResult } from '../src/kill-retry.ts'
 import {
+  agentSwitchFreshStartLine,
+  agentUnreadableDeferLine,
   createLiveRowSequenceStop,
   decideLiveRowLaunchKind,
   freshStartLine,
+  LIVE_ROW_LAUNCH_NONE,
+  LIVE_ROW_LAUNCH_REASON_AGENT_DIFFERS,
+  LIVE_ROW_LAUNCH_REASON_MCP_URL_DIFFERS,
+  LIVE_ROW_NOT_LAUNCHED_AGENT_UNREADABLE,
+  mcpUrlFreshStartLine,
   LIVE_ROW_ARM_COLLISION,
   LIVE_ROW_ARM_ENDED,
   LIVE_ROW_ARM_LOST_RACE,
@@ -155,7 +162,10 @@ import {
 } from '../src/persona-identity.ts'
 import { MAX_TIMER_DELAY_MS } from '../src/persona-retry-schedule.ts'
 import { OLD_LIFE_HOLD_CAUSE_START_SWEEP_KILL } from '../src/retired-keys.ts'
-import { _resetFindMissingMemo, _resetNow, _setNow,  isLaunchInFlight, launchSession, noteOldLifeRowRead, OLD_LIFE_ROW_READ_STATE, readPersonaRowState, ROW_REREAD_FINISHED, ROW_REREAD_LATCHED, ROW_REREAD_LIVE, ROW_REREAD_PENDING, ROW_REREAD_REFUSED, SEQUENCE_NOT_RESUMABLE_LATCHED_OUTCOME, SEQUENCE_NOT_RESUMABLE_LOST_RACE_OUTCOME, SEQUENCE_NOT_RESUMABLE_PENDING_OUTCOME, SPAWN_ACTION_FRESH_RETIRED, SPAWN_ACTION_RETRYING, spawnNotResumableLine, startLiveRowSequence, sweepDeadTmuxChannel, type PersonaRowReread, type SpawnPersonaResult } from '../src/session-manager.ts'
+import { CLAUDE_PROFILE, CODEX_PROFILE, agentProfileFor, type SupportedAgent } from '../src/agent-profiles.ts'
+import { createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
+import { BOT_MCP_URL_LABEL_KEY, botMcpUrl, botMcpUrlLabelValue } from '../src/bot-mcp-url.ts'
+import { _resetFindMissingMemo, _resetNow, _setNow, setSystemPromptPreparer, isLaunchInFlight, launchSession, noteOldLifeRowRead, OLD_LIFE_ROW_READ_STATE, readPersonaRowState, ROW_REREAD_FINISHED, ROW_REREAD_LATCHED, ROW_REREAD_LIVE, ROW_REREAD_PENDING, ROW_REREAD_REFUSED, SEQUENCE_NOT_RESUMABLE_LATCHED_OUTCOME, SEQUENCE_NOT_RESUMABLE_LOST_RACE_OUTCOME, SEQUENCE_NOT_RESUMABLE_PENDING_OUTCOME, SPAWN_ACTION_FRESH_RETIRED, SPAWN_ACTION_RETRYING, spawnNotResumableLine, startLiveRowSequence, sweepDeadTmuxChannel, type PersonaRowReread, type SpawnPersonaResult } from '../src/session-manager.ts'
 import {
   isInsideAttempt,
   runInAttempt,
@@ -1469,6 +1479,36 @@ describe('the launch kind: a resume only when every condition holds; a reuse wit
     if (input.persona === undefined) return
     expect(decideLiveRowLaunchKind({ ...input, persona: { ...input.persona, startValuesDiffering: [MODEL_LABEL_KEY, EFFORT_LABEL_KEY] } })).toEqual({ kind: LIVE_ROW_LAUNCH_REUSE, reason })
   })
+
+  // SR-4.6 at step 6: the Agent step comes after cwd and the row's
+  // `tag_prompt` marker and before every fact that applies only to a matching
+  // Agent; the Bot MCP URL is the last check before the resume.
+  const DIFFERS = { agentDiffers: { rowAgent: CLAUDE_PROFILE.agent, configuredAgent: CODEX_PROFILE.agent } } as const
+  const UNREADABLE = { agentUnreadable: true } as const
+  const LATER = { configDirMatches: false, startValuesDiffering: [MODEL_LABEL_KEY], mcpUrlDiffers: true } as const
+  const withFacts = (facts: object, input: LiveRowLaunchKindInput = RESUMABLE): LiveRowLaunchKindInput => ({ ...input, persona: { ...RESUMABLE.persona!, ...facts } })
+  const NONE = { kind: LIVE_ROW_LAUNCH_NONE, reason: LIVE_ROW_NOT_LAUNCHED_AGENT_UNREADABLE }
+  test.each<[string, LiveRowLaunchKindInput, object]>([
+    ['a different Agent', withFacts(DIFFERS), { kind: LIVE_ROW_LAUNCH_REUSE, reason: LIVE_ROW_LAUNCH_REASON_AGENT_DIFFERS }],
+    ['a different Agent before config_dir, Start Values and the URL', withFacts({ ...DIFFERS, ...LATER }), { kind: LIVE_ROW_LAUNCH_REUSE, reason: LIVE_ROW_LAUNCH_REASON_AGENT_DIFFERS }],
+    ['an unsupported Agent', withFacts({ agentDiffers: { rowAgent: undefined, configuredAgent: CLAUDE_PROFILE.agent } }), { kind: LIVE_ROW_LAUNCH_REUSE, reason: LIVE_ROW_LAUNCH_REASON_AGENT_DIFFERS }],
+    ['an unreadable Agent: no launch', withFacts(UNREADABLE), NONE],
+    ['an unreadable Agent before config_dir, Start Values and the URL', withFacts({ ...UNREADABLE, ...LATER }), NONE],
+    ['the Bot MCP URL alone', withFacts({ mcpUrlDiffers: true }), { kind: LIVE_ROW_LAUNCH_REUSE, reason: LIVE_ROW_LAUNCH_REASON_MCP_URL_DIFFERS }],
+    ['Start Values before the Bot MCP URL', withFacts({ startValuesDiffering: [EFFORT_LABEL_KEY], mcpUrlDiffers: true }), { kind: LIVE_ROW_LAUNCH_REUSE, reason: LIVE_ROW_LAUNCH_REASON_START_VALUES_DIFFER }],
+    ['config_dir before the Bot MCP URL', withFacts({ configDirMatches: false, mcpUrlDiffers: true }), { kind: LIVE_ROW_LAUNCH_REUSE, reason: LIVE_ROW_LAUNCH_REASON_CONFIG_DIR_MISMATCH }],
+    // the row's provenance marker keeps its reason and precedence over the Agent (CR2).
+    ['a missing tag_prompt marker before a different Agent', withFacts({ tagPromptMissing: true, ...DIFFERS }), { kind: LIVE_ROW_LAUNCH_REUSE, reason: LIVE_ROW_LAUNCH_REASON_CONFIG_DIR_MISMATCH }],
+    ['a missing tag_prompt marker before an unreadable Agent', withFacts({ tagPromptMissing: true, ...UNREADABLE }), { kind: LIVE_ROW_LAUNCH_REUSE, reason: LIVE_ROW_LAUNCH_REASON_CONFIG_DIR_MISMATCH }],
+    // every earlier reason keeps precedence over the Agent step.
+    ['a retired key before an unreadable Agent', withFacts(UNREADABLE, { ...RESUMABLE, retiredKey: true }), { kind: LIVE_ROW_LAUNCH_REUSE, reason: LIVE_ROW_LAUNCH_REASON_RETIRED_KEY }],
+    ['the conversation not kept before a different Agent', withFacts(DIFFERS, { ...RESUMABLE, keepsConversation: false }), { kind: LIVE_ROW_LAUNCH_REUSE, reason: LIVE_ROW_LAUNCH_REASON_NOT_KEPT }],
+    ['no session id before an unreadable Agent', withFacts(UNREADABLE, { ...RESUMABLE, row: {} }), { kind: LIVE_ROW_LAUNCH_REUSE, reason: LIVE_ROW_LAUNCH_REASON_NO_SESSION_ID }],
+    ['resume_enabled false before a different Agent', withFacts({ ...DIFFERS, resumeEnabled: false }), { kind: LIVE_ROW_LAUNCH_REUSE, reason: LIVE_ROW_LAUNCH_REASON_RESUME_DISABLED }],
+    ['a cwd mismatch before an unreadable Agent', withFacts({ ...UNREADABLE, cwdMatches: false }), { kind: LIVE_ROW_LAUNCH_REUSE, reason: LIVE_ROW_LAUNCH_REASON_CWD_MISMATCH }],
+  ])('the Agent and Bot MCP URL steps: %s', (_label, input, expected) => {
+    expect(decideLiveRowLaunchKind(input)).toEqual(expected as ReturnType<typeof decideLiveRowLaunchKind>)
+  })
 })
 
 describe('the launch: a resume when the row has a session id and P keeps its conversation, a reuse of the same id otherwise (step 6)', () => {
@@ -1858,6 +1898,180 @@ const REUSE_ENDS: ReadonlyArray<readonly [string, ReuseEnd]> = [
   ['fails with ErrTmuxSessionCreate, armed pending-only', launchFailure()],
   ['of an id with no row (step 3\'s get read none) fails with ErrTmuxSessionCreate, armed pending-only', launchFailure(true)],
 ]
+
+// ---------------------------------------------------------------------------
+// Step 6's Agent and Bot MCP URL reasons (SR-4.6, SR-4.8, SR-12.4): the final
+// row's own `agent` against P's, then, for a matching Agent whose profile
+// compares it, the Bot MCP URL label against the running server's. A
+// different Agent (supported or not) reuses within this sequence with one
+// switch line; an unreadable one makes no launch, with one defer line; the
+// URL reuses with one URL line. A starter that already chose replacement
+// logs none here. Expected lines come from the builders, pinned once below.
+// ---------------------------------------------------------------------------
+
+describe('the Agent Switch, unreadable-Agent and Bot MCP URL lines, pinned (the one literal block)', () => {
+  test('both supported directions, an unsupported Agent, the defer line, the URL line and step 6\'s reasons', () => {
+    const ref = renderPersonaRef('Ops Desk')
+    expect([
+      agentSwitchFreshStartLine(ref, 'claude', 'codex'),
+      agentSwitchFreshStartLine(ref, 'codex', 'claude'),
+      agentSwitchFreshStartLine(ref, undefined, 'codex'),
+      agentUnreadableDeferLine(ref),
+      mcpUrlFreshStartLine(ref),
+    ]).toEqual([
+      `[slack] spawnForPersona: ${ref} agent changed from "claude" to "codex" — not resuming; a fresh conversation starts and the earlier conversation is not resumed, even after switching back`,
+      `[slack] spawnForPersona: ${ref} agent changed from "codex" to "claude" — not resuming; a fresh conversation starts and the earlier conversation is not resumed, even after switching back`,
+      `[slack] spawnForPersona: ${ref} agent changed from an unsupported agent to "codex" — not resuming; a fresh conversation starts and the earlier conversation is not resumed, even after switching back`,
+      `[slack] spawnForPersona: ${ref} its row's agent could not be read — not resuming or replacing it; the Bot waits for a reading that names its agent`,
+      `[slack] spawnForPersona: ${ref} Bot MCP URL differs from what its conversation started with — not resuming; a fresh conversation starts and the old one is kept`,
+    ])
+    expect([LIVE_ROW_LAUNCH_REASON_AGENT_DIFFERS, LIVE_ROW_LAUNCH_REASON_MCP_URL_DIFFERS, LIVE_ROW_LAUNCH_NONE, LIVE_ROW_NOT_LAUNCHED_AGENT_UNREADABLE]).toEqual([
+      "the row's agent differs from the persona's",
+      "the row's Bot MCP URL label is missing or differs",
+      'none',
+      'agent-unreadable',
+    ])
+  })
+})
+
+describe('step 6\'s Agent and Bot MCP URL reasons, for a sequence that keeps the conversation', () => {
+  afterEach(() => setSystemPromptPreparer(undefined))
+
+  const OTHER: Record<SupportedAgent, SupportedAgent> = { [CLAUDE_PROFILE.agent]: CODEX_PROFILE.agent, [CODEX_PROFILE.agent]: CLAUDE_PROFILE.agent } as Record<SupportedAgent, SupportedAgent>
+  const UNSUPPORTED = 'cursor-STEP6-SENTINEL-41c'
+
+  /** P configured on `agent` (Q a Claude neighbour), with the production preparer a Codex launch needs. */
+  function buildOn(agent: SupportedAgent, values: StartValues = {}): { h: RecoveryHarness; p: string; q: string } {
+    const built = build({ personas: [{ agent, ...values }, {}] })
+    setSystemPromptPreparer(createLaunchPromptPreparer({ appliedConfig: () => built.h.config, stateDir: built.h.stateDir, removeLegacyReplyHooks: () => {}, log: (line) => built.h.errors.push(line) }))
+    return built
+  }
+
+  /** P's finished row holding a conversation, labelled as P's spawn wrote it (the Bot MCP URL label for a profile that compares it); `overrides` win. */
+  function conversationOf(h: RecoveryHarness, p: string, overrides: PersonaGetResultOverrides = {}): PersonaGetResultOverrides {
+    const persona = personaOf(h, p)
+    const url: Record<string, string> = agentProfileFor(persona.agent).mcpUrlChangeStartsNewConversation ? { [BOT_MCP_URL_LABEL_KEY]: botMcpUrlLabelValue(botMcpUrl(h.config)) } : {}
+    return { session_id: SESSION_ID, labels: { ...personaRow(h, p).labels, ...startLabelsOf(persona), ...url }, ...overrides }
+  }
+
+  async function runKeeping(h: RecoveryHarness, p: string, row: PersonaGetResultOverrides, keepsConversation = true): Promise<LiveRowSequenceOutcome> {
+    finishedAtRun1(h, p, row)
+    return h.runSequence(p, { lastReadState: LIVE, keepsConversation })
+  }
+
+  const ref = (p: string): string => `persona=${p}`
+  /** Every switch, defer and URL line logged for P, in order. */
+  const agentLines = (h: RecoveryHarness, p: string): string[] => {
+    const heads = [`[slack] spawnForPersona: ${ref(p)} agent changed from `, agentUnreadableDeferLine(ref(p)), mcpUrlFreshStartLine(ref(p))]
+    return capturedLines(h).filter((line) => heads.some((head) => line.startsWith(head)))
+  }
+
+  /** P's one reuse spawn names P's configured Agent and its template, with the reuse flag; no resume. */
+  function expectConfiguredReuse(h: RecoveryHarness, p: string): void {
+    const profile = agentProfileFor(personaOf(h, p).agent)
+    expect(h.stub.calls.spawnCalls).toEqual([expect.objectContaining({ instance_id: personaInstanceId(p), agent: profile.agent, template: profile.templateName, reuse_finished: true })])
+    expect(h.stub.calls.resumeCalls).toEqual([])
+  }
+
+  test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent])('a %s Bot over the other Agent\'s row with a session id: one reuse naming the Bot\'s Agent, one switch line immediately before the launch line; no resume, notice or count', async (agent) => {
+    const { h, p, q } = buildOn(agent)
+    const outcome = await runKeeping(h, p, conversationOf(h, p, { agent: OTHER[agent] }))
+    expect(outcome).toMatchObject({ kind: LIVE_ROW_OUTCOME_LAUNCHED, launchKind: LIVE_ROW_LAUNCH_REUSE, reason: LIVE_ROW_LAUNCH_REASON_AGENT_DIFFERS, result: { key: p, action: 'spawned' } })
+    expectConfiguredReuse(h, p)
+    const line = agentSwitchFreshStartLine(ref(p), OTHER[agent], agent)
+    expect(agentLines(h, p)).toEqual([line])
+    const launchLine = liveRowSequenceLaunchLine(ref(p), { kind: LIVE_ROW_LAUNCH_REUSE, reason: LIVE_ROW_LAUNCH_REASON_AGENT_DIFFERS })
+    expect(h.lines.slice(h.lines.indexOf(line), h.lines.indexOf(launchLine) + 1)).toEqual([line, launchLine])
+    expect(freshStartLinesIn(capturedLines(h), ref(p))).toEqual([])
+    expect([getFailureCount(p), h.notices, h.episodeNotices]).toEqual([0, [], []])
+    expect(personaCallCounts(h, q)).toEqual({})
+  })
+
+  test('an identifiable unsupported Row Agent differs: one reuse, the switch line naming "an unsupported agent"; its text never logged', async () => {
+    const { h, p } = buildOn(CLAUDE_PROFILE.agent)
+    const outcome = await runKeeping(h, p, conversationOf(h, p, { agent: UNSUPPORTED }))
+    expect(outcome).toMatchObject({ kind: LIVE_ROW_OUTCOME_LAUNCHED, launchKind: LIVE_ROW_LAUNCH_REUSE, reason: LIVE_ROW_LAUNCH_REASON_AGENT_DIFFERS })
+    expectConfiguredReuse(h, p)
+    expect(agentLines(h, p)).toEqual([agentSwitchFreshStartLine(ref(p), undefined, CLAUDE_PROFILE.agent)])
+    expect(capturedLines(h).filter((line) => line.includes(UNSUPPORTED))).toEqual([])
+  })
+
+  test.each<[string, SupportedAgent, PersonaGetResultOverrides]>([
+    ['a Claude Bot, the agent missing', CLAUDE_PROFILE.agent, { agent: undefined }],
+    ['a Codex Bot, the agent missing', CODEX_PROFILE.agent, { agent: undefined }],
+    ['a Claude Bot, the agent empty', CLAUDE_PROFILE.agent, { agent: '' }],
+    ['a Codex Bot, the agent not a string', CODEX_PROFILE.agent, { agent: 7 as unknown as string }],
+  ])('%s: no launch (agent-unreadable), one defer line; the matching control\'s calls without its launch; nothing counted, posted or launched', async (_label, agent, read) => {
+    const control = buildOn(agent)
+    const controlOrder = recordCallOrder(control.h)
+    expect(await runKeeping(control.h, control.p, conversationOf(control.h, control.p))).toMatchObject({ kind: LIVE_ROW_OUTCOME_LAUNCHED, launchKind: LIVE_ROW_LAUNCH_RESUME })
+    expect(controlOrder.at(-1)).toBe('resume')
+
+    const { h, p } = buildOn(agent)
+    const order = recordCallOrder(h)
+    const outcome = await runKeeping(h, p, conversationOf(h, p, read))
+    expect(outcome).toMatchObject({ kind: LIVE_ROW_OUTCOME_NOT_LAUNCHED, launchKind: LIVE_ROW_LAUNCH_NONE, notLaunched: LIVE_ROW_NOT_LAUNCHED_AGENT_UNREADABLE })
+    // the same reads as the sequence that resumes, without its launch: no call added.
+    expect(order).toEqual(controlOrder.slice(0, -1))
+    expect([h.stub.calls.spawnCalls, h.stub.calls.resumeCalls]).toEqual([[], []])
+    expect(agentLines(h, p)).toEqual([agentUnreadableDeferLine(ref(p))])
+    expect([getFailureCount(p), h.notices, h.episodeNotices, h.startupErrors()]).toEqual([0, [], [], []])
+  })
+
+  test.each<[string, (h: RecoveryHarness, p: string) => PersonaGetResultOverrides]>([
+    ['missing (a row from before the label)', (h, p) => { const { [BOT_MCP_URL_LABEL_KEY]: _url, ...labels } = conversationOf(h, p).labels!; return conversationOf(h, p, { labels }) }],
+    ['naming another port', (h, p) => conversationOf(h, p, { labels: { ...conversationOf(h, p).labels, [BOT_MCP_URL_LABEL_KEY]: botMcpUrlLabelValue(botMcpUrl({ ...h.config, port: h.config.port + 1 })) } })],
+  ])('a matching Codex row whose Bot MCP URL label is %s: one reuse naming Codex, one URL line before the launch line; no switch line', async (_label, row) => {
+    const { h, p } = buildOn(CODEX_PROFILE.agent)
+    const outcome = await runKeeping(h, p, row(h, p))
+    expect(outcome).toMatchObject({ kind: LIVE_ROW_OUTCOME_LAUNCHED, launchKind: LIVE_ROW_LAUNCH_REUSE, reason: LIVE_ROW_LAUNCH_REASON_MCP_URL_DIFFERS })
+    expectConfiguredReuse(h, p)
+    const line = mcpUrlFreshStartLine(ref(p))
+    const launchLine = liveRowSequenceLaunchLine(ref(p), { kind: LIVE_ROW_LAUNCH_REUSE, reason: LIVE_ROW_LAUNCH_REASON_MCP_URL_DIFFERS })
+    expect(agentLines(h, p)).toEqual([line])
+    expect(h.lines.slice(h.lines.indexOf(line), h.lines.indexOf(launchLine) + 1)).toEqual([line, launchLine])
+  })
+
+  // The projections carry the final row's own `agent` and the running URL:
+  // a matching row read through the sequence resumes.
+  test.each<[string, SupportedAgent, (h: RecoveryHarness, p: string) => PersonaGetResultOverrides]>([
+    ['a matching Codex row, its Bot MCP URL label equal', CODEX_PROFILE.agent, (h, p) => conversationOf(h, p)],
+    ['a matching Claude row with no Bot MCP URL label', CLAUDE_PROFILE.agent, (h, p) => conversationOf(h, p)],
+    ['a matching Claude row with a stray Bot MCP URL label', CLAUDE_PROFILE.agent, (h, p) => conversationOf(h, p, { labels: { ...conversationOf(h, p).labels, [BOT_MCP_URL_LABEL_KEY]: 'stray' } })],
+  ])('%s: resumed, with no switch, defer or URL line', async (_label, agent, row) => {
+    const { h, p } = buildOn(agent, { model: 'Kinkajou' })
+    const outcome = await runKeeping(h, p, row(h, p))
+    expect(outcome).toMatchObject({ kind: LIVE_ROW_OUTCOME_LAUNCHED, launchKind: LIVE_ROW_LAUNCH_RESUME, reason: LIVE_ROW_LAUNCH_REASON_KEEPS_CONVERSATION })
+    expect([h.stub.calls.resumeCalls, h.stub.calls.spawnCalls]).toEqual([[{ instance_id: personaInstanceId(p) }], []])
+    expect(agentLines(h, p)).toEqual([])
+  })
+
+  // Only step 6's own reason logs its line: a starter that already chose
+  // replacement (the conversation not kept) logged it there.
+  test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent])('a %s Bot\'s sequence that does not keep the conversation, over a switched row: one reuse for that reason, no switch line here', async (agent) => {
+    const { h, p } = buildOn(agent)
+    const outcome = await runKeeping(h, p, conversationOf(h, p, { agent: OTHER[agent] }), false)
+    expect(outcome).toMatchObject({ kind: LIVE_ROW_OUTCOME_LAUNCHED, launchKind: LIVE_ROW_LAUNCH_REUSE, reason: LIVE_ROW_LAUNCH_REASON_NOT_KEPT })
+    expectConfiguredReuse(h, p)
+    expect(agentLines(h, p)).toEqual([])
+  })
+
+  // CR2: a final row missing its `tag_prompt` marker keeps the reason and
+  // precedence it always had, before the Agent step: no switch or defer line.
+  test.each<[string, SupportedAgent, (h: RecoveryHarness, p: string) => PersonaGetResultOverrides]>([
+    ['a different Agent', CODEX_PROFILE.agent, (h, p) => ({ agent: CLAUDE_PROFILE.agent })],
+    ['an unreadable Agent', CLAUDE_PROFILE.agent, () => ({ agent: undefined })],
+    ['a matching Agent whose config_dir label differs', CLAUDE_PROFILE.agent, (h, p) => ({ labels: { ...conversationOf(h, p).labels, config_dir: 'aaaaaaaaaaaa' } })],
+  ])('a final row with no tag_prompt marker and %s: one reuse with the config_dir reason, no switch or defer line', async (_label, agent, extra) => {
+    const { h, p } = buildOn(agent)
+    const base = conversationOf(h, p, extra(h, p))
+    const { tag_prompt: _marker, ...labels } = base.labels!
+    const outcome = await runKeeping(h, p, { ...base, labels })
+    expect(outcome).toMatchObject({ kind: LIVE_ROW_OUTCOME_LAUNCHED, launchKind: LIVE_ROW_LAUNCH_REUSE, reason: LIVE_ROW_LAUNCH_REASON_CONFIG_DIR_MISMATCH })
+    expectConfiguredReuse(h, p)
+    expect(agentLines(h, p)).toEqual([])
+  })
+})
 
 describe('the launch\'s end: the outcome carries the launch\'s result, and the end line says whether it launched (step 6)', () => {
   test.each(Object.entries(LAUNCH_ACTION_SUCCEEDS))('a launch result %s is a success: %p', (action, succeeds) => {

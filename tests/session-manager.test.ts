@@ -1,6 +1,9 @@
 import { setPersonaEligibilityQuery, OWN_ROW_READ_SKIPPED, OWN_ROW_STATUS_SKIPPED } from '../src/session-manager.ts'
 import { isSupportedPersona } from '../src/config.ts'
-import { CLAUDE_PROFILE, CODEX_PROFILE } from '../src/agent-profiles.ts'
+import { CLAUDE_PROFILE, CODEX_PROFILE, ROW_AGENT_DIFFERENT, ROW_AGENT_MATCH, ROW_AGENT_UNREADABLE, agentProfileFor, type SupportedAgent } from '../src/agent-profiles.ts'
+import { AGENT_SWITCH_WHY, MCP_URL_DIFFER_WHY, REUSE_SWITCH_HISTORY_CLAUSE, foldRowReading, inspectPersonaUpgrade, mcpUrlDiffers, orderRowReadings, pendingRowComparisonFor, type BotMcpUrlComparisonContext } from '../src/session-manager.ts'
+import { agentSwitchFreshStartLine, agentUnreadableDeferLine, mcpUrlFreshStartLine } from '../src/live-row-sequence.ts'
+import { BOT_MCP_URL_LABEL_KEY, botMcpUrl, botMcpUrlLabelValue } from '../src/bot-mcp-url.ts'
 import { createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
 import { configDirHoldFailedLine, configDirUnresolvedDuringLaunchLine, undecidedPendingRowLine, latchRecheckConfigDirLine } from '../src/session-manager.ts'
 import { refusePersona } from './test-helpers/persona-config.ts'
@@ -16,7 +19,7 @@ import { DeliveryBudgetWait } from '../src/delivery-engine.ts'
 import { makeInputHoldFixture } from './test-helpers/ad-input-holds.ts'
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs'
 import { homedir, tmpdir } from 'os'
 import { join } from 'path'
 import { ENTER_DELAY_MS } from '../src/delivery-constants.ts'
@@ -1676,7 +1679,7 @@ describe('compareRowToPersona', () => {
     const f = compareFixture()
     const { rowCwd, personaWork } = build(f)
     const persona = { agent: CLAUDE_PROFILE.agent, working_directory: personaWork, claude_config_dir: f.config }
-    const row = { cwd: rowCwd, labels: { config_dir: personaConfigDirLabelValue(f.config, f.home) } }
+    const row = { cwd: rowCwd, labels: { config_dir: personaConfigDirLabelValue(f.config, f.home) }, agent: CLAUDE_PROFILE.agent }
     expect(compareRowToPersona(row, persona, f.home).cwdMatches).toBe(expected)
   })
 
@@ -1708,7 +1711,7 @@ describe('compareRowToPersona', () => {
     const { label, configDir } = build(f)
     const labels: Record<string, string> = { service: 'cscb', persona: 'C' }
     if (label !== undefined) labels['config_dir'] = label
-    const result = compareRowToPersona({ cwd: f.work, labels }, { agent: CLAUDE_PROFILE.agent, working_directory: f.work, claude_config_dir: configDir }, f.home)
+    const result = compareRowToPersona({ cwd: f.work, labels, agent: CLAUDE_PROFILE.agent }, { agent: CLAUDE_PROFILE.agent, working_directory: f.work, claude_config_dir: configDir }, f.home)
     expect(result.configDirMatches).toBe(expected)
     expect(result.configDirLabel).toBe(label)
     // The expected label is the one a spawn of the persona writes.
@@ -1742,11 +1745,11 @@ describe('compareRowToPersona', () => {
     const persona = { agent: CLAUDE_PROFILE.agent, working_directory: f.work, claude_config_dir: f.config }
     const labels = { service: 'cscb', persona: 'C', tag_prompt: '1', config_dir: personaConfigDirLabelValue(f.config, f.home) }
 
-    const result = compareRowToPersona({ cwd: f.work, labels: { ...labels, ...startLabelsOf(rowValues) } }, { ...persona, ...personaValues }, f.home)
+    const result = compareRowToPersona({ cwd: f.work, labels: { ...labels, ...startLabelsOf(rowValues) }, agent: CLAUDE_PROFILE.agent }, { ...persona, ...personaValues }, f.home)
 
     expect(result.startValuesDiffering).toEqual(expected)
     const { startValuesDiffering: _differing, ...rest } = result
-    const { startValuesDiffering: none, ...baseline } = compareRowToPersona({ cwd: f.work, labels }, persona, f.home)
+    const { startValuesDiffering: none, ...baseline } = compareRowToPersona({ cwd: f.work, labels, agent: CLAUDE_PROFILE.agent }, persona, f.home)
     expect([rest, none]).toEqual([baseline, []])
   })
 
@@ -1758,14 +1761,98 @@ describe('compareRowToPersona', () => {
     ['labels written with other values, stored arguments matching the persona', { model: 'Pangolin', effort: 'low' }, { model: 'Okapi', effort: 'high' }, [MODEL_LABEL_KEY, EFFORT_LABEL_KEY]],
   ])('Start Values come from the row\'s labels alone: %s', (_label, labelValues, argValues, expected) => {
     const f = compareFixture()
-    const row: Pick<GetResult, 'cwd' | 'labels' | 'agent_args'> = {
+    const row: Pick<GetResult, 'cwd' | 'labels' | 'agent_args' | 'agent'> = {
       cwd: f.work,
       labels: { service: 'cscb', persona: 'C', tag_prompt: '1', config_dir: personaConfigDirLabelValue(f.config, f.home), ...startLabelsOf(labelValues) },
       agent_args: [`${MODEL_ARG_PREFIX}${argValues.model}`, `${EFFORT_ARG_PREFIX}${argValues.effort}`],
+      agent: CLAUDE_PROFILE.agent,
     }
     const persona = { agent: CLAUDE_PROFILE.agent, working_directory: f.work, claude_config_dir: f.config, model: 'Okapi', effort: 'high' as const }
     expect(compareRowToPersona(row, persona, f.home).startValuesDiffering).toEqual(expected)
   })
+
+  // SR-4.6: the row's own `agent` decides before every comparison that
+  // applies only to a matching Agent. A different or unreadable Agent leaves
+  // config_dir, Start Values and the Bot MCP URL with no verdict (undefined,
+  // which is not a strict folder failure) and resolves no folder; cwd and
+  // tag_prompt are still compared. Hostile labels stand in for every
+  // match-only comparison.
+  type ComparedPersona = Parameters<typeof compareRowToPersona>[1]
+  const RUNNING: BotMcpUrlComparisonContext = { bind: '127.0.0.3', port: 4321 }
+  const HOSTILE_LABELS = { tag_prompt: '1', config_dir: 'hostile-config', model: 'hostile-model', effort: 'hostile-effort', [BOT_MCP_URL_LABEL_KEY]: 'hostile-url' }
+  function personaOn(agent: SupportedAgent, f: CompareFixture): ComparedPersona {
+    const folder = agentProfileFor(agent).agentFolder.settingKey
+    return { agent, working_directory: f.work, model: 'Quoll', effort: 'high', [folder]: f.config } as ComparedPersona
+  }
+  /** A folder file system recording every path it is asked about. */
+  function recordingFs(): { fs: Parameters<typeof compareRowToPersona>[4]; asked: string[] } {
+    const asked: string[] = []
+    return { asked, fs: { realpath: (path: string) => { asked.push(path); return realpathSync(path) }, lstat: (path: string) => { asked.push(path); return lstatSync(path) } } }
+  }
+
+  test.each<[string, unknown, SupportedAgent, string]>([
+    ['a Codex row for a Claude persona', CODEX_PROFILE.agent, CLAUDE_PROFILE.agent, ROW_AGENT_DIFFERENT],
+    ['a Claude row for a Codex persona', CLAUDE_PROFILE.agent, CODEX_PROFILE.agent, ROW_AGENT_DIFFERENT],
+    ['an unsupported row for a Codex persona', 'cursor-CMP-SENTINEL', CODEX_PROFILE.agent, ROW_AGENT_DIFFERENT],
+    ['a row with no agent, a Claude persona', undefined, CLAUDE_PROFILE.agent, ROW_AGENT_UNREADABLE],
+    ['a row whose agent is not a string, a Codex persona', 7, CODEX_PROFILE.agent, ROW_AGENT_UNREADABLE],
+  ])('Row Agent: %s gives no match-only verdict and resolves no folder; cwd and tag_prompt still compared', (_label, rowAgent, agent, kind) => {
+    const f = compareFixture()
+    const { fs, asked } = recordingFs()
+    const result = compareRowToPersona({ cwd: f.work, labels: HOSTILE_LABELS, agent: rowAgent }, personaOn(agent, f), f.home, undefined, fs, RUNNING)
+    expect(result).toEqual({
+      tagPrompt: true, cwdMatches: true, workingDirectoryResolved: true, cwdCheckDeferred: false,
+      agentComparison: expect.objectContaining({ kind, configuredAgent: agent }),
+      configDirLabel: 'hostile-config', configDirResolved: undefined, configDirMatches: undefined, expectedConfigDirLabel: undefined,
+      startValuesDiffering: undefined, mcpUrlApplies: false, mcpUrlMatches: undefined,
+    })
+    expect(asked).toEqual([])
+    expect(JSON.stringify(result)).not.toContain('cursor-CMP-SENTINEL')
+    // cwd and the marker are the row's own, whatever its Agent.
+    const { cwdMatches, tagPrompt } = compareRowToPersona({ cwd: fixtureSubdir('elsewhere'), labels: { config_dir: 'x' }, agent: rowAgent }, personaOn(agent, f), f.home, undefined, fs, RUNNING)
+    expect([cwdMatches, tagPrompt, asked]).toEqual([false, false, []])
+  })
+
+  test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent])('Row Agent: the matching %s row (the control) resolves the folder and gives every match-only verdict over the same hostile labels', (agent) => {
+    const f = compareFixture()
+    const { fs, asked } = recordingFs()
+    const result = compareRowToPersona({ cwd: f.work, labels: HOSTILE_LABELS, agent }, personaOn(agent, f), f.home, undefined, fs, RUNNING)
+    const participates = agentProfileFor(agent).mcpUrlChangeStartsNewConversation
+    expect(result).toMatchObject({
+      agentComparison: { kind: ROW_AGENT_MATCH, configuredAgent: agent },
+      configDirResolved: true, configDirMatches: false, startValuesDiffering: [MODEL_LABEL_KEY, EFFORT_LABEL_KEY],
+      mcpUrlApplies: participates, mcpUrlMatches: participates ? false : undefined,
+    })
+    expect(asked.length).toBeGreaterThan(0)
+    // an actual strict failure is false, never the inapplicable undefined.
+    const failing = { realpath: () => { throw Object.assign(new Error('gone'), { code: 'ENOENT' }) }, lstat: () => { throw Object.assign(new Error('gone'), { code: 'ENOENT' }) } }
+    expect(compareRowToPersona({ cwd: f.work, labels: HOSTILE_LABELS, agent }, personaOn(agent, f), f.home, undefined, failing, RUNNING).configDirResolved).toBe(false)
+  })
+
+  // SR-4.8/SR-12.4: only a matching Agent whose profile compares it gets a
+  // Bot MCP URL verdict, against the running settings the caller gives.
+  const urlLabel = (context: BotMcpUrlComparisonContext): string => botMcpUrlLabelValue(botMcpUrl(context))
+  test.each<[string, SupportedAgent, (labels: Record<string, string>) => Record<string, string>, BotMcpUrlComparisonContext | undefined, boolean, boolean | undefined, boolean]>([
+    // [label, persona Agent, row labels, running settings, applies, matches, keeps a resume from being made]
+    ['Codex, the label equal', CODEX_PROFILE.agent, (l) => ({ ...l, [BOT_MCP_URL_LABEL_KEY]: urlLabel(RUNNING) }), RUNNING, true, true, false],
+    ['Codex, the label missing (a row from before the label)', CODEX_PROFILE.agent, (l) => l, RUNNING, true, false, true],
+    ['Codex, the label for another port', CODEX_PROFILE.agent, (l) => ({ ...l, [BOT_MCP_URL_LABEL_KEY]: urlLabel({ ...RUNNING, port: RUNNING.port + 1 }) }), RUNNING, true, false, true],
+    ['Codex, the label for another bind', CODEX_PROFILE.agent, (l) => ({ ...l, [BOT_MCP_URL_LABEL_KEY]: urlLabel({ ...RUNNING, bind: '127.0.0.4' }) }), RUNNING, true, false, true],
+    ['Codex, no running settings given (no verdict never permits a resume)', CODEX_PROFILE.agent, (l) => ({ ...l, [BOT_MCP_URL_LABEL_KEY]: urlLabel(RUNNING) }), undefined, true, undefined, true],
+    ['Claude, no label', CLAUDE_PROFILE.agent, (l) => l, RUNNING, false, undefined, false],
+    ['Claude, a stray label', CLAUDE_PROFILE.agent, (l) => ({ ...l, [BOT_MCP_URL_LABEL_KEY]: 'stray' }), RUNNING, false, undefined, false],
+  ])('Bot MCP URL: %s', (_label, agent, labelsOf, running, applies, matches, differs) => {
+    const f = compareFixture()
+    const persona = personaOn(agent, f)
+    const labels = labelsOf({ tag_prompt: '1', config_dir: personaConfigDirLabelValue(f.config, f.home), ...startLabelsOf(persona) })
+    const result = compareRowToPersona({ cwd: f.work, labels, agent }, persona, f.home, undefined, undefined, running)
+    expect([result.mcpUrlApplies, result.mcpUrlMatches, mcpUrlDiffers(result)]).toEqual([applies, matches, differs])
+    expect([result.configDirMatches, result.startValuesDiffering]).toEqual([true, []])
+  })
+})
+
+test('the replace step\'s Agent and Bot MCP URL reasons, pinned', () => {
+  expect([AGENT_SWITCH_WHY, MCP_URL_DIFFER_WHY]).toEqual(["its agent differs from the persona's configured agent", 'its Bot MCP URL label is missing or differs'])
 })
 
 /** Calls captured by a collision-ladder stub (the cwd and config_dir guard blocks). */
@@ -1957,6 +2044,9 @@ function installResumeEntry(entry: ResumeEntry, row: CannedGetResult, calls: Lad
       cannedOk<StubSpawnResult>({ instance_id: `cscb_${key}` }),
     ],
     getResult: { ...row, state },
+    // a `get` reads the row as `status` does: the working row the sweep
+    // reconciled reads `missing` to the wait's provenance get too.
+    getFn: () => (state === 'working' && calls.findMissingCalls.length > 0 ? { ...row, state: 'missing' } : undefined),
     sendKeysError: state === 'waiting' ? errTmuxSendKeys() : undefined,
     findMissingResult: cannedFindMissing({ count: 1, ids: [`cscb_${key}`] }),
     statusFn: () =>
@@ -6163,7 +6253,7 @@ describe('compareRowToPersona and personaConfigDirLabelValue with an unresolvabl
     const { configDir, realpath, code } = build()
     const fs = realpath === undefined ? undefined : { realpath }
     // The label the lexical fallback would have computed and matched.
-    const row = { cwd: work, labels: { tag_prompt: '1', service: 'cscb', persona: 'C', config_dir: configDirLabelValue(configDir) } }
+    const row = { cwd: work, labels: { tag_prompt: '1', service: 'cscb', persona: 'C', config_dir: configDirLabelValue(configDir) }, agent: CLAUDE_PROFILE.agent }
 
     const result = compareRowToPersona(row, { agent: CLAUDE_PROFILE.agent, working_directory: work, claude_config_dir: configDir }, home, undefined, fs)
 
@@ -6171,12 +6261,15 @@ describe('compareRowToPersona and personaConfigDirLabelValue with an unresolvabl
       cwdMatches: true,
       workingDirectoryResolved: true,
       cwdCheckDeferred: false,
+      agentComparison: { kind: ROW_AGENT_MATCH, configuredAgent: CLAUDE_PROFILE.agent },
       configDirResolved: false,
       configDirMatches: undefined,
       configDirLabel: configDirLabelValue(configDir),
       expectedConfigDirLabel: undefined,
       tagPrompt: true,
       startValuesDiffering: [],
+      mcpUrlApplies: false,
+      mcpUrlMatches: undefined,
     })
     let thrown: unknown
     try {
@@ -6196,9 +6289,9 @@ describe('compareRowToPersona and personaConfigDirLabelValue with an unresolvabl
     for (const configDir of [existing, notYet]) {
       const label = personaConfigDirLabelValue(configDir, home)
       const persona = { agent: CLAUDE_PROFILE.agent, working_directory: work, claude_config_dir: configDir }
-      const matching = compareRowToPersona({ cwd: work, labels: { config_dir: label } }, persona, home)
+      const matching = compareRowToPersona({ cwd: work, labels: { config_dir: label }, agent: CLAUDE_PROFILE.agent }, persona, home)
       expect(matching).toMatchObject({ configDirResolved: true, configDirMatches: true, expectedConfigDirLabel: label })
-      const stale = compareRowToPersona({ cwd: work, labels: { config_dir: 'aaaaaaaaaaaa' } }, persona, home)
+      const stale = compareRowToPersona({ cwd: work, labels: { config_dir: 'aaaaaaaaaaaa' }, agent: CLAUDE_PROFILE.agent }, persona, home)
       expect(stale).toMatchObject({ configDirResolved: true, configDirMatches: false, expectedConfigDirLabel: label })
     }
   })
@@ -7256,6 +7349,8 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
     installStub({
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
       getResult: personaRow(cfg, 'c', { state: 'working' }),
+      // a `get` reads the row as `status` does once the sweep reconciled it.
+      getFn: () => (findMissingCalls.length >= 1 ? personaRow(cfg, 'c', { state: 'missing' }) : undefined),
       // Up-front sweep reconciles the frozen row; the first poll then sees `missing`,
       // so the loop's ended/missing branch returns dead-session before the deadline.
       findMissingCalls,
@@ -7887,7 +7982,9 @@ describe('waitForWaitingAndReconnect early-abort liveness verdict', () => {
     const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
     installStub({
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
-      getResult: personaRow(cfg, 'c', { state: 'working' }),
+      // the collision `get` reads the row working; later `get`s read it as `status` does.
+      getQueue: [cannedOk(personaRow(cfg, 'c', { state: 'working' }))],
+      getResult: personaRow(cfg, 'c', { state: 'missing' }),
       statusResult: { state: 'missing' } as import('agent-director').StatusResult,
       resumeCalls,
     })
@@ -11191,6 +11288,24 @@ function fastPolls(h: RecoveryHarness): void {
 }
 
 /**
+ * `fastPolls`, with every `get` of a persona's row after the first `skip`
+ * (the collision `get`'s) reading it `state`, as the poll's `status` does.
+ */
+function pollReadsRowAs(state: string, skip = 0): (h: RecoveryHarness) => void {
+  return (h) => {
+    fastPolls(h)
+    let gets = 0
+    h.script({
+      getFn: (params) => {
+        const persona = h.config.personas.find((x) => personaInstanceId(x.key) === params.instance_id)
+        if (persona === undefined || ++gets <= skip) return undefined
+        return cannedGetResult({ state }, persona, h.home)
+      },
+    })
+  }
+}
+
+/**
  * The working-row wait's deadline is its start: it makes no
  * poll, only its up-front sweep, the timeout sweep and the timeout `status`
  * read, at once.
@@ -12940,7 +13055,14 @@ const LATCH_RESUME_SITES: readonly LatchSite[] = [
     name: 'the resume after a working row\'s wait read it missing',
     verb: 'resume',
     setup: fastPolls,
-    script: (h, p, err) => ({ ...collided(h, p, { state: 'working' }), statusResult: cannedStatusResult({ state: 'missing' }), resumeError: err }),
+    // the collision `get` reads the row working; the wait's provenance `get` reads it as its `status` does.
+    script: (h, p, err) => ({
+      ...collided(h, p, { state: 'working' }),
+      getQueue: [cannedOk(cannedGetResult({ state: 'working' }, p, h.home))],
+      getResult: cannedGetResult({ state: 'missing' }, p, h.home),
+      statusResult: cannedStatusResult({ state: 'missing' }),
+      resumeError: err,
+    }),
     calls: ladderCallsOf({ spawn: 1, resume: 1 }),
     reads: { get: 2, status: 1 },
     lastRead: MISSING_READ,
@@ -16985,8 +17107,12 @@ describe('disconnected reconnect reconciles AD liveness despite a dialog hold', 
       sendKeysError: errDialogMaybeOpen(),
     })
     const finished = state === 'missing' || state === 'ended'
+    // a finished answer carries the Full Row that get returned.
     expect(await reconnectMcpWithCause(p, WAITING_READ)).toEqual(finished
-      ? { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_READ_FINISHED, finishedState: state }
+      ? { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_READ_FINISHED, finishedState: state,
+          row: harnessRow(h, harnessPersona(h, p), { state, launch_started_at: launchStartedAt }),
+          // with that get's span in the order of compared row reads.
+          rowSpan: { issued: expect.any(Number), returned: expect.any(Number) } }
       : { outcome: 'transient' })
     expect(ladderCallsMade(h)).toEqual(ladderCallsOf({ sendKeys: 1 }))
     expect(h.stub.calls.readPaneCalls).toEqual([])
@@ -17080,13 +17206,16 @@ describe('reconnectMcpWithCause makes one send-keys and decides its answer by cl
     expect(h.triggers).toEqual([])
   })
 
+  /** The reconnect's newest Full Row with its span, which a `dead-session` answer to its keystrokes carries. */
+  const RECONNECT_ROW = { row: expect.any(Object), rowSpan: { issued: expect.any(Number), returned: expect.any(Number) } }
+
   /** The answers that give `dead-session`, each with its cause and its line's builder. */
   const DEAD_CELLS: ReadonlyArray<readonly [string, () => Error, ReconnectResult, (ref: string, failure: string) => string]> = [
-    ['GONE (ErrTmuxSendKeys)', () => errTmuxSendKeys(), { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_TMUX_GONE }, reconnectGoneLine],
-    ['ErrSpawnNotInteractive (a finished row)', () => errSpawnNotInteractive('send-keys'), { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_NOT_INTERACTIVE }, reconnectNotInteractiveLine],
-    ['ErrSpawnNotInteractive (a leftover\'s session)', () => errSpawnNotInteractiveLeftover(), { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_NOT_INTERACTIVE }, reconnectNotInteractiveLine],
-    ['ErrSpawnNotInteractive (a pending row with no launch start)', () => errSpawnNotInteractiveNoLaunchStart(), { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_NOT_INTERACTIVE }, reconnectNotInteractiveLine],
-    ['ErrSpawnNotFound (no row)', () => errSpawnNotFound(), { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_ABSENT }, reconnectRowAbsentLine],
+    ['GONE (ErrTmuxSendKeys)', () => errTmuxSendKeys(), { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_TMUX_GONE, ...RECONNECT_ROW }, reconnectGoneLine],
+    ['ErrSpawnNotInteractive (a finished row)', () => errSpawnNotInteractive('send-keys'), { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_NOT_INTERACTIVE, ...RECONNECT_ROW }, reconnectNotInteractiveLine],
+    ['ErrSpawnNotInteractive (a leftover\'s session)', () => errSpawnNotInteractiveLeftover(), { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_NOT_INTERACTIVE, ...RECONNECT_ROW }, reconnectNotInteractiveLine],
+    ['ErrSpawnNotInteractive (a pending row with no launch start)', () => errSpawnNotInteractiveNoLaunchStart(), { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_NOT_INTERACTIVE, ...RECONNECT_ROW }, reconnectNotInteractiveLine],
+    ['ErrSpawnNotFound (no row)', () => errSpawnNotFound(), { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_ABSENT, ...RECONNECT_ROW }, reconnectRowAbsentLine],
   ]
 
   test.each(DEAD_CELLS)('%s: dead-session with its cause at once, after one send-keys: no tmux server start, no second try, no notice', async (_what, make, expected, line) => {
@@ -17376,14 +17505,16 @@ describe('dead evidence, the launch wait\'s dead-session cause and the verdict a
   // `ErrSpawnNotFound`, and `row-read-finished` with the state for a row read
   // `ended` or `missing`, at the poll or at the timeout read (the deadline at
   // the wait's start). The row reads' lines are their builders'.
-  const WAIT_DEAD_ENDS: ReadonlyArray<readonly [string, (h: RecoveryHarness) => void, RecoveryStubScript, { deadCause: DeadSessionCause; finishedState?: string }, ((ref: string) => string) | undefined]> = [
-    ['the wait\'s reconnect answers ErrTmuxSendKeys', fastPolls, { statusResult: cannedStatusResult({ state: 'waiting' }), sendKeysError: errTmuxSendKeys() }, { deadCause: DEAD_SESSION_CAUSE_TMUX_GONE }, undefined],
-    ['the wait\'s reconnect answers ErrSpawnNotInteractive', fastPolls, { statusResult: cannedStatusResult({ state: 'waiting' }), sendKeysError: errSpawnNotInteractive('send-keys') }, { deadCause: DEAD_SESSION_CAUSE_ROW_NOT_INTERACTIVE }, undefined],
-    ['the wait\'s reconnect answers ErrSpawnNotFound', fastPolls, { statusResult: cannedStatusResult({ state: 'waiting' }), sendKeysError: errSpawnNotFound() }, { deadCause: DEAD_SESSION_CAUSE_ROW_ABSENT }, undefined],
+  const WAIT_DEAD_ENDS: ReadonlyArray<readonly [string, (h: RecoveryHarness) => void, RecoveryStubScript, { deadCause: DeadSessionCause; finishedState?: string; row?: GetResult; rowSpan?: { readonly issued: number; readonly returned: number } }, ((ref: string) => string) | undefined]> = [
+    // the reconnect's newest Full Row, which its answer carries, is the end's newest.
+    ['the wait\'s reconnect answers ErrTmuxSendKeys', fastPolls, { statusResult: cannedStatusResult({ state: 'waiting' }), sendKeysError: errTmuxSendKeys() }, { deadCause: DEAD_SESSION_CAUSE_TMUX_GONE, row: expect.any(Object), rowSpan: { issued: expect.any(Number), returned: expect.any(Number) } }, undefined],
+    ['the wait\'s reconnect answers ErrSpawnNotInteractive', fastPolls, { statusResult: cannedStatusResult({ state: 'waiting' }), sendKeysError: errSpawnNotInteractive('send-keys') }, { deadCause: DEAD_SESSION_CAUSE_ROW_NOT_INTERACTIVE, row: expect.any(Object), rowSpan: { issued: expect.any(Number), returned: expect.any(Number) } }, undefined],
+    ['the wait\'s reconnect answers ErrSpawnNotFound', fastPolls, { statusResult: cannedStatusResult({ state: 'waiting' }), sendKeysError: errSpawnNotFound() }, { deadCause: DEAD_SESSION_CAUSE_ROW_ABSENT, row: expect.any(Object), rowSpan: { issued: expect.any(Number), returned: expect.any(Number) } }, undefined],
     ['the poll\'s status answers ErrSpawnNotFound', fastPolls, { statusError: errSpawnNotFound() }, { deadCause: DEAD_SESSION_CAUSE_ROW_ABSENT }, (ref) => waitRowAbsentLine(ref)],
     ['the timeout read answers ErrSpawnNotFound', deadlineAtStart, { statusError: errSpawnNotFound() }, { deadCause: DEAD_SESSION_CAUSE_ROW_ABSENT }, (ref) => waitRowAbsentLine(ref, 0)],
     ...[...AGENT_DIRECTOR_DEAD_STATES].flatMap((state) => [
-      [`the poll reads ${state}`, fastPolls, { statusResult: cannedStatusResult({ state }) }, { deadCause: DEAD_SESSION_CAUSE_ROW_READ_FINISHED, finishedState: state }, (ref: string) => waitRowFinishedLine(ref, state)] as const,
+      // the poll's provenance get (its tag check) returned a Full Row, which the end carries.
+      [`the poll reads ${state}`, pollReadsRowAs(state), { statusResult: cannedStatusResult({ state }) }, { deadCause: DEAD_SESSION_CAUSE_ROW_READ_FINISHED, finishedState: state, row: expect.any(Object), rowSpan: { issued: expect.any(Number), returned: expect.any(Number) } }, (ref: string) => waitRowFinishedLine(ref, state)] as const,
       [`the timeout read reads ${state}`, deadlineAtStart, { statusResult: cannedStatusResult({ state }) }, { deadCause: DEAD_SESSION_CAUSE_ROW_READ_FINISHED, finishedState: state }, (ref: string) => waitRowFinishedLine(ref, state, 0)] as const,
     ]),
   ]
@@ -17557,7 +17688,7 @@ describe('the ladder\'s waiting and working branches map the reconnect\'s answer
   // run before the resume, as for the reconnect's causes above.
   const WAIT_ROW_READS: ReadonlyArray<readonly [string, (h: RecoveryHarness) => void, RecoveryStubScript, DeadSessionCause]> = [
     ['the poll\'s status answers ErrSpawnNotFound', fastPolls, { statusError: errSpawnNotFound() }, DEAD_SESSION_CAUSE_ROW_ABSENT],
-    ...[...AGENT_DIRECTOR_DEAD_STATES].map((state) => [`the poll reads ${state}`, fastPolls, { statusResult: cannedStatusResult({ state }) }, DEAD_SESSION_CAUSE_ROW_READ_FINISHED] as const),
+    ...[...AGENT_DIRECTOR_DEAD_STATES].map((state) => [`the poll reads ${state}`, pollReadsRowAs(state, 1), { statusResult: cannedStatusResult({ state }) }, DEAD_SESSION_CAUSE_ROW_READ_FINISHED] as const),
     ['the timeout read answers ErrSpawnNotFound', deadlineAtStart, { statusError: errSpawnNotFound() }, DEAD_SESSION_CAUSE_ROW_ABSENT],
     ...[...AGENT_DIRECTOR_DEAD_STATES].map((state) => [`the timeout read reads ${state}`, deadlineAtStart, { statusResult: cannedStatusResult({ state }) }, DEAD_SESSION_CAUSE_ROW_READ_FINISHED] as const),
   ]
@@ -20618,7 +20749,8 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
     const persona = harnessPersona(h, p)
     h.script({
       spawnQueue: [collides()],
-      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, relabelledRow(h, persona, 'waiting'))), cannedOk<GetResult>(harnessRow(h, persona, relabelledRow(h, persona, 'waiting'))), cannedOk<GetResult>(harnessRow(h, persona, relabelledRow(h, persona, 'waiting'))), endedOf(h, p)],
+      // the get after the run reads the same life ended, its labels as they were.
+      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, relabelledRow(h, persona, 'waiting'))), cannedOk<GetResult>(harnessRow(h, persona, relabelledRow(h, persona, 'waiting'))), cannedOk<GetResult>(harnessRow(h, persona, relabelledRow(h, persona, 'waiting'))), cannedOk<GetResult>(harnessRow(h, persona, { ...ENDED_WITH_SESSION, labels: relabelledRow(h, persona, 'waiting').labels }))],
       sendKeysError: errTmuxSendKeys(),
       findMissingResult: listing(p, 'unverified_ids'),
     })
@@ -25827,7 +25959,7 @@ describe('covered production reconnect and compatibility fallback', () => {
 
 describe('b.r6d covered reconnect factory E6 seam', () => {
   async function fixture(enabled?: boolean) {
-    const { createCoveredReconnect, buildCoveredRestartNotice } = await import('../src/covered-delivery.ts')
+    const { createCoveredReconnect, buildCoveredRestartNotice, COVERED_RESUME_RESUMED } = await import('../src/covered-delivery.ts')
     const row = cannedGetResult({ instance_id: 'cscb_test', busy_send: 'covered' })
     const calls: string[] = [], logs: string[] = [], notices: string[] = []
     let current: GetResult | undefined = row, ready = true, pauseError: Error | undefined
@@ -25835,7 +25967,7 @@ describe('b.r6d covered reconnect factory E6 seam', () => {
     const input = { key: 'test', row, client: makeStubClient({ binaryVersion: COVERED_AD_VERSION }), ready: () => ready,
       readRow: async () => { calls.push('get'); return current },
       pause: async () => { calls.push('pause'); if (pauseError) throw pauseError; current = { ...row, state: 'ended' } },
-      resume: async () => { calls.push('resume') },
+      resume: async (): Promise<import('../src/covered-delivery.ts').CoveredResumeDecision> => { calls.push('resume'); return COVERED_RESUME_RESUMED },
       log: (line: string) => logs.push(line), notify: (text: string) => notices.push(text),
     }
     return { input, calls, logs, notices, factory: run, notice: buildCoveredRestartNotice({ key: input.key }), run: () => run(input),
@@ -25943,7 +26075,7 @@ describe('b.r6d covered reconnect factory E6 seam', () => {
     const h = await fixture(true)
     const session = h.input.row.session_id
     h.input.pause = async () => { h.calls.push('pause'); h.row({ ...h.input.row, state }) }
-    h.input.resume = async () => { h.calls.push('resume'); expect((await h.input.readRow())?.session_id).toBe(session) }
+    h.input.resume = async () => { h.calls.push('resume'); expect((await h.input.readRow())?.session_id).toBe(session); return 'resumed' }
     expect(await h.run()).toBe('ok')
     expect(h.calls).toEqual(['get', 'pause', 'get', 'resume', 'get'])
     expect(h.notices).toEqual([])
@@ -26099,5 +26231,2103 @@ describe('profile setting keys through launch, pending and latch guards', () => 
     expect([h.stub.calls.spawnCalls, h.stub.calls.resumeCalls, h.stub.calls.killCalls, h.stub.calls.getCalls]).toEqual([[], [], [], []])
     expect(personaCallCounts(h, b)).toEqual({})
     expect(getFailureCount(p)).toBe(0)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// SR-4.6, SR-4.8, SR-12.4 and SR-17.1 at each Resume Decision, on the
+// recovery harness, in both switch directions. The row's own `agent` is
+// compared after resume_enabled, the retired key and tag_prompt and before
+// config_dir, Start Values and the Bot MCP URL: a different Agent (supported
+// or not) logs one switch line and is replaced (`AGENT_SWITCH_WHY`) through
+// the site's ordinary replacement, whose reuse names the Bot's configured
+// Agent; an unreadable Agent logs one defer line and takes the site's
+// existing deferred or retry answer with no added call; an absent row keeps
+// its fallback. Expected lines come from the builders (pinned in
+// tests/live-row-sequence.test.ts) and reasons from the exported constants.
+// ---------------------------------------------------------------------------
+
+const BOTH_AGENTS: SupportedAgent[] = [CLAUDE_PROFILE.agent, CODEX_PROFILE.agent]
+const OTHER_AGENT = { [CLAUDE_PROFILE.agent]: CODEX_PROFILE.agent, [CODEX_PROFILE.agent]: CLAUDE_PROFILE.agent } as Record<SupportedAgent, SupportedAgent>
+const UNSUPPORTED_ROW_AGENT = 'cursor-LADDER-SENTINEL-9d2'
+/** The unreadable Row Agents: absent, empty, not a string. */
+const UNREADABLE_READS: ReadonlyArray<readonly [string, PersonaGetResultOverrides]> = [
+  ['no agent', { agent: undefined }],
+  ['an empty agent', { agent: '' }],
+  ['an agent that is not a string', { agent: 7 as unknown as string }],
+]
+
+/** A recovery harness with P on `agent` (B a Claude neighbour); `values` are P's Start Values. */
+function agentCase(agent: SupportedAgent, options: RecoveryHarnessOptions = {}, values: Pick<Persona, 'model' | 'effort'> = {}): { h: RecoveryHarness; p: string; b: string; ref: string } {
+  const { h, p, b } = buildRecoveryCase({ ...options, personas: [{ agent, ...values } as NonNullable<RecoveryHarnessOptions['personas']>[number], {}] })
+  return { h, p, b, ref: renderPersonaRef(p, p) }
+}
+
+/**
+ * P's row as P's spawn wrote it: its labels and Start Labels and, for a
+ * profile that compares it, the running server's Bot MCP URL label; ended
+ * with a session id unless `overrides` say otherwise.
+ */
+function asSpawned(h: RecoveryHarness, p: string, overrides: PersonaGetResultOverrides = {}): PersonaGetResultOverrides {
+  const persona = harnessPersona(h, p)
+  const url: Record<string, string> = agentProfileFor(persona.agent).mcpUrlChangeStartsNewConversation ? { [BOT_MCP_URL_LABEL_KEY]: botMcpUrlLabelValue(botMcpUrl(h.config)) } : {}
+  return { ...ENDED_WITH_SESSION, labels: { ...harnessRow(h, persona, {}).labels, ...startLabelsOf(persona), ...url }, ...overrides }
+}
+
+/** `asSpawned`'s row with `drop` removed from its labels. */
+function withoutLabel(h: RecoveryHarness, p: string, drop: string, overrides: PersonaGetResultOverrides = {}): PersonaGetResultOverrides {
+  const { [drop]: _dropped, ...labels } = asSpawned(h, p).labels!
+  return asSpawned(h, p, { ...overrides, labels })
+}
+
+/** Every switch, defer and Bot MCP URL line logged for `ref`, in order. */
+function agentStepLines(h: RecoveryHarness, ref: string): string[] {
+  const heads = [`[slack] spawnForPersona: ${ref} agent changed from `, agentUnreadableDeferLine(ref), mcpUrlFreshStartLine(ref)]
+  return [...h.errors, ...h.lines].filter((line) => heads.some((head) => line.startsWith(head)))
+}
+
+/** The replace step's lines for `ref` naming `why`. */
+function replacingLines(h: RecoveryHarness, ref: string, why: string): string[] {
+  return h.errors.filter((line) => line.startsWith(`[slack] spawnForPersona: replacing the row of ${ref} (${why}; `))
+}
+
+/** P's reuse spawns, `count` of them: each names P's configured Agent and its template, with the reuse flag. */
+function expectConfiguredReuses(h: RecoveryHarness, p: string, count = 1): void {
+  const profile = agentProfileFor(harnessPersona(h, p).agent)
+  expect(h.reuseSpawns()).toEqual(Array.from({ length: count }, () => expect.objectContaining({ instance_id: personaInstanceId(p), agent: profile.agent, template: profile.templateName, reuse_finished: true })))
+}
+
+/** The reuse success lines for `ref`. */
+function reuseSuccessLines(h: RecoveryHarness, ref: string): string[] {
+  return h.errors.filter((line) => line.startsWith(`[slack] reuseSpawnForPersona: reuse-spawned ${ref} `))
+}
+
+/** The reuse success line for `ref`'s instance, ending in `clause`. */
+function reuseSuccessLine(ref: string, p: string, clause: string): string {
+  return `[slack] reuseSpawnForPersona: reuse-spawned ${ref} instanceId=${personaInstanceId(p)} — a fresh conversation on its own id; ${clause}`
+}
+
+/** Whether `line` uses the same-Agent history wording (the matched profile's life kept), never the switch clause. */
+function sameAgentWording(line: string | undefined): boolean {
+  return line !== undefined && !line.includes(REUSE_SWITCH_HISTORY_CLAUSE) && line.endsWith(' row retains its AD life and prior sessions')
+}
+
+/** The launch and read calls of `order`. */
+const launchAndReads = (order: readonly string[]): string[] => order.filter((verb) => LAUNCH_AND_READ_VERBS.has(verb))
+
+/** Nothing counted, posted or reported for P, and nothing armed but, after a successful launch (`launched`), its ordinary pending-only watch. */
+function expectNothingCounted(h: RecoveryHarness, p: string, launched = false): void {
+  expect([getFailureCount(p), h.triggers.filter((t) => t.key === p), h.notices, h.episodeNotices, h.startupErrors()]).toEqual([0, launched ? [pendingRowTrigger(p)] : [], [], [], []])
+}
+
+describe('the Agent step at the collision ladder\'s resume site (start and restart launches), both directions', () => {
+  afterEach(() => {
+    expectNoDeleteOrIncludeFinished(recoveryHarness)
+    recoveryAfterEach()
+  })
+
+  test.each(BOTH_AGENTS.flatMap((agent) => [[agent, 'with a session id', ROW_SESSION_ID], [agent, 'with no session id', '']] as const))('a %s Bot, its collision get reading the other Agent\'s ended row %s: one switch line, then one reuse spawn naming the Bot\'s Agent; no resume and no session-id exemption', async (agent, _label, session) => {
+    const { h, p, b, ref } = agentCase(agent)
+    h.script(collided(h, harnessPersona(h, p), asSpawned(h, p, { agent: OTHER_AGENT[agent], session_id: session })))
+    const order = recordCallOrder(h)
+
+    expect(await h.launch(p)).toStrictEqual({ key: p, action: 'spawned' })
+
+    expect(launchAndReads(order)).toEqual(['spawn', 'get', 'spawn'])
+    expectConfiguredReuses(h, p)
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    const line = agentSwitchFreshStartLine(ref, OTHER_AGENT[agent], agent)
+    expect(agentStepLines(h, ref)).toEqual([line])
+    const replacing = replacingLines(h, ref, AGENT_SWITCH_WHY)
+    expect(replacing).toHaveLength(1)
+    expect(h.errors.indexOf(line)).toBeLessThan(h.errors.indexOf(replacing[0]!))
+    expect(reuseSuccessLines(h, ref)).toEqual([reuseSuccessLine(ref, p, REUSE_SWITCH_HISTORY_CLAUSE)])
+    expectNothingCounted(h, p, true)
+    expect(personaCallCounts(h, b)).toEqual({})
+  })
+
+  test.each(BOTH_AGENTS)('a %s Bot, the restart path\'s launch (launchSession) over the other Agent\'s ended row: the same one switch line and one reuse naming the Bot\'s Agent', async (agent) => {
+    const { h, p, ref } = agentCase(agent)
+    h.script(collided(h, harnessPersona(h, p), asSpawned(h, p, { agent: OTHER_AGENT[agent] })))
+    const order = recordCallOrder(h)
+
+    expect(await launchSession(p, h.config)).toBe(true)
+
+    expect(launchAndReads(order)).toEqual(['spawn', 'get', 'spawn'])
+    expectConfiguredReuses(h, p)
+    expect([h.stub.calls.resumeCalls, agentStepLines(h, ref)]).toEqual([[], [agentSwitchFreshStartLine(ref, OTHER_AGENT[agent], agent)]])
+  })
+
+  test('an identifiable unsupported Row Agent is a proven difference: replaced, its line naming "an unsupported agent"; the row\'s text never logged', async () => {
+    const { h, p, ref } = agentCase(CODEX_PROFILE.agent)
+    h.script(collided(h, harnessPersona(h, p), asSpawned(h, p, { agent: UNSUPPORTED_ROW_AGENT })))
+
+    expect(await h.launch(p)).toStrictEqual({ key: p, action: 'spawned' })
+
+    expectConfiguredReuses(h, p)
+    expect(agentStepLines(h, ref)).toEqual([agentSwitchFreshStartLine(ref, undefined, CODEX_PROFILE.agent)])
+    expect(replacingLines(h, ref, AGENT_SWITCH_WHY)).toHaveLength(1)
+    expect([...h.errors, ...h.lines].filter((line) => line.includes(UNSUPPORTED_ROW_AGENT))).toEqual([])
+  })
+
+  test.each(BOTH_AGENTS.flatMap((agent) => UNREADABLE_READS.map(([label, read]) => [agent, label, read] as const)))('a %s Bot, its collision get reading an ended row with %s: deferred, one defer line; no resume, replacement, timer, count or notice', async (agent, _label, read) => {
+    const { h, p, ref } = agentCase(agent)
+    h.script(collided(h, harnessPersona(h, p), asSpawned(h, p, read)))
+    const order = recordCallOrder(h)
+
+    expect(await h.launch(p)).toStrictEqual({ key: p, action: 'deferred' })
+
+    expect(launchAndReads(order)).toEqual(['spawn', 'get'])
+    expect([h.stub.calls.resumeCalls, h.reuseSpawns()]).toEqual([[], []])
+    expect(agentStepLines(h, ref)).toEqual([agentUnreadableDeferLine(ref)])
+    expectNothingCounted(h, p)
+    expect([h.controller.isArmed(p), h.sequenceRunning(p)]).toEqual([false, false])
+  })
+
+  test.each(BOTH_AGENTS)('a %s Bot whose collision get finds no row keeps its plain spawn: no Agent step line (no row is not an unreadable row)', async (agent) => {
+    const { h, p, ref } = agentCase(agent)
+    h.script({ spawnQueue: [cannedErr(errInstanceIdCollision())], getError: errSpawnNotFound() })
+    const order = recordCallOrder(h)
+
+    expect(await h.launch(p)).toStrictEqual({ key: p, action: 'spawned' })
+
+    expect(launchAndReads(order)).toEqual(['spawn', 'get', 'spawn'])
+    expect([h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[], []])
+  })
+
+  // Earlier rungs keep precedence and log no switch line; the Agent step
+  // decides before config_dir, Start Values and the Bot MCP URL, none of
+  // which is evaluated or logged for a different Agent.
+  const EARLIER_RUNGS: ReadonlyArray<readonly [string, (h: RecoveryHarness) => void, (h: RecoveryHarness, p: string, agent: SupportedAgent) => PersonaGetResultOverrides]> = [
+    ['resume_enabled false', noResume, (h, p, agent) => asSpawned(h, p, { agent: OTHER_AGENT[agent] })],
+    ['its tag_prompt marker missing', () => {}, (h, p, agent) => withoutLabel(h, p, 'tag_prompt', { agent: OTHER_AGENT[agent] })],
+  ]
+  test.each(BOTH_AGENTS.flatMap((agent) => EARLIER_RUNGS.map(([label, setup, row]) => [agent, label, setup, row] as const)))('a %s Bot over the other Agent\'s ended row, %s: that rung replaces the row, with no switch line', async (agent, _label, setup, row) => {
+    const { h, p, ref } = agentCase(agent)
+    setup(h)
+    h.script(collided(h, harnessPersona(h, p), row(h, p, agent)))
+
+    expect(await h.launch(p)).toStrictEqual({ key: p, action: 'spawned' })
+
+    expectConfiguredReuses(h, p)
+    expect([h.stub.calls.resumeCalls, agentStepLines(h, ref), replacingLines(h, ref, AGENT_SWITCH_WHY)]).toEqual([[], [], []])
+  })
+
+  const LATER_RUNGS: ReadonlyArray<readonly [string, (h: RecoveryHarness, p: string, agent: SupportedAgent) => PersonaGetResultOverrides]> = [
+    ['a config_dir label from another folder', (h, p, agent) => asSpawned(h, p, { agent: OTHER_AGENT[agent], labels: { ...asSpawned(h, p).labels, config_dir: personaConfigDirLabelValue(h.stateDir, h.home) } })],
+    ['Start Labels that differ from P\'s', (h, p, agent) => asSpawned(h, p, { agent: OTHER_AGENT[agent], labels: { ...asSpawned(h, p).labels, ...startLabelsOf({ model: 'Tayra', effort: 'low' }) } })],
+    ['no Bot MCP URL label', (h, p, agent) => withoutLabel(h, p, BOT_MCP_URL_LABEL_KEY, { agent: OTHER_AGENT[agent] })],
+  ]
+  test.each(BOTH_AGENTS.flatMap((agent) => LATER_RUNGS.map(([label, row]) => [agent, label, row] as const)))('a %s Bot over the other Agent\'s ended row with %s: the Agent step decides first, with only the switch line', async (agent, _label, row) => {
+    const { h, p, ref } = agentCase(agent, {}, { model: 'Solenodon' })
+    h.script(collided(h, harnessPersona(h, p), row(h, p, agent)))
+
+    expect(await h.launch(p)).toStrictEqual({ key: p, action: 'spawned' })
+
+    expectConfiguredReuses(h, p)
+    expect(agentStepLines(h, ref)).toEqual([agentSwitchFreshStartLine(ref, OTHER_AGENT[agent], agent)])
+    expect(replacingLines(h, ref, AGENT_SWITCH_WHY)).toHaveLength(1)
+    expect(freshStartLinesIn([...h.errors, ...h.lines], ref)).toEqual([])
+    expect(h.errors.filter((line) => line.includes('config_dir label') || line.includes(START_VALUES_DIFFER_WHY) || line.includes(MCP_URL_DIFFER_WHY))).toEqual([])
+    expect([...h.errors, ...h.lines].filter((line) => /Solenodon|Tayra/.test(line))).toEqual([])
+  })
+
+  // The Bot MCP URL step: only a matching Agent whose profile compares it,
+  // after Start Values, whatever the session id; its own reason and line.
+  test.each<[string, (h: RecoveryHarness, p: string) => PersonaGetResultOverrides]>([
+    ['missing, with a session id', (h, p) => withoutLabel(h, p, BOT_MCP_URL_LABEL_KEY)],
+    ['missing, with no session id (no exemption)', (h, p) => withoutLabel(h, p, BOT_MCP_URL_LABEL_KEY, { session_id: '' })],
+    ['written for another port', (h, p) => asSpawned(h, p, { labels: { ...asSpawned(h, p).labels, [BOT_MCP_URL_LABEL_KEY]: botMcpUrlLabelValue(botMcpUrl({ ...h.config, port: h.config.port + 1 })) } })],
+  ])('a Codex Bot, its matching ended row\'s Bot MCP URL label %s: one URL line, then one reuse naming Codex with the URL reason; no resume', async (_label, row) => {
+    const { h, p, ref } = agentCase(CODEX_PROFILE.agent)
+    h.script(collided(h, harnessPersona(h, p), row(h, p)))
+    const order = recordCallOrder(h)
+
+    expect(await h.launch(p)).toStrictEqual({ key: p, action: 'spawned' })
+
+    expect(launchAndReads(order)).toEqual(['spawn', 'get', 'spawn'])
+    expectConfiguredReuses(h, p)
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    const line = mcpUrlFreshStartLine(ref)
+    expect(agentStepLines(h, ref)).toEqual([line])
+    const replacing = replacingLines(h, ref, MCP_URL_DIFFER_WHY)
+    expect(replacing).toHaveLength(1)
+    expect(h.errors.indexOf(line)).toBeLessThan(h.errors.indexOf(replacing[0]!))
+    expect(sameAgentWording(reuseSuccessLines(h, ref)[0])).toBe(true)
+    expect([...h.errors, ...h.lines].filter((l) => l.includes(String(h.config.port)) || l.includes(botMcpUrlLabelValue(botMcpUrl(h.config))))).toEqual([])
+  })
+
+  test('a Codex Bot, its matching row\'s Start Labels and Bot MCP URL label both differing: the Start Values reason decides, with only its Fresh-Start Line', async () => {
+    const { h, p, ref } = agentCase(CODEX_PROFILE.agent, {}, { model: 'Tamandua' })
+    h.script(collided(h, harnessPersona(h, p), asSpawned(h, p, { labels: { ...withoutLabel(h, p, BOT_MCP_URL_LABEL_KEY).labels, ...startLabelsOf({ model: 'Sifaka' }) } })))
+
+    expect(await h.launch(p)).toStrictEqual({ key: p, action: 'spawned' })
+
+    expect(freshStartLinesIn([...h.errors, ...h.lines], ref)).toEqual([freshStartLine(ref, [MODEL_LABEL_KEY])])
+    expect([agentStepLines(h, ref), replacingLines(h, ref, START_VALUES_DIFFER_WHY).length, replacingLines(h, ref, MCP_URL_DIFFER_WHY)]).toEqual([[], 1, []])
+  })
+
+  test.each<[SupportedAgent, string, (h: RecoveryHarness, p: string) => PersonaGetResultOverrides]>([
+    [CODEX_PROFILE.agent, 'its Bot MCP URL label equal', (h, p) => asSpawned(h, p)],
+    [CLAUDE_PROFILE.agent, 'no Bot MCP URL label', (h, p) => asSpawned(h, p)],
+    [CLAUDE_PROFILE.agent, 'a stray Bot MCP URL label', (h, p) => asSpawned(h, p, { labels: { ...asSpawned(h, p).labels, [BOT_MCP_URL_LABEL_KEY]: 'stray' } })],
+  ])('the control: a %s Bot over its matching ended row with %s resumes; no Agent step line and no added call', async (agent, _label, row) => {
+    const { h, p, ref } = agentCase(agent, {}, { model: 'Saola' })
+    h.script(collided(h, harnessPersona(h, p), row(h, p)))
+    const order = recordCallOrder(h)
+
+    expect(await h.launch(p)).toStrictEqual({ key: p, action: 'resumed' })
+
+    expect(launchAndReads(order)).toEqual(['spawn', 'get', 'resume'])
+    expect([h.stub.calls.resumeCalls, h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[{ instance_id: personaInstanceId(p) }], [], []])
+  })
+
+  test.each(BOTH_AGENTS)('a %s Bot over the other Agent\'s live waiting row whose reconnect answers GONE: after the sweep, one switch line and the live-row sequence (no resume), ending in one reuse naming the Bot\'s Agent; one switch line in all', async (agent) => {
+    const { h, p, ref } = agentCase(agent)
+    const persona = harnessPersona(h, p)
+    const live = harnessRow(h, persona, asSpawned(h, p, { agent: OTHER_AGENT[agent], state: 'waiting' }))
+    h.script({
+      spawnQueue: [cannedErr(errInstanceIdCollision())],
+      getQueue: [cannedOk<GetResult>(live), cannedOk<GetResult>(live), cannedOk<GetResult>(live)],
+      getResult: harnessRow(h, persona, asSpawned(h, p, { agent: OTHER_AGENT[agent] })),
+      sendKeysError: errTmuxSendKeys(),
+    })
+    const order = recordCallOrder(h)
+
+    expect(await h.launch(p)).toStrictEqual({ key: p, action: 'sequence-waiting' })
+    const before = ['spawn', 'get', 'get', 'get', 'sendKeys', 'findMissing']
+    expect(order.slice(0, before.length)).toEqual(before)
+    expect(await h.driveSequence(h.sequenceSettled(p))).toMatchObject({ kind: LIVE_ROW_OUTCOME_LAUNCHED, launchKind: LIVE_ROW_LAUNCH_REUSE, result: { key: p, action: 'spawned' }, kills: 1 })
+
+    expect(order.slice(0, order.lastIndexOf('spawn') + 1)).toEqual([...before, 'kill', 'get', 'findMissing', 'get', 'spawn'])
+    expectConfiguredReuses(h, p)
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    expect(agentStepLines(h, ref)).toEqual([agentSwitchFreshStartLine(ref, OTHER_AGENT[agent], agent)])
+  })
+
+  // The pending branch: a confirmed-but-unlaunched switch, or an unreadable
+  // Agent, leaves the Agent Folder comparison inapplicable, so the pending
+  // row stays covered (a launch in progress): no hold, kill or replacement.
+  test.each(BOTH_AGENTS.flatMap((agent) => [['the other Agent\'s', { agent: OTHER_AGENT[agent] }], ['an unreadable Agent\'s', { agent: undefined }], ['its own (the control)', {}]].map(([label, read]) => [agent, label, read] as const)))('a %s Bot, its collision get reading %s pending row: covered, P armed pending-only; no kill, sequence, hold, replacement or line', async (agent, _label, read) => {
+    const { h, p, ref } = agentCase(agent)
+    h.script(collided(h, harnessPersona(h, p), asSpawned(h, p, { ...(read as PersonaGetResultOverrides), state: AGENT_DIRECTOR_PENDING_STATE })))
+
+    expect(await h.launch(p)).toStrictEqual({ key: p, action: 'no-op' })
+
+    expect([h.sequenceRunning(p), h.stub.calls.killCalls, h.stub.calls.resumeCalls, h.stub.calls.spawnCalls.length, h.invalidFlagsHold.heldKeys()]).toEqual([false, [], [], 1, []])
+    expectOnlyPendingRowWatch(h, p)
+    expect(agentStepLines(h, ref)).toEqual([])
+  })
+})
+
+// CR1: a Resume Decision compares the newest Full Row its existing reads
+// gave, never an older row's identity beside a newer state. Each case reads
+// the collision row first and a later Full Row at one of the existing reads;
+// the later row's Agent and labels decide, with no read added.
+describe('the Agent step decides on the newest Full Row the path read (CR1)', () => {
+  afterEach(() => {
+    expectNoDeleteOrIncludeFinished(recoveryHarness)
+    recoveryAfterEach()
+  })
+
+  /** A later read: its script over the collision row (`older`) and the later Full Row (`newer`), and the path's calls up to its decision. */
+  interface LaterRead {
+    readonly name: string
+    readonly setup?: (h: RecoveryHarness) => void
+    readonly script: (h: RecoveryHarness, p: string, older: GetResult, newer: GetResult) => RecoveryStubScript
+    readonly reads: readonly string[]
+  }
+  const collide = (): CannedResponse<import('agent-director').SpawnResult> => cannedErr(errInstanceIdCollision())
+  const LATER_READS: readonly LaterRead[] = [
+    {
+      name: 'the shared sweep\'s post-run get (P left in unverified_ids)',
+      script: (_h, p, older, newer) => ({ spawnQueue: [collide()], getQueue: [cannedOk(older), cannedOk(older), cannedOk(older), cannedOk(newer)], getResult: newer, sendKeysError: errTmuxSendKeys(), findMissingResult: unverifiedRowsOf(p) }),
+      reads: ['spawn', 'get', 'get', 'get', 'findMissing', 'get'],
+    },
+    {
+      name: 'the get after a dialog-held sweep',
+      script: (_h, p, older, newer) => {
+        let swept = false
+        return { spawnQueue: [collide()], getFn: () => (swept ? newer : older), findMissingFn: () => { swept = true; return unverifiedRowsOf(p) }, sendKeysError: errDialogMaybeOpen() }
+      },
+      reads: ['spawn', 'get', 'get', 'get', 'findMissing', 'get'],
+    },
+    {
+      name: 'the reconnect\'s fresh get reading the row finished',
+      script: (_h, _p, older, newer) => ({ spawnQueue: [collide()], getQueue: [cannedOk(older), cannedOk(newer)], getResult: newer }),
+      // the route's sweep before resume; a replacement then re-reads (no dead evidence).
+      reads: ['spawn', 'get', 'get', 'findMissing'],
+    },
+    {
+      name: 'the launch wait poll\'s provenance get at a finished status',
+      setup: fastPolls,
+      script: (_h, _p, older, newer) => ({ spawnQueue: [collide()], getQueue: [cannedOk(older)], getResult: newer, statusResult: cannedStatusResult({ state: LIVENESS_DEAD_ROW_ENDED }) }),
+      // the wait's up-front sweep, then the poll's get (its status is no launch or read verb here).
+      reads: ['spawn', 'get', 'findMissing', 'get'],
+    },
+  ]
+
+  /** The collision row's state at `read`: `working` for the launch wait, `waiting` otherwise. */
+  const olderState = (read: LaterRead): string => (read.setup === fastPolls ? 'working' : 'waiting')
+  /**
+   * The later row's state: `ended` at every read. The wait poll's get reads
+   * it after its `status` read `ended`, so it gives the state that `status`
+   * read (R5-CR2: a live later row is never paired with a finished status;
+   * those live variants are the deferral cases below).
+   */
+  const newerState = (_read: LaterRead): string => LIVENESS_DEAD_ROW_ENDED
+  /** The launch wait poll's later read, whose live variants R5-CR2 defers. */
+  const WAIT_POLL_READ = LATER_READS.find((read) => read.setup === fastPolls)!
+
+  type Transition = readonly [label: string, older: (agent: SupportedAgent) => PersonaGetResultOverrides, newer: (agent: SupportedAgent) => PersonaGetResultOverrides, expected: 'switch' | 'defer' | 'resume']
+  const TRANSITIONS: readonly Transition[] = [
+    ['matching, then the other Agent', () => ({}), (agent) => ({ agent: OTHER_AGENT[agent] }), 'switch'],
+    ['matching, then an unreadable Agent', () => ({}), () => ({ agent: undefined }), 'defer'],
+    ['the other Agent, then matching', (agent) => ({ agent: OTHER_AGENT[agent] }), () => ({}), 'resume'],
+  ]
+
+  test.each(LATER_READS.flatMap((read) => BOTH_AGENTS.flatMap((agent) => TRANSITIONS.map((t) => [read.name, agent, t[0], read, t] as const))))('%s, a %s Bot, %s: the later row decides; no read added', async (_name, agent, _label, read, [, olderOf, newerOf, expected]) => {
+    const { h, p, ref } = agentCase(agent)
+    read.setup?.(h)
+    const persona = harnessPersona(h, p)
+    const older = harnessRow(h, persona, asSpawned(h, p, { ...olderOf(agent), state: olderState(read) }))
+    const newer = harnessRow(h, persona, asSpawned(h, p, { ...newerOf(agent), state: newerState(read) }))
+    h.script(read.script(h, p, older, newer))
+    const order = recordCallOrder(h)
+
+    const result = await h.launch(p)
+
+    const calls = launchAndReads(order)
+    expect(calls.slice(0, read.reads.length)).toEqual([...read.reads])
+    if (expected === 'resume') {
+      expect(result).toStrictEqual({ key: p, action: 'resumed' })
+      expect(calls.slice(read.reads.length)).toEqual(['resume'])
+      expect([h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[], []])
+      return
+    }
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    if (expected === 'defer') {
+      expect(result).toStrictEqual({ key: p, action: 'deferred' })
+      expect(calls.slice(read.reads.length)).toEqual([])
+      expect([h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[], [agentUnreadableDeferLine(ref)]])
+      return
+    }
+    expect(result).toStrictEqual({ key: p, action: 'spawned' })
+    expectConfiguredReuses(h, p)
+    expect(calls.at(-1)).toBe('spawn')
+    expect(agentStepLines(h, ref)).toEqual([agentSwitchFreshStartLine(ref, OTHER_AGENT[agent], agent)])
+    expectEveryReplaceStepFor(h, ref, AGENT_SWITCH_WHY)
+  })
+
+  /** Every replace-step line for `ref` (a re-read's and its finished line included) names `why`, and there is one at least. */
+  function expectEveryReplaceStepFor(h: RecoveryHarness, ref: string, why: string): void {
+    const all = h.errors.filter((line) => line.startsWith(`[slack] spawnForPersona: replacing the row of ${ref} (`))
+    expect(all.length).toBeGreaterThan(0)
+    expect(all).toEqual(replacingLines(h, ref, why))
+  }
+
+  test.each(LATER_READS.map((read) => [read.name, read] as const))('%s, a Codex Bot: its matching later row\'s Bot MCP URL label missing replaces it with the URL reason, though the collision row matched', async (_name, read) => {
+    const { h, p, ref } = agentCase(CODEX_PROFILE.agent)
+    read.setup?.(h)
+    const persona = harnessPersona(h, p)
+    h.script(read.script(h, p, harnessRow(h, persona, asSpawned(h, p, { state: olderState(read) })), harnessRow(h, persona, withoutLabel(h, p, BOT_MCP_URL_LABEL_KEY, { state: newerState(read) }))))
+
+    expect(await h.launch(p)).toStrictEqual({ key: p, action: 'spawned' })
+
+    expectConfiguredReuses(h, p)
+    expect([h.stub.calls.resumeCalls, agentStepLines(h, ref)]).toEqual([[], [mcpUrlFreshStartLine(ref)]])
+    expectEveryReplaceStepFor(h, ref, MCP_URL_DIFFER_WHY)
+  })
+
+  // The Start Values session-id exemption follows the later row too.
+  test.each(LATER_READS.flatMap((read) => [['the collision row holding a conversation, the later one none', ROW_SESSION_ID, '', 'resume'], ['the collision row holding none, the later one a conversation', '', ROW_SESSION_ID, 'replace']].map(([label, olderSession, newerSession, expected]) => [read.name, label, read, olderSession, newerSession, expected] as const)))('%s, Start Labels differing, %s: the later row\'s session id decides the exemption', async (_name, _label, read, olderSession, newerSession, expected) => {
+    const { h, p, ref } = agentCase(CLAUDE_PROFILE.agent, {}, { model: 'Fossa' })
+    read.setup?.(h)
+    const persona = harnessPersona(h, p)
+    const differing = { labels: { ...asSpawned(h, p).labels, ...startLabelsOf({ model: 'Genet' }) } }
+    h.script(read.script(h, p, harnessRow(h, persona, asSpawned(h, p, { ...differing, session_id: olderSession, state: olderState(read) })), harnessRow(h, persona, asSpawned(h, p, { ...differing, session_id: newerSession, state: newerState(read) }))))
+
+    expect(await h.launch(p)).toStrictEqual({ key: p, action: expected === 'resume' ? 'resumed' : 'spawned' })
+
+    expect(freshStartLinesIn([...h.errors, ...h.lines], ref)).toEqual(expected === 'resume' ? [] : [freshStartLine(ref, [MODEL_LABEL_KEY])])
+    expect(h.stub.calls.resumeCalls).toHaveLength(expected === 'resume' ? 1 : 0)
+  })
+
+  // R5-CR2: the live variants of the wait poll's later row. Its get reads the
+  // row live after its `status` read `ended`; the two are never paired, so the
+  // wait's end is unordered and the ladder answers its existing uncounted
+  // `deferred`: no Agent-step, finished or Fresh-Start line; nothing resumed,
+  // launched, counted or armed; no read added.
+  type RowOf = (h: RecoveryHarness, p: string, agent: SupportedAgent) => PersonaGetResultOverrides
+  type LiveVariant = readonly [agent: SupportedAgent, label: string, values: Pick<Persona, 'model'>, older: RowOf, newer: RowOf]
+  const genetRow = (h: RecoveryHarness, p: string, session: string, state: string): PersonaGetResultOverrides =>
+    asSpawned(h, p, { labels: { ...asSpawned(h, p).labels, ...startLabelsOf({ model: 'Genet' }) }, session_id: session, state })
+  const LIVE_VARIANTS: readonly LiveVariant[] = [
+    ...BOTH_AGENTS.flatMap((agent) => TRANSITIONS.flatMap(([label, olderOf, newerOf]) => ['working', 'waiting'].map((live): LiveVariant => [
+      agent, `${label}, the later row ${live}`, {}, (h, p, a) => asSpawned(h, p, { ...olderOf(a), state: 'working' }), (h, p, a) => asSpawned(h, p, { ...newerOf(a), state: live }),
+    ]))),
+    [CODEX_PROFILE.agent, 'matching, then the later row\'s Bot MCP URL label missing', {}, (h, p) => asSpawned(h, p, { state: 'working' }), (h, p) => withoutLabel(h, p, BOT_MCP_URL_LABEL_KEY, { state: 'working' })],
+    [CLAUDE_PROFILE.agent, 'Start Labels differing, the collision row holding a conversation, the later one none', { model: 'Fossa' }, (h, p) => genetRow(h, p, ROW_SESSION_ID, 'working'), (h, p) => genetRow(h, p, '', 'working')],
+    [CLAUDE_PROFILE.agent, 'Start Labels differing, the collision row holding none, the later one a conversation', { model: 'Fossa' }, (h, p) => genetRow(h, p, '', 'working'), (h, p) => genetRow(h, p, ROW_SESSION_ID, 'working')],
+  ]
+  test.each(LIVE_VARIANTS)('R5-CR2: a %s Bot, the launch wait poll\'s provenance get at a finished status, %s: a live later row is never paired with that status; deferred, no line, nothing launched', async (agent, _label, values, olderOf, newerOf) => {
+    const { h, p, ref } = agentCase(agent, {}, values)
+    WAIT_POLL_READ.setup?.(h)
+    const persona = harnessPersona(h, p)
+    h.script(WAIT_POLL_READ.script(h, p, harnessRow(h, persona, olderOf(h, p, agent)), harnessRow(h, persona, newerOf(h, p, agent))))
+    const order = recordCallOrder(h)
+
+    expect(await h.launch(p)).toStrictEqual({ key: p, action: 'deferred' })
+
+    expect(launchAndReads(order)).toEqual([...WAIT_POLL_READ.reads])
+    expect([h.stub.calls.resumeCalls, h.reuseSpawns(), agentStepLines(h, ref), freshStartLinesIn([...h.errors, ...h.lines], ref)]).toEqual([[], [], [], []])
+    expect(h.errors.filter((line) => line === waitRowFinishedLine(ref, LIVENESS_DEAD_ROW_ENDED) || line === waitRowFinishedLine(`persona=${p}`, LIVENESS_DEAD_ROW_ENDED))).toEqual([])
+    expectNothingCounted(h, p)
+  })
+
+  // A state-only read gives no identity: the launch wait's timeout read is a
+  // `status`, so the collision row's Agent decides.
+  test.each(BOTH_AGENTS.flatMap((agent) => [['matching', {}, 'resumed'], ['the other Agent\'s', { agent: OTHER_AGENT[agent] }, 'spawned']].map(([label, read, action]) => [agent, label, read, action] as const)))('a %s Bot over a working collision row (%s) whose wait ends at the timeout status read reading ended: the collision row\'s Agent decides', async (agent, _label, read, action) => {
+    const { h, p, ref } = agentCase(agent)
+    deadlineAtStart(h)
+    const persona = harnessPersona(h, p)
+    h.script({ spawnQueue: [collide()], getQueue: [cannedOk(harnessRow(h, persona, asSpawned(h, p, { ...(read as PersonaGetResultOverrides), state: 'working' })))], getResult: harnessRow(h, persona, asSpawned(h, p, { state: 'working' })), statusResult: cannedStatusResult({ state: LIVENESS_DEAD_ROW_ENDED }) })
+
+    expect(await h.launch(p)).toStrictEqual({ key: p, action: action as SpawnPersonaResult['action'] })
+
+    expect(agentStepLines(h, ref)).toEqual(action === 'resumed' ? [] : [agentSwitchFreshStartLine(ref, OTHER_AGENT[agent], agent)])
+  })
+
+  // --- R5-CR3: the ladder's guards, in the ladder's order, on the row that
+  // decides at the resume site, whichever later reading handed it in or was
+  // adopted after the sweep: the tag step, then the cwd guard, then the
+  // retired key and resume_enabled, then the Agent step (report 8's order).
+
+  /** The cwd replacement's reason, as its replace-step lines name it. */
+  const CWD_WHY_TEXT = "its cwd differs from the persona's working directory"
+  /** An existing directory that is not P's working directory. */
+  const elsewhereDir = (h: RecoveryHarness): string => {
+    const dir = join(h.home, 'r5-elsewhere')
+    mkdirSync(dir, { recursive: true })
+    return dir
+  }
+  /** A directory path that does not exist. */
+  const goneDir = (h: RecoveryHarness): string => join(h.home, 'r5-gone-elsewhere')
+  /** P's working directory set to one with no real path; a row whose cwd is that path still matches it lexically. */
+  const unresolvableWorkdir = (h: RecoveryHarness, p: string): void => {
+    harnessPersona(h, p).working_directory = join(h.home, 'r5-gone-work')
+  }
+  const cwdDiffersLine = (h: RecoveryHarness, p: string, ref: string, cwd: string, state: string): string =>
+    `[slack] spawnForPersona: ${ref} row cwd=${cwd} differs from working_directory=${harnessPersona(h, p).working_directory} (state=${state}) — replacing the row by a reuse spawn of the same id; nothing is deleted`
+  const cwdKeptLine = (h: RecoveryHarness, p: string, ref: string, cwd: string, state: string): string =>
+    `[slack] spawnForPersona: ${ref} working_directory=${harnessPersona(h, p).working_directory} cannot be resolved to a real path — keeping its row (cwd=${cwd}, state=${state}); the launch fails and is retried by the restart path`
+  /** Every cwd guard line for `ref`: the replacing one and the keep-row one. */
+  const cwdGuardLines = (h: RecoveryHarness, ref: string): string[] =>
+    h.errors.filter((line) => line.startsWith(`[slack] spawnForPersona: ${ref} row cwd=`) || (line.startsWith(`[slack] spawnForPersona: ${ref} working_directory=`) && line.includes(' cannot be resolved to a real path')))
+  const retiredKeyLines = (h: RecoveryHarness, ref: string): string[] => h.errors.filter((line) => line.startsWith(`[slack] spawnForPersona: ${ref}'s key is retired (`))
+  const resumeDisabledLines = (h: RecoveryHarness, ref: string): string[] =>
+    h.errors.filter((line) => line === `[slack] spawnForPersona: resume_enabled=false for ${ref} — not resuming; replacing its row by a reuse spawn of the same id`)
+  /** The later reads whose row reaches the resume site before its sweep (the post-run get's arrives after it). */
+  const CARRIED_READS = LATER_READS.filter((read) => read !== LATER_READS[0])
+  /** One later read of each kind: the post-sweep adopted row, the reconnect's carried row and the wait's. */
+  const DECIDING_READS = [LATER_READS[0]!, LATER_READS[2]!, LATER_READS[3]!]
+  const allLaterReads = (): Array<readonly [string, SupportedAgent, LaterRead]> => LATER_READS.flatMap((read) => BOTH_AGENTS.map((agent) => [read.name, agent, read] as const))
+
+  test.each(allLaterReads())('R5-CR3: %s, a %s Bot, the later row matching but in another real directory: the cwd line, then the cwd replacement; never a resume', async (_name, agent, read) => {
+    const { h, p, ref } = agentCase(agent)
+    read.setup?.(h)
+    const persona = harnessPersona(h, p), elsewhere = elsewhereDir(h)
+    h.script(read.script(h, p, harnessRow(h, persona, asSpawned(h, p, { state: olderState(read) })), harnessRow(h, persona, asSpawned(h, p, { cwd: elsewhere, state: newerState(read) }))))
+    const order = recordCallOrder(h)
+
+    expect(await h.launch(p)).toStrictEqual({ key: p, action: 'spawned' })
+
+    expect(launchAndReads(order).slice(0, read.reads.length)).toEqual([...read.reads])
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    expectConfiguredReuses(h, p)
+    const line = cwdDiffersLine(h, p, ref, elsewhere, LIVENESS_DEAD_ROW_ENDED)
+    expect(cwdGuardLines(h, ref)).toEqual([line])
+    expectEveryReplaceStepFor(h, ref, CWD_WHY_TEXT)
+    expect(h.errors.indexOf(line)).toBeLessThan(h.errors.indexOf(replacingLines(h, ref, CWD_WHY_TEXT)[0]!))
+    expect(agentStepLines(h, ref)).toEqual([])
+  })
+
+  test.each(allLaterReads())('R5-CR3: %s, a %s Bot whose working directory has no real path, the later row\'s cwd none either: the keep-row line, cwd-unreachable and failed; no resume or replacement', async (_name, agent, read) => {
+    const { h, p, ref } = agentCase(agent)
+    read.setup?.(h)
+    unresolvableWorkdir(h, p)
+    const persona = harnessPersona(h, p), gone = goneDir(h)
+    h.script(read.script(h, p, harnessRow(h, persona, asSpawned(h, p, { state: olderState(read) })), harnessRow(h, persona, asSpawned(h, p, { cwd: gone, state: newerState(read) }))))
+
+    // the resume site answers `failed`; the dialog-held path has armed P's
+    // retry timer, so its launch answers that `failed` as `retrying`.
+    const armedByPath = read === LATER_READS[1]
+    expect(await h.launch(p)).toStrictEqual({ key: p, action: armedByPath ? SPAWN_ACTION_RETRYING : 'failed' })
+    if (armedByPath) expect(h.controller.isArmed(p)).toBe(true)
+
+    expect(cwdGuardLines(h, ref)).toEqual([cwdKeptLine(h, p, ref, gone, LIVENESS_DEAD_ROW_ENDED)])
+    expect(getOutageFlags(p).has('cwd-unreachable')).toBe(true)
+    expect([h.stub.calls.resumeCalls, h.reuseSpawns(), h.errors.filter((line) => line.startsWith(`[slack] spawnForPersona: replacing the row of ${ref} (`))]).toEqual([[], [], []])
+    expect(h.stub.calls.spawnCalls).toHaveLength(1)
+  })
+
+  // Report 8: the tag step comes before the cwd guard at both resume-site exits.
+  test.each(DECIDING_READS.flatMap((read) => BOTH_AGENTS.flatMap((agent) => (['another real directory', 'a directory with no real path'] as const).map((where) => [read.name, agent, where, read] as const))))('R5-CR3 (tag before cwd): %s, a %s Bot, the later row without its tag_prompt marker, in %s: the tag replacement only; no cwd line, flag or failure', async (_name, agent, where, read) => {
+    const { h, p, ref } = agentCase(agent)
+    read.setup?.(h)
+    if (where !== 'another real directory') unresolvableWorkdir(h, p)
+    const cwd = where === 'another real directory' ? elsewhereDir(h) : goneDir(h)
+    const persona = harnessPersona(h, p)
+    h.script(read.script(h, p, harnessRow(h, persona, asSpawned(h, p, { state: olderState(read) })), harnessRow(h, persona, withoutLabel(h, p, 'tag_prompt', { cwd, state: newerState(read) }))))
+
+    expect(await h.launch(p)).toStrictEqual({ key: p, action: 'spawned' })
+
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    expectConfiguredReuses(h, p)
+    expectEveryReplaceStepFor(h, ref, TAG_UPGRADE_WHY)
+    expect([cwdGuardLines(h, ref), getOutageFlags(p).has('cwd-unreachable'), agentStepLines(h, ref)]).toEqual([[], false, []])
+  })
+
+  // Report 8: with the tag present, the cwd guard comes before the retired
+  // key and resume_enabled; the control (P's own directory) reaches each rule.
+  test.each([
+    ...DECIDING_READS.map((read) => ['its key recorded retired during the launch', read] as const),
+    ...CARRIED_READS.map((read) => ['resume_enabled false', read] as const),
+  ].flatMap(([rule, read]) => BOTH_AGENTS.flatMap((agent) => (['another real directory', 'its own directory (the control)'] as const).map((where) => [rule, read.name, agent, where, read] as const))))('R5-CR3 (cwd before the retired key and resume_enabled): %s; %s, a %s Bot, the later row in %s', async (rule, _name, agent, where, read) => {
+    const { h, p, ref } = agentCase(agent)
+    read.setup?.(h)
+    if (rule === 'resume_enabled false') noResume(h)
+    const persona = harnessPersona(h, p)
+    const elsewhere = where === 'another real directory' ? elsewhereDir(h) : undefined
+    h.script(read.script(h, p, harnessRow(h, persona, asSpawned(h, p, { state: olderState(read) })), harnessRow(h, persona, asSpawned(h, p, { ...(elsewhere === undefined ? {} : { cwd: elsewhere }), state: newerState(read) }))))
+    if (rule !== 'resume_enabled false') onFirstCall(h, 'findMissing', () => h.retireKey(p))
+
+    await h.launch(p)
+
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    const ruleLines = rule === 'resume_enabled false' ? resumeDisabledLines(h, ref) : retiredKeyLines(h, ref)
+    if (elsewhere === undefined) {
+      expect(cwdGuardLines(h, ref)).toEqual([])
+      expect(ruleLines).toHaveLength(1)
+      return
+    }
+    expect(cwdGuardLines(h, ref)).toEqual([cwdDiffersLine(h, p, ref, elsewhere, LIVENESS_DEAD_ROW_ENDED)])
+    expect(ruleLines).toEqual([])
+    expectEveryReplaceStepFor(h, ref, CWD_WHY_TEXT)
+  })
+
+  // Report 8: the resume_enabled false exit before the sweep runs the tag step
+  // first, then cwd, then the resume-disabled step, on the row handed in.
+  test.each(CARRIED_READS.flatMap((read) => BOTH_AGENTS.flatMap((agent) => (['its own directory', 'another real directory', 'a directory with no real path'] as const).map((where) => [read.name, agent, where, read] as const))))('R5-CR3 (the resume_enabled false exit\'s tag step): %s, a %s Bot with resume_enabled false, the handed-in row without its tag_prompt marker in %s: the tag replacement, not the resume-disabled one; no cwd line', async (_name, agent, where, read) => {
+    const { h, p, ref } = agentCase(agent)
+    read.setup?.(h)
+    noResume(h)
+    if (where === 'a directory with no real path') unresolvableWorkdir(h, p)
+    const cwd = where === 'another real directory' ? { cwd: elsewhereDir(h) } : where === 'a directory with no real path' ? { cwd: goneDir(h) } : {}
+    const persona = harnessPersona(h, p)
+    h.script(read.script(h, p, harnessRow(h, persona, asSpawned(h, p, { state: olderState(read) })), harnessRow(h, persona, withoutLabel(h, p, 'tag_prompt', { ...cwd, state: newerState(read) }))))
+
+    expect(await h.launch(p)).toStrictEqual({ key: p, action: 'spawned' })
+
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    expectEveryReplaceStepFor(h, ref, TAG_UPGRADE_WHY)
+    expect([resumeDisabledLines(h, ref), cwdGuardLines(h, ref), getOutageFlags(p).has('cwd-unreachable')]).toEqual([[], [], false])
+  })
+
+  // R5-CR3 at the GONE routes and the prompt path: the reconnect's newest row,
+  // or the prompt path's folded one, meets the cwd guard.
+  test.each(BOTH_AGENTS.flatMap((agent) => (['before text', 'before Enter'] as const).map((at) => [agent, at] as const)))('R5-CR3: a %s Bot whose reconnect\'s %s get reads its matching row in another real directory, then GONE: the cwd line and the cwd replacement; never a resume', async (agent, at) => {
+    const { h, p, ref } = agentCase(agent)
+    const persona = harnessPersona(h, p), elsewhere = elsewhereDir(h)
+    const own = harnessRow(h, persona, asSpawned(h, p, { state: 'waiting' }))
+    const moved = harnessRow(h, persona, asSpawned(h, p, { cwd: elsewhere, state: 'waiting' }))
+    const later = harnessRow(h, persona, { ...moved, state: LIVENESS_DEAD_ROW_ENDED })
+    h.script(at === 'before text'
+      ? { spawnQueue: [collide()], getQueue: [cannedOk<GetResult>(own), cannedOk<GetResult>(moved), cannedOk<GetResult>(moved)], getResult: later, sendKeysError: errTmuxSendKeys() }
+      : { spawnQueue: [collide()], getQueue: [cannedOk<GetResult>(own), cannedOk<GetResult>(own), cannedOk<GetResult>(own), cannedOk<GetResult>(moved)], getResult: later, sendKeysQueue: [cannedOk({}), cannedErr(errTmuxSendKeys())] })
+
+    const result = await h.launch(p)
+    if (result.action === 'sequence-waiting') await h.driveSequence(h.sequenceSettled(p))
+
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    expect(cwdGuardLines(h, ref)).toEqual([cwdDiffersLine(h, p, ref, elsewhere, 'waiting')])
+    expectEveryReplaceStepFor(h, ref, CWD_WHY_TEXT)
+    expectConfiguredReuses(h, p)
+  })
+
+  test.each(BOTH_AGENTS)('R5-CR3: a %s Bot\'s prompt row (check_permission, pane GONE) whose own sweep\'s newer post-run row matches but sits in another real directory: the cwd line and the cwd replacement; never a resume', async (agent) => {
+    const { h, p, ref } = agentCase(agent)
+    const persona = harnessPersona(h, p), elsewhere = elsewhereDir(h)
+    h.script({
+      spawnQueue: [collide()],
+      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, asSpawned(h, p, { state: 'check_permission' }))), cannedOk<GetResult>(harnessRow(h, persona, asSpawned(h, p, { cwd: elsewhere, state: LIVENESS_DEAD_ROW_ENDED })))],
+      readPaneError: errTmuxCaptureFailed(),
+      statusResult: cannedStatusResult({ state: LIVENESS_DEAD_ROW_ENDED }),
+      findMissingResult: unverifiedRowsOf(p),
+    })
+
+    expect(await h.launch(p)).toStrictEqual({ key: p, action: 'spawned' })
+
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    expectConfiguredReuses(h, p)
+    expect(cwdGuardLines(h, ref)).toEqual([cwdDiffersLine(h, p, ref, elsewhere, LIVENESS_DEAD_ROW_ENDED)])
+    expectEveryReplaceStepFor(h, ref, CWD_WHY_TEXT)
+  })
+})
+
+describe('the Agent and Bot MCP URL steps at the latch re-check\'s resume, on its one provenance read', () => {
+  afterEach(() => {
+    expectNoDeleteOrIncludeFinished(recoveryHarness)
+    recoveryAfterEach()
+  })
+
+  /** P latched for its resume of an ended row; its re-check round's provenance get reads `row` (or no row). */
+  async function recheckResume(h: RecoveryHarness, p: string, row: PersonaGetResultOverrides | 'no row', script: RecoveryStubScript = {}): Promise<string[]> {
+    latchForRecheck(h, p, RESUME_RECHECK_LATCH, ROW_ENDED)
+    h.script({ ...step1Status(LIVENESS_DEAD_ROW_ENDED), ...(row === 'no row' ? { getError: errSpawnNotFound() } : { getResult: harnessRow(h, harnessPersona(h, p), row) }), ...script })
+    const order = recordCallOrder(h)
+    await h.advanceToRecheck()
+    return launchAndReads(order)
+  }
+
+  test.each(BOTH_AGENTS)('a %s Bot, the provenance get reading the other Agent\'s ended row: one switch line, then one reuse naming the Bot\'s Agent; no resume; the switch history clause', async (agent) => {
+    const { h, p, ref } = agentCase(agent, { latchRecheck: true })
+    const calls = await recheckResume(h, p, asSpawned(h, p, { agent: OTHER_AGENT[agent] }))
+
+    expect(calls).toEqual(['get', 'spawn'])
+    expectConfiguredReuses(h, p)
+    expect([h.stub.calls.resumeCalls, agentStepLines(h, ref)]).toEqual([[], [agentSwitchFreshStartLine(ref, OTHER_AGENT[agent], agent)]])
+    expect(reuseSuccessLines(h, ref)).toEqual([reuseSuccessLine(ref, p, REUSE_SWITCH_HISTORY_CLAUSE)])
+    expect(h.latch.isLatched(p)).toBe(false)
+  })
+
+  test.each(BOTH_AGENTS.flatMap((agent) => [['the other Agent\'s', { agent: OTHER_AGENT[agent] }], ['an unreadable Agent\'s', { agent: undefined }]].map(([label, read]) => [agent, label, read] as const)))('a %s Bot, the provenance get reading %s live row: no call and no line; P stays latched for a later legitimate Launch', async (agent, _label, read) => {
+    const { h, p, ref } = agentCase(agent, { latchRecheck: true })
+    const calls = await recheckResume(h, p, asSpawned(h, p, { ...(read as PersonaGetResultOverrides), state: 'waiting' }))
+
+    expect(calls).toEqual(['get'])
+    expect([h.stub.calls.spawnCalls, h.stub.calls.resumeCalls, h.stub.calls.killCalls, agentStepLines(h, ref)]).toEqual([[], [], [], []])
+    expect(h.latch.isLatched(p)).toBe(true)
+  })
+
+  test.each(BOTH_AGENTS.flatMap((agent) => UNREADABLE_READS.map(([label, read]) => [agent, label, read] as const)))('a %s Bot, the provenance get reading an ended row with %s: no call, one defer line; P stays latched', async (agent, _label, read) => {
+    const { h, p, ref } = agentCase(agent, { latchRecheck: true })
+    const calls = await recheckResume(h, p, asSpawned(h, p, read))
+
+    expect(calls).toEqual(['get'])
+    expect([h.stub.calls.spawnCalls, h.stub.calls.resumeCalls, agentStepLines(h, ref)]).toEqual([[], [], [agentUnreadableDeferLine(ref)]])
+    expect(h.latch.isLatched(p)).toBe(true)
+  })
+
+  test.each(BOTH_AGENTS)('a %s Bot whose provenance get finds no row keeps the resume and its fallback: no Agent step line', async (agent) => {
+    const { h, p, ref } = agentCase(agent, { latchRecheck: true })
+    const calls = await recheckResume(h, p, 'no row', { resumeError: errSpawnNotFound() })
+
+    expect(calls.slice(0, 2)).toEqual(['get', 'resume'])
+    expect(agentStepLines(h, ref)).toEqual([])
+  })
+
+  test('a Codex Bot, the provenance get reading its matching ended row with no Bot MCP URL label: one URL line, then one reuse naming Codex; the same-Agent wording', async () => {
+    const { h, p, ref } = agentCase(CODEX_PROFILE.agent, { latchRecheck: true })
+    const calls = await recheckResume(h, p, withoutLabel(h, p, BOT_MCP_URL_LABEL_KEY))
+
+    expect(calls).toEqual(['get', 'spawn'])
+    expectConfiguredReuses(h, p)
+    expect([h.stub.calls.resumeCalls, agentStepLines(h, ref)]).toEqual([[], [mcpUrlFreshStartLine(ref)]])
+    expect(sameAgentWording(reuseSuccessLines(h, ref)[0])).toBe(true)
+  })
+
+  test.each(BOTH_AGENTS)('the control: a %s Bot, the provenance get reading its matching ended row: the resume, with no line', async (agent) => {
+    const { h, p, ref } = agentCase(agent, { latchRecheck: true })
+    const calls = await recheckResume(h, p, asSpawned(h, p))
+
+    expect(calls).toEqual(['get', 'resume'])
+    expect([h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[], []])
+  })
+
+  // CR3: the tag rung keeps priority (no Fresh-Start Line) and its reuse's
+  // history clause follows that one provenance read's Agent reading.
+  test.each(BOTH_AGENTS.flatMap((agent) => [['matching', {}, true], ['the other Agent\'s', { agent: OTHER_AGENT[agent] }, false], ['an unreadable', { agent: undefined }, false]].map(([label, read, same]) => [agent, label, read, same] as const)))('a %s Bot, the provenance get reading a %s ended row with no tag_prompt marker: the tag rung\'s reuse, no Agent step line; same-Agent wording only for a matching row', async (agent, _label, read, same) => {
+    const { h, p, ref } = agentCase(agent, { latchRecheck: true })
+    const calls = await recheckResume(h, p, withoutLabel(h, p, 'tag_prompt', read as PersonaGetResultOverrides))
+
+    expect(calls).toEqual(['get', 'spawn'])
+    expectConfiguredReuses(h, p)
+    expect(agentStepLines(h, ref)).toEqual([])
+    const [line] = reuseSuccessLines(h, ref)
+    expect(same ? sameAgentWording(line) : line === reuseSuccessLine(ref, p, REUSE_SWITCH_HISTORY_CLAUSE)).toBe(true)
+  })
+
+  test.each(BOTH_AGENTS)('CR3: a %s Bot\'s latched reuse, which reads no row of its own, logs the conservative history clause', async (agent) => {
+    const { h, p, ref } = agentCase(agent, { latchRecheck: true })
+    latchForRecheck(h, p, REUSE_RECHECK_LATCH, ROW_ENDED)
+    h.script(step1Status(LIVENESS_DEAD_ROW_ENDED))
+    await h.advanceToRecheck()
+
+    expectConfiguredReuses(h, p)
+    expect(reuseSuccessLines(h, ref)).toEqual([reuseSuccessLine(ref, p, REUSE_SWITCH_HISTORY_CLAUSE)])
+  })
+
+  test.each(BOTH_AGENTS)('CR3: a %s Bot\'s latched resume answering ErrNoSessionId: the no-transcript reuse keeps the same-Agent wording of its matching read', async (agent) => {
+    const { h, p, ref } = agentCase(agent, { latchRecheck: true })
+    const calls = await recheckResume(h, p, asSpawned(h, p), { resumeError: errNoSessionId() })
+
+    expect(calls).toEqual(['get', 'resume', 'spawn'])
+    expectConfiguredReuses(h, p)
+    expect(sameAgentWording(reuseSuccessLines(h, ref)[0])).toBe(true)
+  })
+})
+
+// CR3: every other reuse's history clause, from the reading that decided it.
+describe('the reuse success line\'s history clause follows the deciding read (CR3)', () => {
+  afterEach(() => {
+    expectNoDeleteOrIncludeFinished(recoveryHarness)
+    recoveryAfterEach()
+  })
+
+  test.each(BOTH_AGENTS.flatMap((agent) => [['matching', {}, true], ['the other Agent\'s', { agent: OTHER_AGENT[agent] }, false], ['an unreadable', { agent: undefined }, false]].map(([label, read, same]) => [agent, label, read, same] as const)))('a %s Bot whose key is recorded retired during its first spawn, its collision get reading a %s ended row: the retired-key reuse; same-Agent wording only for a matching row; no Agent step line', async (agent, _label, read, same) => {
+    const { h, p, ref } = agentCase(agent)
+    h.script(collided(h, harnessPersona(h, p), asSpawned(h, p, read as PersonaGetResultOverrides)))
+    onFirstCall(h, 'spawn', () => h.retireKey(p))
+
+    await h.launch(p)
+
+    expectConfiguredReuses(h, p)
+    expect([h.stub.calls.resumeCalls, agentStepLines(h, ref)]).toEqual([[], []])
+    const [line] = reuseSuccessLines(h, ref)
+    expect(same ? sameAgentWording(line) : line === reuseSuccessLine(ref, p, REUSE_SWITCH_HISTORY_CLAUSE)).toBe(true)
+  })
+
+  test.each(BOTH_AGENTS)('a %s Bot, the ladder\'s resume of its matching ended row answering ErrNoSessionId: the no-transcript reuse keeps the same-Agent wording', async (agent) => {
+    const { h, p, ref } = agentCase(agent)
+    h.script({ ...collided(h, harnessPersona(h, p), asSpawned(h, p)), resumeError: errNoSessionId() })
+
+    expect(await h.launch(p)).toStrictEqual({ key: p, action: 'spawned' })
+
+    expectConfiguredReuses(h, p)
+    expect(sameAgentWording(reuseSuccessLines(h, ref)[0])).toBe(true)
+  })
+
+  test.each(BOTH_AGENTS)('a %s Bot, the live-row sequence\'s resume of its matching row answering ErrNoSessionId: the no-transcript reuse keeps the same-Agent wording', async (agent) => {
+    const { h, p, ref } = agentCase(agent)
+    h.script({ getResult: harnessRow(h, harnessPersona(h, p), asSpawned(h, p)), resumeError: errNoSessionId() })
+
+    await h.runSequence(p, { lastReadState: cannedStatusResult().state, keepsConversation: true })
+
+    expectConfiguredReuses(h, p)
+    expect(sameAgentWording(reuseSuccessLines(h, ref)[0])).toBe(true)
+  })
+
+  test.each(BOTH_AGENTS)('a %s Bot, the sequence-launch entry called with no Row Agent reading: the conservative clause', async (agent) => {
+    const { h, p, ref } = agentCase(agent)
+
+    await launchForLiveRowSequence(harnessPersona(h, p), h.config, { kind: LIVE_ROW_LAUNCH_REUSE, lastRead: latchRowStateRead(LIVENESS_DEAD_ROW_ENDED) })
+
+    expectConfiguredReuses(h, p)
+    expect(reuseSuccessLines(h, ref)).toEqual([reuseSuccessLine(ref, p, REUSE_SWITCH_HISTORY_CLAUSE)])
+  })
+})
+
+// R2-CR1: a launch wait whose poll joins a provenance inspection already in
+// flight (another caller's: a health or reconnect inspection) is told that
+// inspection's Full Row, and compares it; the one `get` serves both callers.
+// A joiner with no sink gets the same shared promise, and a joined
+// inspection that read no row gives the wait no row (the collision row
+// decides).
+describe('a launch wait joining an in-flight provenance inspection compares the row that inspection read (R2-CR1)', () => {
+  afterEach(() => {
+    expectNoDeleteOrIncludeFinished(recoveryHarness)
+    recoveryAfterEach()
+  })
+
+  /**
+   * P's launch over its `working` collision row (`older`). After the
+   * collision get has returned, at the wait's up-front sweep, another caller
+   * within the launch starts the shared inspection, whose one `get` is
+   * held; the wait's poll reads `status` ended and joins it; the get is then
+   * released answering `joined` (a row, or an error: no row). Only this
+   * ordering is scripted: a joined get issued before or overlapping the
+   * collision get is R3-CR1's, not covered here. Resolves with the launch's
+   * answer and the calls in order.
+   */
+  async function joinedLaunch(h: RecoveryHarness, p: string, older: GetResult, joined: GetResult | Error) {
+    fastPolls(h)
+    h.script({ spawnQueue: [cannedErr(errInstanceIdCollision())], getQueue: [cannedOk(older)], getResult: older, statusResult: cannedStatusResult({ state: LIVENESS_DEAD_ROW_ENDED }) })
+    const get = h.stub.client.get.bind(h.stub.client), findMissing = h.stub.client.findMissing.bind(h.stub.client)
+    const held = Promise.withResolvers<void>()
+    let gets = 0, sharedGetIssued = false
+    let shared: Promise<unknown> | undefined
+    h.stub.client.get = async (params) => {
+      gets++
+      // the first get is the collision get; the second, the shared inspection's, is held.
+      if (gets !== 2) return get(params)
+      sharedGetIssued = true
+      await held.promise
+      if (joined instanceof Error) throw joined
+      return joined
+    }
+    h.stub.client.findMissing = async (params) => {
+      if (shared === undefined) {
+        // the collision get has returned; the shared inspection starts now.
+        expect(gets).toBe(1)
+        shared = inspectPersonaUpgrade(p, harnessPersona(h, p), true)
+        // a caller with no sink joins the same inspection: the same promise.
+        expect(inspectPersonaUpgrade(p)).toBe(shared as ReturnType<typeof inspectPersonaUpgrade>)
+      }
+      return findMissing(params)
+    }
+    const order = recordCallOrder(h)
+    const launching = h.launch(p)
+    for (let turn = 0; turn < 500 && h.stub.calls.statusCalls.length === 0; turn++) await new Promise((done) => setImmediate(done))
+    for (let turn = 0; turn < 20; turn++) await new Promise((done) => setImmediate(done))
+    expect([sharedGetIssued, h.stub.calls.statusCalls.length > 0]).toEqual([true, true])
+    held.resolve()
+    const result = await launching
+    await shared
+    return { result, order }
+  }
+
+  type JoinedCase = readonly [label: string, older: (agent: SupportedAgent) => PersonaGetResultOverrides, joined: (agent: SupportedAgent) => PersonaGetResultOverrides, expected: 'switch' | 'defer' | 'resume']
+  const JOINED_CASES: readonly JoinedCase[] = [
+    ['collision row matching, joined row the other Agent\'s', () => ({}), (agent) => ({ agent: OTHER_AGENT[agent] }), 'switch'],
+    ['collision row the other Agent\'s, joined row matching', (agent) => ({ agent: OTHER_AGENT[agent] }), () => ({}), 'resume'],
+    ['collision row matching, joined row unreadable', () => ({}), () => ({ agent: undefined }), 'defer'],
+  ]
+
+  // The joined row reads the state the wait's `status` read (`ended`), so it
+  // decides (R5-CR2: a live joined row at that status is the deferral below).
+  test.each(BOTH_AGENTS.flatMap((agent) => JOINED_CASES.map((c) => [agent, c[0], c] as const)))('a %s Bot, %s: the joined row decides; one get in total for both inspection callers', async (agent, _label, [, olderOf, joinedOf, expected]) => {
+    const { h, p, ref } = agentCase(agent)
+    const persona = harnessPersona(h, p)
+    const older = harnessRow(h, persona, asSpawned(h, p, { ...olderOf(agent), state: 'working' }))
+    const joined = harnessRow(h, persona, asSpawned(h, p, { ...joinedOf(agent), state: LIVENESS_DEAD_ROW_ENDED }))
+
+    const { result, order } = await joinedLaunch(h, p, older, joined)
+
+    // the collision get, the wait's sweep, then the shared inspection's one get: the joined poll adds none.
+    const calls = launchAndReads(order)
+    expect(calls.slice(0, 4)).toEqual(['spawn', 'get', 'findMissing', 'get'])
+    expect(calls.filter((verb) => verb === 'get')).toHaveLength(2)
+    if (expected === 'resume') {
+      expect(result).toStrictEqual({ key: p, action: 'resumed' })
+      expect([h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[], []])
+      return
+    }
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    if (expected === 'defer') {
+      expect(result).toStrictEqual({ key: p, action: 'deferred' })
+      expect([h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[], [agentUnreadableDeferLine(ref)]])
+      return
+    }
+    expect(result).toStrictEqual({ key: p, action: 'spawned' })
+    expectConfiguredReuses(h, p)
+    expect(agentStepLines(h, ref)).toEqual([agentSwitchFreshStartLine(ref, OTHER_AGENT[agent], agent)])
+    expect(replacingLines(h, ref, AGENT_SWITCH_WHY)).toHaveLength(1)
+  })
+
+  test('a Codex Bot, collision row matching, joined row with no Bot MCP URL label: replaced with the URL reason', async () => {
+    const { h, p, ref } = agentCase(CODEX_PROFILE.agent)
+    const persona = harnessPersona(h, p)
+
+    const { result } = await joinedLaunch(h, p, harnessRow(h, persona, asSpawned(h, p, { state: 'working' })), harnessRow(h, persona, withoutLabel(h, p, BOT_MCP_URL_LABEL_KEY, { state: LIVENESS_DEAD_ROW_ENDED })))
+
+    expect(result).toStrictEqual({ key: p, action: 'spawned' })
+    expectConfiguredReuses(h, p)
+    expect([h.stub.calls.resumeCalls, agentStepLines(h, ref)]).toEqual([[], [mcpUrlFreshStartLine(ref)]])
+    expect(replacingLines(h, ref, MCP_URL_DIFFER_WHY)).toHaveLength(1)
+  })
+
+  // R5-CR2: the live variants. The joined inspection's get returns after the
+  // wait's `status` read `ended` and reads the row live: never paired with
+  // that status, so the wait's end is unordered and the ladder answers its
+  // existing uncounted `deferred`; the one shared get is still the only read.
+  test.each([
+    ...BOTH_AGENTS.flatMap((agent) => [...JOINED_CASES.map(([label, olderOf, joinedOf]) => [agent, label, olderOf(agent), joinedOf(agent), 'asSpawned'] as const)]),
+    [CODEX_PROFILE.agent, 'collision row matching, joined row with no Bot MCP URL label', {}, {}, 'noUrl'] as const,
+  ])('R5-CR2: a %s Bot, %s, the joined row read live at the finished status: deferred, no line, nothing launched; one get in total', async (agent, _label, older, joined, shape) => {
+    const { h, p, ref } = agentCase(agent)
+    const persona = harnessPersona(h, p)
+    const joinedRow = shape === 'noUrl' ? withoutLabel(h, p, BOT_MCP_URL_LABEL_KEY, { state: 'working' }) : asSpawned(h, p, { ...(joined as PersonaGetResultOverrides), state: 'working' })
+
+    const { result, order } = await joinedLaunch(h, p, harnessRow(h, persona, asSpawned(h, p, { ...(older as PersonaGetResultOverrides), state: 'working' })), harnessRow(h, persona, joinedRow))
+
+    expect(result).toStrictEqual({ key: p, action: 'deferred' })
+    expect(launchAndReads(order)).toEqual(['spawn', 'get', 'findMissing', 'get'])
+    expect([h.stub.calls.resumeCalls, h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[], [], []])
+    expect(h.errors.filter((line) => line === waitRowFinishedLine(ref, LIVENESS_DEAD_ROW_ENDED) || line === waitRowFinishedLine(`persona=${p}`, LIVENESS_DEAD_ROW_ENDED))).toEqual([])
+    expectNothingCounted(h, p)
+  })
+
+  test.each(BOTH_AGENTS.flatMap((agent) => [['matching', {}, 'resumed'], ['other Agent\'s', { agent: OTHER_AGENT[agent] }, 'spawned']].map(([label, read, action]) => [agent, label, read, action] as const)))('a %s Bot whose joined inspection read no row (ErrSpawnNotFound): the wait gets no row, so the %s collision row decides', async (agent, _label, read, action) => {
+    const { h, p, ref } = agentCase(agent)
+    const persona = harnessPersona(h, p)
+
+    const { result } = await joinedLaunch(h, p, harnessRow(h, persona, asSpawned(h, p, { ...(read as PersonaGetResultOverrides), state: 'working' })), errSpawnNotFound())
+
+    expect(result).toStrictEqual({ key: p, action: action as SpawnPersonaResult['action'] })
+    expect(agentStepLines(h, ref)).toEqual(action === 'resumed' ? [] : [agentSwitchFreshStartLine(ref, OTHER_AGENT[agent], agent)])
+  })
+})
+
+// R3-CR1 and its findMissing twin: a joined reading replaces the compared row
+// only when proven newer than the held reading (`orderRowReadings`): an older
+// or alike one leaves the held row deciding; one that overlapped it and
+// differs lets neither decide. The order is the process-local count of when
+// each compared `get` was issued and returned; no read is added.
+describe('a joined reading replaces the held row only when proven newer (R3-CR1, the joined findMissing run)', () => {
+  afterEach(() => {
+    expectNoDeleteOrIncludeFinished(recoveryHarness)
+    recoveryAfterEach()
+  })
+
+  const span = (issued: number, returned: number) => ({ issued, returned })
+
+  // The unit: the boundary (issued equal to returned is not newer), each
+  // branch, and every compared fact; a held reading's state is no fact.
+  test('orderRowReadings: newer, older, the boundary, same, and differing Agent, labels or session', () => {
+    const { h, p } = agentCase(CODEX_PROFILE.agent)
+    const persona = harnessPersona(h, p)
+    const row = harnessRow(h, persona, asSpawned(h, p, { state: 'working' }))
+    const held = { row, span: span(10, 20) }
+    expect(orderRowReadings(held, row, span(21, 22), persona)).toBe('newer')
+    expect(orderRowReadings(undefined, row, span(1, 2), persona)).toBe('newer')
+    expect(orderRowReadings(held, row, span(1, 9), persona)).toBe('older')
+    expect(orderRowReadings(held, row, span(20, 25), persona)).not.toBe('newer')
+    expect(orderRowReadings(held, row, span(5, 10), persona)).not.toBe('older')
+    expect(orderRowReadings(held, { ...row, state: LIVENESS_DEAD_ROW_ENDED }, span(15, 25), persona)).toBe('same')
+    for (const differing of [{ agent: CLAUDE_PROFILE.agent }, { agent: undefined }, { session_id: 'another-session' }, { labels: { ...row.labels, mcp_url: 'another-url' } }, { labels: { ...row.labels, extra: '1' } }]) {
+      expect(orderRowReadings(held, { ...row, ...differing } as GetResult, span(15, 25), persona)).toBe('unorderable')
+    }
+    expect(orderRowReadings(held, row, span(15, 25), undefined)).toBe('unorderable')
+  })
+
+  /**
+   * P's launch whose collision `get` is held while another caller starts a
+   * reading that overlaps it (`startOther`, its own `get` of P's row held
+   * by `otherHeld`); the collision get is then released, and the other get
+   * once the launch has joined (`joined`). Calls run through `answer`.
+   */
+  async function overlapping(h: RecoveryHarness, p: string, opts: {
+    readonly collision: GetResult
+    readonly startOther: () => Promise<unknown>
+    readonly otherRow: GetResult
+    readonly joined: (() => boolean) | Promise<void>
+    readonly launch?: () => Promise<SpawnPersonaResult>
+    readonly script?: RecoveryStubScript
+    readonly afterOther?: (id: string) => GetResult
+  }) {
+    const id = personaInstanceId(p)
+    const collisionHeld = Promise.withResolvers<void>(), otherHeld = Promise.withResolvers<void>()
+    let pGets = 0, other: Promise<unknown> | undefined
+    h.script({ spawnQueue: [cannedErr(errInstanceIdCollision())], ...opts.script })
+    const get = h.stub.client.get.bind(h.stub.client)
+    h.stub.client.get = async (params) => {
+      if (params.instance_id !== id) return get(params)
+      pGets++
+      if (pGets === 1) {
+        // the collision get: another caller's reading starts while it is out.
+        other = opts.startOther()
+        await collisionHeld.promise
+        return opts.collision
+      }
+      if (pGets === 2) {
+        await otherHeld.promise
+        return opts.otherRow
+      }
+      return opts.afterOther?.(id) ?? get(params)
+    }
+    const order = recordCallOrder(h)
+    const launching = opts.launch?.() ?? h.launch(p)
+    for (let turn = 0; turn < 500 && pGets < 2; turn++) await new Promise((done) => setImmediate(done))
+    expect(pGets).toBe(2)
+    collisionHeld.resolve()
+    if (typeof opts.joined === 'function') {
+      for (let turn = 0; turn < 500 && !opts.joined(); turn++) await new Promise((done) => setImmediate(done))
+      for (let turn = 0; turn < 20; turn++) await new Promise((done) => setImmediate(done))
+      expect(opts.joined()).toBe(true)
+    } else {
+      // The hook resolves on entry to the working-row wait. Its up-front
+      // sweep joins synchronously before this awaiting test continues.
+      let watchdog: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([opts.joined, new Promise<never>((_, reject) => {
+          watchdog = setTimeout(() => reject(new Error('launch never entered the working-row wait')), 1_000)
+        })])
+      } finally { clearTimeout(watchdog) }
+    }
+    otherHeld.resolve()
+    const result = await launching
+    await other
+    return { result, order }
+  }
+
+  // R3-CR1 at the launch wait: the shared inspection's get is issued while
+  // the collision get is out, and answered after it.
+  test.each(BOTH_AGENTS.flatMap((agent) => [
+    ['rows that read alike: the collision row decides', () => ({}), 'resume'],
+    ['the joined row the other Agent\'s', (a: SupportedAgent) => ({ agent: OTHER_AGENT[a] }), 'transient'],
+    ['the joined row unreadable', () => ({ agent: undefined }), 'transient'],
+    ['the joined row\'s session id different', () => ({ session_id: 'another-session' }), 'transient'],
+  ].map(([label, joinedOf, expected]) => [agent, label, joinedOf, expected] as const)))('a %s Bot\'s wait joining an inspection that overlapped its collision get, %s', async (agent, _label, joinedOf, expected) => {
+    const { h, p, ref } = agentCase(agent)
+    fastPolls(h)
+    const persona = harnessPersona(h, p)
+    const collision = harnessRow(h, persona, asSpawned(h, p, { state: 'working' }))
+    const joined = harnessRow(h, persona, asSpawned(h, p, { ...(joinedOf as (a: SupportedAgent) => PersonaGetResultOverrides)(agent), state: 'working' }))
+
+    const { result, order } = await overlapping(h, p, {
+      collision, otherRow: joined,
+      startOther: () => inspectPersonaUpgrade(p, persona, true),
+      joined: () => h.stub.calls.statusCalls.length > 0,
+      script: { statusResult: cannedStatusResult({ state: LIVENESS_DEAD_ROW_ENDED }) },
+    })
+
+    // the collision get and the shared inspection's one get: the joined poll adds none.
+    expect(launchAndReads(order).filter((verb) => verb === 'get')).toHaveLength(2)
+    expect(agentStepLines(h, ref)).toEqual([])
+    if (expected === 'resume') {
+      expect(result).toStrictEqual({ key: p, action: 'resumed' })
+      return
+    }
+    // neither row decides: the wait's unordered dead-session end, which the ladder answers with its existing
+    // uncounted `deferred` (R4-N1): no transient line, no retry armed, no finished line, no launch.
+    expect(result).toStrictEqual({ key: p, action: 'deferred' })
+    expect([h.stub.calls.resumeCalls, h.reuseSpawns()]).toEqual([[], []])
+    expect(h.errors.filter((line) => line === waitRowFinishedLine(`persona=${p}`, LIVENESS_DEAD_ROW_ENDED) || line === waitRowFinishedLine(ref, LIVENESS_DEAD_ROW_ENDED))).toEqual([])
+    expect(h.errors.filter((line) => line === transientReconnectLine(ref, 'working', SPAWN_ACTION_RETRYING))).toEqual([])
+    expect(h.triggers.filter((t) => t.key === p)).toEqual([])
+  })
+
+  test('a Codex Bot\'s wait joining an overlapping inspection whose row has no Bot MCP URL label: neither decides (the unordered end, deferred)', async () => {
+    const { h, p, ref } = agentCase(CODEX_PROFILE.agent)
+    fastPolls(h)
+    const persona = harnessPersona(h, p)
+    const { result } = await overlapping(h, p, {
+      collision: harnessRow(h, persona, asSpawned(h, p, { state: 'working' })),
+      otherRow: harnessRow(h, persona, withoutLabel(h, p, BOT_MCP_URL_LABEL_KEY, { state: 'working' })),
+      startOther: () => inspectPersonaUpgrade(p, persona, true),
+      joined: () => h.stub.calls.statusCalls.length > 0,
+      script: { statusResult: cannedStatusResult({ state: LIVENESS_DEAD_ROW_ENDED }) },
+    })
+    expect(result).toStrictEqual({ key: p, action: 'deferred' })
+    expect([h.stub.calls.resumeCalls, h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[], [], []])
+    expect(h.triggers.filter((t) => t.key === p)).toEqual([])
+  })
+
+  // The joined findMissing run: another caller's run (an escalate-dead sweep
+  // for B) lists P and B; P's waiting collision row's reconnect answers GONE.
+  // That route carries the reconnect's newest Full Row (its `before text`
+  // get, read after the collision get and alike to it here), which is the
+  // held reading the route's sweep orders the joined post-run reading against.
+  // Unless a case says otherwise, P's post-run row reads `waiting`.
+  function gonePath(h: RecoveryHarness, p: string, b: string): RecoveryStubScript {
+    return { sendKeysError: errTmuxSendKeys(), findMissingResult: cannedFindMissing({ rows: { [personaInstanceId(p)]: 'unverified_ids', [personaInstanceId(b)]: 'unverified_ids' } }) }
+  }
+
+  test.each(BOTH_AGENTS.flatMap((agent) => [
+    ['matching, its older post-run row the other Agent\'s: a resume', () => ({}), (a: SupportedAgent) => ({ agent: OTHER_AGENT[a] }), 'resume'],
+    ['the other Agent\'s, its older post-run row matching: one switch line, then the replacement', (a: SupportedAgent) => ({ agent: OTHER_AGENT[a] }), () => ({}), 'switch'],
+  ].map(([label, heldOf, postOf, expected]) => [agent, label, heldOf, postOf, expected] as const)))('a %s Bot whose held collision row is %s; the older joined post-run row never decides', async (agent, _label, heldOf, postOf, expected) => {
+    const { h, p, b, ref } = agentCase(agent)
+    const persona = harnessPersona(h, p), id = personaInstanceId(p), bid = personaInstanceId(b)
+    const heldRow = harnessRow(h, persona, asSpawned(h, p, { ...(heldOf as (a: SupportedAgent) => PersonaGetResultOverrides)(agent), state: 'waiting' }))
+    const postRow = harnessRow(h, persona, asSpawned(h, p, { ...(postOf as (a: SupportedAgent) => PersonaGetResultOverrides)(agent), state: 'waiting' }))
+    const bHeld = Promise.withResolvers<void>()
+    const pAnswers = [postRow, heldRow, heldRow, heldRow]
+    h.script({ spawnQueue: [cannedErr(errInstanceIdCollision())], ...gonePath(h, p, b) })
+    const get = h.stub.client.get.bind(h.stub.client)
+    h.stub.client.get = async (params) => {
+      if (params.instance_id === bid) { await bHeld.promise; return harnessRow(h, harnessPersona(h, b), { state: 'waiting' }) }
+      // after the route's reads, any later read (a sequence's) finds the held row's life ended.
+      if (params.instance_id === id) return pAnswers.shift() ?? harnessRow(h, persona, { ...heldRow, state: LIVENESS_DEAD_ROW_ENDED })
+      return get(params)
+    }
+    const order = recordCallOrder(h)
+    // another caller's run, its P post-run get answered before the launch begins.
+    const run = sweepDeadTmuxChannel(b, 'dead-session')
+    for (let turn = 0; turn < 500 && pAnswers.length > 3; turn++) await new Promise((done) => setImmediate(done))
+    expect(pAnswers).toHaveLength(3)
+    const launching = h.launch(p)
+    for (let turn = 0; turn < 500 && h.stub.calls.sendKeysCalls.length === 0; turn++) await new Promise((done) => setImmediate(done))
+    for (let turn = 0; turn < 20; turn++) await new Promise((done) => setImmediate(done))
+    bHeld.resolve()
+    const result = await launching
+    await run
+
+    // one run in all (the route's sweep joined it), one post-run get per listed persona.
+    expect(launchAndReads(order).filter((verb) => verb === 'findMissing')).toHaveLength(1)
+    expect(launchAndReads(order).filter((verb) => verb === 'get')).toHaveLength(5)
+    if (expected === 'resume') {
+      expect(result).toStrictEqual({ key: p, action: 'resumed' })
+      expect([h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[], []])
+      return
+    }
+    // the held row's switch, on the route's live read with dead evidence: the live-row sequence, then one reuse naming the Bot's Agent.
+    expect(result).toStrictEqual({ key: p, action: 'sequence-waiting' })
+    expect(await h.driveSequence(h.sequenceSettled(p))).toMatchObject({ kind: LIVE_ROW_OUTCOME_LAUNCHED, launchKind: LIVE_ROW_LAUNCH_REUSE, result: { key: p, action: 'spawned' } })
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    expectConfiguredReuses(h, p)
+    expect(agentStepLines(h, ref)).toEqual([agentSwitchFreshStartLine(ref, OTHER_AGENT[agent], agent)])
+  })
+
+  test.each(BOTH_AGENTS.flatMap((agent) => [
+    ['alike: the held row decides (a resume), with no extra line', () => ({}), () => ({}), 'resume'],
+    ['the post-run row the other Agent\'s', () => ({}), (a: SupportedAgent) => ({ agent: OTHER_AGENT[a] }), 'deferred'],
+    ['the held row the other Agent\'s, the post-run row matching', (a: SupportedAgent) => ({ agent: OTHER_AGENT[a] }), () => ({}), 'deferred'],
+    ['the post-run row unreadable', () => ({}), () => ({ agent: undefined }), 'deferred'],
+    ['the post-run row\'s session id different', () => ({}), () => ({ session_id: 'another-session' }), 'deferred'],
+  ].map(([label, heldOf, postOf, expected]) => [agent, label, heldOf, postOf, expected] as const)))('a %s Bot whose joined run\'s post-run get overlapped its collision get, %s', async (agent, _label, heldOf, postOf, expected) => {
+    const { h, p, b, ref } = agentCase(agent)
+    const persona = harnessPersona(h, p)
+    const heldRow = harnessRow(h, persona, asSpawned(h, p, { ...(heldOf as (a: SupportedAgent) => PersonaGetResultOverrides)(agent), state: 'waiting' }))
+    // a non-finished post-run state: no state rule is pinned here (R4-CR1).
+    const postRow = harnessRow(h, persona, asSpawned(h, p, { ...(postOf as (a: SupportedAgent) => PersonaGetResultOverrides)(agent), state: 'waiting' }))
+
+    // the run stays in flight while P's post-run get is held, until the route's sweep has joined it.
+    const { result, order } = await overlapping(h, p, {
+      collision: heldRow, otherRow: postRow,
+      startOther: () => sweepDeadTmuxChannel(b, 'dead-session'),
+      // the launch's reconnect has answered GONE: its route's sweep joins the run next.
+      joined: () => h.stub.calls.sendKeysCalls.length > 0,
+      script: gonePath(h, p, b),
+      afterOther: () => heldRow,
+    })
+
+    expect(launchAndReads(order).filter((verb) => verb === 'findMissing')).toHaveLength(1)
+    if (expected === 'resume') {
+      expect(result).toStrictEqual({ key: p, action: 'resumed' })
+      expect([h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[], []])
+      return
+    }
+    // neither may decide: the existing uncounted deferral, nothing launched or armed.
+    expect(result).toStrictEqual({ key: p, action: 'deferred' })
+    expect([h.stub.calls.resumeCalls, h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[], [], []])
+    expect([getFailureCount(p), h.triggers.filter((t) => t.key === p), h.notices]).toEqual([0, [], []])
+  })
+
+  test('a Codex Bot whose joined run\'s overlapping post-run row has no Bot MCP URL label: deferred', async () => {
+    const { h, p, b, ref } = agentCase(CODEX_PROFILE.agent)
+    const persona = harnessPersona(h, p)
+    const heldRow = harnessRow(h, persona, asSpawned(h, p, { state: 'waiting' }))
+    const { result } = await overlapping(h, p, {
+      collision: heldRow, otherRow: harnessRow(h, persona, withoutLabel(h, p, BOT_MCP_URL_LABEL_KEY, { state: 'waiting' })),
+      startOther: () => sweepDeadTmuxChannel(b, 'dead-session'),
+      joined: () => h.stub.calls.sendKeysCalls.length > 0,
+      script: gonePath(h, p, b),
+      afterOther: () => heldRow,
+    })
+    expect(result).toStrictEqual({ key: p, action: 'deferred' })
+    expect([h.stub.calls.resumeCalls, h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[], [], []])
+  })
+
+  // --- R4-CR1: identity is ordered first; a post-run state applies (lastRead,
+  // voided dead evidence) only when its get was issued after the path's own
+  // readings, so an older, overlapping or merely newer-than-held joined
+  // reading never voids the route's GONE or becomes its last read.
+
+  /** The voiding line for P's GONE by a post-sweep read, whatever state it names. */
+  const goneVoidedLines = (h: RecoveryHarness, ref: string): string[] => voidedEvidenceLines(h, ref)
+
+  test.each(BOTH_AGENTS.flatMap((agent) => [
+    ['the other Agent\'s, its older post-run row matching and `ended`', (a: SupportedAgent) => ({ agent: OTHER_AGENT[a] }), () => ({}), 'switch', LIVENESS_DEAD_ROW_ENDED],
+    ['the other Agent\'s, its older post-run get answering no row', (a: SupportedAgent) => ({ agent: OTHER_AGENT[a] }), () => ({}), 'switch', 'no row'],
+    ['matching, its older post-run row the other Agent\'s and `ended`', () => ({}), (a: SupportedAgent) => ({ agent: OTHER_AGENT[a] }), 'resume', LIVENESS_DEAD_ROW_ENDED],
+  ].map(([label, heldOf, postOf, expected, postState]) => [agent, label, heldOf, postOf, expected, postState] as const)))('R4-CR1: a %s Bot whose held row is %s: the GONE stands and the last read stays live (no voiding line)', async (agent, _label, heldOf, postOf, expected, postState) => {
+    const { h, p, b, ref } = agentCase(agent)
+    const persona = harnessPersona(h, p), id = personaInstanceId(p), bid = personaInstanceId(b)
+    const heldRow = harnessRow(h, persona, asSpawned(h, p, { ...(heldOf as (a: SupportedAgent) => PersonaGetResultOverrides)(agent), state: 'waiting' }))
+    const postRow = harnessRow(h, persona, asSpawned(h, p, { ...(postOf as (a: SupportedAgent) => PersonaGetResultOverrides)(agent), state: LIVENESS_DEAD_ROW_ENDED }))
+    const bHeld = Promise.withResolvers<void>()
+    let postAnswered = false
+    const pAnswers: Array<GetResult | Error> = [postState === 'no row' ? errSpawnNotFound() : postRow, heldRow, heldRow, heldRow]
+    h.script({ spawnQueue: [cannedErr(errInstanceIdCollision())], ...gonePath(h, p, b) })
+    const get = h.stub.client.get.bind(h.stub.client)
+    h.stub.client.get = async (params) => {
+      if (params.instance_id === bid) { await bHeld.promise; return harnessRow(h, harnessPersona(h, b), { state: 'waiting' }) }
+      if (params.instance_id === id) {
+        const next = pAnswers.shift() ?? harnessRow(h, persona, { ...heldRow, state: LIVENESS_DEAD_ROW_ENDED })
+        if (pAnswers.length === 3) postAnswered = true
+        if (next instanceof Error) throw next
+        return next
+      }
+      return get(params)
+    }
+    const run = sweepDeadTmuxChannel(b, 'dead-session')
+    for (let turn = 0; turn < 500 && !postAnswered; turn++) await new Promise((done) => setImmediate(done))
+    const launching = h.launch(p)
+    for (let turn = 0; turn < 500 && h.stub.calls.sendKeysCalls.length === 0; turn++) await new Promise((done) => setImmediate(done))
+    for (let turn = 0; turn < 20; turn++) await new Promise((done) => setImmediate(done))
+    bHeld.resolve()
+    const result = await launching
+    await run
+
+    expect(goneVoidedLines(h, ref)).toEqual([])
+    if (expected === 'resume') {
+      expect(result).toStrictEqual({ key: p, action: 'resumed' })
+      return
+    }
+    // a live last read with the GONE: the live-row sequence, not an immediate finished-row (or no-row) reuse.
+    expect(result).toStrictEqual({ key: p, action: 'sequence-waiting' })
+    expect(agentStepLines(h, ref)).toEqual([agentSwitchFreshStartLine(ref, OTHER_AGENT[agent], agent)])
+    expect(await h.driveSequence(h.sequenceSettled(p))).toMatchObject({ kind: LIVE_ROW_OUTCOME_LAUNCHED, launchKind: LIVE_ROW_LAUNCH_REUSE })
+    expectConfiguredReuses(h, p)
+  })
+
+  test.each(BOTH_AGENTS.flatMap((agent) => [
+    ['alike, the post-run row `ended`: the held row resumes', () => ({}), 'resume'],
+    ['the post-run row the other Agent\'s and `ended`', (a: SupportedAgent) => ({ agent: OTHER_AGENT[a] }), 'deferred'],
+  ].map(([label, postOf, expected]) => [agent, label, postOf, expected] as const)))('R4-CR1: a %s Bot whose joined run\'s post-run get overlapped its collision get, %s; nothing voided', async (agent, _label, postOf, expected) => {
+    const { h, p, b, ref } = agentCase(agent)
+    const persona = harnessPersona(h, p)
+    const heldRow = harnessRow(h, persona, asSpawned(h, p, { state: 'waiting' }))
+    const { result } = await overlapping(h, p, {
+      collision: heldRow, otherRow: harnessRow(h, persona, asSpawned(h, p, { ...(postOf as (a: SupportedAgent) => PersonaGetResultOverrides)(agent), state: LIVENESS_DEAD_ROW_ENDED })),
+      startOther: () => sweepDeadTmuxChannel(b, 'dead-session'),
+      joined: () => h.stub.calls.sendKeysCalls.length > 0,
+      script: gonePath(h, p, b),
+      afterOther: () => heldRow,
+    })
+    expect(result).toStrictEqual({ key: p, action: expected === 'resume' ? 'resumed' : 'deferred' })
+    expect(goneVoidedLines(h, ref)).toEqual([])
+    if (expected === 'deferred') expect([h.stub.calls.resumeCalls, h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[], [], []])
+  })
+
+  // Item 4: a joined post-run get newer than the held Full Row (the
+  // reconnect's) but issued before the route (during the reconnect's
+  // send-keys): its identity is taken, its `ended` state is not.
+  test.each(BOTH_AGENTS)('R4-CR1: a %s Bot whose joined post-run row (the other Agent\'s, `ended`) is newer than the reconnect\'s rows but read during its send-keys: one switch line; the GONE stands and the last read stays live', async (agent) => {
+    const { h, p, b, ref } = agentCase(agent)
+    const persona = harnessPersona(h, p), id = personaInstanceId(p), bid = personaInstanceId(b)
+    const heldRow = harnessRow(h, persona, asSpawned(h, p, { state: 'waiting' }))
+    const postRow = harnessRow(h, persona, asSpawned(h, p, { agent: OTHER_AGENT[agent], state: LIVENESS_DEAD_ROW_ENDED }))
+    const bHeld = Promise.withResolvers<void>(), keysHeld = Promise.withResolvers<void>()
+    let routeReads = 0, run: Promise<unknown> | undefined
+    h.script({ spawnQueue: [cannedErr(errInstanceIdCollision())], findMissingResult: cannedFindMissing({ rows: { [id]: 'unverified_ids', [bid]: 'unverified_ids' } }) })
+    const get = h.stub.client.get.bind(h.stub.client)
+    h.stub.client.get = async (params) => {
+      if (params.instance_id === bid) { await bHeld.promise; return harnessRow(h, harnessPersona(h, b), { state: 'waiting' }) }
+      if (params.instance_id !== id) return get(params)
+      routeReads++
+      // the collision get and the reconnect's two gets read the held row; the run's post-run get the newer one.
+      if (run === undefined) return heldRow
+      return routeReads === 4 ? postRow : harnessRow(h, persona, { ...heldRow, state: LIVENESS_DEAD_ROW_ENDED })
+    }
+    h.stub.client.sendKeys = async () => {
+      // another caller's run, during the reconnect's send-keys; its P post-run get returns before GONE.
+      run = sweepDeadTmuxChannel(b, 'dead-session')
+      await keysHeld.promise
+      throw errTmuxSendKeys()
+    }
+    const launching = h.launch(p)
+    for (let turn = 0; turn < 500 && routeReads < 4; turn++) await new Promise((done) => setImmediate(done))
+    expect(routeReads).toBe(4)
+    keysHeld.resolve()
+    for (let turn = 0; turn < 50; turn++) await new Promise((done) => setImmediate(done))
+    bHeld.resolve()
+    const result = await launching
+    await run
+
+    expect(agentStepLines(h, ref)).toEqual([agentSwitchFreshStartLine(ref, OTHER_AGENT[agent], agent)])
+    expect(goneVoidedLines(h, ref)).toEqual([])
+    expect(result).toStrictEqual({ key: p, action: 'sequence-waiting' })
+    expect(await h.driveSequence(h.sequenceSettled(p))).toMatchObject({ kind: LIVE_ROW_OUTCOME_LAUNCHED, launchKind: LIVE_ROW_LAUNCH_REUSE })
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    expectConfiguredReuses(h, p)
+  })
+
+  // --- R4-CR2, the prompt path: the path's own sweep's post-run Full Row is
+  // folded into the held reading; a joined overlapping one that differs defers.
+  function promptRoute(h: RecoveryHarness, p: string, b?: string): RecoveryStubScript {
+    return {
+      readPaneError: errTmuxCaptureFailed(),
+      statusResult: cannedStatusResult({ state: LIVENESS_DEAD_ROW_ENDED }),
+      findMissingResult: cannedFindMissing({ rows: { [personaInstanceId(p)]: 'unverified_ids', ...(b === undefined ? {} : { [personaInstanceId(b)]: 'unverified_ids' }) } }),
+    }
+  }
+
+  test.each(BOTH_AGENTS.flatMap((agent) => [
+    ['the other Agent\'s: one switch line and a reuse, no resume', (a: SupportedAgent) => ({ agent: OTHER_AGENT[a] }), 'switch'],
+    ['unreadable: the defer line and deferred', () => ({ agent: undefined }), 'defer'],
+    ['matching: a resume', () => ({}), 'resume'],
+  ].map(([label, postOf, expected]) => [agent, label, postOf, expected] as const)))('R4-CR2: a %s Bot\'s prompt row (check_permission, pane GONE) whose own sweep\'s newer post-run row is %s', async (agent, _label, postOf, expected) => {
+    const { h, p, ref } = agentCase(agent)
+    const persona = harnessPersona(h, p)
+    h.script({
+      spawnQueue: [cannedErr(errInstanceIdCollision())],
+      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, asSpawned(h, p, { state: 'check_permission' }))), cannedOk<GetResult>(harnessRow(h, persona, asSpawned(h, p, { ...(postOf as (a: SupportedAgent) => PersonaGetResultOverrides)(agent), state: LIVENESS_DEAD_ROW_ENDED })))],
+      ...promptRoute(h, p),
+    })
+    const order = recordCallOrder(h)
+
+    const result = await h.launch(p)
+
+    expect(launchAndReads(order).slice(0, 4)).toEqual(['spawn', 'get', 'findMissing', 'get'])
+    if (expected === 'resume') {
+      expect(result).toStrictEqual({ key: p, action: 'resumed' })
+      expect(agentStepLines(h, ref)).toEqual([])
+      return
+    }
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    if (expected === 'defer') {
+      expect(result).toStrictEqual({ key: p, action: 'deferred' })
+      expect([h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[], [agentUnreadableDeferLine(ref)]])
+      return
+    }
+    expect(result).toStrictEqual({ key: p, action: 'spawned' })
+    expectConfiguredReuses(h, p)
+    expect(agentStepLines(h, ref)).toEqual([agentSwitchFreshStartLine(ref, OTHER_AGENT[agent], agent)])
+  })
+
+  test.each(BOTH_AGENTS)('R4-CR2: a %s Bot\'s prompt path joining a run whose post-run get overlapped the collision get and differs: deferred, no dead-session route line, no resume or reuse', async (agent) => {
+    const { h, p, b, ref } = agentCase(agent)
+    const persona = harnessPersona(h, p)
+    const heldRow = harnessRow(h, persona, asSpawned(h, p, { state: 'check_permission' }))
+    const { result } = await overlapping(h, p, {
+      collision: heldRow, otherRow: harnessRow(h, persona, asSpawned(h, p, { agent: OTHER_AGENT[agent], state: LIVENESS_DEAD_ROW_ENDED })),
+      startOther: () => sweepDeadTmuxChannel(b, 'dead-session'),
+      joined: () => h.stub.calls.readPaneCalls.length > 0,
+      script: promptRoute(h, p, b),
+      afterOther: () => heldRow,
+    })
+    expect(result).toStrictEqual({ key: p, action: 'deferred' })
+    expect([h.stub.calls.resumeCalls, h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[], [], []])
+    expect(h.errors.filter((line) => line.startsWith(`[slack] spawnForPersona: dead session for ${ref}`))).toEqual([])
+  })
+
+  test.each(BOTH_AGENTS)('R4-CR2: a %s Bot\'s prompt path joining an older run (its post-run row the other Agent\'s): the collision row decides, a resume', async (agent) => {
+    const { h, p, b, ref } = agentCase(agent)
+    const persona = harnessPersona(h, p), id = personaInstanceId(p), bid = personaInstanceId(b)
+    const heldRow = harnessRow(h, persona, asSpawned(h, p, { state: 'check_permission' }))
+    const bHeld = Promise.withResolvers<void>()
+    const pAnswers: GetResult[] = [harnessRow(h, persona, asSpawned(h, p, { agent: OTHER_AGENT[agent], state: LIVENESS_DEAD_ROW_ENDED })), heldRow]
+    h.script({ spawnQueue: [cannedErr(errInstanceIdCollision())], ...promptRoute(h, p, b) })
+    const get = h.stub.client.get.bind(h.stub.client)
+    h.stub.client.get = async (params) => {
+      if (params.instance_id === bid) { await bHeld.promise; return harnessRow(h, harnessPersona(h, b), { state: 'waiting' }) }
+      if (params.instance_id === id) return pAnswers.shift() ?? heldRow
+      return get(params)
+    }
+    const run = sweepDeadTmuxChannel(b, 'dead-session')
+    for (let turn = 0; turn < 500 && pAnswers.length > 1; turn++) await new Promise((done) => setImmediate(done))
+    const launching = h.launch(p)
+    for (let turn = 0; turn < 500 && h.stub.calls.readPaneCalls.length === 0; turn++) await new Promise((done) => setImmediate(done))
+    for (let turn = 0; turn < 20; turn++) await new Promise((done) => setImmediate(done))
+    bHeld.resolve()
+    const result = await launching
+    await run
+    expect(result).toStrictEqual({ key: p, action: 'resumed' })
+    expect([h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[], []])
+  })
+
+  // --- R4-CR2, the wait: the sweeps' post-run Full Rows and every inspection
+  // are folded; a dead-session end carries the newest, or is unordered.
+  test.each(BOTH_AGENTS)('R4-CR2: a %s Bot\'s wait whose up-front sweep reads the other Agent\'s newer row, then status answers no row: the absent end carries it, so a switch, never a resume', async (agent) => {
+    const { h, p, ref } = agentCase(agent)
+    fastPolls(h)
+    const persona = harnessPersona(h, p)
+    h.script({
+      spawnQueue: [cannedErr(errInstanceIdCollision())],
+      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, asSpawned(h, p, { state: 'working' }))), cannedOk<GetResult>(harnessRow(h, persona, asSpawned(h, p, { agent: OTHER_AGENT[agent], state: 'working' })))],
+      findMissingResult: cannedFindMissing({ rows: { [personaInstanceId(p)]: 'unverified_ids' } }),
+      statusError: errSpawnNotFound(),
+    })
+    await h.launch(p)
+    await h.settle()
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    expect(agentStepLines(h, ref)).toEqual([agentSwitchFreshStartLine(ref, OTHER_AGENT[agent], agent)])
+    expectConfiguredReuses(h, p)
+  })
+
+  test.each(BOTH_AGENTS)('R4-CR2: a %s Bot\'s wait ending at the timeout: its sweep\'s post-run row (the other Agent\'s) is carried at the finished end, so a switch', async (agent) => {
+    const { h, p, ref } = agentCase(agent)
+    deadlineAtStart(h)
+    const persona = harnessPersona(h, p)
+    const other = harnessRow(h, persona, asSpawned(h, p, { agent: OTHER_AGENT[agent], state: LIVENESS_DEAD_ROW_ENDED }))
+    h.script({
+      spawnQueue: [cannedErr(errInstanceIdCollision())],
+      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, asSpawned(h, p, { state: 'working' })))],
+      getResult: other,
+      findMissingResult: cannedFindMissing({ rows: { [personaInstanceId(p)]: 'unverified_ids' } }),
+      statusResult: cannedStatusResult({ state: LIVENESS_DEAD_ROW_ENDED }),
+    })
+    await h.launch(p)
+    await h.settle()
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    expect(agentStepLines(h, ref)).toEqual([agentSwitchFreshStartLine(ref, OTHER_AGENT[agent], agent)])
+    expectConfiguredReuses(h, p)
+  })
+
+  test.each(BOTH_AGENTS)('R4-CR2: a %s Bot\'s poll carries an inspection row from an earlier `working` poll to a later absent end: a switch', async (agent) => {
+    const { h, p, ref } = agentCase(agent)
+    fastPolls(h)
+    const persona = harnessPersona(h, p)
+    h.script({
+      spawnQueue: [cannedErr(errInstanceIdCollision())],
+      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, asSpawned(h, p, { state: 'working' }))), cannedOk<GetResult>(harnessRow(h, persona, asSpawned(h, p, { agent: OTHER_AGENT[agent], state: 'working' })))],
+      statusQueue: [cannedOk(cannedStatusResult({ state: 'working' })), cannedErr<StatusResult>(errSpawnNotFound())],
+    })
+    await h.launch(p)
+    await h.settle()
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    expect(agentStepLines(h, ref)).toEqual([agentSwitchFreshStartLine(ref, OTHER_AGENT[agent], agent)])
+    expectConfiguredReuses(h, p)
+  })
+
+  // The later own inspection reads the state the `status` read (`ended`), so
+  // it decides; read live at that status (R5-CR2), it is never paired with
+  // it, and the end stays undecided: deferred.
+  test.each(BOTH_AGENTS.flatMap((agent) => [['status answers no row (no later own reading): unordered, deferred', 'absent'], ['a later own inspection, newer than both, matching: it decides, a resume', 'inspected'], ['R5-CR2: a later own inspection, newer than both, matching but read live at the finished status: deferred', 'inspected-live']].map(([label, end]) => [agent, label, end] as const)))('R4-CR2: a %s Bot\'s wait whose joined up-front sweep row overlapped the collision row and differs; %s', async (agent, _label, end) => {
+    const { h, p, b, ref } = agentCase(agent)
+    fastPolls(h)
+    const persona = harnessPersona(h, p)
+    const collision = harnessRow(h, persona, asSpawned(h, p, { state: 'working' }))
+    const workingWait = Promise.withResolvers<void>()
+    const { result } = await overlapping(h, p, {
+      collision, otherRow: harnessRow(h, persona, asSpawned(h, p, { agent: OTHER_AGENT[agent], state: 'working' })),
+      startOther: () => sweepDeadTmuxChannel(b, 'dead-session'),
+      launch: () => spawnForPersona(persona, h.config, true, { onWorkingRowWait: workingWait.resolve }),
+      joined: workingWait.promise,
+      script: {
+        findMissingResult: cannedFindMissing({ rows: { [personaInstanceId(p)]: 'unverified_ids', [personaInstanceId(b)]: 'unverified_ids' } }),
+        ...(end === 'absent' ? { statusError: errSpawnNotFound() } : { statusResult: cannedStatusResult({ state: LIVENESS_DEAD_ROW_ENDED }) }),
+      },
+      afterOther: () => (end === 'inspected' ? harnessRow(h, persona, { ...collision, state: LIVENESS_DEAD_ROW_ENDED }) : collision),
+    })
+    if (end !== 'inspected') {
+      expect(result).toStrictEqual({ key: p, action: 'deferred' })
+      expect([h.stub.calls.resumeCalls, h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[], [], []])
+      expect(h.errors.filter((line) => line.includes(waitRowAbsentLine(`persona=${p}`)) || line.includes(waitRowAbsentLine(ref)))).toEqual([])
+      if (end === 'inspected-live') expect(h.errors.filter((line) => line === waitRowFinishedLine(ref, LIVENESS_DEAD_ROW_ENDED) || line === waitRowFinishedLine(`persona=${p}`, LIVENESS_DEAD_ROW_ENDED))).toEqual([])
+      return
+    }
+    expect(result).toStrictEqual({ key: p, action: 'resumed' })
+    expect(agentStepLines(h, ref)).toEqual([])
+  })
+
+  // --- The reconnect's newest Full Row (audit row 4): the route compares the
+  // reconnect's later `get`s, not the older collision row.
+  test.each(BOTH_AGENTS.flatMap((agent) => [['the reconnect\'s gets read the other Agent\'s row: a switch, not a resume', 'switch'], ['the collision row the other Agent\'s, the reconnect\'s gets matching: a resume', 'resume']].map(([label, expected]) => [agent, label, expected] as const)))('reconnect: a %s Bot whose waiting collision row\'s reconnect answers GONE, %s', async (agent, _label, expected) => {
+    const { h, p, ref } = agentCase(agent)
+    const persona = harnessPersona(h, p)
+    const matching = harnessRow(h, persona, asSpawned(h, p, { state: 'waiting' }))
+    const other = harnessRow(h, persona, asSpawned(h, p, { agent: OTHER_AGENT[agent], state: 'waiting' }))
+    const [collision, later] = expected === 'switch' ? [matching, other] : [other, matching]
+    h.script({ spawnQueue: [cannedErr(errInstanceIdCollision())], getQueue: [cannedOk<GetResult>(collision), cannedOk<GetResult>(later), cannedOk<GetResult>(later)], getResult: harnessRow(h, persona, { ...later, state: LIVENESS_DEAD_ROW_ENDED }), sendKeysError: errTmuxSendKeys() })
+    const result = await h.launch(p)
+    if (expected === 'resume') {
+      expect(result).toStrictEqual({ key: p, action: 'resumed' })
+      expect(agentStepLines(h, ref)).toEqual([])
+      return
+    }
+    expect(agentStepLines(h, ref)).toEqual([agentSwitchFreshStartLine(ref, OTHER_AGENT[agent], agent)])
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    if (result.action === 'sequence-waiting') await h.driveSequence(h.sequenceSettled(p))
+    expectConfiguredReuses(h, p)
+  })
+
+  test.each(BOTH_AGENTS)('reconnect: a %s Bot whose reconnect\'s before-Enter get (the newest) reads the other Agent\'s row, then Enter answers GONE: a switch', async (agent) => {
+    const { h, p, ref } = agentCase(agent)
+    const persona = harnessPersona(h, p)
+    const matching = harnessRow(h, persona, asSpawned(h, p, { state: 'waiting' }))
+    const other = harnessRow(h, persona, asSpawned(h, p, { agent: OTHER_AGENT[agent], state: 'waiting' }))
+    h.script({
+      spawnQueue: [cannedErr(errInstanceIdCollision())],
+      getQueue: [cannedOk<GetResult>(matching), cannedOk<GetResult>(matching), cannedOk<GetResult>(matching), cannedOk<GetResult>(other)],
+      getResult: harnessRow(h, persona, { ...other, state: LIVENESS_DEAD_ROW_ENDED }),
+      sendKeysQueue: [cannedOk({}), cannedErr(errTmuxSendKeys())],
+    })
+    const result = await h.launch(p)
+    expect(h.stub.calls.sendKeysCalls.length).toBe(2)
+    expect(agentStepLines(h, ref)).toEqual([agentSwitchFreshStartLine(ref, OTHER_AGENT[agent], agent)])
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    if (result.action === 'sequence-waiting') await h.driveSequence(h.sequenceSettled(p))
+    expectConfiguredReuses(h, p)
+  })
+
+  // --- foldRowReading, the unit.
+  test('foldRowReading: newer, older, same, unorderable; unordered evidence resolved by a newer reading, ignoring an older one, widened by an overlapping one; no candidate keeps the object', () => {
+    const { h, p } = agentCase(CODEX_PROFILE.agent)
+    const persona = harnessPersona(h, p)
+    const row = harnessRow(h, persona, asSpawned(h, p, { state: 'working' }))
+    const differing = { ...row, agent: CLAUDE_PROFILE.agent } as GetResult
+    const held = { reading: { row, span: span(10, 20) } }
+    expect(foldRowReading(held, undefined, persona)).toBe(held)
+    expect(foldRowReading(held, { row: differing, span: span(21, 22) }, persona)).toEqual({ reading: { row: differing, span: span(21, 22) } })
+    expect(foldRowReading(held, { row: differing, span: span(1, 9) }, persona)).toBe(held)
+    // an alike reading keeps the selection; its later return point is kept as the bound (R5-CR1).
+    expect(foldRowReading(held, { row, span: span(15, 25) }, persona)).toEqual({ ...held, returnedBy: 25 })
+    const unordered = foldRowReading(held, { row: differing, span: span(15, 25) }, persona)
+    expect(unordered).toEqual({ ...held, unordered: span(10, 25) })
+    expect(foldRowReading(unordered, { row, span: span(26, 27) }, persona)).toEqual({ reading: { row, span: span(26, 27) } })
+    expect(foldRowReading(unordered, { row, span: span(1, 9) }, persona)).toBe(unordered)
+    expect(foldRowReading(unordered, { row, span: span(5, 30) }, persona)).toEqual({ ...held, unordered: span(5, 30) })
+    expect(foldRowReading({}, { row, span: span(1, 2) }, persona)).toEqual({ reading: { row, span: span(1, 2) } })
+  })
+
+  /** `count` event-loop turns. */
+  const turns = async (count: number): Promise<void> => {
+    for (let turn = 0; turn < count; turn++) await new Promise((done) => setImmediate(done))
+  }
+  /** Event-loop turns until `ready()`, at most 500; then `ready()` must hold. */
+  const turnsUntil = async (ready: () => boolean): Promise<void> => {
+    for (let turn = 0; turn < 500 && !ready(); turn++) await new Promise((done) => setImmediate(done))
+    expect(ready()).toBe(true)
+  }
+  /** The dead-session route's line for `ref`, logged before its sweep. */
+  const routeLogged = (h: RecoveryHarness, ref: string) => (): boolean => h.errors.some((line) => line.startsWith(`[slack] spawnForPersona: dead session for ${ref}`))
+
+  // --- R5-CR1, the units: the reviewer's trace, its permutations, `same`,
+  // and (R5-CR3) a `cwd` that differs makes two overlapping readings unorderable.
+  test('R5-CR1 foldRowReading, the reviewer\'s trace: A [1,4], A\' [2,10] alike, then B [5,6] differing is unordered within the bound 10; one issued at 11 resolves it, one at 9 does not', () => {
+    const { h, p } = agentCase(CODEX_PROFILE.agent)
+    const persona = harnessPersona(h, p)
+    const a = { row: harnessRow(h, persona, asSpawned(h, p, { state: 'working' })), span: span(1, 4) }
+    const aAlike = { row: { ...a.row }, span: span(2, 10) }
+    const b = { row: { ...a.row, agent: CLAUDE_PROFILE.agent } as GetResult, span: span(5, 6) }
+    const bounded = foldRowReading({ reading: a }, aAlike, persona)
+    expect(bounded).toEqual({ reading: a, returnedBy: 10 })
+    const unordered = foldRowReading(bounded, b, persona)
+    expect(unordered).toEqual({ reading: a, unordered: span(1, 6), returnedBy: 10 })
+    expect(foldRowReading(unordered, { row: b.row, span: span(11, 12) }, persona)).toEqual({ reading: { row: b.row, span: span(11, 12) } })
+    expect(foldRowReading(unordered, { row: a.row, span: span(11, 12) }, persona)).toEqual({ reading: { row: a.row, span: span(11, 12) } })
+    expect(foldRowReading(unordered, { row: b.row, span: span(9, 12) }, persona)).toEqual({ reading: a, unordered: span(1, 12) })
+    expect(foldRowReading(unordered, { row: a.row, span: span(9, 12) }, persona)).toEqual({ reading: a, unordered: span(1, 12) })
+  })
+
+  test('R5-CR1 foldRowReading permutations: B before A\' ends unordered too; A\' alone keeps the bound, an alike reading inside it keeps it; a differing one issued at the bound is unordered, one issued after it is adopted and the bound dropped', () => {
+    const { h, p } = agentCase(CODEX_PROFILE.agent)
+    const persona = harnessPersona(h, p)
+    const a = { row: harnessRow(h, persona, asSpawned(h, p, { state: 'working' })), span: span(1, 4) }
+    const aAlike = { row: { ...a.row }, span: span(2, 10) }
+    const b = { row: { ...a.row, agent: CLAUDE_PROFILE.agent } as GetResult, span: span(5, 6) }
+    const bFirst = foldRowReading({ reading: a }, b, persona)
+    expect(bFirst).toEqual({ reading: b })
+    expect(foldRowReading(bFirst, aAlike, persona)).toEqual({ reading: b, unordered: span(2, 10) })
+    const bounded = foldRowReading({ reading: a }, aAlike, persona)
+    expect(foldRowReading(bounded, { row: a.row, span: span(5, 6) }, persona)).toEqual({ reading: a, returnedBy: 10 })
+    expect(foldRowReading(bounded, { row: b.row, span: span(10, 12) }, persona)).toEqual({ reading: a, unordered: span(1, 12) })
+    expect(foldRowReading(bounded, { row: b.row, span: span(11, 12) }, persona)).toEqual({ reading: { row: b.row, span: span(11, 12) } })
+  })
+
+  test('R5-CR1 foldRowReading, same: a new object carrying the alike reading\'s later return point; none when it returned no later. R5-CR3 orderRowReadings: a cwd that differs is unorderable', () => {
+    const { h, p } = agentCase(CODEX_PROFILE.agent)
+    const persona = harnessPersona(h, p)
+    const row = harnessRow(h, persona, asSpawned(h, p, { state: 'working' }))
+    const held = { reading: { row, span: span(10, 20) } }
+    const later = foldRowReading(held, { row: { ...row, state: LIVENESS_DEAD_ROW_ENDED }, span: span(15, 25) }, persona)
+    expect(later).not.toBe(held)
+    expect(later).toEqual({ ...held, returnedBy: 25 })
+    const inside = foldRowReading(held, { row, span: span(12, 18) }, persona)
+    expect(inside).toEqual(held)
+    expect('returnedBy' in inside).toBe(false)
+    expect(orderRowReadings(held.reading, { ...row, cwd: join(h.home, 'r5-elsewhere') }, span(15, 25), persona)).toBe('unorderable')
+    expect(orderRowReadings(held.reading, { ...row, cwd: join(h.home, 'r5-elsewhere') }, span(21, 25), persona)).toBe('newer')
+    expect(foldRowReading(held, { row: { ...row, cwd: join(h.home, 'r5-elsewhere') }, span: span(15, 25) }, persona)).toEqual({ ...held, unordered: span(10, 25) })
+  })
+
+  // --- R5-CR1 at the wait, both arrival orders. Order 1: another caller's run
+  // (B's escalate-dead sweep, started while the collision get is out) reads P
+  // alike but returns late, and the wait's up-front sweep joins it; another
+  // caller's inspection, issued after the collision get returned but before
+  // that alike row returned, reads P on the other Agent (finished), and the
+  // wait's poll joins it. Order 2: an alike inspection overlapping the
+  // collision get is joined after the wait's own sweep adopted a differing row.
+  test.each(BOTH_AGENTS)('R5-CR1: a %s Bot\'s wait takes in a joined alike sweep row returning late, then joins a differing inspection issued before that row returned: unordered, deferred', async (agent) => {
+    const { h, p, b, ref } = agentCase(agent)
+    fastPolls(h)
+    const persona = harnessPersona(h, p), id = personaInstanceId(p)
+    const collision = harnessRow(h, persona, asSpawned(h, p, { state: 'working' }))
+    // the collision get; the run's P post-run get (alike); the inspection's get (the other Agent, finished).
+    const answers = [collision, collision, harnessRow(h, persona, asSpawned(h, p, { agent: OTHER_AGENT[agent], state: LIVENESS_DEAD_ROW_ENDED }))]
+    const gates = answers.map(() => Promise.withResolvers<void>())
+    let pGets = 0, run: Promise<unknown> | undefined
+    h.script({
+      spawnQueue: [cannedErr(errInstanceIdCollision())],
+      findMissingResult: cannedFindMissing({ rows: { [id]: 'unverified_ids', [personaInstanceId(b)]: 'unverified_ids' } }),
+      statusResult: cannedStatusResult({ state: LIVENESS_DEAD_ROW_ENDED }),
+    })
+    const get = h.stub.client.get.bind(h.stub.client)
+    h.stub.client.get = async (params) => {
+      if (params.instance_id !== id) return get(params)
+      const n = pGets++
+      if (n === 0) run = sweepDeadTmuxChannel(b, 'dead-session')
+      if (n >= answers.length) return harnessRow(h, persona, { ...collision, state: LIVENESS_DEAD_ROW_ENDED })
+      await gates[n]!.promise
+      return answers[n]!
+    }
+    const launching = h.launch(p)
+    await turnsUntil(() => pGets === 2)
+    gates[0]!.resolve()
+    // the wait's up-front sweep joins the run (no call shows the join).
+    await turns(50)
+    const inspection = inspectPersonaUpgrade(p, persona, true)
+    await turnsUntil(() => pGets === 3)
+    gates[1]!.resolve()
+    // the run ends; the wait's poll reads `status` ended and joins the inspection.
+    await turnsUntil(() => h.stub.calls.statusCalls.length > 0)
+    await turns(20)
+    gates[2]!.resolve()
+    const result = await launching
+    await run
+    await inspection
+
+    expect(result).toStrictEqual({ key: p, action: 'deferred' })
+    expect(pGets).toBe(3)
+    expect([h.stub.calls.resumeCalls, h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[], [], []])
+    expect(h.errors.filter((line) => line === waitRowFinishedLine(ref, LIVENESS_DEAD_ROW_ENDED) || line === waitRowFinishedLine(`persona=${p}`, LIVENESS_DEAD_ROW_ENDED))).toEqual([])
+    expectNothingCounted(h, p)
+  })
+
+  test.each(BOTH_AGENTS)('R5-CR1: a %s Bot\'s wait adopts its own sweep\'s differing row, then joins an alike inspection that overlapped its collision get: unordered, deferred', async (agent) => {
+    const { h, p, ref } = agentCase(agent)
+    fastPolls(h)
+    const persona = harnessPersona(h, p), id = personaInstanceId(p)
+    const collision = harnessRow(h, persona, asSpawned(h, p, { state: 'working' }))
+    // the collision get; the inspection's get (alike, finished); the wait's own sweep's post-run get (the other Agent).
+    const answers = [collision, harnessRow(h, persona, { ...collision, state: LIVENESS_DEAD_ROW_ENDED }), harnessRow(h, persona, asSpawned(h, p, { agent: OTHER_AGENT[agent], state: 'working' }))]
+    const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()]
+    let pGets = 0, inspection: Promise<unknown> | undefined
+    h.script({ spawnQueue: [cannedErr(errInstanceIdCollision())], findMissingResult: unverifiedRowsOf(p), statusResult: cannedStatusResult({ state: LIVENESS_DEAD_ROW_ENDED }) })
+    const get = h.stub.client.get.bind(h.stub.client)
+    h.stub.client.get = async (params) => {
+      if (params.instance_id !== id) return get(params)
+      const n = pGets++
+      if (n === 0) inspection = inspectPersonaUpgrade(p, persona, true)
+      if (n < gates.length) await gates[n]!.promise
+      return answers[Math.min(n, answers.length - 1)]!
+    }
+    const launching = h.launch(p)
+    await turnsUntil(() => pGets === 2)
+    gates[0]!.resolve()
+    await turnsUntil(() => h.stub.calls.statusCalls.length > 0)
+    await turns(20)
+    gates[1]!.resolve()
+    const result = await launching
+    await inspection
+
+    expect(result).toStrictEqual({ key: p, action: 'deferred' })
+    expect(pGets).toBe(3)
+    expect([h.stub.calls.resumeCalls, h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[], [], []])
+    expectNothingCounted(h, p)
+  })
+
+  // --- R5-CR1 across the hand-off: the wait ends finished holding only
+  // readings alike with the collision row (an inspection that overlapped the
+  // collision get and returned late), so it carries no row but their bound
+  // (`readsReturnedBy`). The route's post-run reading is ordered against
+  // that bound. The memo window is 0, so every sweep makes or joins a run.
+  test.each(BOTH_AGENTS.flatMap((agent) => [
+    ['from a joined run whose get was issued after the collision get returned but before that bound: unordered, deferred', 'joined'],
+    ['from the route\'s own run, issued after the bound: adopted, a switch', 'own'],
+  ].map(([label, kind]) => [agent, label, kind] as const)))('R5-CR1: a %s Bot\'s wait ends finished on an alike inspection that overlapped its collision get; the route\'s post-run row, the other Agent\'s, %s', async (agent, _label, kind) => {
+    const { h, p, b, ref } = agentCase(agent)
+    fastPolls(h)
+    _setFindMissingMemoTtlMs(0)
+    const persona = harnessPersona(h, p), id = personaInstanceId(p)
+    const collision = harnessRow(h, persona, asSpawned(h, p, { state: 'working' }))
+    const alike = harnessRow(h, persona, asSpawned(h, p, { state: LIVENESS_DEAD_ROW_ENDED }))
+    const other = harnessRow(h, persona, asSpawned(h, p, { agent: OTHER_AGENT[agent], state: LIVENESS_DEAD_ROW_ENDED }))
+    const collisionHeld = Promise.withResolvers<void>(), inspectionHeld = Promise.withResolvers<void>(), runHeld = Promise.withResolvers<void>()
+    let runs = 0, pGets = 0, inspection: Promise<unknown> | undefined, run: Promise<unknown> | undefined
+    h.script({
+      spawnQueue: [cannedErr(errInstanceIdCollision())],
+      // the wait's own sweep lists no row; every later run lists P (and B).
+      findMissingFn: () => (++runs === 1 ? cannedFindMissing() : cannedFindMissing({ rows: { [id]: 'unverified_ids', [personaInstanceId(b)]: 'unverified_ids' } })),
+      statusFn: (params) => {
+        // joined: another caller's run starts at the wait's poll, while the alike inspection is out.
+        if (kind === 'joined' && params.instance_id === id && run === undefined) run = sweepDeadTmuxChannel(b, 'dead-session')
+        return cannedStatusResult({ state: LIVENESS_DEAD_ROW_ENDED })
+      },
+    })
+    const get = h.stub.client.get.bind(h.stub.client)
+    h.stub.client.get = async (params) => {
+      if (params.instance_id !== id) return get(params)
+      const n = pGets++
+      if (n === 0) {
+        inspection = inspectPersonaUpgrade(p, persona, true)
+        await collisionHeld.promise
+        return collision
+      }
+      if (n === 1) {
+        await inspectionHeld.promise
+        return alike
+      }
+      if (n === 2 && kind === 'joined') await runHeld.promise
+      return other
+    }
+    const order = recordCallOrder(h)
+    const launching = h.launch(p)
+    await turnsUntil(() => pGets === 2)
+    collisionHeld.resolve()
+    // the wait's poll reads `status` ended and joins the inspection; joined: the run's P get is out by then.
+    await turnsUntil(() => h.stub.calls.statusCalls.length > 0 && (kind === 'own' || pGets === 3))
+    await turns(20)
+    inspectionHeld.resolve()
+    if (kind === 'joined') {
+      // the route's sweep joins the run while its P get is held.
+      await turnsUntil(routeLogged(h, ref))
+      await turns(20)
+      runHeld.resolve()
+    }
+    const result = await launching
+    await inspection
+    await run
+
+    expect(launchAndReads(order).filter((verb) => verb === 'findMissing')).toHaveLength(2)
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    if (kind === 'joined') {
+      expect(result).toStrictEqual({ key: p, action: 'deferred' })
+      expect([h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[], []])
+      return
+    }
+    expect(result).toStrictEqual({ key: p, action: 'spawned' })
+    expect(agentStepLines(h, ref)).toEqual([agentSwitchFreshStartLine(ref, OTHER_AGENT[agent], agent)])
+    expectConfiguredReuses(h, p)
+  })
+
+  // --- R5-CR2 after the route's sweep: a post-run get issued after every
+  // reading the path holds gives the path's last read, live states too, so a
+  // replacement on that live last read goes through the resume site's re-read,
+  // never a direct finished reuse. The path's earlier last read is finished:
+  // the wait's `ended` end, or the dialog-held reconnect's get after its sweep
+  // reading the row ended. The memo window is 0, so the route makes its own run.
+  const REREAD_MARK = ' — the path holds no dead evidence, so the row is read again first: '
+  const rereadLinesOf = (h: RecoveryHarness, ref: string): string[] =>
+    h.errors.filter((line) => line.startsWith(`[slack] spawnForPersona: replacing the row of ${ref} (`) && line.includes(REREAD_MARK))
+  const CONFIG_DIR_TEXT = 'its config_dir label is missing or differs'
+  const otherFolderRow = (h: RecoveryHarness, p: string, overrides: PersonaGetResultOverrides = {}): PersonaGetResultOverrides =>
+    asSpawned(h, p, { ...overrides, labels: { ...asSpawned(h, p).labels, config_dir: personaConfigDirLabelValue(h.stateDir, h.home) } })
+
+  /** The finished last read, then the route's own run: its post-run get reads `post`, every later get `reread`. */
+  function finishedThenOwnRun(h: RecoveryHarness, p: string, path: 'wait' | 'dialog', post: GetResult, reread: GetResult): RecoveryStubScript {
+    _setFindMissingMemoTtlMs(0)
+    if (path === 'wait') fastPolls(h)
+    const persona = harnessPersona(h, p), id = personaInstanceId(p)
+    const before = harnessRow(h, persona, asSpawned(h, p, { state: path === 'wait' ? 'working' : 'waiting' }))
+    const ended = harnessRow(h, persona, asSpawned(h, p))
+    let runs = 0, routeGets = 0
+    return {
+      spawnQueue: [cannedErr(errInstanceIdCollision())],
+      // the wait's up-front sweep lists no row; the dialog-held reconnect's sweep and the route's run list P.
+      findMissingFn: () => (++runs === 1 && path === 'wait' ? cannedFindMissing() : unverifiedRowsOf(p)),
+      getFn: (params) => {
+        if (params.instance_id !== id) return undefined
+        if (runs === 0) return before
+        if (runs === 1) return ended
+        return routeGets++ === 0 ? post : reread
+      },
+      ...(path === 'wait' ? { statusResult: cannedStatusResult({ state: LIVENESS_DEAD_ROW_ENDED }) } : { sendKeysError: errDialogMaybeOpen() }),
+    }
+  }
+
+  type PostRunLiveCase = readonly [label: string, post: (h: RecoveryHarness, p: string, agent: SupportedAgent) => PersonaGetResultOverrides, reread: (h: RecoveryHarness, p: string, agent: SupportedAgent) => PersonaGetResultOverrides, why: string, outcome: string, action: SpawnPersonaResult['action']]
+  const POST_RUN_LIVE: readonly PostRunLiveCase[] = [
+    ['its post-run row `waiting` on the other Agent, re-read `ended`: one switch line, the re-read, then the reuse', (h, p, a) => asSpawned(h, p, { agent: OTHER_AGENT[a], state: 'waiting' }), (h, p, a) => asSpawned(h, p, { agent: OTHER_AGENT[a] }), AGENT_SWITCH_WHY, REPLACE_REREAD_FINISHED_OUTCOME, 'spawned'],
+    ['its post-run row `waiting` on the other Agent, re-read `pending`: one switch line, the re-read, then the ladder\'s pending step', (h, p, a) => asSpawned(h, p, { agent: OTHER_AGENT[a], state: 'waiting' }), (h, p, a) => asSpawned(h, p, { agent: OTHER_AGENT[a], state: AGENT_DIRECTOR_PENDING_STATE }), AGENT_SWITCH_WHY, REPLACE_REREAD_PENDING_OUTCOME, 'no-op'],
+    ['its post-run row `waiting`, matching, its config_dir label another folder\'s, re-read `ended`: the re-read safeguard, then the reuse', (h, p) => otherFolderRow(h, p, { state: 'waiting' }), (h, p) => otherFolderRow(h, p), CONFIG_DIR_TEXT, REPLACE_REREAD_FINISHED_OUTCOME, 'spawned'],
+  ]
+
+  test.each((['wait', 'dialog'] as const).flatMap((path) => BOTH_AGENTS.flatMap((agent) => POST_RUN_LIVE.map((c) => [path, agent, c[0], c] as const))))('R5-CR2: the %s path, a %s Bot over a finished last read, %s', async (path, agent, _label, [, postOf, rereadOf, why, outcome, action]) => {
+    const { h, p, ref } = agentCase(agent)
+    const persona = harnessPersona(h, p)
+    h.script(finishedThenOwnRun(h, p, path, harnessRow(h, persona, postOf(h, p, agent)), harnessRow(h, persona, rereadOf(h, p, agent))))
+    const order = recordCallOrder(h)
+
+    expect(await h.launch(p)).toStrictEqual({ key: p, action })
+
+    const calls = launchAndReads(order)
+    const fromRoute = calls.slice(calls.lastIndexOf('findMissing'))
+    expect(fromRoute).toEqual(['findMissing', 'get', 'get', ...(action === 'spawned' ? ['spawn'] : [])])
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    expect(agentStepLines(h, ref)).toEqual(why === AGENT_SWITCH_WHY ? [agentSwitchFreshStartLine(ref, OTHER_AGENT[agent], agent)] : [])
+    const reread = rereadLinesOf(h, ref)
+    expect(reread).toHaveLength(1)
+    // the post-run get's live state is the path's last read now, not the earlier finished one.
+    expect(reread[0]).toContain(`(${why}; last read waiting; `)
+    expect(reread[0]!.endsWith(outcome)).toBe(true)
+    if (action === 'spawned') {
+      expectConfiguredReuses(h, p)
+      return
+    }
+    expect([h.reuseSpawns(), h.stub.calls.killCalls, h.sequenceRunning(p)]).toEqual([[], [], false])
+  })
+
+  // R5-CR2: a row adopted as identity (newer than the held row) but issued
+  // before the route, read live while the path's last read is finished (the
+  // wait's absent end), cannot be ordered against that state: deferred, with
+  // nothing voided first. Another caller's run starts at the wait's poll and
+  // its P get is issued before the wait ends; the route's sweep joins it.
+  test.each(BOTH_AGENTS.flatMap((agent) => [['matching', {}], ['the other Agent\'s', { agent: OTHER_AGENT[agent] }]].map(([label, read]) => [agent, label, read] as const)))('R5-CR2: a %s Bot whose route adopts a joined run\'s live row (%s), newer than the held row but issued before the route, over the wait\'s absent end: deferred; nothing voided', async (agent, _label, read) => {
+    const { h, p, b, ref } = agentCase(agent)
+    fastPolls(h)
+    _setFindMissingMemoTtlMs(0)
+    const persona = harnessPersona(h, p), id = personaInstanceId(p)
+    const collision = harnessRow(h, persona, asSpawned(h, p, { state: 'working' }))
+    const live = harnessRow(h, persona, asSpawned(h, p, { ...(read as PersonaGetResultOverrides), state: 'waiting' }))
+    const runGet = Promise.withResolvers<void>()
+    let runs = 0, pGets = 0, run: Promise<unknown> | undefined
+    h.script({
+      spawnQueue: [cannedErr(errInstanceIdCollision())],
+      // the wait's own sweep lists no row; the other caller's run lists P and B.
+      findMissingFn: () => (++runs === 1 ? cannedFindMissing() : cannedFindMissing({ rows: { [id]: 'unverified_ids', [personaInstanceId(b)]: 'unverified_ids' } })),
+      statusError: errSpawnNotFound(),
+    })
+    const get = h.stub.client.get.bind(h.stub.client), status = h.stub.client.status.bind(h.stub.client)
+    h.stub.client.get = async (params) => {
+      if (params.instance_id !== id) return get(params)
+      if (pGets++ === 0) return collision
+      await runGet.promise
+      return live
+    }
+    h.stub.client.status = async (params) => {
+      if (params.instance_id === id && run === undefined) {
+        // its P get is issued before this `status` answers, so before the wait ends and the route begins.
+        run = sweepDeadTmuxChannel(b, 'dead-session')
+        await turnsUntil(() => pGets === 2)
+      }
+      return status(params)
+    }
+    const launching = h.launch(p)
+    await turnsUntil(routeLogged(h, ref))
+    await turns(20)
+    runGet.resolve()
+    const result = await launching
+    await run
+
+    expect(result).toStrictEqual({ key: p, action: 'deferred' })
+    expect(pGets).toBe(2)
+    expect([h.stub.calls.resumeCalls, h.reuseSpawns(), agentStepLines(h, ref), voidedEvidenceLines(h, ref)]).toEqual([[], [], [], []])
+    expectNothingCounted(h, p)
+  })
+
+  // R5-CR2, kept: a live row read before the finished `status` is still
+  // paired with it (the row ended since): the up-front sweep's or an earlier
+  // poll's row at a later `ended` end (that poll's own inspection reading no
+  // row), and the sweep's row at the timeout's `ended`.
+  test.each(BOTH_AGENTS.flatMap((agent) => [
+    ['the up-front sweep\'s live row (the other Agent\'s) to a poll reading ended', 'sweep'],
+    ['an earlier `working` poll\'s live row (the other Agent\'s) to a later poll reading ended', 'poll'],
+    ['the sweep\'s live row (the other Agent\'s) to the timeout\'s status reading ended', 'timeout'],
+  ].map(([label, kind]) => [agent, label, kind] as const)))('R5-CR2: a %s Bot\'s wait carries %s: read before that status, it is paired with it; a switch, never a resume', async (agent, _label, kind) => {
+    const { h, p, ref } = agentCase(agent)
+    if (kind === 'timeout') deadlineAtStart(h)
+    else fastPolls(h)
+    const persona = harnessPersona(h, p)
+    const collision = harnessRow(h, persona, asSpawned(h, p, { state: 'working' }))
+    const other = harnessRow(h, persona, asSpawned(h, p, { agent: OTHER_AGENT[agent], state: 'working' }))
+    const ended = cannedStatusResult({ state: LIVENESS_DEAD_ROW_ENDED })
+    h.script({
+      spawnQueue: [cannedErr(errInstanceIdCollision())],
+      // the collision get, the earlier read (the sweep's post-run get or the first poll's inspection), then the ended poll's inspection reading no row.
+      getQueue: [cannedOk<GetResult>(collision), cannedOk<GetResult>(other), cannedErr<GetResult>(errSpawnNotFound())],
+      getResult: harnessRow(h, persona, { ...other, state: LIVENESS_DEAD_ROW_ENDED }),
+      ...(kind === 'poll' ? { statusQueue: [cannedOk(cannedStatusResult({ state: 'working' })), cannedOk(ended)] } : { findMissingResult: unverifiedRowsOf(p), statusResult: ended }),
+    })
+
+    await h.launch(p)
+    await h.settle()
+
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    expect(agentStepLines(h, ref)).toEqual([agentSwitchFreshStartLine(ref, OTHER_AGENT[agent], agent)])
+    expectConfiguredReuses(h, p)
+  })
+
+  // --- R5-CR3: `cwd` is a compared fact, so overlapping readings that differ
+  // only in it are not alike and neither decides (the wait and the post-sweep).
+  test.each(BOTH_AGENTS)('R5-CR3: a %s Bot\'s wait joining an inspection that overlapped its collision get, the joined row differing only in cwd: deferred', async (agent) => {
+    const { h, p, ref } = agentCase(agent)
+    fastPolls(h)
+    const persona = harnessPersona(h, p)
+    const { result } = await overlapping(h, p, {
+      collision: harnessRow(h, persona, asSpawned(h, p, { state: 'working' })),
+      otherRow: harnessRow(h, persona, asSpawned(h, p, { cwd: join(h.home, 'r5-elsewhere'), state: LIVENESS_DEAD_ROW_ENDED })),
+      startOther: () => inspectPersonaUpgrade(p, persona, true),
+      joined: () => h.stub.calls.statusCalls.length > 0,
+      script: { statusResult: cannedStatusResult({ state: LIVENESS_DEAD_ROW_ENDED }) },
+    })
+    expect(result).toStrictEqual({ key: p, action: 'deferred' })
+    expect([h.stub.calls.resumeCalls, h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[], [], []])
+  })
+
+  test.each(BOTH_AGENTS)('R5-CR3: a %s Bot whose joined run\'s post-run get overlapped its collision get, the post-run row differing only in cwd: deferred', async (agent) => {
+    const { h, p, b, ref } = agentCase(agent)
+    const persona = harnessPersona(h, p)
+    const heldRow = harnessRow(h, persona, asSpawned(h, p, { state: 'waiting' }))
+    const { result } = await overlapping(h, p, {
+      collision: heldRow, otherRow: harnessRow(h, persona, asSpawned(h, p, { cwd: join(h.home, 'r5-elsewhere'), state: 'waiting' })),
+      startOther: () => sweepDeadTmuxChannel(b, 'dead-session'),
+      joined: () => h.stub.calls.sendKeysCalls.length > 0,
+      script: gonePath(h, p, b),
+      afterOther: () => heldRow,
+    })
+    expect(result).toStrictEqual({ key: p, action: 'deferred' })
+    expect([h.stub.calls.resumeCalls, h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[], [], []])
+  })
+})
+
+// R2-CR3: on a path with a live last read and no dead evidence (the reconnect's
+// row-not-interactive), the replacement re-reads the row and finds it
+// finished; the reuse success line's history clause follows that re-read
+// row's Agent reading, while the decision, its re-read line and the calls
+// stay as they were.
+describe('the reuse after the replace step\'s finished re-read takes its history clause from the re-read row (R2-CR3)', () => {
+  afterEach(() => {
+    expectNoDeleteOrIncludeFinished(recoveryHarness)
+    recoveryAfterEach()
+  })
+
+  type RereadCase = readonly [label: string, deciding: (h: RecoveryHarness, p: string, agent: SupportedAgent) => PersonaGetResultOverrides, reread: (h: RecoveryHarness, p: string, agent: SupportedAgent) => PersonaGetResultOverrides | Error, why: string, clause: 'same' | 'switch' | 'no-row']
+  /** The config_dir replacement's reason, as the re-read line names it (its own pin is elsewhere). */
+  const CONFIG_DIR_WHY_TEXT = 'config_dir label is missing or differs'
+  const relabelled = (h: RecoveryHarness, p: string, overrides: PersonaGetResultOverrides = {}): PersonaGetResultOverrides =>
+    asSpawned(h, p, { ...overrides, labels: { ...asSpawned(h, p).labels, config_dir: personaConfigDirLabelValue(h.stateDir, h.home) } })
+  const REREAD_CASES: readonly RereadCase[] = [
+    ['deciding row the other Agent\'s, re-read the same', (h, p, agent) => asSpawned(h, p, { agent: OTHER_AGENT[agent] }), (h, p, agent) => asSpawned(h, p, { agent: OTHER_AGENT[agent] }), AGENT_SWITCH_WHY, 'switch'],
+    ['deciding row matching with a differing config_dir, re-read matching', (h, p) => relabelled(h, p), (h, p) => relabelled(h, p), CONFIG_DIR_WHY_TEXT, 'same'],
+    ['deciding row matching with a differing config_dir, re-read the other Agent\'s', (h, p) => relabelled(h, p), (h, p, agent) => relabelled(h, p, { agent: OTHER_AGENT[agent] }), CONFIG_DIR_WHY_TEXT, 'switch'],
+    ['deciding row matching with a differing config_dir, re-read unreadable', (h, p) => relabelled(h, p), (h, p) => relabelled(h, p, { agent: undefined }), CONFIG_DIR_WHY_TEXT, 'switch'],
+    ['deciding row matching with a differing config_dir, re-read absent', (h, p) => relabelled(h, p), () => errSpawnNotFound(), CONFIG_DIR_WHY_TEXT, 'no-row'],
+  ]
+
+  test.each(BOTH_AGENTS.flatMap((agent) => REREAD_CASES.map((c) => [agent, c[0], c] as const)))('a %s Bot, %s: the clause follows the re-read; the decision, its re-read line and the calls unchanged', async (agent, _label, [, deciding, reread, why, clause]) => {
+    const { h, p, ref } = agentCase(agent)
+    const persona = harnessPersona(h, p)
+    const rereadRow = reread(h, p, agent)
+    h.script({
+      spawnQueue: [cannedErr(errInstanceIdCollision())],
+      // the collision get (live), the reconnect's fresh get (finished: row-not-interactive, the deciding row), the replacement's re-read.
+      getQueue: [
+        cannedOk<GetResult>(harnessRow(h, persona, asSpawned(h, p, { state: 'waiting' }))),
+        cannedOk<GetResult>(harnessRow(h, persona, { ...deciding(h, p, agent), state: LIVENESS_DEAD_ROW_ENDED })),
+        rereadRow instanceof Error ? cannedErr<GetResult>(rereadRow) : cannedOk<GetResult>(harnessRow(h, persona, { ...rereadRow, state: LIVENESS_DEAD_ROW_ENDED })),
+      ],
+    })
+    const order = recordCallOrder(h)
+
+    expect(await h.launch(p)).toStrictEqual({ key: p, action: 'spawned' })
+
+    expect(launchAndReads(order)).toEqual(['spawn', 'get', 'get', 'findMissing', 'get', 'spawn'])
+    expect(h.stub.calls.resumeCalls).toEqual([])
+    expectConfiguredReuses(h, p)
+    const rereadLines = h.errors.filter((line) => line.startsWith(`[slack] spawnForPersona: replacing the row of ${ref} (`) && line.includes(' — the path holds no dead evidence, so the row is read again first: '))
+    expect(rereadLines).toHaveLength(1)
+    expect(rereadLines[0]).toContain(why)
+    if (why !== AGENT_SWITCH_WHY) expect(rereadLines[0]).not.toContain(AGENT_SWITCH_WHY)
+    expect(rereadLines[0]!.endsWith(REPLACE_REREAD_FINISHED_OUTCOME)).toBe(true)
+    const [line] = reuseSuccessLines(h, ref)
+    if (clause === 'switch') expect(line).toBe(reuseSuccessLine(ref, p, REUSE_SWITCH_HISTORY_CLAUSE))
+    else if (clause === 'same') expect(sameAgentWording(line)).toBe(true)
+    else {
+      expect(line).not.toContain(REUSE_SWITCH_HISTORY_CLAUSE)
+      expect(line).toContain('no prior sessions are kept')
+    }
+  })
+})
+
+// R5-CR4: after ErrJsonlMissing, the diagnosis get is the newest read of the
+// row before the reuse, so the reuse's history clause follows that row's
+// Agent reading at every no-transcript caller (the ladder, the live-row
+// sequence's step 6, the latch re-check's resume); a diagnosis that read no
+// row gives the no-row clause. With no diagnosis get (ErrNoSessionId,
+// ErrJsonlNeverWritten) the reading that decided the resume stands. The
+// decision and its calls are unchanged.
+describe('the no-transcript reuse\'s history clause follows the ErrJsonlMissing diagnosis get\'s row (R5-CR4)', () => {
+  afterEach(() => {
+    expectNoDeleteOrIncludeFinished(recoveryHarness)
+    recoveryAfterEach()
+  })
+
+  const NO_ROW_CLAUSE = 'the id had no row when last read (an ordinary fresh spawn), so no prior sessions are kept'
+  type DiagnosisRead = readonly [label: string, read: (h: RecoveryHarness, p: string, agent: SupportedAgent) => GetResult | Error, clause: 'switch' | 'same' | 'no-row']
+  const DIAGNOSIS_READS: readonly DiagnosisRead[] = [
+    ['the other Agent\'s row', (h, p, agent) => harnessRow(h, harnessPersona(h, p), asSpawned(h, p, { agent: OTHER_AGENT[agent] })), 'switch'],
+    ['an unreadable Agent\'s row', (h, p) => harnessRow(h, harnessPersona(h, p), asSpawned(h, p, { agent: undefined })), 'switch'],
+    ['its matching row', (h, p) => harnessRow(h, harnessPersona(h, p), asSpawned(h, p)), 'same'],
+    ['no row', () => errSpawnNotFound(), 'no-row'],
+  ]
+
+  /** Each get of P's row reads its matching ended row until the `resume` is made, and `after` from then on (the diagnosis get's answer). */
+  function readsAfterResume(h: RecoveryHarness, p: string, after: GetResult | Error): RecoveryStubScript {
+    const matching = harnessRow(h, harnessPersona(h, p), asSpawned(h, p))
+    return { getFn: (params) => (params.instance_id !== personaInstanceId(p) ? undefined : h.stub.calls.resumeCalls.length > 0 ? after : matching) }
+  }
+
+  /** One no-transcript caller: drives P's resume of its matching ended row to `resumeError`, with `script` added. */
+  type Caller = readonly [name: string, options: RecoveryHarnessOptions, drive: (h: RecoveryHarness, p: string, resumeError: Error, script: RecoveryStubScript) => Promise<unknown>]
+  const CALLERS: readonly Caller[] = [
+    ['the collision ladder', {}, async (h, p, resumeError, script) => {
+      h.script({ ...collided(h, harnessPersona(h, p), asSpawned(h, p)), resumeError, ...script })
+      await h.launch(p)
+    }],
+    ['the live-row sequence\'s step 6', {}, async (h, p, resumeError, script) => {
+      h.script({ resumeError, ...script })
+      await h.runSequence(p, { lastReadState: cannedStatusResult().state, keepsConversation: true })
+    }],
+    ['the latch re-check\'s resume', { latchRecheck: true }, async (h, p, resumeError, script) => {
+      latchForRecheck(h, p, RESUME_RECHECK_LATCH, ROW_ENDED)
+      h.script({ ...step1Status(LIVENESS_DEAD_ROW_ENDED), resumeError, ...script })
+      await h.advanceToRecheck()
+    }],
+  ]
+
+  test.each(CALLERS.flatMap((caller) => BOTH_AGENTS.flatMap((agent) => DIAGNOSIS_READS.map((read) => [caller[0], agent, read[0], caller, read] as const))))('%s, a %s Bot: its resume of a matching row answers ErrJsonlMissing and the diagnosis get reads %s; the reuse\'s clause follows that read', async (_name, agent, _label, [, options, drive], [, diagnosisOf, clause]) => {
+    const { h, p, ref } = agentCase(agent, options)
+    const order = recordCallOrder(h)
+
+    await drive(h, p, errJsonlMissing(), readsAfterResume(h, p, diagnosisOf(h, p, agent)))
+
+    const calls = launchAndReads(order)
+    expect(calls.slice(calls.indexOf('resume'))).toEqual(['resume', 'get', 'spawn'])
+    expect(h.stub.calls.resumeCalls).toHaveLength(1)
+    expectConfiguredReuses(h, p)
+    const lines = reuseSuccessLines(h, ref)
+    expect(lines).toHaveLength(1)
+    if (clause === 'same') expect(sameAgentWording(lines[0])).toBe(true)
+    else expect(lines[0]).toBe(reuseSuccessLine(ref, p, clause === 'switch' ? REUSE_SWITCH_HISTORY_CLAUSE : NO_ROW_CLAUSE))
+  })
+
+  // No diagnosis get: the decision's matching reading stands, whatever a later
+  // read of the row would show (none is made before the reuse).
+  test.each(CALLERS.flatMap((caller) => BOTH_AGENTS.flatMap((agent) => ([['ErrNoSessionId', errNoSessionId], ['ErrJsonlNeverWritten', errJsonlNeverWritten]] as const).map(([errName, make]) => [caller[0], agent, errName, caller, make] as const))))('%s, a %s Bot: its resume of a matching row answers %s; no diagnosis get, so the same-Agent wording of the decision\'s reading, unchanged', async (_name, agent, _errName, [, options, drive], make) => {
+    const { h, p, ref } = agentCase(agent, options)
+    const order = recordCallOrder(h)
+
+    await drive(h, p, make(), readsAfterResume(h, p, harnessRow(h, harnessPersona(h, p), asSpawned(h, p, { agent: OTHER_AGENT[agent] }))))
+
+    const calls = launchAndReads(order)
+    expect(calls.slice(calls.indexOf('resume'))).toEqual(['resume', 'spawn'])
+    expectConfiguredReuses(h, p)
+    expect(sameAgentWording(reuseSuccessLines(h, ref)[0])).toBe(true)
+  })
+})
+
+describe('step 6\'s facts carry the final row\'s own Agent, its tag_prompt marker and the running Bot MCP URL (personaFacts)', () => {
+  afterEach(recoveryAfterEach)
+
+  test.each(BOTH_AGENTS)('a %s Bot: a matching row adds nothing; the other Agent\'s row its validated names; an unreadable one its flag; an untagged row its marker fact', (agent) => {
+    const { h, p } = agentCase(agent)
+    const own = harnessRow(h, harnessPersona(h, p), asSpawned(h, p))
+    const facts = { resumeEnabled: true, cwdMatches: true, configDirMatches: true, retired: false }
+
+    expect(h.sequenceDeps.personaFacts(p, own)).toStrictEqual(facts)
+    expect(h.sequenceDeps.personaFacts(p, { ...own, agent: OTHER_AGENT[agent] })).toStrictEqual({ ...facts, agentDiffers: { rowAgent: OTHER_AGENT[agent], configuredAgent: agent } })
+    expect(h.sequenceDeps.personaFacts(p, { ...own, agent: UNSUPPORTED_ROW_AGENT })).toStrictEqual({ ...facts, agentDiffers: { rowAgent: undefined, configuredAgent: agent } })
+    expect(h.sequenceDeps.personaFacts(p, { ...own, agent: undefined })).toStrictEqual({ ...facts, agentUnreadable: true })
+    const { tag_prompt: _marker, ...untagged } = own.labels
+    expect(h.sequenceDeps.personaFacts(p, { ...own, labels: untagged })).toStrictEqual({ ...facts, tagPromptMissing: true })
+    expect(h.sequenceDeps.personaFacts(p, { ...own, labels: untagged, agent: OTHER_AGENT[agent] })).toStrictEqual({ ...facts, tagPromptMissing: true, agentDiffers: { rowAgent: OTHER_AGENT[agent], configuredAgent: agent } })
+  })
+
+  test('a Codex Bot: a missing or different Bot MCP URL label sets the URL fact against the applied running settings; a Claude Bot ignores the label', () => {
+    const { h, p, b } = agentCase(CODEX_PROFILE.agent)
+    const own = harnessRow(h, harnessPersona(h, p), asSpawned(h, p))
+    const facts = { resumeEnabled: true, cwdMatches: true, configDirMatches: true, retired: false }
+    const { [BOT_MCP_URL_LABEL_KEY]: _url, ...unlabelled } = own.labels
+
+    expect(h.sequenceDeps.personaFacts(p, { ...own, labels: unlabelled })).toStrictEqual({ ...facts, mcpUrlDiffers: true })
+    h.config.port += 1
+    expect(h.sequenceDeps.personaFacts(p, own)).toStrictEqual({ ...facts, mcpUrlDiffers: true })
+    const neighbour = harnessRow(h, harnessPersona(h, b), { labels: { ...harnessRow(h, harnessPersona(h, b), {}).labels, [BOT_MCP_URL_LABEL_KEY]: 'stray' } })
+    expect(h.sequenceDeps.personaFacts(b, neighbour)).toStrictEqual(facts)
   })
 })

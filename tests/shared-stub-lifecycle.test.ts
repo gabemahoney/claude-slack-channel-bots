@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { installLifecycleTrace, lifecycleProjection, reconnectLogProjection, waitForCoveredReconnect, type LifecycleSnapshot } from './integration/fixtures/shared-stub-lifecycle.ts'
-import { createCoveredReconnect } from '../src/covered-delivery.ts'
+import { COVERED_RESUME_RESUMED, createCoveredReconnect } from '../src/covered-delivery.ts'
 import { pairReceipt, textHash } from './integration/fixtures/stub-submission-audit.ts'
 import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX } from './test-helpers/credentials.ts'
 import { readFileSync, readdirSync } from 'node:fs'
@@ -65,7 +65,7 @@ async function runBarrier(fault = 'none') {
     client: { binaryVersion: '0.19.0', getDelivery() {} } as any, ready: () => true, now: clock.now,
     readRow: async () => ({ ...before.row, state, busy_send: 'covered' } as any),
     pause: async () => { calls.push('pause'); state = 'missing' },
-    resume: async () => { calls.push('resume'); state = 'pending' }, log() {}, notify() {} })).toBe('ok')
+    resume: async () => { calls.push('resume'); state = 'pending'; return COVERED_RESUME_RESUMED }, log() {}, notify() {} })).toBe('ok')
   const states = ['waiting', 'missing', 'ended', 'pending', 'working']
   const wait = waitForCoveredReconnect(before, { now: clock.now,
     sleep: ms => new Promise<void>(resolve => { clock.setTimeout(resolve, ms) }), timeoutMs: 400,

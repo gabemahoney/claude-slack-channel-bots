@@ -32,7 +32,10 @@
  *      has a session id and P keeps its conversation, otherwise a reuse spawn
  *      of the same id (`decideLiveRowLaunchKind`), made through the session
  *      manager's sequence-launch entry, whose reuse is the session manager's
- * one reuse spawn. A launch whose result is no success
+ * one reuse spawn. The decision compares the final row's own `agent` with
+ *      P's Agent before the comparisons that apply only to a matching Agent;
+ *      a row whose Agent cannot be read gets no launch
+ *      (`agent-unreadable`). A launch whose result is no success
  *      (`liveRowLaunchSucceeded`: `failed`, `retrying`, `deferred`, `latched`, `held`), a reuse
  *      that collided with a live row (not launched, `reuse-collision`), a
  *      `resume` that answered `ErrSpawnNotResumable` (not launched, after the
@@ -160,6 +163,7 @@ import {
   describeAgentDirectorFailure,
 } from './ad-error-class.ts'
 import { AD_WAIT_NEVER_ENDS, type NeverEarlyWaitClock } from './ad-settings.ts'
+import type { SupportedAgent } from './agent-profiles.ts'
 import {
   KILL_OUTCOME_NOT_KILLED,
   describeKillOutcome,
@@ -310,6 +314,12 @@ export interface LiveRowSequenceRow {
   readonly launch_started_at?: unknown
   readonly cwd?: string
   readonly labels?: Record<string, string>
+  /**
+   * The row's `agent` as agent-director answered it, never defaulted or
+   * inferred: step 6 compares it with P's Agent (`compareRowAgent`), and a
+   * present row without one has an unreadable Agent, unlike no row.
+   */
+  readonly agent?: unknown
 }
 
 /** The row last read: its state, or no row. */
@@ -398,6 +408,10 @@ export const LIVE_ROW_LAUNCH_REASON_CWD_MISMATCH = "the row's cwd differs from t
 export const LIVE_ROW_LAUNCH_REASON_CONFIG_DIR_MISMATCH = "the row's config_dir label is missing or differs"
 /** Reuse: the row's Start Labels differ from the persona's `model` or `effort`. */
 export const LIVE_ROW_LAUNCH_REASON_START_VALUES_DIFFER = "the row's model or effort differs from the persona's"
+/** Reuse: the row names another Agent than the persona's, supported or not. */
+export const LIVE_ROW_LAUNCH_REASON_AGENT_DIFFERS = "the row's agent differs from the persona's"
+/** Reuse: the persona's Agent compares the Bot MCP URL and the row's label is missing or differs. */
+export const LIVE_ROW_LAUNCH_REASON_MCP_URL_DIFFERS = "the row's Bot MCP URL label is missing or differs"
 
 /** Why step 6 launches as it does. */
 export type LiveRowSequenceLaunchReason =
@@ -411,6 +425,19 @@ export type LiveRowSequenceLaunchReason =
   | typeof LIVE_ROW_LAUNCH_REASON_CWD_MISMATCH
   | typeof LIVE_ROW_LAUNCH_REASON_CONFIG_DIR_MISMATCH
   | typeof LIVE_ROW_LAUNCH_REASON_START_VALUES_DIFFER
+  | typeof LIVE_ROW_LAUNCH_REASON_AGENT_DIFFERS
+  | typeof LIVE_ROW_LAUNCH_REASON_MCP_URL_DIFFERS
+
+/**
+ * The row's Agent differs from P's, from the profiles' comparison
+ * (`compareRowAgent`): `rowAgent` is the row's validated name, undefined for
+ * an identifiable Agent this release does not support (never its text);
+ * `configuredAgent` is P's.
+ */
+export interface LiveRowAgentDifference {
+  readonly rowAgent: SupportedAgent | undefined
+  readonly configuredAgent: SupportedAgent
+}
 
 /**
  * P's facts for step 6, from the applied configuration and the existing row
@@ -423,13 +450,29 @@ export type LiveRowSequenceLaunchReason =
  * `startValuesDiffering` lists the Start Values (`model` before `effort`)
  * whose row labels differ from P's values; absent or empty when none do,
  * and so with no row.
+ *
+ * `tagPromptMissing` is set when the row lacks its `tag_prompt` marker (its
+ * provenance), absent otherwise and with no row; it is decided before the
+ * Agent facts, and `configDirMatches` is then the `config_dir` label alone.
+ *
+ * The Agent facts come from the row's own `agent` field: `agentDiffers`
+ * when it names another Agent, `agentUnreadable` when the present row's
+ * `agent` names none (missing, not a string, empty); both absent when the
+ * Agents match and with no row. The `config_dir`, Start Values and MCP URL
+ * facts are compared only when the Agents match. `mcpUrlDiffers` is set
+ * when P's Agent compares the Bot MCP URL and the row's label is missing or
+ * differs, or could not be compared; absent otherwise.
  */
 export interface LiveRowSequencePersonaFacts {
   readonly resumeEnabled: boolean
   readonly cwdMatches: boolean
   readonly configDirMatches: boolean
+  readonly tagPromptMissing?: true
   readonly retired?: boolean
   readonly startValuesDiffering?: readonly StartLabelKey[]
+  readonly agentDiffers?: LiveRowAgentDifference
+  readonly agentUnreadable?: true
+  readonly mcpUrlDiffers?: true
 }
 
 /** What step 6's decision is given. */
@@ -448,15 +491,34 @@ export interface LiveRowLaunchKindDecision {
   readonly reason: LiveRowSequenceLaunchReason
 }
 
+/** Step 6 makes no launch of either kind: the decision's no-launch form. */
+export const LIVE_ROW_LAUNCH_NONE = 'none'
+
+/**
+ * Step 6's no-launch decision: the row's Agent could not be read, so the
+ * row is neither resumed nor replaced (`agentUnreadableDeferLine`) and the
+ * sequence ends without its launch (`agent-unreadable`).
+ */
+export interface LiveRowNoLaunchDecision {
+  readonly kind: typeof LIVE_ROW_LAUNCH_NONE
+  readonly reason: typeof LIVE_ROW_NOT_LAUNCHED_AGENT_UNREADABLE
+}
+
 /**
  * Step 6's launch kind: `resume` only when the request keeps P's
  * conversation, the key is not retired, a row was read and carries a
  * non-empty session id, P is applied with `resume_enabled` true, the
- * row's `cwd` and `config_dir` label match P, and no Start Value differs
+ * row's `cwd` matches P, the row carries its `tag_prompt` marker, the row
+ * names P's Agent, the row's `config_dir` label matches P, no Start Value
+ * differs and, for an Agent that compares it, the Bot MCP URL label matches
  * (the last check before the `resume`); `reuse` in every other case, with
- * the first reason that holds. Pure; never throws.
+ * the first reason that holds. A missing marker keeps its existing reason
+ * (`LIVE_ROW_LAUNCH_REASON_CONFIG_DIR_MISMATCH`) and its precedence over the
+ * Agent step. A row whose Agent cannot be read at the Agent step gets no
+ * launch (`LiveRowNoLaunchDecision`): it is never resumed, nor replaced
+ * without proof of a switch. Pure; never throws.
  */
-export function decideLiveRowLaunchKind(input: LiveRowLaunchKindInput): LiveRowLaunchKindDecision {
+export function decideLiveRowLaunchKind(input: LiveRowLaunchKindInput): LiveRowLaunchKindDecision | LiveRowNoLaunchDecision {
   const reuse = (reason: LiveRowSequenceLaunchReason): LiveRowLaunchKindDecision => ({ kind: LIVE_ROW_LAUNCH_REUSE, reason })
   try {
     if (input.retiredKey !== false) return reuse(LIVE_ROW_LAUNCH_REASON_RETIRED_KEY)
@@ -468,8 +530,15 @@ export function decideLiveRowLaunchKind(input: LiveRowLaunchKindInput): LiveRowL
     if (facts === undefined) return reuse(LIVE_ROW_LAUNCH_REASON_NOT_APPLIED)
     if (facts.resumeEnabled !== true) return reuse(LIVE_ROW_LAUNCH_REASON_RESUME_DISABLED)
     if (facts.cwdMatches !== true) return reuse(LIVE_ROW_LAUNCH_REASON_CWD_MISMATCH)
+    // the row's provenance (its `tag_prompt` marker) before its Agent, with
+    // the reason a missing marker has always had here.
+    if (facts.tagPromptMissing === true) return reuse(LIVE_ROW_LAUNCH_REASON_CONFIG_DIR_MISMATCH)
+    // the Agent step, before every comparison that applies only to a matching Agent.
+    if (facts.agentUnreadable === true) return { kind: LIVE_ROW_LAUNCH_NONE, reason: LIVE_ROW_NOT_LAUNCHED_AGENT_UNREADABLE }
+    if (facts.agentDiffers !== undefined) return reuse(LIVE_ROW_LAUNCH_REASON_AGENT_DIFFERS)
     if (facts.configDirMatches !== true) return reuse(LIVE_ROW_LAUNCH_REASON_CONFIG_DIR_MISMATCH)
     if ((facts.startValuesDiffering?.length ?? 0) > 0) return reuse(LIVE_ROW_LAUNCH_REASON_START_VALUES_DIFFER)
+    if (facts.mcpUrlDiffers === true) return reuse(LIVE_ROW_LAUNCH_REASON_MCP_URL_DIFFERS)
     return { kind: LIVE_ROW_LAUNCH_RESUME, reason: LIVE_ROW_LAUNCH_REASON_KEEPS_CONVERSATION }
   } catch {
     return reuse(LIVE_ROW_LAUNCH_REASON_NOT_KEPT)
@@ -544,6 +613,14 @@ export const LIVE_ROW_NOT_LAUNCHED_STOPPED = 'stopped'
  * Nothing is counted; the end arms nothing.
  */
 export const LIVE_ROW_NOT_LAUNCHED_CAPPED = 'capped'
+/**
+ * Not launched: step 6's decision found that the row's Agent could not be
+ * read (`LiveRowNoLaunchDecision`), so no launch call was made: the row is
+ * neither resumed nor replaced, with one line (`agentUnreadableDeferLine`)
+ * and no read of its own. Nothing is counted; the end arms the other-end
+ * cause as for any other end without the launch, so a later reading decides.
+ */
+export const LIVE_ROW_NOT_LAUNCHED_AGENT_UNREADABLE = 'agent-unreadable'
 
 /** Why step 6 made no launch. */
 export type LiveRowSequenceNotLaunchedReason =
@@ -555,6 +632,7 @@ export type LiveRowSequenceNotLaunchedReason =
   | typeof LIVE_ROW_NOT_LAUNCHED_NOT_APPLIED
   | typeof LIVE_ROW_NOT_LAUNCHED_STOPPED
   | typeof LIVE_ROW_NOT_LAUNCHED_CAPPED
+  | typeof LIVE_ROW_NOT_LAUNCHED_AGENT_UNREADABLE
 
 /** The launch call answered. */
 export const LIVE_ROW_LAUNCH_ANSWER_LAUNCHED = 'launched'
@@ -758,7 +836,8 @@ export type LiveRowSequenceOutcome = OutcomeCounts &
       }
     | {
         readonly kind: typeof LIVE_ROW_OUTCOME_NOT_LAUNCHED
-        readonly launchKind: LiveRowSequenceLaunchKind
+        /** The kind step 6 decided; `none` when it decided no launch (`LiveRowNoLaunchDecision`). */
+        readonly launchKind: LiveRowSequenceLaunchKind | typeof LIVE_ROW_LAUNCH_NONE
         readonly notLaunched: LiveRowSequenceNotLaunchedReason
       }
     | { readonly kind: typeof LIVE_ROW_OUTCOME_ROW_FINISHED }
@@ -1114,6 +1193,58 @@ export function liveRowSequenceLaunchLine(ref: string, decision: LiveRowLaunchKi
 export function freshStartLine(ref: string, differing: readonly StartLabelKey[]): string {
   const verb = differing.length === 1 ? 'differs' : 'differ'
   return `[slack] spawnForPersona: ${ref} ${differing.join(' and ')} ${verb} from what its conversation started with — not resuming; a fresh conversation starts and the old one is kept`
+}
+
+/**
+ * The Agent Switch's Fresh-Start Line, logged once by the Resume Decision
+ * that first finds the row's Agent differs from the persona's, before the
+ * replacement's own lines. Both names come only from the profiles'
+ * validated comparison (`compareRowAgent`); `oldAgent` undefined (an
+ * identifiable Agent this release does not support) renders as
+ * `an unsupported agent`, so the row's text is never printed:
+ * `[slack] spawnForPersona: <ref> agent changed from "<oldAgent>" to "<newAgent>" — not resuming; a fresh conversation starts and the earlier conversation is not resumed, even after switching back`
+ */
+export function agentSwitchFreshStartLine(ref: string, oldAgent: SupportedAgent | undefined, newAgent: SupportedAgent): string {
+  const from = oldAgent === undefined ? 'an unsupported agent' : `"${oldAgent}"`
+  return `[slack] spawnForPersona: ${ref} agent changed from ${from} to "${newAgent}" — not resuming; a fresh conversation starts and the earlier conversation is not resumed, even after switching back`
+}
+
+/**
+ * The line of a Launch decision that found the row's Agent could not be
+ * read (missing, not a string, empty): the row is neither resumed nor
+ * replaced, and a later reading that names its Agent decides. Logged once
+ * per decision; never prints the row's value:
+ * `[slack] spawnForPersona: <ref> its row's agent could not be read — not resuming or replacing it; the Bot waits for a reading that names its agent`
+ */
+export function agentUnreadableDeferLine(ref: string): string {
+  return `[slack] spawnForPersona: ${ref} its row's agent could not be read — not resuming or replacing it; the Bot waits for a reading that names its agent`
+}
+
+/**
+ * The Bot MCP URL's Fresh-Start Line, logged once by the Resume Decision
+ * that first finds a matching-Agent row's Bot MCP URL label missing or
+ * different, for an Agent whose profile compares it, before the
+ * replacement's own lines. It names no URL or label:
+ * `[slack] spawnForPersona: <ref> Bot MCP URL differs from what its conversation started with — not resuming; a fresh conversation starts and the old one is kept`
+ */
+export function mcpUrlFreshStartLine(ref: string): string {
+  return `[slack] spawnForPersona: ${ref} Bot MCP URL differs from what its conversation started with — not resuming; a fresh conversation starts and the old one is kept`
+}
+
+/** The Fresh-Start Line step 6's own `reason` logs, from P's `facts`; undefined for a reason that has none. Pure. */
+function step6FreshStartLine(ref: string, reason: LiveRowSequenceLaunchReason, facts: LiveRowSequencePersonaFacts | undefined): string | undefined {
+  switch (reason) {
+    case LIVE_ROW_LAUNCH_REASON_START_VALUES_DIFFER:
+      return freshStartLine(ref, facts?.startValuesDiffering ?? [])
+    case LIVE_ROW_LAUNCH_REASON_AGENT_DIFFERS:
+      return facts?.agentDiffers === undefined
+        ? undefined
+        : agentSwitchFreshStartLine(ref, facts.agentDiffers.rowAgent, facts.agentDiffers.configuredAgent)
+    case LIVE_ROW_LAUNCH_REASON_MCP_URL_DIFFERS:
+      return mcpUrlFreshStartLine(ref)
+    default:
+      return undefined
+  }
 }
 
 /** Why a sequence stopped, in words. */
@@ -1653,9 +1784,18 @@ export async function runLiveRowSequence(
       row,
       persona: facts,
     })
-    // Only step 6's own Start Values reason logs the Fresh-Start Line: a
-    // starter that did not keep the conversation for it logged it already.
-    if (decision.reason === LIVE_ROW_LAUNCH_REASON_START_VALUES_DIFFER) log(freshStartLine(ref, facts?.startValuesDiffering ?? []))
+    // a row whose Agent cannot be read is neither resumed nor replaced: one
+    // line, no launch call and no read of its own; the end arms as any end
+    // without the launch, so a later reading decides.
+    if (decision.kind === LIVE_ROW_LAUNCH_NONE) {
+      log(agentUnreadableDeferLine(ref))
+      return { kind: LIVE_ROW_OUTCOME_NOT_LAUNCHED, launchKind: LIVE_ROW_LAUNCH_NONE, notLaunched: decision.reason }
+    }
+    // Only step 6's own Agent, Start Values or MCP URL reason logs its
+    // Fresh-Start Line: a starter that did not keep the conversation for one
+    // of them logged it already.
+    const freshStart = step6FreshStartLine(ref, decision.reason, facts)
+    if (freshStart !== undefined) log(freshStart)
     log(liveRowSequenceLaunchLine(ref, decision))
     const answer = await deps.launch(key, decision.kind, lastRead, ref, stop, request.retiredAtStart, request.belowCapAtStart)
     const droppedBy = dropStop()

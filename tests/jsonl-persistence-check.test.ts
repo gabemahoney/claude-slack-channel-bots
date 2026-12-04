@@ -14,7 +14,8 @@ import {
   type JsonlPersistenceSafeguardDeps,
 } from '../src/jsonl-persistence-check.ts'
 import { personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
-import { CODEX_PROFILE } from '../src/agent-profiles.ts'
+import { CLAUDE_PROFILE, CODEX_PROFILE } from '../src/agent-profiles.ts'
+import { AGENT_SWITCH_WHY } from '../src/session-manager.ts'
 import { type PersonaConfig } from '../src/config.ts'
 import type { Client } from 'agent-director'
 import { _resetOutageState, initOutageState, getOutageFlags, setOutageFlag, raiseAdConfigMalformed } from '../src/outage-state.ts'
@@ -403,6 +404,31 @@ describe('AD transcript references', () => {
     expect(h.errors).toEqual([])
     expect(h.notices).toEqual([])
     expect(logs.join('\n')).toContain('collision ladder will replace this row')
+  })
+  // The ladder's Agent step: a row naming the other Agent (supported or not)
+  // is replaced with the Agent Switch reason, before its config_dir label is
+  // compared; an unreadable Agent gives no reason (the ladder neither resumes
+  // nor replaces it), so its transcript is checked as before.
+  test.each<[string, Array<{ agent: string } | Record<string, never>>, (h: ReturnType<typeof referenceHarness>) => unknown]>([
+    ['a Claude Bot over a Codex row', [{}], () => CODEX_PROFILE.agent],
+    ['a Codex Bot over a Claude row', [{ agent: CODEX_PROFILE.agent }], () => CLAUDE_PROFILE.agent],
+    ['a Claude Bot over an unsupported row', [{}], () => 'cursor-JSONL-SENTINEL'],
+  ])('%s, its transcript rotated: replaced with the Agent Switch reason; no transcript warning', async (_label, specs, rowAgent) => {
+    const h = referenceHarness(specs as PersonaSpec[]), logs = captureErrorLog(), p = h.config.personas[0]!
+    await h.run({ getRow: async () => ({ ...h.row(), agent: rowAgent(h) as string, transcript_status: 'rotated', labels: { ...h.row().labels, config_dir: 'different' } }) })
+    expect(h.errors).toEqual([])
+    expect(h.notices).toEqual([])
+    expect(logs.filter(line => line.includes('collision ladder will replace this row'))).toEqual([
+      `[slack] jsonl-persistence-check: ${renderPersonaRef(p.name, p.key)} ${AGENT_SWITCH_WHY} — the collision ladder will replace this row; transcript not checked`,
+    ])
+    expect(logs.join('\n')).not.toContain('cursor-JSONL-SENTINEL')
+  })
+  test('the control: a row whose Agent cannot be read gets no replacement reason, so its rotated transcript still warns', async () => {
+    const h = referenceHarness(), logs = captureErrorLog()
+    const { agent: _agent, ...unread } = h.row()
+    await h.run({ getRow: async () => ({ ...unread, transcript_status: 'rotated' }) as CannedGetResult })
+    expect(logs.join('\n')).not.toContain('collision ladder will replace this row')
+    expect(h.notices.map(n => n.key)).toEqual([h.config.personas[0]!.key])
   })
   test('an unresolvable configuration directory skips its row; recovery checks it again', async () => {
     const h = referenceHarness(), logs = captureErrorLog()

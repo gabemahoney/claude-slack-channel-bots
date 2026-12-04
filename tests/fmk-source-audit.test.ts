@@ -7310,3 +7310,52 @@ ${body}`], { encoding: 'utf8', timeout: 2000, env: hostSafeChildEnv(root, { tool
     }
   }
 })
+
+// ---------------------------------------------------------------------------
+// The forced resume seam is an integration-only diagnostic (approved
+// exception to SR-4.6's pre-resume comparison): no production source calls or
+// references `_forceResumeForPersona`, its defining module included. Its
+// exported definition is allowed, and so are comments and strings that name it
+// (they are no reference); test files and integration drivers may call it.
+// Parsed with the TypeScript parser, so text is never mistaken for code.
+// ---------------------------------------------------------------------------
+
+const FORCED_RESUME_SEAM = '_forceResumeForPersona'
+
+/** Every production use of the forced resume seam in `text`: any identifier or string-keyed access naming it, except its own declaration's name. */
+function forcedResumeUses(file: string, text: string): string[] {
+  const source = parseSource(file, text)
+  const uses: string[] = []
+  forEachNode(source, (node) => {
+    const named = ts.isIdentifier(node) ? node.text : (ts.isStringLiteralLike(node) && node.parent !== undefined && ts.isElementAccessExpression(node.parent) && node.parent.argumentExpression === node) ? node.text : undefined
+    if (named !== FORCED_RESUME_SEAM) return
+    if (ts.isFunctionDeclaration(node.parent) && node.parent.name === node) return
+    const { line } = source.getLineAndCharacterOfPosition(node.getStart(source))
+    uses.push(`${file}:${line + 1}: ${node.parent.getText(source).replace(/\s+/g, ' ').slice(0, 120)}`)
+  })
+  return uses
+}
+
+describe('no production source calls or references the forced resume seam', () => {
+  test('the real src/: the one exported definition in session-manager.ts, and no use anywhere', () => {
+    const definitions = SRC_FILES.flatMap(([file, text]) => {
+      const found: string[] = []
+      forEachNode(parseSource(file, text), (node) => { if (ts.isFunctionDeclaration(node) && node.name?.text === FORCED_RESUME_SEAM) found.push(file) })
+      return found
+    })
+    expect(definitions).toEqual(['session-manager.ts'])
+    expect(SRC_FILES.flatMap(([file, text]) => forcedResumeUses(file, text))).toEqual([])
+  })
+
+  // The matcher's controls: forbidden uses are found, harmless text is not, so an empty matcher cannot pass.
+  test.each<[string, string, string, number]>([
+    ['a call from another module', 'restart.ts', `import { ${FORCED_RESUME_SEAM} } from './session-manager.ts'\nawait ${FORCED_RESUME_SEAM}(persona, config)`, 2],
+    ['a local call in its defining module', 'session-manager.ts', `export function ${FORCED_RESUME_SEAM}() { return 1 }\nconst answer = ${FORCED_RESUME_SEAM}()`, 1],
+    ['a reference handed on', 'server.ts', `const seams = { resume: sessionManager.${FORCED_RESUME_SEAM} }`, 1],
+    ['a string-keyed access', 'server.ts', `const resume = sessionManager['${FORCED_RESUME_SEAM}']`, 1],
+    ['the definition alone', 'session-manager.ts', `export function ${FORCED_RESUME_SEAM}() { return 1 }`, 0],
+    ['a comment and a string naming it', 'session-manager.ts', `// see ${FORCED_RESUME_SEAM}\nconst note = '${FORCED_RESUME_SEAM} is integration-only'`, 0],
+  ])('%s: the findings its row expects', (_label, file, text, count) => {
+    expect(forcedResumeUses(file, text)).toHaveLength(count)
+  })
+})

@@ -312,9 +312,24 @@ export function createCoveredDelivery(deps: {
   }
 }
 
-export type CoveredReconnectAction = 'legacy' | 'ok' | 'deferred' | 'restart-required'
+/** The resume callback resumed the paused session (`resume({ instance_id })`). */
+export const COVERED_RESUME_RESUMED = 'resumed'
+/** The resume callback made no resume: the row differs from the Bot (its Agent, or its Bot MCP URL), so its owner replaces it. */
+export const COVERED_RESUME_REPLACEMENT = 'replacement'
+/** The resume callback made no launch now: a later run decides on a fresh row. */
+export const COVERED_RESUME_DEFERRED = 'deferred'
+/** What the resume callback decided on the fresh finished same-session row it was given. */
+export type CoveredResumeDecision = typeof COVERED_RESUME_RESUMED | typeof COVERED_RESUME_REPLACEMENT | typeof COVERED_RESUME_DEFERRED
+
+/**
+ * `replacement`: the paused session was not resumed and its owner replaces
+ * the row with a new session; never a reconnect of the old session.
+ */
+export type CoveredReconnectAction = 'legacy' | 'ok' | 'deferred' | 'restart-required' | typeof COVERED_RESUME_REPLACEMENT
 /** Session IDs guard conversation changes, not launches. A fresh finished
  * row permits resume; an unknown resume requires replacement-launch evidence.
+ * The resume callback decides on that row: it resumes, asks for a
+ * replacement or defers, and only a resume ends the run as `ok`.
  */
 export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}) {
   const states = new Map<string, CoveredReconnectRun & { disabled: boolean; announced: boolean }>()
@@ -325,7 +340,10 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
     now?(): number
     definiteResumeFailure?(error: unknown): boolean
     connection?(): { connected: boolean } | undefined
-    pause(): Promise<unknown>; resume(): Promise<unknown>; ready(): boolean
+    pause(): Promise<unknown>
+    /** Decide on the fresh finished same-session row read after the pause, and resume only when it permits. */
+    resume(row: GetResult): Promise<CoveredResumeDecision>
+    ready(): boolean
     onPauseRefused?(cause: string): void
     onPauseAccepted?(): void
     log(reason: string): void; notify(text: string): void
@@ -394,13 +412,24 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
     continuation.replacementLaunch = undefined
     continuation.resumeAttempt = { instance: row.instance_id, rowStartedAt: row.started_at,
       pausedAt: row.ended_at ?? row.state_changed_at, connection: continuation.priorConnection, unknown: true }
-    try { await input.resume() }
+    let decided: CoveredResumeDecision
+    // The callback decides on exactly this row; no other read stands in for it.
+    try { decided = await input.resume(row) }
     catch (error) {
       // A definite create failure permits a later checked resume; the caller
       // handles definite no-transcript refusals. Other errors stay unknown.
       if (classifyAdError(error).errorClass === AD_ERROR_CLASS_LAUNCH_FAILURE || input.definiteResumeFailure?.(error)) continuation.resumeAttempt.unknown = false
       else continuation.resumeAttempt.reconcileBy = (input.now?.() ?? Date.now()) + COVERED_RECONNECT_RECONCILE_MS
       throw error
+    }
+    if (decided !== COVERED_RESUME_RESUMED) {
+      // No resume was made, so none of this attempt can still be running.
+      continuation.resumeAttempt = undefined
+      // Deferred keeps the completed pause: a later run reads the row again.
+      if (decided !== COVERED_RESUME_REPLACEMENT) return 'deferred'
+      // The old session is not reconnected; its owner replaces the row.
+      continuation.resumePending = false
+      return COVERED_RESUME_REPLACEMENT
     }
     continuation.resumePending = false
     continuation.resumeAttempt = undefined

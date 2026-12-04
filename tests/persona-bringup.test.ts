@@ -76,6 +76,7 @@ import { join, relative } from 'node:path'
 import type { Persona, PersonaConfig } from '../src/config.ts'
 import { agentProfileFor, CODEX_PROFILE } from '../src/agent-profiles.ts'
 import { createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
+import { botMcpUrl, botMcpUrlLabelValue } from '../src/bot-mcp-url.ts'
 import { getFailureCount } from '../src/backoff.ts'
 import { decideSessionAdmission } from '../src/registry.ts'
 import { getClient } from '../src/agent-director-client.ts'
@@ -892,7 +893,9 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
 
   /** A's row, launched at the start, has ended; the next spawn of A collides with it and `get` returns it. */
   function endARow(onGet: () => void = () => {}): void {
-    const row = cannedGetResult({ state: 'ended' }, a, join(dir, 'home'))
+    // As A's spawn wrote it, its Bot MCP URL label included (a Claude row ignores it).
+    const { labels } = cannedGetResult({}, a, join(dir, 'home'))
+    const row = cannedGetResult({ state: 'ended', labels: { ...labels, mcp_url: botMcpUrlLabelValue(botMcpUrl(cfg)) } }, a, join(dir, 'home'))
     const spawn = ad.client.spawn
     ad.client.spawn = async (params) => {
       const spawned = await spawn(params)

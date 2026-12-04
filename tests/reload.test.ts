@@ -98,6 +98,10 @@ import {
   type PersonaInput,
 } from '../src/config.ts'
 import { personaTmuxSessionName, renderPersonaRef } from '../src/persona-identity.ts'
+import { agentProfileFor } from '../src/agent-profiles.ts'
+import { agentSwitchFreshStartLine, mcpUrlFreshStartLine } from '../src/live-row-sequence.ts'
+import { botMcpUrl, botMcpUrlLabelValue } from '../src/bot-mcp-url.ts'
+import { MCP_URL_DIFFER_WHY } from '../src/session-manager.ts'
 import type { PersonaBringUpOutcome, PersonaCredentialsChangeResult } from '../src/persona-bringup-controller.ts'
 import {
   formatCredentialsChangeFailed,
@@ -4959,4 +4963,140 @@ describe('Agent service detection stays pure until confirmation', () => {
     expectNoPostNoLeak(run)
   })
 
+})
+
+// ---------------------------------------------------------------------------
+// SR-4.7 / SR-4.8 / SR-12.4 through the real controller and the real launch
+// path over the harness's row table, whose rows keep their own Agent: a
+// confirmed Agent Switch makes no lifecycle call (Task 1's assertion above)
+// and takes effect only at the Bot's next ordinary Launch, which replaces the
+// row by one reuse spawn naming the configured Agent, never resuming the old
+// Conversation; a switch back does the same. A Codex Bot compares the
+// running endpoint: a confirmed port or bind edit changes nothing until the
+// server restarts; then the new URL replaces the row, an equal URL keeps the
+// Conversation, and a Claude Bot is unaffected.
+// ---------------------------------------------------------------------------
+
+describe('a confirmed Agent Switch and Bot MCP URL change take effect at the next Launch', () => {
+  const OTHER = { [CLAUDE_PROFILE.agent]: CODEX_PROFILE.agent, [CODEX_PROFILE.agent]: CLAUDE_PROFILE.agent } as Record<string, typeof CLAUDE_PROFILE.agent | typeof CODEX_PROFILE.agent>
+  const REAL_LAUNCH = { realLaunch: true, launchPromptPreparer: true } as const
+  /** The persona's instance calls from `from` on, as `<verb> <result>`, a reuse spawn reading `reuse-spawn`. */
+  const callsSince = (run: ReloadRun, name: string, from: number): string[] =>
+    run.composition!.instanceCallsOf(name).slice(from).map((c) => `${c.reuse === true ? 'reuse-spawn' : c.verb} ${c.result}`)
+  const switchLines = (run: ReloadRun) => run.logs.filter((line) => line.startsWith('[slack] spawnForPersona: ') && line.includes(' agent changed from '))
+  const urlLabelOf = (config: { bind: string; port: number }): string => botMcpUrlLabelValue(botMcpUrl(config))
+
+  /** Check every run even if an assertion or stop fails, before outer cleanup removes its files. */
+  async function withCheckedRuns(work: () => Promise<void>): Promise<void> {
+    try { await work() } finally {
+      try { for (const run of h.runs) await run.stop() } finally { expectNoPostNoLeak(...h.runs) }
+    }
+  }
+
+  test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent])('a %s Bot switched and confirmed: no call at confirmation, the row keeps its Agent; its next relaunch is one reuse naming the new Agent, one switch line; switching back reuses fresh again; the neighbour is untouched', async (first) => withCheckedRuns(async () => {
+    const bot = h.persona('Ops Bot', { agent: first })
+    const sibling = h.persona('bravo')
+    h.materialize(bot, sibling)
+    h.writeRecord(configOf(bot, sibling))
+    h.writeConfig(configOf(bot, sibling))
+    const run = await h.startDetecting(REAL_LAUNCH)
+    await run.ticks.tick()
+    expectNoPostNoLeak(run)
+    const ref = renderPersonaRef(bot.name, h.key(bot.name))
+    // the Bot's finished row, holding the Conversation it ran on its first Agent.
+    h.seedRow(bot, { state: 'ended', sessionId: 'first-conversation' })
+    const cp = run.checkpoint(), ad = run.composition!.agentDirectorCalls.length
+    const switched = h.persona(bot.name, { agent: OTHER[first] })
+    h.writeConfig(configOf(switched, sibling))
+    await run.ticks.tick()
+    expectNoPostNoLeak(run)
+    expect(h.pendingExists()).toBe(true)
+    h.confirm()
+    await run.ticks.tick()
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.composition!.agentDirectorCalls.slice(ad)).toEqual([])
+    expect(h.rowOf(bot.name)).toMatchObject({ state: 'ended', agent: first, sessionId: 'first-conversation' })
+
+    const from = run.composition!.instanceCallsOf(bot.name).length
+    expect(await run.relaunch(bot.name)).toBe(true)
+    expect(callsSince(run, bot.name, from)).toEqual(['spawn ErrInstanceIdCollision', 'reuse-spawn ok'])
+    expect(run.composition!.instanceCallsOf(bot.name).at(-1)).toMatchObject({ reuse: true, agent: OTHER[first], template: agentProfileFor(OTHER[first]!).templateName })
+    expect(h.rowOf(bot.name)).toMatchObject({ state: 'waiting', agent: OTHER[first] })
+    expect(switchLines(run)).toEqual([agentSwitchFreshStartLine(ref, first, OTHER[first]!)])
+    expectNoPostNoLeak(run)
+
+    // back to the first Agent: the same id reused fresh again; the earlier Conversation is never resumed.
+    h.seedRow(switched, { state: 'ended', sessionId: 'second-conversation' })
+    const back = h.persona(bot.name, { agent: first })
+    h.writeConfig(configOf(back, sibling))
+    await run.ticks.tick()
+    expectNoPostNoLeak(run)
+    expect(h.pendingExists()).toBe(true)
+    h.confirm()
+    await run.ticks.tick()
+    const again = run.composition!.instanceCallsOf(bot.name).length
+    expect(await run.relaunch(bot.name)).toBe(true)
+    expect(callsSince(run, bot.name, again)).toEqual(['spawn ErrInstanceIdCollision', 'reuse-spawn ok'])
+    expect(run.composition!.instanceCallsOf(bot.name).filter((c) => c.verb === 'resume')).toEqual([])
+    expect(h.rowOf(bot.name)).toMatchObject({ state: 'waiting', agent: first })
+    expect(switchLines(run)).toEqual([agentSwitchFreshStartLine(ref, first, OTHER[first]!), agentSwitchFreshStartLine(ref, OTHER[first]!, first)])
+    expect(run.composition!.instanceCallsOf(sibling.name).filter((c) => c.verb !== 'spawn' || c.reuse === true)).toEqual([])
+    expectNoPostNoLeak(run)
+  }))
+
+  // [label, the server-wide edit, whether the Codex Bot's next Launch after the restart keeps its Conversation]
+  test.each<[string, { port?: number; bind?: string }, boolean]>([
+    ['a port change', { port: 1 }, false],
+    ['a bind change that gives a different URL', { bind: '127.0.0.2' }, false],
+    ['a bind spelling that gives the same URL (0.0.0.0 for 127.0.0.1)', { bind: '0.0.0.0' }, true],
+  ])('%s: confirmed, the Codex Bot still resumes on the running endpoint; after the server restarts, its next Launch compares the new URL; a Claude Bot resumes either way', async (_label, edit, kept) => withCheckedRuns(async () => {
+    const codex = h.persona('Codex Bot', { agent: CODEX_PROFILE.agent })
+    const claude = h.persona('Claude Bot')
+    h.materialize(codex, claude)
+    h.writeRecord(configOf(codex, claude))
+    h.writeConfig(configOf(codex, claude))
+    const first = await h.startDetecting(REAL_LAUNCH)
+    await first.ticks.tick()
+    expectNoPostNoLeak(first)
+    const started = first.serverConfig()!
+    expect(started.bind).toBe('127.0.0.1')
+    const running = { bind: started.bind, port: started.port }
+    const seedBoth = () => {
+      h.seedRow(codex, { state: 'ended', sessionId: 'codex-conversation', labels: { ...h.seedRow(codex).labels, mcp_url: urlLabelOf(running) } })
+      h.seedRow(claude, { state: 'ended', sessionId: 'claude-conversation' })
+    }
+    seedBoth()
+    const changed = { ...running, ...(edit.port === undefined ? {} : { port: running.port + edit.port }), ...(edit.bind === undefined ? {} : { bind: edit.bind }) }
+    h.writeConfig({ ...configOf(codex, claude), ...changed })
+    await first.ticks.tick()
+    expectNoPostNoLeak(first)
+    expect(h.pendingExists()).toBe(true)
+    h.confirm()
+    await first.ticks.tick()
+    // the listener keeps its start-time settings until the server restarts.
+    expect([first.serverConfig()!.bind, first.serverConfig()!.port]).toEqual([running.bind, running.port])
+    const before = first.composition!.instanceCallsOf(codex.name).length
+    expect(await first.relaunch(codex.name)).not.toBe(false)
+    expect(callsSince(first, codex.name, before)).toEqual(['spawn ErrInstanceIdCollision', 'resume ok'])
+    expect(h.rowOf(codex.name)).toMatchObject({ agent: CODEX_PROFILE.agent, sessionId: 'codex-conversation', labels: { mcp_url: urlLabelOf(running) } })
+    expect(first.logs.filter(line => line.includes(`(${MCP_URL_DIFFER_WHY}; `))).toEqual([])
+    expectNoPostNoLeak(first)
+    await first.stop()
+    expectNoPostNoLeak(first)
+
+    // the server restarts over the same owned directories: its start pass is each Bot's next Launch.
+    seedBoth()
+    const second = await h.startDetecting(REAL_LAUNCH)
+    await second.ticks.tick()
+    expectNoPostNoLeak(second)
+    expect([second.serverConfig()!.bind, second.serverConfig()!.port]).toEqual([changed.bind, changed.port])
+    const ref = renderPersonaRef(codex.name, h.key(codex.name))
+    expect(callsSince(second, codex.name, 0)).toEqual(kept ? ['spawn ErrInstanceIdCollision', 'resume ok'] : ['spawn ErrInstanceIdCollision', 'reuse-spawn ok'])
+    expect(second.logs.filter((line) => line === mcpUrlFreshStartLine(ref))).toHaveLength(kept ? 0 : 1)
+    expect(second.logs.filter(line => line.includes(`(${MCP_URL_DIFFER_WHY}; `))).toHaveLength(kept ? 0 : 1)
+    expect(h.rowOf(codex.name)?.labels.mcp_url).toBe(urlLabelOf(kept ? running : changed))
+    expect(callsSince(second, claude.name, 0)).toEqual(['spawn ErrInstanceIdCollision', 'resume ok'])
+    expect(switchLines(second)).toEqual([])
+    expectNoPostNoLeak(second)
+  }))
 })

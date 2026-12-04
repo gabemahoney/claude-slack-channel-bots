@@ -1,4 +1,4 @@
-import { agentProfileFor, isSupportedAgent } from '../../src/agent-profiles.ts'
+import { CLAUDE_PROFILE, agentProfileFor, isSupportedAgent } from '../../src/agent-profiles.ts'
 import { isSupportedPersona, isRefusedPersona } from '../../src/config.ts'
 import { supportedPersonaFor } from './persona-config.ts'
 import { buildChangePlan, reviewedChannelLine, DESTRUCTIVE_PREFIX, PENDING_PREVIEW_TITLE, type FactUnknown, type InPlaceSetting } from '../../src/reload-plan.ts'
@@ -521,6 +521,9 @@ export interface AgentDirectorCall {
   readonly configDirLabel?: string
   /** A spawn only: true for a reuse spawn (`reuse_finished: true`), false for a plain spawn. */
   readonly reuse?: boolean
+  /** A spawn only: the Agent and template it named. */
+  readonly agent?: string
+  readonly template?: string
   result?: string
 }
 
@@ -549,6 +552,13 @@ function errorName(err: unknown): string {
 export interface AgentDirectorRow {
   readonly state: string
   readonly cwd: string
+  /**
+   * The row's own Agent, as agent-director keeps it: the `agent` of the spawn
+   * that started its life (a resume keeps it), or the seeded one. Never
+   * taken from the configuration applied later, so an old row keeps the
+   * Agent its Conversation ran on.
+   */
+  readonly agent: string
   /** Historical Conversation, when explicitly seeded; survives resume and CSCB-only restarts. */
   readonly sessionId?: string
   /** Scratch transcript belonging to that Conversation, never replaced on reconnect. */
@@ -564,13 +574,15 @@ export interface AgentDirectorRowSeed {
   /** `ended` (the default for a new row), `missing`, `waiting`, `working`, … */
   state?: string
   cwd?: string
+  /** The row's own Agent; a new row's defaults to the seeded persona's (its Agent when the row was written). */
+  agent?: string
   sessionId?: string
   transcriptPath?: string
   /**
    * The `config_dir` label, as the directory it names: its value is
    * `personaConfigDirLabelValue(configDir, h.home)`. `null` removes the
-   * label. For a new row it defaults to the persona's `claude_config_dir`
-   * (or the temp home's `.claude`).
+   * label. For a new row it defaults to the persona's own Agent Folder (its
+   * profile's setting, or the temp home's default folder for that Agent).
    */
   configDir?: string | null
   /** Replace all labels (wins over `configDir`). */
@@ -583,6 +595,7 @@ export interface AgentDirectorRowSeed {
 interface TableRow {
   state: string
   cwd: string
+  agent: string
   sessionId?: string
   transcriptPath?: string
   labels: Record<string, string>
@@ -1649,11 +1662,12 @@ export interface ReloadHarness {
    * of the same id, nothing deleted, one with the current label resumed, a
    * `waiting` one reconnected; a `pending` one carries `launchStartedAt`. A new
    * row takes `seed`'s fields, else the persona's `working_directory`, its
-   * `claude_config_dir` for the label and the state `ended`; an existing row
-   * changes only the fields given.
+   * own Agent (`agent`, Claude when it names none) and that Agent's folder for
+   * the label (`claude_config_dir` or `codex_home`), and the state `ended`;
+   * an existing row changes only the fields given.
    */
   seedRow(
-    persona: Pick<PersonaInput, 'name' | 'working_directory' | 'claude_config_dir'>,
+    persona: Pick<PersonaInput, 'name' | 'working_directory' | 'claude_config_dir'> & { readonly agent?: unknown; readonly codex_home?: string },
     seed?: AgentDirectorRowSeed,
   ): AgentDirectorRow
   /** The persona's row in the row table now; undefined when it has none. */
@@ -2845,6 +2859,8 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
             claudeConfigDir: params.extra_env?.['CLAUDE_CONFIG_DIR'],
             configDirLabel: labels[CONFIG_DIR_LABEL],
             reuse,
+            agent: params.agent,
+            template: params.template,
           }
           return tracked(call, async () => {
             // agent-director's reuse replaces a finished row with a new life
@@ -2856,12 +2872,14 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
               throw errInstanceIdCollision()
             }
             const result = await stub.spawn(params)
+            // the new life runs on the spawn's own Agent, whatever the row's old one was.
+            const agent = String(params.agent)
             // A spawn `opts.leaveSpawnsPending` picks leaves its row `pending`, with a launch start, until the case moves it.
             rows.set(
               id,
               spawnsLeftPending(id)
-                ? { state: 'pending', cwd: params.cwd, labels, launchStartedAt: SAMPLE_LAUNCH_START_DEFAULT }
-                : { state: 'waiting', cwd: params.cwd, labels },
+                ? { state: 'pending', cwd: params.cwd, agent, labels, launchStartedAt: SAMPLE_LAUNCH_START_DEFAULT }
+                : { state: 'waiting', cwd: params.cwd, agent, labels },
             )
             return result
           })
@@ -2883,6 +2901,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
               instance_id: id,
               state: row.state,
               cwd: row.cwd,
+              agent: row.agent,
               labels: { ...row.labels },
               ...launchStartOf(row),
               ...(row.sessionId === undefined ? {} : { session_id: row.sessionId }),
@@ -4221,17 +4240,22 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     seedRow(persona, seed = {}) {
       const id = personaInstanceId(personaKey(persona.name))
       const existing = rows.get(id)
-      const row = existing ?? {
+      // a new row is written by the seeded persona's own Agent, labelled with its own Agent Folder.
+      const agent: string = isSupportedAgent(persona.agent) ? persona.agent : CLAUDE_PROFILE.agent
+      const folder = agentProfileFor(isSupportedAgent(persona.agent) ? persona.agent : CLAUDE_PROFILE.agent).agentFolder
+      const row: TableRow = existing ?? {
         state: 'ended',
         cwd: persona.working_directory,
+        agent,
         labels: {
           tag_prompt: '1', service: 'cscb',
           persona: personaKey(persona.name),
-          [CONFIG_DIR_LABEL]: personaConfigDirLabelValue(persona.claude_config_dir, home),
+          [CONFIG_DIR_LABEL]: personaConfigDirLabelValue((persona as Record<string, string | undefined>)[folder.settingKey] ?? join(home, folder.defaultSubdir), home),
         },
       }
       if (seed.state !== undefined) row.state = seed.state
       if (seed.cwd !== undefined) row.cwd = seed.cwd
+      if (seed.agent !== undefined) row.agent = seed.agent
       if (seed.sessionId !== undefined) row.sessionId = seed.sessionId
       if (seed.transcriptPath !== undefined) row.transcriptPath = inside(seed.transcriptPath)
       if (seed.configDir === null) delete row.labels[CONFIG_DIR_LABEL]
@@ -4245,7 +4269,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     rowOf(name) {
       const row = rows.get(personaInstanceId(personaKey(name)))
       if (row === undefined) return undefined
-      const read = { state: row.state, cwd: row.cwd, labels: { ...row.labels },
+      const read = { state: row.state, cwd: row.cwd, agent: row.agent, labels: { ...row.labels },
         ...(row.sessionId === undefined ? {} : { sessionId: row.sessionId }),
         ...(row.transcriptPath === undefined ? {} : { transcriptPath: row.transcriptPath }),
       }

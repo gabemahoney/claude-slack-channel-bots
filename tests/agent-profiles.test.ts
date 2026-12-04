@@ -1,6 +1,11 @@
 import { expect, expectTypeOf, test } from 'bun:test'
-import { AGENT_ONLY_SETTINGS, AGENT_PROFILES, CLAUDE_PROFILE, CODEX_PROFILE, CODEX_EFFORT_LEVELS, EFFORT_LEVELS, MODEL_INVALID_REASON, SUPPORTED_AGENTS, agentProfileFor, isSupportedAgent, type SupportedAgent } from '../src/agent-profiles.ts'
+import { AGENT_ONLY_SETTINGS, AGENT_PROFILES, CLAUDE_PROFILE, CODEX_PROFILE, CODEX_EFFORT_LEVELS, EFFORT_LEVELS, MODEL_INVALID_REASON, ROW_AGENT_DIFFERENT, ROW_AGENT_MATCH, ROW_AGENT_UNREADABLE, SUPPORTED_AGENTS, agentProfileFor, compareRowAgent, deliveryAgentOf, isSupportedAgent, sameRowAgentComparison, type RowAgentComparison, type SupportedAgent } from '../src/agent-profiles.ts'
 import type { Persona, PersonaInput, RefusedPersona } from '../src/config.ts'
+
+const CLAUDE = CLAUDE_PROFILE.agent
+const CODEX = CODEX_PROFILE.agent
+/** An identifiable Row Agent this release does not support; it must never be carried or printed. */
+const UNSUPPORTED_ROW_AGENT = 'cursor-ROWAGENT-SENTINEL-7f3a'
 
 test('registered Agents retain their launch identities and profile declarations', () => {
   expect(CLAUDE_PROFILE).toEqual({
@@ -76,4 +81,64 @@ test('input and resolved types retain Agent-specific folders and efforts; refuse
   expectTypeOf<PersonaInput['model']>().toEqualTypeOf<string | undefined>()
   expectTypeOf<RefusedPersona['model']>().toEqualTypeOf<unknown>()
   expectTypeOf<RefusedPersona['effort']>().toEqualTypeOf<unknown>()
+})
+
+test('Row Agent comparison: kinds are pinned once', () => {
+  expect([ROW_AGENT_MATCH, ROW_AGENT_DIFFERENT, ROW_AGENT_UNREADABLE]).toEqual(['match', 'different', 'unreadable'])
+})
+
+// One row per boundary class: both supported Agents match themselves, both
+// switch directions differ with the validated old Agent, an identifiable
+// unsupported name (and a near-miss spelling) differs without carrying its
+// text, and absent, non-string and empty values are unreadable.
+test.each<[string, unknown, SupportedAgent, RowAgentComparison]>([
+  ['Claude row, Claude Bot', CLAUDE, CLAUDE, { kind: ROW_AGENT_MATCH, configuredAgent: CLAUDE }],
+  ['Codex row, Codex Bot', CODEX, CODEX, { kind: ROW_AGENT_MATCH, configuredAgent: CODEX }],
+  ['Claude row, Codex Bot', CLAUDE, CODEX, { kind: ROW_AGENT_DIFFERENT, configuredAgent: CODEX, rowAgent: CLAUDE, unsupported: false }],
+  ['Codex row, Claude Bot', CODEX, CLAUDE, { kind: ROW_AGENT_DIFFERENT, configuredAgent: CLAUDE, rowAgent: CODEX, unsupported: false }],
+  ['unsupported row, Claude Bot', UNSUPPORTED_ROW_AGENT, CLAUDE, { kind: ROW_AGENT_DIFFERENT, configuredAgent: CLAUDE, rowAgent: undefined, unsupported: true }],
+  ['near-miss spelling, Codex Bot', CODEX.toUpperCase(), CODEX, { kind: ROW_AGENT_DIFFERENT, configuredAgent: CODEX, rowAgent: undefined, unsupported: true }],
+  ['absent agent', undefined, CLAUDE, { kind: ROW_AGENT_UNREADABLE, configuredAgent: CLAUDE }],
+  ['null agent', null, CODEX, { kind: ROW_AGENT_UNREADABLE, configuredAgent: CODEX }],
+  ['numeric agent', 7, CLAUDE, { kind: ROW_AGENT_UNREADABLE, configuredAgent: CLAUDE }],
+  ['object agent', { agent: CLAUDE }, CLAUDE, { kind: ROW_AGENT_UNREADABLE, configuredAgent: CLAUDE }],
+  ['empty agent', '', CODEX, { kind: ROW_AGENT_UNREADABLE, configuredAgent: CODEX }],
+])('compareRowAgent: %s', (_name, rowAgent, configured, expected) => {
+  const result = compareRowAgent(rowAgent, configured)
+  expect(result).toEqual(expected)
+  // the configured name is the registry's own; a supported old Agent is too.
+  expect(result.configuredAgent).toBe(agentProfileFor(configured).agent)
+  if (result.kind === ROW_AGENT_DIFFERENT && !result.unsupported) expect(result.rowAgent).toBe(agentProfileFor(result.rowAgent).agent)
+  // no row value is carried unless it names a Supported Agent.
+  if (typeof rowAgent === 'string' && rowAgent !== '' && !isSupportedAgent(rowAgent)) expect(JSON.stringify(result)).not.toContain(rowAgent)
+})
+
+// R3-CR1: two readings of a row read alike only with the same kind, against
+// the same configured Agent and, for two differences, the same validated
+// Row Agent; two unsupported Agents read alike (neither keeps a name).
+test.each<[string, RowAgentComparison, RowAgentComparison, boolean]>([
+  ['the same match', compareRowAgent(CLAUDE, CLAUDE), compareRowAgent(CLAUDE, CLAUDE), true],
+  ['the same kind against different configured Agents', compareRowAgent(CLAUDE, CLAUDE), compareRowAgent(CODEX, CODEX), false],
+  ['the same supported difference', compareRowAgent(CODEX, CLAUDE), compareRowAgent(CODEX, CLAUDE), true],
+  ['two different supported Row Agents (each against the other configured Agent)', compareRowAgent(CODEX, CLAUDE), compareRowAgent(CLAUDE, CODEX), false],
+  ['an unsupported and a supported difference', compareRowAgent(UNSUPPORTED_ROW_AGENT, CODEX), compareRowAgent(CLAUDE, CODEX), false],
+  ['two unsupported differences', compareRowAgent(UNSUPPORTED_ROW_AGENT, CLAUDE), compareRowAgent('another-unsupported', CLAUDE), true],
+  ['unreadable against unreadable', compareRowAgent(undefined, CODEX), compareRowAgent('', CODEX), true],
+  ['unreadable against a match', compareRowAgent(undefined, CLAUDE), compareRowAgent(CLAUDE, CLAUDE), false],
+  ['a match against a difference', compareRowAgent(CODEX, CODEX), compareRowAgent(CLAUDE, CODEX), false],
+])('sameRowAgentComparison: %s', (_label, a, b, same) => {
+  expect([sameRowAgentComparison(a, b), sameRowAgentComparison(b, a)]).toEqual([same, same])
+})
+
+test('Row Agent comparison never borrows the receipt fallback, which stays unchanged', () => {
+  // receipt compatibility: an unrecognised row still reads its receipts as Claude's.
+  expect(deliveryAgentOf(UNSUPPORTED_ROW_AGENT)).toBe(CLAUDE)
+  expect(deliveryAgentOf(CODEX)).toBe(CODEX)
+  expect(deliveryAgentOf(CLAUDE)).toBe(CLAUDE)
+  // resume authority: the same row is a difference, never a Claude match.
+  expect(compareRowAgent(UNSUPPORTED_ROW_AGENT, CLAUDE).kind).toBe(ROW_AGENT_DIFFERENT)
+  type Different = Extract<RowAgentComparison, { kind: typeof ROW_AGENT_DIFFERENT }>
+  expectTypeOf<Extract<Different, { unsupported: false }>['rowAgent']>().toEqualTypeOf<SupportedAgent>()
+  expectTypeOf<Extract<Different, { unsupported: true }>['rowAgent']>().toEqualTypeOf<undefined>()
+  expectTypeOf<RowAgentComparison['configuredAgent']>().toEqualTypeOf<SupportedAgent>()
 })

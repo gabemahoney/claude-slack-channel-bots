@@ -161,6 +161,76 @@ export function sameAgentDeclaration(before: unknown, after: unknown): boolean {
   return before === after
 }
 
+// --- Row Agent reading and comparison: resume authority, separate from receipt compatibility.
+
+/** {@link compareRowAgent}: the row names the configured Agent. */
+export const ROW_AGENT_MATCH = 'match'
+/** {@link compareRowAgent}: the row names another Agent, supported or not (an identifiable Row Agent). */
+export const ROW_AGENT_DIFFERENT = 'different'
+/** {@link compareRowAgent}: the row's `agent` is absent, not a string or empty, so it names no Agent. */
+export const ROW_AGENT_UNREADABLE = 'unreadable'
+
+/**
+ * A row's `agent` field as read: a non-empty string is identifiable, and
+ * names a Supported Agent (`supportedAgent`, the registry's own name) or one
+ * this release does not support (no name is kept, so unsupported row text is
+ * never carried); anything else is unreadable. No Agent is ever substituted.
+ */
+export type RowAgentReading =
+  | { readonly identifiable: true; readonly supportedAgent: SupportedAgent }
+  | { readonly identifiable: true; readonly supportedAgent: undefined }
+  | { readonly identifiable: false }
+
+/** Read a row's raw `agent` value (`RowAgentReading`). Pure; never throws. */
+export function readRowAgent(rowAgent: unknown): RowAgentReading {
+  if (typeof rowAgent !== 'string' || rowAgent === '') return { identifiable: false }
+  return isSupportedAgent(rowAgent)
+    ? { identifiable: true, supportedAgent: agentProfileFor(rowAgent).agent }
+    : { identifiable: true, supportedAgent: undefined }
+}
+
+/**
+ * How a row's Agent compares with a Bot's configured Agent. `configuredAgent`
+ * is the registry's name for the configured Agent. A different row carries
+ * `rowAgent` only when it names a Supported Agent; an identifiable but
+ * unsupported one is marked `unsupported` and carries no name.
+ */
+export type RowAgentComparison =
+  | { readonly kind: typeof ROW_AGENT_MATCH; readonly configuredAgent: SupportedAgent }
+  | { readonly kind: typeof ROW_AGENT_DIFFERENT; readonly configuredAgent: SupportedAgent; readonly rowAgent: SupportedAgent; readonly unsupported: false }
+  | { readonly kind: typeof ROW_AGENT_DIFFERENT; readonly configuredAgent: SupportedAgent; readonly rowAgent: undefined; readonly unsupported: true }
+  | { readonly kind: typeof ROW_AGENT_UNREADABLE; readonly configuredAgent: SupportedAgent }
+
+/**
+ * Compare a row's raw `agent` value with the Bot's configured Agent: the
+ * one place a Row Agent's membership and equality are decided. An
+ * identifiable Row Agent equal to the configured one matches; any other
+ * identifiable one differs, supported or not; an absent, non-string or empty
+ * value is unreadable. Never infers an Agent from anything else. Pure;
+ * never throws for a Supported Agent.
+ */
+export function compareRowAgent(rowAgent: unknown, configuredAgent: SupportedAgent): RowAgentComparison {
+  const configured = agentProfileFor(configuredAgent).agent
+  const reading = readRowAgent(rowAgent)
+  if (!reading.identifiable) return { kind: ROW_AGENT_UNREADABLE, configuredAgent: configured }
+  if (reading.supportedAgent === undefined) {
+    return { kind: ROW_AGENT_DIFFERENT, configuredAgent: configured, rowAgent: undefined, unsupported: true }
+  }
+  if (reading.supportedAgent === configured) return { kind: ROW_AGENT_MATCH, configuredAgent: configured }
+  return { kind: ROW_AGENT_DIFFERENT, configuredAgent: configured, rowAgent: reading.supportedAgent, unsupported: false }
+}
+
+/**
+ * Whether two Row Agent comparisons give the same reading: the same kind
+ * against the same configured Agent and, for two different ones, the same
+ * validated Row Agent (two unsupported ones read alike, since neither keeps
+ * a name). Pure; never throws.
+ */
+export function sameRowAgentComparison(a: RowAgentComparison, b: RowAgentComparison): boolean {
+  if (a.kind !== b.kind || a.configuredAgent !== b.configuredAgent) return false
+  return a.kind !== ROW_AGENT_DIFFERENT || b.kind !== ROW_AGENT_DIFFERENT || a.rowAgent === b.rowAgent
+}
+
 // --- Receipt compatibility, separate from the supported profile registry.
 // Existing receipt schemas remain independent of the supported profile registry.
 export type DeliveryAgent = typeof CLAUDE_PROFILE.agent | 'codex'

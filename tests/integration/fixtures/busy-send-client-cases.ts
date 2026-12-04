@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { BUSY_SEND_AD_CANDIDATE_VERSION } from '../../test-helpers/agent-director-versions.ts'
 import { Client, AgentDirectorError, ErrUnknownErrorName, ErrSpawnNotPausable } from 'agent-director'
-import { createCoveredDelivery, createCoveredReconnect, type CoveredClient } from '../../../src/covered-delivery.ts'
+import { COVERED_RESUME_RESUMED, createCoveredDelivery, createCoveredReconnect, type CoveredClient } from '../../../src/covered-delivery.ts'
 import { cantSendDetailsOf, classifyAdError, notPausableCauseOf } from '../../../src/ad-error-class.ts'
 import { createDeliveryQueue } from '../../../src/delivery-queue.ts'
 import { NOT_NOW_RETRY_MS } from '../../../src/delivery-constants.ts'
@@ -108,7 +108,7 @@ try {
     // Policy-only capability fixture; this control does not prove native forwarding.
     client: { binaryVersion: decoder.binaryVersion, getDelivery: async () => { throw new Error('unexpected lookup') } },
     readRow: async () => ({ ...row, state: ended ? 'ended' : 'waiting' }) as any,
-    pause: async () => { ended = true; throw pauseError }, resume: async () => { resumed = true },
+    pause: async () => { ended = true; throw pauseError }, resume: async () => { resumed = true; return COVERED_RESUME_RESUMED },
     ready: () => true, log: () => {}, notify: () => assert.fail('unexpected notice') }), 'ok')
   assert(resumed)
   assert.equal(notPausableCauseOf(await decoded('ErrSpawnNotPausable', { cause: 'future_cause' }, 'pause')), undefined)
