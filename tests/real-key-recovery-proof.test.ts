@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assertFirstLaunchWaiting, assertMemoryLaunchAllow, assertMemoryRead, assertResetKeyRecovery, assertSameConversationReplyPermission, assertSwallowedEnterRecovery, assertUnknownKeyRecovery, shimCalls } from './integration/fixtures/real-case-assertions.ts'
+import { CLAUDE_PROFILE, CODEX_PROFILE } from '../src/agent-profiles.ts'
 import type { TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
 import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
@@ -473,7 +474,7 @@ const memoryDir = (key: string) => `/scenario/claude-config/${key}`
 const memoryRule = (key: string) => `Read(//${memoryDir(key).slice(1)}/projects/*/memory/**)`
 type SpawnShape = { allow?: string[]; env?: string[]; flags?: string[]; instanceKey?: string }
 const memoryWords = {
-  template: (allow = [REPLY_TOOL_ALLOW_RULE]) => ['--store-path', '/store', 'make-template', '--name', 'cscb', '--overwrite',
+  template: (allow = [REPLY_TOOL_ALLOW_RULE]) => ['--store-path', '/store', 'make-template', '--name', CLAUDE_PROFILE.templateName, '--agent', CLAUDE_PROFILE.agent, '--overwrite',
     ...allow.flatMap(rule => ['--allow', rule]), '--agent-args', '--model'],
   spawn: (key: string, s: SpawnShape = {}) => ['--store-path', '/store', 'spawn', '--cwd', `/work/${key}`, '--template', 'cscb',
     '--instance-id', 'cscb_' + (s.instanceKey ?? key), ...(s.flags ?? []),
@@ -493,6 +494,24 @@ describe('memory gate launch calls (memory-allow)', () => {
 
   test('a spawn leg accepts the reply-only template and a plain spawn with exactly its own rule', () => {
     expect(memoryLaunch(freshLeg())).toEqual({ templates: 1, launches: 1 })
+  })
+
+  const codexTemplate = () => ['make-template', '--name', CODEX_PROFILE.templateName, '--agent', CODEX_PROFILE.agent, '--overwrite', '--relay-mode', 'on', '--label', 'service=cscb']
+  test('mixed boot validates both templates while preserving the Claude memory leg', () => {
+    expect(memoryLaunch([...freshLeg(), codexTemplate()])).toEqual({ templates: 2, launches: 1 })
+    expect(memoryLaunch([memoryWords.template(), codexTemplate(), memoryWords.resume('memory_a')], 'resume')).toEqual({ templates: 2, launches: 1 })
+    expect(() => memoryLaunch([codexTemplate(), memoryWords.spawn('memory_a')])).toThrow('no recorded Claude make-template')
+  })
+
+  test.each(['--allow', '--deny', '--ask', '--agent-args'])('mixed boot rejects Codex %s instead of ignoring the second template', flag => {
+    expect(() => memoryLaunch([...freshLeg(), [...codexTemplate(), flag, 'unexpected']])).toThrow('Codex template carries permissions or agent arguments')
+    expect(() => memoryLaunch([...freshLeg(), [...codexTemplate(), `${flag}=unexpected`]])).toThrow('Codex template carries permissions or agent arguments')
+  })
+
+  test('mixed boot rejects the wrong Agent, an unknown template and trailing arguments', () => {
+    expect(() => memoryLaunch([...freshLeg(), codexTemplate().map(word => word === CODEX_PROFILE.agent ? CLAUDE_PROFILE.agent : word)])).toThrow('unrecognized installed template')
+    expect(() => memoryLaunch([...freshLeg(), codexTemplate().map(word => word === CODEX_PROFILE.templateName ? 'unknown' : word)])).toThrow('unrecognized installed template')
+    expect(() => memoryLaunch([...freshLeg(), [...codexTemplate(), '--', 'unexpected']])).toThrow('Codex template carries permissions or agent arguments')
   })
 
   test.each([

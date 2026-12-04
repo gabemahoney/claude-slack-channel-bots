@@ -3,15 +3,15 @@
  *
  * Builds the `MakeTemplateParams` (`buildTemplateParams`) and calls
  * `client.makeTemplate({ ..., overwrite: true })`, giving us "ensure
- * post-state" semantics — the slack-channel-bot template exists with the
- * right contents after every boot, regardless of prior state. Its `allow`
- * holds only the reply rule; each spawn passes its persona's one Memory-Read
+ * post-state" semantics — every registered Agent's template exists with the
+ * right contents after every boot, regardless of prior state. Claude's `allow`
+ * holds only the reply rule; each Claude spawn passes its persona's one Memory-Read
  * Rule as its own `allow` (`deriveMemoryReadAllowRule`), so no launch
  * inherits another persona's rule from the template.
  *
- * Every plain and reuse spawn uses `buildPersonaAgentArgs` through
- * session-manager.ts `buildSpawnParams`: the configuration in effect since
- * start, the persona's prompt path, and its `model` and `effort` start options.
+ * Every plain and reuse spawn gets its arguments from its profile through
+ * session-manager.ts `buildSpawnParams`, after that call's prompt preparation.
+ * `buildPersonaAgentArgs` retains the public Claude argument-builder contract.
  *
  * Atomic replacement is the library's responsibility (sibling-tempfile +
  * rename(2), shipped in agent-director v0.4.3).
@@ -20,16 +20,14 @@
  * other `AgentDirectorError`, or a non-typed throw — the boot install records
  * a fatal startup error and exits non-zero. The template is load-bearing.
  *
- * Only the boot install writes the template; a confirmed configuration
- * change never rewrites it. It carries no `agent_args`: every spawn passes
- * its own (`buildPersonaAgentArgs`, built here and used by the session
- * manager's spawn params).
+ * Only the boot install writes the templates; a confirmed configuration
+ * change never rewrites them. They carry no `agent_args`: every spawn passes
+ * its own through the selected profile's launch builder.
  *
  * SPDX-License-Identifier: MIT
  */
 
 import { MCP_SERVER_NAME } from './config.ts'
-import { posix as pathPosix } from 'node:path'
 import { homedir } from 'node:os'
 import type { MakeTemplateParams, MakeTemplateResult } from 'agent-director'
 
@@ -37,7 +35,9 @@ import {
   AgentDirectorError,
 } from './agent-director-errors.ts'
 import { getClient } from './agent-director-client.ts'
-import { CLAUDE_PROFILE } from './agent-profiles.ts'
+import { CLAUDE_PROFILE, SUPPORTED_AGENTS, agentProfileFor, type AgentProfile } from './agent-profiles.ts'
+import { buildClaudeLaunchArgs, memoryReadAllowRuleForFolder } from './claude-launch-args.ts'
+export { MODEL_ARG_PREFIX, EFFORT_ARG_PREFIX } from './claude-launch-args.ts'
 import { recordStartupError } from './startup-errors.ts'
 import type { Persona, PersonaConfig } from './config.ts'
 import { personaPromptFilePath, resolveClaudeConfigDir } from './persona-identity.ts'
@@ -72,7 +72,7 @@ function mergeDeps(overrides?: Partial<TemplateInstallDeps>): TemplateInstallDep
 /**
  * The one Memory-Read Rule of one persona: a Read allow rule for the
  * per-project memory subdirectory of its effective Claude config directory,
- * `Read(//<abs-config-dir>/projects/[STAR]/memory/[STARSTAR])`. Every spawn
+ * `Read(//<abs-config-dir>/projects/[STAR]/memory/[STARSTAR])`. Every Claude spawn
  * passes it as its own `allow` (`buildSpawnParams`, session-manager.ts), so
  * memory-note reads (which always require confirmation) never round-trip to
  * a human as a native TUI prompt — the prompt class that wedged the relay.
@@ -113,12 +113,7 @@ function mergeDeps(overrides?: Partial<TemplateInstallDeps>): TemplateInstallDep
  */
 export function deriveMemoryReadAllowRule(persona: Pick<Persona, 'claude_config_dir'>, home: string): string {
   const dir = resolveClaudeConfigDir(persona.claude_config_dir, home)
-  // `dir` is an absolute POSIX path (leading `/`). Claude Code's absolute
-  // anchor is `//<abs-without-leading-slash>`, i.e. exactly two leading
-  // slashes total — so join first, then strip the leading slash and
-  // re-prefix `//`.
-  const abs = pathPosix.join(dir, 'projects/*/memory/**')
-  return `Read(//${abs.replace(/^\/+/, '')})`
+  return memoryReadAllowRuleForFolder(dir)
 }
 
 // ---------------------------------------------------------------------------
@@ -129,26 +124,7 @@ export function deriveMemoryReadAllowRule(persona: Pick<Persona, 'claude_config_
 export const REPLY_TOOL_ALLOW_RULE = `mcp__${MCP_SERVER_NAME}__reply`
 
 /**
- * Prefix of the one start-argument element carrying a persona's `model`
- * (`--model=<value>`). The option and its value are one element, never
- * `--model` followed by a value element: agent-director's argument policy
- * splits each element at its first `=` and refuses (`ErrSpawnDeniedFlag`,
- * which CSCB classifies UNCLASSIFIED, so the persona would never launch) an
- * element named like a denied option even as another option's value. One
- * element always reads as `--model`, so a value that starts with `-` or
- * holds spaces or `=` is used only as the model; agent-director hands tmux
- * each element as one argument.
- */
-export const MODEL_ARG_PREFIX = '--model='
-
-/**
- * Prefix of the one start-argument element carrying a persona's `effort`
- * (`--effort=<level>`): one element, as for `MODEL_ARG_PREFIX`.
- */
-export const EFFORT_ARG_PREFIX = '--effort='
-
-/**
- * The `agent_args` every plain and reuse spawn of persona `key` passes
+ * The `agent_args` every plain and reuse Claude spawn of persona `key` passes
  * (agent-director replaces the template's wholesale with a call's own):
  * MCP tools without channel arguments, the persona's own Persona Prompt File
  * (`personaPromptFilePath(stateDir, key)`), the durable reply pre-allow,
@@ -167,29 +143,15 @@ export function buildPersonaAgentArgs(
   startValues: { model?: string; effort?: string; claude_config_dir?: string } = {},
   home: string = homedir(),
 ): string[] {
-  const agent_args: string[] = [
-    '--mcp-config',
-    config.mcp_config_path,
-  ]
-
-  // the persona's generated prompt file is mandatory in every mode.
-  agent_args.push('--append-system-prompt-file', personaPromptFilePath(stateDir, key))
-
-  // AD preserves agent_args on resume, but not the template's permissions overlay.
-  agent_args.push('--allowedTools', REPLY_TOOL_ALLOW_RULE, deriveMemoryReadAllowRule(startValues, home))
-  agent_args.push('--disallowedTools', 'AskUserQuestion')
-
-  // the persona's start options, before the optional trailing pair.
-  if (startValues?.model !== undefined) agent_args.push(`${MODEL_ARG_PREFIX}${startValues.model}`)
-  if (startValues?.effort !== undefined) agent_args.push(`${EFFORT_ARG_PREFIX}${startValues.effort}`)
-
-  // last, after the mandatory composed prompt, so a
-  // resumed or restarted bot reloads the current system prompt file and
-  // CLAUDE.md. Only a `fresh_system_prompt` of exactly `false` leaves it out.
-  if (config.fresh_system_prompt !== false) {
-    agent_args.push('--system-prompt-snapshot', 'off')
-  }
-  return agent_args
+  return buildClaudeLaunchArgs({
+    mcpConfigPath: config.mcp_config_path,
+    personaPromptPath: personaPromptFilePath(stateDir, key),
+    lexicalAgentFolder: resolveClaudeConfigDir(startValues.claude_config_dir, home),
+    replyToolAllowRule: REPLY_TOOL_ALLOW_RULE,
+    freshSystemPrompt: config.fresh_system_prompt,
+    model: startValues.model,
+    effort: startValues.effort,
+  })
 }
 
 /**
@@ -203,14 +165,14 @@ export function buildPersonaAgentArgs(
  * (`buildPersonaAgentArgs`), and agent-director replaces the template's
  * wholesale.
  */
-export function buildTemplateParams(): MakeTemplateParams {
+export function buildTemplateParams(profile: AgentProfile = CLAUDE_PROFILE): MakeTemplateParams {
   return {
-    name: CLAUDE_PROFILE.templateName,
+    name: profile.templateName,
     relay_mode: 'on',
     label: ['service=cscb'],
-    deny: ['AskUserQuestion'],
-    allow: [REPLY_TOOL_ALLOW_RULE],
-    agent: CLAUDE_PROFILE.agent,
+    ...(profile.templatePermissions.deny.length ? { deny: [...profile.templatePermissions.deny] } : {}),
+    ...(profile.templatePermissions.allowReply ? { allow: [REPLY_TOOL_ALLOW_RULE] } : {}),
+    agent: profile.agent,
     overwrite: true,
     // `extra_env` is omitted: no installation-wide env-var source in today's
     // config schema. Per-persona CLAUDE_CONFIG_DIR and CSCB_CRONTABLE_PATH,
@@ -241,8 +203,8 @@ function untypedMessage(err: unknown): string {
 }
 
 /**
- * Install the slack-channel-bot template at boot. Fatal on any rejection
- * from `client.makeTemplate(...)`. Resolves with agent-director's result.
+ * Install every registered template at boot; any rejection is fatal.
+ * Preserve the original first-template result after all installations succeed.
  */
 export async function installSlackChannelBotTemplate(
   deps?: Partial<TemplateInstallDeps>,
@@ -251,16 +213,21 @@ export async function installSlackChannelBotTemplate(
   const client = d.getClient() as {
     makeTemplate: (p: MakeTemplateParams) => Promise<MakeTemplateResult>
   }
-  const params = buildTemplateParams()
-  try {
-    return await client.makeTemplate(params)
-  } catch (err) {
-    d.recordStartupError(
-      'ad-template-install',
-      `Failed to install agent-director template '${params.name}'. Detail: ${describeTemplateFailure(err)}`,
-    )
-    d.exit(1)
-    // unreachable; placates TS when exit() is mocked in tests
-    return { path: '' }
+  let firstResult: MakeTemplateResult | undefined
+  for (const agent of SUPPORTED_AGENTS) {
+    const params = buildTemplateParams(agentProfileFor(agent))
+    try {
+      const result = await client.makeTemplate(params)
+      firstResult ??= result
+    } catch (err) {
+      d.recordStartupError(
+        'ad-template-install',
+        `Failed to install agent-director template '${params.name}'. Detail: ${describeTemplateFailure(err)}`,
+      )
+      d.exit(1)
+      // unreachable; placates TS when exit() is mocked in tests
+      return { path: '' }
+    }
   }
+  return firstResult!
 }

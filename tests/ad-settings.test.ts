@@ -37,7 +37,7 @@
  */
 
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, statSync, readFileSync } from 'node:fs'
 import { devNull, homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -78,6 +78,7 @@ import {
   installLaunchBoundFloorMs,
   pendingGraceMinimumSeconds,
   productionAdSettingsHome,
+  readAdDisableAskUser,
   resetAdSettingsForTests,
   wholeMinutes,
   type AdCeilingVerb,
@@ -430,6 +431,125 @@ function stubFs(overrides: Partial<PersonaConfigFs>): Partial<PersonaConfigFs> {
  * TOML file, so only the strict decode refuses it.
  */
 const NOT_UTF8_COMMENT_BYTES = Buffer.concat([Buffer.from('# '), Buffer.from([0xc3, 0x28]), Buffer.from('\n')])
+
+describe('uncached disable_ask_user read', () => {
+  const enabled: AdConfigInput = { extra: { defaults: { disable_ask_user: true } } }
+  test.each([
+    ['absent table', {}], ['absent key', { extra: { defaults: {} } }],
+    ['false', { extra: { defaults: { disable_ask_user: false } } }],
+    ['string true', { extra: { defaults: { disable_ask_user: 'true' } } }],
+    ['integer one', { extra: { defaults: { disable_ask_user: 1 } } }],
+    ['array key', { extra: { defaults: { disable_ask_user: [true] } } }],
+    ['wrong table', { extra: { defaults: true } }],
+    ['array of tables', { extra: { defaults: [{ disable_ask_user: true }] } }],
+    ['malformed TOML', { notToml: true }],
+  ] as const)('%s immediately replaces a prior true with false', (_name, input) => {
+    const home = makeHome()
+    writeAgentDirectorConfig(home, enabled)
+    expect(readAdDisableAskUser({ home: () => home })).toBe(true)
+    writeAgentDirectorConfig(home, input as AdConfigInput)
+    expect(readAdDisableAskUser({ home: () => home })).toBe(false)
+    writeAgentDirectorConfig(home, enabled)
+    expect(readAdDisableAskUser({ home: () => home })).toBe(true)
+    rmSync(join(home, AD_SETTINGS_RELATIVE_PATH))
+    expect(readAdDisableAskUser({ home: () => home })).toBe(false)
+  })
+
+  test.each([
+    ['absent', (): string => undefined as unknown as string], ['empty', (): string => ''], ['relative', (): string => 'relative'],
+    ['throwing', (): string => { throw errnoError('EIO') }],
+  ] as const)('%s HOME gives false without opening a path', (_name, home) => {
+    const scratch = makeHome()
+    writeAgentDirectorConfig(scratch, enabled)
+    expect(readAdDisableAskUser({ home: () => scratch })).toBe(true)
+    let opens = 0
+    expect(readAdDisableAskUser({ home, fs: stubFs({ openFile: () => { opens++; return FAKE_FD } }) })).toBe(false)
+    expect(opens).toBe(0)
+  })
+
+  test.each<[string, Partial<PersonaConfigFs>, boolean]>([
+    ['missing', { openFile: () => { throw errnoError('ENOENT') } }, false],
+    ['unreadable', { openFile: () => { throw errnoError('EACCES') } }, false],
+    ['stat failure', { fstatFile: () => { throw errnoError('EIO') } }, false],
+    ['directory', { fstatFile: () => ({ isFile: () => false, isDirectory: () => true }) }, false],
+    ['FIFO or device', { fstatFile: () => ({ isFile: () => false, isDirectory: () => false }) }, false],
+    ['oversized stat', { fstatFile: () => ({ isFile: () => true, isDirectory: () => false, size: MAX_RELOAD_FILE_BYTES + 1 }) }, false],
+    ['read failure', { readFileFd: () => { throw errnoError('EIO') } }, true],
+    ['invalid UTF-8', { readFileFd: () => NOT_UTF8_COMMENT_BYTES }, true],
+    ['raced over-cap read', { readFileFd: () => Buffer.alloc(MAX_RELOAD_FILE_BYTES + 1, 32) }, true],
+  ])('%s is silent and cannot retain a prior true', (_name, fault, reads) => {
+    const home = makeHome()
+    writeAgentDirectorConfig(home, enabled)
+    const valid = readFileSync(join(home, AD_SETTINGS_RELATIVE_PATH))
+    let readCount = 0, closed = 0
+    const bad = stubFs({
+      ...fault,
+      readFileFd: (fd, cap) => {
+        readCount++
+        const bytes = fault.readFileFd ? fault.readFileFd(fd, cap) : valid
+        // A lenient decoder would otherwise accept true: invalid UTF-8 must
+        // itself invalidate the file, not merely leave the key missing.
+        return _name === 'invalid UTF-8' ? Buffer.concat([valid, bytes]) : bytes
+      },
+      closeFile: () => { closed++ },
+    })
+    const lines: unknown[] = []
+    const spies = [spyOn(console, 'error').mockImplementation((...args) => { lines.push(args) }),
+      spyOn(console, 'warn').mockImplementation((...args) => { lines.push(args) }),
+      spyOn(process.stderr, 'write').mockImplementation(chunk => { lines.push(chunk); return true })]
+    try {
+      expect(readAdDisableAskUser({ home: () => home })).toBe(true)
+      expect(readAdDisableAskUser({ home: () => home, fs: bad })).toBe(false)
+    } finally { for (const spy of spies) spy.mockRestore() }
+    expect(readCount).toBe(reads ? 1 : 0)
+    expect(closed).toBe(fault.openFile ? 0 : 1)
+    expect(lines).toEqual([])
+    assertNoLeak(lines)
+  })
+
+  test('a raced size change after reading an otherwise enabled file returns false and closes it', () => {
+    const home = makeHome()
+    writeAgentDirectorConfig(home, enabled)
+    const bytes = readFileSync(join(home, AD_SETTINGS_RELATIVE_PATH))
+    expect(readAdDisableAskUser({ home: () => home })).toBe(true)
+    let stats = 0, closes = 0
+    expect(readAdDisableAskUser({ home: () => home, fs: stubFs({
+      fstatFile: () => ({ isFile: () => true, isDirectory: () => false, size: bytes.length + (stats++ === 0 ? 0 : 1) }),
+      readFileFd: () => bytes, closeFile: () => { closes++ },
+    }) })).toBe(false)
+    expect(stats).toBe(2)
+    expect(closes).toBe(1)
+  })
+
+  test('reads unrelated secret-bearing config silently without touching installed timing state or cadence', async () => {
+    const rig = makeTickRig({ initial: CHANGED_FILE })
+    const lines = [...rig.lines]
+    const timers = rig.clock.pendingCount()
+    const reader = () => readAdDisableAskUser({ home: () => rig.home })
+    const output: unknown[] = []
+    const stderr = spyOn(process.stderr, 'write').mockImplementation(chunk => { output.push(chunk); return true })
+    const error = spyOn(console, 'error').mockImplementation((...args) => { output.push(args) })
+    try {
+      for (const value of [true, false, true]) {
+        rig.write({ tmux: CHANGED_AGAIN_TMUX, extra: { defaults: { disable_ask_user: value }, unrelated: fakeToken(BOT_TOKEN_PREFIX, 'unused') } })
+        expect(reader()).toBe(value)
+        expect(adSettingsInEffect()).toEqual(CHANGED_IN_EFFECT)
+        expect(rig.readCount()).toBe(1)
+        expect(rig.clock.pendingCount()).toBe(timers)
+        expect(rig.lines).toEqual(lines)
+      }
+      expect(output).toEqual([])
+      assertNoLeak(output)
+    } finally { error.mockRestore(); stderr.mockRestore() }
+    await rig.clock.advance(AD_VERSION_RECHECK_INTERVAL_MS - 1)
+    expect(rig.readCount()).toBe(1)
+    await rig.clock.advance(1)
+    expect(rig.readCount()).toBe(2)
+    expect(adSettingsInEffect()).toEqual(inEffect(CHANGED_AGAIN_TMUX))
+    assertNoLeak(rig.lines)
+    disposeAdVersionRecheck()
+  })
+})
 
 describe('ad settings: read failures', () => {
   test('not found through the seam gives the defaults and only the values line of the defaults', () => {

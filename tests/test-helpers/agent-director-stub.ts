@@ -24,6 +24,7 @@ import {
   ErrRelayModeOff,
   ErrSendKeysWhileRelayed,
   ErrSpawnNotFound,
+  ErrSpawnDeniedFlag,
   ErrSpawnNotInteractive,
   ErrSpawnNotPausable,
   ErrSpawnNotResumable,
@@ -82,6 +83,7 @@ import type {
   GetPermissionResult,
 } from '../../src/agent-director-client.ts'
 import type { Persona } from '../../src/config.ts'
+import { CLAUDE_PROFILE, SUPPORTED_AGENTS, agentProfileFor } from '../../src/agent-profiles.ts'
 import {
   PERSONA_INSTANCE_ID_PREFIX,
   PERSONA_TMUX_SESSION_PREFIX,
@@ -459,6 +461,10 @@ export function errSubmissionUnconfirmed(details: unknown): ErrSubmissionUnconfi
 /** Build an ErrSpawnNotFound (spawn/get/decide on missing row). */
 export function errSpawnNotFound(): ErrSpawnNotFound {
   return new ErrSpawnNotFound('get', 'ErrSpawnNotFound', 'spawn not found')
+}
+
+export function errSpawnDeniedFlag(): ErrSpawnDeniedFlag {
+  return new ErrSpawnDeniedFlag('spawn', 'ErrSpawnDeniedFlag', 'question setting changed before spawn')
 }
 
 /** Build an ErrSpawnNotInteractive (readPane/sendKeys while spawn is still pending). */
@@ -1312,6 +1318,7 @@ export function errConfigMalformed(
  * (e.g. `makePersonaConfig({}, dir).personas[0]`) satisfies it.
  */
 export type CannedRowPersona = Pick<Persona, 'key' | 'working_directory' | 'claude_config_dir'>
+  & Partial<Pick<Persona, 'agent' | 'codex_home'>>
 
 /**
  * The fields a spawn of `persona` writes: `cwd` = the working
@@ -1328,13 +1335,17 @@ export type CannedRowPersona = Pick<Persona, 'key' | 'working_directory' | 'clau
  * No I/O beyond that helper's realpath; nothing is created or written.
  */
 function personaRowDefaults(persona: CannedRowPersona, home: string): {
+  agent?: string
   cwd: string
   instance_id: string
   tmux_session_name: string
   labels: Record<string, string>
 } {
-  const configDir = personaConfigDirLabelValue(persona.claude_config_dir, home)
+  const agent = persona.agent ?? CLAUDE_PROFILE.agent
+  const folder = agentProfileFor(agent).agentFolder
+  const configDir = personaConfigDirLabelValue(persona[folder.settingKey] ?? join(home, folder.defaultSubdir), home)
   return {
+    agent,
     cwd: persona.working_directory,
     instance_id: personaInstanceId(persona.key),
     tmux_session_name: personaTmuxSessionName(persona.key),
@@ -2324,7 +2335,7 @@ export function installStubSpawnPath(homeDir: string): StubSpawnPath {
   const calls = makeStubCallLog()
   const client = makeStubClient(calls)
   setClientForTests(client as unknown as Parameters<typeof setClientForTests>[0])
-  mkdirSync(join(homeDir, '.claude'), { recursive: true })
+  for (const agent of SUPPORTED_AGENTS) mkdirSync(join(homeDir, agentProfileFor(agent).agentFolder.defaultSubdir), { recursive: true })
   _setSpawnHomeDir(homeDir)
   return {
     calls,

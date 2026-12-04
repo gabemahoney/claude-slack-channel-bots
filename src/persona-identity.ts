@@ -25,7 +25,7 @@
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { agentProfileFor, type SupportedPersonaAgentFields } from './agent-profiles.ts'
+import { agentProfileFor, CLAUDE_PROFILE, type AgentProfile, type SpawnEnvironmentPolicy, type SupportedPersonaAgentFields } from './agent-profiles.ts'
 
 // ---------------------------------------------------------------------------
 // Persona key constants
@@ -351,40 +351,44 @@ export const AUTOUPDATER_OFF_ENV = Object.freeze({ DISABLE_AUTOUPDATER: '1' as c
 export const FEEDBACK_SURVEY_OFF_ENV = Object.freeze({ CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: '1' as const })
 
 /** Inputs to `personaSpawnEnv`. */
-export interface PersonaSpawnEnvInput {
+interface PersonaSpawnEnvBase {
   /** Persona key (not the name). */
   key: string
   /** Resolved crontable path, passed through as `CSCB_CRONTABLE_PATH`. */
   crontablePath: string
-  /**
-   * Effective claude_config_dir (per-persona, else top-level) when one is
-   * configured; passed through unchanged as `CLAUDE_CONFIG_DIR`, as today.
-   * Absent or empty means none is configured and the variable is omitted.
-   */
-  claudeConfigDir?: string
 }
 
+export type PersonaSpawnEnvInput = PersonaSpawnEnvBase & (
+  | { claudeConfigDir?: string; agentFolder?: never; spawnEnvironment?: never }
+  | {
+    agentFolder: AgentProfile['agentFolder']
+    spawnEnvironment: SpawnEnvironmentPolicy
+    configuredAgentFolder?: string
+    /** Strictly resolved by the launch boundary, never a lexical fallback. */
+    realAgentFolder: string
+  }
+)
+
 /**
- * Spawn-environment values for a persona: `CSCB_PERSONA` and
- * `CLAUDE_MANAGED_CHANNEL` set to the key, `CSCB_CRONTABLE_PATH` always,
- * `CLAUDE_CONFIG_DIR` only when a directory is configured, and
- * the frozen prompt-suggestion, auto-updater and feedback-survey controls
- * always, last. No variable name uses
- * agent-director's reserved `AGENT_DIRECTOR_` prefix.
- *
- * Every launch of a persona's Claude takes its environment from here: each
- * spawn passes it as `extra_env`, and agent-director's resume, which takes
- * only the instance ID, restores the environment stored with the row at its
- * spawn.
+ * The sole explicit environment constructor. Shared identity and crontable
+ * values are always present. The profile selects its folder variable and
+ * fixed unattended controls; an always-set folder uses the supplied strict
+ * real path. The legacy input retains the original environment and order.
+ * Resume restores the environment agent-director stored at spawn.
  */
 export function personaSpawnEnv(input: PersonaSpawnEnvInput): Record<string, string> {
+  const folder = input.agentFolder ?? CLAUDE_PROFILE.agentFolder
+  const policy = input.spawnEnvironment ?? CLAUDE_PROFILE.spawnEnvironment
+  const directory = input.agentFolder
+    ? (folder.alwaysSetEnvironment ? input.realAgentFolder : input.configuredAgentFolder)
+    : input.claudeConfigDir
   return {
-    ...(input.claudeConfigDir ? { CLAUDE_CONFIG_DIR: input.claudeConfigDir } : {}),
+    ...(directory ? { [folder.environmentKey]: directory } : {}),
     CSCB_PERSONA: input.key,
-    CLAUDE_MANAGED_CHANNEL: input.key,
+    ...(policy.managedChannel ? { CLAUDE_MANAGED_CHANNEL: input.key } : {}),
     CSCB_CRONTABLE_PATH: input.crontablePath,
-    ...PROMPT_SUGGESTION_OFF_ENV,
-    ...AUTOUPDATER_OFF_ENV,
-    ...FEEDBACK_SURVEY_OFF_ENV,
+    ...(policy.promptSuggestionsOff ? PROMPT_SUGGESTION_OFF_ENV : {}),
+    ...(policy.autoUpdaterOff ? AUTOUPDATER_OFF_ENV : {}),
+    ...(policy.feedbackSurveyOff ? FEEDBACK_SURVEY_OFF_ENV : {}),
   }
 }

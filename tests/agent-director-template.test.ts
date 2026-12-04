@@ -20,8 +20,8 @@
  *     `--system-prompt-snapshot off` unless fresh_system_prompt is false;
  *     two keys name two files; the prompt mode and operator file never change
  *     it; only the persona's own Memory-Read Rule, plus the durable denial.
- * - installSlackChannelBotTemplate: one client.makeTemplate(...) call with
- *     exactly buildTemplateParams(), resolving with agent-director's result;
+ * - installSlackChannelBotTemplate: each supported template once, in registry
+ *     order, resolving with the first template's agent-director result;
  *     every rejection (typed AgentDirectorError or generic Error) records a
  *     fatal startup error and exits. Neither what it sends and resolves with
  *     nor the startup error it records holds a token-like value.
@@ -279,29 +279,46 @@ describe('buildPersonaAgentArgs', () => {
 // ---------------------------------------------------------------------------
 
 describe('installSlackChannelBotTemplate', () => {
-  test('sends exactly the reply-only template once and resolves with agent-director\'s result', async () => {
+  test('sends exactly both templates once in registry order and resolves with the first result', async () => {
     const makeTemplateCalls: MakeTemplateParams[] = []
     const stub = makeStubClient({
       makeTemplateResult: cannedMakeTemplate('/home/u/.config/agent-director/templates/slack-channel-bot.toml'),
       makeTemplateCalls,
     })
+    const makeTemplate = stub.makeTemplate.bind(stub)
+    stub.makeTemplate = async params => {
+      await makeTemplate(params)
+      return cannedMakeTemplate(`/home/u/.config/agent-director/templates/${params.name}.toml`)
+    }
     const result = await installSlackChannelBotTemplate({
       getClient: () => stub,
       recordStartupError: () => { throw new Error('should not record on success') },
       exit: () => { throw new Error('should not exit on success') },
     })
     expect(result).toStrictEqual({ path: '/home/u/.config/agent-director/templates/slack-channel-bot.toml' })
-    expect(makeTemplateCalls).toHaveLength(1)
+    expect(makeTemplateCalls).toHaveLength(2)
     expect(makeTemplateCalls[0]).toStrictEqual(REPLY_ONLY_TEMPLATE)
+    expect(makeTemplateCalls[1]).toStrictEqual({
+      name: 'slack-channel-bot-codex', relay_mode: 'on', label: ['service=cscb'],
+      agent: 'codex', overwrite: true,
+    })
     assertNoLeak({ makeTemplateCalls, result })
   })
 
-  test.each<[string, () => Error, string]>([
+  const rejections: [string, () => Error, string][] = [
     ['typed AgentDirectorError', errTemplateMalformed, 'ErrTemplateMalformed'],
     ['ErrTemplateNameUnsafe', errTemplateNameUnsafe, 'ErrTemplateNameUnsafe'],
     ['non-typed Error', () => new Error('FFI handle invalid'), 'FFI handle invalid'],
-  ])('%s → records one ad-template-install startup error naming it, and exits', async (_label, error, text) => {
-    const stub = makeStubClient({ makeTemplateError: error() })
+  ]
+  test.each([0, 1].flatMap(at => rejections.map(row => [at, ...row] as const)))('template %s, %s → records one ad-template-install startup error naming it, and exits', async (at, _label, error, text) => {
+    const makeTemplateCalls: MakeTemplateParams[] = []
+    const stub = makeStubClient({ makeTemplateCalls })
+    const makeTemplate = stub.makeTemplate.bind(stub)
+    stub.makeTemplate = async params => {
+      const result = await makeTemplate(params)
+      if (makeTemplateCalls.length === at + 1) throw error()
+      return result
+    }
     const recorded: { classLabel: string; message: string }[] = []
     let exited = false
     await expect(
@@ -313,6 +330,8 @@ describe('installSlackChannelBotTemplate', () => {
     ).rejects.toThrow('__exit__')
     expect(exited).toBe(true)
     expect(recorded).toEqual([{ classLabel: 'ad-template-install', message: expect.stringContaining(text) }])
+    expect(makeTemplateCalls.map(call => call.name)).toEqual(['slack-channel-bot', 'slack-channel-bot-codex'].slice(0, at + 1))
+    expect(recorded[0]!.message).toContain(`template '${makeTemplateCalls[at]!.name}'`)
     assertNoLeak(recorded, 'recorded startup error')
   })
 })

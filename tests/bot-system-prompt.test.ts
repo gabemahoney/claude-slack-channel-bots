@@ -26,6 +26,8 @@ import * as fs from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { TAG_DESCRIPTION } from '../src/tag-description.ts'
+import { CODEX_PROFILE } from '../src/agent-profiles.ts'
+import { MAX_LAUNCH_ARGUMENT_BYTES } from '../src/codex-launch-args.ts'
 import {
   OPERATOR_PROMPT_FILE_NOT_REGULAR,
   PromptFileWriteError,
@@ -33,6 +35,7 @@ import {
   openOperatorPromptFile,
   operatorPromptFileProblem,
   personaPromptFileUnreadableLine,
+  personaPromptFileOversizedLine,
   preparePersonaPromptFiles,
   serverWidePromptFileUnreadableLine,
   writeSharedPromptFile,
@@ -42,7 +45,7 @@ import {
 import { DEFAULT_PERSONA_CONFIG_FS, MAX_RELOAD_FILE_BYTES, configReadFailurePredicate, type PersonaConfig, type PersonaConfigFs } from '../src/config.ts'
 import { personaPromptFilePath } from '../src/persona-identity.ts'
 import { FACT_UNKNOWN } from '../src/reload-plan.ts'
-import { makeMultiPersonaConfig, type PersonaSpec } from './test-helpers/persona-config.ts'
+import { makeMultiPersonaConfig, type PersonaSpec, type SupportedPersonaConfig } from './test-helpers/persona-config.ts'
 import { BOT_TOKEN_PREFIX, assertNoLeak, fakeToken } from './test-helpers/credentials.ts'
 import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
@@ -87,7 +90,7 @@ const missing = (name: string) => join(dir, name)
 const withText = (text: string) => `${FIXED_TAG}\n\n${text}`
 
 /** A configuration of one persona `Ops Bot` built from `spec`, with the top-level keys of `top`. */
-function configWith(spec: PersonaSpec, top: Partial<Pick<PersonaConfig, 'system_prompt_mode' | 'append_system_prompt_file'>> = {}): PersonaConfig {
+function configWith(spec: PersonaSpec, top: Partial<Pick<PersonaConfig, 'system_prompt_mode' | 'append_system_prompt_file'>> = {}): SupportedPersonaConfig {
   return makeMultiPersonaConfig([{ name: NAME, ...spec }], dir, top)
 }
 
@@ -255,6 +258,86 @@ describe('preparePersonaPromptFiles: the Persona Prompt File', () => {
 })
 
 // ---------------------------------------------------------------------------
+// Codex inline metadata and spawn-only size selection (SR-5.1).
+// Exact boundary arithmetic lives in codex-launch-args.test.ts.
+// ---------------------------------------------------------------------------
+
+describe('Codex prompt preparation', () => {
+  test.each(['own', 'inherited'] as const)('%s fitting instructions: metadata is exactly the protected file, with independent shared content', source => {
+    const top = operatorFile('server.md', 'TOP TEXT')
+    const own = operatorFile('own.md', 'OWN TEXT\n雪')
+    const config = configWith({ agent: CODEX_PROFILE.agent, ...(source === 'own' ? { append_system_prompt_file: own } : {}) },
+      { system_prompt_mode: 'append', append_system_prompt_file: top })
+    const agentInstructions = operatorFile('AGENTS.md', 'Agent-owned instructions')
+    const result = preparePersonaPromptFiles(config.personas[0]!, sharedOf(config), stateDir)
+    expect(result).toEqual([])
+    expect([...result]).toEqual([])
+    expect(result.personaPromptText).toBe(withText(source === 'own' ? 'OWN TEXT\n雪' : 'TOP TEXT'))
+    expect(personaText()).toBe(result.personaPromptText!)
+    expect(sharedText()).toBe(withText('TOP TEXT'))
+    expect(fs.statSync(personaPromptFilePath(stateDir, KEY)).mode & 0o777).toBe(0o600)
+    expect(fs.readFileSync(agentInstructions, 'utf8')).toBe('Agent-owned instructions')
+    expect(fs.readdirSync(stateDir).sort()).toEqual([PERSONA_FILE_NAME, SHARED_NAME].sort())
+    expect(Reflect.set(result, 'personaPromptText', 'different')).toBe(false)
+    assertNoLeak({ result, persona: personaText(), shared: sharedText() })
+  })
+
+  test.each(['own', 'inherited'] as const)('%s encoded overflow replaces an older full file, leaving shared composition intact', source => {
+    const large = '\n'.repeat(Math.ceil(MAX_LAUNCH_ARGUMENT_BYTES / 6))
+    expect(Buffer.byteLength(withText(large), 'utf8')).toBeLessThan(MAX_LAUNCH_ARGUMENT_BYTES)
+    const top = operatorFile('server.md', source === 'inherited' ? large : 'TOP TEXT')
+    const own = operatorFile('own.md', large)
+    const config = configWith({ agent: CODEX_PROFILE.agent, ...(source === 'own' ? { append_system_prompt_file: own } : {}) },
+      { system_prompt_mode: 'append', append_system_prompt_file: top })
+    const persona = config.personas[0]!
+    // Resume writes ordinary full instructions; the following spawn must replace them.
+    const resumed = preparePersonaPromptFiles(persona, sharedOf(config), stateDir, {}, { verb: 'resume' })
+    expect(resumed).toEqual([])
+    expect(resumed.personaPromptText).toBe(withText(large))
+    expect(personaText()).toBe(withText(large))
+    const fullInode = fs.statSync(personaPromptFilePath(stateDir, KEY)).ino
+    const result = preparePersonaPromptFiles(persona, sharedOf(config), stateDir, {}, { verb: 'spawn' })
+    expect(result).toEqual([personaPromptFileOversizedLine(NAME, KEY, source === 'own' ? own : top)])
+    expect(result.personaPromptText).toBe(TAG_DESCRIPTION)
+    expect(personaText()).toBe(TAG_DESCRIPTION)
+    expect(sharedText()).toBe(withText(source === 'inherited' ? large : 'TOP TEXT'))
+    expect(fs.statSync(personaPromptFilePath(stateDir, KEY)).ino).not.toBe(fullInode)
+    expect(fs.statSync(personaPromptFilePath(stateDir, KEY)).mode & 0o777).toBe(0o600)
+    expect(fs.readdirSync(stateDir).sort()).toEqual([PERSONA_FILE_NAME, SHARED_NAME].sort())
+    // The profile-selected policy leaves Claude's identical instructions whole.
+    const claude = configWith({ append_system_prompt_file: own }, { system_prompt_mode: 'append', append_system_prompt_file: top })
+    expect(preparePersonaPromptFiles(claude.personas[0]!, sharedOf(claude), stateDir).personaPromptText).toBe(withText(large))
+    assertNoLeak({ result, resumed, persona: personaText(), shared: sharedText() })
+  })
+
+  test('a failed fallback rename keeps the older file and exposes no successful preparation', () => {
+    const own = operatorFile('large.md', '\n'.repeat(Math.ceil(MAX_LAUNCH_ARGUMENT_BYTES / 6)))
+    const config = configWith({ agent: CODEX_PROFILE.agent, append_system_prompt_file: own }, { system_prompt_mode: 'append' })
+    const path = personaPromptFilePath(stateDir, KEY)
+    fs.writeFileSync(path, 'older full prompt')
+    const original = fs.renameSync
+    const failure = errno('EIO')
+    const rename = spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (String(to) === path) {
+        expect(fs.readFileSync(from, 'utf8')).toBe(TAG_DESCRIPTION)
+        expect(fs.statSync(from).mode & 0o777).toBe(0o600)
+        throw failure
+      }
+      original(from, to)
+    })
+    let caught: unknown
+    try { preparePersonaPromptFiles(config.personas[0]!, sharedOf(config), stateDir) } catch (err) { caught = err }
+    finally { rename.mockRestore() }
+    expect(caught).toBeInstanceOf(PromptFileWriteError)
+    expect((caught as PromptFileWriteError).path).toBe(path)
+    expect((caught as PromptFileWriteError).cause).toBe(failure)
+    expect(personaText()).toBe('older full prompt')
+    expect(fs.readdirSync(stateDir)).toEqual([PERSONA_FILE_NAME])
+    assertNoLeak({ caught, persona: personaText() })
+  })
+})
+
+// ---------------------------------------------------------------------------
 // Shared Prompt File (SR-4.5)
 // ---------------------------------------------------------------------------
 
@@ -287,12 +370,14 @@ describe('preparePersonaPromptFiles: the Shared Prompt File', () => {
 // ---------------------------------------------------------------------------
 
 describe('preparePersonaPromptFiles: warning lines', () => {
-  test('the two line texts, pinned against independent literals, carry no secret', () => {
+  test('the warning texts, pinned against independent literals, carry no secret', () => {
     const own = personaPromptFileUnreadableLine(NAME, KEY, '/ops/own.md')
     const serverWide = serverWidePromptFileUnreadableLine('/ops/server.md')
+    const oversized = personaPromptFileOversizedLine(NAME, KEY, '/ops/own.md')
     expect(own).toBe('[slack] system prompt: persona "Ops Bot" (key=ops_bot_5e2526f3) append_system_prompt_file not readable; its persona prompt file holds the tag description only: /ops/own.md')
     expect(serverWide).toBe('[slack] template: append_system_prompt_file not readable, omitting flag: /ops/server.md')
-    assertNoLeak({ own, serverWide })
+    expect(oversized).toBe('[slack] system prompt: persona "Ops Bot" (key=ops_bot_5e2526f3) instructions exceed the 131072-byte launch argument limit; its persona prompt file holds the tag description only: /ops/own.md')
+    assertNoLeak({ own, serverWide, oversized })
   })
 
   test('lines are returned, never written to stderr: the own-file line first, then server-wide lines in first-read order', () => {

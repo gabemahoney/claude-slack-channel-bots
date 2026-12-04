@@ -5547,9 +5547,10 @@ registers again with its history. If the new token is refused too, a new
 ## A persona's prompt file can't be read at launch
 
 Before each launch the server writes two files in the state directory: the
-persona's prompt file, `bot-system-prompt.<key>.md`, which the launch names,
-and the shared prompt file, `bot-system-prompt.md`, which only conversations
-started by an earlier release use. Each holds the tag description, then, with
+persona's prompt file, `bot-system-prompt.<key>.md`, whose path a Claude launch names
+and whose content a Codex launch sends inline, and the shared prompt file,
+`bot-system-prompt.md`, which only Claude conversations started by an earlier
+release use. Each holds the tag description, then, with
 `system_prompt_mode` `append`, an operator prompt file: for the persona's file
 its own `append_system_prompt_file` if it sets one, else the top-level one;
 for the shared file always the confirmed top-level one. A persona's own file
@@ -5558,6 +5559,11 @@ prompt file can't be read, the generated file holds the tag description only,
 the persona still launches, and one of the lines below is logged. A failed
 write of either generated file is
 [`system-prompt-unwritable`](#system-prompt-unwritable) instead.
+
+Codex's inline instructions also have a [launch argument limit](#codex-instructions-exceed-the-launch-limit).
+Codex reads `AGENTS.md` itself; CSCB never passes or generates that file.
+Preparing current files on a Codex resume does not replace its saved inline
+instructions; those change only at a fresh Conversation. See [instruction timing](../../docs/bots.md#instruction-edits-and-resume).
 
 ### The persona's own file
 
@@ -5585,6 +5591,8 @@ write of either generated file is
   to the key takes effect at the persona's next launch (see
   [Next-launch and server-wide settings](#next-launch-and-server-wide-settings)).
 
+The following earlier-release behavior is specific to Claude.
+
 **A conversation started by an earlier release** still uses the shared prompt
 file when it resumes, because a resume keeps the launch arguments the
 conversation was started with. It gets the tag description plus the top-level
@@ -5595,7 +5603,7 @@ above describes the persona's own prompt file, so it can appear while such a
 conversation is unaffected. `agent-director get --instance-id cscb_<key>`
 shows which file the conversation's arguments name.
 
-To give every persona its own prompt file at once, with the operator's
+To apply current instructions in a fresh Conversation for every persona, with the operator's
 say-so: set `resume_enabled` to `false` and confirm the change (see
 [Confirming a pending change](#confirming-a-pending-change)), run
 `claude-slack-channel-bots clean_restart --server`, then set `resume_enabled` back to
@@ -5617,8 +5625,8 @@ starts fresh too.
   [slack] template: append_system_prompt_file not readable, omitting flag: <path>
   ```
 
-  The `omitting flag` wording is kept as it is: the launch still names its
-  prompt file, which holds the tag description only.
+  The `omitting flag` wording is kept as it is: a Claude launch still names its
+  prompt file; a Codex spawn sends its content inline. The file holds the tag description only.
 - **Meaning:** The top-level `append_system_prompt_file` could not be read
   where it is included: at the launch of a persona that inherits it with its
   `system_prompt_mode` (own or inherited) `append`, for the shared prompt
@@ -5632,7 +5640,36 @@ starts fresh too.
   launch reads it again), point the top-level `append_system_prompt_file` at
   another file, or remove it. A confirmed change takes effect at each
   inheriting persona's next launch, and at the next launch of any
-  conversation started by an earlier release.
+  Claude conversation started by an earlier release. Codex resumes stored inline
+  instructions; use the fresh-Conversation procedure above to apply revised text.
+
+### Codex instructions exceed the launch limit
+
+- **Line:**
+
+  ```text
+  [slack] system prompt: persona "<name>" (key=<key>) instructions exceed the 131072-byte launch argument limit; its persona prompt file holds the tag description only: <path>
+  ```
+
+  `<path>` names the persona's effective Operator Prompt File, own or inherited,
+  with `~` expanded and made absolute; the line includes no file content or credentials.
+- **Meaning:** The fresh or reuse Codex spawn proceeds with the Tag Description
+  alone as `developer_instructions`, and its generated persona prompt file holds
+  exactly that fallback. The shared prompt file keeps its ordinary composition.
+  Oversized own and inherited instructions both use this persona-specific line.
+  It is logged once when the launch succeeds or times out, with no duplicate for
+  a collision or a call that never launches. Resume applies no overflow policy
+  and emits no overflow warning.
+- **Cause:** The entire encoded `--config=developer_instructions` argument,
+  including option, key, value and terminating NUL, exceeds 131072 UTF-8 bytes.
+  The prefix, escaping and multibyte characters count; exactly 131072 including
+  NUL fits. This is not a raw-file character or byte cap, or an unreadable-file warning.
+- **Fix:** Shorten the effective Operator Prompt File/composed instructions until
+  the encoded argument fits, preserving the instructions the persona needs. Then
+  use the [fresh-Conversation procedure](#the-personas-own-file) to apply the revised
+  inline text. Cold resume replays the saved instructions, including a saved fallback;
+  plain stop/start or `clean_restart` alone does not guarantee freshness. Edits to
+  `AGENTS.md` instead reach Codex on cold resume; see [instruction edits and resume](../../docs/bots.md#instruction-edits-and-resume).
 
 ---
 
@@ -8572,7 +8609,7 @@ Fatal classes you may see:
 - `ad-version-floor-unreadable` — `node_modules/agent-director/dist/version-floor.json` could not be read or parsed, or its `.min_binary_version` is missing or is not a version. This is a packaging defect: check the agent-director npm package installed with CSCB; see the docs/migration.md section "Switching over to agent-director Phase 1". Surfaced by `bun run install-check`; the startup gate itself does not emit this label (it relies on `Client.create()`, which fails differently when the AD package is corrupt).
 - `ad-same-user` — `~/.config/agent-director/state.db` is owned by a different UID than the CSCB process. Run the server as the user that owns `~/.config/agent-director/state.db`; never remove or recreate the file. See the docs/migration.md section "Switching over to agent-director Phase 1".
 - `ad-same-user-stat` — Non-ENOENT stat error on the state DB (permissions, I/O). Investigate the file before re-launching.
-- `ad-template-install` — `client.makeTemplate(...)` rejected the boot-time install of the `slack-channel-bot` template. The line names the template and includes agent-director's error name and its description.
+- `ad-template-install` — rejection of any supported Agent's boot template stops server startup nonzero. The detail is `Failed to install agent-director template '<template>'. Detail: <error>`, where `<template>` is `slack-channel-bot` or `slack-channel-bot-codex`; it names the failed template and agent-director's error name/description (or the failure message). Fix the reported template/agent-director failure before retrying server start.
 - `retired-keys-unreadable` — the retired-key record, `retired-keys.json`, exists but can't be read, parsed or validated, so the server doesn't start. See [The retired-key record can't be read or is invalid](#the-retired-key-record-cant-be-read-or-is-invalid).
 - `state-dir-migration` — the start's move of the state directory out of `~/.claude/channels/slack` and `~/.config/cscb` (see [Migration](../../docs/migration.md#migration)) refused to go on: a server of the earlier release is still running on the old directory, or a step of the move failed. Unlike every other class, this entry is written to the `startup-errors.log` of the directory the CLI uses before the move: normally the old directory that holds the configuration or the running server (`~/.claude/channels/slack/startup-errors.log` on a 0.14.0 host, `~/.config/cscb/startup-errors.log` on a 0.15.0 one), or the new directory when that already holds a `config.json` and no old server runs (it must exist, else the stopping step's old directory is used), and the same text goes to stderr. Nothing is lost: what did not move is still in the old directory. Each line and its fix is in [The state directory's location and its move at start](#the-state-directorys-location-and-its-move-at-start).
 
@@ -8700,7 +8737,7 @@ CSCB accepts any `model` name it can pass. If the selected Agent does not know t
 
 ### Symptom: A persona ignores its own prompt file or answers without its operator instructions
 
-See [A persona's prompt file can't be read at launch](#a-personas-prompt-file-cant-be-read-at-launch): an unreadable prompt file, or a conversation started by an earlier release, which still uses the shared prompt file.
+See [A persona's prompt file can't be read at launch](#a-personas-prompt-file-cant-be-read-at-launch) for unreadable files and earlier Claude conversations using the shared file; see [Codex instructions exceed the launch limit](#codex-instructions-exceed-the-launch-limit) for the inline fallback. A Codex resume retains saved inline instructions; [instruction timing](../../docs/bots.md#instruction-edits-and-resume) distinguishes that from `AGENTS.md` edits.
 
 ### Symptom: Acknowledgement reaction missing or stuck
 

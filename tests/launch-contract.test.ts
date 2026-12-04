@@ -1,6 +1,19 @@
 /** every actual launch prepares current bytes and fails closed, and every plain and reuse spawn passes its persona's own start arguments and Start Labels. */
-import { afterEach, describe, expect, test, beforeEach } from 'bun:test'
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs'
+import { afterEach, describe, expect, test, beforeEach, spyOn } from 'bun:test'
+import { readFileSync, writeFileSync, existsSync, mkdirSync, realpathSync, symlinkSync, rmSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { parse } from 'smol-toml'
+import * as adSettings from '../src/ad-settings.ts'
+import { CODEX_PROFILE } from '../src/agent-profiles.ts'
+import { MAX_LAUNCH_ARGUMENT_BYTES } from '../src/codex-launch-args.ts'
+import { writeAgentDirectorConfig } from './test-helpers/ad-settings.ts'
+import { personaPromptFileOversizedLine } from '../src/bot-system-prompt.ts'
+import { buildSpawnParams, _setConfigDirFs, _resetConfigDirFs } from '../src/session-manager.ts'
+import { getFailureCount } from '../src/backoff.ts'
+import { errSpawnDeniedFlag, errTmuxSessionCreate, errTmuxUnresponsiveLaunchTimeout } from './test-helpers/agent-director-stub.ts'
+import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
+import { runEnabledReconnectBranch } from './test-helpers/covered-reconnect.ts'
+import { COVERED_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { join } from 'node:path'
 import { type SpawnParams, type GetResult, type ResumeParams } from 'agent-director'
 import { buildTemplateParams, buildPersonaAgentArgs, deriveMemoryReadAllowRule, EFFORT_ARG_PREFIX, MODEL_ARG_PREFIX } from '../src/agent-director-template.ts'
@@ -24,7 +37,7 @@ import type { PersonaSpec } from './test-helpers/persona-config.ts'
  * one Memory-Read Rule, and no other persona's, as its per-call `allow`; and
  * every `resume` sends the instance id only.
  */
-import { LIVE_ROW_LAUNCH_RESUME, LIVE_ROW_LAUNCH_REUSE } from '../src/live-row-sequence.ts'
+import { LIVE_ROW_LAUNCH_RESUME, LIVE_ROW_LAUNCH_REUSE, LIVE_ROW_SEQUENCE_ENTRY_GET } from '../src/live-row-sequence.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
 useImmediateTypingLifecycle()
@@ -280,6 +293,285 @@ describe('per-call agent_args and allow on every plain and reuse spawn; every re
       [a, true, [expectedMemoryRule(dirs[a]!)]],
       [b, true, [expectedMemoryRule(dirs[b]!)]],
     ])
+  })
+})
+
+// Independent golden payload for the representative values used below. Split
+// physical lines before JSON quoting so TOML's required Unicode newline escape
+// is explicit, without using any production encoder or launch builder.
+const quoteLaunchText = (text: string) => '"' + text.split('\n').map(line => JSON.stringify(line).slice(1, -1)).join('\\u000a') + '"'
+const hashLaunchText = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex')
+function expectedCodexSpawn(h: RecoveryHarness, key: string, text: string, disableAskUser = false,
+  config = h.config, persona = personaOf(h, key)): SpawnParams {
+  const url = `http://${config.bind}:${config.port}/mcp`
+  const folder = realpathSync(persona.codex_home ?? join(h.home, '.codex'))
+  return {
+    agent: 'codex', template: 'slack-channel-bot-codex', cwd: persona.working_directory,
+    instance_id: `cscb_${key}`, relay_mode: 'on', tmux_session_name: `slack_bot_${key}`,
+    label: ['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, `persona=${key}`,
+      `config_dir=${hashLaunchText(folder).slice(0, 12)}`,
+      ...(persona.model === undefined ? [] : [`model=${hashLaunchText(persona.model)}`]),
+      ...(persona.effort === undefined ? [] : [`effort=${persona.effort}`]),
+      `mcp_url=${hashLaunchText(url)}`],
+    extra_env: { CSCB_PERSONA: key, CSCB_CRONTABLE_PATH: config.cron_table_path, CODEX_HOME: folder },
+    agent_args: [
+      `--config=mcp_servers.${MCP_SERVER_NAME}.url=${quoteLaunchText(url)}`,
+      `--config=mcp_servers.${MCP_SERVER_NAME}.http_headers={"X-CSCB-Persona" = ${quoteLaunchText(key)}}`,
+      `--config=mcp_servers.${MCP_SERVER_NAME}.tools.reply.approval_mode="approve"`,
+      '--disable=default_mode_request_user_input',
+      ...(disableAskUser ? [] : ['--config=tools.experimental_request_user_input.enabled=false']),
+      '--disable=send_message_to_user_async', '--config=check_for_update_on_startup=false',
+      '--config=notice.hide_rate_limit_model_nudge=true', `--config=developer_instructions=${quoteLaunchText(text)}`,
+      '--disable=goals', ...(persona.model === undefined ? [] : [`--model=${persona.model}`]),
+      ...(persona.effort === undefined ? [] : [`--config=model_reasoning_effort=${quoteLaunchText(persona.effort)}`]),
+    ],
+  }
+}
+
+describe('Codex actual launch contracts', () => {
+  const realQuestionReader = adSettings.readAdDisableAskUser
+  let questionSpy: ReturnType<typeof spyOn<typeof adSettings, 'readAdDisableAskUser'>> | undefined
+  let questionReads = 0
+  const ambientCodexHome = process.env.CODEX_HOME
+  beforeEach(() => { questionReads = 0 })
+  afterEach(() => {
+    questionSpy?.mockRestore(); questionSpy = undefined
+    _resetConfigDirFs()
+    if (ambientCodexHome === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = ambientCodexHome
+  })
+  function settingHome(h: RecoveryHarness) {
+    questionSpy = spyOn(adSettings, 'readAdDisableAskUser').mockImplementation(() => {
+      questionReads++
+      return realQuestionReader({ home: () => h.home })
+    })
+    h.config.bind = '127.0.0.2'
+    h.config.port = 4567
+    installPreparer(h)
+  }
+
+  test.each(['warning-array-only preparer', 'no installed preparer'] as const)('%s refuses Codex launch despite an older Persona Prompt File', async mode => {
+    const h = buildWith([{ agent: CODEX_PROFILE.agent }]), p = h.keys[0]!
+    settingHome(h)
+    const prompt = personaPromptFilePath(h.stateDir, p)
+    writeFileSync(prompt, 'older generated prompt')
+    setSystemPromptPreparer(mode === 'warning-array-only preparer'
+      ? Object.assign(() => [], { stateDir: h.stateDir })
+      : undefined)
+
+    expect(await h.launch(p)).toEqual({ key: p, action: 'retrying' })
+    expect(readFileSync(prompt, 'utf8')).toBe('older generated prompt')
+    expect(h.stub.calls.spawnCalls).toHaveLength(0)
+    expect(h.stub.calls.resumeCalls).toHaveLength(0)
+    expect(questionReads).toBe(0)
+    expect(h.triggers).toEqual([{ key: p, kind: 'system-prompt-unwritable' }])
+    expect(h.controller.isArmed(p)).toBe(true)
+  })
+
+  test.each([...SPAWN_PATHS])('$name: each actual Codex spawn prepares fresh text and settings, with an independent complete payload', async path => {
+    const h = buildWith([{ agent: CODEX_PROFILE.agent }, {}], path.options)
+    const p = h.keys[0]!, q = h.keys[1]!
+    settingHome(h)
+    const own = join(h.home, 'operator "雪".md')
+    Object.assign(personaOf(h, p), { system_prompt_mode: 'append', append_system_prompt_file: own,
+      own_settings: { ...personaOf(h, p).own_settings, append_system_prompt_file: true } })
+    writeFileSync(own, 'revision 0 "雪"\n/relative/path')
+    writeAgentDirectorConfig(h.home, { extra: { defaults: { disable_ask_user: false } } })
+    const snapshots = snapshotEachCall(h)
+    const spawn = h.stub.client.spawn.bind(h.stub.client)
+    const expected: SpawnParams[] = []
+    h.stub.client.spawn = async params => {
+      const index = expected.length
+      const plain = expectedCodexSpawn(h, p, `${TAG_DESCRIPTION}\n\nrevision ${index} "雪"\n/relative/path`, index % 2 === 1)
+      expected.push('reuse_finished' in params ? { ...plain, reuse_finished: true } : plain)
+      try { return await spawn(params) } finally {
+        writeFileSync(own, `revision ${index + 1} "雪"\n/relative/path`)
+        writeAgentDirectorConfig(h.home, { extra: { defaults: { disable_ask_user: index % 2 === 0 } } })
+      }
+    }
+    await path.drive(h, p, h.config)
+    await h.settle()
+    expect(snapshots.map(call => call.verb)).toEqual([...path.calls])
+    expect(h.stub.calls.spawnCalls).toEqual(expected)
+    expect(questionReads).toBe(expected.length)
+    expect(h.stub.calls.resumeCalls).toEqual(path.calls.filter(call => call === 'resume').map(() => ({ instance_id: personaInstanceId(p) })))
+    const spawnSnapshots = snapshots.filter(call => call.verb !== 'resume')
+    for (let i = 0; i < expected.length; i++) {
+      const settings = parse(expected[i]!.agent_args!.filter(arg => arg.startsWith('--config=')).map(arg => arg.slice('--config='.length)).join('\n'))
+      expect(spawnSnapshots[i]!.personaFile).toBe(settings.developer_instructions as string)
+      expect(spawnSnapshots[i]!.sharedFile).toBe(TAG_DESCRIPTION)
+    }
+    // Both agents coexist; no Codex overrides leak into the sibling Claude call.
+    h.stub.client.spawn = spawn
+    h.script({})
+    await h.launch(q)
+    expect(h.stub.calls.spawnCalls.at(-1)).toEqual(expectedPlainSpawn(h, q, {}))
+    expect(questionReads).toBe(expected.length)
+  })
+
+  test.each(['default', 'explicit', 'symlink'] as const)('%s folder wins over ambient CODEX_HOME and matches config_dir', async mode => {
+    const h = buildWith([{ agent: CODEX_PROFILE.agent, model: '--accepted model=value', effort: 'high' }]), p = h.keys[0]!
+    settingHome(h)
+    const target = join(h.home, 'selected "雪"')
+    mkdirSync(target)
+    const alias = join(h.home, 'selected-alias')
+    symlinkSync(target, alias)
+    if (mode !== 'default') personaOf(h, p).codex_home = mode === 'explicit' ? target : alias
+    process.env.CODEX_HOME = join(h.home, 'ambient-unused')
+    expect((await h.launch(p)).action).toBe('spawned')
+    expect(h.stub.calls.spawnCalls).toEqual([expectedCodexSpawn(h, p, TAG_DESCRIPTION)])
+    expect(questionReads).toBe(1)
+  })
+
+  test('the passed Persona/config snapshot supplies a reuse while the applied registry supplies only the shared prompt', async () => {
+    const h = buildWith([{ agent: CODEX_PROFILE.agent }]), p = h.keys[0]!
+    settingHome(h)
+    const own = join(h.home, 'snapshot.md'), shared = join(h.home, 'applied.md')
+    writeFileSync(own, 'SNAPSHOT'); writeFileSync(shared, 'APPLIED')
+    const persona = { ...personaOf(h, p), model: 'snapshot-model', system_prompt_mode: 'append' as const,
+      append_system_prompt_file: own, own_settings: { ...personaOf(h, p).own_settings, append_system_prompt_file: true } }
+    const config = { ...h.config, port: 7654, cron_table_path: join(h.home, 'snapshot.crontab') }
+    Object.assign(h.config, { system_prompt_mode: 'append', append_system_prompt_file: shared })
+    Object.assign(personaOf(h, p), { model: 'applied-model', append_system_prompt_file: shared })
+    await _forceReuseSpawnForPersona(persona, config)
+    expect(h.stub.calls.spawnCalls).toEqual([{ ...expectedCodexSpawn(h, p, `${TAG_DESCRIPTION}\n\nSNAPSHOT`, false, config, persona), reuse_finished: true }])
+    expect(readFileSync(botSystemPromptPath(h.stateDir), 'utf8')).toBe(`${TAG_DESCRIPTION}\n\nAPPLIED`)
+  })
+
+  test.each(['dangling', 'resolution-denied', 'removed-after-preparation'] as const)('%s Agent Folder fails with no launch or destructive AD call', async failure => {
+    const h = buildWith([{ agent: CODEX_PROFILE.agent }]), p = h.keys[0]!, persona = personaOf(h, p)
+    settingHome(h)
+    const folder = join(h.home, 'selected'), target = join(h.home, 'target')
+    mkdirSync(target); symlinkSync(target, folder); persona.codex_home = folder
+    if (failure === 'dangling') rmSync(target, { recursive: true })
+    if (failure === 'resolution-denied') _setConfigDirFs({ realpath: () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }) } })
+    if (failure === 'removed-after-preparation') {
+      const prepare = createLaunchPromptPreparer({ appliedConfig: () => h.config, stateDir: h.stateDir,
+        removeLegacyReplyHooks: () => {}, log: line => preparerLog.push(line) })
+      setSystemPromptPreparer(Object.assign((...args: Parameters<typeof prepare>) => {
+        const result = prepare(...args)
+        rmSync(target, { recursive: true })
+        return result
+      }, { stateDir: h.stateDir }))
+    }
+    const result = await h.launch(p)
+    expect(result.action).toBe('deferred')
+    expect(buildSpawnParams(persona, h.config, [])).toMatchObject({ ok: false })
+    expect(h.stub.calls.spawnCalls).toHaveLength(0)
+    expect(h.stub.calls.resumeCalls).toHaveLength(0)
+    expect(h.stub.calls.killCalls).toHaveLength(0)
+    expect(preparerLog).toEqual([])
+    expect(questionReads).toBe(0)
+  })
+
+  test('Claude symlink keeps its lexical memory rule while its folder label identifies the target', async () => {
+    const h = buildWith([{}]), p = h.keys[0]!
+    const target = join(h.home, 'claude-target'), alias = join(h.home, 'claude-alias')
+    mkdirSync(target); symlinkSync(target, alias)
+    personaOf(h, p).claude_config_dir = alias
+    await h.launch(p)
+    expect(h.stub.calls.spawnCalls[0]!.allow).toEqual([expectedMemoryRule(alias)])
+    expect(h.stub.calls.spawnCalls[0]!.label).toContain(`config_dir=${hashLaunchText(realpathSync(target)).slice(0, 12)}`)
+  })
+
+  test('ErrSpawnDeniedFlag retains refused UNCLASSIFIED handling and the retry reads the changed setting', async () => {
+    const h = buildWith([{ agent: CODEX_PROFILE.agent }]), p = h.keys[0]!
+    settingHome(h)
+    writeAgentDirectorConfig(h.home, { extra: { defaults: { disable_ask_user: false } } })
+    h.script({ spawnFn: () => {
+      writeAgentDirectorConfig(h.home, { extra: { defaults: { disable_ask_user: true } } })
+      return errSpawnDeniedFlag()
+    } })
+    expect(await h.launch(p)).toEqual({ key: p, action: 'retrying' })
+    expect(questionReads).toBe(1)
+    expect(h.stub.calls.spawnCalls).toEqual([expectedCodexSpawn(h, p, TAG_DESCRIPTION, false)])
+    expect(h.stub.callCount()).toBe(1)
+    expect(getFailureCount(p)).toBe(0)
+    h.script({ statusError: errSpawnNotFound(), getError: errSpawnNotFound() })
+    await retryNow(h, p)
+    expect(h.stub.calls.spawnCalls).toEqual([
+      expectedCodexSpawn(h, p, TAG_DESCRIPTION, false), expectedCodexSpawn(h, p, TAG_DESCRIPTION, true),
+    ])
+    expect(questionReads).toBe(2)
+    expect(h.stub.calls.killCalls).toHaveLength(0)
+    expect(h.stub.calls.resumeCalls).toHaveLength(0)
+    expect(getFailureCount(p)).toBe(0)
+  })
+
+  test.each(['ordinary', 'sequence', 'latch', 'forced', 'covered reconnect'] as const)('%s resume keeps the conversation and sends only instance_id after question settings and instructions change', async route => {
+    const h = buildWith([{ agent: CODEX_PROFILE.agent }], { latchRecheck: true }), p = h.keys[0]!, persona = personaOf(h, p)
+    settingHome(h)
+    writeAgentDirectorConfig(h.home, { extra: { defaults: { disable_ask_user: true } } })
+    await h.launch(p)
+    const saved = structuredClone(h.stub.calls.spawnCalls[0]!)
+    expect(saved).toEqual(expectedCodexSpawn(h, p, TAG_DESCRIPTION, true))
+    writeAgentDirectorConfig(h.home, { extra: { defaults: { disable_ask_user: false } } })
+    const own = join(h.home, 'changed-instructions.md')
+    const changed = '\n'.repeat(Math.ceil(MAX_LAUNCH_ARGUMENT_BYTES / 6))
+    writeFileSync(own, changed)
+    Object.assign(persona, { system_prompt_mode: 'append', append_system_prompt_file: own,
+      own_settings: { ...persona.own_settings, append_system_prompt_file: true } })
+    const row = personaRow(h, p, { state: LIVENESS_DEAD_ROW_ENDED, session_id: 'kept-conversation' })
+    if (route === 'ordinary') {
+      h.script(collided(h, persona, row))
+      expect((await h.launch(p)).action).toBe('resumed')
+    } else if (route === 'sequence') {
+      h.script({ getResult: row })
+      await h.runSequence(p, { entryStep: LIVE_ROW_SEQUENCE_ENTRY_GET, lastReadState: LIVENESS_DEAD_ROW_ENDED, keepsConversation: true })
+    } else if (route === 'latch') {
+      await recheck(h, p, RESUME_LATCH, { ...ENDED_STATUS, getResult: row })
+    } else if (route === 'forced') {
+      h.script({ getResult: row })
+      await _forceResumeForPersona(persona, h.config)
+    } else {
+      const life = createDeliveryLifecycle({ clock: h.clock })
+      const waiting = { ...row, state: 'waiting', busy_send: 'covered' as const }
+      life.observeRow(p, waiting)
+      let paused = false
+      h.script({ binaryVersion: COVERED_AD_VERSION, pauseFn: () => { paused = true; return {} } })
+      const log: string[] = [], notices: unknown[] = []
+      try {
+        expect(await runEnabledReconnectBranch({ key: p, row: waiting, life, client: h.stub.client,
+          readRow: async () => paused ? { ...waiting, state: LIVENESS_DEAD_ROW_ENDED } : waiting,
+          log, notices, persona })).toEqual({ outcome: 'ok' })
+        assertNoLeak({ log, notices })
+      } finally { await life.stop() }
+    }
+    await h.settle()
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p) }])
+    expect(h.stub.calls.spawnCalls[0]).toEqual(saved)
+    expect(saved.agent_args).toContain('--disable=default_mode_request_user_input')
+    expect(saved.agent_args).not.toContain('--config=tools.experimental_request_user_input.enabled=false')
+    expect(questionReads).toBe(route === 'ordinary' ? 2 : 1)
+    expect(h.stub.calls.killCalls).toHaveLength(0)
+    expect(h.errors.filter(line => line === personaPromptFileOversizedLine(persona.name, p, own))).toEqual([])
+    if (route !== 'covered reconnect') expect(readFileSync(personaPromptFilePath(h.stateDir, p), 'utf8')).toBe(`${TAG_DESCRIPTION}\n\n${changed}`)
+    expect(row.session_id).toBe('kept-conversation')
+  })
+
+  test.each([
+    ['own', 'success', 1], ['inherited', 'success', 1], ['inherited', 'timeout', 1],
+    ['own', 'collision-success', 1], ['own', 'collision-failure', 0], ['own', 'failure', 0],
+  ] as const)('%s overflow with %s emits %d warnings and sends the file bytes', async (source, outcome, count) => {
+    const h = buildWith([{ agent: CODEX_PROFILE.agent }]), p = h.keys[0]!, persona = personaOf(h, p)
+    settingHome(h)
+    const file = join(h.home, 'oversized.md')
+    writeFileSync(file, '\n'.repeat(Math.ceil(MAX_LAUNCH_ARGUMENT_BYTES / 6)))
+    Object.assign(persona, { system_prompt_mode: 'append', append_system_prompt_file: file,
+      own_settings: { ...persona.own_settings, append_system_prompt_file: source === 'own' } })
+    if (source === 'inherited') Object.assign(h.config, { system_prompt_mode: 'append', append_system_prompt_file: file })
+    if (outcome === 'timeout') h.script({ spawnError: errTmuxUnresponsiveLaunchTimeout('spawn', personaInstanceId(p)) })
+    if (outcome === 'failure') h.script({ spawnError: errTmuxSessionCreate('spawn') })
+    if (outcome.startsWith('collision')) h.script(collided(h, persona, { state: LIVENESS_DEAD_ROW_ENDED, cwd: h.home },
+      ...(outcome === 'collision-failure' ? [errTmuxSessionCreate('spawn')] : [])))
+    const snapshots = snapshotEachCall(h)
+    await h.launch(p)
+    await h.settle()
+    const warning = personaPromptFileOversizedLine(persona.name, p, file)
+    expect(h.errors.filter(line => line === warning)).toHaveLength(count)
+    expect(snapshots.map(s => s.personaFile)).toEqual(snapshots.map(() => TAG_DESCRIPTION))
+    expect(h.stub.calls.spawnCalls).toEqual(snapshots.map(s => ({ ...expectedCodexSpawn(h, p, TAG_DESCRIPTION), ...(s.verb === 'reuse' ? { reuse_finished: true } : {}) })))
+    expect(preparerLog).toEqual([])
   })
 })
 

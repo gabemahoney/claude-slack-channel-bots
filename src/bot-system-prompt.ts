@@ -34,6 +34,7 @@ import { personaPromptFilePath, renderPersonaRef } from './persona-identity.ts'
 import { FACT_UNKNOWN, type FactUnknown } from './reload-plan.ts'
 import { redactSlackLogText } from './slack-log-redaction.ts'
 import { TAG_DESCRIPTION } from './tag-description.ts'
+import { agentProfileFor } from './agent-profiles.ts'
 
 export const BOT_SYSTEM_PROMPT_FILENAME = 'bot-system-prompt.md'
 export function botSystemPromptPath(stateDir: string): string {
@@ -153,6 +154,11 @@ export function personaPromptFileUnreadableLine(name: string, key: string, path:
   return `[slack] system prompt: persona ${renderPersonaRef(name, key)} append_system_prompt_file not readable; its persona prompt file holds the tag description only: ${path}`
 }
 
+/** Inline instructions exceeded the whole argument's byte limit. */
+export function personaPromptFileOversizedLine(name: string, key: string, path: string): string {
+  return `[slack] system prompt: persona ${renderPersonaRef(name, key)} instructions exceed the 131072-byte launch argument limit; its persona prompt file holds the tag description only: ${path}`
+}
+
 /** The server-wide `append_system_prompt_file` could not be read: the files that include it omit it. */
 export function serverWidePromptFileUnreadableLine(path: string): string {
   return `[slack] template: append_system_prompt_file not readable, omitting flag: ${path}`
@@ -195,7 +201,14 @@ export type PromptFileOverrides = Partial<{ fs: Partial<PersonaConfigFs>; writeF
 export type SharedPromptKeys = Pick<PersonaConfig, 'system_prompt_mode' | 'append_system_prompt_file'>
 
 /** The `Persona` fields a Persona Prompt File is built from. */
-export type PromptFilePersona = Pick<Persona, 'name' | 'key' | 'system_prompt_mode' | 'append_system_prompt_file' | 'own_settings'>
+export type PromptFilePersona = Pick<Persona, 'agent' | 'name' | 'key' | 'system_prompt_mode' | 'append_system_prompt_file' | 'own_settings'>
+
+/** Warning-array compatibility, with the exact text written for this call. */
+export type LaunchPromptPreparation = readonly string[] & { readonly personaPromptText?: string }
+
+export interface LaunchPromptContext {
+  readonly verb: 'spawn' | 'resume'
+}
 
 /**
  * One preparation's reads of server-wide Operator Prompt Files: each distinct
@@ -261,7 +274,8 @@ export function preparePersonaPromptFiles(
   shared: SharedPromptKeys,
   stateDir: string,
   overrides: PromptFileOverrides = {},
-): string[] {
+  context: LaunchPromptContext = { verb: 'spawn' },
+): string[] & LaunchPromptPreparation {
   const io: PersonaConfigFs = { ...DEFAULT_PERSONA_CONFIG_FS, ...overrides.fs }
   const writeFile = overrides.writeFile ?? writeProtectedPrompt
   const serverWide = serverWideReads(io)
@@ -277,9 +291,14 @@ export function preparePersonaPromptFiles(
     }
   }
   const sharedContent = sharedPromptContent(shared, serverWide.read)
-  writePromptFile(writeFile, personaPromptFilePath(stateDir, persona.key), withOperatorText(personaText))
+  const composed = withOperatorText(personaText)
+  const selectText = agentProfileFor(persona.agent).prepareLaunchPromptText
+  const selected = context.verb === 'spawn' && selectText
+    ? selectText(composed, TAG_DESCRIPTION) : { text: composed, overflow: false }
+  if (selected.overflow) ownLines.push(personaPromptFileOversizedLine(persona.name, persona.key, file!))
+  writePromptFile(writeFile, personaPromptFilePath(stateDir, persona.key), selected.text)
   writePromptFile(writeFile, botSystemPromptPath(stateDir), sharedContent)
-  return [...ownLines, ...serverWide.lines]
+  return Object.defineProperty([...ownLines, ...serverWide.lines], 'personaPromptText', { value: selected.text })
 }
 
 /**
@@ -322,7 +341,7 @@ export interface LaunchPromptPreparerDeps {
 }
 
 /** The launch preparer, with the state directory it writes both files into. */
-export type LaunchPromptPreparer = ((persona: LaunchPromptPersona) => string[]) & { readonly stateDir: string }
+export type LaunchPromptPreparer = ((persona: LaunchPromptPersona, context?: LaunchPromptContext) => string[] & LaunchPromptPreparation) & { readonly stateDir: string }
 
 /**
  * The production launch preparer, installed with the session manager's
@@ -342,12 +361,12 @@ export type LaunchPromptPreparer = ((persona: LaunchPromptPersona) => string[]) 
  * the file this preparer writes.
  */
 export function createLaunchPromptPreparer(deps: LaunchPromptPreparerDeps): LaunchPromptPreparer {
-  const prepare = (persona: LaunchPromptPersona): string[] => {
+  const prepare = (persona: LaunchPromptPersona, context: LaunchPromptContext = { verb: 'spawn' }): string[] & LaunchPromptPreparation => {
     try {
       deps.removeLegacyReplyHooks([persona.claude_config_dir])
       const applied = deps.appliedConfig()
       if (applied === undefined) throw new Error('persona configuration unavailable')
-      return preparePersonaPromptFiles(persona, applied, deps.stateDir, deps.promptOverrides)
+      return preparePersonaPromptFiles(persona, applied, deps.stateDir, deps.promptOverrides, context)
     } catch (err) {
       deps.log(promptFileFailureLine(persona.key, err, deps.stateDir))
       throw err

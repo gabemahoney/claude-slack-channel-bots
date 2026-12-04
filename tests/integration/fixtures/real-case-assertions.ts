@@ -2,6 +2,7 @@
 import { existsSync, readFileSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { GetResult } from 'agent-director'
+import { CLAUDE_PROFILE, CODEX_PROFILE } from '../../../src/agent-profiles.ts'
 import { auditReceipts, captureReceiptJournal, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, readShimLog, receiptJournal, receiptsRecord, shimWords, shimCommand, transcriptFiles, workloadItem, workloadItems, type TranscriptEntry } from './transcript-receipts.ts'
 import { assertBusyProof, emitBusyProofFailure, pollBusyProof, type BusyProofSnapshot } from './busy-proof.ts'
 function check(value: unknown, reason: string): asserts value { if (!value) throw new Error(reason) }
@@ -557,7 +558,8 @@ export function shimCalls(text: string): KeyCall[] {
 function blocks(e:any):any[] { return e.value?.type==='assistant'&&Array.isArray(e.value?.message?.content)?e.value.message.content:[] }
 
 export type MemoryLaunch = { key: string; rule: string; configDir: string; otherRule: string; replyRule: string; kind: string }
-/** One leg's CSCB-parented calls: every template allows the reply rule alone.
+/** One leg's CSCB-parented calls: Claude's template allows reply alone;
+ * Codex's installed template has no permission overlays or agent arguments.
  * A `spawn` leg needs a template and launches the persona only by plain spawn,
  * with its config directory and exactly its own rule; a `resume` leg only by a
  * resume that carries `--instance-id` alone. */
@@ -574,7 +576,18 @@ export function assertMemoryLaunchAllow(calls: readonly KeyCall[], e: MemoryLaun
   const exactly=(values:string[],rule:string)=>values.length===1&&values[0]===rule
   const templates=shapes.filter(s=>s.verb==='make-template')
   check(e.kind==='resume'||templates.length>0,'no recorded make-template')
-  check(templates.every(s=>exactly(s.values('--allow'),e.replyRule)),'template allow is not the reply rule alone')
+  let claudeTemplates=0
+  for(const s of templates) {
+    if(exactly(s.values('--name'),CLAUDE_PROFILE.templateName)&&exactly(s.values('--agent'),CLAUDE_PROFILE.agent)) {
+      claudeTemplates++
+      check(exactly(s.values('--allow'),e.replyRule),'template allow is not the reply rule alone')
+    } else {
+      check(exactly(s.values('--name'),CODEX_PROFILE.templateName)&&exactly(s.values('--agent'),CODEX_PROFILE.agent),'unrecognized installed template')
+      check(!s.flags.some(w=>['--allow','--deny','--ask','--agent-args'].some(f=>w===f||w.startsWith(f+'=')))&&!s.words.includes('--'),
+        'Codex template carries permissions or agent arguments')
+    }
+  }
+  check(e.kind==='resume'||claudeTemplates>0,'no recorded Claude make-template')
   const launches=shapes.filter(s=>(s.verb==='spawn'||s.verb==='resume')&&s.values('--instance-id').includes(instance))
   check(launches.length>0,'persona has no recorded '+e.kind)
   if(e.kind==='resume') {

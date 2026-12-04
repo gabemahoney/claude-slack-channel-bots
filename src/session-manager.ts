@@ -1,5 +1,5 @@
 import { submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts } from './ad-error-class.ts'
-import { agentProfileFor } from './agent-profiles.ts'
+import { agentProfileFor, type SupportedPersonaAgentFields } from './agent-profiles.ts'
 import type { AdInputHoldReading, AdInputHoldStore } from './ad-input-holds.ts'
 import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldClearedLine } from './ad-input-notices.ts'
 /**
@@ -448,7 +448,10 @@ import {
   resolveServerStateDir,
   tryResolveRealPath,
 } from './config.ts'
-import { buildPersonaAgentArgs, deriveMemoryReadAllowRule } from './agent-director-template.ts'
+import { REPLY_TOOL_ALLOW_RULE } from './agent-director-template.ts'
+import type { LaunchPromptContext, LaunchPromptPreparation } from './bot-system-prompt.ts'
+export type { LaunchPromptPreparation } from './bot-system-prompt.ts'
+import { botMcpUrl } from './bot-mcp-url.ts'
 import { recordReactionsInForce } from './reactions-in-force.ts'
 import { checkPersonaConfigDir, type ConfigDirCheckResult } from './persona-bringup.ts'
 import type { PersonaCheckFailure } from './persona-diagnostics.ts'
@@ -468,6 +471,8 @@ import {
   personaTmuxSessionName,
   renderPersonaRef,
   resolveClaudeConfigDir,
+  resolvePersonaAgentFolder,
+  personaPromptFilePath,
   startValueLabels,
   tmuxExactSessionTarget,
   type StartLabelKey,
@@ -982,6 +987,7 @@ import {
   DIALOG_READY_TIMEOUT_MS,
   adGraceMsInEffect,
   adLaunchBoundMsInEffect,
+  readAdDisableAskUser,
   type NeverEarlyWaitClock,
 } from './ad-settings.ts'
 import { startupSummaryEnding, type StartupSummaryEndingCounts } from './startup-summary-ending.ts'
@@ -1087,15 +1093,14 @@ export class ConfigDirUnresolvableError extends Error {
 }
 
 /**
- * A persona's `config_dir` label value, or why there is none: the configured
- * directory and the errno code when it cannot be resolved to a real path.
+ * A `config_dir` label for a selected, absolute Agent Folder, or why there
+ * is none. Uses the spawn's strict-realpath and label-hash derivation.
  */
 function strictConfigDirLabel(
-  configDir: string | undefined,
+  path: string,
   home: string,
   fs: Partial<StrictRealPathFs> | undefined,
 ): { label: string } | { path: string; code: string } {
-  const path = resolveClaudeConfigDir(configDir, home)
   const resolution = resolveRealPathStrict(path, fs)
   return resolution.resolved ? { label: configDirLabelValue(resolution.path, home) } : { path, code: resolution.code }
 }
@@ -1110,8 +1115,8 @@ function strictConfigDirLabel(
  * ancestor's real path plus the rest). There is no lexical fallback: a directory that cannot be resolved (a symlink on its path pointing
  * to nothing, an unmounted drive, a dropped mount) throws
  * `ConfigDirUnresolvableError`. `configDirLabelValue` alone hashes
- * lexically; this is the one derivation spawns and later label comparisons
- * use (the launch checks the directory first, `checkLaunchConfigDir`, and
+ * lexically; this uses the same strict-realpath and hash derivation as
+ * spawns and later label comparisons (the launch checks the directory first, `checkLaunchConfigDir`, and
  * `compareRowToPersona` reports it as unresolved rather than throwing).
  *
  * @param configDir  The persona's effective claude_config_dir, as configured.
@@ -1123,7 +1128,7 @@ export function personaConfigDirLabelValue(
   home: string = homedir(),
   fs?: Partial<StrictRealPathFs>,
 ): string {
-  const result = strictConfigDirLabel(configDir, home, fs)
+  const result = strictConfigDirLabel(resolveClaudeConfigDir(configDir, home), home, fs)
   if ('label' in result) return result.label
   throw new ConfigDirUnresolvableError(result.path, result.code)
 }
@@ -1155,7 +1160,7 @@ export interface RowPersonaComparison {
    */
   cwdCheckDeferred: boolean
   /**
-   * The persona's effective claude_config_dir resolved to a real path (or to
+   * The persona's Agent Folder resolved to a real path (or to
    * the one it will have once created; `resolveRealPathStrict`). When it did
    * not, there is no `config_dir` verdict: `configDirMatches` and
    * `expectedConfigDirLabel` are undefined, and a caller keeps the row rather
@@ -1187,8 +1192,8 @@ export interface RowPersonaComparison {
 /**
  * Compare an agent-director row with a persona. The
  * one place a row's `cwd` is compared with a persona's working directory,
- * a row's `config_dir` label with the persona's current effective
- * claude_config_dir and its Start Labels with the persona's `model` and
+ * a row's `config_dir` label with the persona's current Agent Folder
+ * and its Start Labels with the persona's `model` and
  * `effort`; the collision ladder's `cwd` guard, its pre-resume
  * `config_dir` and Start Values guards and the start sweep's `cwd`
  * condition all use it. Side-effect free.
@@ -1202,10 +1207,10 @@ export interface RowPersonaComparison {
  *   skip the `cwd` condition for such a row rather than act on the lexical
  * comparison; a row whose `cwd` resolves to an existing
  *   directory is compared as usual and so mismatches.
- * - `configDirResolved`: the persona's effective claude_config_dir has a real
+ * - `configDirResolved`: the persona's Agent Folder has a real
  * path (`resolveRealPathStrict`, no lexical fallback).
  * - `configDirMatches`: the row's `config_dir` label is present and equals
- *   `personaConfigDirLabelValue(persona.claude_config_dir, home, configDirFs)`,
+ *   the hash of the strict real path of `resolvePersonaAgentFolder(persona, home)`,
  *   the value the spawn writes; undefined when the directory is unresolvable.
  * - `startValuesDiffering`: for `model` and `effort`, from `row.labels`
  *   only, the key differs when exactly one of the row's Start Label and the
@@ -1217,15 +1222,15 @@ export interface RowPersonaComparison {
  *
  * @param row          The row's `cwd` and `labels` (from `get` or `list`).
  * @param persona      The resolved persona.
- * @param home         Home directory for an unset claude_config_dir; defaults
+ * @param home         Home directory for the Agent Folder default; defaults
  *   to the OS home, read at call time.
  * @param realpath     Realpath function; defaults to `fs.realpathSync`.
- * @param configDirFs  Realpath and lstat for the claude_config_dir; default
+ * @param configDirFs  Realpath and lstat for the Agent Folder; default
  *   `realpath` and the real `lstat`.
  */
 export function compareRowToPersona(
   row: { cwd?: string; labels?: Record<string, string> },
-  persona: Pick<Persona, 'working_directory' | 'claude_config_dir' | 'model' | 'effort'>,
+  persona: Pick<Persona, 'working_directory'> & SupportedPersonaAgentFields,
   home: string = homedir(),
   realpath: (path: string) => string = realpathSync,
   configDirFs: Partial<StrictRealPathFs> = { realpath },
@@ -1238,7 +1243,7 @@ export function compareRowToPersona(
     workingDirectory === undefined &&
     (rowCwdReal === undefined || resolvePath(row.cwd!) === configuredLexical)
   const configDirLabel = row.labels?.[CONFIG_DIR_LABEL_KEY]
-  const expected = strictConfigDirLabel(persona.claude_config_dir, home, configDirFs)
+  const expected = strictConfigDirLabel(resolvePersonaAgentFolder(persona, home), home, configDirFs)
   const expectedConfigDirLabel = 'label' in expected ? expected.label : undefined
   return {
     tagPrompt: row.labels?.tag_prompt === '1',
@@ -6922,77 +6927,47 @@ function spawnHomeDir(): string {
   return _spawnHomeDir ?? homedir()
 }
 
-/**
- * Build SpawnParams for a persona: instance ID, tmux
- * session name, labels and env from the persona-identity functions, `cwd`
- * set to the persona's working directory.
- *
- * Every plain and reuse spawn passes its own `agent_args`, which
- * agent-director stores on the row in place of the template's: the shared
- * start-argument builder (`buildPersonaAgentArgs`) over `config`, the
- * configuration in effect since start, plus the persona's `model` and
- * `effort` start options. The labels end with the persona's Start Labels
- * (`startValueLabels`). Arguments and labels both come from the one
- * `persona` given, so a launch's Start Labels record the values it started
- * with. Neither the model nor the effort goes into `extra_env`.
- *
- * `CLAUDE_CONFIG_DIR` carries the persona's effective claude_config_dir exactly
- * as configured and is absent when none is; the `config_dir` label is
- * `configDirLabel`, the hash of its real path from the launch's pre-launch
- * check (`checkLaunchConfigDir`), never of its lexical path.
- *
- * extra_env unconditionally carries CSCB_CRONTABLE_PATH (the resolved,
- * tilde-expanded, absolute cron_table_path from the config) so bots can
- * locate the self-documenting crontable from the env var alone — no config
- * file lookup needed.
- *
- * `agent_args` are the persona's own (`buildPersonaAgentArgs`), replacing the
- * template's, which has none: `mcp_config_path` and `fresh_system_prompt`
- * from `config` (the running configuration), and the persona's own Persona
- * Prompt File under the state directory the installed prompt preparer writes
- * it into (`promptStateDir`), so the spawn and the preparation share one
- * source. They also preserve the persona's Memory-Read Rule and the
- * AskUserQuestion denial across resume.
- *
- * `allow` is the call's own, holding exactly one rule: the persona's
- * Memory-Read Rule (`deriveMemoryReadAllowRule`) for its effective
- * claude_config_dir, an unset one resolved under `spawnHomeDir()`, the home
- * the `config_dir` label uses. agent-director appends it after the
- * template's `allow`, which holds only the reply rule, so the persona's
- * Claude reads its own memory notes with no prompt and no other persona's.
- * A resume restores the stored env and arguments but no `allow`; the
- * duplicate rule in `agent_args` keeps the same permission on resume.
- *
- * extra_env also always carries `PROMPT_SUGGESTION_OFF_ENV`
- * (`CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false`; see
- * persona-identity.ts for why). Every plain spawn in the ladder (the first
- * spawn, the retry spawn after the collision `get` found no row, and the
- * spawn after `resume` found none) sends
- * these params unchanged, the reuse spawn (`reuseSpawnForPersona`), which
- * is every replacement of a row the ladder cannot keep (the replace step,
- * `replacePersonaRow`, and the live-row sequence's final launch) and the
- * launch after resume's no-transcript answer, sends
- * them with only `reuse_finished: true` added (one
- * derivation, so a reuse carries the same template, `cwd`, labels,
- * `extra_env`, `agent_args` and `allow` as any launch of the persona), and a
- * resume restores the env and arguments agent-director stored with the row
- * at its spawn, so every launch of the persona's Claude runs with them.
- *
- * The params never carry the reuse flag: only the
- * reuse launch adds it, so a first spawn of a key that is not retired is
- * plain, and when the key's row is already there it collides and the ladder
- * goes on to the collision `get` and `resume`, which keep the conversation.
- * The only first launch that is a reuse is a retired key's.
- *
- * CSCB never passes `no_pre_trust`: not here, not on a reuse and not on a
- * `resume`, so agent-director pre-accepts the persona's folder trust at
- * every launch and reports the outcome as the result's `pre_trust`, which
- * CSCB only logs (`preTrustLogLine`).
- */
-function buildSpawnParams(persona: Persona, config: PersonaConfig, configDirLabel: string): SpawnParams {
+/** A payload carries one strictly resolved Agent Folder or its existing typed failure. */
+export type SpawnParamsBuildResult =
+  | { ok: true; params: SpawnParams }
+  | Extract<ConfigDirCheckResult, { ok: false }>
+
+/** Finalized after this call's prompt preparation; never cached across calls. */
+export function buildSpawnParams(
+  persona: Persona,
+  config: PersonaConfig,
+  preparation: LaunchPromptPreparation,
+  checkedFolder?: ConfigDirCheckResult,
+): SpawnParamsBuildResult {
+  const home = spawnHomeDir()
+  const folder = checkedFolder ?? checkPersonaConfigDir(persona, { home, fs: _configDirFs })
+  if (!folder.ok) return folder
   const { key } = persona
   const profile = agentProfileFor(persona.agent)
-  return {
+  const overrides = profile.buildLaunchOverrides({
+    key,
+    mcpServerName: MCP_SERVER_NAME,
+    mcpUrl: botMcpUrl(config),
+    mcpConfigPath: config.mcp_config_path,
+    personaPromptPath: personaPromptFilePath(promptStateDir(), key),
+    personaPromptText: preparation.personaPromptText,
+    lexicalAgentFolder: resolvePersonaAgentFolder(persona, home),
+    replyToolAllowRule: REPLY_TOOL_ALLOW_RULE,
+    freshSystemPrompt: config.fresh_system_prompt,
+    model: persona.model,
+    effort: persona.effort,
+    disableAskUser: profile.readsDisableAskUserAtSpawn ? readAdDisableAskUser() : undefined,
+    extraEnv: personaSpawnEnv({
+      key,
+      crontablePath: config.cron_table_path,
+      agentFolder: profile.agentFolder,
+      spawnEnvironment: profile.spawnEnvironment,
+      configuredAgentFolder: persona[profile.agentFolder.settingKey],
+      realAgentFolder: folder.realPath,
+    }),
+  })
+  const { extraStartLabels, ...launchOverrides } = overrides
+  return { ok: true, params: {
     agent: profile.agent,
     template: profile.templateName,
     cwd: persona.working_directory,
@@ -7004,17 +6979,32 @@ function buildSpawnParams(persona: Persona, config: PersonaConfig, configDirLabe
       'tag_prompt=1', // every plain and reuse spawn.
       REPLY_TOOL_PREALLOWED_LABEL,
       `${PERSONA_LABEL_PREFIX}${key}`,
-      `${CONFIG_DIR_LABEL_PREFIX}${configDirLabel}`,
+      `${CONFIG_DIR_LABEL_PREFIX}${configDirLabelValue(folder.realPath, home)}`,
       ...startValueLabels(persona),
+      ...extraStartLabels,
     ],
-    extra_env: personaSpawnEnv({
-      key,
-      crontablePath: config.cron_table_path,
-      claudeConfigDir: persona.claude_config_dir,
-    }),
-    agent_args: buildPersonaAgentArgs(key, config, promptStateDir(), persona, spawnHomeDir()),
-    allow: [deriveMemoryReadAllowRule(persona, spawnHomeDir())],
+    ...launchOverrides,
+  } }
+}
+
+/** Internal handoff to the directory defer/hold path, never an AD error. */
+class LaunchConfigDirPreparationError extends Error {
+  constructor(readonly persona: Persona, readonly failure: Extract<ConfigDirCheckResult, { ok: false }>) {
+    super('launch-agent-folder-unresolvable')
   }
+}
+
+function spawnPreparedPersona(
+  client: Client,
+  persona: Persona,
+  config: PersonaConfig,
+  preparation: LaunchPromptPreparation,
+  checkedFolder: ConfigDirCheckResult | undefined,
+  reuse = false,
+): Promise<SpawnResult> {
+  const built = buildSpawnParams(persona, config, preparation, checkedFolder)
+  if (!built.ok) throw new LaunchConfigDirPreparationError(persona, built)
+  return client.spawn(reuse ? { ...built.params, reuse_finished: true } : built.params)
 }
 
 /**
@@ -7906,8 +7896,8 @@ export interface PlainSpawnSite<R> {
   /** Whether the launch is part of the start pass (startup-errors entries are written only then). */
   readonly isStartup: boolean
   readonly ref: string
-  /** The plain spawn's parameters: `buildSpawnParams`, unchanged, with no reuse flag and no `no_pre_trust`. */
-  readonly params: SpawnParams
+  /** The captured configuration; the payload is built after this call's preparation. */
+  readonly config: PersonaConfig
   /** What the handler's lines call the spawn. */
   readonly what: string
   /** The row state the site last read before the spawn: the state a CONFLICT or UNUSABLE NAME latch records. */
@@ -7934,11 +7924,12 @@ export interface PlainSpawnSite<R> {
 
 
 export async function plainSpawnOutcomeAt<R>(site: PlainSpawnSite<R>): Promise<SpawnPersonaResult | R> {
-  const { persona, isStartup, ref, params } = site
+  const { persona, isStartup, ref, config } = site
   const { key } = persona
   let launched: SpawnResult
   try {
-    launched = await launchCallWithWindow(persona, 'spawn', (client) => client.spawn(params))
+    launched = await launchCallWithWindow(persona, 'spawn', (client, preparation, folder) =>
+      spawnPreparedPersona(client, persona, config, preparation, folder))
   } catch (err) {
     const promptFailure = promptFailureResult(key, err)
     if (promptFailure) return promptFailure
@@ -8386,8 +8377,6 @@ interface LadderRun {
   /** Whether the launch is part of the start pass (startup-errors entries are written only then). */
   readonly isStartup: boolean
   readonly ref: string
-  /** The plain spawn's parameters (`buildSpawnParams`), for the retry spawn and the spawn after `resume` found no row. */
-  readonly params: SpawnParams
   /** The hooks of the `spawnForPersona` call that started the ladder. */
   readonly hooks: LaunchHooks | undefined
   /**
@@ -9000,7 +8989,7 @@ async function resumeOrFreshSpawn(
   row: Pick<GetResult, 'cwd' | 'labels' | 'session_id'>,
   opts: { reconcileMissingFirst?: boolean; lastRead: LatchRowState; lastReadBy?: string; deadEvidence?: CarriedDeadEvidence },
 ): Promise<SpawnPersonaResult> {
-  const { persona, params, config, isStartup, ref } = runIn
+  const { persona, config, isStartup, ref } = runIn
   const { key } = persona
   let { lastRead } = opts
   // dead evidence covers one life. A path whose state last
@@ -9118,7 +9107,7 @@ async function resumeOrFreshSpawn(
     isStartup,
     ref,
     lastRead,
-    params,
+    config,
     head: LADDER_LOG_HEAD,
     marksDirectoryCounted: false,
     noTranscript: (err) => {
@@ -9254,8 +9243,8 @@ interface ResumeSite<R> {
    * latch-time `status` read, as the plain first spawn's does.
    */
   readonly lastRead: LastRowRead
-  /** The plain spawn's parameters (`buildSpawnParams`, no reuse flag), for the spawn after `ErrSpawnNotFound`. */
-  readonly params: SpawnParams
+  /** Captured configuration for a fresh spawn if resume finds no row. */
+  readonly config: PersonaConfig
   /** The head of the site's lines (`[slack] spawnForPersona:`, or the live-row sequence's prefix). */
   readonly head: string
   /**
@@ -9551,7 +9540,7 @@ const RESUME_NOT_FOUND_SPAWN_WHAT = 'fresh spawn after ErrSpawnNotFound on resum
 /**
  * `resume`'s `ErrSpawnNotFound` row: the row is
  * gone (an operator's action, or `expire` removed it before `resume`'s
- * move), so one plain spawn of `cscb_<key>` from `site.params`
+ * move), so one plain spawn of `cscb_<key>` from `site.config`
  * (`buildSpawnParams`, no reuse flag) through the one plain-spawn
  * outcome handler (`plainSpawnOutcomeAt`); agent-director's pre-spawn scan
  * runs inside it (HO rev 15). No spawn-failure notice is posted for the
@@ -9567,13 +9556,13 @@ const RESUME_NOT_FOUND_SPAWN_WHAT = 'fresh spawn after ErrSpawnNotFound on resum
  * (`site.marksDirectoryCounted`). Never throws.
  */
 async function plainSpawnAfterResumeNotFound<R>(site: ResumeSite<R>): Promise<SpawnPersonaResult | R> {
-  const { persona, isStartup, ref, lastRead, head, params } = site
+  const { persona, isStartup, ref, lastRead, head, config } = site
   console.error(resumeNotFoundSpawnLine(head, ref))
   return plainSpawnOutcomeAt<R>({
     persona,
     isStartup,
     ref,
-    params,
+    config,
     what: RESUME_NOT_FOUND_SPAWN_WHAT,
     lastRead,
     marksDirectoryCounted: site.marksDirectoryCounted,
@@ -11098,7 +11087,7 @@ export function inspectPersonaUpgrade(
 // lines, which `launchCallWithWindow` logs at the call's two recorded ends.
 // Its `stateDir` (the production preparer's) is the one directory spawns name
 // the Persona Prompt File under (`promptStateDir`).
-export type SystemPromptPreparer = ((persona: Persona) => readonly string[]) & { readonly stateDir?: string }
+export type SystemPromptPreparer = ((persona: Persona, context?: LaunchPromptContext) => LaunchPromptPreparation) & { readonly stateDir?: string }
 let systemPromptPreparer: SystemPromptPreparer | undefined
 export function setSystemPromptPreparer(prepare: SystemPromptPreparer | undefined): void {
   systemPromptPreparer = prepare
@@ -11110,6 +11099,10 @@ function promptStateDir(): string {
 class SystemPromptPreparationError extends Error {}
 function promptFailureResult(key: string, err: unknown): SpawnPersonaResult | undefined {
   if (err instanceof PersonaEligibilityChanged) return { key, action: 'deferred' }
+  if (err instanceof LaunchConfigDirPreparationError) {
+    deferLaunchForConfigDir(err.persona, err.failure)
+    return deferredResult(err.persona, err.failure)
+  }
   if (!(err instanceof SystemPromptPreparationError)) return undefined
   return { key, action: SPAWN_ACTION_RETRYING }
 }
@@ -11315,17 +11308,23 @@ export function isCscbOwnLaunch(key: string, launchStart: unknown): boolean {
 async function launchCallWithWindow<T>(
   persona: Persona,
   verb: 'spawn' | 'resume',
-  call: (client: Client) => Promise<T>,
+  call: (client: Client, preparation: LaunchPromptPreparation, folder?: ConfigDirCheckResult) => Promise<T>,
 ): Promise<T> {
   const { key } = persona
   if (!isSupportedPersona(persona) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
-  let promptWarnings: readonly string[] = []
+  let promptWarnings: LaunchPromptPreparation = []
   try {
-    promptWarnings = systemPromptPreparer?.(persona) ?? []
+    promptWarnings = systemPromptPreparer?.(persona, { verb }) ?? []
+    if (verb === 'spawn' && agentProfileFor(persona.agent).prepareLaunchPromptText && promptWarnings.personaPromptText === undefined) {
+      throw new Error('Launch requires prepared persona prompt text')
+    }
   } catch (err) {
     reportSystemPromptFailureAtSite(key, err)
     throw new SystemPromptPreparationError('system-prompt-unwritable')
   }
+  // Recheck after preparation, before a window or AD budget is consumed.
+  const folder = verb === 'spawn' ? checkLaunchConfigDir(persona) : undefined
+  if (folder && !folder.ok) throw new LaunchConfigDirPreparationError(persona, folder)
   const logPromptWarnings = (): void => {
     for (const line of promptWarnings) console.error(line)
   }
@@ -11338,7 +11337,7 @@ async function launchCallWithWindow<T>(
   launchCallWindows.set(key, started)
   let result: T
   try {
-    result = await withSpawnDetection(key, persona.working_directory, verb, call)
+    result = await withSpawnDetection(key, persona.working_directory, verb, client => call(client, promptWarnings, folder))
   } catch (err) {
     tellForcedLaunchObserver(key, { threw: true, error: err })
     if (isLaunchTimeoutError(err, verb)) {
@@ -11631,11 +11630,10 @@ export async function spawnForPersona(
     return { key, action: 'no-op' }
   }
 
-  const configDirLabel = configDirLabelValue(configDir.realPath, spawnHomeDir())
   endPromptRowDeferral(key)
   // the ladder is a launch attempt; joiners get its result, `retrying` included.
   const launch = runInAttempt(key, 'launch', async (attempt) =>
-    retryingWhenArmed(await runPersonaLadder(persona, config, isStartup, ref, configDirLabel, hooks, carriedIn), attempt),
+    retryingWhenArmed(await runPersonaLadder(persona, config, isStartup, ref, hooks, carriedIn), attempt),
   )
   inFlightLaunches.set(key, launch)
   try {
@@ -11747,12 +11745,10 @@ function runPersonaLadder(
   config: PersonaConfig,
   isStartup: boolean,
   ref: string,
-  configDirLabel: string,
   hooks: LaunchHooks | undefined,
   carriedDeadEvidence: CarriedDeadEvidence,
 ): Promise<SpawnPersonaResult> {
   const { key } = persona
-  const params = buildSpawnParams(persona, config, configDirLabel)
 
   // while the key is recorded its first launch is a
   // reuse spawn, never a plain spawn and never a `resume`; this launch
@@ -11765,7 +11761,6 @@ function runPersonaLadder(
     config,
     isStartup,
     ref,
-    params,
     hooks,
     reuseCollisionRerun: false,
     plainSpawnCollisionRerun: false,
@@ -11798,7 +11793,7 @@ function runPersonaLadder(
     persona,
     isStartup,
     ref,
-    params,
+    config,
     what: 'spawn',
     lastRead: NOTHING_READ,
     spawnedLine: (r) => `[slack] spawnForPersona: spawned ${ref} instanceId=${r.instance_id}`,
@@ -11910,7 +11905,7 @@ function retiredKeyAtCollision(
  * as that one re-run (`retiredKeyFirstLaunch`). Never throws.
  */
 async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
-  const { persona, config, isStartup, ref, params, hooks } = run
+  const { persona, config, isStartup, ref, hooks } = run
   const { key } = persona
   // Collision-handling: get-then-act ---
   // the collision `get` is the shared own-row read. A read
@@ -11948,7 +11943,7 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
         persona,
         isStartup,
         ref,
-        params,
+        config,
         what: LADDER_RETRY_SPAWN_WHAT,
         lastRead: LATCH_ROW_STATE_NO_ROW,
         spawnedLine: (r) => `[slack] spawnForPersona: retry-spawn succeeded for ${ref} instanceId=${r.instance_id}`,
@@ -12222,20 +12217,14 @@ export async function reuseSpawnForPersona(
     deferLaunchForConfigDir(persona, configDir)
     return deferredResult(persona, configDir)
   }
-  const configDirLabel = configDirLabelValue(configDir.realPath, spawnHomeDir())
-  // one derivation of the parameters; only the flag is added.
-  // `reuse_finished` is the client's own `SpawnParams` field, which the
-  // 0.11.0 client emits as `--reuse-finished` for `reuse_finished: true` (its
-  // spawn flag builder, `pkg/ts-bun-client/src/internal/argv.ts` at
-  // agent-director tag `v0.11.0`, as read from its packed client).
-  const params: SpawnParams = { ...buildSpawnParams(persona, config, configDirLabel), reuse_finished: true }
   let launched: SpawnResult
   // the reading and record generation the launch attempt
   // started under (read now when the caller gave none); a key recorded since
   // gets no mark at the reuse's success (`reuseSuccessAction`).
   const retiredAtStart = options.retiredAtStart ?? retiredKeyAttemptStartOf(key)
   try {
-    launched = await launchCallWithWindow(persona, 'spawn', (client) => client.spawn(params))
+    launched = await launchCallWithWindow(persona, 'spawn', (client, preparation, folder) =>
+      spawnPreparedPersona(client, persona, config, preparation, folder, true))
   } catch (err) {
     const promptFailure = promptFailureResult(key, err)
     if (promptFailure) return promptFailure
@@ -13203,12 +13192,10 @@ async function sequenceLaunchAttempt(
     console.error(`[slack] dry-run: skipping the live-row sequence's ${request.kind} for ${ref}`)
     return { key, action: 'no-op' }
   }
-  // The plain spawn's parameters, for the spawn after `resume`'s `ErrSpawnNotFound`.
-  const params = buildSpawnParams(persona, config, configDirLabelValue(configDir.realPath, spawnHomeDir()))
   endPromptRowDeferral(key)
   // the launch is a launch attempt for the persona.
   const result = await runInAttempt(key, 'launch', async (attempt) => {
-    const called = await sequenceLaunchCall(persona, config, request, ref, params)
+    const called = await sequenceLaunchCall(persona, config, request, ref)
     return called.action === LIVE_ROW_OUTCOME_NOT_LAUNCHED ? called : retryingWhenArmed(called, attempt)
   })
   if (result.action !== LIVE_ROW_OUTCOME_NOT_LAUNCHED) countLaunchOutsideRestartWork(key, ref, result, LIVE_ROW_SEQUENCE_LOG_PREFIX)
@@ -13248,16 +13235,14 @@ function countLaunchOutsideRestartWork(key: string, ref: string, result: SpawnPe
 
 /**
  * The sequence launch's call: the `resume` leg through the one `resume`
- * outcome handler (`resumeAtSite`), or the reuse. `params`
- * is the plain spawn's (`buildSpawnParams`), for the spawn after `resume`'s
- * `ErrSpawnNotFound`. Never throws.
+ * outcome handler (`resumeAtSite`), or the reuse. A fallback spawn uses the
+ * same persona/configuration and a new preparation. Never throws.
  */
 async function sequenceLaunchCall(
   persona: Persona,
   config: PersonaConfig,
   request: LiveRowSequenceLaunchRequest,
   ref: string,
-  params: SpawnParams,
 ): Promise<LiveRowSequenceLaunchEntryResult> {
   const { key } = persona
   if (request.kind === LIVE_ROW_LAUNCH_REUSE) return sequenceReuse(persona, config, request.lastRead, request.retiredAtStart)
@@ -13272,7 +13257,7 @@ async function sequenceLaunchCall(
     isStartup: false,
     ref,
     lastRead: request.lastRead,
-    params,
+    config,
     head: LIVE_ROW_SEQUENCE_LOG_PREFIX,
     marksDirectoryCounted: true,
     noTranscript: async (err) => {
@@ -17606,9 +17591,8 @@ async function latchRecheckLaunch(
     console.error(latchRecheckConfigDirLine(ref, call))
     return 'config-dir-unresolvable'
   }
-  const params = buildSpawnParams(persona, config, configDirLabelValue(configDir.realPath, spawnHomeDir()))
   endPromptRowDeferral(key)
-  const launch = runInAttempt(key, 'launch', () => latchRecheckLaunchCall(call, found, ref, params, lastRead, deps.latch))
+  const launch = runInAttempt(key, 'launch', () => latchRecheckLaunchCall(call, found, ref, lastRead, deps.latch))
   inFlightLaunches.set(key, launch)
   try {
     const result = await launch
@@ -17659,7 +17643,6 @@ async function latchRecheckLaunchCall(
   call: LatchRecheckCall,
   found: { readonly persona: Persona; readonly config: PersonaConfig },
   ref: string,
-  params: SpawnParams,
   lastRead: LatchRowState,
   latch: Pick<ConflictLatch, 'addSetObserver'>,
 ): Promise<SpawnPersonaResult> {
@@ -17674,7 +17657,7 @@ async function latchRecheckLaunchCall(
       persona,
       isStartup: false,
       ref,
-      params,
+      config,
       what: LATCH_RECHECK_PLAIN_SPAWN_WHAT,
       lastRead,
       marksDirectoryCounted: true,
@@ -17728,7 +17711,7 @@ async function latchRecheckLaunchCall(
     isStartup: false,
     ref,
     lastRead,
-    params,
+    config,
     head: LATCH_RECHECK_RESUME_HEAD,
     marksDirectoryCounted: true,
     noTranscript: async (err) => {
@@ -18610,7 +18593,7 @@ function forcedLaunchCollided(key: string, ref: string, what: string): SpawnPers
 
 /**
  * One forced launch of persona `persona` (`what` names it in the lines),
- * made by `call` with its reference and the `config_dir` label value, as
+ * made by `call` with its reference, as
  * every launch outside the restart work is made (`latchRecheckLaunch`,
  * `sequenceLaunchAttempt`), with no gate that would decide against it: a
  * launch already in flight for the persona in this process is joined, with
@@ -18630,7 +18613,7 @@ function forcedLaunchCollided(key: string, ref: string, what: string): SpawnPers
 async function runForcedLaunch(
   persona: Persona,
   what: string,
-  call: (ref: string, configDirLabel: string) => Promise<SpawnPersonaResult>,
+  call: (ref: string) => Promise<SpawnPersonaResult>,
 ): Promise<ForcedLaunchOutcome> {
   const { key } = persona
   const ref = personaRef(persona)
@@ -18652,7 +18635,6 @@ async function runForcedLaunch(
     const skipped: SpawnPersonaResult = { key, action: 'no-op' }
     return { called: false, result: skipped, counted: false, latched: latchedAfter(skipped) }
   }
-  const configDirLabel = configDirLabelValue(configDir.realPath, spawnHomeDir())
   endPromptRowDeferral(key)
   const seen: { settled?: ForcedLaunchSettled } = {}
   const observer = (settled: ForcedLaunchSettled): void => {
@@ -18660,7 +18642,7 @@ async function runForcedLaunch(
   }
   forcedLaunchObservers.set(key, observer)
   console.error(`${FORCED_LAUNCH_LOG_PREFIX} ${what} of ${ref} — no row state decides it (a test seam for tests/integration/fixtures/fmk-driver.ts)`)
-  const launch = runInAttempt(key, 'launch', async (attempt) => retryingWhenArmed(await call(ref, configDirLabel), attempt))
+  const launch = runInAttempt(key, 'launch', async (attempt) => retryingWhenArmed(await call(ref), attempt))
   inFlightLaunches.set(key, launch)
   let result: SpawnPersonaResult
   let counted: boolean
@@ -18718,14 +18700,13 @@ async function runForcedLaunch(
  */
 export function _forceResumeForPersona(persona: Persona, config: PersonaConfig): Promise<ForcedLaunchOutcome> {
   const { key } = persona
-  return runForcedLaunch(persona, FORCED_RESUME_WHAT, (ref, configDirLabel) => {
-    const params = buildSpawnParams(persona, config, configDirLabel)
+  return runForcedLaunch(persona, FORCED_RESUME_WHAT, (ref) => {
     return resumeAtSite<SpawnPersonaResult>({
       persona,
       isStartup: false,
       ref,
       lastRead: NOTHING_READ,
-      params,
+      config,
       head: FORCED_LAUNCH_LOG_PREFIX,
       marksDirectoryCounted: true,
       noTranscript: async (err) => {

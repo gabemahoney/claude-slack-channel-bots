@@ -500,6 +500,22 @@ export function productionAdSettingsHome(): string {
   return home
 }
 
+/** An uncached, silent read for one actual spawn; timing-reader state is unrelated. */
+export function readAdDisableAskUser(
+  deps: Partial<Pick<AdSettingsReaderDeps, 'home' | 'fs'>> = {},
+): boolean {
+  try {
+    const home = (deps.home ?? productionAdSettingsHome)()
+    if (!home || !isAbsolute(home)) return false
+    const bytes = readPersonaConfigBytes(join(home, AD_SETTINGS_RELATIVE_PATH), deps.fs, { uncapped: false })
+    const root = parse(UTF8_DECODER.decode(bytes), { integersAsBigInt: true, useLegacyDate: true })
+    const defaults = ownValue(root, 'defaults')
+    return isTomlTable(defaults) && ownValue(defaults, 'disable_ask_user') === true
+  } catch {
+    return false
+  }
+}
+
 /** Build a reader over injected dependencies. Reads nothing until `read()`. */
 export function createAdSettingsReader(deps: AdSettingsReaderDeps): AdSettingsReader {
   let inEffect: AdSettingsInEffect = DEFAULT_AD_SETTINGS_IN_EFFECT

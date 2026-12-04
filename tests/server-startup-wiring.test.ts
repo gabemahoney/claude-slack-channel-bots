@@ -5535,14 +5535,15 @@ describe('server.ts\'s file guard refuses every persona credentials file (sectio
       ['src/config.ts', /\bexport\s+function\s+credentialsFilesToProtect\s*\(/, '{ uncapped: true }'],
       ['src/retired-keys.ts', /\bexport\s+function\s+loadRetiredKeyStore\s*\(/, '{ uncapped: true }'],
       ['src/ad-settings.ts', /\bfunction\s+readAdSettingsFile\s*\(/, '{ uncapped: false }'],
+      ['src/ad-settings.ts', /\bexport\s+function\s+readAdDisableAskUser\s*\(/, '{ uncapped: false }'],
       ['src/legacy-reply-hook-cleanup.ts', /\bexport\s+function\s+removeLegacyReplyHooks\s*\(/, '{ uncapped: false }'],
     ]
     const sitePaths = POLICY_SITES.map(([path]) => path)
-    // config.ts declares the option; elsewhere it appears only at its permitted call.
+    // config.ts declares the option; elsewhere each named site permits one occurrence.
     const namesOutsideCalls = files
       .filter(([path]) => path !== 'src/config.ts')
       .map(([path, code]) => [path, indicesOf(/\buncapped\b/g, code).length] as const)
-      .filter(([path, count]) => count > (sitePaths.includes(path) ? 1 : 0))
+      .filter(([path, count]) => count > sitePaths.filter((sitePath) => sitePath === path).length)
     expect(namesOutsideCalls).toEqual([])
 
     const withOptions = files.flatMap(([path, code]) =>
@@ -5551,12 +5552,16 @@ describe('server.ts\'s file guard refuses every persona credentials file (sectio
         .filter((call) => call.args.length > 2),
     )
     expect(withOptions.map((c) => [c.path, c.args[2]]).sort()).toEqual(POLICY_SITES.map(([path, , policy]) => [path, policy]).sort())
-    for (const [path, fnRe] of POLICY_SITES) {
-      const { code, at } = withOptions.find((c) => c.path === path)!
+    for (const [path, fnRe, policy] of POLICY_SITES) {
+      const code = files.find(([filePath]) => filePath === path)![1]
       const fn = code.search(fnRe)
       expect([path, fn]).not.toEqual([path, -1])
       const [bodyStart, bodyEnd] = balancedAfter(code, balancedAfter(code, fn, '(', ')')[1], '{', '}')
+      const siteCalls = withOptions.filter((c) => c.path === path && c.at > bodyStart && c.at < bodyEnd)
+      expect(siteCalls).toHaveLength(1)
+      const { at, args } = siteCalls[0]!
       expect([path, at > bodyStart && at < bodyEnd]).toEqual([path, true])
+      expect(args[2]).toBe(policy)
     }
   })
 })

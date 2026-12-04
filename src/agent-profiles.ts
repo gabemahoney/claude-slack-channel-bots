@@ -1,7 +1,39 @@
+import { buildClaudeLaunchArgs, memoryReadAllowRuleForFolder, type ClaudeLaunchArgsInput } from './claude-launch-args.ts'
+import { buildCodexAgentArgs, selectDeveloperInstructionsText } from './codex-launch-args.ts'
+import { BOT_MCP_URL_LABEL_PREFIX, botMcpUrlLabelValue } from './bot-mcp-url.ts'
+
+export interface SpawnEnvironmentPolicy {
+  managedChannel: boolean
+  promptSuggestionsOff: boolean
+  autoUpdaterOff: boolean
+  feedbackSurveyOff: boolean
+}
+
+export interface LaunchOverridesContext extends ClaudeLaunchArgsInput {
+  key: string
+  mcpServerName: string
+  mcpUrl: string
+  personaPromptText?: string
+  disableAskUser?: boolean
+  extraEnv: Record<string, string>
+}
+
+export interface LaunchOverrides {
+  agent_args: string[]
+  extra_env: Record<string, string>
+  allow?: string[]
+  extraStartLabels: string[]
+}
+
 /** Agent-specific declarations and pure decisions. No I/O or lifecycle state. */
-interface AgentProfile {
+export interface AgentProfile {
   agent: string
   templateName: string
+  templatePermissions: { allowReply: boolean; deny: readonly string[] }
+  spawnEnvironment: SpawnEnvironmentPolicy
+  readsDisableAskUserAtSpawn: boolean
+  prepareLaunchPromptText?: typeof selectDeveloperInstructionsText
+  buildLaunchOverrides: (context: LaunchOverridesContext) => LaunchOverrides
   maintenance: { retiredStopHookCleanup: boolean; memoryReadRule: boolean }
   mcpUrlChangeStartsNewConversation: boolean
   agentFolder: {
@@ -28,6 +60,18 @@ const modelRule = {
 export const CLAUDE_PROFILE = {
   agent: 'claude',
   templateName: 'slack-channel-bot',
+  templatePermissions: { allowReply: true, deny: ['AskUserQuestion'] },
+  spawnEnvironment: { managedChannel: true, promptSuggestionsOff: true, autoUpdaterOff: true, feedbackSurveyOff: true },
+  readsDisableAskUserAtSpawn: false,
+  prepareLaunchPromptText: undefined,
+  buildLaunchOverrides(context: LaunchOverridesContext): LaunchOverrides {
+    return {
+      extra_env: context.extraEnv,
+      agent_args: buildClaudeLaunchArgs(context),
+      allow: [memoryReadAllowRuleForFolder(context.lexicalAgentFolder)],
+      extraStartLabels: [],
+    }
+  },
   maintenance: { retiredStopHookCleanup: true, memoryReadRule: true },
   mcpUrlChangeStartsNewConversation: false,
   agentFolder: {
@@ -41,6 +85,19 @@ export const CLAUDE_PROFILE = {
 export const CODEX_PROFILE = {
   agent: 'codex',
   templateName: 'slack-channel-bot-codex',
+  templatePermissions: { allowReply: false, deny: [] },
+  spawnEnvironment: { managedChannel: false, promptSuggestionsOff: false, autoUpdaterOff: false, feedbackSurveyOff: false },
+  readsDisableAskUserAtSpawn: true,
+  prepareLaunchPromptText: selectDeveloperInstructionsText,
+  buildLaunchOverrides(context: LaunchOverridesContext): LaunchOverrides {
+    if (context.personaPromptText === undefined) throw new Error('Launch requires prepared persona prompt text')
+    return {
+      agent_args: buildCodexAgentArgs({ ...context, personaPromptText: context.personaPromptText }),
+      extra_env: context.extraEnv,
+      extraStartLabels: this.mcpUrlChangeStartsNewConversation
+        ? [`${BOT_MCP_URL_LABEL_PREFIX}${botMcpUrlLabelValue(context.mcpUrl)}`] : [],
+    }
+  },
   maintenance: { retiredStopHookCleanup: false, memoryReadRule: false },
   mcpUrlChangeStartsNewConversation: true,
   agentFolder: {

@@ -1,5 +1,6 @@
 import { setPersonaEligibilityQuery, OWN_ROW_READ_SKIPPED, OWN_ROW_STATUS_SKIPPED } from '../src/session-manager.ts'
 import { isSupportedPersona } from '../src/config.ts'
+import { CLAUDE_PROFILE } from '../src/agent-profiles.ts'
 import { refusePersona } from './test-helpers/persona-config.ts'
 import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
@@ -1671,7 +1672,7 @@ describe('compareRowToPersona', () => {
   ])('row cwd %s → cwdMatches=%p', (_label, expected, build) => {
     const f = compareFixture()
     const { rowCwd, personaWork } = build(f)
-    const persona = { working_directory: personaWork, claude_config_dir: f.config }
+    const persona = { agent: CLAUDE_PROFILE.agent, working_directory: personaWork, claude_config_dir: f.config }
     const row = { cwd: rowCwd, labels: { config_dir: personaConfigDirLabelValue(f.config, f.home) } }
     expect(compareRowToPersona(row, persona, f.home).cwdMatches).toBe(expected)
   })
@@ -1704,7 +1705,7 @@ describe('compareRowToPersona', () => {
     const { label, configDir } = build(f)
     const labels: Record<string, string> = { service: 'cscb', persona: 'C' }
     if (label !== undefined) labels['config_dir'] = label
-    const result = compareRowToPersona({ cwd: f.work, labels }, { working_directory: f.work, claude_config_dir: configDir }, f.home)
+    const result = compareRowToPersona({ cwd: f.work, labels }, { agent: CLAUDE_PROFILE.agent, working_directory: f.work, claude_config_dir: configDir }, f.home)
     expect(result.configDirMatches).toBe(expected)
     expect(result.configDirLabel).toBe(label)
     // The expected label is the one a spawn of the persona writes.
@@ -1735,7 +1736,7 @@ describe('compareRowToPersona', () => {
     ['an earlier release\'s row against a persona with both', { model: 'Echidna', effort: 'medium' }, {}, [MODEL_LABEL_KEY, EFFORT_LABEL_KEY]],
   ])('Start Values: %s; the other fields as for the same row and persona with no Start Values', (_label, personaValues, rowValues, expected) => {
     const f = compareFixture()
-    const persona = { working_directory: f.work, claude_config_dir: f.config }
+    const persona = { agent: CLAUDE_PROFILE.agent, working_directory: f.work, claude_config_dir: f.config }
     const labels = { service: 'cscb', persona: 'C', tag_prompt: '1', config_dir: personaConfigDirLabelValue(f.config, f.home) }
 
     const result = compareRowToPersona({ cwd: f.work, labels: { ...labels, ...startLabelsOf(rowValues) } }, { ...persona, ...personaValues }, f.home)
@@ -1759,7 +1760,7 @@ describe('compareRowToPersona', () => {
       labels: { service: 'cscb', persona: 'C', tag_prompt: '1', config_dir: personaConfigDirLabelValue(f.config, f.home), ...startLabelsOf(labelValues) },
       agent_args: [`${MODEL_ARG_PREFIX}${argValues.model}`, `${EFFORT_ARG_PREFIX}${argValues.effort}`],
     }
-    const persona = { working_directory: f.work, claude_config_dir: f.config, model: 'Okapi', effort: 'high' as const }
+    const persona = { agent: CLAUDE_PROFILE.agent, working_directory: f.work, claude_config_dir: f.config, model: 'Okapi', effort: 'high' as const }
     expect(compareRowToPersona(row, persona, f.home).startValuesDiffering).toEqual(expected)
   })
 })
@@ -6160,7 +6161,7 @@ describe('compareRowToPersona and personaConfigDirLabelValue with an unresolvabl
     // The label the lexical fallback would have computed and matched.
     const row = { cwd: work, labels: { tag_prompt: '1', service: 'cscb', persona: 'C', config_dir: configDirLabelValue(configDir) } }
 
-    const result = compareRowToPersona(row, { working_directory: work, claude_config_dir: configDir }, home, undefined, fs)
+    const result = compareRowToPersona(row, { agent: CLAUDE_PROFILE.agent, working_directory: work, claude_config_dir: configDir }, home, undefined, fs)
 
     expect(result).toEqual({
       cwdMatches: true,
@@ -6190,7 +6191,7 @@ describe('compareRowToPersona and personaConfigDirLabelValue with an unresolvabl
     const notYet = join(fixtureDir, 'not-created', 'claude')
     for (const configDir of [existing, notYet]) {
       const label = personaConfigDirLabelValue(configDir, home)
-      const persona = { working_directory: work, claude_config_dir: configDir }
+      const persona = { agent: CLAUDE_PROFILE.agent, working_directory: work, claude_config_dir: configDir }
       const matching = compareRowToPersona({ cwd: work, labels: { config_dir: label } }, persona, home)
       expect(matching).toMatchObject({ configDirResolved: true, configDirMatches: true, expectedConfigDirLabel: label })
       const stale = compareRowToPersona({ cwd: work, labels: { config_dir: 'aaaaaaaaaaaa' } }, persona, home)
@@ -10841,15 +10842,21 @@ describe('whenLaunchSettled: waits for the key\'s launch in flight, never reject
   test('a launch whose promise rejects: the wait still resolves (never rejects), and a failed spawn settles it too', async () => {
     const cfg = makeStandInPersonaConfig({ k: { working_directory: '/x/k' } }, fixtureDir)
     captureStartupErrors()
-    const held = holdSpawns(installStub({}))
-    // A config whose spawn parameters cannot be built: the ladder itself rejects.
-    const broken = Object.defineProperty({ ...cfg }, 'cron_table_path', { get: () => { throw new Error('unreadable') } })
+    installStub({
+      spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
+      getResult: personaRow(cfg, 'k', { state: 'ended' }),
+    })
+    // Fault the ladder's configuration read outside the actual launch call's
+    // error handler, so this still exercises a rejected in-flight promise.
+    const broken = Object.defineProperty({ ...cfg }, 'resume_enabled', { get: () => { throw new Error('unreadable') } })
 
     await withCapturedErr(async () => {
       const rejected = spawnForPersona(personaOf(cfg, 'k'), broken).catch((err: unknown) => err)
+      expect(isLaunchInFlight('k')).toBe(true)
       await expect(whenLaunchSettled('k')).resolves.toBeUndefined()
       expect(await rejected).toBeInstanceOf(Error)
 
+      const held = holdSpawns(installStub({}))
       const failing = spawnForPersona(personaOf(cfg, 'k'), cfg)
       await held.entered('cscb_k')
       const waitK = whenLaunchSettled('k')

@@ -6,6 +6,11 @@ test('registered Agents retain their launch identities and profile declarations'
   expect(CLAUDE_PROFILE).toEqual({
     agent: 'claude',
     templateName: 'slack-channel-bot',
+    templatePermissions: { allowReply: true, deny: ['AskUserQuestion'] },
+    spawnEnvironment: { managedChannel: true, promptSuggestionsOff: true, autoUpdaterOff: true, feedbackSurveyOff: true },
+    readsDisableAskUserAtSpawn: false,
+    prepareLaunchPromptText: undefined,
+    buildLaunchOverrides: expect.any(Function),
     maintenance: { retiredStopHookCleanup: true, memoryReadRule: true },
     mcpUrlChangeStartsNewConversation: false,
     agentFolder: {
@@ -18,6 +23,11 @@ test('registered Agents retain their launch identities and profile declarations'
   expect(CODEX_PROFILE).toEqual({
     agent: 'codex',
     templateName: 'slack-channel-bot-codex',
+    templatePermissions: { allowReply: false, deny: [] },
+    spawnEnvironment: { managedChannel: false, promptSuggestionsOff: false, autoUpdaterOff: false, feedbackSurveyOff: false },
+    readsDisableAskUserAtSpawn: true,
+    prepareLaunchPromptText: expect.any(Function),
+    buildLaunchOverrides: expect.any(Function),
     maintenance: { retiredStopHookCleanup: false, memoryReadRule: false },
     mcpUrlChangeStartsNewConversation: true,
     agentFolder: {
