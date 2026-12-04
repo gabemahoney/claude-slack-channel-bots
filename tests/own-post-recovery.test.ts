@@ -19,6 +19,10 @@ import { membershipPage, SHARED_CHANNEL_IDS } from './test-helpers/shared-channe
 import { makeChannelMessage, makeDeferredWebApiCall, makeDm, makeMembershipEvent, makeOwnFileShare, makePagedThread, mentionText, slackFileId, stubOpenedDmId, type PagedMessageSpec, type SlackEvent, type WebApiOutcome } from './test-helpers/slack-stub.ts'
 import { readThreads, threadFsControls, threadPath, THREAD_ROOTS } from './test-helpers/thread-memory.ts'
 
+// Real journal fsyncs across multiple starts took 6.36 s under host contention.
+// Keep a bounded hang backstop with roughly 3x that observed cost.
+const RECOVERY_CASE_TIMEOUT_MS = 20_000
+
 const channel = SHARED_CHANNEL_IDS.primary
 // Slack timestamps in the fake clock's first minute, including after restart.
 const root = '10.000001', otherRoot = '10.000002'
@@ -203,7 +207,7 @@ describe.each(['strict', 'open'] as const)('%s own-post crash recovery', mode =>
     expect(lookups(again)).toHaveLength(0)
     expectDeliveries(again, [[original, 'mention'], [next, 'thread']])
     expectLoss(again)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test.each([0, 2])('crash before confirmation: %i matches close once without selecting a reply', async count => {
     setup(mode)
@@ -225,7 +229,7 @@ describe.each(['strict', 'open'] as const)('%s own-post crash recovery', mode =>
     const again = await start()
     expect(view(again)).toBe('not-joined'); expect(lookups(again)).toHaveLength(0); expectLoss(again)
     expectDeliveries(again)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test.each([false, true])('confirmed post with refused append; already joined by mention = %s', async mentioned => {
     setup(mode)
@@ -258,7 +262,7 @@ describe.each(['strict', 'open'] as const)('%s own-post crash recovery', mode =>
     const next = await intake(recovered, root)
     expectDeliveries(recovered, [...accepted, [next, 'thread']])
     expectLoss(recovered)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test('hung live lookup times out while intake, replies and the other persona continue', async () => {
     setup(mode)
@@ -288,7 +292,7 @@ describe.each(['strict', 'open'] as const)('%s own-post crash recovery', mode =>
     expect(readFileSync(threadPath(h.stateDir))).toEqual(before)
     expect(outcomes()).toHaveLength(1); expectLoss(run)
     expectDeliveries(run, [[mention, 'mention'], [next, 'thread']], [[sibling, 'thread']])
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test.each(['recovered', 'live'] as const)('unreadable journal: %s intent waits; read-time end precedes a delayed resolution save', async origin => {
     setup(mode)
@@ -344,7 +348,7 @@ describe.each(['strict', 'open'] as const)('%s own-post crash recovery', mode =>
     const next = await intake(run, root)
     expectDeliveries(run, [[mention, 'mention'], [held, 'thread'], [next, 'thread']])
     expect(outcomes()).toHaveLength(1); expectLoss(run)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test('stamp changed away and back before restart closes the intent without a lookup', async () => {
     setup(mode)
@@ -358,7 +362,7 @@ describe.each(['strict', 'open'] as const)('%s own-post crash recovery', mode =>
     expect(outcomes().map(o => o.outcome)).toEqual(['none']); expectLoss(run)
     await intake(run, root)
     expectDeliveries(run)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test('a stale in-flight answer cannot restore the forgotten thread', async () => {
     setup(mode)
@@ -373,7 +377,7 @@ describe.each(['strict', 'open'] as const)('%s own-post crash recovery', mode =>
     late.settle(); await flush(run)
     expect(view(run)).toBe('not-joined'); expect(lookups(run)).toHaveLength(1); expectLoss(run)
     await intake(run, root); expectDeliveries(run)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test.each(['not_in_channel', 'thread_not_found'] as const)('permanent %s answer closes the post once', async error => {
     setup(mode)
@@ -384,7 +388,7 @@ describe.each(['strict', 'open'] as const)('%s own-post crash recovery', mode =>
     expect(view(run)).toBe('not-joined'); expect(lookups(run)).toHaveLength(1)
     expectLoss(run, parent ? undefined : error)
     expectDeliveries(run)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test('teardown and bring-up cancel an old attempt and recover once from disk', async () => {
     setup(mode)
@@ -406,7 +410,7 @@ describe.each(['strict', 'open'] as const)('%s own-post crash recovery', mode =>
     expectDeliveries(run)
     const next = await intake(run, root)
     expectDeliveries(run, [[next, 'thread']])
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test('removal cancels one hung lookup without delaying the other persona', async () => {
     setup(mode)
@@ -482,7 +486,7 @@ describe.each(['strict', 'open'] as const)('%s own-post crash recovery', mode =>
     expectLoss(run); expectLoss(run, undefined, [], 'bravo')
     const next = await intake(run, root, false, 'bravo')
     expectDeliveries(run, [], [[next, 'thread']])
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test('shutdown completes with a hung lookup and leaves no timer or late append', async () => {
     setup(mode)
@@ -497,7 +501,7 @@ describe.each(['strict', 'open'] as const)('%s own-post crash recovery', mode =>
     late.settle(); await run.clock.advance(THREAD_MEMORY_LOOKUP_DEADLINE_MS + THREAD_MEMORY_RETRY_MIN_MS)
     expect(readFileSync(threadPath(h.stateDir))).toEqual(bytes)
     expect(lookups(run)).toHaveLength(1); expect(run.slackPosts()).toHaveLength(posts); expectLoss(run)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test('dry run writes no Thread Memory journal and performs no lookup, even for a file reply', async () => {
     setup(mode)
@@ -513,7 +517,7 @@ describe.each(['strict', 'open'] as const)('%s own-post crash recovery', mode =>
     expect(run.ownPostLookupEvents).toHaveLength(0)
     await run.stop()
     expect(existsSync(threadPath(h.stateDir))).toBe(false); expectLoss(run)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test('dry run reads a surviving unknown intent without looking it up or changing its journal', async () => {
     setup(mode)
@@ -527,7 +531,7 @@ describe.each(['strict', 'open'] as const)('%s own-post crash recovery', mode =>
     await dry.stop()
     expect(readFileSync(threadPath(h.stateDir))).toEqual(bytes)
     expectLoss(dry)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 })
 
 // A file uploaded as a new channel message starts its own thread at P's own
@@ -608,7 +612,7 @@ describe.each(['strict', 'open'] as const)('%s upload threads', mode => {
     expect(readFileSync(threadPath(h.stateDir))).toEqual(bytes)
     expect(histories(run)).toHaveLength(1); expect(lookups(run)).toHaveLength(1)
     expectLoss(run)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test.each(['first', 'never'] as const)('an Event that comes %s leaves the share to one history read', async event => {
     setup(mode)
@@ -632,7 +636,7 @@ describe.each(['strict', 'open'] as const)('%s upload threads', mode => {
     await run.clock.advance(THREAD_MEMORY_LOOKUP_DEADLINE_MS + THREAD_MEMORY_RETRY_MAX_MS)
     expect(histories(run)).toHaveLength(1); expect(uploads(run)).toHaveLength(1)
     expectLoss(run)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test('crash while the upload awaits its thread: the restart lookup joins the share once', async () => {
     setup(mode)
@@ -663,7 +667,7 @@ describe.each(['strict', 'open'] as const)('%s upload threads', mode => {
     // The settled intent may be compacted; nothing is left to look up again.
     expect(again.ownPostJoins!.unknownOwnPosts('alpha')).toEqual([]); expect(uploadJoins()).toHaveLength(1)
     expectLoss(again)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test('a hung upload read holds up no delivery, reply or other persona', async () => {
     setup(mode)
@@ -693,7 +697,7 @@ describe.each(['strict', 'open'] as const)('%s upload threads', mode => {
     const reply2 = await intake(run, share)
     expectDeliveries(run, [[mention, 'mention'], [next, 'thread'], [reply2, 'thread']], [[siblingMention, 'mention'], [sibling, 'thread']])
     expect(uploadJoins()).toHaveLength(1); expectLoss(run)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test('teardown and bring-up cancel a hung upload read and settle it once from the journal', async () => {
     setup(mode)
@@ -718,7 +722,7 @@ describe.each(['strict', 'open'] as const)('%s upload threads', mode => {
     run.registerSession('alpha')
     const next = await intake(run, share)
     expectDeliveries(run, [[next, 'thread']])
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test('removal cancels a hung upload read: nothing is read, recorded or recreated for the removed persona', async () => {
     setup(mode)
@@ -745,7 +749,7 @@ describe.each(['strict', 'open'] as const)('%s upload threads', mode => {
     const sibling = await intake(run, THREAD_ROOTS.third, true, 'bravo')
     expectDeliveries(run, [], [[sibling, 'mention']])
     expectLoss(run)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test.each(['hung', 'spaced after a miss'] as const)('shutdown completes with an upload read %s and leaves no timer or late append', async read => {
     setup(mode)
@@ -767,7 +771,7 @@ describe.each(['strict', 'open'] as const)('%s upload threads', mode => {
     expect(readFileSync(threadPath(h.stateDir))).toEqual(bytes)
     expect(histories(run)).toHaveLength(1); expect(run.slackPosts()).toHaveLength(posts)
     expect(uploadOutcomes()).toEqual([]); expectLoss(run)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 })
 
 // Post Holds (SR-4.2): a reply in a thread P's own unanswered post could put P in
@@ -894,7 +898,7 @@ describe.each(['strict', 'open'] as const)('%s Post Holds end to end', mode => {
       expect(feedback(run, held.event)).toEqual({ received: 0, reactions: 0 })
     }
     expectHoldOutputsQuiet(run); expectLoss(run)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test('a reply in the new thread of P\'s held channel message is released when Slack names that thread; later replies there are delivered', async () => {
     holdSetup(mode)
@@ -914,7 +918,7 @@ describe.each(['strict', 'open'] as const)('%s Post Holds end to end', mode => {
     expect(item.accepted.via).toBe('thread'); expect(item.hold).toBeUndefined()
     await drain(run, [held.event, next])
     expectHoldOutputsQuiet(run); expectLoss(run)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test.each(['after', 'before'] as const)('a hold whose root P\'s unreadable journal could not show parks when its post lands elsewhere; k8 releases it once the journal is read (read %s the post lands)', async read => {
     holdSetup(mode)
@@ -956,7 +960,7 @@ describe.each(['strict', 'open'] as const)('%s Post Holds end to end', mode => {
     expect(feedback(run, held.event)).toEqual({ received: 1, reactions: 1 })
     await drain(run, [mention, held.event])
     expectHoldOutputsQuiet(run)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test.each(['unanswered', 'decided with its save refused', 'saved'] as const)('a crash during a Post Hold whose post is %s: the next start releases it at most once, as recovered work, before k8\'s start resolution and compaction', async state => {
     holdSetup(mode)
@@ -1013,7 +1017,7 @@ describe.each(['strict', 'open'] as const)('%s Post Holds end to end', mode => {
     expect(run.queued('alpha')).toHaveLength(items)
     await drain(run, [held.event])
     expectHoldOutputsQuiet(run)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test('a start whose Thread Memory is unreadable releases a crashed Post Hold and compacts it on its own; k8 resolves the Memory Hold once the journal reads', async () => {
     holdSetup(mode)
@@ -1058,7 +1062,7 @@ describe.each(['strict', 'open'] as const)('%s Post Holds end to end', mode => {
     expect(feedback(run, postHeld.event)).toEqual({ received: 1, reactions: 1 })
     await drain(run, [mention, postHeld.event, memoryHeld])
     expectHoldOutputsQuiet(run); expectLoss(run)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test.each(['a DM', 'a reply Thread Memory cannot judge yet'] as const)('a queue journal unreadable at start: %s that first loads it releases its crashed Post Hold as recovered work, and P\'s FIFO moves', async loading => {
     holdSetup(mode)
@@ -1101,7 +1105,7 @@ describe.each(['strict', 'open'] as const)('%s Post Holds end to end', mode => {
     expect(readQueue(h.stateDir).find(r => r.kind === 'accepted' && r.seq === held.seq)).toMatchObject({ via: 'thread', released_at: expect.any(Number) })
     await drain(run, [mention, held.event, loader])
     expectHoldOutputsQuiet(run); expectLoss(run)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test('a queue journal unreadable at start: in its loading turn k8 takes its crashed Memory Hold as recovered work, and the loading reply\'s own Memory Hold stays live', async () => {
     holdSetup(mode)
@@ -1127,7 +1131,7 @@ describe.each(['strict', 'open'] as const)('%s Post Holds end to end', mode => {
     expect([feedback(run, old), feedback(run, loader)]).toEqual([{ received: 1, reactions: 1 }, { received: 1, reactions: 1 }])
     await drain(run, [mention, old, loader])
     expectLoss(run)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test('a same-run bring-up releases an unresolved Post Hold as recovered work after its recovery; the old post\'s late answer does nothing', async () => {
     holdSetup(mode)
@@ -1152,7 +1156,7 @@ describe.each(['strict', 'open'] as const)('%s Post Holds end to end', mode => {
     expect(run.postHoldEvents).toHaveLength(1); expect(run.postHoldReleases).toHaveLength(1)
     await drain(run, [held.event])
     expectHoldOutputsQuiet(run); expectLoss(run)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test.each(['teardown', 'removal', 'shutdown'] as const)('%s cancels P\'s pending hold timer and drops its post\'s answer; another persona\'s hold still resolves', async how => {
     holdSetup(mode)
@@ -1183,7 +1187,7 @@ describe.each(['strict', 'open'] as const)('%s Post Holds end to end', mode => {
     expect(feedback(run, held.event)).toEqual({ received: 0, reactions: 0 })
     expect(run.postHoldReleases.filter(r => r.key === 'bravo')).toEqual(how === 'shutdown' ? [] : [{ key: 'bravo', seq: theirs.seq, mode: 'live' }])
     expectHoldOutputsQuiet(run)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 
   test.each(['confirmed in the reply\'s thread', 'unanswered'] as const)('after a routed leave of P\'s channel during a hold (t1.tad.5i AC-C08), its post %s resolves it within THREAD_REPLY_HOLD_MS of receipt, joining nothing', async answer => {
     holdSetup(mode)
@@ -1205,5 +1209,5 @@ describe.each(['strict', 'open'] as const)('%s Post Holds end to end', mode => {
     expect(view(run, root)).toBe('not-joined')
     expect(joins().filter(j => j.root === root)).toEqual([])
     expectHoldOutputsQuiet(run)
-  })
+  }, RECOVERY_CASE_TIMEOUT_MS)
 })
