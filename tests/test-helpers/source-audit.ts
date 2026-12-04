@@ -671,78 +671,187 @@ function envSplitArguments(text: string): ShellToken[] {
   return tokens
 }
 
-// These mode prefixes are unique against stdbuf's other long options, help and version.
-const STDBUF_MODE_OPTION = /^--(?:i|in|inp|inpu|input|o|ou|out|outp|outpu|output|e|er|err|erro|error)$/
+/** Trailing : requires an operand; ? permits an attached operand only. Include
+ * flags too, since they make long prefixes ambiguous. Tables checked against
+ * util-linux 2.37.2, coreutils 8.32 (env 9.5 adds argv0), findutils 4.8.0,
+ * sudo 1.9.9 src/parse_args.c and GNU time's upstream src/time.c. */
+const SU_LONG_OPTIONS = 'preserve-environment whitelist-environment: group: supp-group: login command: session-command: fast shell: pty help version'
+const WRAPPER_OPTIONS: Readonly<Record<string, readonly [string, string]>> = {
+  nohup: ['', 'help version'],
+  env: ['uCaS', 'ignore-environment null unset: chdir: argv0: split-string: block-signal? default-signal? ignore-signal? list-signal-handling debug help version'],
+  sudo: ['aughpCDTRtrUc', 'background preserve-env? edit set-home login remove-timestamp list preserve-groups shell other-user: validate askpass auth-type: bell close-from: login-class: chdir: group: help host: reset-timestamp non-interactive prompt: chroot: role: stdin command-timeout: type: user: version'],
+  command: ['', ''],
+  exec: ['a', ''],
+  time: ['fo', 'append format: output-file: portability quiet verbose help version'],
+  nice: ['n', 'adjustment: help version'],
+  timeout: ['sk', 'signal: kill-after: preserve-status foreground verbose help version'],
+  setsid: ['', 'ctty fork wait help version'],
+  stdbuf: ['ioe', 'input: output: error: help version'],
+  xargs: ['adEILnPs', 'null arg-file: delimiter: eof? replace? max-lines? max-args: max-procs: max-chars: process-slot-var: open-tty interactive no-run-if-empty show-limits verbose exit help version'],
+  builtin: ['', ''],
+  doas: ['auC', ''],
+  ionice: ['cnpPu', 'class: classdata: pid: pgid: uid: ignore help version'],
+  chrt: ['TPD', 'batch deadline fifo idle other rr reset-on-fork sched-runtime: sched-period: sched-deadline: all-tasks max pid verbose help version'],
+  taskset: ['', 'all-tasks pid cpu-list help version'],
+  flock: ['wE', 'shared exclusive unlock nonblocking nb timeout: wait: conflict-exit-code: close no-fork verbose help version'],
+  runuser: ['uwgGcs', 'user: ' + SU_LONG_OPTIONS],
+  su: ['wgGcs', SU_LONG_OPTIONS],
+}
 
-/** Required-operand options only: short options consume an attached suffix or
- * the next word; long options consume the next word unless '='-joined. */
-const WRAPPER_OPERANDS: Readonly<Record<string, readonly [string, RegExp]>> = {
-  nohup: ['', /^$/],
-  env: ['uCa', /^(?:--unset|--chdir|--argv0)$/],
-  sudo: ['ughpCDTRtrU', /^(?:--user|--group|--host|--prompt|--chdir|--chroot|--close-from|--command-timeout|--role|--type|--other-user)$/],
-  command: ['', /^$/],
-  exec: ['a', /^$/],
-  time: ['fo', /^(?:--format|--output)$/],
-  nice: ['n', /^--adjustment$/],
-  timeout: ['sk', /^(?:--signal|--kill-after)$/],
-  setsid: ['', /^$/],
-  stdbuf: ['ioe', STDBUF_MODE_OPTION],
-  xargs: ['adEILnPs', /^(?:--arg-file|--delimiter|--max-args|--max-procs|--max-chars|--process-slot-var)$/],
-  builtin: ['', /^$/],
-  doas: ['uC', /^$/],
+/** Exact names win, otherwise getopt requires a unique prefix. */
+function wrapperLongOption(wrapper: string, prefix: string): string | undefined {
+  const options = WRAPPER_OPTIONS[wrapper]![1].split(' ').filter(Boolean)
+  const name = (option: string): string => option.replace(/[:?]$/, '')
+  const exact = options.find(option => name(option) === prefix)
+  if (exact !== undefined) return exact
+  const matches = options.filter(option => name(option).startsWith(prefix))
+  return prefix && matches.length === 1 ? matches[0] : undefined
+}
+
+interface WrapperResult {
+  next: number
+  split?: ShellToken[]
+  script?: string
+}
+
+interface WrapperOption {
+  name: string
+  argument?: string
+}
+
+const WRAPPER_SHORT_FLAGS: Readonly<Record<string, string>> = {
+  ionice: 'cnpPtuhV', chrt: 'bdfiorRTPDampvhV', taskset: 'apchV',
+  flock: 'sexnoFuwEhV?', su: 'cwgGflmpPshV', runuser: 'ucwgGflmpPshV',
+  time: 'afophqvV', setsid: 'cfwhV', nice: 'n',
+  doas: 'aCuLns',
+}
+
+/** Read one option word, including short clusters and attached operands. */
+function readWrapperOption(tokens: readonly ShellToken[], at: number, wrapper: string): { next: number; options: WrapperOption[] } | undefined {
+  const word = tokens[at]!.value
+  let next = at + 1
+  // nice parses these adjustments before getopt, including --N and -+N.
+  if (wrapper === 'nice' && /^-[+-]?\d+$/.test(word)) return { next, options: [] }
+  if (word.startsWith('--')) {
+    const equal = word.indexOf('=')
+    const joined = equal >= 0
+    const spec = wrapperLongOption(wrapper, word.slice(2, joined ? equal : undefined))
+    if (spec === undefined) return undefined
+    const name = spec.replace(/[:?]$/, '')
+    if (['help', 'version'].includes(name) || (joined && !/[:?]$/.test(spec))) return undefined
+    if (wrapper === 'env' && name === 'null') return undefined // Invalid with a command.
+    if (wrapper === 'sudo' && ['list', 'validate', 'remove-timestamp', 'edit', 'other-user'].includes(name)) return undefined
+    const argument = joined ? word.slice(equal + 1) : spec.endsWith(':') ? tokens[next++]?.value : undefined
+    if (spec.endsWith(':') && argument === undefined) return undefined
+    return { next, options: [{ name, argument }] }
+  }
+  const operands = WRAPPER_OPTIONS[wrapper]![0]
+  const options: WrapperOption[] = []
+  for (let n = 1; n < word.length; n++) {
+    const name = word[n]!
+    if (wrapper === 'command' && 'vV'.includes(name)) return undefined
+    // doas -s launches the configured shell without command arguments; -C/-L
+    // check configuration or clear authentication and never run a command.
+    if (wrapper === 'doas' && 'CLs'.includes(name)) return undefined
+    if (wrapper === 'env' && name === '0') return undefined
+    const flags = WRAPPER_SHORT_FLAGS[wrapper]
+    if (flags !== undefined && (!flags.includes(name) || 'hV?'.includes(name))) return undefined
+    if (wrapper === 'sudo' && 'VlvKeU'.includes(name)) return undefined
+    // xargs' legacy optional operands consume an attached suffix only.
+    if (wrapper === 'xargs' && 'eil'.includes(name)) break
+    const argument = operands.includes(name) ? word.slice(n + 1) || tokens[next++]?.value : undefined
+    if (operands.includes(name) && argument === undefined) return undefined
+    options.push({ name, argument })
+    if (operands.includes(name)) break
+  }
+  return { next, options }
+}
+
+/** su/runuser permute options before --, retain positional argv, then either
+ * exec the direct command or build the selected shell's actual invocation. */
+function pastSuWrapper(tokens: readonly ShellToken[], start: number, wrapper: string): WrapperResult {
+  const end = { next: tokens.length }
+  const positional: ShellToken[] = []
+  let directUser = false
+  let login = false
+  let fast = false
+  let shell: string | undefined
+  let command: string | undefined
+  for (let i = start; i < tokens.length;) {
+    const word = tokens[i]!.value
+    if (word === '--') { positional.push(...tokens.slice(i + 1)); break }
+    if (!word.startsWith('-') || word === '-') { positional.push(tokens[i++]!); continue }
+    const parsed = readWrapperOption(tokens, i, wrapper)
+    if (parsed === undefined) return end
+    i = parsed.next
+    for (const { name, argument } of parsed.options) {
+      if (['u', 'user'].includes(name)) directUser = true
+      if (['l', 'login'].includes(name)) login = true
+      if (['f', 'fast'].includes(name)) fast = true
+      if (['s', 'shell'].includes(name)) shell = argument
+      if (['c', 'command', 'session-command'].includes(name)) command = argument
+    }
+  }
+  if (positional[0]?.value === '-') { login = true; positional.shift() }
+  if (directUser) return shell !== undefined || command !== undefined || fast || login ? end : { ...end, split: positional }
+  positional.shift() // The optional username is not passed to the shell.
+  const token = (value: string): ShellToken => ({ value, raw: value })
+  return { ...end, split: [
+    token(shell ?? '/bin/sh'),
+    ...(fast ? [token('-f')] : []),
+    ...(command !== undefined ? [token('-c'), { value: command, raw: JSON.stringify(command) }] : []),
+    ...positional,
+  ] }
 }
 
 /** Peel options using each wrapper's operand rules. Query-only options stop the
  * scan. env -S supplies an argument string, followed by any remaining argv. */
-function pastWrapper(tokens: readonly ShellToken[], start: number, wrapper: string): { next: number; split?: ShellToken[] } {
+function pastWrapper(tokens: readonly ShellToken[], start: number, wrapper: string): WrapperResult {
+  const end = { next: tokens.length }
+  if (wrapper === 'su' || wrapper === 'runuser') return pastSuWrapper(tokens, start, wrapper)
   if (wrapper === 'builtin') {
     const next = tokens[start]?.value === '--' ? start + 1 : start
     // builtin never searches PATH for an external executable.
     return { next: ['eval', 'exec', 'command', 'builtin'].includes(tokens[next]?.value ?? '') ? next : tokens.length }
   }
-  const [operands, longOperand] = WRAPPER_OPERANDS[wrapper]!
   let i = start
   let stdbufMode = false
-  while (i < tokens.length && tokens[i]!.value.startsWith('-')) {
-    const option = tokens[i++]!.value
-    if (option === '--') break
-    if (wrapper === 'command' && /^-[pvV]*[vV]/.test(option)) return { next: tokens.length }
-    if (/^(?:--help|--version)$/.test(option)) return { next: tokens.length }
-    if (wrapper === 'stdbuf' && option.includes('=') &&
-        STDBUF_MODE_OPTION.test(option.slice(0, option.indexOf('='))) &&
-        option.slice(option.indexOf('=') + 1)) stdbufMode = true
-    if (wrapper === 'env') {
-      let split: string | undefined
-      if (option.startsWith('--split-string=')) split = option.slice('--split-string='.length)
-      else if (option === '--split-string') split = tokens[i++]?.value
-      if (split !== undefined) return { next: tokens.length, split: [...envSplitArguments(split), ...tokens.slice(i)] }
+  let existingProcess = false
+  const apply = (name: string, argument?: string): void => {
+    if (wrapper === 'stdbuf' && argument !== undefined && argument !== '') stdbufMode = true
+    if ((wrapper === 'ionice' && ['p', 'P', 'u', 'pid', 'pgid', 'uid'].includes(name)) ||
+        (['chrt', 'taskset'].includes(wrapper) && ['p', 'pid'].includes(name)) ||
+        (wrapper === 'chrt' && ['m', 'max'].includes(name))) existingProcess = true
+  }
+  while (i < tokens.length) {
+    const option = tokens[i]!.value
+    if (option === '--') { i++; break }
+    if (option === '-' && wrapper === 'env') { i++; continue }
+    // sudo resumes option parsing after environment assignments, unlike the
+    // other non-permuting wrappers; assignment values are never executables.
+    if (wrapper === 'sudo' && /^[A-Za-z_]\w*=/.test(option)) { i++; continue }
+    if (!option.startsWith('-')) {
+      break
     }
-    if (longOperand.test(option)) {
-      if (wrapper === 'stdbuf' && tokens[i] !== undefined) stdbufMode = true
-      i++
-      continue
-    }
-    if (!option.startsWith('--')) {
-      // In -nu root, u consumes the next token; in -nuroot it consumes the suffix.
-      for (let n = 1; n < option.length; n++) {
-        const flag = option[n]!
-        if (wrapper === 'doas' && flag === 'C') return { next: tokens.length }
-        // xargs' legacy optional operands never consume the next word.
-        if (wrapper === 'xargs' && 'eil'.includes(flag)) break
-        if (wrapper === 'env' && flag === 'S') {
-          const split = option.slice(n + 1) || tokens[i++]?.value
-          return { next: tokens.length, split: split === undefined ? undefined : [...envSplitArguments(split), ...tokens.slice(i)] }
-        }
-        if (!operands.includes(flag)) continue
-        if (wrapper === 'stdbuf' && (n < option.length - 1 || tokens[i] !== undefined)) stdbufMode = true
-        if (n === option.length - 1) i++
-        break
+    const parsed = readWrapperOption(tokens, i, wrapper)
+    if (parsed === undefined) return end
+    i = parsed.next
+    for (const { name, argument } of parsed.options) {
+      if (wrapper === 'env' && ['S', 'split-string'].includes(name)) {
+        return { ...end, split: [...envSplitArguments(argument!), ...tokens.slice(i)] }
       }
+      apply(name, argument)
     }
   }
-  if (wrapper === 'stdbuf' && !stdbufMode) return { next: tokens.length }
-  // timeout has one required duration between its options and executable.
-  return { next: wrapper === 'timeout' ? i + 1 : i }
+  if (existingProcess || (wrapper === 'stdbuf' && !stdbufMode)) return end
+  if (wrapper === 'flock') {
+    i++ // The lock file is positional; only exact -c/--command is special after it.
+    if (['-c', '--command'].includes(tokens[i]?.value ?? '')) {
+      return tokens.length === i + 2 ? { ...end, script: tokens[i + 1]!.value } : end
+    }
+  }
+  // chrt needs priority, taskset needs a mask/list; timeout needs duration.
+  return { next: ['chrt', 'taskset', 'timeout'].includes(wrapper) ? i + 1 : i }
 }
 
 /** Collect a tokenized simple command, including nested interpreter scripts. */
@@ -754,10 +863,11 @@ function collectShellCommand(allTokens: readonly ShellToken[], commands: string[
     const raw = tokens[i]!.raw
     if (/^[A-Za-z_]\w*=/.test(raw) || (shellKeywords && raw === value && /^(?:if|then|do|else|elif|while|until|!|\{|\})$/.test(value))) { i++; continue }
     const wrapper = value.split('/').pop()!
-    if (!Object.hasOwn(WRAPPER_OPERANDS, wrapper)) break
+    if (!Object.hasOwn(WRAPPER_OPTIONS, wrapper)) break
     i++
     const options = pastWrapper(tokens, i, wrapper)
     if (options.split !== undefined) collectShellCommand(options.split, commands, false)
+    if (options.script !== undefined) commands.push(...shellCommands(options.script))
     i = options.next
   }
   const executable = tokens[i]?.value ?? ''
