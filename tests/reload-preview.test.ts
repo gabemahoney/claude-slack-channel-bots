@@ -1,3 +1,4 @@
+import { resolvePersonaAgentFolder } from '../src/persona-identity.ts'
 /**
  * reload-preview.test.ts — Tests for the structured change plan and the
  * pending-change preview in src/reload-plan.ts: `buildChangePlan`, `changePlanCounts`,
@@ -53,11 +54,12 @@ import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync,
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { CLAUDE_PROFILE } from '../src/agent-profiles.ts'
-import { restoredAgentClause as importFreeRestored, REFUSED_AGENT_KEPT_CLAUSE as importFreeRefused } from '../src/reload-preview-clauses.ts'
+import { CLAUDE_PROFILE, CODEX_PROFILE, agentProfileFor } from '../src/agent-profiles.ts'
+import { restoredAgentClause as importFreeRestored, REFUSED_AGENT_KEPT_CLAUSE as importFreeRefused, agentSwitchClause as importFreeSwitch, AGENT_FOLDER_NEXT_LAUNCH_CLAUSE as importFreeFolder, mcpUrlChangeClause as importFreeMcp } from '../src/reload-preview-clauses.ts'
 import { OPERATOR_PROMPT_FILE_NOT_REGULAR } from '../src/bot-system-prompt.ts'
 import {
   channelModeOf,
+  isSupportedPersona,
   missingPersonaAgentReason,
   unsupportedPersonaAgentReason,
   configReadFailurePredicate,
@@ -90,6 +92,9 @@ import type { PersonaBringUpStep } from '../src/persona-start.ts'
 import { applyStepInputs } from '../src/reload-apply.ts'
 import {
   buildChangePlan,
+  agentSwitchClause,
+  AGENT_FOLDER_NEXT_LAUNCH_CLAUSE,
+  mcpUrlChangeClause,
   restoredAgentClause,
   restoredAgentLine,
   refusedAgentLine,
@@ -218,7 +223,12 @@ beforeEach(() => {
 
 /** Facts with the alias-map real path and whatever else the case sets. */
 function facts(extra: Partial<ChangePlanFacts> = {}): ChangePlanFacts {
-  return { realPath: (p) => aliases.get(p) ?? p, ...extra }
+  return {
+    realPath: (p) => aliases.get(p) ?? p,
+    strictRealPath: (p) => aliases.get(p) ?? p,
+    agentFolderRealPath: (p) => { const path = resolvePersonaAgentFolder(p, home); return aliases.get(path) ?? path },
+    ...extra,
+  }
 }
 
 /**
@@ -2594,6 +2604,142 @@ describe("a persona's own Operator Prompt File that cannot be read warns on each
 // ---------------------------------------------------------------------------
 // Server-wide settings
 // ---------------------------------------------------------------------------
+
+describe('Codex configuration previews', () => {
+  const codex = (name = 'Ops Bot', codex_home?: string) => makePersona({ name, agent: CODEX_PROFILE.agent, codex_home }, root)
+  const config = (...personas: PersonaInput[]) => parse({ personas })
+  const problem = 'codex_home cannot be resolved to a real path (EACCES)'
+
+  test('new clauses are identical import-free re-exports and the folder effect is pinned', () => {
+    expect(agentSwitchClause).toBe(importFreeSwitch)
+    expect(AGENT_FOLDER_NEXT_LAUNCH_CLAUSE).toBe(importFreeFolder)
+    expect(mcpUrlChangeClause).toBe(importFreeMcp)
+    expect(AGENT_FOLDER_NEXT_LAUNCH_CLAUSE).toBe('takes effect at its next launch, which starts fresh (the conversation is not resumed), instance kept until then')
+    expect(nextLaunchClause('codex_home', 'own')).toBe(AGENT_FOLDER_NEXT_LAUNCH_CLAUSE)
+    expect(mcpUrlChangeClause([])).toBe('')
+    expect(mcpUrlChangeClause(['"Ops Bot" (key=ops)', '"reviewer" (key=reviewer)'])).toBe(
+      'After that server start, the next launch of each of these personas starts a new conversation: "Ops Bot" (key=ops), "reviewer" (key=reviewer).',
+    )
+  })
+
+  test.each([false, true])('supported switch to Codex=%s uses the actual clean_restart key and keeps the running session', toCodex => {
+    const folder = join(home, 'shared-account')
+    const claude = makePersona({ name: 'Ops Bot', claude_config_dir: folder }, root)
+    const cx = codex('Ops Bot', folder)
+    const before = config(toCodex ? claude : cx)
+    const after = config(toCodex ? cx : claude)
+    const { plan, lines } = previewBetween(before, after)
+    const oldAgent = toCodex ? CLAUDE_PROFILE.agent : CODEX_PROFILE.agent
+    const newAgent = toCodex ? CODEX_PROFILE.agent : CLAUDE_PROFILE.agent
+    const bot = after.personas[0]!
+    const clause = `agent changed from "${oldAgent}" to "${newAgent}": takes effect at its next launch; ` +
+      `its running session is kept until then; clean_restart ${bot.key} applies it at once; ` +
+      `that launch starts a new conversation on "${newAgent}", and the earlier conversation is not resumed, even after switching back`
+    expect(agentSwitchClause(oldAgent, newAgent, bot.key)).toBe(clause)
+    expect(plan.nextLaunch[0]!.own).toEqual(['agent'])
+    expect(lines).toEqual([header({ inPlace: 1 }), `persona ${renderPersonaRef(bot.name, bot.key)}: ${clause}.`])
+  })
+
+  test.each([
+    { label: 'resolved', answer: undefined, suffix: '' },
+    { label: 'unresolvable', answer: problem, suffix: `; but at that launch it cannot come up: ${problem}` },
+    { label: 'unknown', answer: FACT_UNKNOWN, suffix: '; whether it can come up at that launch could not be checked' },
+  ])('own codex_home $label has the approved warning and remains next-launch', ({ answer, suffix }) => {
+    const after = config(codex('Ops Bot', join(home, 'new-account')))
+    const asked: string[] = []
+    const { plan, lines } = previewBetween(config(codex()), after, facts({ configDirProblem: p => { asked.push(p.key); return answer } }))
+    const bot = after.personas[0]!
+    expect(asked).toEqual([bot.key])
+    expect(plan.nextLaunch[0]!.own).toEqual(['codex_home'])
+    expect(lines).toEqual([header({ inPlace: 1 }), `persona ${renderPersonaRef(bot.name, bot.key)}: codex_home changed: ${AGENT_FOLDER_NEXT_LAUNCH_CLAUSE}${suffix}.`])
+  })
+
+  test.each(['added', 'destructive'] as const)('%s Codex warning composes with the existing bring-up clause', kind => {
+    const original = codex()
+    const changed = { ...codex('Ops Bot', join(home, 'new-account')), working_directory: join(root, 'new-work') }
+    const { plan, lines } = previewBetween(config(...(kind === 'added' ? [] : [original])), config(changed), facts({
+      configDirProblem: () => problem,
+      addedCannotComeUp: new Map([[config(changed).personas[0]!.key, [{ step: 'claude-config-dir', cause: problem }]]]),
+    }))
+    expect(kind === 'added' ? plan.added : plan.destructive).toHaveLength(1)
+    expect(plan.nextLaunch).toEqual([])
+    expect(lines[1]).toContain(problem)
+    expect(lines[1]!.startsWith('DESTRUCTIVE:')).toBe(kind === 'destructive')
+    expect(lines[1]).not.toContain('codex_home changed:')
+  })
+
+  test.each(['alias', 'explicit-default', 'unknown'] as const)('%s folder equality uses only strict selected-folder facts', kind => {
+    const oldPath = join(home, '.codex')
+    const alias = join(root, 'alias')
+    aliases.set(alias, oldPath)
+    const after = config(codex('Ops Bot', kind === 'explicit-default' ? oldPath : alias))
+    const f = kind === 'unknown' ? facts({
+      realPath: () => oldPath, strictRealPath: () => FACT_UNKNOWN, agentFolderRealPath: () => FACT_UNKNOWN,
+      configDirProblem: () => FACT_UNKNOWN,
+    }) : facts()
+    const { plan, lines } = previewBetween(config(codex()), after, f)
+    expect(plan.noEffectiveChange).toBe(kind !== 'unknown')
+    if (kind === 'unknown') expect(lines[1]).toContain('; whether it can come up at that launch could not be checked')
+    else expect(lines).toEqual([NO_EFFECT_LINE])
+  })
+
+  test.each([false, true])('Claude defaults select only applicable inheritors (mixed=%s), and refused entries select no folder', mixed => {
+    const refused = makePersona({ name: 'refused', agent: undefined }, root)
+    const bots = [codex(), refused, ...(mixed ? [makePersona({ name: 'claude_bot' }, root)] : [])]
+    const before = parse({ personas: bots, claude_config_dir: join(home, 'old-default') })
+    const after = parse({ personas: bots, claude_config_dir: join(home, 'broken-default') })
+    const selected: string[] = []
+    const warned: string[] = []
+    const f = facts({
+      agentFolderRealPath: p => { selected.push(p.name); expect(p.agent).toBe(CLAUDE_PROFILE.agent); return resolvePersonaAgentFolder(p, home) },
+      configDirProblem: p => { warned.push(p.name); expect(p.agent).toBe(CLAUDE_PROFILE.agent); return 'claude_config_dir cannot be resolved to a real path (EIO)' },
+    })
+    const { plan, lines } = previewBetween(before, after, f)
+    expect(plan.settings[0]!.inheritedBy?.map(p => p.name)).toEqual(mixed ? ['claude_bot'] : [])
+    expect(warned).toEqual(mixed ? ['claude_bot'] : [])
+    expect(selected.every(name => name === 'claude_bot')).toBe(true)
+    expect(lines.filter(line => line.startsWith('persona "Ops Bot"'))).toEqual([])
+    expect(lines.join('\n')).toContain(REFUSED_AGENT_KEPT_CLAUSE)
+  })
+
+  test.each([false, true])('a top-level folder alias requires strict equality (unknown=%s)', unknown => {
+    const target = join(home, 'claude-default')
+    const alias = join(home, 'claude-alias')
+    aliases.set(alias, target)
+    const bots = [makePersona({ name: 'claude_bot' }, root), codex()]
+    const before = parse({ personas: bots, claude_config_dir: target })
+    const after = parse({ personas: bots, claude_config_dir: alias })
+    const f = facts(unknown ? {
+      // An ordinary best-effort path result must not override unknown strict facts.
+      strictRealPath: () => FACT_UNKNOWN, agentFolderRealPath: () => FACT_UNKNOWN,
+      configDirProblem: () => FACT_UNKNOWN,
+    } : {})
+    const { plan, lines } = previewBetween(before, after, f)
+    expect(plan.noEffectiveChange).toBe(!unknown)
+    expect(plan.settings.map(s => s.name)).toEqual(unknown ? ['claude_config_dir'] : [])
+    if (unknown) expect(plan.settings[0]!.inheritedBy?.map(p => p.name)).toEqual(['claude_bot'])
+    else expect(lines).toEqual([NO_EFFECT_LINE])
+  })
+
+  test.each(['port', 'bind'] as const)('%s lists eligible edited Bots in order, including additions and restorations', name => {
+    const restored = makePersona({ name: 'restored', agent: undefined }, root)
+    const before = config(codex('removed'), codex('kept'), restored)
+    const after = parse({ [name]: name === 'port' ? 3200 : '0.0.0.0', personas: [
+      codex('New Bot'), makePersona({ name: 'claude_bot' }, root), codex('restored'),
+      makePersona({ name: 'refused', agent: undefined }, root), codex('kept'),
+    ] })
+    const eligible = after.personas.filter(isSupportedPersona).filter(p => agentProfileFor(p.agent).mcpUrlChangeStartsNewConversation)
+    expect(eligible.map(p => p.name)).toEqual(['New Bot', 'restored', 'kept'])
+    const { plan, lines } = previewBetween(before, after)
+    const setting = plan.settings.find(s => s.name === name)!
+    expect(setting.mcpUrlChangedFor?.map(p => p.name)).toEqual(eligible.map(p => p.name))
+    const original = `server-wide setting ${name} changed: once applied, it is recorded and takes effect at the next server start after that.`
+    expect(lines.find(line => line.startsWith(`server-wide setting ${name} `))).toBe(`${original} ${mcpUrlChangeClause(eligible.map(p => renderPersonaRef(p.name, p.key)))}`)
+    expect(lines).toContain(restoredAgentLine(ref('restored', 2), CODEX_PROFILE.agent))
+    const noEligible = parse({ [name]: name === 'port' ? 3200 : '0.0.0.0', personas: [makePersona({ name: 'claude_bot' }, root), restored] })
+    expect(previewBetween(before, noEligible).lines.find(line => line.startsWith(`server-wide setting ${name} `))).toBe(original)
+  })
+})
 
 describe('server-wide settings', () => {
   /** The line of a server-wide setting the running server reads: recorded, effective at the next start. */

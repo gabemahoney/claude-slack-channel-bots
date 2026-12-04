@@ -68,7 +68,8 @@ import {
   type PersonaCheckFailure,
   type PersonaDiagnosticLogger,
 } from './persona-diagnostics.ts'
-import { resolveClaudeConfigDir } from './persona-identity.ts'
+import { resolvePersonaAgentFolder } from './persona-identity.ts'
+import { agentProfileFor, type SupportedPersonaAgentFields } from './agent-profiles.ts'
 
 // ---------------------------------------------------------------------------
 // File-system seam
@@ -211,8 +212,8 @@ export function checkPersonaWorkingDirectory(
   return { ok: true }
 }
 
-/** The persona whose effective claude_config_dir is checked (`checkPersonaConfigDir`). */
-export type ConfigDirPersona = Pick<Persona, 'index' | 'name' | 'key' | 'claude_config_dir'>
+/** The supported persona whose selected Agent Folder is checked. */
+export type ConfigDirPersona = Pick<Persona, 'index' | 'name' | 'key'> & SupportedPersonaAgentFields
 
 /**
  * Result of `checkPersonaConfigDir`: the directory's real path (or the one it
@@ -227,7 +228,7 @@ export type ConfigDirCheckResult =
 
 /** Options for `checkPersonaConfigDir`. */
 export interface CheckPersonaConfigDirOptions {
-  /** Home directory for `~` and an unset directory (`<home>/.claude`); defaults to the OS home, read at call time. */
+  /** Home directory for `~` and the profile's default folder; defaults to the OS home at call time. */
   home?: string
   /** File-system overrides for the resolution; unset operations use the real file system. */
   fs?: Partial<StrictRealPathFs>
@@ -252,13 +253,13 @@ export function checkPersonaConfigDir(
   persona: ConfigDirPersona,
   options: CheckPersonaConfigDirOptions = {},
 ): ConfigDirCheckResult {
-  const path = resolveClaudeConfigDir(persona.claude_config_dir, options.home)
+  const path = resolvePersonaAgentFolder(persona, options.home)
   const resolution = resolveRealPathStrict(path, options.fs)
   if (resolution.resolved) return { ok: true, realPath: resolution.path }
   const reason = resolution.danglingSymlink
     ? `${resolution.code}: a symlink on its path points to nothing`
     : resolution.code
-  const problem = `claude_config_dir cannot be resolved to a real path (${reason})`
+  const problem = `${agentProfileFor(persona.agent).agentFolder.settingKey} cannot be resolved to a real path (${reason})`
   const failure = personaCheckFailure(
     {
       class: PERSONA_CONFIG_DIR_UNRESOLVABLE,

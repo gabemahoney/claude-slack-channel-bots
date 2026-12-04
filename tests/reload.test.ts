@@ -1,3 +1,4 @@
+import { requireClaudePersona } from './test-helpers/persona-config.ts'
 import { readAppliedPersonaConfig } from '../src/reload.ts'
 import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { reviewLedger, reviewOutcomeLine, RELOAD_REVIEW_OUTCOME } from '../src/reload-review.ts'
@@ -79,6 +80,7 @@ import { existsSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync, writ
 import { dirname, join } from 'node:path'
 
 import { SET_CHANNEL_DELIVERY_TOOL } from '../src/channel-delivery.ts'
+import { CLAUDE_PROFILE, CODEX_PROFILE } from '../src/agent-profiles.ts'
 import { DurableWriteUnsyncedError } from '../src/atomic-write.ts'
 import { errnoSuffix, CREDENTIALS_UNREADABLE_MARKER } from '../src/persona-credentials.ts'
 import {
@@ -1523,7 +1525,7 @@ describe('detection keeps the pending file in step with the config file and appl
   // pending-state change, so a key named with a pasted token must never be echoed there.
   test.each<{ level: string; edit: (alpha: PersonaInput) => Record<string, unknown> }>([
     { level: 'top-level', edit: (alpha) => ({ ...configOf(alpha), [LEAK_SENTINEL]: 1, chanels: [] }) },
-    { level: 'persona entry', edit: (alpha) => configOf({ ...alpha, [LEAK_SENTINEL]: 1, chanels: [] } as PersonaInput) },
+    { level: 'persona entry', edit: (alpha) => configOf({ ...alpha, [LEAK_SENTINEL]: 1, chanels: [] } as unknown as PersonaInput) },
   ])('an unknown $level key named with a pasted token is an INVALID candidate whose pending file and log never echo it, while a typo beside it is named', async ({ edit }) => {
     const { run, personas, recordBytes } = await running(['alpha'])
     const cp = run.checkpoint()
@@ -2380,7 +2382,7 @@ describe('the pending-change preview in the pending file and the server log', ()
     const dir = configDir()
     const cp = run.checkpoint()
 
-    h.writeConfig(configOf({ ...alpha!, claude_config_dir: dir }))
+    h.writeConfig(configOf({ ...requireClaudePersona(alpha!), claude_config_dir: dir }))
     await run.ticks.ticks(3)
 
     const warning = warned ? `; but at that launch it cannot come up: ${DANGLING_CONFIG_DIR}` : ''
@@ -2426,7 +2428,7 @@ describe('the pending-change preview in the pending file and the server log', ()
     const link = join(h.root, 'config-link')
     symlinkSync(target, link)
 
-    h.writeConfig(configOf({ ...alpha!, claude_config_dir: link }))
+    h.writeConfig(configOf({ ...requireClaudePersona(alpha!), claude_config_dir: link }))
     await run.ticks.ticks(3)
     expect(h.pendingLines()![1]).toBe(`${personaRef('alpha')}: claude_config_dir changed: ${NEXT_LAUNCH_FRESH}; but at that launch it cannot come up: ${DANGLING_CONFIG_DIR}.`)
 
@@ -3921,7 +3923,7 @@ describe('confirmation and apply', () => {
     const slots = recordingSlots(() => run, () => candidate)
     run = await h.startDetecting({ applySteps: slots.slots })
     await run.ticks.tick()
-    candidate = h.writeConfig(configOf({ ...alpha, claude_config_dir: link }))
+    candidate = h.writeConfig(configOf({ ...requireClaudePersona(alpha), claude_config_dir: link }))
     await run.ticks.tick()
     expect(h.pendingLines()).toEqual([...[NO_EFFECTIVE_CHANGE_PREVIEW], ...h.reviewLines()])
 
@@ -4561,12 +4563,12 @@ describe('a Slack token pasted under a bot_token or app_token key never reaches 
   const placements: Array<{ label: string; place: (alpha: PersonaInput) => unknown; detail: () => string }> = [
     {
       label: 'a bot_token key in a persona entry',
-      place: (alpha) => configOf({ ...alpha, bot_token: fakeToken(BOT_TOKEN_PREFIX, 'PASTED') } as PersonaInput),
+      place: (alpha) => configOf({ ...alpha, bot_token: fakeToken(BOT_TOKEN_PREFIX, 'PASTED') } as unknown as PersonaInput),
       detail: () => `personas[0] "alpha" (key=${h.key('alpha')}): unknown field(s) in the persona entry: "bot_token".`,
     },
     {
       label: 'an app_token key in a persona entry',
-      place: (alpha) => configOf({ ...alpha, app_token: fakeToken(APP_TOKEN_PREFIX, 'PASTED') } as PersonaInput),
+      place: (alpha) => configOf({ ...alpha, app_token: fakeToken(APP_TOKEN_PREFIX, 'PASTED') } as unknown as PersonaInput),
       detail: () => `personas[0] "alpha" (key=${h.key('alpha')}): unknown field(s) in the persona entry: "app_token".`,
     },
     {
@@ -4728,6 +4730,125 @@ describe('module import', () => {
 
 
 describe('Agent service detection stays pure until confirmation', () => {
+  test.each(['to Codex', 'to Claude', 'codex_home'] as const)('%s confirmation keeps the session, connection and row with no lifecycle or AD call', async kind => {
+    if (kind === 'codex_home') {
+      await h.cleanup()
+      h = makeReloadHarness({ personaConfigDirs: true })
+    }
+    const before = h.persona('Ops Bot', kind === 'to Codex'
+      ? { agent: CLAUDE_PROFILE.agent }
+      : { agent: CODEX_PROFILE.agent, codex_home: undefined })
+    const refused = h.persona('refused', { agent: undefined })
+    h.materialize(before)
+    h.writeRecord(configOf(before, refused))
+    h.writeConfig(configOf(before, refused))
+    const row = h.seedRow(before, { state: 'working', sessionId: 'kept-session', labels: { service: 'cscb', persona: h.key(before.name) } })
+    const run = await h.startDetecting({ realLifecycle: true })
+    await run.ticks.tick()
+    const session = run.registerSession(before.name)
+    const connection = run.currentStub(before.name)
+    const key = h.key(before.name)
+    expect(run.connections.manager.status(key)?.state).toBe('up')
+    const cp = run.checkpoint()
+    const ad = run.composition!.agentDirectorCalls.length
+    const after = h.persona(before.name, kind === 'to Claude'
+      ? { agent: CLAUDE_PROFILE.agent }
+      : { agent: CODEX_PROFILE.agent })
+    if (kind === 'codex_home') {
+      expect(before.codex_home).toBeUndefined()
+      expect(after.codex_home).toBe(h.configDir(key))
+      expect(after.claude_config_dir).toBeUndefined()
+    }
+    h.writeConfig(configOf(after, refused))
+    await run.ticks.tick()
+    expect(run.since(cp)).toEqual(pendingWritten())
+    expect(run.lastPreviewText()).toEqual(h.pendingLines())
+    expect(run.composition!.agentDirectorCalls.slice(ad)).toEqual([])
+    expectNoPostNoLeak(run)
+    const quiet = run.checkpoint()
+    await run.ticks.ticks(3)
+    expect(run.since(quiet)).toEqual(NO_RUN_ACTIVITY)
+    h.confirm()
+    await run.ticks.tick()
+    const applied = run.controller.applied()!.config.personas[0]!
+    expect(applied.agent).toBe(after.agent)
+    expect(applied.codex_home).toBe(after.codex_home)
+    expect(sourceBytesOf(h.readRecord()!)).toEqual(h.readConfig()!)
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.composition!.agentDirectorCalls.slice(ad)).toEqual([])
+    expect(run.session(before.name)).toBe(session)
+    expect(run.currentStub(before.name)).toBe(connection)
+    expect(run.connections.manager.status(key)?.state).toBe('up')
+    expect(h.rowOf(before.name)).toEqual(row)
+    expectNoPostNoLeak(run)
+  })
+
+  test.each(['dangling', 'missing-descendant', 'unknown'] as const)('Codex %s folder facts flow through the real controller without AD reads', async kind => {
+    const bot = h.persona('alpha', { agent: CODEX_PROFILE.agent })
+    const other = h.persona('bravo')
+    const refused = h.persona('refused', { agent: undefined })
+    h.materialize(bot)
+    h.materialize(other)
+    h.writeRecord(configOf(bot, other, refused))
+    h.writeConfig(configOf(bot, other, refused))
+    const selected: Array<[string, string | undefined]> = []
+    const folder = kind === 'dangling' ? danglingLink('codex-account') : join(h.home, 'not-created', 'codex-account')
+    const run = await h.startDetecting({ realLifecycle: true, checkConfigDir: (persona, check) => {
+      selected.push([persona.key, persona.codex_home])
+      if (kind === 'unknown' && persona.codex_home === folder) throw new Error(sentinelInMessage('folder-check'))
+      return check(persona)
+    } })
+    await run.ticks.tick()
+    const cp = run.checkpoint()
+    const ad = run.composition!.agentDirectorCalls.length
+    selected.length = 0
+    h.writeConfig(configOf(h.persona(bot.name, { agent: CODEX_PROFILE.agent, codex_home: folder }), other, refused))
+    await run.ticks.tick()
+    expect(selected).toEqual([[h.key(bot.name), undefined], [h.key(bot.name), folder]])
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.composition!.agentDirectorCalls.slice(ad)).toEqual([])
+    expect(run.lastPreviewText()).toEqual(h.pendingLines())
+    if (kind === 'dangling') expect(h.pendingBody()).toContain('codex_home cannot be resolved to a real path (ENOENT: a symlink on its path points to nothing)')
+    else if (kind === 'unknown') expect(h.pendingBody()).toContain('whether it can come up at that launch could not be checked')
+    else expect(h.pendingBody()).not.toContain('cannot come up')
+    if (kind !== 'dangling') expect(existsSync(folder)).toBe(false)
+    expectNoPostNoLeak(run)
+    if (kind !== 'unknown') {
+      const quiet = run.checkpoint()
+      await run.ticks.ticks(3)
+      expect(run.since(quiet)).toEqual(NO_RUN_ACTIVITY)
+      expect(run.composition!.agentDirectorCalls.slice(ad)).toEqual([])
+      expectNoPostNoLeak(run)
+    }
+  })
+
+  test('an unusable top-level Claude default causes no Codex folder check or warning during preview', async () => {
+    const codex = h.persona('alpha', { agent: CODEX_PROFILE.agent })
+    const ownClaude = h.persona('bravo', { claude_config_dir: join(h.home, 'own-claude') })
+    const refused = h.persona('refused', { agent: undefined })
+    h.materialize(codex)
+    h.materialize(ownClaude)
+    h.writeRecord(configOf(codex, ownClaude, refused))
+    h.writeConfig(configOf(codex, ownClaude, refused))
+    const selected: string[] = []
+    const run = await h.startDetecting({ realLifecycle: true, checkConfigDir: (persona, check) => { selected.push(persona.key); return check(persona) } })
+    await run.ticks.tick()
+    const ad = run.composition!.agentDirectorCalls.length
+    const cp = run.checkpoint()
+    h.writeConfig({ ...configOf(codex, ownClaude, refused), claude_config_dir: danglingLink('unused-default'), port: 3200, bind: '0.0.0.0' })
+    await run.ticks.tick()
+    expect(selected).toEqual([])
+    expect(run.since(cp)).toEqual(pendingWritten())
+    expect(run.lastPreviewText()).toEqual(h.pendingLines())
+    expect(h.pendingBody()).not.toContain('cannot come up')
+    expect(run.composition!.agentDirectorCalls.slice(ad)).toEqual([])
+    expectNoPostNoLeak(run)
+    const quiet = run.checkpoint()
+    await run.ticks.ticks(3)
+    expect(run.since(quiet)).toEqual(NO_RUN_ACTIVITY)
+    expectNoPostNoLeak(run)
+  })
+
   test.each(['restore', 'refuse', 'all-refused', 'refused-noop'] as const)('%s: one safe pending emission, no AD fact or lifecycle work, and silent unchanged ticks', async kind => {
     const personas = materialized('alpha', 'bravo')
     if (kind === 'restore' || kind === 'refused-noop') personas.forEach(p => Reflect.deleteProperty(p, 'agent'))

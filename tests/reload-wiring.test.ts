@@ -1,3 +1,4 @@
+import { requireClaudePersona } from './test-helpers/persona-config.ts'
 
 
 import { describe, expect, test } from 'bun:test'
@@ -936,7 +937,7 @@ describe('server-wide settings keep their start-time values after a confirmed ap
     // persona set replaced.
     const applied = makePersonaConfig(
       {
-        personas: [{ ...persona, key: 'other', name: 'Other', claude_config_dir: '/applied/claude' }],
+        personas: [{ ...requireClaudePersona(persona), key: 'other', name: 'Other', claude_config_dir: '/applied/claude' }],
         bind: '0.0.0.0',
         port: 4200,
         session_restart_delay: 5,

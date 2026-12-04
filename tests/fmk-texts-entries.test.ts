@@ -2508,7 +2508,7 @@ describe("test-47's refused starts and test-40's earlier release", () => {
     const applied = startDir('applied-removed')
     writeFileSync(applied.config, JSON.stringify(valid(applied.dir)))
     const oldRecord = valid(applied.dir)
-    oldRecord.personas = [{ ...oldRecord.personas[0]!, invited: true } as (typeof oldRecord.personas)[number]]
+    oldRecord.personas = [{ ...oldRecord.personas[0]!, invited: true } as unknown as (typeof oldRecord.personas)[number]]
     writeFileSync(applied.record, JSON.stringify(oldRecord))
     const appliedBefore = listing(applied.dir)
     const entrySentence = await print('removedKeyRefusal', ['invited'])

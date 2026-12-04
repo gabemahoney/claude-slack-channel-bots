@@ -25,6 +25,21 @@ import {
   type PersonaOwnSettingKey,
 } from '../../src/config.ts'
 import { personaKey } from '../../src/persona-identity.ts'
+import { CLAUDE_PROFILE, agentProfileFor } from '../../src/agent-profiles.ts'
+
+export type ClaudeInput = Extract<PersonaInput, { agent: typeof CLAUDE_PROFILE.agent }>
+export type ClaudePersona = Extract<Persona, { agent: typeof CLAUDE_PROFILE.agent }>
+
+/** Guard legacy Claude-only scenarios before changing their Agent-specific settings. */
+export function requireClaudePersona(persona: Persona): ClaudePersona
+export function requireClaudePersona(persona: PersonaInput): ClaudeInput
+export function requireClaudePersona(persona: Persona | PersonaInput): ClaudePersona | ClaudeInput {
+  if (persona.agent !== CLAUDE_PROFILE.agent) throw new Error('fixture requires a Claude persona')
+  return persona
+}
+/** Omitted Agent means Claude; another Agent must keep its discriminant. */
+type PersonaOverrides<T extends { agent: Persona['agent'] }> = T extends { agent: typeof CLAUDE_PROFILE.agent }
+  ? Partial<T> : T extends unknown ? Partial<T> & Pick<T, 'agent'> : never
 
 
 const DEFAULT_NAME = 'test_bot'
@@ -65,7 +80,9 @@ function defaultPersonaPaths(name: unknown, baseDir: string): { credentials_file
 }
 
 
-export function makePersona(overrides: Partial<PersonaInput> = {}, baseDir: string = tmpdir()): PersonaInput {
+export function makePersona(overrides?: Partial<ClaudeInput>, baseDir?: string): ClaudeInput
+export function makePersona(overrides: Partial<PersonaInput>, baseDir?: string): PersonaInput
+export function makePersona(overrides: Partial<PersonaInput> = {}, baseDir: string = tmpdir()): Omit<PersonaInput, 'agent'> & { agent: PersonaInput['agent'] } {
   const name = overrides.name ?? DEFAULT_NAME
   return {
     name,
@@ -158,7 +175,7 @@ function ownSettingsOfSpec(spec: PersonaSpec): Record<PersonaOwnSettingKey, bool
 }
 
 
-export type PersonaSpec = Partial<Omit<Persona, 'index'>>
+export type PersonaSpec = PersonaOverrides<Persona>
 
 
 export function makeMultiPersonaConfig(
@@ -171,7 +188,8 @@ export function makeMultiPersonaConfig(
     const name = spec.name ?? `${DEFAULT_NAME}_${index + 1}`
     const channels = spec.channels ?? [{ id: `C0TEST${String(index + 1).padStart(3, '0')}`, delivery: 'all' as const }]
     const permissionPrompts = 'permission_prompts' in spec ? spec.permission_prompts! : (channels[0]?.id ?? DM_DESTINATION)
-    const claudeConfigDir = 'claude_config_dir' in spec ? spec.claude_config_dir : base.claude_config_dir
+    const agentFields = spec.agent === undefined ? { ...spec, agent: CLAUDE_PROFILE.agent } : spec
+    const folder = agentProfileFor(spec.agent ?? CLAUDE_PROFILE.agent).agentFolder
     const inherited = inheritedOwnSettings(base)
     const persona: Persona = {
       index,
@@ -187,15 +205,16 @@ export function makeMultiPersonaConfig(
       reaction_notices: true,
       ...inherited,
       own_settings: ownSettingsOfSpec(spec),
-      ...spec,
+      ...agentFields,
     }
     for (const key of PERSONA_OWN_SETTING_KEYS) {
       if (persona[key] !== undefined) continue
       if (inherited[key] === undefined) delete (persona as Partial<Persona>)[key]
       else Object.assign(persona, { [key]: inherited[key] })
     }
-    if (claudeConfigDir !== undefined) persona.claude_config_dir = claudeConfigDir
-    else delete persona.claude_config_dir
+    if (folder.inheritTopLevel && !(folder.settingKey in spec) && base[folder.settingKey] !== undefined) {
+      Object.assign(persona, { [folder.settingKey]: base[folder.settingKey] })
+    }
     return persona
   })
   for (const field of ['name', 'key'] as const) {

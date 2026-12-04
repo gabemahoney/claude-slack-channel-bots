@@ -37,7 +37,12 @@ import { homedir } from 'os'
 import { basename, dirname, isAbsolute, join, resolve } from 'path'
 
 import { jsonSyntaxErrorOffset, positionAt } from './json-position.ts'
-import { CLAUDE_PROFILE, SUPPORTED_AGENTS, isSupportedAgent, type SupportedAgent } from './agent-profiles.ts'
+import {
+  AGENT_ONLY_SETTINGS, CLAUDE_PROFILE, EFFORT_LEVELS, SUPPORTED_AGENTS,
+  agentOnlySettingApplies, agentOnlySettingReason, agentProfileFor, effortInvalidReason, isSupportedAgent,
+  type AgentFolderSetting, type SupportedPersonaAgentFields,
+} from './agent-profiles.ts'
+export { EFFORT_LEVELS, MODEL_INVALID_REASON } from './agent-profiles.ts'
 import {
   expandTilde as expandTildeWith,
   personaKey,
@@ -216,15 +221,6 @@ export const DEFAULT_ACK_REACTION = 'spinthinking'
 /** Allowed `reply_chunk_mode` values. */
 export const REPLY_CHUNK_MODES = ['length', 'newline'] as const
 
-/** Allowed persona `effort` values, in order: the one list of levels. */
-export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
-
-/** The control characters a persona `model` must not hold (Unicode category Cc: C0, DEL and C1). */
-const MODEL_FORBIDDEN_CHAR_RE = /\p{Cc}/u
-
-/** The rejection of a persona `model` that is not a non-empty string free of control characters. */
-export const MODEL_INVALID_REASON = 'model must be a non-empty string with no control characters when set.'
-
 /** Safe refusal reasons: callers never pass a rejected declaration. */
 export function missingPersonaAgentReason(): string {
   const declarations = SUPPORTED_AGENTS.map(agent => `"agent": ${JSON.stringify(agent)}`)
@@ -266,6 +262,7 @@ export const PERSONA_ENTRY_KEYS: readonly (keyof PersonaInput)[] = [
   'dm',
   'permission_prompts',
   'claude_config_dir',
+  'codex_home',
   'stop_hook_bootstrap',
   'model',
   'effort',
@@ -528,7 +525,9 @@ export interface PersonaDmInput {
 }
 
 /** A persona entry as written in the file. */
-export interface PersonaInput {
+export type PersonaInput = PersonaInputFields & SupportedPersonaAgentFields
+
+interface PersonaInputFields {
   /** Persona identity: a non-empty string with no format rule. */
   name: string
   /** Path to the persona's credentials file: absolute, `~` or `~/…`. */
@@ -540,18 +539,10 @@ export interface PersonaInput {
   dm?: PersonaDmInput
   /** Required common destination: dm or one of the listed channel IDs. */
   permission_prompts: string
-  /** Per-persona Claude config dir: absolute, `~` or `~/…`. Defaults to the top-level value. */
-  claude_config_dir?: string
   /** Per-persona reply reminder flag (legacy setting name). Defaults to the top-level value. */
   stop_hook_bootstrap?: boolean
-  /** The persona's model: per persona only, with no top-level value and no default. */
-  model?: string
-  /** The persona's effort level (`EFFORT_LEVELS`): per persona only, with no top-level value and no default. */
-  effort?: EffortLevel
   /** Whether the persona receives Reaction Notices, in both modes: per persona only, with no top-level value. Defaults to `true`. */
   reaction_notices?: boolean
-  /** Required Agent declaration; never defaulted or inherited. */
-  agent: SupportedAgent
   /**
    * The persona's own Operator Prompt File, replacing the server-wide one for
    * this persona. Any string; `~` is expanded and the path made absolute as
@@ -619,12 +610,14 @@ export interface PersonaFields {
    * value, else absent (Claude's own default applies). Absolute.
    */
   claude_config_dir?: string
+  /** Explicit Codex Agent Folder; never inherited. Absolute. */
+  codex_home?: string
   /** Effective reply reminder flag: the per-persona value, else the top-level value. */
   stop_hook_bootstrap: boolean
-  /** The persona's own `model`, exactly as written (not trimmed); absent when unset. Never inherited. */
-  model?: string
-  /** The persona's own `effort`; absent when unset. Never inherited. */
-  effort?: EffortLevel
+  /** Unvalidated for refused entries; the supported branch narrows it to a string. */
+  model?: unknown
+  /** Unvalidated for refused entries; the supported branch narrows it to its profile's levels. */
+  effort?: unknown
   /** The persona's own `reaction_notices`, `true` when unset. Never inherited. */
   reaction_notices: boolean
   /**
@@ -643,9 +636,8 @@ export interface PersonaFields {
 }
 
 /** A configured declaration eligible for service. */
-export interface Persona extends PersonaFields {
+export type Persona = Omit<PersonaFields, 'model' | 'effort' | AgentFolderSetting> & SupportedPersonaAgentFields & {
   agentStatus: 'supported'
-  agent: SupportedAgent
   refusal?: never
 }
 
@@ -1423,6 +1415,34 @@ function requirePersonaPath(entry: Record<string, unknown>, setting: string, hom
   return parsePersonaPath(entry[setting], setting, home, style)
 }
 
+/** Applicability precedes all own-folder path checks; refused entries keep explicit paths only. */
+function parsePersonaAgentFolders(
+  raw: Record<string, unknown>, inherited: InheritedPersonaSettings, home: string, style: RuleStyle,
+): Partial<Record<AgentFolderSetting, string>> {
+  const agent = raw['agent']
+  const supported = isSupportedAgent(agent)
+  if (supported) {
+    for (const setting of AGENT_ONLY_SETTINGS) {
+      const { settingKey, applicableAgents } = setting
+      if (raw[settingKey] !== undefined && !agentOnlySettingApplies(setting, agent)) {
+        throw ruleError(style, agentOnlySettingReason(settingKey, applicableAgents))
+      }
+    }
+  }
+  const folders: Partial<Record<AgentFolderSetting, string>> = {}
+  for (const { settingKey } of AGENT_ONLY_SETTINGS) {
+    if (raw[settingKey] !== undefined) folders[settingKey] = parsePersonaPath(raw[settingKey], settingKey, home, style)
+  }
+  if (supported) {
+    const folder = agentProfileFor(agent).agentFolder
+    if (folder.inheritTopLevel && folders[folder.settingKey] === undefined) {
+      const inheritedPath = inherited[folder.settingKey]
+      if (inheritedPath !== undefined) folders[folder.settingKey] = inheritedPath
+    }
+  }
+  return folders
+}
+
 /** Channel entries: shapes already checked in stage 1. */
 function parseChannels(channels: Record<string, unknown>[], style: RuleStyle): ChannelEntry[] {
   const firstIndexById = new Map<string, number>()
@@ -1522,11 +1542,9 @@ function parsePersonaEntry(
   if (!isNonEmptyString(name)) throw ruleError(style, 'name must be a non-empty string.')
   const credentials_file = requirePersonaPath(raw, 'credentials_file', home, style)
   const working_directory = requirePersonaPath(raw, 'working_directory', home, style)
-  const ownConfigDir = raw['claude_config_dir']
-  const claude_config_dir =
-    ownConfigDir !== undefined
-      ? parsePersonaPath(ownConfigDir, 'claude_config_dir', home, style)
-      : inherited.claude_config_dir
+  const agent = raw['agent']
+  const profile = isSupportedAgent(agent) ? agentProfileFor(agent) : undefined
+  const folders = parsePersonaAgentFolders(raw, inherited, home, style)
   const ownStopHook = raw['stop_hook_bootstrap']
   if (ownStopHook !== undefined) checkBoolean(ownStopHook, 'stop_hook_bootstrap', style)
   const ownPromptFile = raw['append_system_prompt_file']
@@ -1544,11 +1562,13 @@ function parsePersonaEntry(
   const ownAck = raw['ack_reaction']
   checkPersonaReaction(ownAck, 'ack_reaction', style)
   const model = raw['model']
-  if (model !== undefined && !(isNonEmptyString(model) && !MODEL_FORBIDDEN_CHAR_RE.test(model))) {
-    throw ruleError(style, MODEL_INVALID_REASON)
+  if (profile && model !== undefined && !profile.modelRule.accepts(model)) {
+    throw ruleError(style, profile.modelRule.reason)
   }
   const effort = raw['effort']
-  if (effort !== undefined) checkAllowedValue(effort, 'effort', EFFORT_LEVELS, style)
+  if (profile && effort !== undefined && !(profile.effortLevels as readonly unknown[]).includes(effort)) {
+    throw ruleError(style, effortInvalidReason(profile.agent))
+  }
   const ownReactionNotices = raw['reaction_notices']
   if (ownReactionNotices !== undefined) checkBoolean(ownReactionNotices, 'reaction_notices', style)
   const channels = parseChannels((raw['channels'] as Record<string, unknown>[] | undefined) ?? [], style)
@@ -1557,7 +1577,6 @@ function parsePersonaEntry(
   const destinationDeclaration = { name, key: personaKey(name), credentials_file, working_directory, permission_prompts }
   const trustedMissingDestination = removedDestination?.(destinationDeclaration) === true || resetDestination?.(destinationDeclaration) === true
   checkPersonaCrossSettings({ destination: permission_prompts, channels, dm }, style, trustedMissingDestination)
-  const agent = raw['agent']
 
   const fields: PersonaFields = {
     index,
@@ -1568,10 +1587,10 @@ function parsePersonaEntry(
     channels,
     dm,
     permission_prompts,
-    ...(claude_config_dir !== undefined ? { claude_config_dir } : {}),
+    ...folders,
     stop_hook_bootstrap: (ownStopHook as boolean | undefined) ?? inherited.stop_hook_bootstrap,
     ...(model !== undefined ? { model } : {}),
-    ...(effort !== undefined ? { effort: effort as EffortLevel } : {}),
+    ...(effort !== undefined ? { effort } : {}),
     reaction_notices: (ownReactionNotices as boolean | undefined) ?? true,
     ...(append_system_prompt_file !== undefined ? { append_system_prompt_file } : {}),
     system_prompt_mode: (ownPromptMode as string | undefined) ?? inherited.system_prompt_mode,
@@ -1580,7 +1599,8 @@ function parsePersonaEntry(
     own_settings: ownSettingsOf(raw),
   }
   if (Object.hasOwn(raw, 'agent') && isSupportedAgent(agent)) {
-    return { ...fields, agentStatus: 'supported', agent }
+    // All profile-dependent fields were validated above, in the required rule order.
+    return { ...fields, agentStatus: 'supported', agent } as Persona
   }
   const reason = Object.hasOwn(raw, 'agent') ? 'unsupported' : 'missing'
   const message = ruleError(style, reason === 'missing' ? missingPersonaAgentReason() : unsupportedPersonaAgentReason()).message

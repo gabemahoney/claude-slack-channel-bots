@@ -1,3 +1,4 @@
+import { agentProfileFor, isSupportedAgent } from '../../src/agent-profiles.ts'
 import { isSupportedPersona, isRefusedPersona } from '../../src/config.ts'
 import { supportedPersonaFor } from './persona-config.ts'
 import { buildChangePlan, reviewedChannelLine, DESTRUCTIVE_PREFIX, PENDING_PREVIEW_TITLE, type FactUnknown, type InPlaceSetting } from '../../src/reload-plan.ts'
@@ -945,6 +946,8 @@ export interface ReloadRunOptions {
   bringUpFs?: Partial<PersonaBringUpFs>
   /** Overrides for the reload controller's file-system seam (reading the record, the configuration file and the pending file). */
   configFs?: Partial<PersonaConfigFs>
+  /** Observe or fail the preview's selected-folder check; `check` uses the real filesystem under this harness's home. */
+  checkConfigDir?: (persona: Persona, check: NonNullable<ReloadControllerDeps['checkConfigDir']>) => ReturnType<NonNullable<ReloadControllerDeps['checkConfigDir']>>
   /**
    * Overrides for the detection tick's credentials reads (`CredentialsFs`,
    * e.g. an `fstatFile` reporting a FIFO). The bring-up's own credentials
@@ -3471,6 +3474,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         return runOpts.bringUpState === undefined ? state(key) : runOpts.bringUpState(key, state)
       },
       operatorPromptFileProblem: checkPromptFile,
+      checkConfigDir: runOpts.checkConfigDir && (persona => runOpts.checkConfigDir!(persona, p => checkPersonaConfigDir(p, { home }))),
       credentialsFs,
       workingDirectoryFs,
       slackClientFactory: connections.slack.factory,
@@ -4280,14 +4284,15 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         channel = `${CHANNEL_ID_STEM}${String(channels.size + 1).padStart(3, '0')}`
         channels.set(name, channel)
       }
-      const configDir =
-        opts.personaConfigDirs === true && !('claude_config_dir' in overrides)
-          ? { claude_config_dir: h.configDir(personaKey(name)) }
-          : {}
-      return makePersona(
-        { name, channels: [{ id: channel, delivery: 'all' }], permission_prompts: channel, ...configDir, ...overrides },
+      const persona = makePersona(
+        { name, channels: [{ id: channel, delivery: 'all' }], permission_prompts: channel, ...overrides },
         root,
       )
+      if (opts.personaConfigDirs === true && isSupportedAgent(persona.agent)) {
+        const folder = agentProfileFor(persona.agent).agentFolder
+        if (!(folder.settingKey in overrides)) Object.assign(persona, { [folder.settingKey]: h.configDir(personaKey(name)) })
+      }
+      return persona
     },
     writeConfig: (input) => writeBytes(paths.config, serialize(input)),
     writeConfigBytes: (bytes) => writeBytes(paths.config, bytes),

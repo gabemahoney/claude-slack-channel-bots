@@ -73,7 +73,7 @@ function preparerWith(
 }
 
 /** Resolved personas `alpha` and `beta`, each with its own claude_config_dir; `specs` adds to each. */
-function personas(specs: [PersonaSpec, PersonaSpec] = [{}, {}], top: Partial<SharedPromptKeys> = {}): [LaunchPromptPersona, LaunchPromptPersona] {
+function personas(specs: [Extract<PersonaSpec, { agent?: 'claude' }>, Extract<PersonaSpec, { agent?: 'claude' }>] = [{}, {}], top: Partial<SharedPromptKeys> = {}): [LaunchPromptPersona, LaunchPromptPersona] {
   const config = makeMultiPersonaConfig(
     [
       { name: 'alpha', claude_config_dir: join(base, 'claude-alpha'), ...specs[0] },

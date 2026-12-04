@@ -82,6 +82,7 @@ import {
   readPersonaConfigBytes,
   isSupportedPersona,
   resolveRealPath,
+  resolveRealPathStrict,
   type PersonaFields,
   type Persona,
   type PersonaConfig,
@@ -105,6 +106,7 @@ import {
   type CredentialsFs,
 } from './persona-credentials.ts'
 import { expandTilde, personaInstanceId, renderPersonaRef } from './persona-identity.ts'
+import { agentProfileFor } from './agent-profiles.ts'
 import type { PersonaSlackClientFactory } from './persona-slack-clients.ts'
 import {
   applyStepInputs,
@@ -546,8 +548,8 @@ export interface ReloadControllerDeps {
    */
   workingDirectoryFs?: Partial<WorkingDirectoryFs>
   /**
-   * The detection tick's claude_config_dir check of an added persona and of
-   * a persona whose effective claude_config_dir changed:
+   * The detection tick's selected Agent Folder check of an added persona and of
+   * a persona whose effective Agent Folder changed:
    * production passes the session manager's pre-launch check
    * (`checkLaunchConfigDir`), the one the bring-up controller checks with, so
    * the preview and the bring-up resolve the directory the same way. Default
@@ -1131,6 +1133,7 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
   function addedCannotComeUp(
     candidate: PersonaConfig,
     readCredentials: (path: string) => CredentialsFileRead,
+    configDirCheck: (persona: Persona) => ConfigDirCheckResult | FactUnknown,
   ): Map<string, AddedPersonaCause[] | FactUnknown> {
     const result = new Map<string, AddedPersonaCause[] | FactUnknown>()
     for (const persona of addedPersonas(applied.config, candidate).filter(isSupportedPersona)) {
@@ -1140,9 +1143,9 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
         if (credentials !== undefined) causes.push({ step: 'credentials', cause: credentials })
         const directory = checkPersonaWorkingDirectory(persona, { others: [], fs: deps.workingDirectoryFs })
         if (!directory.ok) causes.push({ step: 'working-directory', cause: directory.cause })
-        const configDirResult = checkConfigDir(persona)
-        if (!configDirResult.ok) causes.push({ step: 'claude-config-dir', cause: configDirResult.problem })
-        result.set(persona.key, causes)
+        const configDirResult = configDirCheck(persona)
+        if (configDirResult !== FACT_UNKNOWN && !configDirResult.ok) causes.push({ step: 'claude-config-dir', cause: configDirResult.problem })
+        result.set(persona.key, configDirResult === FACT_UNKNOWN ? FACT_UNKNOWN : causes)
       } catch (err) {
         noteFactFailure(`whether the added persona ${renderPersonaRef(persona.name, persona.key)} can come up`, err)
         result.set(persona.key, FACT_UNKNOWN)
@@ -1160,12 +1163,11 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
    * could not be gathered (`FACT_UNKNOWN`). The plan asks only for such a
    * persona, so no unchanged persona is probed.
    */
-  function changedConfigDirProblem(persona: Persona): string | FactUnknown | undefined {
+  function checkedAgentFolder(persona: Persona): ConfigDirCheckResult | FactUnknown {
     try {
-      const result = checkConfigDir(persona)
-      return result.ok ? undefined : result.problem
+      return checkConfigDir(persona)
     } catch (err) {
-      noteFactFailure(`the claude_config_dir of persona ${renderPersonaRef(persona.name, persona.key)}`, err)
+      noteFactFailure(`the ${agentProfileFor(persona.agent).agentFolder.settingKey} of persona ${renderPersonaRef(persona.name, persona.key)}`, err)
       return FACT_UNKNOWN
     }
   }
@@ -1253,10 +1255,37 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
     }
 
     factFailed = false
+    const agentFolders = new Map<Persona, ConfigDirCheckResult | FactUnknown>()
+    const strictPaths = new Map<string, string | FactUnknown>()
+    const agentFolderOf = (persona: Persona): ConfigDirCheckResult | FactUnknown => {
+      let checked = agentFolders.get(persona)
+      if (checked === undefined) {
+        checked = checkedAgentFolder(persona)
+        agentFolders.set(persona, checked)
+      }
+      return checked
+    }
+    const changedConfigDirProblem = (persona: Persona): string | FactUnknown | undefined => {
+      const checked = agentFolderOf(persona)
+      return checked === FACT_UNKNOWN ? FACT_UNKNOWN : checked.ok ? undefined : checked.problem
+    }
     const facts: ChangePlanFacts = {
       sharedReview: { generation: intent?.generation ?? 0, channels: configChanged || intent?.requested ? channelEffects : [] },
       membership: (key, channel, mode) => deps.membership?.()?.read(key, channel, mode) ?? { kind: 'unresolved', reason: 'current-membership-missing' },
       realPath: realPathOf,
+      strictRealPath: path => {
+        let checked = strictPaths.get(path)
+        if (checked === undefined) {
+          const result = resolveRealPathStrict(path)
+          checked = result.resolved ? result.path : FACT_UNKNOWN
+          strictPaths.set(path, checked)
+        }
+        return checked
+      },
+      agentFolderRealPath: persona => {
+        const checked = agentFolderOf(persona)
+        return checked !== FACT_UNKNOWN && checked.ok ? checked.realPath : FACT_UNKNOWN
+      },
       queueOpenCount: key => deps.queueOpenCount?.(key) ?? 0,
       dryRun,
       currentCredentialsDigest: (path) => (dryRun ? undefined : digestOf(path)),
@@ -1273,7 +1302,7 @@ function createPendingDetection(deps: ReloadControllerDeps, host: PendingDetecti
           return FACT_UNKNOWN
         }
       },
-      addedCannotComeUp: candidate.kind === 'valid' ? addedCannotComeUp(candidate.config, readCredentials) : undefined,
+      addedCannotComeUp: candidate.kind === 'valid' ? addedCannotComeUp(candidate.config, readCredentials, agentFolderOf) : undefined,
       configDirProblem: changedConfigDirProblem,
       operatorPromptFileProblem: promptFileProblemOf(),
     }

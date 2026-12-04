@@ -11,7 +11,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-import type { EffortLevel } from '../../src/config.ts'
+import type { EffortLevel, Persona } from '../../src/config.ts'
 import { freshStartLine } from '../../src/live-row-sequence.ts'
 import {
   EFFORT_LABEL_KEY,
@@ -32,7 +32,7 @@ export interface StartValues {
 }
 
 /** The Start Labels a spawn with `values` writes, as a row's label map. */
-export function startLabelsOf(values: StartValues): Record<string, string> {
+export function startLabelsOf(values: Pick<Persona, 'model' | 'effort'>): Record<string, string> {
   return {
     ...(values.model === undefined ? {} : { [MODEL_LABEL_KEY]: modelLabelValue(values.model) }),
     ...(values.effort === undefined ? {} : { [EFFORT_LABEL_KEY]: effortLabelValue(values.effort) }),

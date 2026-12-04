@@ -417,7 +417,7 @@ function unapply(key: string): void {
 }
 
 /** Replace fields of applied persona `key` (a reload that changes it; the loader's rules don't apply here). */
-function reconfigure(key: string, patch: Partial<Persona>): void {
+function reconfigure(key: string, patch: Partial<Pick<Persona, 'channels' | 'dm' | 'permission_prompts'>>): void {
   config = { ...config, personas: config.personas.map((p) => (p.key === key ? { ...requireSupportedPersona(p), ...patch } : p)) }
 }
 

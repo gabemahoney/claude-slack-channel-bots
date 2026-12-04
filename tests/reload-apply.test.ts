@@ -1,3 +1,4 @@
+import { requireClaudePersona } from './test-helpers/persona-config.ts'
 import { handleInterject } from '../src/interject.ts'
 import { _assignFixture, fixtureThreadHybridSince, activationRecord, applicationState, membershipPage, deliveryAttempt, holdsLifetime, expectCurrent, expectSuperseded } from './test-helpers/shared-channels.ts'
 import { THREAD_ROOTS, threadPath, threadFsControls, readThreads } from './test-helpers/thread-memory.ts'
@@ -1390,7 +1391,7 @@ describe('confirmed apply failure observer', () => {
     if (change === 'destructive') changed = movedDirectory(changed)
     if (change === 'in-place' || change === 'overlapping') changed = { ...changed, stop_hook_bootstrap: false }
     if (change === 'credentials' || change === 'overlapping') h.writeCredentials(bravo!)
-    if (change === 'next-launch' || change === 'overlapping') changed = { ...changed, claude_config_dir: h.home }
+    if (change === 'next-launch' || change === 'overlapping') changed = { ...requireClaudePersona(changed), claude_config_dir: h.home }
     await previewConfig(run, [alpha!, changed])
     const fingerprint = h.pendingFingerprint()!
     h.confirm(); h.failWrites({ path: h.paths.lastApplied, call: 1 }); await run.ticks.tick()
@@ -1513,7 +1514,7 @@ describe('apply step 1 records the retired keys before the last-applied record i
       label: 'an in-place change',
       change: ([alpha, bravo]) => ({ personas: [alpha!, { ...bravo!, channels: [{ id: ownChannel('bravo'), delivery: 'mentions' }] }] }),
     },
-    { label: 'a next-launch change', change: ([alpha, bravo]) => ({ personas: [alpha!, { ...bravo!, claude_config_dir: h.configDir('bravo-next') }] }) },
+    { label: 'a next-launch change', change: ([alpha, bravo]) => ({ personas: [alpha!, { ...requireClaudePersona(bravo!), claude_config_dir: h.configDir('bravo-next') }] }) },
     {
       label: "a change of a credentials file's content",
       change: (personas) => {
@@ -2610,7 +2611,7 @@ test('an explicit supported agent retains the delivery edit next-event effect', 
   expect(await deliverTo(run, 'bravo', makeChannelMessage({ channel: own }))).toEqual([{ chat_id: own, via: 'receive_all' }])
   const side = slackSideOf(run, 'bravo')
   const cp = run.checkpoint()
-  await applyConfig(run, [alpha!, { ...bravo!, agent: 'claude', channels: [{ id: own, delivery: 'mentions' }] }])
+  await applyConfig(run, [alpha!, { ...requireClaudePersona(bravo!), agent: 'claude', channels: [{ id: own, delivery: 'mentions' }] }])
   expect(run.since(cp).lifecycle).toEqual([{ op: 'update-in-place', key: h.key('bravo'), via: 'apply', settings: ['delivery'] }])
   expect(slackSideOf(run, 'bravo')).toEqual(side)
   expect(run.composition!.calls).toEqual([])
@@ -8157,7 +8158,7 @@ describe.each(['strict', 'open'] as const)('confirmed Agent service in %s mode',
     expect(run.isUp('bravo')).toBe(false)
     const peer = watchUntouched(run, 'alpha')
     const cp = run.checkpoint()
-    await previewConfig(run, [alpha!, { ...bravo!, agent: 'claude' }], { channel_mode: mode })
+    await previewConfig(run, [alpha!, { ...requireClaudePersona({ ...bravo!, agent: 'claude' } as unknown as PersonaInput), agent: 'claude' }], { channel_mode: mode })
     expect(run.composition!.instanceCallsOf('bravo')).toHaveLength(from)
     expect(run.isUp('bravo')).toBe(false)
     h.confirm(); await run.ticks.tick()

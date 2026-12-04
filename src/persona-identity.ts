@@ -25,6 +25,7 @@
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { agentProfileFor, type SupportedPersonaAgentFields } from './agent-profiles.ts'
 
 // ---------------------------------------------------------------------------
 // Persona key constants
@@ -253,6 +254,13 @@ export function tmuxExactSessionTarget(sessionName: string): string {
 export function resolveClaudeConfigDir(configDir?: string, home: string = homedir()): string {
   if (!configDir) return resolve(home, DEFAULT_CLAUDE_CONFIG_SUBDIR)
   return resolve(expandTilde(configDir, home))
+}
+
+/** Select the Agent Folder lexically; account-identity callers must resolve it strictly. */
+export function resolvePersonaAgentFolder(persona: SupportedPersonaAgentFields, home: string = homedir()): string {
+  const folder = agentProfileFor(persona.agent).agentFolder
+  const configured = persona[folder.settingKey]
+  return configured === undefined ? resolve(home, folder.defaultSubdir) : resolve(expandTilde(configured, home))
 }
 
 /**

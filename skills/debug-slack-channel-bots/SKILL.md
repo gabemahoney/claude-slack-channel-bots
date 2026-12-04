@@ -641,7 +641,7 @@ evidence may no longer qualify after restart.
 
   A confirmed supported-to-refused service change logs the same diagnostic after closing service, with no additional startup-error record. It posts nothing to Slack and does not repeat the diagnostic through bring-up retries. Other supported personas continue; an all-refused configuration starts with none up.
 - **Cause:** The persona’s `agent` key is missing or its value is unsupported. This is separate from a credentials, directory or Slack failure; the refused persona never enters those bring-up checks.
-- **Fix:** Declare exact `"agent": "claude"` on that persona, then review and [confirm the pending change](#confirming-a-pending-change). Read the matching reason under [Persona entries](#persona-entries); do not kill its instance or delete its row to fix the declaration.
+- **Fix:** Declare exact `"agent": "claude"` or `"agent": "codex"` on that persona, then review and [confirm the pending change](#confirming-a-pending-change). Read the matching reason under [Persona entries](#persona-entries); do not kill its instance or delete its row to fix the declaration.
 
   With identity unchanged, refusal preserves its session, queued work, Thread Memory and saved channel choices; `/interject` and cron can still queue for it.
 
@@ -927,22 +927,24 @@ evidence may no longer qualify after restart.
 - **State:** `retrying`. Recovers on its own once the directory resolves; no
   restart and no confirmation.
 - **Line:** `[slack] persona-config-dir-unresolvable: personas[<i>] "<name>" (key=<key>) path="<dir>": claude_config_dir cannot be resolved to a real path (<code>); its Slack connection is closed and its launch waits until it resolves`.
+  For Codex the same wrapper and consequence use `codex_home cannot be resolved to a real path (<code>)`.
   For a symlink that points to nothing, `(<code>)` reads
   `(ENOENT: a symlink on its path points to nothing)`. `<dir>` is the
-  persona's effective `claude_config_dir` (its own, else the top-level one,
-  else `~/.claude`) as an absolute path. `<code>` is the error code, such as
+  persona's selected Agent Folder as an absolute path: Claude's own
+  `claude_config_dir`, else the top-level one, else the launch home's `.claude`;
+  Codex's own `codex_home`, else the launch home's `.codex`, with no inheritance.
+  `<code>` is a safe error code, such as
   `EIO`, `ENOTCONN`, `ESTALE`, `EACCES`, `ELOOP` or `ENOTDIR`, or `unknown`.
-- **Meaning:** The persona's Claude config directory, which holds its login,
+- **Meaning:** The persona's Agent Folder, which holds its login,
   settings and conversation history, can't be resolved to a real path.
   Usually it is a symlink onto a drive that isn't mounted, or a network or
   removable mount that dropped. The server checks it right before the
   persona connects to Slack (at a start, when a confirmed change adds or
   brings up the persona, and when a working-directory retry reaches Slack),
   and again at each launch (a restart, a retry, or the next launch after a
-  confirmed `claude_config_dir` change). For a persona a pending change
+  confirmed Agent Folder change). For a persona a pending change
   adds, the preview already lists the same cause under `is added but cannot
-  come up`, and for a pending change of a persona's `claude_config_dir` (its
-  own or the top-level one it inherits) it warns `but at that launch it
+  come up`, and for a pending change of its selected folder it warns `but at that launch it
   cannot come up` (see [Pending changes](#pending-changes)).
 - **What the server does:**
   - The persona is not up and has no Slack connection: found before it
@@ -962,7 +964,7 @@ evidence may no longer qualify after restart.
   - A confirmed change to its credentials file content is taken while it is
     held: no connection opens, and it connects with the new content once
     the directory resolves.
-- **Logged:** once when it starts; failed re-checks log nothing. If a
+- **Claude runtime lines:** logged once when it starts; failed re-checks log nothing. If a
   launch found it while the persona's Slack connection still had an open
   [`persona-connection-lost`](#persona-connection-lost),
   [`persona-slack-unreachable`](#persona-slack-unreachable) or
@@ -983,8 +985,10 @@ evidence may no longer qualify after restart.
   `the persona stays broken until its credentials file is fixed and the change confirmed`
   instead (see
   [Recovering a persona broken by its credentials](#recovering-a-persona-broken-by-its-credentials)).
-- **Fix:** Have the operator remount the drive or repair the symlink so the
-  path resolves again. The persona reconnects and resumes its own session at
+- **Fix:** Have the operator remount the drive, repair the selected path or symlink,
+  correct its permissions, or confirm a corrected folder setting. Never delete
+  history or substitute the lexical path for the strict real-path check. Once the
+  path resolves again, the persona reconnects and resumes its own session at
   the next re-check, within 300 s, with no confirmation and no restart. To
   check the path read only (these show the path, not the directory's
   contents):
@@ -993,12 +997,12 @@ evidence may no longer qualify after restart.
   ls -ld "<dir>"; realpath -e "<dir>"
   ```
 
-- **Not this error:** a directory that doesn't exist yet under a parent that
-  resolves. Claude Code creates it at the first launch, and the persona
-  launches normally. A dropped mount that leaves an empty mount point looks
+- **Not this error:** missing descendants beneath an ancestor that
+  resolves. This check does not create an account folder or authenticate it.
+  A dropped mount that leaves an empty mount point looks
   the same, so it doesn't log this line: remount it before the persona next
   launches.
-- **Other lines for it:**
+- **Other Claude lines for it:**
   `[slack] spawnForPersona: "<name>" (key=<key>) claude_config_dir could not be resolved during the launch — keeping its row; not launching`
   (the path stopped resolving while a launch ran),
   `[slack] jsonl-persistence-check: "<name>" (key=<key>) claude_config_dir="<dir>" cannot be resolved to a real path (<code>) — transcript not checked this pass`
@@ -7345,13 +7349,14 @@ validated before it can be confirmed. See the
 
 Before applying `config.json`, the server validates server-wide settings and all shared persona fields in both modes. `channel_mode` accepts only `strict` (the default) and `open`; other values are rejected. Keys from an earlier release are rejected and need a manual edit; see [Removed configuration keys](#removed-configuration-keys).
 
-Missing or unsupported `agent` is the sole per-persona exception: see [Persona entries](#persona-entries). All other applicable violations below still reject the whole file, refused entries included. In both modes:
+Missing or unsupported `agent` is the sole per-persona refusal: see [Persona entries](#persona-entries). Refused entries skip Agent-only applicability and model/effort checks; explicit paths and all other applicable rules still run and can reject the whole file, in record mode too. In both modes:
 
 - A persona's name or key equals another persona's name or key.
 - A persona's key starts with another persona's key (see [Persona name and key](../../docs/configuration.md#persona-name-and-key)).
 - Two personas share a `working_directory` or a `credentials_file`, compared by real path, except for the [recorded-input recovery case below](#across-personas).
 - A path or ID is malformed; a required field other than `agent` is missing; a key is unknown; or a non-agent value has the wrong type or allowed value.
-- A `model` is empty, only whitespace or holds a control character, or an `effort` isn't one of `low`, `medium`, `high`, `xhigh` or `max` (case-sensitive). Both are set per persona only: at the top level they are unknown keys.
+- On a supported persona, an Agent-only key belongs to another Agent: `claude_config_dir` is Claude-only and `codex_home` Codex-only. Every other persona key is common.
+- On a supported persona, a `model` is empty, only whitespace or holds a Unicode `Cc` control character, or an `effort` isn't in its Agent's case-sensitive list below. Both are persona-only, as is `codex_home`: at the top level they are unknown keys.
 - A `channels` entry lacks `id` or an explicit `delivery` of `off`, `mentions`, `all` or `thread_hybrid`, or duplicates a channel.
 - The required `permission_prompts` is invalid: it must name a listed channel (including `off`), an unchanged channel destination covered by the verified-removal exception below, or `dm` with `dm.enabled` set to `true` and `dm.contact`.
 
@@ -7363,6 +7368,8 @@ This is retained provenance, not an operator-supplied exception flag; only a con
 
 ### Before any persona is read
 
+Server settings are validated first. A valid server-wide `claude_config_dir`, `mcp_config_path` or `fresh_system_prompt` never applies to or refuses a Codex persona, even when a Claude path is unusable: it causes no Codex check or warning. A malformed top-level value still rejects the whole file, even when every persona uses Codex. Correct the named setting; do not rely on its being unused.
+
 | Message | Cause | Fix |
 |---|---|---|
 | `missing prerequisite: config.json not found at <path>, and no config.json.last-applied at <path>` (from `start`), or `The configuration file "<path>" does not exist. The server requires the configuration file to start.` | No `config.json` and no last-applied record in the state directory. | Run `bun src/postinstall.ts` from the installed package directory to create the skeleton, or create `config.json` by hand; `{"personas": []}` is the smallest valid file. Check that `SLACK_STATE_DIR` names the directory you populated. |
@@ -7371,7 +7378,7 @@ This is retained provenance, not an operator-supplied exception flag; only a con
 | `the configuration must be a JSON object, got <type>.` | Top level isn't an object. | Wrap it in `{ … }`. |
 | A key belonging to the pre-persona shape | See [Pre-persona configuration](#pre-persona-configuration). | |
 | `unknown top-level field(s) in config.json: "chanels".`, or `…: 1 field whose name is not shown (it is not a plain setting name, so it could be a pasted secret).`, or `…: "chanels", plus 2 fields whose names are not shown (they are not plain setting names, so they could be pasted secrets).` | A top-level key the server doesn't know (often a typo). Only names made of letters and underscores (up to 48 characters) are shown; any other name (one with a digit such as `channels2`, a dash, a dot, or a pasted token) is only counted. | Remove or correct it. For an unshown field, compare the file's top-level keys with the settings in `docs/configuration.md`. |
-| `unknown top-level field(s) in config.json: "model".`, `… "effort".` or `… "reaction_notices".` | `model`, `effort` or `reaction_notices` written at the top level: each is set per persona only. | Set it on each persona that should use it, and remove the top-level key. |
+| `unknown top-level field(s) in config.json: "model".`, `… "effort".`, `… "codex_home".` or `… "reaction_notices".` | A persona-only key written at the top level. | Set it on each applicable persona and remove the top-level key; `codex_home` belongs only on Codex entries. |
 | `claude_director_poll_interval_ms has been renamed to agent_director_poll_interval_ms …` | Old key name. | Rename it. |
 | `personas is required: an array of persona entries, which may be empty.` / `personas must be an array, got <type>.` | Missing or wrong type. | Add `"personas": [ … ]`. |
 | Server-wide type and range errors: `<key> must be a non-negative number.`, `<key> is invalid. Allowed values are: ….`, `<key> must be a boolean.`, `<key> must be a non-empty string when set.`, `<key> must be a string when set.`, `<key> must be a positive integer (>= 1) when set.`, `agent_director_poll_interval_ms must be a positive integer in [200, 3600000].`, `agent_director_call_timeout_ms must be a positive integer in [1000, 3600000].`, `cron_table_path must be a non-empty string.`, `cron_log_path must be a non-empty string.` | A server-wide setting has the wrong type or is out of range. A top-level `queued_ack_reaction` or `ack_reaction` of `false` is rejected with `<key> must be a non-empty string when set.`: only a persona entry can turn a reaction off. | Correct the named key. To turn a reaction off, set it to `false` on each persona that should have it off instead of at the top level. |
@@ -7379,9 +7386,9 @@ This is retained provenance, not an operator-supplied exception flag; only a con
 
 ### Persona entries
 
-Every row below applies to submitted configuration in both modes; shared persona fields are always validated.
+These rules apply in strict, open and record mode. On a supported persona, Agent-only applicability is checked after credentials and working-directory paths, immediately before own-folder parsing: a foreign key is rejected before its path is parsed. Then come the existing stop-hook, prompt and reaction checks, followed by model, effort, reaction notices and channel/DM/destination values. Shape/name checks still come first; cross-persona checks still come last.
 
-Agent refusals use the same indexed wrapper, for example `Persona config validation error: personas[1] "Ops Bot" (key=ops_bot_5e2526f3): agent must name a supported agent: "claude".` The two reasons below follow that prefix directly, with no extra `agent:`. Validation is exact and case-sensitive in strict, open and record mode; rejected input is never echoed. Missing or unsupported `agent` refuses that persona alone at startup: it stays configured, other personas run, and an otherwise valid all-refused file starts with none up. Every other applicable rule still runs and can reject the whole file. See [`persona-agent-refused`](#persona-agent-refused).
+Agent refusals use the same indexed wrapper, for example `Persona config validation error: personas[1] "Ops Bot" (key=ops_bot_5e2526f3): agent must name a supported agent: "claude", "codex".` The two reasons below follow that prefix directly, with no extra `agent:`. Validation is exact and case-sensitive in strict, open and record mode; rejected input is never echoed. Missing or unsupported `agent` refuses that persona alone at startup: it stays configured, other personas run, and an otherwise valid all-refused file starts with none up. Every other applicable rule still runs and can reject the whole file. See [`persona-agent-refused`](#persona-agent-refused).
 
 | Message (after the persona prefix) | Mode | Cause | Fix |
 |---|---|---|---|
@@ -7390,13 +7397,16 @@ Agent refusals use the same indexed wrapper, for example `Persona config validat
 | `unknown field(s) in channels[<j>]: …`, with the same forms | both | A key a channel entry doesn't have. | Remove or correct it. |
 | `name is required.` / `name must be a non-empty string.` | both | Missing or blank name. Any other name is accepted: there is no format rule. | Give the persona a name. |
 | `credentials_file is required.` / `working_directory is required.` | both | Missing path. | Add it. |
-| `<setting> must be an absolute path, "~" or a path starting with "~/".` | both | `credentials_file`, `working_directory` or `claude_config_dir` is relative (or not a string). | Use an absolute path or `~/…`. |
+| `<setting> must be an absolute path, "~" or a path starting with "~/".` | both | `credentials_file`, `working_directory`, `claude_config_dir` or `codex_home` is empty, relative or not a string. Explicit paths are checked even on refused personas. | Use a nonempty absolute path, `~` or `~/…`; tilde is expanded and the path made absolute. No account folder is created during validation. |
+| `codex_home applies only to agent "codex".` | both | A supported Claude persona sets Codex's folder key, whatever its value. The whole file is rejected at the own-folder position, before path syntax. | Remove the foreign key or move it to the intended Codex persona. Review an [Agent switch](#pending-changes) before changing `agent`; do not switch just to silence this error. |
+| `claude_config_dir applies only to agent "claude".` | both | A supported Codex persona sets Claude's folder key, whatever its value. The same whole-file rule and precedence apply. | Remove the foreign key or move it to the intended Claude persona. Codex uses its own `codex_home` or the launch home's `.codex`, with no Claude-default inheritance. |
 | `stop_hook_bootstrap must be a boolean.` / `dm.enabled must be a boolean.` | both | Wrong type. | Use `true` or `false`. |
-| `model must be a non-empty string with no control characters when set.` | both | `model` is empty or only whitespace, holds a control character, or isn't a string (`null`, a number, a boolean, an array or an object). The value is never shown. `model`, then `effort`, then `reaction_notices` are checked after the prompt and acknowledgement-reaction keys and before the channel, `dm` and destination values, so this error comes ahead of an invalid channel ID or delivery, a non-boolean `dm.enabled` or a bad destination. Shape errors (a [removed configuration key](#removed-configuration-keys), an unknown key, `dm` not a JSON object, `channels` not an array, a `channels` entry not a JSON object) are reported first. | Use a non-empty model name such as `opus`, `opus[1m]` or a full model ID, or remove the key. |
-| `effort is invalid. Allowed values are: low, medium, high, xhigh, max.` | both | `effort` is another value, such as `ultracode` or `High` (case-sensitive), or isn't a string. The value is never shown. Checked right after `model`, in the same order as the `model` row says, with shape errors reported first. | Use one of `low`, `medium`, `high`, `xhigh`, `max`, lower-case, or remove the key. |
+| `model must be a non-empty string with no control characters when set.` | both | On either supported Agent, `model` is empty or only whitespace, holds a Unicode `Cc` control character, or isn't a string (`null`, a number, a boolean, an array or an object). The value is never shown. `model`, then `effort`, then `reaction_notices` are checked after the prompt and acknowledgement-reaction keys and before the channel, `dm` and destination values, so this error comes ahead of an invalid channel ID or delivery, a non-boolean `dm.enabled` or a bad destination. Shape errors (a [removed configuration key](#removed-configuration-keys), an unknown key, `dm` not a JSON object, `channels` not an array, a `channels` entry not a JSON object) are reported first. | Use a model whose trimmed form is nonempty and has no Unicode `Cc` controls, or remove the key. Accepted text is passed as written, not trimmed; unknown names load but may fail at the selected Agent's first request. See [model recovery](#symptom-a-persona-seems-silent-after-its-model-was-set-or-changed). |
+| `effort is invalid. Allowed values are: low, medium, high, xhigh, max.` | both | A supported Claude persona's `effort` is outside this case-sensitive list or isn't a string. The value is never shown. Checked right after `model`, with shape errors first. | Choose a listed value or remove the key to leave Claude's choice. |
+| `effort is invalid. Allowed values are: none, minimal, low, medium, high, xhigh, max, ultra, persistent.` | both | A supported Codex persona's `effort` is outside this case-sensitive list or isn't a string. The same precedence and no-echo rule apply. | Choose a listed value or remove the key to leave Codex's choice. |
 | `reaction_notices must be a boolean.` | both | The supplied persona value is a string, number, `null`, array or object. The rejected value is never shown. Checked after `effort` and before channel, DM and destination values; shape errors come first. | Use JSON `true` or `false`, or remove the persona key to restore the default `true`. |
-| `agent is required: add "agent": "claude". A persona started by an earlier release runs on Claude, so "agent": "claude" keeps its conversation.` | both | The entry has no `agent` key; there is no top-level form, inheritance or default. | Add `"agent": "claude"` to this persona. |
-| `agent must name a supported agent: "claude".` | both | A supplied value is unsupported: wrong case, a non-string or `null` included. Agent classification follows the other entry rules. | Set this persona’s `agent` to exact `"claude"`. |
+| `agent is required: add "agent": "claude" or "agent": "codex". A persona started by an earlier release runs on Claude, so "agent": "claude" keeps its conversation.` | both | The entry has no `agent` key; there is no top-level form, inheritance or default. | Add `"agent": "claude"` or `"agent": "codex"` to this persona; use Claude to retain an earlier-release Claude conversation. |
+| `agent must name a supported agent: "claude", "codex".` | both | A supplied value is unsupported: wrong case, a non-string or `null` included. Agent classification follows the other entry rules. | Set this persona’s `agent` to exact `"claude"` or `"codex"`. |
 | `append_system_prompt_file must be a string when set.` | both | The persona's own prompt file is `null`, a number, a boolean, an object or an array. Any string loads, a relative one included, and is resolved as the top-level key is (`~` expanded, then made absolute). The value is never shown. Checked after `stop_hook_bootstrap` and before `system_prompt_mode`, the reaction keys and channel, DM and destination values; a malformed `dm` or `channels` shape is reported before it. | Use a path string, or remove the key to use the top-level file. |
 | `system_prompt_mode is invalid. Allowed values are: append, none.` | both | The persona's own mode is anything but `"append"` or `"none"`, `null` included. The value is never shown. Checked after `append_system_prompt_file` and before the reaction keys and channel, DM and destination values. | Use `"append"` or `"none"`, or remove the key to use the top-level mode. |
 | `queued_ack_reaction must be a non-empty string or false when set.` / `ack_reaction must be a non-empty string or false when set.` | both | The persona's own reaction is `true`, `null`, an empty or whitespace-only string, a number, an object or an array. The value is never shown. Checked after `system_prompt_mode` and before `model`, `effort`, `reaction_notices` and channel, DM and destination values, `queued_ack_reaction` first; a malformed `dm` or `channels` shape is reported before it. | Use an emoji name without colons that exists in the workspace, `false` to turn that reaction off for this persona, or remove the key to use the top-level value. |
@@ -7602,13 +7612,17 @@ line among them.
 | `DESTRUCTIVE: persona "<name>" (key=<key>) is removed: the persona will be retired: its session stopped and never resumed; <n> open queued items kept, delivered only if a persona with the same key is added again.` | The persona is gone from `config.json`. At the confirmation it is retired: its session is stopped and never resumed. Accepted work stays under its original key; the count uses `item` when it is one. Renaming a persona changes its key, so a rename shows as this line for the old name plus an `is added` line for the new one. |
 | `DESTRUCTIVE: persona "<name>" (key=<key>) working_directory changed to "<path>": the persona will be retired and brought up fresh: its session stopped and never resumed.` | Its `credentials_file` or `working_directory` (compared by real path) changed, or its `name` changed without changing its key (`name changed`). Several are joined by ` and `, e.g. `credentials_file changed to "<path>" and working_directory changed to "<path>"`. At the confirmation the persona is retired (its session stopped and never resumed) and brought up fresh: the instance is replaced and loses its session history. |
 | `persona "<name>" (key=<key>) is added: it will be brought up and launched.` | A new supported persona. A refused new entry instead uses the refusal composite below and is not served. |
-| `persona "<name>" (key=<key>) is added but cannot come up: <cause>; <cause>.` | A new persona whose bring-up would fail now. The causes, in this order, are the credentials and working-directory cause texts under [Persona diagnostic classes](#persona-diagnostic-classes) (for example `credentials file does not exist`, `credentials file is invalid: …`, `working directory does not exist`), then `claude_config_dir cannot be resolved to a real path (<errno>)`, or `(<errno>: a symlink on its path points to nothing)` for a dangling symlink (see [`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable)). Every check runs, so one cause never hides another. A `claude_config_dir` not created yet under an existing parent is not listed. Fix them before the change is applied. |
+| `persona "<name>" (key=<key>) is added but cannot come up: <cause>; <cause>.` | A new persona whose bring-up would fail now. The causes, in this order, are the credentials and working-directory cause texts under [Persona diagnostic classes](#persona-diagnostic-classes) (for example `credentials file does not exist`, `credentials file is invalid: …`, `working directory does not exist`), then `claude_config_dir cannot be resolved to a real path (<errno>)` for Claude or `codex_home cannot be resolved to a real path (<errno>)` for Codex, or `(<errno>: a symlink on its path points to nothing)` for a dangling symlink (see [`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable)). Every check runs, so one cause never hides another. A selected folder's missing descendants beneath a resolvable ancestor are not listed. Fix them before the change is applied. |
 | `persona "<name>" (key=<key>): <settings> changed: applied in place immediately, instance kept.` | `<settings>` lists one or more of the in-place settings of the mode the edit's own `channel_mode` picks. In both modes: `channels` (a channel added or removed), `delivery`, `permission_prompts`, `dm.enabled` `dm.contact` and `stop_hook_bootstrap`, `reaction_notices`. Reordering channels isn't a change. A mode-only switch preserves the shared choices and destination. |
 | `…: stop_hook_bootstrap changed: applied in place immediately, instance kept.` | The persona's own reminder setting changed. Subsequent checks use the confirmed value, keeping its running session. |
 | `persona "alpha" (key=alpha): agent set to "claude": applied in place; it will be brought up when this change is confirmed; its conversation is kept if it runs on "claude" (every conversation started by an earlier release runs on "claude"); otherwise its next launch is an agent switch: it starts a new conversation on "claude", and the earlier conversation is not resumed, even after switching back.` | The missing or unsupported declaration is now supported, with identity unchanged. Review all effects, then confirm to restore service, or revert an unwanted edit. Ordinary local/Slack checks and retries still apply; reaching a compatible live session requires no launch. |
-| `persona "alpha" (key=alpha): agent is required: add "agent": "claude". A persona started by an earlier release runs on Claude, so "agent": "claude" keeps its conversation. It will not run until a supported agent is added; its session and conversation are kept.` | The candidate has no `agent` key. With identity unchanged, confirmation takes a running persona out of service while keeping its session. To restore service, add the supported declaration, review and confirm; to undo unwanted service removal, restore the declaration before confirming. |
-| `persona "alpha" (key=alpha): agent must name a supported agent: "claude". It will not run until a supported agent is added; its session and conversation are kept.` | A supplied value is unsupported and is never echoed. Use the supported declaration, review and confirm to restore service, or revert the unwanted edit before confirming. The service effect is the same as for a missing key. |
+| `persona "alpha" (key=alpha): agent is required: add "agent": "claude" or "agent": "codex". A persona started by an earlier release runs on Claude, so "agent": "claude" keeps its conversation. It will not run until a supported agent is added; its session and conversation are kept.` | The candidate has no `agent` key. With identity unchanged, confirmation takes a running persona out of service while keeping its session. To restore service, add the supported declaration, review and confirm; to undo unwanted service removal, restore the declaration before confirming. |
+| `persona "alpha" (key=alpha): agent must name a supported agent: "claude", "codex". It will not run until a supported agent is added; its session and conversation are kept.` | A supplied value is unsupported and is never echoed. Use the supported declaration, review and confirm to restore service, or revert the unwanted edit before confirming. The service effect is the same as for a missing key. |
+| `persona "planner" (key=planner): agent changed from "claude" to "codex": takes effect at its next launch; its running session is kept until then; clean_restart planner applies it at once; that launch starts a new conversation on "codex", and the earlier conversation is not resumed, even after switching back.` | Both declarations are supported and identity is unchanged. Confirmation records the switch without a lifecycle action; the running persona stays until its next launch. Review the new-conversation effect before confirming. To apply it immediately afterward, run `claude-slack-channel-bots clean_restart planner`; no restart is needed merely to record it. The reverse switch uses the same wording with the Agent names reversed. This row shows the switch effect alone when the selected folder is unchanged; changing folders too includes its own earlier clause on that line. |
 | `…: claude_config_dir changed: takes effect at its next launch, which starts fresh (the conversation is not resumed), instance kept until then.` | The persona's own `claude_config_dir` changed (by real path). The running instance is kept; its next launch uses the new directory and starts a new conversation. A reminder-setting change alongside it has its own immediate in-place effect. |
+| `persona "helpdesk" (key=helpdesk): codex_home changed: takes effect at its next launch, which starts fresh (the conversation is not resumed), instance kept until then.` | The Codex persona's own selected folder changed. Confirmation records it; the running instance stays until its next launch starts fresh on that same instance. Aliases resolving to the same real path have no folder effect. There is no inherited or top-level `codex_home`. No action is needed to wait; after confirmation, `claude-slack-channel-bots clean_restart helpdesk` applies it immediately. |
+| `…; but at that launch it cannot come up: codex_home cannot be resolved to a real path (<reason>)` | The new Codex folder cannot be strictly resolved. `<reason>` is the safe errno, `unknown`, or `ENOENT: a symlink on its path points to nothing`; see [`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable). Confirmation still records the change; at the next launch its Slack connection is closed and its launch waits until the folder resolves. Repair the selected path, symlink or permissions, or correct the setting before confirming. A destructive change warns `; but it cannot come up: …` and takes effect at confirmation; an addition includes the same cause in `is added but cannot come up: …`. Missing descendants beneath a resolvable ancestor do not fail. |
+| `…; whether it can come up at that launch could not be checked` | The local check itself failed, so the preview cannot judge the selected folder. Confirmation still records the edit; it is not proof that the folder is usable. Inspect the `reload: cannot check …` line and report the internal error. No ordinary-path fallback is used. |
 | `…: claude_config_dir changed: …, instance kept until then; but at that launch it cannot come up: claude_config_dir cannot be resolved to a real path (<errno>).` | A warning: the new directory can't be resolved now, with the same check and wording as an added persona's (`(<errno>: a symlink on its path points to nothing)` for a dangling symlink). It is not a refusal: confirming applies the change, and at the persona's next launch it is held as [`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable) (its Slack connection closed, its launch waiting) until the directory resolves. The same warning ends a changed top-level `claude_config_dir` line, naming the inheriting personas it stops (`; but at that launch "<name>" (key=<key>), … cannot come up: …`), and a `DESTRUCTIVE:` line whose persona's `claude_config_dir` changed too (`; but it cannot come up: …`; that persona is held when it is brought up at the confirmation). Fix the directory, or the setting, before confirming. If the check itself failed, the line ends `; whether it can come up at that launch could not be checked` (see the `cannot check` line below). |
 | `…: model changed: takes effect at its next launch, which starts fresh (the conversation is not resumed) unless its model and effort then match the ones its conversation started with, instance kept until then.` (or `effort changed` or `model, effort changed`) | The persona's own `model` or `effort` changed: added, removed or written differently (compared as written, so an alias and a full model ID differ). The running instance is kept; its next launch uses the new values and starts a new conversation unless they then match the ones its conversation started with. The line names the keys, never a value, and carries no warning. A `DESTRUCTIVE:` or `is added` line carries no model or effort wording: that persona starts fresh with the new values. |
 | `…: queued_ack_reaction changed: takes effect at its next launch or the next server start, whichever comes first, instance kept.` | The persona's own `queued_ack_reaction` changed, to or from `false` included; the same for `ack_reaction`, and both on one persona are one effect, `queued_ack_reaction, ack_reaction changed: …`. The running instance and conversation are kept; the persona uses the new value from its next launch or from the next server start, whichever comes first. |
@@ -7617,17 +7631,17 @@ line among them.
 | `…: credentials file "<path>" changed: a new connection opens, then the old one closes, instance kept.` | The credentials file's content changed at the same path, and the persona is up. The line names the persona and the path, never a token. |
 | `…: credentials file "<path>" changed: it has no connection yet, so it retries with the new content, instance kept.` | The same, for a persona still retrying its bring-up (Slack unreachable, its working directory unusable, or held for its `claude_config_dir`, see [`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable)). |
 | `…: credentials file "<path>" changed: it is broken by its credentials now, so it will be brought up.` | The same, for a persona that is broken by its credentials: its credentials file is missing, unreadable or invalid, or Slack refused its tokens ([`persona-credentials-refused`](#persona-credentials-refused)). |
-| `…: credentials file "<path>" changed, but it cannot be used (<cause>): the current connection is kept, instance kept.` | The new content is missing, unreadable or invalid; `<cause>` is the credentials cause text, for example `credentials file does not exist` (never file content). The persona is up and keeps its current connection. Confirming it changes nothing and logs [`persona-credentials-change-failed`](#persona-credentials-change-failed). A restart reads the file as it stands, so the persona would then be `broken`: fix the file. |
-| `…: credentials file "<path>" changed, but it cannot be used (<cause>): it keeps retrying with its current content, instance kept.` | The same bad content, for a persona still retrying its bring-up. |
-| `…: credentials file "<path>" changed, but it cannot be used (<cause>): it stays broken by its credentials.` | The same bad content, for a persona broken by its credentials. It stays broken until the file is fixed. |
+| `…: credentials file "<path>" changed, but it cannot be used (<cause>): the current connection is kept, instance kept.` | The new content is missing, unreadable or invalid; `<cause>` is the credentials cause text, for example `credentials file does not exist` (never file content). The persona is up and keeps its current connection. Confirming it keeps the current connection, logs [`persona-credentials-change-failed`](#persona-credentials-change-failed), and leaves the change pending. A restart reads the file as it stands, so the persona would then be `broken`: fix the file. |
+| `…: credentials file "<path>" changed, but it cannot be used (<cause>): it keeps retrying with its current content, instance kept.` | The same bad content, for a persona still retrying its bring-up. Confirmation keeps it retrying with its current content, logs [`persona-credentials-change-failed`](#persona-credentials-change-failed), and leaves the change pending. |
+| `…: credentials file "<path>" changed, but it cannot be used (<cause>): it stays broken by its credentials.` | The same bad content, for a persona broken by its credentials. Confirmation logs its usual credentials diagnostic, leaves it broken and leaves nothing pending until the file changes again. Fix the file and confirm the new change; see [Recovering a persona broken by its credentials](#recovering-a-persona-broken-by-its-credentials). |
 | `persona "<name>" (key=<key>) is added; whether it can come up could not be checked.` | A new persona whose credentials and working directory the check couldn't examine (see the `cannot check` line below). It isn't counted differently in the header. |
 | `…: credentials file "<path>" changed; whether it is broken by its credentials now could not be checked.` | A credentials change whose persona's bring-up state couldn't be read (see the `cannot check` line below). With bad content it starts `credentials file "<path>" changed, but it cannot be used (<cause>);`. |
 | `server-wide setting channel_mode changed: turns <open or strict> mode on, applied in place at once, from the next event, tool call, prompt and notice, for "<name>" (key=<key>), ….` | The channel-mode switch changed. Every persona present before and after the edit is named, in `config.json` order; with none, the line ends `; no persona is affected.` instead. It applies in place at the confirmation, with no restart and every session kept (see [Confirming a pending change](#confirming-a-pending-change)). Writing `"strict"` where the selector was absent is no effective change. Before turning open mode on, review each app's channels and past `unclaimed-channel` lines (see [Turning open mode on or off](../../docs/channel-modes.md#turning-open-mode-on-or-off)). |
-| `server-wide setting <name> changed: once applied, it is recorded and takes effect at the next server start after that.` | A top-level setting such as `port` or `bind`. Never `append_system_prompt_file`, `system_prompt_mode`, `queued_ack_reaction` or `ack_reaction`, which have their own lines below. |
+| `server-wide setting <name> changed: once applied, it is recorded and takes effect at the next server start after that.` | A top-level setting such as `port` or `bind`. Never `append_system_prompt_file`, `system_prompt_mode`, `queued_ack_reaction` or `ack_reaction`, which have their own lines below. For `port` / `bind`, supported edited Codex personas add `After that server start, the next launch of each of these personas starts a new conversation: "helpdesk" (key=helpdesk).` in the strict example. The comma-separated list follows configuration order, including added/restored Codex personas and excluding removed/refused entries; there is no suffix when none qualifies. Confirmation records the change without inspecting rows or touching sessions. Start the server on the confirmed settings when ready; each listed persona starts a new conversation at its next launch after that start. |
 | `server-wide setting <name> changed: once applied, it is recorded, and the CLI takes it from the record from then on (the running server does not use it).` | `stop_timeout` or `exit_timeout`, which only the CLI uses. |
 | `server-wide setting <name> changed: once applied, it is recorded, the CLI takes it from the record from then on, and the running server uses it from its next start.` | `agent_director_call_timeout_ms`, which both the CLI and the server use. |
 | `server-wide setting stop_hook_bootstrap changed: inherited by "<name>" (key=<key>), …; once applied, reply reminders use it immediately.` | The listed personas inherit the changed reminder default; subsequent checks use it. |
-| `server-wide setting claude_config_dir changed: inherited by "<name>" (key=<key>), …; takes effect at each one's next launch, which starts fresh (the conversation is not resumed), instance kept until then.` | The top-level `claude_config_dir` changed; each listed persona's next launch starts a new conversation. |
+| `server-wide setting claude_config_dir changed: inherited by "<name>" (key=<key>), …; takes effect at each one's next launch, which starts fresh (the conversation is not resumed), instance kept until then.` | The top-level `claude_config_dir` changed; only inheriting Claude personas are listed, never Codex or refused personas. In the strict example only `"planner" (key=planner)` inherits it. Confirmation records the change; each listed persona's next launch starts a new conversation. Wait for that launch or use a named `clean_restart` after confirmation. |
 | `server-wide setting <name> changed: inherited by "<name>" (key=<key>), …; takes effect at each one's next launch, instance kept (a conversation started by an earlier release, of any persona, gets it at its next launch; one resumed with fresh_system_prompt false gets it at its next fresh conversation).` | The top-level `append_system_prompt_file` (compared by real path) or `system_prompt_mode` changed. Each listed persona inherits it and gets it at its next launch, instance kept. A conversation started by an earlier release, of any persona (one that sets its own prompt keys included), gets it at its next launch, since such a conversation uses the top-level prompt settings; one resumed with `fresh_system_prompt` `false` gets it at its next fresh conversation. The preview lists a persona when its effective value equals the old default before the edit and the new default afterward, even if it explicitly sets the new value in that edit; an unchanged overriding value is not listed. When only `append_system_prompt_file` changed and the top-level `system_prompt_mode` is `none` before and after the edit, the line ends `takes effect at each one's next launch, instance kept (a conversation resumed with fresh_system_prompt false gets it at its next fresh conversation).` Such a change leaves what an earlier-release conversation uses the same. |
 | `server-wide setting <name> changed: inherited by "<name>" (key=<key>), …; takes effect at each one's next launch or the next server start, whichever comes first, instance kept.` | The top-level `queued_ack_reaction` or `ack_reaction` changed. Each listed persona inherits it and uses the new value from its next launch or from the next server start, whichever comes first, keeping its instance and conversation. The preview uses the same effective-value rule as the prompt keys: equal to the old default before the edit and the new default afterward, even if the edit explicitly sets the new value on the persona. An unchanged overriding value, including `false`, is not listed. |
 | `server-wide setting <name> changed: once applied, it is recorded; no persona inherits it; any conversation started by an earlier release gets it at its next launch, instance kept.` | The top-level `append_system_prompt_file` or `system_prompt_mode` changed, but no persona is listed for it. A conversation started by an earlier release still uses the top-level prompt settings, so it gets the change at its next launch, if one exists. |
@@ -7635,14 +7649,15 @@ line among them.
 | `server-wide setting stop_hook_bootstrap changed: once applied, it is recorded; no persona inherits the change, so no reply reminder is affected.` | The top-level `stop_hook_bootstrap` changed, but no persona's effective reminder value follows the change from the old default to the new one. |
 
 **Agent refusal and identity.** These previews use the configured declarations,
-with no agent-director read or observation of the current conversation. Only
-Claude is supported. The startup/CLI message deliberately retains its indexed
+with no agent-director read or observation of the current conversation. Claude and
+Codex are supported. The startup/CLI message deliberately retains its indexed
 reference; see [`persona-agent-refused`](#persona-agent-refused) for that diagnostic.
 
 With identity unchanged, refusal closes Slack and MCP without kill, pause,
 teardown, retirement or recovery. Restoration uses current credentials once
 through normal bring-up, so local failures or Slack retries can still keep it
-down. Saving alone does none of this.
+down. A supported-to-supported switch only records next-launch effects at
+confirmation and keeps the running persona. Saving alone does none of this.
 
 Queues, Thread Memory and saved choices stay; accepted `/interject` and cron
 work waits for restored service.
@@ -7666,9 +7681,9 @@ does not preserve the retired old identity's conversation. Read both halves befo
 revert the identity edit. For example:
 
 ```text
-persona "alpha" (key=alpha) is added: agent must name a supported agent: "claude". It will not run until a supported agent is added; its session and conversation are kept.
-DESTRUCTIVE: persona "alpha" (key=alpha) working_directory changed to "/srv/work/alpha2": the old identity will be retired: its session stopped and never resumed. The new identity is recorded: agent must name a supported agent: "claude". It will not run until a supported agent is added; its session and conversation are kept.
-persona "alpha" (key=alpha): channels changed: applied in place immediately, instance kept. agent must name a supported agent: "claude". It will not run until a supported agent is added; its session and conversation are kept.
+persona "alpha" (key=alpha) is added: agent must name a supported agent: "claude", "codex". It will not run until a supported agent is added; its session and conversation are kept.
+DESTRUCTIVE: persona "alpha" (key=alpha) working_directory changed to "/srv/work/alpha2": the old identity will be retired: its session stopped and never resumed. The new identity is recorded: agent must name a supported agent: "claude", "codex". It will not run until a supported agent is added; its session and conversation are kept.
+persona "alpha" (key=alpha): channels changed: applied in place immediately, instance kept. agent must name a supported agent: "claude", "codex". It will not run until a supported agent is added; its session and conversation are kept.
 ```
 
 The missing-key composites use the missing-key reason from the table instead.
@@ -7680,8 +7695,8 @@ connection swap is promised. Fix an unusable file before confirming.
 One persona's effects share one line, joined by `; `, for example
 `persona "bravo" (key=bravo): channels changed: applied in place immediately, instance kept; credentials file "<path>" changed: a new connection opens, then the old one closes, instance kept.`
 A persona's own next-launch effects come one per group, each with its
-warning, if any: the `claude_config_dir` and `model`/`effort` effects (in that order)
-first, then the prompt-key effect, then the reaction effect, for example
+warning, if any: the selected `claude_config_dir` or `codex_home` and `model`/`effort` effects
+first, then the prompt-key effect, then the reaction effect, then the Agent switch, for example
 `persona "bravo" (key=bravo): claude_config_dir changed: takes effect at its next launch, which starts fresh (the conversation is not resumed), instance kept until then; ack_reaction changed: takes effect at its next launch or the next server start, whichever comes first, instance kept.`
 
 **Invalid.** When the edit can't be applied, the preview is one line and
@@ -7721,7 +7736,8 @@ If the check can't gather a fact the preview needs, it logs one line, and the
 preview says that fact `could not be checked` instead of guessing:
 `[slack] reload: cannot check <what>: <error>; the preview says it could not be checked`.
 `<what>` is `whether the added persona "<name>" (key=<key>) can come up`,
-`the claude_config_dir of persona "<name>" (key=<key>)` (a changed one),
+`the claude_config_dir of persona "<name>" (key=<key>)` or
+`the codex_home of persona "<name>" (key=<key>)` (a changed Agent Folder),
 `the bring-up state of persona "<name>" (key=<key>)` or
 `the append_system_prompt_file "<path>"` (a persona's own). The line is logged once, and again
 only after a check that gathered every fact. It is an internal error: report
@@ -8665,7 +8681,7 @@ See the `Session connected with CWD "<path>" — no matching persona` and `Sessi
 
 ### Symptom: A persona is refused because its agent is missing or unsupported
 
-Set its required `agent` to exact `"claude"`. See [`persona-agent-refused`](#persona-agent-refused) for the full diagnostic and preserved state; this persona has no `persona-start` line.
+Set its required `agent` to exact `"claude"` or `"codex"`. See [`persona-agent-refused`](#persona-agent-refused) for the full diagnostic and preserved state; this persona has no `persona-start` line.
 
 ### Symptom: A persona doesn't come up or doesn't answer
 
@@ -8676,7 +8692,7 @@ If it went silent after a `model` change, see [the model-error entry](#symptom-a
 
 ### Symptom: A persona seems silent after its `model` was set or changed
 
-CSCB accepts any `model` name it can pass. If Claude Code does not know the name, the persona launches but its requests fail with Claude Code's model error. With the operator's say-so, attach to its session (`tmux attach -t =slack_bot_<key>`) to read the error.
+CSCB accepts any `model` name it can pass. If the selected Agent does not know the name, the persona launches but its requests fail with that Agent's model error. With the operator's say-so, attach to its session (`tmux attach -t =slack_bot_<key>`) to read the error.
 
 1. Correct the name, or remove `model`, in `config.json`.
 2. [Confirm the change](../../docs/reload.md#reload) and wait for `reload-applied`.

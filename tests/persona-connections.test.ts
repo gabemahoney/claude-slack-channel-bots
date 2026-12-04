@@ -6998,7 +6998,7 @@ interface BringUpFixtureOptions {
   /** Persona names, in config order; default A and B. */
   names?: string[]
   /** Further fields of a persona's spec, by name (e.g. a shared `working_directory`). */
-  specs?: Record<string, Omit<PersonaSpec, 'name'>>
+  specs?: Record<string, PersonaSpec>
   dryRun?: boolean
   /** A persona's stub script, by name. */
   slack?: Record<string, StubSlackOptions>

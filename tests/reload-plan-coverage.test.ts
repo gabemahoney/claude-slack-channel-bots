@@ -63,6 +63,7 @@ import {
 import { applyStepInputs } from '../src/reload-apply.ts'
 import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX } from './test-helpers/credentials.ts'
 import { makePersona } from './test-helpers/persona-config.ts'
+import { CLAUDE_PROFILE, CODEX_PROFILE, isSupportedAgent } from '../src/agent-profiles.ts'
 
 let root: string
 
@@ -162,15 +163,17 @@ describe('every persona field the loader accepts is classified', () => {
 
   // The preview reports a persona's own next-launch settings in
   // NEXT_LAUNCH_SETTINGS order, so the order is part of what it shows.
-  test('the next-launch settings are claude_config_dir, model and effort, the prompt keys, then the reaction keys, in that order', () => {
+  test('next-launch settings preserve order with the new Agent Folder beside the directory and Agent last', () => {
     expect([...NEXT_LAUNCH_SETTINGS]).toEqual([
       'claude_config_dir',
+      'codex_home',
       'model',
       'effort',
       'append_system_prompt_file',
       'system_prompt_mode',
       'queued_ack_reaction',
       'ack_reaction',
+      'agent',
     ])
   })
 })
@@ -179,7 +182,7 @@ describe('every persona field the loader accepts is classified', () => {
  * The next-launch settings with no top-level value: set on a persona entry
  * only, so no persona inherits them and none is a persona default.
  */
-const NEXT_LAUNCH_WITHOUT_TOP_LEVEL: readonly string[] = ['model', 'effort']
+const NEXT_LAUNCH_WITHOUT_TOP_LEVEL: readonly string[] = ['codex_home', 'model', 'effort', 'agent']
 
 describe('every top-level key the loader accepts is compared', () => {
   // A top-level key is a persona default when a persona entry accepts it too:
@@ -202,7 +205,7 @@ describe('every top-level key the loader accepts is compared', () => {
   // NEXT_LAUNCH_SETTINGS. Either is a change of its reload effect; if
   // intended, move it out of NEXT_LAUNCH_WITHOUT_TOP_LEVEL and update the
   // persona-defaults rule above and its row in docs/testing-guide.md.
-  test.each(['model', 'effort'])('%s is a next-launch setting with no top-level value', (setting) => {
+  test.each([...NEXT_LAUNCH_WITHOUT_TOP_LEVEL])('%s is a next-launch setting with no top-level value', (setting) => {
     expect(NEXT_LAUNCH_WITHOUT_TOP_LEVEL).toContain(setting)
     expect(NEXT_LAUNCH_SETTINGS as readonly string[]).toContain(setting)
     expect(PERSONA_ENTRY_KEYS as readonly string[]).toContain(setting)
@@ -351,6 +354,8 @@ describe.each(['strict', 'open'] as const)('Agent service classification in %s m
   test.each([
     ['missing to supported', undefined, 'claude', 'bring-up'],
     ['unsupported to supported', 'unknown', 'claude', 'bring-up'],
+    ['missing to Codex', undefined, 'codex', 'bring-up'],
+    ['Codex to unsupported', 'codex', 'unknown', 'refuse'],
     ['supported to missing', 'claude', undefined, 'refuse'],
     ['supported to unsupported', 'claude', 'unknown', 'refuse'],
     ['missing to unsupported', undefined, 'unknown', 'refusal-changed'],
@@ -363,7 +368,7 @@ describe.each(['strict', 'open'] as const)('Agent service classification in %s m
     expect(changePlanCounts(plan)).toEqual({ added: 0, removed: 0, destructive: 0, inPlace: 1, credentials: 0, settings: 0 })
     const change = plan.inPlace[0]!.agentChange
     expect(change?.kind).toBe(kind)
-    expect(plan.refused.map(p => [p.key, p.reason])).toEqual(after === 'claude' ? [] : [['alpha', after === undefined ? 'missing' : 'unsupported']])
+    expect(plan.refused.map(p => [p.key, p.reason])).toEqual(isSupportedAgent(after) ? [] : [['alpha', after === undefined ? 'missing' : 'unsupported']])
     const inputs = applyStepInputs(plan, previous, candidate)
     expect(inputs.inPlace[0]!.agentChange).toEqual(change)
     expect(inputs.refused).toEqual(plan.refused)
@@ -374,13 +379,14 @@ describe.each(['strict', 'open'] as const)('Agent service classification in %s m
   test.each([
     ['missing', undefined, undefined],
     ['supported', 'claude', 'claude'],
+    ['supported Codex', 'codex', 'codex'],
     ['unsupported spellings', 'unknown', 'another'],
     ['unsupported types', { rejected: true }, false],
   ] as const)('%s rewrites have no effective Agent change', (_label, before, after) => {
     const plan = planBetween(agentInput(before), agentInput(after))
     expect(classesOf(plan)).toEqual(classes({ unchanged: ['alpha'], noEffectiveChange: true }))
     expect(changePlanCounts(plan)).toEqual({ added: 0, removed: 0, destructive: 0, inPlace: 0, credentials: 0, settings: 0 })
-    expect(plan.refused).toHaveLength(after === 'claude' ? 0 : 1)
+    expect(plan.refused).toHaveLength(isSupportedAgent(after) ? 0 : 1)
     assertNoLeak(plan)
   })
 
@@ -389,6 +395,22 @@ describe.each(['strict', 'open'] as const)('Agent service classification in %s m
     expect(plan.inPlace[0]!.agentChange?.kind).toBe('refuse')
     expect(plan.refused[0]!.reason).toBe('unsupported')
     assertNoLeak(plan)
+  })
+
+  test.each(['to Codex', 'to Claude', 'Codex folder'] as const)('%s is next-launch only, counted once, with no lifecycle projection', kind => {
+    const before = input({ channel_mode }, { agent: kind === 'to Codex' ? CLAUDE_PROFILE.agent : CODEX_PROFILE.agent })
+    const after = input({ channel_mode }, kind === 'to Claude'
+      ? { agent: CLAUDE_PROFILE.agent }
+      : { agent: CODEX_PROFILE.agent, ...(kind === 'Codex folder' ? { codex_home: join(root, 'changed-account') } : {}) })
+    const plan = planBetween(before, after)
+    const own = kind === 'Codex folder' ? ['codex_home'] : [kind === 'to Codex' ? 'codex_home' : 'claude_config_dir', 'agent']
+    expect(classesOf(plan)).toEqual(classes({ nextLaunch: [['alpha', own]] }))
+    expect(changePlanCounts(plan)).toEqual({ added: 0, removed: 0, destructive: 0, inPlace: 1, credentials: 0, settings: 0 })
+    const inputs = applyStepInputs(plan, parse(before), parse(after))
+    expect([inputs.inPlace, inputs.credentials, inputs.credentialsBroken, inputs.removed, inputs.added, inputs.destructiveOld, inputs.destructiveNew]).toEqual([[], [], [], [], [], [], []])
+    const { previous, applied, refused, ...actions } = inputs
+    expect(Object.values(actions)).toEqual(Object.values(actions).map(() => []))
+    assertNoLeak({ plan, inputs })
   })
 })
 

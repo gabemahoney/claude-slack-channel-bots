@@ -250,7 +250,7 @@ describe('buildPersonaAgentArgs', () => {
   // The configuration's one persona sets each row's keys, so the template is
   // built from personas that carry them, and the builder is handed that
   // persona as buildSpawnParams hands it.
-  type StartRow = [label: string, keys: Pick<PersonaSpec, 'model' | 'effort'>, elements: string[]]
+  type StartRow = [label: string, keys: Pick<Extract<PersonaSpec, { agent?: 'claude' }>, 'model' | 'effort'>, elements: string[]]
   const startRows: StartRow[] = [
     ['neither key', {}, []],
     ['model only', { model: 'opus[1m]' }, [`${MODEL_ARG_PREFIX}opus[1m]`]],

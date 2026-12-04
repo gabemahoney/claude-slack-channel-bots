@@ -41,7 +41,9 @@
  */
 
 import { queueRetentionClause } from './reload-preview-clauses.ts'
-import { CLAUDE_PROFILE, sameAgentDeclaration, type SupportedAgent } from './agent-profiles.ts'
+import { AGENT_ONLY_SETTINGS, CLAUDE_PROFILE, agentProfileFor, sameAgentDeclaration, type SupportedAgent } from './agent-profiles.ts'
+import { agentSwitchClause, AGENT_FOLDER_NEXT_LAUNCH_CLAUSE, mcpUrlChangeClause } from './reload-preview-clauses.ts'
+export { agentSwitchClause, AGENT_FOLDER_NEXT_LAUNCH_CLAUSE, mcpUrlChangeClause } from './reload-preview-clauses.ts'
 import { restoredAgentClause, REFUSED_AGENT_KEPT_CLAUSE } from './reload-preview-clauses.ts'
 import { REVIEW_OMISSION_CLAUSE, REVIEW_FUTURE_CLAUSE, REVIEW_RESET_CLAUSE, REVIEW_RETENTION_CLAUSE, REVIEW_ABSENCE_REPLACEMENT } from './reload-preview-clauses.ts'
 import type { ReviewedChannelEffect } from './shared-channels.ts'
@@ -142,6 +144,10 @@ export interface ChangePlanFacts {
    * path.
    */
   realPath(path: string): string
+  /** Selected Agent Folder's strict real path; never an ordinary-path lexical fallback. */
+  agentFolderRealPath?(persona: Persona): string | FactUnknown
+  /** Strict comparison of folder declarations, including server-wide defaults. */
+  strictRealPath?(path: string): string | FactUnknown
   /**
    * Dry run: no credentials file is read, and
    * credentials never count as changed. Default false.
@@ -242,11 +248,10 @@ export const IN_PLACE_SETTINGS = [
   'dm.contact',
   'stop_hook_bootstrap',
   'reaction_notices',
-  'agent',
 ] as const
 
 /** A setting applied in place. `channels`: the set of channel IDs; `delivery`: a kept channel's mode. */
-export type InPlaceSetting = (typeof IN_PLACE_SETTINGS)[number]
+export type InPlaceSetting = (typeof IN_PLACE_SETTINGS)[number] | 'agent'
 
 /** The server-wide setting that picks the channel mode; it has a preview line of its own. */
 export const MODE_SWITCH_SETTING = 'channel_mode'
@@ -260,12 +265,14 @@ export const MODE_SWITCH_SETTING = 'channel_mode'
  */
 export const NEXT_LAUNCH_SETTINGS = [
   'claude_config_dir',
+  'codex_home',
   'model',
   'effort',
   'append_system_prompt_file',
   'system_prompt_mode',
   'queued_ack_reaction',
   'ack_reaction',
+  'agent',
 ] as const
 
 /** A setting that takes effect at the persona's next launch. */
@@ -391,6 +398,7 @@ export interface CredentialsPersonaChange extends ChangePlanPersonaRef {
 
 /** A persona whose next launch changes. */
 export interface NextLaunchPersonaChange extends ChangePlanPersonaRef {
+  agentSwitch?: { before: SupportedAgent; after: SupportedAgent }
   /**
    * Settings the persona's own entry changed, in `NEXT_LAUNCH_SETTINGS`
    * order; a changed `model` or `effort` is always here.
@@ -431,6 +439,8 @@ export interface InheritingPersonaRef extends ChangePlanPersonaRef {
 
 /** A changed server-wide setting, compared by resolved value (paths by real path). */
 export interface ServerSettingChange {
+  /** Configured profiles whose next launch needs a new conversation after a port/bind change. */
+  mcpUrlChangedFor?: ChangePlanPersonaRef[]
   /** The top-level key. */
   name: string
   /**
@@ -579,6 +589,16 @@ function samePathWith(facts: ChangePlanFacts): (a: string | undefined, b: string
   return (a, b) => a === b || (a !== undefined && b !== undefined && facts.realPath(a) === facts.realPath(b))
 }
 
+function sameFolderPathWith(facts: ChangePlanFacts): (a: unknown, b: unknown) => boolean {
+  return (a, b) => {
+    if (a === b) return true
+    if (typeof a !== 'string' || typeof b !== 'string') return false
+    const left = facts.strictRealPath?.(a)
+    const right = facts.strictRealPath?.(b)
+    return left !== undefined && right !== undefined && left !== FACT_UNKNOWN && right !== FACT_UNKNOWN && left === right
+  }
+}
+
 /** Shared channel, destination, DM, reminder, Reaction Notice and Agent settings apply in place in either mode. */
 function personaSectionChanges(before: ConfiguredPersona, after: ConfiguredPersona): InPlaceSetting[] {
   const was = new Map(before.channels.map((c) => [c.id, c.delivery]))
@@ -591,9 +611,22 @@ function personaSectionChanges(before: ConfiguredPersona, after: ConfiguredPerso
     'dm.contact': before.dm.contact !== after.dm.contact,
     stop_hook_bootstrap: before.stop_hook_bootstrap !== after.stop_hook_bootstrap,
     reaction_notices: before.reaction_notices !== after.reaction_notices,
-    agent: before.agentStatus !== after.agentStatus || before.refusal?.reason !== after.refusal?.reason || !sameAgentDeclaration(before.agent, after.agent),
+    agent: agentServiceChange(before, after) !== undefined,
   }
-  return IN_PLACE_SETTINGS.filter((setting) => changed[setting])
+  const settings: InPlaceSetting[] = IN_PLACE_SETTINGS.filter((setting) => changed[setting])
+  if (changed.agent) settings.push('agent')
+  return settings
+}
+
+/** No selected folder exists for a refusal. Only strict facts can equate different declarations. */
+function sameAgentFolder(before: ConfiguredPersona, after: ConfiguredPersona, facts: ChangePlanFacts): boolean {
+  if (!isSupportedPersona(before) || !isSupportedPersona(after)) return !isSupportedPersona(before) && !isSupportedPersona(after)
+  const oldKey = agentProfileFor(before.agent).agentFolder.settingKey
+  const newKey = agentProfileFor(after.agent).agentFolder.settingKey
+  if (oldKey === newKey && before[oldKey] === after[newKey]) return true
+  const oldPath = facts.agentFolderRealPath?.(before)
+  const newPath = facts.agentFolderRealPath?.(after)
+  return oldPath !== undefined && newPath !== undefined && oldPath !== FACT_UNKNOWN && newPath !== FACT_UNKNOWN && oldPath === newPath
 }
 
 /** Refusal structure is normalized by config; rejected values never reach the plan. */
@@ -630,16 +663,33 @@ function settingOf(config: PersonaConfig, name: string): unknown {
  * is used either way.
  */
 function nextLaunchChanges(
-  before: PersonaFields,
-  after: PersonaFields,
+  before: ConfiguredPersona,
+  after: ConfiguredPersona,
   applied: PersonaConfig,
   candidate: PersonaConfig,
   samePath: ReturnType<typeof samePathWith>,
+  facts: ChangePlanFacts,
 ): { own: NextLaunchSetting[]; inherited: NextLaunchSetting[] } {
   const own: NextLaunchSetting[] = []
   const inherited: NextLaunchSetting[] = []
   const promptOffThroughout = before.system_prompt_mode === 'none' && after.system_prompt_mode === 'none'
   for (const setting of NEXT_LAUNCH_SETTINGS) {
+    if (setting === 'agent') {
+      if (isSupportedPersona(before) && isSupportedPersona(after) && !sameAgentDeclaration(before.agent, after.agent)) own.push(setting)
+      continue
+    }
+    if (AGENT_ONLY_SETTINGS.some(({ settingKey }) => settingKey === setting)) {
+      if (!isSupportedPersona(before) || !isSupportedPersona(after)) continue
+      const folder = agentProfileFor(after.agent).agentFolder
+      if (folder.settingKey !== setting || sameAgentFolder(before, after, facts)) continue
+      const oldFolder = agentProfileFor(before.agent).agentFolder
+      const sameFolderPath = sameFolderPathWith(facts)
+      const followsDefault = folder.inheritTopLevel && oldFolder.inheritTopLevel && oldFolder.settingKey === setting &&
+        !sameFolderPath(settingOf(applied, setting), settingOf(candidate, setting)) &&
+        sameFolderPath(before[setting], settingOf(applied, setting)) && sameFolderPath(after[setting], settingOf(candidate, setting))
+      ;(followsDefault ? inherited : own).push(setting)
+      continue
+    }
     if (setting === 'append_system_prompt_file' && promptOffThroughout) continue
     const same = (a: unknown, b: unknown): boolean => sameSetting(setting, a, b, samePath)
     if (same(before[setting], after[setting])) continue
@@ -816,7 +866,7 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
         credentials_file: persona.credentials_file,
         working_directory: persona.working_directory,
       }
-      if (!samePath(before.claude_config_dir, persona.claude_config_dir)) {
+      if (!sameAgentFolder(before, persona, facts)) {
         const unresolvable = isSupportedPersona(persona) ? facts.configDirProblem?.(persona) : undefined
         if (unresolvable !== undefined) change.configDirUnresolvable = unresolvable
       }
@@ -847,11 +897,14 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
       plan.credentials.push({ ...ref, path: persona.credentials_file, credentialsBroken, retrying, problem })
       changed = true
     }
-    const nextLaunch = nextLaunchChanges(before, persona, applied, next, samePath)
+    const nextLaunch = nextLaunchChanges(before, persona, applied, next, samePath, facts)
     if (nextLaunch.own.length > 0 || nextLaunch.inherited.length > 0) {
       const change: NextLaunchPersonaChange = { ...ref, ...nextLaunch }
+      if (nextLaunch.own.includes('agent') && isSupportedPersona(before) && isSupportedPersona(persona)) {
+        change.agentSwitch = { before: before.agent, after: persona.agent }
+      }
       const changedSettings = [...nextLaunch.own, ...nextLaunch.inherited]
-      if (changedSettings.includes('claude_config_dir')) {
+      if (AGENT_ONLY_SETTINGS.some(({ settingKey }) => changedSettings.includes(settingKey))) {
         const unresolvable = isSupportedPersona(persona) ? facts.configDirProblem?.(persona) : undefined
         if (unresolvable !== undefined) change.configDirUnresolvable = unresolvable
       }
@@ -865,7 +918,10 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
   }
 
   for (const name of SERVER_SETTINGS) {
-    if (sameSetting(name, settingOf(applied, name), settingOf(next, name), samePath)) continue
+    const same = AGENT_ONLY_SETTINGS.some(({ settingKey }) => settingKey === name)
+      ? sameFolderPathWith(facts)(settingOf(applied, name), settingOf(next, name))
+      : sameSetting(name, settingOf(applied, name), settingOf(next, name), samePath)
+    if (same) continue
     if (name === MODE_SWITCH_SETTING) {
       // the mode turned on applies in place to every persona
       // present in both configurations.
@@ -884,7 +940,10 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
       continue
     }
     if (!isInheritedDefault(name)) {
-      plan.settings.push({ name })
+      const mcpUrlChangedFor = name === 'port' || name === 'bind'
+        ? next.personas.filter(isSupportedPersona).filter(p => agentProfileFor(p.agent).mcpUrlChangeStartsNewConversation).map(refOf)
+        : undefined
+      plan.settings.push({ name, ...(mcpUrlChangedFor?.length ? { mcpUrlChangedFor } : {}) })
       continue
     }
     const inheritedBy = plan.nextLaunch
@@ -1141,17 +1200,19 @@ function addedLine(p: AddedPersonaChange, refused?: RefusedPersonaChange): strin
 export type NextLaunchLine = 'own' | 'top-level'
 
 /** The clause groups of the `NEXT_LAUNCH_SETTINGS`: each setting's effect is worded by its group. */
-type NextLaunchClauseGroup = 'claude_config_dir' | 'model_effort' | 'prompt' | 'reactions'
+type NextLaunchClauseGroup = 'claude_config_dir' | 'model_effort' | 'prompt' | 'reactions' | 'agent'
 
 /** The one clause group of each next-launch setting. */
 const NEXT_LAUNCH_CLAUSE_GROUP = {
   claude_config_dir: 'claude_config_dir',
+  codex_home: 'claude_config_dir',
   model: 'model_effort',
   effort: 'model_effort',
   append_system_prompt_file: 'prompt',
   system_prompt_mode: 'prompt',
   queued_ack_reaction: 'reactions',
   ack_reaction: 'reactions',
+  agent: 'agent',
 } as const satisfies Record<NextLaunchSetting, NextLaunchClauseGroup>
 
 /** The clause groups of the inherited defaults: the only groups with a top-level line. */
@@ -1176,8 +1237,9 @@ function nextLaunchWhose(line: NextLaunchLine): string {
 const NEXT_LAUNCH_CLAUSES: {
   [G in NextLaunchClauseGroup]: (line: G extends TopLevelClauseGroup ? NextLaunchLine : 'own', earlierReleaseUnaffected: boolean) => string
 } = {
-  claude_config_dir: (line) =>
+  claude_config_dir: (line) => line === 'own' ? AGENT_FOLDER_NEXT_LAUNCH_CLAUSE :
     `takes effect at ${nextLaunchWhose(line)} next launch, which starts fresh (the conversation is not resumed), instance kept until then`,
+  agent: () => 'takes effect at its next launch, instance kept until then',
   prompt: (line, earlierReleaseUnaffected) => {
     const head = `takes effect at ${nextLaunchWhose(line)} next launch, instance kept`
     if (line === 'own') {
@@ -1289,6 +1351,10 @@ function modifiedLine(
   }
   if (nextLaunch !== undefined) {
     for (const { group, settings } of nextLaunchGroups(nextLaunch.own)) {
+      if (group === 'agent') {
+        if (nextLaunch.agentSwitch) effects.push(agentSwitchClause(nextLaunch.agentSwitch.before, nextLaunch.agentSwitch.after, ref.key))
+        continue
+      }
       const warning =
         group === 'claude_config_dir'
           ? configDirWarning(nextLaunch.configDirUnresolvable, 'at that launch')
@@ -1388,7 +1454,8 @@ function settingLine(s: ServerSettingChange): string {
     return `${prefix} ${recorded}, the CLI takes it from the record from then on, and the running server uses it from its next start.`
   }
   if (s.inheritedBy === undefined || !isInheritedDefault(s.name)) {
-    return `${prefix} ${recorded} and takes effect at the next server start after that.`
+    const mcpClause = mcpUrlChangeClause((s.mcpUrlChangedFor ?? []).map(p => renderPersonaRef(p.name, p.key)))
+    return `${prefix} ${recorded} and takes effect at the next server start after that.${mcpClause ? ` ${mcpClause}` : ''}`
   }
   const earlierReleaseUnaffected = s.earlierReleaseUnaffected === true
   if (s.inheritedBy.length === 0) {

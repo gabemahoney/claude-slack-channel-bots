@@ -127,6 +127,7 @@ function peerActivity(run: ReloadRun, key: string) {
 async function confirmAgent(h: ReloadHarness, run: ReloadRun, input: PersonaConfigInput, key: string, supported = true) {
   const candidate: PersonaConfigInput = { ...input, personas: input.personas.map(p => {
     if (p.name !== key) return p
+    if (p.agent === 'codex') throw new Error('historical upgrade fixture must not contain Codex')
     const changed = { ...p, agent: 'claude' as const }
     if (!supported) Reflect.deleteProperty(changed, 'agent')
     return changed

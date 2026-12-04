@@ -396,7 +396,7 @@ function expectNoSlackCall(): void {
  * Apply `p` with its DMs switch set to `on` (and any other overrides, `dm`
  * fields such as `contact` included) as the persona `getPersona` returns now.
  */
-function applyPersona(p: Persona, on: boolean, overrides: Partial<Persona> = {}): Persona {
+function applyPersona(p: Persona, on: boolean, overrides: Partial<Pick<Persona, 'channels' | 'dm' | 'permission_prompts' | 'ack_reaction'>> = {}): Persona {
   const applied: Persona = { ...p, ...overrides, dm: { ...p.dm, ...overrides.dm, enabled: on } }
   h.personas.set(p.key, applied)
   return applied

@@ -18308,7 +18308,7 @@ describe('step 6, the sequence-launch entry, its reuse spawn and the sequence\'s
     const { h, p } = buildRecoveryCase({ personas: [{ model: 'Yapok', effort: 'medium' }, {}] })
     const persona = harnessPersona(h, p)
     const own = cannedGetResult({}, persona, h.home)
-    const relabelled = (values: StartValues) => ({ ...own, labels: { ...own.labels, ...startLabelsOf(values) } })
+    const relabelled = (values: Pick<Persona, 'model' | 'effort'>) => ({ ...own, labels: { ...own.labels, ...startLabelsOf(values) } })
     const facts = { resumeEnabled: true, cwdMatches: true, configDirMatches: true, retired: false }
 
     // An earlier release's row (no Start Labels), one key matching, and another spelling of the model.

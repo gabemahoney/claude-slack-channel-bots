@@ -1,4 +1,4 @@
-import { CLAUDE_PROFILE, SUPPORTED_AGENTS } from '../src/agent-profiles.ts'
+import { CLAUDE_PROFILE, CODEX_PROFILE, SUPPORTED_AGENTS } from '../src/agent-profiles.ts'
 import { deliveryResultSamples, deliveryCurrentSamples } from './test-helpers/shared-channels.ts'
 import * as recoveryClauses from '../src/reload-preview-clauses.ts'
 import { CHANNEL_TARGET_STATE_UNRESOLVED, channelDeliveryChannelRefusal, channelDeliveryDeclarativeRefusal, channelDeliveryUnreadableRefusal, channelDeliveryValueRefusal, FUNGIBLE_TARGET_REFUSAL, MCP_INSTRUCTIONS, MCP_INSTRUCTIONS_MAX_CHARS, STRICT_TARGET_REFUSAL, THREAD_HYBRID_GLOSS, personaNotAppliedRefusal, sessionNotMatchedRefusal, SET_CHANNEL_DELIVERY_CHANNEL_DESCRIPTION, SET_CHANNEL_DELIVERY_DELIVERY_DESCRIPTION, SET_CHANNEL_DELIVERY_DESCRIPTION, SET_CHANNEL_DELIVERY_ATTEMPT_DESCRIPTION, SET_CHANNEL_DELIVERY_INTENT_DESCRIPTION, channelDeliveryAttemptInputRefusal, channelDeliveryDryRunRefusal, channelDeliveryAttemptResultText, channelDeliveryCurrentFactsText } from '../src/registry.ts'
@@ -1022,6 +1022,8 @@ describe('README.md', () => {
     /** each next-launch setting keeps the instance until the persona's next launch. */
     const NEXT_LAUNCH_SESSION: Record<NextLaunchSetting, string> = {
       claude_config_dir: 'Kept until the next launch',
+      codex_home: 'Kept until the next launch',
+      agent: 'Kept until the next launch',
       model: 'Kept until the next launch',
       effort: 'Kept until the next launch',
       append_system_prompt_file: 'Kept',
@@ -1050,7 +1052,8 @@ describe('README.md', () => {
     /** Shared review also covers same-value assignments, with no ordinary in-place diff. */
     const SHARED_REVIEW_ROW: Expected = { label: 'reviewed channel assignments', find: naming('channels'), session: 'Kept', destructive: false }
 
-    const AGENT_ROW: Expected = { label: 'agent declaration', find: naming('agent'), session: 'Kept', destructive: false }
+    const agentSwitchRow = (row: Row) => naming('agent')(row) && /switch/i.test(row.change)
+    const AGENT_ROW: Expected = { label: 'agent declaration', find: row => naming('agent')(row) && !agentSwitchRow(row), session: 'Kept', destructive: false }
 
     /**
      * One entry per change kind and shared review the plan classifies,
@@ -1068,7 +1071,7 @@ describe('README.md', () => {
     > = {
       sharedReview: [SHARED_REVIEW_ROW],
       inPlace: [
-        { label: IN_PLACE_SETTINGS.filter(s => s !== 'stop_hook_bootstrap' && s !== 'agent').join(', '), find: naming(...IN_PLACE_SETTINGS.filter(s => s !== 'stop_hook_bootstrap' && s !== 'agent')), session: 'Kept', destructive: false },
+        { label: IN_PLACE_SETTINGS.filter(s => s !== 'stop_hook_bootstrap').join(', '), find: naming(...IN_PLACE_SETTINGS.filter(s => s !== 'stop_hook_bootstrap')), session: 'Kept', destructive: false },
         { label: 'stop_hook_bootstrap', find: naming('stop_hook_bootstrap'), session: 'Kept', destructive: false },
         AGENT_ROW,
       ],
@@ -1082,7 +1085,7 @@ describe('README.md', () => {
       ],
       nextLaunch: NEXT_LAUNCH_SETTINGS.map((setting) => ({
         label: setting,
-        find: naming(setting),
+        find: setting === 'agent' ? agentSwitchRow : naming(setting),
         session: NEXT_LAUNCH_SESSION[setting],
         destructive: false,
       })),
@@ -1418,10 +1421,10 @@ describe('README.md', () => {
         return raw.personas.flatMap((p, i) => SUPPORTED_AGENTS.some(agent => agent === p.agent) && isSupportedPersona(config.personas[i]!) ? [] : [i])
       }
 
-      test.each(EXAMPLE_HEADINGS)('every Bot in complete example "%s" explicitly declares Claude', heading => {
+      test.each(EXAMPLE_HEADINGS)('every Bot in complete example "%s" explicitly declares a supported Agent', heading => {
         const { raw, config } = loadExample(heading)
         expect(bridgeExampleProblems(raw, config)).toEqual([])
-        expect(config.personas.map(p => p.agent)).toEqual(raw.personas.map(() => 'claude'))
+        expect(raw.personas.map(p => p.agent)).toEqual(config.personas.map(p => p.agent))
         // A declaration only on the first Bot must not satisfy completeness.
         for (let i = 0; i < raw.personas.length; i++) {
           const edited = structuredClone(raw)
@@ -1430,15 +1433,33 @@ describe('README.md', () => {
         }
       })
 
-      test.each(EXAMPLE_HEADINGS)('a planted missing Agent makes example "%s" incomplete even though loading succeeds', heading => {
+      test.each(EXAMPLE_HEADINGS.flatMap(heading => ['missing', 'unsupported'].map(kind => ({ heading, kind }))))('a planted $kind Agent makes example "$heading" incomplete even though loading succeeds', ({ heading, kind }) => {
         const { raw, config } = loadExample(heading, text => {
           const raw = JSON.parse(text)
-          delete raw.personas[raw.personas.length - 1].agent
+          if (kind === 'missing') delete raw.personas[raw.personas.length - 1].agent
+          else raw.personas[raw.personas.length - 1].agent = 'unknown'
           return JSON.stringify(raw)
         })
         const index = raw.personas.length - 1
         expect(config.personas[index]!.agentStatus).toBe('refused')
         expect(bridgeExampleProblems(raw, config)).toContain(index)
+      })
+
+      test.each(EXAMPLE_HEADINGS.flatMap(heading => [false, true].map(explicit => ({ heading, explicit }))))('a planted Codex Bot in "$heading" is complete (own folder=$explicit)', ({ heading, explicit }) => {
+        const { raw, config, home } = loadExample(heading, text => {
+          const raw = JSON.parse(text)
+          const bot = raw.personas[raw.personas.length - 1]
+          bot.agent = CODEX_PROFILE.agent
+          delete bot.claude_config_dir
+          if (explicit) bot.codex_home = '~/codex-account'
+          else delete bot.codex_home
+          return JSON.stringify(raw)
+        })
+        expect(bridgeExampleProblems(raw, config)).toEqual([])
+        expect(config.personas.every(isSupportedPersona)).toBe(true)
+        expect(config.personas.at(-1)!.codex_home).toBe(explicit ? join(home, 'codex-account') : undefined)
+        expect(config.personas.at(-1)!.claude_config_dir).toBeUndefined()
+        expect(pathsOutside(config)).toEqual([])
       })
 
       test.each(EXAMPLE_HEADINGS)('the example under "%s" loads with no error, one resolved persona per entry, in order', (heading) => {
@@ -1450,12 +1471,23 @@ describe('README.md', () => {
       /** Each resolved path of `config` (every persona's, its Effective prompt file included, and the server's) outside the temp dir. */
       const pathsOutside = (config: PersonaConfig): string[] =>
         [
-          ...config.personas.flatMap((p) => [p.credentials_file, p.working_directory, p.claude_config_dir, p.append_system_prompt_file]),
+          ...config.personas.flatMap((p) => [p.credentials_file, p.working_directory, p.claude_config_dir, p.codex_home, p.append_system_prompt_file]),
           ...SERVER_PATH_SETTINGS.map((setting) => config[setting]),
         ].filter((path): path is string => path !== undefined && !path.startsWith(`${dir}/`))
 
       test.each(EXAMPLE_HEADINGS)('every path in the example under "%s" resolves under the injected temp home or the temp config dir', (heading) => {
         expect(pathsOutside(loadExample(heading).config)).toEqual([])
+      })
+
+      test('a planted Codex account outside the injected home fails the path containment check', () => {
+        const outside = '/var/tmp/example-codex-account'
+        const { config } = loadExample(EXAMPLE_HEADING, text => {
+          const raw = JSON.parse(text)
+          Object.assign(raw.personas[0], { agent: CODEX_PROFILE.agent, codex_home: outside })
+          delete raw.personas[0].claude_config_dir
+          return JSON.stringify(raw)
+        })
+        expect(pathsOutside(config)).toEqual([outside])
       })
 
       test.each([
@@ -8980,7 +9012,7 @@ const README_DEO_ROWS: readonly DocRow[] = [
     ci(`in both modes by DM when its ${code(DM_ENABLED)} is ${code('true')}`),
   ]],
 ["security: an invite changes a persona's audience", readmeSection(WHO_CAN_REACH_HEADING), [
-    ci("Each persona's Claude worker runs with tool access on the host"),
+    ci("Each persona's Agent runs with tool access on the host"),
     ci("**Assignments change a persona's audience.**"),
   ]],
 ['security: any member can point a worker at any channel they are in, private channels included, which the operator may not see', readmeSection(WHO_CAN_REACH_HEADING), [
@@ -11234,8 +11266,8 @@ const BRIDGE_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
   ]]],
   [RELOAD_DOC, ['unchanged-identity agent edits restore or refuse service with the Conversation kept', text => {
     const table = firstTable(requiredSection(text, '## What a confirmation applies', RELOAD_DOC))
-    const rows = table.rows.filter(([change]) => codeSpans(change).includes('agent'))
-    if (rows.length !== 1) throw new Error(`expected one agent effect row, found ${rows.length}`)
+    const rows = table.rows.filter(([change]) => codeSpans(change).includes('agent') && !/switch/i.test(change))
+    if (rows.length !== 1) throw new Error(`expected one agent declaration effect row, found ${rows.length}`)
     return flat(rows[0].join(' '))
   }, [/supported/i, /refus/i, /in.place/i, /identity/i, /Conversation/i, /kept/i]]],
   [ARCHITECTURE_FILE, ['required Agent schema preserves refusals and shares record validation', sectionOf(ARCHITECTURE_FILE, '### Persona config'), [

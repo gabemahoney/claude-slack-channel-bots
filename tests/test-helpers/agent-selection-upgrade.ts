@@ -77,10 +77,11 @@ export function materializeAgentUpgrade(h: ReloadHarness, release: UpgradeReleas
   }
   const input: PersonaConfigInput = JSON.parse(h.readConfig()!.toString('utf8'))
   const expand = (path: string) => path.startsWith('~/') ? join(h.home, path.slice(2)) : path
-  const personas: PersonaInput[] = input.personas.map(p => ({ ...p,
-    credentials_file: expand(p.credentials_file), working_directory: expand(p.working_directory),
-    claude_config_dir: p.claude_config_dir === undefined ? undefined : expand(p.claude_config_dir),
-  }))
+  const personas: PersonaInput[] = input.personas.map(p => {
+    const expanded = { ...p, credentials_file: expand(p.credentials_file), working_directory: expand(p.working_directory) }
+    if (expanded.claude_config_dir !== undefined) expanded.claude_config_dir = expand(expanded.claude_config_dir)
+    return expanded
+  })
   h.materialize(...personas)
   for (const bot of metadata.bots) {
     const persona = personas.find(p => p.name === bot.key)!

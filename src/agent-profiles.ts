@@ -3,17 +3,90 @@ interface AgentProfile {
   agent: string
   templateName: string
   maintenance: { retiredStopHookCleanup: boolean; memoryReadRule: boolean }
+  mcpUrlChangeStartsNewConversation: boolean
+  agentFolder: {
+    settingKey: string
+    environmentKey: string
+    defaultSubdir: string
+    inheritTopLevel: boolean
+    pathRule: 'absolute-or-tilde'
+    alwaysSetEnvironment: boolean
+  }
+  modelRule: { accepts: (value: unknown) => value is string; reason: string }
+  effortLevels: readonly string[]
+}
+
+export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+export const CODEX_EFFORT_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const
+export const MODEL_INVALID_REASON = 'model must be a non-empty string with no control characters when set.'
+
+const modelRule = {
+  accepts: (value: unknown): value is string => typeof value === 'string' && value.trim() !== '' && !/\p{Cc}/u.test(value),
+  reason: MODEL_INVALID_REASON,
 }
 
 export const CLAUDE_PROFILE = {
   agent: 'claude',
   templateName: 'slack-channel-bot',
   maintenance: { retiredStopHookCleanup: true, memoryReadRule: true },
+  mcpUrlChangeStartsNewConversation: false,
+  agentFolder: {
+    settingKey: 'claude_config_dir', environmentKey: 'CLAUDE_CONFIG_DIR', defaultSubdir: '.claude',
+    inheritTopLevel: true, pathRule: 'absolute-or-tilde', alwaysSetEnvironment: false,
+  },
+  modelRule,
+  effortLevels: EFFORT_LEVELS,
 } as const satisfies AgentProfile
 
-export const AGENT_PROFILES = { [CLAUDE_PROFILE.agent]: CLAUDE_PROFILE } as const
+export const CODEX_PROFILE = {
+  agent: 'codex',
+  templateName: 'slack-channel-bot-codex',
+  maintenance: { retiredStopHookCleanup: false, memoryReadRule: false },
+  mcpUrlChangeStartsNewConversation: true,
+  agentFolder: {
+    settingKey: 'codex_home', environmentKey: 'CODEX_HOME', defaultSubdir: '.codex',
+    inheritTopLevel: false, pathRule: 'absolute-or-tilde', alwaysSetEnvironment: true,
+  },
+  modelRule,
+  effortLevels: CODEX_EFFORT_LEVELS,
+} as const satisfies AgentProfile
+
+export const AGENT_PROFILES = { [CLAUDE_PROFILE.agent]: CLAUDE_PROFILE, [CODEX_PROFILE.agent]: CODEX_PROFILE } as const
 export type SupportedAgent = keyof typeof AGENT_PROFILES
 export const SUPPORTED_AGENTS: readonly SupportedAgent[] = Object.keys(AGENT_PROFILES) as SupportedAgent[]
+
+type Profiles = typeof AGENT_PROFILES
+export type AgentFolderSetting = Profiles[SupportedAgent]['agentFolder']['settingKey']
+
+/** Each registered Agent carries only its own accepted settings, even structurally. */
+export type SupportedPersonaAgentFields = {
+  [Agent in SupportedAgent]: {
+    agent: Agent
+    model?: string
+    effort?: Profiles[Agent]['effortLevels'][number]
+  } & Partial<Record<Profiles[Agent]['agentFolder']['settingKey'], string>>
+    & Partial<Record<Exclude<AgentFolderSetting, Profiles[Agent]['agentFolder']['settingKey']>, never>>
+}[SupportedAgent]
+
+/** One ownership table, in profile declaration order, derived from the descriptors. */
+export const AGENT_ONLY_SETTINGS = [...new Set(Object.values(AGENT_PROFILES).map(profile => profile.agentFolder.settingKey))]
+  .map(settingKey => ({
+    settingKey,
+    applicableAgents: SUPPORTED_AGENTS.filter(agent => AGENT_PROFILES[agent].agentFolder.settingKey === settingKey),
+  }))
+
+export function agentOnlySettingReason(settingKey: AgentFolderSetting, applicableAgents: readonly SupportedAgent[]): string {
+  return `${settingKey} applies only to agent ${applicableAgents.map(agent => JSON.stringify(agent)).join(', ')}.`
+}
+
+/** Agent applicability is a profile decision; consumers supply only the table entry and selected Agent. */
+export function agentOnlySettingApplies(setting: (typeof AGENT_ONLY_SETTINGS)[number], agent: SupportedAgent): boolean {
+  return setting.applicableAgents.includes(agent)
+}
+
+export function effortInvalidReason(agent: SupportedAgent): string {
+  return `effort is invalid. Allowed values are: ${agentProfileFor(agent).effortLevels.join(', ')}.`
+}
 
 /** Keep Agent-keyed selection in the profile owner alongside membership. */
 export function agentProfileFor(agent: SupportedAgent) {
@@ -32,7 +105,7 @@ export function sameAgentDeclaration(before: unknown, after: unknown): boolean {
 }
 
 // --- Receipt compatibility, separate from the supported profile registry.
-// Existing Codex rows retain their receipt schema without enabling Codex Bots.
+// Existing receipt schemas remain independent of the supported profile registry.
 export type DeliveryAgent = typeof CLAUDE_PROFILE.agent | 'codex'
 
 export function deliveryAgentOf(rowAgent: string): DeliveryAgent {

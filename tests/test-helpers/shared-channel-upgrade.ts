@@ -724,7 +724,7 @@ const ms = (iso: string): number => Date.parse(iso)
 interface CaseFile { path: string; bytes: Buffer; meta: Omit<UpgradeManifestFile, 'path'> }
 interface BuiltCase { manifest: UpgradeManifestCase; files: CaseFile[]; queues: { persona: string; records: QueueRecord[] }[] }
 
-type PersonaInput = Omit<CurrentPersonaInput, 'agent'>
+type PersonaInput = Omit<Extract<CurrentPersonaInput, { agent: 'claude' }>, 'agent'>
 type PersonaConfigInput = Omit<CurrentConfigInput, 'personas'> & { personas: PersonaInput[] }
 
 type Builders = Awaited<ReturnType<typeof loadBuilders>>
@@ -734,7 +734,7 @@ async function loadBuilders() {
   const shared = await import('./shared-channels.ts')
   const identity = await import('../../src/persona-identity.ts')
   const historicalPersona = (...args: Parameters<typeof personaConfig.makePersona>): PersonaInput => {
-    const { agent, ...historical } = personaConfig.makePersona(...args)
+    const { agent, ...historical } = personaConfig.requireClaudePersona(personaConfig.makePersona(...args))
     return historical
   }
   return { ...personaConfig, makePersona: historicalPersona, ...queue, SHARED_CHANNEL_IDS: shared.SHARED_CHANNEL_IDS, configBytes: shared.configBytes, personaKey: identity.personaKey }

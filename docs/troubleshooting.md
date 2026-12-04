@@ -26,7 +26,7 @@ Check that both configured emoji exist in the workspace, whether the persona's o
 
 **Session connects but has no persona** `server.log` shows `Session connected with CWD "<path>" — no matching persona`: the session's working directory is no persona's `working_directory`, compared by real path. A `Session refused: …` line instead means an old instance may still run in that directory (see "A persona waits on an old instance in its working directory"). [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-session-connects-but-has-no-persona).
 
-**A persona is refused because its agent is missing or unsupported** Set its required `agent` to exact `"claude"`; other personas can continue. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-is-refused-because-its-agent-is-missing-or-unsupported).
+**A persona is refused because its agent is missing or unsupported** Set its required `agent` to exact `"claude"` or `"codex"`; other personas can continue. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-is-refused-because-its-agent-is-missing-or-unsupported).
 
 **A persona doesn't come up or doesn't answer** The persona is silent. Accepted messages remain queued while its instance is unavailable. Check for `persona-agent-refused` first; otherwise find its key on its `persona-start` line in `server.log` and read its lines: each names a class (such as `persona-credentials-invalid` or `persona-directory-missing`) and the file or directory to fix. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-doesnt-come-up-or-doesnt-answer).
 

@@ -39,6 +39,21 @@ export function restoredAgentClause(agent: string, earlierReleaseAgent: string):
 export const REFUSED_AGENT_KEPT_CLAUSE =
   'It will not run until a supported agent is added; its session and conversation are kept'
 
+/** Agent names are validated; botName is the caller's formatted command argument. */
+export function agentSwitchClause(oldAgent: string, newAgent: string, botName: string): string {
+  return `agent changed from ${JSON.stringify(oldAgent)} to ${JSON.stringify(newAgent)}: takes effect at its next launch; ` +
+    `its running session is kept until then; clean_restart ${botName} applies it at once; ` +
+    `that launch starts a new conversation on ${JSON.stringify(newAgent)}, and the earlier conversation is not resumed, even after switching back`
+}
+
+export const AGENT_FOLDER_NEXT_LAUNCH_CLAUSE =
+  'takes effect at its next launch, which starts fresh (the conversation is not resumed), instance kept until then'
+
+export function mcpUrlChangeClause(personaRefs: readonly string[]): string {
+  return personaRefs.length === 0 ? '' :
+    `After that server start, the next launch of each of these personas starts a new conversation: ${personaRefs.join(', ')}.`
+}
+
 /** retained work remains bound to its original key. */
 export function queueRetentionClause(count: number): string {
   return `${count} open queued item${count === 1 ? '' : 's'} kept, delivered only if a persona with the same key is added again`

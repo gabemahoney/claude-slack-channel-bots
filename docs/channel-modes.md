@@ -21,7 +21,7 @@ A configuration still holding a removed key is rejected with an error naming its
 
 ## Who can reach a persona in open mode
 
-Read this before turning open mode on. Each persona's Claude worker runs with tool access on the host, and channel assignments determine who can reach that worker.
+Read this before turning open mode on. Each persona's Agent runs with tool access on the host, and channel assignments determine who can reach that worker.
 
 - **Assignments change a persona's audience.** A channel invitation and an applied listening choice can expose a persona's worker to new people. In open mode, a verified join without a choice creates `mentions`. This includes private channels, which the operator may not be able to see.
 - **Anyone who can reach the persona can change what it hears in a channel.** In any channel it serves, or by DM, anyone can ask the persona to set any eligible channel it is a member of to any value, including a channel they are not in. At `all`, every message in that channel then reaches the worker.
@@ -115,7 +115,7 @@ A validated unchanged channel destination stays selected after a verified leave 
 
 ## Example in open mode
 
-A complete `config.json` in open mode, with two personas. `triage` has a listed destination channel set to `mentions` and takes no DMs. `concierge` takes DMs and explicitly sends prompts and notices to its contact. Invite each app to the channels it should use; listening requires a non-off applied choice.
+A complete `config.json` in open mode, with two personas. `triage` runs on Claude, has a listed destination channel set to `mentions` and takes no DMs. `concierge` runs on Codex with its own Agent Folder, takes DMs and explicitly sends prompts and notices to its contact. Codex does not inherit a top-level `claude_config_dir`. Invite each app to the channels it should use; listening requires a non-off applied choice.
 
 ```json
 {
@@ -130,9 +130,10 @@ A complete `config.json` in open mode, with two personas. `triage` has a listed 
     },
     {
       "name": "concierge",
-      "agent": "claude",
+      "agent": "codex",
       "credentials_file": "~/.config/claude-slack-channel-bots/concierge-credentials.json",
       "working_directory": "~/projects/concierge",
+      "codex_home": "~/.codex-concierge",
       "dm": { "enabled": true, "contact": "U0123456789" },
       "permission_prompts": "dm"
     }

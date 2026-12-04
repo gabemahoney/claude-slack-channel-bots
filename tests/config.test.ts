@@ -100,6 +100,7 @@ import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { SHARED_CHANNEL_IDS, channelPopulation } from './test-helpers/shared-channels.ts'
 import { SR8_SHARED_LIST_CHANNELS, SR8_DELIVERY_CYCLE } from './test-helpers/thread-memory.ts'
+import { AGENT_PROFILES, CLAUDE_PROFILE, CODEX_PROFILE, SUPPORTED_AGENTS, agentOnlySettingReason, effortInvalidReason } from '../src/agent-profiles.ts'
 
 const MALFORMED_CHANNEL_ID = 'D0TEST001'
 
@@ -1947,10 +1948,16 @@ describe('loadPersonaConfig', () => {
       const specs = [
         { name: 'alpha', channels: [{ id: SHARED_CHANNEL_IDS.primary, delivery: 'off' as const }], permission_prompts: SHARED_CHANNEL_IDS.primary },
         { name: 'beta', channels: [], permission_prompts: DM_DESTINATION, dm: { enabled: true, contact: 'U0TEST001' } },
+        { name: 'codex_default', agent: CODEX_PROFILE.agent },
+        { name: 'codex_explicit', agent: CODEX_PROFILE.agent, codex_home: join(home, 'codex-own'), effort: CODEX_PROFILE.effortLevels[0] },
       ]
-      const input = makePersonaConfigInput({ channel_mode, personas: specs.map(spec => makePersona(spec, dir)) }, dir)
+      const defaults = { channel_mode, claude_config_dir: join(home, 'claude-shared') }
+      const input = makePersonaConfigInput({ ...defaults, personas: specs.map((spec, i) => makePersona({
+        channels: [{ id: `C0TEST${String(i + 1).padStart(3, '0')}`, delivery: 'all' }],
+        permission_prompts: `C0TEST${String(i + 1).padStart(3, '0')}`, ...spec,
+      }, dir)) }, dir)
       const actual = load(input)
-      const expected = makeMultiPersonaConfig(specs, dir, { channel_mode })
+      const expected = makeMultiPersonaConfig(specs, dir, defaults)
       expect(actual.personas).toEqual(expected.personas)
       expect(actual.channel_mode).toBe(expected.channel_mode)
       expect(JSON.stringify(input)).not.toMatch(/allow_invited_channels|fungible_destination|"invited"/)
@@ -1996,8 +2003,8 @@ describe('loadPersonaConfig', () => {
       `loadPersonaConfig: invalid persona config in "${record ? recordPath() : join(dir, 'config.json')}": Persona config validation error: personas[${index}] ${renderPersonaRef(name)}: ${reason}`
 
     test('missing and unsupported reasons name the supported choice without interpolating input', () => {
-      expect(missingPersonaAgentReason()).toBe('agent is required: add "agent": "claude". A persona started by an earlier release runs on Claude, so "agent": "claude" keeps its conversation.')
-      expect(unsupportedPersonaAgentReason()).toBe('agent must name a supported agent: "claude".')
+      expect(missingPersonaAgentReason()).toBe('agent is required: add "agent": "claude" or "agent": "codex". A persona started by an earlier release runs on Claude, so "agent": "claude" keeps its conversation.')
+      expect(unsupportedPersonaAgentReason()).toBe('agent must name a supported agent: "claude", "codex".')
     })
 
     test.each(MODES)('$mode, record=$record: supported declaration is explicit, with no sibling inheritance', ({ mode, record }) => {
@@ -2041,9 +2048,9 @@ describe('loadPersonaConfig', () => {
     })
 
     const FIRST_VIOLATIONS = [
-      { label: 'a missing required field in the same refused entry', first: {}, second: { credentials_file: undefined, agent: 'codex' }, index: 1, name: 'Ops Bot', reason: 'credentials_file is required.' },
-      { label: 'an earlier entry error before a later refusal', first: { model: `${LEAK_SENTINEL}\u0000` }, second: { agent: 'codex' }, index: 0, name: 'review_bot', reason: MODEL_INVALID_REASON },
-      { label: 'a later required-field error after an earlier refusal', first: { agent: 'codex' }, second: { credentials_file: undefined }, index: 1, name: 'Ops Bot', reason: 'credentials_file is required.' },
+      { label: 'a missing required field in the same refused entry', first: {}, second: { credentials_file: undefined, agent: 'unknown' }, index: 1, name: 'Ops Bot', reason: 'credentials_file is required.' },
+      { label: 'an earlier entry error before a later refusal', first: { model: `${LEAK_SENTINEL}\u0000` }, second: { agent: 'unknown' }, index: 0, name: 'review_bot', reason: MODEL_INVALID_REASON },
+      { label: 'a later required-field error after an earlier refusal', first: { agent: 'unknown' }, second: { credentials_file: undefined }, index: 1, name: 'Ops Bot', reason: 'credentials_file is required.' },
     ]
     test.each(MODES.flatMap(mode => FIRST_VIOLATIONS.map(row => ({ ...mode, ...row }))))(
       '$mode, record=$record: reports only $label',
@@ -2059,6 +2066,141 @@ describe('loadPersonaConfig', () => {
         `loadPersonaConfig: invalid persona config in "${record ? recordPath() : join(dir, 'config.json')}": Persona config validation error: unknown top-level field(s) in config.json: "agent".`,
       )
     })
+
+    test('Agent-dependent reasons independently pin the approved safe sentences', () => {
+      expect(agentOnlySettingReason('codex_home', [CODEX_PROFILE.agent])).toBe('codex_home applies only to agent "codex".')
+      expect(agentOnlySettingReason('claude_config_dir', [CLAUDE_PROFILE.agent])).toBe('claude_config_dir applies only to agent "claude".')
+      expect(effortInvalidReason(CODEX_PROFILE.agent)).toBe('effort is invalid. Allowed values are: none, minimal, low, medium, high, xhigh, max, ultra, persistent.')
+      expect(effortInvalidReason(CLAUDE_PROFILE.agent)).toBe('effort is invalid. Allowed values are: low, medium, high, xhigh, max.')
+      expect(MODEL_INVALID_REASON).toBe('model must be a non-empty string with no control characters when set.')
+    })
+
+    test.each(MODES.flatMap(mode => ['absent', 'absolute', '~', '~/account/../codex'].map(path => ({ ...mode, path }))))(
+      '$mode, record=$record: codex_home $path expands under the injected home without creating an account',
+      ({ mode, record, path }) => {
+        const value = path === 'absent' ? undefined : path === 'absolute' ? join(home, 'not-created', 'codex') : path
+        const before = readdirSync(home, { recursive: true })
+        const config = parseIn(inputIn(mode, entry({ agent: CODEX_PROFILE.agent, codex_home: value })), record)
+        const bot = config.personas[0]!
+        expect(bot.agentStatus).toBe('supported')
+        expect(bot.codex_home).toBe(value === undefined ? undefined : path === '~' ? home : path === 'absolute' ? value : join(home, 'codex'))
+        expect(Object.hasOwn(bot, 'codex_home')).toBe(value !== undefined)
+        expect(Object.hasOwn(bot, 'claude_config_dir')).toBe(false)
+        expect(readdirSync(home, { recursive: true })).toEqual(before)
+        assertNoLeak(config)
+      },
+    )
+
+    const BAD_FOLDERS: [string, unknown][] = [
+      ['empty', ''], ['relative', `${LEAK_SENTINEL}/account`], ['tilde-user', `~${LEAK_SENTINEL}/account`],
+      ['null', null], ['number', 1], ['boolean', false], ['array', [LEAK_SENTINEL]], ['object', { path: LEAK_SENTINEL }],
+    ]
+    const pathReason = (key: string) => `${key} must be an absolute path, "~" or a path starting with "~/".`
+    test.each(MODES.flatMap(mode => BAD_FOLDERS.map(([label, value]) => ({ ...mode, label, value }))))(
+      '$mode, record=$record: invalid codex_home ($label) is rejected without echo', ({ mode, record, value }) => {
+        expect(rejectIn(inputIn(mode, neighbour(), entry({ agent: CODEX_PROFILE.agent, codex_home: value })), record))
+          .toBe(expectedRejection(record, 1, 'Ops Bot', pathReason('codex_home')))
+      },
+    )
+
+    const FOREIGN = [
+      { agent: CLAUDE_PROFILE.agent, key: 'codex_home', own: 'claude_config_dir', allowed: CODEX_PROFILE.agent },
+      { agent: CODEX_PROFILE.agent, key: 'claude_config_dir', own: 'codex_home', allowed: CLAUDE_PROFILE.agent },
+    ] as const
+    test.each(MODES.flatMap(mode => FOREIGN.flatMap(row => [false, true].map(malformed => ({ ...mode, ...row, malformed }))))) (
+      '$mode, record=$record: $agent rejects foreign $key before any folder syntax (malformed=$malformed)',
+      ({ mode, record, agent, key, own, allowed, malformed }) => {
+        const raw = entry({ agent, [key]: malformed ? { secret: LEAK_SENTINEL } : join(home, 'foreign'), [own]: LEAK_SENTINEL })
+        expect(rejectIn(inputIn(mode, neighbour(), raw), record)).toBe(expectedRejection(record, 1, 'Ops Bot', agentOnlySettingReason(key, [allowed])))
+      },
+    )
+
+    test.each(MODES)('$mode, record=$record: top-level codex_home/model/effort are never inherited', ({ mode, record }) => {
+      for (const key of ['codex_home', 'model', 'effort']) {
+        const error = rejectIn({ ...inputIn(mode, entry({ agent: CODEX_PROFILE.agent })), [key]: LEAK_SENTINEL }, record)
+        expect(error).toBe(`loadPersonaConfig: invalid persona config in "${record ? recordPath() : join(dir, 'config.json')}": Persona config validation error: unknown top-level field(s) in config.json: "${key}".`)
+      }
+    })
+
+    test.each(MODES)('$mode, record=$record: folder validation retains its position between identity and later value rules', ({ mode, record }) => {
+      const foreign = { agent: CODEX_PROFILE.agent, claude_config_dir: LEAK_SENTINEL, codex_home: LEAK_SENTINEL }
+      const earlier = [
+        [{ dm: [] }, 'dm must be a JSON object, got array.'],
+        [{ name: undefined }, 'name is required.'],
+        [{ credentials_file: undefined }, 'credentials_file is required.'],
+        [{ working_directory: LEAK_SENTINEL }, pathReason('working_directory')],
+      ] as const
+      for (const [overrides, reason] of earlier) {
+        const error = rejectIn(inputIn(mode, entry({ ...foreign, ...overrides })), record)
+        expect(error.endsWith(`: ${reason}`)).toBe(true)
+        expect(error).not.toContain('applies only')
+      }
+      const later = [
+        { stop_hook_bootstrap: LEAK_SENTINEL }, { model: `${LEAK_SENTINEL}\u0000` }, { effort: LEAK_SENTINEL },
+        { channels: [{ id: MALFORMED_CHANNEL_ID, delivery: 'all' }] }, { permission_prompts: DM_DESTINATION },
+      ]
+      for (const overrides of later) {
+        const raw = entry({ ...foreign, ...overrides })
+        expect(rejectIn(inputIn(mode, raw), record)).toBe(expectedRejection(record, 0, 'Ops Bot', agentOnlySettingReason('claude_config_dir', [CLAUDE_PROFILE.agent])))
+        delete raw.claude_config_dir
+        expect(rejectIn(inputIn(mode, raw), record)).toBe(expectedRejection(record, 0, 'Ops Bot', pathReason('codex_home')))
+      }
+      const duplicate = entry({ agent: CODEX_PROFILE.agent, codex_home: LEAK_SENTINEL })
+      expect(rejectIn(inputIn(mode, entry(), duplicate), record)).toBe(expectedRejection(record, 1, 'Ops Bot', pathReason('codex_home')))
+    })
+
+    test.each(MODES)('$mode, record=$record: refused entries preserve unknown values and explicit folders through record round trips', ({ mode, record }) => {
+      const raw = entry({ agent: 'unknown', model: { future: ['opaque'] }, effort: ['future'], claude_config_dir: '~/claude-own', codex_home: '~/codex-own' })
+      const config = parseIn({ ...inputIn(mode, raw, { ...neighbour(), agent: undefined }), claude_config_dir: '~/inherited' }, record)
+      const [refused, omitted] = config.personas
+      expect(isRefusedPersona(refused!)).toBe(true)
+      expect(refused).toMatchObject({ model: raw.model, effort: raw.effort, claude_config_dir: join(home, 'claude-own'), codex_home: join(home, 'codex-own') })
+      expect(omitted!.claude_config_dir).toBeUndefined()
+      expect(omitted!.codex_home).toBeUndefined()
+      const again = parseRecord(inputIn(mode, { ...raw, model: refused!.model, effort: refused!.effort, claude_config_dir: refused!.claude_config_dir, codex_home: refused!.codex_home }))
+      expect(again.personas[0]).toEqual(refused)
+      assertNoLeak({ config, again })
+    })
+
+    test.each(MODES)('$mode, record=$record: a refusal skips only Agent-dependent checks', ({ mode, record }) => {
+      const invalid = [
+        ...['claude_config_dir', 'codex_home'].map(key => ({ [key]: LEAK_SENTINEL })),
+        { credentials_file: undefined }, { working_directory: LEAK_SENTINEL }, { dm: [] },
+        { channels: [{ id: MALFORMED_CHANNEL_ID, delivery: 'all' }] },
+        { channels: [{ id: SHARED_CHANNEL_IDS.primary, delivery: LEAK_SENTINEL }] },
+        { permission_prompts: DM_DESTINATION }, { stop_hook_bootstrap: LEAK_SENTINEL },
+      ]
+      for (const overrides of invalid) {
+        const supported = entry({ agent: 'codex_home' in overrides ? CODEX_PROFILE.agent : CLAUDE_PROFILE.agent, ...overrides })
+        const refused = { ...supported, agent: 'unknown', model: { future: true }, effort: ['future'] }
+        expect(rejectIn(inputIn(mode, refused), record)).toBe(rejectIn(inputIn(mode, supported), record))
+      }
+      for (const name of ['review_bot', 'review_bot_child']) {
+        const candidate = entry({ name, agent: 'unknown' })
+        const error = rejectIn(inputIn(mode, neighbour(), candidate), record)
+        expect(error).toBe(rejectIn(inputIn(mode, neighbour(), { ...candidate, agent: CLAUDE_PROFILE.agent }), record))
+      }
+    })
+
+    test.each(MODES)('$mode, record=$record: valid unusable Claude defaults affect only Claude; malformed globals still fail first', ({ mode, record }) => {
+      const dangling = join(home, 'unusable-claude')
+      symlinkSync(join(home, 'absent'), dangling)
+      const defaults = { claude_config_dir: dangling, mcp_config_path: join(dangling, 'mcp.json'), fresh_system_prompt: false, stop_hook_bootstrap: false }
+      for (const mixed of [false, true]) {
+        const config = parseIn({ ...inputIn(mode, entry({ agent: CODEX_PROFILE.agent }), ...(mixed ? [neighbour()] : [])), ...defaults }, record)
+        expect(config.personas[0]).toMatchObject({ agentStatus: 'supported', stop_hook_bootstrap: false })
+        for (const key of ['claude_config_dir', 'mcp_config_path', 'fresh_system_prompt']) expect(Object.hasOwn(config.personas[0]!, key)).toBe(false)
+        if (mixed) expect(config.personas[1]!.claude_config_dir).toBe(dangling)
+        assertNoLeak(config)
+      }
+      for (const key of ['claude_config_dir', 'mcp_config_path', 'fresh_system_prompt']) {
+        const malformed = { [key]: { secret: LEAK_SENTINEL } }
+        const error = rejectIn({ ...inputIn(mode, entry({ agent: CODEX_PROFILE.agent, credentials_file: undefined })), ...malformed }, record)
+        expect(error).toBe(rejectIn({ ...inputIn(mode), ...malformed }, record))
+        expect(error).toContain(key)
+        expect(error).not.toContain('personas[0]')
+      }
+    })
   })
 
   // Per-persona model and effort, in both channel modes and in record mode (a
@@ -2067,8 +2209,8 @@ describe('loadPersonaConfig', () => {
   // from src/config.ts; every rejection is leak-checked (loadError, or
   // recordError below).
   describe('model and effort', () => {
-    const EFFORT_REASON = `effort is invalid. Allowed values are: ${EFFORT_LEVELS.join(', ')}.`
-    const MODES = [...CHANNEL_MODES, 'record'] as const
+    const EFFORT_REASON = effortInvalidReason(CLAUDE_PROFILE.agent)
+    const MODES = ['strict', 'open', 'strict record', 'open record'] as const
     type LoadMode = (typeof MODES)[number]
     const MODE_NAME = 'Ops Bot'
     const MODE_REF = `personas[0] ${renderPersonaRef(MODE_NAME)}`
@@ -2097,15 +2239,15 @@ describe('loadPersonaConfig', () => {
     /** The persona entry named `MODE_NAME`; `overrides` may hold values of any shape. */
     const modeEntry = (overrides: Record<string, unknown>) => makePersona({ name: MODE_NAME, ...overrides } as Partial<PersonaInput>, dir)
     /** `personas` in file form; record mode reads a strict-mode file, and open mode writes `channel_mode`. */
-    const underMode = (mode: LoadMode, ...personas: unknown[]) => (mode === 'open' ? { channel_mode: mode, personas } : { personas })
+    const underMode = (mode: LoadMode, ...personas: unknown[]) => ({ channel_mode: mode.startsWith('open') ? 'open' : 'strict', personas })
     const configIn = (mode: LoadMode, overrides: Record<string, unknown>) =>
       underMode(mode, modeEntry(overrides), makePersona({ name: 'review_bot' }, dir))
 
-    const loadIn = (mode: LoadMode, input: unknown) => (mode === 'record' ? parseBytes(input, true) : load(input))
+    const loadIn = (mode: LoadMode, input: unknown) => (mode.endsWith('record') ? parseBytes(input, true) : load(input))
 
     /** The whole rejection of `input` in `mode`, and the source path it names. */
     const rejectIn = (mode: LoadMode, input: unknown) =>
-      mode === 'record'
+      mode.endsWith('record')
         ? { message: recordError(input), source: recordPath() }
         : { message: loadError(input), source: join(dir, 'config.json') }
 
@@ -2117,15 +2259,18 @@ describe('loadPersonaConfig', () => {
       ['neither key', {}],
       ['both keys', { model: 'opus', effort: 'high' }],
       ['model only, opus[1m]', { model: 'opus[1m]' }],
-      ...EFFORT_LEVELS.map((level): [string, Record<string, unknown>] => [`effort only, ${level}`, { effort: level }]),
       ['a model holding spaces', { model: 'claude opus 5' }],
       ['a model holding =', { model: 'opus=1m' }],
       ['a model starting with -', { model: '-opus' }],
       ['a model with leading and trailing spaces, untrimmed', { model: '  opus  ' }],
     ]
 
-    test.each(MODES.flatMap((mode) => VALID.map(([label, written]) => ({ mode, label, written }))))(
-      '$mode mode, $label: loads as written, and a sibling setting neither key has no model or effort property',
+    const validByAgent = SUPPORTED_AGENTS.flatMap(agent => [
+      ...VALID,
+      ...AGENT_PROFILES[agent].effortLevels.map((effort): [string, Record<string, unknown>] => [`effort only, ${effort}`, { effort }]),
+    ].map(([label, written]) => ({ agent, label, written: { ...written, agent } as Record<string, unknown> })))
+    test.each(MODES.flatMap(mode => validByAgent.map(row => ({ mode, ...row }))))(
+      '$mode mode, $agent, $label: loads as written, and a sibling setting neither key has no model or effort property',
       ({ mode, written }) => {
         const config = loadIn(mode, configIn(mode, written))
         assertNoLeak(config, 'config')
@@ -2160,20 +2305,27 @@ describe('loadPersonaConfig', () => {
       ['a number', 3],
       ['a boolean', true],
       ['an array', ['high']],
+      ['an object', { value: LEAK_SENTINEL }],
+      ['a padded level', ' high '],
+      ['an empty string', ''],
     ]
     const INVALID = [
       ...INVALID_MODELS.map(([label, value]) => ({ key: 'model', label, value, reason: MODEL_INVALID_REASON })),
       ...INVALID_EFFORTS.map(([label, value]) => ({ key: 'effort', label, value, reason: EFFORT_REASON })),
     ]
 
-    test.each(MODES.flatMap((mode) => INVALID.map((row) => ({ mode, ...row }))))(
-      '$mode mode: $key as $label is rejected with the persona reference and the reason, never the value',
-      ({ mode, key, value, reason }) => {
-        const input = configIn(mode, { [key]: value })
+    const invalidByAgent = SUPPORTED_AGENTS.flatMap(agent => [
+      ...INVALID,
+      ...(agent === CLAUDE_PROFILE.agent ? [{ key: 'effort', label: 'a Codex-only level', value: CODEX_PROFILE.effortLevels[0], reason: EFFORT_REASON }] : []),
+    ].map(row => ({ ...row, agent, reason: row.key === 'effort' ? effortInvalidReason(agent) : row.reason })))
+    test.each(MODES.flatMap(mode => invalidByAgent.map(row => ({ mode, ...row }))))(
+      '$mode mode, $agent: $key as $label is rejected with the persona reference and the reason, never the value',
+      ({ mode, agent, key, value, reason }) => {
+        const input = configIn(mode, { agent, [key]: value })
         const { message, source } = rejectIn(mode, input)
         expect(message).toBe(expectedRejection(source, reason))
         if (typeof value === 'string' && value.trim() !== '') expect(message).not.toContain(value)
-        if (mode === 'record') expect(causeOf(message)).toBe(causeOf(loadError(input)))
+        if (mode.endsWith('record')) expect(causeOf(message)).toBe(causeOf(loadError(input)))
       },
     )
 
