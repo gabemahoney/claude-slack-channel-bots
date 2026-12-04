@@ -2160,7 +2160,9 @@ describe('Slack call failures', () => {
 
     expect(result.isError).toBe(true)
     expect(result.content[0]!.text).toBe(
-      `Tool "${tool}" failed for persona ${renderPersonaRef(h.alpha.name, h.alpha.key)}: the tool call failed${reason}.`,
+      tool === 'reply' && outcome.kind === 'network'
+        ? `Tool "reply" stopped because the Slack outcome is unknown: text part 1 of 1 may already be in Slack. Confirmed: 0 of 1 message(s) to ${A_ALL}. No remaining parts were sent. Check with fetch_messages before resending.`
+        : `Tool "${tool}" failed for persona ${renderPersonaRef(h.alpha.name, h.alpha.key)}: the tool call failed${reason}.`,
     )
     assertNoLeak({ result, lines: h.lines })
   })
@@ -2248,6 +2250,14 @@ describe("Slack's refusals as tool errors in open mode", () => {
       const text = result.content[0]!.text
       const thrown = await libraryError(outcome)
       expect(result.isError).toBe(true)
+      if (tool === 'reply') {
+        expect(result).toEqual({ isError: true, content: [{ type: 'text', text:
+          `Tool "reply" stopped because the Slack outcome is unknown: text part 1 of 1 may already be in Slack. Confirmed: 0 of 1 message(s) to ${UNCONFIGURED}. No remaining parts were sent. Check with fetch_messages before resending.` }] })
+        expect(stubOf(h.alpha).calls.postMessage).toHaveLength(1)
+        expect(stubOf(h.beta).callLog).toEqual([])
+        assertNoLeak({ result, lines: h.lines })
+        return
+      }
       expect(text).toBe(slackRefusalToolErrorText(tool, persona, UNCONFIGURED, undefined))
       for (const element of [renderPersonaRef(persona.name, persona.key), UNCONFIGURED]) expect(text).toContain(element)
       expect(text).not.toContain(libraryText(thrown))
@@ -3060,6 +3070,45 @@ describe('reply files: nested upload completions observed on the real client', (
     expect(done()).toBe(true)
   }
 
+  test.each([false, true])('b.sh3 one nested upload confirmed before an unknown aggregate, text=%s, keeps its file fact and stops', async text => {
+    const recording = makeRecordingOwnPostObserver(), stub = stubOf(h.alpha)
+    trackAck(h.alpha.key, A_ALL, MSG_TS)
+    stub.script.post.push({ kind: 'ok', result: { ts: TEXT_TS } })
+    stub.uploadGroups.push(2)
+    stub.script.completeUpload.push(completion('F0DONE0001', A_ALL, SHARE_TS), { kind: 'http', status: 500 })
+    const session = await openWith(h.alpha, observedDeps(recording.observer))
+    const result = await session.call('reply', { chat_id: A_ALL, text: text ? 'here' : '', files: [inboxFile('one.txt'), inboxFile('two.txt')], message_id: MSG_TS })
+    expect(fileEndAnswers(recording)).toEqual([
+      { kind: 'confirmed', channel: A_ALL, file: 'F0DONE0001' }, { kind: 'no-answer' },
+    ])
+    expectOwnPostPairs(recording, text ? 3 : 2)
+    expect([stub.calls.postMessage.length, stub.calls.filesUploadV2.length, stub.calls.completeUploadExternal.length]).toEqual([text ? 1 : 0, 1, 2])
+    expect(stub.calls.reactionsRemove).toEqual([REMOVE_EYES])
+    expect(result).toEqual({ isError: true, content: [{ type: 'text', text:
+      `Tool "reply" stopped because the Slack outcome is unknown: the unconfirmed file upload may already be in Slack. Confirmed: ${text ? '1 of 1' : '0 of 0'} message(s) to ${A_ALL}${text ? ` [ts: ${TEXT_TS}]` : ''}; 1 of 2 file(s) uploaded. No remaining parts were sent. Check with fetch_messages before resending.` }] })
+  })
+
+  test('b.sh3 all nested completions confirmed before aggregate rejection retain successful reply', async () => {
+    const recording = makeRecordingOwnPostObserver(), stub = stubOf(h.alpha)
+    stub.script.post.push({ kind: 'ok', result: { ts: TEXT_TS } })
+    stub.uploadGroups.push(2)
+    stub.script.completeUpload.push(completion('F0DONE0001'), completion('F0DONE0002'))
+    const original = stub.web.filesUploadV2
+    stub.web.filesUploadV2 = (async (...args: Parameters<typeof original>) => {
+      await Reflect.apply(original, stub.web, args)
+      throw new Error('opaque aggregate rejection after confirmation')
+    }) as typeof original
+    const session = await openWith(h.alpha, observedDeps(recording.observer))
+    const result = await session.call('reply', { chat_id: A_ALL, text: 'here', files: [inboxFile('one.txt'), inboxFile('two.txt')] })
+    expect(fileEndAnswers(recording)).toEqual([
+      { kind: 'confirmed', channel: A_ALL, file: 'F0DONE0001' },
+      { kind: 'confirmed', channel: A_ALL, file: 'F0DONE0002' },
+    ])
+    expectOwnPostPairs(recording, 3)
+    expect([stub.calls.postMessage.length, stub.calls.filesUploadV2.length, stub.calls.completeUploadExternal.length]).toEqual([1, 1, 2])
+    expect(result).toEqual({ content: [{ type: 'text', text: `Sent 1 message(s) + 2 file(s) to ${A_ALL} [ts: ${TEXT_TS}]` }] })
+  })
+
   test('a group completed before its aggregate rejected keeps its one confirmation, counts as uploaded and clears the ack once; the other group\'s failure reports the partial post and nothing is posted or completed again', async () => {
     const recording = makeRecordingOwnPostObserver()
     const ownPosts = recording.observer
@@ -3289,6 +3338,74 @@ async function replyReached(done: () => boolean, io?: DurableIoSettle) {
 }
 
 describe('reply own-post call boundaries', () => {
+  test.each((['strict', 'open', 'DM'] as const).flatMap(mode => [0, 1].map(sent => ({ mode, sent }))))(
+    'b.sh3 $mode: unknown text after $sent confirmed parts stops all later parts and reports uncertainty', async ({ mode, sent }) => {
+      if (mode === 'DM') applyPersona(h.alpha, true)
+      if (mode === 'open') { h.mode = 'open'; applyOpenAlpha(false) }
+      const target = mode === 'DM' ? 'U0USER001' : mode === 'open' ? UNCONFIGURED : A_ALL
+      const channel = mode === 'DM' ? stubOpenedDmId(target) : target
+      const where = mode === 'DM' ? `${channel} (the DM with ${target})` : channel
+      const stub = stubOf(h.alpha), recording = makeRecordingOwnPostObserver()
+      const textTs = '1700000000.000001'
+      trackAck(h.alpha.key, channel, MSG_TS)
+      const consumed: unknown[][] = []
+      const deps = depsWithReplySettings({ reply_chunk_mode: 'length', reply_chunk_limit: 3 })
+      const session = await openReply({ ...deps, ownPosts: recording.observer,
+        ...(mode === 'open' ? { getChannelMode: () => h.mode } : {}),
+        consumeAck: (...args) => { consumed.push(args); return args[3] ? consumeAck(args[0], args[1], args[2], args[3], args[4]) : consumeAck(args[0], args[1], args[2]) },
+      })
+      if (sent) stub.script.post.push({ kind: 'ok', result: { ts: textTs } })
+      stub.script.post.push(sent ? { kind: 'http', status: 503 } : { kind: 'network' })
+      const files = [replyFile('one.bin'), replyFile('two.bin')]
+      const result = await session.call('reply', { chat_id: target, text: 'aaabbbccc', files, message_id: MSG_TS })
+      expect(stub.calls.postMessage.map(call => [call.channel, 'text' in call ? call.text : undefined])).toEqual(['aaa', 'bbb'].slice(0, sent + 1).map(text => [channel, text]))
+      expect(stub.calls.filesUploadV2).toEqual([])
+      expect(stub.calls.conversationsHistory).toEqual([])
+      expect(stub.calls.conversationsReplies).toEqual([])
+      expect(stub.calls.reactionsRemove).toEqual(sent ? [{ channel, timestamp: MSG_TS, name: 'eyes' }] : [])
+      expect(consumed).toHaveLength(sent)
+      expect(recording.calls.filter(c => c.kind === 'end').map(c => c.answer)).toEqual([
+        ...(sent ? [{ kind: 'confirmed' as const, channel, ts: textTs }] : []), { kind: 'no-answer' as const },
+      ])
+      expectOwnPostPairs(recording, sent + 1)
+      expect(stubOf(h.beta).callLog).toEqual([])
+      expect(result).toEqual({ isError: true, content: [{ type: 'text', text:
+        `Tool "reply" stopped because the Slack outcome is unknown: text part ${sent + 1} of 3 may already be in Slack. Confirmed: ${sent} of 3 message(s) to ${where}${sent ? ` [ts: ${textTs}]` : ''}; 0 of 2 file(s) uploaded. No remaining parts were sent. Check with fetch_messages before resending.` }] })
+      assertNoLeak({ result, lines: h.lines })
+    },
+  )
+
+  test.each([false, true])('b.sh3 unknown aggregate upload after text=%s preserves only confirmed text and consumes no extra ack', async text => {
+    const stub = stubOf(h.alpha), recording = makeRecordingOwnPostObserver()
+    trackAck(h.alpha.key, A_ALL, MSG_TS)
+    stub.script.upload.push({ kind: 'timeout' })
+    const consumed: unknown[][] = []
+    const session = await openReply({ ...h.deps, ownPosts: recording.observer,
+      consumeAck: (...args) => { consumed.push(args); return args[3] ? consumeAck(args[0], args[1], args[2], args[3], args[4]) : consumeAck(args[0], args[1], args[2]) },
+    })
+    const result = await session.call('reply', { chat_id: A_ALL, text: text ? 'here' : '', files: [replyFile()], message_id: MSG_TS })
+    expect(stub.calls.postMessage).toHaveLength(text ? 1 : 0)
+    expect(stub.calls.filesUploadV2).toHaveLength(1)
+    expect(consumed).toHaveLength(text ? 1 : 0)
+    expect(stub.calls.reactionsRemove).toEqual(text ? [REMOVE_EYES] : [])
+    expect(fileEndAnswers(recording)).toEqual([{ kind: 'no-answer' }])
+    expectOwnPostPairs(recording, text ? 2 : 1)
+    expect(result).toEqual({ isError: true, content: [{ type: 'text', text:
+      `Tool "reply" stopped because the Slack outcome is unknown: the unconfirmed file upload may already be in Slack. Confirmed: ${text ? '1 of 1' : '0 of 0'} message(s) to ${A_ALL}${text ? ' [ts: 1700000000.000001]' : ''}; 0 of 1 file(s) uploaded. No remaining parts were sent. Check with fetch_messages before resending.` }] })
+  })
+
+  test('b.sh3 exact unknown-result builder examples', async () => {
+    // Resolve only inside this test so an absent new export cannot hide the
+    // behavioral baseline regressions above.
+    const { replyOutcomeUnknownText } = await import('../src/registry.ts')
+    expect(replyOutcomeUnknownText({ where: 'C0TARGET', sent: 0, total: 2, uploaded: 0, files: 0 }, { kind: 'text', index: 1 })).toBe(
+      'Tool "reply" stopped because the Slack outcome is unknown: text part 1 of 2 may already be in Slack. Confirmed: 0 of 2 message(s) to C0TARGET. No remaining parts were sent. Check with fetch_messages before resending.')
+    expect(replyOutcomeUnknownText({ where: 'C0TARGET', sent: 1, total: 3, lastTs: '1700000000.000001', uploaded: 0, files: 2 }, { kind: 'text', index: 2 })).toBe(
+      'Tool "reply" stopped because the Slack outcome is unknown: text part 2 of 3 may already be in Slack. Confirmed: 1 of 3 message(s) to C0TARGET [ts: 1700000000.000001]; 0 of 2 file(s) uploaded. No remaining parts were sent. Check with fetch_messages before resending.')
+    expect(replyOutcomeUnknownText({ where: 'C0TARGET', sent: 1, total: 1, lastTs: '1700000000.000001', uploaded: 1, files: 2 }, { kind: 'upload' })).toBe(
+      'Tool "reply" stopped because the Slack outcome is unknown: the unconfirmed file upload may already be in Slack. Confirmed: 1 of 1 message(s) to C0TARGET [ts: 1700000000.000001]; 1 of 2 file(s) uploaded. No remaining parts were sent. Check with fetch_messages before resending.')
+  })
+
   test.each(['channel', 'opened DM'] as const)('%s: three chunks and two files have independent operations, exact content and ready gates', async targetKind => {
     const stub = stubOf(h.alpha), gates = Array.from({ length: 5 }, holdOwnPostReady)
     const recording = makeRecordingOwnPostObserver(gates.map(gate => ({ ready: gate.ready })))

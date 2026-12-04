@@ -5,12 +5,12 @@ import * as fs from 'node:fs'
 import { join } from 'node:path'
 import { CONFLICT_NOTICE_HUMAN_ONLY_LINE } from '../src/conflict-latch.ts'
 import { DELIVERY_STUCK_AFTER_MS, DELIVERY_ROW_POLL_MS, ENTER_DELAY_MS, THREAD_REPLY_HOLD_MS, RETYPE_BACKOFF_MS } from '../src/delivery-constants.ts'
-import { NOTICE_CORRECTION_TIMEOUT_MS, type NoticeCorrectionOutcome } from '../src/notice-correction.ts'
+import { NOTICE_CORRECTION_TIMEOUT_MS, createOriginalConversationPoster, correctPostedNotice, type NoticeCorrectionOutcome } from '../src/notice-correction.ts'
 import type { AcceptedInput, QueueItem, ReactionAcceptedInput, ReplyReminderQueue, SlackKey } from '../src/delivery-queue.ts'
 import { createDeliveryPreparation, type DeliveryPreparation } from '../src/delivery-intake.ts'
 import type { DeliveryReason, DeliveryStatus } from '../src/delivery-engine.ts'
 import { buildDeliveryDiagnostic, buildDeliveryStuckNotice, buildMessageNotSavedNotice, buildMessageSavedAfterRetryNotice, buildStorageNoticeRecoveryLine, buildMessageNotTakenInNotice, buildMessagesWaitingNotice, buildQueueRecordUnreadableNotice, deliveryIdentity, deliveryStuckRemedy, MESSAGE_DELIVERED, MESSAGE_NOT_SAVED, MESSAGE_NOT_TAKEN_IN, MESSAGE_RECEIVED, MESSAGE_RETYPED, QUEUE_KEPT, QUEUE_UNWRITABLE, type DeliveryReportState, type DeliveryStuckReason } from '../src/delivery-notices.ts'
-import { formatPersonaNotice } from '../src/persona-notifier.ts'
+import { formatPersonaNotice, type PostedPersonaNotice } from '../src/persona-notifier.ts'
 import { MESSAGE_PARTIAL_RECEIPT, PERSONA_DESTINATION_FAILED } from '../src/persona-diagnostics.ts'
 import { OWN_POST_CANCELLED } from '../src/persona-destination.ts'
 import { holdOwnPostReady, makeRecordingOwnPostObserver, type OwnPostStep } from './test-helpers/own-post.ts'
@@ -21,7 +21,9 @@ import { makeDeliveryNoticeHarness, makeStorageNoticeHarness, STORAGE_NOTICE_IDS
 import { injectedInput, queuePath, readQueue } from './test-helpers/delivery-queue.ts'
 import { durableIo } from './test-helpers/durable-io.ts'
 import { partialReceiptText, partialReceiptSuffix } from './test-helpers/partial-receipt.ts'
-import { openedDm } from './test-helpers/slack-stub.ts'
+import { asWebClient, makeStubSlack, makeDeferredWebApiCall, openedDm } from './test-helpers/slack-stub.ts'
+import { createFakeClock } from './test-helpers/fake-clock.ts'
+import { LEAK_SENTINEL } from './test-helpers/credentials.ts'
 import { appendTranscript, pastedText, promptEntry, replyEntry } from './test-helpers/working-row-panes.ts'
 import { heldSlackInput, HOLD_FIELDS, memoryHold, postHold, slackInput } from './test-helpers/delivery-queue.ts'
 import type { HoldField } from '../src/delivery-queue.ts'
@@ -45,6 +47,79 @@ afterEach(async () => { for (const r of runs.splice(0)) { try {
   const path = join(r.root, 'queue')
   assertNoLeak({ logs: r.logs, posts: r.h.allPosts(), lines: r.rig.lines, queue: existsSync(path) ? writtenFile(path) : undefined })
 } finally { await r.cleanup() } } })
+
+describe('b.sh3 bounded source and correction post outcomes', () => {
+  test.each(['outcome_unknown', 'timeout'] as const)('unknown recovery line preserves the safe reason %s', reason => {
+    const line = buildStorageNoticeRecoveryLine('Alpha', { chat_id: 'C0SOURCE1', ts: '1700000000.000001' }, 'correction', { outcome: 'unknown', reason })
+    expect(line).toContain(`recovery=correction outcome=unknown reason=${reason}`)
+    expect(line).toContain('chat_id="C0SOURCE1" ts="1700000000.000001"')
+  })
+
+  test.each(['network', 'HTTP', 'timeout after send', 'timeout then late rejection', 'timeout before send'] as const)('source post %s preserves uncertainty only after Slack was called', async kind => {
+    const clock = createFakeClock(), stub = makeStubSlack({ leakMarker: LEAK_SENTINEL })
+    const gate = holdOwnPostReady(), late = makeDeferredWebApiCall()
+    const own = makeRecordingOwnPostObserver(kind === 'timeout before send' ? [{ ready: gate.ready }] : [])
+    const poster = createOriginalConversationPoster({ clientFor: () => asWebClient(stub.web), ownPosts: own.observer })
+    stub.script.post.push(kind === 'network' ? { kind: 'network' } : kind === 'HTTP' ? { kind: 'http', status: 503 } : late.outcome)
+    const pending = poster('alpha', { channel: 'C0SOURCE1', parent: '1700000000.000001' }, 'original notice', {
+      clock, signal: new AbortController().signal, isActive: () => true,
+    })
+    try {
+      await clock.flush()
+      if (kind.startsWith('timeout')) await clock.advance(NOTICE_CORRECTION_TIMEOUT_MS)
+      const result = await pending
+      expect(result).toEqual(kind === 'timeout before send' ? { outcome: 'failed', reason: 'timeout' }
+        : { outcome: 'unknown', reason: kind.startsWith('timeout') ? 'timeout' : 'outcome_unknown' })
+      if (kind.startsWith('timeout')) {
+        expect(own.calls.filter(c => c.kind === 'end')).toEqual([])
+        gate.resolve()
+        if (kind === 'timeout after send') late.settle({ kind: 'ok', result: { ts: '1700000000.000002' } })
+        if (kind === 'timeout then late rejection') late.settle({ kind: 'network' })
+        await clock.flush()
+      }
+      expect(stub.calls.postMessage).toHaveLength(kind === 'timeout before send' ? 0 : 1)
+      expect(own.calls.filter(c => c.kind === 'end').map(c => c.answer.kind)).toEqual([
+        kind === 'timeout before send' ? 'failed' : kind === 'timeout after send' ? 'confirmed' : 'no-answer',
+      ])
+      await clock.advance(NOTICE_CORRECTION_TIMEOUT_MS * 2)
+      expect(stub.calls.postMessage).toHaveLength(kind === 'timeout before send' ? 0 : 1)
+      expect(clock.pending()).toEqual([])
+      expect(stub.calls.update).toEqual([])
+      assertNoLeak({ result, posts: stub.calls.postMessage })
+    } finally {
+      gate.resolve()
+      if (!late.settled) late.settle()
+      await clock.flush(); await pending
+    }
+  })
+
+  test.each(['transport edit', 'HTTP edit', 'no original ts'] as const)('%s permits one same-place fallback whose unknown result is terminal', async kind => {
+    const stub = makeStubSlack({ leakMarker: LEAK_SENTINEL }), clock = createFakeClock(), own = makeRecordingOwnPostObserver()
+    stub.script.update.push(kind === 'transport edit' ? { kind: 'network' } : { kind: 'http', status: 500 })
+    stub.script.post.push({ kind: 'timeout' })
+    const outcomes: unknown[] = [], formatted: string[] = []
+    const post: PostedPersonaNotice = { client: asWebClient(stub.web), channelId: 'D0ORIGINAL',
+      ts: kind === 'no original ts' ? undefined : '1700000000.000001',
+      format: text => { formatted.push(text); return `formatted: ${text}` },
+      ownPost: { key: 'alpha', surface: 'notice', observer: own.observer },
+    }
+    await correctPostedNotice(post, 'distinct recovery text', { clock, signal: new AbortController().signal,
+      isActive: () => true, logOutcome: (operation, outcome) => { outcomes.push({ operation, ...outcome }) },
+    })
+    expect(stub.calls.update).toHaveLength(kind === 'no original ts' ? 0 : 1)
+    expect(stub.calls.postMessage).toEqual([noticePost('D0ORIGINAL', 'formatted: distinct recovery text')])
+    expect(formatted).toEqual(['distinct recovery text'])
+    expect(own.calls.filter(c => c.kind === 'end').map(c => c.answer)).toEqual([{ kind: 'no-answer' }])
+    expect(outcomes).toEqual([
+      expect.objectContaining({ operation: 'edit', outcome: 'failed' }),
+      { operation: 'correction', outcome: 'unknown', reason: 'outcome_unknown' },
+    ])
+    await clock.advance(NOTICE_CORRECTION_TIMEOUT_MS * 2)
+    expect(stub.calls.postMessage).toHaveLength(1)
+    expect(clock.pending()).toEqual([])
+    assertNoLeak({ outcomes, posts: stub.calls.postMessage })
+  })
+})
 
 describe('delivery text refusal diagnostics retain work (b.2hb)', () => {
   const noInput = { outcome: 'not_started', keys_sent: false, submission_confirmed: false, enter_may_have_been_sent: false }
@@ -1483,7 +1558,7 @@ describe('b.vki storage-warning recovery through real intake and Slack destinati
     await r.h.clock.advance(NOTICE_CORRECTION_TIMEOUT_MS - 1)
     expect(recoveryLines(r)).toEqual([editTimeout])
     await r.h.clock.advance(1)
-    const outcomes = [editTimeout, recoveryLine(r, 'correction', { outcome: 'failed', reason: 'timeout' })]
+    const outcomes = [editTimeout, recoveryLine(r, 'correction', { outcome: 'unknown', reason: 'timeout' })]
     expect(recoveryLines(r)).toEqual(outcomes)
     expect(r.h.clock.pendingCount()).toBe(0)
     // A late rejection and a late success are both observed but do not alter the bounded result.
@@ -1512,6 +1587,33 @@ describe('b.vki storage-warning recovery through real intake and Slack destinati
       recoveryLine(r, 'correction', { outcome: 'success' }),
     ])
     expect(r.h.clock.pendingCount()).toBe(0)
+  })
+
+  test('b.sh3 an unknown storage warning retains its original DM for one distinct recovery, never replaying the warning', async () => {
+    const own = makeRecordingOwnPostObserver(), r = await storage({ ownPosts: own.observer })
+    r.h.stub(r.alpha).script.open.push(openedDm(noticeDm))
+    r.h.stub(r.alpha).script.post.push({ kind: 'timeout' })
+    await fail(r)
+    const original = warning(r)
+    r.h.personas[0] = { ...r.h.personas[0]!, permission_prompts: 'C0MOVED01', dm: { enabled: true, contact: 'U0MOVED01' } }
+    await retry(r)
+    await r.h.clock.advance(600_000)
+    await r.receive(); await r.flush()
+    expect(r.h.posts(r.alpha)).toHaveLength(2)
+    expect(r.h.posts(r.alpha)[0]).toEqual(noticePost(noticeDm, original))
+    expect(r.h.posts(r.alpha)[1]!.channel).toBe(noticeDm)
+    recovered(r, r.h.stub(r.alpha).calls.postMessage[1]!)
+    expect(r.h.posts(r.alpha).filter(post => post.text === original)).toHaveLength(1)
+    expect(r.h.stub(r.alpha).calls.update).toEqual([])
+    expect(r.h.stub(r.alpha).calls.conversationsOpen).toHaveLength(1)
+    expect(r.h.stub(r.beta).callLog).toEqual([])
+    expect(own.calls.filter(c => c.kind === 'end').map(c => c.answer.kind)).toEqual(['no-answer', 'confirmed'])
+    expect(recoveryLines(r)).toEqual([
+      recoveryLine(r, 'edit', { outcome: 'failed', reason: 'missing_message_ts' }),
+      recoveryLine(r, 'correction', { outcome: 'success' }),
+    ])
+    expect(r.h.hold.view(r.alpha).heldNotices).toBe(0)
+    expect(r.h.clock.pending()).toEqual([])
   })
 
   test.each([false, true])('exact retry removes a destination-held warning, preserving another queued notice=%p', async keepOther => {
@@ -1770,13 +1872,13 @@ describe('b.vki storage-warning recovery through real intake and Slack destinati
       expect(atCall).toEqual([['start', 'end', 'start']])
       if (scenario === 'answered after its bound') {
         await r.h.clock.advance(NOTICE_CORRECTION_TIMEOUT_MS)
-        expect(recoveryLines(r)).toEqual([editFailed(r), recoveryLine(r, 'correction', { outcome: 'failed', reason: 'timeout' })])
+        expect(recoveryLines(r)).toEqual([editFailed(r), recoveryLine(r, 'correction', { outcome: 'unknown', reason: 'timeout' })])
         expect(recording.calls).toHaveLength(3)
       }
       correcting.settle({ kind: 'ok', result: { ts: IDS.correctionTs } }); await r.flush()
       expect(recording.calls.slice(3)).toEqual([{ kind: 'end', operation: correction, answer: expect.objectContaining({ kind: 'confirmed', channel: IDS.notice, ts: IDS.correctionTs }) }])
       expect(recoveryLines(r)).toEqual([editFailed(r), scenario === 'answered'
-        ? recoveryLine(r, 'correction', { outcome: 'success' }) : recoveryLine(r, 'correction', { outcome: 'failed', reason: 'timeout' })])
+        ? recoveryLine(r, 'correction', { outcome: 'success' }) : recoveryLine(r, 'correction', { outcome: 'unknown', reason: 'timeout' })])
       expect(r.h.posts(r.alpha)).toHaveLength(2)
       expect(r.h.clock.pendingCount()).toBe(0)
     })

@@ -81,6 +81,7 @@ import { cannedDecideResult } from './test-helpers/agent-director-stub.ts'
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { createHash } from 'node:crypto'
+import { createServer } from 'node:http'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -89,7 +90,10 @@ import type { Client as AdClient, DecideParams } from 'agent-director'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { SocketModeClient, type Logger } from '@slack/socket-mode'
-import type { WebClient, WebClientOptions } from '@slack/web-api'
+import { WebClient, WebClientEvent, retryPolicies, type WebClientOptions } from '@slack/web-api'
+import * as slackRetryPolicy from '../src/persona-slack-clients.ts'
+import { watchWebClientAuth } from '../src/persona-web-api-watch.ts'
+import { createFakeClock } from './test-helpers/fake-clock.ts'
 
 import type { Persona } from '../src/config.ts'
 import { createChannelDeliveryStore } from '../src/channel-delivery.ts'
@@ -135,6 +139,7 @@ import {
   makeAppMention,
   makeChannelMessage,
   makeReaction,
+  makeStubSlack,
   type EnvelopeFlagForm,
   type SlackEvent,
 } from './test-helpers/slack-stub.ts'
@@ -1076,7 +1081,10 @@ describe('section 6 carry: a click is decided only through the persona whose con
     const actionId = encodePermissionActionId('allow', instanceA, REQUEST_TOKEN)
     const bCallsBefore = slackCalls(h.stub(h.B))
 
-    await h.stub(h.A).socket.deliverInteractive(blockActions([actionId]))
+    await h.stub(h.A).socket.deliverInteractive({
+      ...blockActions([actionId], live.channelId),
+      message: { ts: live.messageTs },
+    })
 
     expect(decideCalls).toEqual([{ instance_id: instanceA, decision: 'allow', request_token: REQUEST_TOKEN } as DecideParams])
     expect(updates(h.stub(h.A)).map((c) => ({ channel: c.channel, ts: c.ts, text: c.text }))).toEqual([
@@ -1260,23 +1268,28 @@ async function openReplySession(
 }
 
 describe('carry: reply file uploads go through the manager\'s long-lived client (README "File attachment fails after a long wait")', () => {
-  test('each persona\'s long-lived Web client is built once with longLivedWebClientOptions(): a 30 s per-attempt timeout, the library\'s default retries and a logger of its own', async () => {
+  test('each persona\'s long-lived Web client is built once with longLivedWebClientOptions(): a 30 s timeout, safe write retry hook, retained 429 waits and a logger of its own', async () => {
     const h = harness()
     await bringUpBoth(h)
     const { logger: _fresh, ...expected } = longLivedWebClientOptions()
+    const exactOptions = { timeout: 30_000, attachOriginalToWebAPIRequestError: false, rejectRateLimitedCalls: false,
+      retryConfig: { ...retryPolicies.tenRetriesInAboutThirtyMinutes, onFailedAttempt: slackRetryPolicy.stopUnsafeSlackRetry } }
 
     const loggers: unknown[] = []
+    const retryConfigs: unknown[] = []
     for (const p of [h.A, h.B]) {
       const builds = h.slack.buildsOf(p.key, 'web')
       expect(builds).toHaveLength(1)
       const { logger, ...options } = builds[0]!.options
       expect(options).toStrictEqual(expected)
       // The README note depends on these exact values.
-      expect(options).toStrictEqual({ timeout: 30_000, attachOriginalToWebAPIRequestError: false })
+      expect(options).toStrictEqual(exactOptions)
       expect(typeof logger?.warn).toBe('function')
       loggers.push(logger)
+      retryConfigs.push(options.retryConfig)
     }
     expect(loggers[0]).not.toBe(loggers[1])
+    expect(retryConfigs[0]).not.toBe(retryConfigs[1])
   })
 
   test('a reply with a file, through clientFor, uploads on A\'s long-lived client and on no other client', async () => {
@@ -1399,6 +1412,230 @@ describe('carry: reply file uploads go through the manager\'s long-lived client 
 const WS_ERROR_TEXT =
   `WebSocket connection to '${ticketUrl('wss://wss-primary.slack.invalid')}' failed: Expected 101 status code ` +
   fakeToken(APP_TOKEN_PREFIX, 'ws-error')
+
+type RetryWireStep = 'success' | 'timeout' | 'drop' | 'rate-limit' | 'platform' | number
+
+/** Real HTTP faults, including a completed request whose response is lost.
+ * Node's server permits destroying a socket without synthesizing an HTTP 500.
+ * Scripts always end in success so an unsafe baseline resend settles promptly. */
+async function retryWire(scripts: Record<string, RetryWireStep[]>) {
+  const calls: Array<{ method: string; attempt: number; text: string | null }> = []
+  const attempts = new Map<string, number>()
+  const server = createServer((request, response) => {
+    let body = ''
+    request.setEncoding('utf8')
+    request.on('data', chunk => { body += chunk })
+    request.on('end', () => {
+      const method = request.url!.replace(/^\/api\//, '')
+      const attempt = (attempts.get(method) ?? 0) + 1
+      attempts.set(method, attempt)
+      calls.push({ method, attempt, text: new URLSearchParams(body).get('text') })
+      const step = scripts[method]?.[attempt - 1] ?? 'success'
+      if (step === 'timeout') return // Slack performed the write; the response never arrives.
+      if (step === 'drop') { request.socket.destroy(); return }
+      response.setHeader('content-type', 'application/json')
+      if (step === 'rate-limit') {
+        response.writeHead(429, { 'retry-after': '0' })
+        response.end(JSON.stringify({ ok: false, error: 'ratelimited' }))
+      } else if (typeof step === 'number') {
+        response.writeHead(step)
+        response.end(JSON.stringify({ error: sentinelInMessage('HTTP-body') }))
+      } else {
+        response.end(JSON.stringify(step === 'platform' ? { ok: false, error: 'invalid_auth' } : {
+          ok: true, channel: CA, ts: '1700000000.000001', user: { id: 'U0RETRY01' }, messages: [],
+        }))
+      }
+    })
+  })
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('missing retry probe loopback address')
+  return {
+    calls,
+    url: `http://127.0.0.1:${address.port}/api/`,
+    async close() {
+      const closed = new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+      server.closeAllConnections()
+      await closed
+    },
+  }
+}
+
+/** The 250 ms timeout bounds a deliberately unanswered local request, not a
+ * product deadline. All retry backoff is probe-local (1 ms); the production
+ * hook and full retry count are retained through the public constructor. */
+function retryProbeOptions(url: string): WebClientOptions {
+  const production = longLivedWebClientOptions(url)
+  return { ...production, timeout: 250,
+    retryConfig: { ...retryPolicies.tenRetriesInAboutThirtyMinutes, ...production.retryConfig,
+      minTimeout: 1, maxTimeout: 1, randomize: false } }
+}
+
+function settleRetryProbe<T>(promise: Promise<T>) {
+  return promise.then(value => ({ ok: true as const, value }), error => ({ ok: false as const, error: error as { code?: string; original?: unknown } }))
+}
+
+describe('b.sh3 real SDK retry boundary', () => {
+  test.each([
+    ['performed post with lost response', ['timeout', 'success'], 1, 'slack_webapi_request_error'],
+    ['connection drop', ['drop', 'success'], 1, 'slack_webapi_request_error'],
+    ...[401, 403, 404, 500, 502, 503].map(status => [`HTTP ${status}`, [status, 'success'], 1, 'slack_webapi_http_error']),
+    ['200 platform refusal', ['platform', 'success'], 1, 'slack_webapi_platform_error'],
+    ['429 then success', ['rate-limit', 'success'], 2, undefined],
+    ['429 then lost response', ['rate-limit', 'timeout', 'success'], 2, 'slack_webapi_request_error'],
+    ['429 then HTTP 500', ['rate-limit', 500, 'success'], 2, 'slack_webapi_http_error'],
+  ] as Array<[string, RetryWireStep[], number, string | undefined]>)('%s: raw long-lived post sends only the safe attempts', async (_name, steps, expectedRequests, expectedCode) => {
+    const api = await retryWire({ 'chat.postMessage': steps })
+    try {
+      // Only existing public exports: this proves the baseline duplicate on behaviour.
+      const web = new WebClient(fakeToken(BOT_TOKEN_PREFIX, 'retry-wire'), retryProbeOptions(api.url))
+      const rates: number[] = []
+      web.on(WebClientEvent.RATE_LIMITED, seconds => { rates.push(seconds) })
+      let settled!: Awaited<ReturnType<typeof settleRetryProbe>>
+      const output = await outputDuringAsync(async () => {
+        settled = await settleRetryProbe(web.chat.postMessage({ channel: CA, text: 'one logical post' }))
+      })
+      assertNoLeak({ calls: api.calls, output, rates })
+      // A settled result and this count are the boundary; no post-result sleep.
+      expect(api.calls).toHaveLength(expectedRequests)
+      expect(api.calls.every(call => call.text === 'one logical post')).toBe(true)
+      expect(rates).toEqual(steps.includes('rate-limit') ? [0] : [])
+      expect(settled.ok).toBe(expectedCode === undefined)
+      if (!settled.ok) {
+        expect(settled.error.code).toBe(expectedCode)
+        expect(settled.error.original).toBeUndefined()
+        if (expectedCode === 'slack_webapi_request_error') assertNoLeak(settled.error)
+      }
+    } finally { await api.close() }
+  })
+
+  test('an unwrapped read uses the safe default after an HTTP error', async () => {
+    const api = await retryWire({ 'users.info': [500, 'success'] })
+    try {
+      const web = new WebClient(fakeToken(BOT_TOKEN_PREFIX, 'bare-read'), retryProbeOptions(api.url))
+      let settled!: Awaited<ReturnType<typeof settleRetryProbe>>
+      const output = await outputDuringAsync(async () => { settled = await settleRetryProbe(web.users.info({ user: 'U0RETRY01' })) })
+      assertNoLeak({ output, calls: api.calls })
+      expect(api.calls).toHaveLength(1)
+      expect(settled.ok).toBe(false)
+      if (!settled.ok) expect(settled.error.code).toBe('slack_webapi_http_error')
+    } finally { await api.close() }
+  })
+
+  test.each([
+    ['users.info', 'timeout'], ['users.info', 500],
+    ['conversations.history', 'drop'], ['conversations.history', 503],
+    ['users.info', 'rate-limit'], ['conversations.history', 'rate-limit'],
+  ] as Array<['users.info' | 'conversations.history', RetryWireStep]>)('watched %s retains retries after %s', async (method, failure) => {
+    const api = await retryWire({ [method]: [failure, 'success'] })
+    try {
+      const refused: unknown[] = []
+      const raw = new WebClient(fakeToken(BOT_TOKEN_PREFIX, 'read-retry'), retryProbeOptions(api.url))
+      const web = watchWebClientAuth(raw, outcome => { refused.push(outcome) })
+      const output = await outputDuringAsync(async () => {
+        const result = method === 'users.info' ? await web.users.info({ user: 'U0RETRY01' })
+          : await web.conversations.history({ channel: CA })
+        expect(result.ok).toBe(true)
+      })
+      assertNoLeak({ output, refused, calls: api.calls })
+      expect(api.calls.map(call => call.method)).toEqual([method, method])
+      expect(refused).toEqual([])
+    } finally { await api.close() }
+  })
+
+  test.each([['read first', false], ['write first', true]] as const)('public apiCall read/write failures retain separate policy through a concurrency-one queue (%s)', async (_order, writeFirst) => {
+    const api = await retryWire({ 'users.info': [500, 'success'], 'chat.postMessage': ['drop', 'success'] })
+    try {
+      const refused: unknown[] = []
+      const web = watchWebClientAuth(new WebClient(fakeToken(BOT_TOKEN_PREFIX, 'queued-retry'), {
+        ...retryProbeOptions(api.url), maxRequestConcurrency: 1,
+      }), outcome => { refused.push(outcome) })
+      let read!: Awaited<ReturnType<typeof settleRetryProbe>>, write!: Awaited<ReturnType<typeof settleRetryProbe>>
+      const output = await outputDuringAsync(async () => {
+        const startRead = () => settleRetryProbe(web.apiCall('users.info', { user: 'U0RETRY01' }))
+        const startWrite = () => settleRetryProbe(web.apiCall('chat.postMessage', { channel: CA, text: 'one logical post' }))
+        const first = writeFirst ? startWrite() : startRead()
+        const second = writeFirst ? startRead() : startWrite()
+        const results = await Promise.all([first, second])
+        ;[read, write] = writeFirst ? [results[1]!, results[0]!] : [results[0]!, results[1]!]
+      })
+      assertNoLeak({ output, refused, calls: api.calls })
+      expect(api.calls.filter(call => call.method === 'chat.postMessage')).toHaveLength(1)
+      expect(api.calls.filter(call => call.method === 'users.info')).toHaveLength(2)
+      expect(read.ok).toBe(true)
+      expect(write.ok).toBe(false)
+      if (!write.ok) { expect(write.error.code).toBe('slack_webapi_request_error'); expect(write.error.original).toBeUndefined() }
+      expect(refused).toEqual([])
+    } finally { await api.close() }
+  })
+
+  test('positive Retry-After holds the SDK queue until its scheduled delay is released', async () => {
+    const clock = createFakeClock(), scheduled = Promise.withResolvers<void>()
+    const api = serveSlackApi(() => {
+      calls++
+      return calls === 1 ? new Response('', { status: 429, headers: { 'retry-after': '1' } }) : Response.json({ ok: true })
+    })
+    let calls = 0, active: Promise<unknown> | undefined
+    const realSetTimeout = globalThis.setTimeout
+    const timer = spyOn(globalThis, 'setTimeout').mockImplementation(((callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+      if (delay === 1000) {
+        const id = clock.setTimeout(() => callback(...args), delay)
+        scheduled.resolve()
+        return id
+      }
+      return realSetTimeout(callback, delay, ...args)
+    }) as typeof setTimeout)
+    try {
+      const web = watchWebClientAuth(new WebClient(fakeToken(BOT_TOKEN_PREFIX, 'rate-wait'), retryProbeOptions(api.url)), () => {})
+      const output = await outputDuringAsync(async () => {
+        const pending = settleRetryProbe(web.chat.postMessage({ channel: CA, text: 'rate limited' }))
+        active = pending
+        await scheduled.promise
+        expect(calls).toBe(1)
+        expect(clock.pending().map(wait => wait.delayMs)).toEqual([1000])
+        await clock.advance(999)
+        expect(calls).toBe(1)
+        await clock.advance(1)
+        expect((await pending).ok).toBe(true)
+      })
+      assertNoLeak(output)
+      expect(calls).toBe(2)
+      expect(clock.pendingCount()).toBe(0)
+    } finally {
+      timer.mockRestore()
+      await clock.advance(1000)
+      await active
+      api.server.stop(true)
+    }
+  })
+
+  test('watch retains original promise/error identity and its auth-refusal latch', async () => {
+    const failure = Object.assign(new Error(sentinelInMessage('watch-error')), { code: 'slack_webapi_request_error' })
+    const stub = makeStubSlack({ leakMarker: LEAK_SENTINEL, post: [{ kind: 'reject', value: failure }, { kind: 'platform', error: 'token_revoked' }] })
+    const original = spyOn(stub.web.chat, 'postMessage')
+    const refused: unknown[] = []
+    const web = watchWebClientAuth(stub.web, outcome => { refused.push(outcome) })
+    try {
+      const output = await outputDuringAsync(async () => {
+        const promise = web.chat.postMessage({ channel: CA, text: 'identity' })
+        expect(promise === original.mock.results[0]!.value).toBe(true)
+        let caught: unknown
+        try { await promise } catch (error) { caught = error }
+        expect(caught === failure).toBe(true)
+        await settleRetryProbe(web.chat.postMessage({ channel: CA, text: 'auth refusal' }))
+        await settleRetryProbe(web.users.info({ user: 'U0RETRY01' }))
+      })
+      assertNoLeak({ output, refused })
+      expect(refused).toMatchObject([{ slackError: 'token_revoked', method: 'chat.postMessage' }])
+      expect(refused).toHaveLength(1)
+      expect(stub.calls.postMessage).toHaveLength(2)
+      expect(stub.calls.usersInfo).toHaveLength(0)
+    } finally { original.mockRestore() }
+  })
+})
 
 /** The logger a real Socket Mode client holds, and the one its own `apps.connections.open` WebClient holds. */
 function loggersOf(client: SocketModeClient): { own: unknown; webClient: unknown } {

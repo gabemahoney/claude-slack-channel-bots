@@ -560,7 +560,7 @@ describe('posting', () => {
     await post(A, '1')
     stub(A).script.post.push(outcome)
 
-    expect(await post(A, '2')).toMatchObject({ outcome: 'failed', step: 'chat.postMessage', code })
+    expect(await post(A, '2')).toMatchObject({ outcome: outcome.kind === 'platform' ? 'failed' : 'unknown', step: 'chat.postMessage', code: outcome.kind === 'platform' ? code : 'outcome_unknown' })
     await post(A, '3')
 
     expect(opens(A)).toHaveLength(1)
@@ -631,6 +631,51 @@ describe('posting', () => {
 // Never rejects
 // ---------------------------------------------------------------------------
 
+describe('b.sh3 unknown destination writes', () => {
+  test.each([
+    ['channel timeout', false, { kind: 'timeout' }],
+    ['DM HTTP rejection', true, { kind: 'http', status: 503 }],
+    ['DM transport rejection', true, { kind: 'network' }],
+  ] as const)('%s retains terminal no-ts tracking without claiming confirmation', async (_label, dm, outcome) => {
+    const p = dm ? A : C, channelId = dm ? stubOpenedDmId(A.dm.contact!) : 'C0CHAN002'
+    const own = makeRecordingOwnPostObserver()
+    const resolver = createPersonaDestinations({ log: line => logs.push(line), clock,
+      getPersonaConfig: () => ({ channel_mode: 'strict' }), ownPosts: own.observer })
+    const tracked: Parameters<DestinationMessageTracking['onPosted']>[0][] = []
+    let confirmed = 0, failed = 0
+    stub(p).script.post.push(outcome)
+    const result = record(await resolver.post(p, client(p), { text: 'uncertain warning', tracking: {
+      signal: new AbortController().signal, canPost: () => true,
+      onPosted: post => { tracked.push(post) }, onPostFailed: () => { failed++ },
+    } }, { surface: 'notice', onPosted: () => { confirmed++ } }))
+    expect(tracked).toHaveLength(1)
+    expect(tracked[0]!.client === client(p)).toBe(true)
+    expect(tracked.map(({ client: _client, ...rest }) => rest)).toEqual([{ channelId, ts: undefined,
+      ownPost: { key: p.key, surface: 'notice', observer: own.observer } }])
+    expect([confirmed, failed]).toEqual([0, 0])
+    expect(result).toEqual({ outcome: 'unknown', step: 'chat.postMessage', code: 'outcome_unknown', channelId, error: expect.any(Error) })
+    expect(own.calls.filter(c => c.kind === 'end').map(c => c.answer)).toEqual([{ kind: 'no-answer' }])
+    expect(posts(p)).toHaveLength(1)
+    expect(opens(p)).toHaveLength(dm ? 1 : 0)
+  })
+
+  test('tracking faults preserve the original unknown result and raw error identity', async () => {
+    const error = new Error('opaque failure'), own = makeRecordingOwnPostObserver()
+    const resolver = createPersonaDestinations({ log: line => logs.push(line), clock,
+      getPersonaConfig: () => ({ channel_mode: 'strict' }), ownPosts: own.observer })
+    let tracked = 0, failed = 0, confirmed = 0
+    stub(C).script.post.push({ kind: 'reject', value: error })
+    const result = record(await resolver.post(C, client(C), { text: 'once', tracking: {
+      signal: new AbortController().signal, canPost: () => true,
+      onPosted: () => { tracked++; throw new Error('tracking fault') }, onPostFailed: () => { failed++ },
+    } }, { surface: 'notice', onPosted: () => { confirmed++ } }))
+    expect([tracked, failed, confirmed]).toEqual([1, 0, 0])
+    expect(result).toEqual({ outcome: 'unknown', step: 'chat.postMessage', code: 'outcome_unknown', channelId: 'C0CHAN002', error })
+    expect('error' in result && result.error).toBe(error)
+    expect(own.calls.filter(c => c.kind === 'end').map(c => c.answer)).toEqual([{ kind: 'no-answer' }])
+  })
+})
+
 describe('own-post operations', () => {
   function observed(steps: OwnPostStep[] = []) {
     const recording = makeRecordingOwnPostObserver(steps)
@@ -693,7 +738,7 @@ describe('own-post operations', () => {
     expect(logs).toEqual([])
   })
 
-  test.each(['platform', 'network', 'sync'] as const)('a %s post failure ends its operation exactly once and never calls onPosted', async kind => {
+  test.each(['platform', 'network', 'sync'] as const)('a %s rejected post ends its operation exactly once and never calls the confirmed callback', async kind => {
     const { calls, resolver } = observed()
     let synchronousCalls = 0, callbacks = 0
     if (kind === 'sync') stub(C).web.chat.postMessage = (() => {
@@ -701,8 +746,8 @@ describe('own-post operations', () => {
     }) as DestinationSlackClient['chat']['postMessage']
     else stub(C).script.post.push(kind === 'platform' ? { kind: 'platform', error: 'invalid_blocks' } : { kind: 'network' })
     const result = record(await resolver.post(C, client(C), { text: 'fails' }, { surface: 'prompt', onPosted: () => { callbacks++ } }))
-    expect(result).toMatchObject({ outcome: 'failed', step: 'chat.postMessage', channelId: 'C0CHAN002' })
-    if (result.outcome !== 'failed') throw new Error('expected failed post')
+    expect(result).toMatchObject({ outcome: kind === 'platform' ? 'failed' : 'unknown', step: 'chat.postMessage', channelId: 'C0CHAN002' })
+    if (!('error' in result)) throw new Error('expected rejected post')
     expect(calls).toHaveLength(2)
     expect(calls[1]).toEqual({ kind: 'end', operation: calls[0]!.operation, answer: ownPostAnswerOfError(result.error) })
     expect(calls[1]!.operation).toBe(calls[0]!.operation)
@@ -853,14 +898,14 @@ describe('never rejects', () => {
   test.each([
     ['channel', () => C],
     ['dm', () => A],
-  ] as const)('a chat.postMessage that throws synchronously on a %s destination is a failed post, not a rejection', async (_label, pick) => {
+  ] as const)('a chat.postMessage that throws synchronously on a %s destination resolves unknown', async (_label, pick) => {
     const p = pick()
     const web = stub(p).web
     web.chat.postMessage = (() => {
       throw new Error('sync post failure')
     }) as typeof web.chat.postMessage
 
-    await expect(d.post(p, client(p), { text: 'x' })).resolves.toMatchObject({ outcome: 'failed', step: 'chat.postMessage', code: 'network_error' })
+    await expect(d.post(p, client(p), { text: 'x' })).resolves.toMatchObject({ outcome: 'unknown', step: 'chat.postMessage', code: 'outcome_unknown' })
   })
 })
 

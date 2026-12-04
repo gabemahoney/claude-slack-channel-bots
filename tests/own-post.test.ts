@@ -16,6 +16,8 @@ import { completionFiles, createOwnPostObserver,
   type OwnPostOutcome, type OwnPostOwner,
 } from '../src/own-post.ts'
 import { OWN_POST_UPLOAD_REFUSED } from '../src/registry.ts'
+import * as ownPost from '../src/own-post.ts'
+import { WebApiCallRefusedLocallyError } from '../src/persona-web-api-watch.ts'
 import { SHARED_CHANNEL_IDS, membershipPage } from './test-helpers/shared-channels.ts'
 import { slackTsOfMs, threadFsControls, threadPath, type ThreadHarnessOptions } from './test-helpers/thread-memory.ts'
 import { slackInput } from './test-helpers/delivery-queue.ts'
@@ -116,6 +118,37 @@ describe('the own-post observer', () => {
 })
 
 describe('Slack answer classifiers', () => {
+  test.each<[string, () => unknown, { kind: 'failed'; code: string } | { kind: 'unknown' }]>([
+    ['platform', () => slackPlatformError('channel_not_found', undefined, LEAK_SENTINEL), { kind: 'failed', code: 'channel_not_found' }],
+    ['platform internal_error remains definite', () => slackPlatformError('internal_error'), { kind: 'failed', code: 'internal_error' }],
+    ['local auth refusal', () => new WebApiCallRefusedLocallyError('chat.postMessage', 'token_revoked'), { kind: 'failed', code: 'token_revoked' }],
+    ['missing platform reason', () => ({ code: 'slack_webapi_platform_error', data: {} }), { kind: 'failed', code: 'slack_error' }],
+    ['malformed platform reason', () => ({ code: 'slack_webapi_platform_error', data: { error: 17 } }), { kind: 'failed', code: 'slack_error' }],
+    ['unsafe platform reason', () => slackPlatformError(sentinelInMessage('reason')), { kind: 'failed', code: 'slack_error' }],
+    ['explicit rate limit', () => slackRateLimited(2, LEAK_SENTINEL), { kind: 'failed', code: 'ratelimited' }],
+    ['request', () => slackRequestError('network'), { kind: 'unknown' }],
+    ['timeout', () => slackRequestError('timeout'), { kind: 'unknown' }],
+    ['HTTP 401', () => slackHttpError(401), { kind: 'unknown' }],
+    ['HTTP 500', () => slackHttpError(500), { kind: 'unknown' }],
+    ['abort', () => slackAbortError(), { kind: 'unknown' }],
+    ['uncoded error', () => new Error(sentinelInMessage('unknown')), { kind: 'unknown' }],
+    ['string', () => sentinelInMessage('primitive'), { kind: 'unknown' }],
+    ['number', () => 17, { kind: 'unknown' }],
+    ['null', () => null, { kind: 'unknown' }],
+    ['undefined', () => undefined, { kind: 'unknown' }],
+    ['empty object', () => ({}), { kind: 'unknown' }],
+    ['throwing code accessor', () => Object.defineProperty({}, 'code', { get() { throw new Error(LEAK_SENTINEL) } }), { kind: 'unknown' }],
+    ['throwing data accessor', () => Object.defineProperty({}, 'data', { get() { throw new Error(LEAK_SENTINEL) } }), { kind: 'unknown' }],
+    ['throwing reason accessor', () => ({ data: Object.defineProperty({}, 'error', { get() { throw new Error(LEAK_SENTINEL) } }) }), { kind: 'unknown' }],
+  ])('b.sh3 shared write classifier: %s and legacy own-post mapping stay safe', (_label, makeError, expected) => {
+    const error = makeError()
+    const classified = ownPost.classifySlackWriteFailure(error)
+    const answer = ownPostAnswerOfError(error)
+    assertNoLeak({ classified, answer })
+    expect(classified).toEqual(expected)
+    expect(answer).toEqual(expected.kind === 'unknown' ? NO_ANSWER : expected)
+  })
+
   test.each([
     ['platform', (): unknown => slackPlatformError('channel_not_found', undefined, LEAK_SENTINEL), { kind: 'failed', code: 'channel_not_found' }],
     ['unsafe platform code', () => slackPlatformError(sentinelInMessage('code')), { kind: 'failed', code: 'slack_error' }],

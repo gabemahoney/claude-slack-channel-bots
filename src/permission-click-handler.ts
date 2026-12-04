@@ -4,14 +4,19 @@
  * Consumes Socket Mode interactive events whose `action_id` matches
  * `perm_(allow|deny)_<instance_id>_<request_token>`. The handler is
  * a small, single-AD-call function: it parses the action_id, calls AD's
- * `decide` (always carrying `request_token`), and — when a live entry is
- * still present — renders the operator-decide verdict against just that
- * row's Slack message.
+ * `decide` (always carrying `request_token`), and renders a delivered
+ * operator-decide verdict against all known
+ * copies of that request. A clicked envelope can reveal the timestamp of a
+ * copy whose post response was lost; no history lookup is needed.
  *
  * Stale clicks (entry absent from the pending map) still hit AD so that
- * AD remains the source of truth; the next poller tick reconciles the
- * Slack rendering. `ErrAlreadyDecided` is the canonical race sentinel and
- * is swallowed silently for the same reason.
+ * AD remains the source of truth. A complete clicked channel/ts pair can
+ * reveal an otherwise untracked copy. `ErrAlreadyDecided` repaints that
+ * clicked copy buttonless as stale without changing AD's verdict. A successful
+ * decide retains the discovered target for the poller while delivery awaits
+ * confirmation or the delivered verdict's rendering remains unsuccessful.
+ * Forget/teardown or poller reset during decide invalidates that continuation:
+ * it neither recreates entries nor starts further copy rendering afterward.
  *
  * `ErrRelayFallenBack` (AD 0.10.0) is the other end of that race: the
  * request's relay window elapsed, Claude fell back to its own tmux pane, and
@@ -36,7 +41,7 @@
  * Clicks resolve through the receiving persona: the persona
  * whose connection received the click. Its key keys the outage state around
  * `decide`, and the verdict update and the relay-fallen-back repaint go
- * through its client, to the channel and `ts` recorded on the live entry. A
+ * through its client, to every recorded or context-discovered copy. A
  * click whose receiving persona cannot be resolved is logged and bypassed;
  * one whose instance ID is not `cscb_<receiving key>` is logged and neither
  * decided nor updated (fail closed).
@@ -75,7 +80,7 @@ import { parsePermissionActionId, type PermissionDecision } from './permission-a
 import { describeSlackCallFailure } from './persona-connection-errors.ts'
 import { classifySlackError } from './persona-destination.ts'
 import { personaInstanceId, renderPersonaRef } from './persona-identity.ts'
-import { describeAgentDirectorFailure, getLivePermission, markHandled } from './permission-poller.ts'
+import { describeAgentDirectorFailure, getLivePermission, permissionPromptCopies, permissionPromptRegistrationGuard, rememberPermissionPromptCopy } from './permission-poller.ts'
 import { emitTrail as defaultEmitTrail } from './permission-trail.ts'
 import { redactSlackLogText } from './slack-log-redaction.ts'
 import type {
@@ -180,6 +185,8 @@ function buildRelayFallenBackBlocks(): unknown[] {
  */
 export const NO_OPEN_REQUEST_TEXT =
   '*Permission* — click not applied: agent-director refused it (no open request it will answer); watch this prompt for its verdict or a pane notice'
+
+export const ALREADY_ANSWERED_PROMPT_TEXT = '*Permission* — Already answered; this copy is stale'
 
 function buildNoOpenRequestBlocks(): unknown[] {
   return [
@@ -327,6 +334,29 @@ export async function handlePermissionClick(
     return true
   }
 
+  // A forwarded click can outlive persona teardown while decide is pending.
+  const registrationCurrent = permissionPromptRegistrationGuard(persona.key)
+  const isCurrent = () => registrationCurrent() && deps.getPersona(persona.key) !== undefined
+  // Treat the envelope as a pair: never combine a clicked channel with the
+  // primary's timestamp. Ownership checks above precede discovery.
+  const clicked = typeof context.channel === 'string' && context.channel !== '' &&
+    typeof context.messageTs === 'string' && context.messageTs !== ''
+    ? { channelId: context.channel, messageTs: context.messageTs } : undefined
+  if (clicked && getLivePermission(instanceId, requestToken)) {
+    rememberPermissionPromptCopy(instanceId, requestToken, persona.key, clicked)
+  }
+  const renderCopies = async (text: string, blocks: unknown[], tag: ClosureVerdictTag, terminal = false) => {
+    const entry = getLivePermission(instanceId, requestToken)
+    const copies = entry ? permissionPromptCopies(entry) : clicked ? [{ ...clicked, handled: false }] : []
+    for (const copy of copies) {
+      if (!isCurrent()) return
+      const ok = await renderPromptUpdate(deps, emit, persona, { instanceId, requestToken, ...copy }, text, blocks, tag)
+      if (!isCurrent()) return
+      if (terminal) copy.handled = ok
+    }
+    if (terminal && entry) entry.handled = copies.every(copy => copy.handled)
+  }
+
   // AD is the source of truth. Always call decide
   // with the decoded request_token — including for stale clicks whose
   // composite key is no longer in the pending map. This is the click's ONLY
@@ -345,15 +375,21 @@ export async function handlePermissionClick(
         request_token: requestToken,
       }),
     )
+    if (!isCurrent()) return true
+    // Retain a discovered copy for either delivery result before rendering.
+    // Failed or unavailable Slack updates then remain for the closing sweep.
+    const pending = clicked
+      ? rememberPermissionPromptCopy(instanceId, requestToken, persona.key, clicked)
+      : getLivePermission(instanceId, requestToken)
     // call-side success emission.
     emit({ ...decideEnvelope, result_class: 'ok' satisfies AdDecideResponseClass, delivery: result.delivery, confirm_by: result.confirm_by })
     if (result.delivery !== 'delivered') {
-      const pending = getLivePermission(instanceId, requestToken)
       if (pending) pending.awaitingDelivery = true
       logDeps(deps, `[slack] permission-click: verdict recorded for ${instanceId} token=${requestToken}, delivery not confirmed; polling until ${result.confirm_by}`)
       return true
     }
   } catch (err) {
+    if (!isCurrent()) return true
     // The `AgentDirectorError` check only narrows the type for the trail fields.
     if (
       err instanceof AgentDirectorError &&
@@ -391,9 +427,17 @@ export async function handlePermissionClick(
     }
     emit(emission)
 
-    // ErrAlreadyDecided is silently swallowed — the next poller tick
-    // reconciles the operator-visible Slack rendering via.
-    if (err instanceof ErrAlreadyDecided) return true
+    // AD owns the winning verdict. A stale click supplies the exact copy
+    // to repaint even after its logical live entry has been dropped.
+    if (err instanceof ErrAlreadyDecided) {
+      if (clicked) {
+        await renderPromptUpdate(deps, emit, persona, { instanceId, requestToken, ...clicked },
+          ALREADY_ANSWERED_PROMPT_TEXT,
+          [{ type: 'section', text: { type: 'mrkdwn', text: ALREADY_ANSWERED_PROMPT_TEXT } }],
+          'click_handler_already_answered')
+      }
+      return true
+    }
     // the relay window for this request elapsed before the click landed.
     // AD refuses the verdict because Claude has already fallen back to asking
     // at its own tmux pane. Nothing is broken and nothing is retryable here —
@@ -408,21 +452,9 @@ export async function handlePermissionClick(
           `(request_token=${requestToken}) — relay window elapsed; the prompt must be ` +
           `answered at the session's tmux pane`,
       )
-      const staleEntry = getLivePermission(instanceId, requestToken)
-      if (staleEntry) {
-        // Deliberately no markHandled(): this is not a verdict. The request row
-        // stays open on AD's side, so a later poller closure (timeout /
-        // find_missing / a pane answer) must still be free to render over it.
-        await renderPromptUpdate(
-          deps,
-          emit,
-          persona,
-          staleEntry,
-          RELAY_FALLEN_BACK_TEXT,
-          buildRelayFallenBackBlocks(),
-          'click_handler_relay_fallen_back',
-        )
-      }
+      // This refusal is not an applied verdict; later AD reconciliation may
+      // still replace the fallback rendering on every known copy.
+      await renderCopies(RELAY_FALLEN_BACK_TEXT, buildRelayFallenBackBlocks(), 'click_handler_relay_fallen_back')
       return true
     }
     // AD took no verdict: it has no open request it will answer by this
@@ -437,20 +469,7 @@ export async function handlePermissionClick(
           `(request_token=${requestToken}) — agent-director refused it (no open request it will answer); ` +
           `the click was not applied: ${describeAgentDirectorFailure(err)}`,
       )
-      const refusedEntry = getLivePermission(instanceId, requestToken)
-      if (refusedEntry) {
-        // Deliberately no markHandled(): this is not a verdict. A later poller
-        // closure or fallback rendering must still be free to render over it.
-        await renderPromptUpdate(
-          deps,
-          emit,
-          persona,
-          refusedEntry,
-          NO_OPEN_REQUEST_TEXT,
-          buildNoOpenRequestBlocks(),
-          'click_handler_no_open_request',
-        )
-      }
+      await renderCopies(NO_OPEN_REQUEST_TEXT, buildNoOpenRequestBlocks(), 'click_handler_no_open_request')
       return true
     }
     if (isInvalidFlagsError(err)) {
@@ -477,13 +496,9 @@ export async function handlePermissionClick(
     return true
   }
 
-  // stale-click semantics: decide already fired; no live entry means
-  // nothing to render against here. (The poller's reconciliation tick will
-  // surface the closure on whichever Slack message currently tracks it.)
-  const entry = getLivePermission(instanceId, requestToken)
-  if (!entry) return true
-
-  // sibling independence: target only this row's messageTs.
+  // A delivered verdict repaints retained copies, including one just learned
+  // from the envelope. Failed rendering stays eligible for the closing sweep.
+  // Sibling requests remain separate.
   const text = decision === 'allow'
     ? '*Permission* — Allowed'
     : '*Permission* — Denied by operator'
@@ -491,8 +506,7 @@ export async function handlePermissionClick(
   const verdictTag: ClosureVerdictTag = decision === 'allow'
     ? 'click_handler_allow'
     : 'click_handler_deny'
-  const ok = await renderPromptUpdate(deps, emit, persona, entry, text, blocks, verdictTag)
-  if (ok) markHandled(instanceId, requestToken)
+  await renderCopies(text, blocks, verdictTag, true)
   return true
 }
 

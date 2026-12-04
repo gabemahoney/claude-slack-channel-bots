@@ -480,19 +480,24 @@ The same class also records attempts to correct a warning after the exact messag
 was saved:
 
 ```text
-[slack] message-not-saved: persona="<name>" (key=<key>) chat_id="<chat>" ts="<ts>" edited_ts=<edit> recovery=<edit|correction> outcome=<success|failed>[ reason=<reason>]
+[slack] message-not-saved: persona="<name>" (key=<key>) chat_id="<chat>" ts="<ts>" edited_ts=<edit> recovery=<edit|correction> outcome=<success|failed|unknown>[ reason=<reason>]
 ```
 
 `edited_ts` is `null` for an unedited message, otherwise its quoted edit timestamp.
 `recovery=edit` updates the warning; `recovery=correction` posts the one fallback
-in the same place. `outcome=failed` concerns that Slack operation: the message
-has already been saved, so this line is not a reason to resend it.
+in the same place. Both `outcome=failed` and `outcome=unknown` concern that Slack
+operation: the message has already been saved, so neither is a reason to resend it.
 
-Each operation waits up to 10 seconds for Slack's answer. `reason=timeout`
-means no result arrived within that bound; Slack may still complete it, so both
-an edit and a correction can appear. `reason=missing_message_ts` means the
-original warning's response lacked its message timestamp: no edit was possible,
-so CSCB tries the correction.
+Each operation waits up to 10 seconds for Slack's answer. For an edit,
+`outcome=failed reason=timeout` means its wait expired; CSCB can still try the
+one fallback correction. `reason=missing_message_ts` means no edit was possible
+because the warning's response lacked its timestamp, so CSCB tries that fallback.
+
+An issued correction post whose outcome is uncertain logs
+`outcome=unknown reason=outcome_unknown`; if its bound expires, it logs
+`outcome=unknown reason=timeout`. It may already be visible and is not retried.
+Slack may still complete a timed-out edit or correction, so both can appear;
+late answers cannot start another correction.
 
 Other failure reasons are redacted Slack error descriptions. Check the original
 destination and Slack connectivity/access if correction fails; CSCB does not retry
@@ -1581,9 +1586,9 @@ credentials workflow, never these requests or chat.
   `conversations.open` the start line has
   ` — the Slack app lacks the im:write scope: re-install the app with im:write to grant it`
   after the code.
-- **Meaning:** A post to the persona's destination failed, so the server holds
-  that persona's prompts and notices and retries them, instead of dropping
-  them or failing again every second:
+- **Meaning:** Slack definitely refused a post to the persona's destination,
+  or opening its destination DM failed before any post. The server holds
+  that persona's prompts and notices and retries them:
   - nothing more is tried for the persona until its next retry, 5 s after the
     failure, then doubling to one every 300 s, with no limit on attempts. A
     rate-limit wait is never shorter than Slack asks for;
@@ -1604,7 +1609,16 @@ credentials workflow, never these requests or chat.
     still held, so the record can be followed by the `cleared:` line and the
     notice's delivery.
 
-  Buttons on valid prompts already posted keep working in their original conversation after off, destination change, verified removal or restart, subject to the existing persona/AD-token identity checks; stale and cross-persona replies remain refused. Verdict updates are not held, and this exception grants no ordinary tool, membership or assignment authority. Accepted queues and other personas are unaffected.
+  An issued post with an unknown outcome does not open, clear or advance a
+  destination-failure episode. Ordinary notices, including the stuck-prompt
+  warning, are consumed without reposting because they may already be visible.
+  Action prompts are the A2 exception: an unknown prompt is re-derived and may
+  appear twice, because a lost prompt blocks a bot while a duplicate is a
+  harmless second button on the same request. Answering either copy resolves
+  that request; known copies repaint as answered or stale, while a copy whose
+  timestamp is unknown becomes repaintable only when clicked.
+
+  Buttons on valid prompts already posted keep working in their original conversation after off, destination change, verified removal or restart, subject to the existing persona/AD-token identity checks; stale clicks cannot change an existing verdict, and cross-persona clicks remain refused. Verdict updates are not held. A persona teardown stops further prompt updates; an already-forwarded click may still finish its agent-director decision, but its late completion cannot restore tracking or start another update. This exception grants no ordinary tool, membership or assignment authority. Accepted queues and other personas are unaffected.
 - **Cause and fix, by the error the line names:**
   - `missing_scope` (the line names `im:write`): the persona's Slack app was
     installed before it had the `im:write` scope, so it can't open the DM with
@@ -1620,16 +1634,14 @@ credentials workflow, never these requests or chat.
     to Slack; CSCB retries with the backoff above. Cancelling a storage
     warning releases its wait immediately without cancelling other posts
     waiting for the same DM. A late answer cannot post the cancelled warning.
-  - Any other error: another Slack error such as `channel_not_found` or
-    `is_archived`, or a network error or timeout (`network_error`,
-    `unknown_error`, …). It's held and retried the same way. Check that the
-    channel the line names exists, isn't archived and has the persona's app
-    in it (for `dm`, that `dm.contact` is a user in the workspace), that the
+  - Other definite post refusals, such as `channel_not_found` or
+    `is_archived`, and pre-post DM-open failures (including network errors
+    or timeouts) are held and retried the same way. Check that the channel
+    the line names exists, isn't archived and has the persona's app in it
+    (for `dm`, that `dm.contact` is a user in the workspace), that the
     persona's app is still installed, and that the server's host can reach
-    Slack. For `chat.postMessage`, the Slack client's network retries can
-    delay this line by about 30 minutes; DM opening has the 10-second bound
-    above. A timed-out DM open may still finish at Slack, but CSCB does not
-    post from that late answer.
+    Slack. DM opening has the 10-second bound above; a timed-out open may
+    still finish at Slack, but CSCB does not post from that late answer.
   - To send the persona's prompts and notices somewhere else instead, change
     its destination setting in `config.json`: its required
     `permission_prompts` (in either mode, a channel listed in its `channels`
@@ -5063,7 +5075,7 @@ one. A persona renamed and then renamed back does the same. See
 | `[slack] waitForWaitingAndReconnect: persona=<key> — its launch in flight will not wait for a working row: any such wait is cancelled at once` | Its launch was running but not waiting yet; a wait it starts ends at once. |
 | `[slack] waitForWaitingAndReconnect: the wait for "<name>" (key=<key>) was cancelled (its persona is being torn down) — nothing typed` | The cancelled wait ended with nothing typed; the teardown goes on. |
 | `[slack] persona teardown of "<name>" (key=<key>): cancelling its launch's wait for a working row before its turn failed: <error>` | An internal error in that cancel; the teardown still runs. Report it as a bug. |
-| `[slack] permission-poller: persona=<key>: dropped <n> tracked prompt(s); their Slack messages stay as posted` | Its open prompts are no longer tracked. Their messages stay in Slack, and clicking them does nothing. |
+| `[slack] permission-poller: persona=<key>: dropped <n> tracked prompt(s); their Slack messages stay as posted` | Its open prompts are no longer tracked and their messages stay in Slack. An already-forwarded click may finish its agent-director decision, but its late completion cannot restore tracking or start another update after teardown. |
 | `[slack] persona-notifier: persona=<key>: dropped <n> held notice(s), not posted — the persona was torn down` | Notices that were waiting for its Slack client before the teardown started are dropped. A notice raised during the teardown is never dropped: it is written (above). |
 | `[slack] persona-destination-hold: hold cancelled — <n> held notice(s) for "<name>" (key=<key>) dropped, not posted` | Notices that were waiting for its failing destination are dropped, as soon as the teardown starts, so none of them reaches Slack while it runs (for a changed persona, not the new destination either). |
 
@@ -8519,7 +8531,14 @@ Retry with the same `attempt_id`, channel and value and `intent: retry`, never a
 
 ### Symptom: File attachment fails after a long wait
 
-Each attempt of a Slack request is limited to 30 s, and that includes uploading a file attached with `reply`. An upload that takes longer than 30 s fails on every attempt, so the tool returns an error only after about 30 minutes, once the standard retries are spent. This is not a hang: send smaller files, or split a large attachment into several smaller ones.
+Each upload request attempt has a 30 s timeout. Rate-limit waits can make the
+total wait longer; a timeout, transport error or non-429 HTTP error does not trigger an
+automatic resend of the upload.
+
+If `reply` reports an unknown outcome, the unconfirmed upload may already be in
+Slack. It stops remaining parts, reports the confirmed messages/files and advises
+checking with `fetch_messages` before resending. Check first; for another attempt,
+consider smaller files or splitting a large attachment.
 
 ### Symptom: Messages in a channel no persona is configured into are not delivered
 

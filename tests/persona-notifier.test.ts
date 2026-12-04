@@ -110,7 +110,7 @@ import { escapeSlackControlCharacters, unescapeSlackControlCharacters } from '..
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { makeMultiPersonaConfig, makeStandInPersonaConfig } from './test-helpers/persona-config.ts'
 import { makeNotifierHarness, teardownNoticeEntry, teardownNoticeLine, type NotifierHarness } from './test-helpers/persona-notifier.ts'
-import { makeDeferredWebApiCall, stubOpenedDmId, type SettledWebApiOutcome, type WebApiOutcome } from './test-helpers/slack-stub.ts'
+import { asWebClient, makeDeferredWebApiCall, stubOpenedDmId, type SettledWebApiOutcome, type WebApiOutcome } from './test-helpers/slack-stub.ts'
 import { holdOwnPostReady, makeOwnPostHarness, makeRecordingOwnPostObserver } from './test-helpers/own-post.ts'
 import { SHARED_CHANNEL_IDS } from './test-helpers/shared-channels.ts'
 import { THREAD_ROOTS, threadPath, readThreads } from './test-helpers/thread-memory.ts'
@@ -322,7 +322,7 @@ describe('the persona reference uses the stored key', () => {
 
   test.each<[string, WebApiOutcome, string]>([
     ['the dropped-notice line (a payload error)', { kind: 'platform', error: 'invalid_blocks' }, 'persona-notifier: failed to post notice for '],
-    ['the persona-destination-failed line (Slack unreachable)', { kind: 'network' }, 'persona-destination-failed: personas[0] '],
+    ['the persona-destination-failed line (definite refusal)', { kind: 'platform', error: 'not_in_channel' }, 'persona-destination-failed: personas[0] '],
   ])('%s names the persona with its stored key', async (_label, outcome, head) => {
     const { s, p } = standIn({ post: [outcome] })
 
@@ -811,7 +811,7 @@ describe('destination failures are held and retried, one line per episode', () =
     ['missing_scope on the DM open', (x) => x.D, 'open', { kind: 'platform', error: 'missing_scope' }, 'conversations.open', 'missing_scope', true],
     ['not_in_channel on a channel destination', (x) => x.A, 'post', { kind: 'platform', error: 'not_in_channel' }, 'chat.postMessage', 'not_in_channel', false],
     ['not_in_channel on the opened DM', (x) => x.D, 'post', { kind: 'platform', error: 'not_in_channel' }, 'chat.postMessage', 'not_in_channel', false],
-    ['Slack unreachable on a channel destination', (x) => x.B, 'post', { kind: 'network' }, 'chat.postMessage', 'network_error', false],
+    ['Slack unreachable before a DM post', (x) => x.D, 'open', { kind: 'network' }, 'conversations.open', 'network_error', false],
   ])(
     '%s: the notices are held with no post, one line names the persona, the callback runs once, retries at 5 s, 10 s, 20 s log nothing, and once it clears both post once in raised order through its own client',
     async (_label, pick, queue, outcome, step, code, namesImWrite) => {
@@ -932,8 +932,36 @@ describe('destination failures are held and retried, one line per episode', () =
 // [label, scripted post outcome, the failure's code]
 const FAILURES: [string, WebApiOutcome, string][] = [
   ['platform', { kind: 'platform', error: 'channel_not_found' }, 'channel_not_found'],
-  ['reject(undefined)', { kind: 'reject', value: undefined }, 'unknown_error'],
+  ['platform internal_error', { kind: 'platform', error: 'internal_error' }, 'internal_error'],
 ]
+
+describe('b.sh3 unknown server notices', () => {
+  test.each(['channel', 'dm', 'undefined rejection'] as const)('%s: reconnect flush never replays an unknown notice and retains its original no-ts target', async kind => {
+    const p = kind === 'dm' ? f.D : f.A
+    const tracked: Parameters<NonNullable<PersonaNoticeOptions['tracking']>['onPosted']>[0][] = []
+    const failures: unknown[] = []
+    h.stub(p.key).script.post.push(kind === 'undefined rejection' ? { kind: 'reject', value: undefined } : { kind: 'timeout' })
+    const abort = new AbortController()
+    await h.notifier.notify(p.key, 'uncertain warning', { onPostFailure: failure => { failures.push(failure) }, tracking: {
+      signal: abort.signal, canPost: () => true, onPosted: post => { tracked.push(post) },
+    } })
+    await validateAndFlush(p)
+    await h.clock.advance(600_000)
+    await h.notifier.flush(p.key)
+    // A second submission with identical content is a separate notice.
+    await h.notifier.notify(p.key, 'uncertain warning')
+    const channelId = kind === 'dm' ? stubOpenedDmId(p.dm.contact!) : p.permission_prompts!
+    expect(texts(p)).toEqual(Array(2).fill(formatPersonaNotice(p, 'uncertain warning')))
+    expect(tracked).toHaveLength(1)
+    expect(tracked[0]).toMatchObject({ channelId, ts: undefined })
+    expect(tracked[0]!.client === asWebClient(h.stub(p.key).web)).toBe(true)
+    expect(tracked[0]!.format('recovery text')).toBe(formatPersonaNotice(p, 'recovery text'))
+    expect(failures).toEqual([])
+    expect(h.hold.view(p.key)).toEqual(NOT_HELD)
+    expect(h.clock.pending()).toEqual([])
+    expect(h.posts(f.B.key)).toEqual([])
+  })
+})
 
 describe('failed posts and the failure callback (spawn-failure-post class)', () => {
   test.each(FAILURES)(
@@ -965,7 +993,7 @@ describe('failed posts and the failure callback (spawn-failure-post class)', () 
     const successes: unknown[] = []
     await h.notifier.notify(f.A.key, 'fails', { onPostFailure: (err) => failures.push(err) })
     await h.notifier.notify(f.A.key, 'succeeds', { onPostFailure: (err) => successes.push(err) })
-    h.stub(f.A.key).script.post.push({ kind: 'network' })
+    h.stub(f.A.key).script.post.push({ kind: 'platform', error: 'not_in_channel' })
 
     await expect(validateAndFlush(f.A)).resolves.toBeUndefined()
 
@@ -987,7 +1015,7 @@ describe('failed posts and the failure callback (spawn-failure-post class)', () 
 
   test('a failure callback that throws is logged once and does not reject; the notice is still held and posted', async () => {
     h.validate(f.A.key)
-    failAlways(h.stub(f.A.key).script.post, { kind: 'network' })
+    failAlways(h.stub(f.A.key).script.post, { kind: 'platform', error: 'not_in_channel' })
 
     await expect(
       h.notifier.notify(f.A.key, 'x', {
@@ -1010,7 +1038,7 @@ describe('failed posts and the failure callback (spawn-failure-post class)', () 
     expect(h.logs).toHaveLength(3)
   })
 
-  test('a postMessage that throws synchronously is held under one line, calls the callback once, notify resolves, and it posts once the client answers', async () => {
+  test('a postMessage that throws a request error synchronously is consumed without a failure callback or retry', async () => {
     h.validate(f.A.key)
     const web = h.stub(f.A.key).web
     const original = web.chat.postMessage
@@ -1027,19 +1055,16 @@ describe('failed posts and the failure callback (spawn-failure-post class)', () 
     ).resolves.toBeUndefined()
     await h.clock.runNext()
 
-    expect(calls).toBe(2)
-    expect(failures).toHaveLength(1)
-    expect(failures[0]!.step).toBe('chat.postMessage')
-    expect(failures[0]!.channelId).toBe(f.A.permission_prompts)
-    expect(failures[0]!.error).toBe(thrown)
-    expect(h.logs).toHaveLength(1)
-    expect(h.logs[0]).toStartWith(episodeStart(f.A, 'chat.postMessage', f.A.permission_prompts!, 'network_error'))
+    expect(calls).toBe(1)
+    expect(failures).toEqual([])
+    expect(h.logs).toEqual([])
+    expect(h.hold.view(f.A.key)).toEqual(NOT_HELD)
 
     web.chat.postMessage = original
     await h.clock.runNext()
 
-    expect(texts(f.A)).toEqual([formatPersonaNotice(f.A, 'x')])
-    expect(h.logs).toHaveLength(2)
+    expect(texts(f.A)).toEqual([])
+    expect(h.logs).toEqual([])
   })
 })
 

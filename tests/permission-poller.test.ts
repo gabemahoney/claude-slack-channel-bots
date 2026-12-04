@@ -575,6 +575,106 @@ function getResult(permission_requests?: PermissionRequestRow[] | null, persona:
   )
 }
 
+describe('b.sh3 A2 unknown permission post outcomes', () => {
+  function scenario(withSibling = false) {
+    const trail = makeTrailCapture()
+    const logCalls: unknown[][] = []
+    const { clock, hold } = makeHold(logCalls)
+    let request = cannedPermissionRequest({ request_token: TOKEN_A })
+    let visible = true
+    const ivl = startPoller(() => ({
+      list: async () => ({ spawns: [checkPermRow(), checkPermRow(B)] }),
+      get: async ({ instance_id }: { instance_id: string }) => instance_id === INSTANCE_A
+        ? getResult([...(visible ? [request] : []), ...(withSibling ? [cannedPermissionRequest({ request_token: TOKEN_B, request_id: 2 })] : [])])
+        : getResult([cannedPermissionRequest({ request_token: TOKEN_B })], B),
+      getPermission: async () => cannedGetPermissionResponse({ request_token: TOKEN_A }),
+    }), { destinationHold: hold, emitTrail: trail.emit, log: (...args) => { logCalls.push(args) } })
+    return { clock, hold, trail, logCalls, ivl,
+      close: () => { visible = false },
+      delivered: () => { request = { ...request, decision: 'allow', delivery: 'delivered' } },
+    }
+  }
+
+  test('unknown prompt is deliberately retried under A2, and a confirmed retry stops further posts (existing-API baseline pin)', async () => {
+    stubA.script.post.push({ kind: 'network' }, { kind: 'ok', result: { ts: POST_TS } })
+    const s = scenario()
+    await s.ivl.tick()
+    expect(posts(stubA)).toHaveLength(1)
+    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
+    // This older backoff boundary makes the retained A2 behavior observable on
+    // the unchanged source too; the next case separately forbids a new hold.
+    await s.clock.advance(5000)
+    await s.ivl.tick()
+    expect(posts(stubA)).toHaveLength(2)
+    expect(posts(stubA)[1]).toEqual(posts(stubA)[0])
+    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toMatchObject({ channelId: A_DEST, messageTs: POST_TS })
+    await s.ivl.tick()
+    await s.clock.advance(300000)
+    await s.ivl.tick()
+    expect(posts(stubA)).toHaveLength(2)
+    expect(posts(stubB)).toHaveLength(1)
+    expect(slackCalls(stubD)).toBe(0)
+    assertNoLeak({ logs: s.logCalls, trail: s.trail.events, calls: [stubA.calls, stubB.calls] })
+  })
+
+  test.each([
+    { kind: 'network' as const }, { kind: 'timeout' as const }, { kind: 'http' as const, status: 500 },
+  ])('unknown %j is trailed without a ts and retries next tick with no destination backoff', async failure => {
+    stubA.script.post.push(failure, { kind: 'ok', result: { ts: POST_TS } })
+    const s = scenario()
+    await s.ivl.tick()
+    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
+    expect(posts(stubB)).toHaveLength(1)
+    await s.ivl.tick() // no clock advance: ordinary poll cadence is sufficient
+    expect(posts(stubA)).toHaveLength(2)
+    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toMatchObject({ messageTs: POST_TS })
+    const attempts = chatPosts(s.trail).filter(e => e.request_token === TOKEN_A)
+    expect(attempts).toHaveLength(2)
+    expect(attempts[0]).toMatchObject({ ok: false, error: 'outcome_unknown', channel: A_DEST })
+    expect(attempts[0]!['slack_ts']).toBeUndefined()
+    expect(attempts[1]).toMatchObject({ ok: true, slack_ts: POST_TS, channel: A_DEST })
+    expect(episodeLines(s.logCalls)).toEqual([])
+    expect(logLines(s.logCalls, buildPromptPostedWithoutTsLine(INSTANCE_A, TOKEN_A))).toEqual([])
+    await s.ivl.tick()
+    expect(posts(stubA)).toHaveLength(2)
+    assertNoLeak({ logs: s.logCalls, trail: s.trail.events, calls: [stubA.calls, stubB.calls] })
+  })
+
+  test('an unknown prompt never holds another request on the same persona or a neighbouring persona', async () => {
+    stubA.script.post.push({ kind: 'network' }, { kind: 'ok', result: { ts: POST_TS_2 } })
+    const s = scenario(true)
+    await s.ivl.tick()
+    expect(posts(stubA)).toHaveLength(2)
+    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
+    expect(getLivePermission(INSTANCE_A, TOKEN_B)).toMatchObject({ messageTs: POST_TS_2 })
+    expect(getLivePermission(INSTANCE_B, TOKEN_B)).toBeDefined()
+    expect(posts(stubB)).toHaveLength(1)
+    expect(episodeLines(s.logCalls)).toEqual([])
+    assertNoLeak({ logs: s.logCalls, trail: s.trail.events, calls: [stubA.calls, stubB.calls] })
+  })
+
+  test.each(['closed', 'delivered'] as const)('repeated unknowns stay eligible until the AD request is %s', async closure => {
+    stubA.script.post.push({ kind: 'network' }, { kind: 'network' }, { kind: 'network' })
+    const s = scenario()
+    for (let tick = 0; tick < 3; tick++) {
+      await s.ivl.tick()
+      expect(posts(stubA)).toHaveLength(tick + 1)
+      expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
+    }
+    if (closure === 'closed') s.close()
+    else s.delivered()
+    await s.clock.advance(300000)
+    await s.ivl.tick()
+    expect(posts(stubA)).toHaveLength(3)
+    expect(updates(stubA)).toEqual([])
+    expect(posts(stubB)).toHaveLength(1)
+    expect(chatPosts(s.trail).filter(e => e.request_token === TOKEN_A).map(e => [e['ok'], e['error']])).toEqual([
+      [false, 'outcome_unknown'], [false, 'outcome_unknown'], [false, 'outcome_unknown'],
+    ])
+    assertNoLeak({ logs: s.logCalls, trail: s.trail.events })
+  })
+})
+
 // ---------------------------------------------------------------------------
 // Listed-row read budget (b.8yp), retaining b.92q discovery and F4.
 // ---------------------------------------------------------------------------
@@ -3559,7 +3659,6 @@ describe('trail events — cscb.poller.row_decision and cscb.chat_post.attempted
   // trail and the episode line carry `unknown_error`, never the raw code.
   test.each<[string, SlackFailureRow, string]>([
     ['platform channel_not_found', { kind: 'platform', error: 'channel_not_found' }, 'channel_not_found'],
-    ['network', { kind: 'network' }, 'network_error'],
     ['platform, a token-shaped error code', { kind: 'platform', error: fakeToken(BOT_TOKEN_PREFIX, 'code') }, 'unknown_error'],
   ])('cscb.chat_post.attempted on Slack failure (%s) carries the token-safe error class, not Error.name; one token-safe persona-destination-failed line; no live entry', async (_label, outcome, errorClass) => {
     stubA.script.post.push(outcome)
@@ -3885,7 +3984,7 @@ describe('F4 — wedge detector', () => {
    * on, so tick `n` (from 1) runs at `(n - 1) * WEDGE_INTERVAL_MS` and the
    * 30 s retry throttle and the hold's 5/10/20 s backoff line up.
    */
-  function makeWedgeScenario(persona: Persona = A, teardownNotices?: PollerDeps['teardownNotices']): {
+  function makeWedgeScenario(persona: Persona = A, teardownNotices?: PollerDeps['teardownNotices'], emitTrail?: PollerDeps['emitTrail']): {
     ivl: ManualIntervalControl
     trail: TrailCapture
     logCalls: unknown[][]
@@ -3904,7 +4003,7 @@ describe('F4 — wedge detector', () => {
         cannedGetPermissionResponse({ request_token: params.request_token, decision: 'allow', decision_reason: null }),
     }), {
       intervalMs: WEDGE_INTERVAL_MS,
-      emitTrail: trail.emit,
+      emitTrail: emitTrail ?? trail.emit,
       log: (...args) => { logCalls.push(args) },
       destinationHold: hold,
       ...(teardownNotices === undefined ? {} : { teardownNotices }),
@@ -4195,15 +4294,14 @@ describe('F4 — wedge detector', () => {
     })
   })
 
-  // F3 — warning-post FAILURE path. The latch (`warningFired`) sets ONLY
-  // on a successful chat.postMessage; a failed post keeps it unset and retries
+  // F3 — a definite warning-post failure keeps the latch unset and retries
   // on a later tick, throttled to one attempt per WEDGE_WARN_RETRY_WALL_CLOCK_MS.
   // Each ACTUAL failed attempt still emits a `cscb.poller.wedge_detected`
   // ok:false trail event; on eventual success exactly one channel message lands
   // and no further posts occur.
-  test('6. post failure does not latch; retries throttled to the 30s window; success lands exactly one message (F3)', async () => {
+  test('6. definite post failure does not latch; retries throttled to the 30s window; success lands exactly one message (F3)', async () => {
     // Two failing posts, then Slack recovers (an empty script means success).
-    stubA.script.post.push({ kind: 'network' }, { kind: 'network' })
+    stubA.script.post.push({ kind: 'platform', error: 'not_in_channel' }, { kind: 'platform', error: 'not_in_channel' })
     const s = makeWedgeScenario()
     const failEvents = () => wedgeTrail(s.trail).filter((e) => e['ok'] === false)
     const okEvents = () => wedgeTrail(s.trail).filter((e) => e['ok'] === true)
@@ -4243,14 +4341,13 @@ describe('F4 — wedge detector', () => {
     expect(logLines(s.logCalls, 'wedge warning postMessage failed')).toHaveLength(0)
     const episode = episodeLines(s.logCalls).map((args) => String(args[0]))
     expect(episode).toHaveLength(2)
-    expect(episode[0]).toContain(`${renderPersonaRef(NAME_A, KEY_A)}: chat.postMessage failed for destination=${A_DEST} with error network_error`)
+    expect(episode[0]).toContain(`${renderPersonaRef(NAME_A, KEY_A)}: chat.postMessage failed for destination=${A_DEST} with error not_in_channel`)
     expect(episode[1]).toContain(`${renderPersonaRef(NAME_A, KEY_A)}: cleared: destination=${A_DEST}`)
     assertNoLeak({ logCalls: s.logCalls, trail: s.trail.events }, 'wedge post failures')
   })
 
   test.each<[string, SlackFailureRow, string]>([
     ['platform not_in_channel', { kind: 'platform', error: 'not_in_channel' }, 'not_in_channel'],
-    ['network', { kind: 'network' }, 'network_error'],
     // A token-shaped Slack error: `unknown_error`, never the raw code.
     ['platform, a token-shaped error code', { kind: 'platform', error: fakeToken(BOT_TOKEN_PREFIX, 'code') }, 'unknown_error'],
   ])('6b. wedge warning post failure (%s) → one token-safe persona-destination-failed line naming the persona (no per-attempt line), ok:false trail with the token-safe error class', async (_label, outcome, errorClass) => {
@@ -4265,6 +4362,48 @@ describe('F4 — wedge detector', () => {
     expect(failed[0]['error']).toBe(errorClass)
     expectOneEpisodeLine(s.logCalls, s.trail, A, { step: 'chat.postMessage', destination: A_DEST, code: errorClass, namesScope: false })
     expect(logLines(s.logCalls, 'wedge warning postMessage failed')).toHaveLength(0)
+  })
+
+  test.each([
+    { kind: 'network' as const }, { kind: 'timeout' as const }, { kind: 'http' as const, status: 503 },
+  ])('b.sh3 unknown wedge warning %j is terminal, with a failed outcome_unknown trail and no retry episode', async failure => {
+    stubA.script.post.push(failure)
+    const s = makeWedgeScenario()
+    await s.driveTicks(K)
+    expect(posts(stubA)).toHaveLength(1)
+    await s.driveTicks(K + RETRY_EVERY)
+    expect(posts(stubA)).toHaveLength(1)
+    expect(wedgeTrail(s.trail)).toHaveLength(1)
+    expect(wedgeTrail(s.trail)[0]).toMatchObject({ instance_id: INSTANCE_A, channel: A_DEST, ok: false, error: 'outcome_unknown' })
+    expect(wedgeTrail(s.trail)[0]!['slack_ts']).toBeUndefined()
+    expect(episodeLines(s.logCalls)).toEqual([])
+    expect(slackCalls(stubB, stubD)).toBe(0)
+    assertNoLeak({ logs: s.logCalls, trail: s.trail.events, calls: stubA.calls })
+  })
+
+  test('b.sh3 unknown wedge warning stays latched when its outcome_unknown trail emitter throws', async () => {
+    stubA.script.post.push({ kind: 'network' })
+    const trail = makeTrailCapture()
+    let unknownEmissions = 0
+    const s = makeWedgeScenario(A, undefined, event => {
+      trail.emit(event)
+      if (event.event === 'cscb.poller.wedge_detected' && event['ok'] === false && event['error'] === 'outcome_unknown') {
+        unknownEmissions++
+        throw new Error(sentinelInMessage('unknown wedge trail failure'))
+      }
+    })
+    await s.driveTicks(K)
+    expect(posts(stubA)).toHaveLength(1)
+    expect(unknownEmissions).toBe(1)
+    expect(wedgeTrail(trail)).toHaveLength(1)
+    expect(wedgeTrail(trail)[0]).toMatchObject({ ok: false, error: 'outcome_unknown', channel: A_DEST })
+    await s.driveTicks(K + RETRY_EVERY)
+    expect(posts(stubA)).toHaveLength(1)
+    expect(unknownEmissions).toBe(1)
+    expect(wedgeTrail(trail)).toHaveLength(1)
+    expect(episodeLines(s.logCalls)).toEqual([])
+    expect(slackCalls(stubB, stubD)).toBe(0)
+    assertNoLeak({ logs: s.logCalls, trail: trail.events, calls: stubA.calls })
   })
 
   // F4 — K derivation from the poll interval and the 5-tick floor.

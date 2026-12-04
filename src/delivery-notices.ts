@@ -36,7 +36,7 @@ export function buildMessageAbandonedNotice(persona: string, sender: string): st
 export function buildStorageNoticeRecoveryLine(persona: string, identity: SlackKey, operation: 'edit' | 'correction', result: NoticeCorrectionOutcome): string {
   return buildDeliveryDiagnostic(MESSAGE_NOT_SAVED, persona,
     `chat_id=${JSON.stringify(safe(identity.chat_id))} ts=${JSON.stringify(safe(identity.ts))} edited_ts=${JSON.stringify(identity.edited_ts === undefined ? null : safe(identity.edited_ts))}`,
-    `recovery=${operation} outcome=${result.outcome}${result.outcome === 'failed' ? ` reason=${safe(result.reason)}` : ''}`)
+    `recovery=${operation} outcome=${result.outcome}${result.outcome === 'failed' || result.outcome === 'unknown' ? ` reason=${safe(result.reason)}` : ''}`)
 }
 export type DeliveryStuckReason = 'relay-off' | 'mcp' | 'refused' | 'transcript' | 'queue-unwritable' | 'not-taken-in' | 'dialog-hold'
 export function deliveryStuckRemedy(reason: DeliveryStuckReason, key: string, count: number): string {

@@ -133,7 +133,8 @@ useImmediateTypingLifecycle()
  */
 
 import { LogLevel, type Logger } from '@slack/socket-mode'
-import type { WebClientOptions } from '@slack/web-api'
+import { retryPolicies, type WebClientOptions } from '@slack/web-api'
+import * as slackRetryPolicy from '../src/persona-slack-clients.ts'
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -2479,15 +2480,16 @@ function signalBoundOptions(options: unknown): { rest: Record<string, unknown>; 
 /**
  * Each client kind's exact options, the token and the library logger
  * aside (`expectBuiltWith` checks each logger by what it does). The long-lived
- * client keeps the library's retry policy: no retryConfig, no
- * rejectRateLimitedCalls. A socket's `clientOptions` carry no logger, so the
+ * client keeps the library's retry budget and 429 waits, with a hook stopping
+ * unsafe write resends. A socket's `clientOptions` carry no logger, so the
  * library hands the socket's own logger to its `apps.connections.open`
  * client.
  */
 const SR33_OPTIONS: Record<StubClientKind, Record<string, unknown>> = {
   socket: { autoReconnectEnabled: false, clientOptions: NO_RETRY_OPTIONS },
   validation: NO_RETRY_OPTIONS,
-  web: { timeout: 30_000, attachOriginalToWebAPIRequestError: false },
+  web: { timeout: 30_000, attachOriginalToWebAPIRequestError: false, rejectRateLimitedCalls: false,
+    retryConfig: { ...retryPolicies.tenRetriesInAboutThirtyMinutes, onFailedAttempt: slackRetryPolicy.stopUnsafeSlackRetry } },
 }
 
 /** A WebSocket URL as `apps.connections.open` returns it, its connection ticket sentinel-bearing. */
@@ -2856,6 +2858,111 @@ describe('redactingSlackLogger and redactSlackLogText: Web API library lines rea
     expectRedactingLogger(logger)
     expect(second.logger).not.toBe(first.logger)
     expect(second).not.toBe(first)
+    expect(second.retryConfig).not.toBe(first.retryConfig)
+  })
+})
+
+describe('b.sh3 method-scoped Slack retry hook', () => {
+  // Namespace reads let the existing-export wire regression run on the baseline;
+  // absent new APIs still fail these contract tests, without source placeholders.
+  const { stopUnsafeSlackRetry, withSlackRetryMethod } = slackRetryPolicy
+  const coded = [
+    Object.assign(new Error('ratelimited'), { code: 'slack_webapi_request_error', attemptNumber: 1 }),
+    ...[401, 403, 404, 500, 503].map(statusCode => Object.assign(new Error('success'), {
+      code: 'slack_webapi_http_error', statusCode, attemptNumber: 1,
+    })),
+  ]
+  const checkWrite = (failure: unknown) => {
+    let caught: unknown
+    try { stopUnsafeSlackRetry(failure) } catch (error) { caught = error }
+    expect(caught).toBe(failure)
+  }
+
+  test.each(['default', 'chat.postMessage', 'filesUploadV2', 'unknown.get', 'conversations.list'])('%s stops coded request/HTTP failures by identity without logging', method => {
+    const output = outputDuring(() => {
+      for (const error of coded) {
+        if (method === 'default') checkWrite(error)
+        else withSlackRetryMethod(method, () => checkWrite(error))
+      }
+    })
+    assertNoLeak(output)
+    expect(output).toEqual([])
+  })
+
+  test.each(['conversations.history', 'conversations.info', 'conversations.replies', 'users.info'])('%s permits the SDK retry for every coded failure', method => {
+    const output = outputDuring(() => withSlackRetryMethod(method, () => {
+      for (const error of coded) expect(stopUnsafeSlackRetry(error)).toBeUndefined()
+    }))
+    assertNoLeak(output)
+    expect(output).toEqual([])
+  })
+
+  test('uncoded post-wait signals and other error classes do not become timeout/HTTP failures by message', () => {
+    const errors = [
+      new Error(`timeout HTTP 500 ${sentinelInMessage('post-wait')}`),
+      new TypeError('request failed'),
+      { code: 'slack_webapi_platform_error', data: { error: 'internal_error' } },
+      { code: 'slack_webapi_rate_limited_error', retryAfter: 1 },
+      null, undefined, 42, 'timeout',
+    ]
+    const output = outputDuring(() => {
+      for (const error of errors) {
+        expect(stopUnsafeSlackRetry(error)).toBeUndefined()
+        withSlackRetryMethod('chat.postMessage', () => expect(stopUnsafeSlackRetry(error)).toBeUndefined())
+      }
+    })
+    assertNoLeak(output)
+    expect(output).toEqual([])
+  })
+
+  test('coded-error decisions never inspect messages, stacks, URLs or original request data', () => {
+    const error: Record<string, unknown> = { code: 'slack_webapi_request_error', attemptNumber: 1 }
+    for (const key of ['message', 'stack', 'url', 'original']) Object.defineProperty(error, key, {
+      get() { throw new Error(sentinelInMessage('forbidden-error-field')) },
+    })
+    const output = outputDuring(() => {
+      checkWrite(error)
+      withSlackRetryMethod('users.info', () => expect(stopUnsafeSlackRetry(error)).toBeUndefined())
+    })
+    assertNoLeak(output)
+    expect(output).toEqual([])
+  })
+
+  test('scope preserves return, promise and sync throw identity and restores nested outer/default policy', async () => {
+    const value = {}, failure = coded[0]!, promise = Promise.resolve(value)
+    expect(withSlackRetryMethod('users.info', () => value)).toBe(value)
+    expect(withSlackRetryMethod('users.info', () => promise)).toBe(promise)
+    let caught: unknown
+    try { withSlackRetryMethod('users.info', () => { throw failure }) } catch (error) { caught = error }
+    expect(caught).toBe(failure)
+    checkWrite(failure)
+    await withSlackRetryMethod('users.info', async () => {
+      expect(stopUnsafeSlackRetry(failure)).toBeUndefined()
+      withSlackRetryMethod('chat.postMessage', () => checkWrite(failure))
+      try { withSlackRetryMethod('chat.postMessage', () => { throw failure }) } catch (error) { expect(error).toBe(failure) }
+      await promise
+      expect(stopUnsafeSlackRetry(failure)).toBeUndefined()
+    })
+    checkWrite(failure)
+    await withSlackRetryMethod('chat.postMessage', async () => {
+      await withSlackRetryMethod('users.info', async () => { await promise; expect(stopUnsafeSlackRetry(failure)).toBeUndefined() })
+      checkWrite(failure)
+    })
+  })
+
+  test('concurrent await descendants retain their own read/write policy', async () => {
+    let releaseRead!: () => void, releaseWrite!: () => void
+    const readGate = new Promise<void>(resolve => { releaseRead = resolve })
+    const writeGate = new Promise<void>(resolve => { releaseWrite = resolve })
+    const failure = coded[0]!
+    const read = withSlackRetryMethod('users.info', async () => {
+      await readGate
+      try { expect(stopUnsafeSlackRetry(failure)).toBeUndefined() } finally { releaseWrite() }
+    })
+    const write = withSlackRetryMethod('chat.postMessage', async () => { await writeGate; checkWrite(failure) })
+    releaseRead()
+    await Promise.all([read, write])
+    checkWrite(failure)
   })
 })
 
@@ -3096,7 +3203,10 @@ describe('Slack API base URL override: the option builders (section 4)', () => {
     expect(plain).toStrictEqual(expected)
     expect('slackApiUrl' in without).toBe(false)
     expectRedactingLogger(plainLogger)
-    expect(build(STUB_API_URL)).not.toBe(withUrl)
+    const fresh = build(STUB_API_URL)
+    expect(fresh).not.toBe(withUrl)
+    expect(fresh.logger).not.toBe(withUrl.logger)
+    expect(fresh.retryConfig).not.toBe(withUrl.retryConfig)
   })
 
   // Rows: the signal-bound builder and its exact options, the logger and the interceptor aside.
