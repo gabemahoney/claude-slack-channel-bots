@@ -6,7 +6,7 @@ The `debug-slack-channel-bots` skill has an entry for every persona log class, e
 
 **A persona posts a *Configuration change not applied* notice** Fix storage, review the fresh preview and confirm afresh. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-configuration-change-not-applied-notice).
 
-**Installation fails or launches stay pending** Check Bun, the global package trust, the supported host, and the worker's Claude Code version and launcher. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-installation-fails-or-launches-stay-pending).
+**Installation fails or launches stay pending** Check Bun, global package trust, the supported host and the selected Agent's executable/sign-in; for Claude, also check its version and launcher. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-installation-fails-or-launches-stay-pending).
 
 **config.json not found** With no last-applied record, `start` exits with `missing prerequisite: config.json not found at <path>, and no config.json.last-applied at <path>`. Run `bun src/postinstall.ts` from the installed package directory to create the skeleton, or create the file, and check that `SLACK_STATE_DIR` names the directory you populated. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-configjson-not-found).
 
@@ -28,7 +28,9 @@ Check that both configured emoji exist in the workspace, whether the persona's o
 
 **A persona is refused because its agent is missing or unsupported** Set its required `agent` to exact `"claude"` or `"codex"`; other personas can continue. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-is-refused-because-its-agent-is-missing-or-unsupported).
 
-**A persona doesn't come up or doesn't answer** The persona is silent. Accepted messages remain queued while its instance is unavailable. Check for `persona-agent-refused` first; otherwise find its key on its `persona-start` line in `server.log` and read its lines: each names a class (such as `persona-credentials-invalid` or `persona-directory-missing`) and the file or directory to fix. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-doesnt-come-up-or-doesnt-answer).
+**A persona doesn't come up or doesn't answer** Accepted messages remain queued while its instance is unavailable. Check for `persona-agent-refused` first; otherwise find its key on its `persona-start` line in `server.log` and read its lines: each names a class (such as `persona-credentials-invalid` or `persona-directory-missing`) and the file or directory to fix. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-doesnt-come-up-or-doesnt-answer).
+
+For Codex, repair an [unresolvable Agent Folder](../skills/debug-slack-channel-bots/SKILL.md#persona-config-dir-unresolvable), or run `codex login` with `CODEX_HOME` explicitly set to that persona's folder, including the default `<launcher home>/.codex`: [executable and sign-in fix](../skills/debug-slack-channel-bots/SKILL.md#codex-executable-and-sign-in).
 
 **A persona seems silent after its `model` was set or changed** Correct the name (or remove `model`) in `config.json`, confirm the change, then run `claude-slack-channel-bots clean_restart <bot>` to start the persona fresh. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-seems-silent-after-its-model-was-set-or-changed).
 
@@ -134,7 +136,7 @@ agent-director or tmux is not answering for this persona's session; the server k
 agent-director has not yet marked the gone session's row ended or missing; the server relaunches the persona once it does. Nothing is needed unless it persists; then read the row with `agent-director get --instance-id cscb_<key>`. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-slow-recovery-notice).
 
 **A persona posts a *Launch stuck* or *Session not starting* notice**
-The launch did not start in time. *Launch stuck*: the server ended its own launch and relaunched it, and nothing is needed. *Session not starting*: a human answers its startup prompt (`tmux attach -t =slack_bot_<key>`) or ends the launch through agent-director's "Operator actions". [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-launch-stuck-or-session-not-starting-notice).
+The launch did not start in time; a missing Codex executable or signed-out account uses the same notices ([selected-folder sign-in fix](../skills/debug-slack-channel-bots/SKILL.md#codex-executable-and-sign-in)). *Launch stuck*: the server ended its own launch and relaunched it, and nothing is needed. *Session not starting*: a human answers its startup prompt (`tmux attach -t =slack_bot_<key>`) or ends the launch through agent-director's "Operator actions". [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-launch-stuck-or-session-not-starting-notice).
 
 **A persona posts a *tmux unavailable* or *tmux server changed* notice**
 *tmux unavailable*: install or repair tmux. *tmux server changed*: a human follows the "Operator actions" section of agent-director's README, and leaves tmux alone. The server retries meanwhile and posts *All clear.* once tmux answers. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-tmux-unavailable-or-tmux-server-changed-notice).

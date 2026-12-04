@@ -34,7 +34,7 @@ import { personaPromptFilePath, renderPersonaRef } from './persona-identity.ts'
 import { FACT_UNKNOWN, type FactUnknown } from './reload-plan.ts'
 import { redactSlackLogText } from './slack-log-redaction.ts'
 import { TAG_DESCRIPTION } from './tag-description.ts'
-import { agentProfileFor } from './agent-profiles.ts'
+import { agentProfileFor, type SupportedPersonaAgentFields } from './agent-profiles.ts'
 
 export const BOT_SYSTEM_PROMPT_FILENAME = 'bot-system-prompt.md'
 export function botSystemPromptPath(stateDir: string): string {
@@ -326,7 +326,7 @@ export function writeSharedPromptFile(
 // ---------------------------------------------------------------------------
 
 /** The `Persona` fields the launch preparer reads; a `Persona` fits. */
-export type LaunchPromptPersona = PromptFilePersona & Pick<Persona, 'claude_config_dir'>
+export type LaunchPromptPersona = PromptFilePersona & SupportedPersonaAgentFields
 
 /** What `createLaunchPromptPreparer` builds the launch preparer over. */
 export interface LaunchPromptPreparerDeps {
@@ -346,9 +346,10 @@ export type LaunchPromptPreparer = ((persona: LaunchPromptPersona, context?: Lau
 /**
  * The production launch preparer, installed with the session manager's
  * `setSystemPromptPreparer` by the server and both integration drivers.
- * Creating it does no I/O. Before each Launch Call it removes the persona's
- * legacy reply hooks from its claude_config_dir, then writes the persona's
- * Persona Prompt File, from the passed `persona`'s Effective prompt keys,
+ * Creating it does no I/O. Before each Launch Call it removes retired
+ * Stop hooks from the persona's configured Agent Folder only when its profile
+ * requests retired Stop-hook cleanup, then writes the persona's Persona
+ * Prompt File, from the passed `persona`'s Effective prompt keys,
  * and the Shared Prompt File, from `deps.appliedConfig()` read at that call
  * (`preparePersonaPromptFiles`), and returns the warning lines without
  * logging them. Any failure (the cleanup, no applied configuration yet, a
@@ -363,7 +364,10 @@ export type LaunchPromptPreparer = ((persona: LaunchPromptPersona, context?: Lau
 export function createLaunchPromptPreparer(deps: LaunchPromptPreparerDeps): LaunchPromptPreparer {
   const prepare = (persona: LaunchPromptPersona, context: LaunchPromptContext = { verb: 'spawn' }): string[] & LaunchPromptPreparation => {
     try {
-      deps.removeLegacyReplyHooks([persona.claude_config_dir])
+      const profile = agentProfileFor(persona.agent)
+      if (profile.maintenance.retiredStopHookCleanup) {
+        deps.removeLegacyReplyHooks([persona[profile.agentFolder.settingKey]])
+      }
       const applied = deps.appliedConfig()
       if (applied === undefined) throw new Error('persona configuration unavailable')
       return preparePersonaPromptFiles(persona, applied, deps.stateDir, deps.promptOverrides, context)

@@ -23,7 +23,8 @@ import { recordStartupError as defaultRecordStartupError } from './startup-error
 import { withOutageDetection } from './outage-state.ts'
 import { ErrSpawnNotFound } from './agent-director-errors.ts'
 import { isAdErrorInstance } from './ad-error-class.ts'
-import { personaInstanceId, renderPersonaRef, resolveClaudeConfigDir } from './persona-identity.ts'
+import { personaInstanceId, renderPersonaRef, resolveClaudeConfigDir, resolvePersonaAgentFolder } from './persona-identity.ts'
+import { agentProfileFor, type SupportedPersonaAgentFields } from './agent-profiles.ts'
 import { describeThrownValue } from './persona-connection-errors.ts'
 import { describeTranscriptReference, type TranscriptRowFields } from './session-transcript.ts'
 import { notifySafely, type PersonaNotify } from './persona-notifier.ts'
@@ -55,13 +56,13 @@ export interface JsonlPersistenceSafeguardDeps {
   getRow?: (key: string, instanceId: string) => Promise<GetResult>
   recordStartupError?: typeof defaultRecordStartupError
   /**
-   * Home directory an unset claude_config_dir resolves against
-   * (`<home>/.claude`), also used for the row-vs-persona `config_dir` label.
+   * Home directory an unset Agent Folder resolves against, also used for
+   * the row-vs-persona `config_dir` label.
    * Default: the OS home, read at call time.
    */
   home?: string
   /**
-   * Realpath and lstat for resolving each persona's claude_config_dir (Layer
+   * Realpath and lstat for resolving each persona's Agent Folder (Layer
    * 2): a persona whose directory cannot be resolved is skipped.
    * Default: the real file system.
    */
@@ -86,18 +87,17 @@ const ERR_KEY_TRANSCRIPT_REFERENCE = 'jsonl-transcript-reference-warning'
 
 /**
  * The configured storage directory, without assuming a native transcript layout.
- * An absent directory means `<home>/.claude`.
+ * Selection and defaults follow the persona's profile.
  */
-function personaJsonlRoot(persona: Pick<Persona, 'claude_config_dir'>, home: string): string {
-  return resolveClaudeConfigDir(persona.claude_config_dir, home)
+function personaJsonlRoot(persona: SupportedPersonaAgentFields, home: string): string {
+  return resolvePersonaAgentFolder(persona, home)
 }
 
 /**
  * Returns the deduplicated set of configured storage directories across the
- * applied personas: one effective `claude_config_dir` per distinct
- * directory. Persona config dirs are already absolute and tilde-expanded; an
- * absent one means `<home>/.claude`. With no personas at all, the home default
- * root is returned.
+ * applied personas: one effective Agent Folder per distinct directory.
+ * With no personas at all, the existing default `<home>/.claude` is returned;
+ * a nonempty all-refused configuration has no roots.
  *
  * @param home  Home directory for the default; the OS home, read at call time.
  */
@@ -109,7 +109,7 @@ export function resolveJsonlRoots(config: PersonaConfig, home: string = homedir(
 
   // No personas at all: fall back to the home default.
   if (config.personas.length === 0) {
-    roots.add(personaJsonlRoot({}, home))
+    roots.add(resolveClaudeConfigDir(undefined, home))
   }
 
   return [...roots]
@@ -306,7 +306,7 @@ interface Layer2Effects {
 /**
  * Why the collision ladder will replace this row with a fresh spawn instead
  * of resuming it (the guards of `compareRowToPersona`), or undefined
- * when the row matches the persona. A claude_config_dir with no real path
+ * when the row matches the persona. An Agent Folder with no real path
  * gives no `config_dir` verdict, so no mismatch.
  */
 function rowReplacementReason(
@@ -336,16 +336,15 @@ async function checkPersonaTranscript(persona: Persona, fx: Layer2Effects): Prom
   const ref = personaRef(persona)
   const instanceId = personaInstanceId(key)
 
-  // a claude_config_dir with no real path (an unmounted drive, a
+  // An Agent Folder with no real path (an unmounted drive, a
   // dropped mount, a symlink pointing to nothing) is not checked this pass:
   // its transcript can't be located, and its launch waits for the directory
   // with the row kept, so there is no lost history to report.
-  const configDir = resolveClaudeConfigDir(persona.claude_config_dir, fx.home)
+  const configDir = personaJsonlRoot(persona, fx.home)
   const resolution = resolveRealPathStrict(configDir, fx.configDirFs)
   if (!resolution.resolved) {
     console.error(
-      `[slack] jsonl-persistence-check: ${ref} claude_config_dir="${configDir}" cannot be resolved to a real path ` +
-        `(${resolution.code}) — transcript not checked this pass`,
+      transcriptConfigDirUnresolvableLine(ref, agentProfileFor(persona.agent).agentFolder.settingKey, configDir, resolution.code),
     )
     return
   }
@@ -392,6 +391,12 @@ async function checkPersonaTranscript(persona: Persona, fx: Layer2Effects): Prom
       `and my instance retains prior-session history (transcript_status=rotated). Resume may be unavailable; ` +
       `whether prior transcript files remain readable is unverified. An operator can inspect agent-director's session history.`,
   )
+}
+
+/** The strict-folder skip line; folder selection never requires an AD read. */
+export function transcriptConfigDirUnresolvableLine(ref: string, settingKey: string, folder: string, code: string): string {
+  return `[slack] jsonl-persistence-check: ${ref} ${settingKey}="${folder}" cannot be resolved to a real path ` +
+    `(${code}) — transcript not checked this pass`
 }
 
 // ---------------------------------------------------------------------------

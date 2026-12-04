@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
 import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
 import { _setDeliveryLifecycle } from '../src/server.ts'
+import { killSessionConfigDirHeldLine } from '../src/server.ts'
+import { CODEX_PROFILE } from '../src/agent-profiles.ts'
 import { recoverDeliveryGone, setDeliveryPersonaLookup } from '../src/session-manager.ts'
 
 import type { Client, ClientOptions, FindMissingParams, FindMissingResult, GetParams, KillParams, ReadPaneParams, ReadPaneResult, ResumeParams, SendKeysParams, SendKeysResult, SpawnParams, StatusParams, StatusResult } from 'agent-director'
@@ -4674,10 +4676,10 @@ describe('_buildKillSessionAdapter: the checked kill\'s outcome', () => {
     }
   })
 
-  test('claude_config_dir cannot be resolved: no kill; answers the guard result, even with a kill that would be refused', async () => {
+  test.each([false, true])('selected folder cannot be resolved: no kill; answers the guard result, even with a kill that would be refused (Codex=%s)', async codex => {
     const dangling = join(dir, 'dangling-config')
     symlinkSync(join(dir, 'nowhere'), dangling)
-    const persona = makeStandInPersonaConfig({ C1: { claude_config_dir: dangling } }, dir).personas[0]!
+    const persona = makeStandInPersonaConfig({ C1: codex ? { agent: CODEX_PROFILE.agent, codex_home: dangling } : { claude_config_dir: dangling } }, dir).personas[0]!
     install(errTmuxUnresponsive('kill'))
 
     const { result, errArgs } = await killInAttempt('C1', (k) => (k === 'C1' ? persona : undefined))
@@ -4687,9 +4689,16 @@ describe('_buildKillSessionAdapter: the checked kill\'s outcome', () => {
     expect(statusCalls).toEqual([])
     const lines = stringLines(errArgs)
     expect(lines).toContain(
-      '[slack] killSession (restart adapter): persona=C1 claude_config_dir cannot be resolved to a real path — not killing; its row is kept',
+      killSessionConfigDirHeldLine('C1', codex ? 'codex_home' : 'claude_config_dir'),
     )
     expect(lines.filter((l) => l.includes('kill for persona=C1'))).toEqual([])
+    assertNoLeak([lines, result])
+  })
+
+  test.each(['claude_config_dir', 'codex_home'])('held restart adapter line pins %s', key => {
+    const line = killSessionConfigDirHeldLine('C1', key)
+    expect(line).toBe(`[slack] killSession (restart adapter): persona=C1 ${key} cannot be resolved to a real path — not killing; its row is kept`)
+    assertNoLeak(line)
   })
 })
 

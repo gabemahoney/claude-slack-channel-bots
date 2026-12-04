@@ -81,6 +81,8 @@ import { dirname, join } from 'node:path'
 
 import { SET_CHANNEL_DELIVERY_TOOL } from '../src/channel-delivery.ts'
 import { CLAUDE_PROFILE, CODEX_PROFILE } from '../src/agent-profiles.ts'
+import { checkPersonaConfigDir } from '../src/persona-bringup.ts'
+import { configDirClearedContinuing } from '../src/persona-bringup-controller.ts'
 import { DurableWriteUnsyncedError } from '../src/atomic-write.ts'
 import { errnoSuffix, CREDENTIALS_UNREADABLE_MARKER } from '../src/persona-credentials.ts'
 import {
@@ -4730,6 +4732,55 @@ describe('module import', () => {
 
 
 describe('Agent service detection stays pure until confirmation', () => {
+  test.each([false, true])('confirmed profile switch during an open hold retains the opening key and later checks the current key (start Codex=%s)', async codex => {
+    const folder = join(h.root, 'held-agent'), target = join(h.root, 'held-target')
+    mkdirSync(target)
+    symlinkSync(target, folder)
+    const before = h.persona('alpha', codex ? { agent: CODEX_PROFILE.agent, codex_home: folder } : { claude_config_dir: folder })
+    const sibling = h.persona('bravo')
+    for (const persona of [before, sibling]) h.materialize(persona)
+    h.writeRecord(configOf(before, sibling))
+    h.writeConfig(configOf(before, sibling))
+    const run = await h.startDetecting({ realLifecycle: true })
+    await run.ticks.tick()
+    const key = h.key(before.name), applied = () => requireSupportedPersona(run.controller.applied()!.config.personas.find(p => p.key === key))
+    rmSync(target, { recursive: true })
+    const failure = checkPersonaConfigDir(applied(), { home: h.home })
+    if (failure.ok) throw new Error('scratch link must be dangling')
+    expect(run.bringUps.holdForConfigDir(applied(), failure)).toBe(true)
+    await run.clock.flush()
+    expect(run.isUp(before.name)).toBe(false)
+    expect(run.isUp(sibling.name)).toBe(true)
+    const cp = run.checkpoint(), calls = run.composition!.agentDirectorCalls.length
+    const after = h.persona(before.name, codex ? { agent: CLAUDE_PROFILE.agent } : { agent: CODEX_PROFILE.agent })
+    h.writeConfig(configOf(after, sibling))
+    await run.ticks.tick()
+    expect(run.lastPreviewText()).toEqual(h.pendingLines())
+    expect(run.since(cp).lifecycle).toEqual([])
+    expectNoPostNoLeak(run)
+    h.confirm()
+    await run.ticks.tick()
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.composition!.agentDirectorCalls.slice(calls)).toEqual([])
+    expect(applied().agent).toBe(after.agent)
+    await run.clock.runNext()
+    const oldKey = codex ? 'codex_home' : 'claude_config_dir', newKey = codex ? 'claude_config_dir' : 'codex_home'
+    expect(run.logs).toContain(`[slack] persona-config-dir-unresolvable: personas[0] ${renderPersonaRef(before.name, key)} path=${JSON.stringify(folder)}: ${configDirClearedContinuing(oldKey)}`)
+    expect(run.isUp(before.name)).toBe(true)
+    // A later check opens a fresh episode against the current applied profile.
+    const next = h.persona(before.name, codex ? { agent: CLAUDE_PROFILE.agent, claude_config_dir: folder } : { agent: CODEX_PROFILE.agent, codex_home: folder })
+    h.writeConfig(configOf(next, sibling))
+    await run.ticks.tick()
+    expectNoPostNoLeak(run)
+    h.confirm()
+    await run.ticks.tick()
+    const nextFailure = checkPersonaConfigDir(applied(), { home: h.home })
+    if (nextFailure.ok) throw new Error('the scratch link remains dangling')
+    expect(run.bringUps.holdForConfigDir(applied(), nextFailure)).toBe(true)
+    expect(run.logs).toContain(nextFailure.line)
+    expect(nextFailure.line).toContain(newKey)
+    expectNoPostNoLeak(run)
+  })
   test.each(['to Codex', 'to Claude', 'codex_home'] as const)('%s confirmation keeps the session, connection and row with no lifecycle or AD call', async kind => {
     if (kind === 'codex_home') {
       await h.cleanup()

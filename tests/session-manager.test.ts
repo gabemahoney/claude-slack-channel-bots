@@ -1,6 +1,8 @@
 import { setPersonaEligibilityQuery, OWN_ROW_READ_SKIPPED, OWN_ROW_STATUS_SKIPPED } from '../src/session-manager.ts'
 import { isSupportedPersona } from '../src/config.ts'
-import { CLAUDE_PROFILE } from '../src/agent-profiles.ts'
+import { CLAUDE_PROFILE, CODEX_PROFILE } from '../src/agent-profiles.ts'
+import { createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
+import { configDirHoldFailedLine, configDirUnresolvedDuringLaunchLine, undecidedPendingRowLine, latchRecheckConfigDirLine } from '../src/session-manager.ts'
 import { refusePersona } from './test-helpers/persona-config.ts'
 import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
@@ -558,6 +560,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  setSystemPromptPreparer(undefined)
 
   // none makes a call after this test's client and seams are put back.
   _resetInFlightLaunches()
@@ -5820,16 +5823,17 @@ describe('an unresolvable claude_config_dir keeps the row and skips the launch',
    * session manager logs the line itself). `broken` drives the injected
    * realpath for the config dir.
    */
-  function unresolvableFixture() {
+  function unresolvableFixture(codex = false) {
     const readLog = captureStartupErrors()
     useSpawnHome()
     const configDir = fixtureSubdir('claude-config')
     const cfg = makeMultiPersonaConfig(
-      [{ name: GUARD_NAME, working_directory: fixtureSubdir('work'), claude_config_dir: configDir }],
+      [codex ? { name: GUARD_NAME, working_directory: fixtureSubdir('work'), agent: CODEX_PROFILE.agent, codex_home: configDir } : { name: GUARD_NAME, working_directory: fixtureSubdir('work'), claude_config_dir: configDir }],
       fixtureDir,
       { agent_director_poll_interval_ms: 1 },
     )
     const persona = personaOf(cfg, GUARD_KEY)
+    if (codex) setSystemPromptPreparer(createLaunchPromptPreparer({ appliedConfig: () => cfg, stateDir: fixtureSubdir('prompts'), removeLegacyReplyHooks: () => {}, log: () => {} }))
     // The row the persona's last spawn left: its label matches the directory.
     const row = personaRow(cfg, GUARD_KEY)
     const events: string[] = []
@@ -5894,8 +5898,8 @@ describe('an unresolvable claude_config_dir keeps the row and skips the launch',
     },
   )
 
-  test('the ladder\'s comparison finds the directory unresolvable and the re-check right after finds it resolved again: \'skipped\' — the row kept (no kill, delete, resume or fresh spawn), one line, no hold', async () => {
-    const f = unresolvableFixture()
+  test.each([false, true])('the ladder\'s comparison finds the directory unresolvable and the re-check right after finds it resolved again: \'skipped\' — the row kept (no kill, delete, resume or fresh spawn), one line, no hold (Codex=%s)', async codex => {
+    const f = unresolvableFixture(codex)
     const calls = makeStubCallLog()
     installResumeEntry('ended', f.row, calls, GUARD_KEY)
     // Only the first resolution after the ladder fetched the row fails: its comparison.
@@ -5922,9 +5926,9 @@ describe('an unresolvable claude_config_dir keeps the row and skips the launch',
     expect(calls.resumeCalls).toEqual([])
     expect(calls.spawnCalls).toHaveLength(1) // only the optimistic spawn, which collided
     expect(
-      errLog.split('\n').filter((line) => line.includes('claude_config_dir could not be resolved during the launch')),
+      errLog.split('\n').filter((line) => line.includes('could not be resolved during the launch')),
     ).toEqual([
-      `[slack] spawnForPersona: ${renderPersonaRef(f.persona.name, f.persona.key)} claude_config_dir could not be resolved during the launch — keeping its row; not launching`,
+      configDirUnresolvedDuringLaunchLine(renderPersonaRef(f.persona.name, f.persona.key), codex ? 'codex_home' : 'claude_config_dir'),
     ])
     expect(errLog).not.toContain('config_dir label')
     expect(f.held).toEqual([])
@@ -11348,6 +11352,7 @@ let recoveryHarness: RecoveryHarness | undefined
 /** A recovery harness over two personas, P and B, cleaned up after the case. */
 function buildRecoveryCase(options?: RecoveryHarnessOptions): { h: RecoveryHarness; p: string; b: string } {
   const h = (recoveryHarness = makeRecoveryHarness(options))
+  if (h.config.personas.some(p => p.agent === CODEX_PROFILE.agent)) setSystemPromptPreparer(createLaunchPromptPreparer({ appliedConfig: () => h.config, stateDir: h.stateDir, removeLegacyReplyHooks: () => {}, log: line => h.errors.push(line) }))
   const [p, b] = h.keys as [string, string]
   return { h, p, b }
 }
@@ -11416,6 +11421,7 @@ const UNKNOWN_REREAD_STATES: ReadonlyArray<readonly [string, string, string]> = 
 
 /** Each describe's `afterEach`: nothing the case's harness captured leaks a secret, then the harness is cleaned up. */
 function recoveryAfterEach(): void {
+  setSystemPromptPreparer(undefined)
   const h = recoveryHarness
   recoveryHarness = undefined
   if (h === undefined) return
@@ -26032,5 +26038,66 @@ describe('b.r6d enabled production reconnect callbacks: lifecycle leases', () =>
     expect(calls.resumeCalls).toEqual([])
     expect(life.owner(key)).toBe('delivery')
     releaseOther?.()
+  })
+})
+
+
+describe('profile setting keys through launch, pending and latch guards', () => {
+  afterEach(recoveryAfterEach)
+
+  test.each(['claude_config_dir', 'codex_home'])('auxiliary launch diagnostics pin %s independently', key => {
+    const ref = '"Alpha" (key=alpha)'
+    const error = Object.assign(new TypeError(sentinelInMessage('hold')), { code: 'EIO', data: LEAK_SENTINEL })
+    const held = configDirHoldFailedLine(ref, key, error)
+    expect(held).toStartWith(`[slack] spawnForPersona: holding ${ref} for its ${key} failed: TypeError code=EIO message="${REDACTED_SENTINEL_TAIL}" at `)
+    expect(configDirUnresolvedDuringLaunchLine(ref, key)).toBe(`[slack] spawnForPersona: ${ref} ${key} could not be resolved during the launch — keeping its row; not launching`)
+    for (const armed of [false, true]) {
+      expect(undecidedPendingRowLine(ref, 'config-dir-unresolved', armed, key)).toBe(`[slack] pending-row: ${ref}'s pending row is undecided (config-dir-unresolved: its ${key} cannot be resolved now) — no approver, no sequence; ${armed ? 'its retry timer is armed in pending-only mode' : 'its retry timer could not be armed'}, and the next read decides again`)
+    }
+    expect(latchRecheckConfigDirLine(ref, 'spawn', key)).toBe(`[slack] latch-recheck: ${ref}'s ${key} does not resolve — no spawn in this re-check; the persona stays latched`)
+    assertNoLeak(held)
+  })
+
+  test('Codex pending comparison loses its folder: undecided, pending-only, no approver or sequence; a healthy sibling launches', async () => {
+    const { h, p, b } = buildRecoveryCase({ personas: [{ agent: CODEX_PROFILE.agent }, {}] })
+    const persona = harnessPersona(h, p), folder = join(h.home, '.codex')
+    const row = harnessRow(h, persona, { state: 'pending', liveness_note: 'unreported' })
+    let broken = false
+    _setConfigDirFs({ realpath: realpathFailingUnder(folder, () => broken) })
+    h.script({ spawnError: errInstanceIdCollision(), getFn: () => { broken = true; return row } })
+    expect(await h.launch(p)).toMatchObject({ key: p, action: 'deferred' })
+    expect(h.errors).toContain(undecidedPendingRowLine(renderPersonaRef(persona.name, p), 'config-dir-unresolved', true, 'codex_home'))
+    expect(h.controller.view(p)).toMatchObject({ mode: 'pending-only' })
+    expect([h.stub.calls.killCalls, h.stub.calls.resumeCalls, h.stub.calls.sendKeysCalls, h.stub.calls.deleteCalls]).toEqual([[], [], [], []])
+    expect(isLiveRowSequenceRunning(p)).toBe(false)
+    expect(getFailureCount(p)).toBe(0)
+    h.script({ spawnError: undefined, getFn: undefined })
+    expect(await h.launch(b)).toMatchObject({ key: b, action: 'spawned' })
+  })
+
+  test('Codex hook failure is safe and holds without AD calls', async () => {
+    const { h, p } = buildRecoveryCase({ personas: [{ agent: CODEX_PROFILE.agent }, {}] })
+    const error = Object.assign(new TypeError(sentinelInMessage('hold')), { code: 'EIO', data: LEAK_SENTINEL })
+    setConfigDirUnresolvableHook(() => { throw error })
+    _setConfigDirFs({ realpath: realpathFailingUnder(join(h.home, '.codex'), () => true) })
+    expect(await h.launch(p)).toMatchObject({ key: p, action: 'deferred', deferredBy: { step: 'claude-config-dir' } })
+    expect(h.errors).toContain(configDirHoldFailedLine(renderPersonaRef(harnessPersona(h, p).name, p), 'codex_home', error))
+    expect(stubCallCount(h.stub.calls)).toBe(0)
+    expect(getFailureCount(p)).toBe(0)
+  })
+
+  test('Codex latch recheck reads once and skips its launch while the selected folder is unresolved', async () => {
+    const { h, p, b } = buildRecoveryCase({ latchRecheck: true, personas: [{ agent: CODEX_PROFILE.agent }, {}] })
+    const record = latchForRecheck(h, p, REUSE_RECHECK_LATCH, ROW_ENDED)
+    h.script(step1Status(LIVENESS_DEAD_ROW_ENDED))
+    _setConfigDirFs({ realpath: realpathFailingUnder(join(h.home, '.codex'), () => true) })
+    const before = h.stub.calls.statusCalls.length
+    await h.advanceToRecheck()
+    expect(h.errors).toContain(latchRecheckConfigDirLine(renderPersonaRef(harnessPersona(h, p).name, p), RECHECK_CALL_REUSE_SPAWN, 'codex_home'))
+    expect(h.latch.record(p)).toEqual(record)
+    expect(h.stub.calls.statusCalls.length - before).toBe(1)
+    expect([h.stub.calls.spawnCalls, h.stub.calls.resumeCalls, h.stub.calls.killCalls, h.stub.calls.getCalls]).toEqual([[], [], [], []])
+    expect(personaCallCounts(h, b)).toEqual({})
+    expect(getFailureCount(p)).toBe(0)
   })
 })

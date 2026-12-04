@@ -199,6 +199,7 @@
 
 import { isSupportedPersona, isRefusedPersona, type ConfiguredPersona, type RefusedPersona, type Persona, type PersonaFields } from './config.ts'
 import { checkPersonaConfigDir, checkPersonaWorkingDirectory } from './persona-bringup.ts'
+import { agentProfileFor } from './agent-profiles.ts'
 import { describeThrownValue } from './persona-connection-errors.ts'
 import {
   SYSTEM_PERSONA_CONNECTION_CLOCK,
@@ -519,6 +520,11 @@ interface DirectoryEpisode {
   latest: PersonaCheckFailure
 }
 
+/** Keep the opening setting even if a confirmed Agent Switch changes later checks. */
+interface ConfigDirEpisode extends DirectoryEpisode {
+  readonly settingKey: string
+}
+
 /** Credentials content held in memory: tokens and the digest of the bytes they came from. Never logged. */
 interface HeldCredentials {
   readonly tokens: PersonaSlackTokens | undefined
@@ -565,7 +571,7 @@ interface BringUpEntry {
    * Held until its claude_config_dir resolves: no Slack
    * connection, no launch. Undefined when not held.
    */
-  configDir: DirectoryEpisode | undefined
+  configDir: ConfigDirEpisode | undefined
   /** The claude_config_dir re-check schedule, reset when an episode opens. */
   readonly configDirSchedule: PersonaRetrySchedule
   configDirTimer: TimerBox | undefined
@@ -607,17 +613,50 @@ const DIRECTORY_CLEARED_STILL_BROKEN =
   'cleared: working directory is usable again; the persona stays broken until its credentials file is fixed and the change confirmed'
 
 /** Cause of a claude_config_dir cleared line, by whether the persona stays broken. */
-const CONFIG_DIR_CLEARED_CONTINUING = 'cleared: claude_config_dir resolves to a real path again; continuing the bring-up'
-const CONFIG_DIR_CLEARED_STILL_BROKEN =
-  'cleared: claude_config_dir resolves to a real path again; the persona stays broken until its credentials file is fixed and the change confirmed'
+export function configDirClearedContinuing(settingKey: string): string {
+  return `cleared: ${settingKey} resolves to a real path again; continuing the bring-up`
+}
+
+export function configDirClearedStillBroken(settingKey: string): string {
+  return `cleared: ${settingKey} resolves to a real path again; the persona stays broken until its credentials file is fixed and the change confirmed`
+}
 
 /**
  * How the persona's open Slack episode (unreachable, refused or lost) ends
  * when a claude_config_dir hold closes its connection: the manager's line
  * carries its class label and `cleared: <this>`.
  */
-const CONFIG_DIR_HOLD_CONNECTION_CLOSED =
-  'the persona\'s Slack connection was closed while its claude_config_dir cannot be resolved'
+export function configDirHoldConnectionClosed(settingKey: string): string {
+  return `the persona's Slack connection was closed while its ${settingKey} cannot be resolved`
+}
+
+export function configDirResolvedAfter(settingKey: string): string {
+  return `its ${settingKey} resolved`
+}
+
+export function configDirConnectionCloseFailedLine(ref: string, settingKey: string, err: unknown): string {
+  return `[slack] persona ${ref}: closing its Slack connection for its ${settingKey} failed: ${describeThrownValue(err)}`
+}
+
+export function configDirRetryFailedLine(ref: string, settingKey: string, err: unknown): string {
+  return `[slack] persona ${ref}: ${settingKey} retry failed: ${describeThrownValue(err)}`
+}
+
+export function configDirRetryStoppedLine(ref: string, settingKey: string): string {
+  return `[slack] persona ${ref}: no longer applied — its ${settingKey} retry stops`
+}
+
+export function bringUpRetryLaunchingLine(ref: string, after: string): string {
+  return `[slack] persona ${ref}: up after ${after} — launching`
+}
+
+export function bringUpRetryNotAppliedLine(ref: string, after: string): string {
+  return `[slack] persona ${ref}: up after ${after} but no longer applied — not launching`
+}
+
+export function bringUpRetryLaunchFailedLine(ref: string, after: string, err: unknown): string {
+  return `[slack] persona ${ref}: launch after ${after} failed: ${describeThrownValue(err)}`
+}
 
 // ---------------------------------------------------------------------------
 // Factory
@@ -785,9 +824,11 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
    * persona's turn, so this never submits to the serializer itself (see the
    * re-entrancy rule in `persona-serializer.ts`).
    */
-  async function launchAfterRetry(entry: BringUpEntry, via: 'directory' | 'Slack' | 'claude_config_dir'): Promise<void> {
+  async function launchAfterRetry(entry: BringUpEntry, via: 'directory' | 'Slack' | 'claude_config_dir', settingKey?: string): Promise<void> {
     if (entry.cancelled || entry.retryLaunched || outcomeOf(entry) !== 'up') return
-    const after = via === 'claude_config_dir' ? 'its claude_config_dir resolved' : `its bring-up retry (${via})`
+    const after = via === 'claude_config_dir'
+      ? configDirResolvedAfter(settingKey ?? agentProfileFor(entry.persona.agent).agentFolder.settingKey)
+      : `its bring-up retry (${via})`
     const failedAfter = via === 'claude_config_dir' ? after : 'its bring-up retry'
     await launchUp(entry, after, failedAfter, () => {
       entry.retryLaunched = true
@@ -814,15 +855,15 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
   async function launchUp(entry: BringUpEntry, after: string, failedAfter: string, onLaunching?: () => void): Promise<void> {
     const persona = appliedPersona(entry.persona.key, entry.persona)
     if (persona === undefined) {
-      if (!isApplied(entry.persona.key)) log(`[slack] persona ${ref(entry)}: up after ${after} but no longer applied — not launching`)
+      if (!isApplied(entry.persona.key)) log(bringUpRetryNotAppliedLine(ref(entry), after))
       return
     }
     onLaunching?.()
-    log(`[slack] persona ${ref(entry)}: up after ${after} — launching`)
+    log(bringUpRetryLaunchingLine(ref(entry), after))
     try {
       await deps.launch(persona)
     } catch (err) {
-      log(`[slack] persona ${ref(entry)}: launch after ${failedAfter} failed: ${describeThrownValue(err)}`)
+      log(bringUpRetryLaunchFailedLine(ref(entry), failedAfter, err))
     }
   }
 
@@ -906,15 +947,16 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
    * connects. Returns whether the persona is held.
    */
   function holdBeforeSlack(entry: BringUpEntry): boolean {
-    const result = checkConfigDir(appliedPersona(entry.persona.key, entry.persona) ?? entry.persona)
+    const persona = appliedPersona(entry.persona.key, entry.persona) ?? entry.persona
+    const result = checkConfigDir(persona)
     if (result.ok) return false
-    openConfigDirHold(entry, result)
+    openConfigDirHold(entry, result, agentProfileFor(persona.agent).agentFolder.settingKey)
     return true
   }
 
   /** Open a claude_config_dir episode: its line once, and its re-checks from the start of the schedule. */
-  function openConfigDirHold(entry: BringUpEntry, failure: PersonaCheckFailure): void {
-    entry.configDir = { opened: failure, latest: failure }
+  function openConfigDirHold(entry: BringUpEntry, failure: PersonaCheckFailure, settingKey: string): void {
+    entry.configDir = { opened: failure, latest: failure, settingKey }
     entry.configDirSchedule.reset()
     log(failure.line)
     scheduleConfigDirRecheck(entry)
@@ -929,8 +971,9 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
       if (entry.configDirTimer === undefined) scheduleConfigDirRecheck(entry)
       return true
     }
-    openConfigDirHold(entry, failure)
-    closeConnectionForHold(entry)
+    const settingKey = agentProfileFor(persona.agent).agentFolder.settingKey
+    openConfigDirHold(entry, failure, settingKey)
+    closeConnectionForHold(entry, settingKey)
     // Told once, whether the close's `stopped` status already told it.
     observeOutcome(entry)
     return true
@@ -949,7 +992,7 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
    * line, since its return starts a fresh connection. The close is not
    * awaited; a failure is logged.
    */
-  function closeConnectionForHold(entry: BringUpEntry): void {
+  function closeConnectionForHold(entry: BringUpEntry, settingKey: string): void {
     if (!entry.slackStarted) return
     const { key } = entry.persona
     const status = connections.status(key)
@@ -962,9 +1005,9 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
     entry.slackStarted = false
     entry.retryLaunched = false
     const failed = (err: unknown) =>
-      log(`[slack] persona ${ref(entry)}: closing its Slack connection for its claude_config_dir failed: ${describeThrownValue(err)}`)
+      log(configDirConnectionCloseFailedLine(ref(entry), settingKey, err))
     try {
-      connections.stop(key, CONFIG_DIR_HOLD_CONNECTION_CLOSED).catch(failed)
+      connections.stop(key, configDirHoldConnectionClosed(settingKey)).catch(failed)
     } catch (err) {
       failed(err)
     }
@@ -979,8 +1022,10 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
     timer.handle = clock.setTimeout(() => {
       if (entry.configDirTimer !== timer) return
       entry.configDirTimer = undefined
+      const persona = appliedPersona(entry.persona.key, entry.persona) ?? entry.persona
+      const settingKey = agentProfileFor(persona.agent).agentFolder.settingKey
       serialize(entry.persona.key, () => recheckConfigDir(entry)).catch((err) =>
-        log(`[slack] persona ${ref(entry)}: claude_config_dir retry failed: ${describeThrownValue(err)}`),
+        log(configDirRetryFailedLine(ref(entry), settingKey, err)),
       )
     }, entry.configDirSchedule.nextDelayMs())
   }
@@ -1006,7 +1051,7 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
     if (entry.cancelled || episode === undefined) return
     const persona = appliedPersona(entry.persona.key, entry.persona)
     if (persona === undefined) {
-      if (!isApplied(entry.persona.key)) log(`[slack] persona ${ref(entry)}: no longer applied — its claude_config_dir retry stops`)
+      if (!isApplied(entry.persona.key)) log(configDirRetryStoppedLine(ref(entry), episode.settingKey))
       return
     }
     const result = checkConfigDir(persona)
@@ -1025,7 +1070,7 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
       key: entry.persona.key,
       index: entry.persona.index,
       path: opened.path,
-      cause: stillBroken ? CONFIG_DIR_CLEARED_STILL_BROKEN : CONFIG_DIR_CLEARED_CONTINUING,
+      cause: stillBroken ? configDirClearedStillBroken(episode.settingKey) : configDirClearedContinuing(episode.settingKey),
     }))
     if (stillBroken || entry.directory) return
 
@@ -1034,7 +1079,7 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
     // As after a directory retry: the launch is part of this attempt, inside
     // the persona's serialized turn. Slack-unreachable: the manager's `up`
     // launches it (`onConnectionStatus`).
-    if (outcomeOf(entry) === 'up') await launchAfterRetry(entry, 'claude_config_dir')
+    if (outcomeOf(entry) === 'up') await launchAfterRetry(entry, 'claude_config_dir', episode.settingKey)
   }
 
   // -------------------------------------------------------------------------

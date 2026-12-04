@@ -1,4 +1,5 @@
 import { isSupportedPersona, isRefusedPersona } from '../src/config.ts'
+import { agentProfileFor, CODEX_PROFILE } from '../src/agent-profiles.ts'
 import { startStallAttribution, testSyncWorkStart } from '../src/test-stall-attribution.ts'
 import { createChannelMembership } from '../src/channel-membership.ts'
 import { createMembershipScanner, membershipConnectionListener, type MembershipScanner } from '../src/channel-membership-scan.ts'
@@ -141,6 +142,40 @@ const SERVER_PATH = join(SRC_DIR, 'server.ts')
 
 /** server.ts with every comment removed (see stripComments). */
 const SERVER_CODE = stripComments(readFileSync(SERVER_PATH, 'utf-8'))
+
+test.each(['Codex only', 'mixed', 'all refused', 'Claude default'] as const)('actual startup cleanup selection: %s keeps only supported requesting profile targets', kind => {
+  const dir = mkdtempSync(join(tmpdir(), 'startup-cleanup-'))
+  try {
+    const config = makeMultiPersonaConfig([
+      { name: 'Claude own', claude_config_dir: join(dir, 'claude') },
+      { name: 'Claude default' },
+      { name: 'Codex own', agent: CODEX_PROFILE.agent, codex_home: join(dir, 'codex') },
+      { name: 'Codex default', agent: CODEX_PROFILE.agent },
+    ], dir)
+    const refused = refusePersona(config.personas[0]!)
+    const personas = kind === 'Codex only' ? config.personas.slice(2)
+      : kind === 'all refused' ? [refused]
+      : kind === 'Claude default' ? [config.personas[1]!]
+      : [...config.personas, refused]
+    const tree = ts.createSourceFile('server.ts', SERVER_CODE, ts.ScriptTarget.Latest, true)
+    const main = tree.statements.find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === 'main')!
+    const statements = main.body!.statements
+    const selections = statements.filter((node): node is ts.VariableStatement => ts.isVariableStatement(node) && node.declarationList.declarations.some(d => d.name.getText(tree) === 'legacyHookPersonas'))
+    expect(selections).toHaveLength(1)
+    const selection = selections[0]!, gate = statements[statements.indexOf(selection) + 1]!
+    expect(ts.isIfStatement(gate)).toBe(true)
+    expect(selection.getText(tree)).toContain('personaConfig.personas.filter(isSupportedPersona)')
+    expect(selection.getText(tree)).toContain('agentProfileFor(persona.agent).maintenance.retiredStopHookCleanup')
+    expect(gate.getText(tree)).toContain('removeLegacyReplyHooks(legacyHookPersonas.map(persona => persona[agentProfileFor(persona.agent).agentFolder.settingKey]))')
+    const targets: unknown[] = []
+    expression<() => void>(`() => { ${selection.getText(tree)} ${gate.getText(tree)} }`, {
+      personaConfig: { ...config, personas }, agentProfileFor,
+      removeLegacyReplyHooks: (dirs: unknown) => targets.push(dirs),
+    })()
+    expect(targets).toEqual(kind === 'mixed' ? [[join(dir, 'claude'), undefined]] : kind === 'Claude default' ? [[undefined]] : [])
+    assertNoLeak([targets, personas])
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
 
 /** Run only an actual dependency expression, with isolated bindings, never server main. */
 function expression<T>(code: string, bindings: Record<string, unknown>): T {
@@ -1252,7 +1287,7 @@ describe('main() installs the runtime agent-director version re-check right afte
     ['the boot template install (installSlackChannelBotTemplate)', () => /(?<![\w.$])installSlackChannelBotTemplate\s*\(/g],
     ['the start sweep (reconcileOrphans)', () => /(?<![\w.$])reconcileOrphans\s*\(/g],
     ['the JSONL-persistence safeguard (runJsonlPersistenceSafeguard)', () => /(?<![\w.$])runJsonlPersistenceSafeguard\s*\(/g],
-    ['the legacy hook cleanup', () => /(?<![\w.$])removeLegacyReplyHooks\s*\(personaConfig\.personas/g],
+    ['the legacy hook cleanup', () => /(?<![\w.$])removeLegacyReplyHooks\s*\(legacyHookPersonas\.map/g],
   ])('main() starts %s only if no shutdown has begun: an `if (shuttingDown) return` in main()\'s own statement list after the last await before the call', (_what, callPattern) => {
     const [start, end] = mainBody(SERVER_CODE)
     const calls = indicesOf(callPattern(startResolution(SERVER_CODE).controller), SERVER_CODE)

@@ -7,6 +7,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { AD_ERROR_CLASS_UNAVAILABLE, LAUNCH_TIMEOUT_FORM_CALL_TIMEOUT } from '../src/ad-error-class.ts'
+import { CODEX_PROFILE } from '../src/agent-profiles.ts'
+import { createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
+import { setSystemPromptPreparer } from '../src/session-manager.ts'
 import {
   AD_SETTING_INTEGER_MAX,
   AD_WAIT_NEVER_ENDS,
@@ -1584,6 +1587,7 @@ let ruleHarness: RecoveryHarness | undefined
 /** A rule harness (both settings 0, the rule installed as `main()` installs it), with `options`. */
 function ruleHarnessOf(options: RecoveryHarnessOptions = {}): { h: RecoveryHarness; p: string } {
   const h = (ruleHarness = makeRecoveryHarness(options))
+  if (h.config.personas.some(p => p.agent === CODEX_PROFILE.agent)) setSystemPromptPreparer(createLaunchPromptPreparer({ appliedConfig: () => h.config, stateDir: h.stateDir, removeLegacyReplyHooks: () => {}, log: line => h.errors.push(line) }))
   expect([h.config.session_restart_delay, h.config.health_check_interval]).toEqual([0, 0])
   // Every run must make a new find-missing call however long the memo window (bypassing).
   _setFindMissingMemoTtlMs(Number.MAX_SAFE_INTEGER)
@@ -1756,6 +1760,7 @@ const KILL_OR_LAUNCH: readonly PendingRowModelVerb[] = ['kill', 'spawn', 'resume
 
 /** `afterEach` of the rule's harness cases: the seams reset, the case's harness leak-checked and cleaned up. */
 function cleanUpRuleHarness(): void {
+  setSystemPromptPreparer(undefined)
   const h = ruleHarness
   ruleHarness = undefined
   _resetConfigDirFs()
@@ -1772,9 +1777,9 @@ describe('the pending-row rule on the recovery harness', () => {
   afterEach(cleanUpRuleHarness)
 
   //.
-  test.each(RULE_ORIGINS)(', %s: nothing before G; from G a lap and a bypassing run, then the get, on the timer; nothing more before B; waits doubling to the ceiling; one held post at B naming the session; no kill or launch while pending; the post is the persona\'s only notice; brought up once marked missing', async (_name, origin) => {
-    const { h, p } = ruleHarnessOf()
-    const row = await origin.begin(h, p, { judgment: judgeNotJudged })
+  test.each([...RULE_ORIGINS.map(([name, origin]) => [name, origin, false] as const), ['Codex unreported at start', ORIGIN_START_PASS, true] as const])(', %s: nothing before G; from G a lap and a bypassing run, then the get, on the timer; nothing more before B; waits doubling to the ceiling; one held post at B naming the session; no kill or launch while pending; the post is the persona\'s only notice; brought up once marked missing', async (_name, origin, codex) => {
+    const { h, p } = ruleHarnessOf(codex ? { personas: [{ agent: CODEX_PROFILE.agent }, {}] } : {})
+    const row = await origin.begin(h, p, { judgment: judgeNotJudged, ...(codex ? { row: { liveness_note: 'unreported' } } : {}) })
     expectPendingOnlyWatch(h, p)
     const launchStartMs = row.launchStartMs()!
     const graceMs = adGraceMsInEffect()
@@ -1976,8 +1981,8 @@ describe('the pending-row rule on the recovery harness', () => {
   // no lap, run or kill for a latched P.
 
   // an own pending row with no launch start latches through read.
-  test('an own pending row with no launch start latches through \'s read: no lap, run or kill, and none as time passes', async () => {
-    const { h, p } = ruleHarnessOf()
+  test.each([false, true])('an own pending row with no launch start latches through \'s read: no lap, run or kill, and none as time passes (Codex=%s)', async codex => {
+    const { h, p } = ruleHarnessOf(codex ? { personas: [{ agent: CODEX_PROFILE.agent }, {}] } : {})
     const row = await ORIGIN_START_PASS.begin(h, p, { launchStartedAt: SAMPLE_LAUNCH_STARTS.none, })
     expect(h.latch.isLatched(p)).toBe(true)
     expect(h.controller.isArmed(p)).toBe(false)
@@ -2231,8 +2236,8 @@ describe('CSCB\'s own stuck launch at B: the relaunching post, one checked kill,
   // a later launch call of P that answers
   // ErrInstanceIdCollision started no launch, so CSCB's own launch keeps its
   // record and still gets the relaunching post and its abort at B.
-  test('a later spawn of P colliding with CSCB\'s own pending launch keeps that launch\'s own-launch record: at B the relaunching post and the abort\'s one kill, no held post', async () => {
-    const { h, p, row } = ownStuckLaunchOf({}, ABORT_ORIGIN_RETRY)
+  test.each([false, true])('a later spawn of P colliding with CSCB\'s own pending launch keeps that launch\'s own-launch record: at B the relaunching post and the abort\'s one kill, no held post (Codex=%s)', async codex => {
+    const { h, p, row } = ownStuckLaunchOf(codex ? { row: { liveness_note: 'unreported' } } : {}, ABORT_ORIGIN_RETRY, codex ? { personas: [{ agent: CODEX_PROFILE.agent }, {}] } : {})
     const launchStart = await launchOwnPending(h, row)
     const record = ownLaunchRecordOf(p)
     expect(record).toBeDefined()

@@ -6857,6 +6857,10 @@ export function setConfigDirUnresolvableHook(hook: ConfigDirUnresolvableHook | u
   configDirUnresolvableHook = hook
 }
 
+export function configDirHoldFailedLine(ref: string, settingKey: string, err: unknown): string {
+  return `[slack] spawnForPersona: holding ${ref} for its ${settingKey} failed: ${describeThrownValue(err)}`
+}
+
 /** Hand an unresolvable claude_config_dir to the hook; log its line when nothing holds the persona. Never throws. */
 function deferLaunchForConfigDir(persona: Persona, failure: PersonaCheckFailure): void {
   let held = false
@@ -6865,7 +6869,7 @@ function deferLaunchForConfigDir(persona: Persona, failure: PersonaCheckFailure)
       held = configDirUnresolvableHook(persona, failure)
     } catch (err) {
       console.error(
-        `[slack] spawnForPersona: holding ${personaRef(persona)} for its claude_config_dir failed: ${describeThrownValue(err)}`,
+        configDirHoldFailedLine(personaRef(persona), agentProfileFor(persona.agent).agentFolder.settingKey, err),
       )
     }
   }
@@ -9208,6 +9212,10 @@ function configDirMismatchText(persona: Persona, ref: string, configDir: RowPers
   )
 }
 
+export function configDirUnresolvedDuringLaunchLine(ref: string, settingKey: string): string {
+  return `[slack] spawnForPersona: ${ref} ${settingKey} could not be resolved during the launch — keeping its row; not launching`
+}
+
 /**
  * the persona's claude_config_dir stopped resolving since this
  * ladder's pre-launch check, so a row's `config_dir` label has no verdict and
@@ -9220,7 +9228,7 @@ function deferForUnresolvedConfigDir(persona: Persona, ref: string): SpawnPerson
   // It resolved again between the comparison and the re-check: nothing
   // holds it, and its next restart or health tick launches it.
   console.error(
-    `[slack] spawnForPersona: ${ref} claude_config_dir could not be resolved during the launch — keeping its row; not launching`,
+    configDirUnresolvedDuringLaunchLine(ref, agentProfileFor(persona.agent).agentFolder.settingKey),
   )
   return { key: persona.key, action: 'deferred' }
 }
@@ -9913,9 +9921,12 @@ function pendingRowNotCoveredWhy(reason: PendingRowNotCoveredReason): string {
 }
 
 /** The undecided-row line's words for each reason a `pending` row's cover is undecided. */
-const PENDING_ROW_UNDECIDED_WHY: Readonly<Record<PendingRowUndecidedReason, string>> = {
-  [PENDING_ROW_REASON_CWD_UNRESOLVED]: 'its working_directory does not resolve to a real path now',
-  [PENDING_ROW_REASON_CONFIG_DIR_UNRESOLVED]: 'its claude_config_dir cannot be resolved now',
+function pendingRowUndecidedWhy(reason: PendingRowUndecidedReason, settingKey: string): string {
+  const reasons: Readonly<Record<PendingRowUndecidedReason, string>> = {
+    [PENDING_ROW_REASON_CWD_UNRESOLVED]: 'its working_directory does not resolve to a real path now',
+    [PENDING_ROW_REASON_CONFIG_DIR_UNRESOLVED]: `its ${settingKey} cannot be resolved now`,
+  }
+  return reasons[reason]
 }
 
 
@@ -9924,9 +9935,9 @@ export function uncoveredPendingRowLine(ref: string, reason: PendingRowNotCovere
 }
 
 
-export function undecidedPendingRowLine(ref: string, reason: PendingRowUndecidedReason, armed: boolean): string {
+export function undecidedPendingRowLine(ref: string, reason: PendingRowUndecidedReason, armed: boolean, settingKey: string): string {
   const timer = armed ? 'its retry timer is armed in pending-only mode' : 'its retry timer could not be armed'
-  return `${PENDING_ROW_STEP_LOG_PREFIX} ${ref}'s pending row is undecided (${reason}: ${PENDING_ROW_UNDECIDED_WHY[reason]}) — no approver, no sequence; ${timer}, and the next read decides again`
+  return `${PENDING_ROW_STEP_LOG_PREFIX} ${ref}'s pending row is undecided (${reason}: ${pendingRowUndecidedWhy(reason, settingKey)}) — no approver, no sequence; ${timer}, and the next read decides again`
 }
 
 /**
@@ -10034,7 +10045,7 @@ function pendingRowStep(
       return { cover, armed: armPendingRowWatch(persona.key, ref) }
     case PENDING_ROW_UNDECIDED: {
       const armed = armPendingRowWatch(persona.key, ref)
-      console.error(undecidedPendingRowLine(ref, cover.reason, armed))
+      console.error(undecidedPendingRowLine(ref, cover.reason, armed, agentProfileFor(persona.agent).agentFolder.settingKey))
       return { cover, armed }
     }
     case PENDING_ROW_NOT_COVERED:
@@ -17022,8 +17033,8 @@ export function latchRecheckLaunchInFlightLine(ref: string, call: string): strin
 }
 
 /** `[slack] latch-recheck: <ref>'s claude_config_dir does not resolve — no <call> in this re-check; the persona stays latched`. Pure. */
-export function latchRecheckConfigDirLine(ref: string, call: string): string {
-  return `[slack] ${LATCH_RECHECK_SITE}: ${ref}'s claude_config_dir does not resolve — no ${call} in this re-check; the persona stays latched`
+export function latchRecheckConfigDirLine(ref: string, call: string, settingKey: string): string {
+  return `[slack] ${LATCH_RECHECK_SITE}: ${ref}'s ${settingKey} does not resolve — no ${call} in this re-check; the persona stays latched`
 }
 
 /** The restart path's decision's outcomes that complete with no refusal: the run's clear (hatch A3). */
@@ -17588,7 +17599,7 @@ async function latchRecheckLaunch(
   }
   const configDir = checkLaunchConfigDir(persona)
   if (!configDir.ok) {
-    console.error(latchRecheckConfigDirLine(ref, call))
+    console.error(latchRecheckConfigDirLine(ref, call, agentProfileFor(persona.agent).agentFolder.settingKey))
     return 'config-dir-unresolvable'
   }
   endPromptRowDeferral(key)

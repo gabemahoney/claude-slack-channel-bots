@@ -2,6 +2,10 @@ import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
 import { REPLY_TOOL_PREALLOWED_LABEL } from '../src/reply-reminder.ts'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
+import { CODEX_PROFILE } from '../src/agent-profiles.ts'
+import { createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
+import { setSystemPromptPreparer } from '../src/session-manager.ts'
+import { restartCapReachedNoticeText } from '../src/session-manager.ts'
 import { IDLE_PANE } from './test-helpers/working-row-panes.ts'
 useImmediateTypingLifecycle()
 /**
@@ -504,6 +508,8 @@ function ownStubCalls(log: StubCallLog, instanceId: string): Record<string, numb
 // Setup
 // ---------------------------------------------------------------------------
 
+afterEach(() => setSystemPromptPreparer(undefined))
+
 beforeEach(() => {
   _resetRestartState()
   _resetBackoffState()
@@ -749,7 +755,7 @@ describe('cancelRestartTimer — per-persona clear', () => {
     console.error = (...args: unknown[]) => { errLines.push(args.map(String).join(' ')) }
   })
 
-  afterEach(() => {
+afterEach(() => {
     console.error = origConsoleError
   })
 
@@ -3327,8 +3333,9 @@ describe('the restart path\'s relaunch after each escalate-dead verdict meets Er
    * A harness over P's row as `reach` gives its verdict, with the relaunch's
    * re-read answering `reread`; P's key and working directory.
    */
-  function build(reach: VerdictReach, reread: (h: RecoveryHarness, persona: Persona) => Record<string, unknown>) {
-    const h = (harness = makeRecoveryHarness({ alertThresholdMs: false }))
+  function build(reach: VerdictReach, reread: (h: RecoveryHarness, persona: Persona) => Record<string, unknown>, codex = false) {
+    const h = (harness = makeRecoveryHarness({ alertThresholdMs: false, ...(codex ? { personas: [{ agent: CODEX_PROFILE.agent }, {}] } : {}) }))
+    if (h.config.personas.some(p => p.agent === CODEX_PROFILE.agent)) setSystemPromptPreparer(createLaunchPromptPreparer({ appliedConfig: () => h.config, stateDir: h.stateDir, removeLegacyReplyHooks: () => {}, log: line => h.errors.push(line) }))
     const persona = h.config.personas[0]!
     const calls = h.stub.calls
     h.script({
@@ -3349,8 +3356,9 @@ describe('the restart path\'s relaunch after each escalate-dead verdict meets Er
 
   const WAITING = (): Record<string, unknown> => ({ state: 'waiting' })
 
-  test.each(VERDICT_REACHES.map((reach) => [reach.verdict, reach] as const))('verdict %s, the re-probe reading the row missing and the re-read finding the row waiting: no kill at any point, no sequence, no launch over the live row, P armed with the lost-race cause (a GONE-based verdict voided by the re-probe\'s read, with its line); never a recordFailure or a spawn-failure notice', async (verdict, reach) => {
-    const { h, p, cwd } = build(reach, WAITING)
+  test.each([...VERDICT_REACHES.map((reach) => [reach.verdict, reach, false] as const), ["Codex authoritative missing followed by live re-read", VERDICT_REACHES[0]!, true] as const])('verdict %s, the re-probe reading the row missing and the re-read finding the row waiting: no kill at any point, no sequence, no launch over the live row, P armed with the lost-race cause (a GONE-based verdict voided by the re-probe\'s read, with its line); never a recordFailure or a spawn-failure notice', async (_label, reach, codex) => {
+    const verdict = reach.verdict
+    const { h, p, cwd } = build(reach, WAITING, codex)
 
     expect(await runRestartRetry(p, cwd, isLaunchInFlight)).toBe(RESTART_OUTCOME_REFUSED)
 
@@ -8803,6 +8811,7 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
     options: { readonly reuseFailures?: readonly Error[]; readonly harness?: RecoveryHarnessOptions } = {},
   ): ResumeLoop {
     const h = (harness = makeRecoveryHarness({ alertThresholdMs: false, ...options.harness }))
+    if (h.config.personas.some(p => p.agent === CODEX_PROFILE.agent)) setSystemPromptPreparer(createLaunchPromptPreparer({ appliedConfig: () => h.config, stateDir: h.stateDir, removeLegacyReplyHooks: () => {}, log: line => h.errors.push(line) }))
     const calls = h.stub.calls
     const keyOf = new Map(h.keys.map((key) => [personaInstanceId(key), key] as const))
     const reuseFailures = new Map<string, Error[]>(h.keys.map((key) => [personaInstanceId(key), [...(options.reuseFailures ?? [])]]))
@@ -8884,8 +8893,8 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
   ]
 
   // The regression (the silent loop): the resumes went on, about every 90 s at default timings.
-  test.each(LOOP_ENTRIES)('the silent resume loop ends, through %s: after UNREPORTED_RESUME_FALLBACK_AFTER resumes whose row went missing before reporting in, the next launch is one reuse spawn of the same id, never a resume, with one fallback line; each such resume logs one line with its run\'s count; nothing deleted or posted, Q untouched', async (_label, entry) => {
-    const loop = buildResumeLoop(() => MISSING)
+  test.each([...LOOP_ENTRIES.map(([name, entry]) => [name, entry, false] as const), ['Codex missing before report', LOOP_ENTRIES[0]![1], true] as const])('the silent resume loop ends, through %s: after UNREPORTED_RESUME_FALLBACK_AFTER resumes whose row went missing before reporting in, the next launch is one reuse spawn of the same id, never a resume, with one fallback line; each such resume logs one line with its run\'s count; nothing deleted or posted, Q untouched', async (_label, entry, codex) => {
+    const loop = buildResumeLoop(() => MISSING, codex ? { harness: { personas: [{ agent: CODEX_PROFILE.agent }, {}] } } : {})
     const { h, p, q } = loop
     const ref = loop.refOf(p)
     const answers: unknown[] = []
@@ -8900,7 +8909,8 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
     expect(counts).toEqual([...entry.counts])
     expect(countedLinesOf(h.errors, p)).toHaveLength(entry.countedLines)
     expect(h.stub.calls.resumeCalls).toEqual(RUN.map(() => ({ instance_id: personaInstanceId(p) })))
-    expect(h.reuseSpawns()).toEqual([reuseSpawnOf(h, p)])
+    expect(h.reuseSpawns()).toEqual([codex ? expect.objectContaining({ instance_id: personaInstanceId(p), reuse_finished: true,
+      agent: CODEX_PROFILE.agent, extra_env: { CSCB_PERSONA: p, CSCB_CRONTABLE_PATH: h.config.cron_table_path, CODEX_HOME: join(h.home, '.codex') } }) : reuseSpawnOf(h, p)])
     expect(resumeEndedLinesOf(h.errors, ref)).toEqual(RUN.map((n) => resumeEndedUnreportedLine({ site: 'restart.test', what: 'observe resumed row' }, ref, MISSING, n)))
     expect(resumeFallbackLinesOf(h.errors, ref)).toEqual([unreportedResumeFallbackLine(ref, N)])
     expect([h.notices, h.episodeNotices, h.capReached]).toEqual([[], [], []])
@@ -8980,19 +8990,26 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
     expect(resumeEndedLinesOf(h.errors, loop.refOf(q))).toHaveLength(1)
   })
 
-  test('a resume that ends before reporting in with P one failure below the cap is counted to the cap: the cap notice fires once, and a later read of its ended row counts nothing more', async () => {
-    const loop = buildResumeLoop(() => MISSING)
-    const { h, p } = loop
+  test.each([false, true])('a resume that ends before reporting in with P one failure below the cap is counted to the cap: the cap notice fires once, and a later read of its ended row counts nothing more (Codex=%s)', async codex => {
+    const loop = buildResumeLoop(() => MISSING, codex ? { harness: { personas: [{ agent: CODEX_PROFILE.agent }, {}] } } : {})
+    const { h, p, q } = loop
     const ref = loop.refOf(p)
     for (let i = 1; i < RESTART_FAILURE_CAP; i++) recordFailure(p)
 
     expect(await restartRun(loop, p)).toBe(RESTART_OUTCOME_LAUNCHED)
 
     expect([getFailureCount(p), h.capReached]).toEqual([RESTART_FAILURE_CAP, [p]])
+    expect(h.notices).toEqual([{ key: p, text: restartCapReachedNoticeText() }])
+    const beforeRead = personaCallCounts(h, p)
     await readPersonaOwnRow(p, { site: 'restart.test', what: 'a later read', ref })
+    expect(callCountsSince(personaCallCounts(h, p), beforeRead)).toEqual({ getCalls: 1 })
     expect([getFailureCount(p), h.capReached]).toEqual([RESTART_FAILURE_CAP, [p]])
+    expect(h.notices).toEqual([{ key: p, text: restartCapReachedNoticeText() }])
     expect(resumeEndedLinesOf(h.errors, ref)).toEqual([resumeEndedUnreportedLine({ site: 'restart.test', what: 'observe resumed row' }, ref, MISSING, 1)])
     expect(countedLinesOf(h.errors, p)).toHaveLength(1)
+    expect([h.stub.calls.killCalls, h.stub.calls.deleteCalls]).toEqual([[], []])
+    expect(personaCallCounts(h, q)).toEqual({})
+    expect(getFailureCount(q)).toBe(0)
   })
 
   test('a pending resumed row reports waiting later: the authoritative own-row read resets the earlier failure exactly once', async () => {

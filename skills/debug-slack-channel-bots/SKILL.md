@@ -418,7 +418,7 @@ A persona diagnostic line looks like this:
 | `personas[1]` | The persona's position in `config.json`'s `personas` array, counting from 0. |
 | `"Ops Bot"` | The persona's name, JSON-quoted as configured. |
 | `(key=ops_bot_5e2526f3)` | The persona's key, derived from its name. |
-| `path="…"` | The file or directory the line is about: the credentials file for credentials and Slack classes, the working directory for directory classes, the Claude config directory for `persona-config-dir-unresolvable`. Absent on `persona-start`, `unclaimed-channel` (in both channel modes), `persona-dm-dropped`, `persona-destination-failed`, `persona-open-channel` and `persona-channel-delivery-set`. |
+| `path="…"` | The file or directory the line is about: the credentials file for credentials and Slack classes, the working directory for directory classes, the selected Agent Folder for `persona-config-dir-unresolvable` (`claude_config_dir` for Claude, `codex_home` for Codex). Absent on `persona-start`, `unclaimed-channel` (in both channel modes), `persona-dm-dropped`, `persona-destination-failed`, `persona-open-channel` and `persona-channel-delivery-set`. |
 | After `path="…": ` (or `(key=<key>): ` when there is no path) | The cause. It may itself contain `: `. A bad token is named only by its key (`bot_token`, `app_token`) and the rule it breaks, never by value. |
 
 **The key.** A name of 1–40 characters using only `a-z`, `0-9` and `_` is its
@@ -441,7 +441,7 @@ else about the persona:
 |---|---|---|
 | `up` | None | — |
 | `broken` | Credentials missing, unreadable, invalid or refused by Slack | Membership-origin refusals can recover after Slack-side repair through [idle revalidation of already applied credentials](#membership-recovery-bounds); invalid/revoked credentials stay held while validation fails. Otherwise fix the credentials file, wait for the pending change and confirm it (see [Recovering a persona broken by its credentials](#recovering-a-persona-broken-by-its-credentials)); no restart |
-| `retrying` | Slack unreachable, working directory missing or unusable, or `claude_config_dir` unresolvable | Yes, once the cause clears; no restart |
+| `retrying` | Slack unreachable, working directory missing or unusable, or selected Agent Folder unresolvable | Yes, once the cause clears; no restart |
 
 A persona that is not up posts nothing to Slack, and its instance, if one is
 running, is kept but not served. Healthy personas are unaffected.
@@ -786,6 +786,12 @@ evidence may no longer qualify after restart.
   change adds this persona. Other personas are not affected.
 - A refusal on a persona that was already running is covered under
   [A token was revoked while the persona was running](#a-token-was-revoked-while-the-persona-was-running).
+- An Agent Folder hold closes an open refusal episode with its normal
+  class/reference/credentials-path prefix and the cause
+  `cleared: the persona's Slack connection was closed while its codex_home cannot be resolved`
+  for Codex (`claude_config_dir` for Claude). This closes the connection
+  episode; it does not repair refused credentials. See
+  [`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable).
 
 ### `persona-slack-unreachable`
 
@@ -816,6 +822,8 @@ evidence may no longer qualify after restart.
   Nothing per attempt. A hold for the persona's config directory ends it
   instead with the cause
   `cleared: the persona's Slack connection was closed while its claude_config_dir cannot be resolved`
+  for Claude, or `cleared: the persona's Slack connection was closed while its codex_home cannot be resolved`
+  for Codex, under the same class/reference/credentials-path prefix
   (see [`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable)).
 - **Recovery:** once Slack answers, the persona is launched from its retry
   (see `up after its bring-up retry` under
@@ -849,7 +857,9 @@ evidence may no longer qualify after restart.
   [A token was revoked while the persona was running](#a-token-was-revoked-while-the-persona-was-running)).
 - **Other ends:** a lost line closed by one with the cause
   `cleared: the persona's Slack connection was closed while its claude_config_dir cannot be resolved`
-  means the persona was held for its config directory; see
+  for Claude, or `cleared: the persona's Slack connection was closed while its codex_home cannot be resolved`
+  for Codex, under the same class/reference/credentials-path prefix,
+  means the persona was held for its Agent Folder; see
   [`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable). A
   persona removed by a confirmed change, or a server shutdown, closes the
   connection with no further line, so a lost line then has no end.
@@ -926,14 +936,19 @@ evidence may no longer qualify after restart.
 
 - **State:** `retrying`. Recovers on its own once the directory resolves; no
   restart and no confirmation.
-- **Line:** `[slack] persona-config-dir-unresolvable: personas[<i>] "<name>" (key=<key>) path="<dir>": claude_config_dir cannot be resolved to a real path (<code>); its Slack connection is closed and its launch waits until it resolves`.
-  For Codex the same wrapper and consequence use `codex_home cannot be resolved to a real path (<code>)`.
-  For a symlink that points to nothing, `(<code>)` reads
+- **Lines:**
+
+  ```text
+  [slack] persona-config-dir-unresolvable: personas[<i>] "<name>" (key=<key>) path="<dir>": claude_config_dir cannot be resolved to a real path (<reason>); its Slack connection is closed and its launch waits until it resolves
+  [slack] persona-config-dir-unresolvable: personas[<i>] "<name>" (key=<key>) path="<expanded absolute Agent Folder>": codex_home cannot be resolved to a real path (<reason>); its Slack connection is closed and its launch waits until it resolves
+  ```
+
+  Name and path use JSON quoting. For a symlink that points to nothing, `(<reason>)` reads
   `(ENOENT: a symlink on its path points to nothing)`. `<dir>` is the
   persona's selected Agent Folder as an absolute path: Claude's own
   `claude_config_dir`, else the top-level one, else the launch home's `.claude`;
   Codex's own `codex_home`, else the launch home's `.codex`, with no inheritance.
-  `<code>` is a safe error code, such as
+  `<reason>` is a safe error code, such as
   `EIO`, `ENOTCONN`, `ESTALE`, `EACCES`, `ELOOP` or `ENOTDIR`, or `unknown`.
 - **Meaning:** The persona's Agent Folder, which holds its login,
   settings and conversation history, can't be resolved to a real path.
@@ -953,8 +968,8 @@ evidence may no longer qualify after restart.
     still stores messages for it, its MCP session is dropped if it had one, and its
     permission prompts wait (see
     [A persona is down but its instance is still running](#a-persona-is-down-but-its-instance-is-still-running)).
-  - Its instance, agent-director row and conversation are kept: no kill, no
-    delete and no fresh spawn.
+  - Its instance, agent-director row, Conversation and stored work are kept:
+    no AD mutation, kill, delete or fresh spawn to bypass the hold.
   - Its notices are held, up to 20 (the oldest is dropped past that), and
     posted once it is up again.
   - The directory is re-checked on the persona's own timer, 5 s doubling to
@@ -964,13 +979,17 @@ evidence may no longer qualify after restart.
   - A confirmed change to its credentials file content is taken while it is
     held: no connection opens, and it connects with the new content once
     the directory resolves.
-- **Claude runtime lines:** logged once when it starts; failed re-checks log nothing. If a
+- **Runtime lines:** logged once when it starts; failed re-checks log nothing. If a
   launch found it while the persona's Slack connection still had an open
   [`persona-connection-lost`](#persona-connection-lost),
   [`persona-slack-unreachable`](#persona-slack-unreachable) or
   [`persona-credentials-refused`](#persona-credentials-refused) line, that
   line is closed right after by one of the same class with the cause
   `cleared: the persona's Slack connection was closed while its claude_config_dir cannot be resolved`.
+  For Codex the cause is
+  `cleared: the persona's Slack connection was closed while its codex_home cannot be resolved`.
+  This is an existing Slack/credentials episode's clear line with its normal
+  class/reference/credentials-path prefix, not a new standalone diagnostic.
   The persona's return then connects afresh, so no restored line follows.
   A launch queued for the persona just before it was held does nothing when
   its turn comes; the return launches it instead. Once the
@@ -978,7 +997,14 @@ evidence may no longer qualify after restart.
   `cleared: claude_config_dir resolves to a real path again; continuing the bring-up`,
   then Slack validation and connection with its current credentials, then
   `[slack] persona "<name>" (key=<key>): up after its claude_config_dir resolved — launching`.
-  The launch resumes its agent-director row. If Slack is unreachable at that
+  For Codex the corresponding clear causes are
+  `cleared: codex_home resolves to a real path again; continuing the bring-up`
+  and `cleared: codex_home resolves to a real path again; the persona stays broken until its credentials file is fixed and the change confirmed`.
+  Both use the original `persona-config-dir-unresolvable` indexed
+  reference/path prefix. An episode's clear/close line keeps the setting key
+  that opened it across a confirmed Agent switch; later checks use the
+  currently applied Agent Folder.
+  Recovery uses the ordinary resume/recovery rules for its retained row. If Slack is unreachable at that
   point, the persona becomes `persona-slack-unreachable` and launches once
   Slack answers. A persona Slack had refused when the hold started gets the
   cleared cause ending
@@ -988,8 +1014,11 @@ evidence may no longer qualify after restart.
 - **Fix:** Have the operator remount the drive, repair the selected path or symlink,
   correct its permissions, or confirm a corrected folder setting. Never delete
   history or substitute the lexical path for the strict real-path check. Once the
-  path resolves again, the persona reconnects and resumes its own session at
-  the next re-check, within 300 s, with no confirmation and no restart. To
+  same path resolves again, the next re-check, within 300 s, continues normal
+  recovery with no confirmation and no restart. Reconnection and resume remain
+  conditional on credentials, Slack and the retained session; resolving a path
+  does not guarantee readable history. A setting correction needs review and
+  confirmation. To
   check the path read only (these show the path, not the directory's
   contents):
 
@@ -1002,15 +1031,31 @@ evidence may no longer qualify after restart.
   A dropped mount that leaves an empty mount point looks
   the same, so it doesn't log this line: remount it before the persona next
   launches.
-- **Other Claude lines for it:**
-  `[slack] spawnForPersona: "<name>" (key=<key>) claude_config_dir could not be resolved during the launch — keeping its row; not launching`
-  (the path stopped resolving while a launch ran),
-  `[slack] jsonl-persistence-check: "<name>" (key=<key>) claude_config_dir="<dir>" cannot be resolved to a real path (<code>) — transcript not checked this pass`
-  and `[slack] persona "<name>" (key=<key>): no longer applied — its claude_config_dir retry stops`
-  (a confirmed change removed it). A
-  `[slack] persona "<name>" (key=<key>): claude_config_dir retry failed: <error>`
-  or `[slack] persona "<name>" (key=<key>): closing its Slack connection for its claude_config_dir failed: <error>`
-  line is an internal error: report it as a bug.
+- **Related lines:** the Codex examples below name `codex_home`; Claude has
+  the identical sentences with `claude_config_dir`. `<safe error>` keeps the
+  usual safe type/code and redacted message, never raw error properties.
+  These are log lines, with no new class, startup-error entry or Slack notice.
+
+  | Line | Meaning and cause | Fix |
+  |---|---|---|
+  | `[slack] persona "<name>" (key=<key>): up after its codex_home resolved — launching` | The hold cleared and Slack validation/connection succeeded; one recovery launch follows. | Nothing; ordinary recovery decides whether its Conversation can resume. |
+  | `[slack] persona "<name>" (key=<key>): up after its codex_home resolved but no longer applied — not launching` | The persona stopped being applied before the queued launch ran. | Nothing if the confirmed removal was intended. |
+  | `[slack] persona "<name>" (key=<key>): launch after its codex_home resolved failed: <safe error>` | Recovery reached the launch, which failed. | Follow the accompanying launch diagnostic; report a persistent internal failure. |
+  | `[slack] persona "<name>" (key=<key>): closing its Slack connection for its codex_home failed: <safe error>` | An internal failure while closing the held persona's connection. | Report it with the surrounding lines; keep the hold and stored work. |
+  | `[slack] persona "<name>" (key=<key>): codex_home retry failed: <safe error>` | An internal failure interrupted the folder retry. | Report it with the surrounding lines; use the folder repair above for an unresolved path. |
+  | `[slack] persona "<name>" (key=<key>): no longer applied — its codex_home retry stops` | A confirmed removal ended this persona's retry. | Nothing if intended; no recovery launch follows. |
+  | `[slack] spawnForPersona: holding "<name>" (key=<key>) for its codex_home failed: <safe error>` | The internal hold handler failed. The launch remains deferred. | Report it with the primary folder diagnostic; repair the folder as above. |
+  | `[slack] spawnForPersona: "<name>" (key=<key>) codex_home could not be resolved during the launch — keeping its row; not launching` | Resolution changed during launch; no launch or row replacement follows. | Repair the folder as above and let the next check decide again. |
+  | `[slack] killSession (restart adapter): persona=<key> codex_home cannot be resolved to a real path — not killing; its row is kept` | The compatibility restart adapter found the hold before any kill. | Repair the folder as above; do not kill merely to bypass it. |
+  | `[slack] jsonl-persistence-check: "<name>" (key=<key>) codex_home="<folder>" cannot be resolved to a real path (<code>) — transcript not checked this pass` | The selected folder cannot resolve, so this pass skips its transcript check and makes no AD row read. | Repair the folder as above. The skip proves neither history loss nor availability. |
+
+  A resolved-folder transcript pass reports only agent-director's
+  `transcript_status`, `jsonl_path` and `prior_sessions` references. The
+  `rotated` warning still means resume may be unavailable and prior-file
+  readability is unverified. No native-storage search, deletion or transcript
+  path recomputation follows; neither a reported path nor recovery guarantees
+  persistence or resume. See also the [pending-row](#other-lines-you-may-see)
+  and [latch re-check](#a-persona-posts-a-held-tmux-session-conflict-notice) lines.
 
 ### `channel-membership-unresolved`
 
@@ -1767,7 +1812,8 @@ credentials workflow, never these requests or chat.
   instance registers again;
   a retrying one logs
   `[slack] persona "<name>" (key=<key>): it retries its bring-up with its changed credentials`.
-  A persona held for its `claude_config_dir`
+  A persona held for its selected Agent Folder (`claude_config_dir` for Claude,
+  `codex_home` for Codex)
   ([`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable)) is
   retrying with no connection: it takes the new content, opens no
   connection, and connects with it once the directory resolves.
@@ -3594,9 +3640,9 @@ the check for pending changes start as usual.
 | Line | Meaning |
 |---|---|
 | `[slack] startupSessionManager: "<name>" (key=<key>) is waiting for its working row to settle — the start pass goes on without it; its launch stays in flight in the background` | Normal. Until the launch ends, the health check still checks this persona but never restarts, reconnects or reports it. |
-| `[slack] startupSessionManager: complete — <N> persona(s): <n> resumed, <n> fresh-spawned, <n> fresh-after-amnesia, <n> fresh-after-inconclusive-amnesia, <n> reconnected, <n> no-op, <n> failed, <n> not brought up, <n> not reconnected, <n> latched, <n> retrying, <n> waiting on a live-row sequence, <n> held on invalid flags, <n> fresh as retired keys` | The start summary. Each persona's launch is counted once, in one count, except one still waiting in the background: it is in no count, and the next line gives how many. `not reconnected` includes instances left without a reconnect and attempts whose automatic reconnect was disabled; disabled attempts count as neither a successful launch nor a failure and are not `retrying` (see the lines above). `latched` counts launches that held the persona for a human, or found it held (see [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice) and the two Held sections after it). `retrying` counts deferred launches/reconnects with automatic retry ownership retained (see [agent-director refuses a persona: it is retried on its own](#agent-director-refuses-a-persona-it-is-retried-on-its-own)). `waiting on a live-row sequence` counts launches waiting while the server replaces the persona's old instance (the `replacing the row of …` and `not launching … — its live-row sequence runs` lines under [Other lines you may see](#other-lines-you-may-see)). `held on invalid flags` counts launches of a persona held because agent-director rejected its launch flags (see [A persona posts a Cannot launch notice](#a-persona-posts-a-cannot-launch-notice)). `fresh as retired keys` counts personas whose key is retired, brought up on a new conversation (see [Added again or renamed back](#added-again-or-renamed-back)). None of these five is a failure, and none is counted as `fresh-spawned`. A persona held before its launch (missing credentials, a missing working directory, a `claude_config_dir` that can't be resolved yet, or Slack refusing or unreachable, still being retried) is counted under `not brought up`, never under `retrying`. |
+| `[slack] startupSessionManager: complete — <N> persona(s): <n> resumed, <n> fresh-spawned, <n> fresh-after-amnesia, <n> fresh-after-inconclusive-amnesia, <n> reconnected, <n> no-op, <n> failed, <n> not brought up, <n> not reconnected, <n> latched, <n> retrying, <n> waiting on a live-row sequence, <n> held on invalid flags, <n> fresh as retired keys` | The start summary. Each persona's launch is counted once, in one count, except one still waiting in the background: it is in no count, and the next line gives how many. `not reconnected` includes instances left without a reconnect and attempts whose automatic reconnect was disabled; disabled attempts count as neither a successful launch nor a failure and are not `retrying` (see the lines above). `latched` counts launches that held the persona for a human, or found it held (see [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice) and the two Held sections after it). `retrying` counts deferred launches/reconnects with automatic retry ownership retained (see [agent-director refuses a persona: it is retried on its own](#agent-director-refuses-a-persona-it-is-retried-on-its-own)). `waiting on a live-row sequence` counts launches waiting while the server replaces the persona's old instance (the `replacing the row of …` and `not launching … — its live-row sequence runs` lines under [Other lines you may see](#other-lines-you-may-see)). `held on invalid flags` counts launches of a persona held because agent-director rejected its launch flags (see [A persona posts a Cannot launch notice](#a-persona-posts-a-cannot-launch-notice)). `fresh as retired keys` counts personas whose key is retired, brought up on a new conversation (see [Added again or renamed back](#added-again-or-renamed-back)). None of these five is a failure, and none is counted as `fresh-spawned`. A persona held before its launch (missing credentials, a missing working directory, a selected Agent Folder that cannot be strictly resolved yet (`claude_config_dir` for Claude, `codex_home` for Codex), or Slack refusing or unreachable, still being retried) is counted under `not brought up`, never under `retrying`. |
 | `[slack] startupSessionManager: <n> persona(s) still waiting in the background for a working row to settle — not counted above; each logs its outcome when it settles` | Launches still waiting when the summary was logged. |
-| `[slack] startupSessionManager: background launch for "<name>" (key=<key>) settled: <outcome>` | The launch ended. `reconnected`: guarded text/Enter or conditional covered pause/resume completed. `not-reconnected`: the instance was left running without it (the line before says what happens next), or the persona's removal cancelled the wait. `reconnect-disabled`: automatic retries for this reconnect attempt were retired; follow its preceding notice/log. It is not a successful launch, failed launch or promise of a later timer; ordinary relaunch handling skips it. `retrying`: the deferred reconnect retains its retry owner. A relaunch action (`resumed`, `spawned`, `fresh-after-amnesia` or `fresh-after-inconclusive-amnesia`): the instance had died and was relaunched; for the two amnesia actions, its transcript was missing, so the persona was brought up fresh on the same instance and its agent-director row was kept, and the persona's `[slack] ErrJsonlMissing diagnostic:` line reports agent-director's transcript fields and candidate/refusal details; whether earlier conversation history remains readable is unknown. `deferred`: its `claude_config_dir` stopped resolving, and the persona is held until it does. `latched`: the wait or the relaunch met a tmux session conflict, an unusable recorded tmux session name, or a row pending with no launch start, and the persona is held (see [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice), [A persona posts a Held: unusable tmux session name notice](#a-persona-posts-a-held-unusable-tmux-session-name-notice) and [A persona posts a Held: launch start not recorded notice](#a-persona-posts-a-held-launch-start-not-recorded-notice)). `failed`: see the persona's spawn-failure lines; after a *version re-check decided that the server stops* line, the server is stopping. |
+| `[slack] startupSessionManager: background launch for "<name>" (key=<key>) settled: <outcome>` | The launch ended. `reconnected`: guarded text/Enter or conditional covered pause/resume completed. `not-reconnected`: the instance was left running without it (the line before says what happens next), or the persona's removal cancelled the wait. `reconnect-disabled`: automatic retries for this reconnect attempt were retired; follow its preceding notice/log. It is not a successful launch, failed launch or promise of a later timer; ordinary relaunch handling skips it. `retrying`: the deferred reconnect retains its retry owner. A relaunch action (`resumed`, `spawned`, `fresh-after-amnesia` or `fresh-after-inconclusive-amnesia`): the instance had died and was relaunched; for the two amnesia actions, its transcript was missing, so the persona was brought up fresh on the same instance and its agent-director row was kept, and the persona's `[slack] ErrJsonlMissing diagnostic:` line reports agent-director's transcript fields and candidate/refusal details; whether earlier conversation history remains readable is unknown. `deferred`: its selected Agent Folder (`claude_config_dir` for Claude, `codex_home` for Codex) stopped resolving, and the persona is held until it does. `latched`: the wait or the relaunch met a tmux session conflict, an unusable recorded tmux session name, or a row pending with no launch start, and the persona is held (see [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice), [A persona posts a Held: unusable tmux session name notice](#a-persona-posts-a-held-unusable-tmux-session-name-notice) and [A persona posts a Held: launch start not recorded notice](#a-persona-posts-a-held-launch-start-not-recorded-notice)). `failed`: see the persona's spawn-failure lines; after a *version re-check decided that the server stops* line, the server is stopping. |
 | `[slack] startupSessionManager: unexpected error in the background launch for "<name>" (key=<key>): <error>` | An internal error, also recorded as `spawn-failed` in `startup-errors.log`. Report it as a bug, with the persona's lines. |
 
 ---
@@ -3608,6 +3654,15 @@ within the later of 5 minutes and agent-director's `pending_grace_seconds`
 plus 60 s from its launch's start (agent-director's row reads `pending`). It
 may be held at a startup prompt the server cannot answer. Both notices name
 the persona's session, `slack_bot_<key>`.
+
+A Codex executable missing from the launcher user's `PATH`, or a selected
+Codex account that is not signed in, follows these same paths: AD can leave
+the row `pending` with `liveness_note=unreported`, or mark it `missing`.
+There is no separate Codex timer or notice. A pending row alone diagnoses
+neither login nor readiness and authorizes no input; `missing` alone is not
+process-exit proof or authority to kill/relaunch. All ownership, grace/bound,
+outage and checked-abort rules below still apply. For the executable or login
+repair, see [Codex executable and sign-in](#codex-executable-and-sign-in).
 
 **Launch stuck.** This server made the launch, and it is still that launch.
 The server ends it once and launches the persona again; a resumed persona
@@ -3762,6 +3817,32 @@ grep -E 'pending-row: ("[^"]*" \(key=<key>\)|persona=<key> )|the pending-row rul
 | `[slack] spawnForPersona: the pending-row rule for "<name>" (key=<key>) answered <answer> — nothing launched in this attempt; answering retrying, its retry timer owns it and its next retry reads the row` | A relaunch's check found the row gone, or couldn't read it; nothing is launched in that attempt. | Nothing; the next retry brings the persona up. |
 | `[slack] Deferring persona=<key>: at this retry its row reads <state> — no longer pending; the restart run goes on to its relaunch, with no kill for a row read finished` | A restart retry's check found the row `ended`, `missing` or gone (`no-row`). | Nothing; the same run relaunches the persona, with nothing killed first. |
 | `[slack] Pending deferral for persona=<key> read its row <state> — no longer pending; this restart run goes on to its relaunch, with no kill for a row read finished` | The restart that made the check takes that finding. | As above. |
+
+### Codex executable and sign-in
+
+For a missing executable, follow the existing Agent install reference in
+[Prerequisites](../../README.md#prerequisites) and make `codex` available to
+the bot launcher user. For a sign-in failure, the operator runs this in their
+own terminal for this persona's selected Agent Folder:
+
+```sh
+CODEX_HOME="<absolute persona Agent Folder>" codex login
+```
+
+Even when `codex_home` is unset, explicitly select the default folder:
+
+```sh
+CODEX_HOME="$HOME/.codex" codex login
+```
+
+Here `HOME` must be the **bot launcher user's home**. If the terminal belongs
+to a different account, use the launcher's expanded absolute folder in the
+first form. Do not use an unrelated inherited `CODEX_HOME` or sign in a
+different account folder. Do not read or show credentials or send them in
+chat. These repairs do not authorize input or ending a launch: follow the
+notice's human remedies and ordinary retries above. For an unresolvable
+folder, first use [`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable).
+
 
 ## A persona's resumed launch ends before it reports in
 
@@ -4371,7 +4452,7 @@ grep -h -E 'conflict-latch: (persona=ops_bot |re-check .*\(key=ops_bot\) )|latch
 | `[slack] latch-clear: "<name>" (key=<key>)'s retry at once after its latch cleared failed: <error>`, `[slack] latch-clear: the run after persona=<key>'s latch cleared could not be run in its serializer turn: <error>`, `[slack] runRestartRetryInTurn: deps not initialized — skipping the retry for persona=<key>`, `[slack] conflict-latch: persona=<key> clear step failed (<step>): <error>` | An internal error after a clear: the bring-up may not have run, or a step of the clear (the record, the timer, the recovery post or the notice's end) failed. | Report it as a bug, with the persona's lines. |
 | `[slack] latch-recheck: "<name>" (key=<key>)'s latch (refused=<operation>, case=<case>) matches no re-check row — its read only` | The hold's refused call and case leave the server's check nothing to try (for example a refused kill or screen read with a case that only a launch is retried for): each check only reads the row. | As for the notice. |
 | `[slack] latch-recheck: the <what> of "<name>" (key=<key>) answered ErrInstanceIdCollision — no information: no get-then-act and nothing more is called; the persona stays latched`, `[slack] spawnForPersona: the <what> of "<name>" (key=<key>) ended in <form> inside its latch re-check — no information: no get, nothing more is called; the persona stays latched`, `[slack] unavailable-retry: persona=<key> not armed (<cause>) — inside its latch re-check, an answer gives no information` | The launch the check made got an answer that tells the server nothing (its instance id in use, agent-director not answering or timing out); the persona stays held, and no retry is started for it. | Nothing: the next check comes 2 minutes later. |
-| `[slack] latch-recheck: a launch is in flight for "<name>" (key=<key>) — no <call> in this re-check`, `[slack] latch-recheck: "<name>" (key=<key>)'s claude_config_dir does not resolve — no <call> in this re-check; the persona stays latched` | The check made no launch this time: another launch was still running for the persona, or its `claude_config_dir` does not resolve to a real path. | For the config directory, see [`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable); otherwise nothing. |
+| `[slack] latch-recheck: a launch is in flight for "<name>" (key=<key>) — no <call> in this re-check`, `[slack] latch-recheck: "<name>" (key=<key>)'s claude_config_dir does not resolve — no <call> in this re-check; the persona stays latched`, `[slack] latch-recheck: "<name>" (key=<key>)'s codex_home does not resolve — no <call> in this re-check; the persona stays latched` | The check made no launch this time: another launch was still running for the persona, or its selected Agent Folder (`claude_config_dir` or `codex_home`) does not resolve to a real path. `<call>` retains the existing call rendering. | For the Agent Folder, see [`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable); otherwise nothing. |
 | `[slack] latch-recheck: "<name>" (key=<key>) is at the restart cap — no <call> in this re-check; the persona stays latched` | The check permits row/outcome reads but no automatic launch at the restart cap. Clear the hold by hand or restart the server to recover. |
 | `[slack] latch-recheck: "<name>" (key=<key>) is not up — no <call> in this re-check; the persona stays latched` | The check made no launch this time: the persona is not up (its Slack connection is not serving, or its bring-up is broken or retrying). It stays held, and the next check, 2 minutes later, asks again. | See why the persona is not up (its bring-up lines); the hold is checked again once it is. |
 | `[slack] latch-recheck: not launching "<name>" (key=<key>) — it is held on ErrInvalidFlags; no agent-director call (held)` | The check made no launch this time: the persona is also held because agent-director rejected its launch flags. It stays held by the conflict too, and the next check asks again. | See [A persona posts a Cannot launch notice](#a-persona-posts-a-cannot-launch-notice) for that hold. |
@@ -6513,7 +6594,9 @@ agent-director get --instance-id <id>
 | `[slack] spawnForPersona: replacing the row of "<name>" (key=<key>) (<why>; last read <state>; <evidence>) — the path holds no dead evidence, so the row is read again first: re-read: <re-read> — <outcome>` | The persona's row had to be replaced (`<why>`: `resume_enabled is false`, `its config_dir label is missing or differs` or `its model or effort differs from what its conversation started with`) and was last read running, but nothing proved its old session gone (for example, agent-director refused the reconnect), so the server read the row again instead of acting on that read. `<outcome>`: `the row is finished: …` (a new conversation on the same instance follows, with the `replacing the row of` line above); `a launch in progress: …` (the row is still starting; the next line says whether it is left alone or replaced); `a lost race: …` (the row still runs, or reads a state this server version doesn't know or couldn't read: nothing is stopped or launched, and the persona's retries start, `armed (spawn-not-resumable-lost-race)`); `the read was refused: …` (agent-director didn't answer; the persona's retries start); `the persona is latched: …` (follow the *Held:* entry). Nothing. |
 | `[slack] spawnForPersona: ErrSpawnNotFound on resume for "<name>" (key=<key>) — fresh-spawn: one plain spawn of the same id, which makes agent-director's pre-spawn scan; no spawn-failure notice for the ErrSpawnNotFound`, then `[slack] spawnForPersona: fresh-spawned (after ErrSpawnNotFound on resume) for "<name>" (key=<key>)` | agent-director had no row for the persona when it was resumed (it was removed or expired meanwhile), so the persona is launched fresh on the same instance id. No notice is posted for the missing row. If that launch meets a tmux session conflict, the persona is held: see [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice). Nothing. The live-row sequence's resume logs the same line with `[slack] live-row-sequence:` in place of `[slack] spawnForPersona:`. |
 | `[slack] pending-row: "<name>" (key=<key>)'s live-row sequence start answered <answer>; no other call, nothing counted` | After a restart's or a retry's check found an old instance still starting (the `is not covered` line above), the server began replacing it (`started`), or it was already being replaced (`already-running`); `held`, `closed` (the server is stopping) and `not-installed` start nothing. Nothing counts toward the restart limit. Nothing. |
-| `[slack] pending-row: "<name>" (key=<key>)'s pending row is undecided (<reason>: <why>) — no approver, no sequence; its retry timer is armed in pending-only mode, and the next read decides again` | The instance is still starting, but the server can't tell yet whether it is the persona's own launch: `cwd-unresolved` (`its working_directory does not resolve to a real path now`) or `config-dir-unresolved` (`its claude_config_dir cannot be resolved now`). It is left alone and read again at the next retry. `its retry timer could not be armed` in its place: the persona is held. Check that the working directory, or the `claude_config_dir` drive or symlink, is there (see `persona-directory-*` and `persona-config-dir-unresolvable` in [Persona diagnostic classes](#persona-diagnostic-classes)). |
+| `[slack] pending-row: "<name>" (key=<key>)'s pending row is undecided (<reason>: <why>) — no approver, no sequence; its retry timer is armed in pending-only mode, and the next read decides again` | The instance is still starting, but the server can't tell yet whether it is the persona's own launch: `cwd-unresolved` (`its working_directory does not resolve to a real path now`) or `config-dir-unresolved` (`its claude_config_dir cannot be resolved now` for Claude, `its codex_home cannot be resolved now` for Codex). It is left alone and read again at the next retry. `its retry timer could not be armed` in its place: the persona is held. Check that the working directory, or the selected Agent Folder's drive or symlink, is there (see `persona-directory-*` and `persona-config-dir-unresolvable` in [Persona diagnostic classes](#persona-diagnostic-classes)). |
+| `[slack] pending-row: "<name>" (key=<key>)'s pending row is undecided (config-dir-unresolved: its codex_home cannot be resolved now) — no approver, no sequence; its retry timer is armed in pending-only mode, and the next read decides again` | The Codex folder cannot resolve; ownership is undecided, so no input or replacement follows. Repair the folder as [the hold reference](#persona-config-dir-unresolvable) describes; the next retry reads again. |
+| `[slack] pending-row: "<name>" (key=<key>)'s pending row is undecided (config-dir-unresolved: its codex_home cannot be resolved now) — no approver, no sequence; its retry timer could not be armed, and the next read decides again` | The same uncertainty, but the persona is held and no retry timer was armed. Follow its *Held:* remedy and the [folder repair](#persona-config-dir-unresolvable); report persistent internal failure. |
 | `[slack] pending-row: "<name>" (key=<key>)'s pending row has no launch start — nothing armed, no sequence` | The persona's row reads starting but records no launch start: the persona is held. See [A persona posts a Held: launch start not recorded notice](#a-persona-posts-a-held-launch-start-not-recorded-notice). |
 | `[slack] pending-row: not arming "<name>" (key=<key>)'s retry timer for its pending row — the persona is latched` | The persona is held, so its still-starting instance is not watched; nothing retries it. Follow the *Held:* entry the persona's notice names. |
 | `[slack] spawnForPersona: get after ErrSpawnNotResumable failed for "<name>" (key=<key>): <error> — nothing more is called`, `[slack] spawnForPersona: get before replacing failed for "<name>" (key=<key>): <error> — nothing more is called` | Not seen in practice: the server's read of the row failed in a way it doesn't classify. Nothing is stopped or launched; the persona is tried again later. Report it as a bug, with the persona's lines. |
@@ -7666,7 +7749,7 @@ line among them.
 | `…: append_system_prompt_file changed: takes effect at its next launch, instance kept (a conversation started by an earlier release, or resumed with fresh_system_prompt false, gets it at its next fresh conversation).` | The persona's own `append_system_prompt_file` (compared by real path) changed; the same for `system_prompt_mode`, and both on one persona are one effect, `append_system_prompt_file, system_prompt_mode changed: …`. The running instance is kept; the persona's next launch uses the new prompt settings. A conversation started by an earlier release, or resumed with `fresh_system_prompt` `false`, gets them only at its next fresh conversation. A persona whose mode is `none` before and after the edit is not listed for a change to its file alone. |
 | `…: append_system_prompt_file changed: …, instance kept (…); but at that launch its own append_system_prompt_file <predicate>, so its persona prompt file holds the tag description only.` | A warning: the persona's own `append_system_prompt_file` can't be read now, with its `system_prompt_mode` (own or inherited) `append`, by the same check its launch makes. `<predicate>` is `does not exist`, `cannot be read (<errno>)` or `is not a regular file` (a directory or a FIFO; the check never waits on a FIFO). It is not a refusal: confirming applies the change, and at that launch the persona starts with the tag description only and logs the line under [The persona's own file](#the-personas-own-file). The same warning ends the persona's `DESTRUCTIVE:` line when its own file or mode changes too, and each form of its `is added` line. A changed top-level `append_system_prompt_file` or `system_prompt_mode` line ends with one warning per cause for the inheriting personas whose own file can't be read: `; but at that launch the own append_system_prompt_file of "<name>" (key=<key>), … <predicate>, so each one's persona prompt file holds the tag description only`. A persona whose mode stays `none` gets no warning. Fix the file (a readable regular file), point the persona's `append_system_prompt_file` at another file, or remove its own key, before confirming. If the check itself failed, the warning is `; whether its own append_system_prompt_file can be read at that launch could not be checked`, or on the top-level line `; whether the own append_system_prompt_file of "<name>" (key=<key>), … can be read at that launch could not be checked` (if a `cannot check` line was logged, see below). |
 | `…: credentials file "<path>" changed: a new connection opens, then the old one closes, instance kept.` | The credentials file's content changed at the same path, and the persona is up. The line names the persona and the path, never a token. |
-| `…: credentials file "<path>" changed: it has no connection yet, so it retries with the new content, instance kept.` | The same, for a persona still retrying its bring-up (Slack unreachable, its working directory unusable, or held for its `claude_config_dir`, see [`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable)). |
+| `…: credentials file "<path>" changed: it has no connection yet, so it retries with the new content, instance kept.` | The same, for a persona still retrying its bring-up (Slack unreachable, its working directory unusable, or held for its selected Agent Folder (`claude_config_dir` for Claude, `codex_home` for Codex), see [`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable)). |
 | `…: credentials file "<path>" changed: it is broken by its credentials now, so it will be brought up.` | The same, for a persona that is broken by its credentials: its credentials file is missing, unreadable or invalid, or Slack refused its tokens ([`persona-credentials-refused`](#persona-credentials-refused)). |
 | `…: credentials file "<path>" changed, but it cannot be used (<cause>): the current connection is kept, instance kept.` | The new content is missing, unreadable or invalid; `<cause>` is the credentials cause text, for example `credentials file does not exist` (never file content). The persona is up and keeps its current connection. Confirming it keeps the current connection, logs [`persona-credentials-change-failed`](#persona-credentials-change-failed), and leaves the change pending. A restart reads the file as it stands, so the persona would then be `broken`: fix the file. |
 | `…: credentials file "<path>" changed, but it cannot be used (<cause>): it keeps retrying with its current content, instance kept.` | The same bad content, for a persona still retrying its bring-up. Confirmation keeps it retrying with its current content, logs [`persona-credentials-change-failed`](#persona-credentials-change-failed), and leaves the change pending. |
@@ -7764,7 +7847,7 @@ A source-only edit preserves assignment values and order. Confirming it advances
 [`reload-preview`](#reload-preview) (or `reload-invalid`), once each time the
 change differs from the one last logged, not at every check. The file can be
 rewritten without a new log line: if an added persona's directory, or a
-changed `claude_config_dir`, is created later, or a persona's own prompt file is fixed, its line in the file changes,
+changed selected Agent Folder (`claude_config_dir` for Claude, `codex_home` for Codex), is created later, or a persona's own prompt file is fixed, its line in the file changes,
 but the log keeps the old one. The file is the current preview. Confirmation
 can refresh an invalid review and log its pending error again; see
 [`reload-invalid`](#reload-invalid) for ordinary and restart sequences.
@@ -8644,8 +8727,8 @@ The safeguard runs before resume and reports configured-directory mounts and
 agent-director's references. The resume diagnostic reports a current transcript
 that agent-director could not resume; it does not establish history loss.
 
-- `jsonl-non-persistent` — an effective `claude_config_dir` is on `tmpfs` or `ramfs`. Data on that mount will not survive reboot. The affected personas receive a warning; transcript storage on other mounts remains unverified. Move the configured directory to persistent storage.
-- `jsonl-persistence-check-warning` — the configured directory's filesystem type could not be determined. No Slack post is made. Investigate its mount before relying on persistence.
+- `jsonl-non-persistent` — a selected lexical Agent Folder (`claude_config_dir` for Claude, `codex_home` for Codex, with its applicable default) is on `tmpfs` or `ramfs`. Data on that mount will not survive reboot. The affected personas receive a warning; transcript storage on other mounts remains unverified. Move the configured directory to persistent storage.
+- `jsonl-persistence-check-warning` — the selected lexical Agent Folder's filesystem type could not be determined. No Slack post is made. Investigate its mount before relying on persistence.
 - `jsonl-transcript-reference-warning` — agent-director reports `transcript_status=rotated`: no current recorded transcript, with retained prior-session history. A warning posts to the affected persona. Resume may be unavailable; inspect agent-director's session references and verify the files remain readable.
 - `jsonl-diagnosis-inconclusive` — resume threw `ErrJsonlMissing`; whether prior conversation history was preserved remains unknown. The entry quotes agent-director's transcript fields and candidate/refusal details, with no locally constructed candidates or Slack-traffic inference. A successful fresh reuse posts an uncertainty warning and counts as `fresh-after-inconclusive-amnesia`; failed reuse posts no diagnosis notice. A failed diagnostic row read or a persona held during that read stops replacement through normal refusal/latch handling, without a diagnosis entry or warning.
 
@@ -8686,6 +8769,10 @@ that launches Claude Code as a child process causes agent-director to
 ignore hooks with `ad.hook.ignored`, reason `pid_mismatch`, leaving the row
 `pending`. Check the installed version and launcher before retrying.
 
+For Codex, a missing executable or signed-out selected account can leave AD
+`pending`/`unreported` or `missing`; use [Codex executable and sign-in](#codex-executable-and-sign-in),
+then follow the existing stuck-launch/restart rules rather than inferring readiness.
+
 An unsupported host can cause agent-director installation or execution to
 fail. CSCB then reports an `ad-system-install-*` startup error to stderr
 and `startup-errors.log`. Check the [supported platforms](../../README.md#supported-platforms-inherited-from-agent-director),
@@ -8725,6 +8812,8 @@ Set its required `agent` to exact `"claude"` or `"codex"`. See [`persona-agent-r
 First check for [`persona-agent-refused`](#persona-agent-refused), which has no `persona-start` line. Follow its declaration fix; the bring-up diagnostics below apply to supported personas.
 
 See [Triage](#triage), [Reading a persona line](#reading-a-persona-line), the [persona diagnostic classes](#persona-diagnostic-classes) and [A persona is down but its instance is still running](#a-persona-is-down-but-its-instance-is-still-running).
+For Codex, repair an [unresolvable Agent Folder](#persona-config-dir-unresolvable),
+or check the [executable and selected-folder sign-in](#codex-executable-and-sign-in).
 If it went silent after a `model` change, see [the model-error entry](#symptom-a-persona-seems-silent-after-its-model-was-set-or-changed).
 
 ### Symptom: A persona seems silent after its `model` was set or changed
@@ -8856,6 +8945,12 @@ The bot is wedged in `check_permission` on a native Claude Code TUI prompt that 
 ### Symptom: Session not restarting after crash
 
 The persona's launches keep failing and it stays down. Auto-restart backs off exponentially on repeated launch failures — the delay doubles from `session_restart_delay` (default 60s) on each consecutive failure, up to a 15-minute ceiling. After 5 consecutive failures the persona hits a cap: a `SpawnCapReached` notice naming the persona is posted to the persona's destination (a channel or a DM with its contact, per its required `permission_prompts` in both modes) and automatic restarts stop. A launch that agent-director refuses is not counted: see [agent-director refuses a persona: it is retried on its own](#agent-director-refuses-a-persona-it-is-retried-on-its-own).
+
+A Codex executable/login failure uses the same AD pending/unreported, missing
+and restart handling. Repair the [executable or selected-folder sign-in](#codex-executable-and-sign-in);
+a pending row alone does not diagnose login, and missing is not proof of exit
+or permission to kill/relaunch. For an [Agent Folder hold](#persona-config-dir-unresolvable),
+repair the folder; its uncapped retries do not consume this restart limit.
 
 A clean exit (`/exit`, which `agent-director pause` sends) is relaunched about 3 s after the disconnect instead of after `session_restart_delay`, at most once per `session_restart_delay`; `grep -i 'clean-exit check' ~/.config/claude-slack-channel-bots/server.log` shows the check and its loop guard (the `Clean-exit check` and `No clean-exit check` lines under [Other lines you may see](#other-lines-you-may-see)). There is no such check while the persona's last launch failed, so failed launches still back off and cap; nothing is logged for that.
 

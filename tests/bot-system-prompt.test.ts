@@ -37,6 +37,7 @@ import {
   personaPromptFileUnreadableLine,
   personaPromptFileOversizedLine,
   preparePersonaPromptFiles,
+  createLaunchPromptPreparer,
   serverWidePromptFileUnreadableLine,
   writeSharedPromptFile,
   type PromptFilePersona,
@@ -46,7 +47,7 @@ import { DEFAULT_PERSONA_CONFIG_FS, MAX_RELOAD_FILE_BYTES, configReadFailurePred
 import { personaPromptFilePath } from '../src/persona-identity.ts'
 import { FACT_UNKNOWN } from '../src/reload-plan.ts'
 import { makeMultiPersonaConfig, type PersonaSpec, type SupportedPersonaConfig } from './test-helpers/persona-config.ts'
-import { BOT_TOKEN_PREFIX, assertNoLeak, fakeToken } from './test-helpers/credentials.ts'
+import { BOT_TOKEN_PREFIX, assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials.ts'
 import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 
@@ -263,6 +264,61 @@ describe('preparePersonaPromptFiles: the Persona Prompt File', () => {
 // ---------------------------------------------------------------------------
 
 describe('Codex prompt preparation', () => {
+  test.each(['spawn', 'resume'] as const)('production %s preparer skips Codex maintenance for explicit/default folders and preserves common prompt metadata', verb => {
+    const own = operatorFile('own.md', 'OWN'), top = operatorFile('top.md', 'SHARED')
+    const settings = operatorFile('settings.json', '{"protected":"unchanged"}')
+    const config = makeMultiPersonaConfig([
+      { name: NAME, agent: CODEX_PROFILE.agent, codex_home: join(dir, 'codex'), append_system_prompt_file: own },
+      { name: 'Default Codex', agent: CODEX_PROFILE.agent },
+    ], dir, { system_prompt_mode: 'append', append_system_prompt_file: top })
+    const cleanups: unknown[] = [], logs: string[] = []
+    const prepare = createLaunchPromptPreparer({ appliedConfig: () => config, stateDir,
+      removeLegacyReplyHooks: dirs => { cleanups.push(dirs); fs.writeFileSync(settings, 'unexpected cleanup') }, log: line => logs.push(line) })
+    const results = config.personas.map(persona => prepare(persona, { verb }))
+    expect(results).toEqual([[], []])
+    expect(results.map(r => r.personaPromptText)).toEqual([withText('OWN'), withText('SHARED')])
+    expect(config.personas.map(p => personaText(p.key))).toEqual([withText('OWN'), withText('SHARED')])
+    expect(sharedText()).toBe(withText('SHARED'))
+    expect(cleanups).toEqual([])
+    expect(logs).toEqual([])
+    expect(fs.readFileSync(settings, 'utf8')).toBe('{"protected":"unchanged"}')
+    assertNoLeak([results, logs, cleanups, writtenFile(stateDir), writtenFile(settings)])
+  })
+
+  test('production preparer cleans only Claude explicit/undefined targets in a mixed launch stream', () => {
+    const config = makeMultiPersonaConfig([
+      { name: NAME, claude_config_dir: join(dir, 'claude') }, {},
+      { name: 'Explicit Codex', agent: CODEX_PROFILE.agent, codex_home: join(dir, 'codex') },
+      { name: 'Default Codex', agent: CODEX_PROFILE.agent },
+    ], dir)
+    const cleanups: Array<readonly (string | undefined)[]> = [], logs: string[] = []
+    const prepare = createLaunchPromptPreparer({ appliedConfig: () => config, stateDir, removeLegacyReplyHooks: dirs => cleanups.push(dirs), log: line => logs.push(line) })
+    const results = config.personas.map(p => prepare(p))
+    expect(cleanups).toEqual([[join(dir, 'claude')], [undefined]])
+    expect(results).toEqual([[], [], [], []])
+    expect(config.personas.map(p => personaText(p.key))).toEqual(config.personas.map(() => FIXED_TAG))
+    expect(logs).toEqual([])
+    assertNoLeak([results, logs, cleanups, writtenFile(stateDir)])
+  })
+
+  test('maintenance gating preserves production spawn overflow, resume metadata and warning emission ownership', () => {
+    const own = operatorFile('large.md', '\n'.repeat(Math.ceil(MAX_LAUNCH_ARGUMENT_BYTES / 6)))
+    const config = configWith({ agent: CODEX_PROFILE.agent, append_system_prompt_file: own }, { system_prompt_mode: 'append' })
+    const cleanups: unknown[] = [], logs: string[] = []
+    const prepare = createLaunchPromptPreparer({ appliedConfig: () => config, stateDir, removeLegacyReplyHooks: dirs => cleanups.push(dirs), log: line => logs.push(line) })
+    const persona = config.personas[0]!
+    const resume = prepare(persona, { verb: 'resume' })
+    expect(resume).toEqual([])
+    expect(resume.personaPromptText).toBe(withText(fs.readFileSync(own, 'utf8')))
+    const spawn = prepare(persona, { verb: 'spawn' })
+    expect(spawn).toEqual([personaPromptFileOversizedLine(NAME, KEY, own)])
+    expect(spawn.personaPromptText).toBe(FIXED_TAG)
+    expect(personaText()).toBe(FIXED_TAG)
+    expect(sharedText()).toBe(FIXED_TAG)
+    expect(cleanups).toEqual([])
+    expect(logs).toEqual([])
+    assertNoLeak([resume, spawn, logs, cleanups, writtenFile(stateDir)])
+  })
   test.each(['own', 'inherited'] as const)('%s fitting instructions: metadata is exactly the protected file, with independent shared content', source => {
     const top = operatorFile('server.md', 'TOP TEXT')
     const own = operatorFile('own.md', 'OWN TEXT\n雪')

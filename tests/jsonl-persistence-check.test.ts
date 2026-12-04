@@ -2,7 +2,7 @@
  * Paths, archives and homes are confined to each test's temporary directory. */
 import { describe, test, expect, afterEach, beforeEach, spyOn } from 'bun:test'
 import { homedir, tmpdir } from 'node:os'
-import { mkdtempSync, symlinkSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, symlinkSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   resolveJsonlRoots,
@@ -10,15 +10,16 @@ import {
   checkJsonlPersistence,
   runJsonlPersistenceSafeguard,
   runPersonaStorageCheck,
+  transcriptConfigDirUnresolvableLine,
   type JsonlPersistenceSafeguardDeps,
 } from '../src/jsonl-persistence-check.ts'
 import { personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
-import { personaConfigDirLabelValue } from '../src/session-manager.ts'
+import { CODEX_PROFILE } from '../src/agent-profiles.ts'
 import { type PersonaConfig } from '../src/config.ts'
 import type { Client } from 'agent-director'
 import { _resetOutageState, initOutageState, getOutageFlags, setOutageFlag, raiseAdConfigMalformed } from '../src/outage-state.ts'
 import { buildTempArchiveDb } from './test-helpers/archive-db.ts'
-import { makeMultiPersonaConfig, type PersonaSpec } from './test-helpers/persona-config.ts'
+import { makeMultiPersonaConfig, refusePersona, type PersonaSpec } from './test-helpers/persona-config.ts'
 import { cannedGetResult, errConfigMalformed, errSpawnNotFound, errTmuxNotAvailable, makeStubClient, type CannedGetResult, type PersonaGetResultOverrides } from './test-helpers/agent-director-stub.ts'
 import {
   BOT_TOKEN_PREFIX,
@@ -74,6 +75,7 @@ let home = ''
 
 beforeEach(() => {
   home = makeTempDir('jsonl-check-home-')
+  mkdirSync(join(home, '.codex'))
 })
 
 afterEach(() => {
@@ -106,6 +108,22 @@ const fixture = (content: string): (() => string) => () => content
 // ---------------------------------------------------------------------------
 
 describe('resolveJsonlRoots', () => {
+  test('mixed explicit, inherited and default roots deduplicate across profiles; refused entries have no root', () => {
+    const shared = join(home, 'shared'), inherited = join(home, 'inherited')
+    const config = makeMultiPersonaConfig([
+      { name: 'Codex own', agent: CODEX_PROFILE.agent, codex_home: shared },
+      { name: 'Codex default', agent: CODEX_PROFILE.agent },
+      { name: 'Claude own', claude_config_dir: shared },
+      { name: 'Claude inherited' },
+      { name: 'Refused', claude_config_dir: join(home, 'unused') },
+    ], home, { claude_config_dir: inherited })
+    const mixed: PersonaConfig = { ...config, personas: [...config.personas.slice(0, -1), refusePersona(config.personas.at(-1)!)] }
+    expect(resolveJsonlRoots(mixed, home)).toEqual([shared, join(home, '.codex'), inherited])
+    expect(resolveJsonlRoots({ ...mixed, personas: [mixed.personas.at(-1)!] }, home)).toEqual([])
+    expect(resolveJsonlRoots(makeMultiPersonaConfig([{}, { agent: CODEX_PROFILE.agent }], home), home))
+      .toEqual([join(home, '.claude'), join(home, '.codex')])
+    assertNoLeak(mixed)
+  })
   test('personas inheriting one top-level claude_config_dir dedup to one root', () => {
     const config = makeMultiPersonaConfig([{}, {}], makeTempDir(), { claude_config_dir: '/home/user/.claude-corp' })
     expect(resolveJsonlRoots(config, home)).toEqual(['/home/user/.claude-corp'])
@@ -273,7 +291,6 @@ function referenceHarness(specs: PersonaSpec[] = [{ name: 'Alpha' }]) {
   function row(key = config.personas[0]!.key, overrides: PersonaGetResultOverrides = {}): CannedGetResult {
     const p = config.personas.find(p => p.key === key)!
     return cannedGetResult({ instance_id: personaInstanceId(key), cwd: p.working_directory,
-      labels: { tag_prompt: '1', config_dir: personaConfigDirLabelValue(configDir, home) },
       session_id: 'current-session', jsonl_path: join(configDir, 'ad-opaque-rollout.jsonl'),
       ...overrides }, p, home)
   }
@@ -288,6 +305,47 @@ function referenceHarness(specs: PersonaSpec[] = [{ name: 'Alpha' }]) {
 }
 
 describe('AD transcript references', () => {
+  test.each(['claude_config_dir', 'codex_home'])('strict storage skip line pins %s independently', settingKey => {
+    const line = transcriptConfigDirUnresolvableLine('Alpha (alpha)', settingKey, '/scratch/agent', 'EIO')
+    expect(line).toBe(`[slack] jsonl-persistence-check: Alpha (alpha) ${settingKey}="/scratch/agent" cannot be resolved to a real path (EIO) — transcript not checked this pass`)
+    assertNoLeak(line)
+  })
+
+  test('Codex strict failure skips only its row; recovery reads its own retained row once and uses AD fields', async () => {
+    const folder = makeTempDir(), missing = join(folder, 'missing'), link = join(folder, 'agent')
+    symlinkSync(missing, link)
+    const h = referenceHarness([{ name: 'Codex', agent: CODEX_PROFILE.agent, codex_home: link }, { name: 'Claude' }])
+    const logs = captureErrorLog(), p = h.config.personas[0]!
+    await h.run()
+    expect(h.lookups).toEqual([{ key: h.config.personas[1]!.key, instanceId: personaInstanceId(h.config.personas[1]!.key) }])
+    expect(logs).toContain(transcriptConfigDirUnresolvableLine(renderPersonaRef(p.name, p.key), 'codex_home', link, 'ENOENT'))
+    expect(h.errors).toEqual([])
+    expect(h.notices).toEqual([])
+    mkdirSync(missing)
+    h.lookups.length = 0
+    await h.run({ getRow: async (key, instanceId) => {
+      h.lookups.push({ key, instanceId })
+      return h.row(key, { transcript_status: key === p.key ? 'rotated' : 'present', jsonl_path: '', prior_sessions: [{ session_id: 'old', jsonl_path: join(folder, 'opaque-ad-reference') }] })
+    } })
+    expect(h.lookups).toEqual(h.config.personas.map(p => ({ key: p.key, instanceId: personaInstanceId(p.key) })))
+    expect(h.notices.map(n => n.key)).toEqual([p.key])
+    expect(h.errors[0]!.message).toContain('prior_sessions=1')
+    expect(h.notices[0]!.text).toContain('remain readable is unverified')
+    h.errors.length = h.notices.length = 0
+    await h.run({ getRow: async key => h.row(key, { cwd: join(folder, 'replacement'), transcript_status: 'rotated' }) })
+    expect(h.errors).toEqual([])
+    expect(h.notices).toEqual([])
+    expect(logs.join('\n')).toContain('collision ladder will replace this row')
+    assertNoLeak([logs, h.errors, h.notices, h.lookups])
+  })
+
+  test('Codex filesystem failure reports only its safe errno and never reads its row', async () => {
+    const h = referenceHarness([{ agent: CODEX_PROFILE.agent }]), logs = captureErrorLog()
+    await h.run({ configDirFs: { realpath: () => { throw Object.assign(new TypeError(sentinelInMessage('storage')), { code: 'EIO', data: LEAK_SENTINEL }) } } })
+    expect(h.lookups).toEqual([])
+    expect(logs).toEqual([transcriptConfigDirUnresolvableLine(renderPersonaRef(h.config.personas[0]!.name, h.config.personas[0]!.key), 'codex_home', join(home, '.codex'), 'EIO')])
+    assertNoLeak([logs, h.errors, h.notices])
+  })
   test.each(['present', 'unknown', undefined])('status %s reports AD facts without checking native file health or inventing loss', async status => {
     const h = referenceHarness(), logs = captureErrorLog()
     await h.run({ getRow: async () => h.row(undefined, { transcript_status: status }) })
@@ -432,7 +490,7 @@ describe('AD transcript safeguard shutdown', () => {
   })
 
   test('shutdown begun by resolving the persona directory prevents its AD call', async () => {
-    const h = referenceHarness()
+    const h = referenceHarness([{ agent: CODEX_PROFILE.agent }])
     let shuttingDown = false
     await h.run({
       isShuttingDown: () => shuttingDown,
@@ -445,7 +503,7 @@ describe('AD transcript safeguard shutdown', () => {
   })
 
   test('shutdown begun by the record sink prevents the late notice and next persona lookup', async () => {
-    const h = referenceHarness([{ name: 'Alpha' }, { name: 'Beta' }])
+    const h = referenceHarness([{ name: 'Alpha', agent: CODEX_PROFILE.agent }, { name: 'Beta' }])
     const keys: string[] = []
     let shuttingDown = false
     await h.run({
@@ -583,6 +641,23 @@ describe('AD transcript safeguard shutdown through the default outage wrapper', 
 })
 
 describe('configured storage directories', () => {
+  test.each(['tmpfs', 'ramfs', 'unknown'] as const)('mixed lexical Codex root on %s keeps correct attribution and persistent sibling silence', async fstype => {
+    const root = makeTempDir(), target = makeTempDir(), lexical = join(root, 'agent')
+    symlinkSync(target, lexical)
+    const h = referenceHarness([
+      { name: 'Codex', agent: CODEX_PROFILE.agent, codex_home: lexical },
+      { name: 'Shared Claude', claude_config_dir: lexical },
+      { name: 'Persistent', claude_config_dir: target },
+    ]), logs = captureErrorLog()
+    await h.run({ readMountinfo: () => fstype === 'unknown'
+      ? `1 0 8:1 / ${target} rw - ext4 /dev/disk rw`
+      : `1 0 8:1 / / rw - ext4 /dev/disk rw\n2 1 0:1 / ${lexical} rw - ${fstype} fixture rw` })
+    expect(h.errors.map(e => e.key)).toEqual([fstype === 'unknown' ? 'jsonl-persistence-check-warning' : 'jsonl-non-persistent'])
+    expect(h.errors[0]!.message).toContain(lexical)
+    expect(h.notices.map(n => n.key)).toEqual(fstype === 'unknown' ? [] : h.config.personas.slice(0, 2).map(p => p.key))
+    expect(h.lookups.map(l => l.key)).toEqual(h.config.personas.map(p => p.key))
+    assertNoLeak([logs, h.errors, h.notices])
+  })
   test('checks the configured directory mount without assuming a projects subdirectory', async () => {
     const h = referenceHarness()
     await h.run({ readMountinfo: () => `1 0 8:1 / / rw - ext4 /dev/disk rw\n2 1 0:1 / ${h.configDir}/projects rw - tmpfs tmpfs rw` })
@@ -597,13 +672,20 @@ describe('configured storage directories', () => {
     expect(h.errors[0]!.message).toContain(`root="${aDir}"`)
     expect(h.notices.map(n => n.key)).toEqual([h.config.personas[0]!.key])
   })
-  test('apply storage check checks only the supplied persona and never queries AD', () => {
-    const h = referenceHarness(), errors: unknown[] = [], notices: unknown[] = [], p = h.config.personas[0]!
+  test.each(['explicit', 'default'] as const)('apply storage check selects the %s Codex folder, checks only the supplied persona and never queries AD', source => {
+    const folder = join(home, source === 'explicit' ? 'explicit-codex' : '.codex')
+    const h = referenceHarness([{ agent: CODEX_PROFILE.agent, ...(source === 'explicit' ? { codex_home: folder } : {}) }, { name: 'Sibling' }])
+    const errors: Array<{ key: string; message: string }> = [], notices: Array<{ key: string; text: string }> = [], p = h.config.personas[0]!
     runPersonaStorageCheck(p, (key, text) => { notices.push({ key, text }) }, {
-      home, readMountinfo: () => '1 0 0:1 / / rw - ramfs ramfs rw', recordStartupError: (key, message) => { errors.push({ key, message }) },
+      home, readMountinfo: () => `1 0 8:1 / / rw - ext4 /dev/disk rw\n2 1 0:1 / ${folder} rw - ramfs ramfs rw`, recordStartupError: (key, message) => { errors.push({ key, message }) },
     })
     expect(errors).toHaveLength(1)
+    expect(errors[0]!.key).toBe('jsonl-non-persistent')
+    expect(errors[0]!.message).toContain(`root="${folder}"`)
     expect(notices).toHaveLength(1)
+    expect(notices[0]!.key).toBe(p.key)
+    expect(notices[0]!.text).toContain(`storage at \`${folder}\``)
     expect(h.lookups).toEqual([])
+    assertNoLeak([errors, notices])
   })
 })

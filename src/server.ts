@@ -306,6 +306,7 @@ import {
 import { getClient, closeClient } from './agent-director-client.ts'
 import { runJsonlPersistenceSafeguard, runPersonaStorageCheck } from './jsonl-persistence-check.ts'
 import { removeLegacyReplyHooks } from './legacy-reply-hook-cleanup.ts'
+import { agentProfileFor } from './agent-profiles.ts'
 import { forgetPersonaPrompts, startPermissionPoller, stopPermissionPoller, hasNativePromptWarning } from './permission-poller.ts'
 import {
   initRestart,
@@ -2034,6 +2035,10 @@ export function _buildStatRouteImpl(deps?: {
 /** The restart kill adapter's line prefix, its latch-time `status` read's included. */
 const KILL_SESSION_ADAPTER_SITE = 'killSession (restart adapter)'
 
+export function killSessionConfigDirHeldLine(key: string, settingKey: string): string {
+  return `[slack] ${KILL_SESSION_ADAPTER_SITE}: persona=${key} ${settingKey} cannot be resolved to a real path — not killing; its row is kept`
+}
+
 /**
  * Legacy checked-kill adapter retained for compatibility with direct callers.
  * Restart work no longer calls it: installation failure is unknown and
@@ -2065,7 +2070,7 @@ export function _buildKillSessionAdapter(
     if (getPersona && (!persona || !isSupportedPersona(persona))) return KILL_SESSION_NOT_KILLED_GUARD
     if (persona !== undefined && holdLaunchIfConfigDirUnresolvable(persona)) {
       console.error(
-        `[slack] killSession (restart adapter): persona=${key} claude_config_dir cannot be resolved to a real path — not killing; its row is kept`,
+        killSessionConfigDirHeldLine(key, agentProfileFor(persona.agent).agentFolder.settingKey),
       )
       return KILL_SESSION_NOT_KILLED_GUARD
     }
@@ -4659,7 +4664,11 @@ export async function main(): Promise<void> {
   // Migration only: remove old managed entries before starting bots. Each
   // launch also retries cleanup, including config directories added by reload.
   if (shuttingDown) return
-  removeLegacyReplyHooks(personaConfig.personas.filter(isSupportedPersona).map(persona => persona.claude_config_dir))
+  const legacyHookPersonas = personaConfig.personas.filter(isSupportedPersona)
+    .filter(persona => agentProfileFor(persona.agent).maintenance.retiredStopHookCleanup)
+  if (legacyHookPersonas.length > 0) {
+    removeLegacyReplyHooks(legacyHookPersonas.map(persona => persona[agentProfileFor(persona.agent).agentFolder.settingKey]))
+  }
 
   // bring each applied persona up — one persona-start line,
   // the local credentials check (skipped in dry run), the working-directory

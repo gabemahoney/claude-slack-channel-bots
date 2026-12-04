@@ -74,6 +74,9 @@ import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 
 import type { Persona, PersonaConfig } from '../src/config.ts'
+import { agentProfileFor, CODEX_PROFILE } from '../src/agent-profiles.ts'
+import { createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
+import { getFailureCount } from '../src/backoff.ts'
 import { decideSessionAdmission } from '../src/registry.ts'
 import { getClient } from '../src/agent-director-client.ts'
 import { _resetOutageState, initOutageState } from '../src/outage-state.ts'
@@ -81,6 +84,16 @@ import { DEFAULT_WORKING_DIRECTORY_FS, type PersonaBringUpFs } from '../src/pers
 import {
   createNotUpSessionDropper,
   createPersonaBringUpController,
+  configDirClearedContinuing,
+  configDirClearedStillBroken,
+  configDirHoldConnectionClosed,
+  configDirResolvedAfter,
+  configDirConnectionCloseFailedLine,
+  configDirRetryFailedLine,
+  configDirRetryStoppedLine,
+  bringUpRetryLaunchingLine,
+  bringUpRetryNotAppliedLine,
+  bringUpRetryLaunchFailedLine,
   type PersonaBringUpController,
   type PersonaBringUpControllerDeps,
   type PersonaBringUpState,
@@ -112,6 +125,7 @@ import {
   checkLaunchConfigDir,
   launchSession,
   setConfigDirUnresolvableHook,
+  setSystemPromptPreparer,
   setSessionNotifier,
   spawnForPersona,
   startupSessionManager,
@@ -133,9 +147,11 @@ import {
   assertNoLeak,
   fakeToken,
   sentinelInMessage,
+  writtenFile,
   writeCredentialsFile,
 } from './test-helpers/credentials.ts'
 import { makeConnectionHarness, type ConnectionHarness } from './test-helpers/persona-connection-harness.ts'
+import type { PersonaSpec } from './test-helpers/persona-config.ts'
 import {
   INITIAL_CREDENTIALS,
   makeChannelMessage,
@@ -193,6 +209,7 @@ beforeEach(() => {
 })
 
 afterEach(async () => {
+  setSystemPromptPreparer(undefined)
   for (const c of controllers) c.cancelAll()
   await Promise.allSettled(retryLaunchesInFlight)
   await Promise.all(managers.map((m) => m.stopAll()))
@@ -222,6 +239,7 @@ interface LaunchRecord {
 }
 
 interface HarnessOptions {
+  codexA?: boolean
   isShuttingDown?: PersonaBringUpControllerDeps['isShuttingDown']
   /** Per-persona stub options (scripts); the leak marker is always on. */
   slack?: Partial<Record<'a' | 'b', StubSlackOptions>>
@@ -280,14 +298,18 @@ interface Harness {
  */
 function makeHarness(opts: HarnessOptions = {}): Harness {
   const configDirs = opts.claudeConfigDirs
-  const specs = configDirs
-    ? [{ name: A_NAME, claude_config_dir: configDirs.a }, { name: B_NAME, claude_config_dir: configDirs.b }]
+  const specs: PersonaSpec[] = configDirs
+    ? [opts.codexA ? { name: A_NAME, agent: CODEX_PROFILE.agent, codex_home: configDirs.a } : { name: A_NAME, claude_config_dir: configDirs.a }, { name: B_NAME, claude_config_dir: configDirs.b }]
     : [{ name: A_NAME }, { name: B_NAME }]
   const conn = makeConnectionHarness(specs, dir, {
     files: true,
     stubOptions: { [A_NAME]: opts.slack?.a ?? {}, [B_NAME]: opts.slack?.b ?? {} },
   })
   cfg = conn.config!
+  if (opts.codexA) {
+    mkdirSync(join(dir, 'prompts'), { recursive: true })
+    setSystemPromptPreparer(createLaunchPromptPreparer({ appliedConfig: () => cfg, stateDir: join(dir, 'prompts'), removeLegacyReplyHooks: () => {}, log: line => consoleLines.push(line) }))
+  }
   ;[a, b] = conn.personas as [Persona, Persona]
   const { manager, lines, order } = conn
   managers.push(manager)
@@ -378,7 +400,8 @@ function makeHarness(opts: HarnessOptions = {}): Harness {
     fsOverride,
     keyOfFd: (fd) => fdKeys.get(fd),
     startPass: () => startupSessionManager(cfg, { concurrency: 1, bringUp: controller }),
-    captured: (extra = {}) => ({ lines, order, launches, consoleLines, bringUpCalls: conn.bringUpCalls, ...extra }),
+    captured: (extra = {}) => ({ lines, order, launches, consoleLines, bringUpCalls: conn.bringUpCalls,
+      ...(opts.codexA ? { prompts: writtenFile(join(dir, 'prompts')) } : {}), ...extra }),
   }
 }
 
@@ -689,6 +712,24 @@ describe('end to end: A\'s connection trouble makes no agent-director call', () 
 // ---------------------------------------------------------------------------
 
 describe('an unresolvable claude_config_dir holds the persona retrying with its Slack connection closed', () => {
+  test.each(['claude_config_dir', 'codex_home'])('auxiliary folder diagnostics pin %s with safe errors', key => {
+    const ref = '"Alpha" (key=alpha)'
+    const error = Object.assign(new TypeError(sentinelInMessage('folder')), { code: 'EIO', data: LEAK_SENTINEL })
+    expect(configDirClearedContinuing(key)).toBe(`cleared: ${key} resolves to a real path again; continuing the bring-up`)
+    expect(configDirClearedStillBroken(key)).toBe(`cleared: ${key} resolves to a real path again; the persona stays broken until its credentials file is fixed and the change confirmed`)
+    expect(configDirHoldConnectionClosed(key)).toBe(`the persona's Slack connection was closed while its ${key} cannot be resolved`)
+    expect(bringUpRetryLaunchingLine(ref, configDirResolvedAfter(key))).toBe(`[slack] persona ${ref}: up after its ${key} resolved — launching`)
+    const notApplied = bringUpRetryNotAppliedLine(ref, configDirResolvedAfter(key))
+    const launchFailed = bringUpRetryLaunchFailedLine(ref, configDirResolvedAfter(key), error)
+    expect(notApplied).toBe(`[slack] persona ${ref}: up after its ${key} resolved but no longer applied — not launching`)
+    expect(launchFailed).toStartWith(`[slack] persona ${ref}: launch after its ${key} resolved failed: TypeError code=EIO message="${REDACTED_SENTINEL_TAIL}" at `)
+    const close = configDirConnectionCloseFailedLine(ref, key, error), retry = configDirRetryFailedLine(ref, key, error)
+    expect(close).toStartWith(`[slack] persona ${ref}: closing its Slack connection for its ${key} failed: TypeError code=EIO message="${REDACTED_SENTINEL_TAIL}" at `)
+    expect(retry).toStartWith(`[slack] persona ${ref}: ${key} retry failed: TypeError code=EIO message="${REDACTED_SENTINEL_TAIL}" at `)
+    const stopped = configDirRetryStoppedLine(ref, key)
+    expect(stopped).toBe(`[slack] persona ${ref}: no longer applied — its ${key} retry stops`)
+    assertNoLeak([close, retry, stopped, notApplied, launchFailed])
+  })
   const CONFIG_DIR_CLASS = 'persona-config-dir-unresolvable'
   const DANGLING = 'ENOENT: a symlink on its path points to nothing'
 
@@ -741,6 +782,7 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
   })
 
   interface ConfigDirHarnessOptions {
+    codexA?: boolean
     slack?: HarnessOptions['slack']
     appliedPersonas?: HarnessOptions['appliedPersonas']
     serialize?: HarnessOptions['serialize']
@@ -769,6 +811,7 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
     })
     let late: Harness | undefined
     const h = makeHarness({
+      codexA: opts.codexA,
       slack: opts.slack,
       claudeConfigDirs: { a: aDir, b: join(dir, 'claude-b') },
       checkConfigDir: checkLaunchConfigDir,
@@ -791,14 +834,15 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
 
   // The one full pin of this class's cause sentence; other suites match its
   // class, persona and path prefix and its reason only.
+  const settingKey = () => agentProfileFor(a.agent).agentFolder.settingKey
   const unresolvableCause = (reason: string) =>
-    `claude_config_dir cannot be resolved to a real path (${reason}); its Slack connection is closed and its launch waits until it resolves`
+    `${settingKey()} cannot be resolved to a real path (${reason}); its Slack connection is closed and its launch waits until it resolves`
   const configDirCause = (reason: string) => ({ step: 'claude-config-dir' as const, class: CONFIG_DIR_CLASS, cause: unresolvableCause(reason) })
   const heldState = (reason: string): PersonaBringUpState => ({ outcome: 'retrying', causes: { configDir: configDirCause(reason) } })
   const aPrefix = () => `[slack] ${CONFIG_DIR_CLASS}: personas[${a.index}] ${renderPersonaRef(a.name, a.key)} path=${JSON.stringify(aDir)}: `
   const unresolvableLine = (reason: string) => `${aPrefix()}${unresolvableCause(reason)}`
-  const clearedLine = () => `${aPrefix()}cleared: claude_config_dir resolves to a real path again; continuing the bring-up`
-  const upLine = () => `[slack] persona ${renderPersonaRef(a.name, a.key)}: up after its claude_config_dir resolved — launching`
+  const clearedLine = () => `${aPrefix()}${configDirClearedContinuing(settingKey())}`
+  const upLine = () => bringUpRetryLaunchingLine(renderPersonaRef(a.name, a.key), configDirResolvedAfter(settingKey()))
   /** Every line of the class, from the controller and the launch path alike. */
   const classLines = (h: Harness) => [...h.lines, ...consoleLines].filter((l) => l.includes(CONFIG_DIR_CLASS))
   /** Whether any agent-director call named A's instance. */
@@ -875,12 +919,33 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
     return afterStart
   }
 
+  test('Codex post-preparation strict failure reaches the installed hold without an AD call or counted failure', async () => {
+    const h = makeConfigDirHarness({ codexA: true })
+    await h.startPass()
+    const before = ad.callCount()
+    const prepare = createLaunchPromptPreparer({ appliedConfig: () => cfg, stateDir: join(dir, 'prompts'), removeLegacyReplyHooks: () => {}, log: line => consoleLines.push(line) })
+    setSystemPromptPreparer(Object.assign((...args: Parameters<typeof prepare>) => { const result = prepare(...args); failing.add(aDir); return result }, { stateDir: join(dir, 'prompts') }))
+    const result = await spawnForPersona(a, cfg)
+    expect(result).toMatchObject({ key: a.key, action: 'deferred', deferredBy: { step: 'claude-config-dir', class: CONFIG_DIR_CLASS } })
+    expect(ad.callCount()).toBe(before)
+    expect(h.stops).toEqual([a.key])
+    expect(dropped).toEqual([a.key])
+    expect(upPredicate(h)(a.key)).toBe(false)
+    expect(upPredicate(h)(b.key)).toBe(true)
+    expect(aSocketOpen(h)).toBe(false)
+    expect(classLines(h)).toEqual([unresolvableLine('EIO')])
+    expect(consoleLines.join('\n')).not.toContain('prompt-write')
+    expect(getFailureCount(a.key)).toBe(0)
+    expect(h.controller.state(a.key)).toEqual(heldState('EIO'))
+    assertNoLeak(h.captured({ result, dropped }))
+  })
+
   // -------------------------------------------------------------------------
   // A hold that starts while A is up
   // -------------------------------------------------------------------------
 
-  test('hold while up: no agent-director call; A\'s connection is closed (stop, once) and its MCP session dropped once; its row is kept; A is retrying with the configDir cause; one line; B unchanged', async () => {
-    const h = makeConfigDirHarness()
+  test.each([false, true])('hold while up: no agent-director call; A\'s connection is closed (stop, once) and its MCP session dropped once; its row is kept; A is retrying with the configDir cause; one line; B unchanged (Codex=%s)', async codexA => {
+    const h = makeConfigDirHarness({ codexA })
 
     const afterStart = await startThenHoldA(h)
 
@@ -974,8 +1039,8 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
     assertNoLeak(h.captured({ leftUp, notifierLines, received, posts: [postsOf(a.key), postsOf(b.key)] }))
   })
 
-  test('a hold while A\'s lost connection is still reopening ends that episode with one cleared line naming the hold; the recovery connects on a fresh episode (no restored line), and a later drop opens and restores a new one', async () => {
-    const h = makeConfigDirHarness()
+  test.each([false, true])('a hold while A\'s lost connection is still reopening ends that episode with one cleared line naming the hold; the recovery connects on a fresh episode (no restored line), and a later drop opens and restores a new one (Codex=%s)', async codexA => {
+    const h = makeConfigDirHarness({ codexA })
     await h.startPass()
     const ref = renderPersonaRef(a.name, a.key)
     const lostPrefix = `[slack] ${PERSONA_CONNECTION_LOST}: personas[${a.index}] ${ref} path=${JSON.stringify(a.credentials_file)}: `
@@ -993,7 +1058,7 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
     failing.add(aDir)
     expect(await launchSession(a.key, cfg)).toBe('skipped')
 
-    const closed = `${lostPrefix}cleared: the persona's Slack connection was closed while its claude_config_dir cannot be resolved`
+    const closed = `${lostPrefix}cleared: ${configDirHoldConnectionClosed(settingKey())}`
     expect(h.stops).toEqual([a.key])
     expect(episodeLines()).toEqual([episodeLines()[0]!, closed])
     // Only the re-check is pending: the reopen retry ended with the connection.
@@ -1022,8 +1087,8 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
     assertNoLeak(h.captured({ leftUp }))
   })
 
-  test('retry: while unresolvable, A is re-checked on 5 s doubling to 300 s with no cap; nothing connects, launches, is called or logged', async () => {
-    const h = makeConfigDirHarness()
+  test.each([false, true])('retry: while unresolvable, A is re-checked on 5 s doubling to 300 s with no cap; nothing connects, launches, is called or logged (Codex=%s)', async codexA => {
+    const h = makeConfigDirHarness({ codexA })
     await startThenHoldA(h)
     const cp = {
       lines: h.lines.length,
@@ -1061,8 +1126,8 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
     assertNoLeak(h.captured({ leftUp }))
   })
 
-  test('recovery: once it resolves, one cleared line, then Slack with the held credentials (the file is not re-read), then one launch that resumes A\'s row (no kill, delete or fresh spawn); A is up again', async () => {
-    const h = makeConfigDirHarness()
+  test.each([false, true])('recovery: once it resolves, one cleared line, then Slack with the held credentials (the file is not re-read), then one launch that resumes A\'s row (no kill, delete or fresh spawn); A is up again (Codex=%s)', async codexA => {
+    const h = makeConfigDirHarness({ codexA })
     await startThenHoldA(h)
     await h.conn.clock.runNext() // a failed re-check at 5 s
     endARow()
@@ -1156,8 +1221,8 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
     assertNoLeak(h.captured({ leftUp }))
   })
 
-  test('race fallback: the recovery launch\'s ladder finds the directory unresolvable again: the row is kept (no kill, delete, resume or fresh spawn), A is held again with its new connection closed; once it resolves the same row is resumed', async () => {
-    const h = makeConfigDirHarness()
+  test.each([false, true])('race fallback: the recovery launch\'s ladder finds the directory unresolvable again: the row is kept (no kill, delete, resume or fresh spawn), A is held again with its new connection closed; once it resolves the same row is resumed (Codex=%s)', async codexA => {
+    const h = makeConfigDirHarness({ codexA })
     await startThenHoldA(h)
     // The directory drops again between the re-check and the ladder's comparison of A's row.
     let dropAtGet = true
@@ -1198,8 +1263,8 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
     assertNoLeak(h.captured({ leftUp, launched }))
   })
 
-  test('cancel: cancel(A) during the hold leaves no timer; nothing is re-checked, connected or launched afterwards', async () => {
-    const h = makeConfigDirHarness()
+  test.each([false, true])('cancel: cancel(A) during the hold leaves no timer; nothing is re-checked, connected or launched afterwards (Codex=%s)', async codexA => {
+    const h = makeConfigDirHarness({ codexA })
     await startThenHoldA(h)
     const resolutions = aResolutions
     const slackSteps = h.slackSteps.length
@@ -1216,9 +1281,9 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
     assertNoLeak(h.captured({ leftUp }))
   })
 
-  test('A held, then dropped from the applied set: its next re-check probes nothing, schedules nothing and ends its retries with one line; A is never connected or launched; B unaffected', async () => {
+  test.each([false, true])('A held, then dropped from the applied set: its next re-check probes nothing, schedules nothing and ends its retries with one line; A is never connected or launched; B unaffected (Codex=%s)', async codexA => {
     let applied: Persona[] | undefined
-    const h = makeConfigDirHarness({ appliedPersonas: () => applied ?? cfg.personas })
+    const h = makeConfigDirHarness({ codexA, appliedPersonas: () => applied ?? cfg.personas })
     await startThenHoldA(h)
     const cp = { lines: h.lines.length, console: consoleLines.length, ad: ad.callCount(), resolutions: aResolutions, slackSteps: h.slackSteps.length }
 
@@ -1228,7 +1293,7 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
     expect(aResolutions).toBe(cp.resolutions)
     expect(h.conn.clock.pendingCount()).toBe(0)
     expect(h.lines.slice(cp.lines)).toEqual([
-      `[slack] persona ${renderPersonaRef(a.name, a.key)}: no longer applied — its claude_config_dir retry stops`,
+      configDirRetryStoppedLine(renderPersonaRef(a.name, a.key), settingKey()),
     ])
     expect(consoleLines.slice(cp.console)).toEqual([])
     // Its directory resolving later changes nothing.
@@ -1281,10 +1346,10 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
     assertNoLeak(h.captured({ started, leftUp }))
   })
 
-  test('a Slack launch queued behind an operation that holds A does nothing when its turn comes, though the directory resolved by then: no spawn without a connection; the recovery\'s own launch runs once, after the reconnect', async () => {
+  test.each([false, true])('a Slack launch queued behind an operation that holds A does nothing when its turn comes, though the directory resolved by then: no spawn without a connection; the recovery\'s own launch runs once, after the reconnect (Codex=%s)', async codexA => {
     const serializer = createPersonaSerializer()
     // A's first auth.test cannot reach Slack: retrying at the start pass, its retry due at 5 s.
-    const h = makeConfigDirHarness({ slack: { a: { authTest: [{ kind: 'network' }] } }, serialize: serializer.run })
+    const h = makeConfigDirHarness({ codexA, slack: { a: { authTest: [{ kind: 'network' }] } }, serialize: serializer.run })
     const started = await h.startPass()
     expect(started.perPersona.find((p) => p.key === a.key)).toMatchObject({ action: 'not-brought-up', outcome: 'retrying' })
     // An operation for A (a restart's relaunch) takes A's turn first and waits on a gate.
@@ -1373,8 +1438,8 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
   // Unresolvable before the Slack step: never connects
   // -------------------------------------------------------------------------
 
-  test('bring-up: A whose claude_config_dir is a symlink pointing to nothing never connects (no Slack step, no client) and is never launched; it ends retrying with this cause; B is launched; once the drive is back A connects, then is launched', async () => {
-    const h = makeConfigDirHarness()
+  test.each([false, true])('bring-up: A whose claude_config_dir is a symlink pointing to nothing never connects (no Slack step, no client) and is never launched; it ends retrying with this cause; B is launched; once the drive is back A connects, then is launched (Codex=%s)', async codexA => {
+    const h = makeConfigDirHarness({ codexA })
     rmSync(aTarget, { recursive: true })
 
     const result = await h.startPass()
@@ -1419,8 +1484,8 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
     assertNoLeak(h.captured({ result, leftUp }))
   })
 
-  test('directory retry: A with a missing working directory and a dangling claude_config_dir is checked for the latter only once its directory is back; held there with no connection; connects and is launched once both resolve', async () => {
-    const h = makeConfigDirHarness()
+  test.each([false, true])('directory retry: A with a missing working directory and a dangling claude_config_dir is checked for the latter only once its directory is back; held there with no connection; connects and is launched once both resolve (Codex=%s)', async codexA => {
+    const h = makeConfigDirHarness({ codexA })
     rmSync(a.working_directory, { recursive: true })
     rmSync(aTarget, { recursive: true })
 
@@ -1464,11 +1529,12 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
   // it takes the new file and opens nothing; its return connects with it
   // -------------------------------------------------------------------------
 
-  test.each<[string, StubSlackOptions['authTest']]>([
-    ['held while up', undefined],
-    ['held while retrying its bring-up for Slack', [{ kind: 'network' }]],
-  ])('credentials change %s: retrying with no connection; nothing opens and no swap hook runs; the new file is held; A returns on the new tokens once the directory resolves', async (_label, authTest) => {
-    const h = makeConfigDirHarness(authTest === undefined ? {} : { slack: { a: { authTest } } })
+  test.each<[string, StubSlackOptions['authTest'], boolean]>([
+    ['held while up', undefined, false],
+    ['held while retrying its bring-up for Slack', [{ kind: 'network' }], false],
+    ['Codex held while up', undefined, true],
+  ])('credentials change %s: retrying with no connection; nothing opens and no swap hook runs; the new file is held; A returns on the new tokens once the directory resolves', async (_label, authTest, codexA) => {
+    const h = makeConfigDirHarness({ codexA, ...(authTest === undefined ? {} : { slack: { a: { authTest } } }) })
     await h.startPass()
     failing.add(aDir)
     expect(await launchSession(a.key, cfg)).toBe('skipped')
@@ -1648,8 +1714,8 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
     assertNoLeak(h.captured({ result, swaps, hookCalls, leftUp }))
   })
 
-  test('a hold on a persona Slack had refused keeps the refusal: its connection is closed, and once the directory resolves one "stays broken" cleared line; no Slack step, no launch', async () => {
-    const h = makeConfigDirHarness()
+  test.each([false, true])('a hold on a persona Slack had refused keeps the refusal: its connection is closed, and once the directory resolves one "stays broken" cleared line; no Slack step, no launch (Codex=%s)', async codexA => {
+    const h = makeConfigDirHarness({ codexA })
     await h.startPass()
     // A's reopen is refused: broken by its credentials, its instance left running.
     const stubA = h.conn.slack.persona(a.key)
