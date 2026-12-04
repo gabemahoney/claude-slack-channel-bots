@@ -34,11 +34,12 @@
  * - Thread Memory lookups: the membership options with no SDK HTTP timeout,
  *   since the caller's bounded attempt aborts the signal at the lookup
  *   deadline.
- * - Long-lived Web API: `timeout: 30000`,
- *   `attachOriginalToWebAPIRequestError: false` and a redacting `logger`.
- *   `retryConfig` and `rejectRateLimitedCalls` stay unset, so the library's
- *   default retry policy (about ten retries over about 30 minutes) and its
- *   rate-limit handling stay as the server has them today.
+ * - Long-lived Web API: `timeout: 30000`, no original request on errors,
+ *   and a redacting logger. The retry hook stops coded transport/HTTP
+ *   failures for writes, whose outcome may be unknown. The public auth
+ *   watch supplies an async-local method scope so the four allowlisted
+ *   reads retain SDK retries. Unscoped calls use the safe write policy.
+ *   Rate-limit waits and their default retry budget remain enabled.
  *
  * The Web API clients' lines still reach the console as the library's own
  * logger writes them, but URL-like and token-like text is replaced first. At
@@ -83,10 +84,11 @@
  * SPDX-License-Identifier: MIT
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { inspect } from 'node:util'
 
 import { LogLevel, SocketModeClient, type Logger, type SocketModeOptions } from '@slack/socket-mode'
-import { WebClient, type WebClientOptions } from '@slack/web-api'
+import { WebClient, retryPolicies, type WebClientOptions } from '@slack/web-api'
 
 import type { Persona } from './config.ts'
 import { renderPersonaRef } from './persona-identity.ts'
@@ -419,20 +421,47 @@ export function socketModeClientOptions(
   }
 }
 
+// The SDK forwards retryConfig to p-retry unchanged, though its RetryOptions
+// declaration omits p-retry's public onFailedAttempt callback. Keep this
+// additive type local, and pin that passthrough with the real-SDK tests.
+export type PersonaSlackRetryConfig = NonNullable<WebClientOptions['retryConfig']> & {
+  onFailedAttempt(error: unknown): void
+}
+export type PersonaLongLivedWebClientOptions = WebClientOptions & {
+  retryConfig: PersonaSlackRetryConfig
+  rejectRateLimitedCalls: false
+}
+const readRetryScope = new AsyncLocalStorage<boolean>()
+const RETRYABLE_READ_METHODS: ReadonlySet<string> = new Set([
+  'conversations.history', 'conversations.info', 'conversations.replies', 'users.info',
+])
+
+/** Scope a public API invocation; nested writes never inherit a read's permission. */
+export function withSlackRetryMethod<T>(method: string, call: () => T): T {
+  return readRetryScope.run(RETRYABLE_READ_METHODS.has(method), call)
+}
+
+/** Abort unsafe retries by throwing the original coded error, never parsing text. */
+export function stopUnsafeSlackRetry(error: unknown): void {
+  if (readRetryScope.getStore() === true) return
+  const code = error !== null && typeof error === 'object' ? (error as { code?: unknown }).code : undefined
+  if (code === 'slack_webapi_request_error' || code === 'slack_webapi_http_error') throw error
+}
+
 /**
- * The options of a persona's long-lived Web API client: a 30 s per-attempt
- * timeout, no `original` on errors and a redacting logger
- * (`redactingSlackLogger`), plus `slackApiUrl` only when an override is
- * given. `retryConfig` and `rejectRateLimitedCalls` are deliberately unset
- * (the library's default retry policy and rate-limit handling apply). A fresh
- * object per call.
+ * A 30 s attempt timeout, redacted errors/logger and a fresh retry policy.
+ * Writes stop on transport/HTTP uncertainty; scoped reads retain the SDK
+ * budget. rejectRateLimitedCalls:false preserves Retry-After waits and
+ * resends (the SDK's post-wait signal is not a coded request/HTTP error).
  */
-export function longLivedWebClientOptions(slackApiUrl?: string): WebClientOptions {
+export function longLivedWebClientOptions(slackApiUrl?: string): PersonaLongLivedWebClientOptions {
   return {
+    ...slackApiUrlOption(slackApiUrl),
     timeout: PERSONA_WEB_API_REQUEST_TIMEOUT_MS,
     attachOriginalToWebAPIRequestError: false,
     logger: redactingSlackLogger(),
-    ...slackApiUrlOption(slackApiUrl),
+    rejectRateLimitedCalls: false,
+    retryConfig: { ...retryPolicies.tenRetriesInAboutThirtyMinutes, onFailedAttempt: stopUnsafeSlackRetry },
   }
 }
 

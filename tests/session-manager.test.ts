@@ -9871,103 +9871,185 @@ describe('persona notices', () => {
     assertNoLeak({ startupErrorsLog: readLog(), errLog: `${errLog}\n${retryErrLog}`, logs: h.logs }, 'spawn-failure-post platform')
   })
 
-  // [label, the post's failure, its Web API error code]
-  const LEAKY_POST_FAILURES: [string, WebApiOutcome, string][] = [
-    ['network', { kind: 'network' }, 'slack_webapi_request_error'],
-    ['http 503', { kind: 'http', status: 503 }, 'slack_webapi_http_error'],
+  /** Observe both public failure callbacks without changing their behavior. */
+  function noticeFailureCallbacks(h: NotifierHarness): string[] {
+    const callbacks: string[] = []
+    setSessionNotifier((key, text, options) => h.notifier.notify(key, text, {
+      ...options,
+      onPostFailure: failure => {
+        callbacks.push('onPostFailure')
+        options?.onPostFailure?.(failure)
+      },
+    }))
+    const deliver = h.hold.deliver
+    h.hold.deliver = (persona, client, notice) => deliver(persona, client, {
+      ...notice,
+      onAttemptFailed: (failure, info) => {
+        callbacks.push('onAttemptFailed')
+        notice.onAttemptFailed?.(failure, info)
+      },
+    })
+    return callbacks
+  }
+
+  function expectUnknownNoticeConsumed(h: NotifierHarness, callbacks: string[], startupLog: string, errLog: string): void {
+    expect(h.posts(NOTICE_KEY).map(post => post.channel)).toEqual([NOTICE_DEST])
+    expect(h.posts(OTHER_KEY)).toEqual([])
+    expect(callbacks).toEqual([])
+    expect(h.logs).toEqual([])
+    expect(errLog.split('\n').filter(line => line.startsWith('[slack] spawn-failure-post: '))).toEqual([])
+    // A failed startup launch still has its own spawn-failed entry; the
+    // uncertain notice must not create a spawn-failure-post entry.
+    expect(countStartupEntries(startupLog, 'spawn-failure-post')).toBe(0)
+    expect(h.hold.view(NOTICE_KEY)).toEqual({ held: false, heldNotices: 0, nextDueAt: undefined })
+    expect(h.clock.pending()).toEqual([])
+  }
+
+  // [label, the uncertain post's rejection]
+  const UNKNOWN_POST_FAILURES: [string, WebApiOutcome][] = [
+    ['network', { kind: 'network' }],
+    ['http 503', { kind: 'http', status: 503 }],
   ]
 
-  test.each(LEAKY_POST_FAILURES)(
-    'spawn-failure-post: a rejected (%s) startup spawn-failure post records exactly one token-free entry, not another after a failed retry',
-    async (_label, outcome, code) => {
+  test.each(UNKNOWN_POST_FAILURES)(
+    'spawn-failure-post: an unknown (%s) startup notice is consumed once without failure callbacks, logs or entries',
+    async (_label, outcome) => {
       const readLog = captureStartupErrors()
       installLaunchFailure()
       const cfg = makeNoticeConfig()
       const h = installNoticeNotifier(cfg, { post: [outcome, outcome], leakMarker: LEAK_SENTINEL })
+      const callbacks = noticeFailureCallbacks(h)
 
       const errLog = await withCapturedErr(async () => {
         await spawnForPersona(personaOf(cfg, NOTICE_KEY), cfg)
         await settleNotices()
-        expect(await h.clock.runNext()).toBe(1)
+        expect(await h.clock.runNext()).toBe(0)
+        await h.clock.advance(600_000)
+        await h.notifier.flush(NOTICE_KEY)
+        await settleNotices()
       })
 
-      expect(h.posts(NOTICE_KEY)).toHaveLength(2)
       const log = readLog()
-      expect(countStartupEntries(log, 'spawn-failure-post')).toBe(1)
-      // The cause is the describer's type, code and redacted message.
-      expect(log).toContain(`failed to post spawn failure for persona=${NOTICE_KEY} — Error code=${code} message="`)
-      expect(log).toContain(`(${REDACTED_SENTINEL_TAIL})"`)
+      expectUnknownNoticeConsumed(h, callbacks, log, errLog)
       assertNoLeak({ startupErrorsLog: log, errLog, logs: h.logs }, `spawn-failure-post ${_label}`)
     },
   )
 
-  test('spawn-failure-post: a held startup notice whose flushed post is rejected records no entry before the flush and exactly one token-free entry after it, not another after a failed retry', async () => {
+  test('spawn-failure-post: a held startup notice whose flushed post is unknown is consumed once without failure reporting', async () => {
     const readLog = captureStartupErrors()
     installLaunchFailure()
     const cfg = makeNoticeConfig()
     const h = installNoticeNotifier(cfg, { validated: false, post: [{ kind: 'network' }, { kind: 'network' }], leakMarker: LEAK_SENTINEL })
+    const callbacks = noticeFailureCallbacks(h)
 
     const errLog = await withCapturedErr(async () => {
       await spawnForPersona(personaOf(cfg, NOTICE_KEY), cfg)
       await settleNotices()
       expect(countStartupEntries(readLog(), 'spawn-failure-post')).toBe(0)
+      expect(h.posts(NOTICE_KEY)).toEqual([])
+      expect(callbacks).toEqual([])
 
       h.validate(NOTICE_KEY)
       await h.notifier.flush(NOTICE_KEY)
       await settleNotices()
-      expect(countStartupEntries(readLog(), 'spawn-failure-post')).toBe(1)
+      expect(countStartupEntries(readLog(), 'spawn-failure-post')).toBe(0)
 
-      expect(await h.clock.runNext()).toBe(1)
+      expect(await h.clock.runNext()).toBe(0)
+      await h.clock.advance(600_000)
+      await h.notifier.flush(NOTICE_KEY)
+      await settleNotices()
     })
 
-    expect(h.posts(NOTICE_KEY)).toHaveLength(2)
-    expect(countStartupEntries(readLog(), 'spawn-failure-post')).toBe(1)
+    expectUnknownNoticeConsumed(h, callbacks, readLog(), errLog)
     assertNoLeak({ startupErrorsLog: readLog(), errLog, logs: h.logs }, 'held spawn-failure-post')
   })
 
-  test('spawn-failure-post: a rejected restart-cap notice post records none and logs one token-free line, not another after a failed retry', async () => {
+  test('spawn-failure-post: an unknown restart-cap notice is consumed once without failure reporting', async () => {
     const readLog = captureStartupErrors()
     const cfg = makeNoticeConfig()
     const h = installNoticeNotifier(cfg, { post: [{ kind: 'network' }, { kind: 'network' }], leakMarker: LEAK_SENTINEL })
+    const callbacks = noticeFailureCallbacks(h)
 
     const errLog = await withCapturedErr(async () => {
       notifyRestartCapReached(NOTICE_KEY)
       await settleNotices()
-      expect(await h.clock.runNext()).toBe(1)
+      expect(await h.clock.runNext()).toBe(0)
+      await h.clock.advance(600_000)
+      await h.notifier.flush(NOTICE_KEY)
+      await settleNotices()
     })
 
-    expect(h.posts(NOTICE_KEY)).toHaveLength(2)
+    expectUnknownNoticeConsumed(h, callbacks, readLog(), errLog)
     expect(countStartupEntries(readLog(), 'spawn-failure-post')).toBe(0)
-    // Outside startup the failure is logged instead, once.
-    const lines = errLog.split('\n').filter((line) => line.startsWith('[slack] spawn-failure-post: '))
-    expect(lines).toHaveLength(1)
-    expect(lines[0]).toContain(`[slack] spawn-failure-post: failed to post spawn failure for persona=${NOTICE_KEY}`)
     assertNoLeak({ startupErrorsLog: readLog(), errLog, logs: h.logs }, 'restart-cap spawn-failure-post')
   })
 
-  test('spawn-failure-post: a rejected restart-path (launchSession) notice post records none and logs one token-free line, not another after a failed retry', async () => {
+  test('spawn-failure-post: an unknown restart-path (launchSession) notice is consumed once without failure reporting', async () => {
     const readLog = captureStartupErrors()
     installLaunchFailure()
     const cfg = makeNoticeConfig()
     const h = installNoticeNotifier(cfg, { post: [{ kind: 'network' }, { kind: 'network' }], leakMarker: LEAK_SENTINEL })
+    const callbacks = noticeFailureCallbacks(h)
 
     let launched: LaunchSessionResult | undefined
     const errLog = await withCapturedErr(async () => {
       launched = await launchSession(NOTICE_KEY, cfg)
       await settleNotices()
-      expect(await h.clock.runNext()).toBe(1)
+      expect(await h.clock.runNext()).toBe(0)
+      await h.clock.advance(600_000)
+      await h.notifier.flush(NOTICE_KEY)
+      await settleNotices()
     })
 
     expect(launched).toBe(false)
-    expect(h.posts(NOTICE_KEY).map((p) => p.channel)).toEqual([NOTICE_DEST, NOTICE_DEST])
+    expectUnknownNoticeConsumed(h, callbacks, readLog(), errLog)
     expect(h.posts(OTHER_KEY)).toHaveLength(0)
     // Non-startup: no startup-errors.log entry of any class.
     expect(readLog()).toBe('')
-    const lines = errLog.split('\n').filter((line) => line.startsWith('[slack] spawn-failure-post: '))
-    expect(lines).toHaveLength(1)
-    expect(lines[0]).toContain(`[slack] spawn-failure-post: failed to post spawn failure for persona=${NOTICE_KEY}`)
     assertNoLeak({ errLog, logs: h.logs }, 'launchSession spawn-failure-post')
   })
+
+  test.each(['held startup', 'restart cap', 'restart path'] as const)(
+    'spawn-failure-post: definite platform refusal for %s still reports once and retries', async surface => {
+      const readLog = captureStartupErrors(), cfg = makeNoticeConfig()
+      if (surface !== 'restart cap') installLaunchFailure()
+      const h = installNoticeNotifier(cfg, { validated: surface !== 'held startup',
+        post: [{ kind: 'platform', error: 'not_in_channel' }], leakMarker: LEAK_SENTINEL })
+      const callbacks = noticeFailureCallbacks(h)
+      const errLog = await withCapturedErr(async () => {
+        if (surface === 'restart cap') notifyRestartCapReached(NOTICE_KEY)
+        else if (surface === 'restart path') expect(await launchSession(NOTICE_KEY, cfg)).toBe(false)
+        else await spawnForPersona(personaOf(cfg, NOTICE_KEY), cfg)
+        await settleNotices()
+        if (surface === 'held startup') {
+          expect(h.posts(NOTICE_KEY)).toEqual([])
+          expect(callbacks).toEqual([])
+          expect(countStartupEntries(readLog(), 'spawn-failure-post')).toBe(0)
+          h.validate(NOTICE_KEY); await h.notifier.flush(NOTICE_KEY); await settleNotices()
+        }
+        expect(h.posts(NOTICE_KEY).map(post => post.channel)).toEqual([NOTICE_DEST])
+        expect(callbacks).toEqual(['onAttemptFailed', 'onPostFailure'])
+        expect(h.hold.view(NOTICE_KEY)).toEqual({ held: true, heldNotices: 1, nextDueAt: 5_000 })
+        expect(await h.clock.runNext()).toBe(1)
+        await settleNotices()
+      })
+      expect(h.posts(NOTICE_KEY).map(post => post.channel)).toEqual([NOTICE_DEST, NOTICE_DEST])
+      expect(new Set(h.posts(NOTICE_KEY).map(post => post.text)).size).toBe(1)
+      expect(h.posts(OTHER_KEY)).toEqual([])
+      expect(callbacks).toEqual(['onAttemptFailed', 'onPostFailure'])
+      expect(destinationFailedLines(h)).toHaveLength(2)
+      expect(countStartupEntries(readLog(), 'spawn-failure-post')).toBe(surface === 'held startup' ? 1 : 0)
+      if (surface === 'held startup') expect(readLog()).toContain(`(${REDACTED_SENTINEL_TAIL})"`)
+      else {
+        const lines = errLog.split('\n').filter(line => line.startsWith('[slack] spawn-failure-post: '))
+        expect(lines).toHaveLength(1)
+        expect(lines[0]).toContain(`(${REDACTED_SENTINEL_TAIL})"`)
+      }
+      expect(h.hold.view(NOTICE_KEY)).toEqual({ held: false, heldNotices: 0, nextDueAt: undefined })
+      expect(h.clock.pending()).toEqual([])
+      assertNoLeak({ startupErrorsLog: readLog(), errLog, logs: h.logs }, `platform spawn-failure-post ${surface}`)
+    },
+  )
 
   // The cause names what failed. Known thrown values (the sentinel inside a
   // fake token and a URL in the message, bare in `data`) make the expected

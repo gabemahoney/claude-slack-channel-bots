@@ -46,7 +46,7 @@ The `debug-slack-channel-bots` skill has an entry for every persona log class, e
 
 **A bot's channel delivery change has no result, or a pending or unresolved outcome** Retry with the same `attempt_id`, channel and value and `intent: retry`, never a new identifier. A *pending* or *unresolved* outcome keeps its identifier until storage repair or reviewed repair settles it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-bots-channel-delivery-change-has-no-result-or-a-pending-or-unresolved-outcome).
 
-**File attachment fails after a long wait** Each Slack request attempt, an upload included, is limited to 30 s, so an upload that needs longer fails only after about 30 minutes of retries. Send smaller files, or split a large attachment. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-file-attachment-fails-after-a-long-wait).
+**File attachment fails after a long wait** Each upload request attempt has a 30 s timeout; rate-limit waits can make the total wait longer. An upload with an unknown outcome may already be in Slack: check before resending. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-file-attachment-fails-after-a-long-wait).
 
 **Messages in a channel no persona is configured into are not delivered** Each such message logs an `unclaimed-channel` line naming the channel, and in open mode the reason. Assign a non-off shared channel choice and confirm it; open mode also requires a public or private channel that is not externally shared. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-messages-in-a-channel-no-persona-is-configured-into-are-not-delivered).
 

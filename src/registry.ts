@@ -85,7 +85,7 @@ import { describeSlackCallFailure, describeThrownValue, renderLogMessageText, sl
 import { DM_OPEN_SCOPE, MISSING_SCOPE_ERROR } from './persona-destination.ts'
 import { channelDeliverySetCause, formatPersonaDiagnostic, PERSONA_CHANNEL_DELIVERY_SET } from './persona-diagnostics.ts'
 import { isDryRun } from './tokens.ts'
-import { completionFiles, ownPostAnswerOfError, ownPostAnswerOfPost, type OwnPostAnswer, type OwnPostObserver, type OwnPostStart } from './own-post.ts'
+import { classifySlackWriteFailure, completionFiles, ownPostAnswerOfError, ownPostAnswerOfPost, type OwnPostAnswer, type OwnPostObserver, type OwnPostStart } from './own-post.ts'
 import { withFileCompletions } from './file-upload-observation.ts'
 
 export { SET_CHANNEL_DELIVERY_TOOL }
@@ -886,6 +886,16 @@ export interface ReplyPostedPrefix {
   uploaded: number
   files: number
 }
+export type ReplyUnknownPart = { kind: 'text'; index: number } | { kind: 'upload' }
+
+/** Confirmed prefixes survive uncertainty; a failed HTTP attempt may already exist in Slack. */
+export function replyOutcomeUnknownText(prefix: ReplyPostedPrefix, part: ReplyUnknownPart): string {
+  const attempted = part.kind === 'text' ? `text part ${part.index} of ${prefix.total}` : 'the unconfirmed file upload'
+  return `Tool "reply" stopped because the Slack outcome is unknown: ${attempted} may already be in Slack. ` +
+    `Confirmed: ${prefix.sent} of ${prefix.total} message(s) to ${prefix.where}${prefix.lastTs ? ` [ts: ${prefix.lastTs}]` : ''}` +
+    `${prefix.files > 0 ? `; ${prefix.uploaded} of ${prefix.files} file(s) uploaded` : ''}. ` +
+    'No remaining parts were sent. Check with fetch_messages before resending.'
+}
 /** The `reply` tool error after a later Slack call failed following confirmed posts. */
 export function replyPartialFailureText(prefix: ReplyPostedPrefix, reason?: string): string {
   return `Tool "reply" stopped after a partial post${reason ? ` (${reason})` : ''}: ` +
@@ -1614,6 +1624,9 @@ export function createSessionServer(
             try {
               deps.ownPosts?.end(op?.operation, ownPostAnswerOfError(err))
             } catch { /* join bookkeeping cannot stop the remaining parts */ }
+            if (classifySlackWriteFailure(err).kind === 'unknown') {
+              return toolError(replyOutcomeUnknownText(prefix(), { kind: 'text', index: sent + 1 }))
+            }
             if (sent === 0) throw err
             return partialFailure(err)
           }
@@ -1685,6 +1698,7 @@ export function createSessionServer(
             endRemaining(ownPostAnswerOfError(err))
             uploaded = Math.min(completed, files!.length)
             if (uploaded < files!.length) {
+              if (classifySlackWriteFailure(err).kind === 'unknown') return toolError(replyOutcomeUnknownText(prefix(), { kind: 'upload' }))
               if (sent === 0 && uploaded === 0) throw err
               return partialFailure(err)
             }

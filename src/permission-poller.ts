@@ -6,8 +6,12 @@
  * `permission_requests` plus undecided, still-open `unproven_requests`.
  * The pending map is keyed on a
  * composite of (instance_id, request_token) so concurrent open
- * requests on the same spawn each get their own Slack prompt without
- * colliding.
+ * requests on the same spawn do not collide. One logical request can have
+ * several Slack copies after an unknown post response; a click's complete
+ * channel/ts pair discovers that copy for shared verdict rendering.
+ * A late post response merges into that entry without replacing its copies
+ * or delivery/render state. Forget/teardown and reset invalidate pending
+ * registrations, so old asynchronous work cannot recreate forgotten state.
  *
  * Rows are mapped to personas by their `persona` label. A
  * persona's prompts go to its destination through that persona's own Web
@@ -23,7 +27,8 @@
  * destination change affects the next post. A `dm` refusal names the common
  * setting through the resolver (`destinationSettingFrom`). Each live entry records the
  * conversation the prompt was posted in (the `D…` ID for a DM) and the
- * posting persona; closing updates and clicks go there, whatever the
+ * posting persona, plus any context-discovered copies; closing updates and
+ * clicks use those original places, whatever the
  * persona's destination, DMs switch or channel mode is now (an
  * update is not a post; a prompt posted before a switch
  * change stays where it is and stays answerable). Outage state is keyed by
@@ -48,23 +53,28 @@
  *   3. Visit every permission_requests entry, then eligible unproven requests,
  *      deduplicated by composite key before posting. Every distinct candidate
  *      counts as seen; an already tracked candidate is not posted again.
- *      Else post a fresh Block Kit prompt to the persona's destination and
+ *      A decision already confirmed delivered needs no new prompt. Else
+ *      post a fresh Block Kit prompt to the persona's destination and
  *      register the live entry. The prompt shows the tool input cut to fit
  *      Slack's section-text limit (`SLACK_SECTION_TEXT_MAX`, the tool-name
  * header included), with a marker saying how much is shown. A
  *      persona whose client is unavailable, or whose `dm` destination is
  *      refused (DMs off or no contact), is logged once per open request and
  *      not tracked. A failed open or post is trailed and not tracked. A later
- *      tick retries all of these, except that a persona held by the
- *      destination hold (below) is not attempted until its retry is due, and
+ *      tick retries these, including an unknown prompt post (A2), except
+ *      that a persona held by a definite destination failure is
+ *      not attempted until its retry is due, and
  *      a message Slack rejects is not posted again as it is (below).
  * 4. Newly-closed reconciliation: for each live entry whose
  *      composite key was NOT observed this tick (excluding non-conforming
  *      spawns), call `get-permission`, render the verdict-distinct
- *      chat.update through the posting persona's client against that row's
- *      channel and messageTs, and drop the entry.
- *      `ErrPermissionRequestNotFound` → render generic deny + drop + no
- *      retry. Other transient errors → leave entry alive, retry next tick.
+ *      updates through the posting persona's client against its known
+ *      copies. Discovered-copy rendering failures retain the logical entry
+ *      for retry, with at most one AD read per request, not per copy.
+ *      Removed-persona discovered entries are dropped without a closure read.
+ *      Legacy singleton closure keeps its best-effort drop behavior.
+ *      `ErrPermissionRequestNotFound` renders generic deny under the same
+ *      copy policy. Other transient errors leave the entry alive.
  * Unknown `decision_reason` → fail-closed generic deny.
  *
  * One failure stays with its row or request: a throw while handling
@@ -89,7 +99,7 @@
  * warning goes through the destination hold (`persona-destination-hold.ts`,
  * shared with the notifier), which answers whether the persona may be
  * attempted now. When a post fails at the destination (`missing_scope` on the
- * DM open, `not_in_channel`, Slack unreachable, …) the persona is held: no
+ * DM open, `not_in_channel`, …) the persona is held: no
  * Slack call is made for it, and no `post_attempted` row decision emitted,
  * until its retry is due on the backoff, and the prompt stays
  * untracked, so a later tick derives it again. The hold logs one
@@ -104,6 +114,9 @@
  * that is logged and trailed once and nothing more is posted for the request
  * until it is no longer observed. Closing updates and clicks are never gated
  * (an update is not a post).
+ * Unknown writes do not start destination backoff: action prompts rederive
+ * while AD still needs an answer, but one-shot wedge warnings are consumed
+ * like server notices without a ts and are never reposted for uncertainty.
  *
  * A persona teardown: while the persona's teardown window is
  * open (the injected `teardownNotices`), its stuck-prompt warning is not
@@ -197,8 +210,10 @@ type ListedPermissionRow = ListRow & StateChangedAtWire
 // Live-permission state
 // ---------------------------------------------------------------------------
 
-/** State CSCB tracks for each open Slack permission prompt. */
+/** State CSCB tracks for one logical request and its known Slack copies. */
 export interface LivePermission {
+  /** A complete click revealed a Slack copy; keep failed copy rendering for reconciliation. */
+  reconcileCopies?: boolean
   /** Whether the fallback notice has already replaced this prompt. */
   relayFallbackShown?: boolean
   /** A recorded click verdict still awaiting the relay acknowledgement. */
@@ -213,7 +228,7 @@ export interface LivePermission {
   messageTs: string
   /** Retained for logging only; never used for routing/keying/encoding. */
   requestId: number
-  /** Set to true by the click handler once its final chat.update succeeds. */
+  /** True once the click handler's final updates succeeded on every known copy. */
   handled: boolean
 }
 
@@ -381,17 +396,16 @@ interface WedgeState {
   personaKey: string
   /** Consecutive ticks observed empty-in-check_permission. */
   emptyTicks: number
-  /** One-shot latch: true only once the warning has SUCCESSFULLY posted for
+  /** One-shot latch: true once the warning has posted or its outcome is unknown for
    * this episode, suppressing per-tick spam until the spawn recovers (dedupe shape:
    * in-memory first-occurrence, reset on recovery / daemon restart).
-   * F3: set only after a successful chat.postMessage, so a transient Slack
-   * failure retries on a later tick instead of permanently swallowing the
+   * F3: a definite failure retries on a later tick instead of swallowing the
    * episode's one warning. */
   warningFired: boolean
   /**
    * F3 — throttle for warning-post RETRIES while the latch is unset (the
    * post keeps failing). Once the tick threshold is crossed we attempt a post;
-   * on failure `warningFired` stays false so we retry, but attempting every
+   * on definite failure `warningFired` stays false so we retry, but attempting every
    * tick would hammer Slack (intervals go as low as 200 ms). This records the
    * `emptyTicks` value at the last attempt so we back off to at most one retry
    * per `WEDGE_WARN_RETRY_TICKS`-worth of ticks. The `ok:false` trail event is
@@ -525,11 +539,66 @@ export function getLivePermission(
   return livePermissions.get(makeCompositeKey(instanceId, requestToken))
 }
 
-/** Mark the entry as handled — call from the click handler after its chat.update succeeds. */
+export interface PermissionPromptCopy {
+  channelId: string
+  messageTs: string
+  handled: boolean
+  relayFallbackShown?: boolean
+}
+// Copies belong to the live entry, so dropping/resetting/forgetting that
+// entry discards them without a separate lifecycle or per-copy AD query.
+const promptCopies = new WeakMap<LivePermission, PermissionPromptCopy[]>()
+
+// Forget/teardown and reset invalidate asynchronous registrations even when
+// no live entry existed yet. Unique tokens prevent a later life reusing one.
+const promptRegistrationGenerations = new Map<string, object>()
+
+/** Capture the persona's current permission-state lifetime before an await. */
+export function permissionPromptRegistrationGuard(personaKey: string): () => boolean {
+  let generation = promptRegistrationGenerations.get(personaKey)
+  if (!generation) {
+    generation = {}
+    promptRegistrationGenerations.set(personaKey, generation)
+  }
+  return () => promptRegistrationGenerations.get(personaKey) === generation
+}
+
+export function permissionPromptCopies(entry: LivePermission): PermissionPromptCopy[] {
+  let copies = promptCopies.get(entry)
+  if (!copies) {
+    copies = [{ channelId: entry.channelId, messageTs: entry.messageTs, handled: entry.handled,
+      relayFallbackShown: entry.relayFallbackShown }]
+    promptCopies.set(entry, copies)
+  }
+  return copies
+}
+
+/** A trusted click or late confirmed post supplies another copy's exact place. */
+export function rememberPermissionPromptCopy(instanceId: string, requestToken: string, personaKey: string,
+  target: { channelId: string; messageTs: string }): LivePermission {
+  const key = makeCompositeKey(instanceId, requestToken)
+  let entry = livePermissions.get(key)
+  if (!entry) {
+    // A click carries no numeric request id; that field is logging-only.
+    entry = { instanceId, requestToken, personaKey, ...target, requestId: 0, handled: false }
+    livePermissions.set(key, entry)
+  }
+  entry.reconcileCopies = true
+  const copies = permissionPromptCopies(entry)
+  if (!copies.some(copy => copy.channelId === target.channelId && copy.messageTs === target.messageTs)) {
+    copies.push({ ...target, handled: false })
+    entry.handled = false
+    entry.relayFallbackShown = false
+  }
+  return entry
+}
+
+/** Mark the entry and all its known copies handled together (legacy adapter). */
 export function markHandled(instanceId: string, requestToken: string): boolean {
   const entry = livePermissions.get(makeCompositeKey(instanceId, requestToken))
   if (!entry) return false
   entry.handled = true
+  for (const copy of permissionPromptCopies(entry)) copy.handled = true
   return true
 }
 
@@ -550,9 +619,11 @@ export function dropPermission(instanceId: string, requestToken: string): void {
  * stuck-prompt state and its not-up skip episode. Makes no Slack call and
  * renders no closing update: the posted prompts stay as they are, and a later
  * tick has nothing of the persona's to reconcile. No other persona's state changes; no trail event. Logs one line
- * when tracked prompts were dropped. Returns how many were.
+ * when tracked prompts were dropped. Invalidates pending click/post
+ * registration even when no prompt was tracked. Returns how many were.
  */
 export function forgetPersonaPrompts(key: string): number {
+  promptRegistrationGenerations.delete(key)
   const instanceId = personaInstanceId(key)
   const ownedBy = (personaKey: string, rowInstanceId: string) =>
     personaKey === key || rowInstanceId === instanceId
@@ -591,6 +662,7 @@ export function _resetPollerState(): void {
     else clearInterval(pollerHandle)
   }
   livePermissions.clear()
+  promptRegistrationGenerations.clear()
   listedObservations.clear()
   unpostedPrompts.clear()
   payloadRejections.clear()
@@ -943,8 +1015,11 @@ function writeWedgeWarningInTeardown(deps: PollerDeps, persona: Persona, instanc
  * persona's destination (its channel, or its DM, opened if needed) as one
  * top-level message (no thread_ts) through the persona's client, as the
  * destination hold's `attempt` (which the caller obtained and releases).
- * `text` is the warning, built before the attempt was begun. Returns true only
- * when the post succeeds, so the latch may be set. A client that is
+ * `text` is the warning, built before the attempt was begun. Returns true
+ * for a confirmed or unknown post, consuming its one-shot attempt. Only
+ * confirmation emits ok:true. The private callback latches either terminal
+ * attempt before its trail emission, so a diagnostic failure cannot repost it.
+ * A client that is
  * unavailable, or a `dm` destination the resolver refuses, counts as a failed post (false) with no Slack call and no trail
  * event, so the retry throttle governs the next attempt. Every actual attempt
  * emits `cscb.poller.wedge_detected` with `channel` equal to the conversation
@@ -985,6 +1060,15 @@ async function postWedgeWarning(
     })
     return true
   }
+  if (result.outcome === 'unknown') {
+    // A wedge warning is a one-shot server notice, not an A2 button prompt.
+    // Latch the terminal attempt before diagnostics can throw; this does not
+    // confirm a Slack post or invoke the destination's onPosted callback.
+    onPosted?.()
+    emit({ event: 'cscb.poller.wedge_detected', instance_id: instanceId, channel: result.channelId,
+      text, ok: false, error: result.code })
+    return true
+  }
   // convention: failures land in BOTH server.log and the trail JSONL.
   // A destination failure reaches server.log as the hold's episode line.
   if (!isDestinationFailure(result)) {
@@ -1012,10 +1096,8 @@ async function postWedgeWarning(
  * per-spawn consecutive-empty-tick counter; when it crosses the K threshold
  * (`wedgeTripTicks`) for the first time this episode, logs, and sends the
  * one-shot warning to the persona's destination. The `warningFired` latch
- * suppresses per-tick spam thereafter (the operator-hostile behavior
- * documents) — but F3: it latches ONLY after a successful post, so a
- * transient chat.postMessage failure retries on a later tick instead of
- * permanently swallowing the episode's one warning. Retries are throttled to
+ * suppresses per-tick spam after a confirmed or unknown post. A definite
+ * failure leaves it unset, permitting a later retry. Retries are throttled to
  * one per {@link wedgeWarnRetryTicks} so a Slack outage cannot storm the API
  * at a 200 ms interval. A retry is also attempted only when the destination
  * hold allows: while the persona is held nothing is attempted
@@ -1037,7 +1119,7 @@ async function observeWedgeCandidate(
   state.emptyTicks++
   if (state.emptyTicks < k || state.warningFired) return
 
-  // Threshold crossed and not yet successfully warned. Throttle retries: only
+  // Threshold crossed with no terminal warning attempt. Throttle retries: only
   // (re)attempt if this is the first attempt (lastWarnAttemptTicks === 0) or
   // enough ticks have elapsed since the last failed attempt.
   const retryEvery = wedgeWarnRetryTicks(deps.intervalMs)
@@ -1064,10 +1146,8 @@ async function observeWedgeCandidate(
       deps,
       `[slack] permission-poller: spawn ${instanceId} for ${renderPersonaRef(persona.name, persona.key)} wedged in check_permission with zero open rows for ${state.emptyTicks} ticks (~${Math.round((state.emptyTicks * deps.intervalMs) / 1000)}s) — sending one-shot warning`,
     )
-    // F3: latch only on success, at the success response, so a later
-    // trail, log or join bookkeeping fault cannot hide it; a failed post leaves
-    // warningFired false so a subsequent tick retries and exactly one
-    // message lands on recovery.
+    // A confirmed or unknown warning consumes its one-shot attempt. Definite
+    // refusal leaves the latch clear so a later eligible tick can retry.
     const latch = () => { state.warningFired = true }
     const warned = await postWedgeWarning(deps, attempt, instanceId, persona, text, latch)
     if (warned) latch()
@@ -1344,6 +1424,13 @@ async function runTick(deps: PollerDeps): Promise<void> {
     // avoids mutating the map while iterating it.
     const closedEntries: LivePermission[] = []
     for (const [key, entry] of livePermissions) {
+      // Discovered copies require reconciliation only while their persona
+      // remains applied. Never retain an unrenderable removed-persona orphan.
+      // Legacy singleton rows keep their existing not-applied protection.
+      if (entry.reconcileCopies && !deps.getPersona(entry.personaKey)) {
+        dropPermission(entry.instanceId, entry.requestToken)
+        continue
+      }
       if (seenComposite.has(key) && !entry.awaitingDelivery) continue
       if (nonConformingInstanceIds.has(entry.instanceId)) continue
       if (isHeld(entry.personaKey)) continue
@@ -1355,12 +1442,14 @@ async function runTick(deps: PollerDeps): Promise<void> {
       // a throw while closing this entry is its own: the entry is kept
       // (tried again next tick) and the other closed entries go on.
       try {
+        if (!isCurrentPermission(deps, entry)) continue
         let info: GetPermissionResult
         try {
           info = await withOutageDetection(entry.personaKey, undefined, 'get-permission', () =>
             getPermission(client, { request_token: entry.requestToken })
           )
         } catch (err) {
+          if (!isCurrentPermission(deps, entry)) continue
           if (isAdErrorInstance(err, ErrSystemInstallDisappeared) || classifyAdError(err).errorClass === AD_ERROR_CLASS_ENVIRONMENT) {
             // Outage flag raised; skip per-event log.
             continue
@@ -1368,8 +1457,8 @@ async function runTick(deps: PollerDeps): Promise<void> {
           if (isErrPermissionRequestNotFound(err)) {
             logViaDeps(deps, `[slack] permission-poller: get-permission not-found for ${entry.instanceId} token=${entry.requestToken} — generic deny + drop`)
             emitRowDecision(deps, 'not_found_generic_deny', entry.instanceId, entry.requestToken)
-            await renderClosureUpdate(deps, entry, 'not_found')
-            dropPermission(entry.instanceId, entry.requestToken)
+            const rendered = await renderClosureUpdate(deps, entry, 'not_found')
+            if (isCurrentPermission(deps, entry) && (rendered || !entry.reconcileCopies)) dropPermission(entry.instanceId, entry.requestToken)
             continue
           }
           logViaDeps(deps, `[slack] permission-poller: get-permission failed for ${entry.instanceId} token=${entry.requestToken}: ${describeAgentDirectorFailure(err)}`)
@@ -1378,6 +1467,7 @@ async function runTick(deps: PollerDeps): Promise<void> {
           continue
         }
 
+        if (!isCurrentPermission(deps, entry)) continue
         // A recorded verdict does not prove delivery. Keep polling until AD
         // confirms it or reports the request fell back to its pane.
         if (info.delivery === 'not_confirmed') continue
@@ -1392,9 +1482,10 @@ async function runTick(deps: PollerDeps): Promise<void> {
           logViaDeps(deps, `[slack] permission-poller: unknown verdict for ${entry.instanceId} token=${entry.requestToken} decision=${info.decision} decision_reason=${String(info.decision_reason)} — fail-closed generic deny`)
         }
         emitRowDecision(deps, 'reconciled_closed', entry.instanceId, entry.requestToken)
-        await renderClosureUpdate(deps, entry, verdict)
-        dropPermission(entry.instanceId, entry.requestToken)
+        const rendered = await renderClosureUpdate(deps, entry, verdict)
+        if (isCurrentPermission(deps, entry) && (rendered || !entry.reconcileCopies)) dropPermission(entry.instanceId, entry.requestToken)
       } catch (err) {
+        if (!isCurrentPermission(deps, entry)) continue
         logFailureOnce(
           deps,
           failedClosings,
@@ -1561,6 +1652,10 @@ async function dispatchPermissionPrompt(
   permission: PermissionRequestRow,
   compositeKey: string,
 ): Promise<void> {
+  // AD can still include a decided request in its original projection.
+  // Unknown earlier posts may have no live entry, but confirmed delivery
+  // is not permission to derive another copy. Pending delivery is unchanged.
+  if (permission.decision !== null && permission.delivery === 'delivered') return
   const rejection = payloadRejections.get(compositeKey)
   if (rejection?.stage === 'skipped' || postedWithoutTs.has(compositeKey)) return
   const ref = renderPersonaRef(persona.name, persona.key)
@@ -1698,7 +1793,9 @@ function buildFallbackPromptMessage(row: ListRow, permission: PermissionRequestR
  * prompt's ends its posting; so each is logged once per request. A refusal
  * (logged by the resolver) makes no Slack call and emits nothing. A posted
  * prompt is registered before its trail event is emitted, so a throwing
- * emitter cannot leave it untracked and posted again.
+ * emitter cannot leave it untracked and posted again. A click's concurrent
+ * registration is merged, preserving its copies and pending delivery state;
+ * a response from a forgotten permission lifetime cannot register anything.
  */
 async function postPermissionPrompt(
   deps: PollerDeps,
@@ -1712,11 +1809,22 @@ async function postPermissionPrompt(
   const { text, blocks } = prompt
   const emit = deps.emitTrail ?? defaultEmitTrail
   const compositeKey = makeCompositeKey(row.instance_id, permission.request_token)
+  // A configuration swap alone retains the legacy returned singleton;
+  // actual forget/teardown or reset invalidates this registration.
+  const isCurrent = permissionPromptRegistrationGuard(persona.key)
+  let registered = false
   // Registered at the success response despite join bookkeeping faults and
   // before hold or trail bookkeeping, so a posted prompt stays answerable and is never posted again.
   const register = (posted: DestinationPosted) => {
+    if (!isCurrent()) return
+    registered = true
     if (posted.ts) {
-      livePermissions.set(compositeKey, {
+      if (livePermissions.has(compositeKey)) {
+        // A click may have registered the lost original while this post was
+        // in flight. Preserve its copy/render/delivery state and add this ts.
+        rememberPermissionPromptCopy(row.instance_id, permission.request_token, persona.key,
+          { channelId: posted.channelId, messageTs: posted.ts })
+      } else livePermissions.set(compositeKey, {
         instanceId: row.instance_id,
         requestToken: permission.request_token,
         personaKey: persona.key,
@@ -1734,14 +1842,13 @@ async function postPermissionPrompt(
     failedRequests.delete(compositeKey)
   }
   const result = await attempt.post(persona, web, { text, blocks }, { surface: 'prompt', onPosted: register })
+  if (!isCurrent()) return
   if (result.outcome === 'refused' || result.outcome === 'cancelled') return
-  if (result.outcome === 'failed') {
-    // failures land in BOTH server.log (real-time visibility) AND the
-    // trail JSONL (after-the-fact debugging). Success paths stay trail-only,
-    // preserving the asymmetric-behavior fix. A destination failure
-    // reaches server.log as the hold's episode line, so a
-    // held persona's retries don't log one line each.
-    if (!isDestinationFailure(result)) {
+  if (result.outcome === 'failed' || result.outcome === 'unknown') {
+    // Definite failures reach the hold's episode log or the payload log
+    // below, plus the trail. Unknown attempts are trail-only and remain
+    // eligible under A2, without claiming a destination failure or a ts.
+    if (result.outcome === 'failed' && !isDestinationFailure(result)) {
       // a payload error fails the same way however often the message
       // is posted, so it is never posted again. Recorded before the line, so a
       // throwing logger cannot bring the message back next tick.
@@ -1773,7 +1880,7 @@ async function postPermissionPrompt(
   const channelId = result.channelId
   const messageTs = result.ts
   // A resolver that did not run the callback still registers before the trail event.
-  if (!livePermissions.has(compositeKey) && !postedWithoutTs.has(compositeKey)) register(result)
+  if (!registered) register(result)
   // emit on success (and on the no-ts edge case below) with the
   // Slack-returned ts. Full text + blocks pass through verbatim.
   emit({
@@ -1869,19 +1976,46 @@ function buildVerdictRendering(tag: VerdictTag): { text: string; blocks: unknown
   }
 }
 
+/** A forgotten/replaced entry cannot render or drop a later life's state. */
+function isCurrentPermission(deps: PollerDeps, entry: LivePermission): boolean {
+  return livePermissions.get(makeCompositeKey(entry.instanceId, entry.requestToken)) === entry &&
+    (!entry.reconcileCopies || deps.getPersona(entry.personaKey) !== undefined)
+}
+
 /**
- * Issue exactly one `chat.update` carrying the verdict-distinct rendering
- * against this entry's messageTs, through the client of the persona that
- * posted it: a prompt stays where it was posted. The destination is never
- * resolved again and the DMs switch is not read: a DM prompt is updated in
- * its `D…` conversation even after DMs were turned off (an
- * update is not a post), and no `conversations.open` is made. Sibling-independent by
- * construction: the call only ever names `entry.channelId` +
- * `entry.messageTs`. When that persona's client is unavailable, one
- * line is logged and no update is made (the caller still drops the entry:
- * agent-director has already closed the request).
+ * Fan one AD verdict out to the request's known Slack copies, through its
+ * original persona and conversations. No destination resolution, DM switch
+ * read or open is needed. Failed discovered-copy rendering is retained for
+ * a later tick; the legacy singleton path remains best effort. Successful
+ * copies are not repeated while a sibling copy waits for its rendering.
  */
 async function renderClosureUpdate(
+  deps: PollerDeps,
+  entry: LivePermission,
+  tag: VerdictTag,
+): Promise<boolean> {
+  // One AD result fans out to every known Slack copy. Legacy single-message
+  // closure remains best effort; discovered copies retain failed rendering.
+  const copies = permissionPromptCopies(entry)
+  let complete = true
+  for (const copy of copies) {
+    if (!isCurrentPermission(deps, entry)) return false
+    if (tag === 'relay_fallen_back' && copy.relayFallbackShown) continue
+    if (tag !== 'relay_fallen_back' && entry.reconcileCopies && copy.handled) continue
+    const ok = await renderClosureCopy(deps, { ...entry, ...copy }, tag)
+    if (!isCurrentPermission(deps, entry)) return false
+    if (ok) {
+      if (tag === 'relay_fallen_back') copy.relayFallbackShown = true
+      else copy.handled = true
+    }
+    if (!ok) complete = false
+  }
+  if (tag !== 'relay_fallen_back') entry.handled = copies.every(copy => copy.handled)
+  return complete
+}
+
+/** Render one copy without resolving the persona's current destination. */
+async function renderClosureCopy(
   deps: PollerDeps,
   entry: LivePermission,
   tag: VerdictTag,

@@ -45,16 +45,20 @@
  *   once unless the persona is held. For a `dm` destination the DM is opened
  *   (or taken from the resolver's cache) at the attempt, so a notice held
  *   before validation opens it only when flushed after, never before. When
- *   the post fails at the destination (the open or the post refused, Slack
- * unreachable) the hold keeps the notice and retries it on the
+ *   the destination has a definite failure (including a failed DM open or a
+ *   refused post) the hold keeps the notice and retries it on the
  *   backoff, logging one `persona-destination-failed` line per episode, not
- *   one per notice or attempt; the notice is never lost to it. A post that
+ *   one per notice or attempt. A post that
  *   fails for the message itself (`invalid_blocks`, `msg_too_long`, …) is
  *   logged here token-safely and dropped: the log line carries the error
  *   type/code, its message through `redactSlackLogText` (URL-like and
  *   token-like text replaced, one line, capped) and, when it is a short
- *   identifier, Slack's platform reason. Either way the caller's failure
- *   callback runs once, at the notice's first failed attempt. A `dm` destination the
+ *   identifier, Slack's platform reason. Either definite failure path runs
+ *   the caller's failure callback once, at the notice's first failed attempt.
+ *   An unknown post outcome is consumed once without backoff or a failure
+ *   callback; original-place tracking retains the conversation without a ts.
+ *   The permission poller's A2 action prompts have their separate retry
+ *   contract in the hold; they are not notices raised here. A `dm` destination the
  *   resolver refuses (DMs off or no contact, which the loader rejects) is
  *   logged by the resolver and not posted.
  *

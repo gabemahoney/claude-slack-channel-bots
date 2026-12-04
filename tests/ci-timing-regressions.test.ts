@@ -42,8 +42,8 @@ import { buildThreadMemoryChangedWhileStoppedLine } from '../src/thread-memory-r
 import { THREAD_MEMORY_CHANGED_WHILE_STOPPED, THREAD_MEMORY_JOINS_LOST, UNCLAIMED_CHANNEL, fungibleUnclaimedChannelCause, formatPersonaDiagnostic } from '../src/persona-diagnostics.ts'
 import { MEMBERSHIP_REQUEST_TIMEOUT_MS, MEMBERSHIP_ATTEMPT_TIMEOUT_MS, MEMBERSHIP_RETRY_MAX_MS, MEMBERSHIP_PAGE_LIMIT, membershipRetryDelay } from '../src/channel-membership-retry.ts'
 import { startSlackStub, type StubAnswers } from './integration/fixtures/slack-stub-server.ts'
-import { WebClient } from '@slack/web-api'
-import { longLivedWebClientOptions, PERSONA_WEB_API_REQUEST_TIMEOUT_MS } from '../src/persona-slack-clients.ts'
+import { WebClient, retryPolicies } from '@slack/web-api'
+import { longLivedWebClientOptions, PERSONA_WEB_API_REQUEST_TIMEOUT_MS, stopUnsafeSlackRetry } from '../src/persona-slack-clients.ts'
 import { judgeOwnPostLookup } from '../src/own-post-lookup.ts'
 import { outputDuringAsync } from './test-helpers/slack-logger-probes.ts'
 import { MEMBERSHIP_INVENTORY_INCOMPLETE, MEMBERSHIP_INVENTORY_COMPLETE, membershipScanDiagnostic } from '../src/channel-membership-scan.ts'
@@ -1913,12 +1913,14 @@ describe('SR-8 additional cases (synthetic evidence only)', () => {
   // scenario.sh's real control helpers; pending_post's other steps are
   // stand-ins. The real stub answers a real Web client with the production
   // long-lived options, only its per-attempt timeout and retry spacing
-  // shortened (one retry): the library retries a timed-out attempt as a new
-  // chat.postMessage, as it does after PERSONA_WEB_API_REQUEST_TIMEOUT_MS.
+  // shortened. Keep the production hook and retry budget: a timed-out or
+  // HTTP-error write stops after one attempt. A response arriving inside
+  // the same per-attempt timeout still confirms the original post.
   test.each([[true, ''], [false, ''], [true, '100']] as const)(
-    'recovery lose_post holds the Web client\'s retry of a lost post unperformed, so only the first attempt can settle it: performed=%p delay=%p', async (performed, delay) => {
+    'recovery lose_post settles within one Web client attempt without resending a lost post: performed=%p delay=%p', async (performed, delay) => {
       const options = longLivedWebClientOptions()
-      expect([options.timeout, 'retryConfig' in options]).toEqual([PERSONA_WEB_API_REQUEST_TIMEOUT_MS, false])
+      expect([options.timeout, 'retryConfig' in options]).toEqual([PERSONA_WEB_API_REQUEST_TIMEOUT_MS, true])
+      expect(options.retryConfig).toEqual({ ...retryPolicies.tenRetriesInAboutThirtyMinutes, onFailedAttempt: stopUnsafeSlackRetry })
       const channel = 'C0LOSTPOST01', stamp = '{"incarnation":"i1","threadHybridSince":"t1"}'
       const built = shell([
         'require_ci_image() { :; }', '_scenario_scratch_file() { :; }', '_scenario_stub_control_http() { :; }', 'write_file() { cat > "$1"; }',
@@ -1940,14 +1942,15 @@ describe('SR-8 additional cases (synthetic evidence only)', () => {
       const captured: unknown[] = []
       try { const stub = startSlackStub({ recordPath, control: JSON.parse(built.stdout) }); try {
         const web = new WebClient(fakeToken(BOT_TOKEN_PREFIX, 'lostp'),
-          { ...longLivedWebClientOptions(stub.apiUrl), timeout: 300, retryConfig: { retries: 1, minTimeout: 10, maxTimeout: 10 } })
+          { ...options, slackApiUrl: stub.apiUrl, timeout: 300,
+            retryConfig: { ...options.retryConfig, minTimeout: 10, maxTimeout: 10, randomize: false } })
         let answer: unknown
         const output = await outputDuringAsync(async () => {
           answer = await web.chat.postMessage({ channel, text: 'lost post' }).then(r => ({ ok: r.ok, ts: r.ts }), (e: Error) => { captured.push(e); return { error: e.message } })
         })
         captured.push(answer, output)
-        // One library warning per timed-out attempt, so the scan sees real output.
-        expect(output.filter(call => JSON.stringify(call.args).includes('http request failed'))).toHaveLength(delay ? 0 : 2)
+        // One warning for the single timed-out attempt; no second SDK request.
+        expect(output.filter(call => JSON.stringify(call.args).includes('http request failed'))).toHaveLength(delay ? 0 : 1)
         const posts = readFileSync(recordPath, 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(r => r.method === 'chat.postMessage')
         const history = await fetch(`${stub.apiUrl}conversations.history`, { method: 'POST', body: new URLSearchParams({ channel }),
           headers: { Authorization: `Bearer ${fakeToken(BOT_TOKEN_PREFIX, 'reader')}`, 'Content-Type': 'application/x-www-form-urlencoded' } }).then(r => r.json())
@@ -1958,8 +1961,8 @@ describe('SR-8 additional cases (synthetic evidence only)', () => {
           expect(posts.map(r => [r.event, r.outcome ?? r.answer, r.performed ?? null])).toEqual([['fault', 'lost', true], ['api', 'ok', null]])
           expect(answer).toEqual({ ok: true, ts: first.response_ts })
         } else {
-          // Each attempt times out unanswered: the retry is held and never performed.
-          expect(posts.map(r => [r.event, r.fault_index, r.outcome, r.performed])).toEqual([['fault', 0, 'lost', performed], ['fault', 1, 'lost', false]])
+          // The one attempt times out unanswered; the production hook prevents a resend.
+          expect(posts.map(r => [r.event, r.fault_index, r.outcome, r.performed])).toEqual([['fault', 0, 'lost', performed]])
           expect(answer).toEqual({ error: expect.stringContaining('timeout of 300ms exceeded') })
         }
         expect(history.messages.map((m: { ts: string }) => m.ts)).toEqual(performed ? [first.response_ts] : [])

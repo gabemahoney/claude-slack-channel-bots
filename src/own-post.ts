@@ -122,17 +122,25 @@ declare const operationBrand: unique symbol
 export interface OwnPostOperation { readonly [operationBrand]: true }
 export interface OwnPostStart { operation: OwnPostOperation; ready?: Promise<void> }
 
-/** Errors that Slack answered are failures; transport uncertainty is not. */
-export function ownPostAnswerOfError(error: unknown): OwnPostAnswer {
-  const reason = slackPlatformReason(error)
-  if (reason) return { kind: 'failed', code: reason }
+export type SlackWriteFailure = { kind: 'failed'; code: string } | { kind: 'unknown' }
+
+/** One shared write classification: only a structured Slack refusal proves failure. */
+export function classifySlackWriteFailure(error: unknown): SlackWriteFailure {
   try {
+    const reason = slackPlatformReason(error)
+    if (reason) return { kind: 'failed', code: reason }
     if (object(error) && error['code'] === 'slack_webapi_rate_limited_error') return { kind: 'failed', code: 'ratelimited' }
     if (object(error) && (error['code'] === 'slack_webapi_platform_error' || (object(error['data']) && typeof error['data']['error'] === 'string'))) {
       return { kind: 'failed', code: 'slack_error' }
     }
   } catch { /* malformed external errors supply no evidence */ }
-  return { kind: 'no-answer' }
+  return { kind: 'unknown' }
+}
+
+/** Errors that Slack answered are failures; transport uncertainty is not. */
+export function ownPostAnswerOfError(error: unknown): OwnPostAnswer {
+  const failure = classifySlackWriteFailure(error)
+  return failure.kind === 'failed' ? failure : { kind: 'no-answer' }
 }
 /** Read only Slack's returned timestamp and the posted message's thread root. */
 export function ownPostAnswerOfPost(channel: string, response: unknown): OwnPostAnswer {

@@ -253,6 +253,96 @@ function onlyTimerDelay(): number {
 // One episode per cause
 // ---------------------------------------------------------------------------
 
+describe('b.sh3 unknown notices are consumed', () => {
+  test.each(['timeout', 'http'] as const)('an immediate %s is never replayed by retry time or a later success', async kind => {
+    stub(C).script.post.push(kind === 'http' ? { kind: 'http', status: 500 } : { kind: 'timeout' })
+    await deliver(C, 'uncertain')
+    // Advance before checking bookkeeping: this fails on the actual baseline resend.
+    await clock.advance(600_000)
+    await deliver(C, 'fresh')
+    await deliver(E, 'other persona')
+    await clock.advance(600_000)
+    expect(postedTexts(C)).toEqual(['uncertain', 'fresh'])
+    expect(postedTexts(E)).toEqual(['other persona'])
+    expect(failures).toEqual([])
+    expect(startLines()).toEqual([])
+    expect(clearedLines()).toEqual([])
+    expect(hold.view(C.key)).toEqual({ held: false, heldNotices: 0, nextDueAt: undefined })
+    expect(clock.pending()).toEqual([])
+  })
+
+  test('a drain-head unknown is removed and the next FIFO notice can confirm recovery', async () => {
+    stub(C).script.post.push({ kind: 'platform', error: 'not_in_channel' })
+    await deliver(C, 'head')
+    await deliver(C, 'tail')
+    const tail = makeDeferredWebApiCall()
+    stub(C).script.post.push({ kind: 'network' }, tail.outcome)
+    await clock.runNext()
+    expect(clearedLines()).toEqual([])
+    tail.settle(); await clock.flush()
+    await clock.advance(600_000)
+    expect(postedTexts(C)).toEqual(['head', 'head', 'tail'])
+    expect(failures).toEqual([{ notice: 'head', step: 'chat.postMessage', code: 'not_in_channel', first: true, held: true }])
+    expect(startLines()).toHaveLength(1)
+    expect(clearedLines()).toHaveLength(1)
+    expect(hold.view(C.key)).toEqual({ held: false, heldNotices: 0, nextDueAt: undefined })
+    expect(ownPosts.calls.filter(c => c.kind === 'end').map(c => c.answer.kind)).toEqual(['failed', 'no-answer', 'confirmed'])
+  })
+
+  test.each(['open', 'closed'] as const)('an unknown completing after an episode has %s never restores its stale notice', async episode => {
+    const slow = makeDeferredWebApiCall()
+    stub(C).script.post.push(slow.outcome, { kind: 'platform', error: 'not_in_channel' })
+    const old = deliver(C, 'stale uncertain')
+    await deliver(C, 'definite failure')
+    const due = hold.view(C.key).nextDueAt
+    if (episode === 'closed') await clock.runNext()
+    slow.settle({ kind: 'timeout' }); await old
+    await clock.flush()
+    if (episode === 'open') {
+      expect(hold.view(C.key)).toEqual({ held: true, heldNotices: 1, nextDueAt: due })
+      expect(clearedLines()).toEqual([])
+    }
+    await clock.advance(600_000)
+    expect(postedTexts(C)).toEqual(['stale uncertain', 'definite failure', 'definite failure'])
+    expect(failures.map(f => f.notice)).toEqual(['definite failure'])
+    expect(startLines()).toHaveLength(1)
+    expect(clearedLines()).toHaveLength(1)
+  })
+
+  test('an unknown gated attempt preserves the prior episode and due time without claiming recovery', async () => {
+    stub(C).script.post.push({ kind: 'platform', error: 'not_in_channel' })
+    const first = hold.begin(C.key)!
+    await first.post(C, client(C), { text: 'prompt' })
+    const due = hold.view(C.key).nextDueAt!
+    await clock.advanceTo(due)
+    const retry = hold.begin(C.key)!
+    stub(C).script.post.push({ kind: 'network' })
+    const result = await retry.post(C, client(C), { text: 'uncertain prompt' })
+    expect(result).toMatchObject({ outcome: 'unknown', code: 'outcome_unknown' })
+    expect(hold.view(C.key).nextDueAt).toBe(due)
+    expect(clearedLines()).toEqual([])
+    const success = hold.begin(C.key)!
+    expect(success).toBeDefined()
+    await success.post(C, client(C), { text: 'confirmed' })
+    expect(clearedLines()).toHaveLength(1)
+  })
+
+  test('a missing client delays only pending work after an unknown head, with personas isolated', async () => {
+    stub(C).script.post.push({ kind: 'platform', error: 'not_in_channel' })
+    await deliver(C, 'head'); await deliver(C, 'tail')
+    clients.delete(C.key)
+    await clock.runNext()
+    expect(postedTexts(C)).toEqual(['head'])
+    await deliver(E, 'independent')
+    clients.set(C.key, asWebClient(stub(C).web))
+    stub(C).script.post.push({ kind: 'timeout' })
+    await clock.advance(600_000)
+    expect(postedTexts(C)).toEqual(['head', 'head', 'tail'])
+    expect(postedTexts(E)).toEqual(['independent'])
+    expect(clock.pending()).toEqual([])
+  })
+})
+
 describe('an episode: held, retried on backoff, one start line, one cleared line', () => {
   interface EpisodeRow {
     persona: () => Persona

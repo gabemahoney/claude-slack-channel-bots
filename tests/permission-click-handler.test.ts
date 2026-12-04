@@ -11,14 +11,14 @@ import { makeReloadHarness, type ReloadRun } from './test-helpers/reload-harness
  *     branch. Every click code path calls decide(request_token) exactly once.
  *   - Composite-key routing: live entry lookup is keyed on
  * (instance_id, request_token).
- *   - Stale click (no live entry): decide still fires; NO chat.update from
- *     the click handler. The next poller tick reconciles the rendering.
+ *   - Stale click (no live entry): decide still fires; a complete inbound
+ *     channel/ts pair lets the handler repaint the discovered copy.
  *   - Happy path: decide → chat.update verdict text → markHandled
  * ONLY after the chat.update lands.
  *   - Happy path with chat.update failing (scripted on the stub) →
  *     markHandled NOT called; one token-safe log line; nothing leaks.
- *   - ErrAlreadyDecided → silent swallow. No chat.update, no markHandled
- * mutation.
+ *   - ErrAlreadyDecided → buttonless stale-copy repaint, no markHandled
+ * mutation or repeated decision.
  *   - ErrRelayFallenBack → log + buttonless "answer at the tmux pane"
  * repaint + no markHandled + no retry.
  *   - ErrNoOpenPermissionRequest → one named log line + buttonless "click
@@ -92,12 +92,18 @@ import { REDACTED_TOKEN_PLACEHOLDER, REDACTED_URL_PLACEHOLDER } from '../src/sla
 import { personaKeyFromActionId } from './test-helpers/action-id-key.ts'
 import {
   _resetPollerState,
+  forgetPersonaPrompts,
   getLivePermission,
   stopPermissionPoller,
 } from '../src/permission-poller.ts'
 import { _resetTrailFdForTests } from '../src/permission-trail.ts'
 import type { Persona } from '../src/config.ts'
+import type { GetPermissionParams } from '../src/agent-director-client.ts'
+import type { PersonaConnectionStatus } from '../src/persona-connections.ts'
+import { createPersonaUpPredicate } from '../src/persona-start.ts'
 import { personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
+import { createPersonaDestinations } from '../src/persona-destination.ts'
+import { createPersonaDestinationHold } from '../src/persona-destination-hold.ts'
 import {
   cannedGetResultPlural,
   cannedGetPermissionResponse,
@@ -108,6 +114,7 @@ import {
   errGeneric,
   errInvalidFlags,
   errNoOpenPermissionRequest,
+  errPermissionRequestNotFound,
   errRelayFallenBack,
   makeStubResolveSystemBinary,
   type StubResolveSystemBinaryOutcome,
@@ -115,7 +122,7 @@ import {
 import { PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
 import { createFakeClock, type FakeClock } from './test-helpers/fake-clock.ts'
 import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
-import { makeStubSlack, openedDm, type StubSlack } from './test-helpers/slack-stub.ts'
+import { makeDeferredWebApiCall, makeStubSlack, openedDm, type StubSlack } from './test-helpers/slack-stub.ts'
 import {
   APP_TOKEN_PREFIX,
   BOT_TOKEN_PREFIX,
@@ -221,6 +228,7 @@ interface Harness {
   getPersona: (key: string) => Persona | undefined
   /** Replace the applied persona with this key, as a reload would (read by `getPersona` from then on). */
   applyPersona: (persona: Persona) => void
+  removePersona: (key: string) => void
 }
 
 let h: Harness
@@ -264,6 +272,7 @@ function makeHarness(): Harness {
     getPersonaCalls,
     getPersona: (key) => { getPersonaCalls.push(key); return byKey.get(key) },
     applyPersona: (persona) => { byKey.set(persona.key, persona) },
+    removePersona: (key) => { byKey.delete(key) },
   }
 }
 
@@ -394,6 +403,565 @@ function makeDecideStub(opts: { throwOn?: Error; delivery?: 'delivered' | 'not_c
     calls,
   }
 }
+
+// b.sh3 A2: the first call represents a performed post whose response was
+// lost. Its timestamp is deliberately unknown to CSCB until a click supplies it.
+const LOST_COPY = { channel: 'C0ORIGINAL', messageTs: '1700000000.000001' }
+const RETRY_COPY_TS = '1700000000.000002'
+const STALE_COPY_TEXT = '*Permission* — Already answered; this copy is stale'
+
+async function duplicatePromptScenario(opts: { dm?: boolean; moved?: boolean; retry?: boolean; pending?: boolean; originalOnly?: boolean; decideWait?: Promise<void> } = {}) {
+  const persona = opts.dm ? h.personaD : h.personaA
+  const stub = opts.dm ? h.stubD : h.stubA
+  const instance = personaInstanceId(persona.key)
+  const knownChannel = opts.dm ? DM_D : opts.moved ? CHANNEL_B_MOVED : CHANNEL_A
+  const lost = { ...LOST_COPY, channel: opts.dm ? DM_D : CHANNEL_A }
+  const trail = makeTrailCapture()
+  const logs: unknown[][] = []
+  const log = (...args: unknown[]) => { logs.push(args) }
+  const clock = createFakeClock()
+  const hold = createPersonaDestinationHold({
+    destinations: createPersonaDestinations({ log: line => log(line), getPersonaConfig: () => null }),
+    getPersona: h.getPersona, clientFor: h.clients.clientFor, clock, log: line => log(line),
+  })
+  let permission: ReturnType<typeof cannedPermissionRequest> & { decision_reason: 'operator' | null } = {
+    ...cannedPermissionRequest({ request_token: TOKEN_A }), decision_reason: null,
+  }
+  const sibling = cannedPermissionRequest({ request_token: TOKEN_B, request_id: 2 })
+  const neighbour = cannedPermissionRequest({ request_token: TOKEN_C })
+  const decisions: DecideParams[] = []
+  const permissionCalls: unknown[] = []
+  const accepted: Array<'allow' | 'deny'> = []
+  let signalDecideStarted!: () => void
+  const decideStarted = new Promise<void>(resolve => { signalDecideStarted = resolve })
+  let mainVisible = true
+  let includeSibling = false
+  let mainNotFound = false
+  let neighbourVisible = true
+  const servingStatus = { state: 'up', identity: { botUserId: 'U0COPYBOT', botId: 'B0COPYBOT' } } as PersonaConnectionStatus
+  const statuses = new Map<string, PersonaConnectionStatus | undefined>([[persona.key, servingStatus], [h.personaB.key, servingStatus]])
+  const outcomeUp = new Set([persona.key, h.personaB.key])
+  const isPersonaUp = createPersonaUpPredicate({ status: key => statuses.get(key) }, {
+    isUp: key => outcomeUp.has(key), isApplied: key => h.getPersona(key) !== undefined,
+  })
+  const client = {
+    list: async () => ({ spawns: [persona, h.personaB].map(p => cannedListRow({ state: 'check_permission' }, p, h.dir)) }),
+    get: async ({ instance_id }: { instance_id: string }) => instance_id === instance
+      ? cannedGetResultPlural({ state: 'check_permission', permission_requests: [...(mainVisible ? [permission] : []), ...(includeSibling ? [sibling] : [])] }, persona, h.dir)
+      : cannedGetResultPlural({ state: 'check_permission', permission_requests: neighbourVisible ? [neighbour] : [] }, h.personaB, h.dir),
+    decide: async (params: DecideParams) => {
+      decisions.push(params)
+      if (accepted.length) throw errAlreadyDecided()
+      accepted.push(params.decision as 'allow' | 'deny')
+      permission = { ...permission, decision: params.decision as 'allow' | 'deny',
+        decision_reason: params.decision === 'deny' ? 'operator' : null,
+        delivery: opts.pending ? 'not_confirmed' : 'delivered' }
+      signalDecideStarted()
+      if (opts.decideWait) await opts.decideWait
+      return cannedDecideResult(opts.pending ? 'not_confirmed' : 'delivered')
+    },
+    getPermission: async (params: GetPermissionParams) => {
+      permissionCalls.push(params)
+      if (params.request_token === TOKEN_C) return cannedGetPermissionResponse({ request_token: TOKEN_C })
+      if (mainNotFound) throw errPermissionRequestNotFound()
+      return cannedGetPermissionResponse(permission)
+    },
+  }
+  if (opts.dm) stub.script.open.push(openedDm(DM_D))
+  stub.script.post.push({ kind: 'network' })
+  if (opts.retry === false) stub.script.post.push(...Array.from({ length: 4 }, () => ({ kind: 'network' as const })))
+  else stub.script.post.push({ kind: 'ok', result: { ts: RETRY_COPY_TS } })
+  initOutageState({ getClient: () => client as unknown as Client, notify: () => {} })
+  const ivl = startManualPoller({ getClient: () => client as unknown as Client, clientFor: h.clients.clientFor,
+    getPersona: h.getPersona, getPersonaConfig: () => null, destinationHold: hold, emitTrail: trail.emit, log,
+    isPersonaUp })
+  await ivl.tick()
+  expect(getLivePermission(instance, TOKEN_A)).toBeUndefined()
+  expect(posts(stub)[0]?.channel).toBe(lost.channel)
+  if (opts.moved) h.applyPersona({ ...persona, permission_prompts: knownChannel,
+    channels: persona.channels.map(channel => ({ ...channel, id: knownChannel })) })
+  // Permit the old baseline's definite-failure hold too: these click regressions
+  // must reach the retry and fail on rendering, independently of the new policy.
+  if (!opts.originalOnly) {
+    await clock.advance(5000)
+    await ivl.tick()
+    if (opts.retry !== false) {
+      includeSibling = true
+      await ivl.tick()
+    }
+  }
+  const siblingEntry = getLivePermission(instance, TOKEN_B)
+  const neighbourEntry = getLivePermission(h.instanceB, TOKEN_C)
+  const postCount = posts(stub).length
+  const openCount = stub.calls.conversationsOpen.length
+  const deps = clickDeps({ receivingPersonaKey: persona.key, emitTrail: trail.emit, log })
+  return {
+    stub, instance, persona, lost, knownChannel, trail, logs, clock, hold, ivl,
+    decisions, permissionCalls, accepted, siblingEntry, neighbourEntry, servingStatus, decideStarted,
+    click: (decision: 'allow' | 'deny', context = lost) => handlePermissionClick(encodePermissionActionId(decision, instance, TOKEN_A), deps, context),
+    resolve: (delivery: 'delivered' | 'fallen_back') => { permission = { ...permission, delivery }; mainVisible = false },
+    closeProjection: () => { mainVisible = false },
+    notFound: () => { mainNotFound = true; mainVisible = false },
+    closeNeighbour: () => { neighbourVisible = false },
+    setConnectionStatus: (status: PersonaConnectionStatus | undefined) => { statuses.set(persona.key, status) },
+    setBringUpOutcome: (up: boolean) => { if (up) outcomeUp.add(persona.key); else outcomeUp.delete(persona.key) },
+    checkIsolation(neighbourClosed = false) {
+      expect(getLivePermission(instance, TOKEN_B)).toBe(siblingEntry)
+      expect(getLivePermission(h.instanceB, TOKEN_C)).toBe(neighbourClosed ? undefined : neighbourEntry)
+      expect(updatesOn(h.stubB)).toEqual(neighbourClosed
+        ? [copyVerdictUpdate({ channel: CHANNEL_B, messageTs: neighbourEntry!.messageTs }, ALLOWED_TEXT)] : [])
+      expect(posts(h.stubB)).toHaveLength(1)
+      expect(h.stubB.calls.conversationsOpen).toEqual([])
+      expect(posts(stub)).toHaveLength(postCount)
+      expect(stub.calls.conversationsOpen).toHaveLength(openCount)
+      assertNoLeak({ logs, trail: trail.events, calls: stub.calls, decisions, permissionCalls })
+    },
+  }
+}
+
+function copyVerdictUpdate(target: { channel: string; messageTs: string }, text: string) {
+  return { channel: target.channel, ts: target.messageTs, text,
+    blocks: [{ type: 'section', text: { type: 'mrkdwn', text } }] }
+}
+
+function expectCopyRepaints(stub: StubSlack, targets: Array<{ channel: string; messageTs: string }>, text: string) {
+  const calls = updatesOn(stub)
+  expect(calls).toHaveLength(targets.length)
+  expect(calls.map(c => [c.channel, c.ts]).sort()).toEqual(targets.map(t => [t.channel, t.messageTs]).sort())
+  for (const call of calls) {
+    expect(call.text).toBe(text)
+    expect(call.blocks).toEqual([{ type: 'section', text: { type: 'mrkdwn', text } }])
+  }
+}
+
+describe('b.sh3 A2 duplicate permission copies', () => {
+  test.each(['delivered', 'not_confirmed'] as const)('b.sh3 deferred retry post preserves the clicked original and %s delivery state', async delivery => {
+    const pending = delivery === 'not_confirmed'
+    const s = await duplicatePromptScenario({ originalOnly: true, pending })
+    const retry = makeDeferredWebApiCall()
+    s.stub.script.post.splice(0, 1, retry.outcome)
+    await s.clock.advance(5000)
+    await s.ivl.tick() // The retry is issued, but Slack has not returned its ts.
+    expect(posts(s.stub)).toHaveLength(2)
+    expect(posts(s.stub).map(call => call.channel)).toEqual([s.lost.channel, s.knownChannel])
+    expect(retry.settled).toBe(false)
+    expect(getLivePermission(s.instance, TOKEN_A)).toBeUndefined()
+    expect(s.permissionCalls).toEqual([])
+    if (!pending) s.stub.script.update.push({ kind: 'network' })
+    await s.click('allow')
+    expect(s.decisions).toEqual([{ instance_id: s.instance, request_token: TOKEN_A, decision: 'allow' }])
+    expect(s.accepted).toEqual(['allow'])
+    expect(s.permissionCalls).toEqual([])
+    expect(updatesOn(s.stub)).toEqual(pending ? [] : [copyVerdictUpdate(s.lost, ALLOWED_TEXT)])
+    expect(getLivePermission(s.instance, TOKEN_A)).toMatchObject({ handled: false })
+    if (pending) expect(getLivePermission(s.instance, TOKEN_A)?.awaitingDelivery).toBe(true)
+    retry.settle({ kind: 'ok', result: { ts: RETRY_COPY_TS } })
+    // fire() in tick runs synchronously while the old tick is still in flight;
+    // its settle window lets that held tick finish, without starting a new one.
+    await s.ivl.tick()
+    const afterRegistration = {
+      awaitingDelivery: getLivePermission(s.instance, TOKEN_A)?.awaitingDelivery,
+      reads: s.permissionCalls.slice(), updates: updatesOn(s.stub).slice(),
+    }
+    if (pending) {
+      await s.ivl.tick()
+      expect(updatesOn(s.stub)).toEqual([])
+      s.stub.script.update.push({ kind: 'network' })
+    }
+    const pendingReads = s.permissionCalls.slice()
+    s.resolve('delivered')
+    await s.ivl.tick()
+    const closureUpdates = updatesOn(s.stub).slice(pending ? 0 : 1)
+    const readsAfterClosure = s.permissionCalls.slice()
+    if (pending) await s.ivl.tick() // Retry only the original's rejected closure update.
+    const finalUpdates = updatesOn(s.stub).slice()
+    const finalReads = s.permissionCalls.slice()
+    const remainingEntry = getLivePermission(s.instance, TOKEN_A)
+    await s.ivl.tick()
+    if (pending) {
+      expect(afterRegistration).toEqual({ awaitingDelivery: true,
+        reads: [{ request_token: TOKEN_A }], updates: [] })
+      expect(pendingReads).toEqual([{ request_token: TOKEN_A }, { request_token: TOKEN_A }])
+    } else {
+      expect(afterRegistration.reads).toEqual([])
+      expect(afterRegistration.updates).toEqual([copyVerdictUpdate(s.lost, ALLOWED_TEXT)])
+      expect(pendingReads).toEqual([])
+    }
+    const originalUpdate = copyVerdictUpdate(s.lost, ALLOWED_TEXT)
+    const retryUpdate = copyVerdictUpdate({ channel: s.knownChannel, messageTs: RETRY_COPY_TS }, ALLOWED_TEXT)
+    expect(closureUpdates).toHaveLength(2)
+    expect(closureUpdates).toEqual(expect.arrayContaining([originalUpdate, retryUpdate]))
+    expect(readsAfterClosure).toEqual([...pendingReads, { request_token: TOKEN_A }])
+    expect(finalUpdates).toEqual(pending
+      ? [...closureUpdates, originalUpdate] : [originalUpdate, ...closureUpdates])
+    expect(finalReads).toEqual(pending
+      ? [...readsAfterClosure, { request_token: TOKEN_A }] : readsAfterClosure)
+    expect(s.trail.events.filter(e => e.event === 'cscb.chat_update.attempted').map(e => e['ok']))
+      .toEqual([false, true, true])
+    expect(remainingEntry).toBeUndefined()
+    expect(getLivePermission(s.instance, TOKEN_A)).toBeUndefined()
+    expect(updatesOn(s.stub)).toEqual(finalUpdates)
+    expect(s.permissionCalls).toEqual(finalReads)
+    expect(s.decisions).toHaveLength(1)
+    expect(s.accepted).toEqual(['allow'])
+    expect(getLivePermission(h.instanceB, TOKEN_C)).toBe(s.neighbourEntry)
+    expect(updatesOn(h.stubB)).toEqual([])
+    expect(posts(h.stubB)).toHaveLength(1)
+    expect(posts(s.stub)).toHaveLength(2)
+    expect(s.stub.calls.conversationsOpen).toEqual([])
+    expect(h.stubB.calls.conversationsOpen).toEqual([])
+    assertNoLeak({ logs: s.logs, trail: s.trail.events, calls: s.stub.calls, decisions: s.decisions, permissionCalls: s.permissionCalls })
+  })
+
+  test.each([
+    ['forget', 'delivered'], ['forget', 'not_confirmed'],
+    ['remove', 'delivered'], ['remove', 'not_confirmed'],
+  ] as const)('b.sh3 deferred decide after persona %s ignores late %s response while a healthy neighbour closes', async (operation, delivery) => {
+    let releaseDecide!: () => void
+    const decideWait = new Promise<void>(resolve => { releaseDecide = resolve })
+    const s = await duplicatePromptScenario({ originalOnly: true, pending: delivery === 'not_confirmed', decideWait })
+    const click = s.click('allow')
+    await s.decideStarted
+    try {
+      expect(s.decisions).toEqual([{ instance_id: s.instance, request_token: TOKEN_A, decision: 'allow' }])
+      expect(s.accepted).toEqual(['allow'])
+      expect(getLivePermission(s.instance, TOKEN_A)).toBeUndefined()
+      expect(updatesOn(s.stub)).toEqual([])
+      expect(s.permissionCalls).toEqual([])
+      forgetPersonaPrompts(s.persona.key)
+      if (operation === 'remove') {
+        h.removePersona(s.persona.key)
+        h.clients.setUnavailable(s.persona.key)
+        s.setConnectionStatus(undefined)
+        s.setBringUpOutcome(false)
+      }
+      s.closeProjection()
+      s.closeNeighbour()
+      await s.ivl.tick() // A blocked decide must not block another persona's closure.
+      expect(s.permissionCalls).toEqual([{ request_token: TOKEN_C }])
+      s.checkIsolation(true)
+    } finally {
+      releaseDecide()
+      await click
+    }
+    const afterDecide = {
+      entryRecreated: getLivePermission(s.instance, TOKEN_A) !== undefined,
+      updates: updatesOn(s.stub).slice(), reads: s.permissionCalls.slice(),
+    }
+    const laterTicks = []
+    for (let tick = 0; tick < 3; tick++) {
+      if (tick === 1) s.resolve('delivered')
+      if (tick === 2) s.notFound() // Even a missing AD request must not leave an orphan read loop.
+      await s.ivl.tick()
+      laterTicks.push({ entryRecreated: getLivePermission(s.instance, TOKEN_A) !== undefined,
+        updates: updatesOn(s.stub).slice(), reads: s.permissionCalls.slice() })
+    }
+    s.checkIsolation(true)
+    expect(s.decisions).toHaveLength(1)
+    expect(s.accepted).toEqual(['allow'])
+    const forgotten = { entryRecreated: false, updates: [], reads: [{ request_token: TOKEN_C }] }
+    expect(afterDecide).toEqual(forgotten)
+    expect(laterTicks).toEqual([forgotten, forgotten, forgotten])
+  })
+
+  test('pin: exports the exact buttonless stale-copy text without blocking baseline behavior tests on a missing export', async () => {
+    const exports = await import('../src/permission-click-handler.ts')
+    expect(Reflect.get(exports, 'ALREADY_ANSWERED_PROMPT_TEXT')).toBe(STALE_COPY_TEXT)
+  })
+
+  test.each(['allow', 'deny'] as const)('lost original clicked first (%s): one decision repaints both copies, leaving siblings alone', async decision => {
+    const s = await duplicatePromptScenario({ moved: true })
+    expect(getLivePermission(s.instance, TOKEN_A)).toMatchObject({ messageTs: RETRY_COPY_TS })
+    expect(await s.click(decision)).toBe(true)
+    expect(s.decisions).toEqual([{ instance_id: s.instance, request_token: TOKEN_A, decision }])
+    expect(s.accepted).toEqual([decision])
+    expect(s.permissionCalls).toEqual([]) // no pre-decide get
+    expectCopyRepaints(s.stub, [s.lost, { channel: s.knownChannel, messageTs: RETRY_COPY_TS }], decision === 'allow' ? ALLOWED_TEXT : DENIED_TEXT)
+    s.checkIsolation()
+  })
+
+  test.each(['allow', 'deny'] as const)('known retry clicked first (%s): opposing late original click stays stale after live entry drops', async decision => {
+    const s = await duplicatePromptScenario()
+    await s.click(decision, { channel: s.knownChannel, messageTs: RETRY_COPY_TS })
+    expectCopyRepaints(s.stub, [{ channel: s.knownChannel, messageTs: RETRY_COPY_TS }], decision === 'allow' ? ALLOWED_TEXT : DENIED_TEXT)
+    // No update to the undiscovered timestamp before the event supplies it.
+    s.closeProjection()
+    await s.ivl.tick()
+    expect(getLivePermission(s.instance, TOKEN_A)).toBeUndefined()
+    const before = updatesOn(s.stub).length
+    const readsBefore = s.permissionCalls.length
+    await s.click(decision === 'allow' ? 'deny' : 'allow')
+    expect(s.accepted).toEqual([decision])
+    expect(s.decisions.map(c => c.decision)).toEqual([decision, decision === 'allow' ? 'deny' : 'allow'])
+    expect(s.permissionCalls).toHaveLength(readsBefore)
+    expect(updatesOn(s.stub).slice(before)).toEqual([{
+      channel: s.lost.channel, ts: s.lost.messageTs, text: STALE_COPY_TEXT,
+      blocks: [{ type: 'section', text: { type: 'mrkdwn', text: STALE_COPY_TEXT } }],
+    }])
+    expect(s.trail.events.filter(e => e.event === 'cscb.ad_decide.attempted').map(e => e['result_class'])).toEqual(['ok', 'ErrAlreadyDecided'])
+    s.checkIsolation()
+  })
+
+  test.each(['delivered', 'fallen_back'] as const)('unconfirmed original-copy click retains all copies and polls once per request until %s', async delivery => {
+    const s = await duplicatePromptScenario({ pending: true })
+    await s.click('allow')
+    expect(updatesOn(s.stub)).toEqual([])
+    expect(s.permissionCalls).toEqual([])
+    expect(getLivePermission(s.instance, TOKEN_A)).toMatchObject({ handled: false, awaitingDelivery: true })
+    for (let i = 0; i < 2; i++) {
+      await s.ivl.tick()
+      expect(s.permissionCalls).toHaveLength(i + 1)
+      expect(updatesOn(s.stub)).toEqual([])
+    }
+    s.resolve(delivery)
+    await s.ivl.tick()
+    expect(s.permissionCalls).toEqual(Array.from({ length: 3 }, () => ({ request_token: TOKEN_A })))
+    expectCopyRepaints(s.stub, [s.lost, { channel: s.knownChannel, messageTs: RETRY_COPY_TS }], delivery === 'delivered' ? ALLOWED_TEXT : RELAY_FALLEN_BACK_TEXT)
+    if (delivery === 'fallen_back') {
+      await s.ivl.tick()
+      expect(updatesOn(s.stub)).toHaveLength(2)
+    }
+    expect(s.decisions).toHaveLength(1)
+    s.checkIsolation()
+  })
+
+  test('unconfirmed click with only the discovered lost copy is retained for delivered reconciliation', async () => {
+    const s = await duplicatePromptScenario({ retry: false, pending: true })
+    await s.click('deny')
+    expect(updatesOn(s.stub)).toEqual([])
+    expect(getLivePermission(s.instance, TOKEN_A)).toMatchObject({ awaitingDelivery: true, handled: false })
+    s.resolve('delivered')
+    await s.clock.advance(10000) // old baseline's second hold is not the reason to fail
+    await s.ivl.tick()
+    expect(s.permissionCalls).toEqual([{ request_token: TOKEN_A }])
+    expectCopyRepaints(s.stub, [s.lost], DENIED_TEXT)
+    s.checkIsolation()
+  })
+
+  test.each(['update-rejects', 'client-unavailable'] as const)('b.sh3 delivered click on the only lost original reconciles after %s without a second decide', async failure => {
+    const s = await duplicatePromptScenario({ originalOnly: true })
+    expect(posts(s.stub)).toHaveLength(1)
+    expect(getLivePermission(s.instance, TOKEN_A)).toBeUndefined()
+    if (failure === 'update-rejects') s.stub.script.update.push({ kind: 'network' })
+    else h.clients.setUnavailable(s.persona.key)
+    expect(await s.click('allow')).toBe(true)
+    expect(s.decisions).toEqual([{ instance_id: s.instance, request_token: TOKEN_A, decision: 'allow' }])
+    expect(s.accepted).toEqual(['allow'])
+    expect(s.permissionCalls).toEqual([])
+    const firstUpdateCount = failure === 'update-rejects' ? 1 : 0
+    expect(updatesOn(s.stub)).toHaveLength(firstUpdateCount)
+    if (failure === 'update-rejects') {
+      expectCopyRepaints(s.stub, [s.lost], ALLOWED_TEXT)
+      expect(s.trail.events.find(e => e.event === 'cscb.chat_update.attempted')).toMatchObject({ ok: false })
+    }
+    h.clients.setUnavailable(s.persona.key, false)
+    s.closeProjection()
+    await s.ivl.tick()
+    expect(updatesOn(s.stub)).toHaveLength(firstUpdateCount + 1)
+    expect(updatesOn(s.stub).at(-1)).toEqual({
+      channel: s.lost.channel, ts: s.lost.messageTs, text: ALLOWED_TEXT,
+      blocks: [{ type: 'section', text: { type: 'mrkdwn', text: ALLOWED_TEXT } }],
+    })
+    expect(getLivePermission(s.instance, TOKEN_A)).toBeUndefined()
+    expect(s.permissionCalls).toEqual([{ request_token: TOKEN_A }])
+    expect(s.decisions).toHaveLength(1)
+    await s.ivl.tick()
+    expect(updatesOn(s.stub)).toHaveLength(firstUpdateCount + 1)
+    expect(s.permissionCalls).toHaveLength(1)
+    expect(s.decisions).toHaveLength(1)
+    s.checkIsolation()
+  })
+
+  test.each([0, 1])('copy update failure at position %i still tries the other copy and reconciles the failed rendering', async failureIndex => {
+    const s = await duplicatePromptScenario()
+    const expected = [{ channel: s.knownChannel, messageTs: RETRY_COPY_TS }, s.lost].map(target => copyVerdictUpdate(target, ALLOWED_TEXT))
+    s.stub.script.update.push(...Array.from({ length: failureIndex }, () => ({ kind: 'ok' as const })), { kind: 'network' })
+    await s.click('allow')
+    expect(updatesOn(s.stub)).toHaveLength(2)
+    expect(updatesOn(s.stub)).toEqual(expected)
+    const failed = s.trail.events.find(e => e.event === 'cscb.chat_update.attempted' && e['ok'] === false)!
+    expect(failed).toBeDefined()
+    expect(getLivePermission(s.instance, TOKEN_A)).toMatchObject({ handled: false })
+    s.closeProjection()
+    await s.ivl.tick()
+    expect(s.decisions).toHaveLength(1)
+    expect(s.permissionCalls).toEqual([{ request_token: TOKEN_A }])
+    expect(updatesOn(s.stub)).toEqual([...expected, expected[failureIndex]])
+    expect(s.trail.events.filter(e => e.event === 'cscb.chat_update.attempted').map(e => ({
+      channel: e.channel, ts: e['message_ts'], text: e['text'], ok: e['ok'],
+    }))).toEqual([
+      ...expected.map((call, index) => ({ channel: call.channel, ts: call.ts, text: call.text, ok: index !== failureIndex })),
+      { channel: failed.channel, ts: failed['message_ts'], text: ALLOWED_TEXT, ok: true },
+    ])
+    expect(getLivePermission(s.instance, TOKEN_A)).toBeUndefined()
+    s.checkIsolation()
+  })
+
+  test.each([
+    ['closed-projection', 0], ['closed-projection', 1], ['not-found', 0], ['not-found', 1],
+  ] as const)('b.sh3 poller %s retains copy update failure at position %i and retries only that target', async (closure, failureIndex) => {
+    const s = await duplicatePromptScenario({ pending: true })
+    await s.click('allow')
+    const entry = getLivePermission(s.instance, TOKEN_A)!
+    expect(entry).toMatchObject({ handled: false, awaitingDelivery: true })
+    expect(updatesOn(s.stub)).toEqual([])
+    expect(s.permissionCalls).toEqual([])
+    s.resolve('delivered')
+    if (closure === 'not-found') s.notFound()
+    const text = closure === 'not-found' ? '*Permission* — Denied (closed)' : ALLOWED_TEXT
+    const targets = [{ channel: s.knownChannel, messageTs: RETRY_COPY_TS }, s.lost]
+    const expected = targets.map(target => copyVerdictUpdate(target, text))
+    s.stub.script.update.push(...Array.from({ length: failureIndex }, () => ({ kind: 'ok' as const })), { kind: 'network' })
+    await s.ivl.tick()
+    expect(updatesOn(s.stub)).toEqual(expected) // Both targets were tried despite either one's rejection.
+    expect(s.permissionCalls).toEqual([{ request_token: TOKEN_A }])
+    expect(getLivePermission(s.instance, TOKEN_A)).toBe(entry)
+    expect(entry.handled).toBe(false)
+    expect(s.decisions).toEqual([{ instance_id: s.instance, request_token: TOKEN_A, decision: 'allow' }])
+    s.checkIsolation()
+    await s.ivl.tick()
+    expect(updatesOn(s.stub)).toEqual([...expected, expected[failureIndex]])
+    expect(s.trail.events.filter(e => e.event === 'cscb.chat_update.attempted').map(e => ({
+      channel: e.channel, ts: e['message_ts'], text: e['text'], ok: e['ok'],
+    }))).toEqual([
+      ...expected.map((call, index) => ({ channel: call.channel, ts: call.ts, text: call.text, ok: index !== failureIndex })),
+      { channel: expected[failureIndex]!.channel, ts: expected[failureIndex]!.ts, text, ok: true },
+    ])
+    expect(s.permissionCalls).toEqual([{ request_token: TOKEN_A }, { request_token: TOKEN_A }])
+    expect(getLivePermission(s.instance, TOKEN_A)).toBeUndefined()
+    expect(s.decisions).toHaveLength(1)
+    s.checkIsolation()
+    await s.ivl.tick()
+    expect(updatesOn(s.stub)).toEqual([...expected, expected[failureIndex]])
+    expect(s.permissionCalls).toHaveLength(2)
+    expect(s.decisions).toHaveLength(1)
+    s.checkIsolation()
+  })
+
+  test('DM destination changes never reroute retained copies or open another DM', async () => {
+    const s = await duplicatePromptScenario({ dm: true, pending: true })
+    await s.click('allow')
+    h.applyPersona({ ...s.persona, permission_prompts: CHANNEL_D, dm: { ...s.persona.dm, enabled: false, contact: CONTACT_D_MOVED } })
+    s.resolve('delivered')
+    await s.ivl.tick()
+    expectCopyRepaints(s.stub, [s.lost, { channel: DM_D, messageTs: RETRY_COPY_TS }], ALLOWED_TEXT)
+    s.checkIsolation()
+  })
+
+  test('a not-up persona retains both copies while its healthy neighbour closes, then reconciles when both production up inputs recover', async () => {
+    const s = await duplicatePromptScenario({ pending: true })
+    await s.click('allow')
+    const entry = getLivePermission(s.instance, TOKEN_A)!
+    const originalPosts = posts(s.stub).slice()
+    s.setConnectionStatus(undefined)
+    s.setBringUpOutcome(false)
+    s.resolve('delivered')
+    s.closeNeighbour()
+    await s.ivl.tick()
+    expect(s.permissionCalls).toEqual([{ request_token: TOKEN_C }])
+    expectCopyRepaints(h.stubB, [{ channel: CHANNEL_B, messageTs: s.neighbourEntry!.messageTs }], ALLOWED_TEXT)
+    expect(updatesOn(s.stub)).toEqual([])
+    expect(posts(s.stub)).toEqual(originalPosts)
+    expect(getLivePermission(s.instance, TOKEN_A)).toBe(entry)
+    expect(getLivePermission(s.instance, TOKEN_A)).toMatchObject({ awaitingDelivery: true })
+    s.checkIsolation(true)
+    s.setConnectionStatus(s.servingStatus) // A serving connection alone is insufficient without bring-up outcome up.
+    await s.ivl.tick()
+    expect(s.permissionCalls).toEqual([{ request_token: TOKEN_C }])
+    expect(updatesOn(s.stub)).toEqual([])
+    expect(posts(s.stub)).toEqual(originalPosts)
+    expect(getLivePermission(s.instance, TOKEN_A)).toBe(entry)
+    expect(entry.awaitingDelivery).toBe(true)
+    s.checkIsolation(true)
+    s.setBringUpOutcome(true)
+    await s.ivl.tick()
+    expect(s.permissionCalls).toEqual([{ request_token: TOKEN_C }, { request_token: TOKEN_A }])
+    expectCopyRepaints(s.stub, [s.lost, { channel: s.knownChannel, messageTs: RETRY_COPY_TS }], ALLOWED_TEXT)
+    expect(getLivePermission(s.instance, TOKEN_A)).toBeUndefined()
+    expect(s.decisions).toHaveLength(1)
+    s.checkIsolation(true)
+  })
+
+  test.each(['forget', 'reset'] as const)('%s removes every retained copy while an unrelated persona continues', async operation => {
+    const s = await duplicatePromptScenario({ pending: true })
+    await s.click('allow')
+    if (operation === 'forget') forgetPersonaPrompts(s.persona.key)
+    else _resetPollerState()
+    expect(getLivePermission(s.instance, TOKEN_A)).toBeUndefined()
+    if (operation === 'forget') expect(getLivePermission(h.instanceB, TOKEN_C)).toBe(s.neighbourEntry)
+    s.resolve('delivered')
+    await s.ivl.tick()
+    expect(updatesOn(s.stub)).toEqual([])
+    expect(s.permissionCalls).toEqual([])
+    expect(s.decisions).toHaveLength(1)
+    assertNoLeak({ logs: s.logs, trail: s.trail.events, calls: s.stub.calls })
+  })
+
+  test.each([
+    ['ErrAlreadyDecided', errAlreadyDecided, STALE_COPY_TEXT],
+    ['ErrNoOpenPermissionRequest', errNoOpenPermissionRequest, NO_OPEN_REQUEST_TEXT],
+    ['ErrRelayFallenBack', errRelayFallenBack, RELAY_FALLEN_BACK_TEXT],
+  ] as const)('%s repaints a clicked untracked copy with no extra AD call or Slack post', async (_name, makeError, text) => {
+    const decide = makeDecideStub({ throwOn: makeError() })
+    const trail = makeTrailCapture()
+    const logs: unknown[][] = []
+    initOutageState({ getClient: () => decide.client as unknown as Client, notify: () => {} })
+    await handlePermissionClick(encodePermissionActionId('deny', h.instanceA, TOKEN_A), clickDeps({ emitTrail: trail.emit, log: (...args) => { logs.push(args) } }), LOST_COPY)
+    expect(decide.calls).toEqual([{ instance_id: h.instanceA, request_token: TOKEN_A, decision: 'deny' }])
+    expectCopyRepaints(h.stubA, [LOST_COPY], text)
+    expect(slackCalls(h.stubA)).toBe(1)
+    expect(slackCalls(h.stubB, h.stubD)).toBe(0)
+    assertNoLeak({ logs, trail: trail.events, calls: h.stubA.calls })
+  })
+
+  test('ErrAlreadyDecided with no context and no known target stays decide-only', async () => {
+    const decide = makeDecideStub({ throwOn: errAlreadyDecided() })
+    initOutageState({ getClient: () => decide.client as unknown as Client, notify: () => {} })
+    await handlePermissionClick(encodePermissionActionId('deny', h.instanceA, TOKEN_A), clickDeps())
+    expect(decide.calls).toHaveLength(1)
+    expect(slackCalls(h.stubA, h.stubB, h.stubD)).toBe(0)
+  })
+
+  test.each([
+    ['ErrNoOpenPermissionRequest', errNoOpenPermissionRequest, NO_OPEN_REQUEST_TEXT],
+    ['ErrRelayFallenBack', errRelayFallenBack, RELAY_FALLEN_BACK_TEXT],
+  ] as const)('%s repaints both clicked and tracked copies without treating the refusal as an applied verdict', async (_name, makeError, text) => {
+    const s = await duplicatePromptScenario()
+    const decide = makeDecideStub({ throwOn: makeError() })
+    initOutageState({ getClient: () => decide.client as unknown as Client, notify: () => {} })
+    await s.click('deny')
+    expect(decide.calls).toHaveLength(1)
+    expectCopyRepaints(s.stub, [s.lost, { channel: s.knownChannel, messageTs: RETRY_COPY_TS }], text)
+    expect(getLivePermission(s.instance, TOKEN_A)).toMatchObject({ handled: false })
+    s.checkIsolation()
+  })
+
+  test.each([
+    {}, { channel: 'C0UNPAIRED' }, { messageTs: 'unpaired-ts' },
+    { channel: '', messageTs: 'unpaired-ts' }, { channel: 'C0UNPAIRED', messageTs: '' },
+    { channel: 12, messageTs: 'unpaired-ts' }, { channel: 'C0UNPAIRED', messageTs: 12 },
+  ])('malformed click context %j never mixes a discovered field with the tracked primary', async context => {
+    await seedLiveEntry({ requestToken: TOKEN_A })
+    const entry = getLivePermission(h.instanceA, TOKEN_A)!
+    const decide = makeDecideStub()
+    initOutageState({ getClient: () => decide.client as unknown as Client, notify: () => {} })
+    await handlePermissionClick(encodePermissionActionId('allow', h.instanceA, TOKEN_A), clickDeps(), context as never)
+    expect(decide.calls).toHaveLength(1)
+    expectCopyRepaints(h.stubA, [{ channel: entry.channelId, messageTs: entry.messageTs }], ALLOWED_TEXT)
+  })
+
+  test.each(['invalid-action', 'wrong-persona'] as const)('%s with a valid target discovers and updates nothing', async scenario => {
+    const decide = makeDecideStub()
+    const trail = makeTrailCapture()
+    initOutageState({ getClient: () => decide.client as unknown as Client, notify: () => {} })
+    const action = scenario === 'invalid-action' ? 'invalid-action' : encodePermissionActionId('allow', h.instanceA, TOKEN_A)
+    await handlePermissionClick(action, clickDeps({ receivingPersonaKey: h.personaB.key, emitTrail: trail.emit, log: () => {} }), LOST_COPY)
+    expect(decide.calls).toEqual([])
+    expect(slackCalls(h.stubA, h.stubB, h.stubD)).toBe(0)
+    expect(getLivePermission(h.instanceA, TOKEN_A)).toBeUndefined()
+    assertNoLeak(trail.events)
+  })
+})
 
 // ---------------------------------------------------------------------------
 // Malformed action_id — parse first
@@ -995,8 +1563,9 @@ describe('handlePermissionClick — stale click', () => {
 // ---------------------------------------------------------------------------
 
 describe('handlePermissionClick — decide-error handling', () => {
-  test('ErrAlreadyDecided → silent swallow: no chat.update, no markHandled, returns true', async () => {
+  test('ErrAlreadyDecided → stale clicked-copy repaint, no markHandled, returns true', async () => {
     await seedLiveEntry({ requestToken: TOKEN_A })
+    const entry = getLivePermission(h.instanceA, TOKEN_A)!
     const decide = makeDecideStub({ throwOn: errAlreadyDecided() })
     initOutageState({ getClient: () => decide.client as unknown as Client, notify: () => {} })
     const logs: unknown[][] = []
@@ -1004,12 +1573,12 @@ describe('handlePermissionClick — decide-error handling', () => {
     const result = await handlePermissionClick(
       encodePermissionActionId('allow', h.instanceA, TOKEN_A),
       clickDeps({ log: (...args: unknown[]) => logs.push(args) }),
+      { channel: entry.channelId, messageTs: entry.messageTs },
     )
 
     expect(result).toBe(true)
     expect(decide.calls).toHaveLength(1)
-    // no chat.update from the click handler on ErrAlreadyDecided.
-    expect(h.stubA.calls.update).toHaveLength(0)
+    expectCopyRepaints(h.stubA, [{ channel: entry.channelId, messageTs: entry.messageTs }], STALE_COPY_TEXT)
     expect(h.stubB.calls.update).toHaveLength(0)
     // markHandled was NOT called: the entry remains pristine.
     expect(getLivePermission(h.instanceA, TOKEN_A)?.handled).toBe(false)
