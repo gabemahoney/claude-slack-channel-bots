@@ -116,6 +116,7 @@ const KEY_STEP_CALLS = 2 // revalidation get, key
 const GATE_STEP_CALLS = 3 // gate observation get, then a key step
 /** A definite refusal of the *text* call; Enter never removes an earlier text. */
 export function deliveryTextWasRefused(error: unknown): boolean {
+  if (error instanceof DeliveryBudgetWait) return true
   const facts = submissionUnconfirmedFactsOf(error, 'text')
   if (facts) return facts.kind === 'not_started'
   const cls = classifyAdError(error).errorClass
