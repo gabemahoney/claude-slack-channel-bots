@@ -34,18 +34,21 @@
  * file, pre-persona keys) lives in tests/shipped-docs.test.ts, which covers
  * this skill with the rest of the shipped text.
  *
- * Reads repo files only; writes nothing.
+ * Reads repo files; extracted jq filters consume synthetic input in scratch homes.
  *
  * SPDX-License-Identifier: MIT
  */
 
 import { describe, expect, test } from 'bun:test'
 
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, statSync, mkdtempSync, rmSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
 import { dirname, resolve } from 'node:path'
 
 import { SET_CHANNEL_DELIVERY_TOOL } from '../src/channel-delivery.ts'
 import {
+  AGENT_DELIVERY_VALUES,
   CHANNEL_ENTRY_KEYS,
   CHANNEL_MODES,
   DELIVERY_MODES,
@@ -62,6 +65,8 @@ import {
 } from '../src/channel-membership-readiness.ts'
 import { flat, headingAnchors, headings, requiredSection, sectionRange, splitFences } from './test-helpers/markdown.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
+import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { COVERED_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const SKILL_FILE = 'skills/setup-slack-channel-bots/SKILL.md'
@@ -145,6 +150,109 @@ const REINSTALL_LINK = '(#update-and-reinstall-an-existing-app)'
 const MEMBERSHIP_RECORD_LINK = '(../debug-slack-channel-bots/SKILL.md#membership-setup-record-and-readback)'
 const UPGRADE_LINK = '(../../docs/migration.md#upgrading-from-018x)'
 const code = (value: string) => '`' + value + '`'
+const AGENT_DELIVERY_UPGRADE_LINK = '(../../docs/migration.md#upgrading-to-per-bot-agent-delivery)'
+const agentDeliveryInventory = (doc: string) => requiredSection(doc, titled(3, 'State directory and config.json'), SKILL_FILE)
+
+describe('setup wizard: per-Bot Agent Delivery', () => {
+  test('asks for a choice and explains both values apart from channel delivery', () => {
+    const text = flat(personaStep(skill, 'Agent Delivery'))
+    expect(text).toMatch(/ask[^.]*choose[^.]*Agent Delivery/i)
+    for (const value of AGENT_DELIVERY_VALUES) expect(text).toContain(code('"' + value + '"'))
+    expect(text).toContain('Busy Send holds messages and hands them over when the Bot is ready')
+    expect(text).toContain('Typed types them in as a person would')
+    expect(text).toContain('needed where Busy Send is refused, such as the InferenceHub/Bedrock endpoint')
+    expect(text).toMatch(/neither[^.]*suggested[^.]*defaulted[^.]*recommended[^.]*pre-selected/i)
+    // Remove the prohibition, then catch positive default/recommendation wording.
+    const instructions = text.replace(/[^.]*neither[^.]*\./i, '')
+    expect(instructions).not.toMatch(/\b(?:default|recommend\w*|suggest\w*|pre-select\w*)\b/i)
+    expect(text).toContain("channel's `delivery`")
+    for (const value of DELIVERY_MODES) expect(text).toContain(code(value))
+    const titles = headings(addPersona()).map(h => h.text)
+    expect(titles.findIndex(t => titled(4, 'Agent Delivery').test(t)))
+      .toBeLessThan(titles.findIndex(t => titled(4, 'Declare the persona').test(t)))
+  })
+
+  test('the declared entry writes the Operator choice without pre-selecting either value', () => {
+    const section = personaStep(skill, 'Declare the persona')
+    expect(flat(section)).toMatch(/replace[^.]*`agent_delivery`[^.]*choice[^.]*Agent Delivery/i)
+    const entries = splitFences(section).blocks.filter(block => block.info === 'json')
+      .map(block => JSON.parse(block.body) as Record<string, unknown>)
+    expect(entries.length).toBeGreaterThan(0)
+    for (const entry of entries) {
+      expect(entry.agent_delivery).toBe('<chosen Agent Delivery>')
+      expect(sharedEntryProblems(entry)).toEqual([])
+    }
+  })
+
+  test('existing setups inventory every missing declaration and lead with the bridge migration before restart', () => {
+    const section = agentDeliveryInventory(skill)
+    const text = flat(section)
+    expect(text).toContain('[Upgrading to per-Bot Agent Delivery]' + AGENT_DELIVERY_UPGRADE_LINK)
+    expect(brokenRepoLinks(section)).toEqual([])
+    expect(text).toMatch(/list every Bot whose entry has no `agent_delivery`/i)
+    for (const value of AGENT_DELIVERY_VALUES) expect(text).toContain(code('"agent_delivery": "' + value + '"'))
+    expect(text).toMatch(/Operator's choice per Bot/i)
+    expect(text).toMatch(/if none are missing[^.]*say so/i)
+    const preparation = flat(requiredSection(skill, titled(3, 'Detect the server state'), SKILL_FILE))
+    const steps = [
+      'running 0.19.3 bridge', 'add', 'preview', 'confirm', '`reload-applied`',
+      `install the next release and agent-director ${COVERED_AD_VERSION} together`, 'restart',
+    ]
+    let position = -1
+    for (const step of steps) {
+      position = preparation.indexOf(step, position + 1)
+      expect(position, `missing or out of order: ${step}`).toBeGreaterThanOrEqual(0)
+    }
+    const detection = sectionRange(skill, titled(3, 'Detect the server state'))!
+    const migrationLinkLine = skill.slice(0, skill.indexOf(AGENT_DELIVERY_UPGRADE_LINK)).split('\n').length - 1
+    expect(migrationLinkLine).toBeLessThan(detection.start)
+  })
+
+  test('a stopped existing setup can start the bridge before migration edits and confirmation', () => {
+    const state = flat(agentDeliveryInventory(skill))
+    const detection = flat(requiredSection(skill, titled(3, 'Detect the server state'), SKILL_FILE))
+    expect(state).toContain('Locate the existing configuration below, then detect the server state in Step 3 before any edit')
+    expect(state).toContain('Use that old directory for the read-only checks in Step 3')
+    const steps = ['server: not running', 'If the bridge is stopped, the Operator starts the 0.19.3 bridge',
+      'before adding or confirming Agent Delivery', 'On the running 0.19.3 bridge, add',
+      'preview', 'confirm', '`reload-applied`',
+      `install the next release and agent-director ${COVERED_AD_VERSION} together`, 'restart onto that release']
+    let position = -1
+    for (const step of steps) {
+      position = detection.indexOf(step, position + 1)
+      expect(position, `stopped setup: missing or out of order: ${step}`).toBeGreaterThanOrEqual(0)
+    }
+    expect(detection).toContain('locate the configuration again and repeat the checks above before any edit')
+    expect(state + detection).not.toMatch(/before (?:following )?any start instruction/i)
+    expect(constraints()).toContain('NEVER start, stop or restart the server')
+    expect(takesEffect()).toContain('complete Step 3 before starting the next release')
+  })
+
+  test.each([
+    ['all missing', [{ name: 'alpha' }, { name: 'bravo' }], ['alpha', 'bravo']],
+    ['mixed', [{ name: 'alpha', agent_delivery: 'typed' }, { name: 'bravo' },
+      { name: 'charlie', agent_delivery: 'busy_send' }, { name: 'delta', agent_delivery: null },
+      { name: 'echo', agent_delivery: '' }, { name: 'foxtrot', agent_delivery: 'unsupported' }], ['bravo']],
+    ['none missing', [{ name: 'alpha', agent_delivery: 'typed' }], []],
+  ] as const)('the shipped read-only inventory lists %s', (_label, personas, expected) => {
+    // Extract just the filter; never run a shell block or open its config path.
+    const commands = splitFences(agentDeliveryInventory(skill)).blocks.flatMap(block => block.body.split('\n'))
+      .filter(line => line.startsWith('jq -r '))
+    expect(commands).toHaveLength(1)
+    const match = /^jq -r '([^'\n]+)' "\$STATE_DIR\/config\.json"$/.exec(commands[0])
+    expect(match).not.toBeNull()
+    const home = mkdtempSync(resolve(tmpdir(), 'agent-delivery-inventory-'))
+    try {
+      const result = spawnSync('jq', ['-r', match![1]], {
+        input: JSON.stringify({ personas }), encoding: 'utf8', timeout: 5000,
+        env: hostSafeChildEnv(home, { tools: ['jq'] }),
+      })
+      assertNoLeak(result)
+      expect(result.status).toBe(0)
+      expect(result.stdout.trimEnd().split('\n').filter(Boolean)).toEqual([...expected])
+    } finally { rmSync(home, { recursive: true, force: true }) }
+  })
+})
 const SETUP_RECORD_STATES = {
   subscriptions: ['verified', 'missing', 'unknown'],
   reinstall: ['complete', 'incomplete', 'unknown'],
