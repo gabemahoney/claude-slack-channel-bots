@@ -178,7 +178,11 @@ Choose with [delivery values](#delivery-values) in mind: if two personas each re
 ```sh
 CLAUDE_CONFIG_DIR=~/.claude-reviewer claude auth login --claudeai
 ```
-Use `--console` instead of `--claudeai` for a Console account. When neither the persona nor the top level sets one, Claude's own default applies. A directory that doesn't exist yet is fine when its parent exists.
+Use `--console` instead of `--claudeai` for a Console account. A directory that doesn't exist yet is fine when its parent exists.
+
+When neither the persona nor the top level sets one, new launches use Claude's own defaults: `~/.claude` for its directory and `~/.claude.json` for its global configuration. CSCB removes `CLAUDE_CONFIG_DIR` from its own environment, regardless of which shell starts the server.
+
+Two limits remain: a tmux server whose global environment already holds the variable can still pass it to the persona, and existing agent-director rows that saved an inherited value replay it on resume. CSCB does not clear those globals or rewrite saved rows.
 
 - A persona whose `claude_config_dir` can't be resolved to a real path (for example, a symlink on its path that points to nothing) is held, receiving nothing, until the directory resolves, with no restart; `server.log` shows `persona-config-dir-unresolvable`.
 - A confirmed change to a persona's effective `claude_config_dir` makes it start a new conversation on the same instance at its next launch. Nothing is deleted: the old conversation stays in the old directory, with prior sessions retained in the same AD life.
