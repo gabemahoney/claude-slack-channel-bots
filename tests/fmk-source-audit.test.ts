@@ -23,7 +23,7 @@
  * - `tmux-process-start`: a process start whose command is `tmux` (a literal
  *   in any quote style or an absolute path ending `/tmux`), including compound
  *   shell strings and `-c` scripts split by the shared source-audit helper:
- *   separators, substitutions, nohup/env/sudo wrappers and nested sh -c strings.
+ *   separators, substitutions, utility wrappers and nested shell command strings.
  *   The process starts checked are `spawn`, `spawnSync`, `exec`, `execSync`,
  *   `execFile`, `execFileSync` (bare, aliased on import, or on any receiver),
  *   the CLI's `spawnDaemon`, `Bun.spawn` and `Bun.spawnSync` (array and object
@@ -602,8 +602,61 @@ describe('one source audit over every src/ file', () => {
 // Planted violations and negative controls
 // ---------------------------------------------------------------------------
 
+/** Inert wrapper regressions use the real audit through all three shell carriers. */
+function wrapperSources(scripts: readonly string[]): Array<readonly [string, string]> {
+  return scripts.flatMap(script => [
+    [`wrapper exec ${script}`, `exec(${JSON.stringify(script)})`] as const,
+    [`wrapper shell ${script}`, `spawn('sh', ['-c', ${JSON.stringify(script)}])`] as const,
+    [`wrapper template ${script}`, 'await Bun.$`' + script + '`'] as const,
+  ])
+}
+
+const WRAPPER_GAPS = [
+  'ionice -c 3 tmux ls', 'chrt 1 tmux ls', 'taskset 1 tmux ls',
+  'flock /tmp/cscb-audit-lock tmux ls', 'runuser -u root -- tmux ls', "su -c 'tmux ls'",
+  'time --fo %e tmux ls', 'time --out file tmux ls', 'nice --adj 5 tmux ls',
+  'timeout --sig TERM 2 tmux ls', 'timeout --kill 1 2 tmux ls',
+  'xargs --arg-f file tmux ls', 'xargs --del x tmux ls', 'xargs --max-a 1 tmux ls',
+  'xargs --max-p 1 tmux ls', 'xargs --max-c 128 tmux ls', 'xargs --process-s SLOT tmux ls',
+  'env --uns NAME tmux ls', 'env --chd /tmp tmux ls', 'env --arg name tmux ls',
+  'sudo --us root tmux ls', 'sudo --gr wheel tmux ls', 'sudo --ho h tmux ls',
+  'sudo --prom p tmux ls', 'sudo --chd /tmp tmux ls', 'sudo --chr /x tmux ls',
+  'sudo --close 3 tmux ls', 'sudo --command-t 5 tmux ls', 'sudo --ro r tmux ls',
+  'sudo --ty t tmux ls', "env --spl 'tmux ls'", "env --spl='tmux ls'",
+]
+
 /** [what is planted, the synthetic source (one line), the one rule it breaks]. */
 const PLANTED: ReadonlyArray<readonly [string, string, Rule]> = [
+  ...wrapperSources([
+    ...WRAPPER_GAPS,
+    ...WRAPPER_GAPS.filter(script => /^\w+ --[\w-]+ [^'"\s]+ /.test(script))
+      .map(script => script.replace(/^(\w+ --[\w-]+) /, '$1=')),
+    ...['output', 'output-f', 'output-file'].flatMap(option => [
+      `time --${option} /tmp/timing tmux ls`, `time --${option}=/tmp/timing tmux ls`,
+    ]),
+    ...['--5', '--0', '-5', '-+5', '-0', '-+0'].map(option => `nice ${option} tmux ls`),
+    'nice -- tmux ls', 'nice -n 1 --0 tmux ls',
+    'runuser tmux -u root ls', 'runuser -u root -- tmux --help',
+    'runuser -u root -- tmux -c ls',
+    ...['su', 'runuser'].flatMap(wrapper => [
+      `${wrapper} -- root -c 'tmux ls'`, `${wrapper} root -- -c 'tmux ls'`,
+      `${wrapper} -s /usr/bin/tmux root ls`, `${wrapper} --shell=/usr/bin/tmux root ls`,
+      `${wrapper} -s /bin/bash root -- -lc 'tmux ls'`,
+    ]),
+    'ionice -tn7 -c2 tmux ls', 'ionice --classd=7 --class 2 tmux ls',
+    'chrt -f -T 100 -P200 -D300 1 tmux ls', 'chrt --sched-r 100 1 tmux ls',
+    'taskset -ac 0 tmux ls', 'taskset --cpu-l 0 tmux ls',
+    'flock -w 1 -E2 /tmp/lock tmux ls', 'flock --time=1 /tmp/lock tmux ls',
+    "flock /tmp/lock -c 'tmux ls'", "flock -- /tmp/lock --command 'tmux ls'",
+    'flock --wait=1 /tmp/lock tmux ls', "runuser --comm 'tmux ls' root",
+    "runuser root -c 'tmux ls'", "su root --command 'tmux ls'", "su --session-c='tmux ls' root",
+    'runuser --us=root --gr wheel -- tmux ls', "su -c 'env --spl=\"taskset 1 tmux ls\"'",
+    'env --ignore-s tmux ls', 'xargs --rep tmux ls', 'xargs --max-l=1 tmux ls',
+    'sudo --preserve-e tmux ls', 'sudo -k tmux ls', 'sudo --reset-timestamp tmux ls',
+    'sudo AUDIT=1 -u root tmux ls', 'ionice tmux --help', 'chrt 1 tmux --help',
+    'taskset 1 tmux --help', 'setsid tmux --help',
+    'doas -a style tmux ls',
+  ]).map(([what, source]) => [what, source, 'tmux-process-start'] as const),
   // The agent-director client's delete.
   ['client.delete', 'await client.delete({ instance_id: id })', 'client-delete'],
   ['client . delete with spacing', 'await client . delete ({ instance_id: id })', 'client-delete'],
@@ -1199,6 +1252,42 @@ const PLANTED: ReadonlyArray<readonly [string, string, Rule]> = [
 
 /** [what the source holds, the synthetic source]: none is a finding. */
 const NEGATIVE: ReadonlyArray<readonly [string, string]> = [
+  ...wrapperSources([
+    'sudo --ot u tmux ls', 'sudo --ot=u tmux ls', 'sudo --other-user u tmux ls',
+    'sudo --other-user=u tmux ls', 'sudo -U u tmux ls', 'sudo -Uu tmux ls',
+    ...['-l', '--list', '--li', '-v', '--validate', '-K', '--remove-timestamp', '-e', '--edit']
+      .map(option => `sudo ${option} tmux ls`),
+    'sudo -l --ot u tmux ls', 'sudo --list --other-user=u tmux ls',
+    'runuser -u root tmux --help', 'runuser -u root tmux -c ls',
+    'runuser tmux --user=root --command=ls',
+    ...['su', 'runuser'].flatMap(wrapper => [
+      `${wrapper} -- root echo tmux`, `${wrapper} root -- echo tmux`,
+      `${wrapper} -s /bin/echo -c 'tmux ls' root`, `${wrapper} --shell=/bin/echo -- root -c 'tmux ls'`,
+      `${wrapper} -- root --help 'tmux ls'`,
+    ]),
+    'nice --0 echo tmux', 'nice -- --0 tmux ls', 'nice -+0 echo tmux',
+    'sudo AUDIT=1 --list tmux ls', 'time -h tmux ls', 'time -V tmux ls',
+    'setsid -h tmux ls', 'setsid -V tmux ls', 'doas -L tmux ls',
+    'env --null tmux ls', 'env -0 tmux ls',
+    'doas -s tmux ls', 'doas -a tmux echo ls',
+    'time --output-file tmux echo ls',
+    'sudo --pr tmux ls', 'sudo --pr value tmux ls', 'sudo --pr=tmux ls',
+    'xargs --max tmux ls', 'ionice --cl tmux ls', 'chrt --sched 1 tmux ls',
+    'ionice -p 123 tmux ls', 'ionice --uid=1 tmux ls', 'chrt -p 123 tmux ls',
+    'chrt --max tmux ls', 'taskset -pc 0 123 tmux ls',
+    'flock -w tmux /tmp/lock echo ls', 'flock 9', 'runuser root tmux ls', 'su root tmux ls',
+    "su -c 'echo tmux ls'", "flock /tmp/lock -c 'echo tmux ls'",
+    'ionice --class tmux echo ls', 'taskset tmux echo ls', 'chrt tmux echo ls',
+    "env --spl='echo tmux ls'", "env --spl='echo x; tmux ls'",
+    'xargs --arg-f tmux echo ls', 'sudo --prom tmux echo ls',
+    "flock -c 'tmux ls' /tmp/lock", "flock /tmp/lock --comm 'tmux ls'",
+    "flock /tmp/lock --command='tmux ls'", "flock /tmp/lock -c 'tmux ls' extra",
+    'flock -- /tmp/lock -w 1 tmux ls', 'xargs --max-l 1 tmux ls',
+    "runuser -u root -c 'tmux ls'", 'runuser --user=root --shell=/bin/sh tmux ls',
+    "su root -c 'tmux ls' --help", "su -c 'tmux ls' --version",
+    ...['ionice', 'chrt', 'taskset', 'flock', 'runuser', 'su', 'time', 'nice', 'timeout', 'xargs', 'env', 'sudo']
+      .flatMap(wrapper => [`${wrapper} --help tmux ls`, `${wrapper} --version tmux ls`]),
+  ]),
   ['a Map delete', 'const pending = new Map<string, number>(); pending.delete(key)'],
   ['a Set delete', 'seen.delete(key)'],
   ['a delete on a map of clients', 'clients.delete(key)'],

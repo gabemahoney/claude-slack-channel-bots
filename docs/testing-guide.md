@@ -2466,6 +2466,14 @@ R55 has exactly four numbered downgrade phases. Row and executable controls chec
 - **No persona-name rule.** Shipped text describes no persona-name format, so no case expects one.
 - **Mutation checks off the tree.** Prove a case fails by editing an in-memory or `mkdtempSync` copy; a shipped file edited in place to probe a case is restored byte for byte.
 
+### Shell command audit wrappers
+
+The shared `shellCommands` lexer in `tests/test-helpers/source-audit.ts` follows utility wrappers, including `ionice`, `chrt`, `taskset`, `flock`, `runuser` and `su`. Keep their option operands and positional operands distinct from executable names. Resolve long options by exact name or a unique getopt prefix against the utility's complete option table, including flags that could make a prefix ambiguous.
+
+`su` and `runuser` permute their options up to `--`, then forward shell argv after the username. Classify the selected shell executable and its arguments through the same interpreter rules; only an interpreter gives a command string shell semantics. `flock`'s positional `-c`/`--command` carries a shell string. `env -S`/`--split-string` (including unique prefixes) carries argv instead; punctuation stays data until an interpreter gives it shell semantics.
+
+Keep GNU time's canonical `output-file` name in its option table and recognize nice's legacy numeric adjustments before getopt. Sudo list/check, validate, edit and remove-timestamp modes do not execute the named command; `-U`/`--other-user` is restricted to list/check mode and must yield no command. Help/version and existing-process modes also yield no command. `tests/fmk-source-audit.test.ts` plants these boundaries and their benign controls through the real audit with inert strings.
+
 ## Assertions
 
 - Use `expect(x).toBe(y)` for primitives
