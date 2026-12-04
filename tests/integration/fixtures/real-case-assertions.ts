@@ -2,7 +2,6 @@
 import { existsSync, readFileSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { GetResult } from 'agent-director'
-import { CLAUDE_PROFILE, CODEX_PROFILE } from '../../../src/agent-profiles.ts'
 import { auditReceipts, captureReceiptJournal, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, readShimLog, receiptJournal, receiptsRecord, shimWords, shimCommand, transcriptFiles, workloadItem, workloadItems, type TranscriptEntry } from './transcript-receipts.ts'
 import { assertBusyProof, emitBusyProofFailure, pollBusyProof, type BusyProofSnapshot } from './busy-proof.ts'
 function check(value: unknown, reason: string): asserts value { if (!value) throw new Error(reason) }
@@ -557,7 +556,11 @@ export function shimCalls(text: string): KeyCall[] {
 }
 function blocks(e:any):any[] { return e.value?.type==='assistant'&&Array.isArray(e.value?.message?.content)?e.value.message.content:[] }
 
-export type MemoryLaunch = { key: string; rule: string; configDir: string; otherRule: string; replyRule: string; kind: string }
+type TemplateProfile = { readonly templateName: string; readonly agent: string }
+export type MemoryLaunch = {
+  key: string; rule: string; configDir: string; otherRule: string; replyRule: string; kind: string
+  claudeProfile: TemplateProfile; codexProfile: TemplateProfile
+}
 /** One leg's CSCB-parented calls: Claude's template allows reply alone;
  * Codex's installed template has no permission overlays or agent arguments.
  * A `spawn` leg needs a template and launches the persona only by plain spawn,
@@ -578,11 +581,11 @@ export function assertMemoryLaunchAllow(calls: readonly KeyCall[], e: MemoryLaun
   check(e.kind==='resume'||templates.length>0,'no recorded make-template')
   let claudeTemplates=0
   for(const s of templates) {
-    if(exactly(s.values('--name'),CLAUDE_PROFILE.templateName)&&exactly(s.values('--agent'),CLAUDE_PROFILE.agent)) {
+    if(exactly(s.values('--name'),e.claudeProfile.templateName)&&exactly(s.values('--agent'),e.claudeProfile.agent)) {
       claudeTemplates++
       check(exactly(s.values('--allow'),e.replyRule),'template allow is not the reply rule alone')
     } else {
-      check(exactly(s.values('--name'),CODEX_PROFILE.templateName)&&exactly(s.values('--agent'),CODEX_PROFILE.agent),'unrecognized installed template')
+      check(exactly(s.values('--name'),e.codexProfile.templateName)&&exactly(s.values('--agent'),e.codexProfile.agent),'unrecognized installed template')
       check(!s.flags.some(w=>['--allow','--deny','--ask','--agent-args'].some(f=>w===f||w.startsWith(f+'=')))&&!s.words.includes('--'),
         'Codex template carries permissions or agent arguments')
     }
@@ -958,7 +961,9 @@ try {
     // shim: one leg's CSCB-parented calls; arg: this persona's Memory-Read Rule,
     // arg2: its config directory, arg3: another persona's rule, arg4: spawn or resume.
     const { REPLY_TOOL_ALLOW_RULE } = await import(join(resolve(process.env.CSCB_PKG_DIR??'/test-repo/node_modules/claude-slack-channel-bots'),'src/agent-director-template.ts'))
-    const shown=assertMemoryLaunchAllow(calls(),{key:key!,rule:arg,configDir:arg2,otherRule:arg3,replyRule:REPLY_TOOL_ALLOW_RULE,kind:arg4})
+    const { CLAUDE_PROFILE, CODEX_PROFILE } = await import(join(resolve(process.env.CSCB_PKG_DIR??'/test-repo/node_modules/claude-slack-channel-bots'),'src/agent-profiles.ts'))
+    const shown=assertMemoryLaunchAllow(calls(),{key:key!,rule:arg,configDir:arg2,otherRule:arg3,replyRule:REPLY_TOOL_ALLOW_RULE,kind:arg4,
+      claudeProfile:CLAUDE_PROFILE,codexProfile:CODEX_PROFILE})
     console.log('recorded: memory launch allow '+JSON.stringify({key,kind:arg4,template_allow:[REPLY_TOOL_ALLOW_RULE],...(arg4==='spawn'?{spawn_allow:[arg]}:{}),...shown}))
   } else if(command==='memory-own'||command==='memory-denied'||command==='memory-attempted') {
     // memory-attempted takes note and mark; the others note, nonce and mark.

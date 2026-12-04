@@ -115,7 +115,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import { appendFileSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import ts from 'typescript'
 
 // Light list rows must be narrowed before the start sweep can consume them.
@@ -250,12 +250,59 @@ import {
   DELETE_HELPERS,
   maskLiterals,
   REMOVED_IDENTIFIERS,
+  runtimeSpecifiers,
   SOURCE_WORD_RULES,
   shellCommands,
   sourceShellLiteral,
   splitTopLevel,
   stripComments,
 } from './test-helpers/source-audit.ts'
+
+describe('image recovery fixture import boundary', () => {
+  const testsRoot = resolve(import.meta.dir)
+  const entry = resolve(testsRoot, 'integration/fixtures/real-case-assertions.ts')
+
+  // Images copy tests/ independently of the installed package. Follow only
+  // this fixture's static runtime imports/re-exports; package code is loaded
+  // dynamically through CSCB_PKG_DIR. Type-only imports load nothing.
+  function inventory(read: (file: string) => string = file => readFileSync(file, 'utf8')) {
+    const modules = new Map<string, string>(), outside: string[] = [], pending = [entry]
+    for (const file of pending) {
+      if (modules.has(file)) continue
+      const source = read(file)
+      modules.set(file, source)
+      const parsed = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true)
+      const declarations = parsed.statements.filter(node => ts.isImportDeclaration(node) || ts.isExportDeclaration(node))
+      const imports = runtimeSpecifiers(stripComments(declarations.map(node => node.getText(parsed)).join('\n')))
+      for (const specifier of imports) {
+        if (specifier.startsWith('node:')) continue
+        const target = resolve(dirname(file), specifier)
+        if ((!specifier.startsWith('.') && !specifier.startsWith('/')) || !target.startsWith(testsRoot + '/')) {
+          outside.push(`${relative(testsRoot, file)} -> ${specifier}`)
+        } else pending.push(target)
+      }
+    }
+    return { modules, outside }
+  }
+
+  test('static imports stay within tests', () => {
+    expect(inventory().outside).toEqual([])
+  })
+
+  test.each(['integration/fixtures/real-case-assertions.ts', 'integration/fixtures/busy-proof.ts'])(
+    'rejects a planted sibling-src import in a synthetic copy of %s', file => {
+      const copy = new Map(inventory().modules), target = resolve(testsRoot, file)
+      expect(copy.has(target)).toBe(true)
+      copy.set(target, copy.get(target)! + "\nimport { CLAUDE_PROFILE } from '../../../src/agent-profiles.ts'\n")
+      const result = inventory(path => {
+        const source = copy.get(path)
+        if (source === undefined) throw new Error(`missing synthetic fixture: ${path}`)
+        return source
+      })
+      expect(result.outside).toEqual([`${file} -> ../../../src/agent-profiles.ts`])
+    },
+  )
+})
 
 // ---------------------------------------------------------------------------
 // The scanner

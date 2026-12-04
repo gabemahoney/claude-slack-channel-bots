@@ -485,7 +485,7 @@ const memoryWords = {
 function memoryLaunch(words: string[][], kind = 'spawn') {
   return assertMemoryLaunchAllow(words.map((w, at) => ({ at, words: w })), {
     key: 'memory_a', rule: memoryRule('memory_a'), configDir: memoryDir('memory_a'), otherRule: memoryRule('memory_b'),
-    replyRule: REPLY_TOOL_ALLOW_RULE, kind,
+    replyRule: REPLY_TOOL_ALLOW_RULE, kind, claudeProfile: CLAUDE_PROFILE, codexProfile: CODEX_PROFILE,
   })
 }
 
@@ -501,6 +501,21 @@ describe('memory gate launch calls (memory-allow)', () => {
     expect(memoryLaunch([...freshLeg(), codexTemplate()])).toEqual({ templates: 2, launches: 1 })
     expect(memoryLaunch([memoryWords.template(), codexTemplate(), memoryWords.resume('memory_a')], 'resume')).toEqual({ templates: 2, launches: 1 })
     expect(() => memoryLaunch([codexTemplate(), memoryWords.spawn('memory_a')])).toThrow('no recorded Claude make-template')
+  })
+
+  test('memory-allow CLI loads profile facts from CSCB_PKG_DIR for mixed templates', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'memory-allow-profiles-')), log = join(home, 'shim.log')
+    try {
+      writeFileSync(log, [...freshLeg(), codexTemplate()].map((words, i) =>
+        ['call', String(i + 1), '2', '1', 'bun', words.join(' ')].join('\t')).join('\n') + '\n')
+      const result = await runFixture('fixtures/real-case-assertions.ts', [
+        'memory-allow', home, 'memory_a', log, home, memoryRule('memory_a'), memoryDir('memory_a'), memoryRule('memory_b'), 'spawn',
+      ])
+      expect(result).toEqual({ code: 0, err: [], out: ['recorded: memory launch allow ' + JSON.stringify({
+        key: 'memory_a', kind: 'spawn', template_allow: [REPLY_TOOL_ALLOW_RULE], spawn_allow: [memoryRule('memory_a')],
+        templates: 2, launches: 1,
+      })] })
+    } finally { rmSync(home, { recursive: true, force: true }) }
   })
 
   test.each(['--allow', '--deny', '--ask', '--agent-args'])('mixed boot rejects Codex %s instead of ignoring the second template', flag => {
@@ -595,6 +610,7 @@ describe('memory gate reads only CSCB-parented agent-director calls', () => {
   }
   const check = (calls: ReturnType<typeof shimCalls>, key: string, other: string) => assertMemoryLaunchAllow(calls, {
     key, rule: memoryRule(key), configDir: memoryDir(key), otherRule: memoryRule(other), replyRule: REPLY_TOOL_ALLOW_RULE, kind: 'spawn',
+    claudeProfile: CLAUDE_PROFILE, codexProfile: CODEX_PROFILE,
   })
 
   test("memory-allow gets only the leg's CSCB-parented calls, and passes on them", () => {
