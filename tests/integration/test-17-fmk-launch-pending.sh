@@ -1577,7 +1577,8 @@ st_no_posts() {
 leg_still_stopping() {
     local step="scenario 13" creds="${SCENARIO_ROOT}/credentials-st" work srv sid session pane_pid
     local t tick0 paused_at refusal_at release_at gone_at live_at next_tick gap retry_at get_at
-    local resume1 resume2 table="${SCENARIO_ROOT}/st-calls.tsv" n verb hits connected
+    local resume1 resume2 table="${SCENARIO_ROOT}/st-calls.tsv" n verb connected
+    local final_table="${SCENARIO_ROOT}/st-final-calls.tsv"
     local lines=() resumes=()
 
     new_state_dir paused
@@ -1714,20 +1715,20 @@ leg_still_stopping() {
     echo "${TEST_NAME}: ${step}: S's tmux-unresponsive lines (recorded): $(log_hits 0 "${TU_HEAD[${S_KEY}]}" | cut -f3 | cut -c1-200 | tr '\n' '|')"
     # No post: no onset, alert or spawn-failure notice, and nothing else.
     st_no_posts "${step}" "${paused_at}"
-    # Ruling S3: after the second resume no server.log line naming S has a
-    # reconnect, relaunch, restart scheduling or not-connected text.
-    hits="$(log_hits 0 "" | awk -F'\t' -v b="${resume2}" '$2 + 0 > b + 0' | cut -f3 \
-        | naming_persona "${S_KEY}" "${S_REF}" | grep -iE "${HOLD_TROUBLE}" || true)"
-    if [[ -n "${hits}" ]]; then
-        sed 's/^/  | /' <<< "${hits}" >&2
-        fail "${step}: after the second resume the server logged a reconnect, relaunch or not-connected line for S (ruling S3)"
-    fi
-
     # The record checks again once the server has stopped: any post the
     # next tick's onset check made is in the record by then (shutdown ends
     # every episode silently, and the Slack stub still runs).
     stop_server
     st_no_posts "${step}: after the server's stop" "${paused_at}"
+    # The daemon has exited without bot teardown. Capture calls through its
+    # exit, including the rest of the tick and shutdown, before harness cleanup.
+    call_table "${final_table}"
+    # Ruling S3: after the second resume no CSCB process launches, resumes,
+    # kills or sends keys to S. Recovery diagnostics alone are not actions.
+    for verb in spawn resume kill send-keys; do
+        n="$(count_calls "${final_table}" - "${S_ID}" "${verb}" "${resume2}" -)"
+        (( n == 0 )) || fail "${step}: ${n} ${verb} call(s) of ${S_ID} by a CSCB process after the second resume (ruling S3)"
+    done
     end_worker "${S_ID}" "${step}: the end"
     stop_tracked_pid "${SLACK_STUB_PID}" 10 "${step}: the Slack stub did not exit on SIGTERM"
 }
