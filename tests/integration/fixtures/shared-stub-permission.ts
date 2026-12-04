@@ -31,8 +31,9 @@ if (!existsSync('/etc/cscb-ci-image')) {
   console.error('FAIL: shared-stub-permission: refused outside the CI image')
   process.exit(2)
 }
-const { captureLiveLife, waitForLifeExit } = await import('./ended-life.ts')
-const { pairReceipt, auditSubmissions, formatSubmissionIssues } = await import('./stub-submission-audit.ts')
+const { captureLiveLife, waitForLifeExit, pidAlive } = await import('./ended-life.ts')
+const { pairReceipt, auditSubmissions, formatSubmissionIssues, readStubHooks, textHash } = await import('./stub-submission-audit.ts')
+const { waitForCoveredReconnect, installLifecycleTrace, reconnectLogProjection, reconnectWindowSummary } = await import('./shared-stub-lifecycle.ts')
 
 // The redacted failure line's fixed step label and last bound AD row state.
 let failureStep = 'prerequisites'
@@ -75,12 +76,12 @@ function scratchPath(root: string, path: string, directory = false): string {
   } else requireFact(!directory)
   return path
 }
-function boundedText(path: string, absent = false): string {
+function boundedText(path: string, absent = false, limit = 1024 * 1024): string {
   if (absent && !existsSync(path)) return ''
   const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW)
   try {
     const st = fstatSync(fd)
-    requireFact(st.isFile() && st.size <= 1024 * 1024)
+    requireFact(st.isFile() && st.size <= limit)
     const bytes = Buffer.alloc(st.size)
     requireFact(readSync(fd, bytes, 0, bytes.length, 0) === bytes.length)
     return bytes.toString('utf8')
@@ -147,6 +148,8 @@ async function noticeControl(client: NoticeClient, command: string, id: string, 
   const save = (phase: string, row: typeof first, exclusive = false) =>
     writeNoticeEvidence(evidence, { ...identity, phase, state: row.state, last_seen_at: row.last_seen_at, old_life: oldLife }, exclusive)
   let startupResumed = false
+  let coveredEndTaken: (() => boolean) | undefined
+  let coveredResumeTaken: ((row: typeof first) => boolean) | undefined
   if (command === 'notice-end') {
     noticeFact('end-waiting', first.state === 'waiting'); clean(first)
     noticeFact('evidence-absent', !existsSync(evidence))
@@ -158,6 +161,20 @@ async function noticeControl(client: NoticeClient, command: string, id: string, 
     failureFacts.check = 'end-live-life'
     try { oldLife = captureLiveLife(fresh) }
     catch (error) { Object.assign(failureFacts, barrierFacts(error)); throw error }
+    if (first.busy_send === 'covered') {
+      noticeFact('end-route', fresh.busy_send === 'covered')
+      const record = scratchPath(realpathSync(process.env.SCENARIO_ROOT!),
+        join(modes, '..', `stub-claude-hooks.${first.session_id}.jsonl`))
+      const before = boundedText(record, true), hash = textHash(sentinel)
+      noticeFact('end-hook-history', !before || before.endsWith('\n'))
+      coveredEndTaken = () => {
+        const current = boundedText(record, true)
+        noticeFact('end-hook-history', current.startsWith(before))
+        return current.slice(before.length).split('\n').slice(0, -1).filter(Boolean).map(line => JSON.parse(line))
+          .filter(h => h.command === 'covered-end-take-in' && h.event === 'FileChanged' &&
+            h.instance_id === id && h.session_id === first.session_id && h.pid === oldLife.pid && h.text_hash === hash).length === 1
+      }
+    }
     save('end-requested', fresh, true)
     failureFacts.check = 'send-keys'
     await client.sendKeys({ instance_id: id, text: sentinel })
@@ -197,6 +214,39 @@ async function noticeControl(client: NoticeClient, command: string, id: string, 
       }
       const fresh = await read()
       noticeFact('resume-fresh-ended', fresh.state === 'ended' && fresh.last_seen_at === first.last_seen_at); clean(fresh)
+      if (first.busy_send === 'covered') {
+        noticeFact('resume-route', fresh.busy_send === 'covered')
+        const root = realpathSync(process.env.SCENARIO_ROOT!)
+        const record = scratchPath(root, join(modes, '..', `stub-claude-hooks.${first.session_id}.jsonl`))
+        const queuePath = scratchPath(root, join(process.env.SLACK_STATE_DIR!, 'queue', key + '.jsonl'))
+        const records = (text: string) => text.split('\n').slice(0, -1).filter(Boolean).map(line => JSON.parse(line))
+        const before = boundedText(record, true), resumedAt = Date.now()
+        noticeFact('resume-hook-history', !before || before.endsWith('\n'))
+        const earlierRequests = new Set(records(boundedText(queuePath, true))
+          .filter(r => r.kind === 'submitted').map(r => r.delivery_request_id))
+        let worker: ReturnType<typeof captureLiveLife> | undefined
+        coveredResumeTaken = row => {
+          failureFacts.check = 'resume-live-life'
+          const live = captureLiveLife(row)
+          noticeFact('resume-worker', live.pid !== oldLife.pid && live.tmux_session_id !== oldLife.tmux_session_id &&
+            (!worker || (live.pid === worker.pid && live.tmux_session_id === worker.tmux_session_id)))
+          worker = live
+          const current = boundedText(record, true)
+          noticeFact('resume-hook-history', current.startsWith(before))
+          const hooks = records(current.slice(before.length)).filter(h => h.command === 'covered-take-in' &&
+            h.event === 'FileChanged' && h.instance_id === id && h.session_id === first.session_id && h.pid === live.pid)
+          const queue = records(boundedText(queuePath, true))
+          // A new AD request intent binds the exact part to this conversation;
+          // the worker's decoded FileChanged body independently proves take-in.
+          return queue.some(r => r.kind === 'submitted' && r.instance_id === id && r.session_id === first.session_id &&
+            typeof r.delivery_request_id === 'string' && !!r.delivery_request_id && !earlierRequests.has(r.delivery_request_id) &&
+            typeof r.caller_uuid === 'string' && !!r.caller_uuid && Number.isFinite(r.at) && r.at >= resumedAt &&
+            Number.isSafeInteger(r.part) && r.part > 0 &&
+            !queue.some(other => other.kind === 'refused' && other.seq === r.seq && other.attempt === r.attempt) &&
+            queue.some(fixed => fixed.kind === 'fixed' && fixed.seq === r.seq && typeof fixed.parts?.[r.part - 1] === 'string' &&
+              hooks.some(h => h.text_hash === textHash(fixed.parts[r.part - 1]) && Number.isFinite(Number(h.at)) && Number(h.at) * 1000 >= r.at)))
+        }
+      }
       save('resume-requested', fresh)
       // AD owns the launch and refuses any still-held/conflicting session. Any
       // error (including an uncertain create) fails without automatic retry.
@@ -229,11 +279,138 @@ async function noticeControl(client: NoticeClient, command: string, id: string, 
       console.log(JSON.stringify({ ...identity, state: row.state }))
       return
     }
-    noticeFact('transition-state', passing.includes(row.state))
+    if (command === 'notice-end' && row.state === 'working' && coveredEndTaken) {
+      noticeFact('end-take-in', row.busy_send === 'covered' && coveredEndTaken())
+      clean(row)
+    } else if (command === 'notice-resume' && !startupResumed && row.state === 'working' && coveredResumeTaken) {
+      noticeFact('resume-take-in', row.busy_send === 'covered' && coveredResumeTaken(row))
+      clean(row)
+    } else noticeFact('transition-state', passing.includes(row.state))
     if (!last) await Bun.sleep(100)
   } while (!last)
   failureFacts.check = 'transition-timeout'
   throw new Error('notice worker transition not observed')
+}
+/** A restart can defer its reconnect until the held head fires Stop. Observe
+ * that owner's new launch/connection before the next strict receipt call. */
+async function reconnectControl(client: Pick<NoticeClient, 'get'>, command: string, first: any,
+  root: string, bin: string, work: string, key: string, evidenceArg: string) {
+  if (first.busy_send !== 'covered') { console.log('legacy'); return }
+  const { lifecycleProjection } = await import('./shared-stub-lifecycle.ts')
+  const evidence = scratchPath(root, evidenceArg), tracePath = scratchPath(root, evidence + '.trace.jsonl')
+  const control = scratchPath(root, join(bin, `stub-claude-hooks.${first.session_id}`))
+  const mcp = scratchPath(root, join(bin, `stub-mcp-sessions.${textHash(work)}.jsonl`))
+  const callTrace = scratchPath(root, join(root, 'evidence/covered-lifecycle.jsonl'))
+  const seen = new Set<string>()
+  const observations: Record<string, unknown>[] = []
+  let priorLife: { pid: number; launch: string } | undefined
+  const trace = (value: object) => {
+    const safe = lifecycleProjection(value as Record<string, unknown>)
+    observations.push(safe)
+    const line = JSON.stringify(safe)
+    appendControl(tracePath, line + '\n')
+    console.error('stub-lifecycle: ' + line)
+  }
+  const rows = (text: string) => text.slice(0, text.lastIndexOf('\n') + 1).split('\n').filter(Boolean).map(line => JSON.parse(line))
+  const saveSummary = (summary: object) => {
+    const path = scratchPath(root, evidence + '.summary.json'), temp = scratchPath(root, path + '.tmp')
+    const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NONBLOCK | constants.O_NOFOLLOW, 0o600)
+    try {
+      requireFact(fstatSync(fd).isFile())
+      const text = JSON.stringify(summary) + '\n'
+      requireFact(writeSync(fd, text) === Buffer.byteLength(text))
+    } finally { closeSync(fd) }
+    renameSync(temp, path)
+    console.error('stub-lifecycle-summary: ' + JSON.stringify(summary))
+  }
+  const observe = async (initial?: any): Promise<import('./shared-stub-lifecycle.ts').LifecycleSnapshot> => {
+    const row = initial ?? await client.get({ instance_id: first.instance_id })
+    failureState = ['waiting', 'working', 'ask_user', 'check_permission', 'pending', 'missing', 'ended'].includes(row.state) ? row.state : 'invalid'
+    requireFact(row.instance_id === first.instance_id && row.agent === 'claude' && row.busy_send === 'covered')
+    const identity = { instance_id: row.instance_id, session_id: row.session_id, state: row.state,
+      cwd: realpathSync(row.cwd), labels: { persona: row.labels?.persona, service: row.labels?.service } }
+    requireFact(identity.cwd === work && identity.labels.persona === key && identity.labels.service === 'cscb')
+    if (priorLife) trace({ event: 'prior-worker', at: Date.now(), pid: priorLife.pid, launch: priorLife.launch,
+      process: pidAlive(priorLife.pid) ? 'alive' : 'gone' })
+    let life: { pid: number; launch: string } | undefined
+    if (['waiting', 'working', 'ask_user', 'check_permission'].includes(row.state)) {
+      try { const live = captureLiveLife(row); life = { pid: live.pid, launch: live.tmux_session_id } }
+      catch { trace({ event: 'life-unavailable', at: Date.now(), state: row.state }) }
+    }
+    const controlsText = boundedText(control, true)
+    const controls = controlsText.split('\n').slice(0, -1).length
+    const cursorText = boundedText(scratchPath(root, control + '.cursor'), true)
+    requireFact(cursorText === '' && controls === 0 || /^(0|[1-9][0-9]{0,8})\n$/.test(cursorText))
+    const cursor = cursorText ? Number(cursorText.trim()) : 0
+    const connections = rows(boundedText(mcp, true)).filter(r => r.event === 'connected').map(r => {
+      requireFact(typeof r.session_id === 'string' && /^[a-f0-9-]{36}$/.test(r.session_id))
+      let worker = 0
+      if (Number.isSafeInteger(r.pid) && r.pid > 0) {
+        try {
+          const stat = readFileSync(`/proc/${r.pid}/stat`, 'utf8'), fields = stat.slice(stat.lastIndexOf(') ') + 2).split(' ')
+          if (fields[0] !== 'Z') worker = Number(fields[1])
+        } catch {} // An old MCP child may already have exited.
+      }
+      return { session_id: r.session_id, worker }
+    })
+    for (const hook of rows(boundedText(scratchPath(root, control + '.jsonl'), true))) {
+      const projected = lifecycleProjection({ event: 'hook', ...hook })
+      const line = JSON.stringify(projected)
+      if (!seen.has(line)) { seen.add(line); trace(projected) }
+    }
+    for (const call of rows(boundedText(callTrace, true, 4 * 1024 * 1024)).filter(r => r.instance_id === first.instance_id)) {
+      const projected = lifecycleProjection({ event: 'ad-call', ...call }), line = JSON.stringify(projected)
+      if (!seen.has(line)) { seen.add(line); trace(projected) }
+    }
+    const serverLog = scratchPath(root, join(process.env.SLACK_STATE_DIR!, 'server.log'))
+    for (const line of boundedText(serverLog, true, 16 * 1024 * 1024).split('\n').slice(0, -1)) {
+      for (const projected of reconnectLogProjection(line, key)) {
+        const safe = JSON.stringify(projected)
+        if (!seen.has(safe)) { seen.add(safe); trace(projected) }
+      }
+    }
+    return { row: identity, life, connections, controls, cursor, observedAt: Date.now() }
+  }
+  const saveRead = (s: import('./shared-stub-lifecycle.ts').LifecycleSnapshot) => trace(lifecycleProjection({
+    event: 'ad-read', at: Date.now(), state: s.row.state, session_id: s.row.session_id,
+    pid: s.life?.pid, launch: s.life?.launch, controls: s.controls, cursor: s.cursor,
+    connections: s.connections.length,
+  }))
+  if (command === 'reconnect-mark') {
+    requireFact(!existsSync(evidence))
+    const before = await observe(first)
+    requireFact(before.life && !['pending', 'ended', 'missing'].includes(first.state))
+    saveRead(before)
+    writeNoticeEvidence(evidence, before, true)
+  } else {
+    const saved = rows(boundedText(evidence))
+    requireFact(saved.length === 1 && saved[0].row?.instance_id === first.instance_id && saved[0].row?.cwd === work)
+    const before = saved[0]
+    priorLife = before.life
+    let last: import('./shared-stub-lifecycle.ts').LifecycleSnapshot | undefined
+    try {
+      if (command === 'reconnect-observe') { last = await observe(first); saveRead(last) }
+      else {
+        const after = await waitForCoveredReconnect(before, { observe, trace: s => { last = s; saveRead(s) },
+          now: () => Date.now(), sleep: ms => Bun.sleep(ms) })
+        requireFact(after.row.session_id === before.row.session_id)
+      }
+    } finally {
+      // Collect even when the barrier fails. This journal is ours, beside the
+      // scratch stub; AD is consulted only through the existing client verbs.
+      // A diagnostic failure cannot change the barrier/receipt's verdict.
+      try {
+        const exits = rows(boundedText(scratchPath(root, join(bin, 'stub-claude-exits.jsonl')), true, 65536))
+        const summary = reconnectWindowSummary({ covered: true, before, after: last,
+          from: before.observedAt, to: Date.now(), exits, observations })
+        saveSummary(summary!)
+      } catch {
+        try { saveSummary({ collection: 'unavailable' }) }
+        catch { console.error('stub-lifecycle-summary: {"collection":"unavailable"}') }
+      }
+    }
+  }
+  console.log('covered')
 }
 async function run() {
   failureStep = 'prerequisites'
@@ -241,7 +418,7 @@ async function run() {
   failureFacts = {}
   const [binArg, command, workArg, key, token, archive] = process.argv.slice(2)
   requireFact(binArg && workArg && ['setup', 'permission-1', 'permission-2', 'receipt', 'outcome',
-    'complete-1', 'complete-2', 'notice-setup', 'notice-end', 'notice-ended', 'notice-resume'].includes(command))
+    'complete-1', 'complete-2', 'notice-setup', 'notice-end', 'notice-ended', 'notice-resume', 'reconnect-mark', 'reconnect-wait', 'reconnect-observe'].includes(command))
   const root = realpathSync(process.env.SCENARIO_ROOT!)
   const bin = realpathSync(scratchPath(root, binArg, true))
   const work = realpathSync(scratchPath(root, workArg, true))
@@ -286,11 +463,23 @@ async function run() {
   const client = await Client.create({ createIfMissing: false, callTimeoutMs: 5000,
     logger: { debug() {}, info() {}, warn() {}, error() {} } })
   try {
+    // Only this helper's client is instrumented, after its image/scratch guards.
+    // Scenarios without a recovery evidence directory retain their normal path.
+    if (existsSync(join(root, 'evidence'))) {
+      const callTrace = scratchPath(root, join(root, 'evidence/covered-lifecycle.jsonl'))
+      installLifecycleTrace(client, row => appendControl(callTrace, JSON.stringify(row) + '\n'))
+    }
     const id = personaInstanceId(key)
     failureStep = 'session binding'
     const first = await client.get({ instance_id: id })
     const session = first.session_id
     requireFact(/^[a-f0-9-]{36}$/.test(session))
+    if (command.startsWith('reconnect-')) {
+      failureStep = 'covered reconnect observer'
+      requireFact(token && !archive && process.argv.slice(2).length === 5)
+      await reconnectControl(client, command, first, root, bin, work, key, token)
+      return
+    }
     const bind = (row: typeof first) => {
       failureState = typeof row?.state === 'string' && /^[a-z_]{1,32}$/.test(row.state) ? row.state : 'invalid'
       requireFact(row.instance_id === id && row.session_id === session && row.agent === 'claude' &&
@@ -364,15 +553,16 @@ async function run() {
       })
       const target = token ? JSON.parse(token) : undefined
       if (target) requireFact(typeof target.channel === 'string' && typeof target.ts === 'string')
-      const held = () => {
-        const all = observe(), rows = queue()
+      const held = async () => {
+        const current = observe(), rows = queue()
+        const all = first.busy_send === 'covered' ? await readStubHooks(root, id) : current
         // The scenario archive preserves accepts removed by compaction.
         if (archive) {
           const issues = auditSubmissions(rows, all)
           for (const line of formatSubmissionIssues(issues)) console.error(line)
           requireFact(!issues.length)
         }
-        try { return pairReceipt(rows, all, target) }
+        try { return pairReceipt(rows, all, target, first) }
         catch (error) {
           const issues = (error as { issues?: import('./stub-submission-audit.ts').SubmissionIssue[] }).issues ?? auditSubmissions(rows, all)
           for (const line of formatSubmissionIssues(issues)) console.error(line)
@@ -383,7 +573,7 @@ async function run() {
       }
       failureStep = 'receipt: no submitted record'
       let submission
-      while (!(submission = held())) {
+      while (!(submission = await held())) {
         failureFacts.elapsed_ms = Date.now() - waitStarted
         requireFact(Date.now() < deadline)
         bind(await client.get({ instance_id: id }))

@@ -24,6 +24,7 @@ import type { Client } from 'agent-director'
 import type { Persona } from '../src/config.ts'
 import {
   _resetPollerState,
+  getLivePermission,
   stopPermissionPoller,
   type PollerDeps,
 } from '../src/permission-poller.ts'
@@ -295,7 +296,7 @@ describe('permission-poller — trail file end-to-end ()', () => {
 
   test.each<[WebApiOutcome, string]>([
     [{ kind: 'platform', error: 'channel_not_found' }, 'channel_not_found'],
-    [{ kind: 'network' }, 'network_error'],
+    [{ kind: 'network' }, 'outcome_unknown'],
   ])('failure: Slack %o → chat_post.attempted{ok=false,error=<class>} persisted; neither the file nor the log leaks', async (outcome, errorClass) => {
     const getClient = () => ({
       list: async () => ({ spawns: [checkPermRow()] }),
@@ -321,7 +322,23 @@ describe('permission-poller — trail file end-to-end ()', () => {
     expect(post!['ok']).toBe(false)
     expect(post!['error']).toBe(errorClass)
     expect(post!['channel']).toBe(CHANNEL_CH)
-    expect(logCalls.filter((args) => String(args[0]).includes('chat.postMessage failed'))).toHaveLength(1)
+    expect(logCalls.filter((args) => String(args[0]).includes('chat.postMessage failed'))).toHaveLength(outcome.kind === 'network' ? 0 : 1)
+    if (outcome.kind === 'network') {
+      expect(post!['slack_ts']).toBeUndefined()
+      expect(getLivePermission(INSTANCE_C, TOKEN_A)).toBeUndefined()
+      expect(logCalls.filter((args) => String(args[0]).includes('persona-destination-failed'))).toEqual([])
+      stubA.script.post.push({ kind: 'ok', result: { ts: SLACK_RETURNED_TS } })
+      await ivl.tick(20) // A2 rederives at the ordinary next tick, with no hold delay.
+      const attempts = readAllLines().filter(e => e['event'] === 'cscb.chat_post.attempted' && e['request_token'] === TOKEN_A)
+      expect(attempts).toHaveLength(2)
+      expect(attempts[0]).toMatchObject({ ok: false, error: 'outcome_unknown', channel: CHANNEL_CH })
+      expect(attempts[1]).toMatchObject({ ok: true, slack_ts: SLACK_RETURNED_TS, channel: CHANNEL_CH })
+      expect(getLivePermission(INSTANCE_C, TOKEN_A)).toMatchObject({ channelId: CHANNEL_CH, messageTs: SLACK_RETURNED_TS })
+      await ivl.tick(20)
+      expect(stubA.calls.postMessage).toHaveLength(2)
+      expect(logCalls.filter((args) => String(args[0]).includes('chat.postMessage failed'))).toEqual([])
+      expect(logCalls.filter((args) => String(args[0]).includes('persona-destination-failed'))).toEqual([])
+    }
     assertNoLeak({ logCalls, trail: writtenFile(trailFile()) }, 'trail-file post failure')
   })
 

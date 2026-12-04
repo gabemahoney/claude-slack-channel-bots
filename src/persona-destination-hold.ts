@@ -19,9 +19,12 @@
  *   (`chat.postMessage`) except a payload error specific to one message
  *   (`MESSAGE_PAYLOAD_ERRORS`: `invalid_blocks`, `msg_too_long`, …). So
  *   `missing_scope`, `not_in_channel`, `channel_not_found`, `is_archived`,
- *   any other conversation or permission error, and the Slack-unreachable
- *   class (`network_error`, `aborted`, `unknown_error`, `ratelimited`,
- *   timeouts) are held and retried, never dropped.
+ *   any other definite conversation or permission error are held and retried.
+ *   A post with unknown outcome is consumed like a notice posted without a
+ *   ts, never queued or replayed; it neither opens nor clears an episode.
+ *   Re-derived permission prompts deliberately try again on a later tick
+ *   (A2); they do not use the notice FIFO. A timed-out open remains retryable
+ *   because no message has yet been sent.
  * - A payload error is not a destination failure (`isDestinationFailure`): it
  *   neither opens nor extends an episode and never holds the persona's other
  *   prompts and notices. The item follows its per-item handling: a prompt is
@@ -120,14 +123,11 @@
  * throws, and a caller that throws before posting must `release` it (a
  * `finally`), or the persona would stay held with no timer.
  *
- * Production caveat (accepted): the long-lived Web API client
- * (`persona-slack-clients.ts`) keeps the library's own retry policy, about
- * ten retries over about 30 minutes, and waits out rate limits itself. So a
- * network-class failure reaches the hold only after about 30 minutes, and a
- * rate-limited rejection carrying `retryAfter` does not reach it at all; only
- * platform errors (`missing_scope`, `not_in_channel`, `channel_not_found`)
- * arrive at once. The hold handles every class the same way anyway; tests
- * drive it through the Slack stub.
+ * The long-lived client stops coded transport/HTTP retries for writes, so
+ * uncertain posts reach this hold after their first failed attempt. It still
+ * waits/retries valid 429 responses under the SDK budget. Scoped read-only
+ * calls retain their default retry policy. Definite platform errors reach
+ * the hold directly. Unknown notices must never enter destination backoff.
  *
  * Per persona: each persona has its own entry, schedule, FIFO,
  * timer and in-flight guard; nothing spans two personas, so one persona's
@@ -373,7 +373,7 @@ interface HoldEntry {
 }
 
 /** How a settled attempt counts. */
-type SettledAs = 'posted' | 'refused' | 'payload' | 'destination'
+type SettledAs = 'posted' | 'unknown' | 'refused' | 'payload' | 'destination'
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -390,6 +390,7 @@ export function isDestinationFailure(failure: Pick<DestinationFailure, 'step' | 
 
 /** How a result counts, without the episode bookkeeping. Pure. */
 function settledAs(result: DestinationPostResult): SettledAs {
+  if (result.outcome === 'unknown') return 'unknown'
   if (result.outcome === 'posted') return 'posted'
   if (result.outcome === 'refused' || result.outcome === 'cancelled') return 'refused'
   return isDestinationFailure(result) ? 'destination' : 'payload'
@@ -518,6 +519,9 @@ export function createPersonaDestinationHold(deps: PersonaDestinationHoldDeps): 
     result: DestinationPostResult,
   ): SettledAs {
     const current = entry.episode !== undefined && started === entry.generation
+    // Consume uncertainty without asserting recovery or starting another
+    // attempt. An existing episode still governs the persona's other work.
+    if (result.outcome === 'unknown') return 'unknown'
     if (result.outcome === 'posted') {
       if (current) closeEpisode(entry, at)
       return 'posted'
@@ -778,7 +782,7 @@ export function createPersonaDestinationHold(deps: PersonaDestinationHoldDeps): 
           entry.attempting = undefined
         }
         // A posted notice leaves the FIFO before any bookkeeping, so nothing can repost it.
-        if (result.outcome === 'posted') removeQueued(entry, queued)
+        if (result.outcome === 'posted' || result.outcome === 'unknown') removeQueued(entry, queued)
         if (!isCurrent(entry)) return
         if (queued.notice.message.tracking?.signal.aborted) { removeQueued(entry, queued); continue }
         const settled = settleSafely(entry, started, persona, at, result)

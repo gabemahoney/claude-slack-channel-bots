@@ -21,8 +21,10 @@
  * - `finished-row-option`: `include_finished` or `include-finished` anywhere.
  * - `ad-label`: `ad_owner` or `ad_pane` anywhere (HO rev 17).
  * - `tmux-process-start`: a process start whose command is `tmux` (a literal
- *   in any quote style, an absolute path ending `/tmux`, or the first word of
- *   a shell `-c` string): `spawn`, `spawnSync`, `exec`, `execSync`,
+ *   in any quote style or an absolute path ending `/tmux`), including compound
+ *   shell strings and `-c` scripts split by the shared source-audit helper:
+ *   separators, substitutions, utility wrappers and nested shell command strings.
+ *   The process starts checked are `spawn`, `spawnSync`, `exec`, `execSync`,
  *   `execFile`, `execFileSync` (bare, aliased on import, or on any receiver),
  *   the CLI's `spawnDaemon`, `Bun.spawn` and `Bun.spawnSync` (array and object
  *   forms) and `Bun.$` or `$` templates.
@@ -104,14 +106,14 @@
 
 import * as agentDirectorClient from 'agent-director'
 import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { pathToFileURL } from 'node:url'
 import { Client as MCPClient } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import ts from 'typescript'
@@ -249,6 +251,8 @@ import {
   maskLiterals,
   REMOVED_IDENTIFIERS,
   SOURCE_WORD_RULES,
+  shellCommands,
+  sourceShellLiteral,
   splitTopLevel,
   stripComments,
 } from './test-helpers/source-audit.ts'
@@ -415,19 +419,16 @@ function receiverOf(mask: string, at: number): string | undefined {
 const lastSegment = (receiver: string): string => receiver.split('.').at(-1)!
 const isClientReceiver = (receiver: string): boolean => /client$/i.test(lastSegment(receiver)) || lastSegment(receiver) === 'getClient()'
 
-/** The literal text of the string or template expression `expr`, and whether it is whole (a template stops at its first `${`). */
-function literalText(expr: string): { text: string; whole: boolean } | undefined {
-  const quoted = /^(['"])([\s\S]*)\1$/.exec(expr)
-  if (quoted) return { text: quoted[2]!, whole: true }
-  if (!/^`[\s\S]*`$/.test(expr)) return undefined
-  const body = expr.slice(1, -1)
-  const cut = body.indexOf('${')
-  return cut < 0 ? { text: body, whole: true } : { text: body.slice(0, cut), whole: false }
+/** Decoded shell text; retain every template span and a separate inventory head. */
+const literalText = (expr: string): ReturnType<typeof sourceShellLiteral> => {
+  const literal = sourceShellLiteral(expr)
+  return literal?.end === expr.length ? literal : undefined
 }
 
 /** The command word of a command line: its first word past any `NAME=value` assignments, or undefined when that word is not all literal. */
 function commandWordOf(literal: { text: string; whole: boolean }): string | undefined {
-  const m = /^\s*(?:[A-Za-z_]\w*=\S*\s+)*(\S*)(\s|$)/.exec(literal.text)!
+  const text = 'leading' in literal ? String(literal.leading) : literal.text
+  const m = /^\s*(?:[A-Za-z_]\w*=\S*\s+)*(\S*)(\s|$)/.exec(text)!
   return m[2] !== '' || literal.whole ? m[1]! : undefined
 }
 
@@ -440,7 +441,7 @@ const commandWord = (expr: string): string | undefined => {
 const isTmux = (word: string): boolean => word === 'tmux' || word.endsWith('/tmux')
 
 /** The elements of the array literal `expr`, or undefined when it is none. */
-const arrayElements = (expr: string): string[] | undefined => (/^\[[\s\S]*\]$/.test(expr) ? splitTopLevel(expr.slice(1, -1)) : undefined)
+const arrayElements = (expr: string): string[] | undefined => (/^\[[\s\S]*\]$/.test(expr) ? splitTopLevel(expr.slice(1, -1), true) : undefined)
 
 /**
  * A start's command expression and the argv expressions after it, from its
@@ -451,7 +452,7 @@ function commandOf(args: string[]): { command: string; argv: string[] } | undefi
   const first = args[0] ?? ''
   let elements = arrayElements(first)
   if (!elements && first.startsWith('{')) {
-    const cmd = splitTopLevel(first.slice(1, -1))
+    const cmd = splitTopLevel(first.slice(1, -1), true)
       .map((p) => /^cmd(?:\s*:\s*([\s\S]*))?$/.exec(p))
       .find((m) => m)
     if (!cmd) return undefined
@@ -489,6 +490,8 @@ interface Start {
   readonly callee: string
   readonly command: string
   readonly tracked: boolean
+  /** Decoded static template spans with opaque interpolation words. */
+  readonly shell?: string
 }
 
 /** Every call and tagged template in `code` that may start a process. */
@@ -502,7 +505,7 @@ function startsIn(code: string, mask: string): Start[] {
     if (receiver === undefined && /\bfunction\s*\*?\s*$/.test(mask.slice(Math.max(0, m.index - 40), m.index))) continue
     let args: string[]
     try {
-      args = splitTopLevel(callArguments(code, m.index))
+      args = splitTopLevel(callArguments(code, m.index), true)
     } catch {
       args = ['<unparsed>']
     }
@@ -514,7 +517,7 @@ function startsIn(code: string, mask: string): Start[] {
     starts.push({ callee, command: call.command, tracked })
     call.argv.forEach((arg, i) => {
       const flag = literalText(arg)
-      if (flag?.whole && /^-[A-Za-z]*c$/.test(flag.text) && i + 1 < call.argv.length) starts.push({ callee, command: call.argv[i + 1]!, tracked })
+      if (flag?.whole && /^-[A-Za-z]*c[A-Za-z]*$/.test(flag.text) && i + 1 < call.argv.length) starts.push({ callee, command: call.argv[i + 1]!, tracked })
     })
   }
   const tags = ['\\$', ...[...aliases].filter(([, imported]) => imported === '$').map(([local]) => local.replace('$', '\\$'))]
@@ -524,15 +527,13 @@ function startsIn(code: string, mask: string): Start[] {
     if (code[tick] !== '`') continue
     const receiver = m[1] ? squash(m[1]).slice(0, -1) : undefined
     if (receiver !== undefined && (!namespaces.has(receiver) || m[2] !== '$')) continue
-    const body = code.slice(tick + 1)
-    const end = body.search(/(?<!\\)(?:`|\$\{)/)
-    if (end < 0) continue
-    const leading = body.slice(0, end)
-    const whole = body[end] === '`'
-    const word = commandWordOf({ text: leading, whole })
-    // A non-literal command is keyed by the template's head through its first substitution (`${bin}`).
-    const command = word !== undefined ? `'${word}'` : body.slice(0, body.indexOf('}') + 1)
-    starts.push({ callee: receiver === undefined ? m[2]! : `${receiver}.$`, command, tracked: true })
+    const literal = sourceShellLiteral(code, tick)
+    if (!literal) continue
+    const word = commandWordOf(literal)
+    // Preserve the existing inventory key for a nonliteral template head.
+    const body = code.slice(tick + 1, literal.end - 1)
+    const command = word !== undefined ? JSON.stringify(word) : body.slice(0, body.indexOf('}') + 1)
+    starts.push({ callee: receiver === undefined ? m[2]! : `${receiver}.$`, command, tracked: true, shell: literal.text })
   }
   return starts
 }
@@ -567,10 +568,14 @@ function auditSources(files: ReadonlyArray<readonly [string, string]>, listed: r
 
     for (const start of startsIn(code, mask)) {
       const word = commandWord(start.command)
-      if (word !== undefined) {
-        if (isTmux(word)) add('tmux-process-start', `${start.callee}(${start.command})`)
-        continue
+      const literal = literalText(start.command)
+      const shell = start.shell ?? literal?.text
+      const shellTmux = shell !== undefined && shellCommands(shell).some(command =>
+        /^(?:['"])?(?:\/\S*\/)?tmux(?:['"])?(?:\s|$)/.test(command))
+      if ((word !== undefined && isTmux(word)) || shellTmux) {
+        add('tmux-process-start', `${start.callee}(${start.command})`)
       }
+      if (word !== undefined) continue
       if (!start.tracked) continue
       const entry = listed.find((e) => e.file === file && e.callee === start.callee && e.command === squash(start.command))
       if (entry) used.add(entry)
@@ -662,6 +667,29 @@ describe('one source audit over every src/ file', () => {
 // Planted violations and negative controls
 // ---------------------------------------------------------------------------
 
+/** Inert wrapper regressions use the real audit through all three shell carriers. */
+function wrapperSources(scripts: readonly string[]): Array<readonly [string, string]> {
+  return scripts.flatMap(script => [
+    [`wrapper exec ${script}`, `exec(${JSON.stringify(script)})`] as const,
+    [`wrapper shell ${script}`, `spawn('sh', ['-c', ${JSON.stringify(script)}])`] as const,
+    [`wrapper template ${script}`, 'await Bun.$`' + script + '`'] as const,
+  ])
+}
+
+const WRAPPER_GAPS = [
+  'ionice -c 3 tmux ls', 'chrt 1 tmux ls', 'taskset 1 tmux ls',
+  'flock /tmp/cscb-audit-lock tmux ls', 'runuser -u root -- tmux ls', "su -c 'tmux ls'",
+  'time --fo %e tmux ls', 'time --out file tmux ls', 'nice --adj 5 tmux ls',
+  'timeout --sig TERM 2 tmux ls', 'timeout --kill 1 2 tmux ls',
+  'xargs --arg-f file tmux ls', 'xargs --del x tmux ls', 'xargs --max-a 1 tmux ls',
+  'xargs --max-p 1 tmux ls', 'xargs --max-c 128 tmux ls', 'xargs --process-s SLOT tmux ls',
+  'env --uns NAME tmux ls', 'env --chd /tmp tmux ls', 'env --arg name tmux ls',
+  'sudo --us root tmux ls', 'sudo --gr wheel tmux ls', 'sudo --ho h tmux ls',
+  'sudo --prom p tmux ls', 'sudo --chd /tmp tmux ls', 'sudo --chr /x tmux ls',
+  'sudo --close 3 tmux ls', 'sudo --command-t 5 tmux ls', 'sudo --ro r tmux ls',
+  'sudo --ty t tmux ls', "env --spl 'tmux ls'", "env --spl='tmux ls'",
+]
+
 /** [what is planted, the synthetic source (one line), the one rule it breaks]. */
 const PLANTED: ReadonlyArray<readonly [string, string, Rule]> = [
   // Exact cooked Agent literals: all positions, not just values or comparisons.
@@ -711,6 +739,36 @@ const PLANTED: ReadonlyArray<readonly [string, string, Rule]> = [
   ['Agent bare membership call', 'const supported = includes(agent)', 'agent-ownership'],
   ['Agent receiver membership', 'const match = row.agent.includes(name)', 'agent-ownership'],
   ['Agent bracket receiver membership', 'const match = row["agent"]["includes"](name)', 'agent-ownership'],
+  ...wrapperSources([
+    ...WRAPPER_GAPS,
+    ...WRAPPER_GAPS.filter(script => /^\w+ --[\w-]+ [^'"\s]+ /.test(script))
+      .map(script => script.replace(/^(\w+ --[\w-]+) /, '$1=')),
+    ...['output', 'output-f', 'output-file'].flatMap(option => [
+      `time --${option} /tmp/timing tmux ls`, `time --${option}=/tmp/timing tmux ls`,
+    ]),
+    ...['--5', '--0', '-5', '-+5', '-0', '-+0'].map(option => `nice ${option} tmux ls`),
+    'nice -- tmux ls', 'nice -n 1 --0 tmux ls',
+    'runuser tmux -u root ls', 'runuser -u root -- tmux --help',
+    'runuser -u root -- tmux -c ls',
+    ...['su', 'runuser'].flatMap(wrapper => [
+      `${wrapper} -- root -c 'tmux ls'`, `${wrapper} root -- -c 'tmux ls'`,
+      `${wrapper} -s /usr/bin/tmux root ls`, `${wrapper} --shell=/usr/bin/tmux root ls`,
+      `${wrapper} -s /bin/bash root -- -lc 'tmux ls'`,
+    ]),
+    'ionice -tn7 -c2 tmux ls', 'ionice --classd=7 --class 2 tmux ls',
+    'chrt -f -T 100 -P200 -D300 1 tmux ls', 'chrt --sched-r 100 1 tmux ls',
+    'taskset -ac 0 tmux ls', 'taskset --cpu-l 0 tmux ls',
+    'flock -w 1 -E2 /tmp/lock tmux ls', 'flock --time=1 /tmp/lock tmux ls',
+    "flock /tmp/lock -c 'tmux ls'", "flock -- /tmp/lock --command 'tmux ls'",
+    'flock --wait=1 /tmp/lock tmux ls', "runuser --comm 'tmux ls' root",
+    "runuser root -c 'tmux ls'", "su root --command 'tmux ls'", "su --session-c='tmux ls' root",
+    'runuser --us=root --gr wheel -- tmux ls', "su -c 'env --spl=\"taskset 1 tmux ls\"'",
+    'env --ignore-s tmux ls', 'xargs --rep tmux ls', 'xargs --max-l=1 tmux ls',
+    'sudo --preserve-e tmux ls', 'sudo -k tmux ls', 'sudo --reset-timestamp tmux ls',
+    'sudo AUDIT=1 -u root tmux ls', 'ionice tmux --help', 'chrt 1 tmux --help',
+    'taskset 1 tmux --help', 'setsid tmux --help',
+    'doas -a style tmux ls',
+  ]).map(([what, source]) => [what, source, 'tmux-process-start'] as const),
   // The agent-director client's delete.
   ['client.delete', 'await client.delete({ instance_id: id })', 'client-delete'],
   ['client . delete with spacing', 'await client . delete ({ instance_id: id })', 'client-delete'],
@@ -768,6 +826,513 @@ const PLANTED: ReadonlyArray<readonly [string, string, Rule]> = [
   ["spawn('sh', ['-c', 'tmux …'])", "spawn('sh', ['-c', 'tmux ls'])", 'tmux-process-start'],
   ["execFileSync('/bin/bash', ['-lc', 'tmux …'])", "execFileSync('/bin/bash', ['-lc', 'tmux list-sessions'])", 'tmux-process-start'],
   ["Bun.spawn(['sh', '-c', 'tmux …'])", "Bun.spawn(['sh', '-c', 'tmux ls'])", 'tmux-process-start'],
+  // Compound shell strings must not hide a tmux start.
+  ["compound exec semicolon", "exec(\"echo ready; tmux ls\")", 'tmux-process-start'],
+  ["compound shell -c semicolon", "spawn(\"sh\", [\"-c\", \"echo ready; tmux ls\"])", 'tmux-process-start'],
+  ["compound Bun template semicolon", "await Bun.$`echo ready; tmux ls`", 'tmux-process-start'],
+  ["compound exec and", "exec(\"true && tmux ls\")", 'tmux-process-start'],
+  ["compound shell -c and", "spawn(\"sh\", [\"-c\", \"true && tmux ls\"])", 'tmux-process-start'],
+  ["compound Bun template and", "await Bun.$`true && tmux ls`", 'tmux-process-start'],
+  ["compound exec pipe", "exec(\"printf x | tmux ls\")", 'tmux-process-start'],
+  ["compound shell -c pipe", "spawn(\"sh\", [\"-c\", \"printf x | tmux ls\"])", 'tmux-process-start'],
+  ["compound Bun template pipe", "await Bun.$`printf x | tmux ls`", 'tmux-process-start'],
+  ["compound exec substitution", "exec(\"echo $(tmux ls)\")", 'tmux-process-start'],
+  ["compound shell -c substitution", "spawn(\"sh\", [\"-c\", \"echo $(tmux ls)\"])", 'tmux-process-start'],
+  ["compound Bun template substitution", "await Bun.$`echo $(tmux ls)`", 'tmux-process-start'],
+  ["compound exec nohup", "exec(\"nohup tmux ls\")", 'tmux-process-start'],
+  ["compound shell -c nohup", "spawn(\"sh\", [\"-c\", \"nohup tmux ls\"])", 'tmux-process-start'],
+  ["compound Bun template nohup", "await Bun.$`nohup tmux ls`", 'tmux-process-start'],
+  ["compound exec env", "exec(\"env MODE=test tmux ls\")", 'tmux-process-start'],
+  ["compound shell -c env", "spawn(\"sh\", [\"-c\", \"env MODE=test tmux ls\"])", 'tmux-process-start'],
+  ["compound Bun template env", "await Bun.$`env MODE=test tmux ls`", 'tmux-process-start'],
+  ["compound exec sudo", "exec(\"sudo -u root tmux ls\")", 'tmux-process-start'],
+  ["compound shell -c sudo", "spawn(\"sh\", [\"-c\", \"sudo -u root tmux ls\"])", 'tmux-process-start'],
+  ["compound Bun template sudo", "await Bun.$`sudo -u root tmux ls`", 'tmux-process-start'],
+  ["compound exec single-string shell", "exec(\"sh -c \\\"echo ready; tmux ls\\\"\")", 'tmux-process-start'],
+  ["compound shell -c single-string shell", "spawn(\"sh\", [\"-c\", \"sh -c \\\"echo ready; tmux ls\\\"\"])", 'tmux-process-start'],
+  ["compound Bun template single-string shell", "await Bun.$`sh -c \"echo ready; tmux ls\"`", 'tmux-process-start'],
+  ["compound exec spaced substitution", "exec(\"echo $( tmux ls)\")", 'tmux-process-start'],
+  ["compound exec or", "exec(\"false || /usr/bin/tmux ls\")", 'tmux-process-start'],
+  ["compound exec nested wrappers", "exec(\"nohup env MODE=test sudo -u root tmux ls\")", 'tmux-process-start'],
+  ["compound exec shell script without separator", "exec('sh -c \"tmux ls\"')", 'tmux-process-start'],
+  ["F1 quoted substitution parenthesis", "exec(\"echo $(printf ')'; tmux ls)\")", 'tmux-process-start'],
+  ["F1 single quoted backslash", "exec(\"echo '\\\\'; tmux ls\")", 'tmux-process-start'],
+  ["F1 comment apostrophe", "exec(\"echo ok # here's why\\ntmux ls\")", 'tmux-process-start'],
+  ["F1 substitution comment", "exec(\"echo $(echo ok # ) ' ignored\\ntmux ls)\")", 'tmux-process-start'],
+  ["F1 nested substitution", "exec(\"echo \\\"$(printf \\\")\\\"; echo $(tmux ls))\\\"\")", 'tmux-process-start'],
+  ["F2 nested quoted executable", "exec(\"sh -c \\\"\\\\\\\"tmux\\\\\\\" ls\\\"\")", 'tmux-process-start'],
+  ["F2 concatenated quoted executable", "exec(\"t'mu'x ls\")", 'tmux-process-start'],
+  ["F2 escaped executable", "exec(\"t\\\\mux ls\")", 'tmux-process-start'],
+  ["F4 sudo clustered operand", "exec(\"sudo -nu root tmux ls\")", 'tmux-process-start'],
+  ["F4 sudo attached operand", "exec(\"sudo -nuroot tmux ls\")", 'tmux-process-start'],
+  ["F4 env split string", "exec(\"env -S \\\"tmux ls\\\"\")", 'tmux-process-start'],
+  ["F4 env long split string", "exec(\"env --split-string=\\\"tmux ls\\\"\")", 'tmux-process-start'],
+  ["F4 shell clustered c flag", "exec(\"sh -ce \\\"tmux ls\\\"\")", 'tmux-process-start'],
+  ["F5 compound subshell", "exec(\"true; (tmux ls)\")", 'tmux-process-start'],
+  ["F5 nested grouping", "exec(\"true; ( (echo ok);(tmux ls))\")", 'tmux-process-start'],
+  ["F3 Bun template tail", "await Bun.$`echo ${ready}; tmux ls`", 'tmux-process-start'],
+  ["F3 exec template tail", "exec(`echo ${ready}; tmux ls`)", 'tmux-process-start'],
+  ["F3 shell argv template tail", "spawn(\"sh\", [\"-ce\", `echo ${ready}; tmux ls`])", 'tmux-process-start'],
+  ["F3 multiple template spans", "exec(`echo ${a} ${b}; tmux ls`)", 'tmux-process-start'],
+  ["F3 nested template expression", "await Bun.$`echo ${`nested ${ready}`}; tmux ls`", 'tmux-process-start'],
+  ["F1 literal template newline", "exec(`echo ok\ntmux ls`)", 'tmux-process-start'],
+  ["F1 tagged newline after comment", "await Bun.$`echo ok # here's why\ntmux ls`", 'tmux-process-start'],
+  ["F1 substitution quoted opener", "exec(\"echo $(printf '('; tmux ls)\")", 'tmux-process-start'],
+  ["F1 backtick quoted punctuation", "exec(\"echo `printf ')'; tmux ls`\")", 'tmux-process-start'],
+  ["F2 source unicode escape", "exec(\"echo x\\u000atmux ls\")", 'tmux-process-start'],
+  ["F3 template escaped interpolation", "exec(`echo \\${ready}; tmux ls`)", 'tmux-process-start'],
+  ["F4 env split following flags", "exec(\"env -i -S \\\"sudo -nu\\\" root tmux ls\")", 'tmux-process-start'],
+  ["F4 shell option operand", "exec(\"bash --rcfile /dev/null -ce \\\"tmux ls\\\"\")", 'tmux-process-start'],
+  ["F1 continued command word", "exec(\"t\\\\\\nmux ls\")", 'tmux-process-start'],
+  ["F1 arithmetic substitution", "exec(\"echo $(( 1 + $(tmux ls) ))\")", 'tmux-process-start'],
+  ["F4 env clustered split", "exec(\"env -iS\\\"tmux ls\\\"\")", 'tmux-process-start'],
+  ["R2 env -S direct", "exec(\"env -S 'tmux ls'\")", 'tmux-process-start'],
+  ["R2 env -S shell", "exec(\"env -S 'sh -c \\\"echo x; tmux ls\\\"'\")", 'tmux-process-start'],
+  ["R2 env --split-string= direct", "exec(\"env --split-string='tmux ls'\")", 'tmux-process-start'],
+  ["R2 env --split-string= shell", "exec(\"env --split-string='sh -c \\\"echo x; tmux ls\\\"'\")", 'tmux-process-start'],
+  ["R2 env -iS direct", "exec(\"env -iS'tmux ls'\")", 'tmux-process-start'],
+  ["R2 env -iS shell", "exec(\"env -iS'sh -c \\\"echo x; tmux ls\\\"'\")", 'tmux-process-start'],
+  ["R2 env quoted executable", "exec(\"env -S '\\\"tmux\\\" ls'\")", 'tmux-process-start'],
+  ["R2 env shell script in trailing argv", "exec(\"env -S 'sh -c' 'echo x; tmux ls'\")", 'tmux-process-start'],
+  ["R2 env nested wrapper", "exec(\"env -S 'sudo -nu root tmux ls'\")", 'tmux-process-start'],
+  ["R1 redirection fd output exec", "exec(\"echo ready; 2>/dev/null tmux ls\")", 'tmux-process-start'],
+  ["R1 redirection fd output shell -c", "spawn(\"sh\", [\"-c\", \"echo ready; 2>/dev/null tmux ls\"])", 'tmux-process-start'],
+  ["R1 redirection fd output Bun template", "await Bun.$`echo ready; 2>/dev/null tmux ls`", 'tmux-process-start'],
+  ["R1 redirection leading output exec", "exec(\"echo ready; >/tmp/cscb-audit tmux ls\")", 'tmux-process-start'],
+  ["R1 redirection leading output shell -c", "spawn(\"sh\", [\"-c\", \"echo ready; >/tmp/cscb-audit tmux ls\"])", 'tmux-process-start'],
+  ["R1 redirection leading output Bun template", "await Bun.$`echo ready; >/tmp/cscb-audit tmux ls`", 'tmux-process-start'],
+  ["R1 redirection attached output exec", "exec(\"echo ready; tmux>/dev/null\")", 'tmux-process-start'],
+  ["R1 redirection attached output shell -c", "spawn(\"sh\", [\"-c\", \"echo ready; tmux>/dev/null\"])", 'tmux-process-start'],
+  ["R1 redirection attached output Bun template", "await Bun.$`echo ready; tmux>/dev/null`", 'tmux-process-start'],
+  ["R1 redirection append exec", "exec(\"2>>/dev/null tmux ls\")", 'tmux-process-start'],
+  ["R1 redirection append shell -c", "spawn(\"sh\", [\"-c\", \"2>>/dev/null tmux ls\"])", 'tmux-process-start'],
+  ["R1 redirection append Bun template", "await Bun.$`2>>/dev/null tmux ls`", 'tmux-process-start'],
+  ["R1 redirection input exec", "exec(\"</dev/null tmux ls\")", 'tmux-process-start'],
+  ["R1 redirection input shell -c", "spawn(\"sh\", [\"-c\", \"</dev/null tmux ls\"])", 'tmux-process-start'],
+  ["R1 redirection input Bun template", "await Bun.$`</dev/null tmux ls`", 'tmux-process-start'],
+  ["R1 redirection duplicate output exec", "exec(\"2>&1 tmux ls\")", 'tmux-process-start'],
+  ["R1 redirection duplicate output shell -c", "spawn(\"sh\", [\"-c\", \"2>&1 tmux ls\"])", 'tmux-process-start'],
+  ["R1 redirection duplicate output Bun template", "await Bun.$`2>&1 tmux ls`", 'tmux-process-start'],
+  ["R1 redirection duplicate input exec", "exec(\"3<&0 tmux ls\")", 'tmux-process-start'],
+  ["R1 redirection duplicate input shell -c", "spawn(\"sh\", [\"-c\", \"3<&0 tmux ls\"])", 'tmux-process-start'],
+  ["R1 redirection duplicate input Bun template", "await Bun.$`3<&0 tmux ls`", 'tmux-process-start'],
+  ["R1 redirection combined output exec", "exec(\"&>/dev/null tmux ls\")", 'tmux-process-start'],
+  ["R1 redirection combined output shell -c", "spawn(\"sh\", [\"-c\", \"&>/dev/null tmux ls\"])", 'tmux-process-start'],
+  ["R1 redirection combined output Bun template", "await Bun.$`&>/dev/null tmux ls`", 'tmux-process-start'],
+  ["R1 redirection combined append exec", "exec(\"&>>/dev/null tmux ls\")", 'tmux-process-start'],
+  ["R1 redirection combined append shell -c", "spawn(\"sh\", [\"-c\", \"&>>/dev/null tmux ls\"])", 'tmux-process-start'],
+  ["R1 redirection combined append Bun template", "await Bun.$`&>>/dev/null tmux ls`", 'tmux-process-start'],
+  ["R1 redirection clobber exec", "exec(\">|/tmp/cscb-audit tmux ls\")", 'tmux-process-start'],
+  ["R1 redirection clobber shell -c", "spawn(\"sh\", [\"-c\", \">|/tmp/cscb-audit tmux ls\"])", 'tmux-process-start'],
+  ["R1 redirection clobber Bun template", "await Bun.$`>|/tmp/cscb-audit tmux ls`", 'tmux-process-start'],
+  ["R1 redirection read write exec", "exec(\"3<>/tmp/cscb-audit tmux ls\")", 'tmux-process-start'],
+  ["R1 redirection read write shell -c", "spawn(\"sh\", [\"-c\", \"3<>/tmp/cscb-audit tmux ls\"])", 'tmux-process-start'],
+  ["R1 redirection read write Bun template", "await Bun.$`3<>/tmp/cscb-audit tmux ls`", 'tmux-process-start'],
+  ["R1 redirection here string exec", "exec(\"<<<'data' tmux ls\")", 'tmux-process-start'],
+  ["R1 redirection here string shell -c", "spawn(\"sh\", [\"-c\", \"<<<'data' tmux ls\"])", 'tmux-process-start'],
+  ["R1 redirection here string Bun template", "await Bun.$`<<<'data' tmux ls`", 'tmux-process-start'],
+  ["R1 redirection substitution operand exec", "exec(\">$(tmux ls) echo x\")", 'tmux-process-start'],
+  ["R1 redirection substitution operand shell -c", "spawn(\"sh\", [\"-c\", \">$(tmux ls) echo x\"])", 'tmux-process-start'],
+  ["R1 redirection substitution operand Bun template", "await Bun.$`>$(tmux ls) echo x`", 'tmux-process-start'],
+  ["R1 redirection allocated fd exec", "exec(\"{output}>/tmp/cscb-audit tmux ls\")", 'tmux-process-start'],
+  ["R1 redirection allocated fd shell -c", "spawn(\"sh\", [\"-c\", \"{output}>/tmp/cscb-audit tmux ls\"])", 'tmux-process-start'],
+  ["R1 redirection allocated fd Bun template", "await Bun.$`{output}>/tmp/cscb-audit tmux ls`", 'tmux-process-start'],
+  ["R1 eval literal exec", "exec(\"eval 'echo ready; tmux ls'\")", 'tmux-process-start'],
+  ["R1 eval literal shell -c", "spawn(\"sh\", [\"-c\", \"eval 'echo ready; tmux ls'\"])", 'tmux-process-start'],
+  ["R1 eval literal Bun template", "await Bun.$`eval 'echo ready; tmux ls'`", 'tmux-process-start'],
+  ["R1 eval joined argv exec", "exec(\"eval 'echo ready;' 'tmux ls'\")", 'tmux-process-start'],
+  ["R1 eval joined argv shell -c", "spawn(\"sh\", [\"-c\", \"eval 'echo ready;' 'tmux ls'\"])", 'tmux-process-start'],
+  ["R1 eval joined argv Bun template", "await Bun.$`eval 'echo ready;' 'tmux ls'`", 'tmux-process-start'],
+  ["R1 eval terminator exec", "exec(\"eval -- 'tmux ls'\")", 'tmux-process-start'],
+  ["R1 eval terminator shell -c", "spawn(\"sh\", [\"-c\", \"eval -- 'tmux ls'\"])", 'tmux-process-start'],
+  ["R1 eval terminator Bun template", "await Bun.$`eval -- 'tmux ls'`", 'tmux-process-start'],
+  ["R1 eval command wrapper exec", "exec(\"command eval 'tmux ls'\")", 'tmux-process-start'],
+  ["R1 eval command wrapper shell -c", "spawn(\"sh\", [\"-c\", \"command eval 'tmux ls'\"])", 'tmux-process-start'],
+  ["R1 eval command wrapper Bun template", "await Bun.$`command eval 'tmux ls'`", 'tmux-process-start'],
+  ["R1 eval nested exec", "exec(\"eval \\\"eval 'tmux ls'\\\"\")", 'tmux-process-start'],
+  ["R1 eval nested shell -c", "spawn(\"sh\", [\"-c\", \"eval \\\"eval 'tmux ls'\\\"\"])", 'tmux-process-start'],
+  ["R1 eval nested Bun template", "await Bun.$`eval \"eval 'tmux ls'\"`", 'tmux-process-start'],
+  ["R1 plus errexit exec", "exec(\"sh +e -c 'tmux ls'\")", 'tmux-process-start'],
+  ["R1 plus errexit shell -c", "spawn(\"sh\", [\"-c\", \"sh +e -c 'tmux ls'\"])", 'tmux-process-start'],
+  ["R1 plus errexit Bun template", "await Bun.$`sh +e -c 'tmux ls'`", 'tmux-process-start'],
+  ["R1 plus named option exec", "exec(\"bash +o history -c 'tmux ls'\")", 'tmux-process-start'],
+  ["R1 plus named option shell -c", "spawn(\"sh\", [\"-c\", \"bash +o history -c 'tmux ls'\"])", 'tmux-process-start'],
+  ["R1 plus named option Bun template", "await Bun.$`bash +o history -c 'tmux ls'`", 'tmux-process-start'],
+  ["R1 plus shopt option exec", "exec(\"bash +O extglob -c 'tmux ls'\")", 'tmux-process-start'],
+  ["R1 plus shopt option shell -c", "spawn(\"sh\", [\"-c\", \"bash +O extglob -c 'tmux ls'\"])", 'tmux-process-start'],
+  ["R1 plus shopt option Bun template", "await Bun.$`bash +O extglob -c 'tmux ls'`", 'tmux-process-start'],
+  ["R1 plus clustered flags exec", "exec(\"sh +ex -ce 'tmux ls'\")", 'tmux-process-start'],
+  ["R1 plus clustered flags shell -c", "spawn(\"sh\", [\"-c\", \"sh +ex -ce 'tmux ls'\"])", 'tmux-process-start'],
+  ["R1 plus clustered flags Bun template", "await Bun.$`sh +ex -ce 'tmux ls'`", 'tmux-process-start'],
+  ["R2w time bare exec", "exec(\"time tmux ls\")", 'tmux-process-start'],
+  ["R2w time bare shell -c", "spawn(\"sh\", [\"-c\", \"time tmux ls\"])", 'tmux-process-start'],
+  ["R2w time bare Bun template", "await Bun.$`time tmux ls`", 'tmux-process-start'],
+  ["R2w nice bare exec", "exec(\"nice tmux ls\")", 'tmux-process-start'],
+  ["R2w nice bare shell -c", "spawn(\"sh\", [\"-c\", \"nice tmux ls\"])", 'tmux-process-start'],
+  ["R2w nice bare Bun template", "await Bun.$`nice tmux ls`", 'tmux-process-start'],
+  ["R2w setsid bare exec", "exec(\"setsid tmux ls\")", 'tmux-process-start'],
+  ["R2w setsid bare shell -c", "spawn(\"sh\", [\"-c\", \"setsid tmux ls\"])", 'tmux-process-start'],
+  ["R2w setsid bare Bun template", "await Bun.$`setsid tmux ls`", 'tmux-process-start'],
+  ["R2w xargs bare exec", "exec(\"xargs tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs bare shell -c", "spawn(\"sh\", [\"-c\", \"xargs tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs bare Bun template", "await Bun.$`xargs tmux ls`", 'tmux-process-start'],
+  ["R2w doas bare exec", "exec(\"doas tmux ls\")", 'tmux-process-start'],
+  ["R2w doas bare shell -c", "spawn(\"sh\", [\"-c\", \"doas tmux ls\"])", 'tmux-process-start'],
+  ["R2w doas bare Bun template", "await Bun.$`doas tmux ls`", 'tmux-process-start'],
+  ["R2w time flags exec", "exec(\"time -pav tmux ls\")", 'tmux-process-start'],
+  ["R2w time flags shell -c", "spawn(\"sh\", [\"-c\", \"time -pav tmux ls\"])", 'tmux-process-start'],
+  ["R2w time flags Bun template", "await Bun.$`time -pav tmux ls`", 'tmux-process-start'],
+  ["R2w time format exec", "exec(\"time -f '%e' tmux ls\")", 'tmux-process-start'],
+  ["R2w time format shell -c", "spawn(\"sh\", [\"-c\", \"time -f '%e' tmux ls\"])", 'tmux-process-start'],
+  ["R2w time format Bun template", "await Bun.$`time -f '%e' tmux ls`", 'tmux-process-start'],
+  ["R2w time output exec", "exec(\"time -o output tmux ls\")", 'tmux-process-start'],
+  ["R2w time output shell -c", "spawn(\"sh\", [\"-c\", \"time -o output tmux ls\"])", 'tmux-process-start'],
+  ["R2w time output Bun template", "await Bun.$`time -o output tmux ls`", 'tmux-process-start'],
+  ["R2w time long format exec", "exec(\"time --format '%e' tmux ls\")", 'tmux-process-start'],
+  ["R2w time long format shell -c", "spawn(\"sh\", [\"-c\", \"time --format '%e' tmux ls\"])", 'tmux-process-start'],
+  ["R2w time long format Bun template", "await Bun.$`time --format '%e' tmux ls`", 'tmux-process-start'],
+  ["R2w time long output exec", "exec(\"time --output output tmux ls\")", 'tmux-process-start'],
+  ["R2w time long output shell -c", "spawn(\"sh\", [\"-c\", \"time --output output tmux ls\"])", 'tmux-process-start'],
+  ["R2w time long output Bun template", "await Bun.$`time --output output tmux ls`", 'tmux-process-start'],
+  ["R2w time joined format exec", "exec(\"time --format='%e' tmux ls\")", 'tmux-process-start'],
+  ["R2w time joined format shell -c", "spawn(\"sh\", [\"-c\", \"time --format='%e' tmux ls\"])", 'tmux-process-start'],
+  ["R2w time joined format Bun template", "await Bun.$`time --format='%e' tmux ls`", 'tmux-process-start'],
+  ["R2w time joined output exec", "exec(\"time --output=output tmux ls\")", 'tmux-process-start'],
+  ["R2w time joined output shell -c", "spawn(\"sh\", [\"-c\", \"time --output=output tmux ls\"])", 'tmux-process-start'],
+  ["R2w time joined output Bun template", "await Bun.$`time --output=output tmux ls`", 'tmux-process-start'],
+  ["R2w nice adjustment exec", "exec(\"nice -n 5 tmux ls\")", 'tmux-process-start'],
+  ["R2w nice adjustment shell -c", "spawn(\"sh\", [\"-c\", \"nice -n 5 tmux ls\"])", 'tmux-process-start'],
+  ["R2w nice adjustment Bun template", "await Bun.$`nice -n 5 tmux ls`", 'tmux-process-start'],
+  ["R2w nice numeric exec", "exec(\"nice -5 tmux ls\")", 'tmux-process-start'],
+  ["R2w nice numeric shell -c", "spawn(\"sh\", [\"-c\", \"nice -5 tmux ls\"])", 'tmux-process-start'],
+  ["R2w nice numeric Bun template", "await Bun.$`nice -5 tmux ls`", 'tmux-process-start'],
+  ["R2w nice long adjustment exec", "exec(\"nice --adjustment 5 tmux ls\")", 'tmux-process-start'],
+  ["R2w nice long adjustment shell -c", "spawn(\"sh\", [\"-c\", \"nice --adjustment 5 tmux ls\"])", 'tmux-process-start'],
+  ["R2w nice long adjustment Bun template", "await Bun.$`nice --adjustment 5 tmux ls`", 'tmux-process-start'],
+  ["R2w nice joined adjustment exec", "exec(\"nice --adjustment=5 tmux ls\")", 'tmux-process-start'],
+  ["R2w nice joined adjustment shell -c", "spawn(\"sh\", [\"-c\", \"nice --adjustment=5 tmux ls\"])", 'tmux-process-start'],
+  ["R2w nice joined adjustment Bun template", "await Bun.$`nice --adjustment=5 tmux ls`", 'tmux-process-start'],
+  ["R2w timeout duration exec", "exec(\"timeout 5s tmux ls\")", 'tmux-process-start'],
+  ["R2w timeout duration shell -c", "spawn(\"sh\", [\"-c\", \"timeout 5s tmux ls\"])", 'tmux-process-start'],
+  ["R2w timeout duration Bun template", "await Bun.$`timeout 5s tmux ls`", 'tmux-process-start'],
+  ["R2w timeout signal exec", "exec(\"timeout -s KILL 5 tmux ls\")", 'tmux-process-start'],
+  ["R2w timeout signal shell -c", "spawn(\"sh\", [\"-c\", \"timeout -s KILL 5 tmux ls\"])", 'tmux-process-start'],
+  ["R2w timeout signal Bun template", "await Bun.$`timeout -s KILL 5 tmux ls`", 'tmux-process-start'],
+  ["R2w timeout kill after exec", "exec(\"timeout -k 2 5 tmux ls\")", 'tmux-process-start'],
+  ["R2w timeout kill after shell -c", "spawn(\"sh\", [\"-c\", \"timeout -k 2 5 tmux ls\"])", 'tmux-process-start'],
+  ["R2w timeout kill after Bun template", "await Bun.$`timeout -k 2 5 tmux ls`", 'tmux-process-start'],
+  ["R2w timeout long signal exec", "exec(\"timeout --signal KILL 5 tmux ls\")", 'tmux-process-start'],
+  ["R2w timeout long signal shell -c", "spawn(\"sh\", [\"-c\", \"timeout --signal KILL 5 tmux ls\"])", 'tmux-process-start'],
+  ["R2w timeout long signal Bun template", "await Bun.$`timeout --signal KILL 5 tmux ls`", 'tmux-process-start'],
+  ["R2w timeout long kill after exec", "exec(\"timeout --kill-after 2 5 tmux ls\")", 'tmux-process-start'],
+  ["R2w timeout long kill after shell -c", "spawn(\"sh\", [\"-c\", \"timeout --kill-after 2 5 tmux ls\"])", 'tmux-process-start'],
+  ["R2w timeout long kill after Bun template", "await Bun.$`timeout --kill-after 2 5 tmux ls`", 'tmux-process-start'],
+  ["R2w timeout joined signal exec", "exec(\"timeout --signal=KILL 5 tmux ls\")", 'tmux-process-start'],
+  ["R2w timeout joined signal shell -c", "spawn(\"sh\", [\"-c\", \"timeout --signal=KILL 5 tmux ls\"])", 'tmux-process-start'],
+  ["R2w timeout joined signal Bun template", "await Bun.$`timeout --signal=KILL 5 tmux ls`", 'tmux-process-start'],
+  ["R2w timeout joined kill after exec", "exec(\"timeout --kill-after=2 5 tmux ls\")", 'tmux-process-start'],
+  ["R2w timeout joined kill after shell -c", "spawn(\"sh\", [\"-c\", \"timeout --kill-after=2 5 tmux ls\"])", 'tmux-process-start'],
+  ["R2w timeout joined kill after Bun template", "await Bun.$`timeout --kill-after=2 5 tmux ls`", 'tmux-process-start'],
+  ["R2w timeout flags exec", "exec(\"timeout --preserve-status --foreground -v 5 tmux ls\")", 'tmux-process-start'],
+  ["R2w timeout flags shell -c", "spawn(\"sh\", [\"-c\", \"timeout --preserve-status --foreground -v 5 tmux ls\"])", 'tmux-process-start'],
+  ["R2w timeout flags Bun template", "await Bun.$`timeout --preserve-status --foreground -v 5 tmux ls`", 'tmux-process-start'],
+  ["R2w setsid flags exec", "exec(\"setsid -cfw tmux ls\")", 'tmux-process-start'],
+  ["R2w setsid flags shell -c", "spawn(\"sh\", [\"-c\", \"setsid -cfw tmux ls\"])", 'tmux-process-start'],
+  ["R2w setsid flags Bun template", "await Bun.$`setsid -cfw tmux ls`", 'tmux-process-start'],
+  ["R2w stdbuf output exec", "exec(\"stdbuf -o L tmux ls\")", 'tmux-process-start'],
+  ["R2w stdbuf output shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf -o L tmux ls\"])", 'tmux-process-start'],
+  ["R2w stdbuf output Bun template", "await Bun.$`stdbuf -o L tmux ls`", 'tmux-process-start'],
+  ["R2w stdbuf attached output exec", "exec(\"stdbuf -oL tmux ls\")", 'tmux-process-start'],
+  ["R2w stdbuf attached output shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf -oL tmux ls\"])", 'tmux-process-start'],
+  ["R2w stdbuf attached output Bun template", "await Bun.$`stdbuf -oL tmux ls`", 'tmux-process-start'],
+  ["R2w builtin eval exec", "exec(\"builtin eval 'tmux ls'\")", 'tmux-process-start'],
+  ["R2w builtin eval shell -c", "spawn(\"sh\", [\"-c\", \"builtin eval 'tmux ls'\"])", 'tmux-process-start'],
+  ["R2w builtin eval Bun template", "await Bun.$`builtin eval 'tmux ls'`", 'tmux-process-start'],
+  ["R2w builtin exec exec", "exec(\"builtin exec tmux ls\")", 'tmux-process-start'],
+  ["R2w builtin exec shell -c", "spawn(\"sh\", [\"-c\", \"builtin exec tmux ls\"])", 'tmux-process-start'],
+  ["R2w builtin exec Bun template", "await Bun.$`builtin exec tmux ls`", 'tmux-process-start'],
+  ["R2w doas user exec", "exec(\"doas -u root tmux ls\")", 'tmux-process-start'],
+  ["R2w doas user shell -c", "spawn(\"sh\", [\"-c\", \"doas -u root tmux ls\"])", 'tmux-process-start'],
+  ["R2w doas user Bun template", "await Bun.$`doas -u root tmux ls`", 'tmux-process-start'],
+  ["R2w chained wrappers exec", "exec(\"nohup nice timeout 5 tmux ls\")", 'tmux-process-start'],
+  ["R2w chained wrappers shell -c", "spawn(\"sh\", [\"-c\", \"nohup nice timeout 5 tmux ls\"])", 'tmux-process-start'],
+  ["R2w chained wrappers Bun template", "await Bun.$`nohup nice timeout 5 tmux ls`", 'tmux-process-start'],
+  ["R2w separator time exec", "exec(\"echo ready; time tmux ls\")", 'tmux-process-start'],
+  ["R2w separator time shell -c", "spawn(\"sh\", [\"-c\", \"echo ready; time tmux ls\"])", 'tmux-process-start'],
+  ["R2w separator time Bun template", "await Bun.$`echo ready; time tmux ls`", 'tmux-process-start'],
+  ["R2w stdbuf output long exec", "exec(\"stdbuf --output L tmux ls\")", 'tmux-process-start'],
+  ["R2w stdbuf output long shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --output L tmux ls\"])", 'tmux-process-start'],
+  ["R2w stdbuf output long Bun template", "await Bun.$`stdbuf --output L tmux ls`", 'tmux-process-start'],
+  ["R2w stdbuf output joined exec", "exec(\"stdbuf --output=L tmux ls\")", 'tmux-process-start'],
+  ["R2w stdbuf output joined shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --output=L tmux ls\"])", 'tmux-process-start'],
+  ["R2w stdbuf output joined Bun template", "await Bun.$`stdbuf --output=L tmux ls`", 'tmux-process-start'],
+  ["R2w stdbuf error next exec", "exec(\"stdbuf -e L tmux ls\")", 'tmux-process-start'],
+  ["R2w stdbuf error next shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf -e L tmux ls\"])", 'tmux-process-start'],
+  ["R2w stdbuf error next Bun template", "await Bun.$`stdbuf -e L tmux ls`", 'tmux-process-start'],
+  ["R2w stdbuf error attached exec", "exec(\"stdbuf -eL tmux ls\")", 'tmux-process-start'],
+  ["R2w stdbuf error attached shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf -eL tmux ls\"])", 'tmux-process-start'],
+  ["R2w stdbuf error attached Bun template", "await Bun.$`stdbuf -eL tmux ls`", 'tmux-process-start'],
+  ["R2w stdbuf error long exec", "exec(\"stdbuf --error L tmux ls\")", 'tmux-process-start'],
+  ["R2w stdbuf error long shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --error L tmux ls\"])", 'tmux-process-start'],
+  ["R2w stdbuf error long Bun template", "await Bun.$`stdbuf --error L tmux ls`", 'tmux-process-start'],
+  ["R2w stdbuf error joined exec", "exec(\"stdbuf --error=L tmux ls\")", 'tmux-process-start'],
+  ["R2w stdbuf error joined shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --error=L tmux ls\"])", 'tmux-process-start'],
+  ["R2w stdbuf error joined Bun template", "await Bun.$`stdbuf --error=L tmux ls`", 'tmux-process-start'],
+  ["R2w xargs arg-file next exec", "exec(\"xargs -a input tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs arg-file next shell -c", "spawn(\"sh\", [\"-c\", \"xargs -a input tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs arg-file next Bun template", "await Bun.$`xargs -a input tmux ls`", 'tmux-process-start'],
+  ["R2w xargs arg-file attached exec", "exec(\"xargs -ainput tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs arg-file attached shell -c", "spawn(\"sh\", [\"-c\", \"xargs -ainput tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs arg-file attached Bun template", "await Bun.$`xargs -ainput tmux ls`", 'tmux-process-start'],
+  ["R2w xargs arg-file long exec", "exec(\"xargs --arg-file input tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs arg-file long shell -c", "spawn(\"sh\", [\"-c\", \"xargs --arg-file input tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs arg-file long Bun template", "await Bun.$`xargs --arg-file input tmux ls`", 'tmux-process-start'],
+  ["R2w xargs arg-file joined exec", "exec(\"xargs --arg-file=input tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs arg-file joined shell -c", "spawn(\"sh\", [\"-c\", \"xargs --arg-file=input tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs arg-file joined Bun template", "await Bun.$`xargs --arg-file=input tmux ls`", 'tmux-process-start'],
+  ["R2w xargs delimiter next exec", "exec(\"xargs -d , tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs delimiter next shell -c", "spawn(\"sh\", [\"-c\", \"xargs -d , tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs delimiter next Bun template", "await Bun.$`xargs -d , tmux ls`", 'tmux-process-start'],
+  ["R2w xargs delimiter attached exec", "exec(\"xargs -d, tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs delimiter attached shell -c", "spawn(\"sh\", [\"-c\", \"xargs -d, tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs delimiter attached Bun template", "await Bun.$`xargs -d, tmux ls`", 'tmux-process-start'],
+  ["R2w xargs delimiter long exec", "exec(\"xargs --delimiter , tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs delimiter long shell -c", "spawn(\"sh\", [\"-c\", \"xargs --delimiter , tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs delimiter long Bun template", "await Bun.$`xargs --delimiter , tmux ls`", 'tmux-process-start'],
+  ["R2w xargs delimiter joined exec", "exec(\"xargs --delimiter=, tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs delimiter joined shell -c", "spawn(\"sh\", [\"-c\", \"xargs --delimiter=, tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs delimiter joined Bun template", "await Bun.$`xargs --delimiter=, tmux ls`", 'tmux-process-start'],
+  ["R2w xargs eof next exec", "exec(\"xargs -E END tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs eof next shell -c", "spawn(\"sh\", [\"-c\", \"xargs -E END tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs eof next Bun template", "await Bun.$`xargs -E END tmux ls`", 'tmux-process-start'],
+  ["R2w xargs eof attached exec", "exec(\"xargs -EEND tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs eof attached shell -c", "spawn(\"sh\", [\"-c\", \"xargs -EEND tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs eof attached Bun template", "await Bun.$`xargs -EEND tmux ls`", 'tmux-process-start'],
+  ["R2w xargs eof joined exec", "exec(\"xargs --eof=END tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs eof joined shell -c", "spawn(\"sh\", [\"-c\", \"xargs --eof=END tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs eof joined Bun template", "await Bun.$`xargs --eof=END tmux ls`", 'tmux-process-start'],
+  ["R2w xargs replace next exec", "exec(\"xargs -I {} tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs replace next shell -c", "spawn(\"sh\", [\"-c\", \"xargs -I {} tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs replace next Bun template", "await Bun.$`xargs -I {} tmux ls`", 'tmux-process-start'],
+  ["R2w xargs replace attached exec", "exec(\"xargs -I{} tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs replace attached shell -c", "spawn(\"sh\", [\"-c\", \"xargs -I{} tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs replace attached Bun template", "await Bun.$`xargs -I{} tmux ls`", 'tmux-process-start'],
+  ["R2w xargs replace joined exec", "exec(\"xargs --replace={} tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs replace joined shell -c", "spawn(\"sh\", [\"-c\", \"xargs --replace={} tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs replace joined Bun template", "await Bun.$`xargs --replace={} tmux ls`", 'tmux-process-start'],
+  ["R2w xargs max-lines next exec", "exec(\"xargs -L 1 tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs max-lines next shell -c", "spawn(\"sh\", [\"-c\", \"xargs -L 1 tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs max-lines next Bun template", "await Bun.$`xargs -L 1 tmux ls`", 'tmux-process-start'],
+  ["R2w xargs max-lines attached exec", "exec(\"xargs -L1 tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs max-lines attached shell -c", "spawn(\"sh\", [\"-c\", \"xargs -L1 tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs max-lines attached Bun template", "await Bun.$`xargs -L1 tmux ls`", 'tmux-process-start'],
+  ["R2w xargs max-lines joined exec", "exec(\"xargs --max-lines=1 tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs max-lines joined shell -c", "spawn(\"sh\", [\"-c\", \"xargs --max-lines=1 tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs max-lines joined Bun template", "await Bun.$`xargs --max-lines=1 tmux ls`", 'tmux-process-start'],
+  ["R2w xargs max-args next exec", "exec(\"xargs -n 1 tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs max-args next shell -c", "spawn(\"sh\", [\"-c\", \"xargs -n 1 tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs max-args next Bun template", "await Bun.$`xargs -n 1 tmux ls`", 'tmux-process-start'],
+  ["R2w xargs max-args attached exec", "exec(\"xargs -n1 tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs max-args attached shell -c", "spawn(\"sh\", [\"-c\", \"xargs -n1 tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs max-args attached Bun template", "await Bun.$`xargs -n1 tmux ls`", 'tmux-process-start'],
+  ["R2w xargs max-args long exec", "exec(\"xargs --max-args 1 tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs max-args long shell -c", "spawn(\"sh\", [\"-c\", \"xargs --max-args 1 tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs max-args long Bun template", "await Bun.$`xargs --max-args 1 tmux ls`", 'tmux-process-start'],
+  ["R2w xargs max-args joined exec", "exec(\"xargs --max-args=1 tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs max-args joined shell -c", "spawn(\"sh\", [\"-c\", \"xargs --max-args=1 tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs max-args joined Bun template", "await Bun.$`xargs --max-args=1 tmux ls`", 'tmux-process-start'],
+  ["R2w xargs max-procs next exec", "exec(\"xargs -P 1 tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs max-procs next shell -c", "spawn(\"sh\", [\"-c\", \"xargs -P 1 tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs max-procs next Bun template", "await Bun.$`xargs -P 1 tmux ls`", 'tmux-process-start'],
+  ["R2w xargs max-procs attached exec", "exec(\"xargs -P1 tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs max-procs attached shell -c", "spawn(\"sh\", [\"-c\", \"xargs -P1 tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs max-procs attached Bun template", "await Bun.$`xargs -P1 tmux ls`", 'tmux-process-start'],
+  ["R2w xargs max-procs long exec", "exec(\"xargs --max-procs 1 tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs max-procs long shell -c", "spawn(\"sh\", [\"-c\", \"xargs --max-procs 1 tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs max-procs long Bun template", "await Bun.$`xargs --max-procs 1 tmux ls`", 'tmux-process-start'],
+  ["R2w xargs max-procs joined exec", "exec(\"xargs --max-procs=1 tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs max-procs joined shell -c", "spawn(\"sh\", [\"-c\", \"xargs --max-procs=1 tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs max-procs joined Bun template", "await Bun.$`xargs --max-procs=1 tmux ls`", 'tmux-process-start'],
+  ["R2w xargs max-chars next exec", "exec(\"xargs -s 128 tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs max-chars next shell -c", "spawn(\"sh\", [\"-c\", \"xargs -s 128 tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs max-chars next Bun template", "await Bun.$`xargs -s 128 tmux ls`", 'tmux-process-start'],
+  ["R2w xargs max-chars attached exec", "exec(\"xargs -s128 tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs max-chars attached shell -c", "spawn(\"sh\", [\"-c\", \"xargs -s128 tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs max-chars attached Bun template", "await Bun.$`xargs -s128 tmux ls`", 'tmux-process-start'],
+  ["R2w xargs max-chars long exec", "exec(\"xargs --max-chars 128 tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs max-chars long shell -c", "spawn(\"sh\", [\"-c\", \"xargs --max-chars 128 tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs max-chars long Bun template", "await Bun.$`xargs --max-chars 128 tmux ls`", 'tmux-process-start'],
+  ["R2w xargs max-chars joined exec", "exec(\"xargs --max-chars=128 tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs max-chars joined shell -c", "spawn(\"sh\", [\"-c\", \"xargs --max-chars=128 tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs max-chars joined Bun template", "await Bun.$`xargs --max-chars=128 tmux ls`", 'tmux-process-start'],
+  ["R2w xargs process slot exec", "exec(\"xargs --process-slot-var SLOT tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs process slot shell -c", "spawn(\"sh\", [\"-c\", \"xargs --process-slot-var SLOT tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs process slot Bun template", "await Bun.$`xargs --process-slot-var SLOT tmux ls`", 'tmux-process-start'],
+  ["R2w xargs joined process slot exec", "exec(\"xargs --process-slot-var=SLOT tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs joined process slot shell -c", "spawn(\"sh\", [\"-c\", \"xargs --process-slot-var=SLOT tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs joined process slot Bun template", "await Bun.$`xargs --process-slot-var=SLOT tmux ls`", 'tmux-process-start'],
+  ["R2w xargs optional e bare exec", "exec(\"xargs -e tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs optional e bare shell -c", "spawn(\"sh\", [\"-c\", \"xargs -e tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs optional e bare Bun template", "await Bun.$`xargs -e tmux ls`", 'tmux-process-start'],
+  ["R2w xargs optional e attached exec", "exec(\"xargs -eVALUE tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs optional e attached shell -c", "spawn(\"sh\", [\"-c\", \"xargs -eVALUE tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs optional e attached Bun template", "await Bun.$`xargs -eVALUE tmux ls`", 'tmux-process-start'],
+  ["R2w xargs optional i bare exec", "exec(\"xargs -i tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs optional i bare shell -c", "spawn(\"sh\", [\"-c\", \"xargs -i tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs optional i bare Bun template", "await Bun.$`xargs -i tmux ls`", 'tmux-process-start'],
+  ["R2w xargs optional i attached exec", "exec(\"xargs -iVALUE tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs optional i attached shell -c", "spawn(\"sh\", [\"-c\", \"xargs -iVALUE tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs optional i attached Bun template", "await Bun.$`xargs -iVALUE tmux ls`", 'tmux-process-start'],
+  ["R2w xargs optional l bare exec", "exec(\"xargs -l tmux ls\")", 'tmux-process-start'],
+  ["R2w xargs optional l bare shell -c", "spawn(\"sh\", [\"-c\", \"xargs -l tmux ls\"])", 'tmux-process-start'],
+  ["R2w xargs optional l bare Bun template", "await Bun.$`xargs -l tmux ls`", 'tmux-process-start'],
+  ["R4 builtin nested exec exec", "exec(\"builtin builtin exec tmux ls\")", 'tmux-process-start'],
+  ["R4 builtin nested exec shell -c", "spawn(\"sh\", [\"-c\", \"builtin builtin exec tmux ls\"] )", 'tmux-process-start'],
+  ["R4 builtin nested exec Bun template", "await Bun.$`builtin builtin exec tmux ls`", 'tmux-process-start'],
+  ["R4 builtin nested eval exec", "exec(\"builtin builtin eval 'tmux ls'\")", 'tmux-process-start'],
+  ["R4 builtin nested eval shell -c", "spawn(\"sh\", [\"-c\", \"builtin builtin eval 'tmux ls'\"] )", 'tmux-process-start'],
+  ["R4 builtin nested eval Bun template", "await Bun.$`builtin builtin eval 'tmux ls'`", 'tmux-process-start'],
+  ["R4 builtin nested terminators eval exec", "exec(\"builtin -- builtin -- eval 'tmux ls'\")", 'tmux-process-start'],
+  ["R4 builtin nested terminators eval shell -c", "spawn(\"sh\", [\"-c\", \"builtin -- builtin -- eval 'tmux ls'\"] )", 'tmux-process-start'],
+  ["R4 builtin nested terminators eval Bun template", "await Bun.$`builtin -- builtin -- eval 'tmux ls'`", 'tmux-process-start'],
+  ["R4 stdbuf i joined exec", "exec(\"stdbuf --i=0 tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf i joined shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --i=0 tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf i joined Bun template", "await Bun.$`stdbuf --i=0 tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf i separate exec", "exec(\"stdbuf --i 0 tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf i separate shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --i 0 tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf i separate Bun template", "await Bun.$`stdbuf --i 0 tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf in joined exec", "exec(\"stdbuf --in=0 tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf in joined shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --in=0 tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf in joined Bun template", "await Bun.$`stdbuf --in=0 tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf in separate exec", "exec(\"stdbuf --in 0 tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf in separate shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --in 0 tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf in separate Bun template", "await Bun.$`stdbuf --in 0 tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf inp joined exec", "exec(\"stdbuf --inp=0 tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf inp joined shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --inp=0 tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf inp joined Bun template", "await Bun.$`stdbuf --inp=0 tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf inp separate exec", "exec(\"stdbuf --inp 0 tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf inp separate shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --inp 0 tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf inp separate Bun template", "await Bun.$`stdbuf --inp 0 tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf inpu joined exec", "exec(\"stdbuf --inpu=0 tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf inpu joined shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --inpu=0 tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf inpu joined Bun template", "await Bun.$`stdbuf --inpu=0 tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf inpu separate exec", "exec(\"stdbuf --inpu 0 tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf inpu separate shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --inpu 0 tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf inpu separate Bun template", "await Bun.$`stdbuf --inpu 0 tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf input joined exec", "exec(\"stdbuf --input=0 tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf input joined shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --input=0 tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf input joined Bun template", "await Bun.$`stdbuf --input=0 tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf input separate exec", "exec(\"stdbuf --input 0 tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf input separate shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --input 0 tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf input separate Bun template", "await Bun.$`stdbuf --input 0 tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf o joined exec", "exec(\"stdbuf --o=L tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf o joined shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --o=L tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf o joined Bun template", "await Bun.$`stdbuf --o=L tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf o separate exec", "exec(\"stdbuf --o L tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf o separate shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --o L tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf o separate Bun template", "await Bun.$`stdbuf --o L tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf ou joined exec", "exec(\"stdbuf --ou=L tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf ou joined shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --ou=L tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf ou joined Bun template", "await Bun.$`stdbuf --ou=L tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf ou separate exec", "exec(\"stdbuf --ou L tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf ou separate shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --ou L tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf ou separate Bun template", "await Bun.$`stdbuf --ou L tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf out joined exec", "exec(\"stdbuf --out=L tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf out joined shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --out=L tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf out joined Bun template", "await Bun.$`stdbuf --out=L tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf out separate exec", "exec(\"stdbuf --out L tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf out separate shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --out L tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf out separate Bun template", "await Bun.$`stdbuf --out L tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf outp joined exec", "exec(\"stdbuf --outp=L tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf outp joined shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --outp=L tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf outp joined Bun template", "await Bun.$`stdbuf --outp=L tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf outp separate exec", "exec(\"stdbuf --outp L tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf outp separate shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --outp L tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf outp separate Bun template", "await Bun.$`stdbuf --outp L tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf outpu joined exec", "exec(\"stdbuf --outpu=L tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf outpu joined shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --outpu=L tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf outpu joined Bun template", "await Bun.$`stdbuf --outpu=L tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf outpu separate exec", "exec(\"stdbuf --outpu L tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf outpu separate shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --outpu L tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf outpu separate Bun template", "await Bun.$`stdbuf --outpu L tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf output joined exec", "exec(\"stdbuf --output=L tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf output joined shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --output=L tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf output joined Bun template", "await Bun.$`stdbuf --output=L tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf output separate exec", "exec(\"stdbuf --output L tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf output separate shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --output L tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf output separate Bun template", "await Bun.$`stdbuf --output L tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf e joined exec", "exec(\"stdbuf --e=L tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf e joined shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --e=L tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf e joined Bun template", "await Bun.$`stdbuf --e=L tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf e separate exec", "exec(\"stdbuf --e L tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf e separate shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --e L tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf e separate Bun template", "await Bun.$`stdbuf --e L tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf er joined exec", "exec(\"stdbuf --er=L tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf er joined shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --er=L tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf er joined Bun template", "await Bun.$`stdbuf --er=L tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf er separate exec", "exec(\"stdbuf --er L tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf er separate shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --er L tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf er separate Bun template", "await Bun.$`stdbuf --er L tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf err joined exec", "exec(\"stdbuf --err=L tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf err joined shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --err=L tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf err joined Bun template", "await Bun.$`stdbuf --err=L tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf err separate exec", "exec(\"stdbuf --err L tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf err separate shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --err L tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf err separate Bun template", "await Bun.$`stdbuf --err L tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf erro joined exec", "exec(\"stdbuf --erro=L tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf erro joined shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --erro=L tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf erro joined Bun template", "await Bun.$`stdbuf --erro=L tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf erro separate exec", "exec(\"stdbuf --erro L tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf erro separate shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --erro L tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf erro separate Bun template", "await Bun.$`stdbuf --erro L tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf error joined exec", "exec(\"stdbuf --error=L tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf error joined shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --error=L tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf error joined Bun template", "await Bun.$`stdbuf --error=L tmux ls`", 'tmux-process-start'],
+  ["R4 stdbuf error separate exec", "exec(\"stdbuf --error L tmux ls\")", 'tmux-process-start'],
+  ["R4 stdbuf error separate shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --error L tmux ls\"] )", 'tmux-process-start'],
+  ["R4 stdbuf error separate Bun template", "await Bun.$`stdbuf --error L tmux ls`", 'tmux-process-start'],
+  ["R3 xargs eof omitted value exec", "exec(\"xargs --eof tmux ls\")", 'tmux-process-start'],
+  ["R3 xargs eof omitted value shell -c", "spawn(\"sh\", [\"-c\", \"xargs --eof tmux ls\"])", 'tmux-process-start'],
+  ["R3 xargs eof omitted value Bun template", "await Bun.$`xargs --eof tmux ls`", 'tmux-process-start'],
+  ["R3 xargs eof command with arguments exec", "exec(\"xargs --eof tmux echo x\")", 'tmux-process-start'],
+  ["R3 xargs eof command with arguments shell -c", "spawn(\"sh\", [\"-c\", \"xargs --eof tmux echo x\"])", 'tmux-process-start'],
+  ["R3 xargs eof command with arguments Bun template", "await Bun.$`xargs --eof tmux echo x`", 'tmux-process-start'],
+  ["R3 xargs replace omitted value exec", "exec(\"xargs --replace tmux ls\")", 'tmux-process-start'],
+  ["R3 xargs replace omitted value shell -c", "spawn(\"sh\", [\"-c\", \"xargs --replace tmux ls\"])", 'tmux-process-start'],
+  ["R3 xargs replace omitted value Bun template", "await Bun.$`xargs --replace tmux ls`", 'tmux-process-start'],
+  ["R3 xargs replace command with arguments exec", "exec(\"xargs --replace tmux echo x\")", 'tmux-process-start'],
+  ["R3 xargs replace command with arguments shell -c", "spawn(\"sh\", [\"-c\", \"xargs --replace tmux echo x\"])", 'tmux-process-start'],
+  ["R3 xargs replace command with arguments Bun template", "await Bun.$`xargs --replace tmux echo x`", 'tmux-process-start'],
+  ["R3 xargs max-lines omitted value exec", "exec(\"xargs --max-lines tmux ls\")", 'tmux-process-start'],
+  ["R3 xargs max-lines omitted value shell -c", "spawn(\"sh\", [\"-c\", \"xargs --max-lines tmux ls\"])", 'tmux-process-start'],
+  ["R3 xargs max-lines omitted value Bun template", "await Bun.$`xargs --max-lines tmux ls`", 'tmux-process-start'],
+  ["R3 xargs max-lines command with arguments exec", "exec(\"xargs --max-lines tmux echo x\")", 'tmux-process-start'],
+  ["R3 xargs max-lines command with arguments shell -c", "spawn(\"sh\", [\"-c\", \"xargs --max-lines tmux echo x\"])", 'tmux-process-start'],
+  ["R3 xargs max-lines command with arguments Bun template", "await Bun.$`xargs --max-lines tmux echo x`", 'tmux-process-start'],
+  ["R3 stdbuf valid input next exec", "exec(\"stdbuf -i 0 tmux ls\")", 'tmux-process-start'],
+  ["R3 stdbuf valid input next shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf -i 0 tmux ls\"])", 'tmux-process-start'],
+  ["R3 stdbuf valid input next Bun template", "await Bun.$`stdbuf -i 0 tmux ls`", 'tmux-process-start'],
+  ["R3 stdbuf valid input attached exec", "exec(\"stdbuf -i0 tmux ls\")", 'tmux-process-start'],
+  ["R3 stdbuf valid input attached shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf -i0 tmux ls\"])", 'tmux-process-start'],
+  ["R3 stdbuf valid input attached Bun template", "await Bun.$`stdbuf -i0 tmux ls`", 'tmux-process-start'],
+  ["R3 stdbuf valid input long exec", "exec(\"stdbuf --input 0 tmux ls\")", 'tmux-process-start'],
+  ["R3 stdbuf valid input long shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --input 0 tmux ls\"])", 'tmux-process-start'],
+  ["R3 stdbuf valid input long Bun template", "await Bun.$`stdbuf --input 0 tmux ls`", 'tmux-process-start'],
+  ["R3 stdbuf valid input joined exec", "exec(\"stdbuf --input=0 tmux ls\")", 'tmux-process-start'],
+  ["R3 stdbuf valid input joined shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --input=0 tmux ls\"])", 'tmux-process-start'],
+  ["R3 stdbuf valid input joined Bun template", "await Bun.$`stdbuf --input=0 tmux ls`", 'tmux-process-start'],
+  ["R3 xargs valid attached max lines exec", "exec(\"xargs -l1 tmux ls\")", 'tmux-process-start'],
+  ["R3 xargs valid attached max lines shell -c", "spawn(\"sh\", [\"-c\", \"xargs -l1 tmux ls\"])", 'tmux-process-start'],
+  ["R3 xargs valid attached max lines Bun template", "await Bun.$`xargs -l1 tmux ls`", 'tmux-process-start'],
+  ["R3 builtin terminator eval exec", "exec(\"builtin -- eval 'tmux ls'\")", 'tmux-process-start'],
+  ["R3 builtin terminator eval shell -c", "spawn(\"sh\", [\"-c\", \"builtin -- eval 'tmux ls'\"])", 'tmux-process-start'],
+  ["R3 builtin terminator eval Bun template", "await Bun.$`builtin -- eval 'tmux ls'`", 'tmux-process-start'],
+  ["R3 builtin terminator exec exec", "exec(\"builtin -- exec tmux ls\")", 'tmux-process-start'],
+  ["R3 builtin terminator exec shell -c", "spawn(\"sh\", [\"-c\", \"builtin -- exec tmux ls\"])", 'tmux-process-start'],
+  ["R3 builtin terminator exec Bun template", "await Bun.$`builtin -- exec tmux ls`", 'tmux-process-start'],
+  ["R3 builtin terminator command exec exec", "exec(\"builtin -- command exec tmux ls\")", 'tmux-process-start'],
+  ["R3 builtin terminator command exec shell -c", "spawn(\"sh\", [\"-c\", \"builtin -- command exec tmux ls\"])", 'tmux-process-start'],
+  ["R3 builtin terminator command exec Bun template", "await Bun.$`builtin -- command exec tmux ls`", 'tmux-process-start'],
   // A process start whose command is not a literal and is not listed.
   ['spawn(variable)', 'spawn(tmuxPath, args)', 'unlisted-process-start'],
   ['execSync(`${…} …`)', 'execSync(`${bin} ls`)', 'unlisted-process-start'],
@@ -812,6 +1377,42 @@ const NEGATIVE: ReadonlyArray<readonly [string, string]> = [
   ['Agent type declarations and queries', 'interface Options { agent: string }; type Agent = Row["agent"]; type Name = typeof agent'],
   ['pagination ordinary property access', 'const next = args.cursor; const invalid = args.cursor !== undefined && typeof args.cursor !== "string"'],
   ['non-Agent comparisons and decisions', 'const match = before.state !== after.state; switch (row.state) { case READY: break }; choices.has(row.state); handlers[row.state]'],
+  ...wrapperSources([
+    'sudo --ot u tmux ls', 'sudo --ot=u tmux ls', 'sudo --other-user u tmux ls',
+    'sudo --other-user=u tmux ls', 'sudo -U u tmux ls', 'sudo -Uu tmux ls',
+    ...['-l', '--list', '--li', '-v', '--validate', '-K', '--remove-timestamp', '-e', '--edit']
+      .map(option => `sudo ${option} tmux ls`),
+    'sudo -l --ot u tmux ls', 'sudo --list --other-user=u tmux ls',
+    'runuser -u root tmux --help', 'runuser -u root tmux -c ls',
+    'runuser tmux --user=root --command=ls',
+    ...['su', 'runuser'].flatMap(wrapper => [
+      `${wrapper} -- root echo tmux`, `${wrapper} root -- echo tmux`,
+      `${wrapper} -s /bin/echo -c 'tmux ls' root`, `${wrapper} --shell=/bin/echo -- root -c 'tmux ls'`,
+      `${wrapper} -- root --help 'tmux ls'`,
+    ]),
+    'nice --0 echo tmux', 'nice -- --0 tmux ls', 'nice -+0 echo tmux',
+    'sudo AUDIT=1 --list tmux ls', 'time -h tmux ls', 'time -V tmux ls',
+    'setsid -h tmux ls', 'setsid -V tmux ls', 'doas -L tmux ls',
+    'env --null tmux ls', 'env -0 tmux ls',
+    'doas -s tmux ls', 'doas -a tmux echo ls',
+    'time --output-file tmux echo ls',
+    'sudo --pr tmux ls', 'sudo --pr value tmux ls', 'sudo --pr=tmux ls',
+    'xargs --max tmux ls', 'ionice --cl tmux ls', 'chrt --sched 1 tmux ls',
+    'ionice -p 123 tmux ls', 'ionice --uid=1 tmux ls', 'chrt -p 123 tmux ls',
+    'chrt --max tmux ls', 'taskset -pc 0 123 tmux ls',
+    'flock -w tmux /tmp/lock echo ls', 'flock 9', 'runuser root tmux ls', 'su root tmux ls',
+    "su -c 'echo tmux ls'", "flock /tmp/lock -c 'echo tmux ls'",
+    'ionice --class tmux echo ls', 'taskset tmux echo ls', 'chrt tmux echo ls',
+    "env --spl='echo tmux ls'", "env --spl='echo x; tmux ls'",
+    'xargs --arg-f tmux echo ls', 'sudo --prom tmux echo ls',
+    "flock -c 'tmux ls' /tmp/lock", "flock /tmp/lock --comm 'tmux ls'",
+    "flock /tmp/lock --command='tmux ls'", "flock /tmp/lock -c 'tmux ls' extra",
+    'flock -- /tmp/lock -w 1 tmux ls', 'xargs --max-l 1 tmux ls',
+    "runuser -u root -c 'tmux ls'", 'runuser --user=root --shell=/bin/sh tmux ls',
+    "su root -c 'tmux ls' --help", "su -c 'tmux ls' --version",
+    ...['ionice', 'chrt', 'taskset', 'flock', 'runuser', 'su', 'time', 'nice', 'timeout', 'xargs', 'env', 'sudo']
+      .flatMap(wrapper => [`${wrapper} --help tmux ls`, `${wrapper} --version tmux ls`]),
+  ]),
   ['a Map delete', 'const pending = new Map<string, number>(); pending.delete(key)'],
   ['a Set delete', 'seen.delete(key)'],
   ['a delete on a map of clients', 'clients.delete(key)'],
@@ -824,12 +1425,279 @@ const NEGATIVE: ReadonlyArray<readonly [string, string]> = [
   ["the settings module's tmux table name", `export const AD_TMUX_TABLE = '${AD_TMUX_TABLE}'`],
   ['a literal start that is not tmux', "spawn('which', ['cozempic']); spawnSync('bash', [script, file], { stdio: 'inherit' })"],
   ['a shell -c string that is not tmux', "execFileSync('sh', ['-c', 'command -v jq >/dev/null 2>&1'], { stdio: 'ignore' })"],
+  ["quoted tmux command text", "exec('echo \"ready; tmux ls\"')"],
+  ["single quoted substitution text", "exec(\"echo '$(tmux ls)'\")"],
+  ["wrapped benign shell", "exec('nohup env MODE=test sudo -u root sh -c \"echo tmux\"')"],
+  ["compound benign commands", "exec(\"echo ready; true && printf tmux | cat\")"],
   ['declarations named like a start', 'interface Deps { spawnSync(cmd: string, args: string[]): number }; function exec(command: string): void {}'],
   ['the attach target builder that stays', 'const target = tmuxExactSessionTarget(name)'],
   // stripComments' shapes: lexed out of step, the comment after them would be kept as literal text.
   ['a commented word after a template nested in ${…} holding a quote', "const q = `'${v.replaceAll(\"'\", `'\\\\''`)}'`\n// include_finished\nconst t = `done`"],
   ['a commented word after a backtick in a regex literal', 'const BACKTICK = /[`]/\n// include_finished\nconst t = `done`'],
   ['a commented word after a quote in a regex literal', "const QUOTE = /'/ // include_finished, isn't it"],
+  ["F1 inert shell comment", "exec(\"echo ok # ; tmux ls\")"],
+  ["F1 comment quote and substitution", "exec(\"echo ok # \\\" $(tmux ls) `tmux ls`\")"],
+  ["F1 quoted separators", "exec(\"echo '; tmux ls'\")"],
+  ["F1 escaped separator", "exec(\"echo x\\\\; tmux ls\")"],
+  ["F1 escaped substitution", "exec(\"echo \\\\$\\\\(tmux ls\\\\)\")"],
+  ["F2 literal backslash n", "exec(\"echo x\\\\ntmux ls\")"],
+  ["F2 quoted literal backslash n", "exec(\"echo \\\"x\\\\ntmux ls\\\"\")"],
+  ["F2 nested quoted prose", "exec(\"sh -c 'echo \\\"tmux ls\\\"'\")"],
+  ["F4 sudo benign", "exec(\"sudo -nu root echo tmux ls\")"],
+  ["F4 env split benign", "exec(\"env -S \\\"echo tmux ls\\\"\")"],
+  ["F4 shell clustered benign", "exec(\"sh -ce \\\"echo tmux ls\\\"\")"],
+  ["F5 quoted subshell", "exec(\"echo \\\"(tmux ls)\\\"\")"],
+  ["F5 escaped parentheses", "exec(\"echo \\\\(tmux ls\\\\)\")"],
+  ["F3 quoted template tail", "await Bun.$`echo ${ready} \"x; tmux ls\"`"],
+  ["F3 escaped template separator", "exec(`echo ${ready} x\\\\; tmux ls`)"],
+  ["F1 embedded hash", "exec(\"echo x# ; echo tmux\")"],
+  ["F1 escaped backtick", "exec(\"echo \\\\`tmux ls\\\\`\")"],
+  ["F1 literal template comment", "exec(`echo ok # ; tmux ls`)"],
+  ["F3 quoted template span after interpolation", "exec(`echo ${ready} \"x; tmux ls\"`)"],
+  ["F3 comment template tail", "exec(`echo ${ready} # ; tmux ls`)"],
+  ["F4 env option as data", "exec(\"env echo -S \\\"tmux ls\\\"\")"],
+  ["F4 command query", "exec(\"command -v tmux\")"],
+  ["F1 continued comment", "exec(\"echo \\\\\\n# ; tmux ls\")"],
+  ["F1 quoted reserved word", "exec(\"'if' tmux ls\")"],
+  ["F1 quoted assignment", "exec(\"'X=y' tmux ls\")"],
+  ["F5 arithmetic variable", "exec(\"echo $((tmux + 1))\")"],
+  ["F5 arithmetic command", "exec(\"((tmux += 1))\")"],
+  ["F4 env unset operand", "exec(\"env -uS \\\"tmux ls\\\"\")"],
+  ["R2 env -S semicolon", "exec(\"env -S 'echo x; tmux ls'\")"],
+  ["R2 env -S pipe", "exec(\"env -S 'echo x | tmux ls'\")"],
+  ["R2 env -S and", "exec(\"env -S 'echo x && tmux ls'\")"],
+  ["R2 env --split-string= semicolon", "exec(\"env --split-string='echo x; tmux ls'\")"],
+  ["R2 env --split-string= pipe", "exec(\"env --split-string='echo x | tmux ls'\")"],
+  ["R2 env --split-string= and", "exec(\"env --split-string='echo x && tmux ls'\")"],
+  ["R2 env -iS semicolon", "exec(\"env -iS'echo x; tmux ls'\")"],
+  ["R2 env -iS pipe", "exec(\"env -iS'echo x | tmux ls'\")"],
+  ["R2 env -iS and", "exec(\"env -iS'echo x && tmux ls'\")"],
+  ["R2 env keyword argv", "exec(\"env -S 'if tmux ls'\")"],
+  ["R2 env negation argv", "exec(\"env -S '! tmux ls'\")"],
+  ["R2 env substitution argv", "exec(\"env -S 'echo $(tmux ls)'\")"],
+  ["R2 env data in trailing argv", "exec(\"env -S echo 'x; tmux ls'\")"],
+  ["R1 redirection quoted text exec", "exec(\"echo \\\">\\\" tmux ls\")"],
+  ["R1 redirection quoted text shell -c", "spawn(\"sh\", [\"-c\", \"echo \\\">\\\" tmux ls\"])"],
+  ["R1 redirection quoted text Bun template", "await Bun.$`echo \">\" tmux ls`"],
+  ["R1 redirection named operand exec", "exec(\"echo x >tmux\")"],
+  ["R1 redirection named operand shell -c", "spawn(\"sh\", [\"-c\", \"echo x >tmux\"])"],
+  ["R1 redirection named operand Bun template", "await Bun.$`echo x >tmux`"],
+  ["R1 redirection quoted operand exec", "exec(\"echo x >\\\"tmux\\\"\")"],
+  ["R1 redirection quoted operand shell -c", "spawn(\"sh\", [\"-c\", \"echo x >\\\"tmux\\\"\"])"],
+  ["R1 redirection quoted operand Bun template", "await Bun.$`echo x >\"tmux\"`"],
+  ["R1 redirection leading named operand exec", "exec(\"2>tmux echo x\")"],
+  ["R1 redirection leading named operand shell -c", "spawn(\"sh\", [\"-c\", \"2>tmux echo x\"])"],
+  ["R1 redirection leading named operand Bun template", "await Bun.$`2>tmux echo x`"],
+  ["R1 redirection benign exec", "exec(\">/tmp/cscb-audit echo tmux\")"],
+  ["R1 redirection benign shell -c", "spawn(\"sh\", [\"-c\", \">/tmp/cscb-audit echo tmux\"])"],
+  ["R1 redirection benign Bun template", "await Bun.$`>/tmp/cscb-audit echo tmux`"],
+  ["R1 eval benign exec", "exec(\"eval 'echo tmux'\")"],
+  ["R1 eval benign shell -c", "spawn(\"sh\", [\"-c\", \"eval 'echo tmux'\"])"],
+  ["R1 eval benign Bun template", "await Bun.$`eval 'echo tmux'`"],
+  ["R1 eval echo data exec", "exec(\"echo 'echo ready; tmux ls'\")"],
+  ["R1 eval echo data shell -c", "spawn(\"sh\", [\"-c\", \"echo 'echo ready; tmux ls'\"])"],
+  ["R1 eval echo data Bun template", "await Bun.$`echo 'echo ready; tmux ls'`"],
+  ["R1 eval printf data exec", "exec(\"printf '%s' 'echo ready; tmux ls'\")"],
+  ["R1 eval printf data shell -c", "spawn(\"sh\", [\"-c\", \"printf '%s' 'echo ready; tmux ls'\"])"],
+  ["R1 eval printf data Bun template", "await Bun.$`printf '%s' 'echo ready; tmux ls'`"],
+  ["R1 plus benign operand exec", "exec(\"sh +o tmux -c 'echo ok'\")"],
+  ["R1 plus benign operand shell -c", "spawn(\"sh\", [\"-c\", \"sh +o tmux -c 'echo ok'\"])"],
+  ["R1 plus benign operand Bun template", "await Bun.$`sh +o tmux -c 'echo ok'`"],
+  ["R2w xargs replace operand exec", "exec(\"xargs -I tmux echo x\")"],
+  ["R2w xargs replace operand shell -c", "spawn(\"sh\", [\"-c\", \"xargs -I tmux echo x\"])"],
+  ["R2w xargs replace operand Bun template", "await Bun.$`xargs -I tmux echo x`"],
+  ["R2w stdbuf output operand exec", "exec(\"stdbuf -o tmux echo x\")"],
+  ["R2w stdbuf output operand shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf -o tmux echo x\"])"],
+  ["R2w stdbuf output operand Bun template", "await Bun.$`stdbuf -o tmux echo x`"],
+  ["R2w time output operand exec", "exec(\"time -o tmux echo x\")"],
+  ["R2w time output operand shell -c", "spawn(\"sh\", [\"-c\", \"time -o tmux echo x\"])"],
+  ["R2w time output operand Bun template", "await Bun.$`time -o tmux echo x`"],
+  ["R2w xargs data exec", "exec(\"xargs echo tmux\")"],
+  ["R2w xargs data shell -c", "spawn(\"sh\", [\"-c\", \"xargs echo tmux\"])"],
+  ["R2w xargs data Bun template", "await Bun.$`xargs echo tmux`"],
+  ["R2w timeout data exec", "exec(\"timeout 5 echo tmux\")"],
+  ["R2w timeout data shell -c", "spawn(\"sh\", [\"-c\", \"timeout 5 echo tmux\"])"],
+  ["R2w timeout data Bun template", "await Bun.$`timeout 5 echo tmux`"],
+  ["R2w timeout duration operand exec", "exec(\"timeout tmux echo x\")"],
+  ["R2w timeout duration operand shell -c", "spawn(\"sh\", [\"-c\", \"timeout tmux echo x\"])"],
+  ["R2w timeout duration operand Bun template", "await Bun.$`timeout tmux echo x`"],
+  ["R2w nice adjustment operand exec", "exec(\"nice -n tmux echo x\")"],
+  ["R2w nice adjustment operand shell -c", "spawn(\"sh\", [\"-c\", \"nice -n tmux echo x\"])"],
+  ["R2w nice adjustment operand Bun template", "await Bun.$`nice -n tmux echo x`"],
+  ["R2w doas user operand exec", "exec(\"doas -u tmux echo x\")"],
+  ["R2w doas user operand shell -c", "spawn(\"sh\", [\"-c\", \"doas -u tmux echo x\"])"],
+  ["R2w doas user operand Bun template", "await Bun.$`doas -u tmux echo x`"],
+  ["R2w doas config operand exec", "exec(\"doas -C tmux echo x\")"],
+  ["R2w doas config operand shell -c", "spawn(\"sh\", [\"-c\", \"doas -C tmux echo x\"])"],
+  ["R2w doas config operand Bun template", "await Bun.$`doas -C tmux echo x`"],
+  ["R2w time benign format exec", "exec(\"time --format tmux echo x\")"],
+  ["R2w time benign format shell -c", "spawn(\"sh\", [\"-c\", \"time --format tmux echo x\"])"],
+  ["R2w time benign format Bun template", "await Bun.$`time --format tmux echo x`"],
+  ["R2w time benign format joined exec", "exec(\"time --format=tmux echo x\")"],
+  ["R2w time benign format joined shell -c", "spawn(\"sh\", [\"-c\", \"time --format=tmux echo x\"])"],
+  ["R2w time benign format joined Bun template", "await Bun.$`time --format=tmux echo x`"],
+  ["R2w time benign output exec", "exec(\"time --output tmux echo x\")"],
+  ["R2w time benign output shell -c", "spawn(\"sh\", [\"-c\", \"time --output tmux echo x\"])"],
+  ["R2w time benign output Bun template", "await Bun.$`time --output tmux echo x`"],
+  ["R2w time benign output joined exec", "exec(\"time --output=tmux echo x\")"],
+  ["R2w time benign output joined shell -c", "spawn(\"sh\", [\"-c\", \"time --output=tmux echo x\"])"],
+  ["R2w time benign output joined Bun template", "await Bun.$`time --output=tmux echo x`"],
+  ["R2w nice benign adjustment exec", "exec(\"nice --adjustment tmux echo x\")"],
+  ["R2w nice benign adjustment shell -c", "spawn(\"sh\", [\"-c\", \"nice --adjustment tmux echo x\"])"],
+  ["R2w nice benign adjustment Bun template", "await Bun.$`nice --adjustment tmux echo x`"],
+  ["R2w nice benign adjustment joined exec", "exec(\"nice --adjustment=tmux echo x\")"],
+  ["R2w nice benign adjustment joined shell -c", "spawn(\"sh\", [\"-c\", \"nice --adjustment=tmux echo x\"])"],
+  ["R2w nice benign adjustment joined Bun template", "await Bun.$`nice --adjustment=tmux echo x`"],
+  ["R2w timeout benign signal exec", "exec(\"timeout --signal tmux 5 echo x\")"],
+  ["R2w timeout benign signal shell -c", "spawn(\"sh\", [\"-c\", \"timeout --signal tmux 5 echo x\"])"],
+  ["R2w timeout benign signal Bun template", "await Bun.$`timeout --signal tmux 5 echo x`"],
+  ["R2w timeout benign signal joined exec", "exec(\"timeout --signal=tmux 5 echo x\")"],
+  ["R2w timeout benign signal joined shell -c", "spawn(\"sh\", [\"-c\", \"timeout --signal=tmux 5 echo x\"])"],
+  ["R2w timeout benign signal joined Bun template", "await Bun.$`timeout --signal=tmux 5 echo x`"],
+  ["R2w timeout benign kill-after exec", "exec(\"timeout --kill-after tmux 5 echo x\")"],
+  ["R2w timeout benign kill-after shell -c", "spawn(\"sh\", [\"-c\", \"timeout --kill-after tmux 5 echo x\"])"],
+  ["R2w timeout benign kill-after Bun template", "await Bun.$`timeout --kill-after tmux 5 echo x`"],
+  ["R2w timeout benign kill-after joined exec", "exec(\"timeout --kill-after=tmux 5 echo x\")"],
+  ["R2w timeout benign kill-after joined shell -c", "spawn(\"sh\", [\"-c\", \"timeout --kill-after=tmux 5 echo x\"])"],
+  ["R2w timeout benign kill-after joined Bun template", "await Bun.$`timeout --kill-after=tmux 5 echo x`"],
+  ["R2w stdbuf benign input exec", "exec(\"stdbuf --input tmux echo x\")"],
+  ["R2w stdbuf benign input shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --input tmux echo x\"])"],
+  ["R2w stdbuf benign input Bun template", "await Bun.$`stdbuf --input tmux echo x`"],
+  ["R2w stdbuf benign input joined exec", "exec(\"stdbuf --input=tmux echo x\")"],
+  ["R2w stdbuf benign input joined shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --input=tmux echo x\"])"],
+  ["R2w stdbuf benign input joined Bun template", "await Bun.$`stdbuf --input=tmux echo x`"],
+  ["R2w stdbuf benign output exec", "exec(\"stdbuf --output tmux echo x\")"],
+  ["R2w stdbuf benign output shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --output tmux echo x\"])"],
+  ["R2w stdbuf benign output Bun template", "await Bun.$`stdbuf --output tmux echo x`"],
+  ["R2w stdbuf benign output joined exec", "exec(\"stdbuf --output=tmux echo x\")"],
+  ["R2w stdbuf benign output joined shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --output=tmux echo x\"])"],
+  ["R2w stdbuf benign output joined Bun template", "await Bun.$`stdbuf --output=tmux echo x`"],
+  ["R2w stdbuf benign error exec", "exec(\"stdbuf --error tmux echo x\")"],
+  ["R2w stdbuf benign error shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --error tmux echo x\"])"],
+  ["R2w stdbuf benign error Bun template", "await Bun.$`stdbuf --error tmux echo x`"],
+  ["R2w stdbuf benign error joined exec", "exec(\"stdbuf --error=tmux echo x\")"],
+  ["R2w stdbuf benign error joined shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --error=tmux echo x\"])"],
+  ["R2w stdbuf benign error joined Bun template", "await Bun.$`stdbuf --error=tmux echo x`"],
+  ["R2w xargs benign arg-file exec", "exec(\"xargs --arg-file tmux echo x\")"],
+  ["R2w xargs benign arg-file shell -c", "spawn(\"sh\", [\"-c\", \"xargs --arg-file tmux echo x\"])"],
+  ["R2w xargs benign arg-file Bun template", "await Bun.$`xargs --arg-file tmux echo x`"],
+  ["R2w xargs benign arg-file joined exec", "exec(\"xargs --arg-file=tmux echo x\")"],
+  ["R2w xargs benign arg-file joined shell -c", "spawn(\"sh\", [\"-c\", \"xargs --arg-file=tmux echo x\"])"],
+  ["R2w xargs benign arg-file joined Bun template", "await Bun.$`xargs --arg-file=tmux echo x`"],
+  ["R2w xargs benign delimiter exec", "exec(\"xargs --delimiter tmux echo x\")"],
+  ["R2w xargs benign delimiter shell -c", "spawn(\"sh\", [\"-c\", \"xargs --delimiter tmux echo x\"])"],
+  ["R2w xargs benign delimiter Bun template", "await Bun.$`xargs --delimiter tmux echo x`"],
+  ["R2w xargs benign delimiter joined exec", "exec(\"xargs --delimiter=tmux echo x\")"],
+  ["R2w xargs benign delimiter joined shell -c", "spawn(\"sh\", [\"-c\", \"xargs --delimiter=tmux echo x\"])"],
+  ["R2w xargs benign delimiter joined Bun template", "await Bun.$`xargs --delimiter=tmux echo x`"],
+  ["R2w xargs benign eof joined exec", "exec(\"xargs --eof=tmux echo x\")"],
+  ["R2w xargs benign eof joined shell -c", "spawn(\"sh\", [\"-c\", \"xargs --eof=tmux echo x\"])"],
+  ["R2w xargs benign eof joined Bun template", "await Bun.$`xargs --eof=tmux echo x`"],
+  ["R2w xargs benign replace joined exec", "exec(\"xargs --replace=tmux echo x\")"],
+  ["R2w xargs benign replace joined shell -c", "spawn(\"sh\", [\"-c\", \"xargs --replace=tmux echo x\"])"],
+  ["R2w xargs benign replace joined Bun template", "await Bun.$`xargs --replace=tmux echo x`"],
+  ["R2w xargs benign max-lines joined exec", "exec(\"xargs --max-lines=tmux echo x\")"],
+  ["R2w xargs benign max-lines joined shell -c", "spawn(\"sh\", [\"-c\", \"xargs --max-lines=tmux echo x\"])"],
+  ["R2w xargs benign max-lines joined Bun template", "await Bun.$`xargs --max-lines=tmux echo x`"],
+  ["R2w xargs benign max-args exec", "exec(\"xargs --max-args tmux echo x\")"],
+  ["R2w xargs benign max-args shell -c", "spawn(\"sh\", [\"-c\", \"xargs --max-args tmux echo x\"])"],
+  ["R2w xargs benign max-args Bun template", "await Bun.$`xargs --max-args tmux echo x`"],
+  ["R2w xargs benign max-args joined exec", "exec(\"xargs --max-args=tmux echo x\")"],
+  ["R2w xargs benign max-args joined shell -c", "spawn(\"sh\", [\"-c\", \"xargs --max-args=tmux echo x\"])"],
+  ["R2w xargs benign max-args joined Bun template", "await Bun.$`xargs --max-args=tmux echo x`"],
+  ["R2w xargs benign max-procs exec", "exec(\"xargs --max-procs tmux echo x\")"],
+  ["R2w xargs benign max-procs shell -c", "spawn(\"sh\", [\"-c\", \"xargs --max-procs tmux echo x\"])"],
+  ["R2w xargs benign max-procs Bun template", "await Bun.$`xargs --max-procs tmux echo x`"],
+  ["R2w xargs benign max-procs joined exec", "exec(\"xargs --max-procs=tmux echo x\")"],
+  ["R2w xargs benign max-procs joined shell -c", "spawn(\"sh\", [\"-c\", \"xargs --max-procs=tmux echo x\"])"],
+  ["R2w xargs benign max-procs joined Bun template", "await Bun.$`xargs --max-procs=tmux echo x`"],
+  ["R2w xargs benign max-chars exec", "exec(\"xargs --max-chars tmux echo x\")"],
+  ["R2w xargs benign max-chars shell -c", "spawn(\"sh\", [\"-c\", \"xargs --max-chars tmux echo x\"])"],
+  ["R2w xargs benign max-chars Bun template", "await Bun.$`xargs --max-chars tmux echo x`"],
+  ["R2w xargs benign max-chars joined exec", "exec(\"xargs --max-chars=tmux echo x\")"],
+  ["R2w xargs benign max-chars joined shell -c", "spawn(\"sh\", [\"-c\", \"xargs --max-chars=tmux echo x\"])"],
+  ["R2w xargs benign max-chars joined Bun template", "await Bun.$`xargs --max-chars=tmux echo x`"],
+  ["R2w xargs benign process-slot-var exec", "exec(\"xargs --process-slot-var tmux echo x\")"],
+  ["R2w xargs benign process-slot-var shell -c", "spawn(\"sh\", [\"-c\", \"xargs --process-slot-var tmux echo x\"])"],
+  ["R2w xargs benign process-slot-var Bun template", "await Bun.$`xargs --process-slot-var tmux echo x`"],
+  ["R2w xargs benign process-slot-var joined exec", "exec(\"xargs --process-slot-var=tmux echo x\")"],
+  ["R2w xargs benign process-slot-var joined shell -c", "spawn(\"sh\", [\"-c\", \"xargs --process-slot-var=tmux echo x\"])"],
+  ["R2w xargs benign process-slot-var joined Bun template", "await Bun.$`xargs --process-slot-var=tmux echo x`"],
+  ["R2w time help is inert exec", "exec(\"time --help tmux ls\")"],
+  ["R2w time help is inert shell -c", "spawn(\"sh\", [\"-c\", \"time --help tmux ls\"])"],
+  ["R2w time help is inert Bun template", "await Bun.$`time --help tmux ls`"],
+  ["R2w nice help is inert exec", "exec(\"nice --help tmux ls\")"],
+  ["R2w nice help is inert shell -c", "spawn(\"sh\", [\"-c\", \"nice --help tmux ls\"])"],
+  ["R2w nice help is inert Bun template", "await Bun.$`nice --help tmux ls`"],
+  ["R2w timeout help is inert exec", "exec(\"timeout --help tmux ls\")"],
+  ["R2w timeout help is inert shell -c", "spawn(\"sh\", [\"-c\", \"timeout --help tmux ls\"])"],
+  ["R2w timeout help is inert Bun template", "await Bun.$`timeout --help tmux ls`"],
+  ["R2w setsid help is inert exec", "exec(\"setsid --help tmux ls\")"],
+  ["R2w setsid help is inert shell -c", "spawn(\"sh\", [\"-c\", \"setsid --help tmux ls\"])"],
+  ["R2w setsid help is inert Bun template", "await Bun.$`setsid --help tmux ls`"],
+  ["R2w stdbuf help is inert exec", "exec(\"stdbuf --help tmux ls\")"],
+  ["R2w stdbuf help is inert shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --help tmux ls\"])"],
+  ["R2w stdbuf help is inert Bun template", "await Bun.$`stdbuf --help tmux ls`"],
+  ["R2w xargs help is inert exec", "exec(\"xargs --help tmux ls\")"],
+  ["R2w xargs help is inert shell -c", "spawn(\"sh\", [\"-c\", \"xargs --help tmux ls\"])"],
+  ["R2w xargs help is inert Bun template", "await Bun.$`xargs --help tmux ls`"],
+  ["R2w doas help is inert exec", "exec(\"doas --help tmux ls\")"],
+  ["R2w doas help is inert shell -c", "spawn(\"sh\", [\"-c\", \"doas --help tmux ls\"])"],
+  ["R2w doas help is inert Bun template", "await Bun.$`doas --help tmux ls`"],
+  ["R3 xargs eof following word is executable exec", "exec(\"xargs --eof END tmux ls\")"],
+  ["R3 xargs eof following word is executable shell -c", "spawn(\"sh\", [\"-c\", \"xargs --eof END tmux ls\"])"],
+  ["R3 xargs eof following word is executable Bun template", "await Bun.$`xargs --eof END tmux ls`"],
+  ["R3 xargs replace following word is executable exec", "exec(\"xargs --replace {} tmux ls\")"],
+  ["R3 xargs replace following word is executable shell -c", "spawn(\"sh\", [\"-c\", \"xargs --replace {} tmux ls\"])"],
+  ["R3 xargs replace following word is executable Bun template", "await Bun.$`xargs --replace {} tmux ls`"],
+  ["R3 xargs max-lines following word is executable exec", "exec(\"xargs --max-lines 1 tmux ls\")"],
+  ["R3 xargs max-lines following word is executable shell -c", "spawn(\"sh\", [\"-c\", \"xargs --max-lines 1 tmux ls\"])"],
+  ["R3 xargs max-lines following word is executable Bun template", "await Bun.$`xargs --max-lines 1 tmux ls`"],
+  ["R3 builtin external is inert exec", "exec(\"builtin tmux ls\")"],
+  ["R3 builtin external is inert shell -c", "spawn(\"sh\", [\"-c\", \"builtin tmux ls\"])"],
+  ["R3 builtin external is inert Bun template", "await Bun.$`builtin tmux ls`"],
+  ["R3 doas config check is inert exec", "exec(\"doas -C config tmux ls\")"],
+  ["R3 doas config check is inert shell -c", "spawn(\"sh\", [\"-c\", \"doas -C config tmux ls\"])"],
+  ["R3 doas config check is inert Bun template", "await Bun.$`doas -C config tmux ls`"],
+  ["R3 stdbuf needs a mode exec", "exec(\"stdbuf tmux ls\")"],
+  ["R3 stdbuf needs a mode shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf tmux ls\"])"],
+  ["R3 stdbuf needs a mode Bun template", "await Bun.$`stdbuf tmux ls`"],
+  ["R3 builtin terminator external is inert exec", "exec(\"builtin -- tmux ls\")"],
+  ["R3 builtin terminator external is inert shell -c", "spawn(\"sh\", [\"-c\", \"builtin -- tmux ls\"])"],
+  ["R3 builtin terminator external is inert Bun template", "await Bun.$`builtin -- tmux ls`"],
+  ["R3 builtin wrapper is not a builtin exec", "exec(\"builtin nice -n 5 tmux ls\")"],
+  ["R3 builtin wrapper is not a builtin shell -c", "spawn(\"sh\", [\"-c\", \"builtin nice -n 5 tmux ls\"])"],
+  ["R3 builtin wrapper is not a builtin Bun template", "await Bun.$`builtin nice -n 5 tmux ls`"],
+  ["R3 builtin terminator wrapper is inert exec", "exec(\"builtin -- nice -n 5 tmux ls\")"],
+  ["R3 builtin terminator wrapper is inert shell -c", "spawn(\"sh\", [\"-c\", \"builtin -- nice -n 5 tmux ls\"])"],
+  ["R3 builtin terminator wrapper is inert Bun template", "await Bun.$`builtin -- nice -n 5 tmux ls`"],
+  ["R3 builtin external env is inert exec", "exec(\"builtin env tmux ls\")"],
+  ["R3 builtin external env is inert shell -c", "spawn(\"sh\", [\"-c\", \"builtin env tmux ls\"])"],
+  ["R3 builtin external env is inert Bun template", "await Bun.$`builtin env tmux ls`"],
+  ["R3 doas attached config check is inert exec", "exec(\"doas -Cconfig tmux ls\")"],
+  ["R3 doas attached config check is inert shell -c", "spawn(\"sh\", [\"-c\", \"doas -Cconfig tmux ls\"])"],
+  ["R3 doas attached config check is inert Bun template", "await Bun.$`doas -Cconfig tmux ls`"],
+  ["R3 doas clustered config check is inert exec", "exec(\"doas -nCconfig tmux ls\")"],
+  ["R3 doas clustered config check is inert shell -c", "spawn(\"sh\", [\"-c\", \"doas -nCconfig tmux ls\"])"],
+  ["R3 doas clustered config check is inert Bun template", "await Bun.$`doas -nCconfig tmux ls`"],
+  ["R3 stdbuf unrelated option is not mode exec", "exec(\"stdbuf -v tmux ls\")"],
+  ["R3 stdbuf unrelated option is not mode shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf -v tmux ls\"])"],
+  ["R3 stdbuf unrelated option is not mode Bun template", "await Bun.$`stdbuf -v tmux ls`"],
+  ["R3 stdbuf terminator cannot supply mode exec", "exec(\"stdbuf -- tmux ls\")"],
+  ["R3 stdbuf terminator cannot supply mode shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf -- tmux ls\"])"],
+  ["R3 stdbuf terminator cannot supply mode Bun template", "await Bun.$`stdbuf -- tmux ls`"],
+  ["R4 builtin nested external is inert exec", "exec(\"builtin builtin tmux ls\")"],
+  ["R4 builtin nested external is inert shell -c", "spawn(\"sh\", [\"-c\", \"builtin builtin tmux ls\"] )"],
+  ["R4 builtin nested external is inert Bun template", "await Bun.$`builtin builtin tmux ls`"],
+  ["R4 builtin nested terminated external is inert exec", "exec(\"builtin -- builtin -- tmux ls\")"],
+  ["R4 builtin nested terminated external is inert shell -c", "spawn(\"sh\", [\"-c\", \"builtin -- builtin -- tmux ls\"] )"],
+  ["R4 builtin nested terminated external is inert Bun template", "await Bun.$`builtin -- builtin -- tmux ls`"],
+  ["R4 stdbuf joined abbreviated mode data exec", "exec(\"stdbuf --out=0 echo tmux\")"],
+  ["R4 stdbuf joined abbreviated mode data shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --out=0 echo tmux\"] )"],
+  ["R4 stdbuf joined abbreviated mode data Bun template", "await Bun.$`stdbuf --out=0 echo tmux`"],
+  ["R4 stdbuf separate abbreviated mode data exec", "exec(\"stdbuf --out tmux echo x\")"],
+  ["R4 stdbuf separate abbreviated mode data shell -c", "spawn(\"sh\", [\"-c\", \"stdbuf --out tmux echo x\"] )"],
+  ["R4 stdbuf separate abbreviated mode data Bun template", "await Bun.$`stdbuf --out tmux echo x`"],
   // Each planted violation inside a line comment and a block comment.
   ...PLANTED.flatMap(([what, source]): Array<readonly [string, string]> => [
     [`${what}, in a line comment`, `// ${source}`],
@@ -1871,7 +2739,8 @@ describe('deliberate pre-0.12 integration contracts', () => {
   const helper = (name: string, source = scenario): string => {
     const match = source.match(new RegExp(`^${name}\\(\\) \\{\n[\\s\\S]*?^\\}`, 'm'))
     expect(match).not.toBeNull()
-    return match![0]
+    return (name === 'handle_line' ? helper('take_in', source) + '\n' : '') +
+      (['take_in', 'exit_on_pause'].includes(name) ? helper('stub_self_exit', source) + '\n' : '') + match![0]
   }
   let home: string
   beforeEach(() => { home = mkdtempSync(join(tmpdir(), 'cscb-old-release-contract-')) })
@@ -5195,4 +6064,1202 @@ describe('shared MCP client transport, grouping and session evidence', () => {
     expect(h.observed('results')).toHaveLength(2)
     expect(h.closed).toContain('probe-1')
   })
+})
+
+
+// Only extracted declarations and the standalone data collector run here.
+// No integration setup, AD, native agent, MCP or real tmux server is started.
+describe('test-66 phase-12 reconnect diagnostic', () => {
+  const lib = readFileSync(join(import.meta.dir, 'integration/lib/shared-channel-recovery.sh'), 'utf8')
+  const entry = readFileSync(join(import.meta.dir, 'integration/test-66-shared-channel-recovery-own-post.sh'), 'utf8')
+  const capture = join(import.meta.dir, 'integration/fixtures/recovery-reconnect-diagnostic.sh')
+  const hook = lib.match(/^recovery_phase12_reconnect_diagnostic\(\) \{\n[\s\S]*?^\}/m)![0]
+  const script = 'test-66-shared-channel-recovery-own-post.sh'
+  const permissionEntry = readFileSync(join(import.meta.dir, 'integration/test-29-invited-channels.sh'), 'utf8')
+  const permissionScript = 'test-29-invited-channels.sh'
+  let root: string
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'cscb-reconnect-diag-'))
+    for (const dir of ['state', 'p', 'q', 'stub', 'results']) mkdirSync(join(root, dir))
+  })
+  afterEach(() => { rmSync(root, { recursive: true, force: true }) })
+
+  test('passing wait is inert; only the phase-12 wait is armed before cleanup', () => {
+    expect(lib).toContain('on_before_cleanup recovery_phase12_reconnect_diagnostic')
+    const armed = entry.match(/    RECOVERY_PHASE12_RECONNECT_WAIT=1\n([\s\S]*?)    RECOVERY_PHASE12_RECONNECT_WAIT=0/g)
+    expect(armed).toHaveLength(1)
+    expect(armed![0]).toContain("'restarted worker did not reconnect'\n")
+    expect(entry.indexOf(armed![0]!)).toBeLessThan(entry.indexOf('# Phase 13:'))
+    writeFileSync(join(root, 'ci-image'), '')
+    const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-euc', `${hook}
+# A capture attempt would leave a visible marker even though failures are ignored.
+timeout() { printf unexpected-capture; return 1; }
+TEST_NAME=test-66-shared-channel-recovery-own-post
+SCENARIO_ROOT="$FIXTURE_ROOT"
+recovery_phase12_reconnect_diagnostic --test-only-fixture "$FIXTURE_ROOT"
+# Execute the entrypoint's actual arm/wait/disarm span with a passing wait.
+session_connected() { printf connection; }
+persona_ref() { printf persona; }
+wait_for_count() { :; }
+declare -A NAME=([p]=fixture)
+connected=0 START_WAIT_S=1
+${armed![0]}
+recovery_phase12_reconnect_diagnostic --test-only-fixture "$FIXTURE_ROOT"
+RECOVERY_PHASE12_RECONNECT_WAIT=1 TEST_NAME=test-65-shared-channel-recovery-authority
+recovery_phase12_reconnect_diagnostic --test-only-fixture "$FIXTURE_ROOT"
+printf inert`], { encoding: 'utf8', timeout: 1000, env: hostSafeChildEnv(root, { tools: [], extras: { FIXTURE_ROOT: root } }) })
+    expect(result.status).toBe(0)
+    expect(result.stdout).toBe('inert')
+    expect(result.stderr).toBe('')
+    expect(readdirSync(join(root, 'results'))).toEqual([])
+  })
+
+  test.each([script, permissionScript])('%s standalone capture keeps optional old-stub logs, redacts secrets and caps server tail', (script) => {
+    const secret = fakeToken(BOT_TOKEN_PREFIX, 'reconnect-diagnostic')
+    const log = Array.from({ length: 90 }, (_, n) => `mcp-line-${n}`).join('\n') + '\n' + secret + '\n'
+    writeFileSync(join(root, 'stub/stub-mcp-session.log'), log)
+    writeFileSync(join(root, 'p/stub-mcp-session.log'), log)
+    writeFileSync(join(root, 'q/stub-mcp-session.log'), log)
+    writeFileSync(join(root, 'state/server.log'), 'discarded-server-head\n' +
+      'safe-server-line\n'.repeat(140000) + `https://capture.invalid/?ticket=${secret}\n` + secret + '\nserver-tail\n')
+    const run = () => spawnSync('/bin/bash', [capture, root, join(root, 'state'), join(root, 'p'), join(root, 'q'),
+      join(root, 'stub'), join(root, 'results'), script, ''], {
+      encoding: 'utf8', timeout: 2000, env: hostSafeChildEnv(root, { tools: ['python3'] }),
+    })
+    const first = run()
+    expect(first.status).toBe(0)
+    expect(first.stderr).toBe('')
+    const path = join(root, 'results', `${script}.diag-1.txt`)
+    expect(first.stdout).toBe(`reconnect diagnostic: ${path}\n`)
+    const text = readFileSync(path, 'utf8')
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(2 * 1024 * 1024)
+    expect(Buffer.byteLength(text)).toBeGreaterThan(2 * 1024 * 1024 - 500)
+    expect(text).toContain('[no live scenario tmux server record]')
+    expect(text).toContain('stub-claude-exits.jsonl (optional) ---\n[absent or unreadable]')
+    expect(text).toContain('no live scenario tmux server record or executable')
+    expect(text).toContain('truncated from head')
+    expect(text).not.toContain('discarded-server-head')
+    expect(text).toContain('server-tail')
+    for (const persona of ['persona p', 'persona q', 'shared stub bin: p and q']) {
+      expect(text).toContain(`${persona} stub-mcp-session.log (last 80 lines)`)
+    }
+    expect(text).not.toContain('mcp-line-10\n')
+    expect(text).toContain('mcp-line-11\n')
+    expect(text).toContain('mcp-line-89\n')
+    assertNoLeak({ text, stdout: first.stdout, stderr: first.stderr })
+    // Full server logs fit unchanged (aside from redaction), and an absent
+    // pre-journal stub needs no special route or input-control behavior.
+    writeFileSync(join(root, 'state/server.log'), 'whole-server-start\nwhole-server-end\n')
+    const second = run()
+    expect(second.status).toBe(0)
+    expect(readFileSync(path, 'utf8')).toBe(text)
+    const next = readFileSync(join(root, 'results', `${script}.diag-2.txt`), 'utf8')
+    expect(next).toContain('whole-server-start\nwhole-server-end\n')
+    expect(next).not.toContain('[truncated from head')
+    expect(next).not.toContain('[server.log truncated')
+    assertNoLeak({ next, stdout: second.stdout, stderr: second.stderr })
+    // A token cut by the read window must not leave its suffix behind.
+    writeFileSync(join(root, 'state/server.log'), secret + 'z'.repeat(2 * 1024 * 1024) + '\nserver-tail\n')
+    const third = run()
+    expect(third.status).toBe(0)
+    const cut = readFileSync(join(root, 'results', `${script}.diag-3.txt`), 'utf8')
+    expect(cut).toContain('partial first line discarded')
+    expect(cut).toContain('server-tail')
+    assertNoLeak({ cut, stdout: third.stdout, stderr: third.stderr })
+  })
+
+  const discoveryProbe = String.raw`from pathlib import Path
+import json, signal, subprocess, sys, time
+root, capture = map(Path, sys.argv[1:3])
+for name in ('state', 'p', 'q', 'stub', 'results', 'tmux'):
+    (root / name).mkdir(exist_ok=True)
+worker = root / 'claude'
+worker.write_text('#!/usr/bin/env bash\nIFS=" " read -r pid rest < /proc/self/stat\nprintf "%s\\n" "$pid"\nIFS= read -r _\n')
+worker.chmod(0o700)
+server_code = '''from pathlib import Path
+import json,signal,subprocess,sys
+children = []
+def stop(*args): raise SystemExit(0)
+signal.signal(signal.SIGTERM, stop)
+try:
+    child = subprocess.Popen([sys.argv[1]], cwd=sys.argv[2], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    children.append(child)
+    worker_pid = child.stdout.readline().strip()
+    raw = Path('/proc/self/stat').read_text()
+    identity = {'server':raw.split()[0], 'start':raw.rsplit(') ',1)[1].split()[19], 'worker':worker_pid}
+    if sys.argv[3] == 'outer':
+        nested = subprocess.Popen([sys.executable, '-u', '-c', sys.argv[4], sys.argv[1], sys.argv[2], 'inner'], cwd=sys.argv[5], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        children.append(nested)
+        nested_identity = json.loads(nested.stdout.readline())
+        identity.update(nested=nested_identity['server'], nested_worker=nested_identity['worker'])
+    print(json.dumps(identity), flush=True)
+    sys.stdin.read(1)
+finally:
+    for child in children: child.stdin.close()
+    for child in children:
+        try: child.wait(timeout=1)
+        except subprocess.TimeoutExpired: child.kill(); child.wait()
+'''
+server = outsider = None
+def stop(*args): raise SystemExit(1)
+signal.signal(signal.SIGTERM, stop)
+try:
+    server = subprocess.Popen([sys.executable, '-u', '-c', server_code, str(worker), str(root / 'p'), 'outer', server_code, str(root / 'q')], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    identity = json.loads(server.stdout.readline())
+    outsider = subprocess.Popen([str(worker)], cwd=root / 'p', stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    outside_pid = outsider.stdout.readline().strip()
+    comm = (Path('/proc') / identity['worker'] / 'comm').read_text().strip()
+    assert comm == 'bash', comm
+    tmux = root / 'fake-tmux'
+    tmux.write_text('#!/bin/bash\nif [[ "$3" == list-sessions ]]; then printf "probe_session\\n"; else printf "probe_session\\t' + identity['worker'] + '\\n"; fi\nprintf "%s\\n" "$@" >> "' + str(root / 'tmux-query') + '"\n')
+    tmux.chmod(0o700)
+    (root / 'state/server.log').write_text('full-server-begin\nfull-server-end\n')
+    (root / 'stub/stub-mcp-session.log').write_text('shared fake MCP log\n')
+    record = root / 'harness-tmux'
+    valid = identity['server'] + '\t' + identity['start'] + '\t' + str(root / 'tmux/default') + '\n'
+    record.write_text(valid)
+    def collect(number):
+        start = time.monotonic()
+        run = subprocess.run(['/bin/bash', str(capture), str(root), str(root / 'state'), str(root / 'p'), str(root / 'q'), str(root / 'stub'), str(root / 'results'), 'test-66-shared-channel-recovery-own-post.sh', str(tmux)], capture_output=True, text=True, timeout=1.5)
+        assert run.returncode == 0 and not run.stderr, (run.returncode, run.stderr)
+        text = (root / 'results' / ('test-66-shared-channel-recovery-own-post.sh.diag-' + str(number) + '.txt')).read_text()
+        print(run.stdout, end='')
+        print('elapsed_s=' + str(round(time.monotonic()-start,6)))
+        print(text)
+        return text
+    print('server=' + identity['server'] + ' start_ticks=' + identity['start'] + ' worker=' + identity['worker'] + ' comm=' + comm + ' same-cwd-outsider=' + outside_pid)
+    text = collect(1)
+    expected_roots = 'roots=' + json.dumps(sorted([identity['worker'], identity['nested']], key=int))
+    assert expected_roots in text, 'interpreter-backed worker missing from roots or descendant chosen as another root'
+    assert 'pid=' + identity['nested_worker'] + ' comm=\"bash\"' in text, 'nested child omitted from topmost root subtree'
+    assert 'pid=' + identity['worker'] + ' comm="bash"' in text
+    assert 'pane=probe_session' in text
+    assert 'pid=' + outside_pid + ' comm=' not in text
+    assert (root / 'tmux-query').read_text().splitlines() == ['-S', str(root / 'tmux/default'), 'list-sessions', '-F', '#{session_name}', '-S', str(root / 'tmux/default'), 'list-panes', '-a', '-F', '#{session_name}\t#{pane_pid}']
+    # Pane metadata is observation only, never a discovery input.
+    original_tmux = tmux.read_text()
+    tmux.write_text(original_tmux.replace(identity['worker'], '999999999'))
+    mismatch = collect(2)
+    assert expected_roots in mismatch and 'pane=probe_session' not in mismatch
+    assert 'probe_session\t999999999' in mismatch
+    tmux.write_text(original_tmux)
+    queries = (root / 'tmux-query').read_text()
+    variants = [None, 'malformed\n', identity['server']+'\t'+str(int(identity['start'])+1)+'\t'+str(root/'tmux/default')+'\n', identity['server']+'\t'+identity['start']+'\t'+str(root/'outside-socket')+'\n', identity['server']+'\t'+identity['start']+'\t'+str(root/'tmux/../outside-socket')+'\n']
+    for number, value in enumerate(variants, 3):
+        if value is None: record.unlink()
+        else: record.write_text(value)
+        missing = collect(number)
+        assert 'roots=[]\n[no live scenario tmux server record]' in missing
+    assert (root / 'tmux-query').read_text() == queries, 'invalid records queried tmux'
+    print('PASS: env-bash script discovered, same-cwd outsider excluded, pane marked; topmost roots retain descendants; pane disagreement is observation only; missing/malformed/stale/outside/traversal records fail closed.')
+finally:
+    if outsider is not None:
+        outsider.stdin.close()
+        try: outsider.wait(timeout=1)
+        except subprocess.TimeoutExpired: outsider.kill(); outsider.wait()
+    if server is not None:
+        server.stdin.close()
+        try: server.wait(timeout=2)
+        except subprocess.TimeoutExpired: server.terminate(); server.wait(timeout=2)
+`
+
+  test('R14-F1 env-bash worker requires live scenario ancestry and gets its pane mark', () => {
+    const probe = discoveryProbe
+    const result = spawnSync('/usr/bin/python3', ['-c', probe, root, capture], {
+      encoding: 'utf8', timeout: 4000, env: hostSafeChildEnv(root, { tools: ['bash', 'env'] }),
+    })
+    assertNoLeak({ stdout: result.stdout, stderr: result.stderr })
+    expect(result.stderr).toBe('')
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('comm=bash')
+    expect(result.stdout).toContain('PASS: env-bash script discovered')
+  })
+
+  function sharedModeSetup(activeEntry = entry): string {
+    const scenario = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
+    const setup = scenario.match(/^if \[\[ "\$\{TEST_NAME\}" == \*-fmk-\* \]\]; then\n[\s\S]*?^fi/m)![0]
+    const name = activeEntry.match(/^TEST_NAME=.+$/m)![0]
+    const initialMode = scenario.match(/^SCENARIO_FMK=0$/m)![0]
+    return `${name}\n${initialMode}\nunset SCENARIO_REAL_TMUX SCENARIO_HOME SCENARIO_AD_START
+_scenario_fmk_setup() { printf unexpected-fmk; return 1; }
+fail() { printf 'setup-failed\n'; exit 1; }
+${setup}
+printf 'setup: fmk=%s real_tmux=%s home=%s\n' "$SCENARIO_FMK" "\${SCENARIO_REAL_TMUX-unset}" "\${SCENARIO_HOME-unset}"
+`
+  }
+
+  test('R14b-F1 shared test-66 setup gates the real hook before any host capture', () => {
+    const mode = sharedModeSetup(entry)
+    const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-euc', `${mode}
+${hook}
+RECOVERY_PHASE12_RECONNECT_WAIT=1
+SCENARIO_ROOT="$FIXTURE_ROOT" SLACK_STATE_DIR="$FIXTURE_ROOT/state" STUB_BIN="$FIXTURE_ROOT/stub" FIXTURES="$FIXTURE_ROOT"
+declare -A WORK=([p]="$FIXTURE_ROOT/p" [q]="$FIXTURE_ROOT/q")
+timeout() { printf unexpected-capture; }
+recovery_phase12_reconnect_diagnostic --test-only-fixture "$FIXTURE_ROOT"`], {
+      encoding: 'utf8', timeout: 1000, env: hostSafeChildEnv(root, { tools: [], extras: { FIXTURE_ROOT: root } }),
+    })
+    expect(result.status).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(result.stdout).toBe('setup: fmk=0 real_tmux=unset home=unset\n')
+  })
+
+  test.each([script, permissionScript])('%s real shared-mode hook discovers bash on the CI default socket', (script) => {
+    const isPermission = script === permissionScript
+    const activeEntry = isPermission ? permissionEntry : entry
+    const activeHook = isPermission ? permissionEntry.match(/^permission_failure_diagnostic\(\) \{\n[\s\S]*?^\}/m)![0] : hook
+    const caller = join(root, 'call-hook.sh')
+    writeFileSync(caller, `#!/bin/bash
+set -euo pipefail
+${sharedModeSetup(activeEntry)}
+${activeHook}
+RECOVERY_PHASE12_RECONNECT_WAIT=1 PERMISSION_PHASE_WAIT=1
+SCENARIO_ROOT="$1" SLACK_STATE_DIR="$1/state" STUB_BIN="$1/stub" FIXTURES="$2"
+declare -A WORK=([p]="$1/p" [q]="$1/q")
+ALPHA_DIR="$1/p" BRAVO_DIR="$1/q"
+${isPermission ? 'permission_failure_diagnostic' : 'recovery_phase12_reconnect_diagnostic'} --test-only-fixture "$1"
+`)
+    const sharedChecks = String.raw`    # The shell file embeds scenario.sh's actual mode decision and the actual
+    # registered hook declaration. Only its explicit fixture argument changes
+    # the image marker, tmux executable and result destination for this control.
+    record.unlink()
+    marker = root / 'ci-image'
+    answer = root / 'server-answer'
+    tmux.write_text('#!/bin/bash\n'
+        'printf "%s\\n" "$@" >> "' + str(root / 'tmux-query') + '"\n'
+        'if [[ "$1" == list-sessions && "$3" == "#{pid}" ]]; then\n'
+        ' IFS= read -r answer < "' + str(answer) + '"\n'
+        ' case "$answer" in\n'
+        '  one) printf "' + identity['server'] + '\\n' + identity['server'] + '\\n" ;;\n'
+        '  zero) : ;;\n'
+        '  two) printf "' + identity['server'] + '\\n999999999\\n" ;;\n'
+        '  fail) exit 3 ;;\n'
+        ' esac\n'
+        'elif [[ "$1" == list-sessions || "$3" == list-sessions ]]; then printf "probe_session\\n"\n'
+        'else printf "probe_session\\t' + identity['worker'] + '\\n"; fi\n')
+    def hook_collect(server_answer, gate=True, saved_record=None):
+        if saved_record is None:
+            if record.exists(): record.unlink()
+        else:
+            record.write_text(saved_record)
+        if gate: marker.touch()
+        elif marker.exists(): marker.unlink()
+        answer.write_text(server_answer + '\n')
+        before = set((root / 'results').iterdir())
+        queries = (root / 'tmux-query').read_text()
+        run = subprocess.run(['/bin/bash', sys.argv[3], str(root), str(capture.parent)], capture_output=True, text=True, timeout=1.5)
+${isPermission ? `        if gate:
+            assert run.stderr.startswith('reconnect diagnostic: ') and len(run.stderr.splitlines()) == 1, run.stderr
+            run.stdout += run.stderr
+            run.stderr = ''` : ''}
+        assert run.returncode == 0 and not run.stderr, (run.returncode, run.stderr)
+        assert run.stdout.startswith('setup: fmk=0 real_tmux=unset home=unset\n'), run.stdout
+        created = set((root / 'results').iterdir()) - before
+        if not gate:
+            assert not created and run.stdout == 'setup: fmk=0 real_tmux=unset home=unset\n'
+            assert (root / 'tmux-query').read_text() == queries
+            print('PASS: absent CI marker leaves the real shared-mode hook inert')
+            return ''
+        assert len(created) == 1, 'shared-mode hook did not retain a capture'
+        text = created.pop().read_text()
+        print(run.stdout, end='')
+        print(text)
+        return text
+    hook_collect('one', gate=False)
+    shared = hook_collect('one')
+    assert 'identity=ci-default-socket\n' in shared and expected_roots in shared
+    assert 'pid=' + identity['worker'] + ' comm="bash"' in shared and 'pane=probe_session' in shared
+    assert 'pid=' + outside_pid + ' comm=' not in shared
+    # Exactly these three query shapes, on the inherited default socket; no
+    # -S guess, start command, AD call or other server is queried.
+    queried = (root / 'tmux-query').read_text().splitlines()
+    assert queried[-10:] == ['list-sessions', '-F', '#{pid}', 'list-sessions', '-F', '#{session_name}', 'list-panes', '-a', '-F', '#{session_name}\t#{pane_pid}']
+    for bad in ('zero', 'two', 'fail'):
+        refused = hook_collect(bad)
+        assert 'identity=ci-default-socket\n' in refused and 'roots=[]\n' in refused
+        assert ('[ci default socket needs one server PID]' if bad != 'fail' else '[ci default socket server query failed]') in refused
+    saved = hook_collect('fail', saved_record=valid)
+    assert 'identity=harness-record\n' in saved and expected_roots in saved
+    invalid = hook_collect('one', saved_record='malformed\n')
+    assert 'identity=harness-record\n' in invalid and 'roots=[]\n[no live scenario tmux server record]' in invalid
+    print('PASS: actual shared-mode setup finds bash through ci-default-socket; absent gate is inert; zero/two/failed server answers refuse; valid record wins and invalid record never falls back.')
+`
+    const probe = discoveryProbe.replace("    print('PASS: env-bash script discovered", sharedChecks + "    print('PASS: env-bash script discovered")
+    const result = spawnSync('/usr/bin/python3', ['-c', probe, root, capture, caller], {
+      encoding: 'utf8', timeout: 4000, env: hostSafeChildEnv(root, { tools: ['bash', 'env', 'timeout'] }),
+    })
+    assertNoLeak({ stdout: result.stdout, stderr: result.stderr })
+    expect(result.stderr).toBe('')
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('identity=ci-default-socket')
+    expect(result.stdout).toContain('PASS: actual shared-mode setup finds bash')
+  })
+
+  // The production deadline is 4 s. Allow another 1.5 s for the observing
+  // spawn timeout and 1.5 s for Bun/host overhead; no native processes run.
+  const DIAGNOSTIC_CONTROL_TIMEOUT_MS = 7000
+  test.each([script, permissionScript])('%s triggered hook kills a stuck collector within its four-second bound and preserves failure', (script) => {
+    const isPermission = script === permissionScript
+    const activeHook = isPermission ? permissionEntry.match(/^permission_failure_diagnostic\(\) \{\n[\s\S]*?^\}/m)![0] : hook
+    writeFileSync(join(root, 'ci-image'), '')
+    writeFileSync(join(root, 'recovery-reconnect-diagnostic.sh'), '#!/bin/bash\nprintf "collector-pid=%s\\n" "$$"\nexec /bin/sleep 20\n')
+    const before = performance.now()
+    const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-euc', `${activeHook}
+RECOVERY_PHASE12_RECONNECT_WAIT=1 PERMISSION_PHASE_WAIT=1 TEST_NAME=${script.slice(0, -3)}
+FIXTURES="$FIXTURE_ROOT" SCENARIO_ROOT="$FIXTURE_ROOT" SLACK_STATE_DIR="$FIXTURE_ROOT/state"
+STUB_BIN="$FIXTURE_ROOT/stub"
+declare -A WORK=([p]="$FIXTURE_ROOT/p" [q]="$FIXTURE_ROOT/q")
+ALPHA_DIR="$FIXTURE_ROOT/p" BRAVO_DIR="$FIXTURE_ROOT/q"
+${isPermission ? 'permission_failure_diagnostic' : 'recovery_phase12_reconnect_diagnostic'} --test-only-fixture "$FIXTURE_ROOT"
+printf 'original-failure\n'
+exit 37`], {
+      encoding: 'utf8', timeout: 5500,
+      env: hostSafeChildEnv(root, { tools: ['bash', 'timeout'], extras: { FIXTURE_ROOT: root } }),
+    })
+    expect(performance.now() - before).toBeLessThan(5000)
+    expect(result.status).toBe(37)
+    expect(result.stdout).toContain('original-failure\n')
+    const pid = Number((result.stdout + result.stderr).match(/collector-pid=(\d+)/)?.[1])
+    expect(pid).toBeGreaterThan(0)
+    expect(() => process.kill(pid, 0)).toThrow()
+    assertNoLeak({ stdout: result.stdout, stderr: result.stderr })
+  }, DIAGNOSTIC_CONTROL_TIMEOUT_MS)
+
+  test('test-29 actual permission phase arms failure capture and disarms success; gates stay inert', () => {
+    const hook = permissionEntry.match(/^permission_failure_diagnostic\(\) \{\n[\s\S]*?^\}/m)?.[0]
+    expect(hook).toBeDefined()
+    expect(permissionEntry).toContain('on_before_cleanup permission_failure_diagnostic')
+    expect(permissionEntry.indexOf('on_before_cleanup permission_failure_diagnostic')).toBeLessThan(permissionEntry.indexOf('on_before_cleanup exit_observe_stderr'))
+    const phase = permissionEntry.match(/^permission_phase\(\) \{\n[\s\S]*?^\}/m)![0]
+    for (const mode of ['success', 'complete-2', 'other-phase', 'missing-marker', 'wrong-name', 'unarmed', 'foreign-root', 'unexpected-arg']) {
+      if (mode === 'missing-marker') rmSync(join(root, 'ci-image'), { force: true })
+      else writeFileSync(join(root, 'ci-image'), '')
+      const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-euc', `${hook}
+${phase}
+TEST_NAME=test-29-invited-channels SCENARIO_ROOT="$FIXTURE_ROOT"
+ALPHA=alpha ALPHA_KEY=alpha A1=original DEST=dest PROMPT_POST=post PROMPT_TS=1
+own_posts_phase() { :; }
+permission_post() { if [[ "$MODE" == complete-2 && "$3" == 2 ]]; then exit 37; fi; }
+destination_post_matrix() { if [[ "$MODE" == other-phase ]]; then exit 37; fi; }
+matrix_message() { :; }
+edit_input() { :; }
+review_assign() { :; }
+timeout() { printf 'captured:%s\\n' "$*"; return 9; }
+FIXTURES="$FIXTURE_ROOT" SLACK_STATE_DIR="$FIXTURE_ROOT/state" STUB_BIN="$FIXTURE_ROOT/stub"
+ALPHA_DIR="$FIXTURE_ROOT/p" BRAVO_DIR="$FIXTURE_ROOT/q"
+fixture_arg="$FIXTURE_ROOT"
+[[ "$MODE" != foreign-root ]] || fixture_arg="$FIXTURE_ROOT/other"
+if [[ "$MODE" == unexpected-arg ]]; then
+ trap 'permission_failure_diagnostic unexpected' EXIT
+else
+ trap 'permission_failure_diagnostic --test-only-fixture "$fixture_arg"' EXIT
+fi
+case "$MODE" in
+ missing-marker) PERMISSION_PHASE_WAIT=1 ;;
+ wrong-name) PERMISSION_PHASE_WAIT=1; TEST_NAME=test-66-shared-channel-recovery-own-post ;;
+ unarmed) : ;;
+ foreign-root|unexpected-arg) PERMISSION_PHASE_WAIT=1 ;;
+ *) permission_phase strict alpha ;;
+esac`], { encoding: 'utf8', timeout: 1000, env: hostSafeChildEnv(root, { tools: [], extras: { FIXTURE_ROOT: root, MODE: mode } }) })
+      expect(result.status).toBe(['complete-2', 'other-phase'].includes(mode) ? 37 : 0)
+      expect(result.stdout).toBe('')
+      if (['complete-2', 'other-phase'].includes(mode)) {
+        expect(result.stderr).toContain('captured:--signal=KILL 4s bash ')
+        expect(result.stderr).toContain(`${root}/p ${root}/q ${root}/stub ${root}/results ${permissionScript}`)
+      } else expect(result.stderr).toBe('')
+    }
+  })
+
+  test('test-29 capture retains control/cursor, registered hook PIDs/outcomes and live descendants', () => {
+    const seed = String.raw`    control = root / 'stub/stub-claude-hooks.11111111-1111-4111-8111-111111111111'
+    control.write_text('permission-1\ncomplete-1\npermission-2\ncomplete-2\n')
+    Path(str(control) + '.cursor').write_text('3\n')
+    Path(str(control) + '.jsonl').write_text(json.dumps({'command':'permission-2','event':'PermissionRequest','pid':int(identity['nested_worker'])}) + '\n')
+    Path(str(control) + '.2.out').write_text('{"decision":"allow","delivery":"delivered"}\n')
+    Path(str(control) + '.2.err').write_text('https://capture.invalid/private\n')
+    (root / 'stub/stub-claude-exits.jsonl').write_text('{"cause":"signal","exit_code":143}\n')
+`
+    const checks = String.raw`    assert 'controls=4 cursor=3' in text
+    assert 'complete-2' in text and '"event": "PermissionRequest"' in text
+    assert '"pid": ' + identity['nested_worker'] in text
+    assert '"decision":"allow","delivery":"delivered"' in text
+    assert '"cause":"signal","exit_code":143' in text
+    assert 'State:' in text and all(name + ':' in text for name in ('SigBlk','SigIgn','SigCgt')) and 'wchan=' in text
+    assert 'https://capture.invalid/private' not in text and '<redacted-url>' in text
+    print('PASS: test-29 control cursor and hook/EXIT evidence with live descendants')
+`
+    const probe = discoveryProbe.replaceAll('test-66-shared-channel-recovery-own-post.sh', permissionScript)
+      .replace('    record.write_text(valid)', seed + '    record.write_text(valid)')
+      .replace('    # Pane metadata is observation only', checks + '    # Pane metadata is observation only')
+    const result = spawnSync('/usr/bin/python3', ['-c', probe, root, capture], {
+      encoding: 'utf8', timeout: 4000, env: hostSafeChildEnv(root, { tools: ['bash', 'env'] }),
+    })
+    expect(result.status).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(result.stdout).toContain('PASS: test-29 control cursor and hook/EXIT evidence with live descendants')
+    assertNoLeak({ stdout: result.stdout, stderr: result.stderr })
+  })
+})
+
+// No AD, tmux, MCP or live worker: the fixture's own hook/read-loop bytes run
+// with fake hook executables and an inert refire under a fenced scratch HOME.
+describe('stub covered FileChanged transport', () => {
+  let root: string
+  beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'cscb-covered-stub-')) })
+  afterEach(() => { rmSync(root, { recursive: true, force: true }) })
+  async function fixture(covered = true, omit?: string, mode = 'at-once', resume?: string, fault?: string,
+    signalControl?: 'idle' | 'hook', wakeGroups = 1) {
+    const worker = readFileSync(join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), 'utf8')
+    const script = join(root, 'worker.sh')
+    // The production status/refire path is deliberately not exercised on host.
+    let source = worker.replace(/^start_refire\(\) \{\n[\s\S]*?^\}/m, 'start_refire() { :; }')
+    if (fault === 'fixture-io') source = source.replace('display_record ordinary-stop Stop', 'false')
+    // Exercise explicit normal and uncaught exits without a production control.
+    if (fault === 'normal') source = source.replace('    key=""\n', '    STUB_EXIT_CAUSE=normal; exit 0\n    key=""\n')
+    if (fault === 'exit-unattributed') source = source.replace('    key=""\n', '    set -e; false\n    key=""\n')
+    writeFileSync(script, source)
+    writeFileSync(join(root, 'stub-claude-modes'), `${mode}\t${root}\n`)
+    writeFileSync(join(root, 'stub-claude-audit-submissions'), '')
+    const fake = join(root, 'hook.sh')
+    writeFileSync(fake, `#!/bin/bash
+payload=$(cat)
+printf '%s\\n' "$payload" >> "$2/$1.jsonl"
+case "$1" in
+SessionStart)
+  ${signalControl === 'hook' ? 'printf \'%s\\n\' "$$" > "$2/sleeping-hook"; exec /bin/sleep 20' : ''}
+  printf '{"hookSpecificOutput":{"watchPaths":["%s/wake"]}}\\n' "$2" ;;
+UserPromptSubmit) cat "$2"/stub-claude-hooks.*.jsonl > "$2/at-ups" 2>/dev/null || : ;;
+FileChanged)
+  ${fault === 'nonzero-hook' ? 'exit 3' : ''}
+  trap 'printf done > "$2/wake-finished"' EXIT
+  printf '%s\\n' "$3" >> "$2/wake-groups"
+  # AD's boundedOutput refuses regular files before issuing any body.
+  [[ -p /dev/stderr ]] || exit 0
+  printf '%s\\n' "$PPID" > "$2/wake-parent"
+  printf 'ignored stdout'
+  if [[ -f "$2/stderr-descendant.sh" && ! -f "$2/wake-descendant" ]]; then
+    printf '%s\\n' "$$" > "$2/wake-blocked"
+    /bin/bash "$2/stderr-descendant.sh" "$2" &
+    printf '%s\\n' "$!" > "$2/wake-descendant"
+    exit 2
+  fi
+  if [[ -f "$2/block-wake" ]]; then
+    printf '%s\\n' "$$" > "$2/wake-blocked"
+    while [[ ! -f "$2/release-wake" ]]; do /bin/sleep 0.01; done
+  fi
+  if [[ -f "$2/wake-zero" ]]; then
+    rm "$2/wake-zero"; printf done > "$2/wake-zero-finished"; exit 0
+  fi
+  if [[ -f "$2/body" ]]; then cat "$2/body" >&2; rm "$2/body"; exit 2; fi ;;
+esac
+`)
+    const hooks = Object.fromEntries(['SessionStart', 'SessionEnd', 'UserPromptSubmit', 'Stop', 'PermissionRequest', ...(covered ? ['FileChanged'] : [])]
+      .filter(e => e !== omit).map(e => [e, Array.from({ length: e === 'FileChanged' ? wakeGroups : 1 }, (_, i) =>
+        ({ hooks: [{ type: 'command', command: '/bin/bash', args: [fake, e, root, String(i + 1)] }] }))]))
+    const child = spawn('/bin/bash', [script, '--settings', JSON.stringify({ hooks }), ...(resume ? ['--resume', resume] : [])], {
+      detached: !!signalControl, // Match the probes' separate session, still signal only this PID.
+      cwd: root, timeout: signalControl ? undefined : 4000, env: hostSafeChildEnv(root, { tools: ['jq', 'cat', 'rm', 'mkdir', 'sed', 'sha256sum', 'date', 'stat', 'mv'] }),
+      stdio: ['pipe', 'ignore', 'pipe'],
+    })
+    let error = ''
+    child.stderr.on('data', chunk => { error += chunk })
+    const ended = new Promise<number | null>(resolve => child.on('exit', resolve))
+    const rows = (event: string) => existsSync(join(root, `${event}.jsonl`))
+      ? readFileSync(join(root, `${event}.jsonl`), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
+    const submissions = () => readdirSync(root).filter(n => /^stub-claude-hooks\..*\.jsonl$/.test(n))
+      .flatMap(n => readFileSync(join(root, n), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)))
+      .filter(r => r.command === 'submitted')
+    const wait = async (check: () => boolean) => {
+      const deadline = Date.now() + 1800
+      while (!check() && Date.now() < deadline && child.exitCode === null) await Bun.sleep(10)
+      expect({ ready: check(), error }).toEqual({ ready: true, error: '' })
+    }
+    const send = async (texts: string[]) => {
+      const body = texts.map((t, i) => `[agent-director: message ${i + 1} of ${texts.length}]\n${t}`).join('\n\n')
+      writeFileSync(join(root, 'body'), body)
+      writeFileSync(join(root, 'wake'), String(Date.now()))
+      return body
+    }
+    return { child, ended, rows, submissions, wait, send }
+  }
+  const exitRows = () => existsSync(join(root, 'stub-claude-exits.jsonl'))
+    ? readFileSync(join(root, 'stub-claude-exits.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)) : []
+  function cleanupBlockedWake() {
+    for (const marker of ['wake-blocked', 'wake-descendant']) {
+      if (!existsSync(join(root, marker))) continue
+      const pid = Number(readFileSync(join(root, marker), 'utf8').trim())
+      try { process.kill(pid, 'SIGKILL') } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error }
+    }
+  }
+  async function waitForMainLoopRead(f: Awaited<ReturnType<typeof fixture>>) {
+    // SessionStart is recorded by a foreground hook. Bash may ignore a
+    // single-PID SIGINT while waiting for that hook to finish normally.
+    const consumed = join(root, `stub-claude-input-consumed.${f.child.pid}`)
+    writeFileSync(consumed, '')
+    f.child.stdin.write('x')
+    await f.wait(() => readFileSync(consumed, 'utf8') === 'consumed\n')
+    await Bun.sleep(30) // Past post-key work, inside the next read.
+  }
+  async function expectSingleSignalExit(f: Awaited<ReturnType<typeof fixture>>, signal: NodeJS.Signals = 'SIGTERM') {
+    const started = performance.now()
+    let timer: number | undefined
+    // This timer only observes the deadline. Only finally may send a cleanup
+    // SIGKILL, after the assertions; no timeout can supply the asserted death.
+    const deadline = new Promise<undefined>(resolve => { timer = setTimeout(resolve, 1000) })
+    try {
+      process.kill(f.child.pid!, signal) // One PID, never a process group.
+      const exit = await Promise.race([f.ended.then(code => ({ code, signal: f.child.signalCode,
+        elapsedMs: performance.now() - started })), deadline])
+      expect(exit).toBeDefined()
+      expect(exit).toMatchObject({ code: null, signal })
+      expect(exit!.elapsedMs).toBeLessThanOrEqual(1000)
+    } finally { clearTimeout(timer) }
+  }
+  test.each([
+    [true, 'idle'], [true, 'hook'], [false, 'idle'], [false, 'hook'],
+  ] as const)('R13 single-PID SIGTERM covered=%s state=%s exits within one second', async (covered, state) => {
+    const f = await fixture(covered, undefined, 'at-once', undefined, undefined, state)
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      if (state === 'hook') {
+        await f.wait(() => existsSync(join(root, 'sleeping-hook')))
+      } else {
+        await waitForMainLoopRead(f)
+      }
+      await expectSingleSignalExit(f)
+      expect(exitRows()).toEqual(covered ? [{ cause: 'exit-unattributed', pid: f.child.pid,
+        session_hash: createHash('sha256').update(f.rows('SessionStart')[0].session_id).digest('hex'), at: expect.any(String) }] : [])
+    } finally {
+      f.child.kill('SIGKILL'); await f.ended
+      // SIGTERM targets only the stub; its deliberately long hook can outlive
+      // it. Reap that known fixture child even when the regression is red.
+      if (existsSync(join(root, 'sleeping-hook'))) {
+        const pid = Number(readFileSync(join(root, 'sleeping-hook'), 'utf8').trim())
+        try { process.kill(pid, 'SIGKILL') } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error }
+      }
+    }
+  })
+  test.each([
+    ['covered', 'SIGTERM', 15], ['legacy', 'SIGTERM', 15],
+    ['covered', 'SIGHUP', 1], ['legacy', 'SIGHUP', 1],
+  ] as const)('R15 single-PID %s %s exits after the read alarm expires in EXIT', (route, signal, number) => {
+    const result = spawnSync('/usr/bin/python3', [join(import.meta.dir, 'fixtures/stub-signal-exit.py'), root,
+      join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), route, signal], {
+      encoding: 'utf8', // The driver owns observation and SIGKILL cleanup; no spawn timeout.
+      env: hostSafeChildEnv(root, { tools: ['bash', 'jq', 'cat', 'rm', 'mkdir', 'sed', 'sha256sum', 'date', 'stat', 'mv', 'stty'] }),
+    })
+    assertNoLeak({ stdout: result.stdout, stderr: result.stderr })
+    expect({ status: result.status, stdout: result.stdout, stderr: result.stderr }).toEqual({
+      status: 0, stdout: expect.stringContaining(`rc=-${number}`), stderr: '',
+    })
+  })
+  test.each(['TERM', 'INT', 'HUP'] as const)('R12 covered fatal %s records unattributed once and preserves signal termination', async signal => {
+    const f = await fixture(true, undefined, 'at-once', undefined, undefined, 'idle')
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      await waitForMainLoopRead(f)
+      await expectSingleSignalExit(f, `SIG${signal}`)
+      const session = f.rows('SessionStart')[0].session_id
+      expect(exitRows()).toEqual([{ cause: 'exit-unattributed', pid: f.child.pid,
+        session_hash: createHash('sha256').update(session).digest('hex'), at: expect.any(String) }])
+      expect(Number(exitRows()[0].at)).toBeGreaterThan(0)
+    } finally { f.child.kill('SIGKILL'); await f.ended }
+  })
+  test('R13 covered SIGKILL leaves no EXIT record', async () => {
+    const f = await fixture(true, undefined, 'at-once', undefined, undefined, 'idle')
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      await waitForMainLoopRead(f)
+      await expectSingleSignalExit(f, 'SIGKILL')
+      expect(exitRows()).toEqual([])
+    } finally { f.child.kill('SIGKILL'); await f.ended }
+  })
+  test.each(['hook-settings', 'cursor', 'control', 'receipt-mismatch', 'duplicate-held-input', 'fixture-io',
+    'malformed-wake', 'nonzero-hook', 'closed-stdin', 'sentinel', 'pause', 'linger', 'normal', 'exit-unattributed'])(
+    'R12 covered exit cause %s is bounded and contains no text, paths or environment', async cause => {
+      const session = '11111111-1111-4111-8111-111111111111'
+      const displayed = ['cursor', 'control', 'receipt-mismatch', 'duplicate-held-input'].includes(cause)
+      if (cause === 'cursor') writeFileSync(join(root, `stub-claude-hooks.${session}.cursor`), 'bad\n')
+      const mode = cause === 'pause' ? 'exit-on-pause' : cause === 'linger' ? 'linger-on-exit' : displayed ? 'displayed-states' : 'at-once'
+      const f = await fixture(true, cause === 'hook-settings' ? 'Stop' : undefined, mode, session, cause)
+      try {
+        if (!['hook-settings', 'cursor', 'normal', 'exit-unattributed'].includes(cause)) {
+          await f.wait(() => f.rows('SessionStart').length === 1)
+          if (['closed-stdin', 'linger'].includes(cause)) {
+            if (cause === 'linger') f.child.stdin.write('/exit\r')
+            f.child.stdin.end()
+          } else if (['pause', 'sentinel'].includes(cause)) f.child.stdin.write(cause === 'pause' ? '/exit\r' : '__CSCB_TEST_EXIT__\r')
+          else if (cause === 'control') writeFileSync(join(root, `stub-claude-hooks.${session}`), 'invalid-control\n')
+          else if (cause === 'receipt-mismatch' || cause === 'duplicate-held-input') {
+            f.child.stdin.write('private-first\r')
+            await f.wait(() => f.submissions().length === 1)
+            if (cause === 'duplicate-held-input') f.child.stdin.write('private-second\r')
+            else writeFileSync(join(root, `stub-claude-hooks.${session}`), 'receipt:wrong\n')
+          } else if (cause === 'malformed-wake') {
+            writeFileSync(join(root, 'body'), 'private-malformed')
+            writeFileSync(join(root, 'wake'), 'wake')
+          } else await f.send(['private-message'])
+        }
+        expect(await f.ended).toBe(['closed-stdin', 'sentinel', 'pause', 'linger', 'normal'].includes(cause) ? 0 : 1)
+        const records = exitRows()
+        expect(records).toEqual([{ cause: ['normal', 'exit-unattributed'].includes(cause) ? cause : `self-exit:${cause}`, pid: f.child.pid,
+          session_hash: createHash('sha256').update(session).digest('hex'), at: expect.any(String) }])
+        expect(JSON.stringify(records)).not.toMatch(/private|\/tmp|HOME|ANTHROPIC|11111111/)
+        assertNoLeak(records)
+      } finally { f.child.kill(); await f.ended }
+    })
+  test.each(['TERM', 'INT', 'HUP', 'closed-stdin', 'sentinel', 'control'])(
+    'R12 legacy exit %s writes no exit record', async cause => {
+      const signalled = ['TERM', 'INT', 'HUP'].includes(cause)
+      const f = await fixture(false, undefined, cause === 'control' ? 'displayed-states' : 'at-once', undefined, undefined,
+        signalled ? 'idle' : undefined)
+      try {
+        await f.wait(() => f.rows('SessionStart').length === 1)
+        if (signalled) {
+          await waitForMainLoopRead(f)
+          await expectSingleSignalExit(f, `SIG${cause}` as NodeJS.Signals)
+        }
+        else if (cause === 'closed-stdin') f.child.stdin.end()
+        else if (cause === 'sentinel') f.child.stdin.write('__CSCB_TEST_EXIT__\r')
+        else writeFileSync(join(root, `stub-claude-hooks.${f.rows('SessionStart')[0].session_id}`), 'invalid\n')
+        expect(await f.ended).toBe(['TERM', 'INT', 'HUP'].includes(cause) ? null : cause === 'control' ? 1 : 0)
+        expect(exitRows()).toEqual([])
+      } finally { f.child.kill('SIGKILL'); await f.ended }
+    })
+  test.each(['full', 'directory', 'symlink'])('R12 exit journal refuses %s without changing the worker exit', async kind => {
+    const path = join(root, 'stub-claude-exits.jsonl'), target = join(root, 'unchanged')
+    if (kind === 'full') writeFileSync(path, 'x'.repeat(65536))
+    else if (kind === 'directory') mkdirSync(path)
+    else { writeFileSync(target, 'unchanged'); symlinkSync(target, path) }
+    const f = await fixture()
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      f.child.stdin.write('__CSCB_TEST_EXIT__\r')
+      expect(await f.ended).toBe(0)
+      if (kind === 'full') expect(readFileSync(path, 'utf8')).toBe('x'.repeat(65536))
+      else if (kind === 'directory') expect(readdirSync(path)).toEqual([])
+      else expect(readFileSync(target, 'utf8')).toBe('unchanged')
+    } finally { f.child.kill(); await f.ended }
+  })
+  test('FileChanged gets a deadline-capable stderr pipe as a direct child and discards stdout', async () => {
+    const f = await fixture()
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      await f.send(['pipe contract'])
+      await f.wait(() => f.submissions().length === 1 && f.rows('Stop').length === 1)
+      expect(f.submissions()[0].text_hash).toBe(createHash('sha256').update('pipe contract').digest('hex'))
+      expect(Number(readFileSync(join(root, 'wake-parent'), 'utf8').trim())).toBe(f.child.pid!)
+      await f.send(['__CSCB_TEST_EXIT__'])
+      expect(await f.ended).toBe(0)
+    } finally { f.child.kill(); await f.ended }
+  })
+  test('covered sentinel records its own take-in before UPS without an ordinary receipt or Stop', async () => {
+    const f = await fixture()
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      const sentinel = /^SENTINEL="([^"\r\n]+)"$/m.exec(readFileSync(join(root, 'worker.sh'), 'utf8'))![1]!
+      await f.send([sentinel])
+      expect(await f.ended).toBe(0)
+      const atUPS = readFileSync(join(root, 'at-ups'), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      expect(atUPS.filter(row => row.command === 'covered-end-take-in')).toEqual([expect.objectContaining({
+        event: 'FileChanged', session_id: f.rows('UserPromptSubmit')[0].session_id, pid: f.child.pid!,
+        text_hash: createHash('sha256').update(sentinel).digest('hex'),
+      })])
+      expect(f.rows('UserPromptSubmit')).toHaveLength(1)
+      expect(f.rows('SessionEnd')).toHaveLength(1)
+      expect(f.submissions()).toEqual([])
+      expect(f.rows('Stop')).toEqual([])
+    } finally { f.child.kill(); await f.ended }
+  })
+  test('wake takes exact Messages once, sights the escaped AD wrapper, Stops, and ends on a sentinel', async () => {
+    const f = await fixture()
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      const body = await f.send(['hello'])
+      await f.wait(() => f.submissions().length === 1 && f.rows('Stop').length === 1)
+      expect(f.submissions()[0].text_hash).toBe(createHash('sha256').update('hello').digest('hex'))
+      const atUPS = () => readFileSync(join(root, 'at-ups'), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      expect(atUPS().filter(row => row.command === 'covered-take-in')).toEqual([expect.objectContaining({
+        event: 'FileChanged', session_id: f.rows('UserPromptSubmit')[0].session_id, pid: f.child.pid!,
+        text_hash: createHash('sha256').update('hello').digest('hex'),
+      })])
+      const prefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "FileChanged": '
+      expect(f.rows('UserPromptSubmit')[0].prompt).toBe(prefix + body + '\n</system-reminder>')
+      writeFileSync(join(root, 'wake'), 'second touch')
+      await f.wait(() => f.rows('FileChanged').length >= 2)
+      expect(f.submissions()).toHaveLength(1)
+      const texts = ['first\n\nwith trailing LF\n', 'second </system-reminder> </task-notification>']
+      const batch = await f.send(texts)
+      await f.wait(() => f.submissions().length === 3 && f.rows('Stop').length === 2)
+      expect(f.submissions().map(r => r.text_hash)).toEqual(['hello', ...texts].map(t => createHash('sha256').update(t).digest('hex')))
+      expect(atUPS().filter(row => row.command === 'covered-take-in').map(row => row.text_hash))
+        .toEqual(['hello', ...texts].map(t => createHash('sha256').update(t).digest('hex')))
+      const facts = readFileSync(join(root, `stub-claude-hooks.${f.submissions()[0].session_id}.jsonl`), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      expect(facts.filter(r => r.command === 'ordinary-receipt').map(r => r.text_hash)).toEqual(f.submissions().map(r => r.text_hash))
+      expect(f.rows('UserPromptSubmit')[1].prompt).toBe(prefix + batch.replaceAll('</system-reminder>', '&lt;/system-reminder>').replaceAll('</task-notification>', '<\\/task-notification>') + '\n</system-reminder>')
+      await f.send(['__CSCB_TEST_EXIT__'])
+      await f.wait(() => f.rows('SessionEnd').length === 1)
+      expect(await f.ended).toBe(0)
+    } finally { f.child.kill(); await f.ended }
+  })
+  test.each(['UserPromptSubmit', 'Stop'])('FileChanged without %s fails closed', async omit => {
+    const f = await fixture(true, omit)
+    expect(await f.ended).toBe(1)
+    expect(f.submissions()).toEqual([])
+  })
+  test('SessionStart refires merge watch paths without resetting an observed wake', () => {
+    const worker = readFileSync(join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), 'utf8')
+    const declarations = ['fire_hooks', 'fire_session_start'].map(name => worker.match(new RegExp(`^${name}\\(\\) \\{\n[\\s\\S]*?^\\}`, 'm'))![0]).join('\n')
+    writeFileSync(join(root, 'start-hook'), 'cat "$HOME/response"\nprintf ignored >&2\n')
+    const result = spawnSync('/bin/bash', ['-c', `set -u
+${declarations}
+ensure_transcript() { :; }
+COVERED=1; HOOK_FILE="$HOME/payload"; SESSION_ID=session; REALCWD="$HOME"; TRANSCRIPT="$HOME/transcript"
+WAKE_PATHS=(); declare -A WAKE_MTIMES=(); START_HOOKS=(2 /bin/bash "$HOME/start-hook")
+printf '{"hookSpecificOutput":{"watchPaths":["%s/one"]}}' "$HOME" > "$HOME/response"
+fire_session_start
+WAKE_MTIMES["$HOME/one"]=observed
+printf '{"hookSpecificOutput":{"watchPaths":["%s/one","%s/two"]}}' "$HOME" "$HOME" > "$HOME/response"
+fire_session_start
+[[ "\${#WAKE_PATHS[@]}" == 2 && "\${WAKE_MTIMES[$HOME/one]}" == observed && "\${WAKE_MTIMES[$HOME/two]}" == '' ]]
+`], { encoding: 'utf8', timeout: 1000, env: hostSafeChildEnv(root, { tools: ['cat', 'jq', 'rm'] }) })
+    expect({ status: result.status, stdout: result.stdout, stderr: result.stderr }).toEqual({ status: 0, stdout: '', stderr: '' })
+  })
+  test('a non-wake file path never invokes the FileChanged executable', () => {
+    const worker = readFileSync(join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), 'utf8')
+    const declaration = worker.match(/^fire_file_changed\(\) \{\n[\s\S]*?^\}/m)?.[0]
+    expect(declaration).toBeDefined()
+    const result = spawnSync('/bin/bash', ['-c', `set -u\n${declaration}\nWAKE_PATHS=("$HOME/wake")\nfire_file_changed "$HOME/unrelated"`], {
+      encoding: 'utf8', timeout: 1000, env: hostSafeChildEnv(root, { tools: [] }),
+    })
+    expect({ status: result.status, stdout: result.stdout, stderr: result.stderr }).toEqual({ status: 0, stdout: '', stderr: '' })
+  })
+  test('displayed states hold the covered take-in until its exact receipt control fires Stop', async () => {
+    const f = await fixture(true, undefined, 'displayed-states')
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      await f.send(['held'])
+      await f.wait(() => f.submissions().length === 1)
+      expect(f.rows('UserPromptSubmit')).toHaveLength(1)
+      expect(f.rows('Stop')).toEqual([])
+      const held = f.submissions()[0]
+      writeFileSync(join(root, `stub-claude-hooks.${held.session_id}`), `receipt:${held.text_hash}\n`)
+      await f.wait(() => f.rows('Stop').length === 1)
+      await f.send(['__CSCB_TEST_EXIT__'])
+      expect(await f.ended).toBe(0)
+    } finally { f.child.kill(); await f.ended }
+  })
+  test.each([0, 2])('async FileChanged exit %s keeps displayed controls moving while the hook is blocked', async wakeExit => {
+    const f = await fixture(true, undefined, 'displayed-states')
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      await f.send(['held before wake'])
+      await f.wait(() => f.submissions().length === 1)
+      const session = f.submissions()[0].session_id
+      const control = join(root, `stub-claude-hooks.${session}`)
+      const facts = () => readFileSync(`${control}.jsonl`, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      const consumed = (ordinal: number, command: string) => existsSync(`${control}.cursor`) &&
+        readFileSync(`${control}.cursor`, 'utf8') === `${ordinal}\n` && facts().some(row => row.command === command)
+      // The registered permission hook returns immediately; complete-1 still
+      // has to dispatch Stop from the main loop, as in test-29's complete-N.
+      writeFileSync(control, 'permission-1\n')
+      await f.wait(() => consumed(1, 'permission-1'))
+      writeFileSync(join(root, 'block-wake'), '')
+      const text = 'after blocked hook\n\n'
+      if (wakeExit === 2) await f.send([text])
+      else {
+        writeFileSync(join(root, 'wake-zero'), '')
+        writeFileSync(join(root, 'wake'), 'no wake body')
+      }
+      await f.wait(() => existsSync(join(root, 'wake-blocked')))
+      appendFileSync(control, 'complete-1\n')
+      await f.wait(() => consumed(2, 'complete-1'))
+      expect(existsSync(join(root, 'release-wake'))).toBe(false)
+      expect(f.submissions()).toHaveLength(1)
+      expect(f.rows('UserPromptSubmit')).toHaveLength(1)
+      appendFileSync(control, `receipt:${f.submissions()[0].text_hash}\n`)
+      await f.wait(() => consumed(3, 'receipt'))
+      writeFileSync(join(root, 'release-wake'), '')
+      if (wakeExit === 0) {
+        // The zero-status firing adds no take-in; a later firing still works.
+        await f.wait(() => existsSync(join(root, 'wake-zero-finished')))
+        await f.send([text])
+      }
+      await f.wait(() => f.submissions().length === 2)
+      const hash = createHash('sha256').update(text).digest('hex')
+      expect(f.rows('UserPromptSubmit')).toHaveLength(2)
+      const atUPS = readFileSync(join(root, 'at-ups'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      expect(atUPS.filter(row => row.text_hash === hash).map(row => row.command)).toEqual(['covered-take-in'])
+      appendFileSync(control, `receipt:${hash}\n`)
+      await f.wait(() => consumed(4, 'receipt') && facts().filter(row => row.command === 'receipt').length === 2)
+      expect(facts().filter(row => row.text_hash === hash).map(row => row.command))
+        .toEqual(['covered-take-in', 'submitted', 'receipt'])
+      expect(facts().filter(row => row.command === 'covered-take-in')).toHaveLength(2)
+      expect(f.rows('Stop')).toHaveLength(3)
+      await f.send(['__CSCB_TEST_EXIT__'])
+      expect(await f.ended).toBe(0)
+    } finally {
+      // Release/clean up a red-run hook too; no hook may outlive root removal.
+      writeFileSync(join(root, 'release-wake'), '')
+      f.child.kill(); await f.ended
+      cleanupBlockedWake()
+    }
+  })
+  test('async FileChanged waits for a stderr-holding descendant after the direct hook exits', async () => {
+    const f = await fixture(true, undefined, 'displayed-states')
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      const session = f.rows('SessionStart')[0].session_id
+      const control = join(root, `stub-claude-hooks.${session}`)
+      const facts = () => existsSync(`${control}.jsonl`)
+        ? readFileSync(`${control}.jsonl`, 'utf8').split('\n').slice(0, -1).map(line => JSON.parse(line)) : []
+      const consumed = (ordinal: number, command: string) => existsSync(`${control}.cursor`) &&
+        readFileSync(`${control}.cursor`, 'utf8') === `${ordinal}\n` && facts().some(row => row.command === command)
+      writeFileSync(join(root, 'stderr-descendant.sh'), `#!/bin/bash
+printf '[agent-director: message 1 of 1]\\nfirst\\n' >&2
+printf ready > "$1/descendant-ready"
+while [[ ! -f "$1/release-descendant" ]]; do /bin/sleep 0.01; done
+printf 'tail\\n\\n' >&2
+`)
+      writeFileSync(join(root, 'wake'), 'descendant wake')
+      await f.wait(() => existsSync(join(root, 'descendant-ready')) && existsSync(join(root, 'wake-finished')))
+      const hookPid = Number(readFileSync(join(root, 'wake-blocked'), 'utf8').trim())
+      // The direct hook must really be gone, not merely about to exit. Its
+      // descendant still owns the stderr pipe and withholds the final bytes.
+      await f.wait(() => {
+        try { process.kill(hookPid, 0); return false }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; return true }
+      })
+      const descendantPid = Number(readFileSync(join(root, 'wake-descendant'), 'utf8').trim())
+      process.kill(descendantPid, 0)
+      appendFileSync(control, 'main-agent\n')
+      await f.wait(() => consumed(1, 'main-agent'))
+      // display_controls snapshots its input on entry, so this separately
+      // appended second control needs another loop iteration: a reap check
+      // strictly after the hook was observed gone, with the descendant still
+      // holding stderr. A pid-only reaper takes in the partial body here.
+      appendFileSync(control, 'main-agent\n')
+      await f.wait(() => consumed(2, 'main-agent') &&
+        facts().filter(row => row.command === 'main-agent').length === 2)
+      expect(existsSync(join(root, 'release-descendant'))).toBe(false)
+      expect(facts().filter(row => row.command === 'covered-take-in')).toEqual([])
+      expect(f.submissions()).toEqual([])
+      expect(f.rows('UserPromptSubmit')).toEqual([])
+      writeFileSync(join(root, 'release-descendant'), '')
+      await f.wait(() => f.submissions().length === 1)
+      const hash = createHash('sha256').update('first\ntail\n\n').digest('hex')
+      expect(f.submissions().map(row => row.text_hash)).toEqual([hash])
+      expect(f.rows('UserPromptSubmit')).toHaveLength(1)
+      const atUPS = readFileSync(join(root, 'at-ups'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      expect(atUPS.filter(row => row.text_hash === hash).map(row => row.command)).toEqual(['covered-take-in'])
+      appendFileSync(control, `receipt:${hash}\n`)
+      await f.wait(() => consumed(3, 'receipt'))
+      expect(facts().map(row => row.command))
+        .toEqual(['main-agent', 'main-agent', 'covered-take-in', 'submitted', 'receipt'])
+      expect(facts().filter(row => row.text_hash === hash).map(row => row.command))
+        .toEqual(['covered-take-in', 'submitted', 'receipt'])
+      await f.send(['__CSCB_TEST_EXIT__'])
+      expect(await f.ended).toBe(0)
+      expect(f.submissions()).toHaveLength(1)
+    } finally {
+      // Kill both known fixture processes even on a red run with the gate
+      // still closed, before afterEach removes their scratch files.
+      f.child.kill('SIGKILL'); await f.ended
+      cleanupBlockedWake()
+    }
+  })
+  test('async FileChanged serializes groups and refires an mtime change during an in-flight hook', async () => {
+    const f = await fixture(true, undefined, 'at-once', undefined, undefined, undefined, 2)
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      writeFileSync(join(root, 'block-wake'), '')
+      await f.send(['one take-in'])
+      await f.wait(() => existsSync(join(root, 'wake-blocked')))
+      // Cross another main-loop tick after the mtime moves. No overlapping
+      // firing or second group may start while the first hook is blocked.
+      writeFileSync(join(root, 'wake'), 'changed while in flight')
+      await waitForMainLoopRead(f)
+      expect(f.rows('FileChanged')).toHaveLength(1)
+      writeFileSync(join(root, 'release-wake'), '')
+      await f.wait(() => f.rows('FileChanged').length === 4)
+      expect(readFileSync(join(root, 'wake-groups'), 'utf8')).toBe('1\n2\n1\n2\n')
+      expect(f.submissions()).toHaveLength(1)
+      expect(f.rows('UserPromptSubmit')).toHaveLength(1)
+      expect(f.rows('Stop')).toHaveLength(1)
+      expect(f.rows('UserPromptSubmit')[0].prompt).toContain('one take-in')
+      await f.send(['__CSCB_TEST_EXIT__'])
+      expect(await f.ended).toBe(0)
+    } finally {
+      writeFileSync(join(root, 'release-wake'), '')
+      f.child.kill(); await f.ended
+      cleanupBlockedWake()
+    }
+  })
+  test.each(['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGKILL', 'sentinel'] as const)(
+    'async FileChanged in-flight hook does not hold up %s exit or take in after exit', async signal => {
+      const f = await fixture(true, undefined, 'at-once', undefined, undefined, 'idle')
+      try {
+        await f.wait(() => f.rows('SessionStart').length === 1)
+        writeFileSync(join(root, 'block-wake'), '')
+        await f.send(['abandoned wake'])
+        await f.wait(() => existsSync(join(root, 'wake-blocked')))
+        if (signal === 'sentinel') {
+          f.child.stdin.write('__CSCB_TEST_EXIT__\r')
+          let timer: ReturnType<typeof setTimeout> | undefined
+          const deadline = new Promise(resolve => { timer = setTimeout(resolve, 1000) })
+          try { expect(await Promise.race([f.ended, deadline])).toBe(0) }
+          finally { clearTimeout(timer) }
+        } else {
+          await waitForMainLoopRead(f)
+          await expectSingleSignalExit(f, signal)
+        }
+        expect(existsSync(join(root, 'release-wake'))).toBe(false)
+        // The hook may finish under its own budget; its output is never
+        // dispatched from an EXIT trap or any other background process.
+        writeFileSync(join(root, 'release-wake'), '')
+        const deadline = Date.now() + 1000
+        while (!existsSync(join(root, 'wake-finished')) && Date.now() < deadline) await Bun.sleep(10)
+        expect(existsSync(join(root, 'wake-finished'))).toBe(true)
+        expect(existsSync(join(root, 'body'))).toBe(false)
+        expect(f.submissions()).toEqual([])
+        expect(f.rows('UserPromptSubmit')).toEqual([])
+        expect(exitRows().map(row => row.cause)).toEqual(signal === 'SIGKILL' ? [] :
+          [signal === 'sentinel' ? 'self-exit:sentinel' : 'exit-unattributed'])
+      } finally {
+        writeFileSync(join(root, 'release-wake'), '')
+        f.child.kill('SIGKILL'); await f.ended
+        cleanupBlockedWake()
+      }
+    })
+  test('covered same-session reconnect retains consumed controls and accepts one fresh receipt', async () => {
+    const first = await fixture(true, undefined, 'displayed-states', undefined, undefined, 'idle')
+    let resumed: Awaited<ReturnType<typeof fixture>> | undefined
+    try {
+      await first.wait(() => first.rows('SessionStart').length === 1)
+      await first.send(['before reconnect'])
+      await first.wait(() => first.submissions().length === 1)
+      const old = first.submissions()[0]
+      const control = join(root, `stub-claude-hooks.${old.session_id}`)
+      writeFileSync(control, `receipt:${old.text_hash}\n`)
+      const receipts = () => readFileSync(join(root, `stub-claude-hooks.${old.session_id}.jsonl`), 'utf8')
+        .trim().split('\n').map(line => JSON.parse(line)).filter(r => r.command === 'receipt')
+      await first.wait(() => first.rows('Stop').length === 1 && receipts().length === 1)
+      // AD's conditional covered pause is keyless SIGTERM, then resume of
+      // the same conversation. No native AD, tmux or agent runs here.
+      await waitForMainLoopRead(first)
+      await expectSingleSignalExit(first)
+      const predecessorExit = exitRows()
+      expect(predecessorExit).toEqual([{ cause: 'exit-unattributed', pid: old.pid,
+        session_hash: createHash('sha256').update(old.session_id).digest('hex'), at: expect.any(String) }])
+      resumed = await fixture(true, undefined, 'displayed-states', old.session_id)
+      const next = resumed
+      await next.wait(() => next.rows('SessionStart').length === 2)
+      await next.send(['after reconnect'])
+      await next.wait(() => next.submissions().length === 2)
+      const current = next.submissions()[1]
+      expect(current.session_id).toBe(old.session_id)
+      expect(current.pid).not.toBe(old.pid)
+      expect(next.rows('Stop')).toHaveLength(1)
+      writeFileSync(control, readFileSync(control, 'utf8') + `receipt:${current.text_hash}\n`)
+      await next.wait(() => next.rows('Stop').length === 2 && receipts().length === 2)
+      const records = readFileSync(join(root, `stub-claude-hooks.${old.session_id}.jsonl`), 'utf8')
+        .trim().split('\n').map(line => JSON.parse(line))
+      expect(records.filter(r => r.command === 'receipt').map(r => r.text_hash)).toEqual([old.text_hash, current.text_hash])
+      expect(records.filter(r => r.command === 'receipt-mismatch')).toEqual([])
+      await next.send(['__CSCB_TEST_EXIT__'])
+      expect(await next.ended).toBe(0)
+      expect(exitRows()).toEqual([...predecessorExit, { cause: 'self-exit:sentinel', pid: current.pid,
+        session_hash: predecessorExit[0].session_hash, at: expect.any(String) }])
+    } finally {
+      first.child.kill('SIGKILL'); await first.ended
+      if (resumed) { resumed.child.kill(); await resumed.ended }
+    }
+  })
+  test.each(['', 'bad\n', '1\n2\n', '2\n'])('covered resume refuses invalid or truncated control history: %j', async cursor => {
+    const session = '11111111-1111-4111-8111-111111111111'
+    writeFileSync(join(root, `stub-claude-hooks.${session}`), 'main-agent\n')
+    writeFileSync(join(root, `stub-claude-hooks.${session}.cursor`), cursor)
+    const f = await fixture(true, undefined, 'displayed-states', session)
+    expect(await f.ended).toBe(1)
+    expect(f.submissions()).toEqual([])
+  })
+  test('without FileChanged typed CR keeps legacy hook I/O and exact take-in', async () => {
+    const f = await fixture(false)
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      f.child.stdin.write('hello\r__CSCB_TEST_EXIT__\r')
+      expect(await f.ended).toBe(0)
+      expect(f.submissions().map(r => r.text_hash)).toEqual([createHash('sha256').update('hello').digest('hex')])
+      expect(f.rows('UserPromptSubmit')).toEqual([])
+      expect(f.rows('Stop')).toEqual([])
+      expect(f.rows('SessionEnd')).toHaveLength(1)
+    } finally { f.child.kill(); await f.ended }
+  })
+})
+
+
+describe('reaction alpha_typed route evidence', () => {
+  test('covered submissions need exact worker take-in; legacy still waits for sent', async () => {
+    const { workerTypedPart, textHash } = await import('./integration/fixtures/stub-submission-audit.ts')
+    const source = readFileSync(join(import.meta.dir, 'integration/test-50-reaction-notices.sh'), 'utf8')
+    const declaration = source.match(/^alpha_typed\(\) \{\n[\s\S]*?^\}/m)![0]
+    const root = mkdtempSync(join(tmpdir(), 'cscb-typed-route-'))
+    try {
+      for (const covered of [false, true]) for (const taken of [false, true]) {
+        const row = { busy_send: covered ? 'covered' : undefined, instance_id: 'cscb_alpha', session_id: 'session' }
+        const queue = [{ kind: 'fixed', seq: 1, parts: ['hello'] }, { kind: covered ? 'submitted' : 'sent', seq: 1,
+          part: 1, at: 1000, instance_id: row.instance_id, session_id: row.session_id, delivery_request_id: 'request' }]
+        const hooks = taken ? [{ command: 'submitted', text_hash: textHash('hello'), at: '1.1', ...row }] : []
+        const typed = workerTypedPart(row, queue, hooks, 1)
+        const result = spawnSync('/bin/bash', ['-c', `${declaration}
+TURN_WAIT_S=1; ALPHA_TURNS=0; ALPHA_KEY=alpha; ALPHA_JOURNAL=queue; ALPHA_HOOK_RECORD=hooks; SUBMITTED_COMMAND=submitted; SCENARIO_FIXTURES=fixtures
+wait_until() { shift 2; "$@" || exit 7; }
+has_kind() { [[ "$2" == sent && '${covered}' == false ]]; }
+bun() { [[ '${typed}' == true ]]; }
+hooks_at_least() { [[ '${taken}' == true ]]; }
+ev() { printf '${taken ? 1 : 0}'; }
+fail() { exit 8; }
+alpha_typed fixture 1`], { encoding: 'utf8', timeout: 1000, env: hostSafeChildEnv(root, { tools: [] }) })
+        expect({ covered, taken, status: result.status, stderr: result.stderr }).toEqual({ covered, taken, status: taken ? 0 : 7, stderr: '' })
+      }
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+})
+
+
+// Actual scenario declarations, synthetic journals and fake process transport.
+// The covered assertion implementation runs in-process; no native AD is loaded.
+describe('F1 route-aware held, FIFO and negative scenario predicates', () => {
+  const declaration = (source: string, name: string) => source.match(new RegExp(`^${name}\\(\\) \\{\n[\\s\\S]*?^\\}`, 'm'))?.[0]
+  const script = (number: number) => readFileSync(join(import.meta.dir, 'integration', readdirSync(join(import.meta.dir, 'integration')).find(n => n.startsWith(`test-${number}-`))!), 'utf8')
+  function fixture(covered: boolean, count: number, held = false, manual = held) {
+    const row = { busy_send: covered ? 'covered' : undefined, instance_id: 'cscb_alpha', session_id: 'session' }
+    const queue: any[] = [], hooks: any[] = []
+    for (let seq = 1; seq <= count; seq++) {
+      const text = `item-${seq}`, at = seq * 1000
+      queue.push({ kind: 'accepted', seq, source: 'interject', sender: 'fixture', ts: `${seq}.001`, text, received_at: at - 100 },
+        { kind: 'fixed', seq, parts: [text] })
+      if (held && seq > 1) continue
+      queue.push(covered ? { kind: 'submitted', seq, part: 1, attempt: seq, at, ...row, delivery_request_id: `request-${seq}` } :
+        { kind: 'sent', seq, part: 1, at })
+      hooks.push({ command: 'submitted', event: manual ? 'UserPromptSubmit' : 'none', text_hash: createHash('sha256').update(text).digest('hex'),
+        ...row, at: String((at + 10) / 1000) })
+      if (!held || covered) queue.push({ kind: 'delivered', seq, part: 1, at: at + 30,
+        receipt: { path: covered ? 'agent-director:get-delivery' : 'transcript', uuid: `request-${seq}` }, ad: { session_id: row.session_id } })
+      if (!held) hooks.push({ ...hooks.at(-1), command: manual ? 'receipt' : 'ordinary-receipt', event: manual ? 'Stop' : 'none', at: String((at + 50) / 1000) })
+      if (!held && !manual) hooks.push({ ...hooks.at(-1), command: 'ordinary-stop', event: 'Stop', at: String((at + 60) / 1000) })
+    }
+    return { row, queue, hooks }
+  }
+  async function check(kind: string, covered: boolean, mutation: string) {
+    const held = ['head46', 'head66', 'negative50', 'pending67'].includes(kind)
+    const f = fixture(covered, kind.endsWith('66') ? 7 : kind === 'order47' ? 3 : 2, held, held || kind === 'order66')
+    const reference = f.queue.filter(r => r.kind === 'accepted').map(r => ({ ...r }))
+    const mode = kind.startsWith('head') ? 'held' : kind.startsWith('order') ? 'fifo' : kind === 'completed65' ? 'completed' : kind === 'drained50' ? 'drained' : kind === 'pending67' ? 'pending' : 'undispatched'
+    const args = kind === 'head46' ? ['1.001', '2.001', '2'] : kind === 'head66' ? ['1.001', '-', '7'] : kind === 'order47' ? ['open'] : kind === 'order66' ? ['1.001', '7'] : ['negative50', 'withdrawn50', 'restart50', 'fungible50'].includes(kind) ? ['2'] : kind === 'pending67' ? ['1.001'] : kind === 'completed65' ? ['1.001'] : []
+    if (['withdrawn50', 'restart50', 'fungible50'].includes(kind)) { f.queue = f.queue.filter(r => r.kind === 'accepted' && r.seq === 2); f.hooks = [] }
+    if (kind === 'negative50') { f.queue = f.queue.filter(r => r.seq === 2); f.hooks = [] }
+    if (kind === 'pending67') {
+      f.queue = [{ kind: 'accepted', seq: 1, source: 'slack', channel: 'CROOM', key: { chat_id: 'CROOM', ts: '1.001' }, ts: '1.001', text: 'item-1', user: 'HUMAN', via: 'receive_all_shared' }]; f.hooks = []
+    }
+    if (mutation === 'early') {
+      if (mode === 'fifo') {
+        f.queue.find(r => r.seq === 2 && ['sent', 'submitted'].includes(r.kind))!.at = 1020
+        if (covered) f.hooks.find(h => h.command === 'submitted' && h.text_hash === createHash('sha256').update('item-2').digest('hex'))!.at = '1.02'
+      }
+      else f.queue.push({ kind: covered ? 'submitted' : 'sent', seq: kind === 'pending67' ? 1 : 2, part: 1, at: 1010, ...f.row, delivery_request_id: 'early' })
+    }
+    if (mutation === 'foreign-request') f.queue.filter(r => r.kind === 'delivered').forEach(r => { r.receipt.uuid = 'foreign-request' })
+    if (mutation === 'before-control') {
+      f.queue.find(r => r.seq === 2 && r.kind === 'submitted')!.at = 1040
+      f.hooks.find(h => h.command === 'submitted' && h.text_hash === createHash('sha256').update('item-2').digest('hex'))!.at = '1.04'
+    }
+    if (mutation === 'released-head') f.hooks.push({ ...f.hooks[0], command: 'receipt', event: 'Stop', at: '1.05' })
+    if (mutation === 'missing-stop') f.hooks = f.hooks.filter(h => h.command !== 'ordinary-stop').map(h => h.command === 'receipt' ? { ...h, event: 'none' } : h)
+    if (kind === 'pending67' && !covered && mutation === 'early') f.queue.at(-1).kind = 'delivered'
+    if (mutation === 'missing-take') f.hooks = []
+    if (mutation === 'missing-receipt') f.hooks = f.hooks.filter(h => !['ordinary-receipt', 'receipt'].includes(h.command))
+    if (mutation === 'foreign-take') f.hooks = f.hooks.map(h => ({ ...h, session_id: 'foreign' }))
+    const module = await import('./integration/fixtures/stub-submission-audit.ts') as any
+    // Before repair the original declarations never call this transport; their
+    // own jq checks still run, exposing both false negatives and false positives.
+    const okay = typeof module.coveredScenarioAssertion === 'function'
+      ? module.coveredScenarioAssertion(mode, f.row, f.queue, f.hooks, args, reference) : true
+    const root = mkdtempSync(join(tmpdir(), 'cscb-f1-predicate-'))
+    try {
+      const path = join(root, 'queue.jsonl'), ref = join(root, 'reference.jsonl')
+      writeFileSync(path, f.queue.map(r => JSON.stringify(r)).join('\n') + '\n')
+      writeFileSync(ref, reference.map(r => JSON.stringify(r)).join('\n') + '\n')
+      let body = ''
+      if (kind === 'head46') body = declaration(script(46), 'head_only')! + '\nhead_only'
+      if (kind === 'order47') body = declaration(script(47), 'old_queue_delivered')! + '\nold_queue_delivered alpha "$HOME/reference.jsonl"'
+      if (kind === 'head66' || kind === 'order66') {
+        const source = script(66), name = kind === 'head66' ? 'live_head_only' : 'live_fifo_order'
+        const declared = declaration(source, name)
+        const jq = [...source.matchAll(/jq -se --arg ts "\$\{hold_ts\}" '[\s\S]*? > \/dev\/null \|\| fail '[^']+'/g)]
+        body = declared ? declared + `\n${name}` : jq[kind === 'head66' ? 0 : 1]![0]
+      }
+      if (['withdrawn50', 'restart50', 'fungible50'].includes(kind)) { f.queue = f.queue.filter(r => r.kind === 'accepted' && r.seq === 2); f.hooks = [] }
+    if (kind === 'negative50') {
+        const source = script(50), start = source.indexOf('# Durable and held:')
+        body = (declaration(source, 'expect_undispatched') ?? '') + '\n' + source.slice(start, source.indexOf('[[ "$(ev hooks', start))
+      }
+      if (['withdrawn50', 'restart50', 'fungible50'].includes(kind)) {
+        const source = script(50)
+        let start: number, end: number
+        if (kind === 'restart50') {
+          const at = source.indexOf('expect_kind "AC3: after the restart"')
+          start = source.lastIndexOf('expect_undispatched "AC3: after the restart"', at)
+          if (start < 0) start = source.lastIndexOf('for kind in fixed sent delivered', at)
+          end = source.indexOf('\ndone', at) + 5
+        } else {
+          const at = source.indexOf(`expect_kind "${kind === 'withdrawn50' ? 'AC5' : 'fungible'}: withdrawn seq`)
+          start = source.lastIndexOf('for seq in "${WITHDRAWN_SEQS[@]}"', at)
+          end = source.indexOf('\ndone', at) + 5
+        }
+        body = (declaration(source, 'expect_undispatched') ?? '') + '\n' + source.slice(start, end)
+      }
+      if (kind === 'completed65') body = declaration(readFileSync(join(import.meta.dir, 'integration/lib/shared-channel-recovery.sh'), 'utf8'), 'delivered_original')! + '\ndelivered_original p 1.001'
+      if (kind === 'drained50') {
+        const source = script(50)
+        body = [declaration(source, 'alpha_drained'), declaration(source, 'expect_drained')].filter(Boolean).join('\n') + '\nexpect_drained fixture'
+      }
+      if (kind === 'pending67') {
+        writeFileSync(join(root, 'restoration-case-live.jsonl'), readFileSync(path))
+        writeFileSync(join(root, 'restoration-queue-before.jsonl'), JSON.stringify(f.queue[0]) + '\n')
+        writeFileSync(join(root, 'restoration-completed-before.jsonl'), '')
+        body = declaration(script(67), 'restoration_pending_preserved')! + '\nrestoration_pending_preserved case'
+      }
+      expect(body).not.toContain('undefined')
+      const result = spawnSync('/bin/bash', ['-c', `set -eu
+SCENARIO_FIXTURES=fixtures; ALPHA_KEY=alpha; ALPHA_JOURNAL="$HOME/queue.jsonl"; EVIDENCE="$HOME"; LOG=unused; CASE=case; RECORD_WAIT_S=1; TURN_WAIT_S=1
+declare -A SNAP=([p]="$HOME/queue.jsonl" [alpha]="$HOME/queue.jsonl") KEY=([p]=alpha) LABEL=([alpha]=alpha)
+head_ts=1.001; tail_ts=2.001; hold_ts=1.001; restore_queue_ts=1.001; restore_queue_text=item-1; HUMAN=HUMAN; A=CROOM
+AC2_SEQS=(2); AC2_MID_SEQ=2; WITHDRAWN_SEQS=(2); DUP_SEQ=2
+snapshot() { :; }; drain() { :; }; retained_queue_keys() { :; }
+fail() { exit 7; }; wait_until() { shift 2; "$@" || exit 7; }
+bun() { [[ "$2" == worker-scenario && "$5" == '${mode}' ]] || exit 8; ${covered && !okay ? 'return 1' : `printf '${covered ? 'covered' : 'legacy'}'`}; }
+ev() { if [[ "$1" == drained ]]; then return 0; fi; shift; jq -sr --argjson s "$2" --arg k "$3" '[.[]|select(.seq==$s and .kind==$k)]|length' "$1"; }
+expect_kind() { local n; n=$(ev count "$ALPHA_JOURNAL" "$2" "$3"); [[ "$n" == "$4" ]] || fail; }
+shared_queue_receipts() { printf '{"complete":false,"incomplete":1,"first_incomplete":[{"seq":1,"receipted_parts":0}]}'; }
+${body}`], { encoding: 'utf8', timeout: 2000, env: hostSafeChildEnv(root, { tools: ['jq', 'cat'] }) })
+      expect({ kind, covered, mutation, passed: result.status === 0, stderr: result.stderr }).toEqual({ kind, covered, mutation,
+        passed: mutation === 'valid', stderr: '' })
+      expect(result.status).not.toBe(8)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  }
+  for (const kind of ['head46', 'order47', 'head66', 'order66', 'negative50', 'withdrawn50', 'restart50', 'fungible50', 'completed65', 'drained50', 'pending67']) {
+    for (const covered of [false, true]) {
+      test(`${kind}: ${covered ? 'covered' : 'legacy'} valid history`, () => check(kind, covered, 'valid'))
+      if (!['completed65', 'drained50'].includes(kind)) test(`${kind}: ${covered ? 'covered' : 'legacy'} early/overtaking negative`, () => check(kind, covered, 'early'))
+    }
+    if (kind.startsWith('order')) test(`${kind}: covered rejects custody before predecessor receipt/control`, () => check(kind, true, 'before-control'))
+    if (kind.startsWith('head')) test(`${kind}: covered refuses a head already released by its control`, () => check(kind, true, 'released-head'))
+    if (kind.startsWith('order')) test(`${kind}: covered requires its recorded Stop`, () => check(kind, true, 'missing-stop'))
+    if (['head46', 'head66', 'order47', 'order66', 'completed65', 'drained50'].includes(kind)) {
+      test(`${kind}: covered rejects a foreign delivery request`, () => check(kind, true, 'foreign-request'))
+      test(`${kind}: covered rejects foreign take-in`, () => check(kind, true, 'foreign-take'))
+      if (!kind.startsWith('head')) test(`${kind}: covered rejects missing receipt`, () => check(kind, true, 'missing-receipt'))
+    }
+  }
 })

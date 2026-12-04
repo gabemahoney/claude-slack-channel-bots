@@ -8,6 +8,9 @@ import { makePendingRowModel, PENDING_ROW_MODEL_NO_ROW, judgeNotJudged } from '.
 import { errDialogMaybeOpen, type ConflictCase as StubConflictCase, type StubDeleteParams, type StubKillResult, type StubSpawnResult, cannedErr, cannedFindMissing, cannedGetResult, cannedKillResult, cannedListRow, cannedOk, cannedPermissionRequest, cannedSpawnResult, cannedStatusResult, errCallTimeout, errConfigMalformed, errCwdNotADirectory, errCwdNotFound, errGeneric, errInstanceIdCollision, errInternal, errInvalidFlags, errJsonlMissing, errJsonlNeverWritten, errNoSessionId, errSchemaMismatch, errSendKeysWhileRelayed, errSpawnNotFound, errSpawnNotInteractive, errSpawnNotInteractiveLeftover, errSpawnNotInteractiveNoLaunchStart, errSpawnNotResumable, errSystemInstallDisappeared, errSystemInstallNotFound, errTmuxCaptureFailed, errTmuxKillFailed, errTmuxNotAvailable, errTmuxNotAvailableDifferentServer, errTmuxNotAvailableNewRowEnded, errTmuxSendKeys, errTmuxSessionConflict, errTmuxSessionCreate, errTmuxSessionCreateStaysPending, errTmuxUnresponsive, errTmuxUnresponsiveAfterDuplicateSession, errUnknownErrorName, errUnusableName, holdFindMissing, holdSpawns, KILL_FAILED_DESCRIPTIONS, makeStubCallLog, makeStubClient, makeStubResolveSystemBinary, nonLatchingNotes, PRE_TRUST_VALUES, provenanceNote, RESTORE_SENTENCES, SAMPLE_LAUNCH_START_DEFAULT, SAMPLE_LAUNCH_START_FRACTIONAL, SAMPLE_LAUNCH_START_NONE, SAMPLE_LAUNCH_START_WHOLE, STUB_INSTANCE_ID, STUB_TMUX_SESSION_NAME, stubCallCount, UNAVAILABLE_FORMS, unavailableForms, unknownNote, UNUSABLE_NAME_FAULTS, withRestoreSentence, type CannedGetResult, type CannedResponse, type CannedRowPersona, type FindMissingRowPlacement, type PersonaGetResultOverrides, type StubClient, type StubClientOptions, type StubResolveSystemBinaryOutcome, errSpawnNotPausable as errConditionalPause } from './test-helpers/agent-director-stub.ts'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
 import { LAUNCH_CALL_END_LAUNCH_TIMEOUT, recoverDeliveryGone, setDeliveryPersonaLookup, setSystemPromptPreparer, _resetConfigDirFs, _resetConfiguredPersonaQuery, _resetFindMissingMemo, _resetInFlightLaunches, _resetLiveRowSequenceRegistry, _resetNotConnectedEpisodes, _resetNow, _resetSpawnHomeDir, _resetWaitForWaitingTimeoutMs, _setConfigDirFs, _setFindMissingMemoTtlMs, _setNow, _setSpawnHomeDir, _setWaitForWaitingTimeoutMs, AGENT_DIRECTOR_LIVE_STATES, buildLiveRowSequenceDeps, bypassingFindMissingSweep, cancelWorkingRowWait, CARRIED_DEAD_EVIDENCE_NONE, carriedDeadEvidenceOf, checkLaunchConfigDir, checkPromptRowDeferral, compareRowToPersona, ConfigDirUnresolvableError, DEAD_EVIDENCE_NONE, DEAD_EVIDENCE_READ_BY_COLLISION_GET, DEAD_EVIDENCE_READ_BY_PATH, DEAD_EVIDENCE_READ_BY_POST_SWEEP_GET, DEAD_EVIDENCE_READ_BY_PROMPT_ROW_REREAD, DEAD_EVIDENCE_VOIDED_BY_RESUME_NOT_FOUND, DEAD_EVIDENCE_VOIDED_BY_RETIRED_KEY_FIRST_LAUNCH, DEAD_EVIDENCE_VOIDED_BY_REUSE_COLLISION_RERUN, DEAD_EVIDENCE_VOIDED_BY_ROW_NOT_INTERACTIVE, DEAD_SESSION_CAUSE_PROMPT_ROW_LADDER_GONE, DEAD_SESSION_CAUSE_ROW_ABSENT, DEAD_SESSION_CAUSE_ROW_NOT_INTERACTIVE, DEAD_SESSION_CAUSE_ROW_READ_FINISHED, DEAD_SESSION_CAUSE_TMUX_GONE, DEAD_SESSION_CAUSES, deadEvidenceReadByCause, deadEvidenceVoidedLine, deadEvidenceVoidingRead, deadSessionRouteLine, decideNotResumable, describeDeadEvidence, describePersonaRowReread, ESCALATE_DEAD_EVIDENCE, ESCALATE_DEAD_ROW_ABSENT_AT_PANE_READ, ESCALATE_DEAD_VERDICTS, escalateDeadSweepLine, escalateDeadVerdictOfCause, FIND_MISSING_LATCHED, FIND_MISSING_MEMO_TTL_MS, FIND_MISSING_REFUSED, FIND_MISSING_ROW_JUDGED_ALIVE, FIND_MISSING_ROW_LEFT_LIVE, FIND_MISSING_ROW_MARKED_MISSING, FIND_MISSING_ROW_NOT_JUDGED, findMissingRunReadName, forgetNotConnectedEpisode, handleDeliveryKeyError, handleDeliveryReadError, isDeadEvidence, isLaunchInFlight, isLiveRowSequenceRunning, joinedLaunchDropsDeadEvidenceLine, JSONL_DIAGNOSIS_INCONCLUSIVE_ENTRY_CLASS, JSONL_DIAGNOSIS_REUSE_WORDING, KILL_CONTEXT_TEARDOWN, killPersonaInstance, killPersonaInstanceForTeardown, LAUNCH_VERB_RESUME, LAUNCH_VERB_REUSE_SPAWN, LAUNCH_VERB_SPAWN, launchForLiveRowSequence, launchSession, LIVE_ROW_START_NOT_INSTALLED, lostRaceOutcome, NOT_RESUMABLE_LATCHED, NOT_RESUMABLE_LOST_RACE, NOT_RESUMABLE_PENDING, NOT_RESUMABLE_PENDING_OUTCOME, NOT_RESUMABLE_SEQUENCE, notifyDisconnectedWithAutoRestartDisabled, notifyPersonaNotConnected, notifyRestartCapReached, notifySpawnFailure, notResumableSequenceOutcome, ORPHAN_CLEANUP_LIST_FAILED_LABEL, OWN_ROW_READ_ABSENT, OWN_ROW_READ_ROW, OWN_ROW_STATUS_ABSENT, OWN_ROW_STATUS_LATCHED, OWN_ROW_STATUS_REFUSED, OWN_ROW_STATUS_STATE, personaConfigDirLabelValue, plainSpawnCollisionLine, PRE_TRUST_LOG_PREFIX, preTrustLogLine, PROMPT_ROW_STATES, PROMPT_ROW_SWEEP_AFTER_MS, promptRowLadderAfterSweepLine, promptRowLadderLatchedLine, promptRowLadderNoActionLine, promptRowLadderNoPaneLine, promptRowLadderStoppingLine, readFindMissingRow, readPersonaOwnRow, readPersonaOwnRowStatus, readPersonaRowState, reconcileOrphans, RECONNECT_NOT_THIS_LAUNCH_NOTE, reconnectConflictLine, reconnectGoneLine, reconnectInvalidFlagsLine, reconnectLatchedLine, reconnectMcp, reconnectMcpWithCause, reconnectNotInteractiveLine, reconnectRowAbsentLine, reconnectStartLine, reconnectTransientLine, reconnectUnusableNameLine, REPLACE_REREAD_FINISHED_OUTCOME, REPLACE_REREAD_PENDING_OUTCOME, REPLACE_REREAD_REFUSED_OUTCOME, replaceRereadLine, resumeNotFoundSpawnLine, ROW_REREAD_FINISHED, ROW_REREAD_LATCHED, ROW_REREAD_LIVE, ROW_REREAD_PENDING, ROW_REREAD_REFUSED, ROW_REREAD_UNKNOWN, SEQUENCE_NOT_RESUMABLE_LOST_RACE_OUTCOME, sequenceLaunchAtCapLine, setConfigDirUnresolvableHook, setConfiguredPersonaQuery, setConflictLatch, setKillFailureAlerts, setSessionNotifier, SPAWN_CAP_REACHED_REMEDIATION, SPAWN_FAILURE_DEFAULT_REMEDIATION, SPAWN_NOT_FOUND_REMEDIATION, spawnFailureNoticeText, spawnForPersona, spawnNotResumableLine, startLiveRowSequence, STARTUP_ERROR_SPAWN_FAILED, startupSessionManager, stopLiveRowSequence, sweepDeadTmuxChannel, transientReconnectLine, WAIT_OUTCOME_LATCHED, waitEndedDisconnectedLine, waitEndedOnStateReport, waitForWaitingAndReconnect, waitForWaitingAndReconnectWithCause, waitPollStatusErrorLine, waitRowAbsentLine, waitRowFinishedLine, waitTimedOutUnreadReport, whenLaunchSettled, type CarriedDeadEvidence, type ConfigDirUnresolvableHook, type DeadEvidenceSource, type DeadSessionCause, type FindMissingRowReading, type LaunchVerb, type NotConnectedNotice, type OwnRowReadSite, type PersonaRowReread, type PersonaTeardownKillResult, type ReconnectResult, type SessionConflictLatch, type SpawnPersonaResult, type StartupPersonaOutcome, ORPHAN_CLEANUP_READ_FAILED_LABEL, startSweepHoldUnavailableLine, startSweepReadFailedLine, setOldLifeHolds, _forceResumeForPersona, _forceReuseSpawnForPersona, _resetInvalidFlagsHold, _resetOldLifeHolds, _resetOldLifeWaitBindings, _resetRetiredKeyStore, abortKillOwnStuckLaunch, buildOldLifeWaitDeps, buildPendingRowRuleDeps, COLLISION_GET_SITE, createOldLifeHoldEndRetry, createOldLifeWaitRecord, ensureOldLifeWait, forgetLaunchCalls, isCscbOwnLaunch, isOldLifeWaitRunningFor, isOwnRowOldLifeHeld, isSequenceOrOldLifeWaitRunning, JSONL_NO_CANDIDATES_TEXT, jsonlCandidatesInconclusiveNoticeText, jsonlCandidatesText, ladderRuleRetryingLine, LATCH_RECHECK_AT_CAP, LATCH_RECHECK_OBSERVER_FAILED, LATCH_RECHECK_STATUS_READ_SITE, latchedElsewhereDuringCallLine, latchedLaunchSkipLine, latchEntryQueryFailedLine, latchRecheckAtCapLine, latchRecheckNotUpLine, latchRecheckObserverFailedLine, LAUNCH_CALL_END_RETURNED, launchCallWindowOf, launchMetSendKeysNotInteractive, launchUnavailableFormText, LIVE_ROW_START_HELD, liveRowSequenceGate, NOT_LAUNCHED_FOR_SHUTDOWN, OLD_LIFE_HOLD_ARM_SKIPPED, OLD_LIFE_HOLD_END_NOT_RETRIED_HELD, OLD_LIFE_HOLD_END_NOT_RETRIED_LATCHED, OLD_LIFE_HOLD_END_NOT_RETRIED_NOT_APPLIED, OLD_LIFE_HOLD_END_NOT_RETRIED_NOT_UP, OLD_LIFE_HOLD_END_RETRY_FAILED_PREFIX, OLD_LIFE_HOLD_SKIPPED_TIMER_PHRASE, OLD_LIFE_WAIT_START_NOT_HELD, OLD_LIFE_WAIT_STOP_CAUSE_SHUTDOWN, OLD_LIFE_WAIT_STOP_CAUSE_TEARDOWN, OLD_LIFE_WAIT_STOP_CAUSE_UNKNOWN, oldLifeHeldDirectory, oldLifeHoldEndRetryLine, oldLifeHoldLaunchLine, oldLifeHoldStep, oldLifeWaitNotAppliedLine, oldLifeWaitNotStartedLine, oldLifeWaitRefusalLine, ownLaunchRecordOf, PERSONA_KILL_STOP_CAUSE_GENERIC, PERSONA_KILL_STOP_CAUSE_NOT_UP, PERSONA_KILL_STOP_CAUSE_RECHECK, PERSONA_KILL_STOP_CAUSE_SHUTDOWN, personaKillStoppedNoAlertsLine, personaRetryBlockCause, raisePersonaKillFailureAlert, reconnectHeldLine, recordSendKeysNotInteractive, retiredKeyReadingOf, REUSE_RECORDED_SINCE_GENERATION_UNREADABLE, REUSE_RECORDED_SINCE_NOT_RECORDED_AT_START, REUSE_RECORDED_SINCE_RECORDED_AGAIN, reuseInvalidFlagsHeldLine, reuseRecordedInFlightLine, reuseSpawnForPersona, runLatchRecheckRound, setInvalidFlagsHold, setLiveRowSequenceRegistry, setPersonaKillKeepGoingQuery, setRetiredKeyStore, setStuckLaunchEpisodes, SPAWN_ACTION_FRESH_RETIRED, SPAWN_ACTION_RETRYING, START_SWEEP_KILL_STATUS_SITE, START_VALUES_DIFFER_WHY, TAG_UPGRADE_WHY, UNREPORTED_RESUME_FALLBACK_AFTER, unreportedResumeFallbackLine, START_SWEEP_KILL_STOP_RECHECK, START_SWEEP_KILL_STOP_SHUTDOWN, START_SWEEP_LIST_SITE, START_SWEEP_SHUTDOWN_STOP_LINE, startLaunchNotStartedForShutdownLine, startStuckLaunchAbortSequence, startSweepKillFailedEntry, startSweepKillSucceededLine, startSweepLatchedFromOwnRowLine, startSweepLatchedLine, startSweepOutageNotRaisedLine, startSweepPostKillFailedLine, startSweepPostKillLine, startSweepStoppedKillLine, startSweepSummaryLine, startSweepSweepingRowLine, startupSummaryEnding, startupSummaryLine, TEARDOWN_KILL_STATUS_SITE, thisLaunchRowOf, type ForcedLaunchOutcome, type JsonlCandidate, type LatchRecheckRoundDeps, type OldLifeHoldWaitStart, type OrphanReconcileResult, type OwnLaunchRecord, type PersonaKillKeepGoingQuery, type ReuseRecordedSince } from '../src/session-manager.ts'
+import { setSubmissionInputServices } from '../src/session-manager.ts'
+import { DeliveryBudgetWait } from '../src/delivery-engine.ts'
+import { makeInputHoldFixture } from './test-helpers/ad-input-holds.ts'
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs'
@@ -366,6 +369,7 @@ import {
   killFailureStoppedEntry,
   killFailureStoppedEntryLine,
   launchThroughSequence,
+  installRecoverySubmissionInputServices,
   makeRecoveryHarness,
   launchOwnPending,
   scriptModelLaunch,
@@ -9773,103 +9777,185 @@ describe('persona notices', () => {
     assertNoLeak({ startupErrorsLog: readLog(), errLog: `${errLog}\n${retryErrLog}`, logs: h.logs }, 'spawn-failure-post platform')
   })
 
-  // [label, the post's failure, its Web API error code]
-  const LEAKY_POST_FAILURES: [string, WebApiOutcome, string][] = [
-    ['network', { kind: 'network' }, 'slack_webapi_request_error'],
-    ['http 503', { kind: 'http', status: 503 }, 'slack_webapi_http_error'],
+  /** Observe both public failure callbacks without changing their behavior. */
+  function noticeFailureCallbacks(h: NotifierHarness): string[] {
+    const callbacks: string[] = []
+    setSessionNotifier((key, text, options) => h.notifier.notify(key, text, {
+      ...options,
+      onPostFailure: failure => {
+        callbacks.push('onPostFailure')
+        options?.onPostFailure?.(failure)
+      },
+    }))
+    const deliver = h.hold.deliver
+    h.hold.deliver = (persona, client, notice) => deliver(persona, client, {
+      ...notice,
+      onAttemptFailed: (failure, info) => {
+        callbacks.push('onAttemptFailed')
+        notice.onAttemptFailed?.(failure, info)
+      },
+    })
+    return callbacks
+  }
+
+  function expectUnknownNoticeConsumed(h: NotifierHarness, callbacks: string[], startupLog: string, errLog: string): void {
+    expect(h.posts(NOTICE_KEY).map(post => post.channel)).toEqual([NOTICE_DEST])
+    expect(h.posts(OTHER_KEY)).toEqual([])
+    expect(callbacks).toEqual([])
+    expect(h.logs).toEqual([])
+    expect(errLog.split('\n').filter(line => line.startsWith('[slack] spawn-failure-post: '))).toEqual([])
+    // A failed startup launch still has its own spawn-failed entry; the
+    // uncertain notice must not create a spawn-failure-post entry.
+    expect(countStartupEntries(startupLog, 'spawn-failure-post')).toBe(0)
+    expect(h.hold.view(NOTICE_KEY)).toEqual({ held: false, heldNotices: 0, nextDueAt: undefined })
+    expect(h.clock.pending()).toEqual([])
+  }
+
+  // [label, the uncertain post's rejection]
+  const UNKNOWN_POST_FAILURES: [string, WebApiOutcome][] = [
+    ['network', { kind: 'network' }],
+    ['http 503', { kind: 'http', status: 503 }],
   ]
 
-  test.each(LEAKY_POST_FAILURES)(
-    'spawn-failure-post: a rejected (%s) startup spawn-failure post records exactly one token-free entry, not another after a failed retry',
-    async (_label, outcome, code) => {
+  test.each(UNKNOWN_POST_FAILURES)(
+    'spawn-failure-post: an unknown (%s) startup notice is consumed once without failure callbacks, logs or entries',
+    async (_label, outcome) => {
       const readLog = captureStartupErrors()
       installLaunchFailure()
       const cfg = makeNoticeConfig()
       const h = installNoticeNotifier(cfg, { post: [outcome, outcome], leakMarker: LEAK_SENTINEL })
+      const callbacks = noticeFailureCallbacks(h)
 
       const errLog = await withCapturedErr(async () => {
         await spawnForPersona(personaOf(cfg, NOTICE_KEY), cfg)
         await settleNotices()
-        expect(await h.clock.runNext()).toBe(1)
+        expect(await h.clock.runNext()).toBe(0)
+        await h.clock.advance(600_000)
+        await h.notifier.flush(NOTICE_KEY)
+        await settleNotices()
       })
 
-      expect(h.posts(NOTICE_KEY)).toHaveLength(2)
       const log = readLog()
-      expect(countStartupEntries(log, 'spawn-failure-post')).toBe(1)
-      // The cause is the describer's type, code and redacted message.
-      expect(log).toContain(`failed to post spawn failure for persona=${NOTICE_KEY} — Error code=${code} message="`)
-      expect(log).toContain(`(${REDACTED_SENTINEL_TAIL})"`)
+      expectUnknownNoticeConsumed(h, callbacks, log, errLog)
       assertNoLeak({ startupErrorsLog: log, errLog, logs: h.logs }, `spawn-failure-post ${_label}`)
     },
   )
 
-  test('spawn-failure-post: a held startup notice whose flushed post is rejected records no entry before the flush and exactly one token-free entry after it, not another after a failed retry', async () => {
+  test('spawn-failure-post: a held startup notice whose flushed post is unknown is consumed once without failure reporting', async () => {
     const readLog = captureStartupErrors()
     installLaunchFailure()
     const cfg = makeNoticeConfig()
     const h = installNoticeNotifier(cfg, { validated: false, post: [{ kind: 'network' }, { kind: 'network' }], leakMarker: LEAK_SENTINEL })
+    const callbacks = noticeFailureCallbacks(h)
 
     const errLog = await withCapturedErr(async () => {
       await spawnForPersona(personaOf(cfg, NOTICE_KEY), cfg)
       await settleNotices()
       expect(countStartupEntries(readLog(), 'spawn-failure-post')).toBe(0)
+      expect(h.posts(NOTICE_KEY)).toEqual([])
+      expect(callbacks).toEqual([])
 
       h.validate(NOTICE_KEY)
       await h.notifier.flush(NOTICE_KEY)
       await settleNotices()
-      expect(countStartupEntries(readLog(), 'spawn-failure-post')).toBe(1)
+      expect(countStartupEntries(readLog(), 'spawn-failure-post')).toBe(0)
 
-      expect(await h.clock.runNext()).toBe(1)
+      expect(await h.clock.runNext()).toBe(0)
+      await h.clock.advance(600_000)
+      await h.notifier.flush(NOTICE_KEY)
+      await settleNotices()
     })
 
-    expect(h.posts(NOTICE_KEY)).toHaveLength(2)
-    expect(countStartupEntries(readLog(), 'spawn-failure-post')).toBe(1)
+    expectUnknownNoticeConsumed(h, callbacks, readLog(), errLog)
     assertNoLeak({ startupErrorsLog: readLog(), errLog, logs: h.logs }, 'held spawn-failure-post')
   })
 
-  test('spawn-failure-post: a rejected restart-cap notice post records none and logs one token-free line, not another after a failed retry', async () => {
+  test('spawn-failure-post: an unknown restart-cap notice is consumed once without failure reporting', async () => {
     const readLog = captureStartupErrors()
     const cfg = makeNoticeConfig()
     const h = installNoticeNotifier(cfg, { post: [{ kind: 'network' }, { kind: 'network' }], leakMarker: LEAK_SENTINEL })
+    const callbacks = noticeFailureCallbacks(h)
 
     const errLog = await withCapturedErr(async () => {
       notifyRestartCapReached(NOTICE_KEY)
       await settleNotices()
-      expect(await h.clock.runNext()).toBe(1)
+      expect(await h.clock.runNext()).toBe(0)
+      await h.clock.advance(600_000)
+      await h.notifier.flush(NOTICE_KEY)
+      await settleNotices()
     })
 
-    expect(h.posts(NOTICE_KEY)).toHaveLength(2)
+    expectUnknownNoticeConsumed(h, callbacks, readLog(), errLog)
     expect(countStartupEntries(readLog(), 'spawn-failure-post')).toBe(0)
-    // Outside startup the failure is logged instead, once.
-    const lines = errLog.split('\n').filter((line) => line.startsWith('[slack] spawn-failure-post: '))
-    expect(lines).toHaveLength(1)
-    expect(lines[0]).toContain(`[slack] spawn-failure-post: failed to post spawn failure for persona=${NOTICE_KEY}`)
     assertNoLeak({ startupErrorsLog: readLog(), errLog, logs: h.logs }, 'restart-cap spawn-failure-post')
   })
 
-  test('spawn-failure-post: a rejected restart-path (launchSession) notice post records none and logs one token-free line, not another after a failed retry', async () => {
+  test('spawn-failure-post: an unknown restart-path (launchSession) notice is consumed once without failure reporting', async () => {
     const readLog = captureStartupErrors()
     installLaunchFailure()
     const cfg = makeNoticeConfig()
     const h = installNoticeNotifier(cfg, { post: [{ kind: 'network' }, { kind: 'network' }], leakMarker: LEAK_SENTINEL })
+    const callbacks = noticeFailureCallbacks(h)
 
     let launched: LaunchSessionResult | undefined
     const errLog = await withCapturedErr(async () => {
       launched = await launchSession(NOTICE_KEY, cfg)
       await settleNotices()
-      expect(await h.clock.runNext()).toBe(1)
+      expect(await h.clock.runNext()).toBe(0)
+      await h.clock.advance(600_000)
+      await h.notifier.flush(NOTICE_KEY)
+      await settleNotices()
     })
 
     expect(launched).toBe(false)
-    expect(h.posts(NOTICE_KEY).map((p) => p.channel)).toEqual([NOTICE_DEST, NOTICE_DEST])
+    expectUnknownNoticeConsumed(h, callbacks, readLog(), errLog)
     expect(h.posts(OTHER_KEY)).toHaveLength(0)
     // Non-startup: no startup-errors.log entry of any class.
     expect(readLog()).toBe('')
-    const lines = errLog.split('\n').filter((line) => line.startsWith('[slack] spawn-failure-post: '))
-    expect(lines).toHaveLength(1)
-    expect(lines[0]).toContain(`[slack] spawn-failure-post: failed to post spawn failure for persona=${NOTICE_KEY}`)
     assertNoLeak({ errLog, logs: h.logs }, 'launchSession spawn-failure-post')
   })
+
+  test.each(['held startup', 'restart cap', 'restart path'] as const)(
+    'spawn-failure-post: definite platform refusal for %s still reports once and retries', async surface => {
+      const readLog = captureStartupErrors(), cfg = makeNoticeConfig()
+      if (surface !== 'restart cap') installLaunchFailure()
+      const h = installNoticeNotifier(cfg, { validated: surface !== 'held startup',
+        post: [{ kind: 'platform', error: 'not_in_channel' }], leakMarker: LEAK_SENTINEL })
+      const callbacks = noticeFailureCallbacks(h)
+      const errLog = await withCapturedErr(async () => {
+        if (surface === 'restart cap') notifyRestartCapReached(NOTICE_KEY)
+        else if (surface === 'restart path') expect(await launchSession(NOTICE_KEY, cfg)).toBe(false)
+        else await spawnForPersona(personaOf(cfg, NOTICE_KEY), cfg)
+        await settleNotices()
+        if (surface === 'held startup') {
+          expect(h.posts(NOTICE_KEY)).toEqual([])
+          expect(callbacks).toEqual([])
+          expect(countStartupEntries(readLog(), 'spawn-failure-post')).toBe(0)
+          h.validate(NOTICE_KEY); await h.notifier.flush(NOTICE_KEY); await settleNotices()
+        }
+        expect(h.posts(NOTICE_KEY).map(post => post.channel)).toEqual([NOTICE_DEST])
+        expect(callbacks).toEqual(['onAttemptFailed', 'onPostFailure'])
+        expect(h.hold.view(NOTICE_KEY)).toEqual({ held: true, heldNotices: 1, nextDueAt: 5_000 })
+        expect(await h.clock.runNext()).toBe(1)
+        await settleNotices()
+      })
+      expect(h.posts(NOTICE_KEY).map(post => post.channel)).toEqual([NOTICE_DEST, NOTICE_DEST])
+      expect(new Set(h.posts(NOTICE_KEY).map(post => post.text)).size).toBe(1)
+      expect(h.posts(OTHER_KEY)).toEqual([])
+      expect(callbacks).toEqual(['onAttemptFailed', 'onPostFailure'])
+      expect(destinationFailedLines(h)).toHaveLength(2)
+      expect(countStartupEntries(readLog(), 'spawn-failure-post')).toBe(surface === 'held startup' ? 1 : 0)
+      if (surface === 'held startup') expect(readLog()).toContain(`(${REDACTED_SENTINEL_TAIL})"`)
+      else {
+        const lines = errLog.split('\n').filter(line => line.startsWith('[slack] spawn-failure-post: '))
+        expect(lines).toHaveLength(1)
+        expect(lines[0]).toContain(`(${REDACTED_SENTINEL_TAIL})"`)
+      }
+      expect(h.hold.view(NOTICE_KEY)).toEqual({ held: false, heldNotices: 0, nextDueAt: undefined })
+      expect(h.clock.pending()).toEqual([])
+      assertNoLeak({ startupErrorsLog: readLog(), errLog, logs: h.logs }, `platform spawn-failure-post ${surface}`)
+    },
+  )
 
   // The cause names what failed. Known thrown values (the sentinel inside a
   // fake token and a URL in the message, bare in `data`) make the expected
@@ -25309,6 +25395,131 @@ describe('reconnect continuation preserves partial command input', () => {
       expect(input).toBe('')
       expect(life.reconnectInput(p)).toBeUndefined()
       expect(h.stub.calls.readPaneCalls).toEqual([])
+    },
+  )
+})
+
+describe('b.6ik reconnect call-budget refusals', () => {
+  let life: DeliveryLifecycle | undefined
+  afterEach(async () => {
+    setSubmissionInputServices(undefined)
+    await life?.stop(); life = undefined
+    setDeliveryLifecycle(undefined)
+    recoveryAfterEach()
+  })
+
+  async function budgetCase(boundary: 'text' | 'Enter' | 'admission' | 'before-text', durable: boolean) {
+    const scope = createDeliveryAdScope(), { h, p } = buildRecoveryCase({ deliveryScope: scope })
+    const clock = createFakeClock(), lifecycle = life = createDeliveryLifecycle({ clock })
+    setDeliveryLifecycle(lifecycle)
+    const row = harnessRow(h, harnessPersona(h, p), { state: 'waiting' })
+    const trace: { kind: string; budget: number }[] = [], submitted: string[] = []
+    let budgetCalls = 0, refuseAt = 0, refused = 0, input = ''
+    h.script({
+      getFn: () => { trace.push({ kind: 'get', budget: budgetCalls }); return { ...row } },
+      sendKeysFn: params => {
+        trace.push({ kind: params.no_enter ? 'text' : 'Enter', budget: budgetCalls })
+        if (params.no_enter) input += params.text
+        else if (params.key === 'Enter') { submitted.push(input); input = '' }
+        return {}
+      },
+    })
+    const run = async () => {
+      const work = scope.run(p, h.stub.client as unknown as Client, () => {
+        if (++budgetCalls === refuseAt) { refused++; throw new DeliveryBudgetWait(NOT_NOW_RETRY_MS[0]) }
+      }, () => reconnectMcpWithCause(p, WAITING_READ))
+      await clock.flush(); await clock.advance(ENTER_DELAY_MS)
+      return work
+    }
+    // Calibrate the actual pre-call hook boundary, without fixed call ordinals.
+    expect((await run()).outcome).toBe('ok')
+    const target = boundary === 'admission' || boundary === 'before-text'
+      ? trace.filter(call => call.kind === 'get')[boundary === 'admission' ? 0 : 1]
+      : trace.find(call => call.kind === boundary)
+    expect(target).toBeDefined()
+    refuseAt = target!.budget; budgetCalls = 0; submitted.length = 0
+    const keyStart = h.stub.calls.sendKeysCalls.length
+    const disk = durable ? await makeInputHoldFixture(h.stateDir, clock.now) : undefined
+    if (disk) {
+      for (const key of h.keys) disk.store.load(key)
+      await installRecoverySubmissionInputServices(h, disk.store)
+    }
+    return { h, p, life: lifecycle, disk, run, submitted, refused: () => refused, input: () => input,
+      keys: () => h.stub.calls.sendKeysCalls.slice(keyStart).map(params => params.text ?? params.key),
+    }
+  }
+
+  function noRecovery(f: Awaited<ReturnType<typeof budgetCase>>) {
+    expect(f.h.stub.calls.readPaneCalls).toHaveLength(0)
+    expect(f.h.stub.calls.spawnCalls).toHaveLength(0)
+    expect(f.h.stub.calls.resumeCalls).toHaveLength(0)
+    expect(f.h.stub.calls.killCalls).toHaveLength(0)
+    expect(getFailureCount(f.p)).toBe(0)
+    expect(f.h.triggers).toHaveLength(0)
+    expect(f.refused()).toBe(1)
+  }
+
+  test.each([false, true].map(durable => ({ durable })))('text refusal, durable=$durable: retry types and submits the complete command', async ({ durable }) => {
+    const f = await budgetCase('text', durable)
+    expect((await f.run()).outcome).toBe('transient')
+    expect(f.keys()).toHaveLength(0)
+    expect(f.input()).toBe('')
+    expect(f.submitted).toHaveLength(0)
+    const draftAfterRefusal = f.life.reconnectInput(f.p)
+    const holdAfterRefusal = f.disk?.fresh().load(f.p)
+    expect((await f.run()).outcome).toBe('ok')
+    expect(f.submitted).toEqual([RECONNECT_TEXT])
+    expect(f.keys()).toEqual([RECONNECT_TEXT, 'Enter'])
+    expect(draftAfterRefusal).toBeUndefined()
+    if (f.disk) {
+      expect(holdAfterRefusal).toEqual({ kind: 'clear' })
+      expect(f.disk.store.get(f.p)).toEqual({ kind: 'clear' })
+      expect(f.disk.fresh().load(f.p)).toEqual({ kind: 'clear' })
+    }
+    expect(f.life.reconnectInput(f.p)).toBeUndefined()
+    expect(f.life.deferred(f.p)).toBeUndefined()
+    expect(f.life.inputHeld(f.p)).toBe(false)
+    noRecovery(f)
+  })
+
+  test('text refusal with failed durable removal holds input without submitting', async () => {
+    const f = await budgetCase('text', true)
+    f.disk!.faults.remove = true
+    expect((await f.run()).outcome).toBe('input-unconfirmed')
+    expect(f.life.inputHeld(f.p)).toBe(true)
+    expect(f.disk!.store.get(f.p)).toMatchObject({ kind: 'blocked', code: 'INPUT_HOLD_CLEAR_FAILED' })
+    expect(f.disk!.fresh().load(f.p)).toMatchObject({ kind: 'record', record: { step: 'text-intent' } })
+    expect((await f.run()).outcome).toBe('input-unconfirmed')
+    expect(f.keys()).toHaveLength(0)
+    expect(f.input()).toBe('')
+    expect(f.submitted).toHaveLength(0)
+    noRecovery(f)
+  })
+
+  test.each([false, true].flatMap(durable => (['Enter', 'admission', 'before-text'] as const).map(boundary => ({ durable, boundary }))))(
+    '$boundary refusal, durable=$durable: retry preserves only successfully typed input', async ({ durable, boundary }) => {
+      const f = await budgetCase(boundary, durable), typed = boundary === 'Enter'
+      expect((await f.run()).outcome).toBe('transient')
+      expect(f.keys()).toHaveLength(typed ? 1 : 0)
+      expect(f.keys()).toEqual(typed ? [RECONNECT_TEXT] : [])
+      expect(f.submitted).toHaveLength(0)
+      expect(f.input()).toBe(typed ? RECONNECT_TEXT : '')
+      expect(f.life.reconnectInput(f.p) === undefined).toBe(!typed)
+      const lease = f.life.acquire(f.p, 'delivery')
+      expect(lease === undefined).toBe(typed)
+      lease?.()
+      if (f.disk) {
+        const expected = typed ? { kind: 'record', record: { step: 'enter-intent' } } : { kind: 'clear' }
+        expect(f.disk.store.get(f.p)).toMatchObject(expected)
+        expect(f.disk.fresh().load(f.p)).toMatchObject(expected)
+      }
+      expect((await f.run()).outcome).toBe('ok')
+      expect(f.keys()).toEqual([RECONNECT_TEXT, 'Enter'])
+      expect(f.submitted).toEqual([RECONNECT_TEXT])
+      expect(f.life.reconnectInput(f.p)).toBeUndefined()
+      expect(f.life.deferred(f.p)).toBeUndefined()
+      if (f.disk) expect(f.disk.fresh().load(f.p)).toEqual({ kind: 'clear' })
+      noRecovery(f)
     },
   )
 })

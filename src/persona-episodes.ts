@@ -420,6 +420,9 @@ export const PERSONA_EPISODE_KIND_LAUNCH_START_NOT_RECORDED = 'launch-start-not-
  */
 export const PERSONA_EPISODE_KIND_KILL_FAILURE = 'kill-failure'
 
+/** Repeated conditional-pause refusal; the reconnect tracker owns its count and progress clear. */
+export const PERSONA_EPISODE_KIND_COVERED_RECONNECT_REFUSED = 'covered-reconnect-refused'
+
 /** `tmux-unresponsive`: from the first refusal until the condition ends. Posted by its condition (below). */
 export const PERSONA_EPISODE_KIND_TMUX_UNRESPONSIVE = 'tmux-unresponsive'
 
@@ -523,6 +526,7 @@ export const PERSONA_EPISODE_KINDS = [
   PERSONA_EPISODE_KIND_UNUSABLE_RECORDED_NAME,
   PERSONA_EPISODE_KIND_LAUNCH_START_NOT_RECORDED,
   PERSONA_EPISODE_KIND_KILL_FAILURE,
+  PERSONA_EPISODE_KIND_COVERED_RECONNECT_REFUSED,
   PERSONA_EPISODE_KIND_TMUX_UNRESPONSIVE,
   PERSONA_EPISODE_KIND_AD_CONFIG_MALFORMED,
   PERSONA_EPISODE_KIND_INVALID_FLAGS_HOLD,

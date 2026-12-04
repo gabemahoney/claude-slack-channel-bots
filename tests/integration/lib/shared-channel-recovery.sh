@@ -18,6 +18,25 @@ DELIVERY_MAX_WAIT_S=1800
 CONFIG="${SLACK_STATE_DIR}/config.json"
 LAST="${CONFIG}.last-applied"
 LOG="${SLACK_STATE_DIR}/server.log"
+# Armed only around test-66's phase-12 wait. before_cleanup runs before any
+# server/agent/tmux teardown; diagnostic failure cannot change the verdict.
+recovery_phase12_reconnect_diagnostic() {
+    [[ "${RECOVERY_PHASE12_RECONNECT_WAIT:-0}" == 1 ]] || return 0
+    [[ "${TEST_NAME:-}" == test-66-shared-channel-recovery-own-post ]] || return 0
+    local marker=/etc/cscb-ci-image results=/test-results tmux="${SCENARIO_REAL_TMUX:-/usr/bin/tmux}"
+    # Only extracted host controls pass this explicit argument. The registered
+    # production hook gets no arguments and always checks the fixed image marker.
+    if [[ "${1:-}" == --test-only-fixture && -n "${2:-}" && "${2:-}" == "${SCENARIO_ROOT:-}" ]]; then
+        marker="$2/ci-image" results="$2/results" tmux="$2/fake-tmux"
+    elif (( $# )); then
+        return 0
+    fi
+    [[ -e "${marker}" ]] || return 0
+    timeout --signal=KILL 4s bash "${FIXTURES}/recovery-reconnect-diagnostic.sh" \
+        "${SCENARIO_ROOT}" "${SLACK_STATE_DIR}" "${WORK[p]}" "${WORK[q]}" \
+        "${STUB_BIN}" "${results}" "${TEST_NAME}.sh" "${tmux}" ci-default-socket 2>/dev/null || true
+}
+on_before_cleanup recovery_phase12_reconnect_diagnostic
 EVIDENCE="${SCENARIO_ROOT}/evidence"
 mkdir -p "${EVIDENCE}"
 EXPECTED="${EVIDENCE}/expected.jsonl"
@@ -33,6 +52,8 @@ session_connected() {
     matcher "[slack] Session connected: persona $1"
 }
 declare -A NAME KEY WORK CREDS LABEL SNAP MANUAL INPUTS INJECTED RESTART_RELEASED=()
+declare -A RECONNECT_MARK=()
+RECONNECT_ROUND=0
 for who in p q; do
     NAME[${who}]="${SCENARIO_TAG}_${who}"
     KEY[${who}]="$(persona_key "${NAME[${who}]}")"
@@ -208,11 +229,24 @@ injected() {
 }
 receipt() {
     if [[ "${MANUAL[$1]}" == true ]]; then shared_stub_permission receipt "${WORK[$1]}" "${KEY[$1]}" > /dev/null; fi
+    reconnect_after_receipt "$1"
     drain "$1"
+}
+# A manual head can keep startup's covered reconnect deferred until its Stop.
+# Wait only after that release, then use the original strict next receipt.
+reconnect_after_receipt() {
+    local who="$1"
+    if [[ "${MANUAL[${who}]}" == true && -n "${RECONNECT_MARK[${who}]:-}" ]]; then
+        shared_stub_permission reconnect-wait "${WORK[${who}]}" "${KEY[${who}]}" "${RECONNECT_MARK[${who}]}" > /dev/null
+    fi
 }
 delivered_original() {
     local who="$1" ts="$2"
     snapshot "${who}"
+    local route
+    route="$(bun "${SCENARIO_FIXTURES}/stub-submission-audit.ts" worker-scenario "${KEY[${who}]}" "${SNAP[${who}]}" completed "${ts}")" || return 1
+    [[ "${route}" != covered ]] || return 0
+    [[ "${route}" == legacy ]] || return 1
     jq -se --arg ts "${ts}" '
       . as $rows | [.[]|select(.kind=="accepted" and (has("compact")|not) and .ts==$ts)] as $original |
       ($original|length)==1 and any($rows[]; .kind=="delivered" and .seq==$original[0].seq)
@@ -306,9 +340,16 @@ start() {
     assert_stamps
 }
 crash() {
-    local pid
+    local pid who
     snapshot p
     snapshot q
+    RECONNECT_ROUND=$(( RECONNECT_ROUND + 1 ))
+    for who in p q; do
+        if [[ "${MANUAL[${who}]}" == true ]]; then
+            RECONNECT_MARK[${who}]="${EVIDENCE}/${who}-reconnect-${RECONNECT_ROUND}.jsonl"
+            shared_stub_permission reconnect-mark "${WORK[${who}]}" "${KEY[${who}]}" "${RECONNECT_MARK[${who}]}" > /dev/null
+        fi
+    done
     pid="$(server_pid)"
     [[ "${pid}" == "${SERVER_PID}" ]] || fail 'server identity changed before crash'
     _scenario_pid_ours "${pid}" || fail 'crash target does not belong to scenario'
@@ -356,6 +397,19 @@ repair_modes() {
     done
 }
 on_exit repair_modes
+# Logs are retained by both collectors as test-results/<script>.log. Keep the
+# same safe trace and per-window exit summary even when a strict receipt fails
+# before its next barrier. The observer reads only our scratch stub records and
+# its existing AD verbs; neither observation changes this script's verdict.
+recovery_lifecycle_observe() {
+    local who
+    for who in p q; do
+        if [[ -n "${RECONNECT_MARK[${who}]:-}" && -f "${RECONNECT_MARK[${who}]}" ]]; then
+            shared_stub_permission reconnect-observe "${WORK[${who}]}" "${KEY[${who}]}" "${RECONNECT_MARK[${who}]}" > /dev/null || true
+        fi
+    done
+}
+on_exit recovery_lifecycle_observe
 
 record_after() {
     local mark="$1" event="$2"; shift 2

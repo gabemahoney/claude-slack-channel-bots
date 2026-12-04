@@ -193,7 +193,7 @@ import { AD_CLIENT_CHECK, AD_CLIENT_CHECK_SOURCE } from '../ci-live/lib/ad-clien
 import { NotRunnableError } from '../ci-live/lib/secrets.ts'
 import { DEBUG_SKILL_PATH, meetsPhase1Floor, PHASE1_FLOOR_VERSION } from '../src/ad-version-gate.ts'
 import { LEGACY_DISPLAYED_STATE_AD_VERSION, LEGACY_DISPLAYED_STATE_AD_COMMIT, CI_AD_CLIENT_VERSION, CI_AD_RUNTIME_COMMIT, CI_AD_RUNTIME_VERSION, LIVE_CLAUDE_CODE_VERSION, MIN_CLAUDE_CODE_VERSION, OLD_AD_VERSION, PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
-import { balancedAfter, callArguments, callsOf, indicesOf, objectProperties, onlyCallArguments, splitTopLevel, stripComments } from './test-helpers/source-audit.ts'
+import { balancedAfter, callArguments, callsOf, indicesOf, objectProperties, onlyCallArguments, shellScriptCommands, splitTopLevel, stripComments } from './test-helpers/source-audit.ts'
 import { APP_TOKEN_PREFIX, assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, LEAK_SENTINEL } from './test-helpers/credentials.ts'
 
 // ---------------------------------------------------------------------------
@@ -1141,80 +1141,287 @@ function expectInOrder(text: string, parts: string[]): void {
   expect([...at].sort((a, b) => a - b)).toEqual(at)
 }
 
-/** A string or template literal (a template without a nested backtick). */
-const SCRIPT_LITERAL = /'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`/g
-
-/** A shell command word naming tmux or agent-director: the bare name or an absolute path ending in it. */
-const TMUX_OR_AD_WORD = /^(?:\/\S*\/)?(?:tmux|agent-director)$/
-
-/**
- * The tmux and agent-director commands in the `bash -c` scripts of `text`
- * (comment-stripped), which the argv scan's `['tmux', …]` literal never sees.
- * A `-c` argv element (any quote) is followed by its script: a literal, an
- * array of literals and `...` spreads that is `.join`ed, or a `const` in the
- * same file holding either (spreads resolved the same way). Each command of
- * the script (split at newlines, `;`, `&&`, `||`, `|`, `$(` and a backtick,
- * leading `if`, `then`, `do` and the like dropped) whose first word is tmux or
- * agent-director is collected. A script that is none of these is returned in
- * `unresolved`, so an indirection cannot pass silently.
- */
-function shellScriptCommands(text: string): { commands: string[]; unresolved: string[] } {
-  const resolving = new Set<string>()
-  const constLiterals = (name: string): string[] | null => {
-    const decl = new RegExp(`\\bconst ${name.replace(/\$/g, '\\$')}\\s*(?::[^=]+)?=\\s*`).exec(text)
-    if (decl === null || resolving.has(name)) return null
-    resolving.add(name)
-    const literals = literalsAt(decl.index + decl[0].length, false)
-    resolving.delete(name)
-    return literals
-  }
-  const literalsAt = (at: number, mustJoin: boolean): string[] | null => {
-    const rest = text.slice(at)
-    if (/^['"`]/.test(rest)) {
-      const literal = new RegExp(SCRIPT_LITERAL.source, 'y').exec(rest)?.[0]
-      return literal !== undefined && /^\s*(?:[,\])\n;]|$)/.test(rest.slice(literal.length)) ? [literal] : null
-    }
-    if (rest.startsWith('[')) {
-      const [from, to] = balancedAfter(text, at, '[', ']')
-      if (mustJoin && !text.startsWith('.join(', to + 1)) return null
-      const body = text.slice(from, to)
-      const spreads = [...body.replace(SCRIPT_LITERAL, '""').matchAll(/\.\.\.([A-Za-z_$][\w$]*)/g)].map((m) => constLiterals(m[1]!))
-      if (body.replace(SCRIPT_LITERAL, '').replace(/\.\.\.[A-Za-z_$][\w$]*/g, '').replace(/[\s,]/g, '') !== '') return null
-      if (spreads.some((s) => s === null)) return null
-      return [...(body.match(SCRIPT_LITERAL) ?? []), ...spreads.flatMap((s) => s ?? [])]
-    }
-    const name = /^([A-Za-z_$][\w$]*)\s*(?=[,\]\n]|$)/.exec(rest)?.[1]
-    return name === undefined ? null : constLiterals(name)
-  }
-  /** The script element at `at`, as written: a name or member path, with its call's `(…)` or an array's `[…]`. */
-  const elementAt = (at: number): string => {
-    const head = /^[\w$.]*/.exec(text.slice(at))![0]
-    const open = text[at + head.length]
-    if (open !== '(' && open !== '[') return head
-    const [, to] = balancedAfter(text, at + head.length, open, open === '(' ? ')' : ']')
-    return text.slice(at, to + 1)
-  }
-  const commands: string[] = []
-  const unresolved: string[] = []
-  for (const m of text.matchAll(/(['"`])-c\1\s*,\s*/g)) {
-    const at = m.index! + m[0].length
-    const literals = literalsAt(at, true)
-    if (literals === null) {
-      unresolved.push(elementAt(at))
-      continue
-    }
-    for (const literal of literals) {
-      for (const part of literal.slice(1, -1).split(/\\n|\n|;|&&|\|\||\||\$\(|`/)) {
-        const command = part.trim().replace(/^(?:(?:if|then|do|else|elif|while|until|!|\{|\()\s+)*/, '')
-        const word = (command.split(/\s+/)[0] ?? '').replace(/^[\\'"]+|[\\'"]+$/g, '')
-        if (TMUX_OR_AD_WORD.test(word)) commands.push(command)
-      }
-    }
-  }
-  return { commands, unresolved }
-}
-
 describe('shellScriptCommands (the runner-wiring audit\'s bash -c collector)', () => {
+  test('F3 literal template spans after interpolation', () => {
+    expect(shellScriptCommands('run(["sh", "-ce", `echo ${ready}; tmux ls`])').commands).toEqual(['tmux ls'])
+    expect(shellScriptCommands('run(["sh", "-c", `echo ${ready} "x; tmux ls"`])').commands).toEqual([])
+  })
+  // Review regressions use source literals, never execute the planted shell text.
+  test.each([
+    ["R4 builtin nested exec", "run([\"sh\", \"-c\", \"builtin builtin exec tmux ls\"])", ["tmux ls"]],
+    ["R4 builtin nested eval", "run([\"sh\", \"-c\", \"builtin builtin eval 'tmux ls'\"])", ["tmux ls"]],
+    ["R4 builtin nested terminators eval", "run([\"sh\", \"-c\", \"builtin -- builtin -- eval 'tmux ls'\"])", ["tmux ls"]],
+    ["R4 stdbuf i joined", "run([\"sh\", \"-c\", \"stdbuf --i=0 tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf i separate", "run([\"sh\", \"-c\", \"stdbuf --i 0 tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf in joined", "run([\"sh\", \"-c\", \"stdbuf --in=0 tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf in separate", "run([\"sh\", \"-c\", \"stdbuf --in 0 tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf inp joined", "run([\"sh\", \"-c\", \"stdbuf --inp=0 tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf inp separate", "run([\"sh\", \"-c\", \"stdbuf --inp 0 tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf inpu joined", "run([\"sh\", \"-c\", \"stdbuf --inpu=0 tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf inpu separate", "run([\"sh\", \"-c\", \"stdbuf --inpu 0 tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf input joined", "run([\"sh\", \"-c\", \"stdbuf --input=0 tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf input separate", "run([\"sh\", \"-c\", \"stdbuf --input 0 tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf o joined", "run([\"sh\", \"-c\", \"stdbuf --o=L tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf o separate", "run([\"sh\", \"-c\", \"stdbuf --o L tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf ou joined", "run([\"sh\", \"-c\", \"stdbuf --ou=L tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf ou separate", "run([\"sh\", \"-c\", \"stdbuf --ou L tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf out joined", "run([\"sh\", \"-c\", \"stdbuf --out=L tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf out separate", "run([\"sh\", \"-c\", \"stdbuf --out L tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf outp joined", "run([\"sh\", \"-c\", \"stdbuf --outp=L tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf outp separate", "run([\"sh\", \"-c\", \"stdbuf --outp L tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf outpu joined", "run([\"sh\", \"-c\", \"stdbuf --outpu=L tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf outpu separate", "run([\"sh\", \"-c\", \"stdbuf --outpu L tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf output joined", "run([\"sh\", \"-c\", \"stdbuf --output=L tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf output separate", "run([\"sh\", \"-c\", \"stdbuf --output L tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf e joined", "run([\"sh\", \"-c\", \"stdbuf --e=L tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf e separate", "run([\"sh\", \"-c\", \"stdbuf --e L tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf er joined", "run([\"sh\", \"-c\", \"stdbuf --er=L tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf er separate", "run([\"sh\", \"-c\", \"stdbuf --er L tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf err joined", "run([\"sh\", \"-c\", \"stdbuf --err=L tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf err separate", "run([\"sh\", \"-c\", \"stdbuf --err L tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf erro joined", "run([\"sh\", \"-c\", \"stdbuf --erro=L tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf erro separate", "run([\"sh\", \"-c\", \"stdbuf --erro L tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf error joined", "run([\"sh\", \"-c\", \"stdbuf --error=L tmux ls\"])", ["tmux ls"]],
+    ["R4 stdbuf error separate", "run([\"sh\", \"-c\", \"stdbuf --error L tmux ls\"])", ["tmux ls"]],
+    ["R4 builtin nested external is inert", "run([\"sh\", \"-c\", \"builtin builtin tmux ls\"])", []],
+    ["R4 builtin nested terminated external is inert", "run([\"sh\", \"-c\", \"builtin -- builtin -- tmux ls\"])", []],
+    ["R4 stdbuf joined abbreviated mode data", "run([\"sh\", \"-c\", \"stdbuf --out=0 echo tmux\"])", []],
+    ["R4 stdbuf separate abbreviated mode data", "run([\"sh\", \"-c\", \"stdbuf --out tmux echo x\"])", []],
+    ["R3 xargs eof omitted value", "run([\"sh\", \"-c\", \"xargs --eof tmux ls\"])", ["tmux ls"]],
+    ["R3 xargs eof command with arguments", "run([\"sh\", \"-c\", \"xargs --eof tmux echo x\"])", ["tmux echo x"]],
+    ["R3 xargs eof following word is executable", "run([\"sh\", \"-c\", \"xargs --eof END tmux ls\"])", []],
+    ["R3 xargs replace omitted value", "run([\"sh\", \"-c\", \"xargs --replace tmux ls\"])", ["tmux ls"]],
+    ["R3 xargs replace command with arguments", "run([\"sh\", \"-c\", \"xargs --replace tmux echo x\"])", ["tmux echo x"]],
+    ["R3 xargs replace following word is executable", "run([\"sh\", \"-c\", \"xargs --replace {} tmux ls\"])", []],
+    ["R3 xargs max-lines omitted value", "run([\"sh\", \"-c\", \"xargs --max-lines tmux ls\"])", ["tmux ls"]],
+    ["R3 xargs max-lines command with arguments", "run([\"sh\", \"-c\", \"xargs --max-lines tmux echo x\"])", ["tmux echo x"]],
+    ["R3 xargs max-lines following word is executable", "run([\"sh\", \"-c\", \"xargs --max-lines 1 tmux ls\"])", []],
+    ["R3 builtin external is inert", "run([\"sh\", \"-c\", \"builtin tmux ls\"])", []],
+    ["R3 doas config check is inert", "run([\"sh\", \"-c\", \"doas -C config tmux ls\"])", []],
+    ["R3 stdbuf needs a mode", "run([\"sh\", \"-c\", \"stdbuf tmux ls\"])", []],
+    ["R3 stdbuf valid input next", "run([\"sh\", \"-c\", \"stdbuf -i 0 tmux ls\"])", ["tmux ls"]],
+    ["R3 stdbuf valid input attached", "run([\"sh\", \"-c\", \"stdbuf -i0 tmux ls\"])", ["tmux ls"]],
+    ["R3 stdbuf valid input long", "run([\"sh\", \"-c\", \"stdbuf --input 0 tmux ls\"])", ["tmux ls"]],
+    ["R3 stdbuf valid input joined", "run([\"sh\", \"-c\", \"stdbuf --input=0 tmux ls\"])", ["tmux ls"]],
+    ["R3 xargs valid attached max lines", "run([\"sh\", \"-c\", \"xargs -l1 tmux ls\"])", ["tmux ls"]],
+    ["R3 builtin terminator eval", "run([\"sh\", \"-c\", \"builtin -- eval 'tmux ls'\"])", ["tmux ls"]],
+    ["R3 builtin terminator exec", "run([\"sh\", \"-c\", \"builtin -- exec tmux ls\"])", ["tmux ls"]],
+    ["R3 builtin terminator command exec", "run([\"sh\", \"-c\", \"builtin -- command exec tmux ls\"])", ["tmux ls"]],
+    ["R3 builtin terminator external is inert", "run([\"sh\", \"-c\", \"builtin -- tmux ls\"])", []],
+    ["R3 builtin wrapper is not a builtin", "run([\"sh\", \"-c\", \"builtin nice -n 5 tmux ls\"])", []],
+    ["R3 builtin terminator wrapper is inert", "run([\"sh\", \"-c\", \"builtin -- nice -n 5 tmux ls\"])", []],
+    ["R3 builtin external env is inert", "run([\"sh\", \"-c\", \"builtin env tmux ls\"])", []],
+    ["R3 doas attached config check is inert", "run([\"sh\", \"-c\", \"doas -Cconfig tmux ls\"])", []],
+    ["R3 doas clustered config check is inert", "run([\"sh\", \"-c\", \"doas -nCconfig tmux ls\"])", []],
+    ["R3 stdbuf unrelated option is not mode", "run([\"sh\", \"-c\", \"stdbuf -v tmux ls\"])", []],
+    ["R3 stdbuf terminator cannot supply mode", "run([\"sh\", \"-c\", \"stdbuf -- tmux ls\"])", []],
+    ["R2w time bare", "run([\"sh\", \"-c\", \"time tmux ls\"])", ["tmux ls"]],
+    ["R2w nice bare", "run([\"sh\", \"-c\", \"nice tmux ls\"])", ["tmux ls"]],
+    ["R2w setsid bare", "run([\"sh\", \"-c\", \"setsid tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs bare", "run([\"sh\", \"-c\", \"xargs tmux ls\"])", ["tmux ls"]],
+    ["R2w doas bare", "run([\"sh\", \"-c\", \"doas tmux ls\"])", ["tmux ls"]],
+    ["R2w time flags", "run([\"sh\", \"-c\", \"time -pav tmux ls\"])", ["tmux ls"]],
+    ["R2w time format", "run([\"sh\", \"-c\", \"time -f '%e' tmux ls\"])", ["tmux ls"]],
+    ["R2w time output", "run([\"sh\", \"-c\", \"time -o output tmux ls\"])", ["tmux ls"]],
+    ["R2w time long format", "run([\"sh\", \"-c\", \"time --format '%e' tmux ls\"])", ["tmux ls"]],
+    ["R2w time long output", "run([\"sh\", \"-c\", \"time --output output tmux ls\"])", ["tmux ls"]],
+    ["R2w time joined format", "run([\"sh\", \"-c\", \"time --format='%e' tmux ls\"])", ["tmux ls"]],
+    ["R2w time joined output", "run([\"sh\", \"-c\", \"time --output=output tmux ls\"])", ["tmux ls"]],
+    ["R2w nice adjustment", "run([\"sh\", \"-c\", \"nice -n 5 tmux ls\"])", ["tmux ls"]],
+    ["R2w nice numeric", "run([\"sh\", \"-c\", \"nice -5 tmux ls\"])", ["tmux ls"]],
+    ["R2w nice long adjustment", "run([\"sh\", \"-c\", \"nice --adjustment 5 tmux ls\"])", ["tmux ls"]],
+    ["R2w nice joined adjustment", "run([\"sh\", \"-c\", \"nice --adjustment=5 tmux ls\"])", ["tmux ls"]],
+    ["R2w timeout duration", "run([\"sh\", \"-c\", \"timeout 5s tmux ls\"])", ["tmux ls"]],
+    ["R2w timeout signal", "run([\"sh\", \"-c\", \"timeout -s KILL 5 tmux ls\"])", ["tmux ls"]],
+    ["R2w timeout kill after", "run([\"sh\", \"-c\", \"timeout -k 2 5 tmux ls\"])", ["tmux ls"]],
+    ["R2w timeout long signal", "run([\"sh\", \"-c\", \"timeout --signal KILL 5 tmux ls\"])", ["tmux ls"]],
+    ["R2w timeout long kill after", "run([\"sh\", \"-c\", \"timeout --kill-after 2 5 tmux ls\"])", ["tmux ls"]],
+    ["R2w timeout joined signal", "run([\"sh\", \"-c\", \"timeout --signal=KILL 5 tmux ls\"])", ["tmux ls"]],
+    ["R2w timeout joined kill after", "run([\"sh\", \"-c\", \"timeout --kill-after=2 5 tmux ls\"])", ["tmux ls"]],
+    ["R2w timeout flags", "run([\"sh\", \"-c\", \"timeout --preserve-status --foreground -v 5 tmux ls\"])", ["tmux ls"]],
+    ["R2w setsid flags", "run([\"sh\", \"-c\", \"setsid -cfw tmux ls\"])", ["tmux ls"]],
+    ["R2w stdbuf output", "run([\"sh\", \"-c\", \"stdbuf -o L tmux ls\"])", ["tmux ls"]],
+    ["R2w stdbuf attached output", "run([\"sh\", \"-c\", \"stdbuf -oL tmux ls\"])", ["tmux ls"]],
+    ["R2w builtin eval", "run([\"sh\", \"-c\", \"builtin eval 'tmux ls'\"])", ["tmux ls"]],
+    ["R2w builtin exec", "run([\"sh\", \"-c\", \"builtin exec tmux ls\"])", ["tmux ls"]],
+    ["R2w doas user", "run([\"sh\", \"-c\", \"doas -u root tmux ls\"])", ["tmux ls"]],
+    ["R2w chained wrappers", "run([\"sh\", \"-c\", \"nohup nice timeout 5 tmux ls\"])", ["tmux ls"]],
+    ["R2w separator time", "run([\"sh\", \"-c\", \"echo ready; time tmux ls\"])", ["tmux ls"]],
+    ["R2w stdbuf output long", "run([\"sh\", \"-c\", \"stdbuf --output L tmux ls\"])", ["tmux ls"]],
+    ["R2w stdbuf output joined", "run([\"sh\", \"-c\", \"stdbuf --output=L tmux ls\"])", ["tmux ls"]],
+    ["R2w stdbuf error next", "run([\"sh\", \"-c\", \"stdbuf -e L tmux ls\"])", ["tmux ls"]],
+    ["R2w stdbuf error attached", "run([\"sh\", \"-c\", \"stdbuf -eL tmux ls\"])", ["tmux ls"]],
+    ["R2w stdbuf error long", "run([\"sh\", \"-c\", \"stdbuf --error L tmux ls\"])", ["tmux ls"]],
+    ["R2w stdbuf error joined", "run([\"sh\", \"-c\", \"stdbuf --error=L tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs arg-file next", "run([\"sh\", \"-c\", \"xargs -a input tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs arg-file attached", "run([\"sh\", \"-c\", \"xargs -ainput tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs arg-file long", "run([\"sh\", \"-c\", \"xargs --arg-file input tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs arg-file joined", "run([\"sh\", \"-c\", \"xargs --arg-file=input tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs delimiter next", "run([\"sh\", \"-c\", \"xargs -d , tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs delimiter attached", "run([\"sh\", \"-c\", \"xargs -d, tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs delimiter long", "run([\"sh\", \"-c\", \"xargs --delimiter , tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs delimiter joined", "run([\"sh\", \"-c\", \"xargs --delimiter=, tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs eof next", "run([\"sh\", \"-c\", \"xargs -E END tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs eof attached", "run([\"sh\", \"-c\", \"xargs -EEND tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs eof joined", "run([\"sh\", \"-c\", \"xargs --eof=END tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs replace next", "run([\"sh\", \"-c\", \"xargs -I {} tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs replace attached", "run([\"sh\", \"-c\", \"xargs -I{} tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs replace joined", "run([\"sh\", \"-c\", \"xargs --replace={} tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs max-lines next", "run([\"sh\", \"-c\", \"xargs -L 1 tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs max-lines attached", "run([\"sh\", \"-c\", \"xargs -L1 tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs max-lines joined", "run([\"sh\", \"-c\", \"xargs --max-lines=1 tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs max-args next", "run([\"sh\", \"-c\", \"xargs -n 1 tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs max-args attached", "run([\"sh\", \"-c\", \"xargs -n1 tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs max-args long", "run([\"sh\", \"-c\", \"xargs --max-args 1 tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs max-args joined", "run([\"sh\", \"-c\", \"xargs --max-args=1 tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs max-procs next", "run([\"sh\", \"-c\", \"xargs -P 1 tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs max-procs attached", "run([\"sh\", \"-c\", \"xargs -P1 tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs max-procs long", "run([\"sh\", \"-c\", \"xargs --max-procs 1 tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs max-procs joined", "run([\"sh\", \"-c\", \"xargs --max-procs=1 tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs max-chars next", "run([\"sh\", \"-c\", \"xargs -s 128 tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs max-chars attached", "run([\"sh\", \"-c\", \"xargs -s128 tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs max-chars long", "run([\"sh\", \"-c\", \"xargs --max-chars 128 tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs max-chars joined", "run([\"sh\", \"-c\", \"xargs --max-chars=128 tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs process slot", "run([\"sh\", \"-c\", \"xargs --process-slot-var SLOT tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs joined process slot", "run([\"sh\", \"-c\", \"xargs --process-slot-var=SLOT tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs optional e bare", "run([\"sh\", \"-c\", \"xargs -e tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs optional e attached", "run([\"sh\", \"-c\", \"xargs -eVALUE tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs optional i bare", "run([\"sh\", \"-c\", \"xargs -i tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs optional i attached", "run([\"sh\", \"-c\", \"xargs -iVALUE tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs optional l bare", "run([\"sh\", \"-c\", \"xargs -l tmux ls\"])", ["tmux ls"]],
+    ["R2w xargs replace operand", "run([\"sh\", \"-c\", \"xargs -I tmux echo x\"])", []],
+    ["R2w stdbuf output operand", "run([\"sh\", \"-c\", \"stdbuf -o tmux echo x\"])", []],
+    ["R2w time output operand", "run([\"sh\", \"-c\", \"time -o tmux echo x\"])", []],
+    ["R2w xargs data", "run([\"sh\", \"-c\", \"xargs echo tmux\"])", []],
+    ["R2w timeout data", "run([\"sh\", \"-c\", \"timeout 5 echo tmux\"])", []],
+    ["R2w timeout duration operand", "run([\"sh\", \"-c\", \"timeout tmux echo x\"])", []],
+    ["R2w nice adjustment operand", "run([\"sh\", \"-c\", \"nice -n tmux echo x\"])", []],
+    ["R2w doas user operand", "run([\"sh\", \"-c\", \"doas -u tmux echo x\"])", []],
+    ["R2w doas config operand", "run([\"sh\", \"-c\", \"doas -C tmux echo x\"])", []],
+    ["R2w time benign format", "run([\"sh\", \"-c\", \"time --format tmux echo x\"])", []],
+    ["R2w time benign format joined", "run([\"sh\", \"-c\", \"time --format=tmux echo x\"])", []],
+    ["R2w time benign output", "run([\"sh\", \"-c\", \"time --output tmux echo x\"])", []],
+    ["R2w time benign output joined", "run([\"sh\", \"-c\", \"time --output=tmux echo x\"])", []],
+    ["R2w nice benign adjustment", "run([\"sh\", \"-c\", \"nice --adjustment tmux echo x\"])", []],
+    ["R2w nice benign adjustment joined", "run([\"sh\", \"-c\", \"nice --adjustment=tmux echo x\"])", []],
+    ["R2w timeout benign signal", "run([\"sh\", \"-c\", \"timeout --signal tmux 5 echo x\"])", []],
+    ["R2w timeout benign signal joined", "run([\"sh\", \"-c\", \"timeout --signal=tmux 5 echo x\"])", []],
+    ["R2w timeout benign kill-after", "run([\"sh\", \"-c\", \"timeout --kill-after tmux 5 echo x\"])", []],
+    ["R2w timeout benign kill-after joined", "run([\"sh\", \"-c\", \"timeout --kill-after=tmux 5 echo x\"])", []],
+    ["R2w stdbuf benign input", "run([\"sh\", \"-c\", \"stdbuf --input tmux echo x\"])", []],
+    ["R2w stdbuf benign input joined", "run([\"sh\", \"-c\", \"stdbuf --input=tmux echo x\"])", []],
+    ["R2w stdbuf benign output", "run([\"sh\", \"-c\", \"stdbuf --output tmux echo x\"])", []],
+    ["R2w stdbuf benign output joined", "run([\"sh\", \"-c\", \"stdbuf --output=tmux echo x\"])", []],
+    ["R2w stdbuf benign error", "run([\"sh\", \"-c\", \"stdbuf --error tmux echo x\"])", []],
+    ["R2w stdbuf benign error joined", "run([\"sh\", \"-c\", \"stdbuf --error=tmux echo x\"])", []],
+    ["R2w xargs benign arg-file", "run([\"sh\", \"-c\", \"xargs --arg-file tmux echo x\"])", []],
+    ["R2w xargs benign arg-file joined", "run([\"sh\", \"-c\", \"xargs --arg-file=tmux echo x\"])", []],
+    ["R2w xargs benign delimiter", "run([\"sh\", \"-c\", \"xargs --delimiter tmux echo x\"])", []],
+    ["R2w xargs benign delimiter joined", "run([\"sh\", \"-c\", \"xargs --delimiter=tmux echo x\"])", []],
+    ["R2w xargs benign eof joined", "run([\"sh\", \"-c\", \"xargs --eof=tmux echo x\"])", []],
+    ["R2w xargs benign replace joined", "run([\"sh\", \"-c\", \"xargs --replace=tmux echo x\"])", []],
+    ["R2w xargs benign max-lines joined", "run([\"sh\", \"-c\", \"xargs --max-lines=tmux echo x\"])", []],
+    ["R2w xargs benign max-args", "run([\"sh\", \"-c\", \"xargs --max-args tmux echo x\"])", []],
+    ["R2w xargs benign max-args joined", "run([\"sh\", \"-c\", \"xargs --max-args=tmux echo x\"])", []],
+    ["R2w xargs benign max-procs", "run([\"sh\", \"-c\", \"xargs --max-procs tmux echo x\"])", []],
+    ["R2w xargs benign max-procs joined", "run([\"sh\", \"-c\", \"xargs --max-procs=tmux echo x\"])", []],
+    ["R2w xargs benign max-chars", "run([\"sh\", \"-c\", \"xargs --max-chars tmux echo x\"])", []],
+    ["R2w xargs benign max-chars joined", "run([\"sh\", \"-c\", \"xargs --max-chars=tmux echo x\"])", []],
+    ["R2w xargs benign process-slot-var", "run([\"sh\", \"-c\", \"xargs --process-slot-var tmux echo x\"])", []],
+    ["R2w xargs benign process-slot-var joined", "run([\"sh\", \"-c\", \"xargs --process-slot-var=tmux echo x\"])", []],
+    ["R2w time help is inert", "run([\"sh\", \"-c\", \"time --help tmux ls\"])", []],
+    ["R2w nice help is inert", "run([\"sh\", \"-c\", \"nice --help tmux ls\"])", []],
+    ["R2w timeout help is inert", "run([\"sh\", \"-c\", \"timeout --help tmux ls\"])", []],
+    ["R2w setsid help is inert", "run([\"sh\", \"-c\", \"setsid --help tmux ls\"])", []],
+    ["R2w stdbuf help is inert", "run([\"sh\", \"-c\", \"stdbuf --help tmux ls\"])", []],
+    ["R2w xargs help is inert", "run([\"sh\", \"-c\", \"xargs --help tmux ls\"])", []],
+    ["R2w doas help is inert", "run([\"sh\", \"-c\", \"doas --help tmux ls\"])", []],
+    ["R1 redirection fd output", "run([\"sh\", \"-c\", \"echo ready; 2>/dev/null tmux ls\"])", ["tmux ls"]],
+    ["R1 redirection leading output", "run([\"sh\", \"-c\", \"echo ready; >/tmp/cscb-audit tmux ls\"])", ["tmux ls"]],
+    ["R1 redirection attached output", "run([\"sh\", \"-c\", \"echo ready; tmux>/dev/null\"])", ["tmux >/dev/null"]],
+    ["R1 redirection append", "run([\"sh\", \"-c\", \"2>>/dev/null tmux ls\"])", ["tmux ls"]],
+    ["R1 redirection input", "run([\"sh\", \"-c\", \"</dev/null tmux ls\"])", ["tmux ls"]],
+    ["R1 redirection duplicate output", "run([\"sh\", \"-c\", \"2>&1 tmux ls\"])", ["tmux ls"]],
+    ["R1 redirection duplicate input", "run([\"sh\", \"-c\", \"3<&0 tmux ls\"])", ["tmux ls"]],
+    ["R1 redirection combined output", "run([\"sh\", \"-c\", \"&>/dev/null tmux ls\"])", ["tmux ls"]],
+    ["R1 redirection combined append", "run([\"sh\", \"-c\", \"&>>/dev/null tmux ls\"])", ["tmux ls"]],
+    ["R1 redirection clobber", "run([\"sh\", \"-c\", \">|/tmp/cscb-audit tmux ls\"])", ["tmux ls"]],
+    ["R1 redirection read write", "run([\"sh\", \"-c\", \"3<>/tmp/cscb-audit tmux ls\"])", ["tmux ls"]],
+    ["R1 redirection here string", "run([\"sh\", \"-c\", \"<<<'data' tmux ls\"])", ["tmux ls"]],
+    ["R1 redirection substitution operand", "run([\"sh\", \"-c\", \">$(tmux ls) echo x\"])", ["tmux ls"]],
+    ["R1 redirection allocated fd", "run([\"sh\", \"-c\", \"{output}>/tmp/cscb-audit tmux ls\"])", ["tmux ls"]],
+    ["R1 redirection quoted text", "run([\"sh\", \"-c\", \"echo \\\">\\\" tmux ls\"])", []],
+    ["R1 redirection named operand", "run([\"sh\", \"-c\", \"echo x >tmux\"])", []],
+    ["R1 redirection quoted operand", "run([\"sh\", \"-c\", \"echo x >\\\"tmux\\\"\"])", []],
+    ["R1 redirection leading named operand", "run([\"sh\", \"-c\", \"2>tmux echo x\"])", []],
+    ["R1 redirection benign", "run([\"sh\", \"-c\", \">/tmp/cscb-audit echo tmux\"])", []],
+    ["R1 eval literal", "run([\"sh\", \"-c\", \"eval 'echo ready; tmux ls'\"])", ["tmux ls"]],
+    ["R1 eval joined argv", "run([\"sh\", \"-c\", \"eval 'echo ready;' 'tmux ls'\"])", ["tmux ls"]],
+    ["R1 eval terminator", "run([\"sh\", \"-c\", \"eval -- 'tmux ls'\"])", ["tmux ls"]],
+    ["R1 eval command wrapper", "run([\"sh\", \"-c\", \"command eval 'tmux ls'\"])", ["tmux ls"]],
+    ["R1 eval nested", "run([\"sh\", \"-c\", \"eval \\\"eval 'tmux ls'\\\"\"])", ["tmux ls"]],
+    ["R1 eval benign", "run([\"sh\", \"-c\", \"eval 'echo tmux'\"])", []],
+    ["R1 eval echo data", "run([\"sh\", \"-c\", \"echo 'echo ready; tmux ls'\"])", []],
+    ["R1 eval printf data", "run([\"sh\", \"-c\", \"printf '%s' 'echo ready; tmux ls'\"])", []],
+    ["R1 plus errexit", "run([\"sh\", \"-c\", \"sh +e -c 'tmux ls'\"])", ["tmux ls"]],
+    ["R1 plus named option", "run([\"sh\", \"-c\", \"bash +o history -c 'tmux ls'\"])", ["tmux ls"]],
+    ["R1 plus shopt option", "run([\"sh\", \"-c\", \"bash +O extglob -c 'tmux ls'\"])", ["tmux ls"]],
+    ["R1 plus clustered flags", "run([\"sh\", \"-c\", \"sh +ex -ce 'tmux ls'\"])", ["tmux ls"]],
+    ["R1 plus benign operand", "run([\"sh\", \"-c\", \"sh +o tmux -c 'echo ok'\"])", []],
+    ["F1 quoted substitution parenthesis", "run([\"bash\", \"-c\", \"echo $(printf ')'; tmux ls)\"])", ["tmux ls"]],
+    ["F1 single quoted backslash", "run([\"bash\", \"-c\", \"echo '\\\\'; tmux ls\"])", ["tmux ls"]],
+    ["F1 comment apostrophe", "run([\"bash\", \"-c\", \"echo ok # here's why\\ntmux ls\"])", ["tmux ls"]],
+    ["F1 substitution comment", "run([\"bash\", \"-c\", \"echo $(echo ok # ) ' ignored\\ntmux ls)\"])", ["tmux ls"]],
+    ["F1 nested substitution", "run([\"bash\", \"-c\", \"echo \\\"$(printf \\\")\\\"; echo $(tmux ls))\\\"\"])", ["tmux ls"]],
+    ["F2 nested quoted executable", "run([\"bash\", \"-c\", \"sh -c \\\"\\\\\\\"tmux\\\\\\\" ls\\\"\"])", ["tmux ls"]],
+    ["F2 concatenated quoted executable", "run([\"bash\", \"-c\", \"t'mu'x ls\"])", ["tmux ls"]],
+    ["F2 escaped executable", "run([\"bash\", \"-c\", \"t\\\\mux ls\"])", ["tmux ls"]],
+    ["F4 sudo clustered operand", "run([\"bash\", \"-c\", \"sudo -nu root tmux ls\"])", ["tmux ls"]],
+    ["F4 sudo attached operand", "run([\"bash\", \"-c\", \"sudo -nuroot tmux ls\"])", ["tmux ls"]],
+    ["F4 env split string", "run([\"bash\", \"-c\", \"env -S \\\"tmux ls\\\"\"])", ["tmux ls"]],
+    ["F4 env long split string", "run([\"bash\", \"-c\", \"env --split-string=\\\"tmux ls\\\"\"])", ["tmux ls"]],
+    ["F4 shell clustered c flag", "run([\"bash\", \"-c\", \"sh -ce \\\"tmux ls\\\"\"])", ["tmux ls"]],
+    ["F5 compound subshell", "run([\"bash\", \"-c\", \"true; (tmux ls)\"])", ["tmux ls"]],
+    ["F5 nested grouping", "run([\"bash\", \"-c\", \"true; ( (echo ok);(tmux ls))\"])", ["tmux ls"]],
+    ["F1 inert shell comment", "run([\"bash\", \"-c\", \"echo ok # ; tmux ls\"])", []],
+    ["F1 comment quote and substitution", "run([\"bash\", \"-c\", \"echo ok # \\\" $(tmux ls) `tmux ls`\"])", []],
+    ["F1 quoted separators", "run([\"bash\", \"-c\", \"echo '; tmux ls'\"])", []],
+    ["F1 escaped separator", "run([\"bash\", \"-c\", \"echo x\\\\; tmux ls\"])", []],
+    ["F1 escaped substitution", "run([\"bash\", \"-c\", \"echo \\\\$\\\\(tmux ls\\\\)\"])", []],
+    ["F2 literal backslash n", "run([\"bash\", \"-c\", \"echo x\\\\ntmux ls\"])", []],
+    ["F2 quoted literal backslash n", "run([\"bash\", \"-c\", \"echo \\\"x\\\\ntmux ls\\\"\"])", []],
+    ["F2 nested quoted prose", "run([\"bash\", \"-c\", \"sh -c 'echo \\\"tmux ls\\\"'\"])", []],
+    ["F4 sudo benign", "run([\"bash\", \"-c\", \"sudo -nu root echo tmux ls\"])", []],
+    ["F4 env split benign", "run([\"bash\", \"-c\", \"env -S \\\"echo tmux ls\\\"\"])", []],
+    ["F4 shell clustered benign", "run([\"bash\", \"-c\", \"sh -ce \\\"echo tmux ls\\\"\"])", []],
+    ["F5 quoted subshell", "run([\"bash\", \"-c\", \"echo \\\"(tmux ls)\\\"\"])", []],
+    ["F5 escaped parentheses", "run([\"bash\", \"-c\", \"echo \\\\(tmux ls\\\\)\"])", []],
+    ["R2 env -S semicolon", "run([\"sh\", \"-c\", \"env -S 'echo x; tmux ls'\"])", []],
+    ["R2 env -S pipe", "run([\"sh\", \"-c\", \"env -S 'echo x | tmux ls'\"])", []],
+    ["R2 env -S and", "run([\"sh\", \"-c\", \"env -S 'echo x && tmux ls'\"])", []],
+    ["R2 env -S direct", "run([\"sh\", \"-c\", \"env -S 'tmux ls'\"])", ["tmux ls"]],
+    ["R2 env -S shell", "run([\"sh\", \"-c\", \"env -S 'sh -c \\\"echo x; tmux ls\\\"'\"])", ["tmux ls"]],
+    ["R2 env --split-string= semicolon", "run([\"sh\", \"-c\", \"env --split-string='echo x; tmux ls'\"])", []],
+    ["R2 env --split-string= pipe", "run([\"sh\", \"-c\", \"env --split-string='echo x | tmux ls'\"])", []],
+    ["R2 env --split-string= and", "run([\"sh\", \"-c\", \"env --split-string='echo x && tmux ls'\"])", []],
+    ["R2 env --split-string= direct", "run([\"sh\", \"-c\", \"env --split-string='tmux ls'\"])", ["tmux ls"]],
+    ["R2 env --split-string= shell", "run([\"sh\", \"-c\", \"env --split-string='sh -c \\\"echo x; tmux ls\\\"'\"])", ["tmux ls"]],
+    ["R2 env -iS semicolon", "run([\"sh\", \"-c\", \"env -iS'echo x; tmux ls'\"])", []],
+    ["R2 env -iS pipe", "run([\"sh\", \"-c\", \"env -iS'echo x | tmux ls'\"])", []],
+    ["R2 env -iS and", "run([\"sh\", \"-c\", \"env -iS'echo x && tmux ls'\"])", []],
+    ["R2 env -iS direct", "run([\"sh\", \"-c\", \"env -iS'tmux ls'\"])", ["tmux ls"]],
+    ["R2 env -iS shell", "run([\"sh\", \"-c\", \"env -iS'sh -c \\\"echo x; tmux ls\\\"'\"])", ["tmux ls"]],
+    ["R2 env keyword argv", "run([\"sh\", \"-c\", \"env -S 'if tmux ls'\"])", []],
+    ["R2 env negation argv", "run([\"sh\", \"-c\", \"env -S '! tmux ls'\"])", []],
+    ["R2 env substitution argv", "run([\"sh\", \"-c\", \"env -S 'echo $(tmux ls)'\"])", []],
+    ["R2 env quoted executable", "run([\"sh\", \"-c\", \"env -S '\\\"tmux\\\" ls'\"])", ["tmux ls"]],
+    ["R2 env shell script in trailing argv", "run([\"sh\", \"-c\", \"env -S 'sh -c' 'echo x; tmux ls'\"])", ["tmux ls"]],
+    ["R2 env data in trailing argv", "run([\"sh\", \"-c\", \"env -S echo 'x; tmux ls'\"])", []],
+    ["R2 env nested wrapper", "run([\"sh\", \"-c\", \"env -S 'sudo -nu root tmux ls'\"])", ["tmux ls"]],
+  ])('%s', (_name, source, expected) => {
+    expect(shellScriptCommands(source)).toEqual({ commands: expected, unresolved: [] })
+  })
+
   test('collects a tmux or agent-director command from an inline -c script in any quote style', () => {
     expect(shellScriptCommands(`run(['bash', '-c', 'tmux ls', 'sessions'])`).commands).toEqual(['tmux ls'])
     expect(shellScriptCommands(`run(["bash", "-c", "tmux kill-server"])`).commands).toEqual(['tmux kill-server'])

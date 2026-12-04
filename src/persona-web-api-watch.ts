@@ -29,6 +29,11 @@
  * synchronous throw) is ignored. `@slack/web-api` binds its namespace methods
  * to `apiCall` when the client is built, so overriding `apiCall` on an
  * instance would not see them; the wrapper sees every call made through it.
+ * Before invoking a public Web API method, it scopes that call's retry
+ * permission through `withSlackRetryMethod`: four allowlisted reads keep
+ * their SDK retries; writes and unknown methods cannot inherit a read's
+ * permission. Async-local scope isolates concurrent calls and their queue
+ * waits without touching private SDK state or changing promise identity.
  *
  * Latch (first refusal only): `onRefused` is told at most once per watch,
  * for the first refused call; a refusal of another call already in flight is
@@ -65,6 +70,7 @@ import {
   classifyWebApiAuthFailure,
   type SlackCredentialsRefusedOutcome,
 } from './persona-slack-validation.ts'
+import { withSlackRetryMethod } from './persona-slack-clients.ts'
 
 /** Told of a Web API call refused for a revoked or invalid bot token. */
 export type WebApiRefusedListener = (outcome: SlackCredentialsRefusedOutcome) => void
@@ -180,7 +186,10 @@ export function watchWebClientAuth<T extends object>(client: T, onRefused: WebAp
       if (isWebApiMethod && latched !== undefined) {
         return Promise.reject(new WebApiCallRefusedLocallyError(method, latched))
       }
-      const result = Reflect.apply(fn, holder, args)
+      // Public namespace aliases are already bound to the SDK's apiCall.
+      // Scope the invocation here, before any SDK queue/retry work starts.
+      const invoke = () => Reflect.apply(fn, holder, args)
+      const result = isWebApiMethod ? withSlackRetryMethod(method, invoke) : invoke()
       observe(result, method)
       return result
     }

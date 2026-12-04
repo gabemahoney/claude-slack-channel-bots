@@ -87,6 +87,8 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import { loadRefusalModule } from './test-helpers/covered-reconnect-refusals.ts'
+const reconnectRefusalNotices = await loadRefusalModule()
 import * as abandonmentNotices from '../src/delivery-notices.ts'
 import { buildAdInputHoldNotice, buildAdDeliveryUnconfirmedNotice } from '../src/ad-input-notices.ts'
 
@@ -1177,7 +1179,11 @@ const ABANDON_CONFIGURED_NAMES = [
   { label: 'token-shaped configured name', name: fakeToken(BOT_TOKEN_PREFIX, 'abandon-name') },
   { label: 'URL-shaped configured name', name: 'https://configured.invalid/ops?team=blue&name=<Ops>' },
 ]
+const RECONNECT_REFUSAL_NOTICE_CAUSES = ['pause_uncertain', 'exit_uncertain', 'pause_in_progress', 'not_waiting', 'turn_pending', 'unknown'] as const
 const NOTICE_CATALOGUE: readonly NoticeEntry[] = Object.freeze([
+  ...RECONNECT_REFUSAL_NOTICE_CAUSES.flatMap(cause => [PERSONA, { key: KEY }, { key: KEY, name: 'Alpha \"quoted\"\nname' }].map((persona, index) =>
+    entry('common', 'buildCoveredReconnectRefusedNotice', `${cause} persona ${index}`,
+      () => reconnectRefusalNotices.buildCoveredReconnectRefusedNotice?.(persona, cause) ?? ''))),
   // The explicit regression below fails if the builder is missing. Defer its
   // catalogue rows until it exists so regression-first collection still runs
   // every pre-existing notice check instead of throwing at module load.
@@ -1248,6 +1254,7 @@ const GUARDED_IDS = ['common', 'routing', 'teardown', 'conflict', 'latch-recover
  * Each has a catalogue entry.
  */
 const NAMED_SLACK_NOTICES: readonly string[] = Object.freeze([
+  'buildCoveredReconnectRefusedNotice',
   buildWedgeWarningText.name,
   'ONSET_TEMPLATES',
   'ALL_CLEAR_TEMPLATE',
@@ -1578,6 +1585,26 @@ const LOG_ONLY_GROUPS: readonly NoticeGroup[] = Object.freeze(["teardown", "star
 
 /** Every catalogue entry with its title, for `test.each`. */
 const CASES = NOTICE_CATALOGUE.map((e) => [titleOf(e), e] as const)
+
+test.each([...RECONNECT_REFUSAL_NOTICE_CAUSES])('b.1w4 C %s refusal notice states continued retry, retained queue and truthful AD cause', cause => {
+  const text = reconnectRefusalNotices.buildCoveredReconnectRefusedNotice?.(PERSONA, cause) ?? ''
+  expect(text).toContain(cause)
+  expect(text).toContain('CSCB keeps retrying')
+  expect(text).toMatch(/keeps queued messages|[Qq]ueued messages are kept/)
+  if (cause === 'pause_uncertain' || cause === 'exit_uncertain') {
+    expect(text).toContain("can't reconnect: agent-director hasn't confirmed its previous agent exited")
+    expect(text).toContain("retrying can't clear that; restart it.")
+    expect(text).toContain('CSCB keeps retrying every 60 seconds and keeps queued messages.')
+    expect(text).not.toMatch(/previous agent (?:(?:is )?still running|(?:hasn't|has not) exited)/i)
+  } else {
+    expect(text).toMatch(/if this persists, restart it/i)
+    expect(text).toMatch(/agent-director (?:reports|reported)|server\.log/)
+  }
+  expect(text).not.toMatch(/attempts? (?:have )?stopped|retry disabled|was delivered/)
+  expect(NAMED_SLACK_NOTICES).toContain('buildCoveredReconnectRefusedNotice')
+  expect(NOTICE_CATALOGUE.filter(e => e.builder === 'buildCoveredReconnectRefusedNotice' && e.variant.startsWith(cause))).toHaveLength(3)
+  assertNoLeak(text)
+})
 
 test('b.6cg abandonment builder is catalogued and never advertises the operator command', () => {
   expect(typeof abandonmentNotices.buildMessageAbandonedNotice).toBe('function')

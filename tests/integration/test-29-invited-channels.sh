@@ -122,6 +122,25 @@ source "$(dirname "$0")/lib/scenario.sh"
 FIXTURES="$(realpath "$(dirname "$0")")/fixtures"
 PRINTER="${FIXTURES}/fmk-texts.ts"
 
+# Armed only during a permission phase. Capture before the existing observers
+# and all teardown; failures (including a discarded complete-N stdout) retain
+# the original verdict. Only extracted host controls pass the fixture argument.
+permission_failure_diagnostic() {
+    [[ "${PERMISSION_PHASE_WAIT:-0}" == 1 ]] || return 0
+    [[ "${TEST_NAME:-}" == test-29-invited-channels ]] || return 0
+    local marker=/etc/cscb-ci-image results=/test-results tmux="${SCENARIO_REAL_TMUX:-/usr/bin/tmux}"
+    if [[ "${1:-}" == --test-only-fixture && -n "${2:-}" && "${2:-}" == "${SCENARIO_ROOT:-}" ]]; then
+        marker="$2/ci-image" results="$2/results" tmux="$2/fake-tmux"
+    elif (( $# )); then
+        return 0
+    fi
+    [[ -e "${marker}" ]] || return 0
+    timeout --signal=KILL 4s bash "${FIXTURES}/recovery-reconnect-diagnostic.sh" \
+        "${SCENARIO_ROOT}" "${SLACK_STATE_DIR}" "${ALPHA_DIR}" "${BRAVO_DIR}" \
+        "${STUB_BIN}" "${results}" "${TEST_NAME}.sh" "${tmux}" ci-default-socket >&2 2>/dev/null || true
+}
+on_before_cleanup permission_failure_diagnostic
+
 # --- Bounds (seconds) ------------------------------------------------------
 STUB_WAIT_S=20      # the Slack stub writing its ready file
 START_WAIT_S=150    # a start pass: two bring-ups and two launches (processes, not a timing)
@@ -1303,6 +1322,7 @@ destination_post_matrix() {
 }
 
 permission_phase() {
+    PERMISSION_PHASE_WAIT=1
     local mode="$1" q="$2" p=alpha qname original
     [[ "${q}" != alpha ]] || p=bravo
     if [[ "${q}" == alpha ]]; then qname="${ALPHA}"; original="${A1}"; else qname="${BRAVO}"; original=dm; fi
@@ -1313,6 +1333,7 @@ permission_phase() {
     matrix_message "${mode}-prompt-own-follow" "${q}" "${DEST}" plain "${PROMPT_TS}" thread
     edit_input --arg who "${qname}" --arg dest "${original}" '(.personas[]|select(.name==$who)|.permission_prompts)=$dest'
     review_assign "${mode}-restore-destination"
+    PERMISSION_PHASE_WAIT=0
 }
 
 notice_phase() {
@@ -1634,7 +1655,7 @@ exit_observe() {
     # fields cross this boundary; rejected values retain their exact identity.
     local sanitize='
 import hashlib, json, re, sys
-commands = {"subagent", "main-agent", "receipt", "receipt-only", "stop", "receipt-mismatch", "submitted"}
+commands = {"subagent", "main-agent", "receipt", "receipt-only", "stop", "receipt-mismatch", "submitted", "ordinary-receipt", "ordinary-stop"}
 commands.update(f"{verb}-{n}" for verb in ("permission", "complete", "fallback") for n in (1, 2))
 vocabulary = dict(
     kind=set("accepted fixed submitted submission-blocked sent delivered refused reply-reminder noticed abandoned withdrawn released hold-withdrawn parked".split()),
@@ -1652,7 +1673,7 @@ def safe(value, field):
     if field in vocabulary:
         valid = valid and text in vocabulary[field]
     if field == "control":
-        valid = (text in commands - {"submitted", "receipt-mismatch"} or re.fullmatch(r"receipt:[a-f0-9]{64}", text)) and not re.search(r"(?:xox|xapp-)", text)
+        valid = (text in commands - {"submitted", "receipt-mismatch", "ordinary-receipt", "ordinary-stop"} or re.fullmatch(r"receipt:[a-f0-9]{64}", text)) and not re.search(r"(?:xox|xapp-)", text)
     if valid:
         return value
     data = text.encode("utf-8")

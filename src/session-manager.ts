@@ -421,6 +421,7 @@ import { REPLY_TOOL_PREALLOWED_LABEL } from './reply-reminder.ts'
 import type { DeliveryLifecycle, ReconnectInput } from './delivery-lifecycle.ts'
 import { deliveryTextWasRefused } from './delivery-engine.ts'
 import { createCoveredReconnect, isCoveredRow, buildCoveredRestartNotice, buildCoveredRecoveryUnconfirmedNotice } from './covered-delivery.ts'
+import type { CoveredReconnectRefusals } from './covered-reconnect-refusals.ts'
 import { decideGate, createDeliveryPolicyState, type DeliveryReading } from './delivery-policy.ts'
 import type {
   Client,
@@ -2655,6 +2656,20 @@ export const COLLISION_GET_SITE: OwnRowReadSite = Object.freeze({ site: 'spawnFo
  */
 let killFailureAlerts: KillFailureAlerts | undefined
 
+/** `failure` is already-redacted text (the caller's `describeThrownValue(err)`), never a raw caught error. */
+export function buildReconnectKillFailureHoldQueryFailedLog(key: string, failure: string): string {
+  return `[slack] reconnect persona=${key}: kill-failure hold query failed; held: ${failure}`
+}
+
+/** Match the engine's kill-failure hold at every reconnect mutation boundary. */
+function hasOpenKillFailureAlert(key: string): boolean {
+  try { return killFailureAlerts?.isOpen(key) === true }
+  catch (error) {
+    console.error(buildReconnectKillFailureHoldQueryFailedLog(key, describeThrownValue(error)))
+    return true
+  }
+}
+
 /** Install the kill-failure alerts (production: `main()`), or remove them with undefined. */
 export function setKillFailureAlerts(alerts: KillFailureAlerts | undefined): void {
   killFailureAlerts = alerts
@@ -3497,6 +3512,10 @@ export type NotConnectedNotice = (
 // Notice wording only. Sending/reconnect always reads capability fresh.
 const busySendNoticeCoverage = new Map<string, boolean>()
 const reconnectCovered = createCoveredReconnect()
+let coveredReconnectRefusals: CoveredReconnectRefusals | undefined
+
+/** Install the server's refusal tracker over its shared persona notice episodes. */
+export function setCoveredReconnectRefusals(value: CoveredReconnectRefusals | undefined): void { coveredReconnectRefusals = value }
 
 /**
  * Personas whose not-connected notice was raised in the current episode
@@ -3552,6 +3571,7 @@ export function stopExpiredCoveredReconnect(key: string): boolean {
   if (run.exhausted) return true
   const deadline = run.resumeAttempt.reconcileBy
   if (deadline === undefined || _now() < deadline || !life?.active(key)) return false
+  coveredReconnectRefusals?.clear(key, run, 'resume reconciliation expired')
   run.exhausted = true
   // Keep the exhausted run as a tombstone until teardown or a new conversation.
   // A stale request cannot complete a newer identity that arrived during resume.
@@ -3715,8 +3735,9 @@ type WaitEnd = Exclude<WaitReconnectOutcome, 'dead-session'> | WaitDeadSession
 /**
  * `waitForWaitingAndReconnectWithCause`'s answer: a `dead-session` with its
  * cause (`WaitDeadSession`), or any other outcome with, for `transient`,
- * whether the persona is latched or the server stops. `lastRead` is the row
- * state the wait's last read gave, absent when none answered.
+ * whether the persona is latched, the server stops or this reconnect's retry
+ * is disabled. `lastRead` is the row state the wait's last read gave, absent
+ * when none answered.
  */
 export type WaitReconnectResult =
   | (WaitDeadSession & { readonly lastRead?: LatchRowState })
@@ -3724,6 +3745,7 @@ export type WaitReconnectResult =
       readonly outcome: Exclude<WaitReconnectOutcome, 'dead-session'>
       readonly latched?: true
       readonly stopping?: true
+      readonly retryDisabled?: true
       readonly lastRead?: LatchRowState
     }
 
@@ -3826,7 +3848,7 @@ export type ReconnectResult =
        * ladder answers a `failed` result marked `stopping`.
        */
       stopping?: true
-      /** Covered capability/malformed-call fail-safe: do not arm automatic retries. */
+      /** This covered reconnect owner was retired; do not arm its automatic retry. */
       retryDisabled?: true
     }
 
@@ -3876,6 +3898,7 @@ export async function reconnectMcpWithCause(
     life?.defer(key)
     return { outcome: 'transient', latched: true }
   }
+  if (hasOpenKillFailureAlert(key)) return defer()
   if (isOwnRowOldLifeHeld(key)) {
     recordOwnRowWaiting(key)
     console.error(reconnectHeldLine(ref, personaInstanceId(key), armOldLifeHoldTimer(key)))
@@ -3887,11 +3910,12 @@ export async function reconnectMcpWithCause(
   if (life && !await life.recoverBeforeReconnect(key)) return defer()
   if (!personaEligibleNow(key)) return { outcome: 'transient' }
   if (personaLatchedNow(key)) { life?.defer(key); return { outcome: 'transient', latched: true } }
-  if (isOwnRowOldLifeHeld(key) || heldGateReadingOf(key) !== undefined || waitsOnKillFailedHold(key)) return defer()
+  if (isOwnRowOldLifeHeld(key) || heldGateReadingOf(key) !== undefined || waitsOnKillFailedHold(key) || hasOpenKillFailureAlert(key)) return defer()
   const read = await readPersonaOwnRow(key, { site: 'reconnect', what: 'fresh get' })
   if (read.kind === OWN_ROW_READ_SKIPPED) return { outcome: 'transient' }
   if (read.kind === OWN_ROW_READ_ABSENT) { clearInput(); life?.clearDeferred(key); return { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_ABSENT } }
   if (read.kind !== OWN_ROW_READ_ROW || read.latched) return defer()
+  if (hasOpenKillFailureAlert(key)) return defer()
   const row = read.row
   if ((routeRequest && (routeRequest.session !== row.session_id || !isCoveredRow(row))) ||
       (pendingRun && (pendingRun.session !== row.session_id || !isCoveredRow(row)))) {
@@ -3923,6 +3947,7 @@ export async function reconnectMcpWithCause(
   }
   if (life && !await life.recoverBeforeReconnect(key)) return defer()
   if (!personaEligibleNow(key)) return { outcome: 'transient' }
+  if (hasOpenKillFailureAlert(key)) return defer()
   if (AGENT_DIRECTOR_DEAD_STATES.has(row.state) && !routeRequest && !pendingRun) { clearInput(); life?.clearDeferred(key); return { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_NOT_INTERACTIVE } }
   if (isCoveredRow(row)) {
     clearInput()
@@ -3930,7 +3955,7 @@ export async function reconnectMcpWithCause(
     const reconnectRun = life?.beginCoveredReconnect(key, row.session_id)
     let release = life?.acquire(key, 'reconnect'), coveredState = row.state
     if (life && !release) return defer()
-    const ready = () => personaEligibleNow(key) && (!reconnectRun || life?.coveredReconnectRun(key) === reconnectRun) && (!routeRequest || life?.coveredReconnect(key) === routeRequest) && !personaLatchedNow(key) && !isOwnRowOldLifeHeld(key) && heldGateReadingOf(key) === undefined && !waitsOnKillFailedHold(key) && (!life || (life.active(key) && (life.owner(key) === 'reconnect' || (life.owner(key) === 'free' && AGENT_DIRECTOR_DEAD_STATES.has(coveredState)))))
+    const ready = () => personaEligibleNow(key) && (!reconnectRun || life?.coveredReconnectRun(key) === reconnectRun) && (!routeRequest || life?.coveredReconnect(key) === routeRequest) && !personaLatchedNow(key) && !isOwnRowOldLifeHeld(key) && heldGateReadingOf(key) === undefined && !waitsOnKillFailedHold(key) && !hasOpenKillFailureAlert(key) && (!life || (life.active(key) && (life.owner(key) === 'reconnect' || (life.owner(key) === 'free' && AGENT_DIRECTOR_DEAD_STATES.has(coveredState)))))
     const finish = () => {
       if (routeRequest) life?.finishCoveredReconnect(key, routeRequest)
       if (reconnectRun) life?.finishCoveredReconnectRun(key, reconnectRun)
@@ -3967,9 +3992,19 @@ export async function reconnectMcpWithCause(
       if (life && life.coveredReconnectRun(key) !== reconnectRun) return { outcome: 'transient', retryDisabled: true }
       return defer()
     }
+    let pauseRefusalObserved = false
     try {
       if (isNoTranscriptResumeError(reconnectRun?.resumeRefused)) return await reuse(reconnectRun.resumeRefused)
       const answer = await reconnectCovered({ key, row, client, continuation: reconnectRun, now: _now,
+        onPauseRefused: cause => {
+          if (!reconnectRun || !coveredReconnectRefusals || !ready()) return
+          reconnectRun.retryDelayMs = coveredReconnectRefusals.noteRefused(key, reconnectRun, cause)
+          pauseRefusalObserved = true
+        },
+        onPauseAccepted: () => {
+          pauseRefusalObserved = false
+          if (reconnectRun && ready()) coveredReconnectRefusals?.clear(key, reconnectRun, 'conditional pause completed')
+        },
         definiteResumeFailure: isNoTranscriptResumeError,
         connection: () => getSessionByPersona(key),
         ready,
@@ -4011,12 +4046,12 @@ export async function reconnectMcpWithCause(
       }
       // Covered errors never count as death evidence. A subsequent row read
       // alone permits the caller's existing recovery policy to run.
-      console.error(`[slack] covered reconnect persona=${key}: ${describeAdFailureForLog(error)}`)
+      if (!pauseRefusalObserved) console.error(`[slack] covered reconnect persona=${key}: ${describeAdFailureForLog(error)}`)
       return defer()
     } finally { release?.() }
   }
   if (row.state !== 'waiting' || row.relay_mode !== 'on') return defer()
-  const reading: DeliveryReading = { row: row.state, relay: true, marker: row.labels?.tag_prompt === '1', mcp: false, up: true, latched: personaLatchedNow(key), held: isOwnRowOldLifeHeld(key) || heldGateReadingOf(key) !== undefined || waitsOnKillFailedHold(key), readable: true, receipts: [], relaunch: false, session: row.session_id, gate: life?.owner(key) ?? 'free', offset: 0, records: [] }
+  const reading: DeliveryReading = { row: row.state, relay: true, marker: row.labels?.tag_prompt === '1', mcp: false, up: true, latched: personaLatchedNow(key), held: isOwnRowOldLifeHeld(key) || heldGateReadingOf(key) !== undefined || waitsOnKillFailedHold(key) || hasOpenKillFailureAlert(key), readable: true, receipts: [], relaunch: false, session: row.session_id, gate: life?.owner(key) ?? 'free', offset: 0, records: [] }
   const gateChoice = decideGate({ p: { accepted: [], fixed: [], sent: [], refused: [], delivered: [] }, e: createDeliveryPolicyState(), r: reading, g: { owner: life?.owner(key) ?? 'free', stage: 'none', deferred: true, due: true }, writer: { kind: 'none' }, compact: 'none' })
   if (gateChoice !== 'runReconnect') return defer()
   const release = life?.acquire(key, 'reconnect')
@@ -4038,7 +4073,7 @@ export async function reconnectMcpWithCause(
         isCoveredRow(textRow.row) ||
         textRow.row.session_id !== row.session_id || textRow.row.launch_started_at !== row.launch_started_at ||
         textRow.row.state !== 'waiting' || personaLatchedNow(key) ||
-        isOwnRowOldLifeHeld(key) || heldGateReadingOf(key) !== undefined || waitsOnKillFailedHold(key) ||
+        isOwnRowOldLifeHeld(key) || heldGateReadingOf(key) !== undefined || waitsOnKillFailedHold(key) || hasOpenKillFailureAlert(key) ||
         (life && (!life.active(key) || life.inputHeld(key) || life.owner(key) !== 'reconnect'))) return defer()
     if (!input) {
       if (holds) {
@@ -4061,7 +4096,7 @@ export async function reconnectMcpWithCause(
       else await new Promise(resolve => setTimeout(resolve, ENTER_DELAY_MS))
     }
     if (life && (!life.active(key) || life.owner(key) !== 'reconnect')) return { outcome: 'transient' }
-    if (personaLatchedNow(key) || isOwnRowOldLifeHeld(key)) return defer()
+    if (personaLatchedNow(key) || isOwnRowOldLifeHeld(key) || hasOpenKillFailureAlert(key)) return defer()
     const enterRow = await readPersonaOwnRow(key, { site: 'reconnect', what: 'before Enter' })
     if (enterRow.kind === OWN_ROW_READ_SKIPPED) return { outcome: 'transient' }
     // the final read is awaited; a teardown, shutdown or
@@ -4070,7 +4105,7 @@ export async function reconnectMcpWithCause(
         isCoveredRow(enterRow.row) ||
         enterRow.row.session_id !== row.session_id || enterRow.row.launch_started_at !== row.launch_started_at ||
         enterRow.row.state !== 'waiting' || personaLatchedNow(key) ||
-        isOwnRowOldLifeHeld(key) || heldGateReadingOf(key) !== undefined || waitsOnKillFailedHold(key) ||
+        isOwnRowOldLifeHeld(key) || heldGateReadingOf(key) !== undefined || waitsOnKillFailedHold(key) || hasOpenKillFailureAlert(key) ||
         (life && (!life.active(key) || life.inputHeld(key) || life.owner(key) !== 'reconnect' || getInput() !== input))) return defer()
     if (!saveStep('enter-intent')) return holdSubmissionInput(key, unknownInputFacts())
     await withOutageDetection(key, undefined, 'send-keys', client => client.sendKeys({ instance_id: personaInstanceId(key), key: 'Enter' }))
@@ -4394,6 +4429,8 @@ interface WorkingRowWait {
    * nothing.
    */
   stopping?: true
+  /** The reconnect retired its automatic retry owner; preserve that outcome through the wait. */
+  retryDisabled?: true
   /**
    * the row state the wait's last `status` read gave (no row
    * for `ErrSpawnNotFound`), for a CONFLICT at the resume or spawn the ladder
@@ -6357,7 +6394,12 @@ export async function waitForWaitingAndReconnectWithCause(
     if (typeof end !== 'string') return { ...end, ...lastRead }
     if (end !== 'transient') return { outcome: end, ...lastRead }
     if (wait.stopping) return { outcome: end, stopping: true, ...lastRead }
-    return wait.latched ? { outcome: end, latched: true, ...lastRead } : { outcome: end, ...lastRead }
+    return {
+      outcome: end,
+      ...(wait.latched ? { latched: true } : {}),
+      ...(wait.retryDisabled ? { retryDisabled: true } : {}),
+      ...lastRead,
+    }
   } finally {
     if (workingRowWaits.get(key) === wait) workingRowWaits.delete(key)
   }
@@ -6368,7 +6410,7 @@ export async function waitForWaitingAndReconnectWithCause(
  * `lastRead`, the waiting row state the wait read just before, answering
  * its outcome unchanged, a
  * `dead-session` with the reconnect's cause, and noting on
- * `wait` a `transient` one's latch or stop.
+ * `wait` a `transient` one's latch, stop or disabled retry.
  */
 async function reconnectInWait(key: string, ref: string, wait: WorkingRowWait, lastRead: LatchRowState): Promise<WaitEnd> {
   const result = await reconnectMcpWithCause(key, lastRead, ref)
@@ -6376,6 +6418,7 @@ async function reconnectInWait(key: string, ref: string, wait: WorkingRowWait, l
   if (result.outcome === 'transient') {
     if (result.latched) wait.latched = true
     if (result.stopping) wait.stopping = true
+    if (result.retryDisabled) wait.retryDisabled = true
   }
   return result.outcome
 }
@@ -6607,6 +6650,9 @@ export const SPAWN_ACTION_FRESH_RETIRED = 'fresh-retired'
 /** A reconnect deferred by is owned by its per-persona deferred-reconnect timer. */
 export const SPAWN_ACTION_RETRYING = 'retrying'
 
+/** This reconnect attempt has no automatic retry owner; another recovery policy may own the persona. */
+export const SPAWN_ACTION_RECONNECT_DISABLED = 'reconnect-disabled'
+
 /** `sequence-waiting` held back by a live-row sequence. */
 export const SEQUENCE_WAITING_CAUSE_LIVE_ROW_SEQUENCE = 'live-row-sequence'
 /** `sequence-waiting` held back by an old-life hold or its wait. */
@@ -6639,6 +6685,12 @@ export interface SpawnPersonaResult {
      * this outcome was reported as `reconnected` (counting unchanged).
      */
     | 'not-reconnected'
+    /**
+     * A transient reconnect retired its automatic retry owner. Counted under
+     * not reconnected at startup, but never as a launch success or failure.
+     * `launchSession` answers 'skipped', without arming a competing retry.
+     */
+    | typeof SPAWN_ACTION_RECONNECT_DISABLED
     | 'no-op'
     | 'failed'
     | 'fresh-after-amnesia'
@@ -11618,7 +11670,7 @@ function retryingWhenArmed(result: SpawnPersonaResult, attempt: AttemptView): Sp
 }
 
 /** What the ladder answered for a `transient` reconnect (`transientReconnectResult`). */
-export type TransientReconnectAnswer = 'latched' | typeof SPAWN_ACTION_RETRYING | 'stopping'
+export type TransientReconnectAnswer = 'latched' | typeof SPAWN_ACTION_RETRYING | typeof SPAWN_ACTION_RECONNECT_DISABLED | 'stopping'
 
 /**
  * The ladder's one line for a `transient` reconnect at its `waiting` or
@@ -11630,7 +11682,9 @@ export function transientReconnectLine(ref: string, state: string, answer: Trans
       ? 'the persona is latched — answering latched'
       : answer === 'stopping'
         ? 'a version re-check decided that the server stops — answering failed, marked stopping'
-        : 'answering retrying; the per-persona deferred-reconnect timer owns its retry'
+        : answer === SPAWN_ACTION_RECONNECT_DISABLED
+          ? 'answering reconnect-disabled; automatic retries for this reconnect attempt are disabled'
+          : 'answering retrying; the per-persona deferred-reconnect timer owns its retry'
   return `[slack] spawnForPersona: the reconnect for ${ref} (state=${state}) was transient: nothing was typed; ${what}; no spawn-failure notice, no spawn-failed entry, nothing counted`
 }
 
@@ -11640,6 +11694,7 @@ export function transientReconnectLine(ref: string, state: string, answer: Trans
  * `stopping` when a version re-check decided the stop;
  * `latched` when the reconnect latched the persona or found it latched, or
  * the latched query (`personaLatchedNow`) answers it latched;
+ * `reconnect-disabled` when this reconnect's automatic retry was retired;
  * otherwise `retrying` (which `launchSession` answers as
  * `'refused'` and the restart path never counts). No spawn-failure notice,
  * no `spawn-failed` entry, nothing counted,
@@ -11649,7 +11704,7 @@ function transientReconnectResult(
   key: string,
   ref: string,
   state: string,
-  transient: { latched?: true; stopping?: true },
+  transient: { latched?: true; stopping?: true; retryDisabled?: true },
 ): SpawnPersonaResult {
   // Recovery can discover uncertain queued input before the reconnect itself
   // runs. Its old transient line's "nothing was typed" claim is then false.
@@ -11661,6 +11716,10 @@ function transientReconnectResult(
   if (transient.latched || personaLatchedNow(key)) {
     if (!held) console.error(transientReconnectLine(ref, state, 'latched'))
     return { key, action: 'latched' }
+  }
+  if (transient.retryDisabled) {
+    if (!held) console.error(transientReconnectLine(ref, state, SPAWN_ACTION_RECONNECT_DISABLED))
+    return { key, action: SPAWN_ACTION_RECONNECT_DISABLED }
   }
   if (!held) console.error(transientReconnectLine(ref, state, SPAWN_ACTION_RETRYING))
   return { key, action: SPAWN_ACTION_RETRYING }
@@ -12042,7 +12101,7 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
     // findMissing sweep's) types nothing and counts nothing. A `status`
     // error in the wait never gets here.
     if (outcome === 'input-unconfirmed') return { key, action: SPAWN_ACTION_RETRYING }
-    if (outcome === 'transient') return transientReconnectResult(key, ref, state, waited.latched ? { latched: true } : {})
+    if (outcome === 'transient') return transientReconnectResult(key, ref, state, waited)
     return { key, action: 'reconnected' }
   }
 
@@ -16205,13 +16264,13 @@ export interface StartupSessionManagerResult {
   /**
    * Launches that left the persona's session running: `spawned`,
    * `fresh-retired`, `resumed`, `reconnected`, `not-reconnected`, `no-op`
-   * and the two amnesia results. Never a `latched`, `retrying`,
-   * `sequence-waiting` or `held` launch.
+   * and the two amnesia results. Never a `reconnect-disabled`, `latched`,
+   * `retrying`, `sequence-waiting` or `held` launch.
    */
   succeeded: number
   /**
-   * Failed launches (`failed`), and launches that threw. Never a `latched`,
-   * `retrying`, `sequence-waiting` or `held` launch.
+   * Failed launches (`failed`), and launches that threw. Never a
+   * `reconnect-disabled`, `latched`, `retrying`, `sequence-waiting` or `held` launch.
    */
   failed: number
   /**
@@ -16221,7 +16280,7 @@ export interface StartupSessionManagerResult {
    * from its own retry, outside the pool.
    */
   notBroughtUp: number
-  /** honest per-outcome breakdown of the succeeded personas. */
+  /** Per-outcome counts; notReconnected also includes uncounted reconnect-disabled results. */
   resumed: number
   /**
    * Clean fresh spawns (no prior row / no resume attempted). A retired key's
@@ -16239,9 +16298,9 @@ export interface StartupSessionManagerResult {
   /** `/mcp reconnect` typed into a live session. */
   reconnected: number
   /**
-   * `not-reconnected` launches — the session runs, but the wait for
-   * its `working` row ended with nothing typed. Counted in `succeeded` too,
-   * as when they were reported as reconnected.
+   * `not-reconnected` launches (a live session left without reconnect after
+   * its working-row wait), plus `reconnect-disabled` launches. Only the former
+   * count in `succeeded`, as when they were reported as reconnected.
    */
   notReconnected: number
   noop: number
@@ -16379,6 +16438,8 @@ export function startLaunchNotStartedForShutdownLine(ref: string): string {
  * have their own (`fresh-retired` in `succeeded` too, never `freshSpawned`;
  * the other four in neither `succeeded` nor `failed`). A `deferred` launch is
  * counted under `notBroughtUp`, as the bring-up controller's `retrying` is.
+ * A `reconnect-disabled` launch is counted under `notReconnected`, in neither
+ * `succeeded` nor `failed`.
  * The one summary line is `startupSummaryLine`'s.
  *
  * Per-persona launch failures are logged and recorded in startup-errors.log
@@ -16432,6 +16493,9 @@ export async function startupSessionManager(
       case 'not-reconnected':
         notReconnected++
         succeeded++
+        break
+      case SPAWN_ACTION_RECONNECT_DISABLED:
+        notReconnected++
         break
       case 'fresh-after-amnesia':
         freshAfterAmnesia++
@@ -16723,7 +16787,8 @@ function createLaunchPool(
  * nothing more was launched, and the latch stops its retry timer), for
  * `held` (the persona is held on `ErrInvalidFlags`,
  * or held at this launch; nothing more was launched, and the hold stops its
- * retry timer) and for a `failed`
+ * retry timer), for `reconnect-disabled` (this reconnect's retry owner was
+ * retired, so no success, failure or competing retry is recorded), and for a `failed`
  * marked `stopping` (the version re-check of a resume or of the launch wait's
  * evidence read decided the stop), which
  * count toward no failure or cap, and `'refused'` for `retrying` (
@@ -16755,9 +16820,9 @@ export async function launchSession(
   if (!isSupportedPersona(persona) || !personaEligibleNow(key)) return 'skipped'
   const result = await spawnForPersona(persona, config, false, undefined, options?.deadEvidence)
   if (!personaEligibleNow(key)) return 'skipped'
-  // a latched or held persona records nothing; the latch or
-  // the hold stops its retry timer.
-  if (result.action === 'deferred' || result.action === 'latched' || result.action === 'held' || result.stopping) {
+  // A latched or held persona, or a retired reconnect attempt, records
+  // nothing and cannot rearm a competing retry timer.
+  if (result.action === 'deferred' || result.action === 'latched' || result.action === 'held' || result.action === SPAWN_ACTION_RECONNECT_DISABLED || result.stopping) {
     return 'skipped'
   }
   // inside the latch re-check's run of the restart

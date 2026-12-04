@@ -44,11 +44,15 @@
  * `destinationSettingFrom`) in the same step as the destination it names, so
  * it names the setting that destination came from.
  *
- * A failed open or post is returned, never thrown, with the step that failed
- * and the Slack error code (`classifySlackError`), so a caller can log it,
- * trail it, or hold and retry it. The thrown value is returned for the
- * caller's token-safe description only (`describeDestinationFailure`,
- * `describeDestinationFailureCause`); it is never logged here.
+ * A failed open or definite post refusal is returned, never thrown, with
+ * its step and the existing `classifySlackError` code; log/trail callers
+ * apply `safeFailureCode` as before. The shared write classifier decides
+ * only whether a rejected post is definite or unknown. Transport/HTTP
+ * uncertainty returns `unknown`, not a confirmed failure: server notices
+ * consume it once, while permission prompts deliberately rederive it (A2).
+ * Notice tracking retains the original place with no ts, without calling
+ * the options' confirmed-post callback. The thrown value is returned only
+ * for the caller's token-safe describer; it is never logged here.
  *
  * Dry run never reaches this module: the notifier's dry-run
  * branch returns first and the permission poller does not run.
@@ -64,7 +68,7 @@ import type { WebClient } from '@slack/web-api'
 import { DM_DESTINATION, type Persona, type ServerSettings } from './config.ts'
 import { renderPersonaRef } from './persona-identity.ts'
 import { describeSlackCallFailure, describeThrownValue, isSafeIdentifier } from './persona-connection-errors.ts'
-import { ownPostAnswerOfError, ownPostAnswerOfPost, type OwnPostObserver, type OwnPostStart, type OwnPostSurface } from './own-post.ts'
+import { classifySlackWriteFailure, ownPostAnswerOfError, ownPostAnswerOfPost, type OwnPostObserver, type OwnPostStart, type OwnPostSurface } from './own-post.ts'
 import { SYSTEM_PERSONA_CONNECTION_CLOCK, type PersonaConnectionClock } from './persona-connections.ts'
 import { SERVER_POST_EVENT_TYPE } from './server-post.ts'
 
@@ -156,12 +160,22 @@ export interface DestinationPosted {
   ts: string | undefined
 }
 
+/** The call ended without proving whether Slack created the message. */
+export interface DestinationUnknown {
+  outcome: 'unknown'
+  step: 'chat.postMessage'
+  code: 'outcome_unknown'
+  channelId: string
+  error?: unknown
+}
+
 /** The outcome of one post to a persona's destination. */
 export type DestinationPostResult =
   | DestinationPosted
   | { outcome: 'cancelled' }
   | DestinationRefused
   | DestinationFailure
+  | DestinationUnknown
 
 /**
  * What one post is, for its confirmed success. A post with no `surface` is
@@ -177,7 +191,7 @@ export interface DestinationPostOptions {
   onPosted?(posted: DestinationPosted): void
 }
 
-/** The actual post identity and client, retained independently of later routing changes. */
+/** Original post place/client, retained even for terminal notice uncertainty without a ts. */
 export interface DestinationPostedMessage {
   client: DestinationSlackClient
   channelId: string
@@ -193,6 +207,8 @@ export interface DestinationPostedMessage {
 export interface DestinationMessageTracking {
   signal: AbortSignal
   canPost(): boolean
+  /** Terminal notice tracking, including an unknown attempt with ts undefined;
+   * unlike DestinationPostOptions.onPosted, this is not proof of success. */
   onPosted(post: DestinationPostedMessage): void
   onPostFailed?(): void
 }
@@ -535,6 +551,16 @@ export function createPersonaDestinations(deps: PersonaDestinationsDeps): Person
         try {
           deps.ownPosts?.end(op?.operation, ownPostAnswerOfError(err))
         } catch { /* join bookkeeping cannot turn a post into a failure */ }
+      }
+      const failure = classifySlackWriteFailure(err)
+      if (failure.kind === 'unknown') {
+        // Retain the original place like a terminal notice without a ts.
+        // onPosted in options is different: it confirms a prompt, and must
+        // not run for an unknown attempt (A2 may derive that prompt again).
+        const ownPost = options?.surface !== undefined && deps.ownPosts
+          ? { key: persona.key, surface: options.surface, observer: deps.ownPosts } : undefined
+        try { message.tracking?.onPosted({ client, channelId, ts: undefined, ...(ownPost ? { ownPost } : {}) }) } catch { /* tracking cannot change uncertainty */ }
+        return { outcome: 'unknown', step: 'chat.postMessage', code: 'outcome_unknown', channelId, error: err }
       }
       const code = classifySlackError(err)
       if (used && code === CHANNEL_NOT_FOUND_ERROR && dmCache.get(persona.key) === used) dmCache.delete(persona.key)

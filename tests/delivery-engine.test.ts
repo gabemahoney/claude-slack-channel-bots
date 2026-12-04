@@ -2569,6 +2569,50 @@ const busyHarnesses: BusyHarness[] = []
 afterEach(async () => { for (const h of busyHarnesses.splice(0)) await h.cleanup() })
 async function busy(options: Parameters<typeof makeBusyHarness>[0] = {}) { const h = await makeBusyHarness(options); busyHarnesses.push(h); return h }
 
+describe('b.1w4 deferred covered reconnect ownership', () => {
+  // Port the Bug artifact's two :613 gaps and both retry-owner controls.
+  // The parked engine may keep running or yield to the lifecycle timer.
+  test.each(['no open head', 'ready engine'] as const)('%s: a deferred covered reconnect still has an owner that retries', async parked => {
+    const retries: Array<{ key: string; at: number; owner: string; deferred: { due: boolean } | undefined }> = []
+    let h!: EngineHarness
+    h = await harness({ reconnect: async (key, _client, beforeCall) => {
+      beforeCall()
+      retries.push({ key, at: h.clock.now(), owner: h.lifecycle.owner(key), deferred: h.lifecycle.deferred(key) })
+    } })
+    h.p().row.busy_send = 'covered'; h.p().connected = false
+    if (parked !== 'no open head') await h.accept('released reply')
+    h.engine.wake('alpha'); await h.tick()
+    expect(retries).toEqual([])
+    if (parked === 'no open head') expect(h.engine.running('alpha')).toBe(false)
+    h.lifecycle.defer('alpha')
+    expect(h.lifecycle.deferred('alpha')).toEqual({ due: false })
+    await h.advance(NOT_NOW_RETRY_MS[0] + DELIVERY_ROW_POLL_MS * 2)
+    expect(h.errors).toEqual([])
+    expect(h.queue.openCount('alpha')).toBe(parked === 'no open head' ? 0 : 1)
+    expect(h.keyCalls()).toEqual([])
+    expect(retries.length).toBeGreaterThanOrEqual(1)
+    expect(retries.every(retry => retry.key === 'alpha' && retry.at >= NOT_NOW_RETRY_MS[0])).toBe(true)
+    expect(retries.map(({ owner, deferred }) => ({ owner, deferred })))
+      .toEqual(retries.map(() => ({ owner: 'free', deferred: { due: false } })))
+    // Engine and timer may hand over ownership, but never run the same retry twice.
+    expect(new Set(retries.map(retry => retry.at)).size).toBe(retries.length)
+  })
+
+  test('an input-held control draft still suppresses both reconnect owners', async () => {
+    const h = await harness()
+    h.p().row.busy_send = 'covered'; h.p().connected = false
+    await h.accept('released reply')
+    h.lifecycle.holdInput('alpha')
+    h.engine.wake('alpha'); await h.tick()
+    h.lifecycle.defer('alpha')
+    await h.advance(NOT_NOW_RETRY_MS[0] + DELIVERY_ROW_POLL_MS * 2)
+    expect(h.calls.filter(call => call.verb === 'reconnect')).toEqual([])
+    expect(h.keyCalls()).toEqual([])
+    expect(h.queue.openCount('alpha')).toBe(1)
+    expect(h.errors).toEqual([])
+  })
+})
+
 describe('b.r6d covered factory custody', () => {
   test('b.6hj connected route_unavailable retries after releasing delivery ownership, then never pause-loops that identity', async () => {
     let h!: EngineHarness, reconnects = 0

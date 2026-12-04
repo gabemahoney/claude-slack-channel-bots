@@ -6,7 +6,8 @@ import type { GetResult, SendKeysParams, SendKeysResult } from 'agent-director'
 import { createHash } from 'node:crypto'
 import type { BusySendClient, BusyDeliveryResult, BusyDeliveryLookup, CantSendDetails } from './ad-busy-send-types.ts'
 import type { DeliveryQueue, QueueItem, SubmittedRecord } from './delivery-queue.ts'
-import { AD_ERROR_CLASS_LAUNCH_FAILURE, cantSendDetailsOf, classifyAdError, isInvalidFlagsError, notPausableCauseOf } from './ad-error-class.ts'
+import { AD_ERROR_CLASS_LAUNCH_FAILURE, cantSendDetailsOf, classifyAdError, isAdErrorInstance, isInvalidFlagsError, notPausableCauseOf } from './ad-error-class.ts'
+import { ErrSpawnNotPausable } from './agent-director-errors.ts'
 import type { CoveredReconnectRun } from './delivery-lifecycle.ts'
 import { COVERED_RECONNECT_RECONCILE_MS, NOT_NOW_RETRY_MS } from './delivery-constants.ts'
 import { meetsAdFeatureVersion } from './ad-version-gate.ts'
@@ -325,6 +326,8 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
     definiteResumeFailure?(error: unknown): boolean
     connection?(): { connected: boolean } | undefined
     pause(): Promise<unknown>; resume(): Promise<unknown>; ready(): boolean
+    onPauseRefused?(cause: string): void
+    onPauseAccepted?(): void
     log(reason: string): void; notify(text: string): void
   }): Promise<CoveredReconnectAction> => {
     if (!isCoveredRow(input.row)) { states.delete(input.key); return 'legacy' }
@@ -364,18 +367,25 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
     }
     if (!continuation.resumePending) {
       continuation.priorConnection = input.connection?.()
-      try { await input.pause(); continuation.resumePending = true }
+      try {
+        await input.pause()
+        if (!ready()) return 'deferred'
+        input.onPauseAccepted?.()
+        continuation.resumePending = true
+      }
       catch (error) {
         if (!ready()) return 'deferred'
         if (isInvalidFlagsError(error)) { current.disabled = true; input.log('CSCB bug: malformed covered pause; retry disabled'); return announce() }
         const cause = notPausableCauseOf(error)
+        if (isAdErrorInstance(error, ErrSpawnNotPausable)) input.onPauseRefused?.(cause ?? 'unknown')
         if (cause === 'not_waiting' || cause === 'turn_pending') return 'deferred'
         if (!cause) throw error
         row = await input.readRow()
         if (!row || !ready()) return 'deferred'
         if (cause === 'agent_not_covered') return !isCoveredRow(row) ? 'legacy' : announce()
-        // pause_in_progress/pause_uncertain: only the row can prove completion.
+        // pause_in_progress/pause_uncertain/exit_uncertain: only the row can prove completion.
         if (row.session_id !== session || !['ended', 'missing'].includes(row.state)) return 'deferred'
+        input.onPauseAccepted?.()
         continuation.resumePending = true
       }
     }

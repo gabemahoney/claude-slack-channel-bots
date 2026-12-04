@@ -14,6 +14,7 @@
 
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import ts from 'typescript'
 
 // ---------------------------------------------------------------------------
 // The lexer behind stripComments, maskLiterals and the bracket scanners
@@ -251,11 +252,12 @@ export function onlyCallArguments(code: string, name: string): string {
 
 /**
  * `list` split at its top-level commas (none inside brackets or literals),
- * each part trimmed with its whitespace collapsed to single spaces; empty
+ * each part trimmed with its whitespace collapsed to single spaces (unless
+ * `preserveWhitespace` is set for shell-source literals); empty
  * parts (a trailing comma) are dropped. Use it on call arguments or on an
  * object literal's body.
  */
-export function splitTopLevel(list: string): string[] {
+export function splitTopLevel(list: string, preserveWhitespace = false): string[] {
   const parts: string[] = []
   let depth = 0
   let from = 0
@@ -274,7 +276,7 @@ export function splitTopLevel(list: string): string[] {
     }
   }
   parts.push(list.slice(from))
-  return parts.map((p) => p.replace(/\s+/g, ' ').trim()).filter((p) => p !== '')
+  return parts.map((p) => (preserveWhitespace ? p : p.replace(/\s+/g, ' ')).trim()).filter((p) => p !== '')
 }
 
 /**
@@ -609,3 +611,450 @@ export const SOURCE_WORD_RULES: ReadonlyArray<readonly [SourceWordRule, RegExp]>
   ['raw-tmux-subcommand', /kill-session|has-session|start-server/g],
   ['removed-identifier', wholeWord(REMOVED_IDENTIFIERS)],
 ]
+
+/** A string or template literal (a template without a nested backtick). */
+const SCRIPT_LITERAL = /'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`/g
+
+/** A shell command word naming tmux or agent-director: the bare name or an absolute path ending in it. */
+const TMUX_OR_AD_WORD = /^(?:\/\S*\/)?(?:tmux|agent-director)$/
+
+interface ShellToken {
+  readonly value: string
+  readonly raw: string
+  readonly redirection?: boolean
+}
+
+/** Decode source escapes once, before shell lexing. Interpolations are opaque words;
+ * keep all static spans and their shell quote context, without scanning JS as shell. */
+export function sourceShellLiteral(source: string, at = 0): { text: string; leading: string; whole: boolean; end: number } | undefined {
+  const end = skipLiteral(source, at)
+  if (end === at) return undefined
+  const file = ts.createSourceFile('shell.ts', `(${source.slice(at, end)})`, ts.ScriptTarget.Latest, true)
+  const statement = file.statements[0]
+  if (!statement || !ts.isExpressionStatement(statement) || !ts.isParenthesizedExpression(statement.expression)) return undefined
+  const node = statement.expression.expression
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+    return { text: node.text, leading: node.text, whole: true, end }
+  }
+  if (!ts.isTemplateExpression(node)) return undefined
+  const text = node.head.text + node.templateSpans.map(span =>
+    (ts.isIdentifier(span.expression) ? '${' + span.expression.text + '}' : '__interpolation__') + span.literal.text).join('')
+  return { text, leading: node.head.text, whole: false, end }
+}
+
+/** Split env's argument string into argv: punctuation and substitutions are data.
+ * Only a resulting shell -c command gives an argument shell-script semantics. */
+function envSplitArguments(text: string): ShellToken[] {
+  const tokens: ShellToken[] = []
+  let raw = ''
+  let value = ''
+  let quote = ''
+  const token = (): void => {
+    if (raw) tokens.push({ raw, value })
+    raw = ''; value = ''
+  }
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    if (ch === '\\' && quote !== "'") {
+      raw += ch
+      if (text[i + 1] !== undefined) { raw += text[++i]!; value += text[i]! }
+    } else if (quote) {
+      raw += ch
+      if (ch === quote) quote = ''
+      else value += ch
+    } else if (ch === "'" || ch === '"') {
+      quote = ch; raw += ch
+    } else if (/\s/.test(ch)) token()
+    else { raw += ch; value += ch }
+  }
+  token()
+  return tokens
+}
+
+/** Trailing : requires an operand; ? permits an attached operand only. Include
+ * flags too, since they make long prefixes ambiguous. Tables checked against
+ * util-linux 2.37.2, coreutils 8.32 (env 9.5 adds argv0), findutils 4.8.0,
+ * sudo 1.9.9 src/parse_args.c and GNU time's upstream src/time.c. */
+const SU_LONG_OPTIONS = 'preserve-environment whitelist-environment: group: supp-group: login command: session-command: fast shell: pty help version'
+const WRAPPER_OPTIONS: Readonly<Record<string, readonly [string, string]>> = {
+  nohup: ['', 'help version'],
+  env: ['uCaS', 'ignore-environment null unset: chdir: argv0: split-string: block-signal? default-signal? ignore-signal? list-signal-handling debug help version'],
+  sudo: ['aughpCDTRtrUc', 'background preserve-env? edit set-home login remove-timestamp list preserve-groups shell other-user: validate askpass auth-type: bell close-from: login-class: chdir: group: help host: reset-timestamp non-interactive prompt: chroot: role: stdin command-timeout: type: user: version'],
+  command: ['', ''],
+  exec: ['a', ''],
+  time: ['fo', 'append format: output-file: portability quiet verbose help version'],
+  nice: ['n', 'adjustment: help version'],
+  timeout: ['sk', 'signal: kill-after: preserve-status foreground verbose help version'],
+  setsid: ['', 'ctty fork wait help version'],
+  stdbuf: ['ioe', 'input: output: error: help version'],
+  xargs: ['adEILnPs', 'null arg-file: delimiter: eof? replace? max-lines? max-args: max-procs: max-chars: process-slot-var: open-tty interactive no-run-if-empty show-limits verbose exit help version'],
+  builtin: ['', ''],
+  doas: ['auC', ''],
+  ionice: ['cnpPu', 'class: classdata: pid: pgid: uid: ignore help version'],
+  chrt: ['TPD', 'batch deadline fifo idle other rr reset-on-fork sched-runtime: sched-period: sched-deadline: all-tasks max pid verbose help version'],
+  taskset: ['', 'all-tasks pid cpu-list help version'],
+  flock: ['wE', 'shared exclusive unlock nonblocking nb timeout: wait: conflict-exit-code: close no-fork verbose help version'],
+  runuser: ['uwgGcs', 'user: ' + SU_LONG_OPTIONS],
+  su: ['wgGcs', SU_LONG_OPTIONS],
+}
+
+/** Exact names win, otherwise getopt requires a unique prefix. */
+function wrapperLongOption(wrapper: string, prefix: string): string | undefined {
+  const options = WRAPPER_OPTIONS[wrapper]![1].split(' ').filter(Boolean)
+  const name = (option: string): string => option.replace(/[:?]$/, '')
+  const exact = options.find(option => name(option) === prefix)
+  if (exact !== undefined) return exact
+  const matches = options.filter(option => name(option).startsWith(prefix))
+  return prefix && matches.length === 1 ? matches[0] : undefined
+}
+
+interface WrapperResult {
+  next: number
+  split?: ShellToken[]
+  script?: string
+}
+
+interface WrapperOption {
+  name: string
+  argument?: string
+}
+
+const WRAPPER_SHORT_FLAGS: Readonly<Record<string, string>> = {
+  ionice: 'cnpPtuhV', chrt: 'bdfiorRTPDampvhV', taskset: 'apchV',
+  flock: 'sexnoFuwEhV?', su: 'cwgGflmpPshV', runuser: 'ucwgGflmpPshV',
+  time: 'afophqvV', setsid: 'cfwhV', nice: 'n',
+  doas: 'aCuLns',
+}
+
+/** Read one option word, including short clusters and attached operands. */
+function readWrapperOption(tokens: readonly ShellToken[], at: number, wrapper: string): { next: number; options: WrapperOption[] } | undefined {
+  const word = tokens[at]!.value
+  let next = at + 1
+  // nice parses these adjustments before getopt, including --N and -+N.
+  if (wrapper === 'nice' && /^-[+-]?\d+$/.test(word)) return { next, options: [] }
+  if (word.startsWith('--')) {
+    const equal = word.indexOf('=')
+    const joined = equal >= 0
+    const spec = wrapperLongOption(wrapper, word.slice(2, joined ? equal : undefined))
+    if (spec === undefined) return undefined
+    const name = spec.replace(/[:?]$/, '')
+    if (['help', 'version'].includes(name) || (joined && !/[:?]$/.test(spec))) return undefined
+    if (wrapper === 'env' && name === 'null') return undefined // Invalid with a command.
+    if (wrapper === 'sudo' && ['list', 'validate', 'remove-timestamp', 'edit', 'other-user'].includes(name)) return undefined
+    const argument = joined ? word.slice(equal + 1) : spec.endsWith(':') ? tokens[next++]?.value : undefined
+    if (spec.endsWith(':') && argument === undefined) return undefined
+    return { next, options: [{ name, argument }] }
+  }
+  const operands = WRAPPER_OPTIONS[wrapper]![0]
+  const options: WrapperOption[] = []
+  for (let n = 1; n < word.length; n++) {
+    const name = word[n]!
+    if (wrapper === 'command' && 'vV'.includes(name)) return undefined
+    // doas -s launches the configured shell without command arguments; -C/-L
+    // check configuration or clear authentication and never run a command.
+    if (wrapper === 'doas' && 'CLs'.includes(name)) return undefined
+    if (wrapper === 'env' && name === '0') return undefined
+    const flags = WRAPPER_SHORT_FLAGS[wrapper]
+    if (flags !== undefined && (!flags.includes(name) || 'hV?'.includes(name))) return undefined
+    if (wrapper === 'sudo' && 'VlvKeU'.includes(name)) return undefined
+    // xargs' legacy optional operands consume an attached suffix only.
+    if (wrapper === 'xargs' && 'eil'.includes(name)) break
+    const argument = operands.includes(name) ? word.slice(n + 1) || tokens[next++]?.value : undefined
+    if (operands.includes(name) && argument === undefined) return undefined
+    options.push({ name, argument })
+    if (operands.includes(name)) break
+  }
+  return { next, options }
+}
+
+/** su/runuser permute options before --, retain positional argv, then either
+ * exec the direct command or build the selected shell's actual invocation. */
+function pastSuWrapper(tokens: readonly ShellToken[], start: number, wrapper: string): WrapperResult {
+  const end = { next: tokens.length }
+  const positional: ShellToken[] = []
+  let directUser = false
+  let login = false
+  let fast = false
+  let shell: string | undefined
+  let command: string | undefined
+  for (let i = start; i < tokens.length;) {
+    const word = tokens[i]!.value
+    if (word === '--') { positional.push(...tokens.slice(i + 1)); break }
+    if (!word.startsWith('-') || word === '-') { positional.push(tokens[i++]!); continue }
+    const parsed = readWrapperOption(tokens, i, wrapper)
+    if (parsed === undefined) return end
+    i = parsed.next
+    for (const { name, argument } of parsed.options) {
+      if (['u', 'user'].includes(name)) directUser = true
+      if (['l', 'login'].includes(name)) login = true
+      if (['f', 'fast'].includes(name)) fast = true
+      if (['s', 'shell'].includes(name)) shell = argument
+      if (['c', 'command', 'session-command'].includes(name)) command = argument
+    }
+  }
+  if (positional[0]?.value === '-') { login = true; positional.shift() }
+  if (directUser) return shell !== undefined || command !== undefined || fast || login ? end : { ...end, split: positional }
+  positional.shift() // The optional username is not passed to the shell.
+  const token = (value: string): ShellToken => ({ value, raw: value })
+  return { ...end, split: [
+    token(shell ?? '/bin/sh'),
+    ...(fast ? [token('-f')] : []),
+    ...(command !== undefined ? [token('-c'), { value: command, raw: JSON.stringify(command) }] : []),
+    ...positional,
+  ] }
+}
+
+/** Peel options using each wrapper's operand rules. Query-only options stop the
+ * scan. env -S supplies an argument string, followed by any remaining argv. */
+function pastWrapper(tokens: readonly ShellToken[], start: number, wrapper: string): WrapperResult {
+  const end = { next: tokens.length }
+  if (wrapper === 'su' || wrapper === 'runuser') return pastSuWrapper(tokens, start, wrapper)
+  if (wrapper === 'builtin') {
+    const next = tokens[start]?.value === '--' ? start + 1 : start
+    // builtin never searches PATH for an external executable.
+    return { next: ['eval', 'exec', 'command', 'builtin'].includes(tokens[next]?.value ?? '') ? next : tokens.length }
+  }
+  let i = start
+  let stdbufMode = false
+  let existingProcess = false
+  const apply = (name: string, argument?: string): void => {
+    if (wrapper === 'stdbuf' && argument !== undefined && argument !== '') stdbufMode = true
+    if ((wrapper === 'ionice' && ['p', 'P', 'u', 'pid', 'pgid', 'uid'].includes(name)) ||
+        (['chrt', 'taskset'].includes(wrapper) && ['p', 'pid'].includes(name)) ||
+        (wrapper === 'chrt' && ['m', 'max'].includes(name))) existingProcess = true
+  }
+  while (i < tokens.length) {
+    const option = tokens[i]!.value
+    if (option === '--') { i++; break }
+    if (option === '-' && wrapper === 'env') { i++; continue }
+    // sudo resumes option parsing after environment assignments, unlike the
+    // other non-permuting wrappers; assignment values are never executables.
+    if (wrapper === 'sudo' && /^[A-Za-z_]\w*=/.test(option)) { i++; continue }
+    if (!option.startsWith('-')) {
+      break
+    }
+    const parsed = readWrapperOption(tokens, i, wrapper)
+    if (parsed === undefined) return end
+    i = parsed.next
+    for (const { name, argument } of parsed.options) {
+      if (wrapper === 'env' && ['S', 'split-string'].includes(name)) {
+        return { ...end, split: [...envSplitArguments(argument!), ...tokens.slice(i)] }
+      }
+      apply(name, argument)
+    }
+  }
+  if (existingProcess || (wrapper === 'stdbuf' && !stdbufMode)) return end
+  if (wrapper === 'flock') {
+    i++ // The lock file is positional; only exact -c/--command is special after it.
+    if (['-c', '--command'].includes(tokens[i]?.value ?? '')) {
+      return tokens.length === i + 2 ? { ...end, script: tokens[i + 1]!.value } : end
+    }
+  }
+  // chrt needs priority, taskset needs a mask/list; timeout needs duration.
+  return { next: ['chrt', 'taskset', 'timeout'].includes(wrapper) ? i + 1 : i }
+}
+
+/** Collect a tokenized simple command, including nested interpreter scripts. */
+function collectShellCommand(allTokens: readonly ShellToken[], commands: string[], shellKeywords = true): void {
+  const tokens = allTokens.filter(token => !token.redirection)
+  let i = 0
+  while (i < tokens.length) {
+    const value = tokens[i]!.value
+    const raw = tokens[i]!.raw
+    if (/^[A-Za-z_]\w*=/.test(raw) || (shellKeywords && raw === value && /^(?:if|then|do|else|elif|while|until|!|\{|\})$/.test(value))) { i++; continue }
+    const wrapper = value.split('/').pop()!
+    if (!Object.hasOwn(WRAPPER_OPTIONS, wrapper)) break
+    i++
+    const options = pastWrapper(tokens, i, wrapper)
+    if (options.split !== undefined) collectShellCommand(options.split, commands, false)
+    if (options.script !== undefined) commands.push(...shellCommands(options.script))
+    i = options.next
+  }
+  const executable = tokens[i]?.value ?? ''
+  if (executable === 'eval') {
+    const from = tokens[i + 1]?.value === '--' ? i + 2 : i + 1
+    commands.push(...shellCommands(tokens.slice(from).map(token => token.value).join(' ')))
+    return
+  }
+  if (TMUX_OR_AD_WORD.test(executable)) {
+    // Keep trailing redirection text in the runner's exact command inventory.
+    const tail = allTokens.slice(allTokens.indexOf(tokens[i]!) + 1)
+    commands.push([executable, ...tail.map(token => token.raw)].join(' '))
+  }
+  if (!/^(?:.*\/)?(?:sh|bash|dash|zsh|ksh)$/.test(executable)) return
+  for (let n = i + 1; n < tokens.length; n++) {
+    const flag = tokens[n]!.value
+    if (!/^[-+]/.test(flag) || flag === '--') break
+    if (/^-[A-Za-z]*c[A-Za-z]*$/.test(flag)) {
+      if (tokens[n + 1]) commands.push(...shellCommands(tokens[n + 1]!.value))
+      break
+    }
+    if (['-o', '-O', '+o', '+O', '--rcfile', '--init-file'].includes(flag)) n++
+  }
+}
+
+/**
+ * Literal tmux/agent-director commands in decoded runtime shell text (never raw
+ * JS source). The same lexer handles outer scripts, groups and substitutions,
+ * preserving single/double quotes, escapes and token-boundary comments. This
+ * static audit does not evaluate variable expansions or dynamic command names.
+ */
+export function shellCommands(script: string): string[] {
+  const commands: string[] = []
+  const scan = (start: number, close = '', arithmetic = false): number => {
+    let tokens: ShellToken[] = []
+    let raw = ''
+    let value = ''
+    let quote = ''
+    let redirectionOperand = false
+    let redirectionPrefix = ''
+    const token = (): void => {
+      if (raw) {
+        tokens.push(redirectionOperand ? { raw: redirectionPrefix + raw, value: '', redirection: true } : { raw, value })
+        redirectionOperand = false
+        redirectionPrefix = ''
+      }
+      raw = ''; value = ''
+    }
+    const command = (): void => {
+      token()
+      if (!arithmetic) collectShellCommand(tokens, commands)
+      tokens = []
+      redirectionOperand = false
+    }
+    let i = start
+    for (; i < script.length; i++) {
+      const ch = script[i]!
+      if (quote === "'") {
+        raw += ch
+        if (ch === quote) quote = ''
+        else value += ch
+        continue
+      }
+      if (ch === '\\') {
+        const next = script[i + 1]
+        if (next === '\n') { i++; continue }
+        raw += ch
+        if (next !== undefined && (!quote || /[$`"\\\n]/.test(next))) {
+          raw += next
+          if (next !== '\n') value += next
+          i++
+        } else value += ch
+        continue
+      }
+      if (!quote && ch === close) { command(); return i }
+      if ((ch === '$' && script[i + 1] === '(') || ch === '`') {
+        const isArithmetic = ch === '$' && script[i + 2] === '('
+        let end = scan(i + (ch === '$' ? (isArithmetic ? 3 : 2) : 1), ch === '$' ? ')' : '`', isArithmetic)
+        if (isArithmetic && script[end + 1] === ')') end++
+        raw += script.slice(i, end + 1); value += '__substitution__'; i = end
+        continue
+      }
+      if (quote) {
+        raw += ch
+        if (ch === quote) quote = ''
+        else value += ch
+        continue
+      }
+      if (ch === "'" || ch === '"') { quote = ch; raw += ch; continue }
+      if (ch === '#' && !raw) {
+        const end = script.indexOf('\n', i)
+        i = end < 0 ? script.length : end - 1
+        continue
+      }
+      // Redirections may precede or adjoin the executable. Their operands
+      // aren't argv, but still pass through the scanner for substitutions.
+      const redirection = /^(?:&>>?|<<<|<<-?|<>|<&|>>|>&|>\||[<>])/.exec(script.slice(i))
+      if (redirection !== null) {
+        // Only an unquoted, adjacent descriptor belongs to the operator.
+        const descriptor = /^(?:\d+|\{[A-Za-z_]\w*\})$/.test(raw) ? raw : ''
+        if (descriptor) { raw = ''; value = '' }
+        token()
+        redirectionOperand = true
+        redirectionPrefix = descriptor + redirection[0]
+        i += redirection[0].length - 1
+        continue
+      }
+      if (ch === '(') {
+        command()
+        const isArithmetic = arithmetic || script[i + 1] === '('
+        const double = !arithmetic && isArithmetic
+        i = scan(i + (double ? 2 : 1), ')', isArithmetic)
+        if (double && script[i + 1] === ')') i++
+        continue
+      }
+      if (/[;&|\n)]/.test(ch)) { command(); continue }
+      if (/\s/.test(ch)) {
+        if (redirectionOperand && !raw) redirectionPrefix += ch
+        else token()
+        continue
+      }
+      raw += ch; value += ch
+    }
+    command()
+    return i
+  }
+  scan(0)
+  return commands
+}
+
+/**
+ * The tmux and agent-director commands in the `bash -c` scripts of `text`
+ * (comment-stripped), which the argv scan's `['tmux', …]` literal never sees.
+ * A `-c` argv element (any quote) is followed by its script: a literal, an
+ * array of literals and `...` spreads that is `.join`ed, or a `const` in the
+ * same file holding either (spreads resolved the same way). Each command of
+ * the script (split at newlines, `;`, `&&`, `||`, `|`, `$(` and a backtick,
+ * leading `if`, `then`, `do` and the like dropped) whose first word is tmux or
+ * agent-director is collected. A script that is none of these is returned in
+ * `unresolved`, so an indirection cannot pass silently.
+ */
+export function shellScriptCommands(text: string): { commands: string[]; unresolved: string[] } {
+  const resolving = new Set<string>()
+  const constLiterals = (name: string): string[] | null => {
+    const decl = new RegExp(`\\bconst ${name.replace(/\$/g, '\\$')}\\s*(?::[^=]+)?=\\s*`).exec(text)
+    if (decl === null || resolving.has(name)) return null
+    resolving.add(name)
+    const literals = literalsAt(decl.index + decl[0].length, false)
+    resolving.delete(name)
+    return literals
+  }
+  const literalsAt = (at: number, mustJoin: boolean): string[] | null => {
+    const rest = text.slice(at)
+    if (/^['"`]/.test(rest)) {
+      const literal = new RegExp(SCRIPT_LITERAL.source, 'y').exec(rest)?.[0]
+      return literal !== undefined && /^\s*(?:[,\])\n;]|$)/.test(rest.slice(literal.length)) ? [literal] : null
+    }
+    if (rest.startsWith('[')) {
+      const [from, to] = balancedAfter(text, at, '[', ']')
+      if (mustJoin && !text.startsWith('.join(', to + 1)) return null
+      const body = text.slice(from, to)
+      const spreads = [...body.replace(SCRIPT_LITERAL, '""').matchAll(/\.\.\.([A-Za-z_$][\w$]*)/g)].map((m) => constLiterals(m[1]!))
+      if (body.replace(SCRIPT_LITERAL, '').replace(/\.\.\.[A-Za-z_$][\w$]*/g, '').replace(/[\s,]/g, '') !== '') return null
+      if (spreads.some((s) => s === null)) return null
+      return [...(body.match(SCRIPT_LITERAL) ?? []), ...spreads.flatMap((s) => s ?? [])]
+    }
+    const name = /^([A-Za-z_$][\w$]*)\s*(?=[,\]\n]|$)/.exec(rest)?.[1]
+    return name === undefined ? null : constLiterals(name)
+  }
+  /** The script element at `at`, as written: a name or member path, with its call's `(…)` or an array's `[…]`. */
+  const elementAt = (at: number): string => {
+    const head = /^[\w$.]*/.exec(text.slice(at))![0]
+    const open = text[at + head.length]
+    if (open !== '(' && open !== '[') return head
+    const [, to] = balancedAfter(text, at + head.length, open, open === '(' ? ')' : ']')
+    return text.slice(at, to + 1)
+  }
+  const commands: string[] = []
+  const unresolved: string[] = []
+  for (const m of text.matchAll(/(['"`])-[A-Za-z]*c[A-Za-z]*\1\s*,\s*/g)) {
+    const at = m.index! + m[0].length
+    const literals = literalsAt(at, true)
+    if (literals === null) {
+      unresolved.push(elementAt(at))
+      continue
+    }
+    for (const literal of literals) commands.push(...shellCommands(sourceShellLiteral(literal)!.text))
+  }
+  return { commands, unresolved }
+}

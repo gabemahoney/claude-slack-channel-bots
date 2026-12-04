@@ -1151,6 +1151,14 @@ export function errSpawnNotPausable(verb: string = 'pause', cause?: NotPausableC
   return new ErrSpawnNotPausable(verb, 'ErrSpawnNotPausable', 'spawn not pausable in its current state', cause ? { cause } : undefined)
 }
 
+/** AD pkg/api/apitest/busy_send_pause.go's exit_uncertain wire details.
+ * Keep signal_sent: true: pause_keyless.go reports this after sending SIGTERM
+ * without establishing exit. The description deliberately supplies no cause.
+ */
+export function errSpawnNotPausableExitUncertain(): ErrSpawnNotPausable {
+  return new ErrSpawnNotPausable('pause', 'ErrSpawnNotPausable', 'conditional pause refused', { cause: 'exit_uncertain', signal_sent: true })
+}
+
 /** Structured E2 refusal; descriptions deliberately carry no policy facts. */
 export function errCantSend(overrides: Partial<CantSendDetails> = {}): AgentDirectorError {
   const details = { class: 'cant_send', reason: 'agent_command', resend_safe: false, retry_with: 'none', ...overrides }
