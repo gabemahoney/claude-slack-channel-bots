@@ -18,6 +18,7 @@ test('registered Agents retain their launch identities and profile declarations'
     buildLaunchOverrides: expect.any(Function),
     maintenance: { retiredStopHookCleanup: true, memoryReadRule: true },
     mcpUrlChangeStartsNewConversation: false,
+    instructionChangesRequireFreshConversation: false,
     agentFolder: {
       settingKey: 'claude_config_dir', environmentKey: 'CLAUDE_CONFIG_DIR', defaultSubdir: '.claude',
       inheritTopLevel: true, pathRule: 'absolute-or-tilde', alwaysSetEnvironment: false,
@@ -35,6 +36,7 @@ test('registered Agents retain their launch identities and profile declarations'
     buildLaunchOverrides: expect.any(Function),
     maintenance: { retiredStopHookCleanup: false, memoryReadRule: false },
     mcpUrlChangeStartsNewConversation: true,
+    instructionChangesRequireFreshConversation: true,
     agentFolder: {
       settingKey: 'codex_home', environmentKey: 'CODEX_HOME', defaultSubdir: '.codex',
       inheritTopLevel: false, pathRule: 'absolute-or-tilde', alwaysSetEnvironment: true,

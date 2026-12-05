@@ -400,6 +400,8 @@ export interface CredentialsPersonaChange extends ChangePlanPersonaRef {
 /** A persona whose next launch changes. */
 export interface NextLaunchPersonaChange extends ChangePlanPersonaRef {
   agentSwitch?: { before: SupportedAgent; after: SupportedAgent }
+  /** Profile fact for a changed prompt: resume retains the conversation's instructions. */
+  promptRequiresFreshConversation?: true
   /**
    * Settings the persona's own entry changed, in `NEXT_LAUNCH_SETTINGS`
    * order; a changed `model` or `effort` is always here.
@@ -432,6 +434,8 @@ export interface NextLaunchPersonaChange extends ChangePlanPersonaRef {
  * prompt file cannot be read.
  */
 export interface InheritingPersonaRef extends ChangePlanPersonaRef {
+  /** See `NextLaunchPersonaChange.promptRequiresFreshConversation`; only for the prompt keys. */
+  promptRequiresFreshConversation?: true
   /** See `NextLaunchPersonaChange.configDirUnresolvable`; only for `claude_config_dir`. */
   configDirUnresolvable?: ConfigDirUnresolvable
   /** See `NextLaunchPersonaChange.ownPromptFileProblem`; only for the prompt keys. */
@@ -910,6 +914,9 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
         if (unresolvable !== undefined) change.configDirUnresolvable = unresolvable
       }
       const promptChanged = changedSettings.some((setting) => PROMPT_SETTINGS.includes(setting))
+      if (promptChanged && isSupportedPersona(persona) && agentProfileFor(persona.agent).instructionChangesRequireFreshConversation) {
+        change.promptRequiresFreshConversation = true
+      }
       const promptProblem = ownPromptFileProblem(persona, promptChanged, facts)
       if (promptProblem !== undefined) change.ownPromptFileProblem = promptProblem
       plan.nextLaunch.push(change)
@@ -949,13 +956,16 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
     }
     const inheritedBy = plan.nextLaunch
       .filter((p) => (p.inherited as readonly string[]).includes(name))
-      .map(({ key, name: personaName, index, configDirUnresolvable, ownPromptFileProblem }): InheritingPersonaRef => {
+      .map(({ key, name: personaName, index, configDirUnresolvable, ownPromptFileProblem, promptRequiresFreshConversation }): InheritingPersonaRef => {
         const inheriting: InheritingPersonaRef = { key, name: personaName, index }
         if (name === 'claude_config_dir' && configDirUnresolvable !== undefined) {
           inheriting.configDirUnresolvable = configDirUnresolvable
         }
         if (PROMPT_SETTINGS.includes(name) && ownPromptFileProblem !== undefined) {
           inheriting.ownPromptFileProblem = ownPromptFileProblem
+        }
+        if (PROMPT_SETTINGS.includes(name) && promptRequiresFreshConversation) {
+          inheriting.promptRequiresFreshConversation = true
         }
         return inheriting
       })
@@ -1223,25 +1233,32 @@ function nextLaunchWhose(line: NextLaunchLine): string {
   return line === 'own' ? 'its' : "each one's"
 }
 
+/** Shared-file timing still depends on the conversation's saved snapshot option. */
+const EARLIER_RELEASE_PROMPT_TIMING =
+  'a conversation started by an earlier release, of any persona, gets it at its next launch; ' +
+  'one resumed with fresh_system_prompt false gets it at its next fresh conversation'
+
 /**
  * Each group's clause. A changed `claude_config_dir` (compared by real path,
  * and the session label is a hash of that real path) makes the next launch
  * fresh, so the conversation is not resumed. The reactions are added by the
  * server, not the instance, so a server start applies them too. The prompt
- * keys reach a conversation only when it starts fresh or is resumed with its
- * system prompt reread: one resumed with fresh_system_prompt false keeps its
+ * keys reach a conversation only when it starts fresh or its profile allows
+ * instructions to be reread on resume. For that profile, a conversation
+ * resumed with fresh_system_prompt false keeps its
  * snapshot, and one started by an earlier release reads the shared prompt
  * file, which holds the top-level values, so on a top-level line it gets the
  * change at its next launch. `earlierReleaseUnaffected` (top-level line only)
  * leaves that part out.
  */
 const NEXT_LAUNCH_CLAUSES: {
-  [G in NextLaunchClauseGroup]: (line: G extends TopLevelClauseGroup ? NextLaunchLine : 'own', earlierReleaseUnaffected: boolean) => string
+  [G in NextLaunchClauseGroup]: (line: G extends TopLevelClauseGroup ? NextLaunchLine : 'own', earlierReleaseUnaffected: boolean, promptRequiresFreshConversation?: boolean) => string
 } = {
   claude_config_dir: (line) => line === 'own' ? AGENT_FOLDER_NEXT_LAUNCH_CLAUSE :
     `takes effect at ${nextLaunchWhose(line)} next launch, which starts fresh (the conversation is not resumed), instance kept until then`,
   agent: () => 'takes effect at its next launch, instance kept until then',
-  prompt: (line, earlierReleaseUnaffected) => {
+  prompt: (line, earlierReleaseUnaffected, requiresFreshConversation) => {
+    if (requiresFreshConversation) return `takes effect at ${nextLaunchWhose(line)} next fresh conversation, instance kept`
     const head = `takes effect at ${nextLaunchWhose(line)} next launch, instance kept`
     if (line === 'own') {
       return `${head} (a conversation started by an earlier release, or resumed with fresh_system_prompt false, gets it at its next fresh conversation)`
@@ -1249,10 +1266,7 @@ const NEXT_LAUNCH_CLAUSES: {
     if (earlierReleaseUnaffected) {
       return `${head} (a conversation resumed with fresh_system_prompt false gets it at its next fresh conversation)`
     }
-    return (
-      `${head} (a conversation started by an earlier release, of any persona, gets it at its next launch; ` +
-      'one resumed with fresh_system_prompt false gets it at its next fresh conversation)'
-    )
+    return `${head} (${EARLIER_RELEASE_PROMPT_TIMING})`
   },
   reactions: (line) =>
     `takes effect at ${nextLaunchWhose(line)} next launch or the next server start, whichever comes first, instance kept`,
@@ -1362,7 +1376,7 @@ function modifiedLine(
           : group === 'prompt'
             ? ownPromptFileWarning(nextLaunch.ownPromptFileProblem)
             : ''
-      effects.push(`${settings.join(', ')} changed: ${NEXT_LAUNCH_CLAUSES[group]('own', false)}${warning}`)
+      effects.push(`${settings.join(', ')} changed: ${NEXT_LAUNCH_CLAUSES[group]('own', false, nextLaunch.promptRequiresFreshConversation)}${warning}`)
     }
   }
   if (credentials !== undefined) {
@@ -1468,7 +1482,26 @@ function settingLine(s: ServerSettingChange): string {
     NEXT_LAUNCH_CLAUSE_GROUP[s.name] === 'prompt'
       ? inheritedPromptFileWarnings(s.inheritedBy)
       : inheritedConfigDirWarnings(s.inheritedBy)
-  return `${prefix} inherited by ${who}; ${nextLaunchClause(s.name, 'top-level', earlierReleaseUnaffected)}${warnings}.`
+  const clause = NEXT_LAUNCH_CLAUSE_GROUP[s.name] === 'prompt'
+    ? inheritedPromptClause(s.inheritedBy, earlierReleaseUnaffected)
+    : nextLaunchClause(s.name, 'top-level', earlierReleaseUnaffected)
+  return `${prefix} inherited by ${who}; ${clause}${warnings}.`
+}
+
+/** Keep the earlier-release effect independent of current inheritors; name groups when their timings differ. */
+function inheritedPromptClause(inheritedBy: readonly InheritingPersonaRef[], earlierReleaseUnaffected: boolean): string {
+  const atLaunch = inheritedBy.filter(p => !p.promptRequiresFreshConversation)
+  const atFreshConversation = inheritedBy.filter(p => p.promptRequiresFreshConversation)
+  if (atFreshConversation.length === 0) return NEXT_LAUNCH_CLAUSES.prompt('top-level', earlierReleaseUnaffected)
+  if (atLaunch.length === 0) {
+    const clause = NEXT_LAUNCH_CLAUSES.prompt('top-level', earlierReleaseUnaffected, true)
+    return earlierReleaseUnaffected ? clause :
+      `${clause} (${EARLIER_RELEASE_PROMPT_TIMING})`
+  }
+  return [atLaunch, atFreshConversation].map(group =>
+    `for ${group.map(p => renderPersonaRef(p.name, p.key)).join(', ')}: ` +
+    NEXT_LAUNCH_CLAUSES.prompt('top-level', earlierReleaseUnaffected, group[0]!.promptRequiresFreshConversation),
+  ).join('; ')
 }
 
 /**

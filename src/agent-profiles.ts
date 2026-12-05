@@ -36,6 +36,7 @@ export interface AgentProfile {
   buildLaunchOverrides: (context: LaunchOverridesContext) => LaunchOverrides
   maintenance: { retiredStopHookCleanup: boolean; memoryReadRule: boolean }
   mcpUrlChangeStartsNewConversation: boolean
+  instructionChangesRequireFreshConversation: boolean
   agentFolder: {
     settingKey: string
     environmentKey: string
@@ -74,6 +75,7 @@ export const CLAUDE_PROFILE = {
   },
   maintenance: { retiredStopHookCleanup: true, memoryReadRule: true },
   mcpUrlChangeStartsNewConversation: false,
+  instructionChangesRequireFreshConversation: false,
   agentFolder: {
     settingKey: 'claude_config_dir', environmentKey: 'CLAUDE_CONFIG_DIR', defaultSubdir: '.claude',
     inheritTopLevel: true, pathRule: 'absolute-or-tilde', alwaysSetEnvironment: false,
@@ -100,6 +102,7 @@ export const CODEX_PROFILE = {
   },
   maintenance: { retiredStopHookCleanup: false, memoryReadRule: false },
   mcpUrlChangeStartsNewConversation: true,
+  instructionChangesRequireFreshConversation: true,
   agentFolder: {
     settingKey: 'codex_home', environmentKey: 'CODEX_HOME', defaultSubdir: '.codex',
     inheritTopLevel: false, pathRule: 'absolute-or-tilde', alwaysSetEnvironment: true,

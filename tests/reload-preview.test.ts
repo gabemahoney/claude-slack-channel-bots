@@ -55,6 +55,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { CLAUDE_PROFILE, CODEX_PROFILE, agentProfileFor } from '../src/agent-profiles.ts'
+import { resetClientForTests, setClientForTests } from '../src/agent-director-client.ts'
+import { makeStubCallLog, makeStubClient } from './test-helpers/agent-director-stub.ts'
 import { restoredAgentClause as importFreeRestored, REFUSED_AGENT_KEPT_CLAUSE as importFreeRefused, agentSwitchClause as importFreeSwitch, AGENT_FOLDER_NEXT_LAUNCH_CLAUSE as importFreeFolder, mcpUrlChangeClause as importFreeMcp } from '../src/reload-preview-clauses.ts'
 import { OPERATOR_PROMPT_FILE_NOT_REGULAR } from '../src/bot-system-prompt.ts'
 import {
@@ -2604,6 +2606,109 @@ describe("a persona's own Operator Prompt File that cannot be read warns on each
 // ---------------------------------------------------------------------------
 // Server-wide settings
 // ---------------------------------------------------------------------------
+
+describe('prompt previews use the configured instruction timing', () => {
+  const claudeOwn = 'takes effect at its next launch, instance kept (a conversation started by an earlier release, or resumed with fresh_system_prompt false, gets it at its next fresh conversation)'
+  const claudeInherited = "takes effect at each one's next launch, instance kept (a conversation started by an earlier release, of any persona, gets it at its next launch; one resumed with fresh_system_prompt false gets it at its next fresh conversation)"
+  const claudeInheritedWithoutEarlier = "takes effect at each one's next launch, instance kept (a conversation resumed with fresh_system_prompt false gets it at its next fresh conversation)"
+  let calls: ReturnType<typeof makeStubCallLog>
+
+  beforeEach(() => {
+    calls = makeStubCallLog()
+    setClientForTests(makeStubClient(calls) as unknown as Parameters<typeof setClientForTests>[0])
+  })
+  afterEach(() => {
+    try {
+      expect(calls).toEqual(makeStubCallLog())
+    } finally {
+      resetClientForTests()
+    }
+  })
+
+  for (const agent of [CLAUDE_PROFILE.agent, CODEX_PROFILE.agent]) {
+    for (const setting of ['append_system_prompt_file', 'system_prompt_mode'] as const) {
+      test.each([undefined, false, true])(`${agent} own ${setting}, fresh_system_prompt=%s: literal timing and no AD call`, fresh_system_prompt => {
+        const bot = makePersona({ name: 'alpha', agent }, root)
+        const before = parse({ personas: [bot], fresh_system_prompt })
+        const after = parse({ personas: [{ ...bot, [setting]: setting === 'system_prompt_mode' ? 'none' : join(root, 'new-prompt.md') }], fresh_system_prompt })
+        const { plan, lines } = previewBetween(before, after)
+        expect(plan.nextLaunch[0]!.own).toEqual([setting])
+        expect(plan.nextLaunch[0]!.inherited).toEqual([])
+        const clause = agent === CODEX_PROFILE.agent
+          ? 'takes effect at its next fresh conversation, instance kept' : claudeOwn
+        expect(lines).toEqual([header({ inPlace: 1 }), `persona "alpha" (key=alpha): ${setting} changed: ${clause}.`])
+      })
+    }
+  }
+
+  for (const setting of ['append_system_prompt_file', 'system_prompt_mode'] as const) {
+    test.each(['Claude-only', 'Codex-only', 'mixed'] as const)(`${setting} inherited by %s: literal timing and no AD call`, population => {
+      const bots = population === 'mixed'
+        ? [makePersona({ name: 'alpha', agent: CLAUDE_PROFILE.agent }, root), makePersona({ name: 'bravo', agent: CODEX_PROFILE.agent }, root)]
+        : [makePersona({ name: 'alpha', agent: population === 'Claude-only' ? CLAUDE_PROFILE.agent : CODEX_PROFILE.agent }, root)]
+      const { plan, lines } = previewBetween(parse({ personas: bots }), parse({
+        personas: bots, [setting]: setting === 'system_prompt_mode' ? 'none' : join(root, 'new-prompt.md'),
+      }))
+      expect(plan.nextLaunch.map(p => [p.key, p.own, p.inherited])).toEqual(bots.map(p => [p.name, [], [setting]]))
+      const who = population === 'mixed' ? '"alpha" (key=alpha), "bravo" (key=bravo)' : '"alpha" (key=alpha)'
+      const clause = population === 'Claude-only' ? claudeInherited : population === 'Codex-only'
+        ? "takes effect at each one's next fresh conversation, instance kept (a conversation started by an earlier release, of any persona, gets it at its next launch; one resumed with fresh_system_prompt false gets it at its next fresh conversation)"
+        : `for "alpha" (key=alpha): ${claudeInherited}; for "bravo" (key=bravo): takes effect at each one's next fresh conversation, instance kept`
+      expect(lines).toEqual([header({ settings: 1 }), `server-wide setting ${setting} changed: inherited by ${who}; ${clause}.`])
+    })
+  }
+
+  for (const setting of ['append_system_prompt_file', 'system_prompt_mode'] as const) {
+    test.each([undefined, false, true])(`${setting}: a Codex inheritor keeps the legacy snapshot exception for a Claude sibling overriding the key, current fresh_system_prompt=%s`, fresh_system_prompt => {
+      const bots = [
+        makePersona({ name: 'alpha', agent: CLAUDE_PROFILE.agent, [setting]: setting === 'system_prompt_mode' ? 'append' : join(root, 'own-prompt.md') }, root),
+        makePersona({ name: 'bravo', agent: CODEX_PROFILE.agent }, root),
+      ]
+      const before = parse({ personas: bots, fresh_system_prompt, append_system_prompt_file: join(root, 'old-prompt.md') })
+      const after = parse({ personas: bots, fresh_system_prompt, append_system_prompt_file: join(root, 'old-prompt.md'),
+        [setting]: setting === 'system_prompt_mode' ? 'none' : join(root, 'new-prompt.md') })
+      const { plan, lines } = previewBetween(before, after)
+      expect(plan.nextLaunch.map(p => [p.key, p.own, p.inherited])).toEqual([['bravo', [], [setting]]])
+      expect(plan.settings).toEqual([{ name: setting, inheritedBy: [{ ...ref('bravo', 1), promptRequiresFreshConversation: true }] }])
+      expect(lines).toEqual([
+        header({ settings: 1 }),
+        `server-wide setting ${setting} changed: inherited by "bravo" (key=bravo); takes effect at each one's next fresh conversation, instance kept (a conversation started by an earlier release, of any persona, gets it at its next launch; one resumed with fresh_system_prompt false gets it at its next fresh conversation).`,
+      ])
+    })
+  }
+
+  test('a Codex file inheritor and a Claude sibling overriding it: top-level mode staying none suppresses only the earlier-release warning', () => {
+    const bots = [
+      makePersona({ name: 'alpha', agent: CLAUDE_PROFILE.agent, append_system_prompt_file: join(root, 'own-prompt.md'), system_prompt_mode: 'append' }, root),
+      makePersona({ name: 'bravo', agent: CODEX_PROFILE.agent, system_prompt_mode: 'append' }, root),
+    ]
+    const before = parse({ personas: bots, system_prompt_mode: 'none', append_system_prompt_file: join(root, 'old-prompt.md') })
+    const after = parse({ personas: bots, system_prompt_mode: 'none', append_system_prompt_file: join(root, 'new-prompt.md') })
+    const { plan, lines } = previewBetween(before, after)
+    expect(plan.nextLaunch.map(p => [p.key, p.own, p.inherited])).toEqual([['bravo', [], ['append_system_prompt_file']]])
+    expect(plan.settings).toEqual([{ name: 'append_system_prompt_file', earlierReleaseUnaffected: true,
+      inheritedBy: [{ ...ref('bravo', 1), promptRequiresFreshConversation: true }] }])
+    expect(lines).toEqual([
+      header({ settings: 1 }),
+      "server-wide setting append_system_prompt_file changed: inherited by \"bravo\" (key=bravo); takes effect at each one's next fresh conversation, instance kept.",
+    ])
+  })
+
+  test.each(['Claude-only', 'Codex-only', 'mixed'] as const)('a top-level file change with top-level mode none, %s inheritors', population => {
+    const bots = population === 'mixed'
+      ? [makePersona({ name: 'alpha', agent: CLAUDE_PROFILE.agent, system_prompt_mode: 'append' }, root), makePersona({ name: 'bravo', agent: CODEX_PROFILE.agent, system_prompt_mode: 'append' }, root)]
+      : [makePersona({ name: 'alpha', agent: population === 'Claude-only' ? CLAUDE_PROFILE.agent : CODEX_PROFILE.agent, system_prompt_mode: 'append' }, root)]
+    const before = parse({ personas: bots, system_prompt_mode: 'none' })
+    const after = parse({ personas: bots, system_prompt_mode: 'none', append_system_prompt_file: join(root, 'new-prompt.md') })
+    const { plan, lines } = previewBetween(before, after)
+    expect(plan.settings[0]!.earlierReleaseUnaffected).toBe(true)
+    const who = population === 'mixed' ? '"alpha" (key=alpha), "bravo" (key=bravo)' : '"alpha" (key=alpha)'
+    const clause = population === 'Claude-only' ? claudeInheritedWithoutEarlier : population === 'Codex-only'
+      ? "takes effect at each one's next fresh conversation, instance kept"
+      : `for "alpha" (key=alpha): ${claudeInheritedWithoutEarlier}; for "bravo" (key=bravo): takes effect at each one's next fresh conversation, instance kept`
+    expect(lines).toEqual([header({ settings: 1 }), `server-wide setting append_system_prompt_file changed: inherited by ${who}; ${clause}.`])
+  })
+})
 
 describe('Codex configuration previews', () => {
   const codex = (name = 'Ops Bot', codex_home?: string) => makePersona({ name, agent: CODEX_PROFILE.agent, codex_home }, root)

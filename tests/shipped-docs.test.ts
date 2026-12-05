@@ -8801,6 +8801,47 @@ const PROMPT_TIMING_ROWS: readonly DocRow[] = [
   ["debugging skill, Next-launch and server-wide settings: a prompt-key change needs the relaunch a plain stop and start is not", unitOf(USER_DOCS_NAME, '### Next-launch and server-wide settings', 'Wait for `reload-applied`'), [
     ci(`${code(PROMPT_SETTINGS[0])} or ${code(PROMPT_SETTINGS[1])} needs that relaunch`),
   ]],
+  ['Codex instruction timing: configuration distinguishes Claude launch timing from Codex resume', readmeSection('### Next-launch settings'), [
+    ci('Claude at its next launch'),
+    ci('Codex receives changed instructions only at its next fresh Conversation'),
+    ci('resume retains its stored instructions'),
+    '(../skills/debug-slack-channel-bots/SKILL.md#the-personas-own-file)',
+  ]],
+  ['Codex instruction timing: server defaults retain stored instructions on resume', sectionOf(USER_DOCS_NAME, '## Server-wide settings'), [
+    ci('reach inheriting Claude personas at their next launch'),
+    ci('Codex only at its next fresh Conversation'),
+    ci('A Codex resume retains its stored instructions'),
+    '(../skills/debug-slack-channel-bots/SKILL.md#the-personas-own-file)',
+  ]],
+  ['Codex instruction timing: troubleshooting distinguishes prompt preparation from resume', text => flat(boldEntry(requiredSection(text, TROUBLESHOOTING_HEADING, USER_DOCS_NAME), '**A persona ignores its own prompt file or answers without its operator instructions**', USER_DOCS_NAME)), [
+    ci('Claude reads the updated instructions at its next launch subject to its resume exceptions'),
+    ci('Codex resume retains stored instructions'),
+    '(../skills/debug-slack-channel-bots/SKILL.md#the-personas-own-file)',
+  ]],
+  ["Codex instruction timing: the own-file fix requires a fresh Conversation", sectionOf(REFERENCE_NAME, "### The persona's own file"), [
+    ci('the key reaches Claude at its next launch'),
+    ci('Codex gets changed instructions only at its next fresh Conversation'),
+    ci("does not replace Codex's stored text"),
+    '(#the-personas-own-file)',
+  ]],
+  ['Codex instruction timing: the top-level fix requires a fresh Conversation', sectionOf(REFERENCE_NAME, '### The top-level file'), [
+    ci('reaches inheriting Claude personas at their next launch'),
+    ci('Codex gets revised instructions only at its next fresh Conversation'),
+    ci('resume retains stored inline instructions even though launch preparation rereads and writes the files'),
+    '(#the-personas-own-file)',
+  ]],
+  ['Codex instruction timing: restart advice directs retained instructions to the fresh-Conversation procedure', sectionOf(REFERENCE_NAME, '### Next-launch and server-wide settings'), [
+    ci('For Claude, it reaches each persona at its next launch'),
+    ci('Codex gets the edit only at its next fresh Conversation'),
+    ci('either command alone can resume its stored instructions'),
+    '(#the-personas-own-file)',
+  ]],
+  ['Codex instruction timing: reload keeps the earlier-release warning with only Codex inheritors', readmeSection('## Reading the preview'), [
+    code("takes effect at each one's next fresh conversation, instance kept (a conversation started by an earlier release, of any persona, gets it at its next launch; one resumed with fresh_system_prompt false gets it at its next fresh conversation)"),
+  ]],
+  ['Codex instruction timing: the debug preview keeps the earlier-release warning with only Codex inheritors', sectionOf(REFERENCE_NAME, '### Pending changes'), [
+    code("takes effect at each one's next fresh conversation, instance kept (a conversation started by an earlier release, of any persona, gets it at its next launch; one resumed with fresh_system_prompt false gets it at its next fresh conversation)"),
+  ]],
 ]
 
 /** The debugging skill's section on the launch-time prompt-file warnings. */
