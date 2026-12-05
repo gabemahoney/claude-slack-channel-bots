@@ -35,7 +35,7 @@ export function buildCoveredRepeatRefusalLog(requestId: string, reason: string):
 }
 export function buildCoveredRestartNotice(persona: { key: string; name?: string }): string {
   const ref = persona.name === undefined ? `persona=${persona.key}` : renderPersonaRef(persona.name, persona.key)
-  return `:warning: Persona ${ref} is not connected. Restart the persona to reconnect it. Queued messages are kept until it is connected again.`
+  return `:warning: Persona ${ref} is not connected. Restart the persona with \`claude-slack-channel-bots clean_restart ${persona.key}\` to reconnect it. If \`session_restart_delay\` is 0, use \`claude-slack-channel-bots clean_restart --server\`. Queued messages are kept until it is connected again.`
 }
 export function buildCoveredRecoveryUnconfirmedNotice(persona: { key: string; name?: string }): string {
   const ref = persona.name === undefined ? `persona=${persona.key}` : renderPersonaRef(persona.name, persona.key)
@@ -321,6 +321,9 @@ export const COVERED_RESUME_DEFERRED = 'deferred'
 /** What the resume callback decided on the fresh finished same-session row it was given. */
 export type CoveredResumeDecision = typeof COVERED_RESUME_RESUMED | typeof COVERED_RESUME_REPLACEMENT | typeof COVERED_RESUME_DEFERRED
 
+/** Whether the already-read row permits a conditional recovery pause. */
+export type CoveredPauseDecision = 'ready' | 'deferred' | 'restart-required'
+
 /**
  * `replacement`: the paused session was not resumed and its owner replaces
  * the row with a new session; never a reconnect of the old session.
@@ -340,6 +343,8 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
     now?(): number
     definiteResumeFailure?(error: unknown): boolean
     connection?(): { connected: boolean } | undefined
+    /** Decide on the run's fresh row before pausing; a waiting switch needs a real Launch. */
+    beforePause?(row: GetResult): CoveredPauseDecision
     pause(): Promise<unknown>
     /** Decide on the fresh finished same-session row read after the pause, and resume only when it permits. */
     resume(row: GetResult): Promise<CoveredResumeDecision>
@@ -384,6 +389,9 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
       return 'deferred'
     }
     if (!continuation.resumePending) {
+      const decision = input.beforePause?.(row)
+      if (decision === 'restart-required') return announce()
+      if (decision === 'deferred') return 'deferred'
       continuation.priorConnection = input.connection?.()
       try {
         await input.pause()

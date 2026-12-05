@@ -1209,6 +1209,12 @@ export function agentSwitchFreshStartLine(ref: string, oldAgent: SupportedAgent 
   return `[slack] spawnForPersona: ${ref} agent changed from ${from} to "${newAgent}" — not resuming; a fresh conversation starts and the earlier conversation is not resumed, even after switching back`
 }
 
+/** Covered recovery leaves a known Agent switch to a real Launch; never echo an unsupported row value. */
+export function agentSwitchWaitingLine(ref: string, key: string, oldAgent: SupportedAgent | undefined, newAgent: SupportedAgent): string {
+  const from = oldAgent === undefined ? 'an unsupported agent' : `"${oldAgent}"`
+  return `[slack] reconnect: ${ref} agent switch from ${from} to "${newAgent}" waits for its next Launch (clean_restart ${key}) — leaving the running conversation unchanged`
+}
+
 /**
  * The line of a Launch decision that found the row's Agent could not be
  * read (missing, not a string, empty): the row is neither resumed nor

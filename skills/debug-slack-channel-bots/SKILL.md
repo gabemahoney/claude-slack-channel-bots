@@ -3244,13 +3244,13 @@ After an activated reviewed restoration or replacement (`repair`):
 
 ## A persona's instance runs but isn't connected
 
-The persona is up and its Claude instance runs, but it is not connected.
+The persona is up and its Agent instance runs, but it is not connected.
 Accepted messages remain queued. Read `agent-director get --instance-id cscb_<key>`
 for `busy_send`. When conditional covered recovery is unavailable, persona
 `Alpha` (key `alpha`) gets the restart fallback:
 
 ```text
-:warning: Persona "Alpha" (key=alpha) is not connected. Restart the persona to reconnect it. Queued messages are kept until it is connected again.
+:warning: Persona "Alpha" (key=alpha) is not connected. Restart the persona with `claude-slack-channel-bots clean_restart alpha` to reconnect it. If `session_restart_delay` is 0, use `claude-slack-channel-bots clean_restart --server`. Queued messages are kept until it is connected again.
 ```
 
 With a matching busy-send client and agent-director 0.19.0 or later (release
@@ -3260,6 +3260,30 @@ retry later; no plain pause is attempted. Startup recovery and a missing
 agent-director delivery route recover this way even at
 `session_restart_delay: 0`. Messages already held by agent-director keep
 their original identity across resume and are not resent.
+
+Covered recovery leaves a confirmed Agent Switch to the next Launch. If the
+row already names a different Agent before the conditional pause, CSCB leaves
+the running conversation untouched: no pause, resume, spawn or kill. It logs:
+
+```text
+[slack] reconnect: "Alpha" (key=alpha) agent switch from "claude" to "codex" waits for its next Launch (clean_restart alpha) — leaving the running conversation unchanged
+```
+
+The reverse switch names `"codex"` then `"claude"`; an unsupported Row Agent
+is shown only as `an unsupported agent`. The restart notice above is raised
+once, and this recovery attempt ends without an automatic retry. The Bot
+stays unconnected, with messages queued, until a real Launch applies the
+switch. Run `claude-slack-channel-bots clean_restart <bot>` (name or key),
+or `claude-slack-channel-bots clean_restart --server` at
+`session_restart_delay: 0`. Plain `stop` then `start` keeps the waiting switch
+and its running conversation.
+
+An unreadable Agent instead logs `its row's agent could not be read` and
+defers without a pause or a new notice, waiting for a reading that names it.
+A matching pre-pause Agent proceeds through conditional recovery. If the
+Agent differs only on the read after the pause, CSCB starts a new conversation
+on the configured Agent and logs the [Agent Fresh-Start Line](#other-lines-you-may-see);
+it never resumes a row on the other Agent.
 
 If resume instead reports `ErrNoSessionId`, `ErrJsonlNeverWritten` or
 `ErrJsonlMissing`, nothing was launched: CSCB brings up the same persona fresh

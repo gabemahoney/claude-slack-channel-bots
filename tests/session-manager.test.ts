@@ -26136,6 +26136,7 @@ describe('b.r6d enabled production reconnect callbacks: lifecycle leases', () =>
 
   test('a persona removed before covered resume defers without opening a launch window', async () => {
     const key = 'r6d-removed', calls = makeStubCallLog()
+    const persona = makeStandInPersonaConfig({ [key]: {} }, fixtureDir).personas[0]!
     life = createDeliveryLifecycle({ clock: createFakeClock() })
     const row = cannedGetResult({ instance_id: personaInstanceId(key), busy_send: 'covered', state: 'waiting' })
     life.observeRow(key, row)
@@ -26143,6 +26144,7 @@ describe('b.r6d enabled production reconnect callbacks: lifecycle leases', () =>
     let paused = false
     const client = makeStubClient({ ...calls, binaryVersion: COVERED_AD_VERSION, pauseFn: () => { paused = true; return {} } })
     expect(await runEnabledReconnectBranch({ key, row, life, client, log: [], notices: [], launches,
+      get persona() { return paused ? undefined : persona },
       readRow: async () => paused ? { ...row, state: 'ended' } : row,
     })).toEqual({ outcome: 'transient' })
     expect(calls.pauseCalls).toHaveLength(1)
@@ -26154,12 +26156,13 @@ describe('b.r6d enabled production reconnect callbacks: lifecycle leases', () =>
 
   test('ownership revoked during paused-row read prevents resume and does not release a newer lease', async () => {
     const key = 'r6d-revoked', clock = createFakeClock(), calls = makeStubCallLog()
+    const persona = makeStandInPersonaConfig({ [key]: {} }, fixtureDir).personas[0]!
     life = createDeliveryLifecycle({ clock })
     const row = cannedGetResult({ instance_id: personaInstanceId(key), busy_send: 'covered', state: 'waiting' })
     life.observeRow(key, row)
     let reads = 0, releaseOther: (() => void) | undefined
     const client = makeStubClient({ ...calls, binaryVersion: COVERED_AD_VERSION })
-    await runEnabledReconnectBranch({ key, row, life, client, log: [], notices: [],
+    await runEnabledReconnectBranch({ key, row, life, client, log: [], notices: [], persona,
       readRow: async () => {
         if (++reads === 2) {
           life!.forget(key); life!.activate(key)

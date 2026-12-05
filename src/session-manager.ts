@@ -438,6 +438,7 @@ import {
   buildCoveredRestartNotice,
   buildCoveredRecoveryUnconfirmedNotice,
   type CoveredResumeDecision,
+  type CoveredPauseDecision,
 } from './covered-delivery.ts'
 import type { CoveredReconnectRefusals } from './covered-reconnect-refusals.ts'
 import { decideGate, createDeliveryPolicyState, type DeliveryReading } from './delivery-policy.ts'
@@ -846,6 +847,7 @@ import {
   LIVE_ROW_STOP_SHUTDOWN,
   LIVE_ROW_STOP_TEARDOWN,
   agentSwitchFreshStartLine,
+  agentSwitchWaitingLine,
   agentUnreadableDeferLine,
   freshStartLine,
   liveRowStopCauseText,
@@ -4186,6 +4188,10 @@ export async function reconnectMcpWithCause(
           coveredState = fresh.row.state
           return fresh.row
         },
+        beforePause: fresh => {
+          const persona = configuredPersonaForDelivery(key)
+          return persona ? coveredPauseStepOf(persona, fresh) : 'deferred'
+        },
         pause: () => withOutageDetection(key, undefined, 'pause', client => client.pause({ instance_id: personaInstanceId(key), only_if_waiting: true }), { client }),
         resume: async (finished): Promise<CoveredResumeDecision> => {
           // AD's observed end releases the old lease. Reacquire it before
@@ -4216,7 +4222,7 @@ export async function reconnectMcpWithCause(
         const { replacing, rowAgent } = replacement
         return await handOff(() => replaceCoveredRow(key, replacing, rowAgent, coveredState, ready, options.isStartup === true))
       }
-      // Unsupported clients and malformed calls never become automatic pause loops.
+      // Waiting Agent switches, unsupported clients and malformed calls never become automatic pause loops.
       if (answer === 'restart-required') {
         finish()
         return { outcome: 'transient', retryDisabled: true }
@@ -8772,6 +8778,22 @@ function settleCoveredReuse(key: string, persona: Persona, reused: ReuseSpawnRes
   if (sequenceLaunchCounted(reused) && !reused.pendingOnlyArmed && !isAtCap(key, RESTART_FAILURE_CAP) && ready()) {
     scheduleRestart(key, persona.working_directory)
   }
+}
+
+/**
+ * Covered recovery is not a Launch. Compare the row already read before
+ * its conditional pause: a known switch waits, an unreadable Agent uses
+ * the ordinary defer line, and only a match permits the pause. The later
+ * resume decision still compares its own finished row independently.
+ */
+export function coveredPauseStepOf(persona: Persona, row: GetResult): CoveredPauseDecision {
+  const ref = personaRef(persona)
+  const { agentComparison } = compareRowToPersona(row, persona, spawnHomeDir(), undefined, _configDirFs)
+  if (agentComparison.kind === ROW_AGENT_DIFFERENT) {
+    console.error(agentSwitchWaitingLine(ref, persona.key, agentComparison.rowAgent, agentComparison.configuredAgent))
+    return 'restart-required'
+  }
+  return agentStepAt(ref, agentComparison) === 'defer' ? 'deferred' : 'ready'
 }
 
 /** The covered reconnect's resume decision (`coveredResumeStepOf`). */

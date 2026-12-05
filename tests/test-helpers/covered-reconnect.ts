@@ -8,7 +8,7 @@ import type { GetResult } from 'agent-director'
 import type { DeliveryLifecycle } from '../../src/delivery-lifecycle.ts'
 import type { Persona, PersonaConfig } from '../../src/config.ts'
 import { AGENT_DIRECTOR_DEAD_STATES } from '../../src/liveness-reading.ts'
-import { coveredResumeStepOf, isNoTranscriptResumeError, OWN_ROW_READ_ROW, type ReconnectResult } from '../../src/session-manager.ts'
+import { coveredPauseStepOf, coveredResumeStepOf, isNoTranscriptResumeError, OWN_ROW_READ_ROW, type ReconnectResult } from '../../src/session-manager.ts'
 import { personaInstanceId } from '../../src/persona-identity.ts'
 import { getSessionByPersona } from '../../src/registry.ts'
 import { makeStubClient } from './agent-director-stub.ts'
@@ -46,8 +46,8 @@ export async function runEnabledReconnectBranch(options: {
     },
     withOutageDetection: async (_key: string, _unused: unknown, _verb: string, call: (client: typeof options.client) => Promise<unknown>) => call(client),
     configuredPersonaForDelivery: (key: string) => options.persona?.key === key ? options.persona : undefined,
-    // The branch's resume decision on the row it read after the pause, the production one.
-    configuredDeliveryConfig: () => options.config, coveredResumeStepOf, COVERED_RESUME_REPLACEMENT, COVERED_RESUME_RESUMED,
+    // The production decisions on the rows the branch reads before and after its pause.
+    configuredDeliveryConfig: () => options.config, coveredPauseStepOf, coveredResumeStepOf, COVERED_RESUME_REPLACEMENT, COVERED_RESUME_RESUMED,
     // The common window's preparation and reaction capture are exercised by
     // session-manager's launch tests. This source-callback harness observes the
     // exact applied persona handed to that boundary by covered reconnect.
