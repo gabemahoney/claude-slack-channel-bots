@@ -294,6 +294,7 @@ import {
 import { RESTART_FAILURE_CAP } from '../src/restart.ts'
 import {
   reconcileOrphans,
+  setDeliveryPersonaLookup,
   setSessionNotifier,
   spawnForPersona,
   startupSessionManager,
@@ -6958,6 +6959,12 @@ function makeBringUpFixture(opts: BringUpFixtureOptions = {}): BringUpFixture {
   const names = opts.names ?? [OUTCOME_A, OUTCOME_B]
   const h = makeConnectionHarness(names.map(name => ({ ...opts.specs?.[name], name })), dir, { files: true, dryRun, stubOptions: opts.slack })
   let applied: readonly Persona[] = h.personas
+  // The same live applied authority as the controller, as main installs it
+  // before any launch. A removed entry grants no launch delivery.
+  setDeliveryPersonaLookup(
+    key => applied.find(persona => persona.key === key),
+    () => h.config ? { ...h.config, personas: [...applied] } : undefined,
+  )
   const launches: string[] = []
   const events: { key: string; text: unknown }[] = []
   const credentialOpens: string[] = []
@@ -7108,6 +7115,18 @@ describe('bring-up outcomes ()', () => {
   let ad: StubSpawnPath
 
   const spawnedIds = () => ad.spawnedIds()
+  // Independent contract oracle: retain exact instance order/count and also
+  // pin every attempted spawn's delivery and matching Template.
+  const expectSpawned = (...personas: Persona[]) => {
+    const template = { busy_send: 'slack-channel-bot', typed: 'slack-channel-bot-typed' }
+    expect(ad.calls.spawnCalls.map(({ instance_id, delivery, template }) => ({ instance_id, delivery, template }))).toEqual(
+      personas.map(persona => ({
+        instance_id: `cscb_${persona.key}`,
+        delivery: persona.agent_delivery,
+        template: template[persona.agent_delivery],
+      })),
+    )
+  }
   const startupErrorsLog = () => join(dir, 'state', 'startup-errors.log')
 
   beforeEach(() => {
@@ -7146,6 +7165,7 @@ describe('bring-up outcomes ()', () => {
     }
     console.error = originalError
     resetStubSpawnPath()
+    setDeliveryPersonaLookup(() => undefined)
     setSessionNotifier(undefined)
     _resetOutageState()
     _resetBackoffState()
@@ -7389,7 +7409,7 @@ describe('bring-up outcomes ()', () => {
   describe('the start pass: one broken persona per cause beside a healthy one', () => {
     test.each(NOT_UP_CAUSES)('%s — A ends %s and keeps its surviving agent-director row through the sweep, the pass and its retries; B is up, launched and serving; A is not launched; A’s instance’s MCP registration is refused while B’s is admitted; nothing is posted, now or after later retries', async (_label, outcome, cls, pathOf, arrange, abandonAtMs, slackBuilt) => {
       holdRows()
-      const f = makeBringUpFixture({ spawn: true })
+      const f = makeBringUpFixture({ spawn: true, specs: { [OUTCOME_A]: { agent_delivery: 'typed' } } })
       const [a, b] = f.personas as [Persona, Persona]
       arrange(f, a)
       addSurvivingRow(a, 'waiting')
@@ -7408,7 +7428,7 @@ describe('bring-up outcomes ()', () => {
 
       // B's launch does not wait for A: recorded before the fake clock has moved.
       await waitForReal(() => spawnedIds().length > 0)
-      expect(spawnedIds()).toEqual([`cscb_${b.key}`])
+      expectSpawned(b)
       expect(f.h.clock.now()).toBe(0)
       if (abandonAtMs > 0) {
         await f.h.clock.advanceTo(abandonAtMs - 1)
@@ -7453,7 +7473,7 @@ describe('bring-up outcomes ()', () => {
       // still there, untouched, and its instance is still refused.
       await f.h.clock.advance(HOUR_MS)
       expect(f.controller.state(a.key)?.outcome).toBe(outcome)
-      expect(spawnedIds()).toEqual([`cscb_${b.key}`])
+      expectSpawned(b)
       expect(f.launches).toEqual([])
       if (!slackBuilt) expect(f.h.slack.buildsOf(a.key)).toEqual([])
       const later = await connectSession(f, a.working_directory)
@@ -7477,13 +7497,13 @@ describe('bring-up outcomes ()', () => {
     })
 
     test('the start pass returns while A is still retrying (its start() never settled), B’s launch did not wait for A, and A is launched from its own retry once Slack answers', async () => {
-      const f = makeBringUpFixture({ spawn: true, slack: { [OUTCOME_A]: { connect: [{ kind: 'never' }] } } })
+      const f = makeBringUpFixture({ spawn: true, specs: { [OUTCOME_A]: { agent_delivery: 'typed' } }, slack: { [OUTCOME_A]: { connect: [{ kind: 'never' }] } } })
       const [a, b] = f.personas as [Persona, Persona]
       let result: StartupSessionManagerResult | undefined
       const pass = startupSessionManager(f.h.config!, { bringUp: f.controller }).then(r => (result = r))
 
       await waitForReal(() => spawnedIds().length > 0)
-      expect(spawnedIds()).toEqual([`cscb_${b.key}`])
+      expectSpawned(b)
       expect(f.h.clock.now()).toBe(0)
       await f.h.clock.advanceTo(9_999)
       expect(result).toBeUndefined()
@@ -7496,13 +7516,13 @@ describe('bring-up outcomes ()', () => {
       expect(result!.perPersona.find(p => p.key === a.key)).toMatchObject({ action: 'not-brought-up', outcome: 'retrying' })
       expect(f.controller.state(a.key)?.outcome).toBe('retrying')
       expect(f.h.manager.status(a.key)).toMatchObject({ state: 'retrying', phase: 'bring-up', retryInMs: 5_000 })
-      expect(spawnedIds()).toEqual([`cscb_${b.key}`])
+      expectSpawned(b)
 
       // A's retry succeeds on its own timer; the controller launches it through the real spawn path, once.
       await f.h.clock.advance(5_000)
       expect(f.controller.state(a.key)?.outcome).toBe('up')
       await waitForReal(() => spawnedIds().length > 1)
-      expect(spawnedIds()).toEqual([`cscb_${b.key}`, `cscb_${a.key}`])
+      expectSpawned(b, a)
       expect(f.launches).toEqual([a.key])
       expect(linesOf(f, a).filter(line => line.includes('up after its bring-up retry (Slack)'))).toHaveLength(1)
       await expectServes(f, a)
@@ -7599,6 +7619,7 @@ describe('bring-up outcomes ()', () => {
       let launched: Awaited<ReturnType<typeof spawnForPersona>> | undefined
       const f: BringUpFixture = makeBringUpFixture({
         dropSessions: true,
+        specs: { [OUTCOME_A]: { agent_delivery: 'typed' } },
         // The controller's launch after the retry, through the real ladder (as server.ts's launch).
         launch: async persona => (launched = await spawnForPersona(persona, f.h.config!, false)),
       })
@@ -7630,7 +7651,8 @@ describe('bring-up outcomes ()', () => {
       expect(launched).toEqual({ key: a.key, action })
       expect(adCallsFor(idOf(a))).toEqual(reuseCalls)
       expect([...rows.keys()]).toEqual([idOf(a), ORPHAN_ID])
-      expect(spawnedIds()).toEqual([idOf(b), idOf(a)])
+      expectSpawned(b, a)
+      expect(ad.calls.resumeCalls).toEqual(state === 'ended' ? [{ instance_id: idOf(a), delivery: 'typed' }] : [])
       expect(getOutageFlags(a.key).has('cwd-unreachable')).toBe(false)
 
       // The instance registers again from its own directory, with no restart of anything.

@@ -7580,7 +7580,7 @@ describe('same-identity Agent Delivery service confirmation (real lifecycle and 
     const from = run.composition!.instanceCallsOf('bravo').length
     await applyConfig(run, [alpha!, { ...bravo!, agent_delivery: 'typed' }])
     expect(instanceCallsSince(run, 'bravo', from)).toEqual(['spawn ErrInstanceIdCollision', 'resume ok'])
-    expect(run.composition!.agentDirector.resumeCalls).toEqual([{ instance_id: personaInstanceId(h.key('bravo')) }])
+    expect(run.composition!.agentDirector.resumeCalls).toEqual([{ instance_id: personaInstanceId(h.key('bravo')), delivery: 'typed' }])
     expect(h.rowOf('bravo')).toMatchObject({ state: 'waiting', cwd: bravo!.working_directory })
     expect(run.retiredKeys.snapshot().entries.size).toBe(0)
     expectNoPostNoLeak(run)

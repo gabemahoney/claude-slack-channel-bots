@@ -208,8 +208,11 @@ function expectNoPostYet(h: RecoveryHarness): void {
 async function refuse(h: RecoveryHarness, key: string, make: (verb: string) => Error = errTmuxUnresponsive): Promise<number> {
   h.script({ spawnError: make('spawn') })
   const at = h.clock.now()
-  await h.launch(key)
+  const spawns = h.stub.calls.spawnCalls.length
+  const result = await h.launch(key)
   h.script({ spawnError: undefined })
+  expect(result).toEqual({ key, action: SPAWN_ACTION_RETRYING })
+  expect(h.stub.calls.spawnCalls).toHaveLength(spawns + 1)
   expect(h.tmuxUnresponsive.holds(key)).toBe(true)
   return at
 }
@@ -1570,6 +1573,46 @@ const TIMER_STOPS: readonly [string, TimerStop][] = [
   ['a teardown', STOP_TORN_DOWN],
 ]
 
+test.each([false, true])('after removal from the applied configuration, a later launch defers without a call, refusal, retry timer or post (health ticks: %s)', async healthTicks => {
+  const { h, p } = build(TICK_MODE)
+  const thresholdMs = adAlertThresholdMsInEffect()
+  const at = await refuse(h, p)
+  await STOP_NOT_APPLIED.drive(h, p)
+  const beforeCalls = callCounts(h)
+  const beforeTriggers = [...h.triggers]
+  const started = conditionStartedLines(h, p)
+  expect(h.controller.isArmed(p)).toBe(false)
+  expect(h.clock.pendingCount()).toBe(0)
+  expect(noticeAndEndLines(h, p)).toEqual([alertCancelledLine(p, STOP_NOT_APPLIED.reason)])
+
+  // SR-3.1: without an applied entry there is no delivery to authorize a
+  // Launch. Even a stub ready to refuse must never receive a spawn/resume.
+  h.script({ spawnError: errTmuxUnresponsive('spawn') })
+  await h.advance(halfFirstWaitMs())
+  expect(await h.launch(p)).toEqual({ key: p, action: 'deferred' })
+  expect(callCounts(h)).toEqual(beforeCalls)
+  expect(h.triggers).toEqual(beforeTriggers)
+  expect(h.controller.isArmed(p)).toBe(false)
+  expect(h.clock.pendingCount()).toBe(0)
+  for (let n = 0; n < 3; n++) {
+    await h.advance(thresholdMs)
+    if (healthTicks) tick(h)
+  }
+  expect(callCounts(h)).toEqual(beforeCalls)
+  expect(h.triggers).toEqual(beforeTriggers)
+  expect(h.controller.isArmed(p)).toBe(false)
+  expect(h.clock.pendingCount()).toBe(0)
+  expect(h.tmuxUnresponsive.firstRefusalAt(p)).toBe(at)
+  expect(conditionStartedLines(h, p)).toEqual(started)
+  expectPosts(h, [])
+  // Tick mode retains the existing once-only diagnostic that the onset
+  // was held by the stop; neither it nor the one cancel line is a post.
+  expect(noticeAndEndLines(h, p)).toEqual([
+    alertCancelledLine(p, STOP_NOT_APPLIED.reason),
+    ...(healthTicks ? [onsetStoppedLine(p)] : []),
+  ])
+})
+
 // The health check is on in these cases and no tick runs, so no onset posts:
 // the alert is the only notice the stops can touch.
 describe('tmux-unresponsive: the alert and the retry timer’s stops', () => {
@@ -1656,7 +1699,7 @@ describe('tmux-unresponsive: the alert and the retry timer’s stops', () => {
 
   test.each<[string, TimerStop]>([
     ['a teardown (teardown(key))', STOP_TORN_DOWN],
-    ['the persona not in the applied configuration', STOP_NOT_APPLIED],
+    ['removal followed by re-add in the same episode', STOP_NOT_APPLIED],
   ])('after a terminal stop by %s, a later refusal arms the retry timer but never the alert check', async (_what, stop) => {
     const { h, p } = build(TICK_MODE)
     const thresholdMs = adAlertThresholdMsInEffect()
@@ -1664,6 +1707,9 @@ describe('tmux-unresponsive: the alert and the retry timer’s stops', () => {
     await stop.drive(h, p)
 
     await h.advance(halfFirstWaitMs())
+    // persona-episodes.ts keeps a terminal mark for the whole episode;
+    // restoring the applied entry alone neither ends nor forgets it.
+    if (stop === STOP_NOT_APPLIED) h.reAdd(p)
     await refuse(h, p)
 
     expect(h.controller.isArmed(p)).toBe(true)
@@ -1801,7 +1847,7 @@ describe('tmux-unresponsive: the onset and the retry timer’s stops', () => {
   })
 
   test.each<[string, TimerStop]>([
-    ['a removal from the applied configuration', STOP_NOT_APPLIED],
+    ['removal followed by re-add in the same episode', STOP_NOT_APPLIED],
     ['a teardown’s submit (teardown(key), the condition kept)', STOP_TORN_DOWN],
   ])('with the health check on, after P’s retry timer is stopped by %s no tick posts its onset, not even after a later refusal arms the timer again', async (_what, stop) => {
     const { h, p, b } = build(TICK_MODE)
@@ -1816,7 +1862,9 @@ describe('tmux-unresponsive: the onset and the retry timer’s stops', () => {
     const lines = [alertCancelledLine(p, stop.reason), onsetStoppedLine(p)]
     expect(noticeAndEndLines(h, p)).toEqual(lines)
 
-    // A refusal landing after it (a launch still in flight) arms the timer again.
+    // Re-add supplies delivery again without ending the episode's terminal
+    // stop. The teardown row still models a late refusal as before.
+    if (stop === STOP_NOT_APPLIED) h.reAdd(p)
     await refuse(h, p)
     expect(h.controller.isArmed(p)).toBe(true)
     for (let n = 0; n < 3; n++) {

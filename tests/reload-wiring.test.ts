@@ -694,17 +694,17 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
   })
 
   // step 5: the refresh rewrites only the memory-read rules; the
-  // template's server-wide arguments keep their start-time values (the
+  // Templates' server-wide arguments keep their start-time values (the
   // server-wide row). `templateRefresh` is required, so the typecheck
   // catches it missing; it cannot catch arguments rebuilt from the applied
   // config at apply (a confirmed server-wide change would then reach the
   // template at once), taken from a second install, or a stand-in client.
-  test('step 5\'s template refresh gets exactly the params the one boot install wrote, captured at start, and the agent-director client', () => {
+  test('step 5\'s template refresh gets each Template\'s own params from the one boot install, captured at start, and the agent-director client', () => {
     const refresh = objectProperties(onlyCallProps('createPersonaLifecycle').get('templateRefresh') ?? '')
     expect([...refresh.keys()].sort()).toEqual(['getClient', 'installed'])
     expect(refresh.get('getClient')).toBe('getClient')
 
-    // `installed` is `<boot install>.params`, where the boot install is
+    // `installed` holds each `<boot install>.templates.<delivery>.params`, where the boot install is
     // `const <name> = await installSlackChannelBotTemplate(<applied config>)`:
     // the only install, run on every start in main()'s own statement list,
     // after the start set the applied config and before detection is armed
@@ -713,7 +713,10 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
     const installs = [...SERVER_CODE.matchAll(/\bconst\s+(\w+)\s*=\s*await\s+installSlackChannelBotTemplate\s*\(/g)]
     expect(installs).toHaveLength(1)
     const installed = installs[0]![1]!
-    expect(refresh.get('installed')).toBe(`${installed}.params`)
+    expect([...objectProperties(refresh.get('installed') ?? '')]).toEqual([
+      ['busy_send', `${installed}.templates.busy_send.params`],
+      ['typed', `${installed}.templates.typed.params`],
+    ])
     const installAt = installs[0]!.index!
     expect(callsOf(SERVER_CODE, 'installSlackChannelBotTemplate')).toEqual([installAt + installs[0]![0].lastIndexOf('installSlackChannelBotTemplate')])
     expect(onlyCallArguments(SERVER_CODE, 'installSlackChannelBotTemplate').trim()).toBe(loadedConfigName(SERVER_CODE))
