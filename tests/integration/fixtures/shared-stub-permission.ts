@@ -20,7 +20,8 @@
  * HOME and AD's real image store stay unchanged. No pane or store writes.
  * 30 s process deadline; 5 s AD calls; metadata-only stdout, redacted failure
  * naming only a fixed step label and the last bound row's state, then one
- * metadata line of fixed labels, command, key, counts and times.
+ * metadata line of fixed labels, command, key, counts and times. A pairing
+ * failure also emits one hash-only record of the exact receipt inputs.
  * notice-resume also accepts the same-session row a server start already
  * resumed, without resuming it again.
  */
@@ -76,16 +77,42 @@ function scratchPath(root: string, path: string, directory = false): string {
   } else requireFact(!directory)
   return path
 }
-function boundedText(path: string, absent = false, limit = 1024 * 1024): string {
-  if (absent && !existsSync(path)) return ''
+function boundedText(path: string, absent = false, limit = 1024 * 1024,
+  diagnostic?: (facts: Omit<import('./stub-submission-audit.ts').ReceiptQueueRead, 'file'>) => void): string {
+  const started = diagnostic ? Date.now() : 0
+  if (absent && !existsSync(path)) {
+    try { diagnostic?.({ absent: true, read_started_at: started, read_finished_at: Date.now(),
+      before: null, after: null, path_after: null, bytes: 0, complete_bytes: 0, last_line_complete: null }) }
+    catch { /* observation only */ }
+    return ''
+  }
   const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW)
+  let before: ReturnType<typeof fstatSync> | undefined, bytes: Buffer | undefined
   try {
     const st = fstatSync(fd)
+    before = st
     requireFact(st.isFile() && st.size <= limit)
-    const bytes = Buffer.alloc(st.size)
+    bytes = Buffer.alloc(st.size)
     requireFact(readSync(fd, bytes, 0, bytes.length, 0) === bytes.length)
     return bytes.toString('utf8')
-  } finally { closeSync(fd) }
+  } finally {
+    if (diagnostic) {
+      // Inspect the descriptor actually read and whether the path was replaced.
+      // These best-effort facts never alter the bytes or the reader's verdict.
+      try {
+        const metadata = (st: ReturnType<typeof fstatSync> | undefined) => st ?
+          { dev: Number(st.dev), ino: Number(st.ino), size: Number(st.size), mtime_ms: Number(st.mtimeMs) } : null
+        let after: ReturnType<typeof fstatSync> | undefined, pathAfter: ReturnType<typeof lstatSync> | undefined
+        try { after = fstatSync(fd) } catch { /* retain the other observations */ }
+        try { pathAfter = lstatSync(path) } catch { /* retain the descriptor observations */ }
+        diagnostic({ read_started_at: started, read_finished_at: Date.now(),
+          before: metadata(before), after: metadata(after), path_after: metadata(pathAfter),
+          bytes: bytes?.length ?? 0, complete_bytes: bytes ? bytes.lastIndexOf(10) + 1 : 0,
+          last_line_complete: bytes ? bytes.length === 0 || bytes.at(-1) === 10 : null })
+      } catch { /* observation only */ }
+    }
+    closeSync(fd)
+  }
 }
 function appendControl(path: string, text: string): void {
   const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NONBLOCK | constants.O_NOFOLLOW, 0o600)
@@ -442,6 +469,7 @@ async function run() {
   requireFact(selected === 'displayed-states\t' + work || (notice && selected === 'at-once\t' + work))
   const pkg = process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots'
   const { personaInstanceId } = await import(join(pkg, 'src/persona-identity.ts'))
+  const { redactSlackLogText } = await import(join(pkg, 'src/slack-log-redaction.ts'))
   if (notice) {
     failureStep = 'notice prerequisites'
     const stateDir = scratchPath(root, process.env.SLACK_STATE_DIR!, true)
@@ -547,22 +575,32 @@ async function run() {
       // not retried: it might still execute.
       requireFact(commands.filter(c => c === 'receipt' || c.startsWith('receipt:')).length === prior)
       const queuePath = scratchPath(root, join(process.env.SLACK_STATE_DIR!, 'queue', `${key}.jsonl`))
-      const queue = () => [queuePath, ...(archive ? [scratchPath(root, archive)] : [])].flatMap(path => {
-        const text = boundedText(path, true)
+      const queue = (reads: import('./stub-submission-audit.ts').ReceiptQueueRead[]) => [queuePath, ...(archive ? [scratchPath(root, archive)] : [])].flatMap(path => {
+        const text = boundedText(path, true, 1024 * 1024, facts => reads.push({ file: path === queuePath ? 'live' : 'archive', ...facts }))
         return text.slice(0, text.lastIndexOf('\n') + 1).split('\n').filter(Boolean).map(line => JSON.parse(line))
       })
       const target = token ? JSON.parse(token) : undefined
       if (target) requireFact(typeof target.channel === 'string' && typeof target.ts === 'string')
       const held = async () => {
-        const current = observe(), rows = queue()
+        const readOrder: import('./stub-submission-audit.ts').ReceiptPairingEvidence['read_order'] = []
+        const queueReads: import('./stub-submission-audit.ts').ReceiptQueueRead[] = []
+        const localStart = Date.now(), current = observe()
+        readOrder.push({ stage: 'local-hooks', started_at: localStart, finished_at: Date.now() })
+        const queueStart = Date.now(), rows = queue(queueReads)
+        readOrder.push({ stage: 'queue', started_at: queueStart, finished_at: Date.now() })
+        const allStart = Date.now()
         const all = first.busy_send === 'covered' ? await readStubHooks(root, id) : current
+        readOrder.push({ stage: first.busy_send === 'covered' ? 'all-session-hooks' : 'reuse-local-hooks',
+          started_at: allStart, finished_at: Date.now() })
         // The scenario archive preserves accepts removed by compaction.
         if (archive) {
           const issues = auditSubmissions(rows, all)
           for (const line of formatSubmissionIssues(issues)) console.error(line)
           requireFact(!issues.length)
         }
-        try { return pairReceipt(rows, all, target, first) }
+        try { return pairReceipt(rows, all, target, first, {
+          local_hooks: current, read_order: readOrder, queue_reads: queueReads, redact: redactSlackLogText,
+        }) }
         catch (error) {
           const issues = (error as { issues?: import('./stub-submission-audit.ts').SubmissionIssue[] }).issues ?? auditSubmissions(rows, all)
           for (const line of formatSubmissionIssues(issues)) console.error(line)

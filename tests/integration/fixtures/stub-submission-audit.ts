@@ -69,7 +69,33 @@ function unfinishedAccepted(queue: QueueRow[], receipts: HookRecord[], parts: Re
         : facts.some(r => r.kind === 'delivered' && r.part === p.part)))
   }).sort((a, b) => a.seq - b.seq)
 }
-export function pairReceipt(queue: QueueRow[], hooks: HookRecord[], target?: { channel: string; ts: string }, row?: WorkerRow): HookRecord | undefined {
+/** Input observations only: collecting these never adds an AD read or authorizes a receipt. */
+export interface ReceiptQueueRead {
+  file: 'live' | 'archive'
+  read_started_at: number; read_finished_at: number
+  before: ReceiptFileIdentity | null; after: ReceiptFileIdentity | null; path_after: ReceiptFileIdentity | null
+  bytes: number; complete_bytes: number; last_line_complete: boolean | null
+  absent?: boolean
+}
+interface ReceiptFileIdentity { dev: number; ino: number; size: number; mtime_ms: number }
+export interface ReceiptPairingEvidence {
+  local_hooks: HookRecord[]
+  read_order: { stage: string; started_at: number; finished_at: number }[]
+  queue_reads: ReceiptQueueRead[]
+  redact: (text: string) => string
+}
+export function pairReceipt(queue: QueueRow[], hooks: HookRecord[], target?: { channel: string; ts: string }, row?: WorkerRow,
+  evidence?: ReceiptPairingEvidence): HookRecord | undefined {
+  try { return pairReceiptInput(queue, hooks, target, row) }
+  catch (error) {
+    // Rendering and stderr failures must never replace the original error.
+    try {
+      if (evidence) console.error('stub-receipt-evidence: ' + JSON.stringify(receiptFailureEvidence(queue, hooks, target, row, evidence, error)))
+    } catch { /* observation only */ }
+    throw error
+  }
+}
+function pairReceiptInput(queue: QueueRow[], hooks: HookRecord[], target?: { channel: string; ts: string }, row?: WorkerRow): HookRecord | undefined {
   if (row?.busy_send === 'covered') hooks = hooks.filter(h => h.instance_id === row.instance_id)
   const submitted = hooks.filter(r => r.command === 'submitted'), receipts = hooks.filter(r => r.command === 'receipt')
   // Check all submission identities even when older accepted rows compacted.
@@ -92,6 +118,77 @@ export function pairReceipt(queue: QueueRow[], hooks: HookRecord[], target?: { c
     })
   }
   return held
+}
+
+/** Closed metadata projection: never pass text, free errors or arbitrary fields to stderr. */
+function receiptMetadata(value: object, fields: string[], redact: (text: string) => string): Record<string, unknown> {
+  const enums: Record<string, readonly string[]> = {
+    kind: ['accepted', 'fixed', 'sent', 'submitted', 'delivered', 'refused', 'withdrawn', 'abandoned', 'hold-withdrawn', 'released', 'parked', 'reply-reminder'],
+    command: ['submitted', 'receipt'], event: ['UserPromptSubmit', 'FileChanged', 'Stop', 'none'],
+    compact: ['key', 'allocation'], send_kind: ['text', 'enter'],
+  }
+  return Object.fromEntries(Object.entries(value).filter(([key]) => fields.includes(key)).map(([key, value]) => {
+    const valid = enums[key] ? enums[key].includes(value) : key === 'text_hash' ? typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) :
+      key === 'busy_send' ? typeof value === 'string' :
+      key === 'session_id' ? typeof value === 'string' && /^[a-f0-9-]{36}$/.test(value) :
+      key === 'instance_id' ? typeof value === 'string' && /^cscb_[a-z0-9_]+$/.test(value) :
+      key === 'channel' ? typeof value === 'string' && /^[CDG][A-Z0-9]+$/.test(value) :
+      typeof value === 'number' && Number.isFinite(value) || typeof value === 'string' && /^\d{1,16}(\.\d{1,9})?$/.test(value)
+    return [key, valid ? evidenceWord(value, redact) : invalidEvidence(value)]
+  }))
+}
+function receiptQueueImage(queue: QueueRow[], redact: (text: string) => string): object[] {
+  const grouped = new Map<number, QueueRow[]>()
+  for (const row of queue) {
+    if (!grouped.has(row.seq)) grouped.set(row.seq, [])
+    grouped.get(row.seq)!.push(row)
+  }
+  return [...grouped].map(([seq, rows]) => ({ seq: receiptMetadata({ seq }, ['seq'], redact).seq,
+    storage: [...new Set(rows.filter(r => r.kind === 'accepted').map(r => !r.compact ? 'full' :
+      ['key', 'allocation'].includes(r.compact) ? r.compact : invalidEvidence(r.compact)))],
+    state: rows.map(r => receiptMetadata(r, ['kind', 'compact', 'received_at', 'released_at', 'delivered_at',
+      'at', 'channel', 'ts', 'part', 'attempt', 'send_kind', 'instance_id', 'session_id'], redact)),
+    fixed_parts: rows.filter(r => r.kind === 'fixed').flatMap(r => r.parts?.map((text, i) => typeof text === 'string'
+      ? { part: i + 1, bytes: Buffer.byteLength(text), text_hash: textHash(text) }
+      : { part: i + 1, invalid: invalidEvidence(text) }) ?? []),
+  }))
+}
+function receiptFailureEvidence(queue: QueueRow[], all: HookRecord[], target: { channel: string; ts: string } | undefined,
+  row: WorkerRow | undefined, evidence: ReceiptPairingEvidence, error: unknown): object {
+  const covered = row?.busy_send === 'covered'
+  const hooks = covered ? all.filter(h => h.instance_id === row.instance_id) : all
+  const submitted = hooks.filter(h => h.command === 'submitted'), receipts = hooks.filter(h => h.command === 'receipt')
+  const held = submitted.filter(h => (!covered || h.session_id === row?.session_id) &&
+    !receipts.some(r => r.text_hash === h.text_hash && (!covered || r.session_id === h.session_id)))
+  const parts = identities(queue)
+  const hook = (h: HookRecord) => receiptMetadata(h, ['command', 'event', 'text_hash', 'at', 'instance_id', 'session_id'], evidence.redact)
+  const projectedHooks = (hs: HookRecord[]) => hs.filter(h => ['submitted', 'receipt'].includes(h.command)).map(hook)
+  const reason = error instanceof Error ? error.message.split(' ')[0]! : ''
+  const number = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? v : null
+  const fileIdentity = (v: ReceiptFileIdentity | null) => v &&
+    ({ dev: number(v.dev), ino: number(v.ino), size: number(v.size), mtime_ms: number(v.mtime_ms) })
+  return { event: 'receipt-pairing-failure',
+    reason: ['already-receipted-or-duplicate', 'duplicate', 'text-matching-no-unique-accepted-item', 'not-yet-released'].includes(reason) ? reason : 'pairing-error',
+    row: receiptMetadata(row ?? {}, ['instance_id', 'session_id', 'busy_send'], evidence.redact), route: covered ? 'covered' : 'legacy',
+    target: target ? receiptMetadata(target, ['channel', 'ts'], evidence.redact) : null,
+    read_order: evidence.read_order.map(r => ({
+      stage: ['local-hooks', 'queue', 'all-session-hooks', 'reuse-local-hooks'].includes(r.stage) ? r.stage : 'invalid',
+      started_at: number(r.started_at), finished_at: number(r.finished_at) })),
+    queue_reads: evidence.queue_reads.map(r => ({ file: ['live', 'archive'].includes(r.file) ? r.file : 'invalid',
+      read_started_at: number(r.read_started_at), read_finished_at: number(r.read_finished_at),
+      before: fileIdentity(r.before), after: fileIdentity(r.after), path_after: fileIdentity(r.path_after),
+      bytes: number(r.bytes), complete_bytes: number(r.complete_bytes),
+      last_line_complete: typeof r.last_line_complete === 'boolean' ? r.last_line_complete : null,
+      ...(r.absent === true ? { absent: true } : {}) })),
+    local_hooks: projectedHooks(evidence.local_hooks), all_session_hooks: covered ? projectedHooks(all) : null,
+    held: held.map(h => { const matches = parts.filter(p => p.identity === h.text_hash)
+      .map(p => ({ seq: receiptMetadata(p, ['seq'], evidence.redact).seq, part: p.part }))
+      return { ...hook(h), match_count: matches.length, matches } }),
+    identity_counts: { full_accepted: new Set(queue.filter(r => r.kind === 'accepted' && !r.compact).map(r => r.seq)).size,
+      fixed_parts: parts.length, submitted: submitted.length, receipt: receipts.length, held: held.length },
+    identities: parts.map(p => ({ seq: receiptMetadata(p, ['seq'], evidence.redact).seq, part: p.part, text_hash: p.identity })),
+    queue: receiptQueueImage(queue, evidence.redact),
+  }
 }
 
 /** Route selection is always an observed AD row, never a queue-shape guess.
