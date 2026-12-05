@@ -1,4 +1,4 @@
-import { errDeliveryMissing, errDeliveryUnsupported } from './test-helpers/agent-director-stub.ts'
+import { errCantSend, errDeliveryMissing, errDeliveryUnsupported } from './test-helpers/agent-director-stub.ts'
 import { sentinelInMessage } from './test-helpers/credentials.ts'
 import { refusedPersona } from './test-helpers/persona-config.ts'
 /** Production engine + server adapter, retained journals and authoritative AD facts. */
@@ -20,7 +20,339 @@ import { expectPendingOnlyWatch, makeRecoveryHarness, personaOf, personaRow, ret
 import { cannedBusyResult, cannedDeliveryLookup, cannedSpawnResult, cannedStatusResult, errCallTimeout, errCwdNotFound, errInstanceIdCollision, errInvalidFlags, errJsonlMissing, errJsonlNeverWritten, errNoSessionId, errSpawnNotPausableExitUncertain, errTmuxSessionConflict, errTmuxSessionCreate } from './test-helpers/agent-director-stub.ts'
 import { PRE_AGENT_DELIVERY_AD_VERSION, COVERED_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { makeTransport, makeSessionServer } from './test-helpers/persona-routing-harness.ts'
-import { assertNoLeak } from './test-helpers/credentials.ts'
+import { assertNoLeak, writtenFile } from './test-helpers/credentials.ts'
+import { heldStep, holdFirstSync } from './test-helpers/durable-io.ts'
+
+describe('Agent Delivery switches preserve queued custody', () => {
+  // Compose the existing owners once; each case supplies its own AD answers,
+  // durability gates and assertions rather than another delivery policy.
+  function makeSwitchComposition(agentDelivery: 'busy_send' | 'typed') {
+    const scope = createDeliveryAdScope()
+    const h = makeRecoveryHarness({ personas: [{ agent_delivery: agentDelivery }], deliveryScope: scope, harnessNow: true })
+    const key = h.keys[0]!, persona = personaOf(h, key)
+    const adapter = _buildReconnectSessionAdapter(k => personaOf(h, k))
+    let engine: Awaited<ReturnType<typeof makeEngineHarness>> | undefined
+    return {
+      h, key, persona, scope, adapter,
+      async start(row: ReturnType<typeof personaRow>, options: Pick<NonNullable<Parameters<typeof makeEngineHarness>[0]>, 'queueFs' | 'onEvent'> = {}) {
+        engine = await makeEngineHarness({ keys: [key], clock: h.clock, ...options,
+          clientFor: async () => h.stub.client, onRow: applyDeliveryOwnRowRead,
+          reconnect: (k, client, beforeCall) => scope.run(k, client as unknown as Client, beforeCall, async () => { await adapter(k) }),
+        })
+        _setDeliveryLifecycle(engine.lifecycle)
+        row = { ...row, jsonl_path: engine.p(key).path, transcript_status: 'present' }
+        Object.assign(engine.p(key).row, row)
+        return { engine, row }
+      },
+      async cleanup() {
+        try {
+          // Both captures must be checked while their written files exist.
+          assertNoLeak([h.captured(), engine?.errors, engine?.events, ...(engine ? [writtenFile(engine.root)] : [])])
+        } finally {
+          try { await engine?.cleanup() }
+          finally {
+            _setDeliveryLifecycle(undefined)
+            unregisterSession(key); clearNotConnectedEpisodes(); h.cleanup()
+          }
+        }
+      },
+    }
+  }
+
+  test.each(['safe Final', 'unknown'] as const)('Busy Send to Typed keeps the Conversation and reconciles %s before pending text', async outcome => {
+    const composition = makeSwitchComposition('busy_send')
+    const { h, key, persona, scope, adapter } = composition
+    let row = personaRow(h, key, { busy_send: 'covered', session_id: 'delivery-switch-conversation' })
+    let session = registerSession(persona.working_directory, key, makeTransport('before-switch'), makeSessionServer([]))
+    let engine: Awaited<ReturnType<typeof makeEngineHarness>> | undefined
+    let switched = false, original: SendKeysParams | undefined
+    const held = () => cannedBusyResult({ instance_id: row.instance_id, session_id: row.session_id })
+    const refusal = holdFirstSync(() => engine?.records(key).some(r => r.kind === 'refused') === true, { armed: false })
+    h.script({ binaryVersion: COVERED_AD_VERSION,
+      getFn: () => row, statusFn: () => cannedStatusResult({ state: row.state }),
+      pauseFn: params => {
+        expect(params.only_if_waiting).toBe(true)
+        row = { ...row, state: 'ended' }; session.connected = false; engine!.p(key).connected = false
+        return {}
+      },
+      resumeFn: params => {
+        expect(params).toEqual({ instance_id: row.instance_id, delivery: 'typed' })
+        switched = true
+        row = { ...row, state: 'waiting', busy_send: 'not_covered' }
+        session = registerSession(persona.working_directory, key, makeTransport('after-switch'), makeSessionServer([]))
+        engine!.p(key).connected = true
+        return { instance_id: row.instance_id }
+      },
+      sendKeysFn: params => {
+        if (params.send_mode) {
+          if (params.text === 'receipted part') return cannedBusyResult({ instance_id: row.instance_id, session_id: row.session_id,
+            class: 'delivered_confirmed', final: true, reason: 'delivered', wait: null })
+          original = params
+          return held()
+        }
+        // This assertion runs at the actual typed boundary, not after drain.
+        expect(switched).toBe(true)
+        expect(engine!.order).toContain('append:refused:1')
+        expect(engine!.records(key).filter(r => r.kind === 'refused')).toEqual([
+          expect.objectContaining({ seq: 1, attempt: 2 }),
+        ])
+        return engine!.client(key).sendKeys(params)
+      },
+      getDeliveryFn: params => {
+        expect(params).toEqual({ caller_uuid: original!.caller_uuid!, delivery_request_id: original!.delivery_request_id! })
+        if (!switched) return cannedDeliveryLookup(held())
+        return outcome === 'unknown' ? cannedDeliveryLookup(null, 'unknown') : cannedDeliveryLookup(cannedBusyResult({
+          instance_id: row.instance_id, session_id: row.session_id, class: 'not_started', final: true,
+          reason: 'delivery_switched', resend_safe: true, retry_with: 'new_id', wait: null,
+        }))
+      },
+    })
+    try {
+      ;({ engine, row } = await composition.start(row, { queueFs: refusal.io.fs }))
+      const head = await engine.accept('multipart original', key, ['receipted part', 'pending part\n🙂'])
+      await engine.accept('queued successor', key)
+      await engine.tick(key)
+      await engine.until(() => original !== undefined)
+      expect(engine.records(key).filter(r => r.kind === 'delivered')).toEqual([
+        expect.objectContaining({ seq: head.accepted.seq, part: 1, receipt: { path: 'agent-director:get-delivery', uuid: h.stub.calls.sendKeysCalls[0]!.delivery_request_id } }),
+      ])
+      expect(engine.records(key).filter(r => r.kind === 'submitted').map(r => [r.seq, r.part])).toEqual([[1, 1], [1, 2]])
+      expect(engine.queue.openCount(key)).toBe(2)
+      const conversation = row.session_id
+      persona.agent_delivery = 'typed'
+      expect(row.busy_send).toBe('covered')
+      session.connected = false; engine.p(key).connected = false
+      expect(await scope.run(key, h.stub.client as unknown as Client, () => {}, () => adapter(key))).toBe('success')
+      expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instance_id, delivery: 'typed' }])
+      expect(row.session_id).toBe(conversation)
+      expect(row.busy_send).toBe('not_covered')
+      const callsAtSwitch = structuredClone(h.stub.calls.sendKeysCalls)
+      if (outcome === 'unknown') {
+        await engine.advance(COVERED_DELIVERY_RETRY_MS * 3)
+        expect(h.stub.calls.sendKeysCalls).toEqual(callsAtSwitch)
+        expect(h.stub.calls.getDeliveryCalls.length).toBeGreaterThan(0)
+        expect(engine.records(key).filter(r => r.kind === 'refused')).toEqual([])
+        expect(engine.records(key).filter(r => r.kind === 'delivered').map(r => [r.seq, r.part])).toEqual([[1, 1]])
+        expect(engine.records(key).filter(r => r.kind === 'submitted').map(r => [r.seq, r.part])).toEqual([[1, 1], [1, 2]])
+        expect(engine.queue.openCount(key)).toBe(2)
+      } else {
+        refusal.state.armed = true
+        // The real journal has written refusal bytes but cannot publish the
+        // durable decision until its held fsync returns.
+        await h.clock.advance(DELIVERY_ROW_POLL_MS * 4)
+        expect(refusal.io.held()).toBe(1)
+        expect(engine.order).not.toContain('append:refused:1')
+        expect(engine.queue.item(key, 1)!.records.some(r => r.kind === 'refused')).toBe(false)
+        expect(h.stub.calls.sendKeysCalls).toEqual(callsAtSwitch)
+        await h.clock.advance(COVERED_DELIVERY_RETRY_MS)
+        expect(h.stub.calls.sendKeysCalls).toEqual(callsAtSwitch)
+        refusal.gate.release()
+        await h.clock.flush()
+        await engine.until(() => engine!.queue.openCount(key) === 0)
+        expect(engine.textCalls(key).map(c => c.params.text)).toEqual(['pending part\n🙂', 'queued successor'])
+        expect(engine.keyCalls(key).map(c => c.params.key ?? c.params.text)).toEqual(['pending part\n🙂', 'Enter', 'queued successor', 'Enter'])
+        expect(h.stub.calls.sendKeysCalls.filter(p => p.send_mode).map(p => p.text)).toEqual(['receipted part', 'pending part\n🙂'])
+        expect(engine.records(key).filter(r => r.kind === 'delivered').map(r => [r.seq, r.part])).toEqual([[1, 1], [1, 2], [2, 1]])
+        expect(engine.events.filter(e => e.type === 'item-delivered').map(e => e.seq)).toEqual([1, 2])
+        const afterDrain = structuredClone(h.stub.calls.sendKeysCalls)
+        await engine.advance(COVERED_DELIVERY_RETRY_MS * 2)
+        expect(h.stub.calls.sendKeysCalls).toEqual(afterDrain)
+      }
+      expect(h.stub.calls.pauseCalls).toHaveLength(1)
+      expect(h.stub.calls.spawnCalls).toEqual([])
+      expect(h.stub.calls.readPaneCalls).toEqual([])
+      // Unknown custody deliberately reports its hold through onError.
+      expect(engine.errors).toEqual(outcome === 'unknown' ? [new Error('lookup-unknown: outcome unknown; automatic resend forbidden')] : [])
+    } finally {
+      refusal.gate.release()
+      await composition.cleanup()
+    }
+  })
+
+  test.each(['unsent', 'ambiguous sent'] as const)('Typed to Busy Send resumes the Conversation with an %s head', async pending => {
+    const composition = makeSwitchComposition('typed')
+    const { h, key, persona } = composition
+    let row = personaRow(h, key, { busy_send: 'not_covered', session_id: 'typed-switch-conversation' })
+    let session = registerSession(persona.working_directory, key, makeTransport('typed-before'), makeSessionServer([]))
+    let engine: Awaited<ReturnType<typeof makeEngineHarness>> | undefined
+    let switched = false
+    h.script({ binaryVersion: COVERED_AD_VERSION,
+      getFn: () => row, statusFn: () => cannedStatusResult({ state: row.state }),
+      spawnFn: () => { throw errInstanceIdCollision() },
+      resumeFn: params => {
+        expect(params).toEqual({ instance_id: row.instance_id, delivery: 'busy_send' })
+        switched = true
+        row = { ...row, state: 'waiting', busy_send: 'covered' }
+        session = registerSession(persona.working_directory, key, makeTransport('busy-after'), makeSessionServer([]))
+        engine!.p(key).connected = true
+        return { instance_id: row.instance_id }
+      },
+      sendKeysFn: params => {
+        if (!params.send_mode) {
+          expect(switched).toBe(false)
+          return engine!.client(key).sendKeys(params)
+        }
+        expect(switched).toBe(true)
+        expect(params).toMatchObject({ send_mode: 'wait_turn', confirmed_delivery: true })
+        return cannedBusyResult({ instance_id: row.instance_id, session_id: row.session_id,
+          class: 'delivered_confirmed', final: true, reason: 'delivered', wait: null })
+      },
+    })
+    try {
+      ;({ engine, row } = await composition.start(row, {
+        onEvent: event => { if (event.type === 'delivered' && event.part === 1 && event.seq === 1) engine!.p(key).up = false },
+      }))
+      await engine.accept('multipart original', key, ['typed receipt', 'waiting part\n🙂'])
+      await engine.accept('waiting successor', key)
+      await engine.tick(key)
+      await engine.until(() => engine!.records(key).some(r => r.kind === 'delivered'))
+      expect(engine.records(key).filter(r => r.kind === 'delivered')).toEqual([
+        expect.objectContaining({ seq: 1, part: 1, receipt: { path: engine.p(key).path, uuid: expect.any(String), offset: expect.any(Number) } }),
+      ])
+      if (pending === 'ambiguous sent') {
+        engine.p(key).autoReceipt = false; engine.p(key).up = true
+        await engine.until(() => engine!.keyCalls(key).filter(c => c.params.key === 'Enter').length === 2)
+        expect(engine.records(key).filter(r => r.kind === 'sent').map(r => [r.seq, 'part' in r ? r.part : undefined])).toEqual([[1, 1], [1, 2]])
+      }
+      expect(engine.queue.openCount(key)).toBe(2)
+      const beforeSwitch = structuredClone(h.stub.calls.sendKeysCalls), conversation = row.session_id
+      h.config.personas = [{ ...persona, agent_delivery: 'busy_send' }]
+      expect(row.busy_send).toBe('not_covered')
+      // AD reports the previous launch ended; the production collision ladder
+      // resumes that same conversation with the replacement applied entry.
+      row = { ...row, state: 'ended' }; session.connected = false; engine.p(key).connected = false
+      expect(await h.drive(h.launch(key))).toEqual({ key, action: 'resumed' })
+      expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instance_id, delivery: 'busy_send' }])
+      expect(h.stub.calls.spawnCalls).toHaveLength(1)
+      expect(h.stub.calls.spawnCalls[0]!.delivery).toBe('busy_send')
+      expect(row.session_id).toBe(conversation)
+      expect(row.busy_send).toBe('covered')
+      engine.p(key).up = true
+      if (pending === 'ambiguous sent') {
+        await engine.advance(COVERED_DELIVERY_RETRY_MS * 3)
+        expect(h.stub.calls.sendKeysCalls).toEqual(beforeSwitch)
+        expect(engine.records(key).filter(r => r.kind === 'submitted' || r.kind === 'refused')).toEqual([])
+        expect(engine.records(key).filter(r => r.kind === 'delivered').map(r => [r.seq, r.part])).toEqual([[1, 1]])
+        expect(engine.queue.openCount(key)).toBe(2)
+      } else {
+        await engine.until(() => engine!.queue.openCount(key) === 0)
+        expect(h.stub.calls.sendKeysCalls.slice(beforeSwitch.length).map(p => [p.text, p.send_mode])).toEqual([
+          ['waiting part\n🙂', 'wait_turn'], ['waiting successor', 'wait_turn'],
+        ])
+        expect(engine.records(key).filter(r => r.kind === 'submitted').map(r => [r.seq, r.part])).toEqual([[1, 2], [2, 1]])
+        expect(engine.records(key).filter(r => r.kind === 'refused')).toEqual([])
+        expect(engine.records(key).filter(r => r.kind === 'delivered').map(r => [r.seq, r.part])).toEqual([[1, 1], [1, 2], [2, 1]])
+        expect(engine.events.filter(e => e.type === 'item-delivered').map(e => e.seq)).toEqual([1, 2])
+        const afterDrain = structuredClone(h.stub.calls.sendKeysCalls)
+        await engine.advance(COVERED_DELIVERY_RETRY_MS * 2)
+        expect(h.stub.calls.sendKeysCalls).toEqual(afterDrain)
+      }
+      expect(h.stub.calls.getDeliveryCalls).toEqual([])
+      expect(h.stub.calls.readPaneCalls).toEqual([])
+      expect(h.stub.calls.killCalls).toEqual([])
+    } finally {
+      await composition.cleanup()
+    }
+  })
+
+  test('agent_not_covered racing the Typed Launch requires durable refusal and a fresh uncovered row before FIFO fallback', async () => {
+    const composition = makeSwitchComposition('busy_send')
+    const { h, key, persona } = composition
+    let row = personaRow(h, key, { busy_send: 'covered', session_id: 'racing-switch-conversation' })
+    let session = registerSession(persona.working_directory, key, makeTransport('race-before'), makeSessionServer([]))
+    let engine: Awaited<ReturnType<typeof makeEngineHarness>> | undefined
+    const answer = heldStep(), trace: string[] = []
+    let inFlight = false, switched = false, rejected = false
+    const refusal = holdFirstSync(() => engine?.records(key).some(r => r.kind === 'refused') === true, { armed: false })
+    h.script({ binaryVersion: COVERED_AD_VERSION,
+      getFn: () => {
+        if (rejected) {
+          expect(row.busy_send).toBe('not_covered')
+          expect(engine!.order).toContain('append:refused:1')
+          trace.push('fresh-uncovered')
+        }
+        return row
+      },
+      statusFn: () => cannedStatusResult({ state: row.state }),
+      spawnFn: () => { throw errInstanceIdCollision() },
+      resumeFn: params => {
+        expect(params).toEqual({ instance_id: row.instance_id, delivery: 'typed' })
+        trace.push('launch-typed'); switched = true
+        row = { ...row, state: 'waiting', busy_send: 'not_covered' }
+        session = registerSession(persona.working_directory, key, makeTransport('race-after'), makeSessionServer([]))
+        engine!.p(key).connected = true
+        return { instance_id: row.instance_id }
+      },
+      sendKeysFn: async params => {
+        if (params.send_mode) {
+          if (params.text === 'earlier receipt') return cannedBusyResult({ instance_id: row.instance_id, session_id: row.session_id,
+            class: 'delivered_confirmed', final: true, reason: 'delivered', wait: null })
+          trace.push('covered-dispatch'); inFlight = true
+          await answer.promise
+          expect(switched).toBe(true)
+          rejected = true; trace.push('cant-send')
+          throw errCantSend({ reason: 'agent_not_covered', resend_safe: true, retry_with: 'new_send' })
+        }
+        expect(trace.indexOf('fresh-uncovered')).toBeGreaterThan(trace.indexOf('cant-send'))
+        expect(engine!.order).toContain('append:refused:1')
+        trace.push('typed')
+        return engine!.client(key).sendKeys(params)
+      },
+    })
+    try {
+      ;({ engine, row } = await composition.start(row, { queueFs: refusal.io.fs }))
+      await engine.accept('multipart original', key, ['earlier receipt', 'racing part\n🙂'])
+      await engine.accept('racing successor', key)
+      await engine.tick(key)
+      // Use timer turns while the AD answer is held; awaiting tick would wait
+      // for the very reply this case is arranging to race with the Launch.
+      await h.clock.advance(DELIVERY_ROW_POLL_MS * 4)
+      expect(inFlight).toBe(true)
+      expect(engine.records(key).filter(r => r.kind === 'delivered').map(r => [r.seq, r.part])).toEqual([[1, 1]])
+      expect(engine.records(key).filter(r => r.kind === 'submitted').map(r => [r.seq, r.part])).toEqual([[1, 1], [1, 2]])
+      const conversation = row.session_id
+      h.config.personas = [{ ...persona, agent_delivery: 'typed' }]
+      expect(row.busy_send).toBe('covered')
+      row = { ...row, state: 'ended' }; session.connected = false; engine.p(key).connected = false
+      expect(await h.drive(h.launch(key))).toEqual({ key, action: 'resumed' })
+      expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instance_id, delivery: 'typed' }])
+      expect(h.stub.calls.spawnCalls).toHaveLength(1)
+      expect(h.stub.calls.spawnCalls[0]!.delivery).toBe('typed')
+      expect(row.session_id).toBe(conversation)
+      expect(row.busy_send).toBe('not_covered')
+      expect(trace).toEqual(['covered-dispatch', 'launch-typed'])
+      refusal.state.armed = true
+      answer.release()
+      await h.clock.flush()
+      expect(refusal.io.held()).toBe(1)
+      expect(engine.queue.item(key, 1)!.records.some(r => r.kind === 'refused')).toBe(false)
+      expect(engine.keyCalls(key)).toEqual([])
+      const heldCalls = structuredClone(h.stub.calls.sendKeysCalls)
+      await h.clock.advance(COVERED_DELIVERY_RETRY_MS)
+      expect(h.stub.calls.sendKeysCalls).toEqual(heldCalls)
+      refusal.gate.release()
+      await h.clock.flush()
+      await engine.until(() => engine!.queue.openCount(key) === 0)
+      expect(trace.slice(0, 4)).toEqual(['covered-dispatch', 'launch-typed', 'cant-send', 'fresh-uncovered'])
+      expect(h.stub.calls.sendKeysCalls.filter(p => p.send_mode).map(p => p.text)).toEqual(['earlier receipt', 'racing part\n🙂'])
+      expect(engine.textCalls(key).map(c => c.params.text)).toEqual(['racing part\n🙂', 'racing successor'])
+      expect(engine.keyCalls(key).map(c => c.params.key ?? c.params.text)).toEqual(['racing part\n🙂', 'Enter', 'racing successor', 'Enter'])
+      expect(engine.records(key).filter(r => r.kind === 'refused')).toEqual([expect.objectContaining({ seq: 1, attempt: 2 })])
+      expect(engine.records(key).filter(r => r.kind === 'delivered').map(r => [r.seq, r.part])).toEqual([[1, 1], [1, 2], [2, 1]])
+      expect(engine.events.filter(e => e.type === 'item-delivered').map(e => e.seq)).toEqual([1, 2])
+      const afterDrain = structuredClone(h.stub.calls.sendKeysCalls)
+      await engine.advance(COVERED_DELIVERY_RETRY_MS * 2)
+      expect(h.stub.calls.sendKeysCalls).toEqual(afterDrain)
+      expect(h.stub.calls.getDeliveryCalls).toEqual([])
+      expect(h.stub.calls.readPaneCalls).toEqual([])
+      expect(h.stub.calls.killCalls).toEqual([])
+      expect(engine.errors).toEqual([])
+    } finally {
+      answer.release(); refusal.gate.release()
+      await composition.cleanup()
+    }
+  })
+})
 
 describe('b.1w4 reconnect regression', () => {
   test.each(['restart-required', 'stale conversation', 'exhausted resume'] as const)('A: retryDisabled from %s is never answered or counted as retrying and promises no timer', async reason => {
