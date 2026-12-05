@@ -438,6 +438,8 @@ readiness from pane text.
 
 The integration scripts and real-agent fixtures run inside the Docker CI harness, importing packed production state/receipt adapters. They never classify native terminal text or retain it in diagnostics.
 
+Shell-script jq programs must run on jq 1.6. Never name a jq variable after a jq keyword (see `JQ_KEYWORDS` in `tests/fmk-source-audit.test.ts`); build evidence objects from CLI bindings with explicit `key: $variable` pairs, never `{name}` shorthand, which reads input fields. Cover extracted jq predicates with host-safe unit cases showing both true and false outcomes; `shell jq keyword audit and Test 18 executable programs` in that suite audits keyword variables and executes Test 18's jq programs.
+
 The `cscb-ci-base:v11` runtime is AD 0.18.8, independently pinned from CSCB's
 0.18.8 npm client and unchanged 0.12.0 host minimum. Test 42 checks its raw/displayed-state
 contract; Test 43 uses a verified off-PATH 0.17.0 fixture in a separate fresh

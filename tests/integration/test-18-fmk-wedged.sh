@@ -808,8 +808,8 @@ t18_isolation_section() {
     calls="$(ad_cscb_calls "${R_ID}" "${from}" "${to}" with-pid)" || fail 'isolation: cannot attribute refused calls'
     [[ -z "${calls}" ]] || fail 'isolation: CSCB called agent-director for the refused instance'
     [[ "$(slack_stub_record_count api "label=${R_LABEL}")" == 0 ]] || fail 'isolation: refused identity used Slack API'
-    _scenario_complete_jsonl "${STUB_RECORD}" | jq -es --arg label "${R_LABEL}" \
-        'all(.[]; .label != $label or (.event | startswith("ws-") | not))' > /dev/null \
+    _scenario_complete_jsonl "${STUB_RECORD}" | jq -es --arg want_label "${R_LABEL}" \
+        'all(.[]; .label != $want_label or (.event | startswith("ws-") | not))' > /dev/null \
         || fail 'isolation: refused identity had WebSocket activity'
     [[ "$(count_log "$(session_connected_match "${R_NAME}")")" == 0 ]] || fail 'isolation: refused root was admitted'
     [[ -z "$(stub_session_deliveries "${R_WORK}")" && -z "$(queue_accepted "${R_KEY}")" ]] || fail 'isolation: refused identity received work'
@@ -936,8 +936,8 @@ t18_cycle_peer_kept() {
         || fail 'cycle: peer AD/session/Conversation identity changed'
     [[ "$(t18_cycle_mcp "${S_WORK}")" == "$(cat "${CYCLE_DIR}/s.mcp.json")" ]] \
         || fail 'cycle: peer MCP connection changed'
-    _scenario_complete_jsonl "${STUB_RECORD}" | jq -es --arg label "${S_LABEL}" --argjson mark "${CYCLE_SLACK_MARK}" '
-      all(.[]; .seq <= $mark or .label != $label or
+    _scenario_complete_jsonl "${STUB_RECORD}" | jq -es --arg want_label "${S_LABEL}" --argjson mark "${CYCLE_SLACK_MARK}" '
+      all(.[]; .seq <= $mark or .label != $want_label or
         (.event != "ws-open" and .event != "ws-close" and .event != "ws-refused"))' > /dev/null \
         || fail 'cycle: peer Slack connection changed'
 }
@@ -1126,9 +1126,10 @@ t18_cycle_section() {
     # stub's actual transcript adds the independent FIFO/no-extra-input oracle.
     t18_cycle_fifo
     jq -n --argjson refusal "${from}" --argjson refused "${refused_from}" --argjson restore "${restore_from}" \
-        --argjson end "${to}" --argjson slack "${CYCLE_SLACK_MARK}" --argjson server "${SERVER_PID}" \
+        --argjson end_cursor "${to}" --argjson slack "${CYCLE_SLACK_MARK}" --argjson server "${SERVER_PID}" \
         --argjson discovery "${discovery_from}" --argjson ready "${ready_from}" \
-        '{refusal,refused,restore,end,slack,server,discovery,ready}' > "${CYCLE_DIR}/cursors.json"
+        '{refusal: $refusal, refused: $refused, restore: $restore, "end": $end_cursor,
+          slack: $slack, server: $server, discovery: $discovery, ready: $ready}' > "${CYCLE_DIR}/cursors.json"
     [[ "$(slack_ack_count "${envelope}")" == 1 ]] || fail 'cycle: duplicate peer ACK'
     t18_cycle_leaks
     echo "${TEST_NAME}: cycle restored: shim=${restore_from}:${to}; plain-spawn=1 new-worker=0 resume=0; same-Conversation; FIFO-receipts=2 extra-input=0; elapsed=$(t18_diff "${EPOCHREALTIME/,/.}" "${started}")s"
