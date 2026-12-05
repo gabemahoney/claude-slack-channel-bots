@@ -1088,10 +1088,22 @@ failures continue draining and discard input; queue overflow drops evidence
 instead of blocking the native process. The wrapper also drains after a
 collector startup failure. No raw debug file is created.
 
+For a failing scenario, the exit hook also retains each registered state
+directory's `server.log`, `queue/*.jsonl` and `receipt-history/*.jsonl` beneath
+that directory's basename, plus `agent-director-shim.log` at the invocation
+root. Collection runs after process shutdown and before scenario-directory
+cleanup, redacting credentials in memory before writing retained files.
+Passing scenarios run only the existing native-debug metadata check and collect
+no scenario logs. Collection failure prints
+`recorded: evidence incomplete (scenario logs)` without changing the scenario's
+exit status. Missing files from a failure before startup are skipped.
+
 Each `claude-debug-PID.log` has a `.status.json` companion with fixed booleans
 for opened/complete/failed/drained and numeric drain/drop counts; `.expected`
 markers let teardown detect a collector that never wrote status. Teardown and
-the matrix inspect only this metadata, including per-script subdirectories.
+the matrix inspect only this metadata, including per-script subdirectories;
+scenario logs and journals need no debug-status companions and cannot replace
+the required native-debug metadata.
 Missing, failed, dropped, unfinished or uncopied evidence prints
 `recorded: evidence incomplete (Claude debug)` and preserves the script/matrix
 verdict. A collector killed during teardown may remain incomplete; it never

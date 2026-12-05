@@ -1,15 +1,64 @@
 import { afterEach, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { spawn, spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { captureDebugLog, debugEvidenceIncomplete, keepDebugLog, type DebugStatus } from './real-agent/real-debug-log.ts'
-import { assertNoLeak, fakeToken } from './test-helpers/credentials.ts'
+import { captureDebugLog, captureScenarioEvidence, debugEvidenceIncomplete, keepDebugLog, type DebugStatus } from './real-agent/real-debug-log.ts'
+import { assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { writeAgentDirectorConfig } from './test-helpers/ad-settings.ts'
 
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
+
+test.each(['absent optional files', 'symlink source', 'directory source', 'existing destination file', 'destination directory'] as const)(
+  'b.yqh scenario collector handles %s without losing other evidence', mode => {
+    const root = mkdtempSync(join(tmpdir(), 'scenario-evidence-failure-')); roots.push(root)
+    const stateDir = join(root, 'state'), directory = join(root, 'evidence')
+    const source = join(stateDir, 'server.log'), destination = join(directory, 'state/server.log')
+    const shimLog = join(root, 'agent-director-shim.log')
+    const secret = fakeToken('', 'scenario-source'), refusedSecret = fakeToken('', 'refused-source')
+    mkdirSync(stateDir); mkdirSync(directory)
+    const prior = join(directory, 'claude-debug-kept.log')
+    writeFileSync(prior, 'existing native evidence\n')
+    if (mode === 'symlink source') {
+      const target = join(root, 'private.log')
+      writeFileSync(target, `must stay private ${refusedSecret}\n`)
+      symlinkSync(target, source)
+    } else if (mode === 'directory source') {
+      mkdirSync(source)
+      writeFileSync(join(source, 'private.log'), `must stay private ${refusedSecret}\n`)
+    } else if (mode !== 'absent optional files') {
+      writeFileSync(source, `new server evidence ${secret}\n`)
+      mkdirSync(dirname(destination), { recursive: true })
+      if (mode === 'destination directory') {
+        mkdirSync(destination)
+        writeFileSync(join(destination, 'kept.log'), 'existing destination evidence\n')
+      } else writeFileSync(destination, 'existing destination evidence\n')
+    }
+    // The shim is selected after the server: errors must not stop collection.
+    if (mode !== 'absent optional files') writeFileSync(shimLog, `valid shim ${secret}\n`)
+    let error: unknown
+    try {
+      captureScenarioEvidence({ directory, stateDirs: [stateDir, join(root, 'missing-state')], shimLog }, { TEST_SECRET: secret })
+    } catch (caught) { error = caught }
+    assertNoLeak({ error, retained: writtenFile(directory) })
+    expect(readFileSync(prior, 'utf8')).toBe('existing native evidence\n')
+    if (mode === 'absent optional files') {
+      expect(error).toBeUndefined()
+      expect(existsSync(join(directory, 'state'))).toBe(false)
+      expect(existsSync(join(directory, 'agent-director-shim.log'))).toBe(false)
+    } else {
+      expect(error).toBeInstanceOf(Error)
+      expect((error as Error).message).toBe('Scenario evidence incomplete')
+      expect(readFileSync(join(directory, 'agent-director-shim.log'), 'utf8')).toBe('valid shim [redacted]\n')
+      if (mode === 'existing destination file' || mode === 'destination directory') {
+        const kept = mode === 'destination directory' ? join(destination, 'kept.log') : destination
+        expect(readFileSync(kept, 'utf8')).toBe('existing destination evidence\n')
+      } else expect(existsSync(destination)).toBe(false)
+    }
+  },
+)
 
 test('b.61y debug sink keeps request timing/errors while removing credentials across arbitrary chunks before disk', async () => {
   const root = mkdtempSync(join(tmpdir(), 'real-debug-log-')); roots.push(root)
@@ -75,6 +124,47 @@ test.each([false, true])('b.61y native wrapper preserves PID/arguments and drain
   else expect(readFileSync(join(root, 'evidence', logs[0]!), 'utf8').length).toBe(300 * 4096)
 })
 
+test.each([
+  { exit: 0, collector: 0, evidence: true },
+  { exit: 7, collector: 0, evidence: true },
+  { exit: 7, collector: 9, evidence: true },
+  { exit: 7, collector: 0, evidence: false },
+])('b.yqh scenario exit evidence respects failure/context and preserves status: %j', scenario => {
+  const root = mkdtempSync(join(tmpdir(), 'scenario-evidence-exit-')); roots.push(root)
+  const source = readFileSync(join(import.meta.dir, 'integration/lib/real-scenario.sh'), 'utf8')
+  const start = source.indexOf('_real_debug_evidence_on_exit() {')
+  const end = source.indexOf('_real_capture_before_start() {', start)
+  expect(start).toBeGreaterThan(-1); expect(end).toBeGreaterThan(start)
+  const child = spawnSync('bash', ['-c', `set -euo pipefail
+on_exit() { registered="$1"; }
+${source.slice(start, end)}
+bun() {
+  printf 'call:'
+  printf '<%s>' "$@"
+  printf '\\n'
+  [[ "$2" != scenario ]] || return "$COLLECTOR_STATUS"
+}
+_SCENARIO_STATE_DIRS=("$HOME/strict state" "$HOME/open state")
+"$registered" "$SCENARIO_STATUS"
+exit "$SCENARIO_STATUS"`], {
+    env: hostSafeChildEnv(root, { tools: ['bash'], extras: {
+      REAL_AGENT_EVIDENCE_DIR: scenario.evidence ? join(root, 'evidence') : '',
+      SCENARIO_FIXTURES: '/fixtures', SCENARIO_AD_SHIM_LOG: join(root, 'shim.log'),
+      SCENARIO_STATUS: String(scenario.exit), COLLECTOR_STATUS: String(scenario.collector),
+    } }), timeout: 2000, encoding: 'utf8',
+  })
+  expect(child.error).toBeUndefined(); expect(child.signal).toBeNull(); expect(child.status).toBe(scenario.exit)
+  const calls = child.stdout.split('\n').filter(line => line.startsWith('call:'))
+  const helper = '/fixtures/../../real-agent/real-debug-log.ts'
+  expect(calls).toEqual(!scenario.evidence ? [] : [
+    ...(scenario.exit ? [`call:<${helper}><scenario><${root}/evidence><${root}/shim.log><${root}/strict state><${root}/open state>`] : []),
+    `call:<${helper}><check><${root}/evidence>`,
+  ])
+  expect(child.stdout.includes('recorded: evidence incomplete (scenario logs)')).toBe(scenario.evidence && scenario.exit !== 0 && scenario.collector !== 0)
+  expect(child.stderr).toBe('')
+  assertNoLeak([child.stdout, child.stderr])
+})
+
 test.each(['open', 'write'] as const)('b.61y collector %s failure drains inert native stderr without changing its PID or exit', async failure => {
   const root = mkdtempSync(join(tmpdir(), 'debug-failure-')); roots.push(root)
   const native = join(root, 'native'), logPath = join(root, 'debug.log'), statusPath = logPath + '.status.json'
@@ -121,6 +211,24 @@ test('b.61y a stalled async sink drops bounded overflow while fully draining inp
     expect(statuses.some(s => s.drained && s.dropped_lines > 0 && !s.complete)).toBe(true)
   } finally { release.resolve() }
   expect(await running).toMatchObject({ failed: false, complete: false, drained: true, drained_bytes: 1200, dropped_lines: 98, dropped_bytes: 1176 })
+})
+
+test('b.yqh retained scenario logs and journal directories need no Claude-debug metadata', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'scenario-debug-status-')); roots.push(root)
+  mkdirSync(join(root, 'strict-state/queue'), { recursive: true })
+  mkdirSync(join(root, 'strict-state/receipt-history'))
+  writeFileSync(join(root, 'strict-state/server.log'), 'scenario server\n')
+  writeFileSync(join(root, 'agent-director-shim.log'), 'scenario shim\n')
+  writeFileSync(join(root, 'strict-state/queue/alpha.jsonl'), '{}\n')
+  expect(debugEvidenceIncomplete(root)).toBe(true) // Scenario logs cannot replace native metadata.
+  async function* chunks() { yield new TextEncoder().encode('native debug\n') }
+  await captureDebugLog(join(root, 'claude-debug-1.log'), chunks(), {})
+  expect(debugEvidenceIncomplete(root)).toBe(false)
+  mkdirSync(join(root, 'empty-invocation'))
+  expect(debugEvidenceIncomplete(root)).toBe(true)
+  rmSync(join(root, 'empty-invocation'), { recursive: true })
+  writeFileSync(join(root, 'claude-debug-2.log.expected'), '')
+  expect(debugEvidenceIncomplete(root)).toBe(true)
 })
 
 test.each(['complete', 'missing status', 'missing log', 'missing collector', 'failed', 'overflow', 'not drained', 'pending write', 'malformed'] as const)(

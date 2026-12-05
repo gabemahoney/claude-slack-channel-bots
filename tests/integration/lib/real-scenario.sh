@@ -29,6 +29,14 @@ on_exit _real_usage_on_exit
 
 _real_debug_evidence_on_exit() {
     [[ -n "${REAL_AGENT_EVIDENCE_DIR:-}" ]] || return 0
+    if [[ "${1:-0}" -ne 0 ]]; then
+        # Retain only redacted refusal evidence, after teardown and before the
+        # scenario HOME/state directories disappear. Keep passing jobs small.
+        bun "${SCENARIO_FIXTURES}/../../real-agent/real-debug-log.ts" scenario \
+            "${REAL_AGENT_EVIDENCE_DIR}" "${SCENARIO_AD_SHIM_LOG:-}" \
+            ${_SCENARIO_STATE_DIRS[@]+"${_SCENARIO_STATE_DIRS[@]}"} \
+            || echo 'recorded: evidence incomplete (scenario logs)'
+    fi
     # Metadata only, after native teardown; collection loss is informational.
     bun "${SCENARIO_FIXTURES}/../../real-agent/real-debug-log.ts" check "${REAL_AGENT_EVIDENCE_DIR}" \
         || echo 'recorded: evidence incomplete (Claude debug)'

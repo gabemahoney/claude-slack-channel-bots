@@ -220,7 +220,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     queue: ReturnType<typeof createQueueSummary>; noticesInitialized: boolean
     e: DeliveryPolicyEngine; reading: DeliveryReading; row?: GetResult; receipt?: ReceiptObservation
     reader: DeliveryReceiptReader; receiptTarget?: DeliveryPair; receiptAttempt?: number; deadlines: Partial<Record<DeliveryTimer, number>>; budget: DeliveryCallBudget
-    rowAt: number; notNowStep: number; retryStep: number; appendRetryStep: number; lastSeq?: number; lastPart?: number; transcriptReference?: string
+    rowAt: number; notNowStep: number; shortNotNowUsed: boolean; retryStep: number; appendRetryStep: number; lastSeq?: number; lastPart?: number; transcriptReference?: string
     partialReceipt?: PartialReceiptEvidence & { seq: number }; partialLaunch?: string; partialAfterAttempts: Map<number, number>
     pending?: { record: QueueRecord; complete(): void }; lease?: () => void; timer?: unknown; busy?: Promise<void>; stopped: boolean
     relaunch: boolean; restarted?: boolean; gone?: { row: GetResult; handedOff?: boolean }; receiptWorking: boolean; pollAfter: number; snapshot?: DeliveryPolicyKnowledge; lastRetypeEvent?: number; dialogHold: boolean; dialogMaybeOpen: boolean; recoveringReconnect?: boolean
@@ -246,7 +246,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     let queue = summaries.get(key)
     if (!queue) { queue = createQueueSummary(deps.queue, key); summaries.set(key, queue) }
     queue.receiptOffsets(undefined, 0, 0)
-    const s: State = { notifiedCustody: new Set(), queue, noticesInitialized: false, e: createDeliveryPolicyState(), reading: createDeliveryReading(), reader: deps.receiptReader?.() ?? createQueueDeliveryReceiptReader(deps.queue, key), partialAfterAttempts: new Map(), deadlines: {}, budget: budget(key), rowAt: -Infinity, notNowStep: 0, retryStep: 0, appendRetryStep: 0, stopped: false, relaunch: true, receiptWorking: false, pollAfter: 0, dialogHold: false, dialogMaybeOpen: false }
+    const s: State = { notifiedCustody: new Set(), queue, noticesInitialized: false, e: createDeliveryPolicyState(), reading: createDeliveryReading(), reader: deps.receiptReader?.() ?? createQueueDeliveryReceiptReader(deps.queue, key), partialAfterAttempts: new Map(), deadlines: {}, budget: budget(key), rowAt: -Infinity, notNowStep: 0, shortNotNowUsed: false, retryStep: 0, appendRetryStep: 0, stopped: false, relaunch: true, receiptWorking: false, pollAfter: 0, dialogHold: false, dialogMaybeOpen: false }
     states.set(key, s); life.engineRunning(key, true); return s
   }
   function receiptOnly(s: State, head: QueueItem, pair: DeliveryPair): boolean {
@@ -560,7 +560,11 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
         return
       }
       const steps = constants?.NOT_NOW_RETRY_MS ?? NOT_NOW_RETRY_MS
-      s.deadlines.notNow = clock.now() + steps[Math.min(s.notNowStep++, steps.length - 1)]!
+      // Only the first validated no-input text refusal gets a row-poll retry.
+      // It spends no ladder slot; a spell begun by another refusal stays there.
+      const shortRetry = textCall && s.notNowStep === 0 && !s.shortNotNowUsed
+      s.deadlines.notNow = clock.now() + (shortRetry ? DELIVERY_ROW_POLL_MS : steps[Math.min(s.notNowStep++, steps.length - 1)]!)
+      if (shortRetry) s.shortNotNowUsed = true
       s.e.phase = textCall ? 'refused' : 'enter'
       // A definite Enter refusal retains the known draft until its retry.
       // Never retry within the same tick or turn it into a receipt timeout.
@@ -661,7 +665,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
           emit({ type: 'input-target-changed', key, seq: head.accepted.seq, part })
           // Retype spacing belongs to the FIFO item, spanning its parts.
           if (s.lastSeq !== head.accepted.seq) s.retryStep = 0
-          s.lastSeq = head.accepted.seq; s.lastPart = part; s.lastRetypeEvent = undefined; s.e.target = pair; s.notNowStep = 0
+          s.lastSeq = head.accepted.seq; s.lastPart = part; s.lastRetypeEvent = undefined; s.e.target = pair; s.notNowStep = 0; s.shortNotNowUsed = false
           s.e.recoveryAttempt = undefined
         }
         if (!s.pending && observedItem && (s.e.phase === 'ready' || s.e.phase === 'receipt' || !s.row)
@@ -700,7 +704,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
           release(s); s.e.phase = 'ready'; s.e.sessionSeen = k.r.session
           s.relaunch = false; s.receiptWorking = false
           s.e.recoveryAttempt = undefined
-          s.e.retypes = {}; s.dialogHold = false; s.dialogMaybeOpen = false; s.retryStep = 0; s.notNowStep = 0
+          s.e.retypes = {}; s.dialogHold = false; s.dialogMaybeOpen = false; s.retryStep = 0; s.notNowStep = 0; s.shortNotNowUsed = false
           s.deadlines.backoff = 0; s.deadlines.notNow = 0; s.deadlines.enterDelay = 0
           continue
         }
@@ -774,7 +778,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
             emit({ type: 'input-call-succeeded', key, seq: pair[0], part })
             if (part === 1 && effectiveSends(head!, part).at(-1)?.send_kind === 'text' && !typed.has(`${key}:${pair[0]}`)) { typed.add(`${key}:${pair[0]}`); emit({ type: 'first-typed', key, seq: pair[0], part }) }
             s.dialogMaybeOpen = false
-            s.notNowStep = 0; s.deadlines.notNow = 0; s.e.phase = 'enter'; s.deadlines.enterDelay = clock.now() + ms('ENTER_DELAY_MS', ENTER_DELAY_MS)
+            s.notNowStep = 0; s.shortNotNowUsed = false; s.deadlines.notNow = 0; s.e.phase = 'enter'; s.deadlines.enterDelay = clock.now() + ms('ENTER_DELAY_MS', ENTER_DELAY_MS)
           } catch (error) { await keyError(key, s, error, true) }
           if (s.e.phase === 'enter') { nextDelay = ms('ENTER_DELAY_MS', ENTER_DELAY_MS); break }
           continue
@@ -879,7 +883,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
             s.reading.records = []; s.reading.receipts = []; s.receiptWorking = false
             s.partialReceipt = undefined; s.partialAfterAttempts.delete(seq)
             s.lastSeq = undefined; s.lastPart = undefined; s.lastRetypeEvent = undefined
-            s.retryStep = 0; s.notNowStep = 0; s.appendRetryStep = 0
+            s.retryStep = 0; s.notNowStep = 0; s.shortNotNowUsed = false; s.appendRetryStep = 0
           }
           if (s) refreshQueue(s)
           // The final open item has no successor to wake. Retire locally,

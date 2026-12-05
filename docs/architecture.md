@@ -734,7 +734,11 @@ Partial evidence is reconstructed from durable sends and readable transcripts af
 
 The `receiptWorking` extension belongs to the unconfirmed part. A successful durable `delivered` append clears it and its receipt deadline before advancing to the next part or FIFO head; a failed append preserves the extension until its retry succeeds. Observing a new launch also clears the old extension. The next eligible part therefore uses fresh AD `waiting` without inheriting the previous part's receipt delay.
 
-**Retries and recovery.** Without recorded AD uncertainty, ordinary in-flight `sent` work recovers after process restart as well as within one process: read exact receipts and fresh AD state first, then persist a `send_kind: enter` recovery attempt after AD reports `waiting` and normal backoff expires. Recovery Enter uses local safety guards even with MCP disconnected; new text and full retypes still require MCP. The engine sends Enter, waits `RECEIPT_WAIT_MS` (10 s) for an exact receipt, and only a later eligible attempt retypes the complete part if confirmation is still absent.
+**Retries and recovery.** In typed delivery, when the first refusal of an item/part's spell is a validated structured `not_started` (`keys_sent: false`, Enter not sent, `next: read-before-retry`), the next text call waits `DELIVERY_ROW_POLL_MS` (about 1 s), with the AD reread and all normal guards still required. This one short retry spends no `NOT_NOW_RETRY_MS` ladder slot; further refusals wait 5/10/20/40/60 s, then 60 s indefinitely.
+
+Refused error classes and Enter refusals retain the ladder; a spell begun by a refused class stays on it even if a later refusal is `not_started`. The short-retry allowance resets with the ladder on a new item/part target, an observed launch, accepted text or operator abandonment; ordinary wakes and working-to-waiting observations do not reset it. Each spell adds at most one extra `sent`/`refused` pair and AD call over the capped ladder; the N3 call cap and all SR-8 budgets remain unchanged.
+
+Without recorded AD uncertainty, ordinary in-flight `sent` work recovers after process restart as well as within one process: read exact receipts and fresh AD state first, then persist a `send_kind: enter` recovery attempt after AD reports `waiting` and normal backoff expires. Recovery Enter uses local safety guards even with MCP disconnected; new text and full retypes still require MCP. The engine sends Enter, waits `RECEIPT_WAIT_MS` (10 s) for an exact receipt, and only a later eligible attempt retypes the complete part if confirmation is still absent.
 
 A crash between text and Enter or during a retry episode does not create uncertainty custody by itself. Recovery attempt identity is delivery bookkeeping, forgotten on process restart; no leftover-text cleanup, byte-count Enter allowance or screen-change reset is used.
 
@@ -762,7 +766,7 @@ A definite text refusal clears only its own revision; validated native no-input 
 
 The lifecycle input hold is independent of leases/drafts: lease release, MCP connection, timers, teardown and shutdown never delete durable uncertainty. Shutdown resets services after stopping writers. Existing row reads consume new-launch evidence without an extra idle polling loop.
 
-`submissionUnconfirmedFactsOf` classifies native `ErrSubmissionUnconfirmed` as STATE and validates facts by text/Enter step. Valid `not_started` reads AD before guarded retry; partial/submission/legacy/malformed facts hold input and read once through the existing persona/outage/budget path. `gateway_refused` retains explicit-resubmit custody.
+`submissionUnconfirmedFactsOf` classifies native `ErrSubmissionUnconfirmed` as STATE and validates facts by text/Enter step, never error-description text. Valid `not_started` reads AD before guarded retry, with typed delivery's one short first-refusal retry described above; partial/submission/legacy/malformed facts hold input and read once through the existing persona/outage/budget path. `gateway_refused` retains explicit-resubmit custody.
 
 Reconnect returns `input-unconfirmed`, propagated as held/uncounted, never a successful reconnect, restart-cap failure or death escalation.
 

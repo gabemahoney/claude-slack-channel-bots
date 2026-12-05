@@ -2,7 +2,7 @@
  * No Docker, agent, agent-director, tmux or model call runs on the host.
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -23,6 +23,7 @@ import { LIVE_CLAUDE_CODE_VERSION, MIN_CLAUDE_CODE_VERSION } from './test-helper
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { decodeCodexHostConfigKeys } from '../src/codex-config-keys.ts'
 import { AI_FAILURE_PREFIX } from './real-agent/ai-failure-diagnostics.ts'
+import * as realDebugLog from './real-agent/real-debug-log.ts'
 
 const gateNames = () => GATE_SLUGS.map((slug, i) => `test-${32 + i}-fmk-real-${slug}.sh`)
 const heavyNames = () => [...HEAVY_SCRIPTS, ...AI_CRITERIA.map(ac => `test-${100 + ac}-fmk-real-ai-ac${ac}.sh`)]
@@ -462,6 +463,57 @@ describe('heavy execution with fake children', () => {
     expect(job).toContain('REAL_AGENT_EVIDENCE_DIR=')
     const helper = readFileSync(join(import.meta.dir, 'integration/lib/real-scenario.sh'), 'utf8')
     expect(helper).toContain('--debug-to-stderr')
+  })
+  test('b.yqh failed job retains redacted server, AD shim and receipt journals after scenario teardown', async () => {
+    const scenario = join(root, 'scenario'), evidence = join(root, 'container-evidence')
+    const invocation = 'test-32-fmk-real-order.sh-trial-1'
+    const directory = join(evidence, invocation)
+    const stateDirs = ['thread-strict-state', 'thread-open-state'].map(name => join(scenario, name))
+    const shimLog = join(scenario, 'ad/bin/agent-director-shim.log')
+    const secret = fakeToken('', 'retained-evidence'), token = fakeToken('xoxb-', 'retained-pattern')
+    const expected: Record<string, string> = { 'claude-debug-1.log': 'existing Claude debug\n' }
+    mkdirSync(directory, { recursive: true })
+    writeFileSync(join(directory, 'claude-debug-1.log'), expected['claude-debug-1.log']!)
+    for (const stateDir of stateDirs) {
+      for (const path of ['server.log', 'queue/p_alpha.jsonl', 'receipt-history/p_alpha.jsonl']) {
+        const relative = `${stateDir.split('/').at(-1)}/${path}`
+        mkdirSync(dirname(join(stateDir, path)), { recursive: true })
+        if (path.endsWith('.jsonl')) {
+          writeFileSync(join(stateDir, path), JSON.stringify({ kind: 'refused', seq: 1, reason: `${secret} ${token}` }) + '\n')
+          expected[relative] = JSON.stringify({ kind: 'refused', seq: 1, reason: '[redacted] [redacted]' }) + '\n'
+        } else {
+          writeFileSync(join(stateDir, path), `retained ${relative}: ${secret} ${token}\nAuthorization: Bearer hidden\n`)
+          expected[relative] = `retained ${relative}: [redacted] [redacted]\n[credential header withheld]\n`
+        }
+      }
+    }
+    mkdirSync(dirname(shimLog), { recursive: true })
+    writeFileSync(shimLog, `send-keys outcome=not_started ${secret} ${token}\n`)
+    expected['agent-director-shim.log'] = 'send-keys outcome=not_started [redacted] [redacted]\n'
+
+    // Required seam: run this real collector from the scenario's EXIT hook,
+    // before scenario.sh removes HOME and every registered state directory.
+    // Namespace lookup keeps the pre-fix missing export local to this test.
+    const capture = Reflect.get(realDebugLog, 'captureScenarioEvidence') as undefined | ((
+      options: { directory: string; stateDirs: readonly string[]; shimLog: string },
+      env: Record<string, string | undefined>,
+    ) => void | Promise<void>)
+    expect(typeof capture).toBe('function')
+    await capture!({ directory, stateDirs, shimLog }, { EVIDENCE_TEST_SECRET: secret })
+    rmSync(scenario, { recursive: true, force: true })
+    response = argv => {
+      if (argv[0] === 'docker' && argv[1] === 'run' && !argv.includes('id')) return { code: 1 }
+      if (argv[0] === 'docker' && argv[1] === 'cp' && argv[2]?.endsWith(':/tmp/cscb-real-evidence/.')) {
+        cpSync(evidence, argv[3]!, { recursive: true })
+      }
+      return {}
+    }
+    expect(await run()).toBe(false)
+    const kept = join(output, 'evidence-job-1', invocation)
+    const files = [...new Bun.Glob('**/*').scanSync({ cwd: kept, onlyFiles: true })]
+    expect(files).toEqual(expect.arrayContaining(Object.keys(expected)))
+    assertNoLeak({ stdout, stderr, evidence: writtenFile(kept) })
+    for (const [path, content] of Object.entries(expected)) expect(readFileSync(join(kept, path), 'utf8')).toBe(content)
   })
   test.each(['complete', 'missing', 'failed', 'copy failure'] as const)('b.61y %s debug evidence is reported without changing a passing matrix verdict', async mode => {
     response = argv => {

@@ -6,6 +6,11 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+### Fixed
+
+- After one transient agent-director refusal that confirms no input started, CSCB retries a typed message in about 1 second instead of 5 seconds; repeated refusals retain the existing backoff (b.yqh).
+- Development only: failed heavy real-agent scenarios now retain redacted server and agent-director shim logs plus queue and receipt-history journals before cleanup, so delivery refusals can be diagnosed (b.yqh).
+
 ---
 
 ## 0.19.4 (2026-12-06)
