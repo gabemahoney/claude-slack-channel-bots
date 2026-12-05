@@ -6,6 +6,10 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+---
+
+## 0.19.3 (2026-12-05)
+
 - Optional per-Bot `agent_delivery` accepts `"typed"` and `"busy_send"` on 0.19.3, with no effect on the Bot or its running session; its Conversation is kept. The next release requires it on every Claude Bot and uses it from that Bot's first Launch there. Add the key, read the preview and confirm before upgrading: [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery).
 - Before downgrading to 0.19.2 and earlier, remove `agent_delivery` from every Bot and confirm on 0.19.3; verify the applied record no longer holds it. The [maintained downgrade procedure](docs/migration.md#downgrading-to-an-earlier-release) adds this preparation; its queue-format restrictions still apply.
 
