@@ -52,6 +52,7 @@ import { join } from 'node:path'
 
 import {
   AGENT_DELIVERY_VALUES,
+  buildPersonaRefusalReason,
   channelModeOf,
   DM_DESTINATION,
   MAX_AGENT_DIRECTOR_CALL_TIMEOUT_MS,
@@ -62,6 +63,8 @@ import {
   type PersonaConfig,
   type PersonaConfigInput,
   type PersonaInput,
+  type AgentDelivery,
+  type PersonaRefusalReason,
 } from '../src/config.ts'
 import type { PersonaBringUpState } from '../src/persona-bringup-controller.ts'
 import type { MembershipReading } from '../src/channel-membership.ts'
@@ -75,6 +78,7 @@ import {
   PERSONA_SLACK_UNREACHABLE,
 } from '../src/persona-diagnostics.ts'
 import { REVIEW_OMISSION_CLAUSE, REVIEW_FUTURE_CLAUSE, REVIEW_RESET_CLAUSE, REVIEW_RETENTION_CLAUSE } from '../src/reload-preview-clauses.ts'
+import * as previewClauses from '../src/reload-preview-clauses.ts'
 import { renderPersonaRef } from '../src/persona-identity.ts'
 import type { PersonaBringUpStep } from '../src/persona-start.ts'
 import {
@@ -97,6 +101,13 @@ import {
   renderPreviewLogLines,
   PENDING_PREVIEW_TITLE,
   removedLine,
+  restoredAgentDeliveryClause,
+  restoredAgentDeliveryLine,
+  refusedAgentLine,
+  previousRefusalLine,
+  REFUSED_AGENT_CLAUSE,
+  REFUSED_AGENT_KEPT_CLAUSE,
+  type RefusedPersonaChange,
   type AddedPersonaCause,
   type ChangePlan,
   type ChangePlanCandidate,
@@ -110,7 +121,7 @@ import {
   type ValidChangePlan,
 } from '../src/reload-plan.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, LEAK_SENTINEL, makeCredentials } from './test-helpers/credentials.ts'
-import { makeMultiPersonaConfig, makePersona } from './test-helpers/persona-config.ts'
+import { makeMultiPersonaConfig, makePersona, refusedPersona, requireSupportedPersona } from './test-helpers/persona-config.ts'
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -248,6 +259,7 @@ function bravoRotated(extra: { broken?: string[]; problem?: string } = {}): Chan
 function planWith(overrides: Partial<ValidChangePlan>): ValidChangePlan {
   return {
     valid: true,
+    refused: [],
     added: [],
     destructive: [],
     inPlace: [],
@@ -330,8 +342,8 @@ function switched(value: boolean | undefined, mutate: (c: EditableInput) => void
 }
 
 /** The plan of `after` against the applied `before`, rendered. */
-function previewBetween(before: PersonaConfig, after: PersonaConfig): { plan: ValidChangePlan; lines: string[] } {
-  const plan = buildChangePlan(before, valid(after), facts())
+function previewBetween(before: PersonaConfig, after: PersonaConfig, f: ChangePlanFacts = facts()): { plan: ValidChangePlan; lines: string[] } {
+  const plan = buildChangePlan(before, valid(after), f)
   if (!plan.valid) throw new Error('expected a valid plan')
   return { plan, lines: render(plan) }
 }
@@ -596,6 +608,168 @@ describe('agent_delivery bridge preview', () => {
     expect(lines[2]).toStartWith('DESTRUCTIVE: persona "bravo" (key=bravo) working_directory changed')
     expect(lines[3]).toBe('persona "delta" (key=delta) is added: it will be brought up and launched.')
     expect(lines.join('\n')).not.toContain(BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE)
+  })
+})
+
+describe('refused agent_delivery previews', () => {
+  // The sole fixed-text pins for these effects. Config owns the reason sentences.
+  const refusalEffect = 'It will be refused and will not run until a valid agent_delivery is added'
+  const keptRefusalEffect = `${refusalEffect}; its session and Conversation are kept`
+  const restoredEffect = (value: AgentDelivery) =>
+    `agent_delivery set to ${JSON.stringify(value)}: applied in place; it will be brought up when this change is confirmed; its Conversation is kept`
+
+  function refusal(key: string, index: number, reason: PersonaRefusalReason = 'agent_delivery_missing'): RefusedPersonaChange {
+    return { ...ref(key, index), reason, reasonText: buildPersonaRefusalReason(reason) }
+  }
+
+  function refuse(config: PersonaConfig, key: string, reason: 'missing' | 'invalid' = 'missing'): void {
+    config.personas = config.personas.map(p => p.key === key ? refusedPersona(requireSupportedPersona(p), reason) : p)
+  }
+
+  /** All public rendered forms agree, including single escaping and the log suffix. */
+  function expectForms(plan: ValidChangePlan, lines: string[]): void {
+    expect(render(plan)).toEqual(lines)
+    expect(renderPreview(plan)).toBe(lines.join('\n'))
+    expect(renderPreviewLogLines(plan, PENDING_FILE)).toEqual(lines.map((line, i) =>
+      `[slack] reload-preview: ${line}${i === 0 ? ` (preview in ${JSON.stringify(PENDING_FILE)})` : ''}`))
+  }
+
+  test('import-free clauses and plan re-exports have one owner', () => {
+    expect(REFUSED_AGENT_CLAUSE).toBe(refusalEffect)
+    expect(REFUSED_AGENT_KEPT_CLAUSE).toBe(keptRefusalEffect)
+    expect(previewClauses.REFUSED_AGENT_CLAUSE).toBe(REFUSED_AGENT_CLAUSE)
+    expect(previewClauses.REFUSED_AGENT_KEPT_CLAUSE).toBe(REFUSED_AGENT_KEPT_CLAUSE)
+    expect(previewClauses.restoredAgentDeliveryClause).toBe(restoredAgentDeliveryClause)
+  })
+
+  test.each([...AGENT_DELIVERY_VALUES])('restoration to %s pins the validated value and complete line', value => {
+    const before = applied(), after = applied()
+    refuse(before, 'bravo', value === 'typed' ? 'missing' : 'invalid')
+    after.personas[1] = { ...requireSupportedPersona(after.personas[1]), agent_delivery: value }
+    const { plan } = previewBetween(before, after)
+    const line = `persona "bravo" (key=bravo): ${restoredEffect(value)}.`
+    expect(restoredAgentDeliveryClause(value)).toBe(restoredEffect(value))
+    expect(restoredAgentDeliveryLine(ref('bravo', 1), value)).toBe(line)
+    expectForms(plan, [header({ inPlace: 1 }), line])
+  })
+
+  test.each(['missing', 'invalid'] as const)('%s refusal pins the safe reason and complete kept-identity line', kind => {
+    const after = applied()
+    refuse(after, 'bravo', kind)
+    const p = refusal('bravo', 1, kind === 'missing' ? 'agent_delivery_missing' : 'agent_delivery_invalid')
+    const line = `persona "bravo" (key=bravo): ${p.reasonText} ${keptRefusalEffect}.`
+    expect(refusedAgentLine(p)).toBe(line)
+    expectForms(previewBetween(applied(), after).plan, [header({ inPlace: 1 }), line])
+  })
+
+  test.each([false, true])('all-refused candidate (reason changed=%s) lists every refusal in candidate order without raw input', changed => {
+    const before = applied()
+    refuse(before, 'alpha')
+    refuse(before, 'bravo', 'invalid')
+    refuse(before, 'charlie', 'invalid')
+    const raw = baseInput()
+    delete (raw.personas[0] as Partial<PersonaInput>).agent_delivery
+    if (changed) Object.assign(raw.personas[0]!, { agent_delivery: fakeToken(BOT_TOKEN_PREFIX, 'new-refusal-kind') })
+    Object.assign(raw.personas[1]!, { agent_delivery: fakeToken(BOT_TOKEN_PREFIX, 'rejected') })
+    Object.assign(raw.personas[2]!, { agent_delivery: { rejected: LEAK_SENTINEL } })
+    raw.personas.reverse()
+    const { plan } = previewBetween(before, parse(raw))
+    const refusals = [refusal('charlie', 0, 'agent_delivery_invalid'), refusal('bravo', 1, 'agent_delivery_invalid'), refusal('alpha', 2, changed ? 'agent_delivery_invalid' : 'agent_delivery_missing')]
+    expect(plan.noEffectiveChange).toBe(!changed)
+    expect(plan.refused).toEqual(refusals)
+    expect(changePlanCounts(plan)).toEqual(counts({ inPlace: changed ? 1 : 0 }))
+    expectForms(plan, [changed ? header({ inPlace: 1 }) : NO_EFFECT_LINE, ...refusals.map(refusedAgentLine)])
+  })
+
+  test('an unrelated file violation still produces INVALID beside refused declarations', () => {
+    const raw = baseInput()
+    delete (raw.personas[0] as Partial<PersonaInput>).agent_delivery
+    Object.assign(raw, { unknown_config_setting: true })
+    let candidate: ChangePlanCandidate
+    try { parse(raw); throw new Error('fixture unexpectedly parsed') }
+    catch (err) {
+      if (!(err instanceof Error) || err.message === 'fixture unexpectedly parsed') throw err
+      candidate = { kind: 'invalid', error: err.message }
+    }
+    const plan = buildChangePlan(applied(), candidate, facts())
+    expect(plan.valid).toBe(false)
+    expect(render(plan)).toEqual([`INVALID: ${candidate.error} Nothing will be applied.`])
+  })
+
+  test('refused addition and destructive new identity have no kept-session promise', () => {
+    const after = edited(c => {
+      entry(c, 'bravo').working_directory = join(root, 'moved')
+      c.personas.push(persona('delta', 'C0D0001'))
+    })
+    refuse(after, 'bravo', 'invalid')
+    refuse(after, 'delta')
+    const { plan } = previewBetween(applied(), after)
+    const destructive = `DESTRUCTIVE: persona "bravo" (key=bravo) working_directory changed to ${JSON.stringify(join(root, 'moved'))}: the old identity will be retired: its session stopped and never resumed. ` +
+      `The new identity is recorded: ${refusal('bravo', 1, 'agent_delivery_invalid').reasonText} ${refusalEffect}.`
+    const addition = `persona "delta" (key=delta) is added: ${refusal('delta', 3).reasonText} ${refusalEffect}.`
+    expect(destructiveLine(bravoDestructive(['working_directory'], { working_directory: join(root, 'moved') }), refusal('bravo', 1, 'agent_delivery_invalid'))).toBe(destructive)
+    expectForms(plan, [header({ destructive: 1, added: 1 }), destructive, addition])
+  })
+
+  test('removed and destructive old refusals follow ordinary retirement lines with no additional counts', () => {
+    const before = applied()
+    refuse(before, 'alpha')
+    refuse(before, 'bravo', 'invalid')
+    const after = edited(c => {
+      c.personas.shift()
+      entry(c, 'bravo').working_directory = join(root, 'moved')
+    })
+    const oldRemoved = refusal('alpha', 0), oldDestructive = refusal('bravo', 1, 'agent_delivery_invalid')
+    const removedInfo = `persona "alpha" (key=alpha): the removed identity was refused: ${oldRemoved.reasonText}`
+    const oldInfo = `persona "bravo" (key=bravo): the old identity was refused: ${oldDestructive.reasonText}`
+    expect(previousRefusalLine(oldRemoved, 'removed')).toBe(removedInfo)
+    expect(previousRefusalLine(oldDestructive, 'old')).toBe(oldInfo)
+    const { plan } = previewBetween(before, after, facts({ queueOpenCount: key => key === 'alpha' ? 3 : 0 }))
+    expectForms(plan, [header({ removed: 1, destructive: 1 }),
+      removedLine({ ...ref('alpha', 0), queueOpenCount: 3 }), removedInfo,
+      destructiveLine(bravoDestructive(['working_directory'], { index: 0, working_directory: join(root, 'moved') })), oldInfo])
+  })
+
+  test('key-changing rename retires the refused old identity and records a refused new identity', () => {
+    const before = applied()
+    refuse(before, 'alpha')
+    const after = edited(c => { entry(c, 'alpha').name = 'renamed' })
+    refuse(after, 'renamed', 'invalid')
+    const p = refusal('renamed', 0, 'agent_delivery_invalid')
+    expectForms(previewBetween(before, after).plan, [header({ removed: 1, added: 1 }),
+      removedLine({ ...ref('alpha', 0), queueOpenCount: 0 }), previousRefusalLine(refusal('alpha', 0), 'removed'),
+      `persona "renamed" (key=renamed) is added: ${p.reasonText} ${REFUSED_AGENT_CLAUSE}.`])
+  })
+
+  test('mixed refusal and other settings share one escaped persona reference in pending and log forms', () => {
+    const name = 'quo"te\\bot\nnext\r\t'
+    const raw = baseInput()
+    raw.personas[1]!.name = name
+    const before = parse(raw)
+    raw.personas[1]!.channels![1]!.delivery = 'all'
+    raw.personas[1]!.model = SENTINEL_MODEL
+    Object.assign(raw.personas[1]!, { agent_delivery: fakeToken(BOT_TOKEN_PREFIX, 'invalid') })
+    raw.personas.reverse()
+    const after = parse(raw)
+    const { plan } = previewBetween(before, after)
+    expectForms(plan, [header({ inPlace: 1 }),
+      `persona ${renderPersonaRef(name)}: delivery changed: applied in place immediately, instance kept; ${ownNextLaunchEffect(['model'])}. ` +
+      `${buildPersonaRefusalReason('agent_delivery_invalid')} ${REFUSED_AGENT_KEPT_CLAUSE}.`])
+    expect(renderPreview(plan)).not.toContain('personas[')
+  })
+
+  test.each([false, true])('restoration plus rotated credentials (unusable=%s) uses confirmed content once without reconnect claims', unusable => {
+    const before = applied()
+    refuse(before, 'bravo')
+    const after = edited(c => { entry(c, 'bravo').channels![1]!.delivery = 'all' })
+    const problem = unusable ? credentialsReadProblem({ ok: true, bytes: Buffer.from(JSON.stringify(makeCredentials({ bot_token: undefined }))) }) : undefined
+    if (unusable) expect(problem).toBeDefined()
+    const { plan } = previewBetween(before, after, bravoRotated({ problem }))
+    expectForms(plan, [header({ inPlace: 1, credentials: 1 }),
+      'persona "bravo" (key=bravo): delivery changed: applied in place immediately, instance kept; ' +
+      `${restoredAgentDeliveryClause(requireSupportedPersona(after.personas[1]).agent_delivery)}; ` +
+      `credentials file ${JSON.stringify(credentialsOf('bravo'))} changed: ${problem === undefined ? 'the new content is used for bring-up' : `it cannot be used (${problem})`}.`])
+    expect(renderPreview(plan)).not.toMatch(/old connection|reconnect|new connection opens|personas\[/)
   })
 })
 
@@ -2337,9 +2511,15 @@ describe('a combined edit', () => {
     const spies = (['log', 'error', 'warn', 'info', 'debug'] as const).map((m) => spyOn(console, m))
     const before = readdirSync(root, { recursive: true })
     const appliedConfig = applied()
+    appliedConfig.personas[1] = refusedPersona(requireSupportedPersona(appliedConfig.personas[1]))
+    const candidate = edited(c => {
+      c.personas.splice(0, 1)
+      delete (entry(c, 'charlie') as Partial<PersonaInput>).agent_delivery
+    })
     const snapshot = structuredClone(appliedConfig)
+    const candidateSnapshot = structuredClone(candidate)
     try {
-      const plan = buildChangePlan(appliedConfig, valid(edited((c) => c.personas.splice(0, 1))), facts())
+      const plan = buildChangePlan(appliedConfig, valid(candidate), facts())
       if (!plan.valid) throw new Error('expected a valid plan')
       render(plan)
       renderInvalidLogLine(buildChangePlan(appliedConfig, { kind: 'invalid', error: 'e' }, facts()) as InvalidChangePlan)
@@ -2349,6 +2529,7 @@ describe('a combined edit', () => {
     }
     expect(readdirSync(root, { recursive: true })).toEqual(before)
     expect(appliedConfig).toEqual(snapshot)
+    expect(candidate).toEqual(candidateSnapshot)
   })
 })
 

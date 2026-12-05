@@ -210,8 +210,10 @@
  *   or the common `permission_prompts` changed, so the next
  *   DM-destination post opens the DM for the current contact; then one line
  *   naming what changed. A key no longer applied when the operation runs gets
- *   nothing. Makes no Slack or agent-director call; never rejects. Dry run:
- *   the same.
+ *   nothing. These ordinary settings make no Slack or agent-director call.
+ *   An Agent Delivery refusal instead suspends service and releases Slack/MCP;
+ *   restoration forgets the DM destination and runs ordinary fresh bring-up
+ *   in this same turn. Both keep identity, Conversation and durable state.
  *
  * - **template refresh** (step 5): both agent-director Templates'
  *   memory-read rules rewritten for the applied persona set, each one's
@@ -304,7 +306,9 @@ import {
   teardownKillRefusalNoticeText,
   type KillFailure,
 } from './checked-kill.ts'
-import { isSupportedPersona, type ConfiguredPersona, type PersonaFields, type Persona, type PersonaConfig } from './config.ts'
+import { isSupportedPersona, isRefusedPersona, type ConfiguredPersona, type PersonaFields, type Persona, type PersonaConfig } from './config.ts'
+import { personaAgentRefusedLogLine } from './persona-diagnostics.ts'
+import { sameSharedDeclaration } from './shared-channels.ts'
 import {
   KILL_RETRY_ALERT_NONE,
   KILL_RETRY_ALERT_ORDINARY,
@@ -348,6 +352,11 @@ export function threadMemoryLoadAtApplyFailedLine(persona: Pick<Persona, 'name' 
   return `[slack] persona ${renderPersonaRef(persona.name, persona.key)}: Thread Memory load at apply failed: ${describeThrownValue(error)}`
 }
 
+/** A return to service keeps the identity, without promising a kept connection. */
+export function agentServiceRestoredLine(persona: PersonaFields, settings: readonly InPlaceSetting[]): string {
+  return `[slack] persona ${renderPersonaRef(persona.name, persona.key)}: updated in place (${settings.join(', ')}); its instance and Conversation are kept; bringing it up through the ordinary checks`
+}
+
 /** Dependencies of `createPersonaLifecycle`. */
 export interface PersonaLifecycleDeps {
   /** The per-persona lifecycle serializer's `run` (the server's one shared instance). */
@@ -370,6 +379,8 @@ export interface PersonaLifecycleDeps {
   /** Cancel Thread Memory retries and hold resolution synchronously at teardown
    * submission, before any awaited step. Later routing cleanup repeats it. */
   cancelThreadMemory?(key: string): void
+  /** Suspend service attempts only; preserve workers, accepted claims and durable/input state. */
+  suspendService?(key: string): void
   /** Load before opening this persona's Socket Mode connection. */
   loadThreadMemory?(key: string): void | Promise<void>
   /**
@@ -402,6 +413,8 @@ export interface PersonaLifecycleDeps {
    * update's key is still applied.
    */
   appliedPersonas: () => readonly ConfiguredPersona[]
+  /** Existing shared-authority lifetime; unrelated membership publications keep it. */
+  incarnationFor?(key: string): string | undefined
   /** Dry run: the teardown makes no agent-director call. */
   dryRun: boolean
   /**
@@ -1129,10 +1142,12 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
 
   async function runBringUp(
     persona: Persona,
-    applied: PersonaConfig,
+    applied: Pick<PersonaConfig, 'personas'>,
     options: ApplyBringUpOptions = {},
+    current: () => boolean = () => true,
   ): Promise<PersonaBringUpResultSummary> {
-    if (!eligible(persona)) return { outcome: 'broken', failures: [] }
+    const canContinue = () => current() && eligible(persona)
+    if (!canContinue()) return { outcome: 'broken', failures: [] }
     const ref = renderPersonaRef(persona.name, persona.key)
     const skipLine = `[slack] persona ${ref}: not brought up — the server is shutting down`
     // Shutdown has cancelled every bring-up and stopped every connection:
@@ -1151,20 +1166,22 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
         return { outcome: 'broken', failures: [] }
       }
     }
-    if (!eligible(persona)) return { outcome: 'broken', failures: [] }
+    if (!canContinue() || deps.isShuttingDown()) return { outcome: 'broken', failures: [] }
     try {
       deps.storageCheck(persona)
     } catch (err) {
       log(`[slack] persona ${ref}: storage check at apply failed: ${describeThrownValue(err)}`)
     }
-    if (!eligible(persona)) return { outcome: 'broken', failures: [] }
+    if (!canContinue() || deps.isShuttingDown()) return { outcome: 'broken', failures: [] }
     try { await deps.loadThreadMemory?.(persona.key) } catch (err) {
       log(threadMemoryLoadAtApplyFailedLine(persona, err))
     }
     if (deps.isShuttingDown()) { log(skipLine); return { outcome: 'broken', failures: [] } }
-    if (!eligible(persona)) return { outcome: 'broken', failures: [] }
-    const result = await deps.bringUps.bringUp(persona, applied.personas)
-    if (result.outcome !== 'up' || !eligible(persona)) return result
+    if (!canContinue()) return { outcome: 'broken', failures: [] }
+    const result = options.returnFromRefusal
+      ? await deps.bringUps.bringUp(persona, applied.personas, { returnFromRefusal: true, current })
+      : await deps.bringUps.bringUp(persona, applied.personas)
+    if (result.outcome !== 'up' || !canContinue()) return result
     // Shutdown may have begun during the bring-up: no instance is launched.
     if (deps.isShuttingDown()) {
       log(skipLine)
@@ -1172,7 +1189,7 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
     }
     log(`[slack] persona ${ref}: up at apply — launching`)
     try {
-      if (!eligible(persona)) return { outcome: 'broken', failures: [] }
+      if (!canContinue() || deps.isShuttingDown()) return { outcome: 'broken', failures: [] }
       await deps.launch(persona)
     } catch (err) {
       log(`[slack] persona ${ref}: launch at apply failed: ${describeThrownValue(err)}`)
@@ -1197,7 +1214,7 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
    * broken by its credentials again, when the preparation goes ahead. A
    * failed step is logged and the rest still run.
    */
-  async function prepareRecovery(persona: Persona, applied: PersonaConfig): Promise<PersonaBringUpResultSummary | undefined> {
+  async function prepareRecovery(persona: Persona, applied: Pick<PersonaConfig, 'personas'>): Promise<PersonaBringUpResultSummary | undefined> {
     if (!eligible(persona)) return { outcome: 'broken', failures: [] }
     const { key } = persona
     const prefix = `[slack] persona ${renderPersonaRef(persona.name, key)}`
@@ -1233,7 +1250,7 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
    * bring-up that found the persona no longer broken by its credentials
    * (never through the serializer again: the re-entrancy rule).
    */
-  async function runReconnectCredentials(persona: Persona, applied: PersonaConfig): Promise<PersonaCredentialsChangeResult> {
+  async function runReconnectCredentials(persona: Persona, applied: Pick<PersonaConfig, 'personas'>): Promise<PersonaCredentialsChangeResult> {
     if (!eligible(persona)) return { kind: 'skipped' }
     const { key } = persona
     const prefix = `[slack] persona ${renderPersonaRef(persona.name, key)}`
@@ -1296,14 +1313,57 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
   // In-place update
   // -------------------------------------------------------------------------
 
-  async function runUpdateInPlace(change: InPlaceApplyInput): Promise<void> {
-    const { persona, settings } = change
-    const { key } = persona
+  /** Capture the authority's life before queueing. Membership publications may
+   * replace declarations, but a later incarnation cannot inherit this work. */
+  function transitionGuard(change: InPlaceApplyInput): () => boolean {
     try {
-      // Removed by a later apply before this ran: its teardown owns it.
-      if (!isSupportedPersona(persona) || !deps.appliedPersonas().some(p => p.key === key && isSupportedPersona(p))) return
+      const applied = deps.appliedPersonas().find(p => p.key === change.persona.key)
+      if (!applied || applied.agentStatus !== change.persona.agentStatus || !sameSharedDeclaration(applied, change.persona)) return () => false
+      const incarnation = deps.incarnationFor?.(applied.key)
+      return () => {
+        try {
+          if (deps.isShuttingDown()) return false
+          const live = deps.appliedPersonas().find(p => p.key === applied.key)
+          return !!live && live.agentStatus === applied.agentStatus && sameSharedDeclaration(live, applied) &&
+            (deps.incarnationFor ? deps.incarnationFor(applied.key) === incarnation : live === applied)
+        }
+        catch { return false }
+      }
+    } catch { return () => false }
+  }
+
+  async function runUpdateInPlace(change: InPlaceApplyInput, current: () => boolean): Promise<void> {
+    const { settings } = change
+    const { key } = change.persona
+    let persona: ConfiguredPersona | undefined
+    try {
+      if (deps.isShuttingDown() || !current()) return
+      persona = deps.appliedPersonas().find(p => p.key === key)
+      if (!persona) return
+      if (change.agentChange?.kind === 'refuse') {
+        if (!isRefusedPersona(persona)) return
+        try { deps.suspendService?.(key) } catch (err) {
+          log(`[slack] persona ${renderPersonaRef(persona.name, key)}: in-place update failed: ${describeThrownValue(err)}`)
+        }
+        if (!current()) return
+        try { await deps.bringUps.bringUp(persona, deps.appliedPersonas(), { current }) }
+        finally { if (current()) log(personaAgentRefusedLogLine(persona.refusal.message)) }
+        return
+      }
+      if (!isSupportedPersona(persona) || change.agentChange?.kind === 'refusal-changed') return
+      if (change.agentChange?.kind === 'bring-up') {
+        let line = agentServiceRestoredLine(persona, settings)
+        try { deps.destinations.forget(key) } catch (err) {
+          line += `; forgetting its cached DM conversation failed: ${describeThrownValue(err)}`
+        }
+        if (!current()) return
+        log(line)
+        if (!current()) return
+        await runBringUp(persona, { personas: [...deps.appliedPersonas()] }, { returnFromRefusal: true }, current)
+        return
+      }
     } catch (err) {
-      log(`[slack] persona ${renderPersonaRef(persona.name, key)}: in-place update failed: ${describeThrownValue(err)}`)
+      log(`[slack] persona ${renderPersonaRef(change.persona.name, key)}: in-place update failed: ${describeThrownValue(err)}`)
       return
     }
     const changed = settings.length > 0 ? settings.join(', ') : 'no setting'
@@ -1329,7 +1389,10 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
     },
     bringUp: (persona, applied, options) => deps.serialize(persona.key, () => runBringUp(persona, applied, options)),
     reconnectCredentials: (persona, applied) => deps.serialize(persona.key, () => runReconnectCredentials(persona, applied)),
-    updateInPlace: (change) => deps.serialize(change.persona.key, () => runUpdateInPlace(change)),
+    updateInPlace: (change) => {
+      const current = change.agentChange ? transitionGuard(change) : () => true
+      return deps.serialize(change.persona.key, () => runUpdateInPlace(change, current))
+    },
     refreshTemplate: (applied) =>
       refreshSlackChannelBotTemplate(applied, deps.templateRefresh.installed, {
         getClient: deps.templateRefresh.getClient,

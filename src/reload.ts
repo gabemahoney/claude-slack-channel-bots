@@ -1871,12 +1871,7 @@ export function createReloadController(deps: ReloadControllerDeps): ReloadContro
     // already includes merged automatic choices at the reviewed revision.
     const mergedInputs = applyStepInputs(plan, current.config, candidate.config)
     // Service work has a narrower scope than the authoritative identity set.
-    const destructiveKeys = new Set(plan.destructive.map(p => p.key))
-    const previousByKey = new Map(current.config.personas.map(p => [p.key, p]))
-    const serviceKeys = candidate.config.personas.filter(isSupportedPersona).filter(p => {
-      const before = previousByKey.get(p.key)
-      return !before || isSupportedPersona(before) || destructiveKeys.has(p.key)
-    }).map(p => p.key)
+    const serviceKeys = candidate.config.personas.filter(isSupportedPersona).map(p => p.key)
     const reportFailed = (record: ReloadApplyFailure['record'], failure: string): void => {
       const appliedKeys = new Set(current.config.personas.map(persona => persona.key))
       const named = [...new Set([...plan.removed, ...plan.destructive, ...plan.inPlace, ...plan.credentials, ...plan.nextLaunch]

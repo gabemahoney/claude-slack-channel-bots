@@ -70,6 +70,7 @@ import {
   RELOAD_INVALID,
   renderChangePlanCounts,
   type CredentialsPersonaChange,
+  type AgentServiceChange,
   type InPlaceSetting,
   type InvalidChangePlan,
   type ValidChangePlan,
@@ -110,9 +111,10 @@ export type ApplyStepName = (typeof APPLY_STEPS)[number]
 
 /** A persona modified in place: its new and its previous declaration, and what changed. */
 export interface InPlaceApplyInput {
-  persona: Persona
-  previous: Persona
+  persona: ConfiguredPersona
+  previous: ConfiguredPersona
   settings: InPlaceSetting[]
+  agentChange?: AgentServiceChange
 }
 
 /** A persona whose credentials content changed: its declaration and the plan's entry for it. */
@@ -180,6 +182,8 @@ export type ApplyLifecycleMembers = Pick<
 
 /** Options of an apply bring-up (`ReloadLifecycleOps.bringUp`). */
 export interface ApplyBringUpOptions {
+  /** Unchanged identity returning from refusal, without credentials-recovery cleanup. */
+  returnFromRefusal?: boolean
   /**
    * The persona is not new: it is broken by its credentials and its
    * credentials file changed (step 6recovery). Its
@@ -241,11 +245,12 @@ export function applyStepInputs(plan: ValidChangePlan, previous: PersonaConfig, 
     added: plan.added.map((p) => personaByKey(applied, p.key)).filter(isSupportedPersona),
     destructiveOld: plan.destructive.map((p) => personaByKey(previous, p.key)),
     destructiveNew: plan.destructive.map((p) => personaByKey(applied, p.key)).filter(isSupportedPersona),
-    // Refuse/restore for the same identity is implemented by the following Task.
-    inPlace: plan.inPlace.flatMap(p => {
-      const pair = supportedPair(p.key)
-      return pair ? [{ ...pair, settings: [...p.settings] }] : []
-    }),
+    inPlace: plan.inPlace.map(p => ({
+      persona: personaByKey(applied, p.key),
+      previous: personaByKey(previous, p.key),
+      settings: [...p.settings],
+      ...(p.agentChange ? { agentChange: p.agentChange } : {}),
+    })),
     credentials: credentials.filter((c) => c.change.credentialsBroken !== true),
     credentialsBroken: credentials.filter((c) => c.change.credentialsBroken === true),
     configDirsChanged: plan.configDirsChanged,
@@ -343,7 +348,7 @@ export function lifecycleApplySlots(
   const credentialsChanges = (inputs: ApplyStepInputs): CredentialsApplyInput[] => [
     ...inputs.credentials,
     ...inputs.credentialsBroken,
-  ]
+  ].filter(change => !inputs.inPlace.some(p => p.persona.key === change.persona.key && p.agentChange?.kind === 'bring-up'))
 
   return {
     teardowns: (inputs) =>
@@ -354,7 +359,10 @@ export function lifecycleApplySlots(
         keepGoing,
       ),
     'in-place-updates': async (inputs) => {
-      const changes = onePerPersona(inputs.inPlace)
+      const changes = onePerPersona(inputs.inPlace).filter(change =>
+        change.agentChange?.kind === 'bring-up' || change.agentChange?.kind === 'refuse' ||
+        (isSupportedPersona(change.persona) && isSupportedPersona(change.previous)),
+      )
       const byKey = new Map(changes.map((change) => [change.persona.key, change]))
       await fanOutPersonas(
         changes.map((change) => change.persona),

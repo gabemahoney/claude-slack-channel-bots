@@ -15,6 +15,9 @@ import { appendTranscript, codexPromptEntry, endedTurn, promptEntry, replyEntry,
 
 export async function makeEngineHarness(options: { onInfo?(key: string, message: string): void; keys?: string[]; constants?: DeliveryEngineDeps['constants']; stateDir?: string; queue?: DeliveryQueue; queueFs?: DeliveryQueueOptions['fs']; configuredAgent?: 'claude' | 'codex'; clientFor?: DeliveryEngineDeps['clientFor']; isUp?: DeliveryEngineDeps['isUp']; isHeld?: DeliveryEngineDeps['isHeld']; onRow?: DeliveryEngineDeps['onRow']; inspectUpgrade?: DeliveryEngineDeps['inspectUpgrade']; refreshTranscript?: DeliveryEngineDeps['refreshTranscript']; onEvent?: DeliveryEngineDeps['onEvent']; onCoveredBlocked?: DeliveryEngineDeps['onCoveredBlocked']
   onSubmissionUnconfirmed?: DeliveryEngineDeps['onSubmissionUnconfirmed']
+  canMaintain?: DeliveryQueueOptions['canMaintain']
+  /** Seed real journal bytes before the queue's startup recovery. */
+  seedQueue?: (stateDir: string) => void
   onKeyError?: DeliveryEngineDeps['onKeyError']
   receiptReader?: DeliveryEngineDeps['receiptReader']
   inputHolds?: DeliveryEngineDeps['inputHolds']
@@ -34,11 +37,12 @@ export async function makeEngineHarness(options: { onInfo?(key: string, message:
   // timer-driven loop's turns never run out while the disk is slow.
   const queueIo = durableIo({ base: options.queueFs })
   if (!options.queue) clock.settleOn(queueIo)
-  let realQueue = options.queue ?? await makeQueue(root, { now: clock.now, fs: queueIo.fs })
-  queue = { ...realQueue, async append(key, record) {
+  options.seedQueue?.(root)
+  let realQueue = options.queue ?? await makeQueue(root, { now: clock.now, fs: queueIo.fs, canMaintain: options.canMaintain })
+  queue = { ...realQueue, async append(key, record, current) {
     const count = failures.get(record.kind) ?? 0
     if (count > 0) { failures.set(record.kind, count - 1); throw Object.assign(new Error('injected append failure'), { code: 'ENOSPC' }) }
-    await realQueue.append(key, record)
+    await realQueue.append(key, record, current)
     order.push(`append:${record.kind}:${record.seq}`)
   } }
   const personas = new Map((options.keys ?? ['alpha']).map(key => {
@@ -125,7 +129,7 @@ export async function makeEngineHarness(options: { onInfo?(key: string, message:
     async restartServer() {
       if (options.queue) throw new Error('the caller owns external queue reopen')
       await engines.stop(); await realQueue.stop()
-      realQueue = await makeQueue(root, { now: clock.now, fs: queueIo.fs })
+      realQueue = await makeQueue(root, { now: clock.now, fs: queueIo.fs, canMaintain: options.canMaintain })
       const append = queue.append
       Object.assign(queue, realQueue, { append })
       lifecycle = createDeliveryLifecycle({ clock }); build()

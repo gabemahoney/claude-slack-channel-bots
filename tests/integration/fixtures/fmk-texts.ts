@@ -521,6 +521,8 @@
  *   PERSONA_OPEN_CHANNEL                         src/persona-diagnostics.ts, the class label
  *   PERSONA_AGENT_REFUSED                        src/persona-diagnostics.ts, startup refusal class
  *   personaAgentRefusedLogLine <message>          src/persona-diagnostics.ts, refusal log builder
+ *   REFUSED_AGENT_KEPT_CLAUSE                    src/reload-preview-clauses.ts, same-identity refusal
+ *   restoredAgentDeliveryClause <value>          src/reload-preview-clauses.ts, restoration effect
  *   openChannelCause <channel> <public|private> <delivery>
  *                                                src/persona-diagnostics.ts: its cause
  *   PERSONA_CHANNEL_DELIVERY_SET                 src/persona-diagnostics.ts, the class label
@@ -6289,6 +6291,8 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
   PERSONA_OPEN_CHANNEL: constantEntry('persona-diagnostics.ts', 'PERSONA_OPEN_CHANNEL'),
   PERSONA_AGENT_REFUSED: constantEntry('persona-diagnostics.ts', 'PERSONA_AGENT_REFUSED'),
   personaAgentRefusedLogLine: builderEntry('persona-diagnostics.ts', 'personaAgentRefusedLogLine', ['message']),
+  REFUSED_AGENT_KEPT_CLAUSE: constantEntry('reload-preview-clauses.ts', 'REFUSED_AGENT_KEPT_CLAUSE'),
+  restoredAgentDeliveryClause: builderEntry('reload-preview-clauses.ts', 'restoredAgentDeliveryClause', ['value']),
   openChannelCause: openCause,
   PERSONA_CHANNEL_DELIVERY_SET: constantEntry('persona-diagnostics.ts', 'PERSONA_CHANNEL_DELIVERY_SET'),
   MESSAGE_RECEIVED: constantEntry('persona-diagnostics.ts', 'MESSAGE_RECEIVED'),

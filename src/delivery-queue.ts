@@ -180,6 +180,8 @@ export function isQueueItemClosed(item: Pick<QueueItem, 'delivered' | 'withdrawn
 export class QueueOutcomeFinal extends Error {}
 /** Only Reaction Items have a withdrawn outcome. Not a storage failure: the journal stays writable. */
 export class QueueNotWithdrawable extends Error {}
+/** A preparation caller or its service eligibility ended before a write began. */
+export class QueueAppendCancelled extends Error {}
 export function isOpenItem(item: QueueItem): boolean { return !isQueueItemClosed(item) && (!item.hold || item.hold.state === 'released') }
 export function itemOpenedAt(item: QueueItem): number { return (item.hold?.state === 'released' ? item.hold.at : undefined) ?? item.accepted.released_at ?? item.accepted.received_at }
 /** The kind of a timed store: an ordinary acceptance or one holding on a Post or Memory Hold. */
@@ -234,7 +236,9 @@ export interface DeliveryQueue {
   /** Retention only: includes decided holds not yet assigned a queue sequence.
    * Intake decisions must not read it. */
   memoryHoldStamps?(key: string): readonly { channel: string; stamp: ChannelStamp }[]
-  append(key: string, record: QueueRecord): Promise<void>
+  /** Uses the same live eligibility as journal maintenance. */
+  canPrepare?(key: string): boolean
+  append(key: string, record: QueueRecord, current?: () => boolean): Promise<void>
   /** Check and close exactly the open head in one serialized durable turn. */
   abandon(key: string, seq: number, at: number): Promise<AbandonResult>
   /** One durable caller identity per state directory; lazy, before covered sends. */
@@ -264,6 +268,9 @@ export interface DeliveryQueue {
    * not trusted; the loading turn that completes the repair recovers them. */
   durabilityPending?(key: string): boolean
   keys(): string[]
+  /** Guarded replay of a journal skipped at start; returns its disk replay
+   * boundary, never this run's acceptances, or undefined on cancellation. */
+  loadForRecovery?(key: string, current: () => boolean): Promise<number | undefined>
   compact(key?: string, current?: () => boolean): Promise<void>
   startMaintenance(intervalMs?: number): void
   stop(): Promise<void>
@@ -423,6 +430,8 @@ function microseconds(ts: string): bigint { const [s, f = ''] = ts.split('.'); r
 function formatMicros(us: bigint): string { return `${us / 1000000n}.${String(us % 1000000n).padStart(6, '0')}` }
 interface Journal extends AppendRollback {
   records: QueueRecord[]; nextSeq: number; lastInjected?: bigint; loaded: boolean; quarantineRollback?: AppendRollback
+  /** Captured once on disk replay, before any current-run acceptance. Not persisted. */
+  recoveredThrough?: number
   /** Quarantine is durable; this replay must replace the source before writes. */
   pendingRecovery?: boolean
   reminders: Map<number, ReplyReminderRecord>; items: Map<number, QueueItem>; slackKeys: Map<string, AcceptedRecord | QueueKeyRecord>
@@ -677,7 +686,7 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
     const j = emptyJournal()
     let bytes: Buffer
     try { bytes = read(pathFor(key)) } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') { stored.loaded = true; return }
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') { stored.recoveredThrough = 0; stored.loaded = true; return }
       event({ type: 'recovery-failed', key, error }); throw error
     }
     const lines: { bytes: Buffer; line: number; record?: QueueRecord; raw?: Record<string, unknown>; whole: boolean }[] = []
@@ -709,6 +718,7 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
     // Put accepted records first for recovery of valid out-of-order journal rows.
     j.records.sort((a, b) => a.seq - b.seq || (isAccepted(a) ? -1 : isAccepted(b) ? 1 : 0))
     rebuild(j)
+    j.recoveredThrough = j.nextSeq - 1
     if (damaged.length) {
       // Exact original bytes, including torn tails, preserved before rewriting the source.
       await durableAppend(quarantinePath, Buffer.concat(damaged.map(l => l.bytes)), stored.quarantineRollback ??= {}, scope)
@@ -733,7 +743,7 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
     }
     j.loaded = true
     journals.set(key, j)
-    loadedAfterStart(key)
+    if (current()) loadedAfterStart(key)
   }
   async function finishRecovery(key: string, stored: Journal, scope?: TestSyncWorkScope, current: () => boolean = () => true): Promise<void> {
     if (!current()) return
@@ -806,7 +816,7 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
   function canMaintain(key: string): boolean {
     try { return options.canMaintain?.(key) ?? true } catch { return false }
   }
-  async function compactOne(key: string, current: () => boolean = () => true): Promise<void> {
+  async function compactOne(key: string, current: () => boolean = () => true, skipEmpty = false): Promise<void> {
     const callerCurrent = current
     current = () => callerCurrent() && canMaintain(key)
     if (!current()) return
@@ -816,6 +826,8 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
       await load(key, scope, current)
       if (!current()) return
       const j = journal(key)
+      // Restoration of an empty key must not create an allocation-only file.
+      if (skipEmpty && j.records.length === 0) return
       await reconcileRollback(pathFor(key), j, scope)
       // The caller's lifetime can end while the repair awaits the disk.
       if (!current()) return
@@ -1064,8 +1076,8 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
     const r = j.reactionKeys.get(reactionKeyString(reaction))
     return r ? cloneJournalData({ status: 'duplicate' as const, seq: r.seq, item: j.items.get(r.seq) }) : undefined
   }
-  async function compact(key?: string, current = () => true): Promise<void> {
-    await Promise.all((key ? [key] : [...journals.keys()]).map(k => serial(k, async () => { if (!current()) return; try { await compactOne(k, current) } catch (error) { event({ type: 'compaction-failed', key: k, error }); throw error } })))
+  async function compact(key?: string, current = () => true, skipEmpty = false): Promise<void> {
+    await Promise.all((key ? [key] : [...journals.keys()]).map(k => serial(k, async () => { if (!current()) return; try { await compactOne(k, current, skipEmpty) } catch (error) { event({ type: 'compaction-failed', key: k, error }); throw error } })))
   }
   /** The maintenance timer's pass. A queue whose maintenance compaction is
    * queued and not yet started gets no second one: that one compacts the
@@ -1087,6 +1099,24 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
   // Values callers hand in are copied with structuredClone itself:
   // cloneJournalData copies only records the queue built or already copied.
   const api: ReplyReminderQueue = {
+    canPrepare: canMaintain,
+    async loadForRecovery(key, current) {
+      const keepGoing = (): boolean => {
+        try { return !stopped && current() && canMaintain(key) } catch { return false }
+      }
+      if (!keepGoing()) return undefined
+      if (!journal(key).loaded) {
+        try { await compact(key, keepGoing, true) } catch (error) {
+          if (!keepGoing()) return undefined
+          // Complete replay remains owned even if its repair failed. Fixation
+          // retries the pending repair through the ordinary append writer.
+          if (journal(key).recoveredThrough === undefined && !journal(key).loaded) throw error
+        }
+      }
+      if (!keepGoing()) return undefined
+      const j = journal(key)
+      return j.recoveredThrough ?? (j.loaded ? 0 : undefined)
+    },
     memoryHoldStamps(key) {
       return [...api.unresolvedHolds(key).filter(hold => hold.memoryDependent).map(hold => ({ channel: hold.channel, stamp: hold.stamp })),
         ...[...preparingHolds.get(key) ?? []].filter(input => input.hold!.on === 'memory' || (input.hold!.on === 'post' && input.hold!.root_unknown))
@@ -1272,7 +1302,7 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
         return 'abandoned'
       })
     },
-    async append(key, record) {
+    async append(key, record, current = () => true) {
       if (!started || stopped) throw new Error('Queue is not writable')
       record = structuredClone(record)
       const path = pathFor(key)
@@ -1282,9 +1312,15 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
         throw error
       }
       await serial(key, async () => {
+        const keepGoing = (): boolean => {
+          try { return current() && ((record.kind !== 'fixed' && record.kind !== 'withdrawn') || canMaintain(key)) }
+          catch { return false }
+        }
+        if (!keepGoing()) throw new QueueAppendCancelled('Preparation no longer allowed')
         // Only a fixation is timed: N4's fallback is measured from its turn's start.
         const turnStarted = record.kind === 'fixed' ? turnStart() : undefined
-        try { await load(key) } catch (error) { storageFailed(error) }
+        try { await load(key, undefined, keepGoing) } catch (error) { storageFailed(error) }
+        if (!keepGoing()) throw new QueueAppendCancelled('Preparation no longer allowed')
         const j = journal(key)
         if (!isQueueRecord(record) || record.kind === 'accepted' || record.kind === 'reply-reminder' || record.kind === 'abandoned' || isHoldResolution(record)) throw new Error('Invalid append record')
         const item = j.items.get(record.seq)
@@ -1323,6 +1359,12 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
           if (deliveredItem.delivered && item.accepted.source === 'slack' && sent && !reminderResolved(j, deliveredItem)) records.push({ v: 1, kind: 'reply-reminder', seq: record.seq, at: record.at, state: 'observed', session_id: deliveredSession(deliveredItem, sent.session_id), delivery_attempts: unrefusedAttempts(deliveredItem) })
         }
         const bytes = Buffer.from(records.map(r => JSON.stringify(r) + '\n').join(''))
+        // A previous failed append may need rollback before this write can
+        // start. Recheck the preparation's lifetime after that repair await.
+        if (record.kind === 'fixed' || record.kind === 'withdrawn') {
+          try { await reconcileRollback(path, j) } catch (error) { storageFailed(error) }
+          if (!keepGoing()) throw new QueueAppendCancelled('Preparation no longer allowed')
+        }
         try { await durableAppend(path, bytes, j) } catch (error) { storageFailed(error) }
         const timed = timing(turnStarted)
         for (const next of records) update(j, next)

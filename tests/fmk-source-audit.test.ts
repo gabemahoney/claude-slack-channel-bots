@@ -248,6 +248,7 @@ import {
   maskLiterals,
   REMOVED_IDENTIFIERS,
   SOURCE_WORD_RULES,
+  shellCommandArgv,
   shellCommands,
   sourceShellLiteral,
   splitTopLevel,
@@ -2591,6 +2592,305 @@ describe('released client unknown-envelope classification audit', () => {
 
 // evaluate only extracted helper declarations with inert shell stubs.
 // Never source the integration harness or start a real AD/tmux/worker process.
+// Use the shared shell lexer, never a raw-text search for an executable name.
+function shellJqWords(source: string): string[][] {
+  return shellCommandArgv(source, 'jq').map(argv => argv.slice(1))
+}
+
+// jq 1.6 lexer tokens, including __loc__: it expands to source location, so a
+// CLI binding with that name cannot be read back even though it compiles.
+const JQ_KEYWORDS = 'as import include module def if then elif else end and or reduce foreach try catch label break __loc__'.split(' ')
+
+/** Find variable references in jq code, including balanced string interpolations. */
+function jqReferences(program: string): string[] {
+  const names: string[] = []
+  const string = (start: number): number => {
+    for (let i = start; i < program.length; i++) {
+      if (program[i] === '"') return i
+      if (program[i] !== '\\') continue
+      // Consume escapes in pairs: \\( starts code, \\\\( remains string data.
+      if (program[i + 1] === '(') i = code(i + 2, true)
+      else i++
+    }
+    return program.length
+  }
+  const code = (start: number, interpolation = false): number => {
+    let depth = 0
+    for (let i = start; i < program.length; i++) {
+      const ch = program[i]
+      if (ch === '#') {
+        const end = program.indexOf('\n', i)
+        i = end < 0 ? program.length : end
+      } else if (ch === '"') i = string(i + 1)
+      else if (ch === '(') depth++
+      else if (ch === ')') {
+        if (interpolation && depth === 0) return i
+        depth--
+      } else if (ch === '$') {
+        const name = /^[A-Za-z_]\w*/.exec(program.slice(i + 1))?.[0]
+        if (name !== undefined) { names.push(name); i += name.length }
+      }
+    }
+    return program.length
+  }
+  code(0)
+  return names
+}
+
+function jqKeywordFindings(file: string, source: string): string[] {
+  const findings: string[] = []
+  for (const words of shellJqWords(source)) {
+    let program: string | undefined
+    let options = true, fromFile = false, positionalData = false
+    for (let i = 0; i < words.length; i++) {
+      const word = words[i]!
+      if (options && ['--arg', '--argjson', '--slurpfile', '--rawfile'].includes(word)) {
+        const name = words[++i] ?? ''
+        if (JQ_KEYWORDS.includes(name)) findings.push(`${file}: jq-keyword-binding: ${word} ${name}`)
+        i++ // A named binding consumes both its name and value/file.
+      } else if (options && ['--args', '--jsonargs'].includes(word)) {
+        positionalData = true
+      } else if (options && word === '--') options = false
+      else if (options && ['-f', '--from-file'].includes(word)) { i++; fromFile = true }
+      else if (options && ['-L', '--indent'].includes(word)) i++
+      else if (options && word.startsWith('-') && !(positionalData && program !== undefined)) continue
+      else if (program === undefined && !fromFile) program = word
+      // Ordinary input/data operands are opaque, but jq still reads later
+      // options. Only an explicit -- ends option recognition.
+    }
+    if (program !== undefined) {
+      for (const name of jqReferences(program)) {
+        if (JQ_KEYWORDS.includes(name)) findings.push(`${file}: jq-keyword-reference: $${name}`)
+      }
+    }
+  }
+  return findings
+}
+
+describe('shell jq keyword audit and Test 18 executable programs', () => {
+  let home: string
+  const source = () => readFileSync(join(import.meta.dir, 'integration/test-18-fmk-wedged.sh'), 'utf8')
+  beforeEach(() => { home = mkdtempSync(join(tmpdir(), 'cscb-jq-programs-')) })
+  afterEach(() => { rmSync(home, { recursive: true, force: true }) })
+  test('all shell scripts under tests, scripts, docker and ci-live avoid jq keyword variables', () => {
+    const findings: string[] = []
+    let scripts = 0, commands = 0
+    const visit = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const path = join(dir, entry.name)
+        if (entry.isDirectory()) visit(path)
+        else if (entry.isFile() && entry.name.endsWith('.sh')) {
+          const text = readFileSync(path, 'utf8')
+          scripts++
+          commands += shellJqWords(text).length
+          findings.push(...jqKeywordFindings(path, text))
+        }
+      }
+    }
+    for (const dir of ['tests', 'scripts', 'docker', 'ci-live']) visit(join(import.meta.dir, '..', dir))
+    expect(scripts).toBeGreaterThan(0)
+    expect(commands).toBeGreaterThan(0)
+    expect(findings).toEqual([])
+  })
+  for (const option of ['--arg', '--argjson', '--slurpfile', '--rawfile']) {
+    test.each(JQ_KEYWORDS)(`audit rejects ${option} binding %s`, keyword => {
+      expect(jqKeywordFindings('planted.sh', `jq -es ${option} ${keyword} "value" 'true'`))
+        .toContain(`planted.sh: jq-keyword-binding: ${option} ${keyword}`)
+    })
+  }
+  test.each(JQ_KEYWORDS)('audit rejects an unbound keyword reference $%s', keyword => {
+    expect(jqKeywordFindings('planted.sh', `cat fixture | jq -e '\n$${keyword} == 1\n'`))
+      .toEqual([`planted.sh: jq-keyword-reference: $${keyword}`])
+  })
+  test('audit keeps shell variables, jq fields, longer names, strings and comments distinct', () => {
+    expect(jqKeywordFindings('allowed.sh', `
+# jq --arg label bad '$end'
+echo "$label $end"
+jq -e --arg labels "$label" \\
+  '.label == $labels and {"end": "end", literal: "$end"} != null'
+jq --argjson end_cursor 3 '{"end": $end_cursor}'
+`)).toEqual([])
+    expect(jqKeywordFindings('planted.sh', `jq -nr '"value=\\($label)"'`))
+      .toEqual(['planted.sh: jq-keyword-reference: $label'])
+    expect(jqKeywordFindings('planted.sh', 'jq --arg "label" value "$label"'))
+      .toContain('planted.sh: jq-keyword-binding: --arg label')
+  })
+
+  // Independent inventory: the generated binding/reference matrix cannot
+  // establish completeness if its own input table loses a reserved token.
+  test.each('as import include module def if then elif else end and or reduce foreach try catch label break'.split(' '))(
+    'host jq rejects reserved variable %s and the audit catches it', name => {
+      const command = `jq -n --arg ${name} value '$${name}'`
+      const result = execute(command, '')
+      expect(result.error).toBeUndefined()
+      expect(result.signal).toBeNull()
+      expect(result.status).toBe(3)
+      expect(result.stderr).toContain('syntax error')
+      expect(result.stdout).toBe('')
+      expect(jqKeywordFindings('control.sh', command)).toEqual([
+        `control.sh: jq-keyword-binding: --arg ${name}`,
+        `control.sh: jq-keyword-reference: $${name}`,
+      ])
+    })
+  test('host jq expands __loc__ instead of reading the CLI binding; the audit forbids both uses', () => {
+    const command = "jq -n --arg __loc__ value '$__loc__'"
+    const result = execute(command, '')
+    expect(result.error).toBeUndefined()
+    expect(result.signal).toBeNull()
+    expect(result.status).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(JSON.parse(result.stdout)).toEqual({ file: '<top-level>', line: 1 })
+    expect(jqKeywordFindings('control.sh', command)).toEqual([
+      'control.sh: jq-keyword-binding: --arg __loc__',
+      'control.sh: jq-keyword-reference: $__loc__',
+    ])
+  })
+  test.each(['not', 'labels', 'end_cursor'])('host jq accepts ordinary variable %s and the audit permits it', name => {
+    const command = `jq -n --arg ${name} value '$${name}'`
+    const result = execute(command, '')
+    expect(result.error).toBeUndefined()
+    expect(result.signal).toBeNull()
+    expect(result.status).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(JSON.parse(result.stdout)).toBe('value')
+    expect(jqKeywordFindings('control.sh', command)).toEqual([])
+  })
+
+  // Every shell/jq boundary control runs the same literal command under real
+  // jq as well as the audit. Only the synthetic input redirect is substituted.
+  const binding = 'control.sh: jq-keyword-binding: --arg label'
+  const reference = 'control.sh: jq-keyword-reference: $label'
+  test.each<readonly [string, string, string[], number, string]>([
+    ['input redirect before options', "jq -e < fixture --arg label v '$label'", [binding, reference], 3, ''],
+    ['quoted executable', "'jq' -n --arg label v '$label'", [binding, reference], 3, ''],
+    ['escaped executable', "j\\q -n --arg label v '$label'", [binding, reference], 3, ''],
+    ['continued executable', "jq\\\n -n --arg label v '$label'", [binding, reference], 3, ''],
+    ['inline shell comment', "true # jq --arg label v '$label'", [], 0, ''],
+    ['quoted echo text', `echo " jq --arg label v '$label'"`, [], 0, " jq --arg label v ''\n"],
+    ['args before program', "jq -n --args '$label'", [reference], 3, ''],
+    ['jsonargs before program', "jq -n --jsonargs '$label'", [reference], 3, ''],
+    ['args after program', "jq -n '.' --args label", [], 0, 'null\n'],
+    ['jsonargs after program', `jq -n '.' --jsonargs '"label"'`, [], 0, 'null\n'],
+    ['positional string containing binding text', "jq -n '$ARGS.positional' --args -- '--arg label $label'", [], 0, '[\n  "--arg label $label"\n]\n'],
+    ['program before data boundary', "jq -n '$label' -- ignored", [reference], 3, ''],
+    ['double dash data boundary', "jq -n '$ARGS.positional' --args -- --arg label '$label'", [], 0, '[\n  "--arg",\n  "label",\n  "$label"\n]\n'],
+    ['nested interpolation', String.raw`jq -n '"value=\((1) + $label)"'`, [reference], 3, ''],
+    ['multiline interpolation', `jq -n '"value=\\(\n(1) + $label\n)"'`, [reference], 3, ''],
+    ['nested string interpolation', String.raw`jq -n '"outer=\("inner=\($label)")"'`, [reference], 3, ''],
+    ['escaped backslash', String.raw`jq -n '"\\($label)"'`, [], 0, '"\\\\($label)"\n'],
+    ['odd backslash parity', String.raw`jq -n '"\\\($label)"'`, [reference], 3, ''],
+    ['jq inline comment', "jq -n '. # $label\n'", [], 0, 'null\n'],
+    ['comment inside interpolation', `jq -n '"value=\\((1) # $end\n + $label)"'`, [reference], 3, ''],
+    ['string data inside interpolation', String.raw`jq -n '"value=\("$label")"'`, [], 0, '"value=$label"\n'],
+  ])('round 2 boundary: %s', (_name, command, findings, status, stdout) => {
+    writeFileSync(join(home, 'fixture'), '{}\n')
+    expect(jqKeywordFindings('control.sh', command)).toEqual(findings)
+    const result = execute(command.replace('< fixture', `< '${join(home, 'fixture')}'`), '')
+    expect(result.error).toBeUndefined()
+    expect(result.signal).toBeNull()
+    expect(result.status).toBe(status)
+    expect(result.stdout).toBe(stdout)
+    if (status === 0) expect(result.stderr).toBe('')
+    else expect(result.stderr).toContain('unexpected label')
+  })
+
+  test.each(['--arg', '--argjson', '--slurpfile', '--rawfile'])(
+    'round 3 trailing binding after input file: %s', option => {
+      const fixture = join(home, 'fixture.json')
+      writeFileSync(fixture, '{}\n')
+      const value = option === '--arg' ? 'value' : option === '--argjson' ? '3' : fixture
+      const command = `jq -n '.' '${fixture}' ${option} label '${value}'`
+      const result = execute(command, '')
+      expect(result.error).toBeUndefined()
+      expect(result.signal).toBeNull()
+      expect(result.status).toBe(0)
+      expect(result.stderr).toBe('')
+      expect(result.stdout).toBe('null\n')
+      expect(jqKeywordFindings('control.sh', command))
+        .toEqual([`control.sh: jq-keyword-binding: ${option} label`])
+    })
+  test('round 3 trailing binding is read by real jq and permitted for an ordinary name', () => {
+    const fixture = join(home, 'fixture.json')
+    writeFileSync(fixture, '{}\n')
+    const command = `jq -n '$ok' '${fixture}' --arg ok value`
+    const result = execute(command, '')
+    expect(result.error).toBeUndefined()
+    expect(result.signal).toBeNull()
+    expect(result.status).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(result.stdout).toBe('"value"\n')
+    expect(jqKeywordFindings('control.sh', command)).toEqual([])
+  })
+
+  // Take the actual command ending at its diagnostic/output anchor, without
+  // sourcing the integration script or copying the jq predicate into this test.
+  const commandBefore = (anchor: string) => {
+    const text = source(), end = text.indexOf(anchor)
+    expect(end).toBeGreaterThan(0)
+    const start = text.lastIndexOf('jq ', end)
+    expect(start).toBeGreaterThan(0)
+    return text.slice(start, end).replace(/\s*>\s*\/dev\/null\s*\\?\s*$/, '').trim()
+  }
+  const execute = (command: string, assignments: string, records: unknown[] = []) => spawnSync('/bin/bash', [
+    '--noprofile', '--norc', '-c', `${assignments}\n${command}`,
+  ], {
+    encoding: 'utf8', timeout: 2000,
+    input: records.map(record => JSON.stringify(record)).join('\n') + '\n',
+    env: hostSafeChildEnv(home, { tools: ['jq'] }),
+  })
+  const expectPredicate = (command: string, assignments: string, records: unknown[], passes: boolean) => {
+    const result = execute(command, assignments, records)
+    expect(result.error).toBeUndefined()
+    expect(result.signal).toBeNull()
+    expect(result.stderr).toBe('')
+    // jq -e's false result is exactly 1; a compile error is never a valid negative.
+    expect(result.status).toBe(passes ? 0 : 1)
+    expect(result.stdout.trim()).toBe(String(passes))
+  }
+  test('isolation accepts unrelated WebSocket traffic and target non-WebSocket records', () => {
+    expectPredicate(commandBefore("|| fail 'isolation: refused identity had WebSocket activity'"), 'R_LABEL=refused', [
+      { label: 'peer', event: 'ws-open' }, { label: 'refused', event: 'api' },
+    ], true)
+  })
+  test.each(['ws-open', 'ws-close', 'ws-refused', 'ws-message', 'ws-future'])('isolation rejects target %s', event => {
+    expectPredicate(commandBefore("|| fail 'isolation: refused identity had WebSocket activity'"), 'R_LABEL=refused', [
+      { label: 'peer', event: 'api' }, { label: 'refused', event },
+    ], false)
+  })
+  test('cycle allows events at/before the mark, other labels and unchanged target traffic', () => {
+    expectPredicate(commandBefore("|| fail 'cycle: peer Slack connection changed'"), 'S_LABEL=peer; CYCLE_SLACK_MARK=10', [
+      ...[9, 10].flatMap(seq => ['ws-open', 'ws-close', 'ws-refused'].map(event => ({ seq, label: 'peer', event }))),
+      { seq: 11, label: 'other', event: 'ws-close' },
+      { seq: 12, label: 'peer', event: 'api' }, { seq: 13, label: 'peer', event: 'ws-message' },
+    ], true)
+  })
+  test.each(['ws-open', 'ws-close', 'ws-refused'])('cycle rejects post-mark peer %s', event => {
+    expectPredicate(commandBefore("|| fail 'cycle: peer Slack connection changed'"), 'S_LABEL=peer; CYCLE_SLACK_MARK=10', [
+      { seq: 10, label: 'peer', event }, { seq: 11, label: 'peer', event },
+    ], false)
+  })
+  const cursors = () => commandBefore(' > "${CYCLE_DIR}/cursors.json"')
+  const cursorAssignments = 'from=101; refused_from=203; restore_from=307; to=409; CYCLE_SLACK_MARK=503; SERVER_PID=607; discovery_from=709; ready_from=811'
+  test('cursor evidence binds every key to its distinct source value, with no nulls', () => {
+    const result = execute(cursors(), cursorAssignments)
+    expect(result.error).toBeUndefined()
+    expect(result.signal).toBeNull()
+    expect(result.stderr).toBe('')
+    expect(result.status).toBe(0)
+    expect(JSON.parse(result.stdout)).toEqual({ refusal: 101, refused: 203, restore: 307, end: 409,
+      slack: 503, server: 607, discovery: 709, ready: 811 })
+  })
+  test('cursor evidence refuses malformed source JSON rather than silently emitting null', () => {
+    const result = execute(cursors(), `${cursorAssignments}; to=invalid`)
+    expect(result.error).toBeUndefined()
+    expect(result.signal).toBeNull()
+    expect(result.status).toBe(2)
+    expect(result.stderr).toContain('invalid JSON text passed to --argjson')
+    expect(result.stderr).not.toContain('compile error')
+    expect(result.stdout).toBe('')
+  })
+})
+
 describe('deliberate pre-0.12 integration contracts', () => {
   const scenario = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
   const helper = (name: string, source = scenario): string => {
