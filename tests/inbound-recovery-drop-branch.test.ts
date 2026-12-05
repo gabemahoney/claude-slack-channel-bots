@@ -21,7 +21,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { PHASE1_FLOOR_VERSION } from '../src/ad-version-gate.ts'
+import { AGENT_DELIVERY_LATER_PATCH } from './test-helpers/agent-director-versions.ts'
 import { recordFailure } from '../src/backoff.ts'
 import {
   latchRowStateRead
@@ -669,7 +669,7 @@ describe('state 3, an item accepted while P is held on ErrInvalidFlags reports c
     await expectLostMessageReports(h, key, 'cannot-launch')
 
     // The retry at once meets an UNAVAILABLE answer at its first spawn: refused, P's timer armed, P not up.
-    rc.answer({ version: PHASE1_FLOOR_VERSION })
+    rc.answer({ version: AGENT_DELIVERY_LATER_PATCH })
     h.script({ spawnQueue: [], spawnError: unavailableAt('spawn'), statusResult: cannedStatusResult({ state: LIVENESS_DEAD_ROW_ENDED }) })
     await h.advance(rc.nextDueAt()! - h.clock.now())
     await h.settle()

@@ -26,7 +26,9 @@
  *     the Phase 1 `note`: the server refuses to start on it until
  *     agent-director Phase 1 is installed. With the released 0.12.0 client,
  *     this is its `0.0.0-dev` sentinel; old releases fail the client minimum;
- *   - a binary that meets the floor passes with no note.
+ *   - a binary passing Phase 1 but below Agent Delivery passes with the
+ *     release-specific joint installation note;
+ *   - a binary that meets both floors passes with no note.
  *
  * A failure's `detail` keeps the thrown error's structural fields, but every
  * text in it (a binary's diagnostic output, a signal, a checked location, a
@@ -36,12 +38,11 @@
  *
  * The startup gate (`src/agent-director-startup.ts`) does not call
  * `runInstallCheck()`; it builds the client with `Client.create()` and applies
- * CSCB's Phase 1 floor itself, so a binary that passes this check with its
+ * both CSCB floors itself, so a binary that passes this check with its
  * note is still refused at start. The class labels live in the leaf module
  * `install-check-labels.ts` and are re-exported here. The not-found, too-old
  * and unreachable labels are shared with the startup gate;
- * `AD_BELOW_PHASE1_FLOOR` and `AD_SHIM_CATALOG_INCOMPLETE` are written only by
- * the startup gate, and this check never reports either.
+ * the CSCB floor and shim-catalogue labels are not install-check failures.
  *
  * {@link readClientMinVersion} (the installed client's `min_binary_version`)
  * is also read by `/publish`'s check.
@@ -63,6 +64,7 @@ import { resolveSystemBinary } from 'agent-director'
 import type { ResolveSystemBinaryResult } from 'agent-director'
 
 import {
+  buildAgentDeliveryHostNote,
   buildInstallCheckPhase1Note,
   buildSystemInstallTooOldMessage,
   decideHostAdVersion,
@@ -73,6 +75,7 @@ import {
   HOST_VERSION_FAIL_VERSION_UNREADABLE,
   HOST_VERSION_OUTCOME_FAIL,
   HOST_VERSION_OUTCOME_PASS_BELOW_FLOOR,
+  meetsPhase1Floor,
   PHASE1_RUNBOOK_DOC,
   PHASE1_RUNBOOK_SECTION_TITLE,
   PUBLISHING_HOST_BLOCK_HEADING,
@@ -91,6 +94,7 @@ import {
 } from './install-check-labels.ts'
 
 export {
+  AD_BELOW_AGENT_DELIVERY_FLOOR,
   AD_BELOW_PHASE1_FLOOR,
   AD_SHIM_CATALOG_INCOMPLETE,
   AD_SYSTEM_INSTALL_NOT_FOUND,
@@ -349,7 +353,7 @@ function failureResult(failure: HostVersionFailure, settled: HostVersionCallResu
       }
     case HOST_VERSION_FAIL_VERSION_UNREADABLE: {
       // Thrown: an ErrSystemInstallUnreachable of any reason. Resolved: a
-      // version the client's strict rule cannot parse (a leading `v` included).
+      // version CSCB's strict rule cannot parse (a leading `v` included).
       const { reason } = failure
       return {
         ok: false,
@@ -390,8 +394,8 @@ function failureResult(failure: HostVersionFailure, settled: HostVersionCallResu
 /**
  * Run the full check; see the module header. Reads the
  * client minimum (cached), makes one resolver call and applies the shared
- * host-version decision. The result is success (with the Phase 1 `note` when
- * the binary is below CSCB's floor) or one of the four failure class labels.
+ * host-version decision. The result is success (with a `note` when
+ * the binary is below either CSCB floor) or one of the four failure class labels.
  * Never throws.
  */
 export async function runInstallCheck(deps: InstallCheckDeps = {}): Promise<InstallCheckResult> {
@@ -412,7 +416,9 @@ export async function runInstallCheck(deps: InstallCheckDeps = {}): Promise<Inst
     floor,
   }
   if (outcome.kind === HOST_VERSION_OUTCOME_PASS_BELOW_FLOOR) {
-    success.note = buildInstallCheckPhase1Note(outcome.version)
+    success.note = meetsPhase1Floor(outcome.version)
+      ? buildAgentDeliveryHostNote({ foundVersion: outcome.version, binaryPath: outcome.binaryPath })
+      : buildInstallCheckPhase1Note(outcome.version)
   }
   return success
 }

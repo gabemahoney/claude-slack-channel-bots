@@ -1,12 +1,14 @@
 /**
  * agent-director-versions.ts — the shared agent-director versions tests check
- * against CSCB's Phase 1 floor, and the minimum Claude Code version
+ * against CSCB's Phase 1 and Agent Delivery floors, and the minimum Claude Code version
  * CSCB supports with agent-director.
  *
  * Tests import every agent-director version they check from here or from
  * `src/`, never as a literal, so a change to the floor constant
- * (`PHASE1_FLOOR_VERSION` in `src/ad-version-gate.ts`) moves every case with
- * it.
+ * (in `src/ad-version-gate.ts`) moves its behavioral fixtures with it.
+ * Modern passing fixtures use AGENT_DELIVERY_VERSION and its derived later
+ * versions; PHASE1_RC_VERSION guards the older floor only. CI/release
+ * identities remain independent of both serving floors.
  *
  * Against the floor:
  *   - passes: `PHASE1_RC_VERSION` (the version the Phase 1 release
@@ -47,13 +49,23 @@ import { fileURLToPath } from 'node:url'
 
 import { DEV_SENTINEL_VERSION } from 'agent-director'
 
-import { compareAdVersions, PHASE1_FLOOR_VERSION } from '../../src/ad-version-gate.ts'
+import { AGENT_DELIVERY_FLOOR_VERSION, compareAdVersions, PHASE1_FLOOR_VERSION } from '../../src/ad-version-gate.ts'
 
 /** The floor RC passes CSCB's numeric comparison; the released native client rejects it first. */
 export const PHASE1_RC_VERSION = `${PHASE1_FLOOR_VERSION}-rc.1`
 
+/** Modern passing fixtures follow the serving floor; historical release identities below stay fixed. */
+export const AGENT_DELIVERY_VERSION = AGENT_DELIVERY_FLOOR_VERSION
+export const AGENT_DELIVERY_RC_VERSION = `${AGENT_DELIVERY_FLOOR_VERSION}-rc.1`
+const DELIVERY_CORE = AGENT_DELIVERY_FLOOR_VERSION.split('.').map(Number) as [number, number, number]
+export const AGENT_DELIVERY_LATER_PATCH = `${DELIVERY_CORE[0]}.${DELIVERY_CORE[1]}.${DELIVERY_CORE[2] + 1}`
+export const AGENT_DELIVERY_LATER_MINOR = `${DELIVERY_CORE[0]}.${DELIVERY_CORE[1] + 1}.0`
+
 /** The last agent-director release before Phase 1; the released client rejects it before CSCB's floor. */
 export const OLD_AD_VERSION = '0.10.0'
+
+/** Released pre-Agent-Delivery binary for historical floor/capability controls, independent of CI pins. */
+export const PRE_AGENT_DELIVERY_AD_VERSION = '0.18.8'
 
 /** b.iy3's approved release-gate runtime, independent of CSCB's client/floor. */
 export const CI_AD_RUNTIME_VERSION = '0.18.8'

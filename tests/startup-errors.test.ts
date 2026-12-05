@@ -8,6 +8,9 @@ import { join, resolve } from 'node:path'
 import { classifyAdError, describeAgentDirectorFailure, killFailedDescriptionOf } from '../src/ad-error-class.ts'
 import { adAlertThresholdMsInEffect } from '../src/ad-settings.ts'
 import {
+  AGENT_DELIVERY_INSTALL_INSTRUCTION,
+  buildBelowAgentDeliveryFloorMessage,
+  FOUND_BY_RUNTIME_RECHECK,
   AD_VERSION_RECHECK_INTERVAL_MS,
   AD_VERSION_RECHECK_STOP_EXIT_CODE,
   DEBUG_SKILL_PATH,
@@ -37,7 +40,7 @@ import {
   type CliTeardownPersona,
 } from '../src/cli-teardown.ts'
 import { configReadFailurePredicate, type Persona } from '../src/config.ts'
-import { AD_BELOW_PHASE1_FLOOR, AD_SYSTEM_INSTALL_TOO_OLD } from '../src/install-check-labels.ts'
+import { AD_BELOW_AGENT_DELIVERY_FLOOR, AD_BELOW_PHASE1_FLOOR, AD_SYSTEM_INSTALL_TOO_OLD } from '../src/install-check-labels.ts'
 import { renderInstallSkillInstructions } from '../src/install-skill-pointer.ts'
 import {
   KILL_FAILURE_CLOSING_CLI_TEARDOWN,
@@ -87,7 +90,7 @@ import { PERSONA_TEARDOWN_NOTICE_RAISED } from '../src/persona-notifier.ts'
 import { RETIRED_KEYS_UNREADABLE_LABEL, readRetiredKeysAtStart, retiredKeysPath, retiredKeysUnreadableMessage } from '../src/retired-keys.ts'
 import { PERSONA_KILL_STOP_CAUSE_NOT_UP, STARTUP_ERROR_SPAWN_FAILED, startSweepKillFailedEntry } from '../src/session-manager.ts'
 import { recordStartupError, type StartupErrorOptions } from '../src/startup-errors.ts'
-import { expectRuntimeEntryPointsToDebugSkill } from './test-helpers/ad-version-entries.ts'
+import { withoutAgentDeliveryRunbookSpan, expectRuntimeEntryPointsToDebugSkill } from './test-helpers/ad-version-entries.ts'
 import {
   errInternal,
   errSystemInstallTooOld,
@@ -100,7 +103,7 @@ import {
   makeStubResolveSystemBinary,
   type StubResolveSystemBinaryOutcome
 } from './test-helpers/agent-director-stub.ts'
-import { CLIENT_MIN_VERSION, DEV_PLACEHOLDER_VERSION, PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { AGENT_DELIVERY_VERSION, AGENT_DELIVERY_LATER_PATCH, PRE_AGENT_DELIVERY_AD_VERSION, CLIENT_MIN_VERSION, DEV_PLACEHOLDER_VERSION } from './test-helpers/agent-director-versions.ts'
 import { LEAK_SENTINEL, assertNoLeak, sentinelInMessage, writtenFile } from './test-helpers/credentials.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
@@ -332,7 +335,7 @@ describe('(hatch A3): ad-below-phase1-floor and ad-system-install-too-old, from 
     const logs: string[] = []
     const recheck = createAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary({ outcomes: [outcome] }),
-      baselineVersion: PHASE1_RC_VERSION,
+      baselineVersion: AGENT_DELIVERY_VERSION,
       recordStartupError: recorderInto(logDir),
       stop: (code) => {
         stops.push(code)
@@ -347,7 +350,44 @@ describe('(hatch A3): ad-below-phase1-floor and ad-system-install-too-old, from 
     await clock.advance(AD_VERSION_RECHECK_INTERVAL_MS)
     expect(stops).toEqual([AD_VERSION_RECHECK_STOP_EXIT_CODE])
     expect(logs).toEqual([])
+    await clock.advance(AD_VERSION_RECHECK_INTERVAL_MS * 2)
+    expect(stops).toEqual([AD_VERSION_RECHECK_STOP_EXIT_CODE])
+    expect(clock.pendingCount()).toBe(0)
   }
+
+  test.each(['startup', 'runtime'] as const)('Agent Delivery %s refusal: real writer persists exactly one builder-derived, token-free entry of the new class', async site => {
+    const path = binaryPath()
+    if (site === 'startup') {
+      await startupGate(makeStubCreateClient({ client: makeStubClient({ binaryVersion: PRE_AGENT_DELIVERY_AD_VERSION, binaryPath: path }) }))
+    } else { await runtimeRecheck({ version: PRE_AGENT_DELIVERY_AD_VERSION, path }) }
+    const message = buildBelowAgentDeliveryFloorMessage({ foundVersion: PRE_AGENT_DELIVERY_AD_VERSION, binaryPath: path }, site === 'runtime' ? FOUND_BY_RUNTIME_RECHECK : undefined)
+    expect(onlyEntry(logDir, AD_BELOW_AGENT_DELIVERY_FLOOR)).toBe(oneLine(message))
+    expect(message).toContain(AGENT_DELIVERY_INSTALL_INSTRUCTION)
+    expectNoUpgradeForm(withoutAgentDeliveryRunbookSpan(message))
+    const written = readFileSync(join(logDir, LOG_NAME), 'utf-8').trim().split('\n')
+    expect(written).toHaveLength(1)
+    expect(written[0]).toMatch(/^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\] /)
+    assertNoLeak(writtenFile(join(logDir, LOG_NAME)))
+  })
+
+  test.each([AGENT_DELIVERY_VERSION, AGENT_DELIVERY_LATER_PATCH])('%s: startup and runtime passing controls persist no entry and neither exit nor stop', async version => {
+    const exits: number[] = [], stops: number[] = []
+    await runAgentDirectorStartupGate(makePassingGateDeps({
+      createClient: makeStubCreateClient({ client: makeStubClient({ binaryVersion: version }) }),
+      recordStartupError: recorderInto(logDir), exit: code => { exits.push(code); throw new Error('unexpected-exit') },
+    }))
+    const clock = createFakeClock()
+    const recheck = createAdVersionRecheck({
+      resolveSystemBinary: makeStubResolveSystemBinary({ version }), baselineVersion: AGENT_DELIVERY_VERSION,
+      recordStartupError: recorderInto(logDir), stop: code => { stops.push(code) }, log: () => {}, clock,
+    })
+    rechecks.push(recheck)
+    recheck.start()
+    await clock.advance(AD_VERSION_RECHECK_INTERVAL_MS)
+    expect(readStartupEntries(logDir)).toEqual([])
+    expect([exits, stops]).toEqual([[], []])
+    assertNoLeak({ exits, stops, entries: readStartupEntries(logDir) })
+  })
 
   test('below the floor, at the startup gate: one entry naming the version found, the floor, the binary path, that the startup check found it, and the switch-over runbook sentence with its section', async () => {
     const path = binaryPath()

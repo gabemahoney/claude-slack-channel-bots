@@ -39,10 +39,12 @@ import { DEV_SENTINEL_VERSION } from 'agent-director'
 import type { UnreachableReason } from 'agent-director'
 
 import {
+  buildAgentDeliveryHostNote,
   buildInstallCheckPhase1Note,
   buildSystemInstallTooOldMessage,
   compareAdVersions,
   meetsPhase1Floor,
+  meetsAgentDeliveryFloor,
 } from '../../src/ad-version-gate.ts'
 import {
   AD_SYSTEM_INSTALL_NOT_FOUND,
@@ -59,7 +61,7 @@ import {
   type InstallCheckResult,
   type InstallCheckSuccess,
 } from '../../src/install-check.ts'
-import { CLIENT_MIN_VERSION, PHASE1_RC_VERSION } from './agent-director-versions.ts'
+import { CLIENT_MIN_VERSION, AGENT_DELIVERY_VERSION } from './agent-director-versions.ts'
 
 // ---------------------------------------------------------------------------
 // Canonical constants
@@ -141,10 +143,9 @@ export function makeMissingFieldFloorJson(): string {
 /** Options of {@link cannedSuccessResult}: any success field, plus the note switch. */
 export interface CannedSuccessOptions extends Partial<InstallCheckSuccess> {
   /**
-   * Whether the result carries the install check's Phase 1 note
-   * (`buildInstallCheckPhase1Note(binaryVersion)`). Default: as
-   * `runInstallCheck` decides it — present exactly when `binaryVersion` is
-   * below CSCB's Phase 1 floor (`meetsPhase1Floor` false). An explicit
+   * Explicit legacy override: true forces the Phase 1 note, false suppresses
+   * a note. Unset models runInstallCheck: the Phase 1 note below that floor,
+   * otherwise the Agent Delivery note below the serving floor. An explicit
    * `note` string wins over this switch.
    */
   phase1Note?: boolean
@@ -153,17 +154,18 @@ export interface CannedSuccessOptions extends Partial<InstallCheckSuccess> {
 /**
  * Build a canned InstallCheckSuccess result, shaped as `runInstallCheck`
  * returns it. Defaults: `binaryPath` {@link CANNED_BINARY_PATH},
- * `binaryVersion` `PHASE1_RC_VERSION` (meets the floor), `floor`
- * `CLIENT_MIN_VERSION`, and so no note. A `binaryVersion` below the floor
+ * `binaryVersion` `AGENT_DELIVERY_VERSION` (meets both floors), `floor`
+ * `CLIENT_MIN_VERSION`, and so no note. A `binaryVersion` below Phase 1
  * (e.g. `OLD_AD_VERSION`, `DEV_PLACEHOLDER_VERSION`, {@link SATISFYING_VERSION})
- * carries the Phase 1 note unless `phase1Note: false` is passed.
+ * carries the Phase 1 note; one admitted by Phase 1 but below Agent Delivery
+ * carries the joint-install note. `phase1Note: false` explicitly suppresses either.
  */
 export function cannedSuccessResult(opts: CannedSuccessOptions = {}): InstallCheckSuccess {
   const { phase1Note, note, ...fields } = opts
   const result: InstallCheckSuccess = {
     ok: true,
     binaryPath: CANNED_BINARY_PATH,
-    binaryVersion: PHASE1_RC_VERSION,
+    binaryVersion: AGENT_DELIVERY_VERSION,
     floor: CLIENT_MIN_VERSION,
     ...fields,
   }
@@ -171,6 +173,8 @@ export function cannedSuccessResult(opts: CannedSuccessOptions = {}): InstallChe
     result.note = note
   } else if (phase1Note ?? !meetsPhase1Floor(result.binaryVersion)) {
     result.note = buildInstallCheckPhase1Note(result.binaryVersion)
+  } else if (phase1Note !== false && !meetsAgentDeliveryFloor(result.binaryVersion)) {
+    result.note = buildAgentDeliveryHostNote({ foundVersion: result.binaryVersion, binaryPath: result.binaryPath })
   }
   return result
 }

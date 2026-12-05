@@ -1,5 +1,10 @@
 /**
- * ad-version-gate.ts — CSCB's own Phase 1 floor for the agent-director binary.
+ * ad-version-gate.ts — CSCB's Phase 1 and Agent Delivery binary floors.
+ *
+ * Agent Delivery adds the 0.19.0 floor after Phase 1 at startup, serving-client
+ * construction, runtime re-check and both host checks. Its refusals and notes
+ * name the joint installation section in docs/migration.md. Earlier Phase 1
+ * and client-minimum refusals retain their classifications and safety texts.
  *
  * Role: holds the one named Phase 1 floor constant, the floor
  * comparison over a version string, the doc and title of the
@@ -25,9 +30,11 @@
  * case. Resolved versions from injected or stale clients still face the
  * fail-closed floor guard.
  *
- * Parse rule mirrors the client's strict SemVer parser (which the client
- * does not export): `major.minor.patch`, optional `-prerelease`, no
- * leading `v`, no `+build` metadata, no whitespace trimming. A version that
+ * Parse rule (CSCB's strict rule): the client's strict SemVer parser (which
+ * the client does not export), `major.minor.patch`, optional `-prerelease`, no
+ * leading `v`, no `+build` metadata, no whitespace trimming; plus SemVer's
+ * rejection of leading zeros in core parts and numeric pre-release
+ * identifiers, and of empty pre-release identifiers. A version that
  * does not parse never passes (fail closed). There is no development override.
  * {@link compareAdVersions} mirrors the client's version order (which it does
  * not export either), including its sentinel {@link CLIENT_DEV_SENTINEL_VERSION}.
@@ -102,7 +109,7 @@
 
 import type { ResolveSystemBinaryResult, UnreachableReason } from 'agent-director'
 
-import { AD_BELOW_PHASE1_FLOOR, AD_SYSTEM_INSTALL_TOO_OLD } from './install-check-labels.ts'
+import { AD_BELOW_AGENT_DELIVERY_FLOOR, AD_BELOW_PHASE1_FLOOR, AD_SYSTEM_INSTALL_TOO_OLD } from './install-check-labels.ts'
 import { describeThrownValue, isSafeIdentifier } from './persona-connection-errors.ts'
 import type { PersonaConnectionClock } from './persona-connections.ts'
 import { redactSlackLogText } from './slack-log-redaction.ts'
@@ -116,6 +123,22 @@ import { redactSlackLogText } from './slack-log-redaction.ts'
  * is refused by the released client's earlier check.
  */
 export const PHASE1_FLOOR_VERSION = '0.12.0'
+
+/** CSCB's Agent Delivery release floor, independent of the installed client's minimum. */
+export const AGENT_DELIVERY_FLOOR_VERSION = '0.19.0'
+
+/** The joint CSCB and agent-director install instructions. */
+export const AGENT_DELIVERY_RUNBOOK_DOC = 'docs/migration.md'
+export const AGENT_DELIVERY_RUNBOOK_SECTION_TITLE = 'Upgrading to per-Bot Agent Delivery'
+
+/** The release required by every Agent Delivery refusal and host note. */
+export const AGENT_DELIVERY_REQUIRED_PHRASE =
+  `this CSCB release requires agent-director ${AGENT_DELIVERY_FLOOR_VERSION} or later for Agent Delivery`
+
+/** Shared recovery text: the two releases are installed together. */
+export const AGENT_DELIVERY_INSTALL_INSTRUCTION =
+  `This CSCB release and agent-director ${AGENT_DELIVERY_FLOOR_VERSION} install together; ` +
+  `see ${AGENT_DELIVERY_RUNBOOK_DOC}, section "${AGENT_DELIVERY_RUNBOOK_SECTION_TITLE}".`
 
 /** The user doc that holds the switch-over and rollback runbooks. */
 export const PHASE1_RUNBOOK_DOC = 'docs/migration.md'
@@ -170,8 +193,8 @@ export const DEBUG_SKILL_RUNTIME_STOP_SECTION_TITLE = 'Found while the server wa
 export const DEBUG_SKILL_RUNTIME_STOP_POINTER =
   `see the debug skill (${DEBUG_SKILL_PATH}), section "${DEBUG_SKILL_RUNTIME_STOP_SECTION_TITLE}", for what to do`
 
-/** Strict SemVer rule, identical to the client's parser regex. */
-const STRICT_SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/
+/** SemVer core parts have no leading zeros; prerelease parts are checked below. */
+const STRICT_SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?$/
 
 /**
  * The agent-director client's development sentinel version. Mirrors the
@@ -188,19 +211,22 @@ interface VersionCore {
   readonly patch: number
 }
 
-/** A version under the client's strict rule: its core and its pre-release tag, if any. */
+/** A version under CSCB's strict rule: its core and its pre-release tag, if any. */
 interface StrictVersion extends VersionCore {
   readonly prerelease: string | null
 }
 
 /**
- * Parse `input` with the client's strict rule, or return `null` when it does
- * not parse. Unlike the client, `0.0.0-dev` gets no sentinel treatment: it
- * parses as `0.0.0` with the pre-release tag `dev`.
+ * Parse `input` with CSCB's strict SemVer rule, or return `null` when it does
+ * not parse. The rule is stricter than the client's parser: it also rejects
+ * leading zeros in core parts and numeric pre-release identifiers, and empty
+ * pre-release identifiers. Unlike the client, `0.0.0-dev` gets no sentinel
+ * treatment: it parses as `0.0.0` with the pre-release tag `dev`.
  */
 function parseStrict(input: string): StrictVersion | null {
   const m = STRICT_SEMVER_RE.exec(input)
   if (m === null) return null
+  if (m[4]?.split('.').some(part => part.length === 0 || /^0\d+$/.test(part))) return null
   const major = Number(m[1])
   const minor = Number(m[2])
   const patch = Number(m[3])
@@ -224,7 +250,7 @@ function parseClientVersion(input: string): ClientOrderedVersion | null {
  * Compare two versions in the agent-director client's own order (the order
  * its too-old refusal applies against its minimum): -1, 0 or
  * 1 as `a` is below, equal to or above `b`, or `null` when either does not
- * parse under the client's strict rule (a leading `v` included).
+ * parse under CSCB's strict rule (a leading `v` included).
  *
  * - {@link CLIENT_DEV_SENTINEL_VERSION} ranks above every other version and
  *   equals itself;
@@ -265,6 +291,11 @@ export function meetsAdFeatureVersion(version: unknown, minimum: string): boolea
   if (core.major !== floor.major) return core.major > floor.major
   if (core.minor !== floor.minor) return core.minor > floor.minor
   return core.patch >= floor.patch
+}
+
+/** Strict numeric-core comparison; release candidates count, the development sentinel does not bypass it. */
+export function meetsAgentDeliveryFloor(version: unknown): boolean {
+  return meetsAdFeatureVersion(version, AGENT_DELIVERY_FLOOR_VERSION)
 }
 
 /**
@@ -341,6 +372,19 @@ function foundBySentence(foundBy: RefusalFoundBy): string {
   return foundBy === FOUND_BY_RUNTIME_RECHECK
     ? `${RUNTIME_RECHECK_PHRASE}, so the server stopped`
     : 'found by the startup check'
+}
+
+/** Safe Agent Delivery refusal shared by startup and the existing runtime stop path. */
+export function buildBelowAgentDeliveryFloorMessage(
+  parts: BelowPhase1FloorParts,
+  foundBy: RefusalFoundBy = FOUND_BY_STARTUP_CHECK,
+): string {
+  return (
+    `agent-director version ${safeLine(parts.foundVersion)} is below CSCB's Agent Delivery floor: ` +
+    `${AGENT_DELIVERY_REQUIRED_PHRASE}. ` +
+    `Binary at ${safeLine(parts.binaryPath)}; ${foundBySentence(foundBy)}. ` +
+    AGENT_DELIVERY_INSTALL_INSTRUCTION
+  )
 }
 
 /** Token-free parts of the client's own too-old refusal (`ErrSystemInstallTooOld`). */
@@ -421,7 +465,7 @@ export const UNREACHABLE_REASON_UNKNOWN = UNKNOWN_FIELD
 /**
  * The reason word of a version that does not parse: agent-director's own
  * `unparseable-version` reason, which the host-version decision also gives a
- * resolved version that does not parse under the client's strict rule.
+ * resolved version that does not parse under CSCB's strict rule.
  */
 export const UNREACHABLE_REASON_UNPARSEABLE_VERSION: UnreachableReason = 'unparseable-version'
 
@@ -441,7 +485,10 @@ export type AdVersionRecheckCallResult =
   | { readonly kind: 'timed-out'; readonly timeLimitMs: number }
 
 /** The class label of a re-check stop's startup-errors entry. */
-export type AdVersionRecheckStopClass = typeof AD_BELOW_PHASE1_FLOOR | typeof AD_SYSTEM_INSTALL_TOO_OLD
+export type AdVersionRecheckStopClass =
+  | typeof AD_BELOW_PHASE1_FLOOR
+  | typeof AD_BELOW_AGENT_DELIVERY_FLOOR
+  | typeof AD_SYSTEM_INSTALL_TOO_OLD
 
 /** What one re-check decides (table). */
 export type AdVersionRecheckOutcome =
@@ -532,11 +579,13 @@ function safeReason(error: unknown): string {
 /**
  * Decide what one settled `resolveSystemBinary()` call means:
  *
- * - resolved with a version that meets {@link meetsPhase1Floor}: pass, with
+ * - resolved with a version that meets both CSCB floors: pass, with
  *   the version and path;
  * - resolved with a version below the floor or one CSCB cannot parse
  *   (`0.0.0-dev` included; fail closed): stop as `ad-below-phase1-floor`,
  *   with the runtime floor message;
+ * - resolved passing Phase 1 but below Agent Delivery: stop as
+ *   `ad-below-agent-delivery-floor`, naming the joint installation section;
  * - rejected with an error named `ErrSystemInstallTooOld`: stop as
  *   `ad-system-install-too-old`, with the runtime too-old message built from
  *   the error's `actualVersion`, `requiredVersion` and `binaryPath`, which
@@ -565,6 +614,13 @@ export function decideAdVersionRecheckOutcome(result: AdVersionRecheckCallResult
     const version = readField(result.value, 'version')
     const binaryPath = safeLine(readField(result.value, 'path'))
     if (typeof version === 'string' && meetsPhase1Floor(version)) {
+      if (!meetsAgentDeliveryFloor(version)) {
+        return {
+          kind: RECHECK_OUTCOME_STOP,
+          classLabel: AD_BELOW_AGENT_DELIVERY_FLOOR,
+          message: buildBelowAgentDeliveryFloorMessage({ foundVersion: version, binaryPath }, FOUND_BY_RUNTIME_RECHECK),
+        }
+      }
       return { kind: RECHECK_OUTCOME_PASS, version, binaryPath }
     }
     return {
@@ -601,13 +657,13 @@ export function decideAdVersionRecheckOutcome(result: AdVersionRecheckCallResult
 /** The agent-director client's no-binary-found refusal, by name. */
 const ERR_SYSTEM_INSTALL_NOT_FOUND = 'ErrSystemInstallNotFound'
 
-/** The host binary passes: at or above the client's minimum and CSCB's Phase 1 floor. */
+/** The host binary passes: at or above the client's minimum and both CSCB floors. */
 export const HOST_VERSION_OUTCOME_PASS = 'pass'
 
 /**
- * The host binary passes with the Phase 1 note: at or above the client's
- * minimum but below CSCB's Phase 1 floor. With the released 0.12.0 client,
- * this is its development sentinel `0.0.0-dev`, not an old released binary.
+ * The host binary passes the client minimum but is below a CSCB floor.
+ * Callers retain the Phase 1 note below that floor; otherwise they use the
+ * Agent Delivery note. The result shape and successful exit stay unchanged.
  */
 export const HOST_VERSION_OUTCOME_PASS_BELOW_FLOOR = 'pass-below-floor'
 
@@ -619,7 +675,7 @@ export const HOST_VERSION_FAIL_NOT_FOUND = 'not-found'
 
 /**
  * The binary's version cannot be read: an `ErrSystemInstallUnreachable` of
- * any reason, or a resolved version the client's strict rule cannot parse (a
+ * any reason, or a resolved version CSCB's strict rule cannot parse (a
  * leading `v` included).
  */
 export const HOST_VERSION_FAIL_VERSION_UNREADABLE = 'version-unreadable'
@@ -630,7 +686,7 @@ export const HOST_VERSION_FAIL_VERSION_UNREADABLE = 'version-unreadable'
  */
 export const HOST_VERSION_FAIL_BELOW_CLIENT_MINIMUM = 'below-client-minimum'
 
-/** The supplied client minimum does not parse under the client's strict rule, so nothing can be judged. */
+/** The supplied client minimum does not parse under CSCB's strict rule, so nothing can be judged. */
 export const HOST_VERSION_FAIL_CLIENT_MINIMUM_UNREADABLE = 'client-minimum-unreadable'
 
 /** Any other failure: another named error or a non-error throw. */
@@ -680,7 +736,7 @@ export type HostVersionFailure =
 export type HostVersionOutcome =
   | {
       readonly kind: typeof HOST_VERSION_OUTCOME_PASS | typeof HOST_VERSION_OUTCOME_PASS_BELOW_FLOOR
-      /** The binary's version (it parses under the client's strict rule). */
+      /** The binary's version (it parses under CSCB's strict rule). */
       readonly version: string
       /** The resolved binary path, as one token-free line. */
       readonly binaryPath: string
@@ -738,7 +794,7 @@ function hostVersionThrownFailure(error: unknown, clientMinimum: string): HostVe
  * settled `resolveSystemBinary()` call against the installed client's
  * minimum (`min_binary_version`, supplied by the caller, never hard-coded
  * here), in the client's own order ({@link compareAdVersions}), then against
- * CSCB's Phase 1 floor ({@link meetsPhase1Floor}):
+ * CSCB's Phase 1 and Agent Delivery floors:
  *
  * - rejected, read by name: `ErrSystemInstallNotFound` fails not found;
  *   `ErrSystemInstallTooOld` fails below the client minimum, from its
@@ -748,7 +804,7 @@ function hostVersionThrownFailure(error: unknown, clientMinimum: string): HostVe
  *   any other named error or non-error throw fails other;
  * - resolved, with a minimum that does not parse: fails client minimum
  *   unreadable;
- * - resolved with a version the client's strict rule cannot parse (a leading
+ * - resolved with a version CSCB's strict rule cannot parse (a leading
  *   `v` included): fails version unreadable, reason
  *   {@link UNREACHABLE_REASON_UNPARSEABLE_VERSION};
  * - resolved below the minimum: fails below the client minimum;
@@ -789,10 +845,21 @@ export function decideHostAdVersion(result: HostVersionCallResult, clientMinimum
     })
   }
   return {
-    kind: meetsPhase1Floor(version) ? HOST_VERSION_OUTCOME_PASS : HOST_VERSION_OUTCOME_PASS_BELOW_FLOOR,
+    kind: meetsPhase1Floor(version) && meetsAgentDeliveryFloor(version)
+      ? HOST_VERSION_OUTCOME_PASS : HOST_VERSION_OUTCOME_PASS_BELOW_FLOOR,
     version,
     binaryPath,
   }
+}
+
+/** Successful host-check note shared by install-check and publish preflight. */
+export function buildAgentDeliveryHostNote(parts: BelowPhase1FloorParts): string {
+  return (
+    `The host's agent-director ${safeLine(parts.foundVersion)} (binary at ${safeLine(parts.binaryPath)}) ` +
+    `meets the agent-director client's minimum but is below CSCB's Agent Delivery floor: ` +
+    `${AGENT_DELIVERY_REQUIRED_PHRASE}. The host check passes, but the server refuses to start on it. ` +
+    AGENT_DELIVERY_INSTALL_INSTRUCTION
+  )
 }
 
 /**

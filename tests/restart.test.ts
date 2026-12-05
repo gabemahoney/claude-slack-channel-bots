@@ -245,7 +245,7 @@ import {
   type StubSpawnResult,
   type UnavailableForm
 } from './test-helpers/agent-director-stub.ts'
-import { OLD_AD_VERSION, PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { OLD_AD_VERSION, AGENT_DELIVERY_VERSION } from './test-helpers/agent-director-versions.ts'
 import {
   launchStartRecord,
   NO_LAUNCH_START_FORM_NAMES,
@@ -5164,7 +5164,7 @@ describe('the restart run arms the UNAVAILABLE retry timer, and a refused relaun
     const stops: number[] = []
     installAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary({ outcomes: [{ version: OLD_AD_VERSION }] }),
-      baselineVersion: PHASE1_RC_VERSION,
+      baselineVersion: AGENT_DELIVERY_VERSION,
       recordStartupError: () => {},
       stop: (exitCode) => { stops.push(exitCode) },
       log: () => {},
@@ -7210,7 +7210,7 @@ describe('the restart path makes no attempt for a persona held on ErrInvalidFlag
 
   test.each(SCHEDULE_ENTRIES)('%s for a held P arms no timer: one line, no probe, reconnect, kill or launch, nothing recorded; Q beside it restarts as before', async (_entry, opts) => {
     recordFailure(P)
-    hold.set(P, PHASE1_RC_VERSION)
+    hold.set(P, AGENT_DELIVERY_VERSION)
     const deps = heldDeps()
     initRestart(deps)
 
@@ -7227,7 +7227,7 @@ describe('the restart path makes no attempt for a persona held on ErrInvalidFlag
 
   test('the retry entry (runRestartRetry) for a held P answers held: nothing probed, reconnected, killed or launched, nothing recorded, one line; Q beside it restarts as before', async () => {
     recordFailure(P)
-    hold.set(P, PHASE1_RC_VERSION)
+    hold.set(P, AGENT_DELIVERY_VERSION)
     const deps = heldDeps()
     initRestart(deps)
 
@@ -7241,7 +7241,7 @@ describe('the restart path makes no attempt for a persona held on ErrInvalidFlag
 
   test('the retry entry for a held P at the cap and with a launch in flight answers held first: the in-flight, shutdown and relaunch checks are never asked', async () => {
     for (let i = 0; i < RESTART_FAILURE_CAP; i++) recordFailure(P)
-    hold.set(P, PHASE1_RC_VERSION)
+    hold.set(P, AGENT_DELIVERY_VERSION)
     const asked: string[] = []
     const deps = heldDeps()
     deps.isShuttingDown = () => { asked.push('shutdown'); return false }
@@ -7263,7 +7263,7 @@ describe('the restart path makes no attempt for a persona held on ErrInvalidFlag
 
     scheduleRestart(P, CWD[P]!)
     expect(isRestartPendingOrActive(P)).toBe(true)
-    hold.set(P, PHASE1_RC_VERSION)
+    hold.set(P, AGENT_DELIVERY_VERSION)
     await Bun.sleep(WAIT_MS)
 
     expect(outcomes).toEqual([{ key: P, outcome: RESTART_OUTCOME_HELD }])
@@ -7274,7 +7274,7 @@ describe('the restart path makes no attempt for a persona held on ErrInvalidFlag
     recordFailure(P)
     const deps = heldDeps({
       launchSession: async (key) => {
-        hold.set(key, PHASE1_RC_VERSION)
+        hold.set(key, AGENT_DELIVERY_VERSION)
         return 'skipped'
       },
     })
@@ -7299,7 +7299,7 @@ describe('the restart path makes no attempt for a persona held on ErrInvalidFlag
     const deps = heldDeps()
     deps.isSessionAlive = async (key) => {
       deps.isSessionAliveCalls.push(key)
-      hold.set(key, PHASE1_RC_VERSION)
+      hold.set(key, AGENT_DELIVERY_VERSION)
       return LIVENESS_READING_UNKNOWN
     }
     initRestart(deps)

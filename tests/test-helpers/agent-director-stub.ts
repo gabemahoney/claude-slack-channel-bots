@@ -132,7 +132,7 @@ import type { LivenessNote, PreTrust } from '../../src/ad-phase1-types.ts'
 import type { StartupGateDeps } from '../../src/agent-director-startup.ts'
 import { CSCB_UNKNOWN_ERROR_NAME } from '../../src/ad-error-class.ts'
 import { UNAVAILABLE_RETRY_CAUSE_KILL_FAILED, UNAVAILABLE_RETRY_CAUSE_UNAVAILABLE } from '../../src/unavailable-retry.ts'
-import { PHASE1_RC_VERSION } from './agent-director-versions.ts'
+import { AGENT_DELIVERY_VERSION } from './agent-director-versions.ts'
 import { makePersona } from './persona-config.ts'
 
 // ---------------------------------------------------------------------------
@@ -1708,8 +1708,8 @@ export interface StubClientOptions {
   // Client surface getters added in AD 0.7.0
   binaryPath?: string
   /**
-   * The binary version the stub reports (default: `PHASE1_RC_VERSION`, which
-   * passes CSCB's Phase 1 floor).
+   * The binary version the stub reports (default: `AGENT_DELIVERY_VERSION`, which
+   * passes both CSCB floors).
    */
   binaryVersion?: string
 
@@ -1990,7 +1990,7 @@ export function makeStubClient(opts: StubClientOptions = {}): StubClient {
       return opts.binaryPath ?? '/usr/local/bin/agent-director'
     },
     get binaryVersion(): string {
-      return opts.binaryVersion ?? PHASE1_RC_VERSION
+      return opts.binaryVersion ?? AGENT_DELIVERY_VERSION
     },
     async version(params: VersionParams): Promise<VersionResult> {
       opts.versionCalls?.push(params)
@@ -2453,7 +2453,7 @@ export interface StubResolveSystemBinaryOptions {
    * With `outcomes`, the path of a `{ version }` entry that names none.
    */
   path?: string
-  /** Resolve every call with this binary version (default: `PHASE1_RC_VERSION`). */
+  /** Resolve every call with this binary version (default: `AGENT_DELIVERY_VERSION`). */
   version?: string
   /** Capture each call's opts argument here, a call that never settles included. */
   calls?: Array<object | undefined>
@@ -2463,7 +2463,7 @@ export interface StubResolveSystemBinaryOptions {
  * Build a stub `resolveSystemBinary`-shaped function,
  * `(opts?) => Promise<{ path, version }>`, mirroring the AD library's
  * `resolveSystemBinary()`. With no options every call resolves with
- * `PHASE1_RC_VERSION` (which passes CSCB's Phase 1 floor) at the default
+ * `AGENT_DELIVERY_VERSION` (which passes both CSCB floors) at the default
  * path; `throws` rejects every call; `outcomes` answers the calls in order,
  * repeating its last entry. Invalid option combinations throw here, when the
  * stub is built.
@@ -2489,7 +2489,7 @@ export function makeStubResolveSystemBinary(
     opts.calls?.push(resolveOpts)
     if (outcomes === undefined) {
       if (opts.throws) throw opts.throws
-      return { path: defaultPath, version: opts.version ?? PHASE1_RC_VERSION }
+      return { path: defaultPath, version: opts.version ?? AGENT_DELIVERY_VERSION }
     }
     const outcome = outcomes[Math.min(callIndex, outcomes.length - 1)]!
     callIndex += 1

@@ -206,7 +206,7 @@ import {
   type FindMissingRowPlacement,
   type PersonaGetResultOverrides,
 } from './test-helpers/agent-director-stub.ts'
-import { OLD_AD_VERSION, PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { OLD_AD_VERSION, AGENT_DELIVERY_VERSION } from './test-helpers/agent-director-versions.ts'
 import { reuseSpawnScanRows, sequenceResumeConflictRowsAt, UNPARSEABLE_LAUNCH_START } from './test-helpers/conflict-cases.ts'
 import { assertNoLeak, isTokenLike, LEAK_SENTINEL, REDACTED_SENTINEL_TAIL, sentinelInMessage } from './test-helpers/credentials.ts'
 import { PRE_PERSONA_ID, PRE_PERSONA_LABELS, PRE_PERSONA_SESSION } from './test-helpers/old-life.ts'
@@ -1108,7 +1108,7 @@ describe('the kills: checked, with the bounded retry; a non-success aborts by it
   // for shutdown: nothing armed and no alert.
   test.each(KILL_STEPS)('the step-%d kill answering ErrInvalidFlags whose one re-check passes: an abort by UNCLASSIFIED, no launch and no further run or kill; the other-end cause armed after the UNCLASSIFIED one', async (step, before) => {
     const { h, p } = build()
-    const { resolves, stops } = h.recheckAnswers(PHASE1_RC_VERSION)
+    const { resolves, stops } = h.recheckAnswers(AGENT_DELIVERY_VERSION)
     h.script({ getResult: personaRow(h, p) })
     scriptSequenceKillFailure(h, step, () => errInvalidFlags('kill'))
     const order = recordCallOrder(h)
@@ -2912,7 +2912,7 @@ const STEP6_REUSES: ReadonlyArray<readonly [string, (h: RecoveryHarness, key: st
 describe('step 6\'s reuse answering ErrInvalidFlags holds P: the sequence ends launched with the held result, nothing armed and one alert; below the floor it ends stopping, with no hold', () => {
   test.each(STEP6_REUSES)('%s, the reuse answering ErrInvalidFlags with a passing binary: P held, one alert, nothing armed or counted; no second launch, no further resume, no plain spawn, no kill after it and no delete; Q untouched', async (_label, script, launchKind, calls, keepsConversation) => {
     const { h, p, q } = build()
-    const rc = h.versionRecheck({ version: PHASE1_RC_VERSION })
+    const rc = h.versionRecheck({ version: AGENT_DELIVERY_VERSION })
     script(h, p)
     h.script({ spawnError: errInvalidFlags('spawn') })
     const order = recordCallOrder(h)
@@ -2923,7 +2923,7 @@ describe('step 6\'s reuse answering ErrInvalidFlags holds P: the sequence ends l
     expect(outcome.armed).toBeUndefined()
     expect(order).toEqual([...calls])
     expect(rc.resolves).toHaveLength(1)
-    expect([h.invalidFlagsHold.heldKeys(), h.invalidFlagsHold.beganUnder(p)]).toEqual([[p], PHASE1_RC_VERSION])
+    expect([h.invalidFlagsHold.heldKeys(), h.invalidFlagsHold.beganUnder(p)]).toEqual([[p], AGENT_DELIVERY_VERSION])
     expect(h.episodeNotices).toEqual([{ key: p, text: INVALID_FLAGS_HOLD_ALERT_TEXT }])
     // One reuse, the only spawn: no plain spawn in its place.
     expectOneReuseOf(h, p)

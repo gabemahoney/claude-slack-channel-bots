@@ -218,7 +218,7 @@ import {
   type CannedResponse,
   type StubResolveSystemBinaryOutcome,
 } from './test-helpers/agent-director-stub.ts'
-import { DEV_PLACEHOLDER_VERSION, PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { DEV_PLACEHOLDER_VERSION, AGENT_DELIVERY_VERSION } from './test-helpers/agent-director-versions.ts'
 import {
   RESTART_KILL_CONFLICT_CASE_ROWS,
   RESTART_KILL_UNUSABLE_NAME_CASE_ROWS
@@ -2358,8 +2358,8 @@ describe('persona teardown over the real ErrInvalidFlags hold: the key\'s hold a
   test('tearing held B down leaves B unheld with no hold episode open, posts nothing and retries nothing (one forget line); A\'s hold and posted episode stay; B added again and held anew posts exactly one new alert', async () => {
     const r = makeHeld()
     const [a, b] = [r.f.a.key, r.f.b.key]
-    expect(r.hold.set(a, PHASE1_RC_VERSION)).toBe(true)
-    expect(r.hold.set(b, PHASE1_RC_VERSION)).toBe(true)
+    expect(r.hold.set(a, AGENT_DELIVERY_VERSION)).toBe(true)
+    expect(r.hold.set(b, AGENT_DELIVERY_VERSION)).toBe(true)
     await flush()
     expect(r.posts).toEqual([alertFor(a), alertFor(b)])
     const aEpisode = r.episodes.view(a, PERSONA_EPISODE_KIND_INVALID_FLAGS_HOLD)
@@ -2378,14 +2378,14 @@ describe('persona teardown over the real ErrInvalidFlags hold: the key\'s hold a
     expect(r.posts).toEqual(postsBefore)
     expect(r.timerStops).toEqual(stopsBefore)
     // The forget's one line; no end, retry or post line.
-    expect(r.holdLines.slice(linesBefore.length)).toEqual([invalidFlagsHoldForgetLine(b, PHASE1_RC_VERSION)])
+    expect(r.holdLines.slice(linesBefore.length)).toEqual([invalidFlagsHoldForgetLine(b, AGENT_DELIVERY_VERSION)])
     expect(r.hold.isHeld(a)).toBe(true)
-    expect(r.hold.beganUnder(a)).toBe(PHASE1_RC_VERSION)
+    expect(r.hold.beganUnder(a)).toBe(AGENT_DELIVERY_VERSION)
     expect(r.episodes.view(a, PERSONA_EPISODE_KIND_INVALID_FLAGS_HOLD)).toEqual(aEpisode)
 
     // B added again starts unheld; a new ErrInvalidFlags holds it afresh, with one post.
-    expect(r.hold.set(b, PHASE1_RC_VERSION)).toBe(true)
-    expect(r.hold.set(b, PHASE1_RC_VERSION)).toBe(false)
+    expect(r.hold.set(b, AGENT_DELIVERY_VERSION)).toBe(true)
+    expect(r.hold.set(b, AGENT_DELIVERY_VERSION)).toBe(false)
     await flush()
     expect(r.posts.slice(postsBefore.length)).toEqual([alertFor(b)])
   })
@@ -2397,7 +2397,7 @@ describe('persona teardown over the real ErrInvalidFlags hold: the key\'s hold a
       // B's held launch: once released, its reuse spawn answers ErrInvalidFlags and holds B.
       launchInFlight: (hold) =>
         release.promise.then(async () => {
-          hold.set(r.f.b.key, PHASE1_RC_VERSION)
+          hold.set(r.f.b.key, AGENT_DELIVERY_VERSION)
           await flush()
           postsAtSettle = r.posts.length
         }),
@@ -2423,7 +2423,7 @@ describe('persona teardown over the real ErrInvalidFlags hold: the key\'s hold a
     expect(r.posts).toEqual([alertFor(b)])
 
     // B added again and held anew: a new episode, so exactly one new post.
-    expect(r.hold.set(b, PHASE1_RC_VERSION)).toBe(true)
+    expect(r.hold.set(b, AGENT_DELIVERY_VERSION)).toBe(true)
     await flush()
     expect(r.posts).toEqual([alertFor(b), alertFor(b)])
   })
@@ -2442,7 +2442,7 @@ describe('persona teardown over the real ErrInvalidFlags hold: the key\'s hold a
       // B's held reuse spawn: once released, it answers ErrInvalidFlags and holds B.
       launchInFlight: (hold) =>
         release.promise.then(async () => {
-          hold.set(r.f.b.key, PHASE1_RC_VERSION)
+          hold.set(r.f.b.key, AGENT_DELIVERY_VERSION)
           await flush()
         }),
     })
@@ -2472,7 +2472,7 @@ describe('persona teardown over the real ErrInvalidFlags hold: the key\'s hold a
     expect(h.totalPosts()).toBe(0)
 
     // The new half, up, meets ErrInvalidFlags itself: a new episode, its alert at its own destination.
-    expect(r.hold.set(b.key, PHASE1_RC_VERSION)).toBe(true)
+    expect(r.hold.set(b.key, AGENT_DELIVERY_VERSION)).toBe(true)
     await flush()
     expect(h.posts(b.key)).toEqual([noticePost(newHalf.permission_prompts!, formatPersonaNotice(newHalf, INVALID_FLAGS_HOLD_ALERT_TEXT))])
     expect(h.startupEntries()).toHaveLength(1)
@@ -3440,7 +3440,7 @@ describe('persona teardown over the real bounded-retry kill, outage state, notif
       resetAdVersionRecheckForTests()
       installAdVersionRecheck({
         resolveSystemBinary: makeStubResolveSystemBinary({ calls: resolveCalls, outcomes: [outcome] }),
-        baselineVersion: PHASE1_RC_VERSION,
+        baselineVersion: AGENT_DELIVERY_VERSION,
         recordStartupError: () => {},
         stop: (exitCode) => { stops.push(exitCode) },
         log: () => {},
@@ -3449,7 +3449,7 @@ describe('persona teardown over the real bounded-retry kill, outage state, notif
     }
 
     test.each([
-      ['passes (then UNCLASSIFIED)', { version: PHASE1_RC_VERSION }, RECHECK_OUTCOME_PASS, 0],
+      ['passes (then UNCLASSIFIED)', { version: AGENT_DELIVERY_VERSION }, RECHECK_OUTCOME_PASS, 0],
       ['decides that the server stops', { version: DEV_PLACEHOLDER_VERSION }, RECHECK_OUTCOME_STOP, 1],
     ] as const)('the re-check %s → exactly one re-check; the kill step fails with its line naming the re-check, no delete is made; nothing armed or reported', async (_label, outcome, recheck, stopCount) => {
       installRecheck(outcome)

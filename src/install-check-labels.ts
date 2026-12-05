@@ -25,6 +25,9 @@ export const AD_SYSTEM_INSTALL_TOO_OLD = 'ad-system-install-too-old'
  */
 export const AD_BELOW_PHASE1_FLOOR = 'ad-below-phase1-floor'
 
+/** CSCB's Agent Delivery floor refusal; not an install-check failure. */
+export const AD_BELOW_AGENT_DELIVERY_FLOOR = 'ad-below-agent-delivery-floor'
+
 /**
  * Class label for the startup gate's error-catalogue refusal: the client's
  * dist declares no class for one or more of the error names CSCB requires
@@ -50,8 +53,8 @@ export const AD_VERSION_FLOOR_UNREADABLE = 'ad-version-floor-unreadable'
 /**
  * Canonical class labels emitted by the install check. The not-found,
  * too-old and unreachable labels are shared with the startup gate;
- * `AD_BELOW_PHASE1_FLOOR` and `AD_SHIM_CATALOG_INCOMPLETE` are not among
- * them, because only the startup gate writes them.
+ * The CSCB floor and shim-catalogue labels are not among them: below-floor
+ * hosts admitted by the client pass the install check with a note.
  */
 export type InstallCheckClassLabel =
   | typeof AD_SYSTEM_INSTALL_NOT_FOUND

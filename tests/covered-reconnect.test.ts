@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { createCoveredReconnect } from '../src/covered-delivery.ts'
 import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
 import { cannedGetResult, errCallTimeout, errSpawnNotPausableExitUncertain, errTmuxSessionCreate, makeStubClient } from './test-helpers/agent-director-stub.ts'
-import { CI_AD_RUNTIME_VERSION, COVERED_AD_VERSION, COVERED_AD_RC_VERSION, DEV_UNPARSEABLE_VERSION } from './test-helpers/agent-director-versions.ts'
+import { PRE_AGENT_DELIVERY_AD_VERSION, COVERED_AD_VERSION, COVERED_AD_RC_VERSION, DEV_UNPARSEABLE_VERSION } from './test-helpers/agent-director-versions.ts'
 
 function fixture(binaryVersion: string | undefined = COVERED_AD_VERSION, capability = true) {
   const client = { ...makeStubClient(), binaryVersion: binaryVersion as string | undefined, getDelivery: capability ? makeStubClient().getDelivery : undefined }
@@ -77,7 +77,7 @@ describe('b.6hj conditional reconnect runtime guard', () => {
     expect(h.calls).toEqual(['get', 'pause', 'get', 'resume'])
     expect(h.notices).toEqual([])
   })
-  test.each([CI_AD_RUNTIME_VERSION, DEV_UNPARSEABLE_VERSION, ''])('a client with getDelivery but unsupported binary %s never pauses', async version => {
+  test.each([PRE_AGENT_DELIVERY_AD_VERSION, DEV_UNPARSEABLE_VERSION, ''])('a client with getDelivery but unsupported binary %s never pauses', async version => {
     const h = fixture(version)
     expect(await h.run()).toBe('restart-required')
     expect(await h.run()).toBe('restart-required')

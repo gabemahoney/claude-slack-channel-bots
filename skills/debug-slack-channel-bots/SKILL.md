@@ -143,7 +143,7 @@ Whoever runs this skill (the operator, or a Claude session acting for one):
    start-time check failed, most often the agent-director startup gate
    (agent-director missing, too old or unreachable). Those failures are also
    recorded in `startup-errors.log`: read its latest lines and fix what they
-   name. An agent-director binary refused as too old or below CSCB's Phase 1
+   name. An agent-director binary refused as too old or below either CSCB
    floor is covered under
    [The server refuses the agent-director binary at start](#the-server-refuses-the-agent-director-binary-at-start);
    for a missing or unreachable agent-director, the `install-cscb` skill
@@ -6791,7 +6791,8 @@ timestamped line in `startup-errors.log` and the same line in `server.log`:
 
 Nothing was launched, killed or deleted, no persona was brought up, and
 nothing was posted to Slack. Running agent-director instances are left as
-they were. For both classes, this CSCB release and agent-director Phase 1
+they were. For `ad-below-agent-delivery-floor`, follow its joint-install
+entry below. For the older two classes, this CSCB release and agent-director Phase 1
 are installed together, through the docs/migration.md section "Switching over to
 agent-director Phase 1": its `state.db` backup and restarts come with the
 install. The section opens with the block
@@ -6799,11 +6800,22 @@ install. The section opens with the block
 which says what a refused operator does, in order; tell the operator to
 follow that block. A bot or this skill never changes the agent-director
 install itself, and never starts the server on its own after a refusal. A
-running server can stop on the same two classes; that stop is not a
-switch-over case and has its own remedy, under
+running server can stop on any of these three classes; see the remedies under
 [Found while the server was running](#found-while-the-server-was-running).
 
 Use the maintained [startup-refusal instructions](../../docs/migration.md#arrived-here-from-a-startup-refusal) for the prerequisite restoration and coordinated installation. On a host already running 0.12.0 or later, check the resolved CLI path, version and `config_dir` as that block directs. Do not repeat the switch-over steps here.
+
+### `ad-below-agent-delivery-floor`
+
+The binary meets the client's minimum and the Phase 1 floor but is below the Agent Delivery floor, 0.19.0. An ordinary 0.18.8 binary reaches this refusal. One timestamped startup-errors entry names the found binary/version and required 0.19.0; no Bot is launched and no install-skill block is appended.
+
+For version 0.18.8 at /test/bin/agent-director, the exact startup message is:
+
+```text
+agent-director version 0.18.8 is below CSCB's Agent Delivery floor: this CSCB release requires agent-director 0.19.0 or later for Agent Delivery. Binary at /test/bin/agent-director; found by the startup check. This CSCB release and agent-director 0.19.0 install together; see docs/migration.md, section "Upgrading to per-Bot Agent Delivery".
+```
+
+Follow [Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery): this CSCB release and agent-director 0.19.0 install together. A host-check pass with a note does not admit server start. This skill changes no binary and starts no server after a refusal. For a runtime stop, see [Found while the server was running](#found-while-the-server-was-running).
 
 ### `ad-below-phase1-floor`
 
@@ -6854,9 +6866,10 @@ class.
 
 A running server re-checks the agent-director binary every 120 s, on its own
 timer: `health_check_interval` `0` turns off the health check, not this
-re-check. A binary that fails either check above stops the server with a
-non-zero exit. `startup-errors.log` and `server.log` get one line of the
-same class, `ad-below-phase1-floor` or `ad-system-install-too-old`. It
+re-check. A binary that fails the client minimum or either CSCB floor stops
+the server with a non-zero exit. `startup-errors.log` and `server.log` get
+one line of the same class: `ad-below-agent-delivery-floor`,
+`ad-below-phase1-floor` or `ad-system-install-too-old`. It
 names the versions and the binary path as at start, but says:
 
 ```text
@@ -6864,8 +6877,19 @@ found by a runtime re-check while the server was running, so the server stopped
 ```
 
 in place of the floor entry's "found by the startup check" (for the too-old
-entry, right after the binary path), and it points here instead of to the
-docs/migration.md section or the install skill. The floor entry ends:
+entry, right after the binary path). The Agent Delivery entry retains this
+exact ending in both forms:
+
+```text
+This CSCB release and agent-director 0.19.0 install together; see docs/migration.md, section "Upgrading to per-Bot Agent Delivery".
+```
+
+For `ad-below-agent-delivery-floor`, follow
+[Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery).
+The existing re-check records once and takes the existing nonzero shutdown
+path below; there is no additional session-ending remedy or automatic
+binary change. The older two classes instead point here, with their
+existing remedies below. The Phase 1 entry ends:
 
 ```text
 Note: this CSCB release requires agent-director Phase 1 or later; see the debug skill (skills/debug-slack-channel-bots/SKILL.md), section "Found while the server was running", for what to do.
@@ -6918,15 +6942,16 @@ exit code 1).
      `agent-director` on `PATH`. Take the binary path the startup-errors
      entry names and run `<path> version`, as the workers' user in the bot
      server's launcher environment.
-  2. **Then either put agent-director Phase 1 back, or roll back.**
-     - To put agent-director Phase 1 back as the binary the server finds:
+  2. **For the older Phase 1/client-minimum classes, restore a compatible binary or roll back.**
+     The serving binary must also meet this release's 0.19.0 Agent Delivery floor; follow the joint-install section above when that class is recorded.
+     - To restore the compatible agent-director binary the server finds:
        every agent on the host and every long-running agent-director
        process (`agent-director serve` included) is stopped before that
        binary change and started again after it. CSCB's own bots, which
        the stop left running, are stopped by a human through the item
        "Stopping a set of agents before a binary change" in the "Operator
        actions" section of agent-director's README; this skill names no
-       command for it. Once the server finds Phase 1, start CSCB.
+       command for it. Once the server finds a binary meeting both CSCB floors, start CSCB.
      - If the host is being rolled back, follow
        ["Rolling back the switch-over"](../../docs/migration.md#rolling-back-the-switch-over),
        which starts the previous CSCB.
@@ -6942,29 +6967,27 @@ exit code 1).
 ### The two CLI commands on an old binary
 
 `stop --stop-bots` and `clean_restart` connect to agent-director before they
-stop anything. They treat the two classes differently:
+stop anything. Their version checks differ:
 
 | Binary | `stop --stop-bots` | `clean_restart` |
 |---|---|---|
-| Client-admitted development placeholder `0.0.0-dev`, below CSCB's numeric floor (`ad-below-phase1-floor` at start) | Works as usual: it makes no version check of its own, so the precheck and the teardown run through that binary and every bot is stopped. | Stops nothing: its connection runs the same checks as the server's start and fails (see [A precheck failed: nothing was stopped](#a-precheck-failed-nothing-was-stopped)). Exit 1. |
+| Client-admitted ordinary pre-0.19.0 release, such as 0.18.8 (`ad-below-agent-delivery-floor` at start), or development placeholder `0.0.0-dev` (`ad-below-phase1-floor`) | Skips both CSCB floors; the client's own minimum, other checks, target selection, precheck and teardown still apply. Precheck and teardown include every configured persona, including refused personas. | Stops nothing: its connection runs the same checks as the server's start and fails (see [A precheck failed: nothing was stopped](#a-precheck-failed-nothing-was-stopped)). Exit 1. |
 | Below the client's own minimum (`ad-system-install-too-old`) | Stops the server only, as below. Exit 1. | Stops nothing, as above. Exit 1. |
 
-Only the client-admitted development placeholder can reach teardown below
-CSCB's floor. On ordinary older releases or 0.12.0 release candidates,
-`stop --stop-bots` stops only the server; end workers with the compatible
+Client-admitted ordinary releases below 0.19.0 can reach teardown, as can
+the development placeholder. Releases below the client's minimum and 0.12.0
+release candidates still fail native admission: `stop --stop-bots` stops only the server; end workers with the compatible
 previous CLI as the coordinated switch-over runbook directs. Every row
 must be non-live and every worker stopped before the installer runs.
 
-`bun run install-check` passes the client-admitted development placeholder
-`0.0.0-dev` below CSCB's Phase 1 floor only with a `note`: the version found and CSCB's floor (its
-release candidates included), that the server refuses to start on it until
-agent-director Phase 1 is installed, and the docs/migration.md section
+An install check or publish preflight on a client-admitted binary below
+0.19.0 succeeds with a release-specific note. For an ordinary 0.18.8
+binary the note names the found version/path, required 0.19.0, refused
+server start and the [Agent Delivery refusal entry](#ad-below-agent-delivery-floor).
+The development placeholder below Phase 1 retains its Phase 1 note and
 ["Switching over to agent-director Phase 1"](../../docs/migration.md#switching-over-to-agent-director-phase-1)
-(see
-[Checking your agent-director install](../../docs/agent-director.md#checking-your-agent-director-install)).
-The note names no command. A binary that passes
-with it is still refused at start as `ad-below-phase1-floor`. The operator
-follows that section; this skill runs nothing for the note.
+pointer. Neither note permits server start; this skill relays it as printed
+and runs nothing for it. See [Checking your agent-director install](../../docs/agent-director.md#checking-your-agent-director-install).
 
 **`stop --stop-bots` on a binary the client refuses as too old.**
 
@@ -8369,12 +8392,13 @@ Every class `startup-errors.log` can record, what it means and where its detail 
 
 CSCB writes startup errors to `~/.config/claude-slack-channel-bots/startup-errors.log` (override the directory with `SLACK_STATE_DIR`) in addition to stderr. Each entry is a single timestamped line. The file is append-only and never rotated by CSCB — copy `docs/logrotate-startup-errors.conf` into `/etc/logrotate.d/` if you want host-level rotation.
 
-The classes in the first list are fatal: the process exits non-zero. Two of them can also be written while the server runs (see "Found while the server was running" after the list). The later groups (persona launch and conversation memory) are non-fatal: they are recorded, and the start continues. Four non-fatal classes, `persona-unclassified-error`, `persona-kill-failed`, `persona-teardown-notice` and `persona-kill-survivor`, are written while the server runs; of them only `persona-kill-survivor` can also be written at start (see "Written while the server runs" below). `stop --stop-bots` and `clean_restart` write `cli-teardown-failed`, `persona-kill-failed` and `persona-kill-survivor` entries while the server is stopped (for `clean_restart <bot>…`, while it runs), and `clean_restart --server` also `clean-restart-not-restarted` (see "Written by `stop --stop-bots` and `clean_restart`" below).
+The classes in the first list are fatal: the process exits non-zero. Three of them can also be written while the server runs (see "Found while the server was running" after the list). The later groups (persona launch and conversation memory) are non-fatal: they are recorded, and the start continues. Four non-fatal classes, `persona-unclassified-error`, `persona-kill-failed`, `persona-teardown-notice` and `persona-kill-survivor`, are written while the server runs; of them only `persona-kill-survivor` can also be written at start (see "Written while the server runs" below). `stop --stop-bots` and `clean_restart` write `cli-teardown-failed`, `persona-kill-failed` and `persona-kill-survivor` entries while the server is stopped (for `clean_restart <bot>…`, while it runs), and `clean_restart --server` also `clean-restart-not-restarted` (see "Written by `stop --stop-bots` and `clean_restart`" below).
 
 Fatal classes you may see:
 
 - `ad-system-install-not-found` — `Client.create()` could not locate an `agent-director` binary on PATH or at the standard install path. The startup gate runs on a bot host, where the binary may only be missing from the bot server's launcher HOME or PATH while agent-director's store and workers are live, so the log line does not point to the publishing-host block. It points to the docs/migration.md section "Switching over to agent-director Phase 1": its [step 1](../../docs/migration.md#step-1-check-the-host-and-stage-the-release) checks agent-director's version as the workers' user in the bot server's launcher environment, which shows whether this launcher's HOME or PATH differs from the workers'. The log line appends a manual-skill-install instructions block pointing at `skills/install-cscb/SKILL.md` (URL, target path under `~/.claude/skills/`, and invocation command `/install-cscb`).
 - `ad-system-install-too-old` — the system-installed binary is below the agent-director client's own minimum; the line appends the install-skill block. See [`ad-system-install-too-old`](#ad-system-install-too-old).
+- `ad-below-agent-delivery-floor` — a client-admitted binary, such as 0.18.8, is below the required 0.19.0 Agent Delivery floor. One fatal startup/runtime entry names the joint install; no Bot Launch at start. See [`ad-below-agent-delivery-floor`](#ad-below-agent-delivery-floor).
 - `ad-below-phase1-floor` — the released client admitted the unsupported development placeholder `0.0.0-dev`, which CSCB's numeric floor refuses (older/malformed resolved values are defensive injected/stale-client cases); the line appends no skill block. See [`ad-below-phase1-floor`](#ad-below-phase1-floor).
 - `ad-system-install-unreachable` — agent-director was discovered but the probe could not execute it (e.g. permission bits, broken symlink, runtime crash). The log line surfaces AD's supplied `err.reason` value verbatim (one of `not-executable`, `not-a-regular-file`, `probe-timeout`, `probe-nonzero-exit`, `probe-killed-by-signal`, `unparseable-version`, `spawn-failed`, `other`), says to diagnose with the install-cscb skill, names the docs/migration.md section "Switching over to agent-director Phase 1" and appends the manual-skill-install instructions block.
 - `ad-bun-version-too-old` — agent-director needs Bun `>= 1.0.21`. Upgrade Bun.
@@ -8389,7 +8413,7 @@ Fatal classes you may see:
 - `retired-keys-unreadable` — the retired-key record, `retired-keys.json`, exists but can't be read, parsed or validated, so the server doesn't start. See [The retired-key record can't be read or is invalid](#the-retired-key-record-cant-be-read-or-is-invalid).
 - `state-dir-migration` — the start's move of the state directory out of `~/.claude/channels/slack` and `~/.config/cscb` (see [Migration](../../docs/migration.md#migration)) refused to go on: a server of the earlier release is still running on the old directory, or a step of the move failed. Unlike every other class, this entry is written to the `startup-errors.log` of the directory the CLI uses before the move: normally the old directory that holds the configuration or the running server (`~/.claude/channels/slack/startup-errors.log` on a 0.14.0 host, `~/.config/cscb/startup-errors.log` on a 0.15.0 one), or the new directory when that already holds a `config.json` and no old server runs (it must exist, else the stopping step's old directory is used), and the same text goes to stderr. Nothing is lost: what did not move is still in the old directory. Each line and its fix is in [The state directory's location and its move at start](#the-state-directorys-location-and-its-move-at-start).
 
-**Found while the server was running.** `ad-system-install-too-old` and `ad-below-phase1-floor` can also be written by the runtime re-check of the agent-director binary, which then stops the server. This stop is not a switch-over case: see [Found while the server was running](#found-while-the-server-was-running).
+**Found while the server was running.** `ad-system-install-too-old`, `ad-below-phase1-floor` and `ad-below-agent-delivery-floor` can also be written by the runtime re-check of the agent-director binary, which then stops the server. This stop is not a switch-over case: see [Found while the server was running](#found-while-the-server-was-running).
 
 Reply reminder observation and migration-cleanup failures are server-log lines only. See [A persona isn't reminded to reply, or is reminded after opting out](#a-persona-isnt-reminded-to-reply-or-is-reminded-after-opting-out).
 
@@ -8440,6 +8464,10 @@ For uncertain writes, preserve input, authority, prepared confirmation and retir
 A definite failed confirmed apply changes nothing: prior applied state and the pending change remain. Fix permissions, free space or directory-sync support, read the fresh preview and confirm afresh; the old confirmation is not reused. See [`reload-record-write-failed`](#reload-record-write-failed).
 
 An unresolved write may already be installed. Preserve authority, prepared input, confirmation and retirement evidence, then restart to recover the exact transaction; use [reviewed recovery](#reload-shared-recovery) only if that cannot resolve it. Do not treat uncertainty as a definite failure or submit a replacement assignment.
+
+### Symptom: The server refuses agent-director with `ad-below-agent-delivery-floor`
+
+The start launches no Bot, or a runtime re-check stops the server nonzero. Follow the [class entry and joint-install pointer](#ad-below-agent-delivery-floor); a successful host check with a note does not admit server start.
 
 ### Symptom: Installation fails or launches stay pending
 
@@ -8806,7 +8834,7 @@ At least one persona could not be stopped after a passed precheck; the command f
 
 ### Symptom: Bots come back with no memory of the prior conversation after a reboot
 
-With `resume_enabled: true`, a bot whose host rebooted (or pod resumed) should return with its conversation history. The agent-director version is not the cause: the server starts only on agent-director Phase 1, since the startup gate refuses any binary below it (`ad-system-install-too-old` or `ad-below-phase1-floor`, see [Startup errors](#startup-errors-startup-errorslog)). `bun run install-check` passes a binary below Phase 1 only with its note that the server will not start on it (see [Checking your agent-director install](../../docs/agent-director.md#checking-your-agent-director-install)). A bot that comes back amnesiac on a running server started a new conversation for one of the reasons below, which the log names.
+With `resume_enabled: true`, a bot whose host rebooted (or pod resumed) should return with its conversation history. The server starts only when the client minimum and both CSCB floors pass (`ad-system-install-too-old`, `ad-below-phase1-floor` or `ad-below-agent-delivery-floor` otherwise; see [Startup errors](#startup-errors-startup-errorslog)). `bun run install-check` passes a client-admitted binary below either CSCB floor only with a note that the server will not start on it (see [Checking your agent-director install](../../docs/agent-director.md#checking-your-agent-director-install)). A bot that comes back amnesiac on a running server started a new conversation for one of the reasons below, which the log names.
 
 A bot also starts a new conversation, by design, when its session no longer matches the applied configuration. A config edit takes effect only once it is applied (see [Reload](../../docs/reload.md#reload)); a restart or reboot alone runs the last-applied record. When a change to a persona's `working_directory` is applied, the persona is torn down and brought up fresh, once its old instance has ended (see "A persona waits on an old instance in its working directory" above). When a change to a persona's effective `claude_config_dir` (its own or the top-level default) is applied, the bot starts a new conversation the next time it would be resumed (see [When next-launch and server-wide changes take effect](../../docs/reload.md#when-next-launch-and-server-wide-changes-take-effect)); a bot that keeps running keeps its old config directory until then. A persona whose `model` or `effort` differs from what its conversation started with starts a new conversation on the same instance at its next launch; this includes setting either key over a conversation from an earlier release. Nothing is deleted. A bot whose instance no longer matches its working directory or config directory, or whose `resume_enabled` is false, starts a new conversation on the same instance: the old conversation stays in its directory and prior sessions are retained in the same AD life, and nothing is deleted. A bot that is still running is first ended, with each kill checked, before the new conversation starts; one that is still starting is never typed into: it is ended with a checked kill, and the new conversation starts only once agent-director's grace period has passed since its launch start (see "A persona's instance is still starting" above). A persona retired by a confirmed change (removed and added again with the same key, renamed back, or brought up from its new entry after a `credentials_file` path or `working_directory` change) starts a new conversation on the same instance, restarts included, and its old conversation is never resumed. So does a persona whose instance a server start found while the persona was not in the applied configuration (for example, after `config.json.last-applied` was deleted) and that is added back later: that start recorded its key as retired. After upgrading from an earlier release, each bot also starts one new conversation once, with memory files kept: a bot instance from before the upgrade is never resumed (see [Step 10: Start the new CSCB](../../docs/migration.md#step-10-start-the-new-cscb)). A bot whose last 2 resumes ended before its session started also starts fresh: its transcript holds no conversation Claude Code can load (see "Session not restarting after crash" above). The log names the reason: search `server.log` for `sweeping row`, `pre-persona row`, `replacing the row`, `not resuming; replacing its row`, `key is retired`, `from what its conversation started with` or `not resuming its transcript again`.
 

@@ -4,7 +4,7 @@ How to install this release over an earlier one, and how to go back. What change
 
 ## Migration
 
-For a 0.18.x host, follow [Upgrading from 0.18.x](#upgrading-from-018x). This release requires agent-director 0.12.0 or later; its client and the system-wide CLI move together through the switch-over and rollback runbooks below. The npm dependency is only the client.
+For a 0.18.x host, follow [Upgrading from 0.18.x](#upgrading-from-018x). The retained Phase 1 prerequisite requires agent-director 0.12.0 or later, separate from the installed client's minimum and this release's additional 0.19.0 Agent Delivery serving requirement: follow [Upgrading to per-Bot Agent Delivery](#upgrading-to-per-bot-agent-delivery) for the joint install. The switch-over and rollback runbooks below cover Phase 1; the npm dependency is only the client.
 
 - A periodic `agent-director find-missing` sweep is optional for CSCB recovery; [switch-over step 11](#step-11-schedule-the-daily-expire) schedules one where the host has none, as the workers' user on their tmux socket. The host's sweep schedule can be a cron entry, systemd timer or loop script; as a cron entry:
   ```cron
@@ -18,10 +18,10 @@ Server notices and already-closed permission prompts posted before the upgrade h
 
 ### Switching over to agent-director Phase 1
 
-This release requires agent-director Phase 1, installed on the host together with it; CSCB changes no agent-director code. The two are installed together, by this runbook, and [rolled back together, by "Rolling back the switch-over"](#rolling-back-the-switch-over).
+This release requires agent-director Phase 1, installed on the host together with it; CSCB changes no agent-director code. This is the retained Phase 1 prerequisite; serving additionally requires agent-director 0.19.0, as [Upgrading to per-Bot Agent Delivery](#upgrading-to-per-bot-agent-delivery) describes. The two are installed together, by this runbook, and [rolled back together, by "Rolling back the switch-over"](#rolling-back-the-switch-over).
 
 - Every agent on the host, with every long-running agent-director process (`agent-director serve` included), is stopped before either binary change and started again after it.
-- The previous CSCB runs only with its compatible CLI, and this release runs only with 0.12.0 or later: no bot server runs between step 3 and step 10, and no side-by-side install under another path is used.
+- The previous CSCB runs only with its compatible CLI, and this release runs only with a binary meeting both the retained 0.12.0 Phase 1 floor and additional 0.19.0 Agent Delivery floor: no bot server runs between step 3 and step 10, and no side-by-side install under another path is used.
 - The switch-over log is your own record, kept wherever you choose until rollback is no longer wanted. Each step says what to record in it.
 - Run every command as the workers' user (the user the bot server launches workers as), in the tmux environment step 1 pins.
 - Steps marked "operator action" are done by a human on the host; nothing in CSCB does them.
@@ -301,6 +301,8 @@ For a pre-persona host, do steps 1, 2, 3, 5 and 6 in the separate staged file at
 8. **Update `/interject` callers to send `persona`.** A request without `persona` is refused with 400, and a successful response holds only `ok` and `persona`. Change every script that calls `/interject`, including host crontab `curl` lines, to name a persona by name or key (see [Interject](bots.md#interject)).
 
 ### Upgrading to per-Bot Agent Delivery
+
+This CSCB release and agent-director 0.19.0 install together. Server start and Bot Launches require agent-director 0.19.0 or later; a host-check pass with a note does not satisfy that requirement.
 
 On the running 0.19.3 bridge, add `"agent_delivery": "typed"` or `"agent_delivery": "busy_send"` to every Claude Bot in `config.json`; [Configuration](configuration.md#personas-configjson) explains the choices. Wait for and read the current preview. Then [confirm](reload.md#confirming-a-change) and verify the successful `reload-applied` outcome before upgrading.
 

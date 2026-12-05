@@ -1,6 +1,6 @@
 # agent-director
 
-CSCB requires agent-director CLI 0.12.0 or later and pins its TypeScript client to `agent-director@0.18.8`. Covered busy-send instances have additional compatibility limits below. Workers require Claude Code 2.1.280 or later. Upgrade the CLI with its released installer before upgrading CSCB; see [Migration](migration.md#migration).
+CSCB requires agent-director CLI 0.19.0 or later for server start and Bot Launches; its exact client pin remains `agent-director@0.18.8`. This CSCB release and agent-director 0.19.0 install together: [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). Covered busy-send instances have additional compatibility limits below. Workers require Claude Code 2.1.280 or later.
 
 CSCB runs every bot through [agent-director](https://github.com/gabemahoney/agent-director), installed system-wide. This page covers checking that install, the `install-cscb` skill that walks you through a failed check, and the agent-director settings CSCB reads.
 
@@ -26,17 +26,17 @@ Before starting the server, you can confirm `agent-director` is installed system
 bun run install-check
 ```
 
-The script finds the system-installed agent-director binary and reads its version, then judges it in two steps: first against the agent-director client's own minimum (`min_binary_version` in the installed client's `dist/version-floor.json`), then against CSCB's Phase 1 floor. `/publish`'s preflight check makes the same decision. The released client's minimum is 0.12.0. There are three outcomes:
+The script checks the system-installed binary against the installed client's own minimum (currently 0.12.0), then CSCB's retained Phase 1 floor (0.12.0) and additional Agent Delivery floor (0.19.0). These are separate checks, independent of the exact client pin. `/publish`'s preflight makes the same decision:
 
-- **Pass.** The binary meets both. The script exits 0 and prints one block naming `agent-director`, the resolved binary path, the version found and, on the line labelled `floor:`, the agent-director client's minimum (not CSCB's Phase 1 floor).
-- **Pass with a note.** The released client admits the development placeholder `0.0.0-dev` above any minimum, but CSCB's numeric Phase 1 floor refuses it. Ordinary older releases and 0.12.0 release candidates fail the client's minimum first. The script still exits 0 and prints the same block, followed by a note: the server will not start on this binary until agent-director Phase 1 is installed; see the docs/migration.md section "Switching over to agent-director Phase 1".
+- **Pass.** The binary meets the client minimum and both CSCB floors. Exit 0; the block names the binary path and version. Its `floor:` line reports the client minimum, not the server's 0.19.0 requirement.
+- **Pass with a note.** An ordinary 0.18.8 binary meets the client minimum and Phase 1 floor but falls below Agent Delivery. Exit 0 with the same block and a note naming the 0.19.0 requirement, the refused server start and [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). The client-admitted development placeholder `0.0.0-dev` instead retains the Phase 1 note pointing to "Switching over to agent-director Phase 1"; it has no server-start exemption.
 - **Fail.** The script writes one of the class labels below, with its message, to stderr and exits non-zero:
   - `ad-system-install-not-found` — no agent-director on PATH or at the standard install path. The message points to the block ["The publishing host"](migration.md#the-publishing-host) in the docs/migration.md section "Switching over to agent-director Phase 1", which covers a host with no agent-director. The stderr also points at the install-cscb skill.
   - `ad-system-install-too-old` — the binary is below the agent-director client's own minimum. The message names the version found, the version the client requires, the binary path and the docs/migration.md section "Switching over to agent-director Phase 1", which is how agent-director is installed for this CSCB release. The stderr points at the skill.
   - `ad-system-install-unreachable` — the binary's version cannot be read: AD discovered it but the probe could not invoke it, it reported a version that does not parse (reason `unparseable-version`), or the probe failed some other way (reason `other`). The message names the `.reason` value (`unknown` when the error carries no reason or one that is not a short lowercase word), or for another failure the error's name or type. The message says to diagnose with the install-cscb skill and names the docs/migration.md section "Switching over to agent-director Phase 1"; for another failure it names that section or says to file a bug. The stderr points at the skill.
   - `ad-version-floor-unreadable` — `dist/version-floor.json` is missing or malformed, or its `min_binary_version` is missing or is not a version. The message says to check the `agent-director` npm package installed with CSCB and names the docs/migration.md section "Switching over to agent-director Phase 1". The install-cscb skill cannot fix the package, so this case does NOT append the skill instructions block.
 
-The script is purely diagnostic — it never prompts, never runs an install command, never fetches the skill. At server start the startup gate refuses a binary below the client's minimum or below CSCB's Phase 1 floor (`ad-system-install-too-old` or `ad-below-phase1-floor`, see [Startup errors](troubleshooting.md#startup-errors)), so a binary that passes the install check with its note is still refused at start. `install-check` is for operators who want to confirm their setup ahead of time.
+The check is diagnostic: it never prompts, installs or fetches the skill. A pass with a note permits installation beside that binary, but the server refuses it at start and stops if a runtime re-check finds it. See [Startup errors](troubleshooting.md#startup-errors); the floor refusals are not install-check failure labels.
 
 ## Installing the install-cscb skill
 
@@ -84,10 +84,11 @@ client CSCB pins, `agent-director@0.18.8`, which comes installed with
 CSCB; the skill runs no install or upgrade of the client or the binary.
 
 The skill calls `bun run install-check` on each iteration. On a pass that
-carries the install check's `note:` line (the binary is below CSCB's Phase
-1 floor), it relays the note as printed, says the server refuses to start
-on that binary until the switch-over, points to "Switching over to
-agent-director Phase 1" and runs nothing for it. Three classes end the skill instead of
+carries the install check's `note:` line (the binary is below a CSCB
+floor), it relays the note as printed and runs nothing for it. The Agent
+Delivery note names 0.19.0 and "Upgrading to per-Bot Agent Delivery"; the
+Phase 1 note retains "Switching over to agent-director Phase 1". Neither
+admits server start. Three classes end the skill instead of
 looping, and it runs nothing for them: for `ad-system-install-not-found` it
 names the block "The publishing host" of the docs/migration.md section "Switching
 over to agent-director Phase 1" (after the startup gate's refusal on a bot

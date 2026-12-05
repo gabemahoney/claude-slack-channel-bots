@@ -151,6 +151,7 @@ import {
 } from '../src/agent-director-errors.ts'
 import {
   REFUSAL_KIND_BELOW_PHASE1_FLOOR,
+  REFUSAL_KIND_BELOW_AGENT_DELIVERY_FLOOR,
   REFUSAL_KIND_CLIENT_TOO_OLD,
   REFUSAL_KIND_OTHER,
   runStartupGate,
@@ -267,7 +268,7 @@ import {
   type PersonaConfigFs,
   type PersonaConfigInput,
 } from '../src/config.ts'
-import { AD_BELOW_PHASE1_FLOOR, AD_SYSTEM_INSTALL_NOT_FOUND, AD_SYSTEM_INSTALL_TOO_OLD } from '../src/install-check.ts'
+import { AD_BELOW_AGENT_DELIVERY_FLOOR, AD_BELOW_PHASE1_FLOOR, AD_SYSTEM_INSTALL_NOT_FOUND, AD_SYSTEM_INSTALL_TOO_OLD } from '../src/install-check.ts'
 import {
   KILL_FAILURE_ORDINARY_CLI_TEARDOWN_CLOSING,
   KILL_FAILURE_SURVIVOR_CLI_TEARDOWN_CLOSING,
@@ -352,7 +353,7 @@ import {
   type StubClientOptions,
   type StubCreateClientOptions,
 } from './test-helpers/agent-director-stub.ts'
-import { BELOW_CLIENT_MIN_VERSION, CLIENT_MIN_VERSION, DEV_PLACEHOLDER_VERSION } from './test-helpers/agent-director-versions.ts'
+import { BELOW_CLIENT_MIN_VERSION, CLIENT_MIN_VERSION, PRE_AGENT_DELIVERY_AD_VERSION, DEV_PLACEHOLDER_VERSION } from './test-helpers/agent-director-versions.ts'
 import { declarationOf, writeChannelDeliveryRecord } from './test-helpers/channel-delivery.ts'
 import { UNKNOWN_STATE, cliAlertLine, teardownKillFailedDescription } from './test-helpers/cli-teardown.ts'
 import {
@@ -895,6 +896,7 @@ const tooOldRefusal = (): Promise<StartupGateFailedError> => gateRefusalOf(tooOl
 const GATE_REFUSAL_BUILDS: ReadonlyArray<readonly [StartupGateRefusalKind, () => StubCreateClientOptions]> = [
   [REFUSAL_KIND_CLIENT_TOO_OLD, () => tooOldBuild()],
   [REFUSAL_KIND_BELOW_PHASE1_FLOOR, () => ({ client: makeStubClient({ binaryVersion: DEV_PLACEHOLDER_VERSION }) })],
+  [REFUSAL_KIND_BELOW_AGENT_DELIVERY_FLOOR, () => ({ client: makeStubClient({ binaryVersion: PRE_AGENT_DELIVERY_AD_VERSION }) })],
   [REFUSAL_KIND_OTHER, () => ({ error: errSystemInstallNotFound() })],
 ]
 
@@ -5586,6 +5588,7 @@ describe('stop --stop-bots failure lines', () => {
   test.each<[StartupGateRefusalKind, string]>([
     [REFUSAL_KIND_CLIENT_TOO_OLD, AD_SYSTEM_INSTALL_TOO_OLD],
     [REFUSAL_KIND_BELOW_PHASE1_FLOOR, AD_BELOW_PHASE1_FLOOR],
+    [REFUSAL_KIND_BELOW_AGENT_DELIVERY_FLOOR, AD_BELOW_AGENT_DELIVERY_FLOOR],
     [REFUSAL_KIND_OTHER, AD_SYSTEM_INSTALL_NOT_FOUND],
   ])('StartupGateFailedError built with refusal kind %s (label %s) exposes that kind and that label', (kind, label) => {
     const gateError = new StartupGateFailedError(label, `detail for ${kind}`, kind)
@@ -5857,10 +5860,13 @@ describe('stop --stop-bots on the development sentinel below Phase 1', () => {
     assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls, created })
   })
 
-  test('the same DEV_PLACEHOLDER_VERSION stub under clean_restart, whose init runs the whole gate: CSCB\'s floor refuses it, no stub verb is called, no client is installed, nothing is stopped; exit 1', async () => {
+  test.each([
+    [DEV_PLACEHOLDER_VERSION, REFUSAL_KIND_BELOW_PHASE1_FLOOR],
+    [PRE_AGENT_DELIVERY_AD_VERSION, REFUSAL_KIND_BELOW_AGENT_DELIVERY_FLOOR],
+  ] as const)('%s under clean_restart runs the whole gate: floor refusal, no stub verb, no client installed, nothing stopped or relaunched; exit 1', async (version, kind) => {
     const log = makeStubCallLog()
     const created: RecordedClientOptions = []
-    const client = makeStubClient({ ...log, binaryVersion: DEV_PLACEHOLDER_VERSION })
+    const client = makeStubClient({ ...log, binaryVersion: version })
     const b = productionWired(makeDeps, { client, calls: created })
 
     await expect(createCli(b.deps).clean_restart(['--server'])).rejects.toBeInstanceOf(ExitError)
@@ -5872,12 +5878,12 @@ describe('stop --stop-bots on the development sentinel below Phase 1', () => {
     expect(b.directorCallTimes).toEqual([])
     expect(b.spawnCalls).toEqual([])
     expect(b.exitCodes).toEqual([1])
-    const refusal = await wholeGateRefusal(REFUSAL_KIND_BELOW_PHASE1_FLOOR)
+    const refusal = await wholeGateRefusal(kind)
     expect(stderr).toEqual([
       agentDirectorInitFailedLine(CLI_COMMAND_CLEAN_RESTART, refusal.message),
       precheckNothingStoppedLine(CLI_COMMAND_CLEAN_RESTART),
     ])
-    expect(stderr[0]).toContain(DEV_PLACEHOLDER_VERSION)
+    expect(stderr[0]).toContain(version)
     assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
   })
 
@@ -6033,6 +6039,7 @@ describe('initProductionClient', () => {
   test.each<[StartupGateRefusalKind, string, () => StubCreateClientOptions]>([
     [REFUSAL_KIND_CLIENT_TOO_OLD, AD_SYSTEM_INSTALL_TOO_OLD, () => ({ error: errSystemInstallTooOld() })],
     [REFUSAL_KIND_BELOW_PHASE1_FLOOR, AD_BELOW_PHASE1_FLOOR, () => ({ client: makeStubClient({ binaryVersion: DEV_PLACEHOLDER_VERSION }) })],
+    [REFUSAL_KIND_BELOW_AGENT_DELIVERY_FLOOR, AD_BELOW_AGENT_DELIVERY_FLOOR, () => ({ client: makeStubClient({ binaryVersion: PRE_AGENT_DELIVERY_AD_VERSION }) })],
     [REFUSAL_KIND_OTHER, AD_SYSTEM_INSTALL_NOT_FOUND, () => ({ error: errSystemInstallNotFound() })],
   ])('the whole gate (no gate options) refusing with kind %s (label %s): the client was built with the call timeout, the thrown StartupGateFailedError keeps that kind and label, and no client is installed', async (kind, label, stub) => {
     const calls: RecordedClientOptions = []
@@ -6051,9 +6058,9 @@ describe('initProductionClient', () => {
   })
 
   // the gate stop --stop-bots asks for leaves only CSCB's floor out.
-  test('with the floor-exempt gate, a client reporting DEV_PLACEHOLDER_VERSION (below CSCB\'s floor, ranked above every minimum by the client) passes: built with the call timeout and installed as the singleton', async () => {
+  test.each([DEV_PLACEHOLDER_VERSION, PRE_AGENT_DELIVERY_AD_VERSION])('with the floor-exempt gate, %s passes: built with the call timeout and installed as the singleton', async version => {
     const calls: RecordedClientOptions = []
-    const client = makeStubClient({ binaryVersion: DEV_PLACEHOLDER_VERSION })
+    const client = makeStubClient({ binaryVersion: version })
 
     await initProductionClient(MAX_AGENT_DIRECTOR_CALL_TIMEOUT_MS, FLOOR_EXEMPT_GATE, passingGateSeams(makeStubCreateClient({ client, calls })))
 

@@ -121,7 +121,7 @@ import {
   makeStubResolveSystemBinary,
   type StubResolveSystemBinaryOutcome,
 } from './test-helpers/agent-director-stub.ts'
-import { OLD_AD_VERSION, PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { OLD_AD_VERSION, AGENT_DELIVERY_VERSION } from './test-helpers/agent-director-versions.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken } from './test-helpers/credentials.ts'
 import { createFakeClock, type FakeClock } from './test-helpers/fake-clock.ts'
 import { isUnder, osTempDir } from './test-helpers/host-safe-env.ts'
@@ -775,7 +775,7 @@ function makeTickRig(opts: { initial?: AdConfigInput; outcomes?: readonly StubRe
   clocks.push(clock)
   installAdVersionRecheck({
     resolveSystemBinary: makeStubResolveSystemBinary(opts.outcomes ? { outcomes: opts.outcomes } : {}),
-    baselineVersion: PHASE1_RC_VERSION,
+    baselineVersion: AGENT_DELIVERY_VERSION,
     recordStartupError: () => {},
     stop: () => {},
     log: () => {},

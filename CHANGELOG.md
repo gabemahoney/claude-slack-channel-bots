@@ -6,6 +6,7 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- **Breaking:** server start and Bot Launches require agent-director 0.19.0 or later. `ad-below-agent-delivery-floor` is fatal at start and stops the server on runtime re-check; install-check and publish preflight remain diagnostic, passing a client-admitted older binary with a note. This CSCB release and agent-director 0.19.0 install together: [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery).
 - **Breaking:** every Claude Bot requires its own `agent_delivery`, either `"typed"` or `"busy_send"`, with no default or server-wide value. A missing or invalid value refuses only that Bot while other Bots run; the nonfatal `persona-agent-refused` diagnostic names it. See the [refusal and remedy](skills/debug-slack-channel-bots/SKILL.md#persona-agent-refused) and prepare with [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery).
 - Guided Setup asks each new Bot's Agent Delivery and lists existing Bots missing `agent_delivery`.
 - Optional per-Bot `agent_delivery` accepts `"typed"` and `"busy_send"` on 0.19.3, with no effect on the Bot or its running session; its Conversation is kept. The next release requires it on every Claude Bot and uses it from that Bot's first Launch there. Add the key, read the preview and confirm before upgrading: [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery).

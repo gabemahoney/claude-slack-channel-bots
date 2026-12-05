@@ -38,9 +38,9 @@ import type { UnreachableReason } from 'agent-director'
 import { INSTALL_CHECK_NOTE_LABEL, renderFailure, renderSuccess } from '../scripts/install-check.ts'
 import {
   buildInstallCheckPhase1Note,
+  buildAgentDeliveryHostNote,
   buildSystemInstallTooOldMessage,
   INSTALL_CHECK_PHASE1_NOTE_PHRASE,
-  PHASE1_FLOOR_VERSION,
   PHASE1_RUNBOOK_SECTION_TITLE,
 } from '../src/ad-version-gate.ts'
 import {
@@ -54,7 +54,9 @@ import {
   CLIENT_MIN_VERSION,
   DEV_PLACEHOLDER_VERSION,
   OLD_AD_VERSION,
-  PHASE1_RC_VERSION,
+  AGENT_DELIVERY_RC_VERSION,
+  AGENT_DELIVERY_VERSION,
+  PRE_AGENT_DELIVERY_AD_VERSION,
 } from './test-helpers/agent-director-versions.ts'
 import {
   CANNED_BINARY_PATH,
@@ -67,6 +69,7 @@ import {
   type InstallCheckSuccess,
 } from './test-helpers/install-check-fixtures.ts'
 import { flat } from './test-helpers/markdown.ts'
+import { withoutAgentDeliveryRunbookSpan } from './test-helpers/ad-version-entries.ts'
 import { UPGRADE_FORMS } from './test-helpers/upgrade-forms.ts'
 
 /** The install-skill block the script appends to a failure. */
@@ -104,9 +107,19 @@ const BELOW_FLOOR_PASSING: ReadonlyArray<[string, string]> = [
 
 /** Versions that meet CSCB's floor (no note). */
 const MEETS_FLOOR: ReadonlyArray<[string, string]> = [
-  ['PHASE1_RC_VERSION', PHASE1_RC_VERSION],
-  ['PHASE1_FLOOR_VERSION', PHASE1_FLOOR_VERSION],
+  ['AGENT_DELIVERY_RC_VERSION', AGENT_DELIVERY_RC_VERSION],
+  ['AGENT_DELIVERY_VERSION', AGENT_DELIVERY_VERSION],
 ]
+
+test('install script forwards the Agent Delivery note exactly once without changing successful exit behavior', () => {
+  const result = cannedSuccessResult({ binaryVersion: PRE_AGENT_DELIVERY_AD_VERSION })
+  const note = buildAgentDeliveryHostNote({ foundVersion: PRE_AGENT_DELIVERY_AD_VERSION, binaryPath: result.binaryPath })
+  expect(result.note).toBe(note)
+  const out = renderSuccess(result)
+  expect(linesBeginningWithLabel(out)).toEqual([`  note:    ${note}`])
+  expect(count(out, note)).toBe(1)
+  for (const [, pattern] of UPGRADE_FORMS) expect(withoutAgentDeliveryRunbookSpan(out)).not.toMatch(pattern)
+})
 
 describe('install-check script — success with the Phase 1 note', () => {
   test.each(BELOW_FLOOR_PASSING)('%s: the note follows the OK block, once', (_name, version) => {

@@ -15,7 +15,7 @@ import { registerSession, unregisterSession } from '../src/registry.ts'
 import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
 import { expectPendingOnlyWatch, makeRecoveryHarness, personaOf, personaRow, retryNow, retryWaitMs } from './test-helpers/recovery-harness.ts'
 import { cannedBusyResult, cannedDeliveryLookup, cannedSpawnResult, cannedStatusResult, errCallTimeout, errCwdNotFound, errInstanceIdCollision, errInvalidFlags, errJsonlMissing, errJsonlNeverWritten, errNoSessionId, errSpawnNotPausableExitUncertain, errTmuxSessionConflict, errTmuxSessionCreate } from './test-helpers/agent-director-stub.ts'
-import { CI_AD_RUNTIME_VERSION, COVERED_AD_VERSION } from './test-helpers/agent-director-versions.ts'
+import { PRE_AGENT_DELIVERY_AD_VERSION, COVERED_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { makeTransport, makeSessionServer } from './test-helpers/persona-routing-harness.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
 
@@ -28,7 +28,7 @@ describe('b.1w4 reconnect regression', () => {
     // The stale route belongs to the ladder's first row. AD replaces that
     // conversation before reconnect's required fresh read.
     let starting = false, startupReads = 0
-    h.script({ binaryVersion: reason === 'restart-required' ? CI_AD_RUNTIME_VERSION : COVERED_AD_VERSION,
+    h.script({ binaryVersion: reason === 'restart-required' ? PRE_AGENT_DELIVERY_AD_VERSION : COVERED_AD_VERSION,
       spawnFn: () => { throw errInstanceIdCollision() },
       getFn: () => reason === 'stale conversation' && starting && startupReads++ === 0 ? { ...row, session_id: 'old-conversation' } : row,
       statusFn: () => cannedStatusResult({ state: 'waiting' }),
@@ -75,7 +75,7 @@ describe('b.1w4 reconnect regression', () => {
     const waiting = personaRow(h, key, { state: 'waiting', busy_send: 'covered' })
     const life = createDeliveryLifecycle({ clock: h.clock })
     let reads = 0
-    h.script({ binaryVersion: CI_AD_RUNTIME_VERSION,
+    h.script({ binaryVersion: PRE_AGENT_DELIVERY_AD_VERSION,
       spawnFn: () => { throw errInstanceIdCollision() },
       // Only the collision ladder sees working. Its sweep/status and fresh
       // upgrade/reconnect reads then observe AD's waiting transition.

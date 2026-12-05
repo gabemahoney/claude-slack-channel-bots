@@ -43,7 +43,7 @@ import {
 import { unavailableRetryRetryLine, unavailableRetryReArmedLine, UNAVAILABLE_RETRY_BASE_S, UNAVAILABLE_RETRY_CEILING_S } from '../src/unavailable-retry.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { makeStubResolveSystemBinary } from './test-helpers/agent-director-stub.ts'
-import { PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { AGENT_DELIVERY_VERSION } from './test-helpers/agent-director-versions.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
 
 /** The production default of each key, from the exported constants. */
@@ -76,7 +76,7 @@ function installedRecheck(): { clock: ReturnType<typeof createFakeClock>; calls:
   const calls: Array<object | undefined> = []
   installAdVersionRecheck({
     resolveSystemBinary: makeStubResolveSystemBinary({ calls }),
-    baselineVersion: PHASE1_RC_VERSION,
+    baselineVersion: AGENT_DELIVERY_VERSION,
     recordStartupError: () => {},
     stop: () => {},
     log: () => {},

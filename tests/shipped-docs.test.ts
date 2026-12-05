@@ -278,6 +278,7 @@ import { tmpdir } from 'os'
 import { dirname, join, relative, resolve } from 'path'
 
 import { AD_VERSION_CHECK_FAIL_EXIT_CODE, SR25_NOTE_PREFIX, SR25_PREFIX } from '../scripts/ad-version-check.ts'
+import { AGENT_DELIVERY_RUNBOOK_SPAN, withoutAgentDeliveryRunbookSpan } from './test-helpers/ad-version-entries.ts'
 import { AD_ERROR_CLASS_CONFLICT, AD_ERROR_CLASS_UNAVAILABLE } from '../src/ad-error-class.ts'
 import {
   AD_CALL_TIMEOUT_NEED_MARGIN_MS,
@@ -297,7 +298,7 @@ import {
   DIALOG_READY_TIMEOUT_MS,
   type AdTmuxKey
 } from '../src/ad-settings.ts'
-import { AD_VERSION_RECHECK_INTERVAL_MS, DEBUG_SKILL_PATH, DEBUG_SKILL_RUNTIME_STOP_SECTION_TITLE, PHASE1_FLOOR_VERSION, PHASE1_RUNBOOK_DOC, PHASE1_RUNBOOK_SECTION_TITLE, PUBLISHING_HOST_BLOCK_HEADING } from '../src/ad-version-gate.ts'
+import { AGENT_DELIVERY_FLOOR_VERSION, AGENT_DELIVERY_INSTALL_INSTRUCTION, AGENT_DELIVERY_RUNBOOK_DOC, AGENT_DELIVERY_RUNBOOK_SECTION_TITLE, AGENT_DELIVERY_REQUIRED_PHRASE, AD_VERSION_RECHECK_INTERVAL_MS, DEBUG_SKILL_PATH, DEBUG_SKILL_RUNTIME_STOP_SECTION_TITLE, PHASE1_FLOOR_VERSION, PHASE1_RUNBOOK_DOC, PHASE1_RUNBOOK_SECTION_TITLE, PUBLISHING_HOST_BLOCK_HEADING } from '../src/ad-version-gate.ts'
 import { DEFAULT_STORE_PATH } from '../src/agent-director-client.ts'
 import { CHANNEL_DELIVERY_FILE_NAME, SET_CHANNEL_DELIVERY_TOOL } from '../src/channel-delivery.ts'
 import { MEMBERSHIP_READINESS_ROUTE, MEMBERSHIP_REQUIRED_SUBSCRIPTIONS } from '../src/channel-membership-readiness.ts'
@@ -357,6 +358,7 @@ import {
   type DeliveryStuckReason
 } from '../src/delivery-notices.ts'
 import {
+  AD_BELOW_AGENT_DELIVERY_FLOOR,
   AD_BELOW_PHASE1_FLOOR,
   AD_SHIM_CATALOG_INCOMPLETE,
   AD_SYSTEM_INSTALL_NOT_FOUND,
@@ -2803,8 +2805,17 @@ describe('the MCP instructions and the Reply Guard reminder do not name operator
 // The agent-director refusal classes point to the switch-over runbook
 // ---------------------------------------------------------------------------
 
-/** The two startup refusal classes for an agent-director binary that is too old. */
-const REFUSAL_LABELS: string[] = [AD_BELOW_PHASE1_FLOOR, AD_SYSTEM_INSTALL_TOO_OLD]
+/** The older Phase 1/client-minimum classes retain their own recovery runbook. */
+const PHASE1_REFUSAL_LABELS: string[] = [AD_BELOW_PHASE1_FLOOR, AD_SYSTEM_INSTALL_TOO_OLD]
+const REFUSAL_LABELS: string[] = [...PHASE1_REFUSAL_LABELS, AD_BELOW_AGENT_DELIVERY_FLOOR]
+
+/** Main Agent rulings 1 and 2: exact references, only in the new class and its runtime subsection. */
+const AGENT_DELIVERY_DOC_LINK = `[${AGENT_DELIVERY_RUNBOOK_SECTION_TITLE}]${docLink(DEBUG_SKILL_FILE, AGENT_DELIVERY_RUNBOOK_DOC, headingSlug(AGENT_DELIVERY_RUNBOOK_SECTION_TITLE))}`
+const AGENT_DELIVERY_DOC_REFERENCES = [AGENT_DELIVERY_RUNBOOK_SPAN, AGENT_DELIVERY_DOC_LINK] as const
+
+function withoutAgentDeliveryDocReferences(text: string): string {
+  return withoutAgentDeliveryRunbookSpan(text).replace(AGENT_DELIVERY_DOC_LINK, '')
+}
 
 /** The debugging skill's list of every `startup-errors.log` class, which docs/troubleshooting.md's short "Startup errors" section points to. */
 const SKILL_STARTUP_ERRORS_HEADING = '## Startup errors (`startup-errors.log`)'
@@ -2873,8 +2884,12 @@ function refusalSectionForUpgradeForms(skill: string): string {
   const range = sectionRange(section, RUNTIME_STOP_HEADING)
   if (range === undefined) throw new Error(`${DEBUG_SKILL_FILE}, under "## ${REFUSAL_SECTION_TITLE}", has no heading "${RUNTIME_STOP_HEADING}"`)
   const lines = section.split('\n')
-  const remedy = withoutAllowedSpan(flat(lines.slice(range.start, range.end).join('\n')), RUNTIME_STOP_REMEDY)
-  return flat([...lines.slice(0, range.start), remedy, ...lines.slice(range.end)].join('\n'))
+  const remedy = withoutAgentDeliveryDocReferences(withoutAllowedSpan(flat(lines.slice(range.start, range.end).join('\n')), RUNTIME_STOP_REMEDY))
+  const body = [...lines.slice(0, range.start), remedy, ...lines.slice(range.end)].join('\n')
+  const entry = sectionRange(body, classHeading(AD_BELOW_AGENT_DELIVERY_FLOOR))
+  if (entry === undefined) return flat(body)
+  const parts = body.split('\n')
+  return flat([...parts.slice(0, entry.start), withoutAgentDeliveryDocReferences(parts.slice(entry.start, entry.end).join('\n')), ...parts.slice(entry.end)].join('\n'))
 }
 
 /** The label of `UPGRADE_FORMS`' re-install row (ruling); throws when the helper has no such row. */
@@ -2884,7 +2899,7 @@ const REINSTALL_FORM: string = (() => {
   return row[0]
 })()
 
-describe('the agent-director refusal classes name the switch-over runbook', () => {
+describe('the agent-director refusal classes name their recovery sections', () => {
   const debugSkill = operatorText(DEBUG_SKILL_FILE)
   const runbooks = operatorText(RUNBOOK_DOC)
   const runbookAnchor = headingSlug(PHASE1_RUNBOOK_SECTION_TITLE)
@@ -2907,7 +2922,7 @@ describe('the agent-director refusal classes name the switch-over runbook', () =
     })
 
     test.each(REFUSAL_LABELS)('the `%s` entry names the runbook section by its title', (label) => {
-      expect(debugEntry(label)).toContain(PHASE1_RUNBOOK_SECTION_TITLE)
+      expect(debugEntry(label)).toContain(label === AD_BELOW_AGENT_DELIVERY_FLOOR ? AGENT_DELIVERY_RUNBOOK_SECTION_TITLE : PHASE1_RUNBOOK_SECTION_TITLE)
     })
 
     test.each(UPGRADE_FORMS.map(([form, pattern]) => [form, pattern] as const))(
@@ -2947,14 +2962,14 @@ describe('the agent-director refusal classes name the switch-over runbook', () =
     // Each refusal's facts live once, in its `###` entry; the list's line links it.
     test.each(REFUSAL_LABELS)('the `%s` line links its entry, which names the runbook section by its title', (label) => {
       expect(readmeItem(label)).toContain(`(#${headingSlug(code(label))})`)
-      expect(debugEntry(label)).toContain(PHASE1_RUNBOOK_SECTION_TITLE)
+      expect(debugEntry(label)).toContain(label === AD_BELOW_AGENT_DELIVERY_FLOOR ? AGENT_DELIVERY_RUNBOOK_SECTION_TITLE : PHASE1_RUNBOOK_SECTION_TITLE)
     })
 
     test.each(REFUSAL_LABELS.flatMap((label) => UPGRADE_FORMS.map(([form, pattern]) => [label, form, pattern] as const)))(
       'the `%s` line and its entry carry no %s',
       (label, _form, pattern) => {
         expect(readmeItem(label)).not.toMatch(pattern)
-        expect(debugEntry(label)).not.toMatch(pattern)
+        expect(label === AD_BELOW_AGENT_DELIVERY_FLOOR ? withoutAgentDeliveryDocReferences(debugEntry(label)) : debugEntry(label)).not.toMatch(pattern)
       },
     )
   })
@@ -4002,7 +4017,7 @@ describe(`the switch-over runbook, "${PHASE1_RUNBOOK_SECTION_TITLE}"`, () => {
       expect(first?.text).toBe(`${'#'.repeat(carrier.blockLevel)} ${REFUSAL_BLOCK_HEADING}`)
     })
 
-    test.each(overCarriers(REFUSAL_LABELS.map((label) => [label] as const)))('%s: the block names %s as a code span', (_name, label, read) => {
+    test.each(overCarriers(PHASE1_REFUSAL_LABELS.map((label) => [label] as const)))('%s: the block names %s as a code span', (_name, label, read) => {
       expect(flat(refusalBlock(read()))).toContain(code(label))
     })
 
@@ -6894,8 +6909,8 @@ const README_NOTICE_ROWS: readonly DocRow[] = [
     ci("CSCB's supported minimum"),
     ci('the version the fleet runs'),
   ]],
-  ['prerequisites: agent-director Phase 1 or later, installed system-wide', unitOf(USER_DOCS_NAME, PREREQUISITES_HEADING, '- [`agent-director`]'), [
-    ci(`\`agent-director\` ${PHASE1_FLOOR_VERSION} or later`),
+  ['prerequisites: agent-director Agent Delivery or later, installed system-wide', unitOf(USER_DOCS_NAME, PREREQUISITES_HEADING, '- [`agent-director`]'), [
+    ci(`\`agent-director\` ${AGENT_DELIVERY_FLOOR_VERSION} or later`),
     ci('installed system-wide'),
   ]],
   ['migration: this release and agent-director Phase 1 are installed, and rolled back, together; CSCB changes no agent-director code', unitOf(RUNBOOK_DOC, SWITCH_OVER_HEADING, 'This release requires'), [
@@ -7089,6 +7104,7 @@ const README_REVERTS: readonly [row: string, how: string, edit: (readme: string)
 
 /** The classes (`startup-errors.log`), each as `src/` exports it; README "Startup errors" lists each, and the debugging skill describes each. */
 const STARTUP_ERROR_CLASSES: readonly string[] = [
+  AD_BELOW_AGENT_DELIVERY_FLOOR,
   AD_BELOW_PHASE1_FLOOR,
   PERSONA_KILL_FAILED_LABEL,
   PERSONA_KILL_SURVIVOR_LABEL,
@@ -7110,6 +7126,7 @@ const CLI_TEARDOWN_SECTION_HEADING = `## ${code(CLI_COMMAND_STOP_BOTS)} or ${cod
 
 /** The debugging skill's section describing each class (file-local; an entry per class with its cause and fix). */
 const DEBUG_SKILL_CLASS_SECTIONS: Readonly<Record<string, HeadingMatch>> = {
+  [AD_BELOW_AGENT_DELIVERY_FLOOR]: classHeading(AD_BELOW_AGENT_DELIVERY_FLOOR),
   [AD_BELOW_PHASE1_FLOOR]: classHeading(AD_BELOW_PHASE1_FLOOR),
   [PERSONA_KILL_FAILED_LABEL]: '## A persona posts a Kill failed or Process outlived kill notice',
   [PERSONA_KILL_SURVIVOR_LABEL]: '## A persona posts a Kill failed or Process outlived kill notice',
@@ -7142,6 +7159,7 @@ const START_AGAIN = ci('start the server again')
  * and step 10 by its link, and says no "start the server again".
  */
 function readmeRefusalItemProblems(label: string, readme: string): string[] {
+  if (label === AD_BELOW_AGENT_DELIVERY_FLOOR) return agentDeliveryEntryProblems(readme)
   const line = readmeLabelItem(SKILL_STARTUP_ERRORS_HEADING, label, readme)
   const item = flat(requiredSection(readme, classHeading(label), REFERENCE_NAME))
   const entryLink = `(#${headingSlug(code(label))})`
@@ -7153,6 +7171,82 @@ function readmeRefusalItemProblems(label: string, readme: string): string[] {
     ...(headingAt(readme, headingSlug(REFUSAL_BLOCK_HEADING))?.title === REFUSAL_BLOCK_HEADING ? [] : [`no heading "${REFUSAL_BLOCK_HEADING}" for the link`]),
   ]
 }
+
+/** New floor remedies point to the joint install section; Phase 1 keeps its frozen runbook. */
+function agentDeliveryEntryProblems(text: string): string[] {
+  const range = sectionRange(text, classHeading(AD_BELOW_AGENT_DELIVERY_FLOOR))
+  if (!range) return ['missing Agent Delivery refusal entry']
+  const entry = flat(text.split('\n').slice(range.start, range.end).join('\n'))
+  const line = readmeLabelItem(SKILL_STARTUP_ERRORS_HEADING, AD_BELOW_AGENT_DELIVERY_FLOOR, text)
+  const link = docLink(DEBUG_SKILL_FILE, AGENT_DELIVERY_RUNBOOK_DOC, headingSlug(AGENT_DELIVERY_RUNBOOK_SECTION_TITLE))
+  return [
+    ...lacking(entry, [AGENT_DELIVERY_REQUIRED_PHRASE, AGENT_DELIVERY_INSTALL_INSTRUCTION, link, ci('runtime stop'), `(#${headingSlug(DEBUG_SKILL_RUNTIME_STOP_SECTION_TITLE)})`, ci('no Bot')]),
+    ...AGENT_DELIVERY_DOC_REFERENCES.flatMap(reference => entry.split(reference).length === 2 ? [] : [`expected exactly one joint install reference: ${reference}`]),
+    ...(line.includes(`(#${headingSlug(code(AD_BELOW_AGENT_DELIVERY_FLOOR))})`) ? [] : ['missing refusal-entry link']),
+    ...upgradeFormsIn(withoutAgentDeliveryDocReferences(entry)),
+    ...(START_AGAIN.test(entry) ? ['says "start the server again"'] : []),
+  ]
+}
+
+describe('Agent Delivery refusal documentation audit controls (Main Agent rulings 1 and 2)', () => {
+  const link = AGENT_DELIVERY_DOC_LINK
+  const entry = [
+    SKILL_STARTUP_ERRORS_HEADING,
+    `- ${code(AD_BELOW_AGENT_DELIVERY_FLOOR)} — [details](#${headingSlug(code(AD_BELOW_AGENT_DELIVERY_FLOOR))})`,
+    `## ${REFUSAL_SECTION_TITLE}`,
+    `### ${code(AD_BELOW_AGENT_DELIVERY_FLOOR)}`,
+    `${AGENT_DELIVERY_REQUIRED_PHRASE}. ${AGENT_DELIVERY_INSTALL_INSTRUCTION}`,
+    `${link}. A startup launches no Bot. For a runtime stop, see [runtime](#${headingSlug(DEBUG_SKILL_RUNTIME_STOP_SECTION_TITLE)}).`,
+    RUNTIME_STOP_HEADING, 'The older Phase 1 remedy.',
+  ].join('\n')
+
+  test('only the new class entry permits the exact named-section span, exactly once', () => {
+    expect(agentDeliveryEntryProblems(entry)).toEqual([])
+    expect(upgradeFormsIn(refusalSectionForUpgradeForms(entry))).toEqual([])
+    const elsewhere = entry.replace(RUNTIME_STOP_HEADING, `### ${code(AD_BELOW_PHASE1_FLOOR)}\nSee ${AGENT_DELIVERY_RUNBOOK_SPAN}.\n${RUNTIME_STOP_HEADING}`)
+    expect(upgradeFormsIn(refusalSectionForUpgradeForms(elsewhere))).toContain('upgrade wording')
+  })
+
+  test.each([
+    ['new class entry', () => requiredSection(operatorText(DEBUG_SKILL_FILE), classHeading(AD_BELOW_AGENT_DELIVERY_FLOOR), DEBUG_SKILL_FILE)],
+    ['runtime subsection quoting the new message', () => runtimeStopSection(operatorText(DEBUG_SKILL_FILE))],
+  ] as const)('%s: both exact reference forms occur once, so neither allowance is stale', (_name, read) => {
+    for (const reference of AGENT_DELIVERY_DOC_REFERENCES) expect(flat(read()).split(reference)).toHaveLength(2)
+  })
+
+  test('the exact Markdown link moved into an older class entry stays forbidden', () => {
+    const moved = entry.replace(link, '').replace(RUNTIME_STOP_HEADING, `### ${code(AD_BELOW_PHASE1_FLOOR)}\n${link}\n${RUNTIME_STOP_HEADING}`)
+    expect(agentDeliveryEntryProblems(moved)).not.toEqual([])
+    expect(upgradeFormsIn(refusalSectionForUpgradeForms(moved))).toContain('upgrade wording')
+  })
+
+  test.each([
+    ['advice outside the references', (text: string) => `${text} Upgrade agent-director and retry.`],
+    ['a changed link label', (text: string) => text.replace(link, link.replace(AGENT_DELIVERY_RUNBOOK_SECTION_TITLE, AGENT_DELIVERY_RUNBOOK_SECTION_TITLE.replace(/\S+$/, 'Changed')))],
+    ['a changed link anchor', (text: string) => text.replace(link, link.replace(headingSlug(AGENT_DELIVERY_RUNBOOK_SECTION_TITLE), headingSlug(AGENT_DELIVERY_RUNBOOK_SECTION_TITLE).replace(/[^-]+$/, 'changed')))],
+  ] as const)('runtime subsection: %s remains forbidden', (_name, mutate) => {
+    const runtime = runtimeStopSection(operatorText(DEBUG_SKILL_FILE))
+    const edited = mutate(runtime)
+    expect(edited).not.toBe(runtime)
+    const skill = `## ${REFUSAL_SECTION_TITLE}\n${RUNTIME_STOP_HEADING}\n${edited}`
+    expect(runtimeStopProblems(skill)).toContain('upgrade wording')
+  })
+
+  test.each([
+    ['missing class', (text: string) => text.replace(`### ${code(AD_BELOW_AGENT_DELIVERY_FLOOR)}`, '### Other')],
+    ['missing section link', (text: string) => text.replace(link, '')],
+    ['one word changed in the span', (text: string) => text.replace('per-Bot', 'per-Agent')],
+    ['upgrade advice outside the span', (text: string) => text.replace(RUNTIME_STOP_HEADING, `Upgrade agent-director and retry.\n${RUNTIME_STOP_HEADING}`)],
+    ['duplicate span', (text: string) => text.replace(RUNTIME_STOP_HEADING, `${AGENT_DELIVERY_RUNBOOK_SPAN}.\n${RUNTIME_STOP_HEADING}`)],
+    ['one word changed in the link label', (text: string) => text.replace(link, link.replace(AGENT_DELIVERY_RUNBOOK_SECTION_TITLE, AGENT_DELIVERY_RUNBOOK_SECTION_TITLE.replace(/\S+$/, 'Changed')))],
+    ['one word changed in the link anchor', (text: string) => text.replace(link, link.replace(headingSlug(AGENT_DELIVERY_RUNBOOK_SECTION_TITLE), headingSlug(AGENT_DELIVERY_RUNBOOK_SECTION_TITLE).replace(/[^-]+$/, 'changed')))],
+    ['duplicate Markdown reference', (text: string) => text.replace(link, link + link)],
+  ] as const)('%s is rejected', (_name, mutate) => {
+    const edited = mutate(entry)
+    expect(edited).not.toBe(entry)
+    expect(agentDeliveryEntryProblems(edited)).not.toEqual([])
+  })
+})
 
 /** README "Startup errors"' paragraph on a stop by the runtime re-check: its one unit opening "**Found while the server was running.**". */
 function readmeRuntimeParagraph(readme: string): string {
@@ -7195,8 +7289,10 @@ const RUNTIME_STOP_REMEDY_ROWS: readonly [element: string, required: readonly (s
     code('<path> version'),
     ci("as the workers' user in the bot server's launcher environment"),
   ]],
-  ['Phase 1 put back as the binary the server finds, with every agent and every long-running agent-director process stopped before and started after (HO C15; ADA question 9)', [
-    ci('put agent-director Phase 1 back as the binary the server finds'),
+  ['compatible binary for older Phase 1/client-minimum classes, with every agent and long-running process stopped around the change', [
+    ci('For the older Phase 1/client-minimum classes, restore a compatible binary or roll back'),
+    ci(`The serving binary must also meet this release's ${AGENT_DELIVERY_FLOOR_VERSION} Agent Delivery floor`),
+    ci('To restore the compatible agent-director binary the server finds'),
     ci(`every agent on the host and every long-running agent-director process (${code('agent-director serve')} included) is stopped before that binary change and started again after it`),
   ]],
   [`CSCB's own bots stopped by a human through "Operator actions" item ${vocab('stoppingSetItem')}, no command named (HO rev 27; hatch A3)`, [
@@ -7205,7 +7301,7 @@ const RUNTIME_STOP_REMEDY_ROWS: readonly [element: string, required: readonly (s
     `${vocab('operatorActions')} section of agent-director's README`,
     ci('names no command for it'),
   ]],
-  ['once the server finds Phase 1, CSCB is started', [ci('once the server finds Phase 1, start CSCB')]],
+  ['once the server finds a binary meeting both floors, CSCB is started', [ci('once the server finds a binary meeting both CSCB floors, start CSCB')]],
   [`or the rollback runbook, "${ROLLBACK_RUNBOOK_SECTION_TITLE}", which starts the previous CSCB`, [
     `["${ROLLBACK_RUNBOOK_SECTION_TITLE}"](../../${RUNBOOK_DOC}#${headingSlug(ROLLBACK_RUNBOOK_SECTION_TITLE)})`,
     ci('which starts the previous CSCB'),
@@ -7232,12 +7328,13 @@ function runtimeStopProblems(skill: string): string[] {
   return [
     ...RUNTIME_STOP_REMEDY_ROWS.flatMap(([element, required]) => lacking(text, required).map((item) => `${element}: ${item}`)),
     ...(COMMAND_V.test(text) ? ['names `command -v agent-director`'] : []),
-    ...upgradeFormsIn(withoutAllowedSpan(text, RUNTIME_STOP_REMEDY)),
+    ...upgradeFormsIn(withoutAgentDeliveryDocReferences(withoutAllowedSpan(text, RUNTIME_STOP_REMEDY))),
   ]
 }
 
 /** The debugging skill's refusal entries' Fix lines (the -gate note): the refusal block by title, step 10, no "start the server again". */
 function debugRefusalEntryProblems(label: string, skill: string): string[] {
+  if (label === AD_BELOW_AGENT_DELIVERY_FLOOR) return agentDeliveryEntryProblems(skill)
   const entry = flat(requiredSection(skill, classHeading(label), DEBUG_SKILL_FILE))
   return [
     ...lacking(entry, [`the block "${flat(REFUSAL_BLOCK_HEADING)}" of the ${RUNBOOK_DOC} section "${PHASE1_RUNBOOK_SECTION_TITLE}"`, ci("the runbook's step 10 starts the new server")]),
@@ -7312,11 +7409,13 @@ const DEBUG_SKILL_NOTICE_ROWS: readonly DocRow[] = [
     `["${REFUSAL_BLOCK_HEADING}"](../../${RUNBOOK_DOC}#${headingSlug(REFUSAL_BLOCK_HEADING)})`,
     ci('never starts the server on its own after a refusal'),
   ]],
-  [`the install check's below-floor note points to the switch-over runbook (hatch A3)`, (skill) =>
+  [`the install check's below-floor notes distinguish the Phase 1 runbook and Agent Delivery release`, (skill) =>
     textUnits(skill).filter((unit) => /\binstall[- ]check\b/i.test(unit) && /\bnote\b/i.test(unit)).join(' '), [
     /\binstall[- ]check\b/i,
     /\bnote\b/i,
     PHASE1_RUNBOOK_SECTION_TITLE,
+    code(AD_BELOW_AGENT_DELIVERY_FLOOR),
+    ci(AGENT_DELIVERY_FLOOR_VERSION),
   ]],
   [`the ${troubleshootingNoticeTitle('tmuxUnresponsiveOnsetText')()} check: the one-line read-pane, with its caveats under "Listing instances"`, sectionOf(DEBUG_SKILL_FILE, '## A persona posts a Not answering notice'), [
     READ_PANE_CHECK,
@@ -7780,7 +7879,7 @@ describe('the user docs describe the build', () => {
       expect(findTerms(USER_DOCS_NAME, edited, FORBIDDEN_OPERATOR_TERMS).map((hit) => hit.term)).toEqual(['find-missing --timeout'])
     })
 
-    test.each(REFUSAL_LABELS)('the `%s` item fails with "then start the server again" back', (label) => {
+    test.each(PHASE1_REFUSAL_LABELS)('the `%s` item fails with "then start the server again" back', (label) => {
       const text = readme()
       // Put the old ending back inside this class's entry alone.
       const range = sectionRange(text, classHeading(label))
@@ -7870,7 +7969,7 @@ describe('the debugging skill describes the build', () => {
   test(`the rollback link of "${RUNTIME_STOP_HEADING.slice('### '.length)}" resolves to ${RUNBOOK_DOC}'s "${ROLLBACK_HEADING}"`, () => {
     const links = markdownLinks(runtimeStopSection(skill())).filter((link) => link.path === `../../${RUNBOOK_DOC}`)
     expect(links.length).toBeGreaterThan(0)
-    expect(links.map((link) => headingAt(operatorText(RUNBOOK_DOC), link.anchor)?.text)).toEqual(links.map(() => ROLLBACK_HEADING))
+    expect(links.map((link) => headingAt(operatorText(RUNBOOK_DOC), link.anchor)?.text)).toEqual([`### ${AGENT_DELIVERY_RUNBOOK_SECTION_TITLE}`, ROLLBACK_HEADING])
   })
 
   describe('self-checks', () => {
@@ -7898,7 +7997,7 @@ describe('the debugging skill describes the build', () => {
       expect(runtimeStopProblems(fakeSkill)).toContain(problem)
     })
 
-    test.each(REFUSAL_LABELS)('the `%s` entry fails with its old fix back', (label) => {
+    test.each(PHASE1_REFUSAL_LABELS)('the `%s` entry fails with its old fix back', (label) => {
       const text = skill()
       const entryStart = text.indexOf(`### \`${label}\``)
       const fix = new RegExp(

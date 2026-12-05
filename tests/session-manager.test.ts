@@ -200,10 +200,10 @@ describe('Refused Bot service boundaries', () => {
     else h.script({ spawnError: errInvalidFlags('spawn') })
     const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
     const resolves: Array<object | undefined> = [], stops: number[] = []
-    const resolve = makeStubResolveSystemBinary({ calls: resolves, version: change === 'refused with global stop' ? DEV_PLACEHOLDER_VERSION : PHASE1_RC_VERSION })
+    const resolve = makeStubResolveSystemBinary({ calls: resolves, version: change === 'refused with global stop' ? DEV_PLACEHOLDER_VERSION : AGENT_DELIVERY_VERSION })
     installAdVersionRecheck({
       resolveSystemBinary: async () => { entered.resolve(); await release.promise; return resolve() },
-      baselineVersion: PHASE1_RC_VERSION, clock: h.clock,
+      baselineVersion: AGENT_DELIVERY_VERSION, clock: h.clock,
       recordStartupError: () => {}, stop: code => { stops.push(code) }, log: line => { h.errors.push(line) },
     })
     const reading = route === 'pane'
@@ -328,7 +328,6 @@ import {
   AD_VERSION_RECHECK_INTERVAL_MS,
   AD_VERSION_RECHECK_STOP_EXIT_CODE,
   installAdVersionRecheck,
-  PHASE1_FLOOR_VERSION,
   RECHECK_OUTCOME_COULD_NOT_RUN,
   RECHECK_OUTCOME_NOT_RUNNING,
   RECHECK_OUTCOME_PASS,
@@ -696,7 +695,7 @@ import {
   type StubClientOptions,
   type StubResolveSystemBinaryOutcome
 } from './test-helpers/agent-director-stub.ts'
-import { DEV_PLACEHOLDER_VERSION, PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { DEV_PLACEHOLDER_VERSION, AGENT_DELIVERY_VERSION, AGENT_DELIVERY_LATER_PATCH } from './test-helpers/agent-director-versions.ts'
 import { buildTempArchiveDb, messagesSince } from './test-helpers/archive-db.ts'
 import {
   CONFLICT_CASE_ROWS,
@@ -1815,7 +1814,7 @@ describe('collision ladder: ErrInvalidFlags on resume makes one version re-check
     stops = []
     installAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary({ calls: resolveCalls }),
-      baselineVersion: PHASE1_RC_VERSION,
+      baselineVersion: AGENT_DELIVERY_VERSION,
       recordStartupError: () => {},
       stop: (exitCode) => { stops.push(exitCode) },
       log: () => {},
@@ -1911,7 +1910,7 @@ describe('collision ladder: ErrInvalidFlags on resume makes one version re-check
     resetAdVersionRecheckForTests()
     installAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary({ calls: resolveCalls, outcomes: [outcome] }),
-      baselineVersion: PHASE1_RC_VERSION,
+      baselineVersion: AGENT_DELIVERY_VERSION,
       recordStartupError: () => {},
       stop: (exitCode) => { stops.push(exitCode) },
       log: () => {},
@@ -4526,7 +4525,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
         resetAdVersionRecheckForTests()
         installAdVersionRecheck({
           resolveSystemBinary: makeStubResolveSystemBinary({ calls: resolveCalls, outcomes: [outcome] }),
-          baselineVersion: PHASE1_RC_VERSION,
+          baselineVersion: AGENT_DELIVERY_VERSION,
           recordStartupError: () => {},
           stop: (exitCode) => { stops.push(exitCode) },
           log: () => {},
@@ -4544,7 +4543,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
       })
 
       test('the re-check passes → exactly one re-check, no stop; the row kept (no delete), counted kept with a failed kill, one orphan-cleanup entry naming the UNCLASSIFIED outcome and its re-check; nothing armed or reported', async () => {
-        installRecheck({ version: PHASE1_RC_VERSION })
+        installRecheck({ version: AGENT_DELIVERY_VERSION })
         const err = errInvalidFlags('kill')
 
         const r = await sweepOne('cscb_alpha_old', 'alpha', { killError: err })
@@ -11702,8 +11701,8 @@ function buildRecoveryCase(options?: RecoveryHarnessOptions): { h: RecoveryHarne
  * could not run; none when none runs.
  */
 const HOLDING_RECHECKS: ReadonlyArray<readonly [string, string, StubResolveSystemBinaryOutcome | undefined, string | undefined]> = [
-  ['passes with a version not seen before', RECHECK_OUTCOME_PASS, { version: PHASE1_FLOOR_VERSION }, PHASE1_FLOOR_VERSION],
-  ['cannot run', RECHECK_OUTCOME_COULD_NOT_RUN, { throws: errSystemInstallNotFound() }, PHASE1_RC_VERSION],
+  ['passes with a version not seen before', RECHECK_OUTCOME_PASS, { version: AGENT_DELIVERY_LATER_PATCH }, AGENT_DELIVERY_LATER_PATCH],
+  ['cannot run', RECHECK_OUTCOME_COULD_NOT_RUN, { throws: errSystemInstallNotFound() }, AGENT_DELIVERY_VERSION],
   ['is not running (none installed)', RECHECK_OUTCOME_NOT_RUNNING, undefined, undefined],
 ]
 
@@ -15809,7 +15808,7 @@ describe('the collision ladder\'s action on a prompt row (launchOnPromptRow): on
     resetAdVersionRecheckForTests()
     installAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary({ outcomes: [{ version: DEV_PLACEHOLDER_VERSION }] }),
-      baselineVersion: PHASE1_RC_VERSION,
+      baselineVersion: AGENT_DELIVERY_VERSION,
       recordStartupError: () => {},
       stop: (exitCode) => { stops.push(exitCode) },
       log: () => {},
@@ -17282,7 +17281,7 @@ describe('reconnectMcpWithCause makes one send-keys and decides its answer by cl
   function installRecheck(outcome?: StubResolveSystemBinaryOutcome): void {
     installAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary({ calls: resolveCalls, ...(outcome === undefined ? {} : { outcomes: [outcome] }) }),
-      baselineVersion: PHASE1_RC_VERSION,
+      baselineVersion: AGENT_DELIVERY_VERSION,
       recordStartupError: () => {},
       stop: (exitCode) => { stops.push(exitCode) },
       log: () => {},
@@ -17853,7 +17852,7 @@ describe('the ladder\'s waiting and working branches map the reconnect\'s answer
     const stops: number[] = []
     installAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary({ outcomes: [{ version: DEV_PLACEHOLDER_VERSION }] }),
-      baselineVersion: PHASE1_RC_VERSION,
+      baselineVersion: AGENT_DELIVERY_VERSION,
       recordStartupError: () => {},
       stop: (exitCode) => { stops.push(exitCode) },
       log: () => {},
@@ -21099,15 +21098,15 @@ describe('end to end: a forced reuse getting ErrInvalidFlags with a passing bina
     recoveryAfterEach()
   })
 
-  /** A passing version other than the baseline (`PHASE1_RC_VERSION`): the floor itself. */
-  const NEW_VERSION = PHASE1_FLOOR_VERSION
+  /** A passing patch after the modern baseline (`AGENT_DELIVERY_VERSION`). */
+  const NEW_VERSION = AGENT_DELIVERY_LATER_PATCH
 
   test('a cwd mismatch on a finished row forces a reuse; held with one alert; several backoff waits and re-check intervals at the same version make no call for P; the version changes and the next re-check retries P once, at that clock time, by one reuse, and P comes up; a second ErrInvalidFlags begins a new hold with one new alert', async () => {
     const { h, p, b } = buildRecoveryCase()
-    const rc = h.versionRecheck({ version: PHASE1_RC_VERSION })
+    const rc = h.versionRecheck({ version: AGENT_DELIVERY_VERSION })
     await holdThroughReuse(h, p)
     expect(rc.resolves).toHaveLength(1)
-    expect(h.invalidFlagsHold.beganUnder(p)).toBe(PHASE1_RC_VERSION)
+    expect(h.invalidFlagsHold.beganUnder(p)).toBe(AGENT_DELIVERY_VERSION)
     expect(h.episodeNotices).toEqual([holdAlert(p)])
     const held = personaCallCounts(h, p)
 
@@ -21133,7 +21132,7 @@ describe('end to end: a forced reuse getting ErrInvalidFlags with a passing bina
     expect(h.attempts).toEqual([])
     expect(h.reuseSpawns().slice(reusesBefore)).toEqual([reuseSpawnOf(h, p)])
     expect(h.episodeNotices).toEqual([holdAlert(p)])
-    expect(h.lines.filter((line) => line === invalidFlagsHoldEndLine(p, PHASE1_RC_VERSION, NEW_VERSION))).toHaveLength(1)
+    expect(h.lines.filter((line) => line === invalidFlagsHoldEndLine(p, AGENT_DELIVERY_VERSION, NEW_VERSION))).toHaveLength(1)
 
     // A new ErrInvalidFlags after that: a new hold, under the version now seen, with one new alert.
     await holdThroughReuse(h, p)
@@ -21185,7 +21184,7 @@ describe('only a reuse holds; a plain spawn\'s and a resume\'s ErrInvalidFlags h
   // row: the resume's ErrInvalidFlags keeps the re-check, then UNCLASSIFIED.
   test('the ladder\'s resume answering ErrInvalidFlags with a passing re-check: exactly one re-check, refused and reported to P\'s unclassified-error episode; P is not held and nothing is posted', async () => {
     const { h, p } = buildRecoveryCase()
-    const rc = h.versionRecheck({ version: PHASE1_RC_VERSION })
+    const rc = h.versionRecheck({ version: AGENT_DELIVERY_VERSION })
     h.script({ ...collided(h, harnessPersona(h, p), { state: LIVENESS_DEAD_ROW_ENDED }), resumeError: errInvalidFlags('resume') })
     const order = recordCallOrder(h)
 
@@ -23477,7 +23476,7 @@ describe('the abort kill of CSCB\'s own stuck launch (abortKillOwnStuckLaunch) a
   // that decides the server stops answers stopped (the abort not used).
   test('ErrInvalidFlags whose one re-check passes: try-later as UNCLASSIFIED after one try; no alert, nothing latched, no stop asked', async () => {
     const { h, p } = buildRecoveryCase()
-    const { resolves, stops } = h.recheckAnswers(PHASE1_RC_VERSION)
+    const { resolves, stops } = h.recheckAnswers(AGENT_DELIVERY_VERSION)
     const err = errInvalidFlags('kill')
     h.script({ killError: err })
 
@@ -25073,7 +25072,7 @@ describe('production delivery error effects', () => {
 
   test.each((['key', 'get', 'read-pane'] as const).flatMap(site => [false, true].map(stop => ({ site, stop }))))('$site InvalidFlags rechecks once, stop=$stop', async ({ site, stop }) => {
     const { h, p, b } = buildRecoveryCase()
-    const recheck = h.recheckAnswers(stop ? DEV_PLACEHOLDER_VERSION : PHASE1_RC_VERSION)
+    const recheck = h.recheckAnswers(stop ? DEV_PLACEHOLDER_VERSION : AGENT_DELIVERY_VERSION)
     const error = errInvalidFlags(site === 'key' ? 'send-keys' : site)
     if (site === 'key') await handleDeliveryKeyError(p, error, harnessRow(h, personaOf(h.config, p), { state: 'waiting' }))
     else await handleDeliveryReadError(p, error, site)
@@ -25385,7 +25384,7 @@ describe('CI round 3: create-timeout recovery uses the first retry past B', () =
 
 // Covered reconnect keeps unsupported clients on the notice-only path.
 import { errSpawnNotPausable as errConditionalPause } from './test-helpers/agent-director-stub.ts'
-import { CI_AD_RUNTIME_VERSION, COVERED_AD_VERSION } from './test-helpers/agent-director-versions.ts'
+import { PRE_AGENT_DELIVERY_AD_VERSION, COVERED_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { createDeliveryAdScope } from '../src/delivery-ad-scope.ts'
 import { registerSession, unregisterSession } from '../src/registry.ts'
 import { makeTransport as reconnectTransport, makeSessionServer as reconnectServer } from './test-helpers/persona-routing-harness.ts'
@@ -25413,7 +25412,7 @@ describe('covered production reconnect and compatibility fallback', () => {
   test('b.6hj server adapter does not rearm an unsupported covered pause', async () => {
     const { h, p } = buildRecoveryCase()
     life = createDeliveryLifecycle({ clock: h.clock }); setDeliveryLifecycle(life)
-    h.script({ getResult: harnessRow(h, harnessPersona(h, p), { state: 'waiting', busy_send: 'covered' }), statusResult: cannedStatusResult({ state: 'waiting' }) })
+    h.script({ binaryVersion: PRE_AGENT_DELIVERY_AD_VERSION, getResult: harnessRow(h, harnessPersona(h, p), { state: 'waiting', busy_send: 'covered' }), statusResult: cannedStatusResult({ state: 'waiting' }) })
     life.defer(p)
     expect(await _buildReconnectSessionAdapter(key => harnessPersona(h, key))(p)).toBe('transient')
     expect(life.deferred(p)).toBeUndefined()
@@ -25427,7 +25426,7 @@ describe('covered production reconnect and compatibility fallback', () => {
     h.script({ binaryVersion: capable ? undefined : COVERED_AD_VERSION })
     let paused = false, pauses = 0, resumes = 0
     const scoped = makeStubClient({
-      binaryVersion: capable ? COVERED_AD_VERSION : CI_AD_RUNTIME_VERSION,
+      binaryVersion: capable ? COVERED_AD_VERSION : PRE_AGENT_DELIVERY_AD_VERSION,
       getFn: () => ({ ...row, state: paused ? 'ended' : 'waiting' }),
       pauseFn: () => { paused = true; pauses++; return {} },
       resumeFn: () => { resumes++; return { instance_id: row.instance_id } },
@@ -25523,7 +25522,7 @@ describe('covered production reconnect and compatibility fallback', () => {
     life.defer(p)
     expect(h.clock.pendingCount()).toBeGreaterThan(0)
     const row = harnessRow(h, harnessPersona(h, p), { state: 'waiting', busy_send: 'covered' })
-    h.script({ getResult: row })
+    h.script({ binaryVersion: PRE_AGENT_DELIVERY_AD_VERSION, getResult: row })
     const first = reconnectMcpWithCause(p, WAITING_READ)
     await h.clock.flush()
     try { expect(h.stub.calls.sendKeysCalls).toEqual([]) }

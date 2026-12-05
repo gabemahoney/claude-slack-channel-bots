@@ -15,7 +15,6 @@ import {
   LAUNCH_TIMEOUT_FORM_TMUX_UNRESPONSIVE
 } from '../src/ad-error-class.ts'
 import { adAlertThresholdMs, adAlertThresholdMsInEffect, adGraceMsInEffect, DEFAULT_AD_SETTINGS_IN_EFFECT } from '../src/ad-settings.ts'
-import { PHASE1_FLOOR_VERSION } from '../src/ad-version-gate.ts'
 import { ERR_SCHEMA_MISMATCH_NAME, ErrCwdNotFound } from '../src/agent-director-errors.ts'
 import { _resetBackoffState, getFailureCount, isAtCap, recordFailure } from '../src/backoff.ts'
 import { KILL_OUTCOME_NOT_KILLED } from '../src/checked-kill.ts'
@@ -284,7 +283,7 @@ import {
   unavailableForms,
   type CannedResponse
 } from './test-helpers/agent-director-stub.ts'
-import { PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { AGENT_DELIVERY_VERSION, AGENT_DELIVERY_LATER_PATCH } from './test-helpers/agent-director-versions.ts'
 import {
   conflictForPersona,
   conflictNoticeForPersona,
@@ -8105,7 +8104,7 @@ describe('unavailable retry: the ErrInvalidFlags hold stops the timer, no retry 
     const h = (harness = makeRecoveryHarness(RETRY_TIMER_ONLY))
     expect([h.config.session_restart_delay, h.config.health_check_interval]).toEqual([0, 0])
     const [key, other] = h.keys as [string, string]
-    const rc = h.versionRecheck({ version: PHASE1_RC_VERSION })
+    const rc = h.versionRecheck({ version: AGENT_DELIVERY_VERSION })
     modelRow(h, UNAVAILABLE_RETRY_ROW_ABSENT)
     const refusal = errCallTimeout('spawn')
     h.script({ spawnError: refusal })
@@ -8220,7 +8219,7 @@ describe('unavailable retry: the ErrInvalidFlags hold stops the timer, no retry 
   test('retried at once after a hold set by a retry\'s reuse: the version change\'s retry does not go through P\'s stopped timer: no timer attempt and no second stop; the only arm is the launch\'s pending-only watch', async () => {
     const h = (harness = makeRecoveryHarness(RETRY_TIMER_ONLY))
     const [key] = h.keys as [string]
-    const rc = h.versionRecheck({ version: PHASE1_RC_VERSION })
+    const rc = h.versionRecheck({ version: AGENT_DELIVERY_VERSION })
     modelRow(h, UNAVAILABLE_RETRY_ROW_ABSENT)
     h.script({ spawnError: errCallTimeout('spawn') })
     expect(await h.launch(key)).toEqual({ key, action: SPAWN_ACTION_RETRYING })
@@ -8229,7 +8228,7 @@ describe('unavailable retry: the ErrInvalidFlags hold stops the timer, no retry 
     expectStoppedByHold(h, key)
     const attempts = h.attempts.length
 
-    rc.answer({ version: PHASE1_FLOOR_VERSION })
+    rc.answer({ version: AGENT_DELIVERY_LATER_PATCH })
     h.script({ ...collided(h, personaOf(h, key), { cwd: h.home, state: LIVENESS_DEAD_ROW_ENDED }), spawnError: undefined })
     await h.advance(rc.nextDueAt()! - h.clock.now())
     await h.settle()

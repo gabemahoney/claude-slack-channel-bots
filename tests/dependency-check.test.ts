@@ -67,6 +67,7 @@ import {
   checkErrorCatalog,
   DEFAULT_STATE_DB_PATH,
   REFUSAL_KIND_BELOW_PHASE1_FLOOR,
+  REFUSAL_KIND_BELOW_AGENT_DELIVERY_FLOOR,
   REFUSAL_KIND_CLIENT_TOO_OLD,
   REFUSAL_KIND_OTHER,
   REQUIRED_ERR_NAMES,
@@ -88,6 +89,7 @@ import {
 } from '../src/config.ts'
 import {
   AD_BELOW_PHASE1_FLOOR,
+  AD_BELOW_AGENT_DELIVERY_FLOOR,
   AD_SHIM_CATALOG_INCOMPLETE,
   AD_SYSTEM_INSTALL_NOT_FOUND,
   AD_SYSTEM_INSTALL_TOO_OLD,
@@ -96,7 +98,7 @@ import {
   PUBLISHING_HOST_BLOCK_POINTER,
   RUNBOOK_SECTION_POINTER,
 } from '../src/install-check.ts'
-import { PHASE1_FLOOR_VERSION, PHASE1_RUNBOOK_SECTION_TITLE, PUBLISHING_HOST_BLOCK_HEADING, RUNTIME_RECHECK_PHRASE } from '../src/ad-version-gate.ts'
+import { buildBelowAgentDeliveryFloorMessage, PHASE1_FLOOR_VERSION, PHASE1_RUNBOOK_SECTION_TITLE, PUBLISHING_HOST_BLOCK_HEADING, RUNTIME_RECHECK_PHRASE } from '../src/ad-version-gate.ts'
 import { renderInstallSkillInstructions } from '../src/install-skill-pointer.ts'
 import { recordStartupError } from '../src/startup-errors.ts'
 import {
@@ -117,9 +119,13 @@ import {
   DEV_UNPARSEABLE_VERSION,
   OLD_AD_VERSION,
   PHASE1_RC_VERSION,
+  AGENT_DELIVERY_VERSION,
+  AGENT_DELIVERY_LATER_PATCH,
+  PRE_AGENT_DELIVERY_AD_VERSION,
 } from './test-helpers/agent-director-versions.ts'
 import { STALE_VERSION, UNREACHABLE_REASONS } from './test-helpers/install-check-fixtures.ts'
 import { flat } from './test-helpers/markdown.ts'
+import { withoutAgentDeliveryRunbookSpan } from './test-helpers/ad-version-entries.ts'
 import { INSTALL_OR_REMOVAL_FORMS, UPGRADE_FORMS } from './test-helpers/upgrade-forms.ts'
 
 // ---------------------------------------------------------------------------
@@ -181,7 +187,7 @@ const ALLOWED_SPANS: ReadonlyArray<[reason: string, span: RegExp]> = [
 
 /** The release after the floor's minor, built from the floor constant. */
 const LATER_RELEASE = (() => {
-  const [major, minor] = PHASE1_FLOOR_VERSION.split('.').map(Number)
+  const [major, minor] = AGENT_DELIVERY_VERSION.split('.').map(Number)
   return `${major}.${minor + 1}.0`
 })()
 
@@ -362,7 +368,7 @@ describe('happy path', () => {
     })
     expect(outcome.ok).toBe(true)
     if (outcome.ok) {
-      expect(outcome.adVersion).toBe(PHASE1_RC_VERSION)
+      expect(outcome.adVersion).toBe(AGENT_DELIVERY_VERSION)
     }
   })
 
@@ -622,7 +628,7 @@ describe('API surface probes', () => {
     })
     expect(outcome.ok).toBe(true)
     if (outcome.ok) {
-      expect(outcome.adVersion).toBe(PHASE1_RC_VERSION)
+      expect(outcome.adVersion).toBe(AGENT_DELIVERY_VERSION)
     }
   })
 
@@ -1156,11 +1162,11 @@ describe('Phase 1 floor in runStartupGate', () => {
     }
   })
 
-  test('DEFENSIVE injected floor RC passes CSCB comparison and adVersion equals it', async () => {
-    const outcome = await runStartupGate(makePassingGateDeps({ createClient: clientAt(PHASE1_RC_VERSION) }))
+  test('Agent Delivery floor passes CSCB comparison and adVersion equals it', async () => {
+    const outcome = await runStartupGate(makePassingGateDeps({ createClient: clientAt(AGENT_DELIVERY_VERSION) }))
     expect(outcome.ok).toBe(true)
     if (outcome.ok) {
-      expect(outcome.adVersion).toBe(PHASE1_RC_VERSION)
+      expect(outcome.adVersion).toBe(AGENT_DELIVERY_VERSION)
     }
   })
 
@@ -1312,6 +1318,7 @@ describe('every message the gate builds names no upgrade, re-install, install or
   const SWEEP: ReadonlyArray<[name: string, overrides: Partial<StartupGateDeps>]> = [
     ...OTHER_FAILURE_BRANCHES,
     [AD_BELOW_PHASE1_FLOOR, { createClient: clientAt(DEV_PLACEHOLDER_VERSION) }],
+    [AD_BELOW_AGENT_DELIVERY_FLOOR, { createClient: clientAt(PRE_AGENT_DELIVERY_AD_VERSION) }],
     [AD_SYSTEM_INSTALL_TOO_OLD, { createClient: makeStubCreateClient({ error: errSystemInstallTooOld(STALE_VERSION, CLIENT_MIN_VERSION) }) }],
     ...UNREACHABLE_REASONS.map((reason): [string, Partial<StartupGateDeps>] => [
       `${AD_SYSTEM_INSTALL_UNREACHABLE} ${reason}`,
@@ -1323,7 +1330,8 @@ describe('every message the gate builds names no upgrade, re-install, install or
     const outcome = await runStartupGate(makePassingGateDeps(overrides))
     expect(outcome.ok).toBe(false)
     if (!outcome.ok) {
-      const text = withoutAllowedSpans(outcome.message)
+      const stripped = withoutAllowedSpans(outcome.message)
+      const text = outcome.classLabel === AD_BELOW_AGENT_DELIVERY_FLOOR ? withoutAgentDeliveryRunbookSpan(stripped) : stripped
       const hits = [...UPGRADE_FORMS, ...INSTALL_OR_REMOVAL_FORMS].filter(([, pattern]) => pattern.test(text)).map(([label]) => label)
       expect(hits).toEqual([])
       expect(text).not.toContain('@latest')
@@ -1371,7 +1379,7 @@ describe('skipPhase1Floor option', () => {
     resetClientForTests()
   })
 
-  test.each([DEV_PLACEHOLDER_VERSION])('with the option set, %s passes', async (version) => {
+  test.each([DEV_PLACEHOLDER_VERSION, PRE_AGENT_DELIVERY_AD_VERSION])('with the option set, %s passes', async (version) => {
     const outcome = await runStartupGate(makePassingGateDeps({ createClient: clientAt(version) }), { skipPhase1Floor: true })
     expect(outcome.ok).toBe(true)
     if (outcome.ok) {
@@ -1489,9 +1497,9 @@ describe('runAgentDirectorStartupGate', () => {
     expect(exits[0]).not.toBe(0)
   })
 
-  test('PHASE1_RC_VERSION → no record, no exit', async () => {
-    const result = await runAgentDirectorStartupGate(makePassingGateDeps({ createClient: clientAt(PHASE1_RC_VERSION), ...capture }))
-    expect(result.adVersion).toBe(PHASE1_RC_VERSION)
+  test('Agent Delivery floor → no record, no exit', async () => {
+    const result = await runAgentDirectorStartupGate(makePassingGateDeps({ createClient: clientAt(AGENT_DELIVERY_VERSION), ...capture }))
+    expect(result.adVersion).toBe(AGENT_DELIVERY_VERSION)
     expect(records).toEqual([])
     expect(exits).toEqual([])
   })
@@ -1678,7 +1686,7 @@ describe('buildPersonaClient and buildPersonaClientOrExit', () => {
       personaDeps(makeStubCreateClient({ client: persona.client, calls })),
     )
     expect(result.client).toBe(persona.client)
-    expect(result.adVersion).toBe(PHASE1_RC_VERSION)
+    expect(result.adVersion).toBe(AGENT_DELIVERY_VERSION)
     expect(calls.map((c) => c.callTimeoutMs)).toEqual([MIN_AGENT_DIRECTOR_CALL_TIMEOUT_MS])
     expect(getClient() as unknown).toBe(persona.client)
     expect(gate.closes()).toBe(1)
@@ -1753,5 +1761,91 @@ describe('delivery client factory', () => {
     await closing
     expect(await refused).toEqual(new Error('Delivery clients are closed'))
     expect(closed).toEqual([stub.client])
+  })
+})
+
+describe('Agent Delivery floor at startup and serving client construction', () => {
+  afterEach(() => resetClientForTests())
+
+  test.each([AGENT_DELIVERY_VERSION, AGENT_DELIVERY_LATER_PATCH])('%s: startup probes and serving replacement pass both floors', async version => {
+    const gate = makeCloseCountingStubClient({ binaryVersion: version })
+    const probes: string[] = []
+    const result = await runStartupGate(makePassingGateDeps({
+      createClient: makeStubCreateClient({ client: gate.client }),
+      probeGetPermission: () => { probes.push('api'); return true },
+      statSync: () => { probes.push('store'); return defaultStat() },
+    }))
+    expect(result).toEqual({ ok: true, client: gate.client, adVersion: version })
+    expect(probes).toEqual(['api', 'store'])
+    const serving = makeCloseCountingStubClient({ binaryVersion: version })
+    expect(await buildPersonaClientOrExit(DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS, {
+      createClient: makeStubCreateClient({ client: serving.client }),
+    })).toEqual({ client: serving.client, adVersion: version })
+    expect(getClient() as unknown).toBe(serving.client)
+    expect(gate.closes()).toBe(1)
+    expect(serving.closes()).toBe(0)
+  })
+
+  test.each(['startup', 'persona', 'persona-or-exit'] as const)('%s: ordinary below-floor candidate closes once, prior stays installed, no API/store/Bot work follows', async site => {
+    const prior = makeCloseCountingStubClient()
+    await runStartupGate(makePassingGateDeps({ createClient: makeStubCreateClient({ client: prior.client }) }))
+    const rejected = makeCloseCountingStubClient({ binaryVersion: PRE_AGENT_DELIVERY_AD_VERSION })
+    const calls: string[] = [], records: Array<[string, string]> = [], exits: number[] = []
+    const deps = makePassingGateDeps({
+      createClient: makeStubCreateClient({ client: rejected.client }),
+      closeClient: client => { expect(client).toBe(rejected.client); rejected.client.close() },
+      probeGetPermission: () => { calls.push('api'); return true },
+      probeErrorCatalog: () => { calls.push('catalog'); return { ok: true } },
+      probeDecideArgv: async () => { calls.push('argv'); return { ok: true } },
+      statSync: () => { calls.push('store'); return defaultStat() },
+      recordStartupError: (label, message) => { records.push([label, message]) },
+      exit: code => { exits.push(code); throw new Error('floor-exit') },
+    })
+    const message = buildBelowAgentDeliveryFloorMessage({ foundVersion: PRE_AGENT_DELIVERY_AD_VERSION, binaryPath: rejected.client.binaryPath })
+    if (site === 'persona-or-exit') {
+      await expect(buildPersonaClientOrExit(DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS, deps)).rejects.toThrow('floor-exit')
+      expect(records).toEqual([[AD_BELOW_AGENT_DELIVERY_FLOOR, message]])
+      expect(exits).toEqual([1])
+    } else {
+      const result = site === 'startup' ? await runStartupGate(deps) : await buildPersonaClient(DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS, deps)
+      expect(result).toEqual({ ok: false, phase: 'version', classLabel: AD_BELOW_AGENT_DELIVERY_FLOOR, refusalKind: REFUSAL_KIND_BELOW_AGENT_DELIVERY_FLOOR, message })
+      expect(records).toEqual([])
+      expect(exits).toEqual([])
+    }
+    expect(calls).toEqual([])
+    expect(getClient() as unknown).toBe(prior.client)
+    expect([rejected.closes(), prior.closes()]).toEqual([1, 0])
+  })
+
+  test('floor exemption still enforces ownership on an ordinary Agent Delivery-below-floor client', async () => {
+    const result = await runStartupGate(makePassingGateDeps({
+      createClient: clientAt(PRE_AGENT_DELIVERY_AD_VERSION), statSync: () => ({ uid: 2000 }), geteuid: () => 1000,
+    }), { skipPhase1Floor: true })
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect([result.classLabel, result.refusalKind]).toEqual(['ad-same-user', REFUSAL_KIND_OTHER])
+  })
+
+  test('lazy client constructed after a successful peer is floor-checked; refused key retries without replacing or closing peers', async () => {
+    const prior = makeCloseCountingStubClient()
+    await runStartupGate(makePassingGateDeps({ createClient: makeStubCreateClient({ client: prior.client }) }))
+    const first = makeCloseCountingStubClient({ binaryVersion: AGENT_DELIVERY_VERSION })
+    const rejected = makeCloseCountingStubClient({ binaryVersion: PRE_AGENT_DELIVERY_AD_VERSION })
+    const retried = makeCloseCountingStubClient({ binaryVersion: AGENT_DELIVERY_LATER_PATCH })
+    const clients = [first, rejected, retried], calls: RecordedClientOptions = []
+    const factory = createDeliveryClientFactory(DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS, {
+      createClient: async opts => { calls.push(opts); return clients[calls.length - 1]!.client },
+      closeClient: client => { (client as StubClient).close() },
+    })
+    try {
+      expect(await factory.clientFor('A') as unknown).toBe(first.client)
+      await expect(factory.clientFor('B')).rejects.toThrow(buildBelowAgentDeliveryFloorMessage({ foundVersion: PRE_AGENT_DELIVERY_AD_VERSION, binaryPath: rejected.client.binaryPath }))
+      expect(await factory.clientFor('A') as unknown).toBe(first.client)
+      expect([first.closes(), rejected.closes(), prior.closes()]).toEqual([0, 1, 0])
+      expect(await factory.clientFor('B') as unknown).toBe(retried.client)
+      expect(calls.map(c => c.callTimeoutMs)).toEqual(Array(3).fill(DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS))
+      expect(getClient() as unknown).toBe(prior.client)
+    } finally { await factory.close() }
+    expect(clients.map(c => c.closes())).toEqual([1, 1, 1])
+    expect(prior.closes()).toBe(0)
   })
 })

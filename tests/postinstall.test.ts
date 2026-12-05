@@ -63,6 +63,7 @@ import {
   INSTALL_CHECK_PHASE1_NOTE_PHRASE,
   PHASE1_RUNBOOK_SECTION_TITLE,
   buildInstallCheckPhase1Note,
+  buildAgentDeliveryHostNote,
 } from '../src/ad-version-gate.ts'
 import {
   AD_SYSTEM_INSTALL_NOT_FOUND,
@@ -75,7 +76,8 @@ import { describeThrownValue } from '../src/persona-connection-errors.ts'
 import {
   DEV_PLACEHOLDER_VERSION,
   OLD_AD_VERSION,
-  PHASE1_RC_VERSION,
+  AGENT_DELIVERY_VERSION,
+  PRE_AGENT_DELIVERY_AD_VERSION,
 } from './test-helpers/agent-director-versions.ts'
 import { cannedFailureResult, cannedSuccessResult } from './test-helpers/install-check-fixtures.ts'
 import { UPGRADE_FORMS } from './test-helpers/upgrade-forms.ts'
@@ -1011,16 +1013,27 @@ describe('runAgentDirectorPostinstallProbe', () => {
     }
   }
 
-  test('a success at or above the Phase 1 floor: resolves to undefined, runs the check once and logs the OK line only', async () => {
+  test('a success at or above both floors: resolves to undefined, runs the check once and logs the OK line only', async () => {
     const result = cannedSuccessResult()
     expect(result.note).toBeUndefined()
 
     await expect(runAgentDirectorPostinstallProbe({ runInstallCheck: checkReturning(result) })).resolves.toBeUndefined()
 
     expect(checkCalls).toBe(1)
-    expect(logLines).toEqual([`postinstall: agent-director ${PHASE1_RC_VERSION} OK`])
+    expect(logLines).toEqual([`postinstall: agent-director ${AGENT_DELIVERY_VERSION} OK`])
     expect(warnLines).toEqual([])
     expectNoUpgradeAdvice()
+  })
+
+  test('ordinary pre-Agent-Delivery success forwards the exact joint-install note once and remains nonfatal', async () => {
+    const result = cannedSuccessResult({ binaryVersion: PRE_AGENT_DELIVERY_AD_VERSION })
+    const note = buildAgentDeliveryHostNote({ foundVersion: PRE_AGENT_DELIVERY_AD_VERSION, binaryPath: result.binaryPath })
+    expect(result.note).toBe(note)
+    await expect(runAgentDirectorPostinstallProbe({ runInstallCheck: checkReturning(result) })).resolves.toBeUndefined()
+    expect(checkCalls).toBe(1)
+    expect(logLines).toEqual([`postinstall: agent-director ${PRE_AGENT_DELIVERY_AD_VERSION} OK`, `postinstall: note: ${note}`])
+    expect(warnLines).toEqual([])
+    expectNoUpgradeAdvice(note)
   })
 
   test.each([

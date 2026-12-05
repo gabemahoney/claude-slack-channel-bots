@@ -122,7 +122,7 @@ import {
   makeStubResolveSystemBinary,
   type StubResolveSystemBinaryOutcome,
 } from './test-helpers/agent-director-stub.ts'
-import { PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { AGENT_DELIVERY_VERSION } from './test-helpers/agent-director-versions.ts'
 import { createFakeClock, type FakeClock } from './test-helpers/fake-clock.ts'
 import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { makeDeferredWebApiCall, makeStubSlack, openedDm, type StubSlack } from './test-helpers/slack-stub.ts'
@@ -2321,7 +2321,7 @@ describe('handlePermissionClick — decide ErrInvalidFlags version re-check', ()
     const clock = createFakeClock()
     const installed = installAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary({ calls, outcomes }),
-      baselineVersion: PHASE1_RC_VERSION,
+      baselineVersion: AGENT_DELIVERY_VERSION,
       recordStartupError: (classLabel) => { startupErrors.push(classLabel) },
       stop: (code) => { stops.push(code) },
       log: (line) => { recheckLogs.push(line) },

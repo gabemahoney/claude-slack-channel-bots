@@ -249,7 +249,7 @@ import {
   type StubClient,
   type StubResolveSystemBinaryOutcome
 } from './test-helpers/agent-director-stub.ts'
-import { OLD_AD_VERSION, PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { OLD_AD_VERSION, AGENT_DELIVERY_VERSION } from './test-helpers/agent-director-versions.ts'
 import {
   NO_LAUNCH_START_FORMS,
   NO_LAUNCH_START_FORM_NAMES,
@@ -4451,7 +4451,7 @@ describe('_buildKillSessionAdapter: the checked kill\'s outcome', () => {
       resetAdVersionRecheckForTests()
       installAdVersionRecheck({
         resolveSystemBinary: makeStubResolveSystemBinary({ calls: resolveCalls, outcomes: [outcome] }),
-        baselineVersion: PHASE1_RC_VERSION,
+        baselineVersion: AGENT_DELIVERY_VERSION,
         recordStartupError: () => {},
         stop: (exitCode) => { stops.push(exitCode) },
         log: () => {},
@@ -4469,7 +4469,7 @@ describe('_buildKillSessionAdapter: the checked kill\'s outcome', () => {
     })
 
     test('the re-check passes → exactly one re-check and no stop; the UNCLASSIFIED non-success (from STATE, recheck pass); the timer armed once with the UNCLASSIFIED cause; reported once; nothing latched, no status read', async () => {
-      installRecheck({ version: PHASE1_RC_VERSION })
+      installRecheck({ version: AGENT_DELIVERY_VERSION })
       const err = errInvalidFlags('kill')
       install(err)
 

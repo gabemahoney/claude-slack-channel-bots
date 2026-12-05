@@ -219,7 +219,7 @@ import {
   type ConflictOptions,
   type StubResolveSystemBinaryOutcome,
 } from './test-helpers/agent-director-stub.ts'
-import { OLD_AD_VERSION, PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { OLD_AD_VERSION, AGENT_DELIVERY_VERSION } from './test-helpers/agent-director-versions.ts'
 import {
   BOT_TOKEN_PREFIX,
   LEAK_SENTINEL,
@@ -2172,7 +2172,7 @@ describe('describeAdFailureForLog', () => {
 // The ErrInvalidFlags step
 // ---------------------------------------------------------------------------
 
-const PASS: AdVersionRecheckTriggerAnswer = { kind: RECHECK_OUTCOME_PASS, version: PHASE1_RC_VERSION, binaryPath: STUB_RESOLVE_DEFAULT_PATH }
+const PASS: AdVersionRecheckTriggerAnswer = { kind: RECHECK_OUTCOME_PASS, version: AGENT_DELIVERY_VERSION, binaryPath: STUB_RESOLVE_DEFAULT_PATH }
 const STOP: AdVersionRecheckTriggerAnswer = { kind: RECHECK_OUTCOME_STOP, classLabel: AD_BELOW_PHASE1_FLOOR, message: 'refused' }
 const COULD_NOT_RUN: AdVersionRecheckTriggerAnswer = { kind: RECHECK_OUTCOME_COULD_NOT_RUN, description: 'the binary could not be resolved' }
 const NOT_RUNNING: AdVersionRecheckTriggerAnswer = { kind: RECHECK_OUTCOME_NOT_RUNNING }
@@ -2201,7 +2201,7 @@ function installStubRecheck(outcomes?: readonly StubResolveSystemBinaryOutcome[]
   const stops: number[] = []
   installAdVersionRecheck({
     resolveSystemBinary: makeStubResolveSystemBinary(outcomes ? { calls: resolveCalls, outcomes } : { calls: resolveCalls }),
-    baselineVersion: PHASE1_RC_VERSION,
+    baselineVersion: AGENT_DELIVERY_VERSION,
     recordStartupError: () => {},
     stop: (code) => { stops.push(code) },
     log: () => {},
@@ -2246,7 +2246,7 @@ describe('classifyWithInvalidFlagsRecheck', () => {
   })
 
   test.each([
-    ['passes', [{ version: PHASE1_RC_VERSION }], RECHECK_OUTCOME_PASS, 0],
+    ['passes', [{ version: AGENT_DELIVERY_VERSION }], RECHECK_OUTCOME_PASS, 0],
     ['stops', [{ version: OLD_AD_VERSION }], RECHECK_OUTCOME_STOP, 1],
   ] as const)('through E3\'s installed re-check, which %s: one resolve, then UNCLASSIFIED', async (_label, outcomes, kind, stopCount) => {
     const rig = installStubRecheck(outcomes)

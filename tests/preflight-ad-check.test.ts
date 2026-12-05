@@ -46,6 +46,8 @@ import {
 import {
   buildPhase1HostNote,
   PHASE1_HOST_NOTE_PHRASE,
+  buildAgentDeliveryHostNote,
+  meetsPhase1Floor,
   PHASE1_RUNBOOK_SECTION_TITLE,
   PUBLISHING_HOST_BLOCK_HEADING,
 } from '../src/ad-version-gate.ts'
@@ -61,11 +63,15 @@ import {
 } from './test-helpers/agent-director-stub.ts'
 import {
   CLIENT_MIN_VERSION,
+  PRE_AGENT_DELIVERY_AD_VERSION,
+  AGENT_DELIVERY_VERSION,
+  AGENT_DELIVERY_LATER_PATCH,
   DEV_PLACEHOLDER_VERSION,
   DEV_UNPARSEABLE_VERSION,
   OLD_AD_VERSION,
   PHASE1_RC_VERSION,
 } from './test-helpers/agent-director-versions.ts'
+import { withoutAgentDeliveryRunbookSpan } from './test-helpers/ad-version-entries.ts'
 import { cannedFailureResult, STALE_VERSION } from './test-helpers/install-check-fixtures.ts'
 import { flat, requiredSection, splitFences } from './test-helpers/markdown.ts'
 import { headerEntries, shellCode, shellHeader, type HeaderEntry } from './test-helpers/shell-header.ts'
@@ -143,8 +149,9 @@ function installOrRemovalHits(line: string): string[] {
 /** No stdout or stderr line advises an upgrade, a re-install or an install, names package.json or removes a file. */
 function expectNoAdvice(run: AdVersionCheckRun): void {
   for (const line of [...run.stdout, ...run.stderr]) {
-    expect(forbiddenHits(line)).toEqual([])
-    expect(installOrRemovalHits(line)).toEqual([])
+    const text = line.startsWith(`${SR25_NOTE_PREFIX}: `) && line.includes("Agent Delivery floor:") ? withoutAgentDeliveryRunbookSpan(line) : line
+    expect(forbiddenHits(text)).toEqual([])
+    expect(installOrRemovalHits(text)).toEqual([])
   }
 }
 
@@ -168,7 +175,10 @@ function expectFailure(run: AdVersionCheckRun, named: readonly string[]): void {
 
 describe('scripts/ad-version-check.ts', () => {
   test.each([
-    ['the released client minimum passes with no note', CLIENT_MIN_VERSION, false],
+    ['the released client minimum passes with the Agent Delivery note', CLIENT_MIN_VERSION, true],
+    ['ordinary below Agent Delivery passes with its note', PRE_AGENT_DELIVERY_AD_VERSION, true],
+    ['the exact frozen RC stamp passes without a note', AGENT_DELIVERY_VERSION, false],
+    ['above Agent Delivery passes without a note', AGENT_DELIVERY_LATER_PATCH, false],
     ["the client's development sentinel passes with the note", DEV_PLACEHOLDER_VERSION, true],
   ])('%s', async (_name, version, noted) => {
     const { run, calls } = await runCheck({ version })
@@ -177,9 +187,9 @@ describe('scripts/ad-version-check.ts', () => {
     expect(run.stdout[0]!.startsWith(`${SR25_PREFIX}: `)).toBe(true)
     expect(run.stdout[0]).toContain(version)
     expect(run.stdout[0]).toContain(STUB_RESOLVE_DEFAULT_PATH)
-    const note = buildPhase1HostNote({ foundVersion: version, binaryPath: STUB_RESOLVE_DEFAULT_PATH })
+    const note = (meetsPhase1Floor(version) ? buildAgentDeliveryHostNote : buildPhase1HostNote)({ foundVersion: version, binaryPath: STUB_RESOLVE_DEFAULT_PATH })
     expect(run.stderr).toEqual(noted ? [`${SR25_NOTE_PREFIX}: ${note}`] : [])
-    if (noted) {
+    if (noted && !meetsPhase1Floor(version)) {
       expect(note).toContain(PHASE1_RUNBOOK_SECTION_TITLE)
       expect(note).toContain(PHASE1_HOST_NOTE_PHRASE)
     }
