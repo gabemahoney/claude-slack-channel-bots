@@ -1,7 +1,8 @@
 import { noticePost } from './test-helpers/server-post.ts'
 import type { RecoveryStubVerb } from './test-helpers/recovery-harness.ts'
 import { CLEAR_LATCH_ROUTE, handleClearLatch } from '../src/clear-latch.ts'
-import { latchClearRestartResetFailedLine, sweepDeadTmuxChannel, type LatchClearSequenceAnswer } from '../src/session-manager.ts'
+import { killPersonaInstance, latchClearRestartResetFailedLine, reconnectMcpWithCause, setPersonaEligibilityQuery, sweepDeadTmuxChannel, type LatchClearSequenceAnswer } from '../src/session-manager.ts'
+import { refusedPersona } from './test-helpers/persona-config.ts'
 import { MCP_SERVER_NAME } from '../src/config.ts'
 import { buildStartAgentArgs } from '../src/agent-director-template.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
@@ -2476,6 +2477,30 @@ const NOT_CONFIGURED_ENTRIES: ReadonlyArray<readonly [string, LatchEntryRun, () 
     () => UNUSABLE_NAME_CASE_ROWS.find((row) => row.site === 'read-pane')!,
   ],
 ]
+
+describe('CR1-1: Refused Bot service fences are independent of latch configuration', () => {
+  const routes: ReadonlyArray<readonly [string, (key: string) => Promise<unknown>]> = [
+    ['get', key => readPersonaOwnRow(key, { site: 'refused configuration test', what: 'get' })],
+    ['status', key => readPersonaOwnRowStatus(key, { site: 'refused configuration test', what: 'status' })],
+    ['pane', key => readPersonaOwnPane(key, { nLines: PROBE_PANE_READ_LINES, lastRead: latchRowStateRead('waiting'), site: 'refused configuration test' })],
+    ['attempt kill', key => killPersonaInstance(key, { context: 'attempt' })],
+    ['reconnect', key => reconnectMcpWithCause(key, latchRowStateRead('waiting'))],
+  ]
+  const cases = routes.flatMap(([route, run]) => (['answered configuration', 'throwing configuration', 'throwing eligibility'] as const)
+    .map(query => ({ route, run, query })))
+
+  test.each(cases)('$route makes no AD call with $query', async ({ run, query }) => {
+    const h = makeRecoveryHarness()
+    harnesses.push(h)
+    const key = h.keys[0]!
+    h.script({ getResult: personaRow(h, key, { state: 'waiting' }) })
+    h.config.personas[0] = refusedPersona(personaOf(h, key))
+    if (query === 'throwing configuration') setConfiguredPersonaQuery(() => { throw new Error('latch configuration unavailable') })
+    if (query === 'throwing eligibility') setPersonaEligibilityQuery(() => { throw new Error('service eligibility unavailable') })
+    await run(key)
+    expect(personaCallCounts(h, key)).toEqual({})
+  })
+})
 
 describe('a CONFLICT or an UNUSABLE NAME met for a persona no longer in the applied configuration sets no latch, posts nothing and writes no startup-errors entry, with one line naming the persona, the case and the refused operation; a configured persona beside it latches (recovery harness)', () => {
   const CASES = NOT_CONFIGURED_ENTRIES.flatMap(([entry, run, conflictRow, unusableRow]) => [

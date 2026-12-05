@@ -1591,7 +1591,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   // configured while it is in the live applied set, so a note on a persona's
   // own row latches it and a key outside the set, or removed from it, does not.
   setConfiguredPersonaQuery((key) => applied.has(key) && config.personas.some(persona => persona.key === key))
-  setPersonaEligibilityQuery((key) => appliedPersona(key) !== undefined)
+  setPersonaEligibilityQuery((require('../../src/session-manager.ts') as typeof import('../../src/session-manager.ts')).personaServiceEligibility((key) => appliedPersona(key) !== undefined, (key) => applied.has(key) && config.personas.some(persona => persona.key === key)))
   // As main installs it, right after the configured-persona query: any key's own row read live other than pending while the store
   // has the key recorded with its mark set clears its entry.
   setRetiredKeyStore(retiredKeys)

@@ -4121,7 +4121,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       // as configured while the run's applied configuration holds it, read at
       // each call, so a note on a configured persona's own row latches it.
       setConfiguredPersonaQuery((key) => serverConfig()?.personas.some(p => p.key === key) ?? false)
-      setPersonaEligibilityQuery((key) => getAppliedPersona(key) !== undefined)
+      setPersonaEligibilityQuery((require('../../src/session-manager.ts') as typeof import('../../src/session-manager.ts')).personaServiceEligibility((key) => getAppliedPersona(key) !== undefined, (key) => serverConfig()?.personas.some(p => p.key === key) ?? false))
       // As main() installs it right after the configured-persona query
       // the run's one retired-key store,
       // the controller's, so a launch reads the keys apply step 1 records, a

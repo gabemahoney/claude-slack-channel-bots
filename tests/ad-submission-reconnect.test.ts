@@ -14,7 +14,8 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine } from '../src/ad-input
 import { submissionUnconfirmedFactsOf } from '../src/ad-error-class.ts'
 import { errTmuxUnresponsive } from './test-helpers/agent-director-stub.ts'
 import { makeQueue } from './test-helpers/delivery-queue.ts'
-import ts from 'typescript'
+import { createInputHoldLoader } from '../src/server.ts'
+import { balancedAfter, callArguments, callsOf, indicesOf, mainBody, objectProperties, onlyCallArguments, stripComments } from './test-helpers/source-audit.ts'
 
 const cleanups: Array<() => void | Promise<void>> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
@@ -205,6 +206,34 @@ describe('reconnect durable B ruling', () => {
     expect(f.h.stub.calls.killCalls).toEqual([])
   })
 
+  test('main wires exactly one production input-hold loader into startup and later input preparation', () => {
+    const source = stripComments(readFileSync(new URL('../src/server.ts', import.meta.url), 'utf8'))
+    const main = source.slice(...mainBody(source))
+    expect(indicesOf(/\bconst\s+prepareInputHold\s*=\s*createInputHoldLoader\s*\(/g, main)).toHaveLength(1)
+    expect(objectProperties(onlyCallArguments(main, 'createInputHoldLoader'))).toEqual(new Map([
+      ['getAppliedPersona', 'getAppliedPersona'], ['inputHolds', 'inputHolds'], ['deliveryQueue', 'deliveryQueue!'],
+      ['deliveryLifecycle', 'deliveryLifecycle'], ['noticeEpisodes', 'noticeEpisodes'],
+    ]))
+    const loaderArguments = (code: string) => callsOf(code, 'prepareInputHold').map(at => callArguments(code, at).replace(/\s+/g, ''))
+    const startupBodies = indicesOf(/\bfor\s*\(/g, main).map(at => balancedAfter(main, at, '(', ')'))
+      .filter(([from, to]) => main.slice(from, to).replace(/\s+/g, '') === 'constpersonaofpersonaConfig.personas.filter(isSupportedPersona)')
+      .map(([, to]) => {
+        const tail = main.slice(to + 1).trimStart()
+        return tail.startsWith('{') ? tail.slice(...balancedAfter(tail, 0, '{', '}'))
+          : tail.slice(0, balancedAfter(tail, 0, '(', ')')[1] + 1)
+      }).filter(body => callsOf(body, 'prepareInputHold').length > 0)
+    expect(startupBodies).toHaveLength(1)
+    expect(loaderArguments(startupBodies[0]!)).toEqual(['persona.key'])
+    expect(loaderArguments(main)).toEqual(['persona.key', 'key'])
+    expect(objectProperties(onlyCallArguments(main, 'setSubmissionInputServices')).get('prepare')).toBe('prepareInputHold')
+    const clientFor = objectProperties(onlyCallArguments(main, 'createDeliveryEngines')).get('clientFor')!
+    const arrowAt = clientFor.indexOf('=>')
+    expect(clientFor.slice(0, arrowAt).replace(/\s+/g, '')).toMatch(/^(?:key|\(key\))$/)
+    const clientBody = clientFor.slice(...balancedAfter(clientFor, arrowAt + 2, '{', '}'))
+    expect(loaderArguments(clientBody)).toEqual(['key'])
+    expect(callsOf(clientBody, 'prepareInputHold')[0]).toBe(clientBody.search(/\S/))
+  })
+
   test.each(['text', 'enter'] as const)('test-18 restart between generic %s refusals removes only the old intent at actual startup', async step => {
     const f = await persistent(step)
     const steps: string[] = [], write = f.disk.io.write
@@ -225,23 +254,20 @@ describe('reconnect durable B ruling', () => {
     const holds = await f.reload()
     const queue = await makeQueue(f.h.stateDir)
     cleanups.push(() => queue.stop())
-    // Execute main's actual startup closure; do not reproduce its intent rule.
-    const source = readFileSync(new URL('../src/server.ts', import.meta.url), 'utf8')
-    const tree = ts.createSourceFile('server.ts', source, ts.ScriptTarget.Latest, true)
-    const main = tree.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'main') as ts.FunctionDeclaration
-    const declarations = main.body!.statements.filter(ts.isVariableStatement).flatMap(node => [...node.declarationList.declarations])
-      .filter(node => node.name.getText(tree) === 'loadInputHold')
-    expect(declarations).toHaveLength(1)
-    // Older source has no delivered-hold helper in this closure. Resolve only
-    // its actual dependencies so the same regression runs on ceb15c72 too.
-    const clearDeliveredInputHold = declarations[0]!.initializer!.getText(tree).includes('clearDeliveredInputHold')
-      ? (await import('../src/ad-input-custody.ts')).clearDeliveredInputHold : undefined
-    const js = ts.transpileModule(`const callback = (${declarations[0]!.initializer!.getText(tree)});`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText
-    const bindings = { loadedInputKeys: new Set<string>(), inputHolds: holds, deliveryQueue: queue, deliveryLifecycle: f.life(), clearDeliveredInputHold,
-      getAppliedPersona: () => personaOf(f.h, f.key), buildAdInputHoldNotice,
+    // Exercise the production factory wired into main above. Older revisions
+    // such as ceb15c72 predate that export and cannot run this factory test.
+    let eligible = false
+    const load = createInputHoldLoader({ inputHolds: holds, deliveryQueue: queue, deliveryLifecycle: f.life(),
+      getAppliedPersona: key => eligible ? personaOf(f.h, key) : undefined,
       noticeEpisodes: { begin: (key: string, episode: 'ad-input-unconfirmed') => f.h.episodes.begin(key, episode), post: (key: string, episode: 'ad-input-unconfirmed', text: string) => f.h.episodes.post(key, episode, text) },
-    }
-    const load = new Function(...Object.keys(bindings), `${js}\nreturn callback;`)(...Object.values(bindings)) as (key: string) => void
+    })
+    const before = holds.get(f.key)
+    load(f.key)
+    expect(holds.get(f.key)).toEqual(before)
+    expect(f.disk.fresh().load(f.key)).toEqual(before)
+    expect(f.life().inputHeld(f.key)).toBe(false)
+    expect(f.h.episodeNotices).toEqual([])
+    eligible = true
     load(f.key)
     expect(holds.get(f.key)).toEqual({ kind: 'clear' })
     expect(existsSync(holds.path(f.key))).toBe(false)

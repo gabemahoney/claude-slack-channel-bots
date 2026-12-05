@@ -4,6 +4,32 @@ import { OLD_LIFE_HOLD_CAUSE_APPLY_STEP_1 } from '../src/retired-keys.ts'
 import { OLD_LIFE_WAIT_SITE } from '../src/old-life-wait.ts'
 import * as personaService from '../src/session-manager.ts'
 
+describe('persona service eligibility composition', () => {
+  test.each([
+    { label: 'supported', supported: true, configured: true, expected: true },
+    { label: 'supported without configured identity', supported: true, configured: false, expected: true },
+    { label: 'refused', supported: false, configured: true, expected: false },
+    { label: 'removed', supported: false, configured: false, expected: true },
+    { label: 'supported short-circuits a throwing configured source', supported: true, configured: 'throws', expected: true },
+    { label: 'throwing supported source', supported: 'throws', configured: true, expected: 'throws' },
+    { label: 'unsupported with throwing configured source', supported: false, configured: 'throws', expected: 'throws' },
+  ] as const)('$label', ({ supported, configured, expected }) => {
+    const failure = new Error('service source unavailable'), calls: string[] = []
+    const query = personaService.personaServiceEligibility(key => {
+      calls.push(`supported:${key}`)
+      if (supported === 'throws') throw failure
+      return supported
+    }, key => {
+      calls.push(`configured:${key}`)
+      if (configured === 'throws') throw failure
+      return configured
+    })
+    if (expected === 'throws') expect(() => query('P')).toThrow(failure)
+    else expect(query('P')).toBe(expected)
+    expect(calls).toEqual(supported === true || supported === 'throws' ? ['supported:P'] : ['supported:P', 'configured:P'])
+  })
+})
+
 describe('Refused Bot service boundaries', () => {
   afterEach(recoveryAfterEach)
   const routes: Array<[string, (h: RecoveryHarness, p: string, stale: Persona) => Promise<unknown>]> = [

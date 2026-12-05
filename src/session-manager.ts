@@ -1930,21 +1930,31 @@ export type ConfiguredPersonaQuery = (key: string) => boolean
  *   - the CONFLICT and UNUSABLE NAME latch entries (`latchEntryConfigured`)
  *     latch as for a configured persona, so the latch's own behaviour is
  *     unchanged where no configuration is applied.
+ * This query establishes identity for those rules only, never service
+ * eligibility; the independent service query below owns that answer.
  */
 let configuredPersonaQuery: ConfiguredPersonaQuery | undefined
+
+/** Supported applied personas and removed keys may be served; configured Refused Bots may not. */
 let personaEligibilityQuery: ((key: string) => boolean) | undefined
 
+/** Compose service eligibility independently of the latch-entry configured-persona query. */
+export function personaServiceEligibility(
+  supported: (key: string) => boolean,
+  configured: (key: string) => boolean,
+): (key: string) => boolean {
+  return key => supported(key) || !configured(key)
+}
+
+/** Install the complete service answer; an absent query permits service, and a throwing query fails closed. */
 export function setPersonaEligibilityQuery(query: ((key: string) => boolean) | undefined): void {
   personaEligibilityQuery = query
   setOutageEligibilityQuery(query === undefined ? undefined : personaEligibleNow)
 }
 
-/** Refusal gates configured declarations; removed identities keep their existing recovery/teardown rules. */
+/** Read only service eligibility; latch identity queries cannot authorize service. */
 function personaEligibleNow(key: string): boolean {
-  try {
-    if (personaEligibilityQuery?.(key) ?? true) return true
-    return configuredPersonaQuery?.(key) === false
-  } catch { return false }
+  try { return personaEligibilityQuery?.(key) ?? true } catch { return false }
 }
 
 /** Install the configured-persona query (production: `main()`), or remove it with undefined. */

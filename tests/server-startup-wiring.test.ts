@@ -4922,12 +4922,15 @@ describe('main() installs the configured-persona query over the live applied con
     expect(indicesOf(new RegExp(`\\b${QUERY_RESET}\\b`, 'g'), SERVER_CODE)).toEqual([])
   })
 
-  test('configured membership stays inclusive while the separate service query uses the supported lookup', () => {
+  test('configured membership stays inclusive while the separate service query composes supported and configured lookups', () => {
     const args = onlyCallArgs(QUERY_INSTALL)
     expect(args).toHaveLength(1)
     // The parameter's name is free; its type annotation is optional.
     expect(args[0]).toBe('key => personaConfig?.personas.some(persona => persona.key === key) ?? false')
-    expect(onlyCallArgs('setPersonaEligibilityQuery')).toEqual(['key => getAppliedPersona(key) !== undefined'])
+    expect(onlyCallArgs('setPersonaEligibilityQuery')).toEqual(['personaServiceEligibility(key => getAppliedPersona(key) !== undefined, key => personaConfig?.personas.some(persona => persona.key === key) ?? false)'])
+    for (const name of ['setPersonaEligibilityQuery', 'personaServiceEligibility']) {
+      expect(importSource(SERVER_CODE, name)).toBe('./session-manager.ts')
+    }
     // getAppliedPersona reads the holder at call time (pinned in tests/reload-wiring.test.ts).
     declaredOnce('getAppliedPersona')
     expect(importSource(SERVER_CODE, 'getAppliedPersona')).toBeUndefined()

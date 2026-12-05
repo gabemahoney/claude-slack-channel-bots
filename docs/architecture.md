@@ -212,7 +212,11 @@ The classifier CLI passes the persona key and complete server log through transc
 
 The complete `ConfiguredPersona` list serves identity/collision/protection checks and injected intake; service lookups return supported `Persona` entries only. `createPersonaUpPredicate` rechecks the live declaration, and `decideSessionAdmission` matches against every configured root but admits only supported/up personas. A stale up outcome or client cannot bypass refusal.
 
-`setPersonaEligibilityQuery` installs the session-manager boundary and the composed outage query (`setOutageEligibilityQuery`). A configured refused key blocks persona-specific AD service and maintenance; an absent key keeps ordinary removal/teardown/recovery handling. Success, error continuations, version-recheck awaits and late Slack callbacks recheck eligibility before effects; skipped work records no success/failure, latch, notice or retry.
+`main()` installs `personaServiceEligibility` through `setPersonaEligibilityQuery`, composing the supported `getAppliedPersona` lookup with complete live configured identity from `personaConfig.personas`: supported keys are eligible, configured unsupported (Refused) keys are fenced, and removed or absent keys keep ordinary removal/teardown/recovery handling. The installer also supplies this boundary to outage handling (`setOutageEligibilityQuery`).
+
+`personaEligibleNow` reads only that service query. With no service query installed, service is permitted; if the installed query throws, service is refused. The independent configured-persona query used for latch identity cannot authorize service, even when it throws.
+
+Success, error continuations, version-recheck awaits and late Slack callbacks recheck eligibility before effects; skipped work records no success/failure, latch, notice or retry.
 
 `server.ts` wires the reload controller’s recovered shared authority to routing, tools, membership and Thread Memory; `createChannelDeliveryStore` is a projection, with no independent load or persistence. `subscribeThreadView` publishes stamp changes to Thread Memory and own-post owners before ordinary subscribers, recovers deferred queue joins synchronously and then schedules hold resolution. Consumers read current projections at call time. [Shared channels and membership](#shared-channels-and-membership) describes ownership and publication.
 

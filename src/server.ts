@@ -155,6 +155,7 @@ import {
   setConfigDirUnresolvableHook,
   setConfiguredPersonaQuery,
   setPersonaEligibilityQuery,
+  personaServiceEligibility,
   setConflictLatch,
   setInvalidFlagsHold,
   setLiveRowSequenceRegistry,
@@ -3322,7 +3323,7 @@ export async function main(): Promise<void> {
   const start = reload.resolveStart()
   if (start.kind === 'refused') process.exit(1)
   personaConfig = start.config
-  setPersonaEligibilityQuery(key => getAppliedPersona(key) !== undefined)
+  setPersonaEligibilityQuery(personaServiceEligibility(key => getAppliedPersona(key) !== undefined, key => personaConfig?.personas.some(persona => persona.key === key) ?? false))
   reportRefusedPersonas(personaConfig.personas, line => console.error(line), recordStartupError)
   threadMemory.readAtStart()
   await threadMemorySeal.loadAtStart(threadMemory.journalFacts())
