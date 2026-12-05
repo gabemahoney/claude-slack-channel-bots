@@ -355,6 +355,8 @@ export interface PersonaConnectionManagerDeps {
   log: PersonaDiagnosticLogger
   /** Dry run: no credentials, no Slack call, every persona up with a placeholder identity. */
   dryRun: boolean
+  /** Current applied service eligibility, including around asynchronous attempts. */
+  isEligible?(key: string): boolean
   /** Receives every status change. */
   onStatus?: PersonaStatusListener
   /** Slack client factory; defaults to `PRODUCTION_SLACK_CLIENT_FACTORY`. */
@@ -616,6 +618,23 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
   /** The Run Bot Identities: bot user IDs only, shared by every persona, never removed. */
   const runBotIdentities = new Set<string>()
 
+  function isEligible(key: string): boolean {
+    try { return deps.isEligible?.(key) ?? true } catch { return false }
+  }
+
+  function canServe(entry: PersonaEntry): boolean {
+    return !entry.stopped && isEligible(entry.persona.key)
+  }
+
+  /** A revoked attempt may only close its own candidate. */
+  function attemptContinues(entry: PersonaEntry, attempt: Attempt): boolean {
+    if (attempt.settled) return false
+    if (canServe(entry)) return true
+    attempt.finish({ kind: 'cancelled' })
+    if (attempt.binding) void retire(attempt.binding, true)
+    return false
+  }
+
   // -------------------------------------------------------------------------
   // Logging and callbacks (a throwing logger or listener never breaks supervision)
   // -------------------------------------------------------------------------
@@ -634,6 +653,7 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
   }
 
   function setStatus(entry: PersonaEntry, status: PersonaConnectionStatus): void {
+    if (status.state !== 'stopped' && !canServe(entry)) return
     entry.status = status
     const listener = deps.onStatus
     if (listener === undefined) return
@@ -700,7 +720,7 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
   ): Promise<void> {
     // A persona marked broken (a refused Web API call) gets no
     // delivery, even from a pending reconnect's socket, until a swap.
-    if (binding.retired || entry.stopped || entry.status.state === 'broken') return
+    if (binding.retired || !canServe(entry) || entry.status.state === 'broken') return
     try {
       await onEvent(entry.persona.key, eventName, payload, provenanceOf(entry, binding))
     } catch (err) {
@@ -709,7 +729,7 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
   }
 
   function provenanceOf(entry: PersonaEntry, binding: SocketBinding): PersonaEventProvenance {
-    const current = () => entries.get(entry.persona.key) === entry && !entry.stopped &&
+    const current = () => entries.get(entry.persona.key) === entry && canServe(entry) &&
       entry.incarnation === deps.incarnationFor?.(entry.persona.key) &&
       !binding.retired && !binding.disconnected && entry.socket === binding && entry.status.state === 'up'
     return Object.freeze({ key: entry.persona.key, connectionId: binding.connectionId, incarnation: entry.incarnation, identity: binding.identity, applied: current(), candidate: binding.candidate && entry.socket !== binding, isCurrent: current })
@@ -718,7 +738,7 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
   /** A `disconnected` on one of the persona's clients. Only a drop of the live, up connection reopens. */
   function onDisconnected(entry: PersonaEntry, binding: SocketBinding): void {
     binding.disconnected = true
-    if (binding.retired || entry.stopped || entry.socket !== binding || entry.attempt !== undefined) return
+    if (binding.retired || !canServe(entry) || entry.socket !== binding || entry.attempt !== undefined) return
     void retire(binding, false)
     entry.socket = undefined
     entry.tracker.record({ kind: 'connection-lost' })
@@ -741,6 +761,7 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
     slot: AttemptSlot,
     tokens: PersonaSlackTokens | undefined,
   ): Promise<AttemptResult> {
+    if (!canServe(entry)) return Promise.resolve({ kind: 'cancelled' })
     return new Promise<AttemptResult>(resolve => {
       const attempt: Attempt = {
         settled: false,
@@ -757,6 +778,7 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
       slot.attempt = attempt
       performAttempt(entry, attempt, phase, tokens).catch(err => {
         // performAttempt catches every Slack failure itself; this is a backstop.
+        if (!attemptContinues(entry, attempt)) return
         attempt.finish({ kind: 'failed', outcome: classifySlackValidationError(err, 'socket-mode') })
       })
     })
@@ -768,15 +790,15 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
     phase: AttemptPhase,
     tokens: PersonaSlackTokens | undefined,
   ): Promise<void> {
-    if (tokens === undefined || entry.stopped) {
+    if (tokens === undefined || !attemptContinues(entry, attempt)) {
       attempt.finish({ kind: 'cancelled' })
       return
     }
     let identity = entry.identity
     let web: WebClient | undefined
     if (phase !== 'reopen') {
-      const validated = await validate(attempt, tokens)
-      if (attempt.settled) return // abandoned at the 10 s bound, or cancelled
+      const validated = await validate(entry, attempt, tokens)
+      if (!attemptContinues(entry, attempt)) return // cancelled, timed out, or no longer eligible
       clearStartTimer(attempt)
       if (validated.kind !== 'up') {
         // A refused bots.info is an auth failure: its membership-origin repair stays bounded.
@@ -817,8 +839,9 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
    * call is abandoned: whatever it settles to later is caught and ignored.
    * Never throws.
    */
-  async function validate(attempt: Attempt, tokens: PersonaSlackTokens): Promise<SlackUpOutcome | SlackValidationFailure> {
+  async function validate(entry: PersonaEntry, attempt: Attempt, tokens: PersonaSlackTokens): Promise<SlackUpOutcome | SlackValidationFailure> {
     armAttemptBound(attempt, SLACK_AUTH_TEST_TIMEOUT_MS, () => {
+      if (!attemptContinues(entry, attempt)) return
       attempt.finish({ kind: 'failed', outcome: classifySlackValidationError(new SlackAuthTestTimeoutError(), 'auth.test') })
     })
     let client: PersonaValidationClient
@@ -829,7 +852,7 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
     } catch (err) {
       return classifySlackValidationError(err, 'auth.test')
     }
-    if (attempt.settled || outcome.kind !== 'up' || !outcome.identity.teamId || outcome.identity.appId || !client.bots) return outcome
+    if (!attemptContinues(entry, attempt) || outcome.kind !== 'up' || !outcome.identity.teamId || outcome.identity.appId || !client.bots) return outcome
     return supplementInstallation(client.bots, outcome)
   }
 
@@ -869,6 +892,7 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
     identity: SlackBotIdentity,
     web: WebClient | undefined,
   ): Promise<void> {
+    if (!attemptContinues(entry, attempt)) return
     let binding: SocketBinding
     try {
       binding = bindSocket(entry, factory.createSocketClient(socketModeClientOptions(tokens.appToken, entry.persona, log, slackApiUrl)), identity, phase === 'reconnect')
@@ -877,25 +901,27 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
       return
     }
     attempt.binding = binding
+    if (!attemptContinues(entry, attempt)) return
     // The WebSocket phase began: its 10 s start now.
     const restartBound = (): void => {
-      if (!attempt.settled && !binding.retired) armStartTimer(attempt, binding)
+      if (!binding.retired && attemptContinues(entry, attempt)) armStartTimer(entry, attempt, binding)
     }
     listen(binding, 'authenticated', restartBound)
     listen(binding, 'connecting', restartBound)
-    armStartTimer(attempt, binding)
+    armStartTimer(entry, attempt, binding)
 
     try {
       await binding.client.start()
     } catch (err) {
-      if (attempt.settled) return // abandoned or cancelled: the late rejection is caught and ignored
+      if (!attemptContinues(entry, attempt)) return // revoked or cancelled late completion
       void retire(binding, false)
       attempt.finish({ kind: 'failed', outcome: classifySlackValidationError(err, 'socket-mode') })
       return
     }
-    if (attempt.settled) {
-      // Opened after being abandoned or cancelled: never this persona's connection.
-      void retire(binding, true)
+    const settledBeforeOpen = attempt.settled
+    if (!attemptContinues(entry, attempt)) {
+      // A socket may finish opening after its earlier cancellation closed it.
+      if (settledBeforeOpen || !binding.retired) void retire(binding, true)
       return
     }
     if (binding.disconnected) {
@@ -904,12 +930,12 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
       attempt.finish({ kind: 'failed', outcome: classifySlackValidationError(undefined, 'socket-mode') })
       return
     }
-    if (phase !== 'reconnect') entry.socket = binding
     attempt.finish({ kind: 'up', identity, binding, web })
   }
 
-  function armStartTimer(attempt: Attempt, binding: SocketBinding): void {
+  function armStartTimer(entry: PersonaEntry, attempt: Attempt, binding: SocketBinding): void {
     armAttemptBound(attempt, PERSONA_START_TIMEOUT_MS, () => {
+      if (!attemptContinues(entry, attempt)) return
       attempt.finish({ kind: 'failed', outcome: classifySlackValidationError(new SlackStartTimeoutError(), 'socket-mode') })
       void retire(binding, true)
     })
@@ -959,8 +985,12 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
   }
 
   function handleResult(entry: PersonaEntry, phase: PersonaAttemptPhase, result: AttemptResult): void {
-    if (result.kind === 'cancelled' || entry.stopped) return
+    if (result.kind === 'cancelled' || !canServe(entry)) {
+      if (result.kind === 'up') void retire(result.binding, true)
+      return
+    }
     if (result.kind === 'up') {
+      entry.socket = result.binding
       entry.identity = result.identity
       entry.schedule.reset()
       entry.tracker.record({ kind: 'up' })
@@ -979,14 +1009,14 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
   }
 
   function scheduleRetry(entry: PersonaEntry, phase: PersonaAttemptPhase, delayMs: number): void {
-    if (entry.stopped) return
+    if (!canServe(entry)) return
     clearRetryTimer(entry)
     const timer: TimerBox = { handle: undefined }
     entry.retryTimer = timer
     timer.handle = clock.setTimeout(() => {
       if (entry.retryTimer !== timer) return
       entry.retryTimer = undefined
-      if (entry.stopped || entry.attempt !== undefined) return
+      if (!canServe(entry) || entry.attempt !== undefined) return
       startAttempt(entry, phase)
     }, delayMs)
   }
@@ -1019,7 +1049,7 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
     beforeSwap?: PersonaReconnectBeforeSwap,
   ): Promise<PersonaReconnectOutcome> {
     const entry = entries.get(key)
-    if (dryRun || entry === undefined || entry.stopped) return { kind: 'cancelled' }
+    if (dryRun || entry === undefined || !canServe(entry)) return { kind: 'cancelled' }
     cancelMembershipRepair(entry)
     // A new reconnect supersedes a pending one: its timer, attempt and clients go.
     void cancelReconnect(entry, RECONNECT_SUPERSEDED)
@@ -1059,14 +1089,14 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
     reconnect: PendingReconnect,
     result: AttemptResult,
   ): PersonaReconnectOutcome {
-    if (reconnect.cancelled || entry.stopped || entry.reconnect !== reconnect || result.kind === 'cancelled') {
+    if (reconnect.cancelled || !canServe(entry) || entry.reconnect !== reconnect || result.kind === 'cancelled') {
       if (result.kind === 'up') void retire(result.binding, true)
       return { kind: 'cancelled' }
     }
     let outcome: SlackValidationFailure
     if (result.kind === 'up') {
       if (!result.binding.disconnected) {
-        swapToReconnect(entry, reconnect, result)
+        if (!swapToReconnect(entry, reconnect, result)) return { kind: 'cancelled' }
         return { kind: 'swapped', identity: result.identity }
       }
       // Closed between `hello` and here: as a socket closed before `hello`.
@@ -1103,7 +1133,8 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
     entry: PersonaEntry,
     reconnect: PendingReconnect,
     result: Extract<AttemptResult, { kind: 'up' }>,
-  ): void {
+  ): boolean {
+    if (!canServe(entry)) { void retire(result.binding, true); return false }
     if (reconnect.beforeSwap !== undefined) {
       try {
         const hook: unknown = reconnect.beforeSwap()
@@ -1112,6 +1143,7 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
         logFailure('credentials reconnect before-swap hook', entry, err)
       }
     }
+    if (!canServe(entry)) { void retire(result.binding, true); return false }
     entry.reconnect = undefined
     clearRetryTimer(entry)
     void cancelOwnAttempt(entry)
@@ -1127,16 +1159,18 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
     reconnect.tracker.record({ kind: 'up' })
     entry.tracker.record({ kind: 'up' })
     setStatus(entry, { state: 'up', identity: result.identity })
+    return canServe(entry)
   }
 
   function scheduleReconnectRetry(entry: PersonaEntry, reconnect: PendingReconnect, delayMs: number): void {
+    if (!canServe(entry)) return
     clearReconnectTimer(reconnect)
     const timer: TimerBox = { handle: undefined }
     reconnect.timer = timer
     timer.handle = clock.setTimeout(() => {
       if (reconnect.timer !== timer) return
       reconnect.timer = undefined
-      if (reconnect.cancelled || entry.stopped || entry.reconnect !== reconnect || reconnect.attempt !== undefined) return
+      if (reconnect.cancelled || !canServe(entry) || entry.reconnect !== reconnect || reconnect.attempt !== undefined) return
       startReconnectAttempt(entry, reconnect)
     }, delayMs)
   }
@@ -1168,6 +1202,7 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
   }
 
   function notifyReconnectLater(entry: PersonaEntry, reconnect: PendingReconnect, outcome: PersonaReconnectLaterOutcome): void {
+    if (!canServe(entry)) return
     const listener = reconnect.onLater
     if (listener === undefined) return
     try {
@@ -1180,7 +1215,7 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
 
   function replaceRetryTokens(key: string, tokens: PersonaSlackTokens): boolean {
     const entry = entries.get(key)
-    if (dryRun || entry === undefined || entry.stopped) return false
+    if (dryRun || entry === undefined || !canServe(entry)) return false
     const { status } = entry
     if (!(status.state === 'connecting' || (status.state === 'retrying' && status.phase === 'bring-up'))) return false
     cancelMembershipRepair(entry)
@@ -1215,7 +1250,7 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
    */
   function webApiRefusalApplies(entry: PersonaEntry, client: WebClient): boolean {
     return (
-      !entry.stopped &&
+      canServe(entry) &&
       entries.get(entry.persona.key) === entry &&
       entry.web === client &&
       entry.status.state !== 'broken'
@@ -1293,7 +1328,7 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
     if (dryRun || !entry?.tokens || !binding || binding.connectionId !== connectionId ||
         !provenanceOf(entry, binding).isCurrent() || signal.aborted) throw new MembershipCancelledError()
     const tokens = entry.tokens
-    const applies = () => entries.get(key) === entry && entry.tokens === tokens && !entry.stopped && !signal.aborted && entry.socket === binding
+    const applies = () => entries.get(key) === entry && entry.tokens === tokens && canServe(entry) && !signal.aborted && entry.socket === binding
     const raw = factory.createWebClient(tokens.botToken, membershipWebClientOptions(signal, slackApiUrl))
     const client = watchWebClientAuth(raw, outcome => {
       if (!applies()) return
@@ -1317,7 +1352,7 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
     if (dryRun || !entry?.tokens || !binding || binding.connectionId !== connectionId ||
         !provenanceOf(entry, binding).isCurrent() || signal.aborted || entry.status.state !== 'up') throw new MetadataCancelledError()
     const tokens = entry.tokens
-    const applies = () => entries.get(key) === entry && entry.tokens === tokens && !entry.stopped && !signal.aborted &&
+    const applies = () => entries.get(key) === entry && entry.tokens === tokens && canServe(entry) && !signal.aborted &&
       entry.socket === binding && entry.status.state !== 'broken'
     const raw = factory.createWebClient(tokens.botToken, metadataWebClientOptions(signal, slackApiUrl))
     const client = watchWebClientAuth(raw, outcome => { if (applies()) markRefusedWhileRunning(entry, outcome) })
@@ -1329,13 +1364,13 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
 
   async function revalidateMembership(key: string, signal: AbortSignal): Promise<MembershipRevalidation> {
     const entry = entries.get(key)
-    if (dryRun || !entry?.tokens || entry.stopped || signal.aborted || entry.reconnect || entry.membershipRepair || entry.attempt) return { kind: 'cancelled' }
+    if (dryRun || !entry?.tokens || !canServe(entry) || signal.aborted || entry.reconnect || entry.membershipRepair || entry.attempt) return { kind: 'cancelled' }
     const current = entry.socket && provenanceOf(entry, entry.socket)
     if (!entry.membershipNeedsValidation && current?.isCurrent() && slackInstallationIdentity(current.identity)) return { kind: 'ready', provenance: current }
     // An unrelated posting/reopen refusal keeps its existing confirmed-change
     // policy. Only a membership-origin failure can reopen that latch here.
     if (entry.status.state === 'broken' && !entry.membershipRefused) return { kind: 'failed', outcome: entry.status.outcome }
-    const allowed = () => !signal.aborted && !entry.stopped && entries.get(key) === entry &&
+    const allowed = () => !signal.aborted && canServe(entry) && entries.get(key) === entry &&
       !entry.reconnect && entry.incarnation === deps.incarnationFor?.(key) && deps.canRevalidateMembership?.(key) === true
     if (!allowed()) return { kind: 'failed' }
     const tokens = entry.tokens
@@ -1364,7 +1399,7 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
       }
       // Validate held credentials and all local admission gates immediately
       // before publishing up; no pending token bytes were read or adopted.
-      swapToReconnect(entry, repair, result)
+      if (!swapToReconnect(entry, repair, result)) return { kind: 'cancelled' }
       return { kind: 'ready', provenance: provenanceOf(entry, result.binding) }
     } finally {
       signal.removeEventListener('abort', abort)
@@ -1378,6 +1413,7 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
 
   async function bringUp(persona: ConnectionPersona, tokens?: PersonaSlackTokens): Promise<PersonaConnectionStatus> {
     const existing = entries.get(persona.key)
+    if (!isEligible(persona.key)) return existing?.status ?? { state: 'stopped' }
     if (existing !== undefined) return existing.status
     if (!dryRun && tokens === undefined) {
       throw new TypeError(`persona ${renderPersonaRef(persona.name, persona.key)}: bring-up needs its credentials outside dry run`)
@@ -1411,7 +1447,7 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
     }
 
     setStatus(entry, { state: 'connecting' })
-    if (entry.stopped) return entry.status
+    if (!canServe(entry)) return entry.status
     const result = await runAttempt(entry, 'bring-up', entry, entry.tokens)
     handleResult(entry, 'bring-up', result)
     return entry.status
@@ -1448,14 +1484,14 @@ export function createPersonaConnectionManager(deps: PersonaConnectionManagerDep
   return {
     bringUp,
     status: key => entries.get(key)?.status,
-    identity: key => entries.get(key)?.identity,
+    identity: key => isEligible(key) ? entries.get(key)?.identity : undefined,
     provenance: key => {
       const entry = entries.get(key)
       return entry?.socket ? provenanceOf(entry, entry.socket) : undefined
     },
     webClient: key => {
       const entry = entries.get(key)
-      return entry?.identity === undefined ? undefined : entry.web
+      return !isEligible(key) || entry?.identity === undefined ? undefined : entry.web
     },
     reconnectCredentials,
     membershipPage,

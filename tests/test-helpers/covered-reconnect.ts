@@ -29,7 +29,7 @@ export async function runEnabledReconnectBranch(options: {
     key, row, life, routeRequest: undefined, coveredReconnectRefusals: undefined, outageClientFor: () => client, reconnectCovered: createCoveredReconnect(), getSessionByPersona, _now: Date.now, isNoTranscriptResumeError,
     clearInput: () => life.clearReconnectInput(key),
     defer: () => { life.defer(key); return { outcome: 'transient' } },
-    personaLatchedNow: () => false, hasOpenKillFailureAlert: () => false, isOwnRowOldLifeHeld: () => false,
+    personaEligibleNow: () => true, personaLatchedNow: () => false, hasOpenKillFailureAlert: () => false, isOwnRowOldLifeHeld: () => false,
     heldGateReadingOf: () => undefined, waitsOnKillFailedHold: () => false,
     AGENT_DIRECTOR_DEAD_STATES, OWN_ROW_READ_ROW, personaInstanceId,
     readPersonaOwnRow: async () => {

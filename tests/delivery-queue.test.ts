@@ -32,6 +32,58 @@ function acceptThreadDecision<T>(q: DeliveryQueue, input: AcceptedInput, decide:
 const accepted = (): AcceptedRecord => ({ ...slackInput(), v: 1, kind: 'accepted', seq: 1, received_at: 1000, ts: '1700000000.000001' })
 const kinds: QueueRecord[] = [accepted(), fixedRecord(1, ['exact bytes\n🙂']), sentRecord(), deliveredRecord(), refusedRecord(1, 1, 1000), noticedRecord(1, 1000), { v: 1, kind: 'reply-reminder', seq: 1, at: 1000, state: 'observed', delivery_attempts: [1] }]
 
+test.each(['valid', 'torn'] as const)('startup preserves a refused %s journal without replay or repair while its supported peer recovers', async shape => {
+  const records = [accepted(), fixedRecord()] as const
+  const torn = tornRecord(deliveredRecord(), 'part')
+  seedQueue(dir, shape === 'valid' ? records : [...records, torn])
+  seedQueue(dir, [...records, torn], 'beta')
+  const before = fs.readFileSync(queuePath(dir))
+  const peerBefore = fs.readFileSync(queuePath(dir, 'beta'))
+  const events: QueueEvent[] = []
+  // Both journals exist before construction; no acceptance can trigger a load.
+  const q = createDeliveryQueue({ stateDir: dir, canMaintain: key => key !== 'alpha', onEvent: event => { events.push(event) } })
+  queues.push(q)
+  await q.start()
+
+  expect(fs.readFileSync(queuePath(dir))).toEqual(before)
+  expect(fs.readdirSync(join(dir, 'queue')).filter(name => name.startsWith('alpha.'))).toEqual(['alpha.jsonl'])
+  expect(q.items('alpha')).toEqual([])
+  expect(q.startupFindings().filter(event => event.key === 'alpha')).toEqual([])
+  expect(events.filter(event => event.key === 'alpha')).toEqual([])
+
+  expect(fs.readFileSync(queuePath(dir, 'beta'))).not.toEqual(peerBefore)
+  expect(withoutItemIds(readQueue(dir, 'beta'))).toEqual([
+    { ...records[0], attempt_high_watermark: 0 }, records[1],
+    { v: 1, kind: 'accepted', seq: 1, compact: 'allocation' },
+  ])
+  expect(q.item('beta', 1)).toMatchObject({ accepted: records[0], fixed: records[1], delivered: false })
+  expect(q.openCount('beta')).toBe(1)
+  const finding = q.startupFindings().find(event => event.key === 'beta' && event.type === 'record-unreadable')
+  expect(finding).toMatchObject({ type: 'record-unreadable', key: 'beta', line: 3 })
+  if (finding?.type !== 'record-unreadable') throw new Error('missing supported-peer quarantine finding')
+  expect(fs.readFileSync(finding.quarantinePath, 'utf8')).toContain(torn)
+})
+
+test('refused maintenance preserves journal bytes while injected custody and a healthy peer remain available', async () => {
+  const q = await open({ canMaintain: key => key !== 'alpha' })
+  await q.accept('alpha', injectedInput({ text: 'kept' }))
+  await q.append('alpha', fixedRecord(1, ['kept']))
+  await q.append('alpha', deliveredRecord(1))
+  const before = fs.readFileSync(queuePath(dir))
+  await q.compact('alpha')
+  expect(fs.readFileSync(queuePath(dir))).toEqual(before)
+  expect((await q.accept('alpha', injectedInput({ text: 'accepted while refused' }))).status).toBe('accepted')
+  expect(q.openCount('alpha')).toBe(1)
+  expect(fs.readFileSync(queuePath(dir)).subarray(0, before.length)).toEqual(before)
+  await q.accept('beta', injectedInput())
+  await q.append('beta', fixedRecord())
+  await q.append('beta', deliveredRecord())
+  const peerBefore = fs.readFileSync(queuePath(dir, 'beta'))
+  await q.compact()
+  expect(fs.readFileSync(queuePath(dir, 'beta'))).not.toEqual(peerBefore)
+  expect(readQueue(dir).filter(r => r.kind === 'accepted')).toHaveLength(2)
+})
+
 describe('b.6cg operator abandonment', () => {
   const abandoned = (seq = 1, at = 2000) => ({ v: 1 as const, kind: 'abandoned' as const, seq, at })
 

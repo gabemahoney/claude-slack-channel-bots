@@ -1,3 +1,6 @@
+import { refusedPersona } from './test-helpers/persona-config.ts'
+import type { ConfiguredPersona } from '../src/config.ts'
+import { isSupportedPersona } from '../src/config.ts'
 import { expectNoMetadata } from './test-helpers/server-post.ts'
 import { cannedDecideResult, stubCallCount } from './test-helpers/agent-director-stub.ts'
 import { makeReloadHarness, type ReloadRun } from './test-helpers/reload-harness.ts'
@@ -227,7 +230,7 @@ interface Harness {
   getPersonaCalls: string[]
   getPersona: (key: string) => Persona | undefined
   /** Replace the applied persona with this key, as a reload would (read by `getPersona` from then on). */
-  applyPersona: (persona: Persona) => void
+  applyPersona: (persona: ConfiguredPersona) => void
   removePersona: (key: string) => void
 }
 
@@ -255,7 +258,7 @@ function makeHarness(): Harness {
   const stubD = makeStubSlack({ leakMarker: LEAK_SENTINEL })
   const stubs = new Map([[personaA.key, stubA], [personaB.key, stubB], [personaD.key, stubD]])
   const clients = makePersonaClients((key) => stubs.get(key))
-  const byKey = new Map(config.personas.map((p) => [p.key, p]))
+  const byKey = new Map<string, ConfiguredPersona>(config.personas.map((p) => [p.key, p]))
   const getPersonaCalls: string[] = []
   return {
     dir,
@@ -270,7 +273,7 @@ function makeHarness(): Harness {
     stubD,
     clients,
     getPersonaCalls,
-    getPersona: (key) => { getPersonaCalls.push(key); return byKey.get(key) },
+    getPersona: (key) => { getPersonaCalls.push(key); const p = byKey.get(key); return p && isSupportedPersona(p) ? p : undefined },
     applyPersona: (persona) => { byKey.set(persona.key, persona) },
     removePersona: (key) => { byKey.delete(key) },
   }
@@ -535,6 +538,25 @@ function expectCopyRepaints(stub: StubSlack, targets: Array<{ channel: string; m
 }
 
 describe('b.sh3 A2 duplicate permission copies', () => {
+  test.each(['delivered', 'not_confirmed'] as const)('refusal during an awaited click suppresses late %s service and preserves other tracked state', async delivery => {
+    const held = Promise.withResolvers<void>()
+    const s = await duplicatePromptScenario({ originalOnly: true, pending: delivery === 'not_confirmed', decideWait: held.promise })
+    const click = s.click('allow')
+    await s.decideStarted
+    h.applyPersona(refusedPersona(s.persona))
+    const decisions = s.decisions.slice(), before = updatesOn(s.stub).slice()
+    s.closeNeighbour()
+    try { await s.ivl.tick() } finally { held.resolve(); await click }
+    expect(s.decisions).toEqual(decisions)
+    expect(updatesOn(s.stub)).toEqual(before)
+    expect(getLivePermission(s.instance, TOKEN_B)).toBe(s.siblingEntry)
+    expect(getLivePermission(h.instanceB, TOKEN_C)).toBeUndefined()
+    await s.click('deny')
+    expect(s.decisions).toEqual(decisions)
+    expect(s.permissionCalls).toEqual([{ request_token: TOKEN_C }])
+    assertNoLeak({ logs: s.logs, trail: s.trail.events })
+  })
+
   test.each(['delivered', 'not_confirmed'] as const)('b.sh3 deferred retry post preserves the clicked original and %s delivery state', async delivery => {
     const pending = delivery === 'not_confirmed'
     const s = await duplicatePromptScenario({ originalOnly: true, pending })
@@ -1435,7 +1457,7 @@ describe('handlePermissionClick — stale click', () => {
       ) })
       checkSecrecy()
       const original = run.serverConfig()!.personas[0]!, instance = personaInstanceId(original.key)
-      const getPersona = (key: string) => run!.serverConfig()!.personas.find(p => p.key === key)
+      const getPersona = (key: string) => run!.serverConfig()!.personas.filter(isSupportedPersona).find(p => p.key === key)
       const clientFor = (key: string) => run!.connections.clientFor(key)
       const decide = makeDecideStub()
       const ad = { ...decide.client,

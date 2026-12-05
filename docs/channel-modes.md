@@ -117,7 +117,7 @@ A validated unchanged channel destination stays selected after a verified leave 
 
 A complete `config.json` in open mode, with two personas. `triage` has a listed destination channel set to `mentions` and takes no DMs; `concierge` takes DMs and explicitly sends prompts and notices to its contact. Invite each app to the channels it should use; listening requires a non-off applied choice.
 
-Both personas show optional [Agent Delivery preparation](configuration.md#personas-configjson); these values have no effect on 0.19.3.
+Both personas explicitly choose their required [Agent Delivery](configuration.md#personas-configjson).
 
 ```json
 {

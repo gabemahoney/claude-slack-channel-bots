@@ -57,6 +57,13 @@ export const PERSONA_CREDENTIALS_INVALID = 'persona-credentials-invalid'
  */
 export const PERSONA_CREDENTIALS_REFUSED = 'persona-credentials-refused'
 
+/** A configured Bot refused by its declaration. */
+export const PERSONA_AGENT_REFUSED = 'persona-agent-refused'
+
+export function personaAgentRefusedLogLine(message: string): string {
+  return `[slack] ${PERSONA_AGENT_REFUSED}: ${message}`
+}
+
 /**
  * Slack could not be reached while validating a token; retried with backoff
  * Logged when the cause starts and when it clears.
@@ -307,6 +314,7 @@ export const PERSONA_DIAGNOSTIC_CLASSES = [
   PERSONA_CREDENTIALS_UNREADABLE,
   PERSONA_CREDENTIALS_INVALID,
   PERSONA_CREDENTIALS_REFUSED,
+  PERSONA_AGENT_REFUSED,
   PERSONA_SLACK_UNREACHABLE,
   PERSONA_CONNECTION_LOST,
   PERSONA_CONNECTION_RESTORED,

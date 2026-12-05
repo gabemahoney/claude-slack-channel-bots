@@ -218,12 +218,39 @@ export const REPLY_CHUNK_MODES = ['length', 'newline'] as const
 /** Allowed persona `effort` values, in order: the one list of levels. */
 export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 
-/** Allowed persona `agent_delivery` declarations; bridge metadata with no runtime effect. */
+/** Allowed persona `agent_delivery` declarations. */
 export const AGENT_DELIVERY_VALUES = ['typed', 'busy_send'] as const
 
 /** The invalid-setting reason, derived only from the allowed values and never from rejected input. */
 export function buildAgentDeliveryInvalidReason(): string {
   return `agent_delivery is invalid. Allowed values are: ${AGENT_DELIVERY_VALUES.join(', ')}.`
+}
+
+const AGENT_DELIVERY_MEANINGS: Record<AgentDelivery, string> = {
+  typed: 'Typed types messages in as a person would and is needed where Busy Send is refused, such as the InferenceHub/Bedrock endpoint.',
+  busy_send: 'Busy Send holds messages and hands them over when the Bot is ready.',
+}
+
+export function buildAgentDeliveryMissingReason(): string {
+  const declarations = AGENT_DELIVERY_VALUES.map(value => `"agent_delivery": ${JSON.stringify(value)}`)
+  return `agent_delivery is required: add ${declarations.join(' or ')}. ${AGENT_DELIVERY_VALUES.map(value => AGENT_DELIVERY_MEANINGS[value]).join(' ')}`
+}
+
+export type PersonaRefusalReason = 'agent_delivery_missing' | 'agent_delivery_invalid'
+
+/** Decide once from the raw entry; no rejected value leaves the parser. */
+export function personaRefusalReason(raw: Record<string, unknown>): PersonaRefusalReason | undefined {
+  if (!Object.hasOwn(raw, 'agent_delivery')) return 'agent_delivery_missing'
+  const value = raw.agent_delivery
+  return typeof value === 'string' && AGENT_DELIVERY_VALUES.includes(value as AgentDelivery)
+    ? undefined : 'agent_delivery_invalid'
+}
+
+export function buildPersonaRefusalReason(reason: PersonaRefusalReason): string {
+  switch (reason) {
+    case 'agent_delivery_missing': return buildAgentDeliveryMissingReason()
+    case 'agent_delivery_invalid': return buildAgentDeliveryInvalidReason()
+  }
 }
 
 /** The control characters a persona `model` must not hold (Unicode category Cc: C0, DEL and C1). */
@@ -478,7 +505,7 @@ export type ReplyChunkMode = (typeof REPLY_CHUNK_MODES)[number]
 /** A persona's effort level. */
 export type EffortLevel = (typeof EFFORT_LEVELS)[number]
 
-/** A persona's optional Agent Delivery declaration. */
+/** A supported persona's required Agent Delivery declaration. */
 export type AgentDelivery = (typeof AGENT_DELIVERY_VALUES)[number]
 
 /** A channel entry as written in the file. Both keys are required. */
@@ -519,8 +546,8 @@ export interface PersonaInput {
   effort?: EffortLevel
   /** Whether the persona receives Reaction Notices, in both modes: per persona only, with no top-level value. Defaults to `true`. */
   reaction_notices?: boolean
-  /** Optional bridge metadata: never defaulted, inherited or used for runtime delivery. */
-  agent_delivery?: AgentDelivery
+  /** Required Agent Delivery; never defaulted or inherited. */
+  agent_delivery: AgentDelivery
 }
 
 /** The persona configuration file as parsed from disk. */
@@ -550,7 +577,7 @@ export interface PersonaDm {
 }
 
 /** A resolved persona with defaults applied and settings inherited. */
-export interface Persona {
+export interface PersonaFields {
   /** Position of the entry in the file's `personas` array, for `personas[i]` in diagnostics. */
   index: number
   name: string
@@ -578,14 +605,34 @@ export interface Persona {
   effort?: EffortLevel
   /** The persona's own `reaction_notices`, `true` when unset. Never inherited. */
   reaction_notices: boolean
-  /** The validated bridge declaration, absent when omitted; has no runtime effect. */
-  agent_delivery?: AgentDelivery
+}
+
+export interface Persona extends PersonaFields {
+  agentStatus: 'supported'
+  agent_delivery: AgentDelivery
+  refusal?: never
+}
+
+export interface RefusedPersona extends PersonaFields {
+  agentStatus: 'refused'
+  agent_delivery?: never
+  refusal: { reason: PersonaRefusalReason; message: string }
+}
+
+export type ConfiguredPersona = Persona | RefusedPersona
+
+export function isSupportedPersona(persona: ConfiguredPersona): persona is Persona {
+  return persona.agentStatus === 'supported'
+}
+
+export function isRefusedPersona(persona: ConfiguredPersona): persona is RefusedPersona {
+  return persona.agentStatus === 'refused'
 }
 
 /** Validated, fully-resolved persona configuration. */
 export interface PersonaConfig extends ServerSettings {
   /** In file order. */
-  personas: Persona[]
+  personas: ConfiguredPersona[]
   /** Startup-only acknowledgement settings, with defaults applied. */
   queued_ack_reaction?: string
   ack_reaction?: string
@@ -870,7 +917,7 @@ export function resolveRealPathStrict(path: string, fs?: Partial<StrictRealPathF
  *   file (`PersonaConfigFs`); unset operations use the real file system.
  */
 export function credentialsFilesToProtect(
-  appliedPersonas: readonly Persona[],
+  appliedPersonas: readonly PersonaFields[],
   configPath: string,
   home?: string,
   fs?: Partial<PersonaConfigFs>,
@@ -1390,7 +1437,7 @@ function parsePersonaEntry(
   home: string,
   removedDestination?: (persona: Pick<Persona, 'name' | 'key' | 'credentials_file' | 'working_directory' | 'permission_prompts'>) => boolean,
   resetDestination?: (persona: Pick<Persona, 'name' | 'key' | 'credentials_file' | 'working_directory' | 'permission_prompts'>) => boolean,
-): Persona {
+): ConfiguredPersona {
   if (!isJsonObject(raw)) {
     throw ruleError(PERSONA_RULE_STYLE, `personas[${index}] must be a JSON object, got ${jsonTypeName(raw)}.`)
   }
@@ -1423,12 +1470,7 @@ function parsePersonaEntry(
   const destinationDeclaration = { name, key: personaKey(name), credentials_file, working_directory, permission_prompts }
   const trustedMissingDestination = removedDestination?.(destinationDeclaration) === true || resetDestination?.(destinationDeclaration) === true
   checkPersonaCrossSettings({ destination: permission_prompts, channels, dm }, style, trustedMissingDestination)
-  const agentDelivery = raw['agent_delivery']
-  if (agentDelivery !== undefined && !(typeof agentDelivery === 'string' && AGENT_DELIVERY_VALUES.includes(agentDelivery as AgentDelivery))) {
-    throw ruleError(style, buildAgentDeliveryInvalidReason())
-  }
-
-  return {
+  const fields: PersonaFields = {
     index,
     name,
     key: personaKey(name),
@@ -1442,8 +1484,12 @@ function parsePersonaEntry(
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort: effort as EffortLevel } : {}),
     reaction_notices: (ownReactionNotices as boolean | undefined) ?? true,
-    ...(agentDelivery !== undefined ? { agent_delivery: agentDelivery as AgentDelivery } : {}),
   }
+  const reason = personaRefusalReason(raw)
+  if (reason !== undefined) {
+    return { ...fields, agentStatus: 'refused', refusal: { reason, message: ruleError(style, buildPersonaRefusalReason(reason)).message } }
+  }
+  return { ...fields, agentStatus: 'supported', agent_delivery: raw.agent_delivery as AgentDelivery }
 }
 
 // ---------------------------------------------------------------------------
@@ -1451,7 +1497,7 @@ function parsePersonaEntry(
 // ---------------------------------------------------------------------------
 
 /** `personas[i]` plus the persona reference, naming the other persona in a cross-persona error. */
-function renderIndexedPersonaRef(persona: Persona): string {
+function renderIndexedPersonaRef(persona: PersonaFields): string {
   return `personas[${persona.index}] ${renderPersonaRef(persona.name, persona.key)}`
 }
 
@@ -1463,7 +1509,7 @@ const UNIQUE_NAMES_HINT = 'Persona names and keys must be unique.'
  * Compared by exact string equality. Names are JSON-quoted; keys are bare
  * (they are drawn from `a-z0-9_` only).
  */
-function describeNameKeyCollision(earlier: Persona, later: Persona): string | undefined {
+function describeNameKeyCollision(earlier: PersonaFields, later: PersonaFields): string | undefined {
   const other = renderIndexedPersonaRef(earlier)
   if (later.name === earlier.name) {
     return `name ${JSON.stringify(later.name)} is duplicated: ${other} has the same name. ${UNIQUE_NAMES_HINT}`
@@ -1491,7 +1537,7 @@ function describeNameKeyCollision(earlier: Persona, later: Persona): string | un
  * a shared key, then the later name equal to the earlier key, then the later
  * key equal to the earlier name. No file-system access.
  */
-function checkUniqueNamesAndKeys(personas: readonly Persona[]): void {
+function checkUniqueNamesAndKeys(personas: readonly PersonaFields[]): void {
   personas.forEach((later, j) => {
     for (const earlier of personas.slice(0, j)) {
       const collision = describeNameKeyCollision(earlier, later)
@@ -1589,7 +1635,7 @@ export function prefixRelatedKeysReason(
  * `suggestNonPrefixingName` finds one against every other persona in
  * `personas`.
  */
-function describePrefixRelatedKeys(earlier: Persona, later: Persona, personas: readonly Persona[]): string {
+function describePrefixRelatedKeys(earlier: PersonaFields, later: PersonaFields, personas: readonly PersonaFields[]): string {
   const other = renderIndexedPersonaRef(earlier)
   const laterIsLonger = later.key.startsWith(earlier.key)
   const [shorter, longer] = laterIsLonger ? [earlier, later] : [later, earlier]
@@ -1621,7 +1667,7 @@ function describePrefixRelatedKeys(earlier: Persona, later: Persona, personas: r
  * and a start, and a record that has it (written before this rule) stops the
  * start like any invalid record. No file-system access.
  */
-function checkPrefixRelatedKeys(personas: readonly Persona[]): void {
+function checkPrefixRelatedKeys(personas: readonly PersonaFields[]): void {
   personas.forEach((later, j) => {
     for (const earlier of personas.slice(0, j)) {
       if (!personaKeysPrefixRelated(earlier.key, later.key)) continue
@@ -1645,8 +1691,8 @@ type UniquePersonaPathSetting = (typeof UNIQUE_PERSONA_PATH_SETTINGS)[number]
  * show both and the shared real path. Paths are the one value these errors
  * echo: they have already passed the persona path rule.
  */
-function rejectSharedRealPath(personas: readonly Persona[], setting: UniquePersonaPathSetting): void {
-  const firstByRealPath = new Map<string, Persona>()
+function rejectSharedRealPath(personas: readonly PersonaFields[], setting: UniquePersonaPathSetting): void {
+  const firstByRealPath = new Map<string, PersonaFields>()
   for (const persona of personas) {
     const path = persona[setting]
     const realPath = resolveRealPath(path)
@@ -1679,7 +1725,7 @@ function rejectSharedRealPath(personas: readonly Persona[], setting: UniquePerso
  * creates or writes a file. Kept as its own step so a start from the record
  * can treat these collisions differently without restructuring the loader.
  */
-function checkRealPathCollisions(personas: readonly Persona[]): void {
+function checkRealPathCollisions(personas: readonly PersonaFields[]): void {
   for (const setting of UNIQUE_PERSONA_PATH_SETTINGS) rejectSharedRealPath(personas, setting)
 }
 

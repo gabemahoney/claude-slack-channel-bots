@@ -1,3 +1,4 @@
+import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 /**
  * persona-destination.test.ts — Where a persona's permission prompts and
  * notices go, and the post there.
@@ -858,7 +859,7 @@ describe('destination joins through the production owner', () => {
       const resolver = createPersonaDestinations({ log: line => logs.push(line), clock, getPersonaConfig: h.authority.config, ownPosts: h.observer })
       slack.script.post.push(scenario === 'failed' ? { kind: 'platform', error: 'not_in_channel' } : { kind: 'ok', result: { ts } })
       if (scenario === 'intent failure') h.io.fail('writeSync')
-      const result = record(await resolver.post(persona, asWebClient(slack.web), { text: 'owner notice' }, {
+      const result = record(await resolver.post(requireSupportedPersona(persona), asWebClient(slack.web), { text: 'owner notice' }, {
         surface: scenario === 'prompt' ? 'prompt' : 'notice', onPosted: p => { callbacks.push(p) },
       }))
       await h.flush()

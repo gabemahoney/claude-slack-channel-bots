@@ -406,6 +406,7 @@ step_first_life() {
   "personas": [
     {
       "name": "${U_NAME}",
+      "agent_delivery": "busy_send",
       "credentials_file": "${creds}/${U_KEY}.json",
       "working_directory": "${U_WORK}",
       "channels": [{ "id": "${U_CHANNEL}", "delivery": "all" }],

@@ -4300,7 +4300,7 @@ grep -h -E 'conflict-latch: (persona=ops_bot |re-check .*\(key=ops_bot\) )|latch
 | `[slack] waitForWaitingAndReconnect: "<name>" (key=<key>) is latched — the wait ends; nothing more is called and nothing is typed` | A launch waiting on the persona's `working` row found the persona held (by the wait's own AD row read or another path meanwhile). The wait stops: nothing is typed and no *Not connected* notice is posted. | As for the notice. |
 | `[slack] reconnectSession: persona=<key> is <state> and is latched — deferring; no deferral noted, no notice, nothing typed` | The health check's reconnect, about to read the screen of an `ask_user` or `check_permission` row, found the persona held: that read held it (a conflict or an unusable tmux session name), or it was already held and the screen was not read. Nothing is typed, no *Waiting on a prompt* notice is posted and the held-back time is not counted. | As for the notice. |
 | `[slack] spawnForPersona: "<name>" (key=<key>) reads <state> and is latched — no action; nothing typed and nothing more is called for it` | A launch found an `ask_user` or `check_permission` row and the persona held: its screen read held it, it was already held and the screen was not read, or another check held it while the read was out. Nothing is swept, resumed, killed or launched. | As for the notice. |
-| `[slack] <prefix>: after the findMissing sweep for <ref> — one get of each configured persona's own row in unverified_ids: persona=<key> <read\|latched\|absent\|refused (<failure>)\|skipped (latched)>, …` | The server's `find-missing` run listed these personas' own rows as unverified, so it read each once, all at once, before going on, except a persona already held by a conflict; personas are listed in `unverified_ids` order. Logged when at least one of your personas was read or skipped. `latched` means the read held that persona (conflicting labels noted on its row, its row pending with no launch start, or an unusable tmux session name; that read's line and the `latched` line come before this one); `read` means no hold; `absent` that the row is gone; `refused` that agent-director refused the read (with `<prefix>` `reconcileOrphans`, the start sweep, it can also be an unusable tmux session name, which holds nobody there: its `UNUSABLE NAME met in the start sweep` line comes first, see [A persona posts a Held: unusable tmux session name notice](#a-persona-posts-a-held-unusable-tmux-session-name-notice)): for the persona whose step ran the sweep, that step stops (its `post-sweep get refused` line follows); for any other persona it changes nothing; `skipped (latched)` that the persona was already held, so its row was not read and no new notice was posted (it stays held; its step stops as for any hold). Rows that aren't your personas' own are never read. The grep above leaves it out; a `latched` persona's hold shows in its note line, which the grep keeps. | For `latched`, as for the notice; otherwise nothing. |
+| `[slack] <prefix>: after the findMissing sweep for <ref> — one get of each configured persona's own row in unverified_ids: persona=<key> <read\|latched\|absent\|refused (<failure>)\|skipped (latched)>, …` | The server's `find-missing` run listed these personas' own rows as unverified. It reads only currently supported personas, excluding protected rows, the row its next step already reads and personas already held by a conflict. Refused personas remain configured but get no service read or new hold; a persona that becomes ineligible while a read is awaited has no result recorded here. Remaining read results and already-held skips are listed in `unverified_ids` order; without either, no line is logged. `latched` means the read held that persona (conflicting labels noted on its row, its row pending with no launch start, or an unusable tmux session name; that read's line and the `latched` line come before this one); `read` means no hold; `absent` that the row is gone; `refused` that agent-director refused the read (with `<prefix>` `reconcileOrphans`, the start sweep, it can also be an unusable tmux session name, which holds nobody there: its `UNUSABLE NAME met in the start sweep` line comes first, see [A persona posts a Held: unusable tmux session name notice](#a-persona-posts-a-held-unusable-tmux-session-name-notice)): for the persona whose step ran the sweep, that step stops (its `post-sweep get refused` line follows); for any other persona it changes nothing; `skipped (latched)` that the persona was already held, so its row was not read and no new notice was posted (it stays held; its step stops as for any hold). Rows that aren't your personas' own are never read. The grep above leaves it out; a `latched` persona's hold shows in its note line, which the grep keeps. | For `latched`, as for the notice; otherwise nothing. |
 | `[slack] spawnForPersona: "<name>" (key=<key>) is latched after the findMissing sweep before resume — not resuming; nothing more is called for it` | A launch recovering a dead session ran `find-missing` first, and the persona was held by then (that run's read of its row, or another path meanwhile). Nothing is resumed, killed, deleted or launched. | As for the notice. |
 | `[slack] <prefix>: <persona> is latched after the findMissing sweep — its row is not read; nothing more is called for it` | A persona whose row reads `ask_user` or `check_permission` had its `find-missing` run, and was held by then. `<prefix>` is `spawnForPersona: prompt row` (a launch: nothing is resumed or launched) or `reconnectSession: prompt row` (the health check's reconnect after 10 minutes of holding back: no *Waiting on a prompt* notice and no relaunch). | As for the notice. |
 | `[slack] <site>: <persona> is latched after its <what> — nothing more is called for it` | A read of the persona's row came back and the persona was held by then: by another check while the read was out (such as the health check), or by that read itself (its own hold line comes first). `<site>: … <what>` is `spawnForPersona: … collision get` (the row read after the instance id was taken: nothing is spawned, killed, deleted, resumed or launched), `spawnForPersona: … ErrJsonlMissing diagnosis get` (the row read before bringing the persona up fresh after a missing transcript: no history diagnosis is reported, and nothing is launched), both with `<persona>` `"<name>" (key=<key>)`, or `<prefix>: … status read after the findMissing sweep` for a prompt row, `<prefix>` as in the line above (a launch does nothing more; the health check's reconnect posts no *Waiting on a prompt* notice and relaunches nothing). | As for the notice. |
@@ -6444,8 +6444,12 @@ agent-director get --instance-id <id>
 ## A precheck failed: nothing was stopped
 
 `stop --stop-bots` and `clean_restart` check agent-director before they stop
-anything: they connect to it, then, for each persona in the last-applied
-record (else `config.json`), or each named bot for `clean_restart <bot>…`,
+anything. Selection uses the last-applied record (else `config.json`):
+`stop --stop-bots` includes all configured personas, refused ones included;
+`clean_restart --server` selects supported personas, and named restart selects
+only supported named bots. A refused-only named selection prints the shared
+[refusal message](#persona-agent-refused) and exits 1 before connecting.
+Otherwise they connect, then for each selected persona
 read its instance `cscb_<key>` and, when it is
 running, one line of its screen. A persona with no instance or a finished
 one is skipped. When the check fails, the command stops nothing and exits 1.
@@ -6473,7 +6477,7 @@ one is skipped. When the check fails, the command stops nothing and exits 1.
 - **Effect:** nothing was stopped: the server and every bot keep running as
   before. The check latches nothing, posts no notice and writes no record.
   A conflicting-labels note on an instance fails nothing on its own. Every
-  persona is checked, even after one fails. Each of its two calls per
+  selected persona is checked, even after one fails. Each of its two calls per
   persona is tried up to 3 times, 2 s apart, each call bounded by
   `agent_director_call_timeout_ms`.
 - **Fix:** fix the cause the class names, below, then, with the operator's
@@ -6495,10 +6499,10 @@ persona's own launch.
 ## `stop --stop-bots` or `clean_restart` could not stop a persona
 
 After a passed precheck, `stop --stop-bots` and `clean_restart --server`
-stop the server, then tear every persona down in parallel: pause, wait up
+stop the server, then tear their selected personas down in parallel: pause, wait up
 to `exit_timeout` for the bot to exit, then force-kill.
 `clean_restart <bot>…` leaves the server running and tears down only the
-named bots, with one difference: a bot whose pause succeeds is never
+supported named bots, with one difference: a bot whose pause succeeds is never
 force-killed. A `pause_in_progress` refusal means shutdown is underway, not complete: the CLI polls the old launch to finished/absent or a proven replacement; an unchanged live launch reaches the checked kill at `exit_timeout`, even when it is 0 (see
 [`clean_restart <bot>…`: the named bots](#clean_restart-bot-the-named-bots)).
 Once every persona's teardown has finished, the command reports each
@@ -6709,15 +6713,15 @@ are described under
 ## `clean_restart <bot>…`: the named bots
 
 `clean_restart` needs one of two forms: `clean_restart --server` (stop the
-server and every bot, then start the server) or
+server and supported bots, then start the server) or
 `clean_restart <bot name or key> [<bot name or key>…]` (restart only those
 bots; the server keeps running and relaunches them). The list form, in
 order: loads the configuration as `--server` does and finds each name (a
-bot named twice counts once; configuration order); needs a running server
+bot named twice counts once; configuration order); prints each refused target's shared message and excludes it from all further work; needs a running server
 and a `session_restart_delay` other than `0`; connects to agent-director
-and runs the precheck over the named bots only
+and runs the precheck over supported named bots only
 ([A precheck failed: nothing was stopped](#a-precheck-failed-nothing-was-stopped));
-tears the named bots down as under
+tears those supported bots down as under
 [`stop --stop-bots` or `clean_restart` could not stop a persona](#stop---stop-bots-or-clean_restart-could-not-stop-a-persona);
 then waits for each stopped bot to read live again. It never stops the
 server, starts nothing, checks no answer and raises no
@@ -6741,7 +6745,8 @@ server, starts nothing, checks no answer and raises no
 - **Where:** every line below but the first is on the terminal (stderr)
   and in `clean_restart.log`. The teardown's own lines go where they go
   under `--server`.
-- **Exit:** `0` only when every named bot was seen live again; `2` for
+- **Refused targets:** the exact full [refusal message](#persona-agent-refused) goes to the terminal and `clean_restart.log`, without a new wrapper. Supported named peers still restart, but any refused target makes the exit 1. Refused-only selection exits before the server/restart-delay checks or agent-director initialization; it never reports `not seen relaunched` for that target.
+- **Exit:** `0` only when no target is refused and every named bot was seen live again; `2` for
   the usage line; `1` otherwise. After a bot that could not be stopped,
   the relaunch lines come first, then the `could not stop <N> persona(s)`
   last line.
@@ -6757,7 +6762,7 @@ and `<s>` is the wait in seconds.
 |---|---|---|
 | `Usage: claude-slack-channel-bots clean_restart --server, or claude-slack-channel-bots clean_restart <bot name or key> [<bot name or key>…]` (terminal only, exit 2) | No argument, `--server` with anything else, any other argument starting with `-`, or an empty argument. Nothing was loaded or stopped. | Run it again with one form. After an upgrade, from a terminal: `--server`. From a bot, name only other bots. |
 | `clean_restart: argument <n> names no persona in the running configuration (declared: <personas>); nothing was stopped` (exit 1) | The `<n>`th argument is no persona's name or key in the configuration the server runs (the last-applied record, else `config.json`). It is never repeated, in case a token was typed there; `<personas>` is `none` when none is declared. | Use a name or key from the list; quote a name with spaces. |
-| `clean_restart: no server is running, so nothing would relaunch the named bots; nothing was stopped. Run clean_restart --server from a terminal (not from a bot's session), or start, instead` (exit 1) | `STATE_DIR/server.pid` is absent or stale, read as `stop` reads it. | With the operator's say-so, `claude-slack-channel-bots start`, which brings up every bot, or `clean_restart --server` from a terminal. |
+| `clean_restart: no server is running, so nothing would relaunch the named bots; nothing was stopped. Run clean_restart --server from a terminal (not from a bot's session), or start, instead` (exit 1) | `STATE_DIR/server.pid` is absent or stale, read as `stop` reads it. | With the operator's say-so, `claude-slack-channel-bots start`, which brings up supported bots, or `clean_restart --server` from a terminal. |
 | `clean_restart: session_restart_delay is 0, so the server would not relaunch the named bots; nothing was stopped. Run clean_restart --server from a terminal (not from a bot's session) instead` (exit 1) | Auto-restart is off in the applied configuration, so a stopped bot would stay down. | With the operator's say-so, `clean_restart --server` from a terminal. For the list form later, set a non-zero `session_restart_delay`, confirm the change, and restart the server: the running server keeps the value it started with. |
 | `clean_restart: <bot> was relaunched by the server` | The bot was stopped and its row reads live again. | Nothing. |
 | `clean_restart: <bot> was stopped but not seen relaunched within <s> s; the server relaunches it on its own schedule: see server.log` (exit 1) | The bot was stopped, but its row did not read live within the wait: its relaunch waits the full, possibly backed-off, delay, or something holds it. | Read its lines in `server.log` (`grep -F '(key=<key>)'`): a hold or *Cannot launch* notice, a bring-up retry, or a launch failure. Follow that entry. Otherwise wait for the server's relaunch; don't start the bot by hand. If `session_restart_delay` was changed from `0` since the server started, the server won't relaunch it: restart the server (`clean_restart --server` from a terminal). This is a known limitation: the command reads the last-applied record, while the running server keeps its start-time value. |
@@ -7137,16 +7142,18 @@ read that configuration.
 is no last-applied record (`config.json.last-applied`, see
 [The last-applied record](#the-last-applied-record)): a fresh install
 without an authority. An existing authority must be preserved during recovery. The
-first violation stops the start before any persona is brought up: nothing
+first whole-file violation stops the start before any persona is brought up: nothing
 connects to Slack and nothing is launched. Credentials content and whether
 directories exist are never checked here; those are bring-up checks with the
 classes above.
+
+Missing or invalid persona `agent_delivery` instead refuses only that persona, with a nonfatal startup entry; see [`persona-agent-refused`](#persona-agent-refused). All other rules still reject the whole file, even on a refused entry.
 
 An ordinary start runs the recorded applied configuration, so restarting does not apply a `config.json` edit. A refused start may read that file as separately preserved input for [reviewed recovery](#reload-shared-recovery).
 
 The running server still
 checks an edit (a missing `config.json` included), within about 5 s once a start's bring-up is done (see
-[The last-applied record](#the-last-applied-record)). If the edit is wrong, it
+[The last-applied record](#the-last-applied-record)). If the edit violates a whole-file rule, it
 writes the error as one `INVALID:` line to `config.json.pending` and logs it
 once per new pending review under [`reload-invalid`](#reload-invalid) in
 `server.log`; unchanged checks are quiet, and confirmation follows the
@@ -7194,12 +7201,14 @@ validated before it can be confirmed. See the
 
 Before applying `config.json`, the server validates server-wide settings and all shared persona fields in both modes. `channel_mode` accepts only `strict` (the default) and `open`; other values are rejected. Keys from an earlier release are rejected and need a manual edit; see [Removed configuration keys](#removed-configuration-keys).
 
+Only missing or invalid persona `agent_delivery` yields a per-persona refusal; an all-refused configuration or applied record is valid. Every other violation below rejects the whole file, including on a refused entry.
+
 In both modes:
 
 - A persona's name or key equals another persona's name or key.
 - A persona's key starts with another persona's key (see [Persona name and key](../../docs/configuration.md#persona-name-and-key)).
 - Two personas share a `working_directory` or a `credentials_file`, compared by real path, except for the [recorded-input recovery case below](#across-personas).
-- A path or ID is malformed; a required field is missing; a key is unknown; or a value has the wrong type or allowed value.
+- A path or ID is malformed; a required field other than `agent_delivery` is missing; a key is unknown; or a value other than persona `agent_delivery` has the wrong type or allowed value.
 - A `model` is empty, only whitespace or holds a control character, or an `effort` isn't one of `low`, `medium`, `high`, `xhigh` or `max` (case-sensitive). Both are set per persona only: at the top level they are unknown keys.
 - A `channels` entry lacks `id` or an explicit `delivery` of `off`, `mentions`, `all` or `thread_hybrid`, or duplicates a channel.
 - The required `permission_prompts` is invalid: it must name a listed channel (including `off`), an unchanged channel destination covered by the verified-removal exception below, or `dm` with `dm.enabled` set to `true` and `dm.contact`.
@@ -7220,7 +7229,7 @@ This is retained provenance, not an operator-supplied exception flag; only a con
 | `the configuration must be a JSON object, got <type>.` | Top level isn't an object. | Wrap it in `{ … }`. |
 | A key belonging to the pre-persona shape | See [Pre-persona configuration](#pre-persona-configuration). | |
 | `unknown top-level field(s) in config.json: "chanels".`, or `…: 1 field whose name is not shown (it is not a plain setting name, so it could be a pasted secret).`, or `…: "chanels", plus 2 fields whose names are not shown (they are not plain setting names, so they could be pasted secrets).` | A top-level key the server doesn't know (often a typo). Only names made of letters and underscores (up to 48 characters) are shown; any other name (one with a digit such as `channels2`, a dash, a dot, or a pasted token) is only counted. | Remove or correct it. For an unshown field, compare the file's top-level keys with the settings in `docs/configuration.md`. |
-| `unknown top-level field(s) in config.json: "model".`, `… "effort".` or `… "reaction_notices".` | `model`, `effort` or `reaction_notices` written at the top level: each is set per persona only. | Set it on each persona that should use it, and remove the top-level key. |
+| `unknown top-level field(s) in config.json: "model".`, `… "effort".`, `… "reaction_notices".` or `… "agent_delivery".` | `model`, `effort`, `reaction_notices` or `agent_delivery` written at the top level: each is set per persona only. | Set it on each persona that should use it, and remove the top-level key. |
 | `claude_director_poll_interval_ms has been renamed to agent_director_poll_interval_ms …` | Old key name. | Rename it. |
 | `personas is required: an array of persona entries, which may be empty.` / `personas must be an array, got <type>.` | Missing or wrong type. | Add `"personas": [ … ]`. |
 | Server-wide type and range errors: `<key> must be a non-negative number.`, `<key> is invalid. Allowed values are: ….`, `<key> must be a boolean.`, `<key> must be a non-empty string when set.`, `<key> must be a string when set.`, `<key> must be a positive integer (>= 1) when set.`, `agent_director_poll_interval_ms must be a positive integer in [200, 3600000].`, `agent_director_call_timeout_ms must be a positive integer in [1000, 3600000].`, `cron_table_path must be a non-empty string.`, `cron_log_path must be a non-empty string.` | A server-wide setting has the wrong type or is out of range. | Correct the named key. |
@@ -7230,7 +7239,16 @@ This is retained provenance, not an operator-supplied exception flag; only a con
 
 Every row below applies to submitted configuration in both modes; shared persona fields are always validated.
 
-`agent_delivery` is checked in both ordinary configuration and the applied record after the other entry and cross-setting rules. The first violation causes whole-file startup refusal or an `INVALID` pending preview, with the existing `personas[i]` and Bot name/key prefix; rejected data is never echoed. A top-level occurrence uses the existing unknown-key rejection, not a per-Bot refusal.
+Missing or invalid `agent_delivery` refuses the persona alone in both modes, in configuration, applied-record and pending-input checks. It is required with no default or inheritance, and accepts only the case-sensitive strings `"typed"` and `"busy_send"`. Rejected data is never echoed. Every other entry/global rule still rejects the whole file, including on a refused entry; a top-level `agent_delivery` is an unknown-key rejection.
+
+The two safe refusal reasons, after the persona prefix, are:
+
+- **Missing:** `agent_delivery is required: add "agent_delivery": "typed" or "agent_delivery": "busy_send". Typed types messages in as a person would and is needed where Busy Send is refused, such as the InferenceHub/Bedrock endpoint. Busy Send holds messages and hands them over when the Bot is ready.`
+- **Invalid:** `agent_delivery is invalid. Allowed values are: typed, busy_send.` This includes another string or letter case, an empty string, a number, boolean, array, object or `null`.
+
+Add or replace the persona's value with one of those exact strings. Do not omit the required key. For an existing installation, follow [Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery); saving an edit alone does not change the applied record.
+
+Each refusal writes a nonfatal startup diagnostic; see [`persona-agent-refused`](#persona-agent-refused). The remaining errors below reject the whole file.
 
 | Message (after the persona prefix) | Mode | Cause | Fix |
 |---|---|---|---|
@@ -7245,7 +7263,6 @@ Every row below applies to submitted configuration in both modes; shared persona
 | `effort is invalid. Allowed values are: low, medium, high, xhigh, max.` | both | `effort` is another value, such as `ultracode` or `High` (case-sensitive), or isn't a string. The value is never shown. Checked right after `model`, in the same order as the `model` row says, with shape errors reported first. | Use one of `low`, `medium`, `high`, `xhigh`, `max`, lower-case, or remove the key. |
 | `reaction_notices must be a boolean.` | both | The supplied persona value is a string, number, `null`, array or object. The rejected value is never shown. Checked after `effort` and before channel, DM and destination values; shape errors come first. | Use JSON `true` or `false`, or remove the persona key to restore the default `true`. |
 | `dm must be a JSON object, got <type>.` | both | Wrong shape. | Fix the shape. |
-| `agent_delivery is invalid. Allowed values are: typed, busy_send.` | both | Only the case-sensitive strings `"typed"` and `"busy_send"` are accepted; other strings or case, the empty string, non-strings and `null` fail. | Use an exact allowed string or omit the key on 0.19.3; set one on every Claude Bot to prepare for the next release. See [Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery). |
 | `channels must be an array, got <type>.` / `channels[<j>] must be a JSON object, got <type>.` | both | Wrong shape. | Fix the shape. |
 | `channels[<j>].id is required.` / `channels[<j>].delivery is required.` | both | A channel entry lacks a key. | Every channel needs `id` and `delivery`. |
 | `channels[<j>].id must be a Slack channel ID matching ^[CG][A-Z0-9]+$.` | both | Malformed channel ID (a name, a lower-case ID, a URL). | Use the channel ID, e.g. `C0123ABCD`. |
@@ -7257,6 +7274,23 @@ Every row below applies to submitted configuration in both modes; shared persona
 | `the persona has no channels and dm.enabled is not true, so it can receive no messages. Add a channel or set dm.enabled to true.` | both | Zero channels with DMs off, without verified-removal evidence for an already validated, unchanged destination in the same incarnation. Checked before the two destination rules below. | Without that evidence, add a channel or turn DMs on. The [verified-removal exception above](#the-load-time-rules) requires neither for an unrelated edit. |
 | `permission_prompts names channel <id>, which is not in the persona's channels.` | both | The destination channel is unlisted and lacks the same-incarnation verified-removal evidence for an already validated, unchanged destination. | Unless the [verified-removal exception above](#the-load-time-rules) applies, add the channel to `channels` with an explicit delivery value (`off` is allowed), or pick one it lists. New or changed destinations and replacement identities cannot use old removal evidence. |
 | `permission_prompts is "dm" but dm.contact is not set.` / `… but dm.enabled is not true.` / `… but dm.contact is not set and dm.enabled is not true.` | both | A `dm` destination needs DMs enabled and a contact. | Set `dm.contact` and `"dm": {"enabled": true, …}`, or use a listed channel. |
+
+### `persona-agent-refused`
+
+At each server start, each refused persona emits one normal log line and one nonfatal startup-errors entry:
+
+```text
+[slack] persona-agent-refused: <full refusal.message>
+[<timestamp>] [persona-agent-refused] <full refusal.message>
+```
+
+The full message is `Persona config validation error: personas[<i>] "<name>" (key=<key>): <reason>`, with the rendered name/key and one safe reason above. Nothing is posted to Slack, and bring-up retries never repeat this reporting.
+
+A refused persona stays configured but never up: CSCB reads no credentials for it, opens no Slack connection, admits no MCP session and delivers no work. It performs no automatic persona-specific agent-director launch, resume, reuse, reconnect, pause, kill or read for that persona. Other personas run; an all-refused configuration starts with none up.
+
+While its identity is unchanged, its row, running session, queue, Thread Memory, input holds, incarnation and channel choices remain intact, and its key is not retired. Accepted `/interject` and cron work still enters its durable queue and waits. Removal, a destructive path edit or a key-changing rename keeps ordinary identity teardown and retirement handling; refusal does not override that handling.
+
+The CLI reads the applied record first. `stop --stop-bots` includes refused personas in its checked teardown. `clean_restart --server` leaves their sessions alone, skipping their precheck, probe, pause, kill and relaunch wait, even when every persona is refused. A named restart prints the same full refusal message, leaves that target untouched, processes supported selected peers and exits 1; a refused-only selection creates no agent-director client. This is neither an unknown target nor a bot `not seen relaunched`.
 
 ### Removed configuration keys
 
@@ -8111,7 +8145,7 @@ Repair never retries an unknown or proven-not-applied assignment, and finite Sla
 ### The last-applied record can't be read or is invalid
 
 - **Line:** `[slack] Fatal: last-applied record error — <cause>` names `config.json.last-applied`; malformed JSON identifies only its position, never its contents.
-- **Cause:** The shared authority is unreadable, is not a regular file, is malformed or fails schema/evidence validation.
+- **Cause:** The shared authority is unreadable, is not a regular file, is malformed or fails schema/evidence validation. Missing or invalid persona `agent_delivery` is excluded: an otherwise valid record, including one written without that key, starts with those personas refused. It does not fall back to edited `config.json`.
 - **Effect:** Startup refuses without falling back to `config.json`. Shared authority and configuration have no size cap; credentials and agent-director settings keep their independent 64 KiB limits. Neither writable storage, elapsed time, a queue acceptance nor a new mention proves missing state recovered, and no default listening choice supplies it.
 - **Fix:** Preserve the authority, prepared input and pending evidence. Correct read/permission failures before requesting [reviewed recovery](#reload-shared-recovery); unreadable or nonregular evidence cannot be staged. Only the running owner can supply a restoration anchor; without one, explicitly review replacement choices and lost history. Never delete the record or import an older copy as authority.
 - **A hand-written record that has never started:** when `<cause>` is a removed-key message from a record written by hand for an upgrade, correct both baseline files as [Removed configuration keys](#removed-configuration-keys) says. Reviewed repair is for an adopted authority. That start also logs `[slack] reload-shared-recovery: unresolved. No trustworthy authority anchor; …`, and the refusal ends "restore trustworthy authority evidence before starting again". For this record, correcting both baseline files is that restoration; it needs no request.
@@ -8361,6 +8395,7 @@ Reply reminder observation and migration-cleanup failures are server-log lines o
 
 The following classes are **non-fatal** failures while preparing or launching personas at server start. A line for a failed agent-director call ends with agent-director's error name and, when it gives one, its description as `message="…"`, on one line, with token-like text redacted and long text cut short. At a later launch, the same failures are `server.log` lines only; the persona classes written while the server runs are listed under "Written while the server runs" below.
 
+- `persona-agent-refused` — missing or invalid `agent_delivery` leaves one persona configured but out of service. One entry and one normal log line per persona per start, no Slack post or retry reporting; see [refusal and remedy](#persona-agent-refused).
 - `ad-same-user-unenforced` — the platform gives no process user ID, so the check that `~/.config/agent-director/state.db` belongs to the CSCB user is skipped. Run CSCB on a supported platform (see [Supported platforms](../../README.md#supported-platforms-inherited-from-agent-director)).
 - `spawn-failed` — launching or resuming a persona's instance failed; the line names the persona and the step. The server keeps running; see "Session not restarting after crash" in [Symptom reference](#symptom-reference) for how restarts are retried. An instance the failed launch left still starting is waited out and never ended; see "A persona's instance is still starting" in [Symptom reference](#symptom-reference). A refusal by agent-director writes no entry: see [agent-director refuses a persona](#agent-director-refuses-a-persona-it-is-retried-on-its-own).
 - `spawn-failure-post` — posting a `Spawn failure:` notice to a persona's destination failed. The notice is held and retried; see "A permission prompt or notice doesn't arrive" in [Symptom reference](#symptom-reference).
@@ -8461,6 +8496,10 @@ See the `Session connected with CWD "<path>" — no matching persona` and `Sessi
 
 See [Triage](#triage), [Reading a persona line](#reading-a-persona-line), the [persona diagnostic classes](#persona-diagnostic-classes) and [A persona is down but its instance is still running](#a-persona-is-down-but-its-instance-is-still-running).
 If it went silent after a `model` change, see [the model-error entry](#symptom-a-persona-seems-silent-after-its-model-was-set-or-changed).
+
+### Symptom: A persona is refused, or its named restart prints an Agent Delivery refusal
+
+See [`persona-agent-refused`](#persona-agent-refused) for the required Agent Delivery declaration, safe reasons and restart behavior.
 
 ### Symptom: A persona seems silent after its `model` was set or changed
 

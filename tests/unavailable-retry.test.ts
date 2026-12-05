@@ -1,3 +1,4 @@
+import { isSupportedPersona } from '../src/config.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 useImmediateTypingLifecycle()
 
@@ -1276,7 +1277,7 @@ describe('unavailable retry: what arms the timer', () => {
       const poller = startManualPoller({
         getClient: () => h.stub.client as unknown as ReturnType<PollerDeps['getClient']>,
         clientFor: () => undefined,
-        getPersona: (k) => h.config.personas.find((p) => p.key === k),
+        getPersona: (k) => h.config.personas.filter(isSupportedPersona).find((p) => p.key === k),
         getPersonaConfig: () => h.config,
         emitTrail: () => {},
         log: (...args) => {
@@ -4949,7 +4950,7 @@ describe('unavailable retry: ENVIRONMENT arms from any verb, is never counted, i
       const poller = startManualPoller({
         getClient: () => h.stub.client as unknown as ReturnType<PollerDeps['getClient']>,
         clientFor: () => undefined,
-        getPersona: (k) => h.config.personas.find((p) => p.key === k),
+        getPersona: (k) => h.config.personas.filter(isSupportedPersona).find((p) => p.key === k),
         getPersonaConfig: () => h.config,
         emitTrail: () => {},
         log: () => {},

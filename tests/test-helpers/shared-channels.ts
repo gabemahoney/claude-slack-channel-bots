@@ -1,3 +1,4 @@
+import { isSupportedPersona } from '../../src/config.ts'
 /** Shared-authority fixtures: production schema, serializer and durable writer only. */
 import { expect } from 'bun:test'
 import { createHash } from 'node:crypto'
@@ -459,7 +460,7 @@ export function makeMembershipHarness(stateDir: string, options: {
     /** Install the exact production bytes, then report an uncertain directory sync. */
     unsyncWrites(predicate: typeof unsyncedWrite) { unsyncedWrite = predicate },
     allowAdmission(allowed: boolean) { admission = allowed },
-    async start() { await h.clock.advanceTo(options.startTime ?? MEMBERSHIP_FIXTURE_TIME); for (const persona of h.config!.personas) { if (options.realBringUp) await bringUps.bringUp(persona, h.config!.personas); else await h.bringUp(persona) } },
+    async start() { await h.clock.advanceTo(options.startTime ?? MEMBERSHIP_FIXTURE_TIME); for (const persona of h.config!.personas.filter(isSupportedPersona)) { if (options.realBringUp) await bringUps.bringUp(persona, h.config!.personas); else await h.bringUp(persona) } },
     async scan() { await h.clock.runNext(); await h.clock.flush() },
     async event(member: boolean, channel: string = SHARED_CHANNEL_IDS.primary, extra: { key?: string; id?: string; timestamp?: string; event?: Partial<SlackEvent>; envelope?: EnvelopeOverrides } = {}) {
       const stub = h.stub(h.p(extra.key ?? 'alpha'))

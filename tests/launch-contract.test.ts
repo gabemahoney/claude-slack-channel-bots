@@ -194,19 +194,20 @@ const SPAWN_ROUTES: ReadonlyArray<readonly [string, SpawnRoute]> = [
 
 describe('spawn start arguments and Start Labels', () => {
   // Three routes cover the three call contracts; the unrelated model/effort
-  // matrix below remains separate from this optional metadata.
+  // matrix below remains separate from the required delivery declaration.
   const bridgeRoutes = [SPAWN_ROUTES[0]!, SPAWN_ROUTES[2]!, SPAWN_ROUTES[4]!]
-  test.each(bridgeRoutes.flatMap(([label, route]) => [undefined, ...AGENT_DELIVERY_VALUES].map(agent_delivery => ({ label, route, agent_delivery }))))(
+  test.each(bridgeRoutes.flatMap(([label, route]) => AGENT_DELIVERY_VALUES.map(agent_delivery => ({ label, route, agent_delivery }))))(
     '$label, agent_delivery=$agent_delivery: the complete launch contract and neighbour stay unchanged',
     async ({ route, agent_delivery }) => {
       const own: StartValues = { model: 'own-test-model', effort: 'high' }
       const neighbour: StartValues = { model: 'neighbour-test-model', effort: 'medium' }
-      const h = buildWith([neighbour, { ...own, ...(agent_delivery === undefined ? {} : { agent_delivery }) }], route.options)
-      // Keep the oracle independent of bridge-sensitive shared builders,
-      // with identical paths and every persona's declaration removed.
+      const other = AGENT_DELIVERY_VALUES.find(value => value !== agent_delivery)!
+      const h = buildWith([{ ...neighbour, agent_delivery: other }, { ...own, agent_delivery }], route.options)
+      // Both declarations are supported; changing delivery alone must leave
+      // today's complete argv, labels, environment and template unchanged.
       const baselineConfig = {
         ...h.config,
-        personas: h.config.personas.map(({ agent_delivery: _bridge, ...persona }) => persona),
+        personas: h.config.personas.map(persona => ({ ...personaOf(h, persona.key), agent_delivery: other })),
       }
       const baseline = { ...h, config: baselineConfig }
       expect(buildTemplateParams(h.config)).toEqual(buildTemplateParams(baselineConfig))
@@ -220,7 +221,7 @@ describe('spawn start arguments and Start Labels', () => {
       expect((await h.launch(q)).action).toBe('spawned')
       await h.settle()
       expect(h.stub.calls.spawnCalls.at(-1)).toEqual(expectedPlainSpawn(baseline, q, neighbour))
-      expect(Object.hasOwn(personaOf(h, q), 'agent_delivery')).toBe(false)
+      expect(personaOf(h, q).agent_delivery).toBe(other)
     },
   )
 

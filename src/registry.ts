@@ -76,6 +76,8 @@ import {
   type ChannelMode,
   type DeliveryMode,
   type Persona,
+  type ConfiguredPersona,
+  isSupportedPersona,
   type ReplySettings,
 } from './config.ts'
 import { channelDeliveryFor } from './delivery-decision.ts'
@@ -186,9 +188,9 @@ export interface MatchPersonaOptions {
  */
 export function matchPersonaByRootsPath(
   rootsPath: string,
-  personas: readonly Persona[],
+  personas: readonly ConfiguredPersona[],
   options: MatchPersonaOptions = {},
-): Persona | undefined {
+): ConfiguredPersona | undefined {
   const { realpath, log = (line: string) => console.error(line) } = options
   const target = resolveRealPath(rootsPath, realpath)
   const matches = personas.filter((p) => resolveRealPath(p.working_directory, realpath) === target)
@@ -249,7 +251,7 @@ export type SessionAdmission =
   /** No persona (or more than one) matches the roots working directory. */
   | { kind: 'unmatched' }
   /** The matched persona is not up: refuse the session and keep any session already registered for it. */
-  | { kind: 'not-up'; persona: Persona }
+  | { kind: 'not-up'; persona: ConfiguredPersona }
   /**
    * The roots working directory is held for an old life that may still be
    * running: refuse the session, whichever persona
@@ -312,7 +314,7 @@ export function sessionHeldRefusalLine(directory: string, instanceIds: readonly 
  */
 export function decideSessionAdmission(
   rootsPath: string,
-  personas: readonly Persona[],
+  personas: readonly ConfiguredPersona[],
   options: SessionAdmissionOptions,
 ): SessionAdmission {
   const log = options.log ?? ((line: string) => console.error(line))
@@ -323,7 +325,7 @@ export function decideSessionAdmission(
   }
   const persona = matchPersonaByRootsPath(rootsPath, personas, options)
   if (!persona) return { kind: 'unmatched' }
-  if (options.isPersonaUp(persona.key)) return { kind: 'admitted', persona }
+  if (isSupportedPersona(persona) && options.isPersonaUp(persona.key)) return { kind: 'admitted', persona }
   const why = options.describeNotUp ? ` (${options.describeNotUp(persona.key)})` : ''
   log(
     `[slack] Session refused: persona ${renderPersonaRef(persona.name, persona.key)} is not up${why} — ` +

@@ -50,6 +50,7 @@ const name = process.env.DISPLAY_PERSONA!
 const channel = process.env.DISPLAY_CHANNEL!
 const work = process.env.DISPLAY_WORK!
 const config = configModule.resolvePersonaConfig({ personas: [{ name,
+  agent_delivery: 'busy_send',
   credentials_file: join(root, 'unused-credentials.json'), working_directory: work,
   channels: [{ id: channel, delivery: 'all' }], permission_prompts: channel,
 }], bind: '127.0.0.1', port: 3100 }, root)

@@ -319,12 +319,12 @@ function classes(c: Partial<Classes>): Classes {
   }
 }
 
-describe('optional agent_delivery declarations', () => {
-  const declarations = [undefined, ...AGENT_DELIVERY_VALUES]
+describe('supported agent_delivery declarations', () => {
+  const declarations = AGENT_DELIVERY_VALUES
   test.each(CHANNEL_MODES.flatMap(channel_mode => declarations.flatMap(before => declarations.map(after => ({ channel_mode, before, after })))))(
     '$channel_mode, $before to $after: parsed declarations belong only to the in-place class',
     ({ channel_mode, before, after }) => {
-      const declared = (value: typeof before): Partial<PersonaInput> => value === undefined ? {} : { agent_delivery: value }
+      const declared = (value: typeof before): Partial<PersonaInput> => ({ agent_delivery: value })
       const changed = before !== after
       expect(IN_PLACE_SETTINGS).toContain('agent_delivery')
       expect(UNCOMPARED_PERSONA_FIELDS).not.toContain('agent_delivery')

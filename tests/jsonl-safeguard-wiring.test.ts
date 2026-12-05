@@ -160,9 +160,9 @@ test('AD owns pre-trust: server installs no native trust writer', () => {
 describe('server.ts removes legacy hooks without installing a pre-launch hook', () => {
   test('cleans the loaded personas before bring-up', () => {
     const loaded = loadedConfigName(SERVER_CODE)
-    const calls = callsOf('removeLegacyReplyHooks').filter(at => splitTopLevel(callArguments(SERVER_CODE, at))[0]?.startsWith(`${loaded}.personas.map(`))
+    const calls = callsOf('removeLegacyReplyHooks').filter(at => splitTopLevel(callArguments(SERVER_CODE, at))[0]?.startsWith(`${loaded}.personas.filter(isSupportedPersona).map(`))
     expect(calls).toHaveLength(1)
-    expect(splitTopLevel(callArguments(SERVER_CODE, calls[0]!))).toEqual([`${loaded}.personas.map(persona => persona.claude_config_dir)`])
+    expect(splitTopLevel(callArguments(SERVER_CODE, calls[0]!))).toEqual([`${loaded}.personas.filter(isSupportedPersona).map(persona => persona.claude_config_dir)`])
     expect(calls[0]).toBeLessThan(startBringUpAt())
     expect(SERVER_CODE).not.toMatch(/\b(?:setPreLaunchReplyGuard|preLaunchReplyGuard|stopHookBootstrap)\s*\(/)
   })

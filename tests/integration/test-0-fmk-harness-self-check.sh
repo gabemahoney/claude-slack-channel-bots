@@ -1631,6 +1631,7 @@ leg_live_start() {
   "personas": [
     {
       "name": "${LIVE_NAME}",
+      "agent_delivery": "busy_send",
       "credentials_file": "${creds}/live.json",
       "working_directory": "${work}",
       "claude_config_dir": "${config_dir}",
@@ -1718,6 +1719,7 @@ leg_mcp_session() {
   "personas": [
     {
       "name": "${MCP_NAME}",
+      "agent_delivery": "busy_send",
       "credentials_file": "${creds}/mcp.json",
       "working_directory": "${work}",
       "claude_config_dir": "${config_dir}",

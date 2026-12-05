@@ -4474,7 +4474,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
     mkdirSync(join(stateDir,'queue'))
     const config = join(stateDir,'config.json'), record = config+'.last-applied'
     function configFor(delay: number, cwd=work) {
-      const input = makePersonaConfigInput({session_restart_delay:delay,personas:[{name,credentials_file:join(root,'credentials.json'),working_directory:cwd,channels:[{id:channel,delivery:'all'}],permission_prompts:channel}]},stateDir)
+      const input = makePersonaConfigInput({session_restart_delay:delay,personas:[{name,agent_delivery:'busy_send',credentials_file:join(root,'credentials.json'),working_directory:cwd,channels:[{id:channel,delivery:'all'}],permission_prompts:channel}]},stateDir)
       const bytes=Buffer.from(JSON.stringify(input));writeFileSync(config,bytes)
       writeFileSync(record,serializeSharedChannelState(initialSharedChannelState(bytes,parsePersonaConfigBytes(bytes,config,stateDir))))
     }

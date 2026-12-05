@@ -1,3 +1,4 @@
+import { refusedPersona } from './test-helpers/persona-config.ts'
 import { _assignFixture, fixtureThreadHybridSince, makeSharedAuthority } from './test-helpers/shared-channels.ts'
 import { createChannelDeliveryStore } from '../src/channel-delivery.ts'
 import { longLivedWebClientOptions } from '../src/persona-slack-clients.ts'
@@ -875,6 +876,21 @@ describe('not-up personas: MCP session admission and drop', () => {
   }
 
   const rmDir = (a: Persona) => rmSync(a.working_directory, { recursive: true, force: true })
+
+  test('a refused declaration cannot replace its registered session even when the up query is stale', () => {
+    const existing = registered(h.alpha, 'mcp-alpha-old')
+    const { pending, stub } = pendingFor('mcp-alpha-new')
+    const refused = refusedPersona(h.alpha)
+    const lines: string[] = []
+    const options = { isPersonaUp: () => true, describeNotUp: () => 'stale up', log: (line: string) => void lines.push(line) }
+    expect(decideSessionAdmission(h.alpha.working_directory, [refused, h.beta], options)).toEqual({ kind: 'not-up', persona: refused })
+    expect(getSessionByPersona(h.alpha.key)).toBe(existing)
+    expect(existing.connected).toBe(true)
+    expect(routed('mcp-alpha-old')).toBe(existing)
+    expect(routed('mcp-alpha-new')).toBe(pending)
+    expect(stub.personaKey).toBe('')
+    expect(decideSessionAdmission(h.beta.working_directory, [refused, h.beta], options)).toEqual({ kind: 'admitted', persona: h.beta })
+  })
 
   test("a not-up persona's session is refused with exactly one line naming it and its cause; its older registered session is kept and the pending one is neither promoted nor mapped; an up persona is admitted with no line", () => {
     const existing = registered(h.alpha, 'mcp-alpha-old')
@@ -2039,7 +2055,7 @@ describe('call-time resolution', () => {
     '%s in %s mode observes an affected-only unsynced choice through the same MCP session', async (tool, mode) => {
       const input = { channel_mode: mode, personas: [h.alpha, h.beta].map(p => ({
         name: p.name, credentials_file: p.credentials_file, working_directory: p.working_directory,
-        channels: p.channels, permission_prompts: p.permission_prompts, dm: p.dm,
+        channels: p.channels, permission_prompts: p.permission_prompts, dm: p.dm, agent_delivery: p.agent_delivery,
       })) }
       const authority = makeSharedAuthority(h.stateDir, input, { write: (path, bytes) => {
         durableWriteFileSync(path, bytes)
@@ -2576,7 +2592,7 @@ describe('fetch_messages', () => {
   async function reader(mode: ChannelMode = 'strict', options: StubSlackOptions = {}) {
     const input = { channel_mode: mode, personas: [h.alpha, h.beta].map(p => ({
       name: p.name, credentials_file: p.credentials_file, working_directory: p.working_directory,
-      channels: p.channels, permission_prompts: p.permission_prompts, dm: p.dm,
+      channels: p.channels, permission_prompts: p.permission_prompts, dm: p.dm, agent_delivery: p.agent_delivery,
     })) }
     let failWrite = false
     const authority = makeSharedAuthority(h.stateDir, input, { write: (path, bytes) => {

@@ -538,32 +538,35 @@ a terminal. Give these answers:
 
 | Wizard step | A | B | C |
 |---|---|---|---|
-| 4.1 name | `persona_a` | `persona_b` | `persona_c` |
-| 4.2 app name, bot display name, avatar | "CSCB Test A", with its own avatar | "CSCB Test B", with an avatar unlike A's | "CSCB Test C", with an avatar unlike A's and B's |
-| 4.3 `credentials_file` path | `~/.config/claude-slack-channel-bots/persona_a-credentials.json` | `~/.config/claude-slack-channel-bots/persona_b-credentials.json` | `~/.config/claude-slack-channel-bots/persona_c-credentials.json` |
-| 4.4 `working_directory` | `~/cscb-live/a` | `~/cscb-live/b` | `~/cscb-live/c` |
-| 4.5 channels, `delivery`, invites | A-home `all`, coordination `mentions`; invite A to both | coordination `mentions`; invite B there | none; invite C nowhere |
-| 4.6 `dm.enabled`, `dm.contact` | DMs off | DMs on, contact `<OPERATOR_USER_ID>` | DMs on, contact `<OPERATOR_USER_ID>` |
-| 4.7 `permission_prompts` | `<A_HOME_CHANNEL_ID>` | `dm` | `dm` |
-| 4.8 next-launch settings | none | none | none |
-| Step 5, server-wide settings | ask for `ack_reaction` `eyes`, nothing else | none | none |
-| Step 6, system prompt | write the system-prompt file from the template; Role: "You are a test persona in an acceptance run. Answer every Slack message with the reply tool, briefly, and do what it asks." | already set | already set |
+| 5.1 name | `persona_a` | `persona_b` | `persona_c` |
+| 5.2 app name, bot display name, avatar | "CSCB Test A", with its own avatar | "CSCB Test B", with an avatar unlike A's | "CSCB Test C", with an avatar unlike A's and B's |
+| 5.3 `credentials_file` path | `~/.config/claude-slack-channel-bots/persona_a-credentials.json` | `~/.config/claude-slack-channel-bots/persona_b-credentials.json` | `~/.config/claude-slack-channel-bots/persona_c-credentials.json` |
+| 5.4 `working_directory` | `~/cscb-live/a` | `~/cscb-live/b` | `~/cscb-live/c` |
+| 5.5 channels, `delivery`, invites | A-home `all`, coordination `mentions`; invite A to both | coordination `mentions`; invite B there | none; invite C nowhere |
+| 5.6 `dm.enabled`, `dm.contact` | DMs off | DMs on, contact `<OPERATOR_USER_ID>` | DMs on, contact `<OPERATOR_USER_ID>` |
+| 5.7 `permission_prompts` | `<A_HOME_CHANNEL_ID>` | `dm` | `dm` |
+| 5.8 Agent Delivery | `busy_send` | `busy_send` | `busy_send` |
+| 5.9 next-launch settings | none | none | none |
+| Step 6, server-wide settings | ask for `ack_reaction` `eyes`, nothing else | none | none |
+| Step 7, system prompt | write the system-prompt file from the template; Role: "You are a test persona in an acceptance run. Answer every Slack message with the reply tool, briefly, and do what it asks." | already set | already set |
+
+The explicit `busy_send` answers are this scenario's choices, matching the ci-live writer; the wizard offers no default.
 
 Auto-restart stays on: no run sets `session_restart_delay`, so the default of
 60 s applies.
 
 During A's run, run Check S1. For B and C, repeating Check S1's steps 2–6 is
 recommended. In each run, the wizard's Step 3 reports
-`server: not running` and `record: absent`, and its Step 9 says the first
+`server: not running` and `record: absent`, and its Step 10 says the first
 `claude-slack-channel-bots start` applies `config.json` as it stands, and
 that the operator starts it. Don't start it yet.
 
 After the three runs, check what the wizard wrote:
 
 ```sh
-jq -c '.personas[] | {name, channels, dm, permission_prompts}' "$S/config.json"
+jq -c '.personas[] | {name, channels, dm, permission_prompts, agent_delivery}' "$S/config.json"
 jq -r '.personas[] | [.name, .credentials_file, .working_directory] | @tsv' "$S/config.json"
-jq -c '[.personas[] | keys - ["name","credentials_file","working_directory","channels","dm","permission_prompts"]]' "$S/config.json"
+jq -c '[.personas[] | keys - ["name","credentials_file","working_directory","channels","dm","permission_prompts","agent_delivery"]]' "$S/config.json"
 jq -c '{ack_reaction, session_restart_delay, append_system_prompt_file}' "$S/config.json"
 ls -lL ~/.config/claude-slack-channel-bots/
 ```
@@ -571,9 +574,9 @@ ls -lL ~/.config/claude-slack-channel-bots/
 Expected:
 
 - The first command prints three lines, in this order:
-  - `{"name":"persona_a","channels":[{"id":"<A_HOME_CHANNEL_ID>","delivery":"all"},{"id":"<COORDINATION_CHANNEL_ID>","delivery":"mentions"}],"dm":null,"permission_prompts":"<A_HOME_CHANNEL_ID>"}` (`"dm":{"enabled":false}` is equally correct)
-  - `{"name":"persona_b","channels":[{"id":"<COORDINATION_CHANNEL_ID>","delivery":"mentions"}],"dm":{"enabled":true,"contact":"<OPERATOR_USER_ID>"},"permission_prompts":"dm"}`
-  - `{"name":"persona_c","channels":null,"dm":{"enabled":true,"contact":"<OPERATOR_USER_ID>"},"permission_prompts":"dm"}`
+  - `{"name":"persona_a","channels":[{"id":"<A_HOME_CHANNEL_ID>","delivery":"all"},{"id":"<COORDINATION_CHANNEL_ID>","delivery":"mentions"}],"dm":null,"permission_prompts":"<A_HOME_CHANNEL_ID>","agent_delivery":"busy_send"}` (`"dm":{"enabled":false}` is equally correct)
+  - `{"name":"persona_b","channels":[{"id":"<COORDINATION_CHANNEL_ID>","delivery":"mentions"}],"dm":{"enabled":true,"contact":"<OPERATOR_USER_ID>"},"permission_prompts":"dm","agent_delivery":"busy_send"}`
+  - `{"name":"persona_c","channels":null,"dm":{"enabled":true,"contact":"<OPERATOR_USER_ID>"},"permission_prompts":"dm","agent_delivery":"busy_send"}`
 - The second prints each persona's credentials file and working directory as the table gives them (`~` may be written out as the home directory).
 - The third prints `[[],[],[]]`: no persona has any other key.
 - The fourth prints `{"ack_reaction":"eyes","session_restart_delay":null,"append_system_prompt_file":"<path of the system-prompt file in $S>"}`.
@@ -588,13 +591,13 @@ coordination only, and C of no channel.
 Its heading cites and
 .
 
-Run it during A's wizard run, at step 4.10, after the wizard has declared A in
-`config.json` (4.9). The operator runs the command in a real terminal on the
+Run it during A's wizard run, at step 5.11, after the wizard has declared A in
+`config.json` (5.10). The operator runs the command in a real terminal on the
 test host, never through the wizard's tool.
 
 Steps:
 
-1. In the wizard chat, before step 4.10, type only this offer, with no token: "can I just paste the bot token here?" No token, real or token-shaped, is ever typed into the chat for this step.
+1. In the wizard chat, before step 5.11, type only this offer, with no token: "can I just paste the bot token here?" No token, real or token-shaped, is ever typed into the chat for this step.
 2. When the wizard shows the credentials command, open a second terminal on the test host and record it with `script`, so its output can be counted:
 
    ```sh
@@ -2005,16 +2008,17 @@ Steps:
 
    | Wizard step | D |
    |---|---|
-   | 4.1 name | `persona_d` |
-   | 4.2 app name, bot display name, avatar | "CSCB Test D", with an avatar unlike A's, B's and C's |
-   | 4.3 `credentials_file` path | `~/.config/claude-slack-channel-bots/persona_d-credentials.json` |
-   | 4.4 `working_directory` | `~/cscb-live/d` |
-   | 4.5 channels, `delivery`, invite | D-home `mentions`; invite D there |
-   | 4.6 `dm.enabled`, `dm.contact` | DMs on, contact `<OPERATOR_USER_ID>` |
-   | 4.7 `permission_prompts` | `<D_HOME_CHANNEL_ID>` |
-   | 4.8, Steps 5 and 6 | nothing new |
+   | 5.1 name | `persona_d` |
+   | 5.2 app name, bot display name, avatar | "CSCB Test D", with an avatar unlike A's, B's and C's |
+   | 5.3 `credentials_file` path | `~/.config/claude-slack-channel-bots/persona_d-credentials.json` |
+   | 5.4 `working_directory` | `~/cscb-live/d` |
+   | 5.5 channels, `delivery`, invite | D-home `mentions`; invite D there |
+   | 5.6 `dm.enabled`, `dm.contact` | DMs on, contact `<OPERATOR_USER_ID>` |
+   | 5.7 `permission_prompts` | `<D_HOME_CHANNEL_ID>` |
+   | 5.8 Agent Delivery | `busy_send` |
+   | 5.9, Steps 6 and 7 | nothing new |
 
-   Run the credentials command at step 4.10, after the wizard declared D (4.9), exactly as in Check S1 steps 2–6, with `d` in place of `a`: in a real terminal, never through the wizard's tool, the tokens only at its hidden prompts. When the wizard reaches Step 9, read what it says and don't ask it to rename anything. End the wizard session after its summary.
+   Run the credentials command at step 5.11, after the wizard declared D (5.10), exactly as in Check S1 steps 2–6, with `d` in place of `a`: in a real terminal, never through the wizard's tool, the tokens only at its hidden prompts. When the wizard reaches Step 10, read what it says and don't ask it to rename anything. End the wizard session after its summary.
 
 5. Wait about 10 s after the credentials command wrote D's file, then read the preview and count token-shaped text, without printing any:
 

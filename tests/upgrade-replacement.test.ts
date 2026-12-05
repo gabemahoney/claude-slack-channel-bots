@@ -1,3 +1,4 @@
+import { isSupportedPersona } from '../src/config.ts'
 /** one fresh conversation through the real collision/checked lifecycle paths. */
 import type { Client, GetResult, SpawnParams } from 'agent-director'
 import { afterEach, describe, expect, test } from 'bun:test'
@@ -36,7 +37,7 @@ function fleet(state: string, marked = false) {
   mkdirSync(join(memory, '..'), { recursive: true })
   writeFileSync(memory, 'retained memory\n\u0000exact bytes')
   const memoryBefore = readFileSync(memory)
-  setDeliveryPersonaLookup(key => h.config.personas.find(persona => persona.key === key))
+  setDeliveryPersonaLookup(key => h.config.personas.filter(isSupportedPersona).find(persona => persona.key === key))
   h.script({
     getFn: params => params.instance_id === old.instance_id ? row : personaRow(h, q),
     statusFn: params => cannedStatusResult({ state: params.instance_id === old.instance_id ? row.state : 'waiting', ...(row.state === 'pending' ? { launch_started_at: old.launch_started_at } : {}) }),
@@ -306,7 +307,7 @@ describe('earlier-release replacement', () => {
     expect(isTagUpgradePending(f.p)).toBe(false)
     expect(await inspectPersonaUpgrade(f.p, f.persona)).toBe('deferred')
     expect(isTagUpgradePending(f.p)).toBe(true)
-    const reconnect = _buildReconnectSessionAdapter(key => f.h.config.personas.find(persona => persona.key === key))
+    const reconnect = _buildReconnectSessionAdapter(key => f.h.config.personas.filter(isSupportedPersona).find(persona => persona.key === key))
     expect(await reconnect(f.p)).toBe('transient')
     expect(f.kills()).toBe(0)
     expect(f.fresh()).toBe(0)

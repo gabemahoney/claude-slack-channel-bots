@@ -541,6 +541,7 @@ describe('agent_delivery bridge preview', () => {
     const unusual = 'quo"te\\bot'
     const before = baseInput()
     before.personas[1]!.name = unusual
+    before.personas[1]!.agent_delivery = AGENT_DELIVERY_VALUES[0]
     const after = structuredClone(before)
     after.personas[0]!.agent_delivery = AGENT_DELIVERY_VALUES[0]
     after.personas[1]!.agent_delivery = AGENT_DELIVERY_VALUES[1]

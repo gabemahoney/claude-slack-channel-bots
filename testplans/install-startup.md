@@ -61,6 +61,7 @@ cat > ~/.config/claude-slack-channel-bots/config.json << 'EOF'
       "name": "alpha",
       "credentials_file": "~/.config/claude-slack-channel-bots/credentials-alpha.json",
       "working_directory": "/tmp/test-repo-a",
+      "agent_delivery": "busy_send",
       "channels": [
         { "id": "C0TEST1", "delivery": "all" },
         { "id": "C0TEST2", "delivery": "all" }
@@ -71,6 +72,7 @@ cat > ~/.config/claude-slack-channel-bots/config.json << 'EOF'
       "name": "bravo",
       "credentials_file": "~/.config/claude-slack-channel-bots/credentials-bravo.json",
       "working_directory": "/tmp/test-repo-b",
+      "agent_delivery": "busy_send",
       "dm": { "enabled": true, "contact": "U0TEST1" },
       "permission_prompts": "dm"
     }

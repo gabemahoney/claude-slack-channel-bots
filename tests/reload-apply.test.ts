@@ -970,6 +970,69 @@ function indexOf(timeline: readonly LifecycleTimelineEntry[], match: Partial<Lif
 // Additions (at apply)
 // ---------------------------------------------------------------------------
 
+describe('refused declarations retain ordinary apply identity rules', () => {
+  test.each((['supported', 'refused'] as const).flatMap(old =>
+    (['remove', 'working_directory', 'credentials_file', 'rename'] as const).map(edit => ({ old, edit }))))(
+    '$old old identity: $edit tears down and retires it; a refused new half gets no service', async ({ old, edit }) => {
+      const { run, personas: [alpha, bravo] } = await running(['alpha', 'bravo'], { realLifecycle: true }, personas => {
+        // Deliberately malformed raw input; it is parsed before any service sees it.
+        if (old === 'refused') delete (personas[1] as Partial<PersonaInput>).agent_delivery
+      })
+      const key = h.key('bravo'), peerUntouched = watchUntouched(run, 'alpha')
+      h.seedRow(bravo!, { state: 'waiting' })
+      run.registerSession('bravo') // retained registration from an earlier server life
+      const priorSession = run.session('bravo')!
+      let next = { ...bravo! }
+      if (edit === 'working_directory') next = movedDirectory(bravo!)
+      if (edit === 'credentials_file') next = movedCredentials(bravo!)
+      if (edit === 'rename') next = { ...withIndependentDestination(bravo!), name: 'delta' }
+      delete (next as Partial<PersonaInput>).agent_delivery
+      const cp = run.checkpoint(), reads = run.tickCredentialsReads.length
+      await applyConfig(run, edit === 'remove' ? [alpha!] : [alpha!, next])
+      expect(run.since(cp).lifecycle).toEqual([{ op: 'teardown', key, via: 'apply' }])
+      expect(run.retiredKeys.isRecorded(key)).toBe(true)
+      expect(readRetiredKeysRecord(h.stateDir)!.get(key)?.cause).toBe(
+        edit === 'remove' || edit === 'rename' ? RETIRED_KEY_CAUSE_REMOVED : RETIRED_KEY_CAUSE_DESTRUCTIVE_MODIFY)
+      expect(run.composition!.agentDirector.killCalls.map(call => call.instance_id)).toEqual([personaInstanceId(key)])
+      expect(priorSession.connected).toBe(false)
+      expect(run.session('bravo')).toBeUndefined()
+      expect(run.since(cp).slackBuilds).toBe(0)
+      expect(run.since(cp).slackCalls).toEqual([])
+      expect(run.tickCredentialsReads.slice(reads)).not.toContain(next.credentials_file)
+      const applied = run.controller.applied()!.config.personas
+      expect(applied.map(p => [p.key, p.agentStatus])).toEqual(edit === 'remove' ? [['alpha', 'supported']] : [['alpha', 'supported'], [h.key(next.name), 'refused']])
+      expect(JSON.stringify(JSON.parse(h.readRecord()!.toString()).source)).not.toMatch(/agentStatus|refusal/)
+      peerUntouched()
+      expectNoPostNoLeak(run)
+    },
+  )
+
+  test('a refused addition is recorded without service, and an unchanged refused identity keeps its incarnation and choices', async () => {
+    const { run, personas: [alpha, bravo] } = await running(['alpha', 'bravo'], { realLifecycle: true }, personas => {
+      delete (personas[1] as Partial<PersonaInput>).agent_delivery
+    })
+    const authority = run.controller.sharedChannels()!, key = h.key('bravo')
+    const before = { incarnation: authority.incarnation(key), choice: authority.choice(key, bravo!.channels![0]!.id) }
+    expect(before.incarnation).toBeDefined()
+    expect(before.choice).toBe('all')
+    const addition = h.persona('delta'); h.materialize(addition)
+    delete (addition as Partial<PersonaInput>).agent_delivery
+    const untouched = watchUntouched(run, 'alpha'), cp = run.checkpoint(), reads = run.tickCredentialsReads.length
+    await applyConfig(run, [alpha!, bravo!, addition])
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.since(cp).slackBuilds).toBe(0)
+    expect(run.since(cp).slackCalls).toEqual([])
+    expect(stubCallCount(run.composition!.agentDirector)).toBe(0)
+    expect(run.controller.applied()!.config.personas.map(p => p.agentStatus)).toEqual(['supported', 'refused', 'refused'])
+    expect({ incarnation: authority.incarnation(key), choice: authority.choice(key, bravo!.channels![0]!.id) }).toEqual(before)
+    expect(run.retiredKeys.isRecorded(h.key('delta'))).toBe(false)
+    expect(run.tickCredentialsReads.slice(reads).every(path => path === alpha!.credentials_file)).toBe(true)
+    expect(run.controller.protectedCredentialsFiles()).toEqual(expect.arrayContaining([bravo!.credentials_file, addition.credentials_file]))
+    untouched()
+    expectNoPostNoLeak(run)
+  })
+})
+
 describe('a confirmed addition brings the persona up (at apply step 6)', () => {
   test('a persona whose working directory and credentials file are created while the server runs comes up from its file, never the token environment, and nothing happens to the running persona', async () => {
     const { run, personas } = await running(['alpha'], { realLifecycle: true })
@@ -2607,10 +2670,9 @@ describe('an in-place change keeps the instance (step 3, the in-place row)', () 
 })
 
 describe.each(['strict', 'open'] as const)('%s agent_delivery through real confirmation', channel_mode => {
-  test.each<{ change: string; before?: AgentDelivery; after?: AgentDelivery }>([
-    { change: 'addition', after: 'typed' },
-    { change: 'unequal-value change', before: 'typed', after: 'busy_send' },
-    { change: 'removal', before: 'busy_send' },
+  test.each<{ change: string; before: AgentDelivery; after: AgentDelivery }>([
+    { change: 'Busy Send to Typed', before: 'busy_send', after: 'typed' },
+    { change: 'Typed to Busy Send', before: 'typed', after: 'busy_send' },
   ])('$change keeps running identities and survives automatic persistence, CLI reads and restart', async ({ before, after }) => {
     const declaration = (value: AgentDelivery | undefined): Partial<PersonaInput> => value === undefined ? {} : { agent_delivery: value }
     const { run, personas: [alpha, bravo] } = await running(['alpha', ['bravo', declaration(before)]], {
@@ -2725,7 +2787,7 @@ describe.each(['strict', 'open'] as const)('%s agent_delivery through real confi
 })
 
 test('one confirmation prepares every Bot with both agent_delivery values and no running-session effects', async () => {
-  const { run, personas } = await running(['alpha', 'bravo'], REAL_WITH_SESSIONS)
+  const { run, personas } = await running([['alpha', { agent_delivery: 'busy_send' }], ['bravo', { agent_delivery: 'typed' }]], REAL_WITH_SESSIONS)
   const names = personas.map(p => p.name)
   const sessions = names.map(name => run.session(name))
   const sides = names.map(name => slackSideOf(run, name))
@@ -2748,7 +2810,7 @@ test('one confirmation prepares every Bot with both agent_delivery values and no
 })
 
 test('agent_delivery mixed with delivery retains the independent next-event effect and isolates the neighbour', async () => {
-  const { run, personas: [alpha, bravo] } = await running(['alpha', 'bravo'], REAL_WITH_SESSIONS)
+  const { run, personas: [alpha, bravo] } = await running(['alpha', ['bravo', { agent_delivery: 'typed' }]], REAL_WITH_SESSIONS)
   const own = ownChannel('bravo')
   const session = run.session('bravo')!
   const untouched = watchUntouched(run, 'alpha')
@@ -2780,7 +2842,7 @@ test('legacy raw agent_delivery records remain authoritative for startup and the
   const personas = ['alpha', 'bravo'].map((name, i) => h.persona(name, { agent_delivery: i === 0 ? 'typed' : 'busy_send' }))
   h.materialize(...personas)
   h.writeRecordBytes(JSON.stringify(configOf(...personas)))
-  h.writeConfig(configOf(...personas.map(({ agent_delivery, ...editable }) => editable)))
+  h.writeConfigBytes(JSON.stringify({ personas: personas.map(({ agent_delivery, ...editable }) => editable) }))
   expect(readAppliedPersonaConfig(h.paths.config, h.home).personas.map(p => p.agent_delivery)).toEqual(['typed', 'busy_send'])
   const run = await h.start()
   expect(run.outcome).toMatchObject({ kind: 'applied', source: 'record' })

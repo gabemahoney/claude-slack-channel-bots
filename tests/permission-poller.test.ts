@@ -1,3 +1,6 @@
+import { refusedPersona } from './test-helpers/persona-config.ts'
+import { requireSupportedPersona } from './test-helpers/persona-config.ts'
+import { isSupportedPersona } from '../src/config.ts'
 /**
  * permission-poller.test.ts — poller behavior
  * under the plural-projection wire, composite-key live map, and verdict-
@@ -406,7 +409,7 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 /** The injected persona lookup; reads `config` on every call. */
-const getPersona = (key: string): Persona | undefined => config.personas.find((p) => p.key === key)
+const getPersona = (key: string): Persona | undefined => config.personas.filter(isSupportedPersona).find((p) => p.key === key)
 
 /** Remove persona `key` from the applied set (a reload that drops it). */
 function unapply(key: string): void {
@@ -415,7 +418,7 @@ function unapply(key: string): void {
 
 /** Replace fields of applied persona `key` (a reload that changes it; the loader's rules don't apply here). */
 function reconfigure(key: string, patch: Partial<Persona>): void {
-  config = { ...config, personas: config.personas.map((p) => (p.key === key ? { ...p, ...patch } : p)) }
+  config = { ...config, personas: config.personas.map((p) => (p.key === key ? { ...requireSupportedPersona(p), ...patch } : p)) }
 }
 
 /** The Web API methods called on a stub's client, in call order. */
@@ -574,6 +577,52 @@ function getResult(permission_requests?: PermissionRequestRow[] | null, persona:
     personaDir,
   )
 }
+
+describe('refused permission service', () => {
+  const refuseA = () => { config = { ...config, personas: config.personas.map(p => p.key === KEY_A ? refusedPersona(A) : p) } }
+  test('discovery and reconciliation leave refused tracked prompts intact while a healthy peer closes', async () => {
+    let visible = true
+    const gets: string[] = [], permissions: string[] = []
+    const ivl = startPoller(() => ({
+      list: async () => ({ spawns: [checkPermRow(A), checkPermRow(B)] }),
+      get: async ({ instance_id }: { instance_id: string }) => {
+        gets.push(instance_id)
+        const p = instance_id === INSTANCE_A ? A : B
+        return getResult(visible ? [cannedPermissionRequest({ request_token: p === A ? TOKEN_A : TOKEN_B })] : [], p)
+      },
+      getPermission: async ({ request_token }: { request_token: string }) => {
+        permissions.push(request_token)
+        return cannedGetPermissionResponse({ request_token, decision: 'allow', delivery: 'delivered' })
+      },
+    }))
+    await ivl.tick()
+    const kept = getLivePermission(INSTANCE_A, TOKEN_A), aCalls = [...methods(stubA)]
+    expect(kept).toBeDefined()
+    refuseA(); gets.length = 0; visible = false
+    await ivl.tick()
+    expect(gets).toEqual([INSTANCE_B])
+    expect(permissions).toEqual([TOKEN_B])
+    expect(methods(stubA)).toEqual(aCalls)
+    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBe(kept)
+    expect(getLivePermission(INSTANCE_B, TOKEN_B)).toBeUndefined()
+  })
+
+  test('an awaited discovery row settling after refusal cannot post or track its request', async () => {
+    const entered = Promise.withResolvers<void>(), held = Promise.withResolvers<ReturnType<typeof getResult>>()
+    const ivl = startPoller(() => ({ list: async () => ({ spawns: [checkPermRow(A), checkPermRow(B)] }),
+      get: async ({ instance_id }: { instance_id: string }) => {
+        if (instance_id === INSTANCE_A) { entered.resolve(); return held.promise }
+        return getResult([cannedPermissionRequest({ request_token: TOKEN_B })], B)
+      }, getPermission: async () => cannedGetPermissionResponse() }))
+    const tick = ivl.tick()
+    await entered.promise
+    refuseA(); held.resolve(getResult([cannedPermissionRequest({ request_token: TOKEN_A })], A))
+    await tick
+    expect(methods(stubA)).toEqual([])
+    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
+    expect(getLivePermission(INSTANCE_B, TOKEN_B)).toBeDefined()
+  })
+})
 
 describe('b.sh3 A2 unknown permission post outcomes', () => {
   function scenario(withSibling = false) {
@@ -4719,7 +4768,7 @@ function makeNotUpScenario(
   const getPermissionCalls: string[] = []
   const logCalls: unknown[][] = []
   const trail = makeTrailCapture()
-  const byInstance = (id: string) => config.personas.find((p) => personaInstanceId(p.key) === id)
+  const byInstance = (id: string) => config.personas.filter(isSupportedPersona).find((p) => personaInstanceId(p.key) === id)
   const ivl = startPoller(() => ({
     list: async () => ({ spawns: [...[...listed].map((p) => checkPermRow(p)), ...extraRows] }),
     get: async ({ instance_id }) => {
@@ -5493,7 +5542,7 @@ describe('a confirmed prompt or warning stays registered and latched through pos
     const h = await makeOwnPostHarness(dir, { members })
     cleanups.push(() => h.close())
     config = h.authority.config()
-    A = config.personas[0]!
+    A = requireSupportedPersona(config.personas[0])
     return h
   }
 
@@ -5514,7 +5563,7 @@ describe('a confirmed prompt or warning stays registered and latched through pos
       if (fault === 'hold settle' && line.includes(': cleared: ')) throw new Error('injected settle failure')
     }
     const currentConfig = () => owner?.authority.config() ?? config
-    const currentPersona = (key: string) => currentConfig().personas.find(p => p.key === key)
+    const currentPersona = (key: string) => currentConfig().personas.filter(isSupportedPersona).find(p => p.key === key)
     const destinations = createPersonaDestinations({ log, getPersonaConfig: currentConfig, ownPosts })
     const clock = owner?.clock ?? createFakeClock()
     const hold = createPersonaDestinationHold({ destinations, getPersona: currentPersona, clientFor: clients.clientFor, clock, log })

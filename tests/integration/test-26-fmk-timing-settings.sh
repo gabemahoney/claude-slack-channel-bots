@@ -471,7 +471,7 @@ write_personas() {
     for x in "$@"; do
         one="$(jq -n --arg name "${SCENARIO_TAG}_${x}" --arg creds "${CREDS_DIR}/${x}.json" --arg work "${WORK[${x}]}" \
             --arg cfg "${SCENARIO_ROOT}/claude-config-${x}" --arg ch "${CHANNEL[${x}]}" '{
-                name: $name, credentials_file: $creds, working_directory: $work, claude_config_dir: $cfg,
+                name: $name, agent_delivery:"busy_send",credentials_file: $creds, working_directory: $work, claude_config_dir: $cfg,
                 channels: [{id: $ch, delivery: "all"}], permission_prompts: $ch}')"
         personas="$(jq -c --argjson one "${one}" '. + [$one]' <<< "${personas}")"
     done

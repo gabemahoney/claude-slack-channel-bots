@@ -1,3 +1,5 @@
+import { refusedPersona, requireSupportedPersona } from './test-helpers/persona-config.ts'
+import type { PersonaConfig } from '../src/config.ts'
 /** Direct scheduled acceptance over the real queue and log: no HTTP or session dependency. */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -16,7 +18,7 @@ import { makeQueue } from './test-helpers/delivery-queue.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
 let dir: string, queue: Awaited<ReturnType<typeof makeQueue>>, clock: ReturnType<typeof createFakeClock>
-let config: ReturnType<typeof makeMultiPersonaConfig>, failures: Set<string>, attempts: string[], logs: string[]
+let config: PersonaConfig, failures: Set<string>, attempts: string[], logs: string[]
 let fire: ReturnType<typeof createCronDispatcher>['fire']
 const timestamp = 1700000000123
 beforeEach(async () => {
@@ -91,4 +93,16 @@ test('each repeated cron fire reports received only after queued is logged', asy
     expect(queue.items(config.personas[0]!.key)).toEqual([])
     assertNoLeak(diagnostics)
   } finally { await preparation.stop() }
+})
+
+
+test('a refused configured cron target retains durable custody beside its healthy peer', async () => {
+  config.personas[0] = refusedPersona(requireSupportedPersona(config.personas[0]))
+  await fire(schedule(prompt('retained scheduled body')))
+  expect(attempts).toEqual(config.personas.map(p => p.key))
+  for (const p of config.personas) {
+    expect(texts(p.key)).toEqual(['retained scheduled body'])
+    expect(queue.items(p.key)[0]!.records.map(r => r.kind)).toEqual(['accepted'])
+  }
+  expect(lines().at(-1)!.detail).toBe('queued=2 failed=0')
 })

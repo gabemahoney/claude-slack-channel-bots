@@ -1,3 +1,4 @@
+import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 /**
  * ci-live-checks.test.ts — Tests for the /ci-live runner's check framework
  * and the checks a dry run runs for real: `ci-live/checks/
@@ -1964,7 +1965,7 @@ describe('Checks 16 and 20 against a scripted A', () => {
   // Check 16's call as `replies a` prints it, with the package's own refusal for A (DMs off) and the second user.
   const REFUSED = (() => {
     const config = parsePersonaConfigBytes(renderConfig(buildLiveConfig(DRY_RUN_IDS)), `${S}/config.json`, S, { home: '/home/testuser' })
-    const scope = checkPersonaTarget(config.personas[0]!, SECOND_ID, 'post')
+    const scope = checkPersonaTarget(requireSupportedPersona(config.personas[0]), SECOND_ID, 'post')
     if (scope.allowed) throw new Error('A may message the second user')
     return `chat_id=${SECOND_ID} error=true result=${scope.message}`
   })()

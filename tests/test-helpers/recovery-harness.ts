@@ -1,3 +1,6 @@
+import { requireSupportedPersona } from './persona-config.ts'
+import { isSupportedPersona } from '../../src/config.ts'
+import { setPersonaEligibilityQuery } from '../../src/session-manager.ts'
 import { eligibleMembership } from './fungible-decision.ts'
 import { makeSharedAuthority } from './shared-channels.ts'
 import { createChannelDeliveryStore } from '../../src/channel-delivery.ts'
@@ -1072,12 +1075,12 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   const serializer = createPersonaSerializer()
 
   const appliedPersona = (key: string): Persona | undefined =>
-    applied.has(key) ? config.personas.find((persona) => persona.key === key) : undefined
+    applied.has(key) ? config.personas.filter(isSupportedPersona).find((persona) => persona.key === key) : undefined
   const appliedConfig = (): PersonaConfig => ({ ...config, personas: config.personas.filter((persona) => applied.has(persona.key)) })
   // As main(): the relaunch gate and the up predicate decide over the same
   // connection status, bring-up outcome and live applied set.
   const upQuery: PersonaUpQuery = {
-    isUp: (key) => !down.has(key),
+    isUp: (key) => appliedPersona(key) !== undefined && !down.has(key),
     isApplied: (key) => applied.has(key),
   }
   const canRelaunch = createPersonaRelaunchGate({ status: () => SERVING }, log, upQuery)
@@ -1587,7 +1590,8 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   // As main installs it, beside the latch: a key counts as
   // configured while it is in the live applied set, so a note on a persona's
   // own row latches it and a key outside the set, or removed from it, does not.
-  setConfiguredPersonaQuery((key) => appliedPersona(key) !== undefined)
+  setConfiguredPersonaQuery((key) => applied.has(key) && config.personas.some(persona => persona.key === key))
+  setPersonaEligibilityQuery((key) => appliedPersona(key) !== undefined)
   // As main installs it, right after the configured-persona query: any key's own row read live other than pending while the store
   // has the key recorded with its mark set clears its entry.
   setRetiredKeyStore(retiredKeys)
@@ -2046,7 +2050,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     const source = appliedConfig()
     mkdirSync(join(stateDir, 'routing-authority'), { recursive: true })
     const choices = createChannelDeliveryStore(makeSharedAuthority(join(stateDir, 'routing-authority'), {
-      ...source, personas: source.personas.map(({ key, index, ...p }) => p),
+      ...source, personas: source.personas.map(requireSupportedPersona).map(({ key, index, agentStatus, refusal, ...p }) => p),
     }))
     const core = createPersonaRouting({
       getChannelDelivery: () => choices,
@@ -2623,7 +2627,7 @@ function recordingNoticeEpisodes(
 
 /** Persona `key` of the harness's configuration. */
 export function personaOf(h: RecoveryHarness, key: string): Persona {
-  return h.config.personas.find((p) => p.key === key)!
+  return h.config.personas.filter(isSupportedPersona).find((p) => p.key === key)!
 }
 
 /**

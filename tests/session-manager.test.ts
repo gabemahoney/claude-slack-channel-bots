@@ -1,3 +1,226 @@
+import { requireSupportedPersona } from './test-helpers/persona-config.ts'
+import { refusedPersona } from './test-helpers/persona-config.ts'
+import { OLD_LIFE_HOLD_CAUSE_APPLY_STEP_1 } from '../src/retired-keys.ts'
+import { OLD_LIFE_WAIT_SITE } from '../src/old-life-wait.ts'
+import * as personaService from '../src/session-manager.ts'
+
+describe('Refused Bot service boundaries', () => {
+  afterEach(recoveryAfterEach)
+  const routes: Array<[string, (h: RecoveryHarness, p: string, stale: Persona) => Promise<unknown>]> = [
+    ['get', (_h, p) => readPersonaOwnRow(p, STATUS_READ_SITE)],
+    ['status', (_h, p) => readPersonaOwnRowStatus(p, STATUS_READ_SITE)],
+    ['pane', (_h, p) => personaService.readPersonaOwnPane(p, { nLines: 1, lastRead: WAITING_READ, site: 'refused test' })],
+    ['spawn', (h, _p, stale) => spawnForPersona(stale, h.config)],
+    ['restart launch', (h, p) => launchSession(p, h.config)],
+    ['forced resume', (h, _p, stale) => personaService._forceResumeForPersona(stale, h.config)],
+    ['forced reuse', (h, _p, stale) => personaService._forceReuseSpawnForPersona(stale, h.config)],
+    ['reconnect', (_h, p) => reconnectMcpWithCause(p, WAITING_READ)],
+    ['working-row wait', (h, p) => waitForWaitingAndReconnect(p, h.config)],
+    ['pending step', (_h, _p, stale) => personaService.readAndStepPendingRow(stale)],
+    ['retry row', (_h, p) => readPersonaRowState(p)],
+    ['attempt kill', (_h, p) => killPersonaInstance(p, { context: 'attempt' })],
+  ]
+  test.each(routes)('%s makes no service call or retry for a refused entry, even with a retained supported snapshot', async (_label, run) => {
+    const { h, p, b } = buildRecoveryCase()
+    const stale = harnessPersona(h, p)
+    h.config.personas[0] = refusedPersona(stale)
+    const row = harnessRow(h, stale, { state: 'waiting' })
+    h.script({ getResult: row })
+    const timers = h.clock.pendingCount()
+    await run(h, p, stale)
+    expect(stubCallCount(h.stub.calls)).toBe(0)
+    expect(h.clock.pendingCount()).toBe(timers)
+    expect(h.latch.isLatched(p)).toBe(false)
+    expect([h.notices, h.outageNotices, h.episodeNotices, h.capReached, h.attempts, h.triggers]).toEqual([[], [], [], [], [], []])
+    expect(await readPersonaOwnRow(p, STATUS_READ_SITE)).toEqual({ kind: 'skipped' })
+    expect(await readPersonaOwnRowStatus(p, STATUS_READ_SITE)).toEqual({ kind: 'skipped' })
+    expect((await h.launch(b)).action).toBe('spawned')
+    expect(h.stub.calls.spawnCalls.map(call => call.instance_id)).toEqual([personaInstanceId(b)])
+  })
+
+  test.each(['success', 'rejection'] as const)('an own get settling after refusal (%s) is skipped without observation, accounting or retries', async ending => {
+    const { h, p } = buildRecoveryCase()
+    const stale = harnessPersona(h, p)
+    recordFailure(p)
+    preSetAllFlags(p)
+    const before = { failures: getFailureCount(p), flags: [...getOutageFlags(p)], notices: [...h.outageNotices] }
+    const held = Promise.withResolvers<CannedGetResult>(), entered = Promise.withResolvers<void>()
+    const get = spyOn(h.stub.client, 'get').mockImplementation(params => {
+      h.stub.calls.getCalls.push(params); entered.resolve(); return held.promise
+    })
+    const reading = readPersonaOwnRow(p, STATUS_READ_SITE)
+    await entered.promise
+    h.config.personas[0] = refusedPersona(stale)
+    if (ending === 'success') held.resolve(harnessRow(h, stale, { state: 'ended' }))
+    else held.reject(errTmuxUnresponsive('get'))
+    try { expect(await reading).toEqual({ kind: 'skipped' }) } finally { get.mockRestore() }
+    expect(h.stub.calls.getCalls).toEqual([{ instance_id: personaInstanceId(p) }])
+    expect({ failures: getFailureCount(p), flags: [...getOutageFlags(p)], notices: h.outageNotices }).toEqual(before)
+    expect([h.notices, h.episodeNotices, h.capReached, h.attempts, h.triggers]).toEqual([[], [], [], [], []])
+    expect(h.latch.isLatched(p)).toBe(false)
+    expect(h.clock.pendingCount()).toBe(0)
+  })
+
+  test('the start sweep protects refused rows and retirement bytes while consuming evidence for already-authorized holds', async () => {
+    const { h, p, b } = buildRecoveryCase()
+    const own = listed(h, p), stray = listed(h, p, { instance_id: `${personaInstanceId(p)}_old` }), peer = listed(h, b, { cwd: h.home })
+    const unheld = listed(h, p, { instance_id: `${personaInstanceId(p)}_unheld` })
+    h.retireKey(p)
+    for (const row of [own, stray]) h.beginOldLifeHold({ instanceId: row.instance_id, oldKey: row === own ? p : row.instance_id, directory: row.cwd, cause: OLD_LIFE_HOLD_CAUSE_APPLY_STEP_1 })
+    const bytes = readFileSync(h.retiredKeys.path), held = h.oldLifeHolds.snapshot()
+    preSetAllFlags(p)
+    const flags = [...getOutageFlags(p)], outageNotices = [...h.outageNotices]
+    h.config.personas[0] = refusedPersona(harnessPersona(h, p))
+    // Protected ids still supply evidence for existing holds, without granting service permission.
+    h.script({ findMissingResult: cannedFindMissing({ ids: [own.instance_id, stray.instance_id, unheld.instance_id, peer.instance_id] }) })
+    const swept = await sweepOver(h, [own, stray, unheld, peer])
+    expect(swept.result).toMatchObject({ listed: 4, kept: 3, killed: 1, recordedAsRetired: 0 })
+    expect(h.stub.calls.getCalls.map(c => c.instance_id)).toEqual([peer.instance_id])
+    expect(h.stub.calls.killCalls.map(c => c.instance_id)).toEqual([peer.instance_id])
+    expect(h.stub.calls.statusCalls).toEqual([])
+    expect(readFileSync(h.retiredKeys.path)).toEqual(bytes)
+    expect(h.oldLifeHolds.snapshot()).toEqual([])
+    expect(holdEndedLines(h)).toEqual(held.map(hold => oldLifeHoldEndedLine(hold, OLD_LIFE_HOLD_END_FIND_MISSING_IDS, findMissingRunReadName('reconcileOrphans'))))
+    expect([...getOutageFlags(p)]).toEqual(flags)
+    expect(h.latch.isLatched(p)).toBe(false)
+    expect([h.notices, h.outageNotices, h.capReached, h.triggers]).toEqual([[], outageNotices, [], []])
+  })
+
+  test.each(['own', 'stray'] as const)('an authorized %s sweep consumes evidence for every already-held target of a refused declaration', async targetKind => {
+    const { h, p } = buildRecoveryCase()
+    const persona = harnessPersona(h, p)
+    const target = personaInstanceId(p) + (targetKind === 'stray' ? '_old' : ''), other = `${personaInstanceId(p)}_other`
+    // Strays use their instance id as the old key, as the sweep/wait builds it.
+    const oldKey = targetKind === 'stray' ? target : p
+    h.retireKey(p)
+    for (const instanceId of [target, other]) h.beginOldLifeHold({ instanceId, oldKey: instanceId === target ? oldKey : instanceId, directory: persona.working_directory, cause: OLD_LIFE_HOLD_CAUSE_APPLY_STEP_1 })
+    const bytes = readFileSync(h.retiredKeys.path)
+    h.config.personas[0] = refusedPersona(persona)
+    const evidence = cannedFindMissing({ ids: [target, other] })
+    h.script({ findMissingResult: evidence })
+    expect(await bypassingFindMissingSweep(oldKey, OLD_LIFE_WAIT_SITE, oldKey, {
+      oldLifeInstanceId: target,
+      outage: { oldLifeInstanceId: target, armsNothing: { personaConfigured: () => true } },
+    })).toEqual(evidence)
+    expect(h.oldLifeHolds.holdOf(target)).toBeUndefined()
+    expect(h.oldLifeHolds.snapshot()).toEqual([])
+    expect(readFileSync(h.retiredKeys.path)).toEqual(bytes)
+    expect(h.stub.calls.findMissingCalls).toHaveLength(1)
+    expect([h.stub.calls.getCalls, h.stub.calls.statusCalls, h.stub.calls.killCalls, h.stub.calls.spawnCalls, h.triggers, h.notices]).toEqual([[], [], [], [], [], []])
+    expect(h.clock.pendingCount()).toBe(0)
+  })
+
+  test('a sibling sweep ends returned refused, removed-own and stray holds once; memo reuse and unheld refused identities change nothing', async () => {
+    const { h, p, b } = buildRecoveryCase({ harnessNow: true })
+    const persona = harnessPersona(h, p)
+    const untouched = makeMultiPersonaConfig([{ name: 'untouched' }], h.home).personas[0]!
+    const own = personaInstanceId(p), removed = personaInstanceId('removed'), stray = `${own}_old`, other = `${own}_still_live`
+    for (const [instanceId, oldKey] of [[own, p], [removed, 'removed'], [stray, stray], [other, other]] as const) {
+      h.beginOldLifeHold({ instanceId, oldKey, directory: persona.working_directory, cause: OLD_LIFE_HOLD_CAUSE_APPLY_STEP_1 })
+    }
+    const held = h.oldLifeHolds.snapshot()
+    h.retireKey(p)
+    const bytes = readFileSync(h.retiredKeys.path)
+    preSetAllFlags(p)
+    const flags = [...getOutageFlags(p)], notices = [...h.outageNotices]
+    h.config.personas[0] = refusedPersona(persona)
+    h.config.personas.push(refusedPersona(untouched))
+    const evidence = cannedFindMissing({ ids: [own, removed, stray], unverified_ids: [personaInstanceId(untouched.key), other] })
+    h.script({ findMissingResult: evidence })
+    _setFindMissingMemoTtlMs(FIND_MISSING_MEMO_TTL_MS)
+    expect(await bypassingFindMissingSweep(b, 'refused sibling sweep')).toEqual(evidence)
+    const ended = held.filter(hold => hold.instanceId !== other).map(hold => oldLifeHoldEndedLine(hold, OLD_LIFE_HOLD_END_FIND_MISSING_IDS, findMissingRunReadName('refused sibling sweep', true)))
+    expect(holdEndedLines(h)).toEqual(ended)
+    expect(h.oldLifeHolds.snapshot()).toEqual(held.filter(hold => hold.instanceId === other))
+    expect(await personaService.refreshDeliveryTranscript(b)).toBe(true)
+    expect(await personaService.refreshDeliveryTranscript(b)).toBe(true)
+    expect(h.stub.calls.findMissingCalls).toHaveLength(1)
+    expect(holdEndedLines(h)).toEqual(ended)
+    expect(h.oldLifeHolds.holdOf(personaInstanceId(untouched.key))).toBeUndefined()
+    expect(readFileSync(h.retiredKeys.path)).toEqual(bytes)
+    expect([...getOutageFlags(p)]).toEqual(flags)
+    expect(h.latch.isLatched(p)).toBe(false)
+    expect(h.latch.isLatched(untouched.key)).toBe(false)
+    expect([h.stub.calls.getCalls, h.stub.calls.statusCalls, h.stub.calls.killCalls, h.stub.calls.spawnCalls]).toEqual([[], [], [], []])
+    expect([h.outageNotices, h.notices, h.triggers, h.capReached]).toEqual([notices, [], [], []])
+    expect(h.clock.pendingCount()).toBe(0)
+  })
+
+  test('old-life authorization reads only its exact target while the current declaration is refused', async () => {
+    const { h, p, b } = buildRecoveryCase()
+    const stale = harnessPersona(h, p), row = harnessRow(h, stale, { state: 'ended' })
+    h.config.personas[0] = refusedPersona(stale)
+    h.script({ getResult: row })
+    expect(await readPersonaOwnRow(p, { ...STATUS_READ_SITE, oldLifeInstanceId: personaInstanceId(b) })).toEqual({ kind: 'skipped' })
+    expect(await readPersonaOwnRow(p, { ...STATUS_READ_SITE, oldLifeInstanceId: personaInstanceId(p) })).toEqual({ kind: OWN_ROW_READ_ROW, row, latched: false })
+    expect(h.stub.calls.getCalls).toEqual([{ instance_id: personaInstanceId(p) }])
+    expect(h.triggers).toHaveLength(0)
+    expect(h.clock.pendingCount()).toBe(0)
+  })
+
+  type RecheckRoute = 'pane' | 'reconnect' | 'spawn' | 'resume' | 'reuse'
+  type RecheckChange = 'supported' | 'refused' | 'query throws' | 'refused with global stop'
+  const recheckCases: Array<[RecheckRoute, RecheckChange]> = (['pane', 'reconnect', 'spawn', 'resume', 'reuse'] as const)
+    .flatMap(route => (['supported', 'refused'] as const).map(change => [route, change] as [RecheckRoute, RecheckChange]))
+  recheckCases.push(['pane', 'query throws'], ['spawn', 'refused with global stop'])
+
+  test.each(recheckCases)('%s rechecks eligibility after a held version resolver: %s', async (route, change) => {
+    const { h, p } = buildRecoveryCase()
+    const persona = harnessPersona(h, p)
+    if (route === 'reuse') h.retireKey(p)
+    if (route === 'resume') h.script({ ...collided(h, persona, { state: 'ended' }), resumeError: errInvalidFlags('resume') })
+    else if (route === 'pane') h.script({ readPaneError: errInvalidFlags('read-pane') })
+    else if (route === 'reconnect') h.script({ sendKeysError: errInvalidFlags('send-keys') })
+    else h.script({ spawnError: errInvalidFlags('spawn') })
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    const resolves: Array<object | undefined> = [], stops: number[] = []
+    const resolve = makeStubResolveSystemBinary({ calls: resolves, version: change === 'refused with global stop' ? DEV_PLACEHOLDER_VERSION : PHASE1_RC_VERSION })
+    installAdVersionRecheck({
+      resolveSystemBinary: async () => { entered.resolve(); await release.promise; return resolve() },
+      baselineVersion: PHASE1_RC_VERSION, clock: h.clock,
+      recordStartupError: () => {}, stop: code => { stops.push(code) }, log: line => { h.errors.push(line) },
+    })
+    const reading = route === 'pane'
+      ? runInAttempt(p, 'recovery', () => personaService.readPersonaOwnPane(p, { nLines: 1, lastRead: WAITING_READ, site: 'refused version recheck' }))
+      : route === 'reconnect'
+        ? runInAttempt(p, 'recovery', () => reconnectMcpWithCause(p, WAITING_READ))
+        : spawnForPersona(persona, h.config)
+    try {
+      await entered.promise
+      // Seed the state while the resolver is actually pending, then revoke the live declaration.
+      recordFailure(p)
+      preSetAllFlags(p)
+      const before = { failures: getFailureCount(p), flags: [...getOutageFlags(p)], notices: [...h.outageNotices], calls: stubCallCount(h.stub.calls) }
+      if (change === 'query throws') personaService.setPersonaEligibilityQuery(() => { throw new Error('eligibility unavailable') })
+      else if (change !== 'supported') h.config.personas[0] = refusedPersona(persona)
+      release.resolve()
+      const result = await reading
+      expect(resolves).toHaveLength(1)
+      expect(stops).toEqual(change === 'refused with global stop' ? [AD_VERSION_RECHECK_STOP_EXIT_CODE] : [])
+      expect({ failures: getFailureCount(p), flags: [...getOutageFlags(p)], notices: h.outageNotices, calls: stubCallCount(h.stub.calls) }).toEqual(before)
+      if (change === 'supported') {
+        expect(result).toMatchObject(route === 'pane' ? { kind: 'unclassified' } : route === 'reconnect' ? { outcome: 'transient' } : { action: route === 'reuse' ? 'held' : 'retrying' })
+        expect(h.invalidFlagsHold.isHeld(p)).toBe(route === 'reuse')
+        expect(h.unclassifiedErrorOpen(p)).toBe(route !== 'reuse')
+        expect(h.triggers).toHaveLength(route === 'reuse' ? 0 : 1)
+      } else {
+        expect(result).toEqual(route === 'pane' ? { kind: 'skipped' } : route === 'reconnect' ? { outcome: 'transient' } : { key: p, action: 'deferred' })
+        expect(h.invalidFlagsHold.isHeld(p)).toBe(false)
+        expect(h.unclassifiedErrorOpen(p)).toBe(false)
+        expect(h.latch.isLatched(p)).toBe(false)
+        expect([h.triggers, h.attempts, h.notices, h.episodeNotices, h.capReached, h.oldLifeHolds.snapshot()]).toEqual([[], [], [], [], [], []])
+        // The only surviving timer is the global version poll, unless it stopped globally.
+        expect(h.clock.pendingCount()).toBe(change === 'refused with global stop' ? 0 : 1)
+      }
+      assertNoLeak([h.errors, h.notices, h.outageNotices, h.episodeNotices])
+    } finally {
+      release.resolve()
+      await reading
+      resetAdVersionRecheckForTests()
+    }
+  })
+})
+import { isSupportedPersona } from '../src/config.ts'
 import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
 import { REPLY_TOOL_PREALLOWED_LABEL } from '../src/reply-reminder.ts'
 import { makePendingRowModel, PENDING_ROW_MODEL_NO_ROW, judgeNotJudged } from './test-helpers/pending-row-model.ts'
@@ -606,7 +829,7 @@ let fixtureDir: string
 function personaOf(config: PersonaConfig, key: string): Persona {
   const persona = config.personas.find((p) => p.key === key)
   if (!persona) throw new Error(`test fixture has no persona with key ${key}`)
-  return persona
+  return requireSupportedPersona(persona)
 }
 
 /**
@@ -1152,7 +1375,7 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     const stateDir = fixtureSubdir(join('home', '.claude', 'channels', 'slack'))
     const cfg = resolvePersonaConfig(makePersonaConfigInput({}, fixtureDir), stateDir, home, { env: {} })
 
-    await spawnForPersona(cfg.personas[0]!, cfg)
+    await spawnForPersona(requireSupportedPersona(cfg.personas[0]), cfg)
 
     const crontab = spawnCalls[0].extra_env?.['CSCB_CRONTABLE_PATH']
     expect(crontab).toBe(join(home, '.config', 'claude-slack-channel-bots', 'crontab'))
@@ -1194,7 +1417,7 @@ describe('spawnForPersona: config_dir label', () => {
   async function spawnAll(cfg: PersonaConfig): Promise<Map<string, import('agent-director').SpawnParams>> {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     installStub({ spawnCalls })
-    for (const persona of cfg.personas) await spawnForPersona(persona, cfg)
+    for (const persona of cfg.personas) await spawnForPersona(requireSupportedPersona(persona), cfg)
     return new Map(spawnCalls.map((p) => [String(p.instance_id).slice('cscb_'.length), p]))
   }
 
@@ -13967,7 +14190,7 @@ describe('(hatch A2): the gets leaves alone latch no one and keep their behaviou
     const ivl = startManualPoller({
       getClient: () => h.stub.client as unknown as ReturnType<PollerDeps['getClient']>,
       clientFor: makePersonaClients((key) => (key === p ? slack : undefined)).clientFor,
-      getPersona: (key) => h.config.personas.find((candidate) => candidate.key === key),
+      getPersona: (key) => h.config.personas.filter(isSupportedPersona).find((candidate) => candidate.key === key),
       getPersonaConfig: () => h.config,
       emitTrail: trail.emit,
     })
@@ -16403,7 +16626,7 @@ describe('(hatch A2): the gets leaves alone latch no one on a pending row with n
     const ivl = startManualPoller({
       getClient: () => h.stub.client as unknown as ReturnType<PollerDeps['getClient']>,
       clientFor: makePersonaClients((key) => (key === p ? slack : undefined)).clientFor,
-      getPersona: (key) => h.config.personas.find((candidate) => candidate.key === key),
+      getPersona: (key) => h.config.personas.filter(isSupportedPersona).find((candidate) => candidate.key === key),
       getPersonaConfig: () => h.config,
       emitTrail: trail.emit,
     })
@@ -25024,7 +25247,7 @@ describe('delivery GONE handoff preserves recovery guards', () => {
       const [p, q] = h.keys as [string, string]
       const life = createDeliveryLifecycle({ clock: h.clock })
       setDeliveryLifecycle(life)
-      setDeliveryPersonaLookup(key => h.config.personas.find(persona => persona.key === key))
+      setDeliveryPersonaLookup(key => h.config.personas.filter(isSupportedPersona).find(persona => persona.key === key))
       const starts = recordSequenceStarts()
       let release: (() => void) | undefined
       try {

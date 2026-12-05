@@ -617,6 +617,7 @@ leg_launch_pending() {
   "personas": [
     {
       "name": "${P_NAME}",
+      "agent_delivery": "busy_send",
       "credentials_file": "${creds}/p.json",
       "working_directory": "${work}",
       "channels": [{ "id": "${P_CHANNEL}", "delivery": "all" }],
@@ -823,7 +824,7 @@ EOF
 # object of the config.
 persona_json() {
     jq -n -c --arg n "$1" --arg c "$2" --arg w "$3" --arg ch "$4" \
-        '{name: $n, credentials_file: $c, working_directory: $w, channels: [{id: $ch, delivery: "all"}], permission_prompts: $ch}'
+        '{name: $n, agent_delivery:"busy_send",credentials_file: $c, working_directory: $w, channels: [{id: $ch, delivery: "all"}], permission_prompts: $ch}'
 }
 
 # write_personas_config <persona-json>...: the config with those personas and

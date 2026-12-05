@@ -130,16 +130,16 @@ export const setupCheck: CheckDef<CheckContext> = {
     await ctx.container.writeFile(`${S}/config.json`, renderConfig(buildLiveConfig(ctx.ids)))
 
     const id = ctx.ids
-    const personas = await lines(ctx, `jq -c '.personas[] | {name, channels, dm, permission_prompts}' "$S/config.json"`)
+    const personas = await lines(ctx, `jq -c '.personas[] | {name, channels, dm, permission_prompts, agent_delivery}' "$S/config.json"`)
     const want = [
-      `{"name":"persona_a","channels":[{"id":"${id.aHome}","delivery":"all"},{"id":"${id.coordination}","delivery":"mentions"}],"dm":null,"permission_prompts":"${id.aHome}"}`,
-      `{"name":"persona_b","channels":[{"id":"${id.coordination}","delivery":"mentions"}],"dm":{"enabled":true,"contact":"${id.humanUserId}"},"permission_prompts":"dm"}`,
-      `{"name":"persona_c","channels":null,"dm":{"enabled":true,"contact":"${id.humanUserId}"},"permission_prompts":"dm"}`,
+      `{"name":"persona_a","channels":[{"id":"${id.aHome}","delivery":"all"},{"id":"${id.coordination}","delivery":"mentions"}],"dm":null,"permission_prompts":"${id.aHome}","agent_delivery":"busy_send"}`,
+      `{"name":"persona_b","channels":[{"id":"${id.coordination}","delivery":"mentions"}],"dm":{"enabled":true,"contact":"${id.humanUserId}"},"permission_prompts":"dm","agent_delivery":"busy_send"}`,
+      `{"name":"persona_c","channels":null,"dm":{"enabled":true,"contact":"${id.humanUserId}"},"permission_prompts":"dm","agent_delivery":"busy_send"}`,
     ]
     f.expect(JSON.stringify(personas) === JSON.stringify(want), 'config.json personas are not the Part 1.5 layout')
     const paths = await lines(ctx, `jq -r '.personas[] | [.name, .credentials_file, .working_directory] | @tsv' "$S/config.json"`)
     f.expect(paths.length === 3, 'config.json does not name three credentials files and working directories')
-    const extra = (await lines(ctx, `jq -c '[.personas[] | keys - ["name","credentials_file","working_directory","channels","dm","permission_prompts"]]' "$S/config.json"`))[0]
+    const extra = (await lines(ctx, `jq -c '[.personas[] | keys - ["name","credentials_file","working_directory","channels","dm","permission_prompts","agent_delivery"]]' "$S/config.json"`))[0]
     f.expect(extra === '[[],[],[]]', 'a persona has a key beyond the Part 1.5 set')
     const top = (await lines(ctx, `jq -c '{ack_reaction, session_restart_delay, append_system_prompt_file}' "$S/config.json"`))[0]
     f.expect(top === `{"ack_reaction":"eyes","session_restart_delay":null,"append_system_prompt_file":"${SYSTEM_PROMPT_PATH}"}`, 'the server-wide settings are not the Part 1.5 ones')

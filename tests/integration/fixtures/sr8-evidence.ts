@@ -1779,6 +1779,7 @@ async function config(args: string[]) {
   const timers = JSON.parse(printer('testTimerOverridesBlock', `queue_compact_interval_ms=${compact}`))
   if (!Number.isSafeInteger(Number(port)) || Number(port) <= 0) throw new Error('usage')
   console.log(JSON.stringify({ channel_mode: c.mode, personas: p.sr8Personas(c.recipients).map(name => ({ name,
+    agent_delivery: 'busy_send',
     credentials_file: join(resolve(root), `${name}.env`), working_directory: join(resolve(root), name), channels: listed,
     permission_prompts: listed[0].id, dm: { enabled: false } })), bind: '127.0.0.1', port: Number(port), health_check_interval: 0,
     [printer('TEST_MEASUREMENTS_KEY')]: true, ...(timings ? { [printer('TEST_MEASUREMENT_TIMINGS_KEY')]: true } : {}), test_timer_overrides: timers }, null, 2))

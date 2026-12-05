@@ -1,3 +1,4 @@
+import { isSupportedPersona } from '../src/config.ts'
 /**
  * displayed-states-permission-relay.test.ts — the permission poller relays a
  * prompt whatever Displayed State agent-director 0.16 and 0.17.0 show over
@@ -292,7 +293,7 @@ function startPoller(intervalMs = 1000, isPersonaLatched = (_key: string) => fal
     intervalMs,
     getClient,
     clientFor: clients.clientFor,
-    getPersona: (key) => config.personas.find((p) => p.key === key),
+    getPersona: (key) => config.personas.filter(isSupportedPersona).find((p) => p.key === key),
     getPersonaConfig: () => config,
     emitTrail: trail.emit,
     log: (...args) => { logCalls.push(args) },

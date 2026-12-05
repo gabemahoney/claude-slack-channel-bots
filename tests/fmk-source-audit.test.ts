@@ -1,3 +1,4 @@
+import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 /**
  * fmk-source-audit.test.ts — One source audit over every `src/` file (
  * removed identifiers and process-start
@@ -4445,7 +4446,7 @@ describe('test-17 loses only a successful, targeted AD launch response', () => {
     let launched = false
     try {
       await h.clock.advanceTo(startMs)
-      if (role !== 'spawn') h.script(collided(h, persona, {
+      if (role !== 'spawn') h.script(collided(h, requireSupportedPersona(persona), {
         state: 'ended', session_id: 'saved-session',
         ...(role === 'reuse' ? { cwd: h.home } : {}),
       }))

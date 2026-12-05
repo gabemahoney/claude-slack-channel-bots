@@ -12,9 +12,9 @@ The top level holds a required `personas` array and the [server-wide settings](s
 
 The first start of an install applies the file as it stands. After that, the server runs a recorded copy, and an edit changes nothing until you confirm it; a server restart alone doesn't apply it. See [Reload](reload.md#reload), and [What a confirmation applies](reload.md#what-a-confirmation-applies) for how each kind of change is applied. Postinstall creates a skeleton with an empty persona list, `{"personas": []}`, which is valid: the server starts with no persona connected.
 
-Per-persona `agent_delivery` is optional on 0.19.3: `"typed"` and `"busy_send"` are accepted exactly as written, with no effect on the Bot or its running session. Without a value, the key stays absent, with no default or inheritance; the next release requires it on every Claude Bot and uses it from that Bot's first Launch there. Follow [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery) to prepare.
+Every Claude persona requires its own `agent_delivery` in both modes: `"typed"` or `"busy_send"`, case-sensitive, with no default, inheritance or top-level form. A missing or invalid value refuses only that persona; other personas run. Follow [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery) to prepare an existing installation.
 
-For the next release, **Busy Send** holds messages and hands them over when the Bot is ready; **Typed** types them in as a person would and is needed where Busy Send is refused, such as the InferenceHub/Bedrock endpoint. This choice is separate from each channel's `delivery` below.
+**Busy Send** holds messages and hands them over when the Bot is ready; **Typed** types them in as a person would and is needed where Busy Send is refused, such as the InferenceHub/Bedrock endpoint. Agent Delivery is separate from a channel's `delivery`, which chooses which messages reach the persona.
 
 ### Example
 
@@ -68,7 +68,7 @@ A complete `config.json` in strict mode (`channel_mode` absent, the default), wi
 | `model` | string | no | none (Claude Code chooses) | The Claude model the persona's instance starts with, such as `opus`, `opus[1m]` or a full model ID, used exactly as written. Per persona only. See [Next-launch settings](#next-launch-settings). |
 | `effort` | string | no | none (Claude Code chooses) | The effort level the persona's instance starts with: `low`, `medium`, `high`, `xhigh` or `max`. Per persona only. See [Next-launch settings](#next-launch-settings). |
 | `reaction_notices` | boolean | no | `true` | Reaction Notice switch for this persona in both modes. Persona-only, with no top-level inheritance. See [Reaction Notices](bots.md#reaction-notices). |
-| `agent_delivery` | string | no | none | Optional preparation in both modes: `"typed"` or `"busy_send"`, case-sensitive, per persona only. No effect in 0.19.3; see the explanation above. |
+| `agent_delivery` | string | yes | none | `"typed"` or `"busy_send"`, case-sensitive, per persona only, with no inheritance; see the explanation above. |
 
 A path is absolute, `~` or starts with `~/`. Structured configured-path fields in Slack notices, logs and previews show the full path, with `~` expanded and safe quoting and escaping, even when token-shaped. Actual credentials and untrusted failure text remain redacted, including a configured path quoted inside that text.
 
@@ -195,6 +195,8 @@ Two limits remain: a tmux server whose global environment already holds the vari
 
 ### Load-time rules
 
-Before applying `config.json`, the server reports the first violation: names and keys must be unique with no key prefixes, working directories and credentials files cannot be shared, and fields must meet their type/value rules (see [Persona name and key](#persona-name-and-key)). Both modes validate `channels` and `permission_prompts`; `channel_mode` accepts only `strict` or `open`.
+Before applying `config.json`, the server reports the first whole-file violation: names and keys must be unique with no key prefixes, working directories and credentials files cannot be shared, and fields must meet their type/value rules (see [Persona name and key](#persona-name-and-key)). Both modes validate `channels` and `permission_prompts`; `channel_mode` accepts only `strict` or `open`.
 
-A configuration still holding a removed key is rejected with an error naming its replacement (see [Removed configuration keys](../skills/debug-slack-channel-bots/SKILL.md#removed-configuration-keys)). A fresh-install violation stops startup and a running edit produces an `INVALID` preview; the debug skill lists [every load-time rule](../skills/debug-slack-channel-bots/SKILL.md#the-load-time-rules) and [rejection with its fix](../skills/debug-slack-channel-bots/SKILL.md#configuration-rejections).
+Only missing or invalid persona `agent_delivery` is a per-persona refusal. Every other rule still rejects the whole file, even on a refused entry. An all-refused configuration is valid, including an applied record whose entries omit the key; the server starts with none of those personas up. See [Refused personas](../skills/debug-slack-channel-bots/SKILL.md#persona-agent-refused) for messages and fixes.
+
+A configuration still holding a removed key is rejected with an error naming its replacement (see [Removed configuration keys](../skills/debug-slack-channel-bots/SKILL.md#removed-configuration-keys)). A whole-file violation stops a fresh-install startup and produces an `INVALID` preview for a running edit; the debug skill lists [every load-time rule](../skills/debug-slack-channel-bots/SKILL.md#the-load-time-rules) and [rejection with its fix](../skills/debug-slack-channel-bots/SKILL.md#configuration-rejections).

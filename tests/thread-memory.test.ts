@@ -1221,6 +1221,30 @@ describe('the threads directory is synced only while a journal entry may not be 
   })
 })
 
+test.each(['valid', 'malformed', 'torn'] as const)('a refused Thread Memory store is unread and unmodified at startup, repair and compaction (%s)', async form => {
+  const seeded = sealFixture()
+  seeded.apply(threadConfig(seeded.stateDir, 'thread_hybrid', ['alpha', 'beta']))
+  await seeded.start()
+  await seeded.memory.saveJoins('alpha', [seeded.fact()])
+  await seeded.close()
+  if (form !== 'valid') writeFileSync(threadPath(seeded.stateDir), form === 'malformed' ? 'not a journal\n' : '{"kind":')
+  const before = journalBytes(seeded), sealBefore = sealEntry(seeded)
+  const next = sealFixture({ reopen: true, canRun: key => key !== 'alpha' }, seeded.stateDir)
+  await next.start()
+  await next.memory.retryRead('alpha')
+  await next.memory.flush('alpha')
+  await next.memory.compact()
+  expect(next.io.calls.filter(c => c.path === threadPath(seeded.stateDir))).toEqual([])
+  expect(journalBytes(next)).toEqual(before)
+  expect(sealEntry(next)).toEqual(sealBefore)
+  const peer = next.fact({}, 'beta')
+  expect(await next.memory.saveJoins('beta', [peer])).toEqual({ kind: 'saved' })
+  await next.close()
+  expect(journalBytes(next)).toEqual(before)
+  expect(sealEntry(next)).toEqual(sealBefore)
+  expect(next.seal.startupFindings().filter(f => f.key === 'alpha')).toEqual([])
+})
+
 function sealFixture(options: Parameters<typeof fixture>[0] = {}, dir?: string) {
   const h = fixture({ seal: true, ...options }, dir)
   return { ...h, seal: h.seal!, queue: h.queue! }

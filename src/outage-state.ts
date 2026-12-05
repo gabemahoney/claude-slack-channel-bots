@@ -1,3 +1,4 @@
+import { personaInstanceId } from './persona-identity.ts'
 /**
  * outage-state.ts — Persona-keyed outage-flag state machine + notice emit surface.
  *
@@ -271,8 +272,29 @@ export interface ReportAgentDirectorErrorOptions {
   reportUnclassified?: boolean
 }
 
+let personaEligibilityQuery: ((key: string) => boolean) | undefined
+
+export function setOutageEligibilityQuery(query: ((key: string) => boolean) | undefined): void {
+  personaEligibilityQuery = query
+}
+
+/** Local cancellation, never an agent-director error or outage. */
+export class PersonaEligibilityChanged extends Error {}
+
+function serviceEligible(key: string): boolean {
+  try { return personaEligibilityQuery?.(key) ?? true } catch { return false }
+}
+
+function oldLifeAuthorized(key: string, call: AdCall, options?: OutageDetectionOptions): boolean {
+  return options?.oldLifeInstanceId !== undefined &&
+    (options.oldLifeInstanceId === personaInstanceId(key) || options.oldLifeInstanceId === key) &&
+    ['get', 'status', 'kill', 'find-missing'].includes(adCallVerb(call) ?? '')
+}
+
 /** Options of {@link withOutageDetection}. */
 export interface OutageDetectionOptions {
+  /** Explicit authorization for this removed/replaced identity, never a service bypass. */
+  readonly oldLifeInstanceId?: string
   /** Independent persona delivery client; does not replace the singleton. */
   readonly client?: Client
   /**
@@ -825,12 +847,18 @@ export async function withOutageDetection<T>(
       'outage-state: withOutageDetection called before initOutageState — caller-site bug',
     )
   }
+  const authorized = oldLifeAuthorized(key, call, options)
+  if (!authorized && !serviceEligible(key)) throw new PersonaEligibilityChanged()
   const scoped = deps.deliveryScope?.current(key)
   // Budget exhaustion is a local scheduling decision, never an AD outage.
   scoped?.beforeCall()
   const effectiveOptions = scoped ? { ...options, armsNothing: options?.armsNothing ?? { personaConfigured: () => true } } : options
   try {
     const answer = await fn(outageClientFor(key, options))
+    if (!serviceEligible(key)) {
+      if (authorized) return answer
+      throw new PersonaEligibilityChanged()
+    }
     if (outageCallStopped(options)) return answer
     clearOutageFlag(key, 'ad-unreachable')
     clearOutageFlag(key, AD_CONFIG_MALFORMED)
@@ -842,6 +870,11 @@ export async function withOutageDetection<T>(
     }
     return answer
   } catch (err) {
+    if (err instanceof PersonaEligibilityChanged) throw err
+    if (!serviceEligible(key)) {
+      if (authorized) throw err
+      throw new PersonaEligibilityChanged()
+    }
     if (outageCallStopped(options)) throw err
     const { errorClass } = classifyAdError(err)
     const armsNothing = effectiveOptions?.armsNothing
@@ -977,7 +1010,7 @@ export function reportUnclassifiedAtSite(
   call: AdCall,
   classification: AdErrorClassification,
 ): boolean {
-  if (!isInsideAttempt(key)) return false
+  if (!serviceEligible(key) || !isInsideAttempt(key)) return false
   const armed = reportAttemptCause(key, { kind: UNAVAILABLE_RETRY_CAUSE_UNCLASSIFIED, error: err }, adCallVerb(call), deps?.triggerSink)
   // a latch re-check's answer feeds no episode.
   if (!isInsideLatchRecheck(key)) sendUnclassified(key, err, classification)
@@ -1178,6 +1211,7 @@ export async function withSpawnDetection<T>(
   fn: (client: Client) => Promise<T>,
 ): Promise<T> {
   const result = await withOutageDetection(key, workingDirectory, call, fn)
+  if (!serviceEligible(key)) throw new PersonaEligibilityChanged()
   clearOutageFlag(key, 'cwd-unreachable')
   return result
 }
@@ -1192,5 +1226,6 @@ export async function withSpawnDetection<T>(
  */
 export function _resetOutageState(): void {
   deps = undefined
+  personaEligibilityQuery = undefined
   entries.clear()
 }

@@ -8,6 +8,7 @@ import {
   channelModeOf,
   type ChannelMode,
   type Persona,
+  isSupportedPersona,
   type PersonaConfig,
 } from './config.ts'
 import type { SlackBotIdentity } from './persona-slack-validation.ts'
@@ -446,15 +447,18 @@ export function createPersonaRouting(deps: PersonaRoutingDeps): PersonaRouting {
   function reportReceived(key: string, item: QueueItem, mode: 'live' | 'recovered' = 'live'): void {
     try { void Promise.resolve(deps.onReceived?.(key, item, mode)).catch(() => {}) } catch { /* reporting cannot prevent preparation */ }
   }
+  function serviceEligible(key: string): boolean {
+    try { return deps.getPersonaConfig()?.personas.some(p => p.key === key && isSupportedPersona(p)) === true } catch { return false }
+  }
   async function postAccepted(key: string, item: QueueItem, mode: 'live' | 'recovered'): Promise<void> {
-    if (!isOpenItem(item)) return
+    if (!serviceEligible(key) || !isOpenItem(item)) return
     const posted = postAcked.get(key) ?? new Set<number>()
     if (posted.has(item.accepted.seq)) return
     posted.add(item.accepted.seq); postAcked.set(key, posted)
     const config = deps.getPersonaConfig(), persona = config?.personas.find(p => p.key === key)
     const session = getSessionByPersona(key)
-    if (mode === 'live' && persona && config && (!session || !session.connected)) await handleLostMessage(persona, persona.working_directory, config)
-    if (postAcked.get(key) !== posted) return
+    if (mode === 'live' && persona && isSupportedPersona(persona) && config && (!session || !session.connected)) await handleLostMessage(persona, persona.working_directory, config)
+    if (!serviceEligible(key) || postAcked.get(key) !== posted) return
     await deps.prepare(key, item)
   }
   /** The persona reference for a key: its rendered name when applied, else the bare key. */
@@ -559,7 +563,7 @@ export function createPersonaRouting(deps: PersonaRoutingDeps): PersonaRouting {
     const duplicate = slackKey ? deps.queue.lookupSlackKey(key, slackKey) : undefined
     if (duplicate && duplicate.status !== 'failed') { noteStored(run, key, slackKey, duplicate); return }
     const persona = config?.personas.find(p => p.key === key)
-    if (!config || !persona) return
+    if (!config || !persona || !isSupportedPersona(persona)) return
     return independentIntake(run, key, ev, slackKey, config, persona, mode)
   }
 
@@ -735,7 +739,7 @@ export function createPersonaRouting(deps: PersonaRoutingDeps): PersonaRouting {
     if (duplicate && duplicate.status !== 'failed') return duplicate.item
     const config = deps.getPersonaConfig()
     const persona = config?.personas.find(p => p.key === key)
-    if (!config || !persona) return undefined
+    if (!config || !persona || !isSupportedPersona(persona)) return undefined
     const decision = decideReactionFor(event, key, config, persona, 'slack-event', isExtSharedChannel)
     if (decision.action === 'drop') { logReactionDrop(persona, reaction, decision); return undefined }
     if (reactionKey === undefined) return undefined
@@ -783,7 +787,7 @@ export function createPersonaRouting(deps: PersonaRoutingDeps): PersonaRouting {
     if (duplicate) return { result: { status: 'duplicate', seq: duplicate.seq }, retained: duplicate.item }
     const config = deps.getPersonaConfig()
     const persona = config?.personas.find(p => p.key === key)
-    if (!config || !persona) return { result: { status: 'dropped' } }
+    if (!config || !persona || !isSupportedPersona(persona)) return { result: { status: 'dropped' } }
     const decision = decideReactionFor(event, key, config, persona, 'bot-tool')
     if (decision.action === 'drop') { logReactionDrop(persona, reaction, decision); return { result: { status: 'dropped' } } }
     if (reactionKey === undefined) return { result: { status: 'dropped' } }
@@ -875,7 +879,7 @@ export function createPersonaRouting(deps: PersonaRoutingDeps): PersonaRouting {
     extShared: unknown, provenance: PersonaEventProvenance | undefined,
   ): SerialSelection {
     const config = deps.getPersonaConfig(), persona = config?.personas.find(p => p.key === key)
-    if (!config || !persona) return {}
+    if (!config || !persona || !isSupportedPersona(persona)) return {}
     const mode = channelModeOf(config), identity = identityFor(key, provenance)
     const inputs = fungibleInputs(config, mode, extShared, slackKey?.chat_id)
     const decision = decideDelivery(ev, { key, botUserId: identity?.botUserId, botId: identity?.botId, channels: persona.channels, dmEnabled: persona.dm.enabled }, config.personas, inputs)
@@ -1053,11 +1057,13 @@ export function createPersonaRouting(deps: PersonaRoutingDeps): PersonaRouting {
     config: PersonaRoutingConfig,
   ): Promise<void> {
     const key = persona.key
+    if (!serviceEligible(key)) return
     const early = earlyQueries(key)
     // arm a stopped retry first, so the gated check sees it.
     armStoppedRetryBeforeDecision(key)
     const readRow = shouldReadRow(key, early)
     const rowReadPending = readRow ? await readRowOnce(persona) : false
+    if (!serviceEligible(key)) return
     // The read was awaited, so P's retry may have stopped meanwhile: ask again.
     if (readRow) armStoppedRetryBeforeDecision(key)
     // The final decision: every query is asked afresh here, after the read.

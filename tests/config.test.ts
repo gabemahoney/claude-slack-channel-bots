@@ -1,3 +1,4 @@
+import { buildAgentDeliveryMissingReason, buildPersonaRefusalReason, isSupportedPersona, personaRefusalReason } from '../src/config.ts'
 import { describe, test, expect, afterEach, beforeEach } from 'bun:test'
 import {
   writeFileSync,
@@ -2183,13 +2184,13 @@ describe('loadPersonaConfig', () => {
     })
   })
 
-  describe('optional agent_delivery bridge declaration', () => {
+  describe('required agent_delivery and per-Bot refusal', () => {
     const contexts = CHANNEL_MODES.flatMap(channel_mode => [false, true].map(record => ({ channel_mode, record })))
     const declaration = (value: unknown) => value === undefined ? {} : { agent_delivery: value }
-    const inputFor = (channel_mode: ChannelMode, value: unknown) => makePersonaConfigInput({
-      channel_mode,
-      personas: [makePersona({ name: 'neighbour' }, dir), makePersona({ name: 'Ops Bot', ...declaration(value) } as PersonaInput, dir)],
-    }, dir)
+    const inputFor = (channel_mode: ChannelMode, value: unknown) => {
+      const { agent_delivery, ...raw } = makePersona({ name: 'Ops Bot' }, dir)
+      return { channel_mode, personas: [makePersona({ name: 'neighbour' }, dir), { ...raw, ...declaration(value) }] }
+    }
     const sourceFor = (record: boolean) => join(dir, record ? 'config.json.last-applied' : 'config.json')
     const parse = (input: unknown, record: boolean) => record
       ? parsePersonaConfigBytes(Buffer.from(JSON.stringify(input)), sourceFor(true), dir, { home, record: true })
@@ -2206,32 +2207,99 @@ describe('loadPersonaConfig', () => {
     test('the exported accepted values and safe reason are pinned', () => {
       expect(AGENT_DELIVERY_VALUES).toEqual(['typed', 'busy_send'])
       expect(buildAgentDeliveryInvalidReason()).toBe('agent_delivery is invalid. Allowed values are: typed, busy_send.')
+      expect(buildAgentDeliveryMissingReason()).toBe('agent_delivery is required: add "agent_delivery": "typed" or "agent_delivery": "busy_send". Typed types messages in as a person would and is needed where Busy Send is refused, such as the InferenceHub/Bedrock endpoint. Busy Send holds messages and hands them over when the Bot is ready.')
     })
 
-    test.each(contexts.flatMap(context => [undefined, ...AGENT_DELIVERY_VALUES].map(value => ({ ...context, value }))))(
+    test.each(contexts.flatMap(context => AGENT_DELIVERY_VALUES.map(value => ({ ...context, value }))))(
       '$channel_mode, record=$record, declaration=$value: exact preservation and no sibling inheritance',
       ({ channel_mode, record, value }) => {
         const [neighbour, bot] = parse(inputFor(channel_mode, value), record).personas
-        expect(Object.hasOwn(neighbour!, 'agent_delivery')).toBe(false)
-        expect(Object.hasOwn(bot!, 'agent_delivery')).toBe(value !== undefined)
+        expect(neighbour).toMatchObject({ agentStatus: 'supported', agent_delivery: 'busy_send' })
+        expect(isSupportedPersona(bot!)).toBe(true)
+        expect(Object.hasOwn(bot!, 'agent_delivery')).toBe(true)
         expect(bot!.agent_delivery).toBe(value)
+        expect(bot!.refusal).toBeUndefined()
       },
     )
 
     const refused = [
+      { label: 'absent', value: undefined },
       { label: 'another string with secret-shaped data', value: sentinelInMessage('agent-delivery') },
       { label: 'another letter case', value: 'Typed' },
       { label: 'empty string', value: '' },
       { label: 'a non-string', value: 1 },
+      { label: 'boolean', value: false },
+      { label: 'array', value: ['typed'] },
+      { label: 'object', value: { value: 'typed' } },
       { label: 'null', value: null },
     ]
     test.each(contexts.flatMap(context => refused.map(row => ({ ...context, ...row }))))(
-      '$channel_mode, record=$record: $label rejects the whole file with its exact indexed Bot reference and no value echo',
+      '$channel_mode, record=$record: $label refuses only its Bot, with an indexed safe message and healthy peer',
       ({ channel_mode, record, value }) => {
-        const message = rejection(inputFor(channel_mode, value), record)
-        expect(message).toBe(`loadPersonaConfig: invalid persona config in "${sourceFor(record)}": Persona config validation error: personas[1] ${renderPersonaRef('Ops Bot')}: ${buildAgentDeliveryInvalidReason()}`)
+        const parsed = parse(inputFor(channel_mode, value), record)
+        const [neighbour, bot] = parsed.personas
+        const reason = value === undefined ? 'agent_delivery_missing' : 'agent_delivery_invalid'
+        expect(neighbour).toMatchObject({ agentStatus: 'supported', agent_delivery: 'busy_send' })
+        expect(bot).toMatchObject({ agentStatus: 'refused', index: 1, name: 'Ops Bot', key: personaKey('Ops Bot'),
+          refusal: { reason, message: `Persona config validation error: personas[1] ${renderPersonaRef('Ops Bot')}: ${buildPersonaRefusalReason(reason)}` } })
+        expect(Object.hasOwn(bot!, 'agent_delivery')).toBe(false)
+        expect(isSupportedPersona(bot!)).toBe(false)
+        assertNoLeak(parsed)
       },
     )
+
+    test.each(contexts)('$channel_mode, record=$record: all refused remains a complete valid configuration', ({ channel_mode, record }) => {
+      const input = inputFor(channel_mode, null)
+      const { agent_delivery, ...first } = input.personas[0]!
+      input.personas[0] = first
+      const parsed = parse(input, record)
+      expect(parsed.personas.map(p => [p.key, p.agentStatus, p.refusal?.reason])).toEqual([
+        ['neighbour', 'refused', 'agent_delivery_missing'], [personaKey('Ops Bot'), 'refused', 'agent_delivery_invalid'],
+      ])
+    })
+
+    const wholeFileRules: Array<[string, (rows: Array<Record<string, unknown>>, at: number) => void]> = [
+      ['required name', (rows, at) => { delete rows[at]!.name }],
+      ['empty name', (rows, at) => { rows[at]!.name = '' }],
+      ['required credentials', (rows, at) => { delete rows[at]!.credentials_file }],
+      ['working path', (rows, at) => { rows[at]!.working_directory = 3 }],
+      ['unknown key', (rows, at) => { rows[at]!.unknown_field = true }],
+      ['channel id', (rows, at) => { rows[at]!.channels = [{ id: 'invalid', delivery: 'all' }] }],
+      ['channel delivery', (rows, at) => { rows[at]!.channels = [{ id: 'C0TEST001', delivery: 'invalid' }] }],
+      ['duplicate channel', (rows, at) => { rows[at]!.channels = [{ id: 'C0TEST001', delivery: 'all' }, { id: 'C0TEST001', delivery: 'mentions' }] }],
+      ['destination', (rows, at) => { rows[at]!.permission_prompts = 'C0UNLISTED' }],
+      ['DM contact', (rows, at) => { rows[at]!.permission_prompts = 'dm'; rows[at]!.dm = { enabled: true } }],
+      ['duplicate name/key', rows => { rows[1]!.name = rows[0]!.name }],
+      ['prefix keys', rows => { rows[0]!.name = 'bot'; rows[1]!.name = 'bot_2' }],
+      ['duplicate work path', rows => { rows[1]!.working_directory = rows[0]!.working_directory }],
+      ['duplicate credentials path', rows => { rows[1]!.credentials_file = rows[0]!.credentials_file }],
+    ]
+    test.each(contexts)('$channel_mode, record=$record: other entry and cross-entry violations still reject on or beside a refused Bot', ({ channel_mode, record }) => {
+      for (const [label, violate] of wholeFileRules) for (const at of [0, 1]) {
+        const input = inputFor(channel_mode, 'typed')
+        violate(input.personas, at)
+        // Record starts deliberately defer real-path collisions to bring-up.
+        if (record && ['duplicate work path', 'duplicate credentials path'].includes(label)) {
+          expect(parse(input, record).personas).toHaveLength(2)
+          delete (input.personas[1] as Record<string, unknown>).agent_delivery
+          expect(parse(input, record).personas[1]!.agentStatus).toBe('refused')
+          continue
+        }
+        const expected = rejection(input, record)
+        expect({ label, at, rejected: expected.includes('validation error') }).toEqual({ label, at, rejected: true })
+        for (const value of [undefined, null]) {
+          const next = structuredClone(input)
+          if (value === undefined) delete (next.personas[1] as Record<string, unknown>).agent_delivery
+          else Object.assign(next.personas[1]!, { agent_delivery: value })
+          expect(rejection(next, record)).toBe(expected)
+        }
+      }
+    })
+
+    test('presence, including inherited and explicit undefined properties, is decided in one classifier', () => {
+      expect(personaRefusalReason(Object.create({ agent_delivery: 'typed' }))).toBe('agent_delivery_missing')
+      expect(personaRefusalReason({ agent_delivery: undefined })).toBe('agent_delivery_invalid')
+    })
 
     test.each(contexts)('$channel_mode, record=$record: a top-level declaration follows the unknown-key rejection', ({ channel_mode, record }) => {
       const message = rejection({ ...inputFor(channel_mode, undefined), agent_delivery: sentinelInMessage('top-level') }, record)

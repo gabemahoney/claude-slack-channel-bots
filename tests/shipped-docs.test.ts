@@ -314,6 +314,9 @@ import {
 } from '../src/cli-teardown.ts'
 import {
   AGENT_DELIVERY_VALUES,
+  isSupportedPersona,
+  parsePersonaConfigBytes,
+  buildAgentDeliveryMissingReason,
   buildAgentDeliveryInvalidReason,
   CHANNEL_ENTRY_KEYS,
   CONFIG_FILE_NAME,
@@ -392,6 +395,7 @@ import {
   PERSONA_CHANNEL_DELIVERY_SET,
   PERSONA_OPEN_CHANNEL,
   PERSONA_DIAGNOSTIC_CLASSES,
+  PERSONA_AGENT_REFUSED,
   formatPersonaDiagnostic,
   openChannelCause,
   UNCLAIMED_CHANNEL,
@@ -1221,17 +1225,22 @@ describe('README.md', () => {
       const EXAMPLE_HEADINGS = [EXAMPLE_HEADING, OPEN_MODE_EXAMPLE_HEADING]
 
       /** Complete examples prepare every Bot; ordinary omission is tested in config.test.ts. */
-      const unpreparedBots = (personas: RawPersona[]) => personas.flatMap((p, i) =>
-        AGENT_DELIVERY_VALUES.includes(p.agent_delivery as (typeof AGENT_DELIVERY_VALUES)[number]) ? [] : [i])
+      const unpreparedBots = (personas: RawPersona[], parsed: PersonaConfig) => personas.flatMap((p, i) =>
+        Object.hasOwn(p, 'agent_delivery') && AGENT_DELIVERY_VALUES.includes(p.agent_delivery as (typeof AGENT_DELIVERY_VALUES)[number]) && isSupportedPersona(parsed.personas[i]!) ? [] : [i])
 
       test.each(EXAMPLE_HEADINGS)('every Bot in complete example "%s" explicitly declares an accepted agent_delivery', heading => {
         const { raw, config } = loadExample(heading)
-        expect(unpreparedBots(raw.personas)).toEqual([])
+        expect(unpreparedBots(raw.personas, config)).toEqual([])
         expect(raw.personas.map(p => p.agent_delivery)).toEqual(config.personas.map(p => p.agent_delivery))
         for (let i = 0; i < raw.personas.length; i++) {
-          const edited = structuredClone(raw.personas)
-          delete edited[i]!.agent_delivery
-          expect(unpreparedBots(edited)).toEqual([i])
+          for (const invalid of [undefined, null]) {
+            const edited = structuredClone(raw.personas)
+            if (invalid === undefined) delete edited[i]!.agent_delivery
+            else edited[i]!.agent_delivery = invalid
+            const parsed = parsePersonaConfigBytes(JSON.stringify({ ...raw, personas: edited }), 'mutated example', dir, { home: join(dir, 'home') })
+            expect(parsed.personas[i]!.agentStatus).toBe('refused')
+            expect(unpreparedBots(edited, parsed)).toEqual([i])
+          }
         }
       })
 
@@ -10246,11 +10255,26 @@ describe('the manual upgrade and release guidance', () => {
 
 // Bridge-only obligations. Later required-key/runtime/floor changes do not
 // belong here. Existing key tables, example loaders and term scans stay intact.
+const COMPLETE_EXAMPLE_FILES = ['README.md', CONFIGURATION_DOC, CHANNEL_MODES_DOC,
+  ...readdirSync(join(import.meta.dir, '..', 'testplans')).filter(name => name.endsWith('.md')).map(name => `testplans/${name}`)]
+test.each(COMPLETE_EXAMPLE_FILES)('%s complete JSON examples declare supported Bots', file => {
+  const root = mkdtempSync(join(tmpdir(), 'required-delivery-examples-'))
+  try {
+    for (const block of splitFences(readRepoFile(file)).blocks.filter(b => b.info === 'json')) {
+      let raw: { personas?: Array<Record<string, unknown>> }
+      try { raw = JSON.parse(block.body) } catch { continue } // Non-executable excerpts remain prose.
+      if (!Array.isArray(raw.personas) || !raw.personas.every(p => typeof p.name === 'string' && typeof p.credentials_file === 'string' && typeof p.working_directory === 'string')) continue
+      const config = parsePersonaConfigBytes(block.body, file, root, { home: root })
+      expect(raw.personas.map(p => Object.hasOwn(p, 'agent_delivery'))).toEqual(raw.personas.map(() => true))
+      expect(config.personas.every(isSupportedPersona)).toBe(true)
+    }
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
 const AGENT_DELIVERY_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
-  [CONFIGURATION_DOC, ['optional declaration, exact values, no current effect and next-release preparation', sectionOf(CONFIGURATION_DOC, '## Personas (config.json)'), [
+  [CONFIGURATION_DOC, ['required declaration, accepted values and per-Bot refusal', sectionOf(CONFIGURATION_DOC, '## Personas (config.json)'), [
     code('agent_delivery'), ...AGENT_DELIVERY_VALUES.map(value => code(JSON.stringify(value))),
-    /optional/i, /omit(?:ted)?|absence|absent/i, /no effect/i, /running session/i,
-    /next release requires[^.]*every Claude Bot/i, /first Launch/i,
+    /required/i, /missing|omit/i, /refus/i, /other Bots|other personas|healthy/i,
     '(migration.md#upgrading-to-per-bot-agent-delivery)',
   ]]],
   [RUNBOOK_DOC, ['bridge preparation adds, reads the preview and confirms before the upgrade', sectionOf(RUNBOOK_DOC, AGENT_DELIVERY_UPGRADE_HEADING), [
@@ -10277,17 +10301,17 @@ const AGENT_DELIVERY_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[]
     code('agent_delivery'), /no effect/i,
     '(../skills/debug-slack-channel-bots/SKILL.md#pending-changes)',
   ]]],
-  [ARCHITECTURE_FILE, ['bridge schema preserves omission and validates the record', sectionOf(ARCHITECTURE_FILE, '### Persona config'), [
-    code('agent_delivery'), /optional/i, ...AGENT_DELIVERY_VALUES.map(value => code(JSON.stringify(value))),
+  [ARCHITECTURE_FILE, ['required schema preserves refused entries in the record', sectionOf(ARCHITECTURE_FILE, '### Persona config'), [
+    code('agent_delivery'), /required/i, /refus/i, ...AGENT_DELIVERY_VALUES.map(value => code(JSON.stringify(value))),
     /absence|absent|omitted/i, /record/i,
   ]]],
   [ARCHITECTURE_FILE, ['bridge parsed-declaration changes are in place with no lifecycle effect', sectionOf(ARCHITECTURE_FILE, '#### The change plan'), [
     code('agent_delivery'), /in.place/i, /no effect/i, /running session/i,
     /parsed declaration/i, /add/i, /remov/i, /same[^.]*no effective change/i,
   ]]],
-  [DEBUG_SKILL_FILE, ['bridge rejection quotes the shared safe reason and explains the remedy', sectionOf(DEBUG_SKILL_FILE, '### Persona entries'), [
-    buildAgentDeliveryInvalidReason(), /case.sensitive/i, /whole.file/i, /startup/i,
-    code('INVALID'), /never echoed|never echoes|does not echo/i, /omit/i,
+  [DEBUG_SKILL_FILE, ['per-Bot refusal quotes both safe reasons and explains the remedy', sectionOf(DEBUG_SKILL_FILE, '### Persona entries'), [
+    buildAgentDeliveryMissingReason(), buildAgentDeliveryInvalidReason(), /case.sensitive/i, /startup/i,
+    PERSONA_AGENT_REFUSED, /never echoed|never echoes|does not echo/i, /refus/i,
   ]]],
   [DEBUG_SKILL_FILE, ['bridge preview quotes its owner with cause and action', sectionOf(DEBUG_SKILL_FILE, '### Pending changes'), [
     `${BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE}.`, /add(?:ed|ition)|remov/i, /confirm/i, /undo|revert/i,
@@ -10300,7 +10324,7 @@ const AGENT_DELIVERY_PREPARE_ORDER = [
   /\bconfirm\b/i,
 ]
 
-describe('optional Agent Delivery bridge documentation', () => {
+describe('required Agent Delivery and retained bridge documentation', () => {
   const cases = AGENT_DELIVERY_DOC_ROWS.map(([file, [element, passage, required]]) => [file, element, passage, required] as const)
   test.each(cases)('%s: %s (with omission sensitivity)', (file, element, passage, required) => {
     const text = operatorText(file)

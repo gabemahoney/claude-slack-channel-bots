@@ -68,6 +68,7 @@ import {
   reportAgentDirectorError,
   reportDeferredUnavailable,
   reportUnclassifiedAtSite,
+  setOutageEligibilityQuery,
   ALL_CLEAR_TEMPLATE,
   ONSET_TEMPLATES,
   outageNoticeFailedLine,
@@ -3183,6 +3184,31 @@ describe('UNCLASSIFIED is reported to the unclassified sink in P\'s attempt only
   function invalidFlagsStep(err: ReturnType<typeof errInvalidFlags>) {
     return classifyWithInvalidFlagsRecheck(err, async () => ({ kind: RECHECK_OUTCOME_NOT_RUNNING }))
   }
+
+  test.each(['refused', 'query throws'] as const)('the shared site entry suppresses %s persona reporting but still reports a supported peer', async refusal => {
+    const err = errInvalidFlags('resume')
+    const { classification } = await invalidFlagsStep(err)
+    const h = makeUnclassifiedHarness()
+    setOutageFlag(P1, 'tmux-unavailable')
+    const before = { flags: [...getOutageFlags(P1)], emissions: [...h.emissions] }
+    setOutageEligibilityQuery(key => {
+      if (key !== P1) return true
+      if (refusal === 'query throws') throw new Error('eligibility unavailable')
+      return false
+    })
+    try {
+      expect(await runIn('inside P\'s attempt', () => reportUnclassifiedAtSite(P1, err, 'resume', classification)))
+        .toEqual({ result: false, lastError: undefined })
+      expect([h.arms, h.reports, h.starts, h.ends, h.cleared]).toEqual([[], [], [], [], []])
+      expect({ flags: [...getOutageFlags(P1)], emissions: h.emissions }).toEqual(before)
+      expect(await runIn('inside Q\'s attempt', () => reportUnclassifiedAtSite(P2, err, 'resume', classification)))
+        .toEqual({ result: true, lastError: { verb: 'resume', causeKind: UNAVAILABLE_RETRY_CAUSE_UNCLASSIFIED, armed: true } })
+      expect(armsOf(h.arms, err)).toEqual([{ key: P2, kind: UNAVAILABLE_RETRY_CAUSE_UNCLASSIFIED, same: true }])
+      expect(h.reports).toEqual([{ key: P2, error: err, classification }])
+      expect({ flags: [...getOutageFlags(P1)], emissions: h.emissions }).toEqual(before)
+      assertNoLeak([h.emissions, h.starts, h.ends, h.cleared])
+    } finally { setOutageEligibilityQuery(undefined) }
+  })
 
   test.each([...CONTEXTS])('the site entry after the resume path\'s ErrInvalidFlags, %s: inside P\'s attempt it arms the UNCLASSIFIED cause and reports once with the step\'s classification (the wrapper reported and armed nothing); elsewhere nothing', async (context) => {
     const err = errInvalidFlags('resume')

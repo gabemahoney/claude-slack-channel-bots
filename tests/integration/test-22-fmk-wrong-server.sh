@@ -330,6 +330,7 @@ write_config << EOF
   "personas": [
     {
       "name": "${PERSONA_NAME}",
+      "agent_delivery": "busy_send",
       "credentials_file": "${CREDS}/wrong.json",
       "working_directory": "${WORK}",
       "claude_config_dir": "${CONFIG_DIR}",

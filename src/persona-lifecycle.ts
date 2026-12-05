@@ -305,7 +305,7 @@ import {
   teardownKillRefusalNoticeText,
   type KillFailure,
 } from './checked-kill.ts'
-import type { Persona, PersonaConfig } from './config.ts'
+import { isSupportedPersona, type ConfiguredPersona, type PersonaFields, type Persona, type PersonaConfig } from './config.ts'
 import {
   KILL_RETRY_ALERT_NONE,
   KILL_RETRY_ALERT_ORDINARY,
@@ -402,7 +402,7 @@ export interface PersonaLifecycleDeps {
    * applied (the old half of a destructive modify), and whether an in-place
    * update's key is still applied.
    */
-  appliedPersonas: () => readonly Persona[]
+  appliedPersonas: () => readonly ConfiguredPersona[]
   /** Dry run: the teardown makes no agent-director call. */
   dryRun: boolean
   /**
@@ -609,7 +609,7 @@ export interface PersonaLifecycle {
    * destructive modify (apply step 2), declared as before the change.
    * Resolves once every step ran; never rejects.
    */
-  teardown(persona: Persona): Promise<void>
+  teardown(persona: PersonaFields): Promise<void>
   /**
    * Apply bring-up of one added persona (apply step 6), with `applied` the
    * configuration apply step 1 made current. Resolves with the bring-up
@@ -774,6 +774,11 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
   }
 
   /** Whether `key` is in the applied set now; false when the set cannot be read. */
+  function eligible(persona: Persona): boolean {
+    if (!isSupportedPersona(persona)) return false
+    try { return deps.appliedPersonas().some(p => p.key === persona.key && isSupportedPersona(p)) } catch { return false }
+  }
+
   function isApplied(key: string): boolean {
     try {
       return deps.appliedPersonas().some((p) => p.key === key)
@@ -812,7 +817,7 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
    * turn that never ran) and answers false only when that one act failed
    * (logged), so the teardown can count it as a failed step. Never throws.
    */
-  function submitTeardown(persona: Persona): () => boolean {
+  function submitTeardown(persona: PersonaFields): () => boolean {
     const { key } = persona
     const prefix = `[slack] persona teardown of ${renderPersonaRef(persona.name, key)}`
     try {
@@ -857,7 +862,7 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
    * own steps. A failure,
    * thrown or rejected, is logged.
    */
-  function cancelBeforeTurn(persona: Persona): void {
+  function cancelBeforeTurn(persona: PersonaFields): void {
     const { key } = persona
     const prefix = `[slack] persona teardown of ${renderPersonaRef(persona.name, key)}`
     const cancels: [string, () => unknown][] = [
@@ -883,7 +888,7 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
     }
   }
 
-  async function runTeardown(persona: Persona, settle: () => boolean): Promise<void> {
+  async function runTeardown(persona: PersonaFields, settle: () => boolean): Promise<void> {
     const { key } = persona
     const prefix = `[slack] persona teardown of ${renderPersonaRef(persona.name, key)}`
     let failed = 0
@@ -955,7 +960,7 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
    * failure a step's body logged itself.
    */
   async function runTeardownSteps(
-    persona: Persona,
+    persona: PersonaFields,
     prefix: string,
     step: (what: string, body: () => unknown) => Promise<void>,
     fail: () => void,
@@ -1128,6 +1133,7 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
     applied: PersonaConfig,
     options: ApplyBringUpOptions = {},
   ): Promise<PersonaBringUpResultSummary> {
+    if (!eligible(persona)) return { outcome: 'broken', failures: [] }
     const ref = renderPersonaRef(persona.name, persona.key)
     const skipLine = `[slack] persona ${ref}: not brought up — the server is shutting down`
     // Shutdown has cancelled every bring-up and stopped every connection:
@@ -1146,17 +1152,20 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
         return { outcome: 'broken', failures: [] }
       }
     }
+    if (!eligible(persona)) return { outcome: 'broken', failures: [] }
     try {
       deps.storageCheck(persona)
     } catch (err) {
       log(`[slack] persona ${ref}: storage check at apply failed: ${describeThrownValue(err)}`)
     }
+    if (!eligible(persona)) return { outcome: 'broken', failures: [] }
     try { await deps.loadThreadMemory?.(persona.key) } catch (err) {
       log(threadMemoryLoadAtApplyFailedLine(persona, err))
     }
     if (deps.isShuttingDown()) { log(skipLine); return { outcome: 'broken', failures: [] } }
+    if (!eligible(persona)) return { outcome: 'broken', failures: [] }
     const result = await deps.bringUps.bringUp(persona, applied.personas)
-    if (result.outcome !== 'up') return result
+    if (result.outcome !== 'up' || !eligible(persona)) return result
     // Shutdown may have begun during the bring-up: no instance is launched.
     if (deps.isShuttingDown()) {
       log(skipLine)
@@ -1164,6 +1173,7 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
     }
     log(`[slack] persona ${ref}: up at apply — launching`)
     try {
+      if (!eligible(persona)) return { outcome: 'broken', failures: [] }
       await deps.launch(persona)
     } catch (err) {
       log(`[slack] persona ${ref}: launch at apply failed: ${describeThrownValue(err)}`)
@@ -1189,6 +1199,7 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
    * failed step is logged and the rest still run.
    */
   async function prepareRecovery(persona: Persona, applied: PersonaConfig): Promise<PersonaBringUpResultSummary | undefined> {
+    if (!eligible(persona)) return { outcome: 'broken', failures: [] }
     const { key } = persona
     const prefix = `[slack] persona ${renderPersonaRef(persona.name, key)}`
     if (!isCredentialsBroken(deps.bringUps.state(key))) {
@@ -1200,6 +1211,7 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
     }
     log(`${prefix}: broken by its credentials and its credentials file changed — bringing it up again`)
     const step = async (what: string, body: () => unknown): Promise<void> => {
+      if (!eligible(persona)) return
       try {
         await body()
       } catch (err) {
@@ -1223,6 +1235,7 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
    * (never through the serializer again: the re-entrancy rule).
    */
   async function runReconnectCredentials(persona: Persona, applied: PersonaConfig): Promise<PersonaCredentialsChangeResult> {
+    if (!eligible(persona)) return { kind: 'skipped' }
     const { key } = persona
     const prefix = `[slack] persona ${renderPersonaRef(persona.name, key)}`
     if (deps.isShuttingDown()) {
@@ -1234,6 +1247,7 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
         ? `${prefix}: reconnected with its changed credentials; its instance and MCP session are kept`
         : `${prefix}: reconnected with its changed credentials and up again; its instance is kept`
     const forgetDm = (): void => {
+      if (!eligible(persona)) return
       try {
         deps.destinations.forget(key)
       } catch (err) {
@@ -1246,10 +1260,12 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
       beforeSwap: forgetDm,
       // A reconnect left retrying took over after this operation resolved.
       onSwapped: (swap) => {
+        if (!eligible(persona)) return
         if (swap.late) log(reconnectedLine(swap.wasUp))
       },
     }
     const result = await deps.bringUps.changeCredentials(persona, applied.personas, deps.connections, hooks)
+    if (!eligible(persona)) return { kind: 'skipped' }
     switch (result.kind) {
       case 'swapped':
         log(reconnectedLine(result.cameBackUp !== true))
@@ -1286,7 +1302,7 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
     const { key } = persona
     try {
       // Removed by a later apply before this ran: its teardown owns it.
-      if (!deps.appliedPersonas().some((p) => p.key === key)) return
+      if (!isSupportedPersona(persona) || !deps.appliedPersonas().some(p => p.key === key && isSupportedPersona(p))) return
     } catch (err) {
       log(`[slack] persona ${renderPersonaRef(persona.name, key)}: in-place update failed: ${describeThrownValue(err)}`)
       return

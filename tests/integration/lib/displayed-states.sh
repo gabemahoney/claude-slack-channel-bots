@@ -90,7 +90,7 @@ run_displayed_states() {
     export CSCB_SLACK_API_URL
     [[ "${CSCB_SLACK_API_URL}" =~ ^http://127\.0\.0\.1:[0-9]+/api/$ ]] || fail "Slack stub is not loopback"
     jq -nc --arg name "${name}" --arg work "${work}" --arg channel "${channel}" --arg creds "${creds}" \
-        --argjson port "${SCENARIO_PORT}" '{personas:[{name:$name,working_directory:$work,credentials_file:$creds,
+        --argjson port "${SCENARIO_PORT}" '{personas:[{name:$name,working_directory:$work,agent_delivery:"busy_send",credentials_file:$creds,
           channels:[{id:$channel,delivery:"all"}],permission_prompts:$channel,dm:{enabled:false}}],
           bind:"127.0.0.1",port:$port,health_check_interval:0,exit_timeout:5}' | write_config
     start_server --live > "${SCENARIO_ROOT}/displayed-start.out" 2>&1

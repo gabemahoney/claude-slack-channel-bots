@@ -1,3 +1,4 @@
+import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
 import { REPLY_TOOL_PREALLOWED_LABEL } from '../src/reply-reminder.ts'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
@@ -3337,7 +3338,7 @@ describe('the restart path\'s relaunch after each escalate-dead verdict meets Er
         cannedOk(cannedGetResult({ state: reach.state }, persona, h.home)),
         ...(reach.script.sendKeysError ? Array(2).fill(cannedOk(cannedGetResult({ state: 'waiting' }, persona, h.home))) : []),
         cannedOk(cannedGetResult({ state: LIVENESS_DEAD_ROW_ENDED }, persona, h.home)),
-        cannedOk(cannedGetResult(reread(h, persona), persona, h.home)),
+        cannedOk(cannedGetResult(reread(h, requireSupportedPersona(persona)), persona, h.home)),
       ],
       getResult: cannedGetResult({ state: LIVENESS_DEAD_ROW_ENDED, session_id: 'a-session-id' }, persona, h.home),
       statusFn: () => cannedStatusResult({ state: calls.findMissingCalls.length > 0 ? LIVENESS_DEAD_ROW_MISSING : reach.state }),

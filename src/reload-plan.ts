@@ -50,6 +50,9 @@ import {
   PERSONA_TOP_LEVEL_KEYS,
   SERVER_PATH_SETTINGS,
   type ChannelMode,
+  isSupportedPersona,
+  type ConfiguredPersona,
+  type PersonaFields,
   type Persona,
   type PersonaConfig,
 } from './config.ts'
@@ -475,7 +478,7 @@ const SERVER_SETTINGS: readonly string[] = PERSONA_TOP_LEVEL_KEYS.filter((key) =
 /** The server-wide settings that hold a path: compared by real path. */
 const SERVER_PATH_SETTING_SET: ReadonlySet<string> = new Set<string>(SERVER_PATH_SETTINGS)
 
-function refOf(persona: Persona): ChangePlanPersonaRef {
+function refOf(persona: PersonaFields): ChangePlanPersonaRef {
   return { key: persona.key, name: persona.name, index: persona.index }
 }
 
@@ -485,7 +488,7 @@ function refOf(persona: Persona): ChangePlanPersonaRef {
  * caller gathers the facts about them (`ChangePlanFacts.addedCannotComeUp`)
  * without building the plan first.
  */
-export function addedPersonas(applied: PersonaConfig, candidate: PersonaConfig): Persona[] {
+export function addedPersonas(applied: PersonaConfig, candidate: PersonaConfig): ConfiguredPersona[] {
   const appliedKeys = new Set(applied.personas.map((p) => p.key))
   return candidate.personas.filter((p) => !appliedKeys.has(p.key))
 }
@@ -504,7 +507,7 @@ function samePathWith(facts: ChangePlanFacts): (a: string | undefined, b: string
 }
 
 /** Shared channel, destination, DM, reminder, Reaction Notice and bridge Agent Delivery settings apply in place in either mode. */
-function personaSectionChanges(before: Persona, after: Persona): InPlaceSetting[] {
+function personaSectionChanges(before: ConfiguredPersona, after: ConfiguredPersona): InPlaceSetting[] {
   const was = new Map(before.channels.map((c) => [c.id, c.delivery]))
   const now = new Map(after.channels.map((c) => [c.id, c.delivery]))
   const changed: Record<InPlaceSetting, boolean> = {
@@ -515,7 +518,7 @@ function personaSectionChanges(before: Persona, after: Persona): InPlaceSetting[
     'dm.contact': before.dm.contact !== after.dm.contact,
     stop_hook_bootstrap: before.stop_hook_bootstrap !== after.stop_hook_bootstrap,
     reaction_notices: before.reaction_notices !== after.reaction_notices,
-    agent_delivery: before.agent_delivery !== after.agent_delivery,
+    agent_delivery: before.agentStatus !== after.agentStatus || before.refusal?.reason !== after.refusal?.reason || before.agent_delivery !== after.agent_delivery,
   }
   return IN_PLACE_SETTINGS.filter((setting) => changed[setting])
 }
@@ -542,8 +545,8 @@ function settingOf(config: PersonaConfig, name: string): unknown {
  * `effort`), which has no top-level value.
  */
 function nextLaunchChanges(
-  before: Persona,
-  after: Persona,
+  before: PersonaFields,
+  after: PersonaFields,
   applied: PersonaConfig,
   candidate: PersonaConfig,
   samePath: ReturnType<typeof samePathWith>,
@@ -693,7 +696,7 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
         working_directory: persona.working_directory,
       }
       if (!samePath(before.claude_config_dir, persona.claude_config_dir)) {
-        const unresolvable = facts.configDirProblem?.(persona)
+        const unresolvable = isSupportedPersona(persona) ? facts.configDirProblem?.(persona) : undefined
         if (unresolvable !== undefined) change.configDirUnresolvable = unresolvable
       }
       plan.destructive.push(change)
@@ -705,7 +708,7 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
       plan.inPlace.push({ ...ref, settings })
       changed = true
     }
-    if (credentialsChanged(persona.key, persona.credentials_file, facts)) {
+    if (isSupportedPersona(persona) && credentialsChanged(persona.key, persona.credentials_file, facts)) {
       const state = facts.bringUpState?.(persona.key)
       const known = state !== FACT_UNKNOWN
       const credentialsBroken = known ? isCredentialsBroken(state) : undefined
@@ -721,7 +724,7 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
     if (nextLaunch.own.length > 0 || nextLaunch.inherited.length > 0) {
       const change: NextLaunchPersonaChange = { ...ref, ...nextLaunch }
       if ([...nextLaunch.own, ...nextLaunch.inherited].includes('claude_config_dir')) {
-        const unresolvable = facts.configDirProblem?.(persona)
+        const unresolvable = isSupportedPersona(persona) ? facts.configDirProblem?.(persona) : undefined
         if (unresolvable !== undefined) change.configDirUnresolvable = unresolvable
       }
       plan.nextLaunch.push(change)

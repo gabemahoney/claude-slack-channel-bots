@@ -1,3 +1,4 @@
+import { requireSupportedPersona } from './persona-config.ts'
 /**
  * test-helpers/persona-notifier.ts — The real per-persona notifier over stub
  * Slack clients (with).
@@ -330,7 +331,7 @@ export function makeNotifierHarness(
   config: Pick<PersonaConfig, 'personas'> & Partial<Pick<PersonaConfig, 'channel_mode'>>,
   opts: NotifierHarnessOptions = {},
 ): NotifierHarness {
-  const personas = [...config.personas]
+  const personas = config.personas.map(requireSupportedPersona)
   const stubs = new Map<string, StubSlack>()
   for (const p of personas) {
     const post = opts.post?.[p.key]

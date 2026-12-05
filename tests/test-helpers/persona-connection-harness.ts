@@ -1,3 +1,4 @@
+import { isSupportedPersona } from '../../src/config.ts'
 /**
  * test-helpers/persona-connection-harness.ts — Personas on the real
  * connection manager, with the server's connection seams built from the
@@ -62,6 +63,8 @@ import { createFakeClock, type FakeClock } from './fake-clock.ts'
 import { APP_TOKEN_PREFIX, BOT_TOKEN_PREFIX, LEAK_SENTINEL, fakeToken, writeCredentialsFile } from './credentials.ts'
 
 export interface ConnectionHarnessOptions {
+  /** Optional live service gate; omit to exercise stale manager state behind a guarded lookup. */
+  isEligible?: (key: string) => boolean
   /** Dry run: no stub is registered and no token is handed to the manager. */
   incarnationFor?: (key: string) => string | undefined
   canRevalidateMembership?: (key: string) => boolean
@@ -171,6 +174,7 @@ export function makeConnectionHarness(
   const bringUpCalls: HarnessBringUpCall[] = []
   const manager = createPersonaConnectionManager({
     dryRun,
+    isEligible: opts.isEligible,
     factory: slack.factory,
     incarnationFor: opts.incarnationFor,
     canRevalidateMembership: opts.canRevalidateMembership,
@@ -192,7 +196,7 @@ export function makeConnectionHarness(
       if (!found) throw new Error(`persona-connection-harness: no persona ${name}`)
       return found
     },
-    getPersona: (key) => h.config?.personas.find((x) => x.key === key),
+    getPersona: (key) => h.config?.personas.filter(isSupportedPersona).find((x) => x.key === key),
     tokens(persona) {
       const tokens = tokensByKey.get(persona.key)
       if (!tokens) throw new Error(`persona-connection-harness: no tokens for ${persona.name}`)

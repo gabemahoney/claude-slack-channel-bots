@@ -1,3 +1,4 @@
+import { refusedPersona } from './test-helpers/persona-config.ts'
 /**
  * health-check.test.ts — Tests for the periodic liveness poller.
  *
@@ -163,6 +164,13 @@ beforeAll(() => {
 
 afterAll(() => {
   rmSync(baseDir, { recursive: true, force: true })
+})
+
+test('health work excludes refused declarations and all-refused has no work', () => {
+  const config = makeMultiPersonaConfig([{ name: 'alpha' }, { name: 'beta' }], baseDir)
+  const [alpha, beta] = config.personas
+  expect(buildPersonaWorkList({ ...config, personas: [refusedPersona(alpha!), beta!] })).toEqual({ [beta!.key]: beta!.working_directory })
+  expect(buildPersonaWorkList({ ...config, personas: config.personas.map(p => refusedPersona(p)) })).toEqual({})
 })
 
 /** Work list for one single-channel persona per name, built as production builds it. */

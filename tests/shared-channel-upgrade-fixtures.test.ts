@@ -14,7 +14,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rea
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import ts from 'typescript'
-import { loadPersonaConfig, PERSONA_TOP_LEVEL_KEYS, TEST_MCP_DROP_ENDPOINT_KEY, TEST_TIMER_OVERRIDES_KEY, type PersonaConfig } from '../src/config.ts'
+import { isSupportedPersona, loadPersonaConfig, PERSONA_TOP_LEVEL_KEYS, TEST_MCP_DROP_ENDPOINT_KEY, TEST_TIMER_OVERRIDES_KEY, type PersonaConfig } from '../src/config.ts'
 import { parseQueueRecord, type QueueRecord } from '../src/delivery-queue.ts'
 import { readAppliedPersonaConfig } from '../src/reload.ts'
 import { parseSharedChannelState } from '../src/shared-channels.ts'
@@ -82,6 +82,7 @@ function checkVariants(c: UpgradeManifestCase, done: MaterializedCase, home = do
     if (b.expect.loads) {
       expect(result.error).toBeUndefined()
       expect(result.config!.channel_mode).toBe(b.expect.channel_mode)
+      expect(result.config!.personas.every(isSupportedPersona)).toBe(true)
       expect(keysDeep(JSON.parse(readFileSync(configPath, 'utf8')))).not.toEqual(expect.arrayContaining(['allow_invited_channels']))
       expect(keysDeep(JSON.parse(readFileSync(configPath, 'utf8')))).not.toEqual(expect.arrayContaining(['invited']))
     } else {

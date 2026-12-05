@@ -121,10 +121,10 @@ write_config <<EOF
   "channel_mode":"open",
   "stop_hook_bootstrap":false,
   "personas":[
-    {"name":"${NAME[p]}","credentials_file":"${CREDS[p]}","working_directory":"${WORK[p]}",
+    {"name":"${NAME[p]}","agent_delivery": "busy_send", "credentials_file":"${CREDS[p]}","working_directory":"${WORK[p]}",
      "channels":[{"id":"${A}","delivery":"all"},{"id":"${B}","delivery":"thread_hybrid"},{"id":"${NOTICE}","delivery":"mentions"}],
      "dm":{"enabled":true,"contact":"${CONTACT}"},"permission_prompts":"${NOTICE}"},
-    {"name":"${NAME[q]}","credentials_file":"${CREDS[q]}","working_directory":"${WORK[q]}",
+    {"name":"${NAME[q]}","agent_delivery": "busy_send", "credentials_file":"${CREDS[q]}","working_directory":"${WORK[q]}",
      "channels":[{"id":"${A}","delivery":"all"},{"id":"${B}","delivery":"thread_hybrid"},{"id":"${NOTICE}","delivery":"mentions"}],
      "dm":{"enabled":true,"contact":"${CONTACT}"},"permission_prompts":"${NOTICE}"}
   ],

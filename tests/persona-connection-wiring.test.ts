@@ -1,3 +1,19 @@
+import { requireSupportedPersona } from './test-helpers/persona-config.ts'
+import { createPersonaUpPredicate } from '../src/persona-start.ts'
+
+test('the up predicate checks current eligibility even with stale serving and bring-up facts', () => {
+  let eligible = true
+  const up = createPersonaUpPredicate({ status: () => ({ state: 'up', identity: { botUserId: 'U_REFUSED_TEST', botId: 'B_REFUSED_TEST' } }) }, {
+    isUp: () => true, isApplied: () => true, isEligible: () => eligible,
+  })
+  expect(up('alpha')).toBe(true)
+  eligible = false
+  expect(up('alpha')).toBe(false)
+  const throwing = createPersonaUpPredicate({ status: () => ({ state: 'up', identity: { botUserId: 'U_REFUSED_TEST', botId: 'B_REFUSED_TEST' } }) }, {
+    isUp: () => true, isApplied: () => true, isEligible: () => { throw new Error('unavailable declaration') },
+  })
+  expect(throwing('alpha')).toBe(false)
+})
 import { cannedDecideResult } from './test-helpers/agent-director-stub.ts'
 /**
  * persona-connection-wiring.test.ts — Each persona's connection feeds its own
@@ -283,7 +299,7 @@ function harness(opts: Parameters<typeof makeConnectionHarness>[2] = {}): Connec
 function managedRouting(h: ConnectionHarness, opts: Parameters<typeof makeManagedRouting>[2] = {}) {
   const config = h.config!
   const store = createChannelDeliveryStore(makeSharedAuthority(dir, {
-    ...config, personas: config.personas.map(({ key, index, ...p }) => p),
+    ...config, personas: config.personas.map(requireSupportedPersona).map(({ key, index, agentStatus, refusal, ...p }) => p),
   }))
   const managed = makeManagedRouting(h, dir, {
     getChannelDelivery: () => store,

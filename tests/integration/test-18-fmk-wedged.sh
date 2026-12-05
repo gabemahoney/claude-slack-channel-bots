@@ -121,7 +121,7 @@ done
 # permission prompts (its destination).
 t18_persona_json() {
     local n="$1_NAME" l="$1_LABEL" w="$1_WORK" c="$1_CFG" ch="$1_CHANNEL"
-    printf '{"name": "%s", "credentials_file": "%s", "working_directory": "%s", "claude_config_dir": "%s", "channels": [{"id": "%s", "delivery": "all"}], "permission_prompts": "%s"}' \
+    printf '{"name": "%s", "agent_delivery": "busy_send", "credentials_file": "%s", "working_directory": "%s", "claude_config_dir": "%s", "channels": [{"id": "%s", "delivery": "all"}], "permission_prompts": "%s"}' \
         "${!n}" "${CREDS_DIR}/${!l}.json" "${!w}" "${!c}" "${!ch}" "${!ch}"
 }
 
@@ -690,10 +690,150 @@ t18_condition_section() {
     [[ "${n}" == 0 ]] || fail "${step}: ${n} retry-timer stop line(s) at the restart cap"
 }
 
+# ---------------------------------------------------------------------------
+# Section 3: one refused declaration beside a genuinely serving peer
+# ---------------------------------------------------------------------------
+
+t18_isolation_accepted() {
+    queue_accepted "${S_KEY}" | jq -es --arg ch "${S_CHANNEL}" --arg ts "${ISOLATION_TS}" --arg text "${ISOLATION_TEXT}" '
+      length == 1 and (.[0] | .source == "slack" and .channel == $ch and .ts == $ts and .text == $text)' > /dev/null
+}
+
+t18_isolation_receipted() {
+    shared_queue_receipts "${S_KEY}" "${ISOLATION_SNAPSHOT}" \
+        > "${SCENARIO_ROOT}/isolation-receipts.json" 2> "${SCENARIO_ROOT}/isolation-receipts.err" || return 1
+    jq -e '.accepted == 1 and .complete == true and .progress == 1 and .incomplete == 0' \
+        "${SCENARIO_ROOT}/isolation-receipts.json" > /dev/null
+}
+
+t18_isolation_leaks() {
+    local file
+    for file in "${SLACK_STATE_DIR}/server.log" "${SLACK_STATE_DIR}/startup-errors.log" \
+        "${STUB_RECORD}" "${STUB_DIR}/stub.out" "${SCENARIO_ROOT}/isolation-mcp.out" \
+        "${SCENARIO_ROOT}/isolation-receipts.err"; do
+        [[ ! -f "${file}" ]] || [[ "$(count_token_like "${file}")" == 0 ]] \
+            || fail 'isolation: captured output contains token-like text'
+    done
+    slack_stub_records api | jq -es 'all(.[]; .args_token_like == false)' > /dev/null \
+        || fail 'isolation: Slack argument leak or missing leak metadata'
+}
+
+t18_isolation_diagnostics() {
+    [[ -n "${ISOLATION_SNAPSHOT:-}" ]] || return 0
+    t18_isolation_leaks
+    # Fixed counts and the receipt adapter's metadata, never credentials or panes.
+    echo "${TEST_NAME}: isolation diagnostics: refused api=$(slack_stub_record_count api "label=${R_LABEL}") ws=$(slack_stub_record_count ws-open "label=${R_LABEL}") admitted=$(count_log "$(session_connected_match "${R_NAME}")")"
+    if [[ -s "${SCENARIO_ROOT}/isolation-receipts.json" ]]; then
+        jq '{accepted,complete,progress,incomplete,first_incomplete}' "${SCENARIO_ROOT}/isolation-receipts.json"
+    fi
+}
+
+t18_isolation_section() {
+    local p label cfg bot app from to calls probe probe_rc ref class log_head envelope session evidence
+    local started="${EPOCHREALTIME/,/.}"
+    tmux_shim_mode log
+    new_state_dir refused-startup
+    t18_persona R refused C0T18REF1
+    t18_persona S supported C0T18SUP1
+    for p in R S; do
+        label="${p}_LABEL"; cfg="${p}_CFG"
+        mkdir -p "${!cfg}"
+        bot="$(fake_token bot "${!label}")"; app="$(fake_token app "${!label}")"
+        printf '{"bot_token":"%s","app_token":"%s"}\n' "${bot}" "${app}" \
+            | write_file "${CREDS_DIR}/${!label}.json" 600
+    done
+    # Both identities have valid credentials, roots and permissive stub rules.
+    # Only R's absent declaration distinguishes its startup eligibility.
+    jq --arg r "${R_LABEL}" --arg s "${S_LABEL}" --arg rc "${R_CHANNEL}" --arg sc "${S_CHANNEL}" '
+      .tokens += [{suffix:$r,label:$r,auth:"ok",connections:"ok",memberships:[$rc]},
+                  {suffix:$s,label:$s,auth:"ok",connections:"ok",memberships:[$sc]}]' \
+        "${STUB_DIR}/control.json" | write_file "${STUB_DIR}/control.json"
+    t18_write_config R S
+    # One original message is the control; the stub does not produce Slack
+    # replies, so disable the independent reply-reminder workload in this leg.
+    jq 'del(.personas[0].agent_delivery) | .stop_hook_bootstrap=false' "${SLACK_STATE_DIR}/config.json" | write_config
+    SCENARIO_SLACK_RECORD="${STUB_RECORD}"
+    SCENARIO_SLACK_STUB_URL="${CSCB_SLACK_API_URL%/api/}"
+    ISOLATION_SNAPSHOT="${SCENARIO_ROOT}/isolation-queue.jsonl"
+    on_failure t18_isolation_diagnostics
+    ref="personas[0] $(persona_ref "${R_NAME}")"
+    t18_value class PERSONA_AGENT_REFUSED
+    t18_value log_head personaAgentRefusedLogLine "${ref}"
+    # The printer requires a nonempty message; retain only the exported prefix.
+    log_head="${log_head%"${ref}"}"
+
+    # Mark before the CLI starts; stop normally before taking the other mark.
+    # ad_cscb_calls attributes every verb to CSCB and excludes harness probes.
+    from="$(ad_shim_mark)"
+    start_server --live
+    wait_for_log "$(session_connected_match "${S_NAME}")" "${START_WAIT_S}" 'isolation: supported peer never admitted to MCP'
+    [[ "$(slack_stub_record_count api "label=${S_LABEL}" method=auth.test answer=ok)" -ge 1 ]] || fail 'isolation: no supported auth'
+    [[ "$(slack_stub_record_count api "label=${S_LABEL}" method=apps.connections.open answer=ok)" -ge 1 ]] || fail 'isolation: no supported socket request'
+    [[ "$(slack_stub_record_count ws-open "label=${S_LABEL}")" == 1 ]] || fail 'isolation: supported socket did not open exactly once'
+    t18_row_get "${S_ID}" isolation
+    jq -e --arg id "${S_ID}" '.instance_id == $id and (.session_id | type == "string" and length > 0)' "${AD_OUT}" > /dev/null \
+        || fail 'isolation: supported row identity missing'
+    session="$(jq -r .session_id "${AD_OUT}")"
+
+    # Exercise the real initialized/roots exchange against R's configured root.
+    # A transport may initialize before roots; admission must still refuse it.
+    bun "${SCENARIO_STUB_DIR}/stub-mcp-session.ts" "${HOME}/.claude/slack-mcp.json" "${R_WORK}" \
+        > "${SCENARIO_ROOT}/isolation-mcp.out" 2>&1 &
+    probe=$!; track_pid "${probe}"
+    wait_for_log "$(matcher '[slack] Session refused: persona ' "$(persona_ref "${R_NAME}")" 'not registered')" \
+        20 'isolation: refused root did not reach MCP admission refusal'
+    wait_until 20 'isolation: refused MCP transport stayed open' _scenario_pid_gone "${probe}"
+    if wait "${probe}"; then probe_rc=0; else probe_rc=$?; fi
+    [[ "${probe_rc}" == 1 ]] || fail "isolation: MCP probe exited ${probe_rc}, expected the client refusal exit"
+
+    ISOLATION_TS="$(scenario_ts)"
+    ISOLATION_TEXT="$(scenario_text refused-startup-peer)"
+    envelope="$(slack_push_message "${S_LABEL}" "${S_CHANNEL}" "${ISOLATION_TEXT}" "${ISOLATION_TS}")"
+    slack_wait_one_ack "${envelope}"
+    wait_until 30 'isolation: unique supported event was not accepted' t18_isolation_accepted
+    shared_queue_snapshot "${ISOLATION_SNAPSHOT}" "${S_KEY}"
+    # The existing adapter matches fixed bytes to actual stub receipts, with
+    # production transcript parsing and own instance/session binding, not logs alone.
+    wait_until 60 'isolation: supported event lacks its own exact receipt' t18_isolation_receipted
+    shared_queue_snapshot "${ISOLATION_SNAPSHOT}" "${S_KEY}" "${ISOLATION_SNAPSHOT}"
+    jq -es --arg session "${session}" --arg id "${S_ID}" '
+      any(.[]; (.kind == "sent" or .kind == "submitted") and .session_id == $session
+        and (.kind != "submitted" or .instance_id == $id))' "${ISOLATION_SNAPSHOT}" > /dev/null \
+        || fail 'isolation: receipt attempt does not belong to the observed supported session'
+    evidence="$(cat "${SCENARIO_ROOT}/isolation-receipts.json")"
+    echo "${TEST_NAME}: isolation: peer ACK=1 instance=${S_ID} session=${session} exact-receipts=${evidence}"
+
+    stop_server
+    to="$(ad_shim_mark)"
+    calls="$(ad_cscb_calls "${R_ID}" "${from}" "${to}" with-pid)" || fail 'isolation: cannot attribute refused calls'
+    [[ -z "${calls}" ]] || fail 'isolation: CSCB called agent-director for the refused instance'
+    [[ "$(slack_stub_record_count api "label=${R_LABEL}")" == 0 ]] || fail 'isolation: refused identity used Slack API'
+    _scenario_complete_jsonl "${STUB_RECORD}" | jq -es --arg label "${R_LABEL}" \
+        'all(.[]; .label != $label or (.event | startswith("ws-") | not))' > /dev/null \
+        || fail 'isolation: refused identity had WebSocket activity'
+    [[ "$(count_log "$(session_connected_match "${R_NAME}")")" == 0 ]] || fail 'isolation: refused root was admitted'
+    [[ -z "$(stub_session_deliveries "${R_WORK}")" && -z "$(queue_accepted "${R_KEY}")" ]] || fail 'isolation: refused identity received work'
+    jq -es --arg id "${R_ID}" --arg work "${R_WORK}" 'all(.[]; .instance_id != $id and .cwd != $work)' \
+        "${SCENARIO_STUB_DIR}/stub-claude-launches.jsonl" > /dev/null || fail 'isolation: refused worker launched'
+    [[ "$(count_in "${SLACK_STATE_DIR}/startup-errors.log" "$(matcher "[${class}]" "${ref}" agent_delivery)")" == 1 ]] \
+        || fail 'isolation: expected one refusal startup-error entry'
+    [[ "$(count_in "${SLACK_STATE_DIR}/startup-errors.log" "$(matcher "${ref}")")" == 1 ]] \
+        || fail 'isolation: another startup error masked the refusal'
+    [[ "$(count_log "$(matcher "${log_head}" "${ref}" agent_delivery)")" == 1 ]] \
+        || fail 'isolation: expected one refusal class/log emission'
+    slack_stub_records api method=chat.postMessage | jq -es --arg class "${class}" --arg ref "${ref}" --arg channel "${R_CHANNEL}" '
+      all(.[]; .channel != $channel and ((.text // "") | contains($class) or contains($ref) or contains("agent_delivery") | not))' \
+        > /dev/null || fail 'isolation: refusal was posted to Slack'
+    [[ "$(slack_ack_count "${envelope}")" == 1 ]] || fail 'isolation: duplicate supported ACK'
+    t18_isolation_leaks
+    echo "${TEST_NAME}: isolation: refused api=0 websocket=0 admitted=0 work=0 cscb-ad=0; MCP refused; startup-error=1 log=1 Slack-refusal=0; elapsed=$(t18_diff "${EPOCHREALTIME/,/.}" "${started}")s"
+}
+
 t18_setup
 t18_sweep_section
 t18_condition_section
 stop_server
+t18_isolation_section
 
 # The closing assertions.
 assert_no_server_tmux

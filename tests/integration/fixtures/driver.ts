@@ -51,6 +51,7 @@ async function main() {
       personas: [
         {
           name: PERSONA_NAME,
+          agent_delivery: 'busy_send',
           credentials_file: UNUSED_CREDENTIALS_FILE,
           working_directory: WORKING_DIRECTORY,
           channels: [{ id: PERSONA_CHANNEL, delivery: 'all' }],

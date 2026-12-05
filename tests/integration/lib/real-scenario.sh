@@ -142,7 +142,7 @@ real_persona() {
         '{bot_token:$bot,app_token:$app}' | write_file "${creds}" 600
     jq -cn --arg name "${REAL_NAME}" --arg creds "${creds}" --arg work "${REAL_WORK}" \
         --arg channel "${REAL_CHANNEL}" --arg user "${REAL_USER}" \
-        '{name:$name,credentials_file:$creds,working_directory:$work,channels:[{id:$channel,delivery:"all"}],dm:{enabled:true,contact:$user},permission_prompts:"dm"}' >> "${REAL_PERSONAS}"
+        '{name:$name,agent_delivery:"busy_send",credentials_file:$creds,working_directory:$work,channels:[{id:$channel,delivery:"all"}],dm:{enabled:true,contact:$user},permission_prompts:"dm"}' >> "${REAL_PERSONAS}"
     jq -cn --arg token_label "${REAL_LABEL}" --arg user_id "${REAL_BOT_USER_ID}" --arg bot_id "${REAL_BOT_ID}" --arg channel "${REAL_CHANNEL}" \
         '{suffix:$token_label,label:$token_label,user_id:$user_id,bot_id:$bot_id,memberships:[$channel],auth:"ok",connections:"ok"}' >> "${REAL_TOKENS}"
     python3 - "${HOME}/.claude.json" "${REAL_WORK}" <<'PY'
@@ -450,7 +450,7 @@ real_thread_personas() {
     REAL_WRITER_WORK="${REAL_WORK}"
     jq --slurpfile real "${REAL_PERSONAS}" '
       .personas |= map(. as $p | ($real | map(select(.name == $p.name)) | last) as $r |
-        . + {credentials_file:$r.credentials_file,working_directory:$r.working_directory,dm:$r.dm,permission_prompts:$r.permission_prompts}) |
+        . + {agent_delivery:$r.agent_delivery,credentials_file:$r.credentials_file,working_directory:$r.working_directory,dm:$r.dm,permission_prompts:$r.permission_prompts}) |
       . + {session_restart_delay:0,exit_timeout:5,stop_timeout:15,test_mcp_drop_endpoint:true}' "${config}" | write_config
     REAL_NAME="$(jq -r '.personas[0].name' "${config}")"
     REAL_KEY="$(persona_key "${REAL_NAME}")"

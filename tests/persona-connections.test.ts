@@ -1,3 +1,4 @@
+import { PERSONA_AGENT_REFUSED } from '../src/persona-diagnostics.ts'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 import { IDLE_PANE } from './test-helpers/working-row-panes.ts'
@@ -1397,6 +1398,7 @@ describe('diagnostic lines', () => {
       'persona-directory-unusable',
       'persona-dm-dropped',
       PERSONA_OPEN_CHANNEL,
+      PERSONA_AGENT_REFUSED,
       'persona-slack-unreachable',
       'persona-start',
       'persona-thread-stamp-undecided',
@@ -2202,6 +2204,7 @@ interface Harness {
 
 interface HarnessOptions {
   dryRun?: boolean
+  isEligible?: (key: string) => boolean
   /** Names of A and B (indices 0 and 1). Default Alpha and Beta. */
   names?: [string, string]
   /** Called after each event is recorded. */
@@ -2269,6 +2272,7 @@ function makeHarness(opts: HarnessOptions = {}): Harness {
   }) as [ManagedPersona, ManagedPersona]
   const manager = createPersonaConnectionManager({
     dryRun,
+    isEligible: opts.isEligible,
     factory: slack.factory,
     clock,
     log: line => void lines.push(line),
@@ -2331,6 +2335,82 @@ async function expectDelivers(h: Harness, p: ManagedPersona, stub: StubSlack = s
   await stub.socket.deliver(makeChannelMessage({ text }))
   expect(h.events.filter(e => e.payload.event?.text === text).map(e => e.key)).toEqual([p.key])
 }
+
+describe('current Agent Delivery eligibility at the connection boundary', () => {
+  test('an initially refused connection builds no clients while its peer delivers', async () => {
+    const h = makeHarness({ isEligible: key => key !== personaKey('Alpha') })
+    await h.manager.bringUp(h.a, h.a.tokens)
+    expect(h.slack.buildsOf(h.a.key)).toHaveLength(0)
+    expect(await h.manager.bringUp(h.b, h.b.tokens)).toMatchObject({ state: 'up' })
+    await expectDelivers(h, h.b)
+    expect(h.clock.pendingCount()).toBe(0)
+  })
+
+  test.each(['validation', 'socket open', 'before swap'] as const)('eligibility lost during %s retains the old identity and client and discards the candidate', async phase => {
+    const refused = new Set<string>()
+    const h = makeHarness({ isEligible: key => !refused.has(key) })
+    await bringUpBoth(h)
+    const identity = h.manager.identity(h.a.key), client = h.manager.webClient(h.a.key)
+    const originalSocket = stubOf(h, h.a).socket
+    const since = {
+      activityA: h.slack.activityOf(h.a.key).length,
+      activityB: h.slack.activityOf(h.b.key).length,
+      buildsB: h.slack.buildsOf(h.b.key).length,
+      callsB: stubOf(h, h.b).callLog.length,
+      statusesB: h.statuses.filter(([key]) => key === h.b.key).length,
+    }
+    const rotated = rotateCredentials(h, h.a)
+    const held = makeDeferredWebApiCall()
+    const socket = makeDeferredConnect()
+    if (phase === 'validation') rotated.stub.script.authTest.push(held.outcome)
+    if (phase === 'socket open') rotated.stub.script.connect.push(socket.outcome)
+    const attempt = h.manager.reconnectCredentials(h.a.key, rotated.tokens, undefined,
+      phase === 'before swap' ? () => { refused.add(h.a.key) } : undefined)
+    if (phase !== 'before swap') {
+      await h.clock.flush()
+      refused.add(h.a.key)
+      if (phase === 'validation') held.settle()
+      else socket.settle()
+    }
+    await h.clock.flush()
+    expect(await attempt).toEqual({ kind: 'cancelled' })
+    const activity = h.slack.activityOf(h.a.key).slice(since.activityA)
+    expect(activity.filter(event => event.credentials === INITIAL_CREDENTIALS && (event.event === 'discarded' || event.event === 'disconnected'))).toEqual([])
+    expect(originalSocket.connected).toBe(true)
+    expect(stubOf(h, h.a).socket).toBe(originalSocket)
+    expect(liveSocketsOf(h, h.a)).toBe(1)
+    expect(rotated.stub.sockets).toHaveLength(phase === 'validation' ? 0 : 1)
+    // A cancelled open closes once at hello and again when start returns late.
+    expect(activity.filter(event => event.credentials === ROTATED && event.kind === 'socket' && (event.event === 'discarded' || event.event === 'disconnected')).map(event => event.event))
+      .toEqual(phase === 'validation' ? [] : phase === 'socket open' ? ['discarded', 'disconnected', 'disconnected'] : ['discarded', 'disconnected'])
+    expect(h.slack.activityOf(h.b.key).slice(since.activityB)).toEqual([])
+    expect(h.slack.buildsOf(h.b.key)).toHaveLength(since.buildsB)
+    expect(stubOf(h, h.b).callLog).toHaveLength(since.callsB)
+    expect(h.statuses.filter(([key]) => key === h.b.key).slice(since.statusesB)).toEqual([])
+    // Inspect retained facts after reopening only the eligibility query;
+    // no recovery, reload or restoration operation runs here.
+    refused.delete(h.a.key)
+    expect(h.manager.identity(h.a.key)).toBe(identity)
+    expect(h.manager.webClient(h.a.key)).toBe(client)
+    expect(rotated.stub.sockets.every(socket => !socket.connected)).toBe(true)
+    expect(h.clock.pendingCount()).toBe(0)
+    await expectDelivers(h, h.b)
+  })
+
+  test('a retry armed before refusal builds nothing when its callback runs and does not rearm', async () => {
+    const refused = new Set<string>()
+    const h = makeHarness({ isEligible: key => !refused.has(key), stubOptions: [{ authTest: [{ kind: 'network' }] }] })
+    await h.manager.bringUp(h.a, h.a.tokens)
+    await h.manager.bringUp(h.b, h.b.tokens)
+    expect(h.clock.pendingCount()).toBe(1)
+    const builds = h.slack.buildsOf(h.a.key).length
+    refused.add(h.a.key)
+    await h.clock.runNext()
+    expect(h.slack.buildsOf(h.a.key)).toHaveLength(builds)
+    expect(h.clock.pendingCount()).toBe(0)
+    await expectDelivers(h, h.b)
+  })
+})
 
 /** A `reaction_added` or `reaction_removed` event on a channel message. */
 function makeReaction(type: 'reaction_added' | 'reaction_removed', overrides: Record<string, unknown> = {}): SlackEvent {

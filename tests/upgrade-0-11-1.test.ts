@@ -144,6 +144,16 @@ function readFixture(file: string): UpgradeFixture {
   return { file, path, bytes, input: JSON.parse(bytes.toString('utf-8')) as FixtureInput }
 }
 
+/** The current preparation step adds only the required running-Bot declaration;
+ * archived 0.11.1 input bytes and SHA-256 pins remain unchanged. */
+function preparedInput(fixture: UpgradeFixture): FixtureInput {
+  const input = structuredClone(fixture.input)
+  return { ...input, personas: input.personas.map(p => ({ ...p, agent_delivery: 'busy_send' })) }
+}
+function preparedBytes(fixture: UpgradeFixture): Buffer {
+  return Buffer.from(JSON.stringify(preparedInput(fixture), null, 2) + '\n')
+}
+
 /** The README at `619a67a`, "#### Example": planner, reviewer and helpdesk. */
 const README_EXAMPLE = readFixture('readme-example.json')
 /** phase A: alpha and bravo. */
@@ -417,7 +427,7 @@ interface PlacedFixture {
  * under `h.home` first.
  */
 function placeFixture(h: ReloadHarness, fixture: UpgradeFixture): PlacedFixture {
-  h.writeConfigBytes(fixture.bytes)
+  h.writeConfigBytes(preparedBytes(fixture))
   const credentialsFiles: string[] = []
   for (const entry of fixture.input.personas) {
     const files = {
@@ -518,7 +528,7 @@ describe('a 0.11.1 configuration through a reload-harness start stays in strict 
       const { run, placed } = await startFixture(h, fixture)
 
       expect(run.outcome.kind).toBe('applied')
-      expectStrictAndUnchanged(h, run, fixture.bytes)
+      expectStrictAndUnchanged(h, run, preparedBytes(fixture))
       expect(run.logsOf(PERSONA_START)).toHaveLength(fixture.input.personas.length)
 
       const personas = fixture.input.personas
@@ -542,14 +552,14 @@ describe('a 0.11.1 configuration through a reload-harness start stays in strict 
       const run = await h.start()
       expect(run.outcome.kind).toBe('applied')
       expect(run.writes).toEqual([])
-      expectStrictAndUnchanged(h, run, fixture.bytes)
+      expectStrictAndUnchanged(h, run, preparedBytes(fixture))
 
       expect(run.startDetection()).toBe(true)
       const cp = run.checkpoint()
       await run.ticks.ticks(3)
       expect(run.since(cp)).toEqual({ ...NO_RUN_ACTIVITY, writes: [h.lastAppliedWrite()] })
       expect(h.pendingExists()).toBe(false)
-      expectStrictAndUnchanged(h, run, fixture.bytes)
+      expectStrictAndUnchanged(h, run, preparedBytes(fixture))
       expect(run.slackPosts()).toEqual([])
       expectNoTerms(run, PERSONA_START)
       expectNoLeak(h, run, first.placed)
@@ -621,7 +631,7 @@ describe("a 0.11.1-style edit is previewed and confirmed as in 0.11.1 (switch-ab
       const h = makeHarness()
       const { run, placed } = await startWithSessions(h, fixture)
       expect(run.startDetection()).toBe(true)
-      const edited = structuredClone(fixture.input)
+      const edited = preparedInput(fixture)
       const { name, channel } = edit.apply(edited)
       const editedBytes = Buffer.from(`${JSON.stringify(edited, null, 2)}\n`, 'utf-8')
       h.writeConfigBytes(editedBytes)
@@ -861,7 +871,7 @@ describe('a 0.11.1 configuration retains its choices under current membership el
       for (const [sample] of samples) outcomes.push(await deliverSample(run, fixture, sample))
 
       expect(outcomes).toEqual(samples.map(([sample, expected]) => ({ event: sample.event, ...expected })))
-      expectStrictAndUnchanged(h, run, fixture.bytes)
+      expectStrictAndUnchanged(h, run, preparedBytes(fixture))
       // Proved absence is a drop; lost current evidence is a hold, not a
       // legacy unclaimed-channel diagnostic or an acknowledgement of loss.
       const name = channelPersonas(fixture)[0]!.name, key = h.key(name), channel = listed(fixture, name, 0)
@@ -908,7 +918,7 @@ describe('set_channel_delivery is listed and refused, and the instructions are M
       }
 
       expect(seen).toEqual(expected)
-      expectStrictAndUnchanged(h, run, fixture.bytes)
+      expectStrictAndUnchanged(h, run, preparedBytes(fixture))
       expectNoTerms(run, PERSONA_START)
       expectNoLeak(h, run, placed, { seen })
     },

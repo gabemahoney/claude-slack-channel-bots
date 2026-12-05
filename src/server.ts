@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { createAdInputHoldStore, createAdInputHoldIo } from './ad-input-holds.ts'
+import { createAdInputHoldStore, createAdInputHoldIo, type AdInputHoldStore } from './ad-input-holds.ts'
 import { clearDeliveredInputHold } from './ad-input-custody.ts'
 import { setSubmissionInputServices, prepareSubmissionInput } from './session-manager.ts'
 import { buildAdInputHoldNotice, buildAdDeliveryUnconfirmedNotice, buildAdInputOutcomeLine } from './ad-input-notices.ts'
@@ -83,6 +83,8 @@ import {
   resolveServerConfigPath,
   resolveServerStateDir,
   type Persona,
+  isSupportedPersona,
+  isRefusedPersona,
   type PersonaConfig,
   type ReplySettings,
   replySettingsOf,
@@ -152,6 +154,7 @@ import {
   retiredKeyReadingOf,
   setConfigDirUnresolvableHook,
   setConfiguredPersonaQuery,
+  setPersonaEligibilityQuery,
   setConflictLatch,
   setInvalidFlagsHold,
   setLiveRowSequenceRegistry,
@@ -259,6 +262,7 @@ import {
   createPersonaRelaunchGate,
   createPersonaUpFlushListener,
   createPersonaUpPredicate,
+  reportRefusedPersonas,
 } from './persona-start.ts'
 import {
   createNotUpSessionDropper,
@@ -638,6 +642,7 @@ const identityFor = createPersonaIdentityLookup(connectionView, () => personaCon
 const isPersonaUp = createPersonaUpPredicate(connectionView, {
   isUp: (key) => bringUps?.isUp(key) ?? false,
   isApplied: (key) => bringUps?.isApplied(key) ?? false,
+  isEligible: key => getAppliedPersona(key) !== undefined,
 })
 
 /**
@@ -1216,8 +1221,11 @@ function dispatchThreadMemoryReport(value: BufferedThreadMemoryEvent): void {
   } catch { /* reporting must not reach a store or skip its retry consumer */ }
 }
 /** The existing lifecycle window fences old events as well as armed work. */
+function threadMemoryEligible(key: string): boolean {
+  return !personaConfig?.personas.some(p => p.key === key && isRefusedPersona(p))
+}
 function threadMemoryWorkAllowed(key: string): boolean {
-  return !shuttingDown && !personaEpisodes?.isClosed() && (personaEpisodes?.teardownWindowState(key) ?? 'none') === 'none'
+  return threadMemoryEligible(key) && !shuttingDown && !personaEpisodes?.isClosed() && (personaEpisodes?.teardownWindowState(key) ?? 'none') === 'none'
 }
 let unsubscribeThreadMemory: (() => void) | undefined
 let replyReminders: ReplyReminders | undefined
@@ -1268,7 +1276,7 @@ let queueStartRecovered = false
  * next bring-up. */
 function recoverQueueKeyAtStart(key: string, loadingTurn = false): void {
   const queue = deliveryQueue, resolver = postHolds
-  if (!queue || !threadMemory || !resolver) return
+  if (!queue || !threadMemory || !resolver || !threadMemoryWorkAllowed(key)) return
   let joinsRecovered = true
   try { recoverQueuedJoins(key, queue, threadMemory) } catch { joinsRecovered = false }
   const resolveMemory = () => joinsRecovered && threadMemoryWorkAllowed(key) ? memoryHolds?.resolve(key, 'recovered', true) : undefined
@@ -1479,7 +1487,8 @@ let channelDeliveryStore: ChannelDeliveryStore | undefined
  * notifier and the MCP tools both use it.
  */
 function getAppliedPersona(key: string): Persona | undefined {
-  return personaConfig?.personas.find((p) => p.key === key)
+  const persona = personaConfig?.personas.find((p) => p.key === key)
+  return persona && isSupportedPersona(persona) ? persona : undefined
 }
 
 /**
@@ -1860,10 +1869,13 @@ export function _buildIsSessionAliveAdapter(
   // `key` is the persona key.
   return async (key: string) => {
     const config = getPersonaConfig()
-    if (!config?.personas.some((p) => p.key === key)) return LIVENESS_READING_DEAD
+    const persona = config?.personas.find(p => p.key === key)
+    if (!persona) return LIVENESS_READING_DEAD
+    if (!isSupportedPersona(persona)) return LIVENESS_READING_UNKNOWN
     const instance_id = personaInstanceId(key)
     try {
       const r = await getClient().status({ instance_id })
+      if (!getPersonaConfig()?.personas.some(p => p.key === key && isSupportedPersona(p))) return LIVENESS_READING_UNKNOWN
       // a `status` is not tmux-touching, so its success never
       // clears `tmux-unavailable`. It reads agent-director's store, so it
       // clears `ad-unreachable` and `ad-config-malformed`.
@@ -1880,6 +1892,7 @@ export function _buildIsSessionAliveAdapter(
       }
       return reading
     } catch (err) {
+      if (!getPersonaConfig()?.personas.some(p => p.key === key && isSupportedPersona(p))) return LIVENESS_READING_UNKNOWN
       // inside a restart run (a recovery attempt) a status
       // error arms the persona's retry timer, whatever the reading below.
       // an UNCLASSIFIED status there is reported to the
@@ -2036,6 +2049,7 @@ export function _buildKillSessionAdapter(
       return KILL_SESSION_NOT_KILLED_GUARD
     }
     const persona = getPersona?.(key)
+    if (getPersona && (!persona || !isSupportedPersona(persona))) return KILL_SESSION_NOT_KILLED_GUARD
     if (persona !== undefined && holdLaunchIfConfigDirUnresolvable(persona)) {
       console.error(
         `[slack] killSession (restart adapter): persona=${key} claude_config_dir cannot be resolved to a real path — not killing; its row is kept`,
@@ -2053,6 +2067,7 @@ export function _buildKillSessionAdapter(
       ref: `persona=${key}`,
       clock,
     })
+    if (getPersona && !getPersona(key)) return KILL_SESSION_NOT_KILLED_GUARD
     const { outcome } = retried
     console.error(`[slack] killSession (restart adapter): kill for persona=${key}: ${describeKillOutcome(outcome)}`)
     // a stop the re-check decided is answered as it is, and
@@ -2502,6 +2517,7 @@ async function promptRowReconnectVerdict(
     lastRead: latchRowStateRead(state),
     site: PROMPT_ROW_PANE_READ_SITE,
   })
+  if (read.kind === 'skipped') return 'transient'
   if (read.kind === PANE_READ_LATCHED) {
     console.error(promptRowLatchedLine(key, state))
     return 'transient'
@@ -2855,6 +2871,37 @@ async function escalateRowWithNoPane(
 // directory of exactly one applied persona.
 // ---------------------------------------------------------------------------
 
+export interface InputHoldLoaderDeps {
+  getAppliedPersona: (key: string) => Persona | undefined
+  inputHolds: AdInputHoldStore
+  deliveryQueue: ReplyReminderQueue
+  deliveryLifecycle: Pick<DeliveryLifecycle, 'rememberReconnectInput' | 'holdInput'>
+  noticeEpisodes: Pick<PersonaEpisodes, 'begin' | 'post'>
+}
+
+/** Build the production startup/bring-up loader without reading or changing any hold until called. */
+export function createInputHoldLoader({ getAppliedPersona, inputHolds, deliveryQueue, deliveryLifecycle, noticeEpisodes }: InputHoldLoaderDeps): (key: string) => void {
+  const loadedInputKeys = new Set<string>()
+  const loadInputHold = (key: string): void => {
+    if (!getAppliedPersona(key) || loadedInputKeys.has(key)) return
+    const loaded = inputHolds.load(key)
+    // A crash intent alone restores the pre-hold startup path. Remove it
+    // before either writer starts; a failed durable removal remains blocked.
+    if (loaded.kind === 'record' && ['text-intent', 'enter-intent'].includes(loaded.record.step)) inputHolds.clear(key, loaded.record.revision)
+    clearDeliveredInputHold(deliveryQueue!, inputHolds, key)
+    const reading = inputHolds.get(key)
+    loadedInputKeys.add(key)
+    if (reading.kind === 'record' && reading.record.step === 'text-ready') {
+      deliveryLifecycle!.rememberReconnectInput(key, { session: reading.record.binding.sessionId, launchStartedAt: reading.record.binding.launchStartedAt })
+    } else if (reading.kind === 'blocked' || (reading.kind === 'record' && reading.record.step === 'uncertain')) {
+      deliveryLifecycle!.holdInput(key)
+      noticeEpisodes.begin(key, 'ad-input-unconfirmed')
+      noticeEpisodes.post(key, 'ad-input-unconfirmed', buildAdInputHoldNotice(getAppliedPersona(key) ?? { key }, inputHolds.path(key)))
+    }
+  }
+  return loadInputHold
+}
+
 export async function main(): Promise<void> {
   // Bugs the state directory's default sits outside ~/.claude
   // ($XDG_CONFIG_HOME/claude-slack-channel-bots, ~/.config/claude-slack-channel-bots),
@@ -2965,6 +3012,7 @@ export async function main(): Promise<void> {
 
   // replay and compact every journal before Slack/HTTP admission.
   deliveryQueue = createDeliveryQueue({
+    canMaintain: threadMemoryWorkAllowed,
     stateDir: STATE_DIR, onEvent: event => deliveryQueueEvents.emit(event),
     // A journal start() couldn't read, or whose repair rewrite failed, gets the
     // start's steps in the turn that first loads or repairs it, before that
@@ -2987,6 +3035,8 @@ export async function main(): Promise<void> {
     },
   })
   threadMemorySeal = createThreadMemorySeal({
+    // Shutdown sealing uses eligibility after the work window has closed.
+    canRun: threadMemoryEligible,
     stateDir: STATE_DIR,
     queueJournalPath: key => join(STATE_DIR, 'queue', `${key}.jsonl`),
     onQueueJournalOpened: key => deliveryQueue?.journalOpened(key),
@@ -3065,12 +3115,6 @@ export async function main(): Promise<void> {
     },
     onEvent: event => dispatchThreadMemoryReport({ source: 'retry', event }),
   })
-  threadMemory.readAtStart()
-  await threadMemorySeal.loadAtStart(threadMemory.journalFacts())
-  if (shuttingDown) return
-  await deliveryQueue.start()
-  if (shuttingDown) return
-  for (const key of deliveryQueue.keys()) for (const hold of deliveryQueue.unresolvedHolds(key)) threadMemory.advancePast(key, hold.arrived_at)
   memoryHolds = createMemoryHoldResolver({
     canRun: threadMemoryWorkAllowed,
     queue: deliveryQueue, memory: threadMemory,
@@ -3105,7 +3149,7 @@ export async function main(): Promise<void> {
   // Before MCP admission, so every winning react reaches it. A's intake is the
   // one routing's, named only inside the closure.
   reactHandoff = createReactHandoff({
-    getAppliedPersonas: () => personaConfig?.personas ?? [],
+    getAppliedPersonas: () => personaConfig?.personas.filter(isSupportedPersona) ?? [],
     getBotIdentity: identityFor,
     receiveBotToolReaction: (key, input) => personaRouting.receiveBotToolReaction(key, input),
     clock: {
@@ -3272,12 +3316,22 @@ export async function main(): Promise<void> {
     // key's next life starts here and fixes them. An item a new connection
     // stored whose ack is still pending is not claimed and stays with its
     // intake. A removed key's queue stays retained, unprepared.
-    onApplySettled: (config) => deliveryPreparation?.reclaim(config.personas.map(p => p.key)),
+    onApplySettled: (_config, serviceKeys) => deliveryPreparation?.reclaim(serviceKeys),
   })
   reloadController = reload
   const start = reload.resolveStart()
   if (start.kind === 'refused') process.exit(1)
   personaConfig = start.config
+  setPersonaEligibilityQuery(key => getAppliedPersona(key) !== undefined)
+  reportRefusedPersonas(personaConfig.personas, line => console.error(line), recordStartupError)
+  threadMemory.readAtStart()
+  await threadMemorySeal.loadAtStart(threadMemory.journalFacts())
+  if (shuttingDown) return
+  await deliveryQueue.start()
+  if (shuttingDown) return
+  for (const key of deliveryQueue.keys()) if (threadMemoryWorkAllowed(key)) {
+    for (const hold of deliveryQueue.unresolvedHolds(key)) threadMemory.advancePast(key, hold.arrived_at)
+  }
   // the test-only timer override block, read once here from the
   // start-time configuration (never again: a reload does not apply a change
   // of it live). Off unless the file has the block; when any override is
@@ -3364,7 +3418,7 @@ export async function main(): Promise<void> {
   unsubscribeThreadMemory = reload.sharedChannels()!.subscribeThreadView(() => {
     if (shuttingDown) return
     threadMemory?.published()
-    for (const persona of personaConfig?.personas ?? []) {
+    for (const persona of personaConfig?.personas.filter(isSupportedPersona) ?? []) {
       ownPostJoins?.onSharedStatePublished(persona.key)
       if (threadMemoryWorkAllowed(persona.key)) ownPostLookups?.kick(persona.key)
     }
@@ -3376,11 +3430,11 @@ export async function main(): Promise<void> {
   })
   await threadMemory.activate()
   if (shuttingDown) return
-  for (const persona of personaConfig.personas) ownPostLookups?.journalRead(persona.key)
+  for (const persona of personaConfig.personas.filter(isSupportedPersona)) ownPostLookups?.journalRead(persona.key)
   for (const key of deliveryQueue.keys()) recoverQueueKeyAtStart(key)
   queueStartRecovered = true
   // Resolution and its second compaction are detached; intake never waits.
-  for (const persona of personaConfig.personas) ownPostLookups?.kick(persona.key)
+  for (const persona of personaConfig.personas.filter(isSupportedPersona)) ownPostLookups?.kick(persona.key)
 
   channelMembership = createChannelMembership({
     authority: reload.sharedChannels()!, dryRun: isDryRun(),
@@ -3579,7 +3633,7 @@ export async function main(): Promise<void> {
   // counts at once and one it removes stops counting at once; it holds no
   // state, so shutdown has nothing to undo. Installed with the latch, before
   // the start sweep and the start pass.
-  setConfiguredPersonaQuery((key) => getAppliedPersona(key) !== undefined)
+  setConfiguredPersonaQuery(key => personaConfig?.personas.some(persona => persona.key === key) ?? false)
   // the one retired-key store loaded above, for the clear at
   // every own-row read: any key's own row read waiting, working, ask_user or
   // check_permission while the key is recorded with its mark set clears the
@@ -3943,26 +3997,9 @@ export async function main(): Promise<void> {
   })
   setDeliveryLifecycle(deliveryLifecycle)
   const inputHolds = createAdInputHoldStore({ stateDir: STATE_DIR, now: Date.now, io: createAdInputHoldIo() })
-  const loadedInputKeys = new Set<string>()
-  const loadInputHold = (key: string): void => {
-    if (loadedInputKeys.has(key)) return
-    const loaded = inputHolds.load(key)
-    // A crash intent alone restores the pre-hold startup path. Remove it
-    // before either writer starts; a failed durable removal remains blocked.
-    if (loaded.kind === 'record' && ['text-intent', 'enter-intent'].includes(loaded.record.step)) inputHolds.clear(key, loaded.record.revision)
-    clearDeliveredInputHold(deliveryQueue!, inputHolds, key)
-    const reading = inputHolds.get(key)
-    loadedInputKeys.add(key)
-    if (reading.kind === 'record' && reading.record.step === 'text-ready') {
-      deliveryLifecycle!.rememberReconnectInput(key, { session: reading.record.binding.sessionId, launchStartedAt: reading.record.binding.launchStartedAt })
-    } else if (reading.kind === 'blocked' || (reading.kind === 'record' && reading.record.step === 'uncertain')) {
-      deliveryLifecycle!.holdInput(key)
-      noticeEpisodes.begin(key, 'ad-input-unconfirmed')
-      noticeEpisodes.post(key, 'ad-input-unconfirmed', buildAdInputHoldNotice(getAppliedPersona(key) ?? { key }, inputHolds.path(key)))
-    }
-  }
-  for (const persona of personaConfig.personas) loadInputHold(persona.key)
-  setSubmissionInputServices({ holds: inputHolds, prepare: loadInputHold, released: key => { noticeEpisodes.end(key, 'ad-input-unconfirmed') }, log: line => console.error(line), notify: (key, text) => {
+  const prepareInputHold = createInputHoldLoader({ getAppliedPersona, inputHolds, deliveryQueue: deliveryQueue!, deliveryLifecycle, noticeEpisodes })
+  for (const persona of personaConfig.personas.filter(isSupportedPersona)) prepareInputHold(persona.key)
+  setSubmissionInputServices({ holds: inputHolds, prepare: prepareInputHold, released: key => { noticeEpisodes.end(key, 'ad-input-unconfirmed') }, log: line => console.error(line), notify: (key, text) => {
     noticeEpisodes.begin(key, 'ad-input-unconfirmed')
     noticeEpisodes.post(key, 'ad-input-unconfirmed', text)
   } })
@@ -3971,7 +4008,7 @@ export async function main(): Promise<void> {
   const deferredReconnect = _buildReconnectSessionAdapter(getAppliedPersona, key => conflictLatch.isLatched(key), getAppliedPersona, { noNotice: true })
   deliveryEngines = createDeliveryEngines({
     queue: deliveryQueue!, lifecycle: deliveryLifecycle, inputHolds,
-    clientFor: key => { loadInputHold(key); return deliveryClients!.clientFor(key) },
+    clientFor: key => { prepareInputHold(key); return deliveryClients!.clientFor(key) },
     call: (key, verb, client, run) => withOutageDetection(key, undefined, verb, c => run(c), { client: client as Client, armsNothing: { personaConfigured: () => !!getAppliedPersona(key) } }),
     instanceId: personaInstanceId,
     persona: key => { const p = getAppliedPersona(key); return p ? { cwd: p.working_directory } : undefined },
@@ -4079,6 +4116,7 @@ export async function main(): Promise<void> {
     dryRun: isDryRun(),
     slackApiUrl,
     incarnationFor: key => channelDeliveryStore?.authority.incarnation(key),
+    isEligible: key => getAppliedPersona(key) !== undefined,
     canRevalidateMembership: key => !shuttingDown && channelDeliveryStore?.isRetiring(key) === false && bringUps?.canRevalidateMembership(key) === true,
     // a running persona whose Web API call is refused for its bot
     // token is marked credentials-broken at once; only the network close of
@@ -4086,7 +4124,7 @@ export async function main(): Promise<void> {
     serialize: personaLifecycle.run,
     onStatus: composePersonaStatusListeners(
       (key, status) => { membershipStatus?.(key, status); membershipReadiness?.report(key) },
-      createPersonaUpFlushListener(personaNotifier),
+      createPersonaUpFlushListener(personaNotifier, key => getAppliedPersona(key) !== undefined),
       (key, status) => bringUps?.onConnectionStatus(key, status),
       // Apply recovery runs once the apply's steps settle, which can be before
       // a retried bring-up reaches up. Restore retained feedback with the
@@ -4154,8 +4192,9 @@ export async function main(): Promise<void> {
       k => threadMemoryRetries?.forget(k), k => ownPostLookups?.forget(k), k => ownPostJoins?.forget(k), k => threadMemory?.forget(k),
     ]) },
     loadThreadMemory: async key => {
+      if (!threadMemoryWorkAllowed(key)) return
       await threadMemory?.loadKey(key)
-      if (!shuttingDown && deliveryQueue && threadMemory) {
+      if (threadMemoryWorkAllowed(key) && deliveryQueue && threadMemory) {
         recoverQueuedJoins(key, deliveryQueue, threadMemory)
         void postHolds?.releaseUntracked(key).then(() => {
           if (threadMemoryWorkAllowed(key)) return memoryHolds?.resolve(key, 'recovered')
@@ -4249,6 +4288,7 @@ export async function main(): Promise<void> {
     // each persona's destination through its client. It does
     // not wait for any persona: one with no client yet is skipped.
     startPermissionPoller({
+      isPersonaEligible: key => getAppliedPersona(key) !== undefined,
       getClient,
       clientFor,
       destinations: personaDestinations,
@@ -4609,7 +4649,7 @@ export async function main(): Promise<void> {
   // Migration only: remove old managed entries before starting bots. Each
   // launch also retries cleanup, including config directories added by reload.
   if (shuttingDown) return
-  removeLegacyReplyHooks(personaConfig.personas.map(persona => persona.claude_config_dir))
+  removeLegacyReplyHooks(personaConfig.personas.filter(isSupportedPersona).map(persona => persona.claude_config_dir))
 
   // bring each applied persona up — one persona-start line,
   // the local credentials check (skipped in dry run), the working-directory

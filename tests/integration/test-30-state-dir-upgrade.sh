@@ -134,6 +134,7 @@ print(json.dumps({
     "personas": [
         {
             "name": name,
+            "agent_delivery": "busy_send",
             "credentials_file": credentials,
             "working_directory": workdir,
             "channels": [{"id": channel, "delivery": "all"}],

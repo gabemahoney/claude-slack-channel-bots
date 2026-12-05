@@ -1,3 +1,4 @@
+import { isSupportedPersona } from '../../src/config.ts'
 /** Shared per-call observation and the server's own-post composition over real readers. */
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
@@ -124,7 +125,7 @@ async function buildOwnPostHarness(stateDir: string, options: OwnPostHarnessOpti
   const choices = options.choices ?? createChannelDeliveryStore(members.authority)
   const sources = {
     config: () => members.authority.config(),
-    persona: (key: string) => members.authority.config().personas.find(p => p.key === key),
+    persona: (key: string) => members.authority.config().personas.filter(isSupportedPersona).find(p => p.key === key),
     choices: () => choices, membership: members.membership.read,
   }
   let dryRun = options.memory?.dryRun ?? false

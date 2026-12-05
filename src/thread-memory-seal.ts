@@ -148,6 +148,7 @@ export interface ThreadMemorySealShared {
   created(key: string): boolean
 }
 export interface ThreadMemorySealOptions extends ThreadMemorySealShared {
+  canRun?(key: string): boolean
   stateDir: string; fs?: typeof nodeFs
   queueJournalPath(key: string): string
   /** Each successful open of an existing queue journal, before it is read (SR-2.1.3). */
@@ -178,6 +179,7 @@ export interface ThreadMemorySeal extends ThreadMemorySealPort {
 export function createThreadMemorySeal(options: ThreadMemorySealOptions): ThreadMemorySeal {
   const fs = options.fs ?? nodeFs, path = join(options.stateDir, THREAD_MEMORY_SEAL_FILE)
   const previous = new Map<string, ThreadMemorySealEntry>(), entries = new Map<string, ThreadMemorySealEntry>()
+  const persisted = new Map<string, ThreadMemorySealEntry>()
   const queues = new Map<string, ThreadMemoryQueueIdentity>(), findings = new Map<string, ThreadMemorySealFinding>()
   const unreadableAtStart = new Set<string>()
   let journals: ThreadMemoryJournalFacts = new Map()
@@ -195,9 +197,13 @@ export function createThreadMemorySeal(options: ThreadMemorySealOptions): Thread
     event({ type: 'seal-write-failed', path, error, unsynced })
     return { kind: 'failed', error, unsynced }
   }
+  function canRun(key: string): boolean {
+    try { return options.canRun?.(key) ?? true } catch { return false }
+  }
   function requestWrite(shutdown = false): Promise<ThreadMemorySealWriteResult> {
     if (stopped) return Promise.resolve({ kind: 'stopped' })
     if (!shutdown) for (const [key, entry] of entries) {
+      if (!canRun(key)) continue
       if (entry.clean) {
         const { memoryOnlyJoins: _joins, ...identity } = entry
         entries.set(key, identity)
@@ -209,8 +215,18 @@ export function createThreadMemorySeal(options: ThreadMemorySealOptions): Thread
       queued = undefined
       const writeStart = testSyncWorkStart()
       try {
-        const bytes = serializeThreadMemorySeal({ v: 1, entries: Object.fromEntries(entries) })
+        const writing = new Map(entries)
+        // Eligibility can change while this shared writer waits its turn.
+        for (const key of new Set([...writing.keys(), ...persisted.keys()])) {
+          if (canRun(key)) continue
+          const kept = persisted.get(key)
+          if (kept) writing.set(key, kept)
+          else writing.delete(key)
+        }
+        const bytes = serializeThreadMemorySeal({ v: 1, entries: Object.fromEntries(writing) })
         durableWriteFileSync(path, bytes, fs)
+        persisted.clear()
+        for (const [key, entry] of writing) persisted.set(key, entry)
         emptyWriteNeeded = false
         event({ type: 'seal-written', path })
         return { kind: 'written' }
@@ -251,7 +267,7 @@ export function createThreadMemorySeal(options: ThreadMemorySealOptions): Thread
     try {
       const value: unknown = JSON.parse(bytes)
       if (!isThreadMemorySealFile(value)) throw new Error('Invalid Thread Memory seal')
-      for (const [key, entry] of Object.entries(value.entries)) previous.set(key, entry)
+      for (const [key, entry] of Object.entries(value.entries)) { previous.set(key, entry); persisted.set(key, entry) }
     } catch (error) { event({ type: 'seal-invalid', path, error }) }
   }
   function runningEntries(facts: ThreadMemoryJournalFacts): void {
@@ -260,6 +276,7 @@ export function createThreadMemorySeal(options: ThreadMemorySealOptions): Thread
     for (const key of new Set([...previous.keys(), ...facts.keys()])) {
       checkKey(key)
       const fact = facts.get(key), old = previous.get(key)
+      if (!canRun(key)) { if (old) entries.set(key, old); continue }
       if (fact?.kind === 'read' && fact.storeId !== undefined) {
         entries.set(key, { storeId: fact.storeId, lastRecordNumber: fact.lastRecordNumber, clean: false })
       } else if (fact?.kind === 'unreadable' && old) {
@@ -274,7 +291,7 @@ export function createThreadMemorySeal(options: ThreadMemorySealOptions): Thread
     event({ type: 'changed-while-stopped', ...finding })
   }
   function updateEntry(key: string, storeId: string, lastRecordNumber: number): Promise<ThreadMemorySealWriteResult> {
-    if (stopped) return Promise.resolve({ kind: 'stopped' })
+    if (stopped || !canRun(key)) return Promise.resolve({ kind: 'stopped' })
     checkKey(key)
     const entry: ThreadMemorySealEntry = { storeId, lastRecordNumber, clean: false }
     if (!isThreadMemorySealEntry(entry)) return Promise.resolve(failed(new Error('Invalid Thread Memory seal entry')))
@@ -287,7 +304,7 @@ export function createThreadMemorySeal(options: ThreadMemorySealOptions): Thread
       if (loadResult) return loadResult
       if (stopped) return Promise.resolve({ kind: 'stopped' })
       readPrevious()
-      for (const [key, entry] of previous) if (entry.clean) {
+      for (const [key, entry] of previous) if (entry.clean && canRun(key)) {
         try { queues.set(key, queueIdentity(key)) }
         catch (error) { event({ type: 'queue-identity-failed', key, phase: 'start', error }) }
       }
@@ -308,6 +325,7 @@ export function createThreadMemorySeal(options: ThreadMemorySealOptions): Thread
       if (facts) journals = new Map(facts)
       const anyUnclean = [...previous.values()].some(entry => !entry.clean)
       for (const key of options.appliedKeys()) {
+        if (!canRun(key)) continue
         const old = previous.get(key)
         if (old?.memoryOnlyJoins?.length) {
           const finding: ThreadMemoryOwnPostLossFinding = { key, case: 'own-post-joins-lost', threads: structuredClone(old.memoryOnlyJoins) }
@@ -321,6 +339,7 @@ export function createThreadMemorySeal(options: ThreadMemorySealOptions): Thread
       }
     },
     judgeFirstRead(key, journal) {
+      if (!canRun(key)) return
       if ((journal.kind !== 'read' && journal.kind !== 'not-created') ||
           !unreadableAtStart.delete(key) || !options.appliedKeys().includes(key)) return
       const old = previous.get(key)
@@ -337,7 +356,7 @@ export function createThreadMemorySeal(options: ThreadMemorySealOptions): Thread
     entryCreated: updateEntry,
     entryCompacted: updateEntry,
     removeEntry(key) {
-      if (stopped) return Promise.resolve({ kind: 'stopped' })
+      if (stopped || !canRun(key)) return Promise.resolve({ kind: 'stopped' })
       checkKey(key)
       const existed = entries.delete(key) || previous.has(key)
       if (existed) emptyWriteNeeded = true
@@ -345,9 +364,10 @@ export function createThreadMemorySeal(options: ThreadMemorySealOptions): Thread
     },
     async writeShutdown(snapshots) {
       if (!loaded || stopped) return { kind: 'stopped' }
-      for (const [key, entry] of entries) entries.set(key, runningEntry(entry))
+      for (const [key, entry] of entries) if (canRun(key)) entries.set(key, runningEntry(entry))
       let identityFailure: { error: unknown } | undefined
       for (const [key, identity] of snapshots) {
+        if (!canRun(key)) continue
         checkKey(key)
         if (identity.storeId === undefined) {
           // An unreadable or incomplete journal supplies no certified identity.

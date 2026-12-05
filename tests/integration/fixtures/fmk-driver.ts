@@ -238,6 +238,7 @@ async function preparePersona(context: ForcedCallContext): Promise<PreparedPerso
         personas: [
           {
             name,
+            agent_delivery: 'busy_send',
             credentials_file: UNUSED_CREDENTIALS_FILE,
             working_directory: workingDirectory,
             channels: [{ id: channel, delivery: 'all' }],

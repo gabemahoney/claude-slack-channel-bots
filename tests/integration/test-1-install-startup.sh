@@ -128,6 +128,7 @@ cat > "${STATE_DIR}/config.json" << 'EOF'
   "personas": [
     {
       "name": "alpha",
+      "agent_delivery": "busy_send",
       "credentials_file": "~/.config/claude-slack-channel-bots/credentials-alpha.json",
       "working_directory": "/tmp/test-repo-a",
       "channels": [
@@ -138,6 +139,7 @@ cat > "${STATE_DIR}/config.json" << 'EOF'
     },
     {
       "name": "bravo",
+      "agent_delivery": "busy_send",
       "credentials_file": "~/.config/claude-slack-channel-bots/credentials-bravo.json",
       "working_directory": "/tmp/test-repo-b",
       "dm": { "enabled": true, "contact": "U0TEST1" },

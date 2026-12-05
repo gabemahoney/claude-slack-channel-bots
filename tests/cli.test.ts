@@ -1518,6 +1518,55 @@ describe('last-applied record', () => {
     ['no record: config.json', 'config'],
   ] as const
 
+  function writeRefusedRecord(all: boolean): void {
+    writeSource('record')
+    const raw = APPLIED()
+    const personas = raw.personas.map((p, i) => {
+      if (i === 0 || all) { const { agent_delivery, ...refused } = p; return refused }
+      return p
+    })
+    writeFileSync(recordPath(), JSON.stringify({ ...raw, personas }))
+  }
+
+  test.each([false, true])('stop --stop-bots retains refused applied identities (all refused=%s)', async all => {
+    writeRefusedRecord(all)
+    const b = makeDeps({ serverPid: 4242, isProcessRunning: goneAfterFirstCheck(), loadConfig: appliedLoader,
+      directorStatus: waitingThenEnded(), initClient: async () => {} })
+    await runStopBots(b)
+    const ids = [alphaId(), betaId()].sort()
+    expectOnePrecheckEach(b, ids)
+    expect([...b.pauseCalls].sort()).toEqual(ids)
+    expect([...b.killCalls].sort()).toEqual(ids)
+    expect(b.exitCodes).toEqual([0])
+  })
+
+  test.each([false, true])('clean_restart --server excludes refused applied identities (all refused=%s)', async all => {
+    writeRefusedRecord(all)
+    const b = makeDeps({ serverPid: 4242, isProcessRunning: goneAfterFirstCheck(), loadConfig: appliedLoader,
+      directorStatus: waitingThenEnded(), initClient: async () => {} })
+    await runCleanRestart(b)
+    const ids = all ? [] : [betaId()]
+    expectOnePrecheckEach(b, ids)
+    expect(b.pauseCalls).toEqual(ids)
+    expect(b.killCalls).toEqual(ids)
+    expect(startedServer(b)).toBe(true)
+    expect(b.exitCodes).toEqual([])
+  })
+
+  test.each([false, true])('named restart reports refusal and retains nonzero exit beside healthy targets (mixed=%s)', async mixed => {
+    writeRefusedRecord(false)
+    const refusal = appliedLoader(configPath).personas[0]!
+    if (refusal.agentStatus !== 'refused') throw new Error('expected refused fixture')
+    const b = makeDeps({ serverPid: 4242, isProcessRunning: () => true, loadConfig: appliedLoader, directorStatus: waitingThenEnded(), initClient: async () => {} })
+    await expect(createCli(b.deps).clean_restart(mixed ? [ALPHA.name, BETA.name, ALPHA.name] : [ALPHA.name])).rejects.toBeInstanceOf(ExitError)
+    expect(b.exitCodes).toEqual([1])
+    expect(stderr.join('\n')).toContain(refusal.refusal.message)
+    expect(b.getCalls.every(id => id === betaId())).toBe(true)
+    expect(b.pauseCalls).toEqual(mixed ? [betaId()] : [])
+    expect(b.initClientCalls).toHaveLength(mixed ? 1 : 0)
+    if (mixed) expect(b.getCalls).toContain(betaId())
+  })
+
   test.each(SOURCES)('stop: stop_timeout comes from %s (0 → SIGKILL right after SIGTERM)', async (_label, source) => {
     writeSource(source)
     const b = makeDeps({ serverPid: 4242, isProcessRunning: goneAfterFirstCheck(), loadConfig: appliedLoader })

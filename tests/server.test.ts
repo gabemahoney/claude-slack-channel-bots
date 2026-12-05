@@ -1,3 +1,4 @@
+import { isSupportedPersona } from '../src/config.ts'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
 import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
@@ -3700,7 +3701,7 @@ describe('the reconnect adapter starts the live-row sequence for a retired key\'
 
 /** The harness's applied-persona lookup, as `main()` gives the deferral the server's applied config. */
 function appliedLookupOf(h: RecoveryHarness): (key: string) => Persona | undefined {
-  return (key) => h.config.personas.find((persona) => persona.key === key)
+  return (key) => h.config.personas.filter(isSupportedPersona).find((persona) => persona.key === key)
 }
 
 /**

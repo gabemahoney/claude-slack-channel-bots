@@ -74,7 +74,7 @@ import {
   ErrRelayFallenBack,
   ErrSystemInstallDisappeared,
 } from './agent-director-errors.ts'
-import type { Persona } from './config.ts'
+import { isSupportedPersona, type Persona } from './config.ts'
 import { withOutageDetection } from './outage-state.ts'
 import { parsePermissionActionId, type PermissionDecision } from './permission-action-id.ts'
 import { describeSlackCallFailure } from './persona-connection-errors.ts'
@@ -214,6 +214,8 @@ async function renderPromptUpdate(
   blocks: unknown[],
   verdictTag: ClosureVerdictTag,
 ): Promise<boolean> {
+  const eligible = () => { try { const current = deps.getPersona(persona.key); return !!current && isSupportedPersona(current) } catch { return false } }
+  if (!eligible()) return false
   const web = deps.clientFor(persona.key)
   if (!web) {
     logDeps(
@@ -242,9 +244,11 @@ async function renderPromptUpdate(
       text,
       blocks: blocks as never,
     })
+    if (!eligible()) return false
     emit({ ...envelope, ok: true })
     return true
   } catch (err) {
+    if (!eligible()) return false
     // failures land in BOTH server.log and the trail JSONL.
     logDeps(
       deps,
@@ -307,6 +311,7 @@ export async function handlePermissionClick(
 
   const receivingKey = deps.receivingPersonaKey
   const persona = receivingKey === undefined ? undefined : deps.getPersona(receivingKey)
+  if (persona && !isSupportedPersona(persona)) return true
   if (!persona) {
     logDeps(
       deps,
@@ -336,7 +341,10 @@ export async function handlePermissionClick(
 
   // A forwarded click can outlive persona teardown while decide is pending.
   const registrationCurrent = permissionPromptRegistrationGuard(persona.key)
-  const isCurrent = () => registrationCurrent() && deps.getPersona(persona.key) !== undefined
+  const isCurrent = () => {
+    if (!registrationCurrent()) return false
+    try { const current = deps.getPersona(persona.key); return !!current && isSupportedPersona(current) } catch { return false }
+  }
   // Treat the envelope as a pair: never combine a clicked channel with the
   // primary's timestamp. Ownership checks above precede discovery.
   const clicked = typeof context.channel === 'string' && context.channel !== '' &&

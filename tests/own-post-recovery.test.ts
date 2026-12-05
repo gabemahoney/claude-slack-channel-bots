@@ -1,3 +1,4 @@
+import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { _assignFixture, fixtureThreadHybridSince } from './test-helpers/shared-channels.ts'
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
@@ -400,7 +401,7 @@ describe.each(['strict', 'open'] as const)('%s own-post crash recovery', mode =>
     await run.composition!.lifecycle.teardown(persona)
     expect(lookups(run)).toHaveLength(1); expect(outcomes()).toHaveLength(0)
     run.stub('alpha').script.inventory.push(membershipPage([channel]))
-    await run.composition!.lifecycle.bringUp(persona, run.serverConfig()!)
+    await run.composition!.lifecycle.bringUp(requireSupportedPersona(persona), run.serverConfig()!)
     await run.membershipClock.runNext(); await flush(run)
     expect(view(run)).toBe('joined'); expect(lookups(run)).toHaveLength(2)
     expect(outcomes().map(o => o.outcome)).toEqual(['joined'])
@@ -710,7 +711,7 @@ describe.each(['strict', 'open'] as const)('%s upload threads', mode => {
     await run.composition!.lifecycle.teardown(persona)
     expect(histories(run)).toHaveLength(1); expect(uploadOutcomes()).toEqual([])
     run.stub('alpha').script.inventory.push(membershipPage([channel]))
-    await run.composition!.lifecycle.bringUp(persona, run.serverConfig()!)
+    await run.composition!.lifecycle.bringUp(requireSupportedPersona(persona), run.serverConfig()!)
     await run.membershipClock.runNext(); await flush(run)
     expect(view(run, share)).toBe('joined')
     expect(histories(run)).toHaveLength(2); expect(histories(run)[1]).toHaveProperty('latest')
@@ -1144,7 +1145,7 @@ describe.each(['strict', 'open'] as const)('%s Post Holds end to end', mode => {
     await run.clock.advance(THREAD_REPLY_HOLD_MS)
     expect(run.postHoldEvents).toEqual([]); expect(run.queue.item('alpha', held.seq)!.hold!.state).toBe('unresolved')
     run.stub('alpha').script.inventory.push(membershipPage([channel, neighbor]))
-    await run.composition!.lifecycle.bringUp(persona, run.serverConfig()!)
+    await run.composition!.lifecycle.bringUp(requireSupportedPersona(persona), run.serverConfig()!)
     await run.membershipClock.runNext(); await flush(run)
     expect(run.postHoldReleases).toEqual([{ key: 'alpha', seq: held.seq, mode: 'recovered' }])
     expect(run.postHoldEvents).toEqual([{ kind: 'post-hold-resolved', key: 'alpha', seq: held.seq, outcome: 'released', cause: 'restart' }])

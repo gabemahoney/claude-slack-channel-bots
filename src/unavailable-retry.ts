@@ -495,10 +495,9 @@ export const UNAVAILABLE_RETRY_ROW_PENDING = 'pending'
  * no row, and, on a `pending` row only, its launch start as the `status`
  * result showed it (raw, never parsed or aged here; absent when not shown).
  */
-export interface UnavailableRetryRowRead {
-  readonly state: string
-  readonly launchStartedAt?: string
-}
+export type UnavailableRetryRowRead =
+  | { readonly skipped: true; readonly state?: never }
+  | { readonly skipped?: false; readonly state: string; readonly launchStartedAt?: string }
 
 /** The row states that say the persona's claude process is gone. */
 const GONE_ROW_STATES: ReadonlySet<string> = new Set(['ended', 'missing', UNAVAILABLE_RETRY_ROW_ABSENT])
@@ -684,6 +683,7 @@ export const UNAVAILABLE_RETRY_PENDING_STEP_SEQUENCE_STARTED = 'sequence-started
 export const UNAVAILABLE_RETRY_PENDING_STEP_LATCHED = 'latched'
 /** The step's read found the row in another state, or no row (`UNAVAILABLE_RETRY_ROW_ABSENT`). */
 export const UNAVAILABLE_RETRY_PENDING_STEP_ROW = 'row'
+export const UNAVAILABLE_RETRY_PENDING_STEP_SKIPPED = 'skipped'
 
 /**
  * What the pending-only retry's pending-row step answers
@@ -691,6 +691,7 @@ export const UNAVAILABLE_RETRY_PENDING_STEP_ROW = 'row'
  * `retryPendingRowStep`).
  */
 export type UnavailableRetryPendingStep =
+  | { readonly kind: typeof UNAVAILABLE_RETRY_PENDING_STEP_SKIPPED }
   | { readonly kind: typeof UNAVAILABLE_RETRY_PENDING_STEP_KEPT }
   | { readonly kind: typeof UNAVAILABLE_RETRY_PENDING_STEP_SEQUENCE_STARTED }
   | { readonly kind: typeof UNAVAILABLE_RETRY_PENDING_STEP_LATCHED }
@@ -1946,6 +1947,7 @@ async function retryActionRun(
       return { kind: 'again', reason, row: UNAVAILABLE_RETRY_ROW_PENDING }
     }
     const row = await runInAttempt(key, 'recovery', () => deps.readRow(key))
+    if (row.skipped) return stopWith(UNAVAILABLE_RETRY_STOP_NOT_UP)
     // a row read that latched the persona
     // stops the timer with the latch's reason; nothing is handed to the
     // restart path. A configured persona's own `pending` row with no launch
@@ -2035,6 +2037,7 @@ function pendingStepAnswer(
   isLatched: ((key: string) => boolean) | undefined,
   restart: () => Promise<unknown>,
 ): UnavailableRetryOutcome {
+  if (step?.kind === UNAVAILABLE_RETRY_PENDING_STEP_SKIPPED) return stopWith(UNAVAILABLE_RETRY_STOP_NOT_UP)
   if (step?.kind === UNAVAILABLE_RETRY_PENDING_STEP_LATCHED || latched(key, isLatched)) {
     return stopWith(UNAVAILABLE_RETRY_STOP_LATCHED)
   }

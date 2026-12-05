@@ -663,6 +663,7 @@ function makeControllerStack(opts: {
         changeCredentials: (...args) => controller.changeCredentials(...args),
       },
       connections: h.manager,
+      appliedPersonas: () => h.config?.personas ?? [],
       ...opts.overrides,
     },
   })
@@ -3665,6 +3666,7 @@ describe('Thread Memory load at lifecycle bring-up', () => {
       f.trail.length = 0
       persona = { ...f.b, working_directory: join(dir, 'modified-work') }
     }
+    if (!f.applied.some(p => p.key === persona.key)) f.applied.push(persona)
     const k = persona.key
     const prefix = [
       ...(recovery ? [`bringUps.state:${k}`] : []),
@@ -3765,6 +3767,7 @@ describe('Thread Memory load at lifecycle bring-up', () => {
 describe('apply bring-up: storage check, bring-up, then a launch only when up', () => {
   /** An applied config holding A and the added persona B. */
   function appliedOf(f: Fixture): PersonaConfig {
+    if (!f.applied.includes(f.b)) f.applied.push(f.b)
     return { ...f.config, personas: [f.a, f.b] }
   }
 
@@ -3899,6 +3902,7 @@ describe('apply bring-up: storage check, bring-up, then a launch only when up', 
 
 /** An applied config holding A and B. */
 function appliedAB(f: Fixture): PersonaConfig {
+  if (!f.applied.includes(f.b)) f.applied.push(f.b)
   return { ...f.config, personas: [f.a, f.b] }
 }
 
@@ -4800,6 +4804,7 @@ describe('persona teardown serialization', () => {
     expect(f.trail).toEqual(untilLaunchSettled(fullTeardownTrail(f.b), f.b))
 
     // B's turn is held: a bring-up for B submitted now waits. A is independent.
+    f.applied.push(f.b)
     const bringUpB = f.lifecycle.bringUp(f.b, applied)
     await f.lifecycle.teardown(f.a)
     await f.lifecycle.bringUp(f.a, applied)

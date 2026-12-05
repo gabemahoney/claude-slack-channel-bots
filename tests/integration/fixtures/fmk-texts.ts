@@ -519,6 +519,8 @@
  *                                                `unclaimed-channel` cause, <refusal> one of
  *                                                src/delivery-decision.ts FUNGIBLE_REFUSALS
  *   PERSONA_OPEN_CHANNEL                         src/persona-diagnostics.ts, the class label
+ *   PERSONA_AGENT_REFUSED                        src/persona-diagnostics.ts, startup refusal class
+ *   personaAgentRefusedLogLine <message>          src/persona-diagnostics.ts, refusal log builder
  *   openChannelCause <channel> <public|private> <delivery>
  *                                                src/persona-diagnostics.ts: its cause
  *   PERSONA_CHANNEL_DELIVERY_SET                 src/persona-diagnostics.ts, the class label
@@ -6285,6 +6287,8 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
   ...constantEntries('persona-diagnostics.ts', UNCLAIMED_REASON_NAMES),
   fungibleUnclaimedChannelCause: fungibleUnclaimedCause,
   PERSONA_OPEN_CHANNEL: constantEntry('persona-diagnostics.ts', 'PERSONA_OPEN_CHANNEL'),
+  PERSONA_AGENT_REFUSED: constantEntry('persona-diagnostics.ts', 'PERSONA_AGENT_REFUSED'),
+  personaAgentRefusedLogLine: builderEntry('persona-diagnostics.ts', 'personaAgentRefusedLogLine', ['message']),
   openChannelCause: openCause,
   PERSONA_CHANNEL_DELIVERY_SET: constantEntry('persona-diagnostics.ts', 'PERSONA_CHANNEL_DELIVERY_SET'),
   MESSAGE_RECEIVED: constantEntry('persona-diagnostics.ts', 'MESSAGE_RECEIVED'),

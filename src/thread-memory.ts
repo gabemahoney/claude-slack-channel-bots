@@ -1145,6 +1145,7 @@ export function createThreadMemory(options: ThreadMemoryOptions): ThreadMemory {
     try {
       judge(key, j)
       await io.reconcileRollback(pathFor(key), j, scope)
+      if (!current(key, j)) return
       if (maintenance) {
         if (!current(key, j)) return
         // Retention may have changed while rollback reconciliation awaited I/O.
@@ -1602,7 +1603,7 @@ export function createThreadMemory(options: ThreadMemoryOptions): ThreadMemory {
       readStarted = true
       let names: string[]
       try { names = fs.readdirSync(dir) } catch (error) { listingFailed = (error as NodeJS.ErrnoException).code !== 'ENOENT'; return }
-      for (const name of names) if (name.endsWith('.jsonl') && PERSONA_KEY_RE.test(name.slice(0, -6))) readKey(name.slice(0, -6))
+      for (const name of names) if (name.endsWith('.jsonl') && PERSONA_KEY_RE.test(name.slice(0, -6)) && workAllowed(name.slice(0, -6))) readKey(name.slice(0, -6))
     },
     journalFacts,
     completedStores() {
@@ -1613,7 +1614,7 @@ export function createThreadMemory(options: ThreadMemoryOptions): ThreadMemory {
       if (stopped || quiesced) return
       activationStarted = true
       api.readAtStart()
-      if (listingFailed) for (const key of options.appliedKeys()) if (!journals.has(key)) readKey(key)
+      if (listingFailed) for (const key of options.appliedKeys()) if (!journals.has(key) && workAllowed(key)) readKey(key)
       // Keep startup evidence ahead of stamp filtering, repair and removal.
       options.seal?.judgeAtStart(journalFacts())
       if (listingFailed) await options.seal?.refreshAtStart(journalFacts())

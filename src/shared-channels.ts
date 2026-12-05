@@ -25,11 +25,11 @@ import { validateMembershipSetupRecords, type MembershipSetupRecord } from './ch
 import { slackInstallationIdentity, slackInstallationKey } from './persona-slack-validation.ts'
 import {
   CHANNEL_ID_RE, DELIVERY_MODES, parseConfigJsonBytes, parsePersonaConfigBytes, readPersonaConfigBytes, resolveRealPath,
-  type DeliveryMode, type Persona, type PersonaConfig, type PersonaConfigFs,
+  type DeliveryMode, type PersonaFields, type PersonaConfig, type PersonaConfigFs,
 } from './config.ts'
 
 export const SHARED_CHANNEL_FORMAT = 'cscb-shared-channels-v1'
-export type PersonaDeclaration = Pick<Persona, 'name' | 'credentials_file' | 'working_directory'>
+export type PersonaDeclaration = Pick<PersonaFields, 'name' | 'credentials_file' | 'working_directory'>
 export interface SharedAssignment {
   delivery: DeliveryMode
   order: number
@@ -431,7 +431,7 @@ function checkReplacedAbsences(life: SharedPersona, revision: number): void {
     }
   }
 }
-function removedDestination(state: SharedChannelState, persona: Pick<Persona, 'key' | 'name' | 'credentials_file' | 'working_directory' | 'permission_prompts'>, realpath?: (path: string) => string): boolean {
+function removedDestination(state: SharedChannelState, persona: Pick<PersonaFields, 'key' | 'name' | 'credentials_file' | 'working_directory' | 'permission_prompts'>, realpath?: (path: string) => string): boolean {
   const life = own(state.personas, persona.key)
   const proof = life && own(life.removedDestinations, persona.permission_prompts)
   return !!(life && proof && proof.incarnation === life.incarnation &&
@@ -440,7 +440,7 @@ function removedDestination(state: SharedChannelState, persona: Pick<Persona, 'k
     own(life.leaves, persona.permission_prompts)?.event === proof.event &&
     own(life.leaves, persona.permission_prompts)?.boundary === proof.boundary)
 }
-function resetDestination(state: SharedChannelState, persona: Pick<Persona, 'key' | 'name' | 'credentials_file' | 'working_directory' | 'permission_prompts'>, realpath?: (path: string) => string): boolean {
+function resetDestination(state: SharedChannelState, persona: Pick<PersonaFields, 'key' | 'name' | 'credentials_file' | 'working_directory' | 'permission_prompts'>, realpath?: (path: string) => string): boolean {
   const life = own(state.personas, persona.key)
   const proof = life?.resetDestination
   const entries = state.source['personas']
@@ -1305,7 +1305,7 @@ export interface SharedChannelAuthority {
   lifetime(key: string, channel: string): SharedChannelLifetime | undefined
   choice(key: string, channel: string): DeliveryMode | undefined
   channels(key: string): string[]
-  validatesRemovedDestination(persona: Pick<Persona, 'key' | 'name' | 'credentials_file' | 'working_directory' | 'permission_prompts'>): boolean
+  validatesRemovedDestination(persona: Pick<PersonaFields, 'key' | 'name' | 'credentials_file' | 'working_directory' | 'permission_prompts'>): boolean
   subscribe(listener: (config: PersonaConfig) => void): () => void
   /** `subscribe` for a listener that reads no configuration: called at the
    * same moments, in the same subscription order, with no argument. */

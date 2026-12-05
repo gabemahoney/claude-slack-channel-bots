@@ -846,9 +846,11 @@ export const PENDING_ROW_GET_ABSENT = 'absent'
 export const PENDING_ROW_GET_LATCHED = 'latched'
 /** Step 2's `get` failed with any other error (its own error rows applied). */
 export const PENDING_ROW_GET_REFUSED = 'refused'
+export const PENDING_ROW_GET_SKIPPED = 'skipped'
 
 /** What step 2's one `get` of P's row answered, through the shared own-row read. */
 export type PendingRowRuleGet =
+  | { readonly kind: typeof PENDING_ROW_GET_SKIPPED }
   | { readonly kind: typeof PENDING_ROW_GET_ROW; readonly state: string; readonly launchStartedAt: unknown }
   | { readonly kind: typeof PENDING_ROW_GET_ABSENT }
   | { readonly kind: typeof PENDING_ROW_GET_LATCHED }
@@ -868,9 +870,11 @@ export const PENDING_ROW_READING_LIVE = 'live'
 export const PENDING_ROW_READING_UNKNOWN_STATE = 'unknown-state'
 /** {@link readPendingRowRun}: the row is still `pending`; `judged` says whether the run judged it. */
 export const PENDING_ROW_READING_PENDING = 'pending'
+export const PENDING_ROW_READING_SKIPPED = 'skipped'
 
 /** The round's reading of its run and `get`. */
 export type PendingRowRunReading =
+  | { readonly kind: typeof PENDING_ROW_READING_SKIPPED }
   | { readonly kind: typeof PENDING_ROW_READING_LATCHED }
   | { readonly kind: typeof PENDING_ROW_READING_RUN_REFUSED }
   | { readonly kind: typeof PENDING_ROW_READING_READ_REFUSED; readonly error: unknown }
@@ -909,6 +913,7 @@ export function pendingRowRunStops(
  * Pure; never throws.
  */
 export function readPendingRowRun(run: PendingRowRunPlacement, get: PendingRowRuleGet): PendingRowRunReading {
+  if (get.kind === PENDING_ROW_GET_SKIPPED) return { kind: PENDING_ROW_READING_SKIPPED }
   const stops = pendingRowRunStops(run)
   if (stops !== undefined) return stops
   switch (get.kind) {
@@ -1098,6 +1103,7 @@ export const PENDING_ROW_RULE_LIVE = 'live'
 export const PENDING_ROW_RULE_LATCHED = 'latched'
 /** The rule's answer: the `get` after the run failed: nothing more this round. */
 export const PENDING_ROW_RULE_READ_REFUSED = 'read-refused'
+export const PENDING_ROW_RULE_SKIPPED = 'skipped'
 /** The rule's answer: at B, the held text's poster was called; the row is left. */
 export const PENDING_ROW_RULE_HELD = 'held'
 /** The rule's answer: at B, step 3's own-launch branch ran. */
@@ -1125,6 +1131,7 @@ export type PendingRowRuleRefusalReason = (typeof PENDING_ROW_RULE_REFUSAL_REASO
 
 /** What one run of the rule answers. */
 export type PendingRowRuleAnswer =
+  | { readonly kind: typeof PENDING_ROW_RULE_SKIPPED }
   | { readonly kind: typeof PENDING_ROW_RULE_REFUSAL; readonly reason: PendingRowRuleRefusalReason }
   | { readonly kind: typeof PENDING_ROW_RULE_GONE; readonly state: DeadRowRead }
   | { readonly kind: typeof PENDING_ROW_RULE_LIVE; readonly state: string }
@@ -1186,6 +1193,7 @@ export function pendingRowRuleFailedLine(ref: string, origin: PendingRowRuleOrig
 /** The rule's answer in words, for a caller's line. Pure. */
 export function describePendingRowRuleAnswer(answer: PendingRowRuleAnswer): string {
   switch (answer.kind) {
+    case PENDING_ROW_RULE_SKIPPED: return 'skipped'
     case PENDING_ROW_RULE_REFUSAL:
       return `refusal (${answer.reason})`
     case PENDING_ROW_RULE_GONE:
@@ -1215,6 +1223,7 @@ function askQuery(query: () => boolean, onThrow: boolean): boolean {
 /** What step 2's `get` answered, in the round's line. */
 function describeRuleGet(get: PendingRowRuleGet): string {
   switch (get.kind) {
+    case PENDING_ROW_GET_SKIPPED: return 'get: skipped'
     case PENDING_ROW_GET_ROW:
       return `get: ${AGENT_DIRECTOR_LIVE_STATES.has(get.state) || AGENT_DIRECTOR_DEAD_STATES.has(get.state) ? get.state : 'unknown state'}`
     case PENDING_ROW_GET_ABSENT:
@@ -1313,6 +1322,7 @@ export function createPendingRowRule(deps: PendingRowRuleDeps): PendingRowRule {
     const latchedAfterRun = latchedAfterCall()
     if (latchedAfterRun !== undefined) return latchedAfterRun
     const get = await deps.readRow(key, ref)
+    if (get.kind === PENDING_ROW_GET_SKIPPED) return { kind: PENDING_ROW_RULE_SKIPPED }
     steps.push(describeRuleGet(get))
     const reading = readPendingRowRun(placement, get)
     if (reading.kind !== PENDING_ROW_READING_LATCHED) {
@@ -1320,6 +1330,7 @@ export function createPendingRowRule(deps: PendingRowRuleDeps): PendingRowRule {
       if (latchedAfterGet !== undefined) return latchedAfterGet
     }
     switch (reading.kind) {
+      case PENDING_ROW_READING_SKIPPED: return { kind: PENDING_ROW_RULE_SKIPPED }
       case PENDING_ROW_READING_LATCHED:
         return round('the persona latched: nothing more', RULE_LATCHED)
       case PENDING_ROW_READING_RUN_REFUSED:

@@ -11,6 +11,10 @@ import {
   DEFAULT_REPLY_CHUNK_LIMIT,
   DEFAULT_REPLY_CHUNK_MODE,
   DM_DESTINATION,
+  isSupportedPersona,
+  parsePersonaConfigBytes,
+  type ConfiguredPersona,
+  type RefusedPersona,
   type ChannelEntry,
   type Persona,
   type PersonaConfig,
@@ -39,6 +43,7 @@ export function makePersona(overrides: Partial<PersonaInput> = {}, baseDir: stri
   const name = overrides.name ?? DEFAULT_NAME
   return {
     name,
+    agent_delivery: 'busy_send',
     ...defaultPersonaPaths(name, baseDir),
     channels: [{ id: DEFAULT_CHANNEL_ID, delivery: 'all' }],
     dm: { enabled: false },
@@ -57,9 +62,32 @@ export function makePersonaConfigInput(
 }
 
 
+export type SupportedPersonaConfig = Omit<PersonaConfig, 'personas'> & { personas: Persona[] }
+
+/** Fail at the fixture boundary when a test expecting a running Bot forgot its declaration. */
+export function requireSupportedPersona(persona: ConfiguredPersona | undefined): Persona {
+  if (!persona || !isSupportedPersona(persona)) throw new Error('fixture requires a supported persona')
+  return persona
+}
+
+/** Deliberate refusal fixtures go through the real parser, including its safe diagnostic. */
+export function refusedPersona(persona: Persona, declaration: 'missing' | 'invalid' = 'missing'): RefusedPersona {
+  const { key, index, agentStatus, refusal, agent_delivery, ...raw } = persona
+  const config = parsePersonaConfigBytes(JSON.stringify({ personas: [{ ...raw,
+    ...(declaration === 'invalid' ? { agent_delivery: null } : {}),
+  }] }), 'refused fixture', persona.working_directory)
+  const parsed = config.personas[0]!
+  if (isSupportedPersona(parsed)) throw new Error('fixture requires a refused persona')
+  return { ...parsed, index }
+}
+
+export function makePersonaConfig(overrides?: Partial<SupportedPersonaConfig>, baseDir?: string): SupportedPersonaConfig
+export function makePersonaConfig(overrides: Partial<PersonaConfig>, baseDir?: string): PersonaConfig
 export function makePersonaConfig(overrides: Partial<PersonaConfig> = {}, baseDir: string = tmpdir()): PersonaConfig {
   const input = makePersona({}, baseDir)
   const persona: Persona = {
+    agentStatus: 'supported',
+    agent_delivery: input.agent_delivery,
     index: 0,
     name: input.name,
     key: personaKey(input.name),
@@ -106,7 +134,7 @@ export function makeMultiPersonaConfig(
   specs: PersonaSpec[],
   baseDir: string,
   overrides: Partial<Omit<PersonaConfig, 'personas'>> = {},
-): PersonaConfig {
+): SupportedPersonaConfig {
   const base = makePersonaConfig(overrides, baseDir)
   const personas: Persona[] = specs.map((spec, index) => {
     const name = spec.name ?? `${DEFAULT_NAME}_${index + 1}`
@@ -114,6 +142,8 @@ export function makeMultiPersonaConfig(
     const permissionPrompts = 'permission_prompts' in spec ? spec.permission_prompts! : (channels[0]?.id ?? DM_DESTINATION)
     const claudeConfigDir = 'claude_config_dir' in spec ? spec.claude_config_dir : base.claude_config_dir
     const persona: Persona = {
+      agentStatus: 'supported',
+      agent_delivery: 'busy_send',
       index,
       name,
       key: personaKey(name),
@@ -144,7 +174,7 @@ export function makeStandInPersonaConfig(
   personas: Record<string, PersonaSpec>,
   baseDir: string,
   overrides: Partial<Omit<PersonaConfig, 'personas'>> = {},
-): PersonaConfig {
+): SupportedPersonaConfig {
   return makeMultiPersonaConfig(
     Object.entries(personas).map(([id, spec]): PersonaSpec => ({
       name: id,

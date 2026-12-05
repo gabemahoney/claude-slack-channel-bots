@@ -83,6 +83,7 @@ Consult [agent-director's documentation](https://github.com/gabemahoney/agent-di
       "name": "planner",
       "credentials_file": "~/.config/claude-slack-channel-bots/planner-credentials.json",
       "working_directory": "~/projects/alpha",
+      "agent_delivery": "typed",
       "channels": [
         { "id": "C0123456789", "delivery": "all" }
       ],
@@ -94,6 +95,7 @@ Consult [agent-director's documentation](https://github.com/gabemahoney/agent-di
 
 - `credentials_file` holds the persona's two Slack tokens. Write it with `claude-slack-channel-bots credentials planner` in your own terminal; it asks for the tokens and checks them with Slack.
 - `working_directory` must exist; the persona's Claude instance runs there.
+- `agent_delivery` is required on every persona: choose `"typed"` or `"busy_send"`, with no default. See [Agent Delivery](docs/configuration.md#personas-configjson) for their meanings.
 - `channels` is the shared list in both modes, each entry choosing `off`, `mentions`, `all` or `thread_hybrid`; see [Delivery values in both modes](docs/channel-modes.md#delivery-values-in-both-modes) for their meaning. Invite the persona's Slack app to each channel it should serve.
 - `permission_prompts` is where the persona's permission prompts and notices go: one of its channels, or `"dm"` with a `dm` section.
 
@@ -105,11 +107,11 @@ Replace the channel ID and paths with your own. [Configuration](docs/configurati
 
 | Command | What it does |
 |---|---|
-| `claude-slack-channel-bots start` | Starts the server in the background. It brings up every persona's bot. |
+| `claude-slack-channel-bots start` | Starts the server in the background and brings up supported personas. |
 | `claude-slack-channel-bots stop` | Stops the server. The bots keep running and are picked up by the next start. |
-| `claude-slack-channel-bots stop --stop-bots` | Stops the server, then each bot, keeping its conversation for the next start. |
-| `claude-slack-channel-bots clean_restart --server` | Stops the server and every bot, then starts them again. Conversations resume unless a [confirmed next-launch change](docs/reload.md#when-next-launch-and-server-wide-changes-take-effect) starts a persona fresh. Run it from a terminal, not from a bot. |
-| `claude-slack-channel-bots clean_restart <bot> [<bot>…]` | Restarts only the named bots; the running server relaunches them. Naming the bot you run it from takes that bot down too, and the command with it; the server relaunches it. |
+| `claude-slack-channel-bots stop --stop-bots` | Stops the server, then all configured bots, including refused ones, keeping their conversations for the next start. |
+| `claude-slack-channel-bots clean_restart --server` | Restarts the server and supported bots. Conversations resume unless a [confirmed next-launch change](docs/reload.md#when-next-launch-and-server-wide-changes-take-effect) starts a persona fresh. Run it from a terminal, not from a bot. |
+| `claude-slack-channel-bots clean_restart <bot> [<bot>…]` | Restarts supported named bots; the running server relaunches them. Naming the bot you run it from takes that bot down too, and the command with it; the server relaunches it. |
 | `claude-slack-channel-bots credentials <persona>` | Writes one persona's credentials file from your terminal. |
 | `claude-slack-channel-bots clear-latch <persona>` | Ends one persona's hold once a human has fixed its cause. |
 

@@ -1,3 +1,4 @@
+import { isSupportedPersona } from '../../src/config.ts'
 /** Thread Memory fixtures over production records, real files and the shared authority. */
 import * as fs from 'node:fs'
 import { join } from 'node:path'
@@ -279,14 +280,14 @@ export function makeThreadMemoryHarness(stateDir: string, options: ThreadHarness
   let retries: ThreadMemoryRetries | undefined, reporting: ReturnType<typeof createThreadMemoryReporting> | undefined
   const episodes = options.failureHandling ? createPersonaEpisodes({ clock, log: line => logs.push(line),
     sink(key, text, noticeOptions) {
-      const persona = authority.config().personas.find(p => p.key === key)
+      const persona = authority.config().personas.filter(isSupportedPersona).find(p => p.key === key)
       if (!persona) throw new Error('fixture notice needs an applied persona')
       posts.push({ key, text: formatPersonaNotice(persona, text, noticeOptions) })
     },
   }) : undefined
   const sealOptions = typeof options.seal === 'object' ? options.seal : {}
   const sealIo = sealOptions.fs ?? threadSealFsControls(stateDir), sealEvents: ThreadMemorySealEvent[] = []
-  const seal = options.seal ? createThreadMemorySeal({ stateDir, fs: sealIo.fs,
+  const seal = options.seal ? createThreadMemorySeal({ stateDir, fs: sealIo.fs, canRun: options.canRun,
     queueJournalPath: key => queuePath(stateDir, key),
     // As main() wires it: the seal's read can be a queue journal's first opening.
     onQueueJournalOpened: key => queue?.journalOpened(key),
@@ -304,7 +305,7 @@ export function makeThreadMemoryHarness(stateDir: string, options: ThreadHarness
   }) : undefined
   const queueIo = durableIo({ base: options.queueOptions?.fs })
   clock.settleOn(queueIo)
-  const queue = seal ? createDeliveryQueue({ stateDir, now: clock.now, ...intervalTimers(clock), ...options.queueOptions, fs: queueIo.fs }) : undefined
+  const queue = seal ? createDeliveryQueue({ stateDir, now: clock.now, ...intervalTimers(clock), canMaintain: options.canRun, ...options.queueOptions, fs: queueIo.fs }) : undefined
   const memory = createThreadMemory({
     stateDir, fs: io.fs, now: options.now ?? clock.now, ...intervalTimers(clock), joinSaveClock: clock, dryRun: options.dryRun, seal,
     compactIntervalMs: options.compactIntervalMs,
@@ -336,7 +337,7 @@ export function makeThreadMemoryHarness(stateDir: string, options: ThreadHarness
   })
   if (episodes) {
     reporting = createThreadMemoryReporting({ episodes, log: line => logs.push(line),
-      persona: key => authority.config().personas.find(p => p.key === key),
+      persona: key => authority.config().personas.filter(isSupportedPersona).find(p => p.key === key),
       threadHybridChannels: key => authority.threadView().threadHybridChannels(key), outage: key => memory.outage(key),
     })
     retries = createThreadMemoryRetries({ clock, canRun: options.canRun, flush: key => memory.flush(key), retryRead: key => memory.retryRead(key),

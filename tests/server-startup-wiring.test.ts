@@ -1,14 +1,15 @@
+import { isSupportedPersona, isRefusedPersona } from '../src/config.ts'
 import { startStallAttribution, testSyncWorkStart } from '../src/test-stall-attribution.ts'
 import { createChannelMembership } from '../src/channel-membership.ts'
 import { createMembershipScanner, membershipConnectionListener } from '../src/channel-membership-scan.ts'
 import { createMembershipReadiness } from '../src/channel-membership-readiness.ts'
 import { makeSharedAuthority } from './test-helpers/shared-channels.ts'
-import { makePersonaConfigInput, makePersona, makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
+import { makePersonaConfigInput, makePersona, makeMultiPersonaConfig, refusedPersona } from './test-helpers/persona-config.ts'
 import { makeNotifierHarness } from './test-helpers/persona-notifier.ts'
-import { renderPersonaRef } from '../src/persona-identity.ts'
+import { personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
 
 
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join, relative } from 'node:path'
@@ -103,7 +104,7 @@ import type * as RetiredKeysModule from '../src/retired-keys.ts'
 import type { OldLifeHoldSet } from '../src/retired-keys.ts'
 import { RETIRED_KEYS_FILE_NAME } from '../src/retired-keys.ts'
 import type * as ServerModule from '../src/server.ts'
-import type { RestartDisconnectedPersonaDeps, TmuxUnavailableRetryDeps } from '../src/server.ts'
+import { createInputHoldLoader, type RestartDisconnectedPersonaDeps, type TmuxUnavailableRetryDeps } from '../src/server.ts'
 import type * as SessionManagerModule from '../src/session-manager.ts'
 import type { LatchRecheckInput, OldLifeHoldEndRetryDeps, OldLifeWaitBindings, PendingRowRuleDepsInput, PendingRowRuleInstall } from '../src/session-manager.ts'
 import type { ShutdownDeadlineDeps } from '../src/shutdown-deadline.ts'
@@ -117,7 +118,6 @@ import { assertNoLeak, writtenFile } from './test-helpers/credentials.ts'
 import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
 import { inputBinding, makeInputHoldFixture } from './test-helpers/ad-input-holds.ts'
 import { buildAdInputHoldNotice } from '../src/ad-input-notices.ts'
-import { clearDeliveredInputHold } from '../src/ad-input-custody.ts'
 import { createDeliveryLifecycle } from '../src/delivery-engine.ts'
 import { makeDeliveryNoticeHarness } from './test-helpers/delivery-notices.ts'
 import { deliveredRecord, heldSlackInput, injectedInput, memoryHold, makeQueue, queuePath, reactionInput, readQueue, refusedRecord, sentRecord, slackInput } from './test-helpers/delivery-queue.ts'
@@ -158,6 +158,7 @@ const SERVER_CODE = stripComments(readFileSync(SERVER_PATH, 'utf-8'))
 
 /** Run only an actual dependency expression, with isolated bindings, never server main. */
 function expression<T>(code: string, bindings: Record<string, unknown>): T {
+  bindings = { isSupportedPersona, isRefusedPersona, ...bindings }
   const js = ts.transpileModule(`const callback = (${code});`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText
   return new Function(...Object.keys(bindings), `${js}\nreturn callback;`)(...Object.values(bindings)) as T
 }
@@ -226,7 +227,7 @@ interface MemoryWiringHolders {
 
 /** Production ports, call-time holders and replay; no copies of dispatch logic. */
 function threadMemoryWiring() {
-  const names = ['threadMemory', 'threadMemorySeal', 'threadMemoryRetries', 'ownPostLookups', 'reloadController', 'memoryHolds', 'postHolds', 'threadMemoryReporting', 'personaEpisodes', 'shuttingDown', 'getAppliedPersona']
+  const names = ['threadMemory', 'threadMemorySeal', 'threadMemoryRetries', 'ownPostLookups', 'reloadController', 'memoryHolds', 'postHolds', 'threadMemoryReporting', 'personaEpisodes', 'shuttingDown', 'getAppliedPersona', 'personaConfig']
   const retryProps = onlyCallProps('createThreadMemoryRetries')
   return expression<() => {
     memory: (event: ThreadMemoryModule.ThreadMemoryEvent) => void
@@ -245,6 +246,7 @@ function threadMemoryWiring() {
     let ${names.join(', ')};
     const bufferedThreadMemoryEvents = [];
     ${serverFunction('dispatchThreadMemoryReport')}
+    ${serverFunction('threadMemoryEligible')}
     ${serverFunction('threadMemoryWorkAllowed')}
     return {
       memory: (${serverInitializer('threadMemoryEvents')}).emit,
@@ -1842,7 +1844,7 @@ describe('server.ts wires the persona connection seams', () => {
     const listeners = onlyCallArgs('composePersonaStatusListeners')
     expect(listeners).toHaveLength(5)
     expect(listeners[0]).toBe('(key, status) => { membershipStatus?.(key, status); membershipReadiness?.report(key) }')
-    expect(listeners[1]).toBe(`createPersonaUpFlushListener(${notifier})`)
+    expect(listeners[1]).toBe(`createPersonaUpFlushListener(${notifier}, key => getAppliedPersona(key) !== undefined)`)
     // The controller is built after (and over) the manager, so the listener
     // reaches it through the module-scope holder, never the local const (which
     // would be in its temporal dead zone when the manager is built).
@@ -2105,7 +2107,7 @@ describe('main() builds the one react hand-off before MCP admission, the session
     const props = onlyCallProps(REACT_HANDOFF_FACTORY)
     const members: Array<keyof ReactHandoffDeps> = ['getAppliedPersonas', 'getBotIdentity', 'receiveBotToolReaction', 'clock', 'isShuttingDown', 'log']
     expect([...props.keys()].sort()).toEqual([...members].sort())
-    expect(props.get('getAppliedPersonas')).toBe(`() => ${loadedConfigName(SERVER_CODE)}?.personas ?? []`)
+    expect(props.get('getAppliedPersonas')).toBe(`() => ${loadedConfigName(SERVER_CODE)}?.personas.filter(isSupportedPersona) ?? []`)
     expect(props.get('getBotIdentity')).toBe(constOf('createPersonaIdentityLookup'))
     // The routing is built at module scope; the closure names it, so no copy of its method is taken.
     const routing = constOf('createPersonaRouting')
@@ -4920,11 +4922,12 @@ describe('main() installs the configured-persona query over the live applied con
     expect(indicesOf(new RegExp(`\\b${QUERY_RESET}\\b`, 'g'), SERVER_CODE)).toEqual([])
   })
 
-  test('the query reads the live applied configuration at each call: `(key) => getAppliedPersona(key) !== undefined` over the one applied-persona lookup, never a copy of the configuration taken once', () => {
+  test('configured membership stays inclusive while the separate service query uses the supported lookup', () => {
     const args = onlyCallArgs(QUERY_INSTALL)
     expect(args).toHaveLength(1)
     // The parameter's name is free; its type annotation is optional.
-    expect(args[0]).toMatch(/^\(?(\w+)(?:\s*:\s*string)?\)?(?:\s*:\s*boolean)?\s*=>\s*getAppliedPersona\(\1\) !== undefined$/)
+    expect(args[0]).toBe('key => personaConfig?.personas.some(persona => persona.key === key) ?? false')
+    expect(onlyCallArgs('setPersonaEligibilityQuery')).toEqual(['key => getAppliedPersona(key) !== undefined'])
     // getAppliedPersona reads the holder at call time (pinned in tests/reload-wiring.test.ts).
     declaredOnce('getAppliedPersona')
     expect(importSource(SERVER_CODE, 'getAppliedPersona')).toBeUndefined()
@@ -5241,7 +5244,8 @@ describe('server.ts refuses service to a persona that is not up', () => {
     expect(args).toHaveLength(2)
     expect(args[0]).toBe('connectionView')
     const outcomes = objectProperties(args[1]!)
-    expect([...outcomes.keys()]).toEqual(['isUp', 'isApplied'])
+    expect([...outcomes.keys()]).toEqual(['isUp', 'isApplied', 'isEligible'])
+    expect(outcomes.get('isEligible')).toBe('key => getAppliedPersona(key) !== undefined')
     expect(outcomes.get('isUp')).toMatch(/^\((\w+)\) => bringUps\?\.isUp\(\1\) \?\? false$/)
     expect(outcomes.get('isApplied')).toMatch(/^\((\w+)\) => bringUps\?\.isApplied\(\1\) \?\? false$/)
     // Never called directly, and no serving check copied in.
@@ -5997,7 +6001,7 @@ describe('test-only measurement wiring (Decision 25)', () => {
     expect(oldSite).toBeLessThan(installAt)
     const activationAt = statementAt(onlyCallOf('threadMemory\\.activate'))
     expect(activationAt).toBeGreaterThan(branchAt)
-    statements.slice(oldSite, activationAt).forEach(visit)
+    statements.slice(installAt, activationAt).forEach(visit)
     expect(yields).toEqual([])
     expect(branch.end).toBeLessThan(onlyCallOf('threadMemory\\.activate'))
     const loop = statements.find(node => ts.isForOfStatement(node) && node.getText(tree).includes(`${START_RECOVERY_STEP}(`))!
@@ -6214,19 +6218,91 @@ describe('test-only measurement wiring (Decision 25)', () => {
 })
 
 describe('delivery ownership wiring', () => {
-  function inputHoldLoader(bindings: Record<string, unknown>): (key: string) => void {
+  test('main uses the exported input-hold factory callback for startup, submission preparation and client access', () => {
     const tree = ts.createSourceFile('server.ts', SERVER_CODE, ts.ScriptTarget.Latest, true)
+    const factory = tree.statements.filter(ts.isFunctionDeclaration).filter(node => node.name?.text === 'createInputHoldLoader')
+    expect(factory).toHaveLength(1)
+    expect(factory[0]!.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword)).toBe(true)
     const main = tree.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'main') as ts.FunctionDeclaration
-    const declarations = main.body!.statements.filter(ts.isVariableStatement).flatMap(node => [...node.declarationList.declarations])
-      .filter(node => node.name.getText(tree) === 'loadInputHold')
-    expect(declarations).toHaveLength(1)
-    return expression<(key: string) => void>(declarations[0]!.initializer!.getText(), bindings)
-  }
+    const built = main.body!.statements.filter(ts.isVariableStatement).flatMap(node => [...node.declarationList.declarations])
+      .filter(node => node.initializer && ts.isCallExpression(node.initializer) && node.initializer.expression.getText(tree) === 'createInputHoldLoader')
+    expect(built).toHaveLength(1)
+    const callback = built[0]!.name.getText(tree)
+    expect(Object.fromEntries(objectProperties((built[0]!.initializer as ts.CallExpression).arguments[0]!.getText(tree)))).toEqual({
+      getAppliedPersona: 'getAppliedPersona', inputHolds: 'inputHolds', deliveryQueue: 'deliveryQueue!', deliveryLifecycle: 'deliveryLifecycle', noticeEpisodes: 'noticeEpisodes',
+    })
+    expect(main.body!.statements.filter(ts.isForOfStatement).map(node => node.getText(tree)))
+      .toContain(`for (const persona of personaConfig.personas.filter(isSupportedPersona)) ${callback}(persona.key)`)
+    const submission = callsOf('setSubmissionInputServices').filter(insideMain)
+    expect(submission).toHaveLength(1)
+    expect(objectProperties(callArguments(SERVER_CODE, submission[0]!)).get('prepare')).toBe(callback)
+    expect(onlyCallProps('createDeliveryEngines').get('clientFor')).toBe(`key => { ${callback}(key); return deliveryClients!.clientFor(key) }`)
+    expect(callsOf(callback)).toHaveLength(2)
+  })
+
+  test.each(['text-intent', 'text-ready', 'enter-intent', 'uncertain', 'malformed'] as const)(
+    'the imported loader preserves refused %s hold bytes and clears a supported peer once', async step => {
+      const root = mkdtempSync(join(tmpdir(), 'refused-input-hold-'))
+      const life = createDeliveryLifecycle({}), queue = await makeQueue(root)
+      const config: PersonaConfig = makeMultiPersonaConfig([{ name: 'refused' }, { name: 'peer' }], root)
+      const [p, peer] = config.personas.map(persona => persona.key) as [string, string]
+      const disk = await makeInputHoldFixture(root)
+      const holds = disk.fresh(), reads = spyOn(holds, 'load'), clears = spyOn(holds, 'clear')
+      try {
+        let peerRevision = 0
+        for (const key of [p, peer]) {
+          disk.store.load(key)
+          const binding = inputBinding({ instanceId: personaInstanceId(key) })
+          const initial = key === p && step === 'uncertain'
+            ? disk.store.markUncertain(key, binding, 'submission_unconfirmed', { seq: 1, part: 1, attempt: 1 })
+            : disk.store.begin(key, binding)
+          expect(initial.ok).toBe(true)
+          if (!initial.ok) throw new Error(initial.code)
+          if (key === peer) peerRevision = initial.value.revision
+          if (key === p && (step === 'text-ready' || step === 'enter-intent')) expect(disk.store.advance(key, initial.value.revision, step).ok).toBe(true)
+        }
+        if (step === 'uncertain') {
+          expect((await queue.accept(p, slackInput())).status).toBe('accepted')
+          await queue.append(p, { v: 1, kind: 'fixed', seq: 1, parts: ['confirmed part'] })
+          await queue.append(p, sentRecord())
+          await queue.append(p, deliveredRecord(1, Date.now()))
+          expect(queue.item(p, 1)?.delivered).toBe(true)
+        }
+        if (step === 'malformed') fs.writeFileSync(disk.store.path(p), '{broken\n')
+        const before = readFileSync(disk.store.path(p))
+        const persona = config.personas[0]!
+        if (!isSupportedPersona(persona)) throw new Error('fixture requires supported input before refusal')
+        config.personas[0] = refusedPersona(persona)
+        const notices: unknown[][] = []
+        const load = createInputHoldLoader({
+          getAppliedPersona: key => { const candidate = config.personas.find(value => value.key === key); return candidate && isSupportedPersona(candidate) ? candidate : undefined },
+          inputHolds: holds, deliveryQueue: queue, deliveryLifecycle: life,
+          noticeEpisodes: { begin: (...args) => { notices.push(args); return 'begun' }, post: (...args) => { notices.push(args); return true } },
+        })
+        expect([reads.mock.calls, clears.mock.calls]).toEqual([[], []])
+        load(p); load(peer); load(p); load(peer)
+        expect(reads.mock.calls).toEqual([[peer]])
+        expect(clears.mock.calls).toEqual([[peer, peerRevision]])
+        expect(readFileSync(holds.path(p))).toEqual(before)
+        expect(existsSync(holds.path(peer))).toBe(false)
+        expect(notices).toEqual([])
+        for (const key of [p, peer]) {
+          expect(life.inputHeld(key)).toBe(false)
+          expect(life.reconnectInput(key)).toBeUndefined()
+        }
+        assertNoLeak([notices, writtenFile(root)])
+      } finally {
+        reads.mockRestore(); clears.mockRestore()
+        await life.stop(); await queue.stop(); rmSync(root, { recursive: true, force: true })
+      }
+    },
+  )
 
   test.each(['text-intent', 'text-ready', 'enter-intent', 'uncertain', 'blocked', 'delivered', 'delivered-part'] as const)('startup input %s holds only uncertainty or invalid storage', async step => {
     const root = mkdtempSync(join(tmpdir(), 'startup-input-hold-'))
-    const life = createDeliveryLifecycle({}), calls: unknown[] = [], loadedInputKeys = new Set<string>()
-    let deliveryQueue: DeliveryQueue | undefined
+    const life = createDeliveryLifecycle({}), calls: unknown[] = []
+    const persona = makeMultiPersonaConfig([{ name: 'alpha' }], root).personas[0]!
+    let deliveryQueue: Awaited<ReturnType<typeof makeQueue>> | undefined
     try {
       deliveryQueue = await makeQueue(root)
       const disk = await makeInputHoldFixture(root)
@@ -6253,16 +6329,17 @@ describe('delivery ownership wiring', () => {
         expect(disk.fresh().load('alpha')).toMatchObject({ kind: 'record', record: { step: 'uncertain', delivery: { seq: 1, part: 1, attempt: 1 } } })
       } else if (step !== 'text-intent') expect(disk.store.advance('alpha', initial.value.revision, step, step === 'uncertain' ? 'submission_unconfirmed' : undefined).ok).toBe(true)
       const inputHolds = disk.fresh()
-      const load = inputHoldLoader({
-        loadedInputKeys, inputHolds, deliveryLifecycle: life, clearDeliveredInputHold, deliveryQueue,
-        noticeEpisodes: { begin: (...args: unknown[]) => calls.push(args), post: (...args: unknown[]) => calls.push(args) },
-        getAppliedPersona: (key: string) => ({ key }), buildAdInputHoldNotice,
+      const reads: string[] = []
+      const load = createInputHoldLoader({
+        inputHolds: { ...inputHolds, load: key => { reads.push(key); return inputHolds.load(key) } }, deliveryLifecycle: life, deliveryQueue,
+        noticeEpisodes: { begin: (...args) => { calls.push(args); return 'begun' }, post: (...args) => { calls.push(args); return true } },
+        getAppliedPersona: key => key === persona.key ? persona : undefined,
       })
       load('alpha'); load('alpha')
       const held = step === 'uncertain' || step === 'blocked'
       expect(life.inputHeld('alpha')).toBe(held)
-      expect(loadedInputKeys).toEqual(new Set(['alpha']))
-      expect(calls).toEqual(held ? [['alpha', 'ad-input-unconfirmed'], ['alpha', 'ad-input-unconfirmed', buildAdInputHoldNotice({ key: 'alpha' }, inputHolds.path('alpha'))]] : [])
+      expect(reads).toEqual(['alpha'])
+      expect(calls).toEqual(held ? [['alpha', 'ad-input-unconfirmed'], ['alpha', 'ad-input-unconfirmed', buildAdInputHoldNotice(persona, inputHolds.path('alpha'))]] : [])
       expect(life.reconnectInput('alpha')).toEqual(step === 'text-ready' ? { session: inputBinding().sessionId, launchStartedAt: inputBinding().launchStartedAt } : undefined)
       if (delivered || step === 'text-intent' || step === 'enter-intent') {
         expect(existsSync(inputHolds.path('alpha'))).toBe(false)
@@ -6311,14 +6388,17 @@ describe('delivery ownership wiring', () => {
       if (fault === 'expired' || fault === 'withdrawn') expect(reminders).toEqual([])
       else expect(reminders).toMatchObject([{ seq: 1, delivery_attempts: fault === 'different-attempt' || fault === 'refused' ? [2] : [1] }])
       const holds = disk.fresh()
-      const load = inputHoldLoader({
-        loadedInputKeys: new Set<string>(), inputHolds: holds, deliveryQueue: queue, deliveryLifecycle: life, clearDeliveredInputHold,
-        noticeEpisodes: { begin: (...args: unknown[]) => calls.push(args), post: (...args: unknown[]) => calls.push(args) },
-        getAppliedPersona: (key: string) => ({ key }), buildAdInputHoldNotice,
+      const persona = makeMultiPersonaConfig([{ name: 'alpha' }], root).personas[0]!
+      const reads: string[] = []
+      const load = createInputHoldLoader({
+        inputHolds: { ...holds, load: key => { reads.push(key); return holds.load(key) } }, deliveryQueue: queue, deliveryLifecycle: life,
+        noticeEpisodes: { begin: (...args) => { calls.push(args); return 'begun' }, post: (...args) => { calls.push(args); return true } },
+        getAppliedPersona: key => key === persona.key ? persona : undefined,
       })
       load('alpha'); load('alpha')
+      expect(reads).toEqual(['alpha'])
       expect(life.inputHeld('alpha')).toBe(true)
-      expect(calls).toEqual([['alpha', 'ad-input-unconfirmed'], ['alpha', 'ad-input-unconfirmed', buildAdInputHoldNotice({ key: 'alpha' }, holds.path('alpha'))]])
+      expect(calls).toEqual([['alpha', 'ad-input-unconfirmed'], ['alpha', 'ad-input-unconfirmed', buildAdInputHoldNotice(persona, holds.path('alpha'))]])
       expect(holds.get('alpha')).toMatchObject({ kind: 'record', record: { step: 'uncertain', delivery: { seq: 1, part: 1, attempt: 1 } } })
       expect(disk.fresh().load('alpha')).toEqual(holds.get('alpha'))
       expect(existsSync(holds.path('alpha'))).toBe(true)
@@ -6346,7 +6426,7 @@ describe('delivery ownership wiring', () => {
   test('delivery uses independent configured clients through outage wrapping, with the same latch and held guards', () => {
     expect(onlyCallArgs('createDeliveryClientFactory')).toEqual(['agentDirectorCallTimeoutMsOf(personaConfig)'])
     const engine = onlyCallProps('createDeliveryEngines')
-    expect(engine.get('clientFor')).toBe('key => { loadInputHold(key); return deliveryClients!.clientFor(key) }')
+    expect(engine.get('clientFor')).toBe('key => { prepareInputHold(key); return deliveryClients!.clientFor(key) }')
     expect(engine.get('call')).toContain('withOutageDetection(key, undefined, verb, c => run(c), { client: client as Client, armsNothing:')
     expect(engine.get('isLatched')).toBe('key => conflictLatch.isLatched(key)')
     expect(engine.get('isHeld')).toContain('invalidFlagsHold.isHeld(key)')
@@ -6453,7 +6533,7 @@ describe('the own-post observer shares one Thread Memory owner', () => {
     const parts = (code: string) => {
       const loop = only(code, node => ts.isForOfStatement(node) && node.statement.getText().startsWith(`${START_RECOVERY_STEP}(`)) as ts.Statement
       const siblings = (loop.parent as ts.Block).statements
-      const bringUp = (bound(code, 'loadThreadMemory').body as ts.Block).statements.find(ts.isIfStatement)!
+      const bringUp = (bound(code, 'loadThreadMemory').body as ts.Block).statements.find(node => ts.isIfStatement(node) && ts.isBlock(node.thenStatement))! as ts.IfStatement
       return {
         step: flat(only(code, node => ts.isFunctionDeclaration(node) && node.name?.text === START_RECOVERY_STEP).getText()),
         loaded: flat(bound(code, 'onLoadedAfterStart').body.getText()),
@@ -6465,7 +6545,7 @@ describe('the own-post observer shares one Thread Memory owner', () => {
     // guard go; its fence is memoryWorkAllowed, its stop flag stopped, and it asserts memoryHolds.
     const renames: Array<[RegExp, string]> = [
       [/const queue = deliveryQueue, resolver = postHolds /, ''],
-      [/if \(!queue \|\| !threadMemory \|\| !resolver\) return/, 'if (!threadMemory || !postHolds) return'],
+      [/if \(!queue \|\| !threadMemory \|\| !resolver \|\| !threadMemoryWorkAllowed\(key\)\) return/, 'if (!threadMemory || !postHolds || !threadMemoryWorkAllowed(key)) return'],
       [/\bresolver\./g, 'postHolds.'], [/\bthreadMemoryWorkAllowed\b/g, 'memoryWorkAllowed'], [/\bshuttingDown\b/g, 'stopped'],
       [/\bdeliveryQueue\?\.unresolvedHolds\(key\) \?\? \[\]/g, 'queue.unresolvedHolds(key)'], [/\bdeliveryQueue\b/g, 'queue'],
     ]
@@ -7024,6 +7104,7 @@ describe('Thread Memory server lifecycle wiring', () => {
       stateDir: onlyCallProps('createDeliveryQueue').get('stateDir')!,
       queueJournalPath: 'key => join(STATE_DIR, \'queue\', `${key}.jsonl`)',
       onQueueJournalOpened: 'key => deliveryQueue?.journalOpened(key)',
+      canRun: 'threadMemoryEligible',
       appliedKeys: '() => personaConfig?.personas.map(persona => persona.key) ?? []',
       threadHybrid: 'key => (reloadController?.sharedChannels()?.threadView().threadHybridChannels(key).length ?? 0) > 0',
       created: 'key => reloadController?.sharedChannels()?.threadMemoryCreated(key) ?? false',
@@ -7151,7 +7232,7 @@ describe('Thread Memory server lifecycle wiring', () => {
   test('thread-view subscription and awaited activation follow the recovered choice adapter and precede membership, connections and bring-up', () => {
     const subscription = onlyCallOf('subscribeThreadView')
     // This closed list of calls starts no save in the listener: the owners schedule work.
-    expect(splitTopLevel(callArguments(SERVER_CODE, subscription))).toEqual(['() => { if (shuttingDown) return threadMemory?.published() for (const persona of personaConfig?.personas ?? []) { ownPostJoins?.onSharedStatePublished(persona.key) if (threadMemoryWorkAllowed(persona.key)) ownPostLookups?.kick(persona.key) } for (const key of deliveryQueue?.keys() ?? []) { if (getAppliedPersona(key)) void memoryHolds?.retryPending(key).catch(() => {}) } }'])
+    expect(splitTopLevel(callArguments(SERVER_CODE, subscription))).toEqual(['() => { if (shuttingDown) return threadMemory?.published() for (const persona of personaConfig?.personas.filter(isSupportedPersona) ?? []) { ownPostJoins?.onSharedStatePublished(persona.key) if (threadMemoryWorkAllowed(persona.key)) ownPostLookups?.kick(persona.key) } for (const key of deliveryQueue?.keys() ?? []) { if (getAppliedPersona(key)) void memoryHolds?.retryPending(key).catch(() => {}) } }'])
     expect(callsOf('ownPostJoins\\?\\.onSharedStatePublished')).toHaveLength(1)
     expect(SERVER_CODE.slice(0, subscription).endsWith('reload.sharedChannels()!.')).toBe(true)
     const activation = onlyCallOf('threadMemory\\.activate')
@@ -7170,7 +7251,7 @@ describe('Thread Memory server lifecycle wiring', () => {
   test('later bring-up loads the key and every teardown forget runs through the isolation helper', () => {
     const props = onlyCallProps('createPersonaLifecycle')
     // Recovery, then the Post Hold release and, after it, k8's bring-up resolution, both detached.
-    expect(props.get('loadThreadMemory')).toBe(`async key => { await threadMemory?.loadKey(key) if (!shuttingDown && deliveryQueue && threadMemory) { ${recovery}(key, deliveryQueue, threadMemory) void postHolds?.releaseUntracked(key).then(() => { if (threadMemoryWorkAllowed(key)) return memoryHolds?.resolve(key, 'recovered') }).catch(() => {}) ownPostLookups?.kick(key) } }`)
+    expect(props.get('loadThreadMemory')).toBe(`async key => { if (!threadMemoryWorkAllowed(key)) return await threadMemory?.loadKey(key) if (threadMemoryWorkAllowed(key) && deliveryQueue && threadMemory) { ${recovery}(key, deliveryQueue, threadMemory) void postHolds?.releaseUntracked(key).then(() => { if (threadMemoryWorkAllowed(key)) return memoryHolds?.resolve(key, 'recovered') }).catch(() => {}) ownPostLookups?.kick(key) } }`)
     expect(importSource(SERVER_CODE, 'forgetPersonaState')).toBe('./persona-lifecycle.ts')
     const args = splitTopLevel(onlyCallArguments(props.get('routing')!, 'forgetPersonaState'))
     expect(args[0]).toBe('key')
@@ -7201,7 +7282,7 @@ describe('Thread Memory server lifecycle wiring', () => {
     const activation = onlyCallOf('threadMemory\\.activate')
     const membership = onlyCallOf('createChannelMembership')
     expect(SERVER_CODE.slice(activation, membership).replace(/\s+/g, ' ').trim()).toBe(
-      `threadMemory.activate() if (shuttingDown) return for (const persona of personaConfig.personas) ownPostLookups?.journalRead(persona.key) for (const key of deliveryQueue.keys()) ${START_RECOVERY_STEP}(key) queueStartRecovered = true for (const persona of personaConfig.personas) ownPostLookups?.kick(persona.key) channelMembership =`,
+      `threadMemory.activate() if (shuttingDown) return for (const persona of personaConfig.personas.filter(isSupportedPersona)) ownPostLookups?.journalRead(persona.key) for (const key of deliveryQueue.keys()) ${START_RECOVERY_STEP}(key) queueStartRecovered = true for (const persona of personaConfig.personas.filter(isSupportedPersona)) ownPostLookups?.kick(persona.key) channelMembership =`,
     )
     const stepCalls = indicesOf(new RegExp(`(?<!function\\s+)\\b${START_RECOVERY_STEP}\\s*\\(`, 'g'), SERVER_CODE)
     expect(stepCalls).toHaveLength(2)
@@ -8126,14 +8207,18 @@ describe('Memory Hold server wiring', () => {
   })
 
   test('bring-up releases the key\'s Post Holds after its recovery, then resolves its Memory Holds, detached and fenced', async () => {
-    const load = onlyCallProps('createPersonaLifecycle').get('loadThreadMemory')!, key = THREAD_PERSONAS.primary
+    // Preserve newlines: flattening a bare return changes the callback's meaning.
+    const tree = ts.createSourceFile('binding.ts', `(${onlyCallArguments(SERVER_CODE, 'createPersonaLifecycle')})`, ts.ScriptTarget.Latest, true)
+    const props = ((tree.statements[0] as ts.ExpressionStatement).expression as ts.ParenthesizedExpression).expression as ts.ObjectLiteralExpression
+    const load = (props.properties.find(p => p.name?.getText(tree) === 'loadThreadMemory') as ts.PropertyAssignment).initializer.getText(tree), key = THREAD_PERSONAS.primary
     const run = async (release: () => Promise<void>, allowed: boolean) => {
       const calls: unknown[][] = []
+      let live = true
       const bringUp = expression<(key: string) => Promise<void>>(load, {
-        shuttingDown: false, deliveryQueue: {}, threadMemoryWorkAllowed: () => allowed,
+        shuttingDown: false, deliveryQueue: {}, threadMemoryWorkAllowed: () => live,
         threadMemory: { loadKey: async (k: string) => { calls.push(['load', k]) } },
         recoverQueuedJoins: (k: string) => { calls.push(['recover', k]) },
-        postHolds: { releaseUntracked: (k: string) => { calls.push(['release', k]); return release() } },
+        postHolds: { releaseUntracked: (k: string) => { calls.push(['release', k]); live = allowed; return release() } },
         memoryHolds: { resolve: (...args: unknown[]) => { calls.push(['resolve', ...args]); return Promise.resolve('resolved') } },
         ownPostLookups: { kick: (k: string) => { calls.push(['kick', k]) } },
       })
@@ -8312,9 +8397,11 @@ describe('Memory Hold server wiring', () => {
 
   test('hold clock advancement follows queue replay and precedes resolution, maintenance and intake', () => {
     const started = onlyCallOf('deliveryQueue\\.start'), created = onlyCallOf('createMemoryHoldResolver')
-    expect(SERVER_CODE.slice(started, created).replace(/\s+/g, ' ').trim()).toBe(
-      'deliveryQueue.start() if (shuttingDown) return for (const key of deliveryQueue.keys()) for (const hold of deliveryQueue.unresolvedHolds(key)) threadMemory.advancePast(key, hold.arrived_at) memoryHolds =',
+    const maintenance = onlyCallOf('installTestTimerOverrides')
+    expect(SERVER_CODE.slice(started, maintenance).replace(/\s+/g, ' ').trim()).toBe(
+      'deliveryQueue.start() if (shuttingDown) return for (const key of deliveryQueue.keys()) if (threadMemoryWorkAllowed(key)) { for (const hold of deliveryQueue.unresolvedHolds(key)) threadMemory.advancePast(key, hold.arrived_at) } const testTimers =',
     )
+    expect(created).toBeLessThan(started)
     expect(created).toBeLessThan(onlyCallOf('deliveryQueue\\.startMaintenance'))
     expect(created).toBeLessThan(onlyCallOf('createPersonaConnectionManager'))
     expect(created).toBeLessThan(startResolution(SERVER_CODE).bringUpAt)
@@ -8328,7 +8415,7 @@ describe('Memory Hold server wiring', () => {
     for (const shuttingDown of [false, true]) {
       const publish = expression<() => void>(subscription, {
         shuttingDown, threadMemory: { published: () => calls.push(['published']) },
-        personaConfig: { personas: keys.map(key => ({ key })) },
+        personaConfig: { personas: keys.map(key => ({ key, agentStatus: 'supported' })) },
         ownPostJoins: { onSharedStatePublished: (key: string) => calls.push(['own-post', key]) },
         ownPostLookups: { kick: (key: string) => calls.push(['lookup', key]) },
         threadMemoryWorkAllowed: () => true,
@@ -8366,7 +8453,7 @@ describe('Memory Hold server wiring', () => {
     let readings = 0
     const step = expression<(key: string, loadingTurn?: boolean) => void>(`(() => { ${serverFunction(START_RECOVERY_STEP)}\nreturn ${START_RECOVERY_STEP} })()`, {
       deliveryQueue: { compact: async (key: string, current: () => boolean) => { calls.push(['compact', key, current()]) } },
-      threadMemory: {}, threadMemoryWorkAllowed: () => options.fence === undefined || (options.fence === 'closed for k8' && readings++ > 0),
+      threadMemory: {}, threadMemoryWorkAllowed: () => options.fence === undefined || (options.fence === 'closed for k8' && readings++ !== 1),
       recoverQueuedJoins: (key: string) => { calls.push(['recover', key]); if (options.recoveryThrows) throw new Error('fixture recovery failed') },
       postHolds: { releaseUntracked: (key: string) => { calls.push(['release', key]); return released.promise } },
       memoryHolds: { resolve: async (...args: unknown[]) => { calls.push(['resolve', ...args]); return options.answer ?? 'resolved' } },
@@ -8410,7 +8497,7 @@ describe('Memory Hold server wiring', () => {
       released.resolve(); await createFakeClock().flush()
       // A failed join recovery compacts the released key itself; a fence closed when k8 would be
       // asked compacts nothing, even when it has reopened by the check (no start resolution was made).
-      expect(calls).toEqual([['recover', key], ['release', key], ...Array.from({ length: compactions }, () => ['compact', key, true])])
+      expect(calls).toEqual('fence' in options && options.fence === 'closed' ? [] : [['recover', key], ['release', key], ...Array.from({ length: compactions }, () => ['compact', key, true])])
     }
   })
 
@@ -8787,7 +8874,7 @@ describe('shared-state reporting production wiring', () => {
       let shuttingDown = false, personaConfig, unsubscribeSharedStateReporting;
       ${registration}
       return {
-        configure(keys) { personaConfig = { personas: keys.map(key => ({ key })) }; },
+        configure(keys) { personaConfig = { personas: keys.map(key => ({ key, agentStatus: 'supported' })) }; },
         shutdown() { shuttingDown = true; },
         unsubscribe: unsubscribeSharedStateReporting,
       };
@@ -8853,7 +8940,7 @@ describe('shared-state reporting production wiring', () => {
     expect(index).toBeGreaterThan(0)
     const calls: unknown[][] = [], keys = [THREAD_PERSONAS.primary, THREAD_PERSONAS.secondary]
     expression<() => void>(`() => { ${statements.slice(index, index + 3).join('\n')} }`, {
-      personaConfig: { personas: keys.map(key => ({ key })) },
+      personaConfig: { personas: keys.map(key => ({ key, agentStatus: 'supported' })) },
       reload: { repairActivated: () => activated },
       sharedStateReporting: {
         repairActivated: (received: string[]) => calls.push(['repair', received]),
@@ -8925,4 +9012,23 @@ test('only sharedAppliedConfig grants the validated replacement destination-rese
   const body = callback.code.slice(start, callback.code.indexOf('export function', start + 1))
   expect(body).toContain('resetDestination: persona => resetDestination(state, persona, deps.realpath)')
   expect(callback.at).toBeGreaterThan(start)
+})
+
+
+test('start resolves eligibility before durable recovery and gates input-hold load and clears', () => {
+  const resolve = onlyCallOf('reload\\.resolveStart'), eligible = onlyCallOf('setPersonaEligibilityQuery')
+  expect(resolve).toBeLessThan(eligible)
+  for (const call of ['threadMemory\\.readAtStart', 'threadMemorySeal\\.loadAtStart', 'deliveryQueue\\.start']) expect(eligible).toBeLessThan(onlyCallOf(call))
+  expect(onlyCallProps('createDeliveryQueue').get('canMaintain')).toBe('threadMemoryWorkAllowed')
+  const tree = ts.createSourceFile('server.ts', SERVER_CODE, ts.ScriptTarget.Latest, true)
+  const holders: ts.VariableDeclaration[] = []
+  const visit = (node: ts.Node): void => { if (ts.isVariableDeclaration(node) && node.name.getText(tree) === 'loadInputHold') holders.push(node); ts.forEachChild(node, visit) }
+  visit(tree)
+  expect(holders).toHaveLength(1)
+  const body = ((holders[0]!.initializer as ts.ArrowFunction).body as ts.Block).statements
+  expect(body[0]!.getText(tree)).toBe('if (!getAppliedPersona(key) || loadedInputKeys.has(key)) return')
+  const remaining = body.slice(1).map(n => n.getText(tree)).join('\n')
+  expect(remaining).toContain('inputHolds.load(key)')
+  expect(remaining).toContain('inputHolds.clear(key, loaded.record.revision)')
+  expect(remaining).toContain('clearDeliveredInputHold(deliveryQueue!, inputHolds, key)')
 })

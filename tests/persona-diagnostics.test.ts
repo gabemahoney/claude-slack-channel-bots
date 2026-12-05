@@ -3,6 +3,12 @@ import { channelDeliverySetCause, deliveryIdentity, formatPersonaDiagnostic, NO_
 import { threadMemoryLoadAtApplyFailedLine } from '../src/persona-lifecycle.ts'
 import { assertNoLeak, LEAK_SENTINEL, REDACTED_SENTINEL_TAIL, sentinelInMessage } from './test-helpers/credentials.ts'
 import { injectedInput, slackInput } from './test-helpers/delivery-queue.ts'
+import { PERSONA_AGENT_REFUSED, personaAgentRefusedLogLine } from '../src/persona-diagnostics.ts'
+
+test('the Refused Bot class and log wrapper have one literal pin', () => {
+  expect(PERSONA_AGENT_REFUSED).toBe('persona-agent-refused')
+  expect(personaAgentRefusedLogLine('safe refusal')).toBe('[slack] persona-agent-refused: safe refusal')
+})
 
 describe('open channel and delivery choice diagnostics', () => {
   test('pins the first-heard class and complete cause', () => {

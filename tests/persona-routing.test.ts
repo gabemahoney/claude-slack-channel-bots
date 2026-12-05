@@ -1,3 +1,5 @@
+import { refusedPersona } from './test-helpers/persona-config.ts'
+import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { _assignFixture, fixtureThreadHybridSince } from './test-helpers/shared-channels.ts'
 /** Durable intake of Slack messages and reactions, and of other personas' react-tool reactions: decision wiring, persona isolation, ack boundary and immutable preparation. */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
@@ -64,7 +66,7 @@ function harness(opts: Parameters<typeof makeRoutingHarness>[2] = {}) {
 // Actual shared projection plus explicit current positives for the low-level
 // queue tests. Neither the selector nor the intake algorithm is replaced.
 function selectionInputs(config: ReturnType<typeof makeMultiPersonaConfig>, channels: string[]) {
-  const input = { ...config, personas: config.personas.map(({ key, index, ...p }) => p) }
+  const input = { ...config, personas: config.personas.map(({ key, index, agentStatus, refusal, ...p }) => p) }
   const store = createChannelDeliveryStore(makeSharedAuthority(dir, input))
   return { getChannelDelivery: () => store, membership: observedMembership(Object.fromEntries(config.personas.map(p => [p.key, channels]))) }
 }
@@ -1127,7 +1129,9 @@ test.each(['strict', 'open'] as const)('%s staged restoration holds thread-depen
     assertNoLeak({ logs, captured: run.captured() })
     // Owned restoration is reviewed on the next start; it is never activated
     // by the running owner's ordinary detection tick.
-    await preparation.stop(); await run.stop()
+    // The recovery warning below requires an actual unclean stop. A refused
+    // review start now leaves durable state untouched and cannot dirty a seal.
+    await preparation.stop(); await run.crash()
     const review = await h.start({ threadMemory: {} })
     expect(review.outcome.kind).toBe('refused')
     expect(h.pendingExists()).toBe(true)
@@ -3012,13 +3016,25 @@ describe('reaction intake', () => {
   const full = (rs: QueueRecord[]) => rs.filter(r => r.kind === 'accepted' && !('compact' in r))
   const subject = (h: RoutingHarness, name = 'alpha') => ({ key: keyOf(h, name), name: h.p(name).persona.name })
   function withAlpha(h: RoutingHarness, edit: (p: Persona) => Persona): void {
-    h.config = { ...h.config!, personas: h.config!.personas.map(p => p.name === 'alpha' ? edit(p) : p) }
+    h.config = { ...h.config!, personas: h.config!.personas.map(p => p.name === 'alpha' ? edit(requireSupportedPersona(p)) : p) }
   }
   const noticesOff = (h: RoutingHarness) => { withAlpha(h, p => ({ ...p, reaction_notices: false })) }
   function expectNoWork(h: RoutingHarness): void {
     for (const p of h.all) { expect(records(h, p.persona.name)).toEqual([]); expect(p.stub.callLog).toEqual([]) }
     expect(h.received).toEqual([])
   }
+
+  test('refused message and reaction intake leave queues untouched while the healthy peer accepts', async () => {
+    const h = rh()
+    h.config = { ...h.config!, personas: h.config!.personas.map(p => p.name === 'alpha' ? refusedPersona(requireSupportedPersona(p)) : p) }
+    await h.receive(makeChannelMessage({ channel: CA }), ['alpha'])
+    await h.receiveReaction(reaction(), 'alpha')
+    expect(records(h)).toEqual([])
+    expect(h.p('alpha').stub.callLog).toEqual([])
+    await h.receive(makeChannelMessage({ channel: CB }), ['beta'])
+    expect(full(records(h, 'beta'))).toHaveLength(1)
+    expect(records(h)).toEqual([])
+  })
 
   test.each([
     { type: 'reaction_added', change: 'added', reactor: { user: HUMAN }, id: HUMAN, lookups: USER_LOOKUPS },

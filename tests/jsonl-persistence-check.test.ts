@@ -1,3 +1,4 @@
+import { refusedPersona } from './test-helpers/persona-config.ts'
 /** Configured storage persistence and AD transcript-reference diagnostics.
  * Paths, archives and homes are confined to each test's temporary directory. */
 import { describe, test, expect, afterEach, beforeEach, spyOn } from 'bun:test'
@@ -106,6 +107,14 @@ const fixture = (content: string): (() => string) => () => content
 // ---------------------------------------------------------------------------
 
 describe('resolveJsonlRoots', () => {
+  test('refused roots are excluded, and all-refused has no empty-config HOME fallback', () => {
+    const supported = makeMultiPersonaConfig([{ name: 'alpha', claude_config_dir: join(home, 'alpha') }, { name: 'beta', claude_config_dir: join(home, 'beta') }], home)
+    const config: PersonaConfig = { ...supported, personas: [refusedPersona(supported.personas[0]!), supported.personas[1]!] }
+    expect(resolveJsonlRoots(config, home)).toEqual([join(home, 'beta')])
+    config.personas[1] = refusedPersona(supported.personas[1]!)
+    expect(resolveJsonlRoots(config, home)).toEqual([])
+  })
+
   test('personas inheriting one top-level claude_config_dir dedup to one root', () => {
     const config = makeMultiPersonaConfig([{}, {}], makeTempDir(), { claude_config_dir: '/home/user/.claude-corp' })
     expect(resolveJsonlRoots(config, home)).toEqual(['/home/user/.claude-corp'])

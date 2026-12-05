@@ -1,3 +1,5 @@
+import { refusedPersona } from './test-helpers/persona-config.ts'
+import { isSupportedPersona } from '../src/config.ts'
 /**
  * persona-bringup.test.ts — The per-persona start procedure as
  * the server runs it, and the per-persona flush of held notices.
@@ -522,7 +524,7 @@ describe('held notices flush per persona when it is up', () => {
     const h = makeHarness({ slack: { b: { authTest: [{ kind: 'network' }] } } })
     const notifierLines: string[] = []
     const notifier = createPersonaNotifier({
-      getPersona: (key) => cfg.personas.find((p) => p.key === key),
+      getPersona: (key) => cfg.personas.filter(isSupportedPersona).find((p) => p.key === key),
       clientFor: createPersonaClientLookup(h.conn.manager, () => cfg),
       getPersonaConfig: () => cfg,
       isDryRun: () => false,
@@ -577,7 +579,7 @@ describe('end to end: A\'s connection trouble makes no agent-director call', () 
     const h = makeHarness()
     const clientFor = createPersonaClientLookup(h.conn.manager, () => cfg)
     const notifier: PersonaNotifier = createPersonaNotifier({
-      getPersona: (key) => cfg.personas.find((p) => p.key === key),
+      getPersona: (key) => cfg.personas.filter(isSupportedPersona).find((p) => p.key === key),
       clientFor,
       getPersonaConfig: () => cfg,
       isDryRun: () => false,
@@ -592,7 +594,7 @@ describe('end to end: A\'s connection trouble makes no agent-director call', () 
         receiveReaction: async (_event, ack) => ack(),
       },
       clientFor,
-      getPersona: (k) => cfg.personas.find((p) => p.key === k),
+      getPersona: (k) => cfg.personas.filter(isSupportedPersona).find((p) => p.key === k),
       log: (line) => void consoleLines.push(line),
     })
     h.conn.onStatus = composePersonaStatusListeners(
@@ -860,7 +862,7 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
     const h = makeConfigDirHarness()
     const clientFor = createPersonaClientLookup(h.conn.manager, () => cfg)
     const notifier = createPersonaNotifier({
-      getPersona: (key) => cfg.personas.find((p) => p.key === key),
+      getPersona: (key) => cfg.personas.filter(isSupportedPersona).find((p) => p.key === key),
       clientFor,
       getPersonaConfig: () => cfg,
       isDryRun: () => false,
@@ -875,7 +877,7 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
         receiveReaction: async (_event, ack) => ack(),
       },
       clientFor,
-      getPersona: (k) => cfg.personas.find((p) => p.key === k),
+      getPersona: (k) => cfg.personas.filter(isSupportedPersona).find((p) => p.key === k),
       log: (line) => void consoleLines.push(line),
     })
     h.conn.onStatus = composePersonaStatusListeners(
@@ -1635,4 +1637,17 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
     expect(h.conn.clock.pendingCount()).toBe(0)
     assertNoLeak(h.captured({ leftUp }))
   })
+})
+
+
+test('initial refusal skips credentials, directory checks, Slack and launch while the peer starts', async () => {
+  const h = makeHarness({ appliedPersonas: () => cfg.personas })
+  cfg.personas[0] = refusedPersona(a)
+  h.forbidReads.add(a.key)
+  await h.startPass()
+  expect(h.reads.get(a.key) ?? 0).toBe(0)
+  expect(h.order.filter(step => step.endsWith(`:${a.key}`))).toEqual([])
+  expect(h.conn.slack.persona(a.key).callLog).toEqual([])
+  expect(h.launches.map(record => record.key)).toEqual([b.key])
+  assertNoLeak(h.captured())
 })

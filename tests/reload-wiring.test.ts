@@ -234,7 +234,7 @@ describe('server.ts wires the reload detection tick', () => {
   // alone by startTimeConfig).
   test('the controller\'s onApplySettled reclaims every applied key\'s claimed work through the one preparation the teardown forgets and the engines\' prepare is gated on, and only the start recovers every journal', () => {
     const settled = (controllerProps().get('onApplySettled') ?? '').replace(/\s+/g, ' ')
-    const reclaim = settled.match(/^\(?(\w+)\)? => deliveryPreparation\?\.reclaim\(\1\.personas\.map\(\(?(\w+)\)? => \2\.key\)\)$/)
+    const reclaim = settled.match(/^\(\w+, (\w+)\) => deliveryPreparation\?\.reclaim\(\1\)$/)
     expect(reclaim).not.toBeNull()
     expect(startTimeConfig()).toMatch(/^\w+$/)
     // The one preparation: declared once at module scope and built once, in main().
@@ -460,7 +460,7 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
       // queued joins, releases its untracked Post Holds and, once that
       // settles, starts detached Memory Hold resolution before connecting,
       // only while running with both holders.
-      ['loadThreadMemory', "async key => { await threadMemory?.loadKey(key) if (!shuttingDown && deliveryQueue && threadMemory) { recoverQueuedJoins(key, deliveryQueue, threadMemory) void postHolds?.releaseUntracked(key).then(() => { if (threadMemoryWorkAllowed(key)) return memoryHolds?.resolve(key, 'recovered') }).catch(() => {}) ownPostLookups?.kick(key) } }"],
+      ['loadThreadMemory', "async key => { if (!threadMemoryWorkAllowed(key)) return await threadMemory?.loadKey(key) if (threadMemoryWorkAllowed(key) && deliveryQueue && threadMemory) { recoverQueuedJoins(key, deliveryQueue, threadMemory) void postHolds?.releaseUntracked(key).then(() => { if (threadMemoryWorkAllowed(key)) return memoryHolds?.resolve(key, 'recovered') }).catch(() => {}) ownPostLookups?.kick(key) } }"],
       ['destinations', constOf('createPersonaDestinations')],
       ['destinationHold', constOf('createPersonaDestinationHold')],
       ['notifier', notifier],
@@ -883,10 +883,10 @@ describe('in-place consumers read the applied config onApplied swaps, at call ti
     const [bodyStart, bodyEnd] = balancedAfter(SERVER_CODE, paramsEnd, '{', '}')
     const body = SERVER_CODE.slice(bodyStart, bodyEnd).replace(/\s+/g, ' ').trim()
     const find = body.match(
-      new RegExp(`^return ${loadedConfigName(SERVER_CODE)} ?\\?\\. ?personas ?\\. ?find ?\\( ?\\(? ?(\\w+) ?\\)? ?=> ?\\1 ?\\. ?key ?=== ?(\\w+) ?\\) ?;?$`),
+      new RegExp(`^const (\\w+) = ${loadedConfigName(SERVER_CODE)}\\?\\.personas\\.find\\(\\((\\w+)\\) => \\2\\.key === (\\w+)\\) return \\1 && isSupportedPersona\\(\\1\\) \\? \\1 : undefined$`),
     )
     expect(find).not.toBeNull()
-    expect(find![2]).toBe(key![1])
+    expect(find![3]).toBe(key![1])
   })
 
   // The event router's, the permission poller's and the destination hold's

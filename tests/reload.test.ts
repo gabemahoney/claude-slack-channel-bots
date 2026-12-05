@@ -1,3 +1,5 @@
+import { readAppliedPersonaConfig } from '../src/reload.ts'
+import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { reviewLedger, reviewOutcomeLine, RELOAD_REVIEW_OUTCOME } from '../src/reload-review.ts'
 import { applicationState, withIndependentDestination } from './test-helpers/shared-channels.ts'
 import { queueRetentionClause, RECOVERY_PRESERVATION } from '../src/reload-preview-clauses.ts'
@@ -3615,7 +3617,7 @@ describe('confirmation and apply', () => {
     ])
     // The old half is the previous declaration, the new half the applied one.
     expect(seen!.destructiveOld[0]).toBe(seen!.previous.personas[0]!)
-    expect(seen!.destructiveNew[0]).toBe(seen!.applied.personas[0]!)
+    expect(seen!.destructiveNew[0]).toBe(requireSupportedPersona(seen!.applied.personas[0]))
     expect(seen!.destructiveNew[0]!.working_directory).not.toBe(seen!.destructiveOld[0]!.working_directory)
     expect(seen!.credentialsBroken[0]!.change.credentialsBroken).toBe(true)
     expectNoPostNoLeak(run)
@@ -4293,30 +4295,55 @@ async function expectInvalidCandidateStaysClean(
 }
 
 describe('agent_delivery at the startup and pending-change consumers', () => {
-  test('startup refuses the whole file for a rejected declaration beside a valid Bot without echoing it', async () => {
+  test('startup keeps a rejected declaration configured and brings up only its healthy peer', async () => {
     const [alpha, bravo] = materialized('alpha', 'bravo')
-    const rejected = fakeToken(BOT_TOKEN_PREFIX, 'agent-delivery-start')
-    const detail = `personas[1] ${renderPersonaRef('bravo', h.key('bravo'))}: ${buildAgentDeliveryInvalidReason()}`
-    const run = await expectStartRefused('config', {
+    const rejected = 'unsupported-delivery'
+    h.writeConfig({
       personas: [{ ...alpha!, agent_delivery: 'typed' }, { ...bravo!, agent_delivery: rejected }],
-    }, detail, [alpha!.credentials_file, bravo!.credentials_file])
+    })
+    const run = await h.start()
+    expect(run.outcome).toMatchObject({ kind: 'applied', source: 'config' })
+    expect(run.controller.applied()!.config.personas.map(p => p.agentStatus)).toEqual(['supported', 'refused'])
+    expect(broughtUp(run)).toEqual(keysOf('alpha'))
+    expect(run.lifecycle.keys('launch')).toEqual(keysOf('alpha'))
+    expect(JSON.stringify(run.controller.applied()!.config)).not.toContain(rejected)
     expectNoPostNoLeak(run)
   })
 
-  test('an INVALID declaration beside a valid edit applies neither Bot, even when confirmed, and unchanged ticks stay silent', async () => {
+  test('a pending refused declaration is valid input, leaves applied work untouched, and probes only supported credentials', async () => {
     const { run, personas: [alpha, bravo], recordBytes } = await running(['alpha', 'bravo'])
     const rejected = fakeToken(APP_TOKEN_PREFIX, 'agent-delivery-pending')
-    const detail = `personas[1] ${renderPersonaRef('bravo', h.key('bravo'))}: ${buildAgentDeliveryInvalidReason()}`
-    await expectHeldInvalidAppliesNothing(run, recordBytes, {
-      personas: [{ ...alpha!, agent_delivery: 'busy_send' }, { ...bravo!, agent_delivery: rejected }],
-    }, loaderError(h.paths.config, detail), 'strict', [h.paths.config, alpha!.credentials_file, bravo!.credentials_file])
-    expect(run.previewEmissionCount()).toBe(0)
-    expect(run.invalidLines()).toEqual([
-      invalidLogged(loaderError(h.paths.config, detail)),
-      confirmedInvalidLogged(loaderError(h.paths.config, detail)),
-      invalidLogged(loaderError(h.paths.config, detail)),
-    ])
-    assertNoLeak({ ...run.captured(), server: h.serverSideFiles(h.paths.config, alpha!.credentials_file, bravo!.credentials_file) })
+    const cp = run.checkpoint()
+    const reads = run.tickCredentialsReads.length
+    h.writeConfig({ personas: [alpha!, { ...bravo!, agent_delivery: rejected }] })
+    await run.ticks.tick()
+    expect(run.invalidLines()).toEqual([])
+    expect(run.previewEmissionCount()).toBe(1)
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(applicationState(h.readRecord()!)).toEqual(applicationState(recordBytes))
+    expect(run.lastPreviewText()).toEqual(h.pendingLines())
+    expect(JSON.stringify(run.lastPreviewText())).not.toContain(rejected)
+    const unchanged = run.checkpoint()
+    await run.ticks.ticks(5)
+    expect(run.since(unchanged)).toEqual(NO_RUN_ACTIVITY)
+    expect(run.tickCredentialsReads.slice(reads)).toContain(alpha!.credentials_file)
+    expect(run.tickCredentialsReads.slice(reads)).not.toContain(bravo!.credentials_file)
+    expectNoPostNoLeak(run)
+  })
+
+  test('a bridge-written record missing delivery starts refused without falling back to edited config', async () => {
+    const [alpha, bravo] = materialized('alpha', 'bravo')
+    const { agent_delivery, ...historical } = bravo!
+    h.writeRecordBytes(JSON.stringify({ personas: [alpha!, historical] }))
+    h.writeConfig({ personas: [alpha!, { ...bravo!, agent_delivery: 'typed' }] })
+    const run = await h.start()
+    expect(run.outcome).toMatchObject({ kind: 'applied', source: 'record' })
+    const recorded = run.controller.applied()!.config
+    expect(recorded.personas.map(p => [p.key, p.agentStatus])).toEqual([[h.key('alpha'), 'supported'], [h.key('bravo'), 'refused']])
+    expect(recorded.personas[1]!.refusal?.reason).toBe('agent_delivery_missing')
+    expect(readAppliedPersonaConfig(h.paths.config, h.home).personas).toEqual(recorded.personas)
+    expect(broughtUp(run)).toEqual(keysOf('alpha'))
+    expect(run.lifecycle.keys('launch')).toEqual(keysOf('alpha'))
     expectNoPostNoLeak(run)
   })
 
@@ -4327,7 +4354,7 @@ describe('agent_delivery at the startup and pending-change consumers', () => {
     const run = await h.startDetecting()
     await run.ticks.tick()
     const before = applicationState(h.readRecord()!)
-    for (const [index, value] of (['typed', 'busy_send'] as const).entries()) {
+    for (const [index, value] of (['typed'] as const).entries()) {
       const cp = run.checkpoint()
       h.writeConfig({ channel_mode, personas: [alpha!, { ...bravo!, agent_delivery: value }] })
       await run.ticks.tick()

@@ -131,6 +131,9 @@ import {
   type RecoveryHarness,
 } from './test-helpers/recovery-harness.ts'
 import { UPGRADE_FORMS } from './test-helpers/upgrade-forms.ts'
+import { refusedPersona } from './test-helpers/persona-config.ts'
+import { reportRefusedPersonas } from '../src/persona-start.ts'
+import { PERSONA_AGENT_REFUSED, personaAgentRefusedLogLine } from '../src/persona-diagnostics.ts'
 
 /** The module under test, by absolute path, for the child to import. */
 const STARTUP_ERRORS_SRC = resolve(import.meta.dir, '..', 'src', 'startup-errors.ts')
@@ -248,6 +251,28 @@ function recorderInto(dir: string): (classLabel: string, message: string) => voi
 function cliRecorderInto(dir: string): (classLabel: string, message: string) => void {
   return (classLabel, message) => recordStartupError(classLabel, message, undefined, { logDir: dir, omitStderr: true })
 }
+
+test('each process start reports every Refused Bot once through the real startup-errors writer, with no Slack post', () => {
+  const config = makeMultiPersonaConfig([{ name: 'missing' }, { name: 'invalid' }, { name: 'healthy' }], root)
+  const refused = [refusedPersona(config.personas[0]!), refusedPersona(config.personas[1]!, 'invalid')]
+  const personas = [...refused, config.personas[2]!]
+  const h = makeNotifierHarness(config)
+  const logs: string[] = []
+  try {
+    // The process-start API receives only the log and the real disk writer;
+    // no notifier or Web API is needed to report a refusal.
+    for (const starts of [1, 2]) {
+      reportRefusedPersonas(personas, line => logs.push(line), cliRecorderInto(logDir))
+      expect(logs).toEqual(Array.from({ length: starts }, () => refused.map(p => personaAgentRefusedLogLine(p.refusal.message))).flat())
+      expect(readStartupEntries(logDir)).toEqual(Array.from({ length: starts }, () => refused.map(p => ({ classLabel: PERSONA_AGENT_REFUSED, text: oneLine(p.refusal.message) }))).flat())
+      const lines = linesOf(readFileSync(join(logDir, LOG_NAME), 'utf8'))
+      expect(lines).toHaveLength(starts * refused.length)
+      for (const line of lines) expect(line).toMatch(/^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\] /)
+      expect(Object.values(h.allPosts()).flat()).toHaveLength(0)
+    }
+    assertNoLeak({ logs, file: writtenFile(join(logDir, LOG_NAME)) })
+  } finally { h.cleanup() }
+})
 
 /** `text` as `recordStartupError` writes it: each line break a space. */
 function oneLine(text: string): string {
