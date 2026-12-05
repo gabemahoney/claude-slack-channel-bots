@@ -444,6 +444,8 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
     // The same per-persona queue as restarts and bring-up retries (test above).
     const expected = new Map<string, string>([
       ['serialize', `${constOf('createPersonaSerializer')}.run`],
+      ['incarnationFor', 'key => channelDeliveryStore?.authority.incarnation(key)'],
+      ['suspendService', 'key => { deliveryLifecycle?.clearDeferred(key) cancelRestartTimer(key) retryTimers.stop(key, UNAVAILABLE_RETRY_STOP_NOT_UP) }'],
       // The server's own instances, whose states, held tokens and live
       // connections the credentials change and the recovery act on
       // (`state`, `changeCredentials`; `reconnectCredentials`,
@@ -506,6 +508,10 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
     ]
     expect([...props.keys()].sort()).toEqual([...expected.keys(), ...shaped].sort())
     for (const [dep, value] of expected) expect([dep, props.get(dep)]).toEqual([dep, value])
+    const bringUpProps = onlyCallProps('createPersonaBringUpController')
+    expect(bringUpProps.get('incarnationFor')).toBe(props.get('incarnationFor'))
+    expect(bringUpProps.get('isShuttingDown')).toBe(props.get('isShuttingDown'))
+    expect(importSource(SERVER_CODE, 'UNAVAILABLE_RETRY_STOP_NOT_UP')).toBe('./unavailable-retry.ts')
 
     // The imported production functions, each from its own module and not
     // shadowed by a local declaration of the same name.

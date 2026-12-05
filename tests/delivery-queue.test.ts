@@ -18,7 +18,7 @@ import { makeThreadMemoryHarness, THREAD_CHANNELS, THREAD_ROOTS, THREAD_STAMP, T
 import { recoverQueuedJoins } from '../src/thread-join-recovery.ts'
 import { createMemoryHoldResolver } from '../src/memory-holds.ts'
 import { createDeliveryQueue as createMainDeliveryQueue, isQueueRecord as isMainQueueRecord } from './fixtures/main-delivery-queue/delivery-queue.ts'
-import type { QueueAcceptDecision } from '../src/delivery-queue.ts'
+import { QueueAppendCancelled, type QueueAcceptDecision } from '../src/delivery-queue.ts'
 
 let dir: string
 let queues: DeliveryQueue[]
@@ -65,10 +65,12 @@ test.each(['valid', 'torn'] as const)('startup preserves a refused %s journal wi
 })
 
 test('refused maintenance preserves journal bytes while injected custody and a healthy peer remain available', async () => {
-  const q = await open({ canMaintain: key => key !== 'alpha' })
+  let refused = false
+  const q = await open({ canMaintain: key => key !== 'alpha' || !refused })
   await q.accept('alpha', injectedInput({ text: 'kept' }))
   await q.append('alpha', fixedRecord(1, ['kept']))
   await q.append('alpha', deliveredRecord(1))
+  refused = true
   const before = fs.readFileSync(queuePath(dir))
   await q.compact('alpha')
   expect(fs.readFileSync(queuePath(dir))).toEqual(before)
@@ -82,6 +84,183 @@ test('refused maintenance preserves journal bytes while injected custody and a h
   await q.compact()
   expect(fs.readFileSync(queuePath(dir, 'beta'))).not.toEqual(peerBefore)
   expect(readQueue(dir).filter(r => r.kind === 'accepted')).toHaveLength(2)
+})
+
+describe('restored queue replay and preparation custody', () => {
+  test.each(['recovery-first', 'injection-first'] as const)('%s keeps the disk boundary through later acceptance and compaction', async order => {
+    seedQueue(dir, [1, 2].map(seq => acceptedRecord(seq, injectedInput({ text: `disk ${seq}`, ts: `${seq}.000000` }), 1000)))
+    const before = fs.readFileSync(queuePath(dir))
+    let eligible = false
+    const q = await open({ canMaintain: () => eligible })
+    expect(q.items('alpha')).toEqual([])
+    expect(fs.readFileSync(queuePath(dir))).toEqual(before)
+    if (order === 'recovery-first') {
+      eligible = true
+      expect(await q.loadForRecovery!('alpha', () => true)).toBe(2)
+    }
+    expect(await q.accept('alpha', injectedInput({ text: 'this run' }))).toMatchObject({ status: 'accepted', seq: 3 })
+    eligible = true
+    expect(await q.loadForRecovery!('alpha', () => true)).toBe(2)
+    await q.compact('alpha')
+    expect(await q.loadForRecovery!('alpha', () => true)).toBe(2)
+    expect(q.items('alpha').map(i => [i.accepted.seq, i.accepted.text])).toEqual([[1, 'disk 1'], [2, 'disk 2'], [3, 'this run']])
+    expect(q.items('alpha').every(i => i.fixed === undefined && !i.delivered)).toBe(true)
+    assertNoLeak(readQueue(dir))
+  })
+
+  test('an empty recovery publishes boundary zero without allocating a journal', async () => {
+    const q = await open()
+    expect(await q.loadForRecovery!('alpha', () => true)).toBe(0)
+    expect(fs.existsSync(queuePath(dir))).toBe(false)
+    await q.accept('alpha', injectedInput())
+    expect(await q.loadForRecovery!('alpha', () => true)).toBe(0)
+  })
+
+  test.each(['read', 'quarantine', 'repair'] as const)('%s failure preserves complete custody and the original replay boundary', async fault => {
+    seedQueue(dir, [acceptedRecord(1, injectedInput({ text: 'disk', ts: '1.000000' }), 1000), '{"v":99,"kind":"accepted","seq":9}\n'])
+    const before = fs.readFileSync(queuePath(dir))
+    let eligible = false, failing = true
+    const events: QueueEvent[] = []
+    const io = durableIo({ base: { ...fs,
+      readFileSync(path: fs.PathOrFileDescriptor, ...args: unknown[]) {
+        if (failing && fault === 'read' && String(path) === queuePath(dir)) throw new Error('EIO recovery read')
+        return (fs.readFileSync as Function)(path, ...args)
+      },
+      openSync(...args: Parameters<typeof fs.openSync>) {
+        if (failing && fault === 'repair' && String(args[0]).endsWith('.tmp')) throw new Error('EIO recovery repair')
+        return fs.openSync(...args)
+      },
+    } as typeof fs, before(step) {
+      if (failing && fault === 'quarantine' && step.op === 'fsync' && step.path.includes('.unreadable-')) throw new Error('EIO recovery quarantine')
+    } })
+    const q = await open({ fs: io.fs, canMaintain: () => eligible, onEvent: event => events.push(event) })
+    eligible = true
+    if (fault === 'repair') {
+      expect(await q.loadForRecovery!('alpha', () => true)).toBe(1)
+      expect(q.items('alpha').map(i => i.accepted.text)).toEqual(['disk'])
+      await expect(q.append('alpha', fixedRecord())).rejects.toThrow('EIO recovery repair')
+      expect(q.item('alpha', 1)!.fixed).toBeUndefined()
+    } else {
+      await expect(q.loadForRecovery!('alpha', () => true)).rejects.toThrow(`EIO recovery ${fault}`)
+      expect(q.items('alpha')).toEqual([])
+    }
+    expect(fs.readFileSync(queuePath(dir))).toEqual(before)
+    failing = false
+    expect(await q.loadForRecovery!('alpha', () => true)).toBe(1)
+    await q.append('alpha', fixedRecord(1, ['disk']))
+    await q.accept('alpha', injectedInput({ text: 'new' }))
+    await q.compact('alpha')
+    expect(await q.loadForRecovery!('alpha', () => true)).toBe(1)
+    expect(q.items('alpha').map(i => [i.accepted.seq, i.accepted.text])).toEqual([[1, 'disk'], [2, 'new']])
+    expect(readQueue(dir).filter(r => r.kind === 'fixed')).toEqual([fixedRecord(1, ['disk'])])
+    assertNoLeak([events, readQueue(dir)])
+  })
+
+  test.each(['eligibility-false', 'eligibility-throws', 'caller-false', 'caller-throws'] as const)('%s cancels before recovery or preparation enters the writer', async how => {
+    let eligible = false
+    const current = () => { if (how === 'caller-throws') throw new Error('ended caller'); return how !== 'caller-false' }
+    const q = await open({ canMaintain: () => {
+      if (how === 'eligibility-throws') throw new Error('no declaration')
+      return eligible
+    } })
+    await q.accept('alpha', injectedInput())
+    eligible = how.startsWith('caller')
+    const before = fs.readFileSync(queuePath(dir))
+    expect(await q.loadForRecovery!('alpha', current)).toBeUndefined()
+    await expect(q.append('alpha', fixedRecord(), current)).rejects.toBeInstanceOf(QueueAppendCancelled)
+    expect(fs.readFileSync(queuePath(dir))).toEqual(before)
+    expect(q.isWritable!('alpha')).toBe(true)
+    expect(q.item('alpha', 1)!.fixed).toBeUndefined()
+    expect(q.item('alpha', 1)!.delivered).toBe(false)
+  })
+
+  test('a queued preparation rechecks eligibility inside its serialized turn', async () => {
+    const gate = holdFirstSync(path => path === queuePath(dir), { armed: false })
+    let eligible = true
+    const events: QueueEvent[] = []
+    const q = await open({ fs: gate.io.fs, canMaintain: () => eligible, onEvent: event => events.push(event) })
+    await q.accept('alpha', injectedInput())
+    gate.state.armed = true
+    const accepting = q.accept('alpha', injectedInput({ text: 'later' }))
+    await gate.reached()
+    const fixing = q.append('alpha', fixedRecord()).then(() => null, error => error)
+    eligible = false
+    gate.gate.release()
+    expect((await accepting).status).toBe('accepted')
+    expect(await fixing).toBeInstanceOf(QueueAppendCancelled)
+    expect(readQueue(dir).map(r => r.kind)).toEqual(['accepted', 'accepted'])
+    expect(events.filter(e => e.type === 'append-failed')).toEqual([])
+    expect(q.isWritable!('alpha')).toBe(true)
+  })
+
+  test.each(['fixed', 'withdrawn'] as const)('%s cancellation after the held first-load await publishes no outcome or loaded callback', async kind => {
+    seedQueue(dir, [acceptedRecord(1, injectedInput({ ts: '1.000000' }), 1000), '{"v":99,"kind":"accepted","seq":9}\n'])
+    const gate = holdFirstSync(path => path.includes('.unreadable-'))
+    let eligible = false, alive = true
+    const loaded: string[] = [], events: QueueEvent[] = []
+    const q = await open({ fs: gate.io.fs, canMaintain: () => eligible, onLoadedAfterStart: key => { loaded.push(key) }, onEvent: event => events.push(event) })
+    const before = fs.readFileSync(queuePath(dir))
+    eligible = true
+    const record: QueueRecord = kind === 'fixed' ? fixedRecord() : { v: 1, kind: 'withdrawn', seq: 1, reason: 'server-post', at: 1000 }
+    const fixing = q.append('alpha', record, () => alive).then(() => null, error => error)
+    await gate.reached()
+    alive = false
+    gate.gate.release()
+    expect(await fixing).toBeInstanceOf(QueueAppendCancelled)
+    expect(q.item('alpha', 1)!.fixed).toBeUndefined()
+    expect(q.item('alpha', 1)!.withdrawn).toBeUndefined()
+    expect(q.item('alpha', 1)!.delivered).toBe(false)
+    expect(loaded).toEqual([])
+    expect(events.filter(e => e.type === 'append-failed')).toEqual([])
+    // The completed quarantine retained the replay, but cancellation stopped
+    // its required rewrite. That pending repair, not a storage-failed event,
+    // keeps writes unavailable until a current recovery finishes it.
+    expect(q.isWritable!('alpha')).toBe(false)
+    expect(fs.readFileSync(queuePath(dir))).toEqual(before)
+    expect(await q.loadForRecovery!('alpha', () => true)).toBe(1)
+    expect(q.isWritable!('alpha')).toBe(true)
+    expect(readQueue(dir).filter(r => r.kind === 'fixed' || r.kind === 'withdrawn')).toEqual([])
+  })
+
+  test('cancellation after rollback repairs accepted bytes without starting a fixed write', async () => {
+    let failing = false, alive = true
+    const gate = holdFirstSync(path => path === queuePath(dir), { armed: false })
+    const io = durableIo({ base: { ...gate.io.fs,
+      ftruncateSync(fd: number, length = 0) { if (failing) throw new Error('EIO rollback'); fs.ftruncateSync(fd, length) },
+    } as typeof fs, before(step) { if (failing && step.op === 'fsync' && fs.fstatSync(step.fd!).isFile()) throw new Error('EIO append') } })
+    const q = await open({ fs: io.fs })
+    await q.accept('alpha', injectedInput())
+    const before = fs.readFileSync(queuePath(dir))
+    failing = true
+    expect((await q.accept('alpha', injectedInput({ text: 'unaccepted' }))).status).toBe('failed')
+    failing = false
+    gate.state.armed = true
+    const fixing = q.append('alpha', fixedRecord(), () => alive).then(() => null, error => error)
+    await gate.reached()
+    alive = false
+    gate.gate.release()
+    expect(await fixing).toBeInstanceOf(QueueAppendCancelled)
+    expect(fs.readFileSync(queuePath(dir))).toEqual(before)
+    expect(q.item('alpha', 1)!.fixed).toBeUndefined()
+    await q.append('alpha', fixedRecord())
+    expect(q.item('alpha', 1)!.fixed).toEqual(fixedRecord())
+  })
+
+  test('an already-issued durable write publishes its actual result after eligibility ends', async () => {
+    let eligible = true
+    const gate = holdFirstSync(path => path === queuePath(dir), { armed: false })
+    const q = await open({ fs: gate.io.fs, canMaintain: () => eligible })
+    await q.accept('alpha', injectedInput())
+    gate.state.armed = true
+    const fixing = q.append('alpha', fixedRecord())
+    await gate.reached()
+    eligible = false
+    expect(q.item('alpha', 1)!.fixed).toBeUndefined()
+    gate.gate.release()
+    await fixing
+    expect(q.item('alpha', 1)!.fixed).toEqual(fixedRecord())
+    expect(readQueue(dir).filter(r => r.kind === 'fixed')).toEqual([fixedRecord()])
+  })
 })
 
 describe('b.6cg operator abandonment', () => {

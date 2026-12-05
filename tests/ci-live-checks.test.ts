@@ -4653,6 +4653,7 @@ describe('expected texts match the package', () => {
     expect(previewHeader(c)).toBe(`${PENDING_PREVIEW_TITLE} ${renderChangePlanCounts(counts)}.`)
     const plan: ValidChangePlan = {
       valid: true,
+      refused: [],
       added: sized(counts.added),
       removed: sized(counts.removed),
       destructive: sized(counts.destructive),
@@ -4787,7 +4788,7 @@ describe('expected texts match the package', () => {
     expect(invitedRecordedLine(C_NAME)).toBe(invitedInPlaceLine(C_NAME))
     expect(invitedRecordedLine(C_NAME)).toContain('permission_prompts changed: applied in place immediately')
     const plan: ValidChangePlan = {
-      valid: true, added: [], removed: [], destructive: [], inPlace: [], credentials: [], nextLaunch: [], unchanged: [], settings: [],
+      valid: true, refused: [], added: [], removed: [], destructive: [], inPlace: [], credentials: [], nextLaunch: [], unchanged: [], settings: [],
       noEffectiveChange: true, configDirsChanged: false,
     }
     expect([NO_EFFECTIVE_CHANGE_PREVIEW]).toEqual(renderPreviewLines(plan))

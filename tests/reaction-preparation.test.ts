@@ -118,7 +118,7 @@ interface Rig {
 interface Run { done: boolean; value?: ReactionPreparationDecision; promise: Promise<ReactionPreparationDecision> }
 
 /** Two personas with their own stubs; `alpha` receives unless a case says otherwise. */
-function rig(opts: { resolve?: (user: string) => Promise<string>; lookupTimeoutMs?: number; clientFor?: (key: string) => WebClient | undefined } = {}): Rig {
+function rig(opts: { resolve?: (user: string) => Promise<string>; lookupTimeoutMs?: number; clientFor?: (key: string) => WebClient | undefined; current?: () => boolean } = {}): Rig {
   const stubs = { alpha: makeStubSlack({ leakMarker: LEAK_SENTINEL }), beta: makeStubSlack({ leakMarker: LEAK_SENTINEL }) }
   const clock = createFakeClock()
   const resolved: Array<[string, string]> = []
@@ -130,6 +130,7 @@ function rig(opts: { resolve?: (user: string) => Promise<string>; lookupTimeoutM
     },
     clock,
     lookupTimeoutMs: opts.lookupTimeoutMs ?? NAME_LOOKUP_TIMEOUT_MS,
+    current: opts.current,
   }
   return {
     stubs, clock, resolved,
@@ -155,6 +156,48 @@ function held<T>() {
 }
 
 describe('lookupReactionPreparation: three concurrent, bounded lookups on the persona\'s own client', () => {
+  test.each((['before entry', 'deferred reads'] as const).flatMap(when => (['false', 'throws'] as const).map(how => [when, how] as const)))('eligibility %s (%s) cancels all three reads without a policy outcome', async (when, how) => {
+    let eligible = when !== 'before entry'
+    const r = rig({ current: () => { if (!eligible && how === 'throws') throw new Error('no current declaration'); return eligible } })
+    const run = r.run(accepted({ mode: 'open' }))
+    eligible = false
+    expect(await run.promise).toEqual({ kind: 'cancelled' })
+    expect(r.resolved).toEqual([])
+    expect(methods(r.stubs.alpha)).toEqual([])
+    expect(methods(r.stubs.beta)).toEqual([])
+    expect(r.clock.pendingCount()).toBe(0)
+    assertNoLeak(run.value)
+  })
+
+  test('a captured old client cannot start a read after its declaration is refused', async () => {
+    let eligible = true
+    const old = makeStubSlack({ leakMarker: LEAK_SENTINEL })
+    const r = rig({ current: () => eligible, clientFor: () => { eligible = false; return asWebClient(old.web) } })
+    expect(await r.run(accepted({ mode: 'open' })).promise).toEqual({ kind: 'cancelled' })
+    expect(old.callLog).toEqual([])
+    expect(r.resolved).toEqual([])
+    expect(r.clock.pendingCount()).toBe(0)
+  })
+
+  test('refusal during issued lookups cancels their late policy result and clears all bounds', async () => {
+    let eligible = true
+    const user = held<string>(), replies = makeDeferredWebApiCall(), info = makeDeferredWebApiCall()
+    const r = rig({ current: () => eligible, resolve: () => user.promise })
+    r.stubs.alpha.script.replies.push(replies.outcome)
+    r.stubs.alpha.script.info.push(info.outcome)
+    const run = r.run(accepted({ mode: 'open' }))
+    await r.clock.flush()
+    expect(methods(r.stubs.alpha)).toEqual(['conversations.info', 'conversations.replies'])
+    expect(r.resolved).toEqual([['alpha', 'U0ADA']])
+    eligible = false
+    user.resolve('Ada')
+    replies.settle({ kind: 'platform', error: 'not_in_channel' })
+    info.settle(channelInfo({ ...PUBLIC, is_ext_shared: true }))
+    expect(await run.promise).toEqual({ kind: 'cancelled' })
+    expect(r.clock.pendingCount()).toBe(0)
+    assertNoLeak(run.value)
+  })
+
   test('all three lookups start before any settles, only on the receiving persona\'s client', async () => {
     const user = held<string>()
     const r = rig({ resolve: () => user.promise })

@@ -1009,6 +1009,9 @@ describe('README.md', () => {
       Expected[]
     > = {
       sharedReview: [SHARED_REVIEW_ROW],
+      // Informational refusals share this setting's row, including a no-op;
+      // removal/destructive/addition rows still own their identity effects.
+      refused: [AGENT_DELIVERY_ROW],
       inPlace: [
         { label: IN_PLACE_SETTINGS.filter(s => s !== 'stop_hook_bootstrap' && s !== 'agent_delivery').join(', '), find: naming(...IN_PLACE_SETTINGS.filter(s => s !== 'stop_hook_bootstrap' && s !== 'agent_delivery')), session: 'Kept', destructive: false },
         { label: 'stop_hook_bootstrap', find: naming('stop_hook_bootstrap'), session: 'Kept', destructive: false },
@@ -1047,7 +1050,7 @@ describe('README.md', () => {
         {
           label: 'a persona is added',
           find: (row) => /\badded\b/i.test(row.change) && codeSpans(row.change).length === 0,
-          session: 'New session',
+          session: 'New session when supported; none while refused',
           destructive: false,
         },
       ],
@@ -10291,30 +10294,36 @@ const AGENT_DELIVERY_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[]
     /before[^.]*earlier[^.]*read/i,
     /verif[^.]*`config\.json\.last-applied`[^.]*no longer[^.]*`agent_delivery`/i,
   ]]],
-  [RELOAD_DOC, ['agent_delivery has its own recorded in-place effect with its Conversation kept', text => {
+  [RELOAD_DOC, ['agent_delivery distinguishes restoration, refusal and the valid-to-valid bridge with its Conversation kept', text => {
     const table = firstTable(requiredSection(text, '## What a confirmation applies', RELOAD_DOC))
     const rows = table.rows.filter(([change]) => codeSpans(change).includes('agent_delivery'))
     if (rows.length !== 1) throw new Error(`expected one agent_delivery effect row, found ${rows.length}`)
     return flat(rows[0].join(' '))
-  }, [/add/i, /remov/i, /chang/i, /in.place/i, /record/i, /no effect/i, /Conversation(?: is)? kept/i]]],
-  [RELOAD_DOC, ['preview scopes the bridge effect and links to its exact diagnostic', sectionOf(RELOAD_DOC, '## Reading the preview'), [
-    code('agent_delivery'), /no effect/i,
+  }, [/in.place/i, /refus/i, /brought up|bring.up/i, /confirm/i, /valid.to.valid/i, /no effect/i, /Conversation(?: is)? kept/i]]],
+  [RELOAD_DOC, ['preview shows refusal even without an effective change and scopes the bridge to valid-to-valid edits', sectionOf(RELOAD_DOC, '## Reading the preview'), [
+    code('agent_delivery'), /no effect/i, /valid.to.valid/i,
+    /refus/i, /no effective change/i, /all.refused/i, /INVALID/,
+    /Conversation(?: is)? kept/i, /retir/i,
     '(../skills/debug-slack-channel-bots/SKILL.md#pending-changes)',
   ]]],
   [ARCHITECTURE_FILE, ['required schema preserves refused entries in the record', sectionOf(ARCHITECTURE_FILE, '### Persona config'), [
     code('agent_delivery'), /required/i, /refus/i, ...AGENT_DELIVERY_VALUES.map(value => code(JSON.stringify(value))),
     /absence|absent|omitted/i, /record/i,
   ]]],
-  [ARCHITECTURE_FILE, ['bridge parsed-declaration changes are in place with no lifecycle effect', sectionOf(ARCHITECTURE_FILE, '#### The change plan'), [
-    code('agent_delivery'), /in.place/i, /no effect/i, /running session/i,
-    /parsed declaration/i, /add/i, /remov/i, /same[^.]*no effective change/i,
+  [ARCHITECTURE_FILE, ['normalized refusal and restoration are classified once while valid-to-valid edits keep the bridge', sectionOf(ARCHITECTURE_FILE, '#### The change plan'), [
+    code('agent_delivery'), /in.place/i, /no effect/i, /valid.to.valid/i,
+    /refus/i, /bring.up|brought up/i, /same[^.]*no effective change/i,
+    /informational/i, /retir/i,
   ]]],
   [DEBUG_SKILL_FILE, ['per-Bot refusal quotes both safe reasons and explains the remedy', sectionOf(DEBUG_SKILL_FILE, '### Persona entries'), [
     buildAgentDeliveryMissingReason(), buildAgentDeliveryInvalidReason(), /case.sensitive/i, /startup/i,
     PERSONA_AGENT_REFUSED, /never echoed|never echoes|does not echo/i, /refus/i,
   ]]],
-  [DEBUG_SKILL_FILE, ['bridge preview quotes its owner with cause and action', sectionOf(DEBUG_SKILL_FILE, '### Pending changes'), [
-    `${BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE}.`, /add(?:ed|ition)|remov/i, /confirm/i, /undo|revert/i,
+  [DEBUG_SKILL_FILE, ['refusal and restoration previews quote their owners alongside the scoped bridge', sectionOf(DEBUG_SKILL_FILE, '### Pending changes'), [
+    `${BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE}.`, /valid.to.valid/i, /confirm/i, /undo|revert/i,
+    recoveryClauses.restoredAgentDeliveryClause('<value>'),
+    recoveryClauses.REFUSED_AGENT_CLAUSE, recoveryClauses.REFUSED_AGENT_KEPT_CLAUSE,
+    /no effective change/i, /retir/i,
   ]]],
 ]
 

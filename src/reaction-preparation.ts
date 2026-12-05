@@ -26,6 +26,10 @@ const FUNGIBLE_MODE: ChannelMode = 'open'
 export type ReactionPreparationDecision =
   | { kind: 'fixed'; user: string; channel_name: string; thread_ts?: string; messageUnknown: boolean }
   | { kind: 'withdrawn'; reason: ReactionWithdrawalReason; failed_condition?: ReactionFungibleCondition }
+  /** Eligibility ended; no policy decision was made and the item stays open. */
+  | { kind: 'cancelled' }
+
+export interface ReactionLookupCancelled { state: 'cancelled' }
 
 /** The two Slack refusals of lookup 2 that can refuse a open-mode item. */
 export type ReactionMessageRefusal = 'not_in_channel' | 'channel_not_found'
@@ -75,6 +79,8 @@ export interface ReactionMessageReadOptions {
   lookupTimeoutMs: number
   /** Aborting it settles the read as `cancelled` at once; a read not yet started is never made. */
   signal?: AbortSignal
+  /** Checked immediately before the deferred Slack call. */
+  current?: () => boolean
 }
 
 export interface ReactionLookupDeps {
@@ -84,6 +90,8 @@ export interface ReactionLookupDeps {
   clock: ReactionLookupClock
   /** Each lookup's own bound; callers default it to NAME_LOOKUP_TIMEOUT_MS. */
   lookupTimeoutMs: number
+  /** False or throwing cancels preparation without an unknown-message decision. */
+  current?: () => boolean
 }
 
 /**
@@ -115,6 +123,9 @@ export function decideReactionPreparation(mode: ChannelMode, facts: ReactionPrep
 }
 
 const NOT_STARTED: unique symbol = Symbol('not started')
+function lookupAllowed(current?: () => boolean): boolean {
+  try { return current?.() ?? true } catch { return false }
+}
 
 /**
  * `work`'s result, or `fallback` when it rejects, `timedOut` when it outlasts
@@ -122,7 +133,7 @@ const NOT_STARTED: unique symbol = Symbol('not started')
  * abort listener are removed once it settles, and a late result is ignored.
  */
 function bounded<T>(
-  bound: Pick<ReactionLookupDeps, 'clock' | 'lookupTimeoutMs'>,
+  bound: Pick<ReactionLookupDeps, 'clock' | 'lookupTimeoutMs' | 'current'>,
   work: () => Promise<T>,
   fallback: () => T,
   timedOut: () => T = fallback,
@@ -140,10 +151,14 @@ function bounded<T>(
       signal?.removeEventListener('abort', onAbort)
       resolve(value())
     }
-    if (signal?.aborted) return finish(cancelled)
+    if (signal?.aborted || !lookupAllowed(bound.current)) return finish(cancelled)
     signal?.addEventListener('abort', onAbort)
     timer = bound.clock.setTimeout(() => finish(timedOut), bound.lookupTimeoutMs)
-    Promise.resolve().then<T | typeof NOT_STARTED>(() => (done ? NOT_STARTED : work())).then(value => { if (value !== NOT_STARTED) finish(() => value) }, () => finish(fallback))
+    Promise.resolve().then<T | typeof NOT_STARTED>(() => {
+      if (done) return NOT_STARTED
+      if (!lookupAllowed(bound.current)) { finish(cancelled); return NOT_STARTED }
+      return work()
+    }).then(value => { if (value !== NOT_STARTED) finish(() => value) }, () => finish(fallback))
   })
 }
 
@@ -153,11 +168,13 @@ function bounded<T>(
  * configuration in effect nor Slack is read, so a later rename or removal
  * does not relabel it.
  */
-export function resolveReactionReactorName(key: string, accepted: ReactionAcceptedRecord, deps: ReactionLookupDeps): Promise<string> {
+export function resolveReactionReactorName(key: string, accepted: ReactionAcceptedRecord, deps: ReactionLookupDeps): Promise<string | ReactionLookupCancelled> {
+  if (!lookupAllowed(deps.current)) return Promise.resolve({ state: 'cancelled' })
   // The queue admits a `bot-tool` record only with a non-empty persona name.
   if (accepted.origin === 'bot-tool') return Promise.resolve(accepted.reactor_persona_name!)
   const user = accepted.user
-  if (user) return bounded(deps, () => deps.resolveUserName(key, user).then(name => name || user), () => user)
+  if (user) return bounded<string | ReactionLookupCancelled>(deps, () => deps.resolveUserName(key, user).then(name => name || user), () => user,
+    undefined, undefined, () => ({ state: 'cancelled' }))
   return Promise.resolve(accepted.bot_id || 'unknown')
 }
 
@@ -198,8 +215,9 @@ export function lookupReactionMessage(client: WebClient, channel: string, messag
   )
 }
 
-/** Preparation's view of a read: anything but a found or refused message is unknown (L1). */
-function messageFactsOf(read: ReactionMessageRead): ReactionMessageFacts {
+/** Cancellation bypasses the decision; it is never an unknown message. */
+function messageFactsOf(read: ReactionMessageRead): ReactionMessageFacts | ReactionLookupCancelled {
+  if (read.state === 'cancelled') return read
   if (read.state === 'refused') return { state: 'refused', code: read.code }
   if (read.state !== 'found') return { state: 'unknown' }
   return read.thread_ts === undefined
@@ -230,7 +248,9 @@ function clientOf(key: string, deps: ReactionLookupDeps): WebClient | undefined 
  * `lookupTimeoutMs`, then the decision. Never rejects.
  */
 export async function lookupReactionPreparation(key: string, accepted: ReactionAcceptedRecord, deps: ReactionLookupDeps): Promise<ReactionPreparationDecision> {
+  if (!lookupAllowed(deps.current)) return { kind: 'cancelled' }
   const client = clientOf(key, deps)
+  if (!lookupAllowed(deps.current)) return { kind: 'cancelled' }
   const channel = accepted.channel
   const unknownMessage = (): ReactionMessageFacts => ({ state: 'unknown' })
   const unknownConversation = (): ReactionConversationFacts => ({ state: 'unknown', channel_name: channel })
@@ -238,8 +258,10 @@ export async function lookupReactionPreparation(key: string, accepted: ReactionA
     resolveReactionReactorName(key, accepted, deps),
     client ? lookupReactionMessage(client, channel, accepted.message_ts, deps).then(messageFactsOf) : Promise.resolve(unknownMessage()),
     channel.startsWith('D') ? Promise.resolve<ReactionConversationFacts>({ state: 'dm', channel_name: 'dm' })
-      : client ? bounded(deps, () => readConversation(client, channel), unknownConversation)
+      : client ? bounded<ReactionConversationFacts | ReactionLookupCancelled>(deps, () => readConversation(client, channel), unknownConversation,
+        undefined, undefined, () => ({ state: 'cancelled' }))
       : Promise.resolve(unknownConversation()),
   ])
+  if (typeof user !== 'string' || message.state === 'cancelled' || conversation.state === 'cancelled' || !lookupAllowed(deps.current)) return { kind: 'cancelled' }
   return decideReactionPreparation(accepted.mode, { user, message, conversation })
 }

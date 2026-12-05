@@ -7738,7 +7738,7 @@ describe('bring-up outcomes ()', () => {
     /** A recording `onLeftUp`: the key and state of each call, in order. */
     function recordLeftUp() {
       const calls: [string, PersonaBringUpState][] = []
-      return { calls, onLeftUp: (persona: Persona, state: PersonaBringUpState) => void calls.push([persona.key, state]) }
+      return { calls, onLeftUp: (persona: Pick<Persona, 'name' | 'key'>, state: PersonaBringUpState) => void calls.push([persona.key, state]) }
     }
 
     /** Bring A and B up, then refuse A's reopen (token_revoked): A goes from up to broken. */

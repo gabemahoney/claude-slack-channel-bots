@@ -829,11 +829,321 @@ t18_isolation_section() {
     echo "${TEST_NAME}: isolation: refused api=0 websocket=0 admitted=0 work=0 cscb-ad=0; MCP refused; startup-error=1 log=1 Slack-refusal=0; elapsed=$(t18_diff "${EPOCHREALTIME/,/.}" "${started}")s"
 }
 
+# ---------------------------------------------------------------------------
+# Section 4: confirmed refusal/restoration on the same isolated configuration
+# ---------------------------------------------------------------------------
+
+# These are harness reads. Only ad_cscb_calls supplies the product call budget.
+t18_cycle_identity() {
+    t18_row_get "$1" cycle
+    jq -ce --arg id "$1" '
+      select(.instance_id == $id and (.state == "waiting" or .state == "working")) |
+      select([.session_id,.jsonl_path,.tmux_session_name,.tmux_socket] |
+        all(.[]; type == "string" and length > 0)) |
+      {instance_id,session_id,jsonl_path,tmux_session_name,tmux_socket,
+       pid,proc_starttime,pane_id,pane_pid,pane_starttime}' "${AD_OUT}"
+}
+
+t18_cycle_mcp() {
+    stub_session_sessions "$1" | jq -ces '
+      [.[] | select(.event == "connected")] | last |
+      select((.session_id | type == "string" and length > 0) and (.pid | type == "number"))'
+}
+
+t18_cycle_new_mcp() {
+    local session
+    session="$(t18_cycle_mcp "$1")" || return 1
+    [[ "$(jq -r .session_id <<< "${session}")" != "$2" ]]
+}
+
+# Test the captured session's actual HTTP routing, without reconnecting a client.
+t18_cycle_mcp_status() {
+    curl -sS --max-time 3 -o "${CYCLE_DIR}/released-mcp.json" -w '%{http_code}' \
+        -H "Mcp-Session-Id: ${CYCLE_R_MCP}" -H 'Content-Type: application/json' \
+        -H 'Accept: application/json, text/event-stream' \
+        --data '{"jsonrpc":"2.0","id":"refused-session-probe","method":"tools/list","params":{}}' \
+        "http://127.0.0.1:${SCENARIO_PORT}/mcp"
+}
+
+t18_cycle_mcp_released() {
+    local code
+    code="$(t18_cycle_mcp_status)" || return 1
+    [[ "${code}" == 404 ]] && jq -e '.error.code == -32001' "${CYCLE_DIR}/released-mcp.json" > /dev/null
+}
+
+t18_cycle_slack_closed() {
+    [[ "$(slack_stub_record_count ws-close "label=${R_LABEL}")" == 1 ]]
+}
+
+# A list begins each permission tick. The poller's in-flight guard means the
+# next list starts only after the previous tick (including its get) settled.
+# After readiness, require a whole target-quiet tick following an observed get;
+# this also handles discovery of pending before the row became waiting. The
+# startup sweep is already over, health checks are off, and R has no intake.
+t18_cycle_discovery_settled() {
+    local to
+    to="$(ad_shim_mark)"
+    ad_cscb_calls "${R_ID}" "$1" "${to}" with-pid > "${CYCLE_DIR}/discovery.calls" || return 1
+    ad_cscb_verb_between list "$2" "${to}" > "${CYCLE_DIR}/discovery.lists" || return 1
+    [[ "$(count_log "$(matcher '[slack] permission-poller:' failed)")" == 0 ]] \
+        || fail 'cycle: failed permission discovery cannot establish idle setup'
+    awk -F '\t' '
+      FILENAME == ARGV[1] { if (NF) { positions[++n] = $1; verbs[n] = $4 }; next }
+      NF { previous = latest; latest = $1; lists++ }
+      END {
+        if (lists < 2) exit 1
+        for (i = 1; i <= n; i++) {
+          if (positions[i] > previous) exit 1
+          if (verbs[i] == "get" && positions[i] < previous) got = 1
+        }
+        if (!got) exit 1
+        print previous "\t" latest
+      }' "${CYCLE_DIR}/discovery.calls" "${CYCLE_DIR}/discovery.lists" \
+        > "${CYCLE_DIR}/discovery.boundary"
+}
+
+t18_cycle_applied() {
+    [[ ! -e "${SLACK_STATE_DIR}/config.json.apply" ]] &&
+        [[ "$(count_log "${CYCLE_APPLIED}")" == "$1" ]] &&
+        configuration_record_matches "${SLACK_STATE_DIR}/config.json" "${SLACK_STATE_DIR}/config.json.last-applied" applied
+}
+
+t18_cycle_review() {
+    local phase="$1" clause="$2"
+    wait_until 30 "cycle ${phase}: no production preview effect" \
+        pending_has_line "$(matcher "$(persona_ref "${R_NAME}")" "${clause}")"
+    check_pending_layout "cycle ${phase}" in_place=1
+    [[ "$(count_in "${SLACK_STATE_DIR}/config.json.pending" 'INVALID:')" == 0 ]] \
+        || fail "cycle ${phase}: refusal/restoration was treated as invalid configuration"
+    configuration_application_preserved "${SLACK_STATE_DIR}/config.json" \
+        "${CYCLE_DIR}/${phase}.before" "${SLACK_STATE_DIR}/config.json.last-applied" \
+        || fail "cycle ${phase}: unconfirmed edit changed applied facts"
+    cp -- "${SLACK_STATE_DIR}/config.json.pending" "${CYCLE_DIR}/${phase}.pending"
+    t18_cycle_leaks
+}
+
+t18_cycle_confirm() {
+    local phase="$1" count
+    count="$(count_log "${CYCLE_APPLIED}")"
+    mv -- "${SLACK_STATE_DIR}/config.json.pending" "${SLACK_STATE_DIR}/config.json.apply"
+    wait_until 30 "cycle ${phase}: confirmation did not apply exactly once" t18_cycle_applied "$((count + 1))"
+    wait_until 10 "cycle ${phase}: pending review was not cleared" test ! -e "${SLACK_STATE_DIR}/config.json.pending"
+    echo "${TEST_NAME}: cycle ${phase}: ${CYCLE_APPLIED}"
+}
+
+t18_cycle_peer_kept() {
+    [[ "$(t18_cycle_identity "${S_ID}")" == "$(cat "${CYCLE_DIR}/s.identity.json")" ]] \
+        || fail 'cycle: peer AD/session/Conversation identity changed'
+    [[ "$(t18_cycle_mcp "${S_WORK}")" == "$(cat "${CYCLE_DIR}/s.mcp.json")" ]] \
+        || fail 'cycle: peer MCP connection changed'
+    _scenario_complete_jsonl "${STUB_RECORD}" | jq -es --arg label "${S_LABEL}" --argjson mark "${CYCLE_SLACK_MARK}" '
+      all(.[]; .seq <= $mark or .label != $label or
+        (.event != "ws-open" and .event != "ws-close" and .event != "ws-refused"))' > /dev/null \
+        || fail 'cycle: peer Slack connection changed'
+}
+
+t18_cycle_receipted() {
+    local key="$1" original="$2" history="$3" output="$4" expected="$5"
+    shared_queue_snapshot "${history}" "${key}" "${history}" || return 1
+    shared_queue_receipts "${key}" "${original}" "${history}" \
+        > "${output}" 2> "${output}.err" || return 1
+    jq -e --argjson expected "${expected}" '
+      .accepted == $expected and .complete == true and .progress == $expected and .incomplete == 0' "${output}" > /dev/null
+}
+
+t18_cycle_fifo() {
+    local transcript
+    transcript="$(jq -r .jsonl_path "${CYCLE_DIR}/r.identity.json")"
+    _scenario_scratch_file "${transcript}"
+    cp -- "${transcript}" "${CYCLE_DIR}/r.transcript.jsonl"
+    jq -es --slurpfile history "${CYCLE_DIR}/r.history.jsonl" --slurpfile identity "${CYCLE_DIR}/r.identity.json" '
+      ([$history[] | select(.kind == "fixed")] | sort_by(.seq)) as $fixed |
+      ($fixed | map(.parts[])) as $parts |
+      [.[] | select(.type == "user")] as $takes |
+      ($fixed | length) == 2 and all($fixed[]; (.parts | length) == 1) and
+      ($takes | map(.message.content)) == $parts and
+      all($takes[]; .sessionId == $identity[0].session_id) and
+      ([$history[] | select(.kind == "delivered")] | map(.seq)) == ($fixed | map(.seq))' \
+        "${CYCLE_DIR}/r.transcript.jsonl" > /dev/null || fail 'cycle: receipts are out of FIFO order, foreign, missing or duplicated'
+}
+
+t18_cycle_leaks() {
+    local file
+    t18_isolation_leaks
+    for file in "${CYCLE_DIR}"/* "${SCENARIO_STUB_DIR}/stub-mcp-session.log"; do
+        [[ ! -f "${file}" ]] || [[ "$(count_token_like "${file}")" == 0 ]] \
+            || fail 'cycle: captured evidence contains token-like text'
+    done
+}
+
+t18_cycle_diagnostics() {
+    t18_cycle_leaks
+    # Counts and validated receipt metadata only: never dump candidate/AD argv.
+    echo "${TEST_NAME}: cycle diagnostics: target opens=$(slack_stub_record_count ws-open "label=${R_LABEL}") closes=$(slack_stub_record_count ws-close "label=${R_LABEL}")"
+    local file
+    for file in "${CYCLE_DIR}/r.receipts.json" "${CYCLE_DIR}/s.receipts.json"; do
+        [[ ! -s "${file}" ]] || jq '{accepted,complete,progress,incomplete,first_incomplete}' "${file}"
+    done
+}
+
+t18_cycle_section() {
+    local restore_clause refuse_clause old_peer from refused_from restore_from to calls
+    local discovery_from ready_from
+    local first second text n code envelope ts peer_text spawn_count collision collision_before
+    local started="${EPOCHREALTIME/,/.}"
+    CYCLE_DIR="${SCENARIO_ROOT}/refusal-cycle"
+    mkdir -p "${CYCLE_DIR}"
+    on_failure t18_cycle_diagnostics
+    t18_value restore_clause restoredAgentDeliveryClause busy_send
+    t18_value refuse_clause REFUSED_AGENT_KEPT_CLAUSE
+    t18_value collision adErrorName ErrInstanceIdCollision
+    t18_value CYCLE_APPLIED reloadAppliedLogLine 0 0 0 1 0 0 "${SLACK_STATE_DIR}/config.json"
+
+    # Keep Section 3's complete startup-through-shutdown proof unchanged.
+    # Reuse its HOME, AD store, Slack stub, roots and config; no new harness.
+    old_peer="$(t18_cycle_mcp "${S_WORK}")"
+    start_server --live
+    wait_until "${START_WAIT_S}" 'cycle: peer did not reconnect after the startup proof' \
+        t18_cycle_new_mcp "${S_WORK}" "$(jq -r .session_id <<< "${old_peer}")"
+    wait_membership_complete "${S_NAME}"
+    cp -- "${SLACK_STATE_DIR}/config.json.last-applied" "${CYCLE_DIR}/setup.before"
+    jq '.personas[0].agent_delivery="busy_send"' "${SLACK_STATE_DIR}/config.json" | write_config
+    t18_cycle_review setup "${restore_clause}"
+    discovery_from="$(ad_shim_mark)"
+    t18_cycle_confirm setup
+    wait_until "${START_WAIT_S}" 'cycle: initially refused target never gained MCP service' t18_cycle_new_mcp "${R_WORK}" ''
+    wait_until "${ROW_WAIT_S}" 'cycle: target did not report waiting' t18_row_is "${R_ID}" waiting
+    wait_membership_complete "${R_NAME}"
+    ready_from="$(ad_shim_mark)"
+    t18_cycle_identity "${R_ID}" > "${CYCLE_DIR}/r.identity.json"
+    t18_cycle_identity "${S_ID}" > "${CYCLE_DIR}/s.identity.json"
+    t18_cycle_mcp "${R_WORK}" > "${CYCLE_DIR}/r.mcp.json"
+    t18_cycle_mcp "${S_WORK}" > "${CYCLE_DIR}/s.mcp.json"
+    slack_stub_records ws-open "label=${R_LABEL}" | jq -s 'last' > "${CYCLE_DIR}/r.socket.json"
+    slack_stub_records ws-open "label=${S_LABEL}" | jq -s 'last' > "${CYCLE_DIR}/s.socket.json"
+    CYCLE_R_MCP="$(jq -r .session_id "${CYCLE_DIR}/r.mcp.json")"
+    CYCLE_SLACK_MARK="$(_scenario_complete_jsonl "${STUB_RECORD}" | jq -s 'map(.seq) | max')"
+    [[ "$(slack_stub_record_count ws-open "label=${R_LABEL}")" == 1 ]] || fail 'cycle: target setup did not open one socket'
+    [[ "$(slack_stub_record_count ws-close "label=${R_LABEL}")" == 0 ]] || fail 'cycle: target socket already closed'
+
+    cp -- "${SLACK_STATE_DIR}/config.json.last-applied" "${CYCLE_DIR}/refuse.before"
+    jq 'del(.personas[0].agent_delivery)' "${SLACK_STATE_DIR}/config.json" | write_config
+    t18_cycle_review refuse "${refuse_clause}"
+    [[ "$(t18_cycle_mcp "${R_WORK}")" == "$(cat "${CYCLE_DIR}/r.mcp.json")" ]] || fail 'cycle: unconfirmed refusal replaced MCP'
+    [[ "$(t18_cycle_mcp_status)" == 200 ]] || fail 'cycle: captured MCP session was not serving before confirmation'
+    [[ "$(slack_stub_record_count ws-close "label=${R_LABEL}")" == 0 ]] || fail 'cycle: unconfirmed refusal closed Slack'
+    t18_cycle_peer_kept
+    wait_until 30 'cycle: target permission discovery did not settle' \
+        t18_cycle_discovery_settled "${discovery_from}" "${ready_from}"
+    from="$(ad_shim_mark)"
+    t18_cycle_confirm refuse
+    wait_until 20 'cycle: refused Slack socket did not close' t18_cycle_slack_closed
+    wait_until 20 'cycle: refused MCP session still accepts service' t18_cycle_mcp_released
+    refused_from="$(ad_shim_mark)"
+    # The target has no queued work and health checks are off. The barrier above
+    # observed a completed idle discovery tick; permission-poller skips the
+    # unchanged waiting row after its first read, and delivery-engine's
+    # empty-queue path makes no calls. Require silence from the gesture through
+    # both releases, so even a read caused by refusal cleanup fails this audit.
+    calls="$(ad_cscb_calls "${R_ID}" "${from}" "${refused_from}" with-pid)"
+    printf '%s' "${calls}" > "${CYCLE_DIR}/refuse-transition.calls"
+    [[ -z "${calls}" ]] || fail 'cycle: refusal transition made CSCB-origin target AD calls'
+    [[ "$(t18_cycle_identity "${R_ID}")" == "$(cat "${CYCLE_DIR}/r.identity.json")" ]] || fail 'cycle: refusal changed the running Conversation'
+
+    # A fresh peer event must be ACKed and receipted during the refused window.
+    ts="$(scenario_ts)"; peer_text="$(scenario_text refused-cycle-peer)"
+    envelope="$(slack_push_message "${S_LABEL}" "${S_CHANNEL}" "${peer_text}" "${ts}")"
+    slack_wait_one_ack "${envelope}"
+    shared_queue_snapshot "${CYCLE_DIR}/s.original.jsonl" "${S_KEY}" "${ISOLATION_SNAPSHOT}"
+    jq -es --arg ts "${ts}" --arg text "${peer_text}" '
+      [.[] | select(.kind == "accepted" and .compact == null and .ts == $ts and .text == $text)] | length == 1' \
+        "${CYCLE_DIR}/s.original.jsonl" > /dev/null || fail 'cycle: peer event not durably accepted'
+    cp -- "${CYCLE_DIR}/s.original.jsonl" "${CYCLE_DIR}/s.history.jsonl"
+    wait_until 60 'cycle: peer event lacks an independent receipt during refusal' \
+        t18_cycle_receipted "${S_KEY}" "${CYCLE_DIR}/s.original.jsonl" "${CYCLE_DIR}/s.history.jsonl" "${CYCLE_DIR}/s.receipts.json" 2
+    t18_cycle_peer_kept
+
+    # Two sequential existing /interject acceptances, distinct durable text.
+    # Their HTTP responses alone are not delivery proof.
+    first="$(scenario_text refused-cycle-first)"; second="$(scenario_text refused-cycle-second)"
+    n=0
+    for text in "${first}" "${second}"; do
+        n=$((n + 1))
+        code="$(curl -sS --max-time 10 -o "${CYCLE_DIR}/inject-${n}.json" -w '%{http_code}' \
+            -H 'Content-Type: application/json' --data "$(jq -cn --arg persona "${R_NAME}" --arg message "${text}" '{persona:$persona,message:$message}')" \
+            "http://127.0.0.1:${SCENARIO_PORT}/interject")"
+        [[ "${code}" == 200 ]] && jq -e '.ok == true' "${CYCLE_DIR}/inject-${n}.json" > /dev/null \
+            || fail "cycle: refused-time injection ${n} was not accepted"
+    done
+    shared_queue_snapshot "${CYCLE_DIR}/r.original.jsonl" "${R_KEY}"
+    cp -- "${SLACK_STATE_DIR}/queue/${R_KEY}.jsonl" "${CYCLE_DIR}/r.refused-journal.jsonl"
+    jq -es --arg first "${first}" --arg second "${second}" '
+      ([.[] | select(.kind == "accepted" and .compact == null)] | sort_by(.seq)) as $a |
+      ($a | length) == 2 and ($a | map(.text)) == [$first,$second] and
+      all($a[]; .source == "interject") and $a[0].seq < $a[1].seq and
+      all(.[]; .kind == "accepted")' "${CYCLE_DIR}/r.original.jsonl" > /dev/null \
+        || fail 'cycle: refused queue lost FIFO acceptance or prepared/delivered early'
+    cp -- "${CYCLE_DIR}/r.original.jsonl" "${CYCLE_DIR}/r.history.jsonl"
+    cp -- "${SLACK_STATE_DIR}/config.json.last-applied" "${CYCLE_DIR}/restore.before"
+    jq '.personas[0].agent_delivery="busy_send"' "${SLACK_STATE_DIR}/config.json" | write_config
+    t18_cycle_review restore "${restore_clause}"
+    cmp -s "${CYCLE_DIR}/r.refused-journal.jsonl" "${SLACK_STATE_DIR}/queue/${R_KEY}.jsonl" \
+        || fail 'cycle: refused journal changed before restoration confirmation'
+    t18_cycle_mcp_released || fail 'cycle: unconfirmed restoration enabled old MCP service'
+    restore_from="$(ad_shim_mark)"
+    calls="$(ad_cscb_calls "${R_ID}" "${refused_from}" "${restore_from}" with-pid)"
+    printf '%s' "${calls}" > "${CYCLE_DIR}/refused.calls"
+    [[ -z "${calls}" ]] || fail 'cycle: fully refused target made CSCB-origin AD calls'
+    [[ "$(slack_stub_record_count ws-open "label=${R_LABEL}")" == 1 ]] || fail 'cycle: refused target reopened Slack'
+    [[ "$(t18_cycle_mcp "${R_WORK}")" == "$(cat "${CYCLE_DIR}/r.mcp.json")" ]] || fail 'cycle: refused target reconnected MCP'
+    echo "${TEST_NAME}: cycle refused: shim=${from}:${refused_from}:${restore_from}; transition-calls=0 confirmed-calls=0 old-MCP=404 peer-receipts=2 queued=2"
+
+    collision_before="$(count_log "$(matcher '[slack] spawnForPersona: ' "${collision}" "$(persona_ref "${R_NAME}")")")"
+    t18_cycle_confirm restore
+    # From here: observation only. No injection, target Slack event, manual
+    # reconnect, queue wake, receipt control or server restart can cause drain.
+    wait_until "${START_WAIT_S}" 'cycle: restoration did not reconnect MCP' t18_cycle_new_mcp "${R_WORK}" "${CYCLE_R_MCP}"
+    t18_cycle_mcp "${R_WORK}" > "${CYCLE_DIR}/r.restored-mcp.json"
+    wait_until 60 'cycle: retained target queue did not drain after confirmation alone' \
+        t18_cycle_receipted "${R_KEY}" "${CYCLE_DIR}/r.original.jsonl" "${CYCLE_DIR}/r.history.jsonl" "${CYCLE_DIR}/r.receipts.json" 2
+    [[ "$(t18_cycle_identity "${R_ID}")" == "$(cat "${CYCLE_DIR}/r.identity.json")" ]] || fail 'cycle: restoration changed AD/session/Conversation identity'
+    t18_cycle_peer_kept
+    [[ "$(slack_stub_record_count ws-open "label=${R_LABEL}")" == 2 && "$(slack_stub_record_count ws-close "label=${R_LABEL}")" == 1 ]] \
+        || fail 'cycle: target Slack did not close once and return once'
+    to="$(ad_shim_mark)"
+    calls="$(ad_cscb_calls "${R_ID}" "${restore_from}" "${to}" with-pid)"
+    printf '%s\n' "${calls}" > "${CYCLE_DIR}/restore.calls"
+    spawn_count="$(awk -F '\t' '$4 == "spawn" { n++ } END { print n+0 }' <<< "${calls}")"
+    [[ "${spawn_count}" == 1 ]] || fail 'cycle: restoration did not use exactly one plain collision probe'
+    [[ "$(count_log "$(matcher '[slack] spawnForPersona: ' "${collision}" "$(persona_ref "${R_NAME}")")")" == "$((collision_before + 1))" ]] \
+        || fail 'cycle: ordinary spawn did not report its instance collision'
+    awk -F '\t' '$4 ~ /^(kill|pause|resume|delete)$/ || ($4 == "spawn" && $6 ~ /--reuse-finished/) { bad=1 } END { exit bad }' <<< "${calls}" \
+        || fail 'cycle: matching-live restoration attempted a new Launch or destructive verb'
+    jq -es --arg id "${R_ID}" '[.[] | select(.instance_id == $id)] | length == 1' \
+        "${SCENARIO_STUB_DIR}/stub-claude-launches.jsonl" > /dev/null || fail 'cycle: target worker launched again'
+
+    # The receipt adapter above validates production ownership/matching. The
+    # stub's actual transcript adds the independent FIFO/no-extra-input oracle.
+    t18_cycle_fifo
+    jq -n --argjson refusal "${from}" --argjson refused "${refused_from}" --argjson restore "${restore_from}" \
+        --argjson end "${to}" --argjson slack "${CYCLE_SLACK_MARK}" --argjson server "${SERVER_PID}" \
+        --argjson discovery "${discovery_from}" --argjson ready "${ready_from}" \
+        '{refusal,refused,restore,end,slack,server,discovery,ready}' > "${CYCLE_DIR}/cursors.json"
+    [[ "$(slack_ack_count "${envelope}")" == 1 ]] || fail 'cycle: duplicate peer ACK'
+    t18_cycle_leaks
+    echo "${TEST_NAME}: cycle restored: shim=${restore_from}:${to}; plain-spawn=1 new-worker=0 resume=0; same-Conversation; FIFO-receipts=2 extra-input=0; elapsed=$(t18_diff "${EPOCHREALTIME/,/.}" "${started}")s"
+    stop_server
+    shared_queue_snapshot "${CYCLE_DIR}/r.history.jsonl" "${R_KEY}" "${CYCLE_DIR}/r.history.jsonl"
+    t18_cycle_fifo
+    t18_cycle_leaks
+}
+
 t18_setup
 t18_sweep_section
 t18_condition_section
 stop_server
 t18_isolation_section
+t18_cycle_section
 
 # The closing assertions.
 assert_no_server_tmux

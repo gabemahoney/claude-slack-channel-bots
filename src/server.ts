@@ -338,6 +338,7 @@ import {
   UNAVAILABLE_RETRY_STOP_CAPPED,
   UNAVAILABLE_RETRY_STOP_HELD,
   UNAVAILABLE_RETRY_STOP_LATCHED,
+  UNAVAILABLE_RETRY_STOP_NOT_UP,
   UNAVAILABLE_RETRY_STOP_SHUTDOWN,
   UNAVAILABLE_RETRY_STOP_TORN_DOWN,
   type RetryRunGateDeps,
@@ -4153,6 +4154,8 @@ export async function main(): Promise<void> {
   // guard restarts use; its restart counter is not touched.
   const personaBringUps = createPersonaBringUpController({
     connections: manager,
+    isShuttingDown: () => shuttingDown,
+    incarnationFor: key => channelDeliveryStore?.authority.incarnation(key),
     dryRun: isDryRun(),
     log: (line) => console.error(line),
     // The persona set applied now: a retry re-checks against
@@ -4182,8 +4185,14 @@ export async function main(): Promise<void> {
 
   personaLifecycleOps = createPersonaLifecycle({
     serialize: personaLifecycle.run,
+    incarnationFor: key => channelDeliveryStore?.authority.incarnation(key),
     bringUps: personaBringUps,
     connections: manager,
+    suspendService: key => {
+      deliveryLifecycle?.clearDeferred(key)
+      cancelRestartTimer(key)
+      retryTimers.stop(key, UNAVAILABLE_RETRY_STOP_NOT_UP)
+    },
     cancelThreadMemory: key => forgetPersonaState(key, [
       k => threadMemoryRetries?.forget(k), k => ownPostLookups?.forget(k), k => memoryHolds?.forget(k), k => postHolds?.forget(k),
     ]),

@@ -4990,7 +4990,7 @@ grep -h -E 'live-row-sequence: .*(persona=ops_bot\b|\(key=ops_bot\)|cscb_ops_bot
 
 A confirmed change applies additions and removals on the running server, with
 no restart. A rename is both: the old key is removed and the new key is added.
-The new key, and any persona added in a removed persona's working
+When supported, the new key, and any persona added in a removed persona's working
 directory, is brought up only once the old instance there has ended: while
 the old row is still running it waits (see
 [A persona waiting on an old instance](#a-persona-waiting-on-an-old-instance)).
@@ -4998,7 +4998,8 @@ Every line below is in `server.log` only. The only things posted to Slack
 are an added persona's storage warning and spawn-failure notice, both at its
 own destination (below); a removal posts nothing.
 
-**Added persona.** It is brought up as at a start: its `persona-start` line,
+**Added persona.** A refused entry is recorded but receives no service; see
+[`persona-agent-refused`](#persona-agent-refused). A supported entry is brought up as at a start: its `persona-start` line,
 then any class line under
 [Persona diagnostic classes](#persona-diagnostic-classes), each with its usual
 fix. A persona that can't come up (bad credentials, a missing directory)
@@ -5010,7 +5011,7 @@ instead of `up at apply`.
 
 | Line | Meaning |
 |---|---|
-| `[slack] persona "<name>" (key=<key>): up at apply — launching` | It came up and its instance is being launched. Normal. |
+| `[slack] persona "<name>" (key=<key>): up at apply — launching` | The persona came up and enters ordinary launch/reconnect handling. Normal. Same-identity restoration below uses this line too; a compatible matching live session reconnects without a Launch. |
 | `[slack] persona "<name>" (key=<key>): launch at apply failed: <error>` | The launch threw. Look for a spawn-failure notice at the persona's destination and the persona's lines around it; if nothing explains it, report it as a bug. |
 | `[slack] persona "<name>" (key=<key>): storage check at apply failed: <error>` | An internal error in the storage check. The bring-up went on. Report it as a bug. |
 | `[slack] persona "<name>" (key=<key>): not brought up — the server is shutting down` | The server was stopping, so the persona wasn't brought up or launched. It comes up at the next start. |
@@ -5079,9 +5080,35 @@ one. A persona renamed and then renamed back does the same. See
 | `[slack] persona-notifier: persona=<key>: dropped <n> held notice(s), not posted — the persona was torn down` | Notices that were waiting for its Slack client before the teardown started are dropped. A notice raised during the teardown is never dropped: it is written (above). |
 | `[slack] persona-destination-hold: hold cancelled — <n> held notice(s) for "<name>" (key=<key>) dropped, not posted` | Notices that were waiting for its failing destination are dropped, as soon as the teardown starts, so none of them reaches Slack while it runs (for a changed persona, not the new destination either). |
 
+**Same-identity refusal and restoration.** Confirming missing or invalid
+`agent_delivery` stops Slack and releases MCP registration before closing its
+transport. Both releases are attempted even if one fails; refusal makes no
+agent-director call and does not recover, kill, pause, tear down or retire the
+identity. Its running session, Conversation, queue, Thread Memory, input holds,
+incarnation and channel choices stay intact. Delayed service work is suspended.
+
+Add `"agent_delivery": "typed"` or `"agent_delivery": "busy_send"`, read the
+[pending preview](#pending-changes), then [confirm](../../docs/reload.md#confirming-a-change).
+Restoration uses current credentials and ordinary checks once, including when
+credential content changed in the same confirmation. A compatible matching live
+session reconnects without Launch: one plain spawn is rejected with
+`ErrInstanceIdCollision`, then CSCB reconnects; no session starts or resumes.
+Other cases follow ordinary Conversation-resume rules. Existing holds still
+apply. Accepted work, including `/interject`, cron and an accepted-only journal
+skipped at a refused start, resumes in queue order after service returns under
+the existing [receipt and uncertain-input controls](#uncertain-input-and-retained-delivery).
+
+| Line in `server.log` | Meaning and action |
+|---|---|
+| `[slack] persona "<name>" (key=<key>): updated in place (<settings>); its instance and Conversation are kept; bringing it up through the ordinary checks` | Restoration has entered ordinary bring-up; follow any subsequent credentials, directory or hold diagnostic. A failure to forget the cached DM destination appends `; forgetting its cached DM conversation failed: <error>`; report that internal failure. |
+| `[slack] persona-agent-refused: <full refusal.message>` | The confirmed declaration refuses this unchanged identity; the safe message is defined under [`persona-agent-refused`](#persona-agent-refused). This apply does not write another startup-errors entry. The line alone does not establish successful release of both services; check the failure lines below. |
+| `[slack] persona "<name>" (key=<key>): stopping its Slack connection for its Agent Delivery refusal failed: <error>` | Slack release failed; MCP release was still attempted. Report the failure with the persona's lines. |
+| `[slack] persona "<name>" (key=<key>): dropping its MCP session for its Agent Delivery refusal failed: <error>` | MCP release failed; Slack release was still attempted. Report the failure with the persona's lines. |
+| `[slack] persona "<name>" (key=<key>): in-place update failed: <error>` | The confirmed declaration stays applied, but service effects may be incomplete: suspension, either release or restoration can fail. Check the specific release failures above and the persona's [bring-up diagnostics](#persona-diagnostic-classes), then report this internal error. |
+
 **Destructively modified persona.** A kept persona whose `credentials_file`
 path or `working_directory` changed gets both: the removed persona's teardown
-lines, then the added persona's bring-up lines (`persona-start`, then
+lines, then, when supported, the added persona's bring-up lines (`persona-start`, then
 `up at apply — launching` or a class line). Its teardown keeps the old row,
 and its bring-up starts a new conversation on the same instance `cscb_<key>`
 over it; when the old session is still running (its kill did not succeed),
@@ -5096,6 +5123,10 @@ is held again, with one new notice, only if it meets a conflict again: at its
 launch, or when the server later reads conflicting labels on its own row.
 A restart or retry that was pending for it is cancelled
 when its teardown is queued, so the old entry is never relaunched in between.
+Removal, destructive path/name replacement and key-changing rename take
+precedence even when either side is refused. A refused new half is recorded
+but unserved; the retired old session is never kept or resumed. Queue work
+stays under its original key.
 No notice raised during its teardown reaches the new half's destination (see
 [A notice raised during a teardown](#a-notice-raised-during-a-teardown)).
 `[slack] persona teardown of "<name>" (key=<key>): <step> before its turn failed: <error>`
@@ -5280,7 +5311,7 @@ assignment to stop intake. Mode-only edits and copied fields assign nothing
 
 A change of `channel_mode` also applies in place, keeping every session (see
 [Confirming a pending change](#confirming-a-pending-change)). The persona's
-instance, conversation, Slack connection and MCP session are kept. The new
+instance, conversation, Slack connection and MCP session are kept for these routing changes. The new
 values govern its next message, tool call, permission prompt and notice.
 This holds for a persona that is `retrying` or `broken` too: it uses the new
 values once it is up. Own or inherited `stop_hook_bootstrap` changes also
@@ -5297,10 +5328,10 @@ reach subsequent AD-state reminder checks immediately with the same session.
 
 | Line | Meaning |
 |---|---|
-| `[slack] persona "<name>" (key=<key>): updated in place (<settings>); its instance, Slack connection and MCP session are kept` | The change was applied. `<settings>` lists what changed, such as `channels, dm.contact` or `permission_prompts, dm.enabled`, in either mode. Normal. The same line is logged for a persona that is `retrying` or `broken`, though it has no instance, connection or session yet; it serves with the new values once it comes up. |
+| `[slack] persona "<name>" (key=<key>): updated in place (<settings>); its instance, Slack connection and MCP session are kept` | The routing change was applied. `<settings>` lists what changed, such as `channels, dm.contact` or `permission_prompts, dm.enabled`, in either mode. Normal. The same line is logged for an ordinary supported persona that is `retrying` or `broken`; it serves with the new values once it comes up, without this line asserting its live service state. |
 | … the same line ending `; its cached DM conversation is forgotten` | The destination setting (`permission_prompts`) or `dm.*` changed, so the next post to a DM destination opens the DM again. Normal. |
 | … the same line ending `; forgetting its cached DM conversation failed: <error>` | An internal error. The new values still apply. Report it as a bug. |
-| `[slack] persona "<name>" (key=<key>): in-place update failed: <error>` | An internal error. The new values still apply, because the server reads them at each use. Report it as a bug. |
+| `[slack] persona "<name>" (key=<key>): in-place update failed: <error>` | For a routing-only update, the confirmed routing values still apply because the server reads them at each use; report the internal error. If the confirmation also changes Agent Delivery service, effects may be incomplete: follow the [service-transition and release-failure reference](#a-persona-was-added-or-removed-by-a-confirmed-change). |
 
 ---
 
@@ -7246,9 +7277,9 @@ The two safe refusal reasons, after the persona prefix, are:
 - **Missing:** `agent_delivery is required: add "agent_delivery": "typed" or "agent_delivery": "busy_send". Typed types messages in as a person would and is needed where Busy Send is refused, such as the InferenceHub/Bedrock endpoint. Busy Send holds messages and hands them over when the Bot is ready.`
 - **Invalid:** `agent_delivery is invalid. Allowed values are: typed, busy_send.` This includes another string or letter case, an empty string, a number, boolean, array, object or `null`.
 
-Add or replace the persona's value with one of those exact strings. Do not omit the required key. For an existing installation, follow [Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery); saving an edit alone does not change the applied record.
+Add or replace the persona's value with one of those exact strings. Do not omit the required key. On a running server, [read and confirm the restoration preview](#pending-changes); saving alone does not change the applied record. For an upgrade, follow [Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery).
 
-Each refusal writes a nonfatal startup diagnostic; see [`persona-agent-refused`](#persona-agent-refused). The remaining errors below reject the whole file.
+At startup, each refusal writes a nonfatal startup diagnostic; see [`persona-agent-refused`](#persona-agent-refused). Confirmed service refusal uses the [reload lifecycle log](#a-persona-was-added-or-removed-by-a-confirmed-change), without another startup-errors entry. The remaining errors below reject the whole file.
 
 | Message (after the persona prefix) | Mode | Cause | Fix |
 |---|---|---|---|
@@ -7420,7 +7451,8 @@ operations changes applied values or the original `config.json` bytes.
 - **Saving, restarting or rebooting applies nothing.** Every start runs the
   last-applied record, so a `config.json` edit stays pending across restarts
   and reboots. A pending credentials-file change is the exception: every start
-  reads credentials files as they stand, so the next start applies it.
+  reads supported personas' credentials files as they stand. Refused personas
+  have no service credential read; restoration uses the current files.
 - **Dry run.** With `SLACK_DRY_RUN` set, no credentials file is read: a
   changed credentials file never shows as pending, and an added persona's
   credentials file isn't checked.
@@ -7472,15 +7504,62 @@ under `server-wide settings`. A persona with both an in-place change and
 changed credentials counts in both.
 `channel_mode` counts under `server-wide settings`.
 
-**Agent Delivery preparation.** A parsed addition, removal or value change gives this persona-prefixed line:
+**Agent Delivery transitions.** A missing or invalid value refuses only that
+persona, including in an all-refused candidate; another whole-file violation
+still makes the preview `INVALID`. These lines describe configuration effects,
+not live agent-director state. For an unchanged identity:
+
+```text
+persona "<name>" (key=<key>): agent_delivery set to "<value>": applied in place; it will be brought up when this change is confirmed; its Conversation is kept.
+persona "<name>" (key=<key>): <reasonText> It will be refused and will not run until a valid agent_delivery is added; its session and Conversation are kept.
+```
+
+`<value>` is validated `typed` or `busy_send`. `<reasonText>` is exactly one of
+the [safe reasons](#persona-entries); rejected values are never echoed.
+Restoration and refusal take effect only after confirmation; see
+[service effects and recovery](#a-persona-was-added-or-removed-by-a-confirmed-change).
+
+Only a valid-to-valid change retains this bridge clause:
 
 ```text
 persona "<name>" (key=<key>): agent_delivery changed: applied in place; this agent_delivery change has no effect on the Bot or its running session on this release, and its Conversation is kept; the next release requires agent_delivery on every Claude Bot and uses it from that Bot's first Launch there.
 ```
 
-Confirmation records the value, or its absence after removal, without changing the Bot on 0.19.3. A byte rewrite with the same parsed value is `no effective change`. Read the preview and confirm if intended, or undo/revert the edit; use [Confirming a change](../../docs/reload.md#confirming-a-change) and [Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery) for the maintained procedures.
+The same valid value or refusal kind has no Agent Delivery effect, even if
+invalid raw values differ. Missing-to-invalid or the reverse changes only the
+refusal information. A `no effective change` preview still lists candidate
+refusals; informational refusal lines add no count or lifecycle operation.
+Read the preview and confirm if intended, or undo/revert the edit; use
+[Confirming a change](../../docs/reload.md#confirming-a-change).
 
-Mixed edits keep every other effect clause on that same Bot line; only the Agent Delivery change has this no-effect promise.
+Identity changes take precedence over service changes. The exact refused
+addition and destructive-new forms are:
+
+```text
+persona "<name>" (key=<key>) is added: <reasonText> It will be refused and will not run until a valid agent_delivery is added.
+DESTRUCTIVE: persona "<name>" (key=<key>) <setting-change-prefix>: the old identity will be retired: its session stopped and never resumed. The new identity is recorded: <reasonText> It will be refused and will not run until a valid agent_delivery is added.
+```
+
+`<setting-change-prefix>` uses the ordinary destructive row below: `name changed`
+or each changed path, in `name`, `credentials_file`, `working_directory` order,
+joined by ` and `. A removal of a refused entry retains the ordinary removal
+and queue-retention line, followed by the first informational line below.
+A destructive old-refused/supported-new change retains ordinary fresh bring-up,
+followed by the second:
+
+```text
+persona "<name>" (key=<key>): the removed identity was refused: <reasonText>
+persona "<name>" (key=<key>): the old identity was refused: <reasonText>
+```
+
+A key-changing rename uses old removal/new addition; no retired old identity
+gets the unchanged-session promise. Displayed names/paths use the ordinary
+quoted escaping, with control characters escaped once in the complete line.
+Other non-destructive effects share one persona line, joined by `; `; a
+candidate refusal follows those effects as its own sentence. Restoration with
+changed credential content uses `credentials file "<path>" changed: the new content is used for bring-up`,
+or `credentials file "<path>" changed: it cannot be used (<cause>)`.
+It never promises a retained former connection or a second reconnect.
 
 **Line order and kinds.** After the header: removals, destructive modifies,
 additions, other changed personas (in `config.json` order), then server-wide settings, the switch's

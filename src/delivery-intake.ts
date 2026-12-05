@@ -1,6 +1,6 @@
 /** Post-accept immutable fixation shared by fresh and recovered work. */
 import type { WebClient } from '@slack/web-api'
-import { isOpenItem, isQueueItemClosed, QueueOutcomeFinal, type DeliveryQueue, type FixedRecord, type QueueAccept, type QueueItem, type QueueEvent, type ReactionAcceptedRecord, type WithdrawnRecord } from './delivery-queue.ts'
+import { isOpenItem, isQueueItemClosed, QueueAppendCancelled, QueueOutcomeFinal, type DeliveryQueue, type FixedRecord, type QueueAccept, type QueueItem, type QueueEvent, type ReactionAcceptedRecord, type WithdrawnRecord } from './delivery-queue.ts'
 import { buildReactionNoticeMessage, buildTagParts, NAME_LOOKUP_TIMEOUT_MS, TAG_MAX_BYTES, type ReactionNoticeInput, type TagMessage } from './tag-wrapper.ts'
 import { sanitizeFilename } from './lib.ts'
 import { RETYPE_BACKOFF_MS } from './delivery-constants.ts'
@@ -41,7 +41,7 @@ export interface DeliveryPreparation {
   recover(keys?: readonly string[]): Promise<void>
   /**
    * Recovery while intake runs: starts each key's current life and prepares
-   * under it only the open items already fixed or claimed (handed to
+   * under it only the open items replayed from disk, already fixed or claimed (handed to
    * `prepare`, or an injected accept past its zero-delay boundary), so work a
    * forget cancelled is fixed again while a Slack item still awaiting its ack
    * stays with its intake.
@@ -61,6 +61,8 @@ interface ReactionOutcome { record: FixedRecord | WithdrawnRecord; messageUnknow
  */
 interface PreparationLife {
   ended: boolean
+  /** Own recovery before even the first disk read has exposed an item. */
+  readonly recovery: { step: number; timer?: unknown; loading?: Promise<number | undefined> }
   readonly inFlight: Map<number, Promise<void>>
   readonly retries: Map<number, { step: number; timer?: unknown }>
   readonly fixedParts: Map<number, string[]>
@@ -89,12 +91,17 @@ export function createDeliveryPreparation(deps: DeliveryPreparationDeps): Delive
   function lifeOf(key: string): PreparationLife {
     let life = lives.get(key)
     if (!life) {
-      life = { ended: false, inFlight: new Map(), retries: new Map(), fixedParts: new Map(), reactionOutcomes: new Map() }
+      life = { ended: false, recovery: { step: 0 }, inFlight: new Map(), retries: new Map(), fixedParts: new Map(), reactionOutcomes: new Map() }
       lives.set(key, life)
     }
     return life
   }
-  const current = (life: PreparationLife): boolean => !stopped && !life.ended
+  // Refusal pauses this life; forget ends it. Stop retains its ordinary
+  // drain contract for already-started lookups and ready writes.
+  const canWrite = (key: string, life: PreparationLife): boolean => {
+    try { return !life.ended && (deps.queue.canPrepare?.(key) ?? true) } catch { return false }
+  }
+  const current = (key: string, life: PreparationLife): boolean => !stopped && canWrite(key, life)
   function claim(key: string, seq: number): void {
     let seqs = claimed.get(key)
     if (!seqs) { seqs = new Set(); claimed.set(key, seqs) }
@@ -115,13 +122,14 @@ export function createDeliveryPreparation(deps: DeliveryPreparationDeps): Delive
       ])
     } finally { if (timer !== undefined) clock.clearTimeout(timer) }
   }
-  function channelName(key: string, channel: string, type?: string): Promise<string> {
+  function channelName(key: string, channel: string, life: PreparationLife, type?: string): Promise<string> {
     if (type === 'im' || channel.startsWith('D')) return Promise.resolve('dm')
     let cache = channels.get(key)
     if (!cache) { cache = new Map(); channels.set(key, cache) }
     let result = cache.get(channel)
     if (!result) {
       result = bounded(async () => {
+        if (!canWrite(key, life)) return channel
         const info = await deps.clientFor(key)?.conversations.info({ channel })
         return info?.channel?.name?.replace(/^#/, '') || channel
       }, channel).then(name => {
@@ -148,8 +156,11 @@ export function createDeliveryPreparation(deps: DeliveryPreparationDeps): Delive
   }
   function appendPrepared(key: string, record: FixedRecord | WithdrawnRecord, life: PreparationLife): Promise<boolean> {
     const work = (appendWriters.get(key) ?? Promise.resolve()).catch(() => {}).then(async () => {
-      if (life.ended) return false
-      await deps.queue.append(key, record)
+      if (!canWrite(key, life)) return false
+      try { await deps.queue.append(key, record, () => canWrite(key, life)) } catch (error) {
+        if (error instanceof QueueAppendCancelled) return false
+        throw error
+      }
       return true
     })
     appendWriters.set(key, work)
@@ -165,11 +176,12 @@ export function createDeliveryPreparation(deps: DeliveryPreparationDeps): Delive
     let outcome = life.reactionOutcomes.get(a.seq)
     if (!outcome) {
       // Fresh lookups for every decision; the ordinary channel-name cache is not used.
-      const decision = await lookupReactionPreparation(key, a, { clientFor: deps.clientFor, resolveUserName: deps.resolveUserName, clock, lookupTimeoutMs: timeout })
+      const decision = await lookupReactionPreparation(key, a, { clientFor: deps.clientFor, resolveUserName: deps.resolveUserName, clock, lookupTimeoutMs: timeout, current: () => current(key, life) })
       const fresh = deps.queue.item(key, a.seq)
       if (!fresh || isQueueItemClosed(fresh)) return false
-      if (!current(life)) return fresh.fixed ? false : undefined
+      if (!current(key, life)) return fresh.fixed ? false : undefined
       if (fresh.fixed) return true
+      if (decision.kind === 'cancelled') return undefined
       if (decision.kind === 'fixed') {
         outcome = { record: { v: 1, kind: 'fixed', seq: a.seq, parts: buildTagParts(buildReactionNoticeMessage(reactionNotice(a, decision)), tagMaxBytes) }, messageUnknown: decision.messageUnknown }
       } else {
@@ -190,7 +202,7 @@ export function createDeliveryPreparation(deps: DeliveryPreparationDeps): Delive
     }
     life.reactionOutcomes.delete(a.seq)
     // The write stands, but a preparation stopped or forgotten during it logs and wakes nothing.
-    if (!current(life)) return false
+    if (!current(key, life)) return false
     report(key, a, outcome)
     return true
   }
@@ -204,7 +216,7 @@ export function createDeliveryPreparation(deps: DeliveryPreparationDeps): Delive
     if (item.fixed || isQueueItemClosed(item)) life.reactionOutcomes.delete(item.accepted.seq)
     // A withdrawn outcome is final, and an unreleased hold is not yet
     // delivery work: no fixation, retry or wake.
-    if (!current(life) || !isOpenItem(item)) return settled
+    if (!current(key, life) || !isOpenItem(item)) return settled
     if (!item.fixed && item.accepted.source === 'reaction') {
       // The queue admits a reaction record only in its validated reaction shape.
       const wake = await fixReaction(key, item.accepted as ReactionAcceptedRecord, life)
@@ -217,11 +229,11 @@ export function createDeliveryPreparation(deps: DeliveryPreparationDeps): Delive
         if (a.source !== 'slack') message = { user: a.sender, ts: a.ts, text: a.text }
         else {
           const [user, channel_name] = await Promise.all([
-            a.user ? bounded(() => deps.resolveUserName(key, a.user!), a.user) : Promise.resolve(a.username || a.bot_profile_name || a.bot_id || 'unknown'),
-            channelName(key, a.channel!, a.channel_type),
+            a.user ? bounded(() => canWrite(key, life) ? deps.resolveUserName(key, a.user!) : Promise.resolve(a.user!), a.user) : Promise.resolve(a.username || a.bot_profile_name || a.bot_id || 'unknown'),
+            channelName(key, a.channel!, life, a.channel_type),
           ])
           // A forgotten persona's lookup appends nothing; a stop, unlike a forget, still lets it append.
-          if (life.ended) return false
+          if (!canWrite(key, life)) return false
           message = { chat_id: a.channel, channel_name, message_id: a.ts, user, ts: a.ts, thread_ts: a.thread_ts, via: a.via, text: a.text }
           if (a.user) message.user_id = a.user
           else if (a.bot_id) message.bot_id = a.bot_id
@@ -236,38 +248,79 @@ export function createDeliveryPreparation(deps: DeliveryPreparationDeps): Delive
       if (!await appendPrepared(key, { v: 1, kind: 'fixed', seq: a.seq, parts }, life)) return false
       life.fixedParts.delete(a.seq)
     }
-    if (current(life)) await deps.wake?.(key)
+    if (current(key, life)) await deps.wake?.(key)
     return true
   }
   function prepare(key: string, item: QueueItem): Promise<void> {
     if (stopped || !isOpenItem(item)) return Promise.resolve()
-    try { void Promise.resolve(deps.onReceived?.(key, item)).catch(() => {}) } catch { /* reporting never owns acceptance */ }
     const life = lifeOf(key), seq = item.accepted.seq
     claim(key, seq)
+    if (!current(key, life)) return Promise.resolve()
+    try { void Promise.resolve(deps.onReceived?.(key, item)).catch(() => {}) } catch { /* reporting never owns acceptance */ }
+    if (!current(key, life)) return Promise.resolve()
     const existing = life.inFlight.get(seq)
     if (existing) return existing
     const old = life.retries.get(seq)
     if (old?.timer !== undefined) return Promise.resolve()
+    let needsRetry = true
     const work: Promise<void> = fix(key, item, life).then(settled => {
+      needsRetry = !settled
       life.retries.delete(seq)
       // An ended life's lookup appended nothing: the claim stays for the next life.
       if (settled) release(key, seq)
-    }).catch(error => {
-      // Fixation is entered only after Slack's ack. Retain ownership even
-      // when startup recover uses allSettled and this was the only message
-      //. No later item can pass this unfixed head.
-      if (current(life)) {
-        const retry = old ?? { step: 0 }
-        const spacing = deps.retryBackoffMs ?? RETYPE_BACKOFF_MS
-        retry.timer = clock.setTimeout(() => { retry.timer = undefined; void prepare(key, item).catch(() => {}) }, spacing[Math.min(retry.step++, spacing.length - 1)]!)
-        life.retries.set(seq, retry)
-      }
-      throw error
-    }).finally(() => { life.inFlight.delete(seq); running.delete(work) })
+    }).finally(() => {
+      life.inFlight.delete(seq); running.delete(work)
+      // Restoration may have joined a cancelled lookup. Before that shared
+      // promise settles, hand any unfixed claim to one bounded retry, even
+      // when cancellation returned normally rather than throwing.
+      if (!needsRetry || !current(key, life)) return
+      const fresh = deps.queue.item(key, seq)
+      if (!fresh || fresh.fixed || !isOpenItem(fresh)) return
+      const retry = old ?? { step: 0 }
+      const spacing = deps.retryBackoffMs ?? RETYPE_BACKOFF_MS
+      retry.timer = clock.setTimeout(() => {
+        retry.timer = undefined
+        if (current(key, life)) void prepare(key, item).catch(() => {})
+      }, spacing[Math.min(retry.step++, spacing.length - 1)]!)
+      life.retries.set(seq, retry)
+    })
     life.inFlight.set(seq, work)
     running.add(work)
-    try { deps.onPending?.(key) } catch { /* ownership notification cannot undo accepted work */ }
+    try { if (current(key, life)) deps.onPending?.(key) } catch { /* ownership notification cannot undo accepted work */ }
     return work
+  }
+
+  async function reclaim(key: string, life: PreparationLife): Promise<void> {
+    const keepGoing = () => current(key, life)
+    if (!keepGoing()) return
+    const recovery = life.recovery
+    let loading = recovery.loading, recoveredThrough: number | undefined
+    try {
+      if (!loading) {
+        if (recovery.timer !== undefined) { clock.clearTimeout(recovery.timer); recovery.timer = undefined }
+        // Share loading only. An old cancelled lookup must not prevent a
+        // restoration from recovering other eligible work in this life.
+        recovery.loading = loading = deps.queue.loadForRecovery?.(key, keepGoing) ?? Promise.resolve(0)
+      }
+      recoveredThrough = await loading
+    } catch { /* The queue reports the fault; this life owns the retry. */ }
+    finally { if (recovery.loading === loading) recovery.loading = undefined }
+    if (!keepGoing()) return
+    if (recoveredThrough === undefined) {
+      if (recovery.timer === undefined) {
+        const spacing = deps.retryBackoffMs ?? RETYPE_BACKOFF_MS
+        recovery.timer = clock.setTimeout(() => {
+          recovery.timer = undefined
+          if (keepGoing()) void reclaim(key, life).catch(() => {})
+        }, spacing[Math.min(recovery.step++, spacing.length - 1)]!)
+      }
+      return
+    }
+    recovery.step = 0
+    const seqs = claimed.get(key)
+    await Promise.allSettled(deps.queue.items(key)
+      .filter(item => isOpenItem(item) && (item.accepted.seq <= recoveredThrough || item.fixed !== undefined || seqs?.has(item.accepted.seq) === true))
+      .map(item => prepare(key, item)))
   }
   const api: DeliveryPreparation = {
     owns: (key, seq) => { const life = lives.get(key); return life !== undefined && (life.inFlight.has(seq) || life.retries.has(seq)) },
@@ -276,13 +329,7 @@ export function createDeliveryPreparation(deps: DeliveryPreparationDeps): Delive
       await Promise.allSettled(keys.flatMap(key => deps.queue.items(key).filter(isOpenItem).map(item => prepare(key, item))))
     },
     async reclaim(keys) {
-      await Promise.allSettled(keys.flatMap(key => {
-        lifeOf(key)
-        const seqs = claimed.get(key)
-        return deps.queue.items(key)
-          .filter(item => isOpenItem(item) && (item.fixed !== undefined || seqs?.has(item.accepted.seq) === true))
-          .map(item => prepare(key, item))
-      }))
+      await Promise.allSettled(keys.map(key => reclaim(key, lifeOf(key))))
     },
     async accept(key, input) {
       lifeOf(key)
@@ -296,7 +343,7 @@ export function createDeliveryPreparation(deps: DeliveryPreparationDeps): Delive
           if (stopped) return
           claim(key, item.accepted.seq)
           const life = lives.get(key)
-          if (life && current(life)) void prepare(key, item).catch(() => {})
+          if (life && current(key, life)) void prepare(key, item).catch(() => {})
         }, 0)
       }
       return result
@@ -307,11 +354,13 @@ export function createDeliveryPreparation(deps: DeliveryPreparationDeps): Delive
       if (!life) return
       life.ended = true
       lives.delete(key)
+      if (life.recovery.timer !== undefined) clock.clearTimeout(life.recovery.timer)
       for (const retry of life.retries.values()) if (retry.timer !== undefined) clock.clearTimeout(retry.timer)
     },
     async stop() {
       stopped = true
       for (const life of lives.values()) {
+        if (life.recovery.timer !== undefined) clock.clearTimeout(life.recovery.timer)
         for (const retry of life.retries.values()) if (retry.timer !== undefined) clock.clearTimeout(retry.timer)
         life.retries.clear()
       }

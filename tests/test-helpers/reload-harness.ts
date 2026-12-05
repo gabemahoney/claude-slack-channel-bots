@@ -1055,7 +1055,7 @@ export interface ReloadRunOptions {
    * binding's own, so a case can make the server's post-apply work fail
    * (a rejected promise) or never settle.
    */
-  onApplySettled?: (config: PersonaConfig) => unknown
+  onApplySettled?: (config: PersonaConfig, serviceKeys: readonly string[]) => unknown
   /**
    * The bound of the preparation's name and reaction lookups, on `run.clock`
    * (production's `NAME_LOOKUP_TIMEOUT_MS` by default). A case that holds a
@@ -1178,6 +1178,12 @@ export interface ReloadDeliveryDriver {
    * bound included).
    */
   until(predicate: () => boolean, limitMs?: number): Promise<void>
+  /**
+   * Advance only the fake clock, settling its registered I/O and promise
+   * continuations. Never tick or wake an engine: autonomous progress must
+   * come from production timers. Throws at the virtual-time bound.
+   */
+  untilClockOnly(predicate: () => boolean, limitMs?: number): Promise<void>
 }
 
 /** One server start over the harness's files; see the file comment. */
@@ -2155,6 +2161,8 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       dryRun,
       log,
       fs: runOpts.bringUpFs,
+      isShuttingDown: () => stopped,
+      incarnationFor: key => controller.sharedChannels()?.incarnation(key),
       launch: (persona) => launch(persona, 'retry'),
       // As server.ts wires it: a persona's claude_config_dir is checked
       // before its Slack step, and re-checked while it is held, exactly as
@@ -2743,6 +2751,15 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         errors,
         owns: (name, seq) => preparation.owns(personaKey(name), seq),
         transcripts: (name) => [...(transcripts.get(personaInstanceId(personaKey(name))) ?? [])],
+        async untilClockOnly(predicate, limitMs = 300_000) {
+          const clock = connections.clock
+          const end = clock.now() + limitMs
+          await clock.flush()
+          while (!predicate() && clock.now() < end) {
+            await clock.advanceTo(Math.min(end, clock.now() + DELIVERY_ROW_POLL_MS / 2))
+          }
+          if (!predicate()) throw new Error(`reload-harness: clock-only delivery condition was not reached by ${clock.now()} ms`)
+        },
         async until(predicate, limitMs = 300_000) {
           const clock = connections.clock
           const end = clock.now() + limitMs
@@ -2922,9 +2939,9 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       const lifecycle = createPersonaLifecycle({
         serialize: serializer!.run,
         bringUps: {
-          bringUp: (persona, applied) => {
+          bringUp: (persona, applied, options) => {
             calls.push(['bringUps.bringUp', persona.key])
-            return bringUps.bringUp(persona, applied)
+            return bringUps.bringUp(persona, applied, options)
           },
           cancel: rec('bringUps.cancel', (key) => bringUps.cancel(key)),
           // A query (a recovery's re-check): not recorded.
@@ -2981,8 +2998,15 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         notifier: threadMemory || runOpts.sharedStateReports ? noticeStack.notifier : { forget: rec('notifier.forget', () => 0) },
         appliedPersonas: () => controller.applied()?.config.personas ?? [],
         dryRun,
-        // An apply here never runs during shutdown.
-        isShuttingDown: () => false,
+        isShuttingDown: () => stopped,
+        incarnationFor: key => controller.sharedChannels()?.incarnation(key),
+        suspendService: key => {
+          calls.push(['suspendService', key])
+          deliveryLifecycle?.clearDeferred(key)
+          // The harness has no armed restart timer; retain its recorder.
+          calls.push(['cancelRestartTimer', key])
+          retryTimers?.stop(key, UNAVAILABLE_RETRY_STOP_NOT_UP)
+        },
         log,
         // As main binds it: a teardown stops the
 
@@ -3513,7 +3537,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       onApplySettled: (config, serviceKeys) => {
         settledConfigs.push(config)
         const reclaiming = preparation.reclaim(serviceKeys)
-        const observed = runOpts.onApplySettled?.(config)
+        const observed = runOpts.onApplySettled?.(config, serviceKeys)
         return observed === undefined ? reclaiming : observed
       },
     })
