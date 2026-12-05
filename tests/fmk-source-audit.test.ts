@@ -6847,7 +6847,9 @@ printf 'tail\\n\\n' >&2
       await waitForMainLoopRead(f)
       expect(f.rows('FileChanged')).toHaveLength(1)
       writeFileSync(join(root, 'release-wake'), '')
-      await f.wait(() => f.rows('FileChanged').length === 4)
+      await f.wait(() => f.rows('FileChanged').length === 4
+        && existsSync(join(root, 'wake-groups'))
+        && (readFileSync(join(root, 'wake-groups'), 'utf8').match(/\n/g)?.length ?? 0) >= 4)
       expect(readFileSync(join(root, 'wake-groups'), 'utf8')).toBe('1\n2\n1\n2\n')
       expect(f.submissions()).toHaveLength(1)
       expect(f.rows('UserPromptSubmit')).toHaveLength(1)
