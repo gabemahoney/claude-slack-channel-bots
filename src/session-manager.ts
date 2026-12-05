@@ -854,7 +854,7 @@ import {
   type OldLifeWaitRefusalAt,
 } from './old-life-wait.ts'
 import { recordStartupError } from './startup-errors.ts'
-import { getSessionByPersona, type SessionHeldDirectory } from './registry.ts'
+import { getSessionByPersona, observeNotUpSessionAdmission, type SessionHeldDirectory } from './registry.ts'
 import {
   PERSONA_TEARDOWN_NOTICE_DURING_WAIT,
   PERSONA_TEARDOWN_NOTICE_LABEL,
@@ -3678,7 +3678,9 @@ function remediationHint(error: AgentDirectorError): string {
  *   - `ok`: typed reconnect observed a distinct connected MCP registry entry,
  *     or the covered reconnect completed its checked resume/reuse;
  *   - `connection-unconfirmed`: typed input completed but a fresh MCP
- *     connection was not confirmed. Eligible work stays deferred; a retired
+ *     connection was not confirmed within 10 s, or confirmation ended early
+ *     because the persona was not up or admission refused it after Enter.
+ *     Eligible work stays deferred; a retired
  *     lifecycle is never re-armed. No input hold or failure is counted;
  *   - `dead-session`: the caller recovers the persona (the ladder through its
  *     find-missing run and resume/fresh-spawn, the restart adapter by
@@ -4086,6 +4088,7 @@ export async function reconnectMcpWithCause(
   if (gateChoice !== 'runReconnect') return defer()
   const release = life?.acquire(key, 'reconnect')
   if (life && !release) return defer()
+  let admission: ReturnType<typeof observeNotUpSessionAdmission> | undefined
   let input = getInput(), textCall = false
   const holds = submissionInputServices?.holds
   let holdRevision = stored?.kind === 'record' ? stored.record.revision : undefined
@@ -4143,6 +4146,7 @@ export async function reconnectMcpWithCause(
     // original object reference. Snapshot just before its resumed Enter.
     input!.connectionBaseline ??= { entry: getSessionByPersona(key) }
     const priorConnection = input!.connectionBaseline.entry
+    admission = observeNotUpSessionAdmission(key)
     await withOutageDetection(key, undefined, 'send-keys', client => client.sendKeys({ instance_id: personaInstanceId(key), key: 'Enter' }))
     const confirmBy = _now() + TYPED_RECONNECT_CONFIRM_MS
     if (!personaEligibleNow(key)) return { outcome: 'transient' }
@@ -4151,6 +4155,7 @@ export async function reconnectMcpWithCause(
     const ready = () => personaEligibleNow(key) && deliveryLifecycle === life &&
       (!life || (life.active(key) && !life.inputHeld(key) && life.ownsLease(key, release)))
     const confirmed = await confirmTypedReconnect(key, priorConnection, confirmBy, ready,
+      () => personaUpNow(key) && admission?.refused !== true,
       ms => life ? life.pause(ms) : new Promise(resolve => setTimeout(resolve, ms)))
     if (!ready()) return { outcome: 'connection-unconfirmed', cancelled: true }
     if (!confirmed) {
@@ -4186,20 +4191,23 @@ export async function reconnectMcpWithCause(
     if (deliveryKeyFailureOutcome.outcome === 'dead-session') { if (getInput() === input) clearInput(); life?.clearDeferred(key) }
     else life?.defer(key)
     return deliveryKeyFailureOutcome
-  } finally { release?.() }
+  } finally { admission?.stop(); release?.() }
 }
 
-/** Observe MCP identity only: no AD state inference or additional input. */
+/** Observe MCP identity for at most 10 s; a fresh admitted connection wins.
+ * Otherwise, not-up state or a refusal since Enter ends the wait early; no AD calls. */
 async function confirmTypedReconnect(
   key: string,
   prior: object | undefined,
   deadline: number,
   ready: () => boolean,
+  possible: () => boolean,
   pause: (ms: number) => Promise<void>,
 ): Promise<boolean> {
   while (ready()) {
     const current = getSessionByPersona(key)
     if (current?.connected === true && current !== prior) return true
+    if (!possible()) return false
     const remaining = deadline - _now()
     if (remaining <= 0) return false
     await pause(Math.min(TYPED_RECONNECT_POLL_MS, remaining))

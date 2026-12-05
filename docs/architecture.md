@@ -776,9 +776,17 @@ A definite text refusal clears only its own revision; validated native no-input 
 
 After accepted Enter, typed reconnect holds its lease while checking the persona's MCP registry entry: it must be connected and a different object from the entry captured just before text. The process-local draft keeps that baseline through Enter-only retries; a durable `text-ready` draft restored after restart instead captures it just before resumed Enter. No registry object is persisted.
 
-Confirmation checks immediately, then every `TYPED_RECONNECT_POLL_MS` (100 ms), including a final check at `TYPED_RECONNECT_CONFIRM_MS` (10 s after Enter). Fresh evidence clears deferred reconnect and returns `ok`; expiry returns `connection-unconfirmed` and keeps or arms deferred retry. This is separate from input uncertainty: accepted keys alone neither establish a connection nor create an input hold.
+`observeNotUpSessionAdmission` in `src/registry.ts` starts immediately before Enter and observes only future not-up admission refusals for this persona during this attempt. It retains no refusal history and is disposed in `finally`, which also releases the lease.
 
-The wait remains bound to its exact acquired lease. Lifecycle invalidation, teardown/shutdown or a newer reconnect cancels it without late success, clearing another run's deferral or re-arming retry. Confirmation reads only the registry, with no pane/TUI reads or new diagnostic line.
+Confirmation reads the MCP registry plus CSCB's persona-up state, checking immediately, then every `TYPED_RECONNECT_POLL_MS` (100 ms), with a final check at `TYPED_RECONNECT_CONFIRM_MS` (10 s after Enter) if still waiting. A fresh distinct connected entry wins even if this attempt observed a refusal: it clears deferred reconnect and returns `ok`.
+
+Without that fresh entry, a persona that is down or a not-up refusal observed for this attempt ends confirmation early as `connection-unconfirmed`; deadline expiry returns the same outcome. Both release the lease, keep or arm deferred retry and record no success. This is separate from input uncertainty: accepted keys alone neither establish a connection nor create an input hold.
+
+The wait remains bound to its exact acquired lease. Lifecycle invalidation, teardown/shutdown or a newer reconnect cancels it without late success, clearing another run's deferral or re-arming retry. Confirmation makes no additional AD calls or pane/TUI reads and emits no new diagnostic line.
+
+For an idle engine, `delivery-lifecycle.ts` owns the deferred typed reconnect's 5 s retry timer. The callback in `delivery-engine.ts` re-arms every 5 s without typing while the persona is down or latched, and rechecks both conditions after awaited client creation.
+
+Once the persona is up and otherwise eligible, reconnect text is attempted at the next tick, within 5 s; the normal AD guards and text-to-Enter delay still apply. The collision ladder is unchanged.
 
 `server.ts` loads configured persona holds before clients, engines or startup input, clears plain crash intents and only proven delivered-item holds (below), and remembers `text-ready` drafts. It shares the same store through `setSubmissionInputServices` and delivery-engine dependencies, loading newly configured keys before reconnect/connected shortcuts or delivery client access. Uncertain records and record/IO faults hold input closed; failed durable removal also stays blocked.
 
