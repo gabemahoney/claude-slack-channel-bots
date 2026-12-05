@@ -103,6 +103,8 @@ CSCB stores accepted messages and Reaction Notices, then delivers their text in 
 
 The running Bot's Agent Delivery is **Typed** (`typed`), where CSCB types the tagged text into the terminal as a person would, or **Busy Send** (`busy_send`), which uses busy send to hold messages and hand them over when the Bot is ready. Typed is needed where Busy Send is refused, such as InferenceHub/Bedrock. See the [`agent_delivery` field reference](configuration.md#persona-fields); it is separate from each channel entry's `delivery`, which selects which messages reach the persona.
 
+A confirmed change between the two values begins at the Bot's next Launch, when CSCB starts or resumes it through agent-director; the current Launch keeps its value until then. The last confirmed choice wins, including a change back before Launch, and the Bot keeps its Conversation. After `reload-applied`, `claude-slack-channel-bots clean_restart <bot>` applies a delivery-only change at once; see [reload timing](reload.md#when-next-launch-and-server-wide-changes-take-effect).
+
 A message from Slack carries a `via` attribute that says how it reached the persona; an injected message (a scheduled prompt or an `/interject` message) carries no `via`. Its free-form `user` label, even one starting with `cscb-cron:`, cannot make it look like a Slack message. Which channels a persona serves, and at which delivery, depends on the channel mode (see [Channel modes](channel-modes.md#channel-modes)).
 
 A received item is durably stored; delivered means its complete text is confirmed in the bot’s transcript, whose records confirm only that exact message, never whether the bot is idle. Delivery is at-least-once: an open, unconfirmed item is offered again, so the bot may see it more than once.

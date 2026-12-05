@@ -7574,11 +7574,13 @@ the [safe reasons](#persona-entries); rejected values are never echoed.
 Restoration and refusal take effect only after confirmation; see
 [service effects and recovery](#a-persona-was-added-or-removed-by-a-confirmed-change).
 
-Only a valid-to-valid change retains this bridge clause:
+Only a valid-to-valid change has this next-Launch clause:
 
 ```text
-persona "<name>" (key=<key>): agent_delivery changed: applied in place; this agent_delivery change has no effect on the Bot or its running session on this release, and its Conversation is kept; the next release requires agent_delivery on every Claude Bot and uses it from that Bot's first Launch there.
+persona "<name>" (key=<key>): agent_delivery changed from "<before>" to "<after>": takes effect at its next Launch; the running session keeps its current Agent Delivery until then; its Conversation is kept; claude-slack-channel-bots clean_restart '<name>' applies the change at once.
 ```
+
+Both values are validated `typed` or `busy_send`; the command shell-quotes the name when it is a safe single-line operand, otherwise uses the unquoted key (including names starting with `-` or containing control characters or a backtick). Confirmation records the change without a lifecycle call; the last confirmed value reaches the next Launch, including a change back before then. A delivery-only `clean_restart` keeps the Conversation; mixed directory, model or effort changes retain their independent Conversation rules.
 
 The same valid value or refusal kind has no Agent Delivery effect, even if
 invalid raw values differ. Missing-to-invalid or the reverse changes only the

@@ -34,12 +34,14 @@
  * local validity, the bring-up state, whether an added persona can come up)
  * is passed in by the caller. The same plan always renders the same text.
  * The plan and every output hold persona keys and names, paths and setting
- * names only: never a token, credentials content or a digest.
+ * names and validated Agent Delivery values only: never a token,
+ * credentials content or a digest.
  *
  * SPDX-License-Identifier: MIT
  */
 
-import { queueRetentionClause, restoredAgentDeliveryClause, REFUSED_AGENT_CLAUSE, REFUSED_AGENT_KEPT_CLAUSE } from './reload-preview-clauses.ts'
+import { agentDeliveryChangeClause, queueRetentionClause, restoredAgentDeliveryClause, REFUSED_AGENT_CLAUSE, REFUSED_AGENT_KEPT_CLAUSE } from './reload-preview-clauses.ts'
+export { agentDeliveryChangeClause } from './reload-preview-clauses.ts'
 import { REVIEW_OMISSION_CLAUSE, REVIEW_FUTURE_CLAUSE, REVIEW_RESET_CLAUSE, REVIEW_RETENTION_CLAUSE, REVIEW_ABSENCE_REPLACEMENT } from './reload-preview-clauses.ts'
 import type { ReviewedChannelEffect } from './shared-channels.ts'
 import type { MembershipReading } from './channel-membership.ts'
@@ -63,6 +65,7 @@ import {
 import { isCredentialsBroken, type PersonaBringUpState } from './persona-bringup-controller.ts'
 import type { CredentialsDigest } from './persona-credentials.ts'
 import { escapeCause } from './persona-diagnostics.ts'
+import { shellQuoteSessionName } from './conflict-latch.ts'
 import { effectiveClaudeConfigDirs, renderPersonaRef } from './persona-identity.ts'
 import { DESTRUCTIVE_PREFIX, DESTRUCTIVE_RETIRED_CLAUSE, REMOVED_RETIRED_CLAUSE } from './reload-preview-clauses.ts'
 
@@ -222,7 +225,7 @@ export type DestructiveSetting = (typeof DESTRUCTIVE_SETTINGS)[number]
 /**
  * The settings applied in place, immediately,
  * in the order they are reported. Both modes use the same channel list,
- * destination, DM, reply reminder, Reaction Notice and Agent Delivery settings.
+ * destination, DM, reply reminder and Reaction Notice settings.
  */
 export const IN_PLACE_SETTINGS = [
   'channels',
@@ -232,11 +235,13 @@ export const IN_PLACE_SETTINGS = [
   'dm.contact',
   'stop_hook_bootstrap',
   'reaction_notices',
-  'agent_delivery',
 ] as const
 
-/** A setting applied in place. `channels`: the set of channel IDs; `delivery`: a kept channel's mode. */
-export type InPlaceSetting = (typeof IN_PLACE_SETTINGS)[number]
+/** An ordinary setting applied in place. */
+type OrdinaryInPlaceSetting = (typeof IN_PLACE_SETTINGS)[number]
+
+/** Service transitions retain their setting name; supported delivery changes are next-launch only. */
+export type InPlaceSetting = OrdinaryInPlaceSetting | 'agent_delivery'
 
 /** The server-wide setting that picks the channel mode; it has a preview line of its own. */
 export const MODE_SWITCH_SETTING = 'channel_mode'
@@ -244,9 +249,9 @@ export const MODE_SWITCH_SETTING = 'channel_mode'
 /**
  * The settings that take effect at the persona's next launch, in the order
  * they are reported. `claude_config_dir` may be set on the persona or
- * inherited; `model` and `effort` are set per persona only.
+ * inherited; `model`, `effort` and `agent_delivery` are set per persona only.
  */
-export const NEXT_LAUNCH_SETTINGS = ['claude_config_dir', 'model', 'effort'] as const
+export const NEXT_LAUNCH_SETTINGS = ['claude_config_dir', 'model', 'effort', 'agent_delivery'] as const
 
 /** A setting that takes effect at the persona's next launch. */
 export type NextLaunchSetting = (typeof NEXT_LAUNCH_SETTINGS)[number]
@@ -354,9 +359,11 @@ export interface CredentialsPersonaChange extends ChangePlanPersonaRef {
 
 /** A persona whose next launch changes. */
 export interface NextLaunchPersonaChange extends ChangePlanPersonaRef {
+  /** Both values come from supported entries, never from rejected input. */
+  agentDelivery?: { before: AgentDelivery; after: AgentDelivery }
   /**
    * Settings the persona's own entry changed, in `NEXT_LAUNCH_SETTINGS`
-   * order; a changed `model` or `effort` is always here.
+   * order; changed `model`, `effort` and supported `agent_delivery` are always here.
    */
   own: NextLaunchSetting[]
   /**
@@ -532,11 +539,11 @@ function samePathWith(facts: ChangePlanFacts): (a: string | undefined, b: string
   return (a, b) => a === b || (a !== undefined && b !== undefined && facts.realPath(a) === facts.realPath(b))
 }
 
-/** Shared channel, destination, DM, reminder, Reaction Notice and Agent Delivery settings apply in place in either mode. */
-function personaSectionChanges(before: ConfiguredPersona, after: ConfiguredPersona): InPlaceSetting[] {
+/** Shared channel, destination, DM, reminder and Reaction Notice settings apply in place in either mode. */
+function personaSectionChanges(before: ConfiguredPersona, after: ConfiguredPersona): OrdinaryInPlaceSetting[] {
   const was = new Map(before.channels.map((c) => [c.id, c.delivery]))
   const now = new Map(after.channels.map((c) => [c.id, c.delivery]))
-  const changed: Record<InPlaceSetting, boolean> = {
+  const changed: Record<OrdinaryInPlaceSetting, boolean> = {
     channels: was.size !== now.size || [...now.keys()].some((id) => !was.has(id)),
     delivery: [...now].some(([id, delivery]) => was.has(id) && was.get(id) !== delivery),
     permission_prompts: before.permission_prompts !== after.permission_prompts,
@@ -544,9 +551,6 @@ function personaSectionChanges(before: ConfiguredPersona, after: ConfiguredPerso
     'dm.contact': before.dm.contact !== after.dm.contact,
     stop_hook_bootstrap: before.stop_hook_bootstrap !== after.stop_hook_bootstrap,
     reaction_notices: before.reaction_notices !== after.reaction_notices,
-    agent_delivery: isSupportedPersona(before) && isSupportedPersona(after)
-      ? before.agent_delivery !== after.agent_delivery
-      : before.agentStatus !== after.agentStatus || before.refusal?.reason !== after.refusal?.reason,
   }
   return IN_PLACE_SETTINGS.filter((setting) => changed[setting])
 }
@@ -579,18 +583,26 @@ function settingOf(config: PersonaConfig, name: string): unknown {
  * changed and the persona's value followed it: equal to the applied default
  * before and to the candidate default after. Any other change is its own, and
  * so is every change of a setting outside `INHERITED_DEFAULTS` (`model`,
- * `effort`), which has no top-level value.
+ * `effort`, `agent_delivery`), which has no top-level value.
  */
 function nextLaunchChanges(
-  before: PersonaFields,
-  after: PersonaFields,
+  before: ConfiguredPersona,
+  after: ConfiguredPersona,
   applied: PersonaConfig,
   candidate: PersonaConfig,
   samePath: ReturnType<typeof samePathWith>,
-): { own: NextLaunchSetting[]; inherited: NextLaunchSetting[] } {
+): Pick<NextLaunchPersonaChange, 'own' | 'inherited' | 'agentDelivery'> {
   const own: NextLaunchSetting[] = []
   const inherited: NextLaunchSetting[] = []
+  let agentDelivery: NextLaunchPersonaChange['agentDelivery']
   for (const setting of NEXT_LAUNCH_SETTINGS) {
+    if (setting === 'agent_delivery') {
+      if (isSupportedPersona(before) && isSupportedPersona(after) && before.agent_delivery !== after.agent_delivery) {
+        own.push(setting)
+        agentDelivery = { before: before.agent_delivery, after: after.agent_delivery }
+      }
+      continue
+    }
     const same = (a: unknown, b: unknown): boolean => sameSetting(setting, a, b, samePath)
     if (same(before[setting], after[setting])) continue
     if (!isInheritedDefault(setting)) {
@@ -602,7 +614,7 @@ function nextLaunchChanges(
     const followsDefault = !same(topBefore, topAfter) && same(before[setting], topBefore) && same(after[setting], topAfter)
     ;(followsDefault ? inherited : own).push(setting)
   }
-  return { own, inherited }
+  return { own, inherited, ...(agentDelivery ? { agentDelivery } : {}) }
 }
 
 /**
@@ -655,13 +667,13 @@ function configDirsDiffer(applied: PersonaConfig, candidate: PersonaConfig, home
  *   everything fresh;
  * - modified in place: `channels` (the set of IDs), a kept channel's
  *   `delivery`, `permission_prompts`, `dm.enabled`, `dm.contact` or
- *   `stop_hook_bootstrap`, `reaction_notices` or the normalized
- *   `agent_delivery` declaration changed. The same fields apply in both modes;
+ *   `stop_hook_bootstrap` or `reaction_notices` changed, or the normalized
+ *   Agent service eligibility changed. The same fields apply in both modes;
  * - credentials changed: same `credentials_file` by real path, and the
  *   current digest or marker differs from the held one (never in dry run or
  *   with nothing held). May come with in-place changes;
  * - next launch: `claude_config_dir` (by real path) changed, marked own or
- *   inherited, or `model` or `effort` (as written) changed, always own (see
+ *   inherited, or `model`, `effort` or supported `agent_delivery` changed, always own (see
  *   `nextLaunchChanges`);
  * - otherwise unchanged.
  *
@@ -746,9 +758,10 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
       continue
     }
     let changed = false
-    const settings = personaSectionChanges(before, persona)
+    const settings: InPlaceSetting[] = personaSectionChanges(before, persona)
+    const agentChange = agentServiceChange(before, persona)
+    if (agentChange) settings.push('agent_delivery')
     if (settings.length > 0) {
-      const agentChange = agentServiceChange(before, persona)
       plan.inPlace.push({ ...ref, settings, ...(agentChange ? { agentChange } : {}) })
       changed = true
     }
@@ -979,13 +992,14 @@ function addedLine(p: AddedPersonaChange, refused?: RefusedPersonaChange): strin
 export type NextLaunchLine = 'own' | 'top-level'
 
 /** The clause groups of the `NEXT_LAUNCH_SETTINGS`: each setting's effect is worded by its group. */
-type NextLaunchClauseGroup = 'claude_config_dir' | 'model_effort'
+type NextLaunchClauseGroup = 'claude_config_dir' | 'model_effort' | 'agent_delivery'
 
 /** The one clause group of each next-launch setting. */
 const NEXT_LAUNCH_CLAUSE_GROUP = {
   claude_config_dir: 'claude_config_dir',
   model: 'model_effort',
   effort: 'model_effort',
+  agent_delivery: 'agent_delivery',
 } as const satisfies Record<NextLaunchSetting, NextLaunchClauseGroup>
 
 /** The clause groups of the `INHERITED_DEFAULTS`: the only groups with a top-level line. */
@@ -1004,7 +1018,7 @@ function nextLaunchWhose(line: NextLaunchLine): string {
  * started with.
  */
 const NEXT_LAUNCH_CLAUSES: {
-  [G in NextLaunchClauseGroup]: (line: G extends TopLevelClauseGroup ? NextLaunchLine : 'own') => string
+  [G in Exclude<NextLaunchClauseGroup, 'agent_delivery'>]: (line: G extends TopLevelClauseGroup ? NextLaunchLine : 'own') => string
 } = {
   claude_config_dir: (line) =>
     `takes effect at ${nextLaunchWhose(line)} next launch, which starts fresh (the conversation is not resumed), instance kept until then`,
@@ -1014,13 +1028,14 @@ const NEXT_LAUNCH_CLAUSES: {
 }
 
 /**
- * The effect clause of a next-launch setting on `line`, as the preview words
+ * The directory/model/effort clause on `line`, as the preview words
  * it: the one builder of these clauses, so tests build their expected lines
- * from it. Only an inherited default has a top-level form. Pure.
+ * from it. Only an inherited default has a top-level form; delivery uses
+ * `agentDeliveryChangeClause` with validated plan metadata. Pure.
  */
 export function nextLaunchClause(setting: InheritedDefault, line: NextLaunchLine): string
-export function nextLaunchClause(setting: NextLaunchSetting, line: 'own'): string
-export function nextLaunchClause(setting: NextLaunchSetting, line: NextLaunchLine): string {
+export function nextLaunchClause(setting: Exclude<NextLaunchSetting, 'agent_delivery'>, line: 'own'): string
+export function nextLaunchClause(setting: Exclude<NextLaunchSetting, 'agent_delivery'>, line: NextLaunchLine): string {
   if (isInheritedDefault(setting)) return NEXT_LAUNCH_CLAUSES[NEXT_LAUNCH_CLAUSE_GROUP[setting]](line)
   if (line !== 'own') throw new Error(`${setting} has no top-level next-launch clause`)
   return NEXT_LAUNCH_CLAUSES[NEXT_LAUNCH_CLAUSE_GROUP[setting]](line)
@@ -1068,14 +1083,10 @@ function credentialsEffect(c: CredentialsPersonaChange): string {
     : `${unusable}: the current connection is kept, instance kept`
 }
 
-/** The preview effect of a bridge Agent Delivery declaration change; never describes other edits. */
-export const BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE =
-  'agent_delivery changed: applied in place; this agent_delivery change has no effect on the Bot or its running session on this release, and its Conversation is kept; the next release requires agent_delivery on every Claude Bot and uses it from that Bot\'s first Launch there'
-
 /**
  * One persona's non-destructive effects, or undefined when it has none with a
  * line of its own. Its own next-launch changes state one clause per group
- * (`nextLaunchGroups`), naming the changed keys and never a value; only the
+ * (`nextLaunchGroups`), naming the changed keys and validated delivery values; only the
  * `claude_config_dir` clause carries the claude_config_dir warning
  * (`configDirWarning`).
  */
@@ -1092,12 +1103,19 @@ function modifiedLine(
     if (settings.length > 0) effects.push(`${settings.join(', ')} changed: applied in place immediately, instance kept`)
     if (inPlace.agentChange?.kind === 'bring-up') {
       effects.push(restoredAgentDeliveryClause(inPlace.agentChange.agentDelivery))
-    } else if (!inPlace.agentChange && inPlace.settings.includes('agent_delivery')) {
-      effects.push(BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE)
     }
   }
   if (nextLaunch !== undefined) {
     for (const { group, settings } of nextLaunchGroups(nextLaunch.own)) {
+      if (group === 'agent_delivery') {
+        const values = nextLaunch.agentDelivery!
+        // Names beginning with '-' are CLI flags; escaped names would target
+        // different bytes. Keys are always safe, unambiguous CLI operands.
+        const quotedName = !ref.name.startsWith('-') && escapeCause(ref.name) === ref.name
+          ? shellQuoteSessionName(ref.name) : null
+        effects.push(agentDeliveryChangeClause(values.before, values.after, quotedName ?? ref.key))
+        continue
+      }
       const warning =
         group === 'claude_config_dir' ? configDirWarning(nextLaunch.configDirUnresolvable, 'at that launch') : ''
       effects.push(`${settings.join(', ')} changed: ${NEXT_LAUNCH_CLAUSES[group]('own')}${warning}`)

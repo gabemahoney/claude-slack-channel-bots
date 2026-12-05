@@ -461,7 +461,7 @@ import { APPLY_FILE_SUFFIX, PENDING_FILE_SUFFIX } from '../src/reload.ts'
 import { REVIEW_REQUEST_SUFFIX } from '../src/reload-request.ts'
 import { RELOAD_NOOP } from '../src/reload-apply.ts'
 import {
-  BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE,
+  agentDeliveryChangeClause,
   buildChangePlan,
   DESTRUCTIVE_PREFIX,
   DESTRUCTIVE_SETTINGS,
@@ -975,6 +975,7 @@ describe('README.md', () => {
       claude_config_dir: 'Kept until the next launch',
       model: 'Kept until the next launch',
       effort: 'Kept until the next launch',
+      agent_delivery: 'Kept until the next launch',
     }
 
     /**
@@ -997,7 +998,7 @@ describe('README.md', () => {
     /** Shared review also covers same-value assignments, with no ordinary in-place diff. */
     const SHARED_REVIEW_ROW: Expected = { label: 'reviewed channel assignments', find: naming('channels'), session: 'Kept', destructive: false }
 
-    const AGENT_DELIVERY_ROW: Expected = { label: 'agent_delivery declaration', find: naming('agent_delivery'), session: 'Kept', destructive: false }
+    const AGENT_DELIVERY_ROW: Expected = { label: 'agent_delivery declaration', find: naming('agent_delivery'), session: NEXT_LAUNCH_SESSION.agent_delivery, destructive: false }
 
     /**
      * One entry per change kind and shared review the plan classifies,
@@ -1018,7 +1019,7 @@ describe('README.md', () => {
       // removal/destructive/addition rows still own their identity effects.
       refused: [AGENT_DELIVERY_ROW],
       inPlace: [
-        { label: IN_PLACE_SETTINGS.filter(s => s !== 'stop_hook_bootstrap' && s !== 'agent_delivery').join(', '), find: naming(...IN_PLACE_SETTINGS.filter(s => s !== 'stop_hook_bootstrap' && s !== 'agent_delivery')), session: 'Kept', destructive: false },
+        { label: IN_PLACE_SETTINGS.filter(s => s !== 'stop_hook_bootstrap').join(', '), find: naming(...IN_PLACE_SETTINGS.filter(s => s !== 'stop_hook_bootstrap')), session: 'Kept', destructive: false },
         { label: 'stop_hook_bootstrap', find: naming('stop_hook_bootstrap'), session: 'Kept', destructive: false },
         AGENT_DELIVERY_ROW,
       ],
@@ -1125,7 +1126,7 @@ describe('README.md', () => {
       const EDITS: readonly [how: string, edit: (line: string) => string][] = [
         ['removed', () => ''],
         ['duplicated', (line) => `${line}\n${line}`],
-        ['with its Live session changed', (line) => line.replace(/\| Kept \|$/, '| Not affected |')],
+        ['with its Live session changed', (line) => line.replace(/\| Kept(?: until the next launch)? \|$/, '| Not affected |')],
         [`with ${DESTRUCTIVE_PREFIX} in its Once confirmed cell`, (line) => line.replace(/^(\|[^|]+\| )/, `$1Previewed ${DESTRUCTIVE_PREFIX} `)],
       ]
 
@@ -10396,14 +10397,14 @@ const AGENT_DELIVERY_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[]
     /before[^.]*earlier[^.]*read/i,
     /verif[^.]*`config\.json\.last-applied`[^.]*no longer[^.]*`agent_delivery`/i,
   ]]],
-  [RELOAD_DOC, ['agent_delivery distinguishes restoration, refusal and the valid-to-valid bridge with its Conversation kept', text => {
+  [RELOAD_DOC, ['agent_delivery distinguishes restoration, refusal and valid-to-valid next-Launch changes with its Conversation kept', text => {
     const table = firstTable(requiredSection(text, '## What a confirmation applies', RELOAD_DOC))
     const rows = table.rows.filter(([change]) => codeSpans(change).includes('agent_delivery'))
     if (rows.length !== 1) throw new Error(`expected one agent_delivery effect row, found ${rows.length}`)
     return flat(rows[0].join(' '))
-  }, [/in.place/i, /refus/i, /brought up|bring.up/i, /confirm/i, /valid.to.valid/i, /no effect/i, /Conversation(?: is)? kept/i]]],
-  [RELOAD_DOC, ['preview shows refusal even without an effective change and scopes the bridge to valid-to-valid edits', sectionOf(RELOAD_DOC, '## Reading the preview'), [
-    code('agent_delivery'), /no effect/i, /valid.to.valid/i,
+  }, [/refus/i, /brought up|bring.up/i, /confirm/i, /valid.to.valid/i, /next Launch/i, code('claude-slack-channel-bots clean_restart <bot>'), /Conversation(?: is)? kept/i]]],
+  [RELOAD_DOC, ['preview shows refusals and the valid-to-valid next-Launch effect', sectionOf(RELOAD_DOC, '## Reading the preview'), [
+    code('agent_delivery'), agentDeliveryChangeClause('busy_send', 'typed', "'helpdesk'"), /valid.to.valid/i,
     /refus/i, /no effective change/i, /all.refused/i, /INVALID/,
     /Conversation(?: is)? kept/i, /retir/i,
     '(../skills/debug-slack-channel-bots/SKILL.md#pending-changes)',
@@ -10412,8 +10413,8 @@ const AGENT_DELIVERY_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[]
     code('agent_delivery'), /required/i, /refus/i, ...AGENT_DELIVERY_VALUES.map(value => code(JSON.stringify(value))),
     /absence|absent|omitted/i, /record/i,
   ]]],
-  [ARCHITECTURE_FILE, ['normalized refusal and restoration are classified once while valid-to-valid edits keep the bridge', sectionOf(ARCHITECTURE_FILE, '#### The change plan'), [
-    code('agent_delivery'), /in.place/i, /no effect/i, /valid.to.valid/i,
+  [ARCHITECTURE_FILE, ['normalized service transitions remain in place while valid-to-valid edits are next-Launch only', sectionOf(ARCHITECTURE_FILE, '#### The change plan'), [
+    code('agent_delivery'), /in.place/i, /valid.to.valid/i, /next.launch/i, code('NextLaunchPersonaChange.agentDelivery'), /validated/i,
     /refus/i, /bring.up|brought up/i, /same[^.]*no effective change/i,
     /informational/i, /retir/i,
   ]]],
@@ -10421,8 +10422,8 @@ const AGENT_DELIVERY_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[]
     buildAgentDeliveryMissingReason(), buildAgentDeliveryInvalidReason(), /case.sensitive/i, /startup/i,
     PERSONA_AGENT_REFUSED, /never echoed|never echoes|does not echo/i, /refus/i,
   ]]],
-  [DEBUG_SKILL_FILE, ['refusal and restoration previews quote their owners alongside the scoped bridge', sectionOf(DEBUG_SKILL_FILE, '### Pending changes'), [
-    `${BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE}.`, /valid.to.valid/i, /confirm/i, /undo|revert/i,
+  [DEBUG_SKILL_FILE, ['refusal and restoration previews quote their owners alongside the next-Launch delivery clause', sectionOf(DEBUG_SKILL_FILE, '### Pending changes'), [
+    `${agentDeliveryChangeClause('<before>', '<after>', "'<name>'")}.`, /valid.to.valid/i, /confirm/i, /undo|revert/i,
     recoveryClauses.restoredAgentDeliveryClause('<value>'),
     recoveryClauses.REFUSED_AGENT_CLAUSE, recoveryClauses.REFUSED_AGENT_KEPT_CLAUSE,
     /no effective change/i, /retir/i,

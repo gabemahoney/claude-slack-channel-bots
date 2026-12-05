@@ -168,7 +168,7 @@ describe('every persona field the loader accepts is classified', () => {
  * The next-launch settings with no top-level value: set on a persona entry
  * only, so no persona inherits them and none is a persona default.
  */
-const NEXT_LAUNCH_WITHOUT_TOP_LEVEL: readonly string[] = ['model', 'effort']
+const NEXT_LAUNCH_WITHOUT_TOP_LEVEL: readonly string[] = ['model', 'effort', 'agent_delivery']
 
 describe('every top-level key the loader accepts is compared', () => {
   // A top-level key is a persona default when a persona entry accepts it too:
@@ -187,11 +187,11 @@ describe('every top-level key the loader accepts is compared', () => {
     expect(IN_PLACE_SETTINGS).toContain('stop_hook_bootstrap')
   })
 
-  // When this fails for model or effort: it gained a top-level key or left
+  // When this fails for an own-only setting: it gained a top-level key or left
   // NEXT_LAUNCH_SETTINGS. Either is a change of its reload effect; if
   // intended, move it out of NEXT_LAUNCH_WITHOUT_TOP_LEVEL and update the
   // persona-defaults rule above and its row in docs/testing-guide.md.
-  test.each(['model', 'effort'])('%s is a next-launch setting with no top-level value', (setting) => {
+  test.each([...NEXT_LAUNCH_WITHOUT_TOP_LEVEL])('%s is a next-launch setting with no top-level value', (setting) => {
     expect(NEXT_LAUNCH_WITHOUT_TOP_LEVEL).toContain(setting)
     expect(NEXT_LAUNCH_SETTINGS as readonly string[]).toContain(setting)
     expect(PERSONA_ENTRY_KEYS as readonly string[]).toContain(setting)
@@ -356,21 +356,29 @@ describe('normalized agent_delivery transitions', () => {
   }
 
   test.each(rows)('$before to $after: one normalized class and unchanged apply metadata', ({ before, after, changed, agentChange, reason }) => {
-      expect(IN_PLACE_SETTINGS).toContain('agent_delivery')
+      expect(IN_PLACE_SETTINGS).not.toContain('agent_delivery')
+      expect(NEXT_LAUNCH_SETTINGS).toContain('agent_delivery')
       expect(UNCOMPARED_PERSONA_FIELDS).not.toContain('agent_delivery')
       const previous = declaration(before), candidate = declaration(after)
+      const nextLaunch = changed && !agentChange
       const plan = buildChangePlan(previous, { kind: 'valid', config: candidate }, { realPath: p => p, home: join(root, 'home') })
       if (!plan.valid) throw new Error(plan.error)
       expect(classesOf(plan))
         .toEqual(classes(changed
-          ? { inPlace: [['alpha', ['agent_delivery']]] }
+          ? nextLaunch ? { nextLaunch: [['alpha', ['agent_delivery']]] } : { inPlace: [['alpha', ['agent_delivery']]] }
           : { unchanged: ['alpha'], noEffectiveChange: true }))
-      expect(plan.inPlace).toEqual(changed ? [{ ...ALPHA_REF, settings: ['agent_delivery'], ...(agentChange ? { agentChange } : {}) }] : [])
+      expect(plan.inPlace).toEqual(agentChange ? [{ ...ALPHA_REF, settings: ['agent_delivery'], agentChange }] : [])
+      if (nextLaunch) {
+        if ((before !== 'typed' && before !== 'busy_send') || (after !== 'typed' && after !== 'busy_send')) {
+          throw new Error('next-Launch row must have two supported values')
+        }
+        expect(plan.nextLaunch).toEqual([{ ...ALPHA_REF, own: ['agent_delivery'], inherited: [], agentDelivery: { before, after } }])
+      } else expect(plan.nextLaunch).toEqual([])
       expect(plan.refused).toEqual(reason ? [{ ...ALPHA_REF, reason, reasonText: buildPersonaRefusalReason(reason) }] : [])
       expect(changePlanCounts(plan)).toEqual({ added: 0, removed: 0, destructive: 0, inPlace: changed ? 1 : 0, credentials: 0, settings: 0 })
       expect(applyStepInputs(plan, previous, candidate)).toEqual({
         previous, applied: candidate, removed: [], added: [], destructiveOld: [], destructiveNew: [],
-        inPlace: changed ? [{ previous: previous.personas[0], persona: candidate.personas[0], settings: ['agent_delivery'], ...(agentChange ? { agentChange } : {}) }] : [],
+        inPlace: agentChange ? [{ previous: previous.personas[0], persona: candidate.personas[0], settings: ['agent_delivery'], agentChange }] : [],
         credentials: [], credentialsBroken: [], configDirsChanged: false,
       })
   })

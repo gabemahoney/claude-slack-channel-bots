@@ -33,6 +33,13 @@ export function restoredAgentDeliveryClause(value: string): string {
   return `agent_delivery set to ${JSON.stringify(value)}: applied in place; it will be brought up when this change is confirmed; its Conversation is kept`
 }
 
+/** A supported Bot changes delivery at its next Launch; the caller escapes the final line. */
+export function agentDeliveryChangeClause(before: string, after: string, commandTarget: string): string {
+  return `agent_delivery changed from ${JSON.stringify(before)} to ${JSON.stringify(after)}: takes effect at its next Launch; ` +
+    'the running session keeps its current Agent Delivery until then; its Conversation is kept; ' +
+    `claude-slack-channel-bots clean_restart ${commandTarget} applies the change at once`
+}
+
 export const REFUSED_AGENT_CLAUSE =
   'It will be refused and will not run until a valid agent_delivery is added'
 

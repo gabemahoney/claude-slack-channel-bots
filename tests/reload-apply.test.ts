@@ -2702,11 +2702,8 @@ describe.each(['strict', 'open'] as const)('%s agent_delivery through real confi
     h.confirm()
     await run.ticks.tick()
 
-    expect(run.since(cp).lifecycle).toEqual([{ op: 'update-in-place', key, via: 'apply', settings: ['agent_delivery'] }])
-    expect(run.lifecycle.timeline).toEqual([
-      { op: 'update-in-place', key, phase: 'start' },
-      { op: 'update-in-place', key, phase: 'settled' },
-    ])
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.lifecycle.timeline).toEqual([])
     expect(run.composition!.calls).toEqual([])
     expect(stubCallCount(run.composition!.agentDirector)).toBe(0)
     expect(run.composition!.agentDirectorCalls).toEqual([])
@@ -2791,6 +2788,68 @@ describe.each(['strict', 'open'] as const)('%s agent_delivery through real confi
   })
 })
 
+test.each([
+  { before: 'typed', after: 'busy_send', changeBack: false },
+  { before: 'busy_send', after: 'typed', changeBack: false },
+  { before: 'typed', after: 'busy_send', changeBack: true },
+  { before: 'busy_send', after: 'typed', changeBack: true },
+] as const)('$before to $after, change back=$changeBack: the next ordinary Launch resumes with the last confirmed delivery', async ({ before, after, changeBack }) => {
+  const { run, personas: [alpha, bravo] } = await running([
+    ['alpha', { agent_delivery: after }], ['bravo', { agent_delivery: before }],
+  ], { ...REAL_LAUNCH, sessions: true })
+  const key = h.key('bravo')
+  const row = h.rowOf('bravo')!
+  const session = run.session('bravo')!
+  const side = slackSideOf(run, 'bravo')
+  const untouched = watchUntouched(run, 'alpha')
+  const cp = run.checkpoint()
+  const adFrom = run.composition!.agentDirectorCalls.length
+  const confirmed = { ...bravo!, agent_delivery: after }
+  await previewConfig(run, [alpha!, confirmed])
+  expect(run.controller.applied()!.config.personas.find(p => p.key === key)!.agent_delivery).toBe(before)
+  expectNoPostNoLeak(run)
+  h.confirm()
+  await run.ticks.tick()
+  if (changeBack) await applyConfig(run, [alpha!, bravo!])
+  const expected = changeBack ? before : after
+  expect(run.since(cp).lifecycle).toEqual([])
+  expect(adCallsSince(run, adFrom)).toEqual([])
+  expect(run.composition!.calls).toEqual([])
+  expect(run.since(cp).slackBuilds).toBe(0)
+  expect(run.since(cp).slackCalls).toEqual([])
+  expect(h.rowOf('bravo')).toEqual(row)
+  expect(slackSideOf(run, 'bravo')).toEqual(side)
+  expect(run.session('bravo')).toBe(session)
+  expect(session.connected).toBe(true)
+  expect(run.controller.applied()!.config.personas.find(p => p.key === key)!.agent_delivery).toBe(expected)
+  const authority = parseSharedChannelState(h.readRecord()!, h.paths.lastApplied, { home: h.home })!
+  for (const projection of [authority.source, authority.applied]) {
+    expect((projection.personas as Array<Record<string, unknown>>).find(p => p.name === 'bravo')!.agent_delivery).toBe(expected)
+  }
+  untouched()
+
+  // A later pending edit is deliberately opposite to the last confirmation.
+  await previewConfig(run, [alpha!, { ...bravo!, agent_delivery: expected === 'typed' ? 'busy_send' : 'typed' }])
+  expectNoPostNoLeak(run)
+  h.seedRow(bravo!, { state: 'ended' })
+  const launchFrom = run.composition!.instanceCallsOf('bravo').length
+  const resumeFrom = run.composition!.agentDirector.resumeCalls.length
+  expect(await run.relaunch('bravo')).toBe(LAUNCH_RESUMED_UNREPORTED)
+  expect(instanceCallsSince(run, 'bravo', launchFrom)).toEqual(['spawn ErrInstanceIdCollision', 'resume ok'])
+  expect(run.composition!.agentDirector.resumeCalls.slice(resumeFrom)).toEqual([
+    { instance_id: personaInstanceId(key), delivery: expected },
+  ])
+  expect(run.composition!.agentDirector.spawnCalls.at(-1)).toMatchObject({
+    instance_id: personaInstanceId(key), delivery: expected,
+  })
+  expect(h.rowOf('bravo')).toEqual(row)
+  expect(slackSideOf(run, 'bravo')).toEqual(side)
+  expect(run.session('bravo')).toBe(session)
+  expect(run.retiredKeys.snapshot().entries.size).toBe(0)
+  untouched()
+  expectNoPostNoLeak(run)
+})
+
 test('one confirmation prepares every Bot with both agent_delivery values and no running-session effects', async () => {
   const { run, personas } = await running([['alpha', { agent_delivery: 'busy_send' }], ['bravo', { agent_delivery: 'typed' }]], REAL_WITH_SESSIONS)
   const names = personas.map(p => p.name)
@@ -2799,7 +2858,7 @@ test('one confirmation prepares every Bot with both agent_delivery values and no
   const values = ['typed', 'busy_send'] as const
   const cp = run.checkpoint()
   await applyConfig(run, personas.map((p, i) => ({ ...p, agent_delivery: values[i]! })))
-  expect(run.since(cp).lifecycle).toEqual(names.map(name => ({ op: 'update-in-place', key: h.key(name), via: 'apply', settings: ['agent_delivery'] })))
+  expect(run.since(cp).lifecycle).toEqual([])
   expect(run.composition!.calls).toEqual([])
   expect(stubCallCount(run.composition!.agentDirector)).toBe(0)
   expect(run.composition!.agentDirectorCalls).toEqual([])
@@ -2825,7 +2884,7 @@ test('agent_delivery mixed with delivery retains the independent next-event effe
   const side = slackSideOf(run, 'bravo')
   const cp = run.checkpoint()
   await applyConfig(run, [alpha!, { ...bravo!, agent_delivery: 'busy_send', channels: [{ id: own, delivery: 'mentions' }] }])
-  expect(run.since(cp).lifecycle).toEqual([{ op: 'update-in-place', key: h.key('bravo'), via: 'apply', settings: ['delivery', 'agent_delivery'] }])
+  expect(run.since(cp).lifecycle).toEqual([{ op: 'update-in-place', key: h.key('bravo'), via: 'apply', settings: ['delivery'] }])
   expect(slackSideOf(run, 'bravo')).toEqual(side)
   expect(run.composition!.calls).toEqual([])
   expect(stubCallCount(run.composition!.agentDirector)).toBe(0)

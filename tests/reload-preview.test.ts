@@ -71,6 +71,7 @@ import type { MembershipReading } from '../src/channel-membership.ts'
 import type { ReviewedChannelEffect } from '../src/shared-channels.ts'
 import { credentialsReadProblem } from '../src/persona-credentials.ts'
 import {
+  escapeCause,
   PERSONA_CONFIG_DIR_UNRESOLVABLE,
   PERSONA_CREDENTIALS_INVALID,
   PERSONA_CREDENTIALS_REFUSED,
@@ -79,10 +80,10 @@ import {
 } from '../src/persona-diagnostics.ts'
 import { REVIEW_OMISSION_CLAUSE, REVIEW_FUTURE_CLAUSE, REVIEW_RESET_CLAUSE, REVIEW_RETENTION_CLAUSE } from '../src/reload-preview-clauses.ts'
 import * as previewClauses from '../src/reload-preview-clauses.ts'
-import { renderPersonaRef } from '../src/persona-identity.ts'
+import { personaKey, renderPersonaRef, resolvePersonaTarget } from '../src/persona-identity.ts'
 import type { PersonaBringUpStep } from '../src/persona-start.ts'
 import {
-  BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE,
+  agentDeliveryChangeClause,
   buildChangePlan,
   reviewedChannelLine,
   type ReviewedChannelView,
@@ -364,7 +365,7 @@ const inPlaceLineOf = (change: InPlacePersonaChange): string => renderPreviewLin
 const SENTINEL_MODEL = `claude-${LEAK_SENTINEL}`
 
 /** One clause group's own next-launch effect: its changed keys, then the clause `nextLaunchClause` builds. */
-const ownNextLaunchEffect = (settings: NextLaunchSetting[]): string =>
+const ownNextLaunchEffect = (settings: Exclude<NextLaunchSetting, 'agent_delivery'>[]): string =>
   `${settings.join(', ')} changed: ${nextLaunchClause(settings[0]!, 'own')}`
 
 // ---------------------------------------------------------------------------
@@ -544,13 +545,24 @@ describe('destructive modify', () => {
 // In place
 // ---------------------------------------------------------------------------
 
-describe('agent_delivery bridge preview', () => {
-  test('the bridge clause pins the current effect and the next-release first-Launch requirement', () => {
-    expect(BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE).toBe("agent_delivery changed: applied in place; this agent_delivery change has no effect on the Bot or its running session on this release, and its Conversation is kept; the next release requires agent_delivery on every Claude Bot and uses it from that Bot's first Launch there")
+describe('agent_delivery next-Launch preview', () => {
+  test.each([
+    ['typed', 'busy_send', 'persona "bravo" (key=bravo): agent_delivery changed from "typed" to "busy_send": takes effect at its next Launch; the running session keeps its current Agent Delivery until then; its Conversation is kept; claude-slack-channel-bots clean_restart \'bravo\' applies the change at once.'],
+    ['busy_send', 'typed', 'persona "bravo" (key=bravo): agent_delivery changed from "busy_send" to "typed": takes effect at its next Launch; the running session keeps its current Agent Delivery until then; its Conversation is kept; claude-slack-channel-bots clean_restart \'bravo\' applies the change at once.'],
+  ] as const)('%s to %s pins the entire preview line and import-free builder parity', (beforeValue, afterValue, expected) => {
+    const before = baseInput()
+    before.personas[1]!.agent_delivery = beforeValue
+    const after = structuredClone(before)
+    after.personas[1]!.agent_delivery = afterValue
+    const { lines } = previewBetween(parse(before), parse(after))
+    expect(lines).toEqual([header({ inPlace: 1 }), expected])
+    expect(agentDeliveryChangeClause).toBe(previewClauses.agentDeliveryChangeClause)
+    expect(`persona "bravo" (key=bravo): ${agentDeliveryChangeClause(beforeValue, afterValue, "'bravo'")}.`).toBe(expected)
+    expect(lines[1]).not.toContain('starts fresh')
   })
 
   test('one counted line per affected Bot in candidate order, escaped once, with no generic clause', () => {
-    const unusual = 'quo"te\\bot'
+    const unusual = 'quo\'"te\\bot\n\t\r'
     const before = baseInput()
     before.personas[1]!.name = unusual
     before.personas[1]!.agent_delivery = AGENT_DELIVERY_VALUES[0]
@@ -563,9 +575,44 @@ describe('agent_delivery bridge preview', () => {
     expect(changePlanCounts(plan)).toEqual(counts({ inPlace: 2 }))
     expect(lines).toEqual([
       header({ inPlace: 2 }),
-      `persona ${renderPersonaRef(unusual)}: ${BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE}.`,
-      `persona ${renderPersonaRef('alpha')}: ${BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE}.`,
+      escapeCause(`persona ${renderPersonaRef(unusual)}: agent_delivery changed from "typed" to "busy_send": takes effect at its next Launch; the running session keeps its current Agent Delivery until then; its Conversation is kept; claude-slack-channel-bots clean_restart ${personaKey(unusual)} applies the change at once.`),
+      `persona ${renderPersonaRef('alpha')}: ${agentDeliveryChangeClause('busy_send', 'typed', "'alpha'")}.`,
     ])
+    expect(lines.every(line => !/[\r\n\t]/.test(line))).toBe(true)
+    expect(renderPreviewLogLines(plan, PENDING_FILE).slice(1)).toEqual(lines.slice(1).map(line => `[slack] reload-preview: ${line}`))
+  })
+
+  test.each([
+    { name: 'planner', target: "'planner'" },
+    { name: "O'Brien Bot", target: "'O'\\''Brien Bot'" },
+    { name: '--server', target: undefined },
+    { name: '-planner', target: undefined },
+    { name: 'control\n\t\r\u0000bot', target: undefined },
+    { name: 'line\u2028separator', target: undefined },
+    { name: 'tick`bot', target: undefined },
+  ])('a working one-line command target for $name preserves the Bot reference', ({ name, target }) => {
+    const before = baseInput()
+    before.personas[1]!.name = name
+    before.personas[1]!.agent_delivery = 'typed'
+    const after = structuredClone(before)
+    after.personas[1]!.agent_delivery = 'busy_send'
+    const candidate = parse(after)
+    const bot = candidate.personas[1]!
+    const { plan, lines } = previewBetween(parse(before), candidate)
+    const commandTarget = target ?? personaKey(name)
+    expect(lines).toEqual([
+      header({ inPlace: 1 }),
+      escapeCause(`persona ${renderPersonaRef(name)}: ${agentDeliveryChangeClause('typed', 'busy_send', commandTarget)}.`),
+    ])
+    expect(lines[1]).toEndWith(`claude-slack-channel-bots clean_restart ${commandTarget} applies the change at once.`)
+    expect(lines.every(line => !/[\p{Cc}\u2028\u2029]/u.test(line))).toBe(true)
+    expect(renderPreviewLogLines(plan, PENDING_FILE).slice(1)).toEqual(lines.slice(1).map(line => `[slack] reload-preview: ${line}`))
+    const operand = target === undefined ? bot.key : name
+    expect(resolvePersonaTarget(candidate, operand)).toBe(bot)
+    // cleanRestartFormOf is private: its documented named-Bot form accepts
+    // exactly nonempty operands that do not start with '-'.
+    expect(operand.length).toBeGreaterThan(0)
+    expect(operand).not.toStartWith('-')
   })
 
   test('same parsed declaration after whitespace, key-order and escaped-spelling rewrites keeps no-effective-change wording', () => {
@@ -577,7 +624,7 @@ describe('agent_delivery bridge preview', () => {
     expect(previewBetween(parse(before), parse(undefined, bytes)).lines).toEqual([NO_EFFECT_LINE])
   })
 
-  test('mixed edits retain their other effects on one Bot line, with no-effect wording scoped to agent_delivery', () => {
+  test('mixed edits retain one Bot reference and each independent Conversation effect', () => {
     const { plan, lines } = preview(edited(c => {
       const b = entry(c, 'bravo')
       b.agent_delivery = AGENT_DELIVERY_VALUES[0]
@@ -588,14 +635,15 @@ describe('agent_delivery bridge preview', () => {
     expect(lines).toEqual([
       header({ inPlace: 1, credentials: 1 }),
       'persona "bravo" (key=bravo): delivery changed: applied in place immediately, instance kept; ' +
-        `${BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE}; ${ownNextLaunchEffect(['model'])}; ` +
+        `${ownNextLaunchEffect(['model'])}; ${agentDeliveryChangeClause('busy_send', 'typed', "'bravo'")}; ` +
         `credentials file ${JSON.stringify(credentialsOf('bravo'))} changed: a new connection opens, then the old one closes, instance kept.`,
     ])
   })
 
-  test('added, removed and destructive Bots keep their ordinary precedence without a bridge clause', () => {
+  test('added, removed and destructive Bots keep their ordinary precedence without a delivery-change clause', () => {
     const before = baseInput()
     before.personas[0]!.agent_delivery = AGENT_DELIVERY_VALUES[0]
+    before.personas[1]!.agent_delivery = AGENT_DELIVERY_VALUES[0]
     const after = structuredClone(before)
     after.personas.shift()
     entry(after, 'bravo').agent_delivery = AGENT_DELIVERY_VALUES[1]
@@ -607,7 +655,7 @@ describe('agent_delivery bridge preview', () => {
     expect(lines[1]).toStartWith('DESTRUCTIVE: persona "alpha" (key=alpha) is removed')
     expect(lines[2]).toStartWith('DESTRUCTIVE: persona "bravo" (key=bravo) working_directory changed')
     expect(lines[3]).toBe('persona "delta" (key=delta) is added: it will be brought up and launched.')
-    expect(lines.join('\n')).not.toContain(BRIDGE_AGENT_DELIVERY_CHANGE_CLAUSE)
+    expect(lines.join('\n')).not.toContain('agent_delivery changed from')
   })
 })
 
@@ -1261,7 +1309,7 @@ describe('next-launch changes', () => {
     expect(() => nextLaunchClause('model' as 'claude_config_dir', 'top-level')).toThrow()
   })
 
-  test.each<[string, NextLaunchSetting[], (b: PersonaInput) => void, (b: PersonaInput) => void]>([
+  test.each<[string, Array<'model' | 'effort'>, (b: PersonaInput) => void, (b: PersonaInput) => void]>([
     ['adding model', ['model'], () => {}, (b) => (b.model = SENTINEL_MODEL)],
     ['removing model', ['model'], (b) => (b.model = SENTINEL_MODEL), () => {}],
     ['changing model', ['model'], (b) => (b.model = 'opus'), (b) => (b.model = SENTINEL_MODEL)],
@@ -1555,7 +1603,7 @@ describe('a changed claude_config_dir that cannot be resolved warns, as an added
     )
   })
 
-  const modelEffortChanges: [NextLaunchSetting[], (b: PersonaInput) => void][] = [
+  const modelEffortChanges: [Array<'model' | 'effort'>, (b: PersonaInput) => void][] = [
     [['model'], (b) => (b.model = SENTINEL_MODEL)],
     [['effort'], (b) => (b.effort = 'high')],
     [

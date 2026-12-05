@@ -35,7 +35,6 @@ While the server runs, it checks `config.json` and each credentials file the fil
 - A pending credentials-file change is the exception: every start reads supported personas' credentials files as they stand. Restoration also uses current files through ordinary checks. In dry run (`SLACK_DRY_RUN`), credentials files are not compared.
 - Reverting the edit byte for byte clears the preview only if no explicit request remains. A whitespace difference stays pending as `no effective change`. Detected reversion never revives an earlier confirmation.
 
-To see what is pending:
 ```sh
 cat ~/.config/claude-slack-channel-bots/config.json.pending
 grep -E 'reload-(preview|invalid|nothing-pending)' ~/.config/claude-slack-channel-bots/server.log | tail
@@ -69,16 +68,17 @@ Each accepted operation advances the generation; wait for its `reload-request-re
 
 ## Reading the preview
 
-Missing or invalid `agent_delivery` refuses only that persona; all-refused candidates are valid, but another whole-file violation still makes the preview `INVALID`. The preview describes configuration effects, not live agent-director state. This excerpt restores `planner` to `typed` (`busy_send` is also valid) and refuses `reviewer`, keeping each unchanged identity's Conversation, while removing `scribe`:
+Missing or invalid [`agent_delivery`](../skills/debug-slack-channel-bots/SKILL.md#persona-agent-refused) refuses only that persona; all-refused candidates are valid, but another whole-file violation still makes the preview `INVALID`. The preview describes configuration effects, not live agent-director state. This excerpt restores `planner` to `typed`, makes a valid-to-valid switch of `helpdesk` from `busy_send` to `typed`, refuses `reviewer` and removes `scribe`; unchanged identities keep their Conversations:
 
 ```text
 claude-slack-channel-bots: pending configuration change (written by the server)
 fingerprint: sha256:<64 hex digits>
 
-A configuration change is pending; nothing has been applied. personas: 0 added, 1 removed, 0 destructively modified, 2 modified in place, 0 with changed credentials; server-wide settings: 0 changed.
+A configuration change is pending; nothing has been applied. personas: 0 added, 1 removed, 0 destructively modified, 3 modified in place, 0 with changed credentials; server-wide settings: 0 changed.
 DESTRUCTIVE: persona "scribe" (key=scribe) is removed: the persona will be retired: its session stopped and never resumed; 2 open queued items kept, delivered only if a persona with the same key is added again.
 persona "planner" (key=planner): agent_delivery set to "typed": applied in place; it will be brought up when this change is confirmed; its Conversation is kept.
 persona "reviewer" (key=reviewer): agent_delivery is invalid. Allowed values are: typed, busy_send. It will be refused and will not run until a valid agent_delivery is added; its session and Conversation are kept.
+persona "helpdesk" (key=helpdesk): agent_delivery changed from "busy_send" to "typed": takes effect at its next Launch; the running session keeps its current Agent Delivery until then; its Conversation is kept; claude-slack-channel-bots clean_restart 'helpdesk' applies the change at once.
 ```
 
 In the strict [Example](configuration.md#example), changing `channel_mode` to `open` and adding `planner`'s destination channel to `reviewer`'s `channels` at `mentions` previews like this:
@@ -89,9 +89,7 @@ persona "reviewer" (key=reviewer): channels changed: applied in place immediatel
 server-wide setting channel_mode changed: turns open mode on, applied in place at once, from the next event, tool call, prompt and notice, for "planner" (key=planner), "reviewer" (key=reviewer), "helpdesk" (key=helpdesk).
 ```
 
-Only valid-to-valid edits retain the bridge effect: the Agent Delivery change has no effect on the Bot or its running session on this release, with its Conversation kept. The [debugging reference](../skills/debug-slack-channel-bots/SKILL.md#pending-changes) gives that exact clause and every identity-aware line; [`persona-agent-refused`](../skills/debug-slack-channel-bots/SKILL.md#persona-agent-refused) links the full safe reason catalogue. Rejected values are never shown.
-
-The same valid value or refusal kind has no Agent Delivery effect, even when rejected raw values differ. Missing-to-invalid or the reverse changes refusal information without service work. A `no effective change` preview can still list candidate refusals; informational lines add no lifecycle count or operation.
+The same valid value or refusal kind has no Agent Delivery effect, even when rejected raw values differ; rejected values are never shown. Missing-to-invalid or the reverse changes refusal information without service work. A `no effective change` preview can still list candidate refusals; informational lines add no lifecycle count or operation.
 
 These excerpts show lifecycle effects; the full preview also includes `Operator intent generation=<n>; declared assignments=<n>. Requests change intent only; rename the reviewed pending file to the apply name to confirm.` Each `Channel persona=… channel=…` line distinguishes `saved`, `reviewed`, `saved order`, `membership`, `effective now` and `reviewed effective`: the [saved and effective choice](channel-modes.md#delivery-values-in-both-modes) now and once confirmed.
 
@@ -128,8 +126,6 @@ Read the full current preview first; after a stop, wait for recovery and current
 
 The reviewed mode, channel choices and persona identities become durable and visible together. Only successful activation consumes its matching intent; unrelated pending input survives. Next-launch and most server-wide settings are recorded and take effect later; the switch `channel_mode` and reminder setting `stop_hook_bootstrap` (own or inherited) apply in place at once.
 
-Each confirmation logs one of these lines in `server.log`:
-
 ```sh
 grep -E 'reload-(applied|noop|invalid|stale-confirmation|record-write-failed|review-(outcome|recovery))' "${SLACK_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-slack-channel-bots}/server.log" | tail
 ```
@@ -148,7 +144,7 @@ grep -E 'reload-(applied|noop|invalid|stale-confirmation|record-write-failed|rev
 | Change | Once confirmed | Live session |
 |---|---|---|
 | `channels`, `delivery`, `permission_prompts`, `dm.enabled`, `dm.contact` or `reaction_notices` changes | Applied in place from the next event or post. Explicit assignments, including the same value, take their position on successful durable application; see [ordering](channel-modes.md#delivery-values-in-both-modes). Copied fields, mode-only and unrelated edits do not reassign channels. Omission retains choices; assign `off` to stop intake. Leaving `thread_hybrid` forgets threads there (see [Starting over](channel-modes.md#starting-over)). A changed DM contact is used for the next prompt; `reaction_notices` changes keep the instance, session and connection. | Kept |
-| `agent_delivery` is added, removed or changed, with identity unchanged | **Refusal:** removing it or making it invalid closes Slack and drops MCP service; no recovery, kill, pause, teardown or retirement, and the AD session keeps running. **Restoration:** adding a valid value and confirming starts ordinary bring-up with current credentials; a compatible matching live session reconnects without Launch, otherwise ordinary Conversation-resume rules apply. **Valid-to-valid:** recorded in place with no effect on the Bot or its running session on this release; Conversation kept. | Kept |
+| `agent_delivery` is added, removed or changed, with identity unchanged | **Refusal:** removing it or making it invalid closes Slack and drops MCP service; no recovery, kill, pause, teardown or retirement, and the AD session keeps running. **Restoration:** adding a valid value and confirming starts ordinary bring-up with current credentials; a compatible matching live session reconnects without Launch, otherwise ordinary Conversation-resume rules apply. **Valid-to-valid:** recorded for the next Launch, running session keeps its current Agent Delivery until then, Conversation kept; `claude-slack-channel-bots clean_restart <bot>` applies it at once. | Kept until the next launch |
 | A credentials file's content changes (same path), such as a rotated token | Only that persona reconnects: the new connection opens, then the old one closes. If the new file can't be used or Slack refuses it, the old connection keeps running, `server.log` shows `persona-credentials-change-failed`, and the change stays pending. If Slack can't be reached, the old connection stays in use while the new one retries. A persona that is retrying (Slack unreachable, its working directory unusable, or held for its `claude_config_dir` by `persona-config-dir-unresolvable`) has no connection and retries with the new content. A persona down because of its credentials comes up on the confirmed change, with no restart; if its new file can't be used, it stays down with its usual line, such as `persona-credentials-invalid`, and nothing stays pending. | Kept |
 | `claude_config_dir` changes (the persona's own or inherited) | Recorded. The persona's next launch uses it and starts a new conversation on the same instance when the directory changed: the conversation is not resumed, nothing is deleted, and the old transcript stays in the old directory. | Kept until the next launch |
 | `model` or `effort` changes (the persona's own: added, removed or written differently, such as an alias for a full model ID) | Recorded. The persona's next launch uses the new values and starts a new conversation on the same instance unless the values then match the ones its conversation started with: nothing is deleted, and the old conversation is kept. | Kept until the next launch |
@@ -167,9 +163,13 @@ grep -E 'reload-(applied|noop|invalid|stale-confirmation|record-write-failed|rev
 
 ## When next-launch and server-wide changes take effect
 
-The next-launch settings, `claude_config_dir`, `model` and `effort`, take effect at the persona's next launch. A persona's next launch happens when the bot dies (a crash or a failed health check), at `clean_restart --server`, or `clean_restart <bot>…` naming it, at `stop --stop-bots` then `start`, or after a host reboot. A plain `stop` and `start` attempts recovery of the existing conversation rather than applying next-launch settings: uncovered instances reconnect to the running instance; covered instances conditionally pause and resume with a matching client and agent-director 0.19.0 or later. Unsupported covered recovery requires a persona restart; see [Delivery and reconnect compatibility](agent-director.md#delivery-and-reconnect-compatibility). Server-wide settings take effect at the next server start, except `channel_mode` and the inherited `stop_hook_bootstrap` reminder setting: both take effect when the change is confirmed, and need no `clean_restart`. The CLI takes `stop_timeout`, `exit_timeout` and `agent_director_call_timeout_ms` from the record at once; see the table.
+The next-launch settings, `claude_config_dir`, `model`, `effort` and supported-to-supported `agent_delivery`, take effect at the persona's next Launch. A Launch starts or resumes the Bot through agent-director: after a crash or failed health check, at a named or server-wide `clean_restart`, at `stop --stop-bots` then `start`, or after a host reboot. A plain `stop` and `start` reconnects to a still-running uncovered session without Launch; covered recovery conditionally pauses and resumes with a matching client and agent-director 0.19.0 or later, so that resume uses the confirmed Agent Delivery.
 
-To make them take effect sooner, wait for the `reload-applied` line, then run `claude-slack-channel-bots clean_restart --server` from a terminal. It reads the bot list from the record before it stops the server, so if you run it earlier it can work from the old record. The server comes back on the record, and every bot is relaunched. Conversations resume, except that a changed `claude_config_dir`, or a `model` or `effort` that differs from what its conversation started with, starts that persona fresh. For a next-launch change to some personas only, `claude-slack-channel-bots clean_restart <bot> [<bot>…]` relaunches just those bots, and the server keeps running.
+Unsupported covered recovery requires a persona restart; see [Delivery and reconnect compatibility](agent-director.md#delivery-and-reconnect-compatibility). Server-wide settings take effect at the next server start, except `channel_mode` and the inherited `stop_hook_bootstrap` reminder setting: both take effect when the change is confirmed, and need no `clean_restart`. The CLI takes `stop_timeout`, `exit_timeout` and `agent_director_call_timeout_ms` from the record at once; see the table.
+
+To apply a next-launch change sooner, wait for `reload-applied`, then run `claude-slack-channel-bots clean_restart <bot> [<bot>…]` for just those Bots, keeping the server running, or `claude-slack-channel-bots clean_restart --server` for all Bots. The server-wide command reads the Bot list from the record before stopping the server, so running it earlier can use the old record. Conversations resume for a delivery-only change; a changed `claude_config_dir`, or `model` or `effort` differing from what the Conversation started with, starts that persona fresh.
+
+For Agent Delivery, the value confirmed last wins: a change and then a change back before Launch uses the restored value. Editing the file without confirming never overrides that value.
 
 ## Destructive changes
 
