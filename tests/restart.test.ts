@@ -4,6 +4,12 @@ import { REPLY_TOOL_PREALLOWED_LABEL } from '../src/reply-reminder.ts'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 import { IDLE_PANE } from './test-helpers/working-row-panes.ts'
+import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
+import { _setDeliveryLifecycle } from '../src/server.ts'
+import { getSessionByPersona, registerSession, unregisterSession } from '../src/registry.ts'
+import { makeSessionServer, makeTransport } from './test-helpers/persona-routing-harness.ts'
+import { ENTER_DELAY_MS, TYPED_RECONNECT_CONFIRM_MS, TYPED_RECONNECT_POLL_MS } from '../src/delivery-constants.ts'
+import { setPersonaEligibilityQuery } from '../src/session-manager.ts'
 useImmediateTypingLifecycle()
 /**
  * restart.test.ts — Tests for auto-restart scheduling logic.
@@ -19,6 +25,7 @@ import { join } from 'node:path'
 import { AD_ERROR_CLASS_UNAVAILABLE, AD_ERROR_CLASS_UNCLASSIFIED, CSCB_UNKNOWN_ERROR_NAME } from '../src/ad-error-class.ts'
 import { installAdVersionRecheck, RECHECK_OUTCOME_PASS, RECHECK_OUTCOME_STOP, resetAdVersionRecheckForTests } from '../src/ad-version-gate.ts'
 import {
+  getClient,
   resetClientForTests,
   setClientForTests,
 } from '../src/agent-director-client.ts'
@@ -26,6 +33,7 @@ import {
   _resetBackoffState,
   getFailureCount,
   isAtCap,
+  nextBackoffDelay,
   recordFailure,
 } from '../src/backoff.ts'
 import {
@@ -288,6 +296,25 @@ import {
 } from './test-helpers/recovery-harness.ts'
 import { observeLaunchCalls } from './test-helpers/launch-calls.ts'
 import { stubOpenedDmId, type StubWebMethod } from './test-helpers/slack-stub.ts'
+
+const reconnectFixtureRegistrations = new Set<string>()
+/** Register only the named positive control's fresh connection at accepted Enter. */
+function connectRestartOnEnter(key: string, cwd: string): void {
+  const client = getClient()
+  const sendKeys = client.sendKeys.bind(client)
+  client.sendKeys = async params => {
+    const result = await sendKeys(params)
+    if (params.instance_id === personaInstanceId(key) && params.key === 'Enter') {
+      reconnectFixtureRegistrations.add(key)
+      registerSession(cwd, key, makeTransport(`restart-fixture-${key}`), makeSessionServer([]))
+    }
+    return result
+  }
+}
+afterEach(() => {
+  for (const key of reconnectFixtureRegistrations) unregisterSession(key)
+  reconnectFixtureRegistrations.clear()
+})
 
 
 function makeStubClient(options: Parameters<typeof makeBaseStubClient>[0] = {}) {
@@ -2245,6 +2272,7 @@ describe('not-up guard through the real relaunch gate and adapters: no agent-dir
     ['its bring-up outcome stopped being up (connection still up)', () => { outcomesUp.delete(a.key) }, 'its bring-up has not succeeded'],
   ])('A\'s restart, scheduled while up, fires after %s: A gets no status, send-keys, kill, delete, find-missing or spawn call and no count; B beside it is probed and reconnected as today', async (_label, flip, reason) => {
     recordFailure(a.key)
+    connectRestartOnEnter(b.key, b.working_directory)
     initRestart(makeRealDeps())
 
     scheduleRestart(a.key, a.working_directory)
@@ -2290,6 +2318,7 @@ describe('not-up guard through the real relaunch gate and adapters: no agent-dir
   ])('scheduleRestart for a key outside the applied set, still up and serving, arms no timer and makes no agent-director call; the gate logs the removal once; B, still applied, restarts as before — %s', async (_label, opts) => {
     recordFailure(a.key)
     applied.delete(a.key)
+    connectRestartOnEnter(b.key, b.working_directory)
     initRestart(makeRealDeps())
 
     scheduleRestart(a.key, a.working_directory, undefined, opts)
@@ -2324,6 +2353,7 @@ describe('not-up guard through the real relaunch gate and adapters: no agent-dir
   test('a restart armed while A is applied, whose key then leaves the applied set (still up and serving), fires with no probe, reconnect, kill or launch; its count and cap latch are unchanged and no cap notice is raised; B, still applied, restarts as before', async () => {
     // One failure short of the cap: a counted failure would cap and notify.
     for (let i = 0; i < RESTART_FAILURE_CAP - 1; i++) recordFailure(a.key)
+    connectRestartOnEnter(b.key, b.working_directory)
     initRestart(makeRealDeps())
 
     scheduleRestart(a.key, a.working_directory)
@@ -4227,6 +4257,9 @@ describe('restart: the real launch adapter uses the applied configuration', () =
   let spawnCalls: SpawnParams[]
   let resumeCalls: ResumeParams[]
   let sendKeysCalls: SendKeysParams[]
+  let findMissingCalls: FindMissingParams[]
+  let killCalls: KillParams[]
+  const registered = new Set<string>()
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'restart-launch-'))
@@ -4236,6 +4269,8 @@ describe('restart: the real launch adapter uses the applied configuration', () =
     spawnCalls = []
     resumeCalls = []
     sendKeysCalls = []
+    findMissingCalls = []
+    killCalls = []
     errLines = []
     origConsoleError = console.error
     console.error = (...args: unknown[]) => { errLines.push(args.map(String).join(' ')) }
@@ -4253,6 +4288,9 @@ describe('restart: the real launch adapter uses the applied configuration', () =
     _resetOutageState()
     setSessionNotifier(undefined)
     _resetSpawnHomeDir()
+    _resetNow()
+    for (const key of registered) unregisterSession(key)
+    registered.clear()
     rmSync(dir, { recursive: true, force: true })
   })
 
@@ -4261,7 +4299,7 @@ describe('restart: the real launch adapter uses the applied configuration', () =
    * stop_hook_bootstrap and its own claude_config_dir, and a stub AD client whose row is gone (`row: 'gone'`,
    * the spawn succeeds) or `ended` (the spawn collides and the row resumes).
    */
-  function setup(stopHookBootstrap: boolean, row: 'gone' | 'ended' | 'waiting'): { config: PersonaConfig; a: Persona } {
+  function setup(stopHookBootstrap: boolean, row: 'gone' | 'ended' | 'waiting') {
     const config = makeMultiPersonaConfig(
       [{ name: 'Alpha Desk', claude_config_dir: configDir, stop_hook_bootstrap: stopHookBootstrap }],
       dir,
@@ -4274,6 +4312,8 @@ describe('restart: the real launch adapter uses the applied configuration', () =
       spawnCalls,
       resumeCalls,
       sendKeysCalls,
+      findMissingCalls,
+      killCalls,
       spawnQueue: row === 'ended' ? [cannedErr<SpawnResult>(errInstanceIdCollision())] : undefined,
       getResult: cannedGetResult({ state: row === 'waiting' ? 'waiting' : 'ended' }, a, dir),
     }), (call) => {
@@ -4282,7 +4322,7 @@ describe('restart: the real launch adapter uses the applied configuration', () =
     _resetOutageState()
     initOutageState({ notify: () => {}, getClient: () => stub as unknown as Client })
     setClientForTests(stub as unknown as Client)
-    return { config, a }
+    return { config, a, stub }
   }
 
   /** Poll (foreground) until `cond` holds or `ms` elapse. */
@@ -4320,7 +4360,16 @@ describe('restart: the real launch adapter uses the applied configuration', () =
   })
 
   test('live session: the restart reconnects through the real adapter without launching', async () => {
-    const { a } = setup(true, 'waiting')
+    const { a, stub } = setup(true, 'waiting')
+    const sendKeys = stub.sendKeys.bind(stub)
+    stub.sendKeys = async params => {
+      const result = await sendKeys(params)
+      if (params.key === 'Enter') {
+        registered.add(a.key)
+        registerSession(a.working_directory, a.key, makeTransport('restart-live-connected'), makeSessionServer([]))
+      }
+      return result
+    }
     const deps = makeDeps({ isSessionAliveResult: LIVENESS_READING_LIVE })
     deps.reconnectSession = _buildReconnectSessionAdapter()
     initRestart(deps)
@@ -4334,6 +4383,131 @@ describe('restart: the real launch adapter uses the applied configuration', () =
     expect(events).toEqual([])
     expect(spawnCalls).toEqual([])
   })
+
+  test.each([false, true])('b.ehz: restart accounting through the real adapter requires a fresh MCP entry (connects during confirmation: %s)', async connects => {
+    const { a } = setup(true, 'waiting')
+    const clock = createFakeClock()
+    const life = createDeliveryLifecycle({ clock })
+    _setNow(clock.now)
+    const prior = registerSession(a.working_directory, a.key, makeTransport('restart-disconnected'), makeSessionServer([]))
+    registered.add(a.key)
+    prior.connected = false
+    life.defer(a.key)
+    _setDeliveryLifecycle({ ...life, pause: async ms => {
+      await clock.advance(ms)
+      if (connects && sendKeysCalls.at(-1)?.key === 'Enter' && getSessionByPersona(a.key) === prior) {
+        registerSession(a.working_directory, a.key, makeTransport('restart-confirmed'), makeSessionServer([]))
+      }
+    } })
+    const deps = makeDeps({ isSessionAliveResult: LIVENESS_READING_LIVE })
+    deps.isSessionConnected = key => getSessionByPersona(key)?.connected === true
+    const adapter = _buildReconnectSessionAdapter()
+    deps.reconnectSession = async key => {
+      deps.reconnectSessionCalls.push(key)
+      return adapter(key)
+    }
+    initRestart(deps)
+    for (let count = 0; count < RESTART_FAILURE_CAP - 1; count++) recordFailure(a.key)
+    const accounting = () => ({ count: getFailureCount(a.key), capped: isAtCap(a.key, RESTART_FAILURE_CAP), delay: nextBackoffDelay(a.key, 1) })
+    const before = accounting()
+    try {
+      // The in-turn retry reaches restartWorkSteps without a real restart timer.
+      const outcome = await runRestartRetryInTurn(a.key, a.working_directory, () => false)
+      expect({ outcome, accounting: accounting(), deferred: life.deferred(a.key) !== undefined }).toEqual({
+        outcome: connects ? RESTART_OUTCOME_RECONNECTED : RESTART_OUTCOME_RECONNECT_DEFERRED,
+        accounting: connects ? { count: 0, capped: false, delay: nextBackoffDelay('unfailed-persona', 1) } : before,
+        deferred: !connects,
+      })
+      expect(getSessionByPersona(a.key)?.connected).toBe(connects)
+      if (connects) expect(getSessionByPersona(a.key)).not.toBe(prior)
+      else expect(getSessionByPersona(a.key)).toBe(prior)
+      expect(deps.reconnectSessionCalls).toEqual([a.key])
+      expect(sendKeysCalls.map(call => [call.instance_id, call.key ?? 'text'])).toEqual([
+        [personaInstanceId(a.key), 'text'], [personaInstanceId(a.key), 'Enter'],
+      ])
+      expect([deps.killSessionCalls, deps.launchSessionCalls, deps.onCapReachedCalls, deps.armRetryTimerCalls, findMissingCalls, killCalls, spawnCalls, resumeCalls, events]).toEqual([[], [], [], [], [], [], [], [], []])
+      expect(life.owner(a.key)).toBe('free')
+    } finally {
+      await life.stop()
+      _setDeliveryLifecycle(undefined)
+    }
+  })
+
+  test.each(['reactivate', 'replace lifecycle', 'stop', 'forget', 'lose eligibility'] as const)(
+    'b.ehz TR2: %s during adapter confirmation rejects a late connection without rearming or changing accounting', async cancellation => {
+      const { a } = setup(true, 'waiting')
+      const clock = createFakeClock()
+      const life = createDeliveryLifecycle({ clock })
+      const replacement = createDeliveryLifecycle({ clock })
+      const retries: string[] = []
+      for (const owner of [life, replacement]) owner.setReconnect(async key => { retries.push(key) })
+      _setNow(clock.now)
+      _setDeliveryLifecycle(life)
+      let eligible = true
+      setPersonaEligibilityQuery(() => eligible)
+      const deps = makeDeps({ isSessionAliveResult: LIVENESS_READING_LIVE })
+      const adapter = _buildReconnectSessionAdapter()
+      const answers: ReconnectSessionResult[] = []
+      deps.reconnectSession = async key => {
+        deps.reconnectSessionCalls.push(key)
+        const answer = await adapter(key)
+        answers.push(answer)
+        return answer
+      }
+      initRestart(deps)
+      for (let count = 0; count < RESTART_FAILURE_CAP - 1; count++) recordFailure(a.key)
+      const accounting = () => [getFailureCount(a.key), isAtCap(a.key, RESTART_FAILURE_CAP), nextBackoffDelay(a.key, 1)]
+      const before = accounting()
+      let work: Promise<RestartRetryOutcome> | undefined
+      let settled = false
+      try {
+        work = runRestartRetryInTurn(a.key, a.working_directory, () => false).then(result => { settled = true; return result })
+        await clock.flush()
+        await clock.advance(ENTER_DELAY_MS)
+        expect(sendKeysCalls.map(call => call.key ?? 'text')).toEqual(['text', 'Enter'])
+        expect(life.owner(a.key)).toBe('reconnect')
+        expect(life.deferred(a.key)).toBeUndefined()
+        expect(settled).toBe(false)
+        expect(clock.pending().map(timer => timer.delayMs)).toEqual([TYPED_RECONNECT_POLL_MS])
+        expect(getSessionByPersona(a.key)).toBeUndefined()
+        const keysBefore = [...sendKeysCalls]
+
+        if (cancellation === 'reactivate') { life.forget(a.key); life.activate(a.key) }
+        else if (cancellation === 'replace lifecycle') _setDeliveryLifecycle(replacement)
+        else if (cancellation === 'stop') void life.stop()
+        else if (cancellation === 'forget') life.forget(a.key)
+        else eligible = false
+        // This real connected entry arrives after cancellation, before the
+        // old confirmation resumes. It cannot authorize that invocation.
+        registered.add(a.key)
+        const late = registerSession(a.working_directory, a.key, makeTransport('restart-cancelled-late'), makeSessionServer([]))
+        expect(late.connected).toBe(true)
+        await clock.advance(TYPED_RECONNECT_POLL_MS)
+        expect(settled).toBe(true)
+        expect(await work).toBe(RESTART_OUTCOME_RECONNECT_DEFERRED)
+        expect(answers).toEqual(['transient'])
+        expect(accounting()).toEqual(before)
+        for (const owner of [life, replacement]) {
+          expect(owner.deferred(a.key)).toBeUndefined()
+          expect(owner.owner(a.key)).toBe('free')
+        }
+        expect(clock.pendingCount()).toBe(0)
+        // A late retry must not be hidden just beyond this poll.
+        await clock.advance(TYPED_RECONNECT_CONFIRM_MS)
+        expect(retries).toEqual([])
+        expect(clock.pendingCount()).toBe(0)
+        expect(sendKeysCalls).toEqual(keysBefore)
+        expect(deps.reconnectSessionCalls).toEqual([a.key])
+        expect([deps.killSessionCalls, deps.launchSessionCalls, deps.onCapReachedCalls, deps.armRetryTimerCalls, findMissingCalls, killCalls, spawnCalls, resumeCalls, events]).toEqual([[], [], [], [], [], [], [], [], []])
+      } finally {
+        await life.stop()
+        await replacement.stop()
+        await Promise.allSettled(work ? [work] : [])
+        setPersonaEligibilityQuery(undefined)
+        _setDeliveryLifecycle(undefined)
+      }
+    },
+  )
 
   // next-launch rows: restart.ts keeps no persona
   // values; each relaunch goes through the launch adapter, handed the applied
@@ -8467,6 +8641,7 @@ describe('the latch re-check\'s own run of the restart path\'s decision (runRest
   })
 
   describe('through the real reconnect adapter over the stub', () => {
+    let dir: string
     let statusCalls: StatusParams[]
     let readPaneCalls: ReadPaneParams[]
     let sendKeysCalls: SendKeysParams[]
@@ -8474,6 +8649,7 @@ describe('the latch re-check\'s own run of the restart path\'s decision (runRest
     let onStatus: () => void
 
     beforeEach(() => {
+      dir = mkdtempSync(join(tmpdir(), 'restart-permitted-reconnect-'))
       statusCalls = []
       readPaneCalls = []
       sendKeysCalls = []
@@ -8497,6 +8673,7 @@ describe('the latch re-check\'s own run of the restart path\'s decision (runRest
       resetClientForTests()
       _resetOutageState()
       _resetFindMissingMemo()
+      rmSync(dir, { recursive: true, force: true })
     })
 
     test.each<[string, boolean, RestartRetryOutcome]>([
@@ -8507,6 +8684,7 @@ describe('the latch re-check\'s own run of the restart path\'s decision (runRest
       latchPersona(P)
       const { permit, refused } = permitUntilRefused(P)
       if (refuseAtRead) onStatus = () => relatch(P)
+      else connectRestartOnEnter(P, dir)
       const deps = latchedDeps({ isSessionAliveResult: LIVENESS_READING_LIVE })
       deps.reconnectSession = _buildReconnectSessionAdapter(undefined, (key) => latch.isLatched(key))
       initRestart(deps)

@@ -12,7 +12,12 @@ export const systemDeliveryClock: DeliveryClock = {
 }
 export type TypingOwner = 'delivery' | 'reconnect'
 export interface DeliveryRowObservation { state: string; instance_id?: string; started_at?: string; session_id?: string; launch_started_at?: string | null }
-export interface ReconnectInput { session: string; launchStartedAt?: string | null }
+export interface ReconnectInput {
+  session: string
+  launchStartedAt?: string | null
+  /** Process-local identity from before text; absent on a recovered durable draft. */
+  connectionBaseline?: { readonly entry: object | undefined }
+}
 export interface CoveredReconnectRequest { readonly identity: string; readonly session: string }
 export interface CoveredReconnectRun {
   readonly session: string
@@ -48,6 +53,7 @@ export interface DeliveryLifecycle {
   hasWaited(key: string): boolean
   owner(key: string): TypingOwner | 'free'
   acquire(key: string, owner: TypingOwner): (() => void) | undefined
+  ownsLease(key: string, release: (() => void) | undefined): boolean
   reconnectInput(key: string): ReconnectInput | undefined
   rememberReconnectInput(key: string, input: ReconnectInput): void
   clearReconnectInput(key: string): void
@@ -174,11 +180,13 @@ export function createDeliveryLifecycle(options: {
     },
     hasWaited: key => state(key).waited,
     owner: key => state(key).owner,
+    ownsLease: (key, release) => api.active(key) && release !== undefined && state(key).lease === release,
     acquire(key, owner) {
       const s = state(key)
       if (stopped || s.disabled || s.inputHeld || s.owner !== 'free' || (owner === 'delivery' && s.reconnectInput)) return undefined
-      const lease = {}; s.owner = owner; s.lease = lease
-      return () => { if (s.lease === lease) { s.owner = 'free'; s.lease = undefined } }
+      const release = () => { if (s.lease === release) { s.owner = 'free'; s.lease = undefined } }
+      s.owner = owner; s.lease = release
+      return release
     },
     reconnectInput: key => state(key).reconnectInput,
     rememberReconnectInput(key, input) { if (api.active(key)) state(key).reconnectInput = input },

@@ -4240,7 +4240,10 @@ async function useConfigDirs(): Promise<void> {
 }
 
 /** The real launch path (`spawnForPersona` over the row table; implies the real composition). */
-const REAL_LAUNCH: RunningOptions = { realLaunch: true, agentDirector: { readPaneResults: [cannedReadPaneResult(IDLE_PANE)] } }
+const REAL_LAUNCH: RunningOptions = { realLaunch: true,
+  onReconnectEnter: (_key, register) => { register() },
+  agentDirector: { readPaneResults: [cannedReadPaneResult(IDLE_PANE)] },
+}
 
 /** The temp `claude_config_dir` `personaConfigDirs` gives the persona named `name`. */
 function ownConfigDir(name: string): string {
@@ -7614,8 +7617,8 @@ describe('same-identity Agent Delivery service confirmation (real lifecycle and 
     const { run, personas: [alpha, bravo, charlie] } = await running(['alpha', 'bravo', 'charlie'], {
       ...REAL_DELIVERY, sessions: false,
       onApplySettled: (config, keys) => {
-        // Model MCP registration only after the ordinary reconnect succeeds.
-        // A failed/deferred ladder cannot obtain connectivity from this fixture.
+        // REAL_LAUNCH registers only at the accepted reconnect Enter, before
+        // the ladder can report success and this settled callback can run.
         expect(launchesOf(run, 'bravo')).toEqual([
           { op: 'launch', key: h.key('bravo'), via: 'apply', action: 'reconnected' },
         ])
@@ -7628,7 +7631,6 @@ describe('same-identity Agent Delivery service confirmation (real lifecycle and 
           { verb: 'sendKeys', id: personaInstanceId(h.key('bravo')), result: 'ok' },
         ])
         expect(run.isUp('bravo')).toBe(true)
-        run.registerSession('bravo')
         callbacks.push({ keys: [...keys], full: config.personas.map(p => p.key), timeline: [...run.lifecycle.timeline], applied: run.logsOf(RELOAD_APPLIED).length })
       },
     }, personas => {

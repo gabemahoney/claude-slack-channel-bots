@@ -1,5 +1,5 @@
 import type { PersonaFields } from '../../src/config.ts'
-import { isSupportedPersona } from '../../src/config.ts'
+import { isSupportedPersona, MCP_SERVER_NAME } from '../../src/config.ts'
 import { buildChangePlan, reviewedChannelLine } from '../../src/reload-plan.ts'
 import { resolveRealPath } from '../../src/config.ts'
 import { reviewIntentLine } from '../../src/reload-request.ts'
@@ -1084,6 +1084,9 @@ export interface ReloadRunOptions {
   realLaunch?: boolean
   /** With `realLifecycle`: options for the agent-director stub (e.g. `killError`). Its call captures are the harness's own. */
   agentDirector?: StubClientOptions
+  /** Explicit success fixture: called only after an accepted reconnect text
+   * and Enter. Calling register creates fresh MCP evidence for that persona. */
+  onReconnectEnter?: (key: string, register: () => SessionEntry) => void
 
   leaveSpawnsPending?: (id: string) => boolean
   /**
@@ -2401,6 +2404,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     /** With `opts.delivery`, the run's engines and their lifecycle (built with the composition below). */
     let engines: DeliveryEngines | undefined
     let deliveryLifecycle: DeliveryLifecycle | undefined
+    let launchLifecycle: DeliveryLifecycle | undefined
     /** Per key, the ack holds `run.holdAck` asked for, oldest first. */
     const ackHolds = new Map<string, Array<{ enter: () => void; released: Promise<void> }>>()
     /** With `opts.delivery`: its captures for `run.captured()`. */
@@ -2793,6 +2797,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       /** Whether a spawn of `id` leaves its row `pending` (`opts.leaveSpawnsPending`); none by default. */
       const spawnsLeftPending = (id: string): boolean => runOpts.leaveSpawnsPending?.(id) === true
       const stub = makeStubClient({ ...runOpts.agentDirector, ...agentDirector })
+      const reconnectDrafts = new Set<string>()
       /** Log `call`, run `body`, and note on `call` how it ended. */
       async function tracked<T>(call: AgentDirectorCall, body: () => Promise<T>): Promise<T> {
         agentDirectorCalls.push(call)
@@ -2898,7 +2903,15 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           })
         },
         sendKeys: (params: Parameters<typeof stub.sendKeys>[0]) =>
-          tracked({ verb: 'sendKeys', id: params.instance_id }, () => stub.sendKeys(params)),
+          tracked({ verb: 'sendKeys', id: params.instance_id }, async () => {
+            const result = await stub.sendKeys(params)
+            if (params.no_enter && params.text === `/mcp reconnect ${MCP_SERVER_NAME}`) reconnectDrafts.add(params.instance_id)
+            if (params.key === 'Enter' && reconnectDrafts.delete(params.instance_id)) {
+              const persona = serverConfig()?.personas.filter(isSupportedPersona).find(p => personaInstanceId(p.key) === params.instance_id)
+              if (persona) runOpts.onReconnectEnter?.(persona.key, () => registerRunSession(persona.name))
+            }
+            return result
+          }),
         readPane: (params: Parameters<typeof stub.readPane>[0]) =>
           tracked({ verb: 'readPane', id: params.instance_id }, () => stub.readPane(params)),
         findMissing: (params: Parameters<typeof stub.findMissing>[0]) =>
@@ -4106,6 +4119,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       retryTimers?.close(UNAVAILABLE_RETRY_STOP_SHUTDOWN)
       for (const client of toolClients.values()) await client.close()
       await connections.manager.stopAll()
+      await launchLifecycle?.stop()
     }
     if (realLaunch) installLaunchSeams()
     runs.push(run)
@@ -4120,7 +4134,12 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       launchSeamsInstalled = true
       // This simulated process uses standalone reconnects. A stopped engine
       // installed by an earlier suite must not supply its closed gate here.
-      setDeliveryLifecycle(undefined)
+      // Successful typed-reconnect fixtures use the run's virtual clock for
+      // the text/Enter pause as well as the connection confirmation.
+      if (runOpts.onReconnectEnter) {
+        launchLifecycle = createDeliveryLifecycle({ clock: connections.clock })
+        setDeliveryLifecycle({ ...launchLifecycle, pause: async ms => { await connections.clock.advance(ms) } })
+      } else setDeliveryLifecycle(undefined)
       captureConsole({ lines: logs, live: () => !stopped })
       setClientForTests(composition!.client as Parameters<typeof setClientForTests>[0])
       _setSpawnHomeDir(home)

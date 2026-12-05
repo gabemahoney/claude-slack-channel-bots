@@ -16,6 +16,9 @@ import { errTmuxUnresponsive } from './test-helpers/agent-director-stub.ts'
 import { makeQueue } from './test-helpers/delivery-queue.ts'
 import { createInputHoldLoader } from '../src/server.ts'
 import { balancedAfter, callArguments, callsOf, indicesOf, mainBody, objectProperties, onlyCallArguments, stripComments } from './test-helpers/source-audit.ts'
+import { getSessionByPersona, registerSession, unregisterSession } from '../src/registry.ts'
+import { makeTransport, makeSessionServer } from './test-helpers/persona-routing-harness.ts'
+import { TYPED_RECONNECT_CONFIRM_MS, TYPED_RECONNECT_POLL_MS } from '../src/delivery-constants.ts'
 
 const cleanups: Array<() => void | Promise<void>> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
@@ -30,16 +33,19 @@ const failedReadCases = (['text', 'enter'] as const).flatMap(step => [
 function fixture(step: 'text' | 'enter', details: unknown = uncertain, readFailure?: Error) {
   const h = makeRecoveryHarness({ harnessNow: true })
   const results: unknown[] = []
-  cleanups.push(() => { try { assertNoLeak({ captured: h.captured(), results }) } finally { h.cleanup() } })
+  cleanups.push(() => { try { assertNoLeak({ captured: h.captured(), results }) } finally { for (const key of h.keys) unregisterSession(key); h.cleanup() } })
   const key = h.keys[0]!, sibling = h.keys[1]!
   let life = createDeliveryLifecycle({ clock: h.clock })
   session.setDeliveryLifecycle(life)
   cleanups.push(async () => { await life.stop(); session.setDeliveryLifecycle(undefined) })
-  const row = personaRow(h, key, { state: 'waiting', relay_mode: 'on' })
+  const row = personaRow(h, key, { state: 'waiting', relay_mode: 'on', busy_send: 'not_covered' })
   row.labels = { ...row.labels, tag_prompt: '1' }
-  const otherRow = personaRow(h, sibling, { state: 'waiting', relay_mode: 'on' })
+  const otherRow = personaRow(h, sibling, { state: 'waiting', relay_mode: 'on', busy_send: 'not_covered' })
   otherRow.labels = { ...otherRow.labels, tag_prompt: '1' }
-  let failed = false, getsAfterError = 0, failedReads = 0
+  let failed = false, getsAfterError = 0, failedReads = 0, connectOnEnter = false
+  function connect(k = key) {
+    return registerSession(personaOf(h, k).working_directory, k, makeTransport('typed-reconnect'), makeSessionServer([]))
+  }
   const timeline: string[] = []
   h.script({
     getFn: params => {
@@ -53,21 +59,125 @@ function fixture(step: 'text' | 'enter', details: unknown = uncertain, readFailu
     sendKeysFn: params => {
       timeline.push(params.no_enter ? 'text' : 'Enter')
       if (!failed && (step === 'text' ? params.no_enter : params.key === 'Enter')) { failed = true; return errSubmissionUnconfirmed(details) }
+      if (connectOnEnter && params.key === 'Enter') connect(params.instance_id === personaInstanceId(key) ? key : sibling)
       return {}
     },
   })
-  async function run(k = key) {
+  async function run(k = key, connected = false) {
+    connectOnEnter = connected
     const work = session.reconnectMcpWithCause(k, latchRowStateRead('waiting'))
-    await h.clock.flush(); await h.clock.advance(ENTER_DELAY_MS)
+    await h.clock.flush(); await h.clock.advance(ENTER_DELAY_MS + TYPED_RECONNECT_CONFIRM_MS * 2)
     try { const result = await work; results.push(result); return result }
     catch (error) { results.push(error); throw error }
   }
-  return { h, key, sibling, row, run, timeline, getsAfterError: () => getsAfterError, failedReads: () => failedReads,
+  return { h, key, sibling, row, run, runConnected: (k = key) => run(k, true), connect, timeline, getsAfterError: () => getsAfterError, failedReads: () => failedReads,
     allowInput() { failed = true },
     life: () => life,
     async restartLifecycle() { await life.stop(); life = createDeliveryLifecycle({ clock: h.clock }); session.setDeliveryLifecycle(life) },
   }
 }
+
+describe('b.ehz typed reconnect requires a fresh MCP connection', () => {
+  test.each(['absent', 'same connected entry', 'distinct disconnected entry'] as const)('%s after accepted text and Enter retains deferred reconnect', async prior => {
+    const f = fixture('text')
+    f.allowInput()
+    const baseline = prior === 'absent' ? undefined : f.connect()
+    let expectedEntry = baseline
+    if (prior === 'distinct disconnected entry') f.h.script({ sendKeysFn(params) {
+      if (params.key === 'Enter') { expectedEntry = f.connect(); expectedEntry.connected = false }
+      return {}
+    } })
+    f.life().defer(f.key)
+    const result = await f.run()
+    expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual([command, 'Enter'])
+    expect(getSessionByPersona(f.key)).toBe(expectedEntry)
+    if (prior === 'distinct disconnected entry') {
+      expect(expectedEntry).not.toBe(baseline)
+      expect(expectedEntry?.connected).toBe(false)
+    }
+    expect({ outcome: String(result.outcome), deferred: f.life().deferred(f.key) !== undefined }).toEqual({ outcome: 'connection-unconfirmed', deferred: true })
+    expect(f.life().owner(f.key)).toBe('free')
+    expect(f.life().inputHeld(f.key)).toBe(false)
+    expect(f.h.stub.calls.readPaneCalls).toEqual([])
+    noRestart(f)
+  })
+
+  test('a distinct connected entry registered during confirmation clears deferred reconnect', async () => {
+    const f = fixture('text')
+    const prior = f.connect()
+    f.life().defer(f.key)
+    f.h.script({ sendKeysFn(params) {
+      if (params.key === 'Enter') f.h.clock.setTimeout(() => f.connect(), TYPED_RECONNECT_POLL_MS)
+      return {}
+    } })
+    expect((await f.run()).outcome).toBe('ok')
+    expect(getSessionByPersona(f.key)).not.toBe(prior)
+    expect(getSessionByPersona(f.key)?.connected).toBe(true)
+    expect(f.life().deferred(f.key)).toBeUndefined()
+    expect(f.life().owner(f.key)).toBe('free')
+    expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual([command, 'Enter'])
+    noRestart(f)
+  })
+})
+
+describe('b.ehz TR1: typed confirmation deadline', () => {
+  test('confirmation and poll defaults are pinned', () => {
+    expect(TYPED_RECONNECT_CONFIRM_MS).toBe(10_000)
+    expect(TYPED_RECONNECT_POLL_MS).toBe(100)
+  })
+
+  test.each(['no connection', 'connection at deadline', 'connection after deadline'] as const)(
+    '%s: confirmation is bounded from accepted Enter and makes no further AD call', async evidence => {
+      const f = fixture('text'), life = f.life(), clock = f.h.clock
+      f.allowInput()
+      life.defer(f.key)
+      const pauses: number[] = []
+      session.setDeliveryLifecycle({ ...life, pause(ms) { pauses.push(ms); return life.pause(ms) } })
+      let acceptedAt: number | undefined, settled = false
+      f.h.script({ sendKeysFn(params) {
+        if (params.key === 'Enter') acceptedAt = clock.now()
+        return {}
+      } })
+      const work = session.reconnectMcpWithCause(f.key, latchRowStateRead('waiting')).then(result => { settled = true; return result })
+      await clock.flush()
+      expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual([command])
+      await clock.advance(ENTER_DELAY_MS)
+      expect(acceptedAt).toBe(ENTER_DELAY_MS)
+      expect(settled).toBe(false)
+      expect(pauses).toEqual([ENTER_DELAY_MS, TYPED_RECONNECT_POLL_MS])
+      const callsAtEnter = f.h.stub.callCount()
+      expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual([command, 'Enter'])
+      if (evidence !== 'no connection') clock.setTimeout(() => f.connect(),
+        TYPED_RECONNECT_CONFIRM_MS + (evidence === 'connection after deadline' ? TYPED_RECONNECT_POLL_MS : 0))
+
+      await clock.advance(TYPED_RECONNECT_CONFIRM_MS - 1)
+      expect(clock.now() - acceptedAt!).toBe(TYPED_RECONNECT_CONFIRM_MS - 1)
+      expect(getSessionByPersona(f.key)).toBeUndefined()
+      expect(settled).toBe(false)
+      expect(life.owner(f.key)).toBe('reconnect')
+      expect(f.h.stub.callCount()).toBe(callsAtEnter)
+      await clock.advance(1)
+      expect(settled).toBe(true)
+      const result = await work
+      expect(result).toEqual({ outcome: evidence === 'connection at deadline' ? 'ok' : 'connection-unconfirmed' })
+      expect(clock.now() - acceptedAt!).toBe(TYPED_RECONNECT_CONFIRM_MS)
+      expect(life.owner(f.key)).toBe('free')
+      expect(life.deferred(f.key) !== undefined).toBe(evidence !== 'connection at deadline')
+      expect(pauses.slice(1)).toEqual(Array(TYPED_RECONNECT_CONFIRM_MS / TYPED_RECONNECT_POLL_MS).fill(TYPED_RECONNECT_POLL_MS))
+      if (evidence === 'connection after deadline') {
+        expect(getSessionByPersona(f.key)).toBeUndefined()
+        await clock.advance(TYPED_RECONNECT_POLL_MS)
+        expect(getSessionByPersona(f.key)?.connected).toBe(true)
+        expect(await work).toEqual({ outcome: 'connection-unconfirmed' })
+        expect(life.deferred(f.key)).toBeDefined()
+      }
+      expect(f.h.stub.callCount()).toBe(callsAtEnter)
+      expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual([command, 'Enter'])
+      expect(clock.pendingCount()).toBe(0)
+      noRestart(f)
+    },
+  )
+})
 
 function noRestart(f: ReturnType<typeof fixture>) {
   expect(getFailureCount(f.key)).toBe(0)
@@ -122,7 +232,7 @@ describe('reconnect native submission refusal', () => {
     f.row.state = 'working'; await f.run()
     expect(f.h.stub.calls.sendKeysCalls).toHaveLength(1)
     f.row.state = 'waiting'
-    expect((await f.run()).outcome).toBe('ok')
+    expect((await f.runConnected()).outcome).toBe('ok')
     expect(f.timeline.slice(timeline)[0]).toBe('get')
     expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual([command, command, 'Enter'])
     noRestart(f)
@@ -132,7 +242,7 @@ describe('reconnect native submission refusal', () => {
     const f = fixture('enter', noInput)
     expect((await f.run()).outcome).toBe('transient')
     expect(f.h.errors.filter(line => line.startsWith('[slack] reconnect:'))).toEqual([buildAdInputOutcomeLine({ personaRef: `persona=${f.key}`, site: 'reconnect', facts: submissionUnconfirmedFactsOf(errSubmissionUnconfirmed(noInput), 'enter')!, state: 'waiting' })])
-    expect((await f.run()).outcome).toBe('ok')
+    expect((await f.runConnected()).outcome).toBe('ok')
     expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual([command, 'Enter', 'Enter'])
     expect(f.life().reconnectInput(f.key)).toBeUndefined()
     noRestart(f)
@@ -185,7 +295,9 @@ describe('reconnect durable B ruling', () => {
       if (reading.kind !== 'record') throw new Error('expected durable Enter intent')
       expect(reading.record.step).toBe('enter-intent')
       enters.push(reading.record.revision)
-      return refusedEnters++ < 2 ? errTmuxUnresponsive('send-keys') : {}
+      if (refusedEnters++ < 2) return errTmuxUnresponsive('send-keys')
+      f.connect()
+      return {}
     } })
     const attempts = step === 'text' ? 4 : 3
     for (let attempt = 0; attempt < attempts; attempt++) {
@@ -246,6 +358,7 @@ describe('reconnect durable B ruling', () => {
         return errTmuxUnresponsive('send-keys')
       }
       if (params.key === 'Enter' && refusedEnters++ < (step === 'enter' ? 2 : 1)) return errTmuxUnresponsive('send-keys')
+      if (params.key === 'Enter') f.connect()
       return {}
     } })
     expect((await f.run()).outcome).toBe('transient')
@@ -276,7 +389,7 @@ describe('reconnect durable B ruling', () => {
     expect((await f.run()).outcome).toBe('transient')
     expect(holds.get(f.key)).toMatchObject({ kind: 'record', record: { step: 'enter-intent' } })
     expect(f.life().inputHeld(f.key)).toBe(false)
-    expect((await f.run()).outcome).toBe('ok')
+    expect((await f.runConnected()).outcome).toBe('ok')
     expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual(step === 'enter' ? [command, 'Enter', command, 'Enter', 'Enter'] : [command, command, 'Enter', 'Enter'])
     expect(f.disk.fresh().load(f.key)).toEqual({ kind: 'clear' })
     expect(f.h.episodeNotices).toEqual([])
@@ -303,7 +416,7 @@ describe('reconnect durable B ruling', () => {
     if (!initial.ok) throw new Error(initial.code)
     if (step === 'enter-intent') expect(f.disk.store.advance(f.key, initial.value.revision, step).ok).toBe(true)
     await f.reload()
-    expect((await f.run()).outcome).toBe('ok')
+    expect((await f.runConnected()).outcome).toBe('ok')
     // Before b.bvq a CSCB restart lost the in-memory reconnect draft and
     // started the ordinary guarded text/Enter sequence again.
     expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual([command, 'Enter'])
@@ -322,13 +435,13 @@ describe('reconnect durable B ruling', () => {
     if (launch === 'spawn') f.row.session_id = 'fresh-session'
     else { f.row.state = launch; await f.run() }
     f.row.state = 'waiting'
-    expect((await f.run()).outcome).toBe('ok')
+    expect((await f.runConnected()).outcome).toBe('ok')
     expect(f.row.session_id).toBe(launch === 'spawn' ? 'fresh-session' : sessionId)
     expect(f.h.stub.calls.sendKeysCalls.slice(keys.length).map(p => p.text ?? p.key)).toEqual([command, 'Enter'])
     expect(f.disk.fresh().load(f.key)).toEqual({ kind: 'clear' })
     await f.reload()
     expect(f.life().inputHeld(f.key)).toBe(false)
-    expect((await f.run()).outcome).toBe('ok')
+    expect((await f.runConnected()).outcome).toBe('ok')
     noRestart(f)
   })
 
@@ -433,7 +546,7 @@ describe('reconnect durable B ruling', () => {
     expect(f.h.stub.calls.sendKeysCalls).toEqual(calls)
     expect(holds.get(f.key).kind).toBe('record')
     expect(f.h.episodeNotices).toHaveLength(1)
-    expect((await f.run(f.sibling)).outcome).toBe('ok')
+    expect((await f.runConnected(f.sibling)).outcome).toBe('ok')
     expect(f.h.stub.calls.sendKeysCalls.filter(p => p.instance_id === personaInstanceId(f.sibling)).map(p => p.text ?? p.key)).toEqual([command, 'Enter'])
     noRestart(f)
     assertNoLeak([f.h.episodeNotices, f.h.lines, f.h.errors])
@@ -459,7 +572,7 @@ describe('reconnect durable B ruling', () => {
     expect(f.h.stub.calls.sendKeysCalls).toHaveLength(prior)
     expect(existsSync(f.disk.store.path(f.key))).toBe(false)
     f.row.state = 'waiting'; f.row.launch_started_at = null
-    expect((await f.run()).outcome).toBe('ok')
+    expect((await f.runConnected()).outcome).toBe('ok')
     expect(f.h.stub.calls.sendKeysCalls.slice(prior).map(p => p.text ?? p.key)).toEqual([command, 'Enter'])
     noRestart(f)
   })
@@ -469,7 +582,7 @@ describe('reconnect durable B ruling', () => {
     await f.life().stop()
     rmSync(f.disk.store.path(f.key))
     await f.reload()
-    expect((await f.run()).outcome).toBe('ok')
+    expect((await f.runConnected()).outcome).toBe('ok')
     expect(f.h.stub.calls.sendKeysCalls.slice(-2).map(p => p.text ?? p.key)).toEqual([command, 'Enter'])
     noRestart(f)
   })

@@ -27,6 +27,10 @@ import { assertNoLeak } from './test-helpers/credentials.ts'
 import { makeRecoveryHarness, personaOf, personaRow, retryNow } from './test-helpers/recovery-harness.ts'
 import { balancedAfter, onlyCallArguments, stripComments } from './test-helpers/source-audit.ts'
 import { appendTranscript, codexPromptEntry, endedTurn, promptEntry, queueOperationEntry, replyEntry, writeTranscript } from './test-helpers/working-row-panes.ts'
+import { _buildReconnectSessionAdapter } from '../src/server.ts'
+import { getSessionByPersona, registerSession, unregisterSession } from '../src/registry.ts'
+import { getFailureCount } from '../src/backoff.ts'
+import { makeSessionServer, makeTransport } from './test-helpers/persona-routing-harness.ts'
 
 const harnesses: EngineHarness[] = []
 afterEach(async () => { for (const h of harnesses.splice(0).reverse()) await h.cleanup() })
@@ -2505,6 +2509,135 @@ describe('disconnected delivery draft is recovered before reconnect control text
   )
 })
 
+
+describe('b.ehz typed deferred reconnect through the real adapter', () => {
+  async function fixture(owner: 'engine' | 'lifecycle timer') {
+    const scope = createDeliveryAdScope()
+    const recovery = makeRecoveryHarness({ personas: [{ name: 'alpha' }], harnessNow: true, deliveryScope: scope,
+      healthCheckInterval: 0, sessionRestartDelay: 0 })
+    const key = recovery.keys[0]!, persona = personaOf(recovery, key)
+    const attempts: Array<{ started: number; finished: number; result: unknown }> = []
+    const adapter = _buildReconnectSessionAdapter(k => k === key ? persona : undefined,
+      k => recovery.latch.isLatched(k), k => k === key ? persona : undefined, { noNotice: true })
+    const h = await makeEngineHarness({ keys: [key], clock: recovery.clock,
+      reconnect: (k, client, beforeCall) => scope.run(k, client as Client, beforeCall, async () => {
+        const started = h.clock.now(), result = await adapter(k)
+        attempts.push({ started, finished: h.clock.now(), result })
+        // main() escalates only an object verdict from this callback.
+        if (typeof result === 'object') h.restarts.push({ key: k, cwd: persona.working_directory })
+      }),
+    })
+    setDeliveryLifecycle(h.lifecycle)
+    setDeliveryPersonaLookup(k => k === key ? persona : undefined, () => recovery.config)
+    const p = h.p(key)
+    p.row = personaRow(recovery, key, { state: 'waiting', relay_mode: 'on', busy_send: 'not_covered',
+      session_id: p.row.session_id, jsonl_path: p.path, transcript_status: 'present' })
+    p.row.labels = { ...p.row.labels, tag_prompt: '1' }
+    const prior = registerSession(persona.working_directory, key, makeTransport('typed-prior'), makeSessionServer([]))
+    prior.connected = false; p.connected = false
+    const command = `/mcp reconnect ${MCP_SERVER_NAME}`
+    const reconnectKeys = () => h.keyCalls(key).filter(c => c.params.text === command || c.params.key === 'Enter')
+    async function advanceUntil(predicate: () => boolean) {
+      // An observation ceiling, deliberately beyond the proposed 10 s confirmation
+      // wait plus both retry waits. No dependency on a not-yet-exported constant.
+      for (let turn = 0; !predicate() && turn < 100; turn++) await h.clock.advance(DELIVERY_ROW_POLL_MS / 2)
+      expect(predicate()).toBe(true)
+    }
+    function noRestart() {
+      expect(recovery.config.health_check_interval).toBe(0)
+      expect(h.restarts).toEqual([])
+      expect(recovery.triggers).toEqual([])
+      expect(recovery.attempts).toEqual([])
+      expect(recovery.notices).toEqual([])
+      expect(recovery.stub.calls.sendKeysCalls).toEqual([]) // delivery's isolated client owns the keys
+      expect(recovery.stub.calls.killCalls).toEqual([])
+      expect(recovery.stub.calls.spawnCalls).toEqual([])
+      expect(recovery.stub.calls.resumeCalls).toEqual([])
+      expect(recovery.stub.calls.findMissingCalls).toEqual([])
+      expect(h.calls.filter(c => c.verb === 'read-pane')).toEqual([])
+      expect(getFailureCount(key)).toBe(0)
+      expect(h.errors).toEqual([])
+      assertNoLeak({ calls: h.calls, events: h.events, errors: h.errors, recovery: recovery.captured(), attempts })
+    }
+    async function startReconnect() {
+      if (owner === 'engine') await h.accept('queued while disconnected', key)
+      h.engine.wake(key); await h.clock.flush()
+      expect(h.engine.running(key)).toBe(owner === 'engine')
+      h.lifecycle.defer(key)
+      await h.clock.advance(NOT_NOW_RETRY_MS[0] - 1)
+      expect(reconnectKeys()).toEqual([])
+      await advanceUntil(() => h.keyCalls(key).some(c => c.params.key === 'Enter'))
+    }
+    return { h, key, prior, command, attempts, reconnectKeys, advanceUntil, noRestart, startReconnect,
+      connect() {
+        const fresh = registerSession(persona.working_directory, key, makeTransport('typed-fresh'), makeSessionServer([]))
+        p.connected = fresh.connected
+        return fresh
+      },
+      async cleanup() {
+        try { await h.cleanup() }
+        finally { setDeliveryLifecycle(undefined); setDeliveryPersonaLookup(() => undefined); unregisterSession(key); recovery.cleanup() }
+      },
+    }
+  }
+
+  test.each(['engine', 'lifecycle timer'] as const)('%s: accepted reconnect keys without a fresh session retain the next retry', async owner => {
+    const f = await fixture(owner), { h, key } = f
+    try {
+      await f.startReconnect()
+      await f.advanceUntil(() => f.attempts.length === 1)
+      expect(f.reconnectKeys().map(c => c.params.text ?? c.params.key)).toEqual([f.command, 'Enter'])
+      expect(h.queue.openCount(key)).toBe(owner === 'engine' ? 1 : 0)
+      expect(h.events.filter(e => e.type === 'item-delivered')).toEqual([])
+      if (owner === 'engine') expect(h.records(key).filter(r => r.kind === 'sent' || r.kind === 'delivered')).toEqual([])
+      expect(getSessionByPersona(key)).toBe(f.prior)
+      expect(f.prior.connected).toBe(false)
+      f.noRestart()
+      const finished = f.attempts[0]!.finished
+      await h.clock.advanceTo(finished + NOT_NOW_RETRY_MS[0] - 1)
+      expect(f.reconnectKeys()).toHaveLength(2)
+      // Allow a normal engine poll and the separate text-to-Enter delay.
+      await h.clock.advance(1 + DELIVERY_ROW_POLL_MS * 2 + ENTER_DELAY_MS)
+      expect(f.reconnectKeys().map(c => c.params.text ?? c.params.key)).toEqual([f.command, 'Enter', f.command, 'Enter'])
+      expect(f.reconnectKeys()[2]!.at).toBeGreaterThanOrEqual(finished + NOT_NOW_RETRY_MS[0])
+      expect(f.attempts[0]!.result).toBe('transient')
+      expect(h.lifecycle.deferred(key)).toBeDefined()
+      expect(h.queue.openCount(key)).toBe(owner === 'engine' ? 1 : 0)
+      expect(h.events.filter(e => e.type === 'item-delivered')).toEqual([])
+      if (owner === 'engine') expect(h.records(key).filter(r => r.kind === 'sent' || r.kind === 'delivered')).toEqual([])
+      f.noRestart()
+    } finally { await f.cleanup() }
+  })
+
+  test.each(['engine', 'lifecycle timer'] as const)('%s: a fresh session during the first wait clears the retry and permits delivery', async owner => {
+    const f = await fixture(owner), { h, key } = f
+    try {
+      await f.startReconnect()
+      // The registration happens after Enter, while confirmation should still
+      // own the reconnect lease. Before the fix it has already reported success.
+      await h.clock.advance(DELIVERY_ROW_POLL_MS)
+      expect(h.events.filter(e => e.type === 'item-delivered')).toEqual([])
+      if (owner === 'engine') expect(h.records(key).filter(r => r.kind === 'sent' || r.kind === 'delivered')).toEqual([])
+      const fresh = f.connect()
+      expect(fresh).not.toBe(f.prior)
+      expect(getSessionByPersona(key)).toBe(fresh)
+      expect(fresh.connected).toBe(true)
+      await f.advanceUntil(() => f.attempts.length === 1)
+      expect(f.attempts[0]!.result).toBe('success')
+      expect(h.lifecycle.deferred(key)).toBeUndefined()
+      if (owner === 'lifecycle timer') await h.accept('queued while disconnected', key)
+      h.engine.wake(key)
+      await f.advanceUntil(() => h.queue.openCount(key) === 0)
+      expect(h.textCalls(key).map(c => c.params.text)).toEqual([f.command, 'queued while disconnected'])
+      expect(h.events.filter(e => e.type === 'item-delivered').map(e => e.seq)).toEqual([1])
+      await h.clock.advance(NOT_NOW_RETRY_MS[0] * 2)
+      expect(f.attempts).toHaveLength(1)
+      expect(h.lifecycle.deferred(key)).toBeUndefined()
+      expect(h.lifecycle.owner(key)).toBe('free')
+      f.noRestart()
+    } finally { await f.cleanup() }
+  })
+})
 
 test('a reconnect timer outlived by a six-second AD read resumes its retained command once and shuts down', async () => {
   const h = await harness()

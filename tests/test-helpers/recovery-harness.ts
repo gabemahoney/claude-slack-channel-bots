@@ -136,7 +136,8 @@ import {
   type LiveRowSequenceStopReason,
   type RetiredKeyAttemptStart,
 } from '../../src/live-row-sequence.ts'
-import { decideSessionAdmission, getSessionByPersona, type SessionAdmission } from '../../src/registry.ts'
+import { decideSessionAdmission, getSessionByPersona, registerSession, unregisterSession, type SessionAdmission, type SessionEntry } from '../../src/registry.ts'
+import { makeSessionServer, makeTransport } from './persona-routing-harness.ts'
 import {
   _resetRestartState,
   initRestart,
@@ -982,6 +983,9 @@ export interface RecoveryHarness {
   setUp(key: string, up: boolean): void
   /** Whether persona `key`'s session is registered as connected with its message stream; false at first. */
   setConnected(key: string, connected: boolean): void
+  /** Explicit success fixture: register a fresh MCP entry after this persona's
+   * next accepted Enter only. Refused keys never create connection evidence. */
+  connectOnNextEnter(key: string): void
 
   shutdown(): void
 
@@ -1399,6 +1403,9 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   const oldLifeHolds = createOldLifeHoldSet({ log: (line) => console.error(line) })
 
   const stub = installStubSpawnPath(home)
+  const connectOnEnter = new Set<string>()
+  const registeredConnections = new Map<string, SessionEntry>()
+  let connectionNumber = 0
   // an ordinary live terminal has an empty composer. Explicit
   // pane/error scripts replace this non-enumerable knob as usual.
   Object.defineProperty(stub.calls, 'readPaneResults', { value: [cannedReadPaneResult(IDLE_PANE)], writable: true, configurable: true, enumerable: false })
@@ -1418,6 +1425,20 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
         return call.apply(client, args)
       }
     }
+  }
+  const sendKeys = stub.client.sendKeys.bind(stub.client)
+  stub.client.sendKeys = async params => {
+    const answer = await sendKeys(params)
+    const key = keys.find(key => personaInstanceId(key) === params.instance_id)
+    if (params.key === 'Enter' && key !== undefined && connectOnEnter.delete(key)) {
+      const persona = appliedPersona(key)
+      if (!persona) throw new Error(`unapplied recovery persona ${key}`)
+      const entry = registerSession(persona.working_directory, key,
+        makeTransport(`recovery-confirmed-${++connectionNumber}`), makeSessionServer([]))
+      registeredConnections.set(key, entry)
+      connected.add(key)
+    }
+    return answer
   }
 
   // between laps and its cap timer are harness-clock timers, tracked here so
@@ -2428,6 +2449,11 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
       else connected.delete(key)
     },
 
+    connectOnNextEnter(key) {
+      if (!keys.includes(key)) throw new Error(`unknown recovery persona ${key}`)
+      connectOnEnter.add(key)
+    },
+
     shutdown() {
       shuttingDown = true
       // As main's shutdown: every live-row sequence is
@@ -2543,6 +2569,8 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     }),
 
     cleanup() {
+      for (const [key, entry] of registeredConnections) if (getSessionByPersona(key) === entry) unregisterSession(key)
+      registeredConnections.clear(); connectOnEnter.clear()
 
       // through the trigger sink) after this; their timers go with them.
 
