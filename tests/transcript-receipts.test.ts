@@ -20,6 +20,7 @@ import { assertNoLeak } from './test-helpers/credentials.ts'
 import { acceptedRecord, deliveredRecord, fixedRecord, injectedInput, sentRecord, slackInput } from './test-helpers/delivery-queue.ts'
 import { eligibleChannels, populationChannels, SR8_POPULATION_CHANNEL_COUNT } from './test-helpers/thread-memory.ts'
 import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
+import { cannedDeliveryFacts } from './test-helpers/ad-results.ts'
 import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { promptEntry } from './test-helpers/working-row-panes.ts'
 import { auditReceipts, deliveryFailureEvidence, jsonLines, readTranscripts, receiptJournal, receiptProgress, threadLatency, threadSampleIntervals, THREAD_N2_MIN_SAMPLES, THREAD_N2_TYPING_MS, THREAD_N2_DELIVERY_MS, workloadItem, workloadItems, type ShimSend, type ThreadLatencyOptions } from './integration/fixtures/transcript-receipts.ts'
@@ -2632,7 +2633,7 @@ async function replacementReceiptFixture(replacement = true, followers = false, 
   await send('1700000000.000001', replacement)
   if (followers) {
     await send('1700000000.000002')
-    const observed = { ...row(), delivery: { awaiting_turn_start: 0 } }
+    const observed = { ...row(), delivery: cannedDeliveryFacts({ awaiting_turn_start: 0 }) }
     const reminders = await queue.observeReplyReminders('alpha', { ...observed, state: 'working' }, REPLY_REMINDER_TEXT, true, () => true)
     // A waiting observation after working injects the real reminder acceptances.
     const waitingReminders = await queue.observeReplyReminders('alpha', observed, REPLY_REMINDER_TEXT, true, () => true)

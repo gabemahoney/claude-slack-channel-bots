@@ -997,7 +997,7 @@ describe('b.1w4 :613 installed kill-failure alert guard', () => {
 
   test.each(['before text', 'before Enter'] as const)('legacy reconnect rechecks an alert opened %s and preserves the guarded continuation', async step => {
     const f = await refusalHarness()
-    f.rows.set('alpha', { ...f.rows.get('alpha')!, busy_send: undefined })
+    f.rows.set('alpha', { ...f.rows.get('alpha')!, busy_send: 'not_covered' })
     let reads = 0
     f.setBeforeRead(key => { if (key === 'alpha' && ++reads === (step === 'before text' ? 2 : 3)) f.hold(key) })
     const work = f.run()

@@ -188,10 +188,11 @@ export function cannedFindMissing(
     const entries = Object.entries(arg.rows)
     const ids = entries.filter(([, where]) => where === 'ids').map(([id]) => id).sort()
     const unverifiedIds = entries.filter(([, where]) => where === 'unverified_ids').map(([id]) => id).sort()
-    return { checks: [], count: ids.length, ids, unverified: unverifiedIds.length, unverified_ids: unverifiedIds }
+    return { checks: [], unowned_sessions: [], count: ids.length, ids, unverified: unverifiedIds.length, unverified_ids: unverifiedIds }
   }
   return {
     checks: [],
+    unowned_sessions: [],
     count: 0,
     ids: [],
     unverified: 0,
@@ -1416,6 +1417,7 @@ export function cannedListRow(overrides: Partial<ListRow>, persona?: CannedRowPe
     if (home === undefined) throw new Error('cannedListRow: the persona form needs a home')
     return omitUndefined(withDefaultLaunchStart({
       ...cannedRowEvidence(),
+      last_turn_errored: null,
       state_changed_at: '1970-01-01T00:00:00Z',
       parent_id: undefined,
       state: 'waiting',

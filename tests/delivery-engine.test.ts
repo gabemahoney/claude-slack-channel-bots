@@ -2670,7 +2670,7 @@ describe('b.r6d covered factory custody', () => {
     expect('launch_token' in h.intent()).toBe(false)
   })
 
-  test.each([undefined, 'not_covered'] as const)('coverage %s preserves the legacy dispatch without a submission', async coverage => {
+  test.each(['not_covered'] as const)('coverage %s preserves the legacy dispatch without a submission', async coverage => {
     const h = await busy(); h.row = { ...h.row, busy_send: coverage }
     expect(await h.step()).toBe('legacy')
     expect(h.calls.sendKeysCalls).toEqual([])
@@ -2940,7 +2940,7 @@ describe('b.r6d regression: production engine path selection', () => {
     expect(covered).toEqual(['first']); expect(h.queue.openCount('alpha')).toBe(2)
     expect(h.records().some(r => r.kind === 'delivered')).toBe(false)
   })
-  test.each([undefined, 'not_covered', 'covered'] as const)('fresh get busy_send=%s selects the appropriate transport', async coverage => {
+  test.each(['not_covered', 'covered'] as const)('fresh get busy_send=%s selects the appropriate transport', async coverage => {
     const calls = makeStubCallLog()
     const script = { ...calls, sendKeysResult: cannedBusyResult() }
     const client = makeStubClient(script)

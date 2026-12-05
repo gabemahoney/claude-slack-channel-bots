@@ -25613,7 +25613,7 @@ describe('b.r6d covered reconnect factory E6 seam', () => {
     if (boundary === 'get') expect(h.calls.includes('pause')).toBe(false)
     expect(h.notices).toEqual([])
   })
-  test.each([undefined, 'not_covered'] as const)('enabled E6 preserves uncovered %s legacy path', async busy_send => {
+  test.each(['not_covered'] as const)('enabled E6 preserves uncovered %s legacy path', async busy_send => {
     const h = await fixture(true); h.input.row = { ...h.input.row, busy_send }
     expect(await h.run()).toBe('legacy'); expect(h.calls).toEqual([])
   })

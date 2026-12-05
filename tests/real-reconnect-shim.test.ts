@@ -10,9 +10,10 @@ import { nativeReconnectLog } from './integration/fixtures/reconnect-native-log.
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import { runFixture } from './test-helpers/test33-receipt-boundary.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
+import { clientHasBusySend } from './test-helpers/agent-director-client-coverage.ts'
 
 const candidate = process.env.CSCB_TEST_AD_CLIENT_PACKAGE
-const clients = [{ label: 'pinned', args: [] as string[], covered: false },
+const clients = [{ label: 'installed', args: [] as string[], covered: clientHasBusySend() },
   ...(candidate ? [{ label: 'candidate', args: [candidate], covered: true }] : [])]
 test.each(clients)('$label real client and shim record CSCB global options for the proof CLI', async ({ label, args, covered }) => {
   const home = mkdtempSync(join(tmpdir(), 'real-reconnect-shim-'))
@@ -35,6 +36,8 @@ test.each(clients)('$label real client and shim record CSCB global options for t
     expect(spawn.words).toContain('--reuse-finished')
     expect(send.words.includes('--send-mode')).toBe(covered)
     expect(send.words.includes('--confirmed-delivery=true')).toBe(covered)
+    expect(send.words.includes('--caller-uuid')).toBe(covered)
+    expect(send.words.includes('--delivery-request-id')).toBe(covered)
     console.log('recorded: inert real-shim ' + JSON.stringify({ client: label, calls: calls.slice(0, 4).map((c: { at: number; words: string[] }) => ({ at: c.at,
       words: c.words.map((w, i) => c.words[i - 1] === '--text' ? '[redacted]' : w) })) }))
 
@@ -96,7 +99,7 @@ test.each(clients)('$label real client and shim record CSCB global options for t
         if (fault === 'unconditional') expect(failed.err).toEqual(['real-case-assertions: covered reconnect used an unconditional pause'])
       }
     } else {
-      // The pinned serializer really drops covered fields: its prefix and
+      // A non-covering serializer drops covered fields: its prefix and
       // reuse are proven, but a conditional covered reconnect is not.
       expect(proof.code).toBe(1); expect(count.code).toBe(1)
     }

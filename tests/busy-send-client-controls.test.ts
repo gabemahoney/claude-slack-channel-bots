@@ -7,10 +7,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
+import { clientHasBusySend } from './test-helpers/agent-director-client-coverage.ts'
 
 describe('b.6hj CR2 real-client inert refusal worker', () => {
   const candidate = process.env.CSCB_TEST_AD_CLIENT_PACKAGE
-  const clients = [{ label: 'pinned', args: [] as string[], form: 'legacy-envelope' },
+  const clients = [{ label: 'installed', args: [] as string[], form: clientHasBusySend() ? 'native' : 'legacy-envelope' },
     ...(candidate ? [{ label: 'candidate', args: [candidate], form: 'native' }] : [])]
   test.each(clients)('$label exercises safe refusal cases and the actual reconnect invocation', ({ args, form }) => {
     const home = mkdtempSync(join(tmpdir(), 'inert-busy-client-'))
