@@ -213,9 +213,9 @@
  *   nothing. Makes no Slack or agent-director call; never rejects. Dry run:
  *   the same.
  *
- * - **template refresh** (step 5): the agent-director template's
- *   memory-read rules rewritten for the applied persona set, its other
- *   arguments kept as the boot install wrote them
+ * - **template refresh** (step 5): both agent-director Templates'
+ *   memory-read rules rewritten for the applied persona set, each one's
+ *   other arguments kept as its own boot install wrote them
  *   (`refreshSlackChannelBotTemplate`, `agent-director-template.ts`). It
  *   belongs to no persona, so it does not go through the serializer. A
  *   failure is logged there and is not fatal; never rejects. Dry run: the
@@ -271,7 +271,7 @@
  * (`src/checked-kill.ts`); each try and each read between tries is logged by
  * the injected kill itself. A credentials change that cannot be used is
  * logged by the bring-up controller (`persona-credentials-change-failed`);
- * the template refresh's one line is `refreshSlackChannelBotTemplate`'s.
+ * the template refresh's per-Template lines are `refreshSlackChannelBotTemplate`'s.
  *
  * `<settings>` lists the changed setting groups, comma-separated, in the
  * change plan's order (`IN_PLACE_SETTINGS`: `channels`, `delivery`,
@@ -285,8 +285,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-import type { MakeTemplateParams } from 'agent-director'
-import { refreshSlackChannelBotTemplate, type TemplateRefreshResult } from './agent-director-template.ts'
+import { refreshSlackChannelBotTemplate, type TemplateParamsByDelivery, type TemplateRefreshResult } from './agent-director-template.ts'
 import {
   AD_ERROR_CLASS_CONFIG,
   AD_ERROR_CLASS_CONFLICT,
@@ -592,11 +591,11 @@ export interface PersonaLifecycleDeps {
   /** What the template refresh keeps from the start, and the client it calls. */
   templateRefresh: {
     /**
-     * The params the boot install wrote (`installSlackChannelBotTemplate`'s
-     * `params`): the refresh keeps every field but the memory-read rules, so
-     * the start-time server-wide arguments stay until the next start.
+     * Both boot parameter snapshots, retained separately by delivery. The
+     * refresh keeps each Template's fields but the memory-read rules, so
+     * its start-time server-wide arguments stay until the next start.
      */
-    installed: MakeTemplateParams
+    installed: TemplateParamsByDelivery
     /** The agent-director client (production: the singleton `getClient`). */
     getClient: () => unknown
   }

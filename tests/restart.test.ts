@@ -1,3 +1,5 @@
+import { isSupportedPersona } from '../src/config.ts'
+import { setDeliveryPersonaLookup } from '../src/session-manager.ts'
 import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
 import { REPLY_TOOL_PREALLOWED_LABEL } from '../src/reply-reminder.ts'
@@ -289,6 +291,12 @@ import {
 import { observeLaunchCalls } from './test-helpers/launch-calls.ts'
 import { stubOpenedDmId, type StubWebMethod } from './test-helpers/slack-stub.ts'
 
+
+/** Bind the fixture's live applied authority separately from launch arguments. */
+function installAppliedLookup(getConfig: () => PersonaConfig, isApplied: (key: string) => boolean = () => true): void {
+  setDeliveryPersonaLookup(key => isApplied(key) ? getConfig().personas.filter(isSupportedPersona).find(p => p.key === key) : undefined, getConfig)
+}
+afterEach(() => setDeliveryPersonaLookup(() => undefined))
 
 function makeStubClient(options: Parameters<typeof makeBaseStubClient>[0] = {}) {
   return makeBaseStubClient({ readPaneResults: [cannedReadPaneResult(IDLE_PANE)], ...options })
@@ -2172,6 +2180,7 @@ describe('not-up guard through the real relaunch gate and adapters: no agent-dir
     statuses = new Map([[a.key, UP], [b.key, UP]])
     outcomesUp = new Set([a.key, b.key])
     applied = new Set([a.key, b.key])
+    installAppliedLookup(() => config, key => applied.has(key))
     capCalls = []
     gateLines = []
     statusCalls = []
@@ -4045,6 +4054,7 @@ describe('restart: one in-flight launch per persona', () => {
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'restart-inflight-'))
     config = makeMultiPersonaConfig([{ name: 'alpha_bot' }, { name: 'beta_bot' }], dir)
+    installAppliedLookup(() => config)
     ;[a, b] = config.personas as [Persona, Persona]
     holdIds = new Set()
     killCalls = []
@@ -4267,6 +4277,7 @@ describe('restart: the real launch adapter uses the applied configuration', () =
       dir,
       { agent_director_poll_interval_ms: 1 },
     )
+    installAppliedLookup(() => config)
     const [a] = config.personas as [Persona]
     mkdirSync(a.working_directory, { recursive: true })
     const stub = observeLaunchCalls(makeStubClient({
@@ -4345,6 +4356,7 @@ describe('restart: the real launch adapter uses the applied configuration', () =
       makeMultiPersonaConfig([{ name: 'Alpha Desk', claude_config_dir, stop_hook_bootstrap }], dir, { agent_director_poll_interval_ms: 1 })
     const before = configFor(configDir, true)
     let applied = before
+    installAppliedLookup(() => applied)
     const [a] = before.personas as [Persona]
     mkdirSync(a.working_directory, { recursive: true })
     // The row the first relaunch leaves behind, labelled for the old directory.
@@ -4456,6 +4468,7 @@ describe('a restart with an unresolvable claude_config_dir', () => {
       dir,
       { files: true, overrides: { agent_director_poll_interval_ms: 1 } },
     )
+    installAppliedLookup(() => h.config!)
     ;[a, b] = h.personas as [Persona, Persona]
     controllerLines = []
     gateLines = []
@@ -4891,6 +4904,7 @@ describe('the restart run arms the UNAVAILABLE retry timer, and a refused relaun
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'restart-unavailable-'))
     config = makeMultiPersonaConfig([{ name: 'alpha_bot' }, { name: 'beta_bot' }], dir)
+    installAppliedLookup(() => config)
     ;[p, q] = config.personas as [Persona, Persona]
     clock = createFakeClock()
     retryLines = []
@@ -5696,6 +5710,7 @@ describe('runRestartRetry reruns the restart decision without the delay gate or 
     beforeEach(() => {
       dir = mkdtempSync(join(tmpdir(), 'restart-retry-'))
       config = makeMultiPersonaConfig([{ name: 'alpha_bot' }], dir)
+      installAppliedLookup(() => config)
       ;[a] = config.personas as [Persona]
       log = makeStubCallLog()
       const stub = makeStubClient({ ...log, statusFn: () => (cannedStatusResult({ state: 'waiting' })) })
@@ -8900,7 +8915,7 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
     expect(answers).toEqual([...entry.answers(p)])
     expect(counts).toEqual([...entry.counts])
     expect(countedLinesOf(h.errors, p)).toHaveLength(entry.countedLines)
-    expect(h.stub.calls.resumeCalls).toEqual(RUN.map(() => ({ instance_id: personaInstanceId(p) })))
+    expect(h.stub.calls.resumeCalls).toEqual(RUN.map(() => ({ instance_id: personaInstanceId(p), delivery: 'busy_send' })))
     expect(h.reuseSpawns()).toEqual([reuseSpawnOf(h, p)])
     expect(resumeEndedLinesOf(h.errors, ref)).toEqual(RUN.map((n) => resumeEndedUnreportedLine({ site: 'restart.test', what: 'observe resumed row' }, ref, MISSING, n)))
     expect(resumeFallbackLinesOf(h.errors, ref)).toEqual([unreportedResumeFallbackLine(ref, N)])
@@ -9278,6 +9293,7 @@ describe('a read that settles a resumed launch before its hand-over: nothing cou
     const configDir = join(dir, 'claude-config')
     mkdirSync(configDir)
     const config = makeMultiPersonaConfig([{ name: 'Alpha Desk', claude_config_dir: configDir }], dir, { agent_director_poll_interval_ms: 1 })
+    installAppliedLookup(() => config)
     const [a] = config.personas as [Persona]
     mkdirSync(a.working_directory, { recursive: true })
     const ref = renderPersonaRef(a.name, a.key)

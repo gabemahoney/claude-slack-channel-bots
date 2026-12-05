@@ -1,3 +1,5 @@
+import { errDeliveryMissing, errDeliveryUnsupported } from './test-helpers/agent-director-stub.ts'
+import { deliveryLaunchFailureNameOf } from '../src/ad-error-class.ts'
 import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { refusedPersona } from './test-helpers/persona-config.ts'
 import { OLD_LIFE_HOLD_CAUSE_APPLY_STEP_1 } from '../src/retired-keys.ts'
@@ -833,6 +835,12 @@ import {
 // Test fixture helpers
 // ---------------------------------------------------------------------------
 
+/** Install the direct fixture's applied authority independently of the launch arguments. */
+function applyFixtureConfig<T extends PersonaConfig>(config: T): T {
+  setDeliveryPersonaLookup(key => config.personas.filter(isSupportedPersona).find(persona => persona.key === key), () => config)
+  return config
+}
+
 function installStub(opts: StubClientOptions = {}): StubClient {
   // A normal legacy session has a real empty composer; callers can still
   // script blank panes and can change this options object between calls.
@@ -988,6 +996,7 @@ afterEach(() => {
   setConflictLatch(undefined)
   // nor its own configured-persona query.
   _resetConfiguredPersonaQuery()
+  setDeliveryPersonaLookup(() => undefined)
   // nor a retired-key store.
   _resetRetiredKeyStore()
   installedHold?.cancelAll()
@@ -1022,7 +1031,7 @@ const OTHER_DEST = 'C0OTHER03'
  * from a post to its destination) and a second one with its own destination.
  */
 function makeNoticeConfig(overrides: Partial<Omit<PersonaConfig, 'personas'>> = {}): PersonaConfig {
-  return makeMultiPersonaConfig(
+  return applyFixtureConfig(makeMultiPersonaConfig(
     [
       {
         name: NOTICE_NAME,
@@ -1042,7 +1051,7 @@ function makeNoticeConfig(overrides: Partial<Omit<PersonaConfig, 'personas'>> = 
     ],
     fixtureDir,
     overrides,
-  )
+  ))
 }
 
 /** The notice persona's `dm.contact` in the DM-destination config (a user ID, never posted to). */
@@ -1262,10 +1271,10 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     installStub({ spawnCalls })
     const configDir = fixtureSubdir('claude-corp')
     const workDir = fixtureSubdir('work')
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [{ name: 'Ops Bot', working_directory: workDir, claude_config_dir: configDir }],
       fixtureDir,
-    )
+    ))
     const key = personaKey('Ops Bot')
     expect(key).not.toBe('Ops Bot') // the name needs normalisation, so name and key differ
 
@@ -1301,7 +1310,7 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     installStub({ spawnCalls })
     const home = useSpawnHome()
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     expect(cfg.claude_config_dir).toBeUndefined()
 
     await spawnForPersona(personaOf(cfg, 'C'), cfg)
@@ -1334,7 +1343,7 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     const linkedHome = join(fixtureDir, 'linked-home')
     symlinkSync(target, linkedHome)
     _setSpawnHomeDir(linkedHome)
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
 
     await spawnForPersona(personaOf(cfg, 'C'), cfg)
 
@@ -1351,7 +1360,7 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     installStub({ spawnCalls })
     const home = useSpawnHome()
     const configured = fixtureSubdir('absolute-config')
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x', claude_config_dir: configured } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x', claude_config_dir: configured } }, fixtureDir))
 
     await spawnForPersona(personaOf(cfg, 'C'), cfg)
 
@@ -1366,7 +1375,7 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     const home = useSpawnHome()
     const expanded = join(home, 'tilde-config')
     mkdirSync(expanded)
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x', claude_config_dir: '~/tilde-config' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x', claude_config_dir: '~/tilde-config' } }, fixtureDir))
 
     await spawnForPersona(personaOf(cfg, 'C'), cfg)
 
@@ -1379,7 +1388,7 @@ describe('spawnForPersona: fresh spawn parameters', () => {
   test('extra_env passes the already-resolved cron_table_path through untouched (no recomputation)', async () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     installStub({ spawnCalls })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { cron_table_path: '/srv/resolved/absolute/crontable.md' })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { cron_table_path: '/srv/resolved/absolute/crontable.md' }))
     await spawnForPersona(personaOf(cfg, 'C'), cfg)
     expect(spawnCalls[0].extra_env).toEqual({
       CSCB_PERSONA: 'C',
@@ -1398,7 +1407,7 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     installStub({ spawnCalls })
     const home = useSpawnHome()
     const stateDir = fixtureSubdir(join('home', '.claude', 'channels', 'slack'))
-    const cfg = resolvePersonaConfig(makePersonaConfigInput({}, fixtureDir), stateDir, home, { env: {} })
+    const cfg = applyFixtureConfig(resolvePersonaConfig(makePersonaConfigInput({}, fixtureDir), stateDir, home, { env: {} }))
 
     await spawnForPersona(requireSupportedPersona(cfg.personas[0]), cfg)
 
@@ -1412,11 +1421,11 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     installStub({ spawnCalls })
     const perPersona = fixtureSubdir('per-persona')
-    const cfg = makeStandInPersonaConfig(
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig(
       { C: { working_directory: '/x', claude_config_dir: perPersona } },
       fixtureDir,
       { cron_table_path: '/srv/resolved/absolute/crontable.md' },
-    )
+    ))
     await spawnForPersona(personaOf(cfg, 'C'), cfg)
     expect(spawnCalls[0].extra_env).toEqual({
       CLAUDE_CONFIG_DIR: perPersona,
@@ -1449,11 +1458,11 @@ describe('spawnForPersona: config_dir label', () => {
   test('a per-persona directory overrides the top-level one in the label and the env', async () => {
     const top = fixtureSubdir('top-level')
     const per = fixtureSubdir('per-persona')
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [{ name: 'ops_bot', working_directory: '/x', claude_config_dir: per }],
       fixtureDir,
       { claude_config_dir: top },
-    )
+    ))
     const params = (await spawnAll(cfg)).get('ops_bot')!
     expect(params.label).toContain(configDirLabelFor(per))
     expect(params.label).not.toContain(configDirLabelFor(top))
@@ -1463,13 +1472,13 @@ describe('spawnForPersona: config_dir label', () => {
   test('two different directories give different labels', async () => {
     const one = fixtureSubdir('dir-one')
     const two = fixtureSubdir('dir-two')
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [
         { name: 'alpha', working_directory: '/x/a', claude_config_dir: one },
         { name: 'beta', working_directory: '/x/b', claude_config_dir: two },
       ],
       fixtureDir,
-    )
+    ))
     const byKey = await spawnAll(cfg)
     const alpha = byKey.get('alpha')!.label!.find((l) => l.startsWith('config_dir='))
     const beta = byKey.get('beta')!.label!.find((l) => l.startsWith('config_dir='))
@@ -1482,13 +1491,13 @@ describe('spawnForPersona: config_dir label', () => {
     const target = fixtureSubdir('real-config')
     const link = join(fixtureDir, 'config-link')
     symlinkSync(target, link)
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [
         { name: 'direct', working_directory: '/x/d', claude_config_dir: target },
         { name: 'via_link', working_directory: '/x/l', claude_config_dir: link },
       ],
       fixtureDir,
-    )
+    ))
     const byKey = await spawnAll(cfg)
     const direct = byKey.get('direct')!.label!.find((l) => l.startsWith('config_dir='))
     const viaLink = byKey.get('via_link')!.label!.find((l) => l.startsWith('config_dir='))
@@ -1501,7 +1510,7 @@ describe('spawnForPersona: config_dir label', () => {
 
   test('a configured path not created yet, with no symlink on it, gets the label of that path (its nearest existing ancestor\'s real path plus the rest)', async () => {
     const missing = join(fixtureDir, 'not-created', 'claude')
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x', claude_config_dir: missing } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x', claude_config_dir: missing } }, fixtureDir))
     const params = (await spawnAll(cfg)).get('C')!
     expect(params.label).toContain(`config_dir=${configDirLabelValue(missing)}`)
   })
@@ -1529,7 +1538,7 @@ describe('spawnForPersona: persona identity', () => {
   test('an in-form name is its own key', async () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     installStub({ spawnCalls })
-    const cfg = makeMultiPersonaConfig([{ name: 'ops_bot', working_directory: '/repo/ops' }], fixtureDir)
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig([{ name: 'ops_bot', working_directory: '/repo/ops' }], fixtureDir))
 
     await spawnForPersona(personaOf(cfg, 'ops_bot'), cfg)
 
@@ -1542,11 +1551,11 @@ describe('spawnForPersona: persona identity', () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     installStub({ spawnCalls })
     const topLevel = fixtureSubdir('top-level')
-    const cfg = makeStandInPersonaConfig(
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig(
       { C0EXAMPLE02: { working_directory: '/repo/general' } },
       fixtureDir,
       { claude_config_dir: topLevel },
-    )
+    ))
 
     const result = await spawnForPersona(personaOf(cfg, 'C0EXAMPLE02'), cfg)
 
@@ -1577,7 +1586,7 @@ describe('spawnForPersona: persona identity', () => {
     const getCalls: import('agent-director').GetParams[] = []
     const resumeCalls: import('agent-director').ResumeParams[] = []
     const key = personaKey('General Chat')
-    const cfg = makeMultiPersonaConfig([{ name: 'General Chat', working_directory: '/x' }], fixtureDir)
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig([{ name: 'General Chat', working_directory: '/x' }], fixtureDir))
     installStub({
       getCalls,
       resumeCalls,
@@ -1602,7 +1611,7 @@ describe('spawnForPersona: collision-then-act', () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const resumeCalls: import('agent-director').ResumeParams[] = []
     const killCalls: import('agent-director').KillParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     installStub({
       spawnCalls,
       resumeCalls,
@@ -1623,7 +1632,7 @@ describe('spawnForPersona: collision-then-act', () => {
   test('ended state + ErrNoSessionId on resume → one reuse spawn of the same id, no delete', async () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const deleteCalls: StubDeleteParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     installStub({
       spawnCalls,
       deleteCalls,
@@ -1650,7 +1659,7 @@ describe('spawnForPersona: collision-then-act', () => {
     const killCalls: import('agent-director').KillParams[] = []
     const deleteCalls: StubDeleteParams[] = []
     const resumeCalls: import('agent-director').ResumeParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { resume_enabled: false })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { resume_enabled: false }))
     installStub({
       spawnCalls,
       killCalls,
@@ -1674,7 +1683,7 @@ describe('spawnForPersona: collision-then-act', () => {
 
   test('waiting state → reconnectMcp (sendKeys with /mcp reconnect)', async () => {
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     installStub({
       sendKeysCalls,
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
@@ -1688,7 +1697,7 @@ describe('spawnForPersona: collision-then-act', () => {
 
   test('pending/check_permission/ask_user → no-op', async () => {
     for (const state of ['pending', 'check_permission', 'ask_user']) {
-      const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+      const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
       installStub({
         spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
         getResult: personaRow(cfg, 'C', { state }),
@@ -1710,7 +1719,7 @@ describe('spawnForPersona: collision-then-act', () => {
     const killCalls: import('agent-director').KillParams[] = []
     const deleteCalls: StubDeleteParams[] = []
     const home = useSpawnHome()
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     installStub({
       spawnCalls,
       killCalls,
@@ -1781,7 +1790,7 @@ describe('spawnForPersona: collision-then-act', () => {
       ],
       getError: errSpawnNotFound(),
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
     expect(result.action).toBe('spawned')
     expect(spawnCalls).toHaveLength(2)
@@ -1835,7 +1844,7 @@ describe('collision ladder: ErrInvalidFlags on resume makes one version re-check
       killCalls: [] as import('agent-director').KillParams[],
       deleteCalls: [] as StubDeleteParams[],
     }
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     installStub({
       ...calls,
       spawnQueue: [
@@ -2201,7 +2210,7 @@ describe('collision ladder: cwd guard', () => {
   /** Persona `C` with working_directory `work` (a real temp directory by default), the seam home installed. */
   function guardConfig(work = fixtureSubdir('work')): { cfg: PersonaConfig; work: string } {
     useSpawnHome()
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: work } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: work } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     return { cfg, work }
   }
 
@@ -2344,11 +2353,11 @@ function labelConfig(
 ): { cfg: PersonaConfig; home: string; configDir: string } {
   const home = useSpawnHome()
   const configDir = fixtureSubdir('claude-config')
-  const cfg = makeStandInPersonaConfig(
+  const cfg = applyFixtureConfig(makeStandInPersonaConfig(
     { C: { working_directory: fixtureSubdir('work'), claude_config_dir: configDir } },
     fixtureDir,
     { agent_director_poll_interval_ms: 1, ...overrides },
-  )
+  ))
   return { cfg, home, configDir }
 }
 
@@ -2470,11 +2479,11 @@ describe('collision ladder: config_dir guard before resume', () => {
       } else {
         real = linkClaudeDir(home)
       }
-      const cfg = makeStandInPersonaConfig(
+      const cfg = applyFixtureConfig(makeStandInPersonaConfig(
         { C: { working_directory: fixtureSubdir('work'), claude_config_dir: configDir } },
         fixtureDir,
         { agent_director_poll_interval_ms: 1 },
-      )
+      ))
       const labels = { ...personaRow(cfg, 'C').labels, config_dir: configDirLabelValue(real) }
       const calls = newLadderCalls()
       installResumeEntry('ended', personaRow(cfg, 'C', { labels }), calls)
@@ -2545,9 +2554,9 @@ describe('collision ladder: config_dir guard before resume', () => {
     const work = fixtureSubdir('work')
     const earlier = fixtureSubdir('top-level-config')
     const later = fixtureSubdir('persona-config')
-    const before = makeStandInPersonaConfig({ C: { working_directory: work } }, fixtureDir, { claude_config_dir: earlier })
+    const before = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: work } }, fixtureDir, { claude_config_dir: earlier }))
     expect(personaOf(before, 'C').claude_config_dir).toBe(earlier) // inherited
-    const after = makeStandInPersonaConfig({ C: { working_directory: work, claude_config_dir: later } }, fixtureDir, { claude_config_dir: earlier })
+    const after = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: work, claude_config_dir: later } }, fixtureDir, { claude_config_dir: earlier }))
     expect(personaOf(after, 'C').claude_config_dir).toBe(later) // overridden
     // The row a spawn under the earlier configuration left behind.
     const row = personaRow(before, 'C', { state: 'ended' })
@@ -2560,6 +2569,7 @@ describe('collision ladder: config_dir guard before resume', () => {
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
       getResult: row,
     })
+    applyFixtureConfig(before)
     expect(await spawnForPersona(personaOf(before, 'C'), before)).toEqual({ key: 'C', action: 'resumed' })
     expect(controlResume).toHaveLength(1)
     resetClientForTests()
@@ -2578,6 +2588,7 @@ describe('collision ladder: config_dir guard before resume', () => {
       getResult: row,
     })
 
+    applyFixtureConfig(after)
     const result = await spawnForPersona(personaOf(after, 'C'), after)
 
     expect(result).toEqual({ key: 'C', action: 'spawned' })
@@ -2607,11 +2618,11 @@ describe('collision ladder: Start Values guard before resume', () => {
   /** Persona `C` with `values`, a real working directory and a real per-persona claude_config_dir; `overrides` go to the server-wide settings. */
   function valuesConfig(values: StartValues, overrides: Partial<Omit<PersonaConfig, 'personas'>> = {}): PersonaConfig {
     useSpawnHome()
-    return makeStandInPersonaConfig(
+    return applyFixtureConfig(makeStandInPersonaConfig(
       { C: { working_directory: fixtureSubdir('work'), claude_config_dir: fixtureSubdir('claude-config'), ...values } },
       fixtureDir,
       { agent_director_poll_interval_ms: 1, ...overrides },
-    )
+    ))
   }
 
   /** `C`'s row holding a conversation, its Start Labels written from `rowValues`; `overrides` win. */
@@ -2968,7 +2979,7 @@ describe('prompt suggestions off on every launch', () => {
     expect(calls.spawnCalls).toHaveLength(path.spawns)
     expect(calls.resumeCalls).toHaveLength(path.resumes)
     for (const params of calls.spawnCalls) expect(params.extra_env?.[VAR]).toBe(OFF)
-    for (const params of calls.resumeCalls) expect(params).toEqual({ instance_id: 'cscb_C' })
+    for (const params of calls.resumeCalls) expect(params).toEqual({ instance_id: 'cscb_C', delivery: 'busy_send' })
   })
 
   test('a row this version spawned resumes with it: agent-director restores the env stored at the spawn', async () => {
@@ -3095,11 +3106,11 @@ describe('launchSession: a key outside the applied set', () => {
     const readLog = captureStartupErrors()
     useSpawnHome()
     const configDir = fixtureSubdir('claude-config')
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [{ name: GUARD_NAME, working_directory: fixtureSubdir('work'), claude_config_dir: configDir }],
       fixtureDir,
       { agent_director_poll_interval_ms: 1 },
-    )
+    ))
     let appliedSet: readonly Persona[] = cfg.personas
     const events: LaunchEvent[] = []
     const calls = makeStubCallLog()
@@ -3171,9 +3182,9 @@ describe('next launch: the applied values at launch time (next-launch rows)', ()
     // Claude Code creates it at first launch; its parent's real path differs from the lexical one.
     const newDir = join(linkParent, 'claude-config-new')
     const configFor = (claude_config_dir: string, stop_hook_bootstrap: boolean) =>
-      makeMultiPersonaConfig([{ name: GUARD_NAME, working_directory: work, claude_config_dir, stop_hook_bootstrap }], fixtureDir, {
+      applyFixtureConfig(makeMultiPersonaConfig([{ name: GUARD_NAME, working_directory: work, claude_config_dir, stop_hook_bootstrap }], fixtureDir, {
         agent_director_poll_interval_ms: 1,
-      })
+      }))
     const before = configFor(oldDir, true)
     const after = configFor(newDir, false)
     let applied = before
@@ -3227,7 +3238,7 @@ describe('next launch: the applied values at launch time (next-launch rows)', ()
     useSpawnHome()
     const work = fixtureSubdir('work')
     const configFor = (values: StartValues) =>
-      makeMultiPersonaConfig([{ name: GUARD_NAME, working_directory: work, ...values }], fixtureDir, { agent_director_poll_interval_ms: 1 })
+      applyFixtureConfig(makeMultiPersonaConfig([{ name: GUARD_NAME, working_directory: work, ...values }], fixtureDir, { agent_director_poll_interval_ms: 1 }))
     const before = configFor({ model: 'Mongoose', effort: 'low' })
     const after = configFor({ model: 'Nilgai', effort: 'max' })
 
@@ -3276,7 +3287,7 @@ describe('next launch: the applied values at launch time (next-launch rows)', ()
 
 describe('spawnForPersona: fixed instance ID and one launch in flight per persona', () => {
   test('the same persona spawned twice in turn: both spawns use cscb_<key>; the second meets ErrInstanceIdCollision and resolves through the ladder', async () => {
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const getCalls: import('agent-director').GetParams[] = []
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
@@ -3303,7 +3314,7 @@ describe('spawnForPersona: fixed instance ID and one launch in flight per person
   })
 
   test('two overlapping calls for one persona make exactly one spawn and both get the same result', async () => {
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     const held = holdSpawns(installStub({}))
     const persona = personaOf(cfg, 'C')
 
@@ -3324,7 +3335,7 @@ describe('spawnForPersona: fixed instance ID and one launch in flight per person
 
   test('a launchSession for K issued while startupSessionManager is launching K joins that launch: one spawn in total', async () => {
     captureStartupErrors()
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     const held = holdSpawns(installStub({}))
 
     const start = startupSessionManager(cfg, { concurrency: 1 })
@@ -3339,7 +3350,7 @@ describe('spawnForPersona: fixed instance ID and one launch in flight per person
   })
 
   test('overlapping calls for two personas make one spawn each, and neither waits for the other', async () => {
-    const cfg = makeStandInPersonaConfig({ K: { working_directory: '/x/k' }, L: { working_directory: '/x/l' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ K: { working_directory: '/x/k' }, L: { working_directory: '/x/l' } }, fixtureDir))
     const held = holdSpawns(installStub({}))
 
     const k = spawnForPersona(personaOf(cfg, 'K'), cfg)
@@ -3361,7 +3372,7 @@ describe('spawnForPersona: fixed instance ID and one launch in flight per person
   })
 
   test('isLaunchInFlight is true for a persona only while its launch is unsettled; other keys stay false', async () => {
-    const cfg = makeStandInPersonaConfig({ K: { working_directory: '/x/k' }, L: { working_directory: '/x/l' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ K: { working_directory: '/x/k' }, L: { working_directory: '/x/l' } }, fixtureDir))
     const held = holdSpawns(installStub({}))
     expect(isLaunchInFlight('K')).toBe(false)
 
@@ -3377,7 +3388,7 @@ describe('spawnForPersona: fixed instance ID and one launch in flight per person
 
   test.each(['success', 'failed', 'a throw'] as const)('after a launch settles (%s), the next call for the persona starts a new ladder', async (settlement) => {
     captureStartupErrors()
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const first =
       settlement === 'success'
@@ -3511,7 +3522,7 @@ describe('launch attempt: the retrying result and launchSession\'s \'refused\'',
   function installSpawnRejects(build: () => Error): { cfg: PersonaConfig; spawnCalls: import('agent-director').SpawnParams[] } {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     installStub({ spawnCalls, spawnError: build() })
-    return { cfg: makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir), spawnCalls }
+    return { cfg: applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)), spawnCalls }
   }
 
   test.each(SPAWN_ANSWERS)('the spawn answers %s: retrying iff a refusal armed the timer, for C only', async (_label, build, answer) => {
@@ -3556,7 +3567,7 @@ describe('launch attempt: the retrying result and launchSession\'s \'refused\'',
 
   test('a `get` error inside the ladder (the collision read, UNCLASSIFIED) arms a read error, and the launch answers retrying', async () => {
     installRecordingSink()
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     installStub({ spawnError: errInstanceIdCollision(), getError: errInternal() })
 
     let result: Awaited<ReturnType<typeof spawnForPersona>> | undefined
@@ -3570,7 +3581,7 @@ describe('launch attempt: the retrying result and launchSession\'s \'refused\'',
 
   test('a joining call gets the ladder\'s retrying result; the timer is armed once', async () => {
     installRecordingSink()
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     const held = holdSpawns(installStub({}))
     const persona = personaOf(cfg, 'C')
 
@@ -3592,7 +3603,7 @@ describe('launch attempt: the retrying result and launchSession\'s \'refused\'',
 
   test('a launchSession that joins the start pass\'s retrying launch answers \'refused\'; the start pass counts it under retrying, never failed', async () => {
     installRecordingSink()
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     const held = holdSpawns(installStub({}))
 
     let startResult!: Awaited<ReturnType<typeof startupSessionManager>>
@@ -3620,14 +3631,14 @@ describe('launch attempt: the retrying result and launchSession\'s \'refused\'',
       if (params.instance_id === 'cscb_beta') throw errTmuxUnresponsive('spawn')
       return realSpawn(params)
     }
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [
         { name: 'alpha', working_directory: '/x1' },
         { name: 'beta', working_directory: '/x2' },
         { name: 'gamma', working_directory: '/x3' },
       ],
       fixtureDir,
-    )
+    ))
 
     let result!: Awaited<ReturnType<typeof startupSessionManager>>
     await withCapturedErr(async () => {
@@ -4027,14 +4038,14 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     const betaReal = realpathSync(fixtureSubdir('beta-work'))
     const betaLink = join(fixtureDir, 'beta-link')
     symlinkSync(betaReal, betaLink)
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [
         { name: 'alpha', working_directory: fixtureSubdir('alpha-work') },
         { name: 'beta', working_directory: betaLink },
         { name: 'gamma', working_directory: fixtureSubdir('gamma-work') },
       ],
       fixtureDir,
-    )
+    ))
     return { cfg, home, betaReal }
   }
 
@@ -4105,14 +4116,14 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     async (variant) => {
       const home = useSpawnHome()
       const broken = brokenWorkdir(variant)
-      const cfg = makeMultiPersonaConfig(
+      const cfg = applyFixtureConfig(makeMultiPersonaConfig(
         [
           { name: 'alpha', working_directory: fixtureSubdir('alpha-work') },
           { name: 'delta', working_directory: broken.workingDirectory },
           { name: 'gamma', working_directory: fixtureSubdir('gamma-work') },
         ],
         fixtureDir,
-      )
+      ))
       const alpha = personaOf(cfg, 'alpha')
       const delta = personaOf(cfg, 'delta')
       const gamma = personaOf(cfg, 'gamma')
@@ -4164,13 +4175,13 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     const home = useSpawnHome()
     const first = brokenWorkdir('a missing directory, row cwd the configured path', 'first')
     const second = brokenWorkdir('a dangling symlink, row cwd its old real target', 'second')
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [
         { name: 'delta', working_directory: first.workingDirectory },
         { name: 'epsilon', working_directory: second.workingDirectory },
       ],
       fixtureDir,
-    )
+    ))
     const killCalls: import('agent-director').KillParams[] = []
     const deleteCalls: StubDeleteParams[] = []
     installStub({
@@ -4206,14 +4217,14 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     const alphaWork = fixtureSubdir('alpha-work')
     const delta = brokenWorkdir('a missing directory, row cwd the configured path', 'delta')
     const epsilon = brokenWorkdir('a dangling symlink, row cwd its old real target', 'epsilon')
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [
         { name: 'alpha', working_directory: alphaWork },
         { name: 'delta', working_directory: delta.workingDirectory },
         { name: 'epsilon', working_directory: epsilon.workingDirectory },
       ],
       fixtureDir,
-    )
+    ))
     const killCalls: import('agent-director').KillParams[] = []
     const deleteCalls: StubDeleteParams[] = []
     installStub({
@@ -5927,7 +5938,7 @@ describe('collision ladder: a directory-broken persona keeps its row', () => {
   /** Persona `C` in `workingDirectory`, the seam home installed. */
   function brokenConfig(workingDirectory: string): PersonaConfig {
     useSpawnHome()
-    return makeStandInPersonaConfig({ C: { working_directory: workingDirectory } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    return applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: workingDirectory } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
   }
 
   /** `n` colliding spawns, then one that succeeds. */
@@ -6168,11 +6179,11 @@ describe('an unresolvable claude_config_dir keeps the row and skips the launch',
     const readLog = captureStartupErrors()
     useSpawnHome()
     const configDir = fixtureSubdir('claude-config')
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [{ name: GUARD_NAME, working_directory: fixtureSubdir('work'), claude_config_dir: configDir }],
       fixtureDir,
       { agent_director_poll_interval_ms: 1 },
-    )
+    ))
     const persona = personaOf(cfg, GUARD_KEY)
     // The row the persona's last spawn left: its label matches the directory.
     const row = personaRow(cfg, GUARD_KEY)
@@ -6380,13 +6391,13 @@ describe('an unresolvable claude_config_dir keeps the row and skips the launch',
     const readLog = captureStartupErrors()
     useSpawnHome()
     const aDir = fixtureSubdir('claude-config-a')
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [
         { name: 'Alpha Desk', working_directory: fixtureSubdir('work-a'), claude_config_dir: aDir },
         { name: 'Beta Ops', working_directory: fixtureSubdir('work-b'), claude_config_dir: fixtureSubdir('claude-config-b') },
       ],
       fixtureDir,
-    )
+    ))
     const [a, b] = cfg.personas as [Persona, Persona]
     const calls = makeStubCallLog()
     installStub(calls)
@@ -6425,11 +6436,11 @@ describe('an unresolvable claude_config_dir keeps the row and skips the launch',
     const expected = configDirLabelValue(join(realpathSync(realParent), 'nested', 'claude'))
     // A symlink on the path: the lexical label would differ.
     expect(expected).not.toBe(configDirLabelValue(configDir))
-    const cfg = makeStandInPersonaConfig(
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig(
       { C: { working_directory: fixtureSubdir('work'), claude_config_dir: configDir } },
       fixtureDir,
       { agent_director_poll_interval_ms: 1 },
-    )
+    ))
     const first = makeStubCallLog()
     installStub(first)
 
@@ -6559,7 +6570,7 @@ describe('startupSessionManager', () => {
       if (callIdx === 2) throw new Error('boom')
       return realSpawn(params)
     }
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [
         // alpha is listed in two channels and still counts once.
         {
@@ -6574,7 +6585,7 @@ describe('startupSessionManager', () => {
         { name: 'gamma', working_directory: '/x3' },
       ],
       fixtureDir,
-    )
+    ))
     const result = await startupSessionManager(cfg, { concurrency: 1 })
     expect(result.succeeded + result.failed).toBe(3)
     expect(result.failed).toBe(1)
@@ -6592,7 +6603,7 @@ describe('startupSessionManager', () => {
   test('one persona listed in two channels produces exactly one spawn', async () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     installStub({ spawnCalls })
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [
         {
           name: 'alpha',
@@ -6611,7 +6622,7 @@ describe('startupSessionManager', () => {
         },
       ],
       fixtureDir,
-    )
+    ))
 
     const result = await startupSessionManager(cfg)
 
@@ -6646,7 +6657,7 @@ describe('startupSessionManager', () => {
     installStub({ spawnError: launchFailure })
     const name = 'Ops "Prod" Bot'
     const key = personaKey(name)
-    const cfg = makeMultiPersonaConfig([{ name, working_directory: '/x/ops' }], fixtureDir)
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig([{ name, working_directory: '/x/ops' }], fixtureDir))
     const lines: string[] = []
     const realError = console.error
     console.error = (...args: unknown[]) => { lines.push(args.map(String).join(' ')) }
@@ -6722,7 +6733,7 @@ describe('startupSessionManager: bring-up', () => {
     managers.push(h.manager)
     const [a, b] = h.personas as [Persona, Persona]
     const lines = h.lines
-    const cfg = h.config!
+    const cfg = applyFixtureConfig(h.config!)
     const bringUp = createPersonaBringUpController({
       connections: {
         bringUp: h.connections.bringUp,
@@ -7040,10 +7051,10 @@ describe('startupSessionManager: bring-up', () => {
   })
 
   test('without bringUp: launches go through the same pool in config order, at most `concurrency` at once', async () => {
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       ['alpha', 'beta', 'gamma', 'delta'].map((name) => ({ name, working_directory: `/x/${name}` })),
       fixtureDir,
-    )
+    ))
     const held = holdSpawns(installStub({}))
     const launched = () => held.calls.map((p) => p.instance_id)
 
@@ -7090,7 +7101,7 @@ describe('ErrTmuxSendKeys at the reconnect + reconnect outcome', () => {
     const readLog = captureStartupErrors()
     const resumeCalls: import('agent-director').ResumeParams[] = []
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     installStub({
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
       getResult: personaRow(cfg, 'C', { state: 'waiting' }),
@@ -7116,7 +7127,7 @@ describe('ErrTmuxSendKeys at the reconnect + reconnect outcome', () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
     const getCalls: import('agent-director').GetParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     installStub({
       sendKeysCalls,
       spawnCalls,
@@ -7145,7 +7156,7 @@ describe('ErrTmuxSendKeys at the reconnect + reconnect outcome', () => {
     const readLog = captureStartupErrors()
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
     const spawnCalls: import('agent-director').SpawnParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     installStub({
       sendKeysCalls,
       spawnCalls,
@@ -7172,7 +7183,7 @@ describe('ErrTmuxSendKeys at the reconnect + reconnect outcome', () => {
     // answers GONE — the 2026-09-18 post-reboot outage shape — AND the
     // resume recovery fails, so both must land in the failed bucket.
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
-    const cfg = makeStandInPersonaConfig({ C1: { working_directory: '/x1' }, C2: { working_directory: '/x2' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C1: { working_directory: '/x1' }, C2: { working_directory: '/x2' } }, fixtureDir))
     const stub = installStub({
       sendKeysCalls,
       spawnQueue: [
@@ -7342,7 +7353,7 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
       findMissingResult: cannedFindMissing(), // empty sweep — a genuinely-alive long-turn row is untouched
       statusResult: { state: 'working' } as import('agent-director').StatusResult, // process mid-long-turn
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     const result = await waitForWaitingAndReconnect('C', cfg)
     expect(result).toBe('not-reconnected')
     expect(sendKeysCalls).toEqual([])
@@ -7361,7 +7372,7 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
       findMissingResult: cannedFindMissing(),
       statusResult: { state: 'working' } as import('agent-director').StatusResult, // stays live → up-front sweep does not short-circuit the loop
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     const result = await waitForWaitingAndReconnect('C', cfg)
     expect(result).toBe('not-reconnected') // status live at timeout → left alive, nothing typed
     // Up-front sweep + fresh timeout sweep = 2 (TTL=0 defeats memo reuse).
@@ -7386,7 +7397,7 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
       statusFn: () =>
         ({ state: findMissingCalls.length >= 2 ? 'missing' : 'working' }) as import('agent-director').StatusResult,
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     const result = await waitForWaitingAndReconnect('C', cfg)
     expect(result).toBe('dead-session')
   })
@@ -7431,7 +7442,7 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
         return calls.findMissingCalls.length >= 2 ? errUnusableName() : ({ state: 'working' } as import('agent-director').StatusResult)
       },
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
 
     let result: string | undefined
     const errLog = await withCapturedErr(async () => {
@@ -7592,7 +7603,7 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
     _setWaitForWaitingTimeoutMs(30)
     const resumeCalls: import('agent-director').ResumeParams[] = []
     const findMissingCalls: import('agent-director').FindMissingParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     installStub({
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
       getResult: personaRow(cfg, 'C', { state: 'working' }),
@@ -7619,7 +7630,7 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
     const killCalls: import('agent-director').KillParams[] = []
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     installStub({
       spawnCalls,
       killCalls,
@@ -7667,7 +7678,7 @@ describe('findMissing-before-resume on dead-session recovery', () => {
     const callLog: string[] = []
     const findMissingCalls: import('agent-director').FindMissingParams[] = []
     const resumeCalls: import('agent-director').ResumeParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     installStub({
       callLog,
       findMissingCalls,
@@ -7699,7 +7710,7 @@ describe('findMissing-before-resume on dead-session recovery', () => {
     const callLog: string[] = []
     const findMissingCalls: import('agent-director').FindMissingParams[] = []
     const resumeCalls: import('agent-director').ResumeParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     installStub({
       callLog,
       findMissingCalls,
@@ -7729,7 +7740,7 @@ describe('findMissing-before-resume on dead-session recovery', () => {
   test('ended/missing path: resume called with NO findMissing call', async () => {
     const findMissingCalls: import('agent-director').FindMissingParams[] = []
     const resumeCalls: import('agent-director').ResumeParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     installStub({
       findMissingCalls,
       resumeCalls,
@@ -7755,7 +7766,7 @@ describe('findMissing-before-resume on dead-session recovery', () => {
     const killCalls: import('agent-director').KillParams[] = []
     const deleteCalls: StubDeleteParams[] = []
     const spawnCalls: import('agent-director').SpawnParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     installStub({
       findMissingCalls,
       resumeCalls,
@@ -7789,7 +7800,7 @@ describe('findMissing-before-resume on dead-session recovery', () => {
     const resumeCalls: import('agent-director').ResumeParams[] = []
     const killCalls: import('agent-director').KillParams[] = []
     const deleteCalls: StubDeleteParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { resume_enabled: false })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { resume_enabled: false }))
     installStub({
       findMissingCalls,
       resumeCalls,
@@ -7816,7 +7827,7 @@ describe('findMissing-before-resume on dead-session recovery', () => {
     const resumeCalls: import('agent-director').ResumeParams[] = []
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const killCalls: import('agent-director').KillParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     installStub({
       findMissingCalls,
       resumeCalls,
@@ -7877,7 +7888,7 @@ describe('waitForWaitingAndReconnect up-front findMissing sweep → fast dead-se
       findMissingResult: cannedFindMissing({ count: 1, ids: ['cscb_C'] }),
       statusFn: () => ({ state: findMissingCalls.length > 0 ? 'missing' : 'working' }) as import('agent-director').StatusResult,
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
 
     const result = await waitForWaitingAndReconnect('C', cfg)
 
@@ -7911,7 +7922,7 @@ describe('waitForWaitingAndReconnect up-front findMissing sweep → fast dead-se
         cannedOk(cannedStatusResult({ state: 'waiting' })),
       ],
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     const result = await waitForWaitingAndReconnect('C', cfg)
 
     expect(findMissingCalls).toHaveLength(1) // attempted once, rejected
@@ -7935,7 +7946,7 @@ describe('waitForWaitingAndReconnect up-front findMissing sweep → fast dead-se
       findMissingResult: cannedFindMissing({ count: 1, ids: ['cscb_C'] }),
       statusFn: () => ({ state: findMissingCalls.length > 0 ? 'missing' : 'working' }) as import('agent-director').StatusResult,
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
 
     const first = await waitForWaitingAndReconnect('C', cfg)
     const second = await waitForWaitingAndReconnect('C', cfg)
@@ -7955,7 +7966,7 @@ describe('waitForWaitingAndReconnect up-front findMissing sweep → fast dead-se
       findMissingResult: cannedFindMissing({ count: 1, ids: ['cscb_C'] }),
       statusFn: () => ({ state: findMissingCalls.length > 0 ? 'missing' : 'working' }) as import('agent-director').StatusResult,
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
 
     await waitForWaitingAndReconnect('C', cfg)
     await waitForWaitingAndReconnect('C', cfg)
@@ -7976,7 +7987,7 @@ describe('waitForWaitingAndReconnect up-front findMissing sweep → fast dead-se
         cannedOk(cannedStatusResult({ state: 'waiting' })),
       ],
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
 
     await waitForWaitingAndReconnect('C', cfg)
     await waitForWaitingAndReconnect('C', cfg)
@@ -8175,7 +8186,7 @@ describe('waitForWaitingAndReconnect early-abort liveness verdict', () => {
     installStub({
       statusResult: { state } as import('agent-director').StatusResult,
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     const result = await waitForWaitingAndReconnect('C', cfg)
     expect(result).toBe('dead-session')
   })
@@ -8188,7 +8199,7 @@ describe('waitForWaitingAndReconnect early-abort liveness verdict', () => {
       sendKeysCalls,
       statusResult: { state: 'ask_user' } as import('agent-director').StatusResult,
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     const result = await waitForWaitingAndReconnect('C', cfg)
     expect(result).toBe('not-reconnected')
     expect(sendKeysCalls).toEqual([])
@@ -8198,7 +8209,7 @@ describe('waitForWaitingAndReconnect early-abort liveness verdict', () => {
     installStub({
       statusResult: { state: 'check_permission' } as import('agent-director').StatusResult,
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     const result = await waitForWaitingAndReconnect('C', cfg)
     expect(result).toBe('not-reconnected')
   })
@@ -8224,7 +8235,7 @@ describe('waitForWaitingAndReconnect early-abort liveness verdict', () => {
   test('spawnForPersona working branch: transition to missing → resume recovery instead of misreported ok', async () => {
     captureStartupErrors()
     const resumeCalls: import('agent-director').ResumeParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     installStub({
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
       getResult: personaRow(cfg, 'C', { state: 'working' }),
@@ -8285,7 +8296,7 @@ function useFakeNow(): FakeClock {
 
 /** One persona `C` whose wait polls every 1 ms; `overrides` go to the whole config. */
 function waitConfig(overrides: Partial<Omit<PersonaConfig, 'personas'>> = {}): PersonaConfig {
-  return makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1, ...overrides })
+  return applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1, ...overrides }))
 }
 
 /** A persona's transcript file and the agent-director row fields that name it. */
@@ -8524,11 +8535,11 @@ describe('a row a findMissing sweep ended just before /mcp reconnect landed (Err
 
   /** Personas `A` and `B`, each launch polling every 1 ms. */
   function raceConfig(): PersonaConfig {
-    return makeStandInPersonaConfig(
+    return applyFixtureConfig(makeStandInPersonaConfig(
       { A: { working_directory: '/a' }, B: { working_directory: '/b' } },
       fixtureDir,
       { agent_director_poll_interval_ms: 1 },
-    )
+    ))
   }
 
   /**
@@ -8597,7 +8608,7 @@ describe('a row a findMissing sweep ended just before /mcp reconnect landed (Err
     expect(results).toEqual([{ key: 'A', action: 'resumed' }, { key: 'B', action: 'reconnected' }])
     // A's keystrokes were refused once, with no second try; B's landed.
     expect(race.sendKeysCalls).toEqual([{ instance_id: 'cscb_B', text: RECONNECT_TEXT, no_enter: true }, { instance_id: 'cscb_B', key: 'Enter' }])
-    expect(race.resumeCalls).toEqual([{ instance_id: 'cscb_A' }])
+    expect(race.resumeCalls).toEqual([{ instance_id: 'cscb_A', delivery: 'busy_send' }])
     expect(readLog()).toBe('')
     expect(notices).toEqual([])
     expect(errLog.split('\n').filter((line) => line === refusedLine(renderPersonaRef('A', 'A')))).toEqual([])
@@ -8672,7 +8683,7 @@ describe('a row a findMissing sweep ended just before /mcp reconnect landed (Err
 
     expect(result).toEqual({ key: 'C', action: 'resumed' })
     expect(row.sendKeysCalls.map((c) => c.text)).toEqual([RECONNECT_TEXT])
-    expect(resumeCalls).toEqual([{ instance_id: 'cscb_C' }])
+    expect(resumeCalls).toEqual([{ instance_id: 'cscb_C', delivery: 'busy_send' }])
     expect(readLog()).toBe('')
     expect(notices).toEqual([])
   })
@@ -8780,7 +8791,7 @@ describe('checkPromptRowDeferral', () => {
   })
 
   test('a launch for the persona ends its run, and so does the end of its not-connected episode', async () => {
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     const findMissingCalls: import('agent-director').FindMissingParams[] = []
     installStub({ findMissingCalls, statusResult: { state: 'waiting' } as import('agent-director').StatusResult })
 
@@ -8877,11 +8888,11 @@ describe('one persona waiting for its working row does not hold up the start pas
 
   /** Personas A and B; only A's first spawn collides with its `working` row. A's row reads `aState()`, B's `waiting`; `extra` adds stub answers. */
   function parkedA(pollMs: number, aState: () => RowReading, extra: StubClientOptions = {}) {
-    const cfg = makeStandInPersonaConfig(
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig(
       { A: { working_directory: '/x/a' }, B: { working_directory: '/x/b' } },
       fixtureDir,
       { agent_director_poll_interval_ms: pollMs },
-    )
+    ))
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
     installStub({
       ...extra,
@@ -8899,11 +8910,11 @@ describe('one persona waiting for its working row does not hold up the start pas
 
   test('REPRO: concurrency 1, A\'s working row stuck mid-turn — A\'s launch is parked (its slot freed, still in flight), B and C launch, and the pass returns counting A apart; A\'s outcome is logged when it settles', async () => {
     captureStartupErrors()
-    const cfg = makeStandInPersonaConfig(
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig(
       { A: { working_directory: '/x/a' }, B: { working_directory: '/x/b' }, C: { working_directory: '/x/c' } },
       fixtureDir,
       { agent_director_poll_interval_ms: 1 },
-    )
+    ))
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
     let aState = 'working'
@@ -9035,7 +9046,7 @@ describe('invariants', () => {
 
   test('every spawn call site emits relay_mode=on', async () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     installStub({
       spawnCalls,
       spawnQueue: [
@@ -9238,7 +9249,7 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
   test('site #8: waitForWaitingAndReconnect ErrSystemInstallDisappeared → ad-unreachable, no spawn-failure notice; the wait polls on and ends not-reconnected', async () => {
     const clock = useFakeNow()
     rowFailingAtEveryRead(clock, new ErrSystemInstallDisappeared('status', BIN))
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     const result = await waitForWaitingAndReconnect('C', cfg)
     expect(result).toBe('not-reconnected')
     expect(getOutageFlags('C').has('ad-unreachable')).toBe(true)
@@ -9253,7 +9264,7 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
   // -------------------------------------------------------------------------
 
   test('site #9: the reuse spawn replacing a finished row (resume_enabled=false) ErrSystemInstallDisappeared → ad-unreachable, refused: no further launch, no kill or delete, no spawn-failure notice', async () => {
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir, { resume_enabled: false })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir, { resume_enabled: false }))
     const calls = newLadderCalls()
     installStub({
       ...calls,
@@ -9274,7 +9285,7 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
 
   test('site #11: initial spawn ErrSystemInstallDisappeared → ad-unreachable, no spawn-failure notice', async () => {
     installStub({ spawnError: new ErrSystemInstallDisappeared('spawn', BIN) })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir))
     const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
     expect(result.action).toBe('failed')
     expect(getOutageFlags('C').has('ad-unreachable')).toBe(true)
@@ -9283,7 +9294,7 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
 
   test('site #11b: initial spawn ErrCwdNotFound → cwd-unreachable with the persona working_directory as detail, no spawn-failure notice', async () => {
     installStub({ spawnError: new ErrCwdNotFound('spawn', 'ErrCwdNotFound', `cwd ${CWD} does not exist`) })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir))
     const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
     expect(result.action).toBe('failed')
     expect(getOutageFlags('C').has('cwd-unreachable')).toBe(true)
@@ -9302,7 +9313,7 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
       spawnQueue: [cannedErr(errInstanceIdCollision())],
       getError: new ErrSystemInstallDisappeared('get', BIN),
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir))
     const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
     expect(result.action).toBe('failed')
     expect(getOutageFlags('C').has('ad-unreachable')).toBe(true)
@@ -9321,7 +9332,7 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
       ],
       getError: errSpawnNotFound(),
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir))
     const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
     expect(result.action).toBe('failed')
     expect(getOutageFlags('C').has('ad-unreachable')).toBe(true)
@@ -9333,7 +9344,7 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
   // -------------------------------------------------------------------------
 
   test('site #14: the reuse spawn replacing a finished row ErrCwdNotFound → cwd-unreachable, no spawn-failure notice', async () => {
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir, { resume_enabled: false })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir, { resume_enabled: false }))
     installStub({
       spawnQueue: [
         cannedErr(errInstanceIdCollision()),
@@ -9352,7 +9363,7 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
   // -------------------------------------------------------------------------
 
   test('site #15: resume ErrSystemInstallDisappeared → ad-unreachable, no spawn-failure notice', async () => {
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir))
     installStub({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
       getResult: personaRow(cfg, 'C', { state: 'ended' }),
@@ -9369,7 +9380,7 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
   // -------------------------------------------------------------------------
 
   test('site #16: reuse spawn after ErrNoSessionId ErrCwdNotFound → cwd-unreachable, no spawn-failure notice', async () => {
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: CWD } }, fixtureDir))
     installStub({
       spawnQueue: [
         cannedErr(errInstanceIdCollision()),
@@ -9417,7 +9428,7 @@ describe('wrapper-migration: spawn/resume success-clear (Group C)', () => {
   test('site #11: initial spawn success clears all three flags + emits all-clear', async () => {
     setupFlags()
     installStub({})
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir))
     const result = await spawnForPersona(personaOf(cfg, CH), cfg, false)
     expect(result.action).toBe('spawned')
     assertAllClear()
@@ -9436,7 +9447,7 @@ describe('wrapper-migration: spawn/resume success-clear (Group C)', () => {
       ],
       getError: errSpawnNotFound(),
     })
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir))
     const result = await spawnForPersona(personaOf(cfg, CH), cfg, false)
     expect(result.action).toBe('spawned')
     assertAllClear()
@@ -9448,7 +9459,7 @@ describe('wrapper-migration: spawn/resume success-clear (Group C)', () => {
 
   test('site #14: the reuse spawn replacing a finished row (resume_enabled=false) clears all three flags', async () => {
     setupFlags()
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir, { resume_enabled: false })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir, { resume_enabled: false }))
     installStub({
       spawnQueue: [
         cannedErr(errInstanceIdCollision()),
@@ -9467,7 +9478,7 @@ describe('wrapper-migration: spawn/resume success-clear (Group C)', () => {
 
   test('site #15: resume success clears all three flags + emits all-clear', async () => {
     setupFlags()
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir))
     installStub({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
       getResult: personaRow(cfg, CH, { state: 'ended' }),
@@ -9483,7 +9494,7 @@ describe('wrapper-migration: spawn/resume success-clear (Group C)', () => {
 
   test('site #16: reuse spawn after ErrNoSessionId success clears all three flags', async () => {
     setupFlags()
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir))
     installStub({
       spawnQueue: [
         cannedErr(errInstanceIdCollision()),
@@ -9564,8 +9575,8 @@ describe('ErrJsonlMissing amnesia diagnostic + honest counters', () => {
 
   test.each([0, 4, undefined])('archive count %s leaves history unverified, preserves the row, and counts the replacement separately', async archived => {
     const readLog = captureStartupErrors()
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir,
-      archived === undefined ? {} : { message_archive_db: makeArchiveWithMessagesSince('2026-09-20T05:00:00Z', archived) })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir,
+      archived === undefined ? {} : { message_archive_db: makeArchiveWithMessagesSince('2026-09-20T05:00:00Z', archived) }))
     const calls = newLadderCalls(), order: string[] = []
     const stub = installAmnesia({ cfg, ...calls, getResult: {
       jsonl_path: '/ad/opaque/current-rollout.jsonl', session_id: 'current-session', cwd: CWD,
@@ -9600,7 +9611,7 @@ describe('ErrJsonlMissing amnesia diagnostic + honest counters', () => {
     'history(/ad/current.jsonl)',
   ])('AD detail %s stays reported detail without reconstructing native candidates', async description => {
     const readLog = captureStartupErrors()
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir))
     installAmnesia({ cfg, jsonlDescription: description, getResult: { session_id: 'current-session', jsonl_path: '/ad/opaque.jsonl' } })
     const errLog = await withCapturedErr(async () => {
       expect(await spawnForPersona(personaOf(cfg, CH), cfg, true)).toEqual({ key: CH, action: 'fresh-after-inconclusive-amnesia' })
@@ -9613,7 +9624,7 @@ describe('ErrJsonlMissing amnesia diagnostic + honest counters', () => {
 
   test('AD current-session candidates are reported in order; prior-session history is a separate reference', async () => {
     const readLog = captureStartupErrors()
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir))
     const current = ['persisted /ad/current.jsonl (no such file or directory)', 'fallback /ad/alternate.jsonl (permission denied)']
     installAmnesia({ cfg, jsonlDescription: [...current, 'history /ad/old.jsonl (missing)'].join('; ') })
     await spawnForPersona(personaOf(cfg, CH), cfg, true)
@@ -9624,7 +9635,7 @@ describe('ErrJsonlMissing amnesia diagnostic + honest counters', () => {
 
   test('candidate descriptions are redacted and the persona notice escapes Slack markup once', async () => {
     const readLog = captureStartupErrors(), token = fakeToken(BOT_TOKEN_PREFIX, 'transcript-detail')
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir))
     installAmnesia({ cfg, jsonlDescription: `persisted /ad/<@U00000001>&${token}.jsonl (missing)` })
     const errLog = await withCapturedErr(async () => { await spawnForPersona(personaOf(cfg, CH), cfg, true) })
     assertNoLeak({ log: readLog(), errLog, notices })
@@ -9636,7 +9647,7 @@ describe('ErrJsonlMissing amnesia diagnostic + honest counters', () => {
 
   test('an absent diagnosis row records uncertainty before reuse and deletes nothing', async () => {
     const readLog = captureStartupErrors()
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir), calls = newLadderCalls()
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)), calls = newLadderCalls()
     installStub({ ...calls, spawnQueue: [cannedErr(errInstanceIdCollision()), cannedOk({ instance_id: personaInstanceId(CH) })],
       getQueue: [cannedOk(personaRow(cfg, CH, { state: 'ended' })), cannedErr(errSpawnNotFound())], resumeError: errJsonlMissing() })
     expect(await spawnForPersona(personaOf(cfg, CH), cfg, true)).toEqual({ key: CH, action: 'fresh-after-inconclusive-amnesia' })
@@ -9648,7 +9659,7 @@ describe('ErrJsonlMissing amnesia diagnostic + honest counters', () => {
 
   test('a failed reuse retains the diagnosis record and posts only the launch-failure notice', async () => {
     const readLog = captureStartupErrors()
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir), calls = newLadderCalls()
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)), calls = newLadderCalls()
     installStub({ ...calls, spawnQueue: [cannedErr(errInstanceIdCollision()), cannedErr(errTmuxSessionCreate())],
       getResult: personaRow(cfg, CH, { state: 'ended' }), resumeError: errJsonlMissing() })
     expect(await spawnForPersona(personaOf(cfg, CH), cfg, true)).toEqual({ key: CH, action: 'failed', countedClass: true })
@@ -9704,7 +9715,7 @@ describe('ErrJsonlNeverWritten → a lossless reuse spawn of the same id', () =>
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const deleteCalls: StubDeleteParams[] = []
     const getCalls: import('agent-director').GetParams[] = []
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir))
     installNeverWritten(cfg, { spawnCalls, deleteCalls, getCalls })
 
     const result = await spawnForPersona(personaOf(cfg, CH), cfg, true)
@@ -9729,7 +9740,7 @@ describe('ErrJsonlNeverWritten → a lossless reuse spawn of the same id', () =>
   // launchSession adapter returns false. The wedge was that loop, so assert at
   // the adapter boundary rather than replicating restart.ts's timer.
   test('launchSession adapter returns true → restart.ts records success, schedules no retry', async () => {
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir))
     installNeverWritten(cfg)
 
     expect(await launchSession(CH, cfg)).toBe(true)
@@ -9748,7 +9759,7 @@ describe('ErrJsonlNeverWritten → a lossless reuse spawn of the same id', () =>
       if (typeof fn !== 'function') continue
       record[name] = (...args: unknown[]) => { verbs.push(name); return (fn as (...a: unknown[]) => unknown)(...args) }
     }
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir))
 
     expect(await launchSession('C_UNKNOWN', cfg)).toBe(false)
 
@@ -9760,7 +9771,7 @@ describe('ErrJsonlNeverWritten → a lossless reuse spawn of the same id', () =>
   // the startup summary must stay honest — a never-written transcript is
   // an ordinary fresh spawn, not amnesia and not an undiagnosable one.
   test('startup counters: bucketed as freshSpawned, not amnesia and not failed', async () => {
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir))
     installNeverWritten(cfg)
 
     const result = await startupSessionManager(cfg, { concurrency: 1 })
@@ -11167,7 +11178,7 @@ describe('whenLaunchSettled: waits for the key\'s launch in flight, never reject
   })
 
   test('K\'s launch held open: K\'s wait stays pending until the spawn is released, L\'s resolves at once; one spawn in total', async () => {
-    const cfg = makeStandInPersonaConfig({ K: { working_directory: '/x/k' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ K: { working_directory: '/x/k' } }, fixtureDir))
     const held = holdSpawns(installStub({}))
 
     const launch = spawnForPersona(personaOf(cfg, 'K'), cfg)
@@ -11184,7 +11195,7 @@ describe('whenLaunchSettled: waits for the key\'s launch in flight, never reject
   })
 
   test('a launch whose promise rejects: the wait still resolves (never rejects), and a failed spawn settles it too', async () => {
-    const cfg = makeStandInPersonaConfig({ K: { working_directory: '/x/k' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ K: { working_directory: '/x/k' } }, fixtureDir))
     captureStartupErrors()
     const held = holdSpawns(installStub({}))
     // A config whose spawn parameters cannot be built: the ladder itself rejects.
@@ -11218,7 +11229,7 @@ describe('agent-director failure text in startup records and the spawn-failure n
   /** Persona `alpha` in a real temp working directory, the seam home installed. */
   function orphanConfig(): { cfg: PersonaConfig; home: string } {
     const home = useSpawnHome()
-    return { cfg: makeMultiPersonaConfig([{ name: 'alpha', working_directory: fixtureSubdir('alpha-work') }], fixtureDir), home }
+    return { cfg: applyFixtureConfig(makeMultiPersonaConfig([{ name: 'alpha', working_directory: fixtureSubdir('alpha-work') }], fixtureDir)), home }
   }
 
   /** Stub alpha's sweep: one row with a wrong instance ID (swept and killed), its kill rejecting with `err`; answers the configuration and the row. */
@@ -11287,7 +11298,7 @@ describe('agent-director failure text in startup records and the spawn-failure n
   test('a spawn failing with a base AgentDirectorError whose errName is token-shaped (UNCLASSIFIED) and whose description holds a URL and a fake token is refused: no spawn-failed record and no notice; its one refusal line names its type and the redacted description once; nothing leaks', async () => {
     const readLog = captureStartupErrors()
     installStub({ spawnError: new AgentDirectorError('spawn', tokenErrName(), adDescription()) })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     let result: Awaited<ReturnType<typeof spawnForPersona>> | undefined
     const errLog = await withCapturedErr(async () => {
       result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
@@ -11311,7 +11322,7 @@ describe('agent-director failure text in startup records and the spawn-failure n
     const readLog = captureStartupErrors()
     const launchFailureName = errTmuxSessionCreate('spawn').errName
     installStub({ spawnError: new ErrTmuxSessionCreate('spawn', launchFailureName, adDescription()) })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     const errLog = await withCapturedErr(async () => {
       await spawnForPersona(personaOf(cfg, 'C'), cfg)
     })
@@ -13589,7 +13600,7 @@ describe('the session manager\'s latch install', () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const statusCalls: import('agent-director').StatusParams[] = []
     installStub({ spawnQueue: [cannedErr(row.build())], spawnCalls, statusCalls })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
 
     let result: SpawnPersonaResult | undefined
     const errLog = await withCapturedErr(async () => {
@@ -13633,7 +13644,7 @@ describe('the session manager\'s latch install', () => {
     }
     setConflictLatch(latch)
     installStub({ spawnError: row.build(), statusError: errSpawnNotFound() })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
 
     let result: SpawnPersonaResult | undefined
     const errLog = await withCapturedErr(async () => {
@@ -13677,7 +13688,7 @@ describe('the session manager\'s latch install', () => {
     const latch = latchOf(sets)
     setConflictLatch(latch)
     setConfiguredPersonaQuery((key) => key === 'C')
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
     const calls = makeStubCallLog()
     installStub({ ...calls, spawnQueue: [cannedErr(errInstanceIdCollision())], getResult: personaRow(cfg, 'C', { state: 'ended', liveness_note: provenanceNote }) })
 
@@ -13722,7 +13733,7 @@ describe('the session manager\'s latch install', () => {
     setConflictLatch(latch)
     const calls = makeStubCallLog()
     installStub(calls)
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir))
 
     let started: SpawnPersonaResult | undefined
     let restarted: SpawnPersonaResult | undefined
@@ -13983,9 +13994,9 @@ describe('a provenance_conflict note on a configured persona\'s own row latches 
     if (removedWorking) deadlineAtStart(h)
     h.script(site.script(h, harnessPersona(h, p), { ...noted, liveness_note: provenanceNote }))
 
-    expect(await h.launch(p)).toEqual({ key: p, action: removedWorking ? 'not-reconnected' : site.plain.action })
+    expect(await h.launch(p)).toEqual({ key: p, action: _label.startsWith('P is not in the applied') ? 'deferred' : site.plain.action })
 
-    expect(ladderCallsMade(h)).toEqual(removedWorking ? ladderCallsOf({ spawn: 1 }) : site.plain.calls)
+    expect(ladderCallsMade(h)).toEqual(_label.startsWith('P is not in the applied') ? ladderCallsOf({}) : site.plain.calls)
     expectNoNoteLatch(h)
   })
 
@@ -14348,7 +14359,7 @@ describe('bypassing findMissing runs, the memo window on the session manager\'s 
     console.error = (...args: unknown[]) => {
       lines.push(args.map(String).join(' '))
     }
-    cfg = makeStandInPersonaConfig({ [C]: { working_directory: '/x' } }, fixtureDir)
+    cfg = applyFixtureConfig(makeStandInPersonaConfig({ [C]: { working_directory: '/x' } }, fixtureDir))
   })
 
   afterEach(() => {
@@ -17983,7 +17994,7 @@ describe('step 6, the sequence-launch entry, its reuse spawn and the sequence\'s
     hold.release(id)
     expect(await first).toEqual({ key: p, action: 'spawned' })
     expect(await entry).toEqual({ key: p, action: 'resumed' })
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: id }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: id, delivery: 'busy_send' }])
     expect(isLaunchInFlight(p)).toBe(false)
 
   })
@@ -18049,7 +18060,7 @@ describe('step 6, the sequence-launch entry, its reuse spawn and the sequence\'s
     expect(await launchEntry(h, p, LIVE_ROW_LAUNCH_RESUME)).toEqual({ key: p, action })
 
     expect(order.slice(0, calls.length)).toEqual([...calls])
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p) }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p), delivery: 'busy_send' }])
     expect(h.reuseSpawns()).toEqual([reuseSpawnOf(h, p)])
     expect(destructiveCalls(h)).toEqual([[], [], [...h.reuseSpawns()]])
     // The diagnosis's one line and its one notice, each carrying the reuse wording.
@@ -18540,7 +18551,7 @@ describe('step 6, the sequence-launch entry, its reuse spawn and the sequence\'s
       kind: LIVE_ROW_LAUNCH_ANSWER_LAUNCHED,
       result: { key: b, action: 'resumed' },
     })
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(b) }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(b), delivery: 'busy_send' }])
 
   })
 
@@ -18691,13 +18702,13 @@ describe('ErrTmuxSessionCreate is one counted launch failure that kills nothing,
 
   /** A launch site meeting `ErrTmuxSessionCreate`: the answers that bring the launch there, and the stub calls it makes, in order. */
   interface LaunchFailureSite {
-    script(h: RecoveryHarness, key: string): RecoveryStubScript
+    script(h: RecoveryHarness, key: string, failure?: (verb?: string) => Error): RecoveryStubScript
     readonly order: readonly string[]
   }
 
-  const FIRST_SPAWN: LaunchFailureSite = { script: () => ({ spawnError: errTmuxSessionCreate('spawn') }), order: ['spawn'] }
+  const FIRST_SPAWN: LaunchFailureSite = { script: (_h, _key, failure = errTmuxSessionCreate) => ({ spawnError: failure('spawn') }), order: ['spawn'] }
   const ENDED_ROW_RESUME: LaunchFailureSite = {
-    script: (h, key) => ({ ...collided(h, harnessPersona(h, key), ENDED_WITH_SESSION), resumeError: errTmuxSessionCreate('resume') }),
+    script: (h, key, failure = errTmuxSessionCreate) => ({ ...collided(h, harnessPersona(h, key), ENDED_WITH_SESSION), resumeError: failure('resume') }),
     order: ['spawn', 'get', 'resume'],
   }
 
@@ -18711,11 +18722,11 @@ describe('ErrTmuxSessionCreate is one counted launch failure that kills nothing,
     ['the first spawn', FIRST_SPAWN],
     [
       'the retry spawn after the collision get answers ErrSpawnNotFound',
-      { script: () => ({ spawnQueue: [cannedErr(errInstanceIdCollision()), cannedErr(errTmuxSessionCreate('spawn'))], getError: errSpawnNotFound() }), order: ['spawn', 'get', 'spawn'] },
+      { script: (_h, _key, failure = errTmuxSessionCreate) => ({ spawnQueue: [cannedErr(errInstanceIdCollision()), cannedErr(failure('spawn'))], getError: errSpawnNotFound() }), order: ['spawn', 'get', 'spawn'] },
     ],
     [
       'the spawn after resume answers ErrSpawnNotFound',
-      { script: (h, key) => ({ ...collided(h, harnessPersona(h, key), ENDED_WITH_SESSION, errTmuxSessionCreate('spawn')), resumeError: errSpawnNotFound() }), order: ['spawn', 'get', 'resume', 'spawn'] },
+      { script: (h, key, failure = errTmuxSessionCreate) => ({ ...collided(h, harnessPersona(h, key), ENDED_WITH_SESSION, failure('spawn')), resumeError: errSpawnNotFound() }), order: ['spawn', 'get', 'resume', 'spawn'] },
     ],
     ['a resume of an ended row', ENDED_ROW_RESUME],
   ]
@@ -18727,7 +18738,7 @@ describe('ErrTmuxSessionCreate is one counted launch failure that kills nothing,
       // The entry is no start-pass launch: it writes no entry and counts its failure itself.
       'a reuse spawn (the live-row sequence\'s launch entry)',
       {
-        script: () => ({ spawnError: errTmuxSessionCreate('spawn') }),
+        script: (_h, _key, failure = errTmuxSessionCreate) => ({ spawnError: failure('spawn') }),
         order: ['spawn'],
         launch: (h, key) =>
           launchForLiveRowSequence(harnessPersona(h, key), h.config, { kind: LIVE_ROW_LAUNCH_REUSE, lastRead: latchRowStateRead(LIVENESS_DEAD_ROW_ENDED) }),
@@ -18738,7 +18749,7 @@ describe('ErrTmuxSessionCreate is one counted launch failure that kills nothing,
       // the plain spawn after the entry's resume answers ErrSpawnNotFound, through the one plain-spawn outcome handler.
       'the plain spawn after the live-row sequence\'s launch entry\'s resume answers ErrSpawnNotFound',
       {
-        script: () => ({ resumeError: errSpawnNotFound(), spawnError: errTmuxSessionCreate('spawn') }),
+        script: (_h, _key, failure = errTmuxSessionCreate) => ({ resumeError: errSpawnNotFound(), spawnError: failure('spawn') }),
         order: ['resume', 'spawn'],
         launch: (h, key) =>
           launchForLiveRowSequence(harnessPersona(h, key), h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: latchRowStateRead(LIVENESS_DEAD_ROW_ENDED) }),
@@ -18747,22 +18758,44 @@ describe('ErrTmuxSessionCreate is one counted launch failure that kills nothing,
     ],
   ]
 
-  test.each(LAUNCH_FAILURE_SITES)(', ErrTmuxSessionCreate from %s: one launch call there and none in its place, no kill of any kind, a counted failed result (never refused), one spawn-failure notice, and P\'s timer armed at once in pending-only mode', async (_name, site) => {
+  test.each(LAUNCH_FAILURE_SITES.flatMap(([label, site]) => [errTmuxSessionCreate, errDeliveryMissing, errDeliveryUnsupported].map(build => [label, site, build] as const)))('native launch failure from %s: one launch call there and none in its place, no kill of any kind, a counted failed result (never refused), one spawn-failure notice, and P\'s timer armed at once in pending-only mode', async (_name, site, build) => {
     const { h, p, b } = buildRecoveryCase()
-    h.script(site.script(h, p))
+    const rejected = 'recognizable-rejected-delivery'
+    const failure = (verb?: string) => {
+      if (build === errTmuxSessionCreate) return build(verb)
+      const error = build(verb, `${rejected} ${sentinelInMessage('launch-refused')}`)
+      Object.defineProperty(error, 'details', { get() { throw new Error('must not inspect rejected details') } })
+      return error
+    }
+    h.script(site.script(h, p, failure))
     const order = recordCallOrder(h)
 
     expect(await site.launch(h, p)).toStrictEqual({ key: p, action: 'failed', countedClass: true, pendingOnlyArmed: true })
 
     expect(order).toEqual([...site.order])
     expect([h.stub.calls.killCalls, h.stub.calls.deleteCalls]).toEqual([[], []])
-    expect(h.notices).toEqual([{ key: p, text: expect.stringContaining(`\`${errTmuxSessionCreate().errName}\``) }])
+    expect(h.notices).toEqual([{ key: p, text: expect.stringContaining(`\`${build().errName}\``) }])
     expect(h.startupErrors().filter((entry) => entry.includes(`[${STARTUP_ERROR_SPAWN_FAILED}]`))).toHaveLength(site.entries)
     expect(h.triggers).toEqual([{ key: p, kind: UNAVAILABLE_RETRY_CAUSE_PENDING_ROW }])
     expect(h.controller.view(p)).toMatchObject({ phase: 'waiting', mode: UNAVAILABLE_RETRY_MODE_PENDING_ONLY, causes: [UNAVAILABLE_RETRY_CAUSE_PENDING_ROW] })
     // Only the entry counts its own launch's failure; the restart path counts its launches' (tests/restart.test.ts).
     expect(getFailureCount(p)).toBe(site.entries === 0 ? 1 : 0)
     expect(personaCallCounts(h, b)).toEqual({})
+    if (build !== errTmuxSessionCreate) {
+      const safeName = deliveryLaunchFailureNameOf(build())!
+      const diagnostic = h.errors.filter(line => line.includes('a counted launch failure'))
+      expect(diagnostic).toHaveLength(1)
+      expect(diagnostic[0]).toContain(safeName)
+      expect(JSON.stringify([h.errors, h.notices, h.startupErrors()])).not.toContain(rejected)
+      assertNoLeak(h.captured())
+      const before = [h.stub.calls.spawnCalls.length, h.stub.calls.resumeCalls.length]
+      h.script({ getResult: cannedGetResult( { instance_id: personaInstanceId(p), state: 'pending', busy_send: 'covered' }, harnessPersona(h, p), h.home), statusResult: cannedStatusResult({ state: 'pending' }) })
+      await retryNow(h, p)
+      expect([h.stub.calls.spawnCalls.length, h.stub.calls.resumeCalls.length]).toEqual(before)
+      expect(h.stub.calls.killCalls).toEqual([])
+      expect(h.stub.calls.deleteCalls).toEqual([])
+      expect(getFailureCount(p)).toBe(site.entries === 0 ? 1 : 0)
+    }
   })
 
   test.each(LADDER_SITES)(', ErrTmuxSessionCreate from %s through the restart path\'s launchSession: it answers false once (counted by the restart path, never \'refused\'), with no kill and no launch after it', async (_name, site) => {
@@ -18822,7 +18855,7 @@ describe('ErrTmuxSessionCreate is one counted launch failure that kills nothing,
     expect(await h.launch(p)).toEqual({ key: p, action: 'resumed' })
 
     expect(calls.slice(0, 3)).toEqual(['spawn', 'get', 'resume'])
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p) }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p), delivery: 'busy_send' }])
     expect(h.stub.calls.spawnCalls).toHaveLength(1)
     expect('reuse_finished' in h.stub.calls.spawnCalls[0]!).toBe(false)
     expect(h.reuseSpawns()).toEqual([])
@@ -20494,7 +20527,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
       kills: 1,
     })
     expect(fromResume(order)).toEqual(['resume', 'get', 'kill', 'get', 'findMissing', 'get', 'resume'])
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: id }, { instance_id: id }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: id, delivery: 'busy_send' }, { instance_id: id, delivery: 'busy_send' }])
     expect([h.reuseSpawns(), h.stub.calls.spawnCalls.length, getFailureCount(p)]).toEqual([[], 1, 0])
     // Nothing armed but the step-6 resume's pending-only watch.
     expectOnlyPendingRowWatch(h, p)
@@ -21555,7 +21588,7 @@ describe('a recorded key is launched by a reuse spawn at every launch path, neve
       [personaInstanceId(b), undefined],
       [personaInstanceId(p), true],
     ])
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(b) }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(b), delivery: 'busy_send' }])
     expect(h.retiredEntry(b).recorded).toBe(false)
 
   })
@@ -22143,10 +22176,10 @@ describe('the start pass counts each launch result once, in its own count, and l
     const armed: string[] = []
     initOutageState({ getClient, notify: () => {}, triggerSink: { arm: (key) => { armed.push(key); return true } } })
     const configDir = fixtureSubdir('claude-config')
-    const cfg = makeStandInPersonaConfig(
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig(
       { L: { working_directory: '/x/l' }, R: { working_directory: '/x/r' }, D: { working_directory: fixtureSubdir('deferred-work'), claude_config_dir: configDir } },
       fixtureDir,
-    )
+    ))
     setConfigDirUnresolvableHook(() => false)
     _setConfigDirFs({ realpath: realpathFailingUnder(configDir, () => true) })
     const spawnCalls: import('agent-director').SpawnParams[] = []
@@ -25704,7 +25737,9 @@ describe('b.r6d enabled production reconnect callbacks: lifecycle leases', () =>
       },
       resumeFn: params => { owners.push(life!.owner(key)); expect(params.instance_id).toBe(row.instance_id); return { instance_id: row.instance_id } },
     })
+    const applied = makeStandInPersonaConfig({ [key]: {} }, fixtureDir)
     const result = await runEnabledReconnectBranch({ key, row, life, client, log, notices,
+      appliedPersona: k => applied.personas.filter(isSupportedPersona).find(p => p.key === k),
       readRow: async () => {
         if (!paused) return row
         if (cause === 'agent_not_covered') return { ...row, busy_send: 'not_covered' }
@@ -25729,7 +25764,9 @@ describe('b.r6d enabled production reconnect callbacks: lifecycle leases', () =>
     life.observeRow(key, row)
     let reads = 0, releaseOther: (() => void) | undefined
     const client = makeStubClient({ ...calls, binaryVersion: COVERED_AD_VERSION })
+    const applied = makeStandInPersonaConfig({ [key]: {} }, fixtureDir)
     await runEnabledReconnectBranch({ key, row, life, client, log: [], notices: [],
+      appliedPersona: k => applied.personas.filter(isSupportedPersona).find(p => p.key === k),
       readRow: async () => {
         if (++reads === 2) {
           life!.forget(key); life!.activate(key)

@@ -6,7 +6,8 @@
  *   - getClient(): Client                          — sync cached accessor for the singleton
  *   - setClient(client): void                       — install a pre-built Client (the startup module only)
  * - closeClient: void — idempotent shutdown for Event 11 and the persona-client swap
- *   - DEFAULT_STORE_PATH / DEFAULT_TEMPLATE_NAME    — paths CSCB pins
+ *   - DEFAULT_STORE_PATH                           — AD store path CSCB pins
+ *   - AGENT_DELIVERY_TEMPLATE_NAMES                 — Template names by validated delivery
  *   - resetClientForTests(): void                   — test-only handle reset
  *
  * Construction: AD 0.7.0+ exposes an async `Client.create()` factory; the
@@ -54,9 +55,11 @@ import { AgentDirectorError, Client } from 'agent-director'
 import type {
   DecideParams as ADDecideParams,
   DecideResult,
+  DeliverySetting,
   GetPermissionParams as ADGetPermissionParams,
   GetPermissionResult as ADGetPermissionResult,
 } from 'agent-director'
+import type { AgentDelivery } from './config.ts'
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -65,8 +68,11 @@ import type {
 /** Default AD store path; tilde-expanded library-side. */
 export const DEFAULT_STORE_PATH = '~/.config/agent-director/state.db'
 
-/** Name of the CSCB-shipped template. */
-export const DEFAULT_TEMPLATE_NAME = 'slack-channel-bot'
+/** The Template for each validated Agent Delivery; never a persona default. */
+export const AGENT_DELIVERY_TEMPLATE_NAMES = {
+  busy_send: 'slack-channel-bot',
+  typed: 'slack-channel-bot-typed',
+} as const satisfies Record<AgentDelivery | DeliverySetting, string>
 
 // ---------------------------------------------------------------------------
 // Singleton state

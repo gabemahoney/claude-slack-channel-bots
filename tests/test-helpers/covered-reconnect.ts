@@ -4,6 +4,9 @@
  * Row reads and AD wrappers are injected; no process or runtime client starts.
  */
 import { readFileSync } from 'node:fs'
+import { PersonaEligibilityChanged } from '../../src/outage-state.ts'
+import { isSupportedPersona, type Persona } from '../../src/config.ts'
+import { deliveryLaunchFailureNameOf, describeAdFailureForLog } from '../../src/ad-error-class.ts'
 import type { GetResult } from 'agent-director'
 import type { DeliveryLifecycle } from '../../src/delivery-lifecycle.ts'
 import { AGENT_DIRECTOR_DEAD_STATES } from '../../src/liveness-reading.ts'
@@ -18,6 +21,7 @@ export async function runEnabledReconnectBranch(options: {
   client: ReturnType<typeof makeStubClient>
   readRow(): Promise<GetResult | undefined>
   log: string[]; notices: unknown[]
+  appliedPersona(key: string): Persona | undefined
 }) {
   const { createCoveredReconnect } = await import('../../src/covered-delivery.ts')
   const source = stripComments(readFileSync(new URL('../../src/session-manager.ts', import.meta.url), 'utf8'))
@@ -26,10 +30,12 @@ export async function runEnabledReconnectBranch(options: {
   const [open, close] = balancedAfter(source, start, '{', '}')
   const { key, row, life, client } = options
   const deps = {
+    PersonaEligibilityChanged, isSupportedPersona, deliveryLaunchFailureNameOf,
+    configuredPersonaForDelivery: options.appliedPersona,
     key, row, life, routeRequest: undefined, coveredReconnectRefusals: undefined, outageClientFor: () => client, reconnectCovered: createCoveredReconnect(), getSessionByPersona, _now: Date.now, isNoTranscriptResumeError,
     clearInput: () => life.clearReconnectInput(key),
     defer: () => { life.defer(key); return { outcome: 'transient' } },
-    personaEligibleNow: () => true, personaLatchedNow: () => false, hasOpenKillFailureAlert: () => false, isOwnRowOldLifeHeld: () => false,
+    personaEligibleNow: (key: string) => options.appliedPersona(key) !== undefined, personaLatchedNow: () => false, hasOpenKillFailureAlert: () => false, isOwnRowOldLifeHeld: () => false,
     heldGateReadingOf: () => undefined, waitsOnKillFailedHold: () => false,
     AGENT_DIRECTOR_DEAD_STATES, OWN_ROW_READ_ROW, personaInstanceId,
     readPersonaOwnRow: async () => {
@@ -42,9 +48,17 @@ export async function runEnabledReconnectBranch(options: {
     launchCallWithWindow: async (_key: string, _cwd: string, _verb: string, call: (client: typeof options.client) => Promise<unknown>) => call(client),
     notifyPersonaNotConnected: (...args: unknown[]) => options.notices.push(args),
     console: { error: (line: string) => options.log.push(line) },
-    describeAdFailureForLog: (error: unknown) => String(error),
+    describeAdFailureForLog,
   }
-  const body = new Bun.Transpiler({ loader: 'ts' }).transformSync('async function executeBranch() {' + source.slice(open + 1, close) + '}')
+  // Evaluate the real call-time selector/builder too; the supplied lookup is the
+  // fixture's applied authority, never the row's coverage or a fixed delivery.
+  const builders = ['currentLaunchDelivery', 'buildCurrentResumeParams'].map(name => {
+    const start = source.indexOf(`function ${name}(`)
+    if (start < 0) throw new Error(`session-manager ${name} absent`)
+    const [, end] = balancedAfter(source, start, '{', '}')
+    return source.slice(start, end + 1)
+  }).join('\n')
+  const body = new Bun.Transpiler({ loader: 'ts' }).transformSync(builders + '\nasync function executeBranch() {' + source.slice(open + 1, close) + '}')
   const execute = new Function(...Object.keys(deps), body + '\nreturn executeBranch()')
   return await execute(...Object.values(deps)) as ReconnectResult
 }

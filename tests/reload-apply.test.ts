@@ -4278,9 +4278,12 @@ function templateCalls(run: ReloadRun) {
 }
 
 /** The step-5 record of a refresh that settled as `refresh` (the stand-in's has none). */
-function refreshRecord(refresh?: 'refreshed' | 'failed'): ReloadLifecycleRecord {
-  const settled = refresh === 'refreshed' ? { kind: 'refreshed' as const, path: expect.any(String) } : { kind: 'failed' as const }
-  return { op: 'template-refresh', key: TEMPLATE_REFRESH_KEY, via: 'apply', ...(refresh === undefined ? {} : { refresh: settled }) }
+function refreshRecord(refresh?: 'refreshed' | 'failed', failedName = 'slack-channel-bot-typed'): ReloadLifecycleRecord {
+  if (refresh === undefined) return { op: 'template-refresh', key: TEMPLATE_REFRESH_KEY, via: 'apply' }
+  const templates = ['slack-channel-bot-typed', 'slack-channel-bot'].map(name => refresh === 'failed' && name === failedName
+    ? { name, kind: 'failed' as const }
+    : { name, kind: 'refreshed' as const, path: expect.any(String) })
+  return { op: 'template-refresh', key: TEMPLATE_REFRESH_KEY, via: 'apply', refresh: expect.objectContaining({ kind: refresh, templates }) }
 }
 
 /** A `applyTimeline` entry of step 5. */
@@ -5714,7 +5717,7 @@ describe('a claude_config_dir change keeps the session until the next launch', (
     // No lifecycle record for either persona; only step 5's one refresh when the directory set changed.
     expect(run.since(cp).lifecycle).toEqual(refresh ? [refreshRecord('refreshed')] : [])
     expect(run.composition!.calls.slice(compositionFrom)).toEqual([])
-    expect(adCallsSince(run, adFrom).map((c) => `${c.verb} ${c.result}`)).toEqual(refresh ? ['makeTemplate ok'] : [])
+    expect(adCallsSince(run, adFrom).map((c) => `${c.verb} ${c.result}`)).toEqual(refresh ? ['makeTemplate ok', 'makeTemplate ok'] : [])
     // Kept: the connection (no socket closed, client built or Slack call), the MCP session, the row and both records.
     expect({ alpha: slackSideOf(run, 'alpha'), bravo: slackSideOf(run, 'bravo') }).toEqual(sides)
     expect(run.session('bravo')).toBe(sessions.bravo!)
@@ -5951,7 +5954,7 @@ describe('a changed inherited default leaves every instance undisturbed and reac
 
     // Nothing done to any persona; only step 5's refresh when the directory set changed.
     expect(run.since(cp).lifecycle).toEqual(refresh ? [refreshRecord('refreshed')] : [])
-    expect(adCallsSince(run, adFrom).map((c) => `${c.verb} ${c.result}`)).toEqual(refresh ? ['makeTemplate ok'] : [])
+    expect(adCallsSince(run, adFrom).map((c) => `${c.verb} ${c.result}`)).toEqual(refresh ? ['makeTemplate ok', 'makeTemplate ok'] : [])
     expect(snapshot()).toEqual(kept)
     expect(run.logsOf(RELOAD_APPLIED)).toHaveLength(1)
     await expectNothingPendingAfter(run)
@@ -6071,18 +6074,18 @@ describe('step 5: the agent-director template refresh (step 5)', () => {
     },
   ]
 
-  test.each(REFRESH_ROWS)('step 5: $label changes the set of effective config directories, so the apply refreshes the template exactly once, its allow rules covering exactly the new set and every other field as installed (real composition)', async ({ next, dirs, noop }) => {
+  test.each(REFRESH_ROWS)('step 5: $label changes the set of effective config directories, so the apply refreshes each Template exactly once, its allow rules covering exactly the new set and every other field as installed (real composition)', async ({ next, dirs, noop }) => {
     const { run, personas } = await running(['alpha', 'bravo', ['charlie', { claude_config_dir: undefined }]], { realLifecycle: true, top: DEFAULT_TOP() })
     const installed = run.composition!.installedTemplate!
-    expect(installed.allow).toEqual(templateAllowRules(ownConfigDir('alpha'), ownConfigDir('bravo'), h.configDir('default')))
+    expect(installed.busy_send.allow).toEqual(templateAllowRules(ownConfigDir('alpha'), ownConfigDir('bravo'), h.configDir('default')))
     const candidate = next(personas, DEFAULT_TOP())
     const cp = run.checkpoint()
 
     await applyConfig(run, candidate.personas, candidate.top)
 
     expect(run.lifecycle.of('template-refresh')).toEqual([refreshRecord('refreshed')])
-    expect(templateCalls(run)).toEqual([{ ...installed, allow: templateAllowRules(...dirs()), overwrite: true }])
-    expect(run.logs.filter((l) => l.startsWith('[slack] template refresh: '))).toHaveLength(1)
+    expect(templateCalls(run)).toEqual([installed.typed, installed.busy_send].map(params => ({ ...params, allow: templateAllowRules(...dirs()), overwrite: true })))
+    expect(run.logs.filter((l) => l.startsWith('[slack] template refresh: '))).toHaveLength(2)
     if (noop) {
       expect(run.since(cp).lifecycle).toEqual([refreshRecord('refreshed')])
       expect(run.logsOf(RELOAD_NOOP)).toHaveLength(1)
@@ -6131,14 +6134,12 @@ describe('step 5: the agent-director template refresh (step 5)', () => {
     // operator file's later absence cannot change the installed arguments.
     rmSync(prompt)
     const installed = run.composition!.installedTemplate!
-    expect(installed.agent_args).toEqual(expect.arrayContaining(['--mcp-config', startTop.mcp_config_path!, '--append-system-prompt-file', botSystemPromptPath(resolveServerStateDir())]))
-    expect(installed.agent_args).not.toContain(prompt)
+    for (const delivery of ['typed', 'busy_send'] as const) expect(installed[delivery].agent_args).toEqual(expect.arrayContaining(['--mcp-config', startTop.mcp_config_path!, '--append-system-prompt-file', botSystemPromptPath(resolveServerStateDir())]))
+    for (const delivery of ['typed', 'busy_send'] as const) expect(installed[delivery].agent_args).not.toContain(prompt)
 
     await applyConfig(run, withDelta(personas), { mcp_config_path: join(h.root, 'mcp-next.json'), system_prompt_mode: 'none' })
 
-    expect(templateCalls(run)).toEqual([
-      { ...installed, allow: templateAllowRules(ownConfigDir('alpha'), ownConfigDir('bravo'), ownConfigDir('delta')), overwrite: true },
-    ])
+    expect(templateCalls(run)).toEqual([installed.typed, installed.busy_send].map(params => ({ ...params, allow: templateAllowRules(ownConfigDir('alpha'), ownConfigDir('bravo'), ownConfigDir('delta')), overwrite: true })))
     expect(run.serverConfig()!.mcp_config_path).toBe(startTop.mcp_config_path!)
     expect(run.serverConfig()!.system_prompt_mode).toBe('append')
     expect(run.lifecycle.outcome(h.key('delta'))).toBe('up')
@@ -6153,7 +6154,7 @@ describe('step 5: the agent-director template refresh (step 5)', () => {
   test("a confirmed change of only fresh_system_prompt to false is recorded and makes no template call or lifecycle operation: the running server keeps true and the installed pair, and the next start installs the template without it (real composition)", async () => {
     const { run, personas } = await running(['alpha', 'bravo'], { realLifecycle: true })
     const installed = run.composition!.installedTemplate!
-    expect(installed.agent_args!.slice(-2)).toEqual(['--system-prompt-snapshot', 'off'])
+    for (const delivery of ['typed', 'busy_send'] as const) expect(installed[delivery].agent_args!.slice(-2)).toEqual(['--system-prompt-snapshot', 'off'])
     expect(run.serverConfig()!.fresh_system_prompt).toBe(true)
     const cp = run.checkpoint()
 
@@ -6169,7 +6170,7 @@ describe('step 5: the agent-director template refresh (step 5)', () => {
     expect(run.logsOf(RELOAD_NOOP)).toEqual([])
     // The running server keeps its start-time value and the template as installed ...
     expect(run.composition!.installedTemplate).toEqual(installed)
-    expect(run.composition!.installedTemplate!.agent_args!.slice(-2)).toEqual(['--system-prompt-snapshot', 'off'])
+    for (const delivery of ['typed', 'busy_send'] as const) expect(run.composition!.installedTemplate![delivery].agent_args!.slice(-2)).toEqual(['--system-prompt-snapshot', 'off'])
     expect(run.serverConfig()!.fresh_system_prompt).toBe(true)
     // ... and the record holds the change.
     expect(JSON.parse(h.readRecord()!.toString('utf-8')).source.fresh_system_prompt).toBe(false)
@@ -6182,20 +6183,21 @@ describe('step 5: the agent-director template refresh (step 5)', () => {
 
     expect(restarted.serverConfig()!.fresh_system_prompt).toBe(false)
     const restartedTemplate = restarted.composition!.installedTemplate!
-    expect(restartedTemplate.agent_args).not.toContain('--system-prompt-snapshot')
-    expect(restartedTemplate.agent_args).toEqual(installed.agent_args!.slice(0, -2))
+    for (const delivery of ['typed', 'busy_send'] as const) expect(restartedTemplate[delivery].agent_args).not.toContain('--system-prompt-snapshot')
+    for (const delivery of ['typed', 'busy_send'] as const) expect(restartedTemplate[delivery].agent_args).toEqual(installed[delivery].agent_args!.slice(0, -2))
     expectNoPostNoLeak(restarted)
   })
 
-  test.each<{ label: string; err: () => Error }>([
+  test.each([
     { label: 'a typed agent-director error', err: () => errTemplateMalformed() },
     // Its message holds a fake token: only a token-free rendering of it may be logged.
     { label: 'a generic throw', err: () => new Error(`the template store is unavailable ${fakeToken(APP_TOKEN_PREFIX, 'refresh')}`) },
-  ])('step 5: a refresh rejected with $label is logged once, with no token, and is not fatal: the process does not exit, step 6 still brings up the added persona after it, reload-applied is logged and nothing stays pending (real composition)', async ({ err }) => {
+  ].flatMap(row => ['slack-channel-bot-typed', 'slack-channel-bot'].map(name => ({ ...row, name }))))('step 5: $name rejected with $label is logged once, with no token, and is not fatal: the process does not exit, step 6 still brings up the added persona after it, reload-applied is logged and nothing stays pending (real composition)', async ({ err, name }) => {
     const { run, personas } = await running(['alpha', 'bravo'], { realLifecycle: true })
     const deltaKey = h.key('delta')
     const candidate = withDelta(personas)
-    run.composition!.failTemplateRefresh(err())
+    const cp = run.checkpoint()
+    run.composition!.failTemplateRefresh(err(), name)
     const exit = spyOn(process, 'exit').mockImplementation((() => undefined) as never)
     let exits: number
     try {
@@ -6206,11 +6208,11 @@ describe('step 5: the agent-director template refresh (step 5)', () => {
     }
 
     expect(exits).toBe(0)
-    expect(run.lifecycle.of('template-refresh')).toEqual([refreshRecord('failed')])
-    expect(templateCalls(run)).toHaveLength(1)
+    expect(run.lifecycle.of('template-refresh')).toEqual([refreshRecord('failed', name)])
+    expect(templateCalls(run)).toHaveLength(2)
     const refreshLines = run.logs.filter((l) => l.startsWith('[slack] template refresh: '))
-    expect(refreshLines).toHaveLength(1)
-    expect(refreshLines[0]).toContain('failed')
+    expect(refreshLines).toHaveLength(2)
+    expect(refreshLines.filter(line => line.includes('failed'))).toEqual([expect.stringContaining(name)])
     // Step 6 ran after it, and no step failed.
     expect(run.lifecycle.applyTimeline).toEqual([
       refreshEntry('start'),
@@ -6222,25 +6224,37 @@ describe('step 5: the agent-director template refresh (step 5)', () => {
     expect(run.logsOf('reload')).toEqual([])
     expect(run.logsOf(RELOAD_APPLIED)).toHaveLength(1)
     await expectNothingPendingAfter(run)
+    expect(run.since(cp).lifecycle.filter(r => r.key !== TEMPLATE_REFRESH_KEY && r.key !== deltaKey)).toEqual([])
+    expect(run.composition!.killFailureEntries).toEqual([])
     expectNoPostNoLeak(run)
   })
 
-  test("step 5 settles before step 6: with the refresh held, delta, added with a new directory, is not brought up; released, the makeTemplate call comes before delta's spawn, so it launches with the refreshed template (real launch; section 2's interim gap closed)", async () => {
+  test("step 5 settles before step 6: with the second Template write held, delta, added with a new directory, is not brought up; released, both makeTemplate calls settle before delta's spawn, so it launches with the refreshed template (real launch; section 2's interim gap closed)", async () => {
     const { run, personas } = await running(['alpha', 'bravo'], REAL_LAUNCH)
     const deltaKey = h.key('delta')
     const candidate = withDelta(personas)
-    const refresh = run.lifecycle.hold('template-refresh')
+    const cp = run.checkpoint()
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    const client = run.composition!.client, makeTemplate = client.makeTemplate.bind(client)
+    const held = spyOn(client, 'makeTemplate').mockImplementation(async params => {
+      if (params.name === 'slack-channel-bot') { entered.resolve(); await release.promise }
+      return makeTemplate(params)
+    })
     const adFrom = run.composition!.agentDirectorCalls.length
 
     const { applying } = await confirmConfig(run, candidate)
-    await refresh.entered
-    await turns()
-    expect(run.lifecycle.applyTimeline).toEqual([refreshEntry('start')])
-    expect(adCallsSince(run, adFrom)).toEqual([])
-    expect(run.lifecycle.keys('bring-up').filter((k) => k === deltaKey)).toEqual([])
-
-    refresh.release()
-    await applying
+    try {
+      await entered.promise
+      await turns()
+      expect(run.lifecycle.applyTimeline).toEqual([refreshEntry('start')])
+      expect(adCallsSince(run, adFrom).map(c => `${c.verb} ${c.result}`)).toEqual(['makeTemplate ok'])
+      expect(templateCalls(run).map(p => p.name)).toEqual(['slack-channel-bot-typed'])
+      expect(run.lifecycle.keys('bring-up').filter(k => k === deltaKey)).toEqual([])
+    } finally {
+      release.resolve()
+      await applying
+      held.mockRestore()
+    }
 
     expect(run.lifecycle.applyTimeline).toEqual([
       refreshEntry('start'),
@@ -6249,9 +6263,11 @@ describe('step 5: the agent-director template refresh (step 5)', () => {
       { op: 'bring-up', key: deltaKey, phase: 'settled' },
     ])
     const verbs = adCallsSince(run, adFrom).map((c) => `${c.verb}${c.id === undefined ? '' : ` ${c.id}`} ${c.result}`)
-    expect(verbs[0]).toBe('makeTemplate ok')
+    expect(verbs.slice(0, 2)).toEqual(['makeTemplate ok', 'makeTemplate ok'])
     expect(verbs.filter((v) => v.startsWith('spawn '))).toEqual([`spawn ${personaInstanceId(deltaKey)} ok`])
     expect(run.lifecycle.of('launch').filter((r) => r.key === deltaKey)).toEqual([{ op: 'launch', key: deltaKey, via: 'apply', action: 'spawned' }])
+    expect(run.since(cp).lifecycle.filter(r => r.key !== TEMPLATE_REFRESH_KEY && r.key !== deltaKey)).toEqual([])
+    expect(run.composition!.killFailureEntries).toEqual([])
     expectNoPostNoLeak(run)
   })
 
@@ -6795,9 +6811,9 @@ describe('at apply: no credential value in any log line, error, notice, tool res
     await applyConfig(run, [...personas, delta])
 
     const refreshLines = run.since(cp).logs.filter((l) => l.startsWith('[slack] template refresh: '))
-    expect(refreshLines).toHaveLength(1)
+    expect(refreshLines).toHaveLength(2)
     expect(refreshLines[0]).toStartWith(line)
-    expect(templateCalls(run)).toHaveLength(1)
+    expect(templateCalls(run)).toHaveLength(2)
     expect(run.lifecycle.outcome(h.key('delta'))).toBe('up')
     expectAppliedLineBare(run, cp, credentialsFilesOf(...personas, delta))
     await expectNothingPendingAfter(run)

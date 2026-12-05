@@ -99,22 +99,22 @@ If that rewrite fails, `server.log` shows a `template refresh: … failed` line.
 
 ## How a persona receives messages
 
-CSCB stores accepted messages and Reaction Notices, then types their text into the bot’s terminal in a `<channel source="slack-channel-router" …>` tag. Every Slack message carries its sender’s ID; use the shared prompt file to say whose instructions to follow. The bot answers messages through `reply`; [Reaction Notices](#reaction-notices) need no reply.
+CSCB stores accepted messages and Reaction Notices, then delivers their text in a `<channel source="slack-channel-router" …>` tag. Every Slack message carries its sender’s ID; use the shared prompt file to say whose instructions to follow. The bot answers messages through `reply`; [Reaction Notices](#reaction-notices) need no reply.
 
-A message from Slack carries a `via` attribute that says how it reached the persona; an injected message (a scheduled prompt or an `/interject` message) carries no `via`. Which channels a persona serves, and at which delivery, depends on the channel mode (see [Channel modes](channel-modes.md#channel-modes)).
+The running Bot's Agent Delivery is **Typed** (`typed`), where CSCB types the tagged text into the terminal as a person would, or **Busy Send** (`busy_send`), which uses busy send to hold messages and hand them over when the Bot is ready. Typed is needed where Busy Send is refused, such as InferenceHub/Bedrock. See the [`agent_delivery` field reference](configuration.md#persona-fields); it is separate from each channel entry's `delivery`, which selects which messages reach the persona.
+
+A message from Slack carries a `via` attribute that says how it reached the persona; an injected message (a scheduled prompt or an `/interject` message) carries no `via`. Its free-form `user` label, even one starting with `cscb-cron:`, cannot make it look like a Slack message. Which channels a persona serves, and at which delivery, depends on the channel mode (see [Channel modes](channel-modes.md#channel-modes)).
 
 A received item is durably stored; delivered means its complete text is confirmed in the bot’s transcript, whose records confirm only that exact message, never whether the bot is idle. Delivery is at-least-once: an open, unconfirmed item is offered again, so the bot may see it more than once.
 
-Each persona takes Slack messages, Reaction Notices, `/interject` and scheduled prompts in arrival order, with one item in flight; the next waits until the previous item is confirmed delivered, a Reaction Notice is excluded before delivery, or an operator stops an undeliverable head. That manual action keeps its text and attempts a *Message not delivered* notice; the queued reaction stays, with no delivered reaction or reply reminder.
-
-There is no age cutoff or automatic expiry. A thread reply can be held first, and gets its queued reaction only once released:
+Each persona takes Slack messages, Reaction Notices, `/interject` and scheduled prompts in arrival order, with one item in flight; the next waits until the previous item is confirmed delivered, a Reaction Notice is excluded before delivery, or an operator stops an undeliverable head. That manual action keeps its text and attempts a *Message not delivered* notice; the queued reaction stays, with no delivered reaction or reply reminder. There is no age cutoff or automatic expiry; a thread reply can be held first, and gets its queued reaction only once released:
 
 - **A reply racing the persona's own post** waits while one of its posts is pending, either in that thread or as a new channel message that may have started it. It waits up to 3 seconds for the post's answer, and everything behind it waits too. It is released when a post lands in that thread or the 3 seconds pass, and withdrawn, never delivered, when every post landed elsewhere or failed.
 - **A reply in a thread whose Thread Memory can't be read** waits while later items pass it, and is delivered only if the persona turns out to be in that thread. A racing reply waits this way instead of being withdrawn when its thread can't be read.
 
 Each decision is saved before the affected reply moves on, and a failed save is retried. An unresolved Post Hold blocks every later item, and a restart releases it, including one whose decision wasn't saved yet. A Memory Hold lets later items pass and survives a restart until Thread Memory can be read (see [Thread Memory unreadable](../skills/debug-slack-channel-bots/SKILL.md#thread-memory-unreadable)).
 
-Delivery and reconnects wait until agent-director reports the bot is `waiting`. If agent-director refuses a key operation, the item stays queued and retries later. Messages and Reaction Notices wait while MCP is disconnected, trigger the configured reconnect, and are delivered once connected again.
+Typed delivery and its terminal reconnect wait until agent-director reports the bot is `waiting`; a refused key operation leaves the item queued for a later try. In either mode, messages and Reaction Notices wait while MCP is disconnected, trigger the configured reconnect, and are delivered once connected again.
 
 Ordinary Slack messages get two feedback stages: queued after durable storage (`beehive` by default), then delivered after the whole message is confirmed (`spinthinking` by default). CSCB removes queued before adding delivered; the first successful correlated reply or reaction clears the actual stage. Both names are configurable; see [Acknowledgement reactions](server-settings.md#acknowledgement-reactions) for the custom-emoji prerequisite and tracking limits. Reaction Notices get neither stage.
 
@@ -158,7 +158,6 @@ A "Yes" in the Reminder column means [Slack reply reminders](#slack-reply-remind
 - **A persona never receives its own posts.**
 - **Slack redeliveries add no second queue item, including across server restarts.** Each accepted Slack message keeps its key for at least 24 hours after intake; the paired channel @mention adds no second item.
 - **In open mode, an @mention is delivered from its `message` event.** Of the two events Slack sends for a channel @mention, the `app_mention` event decides nothing and the `message` event carrying the same mention decides, so each @mention is delivered once, whichever event arrives first. An edit that adds a mention to an earlier message sends no new `message` event, so in open mode it is not delivered.
-- **A message without `via` is an injected prompt.** Its `user` label is free-form, so an `/interject` sender label, even one starting with `cscb-cron:`, cannot make it look like a Slack message.
 
 ---
 

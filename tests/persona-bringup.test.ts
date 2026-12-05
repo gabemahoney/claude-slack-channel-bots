@@ -112,6 +112,7 @@ import {
   launchSession,
   setConfigDirUnresolvableHook,
   setSessionNotifier,
+  setDeliveryPersonaLookup,
   spawnForPersona,
   startupSessionManager,
   type StartupSessionManagerResult,
@@ -198,6 +199,7 @@ afterEach(async () => {
   console.error = originalError
   resetStubSpawnPath()
   setSessionNotifier(undefined)
+  setDeliveryPersonaLookup(() => undefined)
   _resetOutageState()
   for (const [key, value] of savedEnv) {
     if (value === undefined) delete process.env[key]
@@ -286,6 +288,7 @@ function makeHarness(opts: HarnessOptions = {}): Harness {
     stubOptions: { [A_NAME]: opts.slack?.a ?? {}, [B_NAME]: opts.slack?.b ?? {} },
   })
   cfg = conn.config!
+  setDeliveryPersonaLookup(key => (opts.appliedPersonas?.() ?? cfg.personas).filter(isSupportedPersona).find(p => p.key === key), () => cfg)
   ;[a, b] = conn.personas as [Persona, Persona]
   const { manager, lines, order } = conn
   managers.push(manager)
@@ -1046,7 +1049,7 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
     expect(launched).toEqual([{ key: a.key, action: 'resumed' }])
     expect(ad.spawnedIds().slice(cp.spawns)).toEqual([personaInstanceId(a.key)])
     expect(ad.calls.getCalls).toEqual([{ instance_id: personaInstanceId(a.key) }])
-    expect(ad.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(a.key) }])
+    expect(ad.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(a.key), delivery: 'busy_send' }])
     expect(ad.calls.killCalls).toEqual([])
     expect(ad.calls.deleteCalls).toEqual([])
     expect(h.controller.state(a.key)).toEqual({ outcome: 'up', causes: {} })
@@ -1137,7 +1140,7 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
     const launched = await Promise.all(retryLaunchesInFlight)
 
     expect(launched.at(-1)).toEqual({ key: a.key, action: 'resumed' })
-    expect(ad.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(a.key) }])
+    expect(ad.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(a.key), delivery: 'busy_send' }])
     expect(ad.calls.killCalls).toEqual([])
     expect(ad.calls.deleteCalls).toEqual([])
     expect(h.retryLaunches).toEqual([a.key, a.key])

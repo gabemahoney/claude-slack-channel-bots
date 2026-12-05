@@ -424,9 +424,11 @@ import type { CoveredReconnectRefusals } from './covered-reconnect-refusals.ts'
 import { decideGate, createDeliveryPolicyState, type DeliveryReading } from './delivery-policy.ts'
 import type {
   Client,
+  DeliverySetting,
   FindMissingResult,
   GetResult,
   ListRow,
+  ResumeParams,
   ResumeResult,
   SpawnParams,
   SpawnResult,
@@ -468,7 +470,7 @@ import {
   tmuxExactSessionTarget,
   type StartLabelKey,
 } from './persona-identity.ts'
-import { getClient } from './agent-director-client.ts'
+import { getClient, AGENT_DELIVERY_TEMPLATE_NAMES } from './agent-director-client.ts'
 import { buildStartAgentArgs } from './agent-director-template.ts'
 import {
   armPendingOnlyAfterLaunchFailure,
@@ -527,6 +529,7 @@ import {
   describeAdErrorClassification,
   describeAdFailureForLog,
   describeAgentDirectorFailure,
+  deliveryLaunchFailureNameOf,
   isAdErrorInstance,
   isInvalidFlagsError,
   isLaunchTimeoutError,
@@ -1054,9 +1057,6 @@ export { AGENT_DIRECTOR_LIVE_STATES }
 
 export { DIALOG_READY_TIMEOUT_MS }
 
-/** The CSCB-shipped template name (mirrors agent-director-client). */
-const TEMPLATE_NAME = 'slack-channel-bot'
-
 /**
  * Persona reference for log lines and startup-error messages:
  * the name JSON-quoted with the key beside it.
@@ -1331,9 +1331,14 @@ function withoutMessageField(description: string, messageField: string): string 
  * Pure; never throws.
  */
 export function spawnFailureNoticeText(error: AgentDirectorError): string {
+  const deliveryFailure = deliveryLaunchFailureNameOf(error)
+  const failureLabel = deliveryFailure ?? spawnFailureLabel(error)
+  const description = deliveryFailure === undefined
+    ? ` — ${escapeSlackControlCharacters(renderLogMessageText(error.errDescription))}`
+    : ''
   return (
     `Spawn failure:\n` +
-    `  Error: \`${spawnFailureLabel(error)}\` — ${escapeSlackControlCharacters(renderLogMessageText(error.errDescription))}\n` +
+    `  Error: \`${failureLabel}\`${description}\n` +
     `  Remediation: ${remediationHint(error)}`
   )
 }
@@ -4024,7 +4029,7 @@ export async function reconnectMcpWithCause(
           pauseRefusalObserved = false
           if (reconnectRun && ready()) coveredReconnectRefusals?.clear(key, reconnectRun, 'conditional pause completed')
         },
-        definiteResumeFailure: isNoTranscriptResumeError,
+        definiteResumeFailure: error => error instanceof PersonaEligibilityChanged || isNoTranscriptResumeError(error),
         connection: () => getSessionByPersona(key),
         ready,
         readRow: async () => {
@@ -4039,7 +4044,7 @@ export async function reconnectMcpWithCause(
           // resume and use the existing tracked launch/outage boundary.
           if (life?.owner(key) === 'free') release = life.acquire(key, 'reconnect')
           if (life && !release) throw new Error('Covered reconnect lost lifecycle ownership')
-          return launchCallWithWindow(key, row.cwd, 'resume', client => client.resume({ instance_id: personaInstanceId(key) }))
+          return launchCallWithWindow(key, row.cwd, 'resume', client => client.resume(buildCurrentResumeParams(key)))
         },
         log: reason => console.error(`[slack] reconnect persona=${key}: ${reason}`),
         notify: () => { notifyPersonaNotConnected(key, { reason: 'auto-restart-disabled', cause: 'covered reconnect unavailable', covered: true }) },
@@ -4056,10 +4061,18 @@ export async function reconnectMcpWithCause(
       }
       return defer()
     } catch (error) {
-      if (!personaEligibleNow(key)) return { outcome: 'transient' }
+      if (error instanceof PersonaEligibilityChanged || !personaEligibleNow(key)) {
+        finish()
+        return { outcome: 'transient', retryDisabled: true }
+      }
       if (isNoTranscriptResumeError(error)) {
         if (reconnectRun) reconnectRun.resumeRefused = error
         return await reuse(error)
+      }
+      if (deliveryLaunchFailureNameOf(error) !== undefined) {
+        await failCoveredResumeLaunch(key, error, coveredState, ready, options.isStartup === true)
+        finish()
+        return { outcome: 'transient', retryDisabled: true }
       }
       // Covered errors never count as death evidence. A subsequent row read
       // alone permits the caller's existing recovery policy to run.
@@ -6790,7 +6803,8 @@ export interface SpawnPersonaResult {
   stopping?: true
   /**
    * Set on a counted `failed` result only: the launch (a plain spawn, a
-   * reuse or a `resume`) answered `ErrTmuxSessionCreate` and armed the
+   * reuse or a `resume`) answered LAUNCH FAILURE (`ErrTmuxSessionCreate`,
+   * `ErrDeliveryMissing` or `ErrDeliveryUnsupported`) and armed the
    * persona's retry timer at once in pending-only mode
    * (`launchFailureResult`, `armPendingOnlyAfterLaunchFailure`
    *), so the retry's read of the row
@@ -6800,7 +6814,8 @@ export interface SpawnPersonaResult {
   pendingOnlyArmed?: true
   /**
    * Set on a `failed` result only, where its error is handled by class: the
-   * class is LAUNCH FAILURE (`ErrTmuxSessionCreate`) or DIRECTORY
+   * class is LAUNCH FAILURE (`ErrTmuxSessionCreate`, `ErrDeliveryMissing`,
+   * `ErrDeliveryUnsupported`) or DIRECTORY
    * (`ErrCwdNotFound`, `ErrCwdNotADirectory`), the classes and
    * count. Every launch's LAUNCH FAILURE sets it
    * (`launchFailureResult`: the plain spawn's, the reuse spawn's and the
@@ -6967,11 +6982,12 @@ function spawnHomeDir(): string {
  * persona-identity.ts for why). Every plain spawn in the ladder (the first
  * spawn, the retry spawn after the collision `get` found no row, and the
  * spawn after `resume` found none) sends
- * these params unchanged, the reuse spawn (`reuseSpawnForPersona`), which
+ * these base params with current delivery and Template added at the call,
+ * the reuse spawn (`reuseSpawnForPersona`), which
  * is every replacement of a row the ladder cannot keep (the replace step,
  * `replacePersonaRow`, and the live-row sequence's final launch) and the
  * launch after resume's no-transcript answer, sends
- * them with only `reuse_finished: true` added (one
+ * them with `reuse_finished: true` added and the same call-time delivery selection (one
  * derivation, so a reuse carries the same template, `cwd`, `agent_args`,
  * labels and `extra_env` as any launch of the persona), and a resume
  * restores the arguments and env agent-director stored with the row at its
@@ -6992,7 +7008,6 @@ function buildSpawnParams(persona: Persona, config: PersonaConfig, configDirLabe
   const { key } = persona
   return {
     agent: 'claude',
-    template: TEMPLATE_NAME,
     cwd: persona.working_directory,
     instance_id: personaInstanceId(key),
     relay_mode: 'on',
@@ -7012,6 +7027,26 @@ function buildSpawnParams(persona: Persona, config: PersonaConfig, configDirLabe
       claudeConfigDir: persona.claude_config_dir,
     }),
   }
+}
+
+/** Select delivery only at the actual client call, after all launch preparation. */
+function currentLaunchDelivery(key: string): DeliverySetting {
+  try {
+    const current = configuredPersonaForDelivery(key)
+    if (current?.key === key && isSupportedPersona(current) && personaEligibleNow(key)) return current.agent_delivery
+  } catch {
+    // An unavailable applied entry grants no authority to launch.
+  }
+  throw new PersonaEligibilityChanged()
+}
+
+function buildCurrentSpawnParams(key: string, params: SpawnParams): SpawnParams {
+  const delivery = currentLaunchDelivery(key)
+  return { ...params, delivery, template: AGENT_DELIVERY_TEMPLATE_NAMES[delivery] }
+}
+
+function buildCurrentResumeParams(key: string): ResumeParams {
+  return { instance_id: personaInstanceId(key), delivery: currentLaunchDelivery(key) }
 }
 
 /**
@@ -7742,24 +7777,27 @@ async function latchOnKillOutcomeAt(
 const LAUNCH_FAILURE_LINE_TAIL = ' — a counted launch failure; nothing is killed and no spawn is made in its place'
 
 /**
- * Whether `err` is a LAUNCH FAILURE (`ErrTmuxSessionCreate`), decided by class
- * (`classifyAdError`): a launch whose session-creating call failed, after
- * "duplicate session" (the new row ended, unless the end write was not
- * applied) or otherwise (a fresh spawn's row left `pending`, never CSCB's
- * own launch). Never throws.
+ * Whether `err` is a LAUNCH FAILURE (`ErrTmuxSessionCreate`,
+ * `ErrDeliveryMissing` or `ErrDeliveryUnsupported`), decided by class
+ * (`classifyAdError`). The delivery errors are definite no-launch refusals.
+ * `ErrTmuxSessionCreate` can leave a fresh row `pending`; after "duplicate
+ * session" the new row ended unless the end write was not applied.
+ * Neither case is CSCB's own launch. Never throws.
  */
 function isLaunchFailure(err: unknown): boolean {
   return classifyAdError(err).errorClass === AD_ERROR_CLASS_LAUNCH_FAILURE
 }
 
 /**
- * The result of a launch whose `ErrTmuxSessionCreate` (LAUNCH FAILURE) is
- * one counted launch failure, once its caller has written the line, the notice and the
+ * The result of a LAUNCH FAILURE (`ErrTmuxSessionCreate`,
+ * `ErrDeliveryMissing` or `ErrDeliveryUnsupported`): one counted launch
+ * failure, once its caller has written the line, the notice and the
  * `spawn-failed` entry. Nothing is killed because of it and no launch
  * follows it. The persona's retry timer is armed at once, with no `get`
  * first, in pending-only mode (`armPendingOnlyAfterLaunchFailure`,
  * HO rev 28), so that the retry's read of the row decides, with
- * neither `session_restart_delay` nor `health_check_interval` needed:
+ * neither `session_restart_delay` nor `health_check_interval` needed.
+ * Delivery errors launch nothing. For `ErrTmuxSessionCreate` only:
  *   - a fresh spawn's launch that failed other than by "duplicate session"
  *     leaves its row `pending`, covered unless its key is retired with no
  * "new life has begun" mark. It is never CSCB's own launch:
@@ -7847,14 +7885,16 @@ async function invalidFlagsUnclassifiedAt(
  *     the re-lookup after "duplicate session" that could not answer, whose
  *     new row agent-director ended, included) is then followed by the one
  * `get` and its decision (`afterLaunchUnavailable`);
- *   - LAUNCH FAILURE (`ErrTmuxSessionCreate`): one line (`what` names the
+ *   - LAUNCH FAILURE (`ErrTmuxSessionCreate`, `ErrDeliveryMissing`,
+ *     `ErrDeliveryUnsupported`): one line (`what` names the
  *     spawn), a `spawn-failed` entry at start and the spawn-failure notice,
  *     and one counted launch failure (`launchFailureResult`): nothing is
  * killed, no spawn is made in its place, and the persona's
- *     retry timer is armed at once in pending-only mode. Unless it followed
+ *     retry timer is armed at once in pending-only mode. Delivery errors
+ *     launch nothing. For `ErrTmuxSessionCreate`, unless it followed
  *     "duplicate session", its row stays `pending`, never CSCB's own launch
  *     (the call set no window end), and the retries wait it out through the
- * pending-row rule until agent-director marks it `missing`;
+ *     pending-row rule until agent-director marks it `missing`;
  *   - any other value (a STATE or GONE name a plain spawn gives no meaning):
  * UNCLASSIFIED row through the site entry
  *     (`reportUnclassifiedAtSite`), one refusal line, `failed`, no notice.
@@ -7903,7 +7943,7 @@ export interface PlainSpawnSite<R> {
   /** Whether the launch is part of the start pass (startup-errors entries are written only then). */
   readonly isStartup: boolean
   readonly ref: string
-  /** The plain spawn's parameters: `buildSpawnParams`, unchanged, with no reuse flag and no `no_pre_trust`. */
+  /** Base spawn parameters; current delivery/Template are added at the call, with no reuse flag or `no_pre_trust`. */
   readonly params: SpawnParams
   /** What the handler's lines call the spawn. */
   readonly what: string
@@ -7935,7 +7975,7 @@ export async function plainSpawnOutcomeAt<R>(site: PlainSpawnSite<R>): Promise<S
   const { key } = persona
   let launched: SpawnResult
   try {
-    launched = await launchCallWithWindow(key, persona.working_directory, 'spawn', (client) => client.spawn(params))
+    launched = await launchCallWithWindow(key, persona.working_directory, 'spawn', (client) => client.spawn(buildCurrentSpawnParams(key, params)))
   } catch (err) {
     const promptFailure = promptFailureResult(key, err)
     if (promptFailure) return promptFailure
@@ -8365,6 +8405,20 @@ async function reuseCoveredWithoutTranscript(key: string, error: AgentDirectorEr
     }
   }
   return { reused, attempted }
+}
+
+/** Hand a definite delivery refusal to ordinary launch failure policy, once. */
+async function failCoveredResumeLaunch(key: string, error: unknown, state: string, ready: () => boolean, isStartup: boolean): Promise<void> {
+  if (!ready()) return
+  let persona: Persona | undefined
+  try { persona = configuredPersonaForDelivery(key) } catch { return }
+  if (!persona || !isSupportedPersona(persona) || persona.key !== key || !personaEligibleNow(key)) return
+  const ref = personaRef(persona)
+  const launchFailureResult = await runInAttempt(key, 'launch', () => resumeFailedAt(persona, error, isStartup, ref, latchRowStateRead(state)))
+  countLaunchOutsideRestartWork(key, ref, launchFailureResult, '[slack] covered reconnect:')
+  if (sequenceLaunchCounted(launchFailureResult) && !launchFailureResult.pendingOnlyArmed && !isAtCap(key, RESTART_FAILURE_CAP) && ready()) {
+    scheduleRestart(key, persona.working_directory)
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -9288,7 +9342,7 @@ async function resumeAtSite<R>(site: ResumeSite<R>): Promise<SpawnPersonaResult 
   const { key } = persona
   try {
     const launched: ResumeResult = await launchPrepared(persona, ref, 'resume', (client) =>
-      client.resume({ instance_id: personaInstanceId(key) }),
+      client.resume(buildCurrentResumeParams(key)),
     )
     console.error(`${head} resumed ${ref}`)
     // a latch re-check's retry that was not refused clears the
@@ -10766,13 +10820,15 @@ function resumeCollisionAt(key: string, ref: string, err: unknown): SpawnPersona
  * (`launchRefusalAt`: a CONFLICT latches with the refused operation
  * "resume" and `lastRead`, an UNUSABLE NAME latches, a refusal answers
  * `failed`); any other error answers `failed` with one line and the
- * spawn-failure notice. An `ErrTmuxSessionCreate` (LAUNCH FAILURE, by class)
+ * spawn-failure notice. A LAUNCH FAILURE (`ErrTmuxSessionCreate`,
+ * `ErrDeliveryMissing` or `ErrDeliveryUnsupported`, by class)
  * among those is one counted launch failure: one
  * line, the notice, a `spawn-failed` entry at start, and
  * `launchFailureResult`'s answer: nothing is killed, no spawn is made in its
  * place, and the persona's retry timer is armed at once in pending-only
- * mode, since agent-director's restore of the row may not have applied (HO
- * rev 28), so the retry's read of the row decides; the
+ * mode, so the retry's read of the row decides. For `ErrTmuxSessionCreate`
+ * only, agent-director's restore of the row may not have applied (HO rev 28);
+ * the delivery errors launch nothing. The
  * result is marked `countedClass`, and `pendingOnlyArmed` when it armed.
  * An `ErrInstanceIdCollision` (by class) never reaches the notice: it takes
  * `resumeCollisionAt` first.
@@ -12187,7 +12243,7 @@ export async function reuseSpawnForPersona(
   // gets no mark at the reuse's success (`reuseSuccessAction`).
   const retiredAtStart = options.retiredAtStart ?? retiredKeyAttemptStartOf(key)
   try {
-    launched = await launchCallWithWindow(key, persona.working_directory, 'spawn', (client) => client.spawn(params))
+    launched = await launchCallWithWindow(key, persona.working_directory, 'spawn', (client) => client.spawn(buildCurrentSpawnParams(key, params)))
   } catch (err) {
     const promptFailure = promptFailureResult(key, err)
     if (promptFailure) return promptFailure
@@ -12254,7 +12310,8 @@ export async function reuseSpawnForPersona(
  *     reuse of a recorded key that timed out but launched, whose `get` reads
  *     this launch's row, sets the key's mark and ends its old-life hold
  * there, and still answers `retrying`;
- *   - LAUNCH FAILURE (`ErrTmuxSessionCreate`): one counted launch failure
+ *   - LAUNCH FAILURE (`ErrTmuxSessionCreate`, `ErrDeliveryMissing`,
+ *     `ErrDeliveryUnsupported`): one counted launch failure
  *     (one line, the spawn-failure notice, a `spawn-failed` entry at start,
  * `failed`), never a kill and never a spawn in its place; the
  *     persona's retry timer is also armed at once in pending-only mode

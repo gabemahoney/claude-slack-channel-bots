@@ -1,3 +1,4 @@
+import { ErrDeliveryMissing, ErrDeliveryUnsupported } from '../src/agent-director-errors.ts'
 import { ErrInternal, ErrConfigMalformed, ErrSchemaMismatch } from 'agent-director'
 /**
  * ad-error-class.test.ts — the one classifier of agent-director errors
@@ -203,6 +204,8 @@ import {
   errTmuxSendKeys,
   errTmuxSessionConflict,
   errTmuxSessionCreate,
+  errDeliveryMissing,
+  errDeliveryUnsupported,
   errTmuxUnresponsive,
   errTmuxUnresponsiveAfterDuplicateSession,
   errTmuxUnresponsiveLaunchTimeout,
@@ -335,6 +338,8 @@ const ROWS: readonly Row[] = [
   ['errTmuxNotAvailableDifferentServer', () => errTmuxNotAvailableDifferentServer(), AD_ERROR_CLASS_ENVIRONMENT],
   ['errTmuxNotAvailableNewRowEnded', () => errTmuxNotAvailableNewRowEnded(), AD_ERROR_CLASS_ENVIRONMENT],
   // LAUNCH FAILURE
+  ['ErrDeliveryMissing', () => errDeliveryMissing(), AD_ERROR_CLASS_LAUNCH_FAILURE],
+  ['ErrDeliveryUnsupported', () => errDeliveryUnsupported(), AD_ERROR_CLASS_LAUNCH_FAILURE],
   ['errTmuxSessionCreate (spawn)', () => errTmuxSessionCreate('spawn'), AD_ERROR_CLASS_LAUNCH_FAILURE],
   ['errTmuxSessionCreate (resume)', () => errTmuxSessionCreate('resume'), AD_ERROR_CLASS_LAUNCH_FAILURE],
   // STATE
@@ -557,6 +562,8 @@ const BY_CLASS_ROWS: readonly ClassRow[] = [
   [ErrUnknownErrorName, () => errUnknownErrorName(), AD_ERROR_CLASS_UNAVAILABLE],
   [ErrTmuxSessionConflict, () => errTmuxSessionConflict('resume', 'own-id'), AD_ERROR_CLASS_CONFLICT],
   [ErrTmuxNotAvailable, () => errTmuxNotAvailable(), AD_ERROR_CLASS_ENVIRONMENT],
+  [ErrDeliveryMissing, () => errDeliveryMissing(), AD_ERROR_CLASS_LAUNCH_FAILURE],
+  [ErrDeliveryUnsupported, () => errDeliveryUnsupported(), AD_ERROR_CLASS_LAUNCH_FAILURE],
   [ErrTmuxSessionCreate, () => errTmuxSessionCreate(), AD_ERROR_CLASS_LAUNCH_FAILURE],
   [ErrSpawnNotFound, () => errSpawnNotFound(), AD_ERROR_CLASS_STATE],
   [ErrInstanceIdCollision, () => errInstanceIdCollision(), AD_ERROR_CLASS_STATE],
@@ -2355,5 +2362,21 @@ describe('b.r6d regression: structured busy-send errors', () => {
     const { notPausableCauseOf } = await import('../src/ad-error-class.ts')
     expect(notPausableCauseOf(errSpawnNotPausable('pause', cause))).toBe(cause)
     expect(notPausableCauseOf(errSpawnNotPausable())).toBeUndefined()
+  })
+})
+
+
+describe('native delivery refusals disclose only the fixed class name', () => {
+  test.each([['ErrDeliveryMissing', errDeliveryMissing], ['ErrDeliveryUnsupported', errDeliveryUnsupported]] as const)('%s ignores misleading names, rejected values and hostile diagnostic accessors', (name, build) => {
+    const rejected = 'recognizable-rejected-delivery'
+    for (const hostile of [false, true]) {
+      const value = build('resume', `${rejected} ${sentinelInMessage('delivery-refused')}`)
+      Object.defineProperty(value, 'errName', { value: 'ErrTmuxUnresponsive' })
+      if (hostile) for (const field of ['name', 'message', 'errDescription', 'details']) Object.defineProperty(value, field, { get() { throw new Error('must not read rejected payload') } })
+      expect(classifyAdError(value).errorClass).toBe(AD_ERROR_CLASS_LAUNCH_FAILURE)
+      expect(describeAgentDirectorFailure(value)).toBe(name)
+      expect(describeAdFailureForLog(value)).toBe(name)
+      assertNoLeak([describeAgentDirectorFailure(value), describeAdFailureForLog(value)])
+    }
   })
 })

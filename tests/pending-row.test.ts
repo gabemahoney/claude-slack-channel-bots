@@ -2177,7 +2177,7 @@ describe('CSCB\'s own stuck launch at B: the relaunching post, one checked kill,
   ])(', a resumed launch CSCB started, held at an unrecognised prompt, %s: at B one relaunching post, one kill with kill_sent true, the sequence from step 2 (no step-1 kill) and a resume of the same row; nothing counted', async (_label, judgment) => {
     const { h, p, row } = ownStuckLaunchOf({ judgment })
     const launchStart = await launchOwnPending(h, row)
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instanceId }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instanceId, delivery: 'busy_send' }])
 
     const atB = await abortRoundAtB(h, p, row, ABORT_ORIGIN_RETRY)
 
@@ -2187,7 +2187,7 @@ describe('CSCB\'s own stuck launch at B: the relaunching post, one checked kill,
     expect(abortKillLinesOf(h, p)).toEqual([killedLineStart(p, true)])
     // The resume of the same row (its session id kept), and no reuse spawn or delete.
     expect(row.getRow().session_id).toBe(OWN_SESSION_ID)
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instanceId }, { instance_id: row.instanceId }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instanceId, delivery: 'busy_send' }, { instance_id: row.instanceId, delivery: 'busy_send' }])
     expect([h.reuseSpawns(), h.stub.calls.deleteCalls]).toEqual([[], []])
     expect(relaunchingPostsOf(h, p)).toEqual([relaunchingTextOf(p)])
     expect([heldPostsOf(h, p), otherNoticesOf(h, p), getFailureCount(p)]).toEqual([[], [], 0])
@@ -2568,7 +2568,7 @@ describe('a failed launch\'s pending row, never CSCB\'s own, waited out through 
     expect(recovered.at).toBeLessThan(launchStartMs + adLaunchBoundMsInEffect())
     // The round's lap, run and get read the row missing; then the restart decision's plain spawn collides, its get reads the row and it resumes.
     expect(recovered.verbs.slice(0, LAP_RUN_ROUND.length + 3)).toEqual([...LAP_RUN_ROUND, 'spawn', 'get', 'resume'])
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instanceId }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instanceId, delivery: 'busy_send' }])
     expect([row.getRow().session_id, h.reuseSpawns(), row.callTimes('kill')]).toEqual([OWN_SESSION_ID, [], []])
     expect([heldPostsOf(h, p), relaunchingPostsOf(h, p), getFailureCount(p)]).toEqual([[], [], 0])
     expect(dispatcherBugWordingIn(h)).toEqual([])

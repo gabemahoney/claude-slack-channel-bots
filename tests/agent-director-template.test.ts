@@ -1,3 +1,4 @@
+import { errDeliveryMissing, errDeliveryUnsupported } from './test-helpers/agent-director-stub.ts'
 /**
  * agent-director-template.test.ts — template install.
  *
@@ -48,6 +49,8 @@ import { AgentDirectorError, ErrTemplateMalformed, type MakeTemplateParams } fro
 import {
   buildStartAgentArgs,
   buildTemplateParams,
+  buildTemplatePairParams,
+  type TemplateParamsByDelivery,
   EFFORT_ARG_PREFIX,
   MODEL_ARG_PREFIX,
   REPLY_TOOL_ALLOW_RULE,
@@ -55,7 +58,7 @@ import {
   installSlackChannelBotTemplate,
   refreshSlackChannelBotTemplate,
 } from '../src/agent-director-template.ts'
-import { parsePersonaConfigBytes, resolveServerStateDir, type PersonaConfig } from '../src/config.ts'
+import { AGENT_DELIVERY_VALUES, parsePersonaConfigBytes, resolveServerStateDir, type PersonaConfig } from '../src/config.ts'
 import { botSystemPromptPath } from '../src/bot-system-prompt.ts'
 import {
   cannedMakeTemplate,
@@ -323,8 +326,8 @@ describe('installSlackChannelBotTemplate', () => {
       recordStartupError: () => { throw new Error('should not record on success') },
       exit: () => { throw new Error('should not exit on success') },
     })
-    expect(result.path).toBe('/home/u/.config/agent-director/templates/slack-channel-bot.toml')
-    expect(makeTemplateCalls.length).toBe(1)
+    for (const delivery of AGENT_DELIVERY_VALUES) expect(result.templates[delivery].path).toBe('/home/u/.config/agent-director/templates/slack-channel-bot.toml')
+    expect(makeTemplateCalls.length).toBe(2)
     const params = makeTemplateCalls[0]
     expect(params.name).toBe('slack-channel-bot')
     expect(params.agent).toBe('claude')
@@ -354,8 +357,13 @@ describe('installSlackChannelBotTemplate', () => {
       recordStartupError: () => { throw new Error('should not record on success') },
       exit: () => { throw new Error('should not exit on success') },
     })
-    expect(makeTemplateCalls.length).toBe(1)
-    expect(result.params).toEqual(makeTemplateCalls[0])
+    expect(makeTemplateCalls.length).toBe(2)
+    expect(makeTemplateCalls[0]!.delivery).toBe('busy_send')
+    expect(makeTemplateCalls[1]).toEqual({ ...makeTemplateCalls[0]!, name: 'slack-channel-bot-typed', delivery: 'typed' })
+    for (const delivery of AGENT_DELIVERY_VALUES) {
+      expect(result.templates[delivery].params).toEqual(makeTemplateCalls.find(call => call.delivery === delivery)!)
+      for (const field of ['send_mode', 'confirmed_delivery', 'confirm_from_transcripts', 'extra_env']) expect(Object.hasOwn(result.templates[delivery].params, field)).toBe(false)
+    }
     expect(makeTemplateCalls[0]!.agent_args).toEqual([
       '--mcp-config',
       '/abs/mcp.json',
@@ -454,7 +462,7 @@ describe('refreshSlackChannelBotTemplate (step 5)', () => {
   })
 
   /** The boot install of `cfg` through a stub client; the params it resolved with. */
-  async function bootInstall(cfg: PersonaConfig, appendReadable = true): Promise<MakeTemplateParams> {
+  async function bootInstall(cfg: PersonaConfig, appendReadable = true): Promise<TemplateParamsByDelivery> {
     const installed = await installSlackChannelBotTemplate(cfg, {
       getClient: () => makeStubClient({}),
       accessSync: () => { if (!appendReadable) throw new Error('EACCES') },
@@ -462,13 +470,13 @@ describe('refreshSlackChannelBotTemplate (step 5)', () => {
       recordStartupError: () => { throw new Error('boot install recorded a startup error') },
       exit: () => { throw new Error('boot install exited') },
     })
-    return installed.params
+    return { busy_send: installed.templates.busy_send.params, typed: installed.templates.typed.params }
   }
 
   /** Refresh through a recording stub client; every makeTemplate call and log line captured. */
   async function refresh(
     applied: PersonaConfig,
-    installed: MakeTemplateParams,
+    installed: TemplateParamsByDelivery,
     opts: { makeTemplateError?: Error; getClient?: () => unknown } = {},
   ) {
     const calls: MakeTemplateParams[] = []
@@ -519,7 +527,7 @@ describe('refreshSlackChannelBotTemplate (step 5)', () => {
         '--system-prompt-snapshot', 'off']],
   ]
 
-  test.each(serverWideRows)('success: %s → one call, rules from the applied personas, every other field the start\'s', async (_label, boot, applied, expectedArgs) => {
+  test.each(serverWideRows)('success: %s → both calls, rules from the applied personas, every other field the start\'s', async (_label, boot, applied, expectedArgs) => {
     writeFileSync(join(baseDir, 'applied-append.md'), 'extra system prompt\n')
     const [bootOverrides, appendReadable] = boot(baseDir)
     const installed = await bootInstall(makePersonaConfig(bootOverrides, baseDir), appendReadable)
@@ -533,13 +541,13 @@ describe('refreshSlackChannelBotTemplate (step 5)', () => {
     const { result, calls, logs } = await refresh(appliedCfg, installed)
 
     const allow = [REPLY_TOOL_ALLOW_RULE, memoryRule(join(home, '.claude')), memoryRule(infhub)]
-    expect(calls).toEqual([{ ...installed, allow, overwrite: true }])
+    expect(calls).toEqual(AGENT_DELIVERY_VALUES.map(delivery => ({ ...installed[delivery], allow, overwrite: true })))
     expect(calls[0]!.agent_args).toEqual(expectedArgs(baseDir))
     // Scope: every refreshed rule reaches into projects/*/memory, never a config-dir root.
     for (const rule of calls[0]!.allow?.slice(1) ?? []) expect(rule).toMatch(/\/projects\/\*\/memory\/\*\*\)$/)
     expect(calls[0]!.allow).not.toContain(`Read(/${infhub}/**)`)
-    expect(result).toEqual({ kind: 'refreshed', path: REFRESHED_PATH })
-    expect(logs).toEqual([refreshedLine(2)])
+    expect({ kind: result.kind, templates: result.templates }).toEqual({ kind: 'refreshed', templates: AGENT_DELIVERY_VALUES.map(delivery => ({ name: installed[delivery].name, kind: 'refreshed', path: REFRESHED_PATH })) })
+    expect(logs).toEqual(AGENT_DELIVERY_VALUES.map(delivery => refreshedLine(2).replace('slack-channel-bot', installed[delivery].name)))
     assertNoLeak({ logs, calls, result })
   })
 
@@ -552,13 +560,13 @@ describe('refreshSlackChannelBotTemplate (step 5)', () => {
     const [a, b] = [join(baseDir, 'cfg-a'), join(baseDir, 'cfg-b')]
     const serverWide = { mcp_config_path: '/abs/mcp.json', system_prompt_mode: 'none' as const }
     const installed = await bootInstall(makeMultiPersonaConfig([{ name: 'A Bot' }, { name: 'B Bot', claude_config_dir: a }], baseDir, serverWide))
-    expect(installed.allow).toHaveLength(3)
+    for (const params of Object.values(installed)) expect(params.allow).toHaveLength(3)
 
     const { result, calls, logs } = await refresh(makeMultiPersonaConfig([{ name: 'B Bot', claude_config_dir: b }], baseDir, serverWide), installed)
 
-    expect(calls).toEqual([{ ...installed, allow: [REPLY_TOOL_ALLOW_RULE, memoryRule(b)], overwrite: true }])
-    expect(result).toEqual({ kind: 'refreshed', path: REFRESHED_PATH })
-    expect(logs).toEqual([refreshedLine(1)])
+    expect(calls).toEqual(AGENT_DELIVERY_VALUES.map(delivery => ({ ...installed[delivery], allow: [REPLY_TOOL_ALLOW_RULE, memoryRule(b)], overwrite: true })))
+    expect({ kind: result.kind, templates: result.templates }).toEqual({ kind: 'refreshed', templates: AGENT_DELIVERY_VALUES.map(delivery => ({ name: installed[delivery].name, kind: 'refreshed', path: REFRESHED_PATH })) })
+    expect(logs).toEqual(AGENT_DELIVERY_VALUES.map(delivery => refreshedLine(1).replace('slack-channel-bot', installed[delivery].name)))
   })
 
   test('without a home, the default dir\'s rule is built from the OS home at call time', async () => {
@@ -570,7 +578,7 @@ describe('refreshSlackChannelBotTemplate (step 5)', () => {
       log: () => { /* not asserted here */ },
     })
     // os.homedir() is read only to compute the expected string.
-    expect(calls.map((p) => p.allow)).toEqual([[REPLY_TOOL_ALLOW_RULE, memoryRule(join(os.homedir(), '.claude'))]])
+    expect(calls.map((p) => p.allow)).toEqual(AGENT_DELIVERY_VALUES.map(() => [REPLY_TOOL_ALLOW_RULE, memoryRule(join(os.homedir(), '.claude'))]))
   })
 
   describe('a rejected refresh is logged, not fatal, and not retried', () => {
@@ -622,17 +630,17 @@ describe('refreshSlackChannelBotTemplate (step 5)', () => {
       ],
     ]
 
-    test.each(rejectRows)('%s → resolves failed, one token-safe line, no exit, no startup error', async (_label, opts, detail, makeTemplateCalls) => {
+    test.each(rejectRows)('%s → resolves failed, one token-safe line per Template, no exit, no startup error', async (_label, opts, detail, makeTemplateCalls) => {
       const cfg = makeMultiPersonaConfig([{ name: 'A Bot' }], baseDir, { mcp_config_path: '/abs/mcp.json', system_prompt_mode: 'none' })
       const installed = await bootInstall(cfg)
 
       const { result, calls, logs } = await refresh(cfg, installed, opts())
 
-      expect(result).toEqual({ kind: 'failed' })
-      expect(calls.length).toBe(makeTemplateCalls)
+      expect({ kind: result.kind, templates: result.templates }).toEqual({ kind: 'failed', templates: AGENT_DELIVERY_VALUES.map(delivery => ({ name: installed[delivery].name, kind: 'failed' })) })
+      expect(calls.length).toBe(makeTemplateCalls * 2)
       const [head, tail] = failedLine('\0').split('\0') as [string, string]
       const detailSource = typeof detail === 'string' ? RegExp.escape(detail) : detail.source
-      expect(logs).toEqual([expect.stringMatching(new RegExp(`^${RegExp.escape(head)}${detailSource}${RegExp.escape(tail)}$`))])
+      expect(logs).toEqual(AGENT_DELIVERY_VALUES.map(delivery => expect.stringMatching(new RegExp(`^${RegExp.escape(head.replace('slack-channel-bot', installed[delivery].name))}${detailSource}${RegExp.escape(tail)}$`))))
       expect(exits).toEqual([])
       expect(existsSync(join(stateDir, 'startup-errors.log'))).toBe(false)
       assertNoLeak({ logs, result })
@@ -652,7 +660,85 @@ describe('refreshSlackChannelBotTemplate (step 5)', () => {
       home,
     })
     expect(result.kind).toBe(kind)
-    expect(calls.length).toBe(1)
+    expect(calls.length).toBe(2)
     expect(exits).toEqual([])
+  })
+})
+
+
+describe('paired Template readiness and independent failures', () => {
+  const names = { busy_send: 'slack-channel-bot', typed: 'slack-channel-bot-typed' } as const
+
+  test('pair construction has independent literal name/value associations and no Agent Defaults', () => {
+    const pair = buildTemplatePairParams(makePersonaConfig({}, baseDir))
+    expect(pair.typed).toEqual({ ...pair.busy_send, name: 'slack-channel-bot-typed', delivery: 'typed' })
+    expect(pair.busy_send.name).toBe('slack-channel-bot'); expect(pair.busy_send.delivery).toBe('busy_send')
+    for (const params of Object.values(pair)) for (const field of ['send_mode', 'confirmed_delivery', 'confirm_from_transcripts', 'extra_env']) expect(Object.hasOwn(params, field)).toBe(false)
+  })
+
+  test('boot cannot resolve while the second installation is held', async () => {
+    const calls: MakeTemplateParams[] = [], entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    const client = makeStubClient({ makeTemplateCalls: calls, makeTemplateFn: async params => {
+      if (params.name === names.typed) { entered.resolve(); await release.promise }
+      return cannedMakeTemplate(join(baseDir, params.name + '.toml'))
+    } })
+    let ready = false
+    const work = installSlackChannelBotTemplate(makePersonaConfig({}, baseDir), { getClient: () => client,
+      recordStartupError: () => { throw new Error('unexpected startup error') }, exit: () => { throw new Error('unexpected exit') },
+    }).then(result => { ready = true; return result })
+    try {
+      await entered.promise
+      expect(calls.map(({ name, delivery }) => ({ name, delivery }))).toEqual([{ name: names.busy_send, delivery: 'busy_send' }, { name: names.typed, delivery: 'typed' }])
+      expect(ready).toBe(false)
+    } finally { release.resolve(); await work }
+    const installed = await work
+    for (const delivery of AGENT_DELIVERY_VALUES) expect(installed.templates[delivery]).toEqual({ path: join(baseDir, names[delivery] + '.toml'), params: calls.find(p => p.delivery === delivery)! })
+  })
+
+  test.each(['busy_send', 'typed'] as const)('failure installing %s is fatal and identifies the failed Template', async failed => {
+    const calls: MakeTemplateParams[] = [], entries: unknown[] = [], exits: number[] = []
+    const client = makeStubClient({ makeTemplateCalls: calls, makeTemplateFn: async params => {
+      if (params.name === names[failed]) throw errTemplateMalformed()
+      return cannedMakeTemplate(join(baseDir, params.name + '.toml'))
+    } })
+    await expect(installSlackChannelBotTemplate(makePersonaConfig({}, baseDir), { getClient: () => client,
+      recordStartupError: (label, message) => { entries.push({ label, message }) },
+      exit: code => { exits.push(code); throw new Error('fatal template install') },
+    })).rejects.toThrow('fatal template install')
+    expect(exits).toEqual([1])
+    expect(entries).toEqual([{ label: 'ad-template-install', message: expect.stringContaining(names[failed]) }])
+    expect(calls.map(p => p.name)).toEqual(failed === 'busy_send' ? [names.busy_send] : [names.busy_send, names.typed])
+  })
+
+  test.each(['busy_send', 'typed'] as const)('refresh failure on %s attempts both retained snapshots and returns both outcomes', async failed => {
+    const config = makePersonaConfig({}, baseDir), boot = buildTemplatePairParams(config)
+    const installed = { busy_send: { ...boot.busy_send, agent_args: ['busy-boot-args'], label: ['busy-boot'] }, typed: { ...boot.typed, agent_args: ['typed-boot-args'], label: ['typed-boot'] } }
+    const calls: MakeTemplateParams[] = [], logs: string[] = []
+    const client = makeStubClient({ makeTemplateCalls: calls, makeTemplateFn: async params => {
+      if (params.name === names[failed]) throw errTemplateMalformed()
+      return cannedMakeTemplate(join(baseDir, params.name + '.toml'))
+    } })
+    const result = await refreshSlackChannelBotTemplate({ ...config, mcp_config_path: 'changed-current-mcp', fresh_system_prompt: false }, installed, { getClient: () => client, home: baseDir, log: line => logs.push(line) })
+    expect(calls).toEqual(AGENT_DELIVERY_VALUES.map(delivery => ({ ...installed[delivery], allow: [REPLY_TOOL_ALLOW_RULE, memoryRule(join(baseDir, '.claude'))], overwrite: true })))
+    expect({ kind: result.kind, templates: result.templates }).toEqual({ kind: 'failed', templates: AGENT_DELIVERY_VALUES.map(delivery => delivery === failed
+      ? { name: names[delivery], kind: 'failed' as const }
+      : { name: names[delivery], kind: 'refreshed' as const, path: join(baseDir, names[delivery] + '.toml') }) })
+    expect(logs).toHaveLength(2); expect(logs.filter(line => line.includes('failed'))).toHaveLength(1)
+    assertNoLeak([logs, calls, result])
+  })
+
+  test.each([errDeliveryMissing, errDeliveryUnsupported])('%p never leaks rejected delivery through boot or refresh diagnostics', async build => {
+    const cfg = makePersonaConfig({}, baseDir), entries: unknown[] = [], logs: string[] = []
+    const rejected = 'recognizable-rejected-delivery', name = build().errName
+    const error = build('make-template', `${rejected} ${sentinelInMessage('template-delivery')}`)
+    for (const field of ['message', 'errDescription', 'details']) Object.defineProperty(error, field, { get() { throw new Error('must not inspect rejected payload') } })
+    const client = makeStubClient({ makeTemplateError: error })
+    await expect(installSlackChannelBotTemplate(cfg, { getClient: () => client, recordStartupError: (label, message) => { entries.push({ label, message }) }, exit: () => { throw new Error('fatal') } })).rejects.toThrow('fatal')
+    const result = await refreshSlackChannelBotTemplate(cfg, buildTemplatePairParams(cfg), { getClient: () => client, log: line => logs.push(line), home: baseDir })
+    expect(result.kind).toBe('failed')
+    expect(entries).toEqual([{ label: 'ad-template-install', message: expect.stringContaining(name) }])
+    expect(logs).toHaveLength(2); for (const line of logs) expect(line).toContain(name)
+    expect(JSON.stringify([entries, logs, result])).not.toContain(rejected)
+    assertNoLeak([entries, logs, result])
   })
 })

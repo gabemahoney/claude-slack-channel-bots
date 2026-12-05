@@ -42,7 +42,7 @@ import {
   ErrSubmissionUnconfirmed,
 } from 'agent-director'
 import type { UnreachableReason } from 'agent-director'
-import { ErrCantSend } from '../../src/agent-director-errors.ts'
+import { ErrCantSend, ErrDeliveryMissing, ErrDeliveryUnsupported } from '../../src/agent-director-errors.ts'
 import type {
   ClientOptions,
   Confirmation,
@@ -445,6 +445,15 @@ export function errTemplateMalformed(): ErrTemplateMalformed {
 /** Build an ErrTemplateNameUnsafe (makeTemplate fatal failure mode). */
 export function errTemplateNameUnsafe(): ErrTemplateNameUnsafe {
   return new ErrTemplateNameUnsafe('make-template', 'ErrTemplateNameUnsafe', 'unsafe template name')
+}
+
+/** Native launch refusals, including untrusted descriptions supplied by AD. */
+export function errDeliveryMissing(verb = 'spawn', description = 'delivery is required'): ErrDeliveryMissing {
+  return new ErrDeliveryMissing(verb, 'ErrDeliveryMissing', description)
+}
+
+export function errDeliveryUnsupported(verb = 'spawn', description = 'unsupported delivery'): ErrDeliveryUnsupported {
+  return new ErrDeliveryUnsupported(verb, 'ErrDeliveryUnsupported', description)
 }
 
 /** Build a plain AgentDirectorError (catch-all path). */
@@ -1721,6 +1730,8 @@ export interface StubClientOptions {
   // makeTemplate()
   makeTemplateResult?: MakeTemplateResult
   makeTemplateError?: Error
+  /** Per-call outcome, after full parameter capture; useful for either half of a pair. */
+  makeTemplateFn?: (params: MakeTemplateParams) => Promise<MakeTemplateResult>
   makeTemplateCalls?: MakeTemplateParams[]
 
   // spawn() — a result may carry the Phase 1 `pre_trust` (`cannedSpawnResult`).
@@ -1999,6 +2010,7 @@ export function makeStubClient(opts: StubClientOptions = {}): StubClient {
     },
     async makeTemplate(params: MakeTemplateParams): Promise<MakeTemplateResult> {
       opts.makeTemplateCalls?.push(params)
+      if (opts.makeTemplateFn) return opts.makeTemplateFn(params)
       if (opts.makeTemplateError) throw opts.makeTemplateError
       return (
         opts.makeTemplateResult ?? cannedMakeTemplate(`~/.config/agent-director/templates/${params.name}.toml`)

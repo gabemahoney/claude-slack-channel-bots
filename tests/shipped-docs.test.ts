@@ -1,3 +1,6 @@
+import { AGENT_DELIVERY_TEMPLATE_NAMES } from '../src/agent-director-client.ts'
+import { deliveryLaunchFailureNameOf } from '../src/ad-error-class.ts'
+import { errDeliveryMissing, errDeliveryUnsupported } from './test-helpers/agent-director-stub.ts'
 import { deliveryResultSamples, deliveryCurrentSamples } from './test-helpers/shared-channels.ts'
 import * as recoveryClauses from '../src/reload-preview-clauses.ts'
 import { CHANNEL_TARGET_STATE_UNRESOLVED } from '../src/registry.ts'
@@ -10445,5 +10448,149 @@ describe('required Agent Delivery and retained bridge documentation', () => {
       const edited = section.slice(0, at) + section.slice(at + action[0].length) + ` ${action[0]}`
       expect(orderedTextProblems(edited, AGENT_DELIVERY_PREPARE_ORDER).length).toBeGreaterThan(0)
     }
+  })
+})
+
+
+// Runtime obligations after the bridge. Values and diagnostic names use their
+// production exports; the independent literal Template oracle is launch-contract.
+const DELIVERY_FAILURE_DOC_NAMES = [errDeliveryMissing(), errDeliveryUnsupported()].map(error => deliveryLaunchFailureNameOf(error)!)
+const templateAssociation = (value: (typeof AGENT_DELIVERY_VALUES)[number]): RegExp =>
+  new RegExp(`${RegExp.escape(code(AGENT_DELIVERY_TEMPLATE_NAMES[value]))}[^\\n.]*${RegExp.escape(code(value))}`)
+const deliveryMeaning = (value: (typeof AGENT_DELIVERY_VALUES)[number]): RegExp =>
+  new RegExp(`${RegExp.escape(code(value))}[^\\n.]*${value === 'typed' ? '(?:typ(?:ed|es|ing)[^\\n.]*terminal|terminal[^\\n.]*typ(?:ed|es|ing))' : 'busy send'}`, 'i')
+// Keep the relationships within a sentence, rather than letting independent
+// names elsewhere in the startup section supply a missing obligation.
+const LAUNCH_DELIVERY_SOURCE = /\b(?:every|each|all)(?=[^.]*\bspawn\b)(?=[^.]*\breuse\b)(?=[^.]*\bresume\b)[^.]*\b(?:reads?|selects?|states?|supplies|takes?)\b[^.]*`delivery`[^.]*\bfrom\b(?=[^.]*`agent_delivery`)(?=[^.]*current applied)(?=[^.]*\b(?:Bot|persona)\b)(?=[^.]*\bentry\b)[^.]*/i
+const LAUNCH_DELIVERY_AT_CALL = /\breads?[^.]*live applied[^.]*inside (?:the )?client callback|\bat (?:the )?call(?: time)?[^.]*\b(?:reads?|selects?|resolves?)\b[^.]*applied|\b(?:reads?|selects?|resolves?)\b[^.]*applied[^.]*\bat (?:the )?call(?: time)?/i
+const LAUNCH_DELIVERY_DOC_ROW: DocRow = ['every launch reads current applied Agent Delivery and omits Agent Defaults',
+  text => {
+    const section = requiredSection(text, '### Server-Managed Startup (Event 1)', ARCHITECTURE_FILE)
+    if (!textUnits(section).some(unit => lacking(unit, [LAUNCH_DELIVERY_SOURCE, LAUNCH_DELIVERY_AT_CALL]).length === 0)) {
+      throw new Error('launch delivery must be selected from the current applied Bot entry at call time in the same passage')
+    }
+    return flat(section)
+  }, [
+    ...['send_mode', 'confirmed_delivery', 'confirm_from_transcripts'].map(field => new RegExp(
+      `(?:^|[.])(?=[^.]*\\b(?:Launches|calls)\\b)(?=[^.]*\\bTemplates\\b)[^.]*(?:\\bomit\\w*|\\bnever (?:carry|include|send)|\\bneither Launches nor Templates carry)[^.]*${RegExp.escape(code(field))}`, 'i')),
+  ]]
+const REFRESH_DELIVERY_DOC_ROW: DocRow = ['paired refresh retains each boot snapshot and reports either failure without stopping apply',
+  sectionOf(ARCHITECTURE_FILE, '### Template refresh (step 5 )'), [
+    ...Object.values(AGENT_DELIVERY_TEMPLATE_NAMES).map(code),
+    /\b(?:uses?|reuses?|refreshes? from)[^.]*(?:each|every) Template['’]s own[^.]*(?:retained|saved)[^.]*boot[^.]*(?:snapshot|`params`)/i,
+    /\bboth (?:writes|refreshes)[^.]*attempted[^.]*(?:even if|whether|regardless)[^.]*fails?|\battempts? both (?:writes|refreshes)[^.]*(?:even if|whether|regardless)[^.]*fails?/i,
+    /\b(?:outcome|result|report)[^.]*(?:each|every) Template|\b(?:each|every) Template[^.]*(?:outcome|result|report)/i,
+    /non.fatal/i,
+    /remaining apply steps[^.]*(?:run|continue)|(?:failure|fails?)[^.]*(?:does not stop|without stopping)[^.]*apply/i,
+  ]]
+const DELIVERY_FAILURE_DOC_ROWS = ['docs/troubleshooting.md', DEBUG_SKILL_FILE].flatMap(file =>
+  DELIVERY_FAILURE_DOC_NAMES.map(name => [file, name, [
+    `${name} is a non-transient launch failure with name-only diagnostics`,
+    // The debug entry has its own heading; the index has one prose unit per
+    // error. Neither may borrow classification/safety from a different entry.
+    file === DEBUG_SKILL_FILE ? sectionOf(file, `### ${name}`) : (text: string) => {
+      const units = textUnits(text).filter(unit => codeSpans(unit).includes(name))
+      if (units.length !== 1) throw new Error(`${file}: expected one ${name} entry, found ${units.length}`)
+      return units[0]!
+    },
+    [/launch failures?/i, /(?:name.only|name and no value|without (?:the )?(?:rejected )?value)/i, /non.transient|not transient/i],
+  ] satisfies DocRow] as const))
+const RUNTIME_DELIVERY_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
+  [ARCHITECTURE_FILE, ['both named Templates have their own delivery value', sectionOf(ARCHITECTURE_FILE, '### Server-Managed Startup (Event 1)'),
+    AGENT_DELIVERY_VALUES.map(templateAssociation)]],
+  [ARCHITECTURE_FILE, LAUNCH_DELIVERY_DOC_ROW],
+  [ARCHITECTURE_FILE, REFRESH_DELIVERY_DOC_ROW],
+  ['docs/bots.md', ['Typed and Busy Send describe how the Bot receives messages', sectionOf('docs/bots.md', '## How a persona receives messages'),
+    AGENT_DELIVERY_VALUES.map(deliveryMeaning)]],
+  ...DELIVERY_FAILURE_DOC_ROWS.map(([file, , row]) => [file, row] as const),
+]
+
+describe('Agent Delivery launch documentation', () => {
+  test.each(RUNTIME_DELIVERY_DOC_ROWS.map(([file, [element, passage, required]]) => [file, element, passage, required] as const))('%s: %s', (file, element, passage, required) => {
+    expect({ element, problems: docRowProblems(passage, required, operatorText(file)) }).toEqual({ element, problems: [] })
+  })
+
+  test.each([...AGENT_DELIVERY_VALUES])('%s Template association rejects omission and the opposite delivery', value => {
+    const other = AGENT_DELIVERY_VALUES.find(candidate => candidate !== value)!
+    const correct = `${code(AGENT_DELIVERY_TEMPLATE_NAMES[value])} with delivery ${code(value)}`
+    expect(lacking(correct, [templateAssociation(value)])).toEqual([])
+    expect(lacking(correct.replace(code(value), ''), [templateAssociation(value)])).toHaveLength(1)
+    expect(lacking(correct.replace(code(value), code(other)), [templateAssociation(value)])).toHaveLength(1)
+  })
+
+  test.each([...AGENT_DELIVERY_VALUES])('%s meaning rejects omission and swapped values', value => {
+    const other = AGENT_DELIVERY_VALUES.find(candidate => candidate !== value)!
+    const correct = `${code(value)} ${value === 'typed' ? 'types messages into the terminal' : 'uses busy send'}`
+    expect(lacking(correct, [deliveryMeaning(value)])).toEqual([])
+    expect(lacking(correct.replace(code(value), code(other)), [deliveryMeaning(value)])).toHaveLength(1)
+    expect(lacking(code(value), [deliveryMeaning(value)])).toHaveLength(1)
+  })
+
+  const launchClauses = [
+    'Every actual Claude spawn, reuse and resume states `delivery` from that Bot\'s supported entry\'s `agent_delivery` in the current applied configuration.',
+    'The selector reads the live applied-persona lookup inside the client callback, after intervening awaits.',
+    'Launches and Templates omit `send_mode`, `confirmed_delivery` and `confirm_from_transcripts` Agent Defaults.',
+  ]
+  const launchText = (clauses: readonly string[]) => `### Server-Managed Startup (Event 1)\n\n${clauses.join(' ')}\n\nVocabulary: ${['delivery', 'agent_delivery', 'send_mode', 'confirmed_delivery', 'confirm_from_transcripts'].map(code).join(', ')}; current applied, call, spawn, resume, reuse.`
+  test('launch row accepts call-time selection and rejects each omitted obligation with names retained', () => {
+    const [, passage, required] = LAUNCH_DELIVERY_DOC_ROW
+    for (const clauses of [launchClauses, [
+      'At call time, each resume, spawn and reuse reads `delivery` from the current applied Bot entry\'s `agent_delivery`.',
+      'Launches and Templates never carry `send_mode`, `confirmed_delivery` or `confirm_from_transcripts`.',
+    ]]) expect(docRowProblems(passage, required, launchText(clauses))).toEqual([])
+    const omissions = [
+      ['current applied selection', launchClauses.slice(1)],
+      ['call-time lookup', [launchClauses[0]!, launchClauses[2]!]],
+      ...['send_mode', 'confirmed_delivery', 'confirm_from_transcripts'].map(field => [
+        `omitted ${field}`, launchClauses.map(clause => clause.replace(code(field), 'another field')),
+      ] as const),
+    ] as const
+    for (const [obligation, clauses] of omissions) {
+      expect({ obligation, problems: docRowProblems(passage, required, launchText(clauses)).length > 0 }).toEqual({ obligation, problems: true })
+    }
+    const unrelatedTiming = `${launchText([launchClauses[0]!, launchClauses[2]!])}\n\nAn unrelated path reads the live applied settings inside the client callback.`
+    expect(docRowProblems(passage, required, unrelatedTiming).length).toBeGreaterThan(0)
+    expect(docRowProblems(passage, required, launchText(['Current applied `agent_delivery`; `delivery` call, resume, reuse; `send_mode`, `confirmed_delivery`, `confirm_from_transcripts`.'])).length).toBeGreaterThan(0)
+  })
+
+  const refreshClauses = [
+    'Refresh uses each Template\'s own retained boot snapshot, replacing only the allow rules.',
+    'Both writes are attempted even if one fails, with one outcome line naming each Template.',
+    'Either failure is non-fatal; remaining apply steps continue.',
+  ]
+  const refreshText = (clauses: readonly string[]) => `### Template refresh (step 5 )\n\nBoth ${Object.values(AGENT_DELIVERY_TEMPLATE_NAMES).map(code).join(' and ')} are installed at boot. ${clauses.join(' ')}`
+  test('refresh row accepts each own boot snapshot and rejects each omitted obligation with names retained', () => {
+    const [, passage, required] = REFRESH_DELIVERY_DOC_ROW
+    for (const clauses of [refreshClauses, [
+      'Refresh reuses every Template’s own saved boot `params`.',
+      'It attempts both refreshes even if either fails and reports each Template.',
+      'Failure is not atomic and is non-fatal; remaining apply steps run.',
+    ]]) expect(docRowProblems(passage, required, refreshText(clauses))).toEqual([])
+    for (const [obligation, from, to] of [
+      ['use snapshot', 'uses', 'describes'], ['each snapshot', 'each Template', 'the Template'],
+      ['own snapshot', 'own ', ''], ['retained snapshot', 'retained ', ''], ['boot snapshot', 'boot snapshot', 'current snapshot'],
+      ['both attempts', 'Both writes are attempted', 'A write is attempted'],
+      ['attempt after failure', 'even if one fails', 'during apply'],
+      ['each outcome', 'one outcome line naming each Template', 'a summary line'],
+      ['nonfatal failure', 'non-fatal', 'fatal'], ['apply continues', 'remaining apply steps continue', 'apply is selected'],
+    ]) {
+      const text = refreshText(refreshClauses.map(clause => clause.replace(from!, to!)))
+      expect({ obligation, problems: docRowProblems(passage, required, text).length > 0 }).toEqual({ obligation, problems: true })
+    }
+    expect(docRowProblems(passage, required, refreshText(['Refresh is non-fatal.'])).length).toBeGreaterThan(0)
+  })
+
+  test.each(DELIVERY_FAILURE_DOC_ROWS)('%s: %s entry cannot borrow classification or safety from unrelated errors', (file, name, [, passage, required]) => {
+    const entry = `${code(name)}: non-transient launch failure with name-only diagnostics.`
+    const wrap = (body: string) => file === DEBUG_SKILL_FILE
+      ? `## Other lines you may see\n\n### ${name}\n\n${body}\n\n### UnrelatedError\n\nNon-transient launch failure with name-only diagnostics.`
+      : `${body}\n\n${code('UnrelatedError')}: non-transient launch failure with name-only diagnostics.`
+    expect(docRowProblems(passage, required, wrap(entry))).toEqual([])
+    for (const obligation of ['non-transient', 'launch failure', 'name-only']) {
+      expect({ obligation, problems: docRowProblems(passage, required, wrap(entry.replace(obligation, 'unspecified'))).length > 0 })
+        .toEqual({ obligation, problems: true })
+    }
+    const missing = file === DEBUG_SKILL_FILE ? wrap(entry).replace(`### ${name}`, '### MissingEntry') : wrap(entry.replace(code(name), code('MissingEntry')))
+    expect(docRowProblems(passage, required, missing).length).toBeGreaterThan(0)
   })
 })

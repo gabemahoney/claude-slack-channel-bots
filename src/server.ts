@@ -4268,7 +4268,13 @@ export async function main(): Promise<void> {
     storageCheck: (persona) => runPersonaStorageCheck(persona, personaNotifier.notify),
     launch: (persona) => spawnForPersona(persona, personaConfig ?? appliedConfig, false),
     // Step 5 keeps the server-wide arguments the boot install wrote.
-    templateRefresh: { installed: installedTemplate.params, getClient },
+    templateRefresh: {
+      installed: {
+        busy_send: installedTemplate.templates.busy_send.params,
+        typed: installedTemplate.templates.typed.params,
+      },
+      getClient,
+    },
   })
 
   // Only a persona that is up may be restarted or relaunched: the health

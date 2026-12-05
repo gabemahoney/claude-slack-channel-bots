@@ -4,6 +4,7 @@ import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
 import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
 import { _setDeliveryLifecycle } from '../src/server.ts'
 import { recoverDeliveryGone, setDeliveryPersonaLookup } from '../src/session-manager.ts'
+afterEach(() => setDeliveryPersonaLookup(() => undefined))
 
 import type { Client, ClientOptions, FindMissingParams, FindMissingResult, GetParams, KillParams, ReadPaneParams, ReadPaneResult, ResumeParams, SendKeysParams, SendKeysResult, SpawnParams, StatusParams, StatusResult } from 'agent-director'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -1687,6 +1688,7 @@ describe('_buildReconnectSessionAdapter', () => {
     mkdirSync(join(dir, 'home', '.claude'), { recursive: true })
     _setSpawnHomeDir(join(dir, 'home'))
     const config = makeStandInPersonaConfig({ C1: {} }, dir)
+    setDeliveryPersonaLookup(key => config.personas.filter(isSupportedPersona).find(p => p.key === key), () => config)
     // GONE: with nothing in flight this row escalates (i-b).
     const { adapter, stub, statusCalls, sendKeysCalls, findMissingCalls, readPaneCalls } = makeHarness({
       statusState: 'working',
@@ -2234,6 +2236,7 @@ describe('_buildReconnectSessionAdapter', () => {
       mkdirSync(join(dir, 'home', '.claude'), { recursive: true })
       _setSpawnHomeDir(join(dir, 'home'))
       const config = makeStandInPersonaConfig({ C1: {} }, dir)
+      setDeliveryPersonaLookup(key => config.personas.filter(isSupportedPersona).find(p => p.key === key), () => config)
       const h = makeHarness({ statusState: 'check_permission', paneError: paneGone() })
       // A launch whose tmux session is not created yet: its spawn is held open.
       const held = holdSpawns(h.stub)
@@ -4654,6 +4657,7 @@ describe('_buildKillSessionAdapter: the checked kill\'s outcome', () => {
     mkdirSync(join(dir, 'home', '.claude'), { recursive: true })
     _setSpawnHomeDir(join(dir, 'home'))
     const config = makeStandInPersonaConfig({ C1: {} }, dir)
+    setDeliveryPersonaLookup(key => config.personas.filter(isSupportedPersona).find(p => p.key === key), () => config)
     const stub = install(errTmuxUnresponsive('kill'))
     const held = holdSpawns(stub)
     const launch = spawnForPersona(config.personas[0]!, config, false)

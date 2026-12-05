@@ -17,7 +17,8 @@
  *                   tmux session name" (`UNUSABLE_RECORDED_NAME_PHRASE`)
  *   CONFIG          ErrConfigMalformed
  *   ENVIRONMENT     ErrTmuxNotAvailable
- *   LAUNCH_FAILURE  ErrTmuxSessionCreate
+ *   LAUNCH_FAILURE  ErrTmuxSessionCreate, ErrDeliveryMissing,
+ *                   ErrDeliveryUnsupported
  *   STATE           ErrSpawnNotFound, ErrInstanceIdCollision,
  *                   ErrSpawnNotResumable, ErrSpawnNotInteractive,
  *                   ErrSpawnNotPausable, ErrNoSessionId, ErrJsonlMissing,
@@ -149,6 +150,8 @@ import {
   ErrCantSend,
   ErrCwdNotADirectory,
   ErrCwdNotFound,
+  ErrDeliveryMissing,
+  ErrDeliveryUnsupported,
   ErrInstanceIdCollision,
   ErrInvalidFlags,
   ErrJsonlMissing,
@@ -392,6 +395,8 @@ const CLASS_BY_ERROR_CLASS: ReadonlyArray<readonly [AdErrorConstructor, AdErrorC
   [ErrTmuxSessionConflict, AD_ERROR_CLASS_CONFLICT],
   [ErrTmuxNotAvailable, AD_ERROR_CLASS_ENVIRONMENT],
   [ErrTmuxSessionCreate, AD_ERROR_CLASS_LAUNCH_FAILURE],
+  [ErrDeliveryMissing, AD_ERROR_CLASS_LAUNCH_FAILURE],
+  [ErrDeliveryUnsupported, AD_ERROR_CLASS_LAUNCH_FAILURE],
   [ErrSpawnNotFound, AD_ERROR_CLASS_STATE],
   [ErrInstanceIdCollision, AD_ERROR_CLASS_STATE],
   [ErrSpawnNotResumable, AD_ERROR_CLASS_STATE],
@@ -683,6 +688,8 @@ export function describeAdErrorClassification(classification: AdErrorClassificat
  * throws.
  */
 export function describeAgentDirectorFailure(err: unknown): string {
+  const deliveryFailure = deliveryLaunchFailureNameOf(err)
+  if (deliveryFailure !== undefined) return deliveryFailure
   try {
     if (isAgentDirectorError(err) && isSafeIdentifier(err.errName)) {
       const message = describeLogMessage(err.errDescription)
@@ -692,6 +699,17 @@ export function describeAgentDirectorFailure(err: unknown): string {
     /* a throwing property read falls back to the generic describer */
   }
   return describeThrownValue(err)
+}
+
+/**
+ * Native Agent Delivery launch failures carry no value into diagnostics.
+ * Return the class's fixed name without reading its name, description or details.
+ * A base error or unknown-name envelope grants no native-class recognition.
+ */
+export function deliveryLaunchFailureNameOf(err: unknown): string | undefined {
+  if (isAdErrorInstance(err, ErrDeliveryMissing)) return 'ErrDeliveryMissing'
+  if (isAdErrorInstance(err, ErrDeliveryUnsupported)) return 'ErrDeliveryUnsupported'
+  return undefined
 }
 
 /**

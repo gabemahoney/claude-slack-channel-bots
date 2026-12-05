@@ -2,10 +2,10 @@
  * agent-director-template.ts — boot-time template install, and its
  * apply-time refresh (step 5).
  *
- * Builds the `MakeTemplateParams` from the resolved PersonaConfig and calls
- * `client.makeTemplate({ ..., overwrite: true })`, giving us "ensure
- * post-state" semantics — the slack-channel-bot template exists with
- * the right contents after every boot, regardless of prior state.
+ * Builds two `MakeTemplateParams` snapshots from the resolved PersonaConfig:
+ * `slack-channel-bot` (Busy Send) and `slack-channel-bot-typed` (Typed).
+ * Each `client.makeTemplate({ ..., overwrite: true })` ensures that named
+ * Template has the right contents after boot, regardless of prior state.
  *
  * The start arguments come from one builder, `buildStartAgentArgs`, shared
  * with session-manager.ts `buildSpawnParams`. agent-director replaces a
@@ -19,37 +19,39 @@
  * rename(2), shipped in agent-director v0.4.3).
  *
  * On any rejection — `ErrTemplateMalformed`, `ErrTemplateNameUnsafe`, any
- * other `AgentDirectorError`, or a non-typed throw — the boot install records
- * a fatal startup error and exits non-zero. The template is load-bearing.
+ * other `AgentDirectorError`, or a non-typed throw — either boot install
+ * records a fatal startup error naming its Template and exits non-zero.
+ * Both installs must succeed before boot continues.
  *
- * The refresh (`refreshSlackChannelBotTemplate`) rewrites the same template
+ * The refresh (`refreshSlackChannelBotTemplate`) attempts both Templates
  * after a confirmed configuration change whose set of effective config
  * directories changed (the reload apply runs it only then, from the change
  * plan's `configDirsChanged`). Only the memory-read `allow` rules follow the
  * new persona set; every other field, the server-wide `agent_args`
- * included, is what the boot install wrote (they take effect at the next
- * start). A rejection is logged in one line and is not fatal, and nothing
- * retries it: the rules stay as last installed until the next refresh or
- * start.
+ * included, comes from that Template's separately retained boot snapshot.
+ * The pair is non-atomic: a rejection leaves that Template as last installed,
+ * logs one nonfatal line and does not prevent the other refresh. Nothing
+ * retries it. The result includes both outcomes and succeeds only if both do.
  *
  * SPDX-License-Identifier: MIT
  */
 
 import * as fs from 'node:fs'
 import { botSystemPromptPath } from './bot-system-prompt.ts'
-import { MCP_SERVER_NAME, resolveServerStateDir } from './config.ts'
+import { AGENT_DELIVERY_VALUES, MCP_SERVER_NAME, resolveServerStateDir } from './config.ts'
 import { homedir } from 'node:os'
 import { posix as pathPosix } from 'node:path'
-import type { MakeTemplateParams, MakeTemplateResult } from 'agent-director'
+import type { DeliverySetting, MakeTemplateParams, MakeTemplateResult } from 'agent-director'
 
 import {
   AgentDirectorError,
 } from './agent-director-errors.ts'
-import { getClient, DEFAULT_TEMPLATE_NAME } from './agent-director-client.ts'
+import { getClient, AGENT_DELIVERY_TEMPLATE_NAMES } from './agent-director-client.ts'
 import { recordStartupError } from './startup-errors.ts'
-import type { PersonaConfig } from './config.ts'
+import type { AgentDelivery, PersonaConfig } from './config.ts'
 import { effectiveClaudeConfigDirs } from './persona-identity.ts'
 import { describeLogMessage, describeThrownValue, isSafeIdentifier } from './persona-connection-errors.ts'
+import { deliveryLaunchFailureNameOf } from './ad-error-class.ts'
 
 // ---------------------------------------------------------------------------
 // Injectable dependency surface
@@ -208,8 +210,8 @@ export function buildStartAgentArgs(
 }
 
 /**
- * Build the `MakeTemplateParams` for the slack-channel-bot template.
- * Exported for direct testing.
+ * Build the Busy Send parameters used as the shared basis for both named
+ * Templates in `buildTemplatePairParams`. Exported for direct testing.
  *
  * `agent_args` are `buildStartAgentArgs(personaConfig)`, with no start
  * values. No CSCB spawn inherits them: every plain and reuse spawn passes
@@ -223,16 +225,17 @@ export function buildTemplateParams(
   const agent_args = buildStartAgentArgs(personaConfig)
 
   return {
-    name: DEFAULT_TEMPLATE_NAME,
+    name: AGENT_DELIVERY_TEMPLATE_NAMES.busy_send,
+    delivery: 'busy_send',
     relay_mode: 'on',
     label: ['service=cscb'],
     deny: ['AskUserQuestion'],
     // Pre-allow Read of the per-project MEMORY subdirectory only, so
     // memory-note reads (which always require confirmation) never round-trip
     // to a human as a native TUI prompt — the prompt class that wedged the
-    // relay in the contract. This template is a single shared artifact installed once
-    // at boot and used by every persona, so we emit ONE rule per DISTINCT
-    // effective config dir across all personas. F5 code-review fix: the
+    // relay in the contract. Both named Templates are installed at boot and
+    // share these permissions, so each gets ONE rule per DISTINCT effective
+    // config dir across all personas. F5 code-review fix: the
     // dirs are DERIVED from `personaConfig` (each persona carries its
     // effective `claude_config_dir`: per-persona, else top-level — see
     // src/config.ts) by `deriveMemoryReadAllowRules`, the same directory
@@ -273,6 +276,17 @@ export function buildTemplateParams(
   }
 }
 
+/** Both boot snapshots, constructed from the same start arguments and permissions. */
+export type TemplateParamsByDelivery = Readonly<Record<AgentDelivery, MakeTemplateParams>>
+
+export function buildTemplatePairParams(personaConfig: PersonaConfig): TemplateParamsByDelivery {
+  const shared = buildTemplateParams(personaConfig)
+  const forDelivery = (delivery: DeliverySetting): MakeTemplateParams => ({
+    ...shared, name: AGENT_DELIVERY_TEMPLATE_NAMES[delivery], delivery,
+  })
+  return { busy_send: forDelivery('busy_send'), typed: forDelivery('typed') }
+}
+
 // ---------------------------------------------------------------------------
 // installer
 // ---------------------------------------------------------------------------
@@ -280,11 +294,15 @@ export function buildTemplateParams(
 /** What the boot install wrote: agent-director's result and the params it installed. */
 export interface InstalledTemplate extends MakeTemplateResult {
   /**
-   * The params the boot install passed to `makeTemplate`: its server-wide
-   * arguments (`agent_args`, with or without the append-system-prompt flag
-   * as the boot probe decided) are what every apply-time refresh keeps.
+   * The params this Template's boot install passed to `makeTemplate`:
+   * every apply-time refresh keeps its server-wide `agent_args`.
    */
   params: MakeTemplateParams
+}
+
+/** Both boot results and their separately retained parameter snapshots. */
+export interface InstalledTemplates {
+  templates: Readonly<Record<AgentDelivery, InstalledTemplate>>
 }
 
 /**
@@ -294,6 +312,8 @@ export interface InstalledTemplate extends MakeTemplateResult {
  * agent-director log line.
  */
 function describeTemplateFailure(err: unknown): string {
+  const deliveryFailure = deliveryLaunchFailureNameOf(err)
+  if (deliveryFailure !== undefined) return deliveryFailure
   return err instanceof AgentDirectorError ? `${err.errName}: ${err.errDescription}` : untypedMessage(err)
 }
 
@@ -307,6 +327,8 @@ function describeTemplateFailure(err: unknown): string {
  * renders the message the same way. Never throws.
  */
 function describeRefreshFailure(err: unknown): string {
+  const deliveryFailure = deliveryLaunchFailureNameOf(err)
+  if (deliveryFailure !== undefined) return deliveryFailure
   try {
     if (err instanceof AgentDirectorError && isSafeIdentifier(err.errName)) {
       const message = describeLogMessage(err.errDescription)
@@ -324,31 +346,34 @@ function untypedMessage(err: unknown): string {
 }
 
 /**
- * Install the slack-channel-bot template at boot. Fatal on any rejection
- * from `client.makeTemplate(...)`. Resolves with agent-director's result and
- * the params it installed (`InstalledTemplate`), which the apply-time
- * refresh keeps its server-wide arguments from.
+ * Install `slack-channel-bot` (Busy Send) and `slack-channel-bot-typed`
+ * (Typed) at boot. Either rejection is fatal and names the failed Template.
+ * Resolves only after both installs succeed, retaining each result and its
+ * own boot parameters for apply-time refresh. No pair rollback is attempted.
  */
 export async function installSlackChannelBotTemplate(
   personaConfig: PersonaConfig,
   deps?: Partial<TemplateInstallDeps>,
-): Promise<InstalledTemplate> {
+): Promise<InstalledTemplates> {
   const d = mergeDeps(deps)
   const client = d.getClient() as {
     makeTemplate: (p: MakeTemplateParams) => Promise<MakeTemplateResult>
   }
-  const params = buildTemplateParams(personaConfig, deps)
-  try {
-    return { ...(await client.makeTemplate(params)), params }
-  } catch (err) {
-    d.recordStartupError(
-      'ad-template-install',
-      `Failed to install agent-director template '${params.name}'. Detail: ${describeTemplateFailure(err)}`,
-    )
-    d.exit(1)
-    // unreachable; placates TS when exit() is mocked in tests
-    return { path: '', params }
+  const snapshots = buildTemplatePairParams(personaConfig)
+  const install = async (params: MakeTemplateParams): Promise<InstalledTemplate> => {
+    try {
+      return { ...(await client.makeTemplate(params)), params }
+    } catch (err) {
+      d.recordStartupError(
+        'ad-template-install',
+        `Failed to install agent-director template '${params.name}'. Detail: ${describeTemplateFailure(err)}`,
+      )
+      return d.exit(1)
+    }
   }
+  const busy_send = await install(snapshots.busy_send)
+  const typed = await install(snapshots.typed)
+  return { templates: { busy_send, typed } }
 }
 
 // ---------------------------------------------------------------------------
@@ -365,15 +390,19 @@ export interface TemplateRefreshDeps {
   home?: string
 }
 
-/** How a refresh ended. */
+/** How the paired, non-atomic refresh ended, with an outcome for each Template. */
 export type TemplateRefreshResult =
-  | { kind: 'refreshed'; path: string }
-  /** `makeTemplate` rejected or threw; the line is logged, the template stays as last installed. */
-  | { kind: 'failed' }
+  | { kind: 'refreshed'; templates: readonly TemplateRefreshOutcome[] }
+  /** At least one refresh failed; any successful peer remains installed. */
+  | { kind: 'failed'; templates: readonly TemplateRefreshOutcome[] }
+
+export type TemplateRefreshOutcome =
+  | { name: string; kind: 'refreshed'; path: string }
+  | { name: string; kind: 'failed' }
 
 /**
- * Refresh the slack-channel-bot template after a confirmed configuration
- * change (step 5): `installed` with its memory-read `allow`
+ * Refresh one named Template from its own retained boot snapshot during
+ * apply step 5: `installed` with its memory-read `allow`
  * rules derived afresh from `applied`'s personas (`deriveMemoryReadAllowRules`,
  * the boot install's derivation, so the rule shape and its per-project
  * memory scope are the same, never a config-dir root). The reply-tool allow
@@ -397,11 +426,11 @@ export type TemplateRefreshResult =
  * error is recorded, nothing is posted and no persona's state is touched,
  * and nothing retries it. A success logs one line too.
  */
-export async function refreshSlackChannelBotTemplate(
+async function refreshOneTemplate(
   applied: PersonaConfig,
   installed: MakeTemplateParams,
   deps: TemplateRefreshDeps,
-): Promise<TemplateRefreshResult> {
+): Promise<{ kind: 'refreshed'; path: string } | { kind: 'failed' }> {
   const memoryRules = deriveMemoryReadAllowRules(applied, deps.home)
   const params: MakeTemplateParams = { ...installed, allow: [REPLY_TOOL_ALLOW_RULE, ...memoryRules], overwrite: true }
   const log = (line: string): void => {
@@ -427,4 +456,24 @@ export async function refreshSlackChannelBotTemplate(
     )
     return { kind: 'failed' }
   }
+}
+
+/**
+ * Refresh both retained boot snapshots in order, even if one is refused.
+ * Nonfatal and non-atomic: keep each outcome and report complete success
+ * only when both succeed. A failed peer does not roll back a successful one.
+ */
+export async function refreshSlackChannelBotTemplate(
+  applied: PersonaConfig,
+  installed: TemplateParamsByDelivery,
+  deps: TemplateRefreshDeps,
+): Promise<TemplateRefreshResult> {
+  const templates: TemplateRefreshOutcome[] = []
+  for (const delivery of AGENT_DELIVERY_VALUES) {
+    const params = installed[delivery]
+    const result = await refreshOneTemplate(applied, params, deps)
+    templates.push({ name: params.name, ...result })
+  }
+  if (templates.some(result => result.kind === 'failed')) return { kind: 'failed', templates }
+  return { kind: 'refreshed', templates }
 }

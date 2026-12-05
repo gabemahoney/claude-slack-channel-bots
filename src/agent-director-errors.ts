@@ -208,6 +208,8 @@ export {
   ErrSystemInstallDisappeared,
   ErrTmuxNotAvailable,
   ErrTmuxSessionCreate,
+  ErrDeliveryMissing,
+  ErrDeliveryUnsupported,
   ErrTmuxSendKeys,
   ErrTmuxCaptureFailed,
   ErrTmuxKillFailed,

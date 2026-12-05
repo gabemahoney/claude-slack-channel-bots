@@ -2,6 +2,7 @@
 
 import { noticePost } from './test-helpers/server-post.ts'
 import { _assignFixture, fixtureThreadHybridSince } from './test-helpers/shared-channels.ts'
+import type { TemplateParamsByDelivery } from '../src/agent-director-template.ts'
 import type { MakeTemplateParams } from 'agent-director'
 import { eligibleMembership } from './test-helpers/fungible-decision.ts'
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
@@ -405,11 +406,17 @@ interface Fixture {
  */
 const INSTALLED_TEMPLATE: MakeTemplateParams = {
   name: 'slack-channel-bot',
+  delivery: 'busy_send',
   label: ['app=cscb'],
   relay_mode: 'on',
   agent_args: ['--dangerously-load-development-channels', 'server:slack-channel-router', '--mcp-config', '/start/mcp.json'],
   allow: ['Read(//start/claude/projects/*/memory/**)'],
   deny: ['Read(//start/secret/**)'],
+}
+
+const INSTALLED_TEMPLATES: TemplateParamsByDelivery = {
+  busy_send: INSTALLED_TEMPLATE,
+  typed: { ...INSTALLED_TEMPLATE, name: 'slack-channel-bot-typed', delivery: 'typed', agent_args: ['--mcp-config', '/typed-boot/mcp.json'], label: ['typed-boot-label'] },
 }
 
 function makeFixture(opts: FixtureOptions = {}): Fixture {
@@ -504,7 +511,7 @@ function makeFixture(opts: FixtureOptions = {}): Fixture {
     storageCheck: rec('storageCheck', byPersona, () => undefined),
     launch: rec('launch', byPersona, async () => ({ key: 'x', action: 'spawned' })),
     templateRefresh: {
-      installed: INSTALLED_TEMPLATE,
+      installed: INSTALLED_TEMPLATES,
       getClient: () => makeStubClient({ makeTemplateCalls: templateCalls }),
     },
     ...opts.overrides,
@@ -4760,14 +4767,14 @@ describe('template refresh (step 5) through the lifecycle: the start-time templa
   /** The applied config: B alone, whose own config dir gives the only rule (no default dir, so no home is read). */
   const appliedOf = (f: Fixture): PersonaConfig => ({ ...f.config, personas: [f.b] })
 
-  test.each<[string, boolean]>([['live', false], ['dry run', true]])('%s: one makeTemplate call through templateRefresh.getClient with templateRefresh.installed\'s fields; its line goes to deps.log; no persona operation', async (_label, dryRun) => {
+  test.each<[string, boolean]>([['live', false], ['dry run', true]])('%s: both makeTemplate calls through templateRefresh.getClient with templateRefresh.installed\'s fields; its line goes to deps.log; no persona operation', async (_label, dryRun) => {
     const f = makeFixture({ dryRun })
 
     const result = await f.lifecycle.refreshTemplate(appliedOf(f))
 
-    expect(result).toEqual({ kind: 'refreshed', path: expect.stringMatching(/slack-channel-bot\.toml$/) })
-    expect(f.templateCalls).toEqual([{ ...INSTALLED_TEMPLATE, allow: expect.any(Array), overwrite: true }])
-    expect(f.lines).toEqual([expect.stringMatching(/^\[slack\] template refresh: rewrote /)])
+    expect({ kind: result.kind, templates: result.templates }).toEqual({ kind: 'refreshed', templates: ['typed', 'busy_send'].map(delivery => ({ name: INSTALLED_TEMPLATES[delivery as keyof typeof INSTALLED_TEMPLATES].name, kind: 'refreshed', path: expect.stringMatching(/slack-channel-bot(?:-typed)?\.toml$/) })) })
+    expect(f.templateCalls).toEqual([INSTALLED_TEMPLATES.typed, INSTALLED_TEMPLATES.busy_send].map(params => ({ ...params, allow: expect.any(Array), overwrite: true })))
+    expect(f.lines).toEqual([expect.stringMatching(/^\[slack\] template refresh: rewrote /), expect.stringMatching(/^\[slack\] template refresh: rewrote /)])
     expect(f.trail).toEqual([])
     expect(f.submitted).toEqual([])
   })
@@ -4779,7 +4786,7 @@ describe('template refresh (step 5) through the lifecycle: the start-time templa
 
     const done = f.lifecycle.refreshTemplate(appliedOf(f))
     expect(await settled(done)).toBe(true)
-    expect(f.templateCalls).toHaveLength(1)
+    expect(f.templateCalls).toHaveLength(2)
 
     blocker.resolve()
     await Promise.all(held)

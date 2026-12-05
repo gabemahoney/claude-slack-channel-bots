@@ -1484,7 +1484,7 @@ describe('the launch: a resume when the row has a session id and P keeps its con
       reason: LIVE_ROW_LAUNCH_REASON_KEEPS_CONVERSATION,
       result: { key: p },
     })
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p) }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p), delivery: 'busy_send' }])
     // step 6's line names the launch kind and its reason, once, before the launch.
     const launchLine = liveRowSequenceLaunchLine(`persona=${p}`, { kind: LIVE_ROW_LAUNCH_RESUME, reason: LIVE_ROW_LAUNCH_REASON_KEEPS_CONVERSATION })
     expect(h.lines.filter((line) => line === launchLine)).toHaveLength(1)
@@ -1660,7 +1660,7 @@ describe('step 6\'s Start Values reason: one reuse of the same id with P\'s curr
   /** P's sequence ended in one resume of the id, with no reuse and no Fresh-Start Line. */
   function expectResumeKeeping(h: RecoveryHarness, p: string, outcome: LiveRowSequenceOutcome): void {
     expect(outcome).toMatchObject({ kind: LIVE_ROW_OUTCOME_LAUNCHED, launchKind: LIVE_ROW_LAUNCH_RESUME, reason: LIVE_ROW_LAUNCH_REASON_KEEPS_CONVERSATION, result: { key: p } })
-    expect([h.stub.calls.resumeCalls, h.stub.calls.spawnCalls]).toEqual([[{ instance_id: personaInstanceId(p) }], []])
+    expect([h.stub.calls.resumeCalls, h.stub.calls.spawnCalls]).toEqual([[{ instance_id: personaInstanceId(p), delivery: 'busy_send' }], []])
     expect(freshStartLinesIn(capturedLines(h), `persona=${p}`)).toEqual([])
   }
 
@@ -2714,7 +2714,7 @@ describe('started at the ladder\'s ErrSpawnNotResumable with dead evidence: the 
       result: { key: p, action: 'resumed' },
     })
     expectSequenceCalls(order, [...LADDER_CALLS, 'kill', 'get', 'findMissing', 'get', 'resume'])
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p) }, { instance_id: personaInstanceId(p) }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p), delivery: 'busy_send' }, { instance_id: personaInstanceId(p), delivery: 'busy_send' }])
     expect(h.reuseSpawns()).toEqual([])
 
   })

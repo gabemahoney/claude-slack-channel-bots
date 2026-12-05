@@ -279,7 +279,7 @@ describe('earlier-release replacement', () => {
     f.change({ state: 'ended' })
     expect((await f.h.launch(f.p)).action).toBe('resumed')
     await settle(f)
-    expect(f.h.stub.calls.resumeCalls).toEqual([{ instance_id: f.old.instance_id }])
+    expect(f.h.stub.calls.resumeCalls).toEqual([{ instance_id: f.old.instance_id, delivery: 'busy_send' }])
     expect(f.fresh()).toBe(1)
     kept(f)
   })

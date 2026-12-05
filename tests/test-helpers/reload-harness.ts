@@ -102,7 +102,7 @@ import type { SendKeysParams, SpawnParams } from 'agent-director'
 
 import { _resetAckTracker, consumeAck, forgetPersonaAcks, createQueuedAckCallback } from '../../src/ack-tracker.ts'
 import { resetClientForTests, setClientForTests } from '../../src/agent-director-client.ts'
-import { buildTemplateParams, type TemplateRefreshResult } from '../../src/agent-director-template.ts'
+import { buildTemplatePairParams, type TemplateParamsByDelivery, type TemplateRefreshResult } from '../../src/agent-director-template.ts'
 import { bindConflictNotice, createConflictLatch, type ConflictLatch } from '../../src/conflict-latch.ts'
 import { createKillFailureAlerts, createPersonaEpisodes, type KillFailureAlerts } from '../../src/persona-episodes.ts'
 import { bindInvalidFlagsHoldSetReaction, createInvalidFlagsHold, type InvalidFlagsHold } from '../../src/invalid-flags-hold.ts'
@@ -159,7 +159,7 @@ import {
   type SessionEntry,
   type SessionToolDeps,
 } from '../../src/registry.ts'
-import { _resetConfiguredPersonaQuery, _resetFindMissingMemo, _resetInFlightLaunches, _resetInvalidFlagsHold, _resetLiveRowSequenceRegistry, _resetOldLifeHolds, _resetOldLifeWaitBindings, _resetRetiredKeyStore, _resetSpawnHomeDir, _setSpawnHomeDir, buildLiveRowSequenceDeps, checkLaunchConfigDir, createOldLifeHoldEndRetry, forgetOldLifeWaits, isLiveRowSequenceRunning, isOwnRowOldLifeHeld, oldLifeHeldDirectory, personaRetryBlockCause, killPersonaInstanceForTeardown, launchSession, oldLifeHoldStep, personaConfigDirLabelValue, setConfigDirUnresolvableHook, setConfiguredPersonaQuery, setConflictLatch, setInvalidFlagsHold, setLiveRowSequenceRegistry, setOldLifeHolds, setOldLifeWaitBindings, setRetiredKeyStore, setSessionNotifier, SPAWN_ACTION_FRESH_RETIRED, spawnForPersona, startLiveRowSequence, stopLiveRowSequence, waitsOnKillFailedHold, whenLaunchSettled, type SpawnPersonaResult } from '../../src/session-manager.ts'
+import { _resetConfiguredPersonaQuery, _resetFindMissingMemo, _resetInFlightLaunches, _resetInvalidFlagsHold, _resetLiveRowSequenceRegistry, _resetOldLifeHolds, _resetOldLifeWaitBindings, _resetRetiredKeyStore, _resetSpawnHomeDir, _setSpawnHomeDir, buildLiveRowSequenceDeps, checkLaunchConfigDir, createOldLifeHoldEndRetry, forgetOldLifeWaits, isLiveRowSequenceRunning, isOwnRowOldLifeHeld, oldLifeHeldDirectory, personaRetryBlockCause, killPersonaInstanceForTeardown, launchSession, oldLifeHoldStep, personaConfigDirLabelValue, setConfigDirUnresolvableHook, setConfiguredPersonaQuery, setDeliveryPersonaLookup, setConflictLatch, setInvalidFlagsHold, setLiveRowSequenceRegistry, setOldLifeHolds, setOldLifeWaitBindings, setRetiredKeyStore, setSessionNotifier, SPAWN_ACTION_FRESH_RETIRED, spawnForPersona, startLiveRowSequence, stopLiveRowSequence, waitsOnKillFailedHold, whenLaunchSettled, type SpawnPersonaResult } from '../../src/session-manager.ts'
 import type { ApplyBringUpOptions, ApplyStepSlots, InPlaceApplyInput } from '../../src/reload-apply.ts'
 import { composePendingFile, parsePendingFingerprint } from '../../src/reload-fingerprint.ts'
 import { DESTRUCTIVE_PREFIX, PENDING_PREVIEW_TITLE, type InPlaceSetting } from '../../src/reload-plan.ts'
@@ -488,6 +488,8 @@ export interface LifecycleTimelineEntry {
 }
 
 export interface RealLifecycleComposition {
+  /** The existing composed Template call, exposed for a controllable write gate. */
+  readonly client: Pick<ReturnType<typeof makeStubClient>, 'makeTemplate'>
   /** The composition the recorder's `teardown`, `updateInPlace`, `reconnectCredentials` and `bringUp` call. */
   readonly lifecycle: PersonaLifecycle
   /** Every agent-director verb call, by verb (`killCalls`, `deleteCalls`, …). */
@@ -521,7 +523,7 @@ export interface RealLifecycleComposition {
   instanceCallsOf(name: string): AgentDirectorCall[]
   /**
    * What the start's template install wrote, as the step-5 refresh keeps it
-   * (`templateRefresh.installed`): `buildTemplateParams` over the start
+   * (`templateRefresh.installed`): `buildTemplatePairParams` over the start
    * configuration (its `mcp_config_path` and system-prompt settings, from the
    * record or config file the run started from; the append file probed on
    * the real file system when the start applies, in `run.resolveStart()`,
@@ -529,14 +531,14 @@ export interface RealLifecycleComposition {
    * `makeTemplate` call is made at the start. Undefined until the start
    * applied.
    */
-  readonly installedTemplate: MakeTemplateParams | undefined
+  readonly installedTemplate: TemplateParamsByDelivery | undefined
   /**
-   * Make the next `makeTemplate` call (step 5's refresh) reject with `err`
+   * Make the next matching `makeTemplate` call (step 5's refresh) reject with `err`
    * (a typed agent-director error such as `errTemplateMalformed()`, or any
-   * `Error`); each call queues one more failure. The refresh logs its one
-   * failure line and settles `{ kind: 'failed' }`; later calls succeed.
+   * `Error`); each call queues one more failure, optionally for one Template
+   * name. Both refresh calls are still recorded and return individual outcomes.
    */
-  failTemplateRefresh(err: Error): void
+  failTemplateRefresh(err: Error, name?: string): void
   /**
    * Hold every `find-missing` call the stub gets from now on until the case
    * settles it (the stub's `holdFindMissing`): with `opts.realLaunch`, a
@@ -2099,7 +2101,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     let outcome: ReloadStartOutcome | undefined
     /** The configuration the start applied (`run.resolveStart()`): its server-wide settings stay in effect. */
     let startConfig: PersonaConfig | undefined
-    let installedTemplateCache: MakeTemplateParams | undefined
+    let installedTemplateCache: TemplateParamsByDelivery | undefined
     const sessionNotices: Array<{ key: string; text: string }> = []
 
     /** The start's configuration: what `run.resolveStart()` applied, else the start pass's. */
@@ -2772,7 +2774,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       const agentDirector = makeStubCallLog()
       const agentDirectorOrder: string[] = []
       const agentDirectorCalls: AgentDirectorCall[] = []
-      const templateFailures: Error[] = []
+      const templateFailures: { error: Error; name?: string }[] = []
       /** Whether a spawn of `id` leaves its row `pending` (`opts.leaveSpawnsPending`); none by default. */
       const spawnsLeftPending = (id: string): boolean => runOpts.leaveSpawnsPending?.(id) === true
       const stub = makeStubClient({ ...runOpts.agentDirector, ...agentDirector })
@@ -2888,10 +2890,11 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           tracked({ verb: 'findMissing' }, () => stub.findMissing(params)),
         makeTemplate: (params: MakeTemplateParams) =>
           tracked({ verb: 'makeTemplate' }, async () => {
-            const failure = templateFailures.shift()
-            if (failure === undefined) return stub.makeTemplate(params)
+            const at = templateFailures.findIndex(failure => failure.name === undefined || failure.name === params.name)
+            if (at === -1) return stub.makeTemplate(params)
+            const [failure] = templateFailures.splice(at, 1)
             agentDirector.makeTemplateCalls.push(params)
-            throw failure
+            throw failure!.error
           }),
       }
       // The real kill and its reads run through withOutageDetection, whose
@@ -3064,7 +3067,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         get installedTemplate() {
           return installedTemplate()
         },
-        failTemplateRefresh: (err) => void templateFailures.push(err),
+        failTemplateRefresh: (error, name) => void templateFailures.push({ error, name }),
         holdFindMissing: () => holdFindMissing(stub),
         holdSpawns: (shouldHold) => holdSpawns(stub, shouldHold),
         killFailureEntries,
@@ -3083,14 +3086,11 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
      * append file is probed then, never at a later read.
      */
     function installTemplateAtStart(start: PersonaConfig): void {
-      installedTemplateCache = buildTemplateParams(start, {
-        accessSync: (path, mode) => accessSync(path, mode),
-        stderrWrite: log,
-      })
+      installedTemplateCache = buildTemplatePairParams(start)
     }
 
     /** What the start's install wrote; undefined until the start applied. */
-    function installedTemplate(): MakeTemplateParams | undefined {
+    function installedTemplate(): TemplateParamsByDelivery | undefined {
       return installedTemplateCache
     }
 
@@ -4120,6 +4120,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       // As main installs it beside the latch: a key counts
       // as configured while the run's applied configuration holds it, read at
       // each call, so a note on a configured persona's own row latches it.
+      setDeliveryPersonaLookup(getAppliedPersona, serverConfig)
       setConfiguredPersonaQuery((key) => serverConfig()?.personas.some(p => p.key === key) ?? false)
       setPersonaEligibilityQuery((require('../../src/session-manager.ts') as typeof import('../../src/session-manager.ts')).personaServiceEligibility((key) => getAppliedPersona(key) !== undefined, (key) => serverConfig()?.personas.some(p => p.key === key) ?? false))
       // As main() installs it right after the configured-persona query
@@ -4529,6 +4530,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           setConflictLatch(undefined)
           _resetInvalidFlagsHold()
           _resetConfiguredPersonaQuery()
+          setDeliveryPersonaLookup(() => undefined)
           _resetRetiredKeyStore()
           installedRetiredKeys = undefined
           _resetOldLifeHolds()

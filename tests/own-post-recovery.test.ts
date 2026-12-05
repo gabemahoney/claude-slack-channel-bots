@@ -446,7 +446,10 @@ describe.each(['strict', 'open'] as const)('%s own-post crash recovery', mode =>
     expect(run.appliedKeys()).toEqual(['bravo'])
     expect(run.since(cp).lifecycle).toEqual([
       { op: 'teardown', key: 'alpha', via: 'apply' },
-      { op: 'template-refresh', key: TEMPLATE_REFRESH_KEY, via: 'apply', refresh: { kind: 'refreshed', path: expect.any(String) } },
+      { op: 'template-refresh', key: TEMPLATE_REFRESH_KEY, via: 'apply', refresh: { kind: 'refreshed', templates: [
+        { name: 'slack-channel-bot-typed', kind: 'refreshed', path: expect.any(String) },
+        { name: 'slack-channel-bot', kind: 'refreshed', path: expect.any(String) },
+      ] } },
     ])
     expect(run.lifecycle.applyTimeline.slice(timeline)).toEqual([
       { op: 'teardown', key: 'alpha', phase: 'start' }, { op: 'teardown', key: 'alpha', phase: 'settled' },

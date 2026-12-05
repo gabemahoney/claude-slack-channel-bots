@@ -199,6 +199,7 @@ import {
   reconcileOrphans,
   retryPendingRowStep,
   setConfiguredPersonaQuery,
+  setDeliveryPersonaLookup,
   setConflictLatch,
   setInvalidFlagsHold,
   setKillFailureAlerts,
@@ -1590,6 +1591,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   // As main installs it, beside the latch: a key counts as
   // configured while it is in the live applied set, so a note on a persona's
   // own row latches it and a key outside the set, or removed from it, does not.
+  setDeliveryPersonaLookup(appliedPersona, appliedConfig)
   setConfiguredPersonaQuery((key) => applied.has(key) && config.personas.some(persona => persona.key === key))
   setPersonaEligibilityQuery((require('../../src/session-manager.ts') as typeof import('../../src/session-manager.ts')).personaServiceEligibility((key) => appliedPersona(key) !== undefined, (key) => applied.has(key) && config.personas.some(persona => persona.key === key)))
   // As main installs it, right after the configured-persona query: any key's own row read live other than pending while the store
@@ -2579,6 +2581,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
       setStuckLaunchEpisodes(undefined)
       _resetPendingRowRule()
       _resetConfiguredPersonaQuery()
+      setDeliveryPersonaLookup(() => undefined)
       _resetRetiredKeyStore()
       removeHoldEndRetry()
       _resetOldLifeHolds()

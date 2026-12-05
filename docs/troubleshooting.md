@@ -26,6 +26,10 @@ The `debug-slack-channel-bots` skill has an entry for every persona log class, e
 
 **A persona is refused, or its named restart prints an Agent Delivery refusal** Add or correct that persona's required `agent_delivery` in the configuration; other personas can run. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-is-refused-or-its-named-restart-prints-an-agent-delivery-refusal).
 
+**A launch fails with `ErrDeliveryMissing`** This non-transient launch failure has name-only diagnostics. Check version compatibility and report the missing launch delivery as a defect. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-launch-fails-with-errdeliverymissing).
+
+**A launch fails with `ErrDeliveryUnsupported`** This non-transient launch failure has name-only diagnostics. Check version compatibility and report the unsupported launch delivery as a defect. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-launch-fails-with-errdeliveryunsupported).
+
 **A persona seems silent after its `model` was set or changed** Correct the name (or remove `model`) in `config.json`, confirm the change, then run `claude-slack-channel-bots clean_restart <bot>` to start the persona fresh. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-seems-silent-after-its-model-was-set-or-changed).
 
 **Acknowledgement reaction missing or stuck** Check that both configured emoji exist in the workspace and the confirmed settings took effect at server start; use `message-delivered` to confirm delivery when Slack reaction calls fail. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-acknowledgement-reaction-missing-or-stuck).
@@ -64,11 +68,9 @@ The `debug-slack-channel-bots` skill has an entry for every persona log class, e
 
 **Session not restarting after crash** Restarts back off from `session_restart_delay`, and after 5 failed launches in a row the persona posts `SpawnCapReached` and automatic restarts stop. Fix the cause, then restart the server (`claude-slack-channel-bots stop && claude-slack-channel-bots start`) to clear the limit. Accepted messages remain queued while the persona cannot receive them. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-session-not-restarting-after-crash).
 
-**A persona is retried after agent-director refuses it**
-The server retries the persona on its own (after 30, 60, 120 and 240 s, then every 300 s) and never counts it toward the restart limit. If agent-director reports its installation disappeared, the persona stays in an unknown state until agent-director reports its state again; no kill or relaunch follows from the outage alone. If it never clears, check that `agent-director version` answers and fix agent-director; no server restart is needed. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-is-retried-after-agent-director-refuses-it).
+**A persona is retried after agent-director refuses it** Retryable refusals wait 30, 60, 120 and 240 s, then 300 s between tries, without counting toward the restart limit. An unavailable installation leaves the persona's state unknown and authorises no kill or relaunch. Check `agent-director version` and repair persistent failures; no server restart is needed, and delivery launch failures use their entries above. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-is-retried-after-agent-director-refuses-it).
 
-**A persona waits on an old instance in its working directory**
-After a removal, rename or path change, or a start whose clean-up could not end an old instance, no persona comes up in that directory until the old instance has ended; the server keeps ending it. If its kill keeps failing, a human follows the "Operator actions" section of agent-director's README. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-waits-on-an-old-instance-in-its-working-directory).
+**A persona waits on an old instance in its working directory** After a removal, rename or path change, or a start whose clean-up could not end an old instance, no persona comes up in that directory until the old instance has ended; the server keeps ending it. If its kill keeps failing, a human follows the "Operator actions" section of agent-director's README. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-waits-on-an-old-instance-in-its-working-directory).
 
 **Bot alive but silently unresponsive (MCP disconnected)** Accepted messages remain queued. For an uncovered instance the health check normally reconnects it within 3–5 minutes; covered instances with a matching client and agent-director 0.19.0 or later reconnect by conditional pause and resume. Unsupported clients ask a human to restart the persona. For an uncovered instance with `session_restart_delay` set to `0`, a *Not connected* notice reports the disconnection. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-bot-alive-but-silently-unresponsive-mcp-disconnected).
 
@@ -84,25 +86,19 @@ Covered reconnect handles a missing or never-written current transcript by bring
 
 **Reading the start summary** Each start logs one `[slack] startupSessionManager: complete — …` line counting its personas by outcome. `not reconnected` includes disabled reconnect attempts, which count as neither launch success, failure nor `retrying`. `latched`, `retrying`, `waiting on a live-row sequence`, `held on invalid flags` and `fresh as retired keys` are not failures. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-reading-the-start-summary).
 
-**Delivery notices or delivery diagnostic lines**
-For *Message not saved* or [`queue-unwritable`](../skills/debug-slack-channel-bots/SKILL.md#queue-unwritable), fix storage; for *Delivery stuck* or *Message not taken in*, follow the notice's remedy; for *Messages waiting*, resolve the persona's state; for *Queue record unreadable*, preserve its file and ask the senders to resend. Accepted messages stay queued in order unless an operator abandons the head; *Message not delivered* reports that action. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-notices-or-delivery-diagnostic-lines).
+**Delivery notices or delivery diagnostic lines** For *Message not saved* or [`queue-unwritable`](../skills/debug-slack-channel-bots/SKILL.md#queue-unwritable), fix storage; for *Delivery stuck* or *Message not taken in*, follow the notice's remedy; for *Messages waiting*, resolve the persona's state; for *Queue record unreadable*, preserve its file and ask the senders to resend. Accepted messages stay queued in order unless an operator abandons the head; *Message not delivered* reports that action. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-notices-or-delivery-diagnostic-lines).
 
-**One stuck message blocks every later message**
-A human checks the bot's terminal and resolves any leftover draft first; if the head cannot be delivered, the operator can stop its delivery while retaining its text and notifying the sender. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-one-stuck-message-blocks-every-later-message).
+**One stuck message blocks every later message** A human checks the bot's terminal and resolves any leftover draft first; if the head cannot be delivered, the operator can stop its delivery while retaining its text and notifying the sender. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-one-stuck-message-blocks-every-later-message).
 
-**A persona on a Mac keeps retyping a long message**
-On a macOS host CSCB types a long message in parts of at most about 880 bytes each. A message queued before an upgrade can keep larger parts; a restart does not split it again.
+**A persona on a Mac keeps retyping a long message** On a macOS host CSCB types a long message in parts of at most about 880 bytes each. A message queued before an upgrade can keep larger parts; a restart does not split it again.
 
 Later messages wait until the bot takes it in or an operator abandons it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-on-a-mac-keeps-retyping-a-long-message).
 
-**A persona posts a *Thread Memory not saved* notice**
-Check the named path's disk, mount and permissions; saving retries on its own and nothing needs resending. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-thread-memory-not-saved-notice).
+**A persona posts a *Thread Memory not saved* notice** Check the named path's disk, mount and permissions; saving retries on its own and nothing needs resending. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-thread-memory-not-saved-notice).
 
-**A persona posts a *Thread Memory unreadable* notice**
-Restore the journal's permissions or storage, or, to start its Thread Memory empty, stop CSCB, move the journal aside and start again. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-thread-memory-unreadable-notice).
+**A persona posts a *Thread Memory unreadable* notice** Restore the journal's permissions or storage, or, to start its Thread Memory empty, stop CSCB, move the journal aside and start again. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-thread-memory-unreadable-notice).
 
-**A persona posts a *Joins lost* notice**
-A new @mention in a thread puts the bot back in it; send each listed message again if it was meant for the bot. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-joins-lost-notice).
+**A persona posts a *Joins lost* notice** A new @mention in a thread puts the bot back in it; send each listed message again if it was meant for the bot. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-joins-lost-notice).
 
 **A persona posts a *Thread Memory changed while stopped* notice**
 Check the threads the bot should be in; a new @mention puts it back in one. Never delete Thread Memory files to clear it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-thread-memory-changed-while-stopped-notice).

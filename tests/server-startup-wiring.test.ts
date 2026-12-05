@@ -9035,3 +9035,25 @@ test('start resolves eligibility before durable recovery and gates input-hold lo
   expect(remaining).toContain('inputHolds.clear(key, loaded.record.revision)')
   expect(remaining).toContain('clearDeliveredInputHold(deliveryQueue!, inputHolds, key)')
 })
+
+
+describe('both Agent Delivery Templates precede Bot bring-up and retain their boot snapshots', () => {
+  test('main awaits the sole paired installer before any Bot connection or bring-up', () => {
+    const at = onlyCallOf('installSlackChannelBotTemplate')
+    expect(SERVER_CODE.slice(at - 6, at)).toBe('await ')
+    expect(at).toBeLessThan(onlyCallOf('createPersonaConnectionManager'))
+    expect(at).toBeLessThan(startResolution(SERVER_CODE).bringUpAt)
+    expect(onlyCallArgs('installSlackChannelBotTemplate')).toEqual([loadedConfigName(SERVER_CODE)])
+  })
+
+  test('step 5 receives both successful boot snapshots and the installed client', () => {
+    const at = onlyCallOf('installSlackChannelBotTemplate')
+    const binding = SERVER_CODE.slice(0, at).match(/const\s+(\w+)\s*=\s*await\s*$/)?.[1]
+    expect(binding).toBeDefined()
+    const lifecycle = onlyCallProps('createPersonaLifecycle')
+    const refresh = objectProperties(lifecycle.get('templateRefresh')!)
+    const installed = objectProperties(refresh.get('installed')!)
+    expect(Object.fromEntries(installed)).toEqual({ busy_send: `${binding}.templates.busy_send.params`, typed: `${binding}.templates.typed.params` })
+    expect(refresh.get('getClient')).toBe('getClient')
+  })
+})

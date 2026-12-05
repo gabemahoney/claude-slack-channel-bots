@@ -7895,7 +7895,7 @@ describe('unavailable retry: the collision ladder\'s second reuse collision, its
     await retryNow(h, key)
 
     expect(h.attempts).toEqual([expect.objectContaining({ key, retry: 1, mode: UNAVAILABLE_RETRY_MODE_FULL, causes: [UNAVAILABLE_RETRY_CAUSE_LOST_RACE] })])
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(key) }, { instance_id: personaInstanceId(key) }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(key), delivery: 'busy_send' }, { instance_id: personaInstanceId(key), delivery: 'busy_send' }])
     // The resume's own pending-only arm follows the lost race's.
     expect(h.triggers).toEqual([{ key, kind: UNAVAILABLE_RETRY_CAUSE_LOST_RACE }, { key, kind: UNAVAILABLE_RETRY_CAUSE_PENDING_ROW }])
     // P was launched: its timer now waits on the launch's pending row (pending-only mode).
