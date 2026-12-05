@@ -1,6 +1,6 @@
 ---
 name: setup-slack-channel-bots
-description: Interactive setup wizard for claude-slack-channel-bots — states or changes the channel mode (strict or open), adds personas one at a time (a Slack app from the manifest, its name and avatar, its credentials file written by a terminal command so tokens never enter the chat, its channels or the channels its app is invited to, its DMs and destination, its entry in config.json), then checks the system prompt, agent-director and legacy hooks and explains how the change takes effect.
+description: Interactive setup wizard for claude-slack-channel-bots — creates and configures persona Slack apps from the manifest with an app configuration token, with manual creation as fallback; states or changes the channel mode (strict or open), adds personas one at a time (name and avatar, credentials files written by terminal commands so bot, app-level, configuration and refresh tokens never enter the chat, channels, DMs and destination, config.json), then checks the system prompt, agent-director and legacy hooks and explains how the change takes effect.
 version: 1.0.0
 license: MIT
 user-invocable: true
@@ -27,24 +27,32 @@ is the authority. This skill links to its sections instead of repeating them.
   `stop`, `clean_restart`, or `bun server.ts`).
 - NEVER modify the package's source files.
 - NEVER ask the operator to paste, type or show a token in the chat. Tokens go
-  only into the [Credentials command](#credentials-command), which the
-  operator runs in their own terminal. If the operator offers a token in the
+  only into the operator's terminal commands: the [Credentials command](#credentials-command)
+  for bot and app-level tokens, or step 5.2 for the configuration token and
+  refresh token. If the operator offers a token in the
   chat anyway, don't use it, repeat it or check it: tell them to regenerate
   the token in Slack, because a token posted in the chat is already in the
-  session transcript, and to put the new one into the credentials command.
-- NEVER read, print, copy or `cat` a credentials file. Check only that it
+  session transcript, and to put the new one into the appropriate terminal command.
+- NEVER read, print, copy or `cat` a persona's credentials file. Check only that it
   exists and its mode (`ls -lL`).
 - NEVER run the credentials command through the Bash tool. The operator runs it.
+- The same rule covers step 5.2's configuration-token command. Only an API
+  process may load those two token files internally; never display their
+  contents with Read, `cat`, tracing or logs, or place a token in command
+  arguments. Suppress raw API responses (creation returns app secrets too);
+  report only success, app IDs and checked error codes, never tokens or secrets.
 - NEVER write `config.json.pending`, `config.json.apply` or
   `config.json.last-applied`. The one exception: rename `config.json.pending`
   to `config.json.apply` when, and only when, the operator explicitly directs
   you to.
 - Apart from that rename, write only `config.json` and the optional
-  system-prompt file, both in the state directory.
+  system-prompt file, both in the state directory, plus the two configuration-token
+  files when saving a rotated pair as step 5.2 directs.
 - `config.json` holds settings and paths; actual tokens belong only in
-  credentials files. If an actual token was pasted into the configuration,
+  private token files. If an actual token was pasted into the configuration,
   don't display it; tell the operator to remove it and use the terminal-only
-  [Credentials command](#credentials-command).
+  [Credentials command](#credentials-command) for persona tokens or step 5.2's
+  command for configuration and refresh tokens.
 - Preserve configured persona names and full structured configured paths in
   Slack and logs, safely quoted and escaped, even when token-shaped: an
   `xoxb-` or `xapp-` prefix alone does not make these fields credentials.
@@ -188,26 +196,91 @@ served, check every pair of names this way before writing any entry.
 
 #### 5.2 Slack app: create, name, avatar, install
 
-Create one Slack app for this persona from the shipped manifest,
-`<package-root>/slack-app-manifest.yml`:
+**Recommended: let the coding agent create and configure the app.** At
+[Your Apps](https://api.slack.com/apps), below the app list, the operator
+chooses **Your App Configuration Tokens** → **Generate Token** for the workspace.
+Slack's [Configuration tokens](https://docs.slack.dev/authentication/tokens/#configuration-tokens)
+are tied to one user and workspace, not one app, and are used solely with
+the App Manifest APIs. They can create, update, delete, export and validate
+apps, including deleting any of that user's apps in the workspace; see
+[Configuring apps with app manifests](https://docs.slack.dev/app-manifests/configuring-apps-with-app-manifests/).
+The token expires 12 hours after generation; Slack issues a refresh token too.
 
-1. Before pasting, offer to set the app's name (`display_information.name`)
-   and its bot's display name (`features.bot_user.display_name`) to the
-   persona's Slack name. If the operator wants that, read the shipped manifest
-   and show them the edited manifest text in the chat for them to paste; don't
-   write a file. Both names can also be changed later in the app's settings.
-2. At [https://api.slack.com/apps](https://api.slack.com/apps): **Create New
-   App** → **From a manifest** → pick the workspace → switch to **YAML** →
-   paste the manifest → create.
-3. Upload the persona's avatar under **Basic Information** → **Display
+Give the operator this **bash** command to run in their own terminal, never
+through your tools. It writes both files with mode 600, without echoing inputs.
+Use separate file pairs for different workspaces; agree their paths first.
+
+```bash
+(
+  set +x
+  set +a
+  umask 077
+  token_dir="$HOME/.config/claude-slack-channel-bots"
+  mkdir -p -- "$token_dir" || exit 1
+  config_tmp=$(mktemp "$token_dir/.config-token.XXXXXX") || exit 1
+  refresh_tmp=$(mktemp "$token_dir/.config-refresh.XXXXXX") || { rm -f -- "$config_tmp"; exit 1; }
+  trap 'rm -f -- "$config_tmp" "$refresh_tmp"' EXIT
+  IFS= read -rs -p 'App configuration token (not shown): ' config_token && printf '\n' && [ -n "$config_token" ] || exit 1
+  IFS= read -rs -p 'Refresh token (not shown): ' refresh_token && printf '\n' && [ -n "$refresh_token" ] || exit 1
+  printf '%s\n' "$config_token" > "$config_tmp" &&
+    printf '%s\n' "$refresh_token" > "$refresh_tmp" &&
+    chmod 600 "$config_tmp" "$refresh_tmp" &&
+    mv -f -- "$refresh_tmp" "$token_dir/slack_config_refresh_token" &&
+    mv -f -- "$config_tmp" "$token_dir/slack_config_token"
+)
+```
+
+After the operator confirms the files are ready, use a process that reads
+them internally without returning their contents to the conversation.
+Parse `<package-root>/slack-app-manifest.yml`, set `display_information.name`
+and `features.bot_user.display_name` to the persona's name, serialize to JSON,
+then call [`apps.manifest.create`](https://docs.slack.dev/reference/methods/apps.manifest.create/)
+with the configuration token and the JSON string as `manifest`. Do not paste
+the manifest into the chat for the operator to paste. Use Slack's
+[manifest field limits](https://docs.slack.dev/reference/app-manifest/) for the
+Slack names; if Slack rejects one, agree a Slack display name without changing
+the persona's configured identity. Retain the returned `app_id` for the operator.
+Do not retry a create with an unknown outcome: have the operator check Your Apps first.
+
+On `token_expired`, call
+[`tooling.tokens.rotate`](https://docs.slack.dev/reference/methods/tooling.tokens.rotate/)
+with the saved refresh token as the form-encoded `refresh_token` argument.
+Save the returned `token` and `refresh_token` to the same files, mode 600,
+using temporary files and renames, before retrying the refused call once.
+Stop if saving either fails; request a fresh pair through the terminal command
+if rotation fails. Never print the response. Slack recommends refreshing before
+expiry; don't claim that rotation invalidates the previous refresh token.
+CSCB's server never reads these setup-only files; no token goes into
+`config.json`, a ticket or a chat.
+
+**Manual fallback:** if the operator has no configuration token or prefers
+manual creation, read the shipped manifest, then guide them through **Create New
+App** → **From a manifest** at [Your Apps](https://api.slack.com/apps), choose the
+workspace, select **YAML** and paste the file's contents. Set the same two name
+fields in the manifest editor before creating it. They can open the shipped file
+locally; you don't need to paste it into the chat.
+
+**Operator steps after either path:**
+
+1. Upload the persona's avatar under **Basic Information** → **Display
    Information** (app icon).
-4. **OAuth & Permissions** → **Install to Workspace**. The **Bot User OAuth
+2. **OAuth & Permissions** → **Install to Workspace**. The **Bot User OAuth
    Token** (starts with `xoxb-`) is on that page after the install.
-5. **Basic Information** → **App-Level Tokens** → **Generate Token and
+3. **Basic Information** → **App-Level Tokens** → **Generate Token and
    Scopes**, with the `connections:write` scope. That app-level token starts
    with `xapp-`.
+4. Invite the app to its channels in Slack as step 5.5 directs.
 
-Tell the operator where both tokens are. Don't ask for them: they go into the
+These remain manual in this wizard: Slack documents the
+[icon settings](https://docs.slack.dev/surfaces/app-home/#using-the-about-tab),
+[token generation and installation](https://docs.slack.dev/tools/bolt-python/creating-an-app/#tokens-and-installing-apps),
+and [channel invitations](https://docs.slack.dev/app-management/quickstart-app-settings/).
+Slack also documents [`apps.icon.set`](https://docs.slack.dev/reference/methods/apps.icon.set/)
+with a user token and [`conversations.invite`](https://docs.slack.dev/reference/methods/conversations.invite/)
+with bot/user scopes; this wizard doesn't request those additional credentials
+or scopes. The configuration-token path above is limited to manifests.
+
+Tell the operator where the bot and app-level tokens are. Don't ask for them: they go into the
 terminal command in 5.10.
 
 **Reusing an existing app** for this persona: collect all missing scopes and
@@ -253,8 +326,9 @@ Once the persona is applied and running, follow the debug skill's
 read the authenticated installation IDs, inspect that exact app, record each
 subscription as `verified`, `missing` or `unknown` and reinstall as `complete`,
 `incomplete` or `unknown`, then read back both states. This local interface
-needs no new runtime credentials; tokens still go only into 5.10's terminal
-command. Keep uninspectable setup `unknown`; a successful scan, silence or
+needs no new runtime credentials; bot and app-level tokens go only into 5.10's
+terminal command, while configuration and refresh tokens use 5.2's terminal
+command. None goes into chat. Keep uninspectable setup `unknown`; a successful scan, silence or
 one observed event does not verify it.
 
 #### 5.3 Credentials file path
@@ -707,8 +781,23 @@ Later ordinary restarts need no further reinstall.
    shipped manifest over the app's own; see the
    [do-not-paste warning](../debug-slack-channel-bots/SKILL.md#the-message-archive-shows-channel-ids-re-install-each-app-to-gain-channelsread-and-groupsread).
    Include any other missing scopes identified in step 5.2 before reinstalling.
+   **Recommended:** use step 5.2's configuration-token files and secrecy rules
+   to call [`apps.manifest.export`](https://docs.slack.dev/reference/methods/apps.manifest.export/)
+   with this app's `app_id`. Merge all missing scopes and events into that
+   returned manifest. Set missing or disabled `settings.interactivity.is_enabled`
+   and `settings.socket_mode_enabled` to `true` (see Slack's
+   [settings reference](https://docs.slack.dev/reference/app-manifest/#settings)).
+   Preserve all other exported settings, and call
+   [`apps.manifest.update`](https://docs.slack.dev/reference/methods/apps.manifest.update/)
+   with the same `app_id` and the complete edited manifest as a JSON string.
+   Slack replaces the previous configuration; never send only the changes or
+   substitute the shipped manifest for the export. Rotate on `token_expired`
+   as in 5.2. Without a configuration token, make the same additions by hand
+   in the settings above or the app's **App Manifest** editor.
 2. Under **OAuth & Permissions**, choose **Reinstall to Workspace** once and
-   complete it. Thread following requires no separate scope or reinstall.
+   complete it yourself: the reinstall stays manual. Slack explains
+   [when changed scopes require reinstallation](https://docs.slack.dev/tools/node-slack-sdk/tutorials/local-development/).
+   Thread following requires no separate scope or reinstall.
 3. Once the persona is applied and running, follow the debug skill's
    [Membership setup record and readback](../debug-slack-channel-bots/SKILL.md#membership-setup-record-and-readback):
    read the authenticated installation IDs, inspect that exact app/workspace,
@@ -718,8 +807,9 @@ Later ordinary restarts need no further reinstall.
    does not count. Leave anything uninspectable `unknown`; a successful scan,
    silence or one observed event never verifies setup.
 
-The local record needs no new runtime credentials. Tokens go only into
-5.10's terminal [Credentials command](#credentials-command), never the chat.
+The local record needs no new runtime credentials. Bot and app-level tokens go only into
+5.10's terminal [Credentials command](#credentials-command); configuration and
+refresh tokens use 5.2's terminal command. None goes into chat.
 
 ---
 

@@ -6,6 +6,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- The setup wizard now recommends creating and configuring each persona's Slack app with an app configuration token and the manifest APIs, and exporting/updating existing apps before a manual reinstall. Manual app creation remains available. The docs explain token powers, the 12-hour lifetime and refresh, and terminal-only private token files; no token goes into chat. See the [Slack app setup](skills/setup-slack-channel-bots/SKILL.md#52-slack-app-create-name-avatar-install) (b.m8j).
+
 ---
 
 ## 0.19.3 (2026-12-05)

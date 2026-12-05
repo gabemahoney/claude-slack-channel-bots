@@ -258,7 +258,10 @@ personas. CSCB launches one agent-director instance per persona, named
 service=cscb` lists them once the server is running.
 
 - To add or change personas, run the setup wizard
-  (`/setup-slack-channel-bots`).
+  (`/setup-slack-channel-bots`). It can create and configure each persona's
+  Slack app from the manifest with an app configuration token, with manual
+  creation as fallback. Configuration and refresh tokens go only into the
+  wizard's no-echo terminal command, never into the chat.
 - If a persona still does not come up after the server starts, the
   cause is in the server log, not in the agent-director install. Use
   the `debug-slack-channel-bots` skill.
