@@ -224,6 +224,7 @@ import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, writtenFile } from './test-h
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { isProcessStopped } from './test-helpers/descendant-exit.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { textHash } from './integration/fixtures/stub-submission-audit.ts'
 import { _assignFixture, configBytes, fixtureThreadHybridSince, makeSharedAuthority, readSharedState } from './test-helpers/shared-channels.ts'
 
 import { AD_ERROR_CLASS_CONFIG, AD_ERROR_CLASS_CONFLICT, AD_ERROR_CLASS_UNAVAILABLE, AD_ERROR_CLASS_UNCLASSIFIED, AD_ERROR_CLASS_UNUSABLE_NAME, classifyAdError, LAUNCH_TIMEOUT_FORM_TMUX_UNRESPONSIVE, launchTimeoutFormOf } from '../src/ad-error-class.ts'
@@ -6365,6 +6366,71 @@ esac`], { encoding: 'utf8', timeout: 1000, env: hostSafeChildEnv(root, { tools: 
     expect(result.stdout).toContain('PASS: test-29 control cursor and hook/EXIT evidence with live descendants')
     assertNoLeak({ stdout: result.stdout, stderr: result.stderr })
   })
+})
+
+test.each(['displayed-states', 'covered', 'report-due', 'refire'])('stub keeps timed-out key bytes in %s reads', branch => {
+  const root = mkdtempSync(join(tmpdir(), 'stub-keys-'))
+  try {
+    const home = join(root, 'home'), work = join(root, 'work'), stub = join(root, 'claude')
+    mkdirSync(home); mkdirSync(work)
+    copyFileSync(join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), stub)
+    writeFileSync(join(root, 'stub-claude-modes'), `${branch === 'displayed-states' ? branch : 'at-once'}\t${work}\n`)
+    if (branch === 'report-due') writeFileSync(join(root, 'stub-claude-report-delays'), `60\t${work}\n`)
+    const hook = [{ hooks: [{ type: 'command', command: '/bin/true' }] }]
+    const settings = { hooks: {
+      UserPromptSubmit: hook, Stop: hook, PermissionRequest: hook,
+      ...(branch === 'covered' ? { FileChanged: hook } : {}),
+      ...(branch === 'refire' ? { SessionStart: hook } : {}),
+    } }
+    writeFileSync(join(root, 'stub-claude-audit-submissions'), '')
+    // BASH_ENV affects only this isolated child. Keep the actual builtin's
+    // assigned byte, but return SIGALRM's status deterministically. Also prove
+    // an empty timeout still retries. No scheduling race or TUI read is used.
+    const shim = join(root, 'read-shim.sh')
+    writeFileSync(shim, `empty_timeout=0
+read() {
+    if [[ "\${1:-}" == -r && "\${2:-}" == -N && "\${3:-}" == 1 && "\${4:-}" == -t ]]; then
+        local branch=covered rc
+        if (( REPORT_DUE_MS > 0 )); then branch=report-due
+        elif (( REFIRE_ON )); then branch=refire
+        elif [[ "$MODE" == "$MODE_DISPLAYED_STATES" ]]; then branch=displayed-states; fi
+        if (( ! empty_timeout )); then
+            empty_timeout=1
+            : > "$INPUT_CONSUMED_RECORD"
+            printf 'empty:%s\\n' "$branch" >> "$STUB_DIR/injected"
+            return 142
+        fi
+        builtin read "$@"; rc=$?
+        if (( rc == 0 )); then
+            printf 'byte:%s\\n' "$branch" >> "$STUB_DIR/injected"
+            return 142
+        fi
+        return "$rc"
+    fi
+    builtin read "$@"
+}
+`)
+    const session = 'fixture-key-timeout'
+    const result = spawnSync('/bin/bash', [stub, '--resume', session, '--settings', JSON.stringify(settings)], {
+      cwd: work, input: 'x\r', encoding: 'utf8', timeout: 10000,
+      env: hostSafeChildEnv(home, { tools: ['jq', 'sed', 'mkdir', 'flock', 'rm', 'date', 'sha256sum'], extras: {
+        BASH_ENV: shim, TMPDIR: root, AGENT_DIRECTOR_INSTANCE_ID: 'fixture-key-timeout',
+      } }),
+    })
+    expect(result.error).toBeUndefined()
+    expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' })
+    expect(readFileSync(join(root, 'injected'), 'utf8')).toBe(`empty:${branch}\nbyte:${branch}\nbyte:${branch}\n`)
+    expect(readFileSync(join(root, `stub-claude-input-consumed.${result.pid}`), 'utf8')).toBe('consumed\nconsumed\n')
+    // Before SessionStart, consumption is the observable contract; reported
+    // modes additionally prove both the character and Enter reached handle_key.
+    if (branch !== 'report-due') {
+      const records = readFileSync(join(root, `stub-claude-hooks.${session}.jsonl`), 'utf8')
+        .trim().split('\n').map(line => JSON.parse(line))
+      expect(records.filter(row => row.command === 'submitted').map(row => row.text_hash)).toEqual([textHash('x')])
+    } else {
+      expect(existsSync(join(root, `stub-claude-hooks.${session}.jsonl`))).toBe(false)
+    }
+  } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
 // No AD, tmux, MCP or live worker: the fixture's own hook/read-loop bytes run

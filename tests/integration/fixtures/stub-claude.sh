@@ -1064,7 +1064,8 @@ while :; do
         IFS= read -r -N 1 -t "${wait_s}" key
         rc=$?
         if (( rc > 128 )); then
-            continue
+            [[ -n "${key}" ]] || continue
+            rc=0
         fi
     elif (( REFIRE_ON )); then
         now_ms
@@ -1080,17 +1081,24 @@ while :; do
         IFS= read -r -N 1 -t "${wait_s}" key
         rc=$?
         if (( rc > 128 )); then
-            continue
+            [[ -n "${key}" ]] || continue
+            rc=0
         fi
     elif [[ "${MODE}" == "${MODE_DISPLAYED_STATES}" ]]; then
         display_controls
         IFS= read -r -N 1 -t 0.1 key
         rc=$?
-        (( rc > 128 )) && continue
+        if (( rc > 128 )); then
+            [[ -n "${key}" ]] || continue
+            rc=0
+        fi
     elif (( COVERED )); then
         IFS= read -r -N 1 -t 0.1 key
         rc=$?
-        (( rc > 128 )) && continue
+        if (( rc > 128 )); then
+            [[ -n "${key}" ]] || continue
+            rc=0
+        fi
     else
         IFS= read -r -N 1 key
         rc=$?
