@@ -1,9 +1,35 @@
-import { readFileSync } from 'node:fs'
+import { readFileSync, readlinkSync } from 'node:fs'
 
 // The CLI harness and its cleanup have separate 2 s and 1 s bounds, leaving
 // room for this wait within Bun's default 5 s test timeout.
 const DEFAULT_TIMEOUT_MS = 1_000
 const POLL_INTERVAL_MS = 10
+let procMatchesPidNamespace: boolean | undefined
+
+function processState(stat: string): string {
+  // Command names can contain ') '; the final delimiter precedes the state.
+  return /^\) ([A-Za-z]) /.exec(stat.slice(stat.lastIndexOf(') ')))?.[1] ?? 'unknown'
+}
+
+/** Accept only a missing process or a killed process awaiting reaping. */
+export function isProcessStopped(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+  } catch (error) {
+    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ESRCH') return true
+    throw error
+  }
+  // Check kill first, and never read a foreign PID from a host-mounted /proc.
+  procMatchesPidNamespace ??= readlinkSync('/proc/self') === String(process.pid)
+  if (!procMatchesPidNamespace) return false
+  try {
+    return processState(readFileSync(`/proc/${pid}/stat`, 'utf8')) === 'Z'
+  } catch (error) {
+    // Disappearance here needs a fresh ESRCH observation on the next poll.
+    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') return false
+    throw error
+  }
+}
 
 export interface DescendantExitOptions {
   readStat?: (path: string) => string
@@ -38,7 +64,7 @@ export async function expectDescendantsStopped(pids: readonly number[], options:
       }
       // The command name may contain ') '; use its last delimiter and expose
       // only a single state letter, never raw stat content or error text.
-      const state = /^\) ([A-Za-z]) /.exec(stat.slice(stat.lastIndexOf(') ')))?.[1] ?? 'unknown'
+      const state = processState(stat)
       // A killed orphan can remain a zombie until the container's init reaps it.
       if (state !== 'Z') survivors.push(`PID ${pid} state ${state}`)
     }

@@ -222,6 +222,7 @@ import type { PersonaConfigInput } from '../src/config.ts'
 import { createSharedChannelAuthority } from '../src/shared-channels.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, writtenFile } from './test-helpers/credentials.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
+import { isProcessStopped } from './test-helpers/descendant-exit.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { _assignFixture, configBytes, fixtureThreadHybridSince, makeSharedAuthority, readSharedState } from './test-helpers/shared-channels.ts'
 
@@ -6251,10 +6252,10 @@ ${isPermission ? `        if gate:
     expect(result.stdout).toContain('PASS: actual shared-mode setup finds bash')
   })
 
-  // The production deadline is 4 s. Allow another 1.5 s for the observing
-  // spawn timeout and 1.5 s for Bun/host overhead; no native processes run.
+  // The production deadline is 4 s. Allow 2 s to observe collector death
+  // and another 1 s for Bun/host overhead; no native processes run.
   const DIAGNOSTIC_CONTROL_TIMEOUT_MS = 7000
-  test.each([script, permissionScript])('%s triggered hook kills a stuck collector within its four-second bound and preserves failure', (script) => {
+  test.each([script, permissionScript])('%s triggered hook kills a stuck collector within its four-second bound and preserves failure', async (script) => {
     const isPermission = script === permissionScript
     const activeHook = isPermission ? permissionEntry.match(/^permission_failure_diagnostic\(\) \{\n[\s\S]*?^\}/m)![0] : hook
     writeFileSync(join(root, 'ci-image'), '')
@@ -6277,7 +6278,13 @@ exit 37`], {
     expect(result.stdout).toContain('original-failure\n')
     const pid = Number((result.stdout + result.stderr).match(/collector-pid=(\d+)/)?.[1])
     expect(pid).toBeGreaterThan(0)
-    expect(() => process.kill(pid, 0)).toThrow()
+    const deadline = performance.now() + 2000
+    let stopped = isProcessStopped(pid)
+    while (!stopped && performance.now() < deadline) {
+      await Bun.sleep(Math.min(10, Math.max(0, deadline - performance.now())))
+      stopped = isProcessStopped(pid)
+    }
+    expect(stopped).toBe(true)
     assertNoLeak({ stdout: result.stdout, stderr: result.stderr })
   }, DIAGNOSTIC_CONTROL_TIMEOUT_MS)
 
