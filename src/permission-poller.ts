@@ -697,7 +697,8 @@ export const PROMPT_TOOL_NAME_MAX = 200
 
 /**
  * The most of a tool input's JSON a prompt shows: the summary of a tool other
- * than Bash, Edit and Write, or of one of those without its usual field.
+ * than Bash, Edit, Write, apply_patch and write_stdin, or of one of those
+ * without its usual field.
  */
 export const PROMPT_JSON_SUMMARY_MAX = 500
 
@@ -743,7 +744,8 @@ function promptSectionText(toolName: string, content: string, max: number): stri
 /**
  * Construct the Block Kit blocks for a permission prompt: a section naming
  * the tool with a summary of its input, then the Allow and Deny buttons. The
- * summary is Bash's `command`, Edit's or Write's `file_path`, else the input's
+ * summary is Bash's or apply_patch's `command`, write_stdin's `chars`,
+ * Edit's or Write's `file_path`, else the input's
  * JSON (at most `PROMPT_JSON_SUMMARY_MAX` characters of it). A summary too long
  * for Slack's section-text limit is cut with a marker saying how much is shown
  * (`promptSectionText`). The action_id encodes the opaque
@@ -756,7 +758,10 @@ export function buildPermissionBlocks(
   instanceId: string,
   requestToken: string,
 ): unknown[] {
-  const field = toolName === 'Bash' ? 'command' : toolName === 'Edit' || toolName === 'Write' ? 'file_path' : undefined
+  const field = toolName === 'Bash' || toolName === 'apply_patch' ? 'command'
+    : toolName === 'write_stdin' ? 'chars'
+    : toolName === 'Edit' || toolName === 'Write' ? 'file_path'
+    : undefined
   const value = field === undefined ? undefined : toolInput[field]
   const section = value !== undefined && value !== null
     ? promptSectionText(toolName, String(value), Number.POSITIVE_INFINITY)

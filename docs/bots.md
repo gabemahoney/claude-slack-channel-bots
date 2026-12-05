@@ -70,7 +70,7 @@ When a persona's Agent requires tool approval, agent-director holds the request 
 3. A request that falls back to the tmux pane gets a notice without Slack buttons. Read the pane and follow that recovery reference; CSCB does not answer it automatically.
 4. If a prompt closes without a Slack click, the next check replaces the buttons with "⏱ *Permission* — Timed out", "🪦 *Permission* — Session ended", "*Permission* — Allowed", "*Permission* — Denied by operator", or "*Permission* — Denied (closed)" when the reason is unknown.
 
-The prompt names the tool and shows its input: Bash's command, Edit's or Write's file path, or for any other tool the input as JSON, up to 500 characters. An input too long for Slack's 3000-character limit on a message section is cut to fit and followed by `… (truncated, <shown> of <total> chars shown)`; the rest is not shown in Slack.
+The prompt names the tool and shows its input: Bash's command, `apply_patch`'s `command` (the patch), `write_stdin`'s `chars` (terminal input), or Edit's or Write's file path. For any other tool, or when that field is missing or `null`, it shows the input as JSON, up to 500 characters. An input too long for Slack's 3000-character limit on a message section is cut to fit and followed by `… (truncated, <shown> of <total> chars shown)`; the rest is not shown in Slack.
 
 While a persona is not up (broken or retrying), its instance keeps running but its permission prompts are not posted and its already-posted prompts are left as they are. They appear, or get their verdict, on the first poll after the persona comes up.
 

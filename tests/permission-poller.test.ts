@@ -910,6 +910,48 @@ function expectCut(text: string, tool: string, content: string): number {
 }
 
 describe('the prompt\'s section stays within Slack\'s section-text limit, with a marker when cut', () => {
+  test.each([
+    ['apply_patch', 'command', '*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch'],
+    ['write_stdin', 'chars', 'hello\n'],
+    ['write_stdin', 'chars', ''],
+  ])('%s shows its short %s verbatim', (tool, field, value) => {
+    expect(sectionText(buildPermissionBlocks(tool, { [field]: value }, INSTANCE_A, TOKEN_A)))
+      .toBe(`🤖🛠️ *${tool}*\n\`${value}\``)
+  })
+
+  test.each([
+    ['apply_patch', 'command'],
+    ['write_stdin', 'chars'],
+  ])('%s cuts oversized %s with the shared marker at the section limit', (tool, field) => {
+    const value = '😀'.repeat(5_000)
+    const text = sectionText(buildPermissionBlocks(tool, { [field]: value }, INSTANCE_A, TOKEN_A))
+    const shown = expectCut(text, tool, value)
+    expect(shown).toBeGreaterThan(PROMPT_JSON_SUMMARY_MAX)
+    const widestMarker = ` … (truncated, ${value.length} of ${value.length} chars shown)`
+    expect(text.length).toBeGreaterThan(SLACK_SECTION_TEXT_MAX - widestMarker.length)
+    expect(LONE_SURROGATE.test(text)).toBe(false)
+  })
+
+  test.each<[string, Record<string, unknown>]>([
+    ['apply_patch', { description: 'patch' }],
+    ['apply_patch', { command: null }],
+    ['write_stdin', { session_id: 42 }],
+    ['write_stdin', { chars: null }],
+    ['mcp__example__run', { command: 'ls /tmp', chars: 'hello' }],
+  ])('%s keeps the JSON summary when no dedicated value applies: %j', (tool, input) => {
+    expect(sectionText(buildPermissionBlocks(tool, input, INSTANCE_A, TOKEN_A)))
+      .toBe(`🤖🛠️ *${tool}*\n\`${JSON.stringify(input)}\``)
+  })
+
+  test.each<[string, Record<string, unknown>]>([
+    ['apply_patch', { description: 'y'.repeat(5_000) }],
+    ['write_stdin', { chars: null, description: 'y'.repeat(5_000) }],
+    ['mcp__example__run', { command: 'y'.repeat(5_000) }],
+  ])('%s retains the JSON summary cap for fallback input', (tool, input) => {
+    expect(expectCut(sectionText(buildPermissionBlocks(tool, input, INSTANCE_A, TOKEN_A)), tool, JSON.stringify(input)))
+      .toBe(PROMPT_JSON_SUMMARY_MAX)
+  })
+
   test('a short input is shown whole with no marker: Bash\'s command, or the JSON of another tool\'s input', () => {
     expect(sectionText(buildPermissionBlocks('Bash', { command: 'ls /tmp' }, INSTANCE_A, TOKEN_A))).toBe('🤖🛠️ *Bash*\n`ls /tmp`')
     expect(sectionText(buildPermissionBlocks('Read', { file_path: '/tmp/a' }, INSTANCE_A, TOKEN_A))).toBe('🤖🛠️ *Read*\n`{"file_path":"/tmp/a"}`')
