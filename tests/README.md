@@ -935,7 +935,13 @@ No real bot, agent-director or tmux runs on the host.
 
 `lib/real-scenario.sh` provides native version checks, persona/Slack stub
 setup, fault installation, MCP drop, waiting/launch helpers and exact receipt
-assertions. Its functional delivery watchdog allows 180 s without exact
+assertions. Direct AD input in Tests 32/34/38 and AI criteria AC23/AC106 uses
+`real_ad_input`: it reissues only a parsed `not_started` refusal with false
+`keys_sent` and zero `bytes_attempted`, after a fresh AD `waiting` read,
+within one 30 s deadline. Other refusals fail with AD's output and no resend.
+Successful calls keep stdout and stderr separate, so redirecting stdout
+retains diagnostics on stderr.
+Its functional delivery watchdog allows 180 s without exact
 receipt progress and 1800 s overall; launch wait is 300 s and compact wait
 120 s. Test 34 starts its boundary wait after queueing messages, then uses
 a separate delivery watchdog. Heavy Test 104 has a 45-minute start-observation

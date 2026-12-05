@@ -9,6 +9,13 @@ import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
 
+async function inputHelper() {
+  const library = await Bun.file(join(import.meta.dir, 'integration/lib/real-scenario.sh')).text()
+  const declaration = library.match(/^real_ad_input\(\) \{[\s\S]*?^\}/m)?.[0]
+  if (!declaration) throw new Error('missing real_ad_input declaration')
+  return ['_scenario_now_ms() { printf "0"; }', 'SCENARIO_POLL_S=0.2', declaration].join('\n')
+}
+
 function assertCrashSocketWait(script: string) {
   const kill = script.indexOf('kill -KILL "${CRASH_PID}"')
   const baseline = script.indexOf('DOWN_SOCKETS="$(case_assert socket-tickets "${SCENARIO_SLACK_RECORD}" "${REAL_LABEL}")"')
@@ -178,8 +185,9 @@ test.each([0, 1])('regression: test-32 records pause proof only after exit statu
     'real_instance() { printf "%s" cscb_order; }',
     'case_assert() { :; }',
     `real_ad() { if [[ "$1" == pause ]]; then return ${status}; fi; printf '%s' '${JSON.stringify(h.live)}'; }`,
+    await inputHelper(),
     script.slice(start, end),
-  ].join('\n')], { env: hostSafeChildEnv(h.root, { tools: ['bash'] }) })
+  ].join('\n')], { env: hostSafeChildEnv(h.root, { tools: ['bash', 'mktemp', 'cat', 'rm', 'jq'], extras: { TMPDIR: h.root } }) })
   expect(result.exitCode).toBe(status)
   expect(existsSync(h.down + '.pause-succeeded')).toBe(status === 0)
 })
@@ -207,12 +215,13 @@ test.each([0, 1])('test-32 receipts one real turn before pause and stops on tran
     'set -euo pipefail', 'SCENARIO_ROOT="$HOME"', 'REAL_KEY=order', 'REAL_LABEL=order',
     'real_instance() { printf "%s" cscb_order; }',
     `real_ad() { if [[ "$1" == get ]]; then printf '%s' '${JSON.stringify(h.live)}'; else printf 'pause\\n' >&2; fi; }`,
+    await inputHelper(),
     'real_wait_launch() { :; }', 'real_fault() { printf "fault\\n" >&2; }',
     'real_dm() { printf "dm\\n" >&2; }', 'real_wait_delivery() { printf "receipts:%s\\n" "$2" >&2; }',
     'real_wait_idle() { printf "idle\\n" >&2; }',
     `case_assert() { printf '%s\\n' "$1" >&2; if [[ "$1" == before-pause-transcript ]]; then return ${verdict}; fi; }`,
     script.slice(start, end),
-  ].join('\n')], { env: hostSafeChildEnv(h.root, { tools: ['bash'] }) })
+  ].join('\n')], { env: hostSafeChildEnv(h.root, { tools: ['bash', 'mktemp', 'cat', 'rm', 'jq'], extras: { TMPDIR: h.root } }) })
   expect(result.exitCode).toBe(verdict)
   const trace = result.stderr.toString().trim().split('\n')
   expect(trace.slice(0, 3)).toEqual(['dm', 'receipts:1', 'idle'])

@@ -212,7 +212,7 @@ AC15_BODY
         TYPED="$(jq -r 'select(.kind=="fixed") | .parts[0]' "${SLACK_STATE_DIR}/queue/${REAL_KEY}.jsonl")"
         # Intentionally type a second exact copy. This is an observed duplicate,
         # not a second accepted item or a Slack dedupe test.
-        real_ad send-keys --instance-id "$(real_instance "${REAL_KEY}")" --text "${TYPED}" >/dev/null
+        real_ad_input send-keys "$(real_instance "${REAL_KEY}")" --text "${TYPED}" >/dev/null
         wait_until 180 'second exact DM copy never reached transcript' case_assert at-least-one-duplicate
         real_wait_idle "${REAL_KEY}"
         real_dm "${REAL_LABEL}" 'How many DMs have you received before this query? Return a JSON object with case "AC106" and messages set to the count you observed.'
@@ -226,7 +226,7 @@ AC15_BODY
         real_dm "${REAL_LABEL}" 'Acknowledge before compact/resume.'
         real_wait_delivery "${REAL_KEY}" 1
         real_wait_idle "${REAL_KEY}"
-        real_ad send-keys --instance-id "$(real_instance "${REAL_KEY}")" --text '/compact' >/dev/null
+        real_ad_input send-keys "$(real_instance "${REAL_KEY}")" --text '/compact' >/dev/null
         real_wait_idle "${REAL_KEY}"
         for stage in compact resume; do
             if [[ "${stage}" == resume ]]; then

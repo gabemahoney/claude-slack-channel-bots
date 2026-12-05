@@ -112,7 +112,7 @@ real_fault resume '*' unknown-untyped 999999
 DOWN_ROW="${SCENARIO_ROOT}/order-down-row.json"
 real_ad get --instance-id "$(real_instance "${REAL_KEY}")" > "${DOWN_ROW}.before-pause"
 case_assert before-pause-transcript "${DOWN_ROW}.before-pause"
-real_ad pause --instance-id "$(real_instance "${REAL_KEY}")" >/dev/null
+real_ad_input pause "$(real_instance "${REAL_KEY}")" >/dev/null
 # set -e prevents this proof from being written if our own pause failed.
 printf '%s\n' "$(real_instance "${REAL_KEY}")" > "${DOWN_ROW}.pause-succeeded"
 real_ad get --instance-id "$(real_instance "${REAL_KEY}")" > "${DOWN_ROW}"

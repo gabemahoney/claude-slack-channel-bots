@@ -46,7 +46,7 @@ for target in ('127.0.0.1','::1'):
 print('recorded: cron listener only on '+address+'; IPv4/IPv6 loopback refused')
 LISTENER
 real_wait_launch "${REAL_KEY}"
-real_ad pause --instance-id "$(real_instance "${REAL_KEY}")" >/dev/null
+real_ad_input pause "$(real_instance "${REAL_KEY}")" >/dev/null
 printf 'scheduled real fire\n' > "${SCENARIO_ROOT}/scheduled.prompt"
 printf '* * * * * %s %s\n' "${SCENARIO_ROOT}/scheduled.prompt" "${REAL_NAME}" > "${SLACK_STATE_DIR}/crontab"
 # Real minute boundaries, no timer injection and no coalescing.

@@ -196,6 +196,47 @@ real_ad() {
     require_scenario_home real_ad
     "${SCENARIO_AD_ROOT}/bin/agent-director.real" "$@"
 }
+# real_ad_input <send-keys|pause> <instance-id> [arguments...]
+# Only an affirmative no-input refusal permits another write. Partial or
+# uncertain input must fail without replay, even when the row is waiting.
+real_ad_input() {
+    local verb="$1" instance="$2" capture row state rc deadline
+    shift 2
+    capture="$(mktemp -d)" || return
+    deadline=$(( $(_scenario_now_ms) + 30000 ))
+    while :; do
+        if real_ad "${verb}" --instance-id "${instance}" "$@" >"${capture}/stdout" 2>"${capture}/stderr"; then
+            cat "${capture}/stdout"
+            cat "${capture}/stderr" >&2
+            rm -r -- "${capture}"
+            return 0
+        else
+            rc=$?
+        fi
+        jq -es 'length == 1 and (.[0].err_details |
+            .outcome == "not_started" and .keys_sent == false and .bytes_attempted == 0)' \
+            "${capture}/stderr" >/dev/null 2>&1 || break
+        while :; do
+            sleep "${SCENARIO_POLL_S}"
+            (( $(_scenario_now_ms) < deadline )) || break 2
+            if ! row="$(real_ad status --instance-id "${instance}" 2>&1)"; then
+                printf '%s\n' "${row}" >&2
+                break 2
+            fi
+            if ! state="$(jq -ers 'if length == 1 and (.[0].state | type) == "string"
+                then .[0].state else error("invalid AD status") end' <<< "${row}" 2>/dev/null)"; then
+                printf '%s\n' "${row}" >&2
+                break 2
+            fi
+            # A slow state read must not authorize input past the deadline.
+            (( $(_scenario_now_ms) < deadline )) || break 2
+            [[ "${state}" == waiting ]] && break
+        done
+    done
+    cat "${capture}/stdout" "${capture}/stderr" >&2
+    rm -r -- "${capture}"
+    return "${rc}"
+}
 real_instance() { bun "${SCENARIO_FIXTURES}/fmk-texts.ts" personaInstanceId "$1"; }
 real_wait_launch() {
     # Persona names need not equal their derived key: match by key alone.

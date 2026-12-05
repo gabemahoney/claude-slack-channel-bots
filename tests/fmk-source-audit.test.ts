@@ -5108,7 +5108,7 @@ describe('test-34 compaction trigger by coverage', () => {
     return block
   }
   const run = (code: string) => spawnSync('/bin/bash', ['--noprofile', '--norc', '-c', `set -euo pipefail\n${code}`, 'control', home], {
-    encoding: 'utf8', timeout: 5000, env: hostSafeChildEnv(home),
+    encoding: 'utf8', timeout: 5000, env: hostSafeChildEnv(home, { extras: { TMPDIR: home } }),
   })
   const phase = (source: string) => {
     const begin = source.indexOf('\nreal_wait_idle "${REAL_KEY}"\n')
@@ -5123,6 +5123,9 @@ real_ad() {
     if [[ "$1" == get ]]; then printf '%s' '${JSON.stringify({ session_id: 'session', ...(coverage === undefined ? {} : { busy_send: coverage }) })}';
     else printf 'ad:%s\\n' "$*" >> "$SCENARIO_ROOT/ad.calls"; fi
 }
+_scenario_now_ms() { printf '0'; }
+SCENARIO_POLL_S=0.2
+${declaration(helpers, 'real_ad_input')}
 _real_session_starts() { printf '1'; }
 real_type_agent_command() { printf 'typed:%s:%s\\n' "$1" "$2"; }
 real_wait_compact() { printf 'proof:%s:%s:%s\\n' "$1" "$2" "$3"; ${proof ? ':' : 'return 1'}; }
@@ -5146,7 +5149,7 @@ ${phase(source)}
     expect(result.stdout).toBe((coverage === 'covered' ? 'typed:alpha:/compact\n' : '') + 'proof:alpha:session:1\n' + afterProof)
     const calls = join(home, 'ad.calls')
     expect(existsSync(calls) ? readFileSync(calls, 'utf8') : '').toBe(coverage === 'covered' ? '' : 'ad:send-keys --instance-id cscb_alpha --text /compact\n')
-    expect(scenario).toContain(`real_ad send-keys --instance-id "$(real_instance "\${REAL_KEY}")" --text '/compact' >/dev/null`)
+    expect(scenario).toContain(`real_ad_input send-keys "$(real_instance "\${REAL_KEY}")" --text '/compact' >/dev/null`)
   })
   test('unknown coverage fails and missing compaction proof admits no DM', () => {
     expect(branch(scenario, 'future').status).not.toBe(0)

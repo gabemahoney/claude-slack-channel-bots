@@ -25,7 +25,7 @@ COMPACT_SESSION="$(jq -er '.session_id | select(type == "string" and length > 0)
 COMPACT_STARTS="$(_real_session_starts "$(real_instance "${REAL_KEY}")" "${COMPACT_SESSION}")"
 case "${COMPACT_COVERAGE}" in
 not_covered)
-real_ad send-keys --instance-id "$(real_instance "${REAL_KEY}")" --text '/compact' >/dev/null
+    real_ad_input send-keys "$(real_instance "${REAL_KEY}")" --text '/compact' >/dev/null
     ;;
 covered)
     real_type_agent_command "${REAL_KEY}" /compact
