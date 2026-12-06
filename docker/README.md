@@ -3141,6 +3141,11 @@ result file and script logs. The merge checks this layout independently of
 the summary and searches every retained shard file for other jobs' canaries.
 A collection replaces its prior local copy so missing files cannot be filled
 from an older export. Scheduler raw container inspection is never read.
+Retained scheduler evidence is mode-normalized because jobsched skips
+setuid, setgid, sticky and world-writable `/out` members; original source
+modes are logged as `SCHED-LANES-EVIDENCE-MODE` lines before copying.
+Hard-linked inputs become independent files; unsafe output, including paths
+deeper than 64 components relative to `/out`, fails collection.
 
 The runner's local Docker mount, namespace, image-ID and name-collision
 checks are adapted to scheduler ownership: package/tests are baked into

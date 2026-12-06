@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import * as ci from '../scripts/ci-run.ts'
@@ -18,6 +18,7 @@ import { scrubDiagnosticText } from './real-agent/ai-failure-diagnostics.ts'
 import { BURST_HOSTS, BURST_ISOLATION, CODEX_MODEL, PARTS, type BurstIsolation } from '../scripts/sched-lanes/settings.ts'
 import { assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
 
 const repo = resolve(import.meta.dir, '..'), modules = { ci, matrix, codex }, sha = 'a'.repeat(40)
 const roots: string[] = []
@@ -422,6 +423,130 @@ describe('contained entries and clean image recipe', () => {
     expect(hasRedaction(file)).toBe(true)
     writeFileSync(file, 'normal output'); expect(hasRedaction(file)).toBe(false)
   })
+})
+
+describe('scheduler evidence collection', () => {
+  function fixture(collector: 'collect_evidence' | 'collect_lane_evidence') {
+    const root = scratch(), source = join(root, collector === 'collect_evidence' ? 'tmp/cscb-real-evidence' : 'test-results')
+    const out = join(root, 'out'), copied = join(out, collector === 'collect_evidence' ? 'cscb-real-evidence' : 'runner/shard-1')
+    mkdirSync(source, { recursive: true }); mkdirSync(out); chmodSync(out, 0o700)
+    const common = readFileSync(join(repo, 'scripts/sched-lanes/template/common.sh'), 'utf8')
+    // Execute the production functions only, without the contained entry's image/setup effects.
+    const start = common.indexOf('\ncollect_evidence() {')
+    expect(start).toBeGreaterThan(0)
+    const run = (before = '') => Bun.spawnSync(['bash', '-u', '-o', 'pipefail', '-c', `${common.slice(start)}\n${before}\n${collector}`], {
+      env: hostSafeChildEnv(root, { tools: ['bash', 'cp', 'mkdir', 'find', 'stat', 'chmod'], extras: { SCHED_LANES_EVIDENCE_TEST_ROOT: root } }),
+      stdout: 'pipe', stderr: 'pipe', timeout: 2000,
+    })
+    return { root, source, out, copied, run }
+  }
+  test('contained setup rejects a test root before workload or collection', () => {
+    const root = scratch(), alternate = join(root, 'alternate')
+    mkdirSync(join(alternate, 'out'), { recursive: true })
+    const result = Bun.spawnSync(['bash', '-u', '-c', 'source "$1"; printf "WORKLOAD RAN\\n"; collect_evidence; collect_lane_evidence', 'entry', join(repo, 'scripts/sched-lanes/template/common.sh')], {
+      env: hostSafeChildEnv(root, { tools: ['bash'], extras: { SCHED_LANES_EVIDENCE_TEST_ROOT: alternate } }),
+      stdout: 'pipe', stderr: 'pipe', timeout: 2000,
+    })
+    expect(result.exitCode).toBe(2)
+    expect(result.stdout.toString()).toBe('SCHED-LANES FAIL: setup: test evidence root is not allowed in contained jobs\n')
+    expect(result.stderr.toString()).toBe('')
+  })
+  for (const collector of ['collect_evidence', 'collect_lane_evidence'] as const) {
+    test(`${collector} retains hard-linked sources as independent regular files`, () => {
+      const { source, copied, run } = fixture(collector), names = ['first.log', 'second.log']
+      writeFileSync(join(source, names[0]!), 'same evidence\n'); chmodSync(join(source, names[0]!), 0o751)
+      linkSync(join(source, names[0]!), join(source, names[1]!))
+      const result = run()
+      expect(result.exitCode).toBe(0)
+      expect(result.stderr.toString()).toBe('')
+      for (const name of names) {
+        expect(statSync(join(source, name)).nlink).toBe(2)
+        expect(lstatSync(join(copied, name)).isFile()).toBe(true)
+        expect(statSync(join(copied, name)).nlink).toBe(1)
+        expect(statSync(join(copied, name)).mode & 0o777).toBe(0o751)
+        expect(readFileSync(join(copied, name), 'utf8')).toBe('same evidence\n')
+      }
+      expect(statSync(join(copied, names[0]!)).ino).not.toBe(statSync(join(copied, names[1]!)).ino)
+    })
+    test(`${collector} rejects a multiply-linked file left in output`, () => {
+      const { root, out, run } = fixture(collector), retained = join(out, 'linked.log')
+      writeFileSync(join(root, 'original.log'), 'kept\n'); linkSync(join(root, 'original.log'), retained)
+      const result = run()
+      expect(result.exitCode).toBe(1)
+      expect(result.stdout.toString()).toContain(`SCHED-LANES FAIL: setup: unsafe /out evidence ${retained}\n`)
+      expect(statSync(retained).nlink).toBe(2)
+    })
+    for (const kind of ['file', 'directory']) {
+      test.each([64, 65])(`${collector} checks ${kind} depth %i relative to /out`, depth => {
+        const { source, copied, run } = fixture(collector), prefix = collector === 'collect_evidence' ? 1 : 2
+        const components = [...Array<string>(depth - prefix - 1).fill('d'), 'leaf']
+        mkdirSync(join(source, ...components.slice(0, -1)), { recursive: true })
+        if (kind === 'file') writeFileSync(join(source, ...components), 'at the boundary\n')
+        else mkdirSync(join(source, ...components))
+        const result = run(), retained = join(copied, ...components)
+        expect(result.exitCode).toBe(depth === 64 ? 0 : 1)
+        expect(result.stderr.toString()).toBe('')
+        if (depth === 65) expect(result.stdout.toString()).toContain(`SCHED-LANES FAIL: setup: unsafe /out evidence ${retained}\n`)
+        expect(existsSync(retained)).toBe(true)
+        if (kind === 'file') expect(readFileSync(retained, 'utf8')).toBe('at the boundary\n')
+      })
+    }
+    test(`${collector} logs original modes and normalizes copied directories and files`, () => {
+      const { root, source, out, copied, run } = fixture(collector), nested = join(source, 'nested dir'), file = join(nested, 'result.log')
+      mkdirSync(nested); writeFileSync(file, 'private evidence contents\n')
+      const executable = join(source, 'executable'); writeFileSync(executable, 'exit 0\n'); chmodSync(executable, 0o777)
+      chmodSync(source, 0o3700); chmodSync(nested, 0o3777); chmodSync(file, 0o7666); chmodSync(out, 0o2770)
+      const logged = [source, nested]
+      if (collector === 'collect_evidence') {
+        const install = join(root, 'tmp/real-agent-install.log'); writeFileSync(install, 'install output\n'); chmodSync(install, 0o666); logged.push(install)
+      }
+      const result = run()
+      expect(result.exitCode).toBe(0)
+      expect(result.stderr.toString()).toBe('')
+      const lines = result.stdout.toString().trim().split('\n')
+      expect(lines).toHaveLength(logged.length)
+      for (const path of logged) {
+        const info = statSync(path)
+        expect(lines).toContain(`SCHED-LANES-EVIDENCE-MODE ${(info.mode & 0o7777).toString(8)} ${info.uid}:${info.gid} ${path}`)
+      }
+      expect(statSync(source).mode & 0o7777).toBe(0o3700)
+      expect(statSync(nested).mode & 0o7777).toBe(0o3777)
+      expect(statSync(file).mode & 0o7777).toBe(0o7666)
+      for (const path of [out, copied, join(copied, 'nested dir'), join(copied, 'nested dir/result.log'), join(copied, 'executable')]) {
+        expect(statSync(path).mode & 0o7022).toBe(0)
+      }
+      expect(statSync(join(copied, 'nested dir/result.log')).mode & 0o777).toBe(0o644)
+      expect(statSync(join(copied, 'executable')).mode & 0o777).toBe(0o755)
+      expect(readFileSync(join(copied, 'nested dir/result.log'), 'utf8')).toBe('private evidence contents\n')
+      if (collector === 'collect_evidence') expect(statSync(join(out, 'real-agent-install.log')).mode & 0o777).toBe(0o644)
+      expect(result.stdout.toString()).not.toContain('private evidence contents')
+    })
+    test.skipIf(!mkfifoAvailable())(`${collector} rejects a copied FIFO (requires mkfifo)`, () => {
+      const { source, copied, run } = fixture(collector)
+      makeFifo(join(source, 'pipe'))
+      const result = run()
+      expect(result.exitCode).toBe(1)
+      expect(result.stdout.toString()).toContain(`SCHED-LANES FAIL: setup: unsafe /out evidence ${join(copied, 'pipe')}\n`)
+      expect(lstatSync(join(copied, 'pipe')).isFIFO()).toBe(true)
+    })
+    test.each([false, true])(`${collector} rejects symlinks without changing their target (dangling=%s)`, dangling => {
+      const { root, source, copied, run } = fixture(collector), target = join(root, 'outside')
+      if (!dangling) { writeFileSync(target, 'unchanged\n'); chmodSync(target, 0o666) }
+      symlinkSync(target, join(source, 'link'))
+      const result = run()
+      expect(result.exitCode).toBe(1)
+      expect(result.stdout.toString()).toContain(`SCHED-LANES FAIL: setup: unsafe /out evidence ${join(copied, 'link')}\n`)
+      expect(lstatSync(join(copied, 'link')).isSymbolicLink()).toBe(true)
+      if (!dangling) expect(statSync(target).mode & 0o777).toBe(0o666)
+    })
+    test(`${collector} rejects a mode still unsafe after normalization`, () => {
+      const { source, copied, run } = fixture(collector)
+      chmodSync(source, 0o3700)
+      const result = run('chmod() { return 0; }')
+      expect(result.exitCode).toBe(1)
+      expect(result.stdout.toString()).toContain(`SCHED-LANES FAIL: setup: unsafe /out evidence ${copied}\n`)
+    })
+  }
 })
 
 describe('clean commit and collab1 operator boundary', () => {

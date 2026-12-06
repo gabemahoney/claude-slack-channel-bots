@@ -2613,6 +2613,11 @@ remaining isolation limits; queue wait does not consume the run timeout.
 
 Leave `CSCB_TEST_DIAGNOSTICS` unset for gate measurements. Retain each lane's
 script list, commit, diagnostic state, actual verdict and run evidence.
+Retained scheduler evidence is mode-normalized because jobsched skips
+setuid, setgid, sticky and world-writable `/out` members; original source
+modes are logged as `SCHED-LANES-EVIDENCE-MODE` lines before copying.
+Hard-linked inputs become independent files; unsafe output, including paths
+deeper than 64 components relative to `/out`, fails collection.
 Every explicit SCRIPT invocation stays `SELECTIVE`, even if it names a whole
 lane or every integration script; a selective PASS has reader exit **3**.
 The caller judges complete combined coverage under its recorded authorization.
