@@ -6,6 +6,11 @@ const DEFAULT_TIMEOUT_MS = 1_000
 const POLL_INTERVAL_MS = 10
 let procMatchesPidNamespace: boolean | undefined
 
+function isProcessGone(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error
+    && (error.code === 'ENOENT' || error.code === 'ESRCH')
+}
+
 function processState(stat: string): string {
   // Command names can contain ') '; the final delimiter precedes the state.
   return /^\) ([A-Za-z]) /.exec(stat.slice(stat.lastIndexOf(') ')))?.[1] ?? 'unknown'
@@ -25,8 +30,8 @@ export function isProcessStopped(pid: number): boolean {
   try {
     return processState(readFileSync(`/proc/${pid}/stat`, 'utf8')) === 'Z'
   } catch (error) {
-    // Disappearance here needs a fresh ESRCH observation on the next poll.
-    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') return false
+    // An open/read reap race needs a fresh kill ESRCH observation on the next poll.
+    if (isProcessGone(error)) return false
     throw error
   }
 }
@@ -58,8 +63,8 @@ export async function expectDescendantsStopped(pids: readonly number[], options:
       try {
         stat = readStat(`/proc/${pid}/stat`)
       } catch (error) {
-        // Read directly so disappearance cannot race an existence probe.
-        if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') continue
+        // Read directly, accepting ENOENT or ESRCH from the open/read reap race.
+        if (isProcessGone(error)) continue
         throw new Error(`Could not read state of descendant PID ${pid}`)
       }
       // The command name may contain ') '; use its last delimiter and expose
