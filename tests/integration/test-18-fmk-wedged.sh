@@ -6,6 +6,27 @@ TEST_NAME="test-18-fmk-wedged"
 # shellcheck source=lib/scenario.sh
 source "$(dirname "$0")/lib/scenario.sh"
 
+# Failure hooks run before scenario scratch deletion. The runner captures this
+# entire stream in test-18-fmk-wedged.sh.log; scheduler entry copies it to /out.
+# Use that existing evidence channel, including the full log rather than a tail.
+t18_retain_failure() {
+    local label path
+    printf '\n--- test-18 reconnect evidence ---\nmatched: %s\nT18_RECONNECT_CALLS: %s\nT18_RECONNECT_OUTCOMES: %s\n' \
+        "${_SCENARIO_RECONNECT_MATCHED:-unavailable}" "${T18_RECONNECT_CALLS:-unavailable}" "${T18_RECONNECT_OUTCOMES:-unavailable}"
+    for label in ad-trail ad-shim ad-shim-ends tmux-shim server; do
+        case "${label}" in
+            ad-trail) path="${SCENARIO_AD_ROOT}/ad-trail.jsonl" ;;
+            ad-shim) path="${SCENARIO_AD_SHIM_LOG}" ;;
+            ad-shim-ends) path="${SCENARIO_AD_SHIM_LOG}.ends" ;;
+            tmux-shim) path="${SCENARIO_TMUX_SHIM_LOG}" ;;
+            server) path="${SLACK_STATE_DIR}/server.log" ;;
+        esac
+        printf '\n--- test-18 full %s: %s ---\n' "${label}" "${path}"
+        if [[ -f "${path}" ]]; then cat -- "${path}"; else printf 'unavailable\n'; fi
+    done
+}
+on_failure t18_retain_failure
+
 # ---------------------------------------------------------------------------
 # Values from the installed package (fixtures/fmk-texts.ts)
 # ---------------------------------------------------------------------------

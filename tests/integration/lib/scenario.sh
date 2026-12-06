@@ -6084,6 +6084,30 @@ _scenario_reconnect_outcomes() {
     ' <<< "$3" 2>/dev/null
 }
 
+# AD Manual input ownership: a manual not_started call attempted no input.
+# The trail has only the error name. Bind CSCB's decoded no-input fact to
+# this persona, operation and result-to-next-key interval, never just an error
+# name. A log timestamp covers a whole millisecond: require that whole interval
+# before the next invocation. Ambiguous/duplicate facts fail closed.
+_scenario_reconnect_proofs() {
+    jq -c --arg rows "$1" --rawfile log "$3" '
+        def stamp: capture("^(?<whole>[^.]+)\\.(?<fraction>[0-9]+)Z$") |
+            ((.whole + "Z" | fromdateiso8601) + (("0." + .fraction) | tonumber));
+        ($rows | split("\n") | map(split("\t")) | map(select(.[3] == "send-keys"))) as $calls |
+        ($log | split("\n") | to_entries | map(. as $line |
+            try (.value | capture("^\\[(?<ts>[^]]+)\\] \\[slack\\] reconnect: .* \\(key=(?<persona>[a-z0-9_]+)\\) outcome=not_started step=(?<step>text|enter) next=read-before-retry(?: state=[a-z_]+)? — no input attempted for this call; read AD before retry$") |
+                . + {line: ($line.key + 1), text: $line.value, at: (.ts | stamp)}) catch empty)) as $proofs |
+        to_entries | map(. as $record | . + {proofs:
+            [ $proofs[] | select(
+                ("cscb_" + .persona) == $record.value.instance_id and
+                .step == (if $record.key == 0 then "text" else "enter" end) and
+                .at >= ($record.value.ts | stamp) and
+                ($record.key + 1) < ($calls | length) and
+                (.at + 0.001) <= ($calls[$record.key + 1][1] | tonumber)
+            ) ]})
+    ' <<< "$2"
+}
+
 # _scenario_assert_reconnect_rows <step> <server-pid> <delay-ms> <rows>:
 # inspect an already-filtered ad_cscb_calls table for one persona/window.
 # AD row guards, text with no_enter, and delayed Enter. Optional fifth arg:
@@ -6141,17 +6165,40 @@ _scenario_assert_reconnect_rows() {
         (( sends == 2 )) || fail "${step}: reconnect has ${sends} key calls, not text then Enter"
     else
         (( sends >= 2 )) || fail "${step}: recovery has no originating text and Enter"
-        local matched
+        local matched checked clause bad log=/dev/null
+        _SCENARIO_RECONNECT_MATCHED=unavailable
         matched="$(_scenario_reconnect_outcomes "${server}" "${rows}" "${outcomes}")" \
             || fail "${step}: recovery lacks exact AD invocation/outcome evidence"
-        jq -e --arg id "${instance}" --argjson n "${sends}" '
-            length == $n and
-            all(.[]; .event == "ad.send_keys.called" and .instance_id == $id and
-                .row_state == "waiting" and .allow_pending == false) and
-            (.[-1].outcome == "ok") and
-            all(.[0:-1][]; .outcome == "ErrTmuxUnresponsive")
-        ' <<< "${matched}" > /dev/null \
-            || fail "${step}: recovery lacks matching waiting/instance/invocation/outcome evidence"
+        _SCENARIO_RECONNECT_MATCHED="${matched}"
+        [[ -z "${SLACK_STATE_DIR:-}" || ! -r "${SLACK_STATE_DIR}/server.log" ]] || log="${SLACK_STATE_DIR}/server.log"
+        checked="$(_scenario_reconnect_proofs "${rows}" "${matched}" "${log}")" \
+            || fail "${step}: recovery clause=prior_refusals: cannot read no-input proof"
+        # Each clause has its own verdict and violating records. Keep every
+        # original guard, including waiting on refused calls and allow_pending.
+        for clause in length event instance_id row_state allow_pending final_ok prior_refusals; do
+            bad="$(jq -c --arg clause "${clause}" --arg id "${instance}" --argjson n "${sends}" '
+                . as $all |
+                if $clause == "length" then
+                    (if length == $n then [] else . + [{key: null, value: {outcome: "record count \(length), expected \($n)"}}] end)
+                elif $clause == "event" then map(select(.value.event != "ad.send_keys.called"))
+                elif $clause == "instance_id" then map(select(.value.instance_id != $id))
+                elif $clause == "row_state" then map(select(.value.row_state != "waiting"))
+                elif $clause == "allow_pending" then map(select(.value.allow_pending != false))
+                elif $clause == "final_ok" then [.[-1] | select(.value.outcome != "ok")]
+                else .[0:-1] | map(select(.value.outcome != "ErrTmuxUnresponsive" and
+                    (.value.outcome != "ErrSubmissionUnconfirmed" or (.proofs | length) != 1 or
+                     (.proofs[0].line as $line | [$all[] | .proofs[] | select(.line == $line)] | length) != 1)))
+                end |
+                map({index: .key, caller_pid: .value.caller_pid, ts: .value.ts,
+                    outcome: .value.outcome, row_state: .value.row_state})
+            ' <<< "${checked}")" || fail "${step}: recovery clause=${clause}: cannot evaluate records"
+            if [[ "${bad}" != '[]' ]]; then
+                printf 'recovery violating records: %s\nmatched: %s\n' "${bad}" "${matched}"
+                fail "${step}: recovery clause=${clause}"
+            fi
+        done
+        jq -r '.[0:-1][] | select(.value.outcome == "ErrSubmissionUnconfirmed") |
+            "accepted busy-lock not_started persona=\(.proofs[0].persona) record_index=\(.key) proving_log_line=\(.proofs[0].line): \(.proofs[0].text)"' <<< "${checked}"
     fi
 }
 
