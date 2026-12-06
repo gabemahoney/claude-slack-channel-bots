@@ -4,6 +4,8 @@ import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
 import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
 import { _setDeliveryLifecycle } from '../src/server.ts'
 import { recoverDeliveryGone, setDeliveryPersonaLookup } from '../src/session-manager.ts'
+import { getSessionByPersona, registerSession, unregisterSession } from '../src/registry.ts'
+import { makeSessionServer, makeTransport } from './test-helpers/persona-routing-harness.ts'
 afterEach(() => setDeliveryPersonaLookup(() => undefined))
 
 import type { Client, ClientOptions, FindMissingParams, FindMissingResult, GetParams, KillParams, ReadPaneParams, ReadPaneResult, ResumeParams, SendKeysParams, SendKeysResult, SpawnParams, StatusParams, StatusResult } from 'agent-director'
@@ -294,6 +296,26 @@ import {
   IDLE_PANE
 } from './test-helpers/working-row-panes.ts'
 useImmediateTypingLifecycle()
+
+const typedReconnectRegistrations = new Set<string>()
+function registerTypedConnection(key: string, cwd: string) {
+  typedReconnectRegistrations.add(key)
+  return registerSession(cwd, key, makeTransport(`typed-reconnect-${key}`), makeSessionServer([]))
+}
+/** Opt individual success cases into actual MCP evidence at the accepted Enter. */
+function connectOnReconnectEnter(key: string, cwd: string): void {
+  const client = getClient()
+  const sendKeys = client.sendKeys.bind(client)
+  client.sendKeys = async params => {
+    const result = await sendKeys(params)
+    if (params.instance_id === personaInstanceId(key) && params.key === 'Enter') registerTypedConnection(key, cwd)
+    return result
+  }
+}
+afterEach(() => {
+  for (const key of typedReconnectRegistrations) unregisterSession(key)
+  typedReconnectRegistrations.clear()
+})
 
 // ---------------------------------------------------------------------------
 // assertSendable()
@@ -1564,6 +1586,8 @@ describe('_buildReconnectSessionAdapter', () => {
     isLatched?: (key: string) => boolean
     /** When set, the outage state's trigger sink records every retry it is asked to arm here. */
     triggers?: Array<{ key: string; kind: string }>
+    /** Explicit fresh-connection evidence for this success case only. */
+    connectOnEnter?: boolean
   }): {
     adapter: ReturnType<typeof _buildReconnectSessionAdapter>
     statusCalls: StatusParams[]
@@ -1621,6 +1645,7 @@ describe('_buildReconnectSessionAdapter', () => {
       ...(triggers === undefined ? {} : { triggerSink: { arm: (key: string, cause: { kind: string }) => { triggers.push({ key, kind: cause.kind }); return true } } }),
     })
     setClientForTests(stub as unknown as Client)
+    if (opts.connectOnEnter) connectOnReconnectEnter('C1', dir)
     return {
       // The builder resolves the instance ID from the persona key alone
       // its persona lookup only locates a `working` row's
@@ -1790,14 +1815,67 @@ describe('_buildReconnectSessionAdapter', () => {
   /** The escalate-dead sweep lines among `lines`. */
   const escalateDeadLines = (lines: readonly string[]): string[] => lines.filter((l) => l.startsWith('[slack] escalate-dead: persona='))
 
-  test("ok: one send-keys → 'success', with no sweep or notice", async () => {
-    const h = await reconnectCapturing({})
+  test("ok: text and Enter with a fresh MCP entry → 'success', with no sweep or notice", async () => {
+    const h = await reconnectCapturing({ connectOnEnter: true })
 
     expect(h.result).toBe('success')
     expect(h.sendKeysCalls).toEqual([{ instance_id: personaInstanceId('C1'), text: `/mcp reconnect ${MCP_SERVER_NAME}`, no_enter: true }, { instance_id: personaInstanceId('C1'), key: 'Enter' }])
     expect(h.findMissingCalls).toEqual([])
     expect(h.raised).toEqual([])
     assertNoLeak({ errArgs: h.errArgs })
+  })
+
+  test.each([false, true])('b.ehz: accepted text and Enter without a fresh MCP entry retain/arm adapter deferral (already deferred: %s)', async alreadyDeferred => {
+    const h = makeHarness({ getRow: cannedGetResult({ instance_id: 'cscb_C1', state: 'waiting', busy_send: 'not_covered', relay_mode: 'on' }) })
+    const clock = createFakeClock()
+    const life = createDeliveryLifecycle({ clock })
+    _setNow(clock.now)
+    _setDeliveryLifecycle({ ...life, pause: async ms => { await clock.advance(ms) } })
+    const raised: string[] = []
+    setSessionNotifier(key => { raised.push(key) })
+    if (alreadyDeferred) life.defer('C1')
+    try {
+      expect(getSessionByPersona('C1')).toBeUndefined()
+      const result = await h.adapter('C1')
+      expect({ result, deferred: life.deferred('C1') !== undefined }).toEqual({ result: 'transient', deferred: true })
+      expect(h.sendKeysCalls).toEqual([
+        { instance_id: 'cscb_C1', text: `/mcp reconnect ${MCP_SERVER_NAME}`, no_enter: true },
+        { instance_id: 'cscb_C1', key: 'Enter' },
+      ])
+      expect([h.findMissingCalls, h.readPaneCalls, h.killCalls, h.spawnCalls, h.resumeCalls, raised]).toEqual([[], [], [], [], [], []])
+      expect(life.owner('C1')).toBe('free')
+    } finally {
+      setSessionNotifier(undefined)
+      await life.stop()
+      _setDeliveryLifecycle(undefined)
+    }
+  })
+
+  test('b.ehz: a fresh MCP entry during adapter confirmation succeeds and clears deferral', async () => {
+    const h = makeHarness({})
+    const clock = createFakeClock()
+    const life = createDeliveryLifecycle({ clock })
+    _setNow(clock.now)
+    const prior = registerTypedConnection('C1', dir)
+    prior.connected = false
+    life.defer('C1')
+    _setDeliveryLifecycle({ ...life, pause: async ms => {
+      await clock.advance(ms)
+      if (h.sendKeysCalls.at(-1)?.key === 'Enter' && getSessionByPersona('C1') === prior) registerTypedConnection('C1', dir)
+    } })
+    try {
+      const result = await h.adapter('C1')
+      expect(result).toBe('success')
+      expect(getSessionByPersona('C1')).not.toBe(prior)
+      expect(getSessionByPersona('C1')?.connected).toBe(true)
+      expect(life.deferred('C1')).toBeUndefined()
+      expect(life.owner('C1')).toBe('free')
+      expect(h.sendKeysCalls).toHaveLength(2)
+      expect([h.findMissingCalls, h.killCalls, h.spawnCalls, h.resumeCalls]).toEqual([[], [], [], []])
+    } finally {
+      await life.stop()
+      _setDeliveryLifecycle(undefined)
+    }
   })
 
   test("(iv) GONE (ErrTmuxSendKeys) → dead-session → 'escalate-dead' after exactly one send-keys (no second try), firing exactly one memoized findMissing sweep (/ section) whose line carries the dead-session verdict's text; no notice", async () => {
@@ -2060,6 +2138,7 @@ describe('_buildReconnectSessionAdapter', () => {
 
   test('(v) the key passed selects the instance: a non-channel-form key probes and reconnects cscb_<key>', async () => {
     const { adapter, statusCalls, sendKeysCalls } = makeHarness({ statusState: 'waiting' })
+    connectOnReconnectEnter('ops_bot', dir)
 
     const result = await adapter('ops_bot')
 
@@ -2652,6 +2731,7 @@ describe('_buildReconnectSessionAdapter', () => {
       const latch = makeLatch(events)
       const h = makeHarness({ statusState: 'waiting', isLatched: latch.isLatched })
       noteCalls(h, latch, events, undefined)
+      connectOnReconnectEnter('C1', dir)
 
       const { result, errArgs } = await capturingErrorArgs(() => h.adapter('C1'))
 
@@ -2666,6 +2746,7 @@ describe('_buildReconnectSessionAdapter', () => {
       // The harness's stub and seams, with the adapter built without the query.
       const h = makeHarness({ statusState: 'waiting' })
       const adapter = _buildReconnectSessionAdapter(undefined)
+      connectOnReconnectEnter('C1', dir)
 
       const { result, errArgs } = await capturingErrorArgs(() => adapter('C1'))
 
@@ -2927,6 +3008,7 @@ describe('a latching own-row status at the liveness and reconnect adapters', () 
       expect(raised).toEqual([])
 
       // C2's waiting row: `/mcp reconnect` is typed into C2 alone.
+      connectOnReconnectEnter('C2', dir)
       const c2 = await run(() => runInAttempt('C2', 'recovery', () => adapter('C2')))
 
       expect(c2.result).toBe('success')
@@ -3254,6 +3336,7 @@ describe('the liveness and reconnect adapters\' own-row step ends the stuck-laun
 
   test.each(ADAPTERS.flatMap(([name, adapter]) => LIVE_NOT_PENDING_STATES.map((state) => [name, state, adapter] as const)))('%s reading C1\'s row %s ends C1\'s episode silently, one ended line and nothing posted; C2\'s episode stays open', async (_name, state, adapter) => {
     install('C1', cannedStatusResult({ state }))
+    if (_name === 'the reconnect adapter' && state === 'waiting') connectOnReconnectEnter('C1', dir)
 
     await read(adapter, 'C1')
 
@@ -3402,6 +3485,7 @@ describe('the liveness and reconnect adapters clear a retired key\'s entry on it
 
   test('reconnect adapter, C1\'s row reading waiting with C1\'s mark set: success, /mcp reconnect typed into C1 once as today, and C1\'s entry is cleared with one line naming the read; C2\'s entry stays', async () => {
     const log = install(cannedStatusResult({ state: 'waiting' }))
+    connectOnReconnectEnter('C1', dir)
 
     expect(await reconnectRead('C1')).toBe('success')
 
@@ -3676,6 +3760,7 @@ describe('the reconnect adapter starts the live-row sequence for a retired key\'
     const key = marked ? p : q
     h.script({ getFn: ({ instance_id }) => personaRow(h, instance_id === personaInstanceId(p) ? p : q, { state: 'waiting' }) })
     if (marked) h.failRetiredKeyWrites(5)
+    connectOnReconnectEnter(key, personaOf(h, key).working_directory)
 
     expect(await reconnect(h, key)).toBe('success')
 
@@ -3991,6 +4076,7 @@ describe('the reconnect adapter starts the live-row sequence for a held own row 
     expect([getFailureCount(p), h.triggers, h.controller.isArmed(p)]).toEqual([0, [], false])
 
     h.script({ statusResult: cannedStatusResult({ state: 'waiting' }) })
+    connectOnReconnectEnter(q, personaOf(h, q).working_directory)
     expect(await reconnect(h, q)).toBe('success')
     expect(h.stub.calls.sendKeysCalls.map((call) => call.instance_id)).toEqual([personaInstanceId(q), personaInstanceId(q)])
   })

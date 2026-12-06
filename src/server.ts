@@ -2098,7 +2098,7 @@ export function _buildReconnectSessionAdapter(
   options: { noNotice?: boolean } = {},
 ):(key: string) => Promise<'success' | ReconnectEscalateDead | 'transient' | 'pending'> {
   // `key` is the persona key.
-  const run: (key: string) => Promise<'success' | ReconnectEscalateDead | 'transient' | 'pending' | 'retry-disabled'> = async (key: string) => {
+  const run: (key: string) => Promise<'success' | ReconnectEscalateDead | 'transient' | 'pending' | 'retry-disabled' | 'confirmation-cancelled'> = async (key: string) => {
     if (stopExpiredCoveredReconnect(key)) return 'retry-disabled'
     prepareSubmissionInput(key)
     const upgrade = await inspectPersonaUpgrade(key, getPersona?.(key) ?? appliedPersona(key))
@@ -2203,6 +2203,7 @@ export function _buildReconnectSessionAdapter(
     // `status` read; the fresh waiting row still decides before keys.
     const result = await reconnectMcpWithCause(key, latchRowStateRead(state))
     if (result.outcome === 'ok') return 'success'
+    if (result.outcome === 'connection-unconfirmed') return result.cancelled ? 'confirmation-cancelled' : 'transient'
     if (result.outcome === 'transient' && result.retryDisabled) return 'retry-disabled'
     if (result.outcome === 'dead-session') {
       // trigger the internal memoized findMissing sweep before
@@ -2238,6 +2239,8 @@ export function _buildReconnectSessionAdapter(
   return async key => {
     if (deliveryLifecycle?.deferred(key)) deliveryLifecycle.defer(key)
     const result = await run(key)
+    // An invalidated typed waiter owns neither an old nor a newer deferral.
+    if (result === 'confirmation-cancelled') return 'transient'
     if (result === 'retry-disabled') { if (!deliveryLifecycle?.coveredReconnect(key) && !deliveryLifecycle?.coveredReconnectRun(key)) deliveryLifecycle?.clearDeferred(key); return 'transient' }
     if (result === 'transient' || result === 'pending') {
       if (!isLiveRowSequenceRunning(key) && !deliveryLifecycle?.deferred(key)) deliveryLifecycle?.defer(key)

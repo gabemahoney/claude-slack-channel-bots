@@ -1151,6 +1151,7 @@ describe('unavailable retry: what arms the timer', () => {
     const h = launchHarness(RETRY_TIMER_ONLY)
     const [key] = h.keys as [string]
     h.script(site.script(h, personaOf(h, key), make(verb)))
+    if (site.action === 'reconnected') h.connectOnNextEnter(key)
 
     const result = await h.drive(h.launch(key))
 
@@ -1173,6 +1174,7 @@ describe('unavailable retry: what arms the timer', () => {
     const h = launchHarness()
     const [, key] = h.keys as [string, string]
     h.script(site.script(h, personaOf(h, key), make(site.verb)))
+    if (site.action === 'reconnected') h.connectOnNextEnter(key)
 
     const result = await h.launch(key)
 
@@ -2315,6 +2317,7 @@ describe('unavailable retry: the full-mode retry on the recovery harness', () =>
     const [key, other] = h.keys as [string, string]
     modelRow(h, state)
     h.setConnected(key, connected)
+    if (state === 'waiting' && !connected) h.connectOnNextEnter(key)
     await armBoth(h, key, other)
 
     await retryNow(h, key)
@@ -3775,6 +3778,7 @@ describe('unavailable retry: the tmux-unresponsive condition’s ends and the re
     // The re-armed timer really fires: finish the uncertain text call with
     // Enter alone, then stop the timer once the reconnect succeeds.
     h.script({ sendKeysError: undefined })
+    h.connectOnNextEnter(key)
     const beforeSecond = callCounts(h)
     await h.advance(waitMs(1) - 1)
     expect(callsSince(h, beforeSecond)).toEqual({})
@@ -5165,6 +5169,7 @@ describe('unavailable retry: ENVIRONMENT arms from any verb, is never counted, i
     const [key, other] = h.keys as [string, string]
     modelRow(h, 'waiting')
     await environmentLaunch(h, key)
+    h.connectOnNextEnter(key)
     const before = callCounts(h)
 
     await retryNow(h, key)
@@ -5373,6 +5378,7 @@ describe('unavailable retry: a re-bound tmux socket gives onset and no kill, del
     // tmux answers again: the next retry's reconnect succeeds, clearing the
     // outage with today's all-clear, and the timer stops.
     h.script({ readPaneError: undefined, sendKeysError: undefined })
+    h.connectOnNextEnter(key)
     dueAt += waitMs(retries)
     const before = callCounts(h)
     expect(await retryNow(h, key)).toBe(dueAt)

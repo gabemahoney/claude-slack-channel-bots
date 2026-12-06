@@ -1,6 +1,9 @@
 
 /** Production timing and load bounds; replay injects these. */
 export const ENTER_DELAY_MS = 500
+/** Typed reconnect succeeds only after a distinct connected registry entry appears. */
+export const TYPED_RECONNECT_CONFIRM_MS = 10_000
+export const TYPED_RECONNECT_POLL_MS = 100
 export const RECEIPT_WAIT_MS = 10000
 export const RETYPE_BACKOFF_MS = [10000, 30000, 60000, 120000, 300000, 900000] as const
 export const NOT_NOW_RETRY_MS = [5000, 10000, 20000, 40000, 60000] as const

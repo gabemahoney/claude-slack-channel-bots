@@ -850,6 +850,29 @@ function installStub(opts: StubClientOptions = {}): StubClient {
   return stub
 }
 
+/** Opt in only at a positive case's accepted Enter; never synthesize registry reads. */
+function freshTypedConnection(key: string, cwd: string): void {
+  registerSession(cwd, key, reconnectTransport('typed-reconnect'), reconnectServer([]))
+  typedConnectionKeys.add(key)
+}
+const typedConnectionKeys = new Set<string>()
+function connectTypedOnEnter(key: string, cwd: string): NonNullable<StubClientOptions['sendKeysFn']> {
+  return params => {
+    if (params.key === 'Enter') freshTypedConnection(key, cwd)
+    return {}
+  }
+}
+/** Preserve a case's scripted refusals; register only an Enter that actually succeeds. */
+function confirmAcceptedTypedEnter(key: string, cwd: string): void {
+  const client = getClient()
+  const sendKeys = client.sendKeys.bind(client)
+  client.sendKeys = async params => {
+    const result = await sendKeys(params)
+    if (params.instance_id === personaInstanceId(key) && params.key === 'Enter') freshTypedConnection(key, cwd)
+    return result
+  }
+}
+
 const JSONL_TRANSCRIPT_LOST_ENTRY_CLASS = 'jsonl-transcript-lost' // retired diagnostic: must stay absent
 
 /**
@@ -975,6 +998,8 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  for (const key of typedConnectionKeys) unregisterSession(key)
+  typedConnectionKeys.clear()
 
   // none makes a call after this test's client and seams are put back.
   _resetInFlightLaunches()
@@ -1689,6 +1714,7 @@ describe('spawnForPersona: collision-then-act', () => {
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
       getResult: personaRow(cfg, 'C', { state: 'waiting' }),
     })
+    confirmAcceptedTypedEnter('C', personaOf(cfg, 'C').working_directory)
     const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
     expect(result.action).toBe('reconnected')
     expect(sendKeysCalls).toHaveLength(2)
@@ -2287,6 +2313,7 @@ describe('collision ladder: cwd guard', () => {
     const calls = newLadderCalls()
     // agent-director records the real path the spawn ran in.
     installCollision(personaRow(cfg, 'C', { state, cwd: realpathSync(real) }), calls)
+    if (state === 'waiting') confirmAcceptedTypedEnter('C', personaOf(cfg, 'C').working_directory)
 
     const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
 
@@ -2509,6 +2536,7 @@ describe('collision ladder: config_dir guard before resume', () => {
       ...calls,
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
       getResult: personaRow(cfg, 'C', { state: 'waiting', labels: labelsFor('changed', cfg, home) }),
+      sendKeysFn: connectTypedOnEnter('C', personaOf(cfg, 'C').working_directory),
     })
 
     const result = await spawnForPersona(personaOf(cfg, 'C'), cfg)
@@ -3302,6 +3330,7 @@ describe('spawnForPersona: fixed instance ID and one launch in flight per person
       getResult: personaRow(cfg, 'C', { state: 'waiting' }),
     })
 
+    confirmAcceptedTypedEnter('C', personaOf(cfg, 'C').working_directory)
     const first = await spawnForPersona(personaOf(cfg, 'C'), cfg)
     const second = await spawnForPersona(personaOf(cfg, 'C'), cfg)
 
@@ -6088,6 +6117,7 @@ describe('collision ladder: a directory-broken persona keeps its row', () => {
       expect(sweepLog).toContain(deferredSweepLine('C', 'C', broken.workingDirectory))
 
       broken.recreate()
+      if (action === 'reconnected') confirmAcceptedTypedEnter('C', personaOf(cfg, 'C').working_directory)
       const { result, errLog } = await launch(cfg)
 
       expect(result).toEqual({ key: 'C', action })
@@ -7503,6 +7533,7 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
     const readings: RowReading[] = [unavailable, unavailable, config, unavailable]
     const row = installWorkingRow(clock, { state: (r) => readings[r.statusCalls.length - 1] ?? 'waiting', pane: SPINNER_PANE, stepMs: 1_000 })
 
+    confirmAcceptedTypedEnter('C', personaOf(waitConfig(), 'C').working_directory)
     let result: string | undefined
     const errLog = await withCapturedErr(async () => {
       result = await waitForWaitingAndReconnect('C', waitConfig())
@@ -7923,6 +7954,7 @@ describe('waitForWaitingAndReconnect up-front findMissing sweep → fast dead-se
       ],
     })
     const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
+    confirmAcceptedTypedEnter('C', personaOf(cfg, 'C').working_directory)
     const result = await waitForWaitingAndReconnect('C', cfg)
 
     expect(findMissingCalls).toHaveLength(1) // attempted once, rejected
@@ -7989,6 +8021,7 @@ describe('waitForWaitingAndReconnect up-front findMissing sweep → fast dead-se
     })
     const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
 
+    confirmAcceptedTypedEnter('C', personaOf(cfg, 'C').working_directory)
     await waitForWaitingAndReconnect('C', cfg)
     await waitForWaitingAndReconnect('C', cfg)
 
@@ -8599,6 +8632,7 @@ describe('a row a findMissing sweep ended just before /mcp reconnect landed (Err
     const readLog = captureStartupErrors()
     const cfg = raceConfig()
     const race = installSweepRace(cfg)
+    confirmAcceptedTypedEnter('B', personaOf(cfg, 'B').working_directory)
 
     let results: Array<Awaited<ReturnType<typeof spawnForPersona>>> = []
     const errLog = await withCapturedErr(async () => {
@@ -8860,6 +8894,7 @@ describe('a teardown cancels a launch\'s wait for a working row (cancelWorkingRo
     // Nothing in flight now: nothing to cancel, and a later wait runs as usual.
     expect(cancelWorkingRowWait('C')).toBe(false)
     row.state = 'waiting'
+    confirmAcceptedTypedEnter('C', personaOf(cfg, 'C').working_directory)
     expect(await waitForWaitingAndReconnect('C', cfg)).toBe('ok')
   })
 
@@ -8928,6 +8963,7 @@ describe('one persona waiting for its working row does not hold up the start pas
       readPaneFn: () => cannedReadPaneResult(aState === 'working' ? SPINNER_PANE : IDLE_PANE),
     })
 
+    confirmAcceptedTypedEnter('A', personaOf(cfg, 'A').working_directory)
     let result: Awaited<ReturnType<typeof startupSessionManager>> | undefined
     let returnedWhileAWaits = false
     let aInFlightAtReturn = false
@@ -11057,7 +11093,7 @@ describe('readPersonaRowState: the retry timer\'s row read, one status call thro
 
     // tmux answers: B's keystrokes succeed.
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
-    installStub({ sendKeysCalls })
+    installStub({ sendKeysCalls, sendKeysFn: connectTypedOnEnter(B, fixtureDir) })
     let outcome: string | undefined
     await withCapturedErr(async () => {
       outcome = await reconnectMcp(B)
@@ -16785,7 +16821,7 @@ describe('a retired key\'s own row read live other than pending with its mark se
 
   test('the ladder\'s collision get reading P\'s own row waiting with P\'s mark set clears P\'s entry, and the ladder reconnects as it does today: one spawn, one send-keys, reconnected', async () => {
     const { h, p, b } = retiredBuild()
-    h.script(collided(h, harnessPersona(h, p), { state: 'waiting' }))
+    h.script({ ...collided(h, harnessPersona(h, p), { state: 'waiting' }), sendKeysFn: connectTypedOnEnter(p, harnessPersona(h, p).working_directory) })
 
     expect(await h.launch(p)).toStrictEqual({ key: p, action: 'reconnected' })
 
@@ -16937,7 +16973,7 @@ describe('a clear whose write fails leaves the entry and changes nothing the sit
     const path = h.retiredKeys.path
     const before = readFileSync(path)
     h.failRetiredKeyWrites(4)
-    h.script(collided(h, harnessPersona(h, p), { state: 'waiting' }))
+    h.script({ ...collided(h, harnessPersona(h, p), { state: 'waiting' }), sendKeysFn: connectTypedOnEnter(p, harnessPersona(h, p).working_directory) })
 
     expect(await h.launch(p)).toStrictEqual({ key: p, action: 'reconnected' })
 
@@ -17305,9 +17341,10 @@ describe('reconnectMcpWithCause makes one send-keys and decides its answer by cl
    * its caller's last read, over `script`. Answers the result, every call
    * from then on in order (the stub's verbs) and P's reference.
    */
-  async function reconnectOnce(script: RecoveryStubScript, lastRead: LatchRowState = WAITING_READ) {
+  async function reconnectOnce(script: RecoveryStubScript, lastRead: LatchRowState = WAITING_READ, confirmed = false) {
     const { h, p } = buildRecoveryCase()
     h.script(script)
+    if (confirmed) confirmAcceptedTypedEnter(p, harnessPersona(h, p).working_directory)
     const order = recordCallOrder(h)
     const ref = renderPersonaRef(p, p)
     const result = await runInAttempt(p, 'recovery', () => reconnectMcpWithCause(p, lastRead, ref))
@@ -17331,7 +17368,7 @@ describe('reconnectMcpWithCause makes one send-keys and decides its answer by cl
   }
 
   test('success: ok', async () => {
-    const { h, p, ref, order, result } = await reconnectOnce({})
+    const { h, p, ref, order, result } = await reconnectOnce({}, WAITING_READ, true)
 
     expect(result).toStrictEqual({ outcome: 'ok' } satisfies ReconnectResult)
     expectOneSendKeysOnly(h, p, order)
@@ -17766,18 +17803,53 @@ describe('the ladder\'s waiting and working branches map the reconnect\'s answer
 
   /** The ladder branch, with the stub answers that reach its reconnect (the working branch through its wait's poll reading `waiting`). */
   const BRANCHES: ReadonlyArray<readonly [string, (h: RecoveryHarness, p: Persona) => RecoveryStubScript, ((h: RecoveryHarness) => void) | undefined]> = [
-    ['waiting', (h, p) => collided(h, p, { state: 'waiting' }), undefined],
-    ['working (the wait\'s poll reads waiting)', (h, p) => ({ ...collided(h, p, { state: 'waiting' }), getQueue: [cannedOk(harnessRow(h, p, { state: 'working' }))], statusResult: cannedStatusResult({ state: 'waiting' }) }), fastPolls],
+    ['waiting', (h, p) => collided(h, p, { state: 'waiting', relay_mode: 'on', busy_send: 'not_covered' }), undefined],
+    ['working (the wait\'s poll reads waiting)', (h, p) => ({ ...collided(h, p, { state: 'waiting', relay_mode: 'on', busy_send: 'not_covered' }), getQueue: [cannedOk(harnessRow(h, p, { state: 'working', relay_mode: 'on', busy_send: 'not_covered' }))], statusResult: cannedStatusResult({ state: 'waiting' }) }), fastPolls],
   ]
 
   test.each(BRANCHES)('%s: ok → reconnected, after one send-keys', async (_branch, reach, setup) => {
-    const { h, p } = buildRecoveryCase()
+    const { h, p } = buildRecoveryCase({ harnessNow: true })
     setup?.(h)
-    h.script(reach(h, harnessPersona(h, p)))
+    const life = createDeliveryLifecycle({ clock: h.clock })
+    setDeliveryLifecycle({ ...life, pause: async ms => { await h.clock.advance(ms) } })
+    try {
+      life.defer(p)
+      h.script({ ...reach(h, harnessPersona(h, p)), sendKeysFn: connectTypedOnEnter(p, harnessPersona(h, p).working_directory) })
 
-    expect(await h.launch(p)).toStrictEqual({ key: p, action: 'reconnected' })
-    expect(ladderCallsMade(h)).toEqual(ladderCallsOf({ spawn: 1, sendKeys: 2 }))
+      expect(await h.launch(p)).toStrictEqual({ key: p, action: 'reconnected' })
+      expect(ladderCallsMade(h)).toEqual(ladderCallsOf({ spawn: 1, sendKeys: 2 }))
+      expect(life.deferred(p)).toBeUndefined()
+      expect(life.owner(p)).toBe('free')
+    } finally {
+      await life.stop()
+      setDeliveryLifecycle(undefined)
+    }
   })
+
+  test.each(BRANCHES.flatMap(([branch, reach, setup]) => [false, true].map(deferred => ({ branch, reach, setup, deferred }))))(
+    'b.ehz $branch, already deferred=$deferred: accepted keys without a fresh MCP entry keep the ladder retrying', async ({ reach, setup, deferred }) => {
+      const { h, p } = buildRecoveryCase({ harnessNow: true })
+      setup?.(h)
+      const life = createDeliveryLifecycle({ clock: h.clock })
+      // Both the Enter delay and confirmation polling advance the same clock.
+      setDeliveryLifecycle({ ...life, pause: async ms => { await h.clock.advance(ms) } })
+      try {
+        if (deferred) life.defer(p)
+        h.script({ ...reach(h, harnessPersona(h, p)), sendKeysFn: () => ({}) })
+        const result = await h.launch(p)
+        expect(ladderCallsMade(h)).toEqual(ladderCallsOf({ spawn: 1, sendKeys: 2 }))
+        expect({ action: result.action, deferred: life.deferred(p) !== undefined }).toEqual({ action: 'retrying', deferred: true })
+        expect(life.owner(p)).toBe('free')
+        expect(life.inputHeld(p)).toBe(false)
+        expect(getFailureCount(p)).toBe(0)
+        expect(h.stub.calls.readPaneCalls).toEqual([])
+        expect(h.errors.join('\n')).not.toContain('nothing was typed')
+      } finally {
+        await life.stop()
+        setDeliveryLifecycle(undefined)
+      }
+    },
+  )
 
   /** The row state the ladder read on `branch`, which its dead-session route's line names. */
   const branchState = (branch: string): string => (branch === 'waiting' ? 'waiting' : 'working')
@@ -21517,7 +21589,7 @@ describe('a recorded key is launched by a reuse spawn at every launch path, neve
     expect(markOf(h, p)).toEqual([true, false, false])
 
     // The launch decision's write and the collision get's clear both fail; P is still read as marked.
-    h.script({ ...collided(h, harnessPersona(h, p), { state: 'waiting' }), getError: undefined, statusError: undefined })
+    h.script({ ...collided(h, harnessPersona(h, p), { state: 'waiting' }), getError: undefined, statusError: undefined, sendKeysFn: connectTypedOnEnter(p, harnessPersona(h, p).working_directory) })
     expect(await h.launch(p)).toStrictEqual({ key: p, action: 'reconnected' })
     expect(starts).toEqual([])
     expect(h.stub.calls.sendKeysCalls).toHaveLength(2)
@@ -21558,7 +21630,7 @@ describe('a recorded key is launched by a reuse spawn at every launch path, neve
     const { h, p, b } = retiredLaunchBuild(true)
     const starts = recordSequenceStarts()
     if (state === 'waiting') h.failRetiredKeyWrites(4)
-    h.script(collided(h, harnessPersona(h, p), { state }))
+    h.script({ ...collided(h, harnessPersona(h, p), { state }), sendKeysFn: connectTypedOnEnter(p, harnessPersona(h, p).working_directory) })
 
     expect(await h.launch(p)).toStrictEqual({ key: p, action })
 
@@ -21567,7 +21639,7 @@ describe('a recorded key is launched by a reuse spawn at every launch path, neve
     expect(starts).toEqual([])
     expect(h.retiredEntry(p)).toMatchObject({ recorded: true, marked: true })
 
-    h.script(collided(h, harnessPersona(h, b), { state }))
+    h.script({ ...collided(h, harnessPersona(h, b), { state }), sendKeysFn: connectTypedOnEnter(b, harnessPersona(h, b).working_directory) })
     expect(await h.launch(b)).toStrictEqual({ key: b, action })
     // A marked key's pending row is its new life, covered as B's is: both watched pending-only.
     if (state === AGENT_DIRECTOR_PENDING_STATE) {
@@ -22526,6 +22598,7 @@ describe('(): a launch of P refused because a wait runs on its own row arms P\'s
     expect(await launchSession(p, h.config)).toBe('refused')
 
     expect([getFailureCount(p), h.notices, h.controller.isArmed(p)]).toEqual([0, [], wait])
+    if (wait) confirmAcceptedTypedEnter(p, harnessPersona(h, p).working_directory)
     await release()
   })
 
@@ -22669,6 +22742,7 @@ describe('(): the old-life gate at the launch entries, the start pass\'s count, 
     // the hold's end retries an applied P; a key outside the applied set is never recorded.
     expect(h.oldLifeHolds.holdOf(personaInstanceId(p))?.waiting).toEqual(applied ? [p] : [])
 
+    confirmAcceptedTypedEnter(b, harnessPersona(h, b).working_directory)
     expect(await reconnectMcpWithCause(b, latchRowStateRead('waiting'))).toEqual({ outcome: 'ok' })
     expect(h.stub.calls.sendKeysCalls).toEqual([
       { instance_id: personaInstanceId(b), text: RECONNECT_TEXT, no_enter: true },
@@ -24450,6 +24524,7 @@ describe('(hatch A3): the re-check\'s run of the restart path\'s decision clears
     latchForRecheck(h, p, BRING_UP_RECHECK_LATCH, ROW_WAITING)
     h.setConnected(p, connected)
     h.script(bothRead(cannedStatusResult().state))
+    if (!connected) confirmAcceptedTypedEnter(p, harnessPersona(h, p).working_directory)
     const order = recordCallOrder(h)
 
     await h.advanceToRecheck()
@@ -24872,7 +24947,7 @@ describe('automatic reconnect and startup typing entry points', () => {
   test.each(entries.map(entry => [entry] as const))('%s holds the gate from text through delayed Enter and releases it on success', async entry => {
     const f = entryFixture()
     const sentAt: number[] = []
-    f.options.sendKeysFn = () => { sentAt.push(clock.now()); return {} }
+    f.options.sendKeysFn = params => { sentAt.push(clock.now()); if (params.key === 'Enter') freshTypedConnection('C', personaOf(f.cfg, 'C').working_directory); return {} }
     const work = f.run(entry)
     await clock.flush()
     expect(f.calls.sendKeysCalls).toEqual([{ instance_id: personaInstanceId('C'), text: RECONNECT_TEXT, no_enter: true }])
@@ -24902,6 +24977,7 @@ describe('automatic reconnect and startup typing entry points', () => {
 
   test('a gate-busy reconnect retries through the real adapter on its own timer with health checks disabled', async () => {
     const f = entryFixture()
+    f.options.sendKeysFn = connectTypedOnEnter('C', personaOf(f.cfg, 'C').working_directory)
     const cfg = waitConfig({ health_check_interval: 0 })
     const persona = personaOf(cfg, 'C')
     const reconnect = _buildReconnectSessionAdapter(key => key === 'C' ? persona : undefined)
@@ -25062,6 +25138,7 @@ describe('guard: reconnect final awaited get', () => {
 
   test.each(['direct', 'restart'] as const)('%s: unchanged marked waiting row sends exactly one delayed Enter and clears deferral', async entry => {
     const f = fixture(entry)
+    confirmAcceptedTypedEnter(f.p, harnessPersona(f.h, f.p).working_directory)
     life.defer(f.p)
     const { work } = await f.reachFinalRead()
     f.release.resolve()
@@ -25146,6 +25223,7 @@ describe('reconnect continuation preserves partial command input', () => {
             if (fault === 'unknown-enter' && enters === 1) return errCallTimeout('send-keys')
             if (fault === 'refused-enter' && enters === 1) return errDialogMaybeOpen()
             submitted.push(input)
+            freshTypedConnection(p, harnessPersona(h, p).working_directory)
             input = ''
           }
           return {}
@@ -25194,7 +25272,7 @@ describe('b.6ik reconnect call-budget refusals', () => {
       sendKeysFn: params => {
         trace.push({ kind: params.no_enter ? 'text' : 'Enter', budget: budgetCalls })
         if (params.no_enter) input += params.text
-        else if (params.key === 'Enter') { submitted.push(input); input = '' }
+        else if (params.key === 'Enter') { submitted.push(input); input = ''; freshTypedConnection(p, harnessPersona(h, p).working_directory) }
         return {}
       },
     })
@@ -25420,7 +25498,73 @@ import { errSpawnNotPausable as errConditionalPause } from './test-helpers/agent
 import { PRE_AGENT_DELIVERY_AD_VERSION, COVERED_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { createDeliveryAdScope } from '../src/delivery-ad-scope.ts'
 import { registerSession, unregisterSession } from '../src/registry.ts'
+import { TYPED_RECONNECT_CONFIRM_MS, TYPED_RECONNECT_POLL_MS } from '../src/delivery-constants.ts'
 import { makeTransport as reconnectTransport, makeSessionServer as reconnectServer } from './test-helpers/persona-routing-harness.ts'
+
+describe('b.ehz CR1: a retired confirmation cannot adopt a newer reconnect lease', () => {
+  test.each(['fresh connection', 'past deadline without connection'] as const)(
+    '%s: the retired reconnect is cancelled and leaves the newer reconnect deferral unchanged', async evidence => {
+      const { h, p } = buildRecoveryCase({ harnessNow: true })
+      const life = createDeliveryLifecycle({ clock: h.clock })
+      setDeliveryLifecycle(life)
+      let row = harnessRow(h, harnessPersona(h, p), { state: 'waiting', relay_mode: 'on', busy_send: 'not_covered' })
+      const releaseText = Promise.withResolvers<void>()
+      let texts = 0, newerTextHeld = false
+      let first: Promise<ReconnectResult> | undefined, newer: Promise<ReconnectResult> | undefined
+      h.script({
+        getFn: () => row,
+        sendKeysFn: async params => {
+          if (params.no_enter && ++texts === 2) {
+            newerTextHeld = true
+            await releaseText.promise
+          }
+          return {}
+        },
+      })
+      try {
+        first = reconnectMcpWithCause(p, WAITING_READ)
+        await h.clock.flush()
+        await h.clock.advance(ENTER_DELAY_MS)
+        expect(h.stub.calls.sendKeysCalls.map(call => call.text ?? call.key)).toEqual([RECONNECT_TEXT, 'Enter'])
+        expect(h.clock.pending().map(timer => timer.delayMs)).toContain(TYPED_RECONNECT_POLL_MS)
+
+        // A new AD life retires A. B then acquires its own real reconnect
+        // lease and stays suspended in text submission before A polls again.
+        row = { ...row, session_id: `${row.session_id}-replacement` }
+        life.observeRow(p, { ...row, state: 'pending' })
+        if (evidence === 'fresh connection') freshTypedConnection(p, harnessPersona(h, p).working_directory)
+        newer = reconnectMcpWithCause(p, WAITING_READ)
+        await h.clock.flush()
+        expect(newerTextHeld).toBe(true)
+        expect(life.owner(p)).toBe('reconnect')
+        // The fresh entry is B's baseline, not evidence for B's unfinished
+        // command. Only B owns whether this deferral exists or is changed.
+        if (evidence === 'fresh connection') life.defer(p)
+        const deferredBefore = life.deferred(p)
+        const keysBefore = [...h.stub.calls.sendKeysCalls]
+        expect(keysBefore.map(call => call.text ?? call.key)).toEqual([RECONNECT_TEXT, 'Enter', RECONNECT_TEXT])
+
+        await h.clock.advance(evidence === 'fresh connection'
+          ? TYPED_RECONNECT_POLL_MS
+          : TYPED_RECONNECT_CONFIRM_MS + TYPED_RECONNECT_POLL_MS)
+        const result = await first
+        expect({ result, deferred: life.deferred(p) }).toEqual({
+          result: { outcome: 'connection-unconfirmed', cancelled: true }, deferred: deferredBefore,
+        })
+        expect(h.stub.calls.sendKeysCalls).toEqual(keysBefore)
+        expect(life.owner(p)).toBe('reconnect')
+        expect(life.reconnectInput(p)).toBeDefined()
+        expect(h.stub.calls.readPaneCalls).toEqual([])
+      } finally {
+        await life.stop()
+        releaseText.resolve()
+        await Promise.allSettled([first, newer].filter(work => work !== undefined))
+        setDeliveryLifecycle(undefined)
+        recoveryAfterEach()
+      }
+    },
+  )
+})
 
 describe('covered production reconnect and compatibility fallback', () => {
   let life: DeliveryLifecycle | undefined

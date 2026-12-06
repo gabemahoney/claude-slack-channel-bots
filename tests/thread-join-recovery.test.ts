@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import type { ChannelMode, DeliveryMode, PersonaInput } from '../src/config.ts'
+import { MCP_SERVER_NAME } from '../src/config.ts'
 import { QUEUE_COMPACT_INTERVAL_MS } from '../src/delivery-queue.ts'
 import { personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
 import { formatPersonaNotice } from '../src/persona-notifier.ts'
@@ -488,7 +489,11 @@ describe.each(['strict', 'open'] as const)('%s join recovery', mode => {
       h.materialize(persona); personas.push(persona)
     }
     setup(mode)
-    let run = await start({ realLaunch: true })
+    const relaunchOptions: ReloadRunOptions = {
+      realLaunch: true,
+      onReconnectEnter: (_key, register) => { register() },
+    }
+    let run = await start(relaunchOptions)
     await intake(run, 'mention')
     await intake(run, 'broadcast', { thread: THREAD_ROOTS.secondary })
     await intake(run, 'mention', { target: neighbor, thread: THREAD_ROOTS.third })
@@ -529,11 +534,19 @@ describe.each(['strict', 'open'] as const)('%s join recovery', mode => {
       expect(run.since(cp).slackCalls).toEqual([])
       await check()
       const before = run.composition!.instanceCallsOf('bravo').length
+      const priorSession = run.session('alpha')
+      const keysBefore = run.composition!.agentDirector.sendKeysCalls.length
       expect(await run.relaunch('alpha')).toBe(true)
+      expect(run.composition!.agentDirector.sendKeysCalls.slice(keysBefore)).toEqual([
+        { instance_id: personaInstanceId('alpha'), text: `/mcp reconnect ${MCP_SERVER_NAME}`, no_enter: true },
+        { instance_id: personaInstanceId('alpha'), key: 'Enter' },
+      ])
+      expect(run.session('alpha')).not.toBe(priorSession)
+      expect(run.session('alpha')?.connected).toBe(true)
       expect(run.composition!.instanceCallsOf('bravo')).toHaveLength(before)
       await check()
       await crash(run)
-      run = await start({ realLaunch: true })
+      run = await start(relaunchOptions)
       await check()
     }
     await run.clock.advance(QUEUE_COMPACT_INTERVAL_MS * 24 * 31)

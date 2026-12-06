@@ -7626,6 +7626,17 @@ describe('bring-up outcomes ()', () => {
       const [a, b] = f.personas as [Persona, Persona]
       // The instance's own directory: the configured path, or the real directory a symlink pointed at.
       const instanceDir = spelling === 'configured' ? a.working_directory : join(dir, 'moved', a.key)
+      if (state === 'waiting') {
+        const sendKeys = ad.client.sendKeys.bind(ad.client)
+        ad.client.sendKeys = async params => {
+          const result = await sendKeys(params)
+          if (params.instance_id === idOf(a) && params.key === 'Enter') {
+            const connected = await connectSession(f, instanceDir)
+            expect(connected.admission).toEqual({ kind: 'admitted', persona: a })
+          }
+          return result
+        }
+      }
       rmSync(a.working_directory, { recursive: true, force: true })
       if (spelling === 'old symlink target') symlinkSync(instanceDir, a.working_directory)
       addSurvivingRow(a, state, instanceDir)

@@ -1300,6 +1300,7 @@ describe('the wait and a live-row sequence never run at once on one instance id'
     const hold = holdFindMissing(h.stub.client)
     beginApplyHold(h, p)
     h.script({ getResult: personaRow(h, p) })
+    h.connectOnNextEnter(p)
     const id = personaInstanceId(p)
     const outcome = h.startOldLifeWait(id)
     await h.driveSequence(hold.entered(1))

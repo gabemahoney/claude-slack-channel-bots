@@ -988,11 +988,13 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     if (stopped || !deps.persona(key) || (deps.isConnected(key) && !life.reconnectInput(key) && !life.coveredReconnect(key) && !life.coveredReconnectRun(key))) { life.clearDeferred(key); return }
     // only the latch re-check may call
     // agent-director while latched. Keep the reconnect for after the clear,
-    // and recheck after client creation awaits.
+    // and while not up; recheck both after client creation awaits.
     if (deps.isLatched(key)) { life.defer(key); return }
+    if (deps.isUp?.(key) === false) { life.defer(key); return }
     const client = await deps.clientFor(key)
     if (stopped || !life.active(key)) return
     if (deps.isLatched(key)) { life.defer(key); return }
+    if (deps.isUp?.(key) === false) { life.defer(key); return }
     await deps.reconnect(key, client, () => { if (stopped || !life.active(key)) throw new Error('Delivery stopped'); budget(key)() })
   })
   return api

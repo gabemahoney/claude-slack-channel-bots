@@ -2925,6 +2925,7 @@ describe('a CONFLICT or UNUSABLE NAME at the reconnect\'s send-keys holds P, and
     expect(qCalls).toEqual([...Q_CALLS_ON_EVERY_PATH])
     expect(tick.qCalls).toEqual({ statusCalls: 1 })
     h.script(collided(h, personaOf(h, q), { state: 'waiting' }))
+    h.connectOnNextEnter(q)
     expect(await h.launch(q)).toEqual({ key: q, action: 'reconnected' })
     expect(h.stub.calls.sendKeysCalls.filter((call) => call.instance_id === personaInstanceId(q))).toEqual([
       { instance_id: personaInstanceId(q), text: `/mcp reconnect ${MCP_SERVER_NAME}`, no_enter: true },
@@ -4875,6 +4876,8 @@ describe('the latch re-check by row of the case table: one read, then exactly th
     const last = row.recheck.entries.find((entry) => entry.decision.call === RECHECK_CALL_RESTART_DECISION) ?? row.recheck.entries.find((entry) => entry.decision.clear !== undefined)
     if (last !== undefined) {
       scriptRecheckReading(model, row.recheck.readVerb, last)
+      // A step-1 clear also hands its waiting row to ordinary recovery.
+      h.connectOnNextEnter(p)
       const round = await recheckRound(h, p)
       expect(round.verbs.slice(0, 1 + recheckCallMethods(last).length)).toEqual([row.recheck.readVerb, ...recheckCallMethods(last)])
       expect([h.latch.isLatched(p), h.latchRecheck.isArmed(p), h.latchRecheck.pendingTimers()]).toEqual([false, false, 0])
@@ -5900,6 +5903,7 @@ describe('a clear by step 1 or by a "launch start not recorded" row read finishe
     if (row.probeDropped) expect(h.latchSet.setProbeDropped(p)).toBe(true)
     const record = h.latch.record(p)!
     scriptRecheckReading(model, row.recheck.readVerb, entry)
+    if (pendingRowOfRecheckReading(entry.reading)?.state === 'waiting') h.connectOnNextEnter(p)
     const watched = watchCalls(h, p)
     const from = h.timedCalls.length
 
@@ -6062,12 +6066,13 @@ describe('the cleared probe\'s find-missing and single retry: a refused run hold
     const { h, p, q, model, record } = latchForRecheck(row)
     scriptRecheckReading(model, row.recheck.readVerb, entry)
     model.scriptReadPane(answer.answer())
+    const retry = expectedClearedProbeRetry(record.refusedOperation, entry.reading, false)
+    if (retry === RECHECK_CALL_RESTART_DECISION && pendingRowOfRecheckReading(entry.reading)?.state === 'waiting') h.connectOnNextEnter(p)
     const watched = watchCalls(h, p)
     const from = h.timedCalls.length
 
     await h.advanceToRecheck()
 
-    const retry = expectedClearedProbeRetry(record.refusedOperation, entry.reading, false)
     const verbs: string[] = personaCallsFrom(h, p, from).map((call) => call.verb)
     const first = retry === RECHECK_CALL_RESTART_DECISION ? 'status' : LAUNCH_CALL_METHOD[retry]!
     const expected = [row.recheck.readVerb, 'readPane', 'findMissing', ...guardedLaunchCalls(first)]
@@ -6784,6 +6789,7 @@ describe('the clear by hand (clear-latch): in P\'s serializer turn, one "cleared
   ] as const)('behind a running re-check round, a clear by hand waits for the round and the run it owes; %s', async (_label, state, expected) => {
     const { h, p, model, record } = latchForRecheck(anotherStoreResumeRow(), { state: LIVENESS_DEAD_ROW_ENDED })
     model.setState(state)
+    if (state === 'waiting') h.connectOnNextEnter(p)
     // Hold the round's step-1 status read of P's row.
     const gate = Promise.withResolvers<void>()
     const reached = Promise.withResolvers<void>()
@@ -6859,6 +6865,7 @@ describe('the clear by hand (clear-latch): in P\'s serializer turn, one "cleared
 
   test('a provenance_conflict note the bypassing run removes does not relatch P: the post-run get reads no note, one recovery post, and P retried at once', async () => {
     const { h, p, model, record } = latchWithNote(PENDING_ROW_FIND_MISSING_REMOVES_NOTE)
+    h.connectOnNextEnter(p)
     const from = h.timedCalls.length
     expect(await h.latchRecheck.clearByHand(p)).toBe(true)
     await settleClearJob(h, p)

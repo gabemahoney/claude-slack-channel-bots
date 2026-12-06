@@ -10,6 +10,9 @@ import { cannedStatusResult, errSubmissionUnconfirmed } from './test-helpers/age
 import { makeRecoveryHarness, personaOf, personaRow } from './test-helpers/recovery-harness.ts'
 import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
+import { getSessionByPersona, registerSession, unregisterSession } from '../src/registry.ts'
+import { makeTransport, makeSessionServer } from './test-helpers/persona-routing-harness.ts'
+import { TYPED_RECONNECT_CONFIRM_MS, TYPED_RECONNECT_POLL_MS } from '../src/delivery-constants.ts'
 
 const cleanups: Array<() => void | Promise<void>> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
@@ -45,9 +48,15 @@ function reconnectFixture() {
   cleanups.push(async () => {
     session.setSubmissionInputServices(undefined)
     await life.stop(); session.setDeliveryLifecycle(undefined)
-    try { assertNoLeak(h.captured()) } finally { h.cleanup() }
+    try { assertNoLeak(h.captured()) } finally { for (const k of h.keys) unregisterSession(k); h.cleanup() }
   })
   return { h, key, sibling, row, life, faults, fresh, services,
+    connect() { return registerSession(personaOf(h, key).working_directory, key, makeTransport('edge-reconnect'), makeSessionServer([])) },
+    start() {
+      let settled = false
+      const work = session.reconnectMcpWithCause(key, latchRowStateRead('waiting')).then(result => { settled = true; return result })
+      return { work, settled: () => settled }
+    },
     get holds() { return holds },
     reload(load = true) { holds = fresh(); if (load) for (const k of h.keys) holds.load(k); services() },
     seed(step: 'text-ready' | 'uncertain', k = key, stamp: string | null = oldStamp) {
@@ -62,6 +71,72 @@ function reconnectFixture() {
     },
   }
 }
+
+test.each(['first Enter', 'Enter-only retry'] as const)(
+  'b.ehz TR3: registration between text and Enter confirms the %s without another connection', async continuation => {
+    const f = reconnectFixture()
+    let enters = 0
+    f.h.script({ sendKeysFn(params) {
+      if (params.key === 'Enter' && ++enters === 1 && continuation === 'Enter-only retry') return errSubmissionUnconfirmed({
+        outcome: 'not_started', keys_sent: false, submission_confirmed: false, enter_may_have_been_sent: false,
+      })
+      return {}
+    } })
+    const first = f.start()
+    await f.h.clock.flush()
+    expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual([command])
+    expect(f.holds.get(f.key)).toMatchObject({ kind: 'record', record: { step: 'text-ready' } })
+    const connected = f.connect()
+    await f.h.clock.advance(ENTER_DELAY_MS)
+    expect(first.settled()).toBe(true)
+    expect(await first.work).toMatchObject({ outcome: continuation === 'first Enter' ? 'ok' : 'transient' })
+    if (continuation === 'Enter-only retry') {
+      expect(f.holds.get(f.key)).toMatchObject({ kind: 'record', record: { step: 'text-ready' } })
+      expect(f.fresh().load(f.key)).toEqual(f.holds.get(f.key))
+      expect(f.life.reconnectInput(f.key)).toBeDefined()
+      const retry = f.start()
+      await f.h.clock.flush()
+      expect(retry.settled()).toBe(true)
+      expect(await retry.work).toEqual({ outcome: 'ok' })
+    }
+    expect(getSessionByPersona(f.key)).toBe(connected)
+    expect(connected.connected).toBe(true)
+    expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual(
+      continuation === 'first Enter' ? [command, 'Enter'] : [command, 'Enter', 'Enter'])
+    expect(f.holds.get(f.key)).toEqual({ kind: 'clear' })
+    expect(f.life.reconnectInput(f.key)).toBeUndefined()
+    expect(f.life.deferred(f.key)).toBeUndefined()
+    expect(f.life.owner(f.key)).toBe('free')
+  },
+)
+
+test.each(['unchanged seeded entry', 'later distinct entry'] as const)(
+  'b.ehz TR3: a restored durable draft requires more than its %s', async evidence => {
+    const f = reconnectFixture()
+    f.seed('text-ready', f.key, null)
+    f.reload()
+    expect(f.life.reconnectInput(f.key)).toBeUndefined()
+    const prior = f.connect()
+    const attempt = f.start()
+    await f.h.clock.flush()
+    expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual(['Enter'])
+    expect(f.holds.get(f.key)).toEqual({ kind: 'clear' })
+    expect(attempt.settled()).toBe(false)
+    const callsAtEnter = f.h.stub.callCount()
+    await f.h.clock.advance(TYPED_RECONNECT_CONFIRM_MS - TYPED_RECONNECT_POLL_MS)
+    expect(getSessionByPersona(f.key)).toBe(prior)
+    expect(attempt.settled()).toBe(false)
+    expect(f.life.owner(f.key)).toBe('reconnect')
+    if (evidence === 'later distinct entry') f.connect()
+    await f.h.clock.advance(TYPED_RECONNECT_POLL_MS)
+    expect(attempt.settled()).toBe(true)
+    expect(await attempt.work).toEqual({ outcome: evidence === 'later distinct entry' ? 'ok' : 'connection-unconfirmed' })
+    expect(f.life.deferred(f.key) !== undefined).toBe(evidence !== 'later distinct entry')
+    expect(f.life.owner(f.key)).toBe('free')
+    expect(f.h.stub.callCount()).toBe(callsAtEnter)
+    expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual(['Enter'])
+  },
+)
 
 test('a suspended successful text reply cannot downgrade or clear newer uncertainty', async () => {
   const f = reconnectFixture(), entered = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>()
@@ -88,6 +163,7 @@ test('a persisted text-ready draft resumes with only Enter when waiting omits th
   f.seed('text-ready')
   f.reload()
   f.row.launch_started_at = null
+  f.h.script({ sendKeysFn(params) { if (params.key === 'Enter') f.connect(); return {} } })
   expect((await f.run()).outcome).toBe('ok')
   expect(f.h.stub.calls.sendKeysCalls).toEqual([{ instance_id: f.row.instance_id, key: 'Enter' }])
   expect(f.holds.get(f.key)).toEqual({ kind: 'clear' })
@@ -125,7 +201,7 @@ test('prepare loads a new persona hold before any AD read, hold inspection or in
   f.holds.get = k => { order.push('inspect'); return get(k) }
   f.services({ prepare(k) { order.push('prepare'); expect(k).toBe(f.key); expect(f.holds.load(k).kind).toBe('record'); order.push('loaded') } })
   f.h.script({ getFn: () => { order.push('AD get'); expect(get(f.key).kind).toBe('record'); return f.row },
-    sendKeysFn: () => { order.push('Enter'); return {} },
+    sendKeysFn: params => { order.push('Enter'); if (params.key === 'Enter') f.connect(); return {} },
   })
   expect((await f.run()).outcome).toBe('ok')
   expect(order.slice(0, 4)).toEqual(['prepare', 'loaded', 'inspect', 'AD get'])

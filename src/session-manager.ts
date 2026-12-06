@@ -415,7 +415,7 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
  * SPDX-License-Identifier: MIT
  */
 
-import { ENTER_DELAY_MS } from './delivery-constants.ts'
+import { ENTER_DELAY_MS, TYPED_RECONNECT_CONFIRM_MS, TYPED_RECONNECT_POLL_MS } from './delivery-constants.ts'
 import { REPLY_TOOL_PREALLOWED_LABEL } from './reply-reminder.ts'
 import type { DeliveryLifecycle, ReconnectInput } from './delivery-lifecycle.ts'
 import { deliveryTextWasRefused } from './delivery-engine.ts'
@@ -857,7 +857,7 @@ import {
   type OldLifeWaitRefusalAt,
 } from './old-life-wait.ts'
 import { recordStartupError } from './startup-errors.ts'
-import { getSessionByPersona, type SessionHeldDirectory } from './registry.ts'
+import { getSessionByPersona, observeNotUpSessionAdmission, type SessionHeldDirectory } from './registry.ts'
 import {
   PERSONA_TEARDOWN_NOTICE_DURING_WAIT,
   PERSONA_TEARDOWN_NOTICE_LABEL,
@@ -3680,7 +3680,13 @@ function remediationHint(error: AgentDirectorError): string {
 /**
  * The reconnect's outcome (`reconnectMcpWithCause`
  * reconnect row):
- *   - `ok`: `/mcp reconnect` was typed;
+ *   - `ok`: typed reconnect observed a distinct connected MCP registry entry,
+ *     or the covered reconnect completed its checked resume/reuse;
+ *   - `connection-unconfirmed`: typed input completed but a fresh MCP
+ *     connection was not confirmed within 10 s, or confirmation ended early
+ *     because the persona was not up or admission refused it after Enter.
+ *     Eligible work stays deferred; a retired
+ *     lifecycle is never re-armed. No input hold or failure is counted;
  *   - `dead-session`: the caller recovers the persona (the ladder through its
  *     find-missing run and resume/fresh-spawn, the restart adapter by
  *     sweeping and escalating it). Its cause (`DeadSessionCause`) says what
@@ -3705,11 +3711,12 @@ function remediationHint(error: AgentDirectorError): string {
  *     it to `latched` for a latched persona and otherwise to `retrying`
  * (uncounted), and the restart adapter to `transient`.
  */
-export type ReconnectOutcome = 'ok' | 'dead-session' | 'transient' | 'input-unconfirmed'
+export type ReconnectOutcome = 'ok' | 'dead-session' | 'transient' | 'input-unconfirmed' | 'connection-unconfirmed'
 
 /**
  * `waitForWaitingAndReconnect`'s outcome: a reconnect outcome (`ok`
- * only when `/mcp reconnect` was typed; `dead-session` as `ReconnectOutcome`
+ * only when the reconnect completed as `ReconnectOutcome` describes;
+ * `connection-unconfirmed` unchanged; `dead-session` as `ReconnectOutcome`
  * says, never for a `status` error other than `ErrSpawnNotFound`, and
  * always with its cause in the wait's result, `WaitDeadSession`;
  * `transient` for the wait's reconnect's own `transient`, for a refused
@@ -3850,6 +3857,11 @@ export type ReconnectDeadSessionCause =
  */
 export type ReconnectResult =
   | { outcome: 'input-unconfirmed'; facts: SubmissionUnconfirmedFacts }
+  | {
+      outcome: 'connection-unconfirmed'
+      /** The confirmation lost its lifecycle; leave retry ownership untouched. */
+      cancelled?: true
+    }
   | { outcome: 'ok' }
   | {
       outcome: 'dead-session'
@@ -3960,7 +3972,10 @@ export async function reconnectMcpWithCause(
   if (stored?.kind === 'record' && stored.record.step === 'text-ready') {
     const b = stored.record.binding
     if (b.instanceId !== row.instance_id || b.rowStartedAt !== row.started_at || b.sessionId !== row.session_id) return holdSubmissionInput(key, unknownInputFacts())
-    const draft = { session: b.sessionId, launchStartedAt: row.launch_started_at }
+    const existing = getInput()
+    const draft = existing?.session === b.sessionId && existing.launchStartedAt === row.launch_started_at
+      ? existing
+      : { session: b.sessionId, launchStartedAt: row.launch_started_at }
     if (life) life.rememberReconnectInput(key, draft); else standaloneReconnectInputs.set(key, draft)
   }
   const priorInput = getInput()
@@ -4086,6 +4101,7 @@ export async function reconnectMcpWithCause(
   if (gateChoice !== 'runReconnect') return defer()
   const release = life?.acquire(key, 'reconnect')
   if (life && !release) return defer()
+  let admission: ReturnType<typeof observeNotUpSessionAdmission> | undefined
   let input = getInput(), textCall = false
   const holds = submissionInputServices?.holds
   let holdRevision = stored?.kind === 'record' ? stored.record.revision : undefined
@@ -4104,7 +4120,7 @@ export async function reconnectMcpWithCause(
         textRow.row.session_id !== row.session_id || textRow.row.launch_started_at !== row.launch_started_at ||
         textRow.row.state !== 'waiting' || personaLatchedNow(key) ||
         isOwnRowOldLifeHeld(key) || heldGateReadingOf(key) !== undefined || waitsOnKillFailedHold(key) || hasOpenKillFailureAlert(key) ||
-        (life && (!life.active(key) || life.inputHeld(key) || life.owner(key) !== 'reconnect'))) return defer()
+        (life && (!life.active(key) || life.inputHeld(key) || !life.ownsLease(key, release)))) return defer()
     if (!input) {
       if (holds) {
         const saved = holds.begin(key, { instanceId: row.instance_id, rowStartedAt: row.started_at, sessionId: row.session_id, launchStartedAt: row.launch_started_at ?? null })
@@ -4113,7 +4129,8 @@ export async function reconnectMcpWithCause(
       }
       // Save intent before the call: an uncertain result may have left text
       // in AD's input. Every retry of this launch must finish with Enter.
-      input = { session: row.session_id, launchStartedAt: row.launch_started_at }
+      input = { session: row.session_id, launchStartedAt: row.launch_started_at,
+        connectionBaseline: { entry: getSessionByPersona(key) } }
       if (life) life.rememberReconnectInput(key, input)
       else standaloneReconnectInputs.set(key, input)
       console.error(reconnectStartLine(ref))
@@ -4125,7 +4142,7 @@ export async function reconnectMcpWithCause(
       if (life) await life.pause(ENTER_DELAY_MS)
       else await new Promise(resolve => setTimeout(resolve, ENTER_DELAY_MS))
     }
-    if (life && (!life.active(key) || life.owner(key) !== 'reconnect')) return { outcome: 'transient' }
+    if (life && (!life.active(key) || !life.ownsLease(key, release))) return { outcome: 'transient' }
     if (personaLatchedNow(key) || isOwnRowOldLifeHeld(key) || hasOpenKillFailureAlert(key)) return defer()
     const enterRow = await readPersonaOwnRow(key, { site: 'reconnect', what: 'before Enter' })
     if (enterRow.kind === OWN_ROW_READ_SKIPPED) return { outcome: 'transient' }
@@ -4136,12 +4153,28 @@ export async function reconnectMcpWithCause(
         enterRow.row.session_id !== row.session_id || enterRow.row.launch_started_at !== row.launch_started_at ||
         enterRow.row.state !== 'waiting' || personaLatchedNow(key) ||
         isOwnRowOldLifeHeld(key) || heldGateReadingOf(key) !== undefined || waitsOnKillFailedHold(key) || hasOpenKillFailureAlert(key) ||
-        (life && (!life.active(key) || life.inputHeld(key) || life.owner(key) !== 'reconnect' || getInput() !== input))) return defer()
+        (life && (!life.active(key) || life.inputHeld(key) || !life.ownsLease(key, release) || getInput() !== input))) return defer()
     if (!saveStep('enter-intent')) return holdSubmissionInput(key, unknownInputFacts())
+    // A durable text-ready draft restored after a process restart has no
+    // original object reference. Snapshot just before its resumed Enter.
+    input!.connectionBaseline ??= { entry: getSessionByPersona(key) }
+    const priorConnection = input!.connectionBaseline.entry
+    admission = observeNotUpSessionAdmission(key)
     await withOutageDetection(key, undefined, 'send-keys', client => client.sendKeys({ instance_id: personaInstanceId(key), key: 'Enter' }))
+    const confirmBy = _now() + TYPED_RECONNECT_CONFIRM_MS
     if (!personaEligibleNow(key)) return { outcome: 'transient' }
     if (!clearRecord()) return holdSubmissionInput(key, unknownInputFacts())
     if (getInput() === input) clearInput()
+    const ready = () => personaEligibleNow(key) && deliveryLifecycle === life &&
+      (!life || (life.active(key) && !life.inputHeld(key) && life.ownsLease(key, release)))
+    const confirmed = await confirmTypedReconnect(key, priorConnection, confirmBy, ready,
+      () => personaUpNow(key) && admission?.refused !== true,
+      ms => life ? life.pause(ms) : new Promise(resolve => setTimeout(resolve, ms)))
+    if (!ready()) return { outcome: 'connection-unconfirmed', cancelled: true }
+    if (!confirmed) {
+      if (!isLiveRowSequenceRunning(key)) life?.defer(key)
+      return { outcome: 'connection-unconfirmed' }
+    }
     life?.clearDeferred(key)
     return { outcome: 'ok' }
   } catch (err) {
@@ -4171,7 +4204,28 @@ export async function reconnectMcpWithCause(
     if (deliveryKeyFailureOutcome.outcome === 'dead-session') { if (getInput() === input) clearInput(); life?.clearDeferred(key) }
     else life?.defer(key)
     return deliveryKeyFailureOutcome
-  } finally { release?.() }
+  } finally { admission?.stop(); release?.() }
+}
+
+/** Observe MCP identity for at most 10 s; a fresh admitted connection wins.
+ * Otherwise, not-up state or a refusal since Enter ends the wait early; no AD calls. */
+async function confirmTypedReconnect(
+  key: string,
+  prior: object | undefined,
+  deadline: number,
+  ready: () => boolean,
+  possible: () => boolean,
+  pause: (ms: number) => Promise<void>,
+): Promise<boolean> {
+  while (ready()) {
+    const current = getSessionByPersona(key)
+    if (current?.connected === true && current !== prior) return true
+    if (!possible()) return false
+    const remaining = deadline - _now()
+    if (remaining <= 0) return false
+    await pause(Math.min(TYPED_RECONNECT_POLL_MS, remaining))
+  }
+  return false
 }
 
 /**
@@ -12066,6 +12120,7 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
     // nothing and counts nothing.
     const result = await reconnectMcpWithCause(key, lastRead, ref, { isStartup })
     if (result.outcome === 'dead-session') return deadSessionRoute(run, row, state, result.deadCause, result.finishedState, lastRead)
+    if (result.outcome === 'connection-unconfirmed') return { key, action: SPAWN_ACTION_RETRYING }
     if (result.outcome === 'input-unconfirmed') return { key, action: SPAWN_ACTION_RETRYING }
     if (result.outcome === 'transient') return transientReconnectResult(key, ref, state, result)
     return { key, action: 'reconnected' }
@@ -12073,7 +12128,7 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
 
   if (state === 'working') {
     // the same mapping as the `waiting` branch.
-    // waitForWaitingAndReconnect returns 'ok' once it typed `/mcp reconnect`;
+    // waitForWaitingAndReconnect returns 'ok' once reconnect is confirmed;
     // 'not-reconnected' on live transient transitions, whenever the
     // row reads live at the deadline (a long turn isn't an error), and when
     // the timeout `status` read fails; 'dead-session' when
@@ -12109,6 +12164,7 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
     // findMissing sweep's) types nothing and counts nothing. A `status`
     // error in the wait never gets here.
     if (outcome === 'input-unconfirmed') return { key, action: SPAWN_ACTION_RETRYING }
+    if (outcome === 'connection-unconfirmed') return { key, action: SPAWN_ACTION_RETRYING }
     if (outcome === 'transient') return transientReconnectResult(key, ref, state, waited)
     return { key, action: 'reconnected' }
   }

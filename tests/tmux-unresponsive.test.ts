@@ -17,7 +17,8 @@ import { adAlertThresholdMs, adAlertThresholdMsInEffect, DEFAULT_AD_SETTINGS_IN_
 import { ErrCwdNotFound } from '../src/agent-director-errors.ts'
 import { doublingBackoffDelay, getFailureCount, isAtCap, recordFailure } from '../src/backoff.ts'
 import { KILL_OUTCOME_NOT_KILLED } from '../src/checked-kill.ts'
-import type { Persona } from '../src/config.ts'
+import { MCP_SERVER_NAME, type Persona } from '../src/config.ts'
+import { getSessionByPersona } from '../src/registry.ts'
 import {
   LATCH_CASE_ANOTHER_STORE,
   LATCH_CASE_LEFTOVER,
@@ -2381,8 +2382,16 @@ describe('tmux-unresponsive: a latch re-check\'s probe or retry answering UNAVAI
     expectPosts(h, [latchNotice])
 
     // A row that reported in since the latch clears it at step 1; then a tmux-touching UNAVAILABLE inside a launch attempt starts the condition.
+    const prior = getSessionByPersona(p), keysBefore = h.stub.calls.sendKeysCalls.length
+    h.connectOnNextEnter(p)
     model.setState(cannedStatusResult().state)
     await h.advanceToRecheck()
+    expect(h.stub.calls.sendKeysCalls.slice(keysBefore)).toEqual([
+      { instance_id: personaInstanceId(p), text: `/mcp reconnect ${MCP_SERVER_NAME}`, no_enter: true },
+      { instance_id: personaInstanceId(p), key: 'Enter' },
+    ])
+    expect(getSessionByPersona(p)).not.toBe(prior)
+    expect(getSessionByPersona(p)?.connected).toBe(true)
     expect(h.latch.isLatched(p)).toBe(false)
     const at = h.clock.now()
     await runInAttempt(p, 'launch', () => expect(withOutageDetection(p, undefined, verb, () => Promise.reject(make(verb)))).rejects.toThrow())

@@ -259,6 +259,23 @@ export type SessionAdmission =
    */
   | { kind: 'held'; directory: string; instanceIds: readonly string[] }
 
+const notUpAdmissionObservers = new Map<string, Set<{ refused: boolean }>>()
+
+/** Observe only future not-up refusals for this key; the caller owns disposal. */
+export function observeNotUpSessionAdmission(key: string): { readonly refused: boolean; stop(): void } {
+  let observers = notUpAdmissionObservers.get(key)
+  if (!observers) { observers = new Set(); notUpAdmissionObservers.set(key, observers) }
+  const watching = observers, observation = { refused: false }
+  watching.add(observation)
+  return {
+    get refused() { return observation.refused },
+    stop() {
+      watching.delete(observation)
+      if (!watching.size && notUpAdmissionObservers.get(key) === watching) notUpAdmissionObservers.delete(key)
+    },
+  }
+}
+
 /**
  * The one line `decideSessionAdmission` logs when it refuses a session
  * opened from a held directory: the held directory
@@ -326,6 +343,7 @@ export function decideSessionAdmission(
   const persona = matchPersonaByRootsPath(rootsPath, personas, options)
   if (!persona) return { kind: 'unmatched' }
   if (isSupportedPersona(persona) && options.isPersonaUp(persona.key)) return { kind: 'admitted', persona }
+  for (const observation of notUpAdmissionObservers.get(persona.key) ?? []) observation.refused = true
   const why = options.describeNotUp ? ` (${options.describeNotUp(persona.key)})` : ''
   log(
     `[slack] Session refused: persona ${renderPersonaRef(persona.name, persona.key)} is not up${why} — ` +
