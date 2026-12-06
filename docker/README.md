@@ -3040,6 +3040,7 @@ the selected script from `tests/ci-durations.tsv`. The scheduler timeout is
 for shutdown and evidence collection outside the full runner allowance.
 Heavy jobs retain the archived matrix's per-container timeout, currently
 three hours; the kit does not shorten it.
+Scheduler queue wait does not consume `--timeout`, which is the run timeout.
 
 Every image uses tini, disables core dumps and creates the performance lock.
 The generated burst entrypoint sets its writable test subtree's pids.max to
@@ -3047,12 +3048,33 @@ The generated burst entrypoint sets its writable test subtree's pids.max to
 4,096, looser than `/ci`'s 2,048: a regression spawning 2,049–4,096 tasks could
 pass there and fail locally. Collab1's reference runners keep 2,048.
 
-The three burst lanes are gmahoney-test, gmahoney-test2 and gmahoney-test3,
-set once in `settings.ts`. A host gets its next burst only after its previous
-one ends. Other jobs may share hosts. Until the cross-bot mutex is available,
-another bot's burst (for example an AD gate) may compete for that host's disk.
+`BURST_ISOLATION` in `settings.ts` is the one-line isolation switch, beside
+the future mutex switch. `BURST_HOSTS` lists gmahoney-test, gmahoney-test2 and
+gmahoney-test3.
+
+| Mode | Submission and concurrency | Sharing risk |
+|---|---|---|
+| `exclusive-serial` (default) | `--exclusive`, no `--host`; jobsched chooses the host. Only one burst is queued or running at a time. | No other job from this scheduler shares its reserved host. Unrelated processes and storage shared across hosts remain outside scheduler exclusivity. |
+| `exclusive-per-host` | `--exclusive` plus a pinned `--host`, one burst per configured host. Enable only when sysadmin b.aip permits one exclusive reservation per host. | The same exclusive-host boundary, with up to three hosts reserved. |
+| `shared-per-host` | Pinned `--host`, one burst per configured host, no `--exclusive`. | Other jobs of any bot, including heavy and unit jobs, may share the host's CPU and disk; another bot's burst is not excluded. |
+
+Exclusivity is the default because run 2's test-58 store p99 reached 92.07 ms
+against the 50 ms limit (7.6 ms locally) during heavy co-tenancy. Test-44 also
+took 1,755 s versus about 903 s locally, a 1.9x slowdown while sharing its host.
+The tests, thresholds, deadlines and caps remain unchanged.
+
+Expect about 2.5 hours for the serial bursts, with non-exclusive heavy and
+unit jobs able to run alongside on other hosts. Once per-host exclusivity is
+available, expect about 50–60 minutes for the bursts in `exclusive-per-host`;
+queueing, builds and setup can add wall time. Jobsched currently permits only
+one exclusive host reservation across the fleet, so the default submits each
+burst only after the previous one ends instead of filling the shared queue.
+
 Set `BURST_HOST_MUTEX` to `burst` once sysadmin b.aip is deployed; that one
 switch adds `--host-mutex burst` and delegates placement to the scheduler.
+It replaces explicit per-host pinning/lanes when enabled; it does not remove
+an exclusive mode's `--exclusive` flag or the serial mode's one-burst limit.
+The three heavy Claude jobs keep their existing non-exclusive options.
 
 `CLAUDE_SECRET` permanently selects
 `env:ANTHROPIC_API_KEY:CI_ANTHROPIC_API_KEY`. The driver reads only the named
@@ -3067,22 +3089,34 @@ OpenAI scheduler secret. `CODEX_HOST` and `CODEX_MODEL` name collab1 and
 Every scheduler job uses channel C0B1ZJJLJ9M, notify all and bot
 horde_dev_claude_slack_channel_bots. Image labels carry the full commit and
 part; scheduler names use a SHA prefix to fit its 40-character limit.
-`jobs.json` holds the packed commit's package hash and a distinct random
+`jobs.json` holds `burstIsolation`, the packed commit's package hash and a distinct random
 canary per burst, persisted before submission. Each submit intent and then
 its returned ID are persisted before waiting. A lost submit response is an unconfirmed intent: stop for manual
 reconciliation, never retry automatically. Resume checks the archived tree,
 contexts, kit and plan and continues only recorded submissions and unstarted
-host lanes. Submission-capable `--resume` refuses a changed kit; explicit
+host lanes. Submission-capable `--resume` refuses a changed isolation mode
+or kit; explicit
 `merge` may use a later kit only after every recorded job is terminal and
 every intent confirmed, preserves `jobs.json`, and records both
 `kit.runKitHash` and `kit.mergingKitHash` in the verdict and report labelled
 "merged by a later kit", with all existing integrity checks retained.
-Host placement checks the
-recorded host against `requested_host`; `remote_host` may be the same short
-name or its FQDN with exactly that first label. The same validator checks
+In serial mode, `requested_host` must be absent/null, `exclusive` must be
+true and `remote_host` must match a configured host by exact first label.
+A queued job may have no remote host yet and still holds the serial slot.
+When execution or resume observes completion, it records that host in
+`jobs.json`; subsequent evidence must match it. Merge itself stays read-only
+with respect to `jobs.json` and checks the actual host even if completion
+was not recorded before an interruption.
+
+Per-host modes check the recorded host against `requested_host`;
+`remote_host` may be the same short name or its FQDN with exactly that first
+label. `exclusive-per-host` also requires `exclusive: true`.
+The same validator checks
 final evidence in normal runs, resume, merge and proof-only merge; a terminal
 placement mismatch always fails. Mutex mode delegates host selection to
-the scheduler. A terminal build failure
+the scheduler, retaining exclusivity checks. Older runs without
+`burstIsolation` are interpreted as `shared-per-host` for merge; they cannot
+resume under a different setting. A terminal build failure
 releases its host lane even when no container exit code exists.
 
 If the driver stops with a non-terminal or unqueryable recorded job, or an

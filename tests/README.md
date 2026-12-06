@@ -2592,7 +2592,7 @@ Test-1 is repeated bootstrap, excluded from workload partition counts.
 | Lane 1 | Scheduler no-model scripts, excluding bursts, native tests, test-13/test-47 and exclusive test-31. |
 | Lane 2a | Existing scheduler native Claude/package-install lane, including test-13 and test-47. |
 | Exclusive | Scheduler test-1 then test-31, separately. |
-| Lane 2b | `sched-lanes`: 17 scheduler bursts plus operator-run test-41 on collab1. |
+| Lane 2b | `sched-lanes`: 17 exclusive scheduler bursts, serial by default, plus operator-run test-41 on collab1. |
 | Heavy | `sched-lanes`: 58 scheduler Claude invocations plus 15 operator-run Codex trials on collab1. |
 
 Use the [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) instructions for submission, operator handoff,
@@ -2601,6 +2601,15 @@ collab1 part prevents PASS. Its runners need no Claude key, and the remote
 helper refuses any Claude environment variable or `GH_TOKEN`. Every workload
 belongs to one lane, with unchanged assertions,
 trial counts and pass rules. Keep the original local reference runners.
+
+Burst isolation defaults to `exclusive-serial` (about 2.5 h), with heavy and
+unit jobs non-exclusive on other hosts. Run 2's test-58 store p99 failure
+(92.07 ms against 50 ms) and test-44's 1.9x slowdown under co-tenancy motivate
+host exclusivity without changing any threshold or deadline.
+`exclusive-per-host` targets about 50–60 min once the scheduler permits it;
+`shared-per-host` retains shared CPU/disk contention and is not the default.
+The linked scheduler-lanes instructions give each mode's placement rules and
+remaining isolation limits; queue wait does not consume the run timeout.
 
 Leave `CSCB_TEST_DIAGNOSTICS` unset for gate measurements. Retain each lane's
 script list, commit, diagnostic state, actual verdict and run evidence.

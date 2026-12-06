@@ -7,7 +7,7 @@ import * as matrix from '../scripts/real-agent-matrix.ts'
 import * as codex from '../scripts/codex-login.ts'
 import { assertCoverage, commitModules, fullCommit, jobTimeout, makePlan, selectedParts, type Plan } from '../scripts/sched-lanes/plan.ts'
 import { archiveCommit, prepareContexts, treeDigest, baseDockerfile, imageDockerfile, pidBoundEntrypoint, preparationEnv } from '../scripts/sched-lanes/context.ts'
-import { jobContext, jobName, newState, runJobs, saveJson, submitArgs, type RunState, type Scheduler, type Status } from '../scripts/sched-lanes/scheduler.ts'
+import { jobContext, jobName, newState, placementProblem, recordedIsolation, runJobs, saveJson, submitArgs, type RunState, type Scheduler, type Status } from '../scripts/sched-lanes/scheduler.ts'
 import { admitAndRun, collect, execute, hasRedaction, parseArgs, parseMergeArgs, runSchedLanes, writeVerdict } from '../scripts/sched-lanes/sched-lanes.ts'
 import { mergeVerdict, laneProblems, type Evidence } from '../scripts/sched-lanes/verdict.ts'
 import { CODEX_CI_ARGS, collectCollab, readCollabEvidence, proveCollabCommit, COLLAB_PROOF_PATHS, remoteDirectory, scanCopiedFiles, sshArgs, startCollab } from '../scripts/sched-lanes/collab1.ts'
@@ -15,7 +15,7 @@ import { buildBase, remoteFailureReason, requireKeylessEnvironment, verifyModel 
 import { runCollabPart } from '../scripts/sched-lanes/collab1-part.ts'
 import { makeResults } from './test-helpers/ci-run.ts'
 import { scrubDiagnosticText } from './real-agent/ai-failure-diagnostics.ts'
-import { BURST_HOSTS, CODEX_MODEL, PARTS } from '../scripts/sched-lanes/settings.ts'
+import { BURST_HOSTS, BURST_ISOLATION, CODEX_MODEL, PARTS, type BurstIsolation } from '../scripts/sched-lanes/settings.ts'
 import { assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 
@@ -27,7 +27,7 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 function plan(): Plan { return makePlan(repo, modules, { commit: sha, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' }) }
 function identity(p: Plan) {
   return { packageSha256: 'c'.repeat(64), canaries: Object.fromEntries(p.jobs.filter(j => j.part === 'bursts').map((j, i) => [j.key, (i + 1).toString(16).padStart(ci.CANARY_LENGTH, '0')])),
-    mutex: null as string | null, hosts: [...BURST_HOSTS], jobs: Object.fromEntries(p.jobs.filter(j => j.executor === 'scheduler').map((j, i) => [j.key, { phase: 'submitted' as const, id: `job${i}`, host: BURST_HOSTS[0] as string | null }])) }
+    burstIsolation: 'shared-per-host' as BurstIsolation, mutex: null as string | null, hosts: [...BURST_HOSTS], jobs: Object.fromEntries(p.jobs.filter(j => j.executor === 'scheduler').map((j, i) => [j.key, { phase: 'submitted' as const, id: `job${i}`, host: BURST_HOSTS[0] as string | null }])) }
 }
 function state(p = plan()): RunState { return { ...newState(p, 'tree', { lane: 'lane', heavy: 'heavy' }), ...identity(p), latestChecked: true, jobs: {} } }
 function retainedBurst(output: string, p: Plan, key: string): string {
@@ -60,6 +60,34 @@ function evidence(p: Plan, output: string): Evidence[] {
 }
 
 describe('scheduler plan and options', () => {
+  test('new runs persist exclusive-serial; each mode changes only burst exclusivity and placement options', () => {
+    const p = plan(), fresh = newState(p, 'tree', {})
+    expect(BURST_ISOLATION).toBe('exclusive-serial')
+    expect(fresh.burstIsolation).toBe(BURST_ISOLATION)
+    const root = scratch(), s = state(p), burst = p.jobs[0]!, heavy = p.jobs.find(j => j.matrix)!
+    const sharedArgs = submitArgs(root, s, burst, BURST_HOSTS[0]), heavyArgs = submitArgs(root, s, heavy, null)
+    expect(sharedArgs).not.toContain('--exclusive'); expect(heavyArgs).not.toContain('--exclusive')
+    const withoutPlacement = (args: string[]) => args.filter((arg, i) => arg !== '--exclusive' && arg !== '--host' && args[i - 1] !== '--host')
+    for (const isolation of ['exclusive-serial', 'exclusive-per-host', 'shared-per-host'] as const) {
+      s.burstIsolation = isolation
+      const args = submitArgs(root, s, burst, isolation === 'exclusive-serial' ? null : BURST_HOSTS[0])
+      expect(args.includes('--exclusive')).toBe(isolation !== 'shared-per-host')
+      expect(args.includes('--host')).toBe(isolation !== 'exclusive-serial')
+      expect(withoutPlacement(args)).toEqual(withoutPlacement(sharedArgs))
+      expect(submitArgs(root, s, heavy, null)).toEqual(heavyArgs)
+      saveJson(join(root, 'jobs.json'), s)
+      expect(JSON.parse(readFileSync(join(root, 'jobs.json'), 'utf8')).burstIsolation).toBe(isolation)
+      s.mutex = 'burst'
+      const withMutex = submitArgs(root, s, burst, null)
+      expect(withMutex).toContain('--host-mutex'); expect(withMutex).toContain('burst'); expect(withMutex).not.toContain('--host')
+      expect(withMutex.includes('--exclusive')).toBe(isolation !== 'shared-per-host')
+      s.mutex = null
+    }
+    s.burstIsolation = 'exclusive-serial'
+    expect(() => submitArgs(root, s, burst, BURST_HOSTS[0])).toThrow('cannot request a host')
+    expect(recordedIsolation({})).toBe('shared-per-host')
+    expect(() => recordedIsolation({ burstIsolation: 'invalid' as BurstIsolation })).toThrow('Invalid burst isolation mode')
+  })
   test('exact commit inventory, container shapes, partition and measured timeouts', () => {
     const p = plan()
     expect(p.jobs.filter(j => j.part === 'bursts')).toHaveLength(17)
@@ -121,7 +149,7 @@ describe('submit-once host lanes', () => {
         const host = args.includes('--host') ? option('--host') : undefined
         if (host) { expect([...hosts.values()]).not.toContain(host); hosts.set(id, host) }
         submissions.push(args)
-        statuses.set(id, { id, terminal: false, state: 'running', exit_code: null, memory: 0, cpus: 0, network: '', cgroups: '', name: option('--name'), context_dir: option('--context'), requested_host: host, remote_host: host ? host + '.ov-agent-farm.svc.cluster.local' : undefined })
+        statuses.set(id, { id, terminal: false, state: 'queued', exclusive: args.includes('--exclusive'), exit_code: null, memory: 0, cpus: 0, network: '', cgroups: '', name: option('--name'), context_dir: option('--context'), requested_host: host, remote_host: host ? host + '.ov-agent-farm.svc.cluster.local' : undefined })
         return id
       },
       async status(id) { return statuses.get(id)! },
@@ -129,13 +157,86 @@ describe('submit-once host lanes', () => {
         if (failWait) { failWait = false; throw new Error('interrupted wait') }
         // End one job only: other hosts must retain their slots.
         const id = ids[0]!, status = statuses.get(id)!
+        status.remote_host ??= BURST_HOSTS[Number(id.slice(1)) % BURST_HOSTS.length] + '.ov-agent-farm.svc.cluster.local'
         status.terminal = true; status.state = 'succeeded'; status.exit_code = 0; hosts.delete(id)
       },
     }
     return { scheduler, submissions, statuses, interrupt: () => { failWait = true } }
   }
-  test('three host lanes serialize each host across partial waits and resume; no second submits', async () => {
+  test('exclusive-serial retains one queued or running burst across partial waits and resume while heavy jobs run alongside', async () => {
     const s = state(), output = scratch(), f = fake(s, output)
+    s.burstIsolation = 'exclusive-serial'
+    const burstNames = new Set(s.plan.jobs.filter(j => j.part === 'bursts').map(j => jobName(s.plan, j)))
+    const save = () => saveJson(join(output, 'jobs.json'), s)
+    const originalSubmit = f.scheduler.submit, originalWait = f.scheduler.wait
+    let peak = 0, heldWaits = 0
+    f.scheduler.submit = async args => {
+      const id = await originalSubmit(args)
+      const active = [...f.statuses.values()].filter(row => burstNames.has(row.name) && !row.terminal)
+      peak = Math.max(peak, active.length); expect(active.length).toBeLessThanOrEqual(1)
+      return id
+    }
+    f.interrupt()
+    await expect(runJobs(output, s, f.scheduler, save)).rejects.toThrow('interrupted')
+    expect(f.submissions).toHaveLength(4) // one burst and all three non-exclusive heavy jobs
+    const first = Object.entries(s.jobs).find(([key]) => key === s.plan.jobs[0]!.key)![1]
+    expect(first.host).toBeNull()
+    expect(f.statuses.get(first.id!)!.state).toBe('queued')
+    f.scheduler.wait = async ids => {
+      if (heldWaits++ < 2) {
+        expect(f.submissions).toHaveLength(4)
+        const row = f.statuses.get(first.id!)!
+        if (heldWaits === 2) { row.state = 'running'; row.remote_host = BURST_HOSTS[1] + '.example.invalid' }
+        return
+      }
+      await originalWait(ids)
+    }
+    await runJobs(output, s, f.scheduler, save)
+    expect(peak).toBe(1); expect(f.submissions).toHaveLength(20)
+    expect(first.host).toBe(BURST_HOSTS[1])
+    const saved = readFileSync(join(output, 'jobs.json'), 'utf8'), records: RunState = JSON.parse(saved)
+    expect(records.burstIsolation).toBe('exclusive-serial')
+    for (const job of s.plan.jobs.filter(j => j.part === 'bursts')) {
+      const record = records.jobs[job.key]!, status = f.statuses.get(record.id!)!
+      expect(record.host).toBe(status.remote_host!.split('.')[0])
+      expect(BURST_HOSTS.some(host => host === record.host)).toBe(true)
+      expect(status.exclusive).toBe(true); expect(status.requested_host).toBeUndefined()
+    }
+    await runJobs(output, s, f.scheduler, save)
+    expect(f.submissions).toHaveLength(20); expect(readFileSync(join(output, 'jobs.json'), 'utf8')).toBe(saved)
+    assertNoLeak({ records: writtenFile(join(output, 'jobs.json')), submissions: f.submissions })
+  })
+  test('exclusive-serial keeps lost intents and unconfirmed stops; terminal build failure releases the slot', async () => {
+    for (const mode of ['intent', 'unconfirmed-stop', 'build-failed']) {
+      const s = state(), output = scratch(), f = fake(s, output)
+      s.burstIsolation = 'exclusive-serial'
+      if (mode === 'intent') {
+        let submits = 0
+        f.scheduler.submit = async () => { submits++; throw new Error('lost reply') }
+        await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('lost reply')
+        await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('Unconfirmed submission')
+        expect(submits).toBe(1)
+      } else {
+        const wait = f.scheduler.wait
+        f.scheduler.wait = async ids => {
+          await wait(ids)
+          const status = f.statuses.get(ids[0]!)!
+          status.state = 'build-failed'; status.exit_code = null; status.build_exit_code = 22
+          if (mode === 'unconfirmed-stop') status.reason = 'remote stop unconfirmed'
+        }
+        if (mode === 'unconfirmed-stop') {
+          await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('host lane remains held')
+          expect(f.submissions).toHaveLength(4)
+        } else {
+          await runJobs(output, s, f.scheduler, () => {})
+          expect(f.submissions).toHaveLength(20)
+        }
+      }
+    }
+  })
+  test.each(['shared-per-host', 'exclusive-per-host'] as const)('%s: three host lanes serialize each host across partial waits and resume; no second submits', async isolation => {
+    const s = state(), output = scratch(), f = fake(s, output)
+    s.burstIsolation = isolation
     let saves = 0
     f.interrupt()
     await expect(runJobs(output, s, f.scheduler, () => { saves++ })).rejects.toThrow('interrupted')
@@ -576,7 +677,7 @@ async function completeDriverFixture() {
     async wait() { calls.push('wait'); throw new Error('wait forbidden') },
     async status(id) { calls.push('status'); return rows.find(e => e.id === id)!.status! },
   }
-  const deps = { scheduler, collect: async () => { calls.push('collect'); return rows } }
+  const deps = { scheduler, burstIsolation: 'shared-per-host' as BurstIsolation, collect: async () => { calls.push('collect'); return rows } }
   return { ...fixture, s, rows, collab, calls, deps }
 }
 
@@ -733,6 +834,96 @@ describe('merge of a run made by an older kit', () => {
 })
 
 describe('terminal placement verdict', () => {
+  test.each(['exclusive-serial', 'exclusive-per-host', 'shared-per-host'] as const)('%s placement applies during execution, resume, merge and proof-only merge', async isolation => {
+    const { root, commit, p, s, rows, collab, deps } = await completeDriverFixture()
+    s.burstIsolation = isolation; deps.burstIsolation = isolation
+    const first = rows[0]!, firstRecord = s.jobs[first.key]!
+    for (const row of rows.filter(e => p.jobs.find(j => j.key === e.key)!.part === 'bursts')) {
+      row.status!.requested_host = isolation === 'exclusive-serial' ? null : BURST_HOSTS[0]
+      row.status!.exclusive = isolation !== 'shared-per-host'
+    }
+    for (const bad of ['short', 'fqdn', 'outside-hosts', 'similar-label', 'requested-host', 'exclusive-false', 'exclusive-missing', 'recorded-host']) {
+      first.status!.remote_host = bad === 'short' ? BURST_HOSTS[0] : BURST_HOSTS[0] + '.example.invalid'
+      first.status!.requested_host = isolation === 'exclusive-serial' ? null : BURST_HOSTS[0]
+      first.status!.exclusive = isolation !== 'shared-per-host'; firstRecord.host = BURST_HOSTS[0]
+      if (bad === 'outside-hosts') first.status!.remote_host = 'another-host.example.invalid'
+      if (bad === 'similar-label') first.status!.remote_host = BURST_HOSTS[0] + '20.example.invalid'
+      if (bad === 'requested-host') first.status!.requested_host = BURST_HOSTS[1]
+      if (bad === 'exclusive-false') first.status!.exclusive = false
+      if (bad === 'exclusive-missing') delete first.status!.exclusive
+      if (bad === 'recorded-host') firstRecord.host = BURST_HOSTS[1]
+      const good = ['short', 'fqdn'].includes(bad) || (isolation === 'shared-per-host' && bad.startsWith('exclusive-'))
+      const problem = placementProblem(p.jobs[0]!, first.status!, s)
+      expect(problem === null).toBe(good)
+      if (good) await runJobs(root, s, deps.scheduler, () => { throw new Error('completed hosts already recorded') })
+      else await expect(runJobs(root, s, deps.scheduler, () => {})).rejects.toThrow(problem!)
+      saveJson(join(root, 'jobs.json'), s)
+      const saved = readFileSync(join(root, 'jobs.json'), 'utf8')
+      for (const action of ['resume', 'merge', 'proof']) {
+        const proofCommit = 'dfdd564d9efd148066d86997e23cc242f6590af9'
+        collab.m.commit = action === 'proof' ? proofCommit : commit; collab.write()
+        const args = action === 'resume' ? [commit, '--output', root, '--resume'] : ['merge', root, ...(action === 'proof' ? ['--collab1-commit', proofCommit] : [])]
+        const result = await capturedDriver(root, () => runSchedLanes(args, deps))
+        expect(result.code).toBe(good ? 0 : action === 'resume' ? 2 : 1)
+        const verdict = JSON.parse(readFileSync(join(root, 'verdict.json'), 'utf8'))
+        expect(verdict.parts.bursts).toBe(good ? 'PASS' : 'FAIL')
+        if (problem) expect(verdict.reasons).toContain(`${first.key}: ${problem}`)
+        expect(readFileSync(join(root, 'jobs.json'), 'utf8')).toBe(saved)
+      }
+    }
+  }, 60000)
+
+  test('serial placement permits an unassigned queue only, checks the configured first label and keeps mutex exclusivity', () => {
+    const p = plan(), root = scratch(), s = state(p), row = evidence(p, root)[0]!
+    s.burstIsolation = 'exclusive-serial'; s.jobs = identity(p).jobs
+    s.jobs[row.key]!.host = null
+    Object.assign(row.status!, { requested_host: null, remote_host: null, exclusive: true, terminal: false, state: 'queued' })
+    expect(placementProblem(p.jobs[0]!, row.status!, s)).toBeNull()
+    for (const lifecycle of ['running', 'succeeded']) {
+      row.status!.state = lifecycle; row.status!.terminal = lifecycle === 'succeeded'
+      expect(placementProblem(p.jobs[0]!, row.status!, s)).toBe('Burst placed on a different host')
+    }
+    for (const host of BURST_HOSTS) {
+      row.status!.remote_host = host + '.example.invalid'
+      expect(placementProblem(p.jobs[0]!, row.status!, s)).toBeNull()
+    }
+    for (const isolation of ['exclusive-serial', 'exclusive-per-host', 'shared-per-host'] as const) {
+      s.burstIsolation = isolation; s.mutex = 'burst'
+      row.status!.exclusive = false
+      expect(placementProblem(p.jobs[0]!, row.status!, s)).toBe(isolation === 'shared-per-host' ? null : 'Burst exclusive placement not confirmed')
+    }
+  })
+
+  test('resume requires the recorded isolation; explicit merge uses it, including legacy shared runs', async () => {
+    const { root, commit, s, rows, calls, deps } = await completeDriverFixture()
+    for (const isolation of ['exclusive-serial', 'exclusive-per-host', 'shared-per-host', undefined] as const) {
+      s.burstIsolation = isolation
+      for (const row of rows) {
+        row.status!.exclusive = isolation === 'exclusive-serial' || isolation === 'exclusive-per-host'
+        row.status!.requested_host = isolation === 'exclusive-serial' ? null : BURST_HOSTS[0]
+      }
+      saveJson(join(root, 'jobs.json'), s)
+      const saved = readFileSync(join(root, 'jobs.json'), 'utf8')
+      const original = isolation ?? 'shared-per-host'
+      for (const configured of ['exclusive-serial', 'exclusive-per-host', 'shared-per-host'] as const) {
+        calls.length = 0
+        const result = await capturedDriver(root, () => runSchedLanes([commit, '--output', root, '--resume'], { ...deps, burstIsolation: configured }))
+        expect(result.code).toBe(configured === original ? 0 : 2)
+        expect(calls.includes('collect')).toBe(configured === original)
+        expect(calls).not.toContain('submit'); expect(calls).not.toContain('wait')
+        expect(readFileSync(join(root, 'jobs.json'), 'utf8')).toBe(saved)
+      }
+      expect((await capturedDriver(root, () => runSchedLanes(['merge', root], { ...deps, burstIsolation: BURST_ISOLATION }))).code).toBe(0)
+      // Unfinished serial work stays resumable and never gets a final verdict.
+      rows[0]!.status!.terminal = false; rows[0]!.status!.state = 'running'
+      const pending = await capturedDriver(root, () => runSchedLanes(['merge', root], deps))
+      expect(pending.code).toBe(2); expect(pending.stdout).toContain('SCHED-LANES INCOMPLETE')
+      expect(existsSync(join(root, 'verdict.json'))).toBe(false)
+      expect(readFileSync(join(root, 'jobs.json'), 'utf8')).toBe(saved)
+      rows[0]!.status!.terminal = true; rows[0]!.status!.state = 'succeeded'
+    }
+  }, 60000)
+
   test.each(['short-name', 'fqdn', 'wrong-request', 'missing-request', 'wrong-remote', 'similar-prefix'])('%s remains consistent through resume, merge and proof merge', async placement => {
     const { root, commit, p, treeHash, kitHash } = await driverFixture()
     const s = { ...state(p), treeHash, kitHash, contexts: {} }, rows = evidence(p, root)
@@ -760,7 +951,7 @@ describe('terminal placement verdict', () => {
       let code: number
       try {
         code = await execute({ commit, output: root, parts: p.parts, resume: true, dryRun: false }, mode !== 'resume', { collab1Commit: proofCommit },
-          { scheduler, collect: async () => rows })
+          { scheduler, burstIsolation: 'shared-per-host', collect: async () => rows })
       } finally { write.mockRestore() }
       const verdict = JSON.parse(readFileSync(join(root, 'verdict.json'), 'utf8'))
       expect(verdict.outcome).toBe(good ? 'PASS' : 'FAIL')
@@ -804,7 +995,7 @@ test('driver concludes only terminal submissions; interrupted runs remain resuma
     const output: string[] = [], write = spyOn(process.stdout, 'write').mockImplementation(chunk => { output.push(String(chunk)); return true })
     try {
       code = await execute({ commit, output: root, parts: p.parts, resume: true, dryRun: false }, mode === 'merge-running', undefined,
-        { scheduler, collect: async () => { collections++; return rows } })
+        { scheduler, burstIsolation: 'shared-per-host', collect: async () => { collections++; return rows } })
     } finally { write.mockRestore() }
     const incomplete = ['running', 'intent', 'status-unavailable', 'merge-running', 'resume-error'].includes(mode)
     if (incomplete) {

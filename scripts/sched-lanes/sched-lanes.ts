@@ -11,15 +11,15 @@ import { pathToFileURL } from 'node:url'
 import { openLockFile } from '../ci-run.ts'
 import { archiveCommit, prepareContexts, preparationEnv, treeDigest } from './context.ts'
 import { commitModules, fullCommit, makePlan, selectedParts, type Modules, type Plan } from './plan.ts'
-import { hasUnfinishedJobs, newState, runJobs, saveJson, submitArgs, type RunState, type Scheduler, type Status } from './scheduler.ts'
-import { JOBSCHED } from './settings.ts'
+import { hasUnfinishedJobs, newState, recordedIsolation, runJobs, saveJson, submitArgs, type RunState, type Scheduler, type Status } from './scheduler.ts'
+import { BURST_ISOLATION, JOBSCHED, type BurstIsolation } from './settings.ts'
 import { mergeVerdict, type Evidence, type Verdict } from './verdict.ts'
 
 const USAGE = 'bun scripts/sched-lanes/sched-lanes.ts COMMIT --output DIR [--parts bursts,heavy,codex] [--dry-run] [--resume]\nbun scripts/sched-lanes/sched-lanes.ts merge DIR [--collab1-dir ABSOLUTE_DIR] [--collab1-commit FULL_SHA (proof only)]'
 export interface Options { commit: string; output: string; parts: Plan['parts']; dryRun: boolean; resume: boolean }
 export interface MergeOptions { collab1Commit?: string; collab1Dir?: string }
 export interface KitProvenance { runKitHash: string; mergingKitHash: string; label?: 'merged by a later kit' }
-interface DriverDeps { scheduler?: Scheduler; collect?: typeof collect }
+interface DriverDeps { scheduler?: Scheduler; collect?: typeof collect; burstIsolation?: BurstIsolation }
 export function parseArgs(argv: string[]): Options {
   const commit = fullCommit(argv[0] ?? '')
   let output = '', parts = selectedParts(), dryRun = false, resume = false
@@ -227,6 +227,7 @@ function reportIncomplete(output: string, commit: string, reason: string): numbe
 }
 export async function execute(options: Options, mergeOnly = false, merge: MergeOptions = {}, deps: DriverDeps = {}): Promise<number> {
   const { output, commit } = options, repo = resolve(import.meta.dir, '../..')
+  const burstIsolation = deps.burstIsolation ?? BURST_ISOLATION
   const { collab1Commit, collab1Dir } = merge
   if (mergeOnly && (!options.resume || options.dryRun)) throw new Error('Merge requires an existing run')
   if (!mergeOnly && (collab1Commit || collab1Dir)) throw new Error('Collab1 overrides require explicit merge')
@@ -248,6 +249,7 @@ export async function execute(options: Options, mergeOnly = false, merge: MergeO
     if (options.resume) {
       state = JSON.parse(readFileSync(statePath, 'utf8')) as RunState
       if (state.version !== 1 || state.plan.commit !== commit || JSON.stringify(state.plan.parts) !== JSON.stringify(options.parts)) throw new Error('Resume options differ')
+      if (!mergeOnly && recordedIsolation(state) !== burstIsolation) throw new Error('Burst isolation changed since this run; review before resume')
       const mergingKitHash = treeDigest(import.meta.dir)
       if (!mergeOnly && mergingKitHash !== state.kitHash) throw new Error('Kit changed since this run; review before resume')
       // Explicit merge is read-only with respect to submissions and jobs.json.
@@ -263,13 +265,13 @@ export async function execute(options: Options, mergeOnly = false, merge: MergeO
       archiveCommit(repo, commit, output)
       modules = await commitModules(tree)
       const plan = makePlan(tree, modules, { commit, latest: await resolveLatest(tree), parts: options.parts, ...modelInputs(modules, options.parts) })
-      state = newState(plan, treeDigest(tree), prepareContexts(tree, output, plan)); state.kitHash = treeDigest(import.meta.dir); state.packageSha256 = createHash('sha256').update(readFileSync(join(output, 'lane/package.tgz'))).digest('hex'); save()
+      state = newState(plan, treeDigest(tree), prepareContexts(tree, output, plan), burstIsolation); state.kitHash = treeDigest(import.meta.dir); state.packageSha256 = createHash('sha256').update(readFileSync(join(output, 'lane/package.tgz'))).digest('hex'); save()
       kit = { runKitHash: state.kitHash, mergingKitHash: state.kitHash }
       saveJson(join(output, 'plan.json'), plan)
     }
     if (options.dryRun) {
       // Record commands privately: stdout prints no caller environment values.
-      saveJson(join(output, 'commands.json'), state.plan.jobs.filter(j => j.executor === 'scheduler' && state!.plan.parts.includes(j.part)).map(j => submitArgs(output, state!, j, j.part === 'bursts' ? state!.hosts[0]! : null)))
+      saveJson(join(output, 'commands.json'), state.plan.jobs.filter(j => j.executor === 'scheduler' && state!.plan.parts.includes(j.part)).map(j => submitArgs(output, state!, j, j.part === 'bursts' && recordedIsolation(state!) !== 'exclusive-serial' && state!.mutex === null ? state!.hosts[0]! : null)))
       process.stdout.write(`SCHED-LANES DRY-RUN ${commit}: contexts and plan ready; no jobs submitted\n`)
       return 0
     }

@@ -3,33 +3,56 @@ import { closeSync, fsyncSync, openSync, renameSync, unlinkSync, writeSync } fro
 import { durableWriteFileSync } from '../../src/atomic-write.ts'
 import { join } from 'node:path'
 import type { Job, Plan } from './plan.ts'
-import { BOT, BURST_HOSTS, BURST_HOST_MUTEX, CHANNEL, CLAUDE_SECRET, CODEX_HOST } from './settings.ts'
+import { BOT, BURST_HOSTS, BURST_HOST_MUTEX, BURST_ISOLATION, CHANNEL, CLAUDE_SECRET, CODEX_HOST, type BurstIsolation } from './settings.ts'
 
 export interface RecordJob { phase: 'submitting' | 'submitted'; id?: string; host: string | null }
 export interface RunState {
   version: 1; canaries: Record<string, string>; plan: Plan; treeHash: string; kitHash: string; packageSha256: string; contexts: Record<string, string>
   mutex: string | null; hosts: string[]; claudeSecret: string; codexHost: string
   latestChecked: boolean; jobs: Record<string, RecordJob>
+  burstIsolation?: BurstIsolation // Older kits recorded shared-per-host implicitly.
 }
 export interface Status {
   id: string; state: string; terminal: boolean; exit_code: number | null
   memory: number; cpus: number; cgroups: string; network: string
   name: string; context_dir: string; requested_host?: string | null; remote_host?: string | null
   build_exit_code?: number | null; reason?: string | null; oom_notes?: string[]
+  exclusive?: boolean
 }
 export interface Scheduler {
   submit(argv: string[]): Promise<string>
   status(id: string): Promise<Status>
   wait(ids: string[]): Promise<void>
 }
-export type PlacementState = Pick<RunState, 'jobs' | 'hosts' | 'mutex'>
+export type PlacementState = Pick<RunState, 'jobs' | 'hosts' | 'mutex' | 'burstIsolation'>
+
+export function recordedIsolation(state: Pick<RunState, 'burstIsolation'>): BurstIsolation {
+  const mode = state.burstIsolation === undefined ? 'shared-per-host' : state.burstIsolation
+  if (mode !== 'exclusive-serial' && mode !== 'exclusive-per-host' && mode !== 'shared-per-host') throw new Error('Invalid burst isolation mode')
+  return mode
+}
+function configuredHost(remote: string | null | undefined, hosts: string[]): string | undefined {
+  return typeof remote === 'string' && Array.isArray(hosts) ? hosts.find(host => remote === host || remote.startsWith(host + '.')) : undefined
+}
 
 /** Execution and final merge enforce the same persisted placement contract. */
 export function placementProblem(job: Job, status: Status, state?: PlacementState): string | null {
   if (job.part !== 'bursts') return null
   const record = state?.jobs?.[job.key]
   if (!state || !record || record.phase !== 'submitted' || !record.id || record.id !== status.id) return 'Burst placement has no matching persisted job'
-  if (state.mutex !== null) return typeof state.mutex === 'string' && state.mutex.length > 0 ? null : 'Burst placement mode missing'
+  let isolation: BurstIsolation
+  try { isolation = recordedIsolation(state) } catch { return 'Invalid burst isolation mode' }
+  if (state.mutex !== null && (typeof state.mutex !== 'string' || state.mutex.length === 0)) return 'Burst placement mode missing'
+  if (isolation !== 'shared-per-host' && status.exclusive !== true) return 'Burst exclusive placement not confirmed'
+  if (isolation === 'exclusive-serial') {
+    if (status.requested_host != null) return 'Serial burst has a requested host'
+    // A queued job has not been placed yet; it still occupies the serial slot.
+    if (status.remote_host == null && status.state === 'queued' && !status.terminal && record.host === null) return null
+    const host = configuredHost(status.remote_host, state.hosts)
+    if (!host || (record.host !== null && record.host !== host)) return 'Burst placed on a different host'
+    return null
+  }
+  if (state.mutex !== null) return null
   if (!record.host || !Array.isArray(state.hosts) || !state.hosts.includes(record.host) || status.requested_host !== record.host
     || (status.remote_host != null && (typeof status.remote_host !== 'string'
       || (status.remote_host !== record.host && !status.remote_host.startsWith(record.host + '.'))))) return 'Burst placed on a different host'
@@ -50,9 +73,14 @@ export function submitArgs(output: string, state: RunState, job: Job, host: stri
     '--cpus', String(job.cpus), '--memory', `${job.memory / 1024 ** 3}g`, '--disk', '20g', '--out-max', '1g',
     '--timeout', job.timeoutMinutes % 60 === 0 ? `${job.timeoutMinutes / 60}h` : `${job.timeoutMinutes}m`]
   if (job.part === 'bursts') {
+    const isolation = recordedIsolation(state)
+    if (isolation !== 'shared-per-host') args.push('--exclusive')
+    if (isolation === 'exclusive-serial' && host !== null) throw new Error('Serial burst cannot request a host')
     if (state.mutex !== null) args.push('--host-mutex', state.mutex)
-    else if (host && state.hosts.includes(host)) args.push('--host', host)
-    else throw new Error('Burst has no assigned host')
+    else if (isolation !== 'exclusive-serial') {
+      if (host && state.hosts.includes(host)) args.push('--host', host)
+      else throw new Error('Burst has no assigned host')
+    }
     const canary = state.canaries[job.key]
     if (!canary || !new RegExp(`^[a-f0-9]{${state.plan.canaryBytes * 2}}$`).test(canary)) throw new Error('Missing persisted burst canary')
     args.push('--env', `SCHED_PIDS_LIMIT=${state.plan.pids}`, '--env', `SCHED_CANARY=${canary}`)
@@ -66,13 +94,14 @@ export function submitArgs(output: string, state: RunState, job: Job, host: stri
   else args.push('--env', `SCHED_DEADLINE_S=${job.deadlineSeconds}`, '--', ...job.scripts)
   return args
 }
-export function newState(plan: Plan, treeHash: string, contexts: Record<string, string>): RunState {
-  return { version: 1, canaries: Object.fromEntries(plan.jobs.filter(j => j.part === 'bursts').map(j => [j.key, randomBytes(plan.canaryBytes).toString('hex')])), plan, treeHash, kitHash: '', packageSha256: '', contexts, mutex: BURST_HOST_MUTEX, hosts: [...BURST_HOSTS], claudeSecret: CLAUDE_SECRET, codexHost: CODEX_HOST, latestChecked: false, jobs: {} }
+export function newState(plan: Plan, treeHash: string, contexts: Record<string, string>, burstIsolation = BURST_ISOLATION): RunState {
+  return { version: 1, canaries: Object.fromEntries(plan.jobs.filter(j => j.part === 'bursts').map(j => [j.key, randomBytes(plan.canaryBytes).toString('hex')])), plan, treeHash, kitHash: '', packageSha256: '', contexts, burstIsolation, mutex: BURST_HOST_MUTEX, hosts: [...BURST_HOSTS], claudeSecret: CLAUDE_SECRET, codexHost: CODEX_HOST, latestChecked: false, jobs: {} }
 }
 
 /** Each persisted intent is consumed once, even if submit's reply is lost. */
 export async function runJobs(output: string, state: RunState, scheduler: Scheduler, save: () => void): Promise<void> {
   if (!state.latestChecked) throw new Error('Latest AD admission has not passed')
+  const isolation = recordedIsolation(state)
   const selected = state.plan.jobs.filter(j => j.executor === 'scheduler' && state.plan.parts.includes(j.part))
   const ids = new Set<string>()
   for (const [key, record] of Object.entries(state.jobs)) {
@@ -85,6 +114,7 @@ export async function runJobs(output: string, state: RunState, scheduler: Schedu
   while (ended.size < selected.length) {
     const occupied = new Set<string>()
     const active: string[] = []
+    let activeBursts = 0
     for (const job of selected) {
       const record = state.jobs[job.key]
       if (!record?.id || ended.has(job.key)) continue
@@ -95,22 +125,34 @@ export async function runJobs(output: string, state: RunState, scheduler: Schedu
       if (status.terminal) {
         // An end state with an unconfirmed remote stop cannot release a disk lane.
         if (job.part === 'bursts' && /unconfirmed|unreachable/i.test(status.reason ?? '')) throw new Error('Burst remote stop is unconfirmed; host lane remains held')
+        if (job.part === 'bursts' && isolation === 'exclusive-serial' && record.host === null) {
+          record.host = configuredHost(status.remote_host, state.hosts)!; save()
+        }
         ended.add(job.key)
       } else {
         active.push(record.id)
-        if (job.part === 'bursts' && state.mutex === null) {
-          if (occupied.has(record.host!)) throw new Error('Two recorded bursts occupy one host')
-          occupied.add(record.host!)
+        if (job.part === 'bursts') {
+          activeBursts++
+          if (isolation === 'exclusive-serial' && activeBursts > 1) throw new Error('Two recorded bursts occupy the serial lane')
+          if (isolation !== 'exclusive-serial' && state.mutex === null) {
+            if (occupied.has(record.host!)) throw new Error('Two recorded bursts occupy one host')
+            occupied.add(record.host!)
+          }
         }
       }
     }
     for (const job of selected) {
       if (state.jobs[job.key]) continue
       let host: string | null = null
-      if (job.part === 'bursts' && state.mutex === null) {
-        host = state.hosts.find(h => !occupied.has(h)) ?? null
-        if (!host) continue
-        occupied.add(host)
+      if (job.part === 'bursts') {
+        if (isolation === 'exclusive-serial') {
+          if (activeBursts) continue
+          activeBursts++
+        } else if (state.mutex === null) {
+          host = state.hosts.find(h => !occupied.has(h)) ?? null
+          if (!host) continue
+          occupied.add(host)
+        }
       }
       const record: RecordJob = { phase: 'submitting', host }
       state.jobs[job.key] = record; save()

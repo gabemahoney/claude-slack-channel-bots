@@ -5156,6 +5156,13 @@ commit's classifiers, timing and matrix to partition burst and heavy work.
 `scheduler.ts` owns durable submit intents and returned job IDs in
 `jobs.json`, together with package identity and burst canaries. A lost
 submit reply retains an uncertain intent; resume never submits it again.
+`burstIsolation` records the run's selected scheduling policy. The default
+`exclusive-serial` submits one unpinned exclusive burst, keeping its slot
+through queueing and execution, and records the configured actual host when
+completion is observed. Per-host modes retain separate host lanes, with or
+without exclusivity; heavy jobs stay non-exclusive. Resume rejects a changed
+mode, while explicit merge validates the saved mode (legacy records mean
+`shared-per-host`) without rewriting state.
 `sched-lanes.ts` verifies the archive, kit, contexts and plan before resume,
 collects completed job evidence and writes the combined verdict.
 An explicit merge may use a changed kit after all recorded jobs and intents
@@ -5171,7 +5178,7 @@ applies the archived runner's retained-file and coverage checks against
 persisted expectations, including one dependency set and canary isolation
 across jobs. `verdict.ts` joins those checks with scheduler state/caps/OOM,
 lane summaries and the matrix's invocation assertions. For bursts, execution
-and final evidence validation share the persisted host/mutex placement
+and final evidence validation share the persisted isolation/host/mutex placement
 check, including direct and proof-only merges. Container creation,
 isolation and per-job image ownership belong to jobsched; this boundary
 never consumes raw Docker inspection. Missing or partial evidence fails.
