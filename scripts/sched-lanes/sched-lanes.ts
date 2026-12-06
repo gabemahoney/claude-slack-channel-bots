@@ -5,8 +5,8 @@
  */
 import { createHash } from 'node:crypto'
 import { proveCollabCommit, readCollabEvidence, type CollabEvidence } from './collab1.ts'
-import { closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, rmSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { openLockFile } from '../ci-run.ts'
 import { archiveCommit, prepareContexts, preparationEnv, treeDigest } from './context.ts'
@@ -15,8 +15,11 @@ import { hasUnfinishedJobs, newState, runJobs, saveJson, submitArgs, type RunSta
 import { JOBSCHED } from './settings.ts'
 import { mergeVerdict, type Evidence, type Verdict } from './verdict.ts'
 
-const USAGE = 'bun scripts/sched-lanes/sched-lanes.ts COMMIT --output DIR [--parts bursts,heavy,codex] [--dry-run] [--resume]\nbun scripts/sched-lanes/sched-lanes.ts merge DIR [--collab1-commit FULL_SHA] (proof only)'
+const USAGE = 'bun scripts/sched-lanes/sched-lanes.ts COMMIT --output DIR [--parts bursts,heavy,codex] [--dry-run] [--resume]\nbun scripts/sched-lanes/sched-lanes.ts merge DIR [--collab1-dir ABSOLUTE_DIR] [--collab1-commit FULL_SHA (proof only)]'
 export interface Options { commit: string; output: string; parts: Plan['parts']; dryRun: boolean; resume: boolean }
+export interface MergeOptions { collab1Commit?: string; collab1Dir?: string }
+export interface KitProvenance { runKitHash: string; mergingKitHash: string; label?: 'merged by a later kit' }
+interface DriverDeps { scheduler?: Scheduler; collect?: typeof collect }
 export function parseArgs(argv: string[]): Options {
   const commit = fullCommit(argv[0] ?? '')
   let output = '', parts = selectedParts(), dryRun = false, resume = false
@@ -34,11 +37,26 @@ export function parseArgs(argv: string[]): Options {
   if (!output) throw new Error('--output required')
   return { commit, output, parts, dryRun, resume }
 }
-export function parseMergeArgs(argv: string[]): { output: string; collab1Commit?: string } {
+function collabDirectory(output: string, directory: string): string {
+  if (!isAbsolute(directory)) throw new Error('collab1 directory must be absolute')
+  if (resolve(directory) === resolve(output)) throw new Error('collab1 directory must differ from the scheduler directory')
+  if (!existsSync(directory) || !statSync(directory).isDirectory()) throw new Error('collab1 directory missing')
+  const canonical = realpathSync(directory)
+  if (existsSync(output) && canonical === realpathSync(output)) throw new Error('collab1 directory must differ from the scheduler directory')
+  return canonical
+}
+export function parseMergeArgs(argv: string[]): MergeOptions & { output: string } {
   if (argv[0] !== 'merge' || !argv[1] || argv[1].startsWith('--')) throw new Error('merge requires DIR')
-  if (argv.length === 2) return { output: resolve(argv[1]) }
-  if (argv.length !== 4 || argv[2] !== '--collab1-commit') throw new Error('invalid merge option')
-  return { output: resolve(argv[1]), collab1Commit: fullCommit(argv[3]!) }
+  const options: MergeOptions & { output: string } = { output: resolve(argv[1]) }, seen = new Set<string>()
+  for (let i = 2; i < argv.length; i += 2) {
+    const key = argv[i]!, value = argv[i + 1]
+    if (seen.has(key) || !value || value.startsWith('--')) throw new Error('invalid merge option')
+    seen.add(key)
+    if (key === '--collab1-commit') options.collab1Commit = fullCommit(value)
+    else if (key === '--collab1-dir') options.collab1Dir = collabDirectory(options.output, value)
+    else throw new Error('invalid merge option')
+  }
+  return options
 }
 
 /** No environment dumps, shell, native credential forwarding or raw child errors. */
@@ -172,7 +190,10 @@ export async function collect(output: string, state: RunState, scheduler: Schedu
   }
   return evidence
 }
-export async function writeVerdict(output: string, tree: string, plan: Plan, verdict: Verdict, evidence: Evidence[], packageSha256: string, collab: CollabEvidence): Promise<void> {
+function kitReport(kit?: KitProvenance): string[] {
+  return kit ? [`Kit: ${kit.runKitHash}${kit.label ? `; ${kit.label}: ${kit.mergingKitHash}` : ''}`, ''] : []
+}
+export async function writeVerdict(output: string, tree: string, plan: Plan, verdict: Verdict, evidence: Evidence[], packageSha256: string, collab: CollabEvidence, kit?: KitProvenance): Promise<void> {
   const diagnostic: typeof import('../../tests/real-agent/ai-failure-diagnostics.ts') = await import(pathToFileURL(join(tree, 'tests/real-agent/ai-failure-diagnostics.ts')).href)
   const failurePath = join(output, 'real-agent-failures.jsonl')
   // Merging a resumed run replaces its derived evidence, never appends twice.
@@ -183,10 +204,12 @@ export async function writeVerdict(output: string, tree: string, plan: Plan, ver
       try { diagnostic.retainFailureLine(output, line, value => value, { job: job.key }) } catch { verdict.outcome = 'FAIL'; verdict.reasons.push('Malformed failure diagnostic') }
     }
   }
-  saveJson(join(output, 'verdict.json'), { ...verdict, proofOnly: !!collab.proof, collab1: { manifest: collab.manifest, proof: collab.proof, problems: collab.problems }, evidence: evidence.map(({ runLog: _log, ...e }) => e) })
+  const directory = collab.directory ?? join(output, 'collab1')
+  saveJson(join(output, 'verdict.json'), { ...verdict, kit, proofOnly: !!collab.proof, collab1: { directory, manifest: collab.manifest, proof: collab.proof, problems: collab.problems }, evidence: evidence.map(({ runLog: _log, ...e }) => e) })
   const heavyLine = `REAL-AGENT-VERDICT ${verdict.heavy}`
   const last = `SCHED-LANES ${verdict.outcome} ${plan.commit}${verdict.reasons.length ? ` ${verdict.reasons.join('; ')}` : ''}`
   await Bun.write(join(output, 'report.md'), [`# Scheduler lanes: ${plan.commit}`, '', heavyLine, '',
+    ...kitReport(kit), `Collab1 directory: ${directory}`, '',
     ...(collab.proof ? [`Proof only: collab1 ran ${collab.proof.collab1Commit}; executed test trees/inputs are byte-identical to scheduler commit ${plan.commit}. This is not a release gate.`, ''] : []),
     ...Object.entries(verdict.parts).map(([p, result]) => `- ${p}: ${result}`), '', ...verdict.reasons.map(r => `- ${r}`), '', last, ''].join('\n'))
   process.stdout.write(`${heavyLine}\n${last}\n`)
@@ -202,14 +225,18 @@ function reportIncomplete(output: string, commit: string, reason: string): numbe
   process.stdout.write(`SCHED-LANES INCOMPLETE ${commit} ${reason}; resume with --resume\n`)
   return 2
 }
-export async function execute(options: Options, mergeOnly = false, collab1Commit?: string, deps: { scheduler?: Scheduler; collect?: typeof collect } = {}): Promise<number> {
+export async function execute(options: Options, mergeOnly = false, merge: MergeOptions = {}, deps: DriverDeps = {}): Promise<number> {
   const { output, commit } = options, repo = resolve(import.meta.dir, '../..')
+  const { collab1Commit, collab1Dir } = merge
+  if (mergeOnly && (!options.resume || options.dryRun)) throw new Error('Merge requires an existing run')
+  if (!mergeOnly && (collab1Commit || collab1Dir)) throw new Error('Collab1 overrides require explicit merge')
+  const collabOutput = collab1Dir === undefined ? output : collabDirectory(output, collab1Dir)
   if (!options.resume && existsSync(output) && readdirSync(output).length) throw new Error('Output is not empty; use --resume with identical options')
   mkdirSync(output, { recursive: true, mode: 0o700 })
   const lock = openLockFile(join(output, '.lock'))
   if (!lock.ok) throw new Error('Cannot open run lock')
   if (lock.value.tryLock().kind !== 'taken') { lock.value.release(); throw new Error('Another driver holds this run') }
-  let state: RunState | undefined, modules: Modules | undefined
+  let state: RunState | undefined, modules: Modules | undefined, kit: KitProvenance | undefined
   const tree = join(output, 'tree'), statePath = join(output, 'jobs.json')
   const save = () => saveJson(statePath, state)
   // jobsched needs its real data directory, never the packaging scratch HOME.
@@ -221,7 +248,13 @@ export async function execute(options: Options, mergeOnly = false, collab1Commit
     if (options.resume) {
       state = JSON.parse(readFileSync(statePath, 'utf8')) as RunState
       if (state.version !== 1 || state.plan.commit !== commit || JSON.stringify(state.plan.parts) !== JSON.stringify(options.parts)) throw new Error('Resume options differ')
-      if (treeDigest(import.meta.dir) !== state.kitHash) throw new Error('Kit changed since this run; review before resume')
+      const mergingKitHash = treeDigest(import.meta.dir)
+      if (!mergeOnly && mergingKitHash !== state.kitHash) throw new Error('Kit changed since this run; review before resume')
+      // Explicit merge is read-only with respect to submissions and jobs.json.
+      // Admit a later kit only after every recorded job/intent is confirmed ended.
+      if (mergeOnly && await hasUnfinishedJobs(state, scheduler)) return reportIncomplete(output, commit, 'recorded jobs are unfinished or unconfirmed')
+      if (!/^[a-f0-9]{64}$/.test(state.kitHash)) throw new Error('Invalid recorded kit hash')
+      kit = { runKitHash: state.kitHash, mergingKitHash, ...(mergingKitHash !== state.kitHash ? { label: 'merged by a later kit' as const } : {}) }
       if (treeDigest(tree) !== state.treeHash || Object.entries(state.contexts).some(([ctx, hash]) => treeDigest(join(output, ctx)) !== hash)) throw new Error('Recorded tree/context changed')
       modules = await commitModules(tree)
       const rebuilt = makePlan(tree, modules, state.plan)
@@ -231,6 +264,7 @@ export async function execute(options: Options, mergeOnly = false, collab1Commit
       modules = await commitModules(tree)
       const plan = makePlan(tree, modules, { commit, latest: await resolveLatest(tree), parts: options.parts, ...modelInputs(modules, options.parts) })
       state = newState(plan, treeDigest(tree), prepareContexts(tree, output, plan)); state.kitHash = treeDigest(import.meta.dir); state.packageSha256 = createHash('sha256').update(readFileSync(join(output, 'lane/package.tgz'))).digest('hex'); save()
+      kit = { runKitHash: state.kitHash, mergingKitHash: state.kitHash }
       saveJson(join(output, 'plan.json'), plan)
     }
     if (options.dryRun) {
@@ -241,35 +275,36 @@ export async function execute(options: Options, mergeOnly = false, collab1Commit
     }
     let failure: string | undefined
     try { if (!mergeOnly) await admitAndRun(output, tree, state, scheduler, save) } catch { failure = 'scheduler driver failed' }
-    if (await hasUnfinishedJobs(state, scheduler)) return reportIncomplete(output, commit, failure ?? 'recorded jobs are unfinished or unconfirmed')
+    if (!mergeOnly && await hasUnfinishedJobs(state, scheduler)) return reportIncomplete(output, commit, failure ?? 'recorded jobs are unfinished or unconfirmed')
     const proof = collab1Commit ? proveCollabCommit(repo, commit, collab1Commit, join(output, 'prepare-home')) : undefined
     const evidence = await (deps.collect ?? collect)(output, state, scheduler, schedulerHome)
-    const collab = await readCollabEvidence(output, state.plan, modules, tree, proof)
+    const collab = await readCollabEvidence(collabOutput, state.plan, modules, tree, proof)
     const verdict = mergeVerdict(output, state.plan, evidence, modules, collab, state)
     if (failure) { verdict.outcome = 'FAIL'; verdict.reasons.unshift(failure) }
-    await writeVerdict(output, tree, state.plan, verdict, evidence, state.packageSha256, collab)
+    await writeVerdict(output, tree, state.plan, verdict, evidence, state.packageSha256, collab, kit)
     return failure ? 2 : verdict.outcome === 'PASS' ? 0 : 1
   } catch (error) {
     const reason = error instanceof Error && error.message.startsWith('collab1 proof ') ? error.message : 'preparation/resume failed'
     if ((options.resume && !state) || (state && await hasUnfinishedJobs(state, scheduler))) return reportIncomplete(output, commit, reason)
     const last = `SCHED-LANES FAIL ${commit} ${reason}`
-    saveJson(join(output, 'verdict.json'), { outcome: 'FAIL', commit, reasons: [reason], proofOnly: !!collab1Commit, requestedCollab1Commit: collab1Commit })
-    await Bun.write(join(output, 'report.md'), last + '\n')
+    const directory = join(collabOutput, 'collab1')
+    saveJson(join(output, 'verdict.json'), { outcome: 'FAIL', commit, reasons: [reason], kit, collab1: { directory }, proofOnly: !!collab1Commit, requestedCollab1Commit: collab1Commit })
+    await Bun.write(join(output, 'report.md'), [...kitReport(kit), `Collab1 directory: ${directory}`, '', last, ''].join('\n'))
     process.stdout.write(last + '\n')
     return 2
   } finally { lock.value.release() }
 }
-export async function runSchedLanes(argv: string[]): Promise<number> {
+export async function runSchedLanes(argv: string[], deps: DriverDeps = {}): Promise<number> {
   if (argv.length === 1 && argv[0] === '--help') { process.stdout.write(`${USAGE}\n`); return 0 }
   if (argv[0] === 'merge') {
     try {
-      const { output, collab1Commit } = parseMergeArgs(argv), state: RunState = JSON.parse(readFileSync(join(output, 'jobs.json'), 'utf8'))
-      return await execute({ output, commit: fullCommit(state.plan.commit), parts: state.plan.parts, resume: true, dryRun: false }, true, collab1Commit)
+      const { output, ...merge } = parseMergeArgs(argv), state: RunState = JSON.parse(readFileSync(join(output, 'jobs.json'), 'utf8'))
+      return await execute({ output, commit: fullCommit(state.plan.commit), parts: state.plan.parts, resume: true, dryRun: false }, true, merge, deps)
     } catch { process.stdout.write('SCHED-LANES FAIL invalid merge directory\n'); return 2 }
   }
   let options: Options
   try { options = parseArgs(argv) } catch (error) { process.stderr.write(`${(error as Error).message}\n${USAGE}\n`); return 64 }
-  try { return await execute(options) }
+  try { return await execute(options, false, {}, deps) }
   catch (error) { process.stderr.write(`sched-lanes: ${(error as Error).message}\n`); process.stdout.write(`SCHED-LANES FAIL ${options.commit} preparation/resume failed\n`); return 2 }
 }
 if (import.meta.main) process.exit(await runSchedLanes(process.argv.slice(2)))

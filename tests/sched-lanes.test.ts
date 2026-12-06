@@ -8,11 +8,11 @@ import * as codex from '../scripts/codex-login.ts'
 import { assertCoverage, commitModules, fullCommit, jobTimeout, makePlan, selectedParts, type Plan } from '../scripts/sched-lanes/plan.ts'
 import { archiveCommit, prepareContexts, treeDigest, baseDockerfile, imageDockerfile, pidBoundEntrypoint, preparationEnv } from '../scripts/sched-lanes/context.ts'
 import { jobContext, jobName, newState, runJobs, saveJson, submitArgs, type RunState, type Scheduler, type Status } from '../scripts/sched-lanes/scheduler.ts'
-import { admitAndRun, collect, execute, hasRedaction, parseArgs, parseMergeArgs, writeVerdict } from '../scripts/sched-lanes/sched-lanes.ts'
+import { admitAndRun, collect, execute, hasRedaction, parseArgs, parseMergeArgs, runSchedLanes, writeVerdict } from '../scripts/sched-lanes/sched-lanes.ts'
 import { mergeVerdict, laneProblems, type Evidence } from '../scripts/sched-lanes/verdict.ts'
 import { CODEX_CI_ARGS, collectCollab, readCollabEvidence, proveCollabCommit, COLLAB_PROOF_PATHS, remoteDirectory, scanCopiedFiles, sshArgs, startCollab } from '../scripts/sched-lanes/collab1.ts'
-import { requireKeylessEnvironment, verifyModel } from '../scripts/sched-lanes/collab1-remote.ts'
-import '../scripts/sched-lanes/collab1-part.ts'
+import { buildBase, remoteFailureReason, requireKeylessEnvironment, verifyModel } from '../scripts/sched-lanes/collab1-remote.ts'
+import { runCollabPart } from '../scripts/sched-lanes/collab1-part.ts'
 import { makeResults } from './test-helpers/ci-run.ts'
 import { scrubDiagnosticText } from './real-agent/ai-failure-diagnostics.ts'
 import { BURST_HOSTS, CODEX_MODEL, PARTS } from '../scripts/sched-lanes/settings.ts'
@@ -252,6 +252,22 @@ describe('fail-closed merge', () => {
 })
 
 describe('contained entries and clean image recipe', () => {
+  test('collab1 base builds uncapped with ci-base-build networking and progress; failure stays a safe reason', async () => {
+    const root = scratch(), calls: { argv: string[]; log: string }[] = []
+    const run = async (argv: string[], log: string) => { calls.push({ argv, log }); return 0 }
+    await buildBase(root, 'fixture-base', run)
+    expect(calls).toEqual([{ argv: ['docker', 'build', '--network=host', '--progress=quiet', '-t', 'fixture-base', join(root, 'kit/base')], log: 'base-build.log' }])
+    const reference = readFileSync(join(repo, 'scripts/ci-base-build.sh'), 'utf8')
+    for (const flag of ['--network=host', '--progress=quiet']) expect(reference).toContain(flag)
+    let failure: unknown
+    try { await buildBase(root, 'fixture-base', async () => 1) } catch (error) { failure = error }
+    expect(failure).toBeInstanceOf(Error)
+    expect((failure as Error).message).toBe('base build failed')
+    expect(remoteFailureReason(failure)).toBe('base build failed')
+    const refused = remoteFailureReason(new Error(fakeToken('sk-ant-', 'build-output')))
+    expect(refused).toBe('collab1 setup, runner or evidence failed; inspect locally')
+    assertNoLeak({ calls, failure, refused })
+  })
   test('0.10.0 binary uses its fixed digest without requesting a nonexistent sums asset', () => {
     const source = readFileSync(join(repo, 'docker/Dockerfile.test.base'), 'utf8'), generated = baseDockerfile(source)
     expect(generated).toContain('a64c84133cee4a7f981c6967645fbbdd3bcf7979adc6e8a772bad33362493540')
@@ -483,6 +499,173 @@ async function driverFixture() {
   return { root, commit, p, treeHash, kitHash }
 }
 
+async function completeDriverFixture() {
+  const fixture = await driverFixture(), { root, p, commit, treeHash, kitHash } = fixture
+  const s = { ...state(p), treeHash, kitHash, contexts: {} }, rows = evidence(p, root)
+  s.jobs = Object.fromEntries(rows.map(e => [e.key, { phase: 'submitted' as const, id: e.id, host: BURST_HOSTS[0] }]))
+  const collab = collabFixture(root, p); collab.m.commit = commit; collab.write()
+  const calls: string[] = []
+  const scheduler: Scheduler = {
+    async submit() { calls.push('submit'); throw new Error('submit forbidden') },
+    async wait() { calls.push('wait'); throw new Error('wait forbidden') },
+    async status(id) { calls.push('status'); return rows.find(e => e.id === id)!.status! },
+  }
+  const deps = { scheduler, collect: async () => { calls.push('collect'); return rows } }
+  return { ...fixture, s, rows, collab, calls, deps }
+}
+
+async function capturedDriver(output: string, action: () => Promise<number>) {
+  const stdout: string[] = [], write = spyOn(process.stdout, 'write').mockImplementation(chunk => { stdout.push(String(chunk)); return true })
+  let code: number
+  try { code = await action() } finally { write.mockRestore() }
+  assertNoLeak({ stdout, files: ['verdict.json', 'report.md', 'real-agent-failures.jsonl'].filter(f => existsSync(join(output, f))).map(f => writtenFile(join(output, f))) })
+  return { code, stdout: stdout.join('') }
+}
+
+describe('explicit merge from a sibling collab1 attempt', () => {
+  test('directory selection accepts either option order and rejects invalid paths, aliases and duplicates', () => {
+    const parent = scratch(), root = join(parent, 'run'), sibling = join(parent, 'attempt-2'), alias = join(parent, 'alias')
+    mkdirSync(root); mkdirSync(sibling); symlinkSync(root, alias)
+    const file = join(parent, 'file'); writeFileSync(file, 'not a directory')
+    expect(parseMergeArgs(['merge', root, '--collab1-dir', sibling])).toEqual({ output: root, collab1Dir: sibling })
+    for (const flags of [['--collab1-dir', sibling, '--collab1-commit', sha], ['--collab1-commit', sha, '--collab1-dir', sibling]]) {
+      expect(parseMergeArgs(['merge', root, ...flags])).toEqual({ output: root, collab1Dir: sibling, collab1Commit: sha })
+    }
+    for (const directory of ['relative', join(parent, 'missing'), root, join(root, '../run'), alias, file]) {
+      expect(() => parseMergeArgs(['merge', root, '--collab1-dir', directory])).toThrow()
+    }
+    for (const flags of [['--collab1-dir'], ['--collab1-dir', sibling, '--collab1-dir', sibling], ['--collab1-commit', sha, '--collab1-commit', sha], ['--collab1-dir', sibling, '--resume']]) {
+      expect(() => parseMergeArgs(['merge', root, ...flags])).toThrow()
+    }
+    expect(() => parseArgs([sha, '--output', root, '--collab1-dir', sibling])).toThrow()
+  })
+
+  test('standalone collab1 starts in an empty sibling without jobs.json and refuses a second fresh start', async () => {
+    const { root, commit, p } = await driverFixture(), parent = scratch(), sibling = join(parent, 'attempt-2')
+    mkdirSync(sibling)
+    const source = collabFixture(root, p); source.m.commit = commit; source.write()
+    const calls: string[][] = []
+    const transfer = { async call(argv: string[]) {
+      calls.push(argv)
+      if (calls.length === 4 || calls.length === 6) return { code: 0, text: JSON.stringify(source.m) }
+      if (calls.length === 5) cpSync(source.files, argv.at(-1)!, { recursive: true })
+      return { code: 0, text: '' }
+    } }
+    const started = await capturedDriver(sibling, () => runCollabPart([commit, '--output', sibling], transfer))
+    expect(started.code).toBe(0); expect(started.stdout).toContain('SCHED-LANES-COLLAB1 PASS')
+    expect(calls).toHaveLength(5)
+    expect(existsSync(join(sibling, 'jobs.json'))).toBe(false)
+    const saved = readFileSync(join(sibling, 'collab1-state.json'), 'utf8'), hash = treeDigest(join(sibling, 'collab1'))
+    expect(JSON.parse(saved).phase).toBe('collected')
+    const refused = await capturedDriver(sibling, () => runCollabPart([commit, '--output', sibling], transfer))
+    expect(refused.code).toBe(1); expect(refused.stdout).toContain('collab1 already started; use --resume, never rerun')
+    expect(calls).toHaveLength(5)
+    expect(readFileSync(join(sibling, 'collab1-state.json'), 'utf8')).toBe(saved)
+    expect(treeDigest(join(sibling, 'collab1'))).toBe(hash)
+    expect((await capturedDriver(sibling, () => runCollabPart([commit, '--output', sibling, '--resume'], transfer))).code).toBe(0)
+    expect(calls).toHaveLength(6)
+    expect(calls[5]![2]).not.toContain('nohup')
+    assertNoLeak({ calls, state: writtenFile(join(sibling, 'collab1-state.json')), failure: writtenFile(join(sibling, 'collab1-failure.json')) })
+  }, 60000)
+
+  test('merge uses only the selected attempt, preserves attempt one, and keeps all collab1 checks', async () => {
+    const { root, commit, p, s, collab, calls, deps } = await completeDriverFixture(), parent = scratch()
+    collab.m.outcome = 'FAIL'; collab.m.laneExit = 1; collab.write()
+    saveJson(join(root, 'jobs.json'), s)
+    const saved = readFileSync(join(root, 'jobs.json'), 'utf8'), firstHash = treeDigest(join(root, 'collab1'))
+    const proofCommit = 'dfdd564d9efd148066d86997e23cc242f6590af9'
+    for (const mode of ['same', 'proof', 'wrong-commit', 'wrong-proof-commit', 'digest', 'secret', 'lane-skip', 'heavy-coverage']) {
+      const sibling = join(parent, mode), chosen = collabFixture(sibling, p), proof = mode.includes('proof')
+      chosen.m.commit = proof ? proofCommit : commit
+      if (mode.startsWith('wrong-')) chosen.m.commit = sha
+      if (mode === 'secret') writeFileSync(join(chosen.files, 'extra.log'), fakeToken('sk-ant-', 'copied-evidence'))
+      if (mode === 'lane-skip') writeFileSync(join(chosen.files, 'lane/results.json'), ci.serializeResults({ ...laneFrom(sibling), skippedChecks: ['package-hash'] }))
+      if (mode === 'heavy-coverage') {
+        const file = join(chosen.files, 'heavy/job-codex.json'), heavy = JSON.parse(readFileSync(file, 'utf8'))
+        heavy.results.pop(); writeFileSync(file, JSON.stringify(heavy))
+      }
+      chosen.m.exportHash = treeDigest(chosen.files)
+      if (mode === 'digest') writeFileSync(join(chosen.files, 'extra.log'), 'changed after export')
+      chosen.write()
+      const chosenHash = treeDigest(join(sibling, 'collab1'))
+      const result = await capturedDriver(root, () => runSchedLanes(['merge', root, '--collab1-dir', sibling, ...(proof ? ['--collab1-commit', proofCommit] : [])], deps))
+      const pass = ['same', 'proof'].includes(mode), verdict = JSON.parse(readFileSync(join(root, 'verdict.json'), 'utf8'))
+      expect(result.code).toBe(pass ? 0 : 1); expect(verdict.outcome).toBe(pass ? 'PASS' : 'FAIL')
+      expect(verdict.collab1.directory).toBe(join(sibling, 'collab1'))
+      expect(verdict.proofOnly).toBe(proof)
+      expect(readFileSync(join(root, 'report.md'), 'utf8')).toContain(`Collab1 directory: ${join(sibling, 'collab1')}`)
+      expect(treeDigest(join(root, 'collab1'))).toBe(firstHash)
+      expect(treeDigest(join(sibling, 'collab1'))).toBe(chosenHash)
+      expect(readFileSync(join(root, 'jobs.json'), 'utf8')).toBe(saved)
+    }
+    // The default still uses attempt one's FAIL; a missing selected attempt
+    // cannot borrow even a passing default directory.
+    expect((await capturedDriver(root, () => runSchedLanes(['merge', root], deps))).code).toBe(1)
+    collab.m.outcome = 'PASS'; collab.m.laneExit = 0; collab.write()
+    const passingHash = treeDigest(join(root, 'collab1')), empty = join(parent, 'empty'); mkdirSync(empty)
+    expect((await capturedDriver(root, () => runSchedLanes(['merge', root, '--collab1-dir', empty], deps))).code).toBe(1)
+    expect(JSON.parse(readFileSync(join(root, 'verdict.json'), 'utf8')).collab1.directory).toBe(join(empty, 'collab1'))
+    expect(treeDigest(join(root, 'collab1'))).toBe(passingHash)
+    expect(calls).not.toContain('submit'); expect(calls).not.toContain('wait')
+  }, 60000)
+})
+
+describe('merge of a run made by an older kit', () => {
+  test('resume rejects a changed kit; only a terminal explicit merge records both hashes without changing jobs.json', async () => {
+    const { root, commit, p, s, rows, calls, deps, kitHash } = await completeDriverFixture()
+    s.kitHash = '0'.repeat(64)
+    expect(s.kitHash).not.toBe(kitHash)
+    for (const mode of ['resume', 'complete', 'running', 'intent', 'unavailable']) {
+      const savedState = structuredClone(s)
+      rows[0]!.status!.terminal = mode !== 'running'
+      if (mode === 'intent') savedState.jobs[rows[0]!.key] = { phase: 'submitting', host: BURST_HOSTS[0] }
+      saveJson(join(root, 'jobs.json'), savedState)
+      const saved = readFileSync(join(root, 'jobs.json'), 'utf8')
+      calls.length = 0
+      const chosenDeps = mode === 'unavailable' ? { ...deps, scheduler: { ...deps.scheduler, async status() { throw new Error(fakeToken('sk-ant-', 'unknown-status')) } } } : deps
+      const args = mode === 'resume' ? [commit, '--output', root, '--resume'] : ['merge', root]
+      const result = await capturedDriver(root, () => runSchedLanes(args, chosenDeps))
+      expect(calls).not.toContain('submit'); expect(calls).not.toContain('wait')
+      if (mode === 'complete') {
+        expect(result.code).toBe(0); expect(calls).toContain('collect')
+        const verdict = JSON.parse(readFileSync(join(root, 'verdict.json'), 'utf8'))
+        expect(verdict.outcome).toBe('PASS')
+        expect(verdict.kit).toEqual({ runKitHash: s.kitHash, mergingKitHash: kitHash, label: 'merged by a later kit' })
+        const report = readFileSync(join(root, 'report.md'), 'utf8')
+        expect(report).toContain(`Kit: ${s.kitHash}; merged by a later kit: ${kitHash}`)
+      } else {
+        expect(result.code).toBe(2); expect(calls).not.toContain('collect')
+        if (mode === 'resume') expect(result.stdout).toContain('SCHED-LANES FAIL')
+        else {
+          expect(result.stdout).toContain('SCHED-LANES INCOMPLETE')
+          expect(existsSync(join(root, 'verdict.json'))).toBe(false); expect(existsSync(join(root, 'report.md'))).toBe(false)
+        }
+      }
+      expect(readFileSync(join(root, 'jobs.json'), 'utf8')).toBe(saved)
+    }
+  }, 60000)
+
+  test('a later merging kit still rejects tree, context, plan, package, canary, placement and collab1 mismatches', async () => {
+    const { root, s, rows, deps, collab } = await completeDriverFixture()
+    for (const mode of ['tree', 'context', 'plan', 'package', 'canary', 'placement', 'collab1']) {
+      const savedState = structuredClone(s); savedState.kitHash = '0'.repeat(64)
+      if (mode === 'tree') savedState.treeHash = '1'.repeat(64)
+      if (mode === 'context') savedState.contexts = { tree: '1'.repeat(64) }
+      if (mode === 'plan') savedState.plan.jobs[0]!.deadlineSeconds++
+      if (mode === 'package') savedState.packageSha256 = '1'.repeat(64)
+      if (mode === 'canary') savedState.canaries[rows[0]!.key] = 'f'.repeat(ci.CANARY_LENGTH)
+      rows[0]!.status!.requested_host = mode === 'placement' ? BURST_HOSTS[1] : BURST_HOSTS[0]
+      collab.m.commit = mode === 'collab1' ? sha : s.plan.commit; collab.write()
+      saveJson(join(root, 'jobs.json'), savedState)
+      const saved = readFileSync(join(root, 'jobs.json'), 'utf8')
+      expect((await capturedDriver(root, () => runSchedLanes(['merge', root], deps))).code).not.toBe(0)
+      const verdict = JSON.parse(readFileSync(join(root, 'verdict.json'), 'utf8'))
+      expect(verdict.outcome).toBe('FAIL'); expect(verdict.kit.label).toBe('merged by a later kit')
+      expect(readFileSync(join(root, 'jobs.json'), 'utf8')).toBe(saved)
+    }
+  }, 60000)
+})
+
 describe('terminal placement verdict', () => {
   test.each(['short-name', 'fqdn', 'wrong-request', 'missing-request', 'wrong-remote', 'similar-prefix'])('%s remains consistent through resume, merge and proof merge', async placement => {
     const { root, commit, p, treeHash, kitHash } = await driverFixture()
@@ -510,7 +693,7 @@ describe('terminal placement verdict', () => {
       const output: string[] = [], write = spyOn(process.stdout, 'write').mockImplementation(chunk => { output.push(String(chunk)); return true })
       let code: number
       try {
-        code = await execute({ commit, output: root, parts: p.parts, resume: true, dryRun: false }, mode !== 'resume', proofCommit,
+        code = await execute({ commit, output: root, parts: p.parts, resume: true, dryRun: false }, mode !== 'resume', { collab1Commit: proofCommit },
           { scheduler, collect: async () => rows })
       } finally { write.mockRestore() }
       const verdict = JSON.parse(readFileSync(join(root, 'verdict.json'), 'utf8'))

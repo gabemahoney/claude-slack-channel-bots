@@ -5158,6 +5158,9 @@ commit's classifiers, timing and matrix to partition burst and heavy work.
 submit reply retains an uncertain intent; resume never submits it again.
 `sched-lanes.ts` verifies the archive, kit, contexts and plan before resume,
 collects completed job evidence and writes the combined verdict.
+An explicit merge may use a changed kit after all recorded jobs and intents
+are confirmed terminal; it preserves `jobs.json`, retains the archive and
+evidence checks, and records the original and merging kit hashes.
 It withholds that verdict while any recorded job is non-terminal or cannot
 be queried, or a submit intent is unconfirmed. Such a run reports
 `INCOMPLETE` with exit 2 and preserves its resumable state; terminal build
@@ -5176,8 +5179,12 @@ never consumes raw Docker inspection. Missing or partial evidence fails.
 `collab1-part.ts` is a separate operator-only SSH/SCP entry. Its remote
 helper runs the reference test-41 and Codex-only runners sequentially with
 collab1's own login and model, preserving their lease and integrity checks.
+It builds the base without resource caps as `/ci` does; the reference runners
+retain their container run caps.
 It refuses any Claude credential/routing variable or GH_TOKEN; no login
 leaves the VM. `collab1.ts` validates the copied manifest, results and scans.
+`merge --collab1-dir` reads a separate attempt's `collab1/` only, records that
+path and preserves the scheduler directory's original collab1 evidence.
 The main driver only reads that evidence and never performs SSH.
 
 Normal merge requires all three parts at one commit. The explicit

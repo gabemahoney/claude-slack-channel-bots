@@ -17,7 +17,7 @@ export interface CollabCommitProof {
   schedulerCommit: string; collab1Commit: string
   objects: { path: string; scheduler: string; collab1: string }[]
 }
-export interface CollabEvidence { problems: string[]; manifest?: CollabManifest; proof?: CollabCommitProof; results: import('../real-agent-matrix.ts').MatrixResult[] }
+export interface CollabEvidence { directory?: string; problems: string[]; manifest?: CollabManifest; proof?: CollabCommitProof; results: import('../real-agent-matrix.ts').MatrixResult[] }
 export interface Transfer {
   call(argv: string[], input?: Uint8Array): Promise<{ code: number; text: string }>
 }
@@ -96,7 +96,8 @@ export function scanCopiedFiles(root: string, scrub: (text: string, env: NodeJS.
   return flagged
 }
 export async function readCollabEvidence(output: string, plan: Plan, modules: Modules, tree: string, proof?: CollabCommitProof): Promise<CollabEvidence> {
-  const evidence: CollabEvidence = { problems: [], results: [], ...(proof ? { proof } : {}) }, root = join(output, 'collab1'), files = join(root, 'evidence')
+  const root = join(output, 'collab1'), files = join(root, 'evidence')
+  const evidence: CollabEvidence = { directory: root, problems: [], results: [], ...(proof ? { proof } : {}) }
   try {
     const m: CollabManifest = JSON.parse(readFileSync(join(root, 'manifest.json'), 'utf8')); evidence.manifest = m
     if (proof && proof.schedulerCommit !== plan.commit) throw new Error('collab1 proof scheduler commit differs')

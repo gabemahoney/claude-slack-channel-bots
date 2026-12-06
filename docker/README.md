@@ -2949,6 +2949,24 @@ archive to a new run directory. `--resume` on the operator command only
 collects that existing run; it never launches it again. A host-key/bastion
 failure is FAIL. Neither command changes known_hosts.
 
+For an approved second attempt, use a new empty sibling output directory;
+the standalone operator command needs no scheduler `jobs.json` there:
+
+```sh
+bun scripts/sched-lanes/collab1-part.ts FULL_40_HEX_COMMIT --output /absolute/run-dir-collab1-a2
+bun scripts/sched-lanes/sched-lanes.ts merge /absolute/run-dir --collab1-dir /absolute/run-dir-collab1-a2
+```
+
+`--collab1-dir` selects only that directory's `collab1/` evidence. It never
+falls back to the scheduler directory's `collab1/`, or overwrites or removes
+the first attempt. The selected directory must exist, be absolute and differ
+from the scheduler directory (including through a symlink). All manifest,
+commit, digest, secret-scan and coverage checks still apply. Both verdict and
+report record the selected `collab1/` path. Without the option, merge uses
+the scheduler directory's `collab1/` as usual. An existing
+`collab1-state.json` still refuses a fresh operator start; `--resume` only
+collects that attempt.
+
 Test-1 plus test-41 and `--codex-only` require no Claude key or judge.
 The remote helper refuses before running any child if its login-shell
 environment contains any `CI_ANTHROPIC_*`, `ANTHROPIC_*` or `GH_TOKEN`
@@ -2960,6 +2978,9 @@ operator may run collab1 at a different full SHA and explicitly request:
 ```sh
 bun scripts/sched-lanes/sched-lanes.ts merge /absolute/run-dir --collab1-commit FULL_40_HEX_COLLAB1_COMMIT
 ```
+
+Combine `--collab1-commit` with `--collab1-dir` when that proof uses a separate
+attempt directory.
 
 This proof-only option checks Git object equality for `tests/integration`
 (including its libraries and fixtures), `tests/real-agent`, `tests/fixtures`,
@@ -2979,7 +3000,8 @@ only PATH, HOME and a private TMPDIR. It checks the model with the commit's
 own config reader before each runner, never edits the config, and uses the
 containers' pinned Codex, never the VM's host Codex binary.
 
-The remote helper builds the base from public pinned AD assets, then runs
+The remote helper builds the base from public pinned AD assets, using
+`--network=host --progress=quiet` as in `ci-base-build.sh`, then runs
 the commit's `ci-run.ts` test-41 selection and
 `real-agent-matrix.ts --codex-only` sequentially. The read-write single-file
 mount, login lease, UID/owner/mode/inode checks, survivor-label refusal,
@@ -2987,8 +3009,8 @@ core-dump limit and token scans remain the reference runners' responsibility.
 Nothing carrying a login goes to a scheduler; never copy a login or use a
 read-only mount. Dev2's login never leaves dev2, and collab1's never leaves
 collab1. If Docker registry/API connections time out, ask the sysadmin about
-the mtu=1460 network fix; the kit keeps the default bridge and does not apply
-that fix automatically.
+the mtu=1460 network fix; the kit keeps the default bridge for test containers
+and does not apply that fix automatically.
 
 ### Scheduler jobs
 
@@ -2997,9 +3019,11 @@ that fix automatically.
 | 17 bursts, each test-1 then one burst | off | 5 / 2 GiB | writable, private | measured formula below |
 | Claude heavy jobs 1/2/3: 12/34/12 invocations | on: model gateway, storage.googleapis.com for Claude binaries, registry.npmjs.org for package dependencies | 2 / 2 GiB | readonly | 3 h |
 
-Caps come from the target commit's `/ci` constants. Builds have the same
-memory cap: a failed 2 GiB build is a failure to investigate, never permission
-to raise it. A burst's in-job deadline is the archived runner's
+Run caps come from the target commit's `/ci` constants. Image builds are
+uncapped, as in `/ci`; only runs are capped by the kit and reference runners.
+The scheduler's `build_memory` allowance is external scheduler policy, not a
+kit-imposed build cap; ask sysadmin if that allowance prevents a build.
+A burst's in-job deadline is the archived runner's
 `ceil(shardLimitMs(expected_seconds, null) / 1000)` seconds: currently
 `max(1800, 2 × expected_seconds + 900)`. Expected time includes test-1 and
 the selected script from `tests/ci-durations.tsv`. The scheduler timeout is
@@ -3039,7 +3063,12 @@ canary per burst, persisted before submission. Each submit intent and then
 its returned ID are persisted before waiting. A lost submit response is an unconfirmed intent: stop for manual
 reconciliation, never retry automatically. Resume checks the archived tree,
 contexts, kit and plan and continues only recorded submissions and unstarted
-host lanes. Keep the kit unchanged through a run. Host placement checks the
+host lanes. Submission-capable `--resume` refuses a changed kit; explicit
+`merge` may use a later kit only after every recorded job is terminal and
+every intent confirmed, preserves `jobs.json`, and records both
+`kit.runKitHash` and `kit.mergingKitHash` in the verdict and report labelled
+"merged by a later kit", with all existing integrity checks retained.
+Host placement checks the
 recorded host against `requested_host`; `remote_host` may be the same short
 name or its FQDN with exactly that first label. The same validator checks
 final evidence in normal runs, resume, merge and proof-only merge; a terminal

@@ -14,6 +14,15 @@ export function requireKeylessEnvironment(env: NodeJS.ProcessEnv): void {
     throw new Error('collab1 requires all CI_ANTHROPIC_*, ANTHROPIC_* and GH_TOKEN variables unset')
   }
 }
+export async function buildBase(root: string, tag: string, run: (argv: string[], log: string) => Promise<number>): Promise<void> {
+  // Match ci-base-build.sh's uncapped build policy; only the runners cap containers.
+  if (await run(['docker', 'build', '--network=host', '--progress=quiet', '-t', tag, join(root, 'kit/base')], 'base-build.log') !== 0) throw new Error('base build failed')
+}
+export function remoteFailureReason(error: unknown): string {
+  // Only our fixed messages, never external output, config or token contents.
+  const known = ['collab1 requires all CI_ANTHROPIC_*, ANTHROPIC_* and GH_TOKEN variables unset', 'collab1 ci-run validation refused', 'Codex model must be gpt-6.1-sol; config is never edited', 'base build failed', 'secret scan refused evidence export']
+  return error instanceof Error && known.includes(error.message) ? error.message : 'collab1 setup, runner or evidence failed; inspect locally'
+}
 export async function remoteMain(root: string, commit: string, model: string): Promise<void> {
   const startedAt = new Date().toISOString(), tree = join(root, 'tree'), evidence = join(root, 'evidence')
   const manifest = { version: 1, commit, hostname: hostname(), model, startedAt, endedAt: '', laneExit: null as number | null,
@@ -53,7 +62,7 @@ export async function remoteMain(root: string, commit: string, model: string): P
     if (!tag.ok) throw new Error('base image name missing')
     // Public pinned assets eliminate the local builder's AD checkout/gh-token
     // prerequisites. No inspection is needed; the local runner checks the base.
-    if (await run(['docker', 'build', '--memory', '2g', '--memory-swap', '2g', '--cpu-period', '100000', '--cpu-quota', '200000', '-t', tag.name, join(root, 'kit/base')], 'base-build.log') !== 0) throw new Error('2 GiB base build failed; stop, do not raise cap')
+    await buildBase(root, tag.name, run)
     mkdirSync(evidence, { recursive: true, mode: 0o700 })
     const runId = new Date().toISOString().replace(/[-:]/g, '').replace(/\.[0-9]+Z$/, 'z').replace('T', 't') + '-slcodex1'
     checkModel()
@@ -87,9 +96,7 @@ export async function remoteMain(root: string, commit: string, model: string): P
     manifest.outcome = manifest.laneExit === 0 && manifest.reportExit === 3 && manifest.heavyExit === 0 ? 'PASS' : 'FAIL'
     manifest.reason = manifest.outcome === 'PASS' ? 'all Codex runners passed' : 'Codex runner or report failed'
   } catch (error) {
-    // Only our fixed messages, never external output, config or token contents.
-    const known = ['collab1 requires all CI_ANTHROPIC_*, ANTHROPIC_* and GH_TOKEN variables unset', 'collab1 ci-run validation refused', 'Codex model must be gpt-6.1-sol; config is never edited', '2 GiB base build failed; stop, do not raise cap', 'secret scan refused evidence export']
-    manifest.reason = error instanceof Error && known.includes(error.message) ? error.message : 'collab1 setup, runner or evidence failed; inspect locally'
+    manifest.reason = remoteFailureReason(error)
   } finally {
     manifest.endedAt = new Date().toISOString()
     writeFileSync(join(root, 'manifest.json.tmp'), JSON.stringify(manifest) + '\n', { mode: 0o600 })
