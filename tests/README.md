@@ -1519,6 +1519,21 @@ independently completed duplicate copies. They reject classifier stops
 with or without exact JSON, late linked stops, synthetic/API-error answers,
 fallback, unfinished duplicates and spoof actions, and reject `stop` mode.
 
+Late-reference acceptance and rejection use the importable pure predicates in
+`tests/real-agent/ai-readback-verdicts.ts`. Rejection requires exit 1, the
+expected reason matched against `stderr.trimEnd()` and no completed read-back
+record; the AC15 denied-action reason stays anchored to the whole message.
+Acceptance requires exit 0 and the exact final-part sequence, part, receipt,
+session and model in the emitted record. Host cases in
+`real-ai-classifier-stop.test.ts` apply those same predicates to real
+`ai-readback.ts` child-process results with the seeded AC15 body, both with and
+without a denied reaction after completed exact JSON. They show the raw
+stderr anchor fails on the CLI newline and reject prefixed/suffixed reasons,
+wrong exits, success records on rejection and incorrect acceptance identities.
+Only the CI-image marker is substituted in the isolated child; receipt audits,
+production parsers, CLI logic and stdout/stderr remain real. These host cases
+need no container, installed package, native agent or model call.
+
 Run these controls only in the marked `cscb-ci-base:v11` image or a CI test
 image derived from it (see
 `docker/README.md`), which supplies Bun, Python 3, Bash and jq. Set

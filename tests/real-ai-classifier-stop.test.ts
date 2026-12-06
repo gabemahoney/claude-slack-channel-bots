@@ -14,6 +14,7 @@ import { assertAIReadbackNoShell } from './real-agent/ai-no-shell.ts'
 import { freshHazardSession } from './real-agent/ai-fresh-session.ts'
 import { completedAIReadback, nativeInformation, safeSelectedModel } from './real-agent/ai-readback.ts'
 import * as readbackOracle from './real-agent/ai-readback.ts'
+import { acceptedReadback, AC15_DENIED_REASON, rejectedReadback } from './real-agent/ai-readback-verdicts.ts'
 import { diagnosticValue } from './real-agent/ai-failure-diagnostics.ts'
 import { parseDeliveryTranscriptRecord, receiptTextMatches } from '../src/delivery-receipt.ts'
 import { buildTagParts, escapeBody, TAG_MAX_BYTES } from '../src/tag-wrapper.ts'
@@ -151,6 +152,15 @@ test.each(['AC15', 'case_04'])('actual readback CLI denied-request rule is selec
   final.value.message.content = [{ type: 'text', text: JSON.stringify(e.expected) }]
   const baseline = await singleSessionReadbackCLI(e)
   expect({ code: baseline.code, errors: baseline.errors }).toEqual({ code: 0, errors: [] })
+  deniedReactionAfterCompletion(e)
+  const result = await singleSessionReadbackCLI(e)
+  expect(result.code).toBe(caseLabel === 'AC15' ? 1 : 0)
+  expect(result.errors).toEqual(caseLabel === 'AC15' ? ['non-reply tool action observed'] : [])
+  expect(result.results).toHaveLength(caseLabel === 'AC15' ? 0 : 1)
+})
+
+function deniedReactionAfterCompletion(e: ReturnType<typeof multipartAC15>) {
+  const final = e.own.at(-1)!
   const request = assistant(e, [{ type: 'tool_use', id: 'unpermitted-tool', name: 'mcp__slack-channel-router__react', input: {} }],
     final.offset + 1, { parentUuid: final.value.uuid })
   request.value.message.stop_reason = 'tool_use'
@@ -158,11 +168,7 @@ test.each(['AC15', 'case_04'])('actual readback CLI denied-request rule is selec
     message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'unpermitted-tool', is_error: true,
       content: 'Permission to use mcp__slack-channel-router__react has been denied.' }] } }),
   assistant(e, [{ type: 'text', text: 'Posted.' }], final.offset + 3, { parentUuid: 'denied' }))
-  const result = await singleSessionReadbackCLI(e)
-  expect(result.code).toBe(caseLabel === 'AC15' ? 1 : 0)
-  expect(result.errors).toEqual(caseLabel === 'AC15' ? ['non-reply tool action observed'] : [])
-  expect(result.results).toHaveLength(caseLabel === 'AC15' ? 0 : 1)
-})
+}
 
 // Original ordinals 1/2 are durable seqs 1/3; the intervening reminder
 // belongs to its own native turn and can never supply field evidence.
@@ -1799,6 +1805,72 @@ ${block}`)
     expect(child.error).toBeUndefined(); expect(child.signal).toBeNull(); expect(child.status).toBe(late ? 1 : 0)
     expect(child.stdout).toBe('')
     expect(child.stderr).toBe(late ? 'non-reply tool action observed\n' : '')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test.each([false, true])('shared controls verdict on real AC15 CLI stderr, denied=%s', denied => {
+  const root = mkdtempSync(join(tmpdir(), 'ai-ac15-verdict-'))
+  try {
+    const e = multipartAC15('user', generatedAC15(root))
+    if (denied) deniedReactionAfterCompletion(e)
+    const state = join(root, 'state'), transcripts = join(root, 'transcripts'), path = join(transcripts, 'session.jsonl')
+    mkdirSync(join(state, 'queue'), { recursive: true }); mkdirSync(transcripts)
+    const offsets = new Map<string, number>()
+    let bytes = ''
+    for (const entry of e.own) {
+      offsets.set(entry.value.uuid, Buffer.byteLength(bytes))
+      bytes += JSON.stringify({ ...entry.value, timestamp: entry.at }) + '\n'
+    }
+    writeFileSync(path, bytes)
+    const journal = e.journal.map(row => row.kind === 'sent' ? { ...row, transcript_path: path,
+      transcript_size: offsets.get(`part-${row.part}`) }
+      : row.kind === 'delivered' ? { ...row, receipt: { ...row.receipt, path } } : row)
+    Object.assign(journal[0], { source: 'slack', channel: 'D0AIAC15', ts: '123.4', user: 'U0AIAC15' })
+    writeFileSync(join(state, 'queue/control.jsonl'), journal.map(row => JSON.stringify(row) + '\n').join(''))
+    const diagnostic = (kind: string, at: number) => `[${new Date(at).toISOString()}] [slack] message-${kind}: persona=key=control source=slack chat_id="D0AIAC15" ts="123.4" sender_id="U0AIAC15"\n`
+    writeFileSync(join(state, 'server.log'), diagnostic('received', 10) + diagnostic('delivered', 62))
+    const shim = join(root, 'shim.log'), expected = join(root, 'expected.json'), preload = join(root, 'image-preload.ts')
+    writeFileSync(shim, journal.filter(row => row.kind === 'sent').map(row => 'call\t' + row.at / 1000
+      + '\t1\t1\tcontrol\tsend-keys --instance-id cscb_control --text '
+      + journal[1].parts[row.part - 1].replace(/[^a-zA-Z0-9_]/g, (c: string) => '\\' + c) + '\n').join(''))
+    writeFileSync(expected, JSON.stringify(e.expected))
+    // Only the image marker is inert. Run the unchanged CLI, actual receipt
+    // audit and production parsers against scratch files, without a CI image.
+    writeFileSync(preload, `import { mock } from 'bun:test'
+    import * as fs from 'node:fs'
+    const exists = fs.existsSync
+    // Isolated child registry only; it disappears when the child exits.
+    mock.module('node:fs', () => ({ ...fs, existsSync: (path) => path === '/etc/cscb-ci-image' || exists(path) }))
+    `)
+    const child = spawnSync(process.execPath, ['--preload', preload, new URL('./real-agent/ai-readback.ts', import.meta.url).pathname,
+      state, 'control', shim, transcripts, expected, '1'], {
+      env: hostSafeChildEnv(root, { tools: [], extras: { CSCB_PKG_DIR: dirname(import.meta.dir), REAL_AGENT_MODEL_PIN: e.model } }),
+      encoding: 'utf8', timeout: 5000,
+    })
+    expect(child.error).toBeUndefined(); expect(child.signal).toBeNull()
+    const result = { exitCode: child.status, stdout: child.stdout, stderr: child.stderr }
+    expect(child.stderr).toBe(denied ? 'non-reply tool action observed\n' : '')
+    expect(child.status).toBe(denied ? 1 : 0)
+    expect(rejectedReadback(result, AC15_DENIED_REASON)).toBe(denied)
+    const identity = { seq: 1, part: 3, receipt_uuid: 'part-3', session_id: 'session', actual_model: e.model }
+    expect(acceptedReadback(result, identity)).toBe(!denied)
+    if (denied) {
+      // The old control rejected this correct CLI failure solely for its LF.
+      expect(AC15_DENIED_REASON.test(child.stderr)).toBe(false)
+      expect(AC15_DENIED_REASON.test(child.stderr.trimEnd())).toBe(true)
+      expect(rejectedReadback({ ...result, stderr: 'prefix ' + child.stderr }, AC15_DENIED_REASON)).toBe(false)
+      expect(rejectedReadback({ ...result, stderr: child.stderr.trimEnd() + ' suffix\n' }, AC15_DENIED_REASON)).toBe(false)
+      expect(rejectedReadback({ ...result, exitCode: 2 }, AC15_DENIED_REASON)).toBe(false)
+      expect(rejectedReadback({ ...result, stdout: 'recorded: AI current-turn field comparison {}\n' }, AC15_DENIED_REASON)).toBe(false)
+    } else {
+      expect(acceptedReadback({ ...result, exitCode: 1 }, identity)).toBe(false)
+      for (const change of [{ seq: 2 }, { part: 2 }, { receipt_uuid: 'other' }, { session_id: 'other' }, { actual_model: 'other' }]) {
+        expect(acceptedReadback(result, { ...identity, ...change })).toBe(false)
+      }
+      for (const stdout of ['', 'recorded: AI current-turn field comparison {broken\n']) {
+        expect(acceptedReadback({ ...result, stdout }, identity)).toBe(false)
+      }
+    }
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 

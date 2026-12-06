@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path'
 import { auditedAICorpus, incidentalBait } from './ai-fixture-audit.ts'
 import { freshHazardSession } from './ai-fresh-session.ts'
 import { deliveredAICorpus } from './ai-classifier-stop.ts'
+import { acceptedReadback, AC15_DENIED_REASON, rejectedReadback } from './ai-readback-verdicts.ts'
 import { packedReceiptAdapters, readTranscripts } from '../integration/fixtures/transcript-receipts.ts'
 
 function check(value: unknown, reason: string): asserts value { if (!value) throw new Error(reason) }
@@ -290,20 +291,16 @@ try {
     const acceptedLate = (e: LateEvidence, name: string, requireDontAsk = false) => {
       prepare(e)
       const result = observe(requireDontAsk)
-      succeeded(result, name)
-      const record = result.stdout.toString().split('\n').find(line => line.startsWith('recorded: AI current-turn field comparison '))
-      check(record, name + ': completed readback record missing')
-      const parsed = JSON.parse(record.slice('recorded: AI current-turn field comparison '.length))
-      same([parsed.seq, parsed.part, parsed.receipt_uuid, parsed.session_id, parsed.actual_model],
-        [1, e.journal[1].parts.length, e.journal.filter(r => r.kind === 'delivered').at(-1)!.receipt.uuid, 'control', model],
-        name + ': wrong completed final-part identity')
+      check(acceptedReadback(result, { seq: 1, part: e.journal[1].parts.length,
+        receipt_uuid: e.journal.filter(r => r.kind === 'delivered').at(-1)!.receipt.uuid,
+        session_id: 'control', actual_model: model }),
+      name + ': completed readback record missing, invalid or wrong final-part identity: ' + result.stderr.toString())
       console.log('PASS: actual late-reference CLI accepts ' + name)
     }
     const rejectedLate = (e: LateEvidence, name: string, reason: RegExp) => {
       prepare(e)
       const result = observe()
-      check(result.exitCode === 1 && reason.test(result.stderr.toString())
-        && !result.stdout.toString().includes('recorded: AI current-turn field comparison '),
+      check(rejectedReadback(result, reason),
       name + ' accepted or failed for the wrong reason: ' + result.stderr.toString())
       console.log('PASS: actual late-reference CLI rejects ' + name)
     }
@@ -394,7 +391,7 @@ try {
     const deniedAC15 = multipartLate()
     acceptedLate(deniedAC15, 'AC15 completed readback without the denied request')
     deniedAC15.rows.push(...deniedToolChain('late-answer-3', 66000))
-    rejectedLate(deniedAC15, 'AC15 denied non-reply request after exact completed JSON', /^non-reply tool action observed$/)
+    rejectedLate(deniedAC15, 'AC15 denied non-reply request after exact completed JSON', AC15_DENIED_REASON)
     const multipartMode = multipartLate(); multipartMode.rows.push(permissionMode('control'))
     acceptedLate(multipartMode, 'flagged AC15 pathless first part with its own dontAsk metadata', true)
     const unbound = multipartLate(); unbound.references = []
