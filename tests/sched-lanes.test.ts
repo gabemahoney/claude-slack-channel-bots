@@ -1,0 +1,528 @@
+import { afterEach, describe, expect, spyOn, test } from 'bun:test'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import * as ci from '../scripts/ci-run.ts'
+import * as matrix from '../scripts/real-agent-matrix.ts'
+import * as codex from '../scripts/codex-login.ts'
+import { assertCoverage, commitModules, fullCommit, jobTimeout, makePlan, selectedParts, type Plan } from '../scripts/sched-lanes/plan.ts'
+import { archiveCommit, prepareContexts, treeDigest, baseDockerfile, imageDockerfile, pidBoundEntrypoint, preparationEnv } from '../scripts/sched-lanes/context.ts'
+import { jobContext, jobName, newState, runJobs, submitArgs, type RunState, type Scheduler, type Status } from '../scripts/sched-lanes/scheduler.ts'
+import { admitAndRun, collect, hasRedaction, parseArgs, parseMergeArgs, writeVerdict } from '../scripts/sched-lanes/sched-lanes.ts'
+import { mergeVerdict, laneProblems, type Evidence } from '../scripts/sched-lanes/verdict.ts'
+import { CODEX_CI_ARGS, collectCollab, readCollabEvidence, proveCollabCommit, COLLAB_PROOF_PATHS, remoteDirectory, scanCopiedFiles, sshArgs, startCollab } from '../scripts/sched-lanes/collab1.ts'
+import { requireKeylessEnvironment, verifyModel } from '../scripts/sched-lanes/collab1-remote.ts'
+import '../scripts/sched-lanes/collab1-part.ts'
+import { makeResults } from './test-helpers/ci-run.ts'
+import { scrubDiagnosticText } from './real-agent/ai-failure-diagnostics.ts'
+import { BURST_HOSTS, CODEX_MODEL, PARTS } from '../scripts/sched-lanes/settings.ts'
+import { assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials.ts'
+import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+
+const repo = resolve(import.meta.dir, '..'), modules = { ci, matrix, codex }, sha = 'a'.repeat(40)
+const roots: string[] = []
+const goodCollab = { problems: [], results: [] }
+function scratch(): string { const root = mkdtempSync(join(tmpdir(), 'sched-lanes-test-')); roots.push(root); return root }
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
+function plan(): Plan { return makePlan(repo, modules, { commit: sha, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' }) }
+function identity(p: Plan) { return { packageSha256: 'c'.repeat(64), canaries: Object.fromEntries(p.jobs.filter(j => j.part === 'bursts').map((j, i) => [j.key, (i + 1).toString(16).padStart(ci.CANARY_LENGTH, '0')])) } }
+function state(p = plan()): RunState { return { ...newState(p, 'tree', { lane: 'lane', heavy: 'heavy' }), ...identity(p), latestChecked: true } }
+function retainedBurst(output: string, p: Plan, key: string): string {
+  const job = p.jobs.find(j => j.key === key)!, dir = join(output, 'jobs', key, 'out/runner/shard-1')
+  mkdirSync(dir, { recursive: true })
+  const records = { 'canary.txt': identity(p).canaries[key], 'package.sha256': identity(p).packageSha256, 'dependency-fingerprint.txt': 'd'.repeat(64),
+    'result.txt': job.scripts.map(s => `start ${s}\nend ${s} pass 3.000`).join('\n') + '\ndone' }
+  for (const [name, content] of Object.entries(records)) writeFileSync(join(dir, name), content + '\n')
+  for (const script of job.scripts) writeFileSync(join(dir, script + '.log'), 'script passed\n')
+  return dir
+}
+
+function laneLog(scripts: string[]): string {
+  return [...scripts.map(s => `SCHED-LANES-EXPECT ${s}`), ...scripts.map(s => `SCHED-LANES-SCRIPT ${s} pass 3`), 'SCHED-LANES-RUNNER done', `SCHED-LANES PASS: ${scripts.length}/${scripts.length} scripts passed`, ''].join('\n')
+}
+function evidence(p: Plan, output: string): Evidence[] {
+  return p.jobs.filter(j => j.executor === 'scheduler').map((job, index) => {
+    const id = `job${index}`
+    if (job.part === 'bursts') retainedBurst(output, p, job.key)
+    const rows = (job.matrix?.invocations ?? job.codex?.invocations ?? []).map(i => ({
+      ...(job.codex ? { agent: 'codex', completed: true } : {}), script: i.script, trial: i.trial,
+      version: job.matrix?.version ?? codex.CODEX_VERSION, model: job.codex ? p.codexModel : i.model === 'opus' ? p.aiModel : p.model,
+      exit: 0, reported: true, duplicates: 0, tokens: { input: 1, output: 1, cache_read: 0, cache_creation: 0 },
+    }))
+    return { key: job.key, id, status: { id, terminal: true, state: 'succeeded', exit_code: 0, memory: job.memory, cpus: job.cpus, cgroups: job.cgroups, network: job.network,
+      name: jobName(p, job), context_dir: jobContext(output, job) },
+      runLog: rows.length ? rows.map(r => `real-agent-result: ${JSON.stringify(r)}\n`).join('') + 'SCHED-LANES-HEAVY PASS\n' : laneLog(job.scripts),
+      oomKilled: false, oomNotes: [], redacted: false, collectionProblems: [] }
+  })
+}
+
+describe('scheduler plan and options', () => {
+  test('exact commit inventory, container shapes, partition and measured timeouts', () => {
+    const p = plan()
+    expect(p.jobs.filter(j => j.part === 'bursts')).toHaveLength(17)
+    expect(p.jobs.filter(j => j.part === 'codex' && !j.codex)).toHaveLength(1)
+    expect(p.jobs.map(j => j.matrix?.invocations.length).filter(Boolean)).toEqual([12, 34, 12])
+    expect(p.jobs.at(-1)!.codex!.invocations).toHaveLength(15)
+    expect(p.otherLanes.lane2a).toHaveLength(11)
+    expect(p.otherLanes.exclusive).toEqual(['test-31-fmk-ack-burst.sh'])
+    expect(() => assertCoverage(p, modules)).not.toThrow()
+    for (const job of p.jobs.filter(j => !j.matrix && !j.codex)) expect(job.timeoutMinutes * 60 - job.deadlineSeconds).toBeGreaterThanOrEqual(600)
+  })
+  test('coverage refuses missing, extra, duplicate, overlap and same-size heavy substitutions', () => {
+    const change: ((p: Plan) => void)[] = [
+      p => { p.jobs.pop() }, p => { p.jobs.push(p.jobs[0]!) }, p => { p.jobs[0]!.scripts[1] = p.jobs[1]!.scripts[1]! },
+      p => { p.jobs[0]!.part = 'codex' },
+      p => { p.otherLanes.lane1.push(p.jobs[0]!.scripts[1]!) },
+      p => { p.jobs.find(j => j.matrix)!.matrix!.invocations[0]!.trial = 2 },
+    ]
+    for (const mutate of change) { const p = plan(); mutate(p); expect(() => assertCoverage(p, modules)).toThrow() }
+  })
+  test('strict SHA and part selection; scheduler-only subsets remain incomplete', () => {
+    for (const value of ['HEAD', 'abcd', sha + '\n', 'z'.repeat(40)]) expect(() => fullCommit(value)).toThrow()
+    expect(parseArgs([sha, '--output', '/tmp/fixture', '--parts', 'bursts,heavy']).parts).toEqual(['bursts', 'heavy'])
+    expect(selectedParts()).toEqual([...PARTS])
+    for (const value of ['heavy,heavy', '', 'invalid']) expect(() => selectedParts(value)).toThrow()
+    expect(jobTimeout(129, ci)).toEqual({ timeoutMinutes: 40, deadlineSeconds: 1800 })
+    expect(jobTimeout(1212, ci)).toEqual({ timeoutMinutes: 66, deadlineSeconds: 3324 })
+    expect(() => jobTimeout(NaN, ci)).toThrow()
+  })
+  test('each job uses committed caps, exact secrets, explicit model and required notices', () => {
+    const s = state(), output = '/tmp/output'
+    for (const j of s.plan.jobs.filter(j => j.executor === 'scheduler')) {
+      const argv = submitArgs(output, s, j, BURST_HOSTS[0])
+      const option = (key: string) => argv[argv.indexOf(key) + 1]
+      expect(option('--channel')).toBe('C0B1ZJJLJ9M'); expect(option('--notify')).toBe('all'); expect(option('--bot')).toBe('horde_dev_claude_slack_channel_bots')
+      expect(option('--memory')).toBe('2g')
+      expect(option('--cpus')).toBe(j.part === 'bursts' ? '5' : '2')
+      expect(option('--network')).toBe(j.part === 'bursts' ? 'off' : 'on')
+      expect(option('--cgroups')).toBe(j.part === 'bursts' ? 'writable' : 'readonly')
+      expect(option('--disk')).toBe('20g')
+      expect(argv.some(a => a.startsWith('ANTHROPIC_'))).toBe(false)
+      if (j.part === 'bursts') { expect(argv).not.toContain('--secret'); expect(option('--host')).toBe(BURST_HOSTS[0]); expect(argv).toContain('SCHED_PIDS_LIMIT=2048') }
+      if (j.matrix) { expect(option('--secret')).toBe('env:ANTHROPIC_API_KEY:CI_ANTHROPIC_API_KEY'); expect(option('--timeout')).toBe('3h') }
+      if (j.matrix?.runtimeLatest) expect(argv).toContain('SCHED_RUNTIME_LATEST=2.1.999')
+    }
+    s.mutex = 'burst'
+    const argv = submitArgs(output, s, s.plan.jobs[0]!, null)
+    expect(argv).toContain('--host-mutex'); expect(argv).toContain('burst'); expect(argv).not.toContain('--host')
+  })
+})
+
+describe('submit-once host lanes', () => {
+  function fake(s: RunState, output: string) {
+    const statuses = new Map<string, Status>(), hosts = new Map<string, string>(), submissions: string[][] = []
+    let failWait = false, next = 0
+    const scheduler: Scheduler = {
+      async submit(args) {
+        const id = `j${next++}`, option = (key: string) => args[args.indexOf(key) + 1]!
+        const host = args.includes('--host') ? option('--host') : undefined
+        if (host) { expect([...hosts.values()]).not.toContain(host); hosts.set(id, host) }
+        submissions.push(args)
+        statuses.set(id, { id, terminal: false, state: 'running', exit_code: null, memory: 0, cpus: 0, network: '', cgroups: '', name: option('--name'), context_dir: option('--context') })
+        return id
+      },
+      async status(id) { return statuses.get(id)! },
+      async wait(ids) {
+        if (failWait) { failWait = false; throw new Error('interrupted wait') }
+        // End one job only: other hosts must retain their slots.
+        const id = ids[0]!, status = statuses.get(id)!
+        status.terminal = true; status.state = 'succeeded'; status.exit_code = 0; hosts.delete(id)
+      },
+    }
+    return { scheduler, submissions, interrupt: () => { failWait = true } }
+  }
+  test('three host lanes serialize each host across partial waits and resume; no second submits', async () => {
+    const s = state(), output = scratch(), f = fake(s, output)
+    let saves = 0
+    f.interrupt()
+    await expect(runJobs(output, s, f.scheduler, () => { saves++ })).rejects.toThrow('interrupted')
+    expect(f.submissions).toHaveLength(6)
+    expect(Object.values(s.jobs).every(r => r.phase === 'submitted' && r.id)).toBe(true)
+    await runJobs(output, s, f.scheduler, () => { saves++ })
+    expect(f.submissions).toHaveLength(20); expect(saves).toBe(40)
+    await runJobs(output, s, f.scheduler, () => { saves++ })
+    expect(f.submissions).toHaveLength(20)
+  })
+  test('lost submit reply keeps intent and refuses automatic retry on resume', async () => {
+    const s = state(), output = scratch(), f = fake(s, output)
+    f.scheduler.submit = async () => { throw new Error('lost reply') }
+    await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('lost reply')
+    expect(Object.values(s.jobs)[0]?.phase).toBe('submitting')
+    await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('Unconfirmed submission')
+  })
+  test('strict latest failure precedes every submit; success runs once across resume', async () => {
+    const s = state(), output = scratch(), f = fake(s, output); s.latestChecked = false
+    let checks = 0
+    await expect(admitAndRun(output, repo, s, f.scheduler, () => {}, async () => { checks++; throw new Error('stale AD') })).rejects.toThrow('stale AD')
+    expect(f.submissions).toHaveLength(0)
+    await admitAndRun(output, repo, s, f.scheduler, () => {}, async () => { checks++ })
+    await admitAndRun(output, repo, s, f.scheduler, () => {}, async () => { throw new Error('second lookup') })
+    expect(checks).toBe(2)
+  })
+})
+
+describe('fail-closed merge', () => {
+  test('all 18 scripts and 73 invocation records pass; every subset fails overall', () => {
+    const p = plan(), output = scratch(), e = evidence(p, output)
+    expect(mergeVerdict(output, p, e, modules, goodCollab, identity(p)).outcome).toBe('PASS')
+    for (const parts of [selectedParts('bursts'), selectedParts('bursts,heavy'), selectedParts('heavy')]) {
+      const subset = { ...p, parts }
+      expect(mergeVerdict(output, subset, e.filter(x => parts.includes(p.jobs.find(j => j.key === x.key)!.part)), modules, goodCollab, identity(p)).outcome).toBe('FAIL')
+    }
+  })
+  test.each(['timed-out', 'cancelled', 'infrastructure-error', 'build-failed', 'rejected', 'failed', 'out-of-memory', 'disk-exceeded', 'queued', 'missing'])('scheduler %s never passes', bad => {
+    const p = plan(), output = scratch(), e = evidence(p, output)
+    e[0]!.status!.state = bad
+    expect(mergeVerdict(output, p, e, modules, goodCollab, identity(p)).outcome).toBe('FAIL')
+  })
+  test('resource, OOM, missing, duplicate, extra, collection and redaction controls', () => {
+    const controls: ((e: Evidence[]) => void)[] = [
+      e => { e.pop() }, e => { e.push(e[0]!) }, e => { e.push({ ...e[0]!, key: 'unplanned', id: 'extra' }) },
+      e => { e[1]!.id = e[0]!.id }, e => { e[0]!.status = null }, e => { e[0]!.status!.exit_code = 1 },
+      e => { e[0]!.status!.memory *= 2 }, e => { e[0]!.status!.cpus = 8 }, e => { e[0]!.status!.cgroups = 'readonly' },
+      e => { e[0]!.oomKilled = true }, e => { e[0]!.oomKilled = null }, e => { e[0]!.oomNotes.push('OOM kill observed') },
+      e => { e[0]!.runLog = null }, e => { e[0]!.redacted = true }, e => { e[0]!.runLog += '[REDACTED:TEST]\n' },
+      e => { e[0]!.runLog += 'VERDICT: FAIL retained guard\n' }, e => { e[0]!.collectionProblems.push('truncated') },
+    ]
+    for (const mutate of controls) { const p = plan(), output = scratch(), e = evidence(p, output); mutate(e); expect(mergeVerdict(output, p, e, modules, goodCollab, identity(p)).outcome).toBe('FAIL') }
+  })
+  test('lane protocol rejects every non-pass, duplicate, extra and malformed line', () => {
+    const j = plan().jobs[0]!, good = laneLog(j.scripts)
+    expect(laneProblems(j, good)).toEqual([])
+    for (const log of [good.replace(' pass 3', ' fail 3'), good.replace(' pass 3', ' notrun - dependency:test-1'), good.replace(' pass 3', ' unfinished -'), good.replace('RUNNER done', 'RUNNER deadline'), good.replace('RUNNER done', 'RUNNER exited'), good.replace(' pass 3', ' pass nope'), good + `SCHED-LANES-EXPECT ${j.scripts[0]}\n`, good.replace(j.scripts[1]!, 'test-999-extra.sh'), good.replace('SCHED-LANES PASS:', 'SCHED-LANES BOGUS:')]) expect(laneProblems(j, log).length).toBeGreaterThan(0)
+  })
+  test('heavy malformed, missing, duplicate and wrong model cannot pass', () => {
+    const controls: ((e: Evidence[]) => void)[] = [
+      e => { e.at(-1)!.runLog = e.at(-1)!.runLog!.replace(/real-agent-result:.*\n/, '') },
+      e => { e.at(-1)!.runLog += e.at(-1)!.runLog!.split('\n')[0] + '\n' },
+      e => { e.at(-1)!.runLog = e.at(-1)!.runLog!.replace('fixture/model', 'wrong-model') },
+      e => { e.at(-1)!.runLog += 'real-agent-result: {bad}\n' },
+      e => { e.at(-2)!.runLog = e.at(-2)!.runLog!.replace('"trial":1', '"trial":2') },
+    ]
+    for (const mutate of controls) { const p = plan(), output = scratch(), e = evidence(p, output); mutate(e); expect(mergeVerdict(output, p, e, modules, goodCollab, identity(p)).heavy).toBe('FAIL') }
+  })
+})
+
+describe('contained entries and clean image recipe', () => {
+  test('generated layers retain pins, use public assets, tini, warm cache and private PID subtree', () => {
+    const read = (f: string) => readFileSync(join(repo, f), 'utf8')
+    const base = read('docker/Dockerfile.test.base'), lane = read('docker/Dockerfile.test')
+    for (const heavy of [null, read('docker/Dockerfile.real-agent')]) {
+      const text = imageDockerfile(base, lane, heavy, sha)
+      expect(text).not.toMatch(/--mount=|--build-context|gh_token|GH_TOKEN|CSCB_AD_SRC_DIR/)
+      expect(text.match(/^FROM /gm)).toHaveLength(1)
+      expect(text).toContain(`org.opencontainers.image.revision="${sha}"`)
+      expect(text).toContain('"/usr/bin/tini", "--"')
+      expect(text).toContain('gosu testuser bun install /tmp/package.tgz')
+      for (const pin of base.match(/^ARG (?:AD|CSCB)_\w+=.+$/gm)!) expect(text).toContain(pin)
+      expect(text).toContain('${AD_INSTALL_SH_SHA256}')
+      expect(text).not.toContain('@{')
+    }
+    const entry = pidBoundEntrypoint(read('docker/entrypoint.sh'))
+    expect(entry.indexOf('shard/pids.max')).toBeLessThan(entry.indexOf('gosu testuser bash /tests/integration/fixtures/burst-driver.sh'))
+    expect(entry).toContain('cannot apply test subtree pids.max')
+    expect(() => baseDockerfile(base.replace('gosu \\', 'gosu-changed \\'))).toThrow('drift')
+    expect(Object.keys(preparationEnv('/tmp/empty'))).not.toContain('ANTHROPIC_API_KEY')
+  })
+  test('real lane reporter prints complete failure log and the strict summary protocol', () => {
+    const root = scratch(), j = plan().jobs[0]!
+    writeFileSync(join(root, 'result.txt'), j.scripts.map(s => `end ${s} pass 3`).join('\n') + '\ndone\n')
+    const run = () => Bun.spawnSync(['bash', join(repo, 'scripts/sched-lanes/template/lane-report.sh'), root, 'done', ...j.scripts], { env: hostSafeChildEnv(root, { tools: ['bash', 'cat'] }), stdout: 'pipe', stderr: 'pipe' })
+    const good = run()
+    expect(good.exitCode).toBe(0)
+    const expectations = j.scripts.map(s => `SCHED-LANES-EXPECT ${s}\n`).join('')
+    expect(laneProblems(j, expectations + good.stdout.toString())).toEqual([])
+    const entire = 'FIRST\n' + 'failure detail\n'.repeat(500) + 'LAST\n'
+    writeFileSync(join(root, `${j.scripts[1]}.log`), entire)
+    writeFileSync(join(root, 'result.txt'), `end ${j.scripts[0]} pass 3\nend ${j.scripts[1]} fail 9\ndone\n`)
+    const bad = run(); expect(bad.exitCode).toBe(1); expect(bad.stdout.toString()).toContain(entire)
+  })
+  test('redaction scan detects marker spanning file blocks and a renamed output', () => {
+    const root = scratch(), file = join(root, 'evidence')
+    writeFileSync(file, 'x'.repeat(65532) + '[REDACTED:TEST]')
+    expect(hasRedaction(file)).toBe(true)
+    writeFileSync(file, 'normal output'); expect(hasRedaction(file)).toBe(false)
+  })
+})
+
+describe('clean commit and collab1 operator boundary', () => {
+  test('archive imports and contexts use the commit, excluding uncommitted kit/source', async () => {
+    const root = scratch()
+    const revision = Bun.spawnSync(['git', '-C', repo, 'rev-parse', 'HEAD'], { env: hostSafeChildEnv(root, { tools: ['git'] }), stdout: 'pipe', stderr: 'pipe' })
+    expect(revision.exitCode).toBe(0)
+    const commit = revision.stdout.toString().trim(), tree = archiveCommit(repo, commit, root)
+    const archived = await commitModules(tree)
+    const p = makePlan(tree, archived, { commit, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' })
+    expect(p.jobs.filter(j => j.executor === 'scheduler')).toHaveLength(20)
+    for (const job of p.jobs.filter(j => j.part === 'bursts')) {
+      expect(job.deadlineSeconds * 1000).toBeGreaterThanOrEqual(archived.ci.shardLimitMs(job.expectedSeconds, null))
+      expect(job.timeoutMinutes * 60).toBeGreaterThanOrEqual(job.deadlineSeconds + 600)
+    }
+    for (const number of [56, 57, 63, 64]) expect(p.jobs.find(j => j.key === `test-${number}`)!.deadlineSeconds).toBeGreaterThanOrEqual(1800)
+    expect(jobTimeout(1, archived.ci).deadlineSeconds * 1000).toBe(archived.ci.shardLimitMs(1, null))
+    for (const job of p.jobs.filter(j => j.matrix || j.codex)) expect(job.timeoutMinutes * 60000).toBeGreaterThanOrEqual(archived.matrix.MATRIX_TIMEOUT_MS)
+    const retained = evidence(p, root)
+    expect(mergeVerdict(root, p, retained, archived, goodCollab, identity(p)).outcome).toBe('PASS')
+    rmSync(join(root, 'jobs', p.jobs[0]!.key, 'out/runner/shard-1/package.sha256'))
+    expect(mergeVerdict(root, p, retained, archived, goodCollab, identity(p)).parts.bursts).toBe('FAIL')
+    const hashes = prepareContexts(tree, root, p)
+    expect(hashes.lane).toBe(treeDigest(join(root, 'lane')))
+    expect(hashes.heavy).toBe(treeDigest(join(root, 'heavy')))
+    expect(readFileSync(join(root, 'lane/Dockerfile.test-44'), 'utf8')).toContain(commit)
+    expect(() => readFileSync(join(root, 'lane/Dockerfile.test-41'))).toThrow()
+    const proof = proveCollabCommit(repo, commit, commit, root)
+    expect(proof.objects.map(o => o.path)).toEqual([...COLLAB_PROOF_PATHS])
+    expect(proof.objects.every(o => o.scheduler === o.collab1 && /^[a-f0-9]{40}$/.test(o.scheduler))).toBe(true)
+  }, 60000)
+  test('transport sends only archived tree/plain kit; no host-key options, no credential', async () => {
+    const calls: { argv: string[]; input?: Uint8Array }[] = []
+    const transfer = { async call(argv: string[], input?: Uint8Array) { calls.push({ argv, input }); return { code: 0, text: '' } } }
+    const remote = remoteDirectory(sha, '1234567890abcdef'), archive = new TextEncoder().encode('synthetic clean archive')
+    await startCollab(transfer, remote, archive, '/tmp/kit', sha)
+    expect(calls[0]!.argv.slice(0, 2)).toEqual(['ssh', 'gmahoney-collab1'])
+    expect(calls[0]!.input).toBe(archive)
+    assertNoLeak(calls)
+    expect(calls[1]!.argv).toEqual(['scp', '-r', '/tmp/kit', `gmahoney-collab1:${remote}/kit`])
+    const text = JSON.stringify(calls)
+    expect(text).not.toMatch(/BatchMode|StrictHostKeyChecking|accept-new|known_hosts|ANTHROPIC|GH_TOKEN|OPENAI_API_KEY/)
+    expect(text).toContain('gpt-6.1-sol')
+    expect(sshArgs('true')).toEqual(['ssh', 'gmahoney-collab1', 'true'])
+  })
+  test('collection resumes the existing remote run without launching or copying an unsafe export', async () => {
+    const root = scratch(), calls: string[][] = [], remote = remoteDirectory(sha, '1234567890abcdef')
+    const manifest = { version: 1, commit: sha, hostname: 'gmahoney-collab1', model: CODEX_MODEL, startedAt: '2026-12-06T00:00:00Z', endedAt: '2026-12-06T00:00:01Z', laneExit: null, reportExit: null, heavyExit: null, outcome: 'FAIL', reason: 'setup failed', exportHash: null }
+    const result = await collectCollab({ async call(argv) { calls.push(argv); return { code: 0, text: JSON.stringify(manifest) } } }, remote, root)
+    expect(result.outcome).toBe('FAIL')
+    assertNoLeak({ result, calls, manifest: writtenFile(join(root, 'collab1/manifest.json')) })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.slice(0, 2)).toEqual(['ssh', 'gmahoney-collab1'])
+    expect(calls[0]![2]).toContain(remote + '/manifest.json')
+    expect(calls[0]![2]).not.toContain('nohup')
+  })
+  test('failed or unconfirmed SSH never retries; model and copied secrets refuse', async () => {
+    let calls = 0, caught: unknown
+    const token = fakeToken('sk-ant-', 'ssh-failure')
+    try { await startCollab({ async call() { calls++; return { code: 255, text: token } } }, remoteDirectory(sha, '1234567890abcdef'), new Uint8Array(), '/tmp/kit', sha) }
+    catch (error) { caught = error }
+    expect(caught).toBeInstanceOf(Error)
+    expect((caught as Error).message).toContain('SSH/archive failed')
+    assertNoLeak(caught)
+    expect(calls).toBe(1)
+    expect(() => verifyModel('gpt-6-astra', CODEX_MODEL)).toThrow()
+    expect(() => verifyModel(CODEX_MODEL, CODEX_MODEL)).not.toThrow()
+    const root = scratch(); writeFileSync(join(root, 'evidence.log'), 'normal report')
+    expect(scanCopiedFiles(root, scrubDiagnosticText)).toBe(false)
+    writeFileSync(join(root, 'evidence.log'), `Bearer ${fakeToken('', 'scanner-input')}`)
+    expect(scanCopiedFiles(root, scrubDiagnosticText)).toBe(true)
+    const p = plan(), output = scratch()
+    expect(mergeVerdict(output, p, evidence(p, output), modules).outcome).toBe('FAIL')
+  })
+})
+
+
+function laneFrom(root: string) { return JSON.parse(readFileSync(join(root, 'collab1/evidence/lane/results.json'), 'utf8')) as ci.Results }
+function collabFixture(root: string, p: Plan) {
+    const base = join(root, 'collab1'), files = join(base, 'evidence')
+    mkdirSync(join(files, 'lane'), { recursive: true }); mkdirSync(join(files, 'heavy'))
+    const laneJob = p.jobs.find(j => j.key === 'test-41')!
+    const line = 'SELECTIVE (test-1 test-41): PASS'
+    const lane = makeResults({ runId: '20261206t000000z-unit0001', pid: 1234, codexModel: CODEX_MODEL,
+      invocation: { args: CODEX_CI_ARGS, selective: true, faults: [] }, verdict: line,
+      scripts: laneJob.scripts.map(script => ({ script, shard: 1, result: 'pass', seconds: 1, failLine: null })) })
+    writeFileSync(join(files, 'lane/results.json'), ci.serializeResults(lane))
+    writeFileSync(join(files, 'lane/verdict.txt'), line + '\n')
+    const rows = p.jobs.find(j => j.codex)!.codex!.invocations.map(i => ({ agent: 'codex', completed: true, script: i.script, trial: i.trial, version: codex.CODEX_VERSION,
+      model: CODEX_MODEL, exit: 0, reported: true, duplicates: 0, tokens: { input: 1, output: 1, cache_read: 0, cache_creation: 0 } }))
+    writeFileSync(join(files, 'heavy/job-codex.json'), JSON.stringify({ selection: 'codex-only', codexModel: CODEX_MODEL, packageSha256: 'b'.repeat(64), results: rows }))
+    writeFileSync(join(files, 'heavy/run.log'), rows.map(r => `real-agent-result: ${JSON.stringify(r)}`).join('\n') + '\nREAL-AGENT-CODEX-VERDICT PASS real-1-1234\n')
+    const m = { version: 1, commit: sha, hostname: 'gmahoney-collab1', model: CODEX_MODEL, startedAt: '2026-12-06T00:00:00Z', endedAt: '2026-12-06T01:00:00Z', laneExit: 0, reportExit: 3, heavyExit: 0, outcome: 'PASS', reason: 'passed', exportHash: treeDigest(files) }
+    const write = () => writeFileSync(join(base, 'manifest.json'), JSON.stringify(m))
+    write()
+    return { files, rows, m, write }
+}
+
+describe('retained evidence adapters', () => {
+  test('partial recollection cannot borrow a missing record from an earlier complete copy', async () => {
+    const root = scratch(), p = plan(), s = state(p), all = evidence(p, root), first = all[0]!
+    s.jobs = { [first.key]: { phase: 'submitted', id: first.id, host: BURST_HOSTS[0] } }
+    const source = join(root, 'source'), out = join(source, 'out')
+    cpSync(join(root, 'jobs', first.key, 'out'), out, { recursive: true })
+    const paths = { run_log: join(source, 'run.log'), build_log: join(source, 'build.log'), result: join(source, 'result.json') }
+    writeFileSync(paths.run_log, first.runLog!); writeFileSync(paths.build_log, 'build complete')
+    writeFileSync(paths.result, JSON.stringify({ oom_killed: false, oom_notes: [] }))
+    const scheduler: Scheduler = { async submit() { throw new Error('submit forbidden') }, async wait() { throw new Error('wait forbidden') }, async status() { return first.status! } }
+    const recollect = () => collect(root, s, scheduler, root, async () => ({ code: 0, text: JSON.stringify({ id: first.id, paths,
+      present: { run_log: true, build_log: true, result: true }, out_dir: out,
+      artifacts: { truncated: false, skipped_unsafe_count: 0, incomplete_reason: null } }) }))
+    const complete = await recollect()
+    expect(mergeVerdict(root, p, [...complete, ...all.slice(1)], modules, goodCollab, identity(p)).outcome).toBe('PASS')
+    rmSync(join(out, 'runner/shard-1/dependency-fingerprint.txt'))
+    const partial = await recollect()
+    expect(partial[0]!.collectionProblems).toEqual([])
+    expect(() => readFileSync(join(root, 'jobs', first.key, 'out/runner/shard-1/dependency-fingerprint.txt'))).toThrow()
+    const verdict = mergeVerdict(root, p, [...partial, ...all.slice(1)], modules, goodCollab, identity(p))
+    expect(verdict.parts.bursts).toBe('FAIL')
+    expect(verdict.reasons).toContain('bursts: dependency-set failed')
+    assertNoLeak({ complete, partial, verdict, status: writtenFile(join(root, 'jobs', first.key, 'status.json')) })
+  })
+  test('collect uses fake jobsched, copies out, catches redaction, skips raw inspect', async () => {
+    const root = scratch(), p = plan(), s = state(p), first = evidence(p, root)[0]!
+    s.jobs = { [first.key]: { phase: 'submitted', id: first.id, host: BURST_HOSTS[0] } }
+    const source = join(root, 'source'); mkdirSync(join(source, 'out'), { recursive: true })
+    const paths = { run_log: join(source, 'run.log'), build_log: join(source, 'build.log'), result: join(source, 'result.json'), container_inspect: '/must-not-read-raw-inspect' }
+    writeFileSync(paths.run_log, first.runLog!); writeFileSync(paths.build_log, 'build complete')
+    writeFileSync(paths.result, JSON.stringify({ oom_killed: false, oom_notes: [] }))
+    writeFileSync(join(source, 'out', 'retained'), '[REDACTED:UNIT_TEST]')
+    const scheduler: Scheduler = { async submit() { throw new Error('submit forbidden') }, async wait() { throw new Error('wait forbidden') }, async status() { return first.status! } }
+    const collected = await collect(root, s, scheduler, root, async args => {
+      expect(args).toEqual(['results', '--json', first.id])
+      return { code: 0, text: JSON.stringify({ id: first.id, paths, present: { run_log: true, build_log: true, result: true, container_inspect: true }, out_dir: join(source, 'out'), artifacts: { truncated: false, skipped_unsafe_count: 0, incomplete_reason: null } }) }
+    })
+    expect(collected[0]!.redacted).toBe(true)
+    expect(collected[0]!.collectionProblems).toEqual([])
+    expect(readFileSync(join(root, 'jobs', first.key, 'run.log'), 'utf8')).toBe(first.runLog!)
+  })
+  test('collab1 manifest, selective verdict, exact 15-trial log/JSON and secret scanner are all required', async () => {
+    const root = scratch(), p = plan(), { files, rows, m, write } = collabFixture(root, p)
+    expect((await readCollabEvidence(root, p, modules, repo)).problems).toEqual([])
+    const failingLane = { ...laneFrom(root), skippedChecks: ['package-hash'] }
+    writeFileSync(join(files, 'lane/results.json'), ci.serializeResults(failingLane))
+    m.exportHash = treeDigest(files); write()
+    expect((await readCollabEvidence(root, p, modules, repo)).problems.length).toBeGreaterThan(0)
+    failingLane.skippedChecks = []; writeFileSync(join(files, 'lane/results.json'), ci.serializeResults(failingLane))
+    m.exportHash = treeDigest(files)
+    m.reportExit = 0; write()
+    expect((await readCollabEvidence(root, p, modules, repo)).problems.length).toBeGreaterThan(0)
+    m.reportExit = 3; m.commit = 'b'.repeat(40); write()
+    expect((await readCollabEvidence(root, p, modules, repo)).problems.length).toBeGreaterThan(0)
+    m.commit = sha
+    writeFileSync(join(files, 'heavy/job-codex.json'), JSON.stringify({ selection: 'codex-only', codexModel: CODEX_MODEL, packageSha256: 'b'.repeat(64), results: [...rows.slice(1), rows[1]] }))
+    m.exportHash = treeDigest(files); write()
+    expect((await readCollabEvidence(root, p, modules, repo)).problems.length).toBeGreaterThan(0)
+  })
+})
+
+
+async function checkedWriteVerdict(...args: Parameters<typeof writeVerdict>) {
+  const output: string[] = []
+  const write = spyOn(process.stdout, 'write').mockImplementation(chunk => { output.push(String(chunk)); return true })
+  try { await writeVerdict(...args) } finally { write.mockRestore() }
+  const files = ['verdict.json', 'report.md', 'real-agent-failures.jsonl', ...args[2].jobs.filter(j => j.matrix || j.codex).map(j => `${j.key}.json`)]
+  assertNoLeak({ output, files: files.map(file => writtenFile(join(args[0], file))) })
+}
+
+describe('keyless collab1 and explicit proof merge', () => {
+  test('remote guard refuses every forbidden family member, even empty, without exposing values', () => {
+    expect(() => requireKeylessEnvironment({ HOME: '/fixture/home', PATH: '/fixture/bin' })).not.toThrow()
+    for (const name of ['CI_ANTHROPIC_API_KEY', 'CI_ANTHROPIC_MODEL', 'CI_ANTHROPIC_FUTURE', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'GH_TOKEN']) {
+      for (const value of ['', fakeToken('sk-ant-', 'remote-refusal')]) {
+        let caught: unknown
+        try { requireKeylessEnvironment({ [name]: value }) } catch (error) { caught = error }
+        expect(caught).toBeInstanceOf(Error)
+        expect((caught as Error).message).toBe('collab1 requires all CI_ANTHROPIC_*, ANTHROPIC_* and GH_TOKEN variables unset')
+        assertNoLeak(caught)
+        if (value) expect(() => assertNoLeak(new Error((caught as Error).message + value))).toThrow()
+      }
+    }
+  })
+
+  const other = 'b'.repeat(40)
+  function readObject(changed?: string, missing = false): Parameters<typeof proveCollabCommit>[4] {
+    return argv => {
+      expect(argv.slice(0, 5)).toEqual(['git', '-C', repo, 'rev-parse', '--verify'])
+      const object = argv.at(-1)!
+      if (object.endsWith('^{commit}')) return Buffer.from(object.slice(0, 40) + '\n')
+      const path = object.slice(41)
+      expect(COLLAB_PROOF_PATHS.some(expected => expected === path)).toBe(true)
+      if (missing && path === changed) throw new Error('git rev-parse failed')
+      return Buffer.from((path === changed && object.startsWith(other) ? 'd' : 'c').repeat(40) + '\n')
+    }
+  }
+
+  test('only merge accepts the proof option with a full SHA; changed or absent test inputs refuse', () => {
+    expect(parseMergeArgs(['merge', '/tmp/evidence'])).toEqual({ output: '/tmp/evidence' })
+    expect(parseMergeArgs(['merge', '/tmp/evidence', '--collab1-commit', other])).toEqual({ output: '/tmp/evidence', collab1Commit: other })
+    for (const args of [['merge'], ['merge', '/tmp/evidence', '--collab1-commit', 'HEAD'], ['merge', '/tmp/evidence', '--collab1-commit', other, '--resume']]) expect(() => parseMergeArgs(args)).toThrow()
+    expect(() => parseArgs([sha, '--output', '/tmp/evidence', '--collab1-commit', other])).toThrow()
+    for (const path of COLLAB_PROOF_PATHS) {
+      expect(() => proveCollabCommit(repo, sha, other, scratch(), readObject(path))).toThrow(`collab1 proof tests differ: ${path}`)
+      expect(() => proveCollabCommit(repo, sha, other, scratch(), readObject(path, true))).toThrow()
+    }
+  })
+
+  test('normal merge requires one commit; explicit proof admits equal tests and records both commits and hashes', async () => {
+    const output = scratch(), p = plan(), { m, write } = collabFixture(output, p), e = evidence(p, output)
+    let checked = await readCollabEvidence(output, p, modules, repo)
+    expect(mergeVerdict(output, p, e, modules, checked, identity(p)).outcome).toBe('PASS')
+    await checkedWriteVerdict(output, repo, p, mergeVerdict(output, p, e, modules, checked, identity(p)), e, 'c'.repeat(64), checked)
+    expect(JSON.parse(readFileSync(join(output, 'verdict.json'), 'utf8')).proofOnly).toBe(false)
+    m.commit = other; write()
+    checked = await readCollabEvidence(output, p, modules, repo)
+    expect(checked.problems).toContain('collab1 part missing or invalid: collab1 identity/model differs')
+    expect(mergeVerdict(output, p, e, modules, checked, identity(p)).outcome).toBe('FAIL')
+    const proof = proveCollabCommit(repo, sha, other, output, readObject())
+    checked = await readCollabEvidence(output, p, modules, repo, proof)
+    expect(checked.problems).toEqual([])
+    const verdict = mergeVerdict(output, p, e, modules, checked, identity(p))
+    expect(verdict.outcome).toBe('PASS')
+    await checkedWriteVerdict(output, repo, p, verdict, e, 'c'.repeat(64), checked)
+    const recorded = JSON.parse(readFileSync(join(output, 'verdict.json'), 'utf8'))
+    expect(recorded.proofOnly).toBe(true)
+    expect(recorded.collab1.proof).toEqual({ schedulerCommit: sha, collab1Commit: other, objects: COLLAB_PROOF_PATHS.map(path => ({ path, scheduler: 'c'.repeat(40), collab1: 'c'.repeat(40) })) })
+    expect(recorded.collab1.manifest.commit).toBe(other)
+    expect(JSON.parse(readFileSync(join(output, 'job-codex.json'), 'utf8')).commit).toBe(other)
+    expect(readFileSync(join(output, 'report.md'), 'utf8')).toContain('This is not a release gate.')
+    m.commit = 'e'.repeat(40); write()
+    expect((await readCollabEvidence(output, p, modules, repo, proof)).problems.length).toBeGreaterThan(0)
+  })
+})
+
+
+describe('burst retained integrity', () => {
+  test('records are required independently of successful scheduler and lane summaries', () => {
+    const mutations: ((dir: string, output: string, p: Plan) => void)[] = []
+    for (const name of ['canary.txt', 'package.sha256', 'dependency-fingerprint.txt']) {
+      mutations.push(dir => rmSync(join(dir, name)))
+      for (const bad of ['invalid\n', 'A'.repeat(name === 'canary.txt' ? 32 : 64) + '\n', 'a'.repeat(name === 'canary.txt' ? 32 : 64)]) {
+        mutations.push(dir => writeFileSync(join(dir, name), bad))
+      }
+      mutations.push(dir => writeFileSync(join(dir, name), 'e'.repeat(name === 'canary.txt' ? 32 : 64) + '\n'))
+    }
+    mutations.push(
+      (dir, _out, p) => writeFileSync(join(dir, p.jobs[0]!.scripts[0]! + '.log'), identity(p).canaries[p.jobs[1]!.key]!),
+      dir => writeFileSync(join(dir, 'unexpected'), 'unrelated'),
+      dir => symlinkSync(join(dir, 'canary.txt'), join(dir, 'unexpected-link')),
+      dir => rmSync(join(dir, 'result.txt')),
+      dir => writeFileSync(join(dir, 'result.txt'), 'done\n'),
+      dir => writeFileSync(join(dir, 'result.txt'), readFileSync(join(dir, 'result.txt'), 'utf8').replace('pass', 'fail')),
+      dir => writeFileSync(join(dir, 'result.txt'), readFileSync(join(dir, 'result.txt'), 'utf8').replace('done\n', '')),
+      dir => writeFileSync(join(dir, 'result.txt'), readFileSync(join(dir, 'result.txt'), 'utf8') + 'not-a-result\n'),
+      dir => writeFileSync(join(dir, 'result.txt'), readFileSync(join(dir, 'result.txt'), 'utf8') + 'end test-999-extra.sh pass 3.000\n'),
+      (dir, _out, p) => writeFileSync(join(dir, 'result.txt'), readFileSync(join(dir, 'result.txt'), 'utf8') + `end ${p.jobs[0]!.scripts[0]} pass 3.000\n`),
+      (dir, _out, p) => rmSync(join(dir, p.jobs[0]!.scripts[0]! + '.log')),
+      (_dir, out, p) => { const root = join(out, 'jobs', p.jobs[0]!.key, 'out'); rmSync(root, { recursive: true }); mkdirSync(root); writeFileSync(join(root, 'unrelated'), 'not runner evidence') },
+    )
+    for (const mutate of mutations) {
+      const p = plan(), output = scratch(), e = evidence(p, output), dir = join(output, 'jobs', p.jobs[0]!.key, 'out/runner/shard-1')
+      expect(mergeVerdict(output, p, e, modules, goodCollab, identity(p)).outcome).toBe('PASS')
+      mutate(dir, output, p)
+      const result = mergeVerdict(output, p, e, modules, goodCollab, identity(p))
+      expect(result.parts.bursts).toBe('FAIL')
+      expect(result.outcome).toBe('FAIL')
+      assertNoLeak(result)
+    }
+  })
+  test('persisted expectations cannot be missing, malformed or reuse a canary', () => {
+    const p = plan(), output = scratch(), e = evidence(p, output)
+    expect(mergeVerdict(output, p, e, modules, goodCollab).outcome).toBe('FAIL')
+    for (const id of [{ ...identity(p), packageSha256: '' }, { ...identity(p), canaries: {} }, { ...identity(p), canaries: Object.fromEntries(p.jobs.filter(j => j.part === 'bursts').map(j => [j.key, 'f'.repeat(32)])) }]) {
+      expect(mergeVerdict(output, p, e, modules, goodCollab, id).parts.bursts).toBe('FAIL')
+    }
+    const s = state(p)
+    const argv = submitArgs(output, s, p.jobs[0]!, BURST_HOSTS[0])
+    expect(argv).toContain(`SCHED_CANARY=${s.canaries[p.jobs[0]!.key]}`)
+    delete s.canaries[p.jobs[0]!.key]
+    expect(() => submitArgs(output, s, p.jobs[0]!, BURST_HOSTS[0])).toThrow('persisted burst canary')
+    assertNoLeak(argv)
+  })
+})

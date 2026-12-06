@@ -303,6 +303,16 @@ Image marker).
 
 ## Credential env vars passed to the container
 
+Credential validation (stage 8) requires the selected Claude API key only
+when the run's scripts, including prerequisites, contain a `-fmk-real-`
+script outside the Codex filename classification. Full runs therefore
+still require it; test-1 plus test-41 and no-model selections admit with
+no key. Supplied API keys still reject empty, malformed or short values;
+in keyless selections both supplied families are checked. A nonempty
+`GH_TOKEN` shorter than eight characters also refuses any selection.
+With no selected API key, the Docker child and shard arguments omit every
+Claude variable, including model/base-URL inputs.
+
 `/ci` reads `CI_ANTHROPIC_API_KEY`, `CI_ANTHROPIC_BASE_URL` and
 `CI_ANTHROPIC_MODEL` directly on the host and forwards only defined variables through bare
 `--env VAR` names. Only the disposable container's `docker/entrypoint.sh`
@@ -1353,7 +1363,8 @@ at `/leak-shard-<k>` in shard j (see
 
 **Credentials.** The list includes only allowlisted names defined in the
 final Docker child environment, by bare name only (`--env <NAME>`).
-Unset names are omitted; explicitly empty values are retained. With CI
+Unset names are omitted; explicitly empty values are retained when a key is
+present. Without a selected key, all Claude variables are omitted. With CI
 inputs, both the child environment and the argument list omit the unused
 native Anthropic family; native translation happens inside the entrypoint.
 The list also names bare
@@ -2892,3 +2903,177 @@ not answer (see [The test mailbox](#the-test-mailbox)).
 
 Publishing `cscb-ci-base` to a registry (GHCR or similar) so fresh hosts pull
 instead of build — tracked under DR-3 of the contract.
+
+## The scheduler lanes (lane 2b and the heavy run)
+
+The development-only `scripts/sched-lanes/` kit moves the 17 burst workloads
+and 58 heavy Claude invocations to the scheduler's test hosts. Test-41 and
+the 15 heavy Codex trials belong on **gmahoney-collab1**, in local disposable
+containers using that VM's own login. None runs on dev2. The kit is excluded
+from the npm package.
+
+### Commands and evidence
+
+Use a full 40-hex commit and a new output directory. The driver archives that
+commit, packs it with `npm pack --ignore-scripts`, imports its classifiers
+and matrix, resolves Claude runtime-latest once, and generates self-contained
+image contexts. No working-tree source, credential, AD checkout or host path
+enters those contexts. Public AD downloads retain the commit's SHA-256 pins;
+the older unpinned 0.10.0 fixture uses its release's published SHA256SUMS.
+
+```sh
+bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/run-dir --dry-run
+bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/run-dir --resume
+```
+
+`--dry-run` does the public runtime-latest lookup and prepares contexts, but
+submits nothing. Real submission first passes the same strict latest-AD check
+as `/ci`. An admission failure submits nothing. The default parts are
+`bursts,heavy,codex`; `--parts bursts` or `--parts bursts,heavy` can prove a
+subset, but overall PASS always requires all three parts.
+
+The operator runs the separate Codex entry from a dev2 shell that has the
+bastion configuration and pinned SSH key, using the same commit/output:
+
+```sh
+bun scripts/sched-lanes/collab1-part.ts FULL_40_HEX_COMMIT --output /absolute/run-dir
+bun scripts/sched-lanes/sched-lanes.ts merge /absolute/run-dir
+```
+
+The main driver never uses SSH. The operator command uses plain
+`ssh gmahoney-collab1` and `scp`, with no host-key options, and streams a clean
+archive to a new run directory. `--resume` on the operator command only
+collects that existing run; it never launches it again. A host-key/bastion
+failure is FAIL. Neither command changes known_hosts.
+
+Test-1 plus test-41 and `--codex-only` require no Claude key or judge.
+The remote helper refuses before running any child if its login-shell
+environment contains any `CI_ANTHROPIC_*`, `ANTHROPIC_*` or `GH_TOKEN`
+variable, including an empty one. The operator transport forwards none.
+
+For a proof comparing the new runner with an older scheduler commit, the
+operator may run collab1 at a different full SHA and explicitly request:
+
+```sh
+bun scripts/sched-lanes/sched-lanes.ts merge /absolute/run-dir --collab1-commit FULL_40_HEX_COLLAB1_COMMIT
+```
+
+This proof-only option checks Git object equality for `tests/integration`
+(including its libraries and fixtures), `tests/real-agent`, `tests/fixtures`,
+`tests/test-helpers`, `tests/runner.sh` and `tests/ci-durations.tsv` between
+both commits. Any difference or missing object refuses the merge. The
+verdict records `proofOnly: true`, both commits and each matching object
+hash; the report labels it as proof only. It is not a release gate. Normal
+merge requires the same commit in all three parts and never infers this
+exception from a manifest or an earlier merge.
+
+Collab1 provides Docker, its existing owner-1000/mode-0600 Codex sign-in and
+`model = "gpt-6.1-sol"`, plus Bun on `~/.local/bin` (1.4.5 satisfies the
+repository's `>=1.0.21` requirement), git, node and npm. No Claude key,
+GitHub token or AD checkout is required or forwarded by this kit. The remote
+helper uses a login shell with `~/.local/bin` on PATH, then gives runners
+only PATH, HOME and a private TMPDIR. It checks the model with the commit's
+own config reader before each runner, never edits the config, and uses the
+containers' pinned Codex, never the VM's host Codex binary.
+
+The remote helper builds the base from public pinned AD assets, then runs
+the commit's `ci-run.ts` test-41 selection and
+`real-agent-matrix.ts --codex-only` sequentially. The read-write single-file
+mount, login lease, UID/owner/mode/inode checks, survivor-label refusal,
+core-dump limit and token scans remain the reference runners' responsibility.
+Nothing carrying a login goes to a scheduler; never copy a login or use a
+read-only mount. Dev2's login never leaves dev2, and collab1's never leaves
+collab1. If Docker registry/API connections time out, ask the sysadmin about
+the mtu=1460 network fix; the kit keeps the default bridge and does not apply
+that fix automatically.
+
+### Scheduler jobs
+
+| Work | Network and reason | CPUs / memory | Cgroups | Timeout |
+|---|---|---|---|---|
+| 17 bursts, each test-1 then one burst | off | 5 / 2 GiB | writable, private | measured formula below |
+| Claude heavy jobs 1/2/3: 12/34/12 invocations | on: model gateway, storage.googleapis.com for Claude binaries, registry.npmjs.org for package dependencies | 2 / 2 GiB | readonly | 3 h |
+
+Caps come from the target commit's `/ci` constants. Builds have the same
+memory cap: a failed 2 GiB build is a failure to investigate, never permission
+to raise it. A burst's in-job deadline is the archived runner's
+`ceil(shardLimitMs(expected_seconds, null) / 1000)` seconds: currently
+`max(1800, 2 × expected_seconds + 900)`. Expected time includes test-1 and
+the selected script from `tests/ci-durations.tsv`. The scheduler timeout is
+`ceil((deadline_seconds + 600) / 60)` minutes, placing at least ten minutes
+for shutdown and evidence collection outside the full runner allowance.
+Heavy jobs retain the archived matrix's per-container timeout, currently
+three hours; the kit does not shorten it.
+
+Every image uses tini, disables core dumps and creates the performance lock.
+The generated burst entrypoint sets its writable test subtree's pids.max to
+2,048 and reports a refused write as failure. Readonly scheduler jobs keep
+4,096, looser than `/ci`'s 2,048: a regression spawning 2,049–4,096 tasks could
+pass there and fail locally. Collab1's reference runners keep 2,048.
+
+The three burst lanes are gmahoney-test, gmahoney-test2 and gmahoney-test3,
+set once in `settings.ts`. A host gets its next burst only after its previous
+one ends. Other jobs may share hosts. Until the cross-bot mutex is available,
+another bot's burst (for example an AD gate) may compete for that host's disk.
+Set `BURST_HOST_MUTEX` to `burst` once sysadmin b.aip is deployed; that one
+switch adds `--host-mutex burst` and delegates placement to the scheduler.
+
+`CLAUDE_SECRET` permanently selects
+`env:ANTHROPIC_API_KEY:CI_ANTHROPIC_API_KEY`. The driver reads only the named
+plain inputs `CI_ANTHROPIC_BASE_URL`, `CI_ANTHROPIC_MODEL` and optional
+`CI_ANTHROPIC_AI_MODEL`; it never reads or forwards host `ANTHROPIC_*` values.
+Mapping to `ANTHROPIC_*` occurs inside the Claude container. There is no
+OpenAI scheduler secret. `CODEX_HOST` and `CODEX_MODEL` name collab1 and
+`gpt-6.1-sol` in one place.
+
+### Resume and combined verdict
+
+Every scheduler job uses channel C0B1ZJJLJ9M, notify all and bot
+horde_dev_claude_slack_channel_bots. Image labels carry the full commit and
+part; scheduler names use a SHA prefix to fit its 40-character limit.
+`jobs.json` holds the packed commit's package hash and a distinct random
+canary per burst, persisted before submission. Each submit intent and then
+its returned ID are persisted before waiting. A lost submit response is an unconfirmed intent: stop for manual
+reconciliation, never retry automatically. Resume checks the archived tree,
+contexts, kit and plan and continues only recorded submissions and unstarted
+host lanes. Keep the kit unchanged through a run.
+
+The merge writes `verdict.json`, `report.md`, heavy job JSON and failure
+JSONL, retaining logs and `/out` under `jobs/`. It checks succeeded/exit 0,
+resource caps, OOM notes and the scheduler verdict guard; exact lane protocol;
+the archived runner's canary, package hash, cross-job dependency set, result
+coverage, ownership and schedule checks; the commit's heavy matrix parsers/assertions; and all retrieved logs and
+files for `[REDACTED:`. Missing, truncated, unsafe, duplicate or extra evidence
+fails. Each burst retains its complete `/test-results` as
+`/out/runner/shard-1`, including canary, package hash, dependency fingerprint,
+result file and script logs. The merge checks this layout independently of
+the summary and searches every retained shard file for other jobs' canaries.
+A collection replaces its prior local copy so missing files cannot be filled
+from an older export. Scheduler raw container inspection is never read.
+
+The runner's local Docker mount, namespace, image-ID and name-collision
+checks are adapted to scheduler ownership: package/tests are baked into
+per-job images from hashed archived contexts, results use a job-owned
+`/out` volume, and the merge binds status to the submitted job ID, name,
+context, network, caps and cgroup mode. Jobsched owns container namespaces,
+image selection and creation/name failures. There is no host tarball/results
+bind mount or common image ID across these jobs to compare. Fault injection
+is not supported by the kit. Scheduler secret redaction is checked in every
+retained file and log; no burst receives credentials.
+
+`collab1/` holds a manifest binding commit, hostname, model, start/end times,
+runner/report exits and evidence hash. Its report must exit 3 for test-41;
+the reference runner already applies all integrity checks before producing
+that verdict. The merge also rejects any recorded integrity skip or failure;
+its copied 15-trial results must pass the matrix's Codex assertions as well
+as its own verdict line. The runners scan login generations on collab1;
+the kit additionally applies the existing diagnostic secret scanner to
+copied evidence. Missing or mismatched collab1 evidence is FAIL.
+
+The final line is `SCHED-LANES PASS|FAIL <commit>` with failure reasons.
+Exit 0 means complete PASS (or a separately marked dry run); 1 means FAIL;
+2 means preparation/admission/resume failure; 64 means invalid arguments.
+`REAL-AGENT-VERDICT PASS|FAIL` covers the 58 Claude + 15 Codex invocations.
+A full release check also requires the same commit's lane 1, lane 2a and
+exclusive test-31 verdicts. Selective sub-results never replace that combined
+gate. `merge DIR` reads existing results and never submits work.

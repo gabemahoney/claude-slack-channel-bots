@@ -208,7 +208,7 @@ describe('heavy planning and result validation', () => {
     expect(args.flatMap((a, i) => a === '--env' ? [args[i + 1]] : [])).toEqual([
       'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL', 'REAL_AGENT_AI_MODEL',
     ])
-    expect(SCHEDULER_JOB_CONTRACT).toMatchObject({ memory: '8GiB', cpus: 4, timeout: '3h', network: 'on', secret: 'env:CI_ANTHROPIC_API_KEY:ANTHROPIC_API_KEY' })
+    expect(SCHEDULER_JOB_CONTRACT).toMatchObject({ memory: '2GiB', cpus: CPUS_PER_SHARD, timeout: '3h', network: 'on', kit: 'scripts/sched-lanes/sched-lanes.ts' })
     assertNoLeak(args)
   })
 })

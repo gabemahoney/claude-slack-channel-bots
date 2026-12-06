@@ -1,0 +1,267 @@
+#!/usr/bin/env bun
+/** Clean-commit lane 2b + heavy scheduler kit. Importing does no work.
+ * Exit 0: complete PASS or dry run; 1: FAIL; 2: preparation/admission failure;
+ * 64: bad arguments. Subsets always have an overall FAIL, never a gate PASS.
+ */
+import { createHash } from 'node:crypto'
+import { proveCollabCommit, readCollabEvidence, type CollabEvidence } from './collab1.ts'
+import { closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, rmSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { openLockFile } from '../ci-run.ts'
+import { archiveCommit, prepareContexts, preparationEnv, treeDigest } from './context.ts'
+import { commitModules, fullCommit, makePlan, selectedParts, type Modules, type Plan } from './plan.ts'
+import { newState, runJobs, saveJson, submitArgs, type RunState, type Scheduler, type Status } from './scheduler.ts'
+import { JOBSCHED } from './settings.ts'
+import { mergeVerdict, type Evidence, type Verdict } from './verdict.ts'
+
+const USAGE = 'bun scripts/sched-lanes/sched-lanes.ts COMMIT --output DIR [--parts bursts,heavy,codex] [--dry-run] [--resume]\nbun scripts/sched-lanes/sched-lanes.ts merge DIR [--collab1-commit FULL_SHA] (proof only)'
+export interface Options { commit: string; output: string; parts: Plan['parts']; dryRun: boolean; resume: boolean }
+export function parseArgs(argv: string[]): Options {
+  const commit = fullCommit(argv[0] ?? '')
+  let output = '', parts = selectedParts(), dryRun = false, resume = false
+  const seen = new Set<string>()
+  for (let i = 1; i < argv.length; i++) {
+    const key = argv[i]!
+    if (seen.has(key)) throw new Error('Duplicate option')
+    seen.add(key)
+    if (key === '--dry-run') dryRun = true
+    else if (key === '--resume') resume = true
+    else if (key === '--output' && argv[i + 1] && !argv[i + 1]!.startsWith('--')) output = resolve(argv[++i]!)
+    else if (key === '--parts' && argv[i + 1]) parts = selectedParts(argv[++i]!)
+    else throw new Error('Invalid option')
+  }
+  if (!output) throw new Error('--output required')
+  return { commit, output, parts, dryRun, resume }
+}
+export function parseMergeArgs(argv: string[]): { output: string; collab1Commit?: string } {
+  if (argv[0] !== 'merge' || !argv[1] || argv[1].startsWith('--')) throw new Error('merge requires DIR')
+  if (argv.length === 2) return { output: resolve(argv[1]) }
+  if (argv.length !== 4 || argv[2] !== '--collab1-commit') throw new Error('invalid merge option')
+  return { output: resolve(argv[1]), collab1Commit: fullCommit(argv[3]!) }
+}
+
+/** No environment dumps, shell, native credential forwarding or raw child errors. */
+export async function schedulerCall(args: string[], home: string): Promise<{ code: number; text: string }> {
+  const child = Bun.spawn([JOBSCHED, ...args], { env: preparationEnv(home), stdout: 'pipe', stderr: 'ignore' })
+  const text = await new Response(child.stdout).text()
+  return { code: await child.exited, text }
+}
+export function realScheduler(home: string): Scheduler {
+  return {
+    async submit(args) {
+      const result = await schedulerCall(args, home)
+      if (result.code !== 0) throw new Error(`Scheduler submit refused/failed (exit ${result.code}); intent retained`)
+      return result.text.split('\n')[0]!.trim()
+    },
+    async status(id) {
+      const result = await schedulerCall(['status', '--json', id], home)
+      if (result.code !== 0) throw new Error('Scheduler status unavailable')
+      return JSON.parse(result.text) as Status
+    },
+    async wait(ids) {
+      const result = await schedulerCall(['wait', '--json', '--timeout', '20m', ...ids], home)
+      if (result.code !== 0) throw new Error('Scheduler wait unavailable')
+      // A timeout simply returns control; runJobs keeps the same recorded IDs.
+      const value = JSON.parse(result.text)
+      if (typeof value !== 'object' || value === null) throw new Error('Invalid scheduler wait response')
+    },
+  }
+}
+
+/** The same strict pin/release check as ad-latest-check.ts and /ci admission.
+ * No local base image is involved: the generated remote image checks its pins.
+ */
+export async function strictLatestAd(tree: string): Promise<void> {
+  const lib: typeof import('../lib/ad-latest.ts') = await import(pathToFileURL(join(tree, 'scripts/lib/ad-latest.ts')).href)
+  const pins = lib.parseAdPins({ dockerfile: readFileSync(join(tree, 'docker/Dockerfile.test.base'), 'utf8'),
+    packageJson: readFileSync(join(tree, 'package.json'), 'utf8'), lockfile: readFileSync(join(tree, 'bun.lock'), 'utf8') })
+  if (!pins.ok) throw new Error(`Latest AD admission: ${lib.formatAdCheckError(pins.error)}`)
+  const result = await lib.checkLatestAd(pins.value, { fetchAd: lib.fetchReleasedAd,
+    clock: { now: () => Date.now(), setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>) } })
+  if (!result.ok) throw new Error(`Latest AD admission: ${lib.formatAdCheckError(result.error)}`)
+}
+export async function resolveLatest(tree: string): Promise<string> {
+  // Historical proof commits predate an exported resolver. Read their exact
+  // endpoint from the matrix; do not import the working tree's moving policy.
+  const text = readFileSync(join(tree, 'scripts/real-agent-matrix.ts'), 'utf8')
+  const urls = [...text.matchAll(/https:\/\/storage\.googleapis\.com\/claude-code-dist-[a-z0-9-]+\/claude-code-releases\/latest/g)]
+  if (urls.length !== 1) throw new Error('Runtime-latest endpoint drift')
+  const response = await fetch(urls[0]![0], { signal: AbortSignal.timeout(30_000) })
+  if (!response.ok) throw new Error('Runtime-latest lookup failed')
+  const version = (await response.text()).trim()
+  if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('Runtime-latest is not an exact version')
+  return version
+}
+function modelInputs(modules: Modules, parts: Plan['parts']): Pick<Plan, 'model' | 'aiModel' | 'baseUrl'> {
+  // Read only the named non-secret inputs. Secret values belong to jobsched.
+  const model = process.env.CI_ANTHROPIC_MODEL ?? '', aiModel = process.env.CI_ANTHROPIC_AI_MODEL ?? model, baseUrl = process.env.CI_ANTHROPIC_BASE_URL ?? ''
+  if (parts.includes('heavy')) {
+    if (!modules.matrix.safeModel(model) || !modules.matrix.safeModel(aiModel)) throw new Error('CI_ANTHROPIC_MODEL (and optional CI_ANTHROPIC_AI_MODEL) required')
+    let url: URL
+    try { url = new URL(baseUrl) } catch { throw new Error('CI_ANTHROPIC_BASE_URL required') }
+    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || Buffer.byteLength(baseUrl) > 4096 || /[\r\n]/.test(baseUrl)) throw new Error('Invalid CI_ANTHROPIC_BASE_URL')
+  }
+  return { model: parts.includes('heavy') ? model : '', aiModel: parts.includes('heavy') ? aiModel : '', baseUrl: parts.includes('heavy') ? baseUrl : '' }
+}
+
+/** Stream retained files so a large /out payload never consumes its size in RAM. */
+export function hasRedaction(path: string): boolean {
+  if (!lstatSync(path).isFile()) throw new Error('Retrieved evidence is not a regular file')
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+  try {
+    const block = Buffer.alloc(64 * 1024), marker = Buffer.from('[REDACTED:')
+    let tail = Buffer.alloc(0), n: number
+    while ((n = readSync(fd, block, 0, block.length, null)) > 0) {
+      const bytes = Buffer.concat([tail, block.subarray(0, n)])
+      if (bytes.includes(marker)) return true
+      tail = Buffer.from(bytes.subarray(-marker.length))
+    }
+    return false
+  } finally { closeSync(fd) }
+}
+function collectTree(source: string, target: string): boolean {
+  if (!lstatSync(source).isDirectory()) throw new Error('Invalid /out directory')
+  mkdirSync(target, { recursive: true, mode: 0o700 })
+  let redacted = false
+  for (const name of readdirSync(source)) {
+    const src = join(source, name), dst = join(target, name), stat = lstatSync(src)
+    if (name.includes('[REDACTED:')) redacted = true
+    if (stat.isDirectory()) redacted = collectTree(src, dst) || redacted
+    else if (stat.isFile()) { redacted = hasRedaction(src) || redacted; copyFileSync(src, dst) }
+    else throw new Error('Unsafe retained evidence')
+  }
+  return redacted
+}
+export async function collect(output: string, state: RunState, scheduler: Scheduler, home: string, call = schedulerCall): Promise<Evidence[]> {
+  const evidence: Evidence[] = []
+  for (const [key, record] of Object.entries(state.jobs)) {
+    if (!record.id) continue
+    const item: Evidence = { key, id: record.id, status: null, runLog: null, oomKilled: null, oomNotes: [], redacted: false, collectionProblems: [] }
+    evidence.push(item)
+    try {
+      item.status = await scheduler.status(record.id)
+      const result = await call(['results', '--json', record.id], home)
+      if (result.code !== 0) throw new Error('Results unavailable')
+      const doc = JSON.parse(result.text)
+      if (doc.id !== record.id) throw new Error('Result identity differs')
+      const dest = join(output, 'jobs', key); mkdirSync(dest, { recursive: true, mode: 0o700 })
+      saveJson(join(dest, 'status.json'), item.status)
+      for (const [field, name] of [['run_log', 'run.log'], ['build_log', 'build.log'], ['result', 'result.json']]) {
+        if (doc.present?.[field!] !== true || typeof doc.paths?.[field!] !== 'string') { item.collectionProblems.push(`Missing ${name}`); continue }
+        const path: string = doc.paths[field!]
+        item.redacted = hasRedaction(path) || item.redacted
+        copyFileSync(path, join(dest, name!))
+        if (field === 'run_log') item.runLog = readFileSync(path, 'utf8')
+        if (field === 'result') {
+          const r = JSON.parse(readFileSync(path, 'utf8'))
+          item.oomKilled = typeof r.oom_killed === 'boolean' ? r.oom_killed : null
+          item.oomNotes = Array.isArray(r.oom_notes) ? r.oom_notes : []
+          if (r.run_log?.truncated) item.collectionProblems.push('Truncated run.log')
+        }
+      }
+      if (typeof doc.out_dir === 'string') {
+        // A partial re-collection must not borrow files from an older copy.
+        rmSync(join(dest, 'out'), { recursive: true, force: true })
+        item.redacted = collectTree(doc.out_dir, join(dest, 'out')) || item.redacted
+      }
+      else item.collectionProblems.push('Missing /out evidence')
+      const stats = doc.artifacts
+      if (!stats || stats.truncated || stats.incomplete_reason || stats.skipped_unsafe_count > 0) item.collectionProblems.push('Incomplete /out collection')
+    } catch { item.collectionProblems.push('Evidence collection failed') }
+  }
+  return evidence
+}
+export async function writeVerdict(output: string, tree: string, plan: Plan, verdict: Verdict, evidence: Evidence[], packageSha256: string, collab: CollabEvidence): Promise<void> {
+  const diagnostic: typeof import('../../tests/real-agent/ai-failure-diagnostics.ts') = await import(pathToFileURL(join(tree, 'tests/real-agent/ai-failure-diagnostics.ts')).href)
+  const failurePath = join(output, 'real-agent-failures.jsonl')
+  // Merging a resumed run replaces its derived evidence, never appends twice.
+  await Bun.write(failurePath, '')
+  for (const job of plan.jobs.filter(j => j.matrix || j.codex)) {
+    saveJson(join(output, `${job.key}.json`), { selection: job.executor, commit: job.executor === 'scheduler' ? plan.commit : collab.manifest?.commit, packageSha256: job.executor === 'scheduler' ? packageSha256 : undefined, ...job.matrix, codexModel: job.codex ? plan.codexModel : undefined, results: verdict.results[job.key] ?? [] })
+    for (const line of evidence.find(e => e.key === job.key)?.runLog?.split('\n') ?? []) {
+      try { diagnostic.retainFailureLine(output, line, value => value, { job: job.key }) } catch { verdict.outcome = 'FAIL'; verdict.reasons.push('Malformed failure diagnostic') }
+    }
+  }
+  saveJson(join(output, 'verdict.json'), { ...verdict, proofOnly: !!collab.proof, collab1: { manifest: collab.manifest, proof: collab.proof, problems: collab.problems }, evidence: evidence.map(({ runLog: _log, ...e }) => e) })
+  const heavyLine = `REAL-AGENT-VERDICT ${verdict.heavy}`
+  const last = `SCHED-LANES ${verdict.outcome} ${plan.commit}${verdict.reasons.length ? ` ${verdict.reasons.join('; ')}` : ''}`
+  await Bun.write(join(output, 'report.md'), [`# Scheduler lanes: ${plan.commit}`, '', heavyLine, '',
+    ...(collab.proof ? [`Proof only: collab1 ran ${collab.proof.collab1Commit}; executed test trees/inputs are byte-identical to scheduler commit ${plan.commit}. This is not a release gate.`, ''] : []),
+    ...Object.entries(verdict.parts).map(([p, result]) => `- ${p}: ${result}`), '', ...verdict.reasons.map(r => `- ${r}`), '', last, ''].join('\n'))
+  process.stdout.write(`${heavyLine}\n${last}\n`)
+}
+
+export async function admitAndRun(output: string, tree: string, state: RunState, scheduler: Scheduler, save: () => void, check = strictLatestAd): Promise<void> {
+  if (!state.latestChecked) { await check(tree); state.latestChecked = true; save() }
+  await runJobs(output, state, scheduler, save)
+}
+async function execute(options: Options, mergeOnly = false, collab1Commit?: string): Promise<number> {
+  const { output, commit } = options, repo = resolve(import.meta.dir, '../..')
+  if (!options.resume && existsSync(output) && readdirSync(output).length) throw new Error('Output is not empty; use --resume with identical options')
+  mkdirSync(output, { recursive: true, mode: 0o700 })
+  const lock = openLockFile(join(output, '.lock'))
+  if (!lock.ok) throw new Error('Cannot open run lock')
+  if (lock.value.tryLock().kind !== 'taken') { lock.value.release(); throw new Error('Another driver holds this run') }
+  let state: RunState | undefined, modules: Modules | undefined
+  const tree = join(output, 'tree'), statePath = join(output, 'jobs.json')
+  const save = () => saveJson(statePath, state)
+  // jobsched needs its real data directory, never the packaging scratch HOME.
+  // Passing HOME here selects scheduler records only; native credentials are
+  // neither read nor forwarded. ANTHROPIC_* are absent from preparationEnv.
+  const schedulerHome = process.env.HOME!
+  const scheduler = realScheduler(schedulerHome)
+  try {
+    if (options.resume) {
+      state = JSON.parse(readFileSync(statePath, 'utf8')) as RunState
+      if (state.version !== 1 || state.plan.commit !== commit || JSON.stringify(state.plan.parts) !== JSON.stringify(options.parts)) throw new Error('Resume options differ')
+      if (treeDigest(import.meta.dir) !== state.kitHash) throw new Error('Kit changed since this run; review before resume')
+      if (treeDigest(tree) !== state.treeHash || Object.entries(state.contexts).some(([ctx, hash]) => treeDigest(join(output, ctx)) !== hash)) throw new Error('Recorded tree/context changed')
+      modules = await commitModules(tree)
+      const rebuilt = makePlan(tree, modules, state.plan)
+      if (JSON.stringify(rebuilt) !== JSON.stringify(state.plan)) throw new Error('Recorded plan differs from the commit')
+    } else {
+      archiveCommit(repo, commit, output)
+      modules = await commitModules(tree)
+      const plan = makePlan(tree, modules, { commit, latest: await resolveLatest(tree), parts: options.parts, ...modelInputs(modules, options.parts) })
+      state = newState(plan, treeDigest(tree), prepareContexts(tree, output, plan)); state.kitHash = treeDigest(import.meta.dir); state.packageSha256 = createHash('sha256').update(readFileSync(join(output, 'lane/package.tgz'))).digest('hex'); save()
+      saveJson(join(output, 'plan.json'), plan)
+    }
+    if (options.dryRun) {
+      // Record commands privately: stdout prints no caller environment values.
+      saveJson(join(output, 'commands.json'), state.plan.jobs.filter(j => j.executor === 'scheduler' && state!.plan.parts.includes(j.part)).map(j => submitArgs(output, state!, j, j.part === 'bursts' ? state!.hosts[0]! : null)))
+      process.stdout.write(`SCHED-LANES DRY-RUN ${commit}: contexts and plan ready; no jobs submitted\n`)
+      return 0
+    }
+    let failure: string | undefined
+    try { if (!mergeOnly) await admitAndRun(output, tree, state, scheduler, save) } catch (error) { failure = error instanceof Error ? error.message : 'Driver failure' }
+    const proof = collab1Commit ? proveCollabCommit(repo, commit, collab1Commit, join(output, 'prepare-home')) : undefined
+    const evidence = await collect(output, state, scheduler, schedulerHome)
+    const collab = await readCollabEvidence(output, state.plan, modules, tree, proof)
+    const verdict = mergeVerdict(output, state.plan, evidence, modules, collab, state)
+    if (failure) { verdict.outcome = 'FAIL'; verdict.reasons.unshift(failure) }
+    await writeVerdict(output, tree, state.plan, verdict, evidence, state.packageSha256, collab)
+    return failure ? 2 : verdict.outcome === 'PASS' ? 0 : 1
+  } catch (error) {
+    const reason = error instanceof Error && error.message.startsWith('collab1 proof ') ? error.message : 'preparation/resume failed'
+    const last = `SCHED-LANES FAIL ${commit} ${reason}`
+    saveJson(join(output, 'verdict.json'), { outcome: 'FAIL', commit, reasons: [reason], proofOnly: !!collab1Commit, requestedCollab1Commit: collab1Commit })
+    await Bun.write(join(output, 'report.md'), last + '\n')
+    process.stdout.write(last + '\n')
+    return 2
+  } finally { lock.value.release() }
+}
+export async function runSchedLanes(argv: string[]): Promise<number> {
+  if (argv.length === 1 && argv[0] === '--help') { process.stdout.write(`${USAGE}\n`); return 0 }
+  if (argv[0] === 'merge') {
+    try {
+      const { output, collab1Commit } = parseMergeArgs(argv), state: RunState = JSON.parse(readFileSync(join(output, 'jobs.json'), 'utf8'))
+      return await execute({ output, commit: fullCommit(state.plan.commit), parts: state.plan.parts, resume: true, dryRun: false }, true, collab1Commit)
+    } catch { process.stdout.write('SCHED-LANES FAIL invalid merge directory\n'); return 2 }
+  }
+  let options: Options
+  try { options = parseArgs(argv) } catch (error) { process.stderr.write(`${(error as Error).message}\n${USAGE}\n`); return 64 }
+  try { return await execute(options) }
+  catch (error) { process.stderr.write(`sched-lanes: ${(error as Error).message}\n`); process.stdout.write(`SCHED-LANES FAIL ${options.commit} preparation/resume failed\n`); return 2 }
+}
+if (import.meta.main) process.exit(await runSchedLanes(process.argv.slice(2)))

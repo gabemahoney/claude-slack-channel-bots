@@ -1172,6 +1172,24 @@ describe('shard management: shard containers (to)', () => {
   // --- .S2: credentials by bare name and the argument-list check ---
 
   describe('credentials by bare name and the argument-list check', () => {
+    test('keyless shards omit every Claude variable from both the actual child environment and docker arguments', async () => {
+      for (const extras of [{}, { CI_ANTHROPIC_MODEL: 'fixture-model', CI_ANTHROPIC_BASE_URL: GATEWAY_ENV.ANTHROPIC_BASE_URL!, ANTHROPIC_MODEL: 'unused', ANTHROPIC_AUTH_TOKEN: SECRETS.key }] as Record<string, string>[]) {
+        const env = { PATH: '/fixture/bin', ...extras }, original = { ...env }
+        const rig = shardRig({ env })
+        expect((await rig.start(1)).start.kind).toBe('started')
+        expect((await rig.start(2, {
+          assignment: { shard: 2, assigned: [realScriptFileName(1), realScriptFileName(41)] },
+          codexLoginSource: join(root, 'fake-login.json'), codexModel: 'test/model:1',
+          codexHostConfigKeys: JSON.stringify({ version: 1, keys: [['model']] }),
+        })).start.kind).toBe('started')
+        for (const spawn of runSpawns(rig)) {
+          expect(Object.keys(spawn.env).filter(name => /^(CI_)?ANTHROPIC_/.test(name))).toEqual([])
+          expect(valuesOf(spawn.argv, '--env').filter(name => /ANTHROPIC/.test(name))).toEqual([])
+          expect(spawn.env.PATH).toBe('/fixture/bin')
+        }
+        expect(env).toEqual(original)
+      }
+    })
     test.each([
       ['absent', undefined], ['empty', ''], ['zero', '0'], ['other', 'true'], ['padded one', '01'], ['enabled', '1'],
     ] as const)('diagnostics %s survives actual shard-child forwarding without a default or a value in argv', async (_label, value) => {

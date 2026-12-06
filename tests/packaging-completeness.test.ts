@@ -551,6 +551,19 @@ describe('the debugging skill ships in the package', () => {
   })
 })
 
+describe('scheduler lanes stay development-only', () => {
+  const probe = packProbe()
+  test.skipIf(probe.kind === 'skip')('npm pack excludes the scheduler kit', () => {
+    if (probe.kind === 'error') throw new Error(probe.message)
+    expect(probe.kind === 'ok' ? probe.files.filter(path => path.startsWith('scripts/sched-lanes/')) : []).toEqual([])
+  })
+  test('the package files allow-list excludes the driver and entries', () => {
+    for (const path of ['sched-lanes.ts', 'template/entry-lane.sh', 'template/entry-heavy.sh', 'collab1-part.ts', 'collab1-remote.ts']) {
+      expect(filesCover(readPkg().files ?? [], `scripts/sched-lanes/${path}`)).toBe(false)
+    }
+  })
+})
+
 // ---------------------------------------------------------------------------
 // 3b. The setup wizard's credentials script ships
 // ---------------------------------------------------------------------------

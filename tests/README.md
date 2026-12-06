@@ -202,8 +202,9 @@ start the server in dry run. Test 4, Test 0, Tests 10, 12 and 29 and every
 fmk scenario leave dry run: Test 4 runs its driver, which spawns under a stub
 `claude` and starts no server, and the others start a live server, against
 the loopback Slack stub. Ordinary scenarios use the stub Claude; the nine
-`-fmk-real-` scripts select native Claude Code and make real model calls on
-every full `/ci` run.
+`-fmk-real-` scripts make real model calls on every full `/ci` run. They
+select native Claude Code except for the Codex scripts identified by
+`-fmk-real-codex.sh` or `-fmk-real-codex-<suffix>.sh`.
 
 The `/ci` skill (`.claude/skills/ci/SKILL.md`) launches the host runner,
 `scripts/ci-run.ts`, detached, and polls it with the verdict reader,
@@ -1206,6 +1207,11 @@ receipted pre-pause turn, cumulative delivery checks remain 14, 34 and 54 items.
 
 #### Heavy inventory and invocation
 
+For the full check, use the [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) kit: three scheduler Claude jobs
+(12/34/12 invocations) plus the operator-run collab1 Codex part (15 trials).
+These test containers never run on dev2. The local runner below remains the
+reference and runs the Codex selection on collab1.
+
 The heavy leg must pass once on the final build before this work is
 complete, and again before any release that changes the delivery path,
 the tag description or the agent versions tested (contract R60).
@@ -1658,10 +1664,11 @@ PIDs, with 3 h per job. `docker/Dockerfile.real-agent` and
 scenario as testuser. The coordinator owns temporary staging, containers
 and its image; failed cleanup fails the run. Child process groups are
 terminated on timeout/interruption, with bounded output drain. It runs no
-scheduler jobs today. The future scheduler contract records 8 GiB, 4 CPUs,
-3 h, network on and the key as a scheduler secret, after scheduler secrets
-are available for Claude only. The Codex extension below remains local Docker
-only; no scheduler job may carry its login.
+scheduler work from this reference runner. The scheduler contract is the committed 2 GiB/2 CPU/3 h Claude
+job in `scripts/sched-lanes/`. Its three jobs run on scheduler test hosts;
+Codex's 4 GiB/2 CPU/2,048 PID local containers run on collab1, with no login
+transport. See [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run)
+for the combined gate and operator step.
 
 Output is private `run.log`, `plan.json` and completed `job-N.json` files,
 including the packed package SHA-256, versions and per-scenario results.
@@ -1724,6 +1731,12 @@ remove guards, and the integration-wide ban on slash/bang AD sends outside
 integration check.
 
 ### Codex gate and heavy AI
+
+For the full check, these local disposable containers run only on the
+dedicated gmahoney-collab1 VM, with its own login and gpt-6.1-sol model.
+Nothing carrying a login leaves that VM or goes to the scheduler; dev2 runs
+no Codex test. The [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) instructions explain the operator entry,
+merged verdict and keyless collab1 environment requirements.
 
 `tests/integration/test-41-fmk-real-codex.sh` is the final D1 gate implementation, discovered by `/ci`. It drives the installed packed wrapper, queue, preparation, engine and Codex receipt matcher through `tests/real-agent/codex-delivery.ts`, with injected persona readings and the existing agent-director shim. It starts no CSCB server or MCP session, passes no home/store override, and launches no production Codex persona. The tag description in `AGENTS.md` and first prompt includes D1's exact sentence: “In this test there is no reply tool; answer only as the test's instructions say.” Fixed product notices and certified fixtures remain unchanged.
 
@@ -2510,6 +2523,16 @@ arguments, the script names, duplicate numbers, a missing test-1, the
 selection (see Selective runs), the prerequisite lines, the faults and the
 credentials.
 
+The credential stage requires the selected Claude API key only
+when the run's scripts, including prerequisites, contain a `-fmk-real-`
+script outside the Codex filename classification. Full runs therefore
+still require it; test-1 plus test-41 and no-model selections admit with
+no key. Supplied API keys still reject empty, malformed or short values;
+in keyless selections both supplied families are checked. A nonempty
+`GH_TOKEN` shorter than eight characters also refuses any selection.
+With no selected API key, the Docker child and shard arguments omit every
+Claude variable, including model/base-URL inputs.
+
 The first stage that finds a failure ends validation: its first failure is
 the refusal's `NOT RUN: <reason>` line, and each other failure of that stage
 follows as one detail line. Within a stage the failures come in this order:
@@ -2520,7 +2543,7 @@ follows as one detail line. Within a stage the failures come in this order:
 - header refusals: the declaring script's canonical order, then the header
   refusal table's order; a cycle counts as declared by its first script in
   canonical order
-- credentials: the selected API key (`CI_ANTHROPIC_API_KEY` for the host CI route) before `GH_TOKEN`
+- credentials: the selected API key (`CI_ANTHROPIC_API_KEY` for the host CI route) before `GH_TOKEN`; in a keyless selection, any supplied CI key, then supplied native key, then `GH_TOKEN`
 
 ### Selective runs
 
@@ -2561,28 +2584,23 @@ format below.
 
 #### Two-lane integration procedure
 
-When a complete integration run is authorized across two lanes, use the
-current `tests/integration/test-*.sh` listing and the runner's
-`isBurstDriverScript` and `isAckBurstScript` classifiers and take scheduler network access into account,
-then resolve transitive prerequisite closure before launching either lane.
-While scheduler jobs run with the network off, Test 13 and Test 47 run locally
-because they install packages from the npm registry. Every other workload keeps
-its current lane. Each workload belongs to exactly one
-lane; test-1 is mandatory bootstrap repeated in every shard/invocation and
-is excluded from workload partition counts.
+For a full check, derive coverage from the commit's scripts and classifiers.
+Test-1 is repeated bootstrap, excluded from workload partition counts.
 
-| Lane | Explicit SCRIPT selection and execution |
+| Lane | Execution |
 |---|---|
-| Scheduler | One selected `/ci` invocation on the job scheduler containing every workload whose filename lacks `-fmk-real-` and whose driver classification is false, except test-31 (its own exclusive job), and Test 13 and Test 47 while scheduler jobs run with the network off. Include recovery 46/65/66/67. Test 49 exercises model arguments with a stub and belongs here. |
-| Scheduler exclusive | One `--exclusive` job containing exactly test-1 then test-31; no burst driver. Exclude test-31 from the ordinary scheduler selection. |
-| Local | One disposable-container `/ci` invocation per workload whose filename contains `-fmk-real-` or whose driver classification is true (Test 44 and every strict/open membership group), plus Test 13 and Test 47 while scheduler jobs run with the network off because they install packages from the npm registry. Finish each invocation before starting the next. Retain normal admission, memory/resource guards, performance locks and native credential/login isolation; an independent selection can use `--shards 1`, including Codex-only. |
+| Lane 1 | Scheduler no-model scripts, excluding bursts, native tests, test-13/test-47 and exclusive test-31. |
+| Lane 2a | Existing scheduler native Claude/package-install lane, including test-13 and test-47. |
+| Exclusive | Scheduler test-1 then test-31, separately. |
+| Lane 2b | `sched-lanes`: 17 scheduler bursts plus operator-run test-41 on collab1. |
+| Heavy | `sched-lanes`: 58 scheduler Claude invocations plus 15 operator-run Codex trials on collab1. |
 
-Compare the selections with the whole current manifest for complete,
-nonoverlapping workload coverage. If a closure brings in a workload from the
-other lane, stop and resolve the execution plan before running it. Do not
-reuse `/ad-gate`'s offline published-release selection: it excludes Test 13
-and uses a different burst policy. The heavy `tests/real-agent/` suite stays
-separate from this integration manifest.
+Use the [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) instructions for submission, operator handoff,
+resume and `merge DIR`. The main driver never uses SSH. A missing or failed
+collab1 part prevents PASS. Its runners need no Claude key, and the remote
+helper refuses any Claude environment variable or `GH_TOKEN`. Every workload
+belongs to one lane, with unchanged assertions,
+trial counts and pass rules. Keep the original local reference runners.
 
 Leave `CSCB_TEST_DIAGNOSTICS` unset for gate measurements. Retain each lane's
 script list, commit, diagnostic state, actual verdict and run evidence.

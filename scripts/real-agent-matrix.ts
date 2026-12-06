@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /** Local sequential heavy coordinator; never discovered by /ci.
- * Future scheduler jobs use SCHEDULER_JOB_CONTRACT once secrets are supported;
- * this runner deliberately submits no scheduler work. can extend the
+ * Scheduler execution lives in scripts/sched-lanes/;
+ * this reference runner deliberately submits no scheduler work. It can extend the
  * manifest with a local-only agent leg without changing Claude's contract.
  */
 import { closeSync, constants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
@@ -46,15 +46,15 @@ export function assertCodexJobComplete(extension: LocalAgentExtension, results: 
   }
   if (expected.size) throw new Error('Codex job omitted required scenarios/trials')
 }
-// Local jobs obey the committed /ci shard caps. The future scheduler's
-// distinct 8GiB/4CPU reservation is recorded below.
+// Local and scheduler jobs obey the committed /ci shard CPU/memory caps.
 export const MATRIX_MEMORY = String(SHARD_MEMORY_CAP_BYTES)
 export const MATRIX_CPUS = CPUS_PER_SHARD
 export const MATRIX_TIMEOUT_MS = 3 * 60 * 60 * 1000
 export const SCHEDULER_JOB_CONTRACT = {
-  memory: '8GiB', cpus: 4, timeout: '3h', network: 'on',
-  secret: 'env:CI_ANTHROPIC_API_KEY:ANTHROPIC_API_KEY',
-  plainEnv: ['ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL', 'REAL_AGENT_AI_MODEL'],
+  kit: 'scripts/sched-lanes/sched-lanes.ts',
+  memory: `${SHARD_MEMORY_CAP_BYTES / 1024 ** 3}GiB`, cpus: CPUS_PER_SHARD, timeout: '3h', network: 'on',
+  secret: 'see scripts/sched-lanes/settings.ts (CLAUDE_SECRET)',
+  plainEnv: ['CI_ANTHROPIC_BASE_URL', 'CI_ANTHROPIC_MODEL', 'CI_ANTHROPIC_AI_MODEL'],
   context: ['package.tgz', 'tests', 'docker', 'pinned agent-director binary and client'],
 } as const
 // Retain the manifest's historical 'opus' selector for compatibility. It now

@@ -1,0 +1,111 @@
+import { randomBytes } from 'node:crypto'
+import { closeSync, fsyncSync, openSync, renameSync, unlinkSync, writeSync } from 'node:fs'
+import { durableWriteFileSync } from '../../src/atomic-write.ts'
+import { join } from 'node:path'
+import type { Job, Plan } from './plan.ts'
+import { BOT, BURST_HOSTS, BURST_HOST_MUTEX, CHANNEL, CLAUDE_SECRET, CODEX_HOST } from './settings.ts'
+
+export interface RecordJob { phase: 'submitting' | 'submitted'; id?: string; host: string | null }
+export interface RunState {
+  version: 1; canaries: Record<string, string>; plan: Plan; treeHash: string; kitHash: string; packageSha256: string; contexts: Record<string, string>
+  mutex: string | null; hosts: string[]; claudeSecret: string; codexHost: string
+  latestChecked: boolean; jobs: Record<string, RecordJob>
+}
+export interface Status {
+  id: string; state: string; terminal: boolean; exit_code: number | null
+  memory: number; cpus: number; cgroups: string; network: string
+  name: string; context_dir: string; remote_host?: string; reason?: string | null; oom_notes?: string[]
+}
+export interface Scheduler {
+  submit(argv: string[]): Promise<string>
+  status(id: string): Promise<Status>
+  wait(ids: string[]): Promise<void>
+}
+export function saveJson(path: string, value: unknown): void {
+  durableWriteFileSync(path, Buffer.from(JSON.stringify(value, null, 2) + '\n'), {
+    openSync: (file, flags) => openSync(file, flags, 0o600), writeSync, fsyncSync, closeSync, renameSync, unlinkSync,
+  })
+}
+export function jobName(plan: Plan, job: Job): string { return `sl-${plan.commit.slice(0, 20)}-${job.key}` }
+export function jobContext(output: string, job: Job): string { return join(output, job.matrix || job.codex ? 'heavy' : 'lane') }
+export function submitArgs(output: string, state: RunState, job: Job, host: string | null): string[] {
+  if (job.executor !== 'scheduler') throw new Error('Codex jobs belong on collab1, never the scheduler')
+  if (job.memory % 1024 ** 3 !== 0) throw new Error('Unsupported non-GiB committed memory cap')
+  const args = ['submit', '--context', jobContext(output, job), '--dockerfile', `Dockerfile.${job.key}`, '--name', jobName(state.plan, job),
+    '--channel', CHANNEL, '--notify', 'all', '--bot', BOT, '--network', job.network, '--cgroups', job.cgroups,
+    '--cpus', String(job.cpus), '--memory', `${job.memory / 1024 ** 3}g`, '--disk', '20g', '--out-max', '1g',
+    '--timeout', job.timeoutMinutes % 60 === 0 ? `${job.timeoutMinutes / 60}h` : `${job.timeoutMinutes}m`]
+  if (job.part === 'bursts') {
+    if (state.mutex !== null) args.push('--host-mutex', state.mutex)
+    else if (host && state.hosts.includes(host)) args.push('--host', host)
+    else throw new Error('Burst has no assigned host')
+    const canary = state.canaries[job.key]
+    if (!canary || !new RegExp(`^[a-f0-9]{${state.plan.canaryBytes * 2}}$`).test(canary)) throw new Error('Missing persisted burst canary')
+    args.push('--env', `SCHED_PIDS_LIMIT=${state.plan.pids}`, '--env', `SCHED_CANARY=${canary}`)
+  }
+  if (job.part === 'heavy') {
+    args.push('--secret', state.claudeSecret)
+    for (const [key, value] of Object.entries({ CI_ANTHROPIC_BASE_URL: state.plan.baseUrl, CI_ANTHROPIC_MODEL: state.plan.model, CI_ANTHROPIC_AI_MODEL: state.plan.aiModel })) args.push('--env', `${key}=${value}`)
+    if (job.matrix!.runtimeLatest) args.push('--env', `SCHED_RUNTIME_LATEST=${state.plan.latest}`)
+  }
+  if (job.matrix) args.push('--', 'claude', job.matrix.version, job.matrix.runtimeLatest ? '1' : '0', ...job.matrix.invocations.map(i => `${i.script}:${i.trial}:${i.model}`))
+  else args.push('--env', `SCHED_DEADLINE_S=${job.deadlineSeconds}`, '--', ...job.scripts)
+  return args
+}
+export function newState(plan: Plan, treeHash: string, contexts: Record<string, string>): RunState {
+  return { version: 1, canaries: Object.fromEntries(plan.jobs.filter(j => j.part === 'bursts').map(j => [j.key, randomBytes(plan.canaryBytes).toString('hex')])), plan, treeHash, kitHash: '', packageSha256: '', contexts, mutex: BURST_HOST_MUTEX, hosts: [...BURST_HOSTS], claudeSecret: CLAUDE_SECRET, codexHost: CODEX_HOST, latestChecked: false, jobs: {} }
+}
+
+/** Each persisted intent is consumed once, even if submit's reply is lost. */
+export async function runJobs(output: string, state: RunState, scheduler: Scheduler, save: () => void): Promise<void> {
+  if (!state.latestChecked) throw new Error('Latest AD admission has not passed')
+  const selected = state.plan.jobs.filter(j => j.executor === 'scheduler' && state.plan.parts.includes(j.part))
+  const ids = new Set<string>()
+  for (const [key, record] of Object.entries(state.jobs)) {
+    const job = selected.find(j => j.key === key)
+    if (!job || record.phase !== 'submitted' || !record.id) throw new Error('Unconfirmed submission: inspect jobs.json and scheduler records; never retry submit')
+    if (ids.has(record.id)) throw new Error('Duplicate recorded job ID')
+    if (job.part === 'bursts' && state.mutex === null && !state.hosts.includes(record.host!)) throw new Error('Recorded burst has no valid host')
+    ids.add(record.id)
+  }
+  const ended = new Set<string>()
+  while (ended.size < selected.length) {
+    const occupied = new Set<string>()
+    const active: string[] = []
+    for (const job of selected) {
+      const record = state.jobs[job.key]
+      if (!record?.id || ended.has(job.key)) continue
+      const status = await scheduler.status(record.id)
+      if (status.id !== record.id || status.name !== jobName(state.plan, job) || status.context_dir !== jobContext(output, job)) throw new Error('Scheduler job identity mismatch')
+      if (job.part === 'bursts' && state.mutex === null && status.remote_host && status.remote_host !== record.host) throw new Error('Burst placed on a different host')
+      if (status.terminal) {
+        // An end state with an unconfirmed remote stop cannot release a disk lane.
+        if (job.part === 'bursts' && /unconfirmed|unreachable/i.test(status.reason ?? '')) throw new Error('Burst remote stop is unconfirmed; host lane remains held')
+        ended.add(job.key)
+      } else {
+        active.push(record.id)
+        if (job.part === 'bursts' && state.mutex === null) {
+          if (occupied.has(record.host!)) throw new Error('Two recorded bursts occupy one host')
+          occupied.add(record.host!)
+        }
+      }
+    }
+    for (const job of selected) {
+      if (state.jobs[job.key]) continue
+      let host: string | null = null
+      if (job.part === 'bursts' && state.mutex === null) {
+        host = state.hosts.find(h => !occupied.has(h)) ?? null
+        if (!host) continue
+        occupied.add(host)
+      }
+      const record: RecordJob = { phase: 'submitting', host }
+      state.jobs[job.key] = record; save()
+      const id = await scheduler.submit(submitArgs(output, state, job, host))
+      if (!/^[A-Za-z0-9_-]+$/.test(id) || ids.has(id)) throw new Error('Invalid or duplicate scheduler job ID; intent retained')
+      record.id = id; record.phase = 'submitted'; ids.add(id); save()
+      active.push(id)
+    }
+    if (active.length) await scheduler.wait(active)
+    else if (ended.size !== selected.length) throw new Error('No eligible host lane')
+  }
+}

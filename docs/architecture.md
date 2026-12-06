@@ -5148,6 +5148,40 @@ child omits unused native credentials. Native-name translation occurs only
 inside the disposable container's entrypoint. See [the runner contract](../tests/README.md#the-in-container-runner-and-the-in-shard-files)
 and [container/lease details](../docker/README.md#ci-the-sharded-run).
 
+### Scheduler lanes and collab1
+
+The development-only `scripts/sched-lanes/plan.ts` imports an archived
+commit's classifiers, timing and matrix to partition burst and heavy work.
+`context.ts` packs that archive and hashes the generated image contexts.
+`scheduler.ts` owns durable submit intents and returned job IDs in
+`jobs.json`, together with package identity and burst canaries. A lost
+submit reply retains an uncertain intent; resume never submits it again.
+`sched-lanes.ts` verifies the archive, kit, contexts and plan before resume,
+collects completed job evidence and writes the combined verdict.
+
+Burst files retain the reference runner's shard layout. `integrity.ts`
+applies the archived runner's retained-file and coverage checks against
+persisted expectations, including one dependency set and canary isolation
+across jobs. `verdict.ts` joins those checks with scheduler state/caps/OOM,
+lane summaries and the matrix's invocation assertions. Container creation,
+isolation and per-job image ownership belong to jobsched; this boundary
+never consumes raw Docker inspection. Missing or partial evidence fails.
+
+`collab1-part.ts` is a separate operator-only SSH/SCP entry. Its remote
+helper runs the reference test-41 and Codex-only runners sequentially with
+collab1's own login and model, preserving their lease and integrity checks.
+It refuses any Claude credential/routing variable or GH_TOKEN; no login
+leaves the VM. `collab1.ts` validates the copied manifest, results and scans.
+The main driver only reads that evidence and never performs SSH.
+
+Normal merge requires all three parts at one commit. The explicit
+`--collab1-commit` proof option compares the executed test-input Git objects
+and records both commits and hashes with `proofOnly: true`; it establishes
+no release gate. Commands and operational limits live in the
+[scheduler lanes procedure](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run).
+
+### Host resource admission
+
 The host runner `scripts/ci-run.ts` reads the cgroup-namespace root under its
 shared admission lock. Admission and the 30 s memory watchdog both use
 `nonReclaimableMemoryBytes`: the larger of `anon + shmem` and

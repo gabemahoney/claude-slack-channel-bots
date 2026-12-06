@@ -1,0 +1,58 @@
+#!/usr/bin/env bun
+/** Operator-only entry. The ordinary driver never imports this transport. */
+import { randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { archiveCommit, preparationEnv, treeDigest } from './context.ts'
+import { commitModules, fullCommit, makePlan } from './plan.ts'
+import { collectCollab, readCollabEvidence, remoteDirectory, stageCollabKit, startCollab, type Transfer } from './collab1.ts'
+import { saveJson } from './scheduler.ts'
+
+export function operatorTransport(): Transfer {
+  return { async call(argv, input) {
+    // Only tools/HOME and the operator's existing SSH agent socket. No model
+    // credentials or SendEnv options; ssh's pinned config remains authoritative.
+    const child = Bun.spawn(argv, { env: { ...preparationEnv(process.env.HOME!), SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK }, stdin: input ?? 'ignore', stdout: 'pipe', stderr: 'ignore' })
+    return { text: await new Response(child.stdout).text(), code: await child.exited }
+  } }
+}
+export async function runCollabPart(argv: string[], transfer: Transfer = operatorTransport()): Promise<number> {
+  let commit = '', output = '', reason = 'invalid arguments', outcome = 'FAIL'
+  try {
+    commit = fullCommit(argv[0] ?? '')
+    if (argv[1] !== '--output' || !argv[2] || argv.length > 4 || argv[3] && argv[3] !== '--resume') throw new Error('invalid arguments')
+    output = resolve(argv[2]); mkdirSync(output, { recursive: true, mode: 0o700 })
+    const path = join(output, 'collab1-state.json'), repo = resolve(import.meta.dir, '../..')
+    let record: { commit: string; remote: string; phase: string; treeHash: string }
+    if (argv[3] === '--resume') {
+      record = JSON.parse(readFileSync(path, 'utf8'))
+      if (treeDigest(join(output, 'collab1-upload/tree')) !== record.treeHash) throw new Error('collab1 archived tree changed')
+      if (record.commit !== commit || !/^cscb-sched-lanes\/[a-f0-9]{40}-[a-f0-9]{16}$/.test(record.remote)) throw new Error('collab1 resume identity differs')
+    } else {
+      if (existsSync(path) || existsSync(join(output, 'collab1'))) throw new Error('collab1 already started; use --resume, never rerun')
+      const stage = join(output, 'collab1-upload'); mkdirSync(stage)
+      const tree = archiveCommit(repo, commit, stage)
+      const kit = join(stage, 'kit'); stageCollabKit(tree, kit)
+      record = { commit, remote: remoteDirectory(commit, randomBytes(8).toString('hex')), phase: 'starting', treeHash: treeDigest(tree) }
+      saveJson(path, record)
+      await startCollab(transfer, record.remote, readFileSync(join(stage, 'commit.tar')), kit, commit)
+      record.phase = 'started'; saveJson(path, record)
+    }
+    const manifest = await collectCollab(transfer, record.remote, output)
+    if (manifest.commit !== commit) throw new Error('collab1 returned another commit')
+    const tree = join(output, 'collab1-upload/tree'), modules = await commitModules(tree)
+    const plan = makePlan(tree, modules, { commit, parts: ['codex'], latest: '0.0.0', model: '', aiModel: '', baseUrl: '' })
+    const checked = await readCollabEvidence(output, plan, modules, tree)
+    outcome = manifest.outcome === 'PASS' && checked.problems.length === 0 ? 'PASS' : 'FAIL'; reason = outcome === 'PASS' ? 'Codex evidence validated' : 'runner or setup failed (see collab1 manifest)'
+    record.phase = 'collected'; saveJson(path, record)
+  } catch (error) {
+    reason = error instanceof Error && /^(collab1 |invalid arguments)/.test(error.message) ? error.message : 'collab1 preparation or transfer failed'
+    if (output) {
+      try { saveJson(join(output, 'collab1-failure.json'), { commit, outcome: 'FAIL', reason }) }
+      catch { reason += '; failure report could not be saved' }
+    }
+  }
+  process.stdout.write(`SCHED-LANES-COLLAB1 ${outcome} ${commit || 'invalid'} ${reason}\n`)
+  return outcome === 'PASS' ? 0 : 1
+}
+if (import.meta.main) process.exit(await runCollabPart(process.argv.slice(2)))
