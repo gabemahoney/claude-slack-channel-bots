@@ -522,7 +522,7 @@ write_personas_config() {
   "personas": [
     {
       "name": "${PERSONA_A}",
-      "agent_delivery": "busy_send",
+      "agent_delivery": "typed",
       "credentials_file": "${CREDS}/alpha.json",
       "working_directory": "${WORK_A}",
       "claude_config_dir": "${SCENARIO_ROOT}/claude-config-a",
@@ -531,7 +531,7 @@ write_personas_config() {
     },
     {
       "name": "${PERSONA_B}",
-      "agent_delivery": "busy_send",
+      "agent_delivery": "typed",
       "credentials_file": "${CREDS}/beta.json",
       "working_directory": "${WORK_B}",
       "claude_config_dir": "${SCENARIO_ROOT}/claude-config-b",
@@ -1480,7 +1480,13 @@ for option in "${SCENARIO_AD_OWNER_OPTION}" "${SCENARIO_AD_PANE_OPTION}"; do
     echo "${TEST_NAME}: ${STEP}: ${n} agent-director tmux call(s) carry ${option}; none by a CSCB process"
 done
 
+assert_paired_boot_templates
 assert_no_server_tmux
 assert_no_cscb_include_finished
 assert_no_cscb_delete
+# A separate covered counterpart follows every unchanged Typed oracle.
+# shellcheck source=lib/covered-regressions.sh
+source "$(dirname "$0")/lib/covered-regressions.sh"
+run_covered_regression rename
+
 echo "PASS: ${TEST_NAME}"

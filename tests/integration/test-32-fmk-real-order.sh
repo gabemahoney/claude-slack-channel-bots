@@ -309,5 +309,6 @@ for thread_mode in strict open; do
         "${REAL_THREAD_EVIDENCE}/operations.tsv" "${REAL_THREAD_EVIDENCE}/sample-intervals.tsv" "${REAL_THREAD_EVIDENCE}/n2.txt" || THREAD_OVERLAP_STATUS=1
     (( THREAD_N2_STATUS == 0 && THREAD_N4_STATUS == 0 && THREAD_N3_STATUS == 0 && THREAD_OVERLAP_STATUS == 0 )) || fail 'SR-8 real-thread evidence failed'
 done
+assert_paired_boot_templates
 real_finish "${REAL_KEY}"
 echo "PASS: ${TEST_NAME}"

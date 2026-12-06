@@ -50,12 +50,12 @@ function jobForArgv(argv: string[]): MatrixJob {
 }
 
 describe('heavy planning and result validation', () => {
-  test('explicit Claude versions require all twenty scenarios at three trials per version', () => {
+  test('explicit Claude versions require all twenty-three scenarios at three trials per version', () => {
     const jobs = selectedClaudePlan(['2.1.304', MIN_CLAUDE_CODE_VERSION], gates(), heavyNames())
     expect(jobs.map(j => j.version)).toEqual(['2.1.304', MIN_CLAUDE_CODE_VERSION])
     for (const job of jobs) {
       expect(job.runtimeLatest).toBe(false)
-      expect(job.invocations).toHaveLength(60)
+      expect(job.invocations).toHaveLength(69)
       for (const script of [...gates(), ...heavyNames().map(n => `real-agent/${n}`)]) {
         expect(job.invocations.filter(i => i.script === script).map(i => i.trial)).toEqual([1, 2, 3])
       }
@@ -68,12 +68,17 @@ describe('heavy planning and result validation', () => {
   test('pins the two native versions, resolves a separate runtime-latest job, and requires all gate and heavy cases', () => {
     expect(MATRIX_VERSIONS).toEqual([MIN_CLAUDE_CODE_VERSION, LIVE_CLAUDE_CODE_VERSION])
     expect(AI_CRITERIA).toEqual([11, 12, 15, 20, 23, 91, 106])
+    expect(HEAVY_SCRIPTS).toEqual([
+      'test-101-fmk-real-busy.sh', 'test-102-fmk-real-replies.sh', 'test-103-fmk-real-latency100.sh',
+      'test-104-fmk-real-idle-compact.sh', 'test-105-fmk-real-covered-current.sh',
+      'test-106-fmk-real-covered-abandon.sh', 'test-107-fmk-real-legacy-input.sh',
+    ])
     const jobs = plan(MATRIX_VERSIONS[1])
     expect(jobs.map(j => [j.version, j.runtimeLatest])).toEqual([
       [MATRIX_VERSIONS[0], false], [MATRIX_VERSIONS[1], false], [MATRIX_VERSIONS[1], true],
     ])
     for (const job of jobs) {
-      const requiredHeavy = [HEAVY_SCRIPTS[0], HEAVY_SCRIPTS[1], HEAVY_SCRIPTS[3],
+      const requiredHeavy = [HEAVY_SCRIPTS[0], HEAVY_SCRIPTS[1], HEAVY_SCRIPTS[3], ...HEAVY_SCRIPTS.slice(4),
         ...(!job.runtimeLatest && job.version === MATRIX_VERSIONS[1] ? [HEAVY_SCRIPTS[2]] : [])]
       expect(job.invocations.filter(i => i.model === 'default')).toEqual([
         ...gates().map(script => ({ script, trial: 1, model: 'default' as const })),
@@ -506,7 +511,7 @@ describe('heavy execution with fake children', () => {
       expect(calls.some(c => c.argv.includes(CODEX_LOGIN_TARGET))).toBe(false)
       expect(existsSync(join(root, 'absent-login'))).toBe(false)
       expect(JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))).toMatchObject({
-        selection: aiCriteria ? 'claude-ai-selected' : aiOnly ? 'claude-ai-only' : 'claude-only', totalInvocations: aiCriteria ? 6 : aiOnly ? 42 : 120, codexModel: null, localAgents: [], jobs,
+        selection: aiCriteria ? 'claude-ai-selected' : aiOnly ? 'claude-ai-only' : 'claude-only', totalInvocations: aiCriteria ? 6 : aiOnly ? 42 : 138, codexModel: null, localAgents: [], jobs,
       })
       expect(stdout.join('')).toContain(`REAL-AGENT-CLAUDE${aiCriteria ? '-AI-SELECTED' : aiOnly ? '-AI' : ''}-VERDICT ${failed ? 'FAIL' : 'PASS'}`)
       expect(calls.at(-1)!.argv.slice(0, 3)).toEqual(['docker', 'image', 'rm'])
@@ -541,6 +546,26 @@ describe('heavy execution with fake children', () => {
     const [job] = selectedClaudePlan(['2.1.304'], gates(), heavyNames(), true, [23, 15])
     expect(job!.invocations.map(i => [i.script, i.trial])).toEqual([15, 23].flatMap(ac => [1, 2, 3].map(trial => [`real-agent/test-${100 + ac}-fmk-real-ai-ac${ac}.sh`, trial])))
   })
+  test.each(['pass', 'missing', 'failed'] as const)('selected moved heavy legs retain all three trials and their own verdict: %s', async outcome => {
+    const versions = [MIN_CLAUDE_CODE_VERSION]
+    const scripts = ['test-105-fmk-real-covered-current.sh', 'test-106-fmk-real-covered-abandon.sh', 'test-107-fmk-real-legacy-input.sh']
+    const jobs = selectedClaudePlan(versions, gates(), heavyNames(), false, undefined, scripts)
+    latestResponse = async () => { throw new Error('unexpected latest lookup') }
+    response = argv => {
+      if (argv[0] !== 'docker' || argv[1] !== 'run') return {}
+      const rows = resultsFor(jobs[0]!)
+      if (outcome === 'missing') rows.pop()
+      if (outcome === 'failed') rows.at(-1)!.exit = 1
+      return { code: outcome === 'failed' ? 1 : 0, text: rows.map(resultLine).join('\n') + '\n' }
+    }
+    expect(await runMatrix({ repo, output, planOnly: false, claudeVersions: versions, heavyScripts: scripts })).toBe(outcome === 'pass')
+    expect(jobs[0]!.invocations.map(i => [i.script, i.trial])).toEqual(scripts.flatMap(s => [1, 2, 3].map(t => [`real-agent/${s}`, t])))
+    expect(jobsRun()).toHaveLength(1); expect(codexRuns()).toHaveLength(0)
+    expect(calls.some(c => c.argv.includes(CODEX_LOGIN_TARGET))).toBe(false)
+    expect(JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))).toMatchObject({ selection: 'claude-heavy-selected', totalInvocations: 9, jobs })
+    expect(stdout.join('')).toContain(`REAL-AGENT-CLAUDE-HEAVY-SELECTED-VERDICT ${outcome === 'pass' ? 'PASS' : 'FAIL'}`)
+  })
+
   const interruptMatrix = (before: ReturnType<typeof process.listeners>) => {
     // Invoke only this run's handler: emitting a process signal also reaches
     // unrelated listeners installed by other suites in a combined Bun run.
@@ -584,7 +609,7 @@ describe('heavy execution with fake children', () => {
     expect(stdout.at(-1)).toMatch(/^REAL-AGENT-PLAN /)
     expect(stdout.some(l => l.startsWith('REAL-AGENT-VERDICT'))).toBe(false)
     expect(JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8')).jobs).toHaveLength(3)
-    expect(JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))).toMatchObject({ selection: 'full', totalInvocations: 73 })
+    expect(JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))).toMatchObject({ selection: 'full', totalInvocations: 82 })
   })
 
   test.each(['claude', 'codex'])('failed %s job retains scrubbed scenario records after container and context cleanup', async agent => {
@@ -742,7 +767,7 @@ describe('heavy execution with fake children', () => {
     expect(jobsRun().every(c => c.argv.includes('--keep-going'))).toBe(true)
     const retained = readFileSync(join(output, 'real-agent-failures.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
     expect(retained.map(r => [r.job, r.version, r.scenario])).toEqual([[1, MIN_CLAUDE_CODE_VERSION, 'same-scenario'], [2, LIVE_CLAUDE_CODE_VERSION, 'same-scenario']])
-    expect(JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))).toMatchObject({ keepGoing: true, totalInvocations: 73 })
+    expect(JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))).toMatchObject({ keepGoing: true, totalInvocations: 82 })
     for (const index of [1, 2]) {
       expect(existsSync(join(output, `job-${index}.json`))).toBe(false)
       expect(JSON.parse(readFileSync(join(output, `failed-job-${index}.json`), 'utf8')).error).toBeTruthy()

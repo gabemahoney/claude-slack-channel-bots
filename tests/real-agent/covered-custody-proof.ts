@@ -1,0 +1,178 @@
+/** Native evidence only: no transport, terminal parsing or state synthesis.
+ * The head clauses are from b49fea93 covered-regression-assertions.ts:10-42;
+ * only the pre-issue binding changes under MI decision 8 (option A).
+ */
+import { createHash } from 'node:crypto'
+import { callArgument, trueCallFlag } from '../integration/fixtures/real-case-assertions.ts'
+import { receiptTakes, shimCommand, type TranscriptEntry } from '../integration/fixtures/transcript-receipts.ts'
+export { coveredAbandonmentProof } from '../integration/fixtures/covered-regression-assertions.ts'
+
+/** Only these fixed oracle reasons may enter the scenario log. */
+export class CustodyEvidenceError extends Error {}
+function check(value: unknown, reason: string): asserts value { if (!value) throw new CustodyEvidenceError(reason) }
+export type CustodyCall = { at: number; ppid?: string; words: string[] }
+export type RowObservation = { row: any; at: number }
+export type ToolBarrier = {
+  before: RowObservation; after: RowObservation; lookupAt: number
+  gate: 'seed' | 'head'; nonce: string; entered: { gate: string; nonce: string; at: number }
+  released: boolean; ended: boolean; entries: readonly TranscriptEntry[]
+}
+export const CUSTODY_TOOL = 'mcp__custody_gate__hold'
+export const custodyHash = (text: string) => createHash('sha256').update(text).digest('hex')
+
+export function ownNativeEntries(row: any, entries: readonly TranscriptEntry[]) {
+  check(typeof row?.session_id === 'string' && row.session_id.length > 0
+    && typeof row.jsonl_path === 'string' && row.jsonl_path.length > 0, 'missing native conversation')
+  return entries.filter(e => e.path === row.jsonl_path && e.value?.sessionId === row.session_id
+    && e.value.isSidechain !== true && !e.path.includes('/subagents/'))
+}
+
+/** The file is an MCP handler observation, not a synthetic AD hook or receipt.
+ * Its matching native tool_use must still have no tool_result or ended turn.
+ */
+export function pendingToolProof(barrier: ToolBarrier, instance: string) {
+  const { before, after, entered, gate, nonce } = barrier
+  check(Number.isFinite(before.at) && before.at <= barrier.lookupAt && barrier.lookupAt <= after.at,
+    'barrier observations do not bracket lookup')
+  for (const observation of [before, after]) {
+    const row = observation.row
+    check(row?.instance_id === instance && row.agent === 'claude' && row.busy_send === 'covered'
+      && row.state === 'working', 'barrier lacks own authoritative working row')
+    for (const field of ['session_id', 'jsonl_path', 'cwd']) {
+      check(typeof row[field] === 'string' && row[field].length > 0 && row[field] === before.row[field],
+        'barrier changed native conversation')
+    }
+  }
+  check(entered?.gate === gate && entered.nonce === nonce && /^[a-f0-9-]{36}$/.test(nonce)
+    && Number.isFinite(entered.at) && entered.at <= before.at && !barrier.released && !barrier.ended,
+    'native gate is absent, foreign or no longer pending')
+  const own = ownNativeEntries(after.row, barrier.entries)
+  const uses = own.flatMap(e => e.value.type === 'assistant' && e.value.message?.role === 'assistant'
+    && !e.value.isApiErrorMessage && Array.isArray(e.value.message.content)
+    ? e.value.message.content.filter((b: any) => b.type === 'tool_use' && b.name === CUSTODY_TOOL
+      && b.input?.gate === gate && b.input?.nonce === nonce).map((b: any) => ({ entry: e, id: b.id })) : [])
+  check(uses.length === 1, 'native gate tool call missing or duplicated')
+  const use = uses[0]!
+  check(typeof use.id === 'string' && use.id.length > 0 && typeof use.entry.value.uuid === 'string'
+    && use.entry.value.uuid.length > 0 && Number.isFinite(use.entry.at) && use.entry.at <= before.at,
+    'native gate lacks timed tool identity')
+  check(!own.some(e => Array.isArray(e.value.message?.content)
+    && e.value.message.content.some((b: any) => b.type === 'tool_result' && b.tool_use_id === use.id)),
+  'native gate already has a tool result')
+  check(!own.some(e => e.offset > use.entry.offset && e.value.type === 'assistant'
+    && ['end_turn', 'stop_sequence'].includes(e.value.message?.stop_reason)), 'native gate turn already ended')
+  return { tool_id: use.id, tool_uuid: use.entry.value.uuid, session_id: after.row.session_id }
+}
+
+export function seedBindingProof(lookup: any, pair: { caller_uuid: string; delivery_request_id: string }, row: any) {
+  const r = lookup?.result
+  check(lookup?.lookup === 'found' && r?.caller_uuid === pair.caller_uuid && r.request_id === pair.delivery_request_id
+    && r.instance_id === row.instance_id && r.session_id === row.session_id && r.final === true
+    && (r.class === 'delivered_confirmed' || r.class === 'sent_unconfirmed'
+      && ['handed_over_not_proven', 'wait_turn_raced'].includes(r.reason))
+    && typeof r.launch_token === 'string' && r.launch_token.length > 0, 'seed lacks exact issued launch/session binding')
+  return r.launch_token as string
+}
+
+export function coveredCustodyProof(journal: any[], calls: CustodyCall[], row: any, lookup: any,
+  instance: string, seq: number, final: boolean, launch: string, barrier?: ToolBarrier) {
+  check(row?.instance_id === instance && row.busy_send === 'covered' && row.agent === 'claude', 'missing own actual covered row')
+  check(typeof row.session_id === 'string' && row.session_id.length > 0, 'missing own session')
+  const records = journal.filter(r => r.seq === seq)
+  const accepted = records.filter(r => r.kind === 'accepted' && !r.compact)
+  const fixed = records.filter(r => r.kind === 'fixed')
+  const submitted = records.filter(r => r.kind === 'submitted')
+  const delivered = records.filter(r => r.kind === 'delivered')
+  check(accepted.length === 1 && fixed.length === 1 && fixed[0].parts.length === 1 && submitted.length === 1, 'missing exact single-part custody history')
+  const intent = submitted[0], result = lookup?.result
+  check(intent.instance_id === instance && intent.session_id === row.session_id, 'submitted intent has foreign ownership/session')
+  check(lookup?.lookup === 'found' && result?.instance_id === instance && result.caller_uuid === intent.caller_uuid
+    && result.request_id === intent.delivery_request_id, 'foreign/missing AD Result')
+  check(result.final === final, 'wrong AD Final boundary')
+  check(typeof launch === 'string' && launch.length > 0, 'missing independent launch binding')
+  // Every non-Final checkpoint is taken while the seed is still pending,
+  // independently of whether AD has already issued the copy.
+  if (!final) {
+    check(barrier && barrier.gate === 'seed', 'non-Final custody needs a live seed barrier')
+    pendingToolProof(barrier, instance)
+    check(barrier.after.row.session_id === row.session_id && barrier.after.row.jsonl_path === row.jsonl_path
+      && barrier.before.at <= accepted[0].received_at && accepted[0].received_at <= intent.at
+      && intent.at <= barrier.lookupAt, 'custody admission was outside the native barrier')
+  }
+  // AD 3c6291e9 docs/caller-contract.md, "Message Results", lines 593-594:
+  // `instance_id`: the original target. `launch_token` (null) and `session_id`
+  // (omitted) name the launch and session it was actually handed to, once it is.
+  if (!final && ['held', 'queued'].includes(result.class)) {
+    check((result.session_id === undefined || result.session_id === row.session_id)
+      && (result.launch_token === null || result.launch_token === launch), 'unissued Result carries a foreign binding')
+  } else {
+    check(result.session_id === row.session_id && result.launch_token === launch, 'issued Result lacks exact session/launch binding')
+  }
+  const sends = calls.filter(c => shimCommand(c.words).verb === 'send-keys' && callArgument(c, '--instance-id') === instance)
+  check(sends.every(c => callArgument(c, '--send-mode') === 'wait_turn' && trueCallFlag(c, '--confirmed-delivery')
+    && !shimCommand(c.words).args.some(a => ['--key', '--no-enter'].some(f => a === f || a.startsWith(f + '=')))), 'covered path used raw keys')
+  const own = calls.filter(c => shimCommand(c.words).verb === 'send-keys' &&
+    (callArgument(c, '--delivery-request-id') === intent.delivery_request_id || callArgument(c, '--text') === fixed[0].parts[0]))
+  check(own.length === 1 && callArgument(own[0]!, '--instance-id') === instance && callArgument(own[0]!, '--caller-uuid') === intent.caller_uuid
+    && callArgument(own[0]!, '--text') === fixed[0].parts[0] && own[0]!.at >= intent.at, 'send lacks its exact durable intent')
+  check(!records.some(r => ['sent', 'refused', 'submission-blocked'].includes(r.kind)), 'covered history escaped into legacy or refused work')
+  if (final) {
+    check(result.class === 'delivered_confirmed' || result.class === 'sent_unconfirmed'
+      && ['handed_over_not_proven', 'wait_turn_raced'].includes(result.reason), 'Final is not a completing hand-over')
+    check(delivered.length === 1 && delivered[0].receipt?.path === 'agent-director:get-delivery'
+      && delivered[0].receipt.uuid === intent.delivery_request_id && delivered[0].ad?.session_id === result.session_id
+      && delivered[0].ad.launch_token === result.launch_token && delivered[0].ad.evidence_kind === (result.evidence_kind ?? null), 'delivered record is not bound to AD Final')
+  } else {
+    check(['held', 'queued', 'sent_unconfirmed'].includes(result.class) && delivered.length === 0
+      && !records.some(r => r.kind === 'abandoned'), 'non-Final head was closed')
+  }
+  return { records, text: fixed[0].parts[0] as string, intent }
+}
+
+export function nativeCustodyTakes(row: any, entries: readonly TranscriptEntry[], journal: any[]) {
+  const takes = receiptTakes(ownNativeEntries(row, entries)).filter(e => e.kind === 'covered-take-in')
+  return takes.flatMap(e => {
+    const matches = journal.filter(r => r.kind === 'fixed' && r.parts?.includes(e.text))
+    if (!matches.length) return [] // harness seed, outside the CSCB queue
+    check(matches.length === 1 && typeof e.text === 'string' && typeof e.value.uuid === 'string'
+      && e.value.uuid.length > 0 && Number.isFinite(e.at), 'ambiguous or untimed native intake')
+    const intent = journal.find(r => r.seq === matches[0].seq && r.kind === 'submitted')
+    check(intent && intent.session_id === row.session_id && e.at >= intent.at, 'stale/foreign native intake')
+    return [{ instance_id: row.instance_id, session_id: row.session_id, command: 'covered-take-in',
+      text_hash: custodyHash(e.text), at: e.at }]
+  })
+}
+
+export function noLegacyHeadReceipt(row: any, entries: readonly TranscriptEntry[], text: string) {
+  check(!ownNativeEntries(row, entries).some(e => e.value.type === 'user' && e.value.message?.content === text),
+    'covered Final waited for or forged a legacy receipt')
+}
+
+export function custodyQuiet(journal: any[], row: any, successor: number) {
+  check(row?.state === 'waiting' && row.busy_send === 'covered' && row.delivery?.held_count === 0
+    && row.delivery.handover_count === 0 && row.delivery.awaiting_turn_start === 0
+    && row.delivery.startup_wait === null, 'AD still has native work')
+  for (const a of journal.filter(r => r.kind === 'accepted' && !r.compact)) {
+    const records = journal.filter(r => r.seq === a.seq)
+    if (records.some(r => r.kind === 'abandoned')) continue
+    const fixed = records.filter(r => r.kind === 'fixed').at(-1)
+    check(fixed && new Set(records.filter(r => r.kind === 'delivered').map(r => r.part)).size === fixed.parts.length,
+      'queue still has incomplete work')
+  }
+  const reminder = journal.filter(r => r.seq === successor && r.kind === 'reply-reminder').at(-1)
+  check(reminder && (reminder.state === 'observed' && reminder.row_state === 'waiting'
+    || ['nudged', 'replied', 'cancelled'].includes(reminder.state)), 'successor reminder is not quiescent')
+}
+
+export function abandonmentSurfaceProof(journal: any[], api: any[], seq: number, expected: {
+  notice: string; channel: string; ts: string; label: string
+}) {
+  const notices = api.filter(r => r.event === 'api' && r.method === 'chat.postMessage' && r.text === expected.notice)
+  check(notices.length === 1 && notices[0].channel === expected.channel && notices[0].label === expected.label
+    && (notices[0].thread_ts ?? '') === '', 'abandonment notice missing, duplicated or misrouted')
+  const reactions = api.filter(r => r.event === 'api' && r.timestamp === expected.ts && r.channel === expected.channel)
+  check(reactions.filter(r => r.method === 'reactions.add' && r.name === 'c8_queued').length === 1
+    && !reactions.some(r => r.method === 'reactions.add' && r.name === 'c8_done'
+      || r.method === 'reactions.remove' && r.name === 'c8_queued'), 'abandoned head reaction claimed delivery')
+  check(!journal.some(r => r.reminder_for === seq), 'abandoned head acquired a reply reminder')
+}

@@ -8,9 +8,9 @@ const PKG = process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-ch
 const { runAgentDirectorStartupGate } = await import(`${PKG}/src/agent-director-startup.ts`)
 const { initOutageState } = await import(`${PKG}/src/outage-state.ts`)
 const { installSlackChannelBotTemplate } = await import(`${PKG}/src/agent-director-template.ts`)
-const { spawnForPersona, setSystemPromptPreparer } = await import(`${PKG}/src/session-manager.ts`)
+const { spawnForPersona, setSystemPromptPreparer, setDeliveryPersonaLookup } = await import(`${PKG}/src/session-manager.ts`)
 const { personaInstanceId, personaKey } = await import(`${PKG}/src/persona-identity.ts`)
-const { resolvePersonaConfig, resolveServerStateDir } = await import(`${PKG}/src/config.ts`)
+const { resolvePersonaConfig, resolveServerStateDir, isSupportedPersona } = await import(`${PKG}/src/config.ts`)
 const { prepareBotSystemPrompt } = await import(`${PKG}/src/bot-system-prompt.ts`)
 const { getClient } = await import(`${PKG}/src/agent-director-client.ts`)
 const PERSONA_NAME = process.env.DRIVER_PERSONA ?? 'resume_test'
@@ -82,6 +82,7 @@ async function main() {
   })
 
   // Exercise the same template and prompt preparation as the daemon.
+  setDeliveryPersonaLookup((wanted: string) => personaCfg.personas.find((p: { key: string }) => p.key === wanted && isSupportedPersona(p)), () => personaCfg)
   setSystemPromptPreparer(() => prepareBotSystemPrompt(personaCfg, resolveServerStateDir()))
   await installSlackChannelBotTemplate(personaCfg)
 

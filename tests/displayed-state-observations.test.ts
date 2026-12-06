@@ -102,13 +102,14 @@ describe('displayed-state closing diagnostics', () => {
     '_scenario_ad_verb', '_scenario_finished_kill_words', '_scenario_shim_diagnostic', '_scenario_read_log', '_scenario_query_prep',
     '_scenario_offending', '_scenario_closing_ran', '_scenario_closing_passed',
     'assert_no_server_tmux', 'assert_no_cscb_include_finished', 'assert_no_cscb_delete',
+    '_scenario_legacy_stop_parent', 'assert_legacy_teardown_no_finished',
     '_scenario_closing_check', '_scenario_closing_recheck', '_scenario_cleanup', 'count_token_like',
   ].map(name => helper(name)).join('\n')
   // Use the real registration/configuration block, before any runtime setup.
   const setup = displayed.slice(displayed.indexOf('    on_exit displayed_exit_checks'),
     displayed.indexOf('    local contract='))
   if (!setup.startsWith('    on_exit')) throw new Error('missing displayed exit-check setup')
-  const closingList = scenario.match(/^SCENARIO_CLOSING_ASSERTIONS=\(.*\)$/m)![0]
+  const closingList = scenario.slice(scenario.indexOf('SCENARIO_CLOSING_ASSERTIONS=('), scenario.indexOf("# agent-director's default stopping window"))
   const cleanupTrap = scenario.match(/^trap _scenario_cleanup EXIT$/m)![0]
   const call = (pid: number, parentPid: number, parent: string, words: string) =>
     `call\t2.000000\t${pid}\t${parentPid}\t${parent}\t${words}\n`
@@ -121,33 +122,44 @@ describe('displayed-state closing diagnostics', () => {
   type Phase = 'entrypoint' | 'cleanup'
   type Damage = 'malformed-ad' | 'malformed-tmux' | 'delete' | 'include-finished' | 'server-tmux'
   function run(entrypoint: string, { phase = 'entrypoint', damage, unsafe = true, originalStatus = 0,
-    captureOnly = false, subshell = false, capture = true }: {
+    captureOnly = false, subshell = false, capture = true, legacyControl = 'stop' }: {
     phase?: Phase; damage?: Damage; unsafe?: boolean; originalStatus?: number
     captureOnly?: boolean; subshell?: boolean; capture?: boolean
+    legacyControl?: 'stop' | 'driver' | 'missing' | 'foreign' | 'late' | 'server'
   } = {}) {
     const root = join(home, 'scenario')
     mkdirSync(join(root, 'bin'), { recursive: true })
     mkdirSync(join(home, 'state'))
-    writeFileSync(join(root, 'ad.log'), cleanAd)
+    const legacy = entrypoint.startsWith('test-43-')
+    writeFileSync(join(root, 'ad.log'), legacy && legacyControl === 'missing' ? ''
+      : legacy && legacyControl === 'foreign' ? call(200, 999, 'bun cli.ts', 'version') : cleanAd)
     writeFileSync(join(root, 'tmux.log'), cleanTmux)
-    writeFileSync(join(root, 'process.log'), 'proc\tserver\t100\t1\t1.000000\n')
+    writeFileSync(join(root, 'process.log'), (legacy
+      ? `proc\t${legacyControl === 'server' ? 'server' : 'run'}\t100\t1\t1.000000\t${legacyControl === 'driver' ? 'bun driver.ts' : '/private/cli.ts stop --stop-bots'}\n${legacyControl === 'late' ? 'gone\t100\t1\t1.500000\n' : ''}`
+      : 'proc\tserver\t100\t1\t1.000000\n') + (damage === 'server-tmux' ? 'proc\tserver\t101\t2\t1.000000\n' : ''))
     writeFileSync(join(root, 'displayed-driver.out'), 'DRIVER_EVIDENCE\n')
     const payload = unsafe ? fakeToken(BOT_TOKEN_PREFIX, 'closing') : 'safe-diagnostic-marker'
     const tmux = damage === 'malformed-tmux' || damage === 'server-tmux'
     const line = damage?.startsWith('malformed') ? `malformed ${payload}\n`
-      : call(400, 100, 'bun server.js', `${damage === 'include-finished' ? 'kill --include-finished'
+      : call(400, damage === 'server-tmux' ? 101 : 100, 'bun server.js', `${damage === 'include-finished' ? 'kill --include-finished'
         : damage === 'server-tmux' ? 'list-sessions' : 'delete'} ${payload}`)
     writeFileSync(join(home, 'injected.txt'), line)
     const entry = readFileSync(join(import.meta.dir, 'integration', entrypoint), 'utf8')
     const invocation = entry.match(/^run_displayed_states (current|legacy)\n/m)![0]
-    const closing = entry.slice(entry.indexOf(invocation) + invocation.length)
+    // Exercise the displayed driver's complete closing block. A subsequent
+    // native covered scenario has its own image-only setup and closing checks.
+    const closingBlock = entry.slice(entry.indexOf(invocation) + invocation.length)
+      .match(/^[\s\S]*?^assert_no_cscb_delete$/m)
+    expect(closingBlock).not.toBeNull()
+    const closing = closingBlock![0]
     const injection = `cat "$HOME/injected.txt" >> "${captureOnly ? '$SCENARIO_ROOT/displayed-closing.err'
       : tmux ? '$SCENARIO_TMUX_SHIM_LOG' : '$SCENARIO_AD_SHIM_LOG'}"`
     const child = spawnSync('/bin/bash', ['--noprofile', '--norc', '-c', `set -euo pipefail
 exec 2>&1
 ${declarations}
 ${helper('displayed_exit_checks', displayed)}
-TEST_NAME=closing-fixture
+TEST_NAME=${entrypoint.replace(/\.sh$/, '')}
+SCENARIO_CLI=/private/cli.ts
 SCENARIO_ROOT="$HOME/scenario"
 SCENARIO_BIN="$SCENARIO_ROOT/bin"
 SCENARIO_AD_SHIM_LOG="$SCENARIO_ROOT/ad.log"
@@ -192,6 +204,13 @@ exit ${originalStatus}
     return { status: child.status, output: child.stdout }
   }
 
+  test.each(['missing', 'foreign', 'driver', 'late', 'server'] as const)('legacy positive control rejects %s stop call', legacyControl => {
+    const result = run('test-43-fmk-displayed-legacy.sh', { legacyControl })
+    expect(result.status).toBe(1)
+    expect(result.output).toContain(legacyControl === 'missing' || legacyControl === 'foreign' || legacyControl === 'late'
+      ? 'positive control:' : 'assert_no_cscb_include_finished: positive control:')
+  })
+
   for (const entrypoint of ['test-42-fmk-displayed-current.sh', 'test-43-fmk-displayed-legacy.sh']) {
     describe(entrypoint, () => {
       test.each((['entrypoint', 'cleanup'] as const).flatMap(phase =>
@@ -218,7 +237,8 @@ exit ${originalStatus}
       test.each([0, 37])('clean assertions preserve original exit %i and same-shell bookkeeping', status => {
         const result = run(entrypoint, { originalStatus: status })
         expect(result.status).toBe(status)
-        expect(result.output).toContain('CLOSED=assert_no_server_tmux assert_no_cscb_include_finished assert_no_cscb_delete')
+        expect(result.output).toContain('CLOSED=assert_no_server_tmux assert_no_cscb_include_finished '
+          + (entrypoint.startsWith('test-43-') ? 'assert_legacy_teardown_no_finished ' : '') + 'assert_no_cscb_delete')
         expect(result.output).toContain(`leak-check passed (scenario exit ${status})`)
         expect(result.output).toContain('DRIVER_EVIDENCE')
       })

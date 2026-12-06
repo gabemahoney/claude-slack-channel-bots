@@ -523,7 +523,7 @@ no recovery outcome. See [Message saved after retry](#message-saved-after-retry)
 ### `message-abandoned`
 
 - **Line:** `[slack] message-abandoned: persona="<name>" (key=<key>) source=<slack|reaction> chat_id="<chat>" ts="<ts>" sender_id="<sender>" at=<time>`. For interject/cron: `[slack] message-abandoned: persona="<name>" (key=<key>) source=<interject|cron> sender="<sender>" ts="<ts>" sender_id="<sender>" at=<time>`.
-- **Meaning:** The operator stopped delivery of this item. Its text and history are kept permanently, but it is no longer queued for delivery.
+- **Meaning:** The operator stopped CSCB's delivery of this item. Its text and history are kept permanently, but it is no longer queued locally. For a covered Busy Send Bot whose head agent-director holds or whose admission is unknown, that copy may still arrive once in the agent; CSCB will not retype it.
 
   The configured persona name is preserved; other identity fields are sanitized. Thread-selected Slack items also carry `via=thread` after `sender_id`.
 - **Cause:** An explicit operator abandonment was saved. This is not a delivery receipt or automatic expiry.
@@ -2386,7 +2386,7 @@ Later evidence does not edit an already-posted generic notice.
 
 ### Abandoning a stuck head
 
-Only a human operator may stop delivery of an undeliverable head. First inspect
+Only a human operator may stop CSCB's delivery of an undeliverable head. First inspect
 the bot's terminal with `tmux attach -t =slack_bot_<key>` and resolve any leftover
 draft. CSCB cannot tell whether the old text is still in the composer, and
 abandonment does not clear it; that draft could merge with the next message.
@@ -2411,6 +2411,15 @@ and attempts the notice below. The text and history remain permanently, the
 queued reaction stays, and no delivered reaction or reply reminder is added.
 Later work follows its normal gates; no hold is cleared.
 
+For a Busy Send Bot covered by agent-director (`busy_send: covered`), local
+abandonment stays allowed when agent-director holds the head or its admission
+is unknown. That copy may still arrive once in the agent; CSCB will not retype
+it.
+
+Agent-director has no cancel operation and retains Held Messages across
+pause/resume. The durable record, permanent text/history and normal progress
+of later work remain guaranteed; the notice below does not prove AD has no copy.
+
 Refusals exit 1 and bad arguments exit 2; see [every outcome in the CLI reference](../../docs/cli.md#claude-slack-channel-bots-abandon-message-persona-ts).
 A `busy` answer permits retry after the operation finishes.
 
@@ -2423,9 +2432,9 @@ may still run. There is no automatic abandonment or retry cap.
 :warning: *Message not delivered* — the message from U0SENDER1 for Alpha was not delivered. An operator stopped its delivery; its text is kept.
 ```
 
-- **Meaning:** The operator stopped this item's delivery; its text remains saved. The notice preserves the configured persona name.
+- **Meaning:** The operator stopped CSCB's delivery of this item; its text remains saved. For a covered Busy Send Bot whose head agent-director holds or whose admission is unknown, that copy may still arrive once in the agent; CSCB will not retype it. The notice preserves the configured persona name.
 - **Cause:** A durable abandonment, reported once. Slack messages get the notice in their original conversation (and thread, when threaded), under the persona's identity; interject/cron items get it at the persona's normal destination.
-- **Fix:** Delivery has stopped. Check the sender's intent before sending new work. The notice is best effort: a failed Slack post does not undo abandonment, and the server log is the confirmation if the notice is absent.
+- **Fix:** Local delivery has stopped; allow for the covered copy described above when checking the sender's intent before sending new work. The notice is best effort: a failed Slack post does not undo abandonment, and the server log confirms the durable local action if the notice is absent.
 
 ### Messages waiting
 
@@ -3158,8 +3167,11 @@ for `busy_send`. When conditional covered recovery is unavailable, persona
 
 With a matching busy-send client and agent-director 0.19.0 or later (release
 candidates included), CSCB reconnects by conditionally pausing a waiting
-instance and resuming the same conversation. Busy or turn-pending refusals
-retry later; no plain pause is attempted. Startup recovery and a missing
+instance and resuming with explicit Agent Delivery in the same Conversation,
+replacing its worker once. Busy or turn-pending refusals
+retry later; no plain pause is attempted.
+
+Startup recovery and a missing
 agent-director delivery route recover this way even at
 `session_restart_delay: 0`. Messages already held by agent-director keep
 their original identity across resume and are not resent.
@@ -5011,7 +5023,7 @@ instead of `up at apply`.
 
 | Line | Meaning |
 |---|---|
-| `[slack] persona "<name>" (key=<key>): up at apply — launching` | The persona came up and enters ordinary launch/reconnect handling. Normal. Same-identity restoration below uses this line too; a compatible matching live session reconnects without a Launch. |
+| `[slack] persona "<name>" (key=<key>): up at apply — launching` | The persona came up and enters ordinary launch/reconnect handling, including same-identity restoration below. A compatible matching Typed (uncovered) live session reconnects without a Launch and keeps its worker; a covered live session uses [ordinary covered reconnect](#a-personas-instance-runs-but-isnt-connected), keeping the Conversation with one replacement worker. |
 | `[slack] persona "<name>" (key=<key>): launch at apply failed: <error>` | The launch threw. Look for a spawn-failure notice at the persona's destination and the persona's lines around it; if nothing explains it, report it as a bug. |
 | `[slack] persona "<name>" (key=<key>): storage check at apply failed: <error>` | An internal error in the storage check. The bring-up went on. Report it as a bug. |
 | `[slack] persona "<name>" (key=<key>): not brought up — the server is shutting down` | The server was stopping, so the persona wasn't brought up or launched. It comes up at the next start. |
@@ -5090,11 +5102,14 @@ incarnation and channel choices stay intact. Delayed service work is suspended.
 Add `"agent_delivery": "typed"` or `"agent_delivery": "busy_send"`, read the
 [pending preview](#pending-changes), then [confirm](../../docs/reload.md#confirming-a-change).
 Restoration uses current credentials and ordinary checks once, including when
-credential content changed in the same confirmation. A compatible matching live
-session reconnects without Launch: one plain spawn is rejected with
-`ErrInstanceIdCollision`, then CSCB reconnects; no session starts or resumes.
-Other cases follow ordinary Conversation-resume rules. Existing holds still
-apply. Accepted work, including `/interject`, cron and an accepted-only journal
+credential content changed in the same confirmation. A compatible matching Typed
+(uncovered) live session reconnects without Launch and keeps its worker: one
+plain spawn is rejected with `ErrInstanceIdCollision`, then CSCB reconnects.
+
+A covered live session follows [ordinary covered reconnect](#a-personas-instance-runs-but-isnt-connected),
+keeping the same Conversation with one replacement worker. Other cases follow
+ordinary Conversation-resume rules, and existing holds still apply. Accepted
+work, including `/interject`, cron and an accepted-only journal
 skipped at a refused start, resumes in queue order after service returns under
 the existing [receipt and uncertain-input controls](#uncertain-input-and-retained-delivery).
 
@@ -7841,7 +7856,11 @@ change, so don't delete it.
 **Memory-note reads.** When a confirmed change alters the set of Claude
 config directories the personas use, the server refreshes both agent-director
 Templates, `slack-channel-bot` and `slack-channel-bot-typed`, from each one's
-own boot snapshot. Only the memory-read allow rules and overwrite control
+own boot snapshot. Refresh writes `slack-channel-bot-typed` (`typed`) first,
+then `slack-channel-bot` (`busy_send`); durable application comes before these
+writes, and the final `reload-applied` line follows them.
+
+Only the memory-read allow rules and overwrite control
 change; delivery and the other boot fields, including launch arguments, stay
 with their own Template. Each successful write logs
 `[slack] template refresh: rewrote the agent-director template '<name>' with the memory-read rules of the applied config directories (<n> rule(s)); its other arguments are the start's`.
@@ -8527,7 +8546,7 @@ Fatal classes you may see:
 - `ad-version-floor-unreadable` — `node_modules/agent-director/dist/version-floor.json` could not be read or parsed, or its `.min_binary_version` is missing or is not a version. This is a packaging defect: check the agent-director npm package installed with CSCB; see the docs/migration.md section "Switching over to agent-director Phase 1". Surfaced by `bun run install-check`; the startup gate itself does not emit this label (it relies on `Client.create()`, which fails differently when the AD package is corrupt).
 - `ad-same-user` — `~/.config/agent-director/state.db` is owned by a different UID than the CSCB process. Run the server as the user that owns `~/.config/agent-director/state.db`; never remove or recreate the file. See the docs/migration.md section "Switching over to agent-director Phase 1".
 - `ad-same-user-stat` — Non-ENOENT stat error on the state DB (permissions, I/O). Investigate the file before re-launching.
-- `ad-template-install` — `client.makeTemplate(...)` rejected the boot install of `slack-channel-bot` (`busy_send`) or `slack-channel-bot-typed` (`typed`). Both must install before any Bot starts; either failure is fatal and names the failed Template. For native `ErrDeliveryMissing` and `ErrDeliveryUnsupported`, the detail is name-only; other typed errors retain their existing name and description.
+- `ad-template-install` — `client.makeTemplate(...)` rejected the boot install of `slack-channel-bot` (`busy_send`) or `slack-channel-bot-typed` (`typed`). Boot installs `busy_send` first, then `typed`, before any Bot starts; either failure is fatal and names the failed Template. For native `ErrDeliveryMissing` and `ErrDeliveryUnsupported`, the detail is name-only; other typed errors retain their existing name and description.
 - `retired-keys-unreadable` — the retired-key record, `retired-keys.json`, exists but can't be read, parsed or validated, so the server doesn't start. See [The retired-key record can't be read or is invalid](#the-retired-key-record-cant-be-read-or-is-invalid).
 - `state-dir-migration` — the start's move of the state directory out of `~/.claude/channels/slack` and `~/.config/cscb` (see [Migration](../../docs/migration.md#migration)) refused to go on: a server of the earlier release is still running on the old directory, or a step of the move failed. Unlike every other class, this entry is written to the `startup-errors.log` of the directory the CLI uses before the move: normally the old directory that holds the configuration or the running server (`~/.claude/channels/slack/startup-errors.log` on a 0.14.0 host, `~/.config/cscb/startup-errors.log` on a 0.15.0 one), or the new directory when that already holds a `config.json` and no old server runs (it must exist, else the stopping step's old directory is used), and the same text goes to stderr. Nothing is lost: what did not move is still in the old directory. Each line and its fix is in [The state directory's location and its move at start](#the-state-directorys-location-and-its-move-at-start).
 
@@ -8833,8 +8852,10 @@ unless the operator [abandons an undeliverable head](#abandoning-a-stuck-head).
 
 Check the bot's terminal and resolve any leftover draft before changing delivery.
 If the head cannot be delivered, follow [Abandoning a stuck head](#abandoning-a-stuck-head).
-The operator can stop that one item's delivery while keeping its text and history;
-later work still follows the persona's normal delivery gates.
+The operator can stop CSCB's delivery of that item while keeping its text and history;
+later work still follows the persona's normal delivery gates. For a covered Busy
+Send Bot whose head agent-director holds or whose admission is unknown, that
+copy may still arrive once in the agent; CSCB will not retype it.
 
 ### Symptom: A persona on a Mac keeps retyping a long message
 

@@ -2,7 +2,8 @@
 import { existsSync, readFileSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { GetResult } from 'agent-director'
-import { auditReceipts, captureReceiptJournal, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, readShimLog, receiptJournal, receiptsRecord, shimWords, shimCommand, transcriptFiles, workloadItem, workloadItems } from './transcript-receipts.ts'
+import type { TranscriptEntry } from './transcript-receipts.ts'
+import { auditReceipts, captureReceiptJournal, durableCoveredReceipt, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, readShimLog, receiptJournal, receiptsRecord, shimWords, shimCommand, transcriptFiles, workloadItem, workloadItems } from './transcript-receipts.ts'
 import { assertBusyProof, emitBusyProofFailure, pollBusyProof, type BusyProofSnapshot } from './busy-proof.ts'
 function check(value: unknown, reason: string): asserts value { if (!value) throw new Error(reason) }
 /** Exit status for a case whose complete receipt audit does not pass yet; its
@@ -12,18 +13,141 @@ function check(value: unknown, reason: string): asserts value { if (!value) thro
 const RECEIPTS_PENDING_EXIT = 75
 class ReceiptsPending extends Error {}
 type KeyCall = { at: number; words: string[]; pid?: string; ppid?: string }
-function callArgument(call: KeyCall, flag: string): string | undefined {
+export function callArgument(call: KeyCall, flag: string): string | undefined {
   const { args } = shimCommand(call.words), at = args.indexOf(flag)
   return at >= 0 ? args[at + 1] : args.find(word => word.startsWith(flag + '='))?.slice(flag.length + 1)
 }
 /** Native busy-send booleans use =true; conditional pause/reuse use a bare
  * flag. Ambiguous, false or unknown values cannot prove either operation. */
-function trueCallFlag(call: KeyCall, flag: string): boolean {
+export function trueCallFlag(call: KeyCall, flag: string): boolean {
   const { args } = shimCommand(call.words)
   const entries = args.flatMap((word, at) => word === flag || word.startsWith(flag + '=') ? [{ word, at }] : [])
   if (entries.length !== 1) return false
   const { word, at } = entries[0]!
   return word === flag + '=true' || (word === flag && (args[at + 1] === undefined || args[at + 1]!.startsWith('--')))
+}
+
+/** An actual Launch and authoritative row, never coverage alone. */
+export function assertDeliveryLaunch(row: any, calls: KeyCall[], instance: string, delivery: string, templates: Record<string, string>) {
+  check(delivery === 'typed' || delivery === 'busy_send', 'invalid expected delivery')
+  check(row?.instance_id === instance && row.agent === 'claude' && typeof row.session_id === 'string' && row.session_id.length > 0,
+    'delivery row has no own native session')
+  check(['waiting', 'working'].includes(row.state) && row.busy_send === (delivery === 'typed' ? 'not_covered' : 'covered'),
+    'delivery row has wrong coverage/state')
+  const launch = calls.filter(c => ['spawn', 'resume'].includes(shimCommand(c.words).verb!) && callArgument(c, '--instance-id') === instance).at(-1)
+  check(launch && callArgument(launch, '--delivery') === delivery, 'actual Launch omitted its own explicit delivery')
+  if (shimCommand(launch.words).verb === 'spawn') check(callArgument(launch, '--template') === templates[delivery], 'actual spawn selected wrong Template')
+  return launch
+}
+
+export function assertDeliveryResume(before: any, after: any, calls: KeyCall[], instance: string, delivery: string, templates: Record<string, string>) {
+  check(before?.instance_id === instance && typeof before.session_id === 'string' && before.session_id.length > 0
+    && typeof before.jsonl_path === 'string' && before.jsonl_path.length > 0
+    && after?.session_id === before.session_id && after.jsonl_path === before.jsonl_path, 'resume changed native conversation')
+  check(Number.isFinite(before.fixture_observed_at_ms), 'resume is missing its observation boundary')
+  const newer = calls.filter(c => c.at >= before.fixture_observed_at_ms)
+  const launch = assertDeliveryLaunch(after, newer, instance, delivery, templates)
+  check(shimCommand(launch.words).verb === 'resume', 'fresh fallback cannot prove a resume')
+  check(newer.filter(c => callArgument(c, '--instance-id') === instance && ['spawn', 'resume'].includes(shimCommand(c.words).verb!)).length === 1,
+    'resume proof has extra Launches')
+  return launch
+}
+
+/** A fresh Launch may have no transcript. Only a refreshed, same-session row
+ * and the completed native setup turn can become the pre-resume snapshot. */
+export function assertCompletedResumeSeed(initial: any, row: any, all: TranscriptEntry[], instance: string, seed: string) {
+  check(initial?.instance_id === instance && initial.agent === 'claude' && typeof initial.session_id === 'string' && initial.session_id.length > 0
+    && row?.instance_id === instance && row.agent === 'claude' && row.session_id === initial.session_id
+    && ['waiting', 'working'].includes(row.state) && ['covered', 'not_covered'].includes(initial.busy_send)
+    && row.busy_send === initial.busy_send && typeof row.jsonl_path === 'string' && row.jsonl_path.length > 0,
+    'seed has no own same-session transcript/coverage')
+  const native = all.filter(e => e.path === row.jsonl_path && e.value?.sessionId === row.session_id && e.value.isSidechain !== true)
+  const seeds = native.filter(e => e.value.type === 'user' && e.value.message?.content === seed)
+  check(seeds.length === 1, 'native setup input missing or duplicated')
+  check(native.some(e => e.offset > seeds[0]!.offset && e.value.type === 'assistant' && !e.value.isApiErrorMessage
+    && ['end_turn', 'stop_sequence'].includes(e.value.message?.stop_reason)
+    && Array.isArray(e.value.message?.content)
+    && e.value.message.content.some((b: any) => b.type === 'text' && typeof b.text === 'string' && b.text.trim().length > 0)), 'native setup turn incomplete')
+}
+
+/** Stub-worker integration proof of the covered reconnect route. Refused
+ * attempts in a wedge are not worker Launches; actual argv/count remains exact. */
+export function assertCoveredLifecycle(before: any, after: any, allCalls: KeyCall[], workers: any[], instance: string, templates: Record<string, string>) {
+  for (const row of [before, after]) check(row?.instance_id === instance && row.agent === 'claude' && row.state === 'waiting'
+    && row.busy_send === 'covered' && typeof row.session_id === 'string' && row.session_id.length > 0
+    && typeof row.jsonl_path === 'string' && row.jsonl_path.length > 0, 'covered lifecycle lacks its own waiting covered row')
+  check(after.session_id === before.session_id && after.jsonl_path === before.jsonl_path, 'covered reconnect changed native conversation')
+  for (const row of [before, after]) {
+    const process = row.fixture_process_identity
+    check(process?.instance_id === row.instance_id && process.session_id === row.session_id && process.tmux_session_name === row.tmux_session_name
+      && row.process_liveness === 'alive' && Number.isSafeInteger(process.pid)
+      && process.pid > 0 && process.pid === process.pane_pid && /^[0-9]+$/.test(String(process.proc_starttime))
+      && String(process.proc_starttime) === String(process.pane_starttime) && /^%[0-9]+$/.test(process.pane_id)
+      && /^[a-f0-9]{16}$/.test(process.launch_token), 'covered lifecycle lacks verified fixture process identity')
+  }
+  check(before.fixture_process_identity.pid !== after.fixture_process_identity.pid
+    && before.fixture_process_identity.launch_token !== after.fixture_process_identity.launch_token, 'covered reconnect did not replace its worker')
+  check(Number.isFinite(before.fixture_observed_at_ms) && /^[1-9][0-9]*$/.test(after.fixture_server_pid), 'covered reconnect lacks observation/caller boundary')
+  const calls = allCalls.filter(c => c.at >= before.fixture_observed_at_ms && c.ppid === after.fixture_server_pid
+    && callArgument(c, '--instance-id') === instance)
+  const allowed = new Set(['get', 'get-many', 'status', 'list', 'sweep', 'spawn', 'pause', 'resume'])
+  check(calls.every(c => allowed.has(shimCommand(c.words).verb!) || (before.fixture_fifo_drain === true
+    && shimCommand(c.words).verb === 'send-keys' && callArgument(c, '--send-mode') === 'wait_turn'
+    && trueCallFlag(c, '--confirmed-delivery') && !!callArgument(c, '--caller-uuid') && !!callArgument(c, '--delivery-request-id')
+    && !c.words.some(w => /^--(?:key|no-enter|allow-pending|expect-pane-sha256)(?:=|$)/.test(w)))), 'covered reconnect used keys or destructive recovery')
+  const pauses = calls.filter(c => shimCommand(c.words).verb === 'pause')
+  const resumes = calls.filter(c => shimCommand(c.words).verb === 'resume')
+  const probes = calls.filter(c => shimCommand(c.words).verb === 'spawn')
+  const retry = before.fixture_wedged === true
+  check(pauses.length >= 1 && resumes.length >= 1 && (retry || (pauses.length === 1 && resumes.length === 1)), 'covered reconnect lacks its exact pause/resume route')
+  check(pauses.every(c => trueCallFlag(c, '--only-if-waiting')), 'covered reconnect pause was not conditional')
+  check(pauses[0]!.at <= resumes[0]!.at && (!retry || Number.isFinite(before.fixture_unwedged_at_ms)
+    && resumes.some(c => c.at >= before.fixture_unwedged_at_ms)), 'covered reconnect order/recovery boundary is missing')
+  if (!retry) {
+    check(probes.length <= 1 && probes.every(c => c.at <= pauses[0]!.at && !c.words.some(w => w.startsWith('--reuse-finished'))), 'covered reconnect has extra/fresh fallback probes')
+  } else {
+    const routes = calls.filter(c => ['spawn', 'pause', 'resume'].includes(shimCommand(c.words).verb!))
+    check(JSON.stringify(routes.map(c => shimCommand(c.words).verb)) === JSON.stringify(['spawn', 'pause', 'resume', 'spawn', 'resume']),
+      'covered wedge must have exactly initial collision/pause/resume then recovery collision/resume')
+    check(routes.every((c, i) => i === 0 || c.at >= routes[i - 1]!.at)
+      && routes[2]!.at < before.fixture_unwedged_at_ms && routes[3]!.at >= before.fixture_unwedged_at_ms,
+      'covered wedge probes/routes cross the wrong attempt boundary')
+    check(probes.every(c => !c.words.some(w => /^--reuse-finished(?:=|$)/.test(w))), 'covered wedge probe used reuse')
+    const evidence = before.fixture_wedge_evidence
+    check(evidence?.instance_id === instance && evidence.failed_resume_at >= routes[2]!.at
+      && evidence.failed_resume_at <= before.fixture_unwedged_at_ms
+      && evidence.recovery_at >= before.fixture_unwedged_at_ms && evidence.recovery_at <= routes[3]!.at
+      && JSON.stringify(evidence.collision_times?.length) === '2'
+      && evidence.collision_times[0] >= routes[0]!.at && evidence.collision_times[0] <= routes[1]!.at
+      && evidence.collision_times[1] >= routes[3]!.at && evidence.collision_times[1] <= routes[4]!.at,
+      'covered wedge lacks exact failed-resume/recovery/collision observations')
+  }
+  for (const call of [...probes, ...resumes]) {
+    check(callArgument(call, '--delivery') === 'busy_send', 'covered reconnect Launch lost its explicit delivery')
+    if (shimCommand(call.words).verb === 'spawn') check(callArgument(call, '--template') === templates.busy_send, 'covered reconnect probe selected wrong Template')
+  }
+  const own = workers.filter(w => w.instance_id === instance)
+  check(Number.isSafeInteger(before.fixture_worker_launch_count) && own.length === before.fixture_worker_launch_count + 1,
+    'covered reconnect did not make exactly one actual worker Launch')
+  const argv: string[] = own.at(-1)?.argv ?? []
+  const ids = argv.flatMap((word, i) => word === '--resume' ? [argv[i + 1]] : word.startsWith('--resume=') ? [word.slice(9)] : [])
+  check(ids.length === 1 && ids[0] === before.session_id, 'covered reconnect worker did not natively resume the original session')
+  return { pauses: pauses.length, resumes: resumes.length, workers: 1, instance_id: instance, session_id: after.session_id, busy_send: after.busy_send }
+}
+
+/** Production diagnostics only; no pane parsing or inferred process state. */
+export function coveredWedgeEvidence(log: string, key: string, since: number) {
+  const events = log.split('\n').flatMap(line => {
+    const match = /^\[([^\]]+)\] (.*)$/.exec(line)
+    const at = match ? Date.parse(match[1]!) : NaN
+    return Number.isFinite(at) && at >= since ? [{ at, text: match![2]! }] : []
+  })
+  const failed = events.filter(e => e.text.startsWith(`[slack] persona-episodes: persona=${key} tmux-unresponsive started — resume failed: ErrTmuxUnresponsive `))
+  const recovery = events.filter(e => e.text.startsWith(`[slack] unavailable-retry: persona=${key} retry 1 — rerunning its recovery`))
+  const collisions = events.filter(e => e.text.startsWith('[slack] spawnForPersona: ErrInstanceIdCollision ')
+    && e.text.includes(`(key=${key}) — fetching current state`))
+  check(failed.length === 1 && recovery.length === 1 && collisions.length === 2, 'covered wedge production attempt diagnostics are missing/ambiguous')
+  return { instance_id: 'cscb_' + key, failed_resume_at: failed[0]!.at, recovery_at: recovery[0]!.at, collision_times: collisions.map(e => e.at) }
 }
 /** Bind a consumed fault to the actual covered send and its
  * pre-existing durable intent. No native screen or inferred state. */
@@ -857,6 +981,52 @@ try {
     const j=cumulativeJournal(), a=j.filter(r=>r.kind==='accepted'&&!r.compact), m=a.find(r=>r.text.includes('<!here>'))
     check(m,'mention not stored');const f=j.find(r=>r.kind==='fixed'&&r.seq===m.seq)
     check(f?.parts.join('').includes(`<@${arg}> <!here> &lt;b&gt; <https://example.com|link>`),'mention body lost another mention, here or markup')
+  } else if(command==='covered-lifecycle') {
+    const { AGENT_DELIVERY_TEMPLATE_NAMES } = await import(join(resolve(process.env.CSCB_PKG_DIR??'/test-repo/node_modules/claude-slack-channel-bots'), 'src/agent-director-client.ts'))
+    const before = JSON.parse(readFileSync(arg, 'utf8')), after = JSON.parse(readFileSync(arg2, 'utf8'))
+    if (before.fixture_wedged === true) before.fixture_wedge_evidence = coveredWedgeEvidence(readFileSync(join(state!, 'server.log'), 'utf8'), key!, before.fixture_observed_at_ms)
+    const proof = assertCoveredLifecycle(before, after, calls(), jsonLines(arg3), 'cscb_'+key, AGENT_DELIVERY_TEMPLATE_NAMES)
+    check(existsSync(after.jsonl_path), 'covered reconnect transcript missing')
+    console.log('recorded: covered lifecycle '+JSON.stringify(proof))
+  } else if(command==='delivery-launch' || command==='delivery-resume') {
+    const { AGENT_DELIVERY_TEMPLATE_NAMES } = await import(join(resolve(process.env.CSCB_PKG_DIR??'/test-repo/node_modules/claude-slack-channel-bots'), 'src/agent-director-client.ts'))
+    const before = JSON.parse(readFileSync(arg, 'utf8'))
+    const after = command === 'delivery-resume' ? JSON.parse(readFileSync(arg2, 'utf8')) : before
+    const delivery = command === 'delivery-resume' ? arg3 : arg2
+    const launch = command === 'delivery-resume'
+      ? assertDeliveryResume(before, after, calls(), 'cscb_'+key, delivery, AGENT_DELIVERY_TEMPLATE_NAMES)
+      : assertDeliveryLaunch(after, calls(), 'cscb_'+key, delivery, AGENT_DELIVERY_TEMPLATE_NAMES)
+    if (command === 'delivery-resume') check(typeof after.jsonl_path === 'string' && existsSync(after.jsonl_path), 'native resume transcript missing')
+    console.log('recorded: delivery lifecycle '+JSON.stringify({phase:command,delivery,instance_id:after.instance_id,
+      session_id:after.session_id,busy_send:after.busy_send,verb:shimCommand(launch.words).verb,at:launch.at}))
+  } else if(command==='resume-seed') {
+    const initial = JSON.parse(readFileSync(arg,'utf8')), row = JSON.parse(readFileSync(arg2,'utf8'))
+    assertCompletedResumeSeed(initial, row, await entries(), 'cscb_'+key, arg3)
+    check(existsSync(row.jsonl_path), 'native setup transcript missing')
+    console.log('recorded: unlabelled setup turn completed before resume')
+  } else if(command==='covered-answer') {
+    await confirmReceipts()
+    const row=JSON.parse(readFileSync(arg2,'utf8')), j=cumulativeJournal(), item=workloadItem(j,Number(arg))
+    check(row.instance_id==='cscb_'+key && row.busy_send==='covered' && row.session_id
+      && typeof row.jsonl_path==='string' && existsSync(row.jsonl_path), 'answer is not covered or lacks its transcript')
+    const fixed=j.find(r=>r.kind==='fixed'&&r.seq===item.seq), all=await entries()
+    check(fixed?.parts?.length>0,'covered answer has no fixed parts')
+    for (const [index,text] of fixed.parts.entries()) {
+      const delivered=j.filter(r=>r.kind==='delivered'&&r.seq===item.seq&&r.part===index+1)
+      check(delivered.length===1,'covered answer has no unique durable completion')
+      const takes=all.filter(e=>e.kind==='covered-take-in'&&e.text===text&&e.path===row.jsonl_path&&e.value.sessionId===row.session_id
+        && durableCoveredReceipt(j,key!,delivered[0],e))
+      check(takes.length===1,'covered answer lacks bound native take-in and AD delivery receipt')
+      const take=takes[0]!, intent=j.find(r=>r.kind==='submitted'&&r.seq===item.seq&&r.part===index+1
+        &&r.delivery_request_id===delivered[0].receipt.uuid&&r.session_id===row.session_id)
+      check(intent && calls().some(c=>shimCommand(c.words).verb==='send-keys'&&callArgument(c,'--instance-id')===row.instance_id
+        &&callArgument(c,'--send-mode')==='wait_turn'&&callArgument(c,'--caller-uuid')===intent.caller_uuid
+        &&callArgument(c,'--delivery-request-id')===intent.delivery_request_id), 'covered answer has no identity-bound Busy Send call')
+      check(all.some(e=>e.path===take.path&&e.offset>take.offset&&e.at>=take.at&&e.value.type==='assistant'
+        &&e.value.sessionId===row.session_id&&e.value.isSidechain!==true&&!e.value.isApiErrorMessage&&['end_turn','stop_sequence'].includes(e.value.message?.stop_reason)
+        &&blocks(e).some(b=>b.type==='text'&&typeof b.text==='string'&&b.text.trim().length>0)), 'covered native answer not complete')
+    }
+    console.log('recorded: covered native completed answer '+JSON.stringify({ordinal:Number(arg),session_id:row.session_id}))
   } else if(command==='same-conversation-resume') {
     const [before,after] = [arg,arg2].map(path => JSON.parse(readFileSync(path,'utf8')))
     check(before?.instance_id==='cscb_'+key && after?.instance_id===before.instance_id, 'resume has the wrong AD instance')

@@ -676,7 +676,7 @@ t19_leg() {
     t19_end_life "${p}" "${step}: the new life"
     t19_row_get "${id}" "${step}: unmessaged reused life before resume"
     t19_check_unmessaged_reuse "${step}" "${old_sid}"
-    ad_capture resume --instance-id "${id}"
+    ad_capture resume "${SCENARIO_CLAUDE_DELIVERY_ARGS[@]}" --instance-id "${id}"
     rc="${AD_RC}"
     if [[ "${rc}" == 0 ]] || ! jq -e -s --arg n "${JSONL_MISSING}" 'any(.[]; type == "object" and .err_name == $n)' "${AD_OUT}" "${AD_ERR}" > /dev/null 2>&1; then
         sed 's/^/  | /' "${AD_OUT}" "${AD_ERR}" >&2

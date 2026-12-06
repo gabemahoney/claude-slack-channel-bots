@@ -1591,6 +1591,7 @@ leg_still_stopping() {
     stub_mode "${work}" "${STUB_MODE_AT_ONCE}"
     stub_mode "${work}" "${STUB_MODE_LINGER_ON_EXIT}"
     persona_json "${S_NAME}" "${creds}/s.json" "${work}" "${S_CHANNEL}" \
+        | jq '.agent_delivery="typed"' \
         | jq -s --argjson port "${SCENARIO_PORT}" --argjson tick "${ST_TICK_S}" --argjson delay "${ST_RESTART_DELAY_S}" \
             '{personas: ., bind: "127.0.0.1", port: $port, health_check_interval: $tick, session_restart_delay: $delay, exit_timeout: 5}' \
         | write_config
@@ -1740,6 +1741,7 @@ leg_restart_mid_launch
 leg_fail_create
 leg_still_stopping
 
+assert_paired_boot_templates
 assert_no_server_tmux
 assert_no_cscb_include_finished
 assert_no_cscb_delete

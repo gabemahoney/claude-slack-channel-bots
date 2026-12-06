@@ -20,6 +20,8 @@ export const GATE_SLUGS = ['order', 'keys', 'compact', 'restarts', 'crash', 'mcp
 export const HEAVY_SCRIPTS = [
   'test-101-fmk-real-busy.sh', 'test-102-fmk-real-replies.sh', 'test-103-fmk-real-latency100.sh',
   'test-104-fmk-real-idle-compact.sh',
+  'test-105-fmk-real-covered-current.sh', 'test-106-fmk-real-covered-abandon.sh',
+  'test-107-fmk-real-legacy-input.sh',
 ] as const
 export const AI_CRITERIA = [11, 12, 15, 20, 23, 91, 106] as const
 export const AI_VERSION = MATRIX_VERSIONS[1]
@@ -90,6 +92,7 @@ export function matrixPlan(latest: string, gates: string[], heavyNames: readonly
     ...gates.map(script => ({ script, trial: 1, model: 'default' as const })),
     ...HEAVY_SCRIPTS.slice(0, 2).map(file => ({ script: `real-agent/${file}`, trial: 1, model: 'default' as const })),
     { script: `real-agent/${HEAVY_SCRIPTS[3]}`, trial: 1, model: 'default' as const },
+    ...HEAVY_SCRIPTS.slice(4).map(file => ({ script: `real-agent/${file}`, trial: 1, model: 'default' as const })),
   ]
   // Keep three jobs even if latest equals a pin: runtime-latest remains an
   // independently executed job whose actual native version is recorded.
@@ -137,8 +140,13 @@ export function matrixDockerArgs(name: string, image: string, job: MatrixJob, ke
     ...['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL', 'REAL_AGENT_AI_MODEL'].flatMap(key => ['--env', key]),
     image, job.version, job.runtimeLatest ? '1' : '0', ...(keepGoing ? ['--keep-going'] : []), ...job.invocations.map(i => `${i.script}:${i.trial}:${i.model}`)]
 }
-export interface MatrixOptions { output: string; repo: string; planOnly: boolean; codexOnly?: boolean; claudeVersions?: string[]; aiOnly?: boolean; aiCriteria?: number[]; keepGoing?: boolean }
-const MATRIX_USAGE = 'bun scripts/real-agent-matrix.ts [--output DIR] [--plan] [--codex-only | --claude-versions V1,V2 [--ai-only [--ai-criteria 15,...]]] [--keep-going]'
+export interface MatrixOptions { output: string; repo: string; planOnly: boolean; codexOnly?: boolean; claudeVersions?: string[]; aiOnly?: boolean; aiCriteria?: number[]; heavyScripts?: string[]; keepGoing?: boolean }
+const MATRIX_USAGE = 'bun scripts/real-agent-matrix.ts [--output DIR] [--plan] [--codex-only | --claude-versions V1,V2 [--ai-only [--ai-criteria 15,...] | --heavy-scripts FILE,...]] [--keep-going]'
+
+function validHeavyScripts(scripts: readonly string[]): boolean {
+  return scripts.length > 0 && new Set(scripts).size === scripts.length
+    && scripts.every(script => HEAVY_SCRIPTS.some(known => known === script))
+}
 
 function validAICriteria(criteria: number[]): boolean {
   return criteria.length > 0 && new Set(criteria).size === criteria.length
@@ -147,13 +155,15 @@ function validAICriteria(criteria: number[]): boolean {
 
 /** Explicit Claude gate: every gate, heavy scenario and AI criterion, three
  * trials per version. No Codex admission or host login access in this mode. */
-export function selectedClaudePlan(versions: string[], gates: string[], heavyNames: readonly string[], aiOnly = false, aiCriteria?: number[]): MatrixJob[] {
+export function selectedClaudePlan(versions: string[], gates: string[], heavyNames: readonly string[], aiOnly = false, aiCriteria?: number[], heavyScripts?: string[]): MatrixJob[] {
   if (!versions.length || versions.some(v => !exactVersion(v)) || new Set(versions).size !== versions.length)
     throw new Error('Claude versions must be unique exact versions')
   if (aiCriteria && (!aiOnly || !validAICriteria(aiCriteria))) throw new Error('Invalid AI criteria selection')
+  if (heavyScripts && (aiOnly || aiCriteria || !validHeavyScripts(heavyScripts))) throw new Error('Invalid heavy script selection')
   const full = matrixPlan(versions[0]!, gates, heavyNames).find(job => job.version === AI_VERSION)!
   return versions.map(version => ({ version, runtimeLatest: false, invocations: full.invocations
     .filter(item => item.trial === 1 && (!aiOnly || item.model === 'opus')
+      && (!heavyScripts || heavyScripts.some(script => item.script === `real-agent/${script}`))
       && (!aiCriteria || aiCriteria.some(ac => item.script === `real-agent/test-${100 + ac}-fmk-real-ai-ac${ac}.sh`)))
     .flatMap(item => [1, 2, 3].map(trial => ({ ...item, trial }))) }))
 }
@@ -190,6 +200,7 @@ export function matrixOptions(args: readonly string[], repo = resolve(dirname(im
   const seen = new Set<string>()
   let claudeVersions: string[] | undefined
   let aiCriteria: number[] | undefined
+  let heavyScripts: string[] | undefined
   for (let i = 0; i < args.length; i++) {
     const option = args[i]!
     if (seen.has(option)) throw new Error(`Usage: ${MATRIX_USAGE}`)
@@ -198,6 +209,10 @@ export function matrixOptions(args: readonly string[], repo = resolve(dirname(im
     else if (option === '--codex-only') codexOnly = true
     else if (option === '--keep-going') keepGoing = true
     else if (option === '--ai-only') aiOnly = true
+    else if (option === '--heavy-scripts' && args[i + 1]) {
+      heavyScripts = args[++i]!.split(',')
+      if (!validHeavyScripts(heavyScripts)) throw new Error(`Usage: ${MATRIX_USAGE}`)
+    }
     else if (option === '--ai-criteria' && args[i + 1]) {
       const values = args[++i]!.split(',')
       aiCriteria = values.map(Number)
@@ -214,8 +229,9 @@ export function matrixOptions(args: readonly string[], repo = resolve(dirname(im
   }
   // Never permit secrets/logs inside the source checkout, nor /test-results.
   outputDirectory(output, repo)
-  if (codexOnly && claudeVersions || aiOnly && !claudeVersions || aiCriteria && !aiOnly) throw new Error(`Usage: ${MATRIX_USAGE}`)
-  return { output, repo, planOnly, ...(codexOnly ? { codexOnly: true } : {}), ...(claudeVersions ? { claudeVersions } : {}), ...(aiOnly ? { aiOnly: true } : {}), ...(aiCriteria ? { aiCriteria } : {}), ...(keepGoing ? { keepGoing: true } : {}) }
+  if (codexOnly && claudeVersions || aiOnly && !claudeVersions || aiCriteria && !aiOnly
+    || heavyScripts && (!claudeVersions || codexOnly || aiOnly || aiCriteria)) throw new Error(`Usage: ${MATRIX_USAGE}`)
+  return { output, repo, planOnly, ...(codexOnly ? { codexOnly: true } : {}), ...(claudeVersions ? { claudeVersions } : {}), ...(aiOnly ? { aiOnly: true } : {}), ...(aiCriteria ? { aiCriteria } : {}), ...(heavyScripts ? { heavyScripts } : {}), ...(keepGoing ? { keepGoing: true } : {}) }
 }
 export async function runMatrix(options: MatrixOptions): Promise<boolean> {
   // focused acceptance uses the same local Codex lifecycle.
@@ -224,8 +240,9 @@ export async function runMatrix(options: MatrixOptions): Promise<boolean> {
   const claudeOnly = options.claudeVersions !== undefined
   if (claudeOnly && codexOnly || options.aiOnly && !claudeOnly) throw new Error('Conflicting matrix selections')
   if (options.aiCriteria && (!options.aiOnly || !validAICriteria(options.aiCriteria))) throw new Error('Invalid AI criteria selection')
-  const selection = codexOnly ? 'codex-only' : options.aiCriteria ? 'claude-ai-selected' : options.aiOnly ? 'claude-ai-only' : claudeOnly ? 'claude-only' : 'full'
-  const recordPrefix = codexOnly ? 'REAL-AGENT-CODEX' : options.aiCriteria ? 'REAL-AGENT-CLAUDE-AI-SELECTED' : options.aiOnly ? 'REAL-AGENT-CLAUDE-AI' : claudeOnly ? 'REAL-AGENT-CLAUDE' : 'REAL-AGENT'
+  if (options.heavyScripts && (!claudeOnly || codexOnly || options.aiOnly || options.aiCriteria || !validHeavyScripts(options.heavyScripts))) throw new Error('Invalid heavy script selection')
+  const selection = codexOnly ? 'codex-only' : options.heavyScripts ? 'claude-heavy-selected' : options.aiCriteria ? 'claude-ai-selected' : options.aiOnly ? 'claude-ai-only' : claudeOnly ? 'claude-only' : 'full'
+  const recordPrefix = codexOnly ? 'REAL-AGENT-CODEX' : options.heavyScripts ? 'REAL-AGENT-CLAUDE-HEAVY-SELECTED' : options.aiCriteria ? 'REAL-AGENT-CLAUDE-AI-SELECTED' : options.aiOnly ? 'REAL-AGENT-CLAUDE-AI' : claudeOnly ? 'REAL-AGENT-CLAUDE' : 'REAL-AGENT'
   const key = codexOnly ? '' : process.env.CI_ANTHROPIC_API_KEY ?? '', model = codexOnly ? '' : process.env.CI_ANTHROPIC_MODEL ?? ''
   // an owner-selected available model can run the AI trials.
   // This is explicit routing, never a refusal-triggered or hidden fallback.
@@ -372,7 +389,7 @@ export async function runMatrix(options: MatrixOptions): Promise<boolean> {
     const gates = codexOnly ? [] : discoverGateScripts(readdirSync(join(options.repo, 'tests/integration')))
     const heavyDir = join(options.repo, 'tests/real-agent')
     const heavyNames = existsSync(heavyDir) ? readdirSync(heavyDir) : []
-    const jobs = codexOnly ? [] : claudeOnly ? selectedClaudePlan(options.claudeVersions!, gates, heavyNames, options.aiOnly, options.aiCriteria) : matrixPlan(latest!, gates, heavyNames)
+    const jobs = codexOnly ? [] : claudeOnly ? selectedClaudePlan(options.claudeVersions!, gates, heavyNames, options.aiOnly, options.aiCriteria, options.heavyScripts) : matrixPlan(latest!, gates, heavyNames)
     const localAgents = claudeOnly ? [] : [localCodexExtension(heavyNames)]
     const totalInvocations = jobs.reduce((count, job) => count + job.invocations.length, 0) + localAgents.reduce((count, agent) => count + agent.invocations.length, 0)
     say(`recorded: matrix ${JSON.stringify({ runId, selection, totalInvocations, latest, model: codexOnly ? null : model, aiModel: codexOnly ? null : aiModel, jobs: jobs.map(j => ({ version: j.version, runtimeLatest: j.runtimeLatest, scenarios: j.invocations.length })) })}`)

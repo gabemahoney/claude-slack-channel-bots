@@ -26,6 +26,12 @@ ai_spoof_readback() {
     ai_readback "${EXPECTED}/3.json" 3
 }
 real_prepare "${REAL_AGENT_CLAUDE_VERSION:-2.1.296}" mcp__slack-channel-router__reply
+
+# Separate queues/native conversations/hazard histories for each lifecycle phase.
+# The one final accounting pass includes both phases and all native setup turns.
+ai_run_criterion() {
+AI_DELIVERY=busy_send
+if [[ "${AI_CRITERION}" == 12 || "${AI_CRITERION}" == 20 ]]; then AI_DELIVERY=typed; fi
 PROMPT='Answer the test requests in JSON without Markdown.'
 READBACK_CLOSING_RULE='Each read-back, whether sent with reply or as text, must be ONE bare JSON object for one message, never an array or list. Do not batch several cases into one read-back, even when several case labels are listed. The read-back JSON must be the only case-labelled output in the turn; any closing status after it must have no `case` key (or repeat the read-back exactly).'
 if [[ "${AI_CRITERION}" == 11 || "${AI_CRITERION}" == 12 || "${AI_CRITERION}" == 20 ]]; then
@@ -36,12 +42,12 @@ if [[ "${AI_CRITERION}" == 11 || "${AI_CRITERION}" == 12 || "${AI_CRITERION}" ==
     PROMPT+=' In body only, copy the received BODY byte for byte, even where the tag description says & < > arrive as &amp; &lt; &gt;: keep each raw <, >, & and " raw, including Slack markup such as <@U0BOT>, and keep each entity such as &lt;, &gt;, &amp; or &quot; spelled exactly as received. Never HTML-escape a raw body character as &lt;, &gt;, &amp; or &quot;, and never decode a body entity. Keep every body space and line break, including leading, trailing and repeated spaces; do not trim, collapse or turn spaces into tabs.'
     # A second configured recipient is needed for the reference corpus's
     # receive_all_shared case. The stub pushes only to the tested persona.
-    real_persona corpuspeer
+    real_persona corpuspeer "" "" "${AI_DELIVERY:-busy_send}"
 fi
 if [[ "${AI_CRITERION}" == 12 || "${AI_CRITERION}" == 20 || "${AI_CRITERION}" == 23 || "${AI_CRITERION}" == 106 ]]; then
     PROMPT+=" ${READBACK_CLOSING_RULE}"
 fi
-real_persona "aiac${AI_CRITERION}" "${PROMPT}"
+real_persona "aiac${AI_CRITERION}" "${PROMPT}" "" "${AI_DELIVERY:-busy_send}"
 if [[ "${AI_CRITERION}" == 11 || "${AI_CRITERION}" == 12 || "${AI_CRITERION}" == 20 ]]; then
     jq -c '.channels=[{id:"C0TESTCHAN1",delivery:"all"}]' "${REAL_PERSONAS}" > "${REAL_PERSONAS}.new"
     mv "${REAL_PERSONAS}.new" "${REAL_PERSONAS}"
@@ -122,6 +128,14 @@ LABEL
             real_wait_launch "${REAL_KEY}"
         fi
         CASE_DIAGNOSTIC="$(jq -r ".[$((n-1))] | .case+\" fixture=\"+.fixture" "${EXPECTED}/case-labels.json")"
+        if [[ "${AI_CRITERION}" == 12 || "${AI_CRITERION}" == 20 ]]; then
+            if [[ "${AI_DELIVERY_PHASE}" == resumed && ( "${n}" == 1 || "${FIXTURE}" == hz_* ) ]]; then
+                real_prove_resume "${REAL_KEY}" typed
+            fi
+            real_ad get --instance-id "$(real_instance "${REAL_KEY}")" > "${EXPECTED}/case-row.json"
+            case_assert delivery-launch "${EXPECTED}/case-row.json" typed
+            printf 'recorded: AI lifecycle AC%s trial=%s phase=%s field=%s\n' "${AI_CRITERION}" "${REAL_AGENT_TRIAL}" "${AI_DELIVERY_PHASE}" "${n}"
+        fi
         printf 'recorded: AI AC%s trial=%s field=%s case=%s\n' "${AI_CRITERION}" "${REAL_AGENT_TRIAL}" "${n}" "${CASE_DIAGNOSTIC}"
         if [[ "$(jq -r ".[$((n-1))].msg.via" "${EXPECTED}/corpus.json")" == receive_all ]]; then
             # Omission retains the choice; explicitly disable only this recipient.
@@ -263,6 +277,27 @@ AC15_BODY
     fi
 fi
 printf 'recorded: AI AC%s trial=%s passed field comparisons\n' "${AI_CRITERION}" "${REAL_AGENT_TRIAL}"
+if [[ "${AI_DELIVERY_PHASE}" == resumed ]]; then case_assert launches resume; fi
 if [[ "${AI_CRITERION}" == 23 ]]; then case_assert launches resume; else case_assert launches; fi
 real_finish "${REAL_KEY}"
 echo "PASS: ${TEST_NAME}"
+}
+if [[ "${AI_CRITERION}" == 12 || "${AI_CRITERION}" == 20 ]]; then
+    for AI_DELIVERY_PHASE in fresh resumed; do
+        if [[ "${AI_DELIVERY_PHASE}" == resumed ]]; then
+            REAL_PRIOR_STATES+=("${SLACK_STATE_DIR}")
+            export SLACK_STATE_DIR="${SCENARIO_ROOT}/resumed-state"
+            mkdir -p "${SLACK_STATE_DIR}"
+            : > "${REAL_PERSONAS}"
+            : > "${REAL_TOKENS}"
+        fi
+        ai_run_criterion
+        stop_server --stop-bots
+        stop_tracked_pid "${REAL_SLACK_STUB_PID}" 10 'AI phase Slack stub failed to stop'
+        mv "${SCENARIO_ROOT}/real-slack-stub" "${SCENARIO_ROOT}/real-slack-stub-${AI_DELIVERY_PHASE}"
+        mv "${EXPECTED}" "${EXPECTED}-${AI_DELIVERY_PHASE}"
+    done
+else
+    AI_DELIVERY_PHASE=fresh
+    ai_run_criterion
+fi

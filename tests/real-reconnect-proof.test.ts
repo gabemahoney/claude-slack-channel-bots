@@ -3,11 +3,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { coveredReconnectPairs, assertReconnectProof, hasNewOpenSocket, socketTickets, stubSocketRecords } from './integration/fixtures/real-case-assertions.ts'
+import { assertCoveredLifecycle, assertCompletedResumeSeed, assertDeliveryLaunch, assertDeliveryResume, coveredReconnectPairs, assertReconnectProof, hasNewOpenSocket, socketTickets, stubSocketRecords } from './integration/fixtures/real-case-assertions.ts'
 import { runFixture } from './test-helpers/test33-receipt-boundary.ts'
+import { AGENT_DELIVERY_TEMPLATE_NAMES as names } from '../src/agent-director-client.ts'
 import { DEFAULT_STORE_PATH } from '../src/agent-director-startup.ts'
 import { shimCommand } from './integration/fixtures/transcript-receipts.ts'
+import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
 
 // test-37's reconnect proofs. Case 4 (gate held) accepts the native client's
 // own MCP re-init as well as a typed reconnect: b.88t decision 7, a proof
@@ -389,4 +392,461 @@ describe('reconnect-proof and reconnects CLI', () => {
     expect((await cli('socket-reopened', record, 'mcp', 'nope')).err).toEqual(['real-case-assertions: invalid socket baseline'])
     expect((await cli('socket-reopened', record, '', '[]')).err).toEqual(['real-case-assertions: socket query needs a record file and a label'])
   })
+})
+
+// Production lifecycle observers plus the extracted boot/phase shell helpers.
+// Inert evidence only: no image guard bypass, native AD, worker or model call.
+describe('Agent Delivery lifecycle and scenario controls', () => {
+  const row = (delivery: string) => ({ instance_id: 'own', agent: 'claude', state: 'waiting', session_id: 'native-session',
+    jsonl_path: '/scratch/native-session.jsonl', busy_send: delivery === 'typed' ? 'not_covered' : 'covered' })
+  const call = (verb: string, delivery: string, at = 20) => ({ at, words: [verb, '--instance-id', 'own', '--delivery', delivery,
+    ...(verb === 'spawn' ? ['--template', names[delivery as keyof typeof names]] : [])] })
+  test.each(['typed', 'busy_send'])('actual %s Launch and same-conversation resume; missing/foreign/stale/fresh controls fail', delivery => {
+    const current = row(delivery), fresh = call('spawn', delivery), resume = call('resume', delivery)
+    expect(assertDeliveryLaunch(current, [fresh], 'own', delivery, names)).toBe(fresh)
+    const before = { ...current, fixture_observed_at_ms: 10 }
+    expect(assertDeliveryResume(before, current, [resume], 'own', delivery, names)).toBe(resume)
+    for (const mutate of [
+      (r: any, c: any[]) => { r.busy_send = 'unknown' },
+      (r: any, c: any[]) => { r.instance_id = 'foreign' },
+      (r: any, c: any[]) => { r.session_id = '' },
+      (r: any, c: any[]) => { c[0].words.splice(3, 2) },
+      (r: any, c: any[]) => { c[0].words[c[0].words.indexOf('--template') + 1] = 'wrong' },
+    ]) {
+      const r = structuredClone(current), c = [structuredClone(fresh)]; mutate(r,c)
+      expect(() => assertDeliveryLaunch(r,c,'own',delivery,names)).toThrow()
+    }
+    expect(() => assertDeliveryResume(before, { ...current, session_id: 'replacement' }, [resume], 'own', delivery, names)).toThrow()
+    expect(() => assertDeliveryResume(before, current, [fresh], 'own', delivery, names)).toThrow('fresh fallback')
+    expect(() => assertDeliveryResume(before, current, [{ ...resume, at: 5 }], 'own', delivery, names)).toThrow()
+    expect(() => assertDeliveryResume(before, current, [resume, { ...resume, at: 21 }], 'own', delivery, names)).toThrow('extra Launches')
+    expect(() => assertDeliveryResume({ ...before, jsonl_path: null }, { ...current, jsonl_path: null }, [resume], 'own', delivery, names)).toThrow('native conversation')
+  })
+
+  const realScenario = readFileSync(join(import.meta.dir, 'integration/lib/real-scenario.sh'), 'utf8')
+  const assertionsSource = readFileSync(join(import.meta.dir, 'integration/fixtures/real-case-assertions.ts'), 'utf8')
+  const launchBranch = assertionsSource.indexOf("} else if(command==='delivery-launch'")
+  const answerBranch = assertionsSource.indexOf("} else if(command==='covered-answer')", launchBranch)
+  expect(launchBranch).toBeGreaterThan(0); expect(answerBranch).toBeGreaterThan(launchBranch)
+  const lifecycleBranches = assertionsSource.slice(launchBranch, answerBranch).replace(/^} else /, '') + '}'
+  const seedHelpers = ['_real_resume_seed_completed', 'real_prove_resume'].map(name => {
+    const matches = [...realScenario.matchAll(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'gm'))]
+    expect(matches).toHaveLength(1)
+    return matches[0]![0]
+  }).join('\n')
+  test.each(['complete', 'missing-seed', 'missing-completion'])('resume preparation refreshes an initially null transcript: %s', mode => {
+    const root = mkdtempSync(join(process.env.HOME!, 'resume-seed-control-'))
+    const initial = { ...row('busy_send'), instance_id: 'cscb_seed', jsonl_path: null }
+    const current = { ...initial, jsonl_path: join(root, 'native.jsonl') }
+    const seed = 'Return {"status":"ready"} and finish this setup turn.'
+    const user = { path: current.jsonl_path, offset: 1, at: 1, kind: 'user', value: { type: 'user', sessionId: initial.session_id, message: { content: seed } } }
+    const answer = { path: current.jsonl_path, offset: 2, at: 2, kind: 'assistant', value: { type: 'assistant', sessionId: initial.session_id,
+      message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'ready' }] } } }
+    const entries = mode === 'missing-seed' ? [answer] : mode === 'missing-completion' ? [user] : [user, answer]
+    writeFileSync(join(root, 'initial.json'), JSON.stringify(initial)); writeFileSync(join(root, 'current.json'), JSON.stringify(current))
+    writeFileSync(join(root, 'entries.json'), JSON.stringify(entries))
+    // Run the actual setup/poll helpers with inert AD and production observers.
+    // A transcript and a refreshed row become available only on the one seed send.
+    writeFileSync(join(root, 'observe.ts'), `
+import { readFileSync, existsSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { assertDeliveryLaunch, assertDeliveryResume, assertCompletedResumeSeed } from ${JSON.stringify(join(import.meta.dir, 'integration/fixtures/real-case-assertions.ts'))}
+import { AGENT_DELIVERY_TEMPLATE_NAMES as names } from ${JSON.stringify(join(import.meta.dir, '../src/agent-director-client.ts'))}
+import { shimCommand } from ${JSON.stringify(join(import.meta.dir, 'integration/fixtures/transcript-receipts.ts'))}
+const [command,, key,,, arg='', arg2='', arg3=''] = process.argv.slice(3)
+function check(value:unknown, reason:string): asserts value { if(!value) throw Error(reason) }
+const calls = () => [{at:Date.now(),words:[command==='delivery-launch'?'spawn':'resume','--instance-id','cscb_'+key,'--delivery',command==='delivery-launch'?arg2:arg3,...(command==='delivery-launch'?['--template',names[arg2 as keyof typeof names]]:[])]}]
+const entries = async () => JSON.parse(readFileSync(${JSON.stringify(join(root, 'entries.json'))},'utf8'))
+// Only the exact observer branches are extracted. Their AD/transcript inputs
+// are inert records; the guarded integration entrypoint is never executed.
+${lifecycleBranches}
+`)
+    const code = `set -euo pipefail
+require_ci_image() { :; }
+require_scenario_home() { :; }
+fail() { printf '%s\\n' "$*" >&2; exit 1; }
+real_instance() { printf 'cscb_%s' "$1"; }
+real_ad() {
+  case "$1" in
+    get) if [[ -f "$SCENARIO_ROOT/sent" ]]; then cat "$SCENARIO_ROOT/current.json"; else cat "$SCENARIO_ROOT/initial.json"; fi ;;
+    send-keys) [[ "$*" == *'--text Return {"status":"ready"} and finish this setup turn.' ]] || exit 2
+      printf 'seed\\n' >> "$SCENARIO_ROOT/sent"
+      printf '%s\\n' '{}' > "$SCENARIO_ROOT/native.jsonl" ;;
+    *) exit 2 ;;
+  esac
+}
+bun() { command bun "$SCENARIO_ROOT/observe.ts" "$@"; }
+wait_until() { shift 2; "$@" || "$@"; }
+real_wait_idle() { :; }
+stop_server() { [[ -s "$SCENARIO_ROOT/resume-before.json" ]]; printf 'stopped\\n' > "$SCENARIO_ROOT/stopped"; }
+cscb_run() { printf 'DRIVER: FORCED resume called=true action=resumed control\\n'; }
+start_server() { :; }
+real_wait_launch() { :; }
+${seedHelpers}
+real_prove_resume seed busy_send
+`
+    try {
+      const result = spawnSync('bash', ['-c', code], { encoding: 'utf8', timeout: 4000,
+        env: hostSafeChildEnv(root, { tools: ['bash', 'bun', 'cat', 'jq', 'grep'], extras: { SCENARIO_ROOT: root, SCENARIO_FIXTURES: root,
+          SLACK_STATE_DIR: join(root,'state'), SCENARIO_AD_SHIM_LOG: join(root,'shim'), CSCB_PKG_DIR: join(import.meta.dir, '..'), REAL_NAME: 'seed', REAL_CHANNEL: 'seed', REAL_WORK: root } }) })
+      expect(result.error).toBeUndefined()
+      expect(readFileSync(join(root, 'sent'), 'utf8')).toBe('seed\n')
+      expect(existsSync(current.jsonl_path)).toBe(true)
+      expect(JSON.parse(readFileSync(join(root, 'resume-identity.json'),'utf8')).jsonl_path).toBeNull()
+      expect(result.status).toBe(mode === 'complete' ? 0 : 1)
+      expect(existsSync(join(root, 'stopped'))).toBe(mode === 'complete')
+      expect(existsSync(join(root, 'resume-before.json'))).toBe(mode === 'complete')
+      if (mode === 'complete') {
+        expect(result.stderr).toBe('')
+        const before = JSON.parse(readFileSync(join(root, 'resume-before.json'), 'utf8'))
+        expect(before.jsonl_path).toBe(current.jsonl_path); expect(before.session_id).toBe(initial.session_id)
+        expect(before.fixture_observed_at_ms).toBeGreaterThan(0)
+        expect(() => assertCompletedResumeSeed(initial, { ...current, session_id: 'foreign' }, entries, 'cscb_seed', seed)).toThrow()
+      } else expect(result.stderr).toContain(mode === 'missing-seed' ? 'setup input missing' : 'setup turn incomplete')
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+  const source = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
+  const templateDeclarations = ['_scenario_to_us', '_scenario_record_load', '_scenario_role_at', '_scenario_split_line',
+    '_scenario_eval_words', '_scenario_decode_words', '_scenario_ad_verb', '_scenario_ad_id', '_scenario_in_window',
+    '_scenario_read_log', '_scenario_cscb_ad_rows', '_scenario_us_text', '_scenario_template_life', '_scenario_template_window',
+    '_scenario_log_mark', 'ad_shim_mark', 'matcher', '_scenario_scan', 'count_log', '_scenario_record_append',
+    '_scenario_reload_mark', 'confirm_reload_with_marks', 'assert_paired_boot_templates']
+    .map(name => source.match(new RegExp('^' + name + '\\(\\) \\{[\\s\\S]*?^\\}', 'm'))![0]).join('\n')
+  const templateSetup = `set -euo pipefail
+require_scenario_home() { :; }
+fail() { echo "$*" >&2; exit 1; }
+_scenario_shim_diagnostic() { echo "$*" >&2; }
+bun() { if [[ "\${!#}" == typed ]]; then printf '%s' '${names.typed}'; else printf '%s' '${names.busy_send}'; fi; }
+_scenario_query_prep() { _scenario_record_load "$SCENARIO_CSCB_RECORD"; }
+SCENARIO_FMK=1; SCENARIO_FIXTURES=/inert; SCENARIO_SEP=$'\\034'
+SCENARIO_AD_SHIM_LOG="$HOME/ad.log"; SCENARIO_CSCB_RECORD="$HOME/process.log"
+_SCENARIO_REAL_CSCB_RECORD="$SCENARIO_CSCB_RECORD"
+SLACK_STATE_DIR="$HOME/state"
+${templateDeclarations}
+`
+  const boot = (name: string, delivery: string, pos: number, pid = 1, at = `${pos}.000000`) =>
+    `call\t${at}\t${100 + pos}\t${pid}\tbun server.js\tmake-template --name ${name} --delivery ${delivery}\n`
+  const pair = boot(names.busy_send, 'busy_send', 1) + boot(names.typed, 'typed', 2)
+  const refresh = boot(names.typed, 'typed', 3) + boot(names.busy_send, 'busy_send', 4)
+  const secondRefresh = boot(names.typed, 'typed', 5) + boot(names.busy_send, 'busy_send', 6)
+  const sameMs = boot(names.typed, 'typed', 3, 1, '4.000200') + boot(names.busy_send, 'busy_send', 4, 1, '4.000800')
+  const nextSameMs = boot(names.typed, 'typed', 5, 1, '5.000200') + boot(names.busy_send, 'busy_send', 6, 1, '5.000800')
+  test.each([
+    ['pair', pair, 'none', 0], ['two boots', pair + boot(names.busy_send, 'busy_send', 3, 2) + boot(names.typed, 'typed', 4, 2), 'none', 0],
+    ['applied reload', pair + refresh, 'applied', 0],
+    ['two applied reloads', pair + refresh + secondRefresh, 'two', 0],
+    ['valid same millisecond proved by marks', pair + sameMs, 'applied', 0],
+    ['completion before last call within 1ms', pair + sameMs, 'before-last', 1],
+    ['completion after next pair starts within 1ms', pair + refresh + nextSameMs, 'after-next', 1],
+    ['timestamp-only evidence is ambiguous', pair + sameMs, 'timestamp-only', 1],
+    ['two nonoverlapping lives share a PID', pair + boot(names.busy_send, 'busy_send', 3) + boot(names.typed, 'typed', 4), 'two-lives', 0],
+    ['each reused PID life has its own reload', pair + refresh + boot(names.busy_send, 'busy_send', 5) + boot(names.typed, 'typed', 6)
+      + boot(names.typed, 'typed', 7) + boot(names.busy_send, 'busy_send', 8), 'two-lives-reloads', 0],
+    ['one life reload cannot authorize another', pair + boot(names.busy_send, 'busy_send', 3) + boot(names.typed, 'typed', 4)
+      + boot(names.typed, 'typed', 5) + boot(names.busy_send, 'busy_send', 6), 'foreign-life', 1],
+    ['none', '', 'none', 1], ['missing', boot(names.busy_send, 'busy_send', 1), 'none', 1],
+    ['duplicate', boot(names.busy_send, 'busy_send', 1) + boot(names.busy_send, 'busy_send', 2), 'none', 1],
+    ['wrong choice', boot(names.typed, 'busy_send', 1) + boot(names.typed, 'typed', 2), 'none', 1],
+    ['unknown name', boot('unknown', 'busy_send', 1) + boot(names.typed, 'typed', 2), 'none', 1],
+    ['reversed boot', boot(names.typed, 'typed', 1) + boot(names.busy_send, 'busy_send', 2), 'none', 1],
+    ['odd refresh', pair + boot(names.typed, 'typed', 3), 'applied', 1],
+    ['missing refresh delivery', pair + boot(names.typed, 'typed', 3) + boot(names.typed, 'typed', 4), 'applied', 1],
+    ['extra single', pair + refresh + boot(names.typed, 'typed', 5), 'applied', 1],
+    ['reversed refresh', pair + boot(names.busy_send, 'busy_send', 3) + boot(names.typed, 'typed', 4), 'applied', 1],
+    ['no applied reload', pair + refresh, 'none', 1],
+    ['foreign server reload', pair + refresh, 'foreign', 1],
+    ['unapplied reload', pair + refresh, 'noop', 1],
+    ['stale reload', pair + refresh, 'stale', 1],
+    ['wrong server lifetime', pair + refresh, 'wrong-start', 1],
+    ['ended server', pair + refresh, 'ended', 1],
+    ['one reload cannot credit two pairs', pair + refresh + secondRefresh, 'single-window', 1],
+    ['pair cannot straddle two windows', pair + refresh, 'split', 1],
+    ['overlapping windows are ambiguous', pair + refresh, 'overlap', 1],
+    ['foreign shim file', pair + refresh, 'foreign-log', 1],
+    ['foreign state binding', pair + refresh, 'foreign-state', 1],
+  ] as const)('paired boot helper: %s', (_label, rows, evidence, status) => {
+    const root = mkdtempSync(join(process.env.HOME!, 'template-pairs-'))
+    const state = join(root, 'state'), foreign = join(root, 'foreign'), log = join(root, 'ad.log')
+    mkdirSync(state); mkdirSync(foreign)
+    const window = (before: number, after: number, st = 100, pid = 1, dir = state, file = log) =>
+      `reload\t${pid}\t${st}\t${before}\t${after}\t${dir}\t${file}\n`
+    const twoLives = ['two-lives', 'two-lives-reloads', 'foreign-life'].includes(evidence)
+    const cut = evidence === 'two-lives-reloads' ? 4 : 2
+    let record = `proc\tserver\t1\t100\t0.500000\nstate\t1\t${evidence === 'wrong-start' ? 999 : 100}\t${state}\n`
+      + `proc\tserver\t2\t200\t0.500000\nstate\t2\t200\t${foreign}\n`
+      + (evidence === 'ended' ? 'gone\t1\t100\t3.500000\n' : '')
+      + (twoLives ? `gone\t1\t100\t${cut}.500000\nproc\tserver\t1\t300\t${cut}.750000\nstate\t1\t300\t${state}\n` : '')
+    if (['applied', 'two', 'ended', 'wrong-start'].includes(evidence)) record += window(2, Math.min(4, rows.trim().split('\n').length))
+    if (evidence === 'two') record += window(4, 6)
+    if (evidence === 'before-last') record += window(2, 3)
+    if (evidence === 'after-next') record += window(2, 5) + window(4, 6)
+    if (evidence === 'single-window') record += window(2, 6)
+    if (evidence === 'split') record += window(2, 3) + window(3, 4)
+    if (evidence === 'overlap') record += window(2, 4) + window(2, 4)
+    if (evidence === 'stale') record += window(0, 2)
+    if (evidence === 'foreign') record += window(2, 4, 200, 2, foreign)
+    if (evidence === 'foreign-life') record += window(4, 6)
+    if (evidence === 'two-lives-reloads') record += window(2, 4) + window(6, 8, 300)
+    if (evidence === 'foreign-log') record += window(2, 4, 100, 1, state, log + '.foreign')
+    if (evidence === 'foreign-state') record += window(2, 4, 100, 1, foreign)
+    writeFileSync(join(root, 'process.log'), record)
+    writeFileSync(log, rows)
+    // These rounded stamps deliberately cannot establish order. The record's
+    // physical cuts, produced by the separately tested confirmation helper, do.
+    writeFileSync(join(state, 'server.log'), `[1970-01-01T00:00:${evidence === 'after-next' ? '05' : '04'}.000Z] [slack] ${evidence === 'noop' ? 'reload-noop' : 'reload-applied'}: ${JSON.stringify(join(state, 'config.json.last-applied'))}\n`)
+    try {
+      const result = spawnSync('bash', ['-c', templateSetup + '\nassert_paired_boot_templates'], { encoding: 'utf8', timeout: 5000,
+        env: hostSafeChildEnv(root, { tools: ['bash', 'wc', 'tr'] }) })
+      expect(result.error).toBeUndefined(); expect(result.status).toBe(status)
+      if (status === 0) expect(result.stderr).toBe('')
+      else expect(result.stderr).toMatch(/(Template|positive control)/)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  test.each(['same-ms', 'before-last', 'after-next', 'stale', 'noop', 'failed-observer', 'changed-life', 'partial-before', 'partial-after'] as const)(
+    'actual confirmation marks and observer: %s', mode => {
+      const root = mkdtempSync(join(process.env.HOME!, 'reload-marks-')), state = join(root, 'state'), log = join(root, 'ad.log')
+      mkdirSync(state)
+      writeFileSync(log, pair + (mode === 'partial-before' ? 'partial row' : ''))
+      writeFileSync(join(root, 'process.log'), `proc\tserver\t1\t100\t0.500000\nstate\t1\t100\t${state}\n`)
+      const applied = `[1970-01-01T00:00:${mode === 'after-next' ? '05' : '04'}.000Z] [slack] reload-applied: ${JSON.stringify(join(state, 'config.json.last-applied'))}\n`
+      writeFileSync(join(state, 'server.log'), mode === 'stale' ? applied : '')
+      writeFileSync(join(state, 'config.json.pending'), 'pending')
+      const first = sameMs.slice(0, sameMs.indexOf('\n') + 1), last = sameMs.slice(sameMs.indexOf('\n') + 1)
+      const nextFirst = nextSameMs.slice(0, nextSameMs.indexOf('\n') + 1), nextLast = nextSameMs.slice(nextSameMs.indexOf('\n') + 1)
+      const result = spawnSync('bash', ['-c', templateSetup + `
+FIXTURE_START=100
+server_pid() { printf '1'; }
+_scenario_proc_starttime() { printf '%s' "$FIXTURE_START"; }
+observer() {
+    [[ -f "$SLACK_STATE_DIR/config.json.apply" && ! -e "$SLACK_STATE_DIR/config.json.pending" ]]
+    [[ "$MODE" != failed-observer ]] || return 17
+    printf '%s' "$FIRST" >> "$SCENARIO_AD_SHIM_LOG"
+    if [[ "$MODE" != before-last ]]; then printf '%s' "$LAST" >> "$SCENARIO_AD_SHIM_LOG"; fi
+    if [[ "$MODE" == after-next ]]; then printf '%s' "$NEXT_FIRST" >> "$SCENARIO_AD_SHIM_LOG"; fi
+    case "$MODE" in
+        stale) : ;;
+        noop) printf '%s' "$NOOP" >> "$SLACK_STATE_DIR/server.log" ;;
+        *) printf '%s' "$APPLIED" >> "$SLACK_STATE_DIR/server.log" ;;
+    esac
+    if [[ "$MODE" == changed-life ]]; then FIXTURE_START=300; fi
+    if [[ "$MODE" == partial-after ]]; then printf partial >> "$SCENARIO_AD_SHIM_LOG"; fi
+    return 0
+}
+confirm_reload_with_marks unit "$SLACK_STATE_DIR/config.json" observer
+if [[ "$MODE" == before-last ]]; then printf '%s' "$LAST" >> "$SCENARIO_AD_SHIM_LOG"; fi
+if [[ "$MODE" == after-next ]]; then printf '%s' "$NEXT_LAST" >> "$SCENARIO_AD_SHIM_LOG"; fi
+assert_paired_boot_templates
+`], { encoding: 'utf8', timeout: 5000,
+        env: hostSafeChildEnv(root, { tools: ['bash', 'mv', 'awk', 'wc', 'tr', 'flock', 'python3'], extras: { MODE: mode,
+          FIRST: first, LAST: last, NEXT_FIRST: nextFirst, NEXT_LAST: nextLast, APPLIED: applied, NOOP: applied.replace('reload-applied', 'reload-noop') } }) })
+      try {
+        expect(result.error).toBeUndefined(); expect(result.status).toBe(mode === 'same-ms' ? 0 : 1)
+        const record = readFileSync(join(root, 'process.log'), 'utf8')
+        if (mode === 'same-ms') {
+          expect(result.stderr).toBe('')
+          expect(record).toContain(`reload\t1\t100\t2\t4\t${state}\t${log}\n`)
+        } else {
+          expect(result.stderr).toMatch(/(Template|completion|lifetime|observer|locked .*cut)/)
+          if (['stale', 'noop', 'failed-observer', 'changed-life', 'partial-before', 'partial-after'].includes(mode)) expect(record).not.toContain('reload\t')
+          if (mode === 'partial-before') {
+            expect(existsSync(join(state, 'config.json.pending'))).toBe(true)
+            expect(existsSync(join(state, 'config.json.apply'))).toBe(false)
+          }
+          if (mode === 'partial-after') expect(existsSync(join(state, 'config.json.apply'))).toBe(true)
+        }
+      } finally { rmSync(root, { recursive: true, force: true }) }
+    })
+
+  test('confirmation cut reader pins isolated Python startup', () => {
+    const reader = source.match(/^_scenario_reload_mark\(\) \{[\s\S]*?^\}/m)![0]
+    expect(reader).toMatch(/^\s*python3 -I -c 'import sys$/m)
+  })
+
+  test.skipIf(!mkfifoAvailable()).each(['partial-finished', 'partial-abandoned', 'complete-rows'] as const)(
+    'locked confirmation cut waits for concurrent writer: %s (skipped where mkfifo is unavailable)', mode => {
+      const root = mkdtempSync(join(process.env.HOME!, 'reload-cut-lock-')), log = join(root, 'ad.log')
+      try {
+        makeFifo(join(root, 'ready'))
+        makeFifo(join(root, 'release'))
+        writeFileSync(log, pair)
+        const third = refresh.slice(0, refresh.indexOf('\n') + 1), fourth = refresh.slice(refresh.indexOf('\n') + 1)
+        const split = Math.floor(third.length / 2)
+        const prefix = mode === 'complete-rows' ? third : third.slice(0, split)
+        const suffix = mode === 'complete-rows' ? fourth : mode === 'partial-finished' ? third.slice(split) : ''
+        const result = spawnSync('bash', ['-c', templateSetup + `
+exec 7<> "$HOME/ready"
+exec 8<> "$HOME/release"
+writer=''; marker=''
+cleanup_writers() {
+    if [[ -n "$writer" ]]; then kill "$writer" 2>/dev/null || true; wait "$writer" 2>/dev/null || true; fi
+    if [[ -n "$marker" ]]; then kill "$marker" 2>/dev/null || true; wait "$marker" 2>/dev/null || true; fi
+}
+trap cleanup_writers EXIT
+(
+    exec 9>> "$SCENARIO_AD_SHIM_LOG"
+    flock -x 9
+    printf '%s' "$PREFIX" >&9
+    printf 'writer-ready\\n' >&7
+    IFS= read -r -t 1 signal <&8
+    [[ "$signal" == release ]]
+    printf '%s' "$SUFFIX" >&9
+) &
+writer=$!
+IFS= read -r -t 1 signal <&7
+[[ "$signal" == writer-ready ]]
+(
+    # Prove the mark requests the SAME inode's shared lock while its writer
+    # still holds the exclusive lock. This probe is a handshake, not a delay.
+    flock() {
+        [[ "$*" == '-s 9' && "$SCENARIO_AD_SHIM_LOG" -ef /dev/fd/9 ]] || exit 70
+        if command flock -n "$@"; then exit 71; fi
+        printf 'mark-contended\\n' >&7
+        command flock "$@"
+    }
+    rc=0
+    _scenario_reload_mark > "$HOME/cut" || rc=$?
+    printf '%s\\n' "$rc" > "$HOME/status"
+) &
+marker=$!
+IFS= read -r -t 1 signal <&7
+[[ "$signal" == mark-contended ]]
+[[ ! -e "$HOME/status" && ! -s "$HOME/cut" ]]
+printf 'blocked-on-writer\\n'
+printf 'release\\n' >&8
+wait "$writer"; writer=''
+wait "$marker"; marker=''
+printf 'status:%s count:%s\\n' "$(cat "$HOME/status")" "$(cat "$HOME/cut")"
+`], { encoding: 'utf8', timeout: 4000,
+          env: hostSafeChildEnv(root, { tools: ['bash', 'flock', 'python3', 'cat'], extras: { PREFIX: prefix, SUFFIX: suffix } }) })
+        expect(result.error).toBeUndefined(); expect(result.stderr).toBe(''); expect(result.status).toBe(0)
+        expect(result.stdout).toBe('blocked-on-writer\n' + (mode === 'partial-abandoned' ? 'status:1 count:\n'
+          : `status:0 count:${mode === 'complete-rows' ? 4 : 3}\n`))
+        expect(readFileSync(log, 'utf8')).toBe(pair + prefix + suffix)
+      } finally { rmSync(root, { recursive: true, force: true }) }
+    })
+
+  test('all test-26 confirmations use the shared marked helper and preserve their waits', () => {
+    const script = readFileSync(join(import.meta.dir, 'integration/test-26-fmk-timing-settings.sh'), 'utf8')
+    expect(script.match(/^\s*confirm_reload_with_marks /gm)).toHaveLength(2)
+    expect(script).not.toMatch(/^\s*mv .*\.pending.*\.apply/gm)
+    expect(script).toContain('confirm_reload_with_marks change "${CONFIG}" \\\n        wait_for_log "${APPLIED_CLASS}" "${RELOAD_WAIT_S}" "change: the reload adding R was not applied"')
+    expect(script).toContain('confirm_reload_with_marks "${label}" "${CONFIG}" \\\n        wait_for_count "${APPLIED_CLASS}" "$(( n_applied + 1 ))" "${RELOAD_WAIT_S}" "${label}: the reload adding ${name} was not applied"')
+  })
+
+  const ai = readFileSync(join(import.meta.dir, 'real-agent/ai-scenario.sh'), 'utf8')
+  const phases = ai.slice(ai.lastIndexOf('\nif [[ "${AI_CRITERION}" == 12 || "${AI_CRITERION}" == 20 ]]; then\n'))
+  test.each([12,20].flatMap(ac => [1,2,3].map(trial => [ac,trial])))('maintained AC%s trial %s always executes both phases with one prior state', (ac,trial) => {
+    const root = mkdtempSync(join(process.env.HOME!,'phase-control-')); mkdirSync(join(root,'state'))
+    const code = `set -euo pipefail
+  REAL_PRIOR_STATES=()
+  REAL_PERSONAS="$SCENARIO_ROOT/personas"; REAL_TOKENS="$SCENARIO_ROOT/tokens"
+  ai_run_criterion() {
+    printf 'phase:%s:trial:%s:state:%s\\n' "$AI_DELIVERY_PHASE" "$REAL_AGENT_TRIAL" "$SLACK_STATE_DIR"
+    EXPECTED="$SCENARIO_ROOT/ai-expected"; REAL_SLACK_STUB_PID=123
+    mkdir -p "$EXPECTED" "$SCENARIO_ROOT/real-slack-stub"
+  }
+  stop_server() { [[ "$*" == --stop-bots ]]; }
+  stop_tracked_pid() { [[ "$1" == 123 && "$2" == 10 ]]; }
+  ${phases}
+  printf 'prior:%s:%s\\n' "\${#REAL_PRIOR_STATES[@]}" "\${REAL_PRIOR_STATES[0]}"
+  `
+    try {
+      const result = spawnSync('bash',['-c',code], {encoding:'utf8',timeout:5000,
+        env:hostSafeChildEnv(root,{tools:['bash','mkdir','mv'],extras:{SCENARIO_ROOT:root,SLACK_STATE_DIR:join(root,'state'),AI_CRITERION:String(ac),REAL_AGENT_TRIAL:String(trial)}})})
+      expect(result.error).toBeUndefined(); expect(result.stderr).toBe(''); expect(result.status).toBe(0)
+      expect(result.stdout).toBe(`phase:fresh:trial:${trial}:state:${root}/state\nphase:resumed:trial:${trial}:state:${root}/resumed-state\nprior:1:${root}/state\n`)
+    } finally { rmSync(root,{recursive:true,force:true}) }
+  })
+})
+
+
+describe('covered lifecycle integration observer (SR-14.2)', () => {
+  const identity = (pid: number, token: string) => ({ instance_id: 'own', session_id: 'native-session',
+    tmux_session_name: 'native', pid, pane_pid: pid, pane_id: '%7', proc_starttime: 100, pane_starttime: 100, launch_token: token })
+  const before = () => ({ ...cannedGetResult({ instance_id: 'own', agent: 'claude', state: 'waiting', busy_send: 'covered', session_id: 'native-session',
+    jsonl_path: '/fixture/native-session.jsonl', tmux_session_name: 'native', process_liveness: 'alive' }),
+    fixture_process_identity: identity(101, '1111111111111111'), fixture_observed_at_ms: 10, fixture_worker_launch_count: 1 })
+  const after = () => ({ ...before(), fixture_process_identity: identity(202, '2222222222222222'), fixture_server_pid: '42' })
+  const call = (verb: string, at: number) => ({ at, ppid: '42', words: [verb, '--instance-id', 'own',
+    ...(verb === 'pause' ? ['--only-if-waiting=true'] : ['--delivery', 'busy_send']),
+    ...(verb === 'spawn' ? ['--template', names.busy_send] : [])] })
+  const workers = () => [{ instance_id: 'own', argv: [] }, { instance_id: 'own', argv: ['--resume', 'native-session'] }]
+  test('real get projection has no pid: old predicate fails, verified fixture identity passes', () => {
+    const b = before(), a = after()
+    expect(b).not.toHaveProperty('pid'); expect(a).not.toHaveProperty('pid')
+    expect(Number.isInteger((b as any).pid) && (b as any).pid !== (a as any).pid).toBe(false)
+    expect(assertCoveredLifecycle(b, a, [call('pause', 20), call('resume', 30)], workers(), 'own', names).workers).toBe(1)
+  })
+  test.each(['absent', 'foreign', 'start', 'pane', 'token', 'same-token'])('fixture process identity rejects %s', mutation => {
+    const b = before(), a: any = after()
+    if (mutation === 'absent') delete a.fixture_process_identity
+    if (mutation === 'foreign') a.fixture_process_identity.instance_id = 'foreign'
+    if (mutation === 'start') a.fixture_process_identity.pane_starttime++
+    if (mutation === 'pane') a.fixture_process_identity.pane_pid++
+    if (mutation === 'token') a.fixture_process_identity.launch_token = ''
+    if (mutation === 'same-token') a.fixture_process_identity.launch_token = b.fixture_process_identity.launch_token
+    expect(() => assertCoveredLifecycle(b, a, [call('pause', 20), call('resume', 30)], workers(), 'own', names)).toThrow()
+  })
+  test.each(['covered', 'typed', 'no-enter', 'raw-key', 'no-confirm', 'no-request', 'no-opt-in'])('FIFO drain during covered restoration: %s', mode => {
+    const b: any = before(), a = after()
+    b.fixture_fifo_drain = mode !== 'no-opt-in'
+    const send = { at: 40, ppid: '42', words: ['send-keys', '--instance-id', 'own', '--send-mode',
+      mode === 'typed' ? 'typed' : 'wait_turn', '--confirmed-delivery', '--caller-uuid', 'caller', '--delivery-request-id', 'request'] }
+    if (mode === 'no-enter') send.words.push('--no-enter')
+    if (mode === 'raw-key') send.words.push('--key', 'Enter')
+    if (mode === 'no-confirm') send.words = send.words.filter(w => w !== '--confirmed-delivery')
+    if (mode === 'no-request') send.words.splice(send.words.indexOf('--delivery-request-id'), 2)
+    const run = () => assertCoveredLifecycle(b, a, [call('pause', 20), call('resume', 30), send], workers(), 'own', names)
+    if (mode === 'covered') expect(run().workers).toBe(1)
+    else expect(run).toThrow()
+  })
+  test.each([false, true])('covered=%s: native pause/resume proof, with real wedge retry boundary where selected', wedge => {
+    const b: any = before(), calls = [call('pause', 20), call('resume', 30)]
+    if (wedge) {
+      b.fixture_wedged = true; b.fixture_unwedged_at_ms = 35
+      calls.unshift(call('spawn', 15)); calls.push(call('spawn', 40), call('resume', 50))
+      b.fixture_wedge_evidence = { instance_id: 'own', failed_resume_at: 32, recovery_at: 38, collision_times: [16, 41] }
+    }
+    expect(assertCoveredLifecycle(b, after(), calls, workers(), 'own', names)).toMatchObject({ workers: 1, busy_send: 'covered', session_id: b.session_id })
+  })
+  test.each(['valid', 'extra-probe', 'missing-probe', 'early-retry', 'late-first', 'extra-pause', 'reuse', 'missing-failure', 'foreign-failure', 'missing-collision', 'late-recovery'])(
+    'wedge sequence binds both collision-only attempts and the exact recovery boundary: %s', mode => {
+      const b: any = before(), calls = [call('spawn', 15), call('pause', 20), call('resume', 30), call('spawn', 40), call('resume', 50)]
+      b.fixture_wedged = true; b.fixture_unwedged_at_ms = 35
+      b.fixture_wedge_evidence = { instance_id: 'own', failed_resume_at: 32, recovery_at: 38, collision_times: [16, 41] }
+      if (mode === 'extra-probe') calls.push(call('spawn', 55))
+      if (mode === 'missing-probe') calls.splice(3, 1)
+      if (mode === 'early-retry') calls[3]!.at = 34
+      if (mode === 'late-first') calls[2]!.at = 36
+      if (mode === 'extra-pause') calls.splice(4, 0, call('pause', 45))
+      if (mode === 'reuse') calls[3]!.words.push('--reuse-finished=true')
+      if (mode === 'missing-failure') delete b.fixture_wedge_evidence
+      if (mode === 'foreign-failure') b.fixture_wedge_evidence.instance_id = 'foreign'
+      if (mode === 'missing-collision') b.fixture_wedge_evidence.collision_times.pop()
+      if (mode === 'late-recovery') b.fixture_wedge_evidence.recovery_at = 41
+      const run = () => assertCoveredLifecycle(b, after(), calls, workers(), 'own', names)
+      if (mode === 'valid') expect(run().workers).toBe(1)
+      else expect(run).toThrow()
+    })
+  test.each(['coverage', 'identity', 'session', 'path', 'pid', 'caller', 'pause', 'conditional', 'delivery', 'keys', 'destructive', 'order', 'workers', 'native-resume', 'unwedge'])(
+    'rejects missing/foreign covered evidence: %s', mutation => {
+      const b: any = before(), a: any = after(), calls = [call('pause', 20), call('resume', 30)], w = workers()
+      if (mutation === 'coverage') a.busy_send = 'not_covered'
+      if (mutation === 'identity') a.instance_id = 'foreign'
+      if (mutation === 'session') a.session_id = 'foreign'
+      if (mutation === 'path') a.jsonl_path = '/foreign.jsonl'
+      if (mutation === 'pid') a.fixture_process_identity.pid = a.fixture_process_identity.pane_pid = b.fixture_process_identity.pid
+      if (mutation === 'caller') calls[1]!.ppid = 'foreign'
+      if (mutation === 'pause') calls.shift()
+      if (mutation === 'conditional') calls[0]!.words.pop()
+      if (mutation === 'delivery') calls[1]!.words.pop()
+      if (mutation === 'keys') calls.push(call('send-keys', 25))
+      if (mutation === 'destructive') calls.push(call('delete', 25))
+      if (mutation === 'order') calls[0]!.at = 35
+      if (mutation === 'workers') w.push(w[1]!)
+      if (mutation === 'native-resume') w[1]!.argv = ['--resume', 'foreign']
+      if (mutation === 'unwedge') { b.fixture_wedged = true; b.fixture_unwedged_at_ms = 40 }
+      expect(() => assertCoveredLifecycle(b, a, calls, w, 'own', names)).toThrow()
+    })
 })

@@ -522,9 +522,13 @@ test.each(['failure', 'pass', 'missing-shim'] as const)('test 23 Part 2 %s keeps
   try {
     const first = shim('99.990000', 'resume') + ' --label note=🙂'
     const byteEnd = String(Buffer.byteLength(first + '\n' + shim('100.016000', 'get') + '\n'))
-    writeFileSync(join(root, 'scenario', 'shim'), [first, shim('100.016000', 'get'), secret,
-      `call\t100.020000\t100\t42\tparent\tget --instance-id ${secret}`].join('\n') + '\n')
-    writeFileSync(join(root, 'scenario', 'shim.ends'), `end-v1\t100.019999\t${byteEnd}\t100\t42\t100.016000\n${secret}\nend-v1\tpartial`)
+    const input = [first, shim('100.016000', 'get'), secret,
+      `call\t100.020000\t100\t42\tparent\tget --instance-id ${secret}`, shim('100.021000', 'send-keys')].join('\n') + '\n'
+    writeFileSync(join(root, 'scenario', 'shim'), input)
+    const resumeEnd = String(Buffer.byteLength(first + '\n')), sendEnd = String(Buffer.byteLength(input))
+    writeFileSync(join(root, 'scenario', 'shim.ends'), `end-v1\t100.019999\t${byteEnd}\t100\t42\t100.016000\n` +
+      `end-v1\t100.019999\t${resumeEnd}\t100\t42\t99.990000\nend-v1\t100.022000\t${sendEnd}\t100\t42\t100.021000\n` +
+      `${secret}\nend-v1\tpartial`)
     const trail = { event: 'ad.find_missing.tick', instance_id: 'cscb_otherstore', source: 'ad_recovery',
       prior_state: 'waiting', new_state: 'missing', ts: '1970-01-01T00:01:40.020Z', extra: secret }
     writeFileSync(join(root, 'scenario', 'ad-trail.jsonl'), [JSON.stringify(trail), secret,
@@ -576,8 +580,14 @@ test.each(['failure', 'pass', 'missing-shim'] as const)('test 23 Part 2 %s keeps
       if (mode === 'failure') {
         expect(ends[0]).toEqual({ line: '1', kind: 'end-v1', end_upper: '100.019999', byte_end: byteEnd,
           pid: '100', ppid: '42', start: '100.016000', complete: true })
-        expect(ends[1]).toMatchObject({ line: '2', invalid: expect.stringMatching(/^invalid:sha256:/), complete: true })
-        expect(ends[2]).toMatchObject({ line: '3', invalid: expect.stringMatching(/^invalid:sha256:/), complete: false })
+        expect(rows[0]).toMatchObject({ verb: 'resume', byte_end: resumeEnd })
+        expect(rows[4]).toMatchObject({ verb: 'send-keys', byte_end: sendEnd })
+        expect(ends[1]).toEqual({ line: '2', kind: 'end-v1', end_upper: '100.019999', byte_end: resumeEnd,
+          pid: '100', ppid: '42', start: '99.990000', complete: true })
+        expect(ends[2]).toEqual({ line: '3', kind: 'end-v1', end_upper: '100.022000', byte_end: sendEnd,
+          pid: '100', ppid: '42', start: '100.021000', complete: true })
+        expect(ends[3]).toMatchObject({ line: '4', invalid: expect.stringMatching(/^invalid:sha256:/), complete: true })
+        expect(ends[4]).toMatchObject({ line: '5', invalid: expect.stringMatching(/^invalid:sha256:/), complete: false })
         expect(ticks[0]).toEqual({ line: '1', event: trail.event, instance_id: trail.instance_id, source: trail.source,
           prior_state: trail.prior_state, new_state: trail.new_state, ts: trail.ts })
         expect(ticks[1]).toMatchObject({ line: '2', invalid: expect.stringMatching(/^invalid:sha256:/) })

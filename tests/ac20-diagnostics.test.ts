@@ -405,9 +405,10 @@ test('removing diagnostic additions preserves the approved AD-state-only scenari
   // plus b.j77's shared closing rule and AC91 DM/thread closing clauses,
   // and b.yej's one-object rule for reply or text there and in AC11's own prompt,
   // plus b.vc7's body-only byte-for-byte rule for AC11/AC12/AC20.
+  // Includes om.da's mandatory fresh/resumed Typed phases and unlabelled native setup.
   // Only the two diagnostic gates are removed,
   // so every other byte stays pinned; AC20's grouping is unchanged.
-  expect(createHash('sha256').update(scenario.replace(caseGate, '').replace(waitGate, '')).digest('hex')).toBe('96ab1e2bd7f158cf8a98d5e14e5c244b3147d77b4d43c78d2b7c32b97834b6cc')
+  expect(createHash('sha256').update(scenario.replace(caseGate, '').replace(waitGate, '')).digest('hex')).toBe('41700357f69b98ca1c9e83215471ddfdb52559245160b7ecc7361107f7cd821b')
 })
 
 function procStat(pid: number, state = 'S', started = '111', comm = 'native ) spaced') {

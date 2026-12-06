@@ -133,7 +133,7 @@ ALL_PERSONAS=(A B C E F G D R K)
 # permission prompts (its destination).
 t21_persona_json() {
     local n="$1_NAME" l="$1_LABEL" w="$1_WORK" c="$1_CFG" ch="$1_CHANNEL"
-    printf '{"name": "%s", "agent_delivery": "busy_send", "credentials_file": "%s", "working_directory": "%s", "claude_config_dir": "%s", "channels": [{"id": "%s", "delivery": "all"}], "permission_prompts": "%s"}' \
+    printf '{"name": "%s", "agent_delivery": "typed", "credentials_file": "%s", "working_directory": "%s", "claude_config_dir": "%s", "channels": [{"id": "%s", "delivery": "all"}], "permission_prompts": "%s"}' \
         "${!n}" "${CREDS_DIR}/${!l}.json" "${!w}" "${!c}" "${!ch}" "${!ch}"
 }
 
@@ -749,13 +749,16 @@ t21_precheck_legs() {
 # ---------------------------------------------------------------------------
 
 t21_teardown_failure_legs() {
-    local step out pid new_pid last n p
+    local step out pid new_pid last n p reconnect_from c_connections e_connections
     stop_server
     t21_up "teardown failure: setup" C E
 
     # clean_restart --server with every kill failing: the server restarted.
     step="clean_restart --server with a failed teardown"
     pid="$(server_pid)"
+    reconnect_from="$(ad_shim_mark)"
+    c_connections="$(count_log "$(session_connected_match "${C_NAME}")")"
+    e_connections="$(count_log "$(session_connected_match "${E_NAME}")")"
     t21_mark
     tmux_shim_mode fail-kill
     out="${SCENARIO_ROOT}/teardown-clean_restart.out"
@@ -773,6 +776,16 @@ t21_teardown_failure_legs() {
     pid_alive "${new_pid}" || fail "${step}: the restarted bot server ${new_pid} is not running"
     echo "${TEST_NAME}: NOTE: ${step}: the bot server ${pid} was restarted as ${new_pid}"
     t21_check_rows_kept "${step}" C E
+
+    # The new server owns its reconnect/input calls independently of the CLI.
+    # Observe both MCP completions, then their actual shim end records. The
+    # second teardown must not collide with a still-held input writer.
+    wait_for_count "$(session_connected_match "${C_NAME}")" "$(( c_connections + 1 ))" "${START_WAIT_S}" 'C reconnect did not complete'
+    wait_for_count "$(session_connected_match "${E_NAME}")" "$(( e_connections + 1 ))" "${START_WAIT_S}" 'E reconnect did not complete'
+    T21_COMPLETION_SERVER="${new_pid}"
+    T21_COMPLETION_FROM="${reconnect_from}"
+    on_failure t21_completion_diagnostics
+    wait_until "${ROW_WAIT_S}" 'restarted server still owns outstanding AD calls (see holder evidence)' t21_reconnect_complete
 
     # stop --stop-bots with the same failure: the server stays stopped.
     step="stop --stop-bots with a failed teardown"
@@ -794,6 +807,22 @@ t21_teardown_failure_legs() {
     n="$(t21_servers_since "${MARK_TIME}")"
     [[ "${n}" == 0 ]] || fail "${step}: ${n} bot server(s) started after the command's mark (it runs no start)"
     t21_check_rows_kept "${step}" C E
+}
+
+t21_reconnect_complete() {
+    require_ci_image t21_reconnect_complete
+    require_scenario_home t21_reconnect_complete
+    bun "${SCENARIO_FIXTURES}/reconnect-completion.ts" "${SCENARIO_AD_SHIM_LOG}" \
+        "${T21_COMPLETION_SERVER}" "${T21_COMPLETION_FROM}" "${SCENARIO_ROOT}/teardown-reconnect-holders.json"
+}
+t21_completion_diagnostics() {
+    require_ci_image t21_completion_diagnostics
+    require_scenario_home t21_completion_diagnostics
+    local file="${SCENARIO_ROOT}/teardown-reconnect-holders.json"
+    if [[ -s "${file}" ]]; then
+        cat "${file}"
+        cp -- "${file}" /test-results/test-21-reconnect-holders.json
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -1189,5 +1218,10 @@ stop_server
 assert_no_server_tmux
 assert_no_cscb_include_finished
 assert_no_cscb_delete
+
+# A separate covered counterpart follows every unchanged Typed oracle.
+# shellcheck source=lib/covered-regressions.sh
+source "$(dirname "$0")/lib/covered-regressions.sh"
+run_covered_regression teardown
 
 echo "${TEST_NAME}: PASS"

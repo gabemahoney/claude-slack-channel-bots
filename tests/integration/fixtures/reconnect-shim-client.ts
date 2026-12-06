@@ -41,9 +41,9 @@ try {
   for (let i = 0; i < 4; i++) {
     const instance_id = 'cscb_mcp'
     await client.pause({ instance_id, only_if_waiting: true } as Parameters<typeof client.pause>[0])
-    try { await client.resume({ instance_id }); assert.fail('inert resume must refuse') }
+    try { await client.resume({ instance_id, delivery: 'typed' }); assert.fail('inert resume must refuse') }
     catch (error) { assert.equal((error as { errName?: string }).errName, 'ErrJsonlNeverWritten') }
-    await client.spawn({ instance_id, cwd: root, agent: 'claude', reuse_finished: true })
+    await client.spawn({ instance_id, cwd: root, agent: 'claude', delivery: 'typed', reuse_finished: true })
     const params = { instance_id, text: i ? 'later covered variant ' + i : text,
       caller_uuid: 'ee2055fe-d837-43bb-9b00-afcf8c78cf86', delivery_request_id: 'reconnect-proof-' + i,
       send_mode: 'wait_turn', confirmed_delivery: true }

@@ -1581,6 +1581,56 @@ const belowPhase1FloorMessage: Entry = {
   },
 }
 
+/** Agent Delivery floor message, with the same checked finder vocabulary. */
+const belowAgentDeliveryFloorMessage: Entry = {
+  synopsis: belowPhase1FloorMessage.synopsis,
+  async print(args, context) {
+    expectArguments('buildBelowAgentDeliveryFloorMessage', args, ['found-version', 'binary-path', 'startup|runtime'])
+    const [foundVersion, binaryPath, finder] = args
+    if (finder !== 'startup' && finder !== 'runtime') usageFail('buildBelowAgentDeliveryFloorMessage: invalid finder')
+    const foundBy = finder === 'startup'
+      ? await packageString(context, 'ad-version-gate.ts', 'FOUND_BY_STARTUP_CHECK')
+      : await packageString(context, 'ad-version-gate.ts', 'FOUND_BY_RUNTIME_RECHECK')
+    const build = await packageFunction<(parts: object, foundBy: string) => unknown>(context, 'ad-version-gate.ts', 'buildBelowAgentDeliveryFloorMessage')
+    return builtString('buildBelowAgentDeliveryFloorMessage', build({ foundVersion, binaryPath }, foundBy))
+  },
+}
+
+const agentDeliveryTemplate: Entry = {
+  synopsis: '<typed|busy_send>',
+  async print(args, context) {
+    expectArguments('AGENT_DELIVERY_TEMPLATE_NAMES', args, ['typed|busy_send'])
+    const choice = args[0]
+    if (choice !== 'typed' && choice !== 'busy_send') usageFail('AGENT_DELIVERY_TEMPLATE_NAMES: invalid delivery')
+    // Ask the same public builder boot uses. Config-independent Template
+    // names remain owned by production; this printer never duplicates them.
+    const build = await packageFunction<(config: object) => Record<string, { name: string }>>(context, 'agent-director-template.ts', 'buildTemplatePairParams')
+    return builtString('AGENT_DELIVERY_TEMPLATE_NAMES', build({ personas: [], mcp_config_path: '' })[choice].name)
+  },
+}
+
+/** Immutable historical release identity; independent of the candidate record. */
+const preAgentDeliveryRelease: Entry = {
+  synopsis: '',
+  async print(args) {
+    expectArguments('preAgentDeliveryRelease', args, [])
+    // /tests has no node_modules in the image. Read only these literal
+    // metadata exports; importing the host helper would load its AD client.
+    // Keep one owner for the historical identity, without executing source.
+    const source = readFileSync(join(import.meta.dir, '../../test-helpers/agent-director-versions.ts'), 'utf8')
+    const literal = (name: string, shape: RegExp) => {
+      const matches = [...source.matchAll(new RegExp(`^export const ${name} = '([^'\\r\\n]+)'$`, 'gm'))]
+      if (matches.length !== 1 || !shape.test(matches[0]![1]!)) throw new Error(`historical release metadata ${name} must be one literal export`)
+      return matches[0]![1]!
+    }
+    return JSON.stringify({ version: literal('PRE_AGENT_DELIVERY_AD_VERSION', /^\d+\.\d+\.\d+$/),
+      commit: literal('CI_AD_RUNTIME_COMMIT', /^[0-9a-f]{40}$/),
+      binary_sha256: literal('CI_AD_BINARY_SHA256', /^[0-9a-f]{64}$/),
+      admin_sha256: literal('CI_AD_ADMIN_SHA256', /^[0-9a-f]{64}$/),
+      installer_sha256: literal('CI_AD_INSTALLER_SHA256', /^[0-9a-f]{64}$/) })
+  },
+}
+
 /** The installed client's actual minimum, without running its resolver. */
 const clientMinimumVersion: Entry = {
   synopsis: '',
@@ -6164,6 +6214,11 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
   reloadSharedAuthorityStartLine: sharedAuthorityStartLine,
   // Scenario 8 (test-20-fmk-old-binary.sh).
   PHASE1_FLOOR_VERSION: constantEntry('ad-version-gate.ts', 'PHASE1_FLOOR_VERSION'),
+  AGENT_DELIVERY_FLOOR_VERSION: constantEntry('ad-version-gate.ts', 'AGENT_DELIVERY_FLOOR_VERSION'),
+  AD_BELOW_AGENT_DELIVERY_FLOOR: constantEntry('install-check-labels.ts', 'AD_BELOW_AGENT_DELIVERY_FLOOR'),
+  buildBelowAgentDeliveryFloorMessage: belowAgentDeliveryFloorMessage,
+  AGENT_DELIVERY_TEMPLATE_NAMES: agentDeliveryTemplate,
+  preAgentDeliveryRelease,
   AD_BELOW_PHASE1_FLOOR: constantEntry('install-check-labels.ts', 'AD_BELOW_PHASE1_FLOOR'),
   buildBelowPhase1FloorMessage: belowPhase1FloorMessage,
   AD_SYSTEM_INSTALL_TOO_OLD: constantEntry('install-check-labels.ts', 'AD_SYSTEM_INSTALL_TOO_OLD'),

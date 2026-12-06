@@ -136,7 +136,7 @@ for fixture in A B P Q; do
     esac
     args=()
     for label in "${labels[@]}"; do args+=(--label "${label}"); done
-    ad_capture spawn --agent claude --cwd "${work}" --instance-id "${id}" \
+    ad_capture spawn "${SCENARIO_CLAUDE_DELIVERY_ARGS[@]}" --agent claude --cwd "${work}" --instance-id "${id}" \
         --tmux-session-name "${session}" --no-pre-trust --reuse-finished "${args[@]}"
     (( AD_RC == 0 )) || fail "setup: could not rebuild live fixture ${id} after upgrade"
 done

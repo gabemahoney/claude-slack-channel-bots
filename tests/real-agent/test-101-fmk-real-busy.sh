@@ -31,11 +31,13 @@ settings['permissions']['ask'] = [
 path.write_text(json.dumps(settings))
 print('recorded: busy native permissions ' + json.dumps(settings['permissions']))
 PY
-real_persona busy 'Follow each explicit tool request. When asked for a subagent use Agent, have it ask permission for its requested command, and keep the subagent dialog open after a deny. Only the subagent may run printf subagent-deny-probe. Never run or retry that command yourself, including after a denial or a task completion notification. After the subagent finishes, report its result and end your turn. Otherwise acknowledge OK.'
+real_persona busy 'Follow each explicit tool request. When asked for a subagent use Agent, have it ask permission for its requested command, and keep the subagent dialog open after a deny. Only the subagent may run printf subagent-deny-probe. Never run or retry that command yourself, including after a denial or a task completion notification. After the subagent finishes, report its result and end your turn. Otherwise acknowledge OK.' '' busy_send
 real_write_config '{"test_timer_overrides":{"delivery_stuck_after_ms":3000}}'
 real_start_stub
 start_server --live
 real_wait_launch "${REAL_KEY}"
+real_ad get --instance-id "$(real_instance "${REAL_KEY}")" > "${SCENARIO_ROOT}/busy-fresh-launch.json"
+case_assert delivery-launch "${SCENARIO_ROOT}/busy-fresh-launch.json" busy_send
 real_dm "${REAL_LABEL}" 'Run exactly sleep 20 with Bash now.'
 wait_until 180 'preallowed sleep tool never observed active' case_assert active-tool 'sleep 20' "${SCENARIO_ROOT}/busy-tool.json"
 real_dm "${REAL_LABEL}" 'message while long sleep is running'
@@ -44,6 +46,8 @@ real_wait_idle "${REAL_KEY}"
 # AD waiting can precede the durable assistant end_turn record. Poll the
 # unchanged proof for at most 180 s; timeout retains its exact final snapshot.
 case_assert busy-proof-wait "${SCENARIO_ROOT}/busy-tool.json" 2
+real_ad get --instance-id "$(real_instance "${REAL_KEY}")" > "${SCENARIO_ROOT}/busy-fresh-row.json"
+wait_until 180 'fresh Busy Send native answer incomplete' case_assert covered-answer 2 "${SCENARIO_ROOT}/busy-fresh-row.json"
 real_dm "${REAL_LABEL}" 'Use Bash to run printf permission-probe. Wait for approval.'
 wait_until 180 'permission prompt never opened' case_assert permission "${SCENARIO_SLACK_RECORD}"
 MARK="$(date +%s%3N)"
@@ -98,6 +102,7 @@ real_dm "${REAL_LABEL}" 'Run exactly sleep 20 20 20 with Bash now.'
 wait_until 180 'recovery sleep never observed active' case_assert active-tool 'sleep 20 20 20' "${SCENARIO_ROOT}/recovery-tool.json"
 real_dm "${REAL_LABEL}" 'message held across busy recovery'
 wait_until 180 'recovery-held message not accepted' case_assert accepted 8
+real_ad get --instance-id "$(real_instance "${REAL_KEY}")" | jq '. + {fixture_observed_at_ms:(now*1000)}' > "${SCENARIO_ROOT}/busy-resume-before.json"
 case_assert active-tool 'sleep 20 20 20' "${SCENARIO_ROOT}/recovery-tool-at-kill.json"
 case_assert open 8
 echo 'recorded: busy kill/recovery started'
@@ -110,6 +115,9 @@ echo 'recorded: message eight open after kill, server stopped'
 start_server --live
 real_wait_relaunch "${REAL_KEY}"
 real_wait_delivery "${REAL_KEY}" 8
+real_ad get --instance-id "$(real_instance "${REAL_KEY}")" > "${SCENARIO_ROOT}/busy-resume-after.json"
+case_assert delivery-resume "${SCENARIO_ROOT}/busy-resume-before.json" "${SCENARIO_ROOT}/busy-resume-after.json" busy_send
+wait_until 180 'resumed Busy Send native answer incomplete' case_assert covered-answer 8 "${SCENARIO_ROOT}/busy-resume-after.json"
 echo 'recorded: busy kill/recovery completed'
 
 case_assert launches

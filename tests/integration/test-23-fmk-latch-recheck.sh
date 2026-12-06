@@ -351,7 +351,7 @@ write_personas_config() {
     for key in "$@"; do
         personas="$(jq -c --arg n "${PERSONA_NAME[${key}]}" --arg c "${PERSONA_CREDS[${key}]}" \
             --arg w "${PERSONA_WORK[${key}]}" --arg ch "${PERSONA_CHANNEL[${key}]}" \
-            '. + [{name: $n, agent_delivery:"busy_send",credentials_file: $c, working_directory: $w,
+            '. + [{name: $n, agent_delivery:"typed",credentials_file: $c, working_directory: $w,
                    channels: [{id: $ch, delivery: "all"}], permission_prompts: $ch}]' <<< "${personas}")" \
             || fail "config: jq could not add persona ${key}"
     done
@@ -3077,8 +3077,14 @@ n="$(rows_count "${end_rows}")"
 (( n > 0 )) || fail "end: positive control: shim_verb_lines finds no status call in the agent-director shim's log"
 stop_tracked_pid "${SLACK_STUB_PID}" 10 "the Slack stub did not exit on SIGTERM"
 
+assert_paired_boot_templates
 assert_no_server_tmux
 assert_no_cscb_include_finished
 assert_no_cscb_delete
+
+# A separate covered counterpart follows every unchanged Typed oracle.
+# shellcheck source=lib/covered-regressions.sh
+source "$(dirname "$0")/lib/covered-regressions.sh"
+run_covered_regression latch
 
 echo "PASS: ${TEST_NAME}"

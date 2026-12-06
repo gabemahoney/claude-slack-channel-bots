@@ -121,8 +121,8 @@ done
 # permission prompts (its destination).
 t18_persona_json() {
     local n="$1_NAME" l="$1_LABEL" w="$1_WORK" c="$1_CFG" ch="$1_CHANNEL"
-    printf '{"name": "%s", "agent_delivery": "busy_send", "credentials_file": "%s", "working_directory": "%s", "claude_config_dir": "%s", "channels": [{"id": "%s", "delivery": "all"}], "permission_prompts": "%s"}' \
-        "${!n}" "${CREDS_DIR}/${!l}.json" "${!w}" "${!c}" "${!ch}" "${!ch}"
+    printf '{"name": "%s", "agent_delivery": "%s", "credentials_file": "%s", "working_directory": "%s", "claude_config_dir": "%s", "channels": [{"id": "%s", "delivery": "all"}], "permission_prompts": "%s"}' \
+        "${!n}" "${T18_DELIVERY:-typed}" "${CREDS_DIR}/${!l}.json" "${!w}" "${!c}" "${!ch}" "${!ch}"
 }
 
 # t18_write_config <prefix>...: the operator's config.json holding these
@@ -729,6 +729,7 @@ t18_isolation_diagnostics() {
 }
 
 t18_isolation_section() {
+    local T18_DELIVERY=busy_send # The separate admission/isolation cycle remains covered.
     local p label cfg bot app from to calls probe probe_rc ref class log_head envelope session evidence
     local started="${EPOCHREALTIME/,/.}"
     tmux_shim_mode log
@@ -977,12 +978,26 @@ t18_cycle_leaks() {
 }
 
 t18_cycle_diagnostics() {
+    t18_cycle_keep_restore_trace
     t18_cycle_leaks
     # Counts and validated receipt metadata only: never dump candidate/AD argv.
     echo "${TEST_NAME}: cycle diagnostics: target opens=$(slack_stub_record_count ws-open "label=${R_LABEL}") closes=$(slack_stub_record_count ws-close "label=${R_LABEL}")"
     local file
     for file in "${CYCLE_DIR}/r.receipts.json" "${CYCLE_DIR}/s.receipts.json"; do
         [[ ! -s "${file}" ]] || jq '{accepted,complete,progress,incomplete,first_incomplete}' "${file}"
+    done
+}
+
+t18_cycle_keep_restore_trace() {
+    require_ci_image t18_cycle_keep_restore_trace
+    require_scenario_home t18_cycle_keep_restore_trace
+    [[ -n "${CYCLE_RESTORE_MARK:-}" ]] || return 0
+    ad_cscb_calls "${R_ID}" "${CYCLE_RESTORE_MARK}" "$(ad_shim_mark)" with-pid > "${CYCLE_DIR}/restore.calls"
+    t18_cycle_leaks
+    local output=/test-results/test-18-covered-restore file
+    mkdir -p "${output}"
+    for file in restore.calls r.restore-before.json r.restore-drain.json r.restore-after.json; do
+        [[ ! -f "${CYCLE_DIR}/${file}" ]] || cp -- "${CYCLE_DIR}/${file}" "${output}/${file}"
     done
 }
 
@@ -1091,6 +1106,7 @@ t18_cycle_section() {
         || fail 'cycle: refused journal changed before restoration confirmation'
     t18_cycle_mcp_released || fail 'cycle: unconfirmed restoration enabled old MCP service'
     restore_from="$(ad_shim_mark)"
+    CYCLE_RESTORE_MARK="${restore_from}"
     calls="$(ad_cscb_calls "${R_ID}" "${refused_from}" "${restore_from}" with-pid)"
     printf '%s' "${calls}" > "${CYCLE_DIR}/refused.calls"
     [[ -z "${calls}" ]] || fail 'cycle: fully refused target made CSCB-origin AD calls'
@@ -1099,6 +1115,9 @@ t18_cycle_section() {
     echo "${TEST_NAME}: cycle refused: shim=${from}:${refused_from}:${restore_from}; transition-calls=0 confirmed-calls=0 old-MCP=404 peer-receipts=2 queued=2"
 
     collision_before="$(count_log "$(matcher '[slack] spawnForPersona: ' "${collision}" "$(persona_ref "${R_NAME}")")")"
+    covered_lifecycle_snapshot "${R_ID}" "${CYCLE_DIR}/r.restore-before.json" "${SERVER_PID}" \
+        || fail 'cycle: restoration lacks verified covered predecessor'
+    jq '.fixture_fifo_drain=true' "${CYCLE_DIR}/r.restore-before.json" > "${CYCLE_DIR}/r.restore-drain.json"
     t18_cycle_confirm restore
     # From here: observation only. No injection, target Slack event, manual
     # reconnect, queue wake, receipt control or server restart can cause drain.
@@ -1117,10 +1136,10 @@ t18_cycle_section() {
     [[ "${spawn_count}" == 1 ]] || fail 'cycle: restoration did not use exactly one plain collision probe'
     [[ "$(count_log "$(matcher '[slack] spawnForPersona: ' "${collision}" "$(persona_ref "${R_NAME}")")")" == "$((collision_before + 1))" ]] \
         || fail 'cycle: ordinary spawn did not report its instance collision'
-    awk -F '\t' '$4 ~ /^(kill|pause|resume|delete)$/ || ($4 == "spawn" && $6 ~ /--reuse-finished/) { bad=1 } END { exit bad }' <<< "${calls}" \
-        || fail 'cycle: matching-live restoration attempted a new Launch or destructive verb'
-    jq -es --arg id "${R_ID}" '[.[] | select(.instance_id == $id)] | length == 1' \
-        "${SCENARIO_STUB_DIR}/stub-claude-launches.jsonl" > /dev/null || fail 'cycle: target worker launched again'
+    wait_until "${ROW_WAIT_S}" 'cycle: restored covered row did not return waiting' t18_row_is "${R_ID}" waiting
+    covered_lifecycle_snapshot "${R_ID}" "${CYCLE_DIR}/r.restore-after.json" "${SERVER_PID}" \
+        || fail 'cycle: restoration lacks verified covered replacement'
+    covered_lifecycle_assert "${R_KEY}" "${CYCLE_DIR}/r.restore-drain.json" "${CYCLE_DIR}/r.restore-after.json"
 
     # The receipt adapter above validates production ownership/matching. The
     # stub's actual transcript adds the independent FIFO/no-extra-input oracle.
@@ -1132,11 +1151,76 @@ t18_cycle_section() {
           slack: $slack, server: $server, discovery: $discovery, ready: $ready}' > "${CYCLE_DIR}/cursors.json"
     [[ "$(slack_ack_count "${envelope}")" == 1 ]] || fail 'cycle: duplicate peer ACK'
     t18_cycle_leaks
-    echo "${TEST_NAME}: cycle restored: shim=${restore_from}:${to}; plain-spawn=1 new-worker=0 resume=0; same-Conversation; FIFO-receipts=2 extra-input=0; elapsed=$(t18_diff "${EPOCHREALTIME/,/.}" "${started}")s"
+    t18_cycle_keep_restore_trace
+    echo "${TEST_NAME}: cycle restored: shim=${restore_from}:${to}; plain-spawn=1 new-worker=1 conditional-pause=1 busy_send-resume=1; same-Conversation; FIFO-receipts=2 extra-input=0; elapsed=$(t18_diff "${EPOCHREALTIME/,/.}" "${started}")s"
     stop_server
     shared_queue_snapshot "${CYCLE_DIR}/r.history.jsonl" "${R_KEY}" "${CYCLE_DIR}/r.history.jsonl"
     t18_cycle_fifo
     t18_cycle_leaks
+}
+
+
+# A covered counterpart to the reconnect qualification, without replacing any
+# Typed refusal/Enter oracle or the separate refused/restored covered cycle.
+t18_wedge_keep_trace() {
+    require_ci_image t18_wedge_keep_trace
+    require_scenario_home t18_wedge_keep_trace
+    [[ -n "${T18_WEDGE_DIR:-}" ]] || return 0
+    local file files=() output=/test-results/test-18-covered-wedge
+    for file in "${SCENARIO_ROOT}/covered-wedge-before.json" "${SCENARIO_ROOT}/covered-wedge-after.json" \
+        "${SCENARIO_AD_SHIM_LOG}" "${SCENARIO_BIN}/stub-claude-launches.jsonl" "${SLACK_STATE_DIR}/server.log" \
+        "${T18_WEDGE_DIR}/proof.out" "${T18_WEDGE_DIR}/proof.err"; do
+        [[ ! -f "${file}" ]] || files+=("${file}")
+    done
+    [[ "$(count_token_like "${files[@]}")" == 0 ]] || fail 'covered wedge retained trace failed leak check'
+    mkdir -p "${output}"
+    for file in "${files[@]}"; do cp -- "${file}" "${output}/$(basename "${file}")"; done
+}
+
+t18_covered_wedge_section() {
+    local T18_DELIVERY=busy_send
+    local before="${SCENARIO_ROOT}/covered-wedge-before.json" after="${SCENARIO_ROOT}/covered-wedge-after.json" head
+    T18_WEDGE_DIR="${SCENARIO_ROOT}/covered-wedge-evidence"
+    mkdir -p "${T18_WEDGE_DIR}"
+    on_before_cleanup t18_wedge_keep_trace
+    # The earlier legs already stopped their server and retain their workers.
+    # Give this leg a fresh identity/work/config, reusing only A's Slack token.
+    local A_NAME="${SCENARIO_TAG}coveredwedge" A_KEY A_ID
+    local A_WORK A_CFG="${CFG_ROOT}/${SCENARIO_TAG}coveredwedge_cfg"
+    A_KEY="$(persona_key "${A_NAME}")"
+    t18_value A_ID personaInstanceId "${A_KEY}"
+    A_WORK="$(make_workdir "${SCENARIO_TAG}coveredwedge_work")"
+    mkdir -p "${A_CFG}"
+    stub_mode "${A_WORK}" "${STUB_MODE_AT_ONCE}"
+    tmux_shim_mode log
+    new_state_dir covered-wedge
+    t18_write_config A
+    start_server --live
+    wait_for_log "$(completion_match 1)" "${START_WAIT_S}" 'covered wedge setup never completed'
+    wait_for_log "$(session_connected_match "${A_NAME}")" "${ROW_WAIT_S}" 'covered wedge setup has no MCP connection'
+    wait_until "${ROW_WAIT_S}" 'covered wedge setup did not report waiting/covered' \
+        covered_lifecycle_snapshot "${A_ID}" "${before}" "${SERVER_PID}"
+    stop_server
+    covered_lifecycle_snapshot "${A_ID}" "${before}" "${SERVER_PID}" || fail 'covered wedge baseline failed'
+    jq '. + {fixture_wedged:true}' "${before}" | write_file "${before}"
+    t18_mark
+    tmux_shim_mode wedge
+    start_server --live
+    t18_value head tmuxUnresponsiveStartedLine.head "${A_KEY}"
+    wait_until "${REFUSAL_WAIT_S}" 'covered wedge never exercised its tmux refusal' t18_log_after_at_least "${head}" 1
+    [[ "$(flock -s "${SCENARIO_BIN}/stub-claude-launches.jsonl" jq -s --arg id "${A_ID}" '[.[]|select(.instance_id==$id)]|length' "${SCENARIO_BIN}/stub-claude-launches.jsonl")" \
+        == "$(jq -r .fixture_worker_launch_count "${before}")" ]] || fail 'covered wedge launched a replacement before unwedge'
+    jq '. + {fixture_unwedged_at_ms:(now*1000)}' "${before}" | write_file "${before}"
+    tmux_shim_mode log
+    wait_for_count "$(session_connected_match "${A_NAME}")" 2 "$(( RETRY_CEILING_S + RECOVERY_SLACK_S ))" 'covered wedge never reconnected after unwedge'
+    wait_until "${ROW_WAIT_S}" 'covered wedge never returned waiting/covered' \
+        covered_lifecycle_snapshot "${A_ID}" "${after}" "${SERVER_PID}"
+    covered_lifecycle_assert "${A_KEY}" "${before}" "${after}" > "${T18_WEDGE_DIR}/proof.out" 2> "${T18_WEDGE_DIR}/proof.err" \
+        || { t18_wedge_keep_trace; fail 'covered wedge native lifecycle proof failed'; }
+    t18_wedge_keep_trace
+    cat "${T18_WEDGE_DIR}/proof.out"
+    echo "${TEST_NAME}: covered wedge: native refusal then conditional pause/resume, same Conversation, no keys"
+    stop_server --stop-bots
 }
 
 t18_setup
@@ -1145,8 +1229,10 @@ t18_condition_section
 stop_server
 t18_isolation_section
 t18_cycle_section
+t18_covered_wedge_section
 
 # The closing assertions.
+assert_paired_boot_templates
 assert_no_server_tmux
 assert_no_cscb_include_finished
 assert_no_cscb_delete

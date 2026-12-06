@@ -95,41 +95,22 @@
 # the append-only main log; pid, ppid and call-start must match that call.
 # Times are epoch seconds with six decimals. end-upper is sampled AFTER
 # kernel-confirmed death and rounded upward to microseconds, never backdated.
-# Observers cover list/status/get/pause/sweep/find-missing and uncertain verbs
-# on the final exec path; early synthetic returns can lack ends. Missing,
+# Observers cover every verb on the final exec path, including input and
+# reconnect calls; early synthetic returns can lack ends. Missing,
 # partial, unusable or late ends retain candidates. A killed AD process can
-# have a true end; a killed observer can leave none. Only ad_mark_caller reads
-# this file. Its comparisons assume a continuous shared CLOCK_REALTIME.
+# have a true end; a killed observer can leave none. ad_mark_caller and the
+# passive reconnect barrier read these bounds; test-23 projects them into its
+# failure evidence. Comparisons assume a continuous shared CLOCK_REALTIME.
 # Each observer adds one temporary child, execs /usr/bin/python3 -I -S,
 # blocks on a pidfd without periodic polling, and appends under the sidecar's
 # own exclusive lock. It opens the sidecar before waiting, closes inherited
 # caller descriptors, and never reopens/recreates the pathname after waiting.
 
-# Match scenario.sh's log decoder: globals can occur anywhere. The fault
-# selector below deliberately keeps its separate existing prefix semantics.
+# The reconnect barrier tracks every call. Eligibility must therefore not
+# depend on its verb or argv spelling. This does not promise an end record:
+# offset/observer failures and early synthetic returns remain unknown.
 call_needs_end() {
-    local arg skip=0 verb='' have_verb=0
-    for arg in "$@"; do
-        if (( skip )); then
-            [[ -n "${arg}" ]] || return 0
-            skip=0
-            continue
-        fi
-        case "${arg}" in
-            --store-path|--home|--tmux-command) skip=1; continue ;;
-            --store-path=|--home=|--tmux-command=) return 0 ;;
-            --store-path=*|--home=*|--tmux-command=*) continue ;;
-        esac
-        if (( ! have_verb )); then verb="${arg}"; have_verb=1; fi
-    done
-    (( skip )) && return 0
-    case "${verb}" in
-        list|status|get|pause|sweep|find-missing) return 0 ;;
-        help|version|spawn|resume|send-keys|read-pane|hook|serve|kill|expire|make-template|\
-        get-many|list-subagents|decide|get-permission|record-pane-answer|trail-emit|cursor-host|\
-        delete|kill-finished) return 1 ;;
-        *) return 0 ;; # uncertain syntax supplies no reason to skip observation
-    esac
+    return 0
 }
 
 # Fork only: no registration acknowledgement, interpreter startup or death

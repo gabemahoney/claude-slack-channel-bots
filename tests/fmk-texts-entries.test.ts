@@ -129,6 +129,40 @@ const REPO_ROOT = join(import.meta.dir, '..')
 const SRC_DIR = join(REPO_ROOT, 'src')
 const PRINTER_PATH = join(REPO_ROOT, 'tests', 'integration', 'fixtures', 'fmk-texts.ts')
 
+test('covered rename resolves its case once and both actual printer call shapes accept it', async () => {
+  const source = ts.createSourceFile('printer.ts', readFileSync(PRINTER_PATH, 'utf8'), ts.ScriptTarget.Latest, true)
+  const names = ['expectArguments', 'packageExport', 'packageFunction', 'packageString', 'builtString', 'latchStrings',
+    'latchCaseArgument', 'recoveryReasonArgument', 'RECOVERY_REASON_EXPORTS', 'ROW_READS_REASON', 'POSTED_WORDS', 'latchClearedLine', 'latchRecheckRoundLine']
+  const selected = source.statements.filter(s => ts.isFunctionDeclaration(s) ? names.includes(s.name?.text ?? '') :
+    ts.isVariableStatement(s) && s.declarationList.declarations.some(d => names.includes(d.name.getText(source))))
+  const js = ts.transpileModule(selected.map(s => s.getText(source)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+  const fail = (...args: unknown[]) => { throw new Error(args.join(' ')) }
+  const entries = new Function('usageFail', 'fail', 'PRINTER_FAIL_EXIT', js + '; return {latchClearedLine,latchRecheckRoundLine}')(fail, fail, 1)
+  const context = { importPackageModule: async (name: string) => name === 'conflict-latch.ts' ? conflictLatch : personaIdentity }
+  const home = mkdtempSync(join(process.env.HOME!, 'case-call-shapes-'))
+  try {
+    const shell = readFileSync(join(REPO_ROOT, 'tests/integration/lib/covered-regressions.sh'), 'utf8').split('\n')
+      .filter(line => /^\s*(own_case|clear_head|round_line)="\$\(bun /.test(line)).join('\n')
+    const run = spawnSync('bash', ['-c', `set -euo pipefail
+SCENARIO_FIXTURES=fixtures; COV_KEY=own; COV_NAME=own; COV_NATIVE_SESSION=native
+bun() { printf '%s\\0' "$@" >> "$HOME/calls"; printf '\\0' >> "$HOME/calls"; if [[ "$2" == LATCH_CASE_OWN_ID ]]; then printf '%s' '${conflictLatch.LATCH_CASE_OWN_ID}'; else printf built; fi; }
+${shell}`], { encoding: 'utf8', env: hostSafeChildEnv(home, { tools: ['bash'] }) })
+    expect(run.status).toBe(0); expect(run.stderr).toBe('')
+    const calls = readFileSync(join(home, 'calls'), 'utf8').split('\0\0').filter(Boolean).map(c => c.split('\0').slice(1))
+    expect(calls).toHaveLength(3)
+    expect(calls[0]).toEqual(['LATCH_CASE_OWN_ID'])
+    expect(calls[1]).toEqual(['latchClearedLine', 'own', conflictLatch.LATCH_CASE_OWN_ID, 'native', 'posted', 'LATCH_RECOVERY_REASON_ROW_GONE'])
+    expect(calls[2]).toEqual(['latchRecheckRoundLine', 'own', conflictLatch.LATCH_CASE_OWN_ID, 'STEP', 'CALL', 'ANSWER'])
+    for (const call of calls.slice(1)) {
+      const entry = entries[call[0]!]
+      const result = await entry.print(call.slice(1), context)
+      expect(typeof result).toBe('string'); expect(result.length).toBeGreaterThan(0)
+      assertNoLeak(result)
+      await expect(entry.print(call.slice(1).map((v: string) => v === conflictLatch.LATCH_CASE_OWN_ID ? 'LATCH_CASE_OWN_ID' : v), context)).rejects.toThrow('not a latch case')
+    }
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
 describe('test-29 Channel Stamp printer', () => {
   // Execute only these declarations, never the image-only printer entry
   // point. Read bytes from memory; use the real authority parser and the
@@ -2678,3 +2712,38 @@ test('shared covered receipts require AD request identity plus the worker take-i
     assert.equal(await receiptPath(), 'stub:submitted')
   } finally { await q.stop() }
 }, true))
+
+
+// The /tests image tree has no native client installation. Metadata printing
+// must not execute the host-oriented versions helper or load its imports.
+test.each(['valid', 'missing', 'expression', 'malformed', 'duplicate'])('historical release printer with no /tests node_modules: %s', async mode => {
+  const root = mkdtempSync(join(process.env.HOME!, 'historical-release-layout-'))
+  const fixtureDir = join(root, 'tests/integration/fixtures'), helperDir = join(root, 'tests/test-helpers')
+  mkdirSync(fixtureDir, { recursive: true }); mkdirSync(helperDir, { recursive: true })
+  const source = readFileSync(PRINTER_PATH, 'utf8')
+  const ast = ts.createSourceFile('printer.ts', source, ts.ScriptTarget.Latest, true)
+  const body = ast.statements.filter(n => ts.isImportDeclaration(n) || ts.isFunctionDeclaration(n) || ts.isVariableStatement(n) ||
+    ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n) || ts.isClassDeclaration(n)).map(n => n.getText(ast)).join('\n')
+    .replace('process.exit(code)', 'throw new Error(reason)')
+  const original = readFileSync(join(REPO_ROOT, 'tests/test-helpers/agent-director-versions.ts'), 'utf8')
+  const line = original.match(/^export const CI_AD_RUNTIME_COMMIT = .+$/m)![0]
+  const literal = line.match(/'([^']+)'/)![1]!
+  let versions = original
+  if (mode === 'missing') versions = versions.replace(line, '')
+  if (mode === 'expression') versions = versions.replace(line, `export const CI_AD_RUNTIME_COMMIT = String('${literal}')`)
+  if (mode === 'malformed') versions = versions.replace(line, "export const CI_AD_RUNTIME_COMMIT = 'invalid'")
+  if (mode === 'duplicate') versions += '\n' + line + '\n'
+  writeFileSync(join(helperDir, 'agent-director-versions.ts'), versions)
+  const file = join(fixtureDir, 'printer.ts')
+  writeFileSync(file, body + '\nexport { entryValue };\n')
+  try {
+    expect(existsSync(join(root, 'node_modules'))).toBe(false)
+    const printer = await import(file)
+    if (mode === 'valid') {
+      const actual = JSON.parse(await printer.entryValue('preAgentDeliveryRelease', []))
+      const value = (name: string) => original.match(new RegExp(`^export const ${name} = '([^']+)'$`, 'm'))![1]
+      expect(actual).toEqual({ version: value('PRE_AGENT_DELIVERY_AD_VERSION'), commit: value('CI_AD_RUNTIME_COMMIT'),
+        binary_sha256: value('CI_AD_BINARY_SHA256'), admin_sha256: value('CI_AD_ADMIN_SHA256'), installer_sha256: value('CI_AD_INSTALLER_SHA256') })
+    } else await expect(printer.entryValue('preAgentDeliveryRelease', [])).rejects.toThrow('historical release metadata CI_AD_RUNTIME_COMMIT')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})

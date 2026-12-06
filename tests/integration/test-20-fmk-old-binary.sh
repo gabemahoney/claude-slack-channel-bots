@@ -258,6 +258,8 @@ TEXTS="${SCENARIO_FIXTURES}/fmk-texts.ts"
 # ---------------------------------------------------------------------------
 
 FLOOR="$(bun "${TEXTS}" PHASE1_FLOOR_VERSION)" || fail "setup: fmk-texts PHASE1_FLOOR_VERSION"
+DELIVERY_FLOOR="$(bun "${TEXTS}" AGENT_DELIVERY_FLOOR_VERSION)" || fail 'setup: Agent Delivery floor'
+DELIVERY_FLOOR_LABEL="$(bun "${TEXTS}" AD_BELOW_AGENT_DELIVERY_FLOOR)" || fail 'setup: Agent Delivery floor label'
 FLOOR_LABEL="$(bun "${TEXTS}" AD_BELOW_PHASE1_FLOOR)" || fail "setup: fmk-texts AD_BELOW_PHASE1_FLOOR"
 TOO_OLD_LABEL="$(bun "${TEXTS}" AD_SYSTEM_INSTALL_TOO_OLD)" || fail "setup: fmk-texts AD_SYSTEM_INSTALL_TOO_OLD"
 CLIENT_MINIMUM="$(bun "${TEXTS}" AD_CLIENT_MINIMUM)" || fail "setup: fmk-texts AD_CLIENT_MINIMUM"
@@ -294,7 +296,7 @@ RECHECK_WAIT_S=$(( RECHECK_S + EXIT_ALLOWANCE_S ))
 # A floor prerelease is below the native client minimum. The next patch
 # prerelease passes both checks while remaining a distinct version for the
 # version-change and ErrInvalidFlags-hold checks.
-IFS=. read -r floor_major floor_minor floor_patch <<< "${FLOOR}"
+IFS=. read -r floor_major floor_minor floor_patch <<< "${DELIVERY_FLOOR}"
 PASSING_VERSION="${floor_major}.${floor_minor}.$(( 10#${floor_patch} + 1 ))-rc.1"
 
 # Scenario 23's development builds: a `make` build without a version stamp
@@ -703,6 +705,7 @@ expect_refused_start() {
             [[ "${CALL_VERB}" != "${verb}" ]] || fail "${step}: the refused start made a ${verb} call: ${line}"
         done
         [[ "${CALL_VERB}" != version ]] || versions=$(( versions + 1 ))
+        [[ "${CALL_VERB}" == version ]] || fail "${step}: refused start made a non-version call"
     done
     (( versions >= 1 )) || fail "${step}: the refused start made no version probe through the shim"
     echo "${TEST_NAME}: ${step}: the refused start's agent-director calls: ${#calls[@]} (${versions} version)"
@@ -791,6 +794,111 @@ jq -n --arg name "${P_NAME}" --arg creds "${CREDS_DIR}/p.json" --arg work "${P_W
     }' | write_config
 
 echo "${TEST_NAME}: floor ${FLOOR}, release ${REL_VERSION}, passing wrapper ${PASSING_VERSION}, re-check every ${RECHECK_S}s, ErrInvalidFlags class ${INVALID_FLAGS_CLASS}"
+
+t20_asset_failure() {
+    printf 'historical-assets: stage=%s asset=%s\n' "$1" "${2:-metadata}" >&2
+}
+
+t20_keep_historical_failure() {
+    require_ci_image t20_keep_historical_failure
+    require_scenario_home t20_keep_historical_failure
+    local source="${SCENARIO_ROOT}/pre-delivery-release" output=/test-results/test-20-historical-assets file
+    [[ -d "${source}" ]] || return 0
+    stat -Lc '%a %U %F %n' /opt/cscb-kit /opt/cscb-kit/historical-ad /opt/cscb-kit/historical-ad/v* \
+        /opt/cscb-kit/historical-ad/v*/* "${source}" "${source}/release.json" \
+        > "${source}/path-modes.out" 2> "${source}/path-modes.err" || true
+    [[ "$(count_token_like "${source}/release.json" "${source}/path-modes.out" "${source}/path-modes.err")" == 0 ]] \
+        || fail 'historical asset diagnostics failed leak check'
+    mkdir -p "${output}"
+    for file in release.json path-modes.out path-modes.err; do
+        [[ ! -f "${source}/${file}" ]] || cp -- "${source}/${file}" "${output}/${file}"
+    done
+}
+on_failure t20_keep_historical_failure
+
+# Both acquisition routes use the immutable record printed from the repo pins.
+t20_historical_assets() {
+    require_ci_image t20_historical_assets
+    require_scenario_home t20_historical_assets
+    local record="$1" target="$2" kit_root="${3:-/opt/cscb-kit/historical-ad}" version asset field expected actual url
+    [[ "${target}" == "${SCENARIO_ROOT}/"* && -d "${target}" ]] || { t20_asset_failure target-directory; return 1; }
+    version="$(jq -er '.version|select(test("^[0-9]+[.][0-9]+[.][0-9]+$"))' "${record}")" || { t20_asset_failure release-version "${asset:-metadata}"; return 1; }
+    local kit="${kit_root}/v${version}"
+    for asset in agent-director-linux-amd64 agent-director-admin-linux-amd64 install.sh; do
+        case "${asset}" in
+            agent-director-linux-amd64) field=binary_sha256 ;;
+            agent-director-admin-linux-amd64) field=admin_sha256 ;;
+            install.sh) field=installer_sha256 ;;
+        esac
+        expected="$(jq -er --arg field "${field}" '.[$field]|select(test("^[0-9a-f]{64}$"))' "${record}")" || { t20_asset_failure expected-hash "${asset:-metadata}"; return 1; }
+        if [[ -d "${kit}" ]]; then
+            [[ -f "${kit}/${asset}" && ! -L "${kit}/${asset}" ]] || { t20_asset_failure local-file "${asset:-metadata}"; return 1; }
+            cp -- "${kit}/${asset}" "${target}/${asset}" || { t20_asset_failure local-copy "${asset:-metadata}"; return 1; }
+        else
+            url="https://github.com/gabemahoney/agent-director/releases/download/v${version}/${asset}"
+            if [[ "${asset}" == install.sh ]]; then
+                url="https://raw.githubusercontent.com/gabemahoney/agent-director/v${version}/skills/install-agent-director/install.sh"
+            fi
+            curl -fLsS --retry 3 --max-time 120 "${url}" -o "${target}/${asset}" || { t20_asset_failure download "${asset:-metadata}"; return 1; }
+        fi
+        actual="$(sha256sum "${target}/${asset}")" || { t20_asset_failure actual-hash "${asset:-metadata}"; return 1; }
+        [[ "${actual%% *}" == "${expected}" ]] || { t20_asset_failure hash-equality "${asset:-metadata}"; return 1; }
+    done
+    chmod 755 "${target}/agent-director-linux-amd64" "${target}/agent-director-admin-linux-amd64" "${target}/install.sh" || { t20_asset_failure chmod; return 1; }
+}
+
+# Count both worker records: the historical installer can legitimately run
+# `claude mcp get` before the refused start. Missing files mean zero lines.
+t20_worker_count() {
+    local file="${SCENARIO_BIN}/$1"
+    if [[ -f "${file}" ]]; then wc -l < "${file}"; else printf '0\n'; fi
+}
+
+t20_worker_baseline() {
+    T20_LAUNCH_BASELINE="$(t20_worker_count stub-claude-launches.jsonl)"
+    T20_ARGS_BASELINE="$(t20_worker_count stub-claude-launch-args)"
+}
+
+t20_no_new_workers() {
+    [[ "$(t20_worker_count stub-claude-launches.jsonl)" == "${T20_LAUNCH_BASELINE}" \
+        && "$(t20_worker_count stub-claude-launch-args)" == "${T20_ARGS_BASELINE}" ]]
+}
+
+# The real pre-Delivery release gets a fresh HOME/store of its own. Never
+# downgrade the candidate's migrated store. The packed RC client stays put.
+(
+    require_ci_image 'real Agent Delivery floor'
+    require_scenario_home 'real Agent Delivery floor'
+    historical="${SCENARIO_ROOT}/pre-delivery-release"
+    mkdir -p "${historical}" "${SCENARIO_ROOT}/floor-home"
+    bun "${TEXTS}" preAgentDeliveryRelease > "${historical}/release.json"
+    old_version="$(jq -er .version "${historical}/release.json")"
+    t20_historical_assets "${historical}/release.json" "${historical}" \
+        || fail 'historical AD assets missing or immutable hash mismatch'
+    export HOME="${SCENARIO_ROOT}/floor-home"
+    _scenario_ad_contract release
+    SCENARIO_RELEASE_BIN="${historical}/agent-director-linux-amd64"
+    SCENARIO_RELEASE_ADMIN="${historical}/agent-director-admin-linux-amd64"
+    SCENARIO_RELEASE_INSTALL_SH="${historical}/install.sh"
+    SCENARIO_RELEASE_RECORD="${historical}/release.json"
+    install_ad_release 'real pre-Delivery release in fresh HOME'
+    PATH="${SCENARIO_AD_ROOT}/bin:${PATH}"
+    export PATH
+    hash -r
+    old_path="$(realpath -e "${SCENARIO_AD_BIN}")"
+    message="$(bun "${TEXTS}" buildBelowAgentDeliveryFloorMessage "${old_version}" "${old_path}" startup)"
+    same="$(floor_entries "${message}" "${DELIVERY_FLOOR_LABEL}")"
+    any="$(floor_entries_any "${DELIVERY_FLOOR_LABEL}")"
+    t20_worker_baseline
+    begin_refused_start
+    run_start --live
+    expect_refused_start 'actual pre-Delivery binary'
+    expect_one_floor_entry 'actual pre-Delivery binary' "${message}" "${same}" "${any}" "${DELIVERY_FLOOR_LABEL}"
+    t20_no_new_workers || fail 'floor refusal created a worker or launch-args record'
+    echo "recorded: actual ${old_version} refused by Agent Delivery floor ${DELIVERY_FLOOR}; version probes only, no worker/session/Slack service"
+)
+check_ad_runtime "${SCENARIO_AD_BIN}.real" "${SCENARIO_INSTALLED_AD_RECORD}" 'candidate retained after historical floor leg' \
+    || fail 'candidate runtime was not restored'
 
 # ---------------------------------------------------------------------------
 # 8a: a start on 0.10.0 is refused
@@ -1135,6 +1243,7 @@ swap_ad_binary release "23c: the release back behind the shim"
 # Closing assertions
 # ---------------------------------------------------------------------------
 
+assert_paired_boot_templates
 assert_no_server_tmux
 assert_no_cscb_include_finished
 assert_no_cscb_delete

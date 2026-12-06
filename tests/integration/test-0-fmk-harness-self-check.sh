@@ -767,7 +767,7 @@ hold_row() {
     local step="$1" id="$2" dir argv=() i launch
     dir="$(make_workdir "$3")"
     stub_mode "${dir}" "${STUB_MODE_SILENT}"
-    ad_capture spawn --agent claude --cwd "${dir}" --instance-id "${id}" --tmux-session-name "${id}" --no-pre-trust
+    ad_capture spawn "${SCENARIO_CLAUDE_DELIVERY_ARGS[@]}" --agent claude --cwd "${dir}" --instance-id "${id}" --tmux-session-name "${id}" --no-pre-trust
     if (( AD_RC != 0 )); then
         sed 's/^/  | /' "${AD_OUT}" "${AD_ERR}" >&2
         fail "${step}: harness spawn of ${id} exited ${AD_RC}"
@@ -1051,7 +1051,7 @@ leg_tmux_and_store() {
     local step="tmux and store" work row_socket info sock_path store_id got
     work="$(make_workdir self-check)"
     stub_mode "${work}" "${STUB_MODE_AT_ONCE}"
-    ad_capture spawn --agent claude --cwd "${work}" --instance-id "${T0_ROW_ID}" \
+    ad_capture spawn "${SCENARIO_CLAUDE_DELIVERY_ARGS[@]}" --agent claude --cwd "${work}" --instance-id "${T0_ROW_ID}" \
         --tmux-session-name "${T0_SESSION}" --no-pre-trust --label "t0=spawned"
     if (( AD_RC != 0 )); then
         sed 's/^/  | /' "${AD_OUT}" "${AD_ERR}" >&2
@@ -1119,7 +1119,7 @@ leg_reinstall() {
     [[ "${store_id}" == "${T0_STORE_ID}" ]] || fail "${step}: the store id changed from ${T0_STORE_ID} to ${store_id}"
     nested_expect_row "${T0_ROW_ID}" "${T0_SESSION}" '{"t0":"edited"}' "${terminal_state}"
     # Later shim checks need a live fixture again; create it after reinstall.
-    ad_capture spawn --agent claude --cwd "${work}" --instance-id "${T0_ROW_ID}" \
+    ad_capture spawn "${SCENARIO_CLAUDE_DELIVERY_ARGS[@]}" --agent claude --cwd "${work}" --instance-id "${T0_ROW_ID}" \
         --tmux-session-name "${T0_SESSION}" --no-pre-trust --reuse-finished --label "t0=edited"
     (( AD_RC == 0 )) || fail "${step}: fixture respawn failed: $(head -c 300 "${AD_ERR}")"
     nested_expect_row "${T0_ROW_ID}" "${T0_SESSION}" '{"t0":"edited"}'
@@ -1510,7 +1510,7 @@ leg_fail_create() {
 
     # A real agent-director spawn --agent claude with the shim first on its PATH.
     work="$(make_workdir fail-create)"
-    PATH="${SCENARIO_TMUX_SHIM_BIN}:${PATH}" ad_capture spawn --agent claude --cwd "${work}" --instance-id "${id}" \
+    PATH="${SCENARIO_TMUX_SHIM_BIN}:${PATH}" ad_capture spawn "${SCENARIO_CLAUDE_DELIVERY_ARGS[@]}" --agent claude --cwd "${work}" --instance-id "${id}" \
         --tmux-session-name "${id}" --no-pre-trust
     expect_ad_error "${step}: the spawn" ErrTmuxSessionCreate
     read_call "${step}" "$(last_call_line)"
@@ -1530,7 +1530,7 @@ leg_slow_create() {
     tmux_shim_mode slow-create "${SLOW_CREATE_DELAY_S}"
     before="$(line_count "${SCENARIO_TMUX_SHIM_LOG}")"
     work="$(make_workdir slow-create)"
-    PATH="${SCENARIO_TMUX_SHIM_BIN}:${PATH}" ad_capture spawn --agent claude --cwd "${work}" --instance-id "${id}" \
+    PATH="${SCENARIO_TMUX_SHIM_BIN}:${PATH}" ad_capture spawn "${SCENARIO_CLAUDE_DELIVERY_ARGS[@]}" --agent claude --cwd "${work}" --instance-id "${id}" \
         --tmux-session-name "${id}" --no-pre-trust
     info="$("${SCENARIO_REAL_TMUX}" display-message -p -t "${id}" '#{@ad_owner}|#{@ad_pane}' 2> /dev/null || true)"
     t_read="${EPOCHREALTIME/,/.}"
@@ -3040,7 +3040,7 @@ spawn_at_once() {
     local step="$1" id="$2" dir
     dir="$(make_workdir "${id}")"
     stub_mode "${dir}" "${STUB_MODE_AT_ONCE}"
-    ad_capture spawn --agent claude --cwd "${dir}" --instance-id "${id}" --tmux-session-name "${id}" --no-pre-trust
+    ad_capture spawn "${SCENARIO_CLAUDE_DELIVERY_ARGS[@]}" --agent claude --cwd "${dir}" --instance-id "${id}" --tmux-session-name "${id}" --no-pre-trust
     if (( AD_RC != 0 )); then
         sed 's/^/  | /' "${AD_OUT}" "${AD_ERR}" >&2
         fail "${step}: harness spawn of ${id} exited ${AD_RC}"
@@ -3862,7 +3862,7 @@ class Cases:
         self.shim.chmod(0o700)
         (directory / 'agent-director.real').symlink_to('/usr/bin/python3')
         (directory / 'input').write_bytes(INPUT)
-        for verb in ('list', 'status', 'get', 'pause', 'sweep', 'find-missing', 'version', 'send-keys'):
+        for verb in ('list', 'status', 'get', 'pause', 'sweep', 'find-missing', 'version', 'send-keys', 'resume', 'spawn', 'read-pane', 'get-many'):
             (directory / verb).write_text(TARGET)
 
     def pipe(self):
@@ -4061,15 +4061,16 @@ with cases('removed-before-open') as group:
     # cleanup below waits for the observer, so a late mkdir/open cannot hide.
 assert not (root / 'removed-before-open').exists(), 'late observer recreated removed root'
 
-with cases('not-admitted') as group:
-    for verb in ('version', 'send-keys'):
+with cases('input-and-reconnect') as group:
+    for verb in ('version', 'send-keys', 'resume', 'spawn', 'read-pane', 'get-many'):
         case = group.launch(verb)
         group.ready(case)
         group.streams(case)
-        children = pathlib.Path(f'/proc/{case.process.pid}/task/{case.process.pid}/children').read_text()
-        assert not children.strip() and not ends(group.directory), 'non-admitted verb launched observer'
-        group.release(case, 0)
-    assert not (group.directory / 'agent-director-shim.log.ends').exists(), 'non-admitted verb created sidecar'
+        observer(case)
+        assert not any(row[3] == str(case.process.pid) for row in ends(group.directory)), 'live input/reconnect call gained an end'
+        lower = group.release(case, 0)
+        paired(case, lower)
+    assert len(ends(group.directory)) == len(calls(group.directory)) == 6, 'input/reconnect calls lack exact completion pairs'
 
 # Exercise the same cleanup on an intentional assertion failure with a live,
 # stopped observer. The failure must propagate and every child must be reaped.

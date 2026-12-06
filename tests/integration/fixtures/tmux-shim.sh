@@ -32,7 +32,7 @@
 #                         `<mode>` or `<mode> <delay-s>`, written by
 #                         scenario.sh's `tmux_shim_mode` (atomically). No file
 #                         reads as `log`. An unreadable file or an unknown mode
-#                         runs nothing and exits 70. For `fail-kill` only,
+#                         runs nothing and exits 70. For `fail-kill` and `slow-create`,
 #                         the lines after the first, when there are any, are
 #                         its target list, one target per line (see
 #                         "fail-kill's target list"); a list with any other
@@ -62,6 +62,8 @@
 #                 agent-director's default create_timeout_ms of 5000) and
 #                 exits with tmux's status; every other call runs the real
 #                 tmux.
+#                 With a target list, delay only a new-session whose -s
+#                 names that exact session; predecessor launches run normally.
 #   wedge         every call waits <delay-s> (default 60, longer than every
 #                 call timeout at agent-director's defaults), then prints one
 #                 line to standard error and exits 1, having run no tmux.
@@ -167,8 +169,8 @@ targets=()
 for t in ${target_lines[@]+"${target_lines[@]}"}; do
     [[ -n "${t}" ]] && targets+=("${t}")
 done
-if (( ${#targets[@]} > 0 )) && [[ "${mode}" != fail-kill ]]; then
-    printf 'tmux-shim: the mode file %s lists targets for mode %q; only fail-kill takes them; tmux was not run\n' "${mode_file}" "${mode}" >&2
+if (( ${#targets[@]} > 0 )) && [[ "${mode}" != fail-kill && "${mode}" != slow-create ]]; then
+    printf 'tmux-shim: the mode file %s lists targets for mode %q; only fail-kill and slow-create take them; tmux was not run\n' "${mode_file}" "${mode}" >&2
     exit 70
 fi
 case "${mode}" in
@@ -359,6 +361,46 @@ kill_aimed_at_listed() {
     return 1
 }
 
+# Match the session named by a new-session command, never labels or the
+# shell-command operand. Global options and command boundaries were parsed
+# above. A target list narrows slow-create; no list retains its old behavior.
+new_session_is_listed() {
+    local i word name="" new=0 want=0 flags=0 ends letters x
+    for (( i = cmd_start; i < n; i++ )); do
+        word="${args[i]}"; ends=0
+        if [[ "${word}" == *';' && "${word}" != *'\;' ]]; then ends=1; word="${word%;}"; fi
+        if [[ -z "${name}" && -n "${word}" ]]; then
+            name="${word}"; new=0; want=0; flags=0
+            is_command "${name}" new-session new 5 && new=1
+        elif (( new )); then
+            if (( want )); then
+                is_listed "${word}" && return 0
+                want=0
+            elif (( ! flags )); then
+                if [[ "${word}" == -- ]]; then flags=1
+                elif [[ "${word}" == -?* ]]; then
+                    letters="${word:1}"
+                    for (( x = 0; x < ${#letters}; x++ )); do
+                        case "${letters:x:1}" in
+                            s)
+                                if (( x + 1 < ${#letters} )); then is_listed "${letters:x+1}" && return 0
+                                else want=1; fi
+                                break ;;
+                            c|e|f|F|n|t|x|y)
+                                # This option consumes the remainder or next
+                                # word; it cannot hide a session-name option.
+                                (( x + 1 < ${#letters} )) || i=$(( i + 1 ))
+                                break ;;
+                        esac
+                    done
+                else flags=1; fi
+            fi
+        fi
+        (( ends )) && name=""
+    done
+    return 1
+}
+
 # ---------------------------------------------------------------------------
 # Act.
 # ---------------------------------------------------------------------------
@@ -382,7 +424,7 @@ case "${mode}" in
         fi
         ;;
     slow-create)
-        if (( has_new_session )); then
+        if (( has_new_session )) && { (( ${#targets[@]} == 0 )) || new_session_is_listed; }; then
             status=0
             ( exec -a "$0" "${real}" "$@" ) || status=$?
             wait_delay

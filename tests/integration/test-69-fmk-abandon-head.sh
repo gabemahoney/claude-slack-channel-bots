@@ -31,7 +31,7 @@ printf '{"bot_token":"%s","app_token":"%s"}\n' \
     "$(fake_token bot "${LABEL}")" "$(fake_token app "${LABEL}")" | write_file "${CREDS}" 600
 jq -n --arg name "${NAME}" --arg creds "${CREDS}" --arg work "${WORK}" --arg cfg "${HOME}/.claude" \
     --arg source "${SOURCE}" --arg dest "${DESTINATION}" --argjson port "${SCENARIO_PORT}" \
-    '{personas:[{name:$name,agent_delivery:"busy_send",credentials_file:$creds,working_directory:$work,claude_config_dir:$cfg,
+    '{personas:[{name:$name,agent_delivery:"typed",credentials_file:$creds,working_directory:$work,claude_config_dir:$cfg,
       channels:[{id:$source,delivery:"all"},{id:$dest,delivery:"all"}],permission_prompts:$dest}],
       bind:"127.0.0.1",port:$port,health_check_interval:0,exit_timeout:5}' | write_config
 
@@ -197,4 +197,9 @@ expect_count "$(matcher "[slack] ${ABANDONED}: persona=${REF}")" 2 'exactly two 
 assert_no_server_tmux
 assert_no_cscb_include_finished
 assert_no_cscb_delete
+# A separate covered counterpart follows every unchanged Typed oracle.
+# shellcheck source=lib/covered-regressions.sh
+source "$(dirname "$0")/lib/covered-regressions.sh"
+run_covered_regression abandon
+
 echo "PASS: ${TEST_NAME}"

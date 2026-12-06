@@ -48,12 +48,20 @@ fi
 SETTINGS_JSON=""
 RESUME_SID=""
 MCP_CONFIG=""
+NATIVE_SESSION_ID=""
+NATIVE_DEBUG_FILE=""
 prev=""
 for arg in "$@"; do
     case "${prev}" in
         --settings)   SETTINGS_JSON="${arg}" ;;
         --resume)     RESUME_SID="${arg}" ;;
         --mcp-config) MCP_CONFIG="${arg}" ;;
+        --session-id) NATIVE_SESSION_ID="${arg}" ;;
+        --debug-file) NATIVE_DEBUG_FILE="${arg}" ;;
+    esac
+    case "${arg}" in
+        --session-id=*) NATIVE_SESSION_ID="${arg#*=}" ;;
+        --debug-file=*) NATIVE_DEBUG_FILE="${arg#*=}" ;;
     esac
     prev="${arg}"
 done
@@ -63,7 +71,7 @@ done
 # reuse the id agent-director passed. Claude Code stores transcripts at
 # ~/.claude/projects/<cwd-with-slashes-and-dots-as-dashes>/<session_id>.jsonl.
 # ---------------------------------------------------------------------------
-SESSION_ID="${RESUME_SID}"
+SESSION_ID="${RESUME_SID:-${NATIVE_SESSION_ID}}"
 if [[ -z "${SESSION_ID}" ]]; then
     SESSION_ID="$(cat /proc/sys/kernel/random/uuid 2>/dev/null \
         || python3 -c 'import uuid;print(uuid.uuid4())' 2>/dev/null \
@@ -73,6 +81,10 @@ fi
 REALCWD="$(pwd -P)"
 PROJ_KEY="$(printf '%s' "${REALCWD}" | sed 's#[/._]#-#g')"
 PROJ_DIR="${HOME}/.claude/projects/${PROJ_KEY}"
+if [[ -n "${NATIVE_SESSION_ID}" || -n "${NATIVE_DEBUG_FILE}" ]]; then
+    PROJ_KEY="$(printf '%s' "${REALCWD}" | sed 's/[^A-Za-z0-9-]/-/g')"
+    PROJ_DIR="${CLAUDE_CONFIG_DIR:-${HOME}/.claude}/projects/${PROJ_KEY}"
+fi
 TRANSCRIPT="${PROJ_DIR}/${SESSION_ID}.jsonl"
 
 ensure_transcript() {
@@ -336,11 +348,39 @@ fire_session_start() {
     CAPTURE_START=0
 }
 
+# Test 24 opts in to passive metadata only. No raw input, settings, hook argv
+# or environment values are recorded; a missed/contended record stays unknown.
+stub_lifecycle_record() {
+    [[ -n "${STUB_DIR:-}" ]] || return 0
+    [[ -f "${STUB_DIR}/stub-claude-lifecycle-diagnostics" && ! -L "${STUB_DIR}/stub-claude-lifecycle-diagnostics" ]] || return 0
+    local event="$1" input_hash="" input_bytes=0 session_hash identity record file="${STUB_DIR}/stub-claude-lifecycle.jsonl"
+    [[ ! -L "${file}" && ( ! -e "${file}" || -f "${file}" ) ]] || return 0
+    identity="${AGENT_DIRECTOR_INSTANCE_ID:-}"
+    [[ "${identity}" =~ ^cscb_[a-zA-Z0-9_]{1,100}$ ]] || identity=unavailable
+    session_hash="$(printf '%s' "${SESSION_ID}" | sha256sum)" || return 0
+    session_hash="${session_hash%% *}"
+    if (( $# > 1 )); then
+        input_hash="$(printf '%s' "$2" | sha256sum)" || return 0
+        input_hash="${input_hash%% *}"
+        local LC_ALL=C
+        input_bytes=${#2}
+    fi
+    record="$(jq -nc --arg event "${event}" --arg id "${identity}" --arg session_hash "${session_hash}" \
+        --arg input_hash "${input_hash}" --argjson bytes "${input_bytes}" --argjson pid "$$" --arg at "${EPOCHREALTIME}" \
+        '{event:$event,instance_id:$id,pid:$pid,session_hash:$session_hash,at:$at,input_sha256:$input_hash,input_bytes:$bytes}')" || return 0
+    { /usr/bin/flock -n -x 9 && python3 -I -c 'import os,sys
+if os.fstat(9).st_size <= 65280: os.write(9,sys.argv[1].encode("ascii")+b"\n")' "${record}"; } \
+        9>> "${file}" 2>/dev/null || true
+    return 0
+}
+
 fire_session_end() {
     if (( ${#END_HOOKS[@]} > 0 )); then
+        stub_lifecycle_record session-end-dispatched
         printf '{"hook_event_name":"SessionEnd","session_id":"%s","cwd":"%s","transcript_path":"%s","reason":"exit"}\n' \
             "${SESSION_ID}" "${REALCWD}" "${TRANSCRIPT}" > "${HOOK_FILE}" \
             && fire_hooks "${END_HOOKS[@]}"
+        stub_lifecycle_record session-end-returned
         rm -f "${HOOK_FILE}"
     fi
 }
@@ -400,6 +440,24 @@ display_controls() {
                 mv -f -- "${DISPLAY_CURSOR}.$$" "${DISPLAY_CURSOR}" || stub_self_exit cursor 1
         fi
         case "${command}" in
+            working)
+                # A registered-hook state fixture, not native input or a
+                # receipt. Used by the legacy normalization-only consumer.
+                DISPLAY_STOP_DUE=1
+                display_payload UserPromptSubmit
+                fire_hooks "${PROMPT_HOOKS[@]}"
+                display_record "${command}" UserPromptSubmit
+                ;;
+            term-resistant)
+                # Explicit owned shutdown fault. Publish only after TERM is
+                # ignored; no STOP/CONT assumption or AD response substitute.
+                trap '' TERM
+                display_record "${command}" none
+                ;;
+            term-normal)
+                trap - TERM
+                display_record "${command}" none
+                ;;
             subagent)
                 DISPLAY_AGENT_ID="fixture-background-subagent"
                 display_record "${command}" none
@@ -718,6 +776,16 @@ trap 'close_key_reader; close_mcp_session; rm -f "${HOOK_FILE}" "${STATUS_OUT}" 
 
 REPORTED=0
 AWAITING_ENTER=0
+INPUT_LOOP_READY=0
+NATIVE_READY_WRITTEN=0
+# AD observes this debug marker before typing native input. Publish it only
+# after report-in and read-loop initialization; manual-start remains gated.
+stub_native_ready() {
+    [[ -n "${NATIVE_DEBUG_FILE}" ]] || return 0
+    (( REPORTED && INPUT_LOOP_READY && ! NATIVE_READY_WRITTEN )) || return 0
+    printf '%s\n' 'Terminal capabilities: stub composer ready' >> "${NATIVE_DEBUG_FILE}" || exit 1
+    NATIVE_READY_WRITTEN=1
+}
 # While the report-in delay runs: when SessionStart is due, in milliseconds
 # since the epoch; 0 otherwise.
 REPORT_DUE_MS=0
@@ -729,6 +797,7 @@ report_in() {
     draw_composer
     open_mcp_session
     start_refire
+    stub_native_ready
 }
 
 # Read raw keys so literal LF belongs to a message and CR alone submits it.
@@ -877,6 +946,7 @@ take_in() {
 # handle_line <line>: the complete submitted composer (literal LFs retained).
 handle_line() {
     local line="$1"
+    stub_lifecycle_record input-consumed "${line}"
     take_in "${line}"
     if (( AWAITING_ENTER )); then
         clear_manual_start
@@ -1017,9 +1087,9 @@ poll_wakes() {
 }
 
 # Read loop. While report-in is delayed, each read waits until SessionStart
-# is due. While the re-fire
-# runs, each read waits at most until the next tick. A timeout cannot discard
-# a partially typed message: each completed key is already in the composer.
+# is due. While re-fire runs, each read waits at most until the next tick.
+# Bash may store a key and still return a timeout status. The shared
+# post-read path handles that key once before returning to the timing loop.
 handle_key() {
     case "$1" in
         $'\r')
@@ -1044,12 +1114,26 @@ handle_key() {
     return 0
 }
 
+stub_handle_read() {
+    local status="$1" value="$2"
+    if (( status == 0 || status > 128 )) && [[ -n "${value}" ]]; then
+        handle_key "${value}"
+        if [[ -f "${INPUT_CONSUMED_RECORD}" ]]; then
+            printf 'consumed\n' >> "${INPUT_CONSUMED_RECORD}"
+        fi
+    fi
+    # A timeout always returns to timing logic, with or without a key.
+    (( status == 0 || status > 128 ))
+}
+
 # The direct-composer self-check opts in by creating this per-process file
 # before sending input. A fixed record after each handled key provides a
 # consumption barrier without exposing message contents or reading the TUI.
 INPUT_CONSUMED_RECORD="${STUB_DIR}/stub-claude-input-consumed.$$"
+INPUT_LOOP_READY=1
+stub_native_ready
 while :; do
-    if (( COVERED && REPORTED )); then poll_wakes; fi
+    if (( COVERED && REPORTED )); then display_controls; poll_wakes; fi
     key=""
     if (( REPORT_DUE_MS > 0 )); then
         now_ms
@@ -1063,9 +1147,6 @@ while :; do
         printf -v wait_s '%d.%03d' $(( wait_ms / 1000 )) $(( wait_ms % 1000 ))
         IFS= read -r -N 1 -t "${wait_s}" key
         rc=$?
-        if (( rc > 128 )); then
-            continue
-        fi
     elif (( REFIRE_ON )); then
         now_ms
         wait_ms=$(( NEXT_TICK_MS - NOW_MS ))
@@ -1079,28 +1160,20 @@ while :; do
         printf -v wait_s '%d.%03d' $(( wait_ms / 1000 )) $(( wait_ms % 1000 ))
         IFS= read -r -N 1 -t "${wait_s}" key
         rc=$?
-        if (( rc > 128 )); then
-            continue
-        fi
     elif [[ "${MODE}" == "${MODE_DISPLAYED_STATES}" ]]; then
-        display_controls
+        (( COVERED )) || display_controls
         IFS= read -r -N 1 -t 0.1 key
         rc=$?
-        (( rc > 128 )) && continue
     elif (( COVERED )); then
         IFS= read -r -N 1 -t 0.1 key
         rc=$?
-        (( rc > 128 )) && continue
     else
         IFS= read -r -N 1 key
         rc=$?
     fi
-    # stdin closed (tmux pane killed): exit.
-    (( rc == 0 )) || break
-    handle_key "${key}"
-    if [[ -f "${INPUT_CONSUMED_RECORD}" ]]; then
-        printf 'consumed\n' >> "${INPUT_CONSUMED_RECORD}"
-    fi
+    # Every read, timed or blocking, takes the same lossless path. EOF/error
+    # ends the worker; timeout returns to the existing timing branches.
+    stub_handle_read "${rc}" "${key}" || break
 done
 
 stub_self_exit closed-stdin 0

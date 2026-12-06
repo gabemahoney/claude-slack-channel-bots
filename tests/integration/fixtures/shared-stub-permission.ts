@@ -251,7 +251,7 @@ async function noticeControl(client: NoticeClient, command: string, id: string, 
       // AD owns the launch and refuses any still-held/conflicting session. Any
       // error (including an uncertain create) fails without automatic retry.
       failureFacts.check = 'resume-call'
-      await client.resume({ instance_id: id })
+      await client.resume({ instance_id: id, delivery: 'busy_send' })
     } else {
       // A server start resumes an ended row itself, in the same conversation
       // (bound above). Observe that launch to waiting; never resume it again.

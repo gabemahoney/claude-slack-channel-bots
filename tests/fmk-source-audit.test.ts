@@ -234,7 +234,7 @@ import { adConfigMalformedOnset } from '../src/outage-state.ts'
 import { PANE_READ_GONE, paneReadFailureOf } from '../src/pane-read.ts'
 
 import { AD_TMUX_TABLE } from '../src/ad-settings.ts'
-import { buildSystemInstallTooOldMessage, compareAdVersions, FOUND_BY_RUNTIME_RECHECK, FOUND_BY_STARTUP_CHECK, meetsPhase1Floor, PHASE1_FLOOR_VERSION } from '../src/ad-version-gate.ts'
+import { AGENT_DELIVERY_FLOOR_VERSION, meetsAgentDeliveryFloor, buildSystemInstallTooOldMessage, compareAdVersions, FOUND_BY_RUNTIME_RECHECK, FOUND_BY_STARTUP_CHECK, meetsPhase1Floor, PHASE1_FLOOR_VERSION } from '../src/ad-version-gate.ts'
 import { PHASE1_ONLY_ERR_NAMES } from '../src/agent-director-errors.ts'
 import { decideLatchRecheckProbe, LATCH_CASE_OWN_ID, latchRecheckRoundLine, RECHECK_VERDICT_CLEARED, recogniseConflictCase } from '../src/conflict-latch.ts'
 import { parseDeliveryTranscriptRecord } from '../src/delivery-receipt.ts'
@@ -2896,7 +2896,7 @@ describe('deliberate pre-0.12 integration contracts', () => {
   const helper = (name: string, source = scenario): string => {
     const match = source.match(new RegExp(`^${name}\\(\\) \\{\n[\\s\\S]*?^\\}`, 'm'))
     expect(match).not.toBeNull()
-    return (name === 'handle_line' ? helper('take_in', source) + '\n' : '') +
+    return (name === 'handle_line' ? helper('stub_lifecycle_record', source) + '\n' + helper('take_in', source) + '\n' : '') +
       (['take_in', 'exit_on_pause'].includes(name) ? helper('stub_self_exit', source) + '\n' : '') + match![0]
   }
   let home: string
@@ -4499,14 +4499,15 @@ printf 'RESULT=%s' "$?"`, ['head'])
     const reinstall = helper('leg_reinstall', selfCheck)
     expect(reinstall).toContain('--no-pre-trust --reuse-finished --label "t0=edited"')
   })
-  test('test-20 passing prerelease meets both native and numeric floors', () => {
+  test('test-20 passing prerelease meets native and both CSCB floors', () => {
     const source = readFileSync(join(import.meta.dir, 'integration/test-20-fmk-old-binary.sh'), 'utf8')
     const assignment = source.match(/^IFS=\. read -r floor_major floor_minor floor_patch[^\n]*\nPASSING_VERSION=[^\n]*/m)
     expect(assignment).not.toBeNull()
-    const passing = shell(`FLOOR='${PHASE1_FLOOR_VERSION}'\n${assignment![0]}\nprintf '%s' "$PASSING_VERSION"`)
+    const passing = shell(`DELIVERY_FLOOR='${AGENT_DELIVERY_FLOOR_VERSION}'\n${assignment![0]}\nprintf '%s' "$PASSING_VERSION"`)
     expect(compareAdVersions(`${PHASE1_FLOOR_VERSION}-rc.1`, CLIENT_MIN_VERSION)).toBe(-1)
     expect(compareAdVersions(passing, CLIENT_MIN_VERSION)).toBe(1)
     expect(meetsPhase1Floor(passing)).toBe(true)
+    expect(meetsAgentDeliveryFloor(passing)).toBe(true)
     for (const leg of ['8a', '8c', '8e']) {
       expect(source).toMatch(new RegExp(`expect_one_floor_entry "${leg}"[^\n]*"\\$\\{TOO_OLD_LABEL\\}"`))
     }
@@ -6660,12 +6661,43 @@ esac`], { encoding: 'utf8', timeout: 1000, env: hostSafeChildEnv(root, { tools: 
 
 // No AD, tmux, MCP or live worker: the fixture's own hook/read-loop bytes run
 // with fake hook executables and an inert refire under a fenced scratch HOME.
+test.each([
+  ['legacy-native-input.ts', "writeFileSync(join(root, 'legacy-native-send-attempted')", "flag: 'wx'"],
+  ['covered-custody-driver.ts', "save('seed-attempt'", 'true)'],
+] as const)('moved native input is one-shot after its exclusive attempt marker: %s', (file, marker, exclusive) => {
+  const source = readFileSync(join(import.meta.dir, 'real-agent', file), 'utf8')
+  const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true)
+  const sends: ts.CallExpression[] = []
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'sendKeys') sends.push(node)
+    ts.forEachChild(node, visit)
+  }
+  visit(sf)
+  expect(sends).toHaveLength(1)
+  const call = sends[0]!, start = source.lastIndexOf(marker, call.getStart(sf))
+  expect(start).toBeGreaterThan(-1)
+  expect(source.slice(start, call.getStart(sf))).toContain(exclusive)
+  for (let parent = call.parent; parent; parent = parent.parent) {
+    expect(ts.isForStatement(parent) || ts.isForOfStatement(parent) || ts.isForInStatement(parent)
+      || ts.isWhileStatement(parent) || ts.isDoStatement(parent)).toBe(false)
+  }
+  expect(source).not.toMatch(/readPane\(|read-pane|guarded.*sendKeys|retry.*sendKeys/)
+})
+
+test('native current custody registers the inherited display settings before preparation', async () => {
+  const { assertCustodyPrepare } = await import('./real-agent/custody-prepare-control.ts')
+  const root = mkdtempSync(join(process.env.HOME!, 'custody-display-audit-'))
+  try {
+    assertCustodyPrepare(readFileSync(join(import.meta.dir, 'real-agent/covered-custody.sh'), 'utf8'), root)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
 describe('stub covered FileChanged transport', () => {
   let root: string
   beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'cscb-covered-stub-')) })
   afterEach(() => { rmSync(root, { recursive: true, force: true }) })
   async function fixture(covered = true, omit?: string, mode = 'at-once', resume?: string, fault?: string,
-    signalControl?: 'idle' | 'hook', wakeGroups = 1) {
+    signalControl?: 'idle' | 'hook', wakeGroups = 1, native?: { equal?: boolean; config?: boolean }) {
     const worker = readFileSync(join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), 'utf8')
     const script = join(root, 'worker.sh')
     // The production status/refire path is deliberately not exercised on host.
@@ -6713,9 +6745,13 @@ esac
     const hooks = Object.fromEntries(['SessionStart', 'SessionEnd', 'UserPromptSubmit', 'Stop', 'PermissionRequest', ...(covered ? ['FileChanged'] : [])]
       .filter(e => e !== omit).map(e => [e, Array.from({ length: e === 'FileChanged' ? wakeGroups : 1 }, (_, i) =>
         ({ hooks: [{ type: 'command', command: '/bin/bash', args: [fake, e, root, String(i + 1)] }] }))]))
-    const child = spawn('/bin/bash', [script, '--settings', JSON.stringify({ hooks }), ...(resume ? ['--resume', resume] : [])], {
+    const sid = '12345678-1234-4234-8234-123456789abc', debug = join(root, 'native-debug.log')
+    const nativeArgs = native ? native.equal ? ['--session-id=' + sid, '--debug-file=' + debug]
+      : ['--session-id', sid, '--debug-file', debug] : []
+    const child = spawn('/bin/bash', [script, '--settings', JSON.stringify({ hooks }), ...(resume ? ['--resume', resume] : []), ...nativeArgs], {
       detached: !!signalControl, // Match the probes' separate session, still signal only this PID.
-      cwd: root, timeout: signalControl ? undefined : 4000, env: hostSafeChildEnv(root, { tools: ['jq', 'cat', 'rm', 'mkdir', 'sed', 'sha256sum', 'date', 'stat', 'mv'] }),
+      cwd: root, timeout: signalControl ? undefined : 4000, env: hostSafeChildEnv(root, { tools: ['jq', 'cat', 'rm', 'mkdir', 'sed', 'sha256sum', 'date', 'stat', 'mv'],
+        extras: native?.config ? { CLAUDE_CONFIG_DIR: join(root, 'native-config') } : {} }),
       stdio: ['pipe', 'ignore', 'pipe'],
     })
     let error = ''
@@ -6739,6 +6775,41 @@ esac
     }
     return { child, ended, rows, submissions, wait, send }
   }
+  test.each([
+    ['at-once', false, false, false], ['at-once', true, true, false], ['manual-start', false, true, false], ['manual-start', true, false, false],
+    ['at-once', false, false, true], ['at-once', true, true, true], ['manual-start', false, true, true], ['manual-start', true, false, true],
+  ] as const)('native args keep session, transcript and readiness: %s equal=%s config=%s resume=%s', async (mode, equal, config, resume) => {
+    const sid = '12345678-1234-4234-8234-123456789abc', key = root.replace(/[^A-Za-z0-9-]/g, '-')
+    const transcript = join(root, config ? 'native-config' : '.claude', 'projects', key, sid + '.jsonl')
+    const retained = JSON.stringify({ type: 'summary', summary: 'retained native history', leafUuid: sid }) + '\n'
+    if (resume) { mkdirSync(dirname(transcript), { recursive: true }); writeFileSync(transcript, retained) }
+    const f = await fixture(false, undefined, mode, resume ? sid : undefined, undefined, undefined, 1, { equal, config })
+    try {
+      const debug = join(root, 'native-debug.log')
+      if (mode === 'manual-start') {
+        // The stub launch record precedes its original manual-start gate.
+        await f.wait(() => existsSync(join(root, 'stub-claude-launches.jsonl')))
+        expect(f.rows('SessionStart')).toEqual([])
+        expect(existsSync(debug)).toBe(false)
+        f.child.stdin.write('\r')
+      }
+      await f.wait(() => existsSync(debug))
+      expect(readFileSync(debug, 'utf8')).toBe('Terminal capabilities: stub composer ready\n')
+      const start = f.rows('SessionStart')
+      expect(start).toHaveLength(1); expect(start[0].session_id).toBe(sid)
+      expect(start[0].transcript_path).toBe(transcript)
+      f.child.stdin.write('native exact body\r')
+      await f.wait(() => existsSync(transcript) && readFileSync(transcript, 'utf8').includes('native exact body'))
+      const users = readFileSync(transcript, 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(r => r.type === 'user')
+      expect(users).toHaveLength(1)
+      expect(users[0]).toMatchObject({ sessionId: sid, message: { role: 'user', content: 'native exact body' } })
+      if (resume) expect(readFileSync(transcript, 'utf8').startsWith(retained)).toBe(true)
+      expect(readFileSync(debug, 'utf8').match(/Terminal capabilities:/g)).toHaveLength(1)
+      f.child.stdin.end('/exit\r')
+      expect(await f.ended).toBe(0)
+    } finally { if (f.child.exitCode === null) f.child.kill('SIGTERM') }
+  })
+
   const exitRows = () => existsSync(join(root, 'stub-claude-exits.jsonl'))
     ? readFileSync(join(root, 'stub-claude-exits.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)) : []
   function cleanupBlockedWake() {
@@ -6809,6 +6880,40 @@ esac
     expect({ status: result.status, stdout: result.stdout, stderr: result.stderr }).toEqual({
       status: 0, stdout: expect.stringContaining(`rc=-${number}`), stderr: '',
     })
+  })
+  test.each([false, true])('registered normalization hooks need no native input: covered=%s', async covered => {
+    const f = await fixture(covered, undefined, 'displayed-states')
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      const sid = f.rows('SessionStart')[0].session_id
+      const control = join(root, `stub-claude-hooks.${sid}`)
+      appendFileSync(control, 'working\nstop\n')
+      await f.wait(() => f.rows('Stop').length === 1)
+      expect(f.rows('UserPromptSubmit')).toHaveLength(1)
+      expect(f.submissions()).toEqual([])
+      expect(f.rows('UserPromptSubmit')[0].session_id).toBe(sid)
+    } finally { f.child.kill('SIGKILL'); await f.ended }
+  })
+  test('owned TERM-resistant fault acknowledges readiness, stays responsive after TERM, then restores normal exit', async () => {
+    const f = await fixture(true, undefined, 'at-once', undefined, undefined, 'idle')
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      const session = f.rows('SessionStart')[0].session_id
+      const control = join(root, `stub-claude-hooks.${session}`)
+      const records = () => existsSync(control + '.jsonl') ? readFileSync(control + '.jsonl', 'utf8').split('\n').slice(0, -1).map(s => JSON.parse(s)) : []
+      appendFileSync(control, 'term-resistant\n')
+      await f.wait(() => records().some(r => r.command === 'term-resistant'))
+      expect(records().find(r => r.command === 'term-resistant')).toMatchObject({ pid: f.child.pid, session_id: session })
+      f.child.kill('SIGTERM')
+      appendFileSync(control, 'working\n')
+      await f.wait(() => records().some(r => r.command === 'working'))
+      expect(f.child.exitCode).toBeNull(); expect(f.rows('UserPromptSubmit')).toHaveLength(1)
+      expect(f.submissions()).toEqual([])
+      appendFileSync(control, 'term-normal\n')
+      await f.wait(() => records().some(r => r.command === 'term-normal'))
+      await waitForMainLoopRead(f)
+      await expectSingleSignalExit(f, 'SIGTERM')
+    } finally { f.child.kill('SIGKILL'); await f.ended }
   })
   test.each(['TERM', 'INT', 'HUP'] as const)('R12 covered fatal %s records unattributed once and preserves signal termination', async signal => {
     const f = await fixture(true, undefined, 'at-once', undefined, undefined, 'idle')
@@ -6910,6 +7015,30 @@ esac
       expect(await f.ended).toBe(0)
     } finally { f.child.kill(); await f.ended }
   })
+
+  test.each([false, true])('passive terminal lifecycle metadata is opt-in=%s and never contains input bytes', async enabled => {
+    const f = await fixture(true, 'at-once')
+    try {
+      await f.wait(() => f.rows('SessionStart').length === 1)
+      if (enabled) writeFileSync(join(root, 'stub-claude-lifecycle-diagnostics'), '')
+      const sentinel = '__CSCB_TEST_EXIT__'
+      f.child.stdin.write(sentinel + '\r')
+      expect(await f.ended).toBe(0)
+      const path = join(root, 'stub-claude-lifecycle.jsonl')
+      expect(existsSync(path)).toBe(enabled)
+      if (enabled) {
+        const text = readFileSync(path, 'utf8'), records = text.trim().split('\n').map(l => JSON.parse(l))
+        expect(text).not.toContain(sentinel)
+        expect(records.map(r => r.event)).toEqual(['input-consumed', 'session-end-dispatched', 'session-end-returned'])
+        expect(records.every(r => r.pid === f.child.pid)).toBe(true)
+        expect(records[0].input_sha256).toBe(createHash('sha256').update(sentinel).digest('hex'))
+        expect(records[0].input_bytes).toBe(Buffer.byteLength(sentinel))
+        expect(f.rows('SessionEnd')).toHaveLength(1)
+        expect(exitRows().at(-1)?.cause).toBe('self-exit:sentinel')
+      }
+    } finally { f.child.kill('SIGKILL'); await f.ended }
+  })
+
   test('covered sentinel records its own take-in before UPS without an ordinary receipt or Stop', async () => {
     const f = await fixture()
     try {
@@ -7418,5 +7547,272 @@ ${body}`], { encoding: 'utf8', timeout: 2000, env: hostSafeChildEnv(root, { tool
       test(`${kind}: covered rejects foreign take-in`, () => check(kind, true, 'foreign-take'))
       if (!kind.startsWith('head')) test(`${kind}: covered rejects missing receipt`, () => check(kind, true, 'missing-receipt'))
     }
+  }
+})
+
+
+// Execute Test 72's own jq programs and complete peer observer; no scenario,
+// worker, image marker or native client is started by these inert controls.
+describe('Test 72 Agent Delivery jq 1.6 predicates', () => {
+  const source = readFileSync(join(import.meta.dir, 'integration/test-72-fmk-agent-delivery.sh'), 'utf8')
+  const helper = (name: string) => {
+    const matches = [...source.matchAll(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'gm'))]
+    expect(matches).toHaveLength(1)
+    return matches[0]![0]
+  }
+  const program = (name: string, prefix: RegExp) => {
+    const matches = [...helper(name).matchAll(prefix)]
+    expect(matches).toHaveLength(1)
+    return matches[0]![1]!
+  }
+  const ready = program('t72_ready', /jq -e --arg id[^']*'([^']+)'/g)
+  const resume = program('t72_check', /jq -e --arg sid[^']*'([^']+)'/g)
+  const peer = program('t72_peer_unchanged', /jq -e --arg id[^']*'([^']+)'/g)
+  const row = { instance_id: 'peer-id', labels: { persona: 'peer-key', service: 'cscb' }, agent: 'claude', cwd: '/inert/peer',
+    state: 'waiting', session_id: 'native-peer', jsonl_path: '/inert/peer/native.jsonl', busy_send: 'not_covered' }
+  let home: string
+  beforeEach(() => { home = mkdtempSync(join(process.env.HOME!, 't70-jq-')) })
+  afterEach(() => { rmSync(home, { recursive: true, force: true }) })
+  const run = (filter: string, value: unknown) => spawnSync('jq', ['-e', '--arg', 'id', row.instance_id,
+    '--arg', 'key', row.labels.persona, '--arg', 'coverage', row.busy_send, '--arg', 'cwd', row.cwd,
+    '--arg', 'sid', row.session_id, filter], { input: JSON.stringify(value), encoding: 'utf8', timeout: 2000,
+    env: hostSafeChildEnv(home, { tools: ['jq'] }) })
+  test('jq executable is the required 1.6', () => {
+    const result = spawnSync('jq', ['--version'], { encoding: 'utf8', timeout: 2000, env: hostSafeChildEnv(home, { tools: ['jq'] }) })
+    expect(result.status).toBe(0); expect(result.stdout.trim()).toBe('jq-1.6')
+  })
+  test.each([
+    ['valid row', ready, row, true],
+    ['wrong identity', ready, { ...row, instance_id: 'foreign' }, false],
+    ['wrong persona', ready, { ...row, labels: { ...row.labels, persona: 'foreign' } }, false],
+    ['wrong coverage', ready, { ...row, busy_send: 'covered' }, false],
+    ['empty session', ready, { ...row, session_id: '' }, false],
+    ['empty path', ready, { ...row, jsonl_path: '' }, false],
+    ['null path', ready, { ...row, jsonl_path: null }, false],
+    ['valid separate resume', resume, { argv: ['--resume', row.session_id] }, true],
+    ['valid equals resume', resume, { argv: ['--resume=' + row.session_id] }, true],
+    ['missing resume', resume, { argv: ['--model', 'fixture'] }, false],
+    ['missing resume value', resume, { argv: ['--resume'] }, false],
+    ['wrong resume', resume, { argv: ['--resume', 'foreign'] }, false],
+    ['duplicate resume', resume, { argv: ['--resume', row.session_id, '--resume=' + row.session_id] }, false],
+    ['unchanged peer', peer, row, true],
+    ['changed peer instance', peer, { ...row, instance_id: 'foreign' }, false],
+    ['changed peer session', peer, { ...row, session_id: 'foreign' }, false],
+    ['changed peer coverage', peer, { ...row, busy_send: 'covered' }, false],
+    ['changed peer state', peer, { ...row, state: 'working' }, false],
+  ] as const)('%s', (_label, filter, value, passes) => {
+    const result = run(filter, value)
+    expect(result.error).toBeUndefined(); expect(result.signal).toBeNull(); expect(result.stderr).toBe('')
+    expect(result.status).toBe(passes ? 0 : 1); expect(result.stdout.trim()).toBe(String(passes))
+  })
+
+  const launchObserver = helper('t72_check')
+  const decodeWords = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
+    .match(/^_scenario_eval_words\(\) \{[\s\S]*?^\}/m)![0]
+  const launchStart = launchObserver.indexOf('    while IFS=')
+  const launchEnd = launchObserver.indexOf('    record=', launchStart)
+  expect(launchStart).toBeGreaterThan(0); expect(launchEnd).toBeGreaterThan(launchStart)
+  const launchBody = launchObserver.slice(launchStart, launchEnd)
+  const launchCall = (verb: string, extra = '') => `${verb}\t--instance-id peer-id --delivery typed ${verb === 'spawn' ? '--template fixture-template ' : ''}${extra}`
+  const spawnCall = launchCall('spawn'), resumeCall = launchCall('resume')
+  test.each([
+    ['fresh spawn', 'fresh', [spawnCall], 0, 1, true],
+    ['direct resume', 'resume', [resumeCall], 0, 1, true],
+    ['refused probe then resume', 'resume', [spawnCall, resumeCall], 1, 1, true],
+    ['fresh fallback alone', 'resume', [spawnCall], 1, 1, false],
+    ['fresh fallback then resume', 'resume', [spawnCall, resumeCall], 0, 2, false],
+    ['unproven probe', 'resume', [spawnCall, resumeCall], 0, 1, false],
+    ['reuse spawn', 'resume', [launchCall('spawn', '--reuse-finished'), resumeCall], 1, 1, false],
+    ['equals reuse spawn', 'resume', [launchCall('spawn', '--reuse-finished=true'), resumeCall], 1, 1, false],
+    ['equals false reuse spawn', 'resume', [launchCall('spawn', '--reuse-finished=false'), resumeCall], 1, 1, false],
+    ['equals empty reuse spawn', 'resume', [launchCall('spawn', '--reuse-finished='), resumeCall], 1, 1, false],
+    ['quoted equals reuse spawn', 'resume', [launchCall('spawn', '"--reuse-finished=true"'), resumeCall], 1, 1, false],
+    ['duplicate probes', 'resume', [spawnCall, spawnCall, resumeCall], 2, 1, false],
+    ['probe after resume', 'resume', [resumeCall, spawnCall], 1, 1, false],
+    ['wrong probe delivery', 'resume', [spawnCall.replace('delivery typed', 'delivery busy_send'), resumeCall], 1, 1, false],
+    ['wrong probe template', 'resume', [spawnCall.replace('fixture-template', 'foreign'), resumeCall], 1, 1, false],
+    ['extra actual worker', 'resume', [spawnCall, resumeCall], 1, 2, false],
+    ['duplicate resume', 'resume', [resumeCall, resumeCall], 0, 2, false],
+  ] as const)('actual Launch observer: %s', (_label, kind, raw, diagnostics, workers, passes) => {
+    const calls = raw.map((line, i) => `${i+1}\t${i+1}\t123\t${line.split('\t')[0]}\tpeer-id\t${line.split('\t')[1]}`).join('\n')
+    const code = `set -euo pipefail
+choice=typed; leg=control; kind="$KIND"; calls="$CALLS"; launches=0; probes=0
+words=()
+${decodeWords}
+declare -A ID=([typed]=peer-id) TEMPLATE=([typed]=fixture-template) COLLISIONS=([typed]=0) COUNT=([typed]=0)
+fail() { printf '%s\\n' "$*" >&2; exit 1; }
+t72_collision_count() { printf '%s' "$DIAGNOSTICS"; }
+t72_count() { printf '%s' "$WORKERS"; }
+${launchBody}
+`
+    const result = spawnSync('bash', ['-c', code], { encoding: 'utf8', timeout: 2000,
+      env: hostSafeChildEnv(home, { tools: ['bash'], extras: { KIND: kind, CALLS: calls, DIAGNOSTICS: String(diagnostics), WORKERS: String(workers) } }) })
+    expect(result.error).toBeUndefined(); expect(result.signal).toBeNull()
+    expect(result.status).toBe(passes ? 0 : 1)
+    if (passes) expect(result.stderr).toBe('')
+  })
+
+  const peerHelpers = helper('t72_peer_mcp') + '\n' + helper('t72_peer_unchanged')
+  test.each(['unchanged', 'peer-send-keys', 'peer-new-connection', 'peer-reconnect'])('complete peer observer: %s', mode => {
+    writeFileSync(join(home, 'row.json'), JSON.stringify(row))
+    const original = { event: 'connected', session_id: 'mcp-original', pid: 321 }
+    const replacement = { ...original, session_id: 'mcp-new' }
+    writeFileSync(join(home, 'sessions.jsonl'), JSON.stringify(original) + '\n')
+    // Same AD row and launch count throughout. Reconnect mode adds the exact
+    // otherwise invisible peer command and a new MCP connection identity.
+    const code = `set -euo pipefail
+declare -A ID=([typed]=peer-id) SID=([typed]=native-peer) COVERAGE=([typed]=not_covered) WORK=([typed]="$FIXTURE_ROOT")
+MARK=100
+AD_OUT="$FIXTURE_ROOT/row.json"; AD_RC=0
+fail() { printf '%s\\n' "$*" >&2; exit 1; }
+ad_capture() { [[ "$*" == 'get --instance-id peer-id' ]]; }
+t72_count() { printf '3\\n'; }
+stub_session_sessions() { cat "$FIXTURE_ROOT/sessions.jsonl"; }
+cscb_ad_count_between() {
+  if [[ "$3" == send-keys && ( "$MODE" == peer-send-keys || "$MODE" == peer-reconnect ) ]]; then
+    [[ "$4" == peer-id ]] || exit 2
+    printf '1\\n' # recorded peer: send-keys --text /mcp reconnect slack-channel-router
+  else printf '0\\n'; fi
+}
+${peerHelpers}
+before="$(t72_peer_mcp typed)"
+if [[ "$MODE" == peer-new-connection || "$MODE" == peer-reconnect ]]; then printf '%s\\n' "$REPLACEMENT" >> "$FIXTURE_ROOT/sessions.jsonl"; fi
+t72_peer_unchanged typed 3 "$before"
+`
+    const result = spawnSync('bash', ['-c', code], { encoding: 'utf8', timeout: 2000,
+      env: hostSafeChildEnv(home, { tools: ['bash', 'jq', 'cat'], extras: { FIXTURE_ROOT: home, MODE: mode, REPLACEMENT: JSON.stringify(replacement) } }) })
+    expect(result.error).toBeUndefined(); expect(result.signal).toBeNull()
+    expect(result.status).toBe(mode === 'unchanged' ? 0 : 1)
+    expect(result.stderr).toBe(mode === 'unchanged' ? '' : mode === 'peer-new-connection'
+      ? 'named restart changed its peer MCP connection\n' : 'named restart touched its peer\n')
+  })
+})
+
+
+describe('covered snapshots and Test 24 passive capture', () => {
+  const scenario = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
+  const t24 = readFileSync(join(import.meta.dir, 'integration/test-24-fmk-stuck-launch.sh'), 'utf8')
+  const declaration = (text: string, name: string) => {
+    const matches = [...text.matchAll(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'gm'))]
+    expect(matches).toHaveLength(1); return matches[0]![0]
+  }
+  const snapshot = declaration(scenario, 'covered_lifecycle_snapshot')
+  const capture = declaration(t24, 'end_worker_evidence')
+  let home: string
+  beforeEach(() => { home = mkdtempSync(join(process.env.HOME!, 'covered-evidence-')) })
+  afterEach(() => { rmSync(home, { recursive: true, force: true }) })
+  test.each(['covered', 'wrong-id', 'typed', 'working'])('exact snapshot helper admission: %s', mode => {
+    writeFileSync(join(home, 'row.json'), JSON.stringify({ instance_id: mode === 'wrong-id' ? 'foreign' : 'own',
+      state: mode === 'working' ? 'working' : 'waiting', busy_send: mode === 'typed' ? 'not_covered' : 'covered' }))
+    writeFileSync(join(home, 'stub-claude-launches.jsonl'), '{"instance_id":"own"}\n{"instance_id":"foreign"}\n')
+    const code = `set -euo pipefail
+require_ci_image() { :; }; require_scenario_home() { :; }
+SCENARIO_BIN="$HOME"; AD_OUT="$HOME/row.json"; AD_RC=0
+covered_lifecycle_row_snapshot() { [[ "$1" == own ]]; cp "$HOME/row.json" "$2"; }
+flock() { shift 2; "$@"; }
+${snapshot}
+covered_lifecycle_snapshot own "$HOME/snapshot.json" 42`
+    const result = spawnSync('bash', ['-c', code], { encoding: 'utf8', timeout: 2000,
+      env: hostSafeChildEnv(home, { tools: ['bash', 'jq', 'cp'] }) })
+    expect(result.error).toBeUndefined(); expect(result.stderr).toBe('')
+    expect(result.status).toBe(mode === 'covered' ? 0 : 4)
+    if (mode === 'covered') expect(JSON.parse(readFileSync(join(home, 'snapshot.json'), 'utf8'))).toMatchObject({
+      fixture_worker_launch_count: 1, fixture_server_pid: '42', busy_send: 'covered', instance_id: 'own' })
+  })
+  test.each(['none', 'count', 'trail'])('real cleanup captures the failed row before teardown; diagnostic reader failure=%s', readerFault => {
+    writeFileSync(join(home, 'stub-claude-input-consumed.123'), 'consumed\nconsumed\n')
+    writeFileSync(join(home, 'stub-claude-lifecycle.jsonl'), '{"pid":123,"event":"input-consumed","input_sha256":"fixed-hash"}\n')
+    writeFileSync(join(home, 'stub-claude-exits.jsonl'), '{"pid":123,"cause":"self-exit:sentinel"}\n')
+    writeFileSync(join(home, 'row.json'), JSON.stringify({ instance_id: 'cscb_t24_v', session_id: '01234567-0123-0123-0123-0123456789ab',
+      state: 'waiting', busy_send: 'covered', pid: 123, liveness_note: 'private-unwanted-value', private_field: 'private-unwanted-value' }))
+    const code = `set -euo pipefail
+require_ci_image() { :; }; require_scenario_home() { :; }
+SCENARIO_BIN="$HOME"; END_WORKER_EVIDENCE_ID=cscb_t24_v; END_WORKER_EVIDENCE_PID=123; END_WORKER_HOOK_MARK=1; END_WORKER_INPUT_READY=1
+AD_OUT="$HOME/row.json"; AD_RC=0
+ad_capture() { [[ "$*" == 'get --instance-id cscb_t24_v' ]]; AD_RC=0; }
+ad_trail_events() { ${readerFault === 'trail' ? 'exit 74;' : ''} printf '%s\\n' '{"event_name":"SessionEnd","upsert_outcome":"updated","ts":"old"}' '{"event_name":"SessionEnd","upsert_outcome":"ignored","ts":"current"}'; }
+${readerFault === 'count' ? 'wc() { return 73; }' : ''}
+${capture}
+${['on_exit', 'on_before_cleanup', '_scenario_cleanup'].map(name => declaration(scenario, name)).join('\n')}
+declare -a _SCENARIO_BEFORE_CLEANUP_HOOKS=() _SCENARIO_EXIT_HOOKS=() _SCENARIO_FAILURE_HOOKS=()
+declare -a _SCENARIO_STATE_DIRS=() _SCENARIO_SERVER_PIDS=() _SCENARIO_TRACKED_PIDS=()
+SCENARIO_ROOT=""; SCENARIO_FMK=1
+_scenario_tmux_shim_reset() { :; }; _scenario_cscb_after() { :; }
+_scenario_stop_recorded_servers() { :; }; _scenario_closing_check() { return 0; }
+_scenario_stop_tmux() { printf '{"state":"ended"}\\n' > "$AD_OUT"; printf 'inert-teardown\\n'; }
+${t24.match(/^on_(?:before_cleanup|exit) end_worker_evidence$/m)![0]}
+trap _scenario_cleanup EXIT
+exit 7`
+    const result = spawnSync('bash', ['-c', code], { encoding: 'utf8', timeout: 2000,
+      env: hostSafeChildEnv(home, { tools: ['bash', 'jq', 'wc', 'sed'] }) })
+    expect(result.error).toBeUndefined(); expect(result.status).toBe(7); expect(result.stderr).toBe('')
+    expect(result.stdout).toContain('handled-keys=' + (readerFault === 'count' ? 'unavailable' : '2'))
+    expect(result.stdout).not.toContain('handled-keys=0')
+    expect(result.stdout).toContain('self-exit:sentinel')
+    expect(result.stdout).toContain(readerFault === 'trail' ? 'SessionEnd application unavailable' : '"upsert_outcome":"ignored"')
+    expect(result.stdout).not.toContain('"ts":"old"')
+    expect(result.stdout).toContain('final authoritative get')
+    expect(result.stdout).toContain('"state":"waiting"')
+    expect(result.stdout).not.toContain('"state":"ended"')
+    expect(result.stdout.indexOf('final authoritative get')).toBeLessThan(result.stdout.indexOf('inert-teardown'))
+    expect(JSON.parse(readFileSync(join(home, 'row.json'), 'utf8'))).toEqual({ state: 'ended' })
+    expect(result.stdout).not.toContain('private-unwanted-value')
+    expect(result.stdout).not.toContain('private_field')
+  })
+
+  for (const fault of ['trail-reader', 'unwritable-targets'] as const) {
+    test.each(['pass', 'row-wait', 'gone-wait'])('diagnostic ' + fault + ' preserves the original sentinel/barriers: %s', failedBarrier => {
+      if (fault === 'unwritable-targets') {
+        // Directories reject truncation even for a privileged test runner.
+        mkdirSync(join(home, 'stub-claude-input-consumed.123'))
+        mkdirSync(join(home, 'stub-claude-lifecycle-diagnostics'))
+      }
+      writeFileSync(join(home, 'row.json'), JSON.stringify({ instance_id: 'cscb_control', state: 'waiting', pid: 123 }))
+      writeFileSync(join(home, 'inert-tmux'), `#!/bin/bash
+printf 'sentinel:%s\\n' "$*" >> "\${0%/*}/events"
+`, { mode: 0o755 })
+      const code = `set -euo pipefail
+require_ci_image() { :; }; require_scenario_home() { :; }
+SCENARIO_ROOT="$HOME"; SCENARIO_BIN="$HOME"; SCENARIO_REAL_TMUX="$HOME/inert-tmux"
+SENTINEL=fixture-sentinel; ENDED_WAIT_S=20; GONE_WAIT_S=10
+END_WORKER_EVIDENCE_ID=""; END_WORKER_HOOK_MARK=unavailable; END_WORKER_INPUT_READY=unavailable
+AD_OUT="$HOME/row.json"; AD_RC=0
+ad_capture() { AD_RC=0; }
+ad_trail_events() { ${fault === 'trail-reader' ? 'exit 74' : ':'}; }
+fail() { exit 7; }
+poll_row_of() { ROW_SESSION=fixture-session; ROW_SOCKET=""; }
+worker_tmux_query() { [[ "$1" != display-message ]] || printf '$7 123\\n'; }
+pid_alive() { [[ "$1" == 123 ]]; }
+row_of_reads() { [[ '${failedBarrier}' != row-wait ]]; }
+ended_worker_gone() { [[ '${failedBarrier}' != gone-wait ]]; }
+wait_until() { shift 2; printf 'wait:%s\\n' "$1" >> "$HOME/events"; "$@" || exit 7; }
+${declaration(t24, 'end_worker_prepare_evidence')}
+${capture}
+${declaration(t24, 'end_worker')}
+final_evidence() { local original=$?; ( end_worker_evidence ) || :; printf 'cursor=%s\\n' "$END_WORKER_HOOK_MARK"; exit "$original"; }
+trap final_evidence EXIT
+end_worker cscb_control fixture-step
+exit 0`
+      const result = spawnSync('bash', ['-c', code], { encoding: 'utf8', timeout: 2000,
+        env: hostSafeChildEnv(home, { tools: ['bash', 'jq', 'wc', 'sed', 'timeout'] }) })
+      expect(result.error).toBeUndefined(); expect(result.signal).toBeNull(); expect(result.stderr).toBe('')
+      expect(result.status).toBe(failedBarrier === 'pass' ? 0 : 7)
+      const events = readFileSync(join(home, 'events'), 'utf8').trim().split('\n')
+      expect(events).toEqual([
+        'sentinel:send-keys -t =fixture-session: fixture-sentinel Enter',
+        'wait:row_of_reads',
+        ...(failedBarrier === 'row-wait' ? [] : ['wait:ended_worker_gone']),
+      ])
+      if (fault === 'trail-reader') {
+        expect(result.stdout).toContain('hook cursor unavailable')
+        expect(result.stdout).toContain('cursor=unavailable')
+        expect(result.stdout).toContain('SessionEnd application unavailable')
+      } else {
+        expect(result.stdout).toContain('input-consumption preparation unavailable')
+        expect(result.stdout).toContain('lifecycle diagnostics unavailable')
+        expect(result.stdout).toContain('handled-keys=unavailable')
+        expect(result.stdout).not.toContain('handled-keys=0')
+      }
+    })
   }
 })

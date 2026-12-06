@@ -36,7 +36,9 @@ touch "${SCENARIO_BIN}/stub-claude-count-prompts"
 work=$(make_workdir dual-path)
 instance=cscb_t68_fixture
 stub_mode "${work}" at-once
-ad_capture spawn --agent claude --cwd "${work}" --instance-id "${instance}" \
+delivery_args=()
+if ad_release_at_least "$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" AGENT_DELIVERY_FLOOR_VERSION)"; then delivery_args=(--delivery busy_send); fi
+ad_capture spawn "${delivery_args[@]}" --agent claude --cwd "${work}" --instance-id "${instance}" \
     --tmux-session-name "${instance}" --no-pre-trust --relay-mode on --label tag_prompt=1
 (( AD_RC == 0 )) || fail 'spawn legacy fixture'
 waiting() {

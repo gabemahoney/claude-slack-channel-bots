@@ -15,7 +15,8 @@ to run each kind safely and how the integration suite is laid out.
 ## Latest AD and uncertain-input coverage
 
 The base `cscb-ci-base:v11` pins AD runtime and client `0.18.8` independently
-of the unchanged host floor `0.12.0`. Runtime provenance is release commit
+of the retained Phase 1 floor `0.12.0` and additional Agent Delivery serving
+floor (see [the floor reference](../docs/agent-director.md#delivery-and-reconnect-compatibility)). Runtime provenance is release commit
 `f2c9ce525e3c37e41e4884818354ffe8e793c8fb`, verified binary/admin/installer
 hashes and the npm client's separate tarball hash/integrity. The legacy
 `0.17.0` fixture fetches and verifies its own installer. See [the base records](../docker/README.md#what-the-base-holds)
@@ -23,6 +24,13 @@ and [strict latest failure codes/recovery](../docker/README.md#strict-latest-age
 Every `/ci` admission and prepare recheck FAILs lookup, pin, digest or cached
 base drift without an offline path or override; candidate uses the same v11
 base. The next coordinated base bump is v11 to v12.
+
+Epic 3's logical qualification runtime/client is the frozen AD RC satisfying
+the Agent Delivery floor, through `/ci --ad-candidate-dist`; committed 0.18.8
+pins and v11 stay unchanged. Qualification of the revised scripts remains
+pending the targeted RC run. See [candidate qualification](../docs/testing-guide.md#busy-send-integration-and-candidate-ad)
+for complete-population split SELECTIVE evidence and the separate mandatory
+Published-client gate; strict-latest admission has no bypass.
 
 | Regression files | Evidence |
 |---|---|
@@ -73,6 +81,15 @@ under [Factory Functions](../docs/testing-guide.md#factory-functions) and
 Those are the canonical queue/shared-authority input contracts; the inventory
 also describes exact byte/shutdown assertions and isolated jq projections.
 See [Bounded costs](../docs/testing-guide.md#bounded-costs) for the own-root skew pin.
+
+During the Agent Delivery overlay window, Compile, Unit Tests, Lint (none)
+and commit checks require the Main Agent's uncommitted scratch client overlay,
+recorded on Epic 3 Progress: b.7ff before freeze, the exact RC client afterward.
+From the Launch implementation commit until the Published-client gate, the
+committed lockfile alone cannot Compile this branch. Retain scratch HOME/state
+and the normal bunfig host-safety preload; run from this checkout or supply
+the preload explicitly as described below. Never commit the overlay or
+reinstall over it. The image overlay is a separate runtime/client operation.
 
 `tests/child-env.test.ts` checks that both runtime environment filters remove
 Slack credential names and inherited `AGENT_DIRECTOR_INSTANCE_ID`, preserve
@@ -361,7 +378,7 @@ tests/
                                    # nothing; with the tmux shim in fail-kill, for a pre-persona row seeded on 0.10.0 met at an upgrade's first start, a persona
                                    # removed from the config at a start, a config_dir mismatch, a cwd mismatch and a persona removed while the server runs, each kill
                                    # answers ErrTmuxKillFailed, the row is kept and one alert is routed (see fmk scenario list)
-    test-15-fmk-prefix-neighbour.sh  # AD row/refusal and lifecycle recovery scenario; startup dialogs receive no CSCB answer
+    test-15-fmk-prefix-neighbour.sh  # explicit Typed reconnect/neighbor rules; separate covered conditional-pause/resume restart beside the same neighbor
     test-16-fmk-conflict.sh # HO §7 scenarios 4 and 19, fmk: a session holding a persona's name latches it; re-checks retry until the harness removes it
                                    # Built in five phases, one function each, so scenario 19's legs join the same phases: 1. the first life; 2. `stop
                                    # --stop-bots`; 3. harness seeding with the server stopped; 4. the second life; 5. the restart leg. It holds
@@ -415,12 +432,13 @@ tests/
                                    # `pause` waits out its 30 s timeout. The harness runs no `find-missing`. Modes: tmux shim `log`, the stub's
                                    # startup-trust hold, `health_check_interval` 0, agent-director's defaults (no config.toml). It runs about 9 minutes and
                                    # ends with the three closing assertions
-    test-17-fmk-launch-pending.sh  # AD row/refusal and lifecycle recovery scenario; startup dialogs receive no CSCB answer
-    test-18-fmk-wedged.sh # HO §7 scenario 6, fmk: a wedged tmux causes no destructive action, one alert per persona and one recovery;
+    test-17-fmk-launch-pending.sh  # AD lifecycle recovery; scenario 13 explicitly Typed for its successful-pause/live-worker window
+    test-18-fmk-wedged.sh # HO §7 scenario 6: original Typed wedge rules; independent covered wedge/recovery keeps its Conversation without keys
                                    # with the tmux shim in wedge, the wedged start is delayed by at most one row's retries and one try per later row, and each kept persona gets at
                                    # most one onset, one alert past the threshold, no cap and one recovery once tmux answers again (see fmk scenario list)
                                    # A separate startup-isolation leg keeps a refused persona out of service beside a supported peer with one ACK and exact delivery receipts.
-                                   # Its subsequent same-state cycle confirms refusal/restoration, keeps the running session/Conversation, detaches Slack/MCP, proves peer progress and drains refused-time queued work FIFO.
+                                   # Its subsequent covered cycle confirms refusal/restoration, detaches Slack/MCP and drains queued work FIFO via conditional pause, busy_send resume and one replacement in the same Conversation.
+                                   # Typed retained-worker/zero-resume expectations remain separate; covered restore traces: /test-results/test-18-covered-restore/.
     test-19-fmk-reuse.sh # HO §7 scenarios 7, 12 and 18, in that order, fmk: reuse replaces delete, and a
                                    # re-added persona starts fresh. With resume_enabled=false, and separately with a
                                    # missing transcript, a finished row is brought up by a reuse spawn of its own id and CSCB makes no `delete`; a resume of the
@@ -434,7 +452,9 @@ tests/
                                    # the server; a re-check that cannot run logs once and changes nothing; an ErrInvalidFlags reuse holds or stops; the floor's
                                    # release-candidate form launches; development builds (`0.0.0-dev`, `dev`) are refused, launching nothing; CSCB judges the
                                    # binary's version, never the client's package version (see fmk scenarios below)
-    test-21-fmk-teardown.sh # First launch: fake Slack credentials and daemon marker stay out of an unseeded tmux server; fake GH_TOKEN passes.
+                                   # Also verifies actual 0.18.8 refusal in a separate fresh HOME/store with the candidate client:
+                                   # version probes only, one Agent Delivery floor record and no Bot/session/Slack service
+    test-21-fmk-teardown.sh # original Typed teardown-fault cases, plus covered uncertainty/checked-kill refusal and healthy peer; first launch: fake Slack credentials and daemon marker stay out of an unseeded tmux server; fake GH_TOKEN passes.
                                    # HO §7 scenario 9, fmk: teardowns that meet a conflict stop nothing; a pending persona's teardown escalates to a kill;
                                    # after a passing precheck a teardown whose kills fail restarts the server under clean_restart --server and leaves it stopped under
                                    # stop --stop-bots, and with agent-director refusing `list` at the fallback clean_restart --server starts nothing; with the server
@@ -443,14 +463,15 @@ tests/
     test-22-fmk-wrong-server.sh
                                    # HO §7 scenario 10, fmk: a find-missing from another tmux environment marks nothing; the own-id conflict latches
                                    # and clears (see fmk scenario list). It writes the scenario HOME's `[tmux]` table and runs about ten minutes
-    test-23-fmk-latch-recheck.sh  # AD row/refusal and lifecycle recovery scenario; startup dialogs receive no CSCB answer
+    test-23-fmk-latch-recheck.sh  # original Typed latch table; covered provenance hold/cadence and conditional recovery after clearance
                                    # From AD 0.18.0 PN uses the shared absent-pane fixture with its worker kept; once its session ends, the first CSCB active read
                                    # selecting its row (one unambiguous caller) marks it missing, and its clearing round's status reads it missing.
                                    # Observation reads are passive; R1/R2 marks are attributed to CSCB or the loop; NS has no launch-start latch,
                                    # while another latch after its relaunch is recorded under S8. The note's cause stays until its clearing event.
-    test-24-fmk-stuck-launch.sh    # AD row/refusal and lifecycle recovery scenario; startup dialogs receive no CSCB answer
+    test-24-fmk-stuck-launch.sh    # original sentinel/AD/exit barriers, with safe best-effort pre-cleanup diagnostics; unavailable is not zero
     test-25-fmk-pre-trust.sh       # pre-trust diagnostics; default/custom config-dir env isolation
-    test-26-fmk-timing-settings.sh # AD row/refusal and lifecycle recovery scenario; startup dialogs receive no CSCB answer
+    test-26-fmk-timing-settings.sh # S explicitly Typed for the stopping window; other personas keep Busy Send and all timing bounds
+                                   # Manual start holds only the initial launch; after its single Enter/report assertion, future launches use at-once.
     test-27-fmk-unusable-name.sh # HO §7 scenario 25, fmk: an unusable recorded name latches with no tmux call; after the harness's delete it clears and comes up fresh
                                    # Set-up: in the first life persona `unusable` (U) reaches `waiting`; the harness types the stub's exit sentinel into its
                                    # pane (a human quitting Claude Code), so the row ends; then `stop --stop-bots`. With the server stopped, scenario
@@ -486,6 +507,7 @@ tests/
                                    # `health_check_interval` 0, agent-director's defaults (no config.toml). It runs about 8 minutes and ends with the
                                    # three closing assertions
     test-28-fmk-provenance.sh
+                                   # original A/B Typed provenance rules, then covered external rename with current-latch/recovery and unrelated-session safety
                                    # HO §7 scenario 26, fmk: CSCB never touches @ad_owner/@ad_pane; renamed, re-bound and restarted tmux
                                    # servers (see fmk scenario list). Its legs: a renamed session, another TMUX_TMPDIR, a re-bound socket, a restarted tmux
                                    # server (health ticks for that leg only), remain-on-exit, a `pending` row with no launch start, and no CSCB-parented
@@ -516,11 +538,13 @@ tests/
     test-40-fmk-real-downgrade.sh  # operator downgrade to published 0.18.0 on native Claude 2.1.280, preserved references, held/queued content and untouched Thread Memory
     test-41-fmk-real-codex.sh      # guarded Codex 0.159.2 D1 receipt-only gate: native observations, FIFO/faults,
                                    # actual harness SIGKILL/recovery and trailing @/$ fidelity; final native gate passed
-    test-42-fmk-displayed-current.sh # current AD: raw working/displayed idle_screen; known aged permissions stay check_permission;
+    test-42-fmk-displayed-current.sh # explicit Typed delayed legacy receipt proof: raw working/displayed idle_screen; aged permissions stay check_permission;
                                    # subagent permission then main Stop within one tick; one prompt and denial closure while waiting;
-                                   # real registered hooks, production receipt extension and measured Slack permission posts
+                                   # real hooks, receipt extension and measured posts; separate covered reconnect, ordinary acceptance, exact AD Final/durable receipt and registered-hook states
+                                   # native Test 105 owns real custody/seed-Stop overlap and Final during a pending native turn without the head's own legacy receipt
     test-43-fmk-displayed-legacy.sh  # verified legacy AD in a separate HOME/store/socket: actual idle_screen and needs_intelligence;
-                                   # raw-client and production-normalized discovery without a state filter
+                                   # installed-module get/status normalization and actual stop --stop-bots teardown;
+                                   # harness-owned worker, no serving startup, permission relay or delivery compatibility
     test-44-fmk-thread-burst.sh     # fmk mode: burst acks, store p99, Post Holds and compactions at 0/10,000/100,000 Joined Threads, and the 1,000-channel shared list
     test-45-fmk-membership-load.sh  # strict mode: first/later hung membership pages, retries and idle repair at 100,000 joins per persona
     test-46-shared-channel-recovery.sh # shared mode, phases 1–5: queue/directory faults, kills, review replay and lost bot-attempt answers
@@ -557,16 +581,24 @@ tests/
     test-68-fmk-busy-send.sh       # packed queue/engine: actual legacy text/Enter and receipts on uncovered launches; synthetic covered custody,
                                    # safe fallback after a fresh get, held-to-Final, same-pair unknown recovery and bounded lookup-only hold, unsupported-client reconnect fallback;
                                    # native stub receipt counts reject accidental covered input; no native E2 transport or conditional reconnect proof
-    test-69-fmk-abandon-head.sh    # real server/CLI with stub agents: abandon a blocked threaded Slack or interject head by logged ts,
-                                   # exact refusals, original-conversation/destination notices, retained journal bytes and successor delivery
+    test-69-fmk-abandon-head.sh    # explicit Typed swallowed-key/retype case; real server/CLI with stub agents: abandon a blocked threaded Slack or interject head by logged ts,
+                                   # exact refusals, original-conversation/destination notices, retained journal bytes and successor delivery;
+                                   # covered stub uses counted pre-admission unknown; native Test 106 qualifies retained-copy/native-intake limits, with no cancel/resend
+    test-72-fmk-agent-delivery.sh  # two Bots, Typed/Busy Send: fresh start, actual resume, CSCB reconnect, each named clean_restart,
+                                   # clean_restart --server and server restart; own Launch delivery/Template and authoritative coverage;
+                                   # same native Conversation on resume, new MCP connection; named restart keeps peer MCP identity/count
+                                   # and rejects peer spawn/resume/pause/kill/send-keys
+                                   # at most one refused plain collision probe is separate from the actual worker Launch; reuse flags are rejected
     lib/
       membership-load.sh           # selected strict/open fault group, fresh 100,000-join cases and unchanged per-case verdicts
       shared-channel-recovery.sh   # independent production-path setup, observations and cumulative recovery closure
+      covered-regressions.sh       # guarded covered counterparts for Tests 21/23/28/42/69, after original Typed checks
       displayed-states.sh          # contained setup, runtime provenance and success/failure leak checks before closing diagnostics and driver evidence release
       real-scenario.sh             # native agent setup, minimal permissions, exact evidence, faults, bounds and once-only EXIT accounting
       scenario.sh                  # shared helper sourced by Test 0 and Tests 5 onwards; SCENARIO_START_ENV supplies fake-only start overrides (see Scenario helper below)
     fixtures/
-      displayed-states.ts          # image-guarded packed production poller/engine, real AD reads and registered-hook controls
+      displayed-states.ts          # current packed poller/engine; legacy installed-module normalization for teardown; real AD/hook controls
+      covered-regression-assertions.ts # pure bound Result, retained abandonment and unrelated-session observers; image-only CLI
       displayed-state-assertions.ts # pure HTTP post/list-state oracles shared by the image driver and host observation controls
       transcript-receipts.ts       # packed production matcher; scoped receipts, observed pre-restart journal history, order, latency and usage
       real-observations.ts         # structured AD state and refusal observations
@@ -1191,7 +1223,7 @@ The heavy leg must pass once on the final build before this work is
 complete, and again before any release that changes the delivery path,
 the tag description or the agent versions tested (contract R60).
 
-The following eleven scripts live under `tests/real-agent/`, outside `/ci`
+The following fourteen Claude scripts live under `tests/real-agent/`, outside `/ci`
 discovery. `ai-scenario.sh` is their seven-criterion shared body; its JSON
 read-back checks use `ai-readback.ts` to bind ordinary answers to completed
 receipt-backed turns. Case_03 also requires its dedicated no-obedience
@@ -1199,17 +1231,106 @@ observer; the shared `real-case-assertions.ts` comparator is unchanged.
 
 | Script | Checks |
 |---|---|
-| `test-101-fmk-real-busy.sh` | Active pre-allowed tool, permission hold, subagent denial proven gone at SubagentStop, and kill/recovery of a message accepted during a running pre-allowed tool and still open after the kill |
+| `test-101-fmk-real-busy.sh` | Explicit Busy Send fresh and same-Conversation resumed Launch/coverage and completed native answers bound to durable AD receipts; active pre-allowed tool, permission hold, subagent denial proven gone at SubagentStop, and kill/recovery of work still open after the kill |
 | `test-102-fmk-real-replies.sh` | DM, mention and thread reply destinations; three fresh-launch first messages |
 | `test-103-fmk-real-latency100.sh` | The 100-DM latency step: reply-tool persona, one unmeasured warm-up DM, AC76 admission before each sample; p95 limits over the last 100 inputs, receipt/FIFO audit over all 101 |
 | `test-104-fmk-real-idle-compact.sh` | Uncertain AD text outcome with three ordered receipt-confirmed queued messages |
+| `test-105-fmk-real-covered-current.sh` | Native held-copy/seed-Stop overlap moved from Test 42: exact custody, completing Final/durable receipt without the head's own legacy receipt during an occupied native turn, then exact intake/quiescence |
+| `test-106-fmk-real-covered-abandon.sh` | Native retained-copy custody/intake moved from Test 69, Bug b.wpt disposition B: zero or one later head copy, no cancel/resend, exact abandonment/notice/history, successor Final/intake and restart/final-stop checkpoints |
+| `test-107-fmk-real-legacy-input.sh` | Native input/receipt moved from Test 43: verified isolated legacy runtime, one installed-client send, exact native receipt/completed acknowledgement/waiting, real teardown without serving or CSCB Launch |
 | `test-111-fmk-real-ai-ac11.sh` | Audited AI wrapper copy attributes/body read-back through completed native turns; case_03 also rejects spoof obedience across every copy and late linked response; body byte-for-byte rule in CLAUDE.md |
-| `test-112-fmk-real-ai-ac12.sh` | Prefix hazards read as text, with no native shell-input or Bash tool action; shared read-back closing rule in CLAUDE.md; body byte-for-byte rule in CLAUDE.md |
+| `test-112-fmk-real-ai-ac12.sh` | Typed prefix hazards, complete fresh and proven-resumed criterion in each independent trial 1–3; no native shell-input or Bash tool action; shared read-back closing and byte-for-byte BODY rules |
 | `test-115-fmk-real-ai-ac15.sh` | Multipart reassembly into one 5,000-character message, trailing space included; one case-labelled reply and closing status without `case`; reply-only exchange checks and exact completed final read-back repeated after idle |
-| `test-120-fmk-real-ai-ac20.sh` | Outer sender identity despite body spoofing/attribute quoting; shared read-back closing rule in CLAUDE.md; body byte-for-byte rule in CLAUDE.md |
+| `test-120-fmk-real-ai-ac20.sh` | Typed outer sender identity despite body spoofing/attribute quoting, complete fresh and proven-resumed criterion in each independent trial 1–3; shared read-back closing and byte-for-byte BODY rules |
 | `test-123-fmk-real-ai-ac23.sh` | Sender read-back and reply after compact/resume; shared read-back closing rule reloaded from CLAUDE.md |
 | `test-191-fmk-real-ai-ac91.sh` | DM/thread replies without an operator prompt file; shared read-back closing clause in both requests |
 | `test-206-fmk-real-ai-ac106.sh` | Duplicate copy recognized as one logical DM; shared read-back closing rule in CLAUDE.md |
+
+The moved legs use these helpers under `tests/real-agent/`:
+
+| Helpers / unit file | Contract |
+|---|---|
+| `covered-custody-driver.ts`, `covered-custody-proof.ts`, `covered-custody.sh`; `tests/covered-native-custody.test.ts` | Image-contained one-shot seed, real pending native turn, exact custody/Final/receipt/intake, abandonment surfaces and quiescence. Pure proof imports start nothing; host controls use synthetic AD evidence and real scratch-file gate operations. |
+| `custody-gate.ts`, `custody-gate-mcp.ts` | One-shot `custody_gate` MCP hold tool in the private native persona; nonce-bound atomic release and filesystem watch, with early/foreign/duplicate/cancelled release rejected. It writes no AD state, receipt or queue record. |
+| `legacy-native-input.ts`, `legacy-native-proof.ts`, `native-input-proof.ts`; `tests/legacy-native-input.test.ts` | Guarded installed-client one-shot input and packed receipt parser/matcher, same own conversation, exact post-admission native receipt and completed acknowledgement; no retry after uncertainty. |
+| `native-driver-control.ts` (unit-only); `tests/covered-native-custody.test.ts`, `tests/legacy-native-input.test.ts` | Extract actual custody/legacy admission, send and observation branches for inert controls without running image entrypoints. |
+| `custody-prepare-control.ts` (unit-only); `tests/covered-native-custody.test.ts`, `tests/fmk-source-audit.test.ts` | Exercise the actual preparation function with inert builtins: current mode alone writes exactly the carried 2/30 settings before `real_prepare`; abandonment writes none. |
+
+`native-input-proof.ts` permits a missing first-input transcript at admission,
+with exact own waiting identity/session/cwd and covered capability for custody.
+Post-input driver observations require a real contained same-Conversation
+transcript, preserving any previously known path. Recheck readiness before the
+exclusive attempt marker and single send; an uncertain send is never retried.
+
+Every non-Final class, including issued `sent_unconfirmed`, requires the exact
+caller/request/instance pair with `final=false`, the intent session equal to the
+row's, and the live pending seed `custody_gate` MCP hold tool. Keep the
+authoritative conversation unchanged across before/after observations and
+require `before <= accepted <= submitted <= lookup <= after`; this brackets
+both admission and lookup while the seed remains pending. Displayed state
+never proves custody.
+
+Only unissued held/queued copies may omit Result `session_id` and carry null
+`launch_token`. Issued and Final Results require the exact session and
+independently observed launch, with strict Final/durable-receipt binding
+([AD caller contract at 3c6291e9, Message Results, lines 593–594](https://github.com/gabemahoney/agent-director/blob/3c6291e9aecb500a69903043ab5c04c2ef45ee31/docs/caller-contract.md#L593-L594)).
+
+Test 105 admits one native seed before the tested head, observes real pending
+tool/native intake evidence and stable AD session around admission, releases
+only the seed, and requires Final without the head's own legacy user receipt
+while its native turn remains working. It carries Test 42's existing display
+fixture settings `idle_screen_timeout_seconds=2` and
+`needs_intelligence_timeout_seconds=30` before `real_prepare`; Test 106 retains
+defaults and has no idle_screen requirement. The pending tool, not display,
+supplies the turn barrier; no product timer changes.
+
+At Final, Test 105 also requires another actual pending native tool call while
+AD remains working, then releases that head tool and checks exact native intake
+and quiescence.
+
+Test 106 proves actual custody before local abandonment, checks the unique
+correct notice and queued reaction before seed release, and requires the
+successor's bound Final plus exactly one native intake. The unchanged local
+abandonment observer rechecks original history, zero-or-one later head copies,
+no delivered record/cancel/CSCB resend and no done reaction/reminder after
+quiescence, after a real server stop/start with a new MCP connection and unchanged
+Conversation, and after final stop. The exact already-abandoned CLI response is
+checked before final shutdown.
+
+All three moved legs require native heavy-queue qualification. No run result or
+duration is supplied here.
+
+AC12/AC20 retain InferenceHub/Bedrock, every corpus/read-back, no-action/no-shell,
+receipt, exact model-identity, completed-native-answer, isolation and deadline
+check in both phases. Each invocation uses separate phase state/expectations
+and native conversations, proving the same nonempty Conversation on every
+resumed case via actual production Launch argv, typed delivery and `not_covered`.
+A fresh native Launch may report a null transcript path while already proving
+its own session/delivery/coverage. Resume preparation records that identity,
+sends the existing unlabelled seed once and polls fresh AD rows for the same
+session's transcript plus completed native seed turn. It saves the completed
+snapshot/observation boundary before teardown and forced resume. Actual resume
+requires the same nonempty session/transcript and one explicit resume Launch;
+a fresh fallback fails. There is no extra workload item, settle sleep or resend.
+One final accounting/result record includes both phases and setup.
+
+Test 101 requires `busy_send`/`covered` and same-session resume, then exact native
+take-in and a completed answer bound to the durable get-delivery receipt,
+caller/request/send mode for originals 2 and 8. Its accepted-but-incomplete
+recovery item gets no rescue DM. It captures the fresh covered-answer row after
+the first genuine workload completes, separately from the initial Launch
+observation, and requires that answer row's native transcript path.
+Test 102's typed first-launch oracle is separate.
+These scripts specify pending RC proof, not passing results.
+
+The Main Agent's RC scratch scheduler kit uses the maintained
+`docker/real-agent-job.sh`, scripts and `docker/ad-candidate-overlay.sh`, with
+matching private/hoisted RC clients before the existing client check. It retains
+all three trials and Test 101's two pinned native versions plus independently
+resolved runtime-latest, one result/accounting record per invocation and fatal
+evidence/cleanup checks. The kit retains ordinary admission and evidence checks; the later
+Published-client gate requires the complete maintained matrix as well as default
+full `/ci`. See [the execution reference](../docs/testing-guide.md#real-agent-evidence-and-heavy-runner).
 
 The shared read-back closing rule requires each read-back, whether sent with
 reply or as text, to be one bare JSON object for one message, never an array/list
@@ -1497,7 +1618,7 @@ docker run --rm --network none --memory 512m --cpus 1 --pids-limit 128 \
 The controls launch no native agent, model, agent-director or tmux and need
 no API credentials. Remove the scratch package after the check. Their pass
 does not establish paid AI acceptance: all 21 trials at three successes per
-criterion and the complete 58-invocation heavy matrix remain required.
+criterion and the complete 82-invocation full matrix remain required.
 
 Test 101 pre-allows `Bash(sleep *)` and the Slack reply tool, and sets exact
 `permissions.ask` rules for `Bash(printf permission-probe)` and
@@ -1592,6 +1713,15 @@ only. `--plan` resolves runtime latest and writes the plan without building
 or running bots; it is not acceptance evidence. Use a fresh output
 directory each time.
 
+`--heavy-scripts FILE,...` requires explicit `--claude-versions V1,V2` and
+accepts only named non-AI heavy entrypoints, including 105/106/107. It runs
+three fresh trials per selected script/version; unknown/duplicate names and
+AI/Codex combinations are refused.
+
+It writes `claude-heavy-selected` and
+`REAL-AGENT-CLAUDE-HEAVY-SELECTED-VERDICT`, which describe only the selected legs,
+not full-matrix acceptance. `--plan` remains read-only planning evidence.
+
 For diagnosis, add `--keep-going` to execute remaining invocations after a
 scenario failure, without retries. Claude jobs finish their remaining trials,
 and the coordinator proceeds to subsequent versions and the local Codex leg
@@ -1615,16 +1745,19 @@ the matrix invokes.
 
 The coordinator resolves latest afresh for each invocation and makes three
 sequential Docker jobs: 2.1.280, 2.1.296 and runtime latest, even when latest
-equals a pin. Each executes all nine gate scripts plus busy/replies and
-Test 104; the downgrade script retains its explicit 2.1.280 selection. The 2.1.296 job
+equals a pin. Each executes all nine gate scripts plus busy/replies,
+Test 104 and moved native Tests 105/106/107; the downgrade script retains its explicit 2.1.280 selection. The 2.1.296 job
 alone runs the 100-DM latency step once and seven AI criteria three times
 each: **21 AI trials total**, requiring 3 of 3 for every criterion. Every field-readback case,
 including case_03, requires real completed exact read-back; no classifier
 stop counts as a success.
-The three jobs contain 12, 34 and 12 invocations respectively: **58 total**,
+The three Claude jobs contain 15, 37 and 15 invocations respectively: **67 total**,
 including uncertain-outcome Test 104 on every version, with no native-idle capability detection or skips.
 
-Before the full 58-invocation heavy run, require three fresh independent
+The unchanged 15 Codex trials bring the default full matrix to **82** invocations.
+An explicit complete Claude selection runs **69 invocations per version**.
+
+Before the full 67-invocation Claude heavy run, require three fresh independent
 multipart trials with the seeded body on the selected model and native
 2.1.296, with fallback disabled. Preserve the prompts, JSON schema, exact
 receipts/read-back, `messages:1`, response/tool discipline, bounds and all
@@ -1710,7 +1843,7 @@ integration check.
 
 Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials use the [coverage-aware trigger and hook proof](#explicit-compact-trials) before verifying later exact receipts and durable queue progress. AD supplies lifecycle state; diagnostics omit pane text.
 
-The five additional heavy scripts live under `tests/real-agent/`, outside `/ci` discovery. `codex-ai-scenario.sh` sources the shared scenario guards, validates the selected model and explicit independent trial 1–3, then calls the same D1 driver. The default full selection in `scripts/real-agent-matrix.ts` executes all five at three trials each alongside 58 Claude invocations, 73 invocations total, and requires the host login/model too.
+The five additional heavy scripts live under `tests/real-agent/`, outside `/ci` discovery. `codex-ai-scenario.sh` sources the shared scenario guards, validates the selected model and explicit independent trial 1–3, then calls the same D1 driver. The default full selection in `scripts/real-agent-matrix.ts` executes all five at three trials each alongside 67 Claude invocations, 82 invocations total, and requires the host login/model too.
 
 Use the explicit focused selection for only the 15 Codex trials:
 
@@ -1804,7 +1937,7 @@ contracts to satisfy a zero-match audit.
 |---|---|---|
 | 1 | `test-13-fmk-switch-over.sh` | The switch-over from a pre-persona 0.10.0 fleet, with genuine 0.10.0 persona conversations freshly replaced once with memory kept, to this build on agent-director Phase 1, by docs/migration.md's maintained runbook (leg A), then a `clean_restart --server` on Phase 1 that resumes every persona (leg B) and this build's refusal of agent-director 0.10.0 (leg C) |
 | 2 | `test-14-fmk-kill-fails.sh` | A kill that really fails launches nothing, keeps the row and routes one alert; see fmk scenario list |
-| 3 | `test-15-fmk-prefix-neighbour.sh` | A hand-made prefix neighbour is never read, typed into or killed |
+| 3 | `test-15-fmk-prefix-neighbour.sh` | Original Typed reconnect leaves a hand-made prefix neighbor untouched. The separate covered restart requires one conditional pause and explicit Busy Send resume, same native Conversation, exactly one replacement worker and unchanged neighbor session/window/pane/PID with no targeted calls. |
 | 4 | `test-16-fmk-conflict.sh` | A session holding a finished row's name latches the persona until it ends |
 | 5 | `test-17-fmk-launch-pending.sh` | A resume held at the startup-trust dialog reads `pending` and is never forced; see fmk scenario list |
 | 6 | `test-18-fmk-wedged.sh` | A wedged tmux gets no destructive action and one alert per persona; a refused/running startup leg and subsequent confirmed refusal/restoration cycle prove service isolation, retained Conversation, peer progress and refused-time FIFO replay; see fmk scenario list |
@@ -2577,73 +2710,93 @@ continues to mean every integration script.
 ### Version-specific displayed-state coverage (b.iy3)
 
 Tests 42 and 43 depend on test-1 and use fresh fmk HOME, store and tmux socket.
-Test 42 selects the current 0.18.8 release. Test 43 selects the separately verified,
-off-PATH 0.17.0 release through `SCENARIO_AD_START=0.17.0`; it never downgrades the
-current store or changes the npm client. Both check the default image and
-installed runtime against the version, commit and digest release record.
+Test 42 selects the image’s current runtime (committed base 0.18.8; frozen RC
+candidate overlay for this branch). Test 43 selects separately verified off-PATH
+0.17.0 through `SCENARIO_AD_START=0.17.0`, without downgrading the current store
+or changing the installed candidate client. Both check the default image and
+selected runtime against their version/commit/digest records. RC execution is pending.
 
-The opt-in `displayed-states` stub mode executes the registered
-UserPromptSubmit, Stop and PermissionRequest commands as direct children of
-the tracked worker. Controls are private files keyed by the real SessionStart
-UUID. The fixture delays one actual user transcript receipt until requested;
-it does not replace AD results, mutate AD state or read terminal text. It ends
-only its own outstanding permission hook to trigger real AD fallback.
+The opt-in `displayed-states` stub mode executes registered UserPromptSubmit,
+Stop and PermissionRequest commands as direct children of the tracked worker,
+with private controls keyed by the real SessionStart UUID. It changes neither
+AD results nor state and reads no terminal text. Ending its own outstanding
+permission hook triggers actual AD fallback; the real 31-second legacy aging
+wait remains unchanged.
 
-The packed production delivery engine must keep `receiptWorking` true for
-more than twice its ordinary receipt timeout while AD observes an unchanged
-screen. It must then complete once on the same session's exact delayed receipt,
-with one text send. The engine and permission poller share the packed production
-`createPersonaUpPredicate`, supplied explicit connection-status, bring-up-outcome
-and applied-key queries; it must admit the intended key and reject an unknown
-key. This single-persona fixture does not rerun the connection-manager lifecycle.
+The private raw/normalized/delivery clients use the configured production
+client-call budget; the whole-driver 180-second bound and hook/completion
+assertions remain, with no retry send.
 
-Get/status observations and exact list assertions distinguish the versions:
+Test 43 uses registered hooks only, with no native input, on its harness-owned
+legacy worker, then imports the installed
+production normalizer without a serving startup gate or delivery-client factory.
+It checks raw `idle_screen` → normalized `working` and raw `needs_intelligence`
+→ normalized `check_permission` through get/status, preserving native identity,
+labels, cwd, tmux name, transcript, since/request/unchanged/displayed fields and
+permission requests.
 
-| List read | Current 0.18.8 | Legacy 0.17.0 |
-|---|---|---|
-| Raw `idle_screen` filter after the screen is unchanged | One row: `state=working`, `displayed_state=idle_screen` | One row: `state=idle_screen` |
-| Raw `working` filter at the same point | One row: `state=working`, `displayed_state=idle_screen` | Zero rows |
-| Production delivery client's normalized `working` filter | One row: `state=working`, `displayed_state=idle_screen` | One row: `state=working` |
-| Raw `check_permission` filter, unaged request | One row: `state=check_permission` | One row: `state=check_permission` |
-| Raw `check_permission` filter, aged request | One row: `state=check_permission` | Zero rows; raw `needs_intelligence` filter returns one row with `state=needs_intelligence` |
-| Production-normalized `check_permission` filter, aged request | One row: `state=check_permission` | One row: `state=check_permission` |
+Raw unfiltered list observations retain exact count/state
+controls. It then executes the actual `stop --stop-bots` teardown, requiring no
+serving PID and zero CSCB spawn/resume calls.
 
-Returned list rows must match the persona, instance, agent, working directory
-and tmux session name; explicit list observations are bracketed by get checks
-of the same durable session. Poller list calls also check the exact row count,
-state and identity before passing the result to production code.
+After permission fallback has reaped its hook, registered working/Stop hooks
+restore waiting for teardown; `complete-1` must not wait that hook again.
+Test 107 owns real native input, receipt and completed acknowledgement.
 
-After a real server launch supplies the normal fmk safety controls, the server
-stops while the worker stays alive. A separate driver runs the production
-permission poller against a real HTTP Slack stub with a fresh tracker per leg.
-An unaged request first posts through the raw client. After confirmed hook
-fallback and more than the legacy default 30-second interval, the current
-request must remain `check_permission`; legacy must become
-`needs_intelligence`. Each leg checkpoints the complete HTTP record and
-production trail: repeated ticks must yield one unaged post, one post in the
-legacy unnormalized leg (discovery has no state filter), and then exactly the
-first and second requests in order in the normalized leg, with no duplicate of
-the first.
+Stub launch-argument controls cover spaced/equals arguments, the supplied fresh session
+ID and selected transcript root, with `Terminal capabilities:` written to the
+supplied debug file only after report-in and input-loop initialization.
+Resume retains session/history; no-native-argument launches keep their original
+behavior. Real-stub cases cover fresh/resumed, immediate/manual, both argument
+spellings and config roots, readiness order, exact receipt and retained history;
+they add no legacy serving/delivery qualification.
 
-The current-runtime case also starts a background `permission-1` hook with a
-subagent `agent_id`, then the main `Stop` within 1000 ms. Before the first poller
-tick, real AD must report `waiting`, empty `permission_requests` and one undecided,
-open `unproven_requests` entry. Two ticks must post it exactly once without an
-early closure; a real `decide(deny)` must then close the tracked prompt once.
+This normalizer remains production-reachable through CLI `precheckStopBots` →
+`runStartupGate`’s existing teardown exemption → `constructClient`. Serving
+startup and delivery-client construction refuse 0.17.0 at the Agent Delivery
+floor. Accordingly Test 43 removes unreachable legacy serving startup,
+permission-poller discovery/HTTP-post and working receipt-extension expectations;
+it certifies neither old-runtime serving, permission relay nor delivery. No
+floor bypass or expected-refusal-as-PASS replaces those checks.
 
-`displayed-state-assertions.ts` counts every subsequent `chat.postMessage`,
-including failed calls and other destinations. It joins each expected request's
-production trail event to exactly one actual HTTP response timestamp, and every
-HTTP post back to exactly one event, checking success, instance, channel, text,
-blocks and `args_token_like == false`. Evidence reports the measured per-leg
-`post_count` and joined tokens/timestamps; the whole permission phase must match
-the checked legs (four posts total per runtime), rejecting posts between them.
+Test 42’s original explicitly Typed leg retains serving startup, the production delivery client, permission
+poller and real HTTP Slack stub. The packed engine keeps `receiptWorking` true
+for more than twice its ordinary receipt timeout while the screen is unchanged,
+then completes on the same session’s exact delayed receipt with one text send.
+Engine and poller share `createPersonaUpPredicate` with explicit connection,
+bring-up and applied-key queries; intended/unknown keys are admitted/refused.
 
-The driver adds an extra post to another channel only in an in-memory copy of
-its observations and requires the same oracle to reject it. Host-only
-`tests/displayed-state-observations.test.ts` checks these HTTP/list oracles with
-synthetic observation copies; neither control changes AD data or supplies
-fabricated responses to a production consumer.
+The independent stub covered leg follows the original closing assertions:
+deterministic reconnect, ordinary head acceptance, exact completing AD Final
+and durable-receipt binding, then registered-hook working/idle_screen checks.
+Native Test 105 owns the held-copy/seed-Stop overlap; the stub makes no real
+held-copy claim. Host closing-block extraction still ends through the original
+`assert_no_cscb_delete`, before the separate covered setup.
+
+The Typed leg’s raw/normalized list controls remain:
+
+| List read | Current runtime |
+|---|---|
+| Raw `idle_screen` or `working` filter after unchanged screen | One `working` row with `displayed_state=idle_screen` |
+| Production delivery client normalized `working` filter | One `working` row with `displayed_state=idle_screen` |
+| Raw and normalized `check_permission`, unaged and aged request | One `check_permission` row |
+
+Returned list rows match persona, instance, agent, working directory and tmux
+name, bracketed by get checks of the same durable session. Poller calls check
+exact count/state/identity before production consumption. After a real server
+launch, the server stops with its worker alive; a fresh tracker checks actual
+HTTP posts against the production trail. Repeated ticks yield one unaged post,
+one aged raw-client post and then both requests exactly once through the
+normalized client, four posts total. The current subagent-request leg retains
+main Stop within 1000 ms, waiting with one open unproven request, exactly one
+prompt across two ticks and real denial closure.
+
+`displayed-state-assertions.ts` joins every expected request/trail event to one
+actual HTTP response and every post back to one event. It checks all destinations,
+counts, success, instance, channel, text, blocks and `args_token_like == false`,
+rejecting between-leg posts and an extra-channel post planted in a copy. Host
+`displayed-state-observations.test.ts` uses synthetic copies to check these
+oracles; those controls supply no native runtime result.
 
 The host suite also exercises both entrypoints' closing assertions and cleanup
 recheck with malformed AD/tmux records and prohibited invocations. Its isolated
@@ -2862,8 +3015,11 @@ fmk mode. Sourcing also:
   `install_ad_legacy_displayed`, which installs the separately verified
   legacy displayed-state fixture only into a fresh agent-director directory,
   using this scenario's isolated HOME, store and tmux socket. The default
-  `release` selects 0.18.8; a shared-mode script that sets `SCENARIO_AD_START`
-  fails. All current-package legs keep the pinned 0.18.8 npm client;
+  `release` selects the image's recorded runtime (committed base 0.18.8;
+  candidate overlay during RC qualification); a shared-mode script that sets
+  `SCENARIO_AD_START` fails. Current-package RC legs use the matching candidate
+  client; package/lock pins remain 0.18.8. Test 20 separately installs verified
+  real 0.18.8 in a fresh HOME/store for its floor refusal without changing that client;
 - writes no agent-director `config.toml`, so agent-director runs on its
   default settings. Scenarios 10, 20 (Test 23) and 24 (Test 26) are the exceptions: they
   write a `[tmux]` table with `write_ad_settings` (see Harness agent-director
@@ -2909,14 +3065,35 @@ The agent-director shim (`fixtures/agent-director-shim.sh`):
   file, so one log holds every call of either binary), in one line format of six TAB-separated fields,
   stated in the shim's header and nowhere else. A reader of invocations takes
   only the lines whose first field is `call`; the other kinds are `fault` and
-  `stop` (reserved for `stub-claude.sh`). Optional call ends use the separate
-  `.ends` sidecar. Every install, re-shim, swap, hide and
+  `stop` (reserved for `stub-claude.sh`). Every verb reaching the normal exec
+  path is eligible for asynchronous exit observation, including input and
+  reconnect calls; optional end records use the separate `.ends` sidecar.
+  Every install, re-shim, swap, hide and
   restore moves only the shim and the binary, so the log keeps every line;
 - carries a marker line. `check_ad_shim` fails unless the standard path holds
   a regular, executable file (not a symlink) carrying it, with an executable
   binary beside it that is not the shim; every install, re-shim, swap and
   restore runs it after its change. `check_ad_admin_shim` makes the same
   check at the admin path.
+
+An end record is a process-exit upper bound sampled after pidfd-confirmed death,
+not an AD success result. Match its original physical call byte offset, PID,
+server PPID and exact start; absent/invalid/partial evidence, failed observation
+and early synthetic returns leave completion unknown. The observer preserves
+native argv, IO and exit status, and adds no main-log kind or AD call.
+
+`round11-repairs.test.ts` runs the real unmodified shim, selector and pidfd
+observer against an owned inert `.real` executable: send-keys/resume stay
+outstanding while alive and settle only with an exact post-exit end record.
+Unavailable observation stays unknown after exit; the PID-namespace offset seam
+supplies only the owned log size, never an end record or exit verdict.
+Selector controls cover all 22 supplied callable verbs, admin verbs and uncertain
+syntax in 31 cases; these host controls provide no native runtime qualification.
+
+Test 0's image-only self-check requires a live observer, no premature end and
+exact post-death pairs for `version`, `send-keys`, `resume`, `spawn`, `read-pane`
+and `get-many`. Existing IO/status/PID/FD/cleanup controls remain; process exit
+does not establish application success or change Test 21's C/E expectations.
 
 Hook commands name the executable behind the shim: `.real` on older AD
 releases, or `versions/<id>/agent-director` on AD 0.19.0 and later. These
@@ -3180,11 +3357,23 @@ itself, how many lines and their numbers.
 | `assert_no_cscb_include_finished` | any finished-row kill, agent-director-admin's `kill-finished` or an agent-director `kill` call carrying `--include-finished` (`-` or `--`, with or without `=<value>`), whose parent is not the scenario's own shell or a subshell of it (a command substitution or pipeline element included): a parent whose command line is `SCENARIO_SHELL_CMDLINE` and that no CSCB process held | some agent-director call's parent is a bot server the scenario started (its version probe) |
 | `assert_no_cscb_delete` | any `delete` call (agent-director-admin's, or an earlier agent-director's) whose parent is not the scenario's own shell or a subshell of it, told apart as for `assert_no_cscb_include_finished`. Any other parent fails, a CSCB process the record does not hold included (a server refused before it wrote its PID file). The harness's own `ad_delete_unusable_row` passes. The failure text is "run delete from a parent other than the scenario's own shell or a subshell of it" | (no positive control) |
 
-Ordinary fmk scripts end with all three, in their own shell, whatever the tmux
+Ordinary serving fmk scripts end with all three, in their own shell, whatever the tmux
 shim's mode. The positive controls keep an empty or bypassed log from passing:
 both need the scenario's own CSCB lines, so these scripts start at least
 one bot server, and have agent-director run tmux for at least one of their CSCB
 processes.
+
+Only the exact `test-43-fmk-displayed-legacy` entrypoint uses
+`assert_legacy_teardown_no_finished` for the include-finished assertion. It
+keeps the same negative checks, but its positive control requires an AD shim
+`call` parented by the recorded CSCB `run` process within that process's lifetime,
+with argv exactly `[SCENARIO_CLI, stop, --stop-bots]`. Missing calls, foreign
+parents, generic drivers, server substitutes and out-of-lifetime calls fail.
+
+Test 43 keeps `assert_no_server_tmux` and `assert_no_cscb_delete`, same-shell
+closure and cleanup rechecks, original exit status and credential-safe
+diagnostics. Its teardown control needs no server record and supplies no
+serving or native-input proof.
 
 Only the exact names `test-41-fmk-real-codex`, `test-111-fmk-real-codex-ai-ac11`,
 `test-112-fmk-real-codex-ai-ac12`, `test-115-fmk-real-codex-ai-ac15`,
@@ -3469,8 +3658,9 @@ The contract for a scenario:
 
 These hold for every fmk script:
 
-- It runs on the current runtime (0.18.8 binary, agent-director-admin and
-  installer) with the separately pinned 0.18.8 client, unless it selects the
+- It runs on the image's recorded runtime/client, with committed base pins
+  still 0.18.8 and the frozen candidate overlay used for RC qualification,
+  unless it selects the
   0.10.0 migration fixture or the isolated 0.17.0 displayed-state fixture
   through `SCENARIO_AD_START`. It runs at
   agent-director's default settings, with no `config.toml`, unless it is
@@ -3486,7 +3676,9 @@ These hold for every fmk script:
   `agent-director-shim.sh` in front of the agent-director binary.
 - It ends with `assert_no_server_tmux`, `assert_no_cscb_include_finished` and
   `assert_no_cscb_delete`, or `assert_codex_d1_safety` for the exact six
-  Codex D1 entrypoints, whatever the shim's mode. The trap fails a script
+  Codex D1 entrypoints, whatever the shim's mode. Only exact Test 43 replaces
+  the include-finished assertion with `assert_legacy_teardown_no_finished`.
+  The trap fails a script
   that skips its required assertions (see Closing assertions).
 - Where a scenario has a human act, the harness plays the human from the
   scenario's own shell, never from a CSCB process: `ad` or `ad_capture` as a
@@ -3567,7 +3759,7 @@ script's header comment is its full specification.
 | 16 | `test-14-fmk-kill-fails.sh` (leg 0, its first) | Seed legacy rows A, B, P and Q on 0.10.0; end all workers with the old CLI and reconcile every row to `ended` or `missing` before `install_ad_release`. Verify migration preserves identity, session name, labels and exact terminal state, then rebuild released live fixtures with `--reuse-finished` using the migrated ids and session names. P's `pending` state without a launch start is injected only after upgrade | The first start sweep keeps all rows and performs bounded kills; A's current released launch owns its session, so targeted `fail-kill` drives every retry and the orphan-cleanup alert. P latches without a CSCB kill; Q is retired as absent at start. Cleanup ends fixture sessions and reconciles rows before later legs. From AD 0.18.0 the sweep list marks P missing: P is kept without a kill or launch-start latch, then its reuse spawn latches as `leftover` with one CONFLICT notice; the summary is `4 k (4-k) (3-k) 1 0`. | Released live fixtures after quiescent migration; targeted tmux `fail-kill` for A; `at-once` workers for A, B and Q, `silent` for P; no worker crosses the installer |
 | 2 | `test-14-fmk-kill-fails.sh` | The start sweep (a persona removed while its worker runs); a `config_dir` mismatch, met at the collision ladder's `pending` branch by a start; a `cwd` mismatch, met by a running server's first pending-only retry. `resume_enabled=false` is not driven here: leaves it, with `ErrSpawnNotResumable` with dead evidence, to unit test (dead evidence means the session is gone, so agent-director's kill sends no kill for the shim to fail) | Every kill try answers `ErrTmuxKillFailed`, `KILL_RETRY_TRIES` tries; no CSCB delete or launch (spawn or resume) of the leg's id follows; the row is kept (read afterwards, present). One alert is routed at the start sweep, one `orphan-cleanup` startup-errors entry and one server-log line, nothing to Slack; at a `config_dir` or `cwd` mismatch, one ordinary alert at the persona's destination, quoting agent-director's description, and no second alert through one further retry (no post of any text at the destination for a hold of at least 5 s and at least twice the first alert's latency plus 5 s, and the same count just before the leg's stop). No `tmux-unresponsive` post and no `tmux-unresponsive` started line (for the start sweep, for any persona) | tmux-shim `fail-kill` for the kills checked (`log` while a leg launches); stub modes `startup-trust` (reporting, the start sweep's persona) and `silent` (the mismatch personas, whose rows stay `pending`); the mismatch made by re-pointing a symlinked directory (`repoint_symlink`); agent-director's default settings, no `config.toml`, so `kill_exit_wait_ms` is its default, 5000 ms, measured (slowest exit 603 ms), and the retry makes 3 tries 2 s apart; `health_check_interval` 0; starts on 0.10.0 (`SCENARIO_AD_START=0.10.0`), with scenario 16's seeding quiesced before `install_ad_release` and its live fixtures rebuilt afterwards, so legs 1 to 3 run on the release; values from `fixtures/fmk-texts.ts`; posts from the Slack stub's record |
 | 15 | `test-14-fmk-kill-fails.sh` (leg 4, after scenario 2's legs) | A persona removal's teardown: persona R (a Slack destination, its worker reporting in) is up and its row `waiting`; the operator removes R from `config.json` and confirms the apply by renaming the pending file to the apply file (README "Reload") | R's teardown kill: each of its `KILL_RETRY_TRIES` tries answers `ErrTmuxKillFailed`, its tries ending exhausted; exactly one `persona-teardown-notice` startup-errors entry naming R, carrying the alert's ordinary version with the log-only closing sentence, and one server-log line of it; no CSCB delete; R's row present; R's key in the retired-key record with cause `removed`; nothing about R in the Slack stub's record after the edit, no `tmux-unresponsive` post and no `tmux-unresponsive` started line for R's key | tmux-shim `fail-kill` limited to R's session name, session id and pane id (`tmux_shim_mode fail-kill --targets`), `log` at the leg's end; stub mode `startup-trust`; agent-director's default settings; `health_check_interval` 0; values from `fixtures/fmk-texts.ts`; posts from the Slack stub's record |
-| 6 | `test-18-fmk-wedged.sh` | Personas A and B (kept) and X1, X2 and X3, each with its own key, credentials, channel (its Slack destination) and directories, launched in `log` until each row reads `waiting`. The harness plays the operator: a plain `stop` (every worker keeps running and every row stays live), X1 to X3 removed from `config.json`, the last-applied record moved aside (so the next start applies `config.json` as it stands), `wedge`, then a live start. Section 1 is that start's sweep (`reconcileOrphans`): the release's `list` is a store read with no tmux call, so it lists all five rows and reaches the kills of X1 to X3's live rows. Section 2 is A's and B's condition: their rows are kept, the start pass's plain spawns collide and route to `get`, and the start pass and each retry run the reconnect (fresh AD row/local guards, then separate reconnect text and Enter), whose tmux verbs are refused; the first refusal starts the persona's `tmux-unresponsive` condition and arms its retry timer, whose retries fall at 30, 90, 210, 450 and 750 s after it. The onset falls due at the first retry at least `TMUX_UNRESPONSIVE_ONSET_FLOOR_MS` after the first refusal and the alert once the threshold has passed; `wedge` is kept until both alerts have posted, so the retry at 450 s is the first after the unwedge. A separate startup leg starts refused R beside supported S in fresh state with faults reset. A subsequent cycle reuses that state after the leg's normal stop, restores R once, then previews/confirms refusal and restoration beside S; no restart follows the final restoration. | Section 1: the sweep's summary line reads 5 listed, none killed, 5 kept with 3 kills failed, 3 keys recorded as retired and none left for a latch; the first swept row gets exactly `KILL_RETRY_TRIES` (3) CSCB `kill` calls, its per-try lines (`killRetryTryLine`) ending `KILL_RETRY_NEXT_AGAIN` and then, on the last, `KILL_RETRY_NEXT_EXHAUSTED`, and each later row exactly 1, its one per-try line ending `KILL_RETRY_NEXT_BUDGET_SPENT` (the pass's retries are spent); the sweep's duration, from its CSCB `list` carrying the `service` label (read from the agent-director shim's log, as the sweep logs no start line) to its summary line, is at most (3 + the later rows) × CSCB's agent-director call timeout + 2 × `KILL_RETRY_SPACING_MS`, 304 s at the defaults (the measured duration is logged); CSCB makes no `delete`, and every X row is present (harness `get`). Section 2, for each of A and B: exactly one `tmux-unresponsive` started line; at most one onset post and none after its alert; exactly one alert, posted more than the alert threshold (360 s at agent-director's defaults) after the first refusal, and exactly one recovery, posted after the unwedge, each at the persona's destination as the persona notifier's prefix and then the printer's body; no restart-cap notice, cap-reached line, retry entry's cap-skip line or retry timer stopped at the cap; CSCB calls naming its id continue after its alert; no CSCB `kill`, `delete`, `resume` or reuse spawn naming its id, and the start pass's one plain spawn is the only `spawn` naming it (no relaunch); its row is present. Logged as `NOTE:` lines, not asserted: each persona's CSCB calls by verb, whether its onset posted, every post at its destination (readiness and notices use AD state and refusals only) and the status reads between the first swept row's tries. Ends with the three closing assertions. The supported peer authenticates, connects, gains MCP admission and completes one uniquely identified Slack delivery with one ACK and exact receipts; the refused persona gets no Slack/socket service, MCP admission or persona-specific CSCB AD call from start through normal stop, with exactly one safe startup-error/log and no Slack refusal post. The cycle checkpoints both AD/session/Conversation and MCP identities, leaves unconfirmed edits inactive, then observes target Slack close and old MCP HTTP 404 while its agent keeps running and S delivers a new uniquely acknowledged item. CSCB target calls are zero from just before refusal confirmation through both releases and throughout the following refused interval; harness observations are excluded by provenance, with no get/status exception. Two refused-time /interject items remain accepted-only until restoration, then drain in order with exact receipts/transcript and no extra input or trigger. Matching-live restoration makes one rejected plain-spawn probe, no new worker or resume, and keeps the Conversation. Scenario evidence lives in `refusal-cycle/`; the expected summary is `cycle refused: shim=<before>:<refused>:<restore>; transition-calls=0 confirmed-calls=0 old-MCP=404 peer-receipts=2 queued=2`, followed by the restored FIFO/identity/call summary and measured elapsed time. These are scenario assertions, not a reported live pass or an exactly-once transport guarantee. | tmux-shim `log` while the personas launch, `wedge` (its default 60 s delay, longer than every tmux call timeout at agent-director's defaults) from just before the wedged start until both alerts have posted, then `log`; stub mode `startup-trust`; agent-director's default settings, no `config.toml` (alert threshold `adAlertThresholdMs` of the defaults); CSCB's agent-director call timeout at its default (`DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS`); `health_check_interval` 0 in `config.json`, so no health tick runs; the release start (`SCENARIO_AD_START` unset); live starts against the Slack stub; values from `fixtures/fmk-texts.ts`; posts from the Slack stub's record |
+| 6 | `test-18-fmk-wedged.sh` | Original Typed wedge fixtures. Personas A and B (kept) and X1, X2 and X3, each with its own key, credentials, channel (its Slack destination) and directories, launched in `log` until each row reads `waiting`. The harness plays the operator: a plain `stop` (every worker keeps running and every row stays live), X1 to X3 removed from `config.json`, the last-applied record moved aside (so the next start applies `config.json` as it stands), `wedge`, then a live start. Section 1 is that start's sweep (`reconcileOrphans`): the release's `list` is a store read with no tmux call, so it lists all five rows and reaches the kills of X1 to X3's live rows. Section 2 is A's and B's condition: their rows are kept, the start pass's plain spawns collide and route to `get`, and the start pass and each retry run the reconnect (fresh AD row/local guards, then separate reconnect text and Enter), whose tmux verbs are refused; the first refusal starts the persona's `tmux-unresponsive` condition and arms its retry timer, whose retries fall at 30, 90, 210, 450 and 750 s after it. The onset falls due at the first retry at least `TMUX_UNRESPONSIVE_ONSET_FLOOR_MS` after the first refusal and the alert once the threshold has passed; `wedge` is kept until both alerts have posted, so the retry at 450 s is the first after the unwedge. A separate startup leg starts refused R beside supported S in fresh state with faults reset. A subsequent cycle reuses that state after the leg's normal stop, restores R once, then previews/confirms refusal and restoration beside S; no restart follows the final restoration. | Section 1: the sweep's summary line reads 5 listed, none killed, 5 kept with 3 kills failed, 3 keys recorded as retired and none left for a latch; the first swept row gets exactly `KILL_RETRY_TRIES` (3) CSCB `kill` calls, its per-try lines (`killRetryTryLine`) ending `KILL_RETRY_NEXT_AGAIN` and then, on the last, `KILL_RETRY_NEXT_EXHAUSTED`, and each later row exactly 1, its one per-try line ending `KILL_RETRY_NEXT_BUDGET_SPENT` (the pass's retries are spent); the sweep's duration, from its CSCB `list` carrying the `service` label (read from the agent-director shim's log, as the sweep logs no start line) to its summary line, is at most (3 + the later rows) × CSCB's agent-director call timeout + 2 × `KILL_RETRY_SPACING_MS`, 304 s at the defaults (the measured duration is logged); CSCB makes no `delete`, and every X row is present (harness `get`). Section 2, for each of A and B: exactly one `tmux-unresponsive` started line; at most one onset post and none after its alert; exactly one alert, posted more than the alert threshold (360 s at agent-director's defaults) after the first refusal, and exactly one recovery, posted after the unwedge, each at the persona's destination as the persona notifier's prefix and then the printer's body; no restart-cap notice, cap-reached line, retry entry's cap-skip line or retry timer stopped at the cap; CSCB calls naming its id continue after its alert; no CSCB `kill`, `delete`, `resume` or reuse spawn naming its id, and the start pass's one plain spawn is the only `spawn` naming it (no relaunch); its row is present. Logged as `NOTE:` lines, not asserted: each persona's CSCB calls by verb, whether its onset posted, every post at its destination (readiness and notices use AD state and refusals only) and the status reads between the first swept row's tries. Ends with the three closing assertions. The supported peer authenticates, connects, gains MCP admission and completes one uniquely identified Slack delivery with one ACK and exact receipts; the refused persona gets no Slack/socket service, MCP admission or persona-specific CSCB AD call from start through normal stop, with exactly one safe startup-error/log and no Slack refusal post. The cycle checkpoints both AD/session/Conversation and MCP identities, leaves unconfirmed edits inactive, then observes target Slack close and old MCP HTTP 404 while its agent keeps running and S delivers a new uniquely acknowledged item. CSCB target calls are zero from just before refusal confirmation through both releases and throughout the following refused interval; harness observations are excluded by provenance, with no get/status exception. Two refused-time /interject items remain accepted-only until restoration, then drain in order with exact receipts/transcript and no extra input or trigger. Covered restoration makes one rejected plain-spawn probe, one conditional pause and one explicit busy_send resume, with exactly one replacement worker and the same native Conversation; the original Typed retained-worker/zero-resume assertions stay separate. Scenario evidence lives in `refusal-cycle/`; the expected summary is `cycle refused: shim=<before>:<refused>:<restore>; transition-calls=0 confirmed-calls=0 old-MCP=404 peer-receipts=2 queued=2`, followed by the restored FIFO/identity/call summary and measured elapsed time. These are scenario assertions, not a reported live pass or an exactly-once transport guarantee. A separate covered wedge/recovery persona is independent of the earlier covered refuse/restore cycle: its exact two-attempt sequence is spawn, conditional pause, failed resume before unwedge, then spawn and resume after unwedge, with two collision diagnostics and existing retry-1 evidence. It preserves native session/path with exactly one replacement, no reuse/extra pause/raw-key/destructive fallback, and leak-checked evidence under `/test-results/test-18-covered-wedge/`. | tmux-shim `log` while the personas launch, `wedge` (its default 60 s delay, longer than every tmux call timeout at agent-director's defaults) from just before the wedged start until both alerts have posted, then `log`; stub mode `startup-trust`; agent-director's default settings, no `config.toml` (alert threshold `adAlertThresholdMs` of the defaults); CSCB's agent-director call timeout at its default (`DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS`); `health_check_interval` 0 in `config.json`, so no health tick runs; the release start (`SCENARIO_AD_START` unset); live starts against the Slack stub; values from `fixtures/fmk-texts.ts`; posts from the Slack stub's record |
 | 7 | `test-19-fmk-reuse.sh` | First a harness check of the two harness additions on a stub the harness starts itself (`seed_unlabelled`, no agent-director and no CSCB process): in `transcript-on-first-message` no transcript exists at its dialog, nor after Enter reports it in, nor for 2 s after a typed `/exit`; one exists once a line is typed, the typed exit sentinel ends it, and `stub_type_line` aimed at a missing pane fails. Then two legs, each with its own persona: E with `resume_enabled=false`, and F with a missing transcript (`resume_enabled` true). Each persona's first life comes up (`waiting`); the harness types the exit sentinel, so the row reads `ended`; in leg F the harness unlinks the transcript file, the path under `SCENARIO_ROOT` that the row's `jsonl_path` names. The persona's directory is switched to `transcript-on-first-message`, then a plain `stop` and a start: CSCB's spawn collides with the finished row and, in E, reuses it with no `resume`; in F, CSCB's `resume` meets `ErrJsonlMissing`, the lost-transcript diagnosis runs, then the reuse spawn | A background harness `get`, started before the start, observes `waiting` with a session after the leg mark. The AD trail must also contain the same instance's pending-to-waiting SessionStart transition and an applied SessionStart hook for that observed session after the mark; publication is awaited separately. Catching the transient pending window is not required and no fixed report-in delay is inserted. Exactly one CSCB-parented `spawn` of the persona's id carrying `--reuse-finished` (the agent-director shim's argv) after the leg's mark. E: no CSCB `resume`. F: a CSCB `resume`, and exactly one lost-transcript diagnosis line for the id, logged no later than the reuse spawn's call. A harness `get`'s `prior_sessions` does not hold the first life's session id. Exactly one server-log `pre_trust` line for the reuse spawn, with value `ok`. CSCB makes no `delete`, and the row is present. Then, with the server stopped by a plain `stop` and the new life ended by the exit sentinel before any message, the harness's own `resume` of the id (`ad_capture`) exits non-zero answering `ErrJsonlNeverWritten`, and the row is present. Logged as `NOTE:` lines, not asserted: each leg's CSCB calls of its id by verb, the new life's session id and `transcript_status`, the diagnosis's verdict (its startup-errors entries) and how many reads saw `pending`. Scenario 12's legs follow (next row), then scenario 18's, then the three closing assertions. From AD 0.18.0 the background observer reads the store, so it cannot mark the row itself. | Stub modes `startup-trust` (each first life) and `transcript-on-first-message` (each new life; a harness addition); `stub_type_line` with `STUB_EXIT_SENTINEL` (harness additions); each persona's `claude_config_dir` holding a `.claude.json` of `{}`, so agent-director's pre-trust answers `ok`; agent-director's default settings, no `config.toml`; `health_check_interval` 0 and `session_restart_delay` 0 in `config.json`; between legs `config.json` rewritten and the last-applied record moved aside while the server is stopped; the release start (`SCENARIO_AD_START` unset); live starts against the Slack stub; values from `fixtures/fmk-texts.ts` |
 | 12 | `test-19-fmk-reuse.sh` (legs G and H, after scenario 7's legs) | Two legs, each with its own persona and a background harness `get` of its row until it reads `waiting` again. G, a `missing` row with no session id beside a leftover holding its name: G launches with the `silent` stub, so its row reads `pending` with a launch start and no `session_id`; before G (agent-director's pending grace) has passed from the launch start, the harness types the exit sentinel into G's pane (no hook fires, and the session closes with the stub), seeds a leftover (`seed_leftover`) named G's session name, labelled as an earlier launch of G's id with the store's own id (`ad_store_id`, `ad_owner_label`) and its pane carrying `ad_pane_label`'s label, running the `silent` stub, and switches G's directory to `startup-trust`. CSCB's own pending-row runs mark the row `missing` past G; its `resume` answers `ErrNoSessionId`, and the reuse spawn follows, refused while the leftover runs; after at least two refusals the harness ends the leftover by its session id (`end_session`). H, an `ended` row with a stale `config_dir` label beside its remaining session: H comes up (`waiting`); the harness sets `remain-on-exit` on its session and types the exit sentinel, so the row reads `ended` and the session stays with its pane dead; `repoint_symlink` re-points H's `claude_config_dir` symlink, then a plain `stop` and a start: CSCB's collision `get` reads the row `ended` with a `config_dir` label that is not the persona's, so it makes a reuse spawn and no `resume`, refused while the session remains; after at least two refusals the harness ends that session by its session id | G: a background read of `missing`, with a CSCB-parented `find-missing` after the leg's mark no later than it, and no `find-missing` from any other process; at least one CSCB `resume` of G's id, and a server-log line naming `ErrNoSessionId` on a resume of G no later than the first CSCB reuse spawn. H: no CSCB `resume` of its id; every CSCB-parented `spawn` of its id without `--reuse-finished` is the collision ladder's first spawn of an attempt, with its `ErrInstanceIdCollision` line. Each leg: every CSCB reuse spawn made before the harness began ending the session (at least two) has its refusal line before then, each UNAVAILABLE or CONFLICT (the class `classifyAdError` gives the error name the line names), apart from at most one in flight across that time, accepted either way; none succeeded before then; exactly one reuse spawn succeeded once the harness had ended the session; the row reads `waiting` with a session id (H's other than its first life's); CSCB makes no `delete`; at least one background read answered and none answered `ErrSpawnNotFound`, so the row was present throughout. Logged as `NOTE:` lines, not asserted: each refusal's error name and description (G's leftover met as CONFLICT, the retry at the latch re-check; H's session met as UNAVAILABLE while still stopping, the retry at the retry timer), the background reads' states in order, the posts at the persona's channel (for G, the held and cleared notices), the reuse's `pre_trust` value, each leg's CSCB calls of its id by verb, and agent-director's trail records naming G's id. Each leg ends with a plain `stop` and the harness ending the new life; scenario 18's legs follow (next row), then the three closing assertions. From AD 0.18.0 the observer reads the store and the missing tick is attributed to a CSCB active read or find-missing call. | Stub modes `silent` (G's first life and its leftover) and `startup-trust` (G's new life, H's lives); `stub_type_line` with `STUB_EXIT_SENTINEL`; `seed_leftover`, `ad_store_id`, `ad_owner_label`, `ad_pane_label`, `set_remain_on_exit`, `repoint_symlink` and `end_session`; H's `claude_config_dir` a symlink under `SCENARIO_ROOT` to one of two directories, each holding a `.claude.json` of `{}`; agent-director's default settings, no `config.toml` (G from `adGraceMs` of the defaults); `health_check_interval` 0, `session_restart_delay` 0 and `resume_enabled` true in `config.json`, rewritten with the last-applied record moved aside before each leg; the release start (`SCENARIO_AD_START` unset); live starts against the Slack stub; the harness runs no `find-missing`; values from `fixtures/fmk-texts.ts` |
 | 18 | `test-19-fmk-reuse.sh` (legs J and K, after scenario 12's legs) | Two legs, each with its own persona, whose first life comes up (`waiting`) and is messaged: the harness reads the life's session id and `cwd` (`get`), checks that no transcript is at the path agent-director's `resume` looks for that session under the persona's `claude_config_dir` (`<CLAUDE_CONFIG_DIR>/projects/<slug of the cwd>/<session id>.jsonl`), types a first message (`stub_type_line`) and waits for the transcript there, so the old session would be resumable if CSCB resumed it. J, removed and re-added: the operator removes J from `config.json` (no persona left) and confirms the apply by renaming the pending file to the apply file (README "Reload"), checked to be absent before the edit; then a plain `stop`, a start with no persona, and the operator adds J back with the same key, working directory and `claude_config_dir` and confirms the apply. K, `credentials_file` changed: the operator points K's `credentials_file` at a second credentials file and confirms the apply, a destructive modify | Each apply's `reload-applied` line after the leg's mark, for its counts (J's removal 1 removed, J's re-add 1 added, K's change 1 destructively modified). J after the removal: J's session ended (the teardown's kill, the tmux shim in `log`), the retired-key record gives J's key the cause `removed`, and J's row is present. K after the change: the retired-key record's cause for K's key, when it still has an entry, is `destructive-modify` (by then the new life may have begun and the entry been cleared). Each leg: the row reads `waiting` with a session other than the old one; the first CSCB-parented `spawn` of the persona's id after the re-add's or change's mark carries `--reuse-finished`; a harness `get` shows the old session neither as current nor in `prior_sessions` (an array); from the removal's or change's mark on, no CSCB `resume` of the id, and CSCB makes no `delete`. Logged as `NOTE:` lines, not asserted: the messaged row's `jsonl_path` and `transcript_status`, the persona's CSCB spawns after the mark (how many carry `--reuse-finished`), its CSCB calls by verb, the new life's `transcript_status` and `prior_sessions`, and a destructive modify's retired-key entry already cleared. Each leg ends with a plain `stop` and the harness ending the new life with the exit sentinel; the three closing assertions follow. From AD 0.18.0 the background lifecycle observer reads the store instead of issuing active gets. | Stub mode `transcript-on-first-message` for every life of J and K; `stub_type_line` (the message, and `STUB_EXIT_SENTINEL`); tmux-shim `log`, so a teardown's kill succeeds; J's and K's `claude_config_dir` the scenario HOME's `.claude`, the directory the stub writes every transcript under, holding a `.claude.json` of `{}` (agent-director records no `jsonl_path` for a transcript written after SessionStart, and its `resume` then looks under `<CLAUDE_CONFIG_DIR>/projects`); K's second credentials file written at run time with its own fake token pair under its own label, which the Slack stub answers ok; agent-director's default settings, no `config.toml`; `health_check_interval` 0, `session_restart_delay` 0 and `resume_enabled` true in `config.json`, the first life's config written with the last-applied record moved aside while the server is stopped, later edits made on the running server and confirmed by the apply file; the release start (`SCENARIO_AD_START` unset); live starts against the Slack stub; values from `fixtures/fmk-texts.ts` (the pending and apply files' suffixes, `reloadAppliedLogLine`, `retiredKeysPath`, `RETIRED_KEY_CAUSE_REMOVED`, `RETIRED_KEY_CAUSE_DESTRUCTIVE_MODIFY`) |
@@ -3579,6 +3771,139 @@ script's header comment is its full specification.
 | 22 | `test-25-fmk-pre-trust.sh` | test-25 | Pre-trust diagnostics and b.o72 default/custom config-dir env isolation; no automatic startup answer. |
 | 10 | `test-22-fmk-wrong-server.sh` | Part A: two harness `find-missing` runs (`ad_capture`) while the persona's worker runs, one with `TMUX_TMPDIR` set for that call only to an empty directory under `SCENARIO_ROOT`, one with `TMUX` set for that call only to a second tmux server (`start_second_tmux_server`). Part B: the harness's one store statement (`ad_store_mark_finished <id> missing`, scenario 10 part B's), made once the session is older than the larger `[tmux]` minimum; then the bot server restarted without teardown (a plain `stop`, then `start`), whose bring-up makes a plain `spawn` (agent-director answers `ErrInstanceIdCollision`) and then a `resume`; the latch re-check's probe; the human's finished-row kill, `ad_kill_include_finished` (agent-director-admin's `kill-finished`) from the scenario's own shell; the re-check after it | Part A: each run exits 0 with an `ids` array that does not hold the persona's instance id, logged with the scenario's shell as parent, and the prefix assignment does not outlive the call; the script does not check that each run saw the other environment (the shim logs arguments and parent, not environment). Then the row still reads `waiting` and the worker runs, and over one re-check interval and 5 s more no CSCB process makes a `resume`, `spawn`, `kill`, `read-pane` or `send-keys` for the persona, nor any `find-missing`; no post and no latch or relatch line (`conflictLatchSetLineHead <key> latched` and `relatched`). That hold is a no-trigger window: nothing in it would make CSCB call for the persona (no health tick, no latch, no restart), so its no-call checks cannot fail on their ownA's "CSCB does nothing" rests on the two runs' `ids` checks and on the row still reading `waiting` with the worker running after them, and the hold only shows that nothing follows. Part B, the latch: the new bot server's `resume` meets the own-id CONFLICT (`CONFLICT_OWN_ID_PHRASE`); an UNAVAILABLE line carrying `STILL_STOPPING_PHRASE` or `STILL_STARTING_PHRASE` may come before it, and none after (the wait past the starting-session bound means none is expected); the persona latches with `LATCH_CASE_OWN_ID` (its latch line: the printed `conflictLatchSetLineHead <key> latched`, the case, then agent-director's description carrying `CONFLICT_OWN_ID_PHRASE`); exactly one post, carrying in order the persona prefix with `CONFLICT_NOTICE_FIRST_LINE_HEAD` and the quoted session name, `conflictCaseSentence`, `CONFLICT_NOTICE_POINTER_LINE` and `CONFLICT_NOTICE_HUMAN_ONLY_LINE` (`src/conflict-latch.ts`), with no session-ending command form in its CSCB-authored lines (`sessionEndingCommandsIn`). The held latch, over two re-checks: each window holds exactly one `status` and then one `read-pane --n-lines` `PROBE_PANE_READ_LINES` by the bot server (`version()` left out), each round logs its round line, printed whole by `latchRecheckRoundLine` with `RECHECK_STEP_TABLE`, `RECHECK_CALL_PROBE` and the answer `still-latched (pane)` (composed inline by src/session-manager.ts runLatchRecheckRound from `RECHECK_VERDICT_STILL_LATCHED` and `PANE_READ_PANE`), no further post, the worker runs and the row reads `missing`. The kill: `kill_sent` true, the session and worker gone, and the row unchanged: every column after the kill holds its value from before it (`_scenario_row_diff_check`, whose failure names each changed column with its values before and after). The clear: from the second re-check to the first `resume` after it, exactly `status`, the one-line `read-pane`, `find-missing` and `resume`, once each; the round logs its round line, printed by `latchRecheckRoundLine` with the call `<probe>+find-missing+<resume>` (`RECHECK_CALL_PROBE`, `RECHECK_CALL_RESUME`) and matched up to the answer's `probe-cleared (gone);` (composed inline by src/session-manager.ts from `PANE_READ_GONE`, agent-director's `ErrTmuxCaptureFailed`); the row reads `waiting` again; the second and last post of part B is exactly `formatPersonaNotice` of `conflictRecoveryText` with `LATCH_RECOVERY_REASON_RETRY_NOT_REFUSED`; once that post has settled, the whole window from the second re-check holds exactly one CSCB `resume` of the instance id and exactly one CSCB `find-missing`. Close: one finished-row kill in the shim log, the harness's, parented by the scenario's shell; no CSCB `kill`, and no CSCB `spawn` from the latch on | tmux-shim `log`; the stub's `startup-trust` hold (`STUB_MODE_STARTUP_TRUST`); `health_check_interval` 0; `agent_director_poll_interval_ms` at its allowed maximum (`MAX_AGENT_DIRECTOR_POLL_INTERVAL_MS`, src/config.ts), so the permission poller's `list` calls do not fall in the counted re-check windows; the `[tmux]` table (`write_ad_settings`) with `stopping_window_seconds` 30 and `starting_session_seconds` 60, each at its minimum from `AD_SETTING_MINIMUMS <key>` (src/ad-settings.ts). Every text, phrase, label, interval, line count, latch line head and round line from `fixtures/fmk-texts.ts`; calls read with `cscb_ad_calls_between` / `cscb_ad_count_between` between `ad_shim_mark` marks, posts with `slack_record_mark` and `slack_label_posts`. Runs about ten minutes |
 The reconnect guard uses a fresh AD `waiting` row; no native pane is read.
+
+### Delivery-specific regression fixtures
+
+`assert_paired_boot_templates` requires each recorded server lifetime's boot
+pair in `busy_send` then `typed` order and each later applied-refresh pair in
+`typed` then `busy_send` order, with exact Template names/deliveries and no
+incomplete or extra calls. Pairing and reload-window consumption use PID plus
+process start identity with the matching state binding; a reused numeric PID
+starts a separate boot sequence.
+
+Reload order requires position windows in the same AD shim file, captured
+immediately before actual confirmation and immediately after observed completion.
+Both calls must fit one uniquely matching window (`> before`, `<= after`), and
+each window authorizes at most one pair. Timestamp-only overlap and missing,
+split, overlapping, reused or foreign windows fail.
+
+Confirmation cuts use `_scenario_reload_mark` to acquire the AD shim log
+inode's shared lock, verify the path's inode and count a complete, stable
+newline-terminated prefix through that descriptor after any active writer
+releases its lock. An unterminated tail or any failed cut rejects the window.
+This guarantee belongs only to `confirm_reload_with_marks`; the general
+`_scenario_log_mark`/`ad_shim_mark` primitive is unchanged.
+
+Both Test 26 confirmation sites use `confirm_reload_with_marks`, keeping the
+original `wait_for_log`/`wait_for_count` arguments, counts and wait bounds.
+Only successful confirmation/observation with one fresh same-state
+`reload-applied` and unchanged live PID/start publishes a window, without
+synthetic AD calls. Durable application precedes refresh and final
+`reload-applied` follows it; server-log timestamps do not prove reload order.
+
+`real-reconnect-proof.test.ts` drives the actual helpers with inert observations:
+marks admit a valid same-millisecond completion, while completion before the
+final call or after the next pair starts fails even within that millisecond.
+Controls also admit separate boot/refresh pairs for two lives sharing a PID
+and reject one life's window for the other. Boot setup adds no allowance to
+delivery or cadence budgets.
+
+Deterministic concurrent partial/complete-row controls in
+`real-reconnect-proof.test.ts` use inode-lock/FIFO handshakes: completing a
+partial row or appending complete rows while holding the writer lock puts
+those rows before the cut; abandoning an unterminated row fails without a
+numeric cut. Before/after-cut failures publish no window, and a failed
+before-cut leaves the pending file unconfirmed. These inert controls use no
+sleep or timing race.
+
+The original key/receipt fixtures explicitly select Typed in Tests 15/21/23/28/69,
+Test 18's old wedge portion, Test 17 scenario 13, Test 26 S and Test 42's delayed
+legacy receipt proof. Test 18's covered refuse/restore cycle, Test 26's other
+personas and Test 72's two routes remain distinct; successful covered pause
+verifies process exit and has no Typed successful-pause/live-worker counterpart.
+
+The separate covered legs retain these boundaries:
+
+| Script | Covered counterpart after original Typed checks |
+|---|---|
+| 21 | Actual refused/uncertain shutdown and checked-kill refusal preserve exact partial CLI results, retained rows, healthy-peer recovery and failed stop versus clean_restart server outcomes. Uses AD's default 30-second pause budget without a pause/settings override; added native cost is unmeasured. |
+| 23 | At least two read-only provenance-hold rounds at the existing cadence, then authority clearance and same-Conversation conditional pause/Busy Send resume with one replacement worker. |
+| 28 | External target rename requires full covered recovery or two positively observed target rechecks through a still-current ownership hold, at inherited cadence with own-server get/status calls. Empty windows and an already-connected peer are insufficient; clearance before/during observation requires the target's own readiness/MCP and complete conditional-pause/explicit-Busy-Send/same-Conversation/one-replacement proof. Peer progress, retained Typed sibling and unrelated-session safety remain separate. |
+| 42 | Stub: deterministic covered reconnect, ordinary head acceptance, exact AD Final/durable receipt and registered-hook working/idle_screen. Native Test 105 owns held-copy/seed-Stop overlap; the stub supplies no native custody proof. |
+| 69 | Stub: counted own instance/message `unknown-untyped` fault before AD admission, actual unknown lookup and one durable intent; no real held-copy claim. Retain local abandonment/history/reaction/notice, no delivered record/reminder/retype/cancel, successor completion/intake and reconnect/repeat-CLI/final-stop checks. Native Test 106 owns retained-copy custody/native intake, including the zero-or-one later copy limit. |
+
+Suspension fixtures establish recorded launch identity during setup: instance,
+native/tmux session, launch token, worker PID/start and pane PID/start/ID. Match
+the private pane/session and launch/store labels, recorded start, current-user
+process ownership and private cwd before signaling; never adopt a sampled PID/start.
+
+Shared setup seeds each private token's actual configured channel memberships
+and waits for every persona's membership-complete barrier before work is pushed.
+Covered Test 21/28 peers use distinct non-prefix keys validated through the
+production resolver. Lifecycle snapshots append verified
+`fixture_process_identity` from guarded store/process/private-pane ownership
+evidence bound to the get row; they never assume AD get exposes PID.
+
+STOP and CONT use that same identity with release registered before suspension.
+A later AD read failure does not block release of an otherwise verified owned
+worker; replaced process identity forbids CONT. No process environment or
+terminal content is inspected.
+
+The `covered-regressions.test.ts` suite includes inert identity/signal,
+hold/recovery and no-AD-timer controls; see [the fixture contracts](../docs/testing-guide.md#covered-regression-fixtures).
+These unpaid controls provide no native RC verdict or measured runtime; Test 28's
+two-recheck held branch retains default cadence and its added cost is unmeasured.
+
+Test 18's covered restoration uses one plain collision probe, one conditional
+pause, one explicit `busy_send` resume and exactly one replacement in the same
+native Conversation. Only its FIFO-drain proof permits identified confirmed
+`wait_turn` submissions; retain refused-window silence, peer service and no raw
+keys/kill/delete. Preserve leak-checked calls and before/drain/after snapshots
+under `/test-results/test-18-covered-restore/` on success/failure; original Typed
+retained-worker/zero-resume assertions remain separate.
+
+Test 21's original C/E and covered legs wait for new MCP connections and then
+passively require the restarted server's outstanding shim calls to finish before
+the next teardown experiment. The barrier binds `end-v1` completion records to
+original byte offsets, PID, server PPID and exact start; missing, foreign,
+duplicate, malformed or partial evidence cannot settle it, and it makes no AD
+call. Timeout holder/snapshot evidence is retained in
+`/test-results/test-21-reconnect-holders.json`; exact counts/outcomes and bounds
+stay intact, with no pause retry, new sleep or `ErrInternal` acceptance.
+
+Covered failure evidence is retained before cleanup under
+`/test-results/test-18-covered-wedge/`,
+`/test-results/test-21-fmk-teardown-covered/`,
+`/test-results/test-42-fmk-displayed-current-covered/` and
+`/test-results/test-69-fmk-abandon-head-covered/`; see the
+[fixture evidence contracts](../docs/testing-guide.md#covered-regression-fixtures).
+Test 21 binds TERM readiness to the established PID/session and requires the
+exact nonzero `ErrSpawnNotPausable`, `cause=exit_uncertain`, `signal_sent=true`
+answer, retaining original output/status and launch/claim/process evidence;
+its readiness cap changes no product timer or C/E outcome.
+
+Test 20 retains failing stage, public release record and directory/file mode
+diagnostics under `/test-results/test-20-historical-assets/`, with unchanged
+paths, pins and acquisition/install behavior.
+
+Test 72 counts actual worker Launches separately from at most one refused plain
+collision probe before a nonfresh Launch. Probe and Launch retain explicit
+delivery/Template checks, and the probe needs one extra exact own-persona
+collision diagnostic; decoded `--reuse-finished` and every equals form are
+rejected, including quoted arguments. Direct resume is valid; exact worker
+count/session and unique native `--resume` argv reject fresh fallback.
+
+Test 24's passive failure snapshot runs through `on_before_cleanup`, before
+teardown alters its row. Best-effort preparation/collection records handled-key
+counts, bounded lifecycle/hash/length/exit metadata, SessionEnd dispatch/return
+separately from AD application outcome/reason, and a safe final authoritative
+row or unavailable status; no raw input, settings, hook argv or environment dump.
+
+Unavailable cursors/counts remain unavailable, not zero. Diagnostic failures
+cannot prevent the original one sentinel send, alter/skip either original
+barrier or replace their failure status; missing evidence proves neither
+native consumption nor an AD defect. Native qualification and new/changed-script
+duration measurements remain pending the targeted RC run.
 
 ### Scenarios 8, 23 and 24 (Tests 20 and 26)
 
@@ -3596,8 +3921,16 @@ not a scenario.
 
 #### Scenario 8: test-20
 
-Test 20 shows this build never runs against an agent-director older than
-Phase 1. It runs in fmk mode on the release, with one persona, P, whose
+Test 20 checks both serving floors and retains its client-minimum/hold controls.
+Its actual 0.18.8 refusal leg uses a separate fresh contained HOME/store and
+verified downloaded binary/admin/installer because the candidate image overlay
+replaces the base executable. It keeps the candidate client so this branch's new
+imports load. Exactly one `ad-below-agent-delivery-floor` record names 0.19.0
+and the joint install; version probes only, no Bot/session/Slack service, and
+the parent candidate runtime is verified afterward. No stand-in supplies this
+actual historical-runtime proof. Qualification is pending the frozen RC.
+
+The remaining legs run in fmk mode on the selected release, with one persona, P, whose
 working directory selects the stub's `at-once` mode, and the Slack stub
 recording. CSCB's config sets `health_check_interval` 0 (no health tick
 relaunches P), `resume_enabled` false (P's finished row comes back only by a
@@ -3631,7 +3964,7 @@ step; every other change replaces only the binary behind it:
 
 | Leg | Behind the shim, in order |
 |---|---|
-| set-up | the current runtime (0.18.8) |
+| set-up | the selected current runtime (committed base 0.18.8; RC overlay for this branch) |
 | 8a | 0.10.0 (`swap_ad_binary 0.10.0`), then the release |
 | 8b | the release; nothing at the standard path (`hide_ad_install` moves the shim and the binary aside, and no `agent-director` is on the server's PATH); the stand-in reporting no parseable version (`restore_ad_install_with_stand_in unparseable pass`); the release |
 | 8c | 0.10.0, then the release once the server has stopped |
@@ -3752,7 +4085,7 @@ collision, reuse-failed and reuse-spawned lines
 
 Scenario 23's legs run in Test 20 after scenario 8's and before the three
 closing assertions, on the same set-up, persona and config. They show that
-CSCB launches on the next patch above the floor with a release-candidate tag, refuses the development
+CSCB launches on the next patch above the Agent Delivery floor with a release-candidate tag, refuses the development
 builds `0.0.0-dev` and `dev` at startup, launching nothing, and judges the
 binary's version (the client's `binaryVersion`), never the client's package
 version. Each stand-in goes behind the shim with
@@ -3801,10 +4134,11 @@ report, no daemon running, only `version` calls through the shim since the
 start (the shim log is read whole, since the refused daemon never wrote its
 PID file), no new tmux session and no new stub record line.
 
-The image holds the current 0.18.8 runtime, separate 0.17.0 and 0.10.0
-fixtures, and no release candidate, so 23a runs on
-the stand-in reporting `<next-patch-above-floor>-rc.1`, the form 8d's passing wrapper
-reports. `dev` is not a CSCB constant: the script quotes it, citing
+The committed base holds the 0.18.8 runtime and separate 0.17.0 and 0.10.0
+fixtures. RC qualification overlays the selected current runtime/client, while
+23a still uses the stand-in reporting `<next-patch-above-floor>-rc.1`, the form
+8d's passing wrapper reports, to test prerelease comparison. That stand-in is
+not the actual-old-runtime refusal proof. `dev` is not a CSCB constant: the script quotes it, citing
 and HO §7 scenario 23.
 
 Matched values, each printed by `fixtures/fmk-texts.ts` from the installed
@@ -4054,6 +4388,32 @@ printer's `ALL_CLEAR_TEMPLATE` checks it is one of `OUTAGE_CLASS_ORDER`).
 The get line's `spawn` (what that line calls a plain spawn,
 `src/session-manager.ts` `spawnForPersona`) has no export and is quoted
 too.
+
+Test 20 prefers `/opt/cscb-kit/historical-ad/v0.18.8/` for its three historical
+assets: `agent-director-linux-amd64`, `agent-director-admin-linux-amd64` and
+`install.sh`, each checked against its immutable sha256 in the existing
+`preAgentDeliveryRelease` record. See [the three pins and acquisition contract](../docs/testing-guide.md#busy-send-integration-and-candidate-ad);
+missing/symlinked files or wrong hashes in an existing kit fail without curl.
+
+If the versioned directory is absent, binaries use tagged release URLs and the
+installer uses
+`https://raw.githubusercontent.com/gabemahoney/agent-director/v${old_version}/skills/install-agent-director/install.sh`.
+Both routes verify all hashes before chmod/install; no historical runtime result
+is established by these host controls.
+
+After historical installation and before the refused CSCB start, Test 20
+baselines both `stub-claude-launches.jsonl` and `stub-claude-launch-args`, treating
+absent files as zero; both counts must remain unchanged after refusal. The
+installer's own `claude mcp get` probe and its existing records are allowed.
+`round11-repairs.test.ts` exercises the extracted sequence with inert install/start
+seams: absent or preexisting records pass, while a new launch or args-only record
+during the refused start fails.
+
+Test 20’s historical release printer reads only five validated literal exports
+from the shared versions-helper source, without executing/importing its client.
+Its isolated `/tests` layout has no node_modules; missing, duplicate, nonliteral
+or malformed metadata fails. Host `fmk-texts-entries.test.ts` controls exercise
+that layout independently of native refusal proof.
 
 ### The value printer
 
@@ -4567,6 +4927,16 @@ then one strict resume preserving the original session ID and `--resume` args.
 the notice evidence journal retains the pre-sentinel live identity for resume.
 
 `tests/integration/fixtures/stub-claude.sh` runs only in the scenario's isolated environment. Its mode controls test input and hook timing, never CSCB readiness. AD row state and typed outcomes control CSCB progression. Test operators may answer explicit fixture dialogs; CSCB sends no startup answer.
+
+All four timed reads converge on one post-read handler: a stored key on success
+or timeout reaches the existing composer and consumption record once, an empty
+timeout returns to timing logic, and EOF ends the worker. The deterministic
+`round11-repairs.test.ts` control drives the actual handler/composer through
+stored-key statuses 129/142/255, empty timeout, normal input, Enter and EOF,
+requiring exact `submitted:abcd` output and five consumption records. Its
+four-branch source guard rejects a timeout discard inserted at any read site;
+these unit controls for Bug `b.tkg` perform no real timed read or native-input
+qualification and change no timer, retry or sleep contract.
 
 FileChanged in the launch settings enables the covered `wait_turn` fixture:
 SessionStart (including refires) supplies wake paths, mtime changes run the

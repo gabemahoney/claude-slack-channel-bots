@@ -50,10 +50,12 @@ const name = process.env.DISPLAY_PERSONA!
 const channel = process.env.DISPLAY_CHANNEL!
 const work = process.env.DISPLAY_WORK!
 const config = configModule.resolvePersonaConfig({ personas: [{ name,
-  agent_delivery: 'busy_send',
+  agent_delivery: 'typed',
   credentials_file: join(root, 'unused-credentials.json'), working_directory: work,
   channels: [{ id: channel, delivery: 'all' }], permission_prompts: channel,
 }], bind: '127.0.0.1', port: 3100 }, root)
+// Use the production transport budget; 5 s can cancel a native input call.
+const callTimeoutMs = configModule.agentDirectorCallTimeoutMsOf(config)
 const persona = config.personas[0]
 const key = persona.key
 // Explicit fixture connection/outcome/applied queries, using the same
@@ -67,14 +69,81 @@ const legacy = process.argv[2] === 'legacy'
 assert(['current', 'legacy'].includes(process.argv[2]!), 'unknown scenario contract')
 const record = JSON.parse(readFileSync(process.env.DISPLAY_RELEASE_RECORD!, 'utf8'))
 const evidence = (kind: string, fields: object) => console.log('recorded: displayed-state ' + JSON.stringify({ kind, at: Date.now(), instance_id: instance, ...fields }))
-const raw = await Client.create({ storePath: singleton.DEFAULT_STORE_PATH, createIfMissing: false, callTimeoutMs: 5000,
+const raw = await Client.create({ storePath: singleton.DEFAULT_STORE_PATH, createIfMissing: false, callTimeoutMs,
   logger: { debug() {}, info() {}, warn() {}, error() {} } })
 assert.equal(raw.binaryVersion, record.version, 'selected client runtime differs from verified installed binary')
 evidence('client-runtime', { version: raw.binaryVersion, path: raw.binaryPath, contract: legacy ? 'legacy' : 'current' })
+if (legacy) {
+  // The serving gate and delivery factory reject this runtime. The exported
+  // normalizer remains used by the CLI stop --stop-bots teardown exemption
+  // (cli.ts precheckStopBots -> runStartupGate -> constructClient). Exercise
+  // get/status over a real harness worker, then the shell drives that command.
+  const client = singleton.normaliseDisplayedStates(await Client.create({ storePath: singleton.DEFAULT_STORE_PATH,
+    createIfMissing: false, callTimeoutMs, logger: { debug() {}, info() {}, warn() {}, error() {} } }))
+  const first = capture(await raw.get({ instance_id: instance }))
+  assert.equal(first.state, 'waiting')
+  assert(first.session_id && first.jsonl_path)
+  const session = first.session_id
+  const control = join(process.env.DISPLAY_BIN!, 'stub-claude-hooks.' + session)
+  const records = () => existsSync(control + '.jsonl') ? readFileSync(control + '.jsonl', 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
+  const until = async (label: string, predicate: () => Promise<boolean>, ms = 20000) => {
+    const end = Date.now() + ms
+    do { if (await predicate()) return; await Bun.sleep(200) } while (Date.now() < end)
+    throw new Error('legacy normalization timeout: ' + label)
+  }
+  const command = async (value: string) => {
+    const count = records().filter(r => r.command === value).length
+    appendFileSync(control, value + '\n')
+    await until(value, async () => records().filter(r => r.command === value).length === count + 1)
+    const hook = records().filter(r => r.command === value).at(-1)
+    assert.equal(hook.instance_id, instance); assert.equal(hook.session_id, session)
+    evidence('registered-hook', hook)
+  }
+  const state = async (displayed: string, normalized: string) => {
+    await until(displayed, async () => (await raw.get({ instance_id: instance })).state === displayed)
+    const before = capture(await raw.get({ instance_id: instance }))
+    const after = capture(await client.get({ instance_id: instance }))
+    const status = capture(await client.status({ instance_id: instance }))
+    assert.equal(before.state, displayed); assert.equal(after.state, normalized); assert.equal(status.state, normalized)
+    for (const field of ['instance_id', 'session_id', 'agent', 'cwd', 'labels', 'tmux_session_name', 'jsonl_path',
+      'since', 'request_token', 'unchanged_minutes', 'displayed_state', 'permission_requests']) {
+      assert.deepEqual(after[field], before[field], 'normalizer changed ' + field)
+    }
+    assert.equal(after.instance_id, instance); assert.equal(after.session_id, session)
+    const rows = capture(await raw.list({ label: ['service=cscb', `persona=${key}`] })).spawns
+    assertListStates(rows, { state: displayed })
+    evidence('legacy-teardown-normalization', { route: 'installed-module; stop --stop-bots', session_id: session,
+      raw_state: before.state, normalized_state: after.state, status_state: status.state,
+      permission_tokens: after.permission_requests.map((p: any) => p.request_token) })
+  }
+  try {
+    // Native-input compatibility moved to the real-native heavy leg.
+    // This command fires the registered hook and claims state normalization only.
+    await command('working')
+    await state('idle_screen', 'working')
+    await command('stop')
+    await until('Stop', async () => (await raw.get({ instance_id: instance })).state === 'waiting')
+    await command('permission-1'); await command('fallback-1')
+    await until('fallen back', async () => {
+      const row = await raw.get({ instance_id: instance })
+      return row.permission_requests.length === 1 && row.permission_requests[0].delivery === 'fallen_back'
+    })
+    await Bun.sleep(31000) // real configured legacy aging threshold, unchanged
+    await state('needs_intelligence', 'check_permission')
+    // fallback-1 ended/reaped its hook, so complete-1 cannot wait it again.
+    // Registered state-only hooks restore waiting for the teardown consumer.
+    await command('working'); await command('stop')
+    await until('waiting for teardown', async () => (await raw.get({ instance_id: instance })).state === 'waiting')
+    evidence('reachability', { route: 'stop --stop-bots', serving: false,
+      removed: ['legacy serving startup', 'delivery factory', 'working receipt extension', 'permission poller discovery/HTTP posts'],
+      reason: 'Agent Delivery floor rejects all legacy serving consumers before they run' })
+  } finally { client.close(); raw.close() }
+  process.exit(0)
+}
 await startup.runAgentDirectorStartupGate({ recordStartupError() {}, exit() { throw new Error('production startup gate refused') } })
 const normalized = singleton.getClient()
 outage.initOutageState({ getClient: singleton.getClient, notify() { throw new Error('unexpected AD outage') } })
-const clients = startup.createDeliveryClientFactory(5000)
+const clients = startup.createDeliveryClientFactory(callTimeoutMs)
 const deliveryClient = await clients.clientFor(key)
 let session = ''
 function bind(row: any) {

@@ -93,7 +93,9 @@ If you change `port` or `bind` in `config.json`, the confirmed change takes effe
 
 ## Message text and privacy
 
-Undelivered message text is kept until delivery, including a removed persona’s queue. An operator-abandoned item keeps its text and history permanently; it is not delivered and compaction does not remove it.
+Undelivered message text is kept until delivery, including a removed persona’s queue. A locally abandoned item leaves CSCB's delivery queue but keeps its text and history permanently; compaction does not remove it.
+
+For a covered Busy Send Bot whose head agent-director holds or whose admission is unknown, that copy may still arrive once in the agent; CSCB will not retype it. See the [local abandonment limit](cli.md#claude-slack-channel-bots-abandon-message-persona-ts).
 
 Delivered text is removed when the queue is compacted, at each start and about hourly. A delivered message that joined the persona to a thread is kept until Thread Memory has saved that join or no longer needs it, then removed at the next compaction.
 

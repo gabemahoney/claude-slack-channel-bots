@@ -128,6 +128,8 @@ CONFIG
 # Call in the current shell so those values and the accumulated config survive.
 # Optional third argument selects an isolated work directory within this scenario.
 real_persona() {
+    local delivery="${4:-busy_send}"
+    [[ "${delivery}" == typed || "${delivery}" == busy_send ]] || fail 'invalid fixture Agent Delivery'
     REAL_NAME="$1"
     REAL_KEY="$(persona_key "${REAL_NAME}")"
     REAL_LABEL="${REAL_KEY//_/}"
@@ -141,8 +143,8 @@ real_persona() {
     jq -n --arg bot "$(fake_token bot "${REAL_LABEL}")" --arg app "$(fake_token app "${REAL_LABEL}")" \
         '{bot_token:$bot,app_token:$app}' | write_file "${creds}" 600
     jq -cn --arg name "${REAL_NAME}" --arg creds "${creds}" --arg work "${REAL_WORK}" \
-        --arg channel "${REAL_CHANNEL}" --arg user "${REAL_USER}" \
-        '{name:$name,agent_delivery:"busy_send",credentials_file:$creds,working_directory:$work,channels:[{id:$channel,delivery:"all"}],dm:{enabled:true,contact:$user},permission_prompts:"dm"}' >> "${REAL_PERSONAS}"
+        --arg channel "${REAL_CHANNEL}" --arg user "${REAL_USER}" --arg delivery "${delivery}" \
+        '{name:$name,agent_delivery:$delivery,credentials_file:$creds,working_directory:$work,channels:[{id:$channel,delivery:"all"}],dm:{enabled:true,contact:$user},permission_prompts:"dm"}' >> "${REAL_PERSONAS}"
     jq -cn --arg token_label "${REAL_LABEL}" --arg user_id "${REAL_BOT_USER_ID}" --arg bot_id "${REAL_BOT_ID}" --arg channel "${REAL_CHANNEL}" \
         '{suffix:$token_label,label:$token_label,user_id:$user_id,bot_id:$bot_id,memberships:[$channel],auth:"ok",connections:"ok"}' >> "${REAL_TOKENS}"
     python3 - "${HOME}/.claude.json" "${REAL_WORK}" <<'PY'
@@ -169,7 +171,8 @@ real_start_stub() {
     jq -s '{tokens:.,default:{auth:"invalid_auth",connections:"invalid_auth"}}' "${REAL_TOKENS}" > "${dir}/control.json"
     bun "${SCENARIO_FIXTURES}/slack-stub-server.ts" --record "${SCENARIO_SLACK_RECORD}" \
         --control "${dir}/control.json" --ready-file "${dir}/ready.json" > "${dir}/out" 2>&1 &
-    track_pid "$!"
+    REAL_SLACK_STUB_PID="$!"
+    track_pid "${REAL_SLACK_STUB_PID}"
     wait_for_file "${dir}/ready.json" 20 'real Slack stub never became ready'
     CSCB_SLACK_API_URL="$(jq -r .api_url "${dir}/ready.json")"
     export CSCB_SLACK_API_URL
@@ -197,6 +200,45 @@ real_ad() {
     "${SCENARIO_AD_ROOT}/bin/agent-director.real" "$@"
 }
 real_instance() { bun "${SCENARIO_FIXTURES}/fmk-texts.ts" personaInstanceId "$1"; }
+
+# Setup is a native unlabelled turn, never an accepted workload item. The
+# production forced-resume seam lets the hazard corpus keep resume_enabled
+# false: each hazard starts fresh, then resumes only its own seeded session.
+# All evidence is from AD, transcripts and the recorded production Launch.
+_real_resume_seed_completed() {
+    require_scenario_home _real_resume_seed_completed
+    local key="$1" identity="$2" before="$3" seed="$4" candidate="${3}.candidate"
+    real_ad get --instance-id "$(real_instance "${key}")" > "${candidate}" || return 1
+    bun "${SCENARIO_FIXTURES}/real-case-assertions.ts" resume-seed "${SLACK_STATE_DIR}" "${key}" \
+        "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${identity}" "${candidate}" "${seed}" || return 1
+    jq '. + {fixture_observed_at_ms:(now*1000)}' "${candidate}" > "${before}"
+}
+real_prove_resume() {
+    require_ci_image real_prove_resume
+    require_scenario_home real_prove_resume
+    local key="$1" delivery="$2" before="${SCENARIO_ROOT}/resume-before.json" after="${SCENARIO_ROOT}/resume-after.json"
+    local identity="${SCENARIO_ROOT}/resume-identity.json"
+    local seed='Return {"status":"ready"} and finish this setup turn.'
+    real_ad get --instance-id "$(real_instance "${key}")" > "${identity}"
+    bun "${SCENARIO_FIXTURES}/real-case-assertions.ts" delivery-launch "${SLACK_STATE_DIR}" "${key}" \
+        "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${identity}" "${delivery}"
+    real_ad send-keys --instance-id "$(real_instance "${key}")" --text "${seed}" > /dev/null
+    wait_until 180 'resumable native setup turn did not complete' \
+        _real_resume_seed_completed "${key}" "${identity}" "${before}" "${seed}"
+    real_wait_idle "${key}"
+    stop_server --stop-bots
+    cscb_run env "DRIVER_PERSONA=${REAL_NAME}" "DRIVER_PERSONA_CHANNEL=${REAL_CHANNEL}" \
+        "DRIVER_WORKING_DIRECTORY=${REAL_WORK}" "DRIVER_AGENT_DELIVERY=${delivery}" "DRIVER_CONFIG_PATH=${SLACK_STATE_DIR}/config.json" \
+        bun "${SCENARIO_FIXTURES}/fmk-driver.ts" resume > "${SCENARIO_ROOT}/resume-driver.out" 2>&1
+    grep -q '^DRIVER: FORCED resume called=true action=resumed ' "${SCENARIO_ROOT}/resume-driver.out" \
+        || fail 'production forced resume failed; no fresh fallback is allowed'
+    real_wait_idle "${key}"
+    start_server --live
+    real_wait_launch "${key}"
+    real_ad get --instance-id "$(real_instance "${key}")" > "${after}"
+    bun "${SCENARIO_FIXTURES}/real-case-assertions.ts" delivery-resume "${SLACK_STATE_DIR}" "${key}" \
+        "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${before}" "${after}" "${delivery}"
+}
 real_wait_launch() {
     # Persona names need not equal their derived key: match by key alone.
     # A replacement also needs AD to report a new native session. A still-live

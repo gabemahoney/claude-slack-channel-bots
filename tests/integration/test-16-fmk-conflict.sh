@@ -1402,6 +1402,7 @@ for key in "${LIFE2_KEYS[@]}"; do
 done
 stop_tracked_pid "${SLACK_STUB_PID}" 10 "the Slack stub did not exit on SIGTERM"
 
+assert_paired_boot_templates
 assert_no_server_tmux
 assert_no_cscb_include_finished
 assert_no_cscb_delete

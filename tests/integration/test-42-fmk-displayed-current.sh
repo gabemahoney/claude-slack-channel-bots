@@ -13,4 +13,9 @@ run_displayed_states current
 assert_no_server_tmux
 assert_no_cscb_include_finished
 assert_no_cscb_delete
+# A separate covered counterpart follows every unchanged Typed oracle.
+# shellcheck source=lib/covered-regressions.sh
+source "$(dirname "$0")/lib/covered-regressions.sh"
+run_covered_regression current-state
+
 echo "PASS: ${TEST_NAME}"

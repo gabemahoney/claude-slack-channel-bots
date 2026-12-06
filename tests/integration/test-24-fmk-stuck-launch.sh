@@ -257,6 +257,85 @@ hold_pending_worker() {
     wait_until "${SESSION_WAIT_S}" "$1: no tmux session $2 for the held row" has_session "$2"
 }
 
+
+# Passive evidence survives the original wait_until/fail exit. Registration
+# runs before end_worker, and the ordinary assertions below remain unchanged.
+END_WORKER_EVIDENCE_ID=""
+END_WORKER_EVIDENCE_PID=0
+END_WORKER_HOOK_MARK=unavailable
+END_WORKER_INPUT_READY=unavailable
+# Diagnostic setup must never prevent the original sentinel or barriers.
+end_worker_prepare_evidence() {
+    require_ci_image end_worker_prepare_evidence
+    require_scenario_home end_worker_prepare_evidence
+    END_WORKER_EVIDENCE_ID="$1"
+    END_WORKER_EVIDENCE_PID="$2"
+    END_WORKER_HOOK_MARK=unavailable
+    END_WORKER_INPUT_READY=unavailable
+    local mark
+    if mark="$(ad_trail_events ad.hook.fired "$1" | wc -l)" 2>/dev/null && [[ "${mark}" =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]]; then
+        END_WORKER_HOOK_MARK="${mark//[[:space:]]/}"
+    else
+        printf 'recorded: end-worker hook cursor unavailable\n'
+    fi
+    if { : > "${SCENARIO_BIN}/stub-claude-input-consumed.$2"; } 2>/dev/null; then
+        END_WORKER_INPUT_READY=1
+    else
+        printf 'recorded: end-worker input-consumption preparation unavailable\n'
+    fi
+    if ! { : > "${SCENARIO_BIN}/stub-claude-lifecycle-diagnostics"; } 2>/dev/null; then
+        printf 'recorded: end-worker lifecycle diagnostics unavailable\n'
+    fi
+    return 0
+}
+end_worker_evidence() {
+    [[ -n "${END_WORKER_EVIDENCE_ID}" ]] || return 0
+    require_ci_image end_worker_evidence
+    require_scenario_home end_worker_evidence
+    local file count=unavailable trail
+    file="${SCENARIO_BIN}/stub-claude-input-consumed.${END_WORKER_EVIDENCE_PID}"
+    if [[ "${END_WORKER_INPUT_READY:-unavailable}" == 1 && -f "${file}" ]] \
+        && count="$(wc -l < "${file}")" 2>/dev/null && [[ "${count}" =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]]; then
+        count="${count//[[:space:]]/}"
+    else
+        count=unavailable
+    fi
+    printf 'recorded: end-worker input-consumption instance=%s pid=%s handled-keys=%s\n' \
+        "${END_WORKER_EVIDENCE_ID}" "${END_WORKER_EVIDENCE_PID}" "${count}"
+    for file in "${SCENARIO_BIN}/stub-claude-lifecycle.jsonl" "${SCENARIO_BIN}/stub-claude-exits.jsonl"; do
+        if [[ -f "${file}" ]]; then
+            jq -c --argjson pid "${END_WORKER_EVIDENCE_PID}" 'select(.pid==$pid)' "${file}" \
+                | sed 's/^/recorded: end-worker stub /' || printf 'recorded: end-worker stub metadata unavailable\n'
+        else
+            printf 'recorded: end-worker metadata unavailable: %s\n' "${file##*/}"
+        fi
+    done
+    if [[ "${END_WORKER_HOOK_MARK:-unavailable}" =~ ^[0-9]+$ ]] \
+        && trail="$(ad_trail_events ad.hook.fired "${END_WORKER_EVIDENCE_ID}")" 2>/dev/null; then
+        printf '%s\n' "${trail}" | jq -cs --argjson mark "${END_WORKER_HOOK_MARK}" '.[ $mark: ] | .[] | select(.event_name=="SessionEnd") |
+          def word: if type=="string" and test("^[a-z_]+$") then . else null end;
+          {event,event_name,ts,upsert_outcome:(.upsert_outcome|word),upsert_reason:(.upsert_reason|word)}' \
+        | sed 's/^/recorded: end-worker SessionEnd application /' || printf 'recorded: end-worker SessionEnd application unavailable\n'
+    else
+        printf 'recorded: end-worker SessionEnd application unavailable (cursor/trail)\n'
+    fi
+    AD_RC=unavailable
+    if ad_capture get --instance-id "${END_WORKER_EVIDENCE_ID}" && [[ "${AD_RC}" == 0 ]]; then
+        jq -c 'def word: if type=="string" and test("^[a-z_]+$") then . else null end;
+          {instance_id:(.instance_id|if type=="string" and test("^cscb_[a-zA-Z0-9_]{1,100}$") then . else null end),
+           state:(.state|word),busy_send:(.busy_send|word),
+           session_id:(.session_id|if type=="string" and test("^[a-f0-9-]{36}$") then . else null end),
+           pid:(.pid|if type=="number" then . else null end),
+           transcript_status:(.transcript_status|word),liveness_note:(.liveness_note|word)}'  "${AD_OUT}" \
+            | sed 's/^/recorded: end-worker final authoritative get /' || printf 'recorded: end-worker final authoritative get unavailable\n'
+    else
+        printf 'recorded: end-worker final authoritative get failed rc=%s\n' "${AD_RC}"
+    fi
+    return 0
+}
+# Observe the failed worker before any process/tmux cleanup can change its row.
+on_before_cleanup end_worker_evidence
+
 # end_worker <id> <step>: a plain stop has left row <id>'s worker running;
 # end it with the stub's sentinel, sent into its pane with the real tmux, and
 # wait until the row reads ended or missing AND its old session/process exit.
@@ -275,12 +354,15 @@ end_worker() {
     [[ "${session_id}" =~ ^\$[0-9]+$ && "${pid}" =~ ^[1-9][0-9]*$ ]] \
         || fail "$2: old life pane identity invalid"
     pid_alive "${pid}" || fail "$2: old life process is not live before exit"
+    end_worker_prepare_evidence "$1" "${pid}" || printf 'recorded: end-worker diagnostic preparation unavailable\n'
     timeout 3s "${SCENARIO_REAL_TMUX}" "${socket_args[@]}" send-keys -t "=${session}:" "${SENTINEL}" Enter \
         || fail "$2: could not send the sentinel into ${session}"
     wait_until "${ENDED_WAIT_S}" "$2: row $1 never read ended or missing after the sentinel" \
         row_of_reads "$1" "$2" ended missing
     wait_until "${GONE_WAIT_S}" "$2: old life never exited" \
         ended_worker_gone "${session_id}" "${pid}" "${socket_args[@]}"
+    ( end_worker_evidence ) || printf 'recorded: end-worker evidence unavailable\n'
+    END_WORKER_EVIDENCE_ID=""
 }
 ended_worker_gone() {
     local session_id="$1" pid="$2" id; shift 2
@@ -979,7 +1061,7 @@ leg_other_process() {
 
     # Step 4 [harness, playing another process]: the harness's own resume of Q,
     # from the scenario's own shell.
-    ad_capture resume --instance-id "${Q_ID}"
+    ad_capture resume "${SCENARIO_CLAUDE_DELIVERY_ARGS[@]}" --instance-id "${Q_ID}"
     (( AD_RC == 0 )) || fail "${step}: the harness's resume of ${Q_ID} exited ${AD_RC}: $(head -c 300 "${AD_ERR}")"
     wait_until "${REPORT_WAIT_S}" "${step}: row ${Q_ID} never read pending after the harness's resume" \
         row_of_reads "${Q_ID}" "${step}: the harness's resume" pending
