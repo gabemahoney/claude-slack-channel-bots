@@ -49,11 +49,18 @@ _real_capture_before_start() {
 }
 on_before_start _real_capture_before_start
 
-# real_prepare [version] [permission-allow-rule ...]
+# real_prepare [version] [--ai-dont-ask] [permission-allow-rule ...]
 real_prepare() {
     require_scenario_home real_prepare
     REAL_CLAUDE_VERSION="${1:-${REAL_AGENT_CLAUDE_VERSION:-2.1.296}}"
     (( $# == 0 )) || shift
+    # AI read-back trials have no operator to answer permission prompts.
+    # All other real scenarios retain the default permission/relay behavior.
+    local permission_mode=default
+    if [[ "${1:-}" == --ai-dont-ask ]]; then
+        permission_mode=dontAsk
+        shift
+    fi
     [[ "${REAL_CLAUDE_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'invalid native Claude version'
     REAL_CLAUDE="/opt/claude-code/${REAL_CLAUDE_VERSION}/claude"
     [[ -x "${REAL_CLAUDE}" ]] || fail "native Claude missing at ${REAL_CLAUDE}"
@@ -70,9 +77,9 @@ real_prepare() {
     actual="$("${REAL_CLAUDE}" --version)" || fail 'native Claude version check failed'
     [[ "${actual%% *}" == "${REAL_CLAUDE_VERSION}" ]] || fail 'native Claude version mismatch'
     printf 'recorded: native Claude %s\n' "${actual}"
-    python3 - "${HOME}" "${SCENARIO_AD_ROOT}/config.toml" "${REAL_CLAUDE}" "${REAL_CLAUDE_VERSION}" "$@" <<'PY'
+    python3 - "${HOME}" "${SCENARIO_AD_ROOT}/config.toml" "${REAL_CLAUDE}" "${REAL_CLAUDE_VERSION}" "${permission_mode}" "$@" <<'PY'
 import json, os, pathlib, re, sys
-home, config, native, version, *allow = sys.argv[1:]
+home, config, native, version, permission_mode, *allow = sys.argv[1:]
 p = pathlib.Path(config)
 old = p.read_text() if p.exists() else ''
 old = re.sub(r'(?ms)^\[launch\][^\[]*(?=^\[|\Z)', '', old)
@@ -86,7 +93,7 @@ p = pathlib.Path(home, '.claude.json')
 p.write_text(json.dumps(d))
 p.chmod(0o600)
 settings = {
-    'permissions':{'allow':allow, 'defaultMode':'default'},
+    'permissions':{'allow':allow, 'defaultMode':permission_mode},
     'autoUpdatesChannel':'stable', 'enableAllProjectMcpServers':True}
 model_pin = os.environ.get('REAL_AGENT_MODEL_PIN')
 if model_pin:

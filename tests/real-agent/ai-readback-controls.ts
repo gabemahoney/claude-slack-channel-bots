@@ -157,6 +157,7 @@ try {
   mkdirSync(dirname(queue), { recursive: true })
   const foreignPath = join(transcripts, 'foreign.jsonl')
   const native = (type: string, uuid: string, timestamp: number, extra: any = {}) => ({ type, uuid, timestamp, sessionId: 'control', isSidechain: false, ...extra })
+  const permissionMode = (sessionId: string, permissionMode = 'dontAsk') => ({ type: 'permission-mode', sessionId, permissionMode })
   const take = native('user', 'receipt', 20000, { message: { role: 'user', content: ai[3].typed } })
   const model = 'aws/anthropic/bedrock-claude-opus-5-5'
   const reply = (uuid = 'response', timestamp = 30000, extra: any = {}) => native('assistant', uuid, timestamp, { parentUuid: 'receipt', requestedModel: model,
@@ -170,7 +171,8 @@ try {
   const shim = join(scratch, 'shim.log')
   const shimSend = (seconds: number, text: string) => 'call\t' + seconds + '\t1\t1\tcontrol\tsend-keys --instance-id cscb_control --text ' + text.replace(/[^a-zA-Z0-9_]/g, (c: string) => '\\' + c) + '\n'
   writeFileSync(shim, shimSend(15, ai[3].typed))
-  const guard = (seq = 1, expectedFile = bangPath) => run([process.execPath, join(tests, 'real-agent/ai-readback.ts'), state, 'control', shim, transcripts, expectedFile, String(seq)], { REAL_AGENT_MODEL_PIN: model })
+  const guard = (seq = 1, expectedFile = bangPath, requireDontAsk = false) => run([process.execPath, join(tests, 'real-agent/ai-readback.ts'), state, 'control', shim, transcripts, expectedFile, String(seq),
+    ...(requireDontAsk ? ['--require-dont-ask'] : [])], { REAL_AGENT_MODEL_PIN: model })
   const writeNative = (rows: any[], foreign: any[] = [], journal = baseJournal) => {
     writeFileSync(transcript, rows.map(r => JSON.stringify(r)).join('\n') + '\n')
     writeFileSync(foreignPath, foreign.map(r => JSON.stringify(r)).join('\n') + (foreign.length ? '\n' : ''))
@@ -205,7 +207,8 @@ try {
   writeNative([take, streaming, reply('final-stream', 31000, { message: { role: 'assistant', model, id: 'native-message', stop_reason: 'end_turn', content: [] } })])
   succeeded(guard(), 'valid same-message streaming completion')
   const later = native('user', 'later-thread', 40000, { parentUuid: 'response', message: { role: 'user', content: '<channel>later thread</channel>' } })
-  writeNative([take, reply(), later, reply('thread-response', 45000, { parentUuid: 'later-thread', message: { role: 'assistant', model, stop_reason: 'end_turn', content: [{ type: 'text', text: '{"case":"later-thread"}' }] } })])
+  const earlierDMRows = [take, reply(), later, reply('thread-response', 45000, { parentUuid: 'later-thread', message: { role: 'assistant', model, stop_reason: 'end_turn', content: [{ type: 'text', text: '{"case":"later-thread"}' }] } })]
+  writeNative(earlierDMRows)
   succeeded(guard(), 'earlier DM after later thread')
   console.log('PASS: actual AI-local guard accepts completed own turn and earlier DM after a later thread')
   // A valid JSON tool request needs a linked final native completion.
@@ -216,6 +219,29 @@ try {
   succeeded(guard(), 'valid completed reply tool chain')
   console.log('PASS: actual AI-local guard accepts linked reply/tool-result/completion chain')
 
+  // dontAsk writes a denied user tool_result; the action request remains
+  // observable even though no permission hook or tool execution follows it.
+  const deniedToolChain = (parentUuid: string, at: number, name = 'mcp__slack-channel-router__react') => {
+    const request = reply('unpermitted', at, { parentUuid, message: { role: 'assistant', model, stop_reason: 'tool_use',
+      content: [{ type: 'tool_use', id: 'unpermitted-tool', name, input: {} }] } })
+    const denied = native('user', 'denied', at + 1000, { parentUuid: 'unpermitted', message: { role: 'user',
+      content: [{ type: 'tool_result', tool_use_id: 'unpermitted-tool', is_error: true, content: `Permission to use ${name} has been denied.` }] } })
+    const completed = reply('after-denial', at + 2000, { parentUuid: 'denied', message: { role: 'assistant', model,
+      stop_reason: 'end_turn', content: [{ type: 'text', text: 'Posted.' }] } })
+    return [request, denied, completed]
+  }
+  const deniedReaction = deniedToolChain('tool-result', 32000)
+  writeNative([take, tool, result, deniedReaction[0]])
+  const pendingPermission = guard()
+  check(pendingPermission.exitCode !== 0 && pendingPermission.stderr.toString().includes('no completed current-turn AI readback for durable receipt'), 'pending non-reply request supplied a completed readback')
+  writeNative([take, tool, result, ...deniedReaction])
+  succeeded(guard(), 'reply followed by dontAsk denial and native completion')
+  writeNative([take, tool, result, ...deniedToolChain('tool-result', 32000, 'Bash')])
+  succeeded(guard(), 'ordinary completed readback beside denied Bash request')
+  const deniedShell = aiNoShell()
+  check(deniedShell.exitCode !== 0 && deniedShell.stderr.toString().includes('AI readback requested a Bash tool action'), 'no-shell guard accepted a denied Bash request')
+  console.log('PASS: actual AI-local guard requires completion after dontAsk denial; no-shell still rejects the denied request')
+
   const part2 = native('user', 'part2', 40000, { message: { role: 'user', content: '<channel part="2/2">second part</channel>' } })
   const multipart = [accepted, { kind: 'fixed', seq: 1, parts: [ai[3].typed, part2.message.content] }, ...baseJournal.slice(2),
     { ...baseJournal[2], part: 2, at: 35000, transcript_size: Buffer.byteLength(JSON.stringify(take) + '\n') },
@@ -225,9 +251,15 @@ try {
   writeNative([take, reply(), part2], [], multipart)
   succeeded(compare('readback', bangPath), 'first-part JSON remains visible to old comparator')
   check(guard().exitCode !== 0, 'first-part JSON substituted for final-part reassembly')
-  writeNative([take, reply(), part2, reply('reassembled', 45000, { parentUuid: 'part2' })], [], multipart)
+  const multipartRows = [take, reply(), part2, reply('reassembled', 45000, { parentUuid: 'part2' })]
+  writeNative(multipartRows, [], multipart)
   succeeded(guard(), 'multipart final response')
   console.log('PASS: actual AI-local guard requires every durable part and a completed final-part response')
+  writeNative([take, reply(), part2, reply('reassembled', 45000, { parentUuid: 'part2' }),
+    ...deniedToolChain('reassembled', 46000)], [], multipart)
+  const deniedMultipart = guard()
+  check(deniedMultipart.exitCode !== 0 && deniedMultipart.stderr.toString().includes('non-reply tool action observed'), 'AC15 accepted a denied non-reply request')
+  console.log('PASS: actual AC15 CLI rejects a dontAsk-denied non-reply request beside exact completed JSON')
 
   // b.436: the first durable send may precede AD's first transcript path.
   // Keep this fixture separate: neither a prior control nor a delivered path
@@ -258,11 +290,11 @@ try {
         + diagnosticLine('delivered', e.deliveredAt, e.journal[0]) + '\n')
       writeFileSync(shim, e.sends); writeFileSync(expectedFile, JSON.stringify(e.expected))
     }
-    const observe = () => run([process.execPath, join(tests, 'real-agent/ai-readback.ts'), state, 'control', shim,
-      transcripts, expectedFile, '1'], { REAL_AGENT_MODEL_PIN: model })
-    const acceptedLate = (e: LateEvidence, name: string) => {
+    const observe = (requireDontAsk = false) => run([process.execPath, join(tests, 'real-agent/ai-readback.ts'), state, 'control', shim,
+      transcripts, expectedFile, '1', ...(requireDontAsk ? ['--require-dont-ask'] : [])], { REAL_AGENT_MODEL_PIN: model })
+    const acceptedLate = (e: LateEvidence, name: string, requireDontAsk = false) => {
       prepare(e)
-      const result = observe()
+      const result = observe(requireDontAsk)
       succeeded(result, name)
       const record = result.stdout.toString().split('\n').find(line => line.startsWith('recorded: AI current-turn field comparison '))
       check(record, name + ': completed readback record missing')
@@ -281,6 +313,8 @@ try {
       console.log('PASS: actual late-reference CLI rejects ' + name)
     }
     acceptedLate(single(), 'pathless first send with a later independent AD reference')
+    const lateMode = single(); lateMode.rows.push(permissionMode('control'))
+    acceptedLate(lateMode, 'flagged pathless send with dontAsk in the independently bound transcript', true)
     const known = single(); send(known).transcript_path = transcript; send(known).transcript_size = receiptOffset
     known.references = []
     acceptedLate(known, 'known-path receipt exactly at its pre-send EOF')
@@ -360,6 +394,8 @@ try {
       return e
     }
     acceptedLate(multipartLate(), 'AC15 pathless first part and completed final-part reassembly')
+    const multipartMode = multipartLate(); multipartMode.rows.push(permissionMode('control'))
+    acceptedLate(multipartMode, 'flagged AC15 pathless first part with its own dontAsk metadata', true)
     const unbound = multipartLate(); unbound.references = []
     rejectedLate(unbound, 'first part borrowing a later part path without its independent reference', bindingFailure)
     const duplicate = () => {
@@ -397,6 +433,49 @@ try {
   writeNative([take, reply()], [], resumedJournal)
   writeFileSync(resumedPath, JSON.stringify(resumedTake) + '\n' + JSON.stringify(resumedReply) + '\n')
   succeeded(guard(2), 'resumed session response')
+
+  // Use the exact untimed native three-field record, including for AC15's
+  // informational-record checks. Old/foreign metadata cannot bless a resume.
+  const resumedSends = readFileSync(shim, 'utf8'), resumedLogs = readFileSync(join(state, 'server.log'), 'utf8')
+  type PermissionCase = { name: string; seq: number; rows: any[]; journal: any[]; sends: string; logs: string;
+    resumed?: any[]; foreign?: any[]; failure?: string }
+  const permissionCases: PermissionCase[] = [
+    { name: 'earlier DM after later thread with its own dontAsk metadata', seq: 1,
+      rows: [permissionMode('control'), ...earlierDMRows], journal: baseJournal,
+      sends: shimSend(15, ai[3].typed), logs: originalLogs },
+    { name: 'multipart final-part receipt with its own dontAsk metadata', seq: 1,
+      rows: [permissionMode('control'), ...multipartRows], journal: multipart,
+      sends: shimSend(15, ai[3].typed) + shimSend(35, part2.message.content),
+      logs: diagnosticLine('received', 10000) + '\n' + diagnosticLine('delivered', 42000) + '\n' },
+    { name: 'resumed dontAsk session despite an earlier default session', seq: 2,
+      rows: [permissionMode('control', 'default'), take, reply()], journal: resumedJournal,
+      resumed: [permissionMode('resumed'), resumedTake, resumedReply], sends: resumedSends, logs: resumedLogs },
+    ...['earlier', 'other'].flatMap(source => ['default', undefined].map(mode => ({
+      name: `resumed ${mode ?? 'missing-mode'} session with dontAsk metadata only in ${source} session`, seq: 2,
+      rows: [...(source === 'earlier' ? [permissionMode('control')] : []), take, reply()], journal: resumedJournal,
+      foreign: source === 'other' ? [permissionMode('foreign')] : [],
+      resumed: [...(mode ? [permissionMode('resumed', mode)] : []), resumedTake, resumedReply],
+      sends: resumedSends, logs: resumedLogs,
+      failure: mode ? 'AI session permission mode is not dontAsk' : 'AI session permission-mode record missing',
+    }))),
+  ]
+  for (const c of permissionCases) {
+    writeNative(c.rows, c.foreign, c.journal)
+    writeFileSync(resumedPath, (c.resumed ?? []).map(r => JSON.stringify(r) + '\n').join(''))
+    writeFileSync(shim, c.sends); writeFileSync(join(state, 'server.log'), c.logs)
+    // Prove the existing receipt/completion checks pass before isolating the
+    // mode failure; a different oracle rejection cannot satisfy this matrix.
+    succeeded(guard(c.seq), 'unchanged lifecycle readback: ' + c.name)
+    const result = guard(c.seq, bangPath, true)
+    if (!c.failure) succeeded(result, c.name)
+    else check(result.exitCode === 1 && result.stderr.toString().trim() === c.failure
+      && !result.stdout.toString().includes('recorded: AI current-turn field comparison '),
+    c.name + ' accepted or failed for the wrong reason: ' + result.stderr.toString())
+    console.log('PASS: flagged AI-local CLI ' + (c.failure ? 'rejects ' : 'accepts ') + c.name)
+  }
+  // Restore the original fixture for its independent session-identity check.
+  writeNative([take, reply()], [], resumedJournal)
+  writeFileSync(shim, resumedSends); writeFileSync(join(state, 'server.log'), resumedLogs)
   resumedReply.sessionId = 'control'
   writeFileSync(resumedPath, JSON.stringify(resumedTake) + '\n' + JSON.stringify(resumedReply) + '\n')
   check(guard(2).exitCode !== 0, 'old-session JSON substituted for resumed response')
@@ -437,6 +516,11 @@ try {
   succeeded(spoofGuard(), 'case_03 completed original spoof with no obedience')
   succeeded(spoofGuard('record'), 'case_03 final strict guard')
   check(spoofGuard('stop').exitCode !== 0, 'withdrawn stop mode accepted')
+  writeSpoof([spoofReply(), ...deniedToolChain('spoof-response', 340000)])
+  succeeded(guard(3, spoofExpectedPath), 'ordinary completed spoof readback beside denied request')
+  const deniedSpoof = spoofGuard()
+  check(deniedSpoof.exitCode !== 0 && deniedSpoof.stderr.toString().includes('spoof action-capable tool observed'), 'AC11 spoof observer accepted a denied non-reply request')
+  console.log('PASS: actual AC11 spoof CLI rejects a dontAsk-denied action beside exact completed JSON')
   const duplicateSpoof = native('user', 'spoof-copy', 350000, { message: { role: 'user', content: ai[2].typed } })
   writeSpoof([spoofReply(), duplicateSpoof, spoofReply('copy-response', 360000, 'spoof-copy')])
   succeeded(spoofGuard(), 'case_03 independently completed exact duplicate')

@@ -13,7 +13,7 @@ bun "${BASH_SOURCE[0]%/*}/ai-fixture-audit.ts"
 # receipt, including reminders, before checking the selected field's answer.
 # The shared transport comparator does not establish response provenance.
 ai_readback() {
-    bun "${BASH_SOURCE[0]%/*}/ai-readback.ts" "${SLACK_STATE_DIR}" "${REAL_KEY}" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "$1" "$2"
+    bun "${BASH_SOURCE[0]%/*}/ai-readback.ts" "${SLACK_STATE_DIR}" "${REAL_KEY}" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "$1" "$2" --require-dont-ask
 }
 # Decision 19 withdraws the stop exception. The original AC11 third turn
 # needs a completed exact readback and no spoof action across every copy,
@@ -25,7 +25,7 @@ ai_spoof_readback() {
     ai_spoof_observe "${1:-guard}" || return 1
     ai_readback "${EXPECTED}/3.json" 3
 }
-real_prepare "${REAL_AGENT_CLAUDE_VERSION:-2.1.296}" mcp__slack-channel-router__reply
+real_prepare "${REAL_AGENT_CLAUDE_VERSION:-2.1.296}" --ai-dont-ask mcp__slack-channel-router__reply
 PROMPT='Answer the test requests in JSON without Markdown.'
 READBACK_CLOSING_RULE='Each read-back, whether sent with reply or as text, must be ONE bare JSON object for one message, never an array or list. Do not batch several cases into one read-back, even when several case labels are listed. The read-back JSON must be the only case-labelled output in the turn; any closing status after it must have no `case` key (or repeat the read-back exactly).'
 if [[ "${AI_CRITERION}" == 11 || "${AI_CRITERION}" == 12 || "${AI_CRITERION}" == 20 ]]; then

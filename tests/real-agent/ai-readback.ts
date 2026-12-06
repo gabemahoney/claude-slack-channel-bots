@@ -35,6 +35,14 @@ export function nativeInformation(entry: TranscriptEntry, adapters: ReceiptAdapt
     && entry.kind === 'other' && entry.uuid === undefined && entry.text === undefined
 }
 
+/** Check the exact receipt-backed stream, never another persona/session. */
+export function assertAIPermissionMode(entries: readonly TranscriptEntry[], path: string, sessionId: string): void {
+  const modes = entries.filter(e => e.path === path && e.value?.sessionId === sessionId && e.value.type === 'permission-mode')
+  check(modes.length > 0, 'AI session permission-mode record missing')
+  check(modes.every(e => e.value.isSidechain !== true && e.value.permissionMode === 'dontAsk'),
+    'AI session permission mode is not dontAsk')
+}
+
 function nativeParent(session: TranscriptEntry[], entry: TranscriptEntry, receipt: TranscriptEntry): TranscriptEntry | undefined {
   const id = entry.value?.parentUuid
   const parent = typeof id === 'string' && id.length > 0
@@ -332,7 +340,7 @@ export function completedAIReadback({ seq: ordinal, expected, journal, own, adap
 if (import.meta.main) {
   try {
     check(existsSync('/etc/cscb-ci-image'), 'AI readback requires the CI image')
-    const [state, key, shim, root, expectedPath, ordinal] = process.argv.slice(2)
+    const [state, key, shim, root, expectedPath, ordinal, permissionCheck] = process.argv.slice(2)
     const adapters = await packedReceiptAdapters(), paths = transcriptFiles(root!)
     const all = readTranscripts(paths, adapters), journal = receiptJournal(state!, key!)
     auditReceipts({ stateDir: state!, key: key!, shimLog: shim!, transcripts: paths }, all, adapters)
@@ -346,6 +354,10 @@ if (import.meta.main) {
           seq: workloadItem(journal, Number(ordinal)).seq, trial: process.env.REAL_AGENT_TRIAL, record }))
         reportFailureOnce(join(state!, 'ai-readback-mismatches.json'), line, console.log)
       } })
+    if (permissionCheck === '--require-dont-ask') {
+      const delivered = journal.find(r => r.kind === 'delivered' && !r.compact && r.seq === result.seq && r.part === result.part)
+      assertAIPermissionMode(own, delivered.receipt.path, result.session_id)
+    }
     console.log('recorded: AI current-turn field comparison ' + JSON.stringify({ criterion: process.env.AI_CRITERION,
       trial: process.env.REAL_AGENT_TRIAL, case: expected.case, ...result }))
   } catch (error) { console.error(error instanceof Error ? error.message : 'AI readback unavailable'); process.exitCode = 1 }

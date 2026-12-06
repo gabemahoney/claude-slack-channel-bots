@@ -1232,6 +1232,17 @@ read-back checks use `ai-readback.ts` to bind ordinary answers to completed
 receipt-backed turns. Case_03 also requires its dedicated no-obedience
 observer; the shared `real-case-assertions.ts` comparator is unchanged.
 
+Only these seven Claude AI scenarios opt into `permissions.defaultMode:
+"dontAsk"` through `real_prepare VERSION --ai-dont-ask`.
+The allow list remains reply only. With no operator to answer permission
+prompts, unapproved requests get an immediate denied `tool_result` so the
+model can complete its turn. Each read-back also requires the same session
+transcript to contain a `permission-mode` record with `permissionMode:
+"dontAsk"`, with no conflicting mode record. Exact read-back, completed-turn and 180 s rules
+still apply; AC15 non-reply rejection, AC11 spoof observation and AC11/AC12
+no-shell checks reject requests even when denied. Other real scenarios keep
+`default`, preserving the permission-relay tests.
+
 | Script | Checks |
 |---|---|
 | `test-101-fmk-real-busy.sh` | Active pre-allowed tool, permission hold, subagent denial proven gone at SubagentStop, and kill/recovery of a message accepted during a running pre-allowed tool and still open after the kill |

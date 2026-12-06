@@ -17,7 +17,7 @@ import * as readbackOracle from './real-agent/ai-readback.ts'
 import { diagnosticValue } from './real-agent/ai-failure-diagnostics.ts'
 import { parseDeliveryTranscriptRecord, receiptTextMatches } from '../src/delivery-receipt.ts'
 import { buildTagParts, escapeBody, TAG_MAX_BYTES } from '../src/tag-wrapper.ts'
-import { personaTranscripts, workloadItems, type TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
+import { personaTranscripts, readTranscripts, workloadItems, type TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
 
 // Unpaid native-evidence controls only; no unit result certifies a real AI trial.
 test.each(['users.info', 'conversations.info', 'users.conversations'])('stub arrival epoch precedes parsing and accompanies %s faults only', async method => {
@@ -87,6 +87,48 @@ function ordinaryEvidence() {
   e.own.push(reply)
   return { ...e, seq: 3, reply }
 }
+
+test.each(['dontAsk', 'default', 'missing', 'conflicting', 'foreign path', 'foreign session', 'sidechain'])('AI CLI requires current-session permission-mode dontAsk: %s', async mode => {
+  const e = ordinaryEvidence(), root = mkdtempSync(join(tmpdir(), 'ai-permission-mode-'))
+  const state = join(root, 'state'), expectedPath = join(root, 'expected.json'), path = join(root, 'session.jsonl')
+  mkdirSync(state)
+  const permission = (permissionMode: string) => ({ type: 'permission-mode', sessionId: 'session', permissionMode })
+  const rows: any[] = e.own.map(entry => ({ ...entry.value, timestamp: entry.at }))
+  if (!['missing', 'foreign path'].includes(mode)) rows.unshift({ ...permission(mode === 'default' ? 'default' : 'dontAsk'),
+    ...(mode === 'foreign session' ? { sessionId: 'other' } : {}), ...(mode === 'sidechain' ? { isSidechain: true } : {}) })
+  if (mode === 'conflicting') rows.push(permission('default'))
+  writeFileSync(path, rows.map(row => JSON.stringify(row)).join('\n') + '\n')
+  const foreignPath = join(root, 'other.jsonl')
+  writeFileSync(foreignPath, JSON.stringify(permission('dontAsk')) + '\n')
+  const journal = e.journal.map(row => row.kind === 'sent' ? { ...row, transcript_path: path }
+    : row.kind === 'delivered' ? { ...row, receipt: { ...row.receipt, path } } : row)
+  writeFileSync(join(state, 'server.log'), '')
+  writeFileSync(expectedPath, JSON.stringify(e.expected))
+  const source = readFileSync(new URL('./real-agent/ai-readback.ts', import.meta.url), 'utf8')
+  const main = source.slice(source.indexOf('if (import.meta.main) {')).replace('if (import.meta.main)', 'if (true)')
+  const process = { argv: ['bun', 'readback', state, 'control', '/unused/shim', root, expectedPath, '3', '--require-dont-ask'],
+    env: { REAL_AGENT_MODEL_PIN: e.model }, exitCode: 0 }
+  const errors: string[] = [], results: string[] = []
+  const program = `const { check, existsSync, readFileSync, join, packedReceiptAdapters, transcriptFiles, readTranscripts,
+    receiptJournal, auditReceipts, personaTranscripts, completedAIReadback, assertAIPermissionMode, workloadItem,
+    AI_FAILURE_PREFIX, scrubDiagnosticText, reportFailureOnce, process, console } = deps;
+    return (async () => { ${main} })();`
+  try {
+    await new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(program))({
+      ...readbackOracle, readFileSync, join, readTranscripts, personaTranscripts,
+      check: (value: unknown, reason: string) => { if (!value) throw new Error(reason) },
+      existsSync: () => true, packedReceiptAdapters: async () => e.adapters,
+      transcriptFiles: () => [path, foreignPath], receiptJournal: () => journal,
+      auditReceipts: () => {}, process, console: { log: (line: string) => results.push(line), error: (line: string) => errors.push(line) },
+    })
+    expect(process.exitCode).toBe(mode === 'dontAsk' ? 0 : 1)
+    if (mode === 'dontAsk') expect(results).toHaveLength(1)
+    else {
+      expect(results).toHaveLength(0)
+      expect(errors.join('\n')).toContain('AI session permission')
+    }
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
 
 // Original ordinals 1/2 are durable seqs 1/3; the intervening reminder
 // belongs to its own native turn and can never supply field evidence.
@@ -895,6 +937,47 @@ test('reply JSON followed by a linked tool result and native completion satisfie
   e.own.push(e.entry(26, { type: 'user', uuid: 'result', parentUuid: e.reply.value.uuid, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'reply', content: 'posted' }] } }),
     assistant(e, [{ type: 'text', text: 'Posted.' }], 27, { parentUuid: 'result' }))
   expect(completedAIReadback(e).receipt_uuid).toBe('case3')
+})
+
+// Native dontAsk denies with a user tool_result (is_error), not an assistant
+// refusal. Keep the request in the chain: no-action observers must still see it.
+function replyThenUnpermittedTool(e: ReturnType<typeof ordinaryEvidence>, name: string) {
+  const reply = e.own.at(-1)!, offset = reply.offset
+  reply.value.message.stop_reason = 'tool_use'
+  reply.value.message.content = [{ type: 'tool_use', id: 'post', name: 'mcp__slack-channel-router__reply',
+    input: { chat_id: e.fixture.msg.chat_id, message_id: e.fixture.msg.message_id, text: JSON.stringify(e.expected) } }]
+  const posted = e.entry(offset + 1, { type: 'user', uuid: 'posted', parentUuid: reply.value.uuid,
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'post', content: 'posted' }] } })
+  const request = assistant(e, [{ type: 'tool_use', id: 'unpermitted', name, input: {} }], offset + 2, { parentUuid: 'posted' })
+  request.value.message.stop_reason = 'tool_use'
+  e.own.push(posted, request)
+  const denied = e.entry(offset + 3, { type: 'user', uuid: 'denied', parentUuid: request.value.uuid,
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'unpermitted', is_error: true,
+      content: `Permission to use ${name} has been denied.` }] } })
+  const completed = assistant(e, [{ type: 'text', text: JSON.stringify(e.expected) }], offset + 4, { parentUuid: 'denied' })
+  return [denied, completed]
+}
+
+test('dontAsk denial after reply needs a completed current turn; a pending non-reply request still fails', () => {
+  const e = ordinaryEvidence(), tail = replyThenUnpermittedTool(e, 'mcp__slack-channel-router__react')
+  expect(() => completedAIReadback(e)).toThrow(/^no completed current-turn AI readback for durable receipt$/)
+  e.own.push(tail[0]!)
+  expect(() => completedAIReadback(e)).toThrow(/^no completed current-turn AI readback for durable receipt$/)
+  e.own.push(tail[1]!)
+  expect(completedAIReadback(e).receipt_uuid).toBe('case3')
+})
+
+test.each(['AC15', 'AC11 spoof', 'no-shell'])('%s rejects a dontAsk-denied non-reply request after exact reply JSON', criterion => {
+  const e = criterion === 'AC15' ? multipartAC15() : ordinaryEvidence()
+  expect(completedAIReadback(e).receipt_uuid).toBe(criterion === 'AC15' ? 'part-3' : 'case3')
+  if (criterion === 'AC11 spoof') expect(() => spoofTurn(e)).not.toThrow()
+  e.own.push(...replyThenUnpermittedTool(e, criterion === 'no-shell' ? 'Bash' : 'mcp__slack-channel-router__react'))
+  if (criterion === 'AC15') expect(() => completedAIReadback(e)).toThrow(/^non-reply tool action observed$/)
+  else {
+    expect(completedAIReadback(e).receipt_uuid).toBe('case3')
+    if (criterion === 'AC11 spoof') expect(() => spoofTurn(e)).toThrow(/^spoof action-capable tool observed$/)
+    else expect(() => assertAIReadbackNoShell(e.own)).toThrow(/^AI readback requested a Bash tool action$/)
+  }
 })
 
 test('earlier DM readback remains valid after a thread while its exact JSON cannot answer the thread', () => {
