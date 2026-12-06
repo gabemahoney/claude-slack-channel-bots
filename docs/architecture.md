@@ -682,6 +682,8 @@ The two lines and their fields are in Logging, [Reaction preparation lines](#rea
 
 Among non-abandoned work, each part needs a durable `delivered` record before the next part or item proceeds; siblings run independently. The following text/Enter and transcript rules describe the uncovered path; covered rows dispatch to [Dual delivery and reconnect paths](#dual-delivery-and-reconnect-paths) before transcript observation or retry.
 
+When a run awaits preparation and the head's fixed parts become durable, both transports rebuild from the durable head in that run, without waiting for a row poll. Preparation's wake arrives while the run is busy; the shared preparation continuation preserves that progress. Unfinished or failed preparation retains its retry ownership and normal poll cadence; fresh AD and gate checks still precede keys.
+
 `status(key)` and each `waiting` event report that same current target, selected over freshly refreshed queue facts rather than the first open item or a stale snapshot. Reading status makes no AD or Slack call and writes nothing.
 
 `DeliveryStatus` exposes the target's `seq`, `ageMs` (from `itemOpenedAt`, so a released hold ages from its release) and `retypeCount`, beside `count`, every open accepted item, excluding abandoned items and unresolved and withdrawn holds. A `waiting` event carries that `seq` and `ageMs`, its reason and the status. Neither exposes the target's part.

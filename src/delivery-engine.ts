@@ -602,6 +602,14 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
   async function run(key: string, s: State): Promise<void> {
     let nextDelay = DELIVERY_ROW_POLL_MS
     let observedPair: DeliveryPair | undefined, readyObserved = false, coveredChecked = false
+    async function prepareHead(head: QueueItem): Promise<boolean> {
+      await deps.prepare(key, head)
+      // Preparation's wake arrives while this run is busy. Rebuild from
+      // the durable head now on either transport, unless it still needs retry.
+      if (!deps.queue.item(key, head.accepted.seq)?.fixed) return false
+      coveredChecked = false
+      return true
+    }
     try {
       // A concurrent local hold may have delayed the GONE handoff. This
       // engine retains it only for the launch whose key call failed.
@@ -626,10 +634,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
           if (!await readRow(key, s) || !s.row) { release(s); return }
           if (isCoveredRow(s.row) || hasUnresolvedCoveredCustody(coveredHead)) {
             if (!coveredHead.fixed) {
-              await deps.prepare(key, coveredHead)
-              // Preparation's wake arrives while this run is busy. Rebuild
-              // from the durable head now, unless preparation still needs retry.
-              if (deps.queue.item(key, coveredHead.accepted.seq)?.fixed) { coveredChecked = false; continue }
+              if (await prepareHead(coveredHead)) continue
               return
             }
             const part = coveredHead.fixed.parts.findIndex((_, i) => !coveredHead.records.some(r => r.kind === 'delivered' && r.part === i + 1)) + 1
@@ -729,7 +734,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
         }
         if (action === 'fixText') {
           release(s)
-          try { await deps.prepare(key, head!) } catch (error) { wait(key, s, 'queue-unwritable'); deps.onError?.(key, error) }
+          try { if (await prepareHead(head!)) continue } catch (error) { wait(key, s, 'queue-unwritable'); deps.onError?.(key, error) }
           break
         }
         if (action === 'requestGate') {

@@ -10,6 +10,7 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 - After one transient agent-director refusal that confirms no input started, CSCB retries a typed message in about 1 second instead of 5 seconds; repeated refusals retain the existing backoff (b.yqh).
 - Development only: failed heavy real-agent scenarios now retain redacted server and agent-director shim logs plus queue and receipt-history journals before cleanup, so delivery refusals can be diagnosed (b.yqh).
+- When a message's text preparation, such as a delayed Slack name lookup, finishes while delivery is already in progress, CSCB now types it at once instead of waiting about 1 extra second on agent-director 0.18.x (b.aaa).
 
 ---
 

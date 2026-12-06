@@ -34,6 +34,71 @@ async function harness(options: Parameters<typeof makeEngineHarness>[0] = {}) { 
 async function start(h: EngineHarness, key = 'alpha') { await h.tick(key) }
 async function delivered(h: EngineHarness, key = 'alpha') { await h.until(() => h.queue.openCount(key) === 0) }
 
+describe('b.aaa legacy preparation wake', () => {
+  test.each(['delayed preparation', 'plain after late preparation'] as const)('%s types immediately after in-run preparation', async scenario => {
+    const name = Promise.withResolvers<string>()
+    const h = await harness({ preparation: { resolveUserName: () => name.promise } })
+    const accepted = await h.queue.accept('alpha', slackInput())
+    if (accepted.status !== 'accepted') throw new Error('fixture Slack acceptance failed')
+    const prepare = h.preparation.prepare.bind(h.preparation), joinedAt: number[] = []
+    h.preparation.prepare = (key, item) => { joinedAt.push(h.clock.now()); return prepare(key, item) }
+    const preparing = h.preparation.prepare('alpha', accepted.item!)
+    // Delayed lookup joins an explicit run; ordinary intake's onPending wake
+    // alone starts the plain case before its late lookup/store completes.
+    const ticking = scenario === 'delayed preparation' ? h.tick() : undefined
+    await h.clock.advance(scenario === 'delayed preparation' ? 500 : 20)
+    expect(joinedAt).toEqual([0, scenario === 'delayed preparation' ? 0 : 1])
+    expect(h.queue.item('alpha', accepted.seq)!.fixed).toBeUndefined()
+    expect(h.textCalls()).toEqual([])
+    const preparedAt = h.clock.now()
+    name.resolve('sender')
+    await preparing
+    if (ticking) await ticking
+    await h.clock.flush()
+    const fixed = h.queue.item('alpha', accepted.seq)!.fixed!
+    // Let the old row poll fire too, so a failure reports the actual delay.
+    await h.clock.advance(DELIVERY_ROW_POLL_MS)
+    expect(h.textCalls()).toHaveLength(1)
+    expect(h.textCalls()[0]!.params.text).toBe(fixed.parts[0])
+    expect(h.textCalls()[0]!.at - preparedAt).toBe(0)
+    expect(h.errors).toEqual([])
+  })
+
+  test('same-run preparation preserves per-persona call counts and empty queues make no AD calls', async () => {
+    const name = Promise.withResolvers<string>()
+    const h = await harness({ keys: ['alpha', 'beta'], preparation: { resolveUserName: () => name.promise } })
+    for (const key of ['alpha', 'beta']) h.engine.wake(key)
+    await h.clock.advance(DELIVERY_ROW_POLL_MS * 2)
+    expect(h.calls).toEqual([])
+    for (const key of ['alpha', 'beta']) {
+      const accepted = await h.queue.accept(key, slackInput())
+      if (accepted.status !== 'accepted') throw new Error('fixture Slack acceptance failed')
+      void h.preparation.prepare(key, accepted.item!)
+    }
+    await h.clock.advance(500)
+    name.resolve('sender')
+    await h.clock.flush()
+    await h.clock.advance(DELIVERY_ROW_POLL_MS * 3)
+    for (const key of ['alpha', 'beta']) {
+      expect(h.queue.openCount(key)).toBe(0)
+      expect(h.textCalls(key)).toHaveLength(1)
+      expect(h.keyCalls(key).map(c => c.params.key ?? 'text')).toEqual(['text', 'Enter'])
+      // Unfixed baseline: four gets before text, two for Enter, one receipt
+      // read, and the two key calls. Preparation must add no calls.
+      expect(h.calls.filter(c => c.key === key).length).toBeLessThanOrEqual(9)
+      for (const c of h.calls.filter(c => c.key === key)) {
+        expect(h.calls.filter(x => x.key === key && x.at > c.at - 10000 && x.at <= c.at).length).toBeLessThanOrEqual(DELIVERY_MAX_AD_CALLS_PER_S * 10)
+      }
+    }
+    const calls = [...h.calls]
+    for (const key of ['alpha', 'beta']) h.engine.wake(key)
+    await h.clock.advance(RECEIPT_WAIT_MS)
+    expect(h.calls).toEqual(calls)
+    expect(h.clock.pending()).toEqual([])
+    expect(h.errors).toEqual([])
+  })
+})
+
 describe('b.6cg operator abandonment', () => {
   test('abandoning an earlier released Memory Hold preserves the other item in receipt wait', async () => {
     const h = await harness(); h.p().autoReceipt = false
