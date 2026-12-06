@@ -44,6 +44,10 @@ function retainedBurst(output: string, p: Plan, key: string): string {
 function laneLog(scripts: string[]): string {
   return [...scripts.map(s => `SCHED-LANES-EXPECT ${s}`), ...scripts.map(s => `SCHED-LANES-SCRIPT ${s} pass 3`), 'SCHED-LANES-RUNNER done', `SCHED-LANES PASS: ${scripts.length}/${scripts.length} scripts passed`, ''].join('\n')
 }
+function withEvidenceModeLines(log: string): string {
+  const diagnostic = 'SCHED-LANES-EVIDENCE-MODE 755 1000:1000 /test-results\n'
+  return diagnostic + log.replaceAll('\n', '\n' + diagnostic)
+}
 function evidence(p: Plan, output: string): Evidence[] {
   return p.jobs.filter(j => j.executor === 'scheduler').map((job, index) => {
     const id = `job${index}`
@@ -339,7 +343,28 @@ describe('fail-closed merge', () => {
   test('lane protocol rejects every non-pass, duplicate, extra and malformed line', () => {
     const j = plan().jobs[0]!, good = laneLog(j.scripts)
     expect(laneProblems(j, good)).toEqual([])
-    for (const log of [good.replace(' pass 3', ' fail 3'), good.replace(' pass 3', ' notrun - dependency:test-1'), good.replace(' pass 3', ' unfinished -'), good.replace('RUNNER done', 'RUNNER deadline'), good.replace('RUNNER done', 'RUNNER exited'), good.replace(' pass 3', ' pass nope'), good + `SCHED-LANES-EXPECT ${j.scripts[0]}\n`, good.replace(j.scripts[1]!, 'test-999-extra.sh'), good.replace('SCHED-LANES PASS:', 'SCHED-LANES BOGUS:')]) expect(laneProblems(j, log).length).toBeGreaterThan(0)
+    for (const log of [good.replace(' pass 3', ' fail 3'), good.replace(' pass 3', ' notrun - dependency:test-1'), good.replace(' pass 3', ' unfinished -'), good.replace('RUNNER done', 'RUNNER deadline'), good.replace('RUNNER done', 'RUNNER exited'), good.replace(' pass 3', ' pass nope'), good + `SCHED-LANES-EXPECT ${j.scripts[0]}\n`, good.replace(j.scripts[1]!, 'test-999-extra.sh'), good.replace('SCHED-LANES PASS:', 'SCHED-LANES BOGUS:')]) {
+      const problems = laneProblems(j, log)
+      expect(problems.length).toBeGreaterThan(0)
+      expect(laneProblems(j, withEvidenceModeLines(log))).toEqual(problems)
+    }
+  })
+  test.each(['before', 'between', 'after', 'all'])('lane protocol accepts evidence-mode diagnostics %s the protocol', position => {
+    const j = plan().jobs[0]!, good = laneLog(j.scripts), diagnostic = 'SCHED-LANES-EVIDENCE-MODE 2700 1000:1000 /test-results/nested\n'
+    const log = position === 'before' ? diagnostic + good : position === 'after' ? good + diagnostic
+      : position === 'between' ? good.replace('\n', '\n' + diagnostic) : withEvidenceModeLines(good)
+    expect(laneProblems(j, log)).toEqual([])
+  })
+  test.each(['SCHED-LANES-EVIDENCE-MODEX 755 1000:1000 /test-results', 'SCHED-LANES-EVIDENCE-MODE', 'SCHED-LANES-EVIDENCE-MODE\t755 1000:1000 /test-results'])('lane protocol rejects diagnostic lookalike %s', lookalike => {
+    const j = plan().jobs[0]!, log = withEvidenceModeLines(laneLog(j.scripts)) + lookalike + '\n'
+    expect(laneProblems(j, log)).toEqual(['missing, extra or duplicate lane protocol line'])
+  })
+  test('heavy protocol accepts evidence-mode diagnostics but still rejects a duplicate verdict', () => {
+    const p = plan(), output = scratch(), rows = evidence(p, output)
+    for (const row of rows.filter(row => p.jobs.find(job => job.key === row.key)!.matrix)) row.runLog = withEvidenceModeLines(row.runLog!)
+    expect(mergeVerdict(output, p, rows, modules, goodCollab, identity(p)).outcome).toBe('PASS')
+    rows.at(-1)!.runLog += 'SCHED-LANES-HEAVY PASS\n'
+    expect(mergeVerdict(output, p, rows, modules, goodCollab, identity(p)).heavy).toBe('FAIL')
   })
   test('heavy malformed, missing, duplicate and wrong model cannot pass', () => {
     const controls: ((e: Evidence[]) => void)[] = [
@@ -434,12 +459,25 @@ describe('scheduler evidence collection', () => {
     // Execute the production functions only, without the contained entry's image/setup effects.
     const start = common.indexOf('\ncollect_evidence() {')
     expect(start).toBeGreaterThan(0)
-    const run = (before = '') => Bun.spawnSync(['bash', '-u', '-o', 'pipefail', '-c', `${common.slice(start)}\n${before}\n${collector}`], {
+    const run = (before = '', action: string = collector) => Bun.spawnSync(['bash', '-u', '-o', 'pipefail', '-c', `${common.slice(start)}\n${before}\n${action}`], {
       env: hostSafeChildEnv(root, { tools: ['bash', 'cp', 'mkdir', 'find', 'stat', 'chmod'], extras: { SCHED_LANES_EVIDENCE_TEST_ROOT: root } }),
       stdout: 'pipe', stderr: 'pipe', timeout: 2000,
     })
     return { root, source, out, copied, run }
   }
+  test('lane protocol accepts the real evidence-mode logger output and rejects an extra protocol line', () => {
+    const { source, run } = fixture('collect_lane_evidence'), j = plan().jobs[0]!
+    mkdirSync(join(source, 'nested dir'))
+    const result = run('', 'log_evidence_modes "$SCHED_LANES_EVIDENCE_TEST_ROOT/test-results"')
+    expect(result.exitCode).toBe(0)
+    expect(result.stderr.toString()).toBe('')
+    const diagnostic = result.stdout.toString()
+    expect(diagnostic.trimEnd().split('\n')).toHaveLength(2)
+    expect(diagnostic.split('\n')[0]).toStartWith('SCHED-LANES-EVIDENCE-MODE ')
+    const log = laneLog(j.scripts) + diagnostic
+    expect(laneProblems(j, log)).toEqual([])
+    expect(laneProblems(j, log + 'SCHED-LANES-UNEXPECTED diagnostic\n')).toEqual(['missing, extra or duplicate lane protocol line'])
+  })
   test('contained setup rejects a test root before workload or collection', () => {
     const root = scratch(), alternate = join(root, 'alternate')
     mkdirSync(join(alternate, 'out'), { recursive: true })

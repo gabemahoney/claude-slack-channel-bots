@@ -3144,6 +3144,8 @@ from an older export. Scheduler raw container inspection is never read.
 Retained scheduler evidence is mode-normalized because jobsched skips
 setuid, setgid, sticky and world-writable `/out` members; original source
 modes are logged as `SCHED-LANES-EVIDENCE-MODE` lines before copying.
+The lane merge ignores diagnostic lines beginning with `SCHED-LANES-EVIDENCE-MODE`
+followed by a space; every other `SCHED-LANES` line is protocol.
 Hard-linked inputs become independent files; unsafe output, including paths
 deeper than 64 components relative to `/out`, fails collection.
 

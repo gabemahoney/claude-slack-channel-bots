@@ -15,7 +15,7 @@ export interface Verdict {
   results: Record<string, MatrixResult[]>
 }
 export function laneProblems(job: Job, log: string): string[] {
-  const lines = log.split('\n').filter(l => l.startsWith('SCHED-LANES'))
+  const lines = log.split('\n').filter(l => l.startsWith('SCHED-LANES') && !l.startsWith('SCHED-LANES-EVIDENCE-MODE '))
   const expected = job.scripts.map(s => `SCHED-LANES-EXPECT ${s}`)
   if (lines.length !== job.scripts.length * 2 + 2) return ['missing, extra or duplicate lane protocol line']
   const problems: string[] = []
