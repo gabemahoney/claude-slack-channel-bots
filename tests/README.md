@@ -711,6 +711,16 @@ test 67 retains phase 22→23 compaction and phase 19's final chunk no-repost
 check after worker stop and final snapshots. Source and synthetic controls
 verify these compositions; contained runs supply runtime and timing evidence.
 
+The notice-end sentinel permits one re-issue only after a validated
+`ErrSubmissionUnconfirmed` proves `not_started` with no keys or Enter sent,
+and a fresh same-session, waiting, clean and live row passes the checks again.
+Its `end-requested` journal entry stays single. Failure metadata retains only
+validated AD `err_name` and, for that error, fixed-vocabulary `outcome` and
+boolean `keys_sent` (malformed values become `invalid`; non-AD errors use
+`err_name=none`). No message, description or reason is printed. See
+[Shared-channel recovery groups](../docs/testing-guide.md#shared-channel-recovery-groups)
+for the exact controls and unit coverage.
+
 ### Optional test diagnostics
 
 Only the literal `CSCB_TEST_DIAGNOSTICS=1` enables optional diagnostics.

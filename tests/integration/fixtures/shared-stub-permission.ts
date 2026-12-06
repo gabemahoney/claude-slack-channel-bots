@@ -13,14 +13,18 @@
  * graceful sentinel through fresh AD waiting, then verified ended; recheck;
  * or one normal AD resume, verified waiting in the SAME conversation.
  * Requires applied automatic restarts off and the exact configured scratch
- * work/key. Evidence is exclusive, metadata only, and never authorizes retry.
+ * work/key. Evidence is exclusive and metadata only. Only a validated
+ * not_started refusal permits one same-sentinel re-issue after fresh checks.
  * Resume selects at-once to avoid replaying displayed-state controls retained
  * for that conversation. Do permission phases before this notice/recovery leg.
  * All control paths, including the stub's hook TMPDIR, are fenced to scratch.
  * HOME and AD's real image store stay unchanged. No pane or store writes.
  * 30 s process deadline; 5 s AD calls; metadata-only stdout, redacted failure
  * naming only a fixed step label and the last bound row's state, then one
- * metadata line of fixed labels, command, key, counts and times.
+ * metadata line of fixed labels, command, key, counts, times and validated AD
+ * err_name (plus outcome/keys_sent for ErrSubmissionUnconfirmed). No raw errors.
+ * Package resolution/imports run inside that redacted boundary, after setup's
+ * early return; the attempted-input classifier loads only for notice-end.
  * notice-resume also accepts the same-session row a server start already
  * resumed, without resuming it again.
  */
@@ -34,12 +38,17 @@ if (!existsSync('/etc/cscb-ci-image')) {
 const { captureLiveLife, waitForLifeExit, pidAlive } = await import('./ended-life.ts')
 const { pairReceipt, auditSubmissions, formatSubmissionIssues, readStubHooks, textHash } = await import('./stub-submission-audit.ts')
 const { waitForCoveredReconnect, installLifecycleTrace, reconnectLogProjection, reconnectWindowSummary } = await import('./shared-stub-lifecycle.ts')
+// Runtime package loads belong inside run's redacted failure boundary, after
+// setup's early return. Reporting must also work when loading AD itself fails.
+let AgentDirectorError: typeof import('agent-director').AgentDirectorError | undefined
+let submissionUnconfirmedFactsOf: typeof import('../../../src/ad-error-class.ts').submissionUnconfirmedFactsOf
 
 // The redacted failure line's fixed step label and last bound AD row state.
 let failureStep = 'prerequisites'
 let failureState: string | undefined
 // Observer-only failure metadata: fixed labels, validated commands and keys,
-// counts and times. Never pane text, message contents or tokens.
+// counts, times and validated AD error facts. Never free-text error fields,
+// pane text, message contents or tokens.
 let failureFacts: Record<string, string | number> = {}
 
 function requireFact(value: unknown): asserts value {
@@ -60,11 +69,24 @@ function barrierFacts(error: unknown): Record<string, string | number> {
   return Object.fromEntries(Object.entries(facts).filter(([name, value]) =>
     names.includes(name) && (typeof value === 'string' || typeof value === 'number')))
 }
+function adFailureFacts(error: unknown): Record<string, string> {
+  if (!AgentDirectorError || !(error instanceof AgentDirectorError)) return { err_name: 'none' }
+  const name = error.errName
+  const facts: Record<string, string> = { err_name: typeof name === 'string' && /^Err[A-Za-z0-9]{1,60}$/.test(name) ? name : 'invalid' }
+  if (name === 'ErrSubmissionUnconfirmed') {
+    const details = error.errDetails
+    const outcome = details?.outcome, keys = details?.keys_sent
+    facts.outcome = typeof outcome === 'string' && ['not_started', 'partial_input_unconfirmed', 'submission_unconfirmed', 'gateway_refused'].includes(outcome) ? outcome : 'invalid'
+    facts.keys_sent = typeof keys === 'boolean' ? String(keys) : 'invalid'
+  }
+  return facts
+}
 function failureMetadata(): string | undefined {
   if (!Object.keys(failureFacts).length) return undefined
   const fields = Object.entries({ ...failureFacts, ad_state: failureState ?? 'unknown' })
   return 'shared-stub-permission: failure metadata ' + fields.map(([name, value]) => `${name}=${typeof value === 'number'
-    ? (Number.isFinite(value) ? value : 'invalid') : /^[a-z0-9_.:-]{1,64}$/.test(value) ? value : 'invalid'}`).join(' ')
+    ? (Number.isFinite(value) ? value : 'invalid')
+    : (name === 'err_name' ? /^(?:Err[A-Za-z0-9]{1,60}|none|invalid)$/ : /^[a-z0-9_.:-]{1,64}$/).test(value) ? value : 'invalid'}`).join(' ')
 }
 function scratchPath(root: string, path: string, directory = false): string {
   requireFact(resolve(path).startsWith(root + sep))
@@ -156,11 +178,16 @@ async function noticeControl(client: NoticeClient, command: string, id: string, 
     // Take the literal from the verified fixture, not a second sentinel spelling.
     const sentinel = /^SENTINEL="([^"\r\n]+)"$/m.exec(stubText)?.[1]
     noticeFact('sentinel', sentinel)
-    const fresh = await read()
-    noticeFact('end-fresh-waiting', fresh.state === 'waiting'); clean(fresh)
-    failureFacts.check = 'end-live-life'
-    try { oldLife = captureLiveLife(fresh) }
-    catch (error) { Object.assign(failureFacts, barrierFacts(error)); throw error }
+    const readEndWaiting = async () => {
+      const row = await read()
+      noticeFact('end-fresh-session', row.session_id === first.session_id)
+      noticeFact('end-fresh-waiting', row.state === 'waiting'); clean(row)
+      failureFacts.check = 'end-live-life'
+      try { return { row, life: captureLiveLife(row) } }
+      catch (error) { Object.assign(failureFacts, barrierFacts(error)); throw error }
+    }
+    const { row: fresh, life } = await readEndWaiting()
+    oldLife = life
     if (first.busy_send === 'covered') {
       noticeFact('end-route', fresh.busy_send === 'covered')
       const record = scratchPath(realpathSync(process.env.SCENARIO_ROOT!),
@@ -177,7 +204,18 @@ async function noticeControl(client: NoticeClient, command: string, id: string, 
     }
     save('end-requested', fresh, true)
     failureFacts.check = 'send-keys'
-    await client.sendKeys({ instance_id: id, text: sentinel })
+    try { await client.sendKeys({ instance_id: id, text: sentinel }) }
+    catch (error) {
+      // The production decoder requires the native error class and consistent
+      // typed facts, including submission_confirmed=false and Enter not sent.
+      // No other refusal grants another send; the second call has no retry
+      // handler, and the operation journal remains a single end-requested entry.
+      if (adFailureFacts(error).err_name !== 'ErrSubmissionUnconfirmed' ||
+        submissionUnconfirmedFactsOf(error, 'text')?.kind !== 'not_started') throw error
+      await readEndWaiting()
+      failureFacts.check = 'send-keys'
+      await client.sendKeys({ instance_id: id, text: sentinel })
+    }
   } else {
     failureFacts.check = 'journal-read'
     const journal = boundedText(evidence)
@@ -459,7 +497,14 @@ async function run() {
     requireFact(evidenceParent !== realState && !evidenceParent.startsWith(realState + sep))
   }
   failureStep = 'agent-director client'
-  const { Client } = await import(import.meta.resolve('agent-director', join(pkg, 'src/agent-director-client.ts')))
+  const { Client, AgentDirectorError: NativeAgentDirectorError } = await import(import.meta.resolve('agent-director', join(pkg, 'src/agent-director-client.ts')))
+  AgentDirectorError = NativeAgentDirectorError
+  if (command === 'notice-end') {
+    failureStep = 'agent-director error classifier'
+    const classifier = await import(join(pkg, 'src/ad-error-class.ts'))
+    submissionUnconfirmedFactsOf = classifier.submissionUnconfirmedFactsOf
+  }
+  failureStep = 'agent-director client'
   const client = await Client.create({ createIfMissing: false, callTimeoutMs: 5000,
     logger: { debug() {}, info() {}, warn() {}, error() {} } })
   try {
@@ -657,8 +702,9 @@ const watchdog = setTimeout(() => {
   process.exit(1)
 }, 30000)
 try { await run() }
-catch {
-  // Fixed labels and a validated row state only: never a raw client error.
+catch (error) {
+  Object.assign(failureFacts, adFailureFacts(error))
+  // Fixed labels and validated AD facts only: never a raw client error.
   console.error(`FAIL: shared-stub-permission: prerequisites, session binding or registered hook evidence failed (step=${failureStep} state=${failureState ?? 'unknown'})`)
   const metadata = failureMetadata(); if (metadata) console.error(metadata)
   process.exitCode = 1

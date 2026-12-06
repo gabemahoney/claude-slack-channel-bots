@@ -618,7 +618,7 @@ const HELPER_SURFACES: Record<string, Record<string, string>> = {
 // them would execute their image entrypoints. Audit their source and captured
 // declaration controls instead of putting them in HELPER_SURFACES's imports.
 const IMAGE_CLIENT_SURFACES = {
-  'tests/integration/fixtures/shared-stub-permission.ts': 'reads registered permission outcomes and actual AD rows after the image guard; emits only bound identity, request token, decision and delivery metadata, with fixed failure text and no raw client errors',
+  'tests/integration/fixtures/shared-stub-permission.ts': 'reads registered permission outcomes and actual AD rows after the image guard; emits only bound identity, request token, decision and delivery metadata, with fixed failure text, validated err_name and fixed-vocabulary outcome/keys_sent for ErrSubmissionUnconfirmed; no raw client errors',
   'tests/integration/fixtures/stub-mcp-session.ts': 'holds MCP transports and captures SDK tool results; grouping, loss and replacement-session evidence contains request/session identity and HTTP status, never transport headers or credentials',
 } as const
 

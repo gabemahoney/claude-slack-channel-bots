@@ -4439,7 +4439,9 @@ test('shared registered-hook controls bind the actual row and fail closed withou
      const waitForLifeExit = async life => { if (life.pid !== 123) throw Error('wrong life'); await auditContext.waitLifeExit() };`)
   const native = "await import(import.meta.resolve('agent-director', join(pkg, 'src/agent-director-client.ts')))"
   expect(declarations.split(native)).toHaveLength(2)
-  declarations = declarations.replace(native, `({ Client: { create: async (options) => {
+  // Load only the error constructor as a value; the client below stays inert.
+  declarations = declarations.replace(native, `({ AgentDirectorError: (await import(${JSON.stringify(import.meta.resolve('agent-director'))})).AgentDirectorError,
+    Client: { create: async (options) => {
     if (options.createIfMissing !== false || options.callTimeoutMs !== 5000) throw Error('client guard changed');
     return Object.create(auditClient);
   } } })`).replace("process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots'", JSON.stringify(pkg))
@@ -4634,7 +4636,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       const source=readFileSync(join(INTEGRATION_DIR,'fixtures/shared-stub-permission.ts'),'utf8')
       const assigned=[...source.matchAll(/failureStep = ([^\n]+)/g)].map(m=>m[1])
       assert(assigned.length>5&&assigned.every(v=>/^'[a-z :-]+'$/.test(v)),'every step label is a fixed literal')
-      assert.match(source,/^catch \{\n.*\n  console\.error\(`FAIL: shared-stub-permission: prerequisites, session binding or registered hook evidence failed \(step=\$\{failureStep\} state=\$\{failureState \?\? 'unknown'\}\)`\)$/m)
+      assert.match(source,/^catch \(error\) \{\n  Object\.assign\(failureFacts, adFailureFacts\(error\)\)\n.*\n  console\.error\(`FAIL: shared-stub-permission: prerequisites, session binding or registered hook evidence failed \(step=\$\{failureStep\} state=\$\{failureState \?\? 'unknown'\}\)`\)$/m)
     })
     await check('applied automatic restarts must be off; pending config cannot override',async()=>{
       reset();configFor(1);writeFileSync(config,'{}');await assert.rejects(invoke('notice-end'));assert.equal(calls.length,0)

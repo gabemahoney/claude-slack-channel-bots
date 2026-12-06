@@ -58,6 +58,7 @@ Each source module has a corresponding test file under `tests/`. Every `tests/*.
 
 | Source | Test File | What It Tests |
 |--------|-----------|---------------|
+| tests/integration/fixtures/shared-stub-permission.ts | shared-stub-permission.test.ts | Actual control declarations and outer catch with inert boundaries: validated AD error names, fixed outcome/keys metadata and canary redaction; one same-sentinel re-issue after proven not_started and fresh same-session waiting/clean/live checks; unsafe facts, other classes, failed rechecks and a second refusal fail without another send or duplicate end-requested journal entry. No native AD, process probes or file transport. |
 | tests/integration/lib/real-scenario.sh; test-32/34/38; tests/real-agent/ai-scenario.sh | real-ad-input.test.ts | Direct harness input retries only a proven no-input `not_started` refusal after fresh AD waiting, under one deadline. Inert `.real` executable and fake clock prove the old one-shot failure, send/pause recovery, no resend on uncertain input or malformed evidence, deadline exhaustion, separate stdout/stderr preservation (including discarded stdout), original failure status and guarded call-site coverage in both script trees. No model, network, Docker or native AD. |
 | covered-delivery.ts; integration/fixtures/agent-director-busy-send.ts and busy-send controls | busy-send-fixtures.test.ts | Host-safe synthetic shim/production-engine coverage: held-to-Final reconciliation, immutable Final replay, store-wide pair conflict checks, one Message across repeats/late original, unknown-before-admission recovery and bounded unknown hold. Uses inert executables and scratch state; no native AD, tmux, Slack or model proof. |
 | tests/real-agent/real-debug-log.ts | real-debug-log.test.ts | Heavy debug sink preserves request timing/errors and UTF-8, masks environment credentials and token-shaped text before disk writes across arbitrary chunk boundaries, and drops oversized lines whole; a 256 KiB queue includes the in-flight write, and open/write failures drain and discard while stalled writes cause counted overflow. Inert-native controls check unchanged PID, full stderr drain and normal exit on open/write or collector startup failure. Fixed `.log.status.json` metadata records opened/complete/failed, drain and drop counts; missing/failed/pending evidence is reported at teardown and after matrix copy without changing a passing verdict. Extracted exit-hook controls cover failure-only scenario-log collection, heavy-context gating, state-directory arguments and status preservation on collector failure. Metadata controls allow scenario logs/journals without status companions while still requiring complete native-debug metadata in every invocation. The wrapper config uses `writeAgentDirectorConfig`. Synthetic streams/executables only. |
@@ -1029,6 +1030,25 @@ exactly four restart-released accepted replies from phases 12/15; other
 groups require zero. Test 67 retains phase 22→23's compaction check and the
 phase-19 chunk no-repost callback after worker stop and final snapshots.
 Test 46 and the shared helper mark manual workers before a server crash and observe covered reconnect after releasing the held head, before the next strict receipt. The barrier requires a new MCP connection owned by a replacement live worker with unchanged instance, conversation, persona and cwd. It never releases, retries or resumes work. Safe lifecycle traces retain pause/resume call/result classes, timed AD state reads, worker PID/launch, session, control/cursor counts and hook command/event/hash/time in scratch evidence and each script log (both collectors retain that log under test-results).
+
+`shared-stub-permission.ts` failure metadata records a validated AD `err_name`
+(`invalid` for a malformed name, `none` for a non-AD error). For
+`ErrSubmissionUnconfirmed` it also records fixed-vocabulary `outcome` and
+boolean `keys_sent`, redacting malformed values as `invalid`; error messages,
+descriptions and reasons are never printed. Only `notice-end` may re-issue its
+sentinel once after a native `ErrSubmissionUnconfirmed` decoded by
+`submissionUnconfirmedFactsOf` as `not_started`: keys were not sent, submission
+was not confirmed and Enter was not sent or is absent. A fresh same-session,
+waiting, clean row and live-worker check must pass first. The journal keeps
+one `end-requested` entry. Every other error, failed check or second refusal
+fails without another send. `shared-stub-permission.test.ts` exercises the
+real control declarations and outer catch with inert boundary dependencies.
+Its complete startup controls replace every runtime import/resolver before
+evaluation: private loader failures must emit only fixed failure lines and
+exit nonzero, including when the AD constructor never loaded. Package loads
+stay inside that boundary after setup's early return; only `notice-end` loads
+the classifier. Image refusal precedes all dynamic loads. The host-safety
+controls also exercise the guarded entry path.
 
 Split-shell controls verify real declarations and these compositions with
 negative cases; only contained runs establish runtime independence and time.
