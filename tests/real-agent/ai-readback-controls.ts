@@ -255,11 +255,6 @@ try {
   writeNative(multipartRows, [], multipart)
   succeeded(guard(), 'multipart final response')
   console.log('PASS: actual AI-local guard requires every durable part and a completed final-part response')
-  writeNative([take, reply(), part2, reply('reassembled', 45000, { parentUuid: 'part2' }),
-    ...deniedToolChain('reassembled', 46000)], [], multipart)
-  const deniedMultipart = guard()
-  check(deniedMultipart.exitCode !== 0 && deniedMultipart.stderr.toString().includes('non-reply tool action observed'), 'AC15 accepted a denied non-reply request')
-  console.log('PASS: actual AC15 CLI rejects a dontAsk-denied non-reply request beside exact completed JSON')
 
   // b.436: the first durable send may precede AD's first transcript path.
   // Keep this fixture separate: neither a prior control nor a delivered path
@@ -394,6 +389,12 @@ try {
       return e
     }
     acceptedLate(multipartLate(), 'AC15 pathless first part and completed final-part reassembly')
+    // AC15's action rule is selected by expected.case, not by part count.
+    // Reuse the actual AC15 expectation and matching final JSON for both.
+    const deniedAC15 = multipartLate()
+    acceptedLate(deniedAC15, 'AC15 completed readback without the denied request')
+    deniedAC15.rows.push(...deniedToolChain('late-answer-3', 66000))
+    rejectedLate(deniedAC15, 'AC15 denied non-reply request after exact completed JSON', /^non-reply tool action observed$/)
     const multipartMode = multipartLate(); multipartMode.rows.push(permissionMode('control'))
     acceptedLate(multipartMode, 'flagged AC15 pathless first part with its own dontAsk metadata', true)
     const unbound = multipartLate(); unbound.references = []

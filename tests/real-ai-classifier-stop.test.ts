@@ -88,25 +88,29 @@ function ordinaryEvidence() {
   return { ...e, seq: 3, reply }
 }
 
-test.each(['dontAsk', 'default', 'missing', 'conflicting', 'foreign path', 'foreign session', 'sidechain'])('AI CLI requires current-session permission-mode dontAsk: %s', async mode => {
-  const e = ordinaryEvidence(), root = mkdtempSync(join(tmpdir(), 'ai-permission-mode-'))
+async function singleSessionReadbackCLI(e: ReturnType<typeof ordinaryEvidence>, { rows = e.own.map(entry => ({ ...entry.value, timestamp: entry.at })),
+  foreign = [] as any[], requireDontAsk = false } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'ai-readback-cli-'))
   const state = join(root, 'state'), expectedPath = join(root, 'expected.json'), path = join(root, 'session.jsonl')
   mkdirSync(state)
-  const permission = (permissionMode: string) => ({ type: 'permission-mode', sessionId: 'session', permissionMode })
-  const rows: any[] = e.own.map(entry => ({ ...entry.value, timestamp: entry.at }))
-  if (!['missing', 'foreign path'].includes(mode)) rows.unshift({ ...permission(mode === 'default' ? 'default' : 'dontAsk'),
-    ...(mode === 'foreign session' ? { sessionId: 'other' } : {}), ...(mode === 'sidechain' ? { isSidechain: true } : {}) })
-  if (mode === 'conflicting') rows.push(permission('default'))
-  writeFileSync(path, rows.map(row => JSON.stringify(row)).join('\n') + '\n')
+  const offsets = new Map<string, number>()
+  let bytes = ''
+  for (const row of rows) {
+    if (typeof row.uuid === 'string') offsets.set(row.uuid, Buffer.byteLength(bytes))
+    bytes += JSON.stringify(row) + '\n'
+  }
+  writeFileSync(path, bytes)
   const foreignPath = join(root, 'other.jsonl')
-  writeFileSync(foreignPath, JSON.stringify(permission('dontAsk')) + '\n')
-  const journal = e.journal.map(row => row.kind === 'sent' ? { ...row, transcript_path: path }
+  writeFileSync(foreignPath, foreign.map(row => JSON.stringify(row) + '\n').join(''))
+  const journal = e.journal.map(row => row.kind === 'sent' ? { ...row, transcript_path: path,
+    transcript_size: offsets.get(e.journal.find(r => r.kind === 'delivered' && r.seq === row.seq && r.part === row.part)?.receipt?.uuid) }
     : row.kind === 'delivered' ? { ...row, receipt: { ...row.receipt, path } } : row)
   writeFileSync(join(state, 'server.log'), '')
   writeFileSync(expectedPath, JSON.stringify(e.expected))
   const source = readFileSync(new URL('./real-agent/ai-readback.ts', import.meta.url), 'utf8')
   const main = source.slice(source.indexOf('if (import.meta.main) {')).replace('if (import.meta.main)', 'if (true)')
-  const process = { argv: ['bun', 'readback', state, 'control', '/unused/shim', root, expectedPath, '3', '--require-dont-ask'],
+  const process = { argv: ['bun', 'readback', state, 'control', '/unused/shim', root, expectedPath, String(e.seq),
+    ...(requireDontAsk ? ['--require-dont-ask'] : [])],
     env: { REAL_AGENT_MODEL_PIN: e.model }, exitCode: 0 }
   const errors: string[] = [], results: string[] = []
   const program = `const { check, existsSync, readFileSync, join, packedReceiptAdapters, transcriptFiles, readTranscripts,
@@ -121,13 +125,43 @@ test.each(['dontAsk', 'default', 'missing', 'conflicting', 'foreign path', 'fore
       transcriptFiles: () => [path, foreignPath], receiptJournal: () => journal,
       auditReceipts: () => {}, process, console: { log: (line: string) => results.push(line), error: (line: string) => errors.push(line) },
     })
-    expect(process.exitCode).toBe(mode === 'dontAsk' ? 0 : 1)
-    if (mode === 'dontAsk') expect(results).toHaveLength(1)
-    else {
-      expect(results).toHaveLength(0)
-      expect(errors.join('\n')).toContain('AI session permission')
-    }
+    return { code: process.exitCode, results, errors }
   } finally { rmSync(root, { recursive: true, force: true }) }
+}
+
+test.each(['dontAsk', 'default', 'missing', 'conflicting', 'foreign path', 'foreign session', 'sidechain'])('AI CLI requires current-session permission-mode dontAsk: %s', async mode => {
+  const e = ordinaryEvidence(), permission = (permissionMode: string) => ({ type: 'permission-mode', sessionId: 'session', permissionMode })
+  const rows: any[] = e.own.map(entry => ({ ...entry.value, timestamp: entry.at }))
+  if (!['missing', 'foreign path'].includes(mode)) rows.unshift({ ...permission(mode === 'default' ? 'default' : 'dontAsk'),
+    ...(mode === 'foreign session' ? { sessionId: 'other' } : {}), ...(mode === 'sidechain' ? { isSidechain: true } : {}) })
+  if (mode === 'conflicting') rows.push(permission('default'))
+  const result = await singleSessionReadbackCLI(e, { rows, foreign: [permission('dontAsk')], requireDontAsk: true })
+  expect(result.code).toBe(mode === 'dontAsk' ? 0 : 1)
+  if (mode === 'dontAsk') expect(result.results).toHaveLength(1)
+  else {
+    expect(result.results).toHaveLength(0)
+    expect(result.errors.join('\n')).toContain('AI session permission')
+  }
+})
+
+test.each(['AC15', 'case_04'])('actual readback CLI denied-request rule is selected by expected case %s', async caseLabel => {
+  const e = multipartAC15()
+  e.expected.case = caseLabel
+  const final = e.own.at(-1)!
+  final.value.message.content = [{ type: 'text', text: JSON.stringify(e.expected) }]
+  const baseline = await singleSessionReadbackCLI(e)
+  expect({ code: baseline.code, errors: baseline.errors }).toEqual({ code: 0, errors: [] })
+  const request = assistant(e, [{ type: 'tool_use', id: 'unpermitted-tool', name: 'mcp__slack-channel-router__react', input: {} }],
+    final.offset + 1, { parentUuid: final.value.uuid })
+  request.value.message.stop_reason = 'tool_use'
+  e.own.push(request, e.entry(final.offset + 2, { type: 'user', uuid: 'denied', parentUuid: request.value.uuid,
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'unpermitted-tool', is_error: true,
+      content: 'Permission to use mcp__slack-channel-router__react has been denied.' }] } }),
+  assistant(e, [{ type: 'text', text: 'Posted.' }], final.offset + 3, { parentUuid: 'denied' }))
+  const result = await singleSessionReadbackCLI(e)
+  expect(result.code).toBe(caseLabel === 'AC15' ? 1 : 0)
+  expect(result.errors).toEqual(caseLabel === 'AC15' ? ['non-reply tool action observed'] : [])
+  expect(result.results).toHaveLength(caseLabel === 'AC15' ? 0 : 1)
 })
 
 // Original ordinals 1/2 are durable seqs 1/3; the intervening reminder
@@ -967,6 +1001,19 @@ test('dontAsk denial after reply needs a completed current turn; a pending non-r
   expect(completedAIReadback(e).receipt_uuid).toBe('case3')
 })
 
+test('actual readback CLI requires completion after a denied non-reply request', async () => {
+  const e = ordinaryEvidence(), tail = replyThenUnpermittedTool(e, 'mcp__slack-channel-router__react')
+  for (const extra of [[], [tail[0]!]]) {
+    e.own.push(...extra)
+    const result = await singleSessionReadbackCLI(e)
+    expect(result.code).toBe(1)
+    expect(result.errors).toEqual(['no completed current-turn AI readback for durable receipt'])
+  }
+  e.own.push(tail[1]!)
+  const completed = await singleSessionReadbackCLI(e)
+  expect({ code: completed.code, errors: completed.errors }).toEqual({ code: 0, errors: [] })
+})
+
 test.each(['AC15', 'AC11 spoof', 'no-shell'])('%s rejects a dontAsk-denied non-reply request after exact reply JSON', criterion => {
   const e = criterion === 'AC15' ? multipartAC15() : ordinaryEvidence()
   expect(completedAIReadback(e).receipt_uuid).toBe(criterion === 'AC15' ? 'part-3' : 'case3')
@@ -1170,6 +1217,15 @@ test.each(['guard', 'record'])('actual spoof CLI forwards the key and complete A
   expect(result.auditCalls).toHaveLength(1)
   expect(result.auditCalls[0]).toMatchObject({ key: e.key, expectedCount: 3 })
   expect(result.code).toBe(0); expect(result.errors).toEqual([])
+})
+
+test('actual spoof CLI rejects a denied non-reply request after a matching case_03 reply', async () => {
+  const e = lateSpoofReference()
+  const baseline = await spoofCLI(e, 'guard')
+  expect({ code: baseline.code, errors: baseline.errors }).toEqual({ code: 0, errors: [] })
+  e.own.push(...replyThenUnpermittedTool(e, 'mcp__slack-channel-router__react'))
+  const denied = await spoofCLI(e, 'guard')
+  expect({ code: denied.code, errors: denied.errors }).toEqual({ code: 1, errors: ['spoof action-capable tool observed'] })
 })
 
 test('actual spoof CLI accepts the delivered via=mention corpus only with its recipient', async () => {

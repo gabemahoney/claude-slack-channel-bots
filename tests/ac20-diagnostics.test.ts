@@ -405,10 +405,14 @@ test('removing diagnostic additions preserves the approved AD-state-only scenari
   // plus b.j77's shared closing rule and AC91 DM/thread closing clauses,
   // and b.yej's one-object rule for reply or text there and in AC11's own prompt,
   // plus b.vc7's body-only byte-for-byte rule for AC11/AC12/AC20 and b.dpv's
-  // guarded AD input call forms for AC23/AC106 (text and oracles unchanged).
+  // guarded AD input call forms for AC23/AC106 (text and oracles unchanged),
+  // plus b.uuw's reviewed --ai-dont-ask real_prepare option and
+  // --require-dont-ask readback flag. Reversing only these two argument
+  // insertions recovers the prior approved SHA-256 7d3a1a84b568fe1930da72aad43337f99c1c7eea592d513b422bf030407cc53d;
+  // prompts, inputs, diagnostic gates, existing checks and bounds are unchanged.
   // Only the two diagnostic gates are removed,
   // so every other byte stays pinned; AC20's grouping is unchanged.
-  expect(createHash('sha256').update(scenario.replace(caseGate, '').replace(waitGate, '')).digest('hex')).toBe('7d3a1a84b568fe1930da72aad43337f99c1c7eea592d513b422bf030407cc53d')
+  expect(createHash('sha256').update(scenario.replace(caseGate, '').replace(waitGate, '')).digest('hex')).toBe('2fd5b3276550a321e3255f02160877317ef0b7679abebff2983275858085d682')
 })
 
 function procStat(pid: number, state = 'S', started = '111', comm = 'native ) spaced') {
