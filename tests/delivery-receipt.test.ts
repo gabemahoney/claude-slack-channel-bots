@@ -1,13 +1,14 @@
 /** exact, offset-bounded, uncredited transcript evidence. */
+import { CLAUDE_PROFILE, CODEX_PROFILE, agentProfileFor, type AgentProfile, type SupportedAgent } from '../src/agent-profiles.ts'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import * as fs from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { QueueItem, SentRecord } from '../src/delivery-queue.ts'
-import { createDeliveryReceiptReader, createQueueDeliveryReceiptReader, deliveryTranscriptPath, parseDeliveryTranscriptRecord, receiptTextMatches, type DeliveryAgent, type DeliveryTranscriptRow } from '../src/delivery-receipt.ts'
+import { createDeliveryReceiptReader, createQueueDeliveryReceiptReader, deliveryTranscriptPath, receiptTextMatches, type DeliveryTranscriptRow } from '../src/delivery-receipt.ts'
 import { buildWrapper, type TagMessage } from '../src/tag-wrapper.ts'
-import { deliveryFailureEvidence, readTranscripts } from './integration/fixtures/transcript-receipts.ts'
+import { profileReceiptAdapters, deliveryFailureEvidence, readTranscripts } from './integration/fixtures/transcript-receipts.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken } from './test-helpers/credentials.ts'
 import { injectedInput, makeQueue, fixedRecord, sentRecord, refusedRecord, deliveredRecord, noticedRecord } from './test-helpers/delivery-queue.ts'
 import { partialReceiptText, partialReceiptSuffix } from './test-helpers/partial-receipt.ts'
@@ -16,7 +17,7 @@ import { appendTranscript, codexPromptEntry, pastedText, promptEntry, queuedComm
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
-async function fixture(agent: DeliveryAgent = 'claude', text = 'one\ntwo') {
+async function fixture(agent: SupportedAgent = 'claude', text = 'one\ntwo') {
   const root = fs.mkdtempSync(join(tmpdir(), 'delivery-receipt-')), path = join(root, 'current.jsonl')
   const queue = await makeQueue(root)
   cleanups.push(async () => { await queue.stop(); fs.rmSync(root, { recursive: true, force: true }) })
@@ -38,12 +39,12 @@ async function fixture(agent: DeliveryAgent = 'claude', text = 'one\ntwo') {
     await queue.append('alpha', record)
     return record
   }
-  const read = () => reader.read(agent, row, item(), 1, queue.items('alpha'))
+  const read = () => reader.read(agentProfileFor(agent).deliveryTranscript, row, item(), 1, queue.items('alpha'))
   return { root, path, queue, row, reader, item, accept, send, read, text, append: (...entries: TranscriptEntry[]) => appendTranscript(path, entries) }
 }
 
 describe('real delivery timeout evidence (synthetic, no native launch)', () => {
-  const adapters = { receiptTextMatches, parseDeliveryTranscriptRecord }
+  const adapters = profileReceiptAdapters(CLAUDE_PROFILE.deliveryTranscript, receiptTextMatches)
   test('delivery failure retains bounded exact own receipt evidence and AD state without private fields', async () => {
     const secret = fakeToken(BOT_TOKEN_PREFIX, 'deliverydiagnostic'), h = await fixture('claude', secret)
     fs.writeFileSync(join(h.root, 'server.log'), '')
@@ -246,6 +247,7 @@ describe('exact matching and agent schema', () => {
 
   test.each([
     ['user string', promptEntry('x'), 'take-in', 'x'],
+    ['other profile schema', codexPromptEntry('x'), 'other', undefined],
     ['user text blocks', { ...promptEntry(), message: { content: [{ type: 'text', text: 'a' }, { type: 'tool_result', content: 'ignored' }, { type: 'text', text: 'b' }] } }, 'take-in', 'ab'],
     ['human origin', { ...promptEntry('x'), origin: { kind: 'human' } }, 'take-in', 'x'],
     ['queued command', queuedCommandEntry('x'), 'take-in', 'x'],
@@ -259,14 +261,14 @@ describe('exact matching and agent schema', () => {
     ['enqueue never receipt', queueOperationEntry('enqueue', 'x'), 'other', undefined],
     ['background delivery never receipt', queueOperationEntry('remove', 'x', 'delivered_to_agent'), 'other', undefined],
   ] as const)('Claude %s', (_name, entry, kind, text) => {
-    const actual = parseDeliveryTranscriptRecord('claude', entry)
+    const actual = CLAUDE_PROFILE.deliveryTranscript.parseRecord(entry)
     expect([actual.kind, actual.text]).toEqual([kind, text])
   })
   test('Codex accepts user input_text blocks only', () => {
-    expect(parseDeliveryTranscriptRecord('codex', codexPromptEntry('x'))).toMatchObject({ kind: 'take-in', text: 'x' })
-    expect(parseDeliveryTranscriptRecord('codex', { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'a' }, { type: 'output_text', text: 'ignored' }, { type: 'input_text', text: 'b' }] } })).toMatchObject({ kind: 'take-in', text: 'ab' })
+    expect(CODEX_PROFILE.deliveryTranscript.parseRecord(codexPromptEntry('x'))).toMatchObject({ kind: 'take-in', text: 'x' })
+    expect(CODEX_PROFILE.deliveryTranscript.parseRecord({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'a' }, { type: 'output_text', text: 'ignored' }, { type: 'input_text', text: 'b' }] } })).toMatchObject({ kind: 'take-in', text: 'ab' })
     for (const entry of [promptEntry('x'), queueOperationEntry('enqueue', 'x'), { type: 'response_item', payload: { type: 'message', role: 'assistant', content: 'x' } }]) {
-      expect(parseDeliveryTranscriptRecord('codex', entry).kind).toBe('other')
+      expect(CODEX_PROFILE.deliveryTranscript.parseRecord(entry).kind).toBe('other')
     }
   })
 })
@@ -274,19 +276,97 @@ describe('exact matching and agent schema', () => {
 describe('receipt reader', () => {
   // The snapshot reader retains the original whole-queue algorithm. Compare
   // every observation, including all records, availability and current size.
-  function equivalentReaders(h: Awaited<ReturnType<typeof fixture>>, agent: DeliveryAgent) {
+  function equivalentReaders(h: Awaited<ReturnType<typeof fixture>>, agent: SupportedAgent) {
     const incremental = createQueueDeliveryReceiptReader(h.queue, 'alpha')
     return {
-      read(seq: number, row: DeliveryTranscriptRow = h.row) {
+      read(seq: number, row: DeliveryTranscriptRow = h.row, options = { profile: agentProfileFor(agent).deliveryTranscript as AgentProfile['deliveryTranscript'] | undefined }) {
         const items = h.queue.items('alpha'), item = items.find(i => i.accepted.seq === seq)!
-        const expected = h.reader.read(agent, row, item, 1, items)
-        const actual = incremental.read(agent, row, item, 1)
+        const expected = h.reader.read(options.profile, row, item, 1, items)
+        const actual = incremental.read(options.profile, row, item, 1)
         expect(actual).toEqual(expected)
         return actual
       },
       forget() { h.reader.forget(); incremental.forget() },
     }
   }
+
+  test.each(['claude', 'codex'] as const)('%s unknown profile does no native I/O or parsing, including with cached evidence', async agent => {
+    const h = await fixture(agent)
+    const entry = agent === 'claude' ? promptEntry : codexPromptEntry
+    const foreignEntry = agent === 'claude' ? codexPromptEntry : promptEntry
+    await h.send()
+    h.append({ ...foreignEntry(h.text), uuid: 'wrong-schema' }, { ...entry(h.text), uuid: 'own-schema' })
+    const calls: string[] = []
+    const reader = createDeliveryReceiptReader({ fs: new Proxy(fs, {
+      get(target, name) {
+        const value = Reflect.get(target, name)
+        return typeof value === 'function' ? (...args: unknown[]) => {
+          calls.push(String(name)); return Reflect.apply(value, target, args)
+        } : value
+      },
+    }) })
+    const fact = agentProfileFor(agent).deliveryTranscript
+    let parses = 0
+    const profile = { ...fact, parseRecord(value: unknown) { parses++; return fact.parseRecord(value) } }
+    const read = (selected: AgentProfile['deliveryTranscript'] | undefined) => reader.read(selected, h.row, h.item(), 1)
+    const unknown = { path: h.path, size: 0, availability: 'unreadable' as const, records: [] }
+    expect(read(undefined)).toEqual(unknown)
+    expect(calls).toEqual([]); expect(parses).toBe(0)
+    const known = read(profile)
+    expect(known.receipt).toMatchObject({ uuid: 'own-schema', text: h.text })
+    expect(known.records).toEqual([known.receipt!])
+    expect(parses).toBe(2)
+    calls.length = 0
+    expect(read(undefined)).toEqual(unknown)
+    expect(calls).toEqual([]); expect(parses).toBe(2)
+    expect(read(profile)).toEqual(known)
+    expect(parses).toBe(2) // Unknown suspended access without discarding parsed bytes.
+  })
+
+  test.each(['claude', 'codex'] as const)('%s unknown observations preserve send windows, queue changes and receipt credits', async agent => {
+    const h = await fixture(agent), prior = join(h.root, 'prior.jsonl')
+    const entry = agent === 'claude' ? promptEntry : codexPromptEntry
+    const row = { ...h.row, prior_sessions: [{ jsonl_path: prior }] }, readers = equivalentReaders(h, agent)
+    const before = { ...entry(h.text), uuid: 'before-send' }, receipt = { ...entry(h.text), uuid: 'after-send' }
+    writeTranscript(prior, [before])
+    expect(readers.read(1, row).receipt).toBeUndefined()
+    await h.send()
+    appendTranscript(prior, [receipt])
+    expect(readers.read(1, row, { profile: undefined })).toEqual({ path: h.path, size: 0, availability: 'unreadable', records: [] })
+    expect(readers.read(1, row).receipt?.uuid).toBe(receipt.uuid)
+    await h.queue.append('alpha', deliveredRecord(1, 2000, { receipt: { path: prior, uuid: receipt.uuid } }))
+    await h.accept(); await h.send()
+    appendTranscript(prior, [receipt])
+    expect(readers.read(2, row, { profile: undefined }).receipt).toBeUndefined()
+    // Losing the queued credit or refreezing the window would misclassify this duplicate.
+    expect(readers.read(2, row).receipt).toBeUndefined()
+    await h.queue.compact('alpha')
+    expect(h.queue.items('alpha').map(i => i.accepted.seq)).toEqual([2])
+    expect(readers.read(2, row, { profile: undefined }).records).toEqual([])
+    // Compaction removes the credit; the already-frozen send window still admits its later offset.
+    expect(readers.read(2, row).receipt).toMatchObject({ path: prior, uuid: receipt.uuid,
+      offset: Buffer.byteLength(transcriptJsonl([before, receipt])) })
+  })
+
+  test.each(['claude', 'codex'] as const)('%s cached records are re-parsed when the same path selects another profile', async agent => {
+    const h = await fixture(agent), first = agentProfileFor(agent).deliveryTranscript
+    const other = agentProfileFor(agent === 'claude' ? 'codex' : 'claude').deliveryTranscript
+    const entry = agent === 'claude' ? promptEntry : codexPromptEntry
+    const otherEntry = agent === 'claude' ? codexPromptEntry : promptEntry
+    const readers = equivalentReaders(h, agent)
+    await h.send()
+    h.append({ ...entry(h.text), uuid: 'first-schema' })
+    expect(readers.read(1).receipt?.uuid).toBe('first-schema')
+    expect(readers.read(1, h.row, { profile: other })).toMatchObject({ records: [], receipt: undefined })
+    const offset = fs.statSync(h.path).size
+    h.append({ ...otherEntry(h.text), uuid: 'second-schema' })
+    expect(readers.read(1, h.row, { profile: other }).receipt).toMatchObject({ uuid: 'second-schema', offset })
+    expect(readers.read(1, h.row, { profile: first }).receipt).toMatchObject({ uuid: 'first-schema', offset: 0 })
+    await h.queue.append('alpha', deliveredRecord(1, 2000, { receipt: { path: h.path, uuid: 'first-schema' } }))
+    expect(readers.read(1, h.row, { profile: first }).receipt).toBeUndefined()
+    expect(readers.read(1, h.row, { profile: other }).receipt?.uuid).toBe('second-schema')
+    expect(readers.read(1, h.row, { profile: first }).receipt).toBeUndefined()
+  })
 
   test.each([['claude', 'text'], ['codex', 'text'], ['claude', 'enter'], ['codex', 'enter']] as const)('%s %s incremental windows and credits match full reads across other items, compaction and forget', async (agent, sendKind) => {
     const h = await fixture(agent), prior = join(h.root, 'prior.jsonl')
@@ -419,7 +499,7 @@ describe('receipt reader', () => {
     const h = await fixture('claude', partialReceiptText)
     await h.send(); h.append(promptEntry(partialReceiptSuffix))
     const reader = createDeliveryReceiptReader(), row = { ...h.row, launch_started_at }
-    const read = () => reader.read('claude', row, h.item(), 1)
+    const read = () => reader.read(CLAUDE_PROFILE.deliveryTranscript, row, h.item(), 1)
     expect(read().receipt).toBeUndefined()
     if (qualifies) expect(read()).toHaveProperty('partialReceipt', expect.anything())
     else expect(read()).not.toHaveProperty('partialReceipt', expect.anything())
@@ -458,7 +538,7 @@ describe('receipt reader', () => {
     const row = { ...h.row, launch_started_at: new Date(500).toISOString(),
       prior_sessions: location === 'prior' ? [{ jsonl_path: prior, session_id: 'prior-session' }] : [] }
     // A fresh reader has neither an observed EOF nor a cached pre-send window.
-    const observed = createDeliveryReceiptReader().read('claude', row, h.item(), 1)
+    const observed = createDeliveryReceiptReader().read(CLAUDE_PROFILE.deliveryTranscript, row, h.item(), 1)
     expect(observed.receipt).toBeUndefined()
     if (qualifies) expect(observed.partialReceipt).toMatchObject({ path, uuid: fragment.uuid, at,
       receivedBytes: Buffer.byteLength(partialReceiptSuffix) })
@@ -470,7 +550,7 @@ describe('receipt reader', () => {
       const h = await fixture('claude', partialReceiptText), prior = join(h.root, 'prior.jsonl')
       writeTranscript(prior, [promptEntry('unrelated earlier input')])
       const row = { ...h.row, launch_started_at: new Date(500).toISOString(), prior_sessions: [{ jsonl_path: prior }] }
-      const read = () => h.reader.read('claude', row, h.item(), 1)
+      const read = () => h.reader.read(CLAUDE_PROFILE.deliveryTranscript, row, h.item(), 1)
       read() // Observe the prior path before the durable send freezes its EOF.
       await h.send()
       const path = location === 'send path' ? h.path : prior
@@ -491,11 +571,11 @@ describe('receipt reader', () => {
       prior_sessions: [{ jsonl_path: prior, session_id: 'prior-session' }] }
     writeTranscript(prior, [])
     h.append({ ...promptEntry(partialReceiptSuffix), sessionId: h.row.session_id, timestamp: new Date(1001).toISOString() })
-    expect(h.reader.read('claude', row, h.item(), 1).partialReceipt).toBeDefined()
+    expect(h.reader.read(CLAUDE_PROFILE.deliveryTranscript, row, h.item(), 1).partialReceipt).toBeDefined()
     const full = promptEntry(partialReceiptText)
     full.sessionId = 'prior-session'; full.timestamp = new Date(250).toISOString()
     appendTranscript(prior, [full])
-    const observed = createDeliveryReceiptReader().read('claude', row, h.item(), 1)
+    const observed = createDeliveryReceiptReader().read(CLAUDE_PROFILE.deliveryTranscript, row, h.item(), 1)
     expect(observed.receipt).toMatchObject({ path: prior, uuid: full.uuid, at: 250 })
     expect(observed.partialReceipt).toBeUndefined()
   })
@@ -514,7 +594,7 @@ describe('receipt reader', () => {
     const h = await fixture('claude', partialReceiptText), prior = join(h.root, 'prior.jsonl')
     const full = promptEntry(partialReceiptText)
     await h.send(); h.append(promptEntry(partialReceiptSuffix)); writeTranscript(prior, [full])
-    const observed = h.reader.read('claude', { ...h.row, prior_sessions: [{ jsonl_path: prior }] }, h.item(), 1)
+    const observed = h.reader.read(CLAUDE_PROFILE.deliveryTranscript, { ...h.row, prior_sessions: [{ jsonl_path: prior }] }, h.item(), 1)
     expect(observed).toMatchObject({ receipt: { path: prior, uuid: full.uuid } })
     expect(observed).not.toHaveProperty('partialReceipt', expect.anything())
   })
@@ -584,7 +664,7 @@ describe('receipt reader', () => {
     const h = await fixture('claude', partialReceiptText), prior = join(h.root, 'prior.jsonl')
     writeTranscript(prior, [promptEntry(partialReceiptSuffix)])
     const row = { ...h.row, prior_sessions: [{ jsonl_path: prior }] }
-    const read = () => h.reader.read('claude', row, h.item(), 1, h.queue.items('alpha'))
+    const read = () => h.reader.read(CLAUDE_PROFILE.deliveryTranscript, row, h.item(), 1, h.queue.items('alpha'))
     read()
     await h.send()
     expect(read()).not.toHaveProperty('partialReceipt', expect.anything())
@@ -619,7 +699,7 @@ describe('receipt reader', () => {
       if (refused) throw Object.assign(new Error('refused'), { code: 'EACCES' })
       return (fs.openSync as any)(...args)
     }) as typeof fs.openSync } })
-    const read = () => reader.read('claude', h.row, h.item(), 1)
+    const read = () => reader.read(CLAUDE_PROFILE.deliveryTranscript, h.row, h.item(), 1)
     const readable = read()
     refused = true
     expect(read()).toMatchObject({ availability: 'unreadable', receipt: undefined })
@@ -678,7 +758,7 @@ describe('receipt reader', () => {
     h.row.transcript_status = 'rotated'
     h.row.jsonl_path = join(h.root, 'not-written.jsonl')
     expect(h.read().receipt?.path).toBe(old)
-    const priorOnly = h.reader.read('claude', { ...h.row, prior_sessions: [{ jsonl_path: old }] }, h.item(), 1)
+    const priorOnly = h.reader.read(CLAUDE_PROFILE.deliveryTranscript, { ...h.row, prior_sessions: [{ jsonl_path: old }] }, h.item(), 1)
     expect(priorOnly.receipt?.path).toBe(old)
   })
 
@@ -687,7 +767,7 @@ describe('receipt reader', () => {
     const entry = agent === 'claude' ? promptEntry : codexPromptEntry
     writeTranscript(prior, [entry(h.text)])
     const row = { ...h.row, prior_sessions: [{ jsonl_path: prior }] }
-    const read = () => h.reader.read(agent, row, h.item(), 1, h.queue.items('alpha'))
+    const read = () => h.reader.read(agentProfileFor(agent).deliveryTranscript, row, h.item(), 1, h.queue.items('alpha'))
     expect(read().receipt).toBeUndefined()
     const beforeSend = fs.statSync(prior).size
     await h.send()
@@ -702,7 +782,7 @@ describe('receipt reader', () => {
     h.read()
     await h.send()
     writeTranscript(prior, [{ ...entry(h.text), timestamp: '1970-01-01T00:00:00.000Z' }])
-    const observed = h.reader.read(agent, { ...h.row, prior_sessions: [{ jsonl_path: prior }] }, h.item(), 1)
+    const observed = h.reader.read(agentProfileFor(agent).deliveryTranscript, { ...h.row, prior_sessions: [{ jsonl_path: prior }] }, h.item(), 1)
     expect(observed.receipt).toMatchObject({ path: prior, offset: 0, at: 0, text: h.text, kind: 'take-in' })
   })
 
@@ -718,7 +798,7 @@ describe('receipt reader', () => {
     const h = await fixture(), gone = code === 'ENOENT' ? join(h.root, 'gone.jsonl') : join(h.path, 'gone.jsonl')
     const row = location === 'prior session' ? { ...h.row, prior_sessions: [{ jsonl_path: gone }] } : h.row
     if (location === 'prior session') await h.send(); else await h.send(0, gone)
-    const read = () => h.reader.read('claude', row, h.item(), 1, h.queue.items('alpha'))
+    const read = () => h.reader.read(CLAUDE_PROFILE.deliveryTranscript, row, h.item(), 1, h.queue.items('alpha'))
     expect(read()).toMatchObject({ path: h.path, size: 0, availability: 'not-yet-written', records: [], receipt: undefined })
     h.append(promptEntry(h.text))
     expect(read()).toMatchObject({ path: h.path, size: fs.statSync(h.path).size, availability: 'readable', receipt: { path: h.path, offset: 0, text: h.text } })
@@ -727,7 +807,7 @@ describe('receipt reader', () => {
     const h = await fixture(), prior = join(h.root, 'prior.jsonl')
     fs.writeFileSync(prior, '')
     const row = { ...h.row, prior_sessions: [{ jsonl_path: prior }] }
-    const read = () => h.reader.read('claude', row, h.item(), 1, h.queue.items('alpha'))
+    const read = () => h.reader.read(CLAUDE_PROFILE.deliveryTranscript, row, h.item(), 1, h.queue.items('alpha'))
     await h.send()
     appendTranscript(prior, [promptEntry(h.text)])
     expect(read().receipt?.path).toBe(prior)
@@ -745,7 +825,7 @@ describe('receipt reader', () => {
     } })
     await h.send()
     h.append(promptEntry(h.text))
-    const observed = reader.read('claude', { ...h.row, prior_sessions: [{ jsonl_path: prior }] }, h.item(), 1, h.queue.items('alpha'))
+    const observed = reader.read(CLAUDE_PROFILE.deliveryTranscript, { ...h.row, prior_sessions: [{ jsonl_path: prior }] }, h.item(), 1, h.queue.items('alpha'))
     expect(observed).toMatchObject({ path: h.path, availability: 'unreadable', receipt: { path: h.path, offset: 0, text: h.text } })
   })
   test('stat-first incremental reads handle partial JSON, replacement and truncation', async () => {
@@ -758,7 +838,7 @@ describe('receipt reader', () => {
       fstatSync: ((...args: any[]) => { calls.push('fstat'); return (fs.fstatSync as any)(...args) }) as typeof fs.fstatSync,
       readSync: ((fd: number, buffer: Buffer, offset: number, length: number, position: number) => { calls.push('read'); positions.push(position); return fs.readSync(fd, buffer, offset, length, position) }) as typeof fs.readSync,
     } })
-    const read = () => reader.read('claude', h.row, h.item(), 1)
+    const read = () => reader.read(CLAUDE_PROFILE.deliveryTranscript, h.row, h.item(), 1)
     const json = transcriptJsonl([promptEntry(h.text)])
     fs.appendFileSync(h.path, json.slice(0, -2))
     expect(read().receipt).toBeUndefined()
@@ -793,7 +873,7 @@ describe('receipt reader', () => {
         return (fs.openSync as any)(...args)
       }) as typeof fs.openSync,
     } })
-    const read = () => reader.read(agent, h.row, h.item(), 1)
+    const read = () => reader.read(agentProfileFor(agent).deliveryTranscript, h.row, h.item(), 1)
     const readable = read()
     expect(readable.availability).toBe('readable')
     expect(readable.receipt).toMatchObject({ path: h.path, offset: 0, text: h.text })
@@ -804,10 +884,8 @@ describe('receipt reader', () => {
     expect(read()).toEqual(readable)
   })
 
-  test('both agents use AD transcript references without synthesizing a native path', () => {
-    for (const agent of ['claude', 'codex'] as const) {
-      expect(deliveryTranscriptPath(agent, { cwd: '/work', session_id: 'session' })).toBeUndefined()
-      expect(deliveryTranscriptPath(agent, { session_id: 'different-session', jsonl_path: '/ad/opaque.jsonl' })).toBe('/ad/opaque.jsonl')
-    }
+  test('uses AD transcript references without synthesizing a native path', () => {
+    expect(deliveryTranscriptPath({ cwd: '/work', session_id: 'session' })).toBeUndefined()
+    expect(deliveryTranscriptPath({ session_id: 'different-session', jsonl_path: '/ad/opaque.jsonl' })).toBe('/ad/opaque.jsonl')
   })
 })

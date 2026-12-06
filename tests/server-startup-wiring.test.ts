@@ -317,6 +317,7 @@ function threadMemoryShutdown(bindings: Record<string, unknown>): () => Promise<
   return expression(`async () => { ${statements.slice(first, last + 1).join('\n')} }`, {
     deliveryPreparation: undefined, deliveryStopping: undefined, remindersStopping: undefined, deliveryClients: undefined,
     setSubmissionInputServices: (services: unknown) => { expect(services).toBeUndefined() },
+    setDeliveryLifecycle: (lifecycle: unknown) => { expect(lifecycle).toBeUndefined() },
     reactHandoffDrained: undefined, clearNotConnectedEpisodes: () => {}, buildThreadMemorySealNotSavedLine, ...bindings,
   })
 }
@@ -8737,7 +8738,7 @@ describe('reply reminders use authoritative rows and the durable delivery path',
     expect([...deps.keys()].sort()).toEqual(['queue', 'getRow', 'ready', 'enabled', 'prepare', 'onError'].sort())
     expect(deps.get('queue')).toBe(onlyCallProps('createDeliveryEngines').get('queue'))
     const getRow = deps.get('getRow')!
-    expect(getRow).toBe("async (key, current) => { try { const client = await deliveryClients!.clientFor(key) if (!current()) return undefined const row = await withOutageDetection(key, undefined, 'get', c => c.get({ instance_id: personaInstanceId(key) }), { client: client as Client, armsNothing: { personaConfigured: () => !!getAppliedPersona(key) } }) if (!current()) return undefined return applyDeliveryOwnRowRead(key, row) ? undefined : row } catch (error) { if (!current()) return undefined await handleDeliveryReadError(key, error, 'get') throw error } }")
+    expect(getRow).toBe("async (key, current) => { try { const client = await deliveryClients!.clientFor(key) if (!current()) return undefined const row = await withOutageDetection(key, undefined, 'get', c => c.get({ instance_id: personaInstanceId(key) }), { client: client as Client, runningAgentReadGoes: current, armsNothing: { personaConfigured: () => !!getAppliedPersona(key) } }) if (!current()) return undefined return applyDeliveryOwnRowRead(key, row) ? undefined : row } catch (error) { if (!current()) return undefined await handleDeliveryReadError(key, error, 'get') throw error } }")
     expect(importSource(SERVER_CODE, 'applyDeliveryOwnRowRead')).toBe('./session-manager.ts')
     expect(importSource(SERVER_CODE, 'handleDeliveryReadError')).toBe('./session-manager.ts')
     expect(deps.get('ready')).toBe('key => !shuttingDown && deliveryLifecycle?.active(key) === true && !!getAppliedPersona(key) && isPersonaUp(key) && getSessionByPersona(key)?.connected === true && !isDryRun() && !isRestartPendingOrActive(key) && !conflictLatch.isLatched(key) && !invalidFlagsHold.isHeld(key) && personaKillFailureAlerts?.isOpen(key) !== true && !waitsOnKillFailedHold(key) && !isOwnRowOldLifeHeld(key) && !oldLifeHeldDirectory(getAppliedPersona(key)!.working_directory)')

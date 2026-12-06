@@ -1666,6 +1666,7 @@ async function shutdown(reason: string, exitCode = 0): Promise<void> {
   setSubmissionInputServices(undefined)
   clearNotConnectedEpisodes()
   await remindersStopping
+  setDeliveryLifecycle(undefined)
   await deliveryClients?.close()
   await deliveryQueue?.stop()
   threadMemoryRetries?.stopKeys()
@@ -4072,7 +4073,7 @@ export async function main(): Promise<void> {
       try {
         const client = await deliveryClients!.clientFor(key)
         if (!current()) return undefined
-        const row = await withOutageDetection(key, undefined, 'get', c => c.get({ instance_id: personaInstanceId(key) }), { client: client as Client, armsNothing: { personaConfigured: () => !!getAppliedPersona(key) } })
+        const row = await withOutageDetection(key, undefined, 'get', c => c.get({ instance_id: personaInstanceId(key) }), { client: client as Client, runningAgentReadGoes: current, armsNothing: { personaConfigured: () => !!getAppliedPersona(key) } })
         if (!current()) return undefined
         return applyDeliveryOwnRowRead(key, row) ? undefined : row
       } catch (error) {

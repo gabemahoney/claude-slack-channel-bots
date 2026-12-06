@@ -119,7 +119,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-import type { Client } from 'agent-director'
+import type { Client, GetResult } from 'agent-director'
+import { beginRunningAgentRead, observeRunningAgentRow } from './running-agent.ts'
 import type { DeliveryAdScope } from './delivery-ad-scope.ts'
 import {
   AD_ERROR_CLASS_CONFIG,
@@ -272,10 +273,17 @@ export interface ReportAgentDirectorErrorOptions {
 }
 
 let personaEligibility: ((key: string) => boolean) | undefined
+let runningAgentReadActive: ((key: string) => boolean) | undefined
 
 /** Runtime service eligibility; ordinary removed/destructive old-life work is separate. */
-export function setOutageEligibilityQuery(query: ((key: string) => boolean) | undefined): void {
+export function setOutageEligibilityQuery(query: ((key: string) => boolean) | undefined, readActive?: (key: string) => boolean): void {
   personaEligibility = query
+  runningAgentReadActive = readActive
+}
+
+function runningAgentReadAllowed(key: string, options?: OutageDetectionOptions): boolean {
+  try { return (runningAgentReadActive?.(key) ?? true) && (options?.runningAgentReadGoes?.() ?? true) }
+  catch { return false }
 }
 export class PersonaEligibilityChanged extends Error {}
 function callEligible(key: string, options?: OutageDetectionOptions): boolean {
@@ -285,6 +293,8 @@ function callEligible(key: string, options?: OutageDetectionOptions): boolean {
 
 /** Options of {@link withOutageDetection}. */
 export interface OutageDetectionOptions {
+  /** Caller-specific stop check for passive identity publication only. */
+  readonly runningAgentReadGoes?: () => boolean
   /** Only the ordinary removed/destructive old-life teardown and wait paths. */
   readonly oldLife?: true
 
@@ -845,10 +855,17 @@ export async function withOutageDetection<T>(
   // Budget exhaustion is a local scheduling decision, never an AD outage.
   scoped?.beforeCall()
   const effectiveOptions = scoped ? { ...options, armsNothing: options?.armsNothing ?? { personaConfigured: () => true } } : options
+  const runningAgentRead = adCallVerb(call) === 'get' ? beginRunningAgentRead(key) : undefined
+  const startedWith = deps
   try {
     const answer = await fn(outageClientFor(key, options))
     if (!callEligible(key, options)) throw new PersonaEligibilityChanged()
     if (outageCallStopped(options)) return answer
+    // The declared get uses the client's complete GetResult contract. Identity
+    // observation has no latch, hold, retirement or service-eligibility effects.
+    if (runningAgentRead?.current() && deps === startedWith && runningAgentReadAllowed(key, options)) {
+      observeRunningAgentRow(key, answer as GetResult)
+    }
     clearOutageFlag(key, 'ad-unreachable')
     clearOutageFlag(key, AD_CONFIG_MALFORMED)
     if (isTmuxTouchingCall(call)) {
@@ -894,6 +911,8 @@ export async function withOutageDetection<T>(
       endTmuxUnresponsive(key)
     }
     throw err
+  } finally {
+    runningAgentRead?.finish()
   }
 }
 
@@ -1211,5 +1230,6 @@ export async function withSpawnDetection<T>(
 export function _resetOutageState(): void {
   deps = undefined
   personaEligibility = undefined
+  runningAgentReadActive = undefined
   entries.clear()
 }

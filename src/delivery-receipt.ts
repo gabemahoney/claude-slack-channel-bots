@@ -3,9 +3,7 @@ import * as nodeFs from 'node:fs'
 import { locateTranscript } from './session-transcript.ts'
 import { parseLaunchStart } from './pending-row.ts'
 import { createQueueItemReader, type DeliveryQueue, type QueueItem, type SentRecord, type DeliveredRecord } from './delivery-queue.ts'
-import { parseDeliveryTranscriptRecord, type DeliveryAgent } from './agent-profiles.ts'
-
-export { parseDeliveryTranscriptRecord, type DeliveryAgent } from './agent-profiles.ts'
+import type { AgentProfile } from './agent-profiles.ts'
 
 export interface DeliveryTranscriptRow {
   jsonl_path?: string; session_id?: string; cwd?: string; transcript_status?: string
@@ -81,13 +79,13 @@ export function effectiveSends(item: QueueItem, part: number): SentRecord[] {
   const refused = new Set(item.records.filter(r => r.kind === 'refused').map(r => r.attempt))
   return item.records.filter((r): r is SentRecord => r.kind === 'sent' && !('unknown_outcome' in r) && r.part === part && !refused.has(r.attempt))
 }
-export function deliveryTranscriptPath(agent: DeliveryAgent, row: DeliveryTranscriptRow): string | undefined {
+export function deliveryTranscriptPath(row: DeliveryTranscriptRow): string | undefined {
   return locateTranscript(row)
 }
-interface CachedFile { dev: number; ino: number; size: number; pending: Buffer; records: ReceiptRecord[] }
+interface CachedFile { dev: number; ino: number; size: number; pending: Buffer; records: ReceiptRecord[]; parseRecord: AgentProfile['deliveryTranscript']['parseRecord'] }
 export interface DeliveryReceiptReader {
   /** partialAfterAttempt excludes old-life diagnostics only, never full receipts. */
-  read(agent: DeliveryAgent, row: DeliveryTranscriptRow, item: QueueItem, part: number, allItems?: readonly QueueItem[], partialAfterAttempt?: number): ReceiptObservation
+  read(profile: AgentProfile['deliveryTranscript'] | undefined, row: DeliveryTranscriptRow, item: QueueItem, part: number, allItems?: readonly QueueItem[], partialAfterAttempt?: number): ReceiptObservation
   forget(): void
 }
 function receiptIdentity(receipt: { path: string; uuid?: string; offset?: number }): string {
@@ -125,8 +123,10 @@ function createReader(fs: typeof nodeFs, source?: { read(): { reset: boolean; it
   // independently of the parsed cache, even when a file cannot be opened.
   const observed = new Map<string, number>(), windows = new Map<string, ReadonlyMap<string, number>>()
   const sendIdentity = (seq: number, send: SentRecord): string => `${seq}:${send.part}:${send.attempt}`
-  function readFile(agent: DeliveryAgent, path: string, missingAllowed: boolean): { size: number; availability: ReceiptObservation['availability']; gone?: boolean; records: readonly ReceiptRecord[] } {
+  function readFile(profile: AgentProfile['deliveryTranscript'], path: string, missingAllowed: boolean): { size: number; availability: ReceiptObservation['availability']; gone?: boolean; records: readonly ReceiptRecord[] } {
     let fd: number | undefined, observedSize: number | undefined
+    // Schema changes discard parsed bytes only, never send windows or credits.
+    if (files.get(path)?.parseRecord !== profile.parseRecord) files.delete(path)
     try {
       // EOF is still meaningful when opening a regular file is refused.
       // The post-open fstat below also closes the stat/open replacement race.
@@ -137,7 +137,7 @@ function createReader(fs: typeof nodeFs, source?: { read(): { reset: boolean; it
       const st = fs.fstatSync(fd)
       if (!st.isFile()) throw new Error('Not a regular transcript')
       let c = files.get(path)
-      if (!c || c.dev !== st.dev || c.ino !== st.ino || st.size < c.size) { c = { dev: st.dev, ino: st.ino, size: 0, pending: Buffer.alloc(0), records: [] }; files.set(path, c) }
+      if (!c || c.dev !== st.dev || c.ino !== st.ino || st.size < c.size) { c = { dev: st.dev, ino: st.ino, size: 0, pending: Buffer.alloc(0), records: [], parseRecord: profile.parseRecord }; files.set(path, c) }
       while (c.size < st.size) {
         const buffer = Buffer.alloc(Math.min(TRANSCRIPT_READ_BYTES, st.size - c.size))
         const n = fs.readSync(fd, buffer, 0, buffer.length, c.size)
@@ -148,7 +148,7 @@ function createReader(fs: typeof nodeFs, source?: { read(): { reset: boolean; it
         while ((newline = bytes.indexOf(10, offset)) >= 0) {
           try {
             const value: unknown = JSON.parse(bytes.subarray(offset, newline).toString('utf8'))
-            const parsed = parseDeliveryTranscriptRecord(agent, value)
+            const parsed = profile.parseRecord(value)
             const timestamp = object(value)?.timestamp
             const at = typeof timestamp === 'string' ? Date.parse(timestamp) : typeof timestamp === 'number' ? timestamp : undefined
             if (parsed.kind !== 'other') c.records.push({ path, offset: start + offset, end: start + newline + 1, text: parsed.text ?? '', kind: parsed.kind, uuid: parsed.uuid, at: at !== undefined && Number.isFinite(at) ? at : undefined })
@@ -165,7 +165,10 @@ function createReader(fs: typeof nodeFs, source?: { read(): { reset: boolean; it
   }
   return {
     forget() { files.clear(); observed.clear(); windows.clear(); credits.clear(); itemCredits.clear(); source?.forget() },
-    read(agent, row, item, part, allItems = [item], partialAfterAttempt = 0) {
+    read(profile, row, item, part, allItems = [item], partialAfterAttempt = 0) {
+      // Leave the queue cursor and all receipt windows intact until a normal
+      // row observation supplies a supported schema. No native I/O meanwhile.
+      if (!profile) return { path: deliveryTranscriptPath(row) ?? '', size: 0, availability: 'unreadable', records: [] }
       const changes = source?.read()
       if (changes?.reset) { credits.clear(); itemCredits.clear() }
       if (changes) for (const queued of changes.items) updateCredits(queued)
@@ -179,10 +182,10 @@ function createReader(fs: typeof nodeFs, source?: { read(): { reset: boolean; it
           if (!windows.has(identity)) windows.set(identity, new Map(observed))
         }
       }
-      const path = deliveryTranscriptPath(agent, row) ?? ''
+      const path = deliveryTranscriptPath(row) ?? ''
       const sends = effectiveSends(item, part), first = sends[0]
       const unknown = item.records.find(r => r.kind === 'sent' && 'unknown_outcome' in r)
-      const paths = new Set([path, ...sends.map(s => s.transcript_path), ...(row.prior_sessions ?? []).map(r => deliveryTranscriptPath(agent, r) ?? '')].filter(Boolean))
+      const paths = new Set([path, ...sends.map(s => s.transcript_path), ...(row.prior_sessions ?? []).map(r => deliveryTranscriptPath(r) ?? '')].filter(Boolean))
       const records: ReceiptRecord[] = []
       const availability = new Map<string, ReceiptObservation['availability']>()
       let size = 0, unreadable = false
@@ -201,7 +204,7 @@ function createReader(fs: typeof nodeFs, source?: { read(): { reset: boolean; it
       }
       for (const p of paths) {
         const current = p === path
-        const f = readFile(agent, p, current && row.transcript_status !== 'present')
+        const f = readFile(profile, p, current && row.transcript_status !== 'present')
         observed.set(p, f.size)
         // A removed historical file can hold no new evidence; only AD's
         // current path and files that exist decide availability.

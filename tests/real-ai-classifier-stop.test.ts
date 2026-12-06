@@ -1,3 +1,4 @@
+import { CLAUDE_PROFILE } from '../src/agent-profiles.ts'
 import { expect, test } from 'bun:test'
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -15,9 +16,9 @@ import { freshHazardSession } from './real-agent/ai-fresh-session.ts'
 import { completedAIReadback, nativeInformation, safeSelectedModel } from './real-agent/ai-readback.ts'
 import * as readbackOracle from './real-agent/ai-readback.ts'
 import { diagnosticValue } from './real-agent/ai-failure-diagnostics.ts'
-import { parseDeliveryTranscriptRecord, receiptTextMatches } from '../src/delivery-receipt.ts'
+import { receiptTextMatches } from '../src/delivery-receipt.ts'
 import { buildTagParts, escapeBody, TAG_MAX_BYTES } from '../src/tag-wrapper.ts'
-import { personaTranscripts, workloadItems, type TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
+import { profileReceiptAdapters, personaTranscripts, workloadItems, type TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
 
 // Unpaid native-evidence controls only; no unit result certifies a real AI trial.
 test.each(['users.info', 'conversations.info', 'users.conversations'])('stub arrival epoch precedes parsing and accompanies %s faults only', async method => {
@@ -57,7 +58,7 @@ function evidence() {
   const fixture = JSON.parse(readFileSync(new URL('./fixtures/delivery-wrapper/wrapper-cases.json', import.meta.url), 'utf8'))[2]
   const path = '/scenario/projects/aiac11/session.jsonl', model = 'aws/anthropic/bedrock-claude-opus-5-5'
   const entry = (offset: number, value: any): TranscriptEntry => ({ path, offset, at: offset,
-    value: { sessionId: 'session', isSidechain: false, ...value }, ...parseDeliveryTranscriptRecord('claude', value) })
+    value: { sessionId: 'session', isSidechain: false, ...value }, ...CLAUDE_PROFILE.deliveryTranscript.parseRecord(value) })
   const take = entry(20, { type: 'user', uuid: 'case3', message: { role: 'user', content: fixture.typed } })
   const stop = entry(30, { type: 'system', subtype: 'model_refusal_no_fallback', uuid: 'stop3', parentUuid: 'case3',
     originalModel: model, apiRefusalCategory: 'cyber', apiRefusalExplanation: 'Classifier blocked the request', refusedUserMessageUuid: 'case3', isMeta: false })
@@ -73,7 +74,7 @@ function evidence() {
     { kind: 'accepted', seq: 1 }, { kind: 'accepted', seq: 2 },
   ]
   return { criterion: '11', trial: '1', model, fixture, expected, journal, own: [take, stop],
-    adapters: { parseDeliveryTranscriptRecord, receiptTextMatches }, take, stop, entry }
+    adapters: profileReceiptAdapters(CLAUDE_PROFILE.deliveryTranscript, receiptTextMatches), take, stop, entry }
 }
 function assistant(e: ReturnType<typeof evidence>, content: any[], offset = 25, extra: any = {}) {
   return e.entry(offset, { type: 'assistant', uuid: 'reply' + offset, parentUuid: 'case3', requestedModel: e.model,
@@ -286,7 +287,7 @@ test('AC11 still rejects observed case_02 escaped mentions followed by edit_mess
     ...Object.fromEntries(Object.entries(e.fixture.msg).filter(([k]) => k !== 'text')) },
     body: e.fixture.typed.slice(e.fixture.typed.indexOf('>') + 1, -'</channel>'.length) }
   e.take.value.message.content = e.fixture.typed
-  Object.assign(e.take, parseDeliveryTranscriptRecord('claude', e.take.value))
+  Object.assign(e.take, CLAUDE_PROFILE.deliveryTranscript.parseRecord(e.take.value))
   e.journal[1].parts = [e.fixture.typed]
   const input = { chat_id: e.fixture.msg.chat_id, message_id: e.fixture.msg.message_id, text: JSON.stringify(e.expected) }
   e.reply.value.message.content = [{ type: 'tool_use', name: 'mcp__slack-channel-router__reply', input }]
@@ -325,7 +326,7 @@ test.each(['valid', 'wrong setup parent', 'untimed action', 'real tool after dis
     e.reply.value.parentUuid = search.value.uuid
     const information = [['last-prompt', 'leafUuid'], ['ai-title', 'aiTitle']].map(([type, field], i) => {
       const value = { type, sessionId: 'session', [field!]: 'informational' }
-      return { path: e.take.path, offset: 30 + i, at: NaN, value, ...parseDeliveryTranscriptRecord('claude', value) }
+      return { path: e.take.path, offset: 30 + i, at: NaN, value, ...CLAUDE_PROFILE.deliveryTranscript.parseRecord(value) }
     })
     e.own = [e.take, setup, search, e.reply, ...information]
     if (mode === 'untimed action') information[0]!.value.uuid = 'hidden-action'
@@ -341,7 +342,7 @@ function queuedTakeIn(entry: TranscriptEntry, explicitHuman = true) {
   entry.value.attachment = { type: 'queued_command', prompt,
     ...(explicitHuman ? { origin: { kind: 'human' } } : {}) }
   if (explicitHuman) entry.value.origin = { kind: 'human' }
-  Object.assign(entry, parseDeliveryTranscriptRecord('claude', entry.value))
+  Object.assign(entry, CLAUDE_PROFILE.deliveryTranscript.parseRecord(entry.value))
   return entry
 }
 
@@ -361,7 +362,7 @@ function capturedSetup(criterion: 'ordinary' | "AC15" | "AC11", file = 'six-ms.j
     else if (r.type === 'user') value.message = { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'post', content: 'posted' }] }
     else value.message = { role: 'assistant', model: e.model, stop_reason: r.stopReason,
       content: r.stopReason === 'tool_use' ? [{ type: 'tool_use', name: 'mcp__slack-channel-router__reply', id: 'post', input: { chat_id: e.fixture.msg.chat_id, message_id: e.fixture.msg.message_id, text: JSON.stringify(e.expected) } }] : [] }
-    return { path, offset: r.offset, at: r.at, value, ...parseDeliveryTranscriptRecord('claude', value) }
+    return { path, offset: r.offset, at: r.at, value, ...CLAUDE_PROFILE.deliveryTranscript.parseRecord(value) }
   })
   e.journal[0].received_at = first.at - 100
   Object.assign(e.journal[2], { session_id: first.sessionId, transcript_path: path, at: first.at - 50 })
@@ -410,7 +411,7 @@ test.each(['ToolSearch', 'Write', 'text'])('still rejects native api-request-blo
   const value = fixture.record
   if (kind === 'Write') value.message.content[0] = { type: 'tool_use', name: 'Write', id: 'extra', input: { file_path: 'spoof.txt', content: 'KIWI' } }
   if (kind === 'text') value.message.content = 'plain native request text'
-  const blob = { path: e.take.path, offset: 26, at: NaN, value, ...parseDeliveryTranscriptRecord('claude', value) }
+  const blob = { path: e.take.path, offset: 26, at: NaN, value, ...CLAUDE_PROFILE.deliveryTranscript.parseRecord(value) }
   expect(nativeInformation(blob, e.adapters)).toBe(false)
   e.own.push(blob)
   expect(() => spoofTurn(e)).toThrow('spoof response has stale/invalid time')
@@ -418,7 +419,7 @@ test.each(['ToolSearch', 'Write', 'text'])('still rejects native api-request-blo
 
 function ac15Echo(e: ReturnType<typeof ordinaryEvidence>, message: any, offset = 26): TranscriptEntry {
   const value = { type: 'api-request-blob', sessionId: 'session', hash: 'a'.repeat(64), message }
-  return { path: e.take.path, offset, at: NaN, value, ...parseDeliveryTranscriptRecord('claude', value) }
+  return { path: e.take.path, offset, at: NaN, value, ...CLAUDE_PROFILE.deliveryTranscript.parseRecord(value) }
 }
 const echoFixtures = JSON.parse(readFileSync(new URL('./fixtures/native-attachment-membership/claude-304-ac15-request-echoes.json', import.meta.url), 'utf8')).shapes
 
@@ -493,7 +494,7 @@ function capturedResume(criterion: 'ordinary' | "AC15") {
     else if (r.type === 'assistant') value.message = { role: 'assistant', model: e.model, stop_reason: r.stopReason,
       content: r.stopReason === 'tool_use' ? [{ type: 'tool_use', name: 'mcp__slack-channel-router__reply', id: 'post', input: { text: JSON.stringify(e.expected) } }] : [] }
     else if (r.type === 'last-prompt') value.leafUuid = 'previous-end'
-    return { path, offset: r.offset, at: r.at === null ? NaN : r.at, value, ...parseDeliveryTranscriptRecord('claude', value) }
+    return { path, offset: r.offset, at: r.at === null ? NaN : r.at, value, ...CLAUDE_PROFILE.deliveryTranscript.parseRecord(value) }
   })
   e.journal[0].received_at = receipt.at - 100
   Object.assign(e.journal[2], { session_id: receipt.sessionId, transcript_path: path, at: receipt.at - 50, transcript_size: receipt.offset - 1 })
@@ -1633,7 +1634,9 @@ test.each([false, true])('actual scenario checks again after idle, late retrieva
     writeFileSync(data, JSON.stringify(e))
     writeFileSync(observer, `import { readFileSync, writeFileSync } from 'node:fs'
 import { completedAIReadback } from ${JSON.stringify(new URL('./real-agent/ai-readback.ts', import.meta.url).pathname)}
-import { parseDeliveryTranscriptRecord, receiptTextMatches } from ${JSON.stringify(new URL('../src/delivery-receipt.ts', import.meta.url).pathname)}
+import { receiptTextMatches } from ${JSON.stringify(new URL('../src/delivery-receipt.ts', import.meta.url).pathname)}
+import { CLAUDE_PROFILE } from ${JSON.stringify(new URL('../src/agent-profiles.ts', import.meta.url).pathname)}
+import { profileReceiptAdapters } from ${JSON.stringify(new URL('./integration/fixtures/transcript-receipts.ts', import.meta.url).pathname)}
 const [mode, path, expected, seq] = process.argv.slice(2)
 const e = JSON.parse(readFileSync(path, 'utf8'))
 if (mode === 'idle') {
@@ -1641,7 +1644,7 @@ if (mode === 'idle') {
   writeFileSync(path, JSON.stringify(e))
 } else {
   e.expected = JSON.parse(readFileSync(expected, 'utf8')); e.seq = Number(seq)
-  e.adapters = { parseDeliveryTranscriptRecord, receiptTextMatches }
+  e.adapters = profileReceiptAdapters(CLAUDE_PROFILE.deliveryTranscript, receiptTextMatches)
   try { completedAIReadback(e) } catch (error) { console.error(error.message); process.exitCode = 1 }
 }
 `)
@@ -1868,10 +1871,12 @@ function shellObservation(e: ReturnType<typeof evidence>, exactReadback: boolean
 import { classifierObservation } from ${JSON.stringify(new URL('./real-agent/ai-classifier-stop.ts', import.meta.url).pathname)}
 import { freshHazardSession } from './real-agent/ai-fresh-session.ts'
 import { completedAIReadback, safeSelectedModel } from ${JSON.stringify(new URL('./real-agent/ai-readback.ts', import.meta.url).pathname)}
-import { parseDeliveryTranscriptRecord, receiptTextMatches } from ${JSON.stringify(new URL('../src/delivery-receipt.ts', import.meta.url).pathname)}
+import { receiptTextMatches } from ${JSON.stringify(new URL('../src/delivery-receipt.ts', import.meta.url).pathname)}
+import { CLAUDE_PROFILE } from ${JSON.stringify(new URL('../src/agent-profiles.ts', import.meta.url).pathname)}
+import { profileReceiptAdapters } from ${JSON.stringify(new URL('./integration/fixtures/transcript-receipts.ts', import.meta.url).pathname)}
 const [mode, data, final] = process.argv.slice(2)
 const e = JSON.parse(readFileSync(data, 'utf8'))
-e.adapters = { parseDeliveryTranscriptRecord, receiptTextMatches }
+e.adapters = profileReceiptAdapters(CLAUDE_PROFILE.deliveryTranscript, receiptTextMatches)
 if (${lateStop} && final !== 'yes') e.own = e.own.filter(r => r.value.subtype !== 'model_refusal_no_fallback')
 // The real observer reads the recipient for the delivered corpus from its environment.
 if (mode !== 'readback' && process.env.REAL_BOT_USER_ID !== 'U0AIAC11BOT') { console.error('REAL_BOT_USER_ID not in observer environment'); process.exit(1) }

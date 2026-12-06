@@ -2,7 +2,6 @@
 import type { GetResult } from 'agent-director'
 import type { ReplyReminderQueue, QueueItem, ReplyCallTarget } from './delivery-queue.ts'
 import { systemDeliveryClock, type DeliveryClock } from './delivery-lifecycle.ts'
-import { replyReminderPreallowSatisfied } from './agent-profiles.ts'
 
 export const REPLY_REMINDER_TEXT = "You received a Slack message and you haven't replied. If you meant to answer in Slack, do it now with the reply tool. If no reply is needed, just end your turn."
 export const REPLY_REMINDER_POLL_MS = 1000
@@ -54,9 +53,9 @@ export function createReplyReminders(deps: {
   async function observe(key: string, row: GetResult, s: State, generation: number): Promise<void> {
     await flush(key, s)
     const configured = deps.enabled(key)
-    // Older Claude rows resume their saved permissions, not the current
+    // Existing rows resume their saved permissions, not the current
     // template. Do not prompt those conversations to call an unapproved tool.
-    const enabled = configured && replyReminderPreallowSatisfied(row.agent, row.labels.reply_tool_preallowed)
+    const enabled = configured && row.labels.reply_tool_preallowed === '1'
     const current = () => deps.enabled(key) === configured && !stopped && !s.disabled && s.generation === generation && s.replies === undefined && !s.cancel && deps.ready(key)
     if (!current()) return
     const items = await deps.queue.observeReplyReminders(key, row, REPLY_REMINDER_TEXT, enabled, current)

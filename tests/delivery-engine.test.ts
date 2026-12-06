@@ -1,5 +1,5 @@
 import { MCP_SERVER_NAME } from '../src/config.ts'
-import type { Client } from 'agent-director'
+import type { Client, GetResult } from 'agent-director'
 import { createDeliveryAdScope } from '../src/delivery-ad-scope.ts'
 import { refreshDeliveryTranscript } from '../src/session-manager.ts'
 /** production executor over a durable queue and real adapters.
@@ -10,8 +10,8 @@ import * as fs from 'node:fs'
 import { readFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createDeliveryCallBudget, createDeliveryEngines, createDeliveryLifecycle, DELIVERY_MAX_AD_CALLS_PER_S, DELIVERY_ROW_POLL_MS, DeliveryBudgetWait, deliveryTextWasRefused, ENTER_DELAY_MS, NOT_NOW_RETRY_MS, RECEIPT_WAIT_MS, RETYPE_BACKOFF_MS } from '../src/delivery-engine.ts'
-import { applyDeliveryOwnRowRead, handleDeliveryKeyError, recoverDeliveryGone, setDeliveryLifecycle, setDeliveryPersonaLookup } from '../src/session-manager.ts'
+import { createDeliveryCallBudget, createDeliveryEngines, createDeliveryLifecycle, DELIVERY_MAX_AD_CALLS_PER_S, DELIVERY_ROW_POLL_MS, DeliveryBudgetWait, deliveryTextWasRefused, ENTER_DELAY_MS, NOT_NOW_RETRY_MS, RECEIPT_WAIT_MS, RETYPE_BACKOFF_MS, type DeliveryEngineDeps } from '../src/delivery-engine.ts'
+import { applyDeliveryOwnRowRead, forgetLaunchCalls, handleDeliveryKeyError, recoverDeliveryGone, setDeliveryLifecycle, setDeliveryPersonaLookup } from '../src/session-manager.ts'
 import { LIVE_ROW_LAUNCH_REASON_KEEPS_CONVERSATION, LIVE_ROW_LAUNCH_RESUME, LIVE_ROW_OUTCOME_LAUNCHED } from '../src/live-row-sequence.ts'
 import { KILL_RETRY_TRIES } from '../src/kill-retry.ts'
 import { UNAVAILABLE_RETRY_MODE_PENDING_ONLY, UNAVAILABLE_RETRY_RUN_NOW_ARMED, UNAVAILABLE_RETRY_RUN_NOW_CLOSED, UNAVAILABLE_RETRY_RUN_NOW_RAN, UNAVAILABLE_RETRY_RUN_NOW_RUNNING, UNAVAILABLE_RETRY_STOP_ROW_LIVE, type UnavailableRetryController, type UnavailableRetryRunNowResult } from '../src/unavailable-retry.ts'
@@ -23,10 +23,14 @@ import type { AcceptedRecord, HoldField, HoldOutcome, QueueRecord, ReactionAccep
 import { createDeliveryPolicyState, createDeliveryReading, decideEngine, decideGate, NO_DELIVERY_PAIR, selectDeliveryTarget, type DeliveryPair, type DeliveryPolicyKnowledge } from '../src/delivery-policy.ts'
 import { DELIVERY_STUCK_AFTER_MS } from '../src/delivery-constants.ts'
 import { THREAD_CHANNELS, THREAD_ROOTS } from './test-helpers/thread-memory.ts'
-import { assertNoLeak } from './test-helpers/credentials.ts'
+import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken } from './test-helpers/credentials.ts'
 import { makeRecoveryHarness, personaOf, personaRow, retryNow } from './test-helpers/recovery-harness.ts'
 import { balancedAfter, onlyCallArguments, stripComments } from './test-helpers/source-audit.ts'
 import { appendTranscript, codexPromptEntry, endedTurn, promptEntry, queueOperationEntry, replyEntry, writeTranscript } from './test-helpers/working-row-panes.ts'
+import { recordRunningAgentLaunch, runningAgentOf, watchRunningAgentRows } from '../src/running-agent.ts'
+import { withOutageDetection } from '../src/outage-state.ts'
+import { refusePersona, requireSupportedPersona } from './test-helpers/persona-config.ts'
+import { createDeliveryReceiptReader } from '../src/delivery-receipt.ts'
 
 const harnesses: EngineHarness[] = []
 afterEach(async () => { for (const h of harnesses.splice(0).reverse()) await h.cleanup() })
@@ -1348,16 +1352,25 @@ describe('AD GONE during durable startup recovery', () => {
 })
 
 describe('durable FIFO and send sequence', () => {
-  test.each([
-    ['claude', 'lost-enter'],
-    ['claude', 'missing-receipt'],
-    ['codex', 'lost-enter'],
-  ] as const)('one wake autonomously recovers %s / %s and delivers the FIFO successor', async (agent, fault) => {
-    // The row must select Codex even when configured fallback says Claude.
-    const h = await harness({ configuredAgent: 'claude' })
+  test.each((['claude', 'codex'] as const).flatMap(agent =>
+    (['lost-enter', 'missing-receipt'] as const).flatMap(fault => [false, true].map(restarted => [agent, fault, restarted] as const))))(
+    'one wake recovers running %s / %s after a configured switch (server restart=%s)', async (agent, fault, restarted) => {
+    const h = await harness({ configuredAgent: agent, row: { agent, state: 'working' } })
     await h.accept('first'); await h.accept('second')
     const p = h.p()
-    p.row.agent = agent
+    expect(runningAgentOf('alpha')).toBeUndefined()
+    await h.tick()
+    expect(runningAgentOf('alpha')).toBe(agent)
+    const beforeSwitch = [...h.calls], session = p.row.session_id
+    h.configureAgent(agent === 'claude' ? 'codex' : 'claude')
+    expect(h.calls).toEqual(beforeSwitch)
+    expect(runningAgentOf('alpha')).toBe(agent)
+    if (restarted) {
+      await h.restartServer()
+      expect(runningAgentOf('alpha')).toBeUndefined()
+      expect(h.queue.openCount('alpha')).toBe(2)
+    }
+    p.row = { ...p.row, state: 'waiting' }
     if (fault === 'lost-enter') p.lostEnters = 1
     else {
       let enters = 0
@@ -1371,6 +1384,10 @@ describe('durable FIFO and send sequence', () => {
       await h.clock.runNext()
     }
     expect(h.queue.openCount('alpha')).toBe(0)
+    expect(runningAgentOf('alpha')).toBe(agent)
+    expect(p.row.session_id).toBe(session)
+    expect(h.restarts).toEqual([])
+    expect(h.calls.every(c => c.verb === 'get' || c.verb === 'send-keys')).toBe(true)
     expect(h.errors).toEqual([])
     expect(h.events.filter(e => e.type === 'delivered').map(e => e.seq)).toEqual([1, 2])
     expect(h.keyCalls().map(c => c.params.key ?? c.params.text)).toEqual(fault === 'lost-enter'
@@ -1389,6 +1406,7 @@ describe('durable FIFO and send sequence', () => {
     await h.clock.advance(RECEIPT_WAIT_MS)
     expect(h.calls).toHaveLength(calls)
     expect(h.clock.pending()).toEqual([])
+    assertNoLeak([h.calls, h.events, h.errors, records])
   })
 
   test('30 items, multipart, retries, server reload and bot restart retain strict one-in-flight order', async () => {
@@ -1554,34 +1572,70 @@ describe('durable FIFO and send sequence', () => {
     await delivered(h)
     expect(h.textCalls().map(c => c.params.text)).toEqual(['stuck', 'later'])
   })
-  test.each(['fresh', 'resumed'] as const)('%s delivery discovers a transcript reference published after Enter', async launch => {
-    const h = await harness(), p = h.p()
+  test.each((['claude', 'codex'] as const).flatMap(agent => (['fresh', 'resumed'] as const).flatMap(launch =>
+    [false, true].map(restarted => [agent, launch, restarted] as const))))(
+    '%s %s delivery discovers a transcript reference published after Enter (server restart=%s)', async (agent, launch, restarted) => {
+    let refreshes = 0
+    const h = await harness({ configuredAgent: agent === 'claude' ? 'codex' : 'claude', row: { agent },
+      refreshTranscript: agent === 'codex' ? async () => { refreshes++; return false } : undefined }), p = h.p()
     const oldPath = join(h.root, 'prior-transcript.jsonl')
     writeTranscript(oldPath, [])
     p.row = { ...p.row, jsonl_path: launch === 'fresh' ? '' : oldPath }
+    p.autoReceipt = false
     await h.accept('late transcript reference')
+    await h.accept('FIFO successor')
     await start(h)
     await h.advance(ENTER_DELAY_MS)
     expect(h.keyCalls().map(c => c.params.key ?? 'text')).toEqual(['text', 'Enter'])
-    expect(h.queue.openCount('alpha')).toBe(1)
+    expect(h.queue.openCount('alpha')).toBe(2)
+    if (restarted) {
+      // Reconnect to the still-working session; its saved attempt needs a
+      // receipt, and AD has not authorized a recovery Enter or fresh text.
+      p.row = { ...p.row, state: 'working' }
+      const custody = () => h.queue.items('alpha').map(item => ({ seq: item.accepted.seq, id: item.accepted.item_id,
+        fixed: item.fixed, delivered: item.delivered, sends: item.records.filter(r => r.kind === 'sent') }))
+      const durable = custody()
+      await h.restartServer()
+      expect(runningAgentOf('alpha')).toBeUndefined()
+      expect(custody()).toEqual(durable)
+    }
     const gets = h.calls.filter(c => c.verb === 'get').length
+    const nativeEntry = agent === 'codex' ? codexPromptEntry : promptEntry
+    const wrongEntry = agent === 'codex' ? promptEntry : codexPromptEntry
+    // A plausible native/configured path is not AD's published reference.
+    writeTranscript(join(h.root, 'configured-native-transcript.jsonl'), [nativeEntry('late transcript reference')])
+    appendTranscript(p.path, [wrongEntry('late transcript reference')])
     // AD publishes the reference later, without changing session or state.
     p.row = { ...p.row, jsonl_path: p.path }
     await h.advance(DELIVERY_ROW_POLL_MS)
-    expect(h.calls.filter(c => c.verb === 'get').length).toBeGreaterThan(gets)
-    expect(h.queue.openCount('alpha')).toBe(0)
+    expect(h.calls.filter(c => c.verb === 'get')).toHaveLength(gets + 1)
+    expect(h.queue.openCount('alpha')).toBe(2)
     expect(h.textCalls()).toHaveLength(1)
-    expect(h.records().find(r => r.kind === 'delivered')).toMatchObject({ receipt: { path: p.path } })
+    expect(h.events.filter(event => event.type === 'delivered')).toEqual([])
     const references = h.events.filter(event => event.type === 'transcript-reference')
     expect(references).toEqual([{
-      type: 'transcript-reference', key: 'alpha', instanceId: p.row.instance_id, sessionId: p.row.session_id, path: p.path, at: h.clock.now(),
+      type: 'transcript-reference', key: 'alpha', instanceId: p.row.instance_id, sessionId: p.row.session_id, path: p.path,
+      at: h.calls.filter(c => c.verb === 'get')[gets]!.at,
     }])
+    appendTranscript(p.path, [nativeEntry('late transcript reference')])
+    p.autoReceipt = true
+    p.row = { ...p.row, state: 'waiting' }
+    await delivered(h)
+    expect(refreshes).toBe(0)
+    expect(h.calls.every(c => c.verb === 'get' || c.verb === 'send-keys')).toBe(true)
+    expect(h.restarts).toEqual([])
+    expect(h.textCalls().map(c => c.params.text)).toEqual(['late transcript reference', 'FIFO successor'])
+    expect(h.records().filter(r => r.kind === 'delivered')).toEqual([1, 2].map(seq => expect.objectContaining({ seq, receipt: expect.objectContaining({ path: p.path }) })))
+    expect(h.events.filter(e => e.type === 'item-delivered').map(e => e.seq)).toEqual([1, 2])
+    assertNoLeak([h.calls, h.events, h.errors, h.records()])
   })
 
-  test.each(['healed', 'late-file', 'refused', 'teardown'] as const)('provisional Claude transcript: %s uses the shared AD sweep and fresh row', async outcome => {
+  test.each((['healed', 'late-file', 'refused', 'teardown'] as const).flatMap(outcome => [false, true].map(restarted => [outcome, restarted] as const)))(
+    'provisional running Claude/configured Codex: %s uses the shared sweep (server restart=%s)', async (outcome, restarted) => {
     const scope = createDeliveryAdScope()
-    const recovery = makeRecoveryHarness({ personas: [{ name: 'alpha' }], harnessNow: true, deliveryScope: scope })
+    const recovery = makeRecoveryHarness({ personas: [{ name: 'alpha', agent: 'codex' }], harnessNow: true, deliveryScope: scope })
     const h = await harness({
+      configuredAgent: 'codex', row: { agent: 'claude' },
       refreshTranscript: (key, client, beforeCall) => scope.run(key, client as Client, beforeCall, () => refreshDeliveryTranscript(key)),
     })
     setDeliveryLifecycle(h.lifecycle)
@@ -1599,7 +1653,17 @@ describe('durable FIFO and send sequence', () => {
     }
     try {
       await h.accept('provisional reference')
+      if (restarted) {
+        p.row.state = 'working'
+        await h.tick()
+        expect(runningAgentOf('alpha')).toBe('claude')
+        await h.restartServer()
+        setDeliveryLifecycle(h.lifecycle)
+        expect(runningAgentOf('alpha')).toBeUndefined()
+        p.row = { ...p.row, state: 'waiting' }
+      }
       await start(h)
+      expect(runningAgentOf('alpha')).toBe('claude')
       expect(sweeps).toEqual([])
       await h.advance(ENTER_DELAY_MS)
       // Native take-in exists, but get still reports no reference.
@@ -1624,9 +1688,9 @@ describe('durable FIFO and send sequence', () => {
     } finally { await h.engine.stop(); recovery.cleanup() }
   })
 
-  test('an exact receipt at the recorded send path needs no provisional-reference sweep', async () => {
+  test.each(['claude', 'codex'] as const)('%s exact receipt at the recorded send path needs no provisional-reference sweep', async agent => {
     let sweeps = 0
-    const h = await harness({ refreshTranscript: async () => { sweeps++; return false } }), p = h.p()
+    const h = await harness({ row: { agent }, configuredAgent: agent === 'claude' ? 'codex' : 'claude', refreshTranscript: async () => { sweeps++; return false } }), p = h.p()
     p.keyHook = params => {
       if (params.key === 'Enter') p.row = { ...p.row, jsonl_path: '' }
       return undefined
@@ -1652,6 +1716,203 @@ describe('durable FIFO and send sequence', () => {
     expect(h.textCalls().at(-1)?.params.text).toBe('second')
   })
 
+})
+
+describe('Running Agent receipt observations', () => {
+  const productionRows: Pick<DeliveryEngineDeps, 'call' | 'onRow'> = {
+    call: (key, verb, client, run) => withOutageDetection(key, undefined, verb, c => run(c), { client: client as Client, armsNothing: { personaConfigured: () => true } }),
+    onRow: applyDeliveryOwnRowRead,
+  }
+
+  test.each(['codex', undefined, 'future-agent'] as const)('refresh reread selects the replacement row profile (%s)', async replacement => {
+    let refreshes = 0
+    const afterRefresh: string[] = []
+    const h = await harness({ configuredAgent: 'codex', row: { agent: 'claude', jsonl_path: '' },
+      refreshTranscript: async () => {
+        refreshes++
+        h.p().row = { ...h.p().row, agent: replacement as GetResult['agent'], state: 'working', session_id: 'replacement-session', jsonl_path: h.p().path }
+        return true
+      } })
+    h.p().autoReceipt = false
+    h.p().getHook = () => { if (refreshes) afterRefresh.push(h.p().row.session_id) }
+    await h.accept('replacement receipt')
+    await h.tick()
+    appendTranscript(h.p().path, [codexPromptEntry('replacement receipt')])
+    await h.advance(ENTER_DELAY_MS)
+    expect(refreshes).toBe(1)
+    expect(afterRefresh).toEqual(['replacement-session'])
+    expect(runningAgentOf('alpha')).toBe(replacement === 'codex' ? 'codex' : undefined)
+    expect(h.queue.openCount('alpha')).toBe(replacement === 'codex' ? 0 : 1)
+    if (replacement !== 'codex') {
+      expect(h.engine.snapshot('alpha')?.r.readable).toBe(false)
+      expect(h.records().filter(r => r.kind === 'delivered')).toEqual([])
+      h.p().row = { ...h.p().row, agent: 'codex' }
+      await h.advance(DELIVERY_ROW_POLL_MS)
+    }
+    expect(h.queue.openCount('alpha')).toBe(0)
+    expect(h.keyCalls().map(c => c.params.key ?? c.params.text)).toEqual(['replacement receipt', 'Enter'])
+    expect(h.records().filter(r => r.kind === 'delivered')).toHaveLength(1)
+    expect(refreshes).toBe(1)
+    expect(h.errors).toEqual([])
+  })
+
+  test.each((['claude', 'codex'] as const).flatMap(agent =>
+    (['absent', 'empty', 'malformed', 'unsupported'] as const).map(unknown => [agent, unknown] as const)))(
+    '%s receipt custody survives an %s Agent and recovers without reusing a credit', async (agent, unknown) => {
+    const opens: string[] = [], selected: unknown[] = []
+    const reader = createDeliveryReceiptReader({ fs: { ...fs, openSync: (...args: Parameters<typeof fs.openSync>) => { opens.push(String(args[0])); return fs.openSync(...args) } } })
+    let refreshes = 0
+    const h = await harness({ row: { agent }, configuredAgent: agent === 'claude' ? 'codex' : 'claude',
+      receiptReader: () => ({ ...reader, read: (profile, ...args) => { selected.push(profile); return reader.read(profile, ...args) } }),
+      refreshTranscript: async () => { refreshes++; return false } })
+    const nativeEntry = agent === 'claude' ? promptEntry : codexPromptEntry
+    h.p().autoReceipt = false
+    await h.accept('identical text'); await h.accept('identical text')
+    await h.tick(); await h.advance(ENTER_DELAY_MS)
+    appendTranscript(h.p().path, [nativeEntry('identical text')])
+    await h.until(() => h.keyCalls().filter(c => c.params.key === 'Enter').length === 2)
+    expect(h.queue.item('alpha', 1)?.delivered).toBe(true)
+    expect(h.queue.item('alpha', 2)?.delivered).toBe(false)
+    const durable = h.records(), keys = [...h.keyCalls()]
+    const invalid = unknown === 'absent' ? undefined : unknown === 'empty' ? '' : unknown === 'malformed' ? 17 : fakeToken(BOT_TOKEN_PREFIX, 'unsupported-agent')
+    h.p().row = { ...h.p().row, agent: invalid as GetResult['agent'] }
+    if (unknown === 'absent') Reflect.deleteProperty(h.p().row, 'agent')
+    // The cached old row stays authoritative until the next scheduled get.
+    // Count native I/O starting at that new observation, including its read.
+    h.p().getHook = () => { opens.length = 0; selected.length = 0 }
+    opens.length = 0; selected.length = 0
+    await h.advance(DELIVERY_ROW_POLL_MS)
+    expect(selected.length).toBeGreaterThan(0)
+    expect(selected.every(profile => profile === undefined)).toBe(true)
+    expect(opens).toEqual([])
+    expect(runningAgentOf('alpha')).toBeUndefined()
+    expect(h.engine.snapshot('alpha')?.r).toMatchObject({ readable: false, receipts: [], records: [] })
+    expect(h.records()).toEqual(durable)
+    // Returning to the known schema cannot spend the first delivery's credit.
+    h.p().row = { ...h.p().row, agent }
+    await h.advance(DELIVERY_ROW_POLL_MS)
+    expect(h.queue.openCount('alpha')).toBe(1)
+    expect(h.records()).toEqual(durable)
+    h.p().row = { ...h.p().row, agent: invalid as GetResult['agent'], jsonl_path: '' }
+    await h.advance(DELIVERY_ROW_POLL_MS)
+    expect(runningAgentOf('alpha')).toBeUndefined()
+    expect(h.records()).toEqual(durable)
+    appendTranscript(h.p().path, [nativeEntry('identical text')])
+    opens.length = 0
+    await h.advance(DELIVERY_ROW_POLL_MS)
+    expect(opens).toEqual([])
+    expect(refreshes).toBe(0)
+    expect(h.records()).toEqual(durable)
+    expect(h.keyCalls()).toEqual(keys)
+    h.p().row = { ...h.p().row, agent, jsonl_path: h.p().path }
+    await h.advance(DELIVERY_ROW_POLL_MS)
+    expect(h.queue.openCount('alpha')).toBe(0)
+    expect(h.keyCalls()).toEqual(keys)
+    const receipts = h.records().filter(r => r.kind === 'delivered')
+    expect(receipts.map(r => r.seq)).toEqual([1, 2])
+    expect(receipts[0]!.receipt).not.toEqual(receipts[1]!.receipt)
+    expect(h.errors).toEqual([])
+    assertNoLeak([h.calls, h.events, h.errors, h.records(), runningAgentOf('alpha')])
+  })
+
+  test.each([false, true])('existing own-row reads publish independently per persona (production callback=%s)', async wrapped => {
+    const recovery = makeRecoveryHarness({ personas: [{ name: 'alpha' }, { name: 'beta', agent: 'codex' }], harnessNow: true })
+    const h = await harness({ keys: ['alpha', 'beta'], ...(wrapped ? productionRows : {}), row: { state: 'working' } })
+    setDeliveryLifecycle(h.lifecycle)
+    try {
+      h.p('beta').row.agent = 'codex'
+      await h.accept('alpha pending'); await h.accept('beta pending', 'beta')
+      await h.tick(); await h.tick('beta')
+      expect([runningAgentOf('alpha'), runningAgentOf('beta')]).toEqual(['claude', 'codex'])
+      expect(h.calls.map(c => [c.key, c.verb])).toEqual([['alpha', 'get'], ['beta', 'get']])
+      h.p().configured = refusePersona(requireSupportedPersona(h.p().configured))
+      h.p().row = { ...h.p().row, agent: 'codex' }
+      const beforeRefusal = h.calls.filter(c => c.key === 'alpha')
+      await h.advance(DELIVERY_ROW_POLL_MS)
+      expect(runningAgentOf('alpha')).toBe('claude')
+      expect(h.calls.filter(c => c.key === 'alpha')).toEqual(beforeRefusal)
+      expect(h.queue.openCount('alpha')).toBe(1)
+      expect(h.keyCalls()).toEqual([])
+      // A different ID with convincing labels is not alpha's identity.
+      h.configureAgent('codex')
+      h.p().row = { ...h.p().row, instance_id: 'cscb_beta', agent: 'codex', labels: { ...h.p().row.labels, persona: 'alpha' } }
+      await h.advance(DELIVERY_ROW_POLL_MS)
+      expect([runningAgentOf('alpha'), runningAgentOf('beta')]).toEqual(['claude', 'codex'])
+      expect(h.restarts).toEqual([])
+      expect(h.keyCalls('beta')).toEqual([])
+      assertNoLeak([h.calls, h.events, h.errors, recovery.captured()])
+    } finally { await h.engine.stop(); recovery.cleanup() }
+  })
+
+  test.each([false, true])('a foreign row cannot select a receipt profile for an own durable attempt (production callback=%s)', async wrapped => {
+    const recovery = makeRecoveryHarness({ personas: [{ name: 'alpha' }, { name: 'beta' }], harnessNow: true })
+    const h = await harness({ row: { agent: 'claude', state: 'working' }, ...(wrapped ? productionRows : {}) })
+    setDeliveryLifecycle(h.lifecycle)
+    try {
+      await h.accept('own sent text')
+      await h.queue.append('alpha', sentRecord(1, 1, 'text', { at: h.clock.now(), session_id: h.p().row.session_id, transcript_path: h.p().path, transcript_size: statSync(h.p().path).size }))
+      await h.tick()
+      expect(runningAgentOf('alpha')).toBe('claude')
+      const durable = h.records(), foreignPath = join(h.root, 'foreign.jsonl')
+      writeTranscript(foreignPath, [codexPromptEntry('own sent text')])
+      h.p().row = { ...h.p().row, instance_id: 'cscb_beta', session_id: 'beta-session', agent: 'codex', jsonl_path: foreignPath }
+      await h.advance(DELIVERY_ROW_POLL_MS)
+      expect(runningAgentOf('alpha')).toBe('claude')
+      expect(runningAgentOf('beta')).toBeUndefined()
+      expect(h.queue.openCount('alpha')).toBe(1)
+      expect(h.records()).toEqual(durable)
+      expect(h.keyCalls()).toEqual([])
+      h.p().row = { ...h.p().row, instance_id: 'cscb_alpha', session_id: 'alpha-session', agent: 'claude', jsonl_path: h.p().path }
+      appendTranscript(h.p().path, [promptEntry('own sent text')])
+      await h.advance(DELIVERY_ROW_POLL_MS)
+      expect(h.queue.openCount('alpha')).toBe(0)
+      expect(h.records().filter(r => r.kind === 'delivered')).toEqual([expect.objectContaining({ receipt: expect.objectContaining({ path: h.p().path }) })])
+      expect(h.keyCalls()).toEqual([])
+      assertNoLeak([h.calls, h.events, h.errors, recovery.captured()])
+    } finally { await h.engine.stop(); recovery.cleanup() }
+  })
+
+  test.each([false, true].flatMap(wrapped => (['stop', 'forget', 'new-launch'] as const).map(boundary => [wrapped, boundary] as const)))(
+    'a held old get cannot publish after %s / %s', async (wrapped, boundary) => {
+    const recovery = makeRecoveryHarness({ personas: [{ name: 'alpha' }, { name: 'beta' }], harnessNow: true })
+    const h = await harness({ keys: ['alpha', 'beta'], row: { agent: 'claude', state: 'working' }, ...(wrapped ? productionRows : {}) })
+    setDeliveryLifecycle(h.lifecycle)
+    const entered = Promise.withResolvers<void>(), pending = Promise.withResolvers<GetResult>()
+    const seen: unknown[] = []
+    const unwatch = watchRunningAgentRows('alpha', row => seen.push(row.agent))
+    const oldRow = { ...h.p().row }
+    const ordinaryGet = h.client().get
+    h.client().get = async params => { h.calls.push({ key: 'alpha', verb: 'get', at: h.clock.now(), params }); entered.resolve(); return pending.promise }
+    let stopping: Promise<void> | undefined
+    try {
+      await h.accept('retained'); await h.accept('sibling', 'beta')
+      await h.queue.append('alpha', sentRecord(1, 1, 'text', { at: h.clock.now(), session_id: oldRow.session_id, transcript_path: h.p().path, transcript_size: statSync(h.p().path).size }))
+      appendTranscript(h.p().path, [promptEntry('retained')])
+      const durable = h.records()
+      const reading = h.engine.tick('alpha')
+      await entered.promise
+      if (boundary === 'stop') stopping = h.engine.stop()
+      else if (boundary === 'forget') { stopping = h.engine.forget('alpha'); forgetLaunchCalls('alpha') }
+      else recordRunningAgentLaunch('alpha', 'codex')
+      pending.resolve(oldRow)
+      await reading; await stopping
+      expect(seen).toEqual([])
+      expect(runningAgentOf('alpha')).toBe(boundary === 'new-launch' ? 'codex' : undefined)
+      expect(h.calls.filter(c => c.key === 'alpha').map(c => c.verb)).toEqual(['get'])
+      expect(h.keyCalls()).toEqual([])
+      expect(h.queue.openCount('alpha')).toBe(1)
+      expect(h.records()).toEqual(durable)
+      if (boundary !== 'stop') {
+        h.p().row = { ...h.p().row, agent: 'codex', session_id: 'new-session' }
+        h.client().get = ordinaryGet
+        h.p('beta').row = { ...h.p('beta').row, agent: 'codex', state: 'waiting' }
+        await h.tick('beta'); await delivered(h, 'beta')
+        expect(runningAgentOf('beta')).toBe('codex')
+        expect(runningAgentOf('alpha')).toBe(boundary === 'new-launch' ? 'codex' : undefined)
+      }
+      assertNoLeak([h.calls, h.events, h.errors, recovery.captured()])
+    } finally { pending.resolve(oldRow); unwatch(); await h.engine.stop(); recovery.cleanup() }
+  })
 })
 
 describe('fresh send guards', () => {

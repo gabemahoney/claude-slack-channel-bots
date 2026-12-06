@@ -13,9 +13,29 @@ export interface ReceiptAdapters {
   receiptTextMatches(record: string, expected: string): boolean
   parseDeliveryTranscriptRecord(agent: 'claude', value: unknown): { kind: string; text?: string; uuid?: string }
 }
+/** Keep the scenario adapter stable while production owns the native schema. */
+export function profileReceiptAdapters(
+  transcript: { parseRecord(value: unknown): ReturnType<ReceiptAdapters['parseDeliveryTranscriptRecord']> },
+  receiptTextMatches: ReceiptAdapters['receiptTextMatches'],
+): ReceiptAdapters {
+  return { receiptTextMatches, parseDeliveryTranscriptRecord: (_agent, value) => transcript.parseRecord(value) }
+}
+/** Both image entry points use exports from the selected package, including
+ * earlier downgrade targets that still expose the free parser. No local schema. */
+export async function packageReceiptAdapters(importModule: (path: string) => Promise<Record<string, any>>): Promise<ReceiptAdapters> {
+  const receipt = await importModule('delivery-receipt.ts')
+  if (typeof receipt.receiptTextMatches !== 'function') throw new Error('Package receipt matcher is unavailable')
+  if (typeof receipt.parseDeliveryTranscriptRecord === 'function') {
+    return { receiptTextMatches: receipt.receiptTextMatches, parseDeliveryTranscriptRecord: receipt.parseDeliveryTranscriptRecord }
+  }
+  const profiles = await importModule('agent-profiles.ts')
+  const transcript = profiles.CLAUDE_PROFILE?.deliveryTranscript
+  if (typeof transcript?.parseRecord !== 'function') throw new Error('Package receipt profile parser is unavailable')
+  return profileReceiptAdapters(transcript, receipt.receiptTextMatches)
+}
 export async function packedReceiptAdapters(pkg = process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots'): Promise<ReceiptAdapters> {
   if (!existsSync('/etc/cscb-ci-image')) throw new Error('transcript-receipts requires the CI image')
-  return import(join(resolve(pkg), 'src/delivery-receipt.ts'))
+  return packageReceiptAdapters(path => import(join(resolve(pkg), 'src', path)))
 }
 export function jsonLines(path: string): any[] {
   return readFileSync(path, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))

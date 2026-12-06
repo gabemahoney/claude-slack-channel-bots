@@ -5,7 +5,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { decideEngine, decideGate, selectDeliveryTarget, ENTER_DELAY_MS, RECEIPT_WAIT_MS, RETYPE_BACKOFF_MS, NOT_NOW_RETRY_MS, type DeliveryPolicyKnowledge, type DeliveryReading, type DeliveryPair } from '../../src/delivery-engine.ts'
-import { parseDeliveryTranscriptRecord, receiptTextMatches } from '../../src/delivery-receipt.ts'
+import { CLAUDE_PROFILE } from '../../src/agent-profiles.ts'
+import { receiptTextMatches } from '../../src/delivery-receipt.ts'
 import { TAG_MAX_BYTES } from '../../src/tag-wrapper.ts'
 import { createFakeClock } from './fake-clock.ts'
 import { promptEntry, queuedCommandEntry, queueOperationEntry, pastedText } from './working-row-panes.ts'
@@ -48,7 +49,7 @@ function reading(raw: any, constants: any): DeliveryReading {
       entry = queueOperationEntry(operation, text, reason)
     }
     // Parse serialized concrete JSONL records, as the receipt reader does.
-    const parsed = parseDeliveryTranscriptRecord('claude', JSON.parse(JSON.stringify(entry)))
+    const parsed = CLAUDE_PROFILE.deliveryTranscript.parseRecord(JSON.parse(JSON.stringify(entry)))
     assert.equal(parsed.kind, record.kind === 'take-in' ? 'take-in' : 'other')
     if (parsed.kind === 'take-in') assert(receiptTextMatches(parsed.text ?? '', text), 'concrete transcript failed exact text matching')
     return { kind: parsed.kind, text }

@@ -1,4 +1,5 @@
 /** Decision21(c) observation controls. No model, native binary or integration driver runs here. */
+import { CLAUDE_PROFILE } from '../src/agent-profiles.ts'
 import { describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -8,8 +9,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AC20_AFTER_RETRY_MS, AC20_COMPLETION_MS, AC20_DIAGNOSTIC_CEILING_MS, AC20_NATIVE_SHA256, gatewayCorrelations, linkedRetryForStalledRequest, nativeDebugProjection, observeAC20Completion, parseNativeProcessStat, startDiagnosticGateway } from './real-agent/ac20-diagnostics.ts'
 import { completedAIReadback } from './real-agent/ai-readback.ts'
-import { parseDeliveryTranscriptRecord, receiptTextMatches } from '../src/delivery-receipt.ts'
-import { personaTranscripts, type TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
+import { receiptTextMatches } from '../src/delivery-receipt.ts'
+import { profileReceiptAdapters, personaTranscripts, type TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 
@@ -243,7 +244,7 @@ describe('scenario and original oracle wiring', () => {
         value: { type: 'assistant', uuid: 'reply', parentUuid: 'take', sessionId: 'session',
           message: { role: 'assistant', model, stop_reason: 'end_turn', content: [{ type: 'text', text: JSON.stringify(expected) }] } } },
     ]
-    const adapters = { parseDeliveryTranscriptRecord, receiptTextMatches }
+    const adapters = profileReceiptAdapters(CLAUDE_PROFILE.deliveryTranscript, receiptTextMatches)
     let log = '', audits = 0
     // Only file reads and the prior receipt audit are isolated. Ownership and
     // completion use their real import-safe helpers through the actual callback.

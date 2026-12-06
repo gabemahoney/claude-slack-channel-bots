@@ -2069,7 +2069,7 @@ test.each(['held-live', 'held-archived', 'form-a', 'form-b', 'late-form-a', 'lat
     const args = [key, log, journal, mention.channel, mention.ts, mention.text, JSON.stringify(parts), '-']
     if (variant?.startsWith('late-')) {
       const audit = await import(join(pkg, 'tests/integration/fixtures/transcript-receipts.ts'))
-      const adapters = await import(join(pkg, 'src/delivery-receipt.ts'))
+      const adapters = await audit.packageReceiptAdapters((path: string) => import(join(pkg, 'src', path)))
       const state = join(scratch, 'standard'), shim = join(state, 'shim.log')
       mkdirSync(join(state, 'queue'), { recursive: true })
       writeFileSync(join(state, 'queue', key + '.jsonl'), readFileSync(journal))
@@ -2141,6 +2141,40 @@ test('shared receipt archives, saved joins, accounting and recorded buttons need
   state=JSON.parse(await print('sharedQueueReceipts',[key,log,journal,original])); assert.equal(state.progress,0)
   writeFileSync(transcript,JSON.stringify(take)+'\n')
   state=JSON.parse(await print('sharedQueueReceipts',[key,log,journal,original])); assert.equal(state.progress,1); assert.equal(state.complete,true)
+  // Drive the actual printer through the selected package's current and old
+  // APIs. Rejecting either native parser or exact matcher must remove proof.
+  const importPackage = printer.context.importPackageModule
+  const receiptModule = await importPackage('delivery-receipt.ts')
+  const profileModule = await importPackage('agent-profiles.ts')
+  for (const mode of ['profile', 'legacy', 'reject-parser', 'reject-matcher']) {
+    const calls: string[] = []
+    const parse = (value: unknown) => {
+      calls.push(mode === 'legacy' ? 'legacy-parse' : 'profile-parse')
+      return mode === 'reject-parser' ? { kind: 'other' } : profileModule.CLAUDE_PROFILE.deliveryTranscript.parseRecord(value)
+    }
+    printer.context.importPackageModule = async (path: string) => {
+      if (path === 'delivery-receipt.ts') return { ...receiptModule,
+        receiptTextMatches: (record: string, expected: string) => {
+          calls.push('match'); return mode !== 'reject-matcher' && receiptModule.receiptTextMatches(record, expected)
+        },
+        ...(mode === 'legacy' ? { parseDeliveryTranscriptRecord: (agent: string, value: unknown) => {
+          assert.equal(agent, 'claude'); return parse(value)
+        } } : {}),
+      }
+      if (path === 'agent-profiles.ts') {
+        assert.notEqual(mode, 'legacy', 'older packages need no profile module')
+        return { ...profileModule, CLAUDE_PROFILE: { ...profileModule.CLAUDE_PROFILE, deliveryTranscript: { parseRecord: parse } } }
+      }
+      return importPackage(path)
+    }
+    try {
+      const observed = JSON.parse(await print('sharedQueueReceipts', [key, log, journal, original]))
+      assert.equal(observed.progress, mode.startsWith('reject-') ? 0 : 1)
+      assert.equal(observed.complete, !mode.startsWith('reject-'))
+      assert(calls.includes(mode === 'legacy' ? 'legacy-parse' : 'profile-parse'))
+      if (mode !== 'reject-parser') assert(calls.includes('match'))
+    } finally { printer.context.importPackageModule = importPackage }
+  }
   writeFileSync(snapshot,await print('sharedQueueSnapshot',[journal]))
   audit.files(snapshot)
   const contentArgs=[key,log,snapshot,input.channel!,input.ts!,input.text,JSON.stringify(parts),JSON.stringify(fixture)]

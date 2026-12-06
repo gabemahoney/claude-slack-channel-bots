@@ -240,7 +240,7 @@ import { AD_TMUX_TABLE } from '../src/ad-settings.ts'
 import { buildSystemInstallTooOldMessage, compareAdVersions, FOUND_BY_RUNTIME_RECHECK, FOUND_BY_STARTUP_CHECK, meetsPhase1Floor, PHASE1_FLOOR_VERSION } from '../src/ad-version-gate.ts'
 import { PHASE1_ONLY_ERR_NAMES } from '../src/agent-director-errors.ts'
 import { decideLatchRecheckProbe, LATCH_CASE_OWN_ID, latchRecheckRoundLine, RECHECK_VERDICT_CLEARED, recogniseConflictCase } from '../src/conflict-latch.ts'
-import { parseDeliveryTranscriptRecord } from '../src/delivery-receipt.ts'
+import { CLAUDE_PROFILE } from '../src/agent-profiles.ts'
 import { percentile } from './integration/fixtures/transcript-receipts.ts'
 import { renderInstallSkillInstructions } from '../src/install-skill-pointer.ts'
 import { AD_NS, AGENT_DIRECTOR_MODULE, agentDirectorNamespaceArguments, agentDirectorValueReads, finding, moduleLoadOf } from './test-helpers/ad-value-reads.ts'
@@ -1422,6 +1422,9 @@ const NEGATIVE: ReadonlyArray<readonly [string, string]> = [
   ['Agent raw field reads and pass-through', 'const agent = row.agent; const options = { agent }; target.agent = agent; send(row.agent)'],
   ['Agent optional and bracket pass-through', 'const agent = row?.["agent"]; send({ agent: row?.agent }); target["agent"] = agent'],
   ['Agent type declarations and queries', 'interface Options { agent: string }; type Agent = Row["agent"]; type Name = typeof agent'],
+  ['Row profile receipt fact', 'const parsed = agentProfileForRow(row.agent)?.deliveryTranscript.parseRecord(value)'],
+  ['Running Agent profile receipt fact', 'reader.read(runningAgentProfileOf(key)?.deliveryTranscript, row, item, part)'],
+  ['Running Agent capability fact', 'if (runningAgentProfileOf(key)?.deliveryTranscript.canRefresh) refresh(key)'],
   ['pagination ordinary property access', 'const next = args.cursor; const invalid = args.cursor !== undefined && typeof args.cursor !== "string"'],
   ['non-Agent comparisons and decisions', 'const match = before.state !== after.state; switch (row.state) { case READY: break }; choices.has(row.state); handlers[row.state]'],
   ...wrapperSources([
@@ -2954,7 +2957,7 @@ cat "$TRANSCRIPT"`, ['mkdir', 'jq', 'cat', 'date'])
     expect(records).toHaveLength(2) // initial summary, exactly one submission
     expect(records[1]).toMatchObject({ type: 'user', isSidechain: false, origin: { kind: 'human' }, sessionId: 'fixture-session' })
     expect(Number.isFinite(Date.parse(records[1].timestamp))).toBe(true)
-    expect(parseDeliveryTranscriptRecord('claude', records[1])).toMatchObject({ kind: 'take-in', text })
+    expect(CLAUDE_PROFILE.deliveryTranscript.parseRecord(records[1])).toMatchObject({ kind: 'take-in', text })
     assertNoLeak(output)
   })
 

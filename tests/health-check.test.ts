@@ -1,4 +1,8 @@
 import { refusePersona } from './test-helpers/persona-config.ts'
+import { _resetRunningAgents, runningAgentOf } from '../src/running-agent.ts'
+import { CLAUDE_PROFILE, CODEX_PROFILE } from '../src/agent-profiles.ts'
+import { inspectPersonaUpgrade } from '../src/session-manager.ts'
+import { makeRecoveryHarness, personaRow, recordCallOrder, type RecoveryHarness } from './test-helpers/recovery-harness.ts'
 /**
  * health-check.test.ts — Tests for the periodic liveness poller.
  *
@@ -3171,6 +3175,43 @@ describe('guard: health liveness with upgrade inspection installed', () => {
     expect(deps.isSessionConnectedCalls).toEqual([])
     expect(lines.filter(line => line.includes('liveness unknown'))).toHaveLength(inspected ? 0 : 1)
   })
+})
+
+describe('health refreshes Running Agent through its installed production reader', () => {
+  let h: RecoveryHarness | undefined
+  beforeEach(_resetRunningAgents)
+  afterEach(() => {
+    if (h) { try { assertNoLeak(h.captured()) } finally { h.cleanup(); h = undefined } }
+    _resetRunningAgents()
+  })
+
+  test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent, undefined, 'unsupported'])(
+    'an eligible tick learns row Agent %s after server memory reset', async agent => {
+      h = makeRecoveryHarness({ harnessNow: true })
+      const key = h.keys[0]!, persona = h.config.personas[0]!
+      h.script({ getResult: personaRow(h, key, { state: 'waiting', agent }), statusResult: cannedStatusResult({ state: 'waiting' }) })
+      const order = recordCallOrder(h)
+      const deps = makeDeps({ personas: buildPersonaWorkList({ ...h.config, personas: [persona] }), isSessionConnectedResult: true })
+      deps.isSessionAlive = _buildIsSessionAliveAdapter(() => h!.config)
+      deps.inspectUpgrade = async key => (await inspectPersonaUpgrade(key, persona)) === 'current'
+      initHealthCheck(deps)
+      expect(runningAgentOf(key)).toBeUndefined()
+      await _runHealthCheckTickForTest()
+      expect(runningAgentOf(key)).toBe(agent === CLAUDE_PROFILE.agent || agent === CODEX_PROFILE.agent ? agent : undefined)
+      expect(order).toEqual(['status', 'get'])
+      expect(deps.scheduleRestartCalls).toEqual([])
+      _resetRunningAgents()
+      // The ordinary status adapter remains status-only, even with no identity.
+      await deps.isSessionAlive(key)
+      expect(runningAgentOf(key)).toBeUndefined()
+      expect(order).toEqual(['status', 'get', 'status'])
+      await _runHealthCheckTickForTest()
+      expect(runningAgentOf(key)).toBe(agent === CLAUDE_PROFILE.agent || agent === CODEX_PROFILE.agent ? agent : undefined)
+      expect(order).toEqual(['status', 'get', 'status', 'status', 'get'])
+      expect(h.stub.calls.spawnCalls).toEqual([])
+      expect(h.stub.calls.resumeCalls).toEqual([])
+    },
+  )
 })
 
 describe('install discovery failure supplies no health recovery evidence', () => {

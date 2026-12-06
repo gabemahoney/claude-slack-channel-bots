@@ -1,6 +1,7 @@
 import { expect, expectTypeOf, test } from 'bun:test'
-import { AGENT_ONLY_SETTINGS, AGENT_PROFILES, CLAUDE_PROFILE, CODEX_PROFILE, CODEX_EFFORT_LEVELS, EFFORT_LEVELS, MODEL_INVALID_REASON, ROW_AGENT_DIFFERENT, ROW_AGENT_MATCH, ROW_AGENT_UNREADABLE, SUPPORTED_AGENTS, agentProfileFor, compareRowAgent, deliveryAgentOf, isSupportedAgent, sameRowAgentComparison, type RowAgentComparison, type SupportedAgent } from '../src/agent-profiles.ts'
+import { AGENT_ONLY_SETTINGS, AGENT_PROFILES, CLAUDE_PROFILE, CODEX_PROFILE, CODEX_EFFORT_LEVELS, EFFORT_LEVELS, MODEL_INVALID_REASON, ROW_AGENT_DIFFERENT, ROW_AGENT_MATCH, ROW_AGENT_UNREADABLE, SUPPORTED_AGENTS, agentProfileFor, agentProfileForRow, compareRowAgent, isSupportedAgent, sameRowAgentComparison, supportedRowAgentOf, type RowAgentComparison, type SupportedAgent } from '../src/agent-profiles.ts'
 import type { Persona, PersonaInput, RefusedPersona } from '../src/config.ts'
+import { BOT_TOKEN_PREFIX, assertNoLeak, fakeToken } from './test-helpers/credentials.ts'
 
 const CLAUDE = CLAUDE_PROFILE.agent
 const CODEX = CODEX_PROFILE.agent
@@ -19,6 +20,8 @@ test('registered Agents retain their launch identities and profile declarations'
     maintenance: { retiredStopHookCleanup: true, memoryReadRule: true },
     mcpUrlChangeStartsNewConversation: false,
     instructionChangesRequireFreshConversation: false,
+    recoversOwnMcpSession: false,
+    deliveryTranscript: { parseRecord: expect.any(Function), canRefresh: true },
     agentFolder: {
       settingKey: 'claude_config_dir', environmentKey: 'CLAUDE_CONFIG_DIR', defaultSubdir: '.claude',
       inheritTopLevel: true, pathRule: 'absolute-or-tilde', alwaysSetEnvironment: false,
@@ -37,6 +40,8 @@ test('registered Agents retain their launch identities and profile declarations'
     maintenance: { retiredStopHookCleanup: false, memoryReadRule: false },
     mcpUrlChangeStartsNewConversation: true,
     instructionChangesRequireFreshConversation: true,
+    recoversOwnMcpSession: true,
+    deliveryTranscript: { parseRecord: expect.any(Function), canRefresh: false },
     agentFolder: {
       settingKey: 'codex_home', environmentKey: 'CODEX_HOME', defaultSubdir: '.codex',
       inheritTopLevel: false, pathRule: 'absolute-or-tilde', alwaysSetEnvironment: true,
@@ -105,6 +110,7 @@ test.each<[string, unknown, SupportedAgent, RowAgentComparison]>([
   ['numeric agent', 7, CLAUDE, { kind: ROW_AGENT_UNREADABLE, configuredAgent: CLAUDE }],
   ['object agent', { agent: CLAUDE }, CLAUDE, { kind: ROW_AGENT_UNREADABLE, configuredAgent: CLAUDE }],
   ['empty agent', '', CODEX, { kind: ROW_AGENT_UNREADABLE, configuredAgent: CODEX }],
+  ['unsafe unsupported agent', fakeToken(BOT_TOKEN_PREFIX), CLAUDE, { kind: ROW_AGENT_DIFFERENT, configuredAgent: CLAUDE, rowAgent: undefined, unsupported: true }],
 ])('compareRowAgent: %s', (_name, rowAgent, configured, expected) => {
   const result = compareRowAgent(rowAgent, configured)
   expect(result).toEqual(expected)
@@ -113,6 +119,15 @@ test.each<[string, unknown, SupportedAgent, RowAgentComparison]>([
   if (result.kind === ROW_AGENT_DIFFERENT && !result.unsupported) expect(result.rowAgent).toBe(agentProfileFor(result.rowAgent).agent)
   // no row value is carried unless it names a Supported Agent.
   if (typeof rowAgent === 'string' && rowAgent !== '' && !isSupportedAgent(rowAgent)) expect(JSON.stringify(result)).not.toContain(rowAgent)
+  // The running-session lookup uses the validated row, including while the
+  // configured Agent differs. Unreadable/unsupported rows have no profile.
+  const expectedAgent = expected.kind === ROW_AGENT_MATCH ? expected.configuredAgent
+    : expected.kind === ROW_AGENT_DIFFERENT && !expected.unsupported ? expected.rowAgent : undefined
+  const supported = supportedRowAgentOf(rowAgent)
+  const profile = agentProfileForRow(rowAgent)
+  expect(supported).toBe(expectedAgent)
+  expect(profile).toBe(expectedAgent === undefined ? undefined : AGENT_PROFILES[expectedAgent])
+  assertNoLeak({ result, supported, profile })
 })
 
 // R3-CR1: two readings of a row read alike only with the same kind, against
@@ -132,11 +147,9 @@ test.each<[string, RowAgentComparison, RowAgentComparison, boolean]>([
   expect([sameRowAgentComparison(a, b), sameRowAgentComparison(b, a)]).toEqual([same, same])
 })
 
-test('Row Agent comparison never borrows the receipt fallback, which stays unchanged', () => {
-  // receipt compatibility: an unrecognised row still reads its receipts as Claude's.
-  expect(deliveryAgentOf(UNSUPPORTED_ROW_AGENT)).toBe(CLAUDE)
-  expect(deliveryAgentOf(CODEX)).toBe(CODEX)
-  expect(deliveryAgentOf(CLAUDE)).toBe(CLAUDE)
+test('Row Agent comparison and profile lookup never substitute a supported Agent', () => {
+  expect(supportedRowAgentOf(UNSUPPORTED_ROW_AGENT)).toBeUndefined()
+  expect(agentProfileForRow(UNSUPPORTED_ROW_AGENT)).toBeUndefined()
   // resume authority: the same row is a difference, never a Claude match.
   expect(compareRowAgent(UNSUPPORTED_ROW_AGENT, CLAUDE).kind).toBe(ROW_AGENT_DIFFERENT)
   type Different = Extract<RowAgentComparison, { kind: typeof ROW_AGENT_DIFFERENT }>

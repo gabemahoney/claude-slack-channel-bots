@@ -1,5 +1,7 @@
 import { setPersonaEligibilityQuery, OWN_ROW_READ_SKIPPED, OWN_ROW_STATUS_SKIPPED } from '../src/session-manager.ts'
 import { isSupportedPersona } from '../src/config.ts'
+import { _resetRunningAgents, runningAgentOf, recordRunningAgentLaunch, type RunningAgentRowObservation } from '../src/running-agent.ts'
+import { refreshDeliveryTranscript } from '../src/session-manager.ts'
 import { CLAUDE_PROFILE, CODEX_PROFILE, ROW_AGENT_DIFFERENT, ROW_AGENT_MATCH, ROW_AGENT_UNREADABLE, agentProfileFor, type SupportedAgent } from '../src/agent-profiles.ts'
 import { AGENT_SWITCH_WHY, MCP_URL_DIFFER_WHY, REUSE_SWITCH_HISTORY_CLAUSE, foldRowReading, inspectPersonaUpgrade, mcpUrlDiffers, orderRowReadings, pendingRowComparisonFor, type BotMcpUrlComparisonContext } from '../src/session-manager.ts'
 import { agentSwitchFreshStartLine, agentUnreadableDeferLine, mcpUrlFreshStartLine } from '../src/live-row-sequence.ts'
@@ -538,6 +540,7 @@ function recordNotice(key: string, text: string, options?: PersonaNoticeOptions)
 let savedEnv: NodeJS.ProcessEnv
 
 beforeEach(() => {
+  _resetRunningAgents()
   savedEnv = { ...process.env }
   fixtureDir = mkdtempSync(join(tmpdir(), 'cscb-sm-'))
 
@@ -563,6 +566,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  _resetRunningAgents()
   setSystemPromptPreparer(undefined)
 
   // none makes a call after this test's client and seams are put back.
@@ -3510,7 +3514,7 @@ describe('reconcileOrphans: Light Rows get their sweep details from Full Rows', 
 
   test.each(['waiting', 'pending', 'ended'])('refused %s rows are kept before staging, including wrong labels and strays', async state => {
     const { h, p, b } = buildRecoveryCase()
-    const own = harnessRow(h, harnessPersona(h, p), { state })
+    const own = harnessRow(h, harnessPersona(h, p), { state, agent: CODEX_PROFILE.agent })
     const sibling = harnessRow(h, harnessPersona(h, b), { state: 'ended' })
     const config = { ...h.config, personas: [refusePersona(harnessPersona(h, p)), harnessPersona(h, b)] }
     const rows = [own, { ...own, labels: { service: 'cscb', persona: 'wrong' } },
@@ -3520,6 +3524,7 @@ describe('reconcileOrphans: Light Rows get their sweep details from Full Rows', 
     expect(await reconcileOrphans(config, h.killRetryClock)).toEqual(sweepResult({ listed: 5, kept: 5 }))
     expect(order).toEqual(['list', 'get'])
     expect(h.stub.calls.getCalls).toEqual([{ instance_id: sibling.instance_id }])
+    expect([runningAgentOf(p), runningAgentOf(b)]).toEqual([CODEX_PROFILE.agent, CLAUDE_PROFILE.agent])
     expect(h.stub.calls.killCalls).toEqual([])
     expect(h.oldLifeHolds.holdOf(own.instance_id)).toBeUndefined()
     expect(h.latch.isLatched(p)).toBe(false)
@@ -3660,12 +3665,58 @@ describe('reconcileOrphans: Light Rows get their sweep details from Full Rows', 
     })
     expect(await h.startSweep()).toEqual(sweepResult({ listed: 1, kept: 1 }))
     expect(h.stub.calls.getCalls).toEqual([{ instance_id: full.instance_id }])
+    expect(runningAgentOf(p)).toBe(fault === 'not_found' ? undefined : CLAUDE_PROFILE.agent)
     expect(h.stub.calls.killCalls).toEqual([])
     expect(h.errors.join('\n')).toContain(full.instance_id)
     expect(h.startupErrors()).toHaveLength(1)
     expect(h.startupErrors().join('\n')).toContain(`[${ORPHAN_CLEANUP_READ_FAILED_LABEL}]`)
     expect(h.startupErrors().join('\n')).toContain(full.instance_id)
     if (fault === 'not_found') expect(h.errors).toContain(`[slack] reconcileOrphans: ${startSweepReadFailedLine(full.instance_id, 'get found no row (it vanished since list)')}`)
+  })
+
+  test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent, undefined, '', 'unsupported'])(
+    'Running Agent from a required Full Row (%s) replaces Light Row identity without changing the sweep', async agent => {
+      const { h, p, b } = buildRecoveryCase()
+      const full = harnessRow(h, harnessPersona(h, p), { state: 'ended', agent })
+      const sibling = harnessRow(h, harnessPersona(h, b), { state: 'ended', agent: CODEX_PROFILE.agent })
+      h.script({ listResult: { spawns: [cannedListRow({ ...full, agent: CLAUDE_PROFILE.agent }, 'light'), cannedListRow(sibling, 'light')] },
+        getFn: ({ instance_id }) => instance_id === full.instance_id ? full : sibling })
+      const order = recordCallOrder(h)
+      expect([runningAgentOf(p), runningAgentOf(b)]).toEqual([undefined, undefined])
+      expect(await h.startSweep()).toEqual(sweepResult({ listed: 2, kept: 2 }))
+      expect(runningAgentOf(p)).toBe(agent === CLAUDE_PROFILE.agent || agent === CODEX_PROFILE.agent ? agent : undefined)
+      expect(runningAgentOf(b)).toBe(CODEX_PROFILE.agent)
+      expect(order).toEqual(['list', 'get', 'get'])
+      expect(h.stub.calls.listCalls).toEqual([{ label: [SERVICE_LABEL] }])
+      expect(h.stub.calls.getCalls).toEqual([{ instance_id: full.instance_id }, { instance_id: sibling.instance_id }])
+      expect(h.stub.calls.killCalls).toEqual([])
+      expect(h.latch.isLatched(p)).toBe(false)
+      _resetRunningAgents()
+      expect(runningAgentOf(p)).toBeUndefined() // configured Agent supplies no restart evidence
+    },
+  )
+
+  test.each(['list', 'get'] as const)('Running Agent ignores a start-sweep %s that settles after teardown', async verb => {
+    const { h, p } = buildRecoveryCase()
+    const row = harnessRow(h, harnessPersona(h, p), { state: 'ended', agent: CODEX_PROFILE.agent })
+    h.script({ listResult: { spawns: [cannedListRow(row, 'light')] }, getResult: row })
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    const client = h.stub.client
+    if (verb === 'list') {
+      const call = client.list.bind(client)
+      client.list = async params => { const answer = await call(params); entered.resolve(); await release.promise; return answer }
+    } else {
+      const call = client.get.bind(client)
+      client.get = async params => { const answer = await call(params); entered.resolve(); await release.promise; return answer }
+    }
+    const order = recordCallOrder(h)
+    let stopped = false
+    const sweeping = h.startSweep(() => stopped)
+    await entered.promise
+    forgetLaunchCalls(p); stopped = true; release.resolve()
+    await sweeping
+    expect(runningAgentOf(p)).toBeUndefined()
+    expect(order).toEqual(verb === 'list' ? ['list'] : ['list', 'get'])
   })
 
   test.each(['absent persona', 'wrong instance ID', 'pre-persona'] as const)('%s is swept on Light Row facts when get fails; an unknown directory cannot start a kill hold', async (stray) => {
@@ -22847,6 +22898,7 @@ describe('each launch call\'s window, and one get after a launch timeout or any 
 
     expect(launchCallWindowOf(p)).toEqual({ verb: verb.verb, startMs: SAMPLE_LAUNCH_START_MS, endMs: SAMPLE_LAUNCH_START_MS + TIMED_CALL_MS, end: LAUNCH_CALL_END_RETURNED })
     expect(t.window()).toEqual({ startMs: SAMPLE_LAUNCH_START_MS, endMs: SAMPLE_LAUNCH_START_MS + TIMED_CALL_MS })
+    expect(runningAgentOf(p)).toBe(harnessPersona(h, p).agent)
     expect(thisLaunchRowOf(p)).toBeUndefined()
     expect(order.filter((v) => LAUNCH_AND_READ_VERBS.has(v))).toEqual([...verb.calls])
 
@@ -24933,6 +24985,7 @@ describe('each Launch Call replaces its persona\'s Reactions In Force record wit
 
       expect(launchCallsIn(order)).toEqual([...site.calls])
       expect(launchCallWindowOf(p)?.end).toBe(LAUNCH_CALL_END_RETURNED)
+      expect(runningAgentOf(p)).toBe(site.launch === viaForcedResume || site.launch === viaLiveRowEntry ? undefined : harnessPersona(h, p).agent)
       expect(reactionsInForceOf(p, undefined)).toStrictEqual(CALL_REACTIONS)
       expect(reactionsInForceOf(b, undefined)).toBe(bRecord)
     },
@@ -24984,6 +25037,7 @@ describe('each Launch Call replaces its persona\'s Reactions In Force record wit
 
     expect(launchCallWindowOf(p)).toBeUndefined()
     expect(reactionsInForceOf(p, undefined)).toBe(before)
+    expect(runningAgentOf(p)).toBeUndefined()
   })
 
   // SR-5.5: the call reads no persona by key. The installed persona lookup
@@ -26099,7 +26153,7 @@ describe('b.r6d enabled production reconnect callbacks: lifecycle leases', () =>
     const clock = createFakeClock()
     const key = 'r6d-enabled', calls = makeStubCallLog()
     const persona = makeStandInPersonaConfig({ [key]: { queued_ack_reaction: false, ack_reaction: 'tada', system_prompt_mode: 'replace' } }, fixtureDir).personas[0]!
-    const launches: Array<{ persona: Persona; verb: string }> = []
+    const launches: Array<{ persona: Persona; verb: string; runningAgent?: SupportedAgent }> = []
     life = createDeliveryLifecycle({ clock })
     const row = cannedGetResult({ instance_id: personaInstanceId(key), busy_send: 'covered', state: 'waiting' })
     life.observeRow(key, row)
@@ -26126,7 +26180,7 @@ describe('b.r6d enabled production reconnect callbacks: lifecycle leases', () =>
     expect(result).toEqual({ outcome: resumes ? 'ok' : 'transient' })
     expect(calls.pauseCalls).toHaveLength(1)
     expect(calls.resumeCalls).toHaveLength(resumes ? 1 : 0)
-    expect(launches).toEqual(resumes ? [{ persona, verb: 'resume' }] : [])
+    expect(launches).toEqual(resumes ? [{ persona, verb: 'resume', runningAgent: CLAUDE_PROFILE.agent }] : [])
     if (resumes) expect(launches[0]!.persona).toBe(persona)
     expect(owners).toEqual(resumes ? ['reconnect', 'reconnect'] : ['reconnect'])
     expect(life.owner(key)).toBe('free')
@@ -26297,6 +26351,7 @@ function replacingLines(h: RecoveryHarness, ref: string, why: string): string[] 
 /** P's reuse spawns, `count` of them: each names P's configured Agent and its template, with the reuse flag. */
 function expectConfiguredReuses(h: RecoveryHarness, p: string, count = 1): void {
   const profile = agentProfileFor(harnessPersona(h, p).agent)
+  expect(runningAgentOf(p)).toBe(profile.agent)
   expect(h.reuseSpawns()).toEqual(Array.from({ length: count }, () => expect.objectContaining({ instance_id: personaInstanceId(p), agent: profile.agent, template: profile.templateName, reuse_finished: true })))
 }
 
@@ -28332,5 +28387,338 @@ describe('step 6\'s facts carry the final row\'s own Agent, its tag_prompt marke
     expect(h.sequenceDeps.personaFacts(p, own)).toStrictEqual({ ...facts, mcpUrlDiffers: true })
     const neighbour = harnessRow(h, harnessPersona(h, b), { labels: { ...harnessRow(h, harnessPersona(h, b), {}).labels, [BOT_MCP_URL_LABEL_KEY]: 'stray' } })
     expect(h.sequenceDeps.personaFacts(b, neighbour)).toStrictEqual(facts)
+  })
+})
+
+// Running Agent evidence uses the same forced launch, own-row reader, clock
+// and held-call helpers as the lifecycle tests above. No extracted functions.
+describe('Running Agent launch provenance and asynchronous wiring', () => {
+  afterEach(recoveryAfterEach)
+
+  const iso = (ms: number) => new Date(ms).toISOString()
+  const readSite = { site: 'running-agent regression', what: 'get' }
+  async function read(h: RecoveryHarness, p: string, row: PersonaGetResultOverrides) {
+    h.script({ getResult: harnessRow(h, harnessPersona(h, p), { state: 'waiting', ...row }) })
+    const answer = await readPersonaOwnRow(p, readSite)
+    expect(answer.kind).toBe(OWN_ROW_READ_ROW)
+    return answer
+  }
+
+  test.each(BOTH_AGENTS)('%s payload is not superseded by legacy Full Row fields in a service-list answer', async agent => {
+    const { h, p, b } = agentCase(agent, { harnessNow: true })
+    const persona = harnessPersona(h, p), at = h.clock.now()
+    // Older clients included these Full Row fields in list. The production
+    // list boundary must still project only identity, even for a refused Bot.
+    const row = harnessRow(h, persona, { agent: OTHER_AGENT[agent], state: 'ended', session_id: 'new-session', started_at: iso(at + 1), launch_started_at: iso(at + 1) })
+    h.script({ listResult: { spawns: [row] } })
+    const held = holdLaunchCall(h, 'spawn'), order = recordCallOrder(h)
+    const launch = _forceReuseSpawnForPersona(persona, h.config)
+    await held.entered
+    try {
+      expect(await reconcileOrphans({ ...h.config, personas: [refusePersona(persona), harnessPersona(h, b)] }, h.killRetryClock)).toEqual(sweepResult({ listed: 1, kept: 1 }))
+      expect(runningAgentOf(p)).toBe(OTHER_AGENT[agent])
+    } finally { held.release() }
+    expect((await launch).result.action).toBe('spawned')
+    expect(runningAgentOf(p)).toBe(agent)
+    expect(order).toEqual(['spawn', 'list'])
+    expect(h.stub.calls.getCalls).toEqual([])
+    expect(h.stub.calls.killCalls).toEqual([])
+    expect(personaCallCounts(h, b)).toEqual({})
+  })
+
+  // The independent expected table is intentionally explicit. Each of its
+  // 36 cells runs through launchCallWithWindow via the production reuse path.
+  const boundaries = [
+    ['absent', -1000, false, false], ['absent', 0, false, false], ['absent', 1, true, true],
+    ['matching', -1000, false, false], ['matching', 0, false, false], ['matching', 1, false, true],
+    ['stale', -1000, false, false], ['stale', 0, false, false], ['stale', 1, true, true],
+  ] as const
+  test.each((['launch', 'creation'] as const).flatMap(basis => boundaries.flatMap(([cache, offset, same, different]) =>
+    ([['same', same], ['different', different]] as const).map(([session, follows]) => [basis, cache, offset, session, follows] as const))))(
+    '%s timestamp, %s cache, offset %d, %s session: replacement admitted=%p', async (basis, cache, offset, session, follows) => {
+      const { h, p, b } = agentCase(CODEX_PROFILE.agent, { harnessNow: true })
+      const at = h.clock.now(), old = CLAUDE_PROFILE.agent
+      const row = { agent: old, session_id: session, started_at: iso(basis === 'launch' ? at - 2000 : at + offset), launch_started_at: basis === 'launch' ? iso(at + offset) : null }
+      if (cache !== 'absent') await read(h, p, cache === 'matching' ? { ...row, session_id: 'same' } :
+        { ...row, session_id: 'same', started_at: iso(at - 2000), ...(basis === 'launch' ? { launch_started_at: iso(at - 1500) } : { started_at: iso(at - 1500) }) })
+      const held = holdLaunchCall(h, 'spawn'), order = recordCallOrder(h)
+      const launch = _forceReuseSpawnForPersona(harnessPersona(h, p), h.config)
+      await held.entered
+      try { await read(h, p, row) } finally { held.release() }
+      expect((await launch).result.action).toBe('spawned')
+      expect(runningAgentOf(p)).toBe(follows ? old : offset === 0 && (cache !== 'matching' || session !== 'same') ? undefined : CODEX_PROFILE.agent)
+      expect(order).toEqual(['spawn', 'get'])
+      expect(launchCallWindowOf(p)).toMatchObject({ startMs: at, endMs: at, end: LAUNCH_CALL_END_RETURNED })
+      expect(personaCallCounts(h, b)).toEqual({})
+    },
+  )
+
+  test.each(BOTH_AGENTS.flatMap(agent => [false, true].flatMap(ambiguous =>
+    (['absent', 'matching', 'stale'] as const).flatMap(cache => [-1, 0].map(offset => [agent, ambiguous, cache, offset] as const)))))(
+    '%s payload, ambiguity=%p, %s predecessor cache, offset %d: old row cannot undo the switch', async (agent, ambiguous, cache, offset) => {
+      const { h, p } = agentCase(agent, { harnessNow: true })
+      const at = h.clock.now(), old = OTHER_AGENT[agent]
+      const row = { agent: old, session_id: 'predecessor', started_at: iso(at - 2000), launch_started_at: iso(at + offset) }
+      if (cache !== 'absent') await read(h, p, { ...row, ...(cache === 'stale' ? { launch_started_at: iso(at - 1500) } : {}) })
+      if (ambiguous) h.script({ spawnError: errGeneric('spawn', 'InjectedUnknownOutcome') })
+      const held = holdLaunchCall(h, 'spawn'), order = recordCallOrder(h)
+      const launch = _forceReuseSpawnForPersona(harnessPersona(h, p), h.config)
+      await held.entered
+      try { await read(h, p, row) } finally { held.release() }
+      const answer = await launch
+      expect(answer.called).toBe(true)
+      expect(answer.error?.name).toBe(ambiguous ? 'InjectedUnknownOutcome' : undefined)
+      expect(runningAgentOf(p)).toBe(ambiguous || (offset === 0 && cache !== 'matching') ? undefined : agent)
+      expect(order).toEqual(['spawn', 'get'])
+    },
+  )
+
+  type Evidence = Pick<RunningAgentRowObservation, 'started_at' | 'launch_started_at' | 'session_id'>
+  const edgeCases: ReadonlyArray<readonly [string, Evidence, Evidence | undefined, boolean]> = [
+    ['missing timestamps', {}, undefined, false],
+    ['unparseable timestamps', { started_at: 'invalid', launch_started_at: 'invalid' }, undefined, false],
+    ['unparseable launch uses creation', { started_at: iso(1), launch_started_at: 'invalid' }, undefined, true],
+    ['valid old launch takes precedence', { started_at: iso(1), launch_started_at: iso(-1) }, undefined, false],
+    ['equal launch takes precedence', { started_at: iso(1), launch_started_at: iso(0) }, undefined, false],
+    ['same-session resume of an older creation', { started_at: iso(-2000), launch_started_at: iso(1), session_id: 'same' }, { started_at: iso(-2000), launch_started_at: iso(-1), session_id: 'same' }, true],
+    ['newer cached launch', { launch_started_at: iso(1) }, { launch_started_at: iso(2) }, false],
+    ['older creation outweighs newer launch', { started_at: iso(-2000), launch_started_at: iso(2) }, { started_at: iso(-1000), launch_started_at: iso(1) }, false],
+    ['incomparable cache', { started_at: iso(1) }, {}, true],
+  ]
+  test.each(edgeCases)('%s at the production launch boundary', async (_name, row, before, follows) => {
+    const { h, p } = agentCase(CODEX_PROFILE.agent, { harnessNow: true })
+    // The fake clock starts at zero; these are offsets about its call entry.
+    expect(h.clock.now()).toBe(0)
+    const evidence = (fields: Evidence) => ({ agent: CLAUDE_PROFILE.agent, started_at: undefined, launch_started_at: null, ...fields })
+    if (before) await read(h, p, evidence(before))
+    const held = holdLaunchCall(h, 'spawn'), order = recordCallOrder(h)
+    const launch = _forceReuseSpawnForPersona(harnessPersona(h, p), h.config)
+    await held.entered
+    try { await read(h, p, evidence(row)) } finally { held.release() }
+    await launch
+    expect(runningAgentOf(p)).toBe(follows ? CLAUDE_PROFILE.agent : _name === 'equal launch takes precedence' ? undefined : CODEX_PROFILE.agent)
+    expect(order).toEqual(['spawn', 'get'])
+  })
+
+  test.each(BOTH_AGENTS.flatMap(agent => [false, true].flatMap(ambiguous => (['spawn', 'resume'] as const).map(verb => [agent, ambiguous, verb] as const))))(
+    '%s launch ambiguity=%p via %s: newer evidence survives a late predecessor', async (agent, ambiguous, verb) => {
+      const { h, p } = agentCase(agent, { harnessNow: true })
+      const at = h.clock.now(), old = { agent: OTHER_AGENT[agent], started_at: iso(at - 2000), launch_started_at: iso(at - 1), session_id: 'old' }
+      await read(h, p, old)
+      if (ambiguous) h.script(verb === 'spawn' ? { spawnError: errGeneric(verb, 'InjectedUnknownOutcome') } : { resumeError: errGeneric(verb, 'InjectedUnknownOutcome') })
+      const held = holdLaunchCall(h, verb), order = recordCallOrder(h)
+      const launch = (verb === 'spawn' ? _forceReuseSpawnForPersona : _forceResumeForPersona)(harnessPersona(h, p), h.config)
+      await held.entered
+      try {
+        await read(h, p, { ...old, launch_started_at: iso(at + 2), session_id: verb === 'resume' ? old.session_id : 'newest' })
+        await read(h, p, { ...old, agent, launch_started_at: iso(at + 1), session_id: 'intermediate' })
+        await read(h, p, old)
+      } finally { held.release() }
+      await launch
+      expect(runningAgentOf(p)).toBe(OTHER_AGENT[agent])
+      expect(order).toEqual([verb, 'get', 'get', 'get'])
+    },
+  )
+
+  test.each(['unknown refinement', 'foreign row', 'collision', 'collision with newer evidence', 'teardown'] as const)(
+    '%s while the launch is held', async kind => {
+      const { h, p, b } = agentCase(CODEX_PROFILE.agent, { harnessNow: true })
+      const at = h.clock.now(), old = { agent: CLAUDE_PROFILE.agent, started_at: iso(at - 2000), launch_started_at: iso(at - 1), session_id: 'old' }
+      await read(h, p, old)
+      if (kind.startsWith('collision')) h.script({ spawnError: errInstanceIdCollision() })
+      const held = holdLaunchCall(h, 'spawn'), order = recordCallOrder(h)
+      const launch = _forceReuseSpawnForPersona(harnessPersona(h, p), h.config)
+      await held.entered
+      try {
+        if (kind === 'foreign row') await read(h, p, { ...old, instance_id: personaInstanceId(b), launch_started_at: iso(at + 1) })
+        else if (kind !== 'collision') {
+          await read(h, p, { ...old, agent: kind === 'collision with newer evidence' ? CODEX_PROFILE.agent : old.agent, session_id: 'new-1', launch_started_at: iso(at + 1) })
+          if (kind === 'unknown refinement') await read(h, p, { ...old, agent: undefined, session_id: 'new-2', launch_started_at: iso(at + 1) })
+          await read(h, p, old)
+        }
+        if (kind === 'teardown') forgetLaunchCalls(p)
+      } finally { held.release() }
+      await launch
+      expect(runningAgentOf(p)).toBe(kind === 'foreign row' || kind === 'collision with newer evidence' ? CODEX_PROFILE.agent : kind === 'collision' ? CLAUDE_PROFILE.agent : undefined)
+      expect(order).toEqual(['spawn', ...Array(kind === 'collision' ? 0 : kind === 'foreign row' ? 1 : kind === 'unknown refinement' ? 3 : 2).fill('get')])
+      expect(personaCallCounts(h, b)).toEqual({})
+    },
+  )
+
+  test.each(['before launch', 'during launch', 'teardown', 'caller stopped', 'current'] as const)(
+    'an own-row get held across %s cannot restore an obsolete identity', async phase => {
+      const { h, p } = agentCase(CODEX_PROFILE.agent, { harnessNow: true })
+      const gate = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>()
+      const old = harnessRow(h, harnessPersona(h, p), { agent: CLAUDE_PROFILE.agent, state: 'waiting' })
+      h.script({ getResult: old })
+      const get = h.stub.client.get.bind(h.stub.client)
+      h.stub.client.get = async params => { const answer = await get(params); entered.resolve(); await gate.promise; return answer }
+      let current = true
+      const hold = phase === 'during launch' ? holdLaunchCall(h, 'spawn') : undefined
+      const order = recordCallOrder(h)
+      const launching = hold ? _forceReuseSpawnForPersona(harnessPersona(h, p), h.config) : undefined
+      if (hold) await hold.entered
+      const reading = readPersonaOwnRow(p, { ...readSite, actGoes: () => current })
+      await entered.promise
+      if (hold) { hold.release(); await launching }
+      else if (phase === 'before launch') await _forceReuseSpawnForPersona(harnessPersona(h, p), h.config)
+      else if (phase === 'teardown') forgetLaunchCalls(p)
+      else if (phase === 'caller stopped') current = false
+      gate.resolve()
+      await reading
+      expect(runningAgentOf(p)).toBe(phase.includes('launch') ? CODEX_PROFILE.agent : phase === 'current' ? CLAUDE_PROFILE.agent : undefined)
+      expect(order).toEqual(phase === 'during launch' ? ['spawn', 'get'] : phase === 'before launch' ? ['get', 'spawn'] : ['get'])
+    },
+  )
+
+  test.each(BOTH_AGENTS.flatMap(agent => ['external replacement', 'matching payload', 'unknown replacement', 'later evidence resolves'].map(kind => [agent, kind] as const)))(
+    '%s successful payload with equal-time %s', async (agent, kind) => {
+      const { h, p } = agentCase(agent, { harnessNow: true })
+      const at = h.clock.now()
+      await read(h, p, { agent: OTHER_AGENT[agent], started_at: iso(at - 90), launch_started_at: iso(at - 80), session_id: 'predecessor' })
+      const held = holdLaunchCall(h, 'spawn'), order = recordCallOrder(h)
+      const launch = _forceReuseSpawnForPersona(harnessPersona(h, p), h.config)
+      await held.entered
+      try {
+        await read(h, p, { agent, started_at: iso(at), launch_started_at: iso(at), session_id: 'payload-session' })
+        if (kind !== 'matching payload') await read(h, p, { agent: kind === 'unknown replacement' ? undefined : OTHER_AGENT[agent], started_at: iso(at), launch_started_at: iso(at), session_id: 'external-session' })
+        if (kind === 'later evidence resolves') await read(h, p, { agent: OTHER_AGENT[agent], started_at: iso(at + 1), launch_started_at: iso(at + 1), session_id: 'later-session' })
+      } finally { held.release() }
+      expect((await launch).result.action).toBe('spawned')
+      expect(order).toEqual(['spawn', ...Array(kind === 'matching payload' ? 1 : kind === 'later evidence resolves' ? 3 : 2).fill('get')])
+      // CR-U6-1 round 4: a different life within the entry millisecond is
+      // unorderable, so successful local completion must not claim its payload.
+      expect(runningAgentOf(p)).toBe(kind === 'matching payload' ? agent : kind === 'later evidence resolves' ? OTHER_AGENT[agent] : undefined)
+    },
+  )
+
+  test.each(BOTH_AGENTS.flatMap(agent => (['spawn', 'resume'] as const).map(verb => [agent, verb] as const)))(
+    '%s %s publishes the actual payload or deciding row despite changed config', async (agent, verb) => {
+      const { h, p, b } = agentCase(agent, { harnessNow: true })
+      const persona = harnessPersona(h, p)
+      if (verb === 'resume') h.script(collided(h, persona, asSpawned(h, p)))
+      const held = holdLaunchCall(h, verb), order = recordCallOrder(h)
+      const launch = h.launch(p)
+      await held.entered
+      h.config.personas[0] = { ...persona, agent: OTHER_AGENT[agent], effort: undefined } as Persona
+      try { expect(runningAgentOf(p)).toBe(verb === 'resume' ? agent : undefined) } finally { held.release() }
+      expect((await launch).action).toBe(verb === 'resume' ? 'resumed' : 'spawned')
+      expect(runningAgentOf(p)).toBe(agent)
+      expect(order).toEqual(verb === 'resume' ? ['spawn', 'get', 'resume'] : ['spawn'])
+      expect(personaCallCounts(h, b)).toEqual({})
+    },
+  )
+
+  test.each(['preparation failure', 'ineligible', 'folder unavailable'] as const)('%s does not publish a configured Agent', async kind => {
+    const { h, p } = agentCase(CODEX_PROFILE.agent)
+    recordRunningAgentLaunch(p, CLAUDE_PROFILE.agent)
+    if (kind === 'preparation failure') setSystemPromptPreparer(() => { throw new Error('injected preparation failure') })
+    if (kind === 'ineligible') setPersonaEligibilityQuery(() => false)
+    if (kind === 'folder unavailable') _setConfigDirFs({ realpath: realpathFailingUnder(join(h.home, '.codex'), () => true) })
+    const persona = harnessPersona(h, p)
+    const order = recordCallOrder(h)
+    try { await spawnForPersona(persona, h.config, true) } finally { setPersonaEligibilityQuery(undefined) }
+    expect(order).toEqual([])
+    expect(runningAgentOf(p)).toBe(CLAUDE_PROFILE.agent)
+    expect(launchCallWindowOf(p)).toBeUndefined()
+  })
+
+  test.each(['absent', 'failed', 'status'] as const)('%s own-row evidence only forgets a proven absence of its own key', async kind => {
+    const { h, p, b } = buildRecoveryCase()
+    recordRunningAgentLaunch(p, CODEX_PROFILE.agent)
+    recordRunningAgentLaunch(b, CLAUDE_PROFILE.agent)
+    h.script({ getError: kind === 'absent' ? errSpawnNotFound() : errInternal(), statusResult: cannedStatusResult({ state: 'waiting' }) })
+    const order = recordCallOrder(h)
+    if (kind === 'status') await readPersonaOwnRowStatus(p, readSite)
+    else await readPersonaOwnRow(p, readSite)
+    expect(runningAgentOf(p)).toBe(kind === 'absent' ? undefined : CODEX_PROFILE.agent)
+    expect(runningAgentOf(b)).toBe(CLAUDE_PROFILE.agent)
+    expect(order).toEqual([kind === 'status' ? 'status' : 'get'])
+  })
+
+  test.each(BOTH_AGENTS.flatMap(agent => ([LAUNCH_TIMEOUT_FORM_CALL_TIMEOUT, LAUNCH_TIMEOUT_FORM_TMUX_UNRESPONSIVE] as const).map(form => [agent, form] as const)))(
+    '%s timed reuse (%s) stays unknown until its required recovery get answers', async (agent, form) => {
+      const { h, p } = agentCase(agent, { harnessNow: true })
+      recordRunningAgentLaunch(p, agent)
+      scriptTimedLaunch(h, p, { verb: 'spawn', reuse: true, takesMs: TIMED_CALL_MS, end: form })
+      const get = h.stub.client.get.bind(h.stub.client), seen: Array<SupportedAgent | undefined> = []
+      h.stub.client.get = async params => {
+        seen.push(runningAgentOf(p))
+        return { ...await get(params), agent: OTHER_AGENT[agent] }
+      }
+      const order = recordCallOrder(h)
+      const outcome = await _forceReuseSpawnForPersona(harnessPersona(h, p), h.config)
+      expect(outcome.called).toBe(true)
+      expect(launchCallWindowOf(p)?.end).toBe(LAUNCH_CALL_END_LAUNCH_TIMEOUT)
+      expect(seen).toEqual([undefined])
+      expect(runningAgentOf(p)).toBe(OTHER_AGENT[agent])
+      expect(order).toEqual(['spawn', 'get'])
+    },
+  )
+
+  test('a later local launch wins even at the same clock millisecond', async () => {
+    const { h, p } = agentCase(CODEX_PROFILE.agent, { harnessNow: true })
+    const spawn = h.stub.client.spawn.bind(h.stub.client), held = holdLaunchCall(h, 'spawn')
+    const first = _forceReuseSpawnForPersona(harnessPersona(h, p), h.config)
+    await held.entered
+    // Use the direct production reuse entry; the ordinary forced entry joins
+    // an in-flight call and cannot create this overlapping window.
+    h.stub.client.spawn = spawn
+    const next = { ...harnessPersona(h, p), agent: CLAUDE_PROFILE.agent, effort: undefined } as Persona
+    await reuseSpawnForPersona(next, h.config, { isStartup: false, lastRead: undefined })
+    const window = launchCallWindowOf(p)
+    h.stub.client.spawn = spawn
+    held.release()
+    await first
+    expect(launchCallWindowOf(p)).toBe(window)
+    expect(runningAgentOf(p)).toBe(CLAUDE_PROFILE.agent)
+    expect(h.stub.calls.spawnCalls.map(call => call.agent)).toEqual([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent])
+  })
+})
+
+describe('Running Agent gates the direct delivery transcript refresh entry', () => {
+  afterEach(recoveryAfterEach)
+
+  test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent, undefined])('known Running Agent %s selects refresh independently of configured Agent', async agent => {
+    const { h, p } = agentCase(CODEX_PROFILE.agent, { harnessNow: true })
+    recordRunningAgentLaunch(p, agent)
+    const order = recordCallOrder(h)
+    const timers = h.clock.pendingCount()
+    expect(await refreshDeliveryTranscript(p)).toBe(agent === CLAUDE_PROFILE.agent)
+    expect(await refreshDeliveryTranscript(p)).toBe(agent === CLAUDE_PROFILE.agent)
+    expect(order).toEqual(agent === CLAUDE_PROFILE.agent ? ['findMissing'] : [])
+    expect(h.clock.pendingCount()).toBe(timers)
+    if (agent === CLAUDE_PROFILE.agent) {
+      await h.clock.advance(FIND_MISSING_MEMO_TTL_MS)
+      expect(await refreshDeliveryTranscript(p)).toBe(true)
+      expect(order).toEqual(['findMissing', 'findMissing'])
+    }
+    expect(h.stub.calls.getCalls).toEqual([])
+  })
+
+  test.each(['refused', 'teardown', 'profile changed', 'budget exhausted'] as const)('%s stops a requesting profile refresh without an extra read', async cause => {
+    const scope = createDeliveryAdScope(), { h, p } = buildRecoveryCase({ harnessNow: true, deliveryScope: scope })
+    recordRunningAgentLaunch(p, CLAUDE_PROFILE.agent)
+    h.script({ findMissingResult: cannedFindMissing({ rows: { [personaInstanceId(p)]: 'unverified_ids' } }),
+      ...(cause === 'refused' ? { findMissingError: errTmuxUnresponsive('find-missing') } : {}) })
+    const sweep = h.stub.client.findMissing.bind(h.stub.client)
+    h.stub.client.findMissing = async params => {
+      const answer = await sweep(params)
+      if (cause === 'teardown') forgetLaunchCalls(p)
+      if (cause === 'profile changed') recordRunningAgentLaunch(p, CODEX_PROFILE.agent)
+      return answer
+    }
+    const order = recordCallOrder(h)
+    let budgetCalls = 0
+    const result = await scope.run(p, h.stub.client as unknown as Client, () => {
+      budgetCalls++
+      if (cause === 'budget exhausted') throw new DeliveryBudgetWait(NOT_NOW_RETRY_MS[0])
+    }, () => refreshDeliveryTranscript(p))
+    expect(result).toBe(false)
+    expect(budgetCalls).toBe(1)
+    expect(order).toEqual(cause === 'budget exhausted' ? [] : ['findMissing'])
+    expect(h.stub.calls.getCalls).toEqual([])
+    expect(h.stub.calls.spawnCalls).toEqual([])
+    expect(h.stub.calls.resumeCalls).toEqual([])
   })
 })

@@ -4,10 +4,11 @@
  * is the injected fake clock's; disk steps settle before virtual time moves. */
 import { afterEach, expect, test } from 'bun:test'
 import type { SendKeysParams } from 'agent-director'
-import { createDeliveryCallBudget, DELIVERY_MAX_AD_CALLS_PER_S, DeliveryBudgetWait, ENTER_DELAY_MS } from '../src/delivery-engine.ts'
+import { createDeliveryCallBudget, DELIVERY_MAX_AD_CALLS_PER_S, DeliveryBudgetWait, ENTER_DELAY_MS, RECEIPT_WAIT_MS } from '../src/delivery-engine.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { durableIo } from './test-helpers/durable-io.ts'
 import type { FakeClock } from './test-helpers/fake-clock.ts'
+import { runningAgentOf } from '../src/running-agent.ts'
 
 const harnesses: EngineHarness[] = []
 afterEach(async () => { for (const h of harnesses.splice(0).reverse()) await h.cleanup() })
@@ -48,14 +49,17 @@ test('cover waits for a whole step in age order and records nothing', () => {
   expect(waitFor(2)).toBe(100)
 })
 
-test('back-to-back receipts at the call budget deliver every item; each Enter costs only its revalidation read', async () => {
+test.each(['claude', 'codex'] as const)('%s receipts after a configured switch keep the call budget; each Enter costs only its revalidation read', async agent => {
   // The first send's durable append separates its gate read from its key.
   // A step retried after a release has no append, so it needs reads and key
   // in a shorter span than the calls leaving a full window: each leaves alone.
   const FSYNC_MS = 3, WAKE_MS = 300, ITEMS = 16, DEADLINE_MS = 120000
   let disk: FakeClock | undefined
   const io = durableIo({ before: () => disk ? new Promise<void>(resolve => { disk!.setTimeout(resolve, FSYNC_MS) }) : undefined })
-  const h = await harness({ queueFs: io.fs })
+  const h = await harness({ queueFs: io.fs, configuredAgent: agent === 'claude' ? 'codex' : 'claude', row: { agent } })
+  h.engine.wake('alpha'); await h.tick(); await h.advance(RECEIPT_WAIT_MS)
+  expect(h.calls).toEqual([])
+  expect(runningAgentOf('alpha')).toBeUndefined()
   for (let n = 0; n < ITEMS; n++) await h.accept(`burst ${n}`)
   // Each receipt is released at once, and the next message wakes the engine.
   h.p().keyHook = params => { if (params.key === 'Enter') h.clock.setTimeout(() => h.engine.wake('alpha'), WAKE_MS); return undefined }
@@ -71,6 +75,7 @@ test('back-to-back receipts at the call budget deliver every item; each Enter co
   await h.clock.advance(FSYNC_MS) // let a held disk step finish before cleanup
   expect(busiestWindow(h)).toBe(LIMIT)
   expect(open).toBe(0)
+  expect(runningAgentOf('alpha')).toBe(agent)
   // No slower than six calls per delivery at the budget's own rate.
   expect(elapsed).toBeLessThanOrEqual(ITEMS * 6 * 1000 / DELIVERY_MAX_AD_CALLS_PER_S)
   const steps = textToEnter(h)
@@ -79,6 +84,10 @@ test('back-to-back receipts at the call budget deliver every item; each Enter co
   expect(leases.filter(l => l.phase === 'enter').every(l => l.owner === 'delivery')).toBe(true)
   expect(h.events.filter(e => e.type === 'item-delivered').map(e => e.seq)).toEqual(Array.from({ length: ITEMS }, (_, n) => n + 1))
   expect(h.errors).toEqual([])
+  const calls = h.calls.length
+  await h.clock.advance(RECEIPT_WAIT_MS)
+  expect(h.calls).toHaveLength(calls)
+  expect(h.clock.pending()).toEqual([])
 })
 
 test('typed text keeps its lease through a budget wait until its Enter', async () => {

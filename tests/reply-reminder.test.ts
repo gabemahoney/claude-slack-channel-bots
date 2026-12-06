@@ -15,15 +15,17 @@ import { assertNoLeak } from './test-helpers/credentials.ts'
 import { THREAD_ROOTS, THREAD_STAMP } from './test-helpers/thread-memory.ts'
 import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
 import { appendTranscript, promptEntry } from './test-helpers/working-row-panes.ts'
+import { _resetRunningAgents, observeRunningAgentRow, runningAgentOf } from '../src/running-agent.ts'
 
 const THREAD_ROOT = THREAD_ROOTS.primary
 let dir: string
 let queues: ReplyReminderQueue[]
 let monitors: ReplyReminders[]
-beforeEach(() => { dir = fs.mkdtempSync(join(tmpdir(), 'reply-reminder-')); queues = []; monitors = [] })
+beforeEach(() => { _resetRunningAgents(); dir = fs.mkdtempSync(join(tmpdir(), 'reply-reminder-')); queues = []; monitors = [] })
 afterEach(async () => {
   await Promise.all(monitors.map(m => m.stop()))
   await Promise.all(queues.map(q => q.stop()))
+  _resetRunningAgents()
   fs.rmSync(dir, { recursive: true, force: true })
 })
 /** Each opened queue's disk steps, so a fake clock driving it can wait for them. */
@@ -265,29 +267,34 @@ describe('join retention preserves reply reminders', () => {
 })
 
 describe('AD row reply reminders', () => {
-  test.each([undefined, '0'])('a legacy Claude row with reply preallow marker %s gets no reminder, including after resume', async marker => {
+  const agents = ['claude', 'codex', 'future-agent', '', undefined, null] as const
+  test.each(agents.flatMap(agent => [undefined, '0', 'true', '01'].map(marker => [agent, marker] as const)))('%s with reply preallow marker %s gets no reminder, including after resume', async (agent, marker) => {
     const q = await open(), h = harness(q)
     const labels = { ...h.row('working').labels }
     delete labels.reply_tool_preallowed
     if (marker !== undefined) labels.reply_tool_preallowed = marker
+    const agentRow = { agent, labels } as Partial<GetResult>
     await send(q)
-    await h.monitor.observe('alpha', h.row('working', { labels }))
-    await h.monitor.observe('alpha', h.row('waiting', { labels }))
+    await h.monitor.observe('alpha', h.row('working', agentRow))
+    await h.monitor.observe('alpha', h.row('waiting', agentRow))
     expect(nudges(q)).toEqual([])
     expect(q.replyReminderItems('alpha')).toEqual([])
-    await h.monitor.observe('alpha', h.row('pending', { labels }))
+    await h.monitor.observe('alpha', h.row('pending', agentRow))
     await send(q, 'alpha', slackInput({ key: { chat_id: 'C0TEST001', ts: '1700000000.000002' } }))
-    await h.monitor.observe('alpha', h.row('working', { labels }))
-    await h.monitor.observe('alpha', h.row('waiting', { labels }))
+    await h.monitor.observe('alpha', h.row('working', agentRow))
+    await h.monitor.observe('alpha', h.row('waiting', agentRow))
     expect(nudges(q)).toEqual([])
     expect(h.prepared).toEqual([])
     expect(h.errors).toEqual([])
+    assertNoLeak([h.prepared, h.errors, readQueue(dir)])
   })
 
-  test.each(['claude', 'codex'] as const)('%s: working → waiting queues exactly one normal injected reminder for each delivered Slack message', async agent => {
+  test.each([...agents])('%s: working → waiting queues exactly one normal injected reminder for each delivered Slack message', async agent => {
     const q = await open(), h = harness(q)
-    // The Claude launch permission marker has no role in Codex's own policy.
-    const agentRow = { agent, ...(agent === 'codex' ? { labels: {} } : {}) }
+    const agentRow = { agent } as Partial<GetResult>
+    const expectedAgent = agent === 'claude' || agent === 'codex' ? agent : undefined
+    observeRunningAgentRow('alpha', h.row('working', agentRow))
+    expect(runningAgentOf('alpha')).toBe(expectedAgent)
     const first = await send(q)
     await h.monitor.observe('alpha', h.row('waiting', agentRow))
     expect(nudges(q)).toEqual([])
@@ -304,6 +311,9 @@ describe('AD row reply reminders', () => {
     await h.monitor.observe('alpha', h.row('waiting', agentRow))
     expect(nudges(q).map(item => item.accepted.reminder_for)).toEqual([first, second])
     expect(nudges(q, 'beta')).toEqual([])
+    expect(runningAgentOf('alpha')).toBe(expectedAgent)
+    expect(h.reads()).toBe(0)
+    assertNoLeak([h.prepared, h.errors, readQueue(dir)])
   })
 
   test.each(['interject', 'cron'] as const)('%s and a delivered reminder do not create recursive candidates', async source => {

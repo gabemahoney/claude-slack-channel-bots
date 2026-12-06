@@ -5254,11 +5254,8 @@ async function sharedReceiptView(context: EntryContext, key: string, log: string
   readTranscript?: (path: string, logs: string[]) => Promise<string>) {
   const worker = await context.readWorkerEvidence(key)
   const { coveredReceiptPart, coveredPartCompletion } = await import('./stub-submission-audit.ts')
-  const adapters = {
-    parseDeliveryTranscriptRecord: await packageFunction<typeof import('../../../src/delivery-receipt.ts').parseDeliveryTranscriptRecord>(context, 'delivery-receipt.ts', 'parseDeliveryTranscriptRecord'),
-    receiptTextMatches: await packageFunction<typeof import('../../../src/delivery-receipt.ts').receiptTextMatches>(context, 'delivery-receipt.ts', 'receiptTextMatches'),
-  }
-  const { personaTranscripts, receiptTakes, coveredPart, durableCoveredReceipt } = await import('./transcript-receipts.ts')
+  const { packageReceiptAdapters, personaTranscripts, receiptTakes, coveredPart, durableCoveredReceipt } = await import('./transcript-receipts.ts')
+  const adapters = await packageReceiptAdapters(path => context.importPackageModule(path))
   const logs = sharedLogPaths(log).flatMap(path => sharedLines(path))
   const paths = [...new Set(rows.flatMap(r => r.kind === 'sent' && !('unknown_outcome' in r) && r.transcript_path ? [r.transcript_path] : []))]
   // AD can publish a transcript reference after the attempt. The existing

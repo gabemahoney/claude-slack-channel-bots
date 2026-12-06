@@ -1,4 +1,5 @@
 /** Synthetic controls for real-scenario accounting; no native agent or credentials. */
+import { CLAUDE_PROFILE } from '../src/agent-profiles.ts'
 import { afterEach, expect, test } from 'bun:test'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
@@ -8,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createDeliveryQueue, QUEUE_KEY_KEEP_MS, type AcceptedInput, type QueueItem } from '../src/delivery-queue.ts'
 import { createDeliveryPreparation } from '../src/delivery-intake.ts'
-import { parseDeliveryTranscriptRecord, receiptTextMatches } from '../src/delivery-receipt.ts'
+import { receiptTextMatches } from '../src/delivery-receipt.ts'
 import { buildTagParts } from '../src/tag-wrapper.ts'
 import { createReplyReminders, REPLY_REMINDER_TEXT } from '../src/reply-reminder.ts'
 import { NOT_NOW_RETRY_MS } from '../src/delivery-constants.ts'
@@ -23,9 +24,37 @@ import { eligibleChannels, populationChannels, SR8_POPULATION_CHANNEL_COUNT } fr
 import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
 import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { promptEntry } from './test-helpers/working-row-panes.ts'
-import { auditReceipts, captureReceiptJournal, deliveryFailureEvidence, jsonLines, readTranscripts, receiptJournal, receiptProgress, reportUsage, threadLatency, threadSampleIntervals, THREAD_N2_MIN_SAMPLES, THREAD_N2_TYPING_MS, THREAD_N2_DELIVERY_MS, workloadItem, workloadItems, type ShimSend, type ThreadLatencyOptions } from './integration/fixtures/transcript-receipts.ts'
+import { packageReceiptAdapters, profileReceiptAdapters, auditReceipts, captureReceiptJournal, deliveryFailureEvidence, jsonLines, readTranscripts, receiptJournal, receiptProgress, reportUsage, threadLatency, threadSampleIntervals, THREAD_N2_MIN_SAMPLES, THREAD_N2_TYPING_MS, THREAD_N2_DELIVERY_MS, workloadItem, workloadItems, type ShimSend, type ThreadLatencyOptions } from './integration/fixtures/transcript-receipts.ts'
 import { ADMISSION_ROW_MAX_REQUESTS, checkAc76Admission, connectionVersion, projectAdmissionRow, type AdmissionAdapters, type AdmissionOptions } from './integration/fixtures/ac76-admission.ts'
 import { runFixture, runRealSlice, runTest33Slice, SITE_SLICES, type RealSlice, type Site, type Test33Leg, type Test33Result } from './test-helpers/test33-receipt-boundary.ts'
+
+test('package receipt adapter loads the current profile parser and exact matcher', async () => {
+  const modules: string[] = []
+  const adapters = await packageReceiptAdapters(async path => {
+    modules.push(path)
+    return import(new URL('../src/' + path, import.meta.url).pathname)
+  })
+  expect(modules).toEqual(['delivery-receipt.ts', 'agent-profiles.ts'])
+  expect(adapters.receiptTextMatches).toBe(receiptTextMatches)
+  const record = promptEntry('exact input')
+  expect(adapters.parseDeliveryTranscriptRecord('claude', record)).toEqual(CLAUDE_PROFILE.deliveryTranscript.parseRecord(record))
+  expect(adapters.parseDeliveryTranscriptRecord('claude', { ...record, origin: { kind: 'agent' } })).toEqual({ kind: 'other' })
+  expect(adapters.receiptTextMatches('exact input', 'exact input ')).toBe(false)
+})
+
+test.each(['missing profile', 'missing parser', 'nonfunction parser', 'missing matcher', 'nonfunction matcher', 'failed module'])(
+  'package receipt adapter fails closed on %s', async mode => {
+    const load = async (path: string) => {
+      if (path === 'delivery-receipt.ts') return { receiptTextMatches: mode === 'missing matcher' ? undefined : mode === 'nonfunction matcher' ? true : receiptTextMatches }
+      if (mode === 'failed module') throw new Error('package module failed')
+      return { CLAUDE_PROFILE: mode === 'missing profile' ? undefined : {
+        deliveryTranscript: { parseRecord: mode === 'nonfunction parser' ? true : undefined },
+      } }
+    }
+    await expect(packageReceiptAdapters(load)).rejects.toThrow(mode === 'failed module' ? 'package module failed'
+      : mode.includes('matcher') ? 'Package receipt matcher is unavailable' : 'Package receipt profile parser is unavailable')
+  },
+)
 
 const coveredProofContracts = { refusalRetryMs: NOT_NOW_RETRY_MS,
   postedBlockedNotice: (persona: {key:string;name:string}) => formatPersonaNotice(persona,buildCoveredDeliveryBlockedNotice(persona)) }
@@ -413,7 +442,7 @@ async function fixture(seed = true, projects = false, sessionId = 'session') {
   mkdirSync(transcriptDir, { recursive: true })
   const transcript = join(transcriptDir, `${sessionId}.jsonl`), shimLog = join(stateDir, 'shim.log'), journal = join(stateDir, 'queue/alpha.jsonl')
   const takes: object[] = [], calls: string[] = [], lines: string[] = []
-  const adapters = { parseDeliveryTranscriptRecord, receiptTextMatches }
+  const adapters = profileReceiptAdapters(CLAUDE_PROFILE.deliveryTranscript, receiptTextMatches)
   const persona = makeMultiPersonaConfig([{ name: 'alpha' }], stateDir).personas[0]!
   async function complete(item: QueueItem, plan: Plan = 'plain') {
     const a = item.accepted, seq = a.seq, text = `<channel seq="${seq}">${a.text}</channel>`
@@ -1902,7 +1931,7 @@ test.each(['readable row', 'row over 1 MB', 'endless row', 'failed read'] as con
 async function downgradeReceiptFixture(kind: 'memory' | 'post' | 'released', tidy = true, expired = false) {
   const stateDir = mkdtempSync(join(tmpdir(), 'downgrade-receipts-')), key = 'downgrade'
   const path = join(stateDir, 'queue', key + '.jsonl'), historyPath = join(stateDir, 'receipt-history', key + '.jsonl')
-  const transcript = join(stateDir, 'session.jsonl'), adapters = { parseDeliveryTranscriptRecord, receiptTextMatches }
+  const transcript = join(stateDir, 'session.jsonl'), adapters = profileReceiptAdapters(CLAUDE_PROFILE.deliveryTranscript, receiptTextMatches)
   let at = 1_795_700_000_000, eligible = true, nextTs = 1
   const now = () => ++at
   const queues: ReturnType<typeof createDeliveryQueue>[] = [], preparations: ReturnType<typeof createDeliveryPreparation>[] = []
@@ -2769,7 +2798,7 @@ async function replacementReceiptFixture(replacement = true, followers = false, 
   let transcript = join(root, `${replacement ? 'session-new' : session}.jsonl`)
   const takes: any[] = [], lines: string[] = [], calls: { at: number; words: string[]; pid: string; ppid: string }[] = []
   const faults: typeof calls = []
-  const adapters = { parseDeliveryTranscriptRecord, receiptTextMatches }
+  const adapters = profileReceiptAdapters(CLAUDE_PROFILE.deliveryTranscript, receiptTextMatches)
   const row = () => cannedGetResult({ instance_id: 'cscb_alpha', session_id: session, busy_send: 'covered', state: 'waiting' })
   const makeAdapter = () => createCoveredDelivery({ queue, now: () => now, log() {} })
   adapter = makeAdapter()

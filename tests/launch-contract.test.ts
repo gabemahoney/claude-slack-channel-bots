@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto'
 import { parse } from 'smol-toml'
 import * as adSettings from '../src/ad-settings.ts'
 import { CLAUDE_PROFILE, CODEX_PROFILE, type SupportedAgent } from '../src/agent-profiles.ts'
+import { _resetRunningAgents, runningAgentOf } from '../src/running-agent.ts'
 import { REUSE_SWITCH_HISTORY_CLAUSE, switchDroppedArgsLine } from '../src/session-manager.ts'
 import { agentSwitchFreshStartLine } from '../src/live-row-sequence.ts'
 import { renderPersonaRef } from '../src/persona-identity.ts'
@@ -50,6 +51,8 @@ import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
 useImmediateTypingLifecycle()
 const runs: RecoveryHarness[] = []
+beforeEach(_resetRunningAgents)
+afterEach(_resetRunningAgents)
 afterEach(() => { setSystemPromptPreparer(undefined); for (const h of runs.splice(0)) { try { assertNoLeak(h.captured()) } finally { h.cleanup() } } })
 function build(options: RecoveryHarnessOptions = {}) { const h = makeRecoveryHarness({ harnessNow: true, ...options }); runs.push(h); return h }
 function buildWith(personas: PersonaSpec[], options: RecoveryHarnessOptions = {}) { const h = makeRecoveryHarness({ ...options, personas }); runs.push(h); return h }
@@ -546,15 +549,18 @@ describe('Codex actual launch contracts', () => {
       let paused = false
       h.script({ binaryVersion: COVERED_AD_VERSION, pauseFn: () => { paused = true; return {} } })
       const log: string[] = [], notices: unknown[] = []
+      const launches: Array<{ persona: import('../src/config.ts').Persona; verb: string; runningAgent?: SupportedAgent }> = []
       try {
         expect(await runEnabledReconnectBranch({ key: p, row: waiting, life, client: h.stub.client,
           readRow: async () => paused ? { ...waiting, state: LIVENESS_DEAD_ROW_ENDED } : waiting,
-          log, notices, persona, config: h.config })).toEqual({ outcome: 'ok' })
+          log, notices, persona, config: h.config, launches })).toEqual({ outcome: 'ok' })
+        expect(launches).toEqual([{ persona, verb: 'resume', runningAgent: CODEX_PROFILE.agent }])
         assertNoLeak({ log, notices })
       } finally { await life.stop() }
     }
     await h.settle()
     expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p) }])
+    if (route !== 'covered reconnect') expect(runningAgentOf(p)).toBe(route === 'forced' ? undefined : CODEX_PROFILE.agent)
     expect(h.stub.calls.spawnCalls[0]).toEqual(saved)
     expect(saved.agent_args).toContain('--disable=default_mode_request_user_input')
     expect(saved.agent_args).not.toContain('--config=tools.experimental_request_user_input.enabled=false')

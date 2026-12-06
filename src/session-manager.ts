@@ -6,9 +6,15 @@ import {
   agentProfileFor,
   compareRowAgent,
   sameRowAgentComparison,
+  supportedRowAgentOf,
   type RowAgentComparison,
   type SupportedPersonaAgentFields,
 } from './agent-profiles.ts'
+import {
+  beginRunningAgentRead, invalidateRunningAgentReads, observeRunningAgentRow,
+  recordRunningAgentLaunch, forgetRunningAgent, runningAgentProfileOf,
+  watchRunningAgentRows, _resetRunningAgents, type RunningAgent, type RunningAgentRowObservation,
+} from './running-agent.ts'
 import type { AdInputHoldReading, AdInputHoldStore } from './ad-input-holds.ts'
 import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldClearedLine } from './ad-input-notices.ts'
 /**
@@ -2064,7 +2070,7 @@ let personaEligibilityQuery: ((key: string) => boolean) | undefined
 /** Current applied eligibility; distinct from configured identity and AD state. */
 export function setPersonaEligibilityQuery(query: ((key: string) => boolean) | undefined): void {
   personaEligibilityQuery = query
-  setOutageEligibilityQuery(query)
+  setOutageEligibilityQuery(query, key => !deliveryLifecycle || deliveryLifecycle.active(key))
 }
 function personaEligibleNow(key: string): boolean {
   try { return personaEligibilityQuery?.(key) ?? true } catch { return false }
@@ -3063,7 +3069,12 @@ function holdSubmissionInput(key: string, facts: SubmissionUnconfirmedFacts): Re
   return { outcome: 'input-unconfirmed', facts }
 }
 
-export function setDeliveryLifecycle(value: DeliveryLifecycle | undefined): void { deliveryLifecycle = value; standaloneReconnectInputs.clear(); if (!value) submissionHolds.clear() }
+export function setDeliveryLifecycle(value: DeliveryLifecycle | undefined): void {
+  deliveryLifecycle = value
+  setOutageEligibilityQuery(personaEligibilityQuery, key => !deliveryLifecycle || deliveryLifecycle.active(key))
+  standaloneReconnectInputs.clear()
+  if (!value) { submissionHolds.clear(); _resetRunningAgents() }
+}
 
 /** Delivery reads retain row/pane classification without opening a recovery episode. */
 export async function handleDeliveryReadError(key: string, error: unknown, verb: 'get' | 'read-pane'): Promise<void> {
@@ -3119,12 +3130,19 @@ export function recoverDeliveryGone(key: string, row: GetResult): boolean {
 export async function readPersonaOwnRow(key: string, at: OwnRowReadSite): Promise<OwnRowRead> {
   if (!at.oldLife && !personaEligibleNow(key)) return { kind: OWN_ROW_READ_SKIPPED }
   const launchWindow = launchCallWindowOf(key)
+  const runningAgentRead = beginRunningAgentRead(key)
   const inputHoldBeforeRead = submissionInputServices?.holds.get(key)
   let row: GetResult
   try {
     row = await withOutageDetection(key, undefined, 'get', (client) =>
       client.get({ instance_id: personaInstanceId(key) }),
-      at.oldLife ? { oldLife: true, armsNothing: { personaConfigured: () => !isKnownUnapplied(key) } } : undefined,
+      {
+        ...(at.oldLife ? { oldLife: true as const, armsNothing: { personaConfigured: () => !isKnownUnapplied(key) } } : {}),
+        runningAgentReadGoes: () => {
+          try { return runningAgentRead.current() && (at.actGoes?.() ?? true) && (!deliveryLifecycle || deliveryLifecycle.active(key)) }
+          catch { return false }
+        },
+      },
     )
   } catch (err) {
     if (!at.oldLife && (err instanceof PersonaEligibilityChanged || !personaEligibleNow(key))) return { kind: OWN_ROW_READ_SKIPPED }
@@ -3136,6 +3154,7 @@ export async function readPersonaOwnRow(key: string, at: OwnRowReadSite): Promis
       return isAdErrorInstance(err, ErrSpawnNotFound) ? { kind: OWN_ROW_READ_ABSENT } : { kind: OWN_ROW_READ_REFUSED, error: err }
     }
     if (isAdErrorInstance(err, ErrSpawnNotFound)) {
+      if (runningAgentRead.current()) forgetRunningAgent(key)
       if (deliveryLifecycle?.active(key)) deliveryLifecycle.observeRow(key, { state: 'missing' })
       // the row is gone; the kill-failure episode ends.
       endKillFailureEpisodeOnRead(key, { thrown: err })
@@ -3154,6 +3173,8 @@ export async function readPersonaOwnRow(key: string, at: OwnRowReadSite): Promis
     }
     if (latchOnUnusableNameRead(key, err, at)) return { kind: OWN_ROW_READ_LATCHED }
     return { kind: OWN_ROW_READ_REFUSED, error: err }
+  } finally {
+    runningAgentRead.finish()
   }
   if (!at.oldLife && !personaEligibleNow(key)) return { kind: OWN_ROW_READ_SKIPPED }
   // a row that settles after the caller stopped is not acted on.
@@ -4205,7 +4226,7 @@ export async function reconnectMcpWithCause(
           if (step.kind === COVERED_RESUME_REPLACEMENT) replacement = step
           if (step.kind !== COVERED_RESUME_RESUMED) return step.kind
           resumedRowAgent = step.rowAgent
-          await launchCallWithWindow(persona, 'resume', client => client.resume({ instance_id: personaInstanceId(key) }))
+          await launchCallWithWindow(persona, 'resume', client => client.resume({ instance_id: personaInstanceId(key) }), supportedRowAgentOf(finished.agent))
           return COVERED_RESUME_RESUMED
         },
         log: reason => console.error(`[slack] reconnect persona=${key}: ${reason}`),
@@ -5140,12 +5161,16 @@ async function reconcileMissingSweep(
 /** AD owns provisional transcript discovery. Share the existing sweep and
  * its refusal/latch handling; the delivery engine reads its own row next. */
 export async function refreshDeliveryTranscript(key: string): Promise<boolean> {
-  const canRead = () => (!deliveryLifecycle || deliveryLifecycle.active(key)) && !personaLatchedNow(key)
-  if (!canRead()) return false
-  const answer = await reconcileMissingSweep(key, 'delivery-transcript', keyRef(key), {
-    nextStepGetKey: key, postRunGetsGo: canRead,
-  })
-  return typeof answer === 'object' && answer !== null && canRead()
+  const read = beginRunningAgentRead(key)
+  const canRead = () => read.current() && runningAgentProfileOf(key)?.deliveryTranscript.canRefresh === true &&
+    (!deliveryLifecycle || deliveryLifecycle.active(key)) && !personaLatchedNow(key)
+  try {
+    if (!canRead()) return false
+    const answer = await reconcileMissingSweep(key, 'delivery-transcript', keyRef(key), {
+      nextStepGetKey: key, postRunGetsGo: canRead,
+    })
+    return typeof answer === 'object' && answer !== null && canRead()
+  } finally { read.finish() }
 }
 
 /**
@@ -9685,6 +9710,7 @@ async function resumeOrFreshSpawn(
     isStartup,
     ref,
     lastRead,
+    runningAgent: supportedRowAgentOf(compared.agent),
     config,
     head: LADDER_LOG_HEAD,
     marksDirectoryCounted: false,
@@ -9847,6 +9873,8 @@ function deferForUnresolvedConfigDir(persona: Persona, ref: string): SpawnPerson
 /** What a `resume` site gives the one `resume` outcome handler (`resumeAtSite`). */
 interface ResumeSite<R> {
   readonly persona: Persona
+  /** The exact deciding row; the no-read diagnostic seam supplies undefined. */
+  readonly runningAgent: RunningAgent
   /** Whether the launch is part of the start pass (startup-errors entries are written only then). */
   readonly isStartup: boolean
   readonly ref: string
@@ -9896,6 +9924,7 @@ async function resumeAtSite<R>(site: ResumeSite<R>): Promise<SpawnPersonaResult 
   try {
     const launched: ResumeResult = await launchPrepared(persona, ref, 'resume', (client) =>
       client.resume({ instance_id: personaInstanceId(key) }),
+      site.runningAgent,
     )
     console.error(`${head} resumed ${ref}`)
     // a latch re-check's retry that was not refused clears the
@@ -12003,8 +12032,9 @@ function launchPrepared<T>(
   _ref: string,
   verb: 'spawn' | 'resume',
   call: (client: Client) => Promise<T>,
+  runningAgent: RunningAgent,
 ): Promise<T> {
-  return launchCallWithWindow(persona, verb, call)
+  return launchCallWithWindow(persona, verb, call, runningAgent)
 }
 
 // ---------------------------------------------------------------------------
@@ -12057,6 +12087,7 @@ export function launchCallWindowOf(key: string): LaunchCallWindowRecord | undefi
  * flight has settled). Silent; never throws.
  */
 export function forgetLaunchCalls(key: string): void {
+  forgetRunningAgent(key)
   launchCallWindows.delete(key)
   thisLaunchRows.delete(key)
   notInteractiveLaunches.delete(key)
@@ -12160,6 +12191,27 @@ export function isCscbOwnLaunch(key: string, launchStart: unknown): boolean {
   }
 }
 
+/** Compare only AD provenance; no observation counter or local life identity. */
+function runningAgentRowOrder(row: RunningAgentRowObservation, before: RunningAgentRowObservation): number | undefined {
+  const created = parseLaunchStart(row.started_at), beforeCreated = parseLaunchStart(before.started_at)
+  const launched = parseLaunchStart(row.launch_started_at), beforeLaunched = parseLaunchStart(before.launch_started_at)
+  if (created !== undefined && beforeCreated !== undefined && created !== beforeCreated) return created - beforeCreated
+  if (launched !== undefined && beforeLaunched !== undefined && launched !== beforeLaunched) return launched - beforeLaunched
+  if (row.session_id === before.session_id && created === beforeCreated && launched === beforeLaunched) return 0
+  return undefined
+}
+
+function runningAgentRowFollows(row: RunningAgentRowObservation, before: RunningAgentRowObservation | undefined, callStartMs: number): boolean {
+  if (before && row.instance_id !== before.instance_id) return false
+  // The cache may predate intervening resumes. Newer than that cache is not
+  // enough: replacement evidence must be strictly after this call's boundary.
+  // Equality at the clocks' millisecond resolution cannot order a row.
+  const observedStart = parseLaunchStart(row.launch_started_at) ?? parseLaunchStart(row.started_at)
+  if (observedStart === undefined || observedStart <= callStartMs) return false
+  const order = before && runningAgentRowOrder(row, before)
+  return order === undefined || order > 0
+}
+
 /**
  * One launch call of `persona` (`client.spawn`, plain or reuse, or
  * `client.resume`, declared as `verb`), made with that `Persona`, the one its
@@ -12198,6 +12250,7 @@ async function launchCallWithWindow<T>(
   persona: Persona,
   verb: 'spawn' | 'resume',
   call: (client: Client, preparation: LaunchPromptPreparation, folder?: ConfigDirCheckResult) => Promise<T>,
+  resumeAgent?: RunningAgent,
 ): Promise<T> {
   const { key } = persona
   if (!isSupportedPersona(persona) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
@@ -12223,11 +12276,41 @@ async function launchCallWithWindow<T>(
   thisLaunchRows.delete(key)
   ownLaunches.delete(key)
   const started: LaunchCallWindowRecord = { verb, startMs: _now() }
+  const launchedAgent = verb === 'spawn' ? persona.agent : resumeAgent
   launchCallWindows.set(key, started)
+  invalidateRunningAgentReads(key)
+  let observedDuringCall: RunningAgentRowObservation | undefined
+  let unorderableAgentEvidence = false
+  const stopObserving = watchRunningAgentRows(key, (row, predecessor) => {
+    if (!runningAgentRowFollows(row, predecessor, started.startMs)) {
+      // Equal-time provenance cannot distinguish an unseen predecessor from
+      // a replacement. Retain uncertainty when its identity conflicts.
+      const observedStart = parseLaunchStart(row.launch_started_at) ?? parseLaunchStart(row.started_at)
+      if (observedStart === started.startMs &&
+        (!predecessor || runningAgentRowOrder(row, predecessor) !== 0) &&
+        (launchedAgent === undefined || compareRowAgent(row.agent, launchedAgent).kind !== ROW_AGENT_MATCH)) {
+        unorderableAgentEvidence = true
+      }
+      return
+    }
+    // A repeated reading of the replacement can refine its Agent (including
+    // unknown); an older launch cannot displace newer evidence already seen.
+    if (!observedDuringCall || (runningAgentRowOrder(row, observedDuringCall) ?? 0) >= 0) observedDuringCall = row
+  })
+  const mayPublish = () => launchCallWindows.get(key) === started &&
+    (!deliveryLifecycle || deliveryLifecycle.active(key)) && personaEligibleNow(key)
+  const publishRunningAgent = (agent: RunningAgent): void => {
+    if (!mayPublish()) return
+    if (observedDuringCall) {
+      invalidateRunningAgentReads(key)
+      observeRunningAgentRow(key, observedDuringCall)
+    } else recordRunningAgentLaunch(key, unorderableAgentEvidence ? undefined : agent)
+  }
   let result: T
   try {
     result = await withSpawnDetection(key, persona.working_directory, verb, client => call(client, promptWarnings, folder))
   } catch (err) {
+    if (observedDuringCall || !isAdErrorInstance(err, ErrInstanceIdCollision)) publishRunningAgent(undefined)
     tellForcedLaunchObserver(key, { threw: true, error: err })
     if (isLaunchTimeoutError(err, verb)) {
       logPromptWarnings()
@@ -12235,8 +12318,12 @@ async function launchCallWithWindow<T>(
     }
     if (isAdErrorInstance(err, ErrInstanceIdCollision)) restoreLaunchRecords(key, started, keptThisLaunchRow, keptOwnLaunch)
     throw err
+  } finally {
+    stopObserving()
   }
   if (!personaEligibleNow(key)) throw new PersonaEligibilityChanged()
+  if (launchCallWindows.get(key) === started) invalidateRunningAgentReads(key)
+  publishRunningAgent(launchedAgent)
   tellForcedLaunchObserver(key, { threw: false })
   logPromptWarnings()
   endLaunchCallRecorded(persona, started, LAUNCH_CALL_END_RETURNED)
@@ -12373,6 +12460,7 @@ const inFlightLaunches = new Map<string, Promise<SpawnPersonaResult>>()
 
 
 export function _resetInFlightLaunches(): void {
+  _resetRunningAgents()
   inFlightLaunches.clear()
   tagUpgradeCandidates.clear()
   tagUpgradeReads.clear()
@@ -13975,6 +14063,8 @@ export function oldLifeWaitTeardownLine(key: string, instanceId: string, others:
 
 /** What the sequence-launch entry is asked for. */
 export interface LiveRowSequenceLaunchRequest {
+  /** Validated Agent from the final row that decided this resume. */
+  readonly runningAgent?: RunningAgent
   /** Step 6's launch kind (`decideLiveRowLaunchKind`, `src/live-row-sequence.ts`). */
   readonly kind: LiveRowSequenceLaunchKind
   /** The row state the sequence last read (`ended`, `missing` or no row): the state a latch records. */
@@ -14203,6 +14293,7 @@ async function sequenceLaunchCall(
   // `countedClass` here; any other failure is not counted.
   return resumeAtSite<LiveRowSequenceLaunchEntryResult>({
     persona,
+    runningAgent: request.runningAgent,
     isStartup: false,
     ref,
     lastRead: request.lastRead,
@@ -14456,6 +14547,7 @@ export function buildLiveRowSequenceDeps(input: LiveRowSequenceDepsInput): LiveR
         stop,
         retiredAtStart,
         belowCapAtStart,
+        runningAgent: supportedRowAgentOf(finalRow?.agent),
         ...(finalRow === undefined ? {} : { rowAgent: compareRowAgent(finalRow.agent, found.persona.agent).kind }),
       })
       return result.action === LIVE_ROW_OUTCOME_NOT_LAUNCHED
@@ -16607,13 +16699,16 @@ async function readStartSweepRows(pass: SweepPass, listed: readonly SweepLightRo
 /** One required Full Row read; absence is uncertainty, never authorization to kill a persona row. */
 async function readStartSweepRow(pass: SweepPass, row: SweepRow): Promise<SweepRow> {
   if (sweepStopped(pass)) return row
+  const ownKey = ownRowKeyOfRowId(row.instance_id)
+  const read = ownKey === undefined ? undefined : beginRunningAgentRead(ownKey)
   let result: SweepRow
   let reason: string
   try {
     const full = await pass.client.get({ instance_id: row.instance_id })
     if (sweepStopped(pass)) return row
+    if (ownKey !== undefined && read?.current()) observeRunningAgentRow(ownKey, full)
     result = {
-      ...row, state: full.state, cwd: full.cwd, tmux_session_name: full.tmux_session_name,
+      ...row, agent: full.agent, state: full.state, cwd: full.cwd, tmux_session_name: full.tmux_session_name,
       launch_started_at: full.launch_started_at, liveness_note: full.liveness_note, fullRowRead: 'ready',
     }
     if (typeof full.cwd === 'string' && full.cwd !== '') return result
@@ -16621,8 +16716,11 @@ async function readStartSweepRow(pass: SweepPass, row: SweepRow): Promise<SweepR
   } catch (err) {
     if (sweepStopped(pass)) return row
     const gone = isAdErrorInstance(err, ErrSpawnNotFound)
+    if (gone && ownKey !== undefined && read?.current()) forgetRunningAgent(ownKey)
     result = { ...row, fullRowRead: gone ? 'gone' : 'failed' }
     reason = gone ? 'get found no row (it vanished since list)' : `get failed: ${describeAdFailureForLog(err)}`
+  } finally {
+    read?.finish()
   }
   const entry = startSweepReadFailedLine(row.instance_id, reason)
   console.error(`${SWEEP_LOG_PREFIX}: ${redactSlackLogText(entry)}`)
@@ -16902,11 +17000,23 @@ export async function reconcileOrphans(
   }
 
   const client = getClient()
+  const listedReads = new Map(personaConfig.personas.map(persona => [persona.key, beginRunningAgentRead(persona.key)]))
   let listed: SweepLightRow[]
   try {
     // the service label only, so every row in every state is listed.
     const r = await client.list({ label: [SERVICE_LABEL] })
     listed = r.spawns
+    let observe = false
+    try { observe = !isShuttingDown() } catch { /* a stopped sweep publishes nothing */ }
+    if (observe) {
+      for (const row of listed) {
+        const ownKey = ownRowKeyOfRowId(row.instance_id)
+        if (ownKey !== undefined && (listedReads.get(ownKey)?.current() ?? true)) {
+          // A Light Row contributes identity, never legacy Full Row provenance.
+          observeRunningAgentRow(ownKey, { instance_id: row.instance_id, agent: row.agent })
+        }
+      }
+    }
   } catch (err) {
     const e = err instanceof AgentDirectorError ? err : new AgentDirectorError('list', 'UnknownError', String(err))
     recordStartupError(
@@ -16914,6 +17024,8 @@ export async function reconcileOrphans(
       `failed to list spawns for orphan reconciliation: ${describeAgentDirectorFailure(e)}`,
     )
     return emptySweepResult()
+  } finally {
+    for (const read of listedReads.values()) read.finish()
   }
 
   const pass: SweepPass = {
@@ -18757,6 +18869,7 @@ async function latchRecheckLaunchCall(
     isStartup: false,
     ref,
     lastRead,
+    runningAgent: provenance.kind === OWN_ROW_READ_ROW ? supportedRowAgentOf(provenance.row.agent) : undefined,
     config,
     head: LATCH_RECHECK_RESUME_HEAD,
     marksDirectoryCounted: true,
@@ -19752,6 +19865,7 @@ export function _forceResumeForPersona(persona: Persona, config: PersonaConfig):
       isStartup: false,
       ref,
       lastRead: NOTHING_READ,
+      runningAgent: undefined,
       config,
       head: FORCED_LAUNCH_LOG_PREFIX,
       marksDirectoryCounted: true,

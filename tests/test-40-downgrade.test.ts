@@ -1,5 +1,6 @@
 /** Test 40's extracted shell helpers over real seals/queues and synthetic receipts.
  * No integration script, old release, native agent or live state is started. */
+import { CLAUDE_PROFILE } from '../src/agent-profiles.ts'
 import { afterEach, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -10,8 +11,8 @@ import { createThreadMemorySeal } from '../src/thread-memory-seal.ts'
 import { buildThreadMemoryChangedWhileStoppedLine, buildThreadMemoryChangedWhileStoppedNotice, createThreadMemoryReporting } from '../src/thread-memory-reports.ts'
 import { createPersonaEpisodes } from '../src/persona-episodes.ts'
 import { renderPersonaRef } from '../src/persona-identity.ts'
-import { parseDeliveryTranscriptRecord, receiptTextMatches } from '../src/delivery-receipt.ts'
-import { captureReceiptJournal, jsonLines, receiptJournal, reportUsage } from './integration/fixtures/transcript-receipts.ts'
+import { receiptTextMatches } from '../src/delivery-receipt.ts'
+import { profileReceiptAdapters, captureReceiptJournal, jsonLines, receiptJournal, reportUsage } from './integration/fixtures/transcript-receipts.ts'
 import { deliveredRecord, fixedRecord, heldSlackInput, memoryHold, postHold, seedQueue, slackInput, withdrawnRecord } from './test-helpers/delivery-queue.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
@@ -160,7 +161,7 @@ test('paired pre-tidy restore discards the later withdrawal but retains all earl
   for (const kind of ['fixed', 'delivered']) expect(restored.filter(r => r.kind === kind).map(r => r.seq)).toEqual([1, 2, 3, 4])
   expect(restored.some(r => r.kind === 'hold-withdrawn' || r.seq === 5)).toBe(false)
   expect(readFileSync(h.savedHistory)).toEqual(readFileSync(h.history).subarray(0, readFileSync(h.savedHistory).length))
-  const adapters = { parseDeliveryTranscriptRecord, receiptTextMatches }
+  const adapters = profileReceiptAdapters(CLAUDE_PROFILE.deliveryTranscript, receiptTextMatches)
   expect(reportUsage(h.state, [], adapters).duplicates).toBe(0)
   // A genuine contradiction in one history must still fail both consumers.
   appendFileSync(h.history, JSON.stringify(withdrawnRecord(4, now())) + '\n')

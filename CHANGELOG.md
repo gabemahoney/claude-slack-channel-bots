@@ -37,6 +37,7 @@ The preparation bridge made `agent` optional and accepted only exact `"claude"`.
 
 ### Fixed
 
+- Running sessions keep using their actual Agent's receipt rules through a pending Agent switch and server restart. Codex delivery confirmation uses agent-director's `jsonl_path`, including references published after sending, without searching for or rebuilding a transcript path.
 - Configuration-driven replacement now rechecks a row that agent-director reports as live after a recovery check, including Claude Agent Folder and `model`/`effort` changes, before deciding whether to replace it. Bot MCP URL replacement uses the same safeguard.
 - A launch wait with conflicting row readings, or readings whose order cannot be determined, now skips that launch. A later ordinary check retries without resuming or replacing from the conflicting evidence.
 - Covered reconnect now recognizes `exit_uncertain`, samples repeated pause refusals in `server.log` and raises one notice while keeping queued messages and retrying at up to 60-second spacing, without automatic kill. Disabled attempts count under startup `not reconnected`, without launch success, failure or `retrying`. For the restart remedy, use `clean_restart <bot>`; at `session_restart_delay: 0`, use `clean_restart --server` (server and all bots), since named restart stops nothing. See [causes, cadence and recovery](skills/debug-slack-channel-bots/SKILL.md#repeated-conditional-pause-refusals) (b.1w4).

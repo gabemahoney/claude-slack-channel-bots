@@ -4,6 +4,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { SendKeysParams } from 'agent-director'
+import { isSupportedPersona, type ConfiguredPersona } from '../../src/config.ts'
+import { _resetRunningAgents } from '../../src/running-agent.ts'
 import { createDeliveryEngines, createDeliveryLifecycle, DELIVERY_ROW_POLL_MS, type DeliveryEngineDeps, type DeliveryEngines, type DeliveryEngineEvent } from '../../src/delivery-engine.ts'
 import { createDeliveryPreparation, type DeliveryPreparationDeps } from '../../src/delivery-intake.ts'
 import type { AcceptedInput, DeliveryQueue, DeliveryQueueOptions, QueueRecord } from '../../src/delivery-queue.ts'
@@ -12,6 +14,7 @@ import { makeQueue, injectedInput, readQueue } from './delivery-queue.ts'
 import { durableIo } from './durable-io.ts'
 import { cannedGetResult, makeStubClient, type CannedGetResult } from './agent-director-stub.ts'
 import { appendTranscript, codexPromptEntry, endedTurn, promptEntry, replyEntry, writeTranscript } from './working-row-panes.ts'
+import { makeMultiPersonaConfig } from './persona-config.ts'
 
 export async function makeEngineHarness(options: { onInfo?(key: string, message: string): void; keys?: string[]; constants?: DeliveryEngineDeps['constants']; stateDir?: string; queue?: DeliveryQueue; queueFs?: DeliveryQueueOptions['fs']; configuredAgent?: 'claude' | 'codex'; clientFor?: DeliveryEngineDeps['clientFor']; isUp?: DeliveryEngineDeps['isUp']; isHeld?: DeliveryEngineDeps['isHeld']; onRow?: DeliveryEngineDeps['onRow']; inspectUpgrade?: DeliveryEngineDeps['inspectUpgrade']; refreshTranscript?: DeliveryEngineDeps['refreshTranscript']; onEvent?: DeliveryEngineDeps['onEvent']; onCoveredBlocked?: DeliveryEngineDeps['onCoveredBlocked']
   onSubmissionUnconfirmed?: DeliveryEngineDeps['onSubmissionUnconfirmed']
@@ -20,10 +23,13 @@ export async function makeEngineHarness(options: { onInfo?(key: string, message:
   inputHolds?: DeliveryEngineDeps['inputHolds']
   reconnect?: DeliveryEngineDeps['reconnect']
   clock?: ReturnType<typeof createFakeClock>
+  row?: Partial<CannedGetResult>
+  call?: DeliveryEngineDeps['call']
   scheduleRestart?: DeliveryEngineDeps['scheduleRestart']
   /** Preparation's Slack client and name lookup, withdrawal time, log, persona and part limit; `clientFor` above is the engine's AD client. */
   preparation?: Partial<Pick<DeliveryPreparationDeps, 'clientFor' | 'resolveUserName' | 'now' | 'log' | 'persona' | 'tagMaxBytes'>> } = {}) {
   if (options.queue && !options.stateDir) throw new Error('an external queue needs its owned stateDir')
+  _resetRunningAgents()
   const root = options.stateDir ?? mkdtempSync(join(tmpdir(), 'delivery-engine-'))
   const clock = options.clock ?? createFakeClock(), events: DeliveryEngineEvent[] = [], errors: unknown[] = []
   const calls: { key: string; verb: string; at: number; params: unknown }[] = []
@@ -45,7 +51,8 @@ export async function makeEngineHarness(options: { onInfo?(key: string, message:
     const path = join(root, `${key}-session.jsonl`)
     writeTranscript(path, endedTurn())
     const state = {
-      key, path, row: cannedGetResult({ instance_id: `cscb_${key}`, cwd: root, jsonl_path: path, session_id: `${key}-session`, labels: { tag_prompt: '1' } }) as CannedGetResult,
+      configured: makeMultiPersonaConfig([{ name: key, agent: options.configuredAgent ?? 'claude', working_directory: root }], root).personas[0]! as ConfiguredPersona,
+      key, path, row: cannedGetResult({ instance_id: `cscb_${key}`, cwd: root, jsonl_path: path, session_id: `${key}-session`, labels: { tag_prompt: '1' }, ...options.row }) as CannedGetResult,
       box: '', up: true, latched: false, held: false, connected: true, applied: true, restartPending: false,
       running: false, pane: undefined as string | undefined, getError: undefined as Error | undefined, getHook: undefined as (() => void) | undefined, paneError: undefined as Error | undefined,
       autoReceipt: true, lostEnters: 0, retainBox: false,
@@ -82,10 +89,13 @@ export async function makeEngineHarness(options: { onInfo?(key: string, message:
     onReceived: (key, item) => { received.push({ key, seq: item.accepted.seq }) },
   })
   function build() {
-    engines = createDeliveryEngines({ queue, lifecycle, clock, constants: options.constants, receiptReader: options.receiptReader, inputHolds: options.inputHolds,
+    engines = createDeliveryEngines({ queue, lifecycle, clock, constants: options.constants, receiptReader: options.receiptReader, inputHolds: options.inputHolds, call: options.call,
       clientFor: options.clientFor ?? (async key => personas.get(key)!.stub),
       instanceId: key => `cscb_${key}`,
-      persona: key => personas.get(key)?.state.applied ? { cwd: root, agent: options.configuredAgent ?? (personas.get(key)!.state.row.agent === 'codex' ? 'codex' : 'claude') } : undefined,
+      persona: key => {
+        const state = personas.get(key)?.state
+        return state?.applied && isSupportedPersona(state.configured) ? { cwd: state.configured.working_directory } : undefined
+      },
       // Composed controller tests bind the actual persona-up predicate here.
       isUp: options.isUp ?? (key => personas.get(key)?.state.up ?? false), isLatched: key => personas.get(key)?.state.latched ?? false,
       isHeld: options.isHeld ?? (key => personas.get(key)?.state.held ?? false), isConnected: key => personas.get(key)?.state.connected ?? false,
@@ -101,6 +111,9 @@ export async function makeEngineHarness(options: { onInfo?(key: string, message:
     root, clock, queue, get realQueue() { return realQueue }, preparation, calls, events, errors, restarts, order, received,
     get engine() { return engines }, get lifecycle() { return lifecycle },
     p: (key = 'alpha') => personas.get(key)!.state,
+    configureAgent(agent: 'claude' | 'codex', key = 'alpha') {
+      personas.get(key)!.state.configured = makeMultiPersonaConfig([{ name: key, agent, working_directory: root }], root).personas[0]!
+    },
     client: (key = 'alpha') => personas.get(key)!.stub,
     records: (key = 'alpha') => readQueue(root, key),
     failAppend: (kind: QueueRecord['kind'], count = 1) => failures.set(kind, count),
@@ -125,13 +138,14 @@ export async function makeEngineHarness(options: { onInfo?(key: string, message:
     async restartServer() {
       if (options.queue) throw new Error('the caller owns external queue reopen')
       await engines.stop(); await realQueue.stop()
+      _resetRunningAgents()
       realQueue = await makeQueue(root, { now: clock.now, fs: queueIo.fs })
       const append = queue.append
       Object.assign(queue, realQueue, { append })
       lifecycle = createDeliveryLifecycle({ clock }); build()
       for (const key of personas.keys()) engines.wake(key)
     },
-    async cleanup() { await engines.stop(); await preparation.stop(); if (!options.queue) await queue.stop(); if (!options.stateDir) rmSync(root, { recursive: true, force: true }) },
+    async cleanup() { await engines.stop(); _resetRunningAgents(); await preparation.stop(); if (!options.queue) await queue.stop(); if (!options.stateDir) rmSync(root, { recursive: true, force: true }) },
   }
   return h
 }

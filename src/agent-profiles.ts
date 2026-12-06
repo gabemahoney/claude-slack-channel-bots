@@ -25,6 +25,12 @@ export interface LaunchOverrides {
   extraStartLabels: string[]
 }
 
+export interface DeliveryTranscriptRecord {
+  kind: 'take-in' | 'other'
+  text?: string
+  uuid?: string
+}
+
 /** Agent-specific declarations and pure decisions. No I/O or lifecycle state. */
 export interface AgentProfile {
   agent: string
@@ -37,6 +43,11 @@ export interface AgentProfile {
   maintenance: { retiredStopHookCleanup: boolean; memoryReadRule: boolean }
   mcpUrlChangeStartsNewConversation: boolean
   instructionChangesRequireFreshConversation: boolean
+  recoversOwnMcpSession: boolean
+  deliveryTranscript: {
+    parseRecord: (value: unknown) => DeliveryTranscriptRecord
+    canRefresh: boolean
+  }
   agentFolder: {
     settingKey: string
     environmentKey: string
@@ -76,6 +87,8 @@ export const CLAUDE_PROFILE = {
   maintenance: { retiredStopHookCleanup: true, memoryReadRule: true },
   mcpUrlChangeStartsNewConversation: false,
   instructionChangesRequireFreshConversation: false,
+  recoversOwnMcpSession: false,
+  deliveryTranscript: { parseRecord: parseClaudeTranscriptRecord, canRefresh: true },
   agentFolder: {
     settingKey: 'claude_config_dir', environmentKey: 'CLAUDE_CONFIG_DIR', defaultSubdir: '.claude',
     inheritTopLevel: true, pathRule: 'absolute-or-tilde', alwaysSetEnvironment: false,
@@ -103,6 +116,8 @@ export const CODEX_PROFILE = {
   maintenance: { retiredStopHookCleanup: false, memoryReadRule: false },
   mcpUrlChangeStartsNewConversation: true,
   instructionChangesRequireFreshConversation: true,
+  recoversOwnMcpSession: true,
+  deliveryTranscript: { parseRecord: parseCodexTranscriptRecord, canRefresh: false },
   agentFolder: {
     settingKey: 'codex_home', environmentKey: 'CODEX_HOME', defaultSubdir: '.codex',
     inheritTopLevel: false, pathRule: 'absolute-or-tilde', alwaysSetEnvironment: true,
@@ -164,7 +179,7 @@ export function sameAgentDeclaration(before: unknown, after: unknown): boolean {
   return before === after
 }
 
-// --- Row Agent reading and comparison: resume authority, separate from receipt compatibility.
+// --- Row Agent reading and comparison.
 
 /** {@link compareRowAgent}: the row names the configured Agent. */
 export const ROW_AGENT_MATCH = 'match'
@@ -190,6 +205,17 @@ export function readRowAgent(rowAgent: unknown): RowAgentReading {
   return isSupportedAgent(rowAgent)
     ? { identifiable: true, supportedAgent: agentProfileFor(rowAgent).agent }
     : { identifiable: true, supportedAgent: undefined }
+}
+
+/** Running-session identity never falls back to the configured Agent. */
+export function supportedRowAgentOf(value: unknown): SupportedAgent | undefined {
+  const reading = readRowAgent(value)
+  return reading.identifiable ? reading.supportedAgent : undefined
+}
+
+export function agentProfileForRow(value: unknown): AgentProfile | undefined {
+  const agent = supportedRowAgentOf(value)
+  return agent === undefined ? undefined : agentProfileFor(agent)
 }
 
 /**
@@ -234,22 +260,7 @@ export function sameRowAgentComparison(a: RowAgentComparison, b: RowAgentCompari
   return a.kind !== ROW_AGENT_DIFFERENT || b.kind !== ROW_AGENT_DIFFERENT || a.rowAgent === b.rowAgent
 }
 
-// --- Receipt compatibility, separate from the supported profile registry.
-// Existing receipt schemas remain independent of the supported profile registry.
-export type DeliveryAgent = typeof CLAUDE_PROFILE.agent | 'codex'
-
-export function deliveryAgentOf(rowAgent: string): DeliveryAgent {
-  return rowAgent === 'codex' ? 'codex' : CLAUDE_PROFILE.agent
-}
-
-export function canRefreshDeliveryTranscript(rowAgent: string): boolean {
-  return rowAgent === CLAUDE_PROFILE.agent
-}
-
-export function replyReminderPreallowSatisfied(rowAgent: string, preallowed: string | undefined): boolean {
-  return rowAgent !== CLAUDE_PROFILE.agent || preallowed === '1'
-}
-
+// --- Profile-owned receipt schemas.
 const object = (v: unknown): Record<string, any> | undefined => typeof v === 'object' && v !== null && !Array.isArray(v) ? v as Record<string, any> : undefined
 function textBlocks(value: unknown, type: string): string | undefined {
   if (typeof value === 'string') return value
@@ -258,14 +269,17 @@ function textBlocks(value: unknown, type: string): string | undefined {
   return blocks.length ? blocks.map(b => b.text).join('') : undefined
 }
 
-export function parseDeliveryTranscriptRecord(agent: DeliveryAgent, value: unknown): { text?: string; kind: string; uuid?: string } {
+function parseCodexTranscriptRecord(value: unknown): DeliveryTranscriptRecord {
   const e = object(value); if (!e) return { kind: 'other' }
   const uuid = typeof e.uuid === 'string' ? e.uuid : undefined
-  if (agent === 'codex') {
-    const p = object(e.payload)
-    if (e.type === 'response_item' && p?.type === 'message' && p.role === 'user') return { kind: 'take-in', text: textBlocks(p.content, 'input_text'), uuid }
-    return { kind: 'other' }
-  }
+  const p = object(e.payload)
+  if (e.type === 'response_item' && p?.type === 'message' && p.role === 'user') return { kind: 'take-in', text: textBlocks(p.content, 'input_text'), uuid }
+  return { kind: 'other' }
+}
+
+function parseClaudeTranscriptRecord(value: unknown): DeliveryTranscriptRecord {
+  const e = object(value); if (!e) return { kind: 'other' }
+  const uuid = typeof e.uuid === 'string' ? e.uuid : undefined
   if (e.isSidechain === true || (e.origin !== undefined && e.origin?.kind !== 'human')) return { kind: 'other' }
   if (e.type === 'user' && !e.isMeta) return { kind: 'take-in', text: textBlocks(e.message?.content, 'text'), uuid }
   if (e.type === 'attachment' && e.attachment?.type === 'queued_command' && (e.attachment.origin === undefined || e.attachment.origin?.kind === 'human')) return { kind: 'take-in', text: textBlocks(e.attachment.prompt, 'text'), uuid }

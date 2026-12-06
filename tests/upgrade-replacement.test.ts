@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { latchRowStateRead } from '../src/conflict-latch.ts'
 import { createDeliveryAdScope } from '../src/delivery-ad-scope.ts'
-import { DELIVERY_MAX_AD_CALLS_PER_S, RECEIPT_WAIT_MS } from '../src/delivery-engine.ts'
+import { DELIVERY_MAX_AD_CALLS_PER_S, DELIVERY_ROW_POLL_MS, RECEIPT_WAIT_MS } from '../src/delivery-engine.ts'
 import { _buildReconnectSessionAdapter } from '../src/server.ts'
 import { _resetInFlightLaunches, applyDeliveryOwnRowRead, inspectPersonaUpgrade, isTagUpgradePending, reconnectMcpWithCause, setDeliveryLifecycle, setDeliveryPersonaLookup } from '../src/session-manager.ts'
 import { cannedFindMissing, cannedKillResult, cannedResumeResult, cannedSpawnResult, cannedStatusResult, errInstanceIdCollision, errTmuxKillFailed } from './test-helpers/agent-director-stub.ts'
@@ -212,7 +212,7 @@ describe('earlier-release replacement', () => {
     kept(f)
   })
 
-  test('a marked response for another instance still requires fresh own-row upgrade inspection', async () => {
+  test('a marked response for another instance is rejected before the next poll inspects a fresh own row', async () => {
     const f = fleet('working')
     const engine = await deliveryFleet(f)
     const client = engine.client(f.p), get = client.get.bind(client)
@@ -223,9 +223,28 @@ describe('earlier-release replacement', () => {
     }
     await engine.accept('only own provenance counts', f.p)
     await engine.tick(f.p)
-    expect(reads).toBe(2)
+    // A foreign result cannot reach the row observer or upgrade inspector.
+    // It leaves custody with the engine until its next normal poll.
+    expect(reads).toBe(1)
+    expect(isTagUpgradePending(f.p)).toBe(false)
+    expect(engine.keyCalls(f.p)).toEqual([])
+    expect(engine.queue.openCount(f.p)).toBe(1)
+    expect(f.kills()).toBe(0)
+    expect(f.fresh()).toBe(0)
+    // The own markerless row still requires the inspector's independent get:
+    // one rejected foreign response, one own poll, then one fresh inspection.
+    await engine.advance(DELIVERY_ROW_POLL_MS)
+    expect(reads).toBe(3)
+    expect(engine.calls.map(call => [call.verb, call.params])).toEqual([
+      ['get', { instance_id: f.old.instance_id }],
+      ['get', { instance_id: f.old.instance_id }],
+      ['get', { instance_id: f.old.instance_id }],
+    ])
     expect(isTagUpgradePending(f.p)).toBe(true)
     expect(engine.keyCalls(f.p)).toEqual([])
+    expect(engine.queue.openCount(f.p)).toBe(1)
+    expect(f.h.stub.calls.getCalls).toEqual([])
+    expect(engine.errors).toEqual([])
     expect(f.kills()).toBe(0)
     expect(f.fresh()).toBe(0)
     kept(f)

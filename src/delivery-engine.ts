@@ -9,8 +9,9 @@ import { decideEngine, decideGate, firstSendGate, recoveryEnterGate, latestDeliv
 import { submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts, classifyAdError, isAdErrorInstance, classifyWithInvalidFlagsRecheck, type AdCall } from './ad-error-class.ts'
 import { ErrInvalidFlags, ErrSpawnNotFound, ErrSpawnNotInteractive, ErrSendKeysWhileRelayed, ErrRelayFallenBack, ErrDialogMaybeOpen, ErrPaneChanged, ErrSystemInstallDisappeared } from './agent-director-errors.ts'
 import { ENTER_DELAY_MS, RECEIPT_WAIT_MS, RETYPE_BACKOFF_MS, DELIVERY_MAX_AD_CALLS_PER_S, DELIVERY_ROW_POLL_MS } from './delivery-constants.ts'
-import type { DeliveryAgent } from './delivery-receipt.ts'
-import { deliveryAgentOf, canRefreshDeliveryTranscript } from './agent-profiles.ts'
+import { agentProfileForRow } from './agent-profiles.ts'
+import { beginRunningAgentRead, observeRunningAgentRow, forgetRunningAgent } from './running-agent.ts'
+import { personaInstanceId } from './persona-identity.ts'
 import { createCoveredDelivery, isCoveredRow, hasUnresolvedCoveredCustody, type CoveredClient } from './covered-delivery.ts'
 import type { AdInputHoldStore } from './ad-input-holds.ts'
 import { AD_INPUT_UNCONFIRMED, captureQueuedInputLaunch, clearDeliveredInputHold, observeQueuedInputLaunch, unresolvedInputBlocks } from './ad-input-custody.ts'
@@ -58,7 +59,7 @@ export interface DeliveryEngineDeps {
   /** Production wraps every call in withOutageDetection using this client. */
   call?<T>(key: string, verb: AdCall, client: DeliveryClient, run: (client: DeliveryClient) => Promise<T>): Promise<T>
   instanceId(key: string): string
-  persona(key: string): { cwd: string; agent?: DeliveryAgent } | undefined
+  persona(key: string): { cwd: string } | undefined
   isUp(key: string): boolean; isLatched(key: string): boolean; isHeld(key: string): boolean; isConnected(key: string): boolean
   prepare(key: string, item: QueueItem): Promise<void>
   onRow?(key: string, row: GetResult): boolean
@@ -322,13 +323,23 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
   async function readRow(key: string, s: State, force = false): Promise<boolean> {
     if (clock.now() - s.rowAt < DELIVERY_ROW_POLL_MS && s.row && !force) return true
     s.rowAt = clock.now()
+    const runningAgentRead = beginRunningAgentRead(key)
+    const current = () => !stopped && !s.stopped && states.get(key) === s && life.active(key) && runningAgentRead.current()
     try {
       const holds = deps.inputHolds
       const prior = holds?.get(key)
       refreshQueue(s)
       const queuedBeforeRead = captureQueuedInputLaunch([...s.queue.custody].map(seq => s.queue.items.get(seq)!))
       const row = await ad(key, s, 'get', client => client.get({ instance_id: deps.instanceId(key) }))
-      if (stopped || s.stopped) return false
+      if (!current()) { s.rowAt = -Infinity; return false }
+      if (row.instance_id !== deps.instanceId(key)) {
+        // Neither a foreign row nor the cached own row can authorize receipts
+        // after this failed observation. Keep custody for the next normal poll.
+        s.row = undefined
+        wait(key, s, 'state')
+        return false
+      }
+      observeRunningAgentRow(key, row)
       const partialLaunch = JSON.stringify([row.session_id, row.launch_started_at])
       if (s.partialLaunch !== undefined && s.partialLaunch !== partialLaunch) resetPartialLaunch(key, s)
       s.partialLaunch = partialLaunch
@@ -340,7 +351,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
         const released = await observeQueuedInputLaunch(deps.queue, key, row, queuedBeforeRead, {
           binding: prior?.kind === 'record' ? prior.record.binding : undefined, releasedDelivery: holds?.releasedDelivery(key),
         }, () => !stopped && !s.stopped)
-        if (stopped || s.stopped) return false
+        if (!current()) { s.rowAt = -Infinity; return false }
         if (holds && prior) {
           const observed = holds.observeLaunch(key, { instanceId: row.instance_id, state: row.state, rowStartedAt: row.started_at, sessionId: row.session_id, launchStartedAt: row.launch_started_at }, prior)
           if (observed.ok && observed.value === 'cleared') life.releaseInput(key)
@@ -374,12 +385,13 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       }
       return true
     } catch (error) {
-      if (stopped || s.stopped) return false
+      if (!current()) { s.rowAt = -Infinity; return false }
       if (error instanceof DeliveryBudgetWait) throw error
       await deps.onReadError?.(key, error, 'get')
       if (stopped || s.stopped) return false
       deps.onError?.(key, error)
       if (isAdErrorInstance(error, ErrSpawnNotFound)) {
+        if (current() && deps.instanceId(key) === personaInstanceId(key)) forgetRunningAgent(key)
         const gone = s.gone
         life.observeRow(key, { state: 'missing' })
         life.clearDeferred(key)
@@ -392,6 +404,8 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
         wait(key, s, 'state')
       }
       return false
+    } finally {
+      runningAgentRead.finish()
     }
   }
   function canHandoffGone(key: string, s: State): boolean {
@@ -455,13 +469,14 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     // receipt or retype can settle a covered submission.
     if (isCoveredRow(s.row) || hasUnresolvedCoveredCustody(head)) return false
     let row = s.row
-    const readReceipt = () => s.reader.read(deliveryAgentOf(row.agent), row, head, part, deps.receiptReader ? deps.queue.items(key) : undefined, s.partialAfterAttempts.get(head.accepted.seq))
+    let profile = agentProfileForRow(row.agent)
+    const readReceipt = () => s.reader.read(profile?.deliveryTranscript, row, head, part, deps.receiptReader ? deps.queue.items(key) : undefined, s.partialAfterAttempts.get(head.accepted.seq))
     let receipt = readReceipt()
     // Claude's SessionStart can precede its first transcript write. AD keeps
     // that reference empty until find-missing heals it; get alone cannot.
     // Keep receipts from recorded/prior paths usable without a sweep. Only
     // reconcile after a durable attempt, never before the first input.
-    if (!receipt.receipt && deps.refreshTranscript && canRefreshDeliveryTranscript(row.agent) && !row.jsonl_path && row.session_id &&
+    if (!receipt.receipt && deps.refreshTranscript && profile?.deliveryTranscript.canRefresh === true && !row.jsonl_path && row.session_id &&
       row.instance_id === deps.instanceId(key) && !['pending', 'ended', 'missing'].includes(row.state) &&
       (head.unknownSend || effectiveSends(head, part).length > 0)) {
       const client = await deps.clientFor(key)
@@ -470,6 +485,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       if (stopped || s.stopped || !life.active(key) || !deps.isUp(key) || deps.isLatched(key) || deps.isHeld(key)) return false
       if (!await readRow(key, s, true) || !s.row) return false
       row = s.row
+      profile = agentProfileForRow(row.agent)
       receipt = readReceipt()
     }
     // Preserve an AD binding absent from an earlier durable attempt.

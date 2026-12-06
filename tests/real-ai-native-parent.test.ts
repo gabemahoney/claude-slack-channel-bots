@@ -1,14 +1,15 @@
+import { CLAUDE_PROFILE } from '../src/agent-profiles.ts'
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import { parseDeliveryTranscriptRecord, receiptTextMatches } from '../src/delivery-receipt.ts'
+import { receiptTextMatches } from '../src/delivery-receipt.ts'
 import { completedAIReadback } from './real-agent/ai-readback.ts'
-import type { TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
+import { profileReceiptAdapters, type TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
 
 function capturedReadback(normal = false) {
   const rows = JSON.parse(readFileSync(new URL('./fixtures/native-inverted-head/trial2.json', import.meta.url), 'utf8'))
   const own: TranscriptEntry[] = rows.map(({ offset, at, ...value }: any) => ({
     path: `/scenario/${value.sessionId}.jsonl`, offset, at,
-    value: { ...value, timestamp: new Date(at).toISOString() }, ...parseDeliveryTranscriptRecord('claude', value),
+    value: { ...value, timestamp: new Date(at).toISOString() }, ...CLAUDE_PROFILE.deliveryTranscript.parseRecord(value),
   }))
   const head = own[0]!, receipt = own.find(e => e.kind === 'take-in')!
   const completion = own.at(-1)!
@@ -25,7 +26,7 @@ function capturedReadback(normal = false) {
     { kind: 'delivered', seq: 1, part: 1, at: receipt.at + 1, receipt: { path: receipt.path, uuid: receipt.uuid } },
   ]
   return { seq: 1, expected, journal, own, model: completion.value.message.model,
-    adapters: { parseDeliveryTranscriptRecord, receiptTextMatches }, head, receipt }
+    adapters: profileReceiptAdapters(CLAUDE_PROFILE.deliveryTranscript, receiptTextMatches), head, receipt }
 }
 
 test.each([['inverted', false], ['normal', true]] as const)('captured AC11 %s attachment layout passes', (_layout, normal) => {
@@ -45,7 +46,7 @@ test.each([
   ['forward-linked system', (e: ReturnType<typeof capturedReadback>) => { e.head.value.type = 'system' }],
   ['queued take-in head', (e: ReturnType<typeof capturedReadback>) => {
     e.head.value.attachment = { type: 'queued_command', prompt: 'other input' }
-    Object.assign(e.head, parseDeliveryTranscriptRecord('claude', e.head.value))
+    Object.assign(e.head, CLAUDE_PROFILE.deliveryTranscript.parseRecord(e.head.value))
     expect(e.head.kind).toBe('take-in')
   }],
   ['same-offset parent', (e: ReturnType<typeof capturedReadback>) => {
@@ -56,7 +57,7 @@ test.each([
     const value = { type: 'user', uuid: 'intervening', parentUuid: e.head.value.parentUuid,
       sessionId: e.receipt.value.sessionId, message: { role: 'user', content: 'other input' } }
     e.own.push({ path: e.receipt.path, offset: e.receipt.offset - 1, at: e.receipt.at,
-      value, ...parseDeliveryTranscriptRecord('claude', value) })
+      value, ...CLAUDE_PROFILE.deliveryTranscript.parseRecord(value) })
     e.head.value.parentUuid = value.uuid
   }],
 ] as const)('captured inverted chain rejects %s', (_name, mutate) => {

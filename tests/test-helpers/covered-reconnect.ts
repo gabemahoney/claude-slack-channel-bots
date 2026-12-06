@@ -10,6 +10,7 @@ import type { Persona, PersonaConfig } from '../../src/config.ts'
 import { AGENT_DIRECTOR_DEAD_STATES } from '../../src/liveness-reading.ts'
 import { coveredPauseStepOf, coveredResumeStepOf, isNoTranscriptResumeError, OWN_ROW_READ_ROW, type ReconnectResult } from '../../src/session-manager.ts'
 import { personaInstanceId } from '../../src/persona-identity.ts'
+import { supportedRowAgentOf, type SupportedAgent } from '../../src/agent-profiles.ts'
 import { getSessionByPersona } from '../../src/registry.ts'
 import { makeStubClient } from './agent-director-stub.ts'
 import { balancedAfter, stripComments } from './source-audit.ts'
@@ -22,7 +23,7 @@ export async function runEnabledReconnectBranch(options: {
   persona?: Persona
   /** The running server settings the branch's resume decision compares the Bot MCP URL against. */
   config?: PersonaConfig
-  launches?: Array<{ persona: Persona; verb: string }>
+  launches?: Array<{ persona: Persona; verb: string; runningAgent?: SupportedAgent }>
 }) {
   const { createCoveredReconnect, COVERED_RESUME_REPLACEMENT, COVERED_RESUME_RESUMED } = await import('../../src/covered-delivery.ts')
   const source = stripComments(readFileSync(new URL('../../src/session-manager.ts', import.meta.url), 'utf8'))
@@ -37,7 +38,7 @@ export async function runEnabledReconnectBranch(options: {
     personaEligibleNow: () => true,
     personaLatchedNow: () => false, hasOpenKillFailureAlert: () => false, isOwnRowOldLifeHeld: () => false,
     heldGateReadingOf: () => undefined, waitsOnKillFailedHold: () => false,
-    AGENT_DIRECTOR_DEAD_STATES, OWN_ROW_READ_ROW, personaInstanceId,
+    AGENT_DIRECTOR_DEAD_STATES, OWN_ROW_READ_ROW, personaInstanceId, supportedRowAgentOf,
     readPersonaOwnRow: async () => {
       const fresh = await options.readRow()
       if (!fresh) return { kind: 'unreadable' }
@@ -51,8 +52,8 @@ export async function runEnabledReconnectBranch(options: {
     // The common window's preparation and reaction capture are exercised by
     // session-manager's launch tests. This source-callback harness observes the
     // exact applied persona handed to that boundary by covered reconnect.
-    launchCallWithWindow: async (persona: Persona, verb: string, call: (client: typeof options.client) => Promise<unknown>) => {
-      options.launches?.push({ persona, verb })
+    launchCallWithWindow: async (persona: Persona, verb: string, call: (client: typeof options.client) => Promise<unknown>, runningAgent?: SupportedAgent) => {
+      options.launches?.push({ persona, verb, runningAgent })
       return call(client)
     },
     notifyPersonaNotConnected: (...args: unknown[]) => options.notices.push(args),

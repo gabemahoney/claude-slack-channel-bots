@@ -39,6 +39,10 @@
  */
 
 import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
+import { _resetRunningAgents, runningAgentOf, recordRunningAgentLaunch } from '../src/running-agent.ts'
+import { CLAUDE_PROFILE, CODEX_PROFILE } from '../src/agent-profiles.ts'
+import { personaInstanceId } from '../src/persona-identity.ts'
+import { cannedGetResult, cannedStatusResult } from './test-helpers/agent-director-stub.ts'
 import { describe, test, expect, beforeEach, afterEach, spyOn } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -213,8 +217,10 @@ function makeHarness(overrideNotify?: (key: string, text: string) => void): {
 // ---------------------------------------------------------------------------
 
 beforeEach(() => {
+  _resetRunningAgents()
   _resetOutageState()
 })
+afterEach(_resetRunningAgents)
 
 // ---------------------------------------------------------------------------
 // Cases 1-9 — single-flag lifecycle
@@ -1675,7 +1681,8 @@ describe('withOutageDetection shutdown outcome contract', () => {
   ] as const)('a deferred %s retains its original outcome when the live shutdown query answers %s', async (answer, stop) => {
     const h = makeRecordingHarness()
     const held = Promise.withResolvers<object>()
-    const outcome = answer === 'success' ? { result: 'original AD result' } : errTmuxNotAvailable(undefined, 'get')
+    recordRunningAgentLaunch(P1, CLAUDE_PROFILE.agent)
+    const outcome = answer === 'success' ? cannedGetResult({ instance_id: personaInstanceId(P1), agent: CODEX_PROFILE.agent }) : errTmuxNotAvailable(undefined, 'get')
     let stopped = false
     const result = withOutageDetection(P1, WRAP_WORKDIR, 'get', () => held.promise, {
       isShuttingDown: () => {
@@ -1691,6 +1698,61 @@ describe('withOutageDetection shutdown outcome contract', () => {
     else expect('error' in settled && settled.error).toBe(outcome)
     expect(h).toEqual({ emissions: [], arms: [], starts: [], cleared: [] })
     expect([...getOutageFlags(P1)]).toEqual([])
+    expect(runningAgentOf(P1)).toBe(CLAUDE_PROFILE.agent)
+  })
+})
+
+describe('withOutageDetection passive Running Agent evidence', () => {
+  test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent, undefined, '', 'unsupported'])(
+    'a declared get publishes its exact own-row Agent %s with no extra call', async agent => {
+      const h = makeRecordingHarness(), row = cannedGetResult({ instance_id: personaInstanceId(P1), agent })
+      recordRunningAgentLaunch(P1, CODEX_PROFILE.agent)
+      recordRunningAgentLaunch(P2, CLAUDE_PROFILE.agent)
+      const calls = makeStubCallLog(), client = makeStubClient({ ...calls, getResult: row }) as unknown as Client
+      expect(await withOutageDetection(P1, WRAP_WORKDIR, 'get', c => c.get({ instance_id: row.instance_id }), { client })).toBe(row)
+      expect(runningAgentOf(P1)).toBe(agent === CLAUDE_PROFILE.agent || agent === CODEX_PROFILE.agent ? agent : undefined)
+      expect(runningAgentOf(P2)).toBe(CLAUDE_PROFILE.agent)
+      expect(calls.getCalls).toEqual([{ instance_id: row.instance_id }])
+      expect(calls.statusCalls).toEqual([])
+      expect(h).toEqual({ emissions: [], arms: [], starts: [], cleared: [] })
+      assertNoLeak({ row, h, calls: calls.getCalls })
+    },
+  )
+
+  test.each(['foreign get', 'status', 'failed get', 'absent get'] as const)('%s supplies no replacement identity', async kind => {
+    makeRecordingHarness()
+    recordRunningAgentLaunch(P1, CODEX_PROFILE.agent)
+    const calls = makeStubCallLog(), client = makeStubClient({ ...calls,
+      getResult: cannedGetResult({ instance_id: personaInstanceId(P2), agent: CLAUDE_PROFILE.agent }),
+      ...(kind === 'failed get' ? { getError: errInternal() } : kind === 'absent get' ? { getError: errSpawnNotFound() } : {}),
+      statusResult: cannedStatusResult({ state: 'waiting' }),
+    }) as unknown as Client
+    const run = kind === 'status'
+      ? withOutageDetection(P1, WRAP_WORKDIR, 'status', c => c.status({ instance_id: personaInstanceId(P1) }), { client })
+      : withOutageDetection(P1, WRAP_WORKDIR, 'get', c => c.get({ instance_id: personaInstanceId(P1) }), { client })
+    if (kind.endsWith('get') && kind !== 'foreign get') await expect(run).rejects.toBeDefined()
+    else await run
+    // The wrapper has no absence authority. The own-row reader forgets it.
+    expect(runningAgentOf(P1)).toBe(CODEX_PROFILE.agent)
+    expect(runningAgentOf(P2)).toBeUndefined()
+    expect(calls.getCalls.length).toBe(kind === 'status' ? 0 : 1)
+    expect(calls.statusCalls.length).toBe(kind === 'status' ? 1 : 0)
+  })
+
+  test.each(['caller stopped', 'caller throws', 'new server', 'memory reset', 'current'] as const)('a held get under %s', async kind => {
+    makeRecordingHarness()
+    const held = Promise.withResolvers<ReturnType<typeof cannedGetResult>>()
+    const row = cannedGetResult({ instance_id: personaInstanceId(P1), agent: CODEX_PROFILE.agent })
+    let current = true
+    const result = withOutageDetection(P1, WRAP_WORKDIR, 'get', () => held.promise, {
+      runningAgentReadGoes: () => { if (!current && kind === 'caller throws') throw new Error('caller gone'); return current },
+    })
+    if (kind === 'new server') makeRecordingHarness()
+    else if (kind === 'memory reset') _resetRunningAgents()
+    else if (kind !== 'current') current = false
+    held.resolve(row)
+    expect(await result).toBe(row)
+    expect(runningAgentOf(P1)).toBe(kind === 'current' ? CODEX_PROFILE.agent : undefined)
   })
 })
 
