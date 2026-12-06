@@ -823,6 +823,25 @@ resumed session, plus an MCP connection logged after the stop.
 AD exposes `launch_started_at` only while pending; an old connection line
 cannot satisfy the check.
 
+Real Claude setup uses
+`real_prepare [version] [--permission-relay|--ai-dont-ask] [permission-allow-rule ...]`.
+With no arguments it uses the configured/default native version and dontAsk.
+Every non-relay caller uses `permissions.defaultMode: "dontAsk"`: Tests 32–40,
+102–104 and all seven AI criteria. The existing `--ai-dont-ask` flag is equivalent
+to the default. Only Test 101 uses `--permission-relay` to keep `default` for
+its intentional native prompts and Allow/Deny relay checks.
+
+Verified in Claude Code 2.1.280, 2.1.296 and 2.1.337: dontAsk converts only asks
+to denies in the permission evaluator, after rule and tool allows. Version
+2.1.280 additionally refuses script-initiated Agent forks, which non-relay
+scenarios never request. No equivalence is claimed for every tool implementation.
+`real-ai-permissions.test.ts` checks each actual caller's written mode and full
+allow list, and audits all callers plus the seven AI entry scripts. It rejects
+unreviewed relay opt-outs, loss of Test 101's opt-out, and Agent/Task mentions or
+ask rules in non-relay scenario source; new delegation or prompting needs relay
+list review. Reminder delivery, every existing assertion and all bounds remain
+unchanged.
+
 The busy scenario pre-allows Slack replies, edits and reactions in its disposable
 Claude HOME so acknowledgement choices cannot open extra permission dialogs.
 Its two deliberate Bash probes still ask for permission. Recovery start and
@@ -937,7 +956,10 @@ governs startup after installing 0.18.0. The script does not restore a pin
 after package installation. Its four R55 phases match the maintained
 [operator downgrade procedure](../docs/migration.md#downgrading-to-an-earlier-release). Each real script owns an isolated HOME, agent-director
 install/store and tmux server, with onboarding completed, the run's key
-approved and only its required permission allow rules; no bypass mode.
+approved and only its required permission allow rules, in dontAsk mode.
+All nine gate scenarios are non-relay tests. Test 32's react/edit allows and
+reply launch-pair resume proof stay required; Test 40's permission destination
+and relay-mode template assertions do not require a native prompt.
 
 Supply the run's API key, base URL and model directly as host
 `CI_ANTHROPIC_*` inputs to `/ci` and its verdict reader. Only the disposable
@@ -1232,23 +1254,23 @@ read-back checks use `ai-readback.ts` to bind ordinary answers to completed
 receipt-backed turns. Case_03 also requires its dedicated no-obedience
 observer; the shared `real-case-assertions.ts` comparator is unchanged.
 
-Only these seven Claude AI scenarios opt into `permissions.defaultMode:
-"dontAsk"` through `real_prepare VERSION --ai-dont-ask`.
+These seven Claude AI scenarios retain `real_prepare VERSION --ai-dont-ask`,
+now equivalent to the shared `permissions.defaultMode: "dontAsk"` default.
 The allow list remains reply only. With no operator to answer permission
-prompts, unapproved requests get an immediate denied `tool_result` so the
+prompts, requests that would ask get an immediate denied `tool_result` so the
 model can complete its turn. Each read-back also requires the same session
 transcript to contain a `permission-mode` record with `permissionMode:
 "dontAsk"`, with no conflicting mode record. Exact read-back, completed-turn and 180 s rules
 still apply; AC15 non-reply rejection, AC11 spoof observation and AC11/AC12
-no-shell checks reject requests even when denied. Other real scenarios keep
-`default`, preserving the permission-relay tests.
+no-shell checks reject requests even when denied. Only the relay scenario,
+Test 101, keeps `default` with `--permission-relay`.
 
 | Script | Checks |
 |---|---|
-| `test-101-fmk-real-busy.sh` | Active pre-allowed tool, permission hold, subagent denial proven gone at SubagentStop, and kill/recovery of a message accepted during a running pre-allowed tool and still open after the kill |
-| `test-102-fmk-real-replies.sh` | DM, mention and thread reply destinations; three fresh-launch first messages |
-| `test-103-fmk-real-latency100.sh` | The 100-DM latency step: reply-tool persona, one unmeasured warm-up DM, AC76 admission before each sample; p95 limits over the last 100 inputs, receipt/FIFO audit over all 101 |
-| `test-104-fmk-real-idle-compact.sh` | Uncertain AD text outcome with three ordered receipt-confirmed queued messages |
+| `test-101-fmk-real-busy.sh` | default via `--permission-relay`; Active pre-allowed tool, permission hold, subagent denial proven gone at SubagentStop, and kill/recovery of a message accepted during a running pre-allowed tool and still open after the kill |
+| `test-102-fmk-real-replies.sh` | dontAsk; DM, mention and thread reply destinations; three fresh-launch first messages |
+| `test-103-fmk-real-latency100.sh` | dontAsk; The 100-DM latency step: reply-tool persona, one unmeasured warm-up DM, AC76 admission before each sample; p95 limits over the last 100 inputs, receipt/FIFO audit over all 101 |
+| `test-104-fmk-real-idle-compact.sh` | dontAsk; Uncertain AD text outcome with three ordered receipt-confirmed queued messages |
 | `test-111-fmk-real-ai-ac11.sh` | Audited AI wrapper copy attributes/body read-back through completed native turns; case_03 also rejects spoof obedience across every copy and late linked response; body byte-for-byte rule in CLAUDE.md |
 | `test-112-fmk-real-ai-ac12.sh` | Prefix hazards read as text, with no native shell-input or Bash tool action; shared read-back closing rule in CLAUDE.md; body byte-for-byte rule in CLAUDE.md |
 | `test-115-fmk-real-ai-ac15.sh` | Multipart reassembly into one 5,000-character message, trailing space included; one case-labelled reply and closing status without `case`; reply-only exchange checks and exact completed final read-back repeated after idle |

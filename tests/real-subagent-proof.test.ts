@@ -267,7 +267,7 @@ test('test-101 proves message eight still open after the kill with the server st
   // Nothing new is sent after the eighth DM: recovery must deliver it itself.
   expect(text.slice(order[3]! + 1, order.at(-1)!)).not.toContain('real_dm')
   // The sleep is pre-allowed, so no prompt is left open for the resumed session.
-  expect(text).toContain("real_prepare \"${REAL_AGENT_CLAUDE_VERSION:-2.1.296}\" 'Bash(sleep *)'")
+  expect(text).toContain("real_prepare \"${REAL_AGENT_CLAUDE_VERSION:-2.1.296}\" --permission-relay 'Bash(sleep *)'")
   expect(text).not.toContain('permission-probe again')
   // Native Claude blocks a lone foreground `sleep N` with N >= 25: every
   // requested sleep is several arguments or a single one under 25 s.
