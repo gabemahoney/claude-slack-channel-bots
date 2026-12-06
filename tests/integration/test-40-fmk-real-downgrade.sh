@@ -8,6 +8,8 @@ set -euo pipefail
 TEST_NAME="test-40-fmk-real-downgrade"
 source "$(dirname "$0")/lib/scenario.sh"
 source "$(dirname "$0")/lib/real-scenario.sh"
+source "$(dirname "$0")/lib/historical-ad.sh"
+source "$(dirname "$0")/lib/joint-ad-rollback.sh"
 PRINTER="${SCENARIO_FIXTURES}/fmk-texts.ts"
 EVIDENCE="${SCENARIO_ROOT}/downgrade-evidence"
 mkdir -p "${EVIDENCE}"
@@ -440,6 +442,7 @@ mapfile -t SET_ASIDE < "${EVIDENCE}/set-aside-lines"
 SEAL="${SLACK_STATE_DIR}/$(printed THREAD_MEMORY_SEAL_FILE)"
 sha256sum "${THREAD_JOURNAL}" "${SEAL}" > "${EVIDENCE}/thread-memory.sha256"
 ls -A "${SLACK_STATE_DIR}/threads" > "${EVIDENCE}/thread-memory-files"
+joint_ad_rollback
 CURRENT_CLI="${SCENARIO_CLI}"
 SCENARIO_CLI="${INSTALL}/node_modules/.bin/claude-slack-channel-bots"
 OLD_MARK="$(ad_shim_mark)"
@@ -449,7 +452,7 @@ echo 'recorded: R55 step 3 server and bot stopped; prior release installed; nati
 # The production-format snapshot reader validates records without replaying holds.
 COVERED_LIMIT_BASELINE="${EVIDENCE}/covered-limit-before-start.jsonl"
 shared_queue_snapshot "${COVERED_LIMIT_BASELINE}" "${REAL_KEY}"
-start_server --live
+joint_ad_start_historical
 real_wait_launch "${REAL_KEY}"
 # Its actual recorded templates must be its own launch contract (its router
 # route), never 0.16.1's development-channels flag; resume=false means no resume.
@@ -529,6 +532,7 @@ stop_server --stop-bots
 sha256sum -c --quiet "${EVIDENCE}/thread-memory.sha256" || fail 'earlier release changed Thread Memory'
 ls -A "${SLACK_STATE_DIR}/threads" | cmp -s - "${EVIDENCE}/thread-memory-files" || fail 'earlier release changed the Thread Memory directory'
 restore_stopped_downgrade
+joint_ad_restore
 # Upgrading again runs the current build: the earlier loader rejects the
 # restored current-format authority.
 SCENARIO_CLI="${CURRENT_CLI}"

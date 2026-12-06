@@ -8456,12 +8456,56 @@ const R55_DOWNGRADE_ROWS: readonly DocRow[] = [
     /(?:this|current) release/i, /`resume_enabled`[^.]*`false`/, /confirm/i, /last-applied/,
   ]],
   ['Downgrading: step 3 stops bots before installing the earlier build and restoring its Claude pin', downgradeStep(3), [
+    ci("Disable CSCB's autostart"), ci('and verify it succeeds'),
     /stop --stop-bots/, /install[^.]*(?:earlier|older|previous) build/i, /(?:restore|reinstate)[^.]*Claude Code[^.]*pin/i,
     /stop --stop-bots[^\n]*?install[^\n]*?(?:restore|reinstate)[^\n]*?pin/i,
+  ]],
+  ['Downgrading: step 3 saves current files before restoring AD and installing the earlier build', downgradeStep(3), [
+    ci('While stopped, save the current'), ...CONFIG_REVIEW_FILES.map(code),
+    ci('outside the state directory for upgrading again'),
+    /save the current[^\n]*?then stop all callers and restore the earlier CSCB's compatible agent-director with its retained compatible store[^\n]*?Then install the earlier build/i,
+  ]],
+  ['Downgrading: step 3 restores the earlier compatible AD and store with all callers stopped', downgradeStep(3), [
+    ci('For agent-director only'), ci('remove the daily expire'),
+    ci('confirm rows have ended or are missing'), ci('no sessions remain'),
+    ci("then stop all callers and restore the earlier CSCB's compatible agent-director with its retained compatible store"),
+    ci('Keep the daily expire off until the successful re-upgrade described below'),
+    ci('A compatible binary pair does not make an unsupported queue-format downgrade safe'),
+  ]],
+  ['Downgrading: step 3 delegates only AD steps 2, 4, 5 and 6', readmeSection(DOWNGRADE_HEADING), [
+    '](#step-2-remove-the-daily-expire-from-the-sweep-schedule)',
+    '](#step-4-wait-for-the-new-rows-to-end)',
+    '](#step-5-check-for-leftover-persona-sessions)',
+    '](#step-6-stop-every-agent-and-restore-the-previous-agent-director)',
+  ]],
+  ['Downgrading: step 3 excludes the runbook CSCB steps and keeps startup in phase 4', downgradeStep(3), [
+    ci("Do not perform that runbook's CSCB steps 8 and 9"),
+    ci('(restoring configuration, starting CSCB and re-enabling autostart)'),
+    ci('phases 3 and 4 here replace them'), ci('Keep CSCB stopped and its autostart disabled until phase 4'),
+  ]],
+  ['Downgrading: step 3 installs and validates the earlier resume-disabled baseline', downgradeStep(3), [
+    ci('Then install the earlier build'), ci('Prepare copies of the old references'),
+    code(`${RESUME_KEY}: false`), ci("phase 2's settings precautions"),
+    ci('validate them with the earlier release'),
+    ci(`restore them as ${code(CONFIG_FILE_NAME)} and ${code(CHANNEL_DELIVERY_FILE_NAME)}`),
+    ci('keep the current request, pending and apply files out of the state directory'),
+  ]],
+  ['Downgrading: step 3 requires the newer AD and its own store before upgrading CSCB again', downgradeStep(3), [
+    ci("To upgrade again, disable CSCB's autostart and stop all callers, then restore and verify the newer agent-director with its own store before the current CSCB starts"),
+    ci('callers compatible with the newer agent-director may restart after its restoration'),
   ]],
   ['Downgrading: step 4 starts fresh with channels before restoring and confirming resume', downgradeStep(4), [
     /start[^.]*(?:earlier|older|previous) release/i, /(?:new|fresh) conversation/i, /channels/,
     /`resume_enabled`[^.]*(?:back|`true`)[^.]*confirm/i,
+    ci("After the fresh start and resume confirmation succeed, re-enable CSCB's autostart (operator action)"),
+  ]],
+  ['Downgrading: re-upgrade verifies AD before current CSCB and restores automation after startup', text => linkTexts(readmeSection(DOWNGRADE_HEADING)(text)), [
+    ci('after restoring and verifying the newer agent-director with its own store as above, start the current CSCB'),
+    /start the current CSCB\.[^\n]*?Once it is running,[^\n]*?re-enable CSCB's autostart \(operator action\)/i,
+    /start the current CSCB\.[^\n]*?Once it is running,[^\n]*?schedule the daily expire again following switch-over step 11/i,
+  ]],
+  ['Downgrading: re-upgrade reschedules daily expire through switch-over step 11', readmeSection(DOWNGRADE_HEADING), [
+    '](#step-11-schedule-the-daily-expire)',
   ]],
 ]
 
@@ -9989,8 +10033,9 @@ const DOWNGRADE_OPERATIONS: readonly (readonly [label: string, pattern: RegExp])
   ['previous tarball is selected', /^PREVIOUS="\/opt\/claude-slack-channel-bots-0\.18\.0\/claude-slack-channel-bots-0\.18\.0\.tgz"$/m],
   ['previous tarball is bound to the installed package manifest', /^printf '\{"private":true,"dependencies":\{"claude-slack-channel-bots":"file:%s"\}\}\\n' "\$\{PREVIOUS\}" > "\$\{INSTALL\}\/package\.json"$/m],
   ['previous package is installed', /^\(cd "\$\{INSTALL\}" && bun install --ignore-scripts .*\)$/m],
+  ['joint rollback stops callers and installs AD 0.18.8 with its own store', /^joint_ad_rollback$/m],
   ['CLI changes to the installed previous build, keeping the current CLI', /^CURRENT_CLI="\$\{SCENARIO_CLI\}"\nSCENARIO_CLI="\$\{INSTALL\}\/node_modules\/\.bin\/claude-slack-channel-bots"$/m],
-  ['previous release starts', /^start_server --live$/m],
+  ['previous release starts', /^joint_ad_start_historical$/m],
   ['previous bot finishes launching', /^real_wait_launch "\$\{REAL_KEY\}"$/m],
   ['fresh start is asserted rather than resume', /^\[\[ .*cscb_ad_count_between .* resume\).* == 0 \]\] \|\| fail /m],
   // 0.18.0 has no development-channels flag; its route is its own template.
@@ -10008,6 +10053,7 @@ const DOWNGRADE_OPERATIONS: readonly (readonly [label: string, pattern: RegExp])
   ['restore-resume change is confirmed', /^mv .*config\.json\.pending" .*config\.json\.apply"$/m],
   ['last-applied true is observed', /^wait_until .*jq -e '\.resume_enabled == true' .*config\.json\.last-applied"$/m],
   ['the stopped current-format authority is restored', /^restore_stopped_downgrade$/m],
+  ['candidate AD is restored with its own store before current CSCB starts', /^joint_ad_restore$/m],
   ['CLI changes back to the current build before upgrading again', /^SCENARIO_CLI="\$\{CURRENT_CLI\}"$/m],
   ['current release starts again after the downgrade', /^start_server --live$/m],
 ]
@@ -10039,17 +10085,64 @@ describe('R55: documented downgrade matches the executed safety barriers', () =>
   const documentedPhases = `${DOWNGRADE_HEADING}\n
 1. Stop sending; change every ${code(THREAD_HYBRID)} channel to another delivery value and confirm; wait until every *${memoryNotSavedTitle()}* or *${memoryUnreadableTitle()}* report has been followed by *${memoryRecoveredTitle()}*; then restart once with ${code(`claude-slack-channel-bots ${CLI_COMMAND_CLEAN_RESTART} --server`)} to tidy the queues at start. Wait until server.log shows every received item delivered, or accept that undelivered messages are lost.
 2. On the current release set \`resume_enabled\` to \`false\`, confirm the change and check last-applied.
-3. Run \`claude-slack-channel-bots stop --stop-bots\`, install the earlier build, and restore the Claude Code pin.
-4. Start the earlier release in a fresh conversation with channels; set \`resume_enabled\` back and confirm the change.
+3. **Stop with the bots, then install and pin the earlier build.** Disable CSCB's autostart, run \`claude-slack-channel-bots stop --stop-bots\` and verify it succeeds. While stopped, save the current \`config.json\`, \`config.json.last-applied\`, \`config.json.request\`, \`config.json.pending\` and \`config.json.apply\` outside the state directory for upgrading again. For agent-director only, [remove the daily expire](#step-2-remove-the-daily-expire-from-the-sweep-schedule), [confirm rows have ended or are missing](#step-4-wait-for-the-new-rows-to-end) and [no sessions remain](#step-5-check-for-leftover-persona-sessions), then [stop all callers and restore the earlier CSCB's compatible agent-director with its retained compatible store](#step-6-stop-every-agent-and-restore-the-previous-agent-director). Keep the daily expire off until the successful re-upgrade described below. Do not perform that runbook's CSCB steps 8 and 9 (restoring configuration, starting CSCB and re-enabling autostart); phases 3 and 4 here replace them. Keep CSCB stopped and its autostart disabled until phase 4. Then install the earlier build (for example \`bun install -g claude-slack-channel-bots@<version>\`). Prepare copies of the old references with \`resume_enabled: false\` and phase 2's settings precautions, validate them with the earlier release, then restore them as \`config.json\` and \`config.json.last-applied\`; keep the current request, pending and apply files out of the state directory. Restore the earlier build's required Claude Code version pin before starting it. A compatible binary pair does not make an unsupported queue-format downgrade safe. To upgrade again, disable CSCB's autostart and stop all callers, then restore and verify the newer agent-director with its own store before the current CSCB starts; callers compatible with the newer agent-director may restart after its restoration.
+4. **Start the earlier release fresh with channels, then restore resume.** Run \`claude-slack-channel-bots start\`; verify every bot starts a new conversation with that release’s channels launch and no configuration load error. Only then set \`resume_enabled\` back to its previous value and confirm the change. After the fresh start and resume confirmation succeed, re-enable CSCB's autostart (operator action).
+
+The earlier release ignores Thread Memory and leaves its files alone; it delivers as ordinary messages replies still waiting for a thread decision, or decided since the queue was last tidied, it sets aside those decisions' records as unreadable and logs each in \`server.log\`, with no alert. Before upgrading again, stop with the bots and restore the saved current configuration, applied baseline and pending inputs; after restoring and verifying the newer agent-director with its own store as above, start the current CSCB. Once it is running, re-enable CSCB's autostart (operator action) and [schedule the daily expire again following switch-over step 11](#step-11-schedule-the-daily-expire). CSCB reports *Thread Memory changed while stopped* on upgrading again.
 `
   test.each(R55_DOWNGRADE_ROWS)('sensitivity: %s loses each safety obligation when omitted', (_element, passage, required) => {
-    expect(docRowProblems(passage, required, documentedPhases)).toEqual([])
+    // Text rows read link labels through downgradeStep; mutate that same
+    // spelling. The explicit target row keeps raw Markdown for its cuts.
+    const fixture = required.some(item => typeof item === 'string' && item.startsWith('](#'))
+      ? documentedPhases : linkTexts(documentedPhases)
+    expect(docRowProblems(passage, required, fixture)).toEqual([])
     for (const item of required.map(resolveItem)) {
       const pattern = typeof item === 'string' ? new RegExp(escapeRegExp(item), 'g') : new RegExp(item.source, `${item.flags.replace('g', '')}g`)
-      const edited = documentedPhases.replace(pattern, '')
-      expect(edited).not.toBe(documentedPhases)
+      const edited = fixture.replace(pattern, '')
+      expect(edited).not.toBe(fixture)
       expect(docRowProblems(passage, [item], edited).length).toBeGreaterThan(0)
     }
+  })
+
+  test.each([
+    ['AD restore before saving current files', 'save', 'ad'],
+    ['install before restoring AD', 'ad', 'install'],
+  ] as const)('sensitivity: phase 3 rejects %s with all obligation text retained', (_label, earlier, later) => {
+    const clauses = {
+      save: documentedPhases.match(/While stopped, save the current[^\n]*?for upgrading again\./)![0],
+      ad: documentedPhases.match(/For agent-director only,[^\n]*?retained compatible store[^\n]*?\)\./)![0],
+      install: documentedPhases.match(/Then install the earlier build[^\n]*?`\)\./)![0],
+    }
+    const edited = documentedPhases.replace(clauses[earlier], 'SWAP_PHASE3_CLAUSE')
+      .replace(clauses[later], clauses[earlier]).replace('SWAP_PHASE3_CLAUSE', clauses[later])
+    expect(edited).not.toBe(documentedPhases)
+    for (const clause of Object.values(clauses)) expect(edited).toContain(clause)
+    const row = R55_DOWNGRADE_ROWS.find(([label]) => label === 'Downgrading: step 3 saves current files before restoring AD and installing the earlier build')!
+    expect(docRowProblems(row[1], row[2], documentedPhases)).toEqual([])
+    expect(docRowProblems(row[1], row[2], edited).length).toBeGreaterThan(0)
+  })
+
+  test.each([
+    ['current CSCB start before AD restore and verification', 'ad', 'start'],
+    ['autostart before current CSCB start', 'start', 'autostart'],
+    ['daily expire before current CSCB start', 'start', 'expire'],
+  ] as const)('sensitivity: re-upgrade rejects %s with all obligation text retained', (_label, earlier, later) => {
+    const fixture = linkTexts(documentedPhases)
+    const paragraph = fixture.match(/^The earlier release ignores Thread Memory[^\n]*$/m)![0]
+    const clauses = {
+      ad: 'after restoring and verifying the newer agent-director with its own store as above',
+      start: 'start the current CSCB',
+      autostart: "re-enable CSCB's autostart (operator action)",
+      expire: 'schedule the daily expire again following switch-over step 11',
+    }
+    const swapped = paragraph.replace(clauses[earlier], 'SWAP_REUPGRADE_CLAUSE')
+      .replace(clauses[later], clauses[earlier]).replace('SWAP_REUPGRADE_CLAUSE', clauses[later])
+    const edited = fixture.replace(paragraph, swapped)
+    expect(edited).not.toBe(fixture)
+    for (const clause of Object.values(clauses)) expect(swapped).toContain(clause)
+    const row = R55_DOWNGRADE_ROWS.find(([label]) => label === 'Downgrading: re-upgrade verifies AD before current CSCB and restores automation after startup')!
+    expect(docRowProblems(row[1], row[2], fixture)).toEqual([])
+    expect(docRowProblems(row[1], row[2], edited).length).toBeGreaterThan(0)
   })
 
   test.each(DOWNGRADE_OPERATIONS)('sensitivity: removing the executable %s fails even when its words survive in a comment', (_label, pattern) => {
@@ -10084,8 +10177,31 @@ describe('R55: documented downgrade matches the executed safety barriers', () =>
     }
   })
 
+  test.each([
+    ['joint rollback before installing the previous package', '(cd "${INSTALL}" && bun install', 'joint_ad_rollback'],
+    ['joint rollback after switching to the previous CLI', 'joint_ad_rollback', 'CURRENT_CLI="${SCENARIO_CLI}"'],
+    ['joint rollback after the previous startup', 'joint_ad_rollback', 'joint_ad_start_historical'],
+    ['candidate restore before restoring current authority', 'restore_stopped_downgrade', 'joint_ad_restore'],
+    ['candidate restore after switching back to the current CLI', 'joint_ad_restore', 'SCENARIO_CLI="${CURRENT_CLI}"'],
+    ['candidate restore after the current startup', 'joint_ad_restore', 'start_server --live'],
+  ])('sensitivity: %s fails the ordered operations', (_label, earlier, later) => {
+    const original = script()
+    // Select whole executable lines. lastIndexOf chooses the final current
+    // startup, rather than one of the earlier start/tidy operations.
+    const start = original.indexOf(`\n${earlier}`) + 1
+    const end = original.lastIndexOf(`\n${later}`) + 1
+    expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start)
+    const firstEnd = original.indexOf('\n', start), lastEnd = original.indexOf('\n', end)
+    const first = original.slice(start, firstEnd), last = original.slice(end, lastEnd)
+    const edited = original.slice(0, start) + last + original.slice(firstEnd, end) + first + original.slice(lastEnd)
+    expect(edited).not.toBe(original)
+    expect(downgradeOperationProblems(original)).toEqual([])
+    expect(downgradeOperationProblems(edited).length).toBeGreaterThan(0)
+  })
+
   // real_prepare selects the actual executable once during setup. It does not
-  // reinstall a pin after the old package: the same AD launch config governs it.
+  // reinstall a pin after the old package: joint rollback writes that selected
+  // executable into the historical AD's separate launch config.
   const nativeSelection = [
     /^\s*REAL_CLAUDE_VERSION="\$\{1:-/m,
     /^\s*REAL_CLAUDE="\/opt\/claude-code\/\$\{REAL_CLAUDE_VERSION\}\/claude"$/m,

@@ -396,8 +396,8 @@ DISPLAY_NEXT=0
 # belong to the conversation, so never replay its consumed prefix in a new PID.
 # The legacy route keeps its original per-process cursor and file I/O.
 DISPLAY_CURSOR="${DISPLAY_CONTROL}.cursor"
-if (( COVERED )) && [[ -n "${RESUME_SID}" && "${MODE}" == "${MODE_DISPLAYED_STATES}" && -f "${DISPLAY_CURSOR}" ]]; then
-    [[ -f "${DISPLAY_CONTROL}" ]] || stub_self_exit cursor 1
+if (( COVERED )) && [[ -n "${RESUME_SID}" && ( -e "${DISPLAY_CONTROL}" || -e "${DISPLAY_CURSOR}" ) ]]; then
+    [[ -f "${DISPLAY_CONTROL}" && -f "${DISPLAY_CURSOR}" ]] || stub_self_exit cursor 1
     mapfile -t cursor_lines < "${DISPLAY_CURSOR}"
     (( ${#cursor_lines[@]} == 1 )) && [[ "${cursor_lines[0]}" =~ ^(0|[1-9][0-9]{0,8})$ ]] || stub_self_exit cursor 1
     DISPLAY_NEXT="${cursor_lines[0]}"

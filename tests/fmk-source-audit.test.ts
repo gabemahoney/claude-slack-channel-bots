@@ -7317,7 +7317,7 @@ printf 'tail\\n\\n' >&2
         cleanupBlockedWake()
       }
     })
-  test('covered same-session reconnect retains consumed controls and accepts one fresh receipt', async () => {
+  test.each(['displayed-states', 'at-once'])('covered same-session reconnect into %s retains consumed controls and accepts one fresh receipt', async mode => {
     const first = await fixture(true, undefined, 'displayed-states', undefined, undefined, 'idle')
     let resumed: Awaited<ReturnType<typeof fixture>> | undefined
     try {
@@ -7328,7 +7328,7 @@ printf 'tail\\n\\n' >&2
       const control = join(root, `stub-claude-hooks.${old.session_id}`)
       writeFileSync(control, `receipt:${old.text_hash}\n`)
       const receipts = () => readFileSync(join(root, `stub-claude-hooks.${old.session_id}.jsonl`), 'utf8')
-        .trim().split('\n').map(line => JSON.parse(line)).filter(r => r.command === 'receipt')
+        .trim().split('\n').map(line => JSON.parse(line)).filter(r => ['receipt', 'ordinary-receipt'].includes(r.command))
       await first.wait(() => first.rows('Stop').length === 1 && receipts().length === 1)
       // AD's conditional covered pause is keyless SIGTERM, then resume of
       // the same conversation. No native AD, tmux or agent runs here.
@@ -7337,7 +7337,7 @@ printf 'tail\\n\\n' >&2
       const predecessorExit = exitRows()
       expect(predecessorExit).toEqual([{ cause: 'exit-unattributed', pid: old.pid,
         session_hash: createHash('sha256').update(old.session_id).digest('hex'), at: expect.any(String) }])
-      resumed = await fixture(true, undefined, 'displayed-states', old.session_id)
+      resumed = await fixture(true, undefined, mode, old.session_id)
       const next = resumed
       await next.wait(() => next.rows('SessionStart').length === 2)
       await next.send(['after reconnect'])
@@ -7345,12 +7345,14 @@ printf 'tail\\n\\n' >&2
       const current = next.submissions()[1]
       expect(current.session_id).toBe(old.session_id)
       expect(current.pid).not.toBe(old.pid)
-      expect(next.rows('Stop')).toHaveLength(1)
-      writeFileSync(control, readFileSync(control, 'utf8') + `receipt:${current.text_hash}\n`)
+      if (mode === 'displayed-states') {
+        expect(next.rows('Stop')).toHaveLength(1)
+        writeFileSync(control, readFileSync(control, 'utf8') + `receipt:${current.text_hash}\n`)
+      }
       await next.wait(() => next.rows('Stop').length === 2 && receipts().length === 2)
       const records = readFileSync(join(root, `stub-claude-hooks.${old.session_id}.jsonl`), 'utf8')
         .trim().split('\n').map(line => JSON.parse(line))
-      expect(records.filter(r => r.command === 'receipt').map(r => r.text_hash)).toEqual([old.text_hash, current.text_hash])
+      expect(records.filter(r => ['receipt', 'ordinary-receipt'].includes(r.command)).map(r => r.text_hash)).toEqual([old.text_hash, current.text_hash])
       expect(records.filter(r => r.command === 'receipt-mismatch')).toEqual([])
       await next.send(['__CSCB_TEST_EXIT__'])
       expect(await next.ended).toBe(0)
@@ -7361,13 +7363,60 @@ printf 'tail\\n\\n' >&2
       if (resumed) { resumed.child.kill(); await resumed.ended }
     }
   })
-  test.each(['', 'bad\n', '1\n2\n', '2\n'])('covered resume refuses invalid or truncated control history: %j', async cursor => {
+  test.each(['displayed-states', 'at-once'].flatMap(mode =>
+    ['', 'bad\n', '1\n2\n', '2\n', undefined, null].map(cursor => ({ mode, cursor }))))('covered $mode resume refuses invalid or truncated control history: $cursor', async ({ mode, cursor }) => {
     const session = '11111111-1111-4111-8111-111111111111'
-    writeFileSync(join(root, `stub-claude-hooks.${session}`), 'main-agent\n')
-    writeFileSync(join(root, `stub-claude-hooks.${session}.cursor`), cursor)
-    const f = await fixture(true, undefined, 'displayed-states', session)
+    if (cursor !== null) writeFileSync(join(root, `stub-claude-hooks.${session}`), 'main-agent\n')
+    if (cursor !== undefined) writeFileSync(join(root, `stub-claude-hooks.${session}.cursor`), cursor ?? '1\n')
+    const f = await fixture(true, undefined, mode, session)
     expect(await f.ended).toBe(1)
     expect(f.submissions()).toEqual([])
+  })
+  test.each([1, 94])('covered ordinary resume keeps %i consumed manual controls and consumes a new control once', count => {
+    const worker = readFileSync(join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), 'utf8')
+    const declaration = (name: string) => worker.match(new RegExp('^' + name + '\\(\\) \\{[\\s\\S]*?^\\}', 'm'))![0]
+    const init = worker.slice(worker.indexOf('DISPLAY_CONTROL='), worker.indexOf('display_record() {'))
+    const loop = worker.slice(worker.lastIndexOf('\nwhile :; do')).split('\n')[2]!
+    expect(loop).toContain('COVERED && REPORTED')
+    const control = join(root, 'stub-claude-hooks.fixture-session')
+    const history = (`receipt:${'a'.repeat(64)}\n`).repeat(count)
+    writeFileSync(control, history)
+    writeFileSync(control + '.cursor', `${count}\n`)
+    // Execute the real source's initialization, dispatch and covered-loop
+    // prelude. Only hooks/polling are inert: no AD, native worker or MCP.
+    const result = spawnSync('/bin/bash', ['-c', `set -euo pipefail
+STUB_DIR="$HOME"; SESSION_ID=fixture-session; RESUME_SID=fixture-session
+COVERED=1; REPORTED=1; MODE=at-once; MODE_DISPLAYED_STATES=displayed-states
+${declaration('stub_self_exit')}
+${init}
+${declaration('display_controls')}
+PROMPT_HOOKS=(); HOOK_FILE="$HOME/hook"
+display_payload() { :; }
+fire_hooks() { printf 'hook\\n' >> "$HOME/consumed"; }
+display_record() { printf '%s:%s\\n' "$1" "$2" >> "$HOME/records"; }
+poll_wakes() { printf 'polled:%s\\n' "$DISPLAY_NEXT"; }
+${loop}
+printf 'working\\n' >> "$DISPLAY_CONTROL"
+${loop}
+${loop}
+`], { encoding: 'utf8', timeout: 2000, env: hostSafeChildEnv(root, { tools: ['mv'] }) })
+    expect(result.error).toBeUndefined(); expect(result.stderr).toBe(''); expect(result.status).toBe(0)
+    expect(result.stdout).toBe(`polled:${count}\npolled:${count + 1}\npolled:${count + 1}\n`)
+    expect(readFileSync(control + '.cursor', 'utf8')).toBe(`${count + 1}\n`)
+    expect(readFileSync(control, 'utf8')).toBe(history + 'working\n')
+    expect(readFileSync(join(root, 'consumed'), 'utf8')).toBe('hook\n')
+    expect(readFileSync(join(root, 'records'), 'utf8')).toBe('working:UserPromptSubmit\n')
+  })
+  test.each(['displayed-states', 'at-once'])('covered %s resume refuses a cursor beyond the newline-complete history', async mode => {
+    const session = '11111111-1111-4111-8111-111111111111'
+    const control = join(root, `stub-claude-hooks.${session}`)
+    writeFileSync(control, 'main-agent')
+    writeFileSync(control + '.cursor', '1\n')
+    const f = await fixture(true, undefined, mode, session)
+    expect(await f.ended).toBe(1)
+    expect(f.submissions()).toEqual([])
+    expect(readFileSync(control, 'utf8')).toBe('main-agent')
+    expect(readFileSync(control + '.cursor', 'utf8')).toBe('1\n')
   })
   test('without FileChanged typed CR keeps legacy hook I/O and exact take-in', async () => {
     const f = await fixture(false)

@@ -795,10 +795,6 @@ jq -n --arg name "${P_NAME}" --arg creds "${CREDS_DIR}/p.json" --arg work "${P_W
 
 echo "${TEST_NAME}: floor ${FLOOR}, release ${REL_VERSION}, passing wrapper ${PASSING_VERSION}, re-check every ${RECHECK_S}s, ErrInvalidFlags class ${INVALID_FLAGS_CLASS}"
 
-t20_asset_failure() {
-    printf 'historical-assets: stage=%s asset=%s\n' "$1" "${2:-metadata}" >&2
-}
-
 t20_keep_historical_failure() {
     require_ci_image t20_keep_historical_failure
     require_scenario_home t20_keep_historical_failure
@@ -816,36 +812,7 @@ t20_keep_historical_failure() {
 }
 on_failure t20_keep_historical_failure
 
-# Both acquisition routes use the immutable record printed from the repo pins.
-t20_historical_assets() {
-    require_ci_image t20_historical_assets
-    require_scenario_home t20_historical_assets
-    local record="$1" target="$2" kit_root="${3:-/opt/cscb-kit/historical-ad}" version asset field expected actual url
-    [[ "${target}" == "${SCENARIO_ROOT}/"* && -d "${target}" ]] || { t20_asset_failure target-directory; return 1; }
-    version="$(jq -er '.version|select(test("^[0-9]+[.][0-9]+[.][0-9]+$"))' "${record}")" || { t20_asset_failure release-version "${asset:-metadata}"; return 1; }
-    local kit="${kit_root}/v${version}"
-    for asset in agent-director-linux-amd64 agent-director-admin-linux-amd64 install.sh; do
-        case "${asset}" in
-            agent-director-linux-amd64) field=binary_sha256 ;;
-            agent-director-admin-linux-amd64) field=admin_sha256 ;;
-            install.sh) field=installer_sha256 ;;
-        esac
-        expected="$(jq -er --arg field "${field}" '.[$field]|select(test("^[0-9a-f]{64}$"))' "${record}")" || { t20_asset_failure expected-hash "${asset:-metadata}"; return 1; }
-        if [[ -d "${kit}" ]]; then
-            [[ -f "${kit}/${asset}" && ! -L "${kit}/${asset}" ]] || { t20_asset_failure local-file "${asset:-metadata}"; return 1; }
-            cp -- "${kit}/${asset}" "${target}/${asset}" || { t20_asset_failure local-copy "${asset:-metadata}"; return 1; }
-        else
-            url="https://github.com/gabemahoney/agent-director/releases/download/v${version}/${asset}"
-            if [[ "${asset}" == install.sh ]]; then
-                url="https://raw.githubusercontent.com/gabemahoney/agent-director/v${version}/skills/install-agent-director/install.sh"
-            fi
-            curl -fLsS --retry 3 --max-time 120 "${url}" -o "${target}/${asset}" || { t20_asset_failure download "${asset:-metadata}"; return 1; }
-        fi
-        actual="$(sha256sum "${target}/${asset}")" || { t20_asset_failure actual-hash "${asset:-metadata}"; return 1; }
-        [[ "${actual%% *}" == "${expected}" ]] || { t20_asset_failure hash-equality "${asset:-metadata}"; return 1; }
-    done
-    chmod 755 "${target}/agent-director-linux-amd64" "${target}/agent-director-admin-linux-amd64" "${target}/install.sh" || { t20_asset_failure chmod; return 1; }
-}
+source "$(dirname "$0")/lib/historical-ad.sh"
 
 # Count both worker records: the historical installer can legitimately run
 # `claude mcp get` before the refused start. Missing files mean zero lines.
@@ -873,7 +840,7 @@ t20_no_new_workers() {
     mkdir -p "${historical}" "${SCENARIO_ROOT}/floor-home"
     bun "${TEXTS}" preAgentDeliveryRelease > "${historical}/release.json"
     old_version="$(jq -er .version "${historical}/release.json")"
-    t20_historical_assets "${historical}/release.json" "${historical}" \
+    historical_ad_assets "${historical}/release.json" "${historical}" \
         || fail 'historical AD assets missing or immutable hash mismatch'
     export HOME="${SCENARIO_ROOT}/floor-home"
     _scenario_ad_contract release

@@ -150,9 +150,9 @@ curl() {
     local asset="\${6##*/}"
     cp "$HOME/remote/$asset" "\${8}"
 }
-${declaration(script('test-20-fmk-old-binary.sh'), 't20_asset_failure')}
-${declaration(script('test-20-fmk-old-binary.sh'), 't20_historical_assets')}
-t20_historical_assets "$HOME/record.json" "$HOME/target" "$HOME/kit"`], {
+${declaration(script('lib/historical-ad.sh'), 'historical_ad_asset_failure')}
+${declaration(script('lib/historical-ad.sh'), 'historical_ad_assets')}
+historical_ad_assets "$HOME/record.json" "$HOME/target" "$HOME/kit"`], {
         encoding: 'utf8', timeout: 3000, env: hostSafeChildEnv(home, { tools: ['bash', 'jq', 'cp', 'sha256sum', 'chmod'] }),
       })
       expect(result.error).toBeUndefined()

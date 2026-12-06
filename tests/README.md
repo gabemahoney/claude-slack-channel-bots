@@ -535,7 +535,7 @@ tests/
     test-37-fmk-real-mcp.sh        # server restart, test-only MCP drop, deferred reconnect and an occupied draft; failure logs retain redacted recorded AD calls
     test-38-fmk-real-cron.sh       # three down-persona fires in order, fire-time timestamps and non-loopback bind
     test-39-fmk-real-fidelity.sh   # Unicode body/attribute rewrites, NFD attachment/display names, paste frames, 850/1,400/1,900-byte bodies; exact receipts, no retype (a send AD refused inside its attempt's window typed nothing), one take-in per part
-    test-40-fmk-real-downgrade.sh  # operator downgrade to published 0.18.0 on native Claude 2.1.280, preserved references, held/queued content and untouched Thread Memory
+    test-40-fmk-real-downgrade.sh  # joint rollback to CSCB 0.18.0/AD 0.18.8 on native Claude 2.1.280; separate stores, guarded old start, candidate restore, queue/Thread Memory evidence
     test-41-fmk-real-codex.sh      # guarded Codex 0.159.2 D1 receipt-only gate: native observations, FIFO/faults,
                                    # actual harness SIGKILL/recovery and trailing @/$ fidelity; final native gate passed
     test-42-fmk-displayed-current.sh # explicit Typed delayed legacy receipt proof: raw working/displayed idle_screen; aged permissions stay check_permission;
@@ -4389,8 +4389,9 @@ The get line's `spawn` (what that line calls a plain spawn,
 `src/session-manager.ts` `spawnForPersona`) has no export and is quoted
 too.
 
-Test 20 prefers `/opt/cscb-kit/historical-ad/v0.18.8/` for its three historical
-assets: `agent-director-linux-amd64`, `agent-director-admin-linux-amd64` and
+`lib/historical-ad.sh` shares the immutable assets between Test 20 and Test 40
+(model lane 2a), preferring `/opt/cscb-kit/historical-ad/v0.18.8/` for all three
+historical assets: `agent-director-linux-amd64`, `agent-director-admin-linux-amd64` and
 `install.sh`, each checked against its immutable sha256 in the existing
 `preAgentDeliveryRelease` record. See [the three pins and acquisition contract](../docs/testing-guide.md#busy-send-integration-and-candidate-ad);
 missing/symlinked files or wrong hashes in an existing kit fail without curl.
@@ -4408,6 +4409,21 @@ installer's own `claude mcp get` probe and its existing records are allowed.
 `round11-repairs.test.ts` exercises the extracted sequence with inert install/start
 seams: absent or preexisting records pass, while a new launch or args-only record
 during the refused start fails.
+
+Test 40's `lib/joint-ad-rollback.sh` requires the server stopped, remaining
+scenario-owned tmux callers closed and an affirmative AD list containing only
+ended/missing rows before switching stacks. It retains the candidate AD directory
+with its store and installs historical AD 0.18.8 into a separate fresh store;
+the guarded historical CSCB start refuses a still-installed candidate binary
+by checking the historical hash/version/commit.
+
+After stopping the historical stack, restore and verify the retained candidate
+AD with its own store before the current server restarts. Only shim audit logs
+cross directory switches, preserving the complete main-log prefix and end-record
+offsets; candidate database/config/install bytes stay with the candidate.
+`historical-ad-rollback.test.ts` exercises the actual helpers with inert callers
+and installer, including pre-mutation asset failures, stopped/live/pending caller
+checks, forbidden historical starts, separate stores, restoration and log continuity.
 
 Test 20’s historical release printer reads only five validated literal exports
 from the shared versions-helper source, without executing/importing its client.
@@ -4961,6 +4977,13 @@ proves worker receipt. Test 50 also verifies the exact transcript content after
 its receipt control. Test 29's drain uses the same shared receipt view as
 Tests 46/47/65/66/67. No scenario pins its launch to the legacy route.
 
+Covered control history and its consumed cursor belong to the conversation
+across manual and ordinary (`at-once`) resumes. Partial history never justifies
+a consumed cursor: if either history file exists, both must be regular, with a
+valid cursor bounded by the newline-complete consumed prefix. `fmk-source-audit.test.ts` exercises both
+resume modes, 1/94 consumed receipt commands and one subsequent control consumed
+once; invalid/missing/incomplete history is refused without altering its bytes.
+
 Covered Held custody is legal before the predecessor finishes only with the exact pair's affirmative durable AD Result (`get-delivery`); unknown/missing Results and pairs reused across queue items/parts fail. Successor hand-over/take-in must follow predecessor receipt and Stop.
 
 Test 46 and the shared recovery helper mark manual workers before crash, then observe the reconnect after the head release before another strict receipt. `shared-stub-lifecycle.ts` requires a replacement live worker and a new own MCP connection with unchanged identity/cwd; it never sends controls or resumes.
@@ -4985,7 +5008,7 @@ Test 29 arms the same pre-cleanup collector only during `permission_phase`, incl
 
 | Regression | Coverage |
 |---|---|
-| `fmk-source-audit.test.ts` | Fake-hook covered loop with ordered ordinary Message hashes and a sole-sentinel take-in record before UPS, no ordinary receipt/Stop for that sentinel, a direct-child stderr pipe (AD write deadlines), discarded stdout and exact hook exit status, exact wrapper/escapes, batch boundaries/trailing LF, repeated wake, Stop, sentinel, missing hooks, foreign path, displayed hold/release, same-session covered reconnect without consumed-control replay, invalid/truncated control-history refusal and legacy typed input; covered-only unattributed exit records for TERM/INT/HUP (original signal status), single-PID SIGTERM within one second in covered and legacy read-loop/foreground-hook states with no spawn timeout, plus pty TERM/HUP controls holding the journal lock past the read alarm (survivor State/SigBlk on failure), uncaught failure and SIGKILL no-record controls, hook settings, cursor/control refusal, receipt mismatch, duplicate held input, fixture I/O, malformed wake, nonzero hook, closed stdin, sentinel, pause, linger and explicitly assigned normal exit; no legacy exit records; actual covered/legacy held-head, FIFO, negative-custody, completion and pending predicates across Tests 46/47/50/65/66/67, including overtaking and missing receipt/Stop negatives. Refiring is inert in host controls; no AD, tmux or MCP runs. |
+| `fmk-source-audit.test.ts` | Fake-hook covered loop with ordered ordinary Message hashes and a sole-sentinel take-in record before UPS, no ordinary receipt/Stop for that sentinel, a direct-child stderr pipe (AD write deadlines), discarded stdout and exact hook exit status, exact wrapper/escapes, batch boundaries/trailing LF, repeated wake, Stop, sentinel, missing hooks, foreign path, displayed hold/release, same-conversation covered reconnect across manual and ordinary (`at-once`) resumes without consumed-control replay, conversation-owned history/cursor restoration, 1/94-consumed-command initialization/dispatch controls and invalid/missing/truncated control-history refusal and legacy typed input; covered-only unattributed exit records for TERM/INT/HUP (original signal status), single-PID SIGTERM within one second in covered and legacy read-loop/foreground-hook states with no spawn timeout, plus pty TERM/HUP controls holding the journal lock past the read alarm (survivor State/SigBlk on failure), uncaught failure and SIGKILL no-record controls, hook settings, cursor/control refusal, receipt mismatch, duplicate held input, fixture I/O, malformed wake, nonzero hook, closed stdin, sentinel, pause, linger and explicitly assigned normal exit; no legacy exit records; actual covered/legacy held-head, FIFO, negative-custody, completion and pending predicates across Tests 46/47/50/65/66/67, including overtaking and missing receipt/Stop negatives. Refiring is inert in host controls; no AD, tmux or MCP runs. |
 | `host-safety.test.ts` | Notice end keeps legacy waiting-only transitions; covered working requires a fresh exact-sentinel record from the same session, instance and worker. Explicit covered resume requires fresh queued-work take-in from the new worker PID/session matched to a new AD request intent and exact fixed part, then actual waiting. Foreign/stale/missing/refused evidence, changed row/request facts and failure to reach the final state remain failures; legacy and server-start resume stay unchanged. Reconnect collection covers an unattributed predecessor exit plus replacement, self-exit without replacement, absent evidence, legacy no-collection, safe projection and timeout remaining a failure. |
 | `stub-submission-audit.test.ts`, `fmk-texts-entries.test.ts` | AD-selected route with matching request/part/session/hash/time, missing/foreign take-in refusal, covered FIFO release controls, proven ordinary-to-manual history, receipt/control timing, recovery history and unchanged legacy evidence. |
 | `shared-stub-lifecycle.test.ts` | Covered reconnect through transient missing/ended/pending to a replacement worker and new MCP connection, same identity/cwd, bounded no-resume/dead-worker failures, invalid cursor, strict wrong-hash/duplicate receipt refusal, shared-clock deadline/timer checks, no runtime injection in shared-recovery scripts, per-client in-process tracing with no extra AD calls, server-log outcome projection, PID/session/time-bound exit summaries, absent-evidence wording without inferring an unattempted reconnect, leakage controls and covered-to-legacy trace disarming for both legacy row shapes. Synthetic evidence only. |
@@ -5762,4 +5785,4 @@ either suite above:
   the run order, updates the matching check in `ci-live/checks/` in the same
   edit.
 
-Test 32 measures strict/open thread-selected real-agent deliveries alongside its DM series, including concurrent shared-state writes and delayed/hung name lookups. Test 40 follows the maintained downgrade procedure using the pinned 0.18.0 package, saved queue/hold evidence and preserved Thread Memory files.
+Test 32 measures strict/open thread-selected real-agent deliveries alongside its DM series, including concurrent shared-state writes and delayed/hung name lookups. Test 40 follows the maintained joint downgrade procedure using CSCB 0.18.0 and shared historical AD 0.18.8 assets, separate AD stores, guarded historical start and candidate/store restoration before current restart, retaining saved queue/hold evidence, shim-log continuity and preserved Thread Memory files.
