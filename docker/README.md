@@ -2949,6 +2949,15 @@ archive to a new run directory. `--resume` on the operator command only
 collects that existing run; it never launches it again. A host-key/bastion
 failure is FAIL. Neither command changes known_hosts.
 
+The remote parent and each run directory are mode 0700. Archive extraction
+and the runner use an explicit `umask 022`, retaining checkout modes (0644
+files, 0755 executables/directories) for container inputs and generated
+contexts.
+
+After SCP, the plain kit is made readable and its directories and executables
+traversable/executable before launch. The evidence directory stays 0700 and
+the manifest 0600 through their explicit creation modes.
+
 For an approved second attempt, use a new empty sibling output directory;
 the standalone operator command needs no scheduler `jobs.json` there:
 

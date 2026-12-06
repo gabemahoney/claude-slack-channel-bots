@@ -53,11 +53,14 @@ export function stageCollabKit(tree: string, stage: string): void {
 }
 export async function startCollab(transfer: Transfer, remote: string, archive: Uint8Array, kit: string, commit: string): Promise<void> {
   // The directory must be new. A lost reply is an uncertain start, never a retry.
-  const unpack = `umask 077; mkdir -p cscb-sched-lanes && mkdir ${shellWord(remote)} && mkdir ${shellWord(remote + '/tree')} && tar -x -C ${shellWord(remote + '/tree')}`
+  // Keep the run private, but preserve checkout modes inside Docker contexts.
+  const unpack = `umask 077; mkdir -p -m 700 cscb-sched-lanes && chmod 700 cscb-sched-lanes && mkdir -m 700 ${shellWord(remote)} && umask 022 && mkdir ${shellWord(remote + '/tree')} && tar -x -C ${shellWord(remote + '/tree')}`
   if ((await transfer.call(sshArgs(unpack), archive)).code !== 0) throw new Error('collab1 SSH/archive failed; check operator host-key, bastion and reachability (no retry)')
   if ((await transfer.call(['scp', '-r', kit, `${CODEX_HOST}:${remote}/kit`])).code !== 0) throw new Error('collab1 SCP kit failed (no retry)')
-  const runner = `export PATH="$HOME/.local/bin:$PATH"; exec bun "$HOME/${remote}/kit/collab1-remote.ts" "$HOME/${remote}" ${commit} ${CODEX_MODEL}`
-  const launch = `nohup bash -lc ${shellWord(runner)} >/dev/null 2>&1 </dev/null &`
+  const runner = `umask 022; export PATH="$HOME/.local/bin:$PATH"; exec bun "$HOME/${remote}/kit/collab1-remote.ts" "$HOME/${remote}" ${commit} ${CODEX_MODEL}`
+  // SCP can apply the remote shell's restrictive mask. Repair only the plain
+  // kit beneath the private run; a failed chmod must prevent the background start.
+  const launch = `chmod -R u=rwX,go=rX ${shellWord(remote + '/kit')} && (nohup bash -lc ${shellWord(runner)} >/dev/null 2>&1 </dev/null &)`
   if ((await transfer.call(sshArgs(launch))).code !== 0) throw new Error('collab1 launch unconfirmed; resume only, never relaunch')
 }
 export async function collectCollab(transfer: Transfer, remote: string, output: string): Promise<CollabManifest> {

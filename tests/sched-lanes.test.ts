@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import * as ci from '../scripts/ci-run.ts'
@@ -365,6 +365,72 @@ describe('clean commit and collab1 operator boundary', () => {
     expect(text).not.toMatch(/BatchMode|StrictHostKeyChecking|accept-new|known_hosts|ANTHROPIC|GH_TOKEN|OPENAI_API_KEY/)
     expect(text).toContain('gpt-6.1-sol')
     expect(sshArgs('true')).toEqual(['ssh', 'gmahoney-collab1', 'true'])
+  })
+  test.each([false, true])('collab1 extraction modes keep a private run and readable archive (existing parent: %s)', async existingParent => {
+    const root = scratch(), source = join(root, 'source'), remote = remoteDirectory(sha, '1234567890abcdef')
+    mkdirSync(join(source, 'nested'), { recursive: true })
+    writeFileSync(join(source, 'nested/readable'), 'fixture bytes\n')
+    writeFileSync(join(source, 'nested/executable'), '#!/bin/sh\nexit 0\n')
+    for (const [path, mode] of [['nested', 0o755], ['nested/readable', 0o644], ['nested/executable', 0o755]] as const) chmodSync(join(source, path), mode)
+    const archive = Bun.spawnSync(['tar', '-c', '-f', '-', '-C', source, 'nested'], { env: hostSafeChildEnv(root, { tools: ['tar'] }), stdout: 'pipe', stderr: 'pipe', timeout: 5000 })
+    expect(archive.exitCode).toBe(0)
+    const calls: { argv: string[]; input?: Uint8Array }[] = []
+    await startCollab({ async call(argv, input) { calls.push({ argv, input }); return { code: 0, text: '' } } }, remote, archive.stdout, '/fixture/kit', sha)
+    const parent = join(root, 'cscb-sched-lanes'), runDir = join(root, remote), tree = join(runDir, 'tree')
+    if (existingParent) { mkdirSync(parent); chmodSync(parent, 0o755) }
+    const unpack = calls[0]!.argv[2]!
+    const run = () => Bun.spawnSync(['bash', '-c', unpack], { cwd: root, stdin: calls[0]!.input, env: hostSafeChildEnv(root, { tools: ['bash', 'mkdir', 'chmod', 'tar'] }), stdout: 'pipe', stderr: 'pipe', timeout: 5000 })
+    const extracted = run()
+    expect(extracted.exitCode).toBe(0)
+    const mode = (path: string) => statSync(path).mode & 0o777
+    expect(mode(parent)).toBe(0o700); expect(mode(runDir)).toBe(0o700)
+    expect(mode(tree)).toBe(0o755); expect(mode(join(tree, 'nested'))).toBe(0o755)
+    expect(mode(join(tree, 'nested/readable'))).toBe(0o644)
+    expect(mode(join(tree, 'nested/executable'))).toBe(0o755)
+    expect(readFileSync(join(tree, 'nested/readable'), 'utf8')).toBe('fixture bytes\n')
+    expect(unpack).toBe(`umask 077; mkdir -p -m 700 cscb-sched-lanes && chmod 700 cscb-sched-lanes && mkdir -m 700 '${remote}' && umask 022 && mkdir '${remote}/tree' && tar -x -C '${remote}/tree'`)
+    const before = treeDigest(tree), repeated = run()
+    expect(repeated.exitCode).not.toBe(0); expect(treeDigest(tree)).toBe(before)
+    assertNoLeak({ archive: { stderr: archive.stderr }, extracted: { stdout: extracted.stdout, stderr: extracted.stderr }, repeated: { stdout: repeated.stdout, stderr: repeated.stderr } })
+  })
+  test('collab1 launch modes repair the copied kit, explicitly set 022 and retain private evidence and manifest', async () => {
+    const root = scratch(), remote = remoteDirectory(sha, '1234567890abcdef'), calls: string[][] = []
+    await startCollab({ async call(argv) { calls.push(argv); return { code: 0, text: '' } } }, remote, new Uint8Array(), '/fixture/kit', sha)
+    const runner = `umask 022; export PATH="$HOME/.local/bin:$PATH"; exec bun "$HOME/${remote}/kit/collab1-remote.ts" "$HOME/${remote}" ${sha} ${CODEX_MODEL}`
+    const launch = calls[2]![2]!
+    expect(launch).toBe(`chmod -R u=rwX,go=rX '${remote}/kit' && (nohup bash -lc '${runner}' >/dev/null 2>&1 </dev/null &)`)
+    const syntax = Bun.spawnSync(['bash', '-n'], { stdin: Buffer.from(launch), env: hostSafeChildEnv(root, { tools: ['bash'] }), stdout: 'pipe', stderr: 'pipe', timeout: 5000 })
+    expect(syntax.exitCode).toBe(0)
+    // With no uploaded kit, permission preparation must fail before any launch.
+    const missing = Bun.spawnSync(['bash', '-c', launch], { cwd: root, env: hostSafeChildEnv(root, { tools: ['bash', 'chmod'] }), stdout: 'pipe', stderr: 'pipe', timeout: 5000 })
+    expect(missing.exitCode).not.toBe(0)
+    const kit = join(root, remote, 'kit')
+    mkdirSync(join(kit, 'base/docker'), { recursive: true, mode: 0o700 })
+    writeFileSync(join(kit, 'base/Dockerfile'), 'fixture', { mode: 0o600 })
+    writeFileSync(join(kit, 'base/docker/install.sh'), '#!/bin/sh\nexit 0\n', { mode: 0o700 })
+    const fixModes = launch.slice(0, launch.indexOf(' && ('))
+    const fixed = Bun.spawnSync(['bash', '-c', fixModes], { cwd: root, env: hostSafeChildEnv(root, { tools: ['bash', 'chmod'] }), stdout: 'pipe', stderr: 'pipe', timeout: 5000 })
+    expect(fixed.exitCode).toBe(0)
+    const mode = (path: string) => statSync(path).mode & 0o777
+    expect(mode(join(root, remote))).toBe(0o700)
+    for (const path of ['', 'base', 'base/docker']) expect(mode(join(kit, path))).toBe(0o755)
+    expect(mode(join(kit, 'base/Dockerfile'))).toBe(0o644)
+    expect(mode(join(kit, 'base/docker/install.sh'))).toBe(0o755)
+    // Execute the captured inner wrapper against an inert scratch bun, never
+    // the remote helper or either test runner. A restrictive caller mask loses.
+    mkdirSync(join(root, '.local/bin'), { recursive: true })
+    writeFileSync(join(root, '.local/bin/bun'), '#!/bin/sh\numask > "$HOME/runner-mask"\nprintf "%s\\n" "$@" > "$HOME/runner-args"\nmkdir "$HOME/generated-context"\n: > "$HOME/generated-package"\n', { mode: 0o755 })
+    const inner = launch.match(/nohup bash -lc '([^']+)'/)![1]!
+    const launched = Bun.spawnSync(['bash', '-c', `umask 077; ${inner}`], { cwd: root, env: hostSafeChildEnv(root, { tools: ['bash', 'mkdir'] }), stdout: 'pipe', stderr: 'pipe', timeout: 5000 })
+    expect(launched.exitCode).toBe(0)
+    expect(parseInt(readFileSync(join(root, 'runner-mask'), 'utf8').trim(), 8)).toBe(0o022)
+    expect(readFileSync(join(root, 'runner-args'), 'utf8').trim().split('\n')).toEqual([join(kit, 'collab1-remote.ts'), join(root, remote), sha, CODEX_MODEL])
+    expect(mode(join(root, 'generated-context'))).toBe(0o755)
+    expect(mode(join(root, 'generated-package'))).toBe(0o644)
+    const source = readFileSync(join(repo, 'scripts/sched-lanes/collab1-remote.ts'), 'utf8')
+    expect(source).toContain('mkdirSync(evidence, { recursive: true, mode: 0o700 })')
+    expect(source).toContain("writeFileSync(join(root, 'manifest.json.tmp'), JSON.stringify(manifest) + '\\n', { mode: 0o600 })")
+    assertNoLeak({ calls, observations: [syntax, missing, fixed, launched].map(r => ({ stdout: r.stdout, stderr: r.stderr })), mask: writtenFile(join(root, 'runner-mask')), args: writtenFile(join(root, 'runner-args')) })
   })
   test('collection resumes the existing remote run without launching or copying an unsafe export', async () => {
     const root = scratch(), calls: string[][] = [], remote = remoteDirectory(sha, '1234567890abcdef')
