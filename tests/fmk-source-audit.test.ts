@@ -2597,7 +2597,8 @@ describe('deliberate pre-0.12 integration contracts', () => {
   const helper = (name: string, source = scenario): string => {
     const match = source.match(new RegExp(`^${name}\\(\\) \\{\n[\\s\\S]*?^\\}`, 'm'))
     expect(match).not.toBeNull()
-    return (name === 'handle_line' ? helper('take_in', source) + '\n' : '') +
+    return (name === '_scenario_assert_reconnect_rows' && source.includes('_scenario_reconnect_proofs()') ? helper('_scenario_reconnect_proofs', source) + '\n' : '') +
+      (name === 'handle_line' ? helper('take_in', source) + '\n' : '') +
       (['take_in', 'exit_on_pause'].includes(name) ? helper('stub_self_exit', source) + '\n' : '') + match![0]
   }
   let home: string
@@ -2903,6 +2904,99 @@ fail() { printf 'REFUSED: %s\\n' "$*"; exit 1; }
 (_scenario_assert_reconnect_rows fixture 42 1000 "$(cat "$HOME/rows")" "$(cat "$HOME/outcomes")")
 printf 'RESULT=%s' "$?"`, ['cat', 'jq'])
     expect(output).toContain(['complete', 'one-enter', 'millisecond-rounding'].includes(mode) ? 'RESULT=0' : 'RESULT=1')
+    if (mode === 'wrong-refusal') expect(output).toContain('recovery clause=prior_refusals')
+    if (mode === 'wrong-row') expect(output).toContain('recovery clause=row_state')
+    if (mode === 'allow-pending-result') expect(output).toContain('recovery clause=allow_pending')
+  })
+  test.each([
+    'proven', 'missing', 'uncertain', 'two-refusals-one-proof', 'two-proven', 'duplicate-proof',
+    'foreign-persona', 'wrong-step', 'before-result', 'after-next-call', 'wrong-refusal', 'relay-refusal',
+  ])('reconnect no-input proof is bound one-to-one: %s', mode => {
+    const text = '--instance-id cscb_control --text /mcp\\ reconnect\\ slack-channel-router --no-enter'
+    const enter = '--instance-id cscb_control --key Enter'
+    const rows = [
+      ['1', '1.000000', '42', 'send-keys', 'cscb_control', text, '101'],
+      ['2', '2.000000', '42', 'send-keys', 'cscb_control', enter, '102'],
+      ['3', '3.000000', '42', 'send-keys', 'cscb_control', enter, '103'],
+    ]
+    const records = rows.map((row, i) => ({ event: 'ad.send_keys.called', instance_id: row[4],
+      caller_pid: Number(row[6]), ts: `1970-01-01T00:00:0${i + 1}.010Z`, row_state: 'waiting',
+      allow_pending: false, outcome: i === 2 ? 'ok' : i === 1 ? 'ErrSubmissionUnconfirmed' : 'ErrTmuxUnresponsive' }))
+    const line = (second: number, step: string) => `[1970-01-01T00:00:0${second}.020Z] [slack] reconnect: "Control" (key=control) outcome=not_started step=${step} next=read-before-retry state=waiting — no input attempted for this call; read AD before retry`
+    let logs = [line(2, 'enter')]
+    if (mode === 'missing') logs = []
+    if (mode === 'uncertain') logs = [logs[0]!.replace('outcome=not_started', 'outcome=submission_unconfirmed')]
+    if (mode === 'two-refusals-one-proof' || mode === 'two-proven') records[0]!.outcome = 'ErrSubmissionUnconfirmed'
+    if (mode === 'two-proven') logs.unshift(line(1, 'text'))
+    if (mode === 'duplicate-proof') logs.push(logs[0]!)
+    if (mode === 'foreign-persona') logs = [logs[0]!.replace('key=control', 'key=other')]
+    if (mode === 'wrong-step') logs = [line(2, 'text')]
+    if (mode === 'before-result') logs = [logs[0]!.replace('02.020Z', '02.009Z')]
+    if (mode === 'after-next-call') logs = [line(3, 'enter')]
+    if (mode === 'wrong-refusal') records[1]!.outcome = 'ErrDialogMaybeOpen'
+    if (mode === 'relay-refusal') records[1]!.outcome = 'ErrSendKeysWhileRelayed'
+    writeFileSync(join(home, 'rows'), rows.map(row => row.join('\t')).join('\n'))
+    writeFileSync(join(home, 'outcomes'), records.map(record => JSON.stringify(record)).join('\n'))
+    writeFileSync(join(home, 'server.log'), logs.join('\n'))
+    const output = shell(`${['_scenario_eval_words', '_scenario_to_us', '_scenario_reconnect_outcomes', '_scenario_assert_reconnect_rows'].map(name => helper(name)).join('\n')}
+fail() { printf 'REFUSED: %s\\n' "$*"; exit 1; }
+SLACK_STATE_DIR="$HOME"
+(_scenario_assert_reconnect_rows fixture 42 1000 "$(cat "$HOME/rows")" "$(cat "$HOME/outcomes")")
+printf 'RESULT=%s' "$?"`, ['cat', 'jq'])
+    const accepted = ['proven', 'two-proven'].includes(mode)
+    expect(output).toContain(accepted ? 'RESULT=0' : 'RESULT=1')
+    if (accepted) {
+      expect(output).toContain('accepted busy-lock not_started persona=control record_index=1 proving_log_line=')
+    } else {
+      expect(output).toContain('recovery clause=prior_refusals')
+      expect(output).toContain('"index":')
+      for (const field of ['caller_pid', 'ts', 'outcome', 'row_state']) expect(output).toContain(`"${field}":`)
+    }
+  })
+  test.each(['length', 'event', 'instance_id', 'row_state', 'allow_pending', 'final_ok', 'prior_refusals'])(
+    'reconnect final guard identifies its violating clause: %s', clause => {
+      const rows = [
+        '1\t1.000000\t42\tsend-keys\tcscb_control\t--text /mcp\\ reconnect\\ slack-channel-router --no-enter\t101',
+        '2\t2.000000\t42\tsend-keys\tcscb_control\t--key Enter\t102',
+      ].join('\n')
+      const records = [0, 1].map(i => ({ event: 'ad.send_keys.called', instance_id: 'cscb_control',
+        caller_pid: 101 + i, ts: `1970-01-01T00:00:0${i + 1}.010Z`, row_state: 'waiting',
+        allow_pending: false, outcome: i ? 'ok' : 'ErrTmuxUnresponsive' }))
+      if (clause === 'length') records.splice(0)
+      if (clause === 'event') records[0]!.event = 'ad.pause.called'
+      if (clause === 'instance_id') records[0]!.instance_id = 'cscb_other'
+      if (clause === 'row_state') records[0]!.row_state = 'working'
+      if (clause === 'allow_pending') records[0]!.allow_pending = true
+      if (clause === 'final_ok') records[1]!.outcome = 'ErrTmuxUnresponsive'
+      if (clause === 'prior_refusals') records[0]!.outcome = 'ErrDialogMaybeOpen'
+      writeFileSync(join(home, 'rows'), rows)
+      writeFileSync(join(home, 'matched'), JSON.stringify(records))
+      // Isolate final guards from correlation, which normally rejects some
+      // malformed records first. No native command or observer is run.
+      const output = shell(`${['_scenario_eval_words', '_scenario_to_us', '_scenario_assert_reconnect_rows'].map(name => helper(name)).join('\n')}
+_scenario_reconnect_outcomes() { cat "$HOME/matched"; }
+fail() { printf 'REFUSED: %s\\n' "$*"; exit 1; }
+(_scenario_assert_reconnect_rows fixture 42 1000 "$(cat "$HOME/rows")" ignored)
+printf 'RESULT=%s' "$?"`, ['cat', 'jq'])
+      expect(output).toContain('RESULT=1')
+      expect(output).toContain(`recovery clause=${clause}`)
+      for (const field of ['index', 'caller_pid', 'ts', 'outcome', 'row_state']) expect(output).toContain(`"${field}":`)
+    })
+  test('test-18 failure hook retains complete reconnect evidence in the runner log', () => {
+    const source = readFileSync(join(import.meta.dir, 'integration/test-18-fmk-wedged.sh'), 'utf8')
+    expect(source).toContain('on_failure t18_retain_failure')
+    for (const name of ['ad-trail.jsonl', 'ad-shim', 'ad-shim.ends', 'tmux-shim', 'server.log']) {
+      writeFileSync(join(home, name), `FIRST ${name}\n${'middle\n'.repeat(80)}LAST ${name}\n`)
+    }
+    const output = shell(`${helper('t18_retain_failure', source)}
+SCENARIO_AD_ROOT="$HOME" SCENARIO_AD_SHIM_LOG="$HOME/ad-shim" SCENARIO_TMUX_SHIM_LOG="$HOME/tmux-shim" SLACK_STATE_DIR="$HOME"
+_SCENARIO_RECONNECT_MATCHED=matched-records T18_RECONNECT_CALLS=window-calls T18_RECONNECT_OUTCOMES=window-outcomes
+t18_retain_failure 1`, ['cat'])
+    for (const name of ['ad-trail.jsonl', 'ad-shim', 'ad-shim.ends', 'tmux-shim', 'server.log']) {
+      expect(output).toContain(`FIRST ${name}`)
+      expect(output).toContain(`LAST ${name}`)
+    }
+    for (const value of ['matched-records', 'window-calls', 'window-outcomes']) expect(output).toContain(value)
   })
   test.each([
     'complete', 'changed-launch-during-refusal', 'foreign-parent-during-refusal',

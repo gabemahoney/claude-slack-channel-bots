@@ -418,7 +418,10 @@ tests/
     test-17-fmk-launch-pending.sh  # AD row/refusal and lifecycle recovery scenario; startup dialogs receive no CSCB answer
     test-18-fmk-wedged.sh # HO §7 scenario 6, fmk: a wedged tmux causes no destructive action, one alert per persona and one recovery;
                                    # with the tmux shim in wedge, the wedged start is delayed by at most one row's retries and one try per later row, and each kept persona gets at
-                                   # most one onset, one alert past the threshold, no cap and one recovery once tmux answers again (see fmk scenario list)
+                                   # most one onset, one alert past the threshold, no cap and one recovery once tmux answers again (see fmk scenario list).
+                                   # Reconnect refusals require exact AD invocation evidence: ErrTmuxUnresponsive or a one-to-one CSCB not_started fact;
+                                   # every row still requires waiting and ordinary guards. Failure logs retain the full audit window, trail and logs before cleanup.
+                                   # See docs/testing-guide.md, Asynchronous AD recovery assertions, for proof binding and retained evidence.
     test-19-fmk-reuse.sh # HO §7 scenarios 7, 12 and 18, in that order, fmk: reuse replaces delete, and a
                                    # re-added persona starts fresh. With resume_enabled=false, and separately with a
                                    # missing transcript, a finished row is brought up by a reuse spawn of its own id and CSCB makes no `delete`; a resume of the
