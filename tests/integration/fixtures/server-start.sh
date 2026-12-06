@@ -58,13 +58,19 @@ serve_request() {
     echo "exit ${status}" >&5
 }
 watch_signals() {
-    local pid="$1" signal deadline=''
+    local pid="$1" signal='' chunk rc deadline=''
     while kill -0 "${pid}" 2>/dev/null; do
-        if IFS= read -r -t 0.05 signal <&6; then
+        if IFS= read -r -t 0.05 chunk <&6; then
+            signal+="${chunk}"
             case "${signal}" in
                 TERM|INT|HUP) kill -s "${signal}" "${pid}" 2>/dev/null || :
                     [[ -n ${deadline} ]] || deadline=$((SECONDS + 5)) ;;
             esac
+            signal=''
+        else
+            rc=$?
+            # A timed-out read has already consumed its partial input.
+            if (( rc > 128 )); then signal+="${chunk}"; fi
         fi
         if [[ -n ${deadline} ]] && (( SECONDS >= deadline )); then
             kill -KILL "${pid}" 2>/dev/null || :
@@ -84,7 +90,7 @@ serve() {
     done
 }
 run_through_launcher() {
-    local request out err writer spec remote='' word value status='' rc profile='' signal_rc='' deadline=''
+    local request out err writer spec remote='' word value status='' rc profile='' signal_rc='' deadline='' line='' chunk
     if [[ -n ${BUN_OPTIONS:-} ]]; then
         [[ ${BUN_OPTIONS} == '--preload /tests/integration/fixtures/cpu-profile-preload.ts' ]] || exit 64
         profile="${CSCB_TEST_CPU_PROFILE_DIR:-}"
@@ -107,8 +113,15 @@ run_through_launcher() {
     printf '%s\0' start "${SCENARIO_ROOT:-}" "${SLACK_STATE_DIR:-}" "${SLACK_DRY_RUN:-0}" \
         "${CSCB_SLACK_API_URL:-}" "${CSCB_TEST_DIAGNOSTICS:-0}" "${profile}" > "${request}/spec" & spec=$!
     while :; do
-        if read -r -t 0.05 word value <&4; then
+        if IFS= read -r -t 0.05 chunk <&4; then
+            line+="${chunk}"
+            read -r word value <<< "${line}"
+            line=''
             case "${word}" in pid) remote="${value}" ;; exit) status="${value}" ;; esac
+        else
+            rc=$?
+            # Preserve bytes consumed before the poll timed out.
+            if (( rc > 128 )); then line+="${chunk}"; fi
         fi
         [[ -z ${status} ]] || break
         if [[ -n ${deadline} ]] && (( SECONDS >= deadline )); then

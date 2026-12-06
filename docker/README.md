@@ -1258,6 +1258,9 @@ A separate per-request signal FIFO relays TERM, INT and HUP exactly, before
 and after the client learns the CLI PID. The first interruption sets a 5 s
 broker deadline before KILL and reaping of an unresponsive CLI, and a 6 s
 client deadline bounds interrupted submission and output-reader cleanup.
+Both FIFO readers retain partial lines across read timeouts. The harness
+bounds the broker client to 90 s, relays TERM on expiry and allows 10 s
+before KILL; a timeout prints captured start output and a step-named FAIL.
 
 Memory, PID and OOM figures stay the container's, as in any shard. While the
 measured server runs, `driver-cpu` requires exact server/driver placement,

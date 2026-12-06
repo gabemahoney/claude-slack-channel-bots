@@ -1500,6 +1500,9 @@ SCENARIO_STOP_WAIT_S=15
 # Bound on the CLI's `stop` itself, in seconds (as the trap's stop).
 SCENARIO_STOP_CLI_S=90
 
+# Bound on the burst-shard broker client, in seconds.
+SCENARIO_START_CLI_S=90
+
 # Lines of each server.log the trap prints when the script failed.
 SCENARIO_LOG_TAIL_LINES=40
 
@@ -2412,7 +2415,7 @@ run_start() {
     fi
     set +e
     if [[ -p /run/cscb-burst-driver-server/requests ]]; then
-        env "${env_args[@]}" bash "${SCENARIO_FIXTURES}/server-start.sh" start > "${START_OUT}" 2>&1
+        timeout -k 10 "${SCENARIO_START_CLI_S}" env "${env_args[@]}" bash "${SCENARIO_FIXTURES}/server-start.sh" start > "${START_OUT}" 2>&1
     else
         (cd "${SCENARIO_REPO}" && _scenario_cscb_exec start env "${env_args[@]}" "${SCENARIO_CLI}" start) > "${START_OUT}" 2>&1
     fi
@@ -2432,6 +2435,9 @@ start_server() {
     run_start "$@"
     if [[ "${START_RC}" -ne 0 ]]; then
         cat "${START_OUT}" >&2
+        if [[ "${START_RC}" -eq 124 || "${START_RC}" -eq 137 ]]; then
+            fail "start in ${SLACK_STATE_DIR} did not finish within ${SCENARIO_START_CLI_S}s"
+        fi
         fail "start in ${SLACK_STATE_DIR} exited ${START_RC}"
     fi
     # `start` returns once the daemon wrote its PID file (it is then

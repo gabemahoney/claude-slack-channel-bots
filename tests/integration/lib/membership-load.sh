@@ -600,8 +600,10 @@ run_membership_load() {
         bun "${E}" seed "${CONFIG}" "${SLACK_STATE_DIR}" 100000
         start_ready
         verdict seal first "${C[@]}" "${SLACK_STATE_DIR}/server.log" 0 "${CONFIG}"
+        echo 'step: stop_server --stop-bots' >&2
         stop_server --stop-bots
         START_LOG="$(byte_mark "${SLACK_STATE_DIR}/server.log")"
+        echo 'step: start_ready measured' >&2
         start_ready measured
         verdict seal measured "${C[@]}" "${SLACK_STATE_DIR}/server.log" "${START_LOG}" "${CONFIG}"
         pending_posts

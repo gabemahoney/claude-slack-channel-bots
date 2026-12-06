@@ -1089,6 +1089,123 @@ test('ordinary shared group counters, unavailable counters and changed group ide
   p.counters('/', 40)
   expect(p.run('conditions', root, '50', p.mark).stdout).toContain('nr_periods_delta=unknown')
 })
+// A missing status needs the client's six-second interruption cleanup after
+// the one-second harness limit; leave time for the watchdog and child reap.
+const START_STATUS_WATCHDOG_S = 12
+const START_STATUS_TEST_MS = 16000
+// These FIFO controls replace only the CLI launch with an inert child. They
+// need no /proc PID identity, unlike the real-CLI placement controls below.
+function statusLauncher(command: string) {
+  return plantedLauncher().replace(declaration(launcher, 'start_exec'), `start_exec() { ${command}; }`)
+}
+function acknowledgedPartialRead(source: string, fd: 4 | 6, kind: 'status' | 'signal', prefix: string) {
+  // Wrap only the selected poll, preserving its IFS, read arguments, caller
+  // variables and return status. Supports both HEAD's readers and the fix.
+  const poll = new RegExp(`read -r -t 0\\.05 (\\w+)([^\\n]* <&${fd})`), match = source.match(poll)
+  if (!match) throw new Error(`missing ${kind} FIFO read`)
+  const wrapper = [
+    'acknowledged_read() {',
+    '    local partial_kind="$1" partial_name="$2" partial_prefix="$3" partial_rc=0',
+    '    shift 3',
+    '    builtin read "$@" || partial_rc=$?',
+    '    if (( partial_rc > 128 )) && [[ -n ${!partial_name} && ${!partial_name} == "${partial_prefix}" ]]; then',
+    '        printf "%s:%s\\n" "${partial_rc}" "${!partial_name}" > "${SCENARIO_ROOT}/${partial_kind}-partial"',
+    '    fi',
+    '    return "${partial_rc}"',
+    '}',
+  ].join('\n')
+  return source.replace(match[0], match[0].replace('read ', `acknowledged_read ${kind} ${match[1]} ${prefix} `))
+    .replace('watch_signals() {', `${wrapper}\nwatch_signals() {`)
+}
+function expectPartialRead(kind: 'status' | 'signal', prefix: string) {
+  const [rc, consumed] = readFileSync(join(root, `${kind}-partial`), 'utf8').trimEnd().split(':')
+  expect(Number(rc)).toBeGreaterThan(128)
+  expect(consumed).toBe(prefix)
+}
+test('broker split status survives a read timeout', () => {
+  const setup = brokerSetup()
+  expect(plantedLauncher()).toContain('echo "exit ${status}" >&5')
+  writeFileSync(join(root, 'server-start.sh'), acknowledgedPartialRead(statusLauncher('echo finished'), 4, 'status', 'e')
+    .replace('echo "exit ${status}" >&5', [
+      'printf e >&5',
+      'timeout 1 bash -c \'until [[ -s "$1" ]]; do sleep 0.01; done\' status-partial "${root}/status-partial" || return 70',
+      'printf \'xit %s\\n\' "${status}" >&5',
+    ].join('; ')))
+  const child = shell([...setup, 'rc=0; timeout -k 1 2 bash "$HOME/server-start.sh" start || rc=$?; echo "rc=$rc"'].join('\n'))
+  expectPartialRead('status', 'e')
+  expect(child.error).toBeUndefined(); expect(child.status).toBe(0)
+  expect(child.stdout).toBe('finished\nrc=0\n')
+  expect(child.stderr).toBe('')
+})
+test('broker missing status is bounded by start_server and prints captured output', () => {
+  const setup = brokerSetup()
+  writeFileSync(join(root, 'server-start.sh'), statusLauncher('echo "finished without status"').replace('echo "exit ${status}" >&5', ':'))
+  writeFileSync(join(root, 'scenario-start.sh'), [
+    'set -euo pipefail', 'SCENARIO_START_CLI_S=1; _SCENARIO_START_COUNT=0; _SCENARIO_BEFORE_START_HOOKS=()',
+    'SCENARIO_FIXTURES="$HOME"',
+    '_scenario_register_state_dir() { :; }; _scenario_cscb_after() { :; }; server_pid() { :; }; _scenario_harness_tmux() { :; }',
+    'fail() { echo "FAIL: regression: $*" >&2; exit 1; }',
+    declaration(scenario, 'run_start').replaceAll('/run/cscb-burst-driver-server', `${root}/spool`),
+    declaration(scenario, 'start_server'), 'start_server',
+  ].join('\n'))
+  const child = shell([...setup, `python3 - "$HOME" <<'PY'
+import json, os, signal, subprocess, sys, time
+from pathlib import Path
+root=Path(sys.argv[1]); began=time.monotonic(); hung=False
+client=subprocess.Popen(['bash',str(root/'scenario-start.sh')],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
+try:
+    out,err=client.communicate(timeout=${START_STATUS_WATCHDOG_S})
+except subprocess.TimeoutExpired:
+    hung=True; os.killpg(client.pid,signal.SIGKILL); out,err=client.communicate()
+print(json.dumps(dict(hung=hung,code=client.returncode,out=out,err=err,bounded=time.monotonic()-began<11)))
+PY`].join('\n'), (START_STATUS_WATCHDOG_S + 2) * 1000)
+  expect(child.error).toBeUndefined(); expect(child.status).toBe(0); expect(child.stderr).toBe('')
+  const result = JSON.parse(child.stdout)
+  expect(result).toEqual({ hung: false, code: 1, out: '', bounded: true,
+    err: `finished without status\nFAIL: regression: start in ${root}/state did not finish within 1s\n` })
+  expect(scenario).toMatch(/^SCENARIO_START_CLI_S=90$/m)
+}, START_STATUS_TEST_MS)
+test.each([124, 137])('start_server diagnoses timeout status %s with captured output', status => {
+  const child = shell([
+    `START_RC=${status}; SCENARIO_START_CLI_S=90; SLACK_STATE_DIR="$HOME/state"; START_OUT="$HOME/start.out"`,
+    'echo "captured start output" > "$START_OUT"; run_start() { :; }; fail() { echo "FAIL: $*" >&2; exit 1; }',
+    declaration(scenario, 'start_server'), 'start_server',
+  ].join('\n'))
+  expect({ status: child.status, stdout: child.stdout, stderr: child.stderr }).toEqual({ status: 1, stdout: '',
+    stderr: `captured start output\nFAIL: start in ${root}/state did not finish within 90s\n` })
+})
+test.each(['TERM', 'INT', 'HUP'] as const)('broker split %s signal survives a read timeout', signal => {
+  const setup = brokerSetup()
+  writeFileSync(join(root, 'signal-cli.py'), `import signal, sys\nfrom pathlib import Path\ndef received(*args):\n    print('received ${signal}'); sys.exit(0)\nsignal.signal(signal.SIG${signal},received)\nPath(sys.argv[1]).touch()\nsignal.pause()\n`)
+  writeFileSync(join(root, 'server-start.sh'), acknowledgedPartialRead(
+    statusLauncher('exec python3 "$HOME/signal-cli.py" "$HOME/ready"'), 6, 'signal', signal[0]!))
+  const child = shell([...setup, `python3 - "$HOME" ${signal} <<'PY'
+import os, signal, subprocess, sys, time
+from pathlib import Path
+root=Path(sys.argv[1]); name=sys.argv[2]
+client=subprocess.Popen(['bash',str(root/'server-start.sh'),'start'],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+try:
+    end=time.monotonic()+3
+    while not (root/'ready').exists() and time.monotonic()<end: time.sleep(.01)
+    assert (root/'ready').exists(), 'CLI never ready'
+    request=next((root/'spool/jobs').glob('request.*'))
+    with (request/'signals').open('w') as fifo:
+        fifo.write(name[:1]); fifo.flush()
+        partial=root/'signal-partial'; end=time.monotonic()+1
+        while (not partial.exists() or not partial.read_text()) and time.monotonic()<end: time.sleep(.01)
+        rc,consumed=partial.read_text().strip().split(':')
+        assert int(rc)>128 and consumed==name[:1], 'no timed-out partial signal read'
+        fifo.write(name[1:]+'\\n'); fifo.flush()
+    out,err=client.communicate(timeout=2)
+    assert client.returncode==0 and out=='received '+name+'\\n' and err=='', (client.returncode,out,err)
+    print('relayed '+name)
+finally:
+    if client.poll() is None: client.send_signal(signal.SIGTERM); client.communicate(timeout=8)
+PY`].join('\n'), 14000)
+  expectPartialRead('signal', signal[0]!)
+  expect(child.error).toBeUndefined(); expect(child.status).toBe(0)
+  expect(child.stdout).toBe(`relayed ${signal}\n`); expect(child.stderr).toBe('')
+}, START_STATUS_TEST_MS)
 test.skipIf(!procMatchesPid).each(['TERM', 'INT', 'HUP'] as const)('round17 regression: broker relays %s before and after PID discovery, preserving output/status' + nativeSkipReason, signal => {
   const setup = brokerSetup()
   const consumed = 'pid) remote="${value}" ;;'
