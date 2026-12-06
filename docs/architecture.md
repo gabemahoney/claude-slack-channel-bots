@@ -5157,10 +5157,18 @@ commit's classifiers, timing and matrix to partition burst and heavy work.
 `jobs.json`, together with package identity and burst canaries. A lost
 submit reply retains an uncertain intent; resume never submits it again.
 `burstIsolation` records the run's selected scheduling policy. The default
-`exclusive-serial` submits one unpinned exclusive burst, keeping its slot
-through queueing and execution, and records the configured actual host when
-completion is observed. Per-host modes retain separate host lanes, with or
-without exclusivity; heavy jobs stay non-exclusive. Resume rejects a changed
+`exclusive-parallel` submits at most `BURST_PARALLEL_LIMIT` unpinned exclusive
+bursts (configured hosts minus one, currently two), matching jobsched's
+exclusive reservation/active-job cap when all configured hosts are reachable.
+Jobsched prefers an empty host, otherwise reserves and drains one. Each burst
+keeps its slot through queueing and execution, and records the configured
+actual host when completion is observed. An unconfirmed remote stop keeps
+its slot held; two non-terminal bursts reporting the same host are an error.
+`exclusive-serial` retains one unpinned slot. Per-host modes retain separate
+host lanes, with or without exclusivity; heavy jobs stay non-exclusive.
+`BURST_HOST_MUTEX` stays null because a host mutex would not exclude other
+bots' jobs. Exclusivity covers this scheduler's jobs, not unrelated processes
+or storage shared across hosts. Resume rejects a changed
 mode, while explicit merge validates the saved mode (legacy records mean
 `shared-per-host`) without rewriting state.
 `sched-lanes.ts` verifies the archive, kit, contexts and plan before resume,

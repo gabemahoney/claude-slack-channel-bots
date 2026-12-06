@@ -4,11 +4,13 @@ export const CHANNEL = 'C0B1ZJJLJ9M'
 export const BOT = 'horde_dev_claude_slack_channel_bots'
 // Host labels documented by job-scheduler's README (Configuration).
 export const BURST_HOSTS = ['gmahoney-test', 'gmahoney-test2', 'gmahoney-test3'] as const
-// Set to 'burst' once sysadmin b.aip is deployed; placement then belongs to jobsched.
+// A host mutex would not exclude other bots' jobs; bursts use host exclusivity.
 export const BURST_HOST_MUTEX: string | null = null
-export type BurstIsolation = 'exclusive-serial' | 'exclusive-per-host' | 'shared-per-host'
-// Change to exclusive-per-host only after jobsched permits per-host exclusivity.
-export const BURST_ISOLATION: BurstIsolation = 'exclusive-serial'
+// Jobsched caps exclusive reservations plus active jobs at reachable hosts minus one.
+export const BURST_PARALLEL_LIMIT = BURST_HOSTS.length - 1
+export type BurstIsolation = 'exclusive-parallel' | 'exclusive-serial' | 'exclusive-per-host' | 'shared-per-host'
+// Jobsched places concurrent exclusive jobs on separate hosts, preferring empty ones.
+export const BURST_ISOLATION: BurstIsolation = 'exclusive-parallel'
 export const CLAUDE_SECRET = 'env:ANTHROPIC_API_KEY:CI_ANTHROPIC_API_KEY'
 export const CODEX_HOST = 'gmahoney-collab1'
 export const CODEX_MODEL = 'gpt-6.1-sol'

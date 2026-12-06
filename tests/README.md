@@ -2592,7 +2592,7 @@ Test-1 is repeated bootstrap, excluded from workload partition counts.
 | Lane 1 | Scheduler no-model scripts, excluding bursts, native tests, test-13/test-47 and exclusive test-31. |
 | Lane 2a | Existing scheduler native Claude/package-install lane, including test-13 and test-47. |
 | Exclusive | Scheduler test-1 then test-31, separately. |
-| Lane 2b | `sched-lanes`: 17 exclusive scheduler bursts, serial by default, plus operator-run test-41 on collab1. |
+| Lane 2b | `sched-lanes`: 17 exclusive scheduler bursts, two at a time by default, plus operator-run test-41 on collab1. |
 | Heavy | `sched-lanes`: 58 scheduler Claude invocations plus 15 operator-run Codex trials on collab1. |
 
 Use the [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) instructions for submission, operator handoff,
@@ -2602,14 +2602,19 @@ helper refuses any Claude environment variable or `GH_TOKEN`. Every workload
 belongs to one lane, with unchanged assertions,
 trial counts and pass rules. Keep the original local reference runners.
 
-Burst isolation defaults to `exclusive-serial` (about 2.5 h), with heavy and
-unit jobs non-exclusive on other hosts. Run 2's test-58 store p99 failure
-(92.07 ms against 50 ms) and test-44's 1.9x slowdown under co-tenancy motivate
-host exclusivity without changing any threshold or deadline.
-`exclusive-per-host` targets about 50–60 min once the scheduler permits it;
-`shared-per-host` retains shared CPU/disk contention and is not the default.
-The linked scheduler-lanes instructions give each mode's placement rules and
-remaining isolation limits; queue wait does not consume the run timeout.
+Burst isolation defaults to `exclusive-parallel`: two unpinned exclusive
+bursts, with host placement owned by jobsched. Run 4's measured burst times
+plus test-1 and image builds give about 1 h 44 min in submission order on
+two hosts; heavy job-2 (about 1 h 47 min in run 4) runs alongside on the
+remaining host. Queueing behind other bots and host draining add time.
+Run 2's test-58 store p99 failure (92.07 ms against 50 ms) under co-tenancy
+motivates exclusivity without changing thresholds or deadlines; test-44's
+1,755 s is comparable to its measured local 1,718.6 s and shows no slowdown.
+Bursts use `--exclusive` because a host mutex would not exclude other bots'
+jobs. Exclusivity covers this scheduler's jobs, not unrelated processes or
+storage shared across hosts. The linked scheduler-lanes mode table describes
+`exclusive-serial`, pinned `exclusive-per-host` and `shared-per-host` as well;
+queue wait does not consume the run timeout.
 
 Leave `CSCB_TEST_DIAGNOSTICS` unset for gate measurements. Retain each lane's
 script list, commit, diagnostic state, actual verdict and run evidence.

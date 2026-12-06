@@ -3048,33 +3048,36 @@ The generated burst entrypoint sets its writable test subtree's pids.max to
 4,096, looser than `/ci`'s 2,048: a regression spawning 2,049–4,096 tasks could
 pass there and fail locally. Collab1's reference runners keep 2,048.
 
-`BURST_ISOLATION` in `settings.ts` is the one-line isolation switch, beside
-the future mutex switch. `BURST_HOSTS` lists gmahoney-test, gmahoney-test2 and
-gmahoney-test3.
+`BURST_ISOLATION` in `settings.ts` is the one-line isolation switch.
+`BURST_HOSTS` lists gmahoney-test, gmahoney-test2 and gmahoney-test3;
+`BURST_PARALLEL_LIMIT` is their count minus one, matching jobsched's cap on
+exclusive reservations plus active exclusive jobs when all three are reachable.
 
 | Mode | Submission and concurrency | Sharing risk |
 |---|---|---|
-| `exclusive-serial` (default) | `--exclusive`, no `--host`; jobsched chooses the host. Only one burst is queued or running at a time. | No other job from this scheduler shares its reserved host. Unrelated processes and storage shared across hosts remain outside scheduler exclusivity. |
-| `exclusive-per-host` | `--exclusive` plus a pinned `--host`, one burst per configured host. Enable only when sysadmin b.aip permits one exclusive reservation per host. | The same exclusive-host boundary, with up to three hosts reserved. |
+| `exclusive-parallel` (default) | `--exclusive`, no `--host`; at most two bursts queued or running. Jobsched prefers an empty eligible host, otherwise reserves and drains one. | No other job from this scheduler shares its exclusive host. Unrelated processes and storage shared across hosts remain outside scheduler exclusivity. |
+| `exclusive-serial` | `--exclusive`, no `--host`; jobsched chooses the host. Only one burst is queued or running at a time. | The same exclusive-host boundary. |
+| `exclusive-per-host` | `--exclusive` plus a pinned `--host`, one queued or running burst per configured host. Jobsched admits at most two exclusive jobs with three reachable hosts; a pinned host must drain before its burst starts. | The same exclusive-host boundary; pinning can prolong queueing. |
 | `shared-per-host` | Pinned `--host`, one burst per configured host, no `--exclusive`. | Other jobs of any bot, including heavy and unit jobs, may share the host's CPU and disk; another bot's burst is not excluded. |
 
 Exclusivity is the default because run 2's test-58 store p99 reached 92.07 ms
-against the 50 ms limit (7.6 ms locally) during heavy co-tenancy. Test-44 also
-took 1,755 s versus about 903 s locally, a 1.9x slowdown while sharing its host.
+against the 50 ms limit (7.6 ms locally) during heavy co-tenancy. Test-44's
+1,755 s is comparable to its measured local 1,718.6 s and shows no slowdown.
 The tests, thresholds, deadlines and caps remain unchanged.
 
-Expect about 2.5 hours for the serial bursts, with non-exclusive heavy and
-unit jobs able to run alongside on other hosts. Once per-host exclusivity is
-available, expect about 50–60 minutes for the bursts in `exclusive-per-host`;
-queueing, builds and setup can add wall time. Jobsched currently permits only
-one exclusive host reservation across the fleet, so the default submits each
-burst only after the previous one ends instead of filling the shared queue.
+Expect about 1 h 44 min for the bursts on two hosts in submission order:
+run 4 measured 10,019 s of burst tests; adding about 11 s of test-1 and a
+2 min image build per job gives 12,246 host-seconds, distributed as 6,003 s
+and 6,243 s. Heavy job-2 (about 1 h 47 min in run 4) runs alongside on the
+remaining host, so its duration can determine the combined wall time.
+Queueing behind other bots and host draining add time; fewer reachable
+hosts can reduce scheduler concurrency below the kit's two-burst limit.
 
-Set `BURST_HOST_MUTEX` to `burst` once sysadmin b.aip is deployed; that one
-switch adds `--host-mutex burst` and delegates placement to the scheduler.
-It replaces explicit per-host pinning/lanes when enabled; it does not remove
-an exclusive mode's `--exclusive` flag or the serial mode's one-burst limit.
-The three heavy Claude jobs keep their existing non-exclusive options.
+`BURST_HOST_MUTEX` stays null: a named host mutex would not exclude other
+bots' jobs, whereas `--exclusive` does. If explicitly enabled, the mutex
+delegates placement in per-host modes and retains the exclusive flags and
+unpinned modes' concurrency limits. The three heavy Claude jobs keep their
+existing non-exclusive options.
 
 `CLAUDE_SECRET` permanently selects
 `env:ANTHROPIC_API_KEY:CI_ANTHROPIC_API_KEY`. The driver reads only the named
@@ -3100,9 +3103,11 @@ or kit; explicit
 every intent confirmed, preserves `jobs.json`, and records both
 `kit.runKitHash` and `kit.mergingKitHash` in the verdict and report labelled
 "merged by a later kit", with all existing integrity checks retained.
-In serial mode, `requested_host` must be absent/null, `exclusive` must be
+In both unpinned modes, `requested_host` must be absent/null, `exclusive` must be
 true and `remote_host` must match a configured host by exact first label.
-A queued job may have no remote host yet and still holds the serial slot.
+A queued job may have no remote host yet and still holds a burst slot.
+Two non-terminal parallel bursts reporting the same host are an exclusivity
+breach and stop the driver. An unconfirmed remote stop keeps its slot held.
 When execution or resume observes completion, it records that host in
 `jobs.json`; subsequent evidence must match it. Merge itself stays read-only
 with respect to `jobs.json` and checks the actual host even if completion

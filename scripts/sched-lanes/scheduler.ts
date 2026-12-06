@@ -3,7 +3,7 @@ import { closeSync, fsyncSync, openSync, renameSync, unlinkSync, writeSync } fro
 import { durableWriteFileSync } from '../../src/atomic-write.ts'
 import { join } from 'node:path'
 import type { Job, Plan } from './plan.ts'
-import { BOT, BURST_HOSTS, BURST_HOST_MUTEX, BURST_ISOLATION, CHANNEL, CLAUDE_SECRET, CODEX_HOST, type BurstIsolation } from './settings.ts'
+import { BOT, BURST_HOSTS, BURST_HOST_MUTEX, BURST_ISOLATION, BURST_PARALLEL_LIMIT, CHANNEL, CLAUDE_SECRET, CODEX_HOST, type BurstIsolation } from './settings.ts'
 
 export interface RecordJob { phase: 'submitting' | 'submitted'; id?: string; host: string | null }
 export interface RunState {
@@ -28,8 +28,11 @@ export type PlacementState = Pick<RunState, 'jobs' | 'hosts' | 'mutex' | 'burstI
 
 export function recordedIsolation(state: Pick<RunState, 'burstIsolation'>): BurstIsolation {
   const mode = state.burstIsolation === undefined ? 'shared-per-host' : state.burstIsolation
-  if (mode !== 'exclusive-serial' && mode !== 'exclusive-per-host' && mode !== 'shared-per-host') throw new Error('Invalid burst isolation mode')
+  if (mode !== 'exclusive-parallel' && mode !== 'exclusive-serial' && mode !== 'exclusive-per-host' && mode !== 'shared-per-host') throw new Error('Invalid burst isolation mode')
   return mode
+}
+export function unpinnedBursts(isolation: BurstIsolation): boolean {
+  return isolation === 'exclusive-parallel' || isolation === 'exclusive-serial'
 }
 function configuredHost(remote: string | null | undefined, hosts: string[]): string | undefined {
   return typeof remote === 'string' && Array.isArray(hosts) ? hosts.find(host => remote === host || remote.startsWith(host + '.')) : undefined
@@ -44,9 +47,9 @@ export function placementProblem(job: Job, status: Status, state?: PlacementStat
   try { isolation = recordedIsolation(state) } catch { return 'Invalid burst isolation mode' }
   if (state.mutex !== null && (typeof state.mutex !== 'string' || state.mutex.length === 0)) return 'Burst placement mode missing'
   if (isolation !== 'shared-per-host' && status.exclusive !== true) return 'Burst exclusive placement not confirmed'
-  if (isolation === 'exclusive-serial') {
-    if (status.requested_host != null) return 'Serial burst has a requested host'
-    // A queued job has not been placed yet; it still occupies the serial slot.
+  if (unpinnedBursts(isolation)) {
+    if (status.requested_host != null) return 'Unpinned burst has a requested host'
+    // A queued job has not been placed yet; it still occupies a burst slot.
     if (status.remote_host == null && status.state === 'queued' && !status.terminal && record.host === null) return null
     const host = configuredHost(status.remote_host, state.hosts)
     if (!host || (record.host !== null && record.host !== host)) return 'Burst placed on a different host'
@@ -75,9 +78,9 @@ export function submitArgs(output: string, state: RunState, job: Job, host: stri
   if (job.part === 'bursts') {
     const isolation = recordedIsolation(state)
     if (isolation !== 'shared-per-host') args.push('--exclusive')
-    if (isolation === 'exclusive-serial' && host !== null) throw new Error('Serial burst cannot request a host')
+    if (unpinnedBursts(isolation) && host !== null) throw new Error('Unpinned burst cannot request a host')
     if (state.mutex !== null) args.push('--host-mutex', state.mutex)
-    else if (isolation !== 'exclusive-serial') {
+    else if (!unpinnedBursts(isolation)) {
       if (host && state.hosts.includes(host)) args.push('--host', host)
       else throw new Error('Burst has no assigned host')
     }
@@ -102,6 +105,8 @@ export function newState(plan: Plan, treeHash: string, contexts: Record<string, 
 export async function runJobs(output: string, state: RunState, scheduler: Scheduler, save: () => void): Promise<void> {
   if (!state.latestChecked) throw new Error('Latest AD admission has not passed')
   const isolation = recordedIsolation(state)
+  const unpinned = unpinnedBursts(isolation)
+  const burstLimit = isolation === 'exclusive-serial' ? 1 : BURST_PARALLEL_LIMIT
   const selected = state.plan.jobs.filter(j => j.executor === 'scheduler' && state.plan.parts.includes(j.part))
   const ids = new Set<string>()
   for (const [key, record] of Object.entries(state.jobs)) {
@@ -125,7 +130,7 @@ export async function runJobs(output: string, state: RunState, scheduler: Schedu
       if (status.terminal) {
         // An end state with an unconfirmed remote stop cannot release a disk lane.
         if (job.part === 'bursts' && /unconfirmed|unreachable/i.test(status.reason ?? '')) throw new Error('Burst remote stop is unconfirmed; host lane remains held')
-        if (job.part === 'bursts' && isolation === 'exclusive-serial' && record.host === null) {
+        if (job.part === 'bursts' && unpinned && record.host === null) {
           record.host = configuredHost(status.remote_host, state.hosts)!; save()
         }
         ended.add(job.key)
@@ -134,7 +139,12 @@ export async function runJobs(output: string, state: RunState, scheduler: Schedu
         if (job.part === 'bursts') {
           activeBursts++
           if (isolation === 'exclusive-serial' && activeBursts > 1) throw new Error('Two recorded bursts occupy the serial lane')
-          if (isolation !== 'exclusive-serial' && state.mutex === null) {
+          if (isolation === 'exclusive-parallel') {
+            if (activeBursts > burstLimit) throw new Error('Recorded bursts exceed the parallel limit')
+            const host = configuredHost(status.remote_host, state.hosts)
+            if (host && occupied.has(host)) throw new Error('Two exclusive bursts occupy one host')
+            if (host) occupied.add(host)
+          } else if (!unpinned && state.mutex === null) {
             if (occupied.has(record.host!)) throw new Error('Two recorded bursts occupy one host')
             occupied.add(record.host!)
           }
@@ -145,8 +155,8 @@ export async function runJobs(output: string, state: RunState, scheduler: Schedu
       if (state.jobs[job.key]) continue
       let host: string | null = null
       if (job.part === 'bursts') {
-        if (isolation === 'exclusive-serial') {
-          if (activeBursts) continue
+        if (unpinned) {
+          if (activeBursts >= burstLimit) continue
           activeBursts++
         } else if (state.mutex === null) {
           host = state.hosts.find(h => !occupied.has(h)) ?? null

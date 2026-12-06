@@ -15,7 +15,7 @@ import { buildBase, remoteFailureReason, requireKeylessEnvironment, verifyModel 
 import { runCollabPart } from '../scripts/sched-lanes/collab1-part.ts'
 import { makeResults } from './test-helpers/ci-run.ts'
 import { scrubDiagnosticText } from './real-agent/ai-failure-diagnostics.ts'
-import { BURST_HOSTS, BURST_ISOLATION, CODEX_MODEL, PARTS, type BurstIsolation } from '../scripts/sched-lanes/settings.ts'
+import { BURST_HOSTS, BURST_HOST_MUTEX, BURST_ISOLATION, BURST_PARALLEL_LIMIT, CODEX_MODEL, PARTS, type BurstIsolation } from '../scripts/sched-lanes/settings.ts'
 import { assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
@@ -23,6 +23,8 @@ import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
 const repo = resolve(import.meta.dir, '..'), modules = { ci, matrix, codex }, sha = 'a'.repeat(40)
 const roots: string[] = []
 const goodCollab = { problems: [], results: [] }
+const ISOLATIONS: BurstIsolation[] = ['exclusive-parallel', 'exclusive-serial', 'exclusive-per-host', 'shared-per-host']
+const UNPINNED_ISOLATIONS: BurstIsolation[] = ['exclusive-parallel', 'exclusive-serial']
 function scratch(): string { const root = mkdtempSync(join(tmpdir(), 'sched-lanes-test-')); roots.push(root); return root }
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
 function plan(): Plan { return makePlan(repo, modules, { commit: sha, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' }) }
@@ -65,19 +67,26 @@ function evidence(p: Plan, output: string): Evidence[] {
 }
 
 describe('scheduler plan and options', () => {
-  test('new runs persist exclusive-serial; each mode changes only burst exclusivity and placement options', () => {
+  test('new runs persist exclusive-parallel; each mode changes only burst exclusivity and placement options', () => {
     const p = plan(), fresh = newState(p, 'tree', {})
-    expect(BURST_ISOLATION).toBe('exclusive-serial')
+    expect(BURST_ISOLATION).toBe('exclusive-parallel')
+    expect(BURST_PARALLEL_LIMIT).toBe(2)
+    expect(BURST_PARALLEL_LIMIT).toBe(BURST_HOSTS.length - 1)
+    expect(BURST_HOST_MUTEX).toBeNull()
     expect(fresh.burstIsolation).toBe(BURST_ISOLATION)
+    const freshPath = join(scratch(), 'jobs.json'); saveJson(freshPath, fresh)
+    expect(JSON.parse(readFileSync(freshPath, 'utf8')).burstIsolation).toBe(BURST_ISOLATION)
     const root = scratch(), s = state(p), burst = p.jobs[0]!, heavy = p.jobs.find(j => j.matrix)!
     const sharedArgs = submitArgs(root, s, burst, BURST_HOSTS[0]), heavyArgs = submitArgs(root, s, heavy, null)
     expect(sharedArgs).not.toContain('--exclusive'); expect(heavyArgs).not.toContain('--exclusive')
     const withoutPlacement = (args: string[]) => args.filter((arg, i) => arg !== '--exclusive' && arg !== '--host' && args[i - 1] !== '--host')
-    for (const isolation of ['exclusive-serial', 'exclusive-per-host', 'shared-per-host'] as const) {
+    for (const isolation of ISOLATIONS) {
       s.burstIsolation = isolation
-      const args = submitArgs(root, s, burst, isolation === 'exclusive-serial' ? null : BURST_HOSTS[0])
+      const unpinned = isolation === 'exclusive-serial' || isolation === 'exclusive-parallel'
+      const args = submitArgs(root, s, burst, unpinned ? null : BURST_HOSTS[0])
       expect(args.includes('--exclusive')).toBe(isolation !== 'shared-per-host')
-      expect(args.includes('--host')).toBe(isolation !== 'exclusive-serial')
+      expect(args.includes('--host')).toBe(!unpinned)
+      expect(args).not.toContain('--host-mutex'); expect(args).not.toContain('--secret')
       expect(withoutPlacement(args)).toEqual(withoutPlacement(sharedArgs))
       expect(submitArgs(root, s, heavy, null)).toEqual(heavyArgs)
       saveJson(join(root, 'jobs.json'), s)
@@ -88,8 +97,10 @@ describe('scheduler plan and options', () => {
       expect(withMutex.includes('--exclusive')).toBe(isolation !== 'shared-per-host')
       s.mutex = null
     }
-    s.burstIsolation = 'exclusive-serial'
-    expect(() => submitArgs(root, s, burst, BURST_HOSTS[0])).toThrow('cannot request a host')
+    for (const isolation of UNPINNED_ISOLATIONS) {
+      s.burstIsolation = isolation
+      expect(() => submitArgs(root, s, burst, BURST_HOSTS[0])).toThrow('cannot request a host')
+    }
     expect(recordedIsolation({})).toBe('shared-per-host')
     expect(() => recordedIsolation({ burstIsolation: 'invalid' as BurstIsolation })).toThrow('Invalid burst isolation mode')
   })
@@ -122,19 +133,33 @@ describe('scheduler plan and options', () => {
     expect(jobTimeout(1212, ci)).toEqual({ timeoutMinutes: 66, deadlineSeconds: 3324 })
     expect(() => jobTimeout(NaN, ci)).toThrow()
   })
-  test('each job uses committed caps, exact secrets, explicit model and required notices', () => {
+  test.each(ISOLATIONS)('%s: every scheduler job declares its bot, including secrets, and keeps committed caps', isolation => {
     const s = state(), output = '/tmp/output'
+    s.burstIsolation = isolation
+    const unpinned = isolation === 'exclusive-parallel' || isolation === 'exclusive-serial'
     for (const j of s.plan.jobs.filter(j => j.executor === 'scheduler')) {
-      const argv = submitArgs(output, s, j, BURST_HOSTS[0])
+      const argv = submitArgs(output, s, j, unpinned ? null : BURST_HOSTS[0])
       const option = (key: string) => argv[argv.indexOf(key) + 1]
       expect(option('--channel')).toBe('C0B1ZJJLJ9M'); expect(option('--notify')).toBe('all'); expect(option('--bot')).toBe('horde_dev_claude_slack_channel_bots')
+      expect(argv.filter(arg => arg === '--bot')).toHaveLength(1)
+      if (argv.includes('--secret')) {
+        expect(argv).toContain('--bot'); expect(option('--bot')).toBe('horde_dev_claude_slack_channel_bots')
+      }
       expect(option('--memory')).toBe('2g')
       expect(option('--cpus')).toBe(j.part === 'bursts' ? '5' : '2')
       expect(option('--network')).toBe(j.part === 'bursts' ? 'off' : 'on')
       expect(option('--cgroups')).toBe(j.part === 'bursts' ? 'writable' : 'readonly')
       expect(option('--disk')).toBe('20g')
       expect(argv.some(a => a.startsWith('ANTHROPIC_'))).toBe(false)
-      if (j.part === 'bursts') { expect(argv).not.toContain('--secret'); expect(option('--host')).toBe(BURST_HOSTS[0]); expect(argv).toContain('SCHED_PIDS_LIMIT=2048') }
+      if (j.part === 'bursts') {
+        expect(argv).not.toContain('--secret'); expect(argv).not.toContain('--host-mutex')
+        if (unpinned) expect(argv).not.toContain('--host')
+        else expect(option('--host')).toBe(BURST_HOSTS[0])
+        expect(argv.includes('--exclusive')).toBe(isolation !== 'shared-per-host')
+        expect(argv).toContain('SCHED_PIDS_LIMIT=2048')
+        expect(argv).toContain(`SCHED_DEADLINE_S=${j.deadlineSeconds}`)
+        expect(option('--timeout')).toBe(j.timeoutMinutes % 60 === 0 ? `${j.timeoutMinutes / 60}h` : `${j.timeoutMinutes}m`)
+      }
       if (j.matrix) { expect(option('--secret')).toBe('env:ANTHROPIC_API_KEY:CI_ANTHROPIC_API_KEY'); expect(option('--timeout')).toBe('3h') }
       if (j.matrix?.runtimeLatest) expect(argv).toContain('SCHED_RUNTIME_LATEST=2.1.999')
     }
@@ -168,28 +193,34 @@ describe('submit-once host lanes', () => {
     }
     return { scheduler, submissions, statuses, interrupt: () => { failWait = true } }
   }
-  test('exclusive-serial retains one queued or running burst across partial waits and resume while heavy jobs run alongside', async () => {
-    const s = state(), output = scratch(), f = fake(s, output)
-    s.burstIsolation = 'exclusive-serial'
+  test.each(UNPINNED_ISOLATIONS)('%s bounds queued and running bursts across partial waits and resume while heavy jobs run alongside', async isolation => {
+    let s = state()
+    const output = scratch(), f = fake(s, output), limit = isolation === 'exclusive-serial' ? 1 : BURST_PARALLEL_LIMIT
+    s.burstIsolation = isolation
     const burstNames = new Set(s.plan.jobs.filter(j => j.part === 'bursts').map(j => jobName(s.plan, j)))
     const save = () => saveJson(join(output, 'jobs.json'), s)
     const originalSubmit = f.scheduler.submit, originalWait = f.scheduler.wait
-    let peak = 0, heldWaits = 0
+    let peak = 0, heldWaits = 0, refilledWithPeer = false
+    const initialIds = new Set<string>()
     f.scheduler.submit = async args => {
       const id = await originalSubmit(args)
       const active = [...f.statuses.values()].filter(row => burstNames.has(row.name) && !row.terminal)
-      peak = Math.max(peak, active.length); expect(active.length).toBeLessThanOrEqual(1)
+      peak = Math.max(peak, active.length); expect(active.length).toBeLessThanOrEqual(limit)
+      if (burstNames.has(f.statuses.get(id)!.name) && !initialIds.has(id) && active.some(row => initialIds.has(row.id))) refilledWithPeer = true
       return id
     }
     f.interrupt()
     await expect(runJobs(output, s, f.scheduler, save)).rejects.toThrow('interrupted')
-    expect(f.submissions).toHaveLength(4) // one burst and all three non-exclusive heavy jobs
-    const first = Object.entries(s.jobs).find(([key]) => key === s.plan.jobs[0]!.key)![1]
+    expect(f.submissions).toHaveLength(limit + 3) // burst slots and all three non-exclusive heavy jobs
+    expect(f.submissions.filter(args => !args.includes('--exclusive'))).toHaveLength(3)
+    s = JSON.parse(readFileSync(join(output, 'jobs.json'), 'utf8'))
+    const first = s.jobs[s.plan.jobs[0]!.key]!
+    for (const row of f.statuses.values()) if (burstNames.has(row.name)) initialIds.add(row.id)
     expect(first.host).toBeNull()
     expect(f.statuses.get(first.id!)!.state).toBe('queued')
     f.scheduler.wait = async ids => {
       if (heldWaits++ < 2) {
-        expect(f.submissions).toHaveLength(4)
+        expect(f.submissions).toHaveLength(limit + 3)
         const row = f.statuses.get(first.id!)!
         if (heldWaits === 2) { row.state = 'running'; row.remote_host = BURST_HOSTS[1] + '.example.invalid' }
         return
@@ -197,10 +228,11 @@ describe('submit-once host lanes', () => {
       await originalWait(ids)
     }
     await runJobs(output, s, f.scheduler, save)
-    expect(peak).toBe(1); expect(f.submissions).toHaveLength(20)
+    expect(peak).toBe(limit); expect(f.submissions).toHaveLength(20)
+    expect(refilledWithPeer).toBe(isolation === 'exclusive-parallel')
     expect(first.host).toBe(BURST_HOSTS[1])
     const saved = readFileSync(join(output, 'jobs.json'), 'utf8'), records: RunState = JSON.parse(saved)
-    expect(records.burstIsolation).toBe('exclusive-serial')
+    expect(records.burstIsolation).toBe(isolation)
     for (const job of s.plan.jobs.filter(j => j.part === 'bursts')) {
       const record = records.jobs[job.key]!, status = f.statuses.get(record.id!)!
       expect(record.host).toBe(status.remote_host!.split('.')[0])
@@ -211,16 +243,24 @@ describe('submit-once host lanes', () => {
     expect(f.submissions).toHaveLength(20); expect(readFileSync(join(output, 'jobs.json'), 'utf8')).toBe(saved)
     assertNoLeak({ records: writtenFile(join(output, 'jobs.json')), submissions: f.submissions })
   })
-  test('exclusive-serial keeps lost intents and unconfirmed stops; terminal build failure releases the slot', async () => {
+  test.each(UNPINNED_ISOLATIONS)('%s keeps lost intents and unconfirmed stops; terminal build failure releases the slot', async isolation => {
     for (const mode of ['intent', 'unconfirmed-stop', 'build-failed']) {
       const s = state(), output = scratch(), f = fake(s, output)
-      s.burstIsolation = 'exclusive-serial'
+      s.burstIsolation = isolation
+      const limit = isolation === 'exclusive-serial' ? 1 : BURST_PARALLEL_LIMIT
+      const save = () => saveJson(join(output, 'jobs.json'), s)
       if (mode === 'intent') {
-        let submits = 0
-        f.scheduler.submit = async () => { submits++; throw new Error('lost reply') }
-        await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('lost reply')
-        await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('Unconfirmed submission')
-        expect(submits).toBe(1)
+        const submit = f.scheduler.submit
+        f.scheduler.submit = async args => {
+          const id = await submit(args)
+          if (f.submissions.length === limit) throw new Error('lost reply')
+          return id
+        }
+        await expect(runJobs(output, s, f.scheduler, save)).rejects.toThrow('lost reply')
+        const saved: RunState = JSON.parse(readFileSync(join(output, 'jobs.json'), 'utf8'))
+        expect(Object.values(saved.jobs).filter(record => record.phase === 'submitting')).toHaveLength(1)
+        await expect(runJobs(output, saved, f.scheduler, save)).rejects.toThrow('Unconfirmed submission')
+        expect(f.submissions).toHaveLength(limit)
       } else {
         const wait = f.scheduler.wait
         f.scheduler.wait = async ids => {
@@ -230,14 +270,38 @@ describe('submit-once host lanes', () => {
           if (mode === 'unconfirmed-stop') status.reason = 'remote stop unconfirmed'
         }
         if (mode === 'unconfirmed-stop') {
-          await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('host lane remains held')
-          expect(f.submissions).toHaveLength(4)
+          await expect(runJobs(output, s, f.scheduler, save)).rejects.toThrow('host lane remains held')
+          const saved: RunState = JSON.parse(readFileSync(join(output, 'jobs.json'), 'utf8'))
+          await expect(runJobs(output, saved, f.scheduler, save)).rejects.toThrow('host lane remains held')
+          expect(f.submissions).toHaveLength(limit + 3)
         } else {
           await runJobs(output, s, f.scheduler, () => {})
           expect(f.submissions).toHaveLength(20)
         }
       }
     }
+  })
+  test.each(['same-host', 'too-many'])('exclusive-parallel refuses %s non-terminal bursts on resume', async bad => {
+    const s = state(), output = scratch(), f = fake(s, output)
+    s.burstIsolation = 'exclusive-parallel'
+    f.interrupt()
+    await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('interrupted')
+    const bursts = s.plan.jobs.filter(j => j.part === 'bursts')
+    if (bad === 'same-host') {
+      for (const [i, job] of bursts.slice(0, BURST_PARALLEL_LIMIT).entries()) {
+        const status = f.statuses.get(s.jobs[job.key]!.id!)!
+        status.state = 'running'; status.remote_host = BURST_HOSTS[0] + (i ? '.example.invalid' : '')
+      }
+    } else {
+      const job = bursts[BURST_PARALLEL_LIMIT]!
+      const id = await f.scheduler.submit(submitArgs(output, s, job, null))
+      s.jobs[job.key] = { phase: 'submitted', id, host: null }
+    }
+    const saved = JSON.stringify(s), submitted = f.submissions.length
+    await expect(runJobs(output, JSON.parse(saved), f.scheduler, () => { throw new Error('unexpected save') }))
+      .rejects.toThrow(bad === 'same-host' ? 'Two exclusive bursts occupy one host' : 'Recorded bursts exceed the parallel limit')
+    expect(f.submissions).toHaveLength(submitted)
+    expect(JSON.stringify(s)).toBe(saved)
   })
   test.each(['shared-per-host', 'exclusive-per-host'] as const)('%s: three host lanes serialize each host across partial waits and resume; no second submits', async isolation => {
     const s = state(), output = scratch(), f = fake(s, output)
@@ -997,17 +1061,40 @@ describe('merge of a run made by an older kit', () => {
 })
 
 describe('terminal placement verdict', () => {
-  test.each(['exclusive-serial', 'exclusive-per-host', 'shared-per-host'] as const)('%s placement applies during execution, resume, merge and proof-only merge', async isolation => {
+  test('default dry-run commands leave burst placement to jobsched', async () => {
+    const { root, commit, p, treeHash, kitHash } = await driverFixture()
+    const s = { ...newState(p, treeHash, {}), kitHash }
+    saveJson(join(root, 'jobs.json'), s)
+    const scheduler: Scheduler = {
+      async submit() { throw new Error('dry-run submitted') },
+      async status() { throw new Error('dry-run queried') },
+      async wait() { throw new Error('dry-run waited') },
+    }
+    const result = await capturedDriver(root, () => runSchedLanes([commit, '--output', root, '--resume', '--dry-run'], { scheduler }))
+    expect(result.code).toBe(0); expect(result.stdout).toContain('SCHED-LANES DRY-RUN')
+    const commands: string[][] = JSON.parse(readFileSync(join(root, 'commands.json'), 'utf8'))
+    const jobs = p.jobs.filter(j => j.executor === 'scheduler')
+    expect(commands).toHaveLength(jobs.length)
+    for (const [i, args] of commands.entries()) {
+      expect(args).toEqual(submitArgs(root, s, jobs[i]!, null))
+      expect(args).not.toContain('--host'); expect(args).not.toContain('--host-mutex')
+      expect(args.includes('--exclusive')).toBe(jobs[i]!.part === 'bursts')
+    }
+    expect(JSON.parse(readFileSync(join(root, 'jobs.json'), 'utf8')).burstIsolation).toBe(BURST_ISOLATION)
+    assertNoLeak(writtenFile(join(root, 'commands.json')))
+  })
+  test.each(ISOLATIONS)('%s placement applies during execution, resume, merge and proof-only merge', async isolation => {
     const { root, commit, p, s, rows, collab, deps } = await completeDriverFixture()
     s.burstIsolation = isolation; deps.burstIsolation = isolation
+    const unpinned = isolation === 'exclusive-serial' || isolation === 'exclusive-parallel'
     const first = rows[0]!, firstRecord = s.jobs[first.key]!
     for (const row of rows.filter(e => p.jobs.find(j => j.key === e.key)!.part === 'bursts')) {
-      row.status!.requested_host = isolation === 'exclusive-serial' ? null : BURST_HOSTS[0]
+      row.status!.requested_host = unpinned ? null : BURST_HOSTS[0]
       row.status!.exclusive = isolation !== 'shared-per-host'
     }
     for (const bad of ['short', 'fqdn', 'outside-hosts', 'similar-label', 'requested-host', 'exclusive-false', 'exclusive-missing', 'recorded-host']) {
       first.status!.remote_host = bad === 'short' ? BURST_HOSTS[0] : BURST_HOSTS[0] + '.example.invalid'
-      first.status!.requested_host = isolation === 'exclusive-serial' ? null : BURST_HOSTS[0]
+      first.status!.requested_host = unpinned ? null : BURST_HOSTS[0]
       first.status!.exclusive = isolation !== 'shared-per-host'; firstRecord.host = BURST_HOSTS[0]
       if (bad === 'outside-hosts') first.status!.remote_host = 'another-host.example.invalid'
       if (bad === 'similar-label') first.status!.remote_host = BURST_HOSTS[0] + '20.example.invalid'
@@ -1036,9 +1123,9 @@ describe('terminal placement verdict', () => {
     }
   }, 60000)
 
-  test('serial placement permits an unassigned queue only, checks the configured first label and keeps mutex exclusivity', () => {
+  test.each(UNPINNED_ISOLATIONS)('%s placement permits an unassigned queue only, checks the configured first label and keeps mutex exclusivity', isolation => {
     const p = plan(), root = scratch(), s = state(p), row = evidence(p, root)[0]!
-    s.burstIsolation = 'exclusive-serial'; s.jobs = identity(p).jobs
+    s.burstIsolation = isolation; s.jobs = identity(p).jobs
     s.jobs[row.key]!.host = null
     Object.assign(row.status!, { requested_host: null, remote_host: null, exclusive: true, terminal: false, state: 'queued' })
     expect(placementProblem(p.jobs[0]!, row.status!, s)).toBeNull()
@@ -1050,7 +1137,7 @@ describe('terminal placement verdict', () => {
       row.status!.remote_host = host + '.example.invalid'
       expect(placementProblem(p.jobs[0]!, row.status!, s)).toBeNull()
     }
-    for (const isolation of ['exclusive-serial', 'exclusive-per-host', 'shared-per-host'] as const) {
+    for (const isolation of ISOLATIONS) {
       s.burstIsolation = isolation; s.mutex = 'burst'
       row.status!.exclusive = false
       expect(placementProblem(p.jobs[0]!, row.status!, s)).toBe(isolation === 'shared-per-host' ? null : 'Burst exclusive placement not confirmed')
@@ -1059,16 +1146,16 @@ describe('terminal placement verdict', () => {
 
   test('resume requires the recorded isolation; explicit merge uses it, including legacy shared runs', async () => {
     const { root, commit, s, rows, calls, deps } = await completeDriverFixture()
-    for (const isolation of ['exclusive-serial', 'exclusive-per-host', 'shared-per-host', undefined] as const) {
+    for (const isolation of [...ISOLATIONS, undefined]) {
       s.burstIsolation = isolation
       for (const row of rows) {
-        row.status!.exclusive = isolation === 'exclusive-serial' || isolation === 'exclusive-per-host'
-        row.status!.requested_host = isolation === 'exclusive-serial' ? null : BURST_HOSTS[0]
+        row.status!.exclusive = isolation !== undefined && isolation !== 'shared-per-host'
+        row.status!.requested_host = isolation === 'exclusive-serial' || isolation === 'exclusive-parallel' ? null : BURST_HOSTS[0]
       }
       saveJson(join(root, 'jobs.json'), s)
       const saved = readFileSync(join(root, 'jobs.json'), 'utf8')
       const original = isolation ?? 'shared-per-host'
-      for (const configured of ['exclusive-serial', 'exclusive-per-host', 'shared-per-host'] as const) {
+      for (const configured of ISOLATIONS) {
         calls.length = 0
         const result = await capturedDriver(root, () => runSchedLanes([commit, '--output', root, '--resume'], { ...deps, burstIsolation: configured }))
         expect(result.code).toBe(configured === original ? 0 : 2)
@@ -1077,7 +1164,7 @@ describe('terminal placement verdict', () => {
         expect(readFileSync(join(root, 'jobs.json'), 'utf8')).toBe(saved)
       }
       expect((await capturedDriver(root, () => runSchedLanes(['merge', root], { ...deps, burstIsolation: BURST_ISOLATION }))).code).toBe(0)
-      // Unfinished serial work stays resumable and never gets a final verdict.
+      // Unfinished work stays resumable and never gets a final verdict.
       rows[0]!.status!.terminal = false; rows[0]!.status!.state = 'running'
       const pending = await capturedDriver(root, () => runSchedLanes(['merge', root], deps))
       expect(pending.code).toBe(2); expect(pending.stdout).toContain('SCHED-LANES INCOMPLETE')

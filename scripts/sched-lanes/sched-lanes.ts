@@ -11,7 +11,7 @@ import { pathToFileURL } from 'node:url'
 import { openLockFile } from '../ci-run.ts'
 import { archiveCommit, prepareContexts, preparationEnv, treeDigest } from './context.ts'
 import { commitModules, fullCommit, makePlan, selectedParts, type Modules, type Plan } from './plan.ts'
-import { hasUnfinishedJobs, newState, recordedIsolation, runJobs, saveJson, submitArgs, type RunState, type Scheduler, type Status } from './scheduler.ts'
+import { hasUnfinishedJobs, newState, recordedIsolation, runJobs, saveJson, submitArgs, unpinnedBursts, type RunState, type Scheduler, type Status } from './scheduler.ts'
 import { BURST_ISOLATION, JOBSCHED, type BurstIsolation } from './settings.ts'
 import { mergeVerdict, type Evidence, type Verdict } from './verdict.ts'
 
@@ -271,7 +271,7 @@ export async function execute(options: Options, mergeOnly = false, merge: MergeO
     }
     if (options.dryRun) {
       // Record commands privately: stdout prints no caller environment values.
-      saveJson(join(output, 'commands.json'), state.plan.jobs.filter(j => j.executor === 'scheduler' && state!.plan.parts.includes(j.part)).map(j => submitArgs(output, state!, j, j.part === 'bursts' && recordedIsolation(state!) !== 'exclusive-serial' && state!.mutex === null ? state!.hosts[0]! : null)))
+      saveJson(join(output, 'commands.json'), state.plan.jobs.filter(j => j.executor === 'scheduler' && state!.plan.parts.includes(j.part)).map(j => submitArgs(output, state!, j, j.part === 'bursts' && !unpinnedBursts(recordedIsolation(state!)) && state!.mutex === null ? state!.hosts[0]! : null)))
       process.stdout.write(`SCHED-LANES DRY-RUN ${commit}: contexts and plan ready; no jobs submitted\n`)
       return 0
     }
