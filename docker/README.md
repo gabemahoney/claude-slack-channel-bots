@@ -2918,8 +2918,11 @@ Use a full 40-hex commit and a new output directory. The driver archives that
 commit, packs it with `npm pack --ignore-scripts`, imports its classifiers
 and matrix, resolves Claude runtime-latest once, and generates self-contained
 image contexts. No working-tree source, credential, AD checkout or host path
-enters those contexts. Public AD downloads retain the commit's SHA-256 pins;
-the older unpinned 0.10.0 fixture uses its release's published SHA256SUMS.
+enters those contexts. Public AD downloads retain the commit's SHA-256 pins.
+The kit pins the 0.10.0 binary directly and refuses another
+`AD_PREV_VERSION` until its digest is reviewed; that release has no
+`SHA256SUMS` asset. The Bun and NodeSource bootstrap steps follow the archived
+base recipe unchanged, using the same policy as `/ci`.
 
 ```sh
 bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/run-dir --dry-run
@@ -3036,7 +3039,23 @@ canary per burst, persisted before submission. Each submit intent and then
 its returned ID are persisted before waiting. A lost submit response is an unconfirmed intent: stop for manual
 reconciliation, never retry automatically. Resume checks the archived tree,
 contexts, kit and plan and continues only recorded submissions and unstarted
-host lanes. Keep the kit unchanged through a run.
+host lanes. Keep the kit unchanged through a run. Host placement checks the
+recorded host against `requested_host`; `remote_host` may be the same short
+name or its FQDN with exactly that first label. The same validator checks
+final evidence in normal runs, resume, merge and proof-only merge; a terminal
+placement mismatch always fails. Mutex mode delegates host selection to
+the scheduler. A terminal build failure
+releases its host lane even when no container exit code exists.
+
+If the driver stops with a non-terminal or unqueryable recorded job, or an
+unconfirmed submit intent, it prints
+`SCHED-LANES INCOMPLETE <commit> <reason>; resume with --resume` and exits 2.
+It writes no merged verdict and removes any prior derived `verdict.json`
+and `report.md`, preserving `jobs.json`. This applies to `merge` too.
+Reconcile an unconfirmed submit intent manually before resuming; never
+resubmit it automatically. Final merge requires every recorded job to be
+terminal and every submit intent confirmed. A terminal failed job, a missing
+part or a driver error after jobs finish still produces FAIL.
 
 The merge writes `verdict.json`, `report.md`, heavy job JSON and failure
 JSONL, retaining logs and `/out` under `jobs/`. It checks succeeded/exit 0,
@@ -3072,7 +3091,7 @@ copied evidence. Missing or mismatched collab1 evidence is FAIL.
 
 The final line is `SCHED-LANES PASS|FAIL <commit>` with failure reasons.
 Exit 0 means complete PASS (or a separately marked dry run); 1 means FAIL;
-2 means preparation/admission/resume failure; 64 means invalid arguments.
+2 means INCOMPLETE or preparation/admission/resume failure; 64 means invalid arguments.
 `REAL-AGENT-VERDICT PASS|FAIL` covers the 58 Claude + 15 Codex invocations.
 A full release check also requires the same commit's lane 1, lane 2a and
 exclusive test-31 verdicts. Selective sub-results never replace that combined

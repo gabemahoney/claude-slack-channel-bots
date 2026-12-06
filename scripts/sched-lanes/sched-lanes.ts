@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /** Clean-commit lane 2b + heavy scheduler kit. Importing does no work.
- * Exit 0: complete PASS or dry run; 1: FAIL; 2: preparation/admission failure;
+ * Exit 0: complete PASS or dry run; 1: FAIL; 2: incomplete or driver failure;
  * 64: bad arguments. Subsets always have an overall FAIL, never a gate PASS.
  */
 import { createHash } from 'node:crypto'
@@ -11,7 +11,7 @@ import { pathToFileURL } from 'node:url'
 import { openLockFile } from '../ci-run.ts'
 import { archiveCommit, prepareContexts, preparationEnv, treeDigest } from './context.ts'
 import { commitModules, fullCommit, makePlan, selectedParts, type Modules, type Plan } from './plan.ts'
-import { newState, runJobs, saveJson, submitArgs, type RunState, type Scheduler, type Status } from './scheduler.ts'
+import { hasUnfinishedJobs, newState, runJobs, saveJson, submitArgs, type RunState, type Scheduler, type Status } from './scheduler.ts'
 import { JOBSCHED } from './settings.ts'
 import { mergeVerdict, type Evidence, type Verdict } from './verdict.ts'
 
@@ -196,7 +196,13 @@ export async function admitAndRun(output: string, tree: string, state: RunState,
   if (!state.latestChecked) { await check(tree); state.latestChecked = true; save() }
   await runJobs(output, state, scheduler, save)
 }
-async function execute(options: Options, mergeOnly = false, collab1Commit?: string): Promise<number> {
+function reportIncomplete(output: string, commit: string, reason: string): number {
+  // A prior premature merge is derived output, never the resumable state.
+  for (const name of ['verdict.json', 'report.md']) rmSync(join(output, name), { force: true })
+  process.stdout.write(`SCHED-LANES INCOMPLETE ${commit} ${reason}; resume with --resume\n`)
+  return 2
+}
+export async function execute(options: Options, mergeOnly = false, collab1Commit?: string, deps: { scheduler?: Scheduler; collect?: typeof collect } = {}): Promise<number> {
   const { output, commit } = options, repo = resolve(import.meta.dir, '../..')
   if (!options.resume && existsSync(output) && readdirSync(output).length) throw new Error('Output is not empty; use --resume with identical options')
   mkdirSync(output, { recursive: true, mode: 0o700 })
@@ -210,7 +216,7 @@ async function execute(options: Options, mergeOnly = false, collab1Commit?: stri
   // Passing HOME here selects scheduler records only; native credentials are
   // neither read nor forwarded. ANTHROPIC_* are absent from preparationEnv.
   const schedulerHome = process.env.HOME!
-  const scheduler = realScheduler(schedulerHome)
+  const scheduler = deps.scheduler ?? realScheduler(schedulerHome)
   try {
     if (options.resume) {
       state = JSON.parse(readFileSync(statePath, 'utf8')) as RunState
@@ -234,9 +240,10 @@ async function execute(options: Options, mergeOnly = false, collab1Commit?: stri
       return 0
     }
     let failure: string | undefined
-    try { if (!mergeOnly) await admitAndRun(output, tree, state, scheduler, save) } catch (error) { failure = error instanceof Error ? error.message : 'Driver failure' }
+    try { if (!mergeOnly) await admitAndRun(output, tree, state, scheduler, save) } catch { failure = 'scheduler driver failed' }
+    if (await hasUnfinishedJobs(state, scheduler)) return reportIncomplete(output, commit, failure ?? 'recorded jobs are unfinished or unconfirmed')
     const proof = collab1Commit ? proveCollabCommit(repo, commit, collab1Commit, join(output, 'prepare-home')) : undefined
-    const evidence = await collect(output, state, scheduler, schedulerHome)
+    const evidence = await (deps.collect ?? collect)(output, state, scheduler, schedulerHome)
     const collab = await readCollabEvidence(output, state.plan, modules, tree, proof)
     const verdict = mergeVerdict(output, state.plan, evidence, modules, collab, state)
     if (failure) { verdict.outcome = 'FAIL'; verdict.reasons.unshift(failure) }
@@ -244,6 +251,7 @@ async function execute(options: Options, mergeOnly = false, collab1Commit?: stri
     return failure ? 2 : verdict.outcome === 'PASS' ? 0 : 1
   } catch (error) {
     const reason = error instanceof Error && error.message.startsWith('collab1 proof ') ? error.message : 'preparation/resume failed'
+    if ((options.resume && !state) || (state && await hasUnfinishedJobs(state, scheduler))) return reportIncomplete(output, commit, reason)
     const last = `SCHED-LANES FAIL ${commit} ${reason}`
     saveJson(join(output, 'verdict.json'), { outcome: 'FAIL', commit, reasons: [reason], proofOnly: !!collab1Commit, requestedCollab1Commit: collab1Commit })
     await Bun.write(join(output, 'report.md'), last + '\n')

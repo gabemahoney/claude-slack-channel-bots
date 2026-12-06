@@ -5158,12 +5158,18 @@ commit's classifiers, timing and matrix to partition burst and heavy work.
 submit reply retains an uncertain intent; resume never submits it again.
 `sched-lanes.ts` verifies the archive, kit, contexts and plan before resume,
 collects completed job evidence and writes the combined verdict.
+It withholds that verdict while any recorded job is non-terminal or cannot
+be queried, or a submit intent is unconfirmed. Such a run reports
+`INCOMPLETE` with exit 2 and preserves its resumable state; terminal build
+failures release their host lane but still fail the final verdict.
 
 Burst files retain the reference runner's shard layout. `integrity.ts`
 applies the archived runner's retained-file and coverage checks against
 persisted expectations, including one dependency set and canary isolation
 across jobs. `verdict.ts` joins those checks with scheduler state/caps/OOM,
-lane summaries and the matrix's invocation assertions. Container creation,
+lane summaries and the matrix's invocation assertions. For bursts, execution
+and final evidence validation share the persisted host/mutex placement
+check, including direct and proof-only merges. Container creation,
 isolation and per-job image ownership belong to jobsched; this boundary
 never consumes raw Docker inspection. Missing or partial evidence fails.
 

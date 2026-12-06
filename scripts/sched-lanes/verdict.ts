@@ -1,7 +1,7 @@
 import { burstIntegrityProblems, type BurstIdentity } from './integrity.ts'
 import type { MatrixResult } from '../real-agent-matrix.ts'
 import { assertCoverage, type Job, type Modules, type Plan } from './plan.ts'
-import { jobContext, jobName, type Status } from './scheduler.ts'
+import { jobContext, jobName, placementProblem, type PlacementState, type Status } from './scheduler.ts'
 import { PARTS } from './settings.ts'
 import type { CollabEvidence } from './collab1.ts'
 
@@ -28,18 +28,20 @@ export function laneProblems(job: Job, log: string): string[] {
   if (lines.at(-1) !== `SCHED-LANES PASS: ${job.scripts.length}/${job.scripts.length} scripts passed`) problems.push('lane verdict missing or failed')
   return problems
 }
-export function schedulerProblems(output: string, plan: Plan, job: Job, evidence: Evidence): string[] {
+export function schedulerProblems(output: string, plan: Plan, job: Job, evidence: Evidence, state?: PlacementState): string[] {
   const s = evidence.status, problems: string[] = [...evidence.collectionProblems]
   if (!s || s.id !== evidence.id || !s.terminal || s.state !== 'succeeded' || s.exit_code !== 0) problems.push(`scheduler state ${s?.state ?? 'missing'} / exit ${s?.exit_code ?? 'missing'}`)
   if (s && (s.memory !== job.memory || s.cpus !== job.cpus || s.cgroups !== job.cgroups || s.network !== job.network)) problems.push('scheduler caps or isolation differ')
   if (s && (s.name !== jobName(plan, job) || s.context_dir !== jobContext(output, job))) problems.push('scheduler job identity differs')
+  const placement = s && placementProblem(job, s, state)
+  if (placement) problems.push(placement)
   if (evidence.oomKilled !== false || evidence.oomNotes.length || s?.oom_notes?.length || /OOM/i.test(s?.reason ?? '')) problems.push('OOM observed or unknown')
   if (evidence.runLog === null) problems.push('missing run.log')
   if (evidence.runLog?.trimEnd().split('\n').at(-1)?.startsWith('VERDICT: FAIL')) problems.push('scheduler verdict guard: FAIL with exit 0')
   if (evidence.redacted || evidence.runLog?.includes('[REDACTED:')) problems.push('secret redaction marker in retrieved evidence')
   return problems
 }
-export function mergeVerdict(output: string, plan: Plan, evidence: Evidence[], modules: Modules, collab: CollabEvidence = { problems: ['collab1 part missing'], results: [] }, identity?: BurstIdentity): Verdict {
+export function mergeVerdict(output: string, plan: Plan, evidence: Evidence[], modules: Modules, collab: CollabEvidence = { problems: ['collab1 part missing'], results: [] }, identity?: BurstIdentity & PlacementState): Verdict {
   const reasons: string[] = [], results: Record<string, MatrixResult[]> = {}
   const parts: Record<string, 'PASS' | 'FAIL'> = Object.fromEntries(PARTS.map(p => [p, 'PASS']))
   try { assertCoverage(plan, modules) } catch (error) { reasons.push((error as Error).message); for (const p of PARTS) parts[p] = 'FAIL' }
@@ -55,7 +57,7 @@ export function mergeVerdict(output: string, plan: Plan, evidence: Evidence[], m
     if (matches.length !== 1) problems.push(`job exists ${matches.length} times, expected exactly once`)
     const item = matches.length === 1 ? matches[0]! : undefined
     if (item) {
-      problems.push(...schedulerProblems(output, plan, job, item))
+      problems.push(...schedulerProblems(output, plan, job, item, identity))
       if (item.runLog !== null) {
         if (!job.matrix && !job.codex) problems.push(...laneProblems(job, item.runLog))
         else {

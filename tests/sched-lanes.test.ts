@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import * as ci from '../scripts/ci-run.ts'
@@ -7,8 +7,8 @@ import * as matrix from '../scripts/real-agent-matrix.ts'
 import * as codex from '../scripts/codex-login.ts'
 import { assertCoverage, commitModules, fullCommit, jobTimeout, makePlan, selectedParts, type Plan } from '../scripts/sched-lanes/plan.ts'
 import { archiveCommit, prepareContexts, treeDigest, baseDockerfile, imageDockerfile, pidBoundEntrypoint, preparationEnv } from '../scripts/sched-lanes/context.ts'
-import { jobContext, jobName, newState, runJobs, submitArgs, type RunState, type Scheduler, type Status } from '../scripts/sched-lanes/scheduler.ts'
-import { admitAndRun, collect, hasRedaction, parseArgs, parseMergeArgs, writeVerdict } from '../scripts/sched-lanes/sched-lanes.ts'
+import { jobContext, jobName, newState, runJobs, saveJson, submitArgs, type RunState, type Scheduler, type Status } from '../scripts/sched-lanes/scheduler.ts'
+import { admitAndRun, collect, execute, hasRedaction, parseArgs, parseMergeArgs, writeVerdict } from '../scripts/sched-lanes/sched-lanes.ts'
 import { mergeVerdict, laneProblems, type Evidence } from '../scripts/sched-lanes/verdict.ts'
 import { CODEX_CI_ARGS, collectCollab, readCollabEvidence, proveCollabCommit, COLLAB_PROOF_PATHS, remoteDirectory, scanCopiedFiles, sshArgs, startCollab } from '../scripts/sched-lanes/collab1.ts'
 import { requireKeylessEnvironment, verifyModel } from '../scripts/sched-lanes/collab1-remote.ts'
@@ -25,8 +25,11 @@ const goodCollab = { problems: [], results: [] }
 function scratch(): string { const root = mkdtempSync(join(tmpdir(), 'sched-lanes-test-')); roots.push(root); return root }
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
 function plan(): Plan { return makePlan(repo, modules, { commit: sha, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' }) }
-function identity(p: Plan) { return { packageSha256: 'c'.repeat(64), canaries: Object.fromEntries(p.jobs.filter(j => j.part === 'bursts').map((j, i) => [j.key, (i + 1).toString(16).padStart(ci.CANARY_LENGTH, '0')])) } }
-function state(p = plan()): RunState { return { ...newState(p, 'tree', { lane: 'lane', heavy: 'heavy' }), ...identity(p), latestChecked: true } }
+function identity(p: Plan) {
+  return { packageSha256: 'c'.repeat(64), canaries: Object.fromEntries(p.jobs.filter(j => j.part === 'bursts').map((j, i) => [j.key, (i + 1).toString(16).padStart(ci.CANARY_LENGTH, '0')])),
+    mutex: null as string | null, hosts: [...BURST_HOSTS], jobs: Object.fromEntries(p.jobs.filter(j => j.executor === 'scheduler').map((j, i) => [j.key, { phase: 'submitted' as const, id: `job${i}`, host: BURST_HOSTS[0] as string | null }])) }
+}
+function state(p = plan()): RunState { return { ...newState(p, 'tree', { lane: 'lane', heavy: 'heavy' }), ...identity(p), latestChecked: true, jobs: {} } }
 function retainedBurst(output: string, p: Plan, key: string): string {
   const job = p.jobs.find(j => j.key === key)!, dir = join(output, 'jobs', key, 'out/runner/shard-1')
   mkdirSync(dir, { recursive: true })
@@ -50,7 +53,7 @@ function evidence(p: Plan, output: string): Evidence[] {
       exit: 0, reported: true, duplicates: 0, tokens: { input: 1, output: 1, cache_read: 0, cache_creation: 0 },
     }))
     return { key: job.key, id, status: { id, terminal: true, state: 'succeeded', exit_code: 0, memory: job.memory, cpus: job.cpus, cgroups: job.cgroups, network: job.network,
-      name: jobName(p, job), context_dir: jobContext(output, job) },
+      name: jobName(p, job), context_dir: jobContext(output, job), requested_host: BURST_HOSTS[0], remote_host: BURST_HOSTS[0] },
       runLog: rows.length ? rows.map(r => `real-agent-result: ${JSON.stringify(r)}\n`).join('') + 'SCHED-LANES-HEAVY PASS\n' : laneLog(job.scripts),
       oomKilled: false, oomNotes: [], redacted: false, collectionProblems: [] }
   })
@@ -118,7 +121,7 @@ describe('submit-once host lanes', () => {
         const host = args.includes('--host') ? option('--host') : undefined
         if (host) { expect([...hosts.values()]).not.toContain(host); hosts.set(id, host) }
         submissions.push(args)
-        statuses.set(id, { id, terminal: false, state: 'running', exit_code: null, memory: 0, cpus: 0, network: '', cgroups: '', name: option('--name'), context_dir: option('--context') })
+        statuses.set(id, { id, terminal: false, state: 'running', exit_code: null, memory: 0, cpus: 0, network: '', cgroups: '', name: option('--name'), context_dir: option('--context'), requested_host: host, remote_host: host ? host + '.ov-agent-farm.svc.cluster.local' : undefined })
         return id
       },
       async status(id) { return statuses.get(id)! },
@@ -129,7 +132,7 @@ describe('submit-once host lanes', () => {
         status.terminal = true; status.state = 'succeeded'; status.exit_code = 0; hosts.delete(id)
       },
     }
-    return { scheduler, submissions, interrupt: () => { failWait = true } }
+    return { scheduler, submissions, statuses, interrupt: () => { failWait = true } }
   }
   test('three host lanes serialize each host across partial waits and resume; no second submits', async () => {
     const s = state(), output = scratch(), f = fake(s, output)
@@ -138,6 +141,8 @@ describe('submit-once host lanes', () => {
     await expect(runJobs(output, s, f.scheduler, () => { saves++ })).rejects.toThrow('interrupted')
     expect(f.submissions).toHaveLength(6)
     expect(Object.values(s.jobs).every(r => r.phase === 'submitted' && r.id)).toBe(true)
+    const firstStatus = f.statuses.values().next().value!
+    firstStatus.remote_host = firstStatus.requested_host
     await runJobs(output, s, f.scheduler, () => { saves++ })
     expect(f.submissions).toHaveLength(20); expect(saves).toBe(40)
     await runJobs(output, s, f.scheduler, () => { saves++ })
@@ -149,6 +154,29 @@ describe('submit-once host lanes', () => {
     await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('lost reply')
     expect(Object.values(s.jobs)[0]?.phase).toBe('submitting')
     await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('Unconfirmed submission')
+  })
+  test.each(['wrong-request', 'wrong-remote', 'similar-prefix', 'missing-request'])('host placement refuses %s', async bad => {
+    const s = state(), output = scratch(), f = fake(s, output)
+    f.interrupt()
+    await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('interrupted')
+    const status = f.statuses.values().next().value!
+    if (bad === 'wrong-request') status.requested_host = 'another-host'
+    if (bad === 'missing-request') delete status.requested_host
+    if (bad === 'wrong-remote') status.remote_host = 'another-host.example.invalid'
+    if (bad === 'similar-prefix') status.remote_host = status.requested_host + '2.example.invalid'
+    await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('Burst placed on a different host')
+    expect(f.submissions).toHaveLength(6)
+  })
+  test('terminal build failure with no run exit frees its host lane', async () => {
+    const s = state(), output = scratch(), f = fake(s, output), wait = f.scheduler.wait
+    f.scheduler.wait = async ids => {
+      await wait(ids)
+      const status = f.statuses.get(ids[0]!)!
+      status.state = 'build-failed'; status.exit_code = null; status.build_exit_code = 22
+    }
+    await runJobs(output, s, f.scheduler, () => {})
+    expect(f.submissions).toHaveLength(20)
+    expect([...f.statuses.values()].every(status => status.terminal && status.exit_code === null && status.build_exit_code === 22)).toBe(true)
   })
   test('strict latest failure precedes every submit; success runs once across resume', async () => {
     const s = state(), output = scratch(), f = fake(s, output); s.latestChecked = false
@@ -162,6 +190,26 @@ describe('submit-once host lanes', () => {
 })
 
 describe('fail-closed merge', () => {
+  test('final placement requires its persisted job mapping and delegates only in mutex mode', () => {
+    const p = plan(), root = scratch(), rows = evidence(p, root), key = rows[0]!.key
+    for (const bad of ['missing-record', 'different-id', 'unrecorded-host']) {
+      const saved = identity(p)
+      if (bad === 'missing-record') delete saved.jobs[key]
+      if (bad === 'different-id') saved.jobs[key]!.id = 'different-id'
+      if (bad === 'unrecorded-host') saved.jobs[key]!.host = 'unrecorded-host'
+      expect(mergeVerdict(root, p, rows, modules, goodCollab, saved).parts.bursts).toBe('FAIL')
+    }
+    const saved = identity(p); saved.mutex = 'burst'
+    for (const row of rows) {
+      saved.jobs[row.key]!.host = null; row.status!.requested_host = null
+      row.status!.remote_host = 'scheduler-selected.example.invalid'
+    }
+    const delegated = mergeVerdict(root, p, rows, modules, goodCollab, saved)
+    expect(delegated.outcome).toBe('PASS')
+    saved.mutex = null
+    expect(mergeVerdict(root, p, rows, modules, goodCollab, saved).parts.bursts).toBe('FAIL')
+    assertNoLeak(delegated)
+  })
   test('all 18 scripts and 73 invocation records pass; every subset fails overall', () => {
     const p = plan(), output = scratch(), e = evidence(p, output)
     expect(mergeVerdict(output, p, e, modules, goodCollab, identity(p)).outcome).toBe('PASS')
@@ -204,8 +252,18 @@ describe('fail-closed merge', () => {
 })
 
 describe('contained entries and clean image recipe', () => {
+  test('0.10.0 binary uses its fixed digest without requesting a nonexistent sums asset', () => {
+    const source = readFileSync(join(repo, 'docker/Dockerfile.test.base'), 'utf8'), generated = baseDockerfile(source)
+    expect(generated).toContain('a64c84133cee4a7f981c6967645fbbdd3bcf7979adc6e8a772bad33362493540')
+    expect(generated).not.toContain('/SHA256SUMS')
+    expect(generated).toContain('sha256sum --check --status')
+    expect(generated).toContain('"$d/agent-director" version')
+    for (const replacement of ['ARG AD_PREV_VERSION=0.10.1', 'ARG AD_PREV_VERSION=latest', '']) {
+      expect(() => baseDockerfile(source.replace('ARG AD_PREV_VERSION=0.10.0', replacement))).toThrow('AD_PREV_VERSION')
+    }
+  })
   test('generated layers retain pins, use public assets, tini, warm cache and private PID subtree', () => {
-    const read = (f: string) => readFileSync(join(repo, f), 'utf8')
+    const root = scratch(), read = (f: string) => readFileSync(join(repo, f), 'utf8')
     const base = read('docker/Dockerfile.test.base'), lane = read('docker/Dockerfile.test')
     for (const heavy of [null, read('docker/Dockerfile.real-agent')]) {
       const text = imageDockerfile(base, lane, heavy, sha)
@@ -217,6 +275,10 @@ describe('contained entries and clean image recipe', () => {
       for (const pin of base.match(/^ARG (?:AD|CSCB)_\w+=.+$/gm)!) expect(text).toContain(pin)
       expect(text).toContain('${AD_INSTALL_SH_SHA256}')
       expect(text).not.toContain('@{')
+      const commands = [...text.matchAll(/^RUN (.*(?:\\\n.*)*)/gm)].map(match => match[1]).join('\n')
+      const parsed = Bun.spawnSync(['bash', '-n'], { stdin: Buffer.from(commands), env: hostSafeChildEnv(root, { tools: ['bash'] }), stdout: 'pipe', stderr: 'pipe' })
+      expect(parsed.exitCode).toBe(0)
+      assertNoLeak({ stdout: parsed.stdout, stderr: parsed.stderr })
     }
     const entry = pidBoundEntrypoint(read('docker/entrypoint.sh'))
     expect(entry.indexOf('shard/pids.max')).toBeLessThan(entry.indexOf('gosu testuser bash /tests/integration/fixtures/burst-driver.sh'))
@@ -410,6 +472,106 @@ async function checkedWriteVerdict(...args: Parameters<typeof writeVerdict>) {
   const files = ['verdict.json', 'report.md', 'real-agent-failures.jsonl', ...args[2].jobs.filter(j => j.matrix || j.codex).map(j => `${j.key}.json`)]
   assertNoLeak({ output, files: files.map(file => writtenFile(join(args[0], file))) })
 }
+
+async function driverFixture() {
+  const root = scratch()
+  const revision = Bun.spawnSync(['git', '-C', repo, 'rev-parse', 'HEAD'], { env: hostSafeChildEnv(root, { tools: ['git'] }), stdout: 'pipe', stderr: 'pipe' })
+  expect(revision.exitCode).toBe(0)
+  const commit = revision.stdout.toString().trim(), tree = archiveCommit(repo, commit, root), archived = await commitModules(tree)
+  const p = makePlan(tree, archived, { commit, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' })
+  const treeHash = treeDigest(tree), kitHash = treeDigest(join(repo, 'scripts/sched-lanes'))
+  return { root, commit, p, treeHash, kitHash }
+}
+
+describe('terminal placement verdict', () => {
+  test.each(['short-name', 'fqdn', 'wrong-request', 'missing-request', 'wrong-remote', 'similar-prefix'])('%s remains consistent through resume, merge and proof merge', async placement => {
+    const { root, commit, p, treeHash, kitHash } = await driverFixture()
+    const s = { ...state(p), treeHash, kitHash, contexts: {} }, rows = evidence(p, root)
+    s.jobs = Object.fromEntries(rows.map(e => [e.key, { phase: 'submitted' as const, id: e.id, host: BURST_HOSTS[0] }]))
+    for (const row of rows) { row.status!.requested_host = BURST_HOSTS[0]; row.status!.remote_host = BURST_HOSTS[0] + '.ov-agent-farm.svc.cluster.local' }
+    const status = rows[0]!.status!
+    if (placement === 'short-name') status.remote_host = BURST_HOSTS[0]
+    if (placement === 'wrong-request') status.requested_host = BURST_HOSTS[1]
+    if (placement === 'missing-request') delete status.requested_host
+    if (placement === 'wrong-remote') status.remote_host = BURST_HOSTS[1]
+    if (placement === 'similar-prefix') status.remote_host = BURST_HOSTS[0] + '2.example.invalid'
+    const good = placement === 'short-name' || placement === 'fqdn'
+    const collab = collabFixture(root, p)
+    saveJson(join(root, 'jobs.json'), s)
+    const saved = readFileSync(join(root, 'jobs.json'), 'utf8')
+    const scheduler: Scheduler = {
+      async submit() { throw new Error('must never resubmit') },
+      async wait() { throw new Error('all jobs are terminal') },
+      async status(id) { return rows.find(e => e.id === id)!.status! },
+    }
+    for (const mode of ['resume', 'merge', 'proof']) {
+      const proofCommit = mode === 'proof' ? 'dfdd564d9efd148066d86997e23cc242f6590af9' : undefined
+      collab.m.commit = proofCommit ?? commit; collab.write()
+      const output: string[] = [], write = spyOn(process.stdout, 'write').mockImplementation(chunk => { output.push(String(chunk)); return true })
+      let code: number
+      try {
+        code = await execute({ commit, output: root, parts: p.parts, resume: true, dryRun: false }, mode !== 'resume', proofCommit,
+          { scheduler, collect: async () => rows })
+      } finally { write.mockRestore() }
+      const verdict = JSON.parse(readFileSync(join(root, 'verdict.json'), 'utf8'))
+      expect(verdict.outcome).toBe(good ? 'PASS' : 'FAIL')
+      expect(verdict.parts.bursts).toBe(good ? 'PASS' : 'FAIL')
+      expect(code).toBe(good ? 0 : mode === 'resume' ? 2 : 1)
+      expect(verdict.proofOnly).toBe(mode === 'proof')
+      if (!good) expect(verdict.reasons).toContain(`${rows[0]!.key}: Burst placed on a different host`)
+      expect(readFileSync(join(root, 'jobs.json'), 'utf8')).toBe(saved)
+      assertNoLeak({ output, verdict: writtenFile(join(root, 'verdict.json')), report: writtenFile(join(root, 'report.md')) })
+    }
+  }, 60000)
+})
+
+test('driver concludes only terminal submissions; interrupted runs remain resumable without a merged verdict', async () => {
+  const { root, commit, p, treeHash, kitHash } = await driverFixture()
+  for (const mode of ['running', 'intent', 'status-unavailable', 'merge-running', 'resume-error', 'terminal-error', 'build-failed', 'missing-collab', 'complete']) {
+    const s = { ...state(p), treeHash, kitHash, contexts: {} }, rows = evidence(p, root)
+    s.jobs = Object.fromEntries(rows.map(e => [e.key, { phase: 'submitted' as const, id: e.id, host: BURST_HOSTS[0] }]))
+    for (const row of rows) { row.status!.requested_host = BURST_HOSTS[0]; row.status!.remote_host = BURST_HOSTS[0] + '.ov-agent-farm.svc.cluster.local' }
+    const first = rows[0]!
+    if (['running', 'merge-running', 'resume-error', 'terminal-error'].includes(mode)) { first.status!.terminal = false; first.status!.state = 'running'; first.status!.exit_code = null }
+    if (mode === 'intent') s.jobs[first.key] = { phase: 'submitting', host: BURST_HOSTS[0] }
+    if (mode === 'resume-error') s.kitHash = 'different-kit'
+    if (mode === 'build-failed') { first.status!.state = 'build-failed'; first.status!.build_exit_code = 22; first.status!.exit_code = null }
+    rmSync(join(root, 'collab1'), { recursive: true, force: true })
+    const collab = collabFixture(root, p); collab.m.commit = commit; collab.write()
+    if (mode === 'missing-collab') rmSync(join(root, 'collab1'), { recursive: true })
+    saveJson(join(root, 'jobs.json'), s)
+    const saved = readFileSync(join(root, 'jobs.json'), 'utf8')
+    // An earlier kit's premature FAIL must not survive an INCOMPLETE result.
+    writeFileSync(join(root, 'verdict.json'), '{}\n'); writeFileSync(join(root, 'report.md'), 'stale verdict\n')
+    const scheduler: Scheduler = {
+      async submit() { throw new Error('must never resubmit') },
+      async status(id) { if (mode === 'status-unavailable') throw new Error(fakeToken('sk-ant-', 'status-failure')); return rows.find(e => e.id === id)!.status! },
+      async wait() {
+        if (mode === 'terminal-error') { first.status!.terminal = true; first.status!.state = 'succeeded'; first.status!.exit_code = 0 }
+        throw new Error('Scheduler wait unavailable')
+      },
+    }
+    let collections = 0, code: number
+    const output: string[] = [], write = spyOn(process.stdout, 'write').mockImplementation(chunk => { output.push(String(chunk)); return true })
+    try {
+      code = await execute({ commit, output: root, parts: p.parts, resume: true, dryRun: false }, mode === 'merge-running', undefined,
+        { scheduler, collect: async () => { collections++; return rows } })
+    } finally { write.mockRestore() }
+    const incomplete = ['running', 'intent', 'status-unavailable', 'merge-running', 'resume-error'].includes(mode)
+    if (incomplete) {
+      expect(code).toBe(2); expect(collections).toBe(0)
+      expect(output).toHaveLength(1)
+      expect(output[0]).toMatch(new RegExp(`^SCHED-LANES INCOMPLETE ${commit} [^\\n]+; resume with --resume\\n$`))
+      expect(existsSync(join(root, 'verdict.json'))).toBe(false); expect(existsSync(join(root, 'report.md'))).toBe(false)
+    } else {
+      expect(code).toBe(mode === 'complete' ? 0 : mode === 'terminal-error' ? 2 : 1)
+      expect(collections).toBe(1)
+      expect(JSON.parse(readFileSync(join(root, 'verdict.json'), 'utf8')).outcome).toBe(mode === 'complete' ? 'PASS' : 'FAIL')
+    }
+    expect(readFileSync(join(root, 'jobs.json'), 'utf8')).toBe(saved)
+    assertNoLeak({ output, state: writtenFile(join(root, 'jobs.json')), files: incomplete ? [] : [writtenFile(join(root, 'verdict.json')), writtenFile(join(root, 'report.md'))] })
+  }
+}, 60000)
 
 describe('keyless collab1 and explicit proof merge', () => {
   test('remote guard refuses every forbidden family member, even empty, without exposing values', () => {

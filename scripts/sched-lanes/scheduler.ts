@@ -14,12 +14,26 @@ export interface RunState {
 export interface Status {
   id: string; state: string; terminal: boolean; exit_code: number | null
   memory: number; cpus: number; cgroups: string; network: string
-  name: string; context_dir: string; remote_host?: string; reason?: string | null; oom_notes?: string[]
+  name: string; context_dir: string; requested_host?: string | null; remote_host?: string | null
+  build_exit_code?: number | null; reason?: string | null; oom_notes?: string[]
 }
 export interface Scheduler {
   submit(argv: string[]): Promise<string>
   status(id: string): Promise<Status>
   wait(ids: string[]): Promise<void>
+}
+export type PlacementState = Pick<RunState, 'jobs' | 'hosts' | 'mutex'>
+
+/** Execution and final merge enforce the same persisted placement contract. */
+export function placementProblem(job: Job, status: Status, state?: PlacementState): string | null {
+  if (job.part !== 'bursts') return null
+  const record = state?.jobs?.[job.key]
+  if (!state || !record || record.phase !== 'submitted' || !record.id || record.id !== status.id) return 'Burst placement has no matching persisted job'
+  if (state.mutex !== null) return typeof state.mutex === 'string' && state.mutex.length > 0 ? null : 'Burst placement mode missing'
+  if (!record.host || !Array.isArray(state.hosts) || !state.hosts.includes(record.host) || status.requested_host !== record.host
+    || (status.remote_host != null && (typeof status.remote_host !== 'string'
+      || (status.remote_host !== record.host && !status.remote_host.startsWith(record.host + '.'))))) return 'Burst placed on a different host'
+  return null
 }
 export function saveJson(path: string, value: unknown): void {
   durableWriteFileSync(path, Buffer.from(JSON.stringify(value, null, 2) + '\n'), {
@@ -65,7 +79,6 @@ export async function runJobs(output: string, state: RunState, scheduler: Schedu
     const job = selected.find(j => j.key === key)
     if (!job || record.phase !== 'submitted' || !record.id) throw new Error('Unconfirmed submission: inspect jobs.json and scheduler records; never retry submit')
     if (ids.has(record.id)) throw new Error('Duplicate recorded job ID')
-    if (job.part === 'bursts' && state.mutex === null && !state.hosts.includes(record.host!)) throw new Error('Recorded burst has no valid host')
     ids.add(record.id)
   }
   const ended = new Set<string>()
@@ -77,7 +90,8 @@ export async function runJobs(output: string, state: RunState, scheduler: Schedu
       if (!record?.id || ended.has(job.key)) continue
       const status = await scheduler.status(record.id)
       if (status.id !== record.id || status.name !== jobName(state.plan, job) || status.context_dir !== jobContext(output, job)) throw new Error('Scheduler job identity mismatch')
-      if (job.part === 'bursts' && state.mutex === null && status.remote_host && status.remote_host !== record.host) throw new Error('Burst placed on a different host')
+      const placement = placementProblem(job, status, state)
+      if (placement) throw new Error(placement)
       if (status.terminal) {
         // An end state with an unconfirmed remote stop cannot release a disk lane.
         if (job.part === 'bursts' && /unconfirmed|unreachable/i.test(status.reason ?? '')) throw new Error('Burst remote stop is unconfirmed; host lane remains held')
@@ -108,4 +122,18 @@ export async function runJobs(output: string, state: RunState, scheduler: Schedu
     if (active.length) await scheduler.wait(active)
     else if (ended.size !== selected.length) throw new Error('No eligible host lane')
   }
+}
+
+/** Unknown status is unfinished, as is a persisted submit intent without its
+ * confirmed job ID. Never conclude a run while remote work might remain. */
+export async function hasUnfinishedJobs(state: RunState, scheduler: Scheduler): Promise<boolean> {
+  if (!state.jobs) return true
+  for (const record of Object.values(state.jobs)) {
+    if (record.phase !== 'submitted' || !record.id) return true
+    try {
+      const status = await scheduler.status(record.id)
+      if (status.id !== record.id || status.terminal !== true) return true
+    } catch { return true }
+  }
+  return false
 }

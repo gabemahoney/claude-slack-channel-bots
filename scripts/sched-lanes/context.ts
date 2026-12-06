@@ -32,16 +32,16 @@ function once(text: string, pattern: RegExp, replacement: string): string {
 function shell(strings: TemplateStringsArray): string { return strings.raw[0]!.replaceAll('@{', '${').trimEnd() }
 function instructions(text: string): string { return text.replace(/^[ \t]*#.*\n/gm, '') }
 
-/** Adapt only host build plumbing. Every pin and remaining layer comes from COMMIT. */
+/** Adapt host build plumbing; preserve COMMIT's layers and release pins.
+ * The 0.10.0 binary has a kit digest because its release has no sums asset. */
 export function baseDockerfile(source: string): string {
   let base = instructions(source)
+  if (base.match(/^ARG AD_PREV_VERSION=.*$/gm)?.join('\n') !== 'ARG AD_PREV_VERSION=0.10.0') throw new Error('AD_PREV_VERSION needs a reviewed binary digest pin')
   base = once(base, /^FROM ubuntu:22.04 AS agent-director-install\n/m, '')
   base = once(base, /^RUN --mount=type=secret,id=gh_token[\s\S]*?(?=\n\n)/m, shell`RUN set -eu; \
     d="/opt/agent-director-@{AD_PREV_VERSION}/bin"; mkdir -p "$d"; \
     curl -fsSL "https://github.com/gabemahoney/agent-director/releases/download/v@{AD_PREV_VERSION}/agent-director-linux-amd64" -o "$d/agent-director"; \
-    curl -fsSL "https://github.com/gabemahoney/agent-director/releases/download/v@{AD_PREV_VERSION}/SHA256SUMS" -o /tmp/ad-prev-sums; \
-    digest=$(awk '$2 == "agent-director-linux-amd64" || $2 == "*agent-director-linux-amd64" {print $1}' /tmp/ad-prev-sums); \
-    test "@{#digest}" = 64; printf '%s  %s\n' "$digest" "$d/agent-director" | sha256sum --check --status; \
+    printf '%s  %s\n' 'a64c84133cee4a7f981c6967645fbbdd3bcf7979adc6e8a772bad33362493540' "$d/agent-director" | sha256sum --check --status; \
     chmod 0755 "$d/agent-director"; \
     "$d/agent-director" version | jq -e --arg v "@{AD_PREV_VERSION}" '.version == $v'`)
   base = once(base, /^RUN --mount=type=bind,from=agent-director-install,target=\/mnt\/agent-director-install \\\n    set -eu; \\/m, 'RUN set -eu; \\')
