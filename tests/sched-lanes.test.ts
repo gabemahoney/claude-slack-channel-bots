@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, spyOn, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join, resolve } from 'node:path'
@@ -1289,7 +1289,7 @@ describe('AD candidate overlay regression', () => {
     assertNoLeak({ plan: p, dockerfiles: ['lane', 'heavy'].map(image => writtenFile(join(output, image, 'Dockerfile'))) })
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
   test('no-option contexts and Dockerfiles are byte-identical to committed pre-overlay output', async () => {
-    const commit = '5250f4c1db6880bb1277f3eca96746424f291c54', before = scratch(), after = scratch()
+    const commit = '24163acdbfff0c985f2a76522c5298243df27b15', before = scratch(), after = scratch()
     const tree = archiveCommit(repo, commit, before), archived = await commitModules(tree)
     const p = makePlan(tree, archived, { ...plan(), commit })
     const committed: typeof import('../scripts/sched-lanes/context.ts') = await import(join(tree, 'scripts/sched-lanes/context.ts'))
@@ -2026,7 +2026,7 @@ describe('per-script selection regression', () => {
     expect(JSON.parse(readFileSync(join(f.root, 'jobs.json'), 'utf8'))).toEqual(s)
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
   test('without selection the plan and commands are byte-identical to the committed kit; parts keep their existing behavior', async () => {
-    const root = scratch(), commit = '6ef7dabf576260f31843f384eb8fd3bd0245dcc7'
+    const root = scratch(), commit = '770b2ef1c9e90dad7c2d469bd1fdb17839cd94d7'
     const tree = archiveCommit(repo, commit, root), archived = await commitModules(tree)
     const f = { root, tree, archived, p: { ...plan(), commit } }
     const before = await import(join(f.tree, 'scripts/sched-lanes/plan.ts')) as typeof planApi
@@ -2270,9 +2270,9 @@ export function selectedClaudePlan(...args: Parameters<typeof fixtureOriginalSel
   })
 })
 
-// b.feo gap 3b: the actual ten-gate archive, with independent filename oracles.
-const TEN_GATE_COMMIT = '13615fe62d7fe299173ecb0a4cd383f3cf9252a0'
-const NINE_GATE_COMMIT = '5144e0656c80848578e12cfb522faec6b7caaf69'
+// b.feo gap 3b: a ten-gate archive built from a main ancestor. A HEAD-only
+// bundle must contain every fixed input; a sibling branch's SHA is not stable.
+const NINE_GATE_COMMIT = '864c2aacfbda8209a4cf456245c1688aa2472d46'
 const TEN_GATE_FILES = [
   'test-32-fmk-real-order.sh', 'test-33-fmk-real-keys.sh', 'test-34-fmk-real-compact.sh',
   'test-35-fmk-real-restarts.sh', 'test-36-fmk-real-crash.sh', 'test-37-fmk-real-mcp.sh',
@@ -2280,8 +2280,28 @@ const TEN_GATE_FILES = [
   'test-71-fmk-real-memory.sh',
 ]
 const GATE_DISK_REFUSAL = 'Heavy inventory disk closure drift: missing, unlisted or unsafe script'
-async function gateArchive(commit = TEN_GATE_COMMIT, edit?: (tree: string) => void) {
-  const output = scratch(), tree = archiveCommit(repo, commit, output)
+let cachedTenGateFixture: { root: string; tree: string; commit: string } | undefined
+afterAll(() => { if (cachedTenGateFixture) rmSync(cachedTenGateFixture.root, { recursive: true, force: true }) })
+function tenGateFixture() {
+  if (cachedTenGateFixture) return cachedTenGateFixture
+  // Keep the committed source until file teardown; each case edits its own
+  // fresh archive, so no mutated matrix/module state is shared between tests.
+  const root = mkdtempSync(join(tmpdir(), 'sched-lanes-ten-gate-')), home = join(root, 'git-home')
+  mkdirSync(home)
+  const tree = archiveCommit(repo, NINE_GATE_COMMIT, root)
+  editMatrix(tree, "'downgrade'] as const", "'downgrade', 'memory'] as const")
+  editMatrix(tree, 'Expected exactly nine Claude real gate scripts', 'Expected exactly ten Claude real gate scripts')
+  cpSync(join(tree, 'tests/integration', TEN_GATE_FILES[0]!), join(tree, 'tests/integration', TEN_GATE_FILES[9]!))
+  cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
+  fixtureGit(tree, home, 'init', '-q'); configureFixtureGit(tree, home)
+  fixtureGit(tree, home, 'add', '.'); fixtureGit(tree, home, 'commit', '-q', '-m', 'ten-gate fixture')
+  const commit = fixtureGit(tree, home, 'rev-parse', 'HEAD')
+  cachedTenGateFixture = { root, tree, commit }
+  return cachedTenGateFixture
+}
+async function gateArchive(inputCommit?: string, edit?: (tree: string) => void) {
+  const source = inputCommit ? { tree: repo, commit: inputCommit } : tenGateFixture()
+  const { commit } = source, output = scratch(), tree = archiveCommit(source.tree, commit, output)
   edit?.(tree)
   const archived = await commitModules(tree)
   const inputs = { commit, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' }
@@ -2294,7 +2314,7 @@ function expectGateRefusal(action: () => unknown, message: string) {
   expect((caught as Error).message).toBe(message)
 }
 function brokenGatePrefix(kind: 'dropped' | 'reordered') {
-  return gateArchive(kind === 'dropped' ? TEN_GATE_COMMIT : NINE_GATE_COMMIT, tree => {
+  return gateArchive(kind === 'dropped' ? undefined : NINE_GATE_COMMIT, tree => {
     if (kind === 'dropped') editMatrix(tree, "'order', 'keys', 'compact',", "'order', 'keys',")
     else editMatrix(tree, "'order', 'keys', 'compact'", "'keys', 'order', 'compact'")
   })
@@ -2302,7 +2322,7 @@ function brokenGatePrefix(kind: 'dropped' | 'reordered') {
 function addNamedGateFixture(tree: string, slug: string, file: string) {
   cpSync(join(tree, 'tests/integration', TEN_GATE_FILES[9]!), join(tree, 'tests/integration', file))
   editMatrix(tree, "'downgrade', 'memory'] as const", "'downgrade', 'memory', '" + slug + "'] as const")
-  // b.ptr's own suffix-based discovery cannot distinguish these declared
+  // The archived suffix-based discovery cannot distinguish these declared
   // extras. This synthetic archive supplies an explicit filename contract;
   // the kit must still resolve names independently before calling discovery.
   const path = join(tree, 'scripts/real-agent-matrix.ts'), text = readFileSync(path, 'utf8')
@@ -2314,12 +2334,14 @@ function addNamedGateFixture(tree: string, slug: string, file: string) {
     + "  return files.map(file => 'integration/' + file)\n}\n"
   writeFileSync(path, text.slice(0, start) + discovery + text.slice(end))
 }
-function tenGateHeavy(latest: string): matrix.MatrixJob[] {
+function tenGateHeavy(m: typeof matrix, latest: string): matrix.MatrixJob[] {
   const common = [...TEN_GATE_FILES.map(file => 'integration/' + file),
     'real-agent/test-101-fmk-real-busy.sh', 'real-agent/test-102-fmk-real-replies.sh', 'real-agent/test-104-fmk-real-idle-compact.sh']
     .map(script => ({ script, trial: 1, model: 'default' as const }))
-  return ['2.1.280', '2.1.296', latest].map((version, index) => ({ version, runtimeLatest: index === 2,
-    invocations: [...common, ...(index === 1 ? [
+  // Read input versions, but compose filenames/trials/models independently of
+  // the archived planner and the kit's inventory/count implementations.
+  return [...m.MATRIX_VERSIONS, latest].map((version, index) => ({ version, runtimeLatest: index === m.MATRIX_VERSIONS.length,
+    invocations: [...common, ...(index < m.MATRIX_VERSIONS.length && version === m.AI_VERSION ? [
       { script: 'real-agent/test-103-fmk-real-latency100.sh', trial: 1, model: 'default' as const },
       ...[11, 12, 15, 20, 23, 91, 106].flatMap(ac => [1, 2, 3].map(trial => ({
         script: 'real-agent/test-' + (100 + ac) + '-fmk-real-ai-ac' + ac + '.sh', trial, model: 'opus' as const,
@@ -2328,12 +2350,18 @@ function tenGateHeavy(latest: string): matrix.MatrixJob[] {
 }
 
 describe('extra real gate inventory regression', () => {
-  test.each(['2.1.999', '2.1.296'])('b.ptr archive plans ten exact gates and derived counts with latest %s', async latest => {
+  beforeAll(() => { tenGateFixture() }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  // Main's 44,45,48,51–64 give 17 bursts; test-41 and Codex AI give two
+  // collab1 jobs, plus three Claude containers = 22 jobs (20 scheduler).
+  // Ten gates + three common heavy scripts = 13; AI adds latency + 7*3 = 35.
+  // Five Codex criteria * three trials = 15: 13+35+13+15 = 76.
+  // An eleventh gate adds one per Claude container: 14+36+14+15 = 79.
+  test.each(['2.1.999', '2.1.296'])('fixture archive plans ten exact gates and derived counts with latest %s', async latest => {
     const f = await gateArchive(), p = makePlan(f.tree, f.archived, { ...f.inputs, latest })
     expect(p.jobs).toHaveLength(22)
     expect(p.jobs.filter(job => job.part === 'bursts')).toHaveLength(17)
     expect(p.jobs.filter(job => job.executor === 'collab1')).toHaveLength(2)
-    expect(p.jobs.filter(job => job.matrix).map(job => job.matrix)).toEqual(tenGateHeavy(latest))
+    expect(p.jobs.filter(job => job.matrix).map(job => job.matrix)).toEqual(tenGateHeavy(f.archived.matrix, latest))
     for (const job of p.jobs.filter(job => job.matrix)) {
       expect(job.matrix!.invocations.filter(row => row.script.startsWith('integration/')))
         .toEqual(TEN_GATE_FILES.map(file => ({ script: 'integration/' + file, trial: 1, model: 'default' })))
@@ -2348,12 +2376,13 @@ describe('extra real gate inventory regression', () => {
     assertNoLeak(p)
   })
 
-  test('b.ptr full dry run exits zero and writes all ten gates in each Claude command', async () => {
-    const output = join(scratch(), 'run'), calls: string[] = []
+  test('ten-gate full dry run exits zero and writes all ten gates in each Claude command', async () => {
+    const f = tenGateFixture(), output = join(scratch(), 'run'), calls: string[] = []
+    const driver: typeof import('../scripts/sched-lanes/sched-lanes.ts') = await import(join(f.tree, 'scripts/sched-lanes/sched-lanes.ts'))
     const result = await withSelectionModels(() => withRefusalLatest(() => capturedDriver(output,
-      () => runSchedLanes([TEN_GATE_COMMIT, '--output', output, '--dry-run'], { scheduler: forbiddenScheduler(calls) }))))
+      () => driver.runSchedLanes([f.commit, '--output', output, '--dry-run'], { scheduler: forbiddenScheduler(calls) }))))
     expect(calls).toEqual([])
-    expect(result).toEqual({ code: 0, stdout: 'SCHED-LANES DRY-RUN ' + TEN_GATE_COMMIT + ': contexts and plan ready; no jobs submitted\n', stderr: '' })
+    expect(result).toEqual({ code: 0, stdout: 'SCHED-LANES DRY-RUN ' + f.commit + ': contexts and plan ready; no jobs submitted\n', stderr: '' })
     const saved = JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8')) as Plan & { inventoryCounts: ReturnType<typeof planApi.inventoryCounts> }
     expect(saved.inventoryCounts).toEqual({ claudeByContainer: [13, 35, 13], claude: 61, codex: 15, total: 76 })
     expect(saved.jobs).toHaveLength(22); expect(Object.hasOwn(saved, 'selection')).toBe(false)
@@ -2362,7 +2391,7 @@ describe('extra real gate inventory regression', () => {
     const jobs = saved.jobs.filter(job => job.executor === 'scheduler')
     expect(commands).toHaveLength(20)
     expect(commands).toEqual(jobs.map(job => submitArgs(output, recorded, job, null)))
-    const expected = tenGateHeavy(saved.latest)
+    const archived = await commitModules(join(output, 'tree')), expected = tenGateHeavy(archived.matrix, saved.latest)
     for (const [index, job] of jobs.entries()) {
       const args = commands[index]!
       expect(args).not.toContain('--keep-going')
@@ -2400,7 +2429,7 @@ describe('extra real gate inventory regression', () => {
 
   for (const kind of ['missing', 'duplicate'] as const) {
     test(kind + ' extra gate filename refuses before archived discovery with the exact disk literal', async () => {
-      const f = await gateArchive(TEN_GATE_COMMIT, tree => {
+      const f = await gateArchive(undefined, tree => {
         const path = join(tree, 'tests/integration', TEN_GATE_FILES[9]!)
         if (kind === 'missing') rmSync(path)
         else cpSync(path, join(tree, 'tests/integration/test-72-fmk-real-memory.sh'))
@@ -2413,7 +2442,7 @@ describe('extra real gate inventory regression', () => {
     })
 
     test.each([false, true])(kind + ' extra gate filename prints all three surfaces and submits nothing (selective=%s)', async selective => {
-      const f = await gateArchive(TEN_GATE_COMMIT, tree => {
+      const f = await gateArchive(undefined, tree => {
         const path = join(tree, 'tests/integration', TEN_GATE_FILES[9]!)
         if (kind === 'missing') rmSync(path)
         else cpSync(path, join(tree, 'tests/integration/test-72-fmk-real-memory.sh'))
@@ -2456,7 +2485,7 @@ describe('extra real gate inventory regression', () => {
   }
 
   test('a repeated fmk-real marker cannot substitute for the missing memory gate', async () => {
-    const f = await gateArchive(TEN_GATE_COMMIT, tree => {
+    const f = await gateArchive(undefined, tree => {
       const original = join(tree, 'tests/integration', TEN_GATE_FILES[9]!)
       cpSync(original, join(tree, 'tests/integration/test-71-fmk-real-shadow-fmk-real-memory.sh'))
       rmSync(original)
@@ -2481,7 +2510,7 @@ describe('extra real gate inventory regression', () => {
 
   test.each(['shadow-fmk-real-memory', 'real-memory'])('the safe extra slug %s coexists with memory as a distinct gate', async slug => {
     const file = 'test-72-fmk-real-' + slug + '.sh'
-    const f = await gateArchive(TEN_GATE_COMMIT, tree => addNamedGateFixture(tree, slug, file))
+    const f = await gateArchive(undefined, tree => addNamedGateFixture(tree, slug, file))
     expect(f.archived.matrix.GATE_SLUGS).toHaveLength(11)
     const p = makePlan(f.tree, f.archived, f.inputs)
     for (const job of p.jobs.filter(job => job.matrix)) {
@@ -2494,7 +2523,7 @@ describe('extra real gate inventory regression', () => {
   })
 
   test.each([false, true])('a .sh.bak file is ignored by gate lookup (real memory file missing=%s)', async missing => {
-    const f = await gateArchive(TEN_GATE_COMMIT, tree => {
+    const f = await gateArchive(undefined, tree => {
       const original = join(tree, 'tests/integration', TEN_GATE_FILES[9]!)
       cpSync(original, original + '.bak')
       if (missing) rmSync(original)
@@ -2502,26 +2531,27 @@ describe('extra real gate inventory regression', () => {
     if (missing) expectGateRefusal(() => makePlan(f.tree, f.archived, f.inputs), GATE_DISK_REFUSAL)
     else {
       const p = makePlan(f.tree, f.archived, f.inputs)
-      expect(p.jobs.filter(job => job.matrix).map(job => job.matrix)).toEqual(tenGateHeavy(f.inputs.latest))
+      expect(p.jobs.filter(job => job.matrix).map(job => job.matrix)).toEqual(tenGateHeavy(f.archived.matrix, f.inputs.latest))
       expect(planApi.inventoryCounts(p)).toEqual({ claudeByContainer: [13, 35, 13], claude: 61, codex: 15, total: 76 })
       assertNoLeak(p)
     }
   })
 
-  test('collab1-part plans the real ten-gate archive through a fake transport', async () => {
-    const root = scratch(), output = join(root, 'run'), calls: string[][] = []
+  test('collab1-part plans the ten-gate fixture archive through a fake transport', async () => {
+    const f = tenGateFixture(), root = scratch(), output = join(root, 'run'), calls: string[][] = []
+    const driver: typeof import('../scripts/sched-lanes/collab1-part.ts') = await import(join(f.tree, 'scripts/sched-lanes/collab1-part.ts'))
     // Codex's 15 trials are unchanged by the tenth Claude gate. The existing
     // evidence factory needs only that Codex portion of the nine-gate plan.
     const source = collabFixture(join(root, 'source'), plan())
-    source.m.commit = TEN_GATE_COMMIT; source.write()
+    source.m.commit = f.commit; source.write()
     const transfer = { async call(argv: string[]) {
       calls.push(argv)
       if (calls.length === 4) return { code: 0, text: JSON.stringify(source.m) }
       if (calls.length === 5) cpSync(source.files, argv.at(-1)!, { recursive: true })
       return { code: 0, text: '' }
     } }
-    const result = await capturedDriver(output, () => runCollabPart([TEN_GATE_COMMIT, '--output', output], transfer))
-    expect(result).toEqual({ code: 0, stdout: 'SCHED-LANES-COLLAB1 PASS ' + TEN_GATE_COMMIT + ' Codex evidence validated\n', stderr: '' })
+    const result = await capturedDriver(output, () => driver.runCollabPart([f.commit, '--output', output], transfer))
+    expect(result).toEqual({ code: 0, stdout: 'SCHED-LANES-COLLAB1 PASS ' + f.commit + ' Codex evidence validated\n', stderr: '' })
     expect(calls).toHaveLength(5)
     expect(calls.map(args => args[0])).toEqual(['ssh', 'scp', 'ssh', 'ssh', 'scp'])
     expect(existsSync(join(output, 'collab1-failure.json'))).toBe(false)
@@ -2535,7 +2565,7 @@ describe('extra real gate inventory regression', () => {
 // Every ref/index/object write is inside this disposable repository.
 async function refusalFixture(edit?: (tree: string) => void) {
   const root = scratch(), home = join(root, 'git-home'); mkdirSync(home)
-  const tree = archiveCommit(repo, '67d5a2291909509fc805f9e721f11017f1b3ccd4', root)
+  const tree = archiveCommit(repo, '864c2aacfbda8209a4cf456245c1688aa2472d46', root)
   cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
   edit?.(tree)
   fixtureGit(tree, home, 'init', '-q'); configureFixtureGit(tree, home)
@@ -2752,8 +2782,8 @@ describe('kit refusal literal reporting', () => {
       ['kit', 'Kit changed since this run; review before resume'], ['tree', 'Recorded tree/context changed'],
       ['plan', 'Recorded plan differs from the commit'],
     ] as const)('resume: %s prints all surfaces and preserves jobs (selective=' + selective + ')', async (kind, reason) => {
-      const f = await driverFixture(undefined, undefined, repo, '67d5a2291909509fc805f9e721f11017f1b3ccd4')
-      expect(f.commit).toBe('67d5a2291909509fc805f9e721f11017f1b3ccd4')
+      const f = await driverFixture(undefined, undefined, repo, '864c2aacfbda8209a4cf456245c1688aa2472d46')
+      expect(f.commit).toBe('864c2aacfbda8209a4cf456245c1688aa2472d46')
       const p = selective ? makePlan(f.tree, f.archived, { ...f.p, selection: { scripts: ['44'] } }) : f.p
       const s = { ...newState(p, f.treeHash, {}), kitHash: f.kitHash, latestChecked: true }
       if (kind === 'options') s.version = 0 as 1
