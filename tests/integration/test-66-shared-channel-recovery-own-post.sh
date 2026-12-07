@@ -110,6 +110,15 @@ cp "${SLACK_STATE_DIR}/crontab" "${EVIDENCE}/fifo-crontab"
 cron_sender="$(shared_cron_identity "${EVIDENCE}/fifo-crontab" "${cron_prompt}")"
 injected p cron "${cron_sender}" "${cron_text}"
 : > "${SLACK_STATE_DIR}/crontab"
+# Cron acceptance can precede the head's live Post Hold expiry. Read only its
+# dispatch evidence; worker-typed requires sent on legacy and take-in on covered.
+live_head_dispatched() {
+    local head
+    snapshot p || return 1
+    head="$(jq -ser --arg ts "${hold_ts}" 'map(select(.kind=="accepted" and .ts==$ts)) | if length==1 then .[0].seq else empty end' "${SNAP[p]}")" || return 1
+    bun "${SCENARIO_FIXTURES}/stub-submission-audit.ts" worker-typed "${KEY[p]}" "${head}" "${SNAP[p]}"
+}
+wait_until 30 'unanswered-post head was not dispatched after its Post Hold' live_head_dispatched
 snapshot p
 live_head_only() {
     local route
