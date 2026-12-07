@@ -230,14 +230,14 @@ test('test-101 proves message eight still open after the kill with the server st
   const at = (needle: string) => { const i = text.indexOf(needle, six); expect(i).toBeGreaterThan(six); return i }
   const sleep = "busy_active_tool 'sleep 20 20 20' "
   const order = [
-    at('case_assert no-stuck'),
+    at('case_check no-stuck'),
     at("real_dm \"${REAL_LABEL}\" 'Run exactly sleep 20 20 20 with Bash now, in the foreground (do not set run_in_background).'"),
     at(`wait_until 180 'recovery sleep never observed active' ${sleep}"\${SCENARIO_ROOT}/recovery-tool.json"`),
     at("real_dm \"${REAL_LABEL}\" 'message held across busy recovery'"),
     at('case_assert accepted 8'),
     // Setup snapshot just before the kill: the sleep has no result yet, and eight is open.
     at(`${sleep}"\${SCENARIO_ROOT}/recovery-tool-at-kill.json"`),
-    at('case_assert open 8'),
+    at('case_check open 8'),
     at('real_kill_and_reconcile "${REAL_KEY}"'),
     at('start_server --live'),
     at('real_wait_relaunch "${REAL_KEY}"'),
@@ -248,12 +248,12 @@ test('test-101 proves message eight still open after the kill with the server st
   expect(text[order[5]! - 1]).toBe('\n')
   const lines = (from: number, to: number) => text.slice(from, to).split('\n').filter(line => line && !line.startsWith('#'))
   expect(lines(order[5]!, order[7]!))
-    .toEqual([`${sleep}"\${SCENARIO_ROOT}/recovery-tool-at-kill.json"`, 'case_assert open 8', "echo 'recorded: busy kill/recovery started'"])
+    .toEqual([`${sleep}"\${SCENARIO_ROOT}/recovery-tool-at-kill.json"`, 'case_check open 8', "echo 'recorded: busy kill/recovery started'"])
   // The proof: between the kill (agent killed, server stopped) and the restart,
   // a bare open check must pass, so a completion before the kill fails the run.
   expect(lines(order[7]!, order[8]!)).toEqual([
     'real_kill_and_reconcile "${REAL_KEY}"',
-    'case_assert open 8',
+    'case_check open 8',
     "echo 'recorded: message eight open after kill, server stopped'",
   ])
   // real_kill_and_reconcile stops the server, so nothing can complete eight before the check.
@@ -312,10 +312,10 @@ test('test-101 reads the denied request, then the row, before its next DM and pa
   const at = (needle: string) => { const i = text.indexOf(needle, settled); expect(i).toBeGreaterThan(settled); return i }
   const permissionRead = at('real_ad get-permission --request-token "${DENY_TOKEN}"')
   const rowRead = at('real_ad get --instance-id')
-  const proof = at('case_assert subagent-proven-gone')
+  const proof = at('case_check subagent-proven-gone')
   const dm = at("real_dm \"${REAL_LABEL}\" 'message after denied subagent request'")
   const delivered = at('real_wait_delivery "${REAL_KEY}" 6')
-  const noStuck = at('case_assert no-stuck "${SCENARIO_ROOT}/deny-click.json" "${SCENARIO_ROOT}/denied-request.json" "${SCENARIO_ROOT}/denied-row.json"')
+  const noStuck = at('case_check no-stuck "${SCENARIO_ROOT}/deny-click.json" "${SCENARIO_ROOT}/denied-request.json" "${SCENARIO_ROOT}/denied-row.json"')
   const kill = at('real_kill_and_reconcile')
   expect(at('real_wait_idle "${REAL_KEY}"')).toBeLessThan(permissionRead)
   expect([permissionRead, rowRead, proof, dm, delivered, noStuck, kill]).toEqual([permissionRead, rowRead, proof, dm, delivered, noStuck, kill].sort((a, b) => a - b))
@@ -324,8 +324,49 @@ test('test-101 reads the denied request, then the row, before its next DM and pa
   expect(text.indexOf('real_wait_delivery "${REAL_KEY}" 8', relaunch)).toBeGreaterThan(relaunch)
   expect(text).not.toContain('dialog-notice')
   // The earlier permission-hold proof and the measured timer stay exact.
-  expect(text.match(/^case_assert no-stuck$/gm)).toHaveLength(1)
+  expect(text.match(/^case_check no-stuck$/gm)).toHaveLength(1)
   expect(text).toContain('real_write_config \'{"test_timer_overrides":{"delivery_stuck_after_ms":3000}}\'')
+})
+
+test.each([0,1,2,75])('decision40 case_check preserves the assertion exit %s in its FAIL diagnostic',status=>{
+  const root=mkdtempSync(join(tmpdir(),'case-check-'));roots.push(root)
+  const script=readFileSync(join(import.meta.dir,'real-agent/test-101-fmk-real-busy.sh'),'utf8')
+  const wrapper=script.match(/^case_check\(\) \{[^\n]*\}/m)?.[0]
+  expect(wrapper).toBeDefined()
+  const scenario=readFileSync(join(import.meta.dir,'integration/lib/scenario.sh'),'utf8')
+  const fail=scenario.match(/^fail\(\) \{[\s\S]*?^\}/m)?.[0]
+  expect(fail).toBeDefined()
+  const r=Bun.spawnSync(['bash','-c',[
+    'set -euo pipefail','TEST_NAME=test-101-fmk-real-busy',wrapper!,fail!,
+    `case_assert() { if [[ ${status} -ne 0 ]]; then printf 'oracle reason\\n' >&2; fi; return ${status}; }`,
+    'case_check no-send marker row.json 4',"printf 'CONTINUED\\n'",
+  ].join('\n')],{env:hostSafeChildEnv(root,{tools:['bash']}),stdout:'pipe',stderr:'pipe'})
+  expect(r.exitCode).toBe(status===0?0:1)
+  expect(r.stdout.toString()).toBe(status===0?'CONTINUED\n':'')
+  expect(r.stderr.toString()).toBe(status===0?'':`oracle reason\nFAIL: test-101-fmk-real-busy: case assertion no-send failed (exit ${status})\n`)
+})
+
+test('decision40 test-101 has no bare case_assert outside its permitted wrappers',()=>{
+  const script=readFileSync(join(import.meta.dir,'real-agent/test-101-fmk-real-busy.sh'),'utf8')
+  const allowed=new Set(['case_assert','case_check','busy_active_tool','busy_denial_settled','denial_eligible'])
+  const bare=(text:string)=>text.replace(/^(\w+)\(\) \{(?:[^\n]*\}\n|[\s\S]*?^\}\n)/gm,(definition,name)=>{
+    if(/\bcase_assert\b/.test(definition)) expect(allowed.has(name)).toBe(true)
+    return definition.includes('case_assert')&&allowed.has(name)?'':definition
+  }).match(/^\s*case_assert\b|(?:;|&&|\|\|)\s*case_assert\b/gm)??[]
+  expect(bare(script)).toEqual([])
+  expect(bare(script+'\ncase_assert no-stuck\n')).toHaveLength(1)
+  expect([...script.matchAll(/^case_check (\S+)/gm)].map(m=>m[1])).toEqual([
+    'delivery-launch','busy-proof-wait','no-send','no-stuck','held-after-decision','subagent-proven-gone','no-stuck','open','open','delivery-resume','launches',
+  ])
+  expect(script).not.toMatch(/^wait_until[^\n]*case_check/m)
+  expect(script).toContain('case_assert active-tool "$@" || rc=$?')
+  expect(script).toContain('&& case_assert denial-eligible')
+  expect(script).toContain('case_check no-send "${MARK}" "${SCENARIO_ROOT}/busy-fresh-row.json" 4')
+  const relay=script.indexOf("wait_until 180 'Allow click did not reach CSCB relay'")
+  const delivered=script.indexOf('real_wait_delivery "${REAL_KEY}" 4',relay)
+  const after=script.indexOf('case_check held-after-decision 4 "${SCENARIO_SLACK_RECORD}" "${SCENARIO_ROOT}/busy-fresh-row.json" "${MARK}"',delivered)
+  const idle=script.indexOf('real_wait_idle "${REAL_KEY}"',after)
+  expect(relay).toBeGreaterThan(0);expect(delivered).toBeGreaterThan(relay);expect(after).toBeGreaterThan(delivered);expect(idle).toBeGreaterThan(after)
 })
 
 test('test-32 pre-allows only the harmless router acknowledgements; reply stays CSCB\'s launch pair', async () => {

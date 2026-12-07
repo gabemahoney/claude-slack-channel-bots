@@ -11,7 +11,7 @@ import { parseDeliveryTranscriptRecord, receiptTextMatches } from '../src/delive
 import { buildTagParts } from '../src/tag-wrapper.ts'
 import { createReplyReminders, REPLY_REMINDER_TEXT } from '../src/reply-reminder.ts'
 import { NOT_NOW_RETRY_MS } from '../src/delivery-constants.ts'
-import { COVERED_DELIVERY_RETRY_MS, buildCoveredDeliveryBlockedNotice } from '../src/covered-delivery.ts'
+import { COVERED_DELIVERY_RETRY_MS, COVERED_UNKNOWN_REPEAT_LIMIT, buildCoveredDeliveryBlockedNotice } from '../src/covered-delivery.ts'
 import { formatPersonaNotice } from '../src/persona-notifier.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
@@ -512,6 +512,182 @@ async function coveredReceiptFixture(count = 2, batched = false, input = (i: num
   save()
   return { ...h, rows, takes, original, save }
 }
+
+// Decision 40: AD can hold a covered send while a permission is open.
+// These are complete CLI controls over inert, independently saved records.
+async function permissionCustodyFixture() {
+  const h=await coveredReceiptFixture(4),intent=h.rows.find(r=>r.kind==='submitted'&&r.seq===4)!
+  const delivery=h.rows.find(r=>r.kind==='delivered'&&r.seq===4)!,take=h.takes.find(r=>r.uuid==='take-4')!
+  const mark=intent.at-1,decided=intent.at+100.25,token='b7158631-4e16-447a-9bf1-981066ab3e31'
+  const rowPath=join(h.options.stateDir,'hold-row.json'),slack=join(h.options.stateDir,'hold-slack.jsonl')
+  const adRow={instance_id:'cscb_alpha',busy_send:'covered',session_id:'session',jsonl_path:h.transcript}
+  writeFileSync(rowPath,JSON.stringify(adRow))
+  writeFileSync(slack,JSON.stringify({event:'push',event_type:'block_actions',label:'alpha',ts:new Date(decided-2).toISOString(),
+    actions:[{type:'button',action_id:`perm_allow_cscb_alpha_${token}`} ]})+'\n')
+  const originalCalls=readFileSync(h.shimLog,'utf8'),heldCall=originalCalls.split('\n').find(l=>l.includes('--delivery-request-id delivery-4'))!
+  const decisionCall=`call\t${decided/1000}\tallow\t1\tbun\tdecide --request-token ${token} --decision allow\n`
+  h.rows.splice(h.rows.indexOf(delivery),1);h.takes.splice(h.takes.indexOf(take),1)
+  // The target is ordinal four, not the latest accepted original.
+  h.rows.push({...h.rows.find(r=>r.kind==='accepted'&&r.seq===4),seq:5,text:'later original',ts:'later-original',received_at:intent.at+50})
+  h.save()
+  const run=(command:string,...args:string[])=>runFixture('fixtures/real-case-assertions.ts',[command,h.options.stateDir,'alpha',h.shimLog,h.options.stateDir,...args])
+  const complete=()=>{
+    delivery.at=Math.ceil(decided)+11;take.timestamp=new Date(Math.ceil(decided)+10).toISOString()
+    h.rows.push(delivery);h.takes.push(take);h.save();writeFileSync(h.shimLog,originalCalls+decisionCall)
+  }
+  const mutateSend=(mutate:(line:string)=>string)=>writeFileSync(h.shimLog,readFileSync(h.shimLog,'utf8').replace(heldCall,mutate(heldCall)))
+  return {...h,intent,delivery,take,mark,decided,token,rowPath,adRow,slack,heldCall,originalCalls,decisionCall,complete,mutateSend,
+    hold:()=>run('no-send',String(mark),rowPath,'4'),after:()=>run('held-after-decision','4',slack,rowPath,String(mark))}
+}
+
+test('decision40 covered no-send permits only AD custody of the named held item',async()=>{
+  const h=await permissionCustodyFixture()
+  expect(await h.hold()).toMatchObject({code:0,err:[]})
+})
+test('decision40 covered no-send permits the contract-bounded same-pair repeats',async()=>{
+  const h=await permissionCustodyFixture()
+  writeFileSync(h.shimLog,h.originalCalls+Array(COVERED_UNKNOWN_REPEAT_LIMIT).fill(h.heldCall+'\n').join(''))
+  expect(await h.hold()).toMatchObject({code:0,err:[]})
+})
+test.each(['no-enter','key','equals key','no wait_turn','unconfirmed','false confirmation','other item','other instance','missing intent',
+  'wrong caller','wrong request','wrong text','too many repeats'])('decision40 covered no-send rejects %s',async mode=>{
+  const h=await permissionCustodyFixture()
+  if(mode==='no-enter') h.mutateSend(l=>l+' --no-enter')
+  if(mode==='key') h.mutateSend(l=>l+' --key Enter')
+  if(mode==='equals key') h.mutateSend(l=>l+' --key=Enter')
+  if(mode==='no wait_turn') h.mutateSend(l=>l.replace('--send-mode wait_turn',''))
+  if(mode==='unconfirmed') h.mutateSend(l=>l.replace('--confirmed-delivery',''))
+  if(mode==='false confirmation') h.mutateSend(l=>l.replace('--confirmed-delivery','--confirmed-delivery=false'))
+  if(mode==='other item') h.mutateSend(l=>l.replace('delivery-4','delivery-3'))
+  if(mode==='other instance') h.mutateSend(l=>l.replace('--instance-id cscb_alpha','--instance-id cscb_foreign'))
+  if(mode==='missing intent') h.rows.splice(h.rows.indexOf(h.intent),1)
+  if(mode==='wrong caller') h.mutateSend(l=>l.replace('--caller-uuid caller','--caller-uuid foreign'))
+  if(mode==='wrong request') h.mutateSend(l=>l.replace('delivery-4','foreign-request'))
+  if(mode==='wrong text') h.mutateSend(l=>l.replace('--text ', '--text foreign'))
+  if(mode==='too many repeats') writeFileSync(h.shimLog,h.originalCalls+Array(COVERED_UNKNOWN_REPEAT_LIMIT+1).fill(h.heldCall+'\n').join(''))
+  h.save()
+  expect(await h.hold()).toMatchObject({code:1,err:['real-case-assertions: keys typed during a hold']})
+})
+test.each(['delivered','take-in'])('decision40 covered no-send rejects %s while the prompt is open',async mode=>{
+  const h=await permissionCustodyFixture()
+  if(mode==='delivered') h.rows.push(h.delivery)
+  else h.takes.push(h.take)
+  h.save()
+  expect(await h.hold()).toMatchObject({code:1,err:['real-case-assertions: held item reached the agent during the permission hold']})
+})
+test.each(['not_covered','missing row'])('decision40 legacy no-send remains strict with %s',async mode=>{
+  const h=await permissionCustodyFixture()
+  if(mode==='missing row') rmSync(h.rowPath)
+  else writeFileSync(h.rowPath,JSON.stringify({...h.adRow,busy_send:'not_covered'}))
+  expect(await h.hold()).toMatchObject({code:1,err:['real-case-assertions: keys typed during a hold']})
+  writeFileSync(h.shimLog,'')
+  expect(await h.hold()).toMatchObject({code:0,err:[]})
+})
+test('decision40 covered held-after-decision proves native take-in and durable AD completion after Allow',async()=>{
+  const h=await permissionCustodyFixture();h.complete()
+  expect(await h.after()).toMatchObject({code:0,err:[]})
+})
+test.each(['delivered before','delivered at decision','take-in before','take-in at decision','text mismatch','missing take-in','missing delivery',
+  'foreign receipt','wrong receipt request','missing intent','wrong decision token','foreign Allow','not Allow','legacy row'])(
+  'decision40 held-after-decision rejects %s',async mode=>{
+    const h=await permissionCustodyFixture();h.complete()
+    if(mode==='delivered before') h.delivery.at=h.decided-1
+    if(mode==='delivered at decision') h.delivery.at=h.decided
+    if(mode==='take-in before') h.take.timestamp=h.decided-1
+    if(mode==='take-in at decision') h.take.timestamp=h.decided
+    if(mode==='text mismatch') h.take.message.content=h.take.message.content.replace(wakeSuffix,'different'+wakeSuffix)
+    if(mode==='missing take-in') h.takes.splice(h.takes.indexOf(h.take),1)
+    if(mode==='missing delivery') h.rows.splice(h.rows.indexOf(h.delivery),1)
+    if(mode==='foreign receipt') h.delivery.receipt.path=h.transcript
+    if(mode==='wrong receipt request') h.delivery.receipt.uuid='foreign'
+    if(mode==='missing intent') h.rows.splice(h.rows.indexOf(h.intent),1)
+    if(mode==='wrong decision token') writeFileSync(h.shimLog,h.originalCalls+h.decisionCall.replace(h.token,'foreign'))
+    if(mode==='foreign Allow') writeFileSync(h.slack,readFileSync(h.slack,'utf8').replace('perm_allow_cscb_alpha_','perm_allow_cscb_foreign_'))
+    if(mode==='not Allow') writeFileSync(h.shimLog,h.originalCalls+h.decisionCall.replace('--decision allow','--decision deny'))
+    if(mode==='legacy row') writeFileSync(h.rowPath,JSON.stringify({...h.adRow,busy_send:'not_covered'}))
+    h.save()
+    const r=await h.after()
+    expect(r.code).toBe(1)
+    expect(r.err.join('\n')).not.toContain('unknown lane-1 assertion')
+    expect(r.err.join('\n')).toContain(mode==='legacy row'?'held-after-decision requires a covered row':
+      ['wrong decision token','foreign Allow','not Allow'].includes(mode)?'held item lacks its Allow decision':
+      ['delivered before','delivered at decision','missing delivery'].includes(mode)?'held item has no unique durable completion after decision':
+      ['take-in before','take-in at decision','missing intent'].includes(mode)?'held item reached the agent during the permission hold':
+      'held item lacks an exact covered take-in after decision')
+  })
+
+const holdCustodyVerdict='real-case-assertions: held item reached the agent during the permission hold'
+const holdSendVerdict='real-case-assertions: keys typed during a hold'
+function custodyCallAt(call:string,at:number) {const fields=call.split('\t');fields[1]=String(at/1000);return fields.join('\t')}
+
+test.each(['hold','closeout'].flatMap(stage=>['legacy','batch slot 2'].map(shape=>[stage,shape])))(
+  'TR29-1 %s rejects early own %s take-in even with a later valid covered take',async(stage,shape)=>{
+    const h=await permissionCustodyFixture();if(stage==='closeout') h.complete()
+    const text=h.rows.find(r=>r.kind==='fixed'&&r.seq===4)!.parts[0]
+    const early={...h.take,uuid:'early-native',timestamp:h.decided-1,message:{role:'user',content:text}}
+    if(shape==='legacy') delete early.origin
+    else early.message.content=wakePrefix+'[agent-director: message 1 of 2]\nother input\n\n[agent-director: message 2 of 2]\n'+text+wakeSuffix
+    h.takes.push(early);h.save()
+    const expanded=receiptTakes(h.entries()).filter(e=>e.value.uuid==='early-native')
+    if(shape==='legacy') expect(expanded[0]!.kind).toBe('take-in')
+    else {expect(expanded).toHaveLength(2);expect(expanded[1]!.text).toBe(text)}
+    expect(await (stage==='hold'?h.hold():h.after())).toMatchObject({code:1,err:[holdCustodyVerdict]})
+  })
+test.each(['legacy','batch slot 2'])('TR29-1 closeout rejects an own %s take-in exactly at decision',async shape=>{
+  const h=await permissionCustodyFixture();h.complete()
+  const text=h.rows.find(r=>r.kind==='fixed'&&r.seq===4)!.parts[0]
+  const early={...h.take,uuid:'equal-native',timestamp:h.decided,message:{role:'user',content:text}}
+  if(shape==='legacy') delete early.origin
+  else early.message.content=wakePrefix+'[agent-director: message 1 of 2]\nother input\n\n[agent-director: message 2 of 2]\n'+text+wakeSuffix
+  h.takes.push(early);h.save()
+  expect(await h.after()).toMatchObject({code:1,err:[holdCustodyVerdict]})
+})
+test.each(['typed','key','foreign','unbound'])('TR29-1 closeout rechecks a %s send introduced between snapshot and Allow',async kind=>{
+  const h=await permissionCustodyFixture()
+  expect(await h.hold()).toMatchObject({code:0,err:[]})
+  h.complete()
+  let call=custodyCallAt(h.heldCall,h.intent.at+50)
+  if(kind==='typed') call+=' --no-enter'
+  if(kind==='key') call+=' --key Enter'
+  if(kind==='foreign') call=call.replace('--instance-id cscb_alpha','--instance-id cscb_foreign')
+  if(kind==='unbound') call=call.replace('--caller-uuid caller','--caller-uuid unbound')
+  writeFileSync(h.shimLog,readFileSync(h.shimLog,'utf8').replace(h.decisionCall,call+'\n'+h.decisionCall))
+  expect(await h.after()).toMatchObject({code:1,err:[holdCustodyVerdict]})
+})
+test.each(['foreign','sidechain'])('TR29-1 closeout excludes %s legacy input from own main-session custody',async kind=>{
+  const h=await permissionCustodyFixture();h.complete()
+  const early={...h.take,uuid:'unowned-native',timestamp:h.decided-1,message:{role:'user',content:h.rows.find(r=>r.kind==='fixed'&&r.seq===4)!.parts[0]}}
+  delete early.origin
+  if(kind==='foreign') early.sessionId='foreign-session'
+  else early.isSidechain=true
+  h.takes.push(early);h.save()
+  expect(await h.after()).toMatchObject({code:0,err:[]})
+})
+test.each(['hold','closeout'].flatMap(stage=>['second pair','split excess','unsent competing pair'].map(kind=>[stage,kind])))(
+  'TR29-2 %s rejects %s independently of the calls individual pair matches',async(stage,kind)=>{
+    const h=await permissionCustodyFixture();if(stage==='closeout') h.complete()
+    const other={...h.intent,attempt:2,at:h.intent.at+1,delivery_request_id:h.intent.delivery_request_id+'/retry-2'}
+    h.rows.push(other);h.save()
+    const call=custodyCallAt(h.heldCall.replace(h.intent.delivery_request_id,other.delivery_request_id),h.intent.at+2)
+    const extras=kind==='unsent competing pair'?'':Array(kind==='split excess'?COVERED_UNKNOWN_REPEAT_LIMIT+1:1).fill(call+'\n').join('')
+    writeFileSync(h.shimLog,stage==='closeout'?readFileSync(h.shimLog,'utf8').replace(h.decisionCall,extras+h.decisionCall):h.originalCalls+extras)
+    expect(await (stage==='hold'?h.hold():h.after())).toMatchObject({code:1,err:[stage==='hold'?holdSendVerdict:holdCustodyVerdict]})
+  })
+test.each(['after','equal'])('TR29-2 no-send rejects a retired pair call %s to its refusal timestamp',async when=>{
+  const h=await permissionCustodyFixture(),refusedAt=h.intent.at+5
+  h.rows.push({v:1,kind:'refused',seq:4,attempt:h.intent.attempt,at:refusedAt});h.save()
+  h.mutateSend(l=>custodyCallAt(l,refusedAt+(when==='after'?1:0)))
+  expect(await h.hold()).toMatchObject({code:1,err:[holdSendVerdict]})
+})
+test.each(['hold','closeout'])('TR29-2 %s permits proven refused history followed by one live retry-N pair',async stage=>{
+  const h=await permissionCustodyFixture();if(stage==='closeout') h.complete()
+  const retry={...h.intent,attempt:2,at:h.intent.at+10,delivery_request_id:h.intent.delivery_request_id+'/retry-2'}
+  h.rows.push({v:1,kind:'refused',seq:4,attempt:h.intent.attempt,at:h.intent.at+5},retry)
+  h.delivery.receipt.uuid=retry.delivery_request_id;h.save()
+  const retryCall=custodyCallAt(h.heldCall.replace(h.intent.delivery_request_id,retry.delivery_request_id),retry.at)+'\n'
+  writeFileSync(h.shimLog,h.originalCalls+retryCall+(stage==='closeout'?h.decisionCall:''))
+  expect(await (stage==='hold'?h.hold():h.after())).toMatchObject({code:0,err:[]})
+})
 
 // Test 101's covered answer uses the actual oracle branch, not a copied
 // predicate. Malformed controls isolate its verdict after the separate receipt
