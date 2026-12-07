@@ -2635,6 +2635,11 @@ oracles. `PUBLISHED_BRIDGE_0194_IDENTITY` is frozen from the published npm
 If npm lacks 0.19.4, or the registry or packed tarball serves a different
 integrity or digest, setup fails rather than skipping. A different published producer commit requires complete
 regeneration, never relabeling hashes.
+The historical AD 0.18.8 client must match the registry's `dist.integrity` and
+the frozen `PRE_AGENT_DELIVERY_AD_CLIENT_INTEGRITY` (printed by
+`preAgentDeliveryClientIntegrity`); the registry publishes no `gitHead` for
+agent-director, so the source commit is bound by the installer fetched at the
+frozen commit and the binary, admin and installer digests.
 Frozen-RC runtime qualification remains pending; no host/static run proves it.
 After all producers stop, the shared submission audit, native transcript and
 retained receipt history require Alpha's 2+1, Bravo's 2+0 and Charlie's 2+2

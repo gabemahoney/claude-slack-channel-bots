@@ -248,11 +248,15 @@ OLD_COMMIT="$(jq -er .commit "${HISTORICAL}/release.json")"
 cp -- "${PKG}/package.json" "${EVIDENCE}/bridge-package.json"
 cp -- "${INSTALL}/package-lock.json" "${EVIDENCE}/bridge-package-lock.json"
 entry bridge-client "${PKG}" "${INSTALL}" > "${EVIDENCE}/bridge-client.json"
-npm view "agent-director@${OLD_VERSION}" version gitHead dist.integrity --json > "${EVIDENCE}/bridge-client-registry.json" 2> "${EVIDENCE}/bridge-client-registry.err" || fail 'historical client registry provenance unavailable'
+npm view "agent-director@${OLD_VERSION}" version dist.integrity --json > "${EVIDENCE}/bridge-client-registry.json" 2> "${EVIDENCE}/bridge-client-registry.err" || fail 'historical client registry provenance unavailable'
 [[ "$(jq -er .version "${EVIDENCE}/bridge-client.json")" == "${OLD_VERSION}" &&
    "$(jq -er .version "${EVIDENCE}/bridge-client-registry.json")" == "${OLD_VERSION}" &&
    "$(jq -er .integrity "${EVIDENCE}/bridge-client.json")" == "$(jq -er '."dist.integrity"' "${EVIDENCE}/bridge-client-registry.json")" ]] || fail 'bridge client version/integrity mismatch'
-jq -e '.gitHead|strings|test("^[0-9a-f]{40}$")' "${EVIDENCE}/bridge-client-registry.json" > /dev/null || fail 'historical client source commit unavailable'
+# The registry publishes no gitHead for agent-director: pin the client bytes to
+# the frozen integrity; the source commit stays bound by OLD_COMMIT's installer
+# and the artifact digests below.
+printed preAgentDeliveryClientIntegrity > "${HISTORICAL}/client-integrity.txt" || fail 'historical client integrity unavailable'
+[[ "$(jq -er .integrity "${EVIDENCE}/bridge-client.json")" == "$(< "${HISTORICAL}/client-integrity.txt")" ]] || fail 'historical client integrity differs from the frozen identity'
 for asset in agent-director-linux-amd64 agent-director-admin-linux-amd64; do
     curl -fLsS --retry 3 --max-time 120 "https://github.com/gabemahoney/agent-director/releases/download/v${OLD_VERSION}/${asset}" -o "${HISTORICAL}/${asset}" || fail 'historical AD download failed'
 done

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import ts from 'typescript'
 import { DELIVERY_UPGRADE_FIXTURES, PUBLISHED_BRIDGE_0194_IDENTITY, assertDeliveryUpgradeLaunch, assertDeliveryUpgradeTrace, deliveryUpgradeHash, materializeDeliveryUpgrade, readDeliveryUpgradeManifest } from './test-helpers/agent-delivery-upgrade.ts'
-import { HISTORICAL_AGENT_DELIVERY_AD_RELEASE } from './test-helpers/agent-director-versions.ts'
+import { HISTORICAL_AGENT_DELIVERY_AD_RELEASE, PRE_AGENT_DELIVERY_AD_CLIENT_INTEGRITY } from './test-helpers/agent-director-versions.ts'
 import { parseSharedChannelState, sharedAppliedConfig } from '../src/shared-channels.ts'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import { BOT_TOKEN_PREFIX, assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials.ts'
@@ -243,6 +243,42 @@ describe('loading the delivery upgrade in the image', () => {
     expect(historicalPrints).toHaveLength(1)
     expect(executable).not.toMatch(/\bentry\s+['"]?historical-ad\b/)
     expect(readFileSync(entry, 'utf8')).not.toMatch(/command\s*===\s*['"]historical-ad['"]/)
+  })
+
+  test('preAgentDeliveryClientIntegrity prints the frozen client integrity without src or node_modules', () => {
+    const h = imageTree(); writeFileSync(h.marker, '')
+    const result = h.run('fmk-texts.ts', ['preAgentDeliveryClientIntegrity'])
+    expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' })
+    expect(result.stdout).toBe(PRE_AGENT_DELIVERY_AD_CLIENT_INTEGRITY)
+  })
+
+  test.each(['missing', 'duplicate', 'malformed', 'expression'])('preAgentDeliveryClientIntegrity refuses a %s frozen literal with no output', mode => {
+    const h = imageTree(); writeFileSync(h.marker, '')
+    const path = join(h.tree, 'tests/test-helpers/agent-director-versions.ts'), original = readFileSync(path, 'utf8')
+    const line = original.match(/^export const PRE_AGENT_DELIVERY_AD_CLIENT_INTEGRITY = .+$/m)![0]
+    const literal = line.match(/'([^']+)'/)![1]!
+    const changed = mode === 'missing' ? original.replace(line, '')
+      : mode === 'duplicate' ? `${original}\n${line}\n`
+      : mode === 'malformed' ? original.replace(line, `export const PRE_AGENT_DELIVERY_AD_CLIENT_INTEGRITY = '${literal.slice(0, -4)}'`)
+      : original.replace(line, `export const PRE_AGENT_DELIVERY_AD_CLIENT_INTEGRITY = String('${literal}')`)
+    expect(changed).not.toBe(original)
+    writeFileSync(path, changed)
+    const result = h.run('fmk-texts.ts', ['preAgentDeliveryClientIntegrity'])
+    expect(result.status).not.toBe(0)
+    expect(result.stdout).toBe('')
+    expect(result.stderr).toContain('historical release metadata PRE_AGENT_DELIVERY_AD_CLIENT_INTEGRITY must be one literal export')
+  })
+
+  test('Test 75 pins the historical client to the frozen integrity and never requires a registry gitHead', () => {
+    const executable = scenarioSource.split('\n').filter(line => !line.trimStart().startsWith('#')).join('\n')
+    expect(executable).not.toContain('gitHead')
+    expect(executable.match(/^printed preAgentDeliveryClientIntegrity > "\$\{HISTORICAL\}\/client-integrity\.txt" \|\| fail 'historical client integrity unavailable'$/gm) ?? []).toHaveLength(1)
+    const pins = executable.match(/^\[\[ "\$\(jq -er \.integrity "\$\{EVIDENCE\}\/bridge-client\.json"\)" == "\$\(< "\$\{HISTORICAL\}\/client-integrity\.txt"\)" \]\] \|\| fail 'historical client integrity differs from the frozen identity'$/gm) ?? []
+    expect(pins).toHaveLength(1)
+    // The installed client must also equal the registry, so all three agree.
+    expect(executable).toContain(`"$(jq -er .integrity "\${EVIDENCE}/bridge-client.json")" == "$(jq -er '."dist.integrity"' "\${EVIDENCE}/bridge-client-registry.json")"`)
+    // The frozen pin is checked before any historical artifact is downloaded.
+    expect(executable.indexOf(pins[0]!)).toBeLessThan(executable.indexOf('releases/download/v${OLD_VERSION}'))
   })
 })
 

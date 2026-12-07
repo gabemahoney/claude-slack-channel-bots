@@ -1631,6 +1631,20 @@ const preAgentDeliveryRelease: Entry = {
   },
 }
 
+/** Frozen historical client integrity for Test 75, read as one literal export
+ * like preAgentDeliveryRelease (no src/ or node_modules in the image). */
+const preAgentDeliveryClientIntegrity: Entry = {
+  synopsis: '',
+  async print(args) {
+    expectArguments('preAgentDeliveryClientIntegrity', args, [])
+    const name = 'PRE_AGENT_DELIVERY_AD_CLIENT_INTEGRITY'
+    const source = readFileSync(join(import.meta.dir, '../../test-helpers/agent-director-versions.ts'), 'utf8')
+    const matches = [...source.matchAll(new RegExp(`^export const ${name} = '([^'\\r\\n]+)'$`, 'gm'))]
+    if (matches.length !== 1 || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(matches[0]![1]!)) throw new Error(`historical release metadata ${name} must be one literal export`)
+    return matches[0]![1]!
+  },
+}
+
 /** The installed client's actual minimum, without running its resolver. */
 const clientMinimumVersion: Entry = {
   synopsis: '',
@@ -6219,6 +6233,7 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
   buildBelowAgentDeliveryFloorMessage: belowAgentDeliveryFloorMessage,
   AGENT_DELIVERY_TEMPLATE_NAMES: agentDeliveryTemplate,
   preAgentDeliveryRelease,
+  preAgentDeliveryClientIntegrity,
   AD_BELOW_PHASE1_FLOOR: constantEntry('install-check-labels.ts', 'AD_BELOW_PHASE1_FLOOR'),
   buildBelowPhase1FloorMessage: belowPhase1FloorMessage,
   AD_SYSTEM_INSTALL_TOO_OLD: constantEntry('install-check-labels.ts', 'AD_SYSTEM_INSTALL_TOO_OLD'),

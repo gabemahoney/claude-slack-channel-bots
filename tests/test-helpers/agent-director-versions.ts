@@ -78,6 +78,12 @@ export const HISTORICAL_AGENT_DELIVERY_AD_RELEASE = Object.freeze({
   installer_sha256: '696dde6e05f421c9bb4d2b0450944de588d5397522737d35762c519318903eec',
 })
 
+/** Frozen npm `dist.integrity` of the historical agent-director@0.18.8 client
+ * package. Test 75 pins the installed and registry client to it; the registry
+ * publishes no gitHead for agent-director, so source provenance stays with the
+ * frozen commit's installer and artifact digests. Never derive from CI_AD_*. */
+export const PRE_AGENT_DELIVERY_AD_CLIENT_INTEGRITY = 'sha512-2oby1UXq3EXPIGVnjhBESFXuHFM4gLpiKbLQR/Q2k+vg3Wd7b60gh7MZaQQId6JLasrpR2l9+oFHKEt3tybs4A=='
+
 /** b.iy3's approved release-gate runtime, independent of CSCB's client/floor. */
 export const CI_AD_RUNTIME_VERSION = '0.18.8'
 /** Conditional covered pause and busy-send client fixture. */
