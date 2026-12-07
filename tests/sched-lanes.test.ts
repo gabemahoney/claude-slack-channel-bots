@@ -1367,7 +1367,7 @@ export function parseAdPins(sources: AdPinSources): AdCheckResult<AdPins> {
 // Defect 3 contract: keep the full inventory in jobs; selection is optional
 // persisted input. selectedJobs is the common scheduler-only projection.
 // Structural types let these regressions typecheck before the source fix.
-type ScriptSelection = { scripts?: string[]; claudeVersions?: string[]; heavyScripts?: string[] }
+type ScriptSelection = { scripts?: string[]; claudeVersions?: string[]; heavyScripts?: string[]; aiCriteria?: number[] }
 type SelectedPlan = Plan & { selection?: ScriptSelection }
 type SelectJobs = (p: Plan) => Plan['jobs']
 const SELECTED_BURSTS = [44, 45, 48, 51]
@@ -1391,6 +1391,7 @@ function enableSelectedHeavy(tree: string) {
   // the checked-out matrix intentionally remains the unsupported old shape.
   writeFileSync(path, source.replace(declaration, 'function fixtureOriginalSelectedClaudePlan(') + `
 export function selectedClaudePlan(versions: string[], gates: string[], heavyNames: readonly string[], aiOnly = false, aiCriteria?: number[], heavyScripts?: string[]): MatrixJob[] {
+  if (aiOnly && heavyScripts) throw new Error('AI and heavy-script calls must be separate')
   if (heavyScripts && (!heavyScripts.length || new Set(heavyScripts).size !== heavyScripts.length
     || heavyScripts.some(file => !HEAVY_SCRIPTS.includes(file as typeof HEAVY_SCRIPTS[number]) || !heavyNames.includes(file)))) throw new Error('Invalid heavy script selection')
   return fixtureOriginalSelectedClaudePlan(versions, gates, heavyNames, aiOnly, aiCriteria).map(job => ({ ...job,
@@ -1511,19 +1512,31 @@ async function selectiveMergeFixture(heavy = false, candidate = false) {
 }
 
 describe('per-script selection regression', () => {
-  test.each(['scripts', 'claudeVersions', 'heavyScripts'] as const)('CR3-1 preparation failure never retains rejected %s input in any artifact', async list => {
+  test.each(['scripts', 'claudeVersions', 'heavyScripts', 'aiCriteria'] as const)('CR3-1 preparation failure never retains rejected %s input in any artifact', async list => {
     const output = scratch(), token = fakeToken('', `rejected-${list}`), calls: string[] = [], fetches: string[] = []
-    const args = list === 'scripts' ? ['--scripts', token]
+    const args = list === 'aiCriteria' ? ['--claude-versions', matrix.AI_VERSION, '--ai-criteria', token]
+      : list === 'scripts' ? ['--scripts', token]
       : ['--claude-versions', list === 'claudeVersions' ? token : matrix.MATRIX_VERSIONS[0]!,
         '--heavy-scripts', list === 'heavyScripts' ? token : SELECTED_HEAVY[0]!]
     const fetch = spyOn(globalThis, 'fetch').mockImplementation((async (url: string | URL | Request) => {
       fetches.push(String(url)); return new Response('unexpected fixture fetch', { status: 503 })
     }) as typeof globalThis.fetch)
     try {
+      if (list === 'aiCriteria') {
+        // Numeric syntax rejects a token before execution. Also bypass that
+        // parser below to exercise the failure-artifact boundary directly.
+        const parsed = await capturedDriver(output, () => runSchedLanes([sha, '--output', output, ...args], { scheduler: forbiddenScheduler(calls) }))
+        expect(parsed.code).toBe(64)
+        expect(readdirSync(output)).toEqual([])
+        assertNoLeak(parsed)
+      }
       // sha is a syntactically valid fixture SHA with no commit object. An
       // archive failure precedes canonical validation and context creation;
       // this is precisely when raw request selectors must not be retained.
-      const result = await capturedDriver(output, () => runSchedLanes([sha, '--output', output, '--parts', 'bursts', ...args], { scheduler: forbiddenScheduler(calls) }))
+      const rawAI = { claudeVersions: [matrix.AI_VERSION], aiCriteria: [token] } as unknown as ScriptSelection
+      const result = await capturedDriver(output, () => list === 'aiCriteria'
+        ? execute({ commit: sha, output, parts: ['bursts'], resume: false, dryRun: false, selection: rawAI }, false, {}, { scheduler: forbiddenScheduler(calls) })
+        : runSchedLanes([sha, '--output', output, '--parts', 'bursts', ...args], { scheduler: forbiddenScheduler(calls) }))
       expect(result.code).toBe(2)
       expect(calls).toEqual([]); expect(fetches).toEqual([])
       expect(result.stdout).toBe(`SCHED-LANES SELECTIVE FAIL ${sha} preparation/resume failed\n`)
@@ -2042,6 +2055,215 @@ describe('per-script selection regression', () => {
       expect(mergeVerdict(f.root, p, evidence(p, f.root), f.archived, goodCollab, identity(p)).outcome).toBe('FAIL')
     }
     assertNoLeak({ current, commands: jobs.map(j => submitArgs(f.root, s, j, BURST_HOSTS[0])) })
+  })
+})
+
+// b.feo gap 2: the real archived five-argument planner supplies AI trials;
+// the independent oracle below never calls that planner.
+function selectedAITrials(criteria = [12, 20]): matrix.MatrixJob['invocations'] {
+  return criteria.flatMap(ac => [1, 2, 3].map(trial => ({ script: `real-agent/test-${100 + ac}-fmk-real-ai-ac${ac}.sh`, trial, model: 'opus' as const })))
+}
+async function withSelectionModels<T>(action: () => Promise<T>): Promise<T> {
+  const inputs = { CI_ANTHROPIC_MODEL: 'fixture/model', CI_ANTHROPIC_AI_MODEL: 'fixture/ai', CI_ANTHROPIC_BASE_URL: 'https://example.invalid' }
+  const previous = Object.fromEntries(Object.keys(inputs).map(key => [key, process.env[key]]))
+  try {
+    for (const [key, value] of Object.entries(inputs)) process.env[key] = value
+    return await action()
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+}
+
+describe('AI-criteria selection regression', () => {
+  function expectSelectionRefusal(action: () => unknown, message: string) {
+    let caught: unknown
+    try { action() } catch (error) { caught = error }
+    expect(caught).toBeInstanceOf(Error)
+    expect((caught as Error).message).toBe(message)
+  }
+  test('AI-criteria accepts separate values with versions and optional heavy scripts', () => {
+    for (const heavy of [[], ['--heavy-scripts', SELECTED_HEAVY[0]!]]) {
+      expect(parseArgs([sha, '--output', '/tmp/fixture', '--claude-versions', matrix.AI_VERSION,
+        '--ai-criteria', '20,12', ...heavy]).selection as ScriptSelection).toEqual({ claudeVersions: [matrix.AI_VERSION],
+        aiCriteria: [20, 12], ...(heavy.length ? { heavyScripts: [SELECTED_HEAVY[0]!] } : {}) })
+    }
+  })
+  test.each([
+    ['duplicate', ['--claude-versions', matrix.AI_VERSION, '--ai-criteria', '12,12'], 'Invalid or duplicate AI criteria selection'],
+    ['no versions', ['--ai-criteria', '12'], 'AI criteria require Claude versions'],
+    ['equals', ['--claude-versions', matrix.AI_VERSION, '--ai-criteria=12'], 'Invalid option'],
+    ['empty', ['--claude-versions', matrix.AI_VERSION, '--ai-criteria', ''], 'Invalid option'],
+    ['repeated', ['--claude-versions', matrix.AI_VERSION, '--ai-criteria', '12', '--ai-criteria', '20'], 'Duplicate option'],
+    ['noninteger', ['--claude-versions', matrix.AI_VERSION, '--ai-criteria', '12.5'], 'Invalid or duplicate AI criteria selection'],
+  ])('AI-criteria refuses %s CLI input with its exact reason', (_kind, args, message) => {
+    expectSelectionRefusal(() => parseArgs([sha, '--output', '/tmp/fixture', ...args]), message)
+  })
+  test('AI-criteria merge refuses the run-only selector with its exact reason', () => {
+    expectSelectionRefusal(() => parseMergeArgs(['merge', '/tmp/fixture', '--ai-criteria', '12,20']), 'invalid merge option')
+  })
+  test('AI-criteria validates against the archived exported criteria, canonicalizes order and preserves the full inventory', async () => {
+    const f = await driverFixture(), selection: ScriptSelection = { claudeVersions: [matrix.AI_VERSION], aiCriteria: [20, 12] }
+    const p = makePlan(f.tree, f.archived, { ...f.p, selection }), jobs = selectJobs(p)
+    expect(p.selection as ScriptSelection).toEqual({ claudeVersions: [matrix.AI_VERSION], aiCriteria: [12, 20] })
+    expect(p.jobs).toEqual(f.p.jobs)
+    expect(jobs.map(job => job.key)).toEqual(['sel-1'])
+    expect(jobs[0]!.matrix!.invocations).toEqual(selectedAITrials())
+    expect(() => assertCoverage(p, f.archived)).not.toThrow()
+    expect(() => planApi.assertSelection(p, f.archived)).not.toThrow()
+    expect(planApi.selectionMatches(p, selection)).toBe(true)
+    const invalidArrays: [number[], string][] = [
+      [[999], 'Unknown AI criterion selection'],
+      [[12, 12], 'Invalid or duplicate AI criteria selection'],
+      [[], 'Invalid or duplicate AI criteria selection'],
+      [[12.5], 'Invalid or duplicate AI criteria selection'],
+    ]
+    for (const [aiCriteria, message] of invalidArrays) {
+      const rejected: ScriptSelection = { ...selection, aiCriteria }
+      expectSelectionRefusal(() => makePlan(f.tree, f.archived, { ...f.p, selection: rejected }), message)
+    }
+    expectSelectionRefusal(() => makePlan(f.tree, f.archived, { ...f.p, selection: { aiCriteria: [12] } }), 'AI criteria require Claude versions')
+  })
+  test('AI-criteria follows archived criteria order instead of sorting numerically', async () => {
+    const f = await driverFixture(tree => editMatrix(tree,
+      'export const AI_CRITERIA = [11, 12, 15, 20, 23, 91, 106] as const',
+      'export const AI_CRITERIA = [11, 20, 15, 12, 23, 91, 106] as const'))
+    const selection: ScriptSelection = { claudeVersions: [matrix.AI_VERSION], aiCriteria: [12, 20] }
+    const p = makePlan(f.tree, f.archived, { ...f.p, selection })
+    expect(p.selection as ScriptSelection).toEqual({ claudeVersions: [matrix.AI_VERSION], aiCriteria: [20, 12] })
+    expect(selectJobs(p)[0]!.matrix!.invocations).toEqual(selectedAITrials([20, 12]))
+    expect(planApi.selectionMatches(p, selection)).toBe(true)
+    expect(() => planApi.assertSelection(p, f.archived)).not.toThrow()
+  })
+  test('AI-criteria unknown criterion refuses with a fixed reason and no unvalidated selection or submission', async () => {
+    const f = await candidateFixture(), selection: ScriptSelection = { claudeVersions: [matrix.AI_VERSION], aiCriteria: [999] }
+    expect(parseArgs([f.commit, '--output', f.output, '--claude-versions', matrix.AI_VERSION, '--ai-criteria', '999']).selection).toEqual(selection)
+    expect(() => makePlan(f.tree, f.archived, { ...f.p, selection })).toThrow('Unknown AI criterion selection')
+    const result = await withSelectionModels(() => selectionRun(f, [f.commit, '--output', f.output,
+      '--claude-versions', matrix.AI_VERSION, '--ai-criteria', '999'], 'shared-per-host'))
+    expect(result.code).toBe(2)
+    expect(result.stdout).toBe(`SCHED-LANES SELECTIVE FAIL ${f.commit} Unknown AI criterion selection\n`)
+    const verdict = JSON.parse(readFileSync(join(f.output, 'verdict.json'), 'utf8'))
+    expect(Object.hasOwn(verdict, 'selection')).toBe(false)
+    expect(verdict.reasons).toEqual(['Unknown AI criterion selection'])
+    expect(existsSync(join(f.output, 'commands.json'))).toBe(false)
+    expect(f.calls).toEqual([])
+    assertNoLeak({ result, artifacts: readdirSync(f.output).filter(name => name !== 'tree' && name !== 'commit.tar').map(name => writtenFile(join(f.output, name))) })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test('AI-criteria CLI dry run emits exactly six opus trials in one sel-1 job with keep-going and deadline', async () => {
+    const f = await candidateFixture()
+    const result = await withSelectionModels(() => selectionRun(f, [f.commit, '--output', f.output,
+      '--claude-versions', matrix.AI_VERSION, '--ai-criteria', '20,12', '--dry-run'], 'shared-per-host'))
+    expect(result.code).toBe(3)
+    expect(result.stdout).toContain(`SCHED-LANES SELECTIVE DRY-RUN ${f.commit}`)
+    expect(result.stdout).not.toContain('SCHED-LANES PASS')
+    const p: Plan = JSON.parse(readFileSync(join(f.output, 'plan.json'), 'utf8'))
+    const s: RunState = JSON.parse(readFileSync(join(f.output, 'jobs.json'), 'utf8'))
+    expect(p.selection as ScriptSelection).toEqual({ claudeVersions: [matrix.AI_VERSION], aiCriteria: [12, 20] })
+    expect(s.plan.selection).toEqual(p.selection)
+    const jobs = selectJobs(p), commands: string[][] = JSON.parse(readFileSync(join(f.output, 'commands.json'), 'utf8'))
+    expect(jobs.map(job => job.key)).toEqual(['sel-1'])
+    expect(jobs[0]!.matrix!.invocations).toEqual(selectedAITrials())
+    expect(commands).toHaveLength(1)
+    expect(commands).toEqual(jobs.map(job => submitArgs(f.output, s, job, null)))
+    expect(commands[0]!.slice(commands[0]!.indexOf('--') + 1)).toEqual(['claude', matrix.AI_VERSION, '0', '--keep-going',
+      ...selectedAITrials().map(i => `${i.script}:${i.trial}:opus`)])
+    const deadline = `SCHED_DEADLINE_S=${jobs[0]!.deadlineSeconds - 600}`
+    expect(commands[0]!.filter(arg => arg.startsWith('SCHED_DEADLINE_S='))).toEqual([deadline])
+    expect(commands[0]![commands[0]!.indexOf(deadline) - 1]).toBe('--env')
+    assertNoLeak({ result, files: ['plan.json', 'jobs.json', 'commands.json'].map(name => writtenFile(join(f.output, name))) })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test('AI-criteria combined with heavy scripts emits nine trials per canonical version through separate archived calls', async () => {
+    const f = await driverFixture(enableSelectedHeavy), versions = [...f.archived.matrix.MATRIX_VERSIONS]
+    const selection: ScriptSelection = { claudeVersions: [...versions].reverse(), heavyScripts: [SELECTED_HEAVY[0]!], aiCriteria: [20, 12] }
+    const calls: unknown[][] = [], planner = f.archived.matrix.selectedClaudePlan as (...args: unknown[]) => matrix.MatrixJob[]
+    const archived = { ...f.archived, matrix: { ...f.archived.matrix, selectedClaudePlan(...args: Parameters<typeof matrix.selectedClaudePlan>) {
+      calls.push(args); return planner(...args)
+    } } }
+    const p = makePlan(f.tree, archived, { ...f.p, selection }), jobs = selectJobs(p)
+    expect(calls.map(args => args.slice(3))).toEqual([[false, undefined, [SELECTED_HEAVY[0]!]], [true, [12, 20]]])
+    expect(jobs.map(job => [job.key, job.matrix!.version])).toEqual(versions.map((version, i) => [`sel-${i + 1}`, version]))
+    const expected = [...[1, 2, 3].map(trial => ({ script: `real-agent/${SELECTED_HEAVY[0]}`, trial, model: 'default' as const })), ...selectedAITrials()]
+    for (const job of jobs) {
+      expect(job.matrix!.invocations).toEqual(expected)
+      const counterpart = p.jobs.find(full => full.matrix?.version === job.matrix!.version)!
+      const { matrix: _matrix, key: _key, ...caps } = counterpart
+      expect(job).toMatchObject(caps)
+    }
+    const s = { ...state(p), treeHash: f.treeHash, kitHash: f.kitHash, contexts: prepareContexts(f.tree, f.root, p) }
+    const { commands } = await selectedDryCommands(f.root, s)
+    expect(commands).toHaveLength(2)
+    expect(commands.map(args => args.slice(args.indexOf('--') + 1))).toEqual(versions.map(version =>
+      ['claude', version, '0', '--keep-going', ...expected.map(i => `${i.script}:${i.trial}:${i.model}`)]))
+    expect(await selectedSubmissions(f.root, s)).toEqual(commands)
+    assertNoLeak({ p, calls, commands })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test.each(['absent', 'throws', 'missing', 'wrong model'] as const)('AI-criteria refuses an archived planner with %s AI support before live submission', async kind => {
+    const f = await candidateFixture(tree => {
+      // Keep every other real export and the full planner unchanged. Only
+      // the archived AI selection entry is unsupported or dishonest.
+      const path = join(tree, 'scripts/real-agent-matrix.ts'), source = readFileSync(path, 'utf8')
+      expect(source.split('export function selectedClaudePlan(')).toHaveLength(2)
+      const replacement = kind === 'absent' ? '' : `
+export function selectedClaudePlan(...args: Parameters<typeof fixtureOriginalSelectedClaudePlan>): MatrixJob[] {
+  ${kind === 'throws' ? "throw new Error('fixture unsupported AI form')" : `const jobs = fixtureOriginalSelectedClaudePlan(...args)
+  ${kind === 'missing' ? 'jobs[0]!.invocations.pop()' : "jobs[0]!.invocations[0]!.model = 'default'"}
+  return jobs`}
+}
+`
+      writeFileSync(path, source.replace('export function selectedClaudePlan(', 'function fixtureOriginalSelectedClaudePlan(') + replacement)
+    })
+    const archived = await commitModules(archiveCommit(f.tree, f.commit, scratch()))
+    const selection: ScriptSelection = { claudeVersions: [matrix.AI_VERSION], aiCriteria: [12, 20] }
+    expect(() => makePlan(f.tree, archived, { ...f.p, commit: f.commit, selection })).toThrow('Commit lacks compatible AI-criteria selection')
+    const result = await withSelectionModels(() => selectionRun(f, [f.commit, '--output', f.output,
+      '--claude-versions', matrix.AI_VERSION, '--ai-criteria', '12,20'], 'shared-per-host'))
+    expect(result.code).toBe(2)
+    expect(result.stdout).toBe(`SCHED-LANES SELECTIVE FAIL ${f.commit} Commit lacks compatible AI-criteria selection\n`)
+    expect(f.calls).toEqual([])
+    expect(existsSync(join(f.output, 'commands.json'))).toBe(false)
+    expect(JSON.parse(readFileSync(join(f.output, 'verdict.json'), 'utf8')).reasons).toEqual(['Commit lacks compatible AI-criteria selection'])
+    expect(readFileSync(join(f.output, 'report.md'), 'utf8')).toContain('Commit lacks compatible AI-criteria selection')
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test.each(['added', 'dropped'] as const)('AI-criteria resume refuses %s criterion before any scheduler call', async kind => {
+    const f = await driverFixture(), selection: ScriptSelection = { claudeVersions: [matrix.AI_VERSION], aiCriteria: [12, 20] }
+    const p = makePlan(f.tree, f.archived, { ...f.p, selection })
+    const s = { ...state(p), treeHash: f.treeHash, kitHash: f.kitHash, contexts: {} }
+    saveJson(join(f.root, 'jobs.json'), s)
+    const before = readFileSync(join(f.root, 'jobs.json')), calls: string[] = []
+    const requested = { ...selection, aiCriteria: kind === 'added' ? [12, 20, 23] : [12] }
+    expect(planApi.selectionMatches(p, requested)).toBe(false)
+    const result = await capturedDriver(f.root, () => execute({ commit: f.commit, output: f.root, parts: p.parts,
+      resume: true, dryRun: false, selection: requested }, false, {}, { scheduler: forbiddenScheduler(calls), burstIsolation: s.burstIsolation }))
+    expect(result.code).toBe(2)
+    expect(result.stdout).not.toContain('PASS')
+    expect(calls).toEqual([])
+    expect(readFileSync(join(f.root, 'jobs.json'))).toEqual(before)
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test('AI-criteria verdict passes opus rows against aiModel and fails a wrong-model or missing opus row', async () => {
+    const f = await driverFixture(), selection: ScriptSelection = { claudeVersions: [matrix.AI_VERSION], aiCriteria: [12, 20] }
+    const p = makePlan(f.tree, f.archived, { ...f.p, selection }), job = selectJobs(p)[0]!, rows = evidence(p, f.root, [job])
+    const results = rows[0]!.runLog!.split('\n').map(line => f.archived.matrix.parseResultLine(line)).filter((row): row is matrix.MatrixResult => !!row)
+    expect(results).toHaveLength(6)
+    expect(results.map(row => row.model)).toEqual(Array(6).fill(p.aiModel))
+    expect(p.model).not.toBe(p.aiModel)
+    expect(() => f.archived.matrix.assertJobComplete(job.matrix!, results, p.model, p.aiModel)).not.toThrow()
+    const verdict = mergeVerdict(f.root, p, rows, f.archived, goodCollab, identity(p))
+    expect(verdict.outcome).toBe('PASS'); expect(verdict.heavy).toBe('PASS')
+    expect(verdict.results[job.key]).toEqual(results)
+    for (const kind of ['wrong model', 'missing']) {
+      const changed = results.map(row => ({ ...row }))
+      if (kind === 'missing') changed.pop()
+      else changed[0]!.model = p.model
+      expect(() => f.archived.matrix.assertJobComplete(job.matrix!, changed, p.model, p.aiModel)).toThrow()
+      const badRows = [{ ...rows[0]!, runLog: changed.map(row => `real-agent-result: ${JSON.stringify(row)}\n`).join('') + 'SCHED-LANES-HEAVY PASS\n' }]
+      const failed = mergeVerdict(f.root, p, badRows, f.archived, goodCollab, identity(p))
+      expect(failed.outcome).toBe('FAIL'); expect(failed.heavy).toBe('FAIL')
+      expect(failed.jobs![job.key]).toBe('FAIL')
+    }
+    assertNoLeak({ p, verdict, rows })
   })
 })
 

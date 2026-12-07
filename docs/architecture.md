@@ -5194,10 +5194,20 @@ release gate; see [the candidate procedure](../docker/README.md#candidate-agent-
 
 For script selection, `plan.ts` first checks the complete inventory, then
 persists canonical selectors and separate selected-heavy jobs.
+Run-only `--ai-criteria` requires Claude versions and stores numeric criteria
+in archived `AI_CRITERIA` order. Heavy-script and AI selection use separate
+archived planner calls, each checked against independent expected tuples;
+one selected job per version runs heavy-script trials before AI trials.
+
+AI trials use model category `opus`, resolved through `CI_ANTHROPIC_AI_MODEL`
+with `CI_ANTHROPIC_MODEL` as its default. The existing verdict validation
+checks actual model and completeness. Missing or incompatible AI planning
+uses a fixed refusal without retaining unvalidated selectors or commit errors.
+
 `selectedJobs(plan)` supplies the single scheduler/parts selection used by
 `commands.json`, `runJobs`, retained burst integrity and merge; resume rejects
-changed selectors, and merge reports unselected work as `not selected` while
-refusing its evidence. Selected success and dry preparation remain SELECTIVE
+changed selectors, including added/dropped AI criteria, and merge reports
+unselected work as `not selected` while refusing its evidence. Selected success and dry preparation remain SELECTIVE
 with exit 3, including with an overlay; see [per-script selection](../docker/README.md#per-script-selection).
 
 For selected-heavy jobs, `plan.ts` requires the archived runner's exact

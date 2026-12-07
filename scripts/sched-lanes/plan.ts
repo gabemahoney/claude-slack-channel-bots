@@ -21,7 +21,7 @@ export interface Job {
 export interface Candidate {
   sourceDir: string; files: Record<string, string>; overlaySha256: string; clientFixtureSha256: string; buildNonce: string
 }
-export interface ScriptSelection { scripts?: string[]; claudeVersions?: string[]; heavyScripts?: string[] }
+export interface ScriptSelection { scripts?: string[]; claudeVersions?: string[]; heavyScripts?: string[]; aiCriteria?: number[] }
 export interface Plan {
   commit: string; latest: string; parts: Part[]; model: string; aiModel: string; baseUrl: string
   codexModel: string; pids: number; canaryBytes: number; jobs: Job[]
@@ -58,6 +58,12 @@ const HEAVY_AI = [11, 12, 15, 20, 23, 91, 106].flatMap(ac => [1, 2, 3].map(t => 
 const HEAVY_CODEX = [11, 12, 15, 20, 106].flatMap(ac => [1, 2, 3].map(t => `real-agent/test-${100 + ac}-fmk-real-codex-ai-ac${ac}.sh:${t}:default`))
 const LATENCY = 'test-103-fmk-real-latency100.sh'
 const HEAVY_KEEP_GOING_REFUSAL = 'Commit lacks heavy keep-going support'
+export const AI_SELECTION_REFUSALS = {
+  invalid: 'Invalid or duplicate AI criteria selection',
+  versions: 'AI criteria require Claude versions',
+  unknown: 'Unknown AI criterion selection',
+  planner: 'Commit lacks compatible AI-criteria selection',
+} as const
 const HEAVY_REFUSALS = {
   constants: 'Heavy inventory constants drift',
   floor: 'Heavy reviewed inventory floor missing',
@@ -68,6 +74,7 @@ const HEAVY_REFUSALS = {
 } as const
 const PLANNING_REFUSALS = [
   ...Object.values(HEAVY_REFUSALS),
+  ...Object.values(AI_SELECTION_REFUSALS),
   HEAVY_KEEP_GOING_REFUSAL,
   'COMMIT must be a full 40-hex SHA', 'Missing positive duration estimate', 'Invalid committed shard limit', 'Timeout exceeds scheduler limit',
   'Lane 2b coverage drift: expected exactly 18 scripts (41,44,45,48,51–64)', 'Lane 2b executor partition drift',
@@ -134,12 +141,26 @@ export function inventoryCounts(plan: Plan): { claudeByContainer: number[]; clau
 function selectedList(values: string[] | undefined): void {
   if (values !== undefined && (!Array.isArray(values) || !values.length || !uniqueValues(values, value => typeof value === 'string' && value.length > 0 && !/[\x00-\x20\x7f]/.test(value)))) throw new Error('Invalid or duplicate script selection')
 }
+/** Resume preflight derives availability from the saved full inventory only. */
+function plannedAICriteria(plan: Plan): number[] {
+  const criteria = new Set<number>()
+  for (const job of plan.jobs) for (const invocation of job.matrix?.invocations ?? []) {
+    const match = /^real-agent\/test-([1-9][0-9]*)-fmk-real-ai-ac([1-9][0-9]*)\.sh$/.exec(invocation.script)
+    if (invocation.model !== 'opus' || !match || match[0] !== invocation.script) continue
+    const criterion = Number(match[2])
+    if (Number.isSafeInteger(criterion) && Number.isSafeInteger(100 + criterion) && Number(match[1]) === 100 + criterion) criteria.add(criterion)
+  }
+  return [...criteria]
+}
 /** Resolve aliases before comparing/persisting; never silently deduplicate requests. */
-function normalizedSelection(plan: Plan, selection?: ScriptSelection, heavyNames?: readonly string[]): ScriptSelection | undefined {
+function normalizedSelection(plan: Plan, selection?: ScriptSelection, heavyNames?: readonly string[], aiCriteria?: readonly number[]): ScriptSelection | undefined {
   if (selection === undefined) return undefined
-  if (!selection || Object.keys(selection).some(key => !['scripts', 'claudeVersions', 'heavyScripts'].includes(key))) throw new Error('Invalid script selection')
+  if (!selection || Object.keys(selection).some(key => !['scripts', 'claudeVersions', 'heavyScripts', 'aiCriteria'].includes(key))) throw new Error('Invalid script selection')
   for (const values of [selection.scripts, selection.claudeVersions, selection.heavyScripts]) selectedList(values)
-  if ((selection.claudeVersions === undefined) !== (selection.heavyScripts === undefined)) throw new Error('Heavy scripts and Claude versions must be selected together')
+  if (selection.aiCriteria !== undefined && (!Array.isArray(selection.aiCriteria) || !selection.aiCriteria.length
+    || !uniqueValues(selection.aiCriteria, criterion => Number.isSafeInteger(criterion) && criterion > 0 && Number.isSafeInteger(100 + criterion)))) throw new Error(AI_SELECTION_REFUSALS.invalid)
+  if (selection.aiCriteria !== undefined && selection.claudeVersions === undefined) throw new Error(AI_SELECTION_REFUSALS.versions)
+  if (selection.aiCriteria === undefined && (selection.claudeVersions === undefined) !== (selection.heavyScripts === undefined)) throw new Error('Heavy scripts and Claude versions must be selected together')
   const result: ScriptSelection = {}
   if (selection.scripts) {
     const bursts = plan.jobs.filter(job => job.part === 'bursts' && job.executor === 'scheduler')
@@ -150,9 +171,14 @@ function normalizedSelection(plan: Plan, selection?: ScriptSelection, heavyNames
   if (selection.claudeVersions) {
     const versions = [...new Set(plan.jobs.flatMap(job => job.matrix ? [job.matrix.version] : []))]
     const available = heavyNames ?? [...new Set(plan.jobs.flatMap(job => job.matrix?.invocations.filter(i => i.model === 'default' && i.script.startsWith('real-agent/')).map(i => i.script.slice('real-agent/'.length)) ?? []))]
-    if (selection.claudeVersions.some(version => !versions.includes(version)) || selection.heavyScripts!.some(file => !available.includes(file))) throw new Error('Unknown heavy script or Claude version selection')
+    if (selection.claudeVersions.some(version => !versions.includes(version)) || selection.heavyScripts?.some(file => !available.includes(file))) throw new Error('Unknown heavy script or Claude version selection')
     result.claudeVersions = versions.filter(version => selection.claudeVersions!.includes(version))
-    result.heavyScripts = available.filter(file => selection.heavyScripts!.includes(file))
+    if (selection.heavyScripts) result.heavyScripts = available.filter(file => selection.heavyScripts!.includes(file))
+  }
+  if (selection.aiCriteria) {
+    const available = aiCriteria ?? plannedAICriteria(plan)
+    if (selection.aiCriteria.some(criterion => !available.includes(criterion))) throw new Error(AI_SELECTION_REFUSALS.unknown)
+    result.aiCriteria = available.filter(criterion => selection.aiCriteria!.includes(criterion))
   }
   if (!Object.keys(result).length) throw new Error('Empty script selection')
   return result
@@ -164,7 +190,10 @@ export function selectionMatches(plan: Plan, request?: ScriptSelection): boolean
 }
 function selectedMatrices(selection: ScriptSelection): Matrix.MatrixJob[] {
   return (selection.claudeVersions ?? []).map(version => ({ version, runtimeLatest: false,
-    invocations: selection.heavyScripts!.flatMap(file => [1, 2, 3].map(trial => ({ script: `real-agent/${file}`, trial, model: 'default' as const }))) }))
+    invocations: [
+      ...(selection.heavyScripts ?? []).flatMap(file => [1, 2, 3].map(trial => ({ script: `real-agent/${file}`, trial, model: 'default' as const }))),
+      ...(selection.aiCriteria ?? []).flatMap(criterion => [1, 2, 3].map(trial => ({ script: `real-agent/test-${100 + criterion}-fmk-real-ai-ac${criterion}.sh`, trial, model: 'opus' as const }))),
+    ] }))
 }
 /** Compare exact invocation multisets without changing the archived execution order. */
 function selectedMatrixContents(matrices: Matrix.MatrixJob[]): string {
@@ -191,7 +220,7 @@ export function assertSelection(plan: Plan, modules: Modules): void {
     if (plan.selectedHeavyJobs !== undefined) throw new Error('Unexpected selected-heavy job records')
     return
   }
-  const normalized = normalizedSelection(plan, plan.selection, modules.matrix.HEAVY_SCRIPTS)
+  const normalized = normalizedSelection(plan, plan.selection, modules.matrix.HEAVY_SCRIPTS, modules.matrix.AI_CRITERIA)
   const matrices = (plan.selectedHeavyJobs ?? []).map(job => job.matrix!)
   if (JSON.stringify(normalized) !== JSON.stringify(plan.selection)
     || selectedMatrixContents(matrices) !== selectedMatrixContents(selectedMatrices(normalized!))
@@ -208,14 +237,31 @@ function assertHeavyKeepGoing(tree: string): void {
     if (readFileSync(runner, 'utf8').split('\n').filter(line => line === support).length !== 1) throw new Error(HEAVY_KEEP_GOING_REFUSAL)
   } catch { throw new Error(HEAVY_KEEP_GOING_REFUSAL) }
 }
+function selectedAIMatrices(modules: Modules, selection: ScriptSelection, gates: string[], names: readonly string[]): Matrix.MatrixJob[] {
+  try {
+    if (typeof modules.matrix.selectedClaudePlan !== 'function') throw new Error(AI_SELECTION_REFUSALS.planner)
+    const matrices = modules.matrix.selectedClaudePlan(selection.claudeVersions!, gates, names, true, selection.aiCriteria)
+    if (selectedMatrixContents(matrices) !== selectedMatrixContents(selectedMatrices({ claudeVersions: selection.claudeVersions, aiCriteria: selection.aiCriteria }))) throw new Error(AI_SELECTION_REFUSALS.planner)
+    return matrices
+  } catch { throw new Error(AI_SELECTION_REFUSALS.planner) }
+}
 function applySelection(tree: string, plan: Plan, modules: Modules, request: ScriptSelection): void {
-  plan.selection = normalizedSelection(plan, request, modules.matrix.HEAVY_SCRIPTS)!
-  if (plan.selection.heavyScripts) {
+  const selection = normalizedSelection(plan, request, modules.matrix.HEAVY_SCRIPTS, modules.matrix.AI_CRITERIA)!
+  plan.selection = selection
+  if (selection.heavyScripts || selection.aiCriteria) {
     assertHeavyKeepGoing(tree)
-    const select = modules.matrix.selectedClaudePlan as (versions: string[], gates: string[], names: readonly string[], aiOnly: boolean, criteria: undefined, scripts: string[]) => Matrix.MatrixJob[]
-    const matrices = select(plan.selection.claudeVersions!, modules.matrix.discoverGateScripts(readdirSync(join(tree, 'tests/integration'))), readdirSync(join(tree, 'tests/real-agent')), false, undefined, plan.selection.heavyScripts)
-    // Old planners ignore argument six; their extra gates/AI invocations fail this check.
-    if (selectedMatrixContents(matrices) !== selectedMatrixContents(selectedMatrices(plan.selection))) throw new Error('Commit lacks compatible heavy-script selection')
+    const gates = modules.matrix.discoverGateScripts(readdirSync(join(tree, 'tests/integration'))), names = readdirSync(join(tree, 'tests/real-agent'))
+    let matrices: Matrix.MatrixJob[] = []
+    if (selection.heavyScripts) {
+      const select = modules.matrix.selectedClaudePlan as (versions: string[], gates: string[], names: readonly string[], aiOnly: boolean, criteria: undefined, scripts: string[]) => Matrix.MatrixJob[]
+      matrices = select(selection.claudeVersions!, gates, names, false, undefined, selection.heavyScripts)
+      // Old planners ignore argument six; their extra gates/AI invocations fail this check.
+      if (selectedMatrixContents(matrices) !== selectedMatrixContents(selectedMatrices({ claudeVersions: selection.claudeVersions, heavyScripts: selection.heavyScripts }))) throw new Error('Commit lacks compatible heavy-script selection')
+    }
+    if (selection.aiCriteria) {
+      const ai = selectedAIMatrices(modules, selection, gates, names)
+      matrices = selection.heavyScripts ? matrices.map((matrix, index) => ({ ...matrix, invocations: [...matrix.invocations, ...ai[index]!.invocations] })) : ai
+    }
     plan.selectedHeavyJobs = selectedHeavyRecords(plan, matrices)
     assertScriptFiles(tree, matrices.flatMap(job => job.invocations.map(i => i.script)))
   }

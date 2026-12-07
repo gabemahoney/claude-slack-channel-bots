@@ -3117,8 +3117,11 @@ release gate.
 
 ### Per-script selection
 
-Use run-only `--scripts N,...` for scheduler bursts, or paired
-`--claude-versions V1,V2 --heavy-scripts FILE,...` for heavy scripts.
+Use run-only `--scripts N,...` for scheduler bursts. For heavy work, pair
+`--claude-versions V1,V2` with `--heavy-scripts FILE,...`,
+`--ai-criteria N,...`, or both. AI criteria require versions;
+`--heavy-scripts` is optional when AI criteria are supplied.
+
 Supply separate comma-separated values, with no whitespace, control
 characters or empty entries; equals syntax, repeated options and duplicates
 are refused.
@@ -3132,10 +3135,17 @@ bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/sel
 bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/selected-run --scripts 44,45 --resume
 ```
 
-Heavy selection takes exact basenames from the commit's `HEAVY_SCRIPTS` and
-exact Claude versions present in its full planned inventory, including the
-resolved runtime-latest value. The literal `latest`, unknown versions,
-paths, and gate/AI/Codex scripts outside `HEAVY_SCRIPTS` are refused.
+`--heavy-scripts` takes exact basenames from the commit's `HEAVY_SCRIPTS`.
+Selected Claude versions must occur in its full planned inventory, including
+the resolved runtime-latest value. The literal `latest`, unknown versions and
+paths are refused; gate, AI and Codex filenames outside `HEAVY_SCRIPTS`
+remain invalid for `--heavy-scripts`.
+
+Run-only `--ai-criteria` accepts positive safe decimal integers without signs,
+leading zeroes or duplicates. Each criterion must occur in the archived
+commit's `AI_CRITERIA`; criteria are stored in that list's order, regardless
+of command-line order. Any planned Claude version is eligible, including
+versions outside the full run's AI container.
 
 Heavy selection also requires the archived `docker/real-agent-job.sh` to
 contain this exact support line once:
@@ -3148,20 +3158,55 @@ Missing or unreadable files, symlinks, and missing or duplicate exact support
 lines refuse planning with `Commit lacks heavy keep-going support` before
 submission. Full runs and burst-only selections do not require this check.
 
-The archived `selectedClaudePlan` must support its `heavyScripts` argument
-and return exactly three `default` trials per requested script and version.
-A matrix that ignores that argument is refused, including main's current
-five-argument matrix; the following requires a commit with compatible
-heavy-script selection:
+For heavy-script selection, the archived `selectedClaudePlan` must support
+its `heavyScripts` argument and return exactly three `default` trials per
+requested script and version. A matrix that ignores that argument is refused;
+the following requires a commit with compatible heavy-script selection:
 
 ```sh
 bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/selected-heavy --claude-versions 2.1.280,2.1.296 --heavy-scripts test-101-fmk-real-busy.sh --dry-run
 ```
 
+AI selection requires the archived planner's AI-only criteria form to return
+exactly three `opus` trials per requested criterion and version. The kit
+checks the heavy-script and AI results separately, then combines each
+version's heavy-script trials followed by its AI trials into one `sel-N`
+job. A commit may support AI selection without supporting heavy-script
+selection.
+
+```sh
+bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/selected-ai --claude-versions 2.1.296 --ai-criteria 12,20 --dry-run
+```
+
+This plans six `opus` invocations in one job. Adding
+`--heavy-scripts test-101-fmk-real-busy.sh` on a compatible commit gives nine:
+three `default` heavy-script trials, then six `opus` AI trials.
+
+The `opus` category uses `CI_ANTHROPIC_AI_MODEL`, which defaults to the required
+`CI_ANTHROPIC_MODEL`; `default` trials use `CI_ANTHROPIC_MODEL`. Wrong-model
+or missing result rows fail validation.
+
+AI selection uses these fixed refusals without echoing selector values or
+archived planner errors:
+
+| Reason | Trigger |
+|---|---|
+| `Invalid or duplicate AI criteria selection` | Malformed, empty, unsafe or duplicate numeric criteria. |
+| `AI criteria require Claude versions` | AI criteria supplied without versions. |
+| `Unknown AI criterion selection` | Criterion absent from the commit's `AI_CRITERIA`. |
+| `Commit lacks compatible AI-criteria selection` | Missing, throwing or incompatible AI planner, or mismatched invocation inventory. |
+
+CLI validation failures exit 64 before creating output artifacts. Planning
+refusals exit 2 before submission and retain the fixed reason in stdout,
+`report.md` and `verdict.json` when written. Missing values, equals syntax
+and repeated options retain the `Invalid option`/`Duplicate option` refusals.
+
 The kit plans and checks the full inventory first, including the reviewed
 floor and disk closure, before applying selectors. `plan.jobs` retains all
 22 full jobs; selected-heavy jobs have separate `sel-N` keys, disjoint from
-the full inventory, in canonical version order.
+the full inventory, one per selected version in canonical version order.
+AI-only and combined selections use the same counterpart caps, timeout,
+keep-going and collection deadline described below.
 
 Selected bursts keep their full job keys, test-1 prerequisites and identical
 full-run submission arguments. Selected-heavy jobs inherit their full
@@ -3194,21 +3239,25 @@ Selectors may also combine with `--ad-candidate-dist`. The same digest,
 runtime client and per-job build-identity checks apply to every selected
 scheduler job; candidate identity is reported only when an overlay is used.
 
-`plan.json` and `jobs.json` persist canonical filenames and versions under
-`selection`, with generated heavy jobs stored separately. Normal resume
-requires the same selection: changed, added or dropped members are refused
-before any scheduler call. Numeric/name aliases and reordered lists that
-resolve to the same canonical selection are accepted.
+`plan.json` and `jobs.json` persist canonical filenames, versions and supplied
+numeric `aiCriteria` under `selection`, with generated heavy jobs stored
+separately.
 
-`merge DIR` refuses all three selector options and reads the selection from
+Normal resume refuses changed, added or dropped selection members before any
+scheduler call, including adding or dropping the entire `aiCriteria` field.
+Numeric/name aliases for bursts and reordered equivalent lists, including AI
+criteria, are accepted.
+Runs without AI criteria retain their existing plan and selected-job bytes.
+
+`merge DIR` refuses all four selector options and reads the selection from
 `jobs.json`. It rechecks the full inventory and selected job contents,
 then validates only the selected jobs' retained evidence.
 
-Use a fresh output directory to start a keep-going run with this kit;
+Use a fresh output directory to execute a selection with this kit;
 submission-capable resume refuses a changed kit. Completed runs from an
 earlier kit can still be explicitly merged under the integrity checks below,
-provided their archived runner passes the support check when heavy scripts
-were selected. Merge never reruns trials or supplies evidence missing from
+provided their archived runner passes the support check when heavy work
+was selected. Merge never reruns trials or supplies evidence missing from
 an earlier fail-fast run.
 
 Unselected jobs and parts are reported as `not selected`; evidence for an

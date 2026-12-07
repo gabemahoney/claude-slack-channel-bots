@@ -11,12 +11,12 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { openLockFile } from '../ci-run.ts'
 import { archiveCommit, prepareContexts, preparationEnv, snapshotCandidate, treeDigest, verifyCandidateContexts } from './context.ts'
-import { commitModules, fullCommit, inventoryCounts, makePlan, planningRefusalReason, selectedJobs, selectionMatches, selectedParts, type Modules, type Plan, type ScriptSelection } from './plan.ts'
+import { AI_SELECTION_REFUSALS, commitModules, fullCommit, inventoryCounts, makePlan, planningRefusalReason, selectedJobs, selectionMatches, selectedParts, type Modules, type Plan, type ScriptSelection } from './plan.ts'
 import { hasUnfinishedJobs, newState, recordedIsolation, runJobs, saveJson, submitArgs, unpinnedBursts, type RunState, type Scheduler, type Status } from './scheduler.ts'
 import { BURST_ISOLATION, JOBSCHED, type BurstIsolation } from './settings.ts'
 import { mergeVerdict, type CandidateIdentity, type Evidence, type Verdict } from './verdict.ts'
 
-const USAGE = 'bun scripts/sched-lanes/sched-lanes.ts COMMIT --output DIR [--parts bursts,heavy,codex] [--scripts N,...] [--claude-versions V1,V2 --heavy-scripts FILE,...] [--ad-candidate-dist ABSOLUTE_DIR] [--dry-run] [--resume]\nbun scripts/sched-lanes/sched-lanes.ts merge DIR [--collab1-dir ABSOLUTE_DIR] [--collab1-commit FULL_SHA (proof only)]'
+const USAGE = 'bun scripts/sched-lanes/sched-lanes.ts COMMIT --output DIR [--parts bursts,heavy,codex] [--scripts N,...] [--claude-versions V1,V2 (--heavy-scripts FILE,... [--ai-criteria N,...] | --ai-criteria N,...)] [--ad-candidate-dist ABSOLUTE_DIR] [--dry-run] [--resume]\nbun scripts/sched-lanes/sched-lanes.ts merge DIR [--collab1-dir ABSOLUTE_DIR] [--collab1-commit FULL_SHA (proof only)]'
 export interface Options { commit: string; output: string; parts: Plan['parts']; dryRun: boolean; resume: boolean; adCandidateDist?: string; selection?: ScriptSelection }
 export interface MergeOptions { collab1Commit?: string; collab1Dir?: string }
 export interface KitProvenance { runKitHash: string; mergingKitHash: string; label?: 'merged by a later kit' }
@@ -42,6 +42,12 @@ export function parseArgs(argv: string[]): Options {
       else if (key === '--claude-versions') selection.claudeVersions = values
       else selection.heavyScripts = values
     }
+    else if (key === '--ai-criteria' && argv[i + 1] && !argv[i + 1]!.startsWith('--')) {
+      const values = argv[++i]!.split(','), criteria = values.map(Number)
+      if (values.some((value, index) => !/^[1-9][0-9]*$/.test(value) || value !== String(criteria[index])) || criteria.some(criterion => !Number.isSafeInteger(criterion) || !Number.isSafeInteger(100 + criterion))
+        || new Set(criteria).size !== criteria.length) throw new Error(AI_SELECTION_REFUSALS.invalid)
+      selection.aiCriteria = criteria
+    }
     else if (key === '--ad-candidate-dist' && argv[i + 1]) {
       const value = argv[++i]!
       if (!isAbsolute(value) || /[\x00-\x1f\x7f]/.test(value)) throw new Error('--ad-candidate-dist needs an absolute directory path')
@@ -50,7 +56,8 @@ export function parseArgs(argv: string[]): Options {
     else throw new Error('Invalid option')
   }
   if (!output) throw new Error('--output required')
-  if ((selection.claudeVersions === undefined) !== (selection.heavyScripts === undefined)) throw new Error('Heavy scripts and Claude versions must be selected together')
+  if (selection.aiCriteria !== undefined && selection.claudeVersions === undefined) throw new Error(AI_SELECTION_REFUSALS.versions)
+  if (selection.aiCriteria === undefined && (selection.claudeVersions === undefined) !== (selection.heavyScripts === undefined)) throw new Error('Heavy scripts and Claude versions must be selected together')
   return { commit, output, parts, dryRun, resume, ...(adCandidateDist === undefined ? {} : { adCandidateDist }), ...(Object.keys(selection).length ? { selection } : {}) }
 }
 function collabDirectory(output: string, directory: string): string {

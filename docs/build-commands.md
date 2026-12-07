@@ -38,8 +38,9 @@ Candidate results are SELECTIVE/non-gate, with exit 3 for PASS or dry run,
 and collab1 Codex is not on the candidate. They never replace the ordinary
 release gate; merge reads the recorded candidate and refuses the option.
 
-For selected scheduler work, use run-only `--scripts N,...` or paired
-`--claude-versions V1,V2 --heavy-scripts FILE,...`; see [per-script selection](../docker/README.md#per-script-selection).
+For selected scheduler work, use run-only `--scripts N,...`, or pair
+`--claude-versions V1,V2` with `--heavy-scripts FILE,...`,
+`--ai-criteria N,...`, or both; see [per-script selection](../docker/README.md#per-script-selection).
 Selected PASS and dry runs exit 3 with SELECTIVE/non-gate results, including
 with a candidate overlay, and never replace the ordinary release gate.
 Merge reads the persisted selection and refuses selector options; collab1

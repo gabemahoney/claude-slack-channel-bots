@@ -24,6 +24,14 @@ unchanged full-run plan, context and command bytes. Use
 same-group child termination, evidence collection and `SCHED-LANES-HEAVY FAIL`, plus
 in-time failure and unchanged no-deadline behavior.
 
+Cover AI-criteria numeric parsing and fixed refusals, archived membership and
+canonical order, six-row AI-only and nine-row combined jobs per version,
+separate archived planner calls, and rejection before submission when AI
+planning is incompatible. Pin criteria-aware resume, `opus` model and
+completeness checks, exclusion of unvalidated selectors from failure
+artifacts, and unchanged full/legacy selection bytes in
+`tests/sched-lanes.test.ts`.
+
 ## Framework
 
 - Bun Test (`bun:test`) — `describe`, `test`, `expect`, `beforeEach`
@@ -669,8 +677,9 @@ It uses SELECTIVE/non-gate results, with exit 3 for PASS and candidate dry
 runs, and reports collab1 Codex as not on the candidate. It never replaces
 the ordinary release gate.
 
-The scheduler also accepts run-only `--scripts N,...` and paired
-`--claude-versions V1,V2 --heavy-scripts FILE,...`; see [per-script selection](../docker/README.md#per-script-selection).
+The scheduler also accepts run-only `--scripts N,...`, or
+`--claude-versions V1,V2` paired with `--heavy-scripts FILE,...`,
+`--ai-criteria N,...`, or both; see [per-script selection](../docker/README.md#per-script-selection).
 Selected PASS and dry runs exit 3 with SELECTIVE/non-gate results, including
 with an overlay; unselected jobs and collab1 are not required, and their
 evidence is refused. These runs never replace the ordinary release gate.
