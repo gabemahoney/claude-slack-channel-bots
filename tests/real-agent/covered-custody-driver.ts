@@ -165,6 +165,22 @@ try {
         delivery_request_id: intent.delivery_request_id })
       return { value, at: Date.now() }
     })
+    const displayTime = (value: unknown): number => {
+      if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value)) return NaN
+      const at = Date.parse(value)
+      return Number.isFinite(at) && new Date(at).toISOString() === value ? at : NaN
+    }
+    const displayObservation = (r: any, earliest: number, stage: 'seed' | 'Held') => {
+      if (r.idle_screen_availability !== 'available') throw new proof.CustodyEvidenceError(stage + ' row lacks idle_screen availability')
+      const confirmation = r.confirmations?.displayed_state, at = displayTime(confirmation?.checked_at)
+      if (confirmation?.status !== 'confirmed' || confirmation?.source !== 'pane'
+        || !Number.isSafeInteger(earliest) || earliest < 0 || !Number.isFinite(at) || at < earliest)
+        throw new proof.CustodyEvidenceError(stage + ' display observation not confirmed from the pane')
+      const value = r.displayed_state ?? 'none'
+      if (!['none', 'idle_screen', 'needs_intelligence'].includes(value))
+        throw new proof.CustodyEvidenceError(stage + ' display observation has invalid value')
+      return { value, checked_at: confirmation.checked_at }
+    }
     if (phase === 'seed-ready') {
       save('seed-ready', await row(true))
     } else if (phase === 'seed') {
@@ -180,10 +196,8 @@ try {
       const launch = proof.seedBindingProof(seed.value, setup.pair, after.row)
       const held = barrier(after, after, after.at, 'seed')
       proof.pendingToolProof(held, instance)
-      if (setup.mode === 'current' && !(after.row.displayed_state === 'idle_screen')) {
-        throw new proof.CustodyEvidenceError('seed has not exposed the original idle_screen observation')
-      }
-      evidence('before', { ...after, launch, seed: seed.value, barrier: held })
+      const display = setup.mode === 'current' ? displayObservation(after.row, held.entered.at, 'seed') : undefined
+      evidence('before', { ...after, launch, seed: seed.value, barrier: held, ...(display ? { display } : {}) })
     } else if (phase === 'held' || phase === 'final') {
       const role = phase === 'held' ? 'head' : arg
       assert(role === 'head' || role === 'successor', 'invalid custody item')
@@ -197,12 +211,12 @@ try {
       const head = proof.coveredCustodyProof(rows, calls(), after.row, found.value, instance, accepted.seq,
         phase === 'final', before.launch, held)
       if (phase === 'held') {
-        if (setup.mode === 'current' && !(after.row.displayed_state === 'idle_screen')) {
+        const display = setup.mode === 'current' ? displayObservation(after.row, displayTime(before.display?.checked_at), 'Held') : undefined
+        if (display && display.value !== before.display?.value)
           throw new proof.CustodyEvidenceError('Held changed the occupied native display observation')
-        }
         if (setup.mode === 'abandon') item(rows, 'successor')
         save('head-history', head.records)
-        evidence('held', { seq: accepted.seq, row: after, lookup: found, barrier: held, history: head.records, calls: calls() })
+        evidence('held', { seq: accepted.seq, row: after, lookup: found, barrier: held, history: head.records, calls: calls(), ...(display ? { display } : {}) })
       } else {
         let active
         if (role === 'head') {

@@ -14,16 +14,26 @@ membership_evidence_token_check() {
 membership_retain_failure_evidence() {
     [[ "${1:-0}" != 0 && -d "${OUT:-}" ]] || return 0
     membership_evidence_token_check || return 1
-    local reduced="${OUT}/retained" key prefix
-    bun "${E}" reduce-failure-queues "${OUT}" "${reduced}" "${KEYS[@]}" || return 1
-    [[ -f "${OUT}/first-server.jsonl" ]] || return 1
-    cp "${OUT}/first-server.jsonl" "${reduced}/first-server.jsonl" || return 1
+    [[ "${CASE_KIND:-}" =~ ^(first-|later-)?(hang|transient|rate|scope|denied|late|lookup|undurable)$ ]] || return 1
+    local reduced="${OUT}/retained" key slot=1 target
+    for key in "${KEYS[@]}"; do [[ "$key" =~ ^[a-z0-9_]{1,49}$ ]] || return 1; done
+    bun "${E}" reduce-failure-queues "${OUT}" "${reduced}" "${OUT}/fault-plan.json" "${KEYS[@]}" || return 1
     [[ "$(count_token_like "${reduced}"/*.jsonl)" == 0 ]] || return 1
-    prefix="${MEMBERSHIP_RESULTS_DIR:-/test-results}/${TEST_NAME}.sh.sr8-${CASE_KIND}"
     for key in "${KEYS[@]}"; do
-        cp "${reduced}/${key}.queue.jsonl" "${prefix}-${key}.queue.jsonl" || return 1
+        while (( slot <= 64 )); do
+            target="${MEMBERSHIP_RESULTS_DIR:-/test-results}/${TEST_NAME}.sh.sr8-failure-${slot}.jsonl"
+            [[ -e "$target" || -L "$target" ]] || break
+            ((slot += 1))
+        done
+        if (( slot > 64 )); then
+            printf 'recorded: sr8 diag diagnostic=failure-copy-exhausted\n'
+            return 0
+        fi
+        # Never overwrite a prior case, including a destination created since the scan.
+        ( set -o noclobber; cat "${reduced}/${key}.queue.jsonl" > "$target" ) 2>/dev/null || return 1
+        printf 'recorded: sr8 diag diagnostic=failure-copy slot=%s case=%s content=queue key=%s\n' "$slot" "$CASE_KIND" "$key"
+        ((slot += 1))
     done
-    cp "${reduced}/first-server.jsonl" "${prefix}-first-server.jsonl"
 }
 mono_ms() { python3 -c 'import time; print(time.monotonic_ns() / 1000000)'; }
 epoch_ms() { python3 -c 'import time; print(time.time_ns() // 1000000)'; }
@@ -814,9 +824,6 @@ PY
         REOPEN_OBSERVE=1
         stop_server --stop-bots
         reopen_ad_rows after-stop >> "${ROOT}/reopen-observe.rows"
-        FIRST_STOP_LOG_END="$(byte_mark "${SLACK_STATE_DIR}/server.log" 2>/dev/null)" || FIRST_STOP_LOG_END=invalid
-        bun "${E}" freeze-failure-log "${SLACK_STATE_DIR}/server.log" "${FIRST_STOP_LOG_END}" "${OUT}/first-server.jsonl" "${OUT}/fault-plan.json" "${KEYS[@]}" \
-            2>/dev/null || printf 'recorded: sr8 diag diagnostic=first-log-unavailable\n'
         for key in "${KEYS[@]}"; do snapshot "${key}" "${OUT}/${key}.queue.jsonl"; done
         # Real traffic has stored and been drained by now: absence is a failure.
         regular_measurements || fail 'test-only measurement file missing after measured traffic'

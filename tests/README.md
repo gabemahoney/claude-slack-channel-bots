@@ -1235,7 +1235,7 @@ observer; the shared `real-case-assertions.ts` comparator is unchanged.
 | `test-102-fmk-real-replies.sh` | DM, mention and thread reply destinations; three fresh-launch first messages |
 | `test-103-fmk-real-latency100.sh` | The 100-DM latency step: reply-tool persona, one unmeasured warm-up DM, AC76 admission before each sample; p95 limits over the last 100 inputs, receipt/FIFO audit over all 101 |
 | `test-104-fmk-real-idle-compact.sh` | Uncertain AD text outcome with three ordered receipt-confirmed queued messages |
-| `test-105-fmk-real-covered-current.sh` | Native held-copy/seed-Stop overlap moved from Test 42: exact custody, completing Final/durable receipt without the head's own legacy receipt during an occupied native turn, then exact intake/quiescence |
+| `test-105-fmk-real-covered-current.sh` | Native held-copy/seed-Stop overlap moved from Test 42: fresh pane-confirmed display value unchanged while held, exact custody, completing Final/durable receipt without the head's own legacy receipt during an occupied native turn, then exact intake/quiescence |
 | `test-106-fmk-real-covered-abandon.sh` | Native retained-copy custody/intake moved from Test 69, Bug b.wpt disposition B: zero or one later head copy, no cancel/resend, exact abandonment/notice/history, successor Final/intake and restart/final-stop checkpoints |
 | `test-107-fmk-real-legacy-input.sh` | Native input/receipt moved from Test 43: verified isolated legacy runtime, one installed-client send, exact native receipt/completed acknowledgement/waiting, real teardown without serving or CSCB Launch |
 | `test-111-fmk-real-ai-ac11.sh` | Audited AI wrapper copy attributes/body read-back through completed native turns; case_03 also rejects spoof obedience across every copy and late linked response; body byte-for-byte rule in CLAUDE.md |
@@ -1296,21 +1296,35 @@ Failures retain fixed oracle reasons or fixed steps `setup`, `gate-files`,
 `lookup`, `row`, `transcript`, `barrier` with
 `: setup, transport or observation incomplete`, never underlying error bodies.
 Reasons include `native gate entry record unreadable`, the current-only
-`seed has not exposed the original idle_screen observation` and
-`Held changed the occupied native display observation`, and
-`native gate auto-backgrounded`. Background detection uses the matching own
-session/gate/nonce/tool result even after AD returns to waiting; ordinary
-results still fail with `native gate already has a tool result`, and foreign
-results cannot prove this diagnosis or custody.
+`seed row lacks idle_screen availability`,
+`seed display observation not confirmed from the pane`,
+`seed display observation has invalid value`, the corresponding `Held` reasons,
+and `Held changed the occupied native display observation`.
+
+`native gate auto-backgrounded` rejects the matching own session/gate/nonce/tool
+result even after AD returns to waiting. Ordinary results still fail with
+`native gate already has a tool result`, and foreign results cannot prove
+this diagnosis or custody.
 
 Test 105 admits one native seed before the tested head, observes real pending
 tool/native intake evidence and stable AD session around admission, releases
 only the seed, and requires Final without the head's own legacy user receipt
 while its native turn remains working. It carries Test 42's existing display
 fixture settings `idle_screen_timeout_seconds=2` and
-`needs_intelligence_timeout_seconds=30` before `real_prepare`; Test 106 retains
-defaults and has no idle_screen requirement. The pending tool, not display,
-supplies the turn barrier; no product timer changes, and current mode keeps the 60+60-second seed allocation above.
+`needs_intelligence_timeout_seconds=30` before `real_prepare`.
+
+At `before`, current mode requires `idle_screen_availability: "available"`
+and `confirmations.displayed_state` with `status: "confirmed"`, `source: "pane"`
+and a valid UTC-millisecond `checked_at` at or after seed-gate entry. It saves
+`display: { value, checked_at }`, reporting `none`, `idle_screen` or
+`needs_intelligence` (absent `displayed_state` becomes `none`).
+
+At `held`, availability and confirmation are required again, with `checked_at`
+at or after the saved `before` display timestamp and the same value; literal
+`idle_screen` proof stays with the Test 42/43 stubs. Test 106 retains defaults
+and has no display-observation requirement. The pending tool supplies the
+custody barrier; product timers and the 60+60-second seed allocation above
+remain unchanged.
 
 At Final, Test 105 also requires another actual pending native tool call while
 AD remains working, then releases that head tool and checks exact native intake
@@ -2965,42 +2979,43 @@ Rows contain persona index/key, ordinal, phase, kind, matches and store
 `yes/no/unknown`; zero matches add compact/reminder accepted and
 sent/delivered/reply-reminder counts, never message text.
 
-Non-pass retention keeps
-`${TEST_NAME}.sh.sr8-${CASE_KIND}-${key}.queue.jsonl` and
-`${TEST_NAME}.sh.sr8-${CASE_KIND}-first-server.jsonl` in `/test-results` beside
-measurement evidence, using only the measured server's first-process byte
-prefix. The raw-evidence token gate must pass before reduction and the reduced
-JSONL token gate before copying; success retains none. Queue and server field/
-event allowlists, regular-file/exclusive creation and deterministic
+The SR-8 item matcher counts a full accepted channel/ts match or an accepted
+`compact: "key"` row with the item's exact `key.chat_id`/`key.ts`, a nonnegative
+safe-integer seq and finite timestamps with `delivered_at >= received_at`.
+CSCB compacts a delivered item into its documented duplicate-suppression form.
+
+Exactly one match is required across full and compact records, and a store
+row is still required by seq; allocations and reminders never count. The
+withheld and dropped checks use the same matcher, making forbidden-acceptance
+checks stricter.
+
+Non-pass retention copies reduced queues into the next free
+`${TEST_NAME}.sh.sr8-failure-<n>.jsonl` slot in `/test-results`, `n` from 1
+through 64, beside measurement evidence; success retains none. Existing files,
+directories and links occupy slots, and exclusive creation prevents overwrite.
+Each copy prints one fixed manifest line; exhaustion prints its fixed line
+once and stops copying:
+
+```text
+recorded: sr8 diag diagnostic=failure-copy slot=<n> case=<kind> content=queue key=<key>
+recorded: sr8 diag diagnostic=failure-copy-exhausted
+```
+
+`results-ownership` accepts only numbered regular queue files for assigned
+burst-driver scripts, alongside their separate 64 measurement slots.
+The raw-evidence token gate must pass before reduction and the reduced JSONL
+token gate before copying.
+
+Queue reduction keeps only allowlisted non-content fields, with `compact`
+limited to `key` or `allocation`. An accepted compact-key row retains nested
+`key.chat_id`/`key.ts` together only for exactly one matching same-persona
+channel/ts triple in the existing fault plan; unavailable, malformed,
+foreign-keyed, empty, duplicate or mismatched plans omit the pair.
+
+The queue field allowlist, plan input and deterministic
 `ci-timing-regressions.test.ts` controls are in
-[Membership fixtures and evidence](../docs/testing-guide.md#membership-fixtures-and-evidence);
-this adds diagnosis only and does not resolve the unmatched acceptance or
-change verdicts, samples or limits.
-
-Every physical first-server line needs a valid `[ISO] [slack]` or
-`[ISO] [registry]` prefix. A possible continuation or ambiguous CWD record
-stops the rest of that first-process region, with no resumption, and prints
-`recorded: sr8 diag diagnostic=first-log-truncated`.
-
-Retain `persona` only from the case's generated keys. On
-`message-received`/`message-delivered` only, decode complete `chat_id` and `ts`
-JSON tokens and keep `channel`/`ts` together only when they match exactly one
-existing fault-plan item for that persona; otherwise omit both. Cases without
-a fault plan (undurable) never retain them; duplicate/non-plan pairings also
-supply no identifiers.
-
-The freeze command receives the existing `fault-plan.json` path and case
-keys; the plan is generated before the measured stop. Free-form delivery
-error/info, compaction-cause, retry, shutdown and outage tails keep only event
-and time; registry-tagged allowed headers do too, while `delivery-launch-*`
-records are omitted.
-
-A fully framed forgery using only plan values may keep those permitted
-values, never text. Controls cover continuation/CWD truncation, generated
-personas and unique planned identifier pairs; field/event allowlists, token
-gates and verdicts remain unchanged. This is evidence for the
-received/delivered-before-snapshot question, not a resolution of unmatched
-acceptance.
+[Membership fixtures and evidence](../docs/testing-guide.md#membership-fixtures-and-evidence).
+Retention supplies diagnosis and changes no verdicts, samples or limits.
 
 `tests/test-helpers/shared-channel-upgrade.ts` provides `writeUpgradeFixtures`, `materializeUpgradeCase` and `runUpgradeCaseCommand`; `bun tests/test-helpers/shared-channel-upgrade.ts write` regenerates the committed fixture tree and manifest. Each case has `reference-0.18.0/`, `new-baseline/` and `pending-edits/`; manifest.json records variants, expected load/refusal, target paths, modes, times, identity/channel dispositions and pending edits.
 

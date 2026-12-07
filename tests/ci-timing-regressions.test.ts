@@ -9,9 +9,7 @@ import ts from 'typescript'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { TEST_MEASUREMENTS_KEY, TEST_MEASUREMENT_TIMINGS_KEY, CHANNEL_ID_RE, parsePersonaConfigBytes, DEFAULT_AGENT_DIRECTOR_POLL_INTERVAL_MS } from '../src/config.ts'
 import { decideDelivery } from '../src/delivery-decision.ts'
-import { buildDeliveryDispatchLine, buildDeliveryDiagnostic, deliveryIdentity } from '../src/delivery-notices.ts'
-import { renderPersonaRef } from '../src/persona-identity.ts'
-import { unavailableRetryArmedLine } from '../src/unavailable-retry.ts'
+import { buildDeliveryDispatchLine } from '../src/delivery-notices.ts'
 import { createPersonaEventRouter } from '../src/persona-event-router.ts'
 import { RELOAD_NOOP } from '../src/reload-apply.ts'
 import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, APP_TOKEN_PREFIX } from './test-helpers/credentials.ts'
@@ -40,7 +38,7 @@ import { serializeTestMeasurement, ackTimingMeasurement, durableAppendMeasuremen
 import { QUEUE_COMPACT_INTERVAL_MS, parseQueueRecord, type AcceptedRecord } from '../src/delivery-queue.ts'
 import { THREAD_REPLY_HOLD_MS, DELIVERY_MAX_AD_CALLS_PER_S } from '../src/delivery-constants.ts'
 import { NAME_LOOKUP_TIMEOUT_MS } from '../src/tag-wrapper.ts'
-import { buildThreadMemoryChangedWhileStoppedLine, buildThreadMemoryCompactionFailedLine, buildThreadMemoryCompactionRecoveredLine } from '../src/thread-memory-reports.ts'
+import { buildThreadMemoryChangedWhileStoppedLine } from '../src/thread-memory-reports.ts'
 import { THREAD_MEMORY_CHANGED_WHILE_STOPPED, THREAD_MEMORY_JOINS_LOST, UNCLAIMED_CHANNEL, fungibleUnclaimedChannelCause, formatPersonaDiagnostic } from '../src/persona-diagnostics.ts'
 import { MEMBERSHIP_REQUEST_TIMEOUT_MS, MEMBERSHIP_ATTEMPT_TIMEOUT_MS, MEMBERSHIP_RETRY_MAX_MS, MEMBERSHIP_PAGE_LIMIT, membershipRetryDelay } from '../src/channel-membership-retry.ts'
 import { startSlackStub, type StubAnswers } from './integration/fixtures/slack-stub-server.ts'
@@ -143,7 +141,7 @@ test('SR8 unmatched diagnostics distinguish zero/two matches, store evidence and
   expect(source).toContain('unmatchedItemRows(rows, plan.items.map(')
 })
 
-test('SR8 reduced queue and first-process files copy only allowed fields and stop at the first process boundary', () => {
+test('SR8 reduced queue copies only allowed non-content fields', () => {
   const root = mkdtempSync(join(process.env.HOME!, 'sr8-retention-fields-'))
   try {
     const secret = 'private body', queue = { v: 1, kind: 'accepted', seq: 9, compact: 'key', reminder_for: 8,
@@ -156,138 +154,9 @@ test('SR8 reduced queue and first-process files copy only allowed fields and sto
     expect(Object.keys(reduced).sort()).toEqual(['v', 'kind', 'seq', 'compact', 'reminder_for', 'channel', 'ts', 'source', 'hold', 'at', 'received_at', 'delivered_at', 'attempt'].sort())
     expect(reduced.hold).toEqual({ on: 'post', state: 'held' })
     expect(JSON.stringify(reduced)).not.toContain(secret); assertNoLeak(reduced)
-    const first = '[2030-01-01T00:00:00.000Z] ' + buildDeliveryDiagnostic('message-received', renderPersonaRef('alpha'),
-      deliveryIdentity({ source: 'slack', channel: 'C12345', ts: '1000.000001', user: secret })) + '\n'
-      + `[2030-01-01T00:00:00.000Z] [slack] unlisted persona=alpha text=${secret}\n[2030-01-01T00:00:00.000Z] [slack] Shutting down: ${secret}\n`
-    writeFileSync(join(root, 'server.log'), first + '[slack] message-delivered persona=beta seq=99\n')
-    const planFile = join(root, 'fault-plan.json')
-    writeFileSync(planFile, JSON.stringify({ plan: { keys: ['alpha', 'beta'], items: [{ key: 'alpha', channel: 'C12345', ts: '1000.000001', text: secret }] } }))
-    sr8Evidence.freezeFailureLog(join(root, 'server.log'), Buffer.byteLength(first), join(out, 'first-server.jsonl'), ['alpha', 'beta'], planFile)
-    const log = readFileSync(join(out, 'first-server.jsonl'), 'utf8'), events = log.trim().split('\n').map(line => JSON.parse(line))
-    expect(events).toEqual([{ event: 'message-received', at: '2030-01-01T00:00:00.000Z', persona: 'alpha', channel: 'C12345', ts: '1000.000001' }, { event: 'Shutting down', at: '2030-01-01T00:00:00.000Z' }])
-    expect(log).not.toContain(secret); expect(log).not.toContain('beta'); expect(log).not.toContain('text'); assertNoLeak(log)
     expect(sr8Evidence.reducedQueueRow({ kind: secret, source: secret, hold: { on: secret, state: secret }, channel: secret, ts: secret })).toEqual({})
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
-
-test.each([
-  // TR18-1's two reproduced inputs, verbatim.
-  '[slack] message-received text="persona=privatefragment seq=73 attempt=9 body"',
-  '[slack] unlisted: error body [slack] message-received persona=privatefragment seq=73',
-  '[registry] unlisted: "[slack] message-delivered persona=privatefragment seq=73 attempt=9"',
-  'error body [slack] message-received persona=privatefragment seq=73 attempt=9',
-])('SR8 first-server reduction excludes embedded events/body metadata: %s', input => {
-  for (const prefix of ['', '[2030-01-01T00:00:00.000Z] ']) {
-    const diagnostics: string[] = []
-    const reduced = sr8Evidence.reducedFirstServerLog(prefix + input + '\n', ['alpha', 'beta'], line => diagnostics.push(line))
-    expect(reduced).toBe(prefix && input.startsWith('[slack] message-received text=')
-      ? '{"event":"message-received","at":"2030-01-01T00:00:00.000Z"}\n' : '')
-    expect(diagnostics).toEqual(!prefix || input.startsWith('error body') ? ['recorded: sr8 diag diagnostic=first-log-truncated'] : [])
-    expect(reduced).not.toContain('privatefragment'); expect(reduced).not.toContain('seq'); expect(reduced).not.toContain('attempt')
-    assertNoLeak({ reduced, diagnostics })
-  }
-})
-
-test('SR8 first-server reduction uses real event metadata prefixes and ignores quoted values and error tails', () => {
-  const body = 'persona=privatefragment seq=73 attempt=9 at=999 received_at=88 delivered_at=99'
-  const ref = renderPersonaRef('quoted \\" (key=privatefragment) ' + body, 'alpha')
-  const identity = deliveryIdentity({ source: 'slack', channel: 'C12345', ts: '1000.000001', user: body })
-  const cases: Array<[string, Record<string, unknown>]> = [
-    // delivery-notices.ts:140/316 -> persona-diagnostics.ts:277-283.
-    [buildDeliveryDiagnostic('message-received', ref, identity), { event: 'message-received', persona: 'alpha' }],
-    [buildDeliveryDiagnostic('message-delivered', ref, identity, 'at=123 wait_ms=4'), { event: 'message-delivered', persona: 'alpha', at: 123 }],
-    // server.ts:4056-4057: the colon starts arbitrary message/error text.
-    [`[slack] delivery persona=alpha: ${body}`, { event: 'delivery' }],
-    // thread-memory-reports.ts:131-135: path and cause are untrusted tails.
-    [buildThreadMemoryCompactionFailedLine('alpha', '/tmp/' + body, 'journal-rewrite', new Error(body)), { event: 'thread-memory-compaction-failed' }],
-    [buildThreadMemoryCompactionRecoveredLine('alpha', '/tmp/' + body), { event: 'thread-memory-compaction-recovered' }],
-    // server.ts:1165, :909, :905, :995 and :4453; no server entrypoint runs.
-    [`[slack] Session connected: persona ${ref} cwd="/tmp/${body}"`, { event: 'Session connected', persona: 'alpha' }],
-    [`[slack] Session disconnected: persona ${ref} cwd="/tmp/${body}"`, { event: 'Session disconnected', persona: 'alpha' }],
-    [`[slack] Session disconnected (SSE abort): persona ${ref} has its tmux-unavailable outage raised ${body}`, { event: 'Session disconnected' }],
-    ['[slack] Session disconnected: persona=alpha is not an applied persona', { event: 'Session disconnected', persona: 'alpha' }],
-    ['[slack] Session disconnected: pending (not yet matched to a persona)', { event: 'Session disconnected' }],
-    [`[slack] Session connected with CWD "/tmp/${body}" — no matching persona`, { event: 'Session connected' }],
-    // server.ts:1636; unavailable-retry.ts:809-823.
-    [`[slack] Shutting down: ${body}`, { event: 'Shutting down' }],
-    [unavailableRetryArmedLine('alpha', true, body, 1000), { event: 'unavailable-retry' }],
-  ]
-  for (const [input, expected] of cases) {
-    for (const prefix of ['[2030-01-01T00:00:00.000Z] ', '[2030-01-01T00:00:00.001Z] ']) {
-      const diagnostics: string[] = []
-      const reduced = sr8Evidence.reducedFirstServerLog(prefix + input + '\n', ['alpha', 'beta'], line => diagnostics.push(line))
-      expect(JSON.parse(reduced)).toEqual({ at: prefix.slice(1, -2), ...expected })
-      expect(diagnostics).toEqual([])
-      expect(reduced).not.toContain('privatefragment'); expect(reduced).not.toContain('seq'); expect(reduced).not.toContain('attempt')
-      assertNoLeak(reduced)
-    }
-  }
-  // These legacy allowlist slots have no current src emitter/metadata contract.
-  // A fixed event name is safe; an unproved dynamic suffix could be body text.
-  for (const tag of ['slack', 'registry']) {
-    expect(sr8Evidence.reducedFirstServerLog(`[2030-01-01T00:00:00.000Z] [${tag}] compaction: ${body}\n`, ['alpha', 'beta'], () => {}))
-      .toBe(JSON.stringify({ event: 'compaction', at: '2030-01-01T00:00:00.000Z' }) + '\n')
-    for (const event of ['delivery-launch-started', 'delivery-launch-privatefragment'])
-      expect(sr8Evidence.reducedFirstServerLog(`[2030-01-01T00:00:00.000Z] [${tag}] ${event}: ${body}\n`, ['alpha', 'beta'], () => {})).toBe('')
-  }
-  for (const input of ['[2030-02-30T00:00:00.000Z] [slack] Shutting down: reason',
-    'prefix [2030-01-01T00:00:00.000Z] [slack] Shutting down: reason',
-    '[2030-01-01T00:00:00.000Z] [slack] Session connected: persona key=privatefragment cwd="/tmp"']) {
-    const diagnostics: string[] = []
-    expect(sr8Evidence.reducedFirstServerLog(input + '\n', ['alpha', 'beta'], line => diagnostics.push(line))).toBe('')
-    expect(diagnostics).toEqual(['recorded: sr8 diag diagnostic=first-log-truncated'])
-  }
-})
-
-test.each([false, true])('SR8 first-server reduction stops at a multiline CWD, forged timestamp=%s', timestamp => {
-  const cwd = '/tmp/\n' + (timestamp ? '[2030-01-01T00:00:00.001Z] ' : '')
-    + '[slack] delivery persona=privatefragment: path-tail'
-  const input = '[2030-01-01T00:00:00.000Z] [slack] Session connected: persona '
-    + renderPersonaRef('alpha', 'alpha') + ' cwd="' + cwd + '"\n'
-    + '[2030-01-01T00:00:00.002Z] [slack] Shutting down: after the ambiguous record\n'
-  const diagnostics: string[] = []
-  const reduced = sr8Evidence.reducedFirstServerLog(input, ['alpha', 'beta'], line => diagnostics.push(line))
-  expect(reduced).toBe(''); expect(reduced).not.toContain('privatefragment')
-  expect(diagnostics).toEqual(['recorded: sr8 diag diagnostic=first-log-truncated'])
-  assertNoLeak({ reduced, diagnostics })
-})
-
-test('SR8 first-server reduction limits forged records after error tails to generated plan values', () => {
-  const stamp = '[2030-01-01T00:00:00.000Z] '
-  for (const kind of ['message-received', 'message-delivered'] as const) for (const [key, channel, ts] of [
-    ['privatefragment', 'C12345', '1000.000001'], ['alpha', 'CPRIVATE', '1000.000001'],
-    ['alpha', 'C12345', '777.000001'], ['alpha', 'C12345', '1000.000001'],
-  ] as const) {
-    const identity = deliveryIdentity({ source: 'slack', channel, ts, user: 'privatefragment body text' })
-    const forged = buildDeliveryDiagnostic(kind, renderPersonaRef(key, key), identity, kind === 'message-delivered' ? 'at=123 wait_ms=4' : '')
-    const input = stamp + '[slack] delivery persona=alpha: error tail\n' + stamp + forged + '\n'
-    const diagnostics: string[] = []
-    const reduced = sr8Evidence.reducedFirstServerLog(input, ['alpha', 'beta'], line => diagnostics.push(line))
-    const rows = reduced.trim().split('\n').map(line => JSON.parse(line))
-    expect(rows).toEqual([{ event: 'delivery', at: '2030-01-01T00:00:00.000Z' }, {
-      event: kind, at: kind === 'message-delivered' ? 123 : '2030-01-01T00:00:00.000Z', ...(key === 'alpha' ? { persona: 'alpha' } : {}),
-    }])
-    for (const field of ['privatefragment', 'CPRIVATE', '777.000001', 'body text', 'channel', 'ts', 'seq', 'attempt']) expect(reduced).not.toContain(field)
-    expect(diagnostics).toEqual([]); assertNoLeak({ reduced, diagnostics })
-    const noPlan = sr8Evidence.reducedFirstServerLog(input, [], () => {})
-    expect(noPlan).not.toContain('persona')
-  }
-})
-
-test.each(['unframed', 'inner-quote', 'after-closing-quote', 'unmatched-cwd'])(
-  'SR8 first-server reduction never resumes after a possible continuation: %s', mode => {
-    const stamp = '[2030-01-01T00:00:00.000Z] '
-    const first = stamp + '[slack] Shutting down: before\n'
-    const ref = renderPersonaRef('alpha', 'alpha')
-    const invalid = mode === 'unframed' ? 'unframed body line\n' : stamp + (mode === 'unmatched-cwd'
-      ? '[slack] Session connected with CWD "/tmp/\n'
-      : '[slack] Session disconnected: persona ' + ref + (mode === 'inner-quote' ? ' cwd="/tmp/"inner"\n' : ' cwd="/tmp/" extra\n'))
-    const input = first + invalid + stamp + '[slack] Session connected: persona ' + ref + ' cwd="/tmp"\n'
-    const diagnostics: string[] = []
-    expect(sr8Evidence.reducedFirstServerLog(input, ['alpha', 'beta'], line => diagnostics.push(line)))
-      .toBe('{"event":"Shutting down","at":"2030-01-01T00:00:00.000Z"}\n')
-    expect(diagnostics).toEqual(['recorded: sr8 diag diagnostic=first-log-truncated'])
-  })
 
 test.each(['pass', 'non-pass', 'raw-token', 'reduced-token'])(
   'SR8 failure retention runs only after both token gates: %s', mode => {
@@ -300,7 +169,6 @@ test.each(['pass', 'non-pass', 'raw-token', 'reduced-token'])(
       'count_token_like() { printf "check:%s\\n" "$*" >> "$HOME/trace"; case "$*" in',
       `  *retained*) printf '${mode === 'reduced-token' ? 1 : 0}';; *) printf '${mode === 'raw-token' ? 1 : 0}';; esac; }`,
       'bun() { printf "reduce\\n" >> "$HOME/trace"; mkdir -p "$OUT/retained"; printf "{}\\n" > "$OUT/retained/alpha.queue.jsonl"; printf "{}\\n" > "$OUT/retained/beta.queue.jsonl"; }',
-      'printf "{}\\n" > "$OUT/first-server.jsonl"',
       `membership_retain_failure_evidence ${mode === 'pass' ? 0 : 1}`,
     ].join('\n'), {}, root => {
       const trace = existsSync(join(root, 'trace')) ? readFileSync(join(root, 'trace'), 'utf8').trim().split('\n') : []
@@ -311,88 +179,73 @@ test.each(['pass', 'non-pass', 'raw-token', 'reduced-token'])(
         else { expect(trace[1]).toBe('reduce'); expect(trace[2]).toContain('/retained/') }
       }
       expect(readdirSync(join(root, 'results')).sort()).toEqual(mode === 'non-pass' ? [
-        'test-45.sh.sr8-first-hang-alpha.queue.jsonl', 'test-45.sh.sr8-first-hang-beta.queue.jsonl', 'test-45.sh.sr8-first-hang-first-server.jsonl',
+        'test-45.sh.sr8-failure-1.jsonl', 'test-45.sh.sr8-failure-2.jsonl',
       ] : [])
     })
     expect(result.status).toBe(['raw-token', 'reduced-token'].includes(mode) ? 1 : 0)
-    expect(result.stdout).toBe(''); expect(result.stderr).toBe('')
+    expect(result.stdout).toBe(mode === 'non-pass' ? 'recorded: sr8 diag diagnostic=failure-copy slot=1 case=first-hang content=queue key=alpha\nrecorded: sr8 diag diagnostic=failure-copy slot=2 case=first-hang content=queue key=beta\n' : ''); expect(result.stderr).toBe('')
     expect(load).toContain('on_failure membership_retain_failure_evidence')
     expect(load).toContain("membership_evidence_token_check || fail 'credential-like output in evidence'")
-    const capture = load.indexOf('        FIRST_STOP_LOG_END=')
-    expect(capture).toBeGreaterThan(load.indexOf('        reopen_ad_rows after-stop'))
-    expect(capture).toBeLessThan(load.indexOf('        REOPEN_LOG='))
   })
-test('SR8 first-server freeze receives the current plan and generated keys through the actual shell call', () => {
-  const load = source('lib/membership-load.sh')
-  const capture = block(load, '        FIRST_STOP_LOG_END=', '        for key in "${KEYS[@]}"; do snapshot')
-  const result = shell([
-    'E=fixture ROOT="$HOME" OUT="$HOME" KEYS=(alpha beta)',
-    'byte_mark() { printf 123; }',
-    'bun() { printf "%s\\n" "$@" > "$HOME/args"; }', capture,
+test.each(['exact', 'missing', 'empty', 'duplicate', 'malformed', 'foreign-keys', 'wrong-persona', 'wrong-chat', 'wrong-ts'])
+('SR8 reduced compact identity requires a unique same-persona plan pair: %s', mode => {
+  const root = mkdtempSync(join(process.env.HOME!, 'sr8-compact-plan-'))
+  try {
+    const item = { key: mode === 'wrong-persona' ? 'beta' : 'alpha', channel: 'C12345', ts: '1000.000001' }
+    const key = { chat_id: mode === 'wrong-chat' ? 'CPRIVATE' : item.channel, ts: mode === 'wrong-ts' ? '777.000001' : item.ts, edited_ts: 'private body' }
+    const row = { kind: 'accepted', compact: 'key', seq: 1, key, text: 'private body', received_at: 1796622312653, delivered_at: 1796622313755 }
+    writeFileSync(join(root, 'alpha.queue.jsonl'), jsonl([row, { ...row, compact: 'allocation' }, { ...row, compact: 'reaction-key' }, { ...row, kind: 'sent' }]))
+    const planFile = join(root, 'fault-plan.json')
+    if (mode !== 'missing') writeFileSync(planFile, mode === 'malformed' ? '{' : JSON.stringify({ plan: {
+      keys: mode === 'foreign-keys' ? ['foreign'] : ['alpha'], items: mode === 'empty' ? [] : mode === 'duplicate' ? [item, item] : [item],
+    } }))
+    sr8Evidence.reduceFailureQueues(root, join(root, 'out'), ['alpha'], planFile)
+    const rows = readFileSync(join(root, 'out/alpha.queue.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    expect(rows[0]).toEqual({ kind: 'accepted', compact: 'key', seq: 1, received_at: row.received_at, delivered_at: row.delivered_at,
+      ...(mode === 'exact' ? { key: { chat_id: item.channel, ts: item.ts } } : {}) })
+    expect(rows.slice(1).every(row => row.key === undefined)).toBe(true)
+    expect(rows[1].compact).toBe('allocation'); expect(rows[2].compact).toBeUndefined()
+    expect(JSON.stringify(rows)).not.toContain('private body'); expect(JSON.stringify(rows)).not.toContain('CPRIVATE')
+    assertNoLeak(rows)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test.each(['two-cases', 'last-slot', 'exhausted', 'bad-case', 'bad-key'])
+('SR8 actual failure-copy slots stay owned, free and bounded: %s', mode => {
+  const load = source('lib/membership-load.sh'), script = 'test-45-fmk-membership-load-burst.sh'
+  const run = shell([
+    declaration(load, 'membership_evidence_token_check'), declaration(load, 'membership_retain_failure_evidence'),
+    'OUT="$HOME/evidence" ROOT="$HOME" SCENARIO_SLACK_RECORD="$HOME/slack"',
+    `MEMBERSHIP_RESULTS_DIR="$HOME/results/shard-1" TEST_NAME=${script.slice(0, -3)} CASE_KIND=${mode === 'bad-case' ? 'foreign' : 'first-hang'} KEYS=(${mode === 'bad-key' ? '../foreign' : 'alpha beta'}) E=fixture`,
+    'mkdir -p "$OUT" "$MEMBERSHIP_RESULTS_DIR"',
+    'count_token_like() { printf 0; }',
+    'bun() { [[ "$*" == "fixture reduce-failure-queues $OUT $OUT/retained $OUT/fault-plan.json alpha beta" ]] || return 1; mkdir -p "$OUT/retained"; printf "alpha\\n" > "$OUT/retained/alpha.queue.jsonl"; printf "beta\\n" > "$OUT/retained/beta.queue.jsonl"; }',
+    ...(['last-slot', 'exhausted'].includes(mode) ? [`for ((n=1; n<=${mode === 'last-slot' ? 63 : 64}; n++)); do printf "prior\\n" > "$MEMBERSHIP_RESULTS_DIR/$TEST_NAME.sh.sr8-failure-$n.jsonl"; done`] : []),
+    'membership_retain_failure_evidence 1',
+    ...(mode === 'two-cases' ? ['CASE_KIND=later-hang', 'membership_retain_failure_evidence 1'] : []),
   ].join('\n'), {}, root => {
-    expect(readFileSync(join(root, 'args'), 'utf8').trim().split('\n')).toEqual([
-      'fixture', 'freeze-failure-log', root + '/server.log', '123', root + '/first-server.jsonl', root + '/fault-plan.json', 'alpha', 'beta',
-    ])
+    const runDir = join(root, 'results'), shard = join(runDir, 'shard-1'), files = readdirSync(shard)
+    const inputs: IntegrityInputs = { runDir, expectedScripts: [script], assignment: [{ shard: 1, assigned: [script], expectedSeconds: 1, limitMinutes: 1 }],
+      shards: [], pinnedImageId: null, packageSha256: null, tarballPath: null, faults: [], firingRecords: [],
+      runState: { shardsScheduled: true, imageBuildFailed: false, stopTime: null } }
+    expect(checkResultsOwnership(inputs, readIntegrityEvidence(runDir, [1]))).toEqual([])
+    expect(files.length).toBe(['bad-case', 'bad-key'].includes(mode) ? 0 : mode === 'two-cases' ? 4 : 64)
+    for (let n = 1; n <= (mode === 'last-slot' ? 63 : mode === 'exhausted' ? 64 : 0); n++)
+      expect(readFileSync(join(shard, `${script}.sr8-failure-${n}.jsonl`), 'utf8')).toBe('prior\n')
+    if (mode === 'two-cases') for (let n = 1; n <= 4; n++)
+      expect(readFileSync(join(shard, `${script}.sr8-failure-${n}.jsonl`), 'utf8')).toBe(n % 2 ? 'alpha\n' : 'beta\n')
+    if (mode === 'last-slot') expect(readFileSync(join(shard, `${script}.sr8-failure-64.jsonl`), 'utf8')).toBe('alpha\n')
   })
-  expect(result.status).toBe(0); expect(result.stdout).toBe(''); expect(result.stderr).toBe('')
-  expect(load.indexOf('        bun "${E}" fault-plan ')).toBeLessThan(load.indexOf('        FIRST_STOP_LOG_END='))
+  expect(run.status).toBe(['bad-case', 'bad-key'].includes(mode) ? 1 : 0); expect(run.stderr).toBe('')
+  const lines = run.stdout.trim().split('\n').filter(Boolean)
+  if (['last-slot', 'exhausted'].includes(mode)) {
+    expect(lines.filter(line => line === 'recorded: sr8 diag diagnostic=failure-copy-exhausted')).toHaveLength(1)
+    expect(lines).toHaveLength(mode === 'last-slot' ? 2 : 1)
+  } else if (mode === 'two-cases') {
+    expect(lines).toEqual([1, 2, 3, 4].map(n => `recorded: sr8 diag diagnostic=failure-copy slot=${n} case=${n <= 2 ? 'first' : 'later'}-hang content=queue key=${n % 2 ? 'alpha' : 'beta'}`))
+  } else expect(lines).toEqual([])
 })
 
-test.each(['message-received', 'message-delivered'] as const)('SR8 first-server planned identity keeps an intact %s pair', kind => {
-  const items = [{ key: 'alpha', channel: 'C12345', ts: '1000.000001' }]
-  const input = '[2030-01-01T00:00:00.000Z] ' + buildDeliveryDiagnostic(kind, renderPersonaRef('alpha', 'alpha'),
-    deliveryIdentity({ source: 'slack', channel: items[0]!.channel, ts: items[0]!.ts, user: 'inert' }),
-    kind === 'message-delivered' ? 'at=123 wait_ms=4' : '') + '\n'
-  const diagnostics: string[] = []
-  const reduced = sr8Evidence.reducedFirstServerLog(input, ['alpha', 'beta'], line => diagnostics.push(line), items)
-  expect(JSON.parse(reduced)).toEqual({ event: kind, at: kind === 'message-delivered' ? 123 : '2030-01-01T00:00:00.000Z',
-    persona: 'alpha', channel: 'C12345', ts: '1000.000001' })
-  expect(diagnostics).toEqual([]); assertNoLeak({ reduced, diagnostics })
-})
-
-test.each(['channel', 'ts', 'wrong-persona', 'duplicate', 'missing', 'empty', 'escaped-newline', 'escaped-quote', 'sender-token'])(
-  'SR8 first-server planned identity omits both identifiers on %s', mode => {
-    let items: Array<{ key: string; channel: string; ts: string }> | undefined = [{ key: 'alpha', channel: 'C12345', ts: '1000.000001' }]
-    if (mode === 'wrong-persona') items[0]!.key = 'beta'
-    if (mode === 'duplicate') items.push({ ...items[0]! })
-    if (mode === 'missing') items = undefined
-    if (mode === 'empty') items = []
-    const forged = mode === 'escaped-newline' ? '\n[2030-01-01T00:00:00.001Z] [slack] delivery persona=privatefragment: body'
-      : '\\" persona=privatefragment seq=73 body'
-    for (const field of ['channel', 'ts']) {
-      const channel = mode === 'channel' ? 'CPRIVATE' : mode.startsWith('escaped-') && field === 'channel' ? 'C12345' + forged : 'C12345'
-      const ts = mode === 'ts' ? '777.000001' : mode.startsWith('escaped-') && field === 'ts' ? '1000.000001' + forged : '1000.000001'
-      // A whole JSON token keeps escaped LF/quotes on one physical log line.
-      const source = mode === 'sender-token' ? 'source=interject sender=' : 'source=slack chat_id='
-      const input = '[2030-01-01T00:00:00.000Z] [slack] message-received: persona=' + renderPersonaRef('alpha', 'alpha')
-        + ' ' + source + JSON.stringify(channel) + ' ts=' + JSON.stringify(ts) + ' sender_id="inert"\n'
-      expect(input.split('\n')).toHaveLength(2)
-      const diagnostics: string[] = []
-      const reduced = sr8Evidence.reducedFirstServerLog(input, ['alpha', 'beta'], line => diagnostics.push(line), items)
-      expect(JSON.parse(reduced)).toEqual({ event: 'message-received', at: '2030-01-01T00:00:00.000Z', persona: 'alpha' })
-      expect(reduced).not.toContain('privatefragment'); expect(reduced).not.toContain('CPRIVATE'); expect(reduced).not.toContain('777.000001')
-      expect(diagnostics).toEqual([]); assertNoLeak({ reduced, diagnostics })
-    }
-  })
-
-test.each(['missing', 'empty', 'duplicate', 'malformed', 'foreign-keys'])(
-  'SR8 first-server freeze loads no ambiguous or unavailable planned pair: %s', mode => {
-    const root = mkdtempSync(join(process.env.HOME!, 'sr8-first-log-plan-'))
-    try {
-      const input = '[2030-01-01T00:00:00.000Z] ' + buildDeliveryDiagnostic('message-received', renderPersonaRef('alpha', 'alpha'),
-        deliveryIdentity({ source: 'slack', channel: 'C12345', ts: '1000.000001', user: 'inert' })) + '\n'
-      const planFile = join(root, 'fault-plan.json'), source = join(root, 'server.log'), destination = join(root, 'first-server.jsonl')
-      const item = { key: 'alpha', channel: 'C12345', ts: '1000.000001' }
-      if (mode !== 'missing') writeFileSync(planFile, mode === 'malformed' ? '{' : JSON.stringify({ plan: {
-        keys: mode === 'foreign-keys' ? ['foreign'] : ['alpha', 'beta'], items: mode === 'empty' ? [] : mode === 'duplicate' ? [item, item] : [item],
-      } }))
-      writeFileSync(source, input)
-      sr8Evidence.freezeFailureLog(source, Buffer.byteLength(input), destination, ['alpha', 'beta'], planFile)
-      const reduced = readFileSync(destination, 'utf8')
-      expect(JSON.parse(reduced)).toEqual({ event: 'message-received', at: '2030-01-01T00:00:00.000Z', persona: 'alpha' })
-      assertNoLeak(reduced)
-    } finally { rmSync(root, { recursive: true, force: true }) }
-  })
 /** A measurement line exactly as the server's recorder serializes it. */
 const serverLine = (entry: TestMeasurement, at: number) => serializeTestMeasurement({ ...entry, v: 1, at_mono_ms: at } as TestMeasurementRecord)
 /** A completed Thread Memory compaction as the server writes it; `at_mono_ms` is its end. */
@@ -1984,7 +1837,7 @@ describe('SR-8 additional cases (synthetic evidence only)', () => {
       .toEqual({ status: 0, stdout: 'recorded: sr8 seal verdict=pass\nafter\n', stderr: '' })
     // Every verdict command goes through it; setup and observation commands do not.
     const direct = [...load.matchAll(/bun "\$\{E\}" ([a-z-]+)/g)].map(m => m[1]).sort()
-    expect([...new Set(direct)]).toEqual(['bodies', 'burst', 'conditions', 'config', 'cpu-mark', 'diag-ack', 'envelope-times', 'fault-burst', 'fault-ids', 'fault-plan', 'fault-recover', 'freeze-failure-log', 'held-resolved', 'member-cpu', 'plan', 'reduce-failure-queues', 'seed'])
+    expect([...new Set(direct)]).toEqual(['bodies', 'burst', 'conditions', 'config', 'cpu-mark', 'diag-ack', 'envelope-times', 'fault-burst', 'fault-ids', 'fault-plan', 'fault-recover', 'held-resolved', 'member-cpu', 'plan', 'reduce-failure-queues', 'seed'])
   })
   test('test-45/48 reopen observer prints AD rows, lifecycle, stub hook and MCP session fields only on a reopen failure', () => {
     const load = source('lib/membership-load.sh'), safe = load.match(/^REOPEN_SAFE='[\s\S]*?;'$/m)![0]
@@ -4090,6 +3943,46 @@ describe('SR-8 fault-aware composition and hold overlap (synthetic only)', () =>
     return e
   }
   const run = (e: FaultLoadEvidence) => faultLoadVerdicts(e, counts, THREAD_REPLY_HOLD_MS, percentile)
+  const compactKey = (item: FaultPlan['items'][number]) => ({ kind: 'accepted', compact: 'key', seq: item.ordinal + 1,
+    key: { chat_id: item.channel, ts: item.ts }, received_at: 1796622312653, delivered_at: 1796622313755 })
+  test.each(['compact', 'missing-store', 'duplicate', 'allocation', 'other-compact', 'wrong-chat', 'wrong-ts', 'reversed',
+    'missing-received', 'missing-delivered', 'nonfinite', 'unsafe-seq', 'negative-seq', 'reminder'])
+  ('SR8 compact-key accounting and seq-bound store verdicts: %s', mode => {
+    const e = composed(), item = e.plan.items[0]!, queue = e.queues[item.key]!, full = queue.find(r => r.seq === 1)!
+    const compact: any = compactKey(item)
+    expect([item.key, compact.seq]).toEqual(['alpha', 1])
+    if (mode === 'allocation') compact.compact = 'allocation'
+    if (mode === 'other-compact') compact.compact = 'other'
+    if (mode === 'wrong-chat') compact.key.chat_id = 'COTHER'
+    if (mode === 'wrong-ts') compact.key.ts = 'different'
+    if (mode === 'reversed') compact.delivered_at = compact.received_at - 1
+    if (mode === 'missing-received') delete compact.received_at
+    if (mode === 'missing-delivered') delete compact.delivered_at
+    if (mode === 'nonfinite') compact.received_at = NaN
+    if (mode === 'unsafe-seq') compact.seq = Number.MAX_SAFE_INTEGER + 1
+    if (mode === 'negative-seq') compact.seq = -1
+    if (mode === 'reminder') compact.reminder_for = 1
+    queue.splice(queue.indexOf(full), 1, compact, { kind: 'reply-reminder', seq: 1, at: 1796622313830, delivered_at: compact.delivered_at })
+    if (mode === 'duplicate') queue.push(full)
+    if (mode === 'missing-store') e.rows = e.rows!.filter(r => !(r.kind === 'store' && r.key === item.key && r.seq === 1))
+    const verdicts = run(e), accounting = verdicts.find(r => r.measure === 'accounting')!, stores = verdicts.filter(r => r.measure === 'store')
+    expect(accounting.verdict).toBe(mode === 'duplicate' ? 'fail' : ['compact', 'missing-store'].includes(mode) ? 'pass' : 'missing')
+    expect(stores).toHaveLength(3)
+    expect(stores.map(r => r.verdict)).toEqual(mode === 'missing-store' ? ['missing', 'missing', 'pass']
+      : Array(3).fill(mode === 'compact' ? 'pass' : 'missing'))
+    expect(compact.text).toBeUndefined(); assertNoLeak(verdicts)
+  })
+  test.each(['during-hang', 'dropped'])('SR8 compact-key acceptance makes the forbidden %s check stricter', mode => {
+    const e = composed(), item = e.plan.items.find(i => mode === 'during-hang' ? i.dependent && i.phase !== 'dropped' : !i.dependent && i.phase === 'dropped')!
+    if (mode === 'during-hang') e.duringQueues[item.key]!.push(compactKey(item))
+    else e.queues[item.key]!.push(compactKey(item))
+    const rows = run(e)
+    if (mode === 'during-hang') expect(rows.find(r => r.measure === 'fault-withheld')!.verdict).toBe('fail')
+    else {
+      expect(rows.find(r => r.measure === 'accounting')!.verdict).toBe('fail')
+      expect(rows.some(r => r.measure === 'ack-dropped' && r.verdict === 'fail')).toBe(true)
+    }
+  })
   test.each([false, true])('complete P/Q composition, closed-socket denial=%s, retains every attempt', denied => {
     const e = composed(denied), rows = run(e)
     expect(rows.every(r => r.verdict === 'pass')).toBe(true)

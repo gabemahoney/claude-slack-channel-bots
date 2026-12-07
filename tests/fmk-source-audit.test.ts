@@ -1,4 +1,24 @@
 import { requireSupportedPersona } from './test-helpers/persona-config.ts'
+
+test('SR8 failure retention uses only bounded queue slots after both token gates', () => {
+  const load = readFileSync(join(import.meta.dir, 'integration/lib/membership-load.sh'), 'utf8')
+  const body = load.match(/^membership_retain_failure_evidence\(\) \{[\s\S]*?^\}/m)?.[0]
+  expect(body).toBeDefined()
+  expect(body).toContain('target="${MEMBERSHIP_RESULTS_DIR:-/test-results}/${TEST_NAME}.sh.sr8-failure-${slot}.jsonl"')
+  expect(body).toContain('while (( slot <= 64 ))')
+  expect(body).toContain('[[ -e "$target" || -L "$target" ]] || break')
+  expect(body).toContain('set -o noclobber')
+  const rawGate = body!.indexOf('membership_evidence_token_check || return 1')
+  const reduce = body!.indexOf('bun "${E}" reduce-failure-queues')
+  const reducedGate = body!.indexOf('[[ "$(count_token_like "${reduced}"/*.jsonl)" == 0 ]] || return 1')
+  const copy = body!.indexOf('cat "${reduced}/${key}.queue.jsonl" > "$target"')
+  expect(rawGate).toBeGreaterThan(0); expect(reduce).toBeGreaterThan(rawGate)
+  expect(reducedGate).toBeGreaterThan(reduce); expect(copy).toBeGreaterThan(reducedGate)
+  const fixture = readFileSync(join(import.meta.dir, 'integration/fixtures/sr8-evidence.ts'), 'utf8')
+  for (const removed of ['freeze-failure-log', 'first-server.jsonl', 'FIRST_STOP_LOG_END']) {
+    expect(load).not.toContain(removed); expect(fixture).not.toContain(removed)
+  }
+})
 /**
  * fmk-source-audit.test.ts — One source audit over every `src/` file (
  * removed identifiers and process-start

@@ -28,14 +28,14 @@ function nativeEntry(row: any, value: any, at: number, offset = at): TranscriptE
 }
 
 test.each(['fresh', 'known-path', 'foreign-before-send', 'foreign-after-send', 'missing-transcript', 'changed-known-path',
-  'foreign-cwd', 'lost-coverage', 'missing-tool', 'uncertain-send', 'missing-gate', 'bad-gate', 'idle-screen'])(
+  'foreign-cwd', 'lost-coverage', 'missing-tool', 'uncertain-send', 'missing-gate', 'bad-gate', 'current-none', 'current-idle', 'current-needs', 'unavailable', 'unconfirmed', 'not-pane', 'stale-display', 'bad-display-time', 'invalid-display', 'bad-gate-time', 'abandon-unconfirmed'])(
   'actual custody driver seed-ready/seed/before flow: %s', async mode => {
     const root = mkdtempSync(join(process.env.HOME!, 'custody-native-flow-'))
     const home = join(root, 'home'), work = join(root, 'work'), directory = join(root, 'custody'), projects = join(home, '.claude/projects/work')
     mkdirSync(projects, { recursive: true }); mkdirSync(work); mkdirSync(directory)
     const path = join(projects, 'session.jsonl'), instance = 'cscb_native'
     const pair = { caller_uuid: nonce, delivery_request_id: 'seed-control' }
-    writeFileSync(join(directory, 'setup.json'), JSON.stringify({ pair, nonce, mode: mode === 'idle-screen' ? 'current' : 'abandon', seed: 'inert seed' }))
+    writeFileSync(join(directory, 'setup.json'), JSON.stringify({ pair, nonce, mode: ['current-none', 'current-idle', 'current-needs', 'unavailable', 'unconfirmed', 'not-pane', 'stale-display', 'bad-display-time', 'invalid-display', 'bad-gate-time'].includes(mode) ? 'current' : 'abandon', seed: 'inert seed' }))
     // A fresh native row can have null here despite the legacy client type.
     let current: any = { ...cannedGetResult({ instance_id: instance, agent: 'claude', state: 'waiting', busy_send: 'covered', session_id: 'session', cwd: work }),
       jsonl_path: ['known-path', 'changed-known-path'].includes(mode) ? path : null }
@@ -51,9 +51,16 @@ test.each(['fresh', 'known-path', 'foreign-before-send', 'foreign-after-send', '
           content: [{ type: 'tool_use', id: 'tool-id', name: CUSTODY_TOOL, input: { gate: 'seed', nonce } }] } }
         writeFileSync(path, mode === 'missing-tool' ? '' : JSON.stringify(value) + '\n')
         if (mode !== 'missing-gate') writeFileSync(gatePaths(directory, 'seed').entered,
-          mode === 'bad-gate' ? '{' : JSON.stringify({ gate: 'seed', nonce, at }))
+          mode === 'bad-gate' ? '{' : JSON.stringify({ gate: 'seed', nonce, at: mode === 'bad-gate-time' ? String(at) : at }))
         current = { ...current, state: 'working', jsonl_path: mode === 'missing-transcript' ? null : mode === 'changed-known-path' ? path + '.other' : path,
           session_id: mode === 'foreign-after-send' ? 'foreign' : 'session' }
+        current.idle_screen_availability = ['unavailable', 'abandon-unconfirmed'].includes(mode) ? 'unavailable' : 'available'
+        current.confirmations = { displayed_state: { status: ['unconfirmed', 'abandon-unconfirmed'].includes(mode) ? 'pending' : 'confirmed',
+          source: mode === 'not-pane' ? 'hook' : 'pane', checked_at: mode === 'bad-display-time' ? 'invalid' : new Date(at - (mode === 'stale-display' ? 1 : 0)).toISOString() } }
+        if (mode === 'current-idle') current.displayed_state = 'idle_screen'
+        else if (mode === 'current-needs') current.displayed_state = 'needs_intelligence'
+        else if (mode === 'invalid-display') current.displayed_state = 'working'
+        else delete current.displayed_state
         if (mode === 'uncertain-send') throw new Error('inert uncertain send')
         return result
       } })
@@ -76,16 +83,23 @@ test.each(['fresh', 'known-path', 'foreign-before-send', 'foreign-after-send', '
       else await run('seed', context)
       expect(sends).toBe(1)
       expect(JSON.parse(readFileSync(join(directory, 'seed-attempt.json'), 'utf8'))).toMatchObject(pair)
-      if (['fresh', 'known-path'].includes(mode)) {
+      if (['fresh', 'known-path', 'current-none', 'current-idle', 'current-needs', 'abandon-unconfirmed'].includes(mode)) {
         await run('before', context)
         const result = JSON.parse(readFileSync(join(directory, 'before.json'), 'utf8'))
         expect(result).toMatchObject({ launch, row: { session_id: 'session', jsonl_path: path } })
         expect(pendingToolProof(result.barrier, instance).tool_id).toBe('tool-id')
+        if (mode.startsWith('current-')) expect(result.display).toEqual({
+          value: mode === 'current-idle' ? 'idle_screen' : mode === 'current-needs' ? 'needs_intelligence' : 'none',
+          checked_at: current.confirmations.displayed_state.checked_at,
+        })
+        else expect(result.display).toBeUndefined()
       } else if (mode !== 'uncertain-send') {
         const reason = ['foreign-after-send', 'missing-transcript', 'changed-known-path'].includes(mode)
           ? 'row: setup, transport or observation incomplete' : ['missing-gate', 'bad-gate'].includes(mode)
-          ? 'native gate entry record unreadable' : mode === 'idle-screen'
-          ? 'seed has not exposed the original idle_screen observation' : 'native gate tool call missing or duplicated'
+          ? 'native gate entry record unreadable' : mode === 'unavailable' ? 'seed row lacks idle_screen availability'
+          : mode === 'bad-gate-time' ? 'native gate is absent, foreign or no longer pending'
+          : ['unconfirmed', 'not-pane', 'stale-display', 'bad-display-time'].includes(mode) ? 'seed display observation not confirmed from the pane'
+          : mode === 'invalid-display' ? 'seed display observation has invalid value' : 'native gate tool call missing or duplicated'
         let failure
         try { await run('before', context) } catch (error) { failure = run.failure(error) }
         expect(failure).toEqual({ lines: ['FAIL: native custody phase lacks its required evidence: ' + reason], exitCode: 1 })
@@ -390,21 +404,28 @@ test.each(['setup', 'gate-files', 'lookup', 'row', 'transcript', 'barrier'])(
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
 
-test.each(['idle_screen', 'working'])('actual held branch retains the exact display requirement: %s', async display => {
+test.each(['none-none', 'idle-idle', 'none-idle', 'idle-none', 'unavailable', 'unconfirmed', 'not-pane', 'stale-display', 'bad-display-time', 'invalid-display'])
+('actual held branch preserves a fresh pane-confirmed display observation: %s', async mode => {
   const root = mkdtempSync(join(process.env.HOME!, 'custody-held-driver-'))
   const home = join(root, 'home'), work = join(root, 'work'), directory = join(root, 'custody'), state = join(root, 'state')
   try {
     const projects = join(home, '.claude/projects/work'); mkdirSync(projects, { recursive: true })
     mkdirSync(work); mkdirSync(directory); mkdirSync(join(state, 'queue'), { recursive: true })
     const f = structuredClone(held), path = join(projects, 'session.jsonl')
-    f.row = { ...f.row, jsonl_path: path, cwd: work, displayed_state: display }
+    const beforeValue = mode.startsWith('idle-') ? 'idle_screen' : 'none'
+    f.row = { ...f.row, jsonl_path: path, cwd: work, idle_screen_availability: mode === 'unavailable' ? 'unavailable' : 'available',
+      confirmations: { displayed_state: { status: mode === 'unconfirmed' ? 'pending' : 'confirmed', source: mode === 'not-pane' ? 'hook' : 'pane',
+        checked_at: mode === 'bad-display-time' ? 'invalid' : new Date(mode === 'stale-display' ? 998 : 1001).toISOString() } } }
+    if (['idle-idle', 'none-idle'].includes(mode)) f.row.displayed_state = 'idle_screen'
+    else if (mode === 'invalid-display') f.row.displayed_state = 'working'
+    else delete f.row.displayed_state
     const accepted = f.journal.find((r: any) => r.kind === 'accepted')
     accepted.key = { chat_id: 'C12345', ts: '1000.000001' }
     const fixed = f.journal.find((r: any) => r.kind === 'fixed'); fixed.parts = ['head']
     accepted.text = 'head'
     f.calls[0].words[f.calls[0].words.indexOf('--text') + 1] = 'head'
     writeFileSync(join(state, 'queue/native.jsonl'), f.journal.map((r: any) => JSON.stringify(r)).join('\n') + '\n')
-    const before = { row: f.row, at: 999, launch }
+    const before = { row: f.row, at: 999, launch, display: { value: beforeValue, checked_at: new Date(999).toISOString() } }
     writeFileSync(join(directory, 'before.json'), JSON.stringify(before))
     writeFileSync(join(directory, 'seed-attempt.json'), JSON.stringify({ before }))
     writeFileSync(join(directory, 'setup.json'), JSON.stringify({ nonce, mode: 'current', channel: accepted.key.chat_id, head: { ts: accepted.key.ts, text: 'head' } }))
@@ -418,13 +439,16 @@ test.each(['idle_screen', 'working'])('actual held branch retains the exact disp
     try {
       const run = await nativeDriverControl(root, 'custody')
       const context = { root, home, work, directory, state, shim, instance: f.row.instance_id, client, pkg: join(import.meta.dir, '..') }
-      if (display === 'idle_screen') {
+      if (['none-none', 'idle-idle'].includes(mode)) {
         await run('held', context)
-        expect(existsSync(join(directory, 'held.json'))).toBe(true)
+        expect(JSON.parse(readFileSync(join(directory, 'held.json'), 'utf8')).display).toEqual({ value: beforeValue, checked_at: f.row.confirmations.displayed_state.checked_at })
       } else {
         let result
         try { await run('held', context) } catch (error) { result = run.failure(error) }
-        expect(result).toEqual({ lines: ['FAIL: native custody phase lacks its required evidence: Held changed the occupied native display observation'], exitCode: 1 })
+        const reason = ['none-idle', 'idle-none'].includes(mode) ? 'Held changed the occupied native display observation'
+          : mode === 'unavailable' ? 'Held row lacks idle_screen availability' : mode === 'invalid-display' ? 'Held display observation has invalid value'
+          : 'Held display observation not confirmed from the pane'
+        expect(result).toEqual({ lines: ['FAIL: native custody phase lacks its required evidence: ' + reason], exitCode: 1 })
         expect(existsSync(join(directory, 'held.json'))).toBe(false)
       }
     } finally { client.close() }
