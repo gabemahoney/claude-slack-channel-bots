@@ -589,6 +589,9 @@ tests/
                                    # same native Conversation on resume, new MCP connection; named restart keeps peer MCP identity/count
                                    # and rejects peer spawn/resume/pause/kill/send-keys
                                    # at most one refused plain collision probe is separate from the actual worker Launch; reuse flags are rejected
+    test-74-fmk-agent-delivery-switch.sh # one real AD/stub-worker conversation across Busy Send -> Typed -> Busy Send;
+                                   # pre/post-confirmation waiting items, actual named clean_restart, Held retirement,
+                                   # exact mixed-route receipts/FIFO and no replay; frozen-RC runtime qualification pending
     lib/
       membership-load.sh           # selected strict/open fault group, fresh 100,000-join cases and unchanged per-case verdicts
       shared-channel-recovery.sh   # independent production-path setup, observations and cumulative recovery closure
@@ -597,6 +600,7 @@ tests/
       real-scenario.sh             # native agent setup, minimal permissions, exact evidence, faults, bounds and once-only EXIT accounting
       scenario.sh                  # shared helper sourced by Test 0 and Tests 5 onwards; SCENARIO_START_ENV supplies fake-only start overrides (see Scenario helper below)
     fixtures/
+      agent-delivery-switch.ts     # import-safe switch evidence and guarded image executor; shared queue/stub audits, no pane parsing
       displayed-states.ts          # current packed poller/engine; legacy installed-module normalization for teardown; real AD/hook controls
       covered-regression-assertions.ts # pure bound Result, retained abandonment and unrelated-session observers; image-only CLI
       displayed-state-assertions.ts # pure HTTP post/list-state oracles shared by the image driver and host observation controls
@@ -2571,6 +2575,31 @@ socket or credential, reuse the real performance lock, or fabricate the image
 marker. Inspect images/containers only through the safe inspection wrapper.
 
 ### Script names, prerequisites and canonical order
+
+Test 74 follows Test 72 among this branch's current scripts, with only
+`# ci-requires: test-1`. It belongs to the ordinary Scheduler lane (no native
+agent/model calls or package download). Its script and helper are contained
+in the candidate image; invoke it through `/ci --ad-candidate-dist … test-74`
+on the frozen RC and matching client. It does not run on the host.
+
+| Switch scenario | Prerequisite | Lane | Duration |
+|---|---|---|---|
+| `test-74-fmk-agent-delivery-switch.sh` | `test-1` | Scheduler | Unmeasured until RC qualification; no measured `ci-durations.tsv` entry yet, so the runner uses its default estimate. |
+
+Test 74 proves real AD plus registered-hook fixture-worker transport and
+queue custody, not native Claude/model acceptance. Its checks retain the
+same conversation, both actual named-Bot restarts, old coverage until Launch,
+exact receipts and FIFO, safe Held retirement, and no replay of delivered
+items. Launch checks pair the bounded collision/get/resume sequence with
+post-return server outcomes, AD launch trail and a new worker process;
+settled `get` rows need no pending-only timestamp. The history audit accounts
+for every text and raw key, preserving invocation-bound outcomes and any
+proven pre-input refusal before one successful typed transaction. Scratch
+output/control descriptors reject live and dangling symlinks. After draining,
+it observes real AD waiting and subsequent server
+reconciliation before auditing the whole history again. The three ordinary
+fmk closing assertions and success/failure leak scans apply. Candidate
+SELECTIVE qualification remains distinct from the published-client FULL gate.
 
 `/ci` finds its scripts afresh in every run: they are the regular files in
 `tests/integration` whose names match `test-*.sh`. A new script that follows

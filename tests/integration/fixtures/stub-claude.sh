@@ -396,7 +396,13 @@ DISPLAY_NEXT=0
 # belong to the conversation, so never replay its consumed prefix in a new PID.
 # The legacy route keeps its original per-process cursor and file I/O.
 DISPLAY_CURSOR="${DISPLAY_CONTROL}.cursor"
-if (( COVERED )) && [[ -n "${RESUME_SID}" && ( -e "${DISPLAY_CONTROL}" || -e "${DISPLAY_CURSOR}" ) ]]; then
+# Test 74 opts this private stub installation into conversation-owned controls
+# across both delivery directions. Ordinary legacy fixtures keep their cursor.
+# Covered resumes keep their own rule; the opt-in adds only the uncovered case.
+DISPLAY_PERSIST_CURSOR="${COVERED}"
+if [[ -f "${STUB_DIR}/stub-claude-switch-cursor" ]]; then DISPLAY_PERSIST_CURSOR=1; fi
+if [[ -n "${RESUME_SID}" ]] && { { (( COVERED )) && [[ -e "${DISPLAY_CONTROL}" || -e "${DISPLAY_CURSOR}" ]]; } \
+    || { (( DISPLAY_PERSIST_CURSOR )) && [[ "${MODE}" == "${MODE_DISPLAYED_STATES}" && -f "${DISPLAY_CURSOR}" ]]; }; }; then
     [[ -f "${DISPLAY_CONTROL}" && -f "${DISPLAY_CURSOR}" ]] || stub_self_exit cursor 1
     mapfile -t cursor_lines < "${DISPLAY_CURSOR}"
     (( ${#cursor_lines[@]} == 1 )) && [[ "${cursor_lines[0]}" =~ ^(0|[1-9][0-9]{0,8})$ ]] || stub_self_exit cursor 1
@@ -425,14 +431,14 @@ display_controls() {
     # Consume only newline-terminated controls; an append in progress must
     # never advance DISPLAY_NEXT past a partial identity.
     while IFS= read -r command; do commands+=("${command}"); done < "${DISPLAY_CONTROL}"
-    if (( ${COVERED:-0} )); then
+    if (( ${DISPLAY_PERSIST_CURSOR:-0} )); then
         (( DISPLAY_NEXT <= ${#commands[@]} )) || stub_self_exit cursor 1
     fi
     while (( DISPLAY_NEXT < ${#commands[@]} )); do
         index="${DISPLAY_NEXT}"
         DISPLAY_NEXT=$(( DISPLAY_NEXT + 1 ))
         command="${commands[index]}"
-        if (( ${COVERED:-0} )); then
+        if (( ${DISPLAY_PERSIST_CURSOR:-0} )); then
             # Publish consumption before a hook can expose waiting and permit
             # conditional pause. Atomic replacement retains a complete cursor
             # even when SIGTERM lands here; receipt proof still needs its record.

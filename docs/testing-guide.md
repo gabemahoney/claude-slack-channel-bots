@@ -45,6 +45,7 @@ Each source module has a corresponding test file under `tests/`. Every `tests/*.
 
 | Source | Test File | What It Tests |
 |--------|-----------|---------------|
+| tests/integration/fixtures/agent-delivery-switch.ts; stub-claude.sh switch cursor; fmk-texts.ts switch clause | agent-delivery-switch-evidence.test.ts | Mixed-route synthetic evidence: exact own-session receipts, retained Held pair and durable refusal before typed fallback, FIFO/Stop, process-bound Launch identity, collision/get/resume outcome pairing, every text/key call, safe pre-input refusal/retry and rejection of uncertain/repeated handovers. Settled rows omit pending-only fields. Scratch controls reject live/dangling output/control symlinks; inert cursor extracts preserve consumed commands in both directions. The shared printer uses production clause/quoting; the adapter refuses outside the image before client discovery. No native AD, server, tmux or model runs. |
 | covered-delivery.ts; integration/fixtures/agent-director-busy-send.ts and busy-send controls | busy-send-fixtures.test.ts | Host-safe synthetic shim/production-engine coverage: held-to-Final reconciliation, immutable Final replay, store-wide pair conflict checks, one Message across repeats/late original, unknown-before-admission recovery and bounded unknown hold. Uses inert executables and scratch state; no native AD, tmux, Slack or model proof. |
 | tests/real-agent/real-debug-log.ts | real-debug-log.test.ts | Heavy debug sink preserves request timing/errors and UTF-8, masks environment credentials and token-shaped text before disk writes across arbitrary chunk boundaries, and drops oversized lines whole; a 256 KiB queue includes the in-flight write, and open/write failures drain and discard while stalled writes cause counted overflow. Inert-native controls check unchanged PID, full stderr drain and normal exit on open/write or collector startup failure. Fixed `.log.status.json` metadata records opened/complete/failed, drain and drop counts; missing/failed/pending evidence is reported at teardown and after matrix copy without changing a passing verdict. The wrapper config uses `writeAgentDirectorConfig`. Synthetic streams/executables only. |
 | tests/integration/fixtures/downgrade-set-aside.ts, tests/integration/test-40-fmk-real-downgrade.sh | downgrade-set-aside.test.ts | Pre-tidy downgrade expectation admits hold decisions and submitted records only for seqs with every fixed part delivered. Covered, non-covered, incomplete-delivery and unknown/non-string-kind controls use a strict pinned v0.18.0 kind list; extracted shell controls print all three evidence delimiters and available file contents on each failure path, including an unopenable expectation file. |
@@ -534,6 +535,34 @@ client identity and historical captures distinct; see
   - A leg whose assertion depends on a production timer keeps that timer at its default: test-26's stopping leg, where S's first retry must fall due after the stopping window.
 
 ### Busy-send integration and candidate AD
+
+Test 74 (`test-74-fmk-agent-delivery-switch.sh`, prerequisite `test-1`)
+uses one live server/Bot, real AD and the registered-hook stub through Busy
+Send → Typed → Busy Send in one nonempty native conversation. Before each
+named-Bot `clean_restart`, independently identified Slack items arrive before
+and after confirmed configuration edits while AD still reports the old
+Launch's coverage. The first head has a real Held confirmed pair; the return
+leg has unsent queued items. The observer requires safe Final
+`not_started`/`delivery_switched` and durable refusal before typed fallback,
+then exact fixture transcript and durable receipts, acceptance FIFO and
+receipt/Stop boundaries, without replaying prior deliveries. Send returns do
+not prove receipt. The opt-in stub cursor marker preserves consumed controls
+across Typed resumes as well as covered resumes. Launch evidence pairs the
+normal collision probe and successful resume with server outcomes, the AD
+resume trail, one new worker and its process start identity. Settled rows
+need no pending-only timestamp. Every CSCB text/key call is accounted for;
+one proven pre-input refusal may precede the single typed transaction, while
+uncertain or repeated handovers fail. Output/control writes validate regular
+file descriptors and reject live or dangling symlinks.
+
+The script uses the existing queue snapshot and stub audits; it does not
+relax the native task-notification transcript oracle. Its containment,
+CSCB-parent call projections, three ordinary fmk closing assertions and EXIT
+leak scan remain mandatory. This is real-AD/fixture-worker transport proof,
+not native Claude/model certification. Runtime qualification and duration
+are unmeasured pending the frozen 0.19.0 RC and matching candidate client;
+candidate SELECTIVE results do not replace the Plan's published-client FULL
+gate. Host controls alone establish none of those runtime results.
 
 The committed runtime/client pins remain 0.18.8 and the base remains
 `cscb-ci-base:v11`. Epic 3 requires the frozen RC binary and matching client

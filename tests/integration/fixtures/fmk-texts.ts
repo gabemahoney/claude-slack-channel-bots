@@ -6348,6 +6348,19 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
   personaAgentRefusedLogLine: builderEntry('persona-diagnostics.ts', 'personaAgentRefusedLogLine', ['message']),
   REFUSED_AGENT_KEPT_CLAUSE: constantEntry('reload-preview-clauses.ts', 'REFUSED_AGENT_KEPT_CLAUSE'),
   restoredAgentDeliveryClause: builderEntry('reload-preview-clauses.ts', 'restoredAgentDeliveryClause', ['value']),
+  agentDeliveryChangeClause: {
+    synopsis: '<before> <after> <name>',
+    async print(args, context) {
+      const entry = 'agentDeliveryChangeClause'
+      expectArguments(entry, args, ['before', 'after', 'name'])
+      for (const [i, label] of ['before', 'after'].entries()) checkOneOf(entry, label, args[i]!, ['typed', 'busy_send'])
+      const quote = await packageFunction<(name: string) => string | null>(context, 'conflict-latch.ts', 'shellQuoteSessionName')
+      const name = quote(args[2]!)
+      if (name === null) usageFail(`${entry}: name cannot be shell quoted`)
+      const build = await packageFunction<(before: string, after: string, name: string) => unknown>(context, 'reload-preview-clauses.ts', entry)
+      return builtString(entry, build(args[0]!, args[1]!, name))
+    },
+  },
   openChannelCause: openCause,
   PERSONA_CHANNEL_DELIVERY_SET: constantEntry('persona-diagnostics.ts', 'PERSONA_CHANNEL_DELIVERY_SET'),
   MESSAGE_RECEIVED: constantEntry('persona-diagnostics.ts', 'MESSAGE_RECEIVED'),
