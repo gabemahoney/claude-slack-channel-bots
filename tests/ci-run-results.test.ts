@@ -3417,6 +3417,21 @@ describe('integrity checks: integrity checks and secret-scan', () => {
     })
 
 
+    test.each(['first', 'last', 'zero', 'over-cap', 'ordinary', 'foreign', 'old', 'link', 'directory'])('SR-8 failure-copy ownership: %s', kind => {
+      const run = integrityRun(), script = 'test-45-fmk-membership-load-burst.sh'
+      const inputs = { ...run.inputs, assignment: run.inputs.assignment!.map(a => a.shard === 1 ? { ...a, assigned: [...a.assigned, script] } : a) }
+      const owner = kind === 'ordinary' ? run.scripts.testOne : kind === 'foreign' ? 'test-52-fmk-membership-load-rate.sh' : script
+      const name = kind === 'old' ? `${owner}.sr8-first-hang-alpha.queue.jsonl`
+        : `${owner}.sr8-failure-${kind === 'last' ? 64 : kind === 'zero' ? 0 : kind === 'over-cap' ? 65 : 1}.jsonl`
+      const path = join(run.shardDir(1), name)
+      if (kind === 'link') symlinkSync(join(root, 'absent'), path)
+      else if (kind === 'directory') mkdirSync(path)
+      else writeFileSync(path, '{}\n')
+      const failures = checkResultsOwnership(inputs, readIntegrityEvidence(run.runDir, [1, 2]))
+      expect(failures).toHaveLength(['first', 'last'].includes(kind) ? 0 : 1)
+      if (failures.length) expect(failures[0]!.line).toContain(name)
+    })
+
     test.each([
       ['a log of a script not assigned to the shard', { files: { 2: (clean, { others }) => ({ ...clean, scriptLogs: { ...clean.scriptLogs, [others[0] as string]: 'not its script\n' } }) } }, ({ others }) => [
         integrityFailure('results-ownership', `${shardName(2)} holds the file ${logName(others[0] as string)}, which is not one of its files`, 2),

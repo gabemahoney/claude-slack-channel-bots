@@ -6794,7 +6794,7 @@ const CUT_MARK = '¤'
 /** What may stand between two words of an item in a doc's raw text: the end of an inline link's text (`](target)`), whitespace (a wrap), the start of a link (`[`). */
 const RAW_GAP = String.raw`(?:\]\([^)\s]*\))?\s+\[?`
 
-/** `source` (a RegExp's) with each literal space matching `RAW_GAP`, and any whitespace inside a character class. */
+/** `source` (a RegExp's) over raw Markdown: word wraps, plus indented procedure continuations for a flattened line span. */
 function rawGapSource(source: string): string {
   let out = ''
   let inClass = false
@@ -6811,7 +6811,9 @@ function rawGapSource(source: string): string {
       out += c
     }
   }
-  return out
+  // A flattened step's line span can cross its indented paragraphs, but never
+  // a new unindented step or prose paragraph. Assertion patterns stay intact.
+  return out.replaceAll('[^\\n]', String.raw`(?:[^\n]|\n(?:[ \t]*\n)*[ \t]+)`)
 }
 
 /**
@@ -8379,9 +8381,28 @@ const kindRowOf = (via: Via) => tableRowOf(RECEIVING_HEADING, `${VIA_ROWS[via]} 
 /** The tools table's row of `tool` (a row's passage). */
 const toolRowOf = (tool: string) => tableRowOf(TOOLS_HEADING, `${code(tool)} |`)
 
-/** The numbered steps of "Downgrading to an earlier release", one line each, link targets dropped. */
+/** Numbered downgrade steps with their indented continuations, flattened and with link targets dropped. */
 function downgradeSteps(readme: string): string[] {
-  return requiredSection(readme, DOWNGRADE_HEADING, USER_DOCS_NAME).split('\n').filter((line) => /^\d+\. /.test(line)).map((line) => linkTexts(flat(line)))
+  const steps: string[][] = []
+  let current: string[] | undefined
+  for (const line of requiredSection(readme, DOWNGRADE_HEADING, USER_DOCS_NAME).split('\n')) {
+    if (/^\d+\. /.test(line)) {
+      current = [line]; steps.push(current)
+    } else if (current) {
+      if (line.trim() === '' || /^[ \t]/.test(line)) current.push(line)
+      else current = undefined
+    }
+  }
+  return steps.map(lines => linkTexts(flat(lines.join('\n')).trim()))
+}
+
+/** The re-upgrade paragraph and its immediately adjacent automation paragraph, if split. */
+function downgradeReupgrade(text: string): string {
+  const paragraphs = requiredSection(text, DOWNGRADE_HEADING, USER_DOCS_NAME).trim().split('\n\n')
+  const starts = paragraphs.flatMap((p, i) => p.startsWith('The earlier release ignores Thread Memory') ? [i] : [])
+  if (starts.length !== 1) throw new Error('downgrade has no unique re-upgrade passage')
+  const start = starts[0], continuation = paragraphs[start + 1]
+  return linkTexts(flat([paragraphs[start], ...(continuation?.startsWith('Once it is running,') ? [continuation] : [])].join('\n\n')))
 }
 
 /** Downgrade step `n` (a row's passage); throws when the `n`th numbered step is missing or not numbered `n`. */
@@ -8525,10 +8546,10 @@ const R55_DOWNGRADE_ROWS: readonly DocRow[] = [
     /`resume_enabled`[^.]*(?:back|`true`)[^.]*confirm/i,
     ci("After the fresh start and resume confirmation succeed, re-enable CSCB's autostart (operator action)"),
   ]],
-  ['Downgrading: re-upgrade verifies AD before current CSCB and restores automation after startup', text => linkTexts(readmeSection(DOWNGRADE_HEADING)(text)), [
+  ['Downgrading: re-upgrade verifies AD before current CSCB and restores automation after startup', downgradeReupgrade, [
     ci('after restoring and verifying the newer agent-director with its own store as above, start the current CSCB'),
-    /start the current CSCB\.[^\n]*?Once it is running,[^\n]*?re-enable CSCB's autostart \(operator action\)/i,
-    /start the current CSCB\.[^\n]*?Once it is running,[^\n]*?schedule the daily expire again following switch-over step 11/i,
+    /start the current CSCB\.(?:[^\n]*?|\n\n)Once it is running,[^\n]*?re-enable CSCB's autostart \(operator action\)/i,
+    /start the current CSCB\.(?:[^\n]*?|\n\n)Once it is running,[^\n]*?schedule the daily expire again following switch-over step 11/i,
   ]],
   ['Downgrading: re-upgrade reschedules daily expire through switch-over step 11', readmeSection(DOWNGRADE_HEADING), [
     '](#step-11-schedule-the-daily-expire)',
@@ -9471,6 +9492,72 @@ describe('the README describes both channel modes', () => {
   describe('downgrade steps (R55)', () => {
     /** The numbers of the downgrade steps, in order, comma-separated. */
     const stepNumbers = (text: string) => downgradeSteps(text).map((step) => /^\d+/.exec(step)![0]).join(',')
+
+    test('paragraph-aware downgrade steps keep only their indented continuations', () => {
+      const text = `${DOWNGRADE_HEADING}\n
+1. First step.
+   Wrapped continuation.
+
+   Indented [paragraph](#target).
+2. Next step.
+
+Unindented prose.
+   Its indented continuation is not a step continuation.
+3. Last step.
+   End of section.
+## Outside the downgrade section
+4. Outside step.
+`
+      expect(downgradeSteps(text)).toEqual([
+        '1. First step. Wrapped continuation. Indented paragraph.', '2. Next step.', '3. Last step. End of section.',
+      ])
+      const span = new RegExp(rawGapSource('head[^\\n]*?tail'))
+      expect(span.test('head\n\n   tail')).toBe(true)
+      expect(span.test('head\n   tail')).toBe(true)
+      expect(span.test('head\n\ntail')).toBe(false)
+      expect(span.test('head\n2. tail')).toBe(false)
+    })
+
+    const carriers = [RUNBOOK_DOC, CHANGELOG_FILE] as const
+    const downgradeCarrier = (file: typeof carriers[number]) => file === CHANGELOG_FILE ? asReadmeText(operatorText(file)) : operatorText(file)
+    const continuationRows = [...R55_DOWNGRADE_ROWS, ...DOWNGRADE_STATE_ROWS].filter(([label]) =>
+      label.startsWith('Downgrading: step 3 ') && !label.includes('delegates')
+      || label === 'Downgrading: keep current files and restore validated old copies while stopped')
+    test.each(carriers.flatMap(file => continuationRows.map(row => [file, row[0], row] as const)))
+    ('paragraph-aware step 3 still rejects an obligation cut from a continuation in %s: %s', (file, _label, [element, passage, required]) => {
+      expect(continuationRows).toHaveLength(7)
+      const original = downgradeCarrier(file), lines = original.split('\n')
+      // Step 3's first line, whatever follows its "Stop with the bots" title opening.
+      const firsts = lines.filter(line => /^3\. \*\*Stop with the bots\b/.test(line))
+      expect(firsts).toHaveLength(1)
+      const first = firsts[0]!
+      const item = required.map(resolveItem).find(item => lacking(linkTexts(flat(first)), [item]).length > 0)!
+      expect(item).toBeDefined()
+      expect({ element, problems: docRowProblems(passage, required, original) }).toEqual({ element, problems: [] })
+      const edited = withItemCut(original, passage, item), changed = edited.split('\n').flatMap((line, i) => line !== lines[i] ? [lines[i]] : [])
+      expect(changed.length).toBeGreaterThan(0)
+      expect(changed.every(line => line.startsWith('   '))).toBe(true)
+      expect(docRowProblems(passage, [item], edited)).toContain(`lacks ${String(item)}`)
+    })
+
+    test.each(carriers.flatMap(file => ['swapped-paragraphs', 'sentence-outside-passage', 'extra-paragraph'].map(mode => [file, mode] as const)))
+    ('paragraph-aware re-upgrade retains order and passage scope in %s: %s', (file, mode) => {
+      const original = downgradeCarrier(file), row = R55_DOWNGRADE_ROWS.find(([label]) => label === 'Downgrading: re-upgrade verifies AD before current CSCB and restores automation after startup')!
+      const first = original.match(/^The earlier release ignores Thread Memory[^\n]*$/m)![0]
+      const second = original.match(/^Once it is running,[^\n]*$/m)![0]
+      let edited: string
+      if (mode === 'swapped-paragraphs') edited = original.replace(first + '\n\n' + second, second + '\n\n' + first)
+      else if (mode === 'extra-paragraph') edited = original.replace(first + '\n\n' + second, first + '\n\nUnrelated paragraph.\n\n' + second)
+      else {
+        const sentence = first.match(/Before upgrading again,[^\n]*?start the current CSCB\./)![0]
+        const section = requiredSection(original, DOWNGRADE_HEADING, file)
+        edited = original.replace(section, section.replace(sentence, '').replace(/^4\. /m, sentence + '\n\n4. '))
+        expect(requiredSection(edited, DOWNGRADE_HEADING, file)).toContain(sentence)
+      }
+      expect(edited).not.toBe(original)
+      expect(docRowProblems(row[1], row[2], original)).toEqual([])
+      expect(docRowProblems(row[1], row[2], edited).length).toBeGreaterThan(0)
+    })
 
     test('"Downgrading to an earlier release" has exactly four numbered steps, 1 to 4', () => {
       expect(stepNumbers(readme())).toBe('1,2,3,4')

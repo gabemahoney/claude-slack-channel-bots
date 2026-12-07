@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { expectedSetAsideLines } from './integration/fixtures/downgrade-set-aside.ts'
+import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX } from './test-helpers/credentials.ts'
 
 type Row = Record<string, unknown>
 const journal = (rows: Row[]) => rows.map(row => JSON.stringify({ v: 1, ...row })).join('\n') + '\n'
@@ -31,6 +32,95 @@ const nonStringKinds: readonly (readonly [string, unknown])[] = [
   ['parked decision array', ['parked']], ['decision number', 1],
   ['submitted array', ['submitted']], ['submitted number', 2],
 ]
+
+const downgradeScript = () => readFileSync(join(import.meta.dir, 'integration/test-40-fmk-real-downgrade.sh'), 'utf8')
+function scriptBlock(script: string, first: string, last: string): string {
+  const start = script.indexOf(first), end = script.indexOf(last, start + first.length)
+  expect(start).toBeGreaterThan(-1); expect(end).toBeGreaterThan(start)
+  return script.slice(start, end)
+}
+
+test.each(['covered', 'no-later-records', 'pre-tidy', 'in-tidy-snapshot', 'undelivered', 'other-kind', 'unknown-kind', 'non-string-kind',
+  'refused-accepted', 'reader-failed', 'bad-boundary'])('test-40 post-tidy shell check: %s', mode => {
+  const root = mkdtempSync(join(tmpdir(), 'downgrade-post-tidy-'))
+  try {
+    const script = downgradeScript(), boundary = [{ kind: 'accepted', compact: 'allocation', seq: mode === 'pre-tidy' ? 4 : 3 }]
+    const secret = fakeToken(BOT_TOKEN_PREFIX, 'post-tidy-private')
+    const rows: Row[] = mode === 'no-later-records' ? [...boundary] : [...boundary,
+      { kind: 'accepted', seq: 4, source: 'interject', reminder_for: 1, text: secret }, fixed(4),
+      submitted(4, 1), delivered(4, 1), submitted(4, 2), ...(mode === 'undelivered' ? [] : [delivered(4, 2)])]
+    if (mode === 'other-kind') rows.push({ kind: 'released', seq: 5, at: 2 })
+    if (mode === 'unknown-kind') rows.push({ kind: secret + '\nforged-line', seq: secret, reminder_for: { text: secret }, text: secret, key: { chat_id: secret, ts: secret } })
+    if (mode === 'non-string-kind') rows.push({ kind: ['submitted'], seq: 5 })
+    if (mode === 'refused-accepted') rows.push({ kind: 'accepted', seq: 5, text: secret })
+    const rejected = [...rejectedLines(rows), ...(mode === 'refused-accepted' ? [rows.length] : [])]
+    writeFileSync(join(root, 'queue.jsonl'), journal(rows))
+    writeFileSync(join(root, 'queue-tidy-boundary.jsonl'), mode === 'bad-boundary' ? '{' : journal(boundary))
+    writeFileSync(join(root, 'queue-tidied.jsonl'), journal(mode === 'in-tidy-snapshot' ? [...boundary, submitted(4, 1)] : boundary))
+    const diagnostic = script.includes('\ntidied_failure() {') ? scriptBlock(script, '\ntidied_failure() {', '\ndowngrade_coverage() {') : ''
+    const check = scriptBlock(script, '\nearlier_rejected_lines "${QUEUE_JOURNAL}" > "${EVIDENCE}/tidied-rejected-lines"', '\nrestore_pre_tidy_queue')
+    const result = spawnSync('bash', ['-c', `set -euo pipefail
+fail() { printf 'FAIL: %s\\n' "$*" >&2; exit 1; }
+earlier_rejected_lines() { [[ "$MODE" != reader-failed ]] || return 1; printf '%s' "$REJECTED"; }
+${diagnostic}
+${check}
+`], { encoding: 'utf8', timeout: 3000,
+      env: hostSafeChildEnv(root, { tools: ['bash', 'bun', 'cmp'], extras: { EVIDENCE: root, QUEUE_JOURNAL: join(root, 'queue.jsonl'),
+        SCENARIO_FIXTURES: join(import.meta.dir, 'integration/fixtures'), MODE: mode, REJECTED: rejected.map(n => `${n}\n`).join('') } }),
+    })
+    expect(result.error).toBeUndefined()
+    const passes = ['covered', 'no-later-records'].includes(mode)
+    expect(result.status).toBe(passes ? 0 : 1)
+    if (passes) {
+      expect(result.stdout).toBe(''); expect(result.stderr).toBe('')
+      expect(readFileSync(join(root, 'tidied-expected-lines'), 'utf8')).toBe(rejected.map(n => `${n}\n`).join(''))
+    } else {
+      const expected = mode === 'reader-failed' ? [] : rejected.map(line => {
+        const row = rows[line - 1], kind = [...earlierKinds, 'submitted', 'released'].includes(row.kind as string) ? row.kind : 'other'
+        return `recorded: downgrade rejected line=${line} kind=${kind} seq=${Number.isSafeInteger(row.seq) ? row.seq : 'unknown'} reminder_for=${Object.hasOwn(row, 'reminder_for') ? 'yes' : 'no'}`
+      })
+      expect(result.stdout).toBe(expected.map(line => line + '\n').join(''))
+      expect(result.stderr).toMatch(/^FAIL: (?:earlier queue reader failed|invalid post-tidy set-aside expectation|earlier release cannot read a tidied queue record)\n$/)
+    }
+    expect(result.stdout + result.stderr).not.toContain(secret); assertNoLeak({ stdout: result.stdout, stderr: result.stderr })
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('test-40 refused-record diagnostic projects only fixed safe metadata fields', () => {
+  const diagnostic = scriptBlock(downgradeScript(), '\ntidied_failure() {', '\ndowngrade_coverage() {')
+  expect([...new Set([...diagnostic.matchAll(/row(?:\?\.|\.)([a-z_]+)/g)].map(match => match[1]))].sort()).toEqual(['kind', 'seq'])
+  expect(diagnostic).toContain('Object.hasOwn(row, "reminder_for") ? "yes" : "no"')
+  expect(diagnostic).toContain('kinds.includes(row?.kind) ? row.kind : "other"')
+  expect(diagnostic).toContain('Number.isSafeInteger(row?.seq) && row.seq >= 0 ? row.seq : "unknown"')
+  expect(diagnostic).toContain('console.log(`recorded: downgrade rejected line=${line} kind=${kind} seq=${seq} reminder_for=${reminder}`)')
+  expect(diagnostic.match(/console\.log\(/g)).toHaveLength(2)
+  expect(diagnostic).toContain('2>/dev/null || true')
+})
+
+test.each([false, true])('test-40 pre-tidy drain is feasible with resolved holds; reminder delivered=%s', reminderDelivered => {
+  const root = mkdtempSync(join(tmpdir(), 'downgrade-pre-tidy-'))
+  try {
+    const rows = [{ kind: 'accepted', seq: 1, hold: { on: 'memory' } }, fixed(1), { kind: 'released', seq: 1, at: 1 }, delivered(1, 1), delivered(1, 2),
+      { kind: 'accepted', seq: 2, hold: { on: 'memory' } }, { kind: 'hold-withdrawn', seq: 2, at: 1 },
+      { kind: 'accepted', seq: 3, reminder_for: 1 }, ...(reminderDelivered ? [fixed(3), delivered(3, 1), delivered(3, 2)] : [])]
+    writeFileSync(join(root, 'queue.jsonl'), journal(rows))
+    const check = scriptBlock(downgradeScript(), '\nall_delivered_in() {', '\nqueue_all_delivered() {')
+    const result = spawnSync('bash', ['-c', check + '\nall_delivered_in "$HOME/queue.jsonl"'], { encoding: 'utf8', timeout: 3000,
+      env: hostSafeChildEnv(root, { tools: ['bash', 'python3'] }) })
+    expect(result.error).toBeUndefined(); expect(result.status).toBe(reminderDelivered ? 0 : 1)
+    expect(result.stdout).toBe(''); expect(result.stderr).toBe('')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('test-40 drains around AD idle before snapshot/stop and records the stopped allocation boundary', () => {
+  const script = downgradeScript(), settle = scriptBlock(script,
+    "echo 'recorded: R55 step 1 every Thread Memory outage report followed by recovered'", "echo 'recorded: R55 step 1 restart tidied the queue at start'")
+  const steps = ["wait_until 180 'received items were not all delivered before tidy' queue_all_delivered", 'real_wait_idle "${REAL_KEY}"',
+    "wait_until 180 'received items were not all delivered before tidy' queue_all_delivered", 'shared_queue_snapshot "${EVIDENCE}/queue-before-tidy.jsonl"',
+    '\nstop_server\n', 'cp -- "${QUEUE_JOURNAL}" "${EVIDENCE}/queue-tidy-boundary.jsonl"', '\nstart_server --live\n', "wait_until 30 'restart did not tidy the queue' queue_tidied"]
+  let offset = -1
+  for (const step of steps) { const next = settle.indexOf(step, offset + 1); expect(next).toBeGreaterThan(offset); offset = next }
+})
 
 test('pinned earlier kind model rejects non-string kinds without coercion', () => {
   const rows = [...earlierKinds.map(kind => ({ kind: [kind] })), { kind: 1 }]

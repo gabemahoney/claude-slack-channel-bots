@@ -216,6 +216,27 @@ earlier_rejected_lines() {
     bun -e 'const fs = await import("node:fs"); const m = await import(process.argv[1]); const lines = fs.readFileSync(process.argv[2], "utf8").split("\n"); if (lines.pop() !== "") process.exit(2); lines.forEach((line, i) => { if (!m.parseQueueRecord(line)) console.log(i + 1) })' \
         "${EARLIER_PKG}/src/delivery-queue.ts" "$1"
 }
+tidied_failure() {
+    # Failure-only projection: never emit journal contents or arbitrary values.
+    bun -e '
+const { readFileSync } = await import("node:fs")
+try {
+  const rows = readFileSync(process.argv[1], "utf8").split("\n")
+  const kinds = ["accepted", "fixed", "submitted", "submission-blocked", "sent", "delivered", "refused", "reply-reminder", "noticed", "abandoned", "released", "hold-withdrawn", "parked", "withdrawn"]
+  for (const entry of readFileSync(process.argv[2], "utf8").split("\n").filter(Boolean)) {
+    const line = Number(entry)
+    if (!/^[1-9][0-9]*$/.test(entry) || !Number.isSafeInteger(line) || line > rows.length) throw 0
+    let row
+    try { row = JSON.parse(rows[line - 1]) } catch { row = {} }
+    const kind = kinds.includes(row?.kind) ? row.kind : "other"
+    const seq = Number.isSafeInteger(row?.seq) && row.seq >= 0 ? row.seq : "unknown"
+    const reminder = row !== null && typeof row === "object" && Object.hasOwn(row, "reminder_for") ? "yes" : "no"
+    console.log(`recorded: downgrade rejected line=${line} kind=${kind} seq=${seq} reminder_for=${reminder}`)
+  }
+} catch { console.log("recorded: downgrade rejected diagnostic=unavailable"); process.exit(1) }
+' "${QUEUE_JOURNAL}" "${EVIDENCE}/tidied-rejected-lines" 2>/dev/null || true
+    fail "$@"
+}
 downgrade_coverage() {
     local instance row
     instance="$(real_instance "${REAL_KEY}")" || return 1
@@ -384,11 +405,17 @@ wait_until 30 'thread_hybrid change was not applied' no_thread_hybrid_applied
 echo 'recorded: R55 step 1 every thread_hybrid channel changed and confirmed'
 wait_until 120 'a Thread Memory outage report was not followed by recovered' thread_memory_recovered
 echo 'recorded: R55 step 1 every Thread Memory outage report followed by recovered'
+wait_until 180 'received items were not all delivered before tidy' queue_all_delivered
 real_wait_idle "${REAL_KEY}"
+# Waiting can trigger a reply reminder; drain that acceptance before the snapshot.
+wait_until 180 'received items were not all delivered before tidy' queue_all_delivered
 shared_queue_snapshot "${EVIDENCE}/queue-before-tidy.jsonl" "${REAL_KEY}"
 jq -se 'any(.[]; .kind == "released") and any(.[]; .kind == "hold-withdrawn")' "${EVIDENCE}/queue-before-tidy.jsonl" > /dev/null \
     || fail 'no resolved holds for the restart to tidy'
 stop_server
+# A stopped raw journal includes every pre-restart allocation, even one that
+# compaction removes. New post-tidy items must have a strictly greater seq.
+cp -- "${QUEUE_JOURNAL}" "${EVIDENCE}/queue-tidy-boundary.jsonl"
 start_server --live
 wait_membership_complete "${REAL_KEY}"
 wait_until 30 'restart did not tidy the queue' queue_tidied
@@ -414,9 +441,33 @@ printf '{"private":true,"dependencies":{"claude-slack-channel-bots":"file:%s"}}\
 EARLIER_PKG="${INSTALL}/node_modules/claude-slack-channel-bots"
 old_reference_with_phase_two
 prepare_stopped_downgrade
-# The earlier release's own parser, standing in for main's, takes every tidied record.
-earlier_rejected_lines "${QUEUE_JOURNAL}" > "${EVIDENCE}/tidied-rejected-lines" || fail 'earlier queue reader failed'
-[[ ! -s "${EVIDENCE}/tidied-rejected-lines" ]] || fail 'earlier release cannot read a tidied queue record'
+# The earlier parser takes every tidied record. A later covered delivery may
+# add submitted records; only fully delivered, post-restart seqs are expected.
+earlier_rejected_lines "${QUEUE_JOURNAL}" > "${EVIDENCE}/tidied-rejected-lines" || tidied_failure 'earlier queue reader failed'
+bun -e '
+const { readFileSync } = await import("node:fs")
+const { expectedSetAsideLines } = await import(process.argv[4])
+try {
+  const boundary = readFileSync(process.argv[2], "utf8")
+  if (!boundary.endsWith("\n")) throw 0
+  const before = boundary.slice(0, -1).split("\n").map(line => JSON.parse(line))
+  if (!before.length || before.some(row => !Number.isSafeInteger(row.seq) || row.seq < 0)) throw 0
+  const last = Math.max(...before.map(row => row.seq))
+  const checkpoint = readFileSync(process.argv[3], "utf8")
+  if (!checkpoint.endsWith("\n")) throw 0
+  const tidied = checkpoint.slice(0, -1).split("\n").map(line => JSON.parse(line))
+  const journal = readFileSync(process.argv[1], "utf8")
+  const rows = journal.split("\n").slice(0, -1).map(line => JSON.parse(line))
+  for (const line of expectedSetAsideLines(journal)) {
+    const row = rows[line - 1]
+    if (row.kind === "submitted" && row.seq > last
+      && !tidied.some(prior => prior.kind === "submitted" && prior.seq === row.seq && prior.attempt === row.attempt)) console.log(line)
+  }
+} catch { process.exit(1) }
+' "${QUEUE_JOURNAL}" "${EVIDENCE}/queue-tidy-boundary.jsonl" "${EVIDENCE}/queue-tidied.jsonl" "${SCENARIO_FIXTURES}/downgrade-set-aside.ts" \
+    > "${EVIDENCE}/tidied-expected-lines" 2>/dev/null || tidied_failure 'invalid post-tidy set-aside expectation'
+cmp -s "${EVIDENCE}/tidied-rejected-lines" "${EVIDENCE}/tidied-expected-lines" \
+    || tidied_failure 'earlier release cannot read a tidied queue record'
 restore_pre_tidy_queue
 set_aside_failure() {
     local name
