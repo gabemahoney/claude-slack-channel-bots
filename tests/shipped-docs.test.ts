@@ -4868,12 +4868,33 @@ const AGENT_DELIVERY_RELEASE_ITEMS = [
   AGENT_DELIVERY_RELEASE_LINK, `(${RUNBOOK_DOC}#downgrading-to-an-earlier-release)`,
 ]
 
-/** The bridge entry remains audited after publishing; its procedure link identifies it. */
+/** Published bridge identity is its version; before cutting it, its dated preparation note identifies Unreleased. */
 function agentDeliveryReleaseEntry(changelog: string): string {
   const entries = headings(changelog).filter(h => h.level === 2)
+    .filter(h => /^0\.19\.3\b/.test(h.title) || (/^Unreleased\b/.test(h.title)
+      && /on 0\.19\.3/.test(requiredSection(changelog, h.text, CHANGELOG_FILE))))
     .map(h => requiredSection(changelog, h.text, CHANGELOG_FILE))
-    .filter(text => text.includes(AGENT_DELIVERY_RELEASE_LINK))
   if (entries.length !== 1) throw new Error(`expected one Agent Delivery bridge release entry, found ${entries.length}`)
+  return flat(entries[0])
+}
+
+const AGENT_DELIVERY_CURRENT_RELEASE_ELEMENT = 'required Agent Delivery release coordinates installation and rollback'
+const AGENT_DELIVERY_JOINT_INSTALL = ci(`this CSCB release and agent-director ${AGENT_DELIVERY_FLOOR_VERSION} install together in one coordinated install step`)
+const AGENT_DELIVERY_JOINT_ROLLBACK = /roll back agent-director and CSCB together, never CSCB alone/i
+const AGENT_DELIVERY_CURRENT_RELEASE_ITEMS = [
+  AGENT_DELIVERY_JOINT_INSTALL, AGENT_DELIVERY_RELEASE_LINK,
+  /remove `agent_delivery` from every Bot and confirm on the running 0\.19\.4 bridge or this release/i,
+  /verify `config\.json\.last-applied` no longer holds it before an earlier loader reads either file/i,
+  /0\.19\.2 and earlier refuse the key/i, AGENT_DELIVERY_JOINT_ROLLBACK,
+  `(${RUNBOOK_DOC}#downgrading-to-an-earlier-release)`,
+]
+
+/** Its required-field declaration survives release preparation and an empty new Unreleased. */
+function agentDeliveryCurrentReleaseEntry(changelog: string): string {
+  const entries = headings(changelog).filter(h => h.level === 2)
+    .map(h => requiredSection(changelog, h.text, CHANGELOG_FILE))
+    .filter(text => text.includes('- **Breaking:** every Claude Bot requires its own `agent_delivery`'))
+  if (entries.length !== 1) throw new Error(`expected one required Agent Delivery release entry, found ${entries.length}`)
   return flat(entries[0])
 }
 
@@ -4893,6 +4914,7 @@ const RELEASE_ENTRY_CHECKS: [element: string, problems: (changelog: string) => s
     ]
   }],
   [AGENT_DELIVERY_RELEASE_ELEMENT, changelog => docRowProblems(agentDeliveryReleaseEntry, AGENT_DELIVERY_RELEASE_ITEMS, changelog)],
+  [AGENT_DELIVERY_CURRENT_RELEASE_ELEMENT, changelog => docRowProblems(agentDeliveryCurrentReleaseEntry, AGENT_DELIVERY_CURRENT_RELEASE_ITEMS, changelog)],
   ...BREAKING_NOTE.map(([part, pattern]): [string, (changelog: string) => string[]] => [
     `the breaking note: ${part}`,
     (changelog) => lacking(flat(linkTexts(releaseNotes(changelog))), [pattern]),
@@ -5083,6 +5105,10 @@ describe('the CHANGELOG release entry, read through OPERATOR_TEXTS (list)', () =
           item === AGENT_DELIVERY_RELEASE_LINK
             ? text.replaceAll(AGENT_DELIVERY_RELEASE_LINK, '(bridge-procedure-removed)')
             : withItemCut(text, agentDeliveryReleaseEntry, item),
+      ]),
+      ...AGENT_DELIVERY_CURRENT_RELEASE_ITEMS.map((item): [string, string, (text: string) => string] => [
+        AGENT_DELIVERY_CURRENT_RELEASE_ELEMENT, `current note lacking ${String(item)}`,
+        text => withItemCut(text, agentDeliveryCurrentReleaseEntry, item),
       ]),
       ...BREAKING_NOTE.map(([part]): [string, string, (text: string) => string] => [`the breaking note: ${part}`, "the breaking note dropped, as in the contract entry", breakingNote]),
       ['`access.json` is kept until rollback is no longer wanted, because the previous CSCB reads it', 'the keep sentence dropped', (text) =>
@@ -10475,8 +10501,8 @@ describe('the manual upgrade and release guidance', () => {
   })
 })
 
-// Bridge-only obligations. Later required-key/runtime/floor changes do not
-// belong here. Existing key tables, example loaders and term scans stay intact.
+// Required-key docs retain the bridge preparation and completed migration path.
+// Existing key tables, example loaders and term scans stay intact.
 const COMPLETE_EXAMPLE_FILES = ['README.md', CONFIGURATION_DOC, CHANNEL_MODES_DOC,
   ...readdirSync(join(import.meta.dir, '..', 'testplans')).filter(name => name.endsWith('.md')).map(name => `testplans/${name}`)]
 test.each(COMPLETE_EXAMPLE_FILES)('%s complete JSON examples declare supported Bots', file => {
@@ -10493,25 +10519,49 @@ test.each(COMPLETE_EXAMPLE_FILES)('%s complete JSON examples declare supported B
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
+const AGENT_DELIVERY_STOP = code(`claude-slack-channel-bots ${CLI_COMMAND_STOP_BOTS}`)
+const AGENT_DELIVERY_STOP_ROWS: readonly DocRow[] = [
+  ['bridge installation checks shutdown using the older still-installed release', unitOf(RUNBOOK_DOC, AGENT_DELIVERY_UPGRADE_HEADING, '1. '), [
+    ci('if an older server is running'), ci('use its still-installed release to run'),
+    AGENT_DELIVERY_STOP, ci('verify it succeeds before replacing it'), ci('Install the bridge'),
+  ]],
+  ['joint installation checks shutdown using the still-installed bridge after confirmation', unitOf(RUNBOOK_DOC, AGENT_DELIVERY_UPGRADE_HEADING, '3. '), [
+    ci('after confirmation'), ci('use the still-installed bridge to run'),
+    AGENT_DELIVERY_STOP, ci('verify it succeeds before installing either package'), ci('Then install the pair'),
+  ]],
+]
+
 const AGENT_DELIVERY_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
+  ...AGENT_DELIVERY_STOP_ROWS.map(row => [RUNBOOK_DOC, row] as const),
   [CONFIGURATION_DOC, ['required declaration, accepted values and per-Bot refusal', sectionOf(CONFIGURATION_DOC, '## Personas (config.json)'), [
     code('agent_delivery'), ...AGENT_DELIVERY_VALUES.map(value => code(JSON.stringify(value))),
     /required/i, /missing|omit/i, /refus/i, /other Bots|other personas|healthy/i,
     '(migration.md#upgrading-to-per-bot-agent-delivery)',
   ]]],
-  [RUNBOOK_DOC, ['bridge preparation adds, reads the preview and confirms before the upgrade', sectionOf(RUNBOOK_DOC, AGENT_DELIVERY_UPGRADE_HEADING), [
+  [RUNBOOK_DOC, ['bridge preparation and coordinated upgrade keep Conversations and restore only the refused Bot', sectionOf(RUNBOOK_DOC, AGENT_DELIVERY_UPGRADE_HEADING), [
+    /Install the 0\.19\.4 bridge first/i,
     code(`"agent_delivery": "${AGENT_DELIVERY_VALUES[0]}"`), /every Claude Bot/i,
     code(CONFIG_FILE_NAME), /read[^.]*preview/i, /confirm/i, /before[^.]*upgrad/i,
-    /no effect/i, /running session/i, /Conversation(?: is)? kept/i, /record/i,
+    /On the bridge, an Agent Delivery-only confirmation has no effect on the Bot or its running session, with its Conversation kept/i,
+    /verify the successful `reload-applied` outcome and the confirmed values in the applied record, `config\.json\.last-applied`, before upgrading/i,
+    ci(`Install this CSCB release and agent-director ${AGENT_DELIVERY_FLOOR_VERSION} together in one coordinated install step`),
+    /Start and verify the Bots return with their Conversations/i,
+    /a Bot still missing `agent_delivery` is refused alone while the others run/i,
+    /Add that Bot's own choice, read and confirm the change to bring it back with its Conversation/i,
+    '(configuration.md#personas-configjson)', '(agent-director.md)',
+    '(../skills/debug-slack-channel-bots/SKILL.md#persona-agent-refused)',
+    '(reload.md#what-a-confirmation-applies)',
     /sav(?:e|ing)[^.]*alone|saving or restarting alone/i,
     '(reload.md#confirming-a-change)',
   ]]],
-  [RUNBOOK_DOC, ['downgrade removes and confirms on 0.19.3 before an earlier loader reads configuration or record', sectionOf(RUNBOOK_DOC, DOWNGRADE_HEADING), [
+  [RUNBOOK_DOC, ['downgrade removes and confirms on the bridge or current release before joint rollback', sectionOf(RUNBOOK_DOC, DOWNGRADE_HEADING), [
     /0\.19\.2 and earlier/i, /refuse[^.]*configuration[^.]*record/i,
     /remove[^.]*`agent_delivery`/i, /every (?:Claude )?Bot/i,
-    /0\.19\.3[^.]*confirm|confirm[^.]*0\.19\.3/i,
+    /confirm on the running 0\.19\.4 bridge or this release/i,
     /before[^.]*earlier[^.]*read/i,
+    /before an earlier loader reads either file/i,
     /verif[^.]*`config\.json\.last-applied`[^.]*no longer[^.]*`agent_delivery`/i,
+    AGENT_DELIVERY_JOINT_ROLLBACK,
   ]]],
   [RELOAD_DOC, ['agent_delivery distinguishes restoration, refusal and valid-to-valid next-Launch changes with its Conversation kept', text => {
     const table = firstTable(requiredSection(text, '## What a confirmation applies', RELOAD_DOC))
@@ -10547,9 +10597,13 @@ const AGENT_DELIVERY_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[]
 ]
 
 const AGENT_DELIVERY_PREPARE_ORDER = [
+  /Install the 0\.19\.4 bridge first/i,
   /add[^.]*"agent_delivery"\s*:\s*"typed"/i,
   /read[^.]*preview/i,
   /\bconfirm\b/i,
+  /verify the successful `reload-applied` outcome/i,
+  ci(`Install this CSCB release and agent-director ${AGENT_DELIVERY_FLOOR_VERSION} together in one coordinated install step`),
+  /Start and verify the Bots return with their Conversations/i,
 ]
 
 describe('required Agent Delivery and retained bridge documentation', () => {
@@ -10564,7 +10618,7 @@ describe('required Agent Delivery and retained bridge documentation', () => {
     }
   })
 
-  test('preparation orders add, read preview, confirm and rejects reordered actions', () => {
+  test('upgrade orders bridge, preparation, applied verification, joint install and return', () => {
     const section = sectionOf(RUNBOOK_DOC, AGENT_DELIVERY_UPGRADE_HEADING)(operatorText(RUNBOOK_DOC))
     expect(orderedTextProblems(section, AGENT_DELIVERY_PREPARE_ORDER)).toEqual([])
     for (const pattern of AGENT_DELIVERY_PREPARE_ORDER.slice(0, -1)) {
@@ -10573,6 +10627,102 @@ describe('required Agent Delivery and retained bridge documentation', () => {
       const at = action.index!
       const edited = section.slice(0, at) + section.slice(at + action[0].length) + ` ${action[0]}`
       expect(orderedTextProblems(edited, AGENT_DELIVERY_PREPARE_ORDER).length).toBeGreaterThan(0)
+    }
+  })
+
+  test.each(AGENT_DELIVERY_STOP_ROWS)('%s: stop and success check precede installation (with reorder sensitivity)', (element, passage) => {
+    const text = passage(operatorText(RUNBOOK_DOC))
+    const order = element.startsWith('bridge installation')
+      ? [ci('use its still-installed release to run'), ci(AGENT_DELIVERY_STOP), ci('verify it succeeds'), ci('Install the bridge')]
+      : [ci('after confirmation'), ci('use the still-installed bridge to run'), ci(AGENT_DELIVERY_STOP), ci('verify it succeeds'), ci('Then install the pair')]
+    expect(orderedTextProblems(text, order)).toEqual([])
+    for (const pattern of order.slice(0, -1)) {
+      const action = text.match(pattern)!
+      expect(action).not.toBeNull()
+      const at = action.index!
+      const edited = text.slice(0, at) + text.slice(at + action[0].length) + ` ${action[0]}`
+      expect(orderedTextProblems(edited, order).length).toBeGreaterThan(0)
+    }
+  })
+
+  test.each([
+    ['split installation', `Install this CSCB release first. Then install agent-director ${AGENT_DELIVERY_FLOOR_VERSION}.`],
+    ['reversed installation', `Install agent-director ${AGENT_DELIVERY_FLOOR_VERSION} first. Then install this CSCB release.`],
+  ])('migration and release reject %s', (_label, replacement) => {
+    for (const [file, passage, item] of [
+      [RUNBOOK_DOC, sectionOf(RUNBOOK_DOC, AGENT_DELIVERY_UPGRADE_HEADING), AGENT_DELIVERY_PREPARE_ORDER[5]],
+      [CHANGELOG_FILE, agentDeliveryCurrentReleaseEntry, AGENT_DELIVERY_JOINT_INSTALL],
+    ] as const) {
+      const text = operatorText(file)
+      const edited = text.replace(item, replacement)
+      expect(edited).not.toBe(text)
+      expect(docRowProblems(passage, [item], edited).length).toBeGreaterThan(0)
+    }
+  })
+
+  test.each([
+    ['bridge context omitted', 'confirm on this release'],
+    ['current context omitted', 'confirm on the running 0.19.4 bridge'],
+    ['CSCB-only rollback', 'roll back CSCB alone'],
+  ])('migration and release reject %s', (_label, replacement) => {
+    const item = _label === 'CSCB-only rollback' ? AGENT_DELIVERY_JOINT_ROLLBACK
+      : /confirm on the running 0\.19\.4 bridge or this release/i
+    for (const [file, passage] of [
+      [RUNBOOK_DOC, sectionOf(RUNBOOK_DOC, DOWNGRADE_HEADING)],
+      [CHANGELOG_FILE, agentDeliveryCurrentReleaseEntry],
+    ] as const) {
+      const text = operatorText(file)
+      const edited = text.replace(item, replacement)
+      expect(edited).not.toBe(text)
+      expect(docRowProblems(passage, [item], edited).length).toBeGreaterThan(0)
+    }
+  })
+
+  test('published bridge and current entries sharing the upgrade link retain independent contracts', () => {
+    const text = operatorText(CHANGELOG_FILE)
+    const audit = (layout: string) => {
+      expect(docRowProblems(agentDeliveryReleaseEntry, AGENT_DELIVERY_RELEASE_ITEMS, layout)).toEqual([])
+      expect(docRowProblems(agentDeliveryCurrentReleaseEntry, AGENT_DELIVERY_CURRENT_RELEASE_ITEMS, layout)).toEqual([])
+    }
+    const layoutsFrom = (source: string) => {
+      // Extract real note units from their audited entries. Rebuild controlled
+      // layouts from bodies, never insert another heading into source history.
+      const entries = headings(source).filter(h => h.level === 2)
+        .map(h => requiredSection(source, h.text, CHANGELOG_FILE))
+      const note = (entry: (text: string) => string, pattern: RegExp): string => {
+        const body = entries.find(body => flat(body) === entry(source))!
+        const notes = textUnits(body).filter(unit => pattern.test(unit))
+        expect(notes).toHaveLength(1)
+        return notes[0]
+      }
+      const optional = note(agentDeliveryReleaseEntry, /^- Optional per-Bot `agent_delivery`/)
+      const downgrade = /remove[^\n]*`agent_delivery`[^\n]*\(docs\/migration\.md#downgrading-to-an-earlier-release\)/i
+      const bridgeNotes = [optional, note(agentDeliveryReleaseEntry, downgrade)].join('\n\n')
+      const currentNotes = [
+        note(agentDeliveryCurrentReleaseEntry, AGENT_DELIVERY_JOINT_INSTALL),
+        note(agentDeliveryCurrentReleaseEntry, /^- \*\*Breaking:\*\* every Claude Bot requires/),
+        note(agentDeliveryCurrentReleaseEntry, downgrade),
+      ].join('\n\n')
+      const bridge = `## 0.19.3 (2026-12-06)\n\n${bridgeNotes}\n`
+      return {
+        combined: `## Unreleased\n\n${currentNotes}\n\n${optional}\n`,
+        separate: `## Unreleased\n\n${currentNotes}\n\n${bridge}`,
+        published: `## Unreleased\n\n## 0.19.4 (2026-12-07)\n\n${currentNotes}\n\n${bridge}`,
+        wrongBridge: `## Unreleased\n\n${currentNotes}\n\n## 0.19.3 (2026-12-06)\n\n${currentNotes}\n`,
+      }
+    }
+    // Audit the untouched file too: normalization must not hide a real defect.
+    audit(text)
+    const initial = layoutsFrom(text)
+    // Re-run the same construction with each modeled source, including sources
+    // which already have a bridge heading or an empty first Unreleased.
+    for (const source of [text, initial.combined, initial.separate, initial.published]) {
+      const { combined, separate, published, wrongBridge } = layoutsFrom(source)
+      for (const layout of [combined, separate, published]) audit(layout)
+      expect(docRowProblems(agentDeliveryReleaseEntry, AGENT_DELIVERY_RELEASE_ITEMS, wrongBridge).length).toBeGreaterThan(0)
+      expect(docRowProblems(agentDeliveryCurrentReleaseEntry, AGENT_DELIVERY_RELEASE_ITEMS, published).length).toBeGreaterThan(0)
+      expect(() => agentDeliveryReleaseEntry(`${published}\n## 0.19.3 (duplicate)\n\nMore notes.\n`))
+        .toThrow('expected one Agent Delivery bridge release entry, found 2')
     }
   })
 })

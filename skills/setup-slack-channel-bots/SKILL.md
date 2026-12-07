@@ -150,13 +150,13 @@ confirmation applies everything `config.json` holds at that moment.
 **Existing setup upgrading to the next release:** follow
 [Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery).
 If needed, the Operator stops the existing server with its installed version
-and installs the 0.19.3 bridge. If the bridge is stopped, the Operator starts
-the 0.19.3 bridge with `claude-slack-channel-bots start` before adding or
+and installs the 0.19.4 bridge. If the bridge is stopped, the Operator starts
+the 0.19.4 bridge with `claude-slack-channel-bots start` before adding or
 confirming Agent Delivery. You never run the stop or start command. If the
 bridge start moved an old state directory from Step 2, locate the configuration
 again and repeat the checks above before any edit.
 
-On the running 0.19.3 bridge, add `"agent_delivery": "typed"` or
+On the running 0.19.4 bridge, add `"agent_delivery": "typed"` or
 `"agent_delivery": "busy_send"` to each Bot using the Operator's choices from
 Step 2; read the preview, confirm and verify the successful `reload-applied`
 outcome. Then install the next release and agent-director 0.19.0 together,

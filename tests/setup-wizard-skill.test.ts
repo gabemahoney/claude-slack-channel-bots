@@ -195,7 +195,7 @@ describe('setup wizard: per-Bot Agent Delivery', () => {
     expect(text).toMatch(/if none are missing[^.]*say so/i)
     const preparation = flat(requiredSection(skill, titled(3, 'Detect the server state'), SKILL_FILE))
     const steps = [
-      'running 0.19.3 bridge', 'add', 'preview', 'confirm', '`reload-applied`',
+      'running 0.19.4 bridge', 'add', 'preview', 'confirm', '`reload-applied`',
       `install the next release and agent-director ${COVERED_AD_VERSION} together`, 'restart',
     ]
     let position = -1
@@ -213,8 +213,8 @@ describe('setup wizard: per-Bot Agent Delivery', () => {
     const detection = flat(requiredSection(skill, titled(3, 'Detect the server state'), SKILL_FILE))
     expect(state).toContain('Locate the existing configuration below, then detect the server state in Step 3 before any edit')
     expect(state).toContain('Use that old directory for the read-only checks in Step 3')
-    const steps = ['server: not running', 'If the bridge is stopped, the Operator starts the 0.19.3 bridge',
-      'before adding or confirming Agent Delivery', 'On the running 0.19.3 bridge, add',
+    const steps = ['server: not running', 'If the bridge is stopped, the Operator starts the 0.19.4 bridge',
+      'before adding or confirming Agent Delivery', 'On the running 0.19.4 bridge, add',
       'preview', 'confirm', '`reload-applied`',
       `install the next release and agent-director ${COVERED_AD_VERSION} together`, 'restart onto that release']
     let position = -1
