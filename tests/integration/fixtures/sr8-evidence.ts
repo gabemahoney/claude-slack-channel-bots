@@ -874,12 +874,47 @@ const stateRead = (v: string | undefined) => {
   try { if (object(JSON.parse(v))) return true } catch { /* a concatenated reader file may be JSONL */ }
   return v.trim().split('\n').every(l => { try { return object(JSON.parse(l)) } catch { return false } })
 }
-const acceptedFor = (queue: any[] | undefined, channel: string, ts: string) => queue?.filter(r => r.kind === 'accepted'
-  && r.reminder_for === undefined && (!r.compact ? r.channel === channel && r.ts === ts
-    : r.compact === 'key' && r.key?.chat_id === channel && r.key?.ts === ts
-      && Number.isSafeInteger(r.seq) && r.seq >= 0
-      && typeof r.received_at === 'number' && Number.isFinite(r.received_at)
-      && typeof r.delivered_at === 'number' && Number.isFinite(r.delivered_at) && r.delivered_at >= r.received_at)) ?? []
+const acceptedFor = (queue: any[] | undefined, channel: string, ts: string) => {
+  const compactFor = (r: any) => r.compact === 'key' && r.key?.chat_id === channel && r.key?.ts === ts
+    && Number.isSafeInteger(r.seq) && r.seq >= 0
+    && typeof r.received_at === 'number' && Number.isFinite(r.received_at)
+    && typeof r.delivered_at === 'number' && Number.isFinite(r.delivered_at) && r.delivered_at >= r.received_at
+  const matches = queue?.filter(r => r.kind === 'accepted' && r.reminder_for === undefined
+    && (!r.compact ? r.channel === channel && r.ts === ts : compactFor(r))) ?? []
+  if (!matches.length) return matches // Preserve the zero-match diagnostic.
+  const groups = new Map<number, any[]>()
+  for (const r of matches) if (Number.isSafeInteger(r.seq) && r.seq >= 0) groups.set(r.seq, [])
+  for (const r of queue ?? []) if (r.kind === 'accepted' && r.reminder_for === undefined && r.compact === 'key'
+    && r.key?.chat_id === channel && r.key?.ts === ts && Number.isSafeInteger(r.seq) && r.seq >= 0 && !groups.has(r.seq)) {
+    groups.set(r.seq, []); matches.push(r) // A valid form must not mask a corrupt second seq.
+  }
+  // A union snapshot can keep an earlier full hold beside its compact key.
+  // Include conflicting same-seq forms before merging, even a foreign key or
+  // invalid compact time: filtering those first would hide corrupt evidence.
+  const selected = new Set(matches), related: any[] = []
+  for (const r of queue ?? []) if (r.kind === 'accepted' && r.reminder_for === undefined
+    && (!r.compact || r.compact === 'key')) {
+    const forms = groups.get(r.seq)
+    if (forms) { forms.push(r); related.push(r) }
+    else if (selected.has(r)) related.push(r)
+  }
+  const result: any[] = [], seen = new Set<number>()
+  // Walk original row order, including corrupt/duplicate groups, so the
+  // bounded multi-match diagnostic retains its queue-ordered descriptions.
+  for (const r of related) {
+    const forms = groups.get(r.seq)
+    if (!forms) { result.push(r); continue }
+    const full = forms.find(f => !f.compact), compact = forms.find(f => f.compact === 'key')
+    if (forms.length === 2 && full && compact && full.channel === channel && full.ts === ts
+      && compactFor(compact) && full.received_at === compact.received_at) {
+      if (seen.has(r.seq)) continue
+      seen.add(r.seq)
+      // Full-only hold/text/source remain available; delivery is the closed key's.
+      result.push({ ...full, key: compact.key, delivered_at: compact.delivered_at })
+    } else result.push(r)
+  }
+  return result
+}
 const namedLines = (text: string | undefined, marker: string, key: string) =>
   text?.split('\n').filter(l => l.includes(`${marker} persona=${key}`) &&
     [':', ' '].includes(l.split(`${marker} persona=${key}`)[1]?.[0])) ?? []

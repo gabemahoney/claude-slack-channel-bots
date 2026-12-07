@@ -2,6 +2,8 @@
 import { expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { AssertionError } from 'node:assert'
+import { fakeToken, BOT_TOKEN_PREFIX, assertNoLeak } from './test-helpers/credentials.ts'
 import { legacyNativeProof, LEGACY_NATIVE_ACK, LEGACY_NATIVE_INPUT } from './real-agent/legacy-native-proof.ts'
 import { parseDeliveryTranscriptRecord, receiptTextMatches } from '../src/delivery-receipt.ts'
 import type { TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
@@ -24,7 +26,7 @@ function fixture() {
 const proof = (f: ReturnType<typeof fixture>) => legacyNativeProof(f.before, f.after, f.entries, adapters)
 
 test.each(['fresh', 'known-path', 'foreign-before-send', 'foreign-after-send', 'missing-transcript', 'changed-known-path',
-  'foreign-cwd', 'missing-answer', 'duplicate-input', 'uncertain-send'])(
+  'foreign-cwd', 'missing-answer', 'duplicate-input', 'uncertain-send', 'wrong-binary', 'client-error', 'client-assertion', 'client-proof-reason', 'normalized-get', 'normalized-status', 'normalized-identity'])(
   'actual legacy driver admission/send/completion flow: %s', async mode => {
     const root = mkdtempSync(join(process.env.HOME!, 'legacy-native-flow-'))
     const home = join(root, 'home'), work = join(root, 'work'), projects = join(home, '.claude/projects/work')
@@ -33,9 +35,18 @@ test.each(['fresh', 'known-path', 'foreign-before-send', 'foreign-after-send', '
     // A fresh native row can have null here despite the legacy client type.
     let current: any = { ...cannedGetResult({ instance_id: instance, agent: 'claude', state: 'waiting', session_id: 'session', cwd: work }),
       jsonl_path: ['known-path', 'changed-known-path'].includes(mode) ? path : null }
-    let sends = 0
-    const raw = makeStubClient({ binaryVersion: '0.17.0', getFn: () => structuredClone(current),
-      statusResult: cannedStatusResult({ state: 'waiting' }),
+    let sends = 0, reads = 0
+    const secret = fakeToken(BOT_TOKEN_PREFIX, 'legacy-client-body')
+    const raw = makeStubClient({ binaryVersion: mode === 'wrong-binary' ? secret : '0.17.0', getFn: () => {
+      reads++
+      if (mode === 'client-proof-reason') throw new Error('native input changed session')
+      if (mode === 'normalized-get' && reads === 4) return { ...current, state: secret }
+      if (mode === 'normalized-identity' && reads === 4) return { ...current, labels: { private: secret } }
+      if (mode === 'client-error') throw new TypeError(secret)
+      if (mode === 'client-assertion') throw new AssertionError({ message: secret })
+      return structuredClone(current)
+    },
+      statusResult: cannedStatusResult({ state: mode === 'normalized-status' ? secret as any : 'waiting' }),
       sendKeysFn: params => {
         sends++
         expect(params).toEqual({ instance_id: instance, text: LEGACY_NATIVE_INPUT })
@@ -55,6 +66,16 @@ test.each(['fresh', 'known-path', 'foreign-before-send', 'foreign-after-send', '
     try {
       const run = await nativeDriverControl(root, 'legacy')
       const context = { root, home, work, instance, raw, pkg: join(import.meta.dir, '..'), evidenceDirectory: root }
+      if (['wrong-binary', 'client-error', 'client-assertion', 'client-proof-reason'].includes(mode)) {
+        let failure
+        try { await run('ready', context) } catch (error) { failure = run.failure(error, 'ready') }
+        const reason = mode === 'wrong-binary' ? 'binary: legacy native consumer selected the wrong AD binary'
+          : mode === 'client-error' ? 'row: TypeError' : mode === 'client-assertion' ? 'row: AssertionError' : 'row: Error'
+        expect(failure).toEqual({ lines: ['FAIL: legacy native input phase lacks its required evidence: ready:' + reason], exitCode: 1 })
+        expect(JSON.stringify(failure)).not.toContain(secret); assertNoLeak(failure)
+        expect(sends).toBe(0)
+        return
+      }
       await run('ready', context)
       expect(existsSync(path)).toBe(false)
       expect(sends).toBe(0)
@@ -70,7 +91,14 @@ test.each(['fresh', 'known-path', 'foreign-before-send', 'foreign-after-send', '
       else await run('send', context)
       expect(sends).toBe(1)
       expect(readFileSync(join(root, 'legacy-native-send-attempted'), 'utf8')).toBe('once\n')
-      if (['fresh', 'known-path'].includes(mode)) {
+      if (mode.startsWith('normalized-')) {
+        let failure
+        try { await run('complete', context) } catch (error) { failure = run.failure(error) }
+        const reason = mode === 'normalized-get' ? 'normalize: normalized get state is not waiting'
+          : mode === 'normalized-status' ? 'normalize: normalized status state is not waiting' : 'identity: legacy consumer changed identity field labels'
+        expect(failure).toEqual({ lines: ['FAIL: legacy native input phase lacks its required evidence: complete:' + reason], exitCode: 1 })
+        expect(JSON.stringify(failure)).not.toContain(secret); assertNoLeak(failure)
+      } else if (['fresh', 'known-path'].includes(mode)) {
         await run('complete', context)
         const result = JSON.parse(readFileSync(join(root, 'legacy-native-input.json'), 'utf8'))
         expect(result).toMatchObject({ session_id: 'session', receipt_uuid: 'input-uuid', inputs: 1, completed_answers: 1, binary_version: '0.17.0' })
@@ -79,7 +107,14 @@ test.each(['fresh', 'known-path', 'foreign-before-send', 'foreign-after-send', '
           : mode === 'missing-transcript' ? 'native input has no post-input transcript'
           : mode === 'changed-known-path' ? 'native input changed known transcript'
           : mode === 'missing-answer' ? 'legacy native acknowledgement missing or duplicated' : 'legacy native input missing or duplicated'
-        await expect(run('complete', context)).rejects.toThrow(reason)
+        let failure
+        try { await run('complete', context) } catch (error) {
+          expect((error as Error).message).toContain(reason)
+          failure = run.failure(error)
+        }
+        expect(failure).toEqual({ lines: ['FAIL: legacy native input phase lacks its required evidence: complete:'
+          + (['missing-answer', 'duplicate-input'].includes(mode) ? 'proof' : 'observe') + ': ' + reason], exitCode: 1 })
+        assertNoLeak(failure)
         expect(existsSync(join(root, 'legacy-native-input.json'))).toBe(false)
       }
       // Return to the admitted identity so this specifically exercises wx,

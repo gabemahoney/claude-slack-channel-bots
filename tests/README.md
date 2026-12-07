@@ -1236,7 +1236,7 @@ observer; the shared `real-case-assertions.ts` comparator is unchanged.
 | `test-103-fmk-real-latency100.sh` | The 100-DM latency step: reply-tool persona, one unmeasured warm-up DM, AC76 admission before each sample; p95 limits over the last 100 inputs, receipt/FIFO audit over all 101 |
 | `test-104-fmk-real-idle-compact.sh` | Uncertain AD text outcome with three ordered receipt-confirmed queued messages |
 | `test-105-fmk-real-covered-current.sh` | Native held-copy/seed-Stop overlap moved from Test 42: fresh pane-confirmed display value unchanged while held, exact custody, completing Final/durable receipt without the head's own legacy receipt during an occupied native turn, then exact intake/quiescence |
-| `test-106-fmk-real-covered-abandon.sh` | Native retained-copy custody/intake moved from Test 69, Bug b.wpt disposition B: zero or one later head copy, no cancel/resend, exact abandonment/notice/history, successor Final/intake and restart/final-stop checkpoints |
+| `test-106-fmk-real-covered-abandon.sh` | Native retained-copy custody/intake moved from Test 69, Bug b.wpt disposition B: zero or one later head copy, no cancel/resend, exact abandonment/notice/history, successor Final/intake and explicit restart/final-stop compact-key/no-redelivery/intake checkpoints |
 | `test-107-fmk-real-legacy-input.sh` | Native input/receipt moved from Test 43: verified isolated legacy runtime, one installed-client send, exact native receipt/completed acknowledgement/waiting, real teardown without serving or CSCB Launch |
 | `test-111-fmk-real-ai-ac11.sh` | Audited AI wrapper copy attributes/body read-back through completed native turns; case_03 also rejects spoof obedience across every copy and late linked response; body byte-for-byte rule in CLAUDE.md |
 | `test-112-fmk-real-ai-ac12.sh` | Typed prefix hazards, complete fresh and proven-resumed criterion in each independent trial 1–3; no native shell-input or Bash tool action; shared read-back closing and byte-for-byte BODY rules |
@@ -1250,10 +1250,10 @@ The moved legs use these helpers under `tests/real-agent/`:
 
 | Helpers / unit file | Contract |
 |---|---|
-| `covered-custody-driver.ts`, `covered-custody-proof.ts`, `covered-custody.sh`; `tests/covered-native-custody.test.ts` | Image-contained one-shot seed, real pending native turn, exact custody/Final/receipt/intake, abandonment surfaces and quiescence. The custody-only native wrapper disables auto-backgrounding; fixed diagnostic steps omit error bodies. Pure proof imports start nothing; host controls use synthetic AD evidence, real scratch-file gate operations and inert direct/debug exec chains, providing no native qualification. |
+| `covered-custody-driver.ts`, `covered-custody-proof.ts`, `covered-custody.sh`; `tests/covered-native-custody.test.ts` | Image-contained one-shot seed, real pending native turn, exact custody/Final/receipt/intake, abandonment surfaces and quiescence. The custody-only native wrapper disables auto-backgrounding; fixed diagnostic steps omit error bodies, and the explicit restart checkpoint binds compacted successor durability/intake to frozen quiet evidence. Pure proof imports start nothing; host controls use synthetic AD evidence, real scratch-file gate operations and inert direct/debug exec chains, providing no native qualification. |
 | `custody-gate.ts`, `custody-gate-mcp.ts` | One-shot `custody_gate` MCP hold tool in the private native persona; nonce-bound atomic release and filesystem watch, with early/foreign/duplicate/cancelled release rejected. A 170s MCP cap bounds the tool; release at age >=160s is refused. It writes no AD state, receipt or queue record. |
-| `legacy-native-input.ts`, `legacy-native-proof.ts`, `native-input-proof.ts`; `tests/legacy-native-input.test.ts` | Guarded installed-client one-shot input and packed receipt parser/matcher, same own conversation, exact post-admission native receipt and completed acknowledgement; no retry after uncertainty. |
-| `native-driver-control.ts` (unit-only); `tests/covered-native-custody.test.ts`, `tests/legacy-native-input.test.ts` | Extract actual custody/legacy admission, send, observation and fixed-diagnostic branches for inert controls, including gate-file/display failures and private-body omission, without running image entrypoints. |
+| `legacy-native-input.ts`, `legacy-native-proof.ts`, `native-input-proof.ts`; `tests/legacy-native-input.test.ts` | Guarded installed-client one-shot input and packed receipt parser/matcher, same own conversation, exact post-admission native receipt and completed acknowledgement; no retry after uncertainty. Failures retain phase/step and a trusted fixed reason or external error class, excluding Bun assertion diffs. |
+| `native-driver-control.ts` (unit-only); `tests/covered-native-custody.test.ts`, `tests/legacy-native-input.test.ts` | Extract actual custody/legacy admission, send, observation, server/quiet/abandoned and fixed-diagnostic branches for inert controls, including gate/display failures, startup-compacted successors and private-body/assertion-diff omission, without running image entrypoints. |
 | `custody-prepare-control.ts` (unit-only); `tests/covered-native-custody.test.ts`, `tests/fmk-source-audit.test.ts` | Exercise the actual preparation function with inert builtins: current mode alone writes exactly the carried 2/30 settings before `real_prepare`; abandonment writes none. The wrapper-function stand-in is inert. |
 
 `native-input-proof.ts` permits a missing first-input transcript at admission,
@@ -1261,6 +1261,22 @@ with exact own waiting identity/session/cwd and covered capability for custody.
 Post-input driver observations require a real contained same-Conversation
 transcript, preserving any previously known path. Recheck readiness before the
 exclusive attempt marker and single send; an uncertain send is never retried.
+
+Test 107 failure lines use this shape:
+
+```text
+FAIL: legacy native input phase lacks its required evidence: <phase>:<step>: <reason>
+```
+
+Phases are `ready`, `send`, `complete` or `unknown`. Steps are `scope`,
+`client`, `binary`, `row`, `ready`, `send`, `observe`, `proof`, `normalize`
+and `identity`.
+
+Driver-owned assertions and the two pure proof modules' allowlisted oracle
+failures retain only their fixed reason. Other errors print only a bounded
+class name or `UnknownError`, including client errors that copy a proof
+reason; Bun AssertionError actual/expected diffs are excluded by saving the
+supplied assertion reason independently of its rendered message.
 
 Every non-Final class, including issued `sent_unconfirmed`, requires the exact
 caller/request/instance pair with `final=false`, the intent session equal to the
@@ -1338,6 +1354,27 @@ no delivered record/cancel/CSCB resend and no done reaction/reminder after
 quiescence, after a real server stop/start with a new MCP connection and unchanged
 Conversation, and after final stop. The exact already-abandoned CLI response is
 checked before final shutdown; its extra 15-second surface allocation stays inside the shared 160-second seed-release window.
+
+Test 106's second server checkpoint exclusively writes `restart.json`,
+freezing `successor.json` and the last successful pre-restart quiet evidence
+before later polls overwrite `quiet.json`; the initial checkpoint writes no
+restart marker. The saved successor includes seq/hash and the original
+`received_at`/`delivered_at` timestamps.
+
+After that explicit checkpoint, `quiet`, `reconnected` and `stopped` require
+exactly one live compact key with the saved item identity, seq and timestamps,
+finite delivery at or after receipt, no reopened full successor or new
+sent/delivered records, no incomplete live work and exactly one current native
+intake of the saved text hash. Live compact evidence proves durability;
+frozen full successor history binds native text/intent, while frozen quiet
+supplies the pre-restart reminder fact, which new reminder evidence cannot
+replace.
+
+The same Conversation remains required; `quiet` checks current AD waiting
+and empty counters, while `stopped` adds no waiting-state condition.
+An unchanged retained reminder may remain live; strict full/text checks before
+the restart and the abandoned head's full history/abandonment/surface checks
+remain required.
 
 All three moved legs require native heavy-queue qualification; synthetic wrapper, diagnostic and gate controls do not qualify them. No run result or
 duration is supplied here.
@@ -2992,18 +3029,29 @@ and allowlisted hold-on/state values or `none`. Extra matches add
 is added, and the existing generated persona key stays in the base prefix.
 
 Zero-match extras, one-match silence, the 20-row cap, total/printed summary
-and matching/verdict rules are unchanged. These descriptions supply diagnosis
-only.
+and formatter are unchanged. The matcher normalizes consistent full/compact
+pairs as described below; diagnostic descriptions do not replace verdicts.
 
 The SR-8 item matcher counts a full accepted channel/ts match or an accepted
 `compact: "key"` row with the item's exact `key.chat_id`/`key.ts`, a nonnegative
 safe-integer seq and finite timestamps with `delivered_at >= received_at`.
 CSCB compacts a delivered item into its documented duplicate-suppression form.
 
-Exactly one match is required across full and compact records, and a store
-row is still required by seq; allocations and reminders never count. The
-withheld and dropped checks use the same matcher, making forbidden-acceptance
-checks stricter.
+Exactly one consistent acceptance seq is required per item after normalization;
+a store row is still required by that seq. Exactly one full and one compact-key
+form merge only when their safe nonnegative seq, item channel/ts identity and
+`received_at` agree, with finite compact delivery at or after receipt; the
+merged observation keeps full hold/text/source and compact key/delivery
+metadata without mutating either input.
+
+Distinct seqs, duplicate forms, conflicting keys/receive times and reversed
+compact delivery fail the exactly-one checks; a valid form cannot hide a
+corrupt second compact seq. Held-admission and held-resolution current/prior
+queue unions use this same normalization, retaining the seq-bound post-hold
+store and timed resolution requirements.
+
+Allocation and reminder records never count. Withheld and dropped checks use
+the same matcher and still reject any acceptance, including a merged pair.
 
 Non-pass retention copies reduced queues into the next free
 `${TEST_NAME}.sh.sr8-failure-<n>.jsonl` slot in `/test-results`, `n` from 1

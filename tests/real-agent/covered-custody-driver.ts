@@ -83,6 +83,11 @@ try {
   assert(setup.instance === instance && setup.key === key, 'foreign custody setup')
   if (phase === 'server') {
     assert(/^[1-9]\d*$/.test(arg!), 'invalid server PID')
+    if (setup.mode === 'abandon' && existsSync(join(directory, 'successor.json'))) {
+      // The second server checkpoint follows pre-restart quiet. Freeze its
+      // full history and reminder before subsequent quiet polls overwrite it.
+      save('restart', { successor: read('successor'), quiet: read('quiet') }, true)
+    }
     appendFileSync(join(directory, 'servers'), arg + '\n', { mode: 0o600 }); process.exit(0)
   }
   if (phase === 'release') {
@@ -226,15 +231,19 @@ try {
         } else {
           const takes = proof.nativeCustodyTakes(after.row, native, rows)
           assert(takes.filter(t => t.text_hash === proof.custodyHash(head.text)).length === 1, 'successor intake missing or duplicated')
-          save('successor', { seq: accepted.seq, hash: proof.custodyHash(head.text) })
+          save('successor', { seq: accepted.seq, hash: proof.custodyHash(head.text), received_at: accepted.received_at,
+            delivered_at: head.records.find(r => r.kind === 'delivered')!.at })
         }
         evidence('final-' + role, { seq: accepted.seq, row: after, lookup: found, history: head.records,
           barrier: active, calls: calls(), native: proof.ownNativeEntries(after.row, native) })
       }
     } else if (phase === 'quiet') {
       const after = await row(), rows = journal()
-      proof.custodyQuiet(rows, after.row, item(rows, setup.mode === 'current' ? 'head' : 'successor').seq)
-      const takes = proof.nativeCustodyTakes(after.row, entries(after.row), rows)
+      const restart = setup.mode === 'abandon' && existsSync(join(directory, 'restart.json')) ? read('restart') : undefined
+      const takes = restart ? proof.compactedSuccessorProof(rows, after.row, entries(after.row), restart.successor, restart.quiet,
+        { chat_id: setup.channel, ts: setup.successor.ts }) : proof.nativeCustodyTakes(after.row, entries(after.row), rows)
+      proof.custodyQuiet(rows, after.row, restart ? restart.successor.seq : item(rows, setup.mode === 'current' ? 'head' : 'successor').seq,
+        restart ? restart.quiet.journal : rows)
       if (setup.mode === 'current') {
         const text = rows.find(r => r.seq === item(rows, 'head').seq && r.kind === 'fixed').parts[0]
         assert(takes.filter(t => t.text_hash === proof.custodyHash(text)).length === 1, 'current head native intake missing or duplicated')
@@ -247,7 +256,9 @@ try {
         assert(after.row[field] === before.row[field], 'restart changed the original native conversation')
       }
       const head = item(rows, 'head'), native = entries(after.row)
-      const takes = proof.nativeCustodyTakes(after.row, native, rows)
+      const restart = arg === 'complete' ? undefined : read('restart')
+      const takes = restart ? proof.compactedSuccessorProof(rows, after.row, native, restart.successor, restart.quiet,
+        { chat_id: setup.channel, ts: setup.successor.ts }) : proof.nativeCustodyTakes(after.row, native, rows)
       const abandoned = rows.find(r => r.kind === 'abandoned' && r.seq === head.seq)
       assert(abandoned, 'missing local abandonment')
       const headHash = proof.custodyHash(rows.find(r => r.kind === 'fixed' && r.seq === head.seq).parts[0])

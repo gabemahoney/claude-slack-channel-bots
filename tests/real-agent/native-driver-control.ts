@@ -13,9 +13,9 @@ export async function nativeDriverControl(root: string, kind: 'custody' | 'legac
   const file = kind === 'custody' ? 'covered-custody-driver.ts' : 'legacy-native-input.ts'
   const source = readFileSync(join(import.meta.dir, file), 'utf8')
   const imports = `
-import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
-import { strict as assert } from 'node:assert'
+import { strict as assert, AssertionError } from 'node:assert'
 import { nativeInputAdmission, nativeInputObservation } from ${JSON.stringify(join(import.meta.dir, 'native-input-proof.ts'))}
 import { legacyNativeReady, legacyNativeProof, LEGACY_NATIVE_INPUT } from ${JSON.stringify(join(import.meta.dir, 'legacy-native-proof.ts'))}
 import * as proof from ${JSON.stringify(join(import.meta.dir, 'covered-custody-proof.ts'))}
@@ -33,37 +33,43 @@ const receipts = { ...receiptModule, packedReceiptAdapters: async () => ({ parse
 ${between(source, '  const read =', '  const pkg =')}
 const setup = read('setup')
 const evidence = save
+const surface = context.surface
+${between(source, "  if (phase === 'server')", "  if (phase === 'release')").replace('process.exit(0)', 'return')}
 ${between(source, '  const journalPath =', '  const surface =')}
 ${between(source, '    const adapters =', '    const barrier =')}
 ${between(source, '    const barrier =', "    if (phase === 'seed-ready')")}
-${between(source, "    if (phase === 'seed-ready')", "    } else if (phase === 'quiet')")}
+${between(source, "    if (phase === 'seed-ready')", "    } else throw new Error('unknown custody phase')")}
 }
 ` : `
 const { packedReceiptAdapters, readTranscripts } = receipts
-${between(source, "    assert.equal(raw.binaryVersion", '  } finally { raw.close() }')}
+${between(source, "    legacyStep = 'binary'", '  } finally { raw.close() }')}
 `
   const output = join(root, kind + '-driver-control.ts')
-  const diagnostics = kind === 'custody' ? between(source, 'type CustodyStep =', '\ntry {') : ''
+  const diagnostics = between(source, kind === 'custody' ? 'type CustodyStep =' : 'type LegacyStep =', '\ntry {')
   const catchStart = source.lastIndexOf('\n} catch (error) {')
-  const catchBody = kind === 'custody' ? source.slice(catchStart + '\n} catch (error) {'.length, source.lastIndexOf('\n}')) : ''
-  const failureControl = kind === 'custody' ? `
-export function failure(error: unknown) {
+  const catchBody = source.slice(catchStart + '\n} catch (error) {'.length, source.lastIndexOf('\n}'))
+  const failureControl = `
+export function failure(error: unknown, phaseArgument = 'complete') {
   const lines: string[] = []
   const console = { error(line: string) { lines.push(line) } }
-  const process = { exitCode: 0 }
+  const process = { exitCode: 0, argv: ['bun', 'control', phaseArgument] }
   ${catchBody}
   return { lines, exitCode: process.exitCode }
 }
-export function labeledFailure(step: CustodyStep, error: unknown) {
+` + (kind === 'custody' ? `export function labeledFailure(step: CustodyStep, error: unknown) {
   try { atStep(step, () => { throw error }) } catch (caught) { return failure(caught) }
 }
-` : ''
+` : `export function labeledFailure(step: LegacyStep, error: unknown) {
+  legacyStep = step
+  return failure(error)
+}
+`)
   writeFileSync(output, imports + `
 const oracleError = proof.CustodyEvidenceError
 ${diagnostics}
 ${failureControl}
 export async function run(phase: string, context: any) {
-  const { root, directory, instance, work, home, client, raw, pkg, evidenceDirectory, key = 'native' } = context
+  const { root, directory, instance, work, home, client, raw, pkg, evidenceDirectory, key = 'native', arg } = context
   const process = { env: { HOME: home, REAL_AGENT_EVIDENCE_DIR: evidenceDirectory,
     SLACK_STATE_DIR: context.state ?? join(root, 'state'), CUSTODY_SHIM: context.shim } }
   const console = { log() {} }
@@ -73,7 +79,7 @@ export async function run(phase: string, context: any) {
   const loaded = await import(output)
   return Object.assign(loaded.run, { failure: loaded.failure, labeledFailure: loaded.labeledFailure }) as
     ((phase: string, context: any) => Promise<void>) & {
-      failure(error: unknown): { lines: string[]; exitCode: number }
+      failure(error: unknown, phase?: string): { lines: string[]; exitCode: number }
       labeledFailure(step: string, error: unknown): { lines: string[]; exitCode: number }
     }
 }
