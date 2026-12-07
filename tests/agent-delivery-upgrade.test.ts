@@ -373,6 +373,7 @@ test.each([['alpha', 3], ['bravo', 2], ['charlie', 4]] as const)('final %s audit
 })
 
 const scenarioSource = readFileSync(join(import.meta.dir, 'integration/test-75-fmk-agent-delivery-upgrade.sh'), 'utf8')
+const printerSource = readFileSync(join(import.meta.dir, 'integration/fixtures/fmk-texts.ts'), 'utf8')
 const harnessSource = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
 function shellFunction(source: string, name: string): string {
   const match = new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'm').exec(source)
@@ -506,8 +507,8 @@ function fifoControl(mutate: (f: FifoCase) => void, call = 't75_fifo alpha bridg
     'set -euo pipefail', 'EVIDENCE="$1/upgrade-evidence"', `declare -A SID=([alpha]=${FIFO_SID}) ID=([alpha]=${FIFO_ID})`,
     'fail() { printf "%s\\n" "$*" >&2; exit 1; }', '_scenario_scratch_file() { :; }', 'sleep() { :; }',
     'shared_queue_snapshot() { cp -- "$3" "$1"; }',
-    shellFunction(scenarioSource, 't75_fifo_summary'), shellFunction(scenarioSource, 't75_fifo_failed_clause'),
-    shellFunction(scenarioSource, 't75_fifo'), call,
+    shellFunction(scenarioSource, 't75_originals'), shellFunction(scenarioSource, 't75_fifo_summary'),
+    shellFunction(scenarioSource, 't75_fifo_failed_clause'), shellFunction(scenarioSource, 't75_fifo'), call,
   ].join('\n'))
   const result = spawnSync('/bin/bash', [script, h.root], {
     env: hostSafeChildEnv(h.home, { tools: ['bash', 'jq', 'cp', 'cat'] }),
@@ -564,6 +565,59 @@ test('the take-in summary keeps the original single-expression verdict', () => {
     'all($sent[]; .session_id==$sid and (.kind!="submitted" or .instance_id==$id))']) expect(summary).toContain(clause)
   // Every restore and bridge caller goes through the clause check.
   expect(scenarioSource.match(/^\s*t75_fifo /gm)).toHaveLength(2)
+})
+// Receipts read the live journal after t75_receipted's snapshot; the wait ends
+// only when that judged snapshot holds a delivered record per fixed seq.
+function receiptedControl(phase: 'bridge' | 'restore', mutate: (f: FifoCase) => void) {
+  const h = scratch()
+  const evidence = join(h.root, 'upgrade-evidence')
+  mkdirSync(evidence, { recursive: true })
+  const f = fifoFixture(); mutate(f)
+  const lines = (rows: object[]) => rows.map(r => JSON.stringify(r)).join('\n') + '\n'
+  // Restore judges the refused-time acceptances (new), not the whole history (original).
+  writeFileSync(join(evidence, `alpha.${phase}.original.jsonl`), lines(phase === 'restore' ? [{ seq: 9, kind: 'accepted' }] : f.originals))
+  if (phase === 'restore') writeFileSync(join(evidence, 'alpha.restore.new.jsonl'), lines(f.originals))
+  writeFileSync(join(h.root, 'live.jsonl'), lines(f.history))
+  const complete = JSON.stringify({ accepted: phase === 'restore' ? 4 : 2, complete: true, progress: phase === 'restore' ? 4 : 2, incomplete: 0 })
+  const script = join(h.root, 'receipted-control.sh')
+  writeFileSync(script, [
+    'set -euo pipefail', 'EVIDENCE="$1/upgrade-evidence"', 'LIVE="$1/live.jsonl"',
+    'shared_queue_snapshot() { cp -- "${LIVE}" "$1"; }', `shared_queue_receipts() { printf '%s\\n' '${complete}'; }`,
+    shellFunction(scenarioSource, 't75_originals'), shellFunction(scenarioSource, 't75_receipted'),
+    `t75_receipted alpha ${phase}`,
+  ].join('\n'))
+  const result = spawnSync('/bin/bash', [script, h.root], {
+    env: hostSafeChildEnv(h.home, { tools: ['bash', 'jq', 'cp'] }),
+    cwd: h.root, encoding: 'utf8', timeout: 5_000,
+  })
+  expect(result.error).toBeUndefined(); expect(result.signal).toBeNull()
+  return result
+}
+test.each(['bridge', 'restore'] as const)('%s receipts complete on the live journal do not end the wait until the judged snapshot holds every delivered record', phase => {
+  expect(receiptedControl(phase, () => {}).status).toBe(0)
+  expect(receiptedControl(phase, f => drop(f, r => r.kind === 'delivered' && r.seq === 2)).status).toBe(1)
+  expect(receiptedControl(phase, f => drop(f, r => r.kind === 'delivered')).status).toBe(1)
+})
+test('the stale snapshot the wait now refuses still fails the unchanged delivered_equal_fixed clause', () => {
+  const { result } = fifoControl(f => drop(f, r => r.kind === 'delivered' && r.seq === 2))
+  expect(result.stderr).toBe('bridge: foreign, duplicate, missing or out-of-order take-in (alpha: delivered_equal_fixed false)\n')
+})
+test('the wait and the take-in judge the same originals, through t75_originals', () => {
+  expect(shellFunction(scenarioSource, 't75_receipted')).toContain('"$(t75_originals "${key}" "${phase}")"')
+  expect(shellFunction(scenarioSource, 't75_fifo')).toContain('originals="$(t75_originals "${key}" "${phase}")"')
+  for (const name of ['t75_receipted', 't75_fifo']) expect(shellFunction(scenarioSource, name)).not.toContain('new.jsonl')
+  expect(shellFunction(scenarioSource, 't75_originals')).toContain('"${EVIDENCE}/$1.restore.new.jsonl"')
+})
+// fmk-texts.ts writes its value with Bun.write(Bun.stdout); an empty value
+// truncates a regular-file stdout, the runner's script log. Test 75 never lets
+// an empty-value check printer inherit that log.
+test('Test 75 sends its empty-value check printers to /dev/null, never to the script log', () => {
+  expect(printerSource).toContain('await Bun.write(Bun.stdout, value)')
+  for (const helper of ['configuration_application_preserved', 'configuration_record_matches']) {
+    const calls = scenarioSource.split('\n').filter(line => new RegExp(`^\\s*${helper} `).test(line))
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatch(/ > \/dev\/null( |$)/)
+  }
 })
 const BRIDGE_MCP = { event: 'connected', session_id: 'bridge-session', reason: 'start', pid: 100 }
 const PROBE_MCP = { event: 'connected', session_id: 'probe-session', reason: 'start', pid: 300 }

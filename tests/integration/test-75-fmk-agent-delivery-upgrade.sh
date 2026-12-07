@@ -165,7 +165,24 @@ t75_receipted() {
     shared_queue_snapshot "${EVIDENCE}/${key}.${phase}.history.jsonl" "${key}" "${EVIDENCE}/${key}.${phase}.history.jsonl" || return 1
     shared_queue_receipts "${key}" "${EVIDENCE}/${key}.${phase}.original.jsonl" "${EVIDENCE}/${key}.${phase}.history.jsonl" \
         > "${EVIDENCE}/${key}.${phase}.receipts.json" 2> "${EVIDENCE}/${key}.${phase}.receipts.err" || return 1
-    jq -e --argjson expected "${expected}" '.accepted==$expected and .complete==true and .progress==$expected and .incomplete==0' "${EVIDENCE}/${key}.${phase}.receipts.json" > /dev/null
+    jq -e --argjson expected "${expected}" '.accepted==$expected and .complete==true and .progress==$expected and .incomplete==0' "${EVIDENCE}/${key}.${phase}.receipts.json" > /dev/null || return 1
+    # Receipts read the live journal after this snapshot, so keep polling until
+    # the snapshot t75_fifo judges also holds the documented completion
+    # evidence: a delivered record for every fixed seq of the phase's originals.
+    jq -se --slurpfile originals "$(t75_originals "${key}" "${phase}")" '
+      . as $rows | ($originals|map(.seq)) as $seqs |
+      all($rows[]|select(.kind=="fixed" and (.seq as $s|$seqs|index($s))!=null)|.seq;
+        . as $f | any($rows[]; .kind=="delivered" and .seq==$f))' \
+        "${EVIDENCE}/${key}.${phase}.history.jsonl" > /dev/null
+}
+# The acceptances a phase's take-in is judged on: the retained bridge items, or
+# at restore the two refused-time acceptances.
+t75_originals() {
+    if [[ "$2" == restore ]]; then
+        printf '%s\n' "${EVIDENCE}/$1.restore.new.jsonl"
+    else
+        printf '%s\n' "${EVIDENCE}/$1.$2.original.jsonl"
+    fi
 }
 # The take-in check, one clause per field, as metadata only: seqs, counts and
 # booleans, never message text. The verdict is every clause true.
@@ -195,8 +212,8 @@ t75_fifo_summary() {
 t75_fifo_failed_clause() { jq -r '[.clauses|to_entries[]|select(.value!=true)|.key]|first // ""' <<< "$1"; }
 t75_fifo() {
     local key="$1" phase="$2" transcript="$3" baseline="$4" summary clause late
-    local originals="${EVIDENCE}/${key}.${phase}.original.jsonl"
-    [[ "${phase}" != restore ]] || originals="${EVIDENCE}/${key}.${phase}.new.jsonl"
+    local originals
+    originals="$(t75_originals "${key}" "${phase}")"
     _scenario_scratch_file "${transcript}"
     cp -- "${transcript}" "${EVIDENCE}/${key}.${phase}.transcript.jsonl"
     summary="$(t75_fifo_summary "${key}" "${EVIDENCE}/${key}.${phase}.transcript.jsonl" "${originals}" \
@@ -483,7 +500,9 @@ cp -- "${SLACK_STATE_DIR}/config.json.last-applied" "${EVIDENCE}/restore.before"
 jq '.personas[2].agent_delivery="typed"' "${SLACK_STATE_DIR}/config.json" | write_config
 wait_until 30 'restoration preview absent' pending_has_line "$(matcher "$(persona_ref charlie)" "${RESTORE_CLAUSE}")"
 check_pending_layout restoration in_place=1
-configuration_application_preserved "${SLACK_STATE_DIR}/config.json" "${EVIDENCE}/restore.before" "${SLACK_STATE_DIR}/config.json.last-applied" || fail 'preview changed applied facts'
+# The printer writes its empty check value with Bun.write(Bun.stdout), which
+# truncates a regular-file stdout: never let it inherit the script's log.
+configuration_application_preserved "${SLACK_STATE_DIR}/config.json" "${EVIDENCE}/restore.before" "${SLACK_STATE_DIR}/config.json.last-applied" > /dev/null || fail 'preview changed applied facts'
 cmp -s "${EVIDENCE}/charlie.refused-journal.jsonl" "${SLACK_STATE_DIR}/queue/charlie.jsonl" || fail 'refused queue progressed before confirmation'
 RESTORE_FROM="$(ad_shim_mark)"
 t75_refused "${RESTORE_FROM}"
@@ -494,7 +513,7 @@ mv -- "${SLACK_STATE_DIR}/config.json.pending" "${SLACK_STATE_DIR}/config.json.a
 t75_applied() {
     [[ ! -e "${SLACK_STATE_DIR}/config.json.apply" && ! -e "${SLACK_STATE_DIR}/config.json.pending" &&
        "$(count_log "${APPLIED}")" == "$((APPLIED_BEFORE + 1))" ]] &&
-        configuration_record_matches "${SLACK_STATE_DIR}/config.json" "${SLACK_STATE_DIR}/config.json.last-applied"
+        configuration_record_matches "${SLACK_STATE_DIR}/config.json" "${SLACK_STATE_DIR}/config.json.last-applied" > /dev/null
 }
 wait_until 30 'restoration confirmation did not apply exactly once' t75_applied
 t75_same_session charlie not_covered
