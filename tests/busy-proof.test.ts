@@ -3,7 +3,8 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assertBusyProof, BUSY_PROOF_WAIT_MS, emitBusyProofFailure, pollBusyProof, type BusyProofSnapshot } from './integration/fixtures/busy-proof.ts'
-import type { TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
+import { claudeWakePrefix, claudeWakeSuffix, type TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
+import { CLAUDE_COVERED_FORM_B_VERSION } from './fixtures/claude-covered-versions.ts'
 import { retainFailureLine } from './real-agent/ai-failure-diagnostics.ts'
 import { assertNoLeak, fakeToken } from './test-helpers/credentials.ts'
 
@@ -20,6 +21,70 @@ function snapshot(complete: boolean, body = 'private body'): BusyProofSnapshot {
     journal: [{ kind: 'accepted', seq: 2, source: 'slack', received_at: 200 }, { kind: 'fixed', seq: 2, parts: [body] }], own }
 }
 const prove = (value: BusyProofSnapshot) => assertBusyProof(value, 2, () => ({ duplicates: 0 }), (actual, expected) => actual === expected)
+
+function coveredSnapshot(turn: 'same' | 'next' = 'next', coverage: 'delivered' | 'submitted' = 'delivered'): BusyProofSnapshot {
+  const value = snapshot(true), body = value.journal[1].parts[0]
+  // The covered 2ff28f busy_send wake follows turn 1's end_turn in this session.
+  // The measured Form B version admits the kind-only task-notification origin.
+  const wake = record(turn === 'same' ? 30 : 50, turn === 'same' ? 450 : 550, {
+    type: 'user', uuid: 'covered-wake', sessionId: 'session', version: CLAUDE_COVERED_FORM_B_VERSION,
+    origin: { kind: 'task-notification' },
+    message: { role: 'user', content: claudeWakePrefix + '[agent-director: message 1 of 1]\n' + body + claudeWakeSuffix },
+  })
+  value.own.splice(2, 1)
+  value.own.splice(turn === 'same' ? 2 : 3, 0, wake)
+  value.journal.push(coverage === 'delivered'
+    ? { kind: 'delivered', seq: 2, part: 1, receipt: { path: 'agent-director:get-delivery' } }
+    : { kind: 'submitted', seq: 2, part: 1, attempt: 1 })
+  return value
+}
+
+test.each([
+  { turn: 'same', coverage: 'delivered' }, { turn: 'next', coverage: 'delivered' },
+  { turn: 'same', coverage: 'submitted' }, { turn: 'next', coverage: 'submitted' },
+] as const)('covered busy take-in passes in the $turn turn ($coverage)', ({ turn, coverage }) => {
+  const value = coveredSnapshot(turn, coverage), wake = value.own.find(e => e.value.uuid === 'covered-wake')!
+  expect(prove(value)).toMatchObject({ turn, taken_in_at: wake.at })
+})
+
+test.each(['foreign path', 'foreign session', 'before tool offset', 'before acceptance', 'nonfinite timestamp',
+  'prefix text', 'superset text', 'two turn boundaries', 'human origin', 'missing origin',
+  'missing prefix', 'missing suffix', 'ambiguous batch'])('covered busy take-in rejects %s', fault => {
+  const value = coveredSnapshot(), wake = value.own.at(-1)!, body = value.journal[1].parts[0]
+  if (fault === 'foreign path') wake.path = '/foreign/session.jsonl'
+  if (fault === 'foreign session') { wake.path = '/isolated/foreign-session.jsonl'; wake.value.sessionId = 'foreign-session' }
+  if (fault === 'before tool offset') wake.offset = 5
+  if (fault === 'before acceptance') wake.at = 199
+  if (fault === 'nonfinite timestamp') wake.at = Infinity
+  if (fault === 'prefix text' || fault === 'superset text') wake.value.message.content = claudeWakePrefix
+    + '[agent-director: message 1 of 1]\n' + (fault === 'prefix text' ? body.slice(0, -1) : body + ' extra') + claudeWakeSuffix
+  if (fault === 'two turn boundaries') value.own.splice(-1, 0, record(45, 525, {
+    type: 'assistant', message: { id: 'another-turn', stop_reason: 'end_turn', content: [{ type: 'text', text: 'another answer' }] },
+  }))
+  if (fault === 'human origin') wake.value.origin = { kind: 'human' }
+  if (fault === 'missing origin') delete wake.value.origin
+  if (fault === 'missing prefix') wake.value.message.content = wake.value.message.content.slice(claudeWakePrefix.length)
+  if (fault === 'missing suffix') wake.value.message.content = wake.value.message.content.slice(0, -claudeWakeSuffix.length)
+  if (fault === 'ambiguous batch') wake.value.message.content = claudeWakePrefix
+    + '[agent-director: message 1 of 2]\n' + body
+    + '\n\n[agent-director: message 2 of 2]\nsecond\n\n[agent-director: message 2 of 2]\nthird' + claudeWakeSuffix
+  // A permissive legacy matcher must never admit inexact covered text.
+  expect(() => assertBusyProof(value, 2, () => ({ duplicates: 0 }),
+    (actual, expected) => actual.startsWith(expected) || expected.startsWith(actual))).toThrow(fault === 'two turn boundaries'
+    ? 'busy message was taken in later than the next turn' : 'busy take-in has no same-session timestamp/identity')
+})
+
+test.each(['delivered', 'submitted'] as const)('legacy take-in cannot satisfy a covered busy part (%s)', coverage => {
+  const value = snapshot(true)
+  value.journal.push(coveredSnapshot('same', coverage).journal.at(-1))
+  expect(() => prove(value)).toThrow('busy take-in has no same-session timestamp/identity')
+})
+
+test('covered take-in cannot satisfy a legacy busy part', () => {
+  const value = coveredSnapshot()
+  value.journal.pop()
+  expect(() => prove(value)).toThrow('busy take-in has no same-session timestamp/identity')
+})
 
 function nextTurnSnapshot(): BusyProofSnapshot {
   const value = snapshot(true)
@@ -204,4 +269,23 @@ test('polling does not accept an earlier terminal record or an unrelated tool re
     }, prove, () => {}, clock)).rejects.toThrow(mutation === 'earlier' ? 'completed tool turn evidence missing' : 'no unique matching result')
     expect(clock.now()).toBe(BUSY_PROOF_WAIT_MS)
   }
+})
+
+test('TR27-1 covered busy take-in accepts batch slot 2 with its wrapper timestamp', () => {
+  const value = coveredSnapshot(), wake = value.own.at(-1)!, body = value.journal[1].parts[0]
+  wake.value.message.content = claudeWakePrefix + '[agent-director: message 1 of 2]\nother text'
+    + '\n\n[agent-director: message 2 of 2]\n' + body + claudeWakeSuffix
+  expect(prove(value)).toMatchObject({ turn: 'next', taken_in_at: wake.at })
+})
+
+test.each([true, false])('TR27-1 covered candidate order (foreign first=%s)', foreignFirst => {
+  const value = coveredSnapshot(), wake = value.own.at(-1)!, foreign = structuredClone(wake)
+  foreign.path = '/foreign/session.jsonl'
+  foreign.value.uuid = 'foreign-covered-wake'
+  foreign.offset = 60
+  foreign.at = 600
+  if (foreignFirst) value.own.splice(-1, 0, foreign)
+  else value.own.push(foreign)
+  if (foreignFirst) expect(() => prove(value)).toThrow('busy take-in has no same-session timestamp/identity')
+  else expect(prove(value)).toMatchObject({ turn: 'next', taken_in_at: wake.at })
 })
