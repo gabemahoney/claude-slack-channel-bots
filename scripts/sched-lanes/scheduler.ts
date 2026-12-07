@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { closeSync, fsyncSync, openSync, renameSync, unlinkSync, writeSync } from 'node:fs'
 import { durableWriteFileSync } from '../../src/atomic-write.ts'
 import { join } from 'node:path'
-import type { Job, Plan } from './plan.ts'
+import { selectedJobs, type Job, type Plan } from './plan.ts'
 import { BOT, BURST_HOSTS, BURST_HOST_MUTEX, BURST_ISOLATION, BURST_PARALLEL_LIMIT, CHANNEL, CLAUDE_SECRET, CODEX_HOST, type BurstIsolation } from './settings.ts'
 
 export interface RecordJob { phase: 'submitting' | 'submitted'; id?: string; host: string | null }
@@ -107,7 +107,7 @@ export async function runJobs(output: string, state: RunState, scheduler: Schedu
   const isolation = recordedIsolation(state)
   const unpinned = unpinnedBursts(isolation)
   const burstLimit = isolation === 'exclusive-serial' ? 1 : BURST_PARALLEL_LIMIT
-  const selected = state.plan.jobs.filter(j => j.executor === 'scheduler' && state.plan.parts.includes(j.part))
+  const selected = selectedJobs(state.plan)
   const ids = new Set<string>()
   for (const [key, record] of Object.entries(state.jobs)) {
     const job = selected.find(j => j.key === key)

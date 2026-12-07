@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, lstatSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
-import type { Candidate, Plan } from './plan.ts'
+import { selectedJobs, type Candidate, type Plan } from './plan.ts'
 
 const CANDIDATE_FILES = ['agent-director', 'client.tgz', 'agent-director-admin', 'install.sh']
 const CANDIDATE_OVERLAY = 'docker/ad-candidate-overlay.sh'
@@ -212,7 +212,8 @@ export function prepareContexts(tree: string, output: string, plan: Plan): Recor
     const heavy = image === 'heavy' ? readFileSync(join(tree, 'docker/Dockerfile.real-agent'), 'utf8') : null
     const dockerfile = imageDockerfile(base, lane, heavy, plan.commit, plan.candidate, image)
     writeFileSync(join(ctx, 'Dockerfile'), dockerfile)
-    for (const job of plan.jobs.filter(j => j.executor === 'scheduler' && (j.matrix ? 'heavy' : 'lane') === image)) {
+    const catalog = [...plan.jobs, ...(plan.selection ? selectedJobs(plan).filter(job => job.matrix) : [])]
+    for (const job of catalog.filter(j => j.executor === 'scheduler' && (j.matrix ? 'heavy' : 'lane') === image)) {
       // Full commit + part cannot fit jobsched's 40-character name limit.
       const jobDockerfile = plan.candidate ? imageDockerfile(base, lane, heavy, plan.commit, plan.candidate, job.key) : dockerfile
       writeFileSync(join(ctx, `Dockerfile.${job.key}`), `${jobDockerfile}\nLABEL cscb.sched-lanes.part="${job.key}"\n`)

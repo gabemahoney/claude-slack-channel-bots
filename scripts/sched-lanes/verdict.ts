@@ -1,6 +1,6 @@
 import { burstIntegrityProblems, type BurstIdentity } from './integrity.ts'
 import type { MatrixResult } from '../real-agent-matrix.ts'
-import { assertCoverage, type Job, type Modules, type Plan } from './plan.ts'
+import { assertCoverage, assertSelection, selectedJobs, type Job, type Modules, type Plan } from './plan.ts'
 import { jobContext, jobName, placementProblem, type PlacementState, type Status } from './scheduler.ts'
 import { PARTS } from './settings.ts'
 import type { CollabEvidence } from './collab1.ts'
@@ -12,11 +12,13 @@ export interface Evidence {
   oomKilled: boolean | null; oomNotes: string[]; redacted: boolean; collectionProblems: string[]
 }
 export interface CandidateIdentity { runtime: string; commit: string; client: string }
+type Outcome = 'PASS' | 'FAIL' | 'not selected'
 export interface Verdict {
   outcome: 'PASS' | 'FAIL'; commit: string; reasons: string[]
-  parts: Record<string, 'PASS' | 'FAIL'>; heavy: 'PASS' | 'FAIL'
+  parts: Record<string, Outcome>; heavy: Outcome
   results: Record<string, MatrixResult[]>
   candidate?: CandidateIdentity | null
+  jobs?: Record<string, Outcome>
 }
 /** Only actual overlay output, never a Dockerfile command or arbitrary log text. */
 function candidateIdentity(output: string, job: Job): CandidateIdentity {
@@ -67,17 +69,21 @@ export function schedulerProblems(output: string, plan: Plan, job: Job, evidence
 }
 export function mergeVerdict(output: string, plan: Plan, evidence: Evidence[], modules: Modules, collab: CollabEvidence = { problems: ['collab1 part missing'], results: [] }, identity?: BurstIdentity & PlacementState): Verdict {
   const reasons: string[] = [], results: Record<string, MatrixResult[]> = {}
-  const parts: Record<string, 'PASS' | 'FAIL'> = Object.fromEntries(PARTS.map(p => [p, 'PASS']))
-  try { assertCoverage(plan, modules) } catch (error) { reasons.push((error as Error).message); for (const p of PARTS) parts[p] = 'FAIL' }
+  const chosen = selectedJobs(plan)
+  const jobs = plan.selection ? chosen : plan.jobs.filter(job => job.executor === 'scheduler')
+  const outcomes: Record<string, Outcome> = Object.fromEntries([...plan.jobs, ...(plan.selectedHeavyJobs ?? [])].map(job => [job.key, 'not selected']))
+  const parts: Record<string, Outcome> = Object.fromEntries(PARTS.map(p => [p, plan.selection && !chosen.some(job => job.part === p) ? 'not selected' : 'PASS']))
+  try { assertCoverage(plan, modules); assertSelection(plan, modules) } catch (error) { reasons.push((error as Error).message); for (const p of PARTS) parts[p] = 'FAIL' }
   const seenIds = new Set<string>()
   let candidate: CandidateIdentity | undefined
   for (const item of evidence) {
-    if (seenIds.has(item.id) || !plan.jobs.some(j => j.executor === 'scheduler' && j.key === item.key)) reasons.push('duplicate job ID or extra job evidence')
+    if (seenIds.has(item.id) || !jobs.some(j => j.key === item.key)) reasons.push('duplicate job ID or extra job evidence')
     seenIds.add(item.id)
   }
-  for (const job of plan.jobs.filter(j => j.executor === 'scheduler')) {
+  for (const job of jobs) {
     const matches = evidence.filter(e => e.key === job.key)
     const problems: string[] = []
+    outcomes[job.key] = 'PASS'
     if (!plan.parts.includes(job.part)) problems.push('part not run')
     if (matches.length !== 1) problems.push(`job exists ${matches.length} times, expected exactly once`)
     const item = matches.length === 1 ? matches[0]! : undefined
@@ -110,16 +116,19 @@ export function mergeVerdict(output: string, plan: Plan, evidence: Evidence[], m
         }
       }
     }
-    if (problems.length) { parts[job.part] = 'FAIL'; reasons.push(...problems.map(p => `${job.key}: ${p}`)) }
+    if (problems.length) { outcomes[job.key] = 'FAIL'; parts[job.part] = 'FAIL'; reasons.push(...problems.map(p => `${job.key}: ${p}`)) }
   }
   const integrity = burstIntegrityProblems(output, plan, modules, identity)
   if (integrity.length) { parts.bursts = 'FAIL'; reasons.push(...integrity) }
-  if (!plan.parts.includes('codex') || collab.problems.length) {
+  if (plan.selection) {
+    if (collab.results.length || collab.manifest || collab.proof || collab.problems.includes('evidence for unselected collab1 part')) reasons.push('extra evidence for unselected collab1 part')
+  } else if (!plan.parts.includes('codex') || collab.problems.length) {
     parts.codex = 'FAIL'
     reasons.push(...(!plan.parts.includes('codex') ? ['collab1 Codex part not run'] : collab.problems))
   }
-  results['job-codex'] = collab.results
+  if (!plan.selection) results['job-codex'] = collab.results
   return { outcome: reasons.length ? 'FAIL' : 'PASS', commit: plan.commit, reasons, parts,
-    heavy: parts.heavy === 'PASS' && parts.codex === 'PASS' && !reasons.includes('duplicate job ID or extra job evidence') ? 'PASS' : 'FAIL', results,
+    heavy: plan.selection ? parts.heavy : parts.heavy === 'PASS' && parts.codex === 'PASS' && !reasons.includes('duplicate job ID or extra job evidence') ? 'PASS' : 'FAIL', results,
+    ...(plan.selection ? { jobs: outcomes } : {}),
     ...(plan.candidate ? { candidate: candidate ?? null } : {}) }
 }

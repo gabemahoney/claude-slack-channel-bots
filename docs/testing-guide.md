@@ -4,8 +4,8 @@ For lane 2b and the heavy run on the shared development box, follow
 [the scheduler lanes kit](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run).
 The 17 bursts and commit-derived heavy Claude invocations run on scheduler
 hosts; test-41 and the commit-derived Codex trials run through the operator
-entry on collab1, using its own login and gpt-6.1-sol. The main driver never uses SSH. All three parts must
-pass, with unchanged assertions and Codex credential isolation.
+entry on collab1, using its own login and gpt-6.1-sol. The main driver never uses SSH. Full-check evidence requires all three parts
+to pass, with unchanged assertions and Codex credential isolation.
 The remote helper refuses all Claude environment variables and `GH_TOKEN`.
 The proof-only commit exception and its test-tree equality check are documented
 with that procedure; normal full-check evidence requires one commit.
@@ -660,6 +660,12 @@ For lane 2b and the heavy run, `sched-lanes.ts` accepts the same run-only
 It uses SELECTIVE/non-gate results, with exit 3 for PASS and candidate dry
 runs, and reports collab1 Codex as not on the candidate. It never replaces
 the ordinary release gate.
+
+The scheduler also accepts run-only `--scripts N,...` and paired
+`--claude-versions V1,V2 --heavy-scripts FILE,...`; see [per-script selection](../docker/README.md#per-script-selection).
+Selected PASS and dry runs exit 3 with SELECTIVE/non-gate results, including
+with an overlay; unselected jobs and collab1 are not required, and their
+evidence is refused. These runs never replace the ordinary release gate.
 
 The shim and controls are TypeScript: `fixtures/agent-director-busy-send.ts`
 and `fixtures/busy-send-controls.ts`; no Python fixture is used.

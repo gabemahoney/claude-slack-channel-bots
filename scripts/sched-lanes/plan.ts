@@ -21,11 +21,14 @@ export interface Job {
 export interface Candidate {
   sourceDir: string; files: Record<string, string>; overlaySha256: string; clientFixtureSha256: string; buildNonce: string
 }
+export interface ScriptSelection { scripts?: string[]; claudeVersions?: string[]; heavyScripts?: string[] }
 export interface Plan {
   commit: string; latest: string; parts: Part[]; model: string; aiModel: string; baseUrl: string
   codexModel: string; pids: number; canaryBytes: number; jobs: Job[]
   otherLanes: { lane1: string[]; lane2a: string[]; exclusive: string[] }
   candidate?: Candidate
+  selection?: ScriptSelection
+  selectedHeavyJobs?: Job[]
 }
 export function fullCommit(value: string): string {
   if (!/^[a-fA-F0-9]{40}$/.test(value)) throw new Error('COMMIT must be a full 40-hex SHA')
@@ -126,6 +129,88 @@ export function inventoryCounts(plan: Plan): { claudeByContainer: number[]; clau
   return { claudeByContainer, claude, codex, total: claude + codex }
 }
 
+function selectedList(values: string[] | undefined): void {
+  if (values !== undefined && (!Array.isArray(values) || !values.length || !uniqueValues(values, value => typeof value === 'string' && value.length > 0 && !/[\x00-\x20\x7f]/.test(value)))) throw new Error('Invalid or duplicate script selection')
+}
+/** Resolve aliases before comparing/persisting; never silently deduplicate requests. */
+function normalizedSelection(plan: Plan, selection?: ScriptSelection, heavyNames?: readonly string[]): ScriptSelection | undefined {
+  if (selection === undefined) return undefined
+  if (!selection || Object.keys(selection).some(key => !['scripts', 'claudeVersions', 'heavyScripts'].includes(key))) throw new Error('Invalid script selection')
+  for (const values of [selection.scripts, selection.claudeVersions, selection.heavyScripts]) selectedList(values)
+  if ((selection.claudeVersions === undefined) !== (selection.heavyScripts === undefined)) throw new Error('Heavy scripts and Claude versions must be selected together')
+  const result: ScriptSelection = {}
+  if (selection.scripts) {
+    const bursts = plan.jobs.filter(job => job.part === 'bursts' && job.executor === 'scheduler')
+    const resolved = selection.scripts.map(value => bursts.find(job => job.scripts[1] === value || (/^[1-9][0-9]*$/.test(value) && job.key === `test-${value}`)))
+    if (resolved.some(job => !job) || new Set(resolved).size !== resolved.length) throw new Error('Unknown or duplicate burst selection')
+    result.scripts = bursts.filter(job => resolved.includes(job)).map(job => job.scripts[1]!)
+  }
+  if (selection.claudeVersions) {
+    const versions = [...new Set(plan.jobs.flatMap(job => job.matrix ? [job.matrix.version] : []))]
+    const available = heavyNames ?? [...new Set(plan.jobs.flatMap(job => job.matrix?.invocations.filter(i => i.model === 'default' && i.script.startsWith('real-agent/')).map(i => i.script.slice('real-agent/'.length)) ?? []))]
+    if (selection.claudeVersions.some(version => !versions.includes(version)) || selection.heavyScripts!.some(file => !available.includes(file))) throw new Error('Unknown heavy script or Claude version selection')
+    result.claudeVersions = versions.filter(version => selection.claudeVersions!.includes(version))
+    result.heavyScripts = available.filter(file => selection.heavyScripts!.includes(file))
+  }
+  if (!Object.keys(result).length) throw new Error('Empty script selection')
+  return result
+}
+/** This preflight uses the full saved inventory and makes no scheduler calls. */
+export function selectionMatches(plan: Plan, request?: ScriptSelection): boolean {
+  try { return JSON.stringify(normalizedSelection(plan, request)) === JSON.stringify(normalizedSelection(plan, plan.selection)) }
+  catch { return false }
+}
+function selectedMatrices(selection: ScriptSelection): Matrix.MatrixJob[] {
+  return (selection.claudeVersions ?? []).map(version => ({ version, runtimeLatest: false,
+    invocations: selection.heavyScripts!.flatMap(file => [1, 2, 3].map(trial => ({ script: `real-agent/${file}`, trial, model: 'default' as const }))) }))
+}
+/** Compare exact invocation multisets without changing the archived execution order. */
+function selectedMatrixContents(matrices: Matrix.MatrixJob[]): string {
+  return JSON.stringify(matrices.map(matrix => ({ ...matrix, invocations: matrix.invocations.map(item => {
+    if (Object.keys(item).sort().join(',') !== 'model,script,trial') throw new Error('Selected job inventory drift')
+    return JSON.stringify([item.script, item.trial, item.model])
+  }).sort() })))
+}
+function selectedHeavyRecords(plan: Plan, matrices: Matrix.MatrixJob[]): Job[] {
+  return matrices.map((matrix, index) => {
+    const counterpart = plan.jobs.find(job => job.matrix?.version === matrix.version)!
+    return { ...counterpart, key: `sel-${index + 1}`, matrix }
+  })
+}
+/** Full inventory lives in jobs; this is the shared scheduler/parts projection. */
+export function selectedJobs(plan: Plan): Job[] {
+  const jobs = plan.selection
+    ? [...plan.jobs.filter(job => job.part === 'bursts' && plan.selection!.scripts?.includes(job.scripts[1]!)), ...(plan.selectedHeavyJobs ?? [])]
+    : plan.jobs
+  return jobs.filter(job => job.executor === 'scheduler' && plan.parts.includes(job.part))
+}
+export function assertSelection(plan: Plan, modules: Modules): void {
+  if (plan.selection === undefined) {
+    if (plan.selectedHeavyJobs !== undefined) throw new Error('Unexpected selected-heavy job records')
+    return
+  }
+  const normalized = normalizedSelection(plan, plan.selection, modules.matrix.HEAVY_SCRIPTS)
+  const matrices = (plan.selectedHeavyJobs ?? []).map(job => job.matrix!)
+  if (JSON.stringify(normalized) !== JSON.stringify(plan.selection)
+    || selectedMatrixContents(matrices) !== selectedMatrixContents(selectedMatrices(normalized!))
+    || JSON.stringify(plan.selectedHeavyJobs ?? []) !== JSON.stringify(selectedHeavyRecords(plan, matrices))
+    || !selectedJobs(plan).length) throw new Error('Selected job inventory drift')
+  const keys = [...plan.jobs, ...(plan.selectedHeavyJobs ?? [])].map(job => job.key)
+  if (new Set(keys).size !== keys.length) throw new Error('Duplicate selected job key')
+}
+function applySelection(tree: string, plan: Plan, modules: Modules, request: ScriptSelection): void {
+  plan.selection = normalizedSelection(plan, request, modules.matrix.HEAVY_SCRIPTS)!
+  if (plan.selection.heavyScripts) {
+    const select = modules.matrix.selectedClaudePlan as (versions: string[], gates: string[], names: readonly string[], aiOnly: boolean, criteria: undefined, scripts: string[]) => Matrix.MatrixJob[]
+    const matrices = select(plan.selection.claudeVersions!, modules.matrix.discoverGateScripts(readdirSync(join(tree, 'tests/integration'))), readdirSync(join(tree, 'tests/real-agent')), false, undefined, plan.selection.heavyScripts)
+    // Old planners ignore argument six; their extra gates/AI invocations fail this check.
+    if (selectedMatrixContents(matrices) !== selectedMatrixContents(selectedMatrices(plan.selection))) throw new Error('Commit lacks compatible heavy-script selection')
+    plan.selectedHeavyJobs = selectedHeavyRecords(plan, matrices)
+    assertScriptFiles(tree, matrices.flatMap(job => job.invocations.map(i => i.script)))
+  }
+  assertSelection(plan, modules)
+}
+
 /** Independent inventory guard; planning still comes from the target commit. */
 export function assertCoverage(plan: Plan, modules: Modules): void {
   const lane = plan.jobs.filter(j => !j.matrix && !j.codex)
@@ -155,6 +240,7 @@ export function assertCoverage(plan: Plan, modules: Modules): void {
 }
 
 export function makePlan(tree: string, modules: Modules, input: Omit<Plan, 'jobs' | 'otherLanes' | 'pids' | 'codexModel' | 'canaryBytes'>): Plan {
+  const { selection, selectedHeavyJobs: _selectedHeavyJobs, ...baseInput } = input
   const { ci, matrix, codex } = modules
   const names = ci.sortCanonical(readdirSync(join(tree, 'tests/integration')).filter(n => ci.SCRIPT_FILE_NAME_PATTERN.test(n)))
   const test1 = names.find(n => ci.fileNameNumber(n) === 1)
@@ -182,9 +268,10 @@ export function makePlan(tree: string, modules: Modules, input: Omit<Plan, 'jobs
   const remaining = names.filter(n => n !== test1 && !bursts.includes(n) && !codexScripts.includes(n))
   const lane2a = remaining.filter(n => n.includes('-fmk-real-') || [13, 47].includes(ci.fileNameNumber(n)!))
   const exclusive = remaining.filter(ci.isAckBurstScript)
-  const plan: Plan = { ...input, commit: fullCommit(input.commit), codexModel: CODEX_MODEL, pids: ci.SHARD_PIDS_LIMIT, canaryBytes: ci.CANARY_BYTES, jobs,
+  const plan: Plan = { ...baseInput, commit: fullCommit(input.commit), codexModel: CODEX_MODEL, pids: ci.SHARD_PIDS_LIMIT, canaryBytes: ci.CANARY_BYTES, jobs,
     otherLanes: { lane1: remaining.filter(n => !lane2a.includes(n) && !exclusive.includes(n)), lane2a, exclusive } }
   assertCoverage(plan, modules)
   assertScriptFiles(tree, plan.jobs.flatMap(job => job.matrix?.invocations.map(i => i.script) ?? job.codex?.invocations.map(i => i.script) ?? job.scripts.map(script => `integration/${script}`)))
+  if (selection !== undefined) applySelection(tree, plan, modules, selection)
   return plan
 }

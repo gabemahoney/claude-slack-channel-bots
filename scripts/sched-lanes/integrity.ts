@@ -4,14 +4,15 @@
 import { lstatSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import type { IntegrityInputs, IntegrityEvidence, IntegrityShard, ShardFilesEvidence, Failure } from '../ci-run.ts'
-import type { Modules, Plan } from './plan.ts'
+import { selectedJobs, type Modules, type Plan } from './plan.ts'
 
 export interface BurstIdentity { packageSha256: string; canaries: Record<string, string> }
 
 /** Use actual retained files, with job-index shard numbers only for the
  * cross-job canary/dependency comparison. No synthetic pass records. */
 export function burstIntegrityProblems(output: string, plan: Plan, { ci }: Modules, identity?: BurstIdentity): string[] {
-  const jobs = plan.jobs.filter(j => j.part === 'bursts'), problems: string[] = []
+  const jobs = (plan.selection ? selectedJobs(plan) : plan.jobs).filter(j => j.part === 'bursts'), problems: string[] = []
+  if (plan.selection && !jobs.length) return problems
   const canaries = jobs.map(j => identity?.canaries?.[j.key] ?? '')
   if (!identity || !/^[a-f0-9]{64}$/.test(identity.packageSha256)
     || canaries.some(c => !new RegExp(`^[a-f0-9]{${ci.CANARY_LENGTH}}$`).test(c))

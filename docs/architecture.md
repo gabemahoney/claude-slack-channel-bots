@@ -5192,6 +5192,14 @@ build identity. Collab1 remains outside candidate coverage, and candidate
 success and dry preparation are SELECTIVE with exit 3 and cannot satisfy the
 release gate; see [the candidate procedure](../docker/README.md#candidate-agent-director-dist).
 
+For script selection, `plan.ts` first checks the complete inventory, then
+persists canonical selectors and separate selected-heavy jobs.
+`selectedJobs(plan)` supplies the single scheduler/parts selection used by
+`commands.json`, `runJobs`, retained burst integrity and merge; resume rejects
+changed selectors, and merge reports unselected work as `not selected` while
+refusing its evidence. Selected success and dry preparation remain SELECTIVE
+with exit 3, including with an overlay; see [per-script selection](../docker/README.md#per-script-selection).
+
 Burst files retain the reference runner's shard layout. `integrity.ts`
 applies the archived runner's retained-file and coverage checks against
 persisted expectations, including one dependency set and canary isolation
@@ -5213,7 +5221,7 @@ leaves the VM. `collab1.ts` validates the copied manifest, results and scans.
 path and preserves the scheduler directory's original collab1 evidence.
 The main driver only reads that evidence and never performs SSH.
 
-Normal merge requires all three parts at one commit. The explicit
+Without script selection, normal merge requires all three parts at one commit. The explicit
 `--collab1-commit` proof option compares the executed test-input Git objects
 and records both commits and hashes with `proofOnly: true`; it establishes
 no release gate. Commands and operational limits live in the

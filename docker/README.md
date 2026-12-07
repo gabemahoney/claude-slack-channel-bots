@@ -2933,14 +2933,15 @@ bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/run
 submits nothing. Real submission first passes the same strict latest-AD check
 as `/ci`. An admission failure submits nothing. The default parts are
 `bursts,heavy,codex`; `--parts bursts` or `--parts bursts,heavy` can prove a
-subset, but overall PASS always requires all three parts.
+subset, but without script selectors overall PASS always requires all three parts.
 
 Planning refusals use a fixed kit reason on stdout and, when written, in
 `report.md` and `verdict.json`. Arbitrary exceptions from the commit stay
 `preparation/resume failed`; commit content is never printed as a reason.
 
-The operator runs the separate Codex entry from a dev2 shell that has the
-bastion configuration and pinned SSH key, using the same commit/output:
+Without script selection, the operator runs the separate Codex entry from a
+dev2 shell that has the bastion configuration and pinned SSH key, using the
+same commit/output:
 
 ```sh
 bun scripts/sched-lanes/collab1-part.ts FULL_40_HEX_COMMIT --output /absolute/run-dir
@@ -3101,17 +3102,111 @@ INCOMPLETE retains the resume-only semantics below, with a `SELECTIVE`
 qualification.
 
 `verdict.json` records `selective: true`, candidate digests and the built
-identity; `report.md` labels the run non-gate. The heavy summary is
+identity; `report.md` labels the run non-gate. Without script selectors, the
+heavy summary is
 `REAL-AGENT-VERDICT SELECTIVE PASS|FAIL` with derived counts and
 `Codex not on candidate`.
 
 The collab1 Codex part remains on released AD with its own login and is
 reported as not on the candidate. Its existing coverage requirements still
-apply; no candidate artifacts are sent to collab1.
+apply without script selection; no candidate artifacts are sent to collab1.
 
 The strict latest-released-AD admission check (`strictLatestAd`) is unchanged.
 A candidate run, even with all parts passing, never replaces the ordinary
 release gate.
+
+### Per-script selection
+
+Use run-only `--scripts N,...` for scheduler bursts, or paired
+`--claude-versions V1,V2 --heavy-scripts FILE,...` for heavy scripts.
+Supply separate comma-separated values, with no whitespace, control
+characters or empty entries; equals syntax, repeated options and duplicates
+are refused.
+
+`--scripts` accepts burst numbers or exact burst filenames from the archived
+commit. Test-41/collab1, Codex, non-lane scripts and unknown names are refused;
+a number and its filename in the same list are also a duplicate.
+
+```sh
+bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/selected-run --scripts 44,45 --dry-run
+bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/selected-run --scripts 44,45 --resume
+```
+
+Heavy selection takes exact basenames from the commit's `HEAVY_SCRIPTS` and
+exact Claude versions present in its full planned inventory, including the
+resolved runtime-latest value. The literal `latest`, unknown versions,
+paths, and gate/AI/Codex scripts outside `HEAVY_SCRIPTS` are refused.
+
+The archived `selectedClaudePlan` must support its `heavyScripts` argument
+and return exactly three `default` trials per requested script and version.
+A matrix that ignores that argument is refused, including main's current
+five-argument matrix; the following requires a commit with compatible
+heavy-script selection:
+
+```sh
+bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/selected-heavy --claude-versions 2.1.280,2.1.296 --heavy-scripts test-101-fmk-real-busy.sh --dry-run
+```
+
+The kit plans and checks the full inventory first, including the reviewed
+floor and disk closure, before applying selectors. `plan.jobs` retains all
+22 full jobs; selected-heavy jobs have separate `sel-N` keys, disjoint from
+the full inventory, in canonical version order.
+
+Selected bursts keep their full job keys, test-1 prerequisites and identical
+full-run submission arguments. Selected-heavy jobs inherit their full
+counterpart's execution arguments, caps, timeout and image family, with
+only the selected matrix payload and job key changed; all burst concurrency,
+isolation and placement checks remain unchanged.
+
+Burst and heavy selectors may be combined. With explicit selectors,
+`--parts` filters only that selected set, and an empty effective selection
+is refused.
+
+Without selectors, `--parts` keeps its full-gate requirements;
+omitting parts cannot produce a selective PASS.
+
+Selectors may also combine with `--ad-candidate-dist`. The same digest,
+runtime client and per-job build-identity checks apply to every selected
+scheduler job; candidate identity is reported only when an overlay is used.
+
+`plan.json` and `jobs.json` persist canonical filenames and versions under
+`selection`, with generated heavy jobs stored separately. Normal resume
+requires the same selection: changed, added or dropped members are refused
+before any scheduler call. Numeric/name aliases and reordered lists that
+resolve to the same canonical selection are accepted.
+
+`merge DIR` refuses all three selector options and reads the selection from
+`jobs.json`. It rechecks the full inventory and selected job contents,
+then validates only the selected jobs' retained evidence.
+
+Unselected jobs and parts are reported as `not selected`; evidence for an
+unselected job fails. Script selection never includes collab1: do not run
+the separate Codex entry or supply `--collab1-dir`/`--collab1-commit` for a
+selected run, or create a `collab1/` evidence directory under its output.
+
+For merged selected-run results, `verdict.json` records `selective: true`,
+the canonical `selection` and per-job outcomes. Its `selectedCounts` and the
+heavy summary count selected heavy invocations; `inventoryCounts` in
+`plan.json` and `verdict.json` continues to describe the full inventory.
+
+For merged selected-run results, `report.md` lists the selection and job
+outcomes, so unexecuted work cannot be read as full coverage. With no heavy
+work selected, the heavy verdict is `not selected`.
+
+Preparation or resume failure verdicts include `selection` only after
+canonical validation succeeds; earlier failures omit it. These failure
+artifacts do not promise per-job outcomes, counts or a selection listing in
+`report.md`.
+
+Selected runs print `SCHED-LANES SELECTIVE PASS|FAIL|DRY-RUN <commit>`;
+PASS and dry preparation exit 3, never 0. Verdict FAIL exits 1;
+preparation/resume/driver/INCOMPLETE failures exit 2, invalid run arguments
+exit 64, and invalid merge arguments or an unreadable merge directory exit 2.
+
+Selection-only output has no AD candidate suffix; combining selection and an
+overlay retains the candidate identity suffix and Codex-not-on-candidate
+annotation. Every script-selected run is non-gate, even if all available
+scripts are selected, and never replaces the ordinary release gate.
 
 ### Scheduler jobs
 
@@ -3287,13 +3382,16 @@ that verdict. The merge also rejects any recorded integrity skip or failure;
 its copied Codex results must pass the matrix's Codex assertions as well
 as its own verdict line. The runners scan login generations on collab1;
 the kit additionally applies the existing diagnostic secret scanner to
-copied evidence. Missing or mismatched collab1 evidence is FAIL.
+copied evidence. Without script selection, missing or mismatched collab1
+evidence is FAIL.
 
-For ordinary runs, the final line is `SCHED-LANES PASS|FAIL <commit>` with failure reasons.
+For runs without a candidate overlay or script selection, the final line is
+`SCHED-LANES PASS|FAIL <commit>` with failure reasons.
 Exit 0 means complete PASS (or a separately marked dry run); 1 means FAIL;
 2 means INCOMPLETE or preparation/admission/resume failure.
 Invalid run arguments exit 64. Invalid merge arguments or an unreadable
-merge directory exit 2.
+merge directory exit 2. Candidate and script-selected runs use the SELECTIVE
+forms above, with PASS and dry preparation exiting 3, never 0.
 `REAL-AGENT-VERDICT PASS|FAIL (<Claude count> Claude + <Codex count> Codex invocations)`
 covers the commit-derived inventory and appears on stdout and in `report.md`.
 `plan.json` and `verdict.json` expose the same derived `inventoryCounts`:

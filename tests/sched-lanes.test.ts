@@ -6,11 +6,13 @@ import { tmpdir } from 'node:os'
 import * as ci from '../scripts/ci-run.ts'
 import * as matrix from '../scripts/real-agent-matrix.ts'
 import * as codex from '../scripts/codex-login.ts'
+import * as planApi from '../scripts/sched-lanes/plan.ts'
 import { assertCoverage, commitModules, fullCommit, jobTimeout, makePlan, selectedParts, type Plan } from '../scripts/sched-lanes/plan.ts'
 import { archiveCommit, prepareContexts, treeDigest, baseDockerfile, imageDockerfile, pidBoundEntrypoint, preparationEnv } from '../scripts/sched-lanes/context.ts'
 import { jobContext, jobName, newState, placementProblem, recordedIsolation, runJobs, saveJson, submitArgs, type RunState, type Scheduler, type Status } from '../scripts/sched-lanes/scheduler.ts'
 import { admitAndRun, collect, execute, hasRedaction, parseArgs, parseMergeArgs, runSchedLanes, writeVerdict } from '../scripts/sched-lanes/sched-lanes.ts'
 import { mergeVerdict, laneProblems, type Evidence } from '../scripts/sched-lanes/verdict.ts'
+import { burstIntegrityProblems } from '../scripts/sched-lanes/integrity.ts'
 import { CODEX_CI_ARGS, collectCollab, readCollabEvidence, proveCollabCommit, COLLAB_PROOF_PATHS, remoteDirectory, scanCopiedFiles, sshArgs, startCollab } from '../scripts/sched-lanes/collab1.ts'
 import { buildBase, remoteFailureReason, requireKeylessEnvironment, verifyModel } from '../scripts/sched-lanes/collab1-remote.ts'
 import { runCollabPart } from '../scripts/sched-lanes/collab1-part.ts'
@@ -88,9 +90,10 @@ function withEvidenceModeLines(log: string): string {
   const diagnostic = 'SCHED-LANES-EVIDENCE-MODE 755 1000:1000 /test-results\n'
   return diagnostic + log.replaceAll('\n', '\n' + diagnostic)
 }
-function evidence(p: Plan, output: string): Evidence[] {
-  return p.jobs.filter(j => j.executor === 'scheduler').map((job, index) => {
-    const id = `job${index}`
+function evidence(p: Plan, output: string, jobs = p.jobs.filter(j => j.executor === 'scheduler')): Evidence[] {
+  return jobs.map((job, ordinal) => {
+    const index = p.jobs.filter(j => j.executor === 'scheduler').findIndex(j => j.key === job.key)
+    const id = index < 0 ? `selected${ordinal}` : `job${index}`
     if (job.part === 'bursts') retainedBurst(output, p, job.key)
     const rows = (job.matrix?.invocations ?? job.codex?.invocations ?? []).map(i => ({
       ...(job.codex ? { agent: 'codex', completed: true } : {}), script: i.script, trial: i.trial,
@@ -914,7 +917,8 @@ async function checkedWriteVerdict(...args: Parameters<typeof writeVerdict>) {
   const output: string[] = []
   const write = spyOn(process.stdout, 'write').mockImplementation(chunk => { output.push(String(chunk)); return true })
   try { await writeVerdict(...args) } finally { write.mockRestore() }
-  const files = ['verdict.json', 'report.md', 'real-agent-failures.jsonl', ...args[2].jobs.filter(j => j.matrix || j.codex).map(j => `${j.key}.json`)]
+  // Include selected-heavy job reports regardless of their non-gate key.
+  const files = readdirSync(args[0]).filter(name => /\.(?:json|md|jsonl)$/.test(name) && lstatSync(join(args[0], name)).isFile())
   assertNoLeak({ output, files: files.map(file => writtenFile(join(args[0], file))) })
   return output.join('')
 }
@@ -1358,6 +1362,568 @@ export function parseAdPins(sources: AdPinSources): AdCheckResult<AdPins> {
     const saved: RunState = JSON.parse(readFileSync(join(f.output, 'jobs.json'), 'utf8'))
     expect(saved.latestChecked).toBe(false); expect(f.calls).toEqual([])
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+})
+
+// Defect 3 contract: keep the full inventory in jobs; selection is optional
+// persisted input. selectedJobs is the common scheduler-only projection.
+// Structural types let these regressions typecheck before the source fix.
+type ScriptSelection = { scripts?: string[]; claudeVersions?: string[]; heavyScripts?: string[] }
+type SelectedPlan = Plan & { selection?: ScriptSelection }
+type SelectJobs = (p: Plan) => Plan['jobs']
+const SELECTED_BURSTS = [44, 45, 48, 51]
+const SELECTED_HEAVY = ['test-101-fmk-real-busy.sh', 'test-104-fmk-real-idle-compact.sh']
+function burstNames(p: Plan, numbers = SELECTED_BURSTS): string[] {
+  return numbers.map(n => p.jobs.find(j => j.part === 'bursts' && j.key === `test-${n}`)!.scripts[1]!)
+}
+function selectedPlan(selection: ScriptSelection, p = plan()): SelectedPlan {
+  return makePlan(repo, modules, { ...p, selection } as SelectedPlan) as SelectedPlan
+}
+function selectJobs(p: Plan): Plan['jobs'] {
+  const fn = (planApi as unknown as { selectedJobs?: SelectJobs }).selectedJobs
+  expect(typeof fn, 'plan.ts must export the shared selectedJobs projection').toBe('function')
+  return fn!(p)
+}
+function enableSelectedHeavy(tree: string) {
+  const path = join(tree, 'scripts/real-agent-matrix.ts'), source = readFileSync(path, 'utf8')
+  const declaration = 'export function selectedClaudePlan('
+  expect(source.split(declaration)).toHaveLength(2)
+  // Preserve every real export. Model the newer archived six-argument API;
+  // the checked-out matrix intentionally remains the unsupported old shape.
+  writeFileSync(path, source.replace(declaration, 'function fixtureOriginalSelectedClaudePlan(') + `
+export function selectedClaudePlan(versions: string[], gates: string[], heavyNames: readonly string[], aiOnly = false, aiCriteria?: number[], heavyScripts?: string[]): MatrixJob[] {
+  if (heavyScripts && (!heavyScripts.length || new Set(heavyScripts).size !== heavyScripts.length
+    || heavyScripts.some(file => !HEAVY_SCRIPTS.includes(file as typeof HEAVY_SCRIPTS[number]) || !heavyNames.includes(file)))) throw new Error('Invalid heavy script selection')
+  return fixtureOriginalSelectedClaudePlan(versions, gates, heavyNames, aiOnly, aiCriteria).map(job => ({ ...job,
+    invocations: job.invocations.filter(item => !heavyScripts || heavyScripts.some(file => item.script === 'real-agent/' + file)) }))
+}
+`)
+}
+async function selectedHeavyFixture() {
+  const f = await driverFixture(enableSelectedHeavy)
+  const selection: ScriptSelection = { claudeVersions: [...f.archived.matrix.MATRIX_VERSIONS], heavyScripts: [...SELECTED_HEAVY] }
+  const p = makePlan(f.tree, f.archived, { ...f.p, selection } as SelectedPlan) as SelectedPlan
+  return { ...f, p, selection }
+}
+function forbiddenScheduler(calls: string[]): Scheduler {
+  return {
+    async submit() { calls.push('submit'); throw new Error('scheduler forbidden') },
+    async status() { calls.push('status'); throw new Error('scheduler forbidden') },
+    async wait() { calls.push('wait'); throw new Error('scheduler forbidden') },
+  }
+}
+async function selectionDryRun(f: Awaited<ReturnType<typeof candidateFixture>>, args: string[], isolation: BurstIsolation) {
+  const fetches: string[] = [], fetch = spyOn(globalThis, 'fetch').mockImplementation((async (url: string | URL | Request) => {
+    fetches.push(String(url))
+    if (!/^https:\/\/storage\.googleapis\.com\/claude-code-dist-[a-z0-9-]+\/claude-code-releases\/latest$/.test(String(url))) throw new Error('unexpected fixture fetch')
+    return new Response('2.1.999\n')
+  }) as typeof globalThis.fetch)
+  try {
+    const result = await capturedDriver(f.output, () => f.driver.runSchedLanes(args, { scheduler: f.scheduler, burstIsolation: isolation }))
+    expect(f.calls).toEqual([]); expect(fetches.length).toBeLessThanOrEqual(1)
+    assertNoLeak({ result, files: ['plan.json', 'jobs.json', 'commands.json'].filter(name => existsSync(join(f.output, name))).map(name => writtenFile(join(f.output, name))) })
+    return result
+  } finally { fetch.mockRestore() }
+}
+async function selectedDryCommands(output: string, s: RunState) {
+  saveJson(join(output, 'jobs.json'), s)
+  const calls: string[] = []
+  // Bypass parsing so these projection checks cannot fail on a CLI flag.
+  const options = { output, commit: s.plan.commit, parts: s.plan.parts, resume: true, dryRun: true, selection: s.plan.selection }
+  const result = await capturedDriver(output, () => execute(options, false, {}, { scheduler: forbiddenScheduler(calls), burstIsolation: s.burstIsolation }))
+  expect(result.code).toBe(3)
+  expect(result.stdout).toContain(`SCHED-LANES SELECTIVE DRY-RUN ${s.plan.commit}`)
+  expect(result.stdout).not.toContain('SCHED-LANES PASS')
+  expect(calls).toEqual([])
+  const commands: string[][] = JSON.parse(readFileSync(join(output, 'commands.json'), 'utf8'))
+  assertNoLeak(writtenFile(join(output, 'commands.json')))
+  return { result, commands }
+}
+async function selectedSubmissions(output: string, s: RunState): Promise<string[][]> {
+  // Accept every catalog job in the fake, including excluded ones, so the
+  // caller's exact assertions catch excess submissions without a fake error.
+  const catalog = [...s.plan.jobs, ...(s.plan.selectedHeavyJobs ?? [])].filter(j => j.executor === 'scheduler')
+  const rows = evidence(s.plan, output, catalog), submitted: string[][] = []
+  const isolation = recordedIsolation(s), unpinned = UNPINNED_ISOLATIONS.includes(isolation)
+  const scheduler: Scheduler = {
+    async submit(args) { submitted.push(args); return rows.find(row => args.includes(row.status!.name))!.id },
+    async status(id) {
+      const row = rows.find(row => row.id === id)!, job = catalog.find(j => j.key === row.key)!
+      if (job.part === 'bursts') Object.assign(row.status!, { requested_host: unpinned ? null : s.jobs[job.key]!.host,
+        remote_host: s.jobs[job.key]!.host ?? s.hosts[0], exclusive: isolation !== 'shared-per-host' })
+      return row.status!
+    },
+    async wait() {},
+  }
+  await runJobs(output, s, scheduler, () => {})
+  assertNoLeak(submitted)
+  return submitted
+}
+async function selectiveMergeFixture(heavy = false, candidate = false) {
+  const f = candidate ? await candidateFixture(enableSelectedHeavy) : await candidateFixture(heavy ? enableSelectedHeavy : undefined)
+  // Prepare contexts using the existing candidate helper, then replace only
+  // the recorded plan with a real selected plan of that archived input.
+  expect((await f.dryRun()).code).toBe(3)
+  const s: RunState = JSON.parse(readFileSync(join(f.output, 'jobs.json'), 'utf8'))
+  const archived = await commitModules(join(f.output, 'tree'))
+  const selection: ScriptSelection = heavy
+    ? { claudeVersions: [...archived.matrix.MATRIX_VERSIONS], heavyScripts: [...SELECTED_HEAVY] }
+    : { scripts: burstNames(s.plan, [44, 48]) }
+  const input = { ...s.plan, parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid', selection } as SelectedPlan
+  if (!candidate) delete input.candidate
+  const p = makePlan(join(f.output, 'tree'), archived, input) as SelectedPlan
+  // Non-candidate contexts must match their recorded plan too.
+  if (!candidate) {
+    for (const image of ['lane', 'heavy', 'pack']) rmSync(join(f.output, image), { recursive: true })
+    s.contexts = prepareContexts(join(f.output, 'tree'), f.output, p)
+  }
+  s.plan = p; s.latestChecked = true
+  Object.assign(s, identity(p)); s.jobs = {}
+  // Compute burst expectations independently of selectedJobs. This ensures a
+  // missing projection cannot conceal merge/integrity regressions.
+  const jobs = heavy ? selectJobs(p) : p.jobs.filter(j => selection.scripts!.includes(j.scripts[1]!))
+  for (const job of jobs) expect(existsSync(join(f.output, job.matrix ? 'heavy' : 'lane', `Dockerfile.${job.key}`))).toBe(true)
+  const rows = evidence(p, f.output, jobs)
+  for (const row of rows) {
+    s.jobs[row.key] = { phase: 'submitted', id: row.id, host: BURST_HOSTS[0] }
+    if (candidate) {
+      const dir = join(f.output, 'jobs', row.key); mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, 'build.log'), CANDIDATE_LINE + '\n')
+    }
+  }
+  const calls: string[] = [], scheduler: Scheduler = {
+    async submit() { calls.push('submit'); throw new Error('merge submitted') },
+    async wait() { calls.push('wait'); throw new Error('merge waited') },
+    async status(id) { calls.push('status'); return rows.find(row => row.id === id)!.status! },
+  }
+  saveJson(join(f.output, 'jobs.json'), s)
+  const merge = () => capturedDriver(f.output, () => f.driver.runSchedLanes(['merge', f.output], { scheduler, collect: async () => rows }))
+  return { ...f, p, s, rows, selection, calls, merge, archived }
+}
+
+describe('per-script selection regression', () => {
+  test.each(['scripts', 'claudeVersions', 'heavyScripts'] as const)('CR3-1 preparation failure never retains rejected %s input in any artifact', async list => {
+    const output = scratch(), token = fakeToken('', `rejected-${list}`), calls: string[] = [], fetches: string[] = []
+    const args = list === 'scripts' ? ['--scripts', token]
+      : ['--claude-versions', list === 'claudeVersions' ? token : matrix.MATRIX_VERSIONS[0]!,
+        '--heavy-scripts', list === 'heavyScripts' ? token : SELECTED_HEAVY[0]!]
+    const fetch = spyOn(globalThis, 'fetch').mockImplementation((async (url: string | URL | Request) => {
+      fetches.push(String(url)); return new Response('unexpected fixture fetch', { status: 503 })
+    }) as typeof globalThis.fetch)
+    try {
+      // sha is a syntactically valid fixture SHA with no commit object. An
+      // archive failure precedes canonical validation and context creation;
+      // this is precisely when raw request selectors must not be retained.
+      const result = await capturedDriver(output, () => runSchedLanes([sha, '--output', output, '--parts', 'bursts', ...args], { scheduler: forbiddenScheduler(calls) }))
+      expect(result.code).toBe(2)
+      expect(calls).toEqual([]); expect(fetches).toEqual([])
+      expect(result.stdout).toBe(`SCHED-LANES SELECTIVE FAIL ${sha} preparation/resume failed\n`)
+      const verdict = JSON.parse(readFileSync(join(output, 'verdict.json'), 'utf8'))
+      expect(Object.hasOwn(verdict, 'selection')).toBe(false)
+      expect(verdict.reasons).toEqual(['preparation/resume failed'])
+      // Include every output entry, directories included: writtenFile scans
+      // their contents recursively. No source archive exists at this stage.
+      assertNoLeak({ stdout: result.stdout, stderr: result.stderr, artifacts: readdirSync(output).map(name => writtenFile(join(output, name))) })
+    } finally { fetch.mockRestore() }
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test('run accepts burst numbers/names, heavy versions/files and their combination in separate-argument style', () => {
+    const p = plan(), output = scratch(), names = burstNames(p, [44, 48])
+    for (const args of [
+      ['--scripts', '44,48'], ['--scripts', names.join(',')],
+      ['--claude-versions', matrix.MATRIX_VERSIONS.join(','), '--heavy-scripts', SELECTED_HEAVY.join(',')],
+      ['--scripts', '44', '--claude-versions', matrix.AI_VERSION, '--heavy-scripts', SELECTED_HEAVY[0]!],
+    ]) expect(() => parseArgs([sha, '--output', output, ...args])).not.toThrow()
+  })
+  test('refuses empty, repeated, equals-style and unpaired options; merge accepts none of them', () => {
+    const output = scratch()
+    for (const args of [
+      ['--scripts', ''], ['--scripts'], ['--scripts=44'], ['--scripts', '44', '--scripts', '48'],
+      ['--heavy-scripts', SELECTED_HEAVY[0]!], ['--claude-versions', matrix.AI_VERSION],
+      ['--claude-versions', '', '--heavy-scripts', SELECTED_HEAVY[0]!],
+      ['--claude-versions', matrix.AI_VERSION, '--heavy-scripts', ''],
+      [`--claude-versions=${matrix.AI_VERSION}`, '--heavy-scripts', SELECTED_HEAVY[0]!],
+      ['--claude-versions', matrix.AI_VERSION, `--heavy-scripts=${SELECTED_HEAVY[0]}`],
+      ['--claude-versions', matrix.AI_VERSION, '--heavy-scripts', SELECTED_HEAVY[0]!, '--heavy-scripts', SELECTED_HEAVY[0]!],
+      ['--claude-versions', matrix.AI_VERSION, '--claude-versions', matrix.AI_VERSION, '--heavy-scripts', SELECTED_HEAVY[0]!],
+    ]) expect(() => parseArgs([sha, '--output', output, ...args])).toThrow()
+    for (const args of [['--scripts', '44'], ['--claude-versions', matrix.AI_VERSION], ['--heavy-scripts', SELECTED_HEAVY[0]!]]) {
+      expect(() => parseMergeArgs(['merge', output, ...args])).toThrow()
+    }
+  })
+  test.each([
+    ['unknown', ['999']], ['duplicate number', ['44', '44']],
+    ['duplicate alias', ['44', 'test-44-fmk-deferred-burst.sh']],
+    ['collab1', ['41']], ['Codex', ['test-111-fmk-real-codex-ai-ac11.sh']],
+    ['non-lane', ['31']], ['empty', []],
+  ])('planning refuses %s burst selections independently of CLI parsing', (_kind, scripts) => {
+    const p = plan()
+    // Use the real filename for the alias: names may change without changing
+    // the numeric identity rule.
+    const input = scripts[0] === '44' && scripts.length === 2 && scripts[1] !== '44' ? ['44', burstNames(p, [44])[0]!] : scripts
+    expect(() => { selectedPlan({ scripts: input }, p) }).toThrow()
+  })
+  test('numbers and names resolve canonically while the full coverage inventory is preserved', () => {
+    const full = plan(), numbers = selectedPlan({ scripts: ['48', '44'] }), names = selectedPlan({ scripts: burstNames(full, [44, 48]) })
+    expect(numbers.selection).toEqual({ scripts: burstNames(full, [44, 48]) })
+    expect(names.selection).toEqual(numbers.selection)
+    expect(numbers.jobs).toEqual(full.jobs)
+    expect(() => assertCoverage(numbers, modules)).not.toThrow()
+    expect(selectJobs(numbers).map(j => j.key)).toEqual(['test-44', 'test-48'])
+    expect(selectJobs(full)).toEqual(full.jobs.filter(j => j.executor === 'scheduler'))
+    assertNoLeak({ numbers, names })
+  })
+  test('full matrix coverage is checked before projecting a valid burst selection', () => {
+    const p = plan(), changed = { ...modules, matrix: { ...matrix, matrixPlan(...args: Parameters<typeof matrix.matrixPlan>) {
+      const jobs = matrix.matrixPlan(...args); jobs[0]!.invocations[0]!.trial = 2; return jobs
+    } } }
+    expect(() => makePlan(repo, changed, { ...p, selection: { scripts: burstNames(p, [44]) } } as SelectedPlan)).toThrow(/Heavy.*(?:inventory|coverage|drift)/)
+  })
+  test('the archived selectedClaudePlan supplies selected-heavy trials with distinct keys and valid result contracts', async () => {
+    const { p, archived, tree, selection } = await selectedHeavyFixture(), jobs = selectJobs(p)
+    expect(p.jobs).toHaveLength(plan().jobs.length)
+    expect(jobs).toHaveLength(selection.claudeVersions!.length)
+    const gates = archived.matrix.discoverGateScripts(readdirSync(join(tree, 'tests/integration')))
+    const planner = archived.matrix.selectedClaudePlan as (...args: unknown[]) => matrix.MatrixJob[]
+    const expected = planner(selection.claudeVersions, gates, readdirSync(join(tree, 'tests/real-agent')), false, undefined, selection.heavyScripts)
+    expect(jobs.map(job => job.matrix)).toEqual(expected)
+    expect(new Set([...p.jobs, ...jobs].map(j => j.key)).size).toBe(p.jobs.length + jobs.length)
+    for (const job of jobs) {
+      expect(job.executor).toBe('scheduler'); expect(job.part).toBe('heavy')
+      expect(job.matrix!.runtimeLatest).toBe(false)
+      expect(job.matrix!.invocations).toEqual(SELECTED_HEAVY.flatMap(file => [1, 2, 3].map(trial => ({ script: `real-agent/${file}`, trial, model: 'default' }))))
+      const rows = job.matrix!.invocations.map(i => ({ ...i, version: job.matrix!.version, model: p.model, exit: 0, reported: true, duplicates: 0, tokens: null }))
+      expect(() => archived.matrix.assertJobComplete(job.matrix!, rows, p.model, p.aiModel)).not.toThrow()
+    }
+    const version = archived.matrix.MATRIX_VERSIONS[0]!
+    const singleton = makePlan(tree, archived, { ...p, selection: { ...selection, claudeVersions: [version] } })
+    expect(singleton.selection).toEqual({ ...selection, claudeVersions: [version] })
+    expect(selectJobs(singleton).map(job => job.matrix!.version)).toEqual([version])
+    assertNoLeak(p)
+  })
+  test('refuses an archived pre-heavyScripts matrix instead of silently running its full selected matrix', async () => {
+    const f = await driverFixture(), selection = { claudeVersions: [...matrix.MATRIX_VERSIONS], heavyScripts: [...SELECTED_HEAVY] }
+    expect(() => { makePlan(f.tree, f.archived, { ...f.p, selection } as SelectedPlan) }).toThrow()
+  })
+  test('CR3-2 latency selection preserves archived 104-107-before-103 order and rejects missing or duplicate tuples', async () => {
+    const f = await driverFixture(tree => { growHeavyTree(tree); enableSelectedHeavy(tree) })
+    const latency = 'test-103-fmk-real-latency100.sh', compact = 'test-104-fmk-real-idle-compact.sh'
+    const selection = { claudeVersions: [f.archived.matrix.MATRIX_VERSIONS[0]!], heavyScripts: [latency, compact] }
+    const full = f.p.jobs.find(j => j.matrix?.version === f.archived.matrix.AI_VERSION)!.matrix!
+    const fullScripts = full.invocations.map(i => i.script), latencyIndex = fullScripts.indexOf(`real-agent/${latency}`)
+    for (const n of [104, 105, 106, 107]) {
+      const file = f.archived.matrix.HEAVY_SCRIPTS.find(file => ci.fileNameNumber(file) === n)!
+      expect(fullScripts).toContain(`real-agent/${file}`)
+      expect(latencyIndex).toBeGreaterThan(fullScripts.indexOf(`real-agent/${file}`))
+    }
+    const p = makePlan(f.tree, f.archived, { ...f.p, selection }), jobs = selectJobs(p)
+    expect(p.selection).toEqual(selection)
+    expect(jobs).toHaveLength(1)
+    const expected = [compact, latency].flatMap(file => [1, 2, 3].map(trial => ({ script: `real-agent/${file}`, trial, model: 'default' as const })))
+    expect(jobs[0]!.matrix!.invocations).toEqual(expected)
+    const rows = evidence(p, f.root, jobs)
+    const results = rows[0]!.runLog!.split('\n').filter(line => line.startsWith('real-agent-result: ')).map(line => f.archived.matrix.parseResultLine(line)!)
+    expect(() => f.archived.matrix.assertJobComplete(jobs[0]!.matrix!, results, p.model, p.aiModel)).not.toThrow()
+    expect(() => planApi.assertSelection(p, f.archived)).not.toThrow()
+    const verdict = mergeVerdict(f.root, p, rows, f.archived, goodCollab, identity(p))
+    expect(verdict.outcome).toBe('PASS'); expect(verdict.reasons).toEqual([])
+    expect(verdict.results[jobs[0]!.key]).toEqual(results)
+    const planner = f.archived.matrix.selectedClaudePlan as (...args: unknown[]) => matrix.MatrixJob[]
+    const damage = (job: matrix.MatrixJob, kind: string) => {
+      if (kind === 'missing') job.invocations.pop()
+      // Same length: reject the duplicate/missing tuple, not just the count.
+      else job.invocations[job.invocations.length - 1] = { ...job.invocations[0]! }
+    }
+    const refused = []
+    for (const kind of ['missing', 'duplicate']) {
+      const changed = { ...f.archived, matrix: { ...f.archived.matrix,
+        selectedClaudePlan(...args: Parameters<typeof matrix.selectedClaudePlan>) {
+          const matrices = planner(...args); damage(matrices[0]!, kind); return matrices
+        },
+      } }
+      expect(() => { makePlan(f.tree, changed, { ...f.p, selection }) }).toThrow(/compatible heavy-script selection/)
+      const saved: Plan = JSON.parse(JSON.stringify(p))
+      damage(saved.selectedHeavyJobs![0]!.matrix!, kind)
+      expect(() => planApi.assertSelection(saved, f.archived)).toThrow('Selected job inventory drift')
+      // Matching result evidence cannot make a damaged saved selection valid.
+      const badRows = evidence(saved, f.root, saved.selectedHeavyJobs!)
+      const badVerdict = mergeVerdict(f.root, saved, badRows, f.archived, goodCollab, identity(saved))
+      expect(badVerdict.outcome).toBe('FAIL')
+      expect(badVerdict.reasons).toContain('Selected job inventory drift')
+      refused.push(badVerdict)
+    }
+    assertNoLeak({ p, rows, verdict, refused })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test('heavy CLI singleton version and script subset persist and produce exactly one selective dry-run workload', async () => {
+    const f = await candidateFixture(enableSelectedHeavy), version = f.archived.matrix.MATRIX_VERSIONS[0]!
+    const heavyScripts = [SELECTED_HEAVY[1]!], selection = { claudeVersions: [version], heavyScripts }
+    // Only inert, named model inputs reach modelInputs; restore the caller's
+    // values even if the CLI or its assertions fail. No credential is read.
+    const inputs = { CI_ANTHROPIC_MODEL: 'fixture/model', CI_ANTHROPIC_AI_MODEL: 'fixture/ai', CI_ANTHROPIC_BASE_URL: 'https://example.invalid' }
+    const previous = Object.fromEntries(Object.keys(inputs).map(key => [key, process.env[key]]))
+    try {
+      for (const [key, value] of Object.entries(inputs)) process.env[key] = value
+      const result = await selectionDryRun(f, [f.commit, '--output', f.output, '--parts', 'heavy',
+        '--claude-versions', version, '--heavy-scripts', heavyScripts.join(','), '--dry-run'], 'shared-per-host')
+      expect(result.code).toBe(3)
+      expect(result.stdout).toContain(`SCHED-LANES SELECTIVE DRY-RUN ${f.commit}`)
+      expect(result.stdout).not.toContain('SCHED-LANES PASS')
+      const p: Plan = JSON.parse(readFileSync(join(f.output, 'plan.json'), 'utf8'))
+      const s: RunState = JSON.parse(readFileSync(join(f.output, 'jobs.json'), 'utf8'))
+      expect(p.selection).toEqual(selection); expect(s.plan.selection).toEqual(selection)
+      const jobs = selectJobs(p)
+      expect(jobs.map(job => job.matrix!.version)).toEqual([version])
+      expect(jobs.map(job => job.part)).toEqual(['heavy'])
+      const commands: string[][] = JSON.parse(readFileSync(join(f.output, 'commands.json'), 'utf8'))
+      expect(commands).toEqual(jobs.map(job => submitArgs(f.output, s, job, null)))
+      expect(commands).toHaveLength(1)
+      expect(commands.map(args => args.slice(args.indexOf('--') + 1))).toEqual([
+        ['claude', version, '0', ...[1, 2, 3].map(trial => `real-agent/${heavyScripts[0]}:${trial}:default`)],
+      ])
+      assertNoLeak({ result, files: ['plan.json', 'jobs.json', 'commands.json'].map(name => writtenFile(join(f.output, name))) })
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test.each(['unknown version', 'duplicate version', 'unknown script', 'duplicate script', 'missing versions', 'missing scripts'])('selected-heavy refuses %s at planning time', async kind => {
+    const { tree, archived, p, selection } = await selectedHeavyFixture()
+    if (kind === 'unknown version') selection.claudeVersions = ['9.9.999']
+    if (kind === 'duplicate version') selection.claudeVersions = [matrix.AI_VERSION, matrix.AI_VERSION]
+    if (kind === 'unknown script') selection.heavyScripts = ['test-999-fmk-real-unknown.sh']
+    if (kind === 'duplicate script') selection.heavyScripts = [SELECTED_HEAVY[0]!, SELECTED_HEAVY[0]!]
+    if (kind === 'missing versions') delete selection.claudeVersions
+    if (kind === 'missing scripts') delete selection.heavyScripts
+    expect(() => { makePlan(tree, archived, { ...p, selection } as SelectedPlan) }).toThrow()
+  })
+  test.each(ISOLATIONS)('%s submits only selected bursts, with full-run arguments, bounded occupancy and submit-once resume', async isolation => {
+    const full = plan(), p = selectedPlan({ scripts: burstNames(full) }), s = state(p), output = scratch()
+    s.burstIsolation = isolation
+    const expectedJobs = full.jobs.filter(j => j.part === 'bursts' && SELECTED_BURSTS.some(n => j.key === `test-${n}`))
+    const submissions: string[][] = [], statuses = new Map<string, Status>()
+    const unpinned = UNPINNED_ISOLATIONS.includes(isolation)
+    const limit = isolation === 'exclusive-serial' ? 1 : unpinned ? BURST_PARALLEL_LIMIT : s.hosts.length
+    let peak = 0, interrupt = true
+    const scheduler: Scheduler = {
+      async submit(args) {
+        const id = `selected-${submissions.length}`, option = (key: string) => args[args.indexOf(key) + 1]!
+        submissions.push(args)
+        statuses.set(id, { id, terminal: false, state: 'queued', exit_code: null, memory: 0, cpus: 0, cgroups: '', network: '',
+          name: option('--name'), context_dir: option('--context'), requested_host: args.includes('--host') ? option('--host') : null,
+          remote_host: null, exclusive: args.includes('--exclusive') })
+        peak = Math.max(peak, [...statuses.values()].filter(row => !row.terminal).length)
+        return id
+      },
+      async status(id) { return statuses.get(id)! },
+      async wait(ids) {
+        if (interrupt) { interrupt = false; throw new Error('selection fixture interrupted wait') }
+        const row = statuses.get(ids[0]!)!
+        row.terminal = true; row.state = 'succeeded'; row.exit_code = 0
+        row.remote_host = row.requested_host ?? s.hosts[Number(row.id.split('-')[1]) % s.hosts.length]!
+      },
+    }
+    const save = () => saveJson(join(output, 'jobs.json'), s)
+    await expect(runJobs(output, s, scheduler, save)).rejects.toThrow('selection fixture interrupted wait')
+    expect(submissions).toHaveLength(limit)
+    await runJobs(output, s, scheduler, save)
+    expect(peak).toBeLessThanOrEqual(limit)
+    expect(Object.keys(s.jobs).sort()).toEqual(expectedJobs.map(j => j.key).sort())
+    expect(submissions).toHaveLength(expectedJobs.length)
+    for (const args of submissions) {
+      const job = expectedJobs.find(j => args.includes(jobName(full, j)))!
+      expect(job).toBeDefined()
+      const host = args.includes('--host') ? args[args.indexOf('--host') + 1]! : null
+      expect(args).toEqual(submitArgs(output, { ...s, plan: full }, job, host))
+    }
+    assertNoLeak({ submissions, state: writtenFile(join(output, 'jobs.json')) })
+  })
+  test.each(ISOLATIONS)('%s selection keeps execution and merge placement refusals', async isolation => {
+    const p = selectedPlan({ scripts: burstNames(plan(), [44]) }), output = scratch(), s = state(p)
+    s.burstIsolation = isolation
+    const job = p.jobs.find(j => j.key === 'test-44')!, rows = evidence(p, output, [job]), row = rows[0]!
+    s.jobs = { [job.key]: { phase: 'submitted', id: row.id, host: BURST_HOSTS[0] } }
+    Object.assign(row.status!, { requested_host: UNPINNED_ISOLATIONS.includes(isolation) ? null : BURST_HOSTS[0], exclusive: isolation !== 'shared-per-host', remote_host: 'outside-host.example.invalid' })
+    const scheduler: Scheduler = { ...forbiddenScheduler([]), async status() { return row.status! } }
+    await expect(runJobs(output, s, scheduler, () => {})).rejects.toThrow(/different host/)
+    const verdict = mergeVerdict(output, p, rows, modules, goodCollab, s)
+    expect(verdict.outcome).toBe('FAIL')
+    expect(verdict.reasons).toContain(`${job.key}: Burst placed on a different host`)
+    assertNoLeak(verdict)
+  })
+  test.each(ISOLATIONS)('%s mixed burst/heavy selection drives the same dry-run and submission projection with full-run caps', async isolation => {
+    const f = await selectedHeavyFixture(), selection = { ...f.selection, scripts: burstNames(f.p, [44, 48]) }
+    const p = makePlan(f.tree, f.archived, { ...f.p, selection } as SelectedPlan), jobs = selectJobs(p)
+    const { selection: _selection, ...fullInput } = f.p
+    const full = makePlan(f.tree, f.archived, fullInput), s = { ...state(p), treeHash: f.treeHash, kitHash: f.kitHash, contexts: prepareContexts(f.tree, f.root, p) }
+    s.burstIsolation = isolation
+    expect(jobs.filter(j => j.part === 'bursts').map(j => j.key)).toEqual(['test-44', 'test-48'])
+    expect(jobs.filter(j => j.matrix)).toHaveLength(selection.claudeVersions!.length)
+    const { result, commands: dryCommands } = await selectedDryCommands(f.root, s)
+    const unpinned = UNPINNED_ISOLATIONS.includes(isolation)
+    expect(dryCommands).toEqual(jobs.map(j => submitArgs(f.root, s, j, j.part === 'bursts' && !unpinned ? s.hosts[0]! : null)))
+    const submitted = await selectedSubmissions(f.root, s)
+    expect(submitted).toHaveLength(jobs.length)
+    expect(Object.keys(s.jobs).sort()).toEqual(jobs.map(j => j.key).sort())
+    for (const job of jobs) {
+      const args = submitted.find(args => args.includes(jobName(p, job)))!
+      const counterpart = full.jobs.find(j => job.matrix ? j.matrix?.version === job.matrix.version && !j.matrix.runtimeLatest : j.key === job.key)!
+      expect(counterpart).toBeDefined()
+      const host = args.includes('--host') ? args[args.indexOf('--host') + 1]! : null
+      const baseline = submitArgs(f.root, { ...s, plan: full }, counterpart, host)
+      // Non-gate job names/Dockerfile keys and selected invocations differ;
+      // every resource, isolation, image-context and environment arg is exact.
+      const contractArgs = (argv: string[]) => argv.slice(0, argv.indexOf('--')).filter((_v, i) => argv[i - 1] !== '--name' && argv[i - 1] !== '--dockerfile')
+      expect(contractArgs(args)).toEqual(contractArgs(baseline))
+      const dockerfile = args[args.indexOf('--dockerfile') + 1]!
+      expect(dockerfile).toBe(`Dockerfile.${job.key}`)
+      expect(existsSync(join(jobContext(f.root, job), dockerfile))).toBe(true)
+    }
+    assertNoLeak({ result, submitted, commands: writtenFile(join(f.root, 'commands.json')) })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test('mixed selected plan intersects parts in both dry-run commands and scheduler submissions', async () => {
+    const f = await selectedHeavyFixture(), selection = { ...f.selection, scripts: burstNames(f.p, [44, 48]) }
+    const mixed = makePlan(f.tree, f.archived, { ...f.p, selection })
+    const contexts = prepareContexts(f.tree, f.root, mixed)
+    const catalog = [...mixed.jobs.filter(j => j.executor === 'scheduler'), ...mixed.selectedHeavyJobs!]
+    const cases: { parts: Plan['parts']; burstKeys: string[]; versions: string[] }[] = [
+      { parts: ['bursts'], burstKeys: ['test-44', 'test-48'], versions: [] },
+      { parts: ['heavy'], burstKeys: [], versions: [...f.archived.matrix.MATRIX_VERSIONS] },
+    ]
+    for (const { parts, burstKeys, versions } of cases) {
+      const p = { ...mixed, parts }, s = { ...state(p), treeHash: f.treeHash, kitHash: f.kitHash, contexts }
+      // Independent expected keys/versions, never selectedJobs as the oracle.
+      const expected = [...mixed.jobs.filter(j => burstKeys.includes(j.key)), ...mixed.selectedHeavyJobs!.filter(j => versions.includes(j.matrix!.version))]
+      expect(expected.filter(j => j.part === 'bursts').map(j => j.key)).toEqual(burstKeys)
+      expect(expected.filter(j => j.matrix).map(j => j.matrix!.version)).toEqual(versions)
+      const excludedNames = new Set(catalog.filter(j => !expected.includes(j)).map(j => jobName(p, j)))
+      const { commands } = await selectedDryCommands(f.root, s)
+      expect(commands).toEqual(expected.map(j => submitArgs(f.root, s, j, j.part === 'bursts' ? s.hosts[0]! : null)))
+      expect(commands.filter(args => excludedNames.has(args[args.indexOf('--name') + 1]!))).toEqual([])
+      const submitted = await selectedSubmissions(f.root, s)
+      expect(Object.keys(s.jobs).sort()).toEqual(expected.map(j => j.key).sort())
+      expect(submitted.map(args => args[args.indexOf('--name') + 1]).sort()).toEqual(expected.map(j => jobName(p, j)).sort())
+      expect(submitted.filter(args => excludedNames.has(args[args.indexOf('--name') + 1]!))).toEqual([])
+      assertNoLeak({ submitted, commands: writtenFile(join(f.root, 'commands.json')), state: writtenFile(join(f.root, 'jobs.json')) })
+    }
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test('integrity requires only selected retained files and still checks their package, canary and completeness', () => {
+    const p = selectedPlan({ scripts: burstNames(plan(), [44, 48]) }), output = scratch()
+    const jobs = p.jobs.filter(j => ['test-44', 'test-48'].includes(j.key)), expectedIdentity = identity(p)
+    evidence(p, output, jobs)
+    // Unselected canaries/files are deliberately absent.
+    expectedIdentity.canaries = Object.fromEntries(jobs.map(j => [j.key, expectedIdentity.canaries[j.key]!]))
+    expect(burstIntegrityProblems(output, p, modules, expectedIdentity)).toEqual([])
+    const dir = join(output, 'jobs', jobs[0]!.key, 'out/runner/shard-1')
+    for (const file of ['package.sha256', 'canary.txt', 'result.txt']) {
+      const path = join(dir, file), original = readFileSync(path)
+      writeFileSync(path, 'invalid selected evidence\n')
+      expect(burstIntegrityProblems(output, p, modules, expectedIdentity).length).toBeGreaterThan(0)
+      writeFileSync(path, original)
+    }
+    expect(burstIntegrityProblems(output, p, modules, expectedIdentity)).toEqual([])
+  })
+  test('verdict passes selected jobs only, reports unselected work as not selected, and rejects extra evidence', async () => {
+    const p = selectedPlan({ scripts: burstNames(plan(), [44, 48]) }), output = scratch()
+    const jobs = p.jobs.filter(j => ['test-44', 'test-48'].includes(j.key)), rows = evidence(p, output, jobs)
+    const verdict = mergeVerdict(output, p, rows, modules, { problems: ['collab1 part missing'], results: [] }, identity(p))
+    expect(verdict.outcome).toBe('PASS'); expect(verdict.reasons).toEqual([])
+    const stdout = await checkedWriteVerdict(output, repo, p, verdict, rows, identity(p).packageSha256, goodCollab)
+    expect(stdout).toContain(`SCHED-LANES SELECTIVE PASS ${sha}`)
+    expect(stdout).not.toContain('SCHED-LANES PASS')
+    const report = readFileSync(join(output, 'report.md'), 'utf8')
+    expect(report).toMatch(/not selected/i)
+    expect(report).not.toMatch(/missing|exists 0 times/i)
+    const extra = evidence(p, scratch(), [p.jobs.find(j => j.key === 'test-45')!])[0]!
+    const refused = mergeVerdict(output, p, [...rows, extra], modules, goodCollab, identity(p))
+    expect(refused.outcome).toBe('FAIL'); expect(refused.reasons.join('\n')).toMatch(/extra|unselected|not selected/i)
+    const failedLine = await checkedWriteVerdict(output, repo, p, refused, [...rows, extra], identity(p).packageSha256, goodCollab)
+    expect(failedLine).toContain(`SCHED-LANES SELECTIVE FAIL ${sha}`)
+    expect(failedLine).not.toContain('SCHED-LANES PASS')
+    assertNoLeak({ verdict, refused, report })
+  })
+  test.each(ISOLATIONS)('%s dry run persists selection and emits only the selected full-run commands with exit 3', async isolation => {
+    const f = await candidateFixture(), args = [f.commit, '--output', f.output, '--parts', 'bursts', '--scripts', '48,44', '--dry-run']
+    const result = await selectionDryRun(f, args, isolation)
+    expect(result.code).toBe(3)
+    expect(result.stdout).toContain(`SCHED-LANES SELECTIVE DRY-RUN ${f.commit}`)
+    expect(result.stdout).not.toContain('SCHED-LANES PASS')
+    const p: SelectedPlan = JSON.parse(readFileSync(join(f.output, 'plan.json'), 'utf8'))
+    const s: RunState = JSON.parse(readFileSync(join(f.output, 'jobs.json'), 'utf8'))
+    expect(p.selection).toEqual({ scripts: burstNames(p, [44, 48]) })
+    expect(s.plan).toMatchObject({ selection: p.selection })
+    const commands = JSON.parse(readFileSync(join(f.output, 'commands.json'), 'utf8'))
+    const jobs = p.jobs.filter(j => ['test-44', 'test-48'].includes(j.key))
+    expect(commands).toEqual(jobs.map(job => submitArgs(f.output, s, job, UNPINNED_ISOLATIONS.includes(isolation) ? null : s.hosts[0]!)))
+    expect(commands).toHaveLength(2)
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test.each([false, true])('merge reads selection from jobs.json and exits 3 for selected-heavy=%s without collab1 evidence', async heavy => {
+    const f = await selectiveMergeFixture(heavy), before = readFileSync(join(f.output, 'jobs.json'))
+    const result = await f.merge()
+    expect(result.code).toBe(3)
+    expect(result.stdout).toContain(`SCHED-LANES SELECTIVE PASS ${f.commit}`)
+    expect(result.stdout).not.toContain('SCHED-LANES PASS')
+    const verdict = JSON.parse(readFileSync(join(f.output, 'verdict.json'), 'utf8')), report = readFileSync(join(f.output, 'report.md'), 'utf8')
+    expect(verdict.selective).toBe(true); expect(verdict.selection).toEqual(f.p.selection)
+    for (const value of [...(f.selection.scripts ?? []), ...(f.selection.heavyScripts ?? []), ...(f.selection.claudeVersions ?? [])]) expect(report).toContain(value)
+    expect(report).toMatch(/not selected/i)
+    expect(readFileSync(join(f.output, 'jobs.json'))).toEqual(before)
+    expect(f.calls).not.toContain('submit'); expect(f.calls).not.toContain('wait')
+    assertNoLeak({ verdict, report })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test('candidate plus selection stays SELECTIVE and records both identities in the verdict and report', async () => {
+    const f = await selectiveMergeFixture(false, true), result = await f.merge()
+    expect(result.code).toBe(3)
+    expect(result.stdout).toContain(`SCHED-LANES SELECTIVE PASS ${f.commit}`)
+    expect(result.stdout).not.toContain('SCHED-LANES PASS')
+    const verdict = JSON.parse(readFileSync(join(f.output, 'verdict.json'), 'utf8')), report = readFileSync(join(f.output, 'report.md'), 'utf8')
+    expect(verdict.selective).toBe(true); expect(verdict.selection).toEqual(f.selection)
+    expect(verdict.candidate.identity).toEqual(CANDIDATE_IDENTITY)
+    for (const value of [...Object.values(CANDIDATE_IDENTITY), ...f.selection.scripts!]) expect(report).toContain(value)
+    assertNoLeak({ verdict, report })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test.each(['changed burst', 'dropped burst', 'added burst', 'changed heavy', 'dropped heavy', 'added heavy', 'changed version only'])('resume refuses %s selection before any scheduler call', async kind => {
+    const f = await driverFixture(enableSelectedHeavy)
+    const burst = { scripts: burstNames(f.p, [44]) }
+    const heavy = { claudeVersions: [matrix.AI_VERSION], heavyScripts: [SELECTED_HEAVY[0]!] }
+    const beforeSelection = kind.startsWith('added') ? undefined : kind.endsWith('heavy') || kind === 'changed version only' ? heavy : burst
+    const requested = kind === 'changed version only'
+      ? { ...heavy, claudeVersions: [f.archived.matrix.MATRIX_VERSIONS.find(version => version !== heavy.claudeVersions[0])!] }
+      : kind.startsWith('dropped') ? undefined : kind.endsWith('heavy') ? { ...heavy, heavyScripts: [SELECTED_HEAVY[1]!] } : { scripts: burstNames(f.p, [48]) }
+    const p = makePlan(f.tree, f.archived, { ...f.p, ...(beforeSelection ? { selection: beforeSelection } : {}) } as SelectedPlan)
+    const s = { ...state(p), treeHash: f.treeHash, kitHash: f.kitHash, contexts: {} }
+    saveJson(join(f.root, 'jobs.json'), s)
+    const calls: string[] = [], scheduler = forbiddenScheduler(calls)
+    const options = { commit: f.commit, output: f.root, parts: p.parts, resume: true, dryRun: true, ...(requested ? { selection: requested } : {}) }
+    const result = await capturedDriver(f.root, () => execute(options, false, {}, { scheduler, burstIsolation: s.burstIsolation }))
+    expect(result.code).toBe(2)
+    expect(result.stdout).not.toContain('DRY-RUN')
+    expect(calls).toEqual([])
+    expect(JSON.parse(readFileSync(join(f.root, 'jobs.json'), 'utf8'))).toEqual(s)
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test('without selection the plan and commands are byte-identical to the committed kit; parts keep their existing behavior', async () => {
+    const root = scratch(), commit = '6ef7dabf576260f31843f384eb8fd3bd0245dcc7'
+    const tree = archiveCommit(repo, commit, root), archived = await commitModules(tree)
+    const f = { root, tree, archived, p: { ...plan(), commit } }
+    const before = await import(join(f.tree, 'scripts/sched-lanes/plan.ts')) as typeof planApi
+    const previousScheduler = await import(join(f.tree, 'scripts/sched-lanes/scheduler.ts')) as typeof import('../scripts/sched-lanes/scheduler.ts')
+    const baseline = before.makePlan(f.tree, f.archived, f.p), current = makePlan(f.tree, f.archived, f.p)
+    const beforeDir = join(root, 'baseline'), afterDir = join(root, 'current')
+    mkdirSync(beforeDir); mkdirSync(afterDir)
+    saveJson(join(beforeDir, 'plan.json'), { ...baseline, inventoryCounts: before.inventoryCounts(baseline) })
+    saveJson(join(afterDir, 'plan.json'), { ...current, inventoryCounts: planApi.inventoryCounts(current) })
+    expect(readFileSync(join(afterDir, 'plan.json'))).toEqual(readFileSync(join(beforeDir, 'plan.json')))
+    expect(Object.hasOwn(current, 'selection')).toBe(false)
+    const s = state(current), jobs = current.jobs.filter(j => j.executor === 'scheduler')
+    saveJson(join(beforeDir, 'commands.json'), jobs.map(j => previousScheduler.submitArgs(f.root, s, j, BURST_HOSTS[0])))
+    saveJson(join(afterDir, 'commands.json'), jobs.map(j => submitArgs(f.root, s, j, BURST_HOSTS[0])))
+    expect(readFileSync(join(afterDir, 'commands.json'))).toEqual(readFileSync(join(beforeDir, 'commands.json')))
+    for (const parts of [['bursts'], ['heavy'], ['bursts', 'heavy']] as Plan['parts'][]) {
+      const p = { ...current, parts }
+      expect(selectJobs(p)).toEqual(jobs.filter(j => parts.includes(j.part)))
+      expect(mergeVerdict(f.root, p, evidence(p, f.root), f.archived, goodCollab, identity(p)).outcome).toBe('FAIL')
+    }
+    assertNoLeak({ current, commands: jobs.map(j => submitArgs(f.root, s, j, BURST_HOSTS[0])) })
+  })
 })
 
 describe('explicit merge from a sibling collab1 attempt', () => {

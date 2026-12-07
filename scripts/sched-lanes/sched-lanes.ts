@@ -11,13 +11,13 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { openLockFile } from '../ci-run.ts'
 import { archiveCommit, prepareContexts, preparationEnv, snapshotCandidate, treeDigest, verifyCandidateContexts } from './context.ts'
-import { commitModules, fullCommit, inventoryCounts, makePlan, planningRefusalReason, selectedParts, type Modules, type Plan } from './plan.ts'
+import { commitModules, fullCommit, inventoryCounts, makePlan, planningRefusalReason, selectedJobs, selectionMatches, selectedParts, type Modules, type Plan, type ScriptSelection } from './plan.ts'
 import { hasUnfinishedJobs, newState, recordedIsolation, runJobs, saveJson, submitArgs, unpinnedBursts, type RunState, type Scheduler, type Status } from './scheduler.ts'
 import { BURST_ISOLATION, JOBSCHED, type BurstIsolation } from './settings.ts'
 import { mergeVerdict, type CandidateIdentity, type Evidence, type Verdict } from './verdict.ts'
 
-const USAGE = 'bun scripts/sched-lanes/sched-lanes.ts COMMIT --output DIR [--parts bursts,heavy,codex] [--ad-candidate-dist ABSOLUTE_DIR] [--dry-run] [--resume]\nbun scripts/sched-lanes/sched-lanes.ts merge DIR [--collab1-dir ABSOLUTE_DIR] [--collab1-commit FULL_SHA (proof only)]'
-export interface Options { commit: string; output: string; parts: Plan['parts']; dryRun: boolean; resume: boolean; adCandidateDist?: string }
+const USAGE = 'bun scripts/sched-lanes/sched-lanes.ts COMMIT --output DIR [--parts bursts,heavy,codex] [--scripts N,...] [--claude-versions V1,V2 --heavy-scripts FILE,...] [--ad-candidate-dist ABSOLUTE_DIR] [--dry-run] [--resume]\nbun scripts/sched-lanes/sched-lanes.ts merge DIR [--collab1-dir ABSOLUTE_DIR] [--collab1-commit FULL_SHA (proof only)]'
+export interface Options { commit: string; output: string; parts: Plan['parts']; dryRun: boolean; resume: boolean; adCandidateDist?: string; selection?: ScriptSelection }
 export interface MergeOptions { collab1Commit?: string; collab1Dir?: string }
 export interface KitProvenance { runKitHash: string; mergingKitHash: string; label?: 'merged by a later kit' }
 interface DriverDeps { scheduler?: Scheduler; collect?: typeof collect; burstIsolation?: BurstIsolation }
@@ -25,6 +25,7 @@ export function parseArgs(argv: string[]): Options {
   const commit = fullCommit(argv[0] ?? '')
   let output = '', parts = selectedParts(), dryRun = false, resume = false
   let adCandidateDist: string | undefined
+  const selection: ScriptSelection = {}
   const seen = new Set<string>()
   for (let i = 1; i < argv.length; i++) {
     const key = argv[i]!
@@ -34,6 +35,13 @@ export function parseArgs(argv: string[]): Options {
     else if (key === '--resume') resume = true
     else if (key === '--output' && argv[i + 1] && !argv[i + 1]!.startsWith('--')) output = resolve(argv[++i]!)
     else if (key === '--parts' && argv[i + 1]) parts = selectedParts(argv[++i]!)
+    else if (['--scripts', '--claude-versions', '--heavy-scripts'].includes(key) && argv[i + 1]) {
+      const values = argv[++i]!.split(',')
+      if (values.some(value => !value || /[\x00-\x20\x7f]/.test(value)) || new Set(values).size !== values.length) throw new Error('Invalid or duplicate script selection')
+      if (key === '--scripts') selection.scripts = values
+      else if (key === '--claude-versions') selection.claudeVersions = values
+      else selection.heavyScripts = values
+    }
     else if (key === '--ad-candidate-dist' && argv[i + 1]) {
       const value = argv[++i]!
       if (!isAbsolute(value) || /[\x00-\x1f\x7f]/.test(value)) throw new Error('--ad-candidate-dist needs an absolute directory path')
@@ -42,7 +50,8 @@ export function parseArgs(argv: string[]): Options {
     else throw new Error('Invalid option')
   }
   if (!output) throw new Error('--output required')
-  return { commit, output, parts, dryRun, resume, ...(adCandidateDist === undefined ? {} : { adCandidateDist }) }
+  if ((selection.claudeVersions === undefined) !== (selection.heavyScripts === undefined)) throw new Error('Heavy scripts and Claude versions must be selected together')
+  return { commit, output, parts, dryRun, resume, ...(adCandidateDist === undefined ? {} : { adCandidateDist }), ...(Object.keys(selection).length ? { selection } : {}) }
 }
 function collabDirectory(output: string, directory: string): string {
   if (!isAbsolute(directory)) throw new Error('collab1 directory must be absolute')
@@ -201,10 +210,10 @@ function kitReport(kit?: KitProvenance): string[] {
   return kit ? [`Kit: ${kit.runKitHash}${kit.label ? `; ${kit.label}: ${kit.mergingKitHash}` : ''}`, ''] : []
 }
 // Script selection will use this same non-gate result path when implemented.
-function selectiveRun(plan?: Plan): boolean { return plan?.candidate !== undefined }
-function resultLine(commit: string, outcome: string, selective: boolean, identity?: CandidateIdentity | null): string {
+function selectiveRun(plan?: Plan): boolean { return plan?.candidate !== undefined || plan?.selection !== undefined }
+function resultLine(commit: string, outcome: string, selective: boolean, identity?: CandidateIdentity | null, candidateMode = selective): string {
   const candidate = identity ? `AD candidate ${identity.runtime} ${identity.commit}; client ${identity.client}` : 'AD candidate identity pending build'
-  return `SCHED-LANES ${selective ? 'SELECTIVE ' : ''}${outcome} ${commit}${selective ? ` (${candidate})` : ''}`
+  return `SCHED-LANES ${selective ? 'SELECTIVE ' : ''}${outcome} ${commit}${candidateMode ? ` (${candidate})` : ''}`
 }
 function resultExit(passed: boolean, selective: boolean): number { return passed ? (selective ? 3 : 0) : 1 }
 export async function writeVerdict(output: string, tree: string, plan: Plan, verdict: Verdict, evidence: Evidence[], packageSha256: string, collab: CollabEvidence, kit?: KitProvenance): Promise<void> {
@@ -212,7 +221,7 @@ export async function writeVerdict(output: string, tree: string, plan: Plan, ver
   const failurePath = join(output, 'real-agent-failures.jsonl')
   // Merging a resumed run replaces its derived evidence, never appends twice.
   await Bun.write(failurePath, '')
-  for (const job of plan.jobs.filter(j => j.matrix || j.codex)) {
+  for (const job of (plan.selection ? selectedJobs(plan) : plan.jobs).filter(j => j.matrix || j.codex)) {
     saveJson(join(output, `${job.key}.json`), { selection: job.executor, commit: job.executor === 'scheduler' ? plan.commit : collab.manifest?.commit, packageSha256: job.executor === 'scheduler' ? packageSha256 : undefined, ...job.matrix, codexModel: job.codex ? plan.codexModel : undefined, results: verdict.results[job.key] ?? [] })
     for (const line of evidence.find(e => e.key === job.key)?.runLog?.split('\n') ?? []) {
       try { diagnostic.retainFailureLine(output, line, value => value, { job: job.key }) } catch { verdict.outcome = 'FAIL'; verdict.reasons.push('Malformed failure diagnostic') }
@@ -221,14 +230,18 @@ export async function writeVerdict(output: string, tree: string, plan: Plan, ver
   const directory = collab.directory ?? join(output, 'collab1')
   const counts = inventoryCounts(plan)
   const selective = selectiveRun(plan)
+  const executedCounts = plan.selection ? inventoryCounts({ ...plan, jobs: selectedJobs(plan) }) : counts
   saveJson(join(output, 'verdict.json'), { ...verdict, inventoryCounts: counts, kit, proofOnly: !!collab.proof,
-    ...(selective ? { selective: true, candidate: { ...plan.candidate, identity: verdict.candidate ?? null, collab1: 'not on candidate' } } : {}),
+    ...(selective ? { selective: true } : {}),
+    ...(plan.candidate ? { candidate: { ...plan.candidate, identity: verdict.candidate ?? null, collab1: 'not on candidate' } } : {}),
+    ...(plan.selection ? { selection: plan.selection, selectedCounts: executedCounts } : {}),
     collab1: { directory, manifest: collab.manifest, proof: collab.proof, problems: collab.problems }, evidence: evidence.map(({ runLog: _log, ...e }) => e) })
-  const heavyLine = `REAL-AGENT-VERDICT ${selective ? 'SELECTIVE ' : ''}${verdict.heavy} (${counts.claude} Claude + ${counts.codex} Codex invocations${selective ? '; Codex not on candidate' : ''})`
-  const last = `${resultLine(plan.commit, verdict.outcome, selective, verdict.candidate)}${verdict.reasons.length ? ` ${verdict.reasons.join('; ')}` : ''}`
+  const heavyLine = `REAL-AGENT-VERDICT ${selective ? 'SELECTIVE ' : ''}${verdict.heavy} (${executedCounts.claude} Claude + ${executedCounts.codex} Codex invocations${plan.candidate ? '; Codex not on candidate' : ''})`
+  const last = `${resultLine(plan.commit, verdict.outcome, selective, verdict.candidate, !!plan.candidate)}${verdict.reasons.length ? ` ${verdict.reasons.join('; ')}` : ''}`
   await Bun.write(join(output, 'report.md'), [`# Scheduler lanes: ${plan.commit}`, '', heavyLine, '',
     ...kitReport(kit), `Collab1 directory: ${directory}`, '',
-    ...(selective ? ['Candidate run: non-gate evidence. Collab1 Codex: not on candidate.', ''] : []),
+    ...(plan.candidate ? ['Candidate run: non-gate evidence. Collab1 Codex: not on candidate.', ''] : []),
+    ...(plan.selection ? [`Selection (non-gate): ${JSON.stringify(plan.selection)}`, '', ...Object.entries(verdict.jobs ?? {}).map(([key, result]) => `- ${key}: ${result}`), ''] : []),
     ...(collab.proof ? [`Proof only: collab1 ran ${collab.proof.collab1Commit}; executed test trees/inputs are byte-identical to scheduler commit ${plan.commit}. This is not a release gate.`, ''] : []),
     ...Object.entries(verdict.parts).map(([p, result]) => `- ${p}: ${result}`), '', ...verdict.reasons.map(r => `- ${r}`), '', last, ''].join('\n'))
   process.stdout.write(`${heavyLine}\n${last}\n`)
@@ -238,10 +251,10 @@ export async function admitAndRun(output: string, tree: string, state: RunState,
   if (!state.latestChecked) { await check(tree); state.latestChecked = true; save() }
   await runJobs(output, state, scheduler, save)
 }
-function reportIncomplete(output: string, commit: string, reason: string, selective = false): number {
+function reportIncomplete(output: string, commit: string, reason: string, selective = false, candidateMode = selective): number {
   // A prior premature merge is derived output, never the resumable state.
   for (const name of ['verdict.json', 'report.md']) rmSync(join(output, name), { force: true })
-  process.stdout.write(`${resultLine(commit, 'INCOMPLETE', selective)} ${reason}; resume with --resume\n`)
+  process.stdout.write(`${resultLine(commit, 'INCOMPLETE', selective, null, candidateMode)} ${reason}; resume with --resume\n`)
   return 2
 }
 export async function execute(options: Options, mergeOnly = false, merge: MergeOptions = {}, deps: DriverDeps = {}): Promise<number> {
@@ -257,6 +270,7 @@ export async function execute(options: Options, mergeOnly = false, merge: MergeO
   if (!lock.ok) throw new Error('Cannot open run lock')
   if (lock.value.tryLock().kind !== 'taken') { lock.value.release(); throw new Error('Another driver holds this run') }
   let state: RunState | undefined, modules: Modules | undefined, kit: KitProvenance | undefined
+  let validatedSelection: ScriptSelection | undefined
   const tree = join(output, 'tree'), statePath = join(output, 'jobs.json')
   const save = () => saveJson(statePath, state)
   // jobsched needs its real data directory, never the packaging scratch HOME.
@@ -267,13 +281,17 @@ export async function execute(options: Options, mergeOnly = false, merge: MergeO
   try {
     if (options.resume) {
       state = JSON.parse(readFileSync(statePath, 'utf8')) as RunState
+      if (!mergeOnly && !selectionMatches(state.plan, options.selection)) {
+        process.stdout.write(`${resultLine(commit, 'FAIL', selectiveRun(state.plan) || options.selection !== undefined, null, !!state.plan.candidate)} Resume script selection differs\n`)
+        return 2
+      }
       if (state.version !== 1 || state.plan.commit !== commit || JSON.stringify(state.plan.parts) !== JSON.stringify(options.parts)) throw new Error('Resume options differ')
       if (!mergeOnly && recordedIsolation(state) !== burstIsolation) throw new Error('Burst isolation changed since this run; review before resume')
       const mergingKitHash = treeDigest(import.meta.dir)
       if (!mergeOnly && mergingKitHash !== state.kitHash) throw new Error('Kit changed since this run; review before resume')
       // Explicit merge is read-only with respect to submissions and jobs.json.
       // Admit a later kit only after every recorded job/intent is confirmed ended.
-      if (mergeOnly && await hasUnfinishedJobs(state, scheduler)) return reportIncomplete(output, commit, 'recorded jobs are unfinished or unconfirmed', selectiveRun(state.plan))
+      if (mergeOnly && await hasUnfinishedJobs(state, scheduler)) return reportIncomplete(output, commit, 'recorded jobs are unfinished or unconfirmed', selectiveRun(state.plan), !!state.plan.candidate)
       if (!/^[a-f0-9]{64}$/.test(state.kitHash)) throw new Error('Invalid recorded kit hash')
       kit = { runKitHash: state.kitHash, mergingKitHash, ...(mergingKitHash !== state.kitHash ? { label: 'merged by a later kit' as const } : {}) }
       if (treeDigest(tree) !== state.treeHash || Object.entries(state.contexts).some(([ctx, hash]) => treeDigest(join(output, ctx)) !== hash)) throw new Error('Recorded tree/context changed')
@@ -285,41 +303,50 @@ export async function execute(options: Options, mergeOnly = false, merge: MergeO
       modules = await commitModules(tree)
       const rebuilt = makePlan(tree, modules, state.plan)
       if (JSON.stringify(rebuilt) !== JSON.stringify(state.plan)) throw new Error('Recorded plan differs from the commit')
+      validatedSelection = rebuilt.selection
     } else {
       archiveCommit(repo, commit, output)
       modules = await commitModules(tree)
       const candidate = options.adCandidateDist === undefined ? undefined : snapshotCandidate(tree, options.adCandidateDist)
-      const plan = makePlan(tree, modules, { commit, latest: await resolveLatest(tree), parts: options.parts, ...modelInputs(modules, options.parts), ...(candidate ? { candidate } : {}) })
+      const models = options.selection ? { model: '', aiModel: '', baseUrl: '' } : modelInputs(modules, options.parts)
+      const plan = makePlan(tree, modules, { commit, latest: await resolveLatest(tree), parts: options.parts, ...models, ...(candidate ? { candidate } : {}), ...(options.selection ? { selection: options.selection } : {}) })
+      validatedSelection = plan.selection
+      if (options.selection) Object.assign(plan, modelInputs(modules, selectedJobs(plan).map(job => job.part)))
       state = newState(plan, treeDigest(tree), prepareContexts(tree, output, plan), burstIsolation); state.kitHash = treeDigest(import.meta.dir); state.packageSha256 = createHash('sha256').update(readFileSync(join(output, 'lane/package.tgz'))).digest('hex'); save()
       kit = { runKitHash: state.kitHash, mergingKitHash: state.kitHash }
       saveJson(join(output, 'plan.json'), { ...plan, inventoryCounts: inventoryCounts(plan) })
     }
     if (options.dryRun) {
       // Record commands privately: stdout prints no caller environment values.
-      saveJson(join(output, 'commands.json'), state.plan.jobs.filter(j => j.executor === 'scheduler' && state!.plan.parts.includes(j.part)).map(j => submitArgs(output, state!, j, j.part === 'bursts' && !unpinnedBursts(recordedIsolation(state!)) && state!.mutex === null ? state!.hosts[0]! : null)))
+      saveJson(join(output, 'commands.json'), selectedJobs(state.plan).map(j => submitArgs(output, state!, j, j.part === 'bursts' && !unpinnedBursts(recordedIsolation(state!)) && state!.mutex === null ? state!.hosts[0]! : null)))
       const selective = selectiveRun(state.plan)
-      process.stdout.write(selective ? `${resultLine(commit, 'DRY-RUN', true)}: contexts and plan ready; no jobs submitted\n` : `SCHED-LANES DRY-RUN ${commit}: contexts and plan ready; no jobs submitted\n`)
+      process.stdout.write(selective ? `${resultLine(commit, 'DRY-RUN', true, null, !!state.plan.candidate)}: contexts and plan ready; no jobs submitted\n` : `SCHED-LANES DRY-RUN ${commit}: contexts and plan ready; no jobs submitted\n`)
       return resultExit(true, selective)
     }
     let failure: string | undefined
     try { if (!mergeOnly) await admitAndRun(output, tree, state, scheduler, save) } catch { failure = 'scheduler driver failed' }
-    if (!mergeOnly && await hasUnfinishedJobs(state, scheduler)) return reportIncomplete(output, commit, failure ?? 'recorded jobs are unfinished or unconfirmed', selectiveRun(state.plan))
+    if (!mergeOnly && await hasUnfinishedJobs(state, scheduler)) return reportIncomplete(output, commit, failure ?? 'recorded jobs are unfinished or unconfirmed', selectiveRun(state.plan), !!state.plan.candidate)
     const proof = collab1Commit ? proveCollabCommit(repo, commit, collab1Commit, join(output, 'prepare-home')) : undefined
     const evidence = await (deps.collect ?? collect)(output, state, scheduler, schedulerHome)
-    const collab = await readCollabEvidence(collabOutput, state.plan, modules, tree, proof)
+    const collab: CollabEvidence = state.plan.selection
+      ? { results: [], problems: existsSync(join(collabOutput, 'collab1')) || collab1Dir || collab1Commit ? ['evidence for unselected collab1 part'] : [] }
+      : await readCollabEvidence(collabOutput, state.plan, modules, tree, proof)
     const verdict = mergeVerdict(output, state.plan, evidence, modules, collab, state)
     if (failure) { verdict.outcome = 'FAIL'; verdict.reasons.unshift(failure) }
     await writeVerdict(output, tree, state.plan, verdict, evidence, state.packageSha256, collab, kit)
     return failure ? 2 : resultExit(verdict.outcome === 'PASS', selectiveRun(state.plan))
   } catch (error) {
     const reason = error instanceof Error && error.message.startsWith('collab1 proof ') ? error.message : planningRefusalReason(error) ?? 'preparation/resume failed'
-    const selective = selectiveRun(state?.plan) || options.adCandidateDist !== undefined
-    if ((options.resume && !state) || (state && await hasUnfinishedJobs(state, scheduler))) return reportIncomplete(output, commit, reason, selective)
-    const last = `${resultLine(commit, 'FAIL', selective)} ${reason}`
+    const selective = selectiveRun(state?.plan) || options.adCandidateDist !== undefined || options.selection !== undefined
+    const candidateMode = state?.plan.candidate !== undefined || options.adCandidateDist !== undefined
+    if ((options.resume && !state) || (state && await hasUnfinishedJobs(state, scheduler))) return reportIncomplete(output, commit, reason, selective, candidateMode)
+    const last = `${resultLine(commit, 'FAIL', selective, null, candidateMode)} ${reason}`
     const directory = join(collabOutput, 'collab1')
     saveJson(join(output, 'verdict.json'), { outcome: 'FAIL', commit, reasons: [reason], kit, collab1: { directory }, proofOnly: !!collab1Commit, requestedCollab1Commit: collab1Commit,
-      ...(selective ? { selective: true, candidate: { ...state?.plan.candidate, identity: null, collab1: 'not on candidate' } } : {}) })
-    await Bun.write(join(output, 'report.md'), [...kitReport(kit), `Collab1 directory: ${directory}`, '', ...(selective ? ['Non-gate candidate run; Collab1 Codex: not on candidate.', ''] : []), last, ''].join('\n'))
+      ...(selective ? { selective: true } : {}),
+      ...(candidateMode ? { candidate: { ...state?.plan.candidate, identity: null, collab1: 'not on candidate' } } : {}),
+      ...(validatedSelection ? { selection: validatedSelection } : {}) })
+    await Bun.write(join(output, 'report.md'), [...kitReport(kit), `Collab1 directory: ${directory}`, '', ...(candidateMode ? ['Non-gate candidate run; Collab1 Codex: not on candidate.', ''] : []), last, ''].join('\n'))
     process.stdout.write(last + '\n')
     return 2
   } finally { lock.value.release() }
@@ -338,9 +365,9 @@ export async function runSchedLanes(argv: string[], deps: DriverDeps = {}): Prom
   try { options = parseArgs(argv) } catch (error) { process.stderr.write(`${(error as Error).message}\n${USAGE}\n`); return 64 }
   try { return await execute(options, false, {}, deps) }
   catch (error) {
-    const selective = options.adCandidateDist !== undefined
+    const selective = options.adCandidateDist !== undefined || options.selection !== undefined
     process.stderr.write(selective ? 'sched-lanes: preparation/resume failed\n' : `sched-lanes: ${(error as Error).message}\n`)
-    process.stdout.write(`${resultLine(options.commit, 'FAIL', selective)} preparation/resume failed\n`); return 2
+    process.stdout.write(`${resultLine(options.commit, 'FAIL', selective, null, options.adCandidateDist !== undefined)} preparation/resume failed\n`); return 2
   }
 }
 if (import.meta.main) process.exit(await runSchedLanes(process.argv.slice(2)))
