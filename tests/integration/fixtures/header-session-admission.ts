@@ -19,6 +19,11 @@ function requireFact(value: unknown): asserts value {
   if (!value) throw new Error('header admission assertion failed')
 }
 
+function isUnknownSessionReply(status: number, contentType: string, messages: unknown[]): boolean {
+  return status === 404 && contentType.split(';', 1)[0]!.trim().toLowerCase() === 'application/json' &&
+    isDeepStrictEqual(messages, [{ jsonrpc: '2.0', error: { code: -32001, message: 'Session not found' }, id: null }])
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2)
   requireFact(args.length === 12)
@@ -121,11 +126,14 @@ async function main(): Promise<void> {
     const text = await response.text()
     requireFact(Buffer.byteLength(text) <= 1024 * 1024)
     const contentType = response.headers.get('content-type') ?? ''
-    const messages = text.trim() === '' ? [] : contentType.includes('text/event-stream')
+    const messages = text.trim() === '' ? [] : contentType.split(';', 1)[0]!.trim().toLowerCase() === 'text/event-stream'
       ? text.replaceAll('\r\n', '\n').split('\n\n').map(frame => frame.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')).filter(Boolean).map(data => JSON.parse(data))
       : [JSON.parse(text)]
+    // The SDK rejects id:null in the server's exact unknown-session reply.
+    // missing() still checks it exactly; other responses use the SDK schema.
+    const unknownSession = isUnknownSessionReply(response.status, contentType, messages)
     for (const item of messages) {
-      JSONRPCMessageSchema.parse(item)
+      if (!unknownSession) JSONRPCMessageSchema.parse(item)
       requireFact(!('method' in item)) // No server request, including roots/list, can supply this probe's identity.
     }
     return { status: response.status, sid, messages, contentType }
@@ -181,6 +189,7 @@ async function main(): Promise<void> {
     requireFact(!lines().some(line => line.includes(invalidKey) || line.includes('— no matching persona')))
   }
   let passed = false
+  let cleanupFailed = false
   try {
     step = 'original-sessions'
     await usable(alpha, alpha.id, bravo.key)
@@ -229,11 +238,15 @@ async function main(): Promise<void> {
     for (const id of owned) {
       try {
         const answer = await request('DELETE', undefined, id, undefined, true)
-        requireFact(answer.status === 200 || answer.status === 404)
-      } catch { passed = false; step = 'probe-cleanup' }
+        requireFact(answer.status === 200 || isUnknownSessionReply(answer.status, answer.contentType, answer.messages))
+      } catch { cleanupFailed = true }
+    }
+    if (cleanupFailed) {
+      if (passed) step = 'probe-cleanup'
+      passed = false
     }
     const fd = openSync(output, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
-    try { writeSync(fd, JSON.stringify({ passed, step, observations, http_methods: httpMethods, rpc_methods: rpcMethods }) + '\n') }
+    try { writeSync(fd, JSON.stringify({ passed, step, cleanup_failed: cleanupFailed, observations, http_methods: httpMethods, rpc_methods: rpcMethods }) + '\n') }
     finally { closeSync(fd) }
     requireFact(passed)
   }
