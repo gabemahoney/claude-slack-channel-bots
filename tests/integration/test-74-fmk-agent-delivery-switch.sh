@@ -51,7 +51,7 @@ jq -nc --arg name "${NAME}" --arg work "${WORK}" --arg cfg "${HOME}/.claude" \
     --arg creds "${SCENARIO_ROOT}/switch.credentials.json" --arg channel "${CHANNEL}" --argjson port "${SCENARIO_PORT}" \
     '{personas:[{name:$name,agent_delivery:"busy_send",working_directory:$work,claude_config_dir:$cfg,
       credentials_file:$creds,channels:[{id:$channel,delivery:"all"}],permission_prompts:$channel}],
-      bind:"127.0.0.1",port:$port,health_check_interval:0}' | write_config
+      bind:"127.0.0.1",port:$port,health_check_interval:0,stop_hook_bootstrap:false}' | write_config
 jq -nc '{tokens:[{suffix:"switch",label:"switch",user_id:"U0T74BOT",bot_id:"B0T74BOT",memberships:["C0T74SWITCH"],auth:"ok",connections:"ok"}],
     default:{auth:"invalid_auth",connections:"invalid_auth"}}' > "${SCENARIO_ROOT}/slack-stub/control.json"
 SCENARIO_SLACK_RECORD="${SCENARIO_ROOT}/slack-stub/record.jsonl"

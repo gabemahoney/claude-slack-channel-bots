@@ -318,6 +318,21 @@ describe('Test 74 switch evidence', () => {
     expect(known.item.sends).toEqual([
       { text: true, no_enter: true, key: undefined, send_mode: undefined, confirmed_delivery: false, allow_pending: false, outcome: 'ok', row_state: 'waiting' }])
     expect(known.item.worker).toEqual([{ command: 'submitted', event: 'UserPromptSubmit' }, { command: 'receipt-only', event: 'none' }])
+    // An injected reply reminder is visible by source and marker, never by its text or target seq.
+    const reminded = history(), at = reminded.queue.length
+    reminded.queue.push({ kind: 'accepted', seq: 98, source: 'interject', sender: 'reply-reminder', text: `remind ${LEAK_SENTINEL}`, reminder_for: 5 })
+    const tail = diagnoseSwitch(reminded).queue_tail
+    expect(tail[tail.length - 1]).toEqual({ kind: 'accepted', source: 'interject', reminder: true })
+    // The fixture's Slack acceptances carry no source field; a present one passes the vocabulary.
+    const slack = tail.filter((r: any) => r.kind === 'accepted').slice(0, -1)
+    expect(slack.length).toBeGreaterThan(0)
+    expect(slack.every((r: any) => r.source === undefined && r.reminder === false)).toBe(true)
+    reminded.queue.push({ kind: 'accepted', seq: 97, source: 'slack', channel: 'C74', ts: '9' })
+    expect(diagnoseSwitch(reminded).queue_tail.at(-1)).toEqual({ kind: 'accepted', source: 'slack', reminder: false })
+    reminded.queue.pop()
+    expect(tail.filter((r: any) => r.kind !== 'accepted').every((r: any) => Object.keys(r).join() === 'kind')).toBe(true)
+    expect(JSON.stringify(tail)).not.toContain(LEAK_SENTINEL)
+    expect(reminded.queue.length).toBe(at + 1)
     // Poison every projected string: short ids, paths, message fragments, hashes and fake credentials.
     const poison = [`cscb_${LEAK_SENTINEL}`, 'C0T74SWITCH', 'private.log', `/scratch/${LEAK_SENTINEL}/x`, fakeToken(BOT_TOKEN_PREFIX),
       `private note ${LEAK_SENTINEL}`, hash(LEAK_SENTINEL), `part ${LEAK_SENTINEL}`]
@@ -326,6 +341,7 @@ describe('Test 74 switch evidence', () => {
     const item = s.queue.find(r => r.kind === 'accepted' && r.ts === '5')!
     s.queue.forEach((r, i) => { if (r.seq === item.seq && r.kind !== 'accepted' && r.kind !== 'fixed') Object.assign(r, { kind: p(i), reason: p(i + 1), attempt: p(i + 2) }) })
     s.queue.push({ kind: p(5), seq: 99, reason: p(6) })
+    s.queue.push({ kind: 'accepted', seq: 100, source: p(1), sender: p(2), text: p(3), reminder_for: p(4) })
     s.hooks.forEach((h, i) => { h.command = h.text_hash === hash('part opentyped') ? h.command : p(i); h.event = p(i + 3) })
     s.calls.forEach((c, i) => { if (c.verb !== 'send-keys') c.verb = p(i); else if (c.args.includes('--key')) c.args = ['--key', p(i), '--send-mode', p(i + 1)] })
     s.trail.forEach((t, i) => { t.outcome = p(i); t.row_state = p(i + 4) })
@@ -338,6 +354,7 @@ describe('Test 74 switch evidence', () => {
     expect(outputs[0]!.row.state).toBe('other')
     expect(outputs[1]!.item).toEqual({ name: 'other', unavailable: 'evidence' })
     expect(outputs[3]!.last_sends.every((x: any) => x.outcome === 'unpaired')).toBe(true)
+    expect(outputs[0]!.queue_tail.at(-1)).toEqual({ kind: 'accepted', source: 'other', reminder: true })
     assertNoLeak(serialized, 'Test 74 failure diagnostics')
   })
   test('the Test 74 wait prints diagnostics only after its unchanged timeout failure', () => {
@@ -350,6 +367,15 @@ describe('Test 74 switch evidence', () => {
       'fail "Test 74 evidence not established: $* (not within 180s)"'])
     const diagnose = /t74_diagnose\(\) \{\n([\s\S]*?)\n\}/.exec(script)?.[1] ?? ''
     expect(diagnose).not.toMatch(/\bfail\b|\bexit\b|return 0/)
+  })
+  test('Test 74 opts out of reply reminders, so no injected item takes a turn it never releases', () => {
+    const script = readFileSync(join(import.meta.dir, 'integration/test-74-fmk-agent-delivery-switch.sh'), 'utf8')
+    // Top level, inherited by the one persona. The only later write is the Agent Delivery switch, which keeps it.
+    const writes = script.split('\n').filter(line => line.includes('| write_config'))
+    expect(writes).toHaveLength(2)
+    expect(writes[0]).toContain("health_check_interval:0,stop_hook_bootstrap:false}' | write_config")
+    expect(writes[1]).toContain("jq --arg delivery \"${after}\" '.personas[0].agent_delivery=$delivery'")
+    expect(script.match(/stop_hook_bootstrap/g)).toHaveLength(1)
   })
   test('Typed waiting items are accepted but unsent, never a synthetic Held', () => {
     const s = held()

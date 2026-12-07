@@ -337,6 +337,7 @@ export const DIAGNOSE_VOCABULARY = {
     'permission-1', 'permission-2', 'complete-1', 'complete-2', 'fallback-1', 'fallback-2'],
   hookEvent: ['none', 'UserPromptSubmit', 'Stop', 'PermissionRequest', 'FileChanged', 'hook-exited'],
   verb: ['spawn', 'resume', 'get', 'send-keys', 'kill', 'list', 'status', 'pause', 'help', 'version'],
+  source: ['slack', 'interject', 'cron', 'reaction'],
 } as const satisfies Record<string, readonly string[]>
 /** A timed-out wait's bounded metadata summary. It distinguishes "CSCB never
  * sent", "AD returned an uncertain/refused outcome" and "the worker never took
@@ -373,7 +374,10 @@ export function diagnoseSwitch(s: SwitchSnapshot, name?: string): Fact {
       turn_starts: count(r.turn_starts), launch_token: typeof r.launch_token === 'string' && r.launch_token.length > 0 },
     worker_alive: s.life !== null,
     item: target,
-    queue_tail: s.queue.slice(-12).map(f => pick('recordKind')(f.kind)),
+    // Acceptances also name their source and whether CSCB injected them as a reply reminder.
+    queue_tail: s.queue.slice(-12).map(f => f.kind === 'accepted'
+      ? { kind: 'accepted', source: pick('source')(f.source), reminder: f.reminder_for !== undefined }
+      : { kind: pick('recordKind')(f.kind) }),
     last_sends: sends.map(c => ({ ...flags(c), ...outcome(c) })),
     worker_tail: s.hooks.slice(-8).map(hook),
     call_verbs_after_last_send: s.calls.filter(c => !sends.length || c.pos > sends[sends.length - 1]!.pos).map(c => pick('verb')(c.verb)),
