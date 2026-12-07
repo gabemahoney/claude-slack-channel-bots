@@ -103,7 +103,7 @@ try {
   assert(pauseError instanceof ErrSpawnNotPausable)
   assert.equal(notPausableCauseOf(pauseError), 'pause_in_progress')
   let ended = false, resumed = false
-  const row = { instance_id: 'own', session_id: 'session', busy_send: 'covered', state: 'waiting' } as const
+  const row = { instance_id: 'own', session_id: 'session', busy_send: 'covered', state: 'waiting', agent: 'claude' } as const
   assert.equal(await createCoveredReconnect({ onlyIfWaiting: true })({ key: 'fixture', row: row as any,
     // Policy-only capability fixture; this control does not prove native forwarding.
     client: { binaryVersion: decoder.binaryVersion, getDelivery: async () => { throw new Error('unexpected lookup') } },
@@ -111,6 +111,14 @@ try {
     pause: async () => { ended = true; throw pauseError }, resume: async () => { resumed = true; return COVERED_RESUME_RESUMED },
     ready: () => true, log: () => {}, notify: () => assert.fail('unexpected notice') }), 'ok')
   assert(resumed)
+  const { agent: _agent, ...rowWithoutAgent } = row
+  assert.equal(await createCoveredReconnect({ onlyIfWaiting: true })({ key: 'fixture', row: rowWithoutAgent as any,
+    client: { binaryVersion: decoder.binaryVersion, getDelivery: async () => { throw new Error('unexpected lookup') } },
+    readRow: async () => rowWithoutAgent as any,
+    pause: async () => assert.fail('unknown agent must not pause'),
+    resume: async () => assert.fail('unknown agent must not resume'),
+    ready: () => true, log: () => {}, notify: () => assert.fail('unknown agent must not notify') }), 'profile-skipped')
+  console.log('PASS real decoder: covered row without agent skips recovery with no pause, resume or notice')
   assert.equal(notPausableCauseOf(await decoded('ErrSpawnNotPausable', { cause: 'future_cause' }, 'pause')), undefined)
   console.log('PASS real decoder: malformed refusals rejected; native conditional-pause details retain checked resume')
 } finally { decoder.close() }
