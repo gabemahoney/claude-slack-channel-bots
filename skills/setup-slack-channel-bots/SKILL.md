@@ -1,6 +1,6 @@
 ---
 name: setup-slack-channel-bots
-description: Interactive setup wizard for claude-slack-channel-bots — states or changes the channel mode (strict or open), adds personas one at a time (a Slack app from the manifest, its name and avatar, its credentials file written by a terminal command so tokens never enter the chat, its channels or the channels its app is invited to, its DMs and destination, its entry in config.json), then checks the system prompt, agent-director and legacy hooks and explains how the change takes effect.
+description: Guided Setup for claude-slack-channel-bots from Claude Code or Codex — asks each new persona's Agent, sets up its Slack app, Agent Folder and operator-run sign-in, declares its channels, DMs and destination in config.json, and hands credentials to a terminal-only command so tokens never enter chat; checks instructions, agent-director and Claude Code's own legacy hooks, then explains confirmation.
 version: 1.0.0
 license: MIT
 user-invocable: true
@@ -10,8 +10,9 @@ allowed-tools: [Read, Write, Edit, Bash, Glob]
 
 # /setup-slack-channel-bots
 
-Interactive setup wizard for `claude-slack-channel-bots`. Each bot is a
-**persona**: its own Slack app, its own credentials file, one Claude instance
+Run this interactive setup wizard from Claude Code or Codex, independently
+of the Agent each Bot will run on. Each bot is a
+**persona**: its own Slack app, its own credentials file, one selected Agent's instance
 with its own working directory, and the channels it serves: in strict
 mode, the default, the channels it is configured into; in open mode, the
 channels with applied non-off choices where its app is invited. The wizard states the channel mode, or sets
@@ -22,6 +23,9 @@ The persona configuration reference, `docs/configuration.md` in the package,
 is the authority. This skill links to its sections instead of repeating them.
 
 ## Constraints
+
+These rules hold on either hosting Agent, regardless of the Bot's selected
+Agent. Use terminal commands for checks; no Agent-specific execution tool is required.
 
 - NEVER start, stop or restart the server (`claude-slack-channel-bots start`,
   `stop`, `clean_restart`, or `bun server.ts`).
@@ -34,7 +38,7 @@ is the authority. This skill links to its sections instead of repeating them.
   session transcript, and to put the new one into the credentials command.
 - NEVER read, print, copy or `cat` a credentials file. Check only that it
   exists and its mode (`ls -lL`).
-- NEVER run the credentials command through the Bash tool. The operator runs it.
+- NEVER run the credentials command; the operator runs it in their own terminal.
 - NEVER write `config.json.pending`, `config.json.apply` or
   `config.json.last-applied`. The one exception: rename `config.json.pending`
   to `config.json.apply` when, and only when, the operator explicitly directs
@@ -164,6 +168,14 @@ each. One persona is one Slack app; never share an app or a credentials file
 between personas. Where a sub-step differs by channel mode, follow the mode
 `config.json` holds after Step 4.
 
+#### Agent
+
+Ask which Agent this new persona will run on, before asking its other details:
+`claude` (Claude), then `codex` (Codex). There is no default; wait for the
+operator's choice. Remember the selected Agent for 5.4, 5.8 and 5.9.
+This choice concerns only the new persona; it neither reinterprets existing
+Bots nor switches their Agent. Keep Step 3's missing-declaration preparation.
+
 #### 5.1 Name
 
 Ask for the persona's `name`. It is the persona's identity in `config.json`,
@@ -277,7 +289,7 @@ persona is declared: the credentials command finds it in `config.json`.
 #### 5.4 Working directory
 
 Ask for the persona's `working_directory` (absolute, `~` or `~/…`): the
-directory its Claude instance works in. Check that it exists:
+directory its selected Agent's instance works in. Check that it exists:
 
 ```bash
 test -d "<expanded path>" && echo "ok" || echo "not found"
@@ -339,40 +351,81 @@ See `docs/channel-modes.md`’s `## Permission prompts in both modes`.
 
 #### 5.8 Optional next-launch settings
 
-Offer these only if the operator wants them (`docs/configuration.md`
-`### Next-launch settings`). A setting left out keeps its default: the
-top-level value for `claude_config_dir` and `stop_hook_bootstrap`, Claude
-Code's own choice for `model` and `effort`.
+Offer optional settings for the selected Agent only. Follow
+[Next-launch settings](../../docs/configuration.md#next-launch-settings) for
+defaults and Conversation effects. The user skills folder is independent of
+the Bot's Agent Folder; installing a skill does not select a Bot account.
 
-- **`claude_config_dir`**: the persona's own Claude config directory, so it can
-  use a different Claude account. Never `~/.claude`. The operator populates it
-  before the persona first launches:
+##### Claude
 
-  ```bash
-  CLAUDE_CONFIG_DIR=<dir> claude auth login --claudeai
-  ```
+Optional **`claude_config_dir`** applies only to Claude. Offer a separate
+folder for a different Claude account, never `~/.claude` as that separate
+folder. Omission uses the server-wide value, else `<home>/.claude`.
+The operator signs in from their own terminal before the first launch:
 
-  (`--console` for a Console account.) If a persona doesn't come up because
-  its `claude_config_dir` can't be resolved, point to the debugging skill's
-  `persona-config-dir-unresolvable` entry.
+```sh
+CLAUDE_CONFIG_DIR="<the Bot's Agent Folder>" claude auth login --claudeai
+```
+
+Replace the placeholder with the expanded absolute selected folder before
+handing over the command; use `--console` for a Console account instead.
+`model` is a non-empty string with no control characters, preserved as
+written; examples for Claude are `opus`, `opus[1m]` or a full model ID.
+`effort` accepts `low`, `medium`, `high`, `xhigh`, `max`.
+Omitting either leaves Claude's own choice.
+
+##### Codex
+
+Optional **`codex_home`** applies only to Codex. Use a nonempty absolute path,
+`~` or `~/…`, following the linked path rules. Omission selects
+`<home>/.codex` explicitly at launch; never inherit the wizard's or tmux
+server's `CODEX_HOME` as the Bot's selection. The operator signs in from
+their own terminal:
+
+```sh
+CODEX_HOME="<the Bot's Agent Folder>" codex login
+```
+
+Replace the placeholder with the expanded absolute selected folder,
+including `<home>/.codex` when `codex_home` is omitted. See
+[Codex executable and sign-in](../debug-slack-channel-bots/SKILL.md#codex-executable-and-sign-in)
+and [Agent Folder recovery](../debug-slack-channel-bots/SKILL.md#persona-config-dir-unresolvable).
+`model` is a non-empty string with no control characters, preserved as written;
+choose a Codex model rather than using the Claude examples as defaults.
+`effort` accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`,
+`ultra`, `persistent`. Omitting either leaves Codex's own choice.
+
+Recommend `approval_policy = "on-request"` and `sandbox_mode = "workspace-write"`
+in the Bot's own Codex configuration. `never` gives the Bot no permission prompts,
+as Claude's permission-bypass option does. These are operator Codex settings,
+not persona or top-level JSON keys or launch options; the wizard does not edit
+an Agent Folder. Follow [Running a Codex persona](../../docs/bots.md#running-a-codex-persona).
+Do not inherit the server-wide Claude defaults: `claude_config_dir`,
+`mcp_config_path` and `fresh_system_prompt` do not apply to Codex. A malformed
+whole-file setting still rejects the whole file; a valid inapplicable Claude
+default is ignored for Codex.
+
+##### Common settings
+
+`model` and `effort` are per persona only, without inheritance; neither is
+accepted at the top level. Set both, one or neither. Use the maintained
+[next-launch rules](../../docs/configuration.md#next-launch-settings) for
+when a confirmed change starts a fresh Conversation.
+
 - **`queued_ack_reaction`** / **`ack_reaction`**: the persona's own queued or
   delivered reaction, an emoji name, or `false` to turn that reaction off for
   this persona; unset uses the server-wide value (Step 6). See
   `docs/configuration.md`'s `### Persona fields`.
 - **`stop_hook_bootstrap`**: boolean compatibility setting; `false` turns Slack
-  reply reminders off for this persona. Confirmed changes apply immediately
+  reply reminders off for this persona, on either Agent; omitted uses the
+  top-level default. Confirmed changes apply immediately
   and keep its running session. See [Slack reply reminders](../../docs/bots.md#slack-reply-reminders).
-- **`model`** and **`effort`**: the model and effort level the persona's
-  instance starts with. Set per persona only; at the top level they are
-  rejected. `model` is a name such as `opus`, `opus[1m]` or a full model ID,
-  written exactly; `effort` is one of `low`, `medium`, `high`, `xhigh` or
-  `max`. Set both, one or neither. A changed value takes effect at the
-  persona's next launch, which starts a new conversation unless the values
-  then match the ones its conversation started with.
 
 #### 5.9 Declare the persona
 
-Show the operator the entry. In strict mode, for example:
+Show the operator the entry with the selected Agent. This strict-mode example
+illustrates an operator who chose Claude; replace `agent` with the chosen
+Agent's supported value:
 
 ```json
 {
@@ -387,12 +440,12 @@ Show the operator the entry. In strict mode, for example:
 }
 ```
 
-The same entry shape applies in both modes. Always include `"agent": "claude"`, the required declaration for the currently supported agent, including for a DM-only persona. Add `"dm": { "enabled": true, "contact": "<user ID>" }` and the 5.8 settings only when chosen. A DM-only persona explicitly sets `"permission_prompts": "dm"`.
+The same entry shape applies in both modes. Write `agent` using the selected Agent, including for a DM-only persona. Add `"dm": { "enabled": true, "contact": "<user ID>" }` and the common 5.8 settings only when chosen, plus only the selected Agent's optional folder setting. A DM-only persona explicitly sets `"permission_prompts": "dm"`.
 
-Check the entry against the debug skill’s `### The load-time rules`, together with the personas already declared: unique names/keys, working directories and credentials paths; no key prefixes; valid paths and IDs; no duplicate channel IDs; explicit four-value delivery; required shared destination; required exact `"agent": "claude"`. Use only fields from `docs/configuration.md`’s `### Persona fields` table.
+Check the entry against the debug skill’s `### The load-time rules`, together with the personas already declared: unique names/keys, working directories and credentials paths; no key prefixes; valid paths and IDs; no duplicate channel IDs; explicit four-value delivery; required shared destination; required supported `agent` matching the selected Agent. Use only fields from `docs/configuration.md`’s `### Persona fields` table.
 
 On the operator's approval, append the entry to `personas` in `config.json`,
-with its required `"agent": "claude"`, keeping every other field and persona unchanged.
+with `agent` set to the selected Agent, keeping every other field and persona unchanged.
 
 #### 5.10 Write its credentials file
 
@@ -445,8 +498,8 @@ persona may answer in its terminal, which nobody sees, instead of in Slack.
 
 1. Read the template, `<package-root>/skills/EXAMPLE_CLAUDE.md`, and show it to
    the operator.
-2. Ask what the personas should do. Keep persona-specific instructions in each
-   working directory's `CLAUDE.md`, or give that persona its own
+2. Ask what the personas should do. Keep persona-specific instructions in
+   your Agent Instruction File (`CLAUDE.md` for Claude, `AGENTS.md` for Codex), or give that persona its own
    `append_system_prompt_file` in its persona entry, which replaces the
    server-wide file for it and is not added to it (see `docs/configuration.md`'s
    `### Persona fields`).
@@ -457,14 +510,20 @@ persona may answer in its terminal, which nobody sees, instead of in Slack.
    keeping every other field. Show the operator the file and iterate until
    they are happy.
 
-If each working directory's `CLAUDE.md` already tells its persona everything,
+If your Agent Instruction File (`CLAUDE.md` for Claude, `AGENTS.md` for Codex) already tells each persona everything,
 including to answer through the Slack `reply` tool, the operator can set
-`"system_prompt_mode": "none"` instead: only `CLAUDE.md` is used and
+`"system_prompt_mode": "none"` instead: use your Agent Instruction File (`CLAUDE.md` for Claude, `AGENTS.md` for Codex) for those instructions and
 `append_system_prompt_file` is ignored. If the operator skips this step, warn
 them that personas may not answer in Slack.
 
-Both are server-wide defaults, which a persona may override with its own
-value. Step 10 says when a change takes effect.
+Keep the shared or per-persona Operator Prompt File Agent-neutral, including
+its instruction to send answers and questions through `reply`. Write an
+optional per-persona file only in the state directory and only when chosen.
+Describe the Agent's own instruction files to the operator; never generate,
+copy or edit them in a working directory. Both prompt settings are server-wide
+defaults, which a persona may override. See
+[Instruction edits and resume](../../docs/bots.md#instruction-edits-and-resume)
+and Step 10 for timing.
 
 ---
 
@@ -486,9 +545,11 @@ agent-director template at start; an `ad-template-install` line in
 
 ---
 
-### Step 9 — Check settings.json for orphan legacy hook entries
+### Step 9 — Check settings.json for orphan legacy hook entries (Claude Code's own)
 
-Hosts that ran v0.5.x may have `PermissionRequest` or `PreToolUse`
+This is Claude Code's own legacy-hook check, even when the wizard runs from
+Codex. Check existing Claude settings only; a Codex operator need not create
+Claude settings. Hosts that ran v0.5.x may have `PermissionRequest` or `PreToolUse`
 `AskUserQuestion` entries in `~/.claude/settings.json` that point at `.sh`
 files that no longer exist. They are harmless but stale.
 
@@ -503,6 +564,7 @@ If either array is non-empty, show the operator the entries and advise removing
 by hand any `PermissionRequest` entry whose `hooks[].command` ends in
 `permission-relay.sh`, and any `PreToolUse` entry with
 `matcher: "AskUserQuestion"` whose `hooks[].command` ends in `ask-relay.sh`.
+Only the operator removes them; never clean them up automatically.
 
 ---
 
@@ -555,25 +617,29 @@ persona it affects. See `docs/channel-modes.md`'s `## Turning open mode on or of
 
 Confirmed `stop_hook_bootstrap` changes, whether set on a persona or inherited
 from the top level, also apply immediately to reminder checks and keep the
-running session; no restart is needed. A confirmed `claude_config_dir` change
-takes effect at each affected persona's next launch.
+running session; no restart is needed. Agent Folder and model/effort changes
+follow [Next-launch settings](../../docs/configuration.md#next-launch-settings).
 
 A change to most other server-wide settings, such as `port`, is recorded when
 confirmed and takes effect at the next server start (Step 6 says when the
 reactions do; `docs/reload.md` `## When next-launch and server-wide
 changes take effect`). On a running server, a confirmed change to
 `append_system_prompt_file` or `system_prompt_mode` from Step 7 reaches each
-persona it affects at that persona's next launch, its instance kept; a persona
-the same change adds launches with it. To carry it out sooner, the operator
+Claude persona it affects at that persona's next launch, its instance kept,
+subject to resume exceptions;
+Codex receives changed instructions only at its next fresh Conversation.
+A persona the same change adds launches with it. To carry it out sooner for
+Claude, the operator
 waits for the `reload-applied` line, then runs:
 
 ```bash
 claude-slack-channel-bots clean_restart --server
 ```
 
-It restarts the server and relaunches every persona; conversations resume
-unless a confirmed `claude_config_dir` change, or a `model` or `effort` that
-differs from what the conversation started with, starts that persona fresh.
+It restarts the server and relaunches every persona. Conversation and prompt
+timing follow [Reload](../../docs/reload.md#when-next-launch-and-server-wide-changes-take-effect)
+and [Instruction edits and resume](../../docs/bots.md#instruction-edits-and-resume);
+`clean_restart` alone can resume Codex with its saved instructions.
 The operator runs it from a terminal; you never do. Run from a bot's own
 session, it ends that session and leaves the server down.
 
@@ -617,26 +683,27 @@ Report:
 - The channel mode `config.json` holds (strict or open), and whether
   Step 4 changed it. A changed switch applies in place, at once, once
   confirmed (Step 10).
-- Each persona added: name, key if known, credentials file present with mode 0600 or not, DMs and contact, shared channels with `delivery`, and required `permission_prompts` destination.
+- Each persona added: name, selected Agent, key if known, credentials file present with mode 0600 or not, DMs and contact, shared channels with `delivery`, and required `permission_prompts` destination. Report the selected Agent Folder and whether the operator completed sign-in, without reading account credentials.
 - When Step 4 changed the mode: the new mode, with channel choices and destination preserved.
 
 - `append_system_prompt_file` configured, `system_prompt_mode: "none"`, or
   skipped.
 - agent-director: installed (version) or missing.
-- settings.json orphan legacy hooks: none, or found (needs cleanup).
+- Claude Code's own settings.json orphan legacy hooks: absent, none, or found (needs operator cleanup).
 - The next action from Step 10: start the server, or read and confirm
   `config.json.pending`. On a running server where Step 7 changed
-  `append_system_prompt_file` or `system_prompt_mode`, add: each affected
-  persona gets it at its next launch; to carry it out sooner, after
-  `reload-applied`, the operator runs `claude-slack-channel-bots clean_restart --server`.
+  `append_system_prompt_file` or `system_prompt_mode`, use Step 10's
+  Agent-qualified timing and link to
+  [Instruction edits and resume](../../docs/bots.md#instruction-edits-and-resume).
   Where Step 7 only edited the prompt file's text, nothing is pending: the edit
-  reaches each persona using that file at its next launch (a resumed
-  conversation only with `fresh_system_prompt` `true`), and `clean_restart --server`
-  carries it out sooner.
+  follows the same maintained timing: Claude's resume exceptions include
+  `fresh_system_prompt`; Codex needs a fresh Conversation for changed CSCB
+  instructions. Give the operator the maintained procedure linked there.
 - How to confirm each new persona came up (Step 10).
 
 If a persona doesn't come up or doesn't answer, point the operator to
-`/debug-slack-channel-bots`: `server.log` names the cause on the persona's
+`debug-slack-channel-bots` (`/debug-slack-channel-bots` in Claude Code or
+`$debug-slack-channel-bots` in Codex): `server.log` names the cause on the persona's
 lines.
 
 ---

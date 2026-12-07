@@ -692,6 +692,8 @@ export const CLAUDE_DIR = '.claude'
  *   (`resolveJsonlRoots`, `resolveJsonlPath`) and the root of the memory Read
  *   rules;
  * - `.claude/skills`: where postinstall links the shipped skills;
+ * - `.agents` and `.agents/skills`: the parent and destination of postinstall's
+ *   shared user skills links;
  * - `.claude/slack-mcp.json`: postinstall's MCP configuration and the default
  *   `mcp_config_path`;
  * - `.config/agent-director` and, under it, `state.db` (the start gate's same-user
@@ -711,6 +713,8 @@ export const LAUNCH_HOME_DERIVED_PATHS: readonly string[] = Object.freeze([
   join(CLAUDE_DIR, 'projects'),
   join(CLAUDE_DIR, 'skills'),
   join(CLAUDE_DIR, 'slack-mcp.json'),
+  '.agents',
+  join('.agents', 'skills'),
   AGENT_DIRECTOR_INSTALL_DIR,
   join(AGENT_DIRECTOR_INSTALL_DIR, 'state.db'),
   join(AGENT_DIRECTOR_INSTALL_DIR, 'config.toml'),

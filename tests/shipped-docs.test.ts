@@ -2181,8 +2181,8 @@ const ALL_FORBIDDEN_TERMS: readonly Term[] = FORBIDDEN_TERMS.flatMap((group) => 
 
 /**
  * SR-5.5/5.6's Bot-text scope only; unrelated operator/history text keeps its
- * existing audit. Setup joins the term check now; its instruction-file steps
- * are owned by the following Task, so phrase coverage excludes Setup.
+ * existing audit. Setup's instruction-file steps use the same profile-derived
+ * phrase coverage as the other Bot texts.
  */
 interface BotText {
   name: string
@@ -2200,7 +2200,7 @@ const BOT_TEXTS: readonly BotText[] = [
   { name: TAG_DESCRIPTION_NAME, read: () => TAG_DESCRIPTION, instructionFiles: true },
   { name: REPLY_REMINDER_FILE, read: replyReminderText, instructionFiles: true },
   { name: BOT_TEMPLATE_FILE, read: () => readRepoFile(BOT_TEMPLATE_FILE), instructionFiles: true },
-  { name: WIZARD_FILE, read: () => operatorText(WIZARD_FILE), instructionFiles: false },
+  { name: WIZARD_FILE, read: () => operatorText(WIZARD_FILE), instructionFiles: true },
 ]
 // One term declaration, case-insensitive, with no exemptions in this scope.
 const BOT_FORBIDDEN_TERMS: readonly Term[] = [['recall', /recall/gi]]
@@ -2231,7 +2231,7 @@ describe('scoped Bot texts', () => {
     expect(SESSION_TOOL_DEFINITIONS.length).toBeGreaterThan(0)
     expect(new Set(BOT_TEXTS.map(({ name }) => name)).size).toBe(BOT_TEXTS.length)
     expect(BOT_TEXTS.filter(text => text.instructionFiles).map(({ name }) => name)).toEqual(
-      BOT_TEXTS.filter(text => text.name !== WIZARD_FILE).map(({ name }) => name),
+      BOT_TEXTS.map(({ name }) => name),
     )
   })
 
@@ -5250,6 +5250,19 @@ function requiredAgentReleaseProblems(changelog: string): string[] {
  * Each check is self-checked below on the CHANGELOG with that element reverted
  * to wording, or, for an element lacked, broken.
  */
+const GUIDED_SETUP_RELEASE_ELEMENT = 'Guided Setup and both user skill targets for every profile'
+const GUIDED_SETUP_RELEASE_ITEMS: readonly DocItem[] = [
+  /Guided Setup|setup wizard/i, /chosen Agent|selected Agent/i,
+  ...INSTRUCTION_PROFILES.map(profile => profile.displayName),
+  'setup-slack-channel-bots', 'debug-slack-channel-bots',
+  ...[...new Set(INSTRUCTION_PROFILES.map(profile => profile.userSkillsSubdir))],
+  /never[^.]*tokens?|tokens?[^.]*never/i,
+]
+const GUIDED_SETUP_RELEASE_EXAMPLE = '# Changelog\n\n## Unreleased\n\n' +
+  'Guided Setup configures the selected Agent from ' + INSTRUCTION_PROFILES.map(p => p.displayName).join(', ') +
+  '. Both setup-slack-channel-bots and debug-slack-channel-bots are linked into ' +
+  [...new Set(INSTRUCTION_PROFILES.map(p => p.userSkillsSubdir))].join(', ') + '. Tokens never enter the chat.\n'
+const guidedSetupReleaseEntry = (text: string) => flat(requiredSection(text, /^## Unreleased\b/, CHANGELOG_FILE))
 const RELEASE_ENTRY_CHECKS: [element: string, problems: (changelog: string) => string[]][] = [
   ['exactly one unreleased entry, the first `##` entry in the file', (changelog) => {
     const entries = headings(changelog).filter((h) => h.level === 2)
@@ -5261,6 +5274,7 @@ const RELEASE_ENTRY_CHECKS: [element: string, problems: (changelog: string) => s
   }],
   [BRIDGE_RELEASE_ELEMENT, changelog => docRowProblems(bridgeReleaseEntry, BRIDGE_RELEASE_ITEMS, changelog)],
   [REQUIRED_AGENT_RELEASE_ELEMENT, requiredAgentReleaseProblems],
+  [GUIDED_SETUP_RELEASE_ELEMENT, text => docRowProblems(guidedSetupReleaseEntry, GUIDED_SETUP_RELEASE_ITEMS, text)],
   ...BREAKING_NOTE.map(([part, pattern]): [string, (changelog: string) => string[]] => [
     `the breaking note: ${part}`,
     (changelog) => lacking(flat(linkTexts(releaseNotes(changelog))), [pattern]),
@@ -5452,6 +5466,10 @@ describe('the CHANGELOG release entry, read through OPERATOR_TEXTS (list)', () =
       ]),
       [REQUIRED_AGENT_RELEASE_ELEMENT, 'the required declaration removed', text =>
         withItemCut(text, requiredAgentReleaseEntry, /requires `agent`/i)],
+      ...GUIDED_SETUP_RELEASE_ITEMS.map((item): [string, string, (text: string) => string] => [
+        GUIDED_SETUP_RELEASE_ELEMENT, `Guided Setup note lacking ${String(item)}`, text =>
+          withItemCut(text, guidedSetupReleaseEntry, resolveItem(item)),
+      ]),
       ...BREAKING_NOTE.map(([part]): [string, string, (text: string) => string] => [`the breaking note: ${part}`, "the breaking note dropped, as in the contract entry", breakingNote]),
       ['`access.json` is kept until rollback is no longer wanted, because the previous CSCB reads it', 'the keep sentence dropped', (text) =>
         text.replace(/ Keep `access\.json` until rollback is no longer wanted, because the previous CSCB reads it\./, '')],
@@ -5478,7 +5496,8 @@ describe('the CHANGELOG release entry, read through OPERATOR_TEXTS (list)', () =
     ]
 
     test.each(REVERTS)('self-check: "%s" fails with %s', (element, _how, edit) => {
-      const text = changelog()
+      const text = element === GUIDED_SETUP_RELEASE_ELEMENT ? GUIDED_SETUP_RELEASE_EXAMPLE : changelog()
+      if (element === GUIDED_SETUP_RELEASE_ELEMENT) expect(releaseCheck(element)(text)).toEqual([])
       const edited = edit(text)
       expect(edited).not.toBe(text)
       expect(releaseCheck(element)(edited)).not.toEqual([])
@@ -7131,6 +7150,82 @@ function docRowProblems(passage: (text: string) => string, required: readonly Do
   }
   return [...unbuilt, ...lacking(found, items)]
 }
+
+/** Guided Setup additions use the existing operator inventory and row controls.
+ * These source-sensitive rows intentionally fail until doc Subtask .aq lands. */
+const guidedSetupItemJ = (text: string): string => {
+  const section = requiredSection(text, '## Adding an Agent', ARCHITECTURE_FILE)
+  const rows = firstTable(section).rows.filter(([fact]) => /\(j\)/.test(fact))
+  if (rows.length !== 1) throw new Error('Adding an Agent requires exactly one item (j)')
+  return flat(rows[0].join(' '))
+}
+const GUIDED_SETUP_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
+  ['README.md', ['Quick Start runs Guided Setup from each hosting Agent', sectionOf('README.md', '## Quick Start'), [
+    ...INSTRUCTION_PROFILES.map(profile => profile.displayName),
+    '/setup-slack-channel-bots', '$setup-slack-channel-bots',
+    ...[...new Set(INSTRUCTION_PROFILES.map(profile => profile.userSkillsSubdir))],
+  ]]],
+  ['README.md', ['the debugging skill has both hosting-Agent invocations', text => {
+    const units = textUnits(text).filter(unit => /debug-slack-channel-bots/.test(unit) && /diagnos/i.test(unit))
+    if (units.length !== 1) throw new Error('expected one debugging-skill diagnosis paragraph')
+    return flat(units[0])
+  }, [...INSTRUCTION_PROFILES.map(profile => profile.displayName), '/debug-slack-channel-bots', '$debug-slack-channel-bots']]],
+  [ARCHITECTURE_FILE, ['Adding an Agent item (j) owns setup sign-in and user skill facts', guidedSetupItemJ, [
+    'signInCommand', 'userSkillsSubdir', /sign.in/i, /user skills/i,
+    'src/agent-profiles.ts', 'src/postinstall.ts',
+  ]]],
+  [ARCHITECTURE_FILE, ['profile display and instruction-file facts remain documented', sectionOf(ARCHITECTURE_FILE, '## Adding an Agent'), [
+    'displayName', 'instructionFileName',
+  ]]],
+  [ARCHITECTURE_FILE, ['postinstall links both skills to each distinct profile target', text => {
+    const lines = requiredSection(text, '## Module Map', ARCHITECTURE_FILE).split('\n')
+    const entry = /^\s*[│\s]*[├└]── /u
+    const starts = lines.flatMap((line, i) => /^\s*[│\s]*[├└]── postinstall\.ts\b/u.test(line) ? [i] : [])
+    if (starts.length !== 1) throw new Error('expected one postinstall.ts module-map entry')
+    const start = starts[0]
+    const next = lines.findIndex((line, i) => i > start && entry.test(line))
+    return flat(lines.slice(start, next < 0 ? lines.length : next).join('\n'))
+  }, ['setup-slack-channel-bots', 'debug-slack-channel-bots', 'userSkillsSubdir',
+    ...[...new Set(INSTRUCTION_PROFILES.map(profile => profile.userSkillsSubdir))],
+    /installed cop/i, /distinct/i, /real (?:director|file)|foreign entr/i,
+  ]]],
+]
+const GUIDED_SETUP_DOC_EXAMPLES = new Map([
+  ['README.md', '# CSCB\n## Quick Start\n' + INSTRUCTION_PROFILES.map(p => p.displayName).join(', ') +
+    ': /setup-slack-channel-bots and $setup-slack-channel-bots. User skills: ' +
+    [...new Set(INSTRUCTION_PROFILES.map(p => p.userSkillsSubdir))].join(', ') +
+    '.\n\nThe debug-slack-channel-bots skill diagnoses problems: ' + INSTRUCTION_PROFILES.map(p => p.displayName).join(', ') +
+    ' use /debug-slack-channel-bots or $debug-slack-channel-bots.\n'],
+  [ARCHITECTURE_FILE, '# Architecture\n## Module Map\n' +
+    '├── postinstall.ts links setup-slack-channel-bots and debug-slack-channel-bots for an installed copy into distinct userSkillsSubdir targets: ' +
+    [...new Set(INSTRUCTION_PROFILES.map(p => p.userSkillsSubdir))].join(', ') + '; preserves a real directory or file.\n' +
+    '## Adding an Agent\nDocument displayName and instructionFileName.\n\n' +
+    '| Required fact | Exact profile field | Reader |\n|---|---|---|\n' +
+    '| (j) Guided Setup sign-in and user skills | signInCommand, userSkillsSubdir in src/agent-profiles.ts | src/postinstall.ts |\n'],
+])
+
+describe('profile-driven Guided Setup operator descriptions', () => {
+  test.each(GUIDED_SETUP_DOC_ROWS.map(([file, [element, passage, items]]) => ({ file, element, passage, items })))('$file: $element', ({ file, element, passage, items }) => {
+    expect({ element, problems: docRowProblems(passage, items, operatorText(file)) }).toEqual({ element, problems: [] })
+  })
+  test.each(GUIDED_SETUP_DOC_ROWS.flatMap(([file, [element, passage, items]]) => items.map(item =>
+    ({ file, element, passage, items, item }))))('sensitivity: $file $element cannot lose $item', ({ file, passage, items, item }) => {
+    const original = GUIDED_SETUP_DOC_EXAMPLES.get(file)!
+    // Prove the same row passes before planting, never accept a pre-existing failure.
+    expect(docRowProblems(passage, items, original)).toEqual([])
+    const edited = withItemCut(original, passage, resolveItem(item))
+    expect(edited).not.toBe(original)
+    expect(docRowProblems(passage, items, edited)).toContain(`lacks ${String(resolveItem(item))}`)
+  })
+  test.each(INSTRUCTION_PROFILES)('Setup instruction phrase rejects a missing $displayName pair', profile => {
+    const original = AGENT_INSTRUCTION_PHRASE
+    expect(instructionFileProblems(WIZARD_FILE, original)).toEqual([])
+    expect(flat(original)).toContain(AGENT_INSTRUCTION_PHRASE)
+    const edited = original.replace(instructionFilePair(profile), 'omitted pair')
+    expect(edited).not.toBe(original)
+    expect(instructionFileProblems(WIZARD_FILE, edited)).toContain(`${WIZARD_FILE}: missing ${AGENT_INSTRUCTION_PHRASE}`)
+  })
+})
 
 /** What a cut leaves in place of a letter or digit: a character no item holds. */
 const CUT_MARK = '¤'

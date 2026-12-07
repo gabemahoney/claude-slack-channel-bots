@@ -1,5 +1,6 @@
 import { expect, expectTypeOf, test } from 'bun:test'
-import { AGENT_ONLY_SETTINGS, AGENT_PROFILES, CLAUDE_PROFILE, CODEX_PROFILE, CODEX_EFFORT_LEVELS, EFFORT_LEVELS, MODEL_INVALID_REASON, ROW_AGENT_DIFFERENT, ROW_AGENT_MATCH, ROW_AGENT_UNREADABLE, SUPPORTED_AGENTS, agentProfileFor, agentProfileForRow, compareRowAgent, isSupportedAgent, sameRowAgentComparison, sessionIdentificationMethods, supportedRowAgentOf, type RowAgentComparison, type SupportedAgent } from '../src/agent-profiles.ts'
+import { isAbsolute, relative, resolve } from 'node:path'
+import { AGENT_ONLY_SETTINGS, AGENT_PROFILES, CLAUDE_PROFILE, CODEX_PROFILE, CODEX_EFFORT_LEVELS, EFFORT_LEVELS, MODEL_INVALID_REASON, ROW_AGENT_DIFFERENT, ROW_AGENT_MATCH, ROW_AGENT_UNREADABLE, SUPPORTED_AGENTS, agentProfileFor, agentProfileForRow, compareRowAgent, isSupportedAgent, sameRowAgentComparison, sessionIdentificationMethods, supportedRowAgentOf, type AgentProfile, type RowAgentComparison, type SupportedAgent } from '../src/agent-profiles.ts'
 import { MCP_PERSONA_HEADER } from '../src/codex-launch-args.ts'
 import type { Persona, PersonaInput, RefusedPersona } from '../src/config.ts'
 import { BOT_TOKEN_PREFIX, assertNoLeak, fakeToken } from './test-helpers/credentials.ts'
@@ -14,6 +15,8 @@ test('registered Agents retain their launch identities and profile declarations'
     agent: 'claude',
     displayName: 'Claude',
     instructionFileName: 'CLAUDE.md',
+    signInCommand: 'claude auth login',
+    userSkillsSubdir: '.claude/skills',
     templateName: 'slack-channel-bot',
     templatePermissions: { allowReply: true, deny: ['AskUserQuestion'] },
     spawnEnvironment: { managedChannel: true, promptSuggestionsOff: true, autoUpdaterOff: true, feedbackSurveyOff: true },
@@ -37,6 +40,8 @@ test('registered Agents retain their launch identities and profile declarations'
     agent: 'codex',
     displayName: 'Codex',
     instructionFileName: 'AGENTS.md',
+    signInCommand: 'codex login',
+    userSkillsSubdir: '.agents/skills',
     templateName: 'slack-channel-bot-codex',
     templatePermissions: { allowReply: false, deny: [] },
     spawnEnvironment: { managedChannel: false, promptSuggestionsOff: false, autoUpdaterOff: false, feedbackSurveyOff: false },
@@ -72,6 +77,45 @@ test('registered Agents retain their launch identities and profile declarations'
     expect(isSupportedAgent(agent)).toBe(true)
   }
   for (const value of [undefined, null, 'unknown', 'Codex', 'CLAUDE', {}, 1]) expect(isSupportedAgent(value)).toBe(false)
+})
+
+test('every registered Agent supplies declarative setup facts relative to the user home', () => {
+  expectTypeOf<Pick<AgentProfile, 'signInCommand' | 'userSkillsSubdir'>>().toEqualTypeOf<{
+    signInCommand: string
+    userSkillsSubdir: string
+  }>()
+  // Pure path calculations: no home lookup, environment expansion or sign-in execution.
+  const home = '/profile-contract/user-home'
+  for (const profile of Object.values(AGENT_PROFILES)) {
+    expect(typeof profile.signInCommand).toBe('string')
+    expect(profile.signInCommand.trim()).not.toBe('')
+    expect(profile.signInCommand.trim()).toBe(profile.signInCommand)
+    expect(profile.signInCommand).not.toMatch(/[\p{Cc}$`]/u)
+    expect(profile.agentFolder.environmentKey).toMatch(/^[A-Z][A-Z0-9_]*$/)
+
+    const subdir = profile.userSkillsSubdir
+    expect(typeof subdir).toBe('string')
+    expect(isAbsolute(subdir)).toBe(false)
+    expect(subdir).not.toMatch(/[\p{Cc}~$`\\]/u)
+    expect(subdir.split('/').some(part => part === '' || part === '.' || part === '..')).toBe(false)
+    expect(relative(home, resolve(home, subdir))).toBe(subdir)
+    expect(subdir.endsWith('/skills')).toBe(true)
+    for (const owner of Object.values(AGENT_PROFILES)) {
+      expect(subdir).not.toContain(owner.agentFolder.settingKey)
+      expect(subdir).not.toContain(owner.agentFolder.environmentKey)
+    }
+  }
+})
+
+test('Codex user skills stay separate from its default or selected Bot Agent Folder', () => {
+  const home = '/profile-contract/user-home'
+  const profile = CODEX_PROFILE
+  const target = resolve(home, profile.userSkillsSubdir)
+  // The folder variable comes from the descriptor; it is never read from process.env.
+  for (const botFolder of [resolve(home, profile.agentFolder.defaultSubdir), '/profile-contract/selected-bot-folder']) {
+    const signInEnvironment = { [profile.agentFolder.environmentKey]: botFolder }
+    expect(target).not.toBe(resolve(signInEnvironment[profile.agentFolder.environmentKey]!, 'skills'))
+  }
 })
 
 test('session identification exposes every registered profile method without selecting an Agent', () => {

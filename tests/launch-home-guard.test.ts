@@ -154,6 +154,8 @@ const LINKABLE_DERIVED_PATHS: string[] = [
   join(CLAUDE_DIR, 'projects'),
   join(CLAUDE_DIR, 'skills'),
   join(CLAUDE_DIR, 'slack-mcp.json'),
+  '.agents',
+  join('.agents', 'skills'),
   AGENT_DIRECTOR_INSTALL_DIR,
   join(AGENT_DIRECTOR_INSTALL_DIR, 'state.db'),
   join(AGENT_DIRECTOR_INSTALL_DIR, 'config.toml'),
@@ -510,6 +512,11 @@ describe('launchHomeRefusal with LIVE_LAUNCH_HOME_PROBE (fixtures under the root
     ['a home whose .claude is a symlink to a directory in the fake real home', R.derivedPathInRealHome, () => ({
       launchHome: homeWithLink(CLAUDE_DIR, dirUnder('real/claude-copy')),
     })],
+    ...['.agents', join('.agents', 'skills')].map((path): LiveRow => [
+      `a home whose ${path} is a symlink to a directory in the fake real home`,
+      R.derivedPathInRealHome,
+      () => ({ launchHome: homeWithLink(path, dirUnder('real/user-skills')) }),
+    ]),
     ['a home whose .claude is a relative dangling symlink into the fake real home', R.derivedPathInRealHome, () => ({
       launchHome: homeWithLink(CLAUDE_DIR, join('..', 'real', 'no-such-claude')),
     })],
@@ -589,6 +596,11 @@ describe('launchHomeRefusal with LIVE_LAUNCH_HOME_PROBE (fixtures under the root
       },
     ]),
     ['a home whose .claude is a dangling symlink outside the OS temp directory', R.derivedPathNotUnderTempDir, () => homeWithLink(CLAUDE_DIR, join(outsideTemp(), CLAUDE_DIR))],
+    ...['.agents', join('.agents', 'skills')].map((path): [string, LaunchHomeRefusal, () => string] => [
+      `a home whose ${path} is a dangling symlink outside the OS temp directory`,
+      R.derivedPathNotUnderTempDir,
+      () => homeWithLink(path, join(outsideTemp(), path)),
+    ]),
     ['a home whose .claude/projects is a symlink to the OS temp directory itself', R.derivedPathNotUnderTempDir, () => homeWithLink(join(CLAUDE_DIR, 'projects'), osTempDir())],
     ['a home holding a .config/agent-director directory', R.holdsAgentDirector, () => {
       const home = dirUnder('home')

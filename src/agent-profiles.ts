@@ -36,6 +36,10 @@ export interface AgentProfile {
   agent: string
   displayName: string
   instructionFileName: string
+  /** Operator-run command, with agentFolder.environmentKey set to the selected Agent Folder, including its default. */
+  signInCommand: string
+  /** User skills folder relative to the postinstall home, independent of the Bot's Agent Folder. */
+  userSkillsSubdir: string
   templateName: string
   templatePermissions: { allowReply: boolean; deny: readonly string[] }
   spawnEnvironment: SpawnEnvironmentPolicy
@@ -76,6 +80,8 @@ export const CLAUDE_PROFILE = {
   agent: 'claude',
   displayName: 'Claude',
   instructionFileName: 'CLAUDE.md',
+  signInCommand: 'claude auth login',
+  userSkillsSubdir: '.claude/skills',
   templateName: 'slack-channel-bot',
   templatePermissions: { allowReply: true, deny: ['AskUserQuestion'] },
   spawnEnvironment: { managedChannel: true, promptSuggestionsOff: true, autoUpdaterOff: true, feedbackSurveyOff: true },
@@ -107,6 +113,8 @@ export const CODEX_PROFILE = {
   agent: 'codex',
   displayName: 'Codex',
   instructionFileName: 'AGENTS.md',
+  signInCommand: 'codex login',
+  userSkillsSubdir: '.agents/skills',
   templateName: 'slack-channel-bot-codex',
   templatePermissions: { allowReply: false, deny: [] },
   spawnEnvironment: { managedChannel: false, promptSuggestionsOff: false, autoUpdaterOff: false, feedbackSurveyOff: false },

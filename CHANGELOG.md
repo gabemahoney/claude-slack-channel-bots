@@ -6,6 +6,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- **Guided Setup from either Agent.** Run `setup-slack-channel-bots` from Claude Code or Codex; it asks each new Bot's selected Agent and covers Codex's `codex_home`, operator-run `codex login`, approval and sandbox settings. Tokens never enter chat; credentials stay in the operator's terminal. Installed-copy postinstall now links both `setup-slack-channel-bots` and `debug-slack-channel-bots` into `~/.claude/skills/` and `~/.agents/skills/`, preserving existing real files and directories. See [Guided Setup](skills/setup-slack-channel-bots/SKILL.md), [next-launch settings](docs/configuration.md#next-launch-settings) and [Running a Codex persona](docs/bots.md#running-a-codex-persona).
+
 ### Breaking changes
 
 - Every persona now requires `agent`; supported values are exact `"claude"` and `"codex"`. Before upgrading, prepare on the bridge 0.19.x release: add `"agent": "claude"` to every Bot, read the preview and confirm. Verify successful application before upgrading and restarting onto this release; follow [Upgrading to agent selection](docs/migration.md#upgrading-to-agent-selection). A missing or unsupported declaration refuses that persona alone while other personas run. The refused persona remains configured, its conversation and stored work are kept, and an all-refused configuration starts with none up. Each refusal is reported once per process start: one normal `persona-agent-refused` diagnostic in `server.log` and one `startup-errors.log` record. The record is also copied to stderr, so the daemon's `server.log` contains both lines; no Slack post is made. See [the diagnostic and fix](skills/debug-slack-channel-bots/SKILL.md#persona-agent-refused).

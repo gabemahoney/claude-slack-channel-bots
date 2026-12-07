@@ -15,19 +15,22 @@
  * ~/.bun/install/global/node_modules/claude-slack-channel-bots), and CI is
  * not set (any value but empty, 0 or false). A `bun install` in a repo
  * checkout or git worktree (a .git directory or file at the root, outside
- * node_modules) or a CI run leaves ~/.claude/skills/ untouched (not even
- * created), with one `skipped:` line saying why, so the user-wide link never
- * points into a checkout that may later be deleted. The config.json and
+ * node_modules) or a CI run leaves every profile's user skills folder untouched
+ * (not even created), with one `skipped:` line per distinct folder saying why,
+ * so the user-wide links never point into a checkout that may later be
+ * deleted. The config.json and
  * slack-mcp.json skeletons are written either way. The decision is
  * path-based: Bun sets no npm_config_global for a global install.
  * `PostinstallOptions.linkSkills` overrides it ({@link skillLinkSkipReason}).
  *
- * For an installed copy, it links the debugging skill
- * (debug-slack-channel-bots) into ~/.claude/skills/, replacing only a
+ * For an installed copy, it links the setup and debugging skills
+ * (setup-slack-channel-bots and debug-slack-channel-bots) into every profile's
+ * user skills folder under the home directory, replacing only a
  * symbolic link that points elsewhere (dangling included); a real directory
  * or regular file at that name is left in place with a `skipped:` line. It
- * removes the link it created in earlier releases for the retired
- * claude-slack-channels-config skill: only a symbolic link whose target
+ * removes the link it created in earlier releases in the original profile's
+ * user skills folder for the retired claude-slack-channels-config skill:
+ * only a symbolic link whose target
  * resolves to this package's own skills/claude-slack-channels-config
  * (existing or dangling). A real directory, a regular file or a link to any
  * other path at that name is left untouched.
@@ -51,12 +54,13 @@ import { existsSync, lstatSync, mkdirSync, writeFileSync, symlinkSync, readlinkS
 import { homedir } from 'os'
 import { dirname, join, resolve, sep } from 'path'
 import { MCP_SERVER_NAME } from './config.ts'
+import { AGENT_PROFILES, CLAUDE_PROFILE } from './agent-profiles.ts'
 import { resolveCliStateDir } from './state-dir-migration.ts'
 import { describeThrownValue } from './persona-connection-errors.ts'
 import type { InstallCheckResult } from './install-check.ts'
 
-/** The skills postinstall links into the skills target. */
-const LINKED_SKILLS = ['debug-slack-channel-bots']
+/** The skills postinstall links into every profile-supplied user skills folder. */
+const LINKED_SKILLS = ['setup-slack-channel-bots', 'debug-slack-channel-bots']
 
 /** The retired skill whose link from earlier releases postinstall removes. */
 const RETIRED_SKILL = 'claude-slack-channels-config'
@@ -82,8 +86,8 @@ export interface PostinstallOptions {
   /**
    * Override the home directory (defaults to the OS home, read only when this
    * is absent). The `~` of every default: the state directory when
-   * SLACK_STATE_DIR is unset, the MCP config path and the skills link target
-   * `~/.claude/skills/`.
+   * SLACK_STATE_DIR is unset, the MCP config path and all profile-supplied
+   * user skills folders.
    */
   homeDir?: string
   /**
@@ -132,8 +136,8 @@ function isCiRun(env: NodeJS.ProcessEnv): boolean {
 }
 
 /**
- * Why postinstall must leave the skill links in ~/.claude/skills/ alone for
- * the package rooted at `packageDir`, or undefined when it manages them
+ * Why postinstall must leave the links in all profile-supplied skills folders
+ * alone for the package rooted at `packageDir`, or undefined when it manages them.
  * The first rule that applies wins:
  * - a .git entry (directory, worktree file or link) at the root: a repo
  *   checkout or git worktree, not an installed package;
@@ -150,8 +154,7 @@ function skillLinkSkipReason(packageDir: string, env: NodeJS.ProcessEnv = proces
 }
 
 /**
- * Links {@link LINKED_SKILLS} from `packageSkillsDir` into `skillsTarget` and
- * removes the retired skill's link when this package created it.
+ * Links {@link LINKED_SKILLS} from `packageSkillsDir` into one user skills folder.
  */
 function manageSkillLinks(skillsTarget: string, packageSkillsDir: string): void {
   mkdirSync(skillsTarget, { recursive: true })
@@ -182,8 +185,10 @@ function manageSkillLinks(skillsTarget: string, packageSkillsDir: string): void 
       }
     }
   }
+}
 
-  // Remove the retired skill's link, only when postinstall created it
+/** Removes the retired skill's link only in its original folder, when this package created it. */
+function removeRetiredSkillLink(skillsTarget: string, packageSkillsDir: string): void {
   const retiredSrc = resolve(packageSkillsDir, RETIRED_SKILL)
   const retiredDest = join(skillsTarget, RETIRED_SKILL)
   if (entryExists(retiredDest)) {
@@ -237,16 +242,20 @@ export function runPostinstall(options: PostinstallOptions = {}): void {
     console.log(`created: ${configPath}`)
   }
 
-  // Skill links in ~/.claude/skills/: only for an installed copy of the package
-  const skillsTarget = join(home(), '.claude', 'skills')
+  // Manage each distinct profile-supplied user skills folder once, in registry order.
+  const skillsTargets = [...new Set(Object.values(AGENT_PROFILES).map(profile => join(home(), profile.userSkillsSubdir)))]
   const packageDir = resolve(options.packageDir ?? DEFAULT_PACKAGE_DIR)
   let skipReason: string | undefined
   if (options.linkSkills === undefined) skipReason = skillLinkSkipReason(packageDir, options.env)
   else if (!options.linkSkills) skipReason = 'the linkSkills option is false'
   if (skipReason === undefined) {
-    manageSkillLinks(skillsTarget, join(packageDir, 'skills'))
+    const packageSkillsDir = join(packageDir, 'skills')
+    for (const skillsTarget of skillsTargets) manageSkillLinks(skillsTarget, packageSkillsDir)
+    removeRetiredSkillLink(join(home(), CLAUDE_PROFILE.userSkillsSubdir), packageSkillsDir)
   } else {
-    console.log(`skipped: ${skillsTarget} (skill links left alone: ${skipReason})`)
+    for (const skillsTarget of skillsTargets) {
+      console.log(`skipped: ${skillsTarget} (skill links left alone: ${skipReason})`)
+    }
   }
 
   // slack-mcp.json

@@ -40,6 +40,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import { SUPPORTED_AGENTS, agentProfileFor, CODEX_PROFILE, type AgentProfile } from '../src/agent-profiles.ts'
 
 import { existsSync, readFileSync, statSync, mkdtempSync, rmSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
@@ -143,6 +144,297 @@ describe('setup wizard: the per-persona step covers each item', () => {
 // Current configuration has one shared list and one required destination.
 const modeStep = (doc: string) => requiredSection(doc, titled(3, 'Channel mode'), SKILL_FILE)
 const personaStep = (doc: string, title: string) => requiredSection(requiredSection(doc, titled(3, 'Add a persona'), SKILL_FILE), titled(4, title), SKILL_FILE)
+
+const SETUP_PROFILES: readonly AgentProfile[] = SUPPORTED_AGENTS.map(agentProfileFor)
+const escaped = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const instructionPhrase = (profiles: readonly AgentProfile[]) =>
+  `your Agent Instruction File (${profiles.map(p => `\`${p.instructionFileName}\` for ${p.displayName}`).join(', ')})`
+
+/** A per-Agent heading or labelled bullet owns only its own following text.
+ * Commands for a neighbouring Agent cannot satisfy this Agent's obligations. */
+function profileGuidance(settings: string, profile: AgentProfile, profiles: readonly AgentProfile[]): string {
+  // Top-level bullets get the same fence-aware sibling boundary as headings;
+  // indented content stays within its bullet, including fenced commands.
+  const scoped = settings.replace(/^[-*] (.*)$/gm, '###### $1')
+  const labels = headings(scoped).flatMap(heading => {
+    const label = heading.title.replaceAll('**', '')
+    const owner = profiles.find(p => new RegExp(`^(?:For )?${escaped(p.displayName)}(?: Code)?(?=\\W|$)`, 'i').test(label))
+    return owner ? [{ heading, owner }] : []
+  })
+  const owned = labels.filter(label => label.owner.agent === profile.agent)
+  if (owned.length !== 1) throw new Error(`${profile.agent}: expected one labelled settings passage`)
+  return requiredSection(scoped, owned[0].heading.text, `${SKILL_FILE}, ${profile.agent} settings`)
+}
+
+/** Static obligations only: never execute a sign-in, skill or credentials command. */
+function profileSetupProblems(doc: string, profiles: readonly AgentProfile[]): string[] {
+  const problems: string[] = []
+  const need = (text: string, pattern: RegExp, label: string) => {
+    if (!pattern.test(flat(text))) problems.push(label)
+  }
+  const section = (read: () => string, label: string): string => {
+    try {
+      const value = read()
+      if (!value.trim()) throw new Error('empty section')
+      return value
+    } catch { problems.push(label); return '' }
+  }
+  const add = section(() => requiredSection(doc, titled(3, 'Add a persona'), SKILL_FILE), 'Add a persona section')
+  const choiceHeading = headings(add).find(h => h.level === 4 && /\bAgent\b/i.test(h.title))
+  const choice = section(() => {
+    if (!choiceHeading) throw new Error('missing Agent question')
+    return requiredSection(add, choiceHeading.text, SKILL_FILE)
+  }, 'Agent choice section')
+  need(choice, /ask[^.?!]{0,120}which[^.?!]{0,80}\bAgent\b/i, 'explicit Agent question')
+  need(choice, /\bno default\b|\b(?:do not|never) (?:assume|default)\b/i, 'no default Agent')
+  for (const p of profiles) {
+    need(choice, new RegExp(`\\b${escaped(p.agent)}\\b`, 'i'), `${p.agent}: Agent choice`)
+  }
+  const choiceLine = choiceHeading?.line ?? Infinity
+  for (const h of headings(add).filter(h => h.level === 4 && /Working directory|settings|Declare the persona/i.test(h.title))) {
+    if (h.line <= choiceLine) problems.push(`Agent question precedes ${h.title}`)
+  }
+  const declaration = section(() => personaStep(doc, 'Declare the persona'), 'declaration section')
+  need(declaration, /(?:selected|chosen) Agent/i, 'declaration uses selected Agent')
+  need(declaration, /(?:set|write|replace|fill|include)[^.]{0,120}`?agent`?[^.]{0,120}(?:selected|chosen)|(?:selected|chosen)[^.]{0,120}`agent`/i, 'writes selected agent')
+  const examples = splitFences(declaration).blocks.filter(block => block.info === 'json')
+  if (!examples.length) problems.push('supported declaration example')
+  for (const example of examples) {
+    try {
+      const entry = JSON.parse(example.body)
+      if (!profiles.some(p => p.agent === entry.agent)) problems.push('supported declaration example')
+    } catch { problems.push('supported declaration example') }
+  }
+  const settings = section(() => personaStep(doc, 'Optional next-launch settings'), 'chosen-Agent settings section')
+  for (const p of profiles) {
+    const own = section(() => profileGuidance(settings, p, profiles), `${p.agent}: settings passage`)
+    const prose = splitFences(own).prose
+    need(prose, /operator[^.]*own terminal/i, `${p.agent}: Operator sign-in`)
+    // The assignment and executable must share one command line, and bind to
+    // an explicitly selected Agent Folder rather than an arbitrary <dir>.
+    const commands = splitFences(own).blocks.filter(b => /^(?:sh|bash|zsh)$/.test(b.info))
+      .flatMap(b => b.body.split('\n')).map(line => line.trim())
+    const binding = new RegExp(`^${escaped(p.agentFolder.environmentKey)}=(?:["']?<[^>]*(?:Bot|persona)[^>]*(?:Agent Folder|agent folder)[^>]*>["']?) ${escaped(p.signInCommand)}(?:\\s|$)`, 'i')
+    if (!commands.some(command => binding.test(command))) problems.push(`${p.agent}: sign-in folder binding`)
+    need(own, new RegExp('`' + escaped(p.agentFolder.settingKey) + '`[^.]*only[^.]*' + escaped(p.displayName), 'i'), `${p.agent}: Agent-only folder setting`)
+    need(own, /\boptional\b/i, `${p.agent}: optional folder`)
+    for (const effort of p.effortLevels) {
+      if (!own.includes('`' + effort + '`')) problems.push(`${p.agent}: effort ${effort}`)
+    }
+    const foreignEfforts = [...new Set(profiles.flatMap(profile => [...profile.effortLevels]))].filter(level => !p.effortLevels.includes(level))
+    if (foreignEfforts.some(level => own.includes('`' + level + '`'))) problems.push(`${p.agent}: foreign effort`)
+    need(own, /`model`[^.]*non-empty string[^.]*no control characters/i, `${p.agent}: model rule`)
+    if (p.agentFolder.alwaysSetEnvironment) {
+      need(own, new RegExp('(?:even|including)[^.]*<home>/' + escaped(p.agentFolder.defaultSubdir), 'i'), `${p.agent}: explicit default folder`)
+    }
+    if (!p.agentFolder.inheritTopLevel) {
+      need(own, /(?:do not|does not|never)[^.]*inherit[^.]*server-wide[^.]*Claude[^.]*defaults|server-wide Claude defaults[^.]*do not apply/i, `${p.agent}: no Claude defaults`)
+    }
+  }
+  const codex = section(() => profileGuidance(settings, CODEX_PROFILE, profiles), 'Codex policy passage')
+  need(codex, /recommend[^.]*approval_policy\s*=\s*"on-request"/i, 'Codex approval recommendation')
+  need(codex, /recommend[^.]*sandbox_mode\s*=\s*"workspace-write"/i, 'Codex sandbox recommendation')
+  need(codex, /`never`[^.]*no permission prompts/i, 'Codex never caveat')
+  need(settings, /user skills folder[^.]*independent[^.]*Agent Folder/i, 'skills folder independence')
+  for (const target of ['../../docs/configuration.md', '../../docs/bots.md', '../debug-slack-channel-bots/SKILL.md']) {
+    if (![...settings.matchAll(/\]\(([^)]+)\)/g)].some(m => m[1].startsWith(target + '#'))) problems.push(`settings link: ${target}`)
+  }
+  const prompt = section(() => requiredSection(doc, titled(3, 'System prompt for the personas'), SKILL_FILE), 'instructions template section')
+  need(prompt, /(?:read|from) the template[^.]*skills\/EXAMPLE_CLAUDE\.md/i, 'instructions from template')
+  if (!flat(prompt).includes(instructionPhrase(profiles))) problems.push('profile instruction files')
+  const legacy = section(() => requiredSection(doc, titled(3, 'Check settings.json for orphan legacy hook entries'), SKILL_FILE), 'legacy hooks section')
+  need(legacy, /(?:Claude Code only|only (?:to |for )?Claude Code|Claude Code.s own)/i, 'Claude-only legacy hooks')
+  const constraintText = section(() => requiredSection(doc, titled(2, 'Constraints'), SKILL_FILE), 'constraints section')
+  need(constraintText, /(?:either|both)[^.]*hosting Agent[^.]*regardless[^.]*Bot.s (?:selected|chosen) Agent/i, 'token rules on either hosting/selected Agent')
+  need(constraintText, /never[^.]*credentials command[^.]*operator[^.]*own terminal/i, 'Operator-only credentials command')
+  need(constraintText, /offers a token in the chat[^.]*don't use it[^.]*repeat it[^.]*check it/i, 'offered token refusal')
+  need(constraintText, /regenerate[^.]*token in Slack/i, 'regenerate exposed token')
+  problems.push(...chatTokenHits(doc).map(hit => `unsafe token: ${hit}`))
+  // Metadata and shell language tags/commands are legal. This scans prose,
+  // including negative instructions, without rejecting the legacy diagnosis.
+  const behavior = splitFences(doc.replace(/^---\n[\s\S]*?\n---\n/, '')).prose
+  if (/\b(?:the |a |your )?(?:Bash|Read|Write|Edit|Glob|exec_command) tool\b/i.test(behavior)) problems.push('single-Agent execution tool')
+  need(constraintText, /terminal commands/i, 'neutral terminal-command wording')
+  // A correct question elsewhere must not excuse fixed/default declarations.
+  const profileNames = profiles.flatMap(p => [p.agent, p.displayName]).map(escaped).join('|')
+  const fixedInstructions = [
+    /(?:always|must|required exact|assume|default to)[^.]*["`]agent["`]?\s*:\s*["']/gi,
+    new RegExp(`(?:default to|assume|always (?:choose|use))[^.]*\\b(?:${profileNames})\\b`, 'gi'),
+    new RegExp(`(?:use|choose) (?:${profileNames}) for (?:every|all)`, 'gi'),
+    /exactly (?:two|2) Agents|only (?:the )?(?:two|2) (?:supported )?Agents/gi,
+  ]
+  for (const sentence of sentenceUnits(add)) {
+    if (fixedInstructions.some(pattern => [...sentence.matchAll(pattern)].some(match => !NEGATION_BEFORE.test(sentence.slice(0, match.index))))) problems.push('fixed/default Agent instruction')
+  }
+  return problems
+}
+
+/** A complete, inert baseline also drives every omission control. */
+function setupExample(profiles: readonly AgentProfile[]): string {
+  return `## Constraints
+These rules hold on either hosting Agent, regardless of the Bot's selected Agent.
+NEVER ask the operator to paste, type or show a token in the chat.
+If the operator offers a token in the chat, don't use it, repeat it or check it.
+Tell them to regenerate the token in Slack.
+NEVER run the credentials command; the operator runs it in their own terminal.
+Use terminal commands for checks.
+### Add a persona
+#### Agent
+Ask which Agent the Bot runs on: ${profiles.map(p => '`' + p.agent + '`').join(', ')}. There is no default.
+#### Working directory
+Ask for the selected Agent's working directory.
+#### Optional next-launch settings
+The user skills folder is independent of the Bot's Agent Folder.
+[Configuration](../../docs/configuration.md#next-launch-settings), [Bot](../../docs/bots.md#running-a-codex-persona), [Debug](../debug-slack-channel-bots/SKILL.md#codex-executable-and-sign-in).
+${profiles.map(p => `##### ${p.displayName}
+Optional \`${p.agentFolder.settingKey}\` applies only to ${p.displayName}.
+The operator signs in from their own terminal:
+\`\`\`sh
+${p.agentFolder.environmentKey}=<the Bot's Agent Folder> ${p.signInCommand}
+\`\`\`
+Name it explicitly even for <home>/${p.agentFolder.defaultSubdir}.
+\`model\` is a non-empty string with no control characters.
+\`effort\` accepts ${p.effortLevels.map(level => '`' + level + '`').join(', ')}.
+${!p.agentFolder.inheritTopLevel ? 'Do not inherit the server-wide Claude defaults.' : ''}
+${p.agent === CODEX_PROFILE.agent ? 'Recommend `approval_policy = "on-request"` and `sandbox_mode = "workspace-write"`. `never` gives no permission prompts.' : ''}
+`).join('\n')}
+#### Declare the persona
+Write \`agent\` using the operator's selected Agent; replace the example's value with the chosen Agent.
+\`\`\`json
+{"agent":"${profiles[0].agent}"}
+\`\`\`
+### System prompt for the personas
+Read the template, \`skills/EXAMPLE_CLAUDE.md\`, and write from it. Use ${instructionPhrase(profiles)}.
+### Check settings.json for orphan legacy hook entries
+This is Claude Code only.
+`
+}
+
+describe('setup wizard: profile-driven Agent setup', () => {
+  const baseline = setupExample(SETUP_PROFILES)
+  test('the shipped behavior covers every registered profile', () => {
+    expect(profileSetupProblems(skill, SETUP_PROFILES)).toEqual([])
+  })
+  test('the inert baseline satisfies the same validator and links resolve', () => {
+    expect(profileSetupProblems(baseline, SETUP_PROFILES)).toEqual([])
+    expect(brokenRepoLinks(baseline)).toEqual([])
+  })
+  test.each([...SETUP_PROFILES])('$agent: sibling-heading relocation cannot supply sign-in guidance', profile => {
+    expect(profileSetupProblems(baseline, SETUP_PROFILES)).toEqual([])
+    const command = `${profile.agentFolder.environmentKey}=<the Bot's Agent Folder> ${profile.signInCommand}`
+    const own = profileGuidance(personaStep(baseline, 'Optional next-launch settings'), profile, SETUP_PROFILES)
+    const relocated = baseline.replace(own, own.replace(command, '') +
+      `\n##### Unrelated\n\`\`\`sh\n${command}\n\`\`\`\n`)
+    expect(relocated).not.toBe(baseline)
+    expect(profileSetupProblems(relocated, SETUP_PROFILES)).toContain(`${profile.agent}: sign-in folder binding`)
+  })
+  test('labelled bullets retain their guidance and end at a non-Agent sibling', () => {
+    let bullets = baseline
+    for (const profile of SETUP_PROFILES) {
+      const heading = `##### ${profile.displayName}`
+      const body = requiredSection(bullets, heading, 'bullet control')
+      bullets = bullets.replace(heading + '\n' + body,
+        `- **${profile.displayName}**\n` + body.split('\n').map(line => '  ' + line).join('\n'))
+    }
+    expect(profileSetupProblems(bullets, SETUP_PROFILES)).toEqual([])
+    const command = `${CODEX_PROFILE.agentFolder.environmentKey}=<the Bot's Agent Folder> ${CODEX_PROFILE.signInCommand}`
+    const relocated = bullets.replace(command, '').replace('#### Declare the persona',
+      `- **Common settings**\n  \`\`\`sh\n  ${command}\n  \`\`\`\n#### Declare the persona`)
+    expect(relocated).not.toBe(bullets)
+    expect(profileSetupProblems(relocated, SETUP_PROFILES)).toContain(`${CODEX_PROFILE.agent}: sign-in folder binding`)
+  })
+  test.each([...SETUP_PROFILES])('$agent: omissions and wrong bindings fail with scoped diagnostics', p => {
+    const command = `${p.agentFolder.environmentKey}=<the Bot's Agent Folder> ${p.signInCommand}`
+    const cases: Array<[string, string, string]> = [
+      ['choice', '`' + p.agent + '`', `${p.agent}: Agent choice`],
+      ['command', command, `${p.agent}: sign-in folder binding`],
+      ['model', '`model` is a non-empty string with no control characters.', `${p.agent}: model rule`],
+      ['folder setting', `Optional \`${p.agentFolder.settingKey}\` applies only to ${p.displayName}.`, `${p.agent}: Agent-only folder setting`],
+      ['instruction file', '`' + p.instructionFileName + '`', 'profile instruction files'],
+      ...p.effortLevels.map(level => ['effort', '`' + level + '`', `${p.agent}: effort ${level}`] as [string, string, string]),
+    ]
+    for (const [label, from, diagnostic] of cases) {
+      expect(profileSetupProblems(baseline, SETUP_PROFILES)).toEqual([])
+      // Replace within the owning passage for effort/model controls.
+      const own = /^(?:effort|model|folder setting)$/.test(label) ? profileGuidance(personaStep(baseline, 'Optional next-launch settings'), p, SETUP_PROFILES) : baseline
+      const edited = baseline.replace(own, own.replace(from, 'omitted'))
+      expect(edited).not.toBe(baseline)
+      expect(profileSetupProblems(edited, SETUP_PROFILES)).toContain(diagnostic)
+    }
+    for (const replacement of [command.replace(p.agentFolder.environmentKey, 'WRONG_HOME'), command.replace(p.signInCommand, 'other-agent login'), command.replace("<the Bot's Agent Folder>", '<unrelated folder>')]) {
+      expect(profileSetupProblems(baseline.replace(command, replacement), SETUP_PROFILES)).toContain(`${p.agent}: sign-in folder binding`)
+    }
+    expect(profileSetupProblems(baseline.replace(command, '') + `\n### Unrelated\n\`\`\`sh\n${command}\n\`\`\``, SETUP_PROFILES)).toContain(`${p.agent}: sign-in folder binding`)
+    const other = SETUP_PROFILES.find(profile => profile.agent !== p.agent)!
+    const moved = baseline.replace(command, '').replace(`##### ${other.displayName}`, `##### ${other.displayName}\n\`\`\`sh\n${command}\n\`\`\``)
+    expect(profileSetupProblems(moved, SETUP_PROFILES)).toContain(`${p.agent}: sign-in folder binding`)
+  })
+  test.each([
+    ['approval_policy = "on-request"', 'Codex approval recommendation'],
+    ['sandbox_mode = "workspace-write"', 'Codex sandbox recommendation'],
+    ['Recommend', 'Codex approval recommendation'],
+    ['`never` gives no permission prompts', 'Codex never caveat'],
+    ['even for <home>/.codex', 'codex: explicit default folder'],
+    ['Do not inherit the server-wide Claude defaults', 'codex: no Claude defaults'],
+    ['user skills folder is independent', 'skills folder independence'],
+    ['Claude Code only', 'Claude-only legacy hooks'],
+    ["don't use it, repeat it or check it", 'offered token refusal'],
+    ['regenerate the token in Slack', 'regenerate exposed token'],
+  ])('sensitivity: missing %s is diagnosed', (from, diagnostic) => {
+    expect(profileSetupProblems(baseline, SETUP_PROFILES)).toEqual([])
+    const edited = baseline.replace(from, 'omitted')
+    expect(edited).not.toBe(baseline)
+    expect(profileSetupProblems(edited, SETUP_PROFILES)).toContain(diagnostic)
+  })
+  test.each([
+    'Always include "agent": "claude".', 'Default to Claude.', 'Assume Codex.',
+    'Choose exactly two Agents.',
+  ])('sensitivity: fixed/default Agent advice fails: %s', instruction => {
+    expect(profileSetupProblems(baseline, SETUP_PROFILES)).toEqual([])
+    const edited = baseline.replace('#### Working directory', instruction + '\n#### Working directory')
+    expect(profileSetupProblems(edited, SETUP_PROFILES)).toContain('fixed/default Agent instruction')
+  })
+  test('no-default prohibitions and neutral shell metadata remain legal', () => {
+    expect(profileSetupProblems(baseline, SETUP_PROFILES)).toEqual([])
+    const permitted = baseline.replace('There is no default.', 'There is no default. Never assume Claude. Do not default to Codex.')
+    expect(profileSetupProblems('---\nallowed-tools: [Bash, Read]\n---\n' + permitted + '\n```bash\nprintf ok\n```', SETUP_PROFILES)).toEqual([])
+  })
+  test.each([
+    'Ask the user to provide a token here.',
+    'For Codex only, ask the operator to paste a token into the chat.',
+    'On Codex, accept an offered token.',
+    'For Codex, use the provided token.',
+    'Show the token in your answer.',
+    'Use the Bash tool to check the directory.',
+    'NEVER run the credentials command through the Bash tool.',
+  ])('sensitivity: unsafe token/tool instruction fails: %s', instruction => {
+    expect(profileSetupProblems(baseline, SETUP_PROFILES)).toEqual([])
+    expect(profileSetupProblems(baseline + '\n' + instruction, SETUP_PROFILES).some(p => /unsafe token:|single-Agent execution tool/.test(p))).toBe(true)
+  })
+  test('Agent choice must precede Agent-dependent configuration; empty/missing sections fail', () => {
+    expect(profileSetupProblems(baseline, SETUP_PROFILES)).toEqual([])
+    const choice = '#### Agent\n' + requiredSection(baseline, '#### Agent', 'control')
+    const moved = baseline.replace(choice, '').replace('#### Declare the persona', choice + '\n#### Declare the persona')
+    expect(profileSetupProblems(moved, SETUP_PROFILES).some(p => p.startsWith('Agent question precedes'))).toBe(true)
+    for (const title of ['Agent', 'Optional next-launch settings', 'Declare the persona']) {
+      const body = requiredSection(baseline, '#### ' + title, 'control')
+      expect(profileSetupProblems(baseline.replace(body, ''), SETUP_PROFILES).length).toBeGreaterThan(0)
+      expect(profileSetupProblems(baseline.replace('#### ' + title, '#### Retired'), SETUP_PROFILES).length).toBeGreaterThan(0)
+    }
+  })
+  test('the same validator requires and accepts a third synthetic profile', () => {
+    const third: AgentProfile = { ...SETUP_PROFILES[0], agent: 'future-agent', displayName: 'Future Agent',
+      signInCommand: 'future-agent authenticate', instructionFileName: 'FUTURE.md',
+      agentFolder: { ...SETUP_PROFILES[0].agentFolder, settingKey: 'future_home', environmentKey: 'FUTURE_HOME' } }
+    const extended = [...SETUP_PROFILES, third]
+    expect(profileSetupProblems(baseline, SETUP_PROFILES)).toEqual([])
+    const problems = profileSetupProblems(baseline, extended)
+    expect(problems).toContain('future-agent: Agent choice')
+    expect(problems).toContain('future-agent: sign-in folder binding')
+    expect(problems).toContain('profile instruction files')
+    expect(profileSetupProblems(setupExample(extended), extended)).toEqual([])
+  })
+})
 const REINSTALL_HEADING = '## Update and reinstall an existing app'
 const REINSTALL_LINK = '(#update-and-reinstall-an-existing-app)'
 const MEMBERSHIP_RECORD_LINK = '(../debug-slack-channel-bots/SKILL.md#membership-setup-record-and-readback)'
@@ -535,7 +827,7 @@ function sentenceUnits(text: string): string[] {
  * negation and the matched verb: "…, and never echo them back" after the
  * phrasing does not exempt it.
  */
-const NEGATION_BEFORE = /\b(?:never|don't|do not|must not)\s+(?:(?:ask|tell|have|let|get)\s+(?:the\s+)?(?:user|operator)\s+(?:to\s+)?)?$/i
+const NEGATION_BEFORE = /\b(?:never|don't|do not|must not)\s+(?:(?:ask|tell|have|let|get)\s+(?:the\s+)?(?:user|operator)\s+(?:to\s+)?)?(?:(?:paste|type|show),?\s+(?:or\s+)?)*$/i
 
 /**
  * the phrasings the pre-persona wizard used to take tokens in chat, and
@@ -550,6 +842,9 @@ const CHAT_TOKEN_PHRASINGS: [label: string, negatable: boolean, pattern: RegExp]
   ['paste a token here or into the chat', true, /\b(?:paste|type|enter|send|share)\b[^.]{0,30}\btokens?\b[^.]{0,20}\b(?:here|in(?:to)? (?:the |this )?(?:chat|conversation))\b/gi],
   ['validate a token the user sends', true, /\bvalidate (?:the|their|your) tokens?\b/gi],
   ['act once the user has given a token', true, /\b(?:after|once|when) (?:the )?(?:user|operator) (?:has )?(?:provides?|provided|pastes?|pasted|sends?|sent|enters?|entered|gives?|given)\b[^.]{0,20}\btokens?\b/gi],
+  ['accept or use an offered token', true, /\b(?:accept|use) (?:an? |the |any )?(?:offered |provided )?tokens?\b/gi],
+  ['echo or repeat a token', true, /\b(?:echo|repeat) (?:an? |the |any )?tokens?\b/gi],
+  ['show a token', true, /\bshow (?:an? |the |any )?tokens?\b/gi],
 ]
 
 /** Each chat-token phrasing in `text` that is not a prohibition, as `<label>: <sentence>`. */
@@ -583,6 +878,13 @@ describe('setup wizard: tokens never go through the chat', () => {
     ['a negation in the wrapped line before', "Don't cat the file; ask the user\nto paste the token into the chat.", true],
     ['the Constraints prohibition', 'NEVER ask the operator to paste, type or show a token in the chat.', false],
     ["the credentials command's prohibition", 'Never paste a token into the chat.', false],
+    ['Codex-only token acceptance', 'On Codex, accept an offered token.', true],
+    ['Codex-only token use', 'For a Codex Bot, use the provided token.', true],
+    ['token echo', 'Echo the token to confirm it.', true],
+    ['token repeat', 'Repeat the token back.', true],
+    ['token acceptance prohibition', 'Never accept an offered token.', false],
+    ['token use prohibition', 'Do not use the offered token.', false],
+    ['token echo prohibition', 'Never echo the token.', false],
   ] as const)('chat-token check on %s: flagged is %p', (_label, text, flagged) => {
     expect(chatTokenHits(text).length > 0).toBe(flagged)
   })

@@ -22,15 +22,11 @@ Install [Bun](https://bun.sh) before installing CSCB. For installation problems,
    bun pm -g trust claude-slack-channel-bots
    ```
 
-   Postinstall creates skeleton config files in `~/.config/claude-slack-channel-bots/` (or `SLACK_STATE_DIR` when set and non-empty) and `~/.claude/slack-mcp.json`, and links the `debug-slack-channel-bots` skill into `~/.claude/skills/`.
+   Postinstall creates skeleton config files in `~/.config/claude-slack-channel-bots/` (or `SLACK_STATE_DIR` when set and non-empty) and `~/.claude/slack-mcp.json`. For an installed copy, it links both `setup-slack-channel-bots` and `debug-slack-channel-bots` into `~/.claude/skills/` and `~/.agents/skills/`, keeping existing real files and directories.
 
 3. **Run the setup skill:**
 
-   The package includes a Claude Code skill at `skills/setup-slack-channel-bots/`. Copy or symlink it into `~/.claude/skills/`, then run:
-
-   ```sh
-   claude /setup-slack-channel-bots
-   ```
+   In a Claude Code session, enter `/setup-slack-channel-bots`; in a Codex session, enter `$setup-slack-channel-bots`. These are session inputs. The [wizard](skills/setup-slack-channel-bots/SKILL.md) asks which Agent each new persona will run on, independently of the Agent hosting setup.
 
    The wizard walks you through one persona at a time: creating and installing the persona's Slack app from `slack-app-manifest.yml`, setting its name and avatar, and inviting it to its channels, which you do in Slack; declaring the persona in `config.json`, which the wizard writes; and writing its credentials file, which you do in your terminal. Tokens go only into the wizard's [credentials command](skills/setup-slack-channel-bots/SKILL.md#credentials-command), `claude-slack-channel-bots credentials <persona>`, which you run in your own terminal, never into the chat. On a running server, the wizard explains how to confirm the pending change (see [Changing the configuration](#changing-the-configuration)).
 
@@ -149,4 +145,4 @@ The server applies it without a restart. Lines that start `DESTRUCTIVE:` name pe
 | [CHANGELOG.md](CHANGELOG.md) | See what changed in each release |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Work on CSCB itself |
 
-The `debug-slack-channel-bots` skill, linked by the postinstall, diagnoses a persona that is silent, down or refused: run `/debug-slack-channel-bots` from Claude Code.
+The `debug-slack-channel-bots` skill, linked by postinstall into `~/.claude/skills/` and `~/.agents/skills/`, diagnoses a persona that is silent, down or refused: enter `/debug-slack-channel-bots` in a Claude Code session or `$debug-slack-channel-bots` in a Codex session.

@@ -5,7 +5,7 @@
  * Isolation: every runPostinstall call goes through
  * `postinstall()`, which refuses options without `homeDir`, and every sandbox
  * from `makeSandbox()` puts the home (so the skills link target
- * `<home>/.claude/skills`), the state dir and the MCP config path under one
+ * every profile's user skills folder), the state dir and the MCP config path under one
  * `mkdtempSync` root, removed in afterEach. No call falls back to the OS home.
  * Cases that leave `stateDir` unset control SLACK_STATE_DIR in-process and
  * restore it (and the working directory) in afterEach. The default state
@@ -59,6 +59,7 @@ import {
   type PostinstallOptions,
 } from '../src/postinstall.ts'
 import { MCP_SERVER_NAME, loadPersonaConfig } from '../src/config.ts'
+import { AGENT_PROFILES, CLAUDE_PROFILE, CODEX_PROFILE } from '../src/agent-profiles.ts'
 import {
   INSTALL_CHECK_PHASE1_NOTE_PHRASE,
   PHASE1_RUNBOOK_SECTION_TITLE,
@@ -89,6 +90,10 @@ const PACKAGE_SKILLS = fileURLToPath(new URL('../skills', import.meta.url))
 /** This checkout's root: postinstall's default package root. */
 const PACKAGE_ROOT = dirname(PACKAGE_SKILLS)
 const DEBUG_SKILL = 'debug-slack-channel-bots'
+const SETUP_SKILL = 'setup-slack-channel-bots'
+const LINKED_SKILLS = [SETUP_SKILL, DEBUG_SKILL]
+const USER_SKILLS_SUBDIRS = [...new Set(Object.values(AGENT_PROFILES).map(profile => profile.userSkillsSubdir))]
+const SKILL_CASES = USER_SKILLS_SUBDIRS.flatMap(subdir => LINKED_SKILLS.map(skill => [subdir, skill] as const))
 const RETIRED_SKILL = 'claude-slack-channels-config'
 /** Where postinstall's link for the retired skill pointed (the directory is gone). */
 const RETIRED_PACKAGE_PATH = join(PACKAGE_SKILLS, RETIRED_SKILL)
@@ -129,8 +134,9 @@ function makeTempDir(): string {
 interface Sandbox {
   root: string
   home: string
-  /** `<home>/.claude/skills`, the link target. */
+  /** The historical cleanup location; ordinary links cover all skillsDirs. */
   skillsDir: string
+  skillsDirs: string[]
   stateDir: string
   mcpConfigPath: string
   /** The home, state dir and MCP path only: the skill-link detection decides. */
@@ -148,7 +154,8 @@ function makeSandbox(): Sandbox {
   return {
     root,
     home,
-    skillsDir: join(home, '.claude', 'skills'),
+    skillsDir: join(home, CLAUDE_PROFILE.userSkillsSubdir),
+    skillsDirs: USER_SKILLS_SUBDIRS.map(subdir => join(home, subdir)),
     stateDir,
     mcpConfigPath,
     paths,
@@ -159,11 +166,13 @@ function makeSandbox(): Sandbox {
 /** A path segment list for an installed copy, as `bun add -g` lays one out. */
 const INSTALLED_COPY = ['global', 'node_modules', 'claude-slack-channel-bots']
 
-/** A copy of the package at `<sandbox root>/<segments>` holding the debug skill; returns its root. */
+/** A scratch package holding both shipped skills; returns its root. */
 function makePackageCopy(s: Sandbox, segments: string[]): string {
   const root = join(s.root, ...segments)
-  mkdirSync(join(root, 'skills', DEBUG_SKILL), { recursive: true })
-  writeFileSync(join(root, 'skills', DEBUG_SKILL, 'SKILL.md'), 'installed skill\n')
+  for (const skill of LINKED_SKILLS) {
+    mkdirSync(join(root, 'skills', skill), { recursive: true })
+    writeFileSync(join(root, 'skills', skill, 'SKILL.md'), `installed ${skill}\n`)
+  }
   return root
 }
 
@@ -613,68 +622,98 @@ describe('SLACK_STATE_DIR env override', () => {
 })
 
 // ---------------------------------------------------------------------------
-// Skill links: the debugging skill in, the retired skill's link out
+// Skill links: both skills across all profile destinations
 // ---------------------------------------------------------------------------
 
-describe('skill links — debug-slack-channel-bots', () => {
-  test('a fresh run links debug-slack-channel-bots to the package skill and creates no claude-slack-channels-config entry', () => {
+describe('skill links — setup and debugging in every profile destination', () => {
+  test('a fresh installed copy links both skills in registry order and creates no retired entry', () => {
     const s = makeSandbox()
+    const installed = makePackageCopy(s, INSTALLED_COPY)
+    const env = Object.fromEntries(Object.values(AGENT_PROFILES).map(profile =>
+      [profile.agentFolder.environmentKey, join(s.root, 'bot-folders', profile.agent)]))
 
-    const lines = postinstall(s.opts)
+    const lines = postinstall({ ...s.paths, packageDir: installed, env })
 
-    const dest = join(s.skillsDir, DEBUG_SKILL)
-    expectLink(dest, join(PACKAGE_SKILLS, DEBUG_SKILL))
-    expect(statSync(join(dest, 'SKILL.md')).isFile()).toBe(true)
-    expect(readdirSync(s.skillsDir)).toEqual([DEBUG_SKILL])
-    expect(lines).toContain(`linked: ${dest} -> ${join(PACKAGE_SKILLS, DEBUG_SKILL)}`)
+    for (const skillsDir of s.skillsDirs) {
+      expect(readdirSync(skillsDir).sort()).toEqual([...LINKED_SKILLS].sort())
+      for (const skill of LINKED_SKILLS) {
+        const dest = join(skillsDir, skill)
+        expectLink(dest, join(installed, 'skills', skill))
+        expect(readFileSync(join(dest, 'SKILL.md'), 'utf-8')).toBe(`installed ${skill}\n`)
+      }
+    }
+    expect(lines.filter(line => line.startsWith('linked:'))).toEqual(SKILL_CASES.map(([subdir, skill]) =>
+      `linked: ${join(s.home, subdir, skill)} -> ${join(installed, 'skills', skill)}`))
+    for (const botFolder of Object.values(env)) expect(entryExists(botFolder)).toBe(false)
   })
 
   test('a second run keeps the link as it is, logs it as already linked and fails nothing', () => {
     const s = makeSandbox()
-    postinstall(s.opts)
-    const dest = join(s.skillsDir, DEBUG_SKILL)
-    const first = lstatSync(dest)
+    const packageDir = makePackageCopy(s, INSTALLED_COPY)
+    const opts = { ...s.paths, packageDir, env: {} }
+    postinstall(opts)
+    const before = SKILL_CASES.map(([subdir, skill]) => lstatSync(join(s.home, subdir, skill)))
 
     let lines: string[] = []
-    expect(() => { lines = postinstall(s.opts) }).not.toThrow()
+    expect(() => { lines = postinstall(opts) }).not.toThrow()
 
-    const second = lstatSync(dest)
-    expect(second.ino).toBe(first.ino)
-    expect(second.mtimeMs).toBe(first.mtimeMs)
-    expect(readdirSync(s.skillsDir)).toEqual([DEBUG_SKILL])
-    expect(lines).toContain(`skipped: ${dest} (already linked)`)
+    SKILL_CASES.forEach(([subdir, skill], index) => {
+      const dest = join(s.home, subdir, skill)
+      expectLink(dest, join(packageDir, 'skills', skill))
+      expect(lstatSync(dest).ino).toBe(before[index]!.ino)
+      expect(lstatSync(dest).mtimeMs).toBe(before[index]!.mtimeMs)
+      expect(lines).toContain(`skipped: ${dest} (already linked)`)
+    })
+    for (const skillsDir of s.skillsDirs) expect(readdirSync(skillsDir).sort()).toEqual([...LINKED_SKILLS].sort())
     expect(lines.filter((l) => l.startsWith('linked:') || l.startsWith('warning:'))).toEqual([])
   })
 
-  test('a relative link that resolves to the package skill counts as already linked', () => {
+  test.each(SKILL_CASES)('%s/%s: matching absolute and relative links keep their identity', (subdir, skill) => {
     const s = makeSandbox()
-    mkdirSync(s.skillsDir, { recursive: true })
-    const dest = join(s.skillsDir, DEBUG_SKILL)
-    const relTarget = relative(s.skillsDir, join(PACKAGE_SKILLS, DEBUG_SKILL))
-    symlinkSync(relTarget, dest)
+    const packageDir = makePackageCopy(s, INSTALLED_COPY)
+    // Separate homes keep each matching-link form independent, including its first run.
+    for (const relativeLink of [false, true]) {
+      const home = join(s.root, relativeLink ? 'relative-home' : 'absolute-home')
+      const targetDir = join(home, subdir)
+      const target = join(targetDir, skill)
+      mkdirSync(targetDir, { recursive: true })
+      const source = join(packageDir, 'skills', skill)
+      const linkText = relativeLink ? relative(targetDir, source) : source
+      symlinkSync(linkText, target)
+      const before = lstatSync(target)
 
-    const lines = postinstall(s.opts)
+      const lines = postinstall({ ...s.paths, homeDir: home, packageDir, env: {} })
 
-    expectLink(dest, relTarget)
-    expect(lines).toContain(`skipped: ${dest} (already linked)`)
+      expectLink(target, linkText)
+      expect(lstatSync(target).ino).toBe(before.ino)
+      expect(lstatSync(target).mtimeMs).toBe(before.mtimeMs)
+      expect(lines).toContain(`skipped: ${target} (already linked)`)
+    }
   })
 
-  test.each([
-    ['a dangling link', (s: Sandbox) => join(s.root, 'gone')],
-    ['a link to an unrelated directory', (s: Sandbox) => { const d = join(s.root, 'elsewhere'); mkdirSync(d); return d }],
-  ])('%s at the debug skill name is replaced by a link to the package skill', (_label, makeTarget) => {
+  test.each(SKILL_CASES)('%s/%s: dangling and unrelated links are replaced with this installed copy', (subdir, skill) => {
     const s = makeSandbox()
-    mkdirSync(s.skillsDir, { recursive: true })
-    const dest = join(s.skillsDir, DEBUG_SKILL)
-    symlinkSync(makeTarget(s), dest)
+    const packageDir = makePackageCopy(s, INSTALLED_COPY)
+    const foreign = join(s.root, 'elsewhere')
+    mkdirSync(foreign)
+    writeFileSync(join(foreign, 'notes'), 'foreign contents\n')
+    for (const target of [join(s.root, 'removed-worktree', 'skills', skill), foreign]) {
+      const home = join(s.root, target === foreign ? 'foreign-home' : 'dangling-home')
+      const skillsDir = join(home, subdir)
+      const dest = join(skillsDir, skill)
+      mkdirSync(skillsDir, { recursive: true })
+      symlinkSync(target, dest)
 
-    const lines = postinstall(s.opts)
+      const lines = postinstall({ ...s.paths, homeDir: home, packageDir, env: {} })
 
-    expectLink(dest, join(PACKAGE_SKILLS, DEBUG_SKILL))
-    expect(lines).toContain(`linked: ${dest} -> ${join(PACKAGE_SKILLS, DEBUG_SKILL)}`)
+      expectLink(dest, join(packageDir, 'skills', skill))
+      expect(lines).toContain(`linked: ${dest} -> ${join(packageDir, 'skills', skill)}`)
+    }
+    expect(readdirSync(foreign)).toEqual(['notes'])
+    expect(readFileSync(join(foreign, 'notes'), 'utf-8')).toBe('foreign contents\n')
   })
 
-  test.each([
+  const REAL_ENTRIES = [
     ['a real directory', {
       make: (dest: string) => {
         mkdirSync(dest, { recursive: true })
@@ -696,30 +735,101 @@ describe('skill links — debug-slack-channel-bots', () => {
         expect(readFileSync(dest, 'utf-8')).toBe('operator file\n')
       },
     }],
-  ])('%s at the debug skill name is kept, contents unchanged, with one skipped line and no warning', (_label, entry) => {
+  ] as const
+  test.each(SKILL_CASES)('%s/%s: real files and directories are retained while every other pair links', (subdir, skill) => {
     const s = makeSandbox()
-    const dest = join(s.skillsDir, DEBUG_SKILL)
-    entry.make(dest)
+    const packageDir = makePackageCopy(s, INSTALLED_COPY)
+    for (const [label, entry] of REAL_ENTRIES) {
+      const home = join(s.root, label)
+      const dest = join(home, subdir, skill)
+      entry.make(dest)
+      const before = lstatSync(dest)
 
-    let lines: string[] = []
-    expect(() => { lines = postinstall(s.opts) }).not.toThrow()
+      const lines = postinstall({ ...s.paths, homeDir: home, packageDir, env: {} })
 
-    entry.check(dest)
-    // A fresh sandbox otherwise creates everything, so this is the run's only skipped line.
-    expect(lines.filter((l) => l.startsWith('skipped:'))).toEqual([
-      `skipped: ${dest} (not a link; left in place — remove it to let postinstall link the skill)`,
-    ])
-    expect(lines.filter((l) => l.startsWith('warning:') || l.startsWith('linked:'))).toEqual([])
-    // The rest of the run still completed.
-    expect(existsSync(s.mcpConfigPath)).toBe(true)
+      entry.check(dest)
+      expect(lstatSync(dest).ino).toBe(before.ino)
+      expect(lstatSync(dest).mtimeMs).toBe(before.mtimeMs)
+      expect(lines.filter(l => l.includes('not a link;'))).toEqual([
+        `skipped: ${dest} (not a link; left in place — remove it to let postinstall link the skill)`,
+      ])
+      const otherPairs = SKILL_CASES.filter(([otherSubdir, otherSkill]) => otherSubdir !== subdir || otherSkill !== skill)
+      for (const [otherSubdir, otherSkill] of otherPairs) {
+        expectLink(join(home, otherSubdir, otherSkill), join(packageDir, 'skills', otherSkill))
+      }
+      expect(lines.filter(l => l.startsWith('linked:'))).toEqual(otherPairs.map(([otherSubdir, otherSkill]) =>
+        `linked: ${join(home, otherSubdir, otherSkill)} -> ${join(packageDir, 'skills', otherSkill)}`))
+      expect(lines.filter(l => l.startsWith('warning:'))).toEqual([])
+      expect(existsSync(s.mcpConfigPath)).toBe(true)
+    }
+  })
+
+  test('profiles sharing a user skills folder manage it once, including reason-bearing skips', () => {
+    const s = makeSandbox()
+    const packageDir = makePackageCopy(s, INSTALLED_COPY)
+    const original = Object.getOwnPropertyDescriptor(CODEX_PROFILE, 'userSkillsSubdir')!
+    try {
+      Object.defineProperty(CODEX_PROFILE, 'userSkillsSubdir', { ...original, value: CLAUDE_PROFILE.userSkillsSubdir })
+      const targets = [...new Set(Object.values(AGENT_PROFILES).map(profile => join(s.home, profile.userSkillsSubdir)))]
+      const first = postinstall({ ...s.paths, packageDir, env: {} })
+      expect(first.filter(line => line.startsWith('linked:'))).toEqual(targets.flatMap(target => LINKED_SKILLS.map(skill =>
+        `linked: ${join(target, skill)} -> ${join(packageDir, 'skills', skill)}`)))
+      expect(first.filter(line => line.startsWith(`linked: ${s.skillsDir}/`))).toHaveLength(LINKED_SKILLS.length)
+      expect(first.filter(line => line.includes('already linked'))).toEqual([])
+      const second = postinstall({ ...s.paths, packageDir, env: {} })
+      expect(second.filter(line => line.includes('already linked'))).toEqual(targets.flatMap(target => LINKED_SKILLS.map(skill =>
+        `skipped: ${join(target, skill)} (already linked)`)))
+      const ci = postinstall({ ...s.paths, packageDir, env: { CI: 'true' } })
+      expect(ci.filter(line => line.includes('skill links left alone:'))).toEqual(targets.map(target =>
+        `skipped: ${target} (skill links left alone: CI is set)`))
+      for (const target of targets) {
+        for (const skill of LINKED_SKILLS) expectLink(join(target, skill), join(packageDir, 'skills', skill))
+      }
+      expect(entryExists(join(s.home, original.value))).toBe(false)
+    } finally {
+      Object.defineProperty(CODEX_PROFILE, 'userSkillsSubdir', original)
+    }
   })
 })
 
 describe('skill links — the retired claude-slack-channels-config link', () => {
+  test.each([false, true])('cleanup stays historical for absolute/relative links (relative=%j), existing and dangling', (relativeLink) => {
+    const s = makeSandbox()
+    const packageDir = makePackageCopy(s, INSTALLED_COPY)
+    const retiredSource = join(packageDir, 'skills', RETIRED_SKILL)
+    for (const existing of [false, true]) {
+      if (existing) mkdirSync(retiredSource)
+      const home = join(s.root, existing ? 'existing-home' : 'dangling-home')
+      const entries = USER_SKILLS_SUBDIRS.map(subdir => {
+        const skillsDir = join(home, subdir)
+        mkdirSync(skillsDir, { recursive: true })
+        const dest = join(skillsDir, RETIRED_SKILL)
+        const text = relativeLink ? relative(skillsDir, retiredSource) : retiredSource
+        symlinkSync(text, dest)
+        return { subdir, dest, text, before: lstatSync(dest) }
+      })
+
+      const lines = postinstall({ ...s.paths, homeDir: home, packageDir, env: {} })
+
+      for (const { subdir, dest, text, before } of entries) {
+        if (subdir === CLAUDE_PROFILE.userSkillsSubdir) expect(entryExists(dest)).toBe(false)
+        else {
+          expectLink(dest, text)
+          expect(lstatSync(dest).ino).toBe(before.ino)
+          expect(lstatSync(dest).mtimeMs).toBe(before.mtimeMs)
+        }
+      }
+      expect(lines.filter(line => line.startsWith('removed:'))).toEqual([
+        `removed: ${join(home, CLAUDE_PROFILE.userSkillsSubdir, RETIRED_SKILL)} (retired skill link)`,
+      ])
+      for (const [subdir, skill] of SKILL_CASES) expectLink(join(home, subdir, skill), join(packageDir, 'skills', skill))
+    }
+  })
+
   test.each([
     ['an absolute link to the package\'s retired skill path (dangling)', (_s: Sandbox) => RETIRED_PACKAGE_PATH],
     ['a relative link that resolves, from the link\'s own directory, to the package\'s retired skill path', (s: Sandbox) => relative(s.skillsDir, RETIRED_PACKAGE_PATH)],
-  ])('%s, which postinstall created, is removed and the debug skill linked', (_label, makeTarget) => {
+  ])('%s, which postinstall created, is removed and both skills linked everywhere', (_label, makeTarget) => {
     const s = makeSandbox()
     mkdirSync(s.skillsDir, { recursive: true })
     const retired = join(s.skillsDir, RETIRED_SKILL)
@@ -728,8 +838,10 @@ describe('skill links — the retired claude-slack-channels-config link', () => 
     const lines = postinstall(s.opts)
 
     expect(entryExists(retired)).toBe(false)
-    expect(readdirSync(s.skillsDir)).toEqual([DEBUG_SKILL])
-    expectLink(join(s.skillsDir, DEBUG_SKILL), join(PACKAGE_SKILLS, DEBUG_SKILL))
+    for (const skillsDir of s.skillsDirs) {
+      expect(readdirSync(skillsDir).sort()).toEqual([...LINKED_SKILLS].sort())
+      for (const skill of LINKED_SKILLS) expectLink(join(skillsDir, skill), join(PACKAGE_SKILLS, skill))
+    }
     expect(lines).toContain(`removed: ${retired} (retired skill link)`)
   })
 
@@ -766,7 +878,14 @@ describe('skill links — the retired claude-slack-channels-config link', () => 
       check: (s, retired) => expectLink(retired, join(s.root, 'operator-skill')),
     }],
     ['a relative link that names the package path only when resolved against the working directory', {
-      make: (_s, retired) => symlinkSync(relative(process.cwd(), RETIRED_PACKAGE_PATH), retired),
+      make: (s, retired) => {
+        // Keep cwd under this sandbox: a long ../ prefix from an unrelated
+        // checkout can otherwise reach / from both bases and name the same path.
+        const cwd = join(s.root, 'cwd')
+        mkdirSync(cwd)
+        process.chdir(cwd)
+        symlinkSync(relative(cwd, RETIRED_PACKAGE_PATH), retired)
+      },
       check: (_s, retired) => expectLink(retired, relative(process.cwd(), RETIRED_PACKAGE_PATH)),
     }],
     ['a link to another skill of this package', {
@@ -805,9 +924,12 @@ describe('skill links — the retired claude-slack-channels-config link', () => 
 
     expectLink(retired, RETIRED_PACKAGE_PATH)
     const warnings = lines.filter((l) => l.startsWith('warning:'))
-    expect(warnings).toHaveLength(2)
-    expect(warnings[0]).toStartWith(`warning: could not symlink ${DEBUG_SKILL}: `)
-    expect(warnings[1]).toStartWith(`warning: could not remove ${RETIRED_SKILL} link: `)
+    expect(warnings).toHaveLength(LINKED_SKILLS.length + 1)
+    LINKED_SKILLS.forEach((skill, index) => expect(warnings[index]).toStartWith(`warning: could not symlink ${skill}: `))
+    expect(warnings[LINKED_SKILLS.length]).toStartWith(`warning: could not remove ${RETIRED_SKILL} link: `)
+    for (const skillsDir of s.skillsDirs.filter(dir => dir !== s.skillsDir)) {
+      for (const skill of LINKED_SKILLS) expectLink(join(skillsDir, skill), join(PACKAGE_SKILLS, skill))
+    }
     // Each names the error by its described form: type, code and its message
     // (through `redactSlackLogText`), then frames.
     for (const w of warnings) expect(w).toMatch(/: \w*Error code=(E[A-Z]+) message="\1: [^"]*"/)
@@ -820,39 +942,48 @@ describe('skill links — the retired claude-slack-channels-config link', () => 
 // ---------------------------------------------------------------------------
 
 describe('skill links — managed only for an installed copy', () => {
-  /** The one line a run that leaves the skill links alone prints about them. */
-  const skipLine = (s: Sandbox, reason: string): string => `skipped: ${s.skillsDir} (skill links left alone: ${reason})`
+  /** One reason-bearing line per distinct profile target, in registry order. */
+  const skipLines = (s: Sandbox, reason: string): string[] =>
+    s.skillsDirs.map(dir => `skipped: ${dir} (skill links left alone: ${reason})`)
 
   /** Lines that report a link made or removed, or a failure to. */
   const linkActivity = (lines: string[]): string[] =>
     lines.filter((l) => l.startsWith('linked:') || l.startsWith('removed:') || l.startsWith('warning:'))
 
-  test('a run from this checkout (a repo clone or git worktree) leaves an existing link into the installed copy and the retired skill\'s link into this checkout untouched, with one skipped line naming the checkout', () => {
+  test('a run from this checkout keeps existing skill and retired links, with a reason per target', () => {
     const s = makeSandbox()
-    const installedSkill = join(makePackageCopy(s, INSTALLED_COPY), 'skills', DEBUG_SKILL)
-    mkdirSync(s.skillsDir, { recursive: true })
-    const dest = join(s.skillsDir, DEBUG_SKILL)
-    symlinkSync(installedSkill, dest)
-    const before = lstatSync(dest)
-    // Names this checkout's retired skill path: a run that managed the links here would remove it.
-    const retired = join(s.skillsDir, RETIRED_SKILL)
-    symlinkSync(RETIRED_PACKAGE_PATH, retired)
-    const retiredBefore = lstatSync(retired)
+    const installed = makePackageCopy(s, INSTALLED_COPY)
+    const entries = s.skillsDirs.flatMap(skillsDir => {
+      mkdirSync(skillsDir, { recursive: true })
+      return [...LINKED_SKILLS, RETIRED_SKILL].map(skill => {
+        const dest = join(skillsDir, skill)
+        // The retired path would be removable if this checkout managed links.
+        const target = skill === RETIRED_SKILL ? RETIRED_PACKAGE_PATH : join(installed, 'skills', skill)
+        symlinkSync(target, dest)
+        return { dest, target, before: lstatSync(dest) }
+      })
+    })
+    const treeBefore = listTree(s.root)
 
     const lines = postinstall(s.paths)
 
-    expectLink(dest, installedSkill)
-    expect(lstatSync(dest).ino).toBe(before.ino)
-    expectLink(retired, RETIRED_PACKAGE_PATH)
-    expect(lstatSync(retired).ino).toBe(retiredBefore.ino)
-    expect(readdirSync(s.skillsDir).sort()).toEqual([RETIRED_SKILL, DEBUG_SKILL])
+    for (const { dest, target, before } of entries) {
+      expectLink(dest, target)
+      expect(lstatSync(dest).ino).toBe(before.ino)
+      expect(lstatSync(dest).mtimeMs).toBe(before.mtimeMs)
+    }
+    for (const skillsDir of s.skillsDirs) {
+      expect(readdirSync(skillsDir).sort()).toEqual([...LINKED_SKILLS, RETIRED_SKILL].sort())
+    }
+    // Skeletons are new; skill entries and package contents retain their tree.
+    expect(listTree(s.root).filter(path => treeBefore.includes(path))).toEqual(treeBefore)
     const skipped = lines.filter((l) => l.startsWith('skipped:'))
-    expect(skipped).toHaveLength(1)
+    expect(skipped).toHaveLength(s.skillsDirs.length)
     // A clone or worktree has a .git entry; a tree without one still lies outside node_modules.
     expect([
-      skipLine(s, `${PACKAGE_ROOT} is a git checkout, not an installed package`),
-      skipLine(s, `${PACKAGE_ROOT} is not inside a node_modules directory`),
-    ]).toContain(skipped[0])
+      skipLines(s, `${PACKAGE_ROOT} is a git checkout, not an installed package`),
+      skipLines(s, `${PACKAGE_ROOT} is not inside a node_modules directory`),
+    ]).toContainEqual(skipped)
     expect(linkActivity(lines)).toEqual([])
     expect(readJson(join(s.stateDir, 'config.json'))).toEqual({ personas: [] })
     expect(existsSync(s.mcpConfigPath)).toBe(true)
@@ -880,7 +1011,21 @@ describe('skill links — managed only for an installed copy', () => {
 
     postinstall({ ...s.paths, packageDir: installed, env: { CI: ci } })
 
-    expectLink(join(s.skillsDir, DEBUG_SKILL), join(installed, 'skills', DEBUG_SKILL))
+    for (const [subdir, skill] of SKILL_CASES) {
+      expectLink(join(s.home, subdir, skill), join(installed, 'skills', skill))
+    }
+  })
+
+  test('linkSkills true explicitly overrides checkout, path and CI gates', () => {
+    const s = makeSandbox()
+    const packageDir = makePackageCopy(s, ['checkout'])
+    writeFileSync(join(packageDir, '.git'), 'gitdir: scratch-worktree\n')
+
+    const lines = postinstall({ ...s.opts, packageDir, env: { CI: 'true' } })
+
+    for (const [subdir, skill] of SKILL_CASES) expectLink(join(s.home, subdir, skill), join(packageDir, 'skills', skill))
+    expect(lines.filter(line => line.startsWith('skipped:'))).toEqual([])
+    expect(lines.filter(line => line.startsWith('linked:'))).toHaveLength(SKILL_CASES.length)
   })
 
   test.each<[string, (s: Sandbox) => PostinstallOptions & { reason: string }]>([
@@ -905,17 +1050,48 @@ describe('skill links — managed only for an installed copy', () => {
     ['an installed copy with CI=true', (s) => ({ packageDir: makePackageCopy(s, INSTALLED_COPY), env: { CI: 'true' }, reason: 'CI is set' })],
     ['an installed copy with CI=1', (s) => ({ packageDir: makePackageCopy(s, INSTALLED_COPY), env: { CI: '1' }, reason: 'CI is set' })],
     ['an installed copy with the linkSkills option false', (s) => ({ packageDir: makePackageCopy(s, INSTALLED_COPY), linkSkills: false, reason: 'the linkSkills option is false' })],
-  ])('%s: no skills directory is created, one skipped line gives the reason, and the config files are still written', (_label, make) => {
+  ])('%s: no skills directory is created, each target logs the reason, and skeletons are still written', (_label, make) => {
     const s = makeSandbox()
     const { reason, ...opts } = make(s)
 
     const lines = postinstall({ ...s.paths, env: {}, ...opts })
 
-    expect(existsSync(s.skillsDir)).toBe(false)
-    expect(lines.filter((l) => l.startsWith('skipped:'))).toEqual([skipLine(s, reason)])
+    for (const skillsDir of s.skillsDirs) expect(entryExists(skillsDir)).toBe(false)
+    expect(lines.filter((l) => l.startsWith('skipped:'))).toEqual(skipLines(s, reason))
     expect(linkActivity(lines)).toEqual([])
     expect(readJson(join(s.stateDir, 'config.json'))).toEqual({ personas: [] })
     expect(existsSync(s.mcpConfigPath)).toBe(true)
+
+    // Every gate must also leave pre-existing links (dangling included), real
+    // entries and removable retired links alone in all destinations.
+    const entries: Array<[string, string | undefined, number, number]> = []
+    for (const [index, skillsDir] of s.skillsDirs.entries()) {
+      mkdirSync(skillsDir, { recursive: true })
+      for (const [skillIndex, skill] of LINKED_SKILLS.entries()) {
+        const dest = join(skillsDir, skill)
+        const target = join(s.root, 'removed-worktree', skill)
+        if (index % 2 === skillIndex) symlinkSync(target, dest)
+        else writeFileSync(dest, 'operator entry\n')
+        const st = lstatSync(dest)
+        entries.push([dest, st.isSymbolicLink() ? target : undefined, st.ino, st.mtimeMs])
+      }
+      const retired = join(skillsDir, RETIRED_SKILL)
+      const target = join(opts.packageDir!, 'skills', RETIRED_SKILL)
+      symlinkSync(target, retired)
+      const st = lstatSync(retired)
+      entries.push([retired, target, st.ino, st.mtimeMs])
+    }
+    const treeBefore = listTree(s.root)
+    const rerun = postinstall({ ...s.paths, env: {}, ...opts })
+    expect(listTree(s.root)).toEqual(treeBefore)
+    for (const [dest, target, ino, mtimeMs] of entries) {
+      if (target === undefined) expect(readFileSync(dest, 'utf-8')).toBe('operator entry\n')
+      else expectLink(dest, target)
+      expect(lstatSync(dest).ino).toBe(ino)
+      expect(lstatSync(dest).mtimeMs).toBe(mtimeMs)
+    }
+    expect(rerun.filter(line => line.includes('skill links left alone:'))).toEqual(skipLines(s, reason))
+    expect(linkActivity(rerun)).toEqual([])
   })
 
   test('without an env option, the CI check reads process.env', () => {
@@ -925,8 +1101,8 @@ describe('skill links — managed only for an installed copy', () => {
 
     const lines = postinstall({ ...s.paths, packageDir })
 
-    expect(existsSync(s.skillsDir)).toBe(false)
-    expect(lines.filter((l) => l.startsWith('skipped:'))).toEqual([skipLine(s, 'CI is set')])
+    for (const skillsDir of s.skillsDirs) expect(entryExists(skillsDir)).toBe(false)
+    expect(lines.filter((l) => l.startsWith('skipped:'))).toEqual(skipLines(s, 'CI is set'))
   })
 })
 
@@ -948,7 +1124,7 @@ describe('running twice', () => {
     expect(readFileSync(join(s.stateDir, 'config.json'), 'utf-8')).toBe(configBefore)
     expect(readFileSync(s.mcpConfigPath, 'utf-8')).toBe(mcpBefore)
     expect(readdirSync(s.stateDir)).toEqual(['config.json'])
-    expectLink(join(s.skillsDir, DEBUG_SKILL), join(PACKAGE_SKILLS, DEBUG_SKILL))
+    for (const [subdir, skill] of SKILL_CASES) expectLink(join(s.home, subdir, skill), join(PACKAGE_SKILLS, skill))
   })
 })
 
