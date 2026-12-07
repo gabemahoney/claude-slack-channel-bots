@@ -619,6 +619,22 @@ test('Test 75 sends its empty-value check printers to /dev/null, never to the sc
     expect(calls[0]).toMatch(/ > \/dev\/null( |$)/)
   }
 })
+// Bravo is Test 75's only busy_send Bot: AD 0.18.8 gives it a native row on the
+// bridge and the candidate a covered row after the upgrade. The final whole-trace
+// proof judges its bridge-era parts under that covered row, so the shared receipt
+// view must keep native proof for parts without covered evidence.
+test('bravo is the only route-changing Bot, and the receipt view keeps native proof for its bridge parts', () => {
+  const choices = (file: string) => {
+    const lines = scenarioSource.split('\n').filter(line => line.includes(`"\${EVIDENCE}/${file}"`) && line.startsWith('jq -e'))
+    expect(lines).toHaveLength(1)
+    return lines[0]
+  }
+  expect(choices('bridge-loader.json')).toContain('.choices==[{key:"alpha",delivery:"typed"},{key:"bravo",delivery:"busy_send"},{key:"charlie"}]')
+  expect(choices('restored-loader.json')).toContain('.choices==[{key:"alpha",delivery:"typed"},{key:"bravo",delivery:"busy_send"},{key:"charlie",delivery:"typed"}]')
+  expect(scenarioSource).toContain('choice=typed; [[ "${key}" != bravo ]] || choice=busy_send')
+  expect(printerSource).toContain("if (worker.row.busy_send === 'covered' && coveredPart(rows, item.seq, index + 1, matches[0])) {")
+  expect(printerSource).not.toMatch(/if \(worker\.row\.busy_send === 'covered'\) \{/)
+})
 const BRIDGE_MCP = { event: 'connected', session_id: 'bridge-session', reason: 'start', pid: 100 }
 const PROBE_MCP = { event: 'connected', session_id: 'probe-session', reason: 'start', pid: 300 }
 const CANDIDATE_MCP = { event: 'connected', session_id: 'candidate-session', reason: 'start', pid: 200 }

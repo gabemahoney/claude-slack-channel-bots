@@ -5402,7 +5402,10 @@ async function sharedReceiptView(context: EntryContext, key: string, log: string
         // stub's independent request/take-in/receipt proof below.
         if (worker.row.busy_send !== 'covered') return []
       }
-      if (worker.row.busy_send === 'covered') {
+      // The covered row judges parts its route delivered; a part with no covered
+      // evidence (delivered natively before a route change, e.g. an upgraded
+      // bridge item) keeps its own route's exact native proof below.
+      if (worker.row.busy_send === 'covered' && coveredPart(rows, item.seq, index + 1, matches[0])) {
         const receipt = matches.find(r => r.at >= item.received_at && coveredPartCompletion(worker.row, rows, worker.hooks, r, text) !== undefined)
         if (!receipt) return []
         const take = coveredReceiptPart(worker.row, rows, worker.hooks, receipt, text)!

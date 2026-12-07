@@ -2713,6 +2713,70 @@ test('shared covered receipts require AD request identity plus the worker take-i
   } finally { await q.stop() }
 }, true))
 
+// An upgrade can change a Bot's route: items its bridge delivered natively are
+// judged by their own exact native proof under the later covered row, while a
+// part with covered evidence keeps needing the covered proof.
+test('a covered row keeps native proof for natively delivered parts and never lets it credit a covered delivery', () => sharedPrinterControl(async ({ scratch, pkg, printer, evidence }) => {
+  const { entryValue: print } = printer
+  const f = await import(join(pkg, 'tests/test-helpers/delivery-queue.ts'))
+  const { textHash } = await import(join(pkg, 'tests/integration/fixtures/stub-submission-audit.ts'))
+  const key = 'alpha', instance = 'cscb_alpha', session = 'route-session', text = 'exact route text\n'
+  const row: { busy_send?: string, instance_id: string, session_id: string } = { busy_send: 'covered', instance_id: instance, session_id: session }
+  let hooks: any[] = []
+  printer.context.readWorkerEvidence = async () => ({ row, hooks })
+  // native: a bridge-era typed delivery (sent + transcript receipt).
+  // covered-native-receipt: a covered delivery (submitted intent, AD sighting)
+  //   whose delivered record names the native transcript take-in.
+  // covered-ad: the covered route's own get-delivery receipt.
+  // Transcripts stay outside HOME/.claude/projects, so no covered transcript
+  // binding exists: only the native branch or the stub's covered proof can credit.
+  type Mode = 'native' | 'covered-native-receipt' | 'covered-ad'
+  const scenario = async (mode: Mode, content: string, origin?: object) => {
+    const dir = mkdtempSync(join(scratch, mode + '-'))
+    const journal = f.queuePath(dir, key), log = join(dir, 'server.log'), original = join(dir, 'original.jsonl')
+    const transcript = join(dir, session + '.jsonl')
+    writeFileSync(log, '')
+    const q = evidence.methods(await f.makeQueue(dir), () => [journal].filter(existsSync))
+    try {
+      await q.accept(key, f.slackInput({ received_at: 100 }))
+      await q.append(key, f.fixedRecord(1, [text]))
+      await q.append(key, { ...f.sentRecord(1), at: 101, session_id: session, transcript_path: transcript })
+      writeFileSync(transcript, JSON.stringify({ type: 'user', uuid: 'take-1', sessionId: session, timestamp: 105,
+        ...(origin ? { origin } : {}), message: { role: 'user', content } }) + '\n')
+      if (mode !== 'native') await q.append(key, { v: 1, kind: 'submitted', seq: 1, part: 1, attempt: 2, at: 101,
+        caller_uuid: 'caller', delivery_request_id: 'delivery', instance_id: instance, session_id: session })
+      const ad = { launch_token: 'launch', session_id: session, evidence_kind: 'sighting' }
+      await q.append(key, mode === 'native' ? { ...f.deliveredRecord(1, 110), receipt: { path: transcript, uuid: 'take-1' } }
+        : mode === 'covered-native-receipt' ? { ...f.deliveredRecord(1, 110), receipt: { path: transcript, uuid: 'take-1' }, ad }
+        : { ...f.deliveredRecord(1, 110), receipt: { path: 'agent-director:get-delivery', uuid: 'delivery' }, ad })
+      evidence.files(transcript)
+      writeFileSync(original, await print('sharedQueueSnapshot', [journal])); evidence.files(original)
+      const view = JSON.parse(await print('sharedQueueReceipts', [key, log, journal, original]))
+      return [view.complete, view.progress]
+    } finally { await q.stop() }
+  }
+  // A bridge-era native delivery: complete under the covered row, by its exact take-in only.
+  assert.deepEqual(await scenario('native', text), [true, 1])
+  assert.deepEqual(await scenario('native', 'wrong body'), [false, 0])
+  // The same native evidence under an uncovered row is unchanged.
+  row.busy_send = undefined
+  assert.deepEqual(await scenario('native', text), [true, 1])
+  assert.deepEqual(await scenario('native', 'wrong body'), [false, 0])
+  // A covered delivery without the covered proof stays incomplete, even with
+  // an exact native take-in (plain or task-notification) its record names.
+  row.busy_send = 'covered'
+  hooks = []
+  const notification = { kind: 'task-notification', producer: 'session-task' }
+  for (const mode of ['covered-native-receipt', 'covered-ad'] as const) {
+    assert.deepEqual(await scenario(mode, text), [false, 0], mode)
+    assert.deepEqual(await scenario(mode, text, notification), [false, 0], mode + ' task-notification')
+  }
+  // With the covered proof the covered route completes, as before.
+  const stubTake = { command: 'submitted', event: 'none', text_hash: textHash(text), instance_id: instance, session_id: session, at: '0.105' }
+  hooks = [stubTake, { ...stubTake, command: 'ordinary-receipt', at: '0.106' }]
+  assert.deepEqual(await scenario('covered-ad', text), [true, 1])
+}, true))
+
 
 // The /tests image tree has no native client installation. Metadata printing
 // must not execute the host-oriented versions helper or load its imports.
