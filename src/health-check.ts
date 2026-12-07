@@ -43,6 +43,7 @@
 import { isSupportedPersona, type PersonaConfig } from './config.ts'
 import { setOutageFlag, clearOutageFlag, getOutageFlags } from './outage-state.ts'
 import { describeThrownValue } from './persona-connection-errors.ts'
+import type { AgentProfile } from './agent-profiles.ts'
 import {
   LIVENESS_DEAD,
   LIVENESS_LIVE,
@@ -79,6 +80,8 @@ export interface HealthCheckDeps {
    * passes to `initHealthCheck` (registry entry with `connected === true`).
    */
   isSessionConnected(key: string): boolean
+  runningAgentProfile?(key: string): AgentProfile | undefined
+  hasDeliveryReceiptSinceMcpConnected?(key: string): boolean
 
   /** inspect even connected rows; true defers ordinary health recovery. */
   inspectUpgrade?(key: string): Promise<boolean>
@@ -149,7 +152,7 @@ export interface HealthCheckDeps {
    * ends when its MCP session registers again, when the tick finds it
    * deliverable again (`endNotConnectedEpisode`) or when it is torn down.
    */
-  notifyNotConnected?(key: string, cause: 'disconnected'): void
+  notifyNotConnected?(key: string, cause: 'disconnected' | 'agent-managed'): void
   /**
    * end the persona's not-connected episode (production:
    * `forgetNotConnectedEpisode`), called on every tick that finds it alive,
@@ -591,6 +594,14 @@ async function runHealthCheckTick(): Promise<void> {
           const streak = (disconnectedStreak.get(key) ?? 0) + 1
           if (streak >= 2) {
             disconnectedStreak.delete(key)
+            if (!pending) {
+              const profile = deps.runningAgentProfile?.(key)
+              if (!profile) continue
+              if (profile.recoversOwnMcpSession) {
+                if (deps.hasDeliveryReceiptSinceMcpConnected?.(key) === true) deps.notifyNotConnected?.(key, 'agent-managed')
+                continue
+              }
+            }
             deps.scheduleRestart(key, cwd)
             // with auto-restart disabled scheduleRestart only logs and
             // returns, so nothing would reconnect this persona: report it

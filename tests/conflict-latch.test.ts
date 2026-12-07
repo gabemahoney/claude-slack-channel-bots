@@ -4,6 +4,7 @@ import { CLEAR_LATCH_ROUTE, handleClearLatch } from '../src/clear-latch.ts'
 import { latchClearRestartResetFailedLine, sweepDeadTmuxChannel, type LatchClearSequenceAnswer } from '../src/session-manager.ts'
 import { MCP_SERVER_NAME } from '../src/config.ts'
 import { buildPersonaAgentArgs } from '../src/agent-director-template.ts'
+import { observeRunningAgentRow } from '../src/running-agent.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 useImmediateTypingLifecycle()
 
@@ -2576,6 +2577,8 @@ describe('P\'s latch ends its open slow-recovery episode silently and resets its
     const [p, q] = h.keys as [string, string]
     const cwdOf = (key: string): string => personaOf(h, key).working_directory
     const run = (key: string) => runRestartRetry(key, cwdOf(key), isLaunchInFlight)
+    // Prior full-row observations identify both existing Claude lives; status alone cannot.
+    for (const key of [p, q]) observeRunningAgentRow(key, personaRow(h, key, { state: 'working' }))
 
     // Both rows read `working` and each pane read answers GONE: every run's
     // working-row verdict sweeps and escalates dead, and its re-probe still
@@ -6036,6 +6039,8 @@ describe('the cleared probe\'s find-missing and single retry: a refused run hold
   test.each(CLEARED_PROBES)('%s', async (_name, row, entry, answer) => {
     const { h, p, q, model, record } = latchForRecheck(row)
     scriptRecheckReading(model, row.recheck.readVerb, entry)
+    // This latch belongs to the known Claude row; the retry only reads its status.
+    observeRunningAgentRow(p, model.getRow())
     model.scriptReadPane(answer.answer())
     const watched = watchCalls(h, p)
     const from = h.timedCalls.length
@@ -6273,6 +6278,7 @@ describe(': after a clear, three escalate-dead runs begin a new slow-recovery ep
     harnesses.push(h)
     const [p] = h.keys as [string]
     const run = () => runRestartRetry(p, personaOf(h, p).working_directory, isLaunchInFlight)
+    observeRunningAgentRow(p, personaRow(h, p, { state: 'working' }))
     h.script({ statusResult: cannedStatusResult({ state: 'working' }), sendKeysError: errTmuxSendKeys() })
     for (let tick = 0; tick < SLOW_RECOVERY_POST_THRESHOLD; tick++) expect(await run()).toBe(RESTART_OUTCOME_RECONNECT_DEFERRED)
     const reconnectConflict = reconnectConflictRowsAt('working')[0]!

@@ -1,3 +1,4 @@
+import { runningAgentProfileOf } from '../../src/running-agent.ts'
 import { eligibleMembership } from './fungible-decision.ts'
 import { makeSharedAuthority } from './shared-channels.ts'
 import { createChannelDeliveryStore } from '../../src/channel-delivery.ts'
@@ -1675,6 +1676,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   const isSessionAliveAdapter = _buildIsSessionAliveAdapter(appliedConfig)
   const restartDeps: RestartDeps = {
     canRestart: canRelaunch,
+    runningAgentProfile: runningAgentProfileOf,
     isSessionAlive: isSessionAliveAdapter,
     isSessionConnected: (key) => connected.has(key),
 

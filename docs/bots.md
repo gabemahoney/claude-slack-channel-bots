@@ -136,7 +136,11 @@ There is no age cutoff or automatic expiry. A thread reply can be held first, an
 
 Each decision is saved before the affected reply moves on, and a failed save is retried. An unresolved Post Hold blocks every later item, and a restart releases it, including one whose decision wasn't saved yet. A Memory Hold lets later items pass and survives a restart until Thread Memory can be read (see [Thread Memory unreadable](../skills/debug-slack-channel-bots/SKILL.md#thread-memory-unreadable)).
 
-Delivery and reconnects wait until agent-director reports the bot is `waiting`. If agent-director refuses a key operation, the item stays queued and retries later. Messages and Reaction Notices wait while MCP is disconnected, trigger the configured reconnect, and are delivered once connected again.
+Delivery keeps agent-director's `waiting`, permission and other safety guards; a refused key operation leaves the item queued for retry. A session running on Codex recovers its MCP session on its next MCP call after a stale-session refusal. CSCB continues eligible queued delivery without waiting for that connection, typing a reconnect or restarting solely for MCP.
+
+For a running Claude session, messages and Reaction Notices wait while MCP is disconnected, trigger CSCB's reconnect, and are delivered once connected again. The running session's Agent controls this, including after a configured switch that has not launched and after a server restart.
+
+A disconnected Codex session can raise a *Not connected* notice after consecutive health checks if a delivery has been confirmed since its last admitted connection. This reports unavailable replies and Slack tools; it does not stop eligible queued delivery. See [Codex MCP recovery](../skills/debug-slack-channel-bots/SKILL.md#codex-mcp-recovery).
 
 Ordinary Slack messages get two feedback stages: queued after durable storage (`beehive` by default), then delivered after the whole message is confirmed (`spinthinking` by default). CSCB removes queued before adding delivered; the first successful correlated reply or reaction clears the actual stage. The names are per persona: its own `queued_ack_reaction` and `ack_reaction`, else the server-wide ones; `false` on a persona entry turns that stage off for that persona; see [Acknowledgement reactions](server-settings.md#acknowledgement-reactions) for the custom-emoji prerequisite and tracking limits. Reaction Notices get neither stage.
 

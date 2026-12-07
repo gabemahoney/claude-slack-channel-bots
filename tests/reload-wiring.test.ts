@@ -477,7 +477,8 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
       ['cancelLaunchWait', 'cancelWorkingRowWait'],
       ['cancelRestartTimer', 'cancelRestartTimer'],
       ['forgetFailures', 'forgetFailures'],
-      ['forgetDisconnectedStreak', 'forgetDisconnectedStreak'],
+      // Teardown forgets both the health streak and receipt memory for this same key.
+      ['forgetDisconnectedStreak', '(key) => { forgetDisconnectedStreak(key); forgetMcpDeliveryState(key) }'],
       // optional in the deps, so only this pin makes sure production
       // ends a torn-down key's not-connected episode (notice latch, pane evidence).
       ['forgetNotConnectedEpisode', 'forgetNotConnectedEpisode'],
@@ -527,6 +528,7 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
       cancelRestartTimer: './restart.ts',
       forgetFailures: './backoff.ts',
       forgetDisconnectedStreak: './health-check.ts',
+      forgetMcpDeliveryState: './mcp-delivery-state.ts',
       forgetNotConnectedEpisode: './session-manager.ts',
       resetAllToHealthy: './outage-state.ts',
       getOutageFlags: './outage-state.ts',

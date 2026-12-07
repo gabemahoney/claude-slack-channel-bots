@@ -4,13 +4,14 @@ import type { Client, GetResult, SendKeysParams } from 'agent-director'
 import type { AbandonResult, DeliveryQueue, QueueItem, QueueRecord, SentRecord } from './delivery-queue.ts'
 import { createQueueItemReader, isOpenItem, isQueueItemClosed, itemOpenedAt } from './delivery-queue.ts'
 import { createQueueDeliveryReceiptReader, effectiveSends, type DeliveryReceiptReader, type ReceiptObservation } from './delivery-receipt.ts'
-import { type DeliveryLifecycle, type DeliveryClock, systemDeliveryClock, NOT_NOW_RETRY_MS } from './delivery-lifecycle.ts'
+import { type DeliveryLifecycle, type DeliveryClock, type CoveredReconnectRequest, type CoveredReconnectRun, systemDeliveryClock, NOT_NOW_RETRY_MS } from './delivery-lifecycle.ts'
 import { decideEngine, decideGate, firstSendGate, recoveryEnterGate, latestDeliveryAttempt, retypeGate, selectDeliveryTarget, NO_DELIVERY_PAIR, createDeliveryReading, createDeliveryPolicyState, type DeliveryPair, type DeliveryPolicyEngine, type DeliveryPolicyKnowledge, type DeliveryReading, type DeliveryTimer } from './delivery-policy.ts'
 import { submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts, classifyAdError, isAdErrorInstance, classifyWithInvalidFlagsRecheck, type AdCall } from './ad-error-class.ts'
 import { ErrInvalidFlags, ErrSpawnNotFound, ErrSpawnNotInteractive, ErrSendKeysWhileRelayed, ErrRelayFallenBack, ErrDialogMaybeOpen, ErrPaneChanged, ErrSystemInstallDisappeared } from './agent-director-errors.ts'
 import { ENTER_DELAY_MS, RECEIPT_WAIT_MS, RETYPE_BACKOFF_MS, DELIVERY_MAX_AD_CALLS_PER_S, DELIVERY_ROW_POLL_MS } from './delivery-constants.ts'
 import { agentProfileForRow } from './agent-profiles.ts'
-import { beginRunningAgentRead, observeRunningAgentRow, forgetRunningAgent } from './running-agent.ts'
+import { beginRunningAgentRead, observeRunningAgentRow, forgetRunningAgent, runningAgentProfileOf } from './running-agent.ts'
+import { captureMcpDeliveryEpoch, noteDeliveryReceiptConfirmed } from './mcp-delivery-state.ts'
 import { personaInstanceId } from './persona-identity.ts'
 import { createCoveredDelivery, isCoveredRow, hasUnresolvedCoveredCustody, type CoveredClient } from './covered-delivery.ts'
 import type { AdInputHoldStore } from './ad-input-holds.ts'
@@ -116,6 +117,50 @@ export function createDeliveryCallBudget(now: () => number, callsPerSecond = DEL
 // a read whose key is then refused fills the window that the key waits on.
 const KEY_STEP_CALLS = 2 // revalidation get, key
 const GATE_STEP_CALLS = 3 // gate observation get, then a key step
+/** Policy permission only; operational connectivity remains the actual fact. */
+function policyMcpSatisfied(row: GetResult | undefined, connected: boolean): boolean {
+  const profile = agentProfileForRow(row?.agent)
+  if (!profile) return false
+  return profile.recoversOwnMcpSession || connected
+}
+/** The invocation's captures, including the absence of any covered work. */
+export interface McpReconnectOwnership {
+  readonly life: DeliveryLifecycle | undefined
+  readonly request: CoveredReconnectRequest | undefined
+  readonly run: CoveredReconnectRun | undefined
+}
+/** Ownership is independent of profile permission: an existing read may still
+ * have to resolve identity, but it must never adopt another invocation's work. */
+export function ownsMcpReconnect(currentLife: DeliveryLifecycle | undefined, key: string,
+  captured: McpReconnectOwnership): boolean {
+  return currentLife === captured.life && currentLife?.coveredReconnect(key) === captured.request &&
+    currentLife?.coveredReconnectRun(key) === captured.run
+}
+/** Scheduling only: a failed covered Launch must reach its existing fresh-row
+ * recovery/reconciliation path after it invalidates key-only identity. This
+ * grants no Agent-specific operation; those still require their deciding row. */
+export function mayScheduleMcpReconnect(life: DeliveryLifecycle | undefined, key: string,
+  request: CoveredReconnectRequest | undefined, run: CoveredReconnectRun | undefined): boolean {
+  // A fresh profile permits recovery only for this callback's captured work;
+  // it cannot let a stale callback dispatch or re-arm a newer continuation.
+  if (life?.coveredReconnect(key) !== request || life?.coveredReconnectRun(key) !== run) return false
+  const profile = runningAgentProfileOf(key)
+  if (profile) return profile.recoversOwnMcpSession === false
+  return !!run?.resumeAttempt && !run.exhausted && life?.active(key) === true
+}
+/** Retire only the captured MCP continuation. Input and uncertain launches keep custody. */
+export function retireProfileSkippedReconnect(life: DeliveryLifecycle | undefined, key: string,
+  request: CoveredReconnectRequest | undefined, run: CoveredReconnectRun | undefined): void {
+  if (runningAgentProfileOf(key)?.recoversOwnMcpSession === false) return
+  if (!life?.active(key) || life.coveredReconnect(key) !== request || life.coveredReconnectRun(key) !== run) return
+  life.clearDeferred(key)
+  if (!run?.resumeAttempt?.unknown && !run?.exhausted) {
+    if (run) life.finishCoveredReconnectRun(key, run)
+    // Retiring a run invokes its owner. Do not finish a newer continuation
+    // installed by that callback, even when it retained the same request.
+    if (life.coveredReconnectRun(key) === undefined && life.coveredReconnect(key) === request && request) life.finishCoveredReconnect(key, request)
+  }
+}
 /** A definite refusal of the *text* call; Enter never removes an earlier text. */
 export function deliveryTextWasRefused(error: unknown): boolean {
   if (error instanceof DeliveryBudgetWait) return true
@@ -220,7 +265,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
   interface State {
     notifiedCustody: Set<string>; queueHeld?: boolean
     queue: ReturnType<typeof createQueueSummary>; noticesInitialized: boolean
-    e: DeliveryPolicyEngine; reading: DeliveryReading; row?: GetResult; receipt?: ReceiptObservation
+    e: DeliveryPolicyEngine; reading: DeliveryReading; row?: GetResult; receipt?: ReceiptObservation; receiptConfirmation?: () => void
     reader: DeliveryReceiptReader; receiptTarget?: DeliveryPair; receiptAttempt?: number; deadlines: Partial<Record<DeliveryTimer, number>>; budget: DeliveryCallBudget
     rowAt: number; notNowStep: number; retryStep: number; appendRetryStep: number; lastSeq?: number; lastPart?: number; transcriptReference?: string
     partialReceipt?: PartialReceiptEvidence & { seq: number }; partialLaunch?: string; partialAfterAttempts: Map<number, number>
@@ -452,7 +497,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     refreshQueue(s)
     s.queue.receiptOffsets(s.receiptTarget, s.receiptAttempt ?? 0, s.reading.records.length)
     if (deps.isConnected(key) && !life.reconnectInput(key) && !life.coveredReconnect(key) && !life.coveredReconnectRun(key)) life.clearDeferred(key)
-    s.reading = { ...s.reading, gate: life.owner(key), up: deps.isUp(key) && !!deps.persona(key), latched: deps.isLatched(key), held: deps.isHeld(key) || life.inputHeld(key) || s.restarted === true, mcp: deps.isConnected(key), relaunch: s.relaunch }
+    s.reading = { ...s.reading, gate: life.owner(key), up: deps.isUp(key) && !!deps.persona(key), latched: deps.isLatched(key), held: deps.isHeld(key) || life.inputHeld(key) || s.restarted === true, mcp: policyMcpSatisfied(s.row, deps.isConnected(key)), relaunch: s.relaunch }
     const k = knowledge(key, s)
     s.snapshot = k; return k
   }
@@ -463,6 +508,12 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     if (s.pending) k.writer.item = s.pending.record.seq
     return k
   }
+  function prepareReceiptConfirmation(key: string, s: State): () => void {
+    const current = () => !stopped && !s.stopped && states.get(key) === s && life.active(key)
+    if (!current()) return () => {}
+    const epoch = captureMcpDeliveryEpoch(key)
+    return () => { if (current()) noteDeliveryReceiptConfirmed(key, epoch) }
+  }
   async function observe(key: string, s: State, head: QueueItem, part: number, force = false): Promise<boolean> {
     if (!await readRow(key, s, force) || !s.row) return false
     // A fresh capability observation dispatches before any legacy transcript
@@ -470,7 +521,11 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     if (isCoveredRow(s.row) || hasUnresolvedCoveredCustody(head)) return false
     let row = s.row
     let profile = agentProfileForRow(row.agent)
-    const readReceipt = () => s.reader.read(profile?.deliveryTranscript, row, head, part, deps.receiptReader ? deps.queue.items(key) : undefined, s.partialAfterAttempts.get(head.accepted.seq))
+    const readReceipt = () => {
+      const observation = s.reader.read(profile?.deliveryTranscript, row, head, part, deps.receiptReader ? deps.queue.items(key) : undefined, s.partialAfterAttempts.get(head.accepted.seq))
+      s.receiptConfirmation = observation.receipt ? prepareReceiptConfirmation(key, s) : undefined
+      return observation
+    }
     let receipt = readReceipt()
     // Claude's SessionStart can precede its first transcript write. AD keeps
     // that reference empty until find-missing heals it; get alone cannot.
@@ -502,7 +557,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     const records = [
       ...(receipt.receipt ? [{ kind: 'take-in', text }] : []),
     ]
-    s.reading = { row: row.state, relay: row.relay_mode === 'on', marker: row.labels?.tag_prompt === '1', mcp: deps.isConnected(key), up: deps.isUp(key), latched: deps.isLatched(key), held: deps.isHeld(key), readable: receipt.availability !== 'unreadable', receipts: receipt.receipt ? [records.length] : [], relaunch: s.relaunch, session: row.session_id, gate: life.owner(key), offset: 0, records }
+    s.reading = { row: row.state, relay: row.relay_mode === 'on', marker: row.labels?.tag_prompt === '1', mcp: policyMcpSatisfied(row, deps.isConnected(key)), up: deps.isUp(key), latched: deps.isLatched(key), held: deps.isHeld(key), readable: receipt.availability !== 'unreadable', receipts: receipt.receipt ? [records.length] : [], relaunch: s.relaunch, session: row.session_id, gate: life.owner(key), offset: 0, records }
     if (s.restarted === true) s.reading.held = true
     return true
   }
@@ -514,7 +569,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     const allowed = fresh && row && life.owner(key) === 'delivery' &&
       !s.relaunch && row.session_id === s.e.sessionSeen &&
       (s.e.phase === 'recovery-enter' ? recoveryEnterGate : firstSendGate)({ ...s.reading, row: row.state, marker: row.labels?.tag_prompt === '1',
-        relay: row.relay_mode === 'on', up: deps.isUp(key), mcp: deps.isConnected(key),
+        relay: row.relay_mode === 'on', up: deps.isUp(key), mcp: policyMcpSatisfied(row, deps.isConnected(key)),
         held: deps.isHeld(key) || life.inputHeld(key), latched: deps.isLatched(key) }, s.e)
     if (allowed) return true
     s.e.phase = 'receipt'; s.e.request = 'none'
@@ -655,8 +710,9 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
                   if (!stopped && !s.stopped && states.get(key) === s && life.active(key)) life.requestCoveredReconnect(key, identity, session)
                 },
                 readRow: async () => await readRow(key, s, true) ? s.row : undefined,
-                ready: () => !stopped && !s.stopped && life.active(key) && life.owner(key) === 'delivery' && deps.isUp(key) && !deps.isLatched(key) && !deps.isHeld(key) && !life.inputHeld(key) && deps.isConnected(key) && s.row?.labels?.tag_prompt === '1' && s.row.relay_mode === 'on' && !['ended', 'missing', 'pending'].includes(s.row.state),
+                ready: () => !stopped && !s.stopped && life.active(key) && life.owner(key) === 'delivery' && deps.isUp(key) && !deps.isLatched(key) && !deps.isHeld(key) && !life.inputHeld(key) && policyMcpSatisfied(s.row, deps.isConnected(key)) && s.row?.labels?.tag_prompt === '1' && s.row.relay_mode === 'on' && !['ended', 'missing', 'pending'].includes(s.row.state),
                 call: (verb, run) => ad(key, s, verb, run),
+                prepareReceiptConfirmation: () => prepareReceiptConfirmation(key, s),
                 delivered: () => {
                   emit({ type: 'delivered', key, seq: coveredHead.accepted.seq, part })
                   const item = deps.queue.item(key, coveredHead.accepted.seq)
@@ -722,7 +778,9 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
         if (action === 'readReceipt') {
           const receipt = s.receipt?.receipt
           if (!receipt) break
+          const confirmReceipt = s.receiptConfirmation
           queueWrite(s, { v: 1, kind: 'delivered', seq: pair[0], part, at: clock.now(), receipt: { path: receipt.path, uuid: receipt.uuid, offset: receipt.offset } }, () => {
+            confirmReceipt?.()
             const held = deps.inputHolds?.get(key)
             if (held?.kind === 'record' && held.record.delivery?.seq === pair[0] && held.record.delivery.part === part) {
               if (deps.inputHolds!.clear(key, held.record.revision).ok) life.releaseInput(key)
@@ -1001,12 +1059,15 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
   life.setRecovery(api.recoverBeforeReconnect)
   life.setReconnect(async key => {
     if (stopped || !deps.persona(key) || (deps.isConnected(key) && !life.reconnectInput(key) && !life.coveredReconnect(key) && !life.coveredReconnectRun(key))) { life.clearDeferred(key); return }
+    const request = life.coveredReconnect(key), run = life.coveredReconnectRun(key)
+    if (!mayScheduleMcpReconnect(life, key, request, run)) { retireProfileSkippedReconnect(life, key, request, run); return }
     // only the latch re-check may call
     // agent-director while latched. Keep the reconnect for after the clear,
     // and recheck after client creation awaits.
     if (deps.isLatched(key)) { life.defer(key); return }
     const client = await deps.clientFor(key)
     if (stopped || !life.active(key)) return
+    if (!mayScheduleMcpReconnect(life, key, request, run)) { retireProfileSkippedReconnect(life, key, request, run); return }
     if (deps.isLatched(key)) { life.defer(key); return }
     await deps.reconnect(key, client, () => { if (stopped || !life.active(key)) throw new Error('Delivery stopped'); budget(key)() })
   })

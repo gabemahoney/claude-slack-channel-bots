@@ -704,6 +704,7 @@ export type UnavailableRetryPendingStep =
 
 /** A retry found the persona connected, or its reconnect succeeded. */
 export const UNAVAILABLE_RETRY_STOP_RECOVERED = 'nothing left to recover'
+export const UNAVAILABLE_RETRY_STOP_PROFILE_SKIPPED = 'profile-skipped'
 
 /** The persona is at the restart cap, reached through counted launch failures. */
 export const UNAVAILABLE_RETRY_STOP_CAPPED = 'the persona is at the restart cap'
@@ -2126,6 +2127,8 @@ function againWith(reason: string | undefined): UnavailableRetryOutcome {
  */
 function answerFor(outcome: RestartRetryOutcome, blockCause: () => RetryBlockCause | undefined): UnavailableRetryOutcome {
   switch (outcome) {
+    case 'profile-skipped':
+      return stopWith(UNAVAILABLE_RETRY_STOP_PROFILE_SKIPPED)
     case 'already-connected':
     case 'reconnected':
       return stopWith(UNAVAILABLE_RETRY_STOP_RECOVERED)

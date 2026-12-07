@@ -1,4 +1,5 @@
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
+import { observeRunningAgentRow } from '../src/running-agent.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 import { IDLE_PANE } from './test-helpers/working-row-panes.ts'
 useImmediateTypingLifecycle()
@@ -2246,6 +2247,8 @@ describe('a retired key\'s old life that survived a failed kill is no persona\'s
     // The reconnect guard, every caller's: nothing typed into the old life's own row.
     expect(await reconnectMcpWithCause(old.oldKey, latchRowStateRead('waiting'))).toEqual({ outcome: 'transient' })
 
+    // A prior full-row read identified this old Claude life; the restart's status cannot.
+    observeRunningAgentRow(old.oldKey, old.row())
     // P's restart run (the restart adapter's path; a health tick's restart reaches the same work).
     rowReadsUntilSpawn(h, old.oldKey === p ? 'waiting' : UNAVAILABLE_RETRY_ROW_ABSENT)
     // The old row reads live at its first get, missing after (the sequence's step-3 get once its run listed it).

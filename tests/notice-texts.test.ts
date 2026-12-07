@@ -758,10 +758,21 @@ function notConnectedVariants(): readonly (readonly [label: string, notice: NotC
     ['blocked-on-prompt, auto-restart disabled', { reason: 'blocked-on-prompt', autoRestartDisabled: true }],
     ['auto-restart-disabled, disconnected', { reason: 'auto-restart-disabled', cause }],
     ['covered restart', { reason: 'blocked-on-prompt', autoRestartDisabled: false, covered: true }],
+    ['agent-managed', { reason: 'agent-managed' }],
+    ['agent-managed, covered', { reason: 'agent-managed', covered: true }],
   ]
 }
 
 describe('b.r6d C5/T3 covered notice identity', () => {
+  test('agent-managed body is count-free and precedes the covered shortcut', () => {
+    const text = buildNotConnectedNotice(KEY, { reason: 'agent-managed' }, PERSONA.name)
+    expect(text).toBe(":warning: *Not connected* — this persona's session is running, but its MCP connection to this server has stayed down across consecutive health checks since a delivery was confirmed. It cannot reply or use its Slack tools until it connects again. Its Agent reconnects on its next MCP call; CSCB keeps delivering queued messages without waiting for that connection.\nIf it stays disconnected, check server.log and the Bot's MCP configuration, then use CSCB's normal Bot restart procedure if needed.")
+    expect(buildNotConnectedNotice(KEY, { reason: 'agent-managed', covered: true }, PERSONA.name)).toBe(text)
+    expect(buildNotConnectedNotice(KEY, { reason: 'agent-managed' })).toBe(text)
+    expect(text.split('\n')).toHaveLength(2)
+    expect(text).not.toMatch(/tmux|\/mcp reconnect|clean_restart/)
+    assertNoLeak(text)
+  })
   test.each([buildCoveredRestartNotice, buildCoveredDeliveryBlockedNotice, buildCoveredRecoveryUnconfirmedNotice])('%s uses configured rendered identity and key-only fallback', builder => {
     const name = 'Support "primary"\nteam'
     const text = builder({ key: KEY, name })
@@ -1440,7 +1451,7 @@ describe('the notice catalogue is complete (to, and every named Slack notice)', 
     const variantsOf = (...builders: string[]) => NOTICE_CATALOGUE.filter((e) => builders.includes(e.builder)).map((e) => e.variant)
     expect(variantsOf('ONSET_TEMPLATES')).toEqual(expect.arrayContaining(OUTAGE_CLASS_ORDER.map((outage) => `${outage} onset`)))
     expect(variantsOf(buildNotConnectedNotice.name)).toEqual(notConnectedVariants().map(([label]) => label))
-    expect(new Set(notConnectedVariants().map(([, notice]) => notice.reason))).toEqual(new Set(['blocked-on-prompt', 'auto-restart-disabled']))
+    expect(new Set(notConnectedVariants().map(([, notice]) => notice.reason))).toEqual(new Set(['blocked-on-prompt', 'auto-restart-disabled', 'agent-managed']))
     expect(variantsOf(buildDeliveryStuckNotice.name)).toEqual([...DELIVERY_STUCK_REASONS, ...DELIVERY_STUCK_REASONS.map(reason => `${reason} with partial receipt`)])
     expect(variantsOf(buildMessageNotTakenInNotice.name)).toEqual(['unconfirmed first retype', 'unconfirmed first retype with partial receipt'])
     expect(variantsOf(buildMessagesWaitingNotice.name)).toEqual([...MESSAGES_WAITING_STATES])
@@ -2200,7 +2211,7 @@ describe('a Slack notice that names a command or "Operator actions" carries the 
         (builder) => !builders.has(builder),
       ),
     ).toEqual([])
-    expect(naming.filter(([, e]) => e.builder === buildNotConnectedNotice.name)).toHaveLength(notConnectedVariants().filter(([, notice]) => !notice.covered).length)
+    expect(naming.filter(([, e]) => e.builder === buildNotConnectedNotice.name)).toHaveLength(notConnectedVariants().filter(([, notice]) => !notice.covered && notice.reason !== 'agent-managed').length)
     const commandFree = [runPersonaStorageCheck.name, runJsonlPersistenceSafeguard.name, ...JSONL_DIAGNOSIS_BUILDERS]
     expect([...builders].filter((builder) => commandFree.includes(builder))).toEqual([])
   })

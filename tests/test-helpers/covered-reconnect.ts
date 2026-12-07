@@ -8,9 +8,11 @@ import type { GetResult } from 'agent-director'
 import type { DeliveryLifecycle } from '../../src/delivery-lifecycle.ts'
 import type { Persona, PersonaConfig } from '../../src/config.ts'
 import { AGENT_DIRECTOR_DEAD_STATES } from '../../src/liveness-reading.ts'
-import { coveredPauseStepOf, coveredResumeStepOf, isNoTranscriptResumeError, OWN_ROW_READ_ROW, type ReconnectResult } from '../../src/session-manager.ts'
+import { coveredPauseStepOf, coveredResumeStepOf, isLiveRowSequenceRunning, isNoTranscriptResumeError, OWN_ROW_READ_ROW, type ReconnectResult } from '../../src/session-manager.ts'
 import { personaInstanceId } from '../../src/persona-identity.ts'
-import { supportedRowAgentOf, type SupportedAgent } from '../../src/agent-profiles.ts'
+import { agentProfileForRow, supportedRowAgentOf, type SupportedAgent } from '../../src/agent-profiles.ts'
+import { mayScheduleMcpReconnect, ownsMcpReconnect, retireProfileSkippedReconnect } from '../../src/delivery-engine.ts'
+import { observeRunningAgentRow } from '../../src/running-agent.ts'
 import { getSessionByPersona } from '../../src/registry.ts'
 import { makeStubClient } from './agent-director-stub.ts'
 import { balancedAfter, stripComments } from './source-audit.ts'
@@ -27,14 +29,31 @@ export async function runEnabledReconnectBranch(options: {
 }) {
   const { createCoveredReconnect, COVERED_RESUME_REPLACEMENT, COVERED_RESUME_RESUMED } = await import('../../src/covered-delivery.ts')
   const source = stripComments(readFileSync(new URL('../../src/session-manager.ts', import.meta.url), 'utf8'))
-  const start = source.indexOf('if (isCoveredRow(row))', source.indexOf('export async function reconnectMcpWithCause'))
+  const entry = source.indexOf('export async function reconnectMcpWithCause')
+  const start = source.indexOf('if (isCoveredRow(row))', entry)
   if (start < 0) throw new Error('session-manager covered reconnect branch absent')
   const [open, close] = balancedAfter(source, start, '{', '}')
   const { key, row, life, client } = options
+  // Execute the real enclosing ownership closures in the same scope as the
+  // branch: its synchronous beginCoveredReconnect updates ownedRun there.
+  // Passing a separate always-ready callback would miss revocation on awaits.
+  const ownershipAt = source.indexOf('const { life, request: routeRequest, run: pendingRun } = captured', entry)
+  const ownershipEnd = source.indexOf('if (!ownsReconnect()) return stale()', ownershipAt)
+  if (ownershipAt < entry || ownershipEnd < ownershipAt || ownershipEnd > start) throw new Error('reconnect ownership declarations absent')
+  const closure = (name: string) => {
+    const at = source.indexOf(`const ${name} =`, entry)
+    if (at < entry || at > start) throw new Error(`reconnect ${name} closure absent`)
+    const [, end] = balancedAfter(source, at, '{', '}')
+    return source.slice(at, end + 1)
+  }
+  observeRunningAgentRow(key, row)
   const deps = {
-    key, row, life, routeRequest: undefined, coveredReconnectRefusals: undefined, outageClientFor: () => client, reconnectCovered: createCoveredReconnect(), getSessionByPersona, _now: Date.now, isNoTranscriptResumeError,
+    captured: { life, request: life.coveredReconnect(key), run: life.coveredReconnectRun(key) },
+    deliveryLifecycle: life, ownsMcpReconnect, mayScheduleMcpReconnect, isLiveRowSequenceRunning,
+    agentProfileForRow, retireProfileSkippedReconnect,
+    key, row, coveredReconnectRefusals: undefined, outageClientFor: () => client, reconnectCovered: createCoveredReconnect(), getSessionByPersona, _now: Date.now, isNoTranscriptResumeError,
     clearInput: () => life.clearReconnectInput(key),
-    defer: () => { life.defer(key); return { outcome: 'transient' } },
+    heldInputAnswer: () => undefined,
     personaEligibleNow: () => true,
     personaLatchedNow: () => false, hasOpenKillFailureAlert: () => false, isOwnRowOldLifeHeld: () => false,
     heldGateReadingOf: () => undefined, waitsOnKillFailedHold: () => false,
@@ -42,6 +61,7 @@ export async function runEnabledReconnectBranch(options: {
     readPersonaOwnRow: async () => {
       const fresh = await options.readRow()
       if (!fresh) return { kind: 'unreadable' }
+      observeRunningAgentRow(key, fresh)
       life.observeRow(key, fresh)
       return { kind: OWN_ROW_READ_ROW, row: fresh }
     },
@@ -60,7 +80,8 @@ export async function runEnabledReconnectBranch(options: {
     console: { error: (line: string) => options.log.push(line) },
     describeAdFailureForLog: (error: unknown) => String(error),
   }
-  const body = new Bun.Transpiler({ loader: 'ts' }).transformSync('async function executeBranch() {' + source.slice(open + 1, close) + '}')
+  const body = new Bun.Transpiler({ loader: 'ts' }).transformSync('async function executeBranch() {\n' +
+    source.slice(ownershipAt, ownershipEnd) + closure('skipProfile') + '\n' + closure('defer') + '\n' + source.slice(open + 1, close) + '}')
   const execute = new Function(...Object.keys(deps), body + '\nreturn executeBranch()')
   return await execute(...Object.values(deps)) as ReconnectResult
 }

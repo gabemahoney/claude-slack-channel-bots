@@ -143,6 +143,43 @@ const SERVER_PATH = join(SRC_DIR, 'server.ts')
 /** server.ts with every comment removed (see stripComments). */
 const SERVER_CODE = stripComments(readFileSync(SERVER_PATH, 'utf-8'))
 
+describe('MCP receipt memory production ownership', () => {
+  test('health reads the real receipt/profile owners; restart uses that same profile and cause dispatch', () => {
+    const health = onlyCallProps('initHealthCheck')
+    expect(health.get('runningAgentProfile')).toBe('runningAgentProfileOf')
+    expect(health.get('hasDeliveryReceiptSinceMcpConnected')).toBe('hasDeliveryReceiptSinceMcpConnected')
+    expect(onlyCallProps('initRestart').get('runningAgentProfile')).toBe('runningAgentProfileOf')
+    expect(health.get('notifyNotConnected')).toBe("(key, cause) => cause === 'agent-managed' ? notifyAgentManagedNotConnected(key) : notifyDisconnectedWithAutoRestartDisabled(key)")
+    expect(health.get('endNotConnectedEpisode')).toBe('forgetNotConnectedEpisode')
+  })
+
+  test('actual teardown forgets receipt memory and shutdown invalidates it after cancellation begins, before waiting', () => {
+    const forget = onlyCallProps('createPersonaLifecycle').get('forgetDisconnectedStreak')!
+    expect(splitTopLevel(onlyCallArguments(forget, 'forgetDisconnectedStreak'))).toEqual(['key'])
+    expect(splitTopLevel(onlyCallArguments(forget, 'forgetMcpDeliveryState'))).toEqual(['key'])
+    expect(callsOf('forgetMcpDeliveryState')).toHaveLength(1)
+    const shutdown = SERVER_CODE.slice(...shutdownBody(SERVER_CODE))
+    const clear = shutdown.indexOf('clearMcpDeliveryState()')
+    expect(clear).toBeGreaterThan(shutdown.indexOf('const deliveryStopping = deliveryEngines?.stop()'))
+    expect(clear).toBeLessThan(shutdown.indexOf('await deliveryStopping'))
+    expect(clear).toBeLessThan(shutdown.indexOf('clearNotConnectedEpisodes()'))
+    expect(callsOf('clearMcpDeliveryState')).toHaveLength(1)
+  })
+
+  test('connect/reset writers exist only in server admission and lifetime wiring; only the engine confirms', () => {
+    const owners: Record<string, string[]> = {
+      noteMcpConnected: [], forgetMcpDeliveryState: [], clearMcpDeliveryState: [], noteDeliveryReceiptConfirmed: [],
+    }
+    for (const file of readdirSync(SRC_DIR).filter(name => name.endsWith('.ts') && name !== 'mcp-delivery-state.ts')) {
+      const code = stripComments(readFileSync(join(SRC_DIR, file), 'utf8'))
+      for (const name of Object.keys(owners)) {
+        for (const _ of indicesOf(new RegExp(`\\b${name}\\s*\\(`, 'g'), code)) owners[name]!.push(file)
+      }
+    }
+    expect(owners).toEqual({ noteMcpConnected: ['server.ts'], forgetMcpDeliveryState: ['server.ts'], clearMcpDeliveryState: ['server.ts'], noteDeliveryReceiptConfirmed: ['delivery-engine.ts'] })
+  })
+})
+
 test.each(['Codex only', 'mixed', 'all refused', 'Claude default'] as const)('actual startup cleanup selection: %s keeps only supported requesting profile targets', kind => {
   const dir = mkdtempSync(join(tmpdir(), 'startup-cleanup-'))
   try {
@@ -2591,15 +2628,68 @@ describe('main() builds the one live-row sequence registry and installs it befor
     // deferral or allowing delivery keys, without replacing the restart gate.
     expect(importSource(SERVER_CODE, SEQUENCE_RUNNING)).toBe('./session-manager.ts')
     const calls = callsOf(SEQUENCE_RUNNING)
-    expect(calls).toHaveLength(4)
+    expect(calls).toHaveLength(3)
     expect(withinCall(calls, onlyCallOf('initRestart'))).toBe(0)
     const [start, end] = exportedFunctionBody('_buildReconnectSessionAdapter')
-    expect(calls.filter(at => at > start && at < end)).toHaveLength(3)
+    expect(calls.filter(at => at > start && at < end)).toHaveLength(2)
+    const adapter = SERVER_CODE.slice(start, end)
+    // Four MCP deferral paths share a per-invocation closure. Its captures
+    // precede run's awaits: reading the current request/run inside the helper
+    // would let an old completion move a newer continuation's deadline.
+    const invocations = indicesOf(/\breturn async key =>/g, adapter)
+    expect(invocations).toHaveLength(1)
+    const invocation = adapter.slice(...balancedAfter(adapter, invocations[0]!, '{', '}'))
+    const captures = 'const life = getDeliveryLifecycle(), request = life?.coveredReconnect(key), runBefore = life?.coveredReconnectRun(key)'
+    expect(invocation.trim().startsWith(captures)).toBe(true)
+    expect(invocation.replace(/\s+/g, ' ')).toContain(`${captures} const ownership = { life, request, run: runBefore }`)
+    const helperDecls = indicesOf(/\bconst deferMcpReconnect\s*=/g, adapter)
+    expect(helperDecls).toHaveLength(1)
+    expect(helperDecls[0]).toBeGreaterThan(invocations[0]!)
+    expect(invocation).toContain('const deferMcpReconnect = (): void => {')
+    const helper = adapter.slice(...balancedAfter(adapter, helperDecls[0]!, '{', '}'))
+    expect(helper.replace(/\s+/g, ' ').trim()).toBe(
+      `if (life !== getDeliveryLifecycle()) return if (mayScheduleMcpReconnect(life, key, request, runBefore) && !${SEQUENCE_RUNNING}(key)) life?.defer(key)`,
+    )
+    expect(adapter).toContain('const run = async (key: string, deferMcpReconnect: () => void, ownership: McpReconnectOwnership)')
+    expect(onlyCallArguments(adapter, 'run').trim()).toBe('key, deferMcpReconnect, ownership')
+    expect(invocation.indexOf('const result = await run(')).toBeGreaterThan(invocation.indexOf('const deferMcpReconnect'))
+    // Both the inner operation and its callee retain the original capture.
+    // Each awaited boundary checks it before dispatch or outer deferral.
+    const runBody = adapter.slice(...balancedAfter(adapter, adapter.indexOf('const run = async'), '{', '}'))
+    const runCode = runBody.replace(/\s+/g, ' ')
+    expect(runCode).toContain('const life = ownership.life const ownsReconnect = () => ownsMcpReconnect(getDeliveryLifecycle(), key, ownership)')
+    expect(runCode).toContain("if (!ownsReconnect()) return 'transient' if (stopExpiredCoveredReconnect(key))")
+    expect(runCode).toContain("const upgrade = await inspectPersonaUpgrade(key, getPersona?.(key) ?? appliedPersona(key)) if (!ownsReconnect()) return 'transient'")
+    expect(runCode).toContain("if (life && !await life.recoverBeforeReconnect(key)) { deferMcpReconnect(); return 'transient' } if (!ownsReconnect()) return 'transient'")
+    const statusAt = runBody.indexOf('const st = await withOutageDetection(')
+    const statusGuard = runBody.indexOf("if (!ownsReconnect()) return 'transient'", statusAt)
+    expect(statusAt).toBeGreaterThan(0)
+    expect(statusGuard).toBeGreaterThan(statusAt)
+    expect(statusGuard).toBeLessThan(runBody.indexOf('const latchedNow'))
+    expect(runCode).toContain('promptRowReconnectVerdict(key, state, latchedNow, options.noNotice, ownership)')
+    expect(runCode).toContain("if (!ownsReconnect()) return 'transient' const result = await reconnectMcpWithCause(key, latchRowStateRead(state), undefined, { ownership })")
+    expect(onlyCallArguments(runBody, 'reconnectMcpWithCause').trim()).toBe('key, latchRowStateRead(state), undefined, { ownership }')
+    expect(invocation.replace(/\s+/g, ' ')).toContain("const result = await run(key, deferMcpReconnect, ownership) if (!ownsMcpReconnect(getDeliveryLifecycle(), key, ownership)) return result === 'retry-disabled' ? 'transient' : result")
+    const defers = callsOf('deferMcpReconnect')
+    expect(defers).toHaveLength(4)
+    expect(defers.every(at => at > start && at < end)).toBe(true)
+    for (const branch of [
+      /if\s*\(upgrade !== 'current'\)/g,
+      /if\s*\(life\?\.owner\(key\) !== undefined && life\.owner\(key\) !== 'free'\)/g,
+      /if\s*\(life && !await life\.recoverBeforeReconnect\(key\)\)/g,
+      /else if\s*\(mayScheduleMcpReconnect\(life, key, request, runBefore\)\)/g,
+    ]) {
+      const branches = indicesOf(branch, adapter)
+      expect(branches).toHaveLength(1)
+      const body = adapter.slice(...balancedAfter(adapter, branches[0]!, '{', '}'))
+      expect(indicesOf(/\bdeferMcpReconnect\(\)/g, body)).toHaveLength(1)
+    }
+    expect(adapter).toContain(`if (!${SEQUENCE_RUNNING}(key) && !life?.deferred(key)) life?.defer(key)`)
     expect(withinCall(calls, onlyCallOf('createDeliveryEngines'))).toBe(1)
     expect(onlyCallProps('createDeliveryEngines').get('isHeld')).toMatch(new RegExp(`\\|\\| ${SEQUENCE_RUNNING}\\(key\\)$`))
     for (const at of calls) expect(callArguments(SERVER_CODE, at).trim()).toBe('key')
-    // One import, four calls and the restart dependency's member name.
-    expect(indicesOf(new RegExp(`\\b${SEQUENCE_RUNNING}\\b`, 'g'), SERVER_CODE)).toHaveLength(6)
+    // One import, three calls and the restart dependency's member name.
+    expect(indicesOf(new RegExp(`\\b${SEQUENCE_RUNNING}\\b`, 'g'), SERVER_CODE)).toHaveLength(5)
   })
 
   test('shutdown() closes the registry exactly once, through its holder, after the shutting-down flag, before the retry controller closes, before it first yields and before closeClient(); nothing else closes or stops every sequence', () => {
@@ -5448,8 +5538,16 @@ describe('server.ts refuses service to a persona that is not up', () => {
     expect(code).toContain("const realCwd = resolveRealPath(identity.kind === 'header' ? persona.working_directory : identity.rootsPath)")
     expect(splitTopLevel(onlyCallArguments(code, 'registerSession'))).toEqual(['realCwd', 'persona.key', 'pendingId', 'undefined', 'incarnation'])
     expect(splitTopLevel(onlyCallArguments(code, 'forgetNotConnectedEpisode'))).toEqual(['persona.key'])
+    expect(splitTopLevel(onlyCallArguments(code, 'noteMcpConnected'))).toEqual(['persona.key'])
+    expect(callsOf('noteMcpConnected')).toHaveLength(1)
     expect(splitTopLevel(onlyCallArguments(code, 'registerMcpSessionId'))).toEqual(['pendingId', 'persona.key'])
     expect(code.indexOf('registerSession(')).toBeLessThan(code.indexOf('forgetNotConnectedEpisode('))
+    expect(code.indexOf('registerSession(')).toBeLessThan(code.indexOf('noteMcpConnected('))
+    expect(code.indexOf('noteMcpConnected(')).toBeLessThan(code.indexOf('registerMcpSessionId('))
+    // Common admitted tail, including replacement: no conditional or await
+    // can reset before promotion, or omit only the header/roots variant.
+    const statements = sessionFunction('handleInitialized').body!.statements.map(node => node.getText())
+    expect(statements).toContain('noteMcpConnected(persona.key)')
     expect(code.indexOf('forgetNotConnectedEpisode(')).toBeLessThan(code.indexOf('registerMcpSessionId('))
     expect(code).toContain('const existingSession = getSessionByPersona(persona.key)')
     expect(code.indexOf('if (existingSession)')).toBeGreaterThan(code.indexOf('registerMcpSessionId('))
@@ -5497,9 +5595,9 @@ describe('server.ts refuses service to a persona that is not up', () => {
     expect(block).not.toMatch(HAND_ROLLED_CLOSE)
     expect(block.trim()).toMatch(/\breturn\s*;?$/)
     // Nothing in the refusal registers the session.
-    expect(block).not.toMatch(/\bregisterSession\s*\(|\bregisterMcpSessionId\s*\(/)
+    expect(block).not.toMatch(/\bregisterSession\s*\(|\bregisterMcpSessionId\s*\(|\bnoteMcpConnected\s*\(/)
     // Only after the guard is the session promoted and mapped (the admitted persona).
-    for (const call of ['registerSession', 'registerMcpSessionId']) {
+    for (const call of ['registerSession', 'registerMcpSessionId', 'noteMcpConnected']) {
       const at = indicesOf(new RegExp(`\\b${call}\\s*\\(`, 'g'), code)
       expect(at).toHaveLength(1)
       expect(at[0]!).toBeGreaterThan(blockEnd)
@@ -5588,6 +5686,8 @@ describe('server.ts refuses service to a persona that is not up', () => {
     expect(closeCallsIn(block)).toEqual([['pendingId', 'pendingEntry.transport', 'pendingSessionCloseDeps']])
     expect(block.trim()).toMatch(/\breturn\s*;?$/)
     expect(code.indexOf('registerSession(realCwd, persona.key, pendingId, undefined, incarnation)')).toBeGreaterThan(guard)
+    expect(code.indexOf('noteMcpConnected(')).toBeGreaterThan(guardEnd)
+    expect(block).not.toContain('noteMcpConnected(')
     const promotion = code.slice(samePending, guard) + code.slice(guardEnd + 1, code.indexOf('registerMcpSessionId('))
     expect(promotion).not.toMatch(/\bawait\b|\bstartingLives\s*=/)
   })

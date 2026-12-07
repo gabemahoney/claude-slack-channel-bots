@@ -1,3 +1,7 @@
+import { CLAUDE_PROFILE, CODEX_PROFILE } from '../src/agent-profiles.ts'
+import { _resetRunningAgents, observeRunningAgentRow } from '../src/running-agent.ts'
+import { personaInstanceId } from '../src/persona-identity.ts'
+import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
 import { supportedPersonaFor } from './test-helpers/persona-config.ts'
 /** fault-route admission, startup capture and real SDK disconnect. */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
@@ -192,7 +196,10 @@ describe('production startup gate and transport lifecycle', () => {
     expect(await body(response)).toEqual({ error: 'Forbidden' })
     expect(logs).toEqual([TEST_MCP_DROP_START_LINE])
   })
-  test('SDK DELETE removes only the selected session and schedules its normal recovery once', async () => {
+  test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent, undefined])('SDK DELETE closes only the selected connection; Running Agent %p selects recovery', async runningAgent => {
+    _resetRunningAgents()
+    config.personas[0]!.agent = CODEX_PROFILE.agent
+    observeRunningAgentRow(config.personas[0]!.key, cannedGetResult({ instance_id: personaInstanceId(config.personas[0]!.key), agent: runningAgent as never }))
     const restarts: Array<[string, string]> = []
     const recover = _buildRestartDisconnectedPersona({
       getPersona: key => supportedPersonaFor(config, key),
@@ -251,12 +258,13 @@ describe('production startup gate and transport lifecycle', () => {
     expect(getSessionByPersona(config.personas[0]!.key)).toBeUndefined()
     expect(other!.entry.connected).toBe(true)
     expect(getSessionByPersona(config.personas[1]!.key)).toBe(other!.entry)
-    expect(restarts).toEqual([[config.personas[0]!.key, config.personas[0]!.working_directory]])
+    expect(restarts).toEqual(runningAgent === CLAUDE_PROFILE.agent ? [[config.personas[0]!.key, config.personas[0]!.working_directory]] : [])
     const stale = await http.fetch(new Request('http://127.0.0.1/mcp', { method: 'DELETE', headers: { 'mcp-session-id': target!.pendingId } }))
     expect(stale.status).toBe(404)
     await body(stale)
     expect((await http.fetch(request())).status).toBe(200)
-    expect(restarts).toHaveLength(1)
+    expect(restarts).toHaveLength(runningAgent === CLAUDE_PROFILE.agent ? 1 : 0)
+    _resetRunningAgents()
   })
 })
 

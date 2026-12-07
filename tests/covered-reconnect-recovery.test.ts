@@ -1,3 +1,4 @@
+import { observeRunningAgentRow } from '../src/running-agent.ts'
 /** Production engine + server adapter, retained journals and authoritative AD facts. */
 import type { Client, SendKeysParams } from 'agent-director'
 import { describe, expect, test } from 'bun:test'
@@ -18,6 +19,10 @@ import { cannedBusyResult, cannedDeliveryLookup, cannedSpawnResult, cannedStatus
 import { CI_AD_RUNTIME_VERSION, COVERED_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { makeTransport, makeSessionServer } from './test-helpers/persona-routing-harness.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
+import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
+import { errTmuxCaptureFailed } from './test-helpers/agent-director-stub.ts'
+import { PROBE_PANE_READ_LINES } from '../src/pane-read.ts'
+import { carriedDeadEvidenceOf } from '../src/session-manager.ts'
 
 describe('b.1w4 reconnect regression', () => {
   test.each(['restart-required', 'stale conversation', 'exhausted resume'] as const)('A: retryDisabled from %s is never answered or counted as retrying and promises no timer', async reason => {
@@ -104,6 +109,23 @@ describe('b.1w4 reconnect regression', () => {
     }
   })
 
+  test.each(['wait result', 'waiting ladder', 'working ladder', 'launchSession waiting', 'launchSession working'] as const)('profile-skipped propagates through %s without success, notices or timers', async entry => {
+    const h = makeRecoveryHarness({ personas: [{}], harnessNow: true })
+    const key = h.keys[0]!, life = createDeliveryLifecycle({ clock: h.clock })
+    const row = personaRow(h, key, { state: entry.endsWith('working') || entry === 'working ladder' ? 'working' : 'waiting', agent: CODEX_PROFILE.agent })
+    h.script({ spawnFn: () => { throw errInstanceIdCollision() }, getResult: row, statusResult: cannedStatusResult({ state: row.state }) })
+    _setDeliveryLifecycle(life); setDeliveryPersonaLookup(k => personaOf(h, k), () => h.config)
+    try {
+      if (entry === 'wait result') expect((await h.drive(waitForWaitingAndReconnectWithCause(key, h.config))).outcome).toBe('profile-skipped')
+      else if (entry.startsWith('launchSession')) expect(await h.drive(launchSession(key, h.config))).toBe('skipped')
+      else expect(await h.drive(h.launch(key))).toEqual({ key, action: 'profile-skipped' })
+      expect([h.stub.calls.pauseCalls, h.stub.calls.resumeCalls, h.stub.calls.killCalls, h.stub.calls.sendKeysCalls, h.stub.calls.readPaneCalls, h.notices]).toEqual([[], [], [], [], [], []])
+      expect([getFailureCount(key), h.controller.isArmed(key), life.deferred(key)]).toEqual([0, false, undefined])
+      expect(h.errors.some(line => line.includes('the per-persona deferred-reconnect timer owns its retry'))).toBe(false)
+      assertNoLeak(h.captured())
+    } finally { await life.stop(); _setDeliveryLifecycle(undefined); setDeliveryPersonaLookup(() => undefined); h.cleanup() }
+  })
+
   test('B: exit_uncertain follows the known-cause row reread without a raw covered-reconnect error log', async () => {
     const h = makeRecoveryHarness({ personas: [{}], harnessNow: true })
     const key = h.keys[0]!
@@ -129,6 +151,238 @@ describe('b.1w4 reconnect regression', () => {
     } finally {
       await life.stop(); _setDeliveryLifecycle(undefined); setDeliveryPersonaLookup(() => undefined)
       clearNotConnectedEpisodes(); h.cleanup()
+    }
+  })
+})
+
+describe('reconnect adapter captured deferral ownership', () => {
+  test.each([false, true].flatMap(captured => [false, true].map(recoveryResult => [captured, recoveryResult] as const)))('an invocation with prior covered work=%p preserves a newer run deadline across recovery=%p', async (captured, recoveryResult) => {
+    const h = makeRecoveryHarness({ personas: [{ agent: 'codex' }], harnessNow: true })
+    const key = h.keys[0]!, life = createDeliveryLifecycle({ clock: h.clock })
+    const row = personaRow(h, key, { state: 'waiting', agent: 'claude', busy_send: 'covered' })
+    const entered = Promise.withResolvers<void>(), recovered = Promise.withResolvers<boolean>()
+    h.script({ getFn: () => row })
+    _setDeliveryLifecycle(life)
+    setDeliveryPersonaLookup(k => personaOf(h, k), () => h.config)
+    if (captured) {
+      life.requestCoveredReconnect(key, 'old-route', row.session_id)
+      life.beginCoveredReconnect(key, row.session_id)
+    }
+    let recoveryCalls = 0
+    life.setRecovery(async () => { if (++recoveryCalls === 1) { entered.resolve(); return recovered.promise }; return false })
+    const work = _buildReconnectSessionAdapter(undefined, k => h.latch.isLatched(k), k => personaOf(h, k))(key)
+    try {
+      await entered.promise
+      const oldRun = life.coveredReconnectRun(key)
+      if (oldRun) life.finishCoveredReconnectRun(key, oldRun)
+      life.requestCoveredReconnect(key, 'new-route', row.session_id)
+      const request = life.coveredReconnect(key)!, run = life.beginCoveredReconnect(key, row.session_id)!
+      run.retryDelayMs = 60_000
+      life.defer(key)
+      const dueAt = h.clock.now() + run.retryDelayMs
+      // Finish the older await partway through the new run's selected delay.
+      // Its transient result must not restart that delay from this time.
+      await h.clock.advance(run.retryDelayMs / 3)
+      recovered.resolve(recoveryResult)
+      expect(await work).toBe('transient')
+      expect(life.coveredReconnect(key)).toBe(request)
+      expect(life.coveredReconnectRun(key)).toBe(run)
+      await h.clock.advanceTo(dueAt - 1)
+      expect(life.deferred(key)).toEqual({ due: false })
+      await h.clock.advance(1)
+      expect(life.deferred(key)).toEqual({ due: true })
+      expect(life.coveredReconnect(key)).toBe(request)
+      expect(life.coveredReconnectRun(key)).toBe(run)
+      expect(h.stub.calls.getCalls).toEqual([{ instance_id: row.instance_id }])
+      expect([h.stub.calls.statusCalls, h.stub.calls.sendKeysCalls, h.stub.calls.pauseCalls,
+        h.stub.calls.resumeCalls, h.stub.calls.spawnCalls, h.stub.calls.killCalls]).toEqual([[], [], [], [], [], []])
+      expect(h.notices).toEqual([])
+    } finally {
+      recovered.resolve(false)
+      await work
+      await life.stop()
+      _setDeliveryLifecycle(undefined)
+      setDeliveryPersonaLookup(() => undefined)
+      try { assertNoLeak(h.captured()) } finally { h.cleanup() }
+    }
+  })
+
+  test.each([false, true])('a replacement lifecycle keeps its deadline when old recovery resolves %p', async recoveryResult => {
+    const h = makeRecoveryHarness({ personas: [{ agent: 'codex' }], harnessNow: true })
+    const key = h.keys[0]!, oldLife = createDeliveryLifecycle({ clock: h.clock }), newer = createDeliveryLifecycle({ clock: h.clock })
+    const row = personaRow(h, key, { state: 'waiting', agent: 'claude', busy_send: 'covered' })
+    const entered = Promise.withResolvers<void>(), recovered = Promise.withResolvers<boolean>()
+    h.script({ getFn: () => row, statusFn: () => cannedStatusResult({ state: 'waiting' }) })
+    _setDeliveryLifecycle(oldLife)
+    setDeliveryPersonaLookup(k => personaOf(h, k), () => h.config)
+    oldLife.setRecovery(async () => { entered.resolve(); return recovered.promise })
+    const work = _buildReconnectSessionAdapter(undefined, k => h.latch.isLatched(k), k => personaOf(h, k))(key)
+    try {
+      await entered.promise
+      _setDeliveryLifecycle(newer)
+      newer.setRecovery(async () => false)
+      newer.requestCoveredReconnect(key, 'new-route', row.session_id)
+      const request = newer.coveredReconnect(key)!, run = newer.beginCoveredReconnect(key, row.session_id)!
+      run.retryDelayMs = 60_000
+      newer.defer(key)
+      const dueAt = h.clock.now() + run.retryDelayMs
+      await h.clock.advance(run.retryDelayMs / 3)
+      recovered.resolve(recoveryResult)
+      expect(await work).toBe('transient')
+      expect(newer.coveredReconnect(key)).toBe(request)
+      expect(newer.coveredReconnectRun(key)).toBe(run)
+      await h.clock.advanceTo(dueAt - 1)
+      expect(newer.deferred(key)).toEqual({ due: false })
+      await h.clock.advance(1)
+      expect(newer.deferred(key)).toEqual({ due: true })
+      expect(newer.coveredReconnect(key)).toBe(request)
+      expect(newer.coveredReconnectRun(key)).toBe(run)
+      expect(h.stub.calls.getCalls).toEqual([{ instance_id: row.instance_id }])
+      expect([h.stub.calls.statusCalls, h.stub.calls.sendKeysCalls, h.stub.calls.pauseCalls,
+        h.stub.calls.resumeCalls, h.stub.calls.spawnCalls, h.stub.calls.killCalls]).toEqual([[], [], [], [], [], []])
+      expect(h.notices).toEqual([])
+    } finally {
+      recovered.resolve(false)
+      await work
+      await oldLife.stop(); await newer.stop()
+      _setDeliveryLifecycle(undefined)
+      setDeliveryPersonaLookup(() => undefined)
+      try { assertNoLeak(h.captured()) } finally { h.cleanup() }
+    }
+  })
+
+  test.each([false, true])('unchanged ordinary recovery still defers when recovery resolves %p', async recoveryResult => {
+    const h = makeRecoveryHarness({ personas: [{ agent: 'codex' }], harnessNow: true })
+    const key = h.keys[0]!, life = createDeliveryLifecycle({ clock: h.clock })
+    const row = personaRow(h, key, { state: 'waiting', agent: 'claude', busy_send: 'covered' })
+    h.script({ getFn: () => row, statusFn: () => cannedStatusResult({ state: 'waiting' }) })
+    _setDeliveryLifecycle(life)
+    setDeliveryPersonaLookup(k => personaOf(h, k), () => h.config)
+    let recoveryCalls = 0
+    life.setRecovery(async () => ++recoveryCalls === 1 ? recoveryResult : false)
+    try {
+      expect(await _buildReconnectSessionAdapter(undefined, k => h.latch.isLatched(k), k => personaOf(h, k))(key)).toBe('transient')
+      expect(life.coveredReconnect(key)).toBeUndefined()
+      expect(life.coveredReconnectRun(key)).toBeUndefined()
+      expect(life.deferred(key)).toEqual({ due: false })
+      await h.clock.advance(NOT_NOW_RETRY_MS[0] - 1)
+      expect(life.deferred(key)).toEqual({ due: false })
+      await h.clock.advance(1)
+      expect(life.deferred(key)).toEqual({ due: true })
+      expect(recoveryCalls).toBe(recoveryResult ? 2 : 1)
+      expect(h.stub.calls.getCalls).toEqual([{ instance_id: row.instance_id }])
+      expect(h.stub.calls.statusCalls).toEqual(recoveryResult ? [{ instance_id: row.instance_id }] : [])
+      expect([h.stub.calls.sendKeysCalls, h.stub.calls.pauseCalls, h.stub.calls.resumeCalls,
+        h.stub.calls.spawnCalls, h.stub.calls.killCalls, h.notices]).toEqual([[], [], [], [], [], []])
+    } finally {
+      await life.stop()
+      _setDeliveryLifecycle(undefined)
+      setDeliveryPersonaLookup(() => undefined)
+      try { assertNoLeak(h.captured()) } finally { h.cleanup() }
+    }
+  })
+})
+
+describe('reconnect await-boundary ownership', () => {
+  test.each((['adapter-status', 'prompt-pane', 'prompt-pane-gone', 'direct-row', 'wait-status'] as const)
+    .flatMap(boundary => (['newer work', 'replacement lifecycle', 'unchanged work'] as const)
+      .map(change => [boundary, change] as const)))('%s: %s retains exact custody and its deadline', async (boundary, change) => {
+    const h = makeRecoveryHarness({ personas: [{ agent: 'codex' }], harnessNow: true })
+    const key = h.keys[0]!, oldLife = createDeliveryLifecycle({ clock: h.clock })
+    const current = change === 'replacement lifecycle' ? createDeliveryLifecycle({ clock: h.clock }) : oldLife
+    const unchanged = change === 'unchanged work'
+    const prompt = boundary === 'adapter-status' || boundary.startsWith('prompt-pane')
+    const row = personaRow(h, key, { state: prompt ? 'ask_user' : 'waiting', agent: 'claude', busy_send: 'covered' })
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    let held = false, recoveryCalls = 0
+    const barrier = async () => {
+      if (held) return
+      held = true
+      entered.resolve()
+      await release.promise
+    }
+    h.script({
+      getResult: row,
+      statusResult: cannedStatusResult({ state: row.state }),
+      readPaneFn: async () => {
+        if (boundary.startsWith('prompt-pane')) await barrier()
+        // Only AD's outcome matters; CSCB never interprets this pane text.
+        if (boundary === 'prompt-pane-gone') throw errTmuxCaptureFailed()
+        return cannedReadPaneResult('opaque fixture')
+      },
+    })
+    if (boundary === 'direct-row') {
+      const get = h.stub.client.get.bind(h.stub.client)
+      h.stub.client.get = async params => { const answer = await get(params); await barrier(); return answer }
+    } else if (boundary === 'adapter-status' || boundary === 'wait-status') {
+      const status = h.stub.client.status.bind(h.stub.client)
+      h.stub.client.status = async params => { const answer = await status(params); await barrier(); return answer }
+    }
+    _setDeliveryLifecycle(oldLife)
+    setDeliveryPersonaLookup(k => personaOf(h, k), () => h.config)
+    oldLife.requestCoveredReconnect(key, 'original-route', row.session_id)
+    const originalRequest = oldLife.coveredReconnect(key)!, originalRun = oldLife.beginCoveredReconnect(key, row.session_id)!
+    originalRun.retryDelayMs = 60_000
+    oldLife.defer(key)
+    // Unchanged direct/wait work must reach recovery and defer normally. A
+    // stale continuation must stop before that next recovery call.
+    oldLife.setRecovery(async () => ++recoveryCalls <= (boundary === 'wait-status' ? 0 : 1))
+    const work = boundary === 'direct-row' ? reconnectMcpWithCause(key, latchRowStateRead('waiting')) :
+      boundary === 'wait-status' ? waitForWaitingAndReconnectWithCause(key, h.config) :
+      _buildReconnectSessionAdapter(undefined, k => h.latch.isLatched(k), k => personaOf(h, k))(key)
+    try {
+      await entered.promise
+      if (!unchanged) {
+        if (current !== oldLife) _setDeliveryLifecycle(current)
+        else oldLife.finishCoveredReconnectRun(key, originalRun)
+        current.requestCoveredReconnect(key, 'new-route', row.session_id)
+      }
+      const request = current.coveredReconnect(key)!, run = current.beginCoveredReconnect(key, row.session_id)!
+      run.retryDelayMs = 60_000
+      current.defer(key)
+      const originalDeadline = h.clock.now() + run.retryDelayMs
+      expect(run.request).toBe(request)
+      if (unchanged) { expect(request).toBe(originalRequest); expect(run).toBe(originalRun) }
+      else { expect(request).not.toBe(originalRequest); expect(run).not.toBe(originalRun) }
+      await h.clock.advance(run.retryDelayMs / 3)
+      release.resolve()
+      const answer = await work
+      if (unchanged && boundary === 'prompt-pane-gone') {
+        expect(answer).toEqual({ outcome: 'escalate-dead', deadEvidence: carriedDeadEvidenceOf('prompt-row-tmux-gone') })
+      } else if (boundary === 'direct-row' || boundary === 'wait-status') {
+        expect(answer).toEqual({ outcome: 'transient', ...(!unchanged ? { retryDisabled: true } : {}),
+          ...(boundary === 'wait-status' ? { lastRead: latchRowStateRead('waiting') } : {}) })
+      } else expect(answer).toBe('transient')
+      expect(current.coveredReconnect(key)).toBe(request)
+      expect(current.coveredReconnectRun(key)).toBe(run)
+      expect(run.resumeAttempt).toBeUndefined()
+      // Stale work preserves the original deadline. An unchanged continuation
+      // still owns its normal deferral, selected when the held call finishes.
+      const dueAt = originalDeadline + (unchanged && boundary !== 'prompt-pane-gone' ? run.retryDelayMs / 3 : 0)
+      await h.clock.advanceTo(dueAt - 1)
+      expect(current.deferred(key)).toEqual({ due: false })
+      await h.clock.advance(1)
+      expect(current.deferred(key)).toEqual({ due: true })
+      expect(current.coveredReconnect(key)).toBe(request)
+      expect(current.coveredReconnectRun(key)).toBe(run)
+      expect(h.stub.calls.getCalls).toEqual([{ instance_id: row.instance_id }])
+      expect(h.stub.calls.statusCalls).toEqual(boundary === 'direct-row' ? [] : [{ instance_id: row.instance_id }])
+      const paneRead = boundary.startsWith('prompt-pane') || (unchanged && boundary === 'adapter-status')
+      expect(h.stub.calls.readPaneCalls).toEqual(paneRead ? [{ instance_id: row.instance_id, n_lines: PROBE_PANE_READ_LINES }] : [])
+      expect(h.stub.calls.findMissingCalls).toHaveLength(boundary === 'wait-status' || (unchanged && boundary === 'prompt-pane-gone') ? 1 : 0)
+      expect(recoveryCalls).toBe(boundary === 'wait-status' ? Number(unchanged) : boundary === 'direct-row' && unchanged ? 2 : 1)
+      expect([h.stub.calls.sendKeysCalls, h.stub.calls.pauseCalls, h.stub.calls.resumeCalls,
+        h.stub.calls.spawnCalls, h.stub.calls.killCalls]).toEqual([[], [], [], [], []])
+      expect(h.notices).toHaveLength(unchanged && prompt && boundary !== 'prompt-pane-gone' ? 1 : 0)
+    } finally {
+      release.resolve()
+      await work
+      await oldLife.stop()
+      if (current !== oldLife) await current.stop()
+      _setDeliveryLifecycle(undefined)
+      setDeliveryPersonaLookup(() => undefined)
+      forgetNotConnectedEpisode(key)
+      try { assertNoLeak(h.captured()) } finally { h.cleanup() }
     }
   })
 })
@@ -1016,6 +1270,7 @@ describe('b.1w4 C counted covered-pause refusals', () => {
 describe('b.1w4 :613 installed kill-failure alert guard', () => {
   test.each(['direct', 'timer'] as const)('%s entry stays transient and performs no pause/resume/keys while held; a sibling proceeds and ending the alert releases retry', async entry => {
     const f = await refusalHarness()
+    for (const [key, row] of f.rows) observeRunningAgentRow(key, row)
     f.hold('alpha'); expect(f.alerts.isOpen('alpha')).toBe(true)
     f.setCause(undefined)
     if (entry === 'direct') expect(await f.run()).toEqual({ outcome: 'transient' })
@@ -1034,6 +1289,7 @@ describe('b.1w4 :613 installed kill-failure alert guard', () => {
 
   test.each(['recovery', 'fresh get', 'pause'] as const)('an alert opening during awaited %s stops subsequent reconnect mutations and preserves retry', async step => {
     const f = await refusalHarness()
+    for (const [key, row] of f.rows) observeRunningAgentRow(key, row)
     f.setCause(undefined)
     let reads = 0
     f.setBeforeRead(() => { reads++; if (step === 'fresh get') f.hold() })
@@ -1106,7 +1362,7 @@ describe('the covered reconnect\'s Agent decisions before and after its pause', 
   type IdentityChange = Pick<PersonaGetResultOverrides, 'agent' | 'labels'>
   type IdentityOf = (h: ReturnType<typeof makeRecoveryHarness>, key: string) => IdentityChange
   /** Change identity at a specified read/pause, or queue a newer request during replacement/reporting. */
-  async function coveredRun(agent: SupportedAgent, overrides: IdentityOf, options: { newerAtSpawn?: boolean; newerAtNotice?: boolean; afterPause?: IdentityOf; beforePauseRead?: IdentityOf; startup?: boolean } = {}) {
+  async function coveredRun(agent: SupportedAgent, overrides: IdentityOf, options: { newerAtRead?: boolean; newerAtSpawn?: boolean; newerAtNotice?: boolean; afterPause?: IdentityOf; beforePauseRead?: IdentityOf; startup?: boolean } = {}) {
     const h = makeRecoveryHarness({ sessionRestartDelay: 0, healthCheckInterval: 0, harnessNow: true, personas: [{ agent }, {}] })
     const key = h.keys[0]!
     setSystemPromptPreparer(createLaunchPromptPreparer({ appliedConfig: () => h.config, stateDir: h.stateDir, removeLegacyReplyHooks: () => {}, log: line => h.errors.push(line) }))
@@ -1119,6 +1375,7 @@ describe('the covered reconnect\'s Agent decisions before and after its pause', 
     let reads = 0
     h.script({ binaryVersion: COVERED_AD_VERSION, getFn: () => {
       if (++reads === 2 && options.beforePauseRead) row = { ...row, ...options.beforePauseRead(h, key) }
+      if (reads === 2 && options.newerAtRead) { life.requestCoveredReconnect(key, 'newer', row.session_id); newer = life.coveredReconnect(key) }
       return row
     },
       statusFn: () => cannedStatusResult({ state: row.state }),
@@ -1170,189 +1427,124 @@ describe('the covered reconnect\'s Agent decisions before and after its pause', 
   ]
   const waitingNotice = ':warning: Persona "test_bot_1" (key=test_bot_1) is not connected. Restart the persona with `claude-slack-channel-bots clean_restart test_bot_1` to reconnect it. If `session_restart_delay` is 0, use `claude-slack-channel-bots clean_restart --server`. Queued messages are kept until it is connected again.'
 
-  test.each(waitingSwitches)('a $agent Bot already on the other Agent before pause keeps its conversation and retires recovery', async ({ agent, rowAgent, line }) => {
+
+  async function expectSkipped(f: Awaited<ReturnType<typeof coveredRun>>, order: string[]) {
+    expect(f.result).toEqual({ outcome: 'profile-skipped' })
+    expect(f.order).toEqual(order)
+    expect([f.h.stub.calls.resumeCalls, f.h.stub.calls.spawnCalls, f.h.stub.calls.killCalls,
+      f.h.stub.calls.sendKeysCalls, f.h.stub.calls.readPaneCalls, f.h.notices]).toEqual([[], [], [], [], [], []])
+    expect(f.h.stub.calls.pauseCalls).toHaveLength(order.filter(call => call === 'pause').length)
+    expect(switchAndUrlLines(f)).toEqual([])
+    if (f.newer()) expect(f.life.coveredReconnectRun(f.key)?.request).toBe(f.request)
+    else expect(f.life.coveredReconnectRun(f.key)).toBeUndefined()
+    expect(f.life.coveredReconnect(f.key)).toBe(f.newer())
+    // The timer accompanies the newer request; the obsolete caller cannot cancel it.
+    expect(f.life.deferred(f.key)).toEqual(f.newer() ? { due: false } : undefined)
+    expect(f.life.owner(f.key)).toBe('free')
+    expect(f.h.controller.isArmed(f.key)).toBe(false)
+    expect(getFailureCount(f.key)).toBe(0)
+    const calls = structuredClone(f.h.stub.calls)
+    await f.h.clock.advance(COVERED_RECONNECT_RECONCILE_MS + COVERED_DELIVERY_RETRY_MS)
+    expect(f.h.stub.calls).toEqual(calls)
+  }
+
+  test.each(waitingSwitches)('a $agent Bot keeps the observed $rowAgent conversation until a real Launch', async ({ agent, rowAgent, line }) => {
     const f = await coveredRun(agent, () => ({ agent: rowAgent }))
     try {
+      if (rowAgent === CODEX_PROFILE.agent) { await expectSkipped(f, ['get']); return }
+      // The existing Claude-running/configured-Codex pre-pause decision is unchanged.
       expect(f.result).toEqual({ outcome: 'transient', retryDisabled: true })
       expect(f.order).toEqual(['get', 'get'])
-      expect([f.h.stub.calls.pauseCalls, f.h.stub.calls.resumeCalls, f.h.stub.calls.spawnCalls, f.h.stub.calls.killCalls, f.h.stub.calls.sendKeysCalls, f.h.stub.calls.readPaneCalls]).toEqual([[], [], [], [], [], []])
+      expect([f.h.stub.calls.pauseCalls, f.h.stub.calls.resumeCalls, f.h.stub.calls.spawnCalls,
+        f.h.stub.calls.killCalls, f.h.stub.calls.sendKeysCalls, f.h.stub.calls.readPaneCalls]).toEqual([[], [], [], [], [], []])
       expect(f.h.errors.filter(text => text.includes('agent switch from'))).toEqual([line])
       expect(switchAndUrlLines(f)).toEqual([])
       expect(f.h.notices.map(n => n.text)).toEqual([waitingNotice])
-      expect(f.row()).toMatchObject({ instance_id: 'cscb_test_bot_1', session_id: 'covered-switch', state: 'waiting', agent: rowAgent })
+      expect(f.row()).toMatchObject({ session_id: 'covered-switch', state: 'waiting', agent: rowAgent })
       expect(f.life.coveredReconnectRun(f.key)).toBeUndefined()
       expect(f.life.coveredReconnect(f.key)).toBeUndefined()
       expect(f.life.deferred(f.key)).toBeUndefined()
       expect(f.life.owner(f.key)).toBe('free')
       expect(f.h.controller.isArmed(f.key)).toBe(false)
       expect(getFailureCount(f.key)).toBe(0)
-      const calls = structuredClone(f.h.stub.calls), logs = [...f.h.errors], notices = structuredClone(f.h.notices)
-      await f.h.clock.advance(COVERED_RECONNECT_RECONCILE_MS + COVERED_DELIVERY_RETRY_MS)
-      expect(f.h.stub.calls).toEqual(calls); expect(f.h.errors).toEqual(logs); expect(f.h.notices).toEqual(notices)
     } finally { await done(f) }
   })
 
-  test.each(waitingSwitches)('a $agent Bot decides on the last read before pause and preserves a newer request', async ({ agent, rowAgent, line }) => {
-    const f = await coveredRun(agent, () => ({ agent }), { beforePauseRead: () => ({ agent: rowAgent }), newerAtNotice: true })
+  test.each([CODEX_PROFILE.agent, undefined, 'unsupported-private-agent'])('unknown-to-%p row observation skips before pause without printing identity', async rowAgent => {
+    const f = await coveredRun(CODEX_PROFILE.agent, () => ({ agent: rowAgent as SupportedAgent }))
     try {
-      expect(f.result).toEqual({ outcome: 'transient', retryDisabled: true })
-      expect(f.order).toEqual(['get', 'get'])
-      expect([f.h.stub.calls.pauseCalls, f.h.stub.calls.resumeCalls, f.h.stub.calls.spawnCalls, f.h.stub.calls.killCalls]).toEqual([[], [], [], []])
-      expect(f.h.errors.filter(text => text.includes('agent switch from'))).toEqual([line])
-      expect(f.h.notices.map(n => n.text)).toEqual([waitingNotice])
-      expect(f.life.coveredReconnectRun(f.key)).toBeUndefined()
-      expect(f.newer()).toEqual({ identity: 'newer', session: 'covered-switch' })
-      expect(f.life.coveredReconnect(f.key)).toBe(f.newer())
-      expect(f.life.coveredReconnect(f.key)).not.toBe(f.request)
-    } finally { await done(f) }
-  })
-
-  test.each(['claude', 'codex'] as const)('a %s Bot with an unreadable Agent before pause defers without touching its row, then recovers on a matching read', async agent => {
-    const f = await coveredRun(agent, () => ({ agent: undefined }))
-    try {
-      expect(f.result).toEqual({ outcome: 'transient' })
-      expect(f.order).toEqual(['get', 'get'])
-      expect([f.h.stub.calls.pauseCalls, f.h.stub.calls.resumeCalls, f.h.stub.calls.spawnCalls, f.h.stub.calls.killCalls]).toEqual([[], [], [], []])
-      expect(switchAndUrlLines(f)).toEqual(['[slack] spawnForPersona: "test_bot_1" (key=test_bot_1) its row\'s agent could not be read — not resuming or replacing it; the Bot waits for a reading that names its agent'])
-      expect(f.h.notices).toEqual([])
-      expect(f.row()).toMatchObject({ state: 'waiting', agent: undefined, session_id: 'covered-switch' })
-      const run = f.life.coveredReconnectRun(f.key)
-      expect(run?.resumePending).toBeUndefined()
-      expect(run?.resumeAttempt).toBeUndefined()
-      expect(f.life.coveredReconnect(f.key)).toBe(f.request)
-      expect(f.life.deferred(f.key)).toEqual({ due: false })
-      expect(getFailureCount(f.key)).toBe(0)
-      f.setIdentity({ agent })
-      expect(await reconnectMcpWithCause(f.key, latchRowStateRead('waiting'))).toEqual({ outcome: 'ok' })
-      expect(f.order).toEqual(['get', 'get', 'get', 'get', 'pause', 'get', 'resume'])
-      expect(f.h.stub.calls.pauseCalls).toEqual([{ instance_id: 'cscb_test_bot_1', only_if_waiting: true }])
-      expect(f.h.stub.calls.resumeCalls).toEqual([{ instance_id: 'cscb_test_bot_1' }])
-      expect([f.h.stub.calls.spawnCalls, f.h.stub.calls.killCalls]).toEqual([[], []])
-      expect(f.life.coveredReconnectRun(f.key)).toBeUndefined()
-      expect(f.life.coveredReconnect(f.key)).toBeUndefined()
-      expect(f.life.deferred(f.key)).toBeUndefined()
-    } finally { await done(f) }
-  })
-
-  test('an unsupported Row Agent waits without printing its value', async () => {
-    const f = await coveredRun('codex', () => ({ agent: 'unsupported-private-agent' as SupportedAgent }))
-    try {
-      expect(f.result).toEqual({ outcome: 'transient', retryDisabled: true })
-      expect(f.order).toEqual(['get', 'get'])
-      expect([f.h.stub.calls.pauseCalls, f.h.stub.calls.resumeCalls, f.h.stub.calls.spawnCalls, f.h.stub.calls.killCalls]).toEqual([[], [], [], []])
-      expect(f.h.errors.filter(text => text.includes('agent switch from'))).toEqual(['[slack] reconnect: "test_bot_1" (key=test_bot_1) agent switch from an unsupported agent to "codex" waits for its next Launch (clean_restart test_bot_1) — leaving the running conversation unchanged'])
+      await expectSkipped(f, ['get'])
       expect(JSON.stringify([f.h.errors, f.h.notices])).not.toContain('unsupported-private-agent')
-      expect(f.h.notices.map(n => n.text)).toEqual([waitingNotice])
     } finally { await done(f) }
   })
 
-  test.each(waitingSwitches)('plain-start recovery keeps a $agent Bot on its Row Agent; a later real Launch applies the switch', async ({ agent, rowAgent, template, line }) => {
+  test.each([CODEX_PROFILE.agent, undefined])('the last pre-pause read changes to %p and preserves a newer request', async rowAgent => {
+    const f = await coveredRun(CLAUDE_PROFILE.agent, () => ({ agent: CLAUDE_PROFILE.agent }), {
+      beforePauseRead: () => ({ agent: rowAgent }), newerAtRead: true,
+    })
+    try {
+      await expectSkipped(f, ['get', 'get'])
+      expect(f.life.coveredReconnect(f.key)).toBe(f.newer())
+      expect(f.newer()).toEqual({ identity: 'newer', session: 'covered-switch' })
+      expect(f.newer()).not.toBe(f.request)
+    } finally { await done(f) }
+  })
+
+  test.each([CODEX_PROFILE.agent, undefined])('a changed %p final finished row prevents resume or replacement after the completed pause', async rowAgent => {
+    const f = await coveredRun(CLAUDE_PROFILE.agent, () => ({ agent: CLAUDE_PROFILE.agent }), { afterPause: () => ({ agent: rowAgent }) })
+    try {
+      await expectSkipped(f, ['get', 'get', 'pause', 'get'])
+      expect(f.row()).toMatchObject({ state: 'ended', session_id: 'covered-switch', agent: rowAgent })
+    } finally { await done(f) }
+  })
+
+  test('an unknown identity can recover on its next ordinary known-Claude observation', async () => {
+    const f = await coveredRun(CLAUDE_PROFILE.agent, () => ({ agent: undefined }))
+    try {
+      await expectSkipped(f, ['get'])
+      f.setIdentity({ agent: CLAUDE_PROFILE.agent })
+      // Existing ordinary observation seam, no extra AD call or config fallback.
+      observeRunningAgentRow(f.key, f.row())
+      expect(await reconnectMcpWithCause(f.key, latchRowStateRead('waiting'))).toEqual({ outcome: 'ok' })
+      expect(f.order).toEqual(['get', 'get', 'get', 'pause', 'get', 'resume'])
+      expect(f.h.stub.calls.pauseCalls).toHaveLength(1)
+      expect(f.h.stub.calls.resumeCalls).toEqual([{ instance_id: `cscb_${f.key}` }])
+    } finally { await done(f) }
+  })
+
+  test.each(waitingSwitches)('startup preserves non-success for $rowAgent recovery; independent death applies the configured $agent', async ({ agent, rowAgent, template, line }) => {
     const f = await coveredRun(agent, () => ({ agent: rowAgent }), { startup: true })
     try {
-      expect(f.startup?.perPersona).toEqual([{ key: 'test_bot_1', action: 'reconnect-disabled' }])
-      expect(f.h.errors.filter(text => text.includes('agent switch from'))).toEqual([line])
-      expect(f.h.notices.map(n => n.text)).toEqual([waitingNotice])
+      const skipped = rowAgent === CODEX_PROFILE.agent
+      expect(f.startup?.perPersona).toEqual([{ key: f.key, action: skipped ? 'profile-skipped' : 'reconnect-disabled' }])
+      expect([f.startup?.notReconnected, f.startup?.succeeded, f.startup?.failed, f.startup?.retrying]).toEqual([1, 0, 0, 0])
+      expect(f.h.errors.filter(text => text.includes('agent switch from'))).toEqual(skipped ? [] : [line])
+      expect(f.h.notices.map(n => n.text)).toEqual(skipped ? [] : [waitingNotice])
       expect([f.h.stub.calls.pauseCalls, f.h.stub.calls.resumeCalls, f.h.stub.calls.killCalls]).toEqual([[], [], []])
       expect(f.h.stub.calls.spawnCalls).toHaveLength(1)
       expect(f.h.stub.calls.spawnCalls[0]?.reuse_finished).toBeUndefined()
       expect(f.row()).toMatchObject({ state: 'waiting', session_id: 'covered-switch', agent: rowAgent })
       expect(f.life.coveredReconnectRun(f.key)).toBeUndefined()
-      expect(f.life.deferred(f.key)).toBeUndefined()
-
-      // A later death is a real Launch. The ordinary ladder must still replace.
-      f.setIdentity({ agent: rowAgent })
+      const deferredAfterSkip = f.life.deferred(f.key)
       f.h.script({ binaryVersion: COVERED_AD_VERSION,
         getFn: () => ({ ...f.row(), state: 'ended' }),
         spawnFn: params => { if (!params.reuse_finished) throw errInstanceIdCollision(); return cannedSpawnResult(params.instance_id) },
       })
-      expect(await f.h.drive(f.h.launch(f.key))).toMatchObject({ key: 'test_bot_1', action: 'spawned' })
+      expect(await f.h.drive(f.h.launch(f.key))).toMatchObject({ key: f.key, action: 'spawned' })
       expect(f.h.stub.calls.resumeCalls).toEqual([])
       expect(f.h.stub.calls.spawnCalls.filter(p => p.reuse_finished).map(p => ({ instance_id: p.instance_id, agent: p.agent, template: p.template })))
-        .toEqual([{ instance_id: 'cscb_test_bot_1', agent, template }])
+        .toEqual([{ instance_id: `cscb_${f.key}`, agent, template }])
+      expect(deferredAfterSkip).toBeUndefined()
     } finally { await done(f) }
   })
 
-  test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent])('a %s Bot matching before pause whose paused row is the other Agent\'s: one switch line, no resume, one reuse naming the Bot\'s Agent under the run; only this run is retired, a newer request survives', async agent => {
-    const f = await coveredRun(agent, () => ({ agent }), { afterPause: () => ({ agent: OTHER[agent] }), newerAtSpawn: true })
+  test('matching Claude rows still pause once and resume the exact same session', async () => {
+    const f = await coveredRun(CLAUDE_PROFILE.agent, () => ({ agent: CLAUDE_PROFILE.agent }))
     try {
-      const profile = agentProfileFor(agent)
-      expect(f.h.stub.calls.resumeCalls).toEqual([])
-      expect(f.h.stub.calls.pauseCalls).toHaveLength(1)
-      expect(f.h.stub.calls.pauseCalls).toEqual([{ instance_id: `cscb_${f.key}`, only_if_waiting: true }])
-      expect(f.order).toEqual(['get', 'get', 'pause', 'get', 'spawn'])
-      expect(f.h.stub.calls.spawnCalls).toEqual([expect.objectContaining({ instance_id: `cscb_${f.key}`, agent: profile.agent, template: profile.templateName, reuse_finished: true })])
-      expect(switchAndUrlLines(f)).toEqual([agentSwitchFreshStartLine(f.ref, OTHER[agent], agent)])
-      expect(f.h.errors.filter(line => line.includes(`(${AGENT_SWITCH_WHY}; `))).toHaveLength(1)
-      // the existing handoff precedent: the reuse is the launch policy's answer, never a reconnect of the old session.
       expect(f.result).toEqual({ outcome: 'ok' })
-      expect(f.life.coveredReconnectRun(f.key)).toBeUndefined()
-      expect(f.life.coveredReconnect(f.key)).toBe(f.newer())
-      expect(f.h.stub.calls.killCalls).toEqual([])
-      expect(getFailureCount(f.key)).toBe(0)
-    } finally { await done(f) }
-  })
-
-  test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent].flatMap(agent => [false, true].map(matchedInitially => [agent, matchedInitially] as const)))('a %s Bot whose paused row\'s Agent cannot be read (matched initially: %p): one defer line, no resume and no launch; the completed pause is kept for a later reading', async (agent, matchedInitially) => {
-    // The decisive pre-pause read matches, even if the entry read was unreadable.
-    const f = await coveredRun(agent, () => ({ agent: matchedInitially ? agent : undefined }), { beforePauseRead: () => ({ agent }), afterPause: () => ({ agent: undefined }) })
-    try {
-      expect([f.h.stub.calls.resumeCalls, f.h.stub.calls.spawnCalls, f.h.stub.calls.killCalls]).toEqual([[], [], []])
-      expect(f.h.stub.calls.pauseCalls).toHaveLength(1)
-      expect(f.h.stub.calls.pauseCalls).toEqual([{ instance_id: `cscb_${f.key}`, only_if_waiting: true }])
-      expect(f.order).toEqual(['get', 'get', 'pause', 'get'])
-      expect(switchAndUrlLines(f)).toEqual([agentUnreadableDeferLine(f.ref)])
-      expect(f.result).not.toEqual({ outcome: 'ok' })
-      expect(f.result).toEqual({ outcome: 'transient' })
-      expect(f.row()).toMatchObject({ instance_id: `cscb_${f.key}`, session_id: 'covered-switch', state: 'ended', agent: undefined })
-      const continuation = f.life.coveredReconnectRun(f.key)
-      expect(continuation).toMatchObject({ session: 'covered-switch', request: f.request, resumePending: true })
-      expect(continuation?.resumeAttempt).toBeUndefined()
-      expect(f.life.coveredReconnect(f.key)).toBe(f.request)
-      expect(f.life.deferred(f.key)).toEqual({ due: false })
-      expect(f.life.owner(f.key)).toBe('free')
-      expect(f.h.controller.isArmed(f.key)).toBe(false)
-      expect(getFailureCount(f.key)).toBe(0)
-
-      f.setIdentity({ agent })
-      expect(f.life.coveredReconnectRun(f.key)).toBe(continuation)
-      expect(await reconnectMcpWithCause(f.key, latchRowStateRead('ended'))).toEqual({ outcome: 'ok' })
-      expect(f.order).toEqual(['get', 'get', 'pause', 'get', 'get', 'get', 'get', 'resume'])
-      expect(f.h.stub.calls.pauseCalls).toEqual([{ instance_id: `cscb_${f.key}`, only_if_waiting: true }])
-      expect(f.h.stub.calls.resumeCalls).toEqual([{ instance_id: `cscb_${f.key}` }])
-      expect([f.h.stub.calls.spawnCalls, f.h.stub.calls.killCalls]).toEqual([[], []])
-      expect(switchAndUrlLines(f)).toEqual([agentUnreadableDeferLine(f.ref)])
-      expect(f.life.coveredReconnectRun(f.key)).toBeUndefined()
-      expect(f.life.coveredReconnect(f.key)).toBeUndefined()
-      expect(f.life.deferred(f.key)).toBeUndefined()
-      expect(getFailureCount(f.key)).toBe(0)
-    } finally { await done(f) }
-  })
-
-  test.each([false, true])('a Codex Bot whose paused matching row has no Bot MCP URL label (matched before pause: %p): one URL line, no resume, one reuse naming Codex', async matchedBefore => {
-    const withoutUrl: IdentityOf = (h, key) => { const { [BOT_MCP_URL_LABEL_KEY]: _url, ...labels } = personaRow(h, key).labels; return { labels } }
-    const f = await coveredRun(CODEX_PROFILE.agent, matchedBefore ? () => ({}) : withoutUrl, { afterPause: withoutUrl })
-    try {
-      expect(f.h.stub.calls.resumeCalls).toEqual([])
-      expect(f.h.stub.calls.spawnCalls).toEqual([expect.objectContaining({ agent: CODEX_PROFILE.agent, reuse_finished: true })])
-      expect(f.h.stub.calls.spawnCalls).toEqual([expect.objectContaining({ instance_id: `cscb_${f.key}`, agent: CODEX_PROFILE.agent, template: CODEX_PROFILE.templateName, reuse_finished: true })])
-      expect(f.h.stub.calls.pauseCalls).toEqual([{ instance_id: `cscb_${f.key}`, only_if_waiting: true }])
-      expect(f.order).toEqual(['get', 'get', 'pause', 'get', 'spawn'])
-      expect(f.result).toEqual({ outcome: 'ok' })
-      expect(switchAndUrlLines(f)).toEqual([mcpUrlFreshStartLine(f.ref)])
-      expect(f.h.errors.filter(line => line.includes(`(${MCP_URL_DIFFER_WHY}; `))).toHaveLength(1)
-    } finally { await done(f) }
-  })
-
-  test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent].flatMap(agent => [false, true].map(differedInitially => [agent, differedInitially] as const)))('the control: a %s Bot whose row matches before and after pause (differed initially: %p) resumes it with the instance id only; no spawn and no line', async (agent, differedInitially) => {
-    // Recovery uses its last pre-pause read, not the earlier entry read.
-    const f = await coveredRun(agent, () => ({ agent: differedInitially ? OTHER[agent] : agent }), { beforePauseRead: () => ({ agent }), afterPause: () => ({ agent }) })
-    try {
+      expect(f.order).toEqual(['get', 'get', 'pause', 'get', 'resume'])
       expect(f.h.stub.calls.resumeCalls).toEqual([{ instance_id: `cscb_${f.key}` }])
       expect([f.h.stub.calls.spawnCalls, switchAndUrlLines(f)]).toEqual([[], []])
-      expect(f.result).toEqual({ outcome: 'ok' })
-      expect(f.h.stub.calls.pauseCalls).toEqual([{ instance_id: `cscb_${f.key}`, only_if_waiting: true }])
-      expect(f.order).toEqual(['get', 'get', 'pause', 'get', 'resume'])
-      expect(f.row()).toMatchObject({ instance_id: `cscb_${f.key}`, session_id: 'covered-switch', agent })
     } finally { await done(f) }
   })
 })

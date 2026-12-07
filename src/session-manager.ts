@@ -4,6 +4,7 @@ import {
   ROW_AGENT_MATCH,
   ROW_AGENT_UNREADABLE,
   agentProfileFor,
+  agentProfileForRow,
   compareRowAgent,
   sameRowAgentComparison,
   supportedRowAgentOf,
@@ -434,7 +435,7 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
 import { ENTER_DELAY_MS } from './delivery-constants.ts'
 import { REPLY_TOOL_PREALLOWED_LABEL } from './reply-reminder.ts'
 import type { DeliveryLifecycle, ReconnectInput } from './delivery-lifecycle.ts'
-import { deliveryTextWasRefused } from './delivery-engine.ts'
+import { deliveryTextWasRefused, mayScheduleMcpReconnect, ownsMcpReconnect, retireProfileSkippedReconnect, type McpReconnectOwnership } from './delivery-engine.ts'
 import {
   COVERED_RESUME_DEFERRED,
   COVERED_RESUME_REPLACEMENT,
@@ -3076,6 +3077,9 @@ export function setDeliveryLifecycle(value: DeliveryLifecycle | undefined): void
   if (!value) { submissionHolds.clear(); _resetRunningAgents() }
 }
 
+/** Reconnect callers share the lifecycle that receives authoritative row observations. */
+export function getDeliveryLifecycle(): DeliveryLifecycle | undefined { return deliveryLifecycle }
+
 /** Delivery reads retain row/pane classification without opening a recovery episode. */
 export async function handleDeliveryReadError(key: string, error: unknown, verb: 'get' | 'read-pane'): Promise<void> {
   if (isInvalidFlagsError(error)) { await classifyWithInvalidFlagsRecheck(error); return }
@@ -3655,6 +3659,7 @@ function latchOnConflict(key: string, err: unknown, operation: RefusedOperation,
 
 
 export type NotConnectedNotice = (
+  | { reason: 'agent-managed' }
   | { reason: 'blocked-on-prompt'; autoRestartDisabled: boolean }
   | { reason: 'auto-restart-disabled'; cause: string }) & { covered?: boolean }
 
@@ -3698,6 +3703,12 @@ export function notifyPersonaNotConnected(key: string, notice: NotConnectedNotic
 export function notifyDisconnectedWithAutoRestartDisabled(key: string): void {
   if (deliveryLifecycle?.deferred(key)) return
   notifyPersonaNotConnected(key, { reason: 'auto-restart-disabled', cause: 'its connection has been down on two health checks in a row' })
+}
+
+export function notifyAgentManagedNotConnected(key: string): void {
+  if (!personaEligibleNow(key) || personaLatchedNow(key) || heldGateReadingOf(key) !== undefined || isOwnRowOldLifeHeld(key) || waitsOnKillFailedHold(key) || hasOpenKillFailureAlert(key)) return
+  const profile = runningAgentProfileOf(key)
+  if (profile?.recoversOwnMcpSession === true) notifyPersonaNotConnected(key, { reason: 'agent-managed' })
 }
 
 
@@ -3757,6 +3768,7 @@ export function clearNotConnectedEpisodes(): void {
  * notice catalogue.
  */
 export function buildNotConnectedNotice(key: string, notice: NotConnectedNotice, name?: string): string {
+  if (notice.reason === 'agent-managed') return ":warning: *Not connected* — this persona's session is running, but its MCP connection to this server has stayed down across consecutive health checks since a delivery was confirmed. It cannot reply or use its Slack tools until it connects again. Its Agent reconnects on its next MCP call; CSCB keeps delivering queued messages without waiting for that connection.\nIf it stays disconnected, check server.log and the Bot's MCP configuration, then use CSCB's normal Bot restart procedure if needed."
   if (notice.covered) return buildCoveredRestartNotice({ key, name })
   const attach = `\`tmux attach -t ${tmuxExactSessionTarget(personaTmuxSessionName(key))}\``
   const reconnect = `\`/mcp reconnect ${MCP_SERVER_NAME}\``
@@ -3830,7 +3842,7 @@ function remediationHint(error: AgentDirectorError): string {
  *     it to `latched` for a latched persona and otherwise to `retrying`
  * (uncounted), and the restart adapter to `transient`.
  */
-export type ReconnectOutcome = 'ok' | 'dead-session' | 'transient' | 'input-unconfirmed'
+export type ReconnectOutcome = 'ok' | 'dead-session' | 'transient' | 'input-unconfirmed' | 'profile-skipped'
 
 /**
  * `waitForWaitingAndReconnect`'s outcome: a reconnect outcome (`ok`
@@ -3998,6 +4010,7 @@ export type ReconnectDeadSessionCause =
  * `dead-session` always carries its cause.
  */
 export type ReconnectResult =
+  | { outcome: 'profile-skipped' }
   | { outcome: 'input-unconfirmed'; facts: SubmissionUnconfirmedFacts }
   | { outcome: 'ok' }
   | {
@@ -4054,31 +4067,57 @@ export async function reconnectMcp(
 }
 
 
+function captureMcpReconnectOwnership(key: string): McpReconnectOwnership {
+  const life = deliveryLifecycle
+  return { life, request: life?.coveredReconnect(key), run: life?.coveredReconnectRun(key) }
+}
+
 export async function reconnectMcpWithCause(
   key: string,
   lastRead: LatchRowState,
   ref: string = keyRef(key),
-  options: { isStartup?: boolean } = {},
+  options: { isStartup?: boolean; ownership?: McpReconnectOwnership } = {},
 ): Promise<ReconnectResult> {
+  // Select the whole capture, not its fields: undefined request/run/lifecycle
+  // values are ownership facts too. A caller's earlier await cannot adopt work.
+  const captured = options.ownership ?? captureMcpReconnectOwnership(key)
+  const { life, request: routeRequest, run: pendingRun } = captured
+  let ownedRun = pendingRun
+  const ownsReconnect = () => ownsMcpReconnect(deliveryLifecycle, key, { life, request: routeRequest, run: ownedRun })
+  const stale = (): ReconnectResult => ({ outcome: 'transient', retryDisabled: true })
+  if (!ownsReconnect()) return stale()
   if (!personaEligibleNow(key)) return { outcome: 'transient' }
   if (stopExpiredCoveredReconnect(key)) return { outcome: 'transient', retryDisabled: true }
   prepareSubmissionInput(key)
-  const life = deliveryLifecycle
-  const routeRequest = life?.coveredReconnect(key)
-  const pendingRun = life?.coveredReconnectRun(key)
+  const skipProfile = (): ReconnectResult => {
+    if (ownsReconnect()) retireProfileSkippedReconnect(life, key, routeRequest, ownedRun)
+    return { outcome: 'profile-skipped' }
+  }
   const getInput = () => life ? life.reconnectInput(key) : standaloneReconnectInputs.get(key)
   const clearInput = () => { if (life) life.clearReconnectInput(key); else standaloneReconnectInputs.delete(key) }
-  if (life?.deferred(key)) life.defer(key)
+  const deferMcpReconnect = (): void => {
+    if (!ownsReconnect()) return
+    if (mayScheduleMcpReconnect(life, key, routeRequest, ownedRun) && !isLiveRowSequenceRunning(key)) life?.defer(key)
+  }
+  if (life?.deferred(key)) deferMcpReconnect()
   const defer = (): ReconnectResult => {
+    if (!ownsReconnect()) return stale()
     if (!personaEligibleNow(key)) return { outcome: 'transient' }
     const held = heldInputAnswer(key)
     if (held) return held
+    if (!mayScheduleMcpReconnect(life, key, routeRequest, ownedRun)) {
+      const skipped = skipProfile()
+      // These refusals have independent owners; skipping MCP must not stop
+      // their retry controller or replace their existing outcome.
+      if (personaLatchedNow(key) || isLiveRowSequenceRunning(key) || isOwnRowOldLifeHeld(key) || heldGateReadingOf(key) !== undefined || waitsOnKillFailedHold(key) || hasOpenKillFailureAlert(key)) return { outcome: 'transient' }
+      return skipped
+    }
     if (!isLiveRowSequenceRunning(key)) life?.defer(key)
     return { outcome: 'transient' }
   }
   if (personaLatchedNow(key)) {
     console.error(reconnectLatchedLine(ref))
-    life?.defer(key)
+    deferMcpReconnect()
     return { outcome: 'transient', latched: true }
   }
   if (hasOpenKillFailureAlert(key)) return defer()
@@ -4087,17 +4126,22 @@ export async function reconnectMcpWithCause(
     console.error(reconnectHeldLine(ref, personaInstanceId(key), armOldLifeHoldTimer(key)))
     return defer()
   }
-  if (life && (!life.active(key) || life.owner(key) !== 'free')) return defer()
+  // Unknown identity still gets the already-required fresh row read below.
+  // A finished/absent reading keeps the ordinary death-evidence path.
+  if (!lastReadIsFinished(lastRead) && runningAgentProfileOf(key)?.recoversOwnMcpSession === true) return skipProfile()
+  if (life && (!life.active(key) || life.owner(key) !== 'free')) { deferMcpReconnect(); return { outcome: 'transient' } }
   // Recovery owns old in-flight text before even a launch's reconnect,
   // including while MCP is disconnected.
   if (life && !await life.recoverBeforeReconnect(key)) return defer()
+  if (!ownsReconnect()) return stale()
   if (!personaEligibleNow(key)) return { outcome: 'transient' }
-  if (personaLatchedNow(key)) { life?.defer(key); return { outcome: 'transient', latched: true } }
+  if (personaLatchedNow(key)) { deferMcpReconnect(); return { outcome: 'transient', latched: true } }
   if (isOwnRowOldLifeHeld(key) || heldGateReadingOf(key) !== undefined || waitsOnKillFailedHold(key) || hasOpenKillFailureAlert(key)) return defer()
   // its span, which a later shared reading of the row is ordered against.
   const freshIssued = nextRowReadOrder()
   const read = await readPersonaOwnRow(key, { site: 'reconnect', what: 'fresh get' })
   const freshSpan: RowReadSpan = { issued: freshIssued, returned: nextRowReadOrder() }
+  if (!ownsReconnect()) return stale()
   if (read.kind === OWN_ROW_READ_SKIPPED) return { outcome: 'transient' }
   if (read.kind === OWN_ROW_READ_ABSENT) { clearInput(); life?.clearDeferred(key); return { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_ABSENT } }
   if (read.kind !== OWN_ROW_READ_ROW || read.latched) return defer()
@@ -4112,6 +4156,13 @@ export async function reconnectMcpWithCause(
   busySendNoticeCoverage.set(key, isCoveredRow(row))
   const heldInput = heldInputAnswer(key)
   if (heldInput) return heldInput
+  if (noteTagPromptReading(key, row) && !AGENT_DIRECTOR_DEAD_STATES.has(row.state)) {
+    await inspectPersonaUpgrade(key)
+    return defer()
+  }
+  if (AGENT_DIRECTOR_DEAD_STATES.has(row.state) && !routeRequest && !pendingRun) { clearInput(); life?.clearDeferred(key); return { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_NOT_INTERACTIVE, row, rowSpan: freshSpan } }
+  const profile = agentProfileForRow(row.agent)
+  if (!profile || profile.recoversOwnMcpSession) return skipProfile()
   let stored = submissionInputServices?.holds.get(key)
   // Before durable holds existed, a CSCB restart lost the in-memory reconnect
   // draft and ran the normal fresh-row path. Intents alone preserve that policy.
@@ -4127,39 +4178,48 @@ export async function reconnectMcpWithCause(
   }
   const priorInput = getInput()
   if (priorInput && (priorInput.session !== row.session_id || priorInput.launchStartedAt !== row.launch_started_at)) clearInput()
-  if (noteTagPromptReading(key, row) && !AGENT_DIRECTOR_DEAD_STATES.has(row.state)) {
-    await inspectPersonaUpgrade(key)
-    return defer()
-  }
   if (life && !await life.recoverBeforeReconnect(key)) return defer()
+  if (!ownsReconnect()) return stale()
   if (!personaEligibleNow(key)) return { outcome: 'transient' }
   if (hasOpenKillFailureAlert(key)) return defer()
-  if (AGENT_DIRECTOR_DEAD_STATES.has(row.state) && !routeRequest && !pendingRun) { clearInput(); life?.clearDeferred(key); return { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_NOT_INTERACTIVE, row, rowSpan: freshSpan } }
+  const currentProfile = runningAgentProfileOf(key)
+  if (!currentProfile || currentProfile.recoversOwnMcpSession) return skipProfile()
   if (isCoveredRow(row)) {
     clearInput()
     const client = outageClientFor(key)
     const reconnectRun = life?.beginCoveredReconnect(key, row.session_id)
-    let release = life?.acquire(key, 'reconnect'), coveredState = row.state
+    ownedRun = reconnectRun
+    let release = life?.acquire(key, 'reconnect'), coveredState = row.state, coveredRow = row
     if (life && !release) return defer()
-    const ready = () => personaEligibleNow(key) && (!reconnectRun || life?.coveredReconnectRun(key) === reconnectRun) && (!routeRequest || life?.coveredReconnect(key) === routeRequest) && !personaLatchedNow(key) && !isOwnRowOldLifeHeld(key) && heldGateReadingOf(key) === undefined && !waitsOnKillFailedHold(key) && !hasOpenKillFailureAlert(key) && (!life || (life.active(key) && (life.owner(key) === 'reconnect' || (life.owner(key) === 'free' && AGENT_DIRECTOR_DEAD_STATES.has(coveredState)))))
+    // This continuation acts on its exact latest Full Row. A failed Launch
+    // clears the key-only cache but does not change that deciding row.
+    const ready = () => ownsReconnect() && personaEligibleNow(key) && agentProfileForRow(coveredRow.agent)?.recoversOwnMcpSession === false && !personaLatchedNow(key) && !isOwnRowOldLifeHeld(key) && heldGateReadingOf(key) === undefined && !waitsOnKillFailedHold(key) && !hasOpenKillFailureAlert(key) && (!life || (life.active(key) && (life.owner(key) === 'reconnect' || (life.owner(key) === 'free' && AGENT_DIRECTOR_DEAD_STATES.has(coveredState)))))
     const finish = () => {
+      if (life !== deliveryLifecycle || life?.coveredReconnectRun(key) !== reconnectRun) return
       if (routeRequest) life?.finishCoveredReconnect(key, routeRequest)
       if (reconnectRun) life?.finishCoveredReconnectRun(key, reconnectRun)
       else if (!life?.coveredReconnect(key) && !life?.coveredReconnectRun(key)) life?.clearDeferred(key)
     }
     // Retire only this run's continuation and request; a newer request survives.
     const retire = () => {
-      const matchingRun = life?.coveredReconnectRun(key) === reconnectRun
+      const matchingRun = life === deliveryLifecycle && life?.coveredReconnectRun(key) === reconnectRun
+      const requestBeforeFinish = life?.coveredReconnect(key)
       finish()
-      if (matchingRun) life?.clearDeferred(key)
+      // A launch-policy hold retires its matching run even if a newer route
+      // request arrived. A retirement callback's new work keeps its deadline.
+      if (matchingRun && life === deliveryLifecycle && !life?.coveredReconnectRun(key) &&
+          (life?.coveredReconnect(key) === requestBeforeFinish || !life?.coveredReconnect(key))) life?.clearDeferred(key)
     }
     // A launch-policy handoff (a no-transcript reuse, or a replacement of a
     // row that differs from the Bot): its answer, read alike for both.
     const handOff = async (make: () => Promise<CoveredReuseHandoff | undefined>): Promise<ReconnectResult> => {
+      if (!ownsReconnect()) return stale()
       if (isAtCap(key, RESTART_FAILURE_CAP)) {
         retire()
         return { outcome: 'transient', retryDisabled: true }
       }
+      const profile = agentProfileForRow(coveredRow.agent)
+      if (!profile || profile.recoversOwnMcpSession) return skipProfile()
       const handoff = await make()
       if (handoff) {
         const { reused, attempted } = handoff
@@ -4178,7 +4238,7 @@ export async function reconnectMcpWithCause(
           }
         }
       }
-      if (life && life.coveredReconnectRun(key) !== reconnectRun) return { outcome: 'transient', retryDisabled: true }
+      if (!ownsReconnect()) return stale()
       return defer()
     }
     // The Agent reading this run's resume was decided on; none when this run decided none.
@@ -4207,6 +4267,7 @@ export async function reconnectMcpWithCause(
           const fresh = await readPersonaOwnRow(key, { site: 'reconnect', what: 'covered reconnect' })
           if (fresh.kind !== OWN_ROW_READ_ROW || fresh.latched) return undefined
           coveredState = fresh.row.state
+          coveredRow = fresh.row
           return fresh.row
         },
         beforePause: fresh => {
@@ -4215,6 +4276,8 @@ export async function reconnectMcpWithCause(
         },
         pause: () => withOutageDetection(key, undefined, 'pause', client => client.pause({ instance_id: personaInstanceId(key), only_if_waiting: true }), { client }),
         resume: async (finished): Promise<CoveredResumeDecision> => {
+          const profile = agentProfileForRow(finished.agent)
+          if (!profile || profile.recoversOwnMcpSession) return 'profile-skipped'
           // AD's observed end releases the old lease. Reacquire it before
           // resume and use the existing tracked launch/outage boundary.
           if (life?.owner(key) === 'free') release = life.acquire(key, 'reconnect')
@@ -4233,6 +4296,9 @@ export async function reconnectMcpWithCause(
         notify: () => { notifyPersonaNotConnected(key, { reason: 'auto-restart-disabled', cause: 'covered reconnect unavailable', covered: true }) },
       })
       if (!personaEligibleNow(key)) return { outcome: 'transient' }
+      if (answer === 'profile-skipped') {
+        return skipProfile()
+      }
       if (answer === 'ok') {
         finish()
         return { outcome: 'ok' }
@@ -4285,7 +4351,12 @@ export async function reconnectMcpWithCause(
     const textIssued = nextRowReadOrder()
     const textRow = await readPersonaOwnRow(key, { site: 'reconnect', what: 'before text' })
     const textSpan: RowReadSpan = { issued: textIssued, returned: nextRowReadOrder() }
+    if (!ownsReconnect()) return stale()
     if (textRow.kind === OWN_ROW_READ_SKIPPED) return { outcome: 'transient' }
+    if (textRow.kind === OWN_ROW_READ_ROW) {
+      const profile = agentProfileForRow(textRow.row.agent)
+      if (!profile || profile.recoversOwnMcpSession) return skipProfile()
+    }
     if (textRow.kind !== OWN_ROW_READ_ROW || textRow.latched || textRow.row.labels?.tag_prompt !== '1' || textRow.row.relay_mode !== 'on' ||
         isCoveredRow(textRow.row) ||
         textRow.row.session_id !== row.session_id || textRow.row.launch_started_at !== row.launch_started_at ||
@@ -4310,15 +4381,22 @@ export async function reconnectMcpWithCause(
       textCall = false
       if (!personaEligibleNow(key)) return { outcome: "transient" }
       if (!saveStep('text-ready')) return holdSubmissionInput(key, unknownInputFacts())
+      if (!ownsReconnect()) return stale()
       if (life) await life.pause(ENTER_DELAY_MS)
       else await new Promise(resolve => setTimeout(resolve, ENTER_DELAY_MS))
     }
+    if (!ownsReconnect()) return stale()
     if (life && (!life.active(key) || life.owner(key) !== 'reconnect')) return { outcome: 'transient' }
     if (personaLatchedNow(key) || isOwnRowOldLifeHeld(key) || hasOpenKillFailureAlert(key)) return defer()
     const enterIssued = nextRowReadOrder()
     const enterRow = await readPersonaOwnRow(key, { site: 'reconnect', what: 'before Enter' })
     const enterSpan: RowReadSpan = { issued: enterIssued, returned: nextRowReadOrder() }
+    if (!ownsReconnect()) return stale()
     if (enterRow.kind === OWN_ROW_READ_SKIPPED) return { outcome: 'transient' }
+    if (enterRow.kind === OWN_ROW_READ_ROW) {
+      const profile = agentProfileForRow(enterRow.row.agent)
+      if (!profile || profile.recoversOwnMcpSession) return skipProfile()
+    }
     // the final read is awaited; a teardown, shutdown or
     // concurrent latch/hold during it must still prevent the control key.
     if (enterRow.kind !== OWN_ROW_READ_ROW || enterRow.latched || enterRow.row.labels?.tag_prompt !== '1' || enterRow.row.relay_mode !== 'on' ||
@@ -4333,7 +4411,7 @@ export async function reconnectMcpWithCause(
     if (!personaEligibleNow(key)) return { outcome: "transient" }
     if (!clearRecord()) return holdSubmissionInput(key, unknownInputFacts())
     if (getInput() === input) clearInput()
-    life?.clearDeferred(key)
+    if (ownsReconnect()) life?.clearDeferred(key)
     return { outcome: 'ok' }
   } catch (err) {
     if (err instanceof PersonaEligibilityChanged || !personaEligibleNow(key)) return { outcome: 'transient' }
@@ -4357,14 +4435,15 @@ export async function reconnectMcpWithCause(
     }
     if (textCall && deliveryTextWasRefused(err) && !clearRecord()) return holdSubmissionInput(key, unknownInputFacts())
     if (textCall && deliveryTextWasRefused(err) && getInput() === input) clearInput()
+    if (!ownsReconnect()) return stale()
     const deliveryKeyFailureOutcome = await reconnectAnswerTo(key, lastRead, ref, err)
     if (!personaEligibleNow(key)) return { outcome: 'transient' }
     if (deliveryKeyFailureOutcome.outcome === 'dead-session') {
       if (getInput() === input) clearInput()
-      life?.clearDeferred(key)
+      if (ownsReconnect()) life?.clearDeferred(key)
       // an answer with no Full Row of its own carries this reconnect's newest one.
       if (deliveryKeyFailureOutcome.row === undefined) return { ...deliveryKeyFailureOutcome, row: newest.row, rowSpan: newest.span }
-    } else life?.defer(key)
+    } else deferMcpReconnect()
     return deliveryKeyFailureOutcome
   } finally { release?.() }
 }
@@ -4641,6 +4720,8 @@ function latchedAfterOwnRowRead(key: string, site: string, what: string, ref: st
 /** A running `waitForWaitingAndReconnect`, which the persona's teardown can cancel. */
 interface WorkingRowWait {
   cancelled: boolean
+  /** Original MCP work, retained through the wait's reads and caller handoff. */
+  reconnectOwnership: McpReconnectOwnership
   /** Ends the wait's current poll sleep at once (a no-op between sleeps). */
   wake: () => void
   /**
@@ -4893,7 +4974,9 @@ export function waitPollStatusErrorLine(ref: string, described: string, errorCla
  * it, and raise the once-per-episode not-connected notice, so the persona is
  * never left down silently. Returns the wait's outcome, `not-reconnected`.
  */
-function reportWaitEndedDisconnected(key: string, config: PersonaConfig, report: WaitEndedReport): 'not-reconnected' {
+function reportWaitEndedDisconnected(key: string, config: PersonaConfig, report: WaitEndedReport): 'not-reconnected' | 'profile-skipped' {
+  const profile = runningAgentProfileOf(key)
+  if (!profile || profile.recoversOwnMcpSession) return 'profile-skipped'
   console.error(waitEndedDisconnectedLine(report, config.session_restart_delay))
   if (config.session_restart_delay === 0) notifyPersonaNotConnected(key, report.notice)
   return 'not-reconnected'
@@ -6688,8 +6771,9 @@ export async function waitForWaitingAndReconnectWithCause(
   config: PersonaConfig,
   ref: string = keyRef(key),
   compared?: HeldRowEvidence,
+  ownership: McpReconnectOwnership = captureMcpReconnectOwnership(key),
 ): Promise<WaitReconnectResult> {
-  const wait: WorkingRowWait = { cancelled: cancelledLaunchWaits.has(key), wake: () => {} }
+  const wait: WorkingRowWait = { cancelled: cancelledLaunchWaits.has(key), wake: () => {}, reconnectOwnership: ownership }
   workingRowWaits.set(key, wait)
   try {
     const end = await waitForWorkingRow(key, config, ref, wait, compared)
@@ -6723,7 +6807,7 @@ async function reconnectInWait(
   lastRead: LatchRowState,
   deadEnd: WaitDeadEnd,
 ): Promise<WaitEnd> {
-  const result = await reconnectMcpWithCause(key, lastRead, ref)
+  const result = await reconnectMcpWithCause(key, lastRead, ref, { ownership: wait.reconnectOwnership })
   if (result.outcome === 'dead-session') {
     const end: WaitDeadSession = {
       outcome: 'dead-session',
@@ -6891,6 +6975,10 @@ async function waitForWorkingRow(
     const upgrade = await inspectPersonaUpgrade(key, persona, true, (row, span) => takeIn({ row, span }))
     if (waitMustEnd(key, wait)) return endWait(ref, wait)
     if (upgrade === 'replacing') return 'transient'
+    if (!AGENT_DIRECTOR_DEAD_STATES.has(state) && state !== 'pending') {
+      const profile = runningAgentProfileOf(key)
+      if (!profile || profile.recoversOwnMcpSession) return 'profile-skipped'
+    }
     if (upgrade !== 'current' && !AGENT_DIRECTOR_DEAD_STATES.has(state)) {
       await sleepUnlessCancelled(wait, pollIntervalMs)
       continue
@@ -7025,6 +7113,7 @@ export const SPAWN_ACTION_RETRYING = 'retrying'
 
 /** This reconnect attempt has no automatic retry owner; another recovery policy may own the persona. */
 export const SPAWN_ACTION_RECONNECT_DISABLED = 'reconnect-disabled'
+export const SPAWN_ACTION_PROFILE_SKIPPED = 'profile-skipped'
 
 /** `sequence-waiting` held back by a live-row sequence. */
 export const SEQUENCE_WAITING_CAUSE_LIVE_ROW_SEQUENCE = 'live-row-sequence'
@@ -7064,6 +7153,7 @@ export interface SpawnPersonaResult {
      * `launchSession` answers 'skipped', without arming a competing retry.
      */
     | typeof SPAWN_ACTION_RECONNECT_DISABLED
+    | typeof SPAWN_ACTION_PROFILE_SKIPPED
     | 'no-op'
     | 'failed'
     | 'fresh-after-amnesia'
@@ -12886,6 +12976,8 @@ function retiredKeyAtCollision(
 async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
   const { persona, config, isStartup, ref, hooks } = run
   const { key } = persona
+  const life = deliveryLifecycle, request = life?.coveredReconnect(key), reconnectRun = life?.coveredReconnectRun(key)
+  const ownership = { life, request, run: reconnectRun }
   // Collision-handling: get-then-act ---
   // the collision `get` is the shared own-row read. A read
   // that latched the persona (its own row reading `pending` with no launch
@@ -12974,8 +13066,9 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
   if (!comparison.tagPrompt) {
     // working/check_permission wait for a fresh eligible read.
     hooks?.onWorkingRowWait?.()
-    const waited = await waitForWaitingAndReconnectWithCause(key, config, ref)
+    const waited = await waitForWaitingAndReconnectWithCause(key, config, ref, undefined, ownership)
     if (waited.outcome === 'dead-session') return ladderGetThenAct(run)
+    if (waited.outcome === 'profile-skipped') return { key, action: SPAWN_ACTION_PROFILE_SKIPPED }
     if (waited.outcome === WAIT_OUTCOME_LATCHED) return { key, action: 'latched' }
     if (waited.stopping) return { key, action: 'failed', stopping: true }
     return { key, action: isLiveRowSequenceRunning(key) ? 'sequence-waiting' : SPAWN_ACTION_RETRYING }
@@ -13007,6 +13100,15 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
     })
   }
 
+  if (state === 'waiting' || state === 'working') {
+    const profile = agentProfileForRow(row.agent)
+    if (!profile || profile.recoversOwnMcpSession) {
+      if (ownsMcpReconnect(deliveryLifecycle, key, ownership)) retireProfileSkippedReconnect(life, key, request, reconnectRun)
+      return { key, action: SPAWN_ACTION_PROFILE_SKIPPED }
+    }
+    if (!ownsMcpReconnect(deliveryLifecycle, key, ownership)) return { key, action: 'deferred' }
+  }
+
   if (state === 'waiting') {
     // one `send-keys`, never retried, with the collision
     // `get`'s `waiting` as its last read. A 'dead-session' answer, whatever
@@ -13017,7 +13119,8 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
     // `row-not-interactive` and `row-absent` are never taken as proof that
     // the worker is gone. A 'transient' answer types
     // nothing and counts nothing.
-    const result = await reconnectMcpWithCause(key, lastRead, ref, { isStartup })
+    const result = await reconnectMcpWithCause(key, lastRead, ref, { isStartup, ownership })
+    if (result.outcome === 'profile-skipped') return { key, action: SPAWN_ACTION_PROFILE_SKIPPED }
     // the reconnect's own Full Row, when it read one, replaces the collision row whole.
     if (result.outcome === 'dead-session') return deadSessionRoute(run, evidenceAfter(held, result), state, result.deadCause, result.finishedState, lastRead)
     if (result.outcome === 'input-unconfirmed') return { key, action: SPAWN_ACTION_RETRYING }
@@ -13044,8 +13147,9 @@ async function ladderGetThenAct(run: LadderRun): Promise<SpawnPersonaResult> {
     // caller (the start pass lets the launch go on in the background).
     hooks?.onWorkingRowWait?.()
     // the collision row and its span: the wait carries a later row only when proven newer.
-    const waited = await waitForWaitingAndReconnectWithCause(key, config, ref, held)
+    const waited = await waitForWaitingAndReconnectWithCause(key, config, ref, held, ownership)
     const { outcome } = waited
+    if (outcome === 'profile-skipped') return { key, action: SPAWN_ACTION_PROFILE_SKIPPED }
     // the persona latched during the wait (a CONFLICT
     // or UNUSABLE NAME at a read, a note its transcript `get` read, or a
     // latch set elsewhere): nothing more for it.
@@ -17579,6 +17683,7 @@ export async function startupSessionManager(
         succeeded++
         break
       case SPAWN_ACTION_RECONNECT_DISABLED:
+      case SPAWN_ACTION_PROFILE_SKIPPED:
         notReconnected++
         break
       case 'fresh-after-amnesia':
@@ -17906,7 +18011,7 @@ export async function launchSession(
   if (!personaEligibleNow(key)) return 'skipped'
   // A latched or held persona, or a retired reconnect attempt, records
   // nothing and cannot rearm a competing retry timer.
-  if (result.action === 'deferred' || result.action === 'latched' || result.action === 'held' || result.action === SPAWN_ACTION_RECONNECT_DISABLED || result.stopping) {
+  if (result.action === 'deferred' || result.action === 'latched' || result.action === 'held' || result.action === SPAWN_ACTION_RECONNECT_DISABLED || result.action === SPAWN_ACTION_PROFILE_SKIPPED || result.stopping) {
     return 'skipped'
   }
   // inside the latch re-check's run of the restart

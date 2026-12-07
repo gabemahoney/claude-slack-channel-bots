@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
 import { createAdInputHoldStore, createAdInputHoldIo } from './ad-input-holds.ts'
 import { clearDeliveredInputHold } from './ad-input-custody.ts'
+import { noteMcpConnected, forgetMcpDeliveryState, clearMcpDeliveryState, hasDeliveryReceiptSinceMcpConnected } from './mcp-delivery-state.ts'
+import { runningAgentProfileOf } from './running-agent.ts'
 import { setSubmissionInputServices, prepareSubmissionInput } from './session-manager.ts'
 import { buildAdInputHoldNotice, buildAdDeliveryUnconfirmedNotice, buildAdInputOutcomeLine } from './ad-input-notices.ts'
 /**
@@ -67,10 +69,10 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { createLaunchPromptPreparer, promptFileFailureLine, writeSharedPromptFile } from './bot-system-prompt.ts'
 import { scrubProcessEnv } from './child-env.ts'
 import type { Client } from 'agent-director'
-import { createDeliveryEngines, createDeliveryLifecycle, type DeliveryEngines, type DeliveryLifecycle, type DeliveryEngineEvent } from './delivery-engine.ts'
+import { createDeliveryEngines, createDeliveryLifecycle, mayScheduleMcpReconnect, ownsMcpReconnect, retireProfileSkippedReconnect, type McpReconnectOwnership, type DeliveryEngines, type DeliveryLifecycle, type DeliveryEngineEvent } from './delivery-engine.ts'
 import { createDeliveryAdScope } from './delivery-ad-scope.ts'
 import { buildCoveredDeliveryBlockedNotice } from './covered-delivery.ts'
-import { setDeliveryLifecycle, setDeliveryPersonaLookup, inspectPersonaUpgrade, isTagUpgradePending, hasNotConnectedEpisode, applyDeliveryOwnRowRead, handleDeliveryKeyError, handleDeliveryReadError, recoverDeliveryGone, refreshDeliveryTranscript } from './session-manager.ts'
+import { setDeliveryLifecycle, getDeliveryLifecycle, setDeliveryPersonaLookup, inspectPersonaUpgrade, isTagUpgradePending, hasNotConnectedEpisode, applyDeliveryOwnRowRead, handleDeliveryKeyError, handleDeliveryReadError, recoverDeliveryGone, refreshDeliveryTranscript } from './session-manager.ts'
 import type { WebClient } from '@slack/web-api'
 import { join, resolve } from 'path'
 import { fileURLToPath } from 'url'
@@ -137,6 +139,7 @@ import {
   launchSession,
   notifyDisconnectedWithAutoRestartDisabled,
   notifyPersonaNotConnected,
+  notifyAgentManagedNotConnected,
   notifyRestartCapReached,
   PROMPT_ROW_STATES,
   readPersonaOwnPane,
@@ -921,6 +924,8 @@ export function _buildRestartDisconnectedPersona(
     )
     switch (branch) {
       case 'not-raised':
+        const profile = runningAgentProfileOf(key)
+        if (!profile || profile.recoversOwnMcpSession) return
         // Session-id resume is owned by agent-director; launchSession
         // relaunches the persona in its own working directory.
         deps.scheduleRestart(key, persona.working_directory)
@@ -1180,6 +1185,7 @@ async function handleInitialized(
   // Promote pending → registered (removes from pendingSessionMap internally;
   // the pending stub becomes the registered entry).
   registerSession(realCwd, persona.key, pendingId, undefined, incarnation)
+  noteMcpConnected(persona.key)
   forgetNotConnectedEpisode(persona.key)
 
   // Register MCP session ID for future HTTP request routing
@@ -1682,6 +1688,7 @@ async function shutdown(reason: string, exitCode = 0): Promise<void> {
   // synchronous stop above, before closing the transports and clients.
   const remindersStopping = replyReminders?.stop()
   const deliveryStopping = deliveryEngines?.stop()
+  clearMcpDeliveryState()
   memoryHolds?.stop()
   postHolds?.stop()
   unsubscribePostHolds?.()
@@ -2138,16 +2145,26 @@ export function _buildReconnectSessionAdapter(
   isLatched?: (key: string) => boolean,
   appliedPersona: (key: string) => Persona | undefined = getAppliedPersona,
   options: { noNotice?: boolean } = {},
-):(key: string) => Promise<'success' | ReconnectEscalateDead | 'transient' | 'pending'> {
+):(key: string) => Promise<'success' | ReconnectEscalateDead | 'transient' | 'pending' | 'profile-skipped'> {
   // `key` is the persona key.
-  const run: (key: string) => Promise<'success' | ReconnectEscalateDead | 'transient' | 'pending' | 'retry-disabled'> = async (key: string) => {
+  const run = async (key: string, deferMcpReconnect: () => void, ownership: McpReconnectOwnership): Promise<'success' | ReconnectEscalateDead | 'transient' | 'pending' | 'retry-disabled' | 'profile-skipped'> => {
+    const life = ownership.life
+    const ownsReconnect = () => ownsMcpReconnect(getDeliveryLifecycle(), key, ownership)
+    if (!ownsReconnect()) return 'transient'
     if (stopExpiredCoveredReconnect(key)) return 'retry-disabled'
     prepareSubmissionInput(key)
     const upgrade = await inspectPersonaUpgrade(key, getPersona?.(key) ?? appliedPersona(key))
-    if (upgrade !== 'current') { if (!isLiveRowSequenceRunning(key)) deliveryLifecycle?.defer(key); return 'transient' }
-    if (getSessionByPersona(key)?.connected === true && !deliveryLifecycle?.reconnectInput(key) && !deliveryLifecycle?.inputHeld(key) && !deliveryLifecycle?.coveredReconnect(key) && !deliveryLifecycle?.coveredReconnectRun(key)) { deliveryLifecycle?.clearDeferred(key); return 'success' }
-    if (deliveryLifecycle?.owner(key) !== undefined && deliveryLifecycle.owner(key) !== 'free') { deliveryLifecycle.defer(key); return 'transient' }
-    if (deliveryLifecycle && !await deliveryLifecycle.recoverBeforeReconnect(key)) { if (!isLiveRowSequenceRunning(key)) deliveryLifecycle.defer(key); return 'transient' }
+    if (!ownsReconnect()) return 'transient'
+    if (upgrade !== 'current') {
+      // The inspection's refusal/replacement retains its own outcome and retry
+      // owner; only a supported MCP recovery may retain this timer as well.
+      deferMcpReconnect()
+      return 'transient'
+    }
+    if (getSessionByPersona(key)?.connected === true && !life?.reconnectInput(key) && !life?.inputHeld(key) && !life?.coveredReconnect(key) && !life?.coveredReconnectRun(key)) { life?.clearDeferred(key); return 'success' }
+    if (life?.owner(key) !== undefined && life.owner(key) !== 'free') { deferMcpReconnect(); return 'transient' }
+    if (life && !await life.recoverBeforeReconnect(key)) { deferMcpReconnect(); return 'transient' }
+    if (!ownsReconnect()) return 'transient'
     let state: string
     // a `pending` row's raw launch start, for `deferPendingRow`.
     let launchStartedAt: string | undefined
@@ -2176,6 +2193,7 @@ export function _buildReconnectSessionAdapter(
     // the state read is awaited, and the persona may have
     // latched elsewhere meanwhile; a latched persona gets no pane read, sweep
     // or notice, and nothing typed.
+    if (!ownsReconnect()) return 'transient'
     const latchedNow = (): boolean => reconnectLatchedAt(key, isLatched)
     if (latchedNow()) return 'transient'
     // a retired key's old life, and a held own row,
@@ -2185,9 +2203,7 @@ export function _buildReconnectSessionAdapter(
     if (oldLife !== undefined) return replaceOwnRowOldLife(key, state, oldLife)
     if (!PROMPT_ROW_STATES.has(state)) endPromptRowDeferral(key)
     if (state === 'working' && isLaunchInFlight(key)) return 'transient'
-    if (PROMPT_ROW_STATES.has(state)) {
-      return promptRowReconnectVerdict(key, state, latchedNow, options.noNotice)
-    } else if (state === 'pending') {
+    if (state === 'pending') {
       // A deliberate deviation from the contract ("at each retry"): no
       // pending-row rule run here. This branch is reached only in a race,
       // since the probe had just read the row live and not `pending`, and
@@ -2196,6 +2212,11 @@ export function _buildReconnectSessionAdapter(
       await deferPendingRow(key, launchStartedAt, appliedPersona, { mayRunRule: false })
       return 'pending'
     }
+    if (!AGENT_DIRECTOR_DEAD_STATES.has(state)) {
+      const profile = runningAgentProfileOf(key)
+      if (!profile || profile.recoversOwnMcpSession) return 'profile-skipped'
+    }
+    if (PROMPT_ROW_STATES.has(state)) return promptRowReconnectVerdict(key, state, latchedNow, options.noNotice, ownership)
     // Widened return type (single counting site): surface the
     // ReconnectOutcome to restart.ts so it can call recordSuccess on the
     // success path. Map the ReconnectOutcome onto the restart union —
@@ -2243,7 +2264,9 @@ export function _buildReconnectSessionAdapter(
     if (oldLifeNow !== undefined) return replaceOwnRowOldLife(key, state, oldLifeNow)
     // the reconnect's last read is this adapter's
     // `status` read; the fresh waiting row still decides before keys.
-    const result = await reconnectMcpWithCause(key, latchRowStateRead(state))
+    if (!ownsReconnect()) return 'transient'
+    const result = await reconnectMcpWithCause(key, latchRowStateRead(state), undefined, { ownership })
+    if (result.outcome === 'profile-skipped') return 'profile-skipped'
     if (result.outcome === 'ok') return 'success'
     if (result.outcome === 'transient' && result.retryDisabled) return 'retry-disabled'
     if (result.outcome === 'dead-session') {
@@ -2278,12 +2301,26 @@ export function _buildReconnectSessionAdapter(
     return 'transient'
   }
   return async key => {
-    if (deliveryLifecycle?.deferred(key)) deliveryLifecycle.defer(key)
-    const result = await run(key)
-    if (result === 'retry-disabled') { if (!deliveryLifecycle?.coveredReconnect(key) && !deliveryLifecycle?.coveredReconnectRun(key)) deliveryLifecycle?.clearDeferred(key); return 'transient' }
+    const life = getDeliveryLifecycle(), request = life?.coveredReconnect(key), runBefore = life?.coveredReconnectRun(key)
+    const ownership = { life, request, run: runBefore }
+    // Every deferral, including those after run's awaits, belongs to these
+    // original captures. A newer lifecycle or continuation keeps its deadline.
+    const deferMcpReconnect = (): void => {
+      if (life !== getDeliveryLifecycle()) return
+      if (mayScheduleMcpReconnect(life, key, request, runBefore) && !isLiveRowSequenceRunning(key)) life?.defer(key)
+    }
+    if (mayScheduleMcpReconnect(life, key, request, runBefore) && life?.deferred(key)) life.defer(key)
+    const result = await run(key, deferMcpReconnect, ownership)
+    if (!ownsMcpReconnect(getDeliveryLifecycle(), key, ownership)) return result === 'retry-disabled' ? 'transient' : result
+    if (result === 'profile-skipped') { retireProfileSkippedReconnect(life, key, request, runBefore); return result }
+    if (result === 'retry-disabled') { if (!life?.coveredReconnect(key) && !life?.coveredReconnectRun(key)) life?.clearDeferred(key); return 'transient' }
     if (result === 'transient' || result === 'pending') {
-      if (!isLiveRowSequenceRunning(key) && !deliveryLifecycle?.deferred(key)) deliveryLifecycle?.defer(key)
-    } else if (!deliveryLifecycle?.coveredReconnect(key) && !deliveryLifecycle?.coveredReconnectRun(key)) deliveryLifecycle?.clearDeferred(key)
+      if (result === 'pending') {
+        if (!isLiveRowSequenceRunning(key) && !life?.deferred(key)) life?.defer(key)
+      } else if (mayScheduleMcpReconnect(life, key, request, runBefore)) {
+        if (!life?.deferred(key)) deferMcpReconnect()
+      } else retireProfileSkippedReconnect(life, key, request, runBefore)
+    } else if (!life?.coveredReconnect(key) && !life?.coveredReconnectRun(key)) life?.clearDeferred(key)
     return result
   }
 }
@@ -2550,7 +2587,10 @@ async function promptRowReconnectVerdict(
   state: string,
   latchedNow: () => boolean,
   noNotice = false,
-): Promise<ReconnectEscalateDead | 'transient'> {
+  ownership: McpReconnectOwnership,
+): Promise<ReconnectEscalateDead | 'transient' | 'profile-skipped'> {
+  const profile = runningAgentProfileOf(key)
+  if (!profile || profile.recoversOwnMcpSession) return 'profile-skipped'
   if (isLaunchInFlight(key)) {
     console.error(`[slack] reconnectSession: persona=${key} is ${state} and a launch for it is in flight — deferring to a later tick`)
     return 'transient'
@@ -2561,7 +2601,7 @@ async function promptRowReconnectVerdict(
     lastRead: latchRowStateRead(state),
     site: PROMPT_ROW_PANE_READ_SITE,
   })
-  if (read.kind === 'skipped') return 'transient'
+  if (!ownsMcpReconnect(getDeliveryLifecycle(), key, ownership) || read.kind === 'skipped') return 'transient'
   if (read.kind === PANE_READ_LATCHED) {
     console.error(promptRowLatchedLine(key, state))
     return 'transient'
@@ -2576,7 +2616,7 @@ async function promptRowReconnectVerdict(
   if (latchedNow()) return 'transient'
   switch (read.kind) {
     case PANE_READ_PANE:
-      return promptRowDeferral(key, state, latchedNow, noNotice)
+      return promptRowDeferral(key, state, latchedNow, noNotice, ownership)
     case PANE_READ_GONE:
       endPromptRowDeferral(key)
       console.error(promptRowPaneGoneLine(key, state, read))
@@ -2589,7 +2629,7 @@ async function promptRowReconnectVerdict(
     case PANE_READ_CONFIG:
     case PANE_READ_UNCLASSIFIED:
       console.error(promptRowTakenAsAliveLine(key, state, read))
-      return promptRowDeferral(key, state, latchedNow, noNotice)
+      return promptRowDeferral(key, state, latchedNow, noNotice, ownership)
     case PANE_READ_ENVIRONMENT:
       console.error(promptRowPaneReadEnvironmentLine(key, state, read))
       return 'transient'
@@ -2615,8 +2655,12 @@ async function promptRowDeferral(
   state: string,
   latchedNow: () => boolean,
   noNotice = false,
-): Promise<ReconnectEscalateDead | 'transient'> {
+  ownership: McpReconnectOwnership,
+): Promise<ReconnectEscalateDead | 'transient' | 'profile-skipped'> {
+  const profile = runningAgentProfileOf(key)
+  if (!profile || profile.recoversOwnMcpSession) return 'profile-skipped'
   const deferral = await checkPromptRowDeferral(key, state)
+  if (!ownsMcpReconnect(getDeliveryLifecycle(), key, ownership)) return 'transient'
   if (deferral === 'escalate') return escalateDeadWith(DEAD_SESSION_CAUSE_ROW_READ_FINISHED)
   if (deferral === 'refused') return 'transient'
   // latched after the sweep (its line is logged there): no notice.
@@ -2624,8 +2668,10 @@ async function promptRowDeferral(
   // latched elsewhere while the read or the deferral check was
   // awaited (the gate logs its line): no notice.
   if (latchedNow()) return 'transient'
+  const currentProfile = runningAgentProfileOf(key)
+  if (!currentProfile || currentProfile.recoversOwnMcpSession) return 'profile-skipped'
   // a failed read preserves prompt-row liveness retries,
-  deliveryLifecycle?.defer(key)
+  ownership.life?.defer(key)
   return deferPromptRow(key, state, noNotice)
 }
 
@@ -4275,7 +4321,7 @@ export async function main(): Promise<void> {
     // no persona left in the applied configuration waits on is stopped.
     forgetOldLifeWaits,
     forgetFailures,
-    forgetDisconnectedStreak,
+    forgetDisconnectedStreak: (key) => { forgetDisconnectedStreak(key); forgetMcpDeliveryState(key) },
     forgetNotConnectedEpisode,
     // the teardown forgets the key's latch silently
     // (no observer call, no post, no line) three times: in its first group,
@@ -4549,6 +4595,7 @@ export async function main(): Promise<void> {
   // Initialize restart module with library-backed adapters. Every key is a
   // persona key.
   initRestart({
+    runningAgentProfile: runningAgentProfileOf,
     canRestart: canRelaunch,
     isSessionAlive: isSessionAliveAdapter,
     inspectUpgrade: async key => (await inspectPersonaUpgrade(key)) !== 'current',
@@ -4731,6 +4778,8 @@ export async function main(): Promise<void> {
 
   // Initialize and start the health-check poller.
   initHealthCheck({
+    runningAgentProfile: runningAgentProfileOf,
+    hasDeliveryReceiptSinceMcpConnected,
     isSessionAlive: isSessionAliveAdapter,
     isReconnectDeferred: key => !!deliveryLifecycle?.deferred(key),
     inspectUpgrade: async key => (await inspectPersonaUpgrade(key)) !== 'current',
@@ -4761,7 +4810,7 @@ export async function main(): Promise<void> {
     // instead of being left down silently; the episode ends when the tick
     // finds it deliverable again.
     isAutoRestartDisabled: () => appliedConfig.session_restart_delay === 0,
-    notifyNotConnected: notifyDisconnectedWithAutoRestartDisabled,
+    notifyNotConnected: (key, cause) => cause === 'agent-managed' ? notifyAgentManagedNotConnected(key) : notifyDisconnectedWithAutoRestartDisabled(key),
     endNotConnectedEpisode: forgetNotConnectedEpisode,
     // a tick that finds the persona `live`, connected and with
     // its stream ends its tmux-unresponsive condition, with that reading.

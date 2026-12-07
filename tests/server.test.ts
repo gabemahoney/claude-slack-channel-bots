@@ -1,3 +1,4 @@
+import { _resetRunningAgents } from '../src/running-agent.ts'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
 import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
@@ -1611,7 +1612,7 @@ describe('_buildReconnectSessionAdapter', () => {
       get readPaneError() { return opts.paneError },
       readPaneQueue: opts.paneQueue,
       getCalls,
-      get getResult() { return opts.getRow && findMissingCalls.length === 0 ? { ...opts.getRow, liveness_note: undefined } : opts.getRow ?? cannedGetResult({ instance_id: 'cscb_C1', state: opts.statusState ?? 'waiting', ...opts.row, ...('launchStartedAt' in opts ? { launch_started_at: opts.launchStartedAt } : {}) }) },
+      getFn: (params) => opts.getRow && findMissingCalls.length === 0 ? { ...opts.getRow, liveness_note: undefined } : opts.getRow ?? cannedGetResult({ instance_id: params.instance_id, state: opts.statusState ?? 'waiting', ...opts.row, ...('launchStartedAt' in opts ? { launch_started_at: opts.launchStartedAt } : {}) }),
     })
     _resetOutageState()
     const triggers = opts.triggers
@@ -1661,6 +1662,7 @@ describe('_buildReconnectSessionAdapter', () => {
   let dir: string
 
   beforeEach(() => {
+    _resetRunningAgents()
     dir = mkdtempSync(join(tmpdir(), 'server-reconnect-'))
     // The escalate-dead sweep is memoized (10s TTL). Clear the memo so a
     // sweep from another test can't satisfy this test's findMissing assertion —
@@ -1678,6 +1680,28 @@ describe('_buildReconnectSessionAdapter', () => {
     _resetNotConnectedEpisodes()
     _resetNow()
     rmSync(dir, { recursive: true, force: true })
+  })
+
+  test.each([false, true].flatMap(noNotice => [CODEX_PROFILE.agent, undefined, 'unsupported-private-agent'].map(agent => [noNotice, agent] as const)))('profile skip: noNotice=%p, actual row=%p ends after the existing upgrade read', async (noNotice, agent) => {
+    const clock = createFakeClock(), life = createDeliveryLifecycle({ clock })
+    const key = 'C1', triggers: Array<{ key: string; kind: string }> = []
+    const row = cannedGetResult({ instance_id: personaInstanceId(key), state: 'check_permission', agent: agent as 'codex' })
+    const h = makeHarness({ noNotice, statusState: row.state, getRow: row, triggers })
+    const notices: unknown[] = []
+    setSessionNotifier((...args) => { notices.push(args) })
+    life.defer(key)
+    _setDeliveryLifecycle(life)
+    try {
+      expect(await h.adapter(key)).toBe('profile-skipped')
+      expect(h.getCalls).toEqual([{ instance_id: row.instance_id }])
+      expect(h.statusCalls).toEqual([{ instance_id: row.instance_id }])
+      expect([h.readPaneCalls, h.findMissingCalls, h.sendKeysCalls, h.resumeCalls, h.killCalls, h.spawnCalls]).toEqual([[], [], [], [], [], []])
+      expect([notices, triggers]).toEqual([[], []])
+      expect(life.deferred(key)).toBeUndefined()
+      expect(clock.pendingCount()).toBe(0)
+      expect(getFailureCount(key)).toBe(0)
+      assertNoLeak([h.getCalls, notices, triggers])
+    } finally { await life.stop(); _setDeliveryLifecycle(undefined); setSessionNotifier(undefined) }
   })
 
   // the timer caller suppresses notices, never pane checks or

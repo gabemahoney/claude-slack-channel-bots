@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { CLAUDE_PROFILE } from '../src/agent-profiles.ts'
 import { installLifecycleTrace, lifecycleProjection, reconnectLogProjection, waitForCoveredReconnect, type LifecycleSnapshot } from './integration/fixtures/shared-stub-lifecycle.ts'
 import { COVERED_RESUME_RESUMED, createCoveredReconnect } from '../src/covered-delivery.ts'
 import { pairReceipt, textHash } from './integration/fixtures/stub-submission-audit.ts'
@@ -61,9 +62,11 @@ async function runBarrier(fault = 'none') {
   let index = 0, state = 'waiting'
   // Exercise the production owner; the observer never calls pause or resume.
   const owner = createCoveredReconnect()
-  expect(await owner({ key: 'p', row: { ...before.row, busy_send: 'covered' } as any,
+  // The reconnect owner receives the full synthetic AD row, including its actual Agent.
+  const row = { ...before.row, agent: CLAUDE_PROFILE.agent, busy_send: 'covered' as const }
+  expect(await owner({ key: 'p', row: row as any,
     client: { binaryVersion: '0.19.0', getDelivery() {} } as any, ready: () => true, now: clock.now,
-    readRow: async () => ({ ...before.row, state, busy_send: 'covered' } as any),
+    readRow: async () => ({ ...row, state } as any),
     pause: async () => { calls.push('pause'); state = 'missing' },
     resume: async () => { calls.push('resume'); state = 'pending'; return COVERED_RESUME_RESUMED }, log() {}, notify() {} })).toBe('ok')
   const states = ['waiting', 'missing', 'ended', 'pending', 'working']

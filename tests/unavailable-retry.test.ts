@@ -1,3 +1,4 @@
+import { observeRunningAgentRow, runningAgentProfileOf } from '../src/running-agent.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 useImmediateTypingLifecycle()
 
@@ -135,6 +136,7 @@ import {
   RESTART_OUTCOME_PENDING_DEFERRED,
   RESTART_OUTCOME_RECONNECT_DEFERRED,
   RESTART_OUTCOME_RECONNECTED,
+  RESTART_OUTCOME_PROFILE_SKIPPED,
   RESTART_OUTCOME_REFUSED,
   RESTART_OUTCOME_SEQUENCE_WAITING,
   RESTART_OUTCOME_SHUTTING_DOWN,
@@ -211,6 +213,7 @@ import {
   UNAVAILABLE_RETRY_STOP_NOT_APPLIED,
   UNAVAILABLE_RETRY_STOP_NOT_UP,
   UNAVAILABLE_RETRY_STOP_RECOVERED,
+  UNAVAILABLE_RETRY_STOP_PROFILE_SKIPPED,
   UNAVAILABLE_RETRY_STOP_ROW_GONE,
   UNAVAILABLE_RETRY_STOP_ROW_LIVE,
   UNAVAILABLE_RETRY_STOP_RUN_FAILED,
@@ -323,7 +326,7 @@ import {
   expectUntouched,
   LATE_KILL_ANSWERS,
   launchThroughSequence,
-  makeRecoveryHarness,
+  makeRecoveryHarness as makeBaseRecoveryHarness,
   callCountsSince,
   ownRowsLiveThenMissing,
   pastSampleGrace,
@@ -1782,6 +1785,7 @@ describe('unavailable retry: the retry action’s decisions over stand-ins', () 
   test.each<[RestartRetryOutcome, UnavailableRetryOutcome]>([
     [RESTART_OUTCOME_ALREADY_CONNECTED, { kind: 'stop', reason: UNAVAILABLE_RETRY_STOP_RECOVERED }],
     [RESTART_OUTCOME_RECONNECTED, { kind: 'stop', reason: UNAVAILABLE_RETRY_STOP_RECOVERED }],
+    [RESTART_OUTCOME_PROFILE_SKIPPED, { kind: 'stop', reason: UNAVAILABLE_RETRY_STOP_PROFILE_SKIPPED }],
     [RESTART_OUTCOME_CAPPED, { kind: 'stop', reason: UNAVAILABLE_RETRY_STOP_CAPPED }],
     [RESTART_OUTCOME_NOT_UP, { kind: 'stop', reason: UNAVAILABLE_RETRY_STOP_NOT_UP }],
     [RESTART_OUTCOME_LAUNCH_SKIPPED, { kind: 'stop', reason: UNAVAILABLE_RETRY_STOP_LAUNCH_SKIPPED }],
@@ -4494,6 +4498,7 @@ describe('unavailable retry: the retry observer', () => {
 
 /** Every stop reason the module exports. */
 const ALL_STOP_REASONS: readonly string[] = [
+  UNAVAILABLE_RETRY_STOP_PROFILE_SKIPPED,
   UNAVAILABLE_RETRY_STOP_RECOVERED,
   UNAVAILABLE_RETRY_STOP_CAPPED,
   UNAVAILABLE_RETRY_STOP_NOT_UP,
@@ -5146,6 +5151,7 @@ describe('unavailable retry: ENVIRONMENT arms from any verb, is never counted, i
     const [key] = h.keys as [string]
     modelRow(h, 'waiting')
     await environmentLaunch(h, key)
+    observeRunningAgentRow(key, personaRow(h, key, { state: 'waiting' }))
     h.script({ sendKeysError: errTmuxNotAvailable(undefined, 'send-keys') })
     const before = callCounts(h)
 
@@ -5165,6 +5171,7 @@ describe('unavailable retry: ENVIRONMENT arms from any verb, is never counted, i
     const [key, other] = h.keys as [string, string]
     modelRow(h, 'waiting')
     await environmentLaunch(h, key)
+    observeRunningAgentRow(key, personaRow(h, key, { state: 'waiting' }))
     const before = callCounts(h)
 
     await retryNow(h, key)
@@ -8895,5 +8902,53 @@ describe('unavailable retry: nothing arms a persona\'s timer inside its latch re
     expect(hooked).toEqual([key])
     expect(h.controller.view(key)?.causes).toContain(UNAVAILABLE_RETRY_CAUSE_READ_ERROR)
     expectUntouched(h, other)
+  })
+})
+
+/** Pre-existing running rows for recovery controls; applied Agent is independent.
+ * Later ordinary reads and Launch Calls remain responsible for replacing them. */
+function makeRecoveryHarness(options: Parameters<typeof makeBaseRecoveryHarness>[0] = {}) {
+  const h = makeBaseRecoveryHarness(options)
+  for (const persona of h.config.personas) {
+    observeRunningAgentRow(persona.key, personaRow(h, persona.key, { agent: 'claude' }))
+  }
+  return h
+}
+
+
+describe('profile-skipped retry action and controller ownership', () => {
+  test('the real action stops its current timer without a loop, and a later ordinary cause can recover', async () => {
+    let outcome: RestartRetryOutcome = RESTART_OUTCOME_PROFILE_SKIPPED
+    const deps = fullModeDeps(outcome, { retry: async () => outcome })
+    const run = stopRun('recording'), rig = run.build(createFullModeRetryAction(deps))
+    rig.controller.arm(KEY, UNAVAILABLE)
+    await retryOnce(rig)
+    expect(run.steps).toEqual([['stopped', KEY, 'profile-skipped', stoppedLine(KEY, 'profile-skipped')]])
+    expect(rig.controller.isArmed(KEY)).toBe(false)
+    expect(rig.clock.pendingCount()).toBe(0)
+    await rig.clock.advance(waitMs(4))
+    expect(rig.attempts).toHaveLength(1)
+    expect(UNAVAILABLE_RETRY_TERMINAL_STOPS.has(UNAVAILABLE_RETRY_STOP_PROFILE_SKIPPED)).toBe(false)
+    outcome = RESTART_OUTCOME_ALREADY_CONNECTED
+    rig.controller.arm(KEY, UNAVAILABLE)
+    await retryOnce(rig)
+    expect(rig.attempts).toHaveLength(2)
+    expect(run.steps.at(-1)).toEqual(['stopped', KEY, UNAVAILABLE_RETRY_STOP_RECOVERED, stoppedLine(KEY, UNAVAILABLE_RETRY_STOP_RECOVERED)])
+  })
+
+  test('a late profile skip from an old entry cannot stop a replacement independent recovery owner', async () => {
+    const held = Promise.withResolvers<RestartRetryOutcome>()
+    const rig = makeRig(createFullModeRetryAction(fullModeDeps(RESTART_OUTCOME_PROFILE_SKIPPED, { retry: () => held.promise })))
+    rig.controller.arm(KEY, UNAVAILABLE)
+    await rig.clock.advance(waitMs(0))
+    rig.controller.stop(KEY, 'replaced')
+    rig.controller.arm(KEY, { kind: UNAVAILABLE_RETRY_CAUSE_KILL_FAILED })
+    const newer = rig.controller.view(KEY)
+    held.resolve(RESTART_OUTCOME_PROFILE_SKIPPED)
+    await rig.clock.flush()
+    expect(rig.controller.view(KEY)).toEqual(newer)
+    expect(rig.controller.view(KEY)?.causes).toEqual([UNAVAILABLE_RETRY_CAUSE_KILL_FAILED])
+    expect(rig.clock.pendingCount()).toBe(1)
+    rig.controller.stop(KEY, 'test-cleanup')
   })
 })

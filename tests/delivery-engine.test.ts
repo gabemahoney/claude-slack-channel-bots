@@ -27,16 +27,348 @@ import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken } from './test-helpers/creden
 import { makeRecoveryHarness, personaOf, personaRow, retryNow } from './test-helpers/recovery-harness.ts'
 import { balancedAfter, onlyCallArguments, stripComments } from './test-helpers/source-audit.ts'
 import { appendTranscript, codexPromptEntry, endedTurn, promptEntry, queueOperationEntry, replyEntry, writeTranscript } from './test-helpers/working-row-panes.ts'
-import { recordRunningAgentLaunch, runningAgentOf, watchRunningAgentRows } from '../src/running-agent.ts'
+import { _resetRunningAgents, observeRunningAgentRow, recordRunningAgentLaunch, runningAgentOf, watchRunningAgentRows } from '../src/running-agent.ts'
+import { clearMcpDeliveryState, forgetMcpDeliveryState, hasDeliveryReceiptSinceMcpConnected, noteMcpConnected } from '../src/mcp-delivery-state.ts'
+import { errSubmissionUnconfirmed } from './test-helpers/agent-director-stub.ts'
 import { withOutageDetection } from '../src/outage-state.ts'
 import { refusePersona, requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { createDeliveryReceiptReader } from '../src/delivery-receipt.ts'
 
 const harnesses: EngineHarness[] = []
-afterEach(async () => { for (const h of harnesses.splice(0).reverse()) await h.cleanup() })
-async function harness(options: Parameters<typeof makeEngineHarness>[0] = {}) { const h = await makeEngineHarness(options); harnesses.push(h); return h }
+afterEach(async () => {
+  for (const h of harnesses.splice(0).reverse()) await h.cleanup()
+  // Production-row compositions install this dependency; clear it only after
+  // their engines and queue work have settled, before another suite reads rows.
+  setDeliveryLifecycle(undefined)
+  clearMcpDeliveryState()
+})
+async function harness(options: Parameters<typeof makeEngineHarness>[0] = {}) { clearMcpDeliveryState(); const h = await makeEngineHarness(options); harnesses.push(h); return h }
 async function start(h: EngineHarness, key = 'alpha') { await h.tick(key) }
 async function delivered(h: EngineHarness, key = 'alpha') { await h.until(() => h.queue.openCount(key) === 0) }
+
+describe('profile-aware disconnected delivery', () => {
+  test.each((['claude', 'codex'] as const).flatMap(agent => [false, true].map(restarted => [agent, restarted] as const)))(
+    'actual %s overrides an unlaunched switch, with restart=%s', async (agent, restarted) => {
+    const h = await harness({ row: { agent }, configuredAgent: agent === 'claude' ? 'codex' : 'claude' })
+    h.p().connected = false
+    h.p().autoReceipt = false
+    await h.accept('first disconnected input')
+    if (restarted) { await h.restartServer(); expect(runningAgentOf('alpha')).toBeUndefined() }
+    await h.tick()
+    expect(runningAgentOf('alpha')).toBe(agent)
+    expect(h.engine.status('alpha')?.connected).toBe(false)
+    expect(h.engine.snapshot('alpha')?.r.mcp).toBe(agent === 'codex')
+    if (agent === 'claude') {
+      await h.advance(ENTER_DELAY_MS)
+      expect(h.keyCalls()).toEqual([])
+      h.lifecycle.defer('alpha')
+      await h.advance(NOT_NOW_RETRY_MS[0] + DELIVERY_ROW_POLL_MS)
+      expect(h.calls.filter(c => c.verb === 'reconnect').length).toBeGreaterThan(0)
+      h.p().connected = true
+    }
+    await h.until(() => h.keyCalls().some(c => c.params.key === 'Enter'))
+    expect(h.keyCalls().map(c => c.params)).toEqual([
+      { instance_id: 'cscb_alpha', text: 'first disconnected input', no_enter: true },
+      { instance_id: 'cscb_alpha', key: 'Enter' },
+    ])
+    expect(h.queue.openCount('alpha')).toBe(1)
+    expect(hasDeliveryReceiptSinceMcpConnected('alpha')).toBe(false)
+    appendTranscript(h.p().path, [(agent === 'codex' ? codexPromptEntry : promptEntry)('first disconnected input')])
+    await delivered(h)
+    expect(h.records().filter(r => r.kind === 'delivered')).toHaveLength(1)
+    expect(hasDeliveryReceiptSinceMcpConnected('alpha')).toBe(true)
+    if (agent === 'codex') {
+      expect(h.p().connected).toBe(false)
+      expect(h.calls.filter(c => c.verb === 'reconnect')).toEqual([])
+    }
+    expect(h.restarts).toEqual([])
+    assertNoLeak([h.calls, h.events, h.errors, h.records()])
+  })
+
+  test.each([undefined, 'future-agent', 7, 'foreign-row', 'missing-row'] as const)(
+    'disconnected unreadable identity %s cannot borrow configured Codex', async agent => {
+    const h = await harness({ configuredAgent: 'codex' })
+    h.p().connected = false
+    if (agent === 'foreign-row') h.p().row = { ...h.p().row, agent: 'codex', instance_id: 'cscb_other' }
+    else if (agent === 'missing-row') h.p().getError = errSpawnNotFound()
+    else h.p().row.agent = agent as GetResult['agent']
+    await h.accept('retain me')
+    await h.tick(); await h.advance(DELIVERY_ROW_POLL_MS)
+    expect(h.keyCalls()).toEqual([])
+    expect(h.queue.openCount('alpha')).toBe(1)
+    expect(runningAgentOf('alpha')).toBeUndefined()
+    expect(h.engine.snapshot('alpha')?.r.mcp).toBe(false)
+    expect(hasDeliveryReceiptSinceMcpConnected('alpha')).toBe(false)
+    expect(h.calls.filter(c => c.verb === 'reconnect')).toEqual([])
+  })
+
+  test.each(['working', 'unknown-agent', 'disconnect'] as const)('fresh Enter revalidation applies %s after disconnected Codex text', async change => {
+    const h = await harness({ row: { agent: 'codex' } })
+    h.p().connected = false
+    h.p().keyHook = params => {
+      if (params.no_enter) {
+        if (change === 'working') h.p().row.state = 'working'
+        if (change === 'unknown-agent') h.p().row.agent = undefined as unknown as GetResult['agent']
+      }
+      return undefined
+    }
+    await h.accept('guarded text'); await h.tick(); await h.advance(ENTER_DELAY_MS)
+    expect(h.keyCalls().map(c => c.params.key ?? c.params.text)).toEqual(change === 'disconnect' ? ['guarded text', 'Enter'] : ['guarded text'])
+    if (change !== 'disconnect') {
+      expect(h.queue.openCount('alpha')).toBe(1)
+      h.p().row = { ...h.p().row, agent: 'codex', state: 'waiting' }
+    }
+    await delivered(h)
+    expect(h.textCalls()).toHaveLength(1)
+    expect(h.p().connected).toBe(false)
+  })
+
+  test.each(['text', 'Enter'] as const)('disconnected Codex definite %s refusal rereads before retry and preserves the draft', async step => {
+    const h = await harness({ row: { agent: 'codex' } })
+    h.p().connected = false
+    let refused = false
+    h.p().keyHook = params => {
+      if (!refused && (step === 'text' ? params.no_enter : params.key === 'Enter')) {
+        refused = true
+        return errSubmissionUnconfirmed({ outcome: 'not_started', keys_sent: false, submission_confirmed: false, enter_may_have_been_sent: false })
+      }
+      return undefined
+    }
+    await h.accept('definite retry'); await h.tick(); await delivered(h)
+    const keys = h.keyCalls()
+    expect(keys.map(c => c.params.key ?? c.params.text)).toEqual(step === 'text' ? ['definite retry', 'definite retry', 'Enter'] : ['definite retry', 'Enter', 'Enter'])
+    const refusedCall = keys[step === 'text' ? 0 : 1]!, retriedCall = keys[step === 'text' ? 1 : 2]!
+    const between = h.calls.slice(h.calls.indexOf(refusedCall) + 1, h.calls.indexOf(retriedCall))
+    expect(between.some(c => c.verb === 'get')).toBe(true)
+    // A no-input Enter refusal keeps the text's intent; only refused text
+    // appends a refused record, otherwise replay would discard the draft.
+    expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(step === 'text' ? 1 : 0)
+    expect(h.records().filter(r => r.kind === 'delivered')).toHaveLength(1)
+    assertNoLeak([h.calls, h.events, h.errors, h.records()])
+  })
+
+  test.each((['text', 'Enter'] as const).flatMap(step => ['uncertain', 'undecodable'].map(outcome => [step, outcome] as const)))(
+    'disconnected Codex %s/%s retains receipt-only custody through failed reads and reopen', async (step, outcome) => {
+    const h = await harness({ row: { agent: 'codex' } })
+    h.p().connected = false; h.p().autoReceipt = false
+    h.p().keyHook = params => (step === 'text' ? params.no_enter : params.key === 'Enter')
+      ? errSubmissionUnconfirmed(outcome === 'undecodable' ? { outcome: 'future' } : { outcome: 'submission_unconfirmed', keys_sent: true, submission_confirmed: false, enter_may_have_been_sent: true }) : undefined
+    await h.accept('uncertain input'); await h.tick(); await h.advance(ENTER_DELAY_MS)
+    const keys = h.keyCalls().map(c => c.params)
+    expect(keys).toHaveLength(step === 'text' ? 1 : 2)
+    expect(h.records().some(r => r.kind === 'submission-blocked' && r.reason === 'ad-input-unconfirmed')).toBe(true)
+    h.p().getError = errCallTimeout('get')
+    await h.advance(RECEIPT_WAIT_MS * 2)
+    await h.restartServer()
+    h.p().getError = undefined
+    await h.advance(RECEIPT_WAIT_MS * 2)
+    expect(h.keyCalls().map(c => c.params)).toEqual(keys)
+    expect(h.queue.openCount('alpha')).toBe(1)
+    expect(hasDeliveryReceiptSinceMcpConnected('alpha')).toBe(false)
+    appendTranscript(h.p().path, [codexPromptEntry('uncertain input')])
+    await delivered(h)
+    expect(h.keyCalls().map(c => c.params)).toEqual(keys)
+    expect(hasDeliveryReceiptSinceMcpConnected('alpha')).toBe(true)
+    assertNoLeak([h.calls, h.events, h.errors, h.records()])
+  })
+
+  test.each(['connect', 'forget', 'stop', 'none'] as const)('native durable receipt completion respects %s during append', async boundary => {
+    const h = await harness({ row: { agent: 'codex' } })
+    h.p().connected = false; h.p().autoReceipt = false
+    await h.accept('multipart', 'alpha', ['first part', 'second part'])
+    await h.tick(); await h.advance(ENTER_DELAY_MS)
+    appendTranscript(h.p().path, [codexPromptEntry('first part')])
+    const writing = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    const append = h.queue.append.bind(h.queue)
+    h.queue.append = async (key, record) => {
+      if (record.kind === 'delivered') { writing.resolve(); await release.promise }
+      await append(key, record)
+    }
+    const ticking = h.engine.tick('alpha')
+    await writing.promise
+    expect(hasDeliveryReceiptSinceMcpConnected('alpha')).toBe(false)
+    expect(h.events.filter(e => e.type === 'delivered')).toEqual([])
+    let stopped: Promise<void> | undefined
+    if (boundary === 'connect') noteMcpConnected('alpha')
+    if (boundary === 'forget') forgetMcpDeliveryState('alpha')
+    if (boundary === 'stop') stopped = h.engine.stop()
+    release.resolve(); await ticking; await stopped
+    expect(h.records().filter(r => r.kind === 'delivered').map(r => r.part)).toEqual([1])
+    expect(h.queue.openCount('alpha')).toBe(1)
+    expect(hasDeliveryReceiptSinceMcpConnected('alpha')).toBe(boundary === 'none')
+    clearMcpDeliveryState()
+    await h.restartServer()
+    expect(hasDeliveryReceiptSinceMcpConnected('alpha')).toBe(false)
+    expect(h.records().filter(r => r.kind === 'delivered')).toHaveLength(1)
+  })
+
+  test.each([false, true])('native append retry keeps the observation epoch (connect=%s)', async connected => {
+    const h = await harness({ row: { agent: 'codex' } })
+    h.p().connected = false
+    await h.accept('one receipt'); h.failAppend('delivered')
+    await h.tick()
+    await h.until(() => h.errors.length === 1)
+    expect(hasDeliveryReceiptSinceMcpConnected('alpha')).toBe(false)
+    if (connected) noteMcpConnected('alpha')
+    await delivered(h)
+    expect(h.textCalls()).toHaveLength(1)
+    expect(hasDeliveryReceiptSinceMcpConnected('alpha')).toBe(!connected)
+  })
+
+  test('disconnected Codex recovery Enter revalidates and preserves a definitely refused draft', async () => {
+    const h = await harness({ row: { agent: 'codex' } })
+    const p = h.p()
+    p.connected = false; p.box = 'retained Codex input'
+    await h.accept(p.box)
+    await h.queue.append('alpha', sentRecord(1, 1, 'text', { part: 1, at: 0, session_id: p.row.session_id, transcript_path: p.path, transcript_size: 0 }))
+    let refused = false
+    p.keyHook = () => {
+      if (refused) return undefined
+      refused = true
+      return errSubmissionUnconfirmed({ outcome: 'not_started', keys_sent: false, submission_confirmed: false, enter_may_have_been_sent: false })
+    }
+    await h.tick(); await delivered(h)
+    expect(h.keyCalls().map(c => c.params)).toEqual([
+      { instance_id: 'cscb_alpha', key: 'Enter' }, { instance_id: 'cscb_alpha', key: 'Enter' },
+    ])
+    expect(h.records().filter(r => r.kind === 'sent').map(r => 'send_kind' in r ? r.send_kind : undefined)).toEqual(['text', 'enter'])
+    expect(h.events.filter(e => e.type === 'input-call-succeeded')).toEqual([{ type: 'input-call-succeeded', key: 'alpha', seq: 1, part: 1 }])
+    expect(h.events.filter(e => e.type === 'input-refused')).toEqual([])
+    expect(p.connected).toBe(false)
+    expect(hasDeliveryReceiptSinceMcpConnected('alpha')).toBe(true)
+  })
+
+  test.each(['delivered_confirmed', 'sent_unconfirmed'] as const)('production covered hook marks only durable %s while disconnected', async klass => {
+    let h!: EngineHarness
+    const calls = makeStubCallLog()
+    const client = makeStubClient({ ...calls, getFn: () => h.p().row,
+      sendKeysResult: cannedBusyResult({ class: klass, final: true, reason: klass === 'sent_unconfirmed' ? 'handed_over_not_proven' : 'delivered', wait: null }) })
+    h = await harness({ row: { agent: 'codex', busy_send: 'covered' }, clientFor: async () => client })
+    h.p().connected = false
+    await h.accept('covered input')
+    const append = h.queue.append.bind(h.queue)
+    h.queue.append = async (key, record) => {
+      if (record.kind === 'delivered') expect(hasDeliveryReceiptSinceMcpConnected(key)).toBe(false)
+      await append(key, record)
+    }
+    await h.tick(); await delivered(h)
+    expect(hasDeliveryReceiptSinceMcpConnected('alpha')).toBe(klass === 'delivered_confirmed')
+    expect(calls.sendKeysCalls).toHaveLength(1)
+    expect(calls.getDeliveryCalls).toEqual([])
+    expect(calls.sendKeysCalls[0]).not.toHaveProperty('no_enter')
+    expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(1)
+    expect(h.events.filter(e => e.type === 'item-delivered')).toHaveLength(1)
+    assertNoLeak([calls, h.events, h.errors, h.records()])
+  })
+
+  test.each(['codex', undefined] as const)('empty-queue new reconnect with profile %s is retired before client creation', async agent => {
+    let clients = 0, reconnects = 0
+    const h = await harness({ clientFor: async () => { clients++; return h.client() }, reconnect: async () => { reconnects++ } })
+    h.p().connected = false
+    if (agent) recordRunningAgentLaunch('alpha', agent)
+    h.lifecycle.requestCoveredReconnect('alpha', 'request', 'session')
+    h.lifecycle.beginCoveredReconnect('alpha', 'session')
+    h.lifecycle.rememberReconnectInput('alpha', { session: 'draft' })
+    await h.advance(NOT_NOW_RETRY_MS[0])
+    expect([clients, reconnects]).toEqual([0, 0])
+    expect(h.lifecycle.deferred('alpha')).toBeUndefined()
+    expect(h.lifecycle.coveredReconnect('alpha')).toBeUndefined()
+    expect(h.lifecycle.reconnectInput('alpha')).toEqual({ session: 'draft' })
+  })
+
+  test.each(['codex', 'unknown', 'replacement', 'teardown'] as const)('retained reconnect callback rechecks %s after awaiting its client', async change => {
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    let reconnects = 0
+    const h = await harness({ clientFor: async () => { entered.resolve(); await release.promise; return h.client() }, reconnect: async () => { reconnects++ } })
+    h.p().connected = false
+    recordRunningAgentLaunch('alpha', 'claude')
+    h.lifecycle.requestCoveredReconnect('alpha', 'old', 'session')
+    const old = h.lifecycle.coveredReconnect('alpha')!
+    h.lifecycle.beginCoveredReconnect('alpha', 'session')
+    await h.clock.advance(NOT_NOW_RETRY_MS[0]); await entered.promise
+    if (change === 'codex') recordRunningAgentLaunch('alpha', 'codex')
+    else _resetRunningAgents()
+    if (change === 'replacement') h.lifecycle.requestCoveredReconnect('alpha', 'new', 'new-session')
+    if (change === 'teardown') h.lifecycle.forget('alpha')
+    const current = h.lifecycle.coveredReconnect('alpha')
+    release.resolve(); await h.lifecycle.retryReconnect('alpha'); await h.clock.flush()
+    expect(reconnects).toBe(0)
+    if (change === 'replacement') {
+      expect(current).not.toBe(old)
+      expect(h.lifecycle.coveredReconnect('alpha')).toBe(current)
+      expect(h.lifecycle.deferred('alpha')).toBeDefined()
+    } else expect(h.lifecycle.coveredReconnect('alpha')).toBeUndefined()
+  })
+
+  test.each([
+    ['restored known profile after a covered resume', true, 'both'],
+    ['unchanged ordinary callback', false, 'none'],
+    ['ordinary callback replaced by a request', false, 'request'],
+    ['ordinary callback replaced by a run', false, 'run'],
+    ['ordinary callback replaced by both', false, 'both'],
+  ] as const)('reconnect client await preserves captured work: %s', async (_name, resume, replacement) => {
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    const dispatches: Array<{ key: string; at: number }> = []
+    let clients = 0
+    const h = await harness({ configuredAgent: 'codex',
+      clientFor: async () => { clients++; entered.resolve(); await release.promise; return h.client() },
+      reconnect: async key => { dispatches.push({ key, at: h.clock.now() }) },
+    })
+    const key = 'alpha', life = h.lifecycle, row = h.p().row
+    h.p().connected = false
+    if (resume) {
+      // A failed existing resume may continue while identity is unknown.
+      life.requestCoveredReconnect(key, 'old-route', row.session_id)
+      life.beginCoveredReconnect(key, row.session_id)!.resumeAttempt = {
+        instance: row.instance_id, rowStartedAt: row.started_at, unknown: false,
+      }
+      expect(runningAgentOf(key)).toBeUndefined()
+    } else {
+      observeRunningAgentRow(key, row)
+      life.defer(key)
+    }
+    try {
+      await h.clock.advance(NOT_NOW_RETRY_MS[0])
+      await entered.promise
+      expect(clients).toBe(1)
+      expect(dispatches).toEqual([])
+      const oldRun = life.coveredReconnectRun(key)
+      if (oldRun) life.finishCoveredReconnectRun(key, oldRun)
+      if (replacement === 'request' || replacement === 'both') life.requestCoveredReconnect(key, 'new-route', row.session_id)
+      if (replacement === 'run' || replacement === 'both') life.beginCoveredReconnect(key, row.session_id)!.retryDelayMs = 60_000
+      const request = life.coveredReconnect(key), run = life.coveredReconnectRun(key)
+      if (replacement !== 'none') life.defer(key)
+      const dueAt = h.clock.now() + (run?.retryDelayMs ?? NOT_NOW_RETRY_MS[0])
+      // Ordinary complete-row evidence restores permission, but cannot grant
+      // the old callback ownership of the newly selected request or run.
+      observeRunningAgentRow(key, row)
+      expect(runningAgentOf(key)).toBe('claude')
+      release.resolve()
+      await h.clock.flush()
+      expect(life.coveredReconnect(key)).toBe(request)
+      expect(life.coveredReconnectRun(key)).toBe(run)
+      expect(life.deferred(key)).toEqual({ due: false })
+      expect(dispatches).toEqual(replacement === 'none' ? [{ key, at: h.clock.now() }] : [])
+      if (replacement !== 'none') {
+        await h.clock.advanceTo(dueAt - 1)
+        expect(dispatches).toEqual([])
+        expect(clients).toBe(1)
+        await h.clock.advance(1)
+        expect(dispatches).toEqual([{ key, at: dueAt }])
+        expect(clients).toBe(2)
+        expect(life.coveredReconnect(key)).toBe(request)
+        expect(life.coveredReconnectRun(key)).toBe(run)
+      }
+      expect(h.queue.openCount(key)).toBe(0)
+      expect(h.keyCalls()).toEqual([])
+      expect(h.errors).toEqual([])
+    } finally {
+      release.resolve()
+      await h.clock.flush()
+      assertNoLeak([dispatches, h.calls, h.events, h.errors])
+    }
+  })
+})
 
 describe('b.6cg operator abandonment', () => {
   test('abandoning an earlier released Memory Hold preserves the other item in receipt wait', async () => {
@@ -2023,8 +2355,10 @@ describe('fresh send guards', () => {
     expect(h.errors).toEqual([])
   })
 
-  test.each(['working', 'relay', 'pending', 'check_permission', 'ask_user', 'latched', 'held', 'down', 'mcp', 'marker'] as const)('%s blocks and then releases the head', async guard => {
-    const h = await harness(), p = h.p()
+  test.each((['claude', 'codex'] as const).flatMap(agent =>
+    ['working', 'relay', 'pending', 'check_permission', 'ask_user', 'latched', 'held', 'down', 'marker', ...(agent === 'claude' ? ['mcp'] : [])].map(guard => [agent, guard] as const)))('%s: %s blocks and then releases the head', async (agent, guard) => {
+    const h = await harness({ row: { agent } }), p = h.p()
+    p.connected = agent !== 'codex'
     await h.accept()
     if (guard === 'working') p.row.state = 'working'
     else if (guard === 'relay') p.row.relay_mode = 'off'
@@ -2038,7 +2372,7 @@ describe('fresh send guards', () => {
     expect(h.keyCalls()).toEqual([])
     expect(h.queue.openCount('alpha')).toBe(1)
     if (guard === 'marker') expect(h.events.some(e => e.type === 'marker-missing')).toBe(true)
-    p.pane = undefined; p.box = ''; p.row.relay_mode = 'on'; p.row.state = 'waiting'; p.latched = false; p.held = false; p.up = true; p.connected = true; p.row.labels.tag_prompt = '1'
+    p.pane = undefined; p.box = ''; p.row.relay_mode = 'on'; p.row.state = 'waiting'; p.latched = false; p.held = false; p.up = true; p.connected = agent !== 'codex'; p.row.labels.tag_prompt = '1'
     await delivered(h)
     expect(h.textCalls()).toHaveLength(1)
   })
@@ -2841,6 +3175,9 @@ describe('b.1w4 deferred covered reconnect ownership', () => {
       retries.push({ key, at: h.clock.now(), owner: h.lifecycle.owner(key), deferred: h.lifecycle.deferred(key) })
     } })
     h.p().row.busy_send = 'covered'; h.p().connected = false
+    // An empty queue makes no AD read. Publish the successful actual Launch,
+    // just as startup does, without deriving identity from configuration.
+    if (parked === 'no open head') recordRunningAgentLaunch('alpha', 'claude')
     if (parked !== 'no open head') await h.accept('released reply')
     h.engine.wake('alpha'); await h.tick()
     expect(retries).toEqual([])

@@ -49,7 +49,7 @@ test('cover waits for a whole step in age order and records nothing', () => {
   expect(waitFor(2)).toBe(100)
 })
 
-test.each(['claude', 'codex'] as const)('%s receipts after a configured switch keep the call budget; each Enter costs only its revalidation read', async agent => {
+test.each([['claude', false], ['codex', false], ['codex', true]] as const)('%s receipts (disconnected=%s) after a configured switch keep the call budget; each Enter costs only its revalidation read', async (agent, disconnected) => {
   // The first send's durable append separates its gate read from its key.
   // A step retried after a release has no append, so it needs reads and key
   // in a shorter span than the calls leaving a full window: each leaves alone.
@@ -57,6 +57,7 @@ test.each(['claude', 'codex'] as const)('%s receipts after a configured switch k
   let disk: FakeClock | undefined
   const io = durableIo({ before: () => disk ? new Promise<void>(resolve => { disk!.setTimeout(resolve, FSYNC_MS) }) : undefined })
   const h = await harness({ queueFs: io.fs, configuredAgent: agent === 'claude' ? 'codex' : 'claude', row: { agent } })
+  h.p().connected = !disconnected
   h.engine.wake('alpha'); await h.tick(); await h.advance(RECEIPT_WAIT_MS)
   expect(h.calls).toEqual([])
   expect(runningAgentOf('alpha')).toBeUndefined()
@@ -90,8 +91,9 @@ test.each(['claude', 'codex'] as const)('%s receipts after a configured switch k
   expect(h.clock.pending()).toEqual([])
 })
 
-test('typed text keeps its lease through a budget wait until its Enter', async () => {
-  const h = await harness()
+test.each(['claude', 'codex'] as const)('%s typed text keeps its lease through a budget wait until its Enter', async agent => {
+  const h = await harness({ configuredAgent: agent, row: { agent } })
+  h.p().connected = agent !== 'codex'
   for (let n = 0; n < 12; n++) await h.accept(`queued ${n}`)
   const samples: { at: number; phase?: string; owner: string; reconnect: boolean }[] = []
   h.engine.wake('alpha')

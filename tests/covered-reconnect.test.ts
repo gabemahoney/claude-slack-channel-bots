@@ -1,3 +1,4 @@
+import { CLAUDE_PROFILE, CODEX_PROFILE } from '../src/agent-profiles.ts'
 import { describe, expect, test } from 'bun:test'
 import { COVERED_RESUME_DEFERRED, COVERED_RESUME_REPLACEMENT, COVERED_RESUME_RESUMED, createCoveredReconnect, type CoveredResumeDecision } from '../src/covered-delivery.ts'
 import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
@@ -154,5 +155,73 @@ describe('b.1w4 C native pause observation seam', () => {
     const input = { ...h.input, onPauseAccepted: () => { progress.push('accepted'); expect(h.calls.includes('resume')).toBe(false) } }
     expect(await createCoveredReconnect()(input)).toBe('ok')
     expect(progress).toEqual(['accepted'])
+  })
+})
+
+
+describe('profile guards at the conditional reconnect boundaries', () => {
+  test.each([CODEX_PROFILE.agent, undefined, 'unsupported'])('initial %p skips even unsupported or uncovered clients before any read or notice', async agent => {
+    for (const covered of [false, true]) {
+      const h = fixture(CI_AD_RUNTIME_VERSION)
+      h.input.row = { ...h.input.row, agent, busy_send: covered ? 'covered' : undefined } as GetResult
+      let beforePause = 0
+      expect(await createCoveredReconnect()({ ...h.input, beforePause: () => { beforePause++; return 'ready' } })).toBe('profile-skipped')
+      expect(beforePause).toBe(0)
+      expect(h.calls).toEqual([])
+      expect(h.notices).toEqual([])
+    }
+  })
+
+  test.each([CODEX_PROFILE.agent, undefined, 'unsupported'])('fresh %p blocks the next pause or resume at each required read', async agent => {
+    for (const boundary of ['before-pause', 'after-pause', 'refused-pause'] as const) {
+      const h = fixture()
+      h.input.readRow = async () => {
+        h.calls.push('get')
+        const changed = boundary === 'before-pause' || h.calls.includes('pause')
+        return { ...h.input.row, state: h.calls.includes('pause') ? 'ended' : 'waiting', agent: changed ? agent : CLAUDE_PROFILE.agent } as GetResult
+      }
+      h.input.pause = async () => { h.calls.push('pause'); if (boundary === 'refused-pause') throw errSpawnNotPausableExitUncertain() }
+      expect(await h.run()).toBe('profile-skipped')
+      expect(h.calls).toEqual(boundary === 'before-pause' ? ['get'] : ['get', 'pause', 'get'])
+      expect(h.notices).toEqual([])
+    }
+  })
+
+  test('a skipped exact-row resume callback stays non-success and a later known profile can resume without a second pause', async () => {
+    const h = fixture(), life = createDeliveryLifecycle({})
+    const continuation = life.beginCoveredReconnect(h.input.key, h.input.row.session_id)!
+    const decisions: CoveredResumeDecision[] = ['profile-skipped', COVERED_RESUME_RESUMED]
+    const input = { ...h.input, continuation, resume: async () => { h.calls.push('resume-decision'); return decisions.shift()! } }
+    try {
+      const run = createCoveredReconnect()
+      expect(await run(input)).toBe('profile-skipped')
+      expect(continuation.resumeAttempt).toBeUndefined()
+      expect(continuation.resumePending).toBe(true)
+      expect(await run(input)).toBe('ok')
+      expect(h.calls).toEqual(['get', 'pause', 'get', 'resume-decision', 'get', 'get', 'resume-decision'])
+    } finally { await life.stop() }
+  })
+
+  test('a changed profile retains an uncertain resume attempt and never fabricates launch completion', async () => {
+    const h = fixture(), life = createDeliveryLifecycle({})
+    const continuation = life.beginCoveredReconnect(h.input.key, h.input.row.session_id)!
+    let fresh = h.input.row
+    const input = { ...h.input, continuation,
+      readRow: async () => { h.calls.push('get'); return fresh },
+      pause: async () => { h.calls.push('pause'); fresh = { ...fresh, state: 'ended' } },
+      resume: async (): Promise<CoveredResumeDecision> => { h.calls.push('resume'); throw errCallTimeout('resume') },
+    }
+    try {
+      const run = createCoveredReconnect()
+      await expect(run(input)).rejects.toBeInstanceOf(errCallTimeout().constructor)
+      const attempt = continuation.resumeAttempt
+      expect(attempt?.unknown).toBe(true)
+      fresh = { ...fresh, agent: CODEX_PROFILE.agent }
+      expect(await run(input)).toBe('profile-skipped')
+      expect(continuation.resumeAttempt).toBe(attempt)
+      expect(attempt?.unknown).toBe(true)
+      expect(h.calls).toEqual(['get', 'pause', 'get', 'resume', 'get'])
+      expect(h.notices).toEqual([])
+    } finally { await life.stop() }
   })
 })

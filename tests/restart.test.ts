@@ -3,10 +3,11 @@ import { REPLY_TOOL_PREALLOWED_LABEL } from '../src/reply-reminder.ts'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 import { CLAUDE_PROFILE, CODEX_PROFILE, agentProfileFor, type SupportedAgent } from '../src/agent-profiles.ts'
+import { observeRunningAgentRow, runningAgentProfileOf, _resetRunningAgents } from '../src/running-agent.ts'
 import { agentSwitchFreshStartLine, agentUnreadableDeferLine } from '../src/live-row-sequence.ts'
 import { createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
 import { botMcpUrl, botMcpUrlLabelValue } from '../src/bot-mcp-url.ts'
-import { setSystemPromptPreparer } from '../src/session-manager.ts'
+import { inspectPersonaUpgrade, setSystemPromptPreparer } from '../src/session-manager.ts'
 import { restartCapReachedNoticeText } from '../src/session-manager.ts'
 import { IDLE_PANE } from './test-helpers/working-row-panes.ts'
 useImmediateTypingLifecycle()
@@ -160,6 +161,7 @@ import {
   RESTART_OUTCOME_PENDING_DEFERRED,
   RESTART_OUTCOME_RECONNECT_DEFERRED,
   RESTART_OUTCOME_RECONNECTED,
+  RESTART_OUTCOME_PROFILE_SKIPPED,
   RESTART_OUTCOME_REFUSED,
   RESTART_OUTCOME_SEQUENCE_WAITING,
   RESTART_OUTCOME_SHUTTING_DOWN,
@@ -279,7 +281,7 @@ import {
   killFailureLoggedLine,
   killFailureNotice,
   killFailureRecoveryEntry,
-  makeRecoveryHarness,
+  makeRecoveryHarness as makeBaseRecoveryHarness,
   personaCallCounts,
   personaOf,
   personaRow,
@@ -398,8 +400,12 @@ function makeDeps(opts: DepsOpts = {}): RestartDeps & {
     armRetryTimerCalls,
 
     canRestart: () => true,
+    runningAgentProfile: () => CLAUDE_PROFILE,
     async isSessionAlive(key) {
       isSessionAliveCalls.push(key)
+      // The synthetic liveness observer represents the fixture's actual Claude
+      // row. Configuration is deliberately not an identity source.
+      observeRunningAgentRow(key, cannedGetResult({ instance_id: personaInstanceId(key), agent: CLAUDE_PROFILE.agent }))
       return opts.isSessionAliveResult ?? LIVENESS_READING_DEAD
     },
     isSessionConnected(_key) {
@@ -513,6 +519,7 @@ function ownStubCalls(log: StubCallLog, instanceId: string): Record<string, numb
 afterEach(() => setSystemPromptPreparer(undefined))
 
 beforeEach(() => {
+  _resetRunningAgents()
   _resetRestartState()
   _resetBackoffState()
 })
@@ -2224,6 +2231,7 @@ describe('not-up guard through the real relaunch gate and adapters: no agent-dir
   })
 
   function makeRealDeps(): RestartDeps {
+    for (const persona of config.personas) observeRunningAgentRow(persona.key, cannedGetResult({ instance_id: personaInstanceId(persona.key) }))
     const gate = createPersonaRelaunchGate(
       { status: (key) => statuses.get(key) },
       (line) => { gateLines.push(line) },
@@ -2231,6 +2239,7 @@ describe('not-up guard through the real relaunch gate and adapters: no agent-dir
     )
     return {
       canRestart: gate,
+      runningAgentProfile: runningAgentProfileOf,
       isSessionAlive: _buildIsSessionAliveAdapter(() => config),
       isSessionConnected: () => false,
       reconnectSession: _buildReconnectSessionAdapter(),
@@ -2621,6 +2630,7 @@ describe('escalate-dead internal recovery via real adapter', () => {
       killSessionCalls,
       launchSessionCalls,
       canRestart: () => true,
+      runningAgentProfile: () => CLAUDE_PROFILE,
       async isSessionAlive() { return alive },
       isSessionConnected() { return false },
       reconnectSession,
@@ -2800,8 +2810,10 @@ describe('a row the escalate-dead sweep leaves in unverified_ids for several tic
     const kills: string[] = []
     const launches: string[] = []
     const armed: string[] = []
+    observeRunningAgentRow(persona.key, cannedGetResult({ instance_id: personaInstanceId(persona.key) }))
     const deps: RestartDeps = {
       canRestart: () => true,
+      runningAgentProfile: runningAgentProfileOf,
       isSessionAlive: _buildIsSessionAliveAdapter(() => config),
       isSessionConnected: () => connectedOnRun(run),
       reconnectSession: _buildReconnectSessionAdapter(),
@@ -2985,8 +2997,10 @@ describe('a working persona whose tmux session is gone is relaunched in the same
     const carriedIn: Array<CarriedDeadEvidence | undefined> = []
     const armed: string[] = []
     const notes: SlowRecoveryNote[] = []
+    observeRunningAgentRow(persona.key, cannedGetResult({ instance_id: personaInstanceId(persona.key) }))
     const deps: RestartDeps = {
       canRestart: () => true,
+      runningAgentProfile: runningAgentProfileOf,
       isSessionAlive: _buildIsSessionAliveAdapter(() => config),
       isSessionConnected: () => false,
       reconnectSession: _buildReconnectSessionAdapter(),
@@ -3189,6 +3203,7 @@ describe('a persona whose row is ended just before its reconnect lands is relaun
     setClientForTests(stub as unknown as Client)
     const raised: string[] = []
     setSessionNotifier((key) => { raised.push(key) })
+    observeRunningAgentRow(KEY, cannedGetResult({ instance_id: personaInstanceId(KEY) }))
     recordFailure(KEY)
 
     const killSessionCalls: string[] = []
@@ -3196,6 +3211,7 @@ describe('a persona whose row is ended just before its reconnect lands is relaun
     const carriedIn: Array<CarriedDeadEvidence | undefined> = []
     initRestart({
       canRestart: () => true,
+      runningAgentProfile: runningAgentProfileOf,
       isSessionAlive: _buildIsSessionAliveAdapter(() => config),
       isSessionConnected: () => false,
       reconnectSession: _buildReconnectSessionAdapter(),
@@ -3346,8 +3362,8 @@ describe('the restart path\'s relaunch after each escalate-dead verdict meets Er
     h.script({
       spawnQueue: [cannedErr<SpawnResult>(errInstanceIdCollision())],
       getQueue: [
-        cannedOk(spawnedRow({ state: reach.state })),
-        ...(reach.script.sendKeysError ? Array(2).fill(cannedOk(spawnedRow({ state: 'waiting' }))) : []),
+        cannedOk(spawnedRow({ state: reach.state, agent: CLAUDE_PROFILE.agent })),
+        ...(reach.script.sendKeysError ? Array(2).fill(cannedOk(spawnedRow({ state: 'waiting', agent: CLAUDE_PROFILE.agent }))) : []),
         cannedOk(spawnedRow({ state: LIVENESS_DEAD_ROW_ENDED })),
         cannedOk(spawnedRow(reread(h, persona))),
       ],
@@ -4565,6 +4581,7 @@ describe('a restart with an unresolvable claude_config_dir', () => {
   })
 
   function makeRealDeps(): RestartDeps {
+    for (const persona of h.personas) observeRunningAgentRow(persona.key, cannedGetResult({ instance_id: personaInstanceId(persona.key) }))
     const gate = createPersonaRelaunchGate(
       { status: (key) => h.manager.status(key) },
       (line) => void gateLines.push(line),
@@ -4572,6 +4589,7 @@ describe('a restart with an unresolvable claude_config_dir', () => {
     )
     return {
       canRestart: gate,
+      runningAgentProfile: runningAgentProfileOf,
       isSessionAlive: _buildIsSessionAliveAdapter(() => h.config),
       isSessionConnected: () => false,
       reconnectSession: _buildReconnectSessionAdapter(),
@@ -9528,5 +9546,94 @@ describe('an Agent Switch through the restart path\'s relaunch, both directions'
     expect(outcome).toBe(RESTART_OUTCOME_LAUNCHED)
     expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p) }])
     expect(agentLines).toEqual([])
+  })
+})
+
+/** Pre-existing running rows for recovery controls; applied Agent is independent.
+ * Later ordinary reads and Launch Calls remain responsible for replacing them. */
+function makeRecoveryHarness(options: Parameters<typeof makeBaseRecoveryHarness>[0] = {}) {
+  const h = makeBaseRecoveryHarness(options)
+  for (const persona of h.config.personas) {
+    observeRunningAgentRow(persona.key, personaRow(h, persona.key, { agent: 'claude' }))
+  }
+  return h
+}
+
+
+describe('restart profile-skipped propagation keeps recovery accounting', () => {
+  const entries = ['scheduled', 'retry', 'retry-in-turn', 'work-in-turn'] as const
+  test.each(entries.flatMap(entry => ['codex', undefined, 'unsupported'].map(agent => [entry, agent] as const)))('%s skips a disconnected %p row without reconnecting, resetting or escalating', async (entry, agent) => {
+    const key = 'profile-skip', cwd = '/test/profile-skip', seen: string[] = [], notes: unknown[] = []
+    const deps = makeDeps({ isSessionAliveResult: LIVENESS_READING_LIVE })
+    deps.isSessionAlive = async k => { deps.isSessionAliveCalls.push(k); seen.push('status'); return LIVENESS_READING_LIVE }
+    deps.runningAgentProfile = runningAgentProfileOf
+    deps.inspectUpgrade = async k => {
+      seen.push('upgrade')
+      observeRunningAgentRow(k, cannedGetResult({ instance_id: personaInstanceId(k), agent: agent as 'codex' }))
+      return false
+    }
+    deps.slowRecovery = recordingSlowRecovery(notes)
+    recordFailure(key)
+    const run = awaitRuns(deps)
+    initRestart(deps)
+    const original = console.error, lines: string[] = []
+    console.error = (...args: unknown[]) => { lines.push(args.map(String).join(' ')) }
+    try {
+      let result: unknown
+      if (entry === 'scheduled') { await run.tick(key, cwd); result = run.outcomes[0] }
+      else if (entry === 'retry') result = await runRestartRetry(key, cwd, () => false)
+      else if (entry === 'retry-in-turn') result = await runRestartRetryInTurn(key, cwd, () => false)
+      else result = await runRestartWorkInTurn(key, cwd, { holds: () => true })
+      expect(result).toBe(RESTART_OUTCOME_PROFILE_SKIPPED)
+      expect(seen).toEqual(['status', 'upgrade'])
+      expect(deps.isSessionAliveCalls).toEqual([key])
+      expect([deps.reconnectSessionCalls, deps.killSessionCalls, deps.launchSessionCalls, deps.onCapReachedCalls, deps.armRetryTimerCalls, notes]).toEqual([[], [], [], [], [], []])
+      expect(getFailureCount(key)).toBe(1)
+      expect(isRestartPendingOrActive(key)).toBe(false)
+      expect(lines.some(line => /reconnecting MCP|Relaunching|reconnected|dead/i.test(line))).toBe(false)
+      assertNoLeak([seen, lines, notes])
+    } finally { console.error = original; cancelAllRestartTimers() }
+  })
+
+  test('a reconnect adapter skip after the initial Claude decision is not success and keeps the counter', async () => {
+    const deps = makeDeps({ isSessionAliveResult: LIVENESS_READING_LIVE })
+    deps.reconnectSession = async key => { deps.reconnectSessionCalls.push(key); return 'profile-skipped' }
+    const notes: unknown[] = []
+    deps.slowRecovery = recordingSlowRecovery(notes)
+    initRestart(deps); recordFailure('profile-late')
+    expect(await runRestartRetry('profile-late', '/test', () => false)).toBe(RESTART_OUTCOME_PROFILE_SKIPPED)
+    expect(deps.reconnectSessionCalls).toEqual(['profile-late'])
+    expect([deps.killSessionCalls, deps.launchSessionCalls, deps.armRetryTimerCalls, notes]).toEqual([[], [], [], []])
+    expect(getFailureCount('profile-late')).toBe(1)
+  })
+})
+
+
+describe('restart learns Running Agent through the existing full-row upgrade inspection', () => {
+  test.each([
+    ['claude', 'codex', false, RESTART_OUTCOME_PROFILE_SKIPPED],
+    ['codex', 'claude', false, RESTART_OUTCOME_RECONNECTED],
+    ['codex', undefined, false, RESTART_OUTCOME_PROFILE_SKIPPED],
+    ['claude', 'codex', true, RESTART_OUTCOME_ALREADY_CONNECTED],
+  ] as const)('configured %s, running %p, connected %p: actual evidence selects %s', async (configured, running, connected, expected) => {
+    let h!: RecoveryHarness
+    h = makeBaseRecoveryHarness({ personas: [{ agent: configured }, {}], restartDeps: {
+      inspectUpgrade: async key => (await inspectPersonaUpgrade(key, personaOf(h, key))) !== 'current',
+    } })
+    const key = h.keys[0]!, row = personaRow(h, key, { state: 'waiting', agent: running })
+    h.script({ getResult: row, statusResult: cannedStatusResult({ state: 'waiting' }) })
+    h.setConnected(key, connected)
+    recordFailure(key)
+    try {
+      expect(runningAgentProfileOf(key)).toBeUndefined()
+      expect(await h.drive(runRestartRetry(key, personaOf(h, key).working_directory, () => false))).toBe(expected)
+      const reconnects = expected === RESTART_OUTCOME_RECONNECTED
+      expect(ownStubCalls(h.stub.calls, row.instance_id)).toEqual(reconnects ? { statusCalls: 2, getCalls: 5, sendKeysCalls: 2 } : { statusCalls: 1, getCalls: 1 })
+      expect(h.stub.calls.sendKeysCalls.some(call => 'allow_pending' in call)).toBe(false)
+      expect(getFailureCount(key)).toBe(reconnects ? 0 : 1)
+      expect([h.notices, h.stub.calls.pauseCalls, h.stub.calls.resumeCalls, h.stub.calls.killCalls, h.stub.calls.spawnCalls]).toEqual([[], [], [], [], []])
+      expect(h.controller.isArmed(key)).toBe(false)
+      assertNoLeak(h.captured())
+    } finally { h.cleanup() }
   })
 })

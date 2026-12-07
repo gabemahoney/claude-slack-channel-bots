@@ -22,6 +22,8 @@ import {
   initHealthCheck,
   type HealthCheckDeps,
 } from '../src/health-check.ts'
+import { CLAUDE_PROFILE } from '../src/agent-profiles.ts'
+import { _resetRunningAgents, recordRunningAgentLaunch, runningAgentProfileOf } from '../src/running-agent.ts'
 import { LIVENESS_READING_LIVE } from '../src/liveness-reading.ts'
 import { _resetOutageState, getOutageFlags, initOutageState, setOutageFlag } from '../src/outage-state.ts'
 import { personaInstanceId } from '../src/persona-identity.ts'
@@ -65,6 +67,7 @@ describe('health tick: a displayed state reads live, as its raw state', () => {
   beforeEach(() => {
     baseDir = mkdtempSync(join(tmpdir(), 'cscb-displayed-health-'))
     _resetHealthCheckState()
+    _resetRunningAgents()
     _resetOutageState()
     initOutageState({ notify: () => {}, getClient: () => null as never })
   })
@@ -72,6 +75,7 @@ describe('health tick: a displayed state reads live, as its raw state', () => {
   afterEach(() => {
     resetClientForTests()
     _resetHealthCheckState()
+    _resetRunningAgents()
     _resetOutageState()
     rmSync(baseDir, { recursive: true, force: true })
   })
@@ -80,6 +84,8 @@ describe('health tick: a displayed state reads live, as its raw state', () => {
   function tickDeps(state: string, connected: boolean) {
     const config = makeMultiPersonaConfig([{ name: 'P' }], baseDir)
     const key = config.personas[0]!.key
+    // The existing Claude launch is known before these status-only liveness reads.
+    recordRunningAgentLaunch(key, CLAUDE_PROFILE.agent)
     const statusCalls: string[] = []
     install(makeStubClient({ statusFn: ({ instance_id }) => { statusCalls.push(String(instance_id)); return cannedStatusResult({ state }) } }))
     const adapter = _buildIsSessionAliveAdapter(() => config)
@@ -88,6 +94,7 @@ describe('health tick: a displayed state reads live, as its raw state', () => {
     const healthy: string[] = []
     const deps: HealthCheckDeps = {
       isSessionAlive: adapter,
+      runningAgentProfile: runningAgentProfileOf,
       isSessionConnected: () => connected,
       isRestartPendingOrActive: () => false,
       isAtCap: () => false,

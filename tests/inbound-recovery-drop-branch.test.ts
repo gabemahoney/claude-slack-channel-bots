@@ -18,6 +18,7 @@ import { putAtRestartCap, LOST_MESSAGE_STATES, LOST_STATE_SETUPS, NEVER_FIRE_RES
 
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { observeRunningAgentRow } from '../src/running-agent.ts'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -435,6 +436,8 @@ describe('an item accepted for a retired key asks for a restart that never resum
     const [key] = h.keys as [string]
     h.retireKey(key)
     ownRowsLiveThenMissing(h)
+    // The prior full-row observation identifies the retired Claude life.
+    observeRunningAgentRow(key, personaRow(h, key))
     h.script({ statusResult: cannedStatusResult({ state: 'waiting' }) })
     const hold = holdFindMissing(h.stub.client)
 

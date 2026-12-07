@@ -1801,6 +1801,7 @@ const LAUNCH_ACTION_SUCCEEDS: Readonly<Record<SpawnPersonaResult['action'], bool
   latched: false,
   'sequence-waiting': false,
   'reconnect-disabled': false,
+  'profile-skipped': false,
   held: false,
 }
 

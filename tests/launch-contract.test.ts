@@ -514,7 +514,7 @@ describe('Codex actual launch contracts', () => {
     expect(getFailureCount(p)).toBe(0)
   })
 
-  test.each(['ordinary', 'sequence', 'latch', 'forced', 'covered reconnect'] as const)('%s resume keeps the conversation and sends only instance_id after question settings and instructions change', async route => {
+  test.each(['ordinary', 'sequence', 'latch', 'forced', 'covered reconnect'] as const)('%s route keeps the conversation after question settings and instructions change; Codex skips covered MCP recovery', async route => {
     const h = buildWith([{ agent: CODEX_PROFILE.agent }], { latchRecheck: true }), p = h.keys[0]!, persona = personaOf(h, p)
     settingHome(h)
     writeAgentDirectorConfig(h.home, { extra: { defaults: { disable_ask_user: true } } })
@@ -553,14 +553,16 @@ describe('Codex actual launch contracts', () => {
       try {
         expect(await runEnabledReconnectBranch({ key: p, row: waiting, life, client: h.stub.client,
           readRow: async () => paused ? { ...waiting, state: LIVENESS_DEAD_ROW_ENDED } : waiting,
-          log, notices, persona, config: h.config, launches })).toEqual({ outcome: 'ok' })
-        expect(launches).toEqual([{ persona, verb: 'resume', runningAgent: CODEX_PROFILE.agent }])
+          log, notices, persona, config: h.config, launches })).toEqual({ outcome: 'profile-skipped' })
+        // The actual row is Codex: MCP recovery must not pause or resume its conversation.
+        expect([paused, launches, log, notices]).toEqual([false, [], [], []])
+        expect(h.stub.calls.sendKeysCalls).toEqual([])
         assertNoLeak({ log, notices })
       } finally { await life.stop() }
     }
     await h.settle()
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p) }])
-    if (route !== 'covered reconnect') expect(runningAgentOf(p)).toBe(route === 'forced' ? undefined : CODEX_PROFILE.agent)
+    expect(h.stub.calls.resumeCalls).toEqual(route === 'covered reconnect' ? [] : [{ instance_id: personaInstanceId(p) }])
+    expect(runningAgentOf(p)).toBe(route === 'forced' ? undefined : CODEX_PROFILE.agent)
     expect(h.stub.calls.spawnCalls[0]).toEqual(saved)
     expect(saved.agent_args).toContain('--disable=default_mode_request_user_input')
     expect(saved.agent_args).not.toContain('--config=tools.experimental_request_user_input.enabled=false')

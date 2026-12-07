@@ -3245,8 +3245,18 @@ After an activated reviewed restoration or replacement (`repair`):
 ## A persona's instance runs but isn't connected
 
 The persona is up and its Agent instance runs, but it is not connected.
-Accepted messages remain queued. Read `agent-director get --instance-id cscb_<key>`
-for `busy_send`. When conditional covered recovery is unavailable, persona
+The running Agent decides recovery, including after an unlaunched configured
+switch and after a server restart.
+
+For Codex, see [Codex MCP recovery](#codex-mcp-recovery).
+An unknown running Agent authorizes no Agent-specific recovery or replacement
+notice; ordinary agent-director row observations can resolve it. Configuration
+and the MCP admission header do not identify the running Agent.
+
+The following covered and uncovered CSCB recovery procedures apply to a
+running Claude session. Accepted messages remain queued until connected.
+Read `agent-director get --instance-id cscb_<key>` for `busy_send`.
+When conditional covered recovery is unavailable, persona
 `Alpha` (key `alpha`) gets the restart fallback:
 
 ```text
@@ -3256,7 +3266,9 @@ for `busy_send`. When conditional covered recovery is unavailable, persona
 With a matching busy-send client and agent-director 0.19.0 or later (release
 candidates included), CSCB reconnects by conditionally pausing a waiting
 instance and resuming the same conversation. Busy or turn-pending refusals
-retry later; no plain pause is attempted. Startup recovery and a missing
+retry later; no plain pause is attempted.
+
+Startup recovery and a missing
 agent-director delivery route recover this way even at
 `session_restart_delay: 0`. Messages already held by agent-director keep
 their original identity across resume and are not resent.
@@ -3269,21 +3281,29 @@ the running conversation untouched: no pause, resume, spawn or kill. It logs:
 [slack] reconnect: "Alpha" (key=alpha) agent switch from "claude" to "codex" waits for its next Launch (clean_restart alpha) — leaving the running conversation unchanged
 ```
 
-The reverse switch names `"codex"` then `"claude"`; an unsupported Row Agent
-is shown only as `an unsupported agent`. The restart notice above is raised
-once, and this recovery attempt ends without an automatic retry. The Bot
-stays unconnected, with messages queued, until a real Launch applies the
-switch. Run `claude-slack-channel-bots clean_restart <bot>` (name or key),
-or `claude-slack-channel-bots clean_restart --server` at
+For the running-Claude switch above, the restart notice is raised once,
+and this recovery attempt ends without an automatic retry. The Bot stays
+unconnected, with messages queued, until a real Launch applies the switch.
+
+For that switch, run `claude-slack-channel-bots clean_restart <bot>` (name
+or key), or `claude-slack-channel-bots clean_restart --server` at
 `session_restart_delay: 0`. Plain `stop` then `start` keeps the waiting switch
 and its running conversation.
 
-An unreadable Agent instead logs `its row's agent could not be read` and
-defers without a pause or a new notice, waiting for a reading that names it.
-A matching pre-pause Agent proceeds through conditional recovery. If the
-Agent differs only on the read after the pause, CSCB starts a new conversation
-on the configured Agent and logs the [Agent Fresh-Start Line](#other-lines-you-may-see);
-it never resumes a row on the other Agent.
+An already-running Codex session instead follows [Codex MCP recovery](#codex-mcp-recovery).
+An unsupported Row Agent permits no Agent-specific recovery or replacement notice.
+
+An unreadable running Agent permits no MCP recovery or replacement notice;
+an ordinary row observation must first identify it.
+
+A matching pre-pause
+Claude Agent proceeds through conditional recovery. After pause, a row now
+identifying Codex or an unknown Agent skips MCP recovery without resuming it.
+
+For a row still requiring CSCB recovery, the existing Agent and MCP-address
+comparisons decide whether to resume or start a new conversation on the
+configured Agent, logging the [Agent Fresh-Start Line](#other-lines-you-may-see)
+for the latter; CSCB never resumes a row on the other Agent.
 
 If resume instead reports `ErrNoSessionId`, `ErrJsonlNeverWritten` or
 `ErrJsonlMissing`, nothing was launched: CSCB brings up the same persona fresh
@@ -3393,12 +3413,72 @@ If a separate *Kill failed* or *Process outlived kill* notice exists, follow
 [that notice's remedy](#a-persona-posts-a-kill-failed-or-process-outlived-kill-notice);
 the query diagnostic alone does not authorize that action.
 
+### Codex MCP recovery
+
+A running Codex session re-initializes on its next MCP call after this server
+refuses its stale session. CSCB continues ordinary eligible queued delivery
+without waiting for MCP, typing a reconnect or restarting solely for MCP.
+
+Readiness, permission and input holds still apply. A disconnected session
+cannot reply or use its Slack tools until connected.
+
+At two consecutive disconnected health checks, a live, non-pending Codex
+session gets this body if a delivery receipt has been confirmed since its
+last admitted MCP connection. The normal persona identity prefix and Notice
+Destination still apply:
+
+```text
+:warning: *Not connected* — this persona's session is running, but its MCP connection to this server has stayed down across consecutive health checks since a delivery was confirmed. It cannot reply or use its Slack tools until it connects again. Its Agent reconnects on its next MCP call; CSCB keeps delivering queued messages without waiting for that connection.
+If it stays disconnected, check server.log and the Bot's MCP configuration, then use CSCB's normal Bot restart procedure if needed.
+```
+
+With no such receipt confirmation, no replacement notice is posted. This
+applies with automatic restarts enabled or disabled, independently of reply
+reminders, subject to the health check's existing holds and skips.
+
+It reports
+MCP/Slack-tool unavailability, not failed input delivery, a disabled restart
+setting or proof of a reply. This body takes precedence over the generic
+covered restart fallback; it has no manual reconnect command or human-only
+suffix.
+
+The receipt fact is memory-only: false after server restart, reset by every
+admitted MCP connection or replacement, and forgotten at persona teardown
+and shutdown. Old queue history, send success, partial receipt evidence,
+reminders and unconfirmed covered hand-over do not establish it. A confirmed
+complete part suffices even before the whole multipart item completes;
+covered delivery needs final confirmed delivery, not merely completed
+unconfirmed hand-over.
+
+All not-connected reasons share one once-per-episode suppression. A healthy
+connected check, admitted registration or teardown ends that episode; later
+eligible episodes can notify again. A healthy check or notice clear does
+not reset the receipt fact.
+
+When this notice is raised, `server.log` uses
+the existing form:
+
+```text
+[slack] session-manager: persona=<key> is not connected (agent-managed) — raising a not-connected notice
+```
+
+Check `server.log` and the Bot's MCP configuration, and let its next MCP call
+recover the session. If it stays disconnected, use the existing [normal Bot
+restart procedure](#clean_restart-bot-the-named-bots): a named restart is
+refused at `session_restart_delay: 0`, which requires a server restart from
+a terminal.
+
+A restart can start a fresh Conversation. Do not type a Claude
+reconnect command into Codex or bypass readiness or input holds.
+
 ### Uncovered reconnect
 
 The rest of this entry's automatic text/Enter recovery and notice table
-describe an uncovered instance (`busy_send` absent or `not_covered`). Usually
+describe a running Claude instance that is uncovered (`busy_send` absent or `not_covered`). Usually
 the launch or the health check reconnects that instance within minutes. When it can't,
-the persona's destination gets one of the notices below. At most one of them is
+the persona's destination gets one of the notices below.
+
+At most one of them is
 posted per episode: after one, none is posted again until the instance
 registers with the server again, the health check finds it reachable again,
 or the persona is removed. `server.log` has, when the notice is posted:
@@ -9038,7 +9118,11 @@ A persona stays silent and is not brought up, with no post about it, while an ol
 
 ### Symptom: Bot alive but silently unresponsive (MCP disconnected)
 
-A bot's process runs but it stops answering: it lost its MCP connection with no disconnect event; its accepted messages are retained until it reconnects. The bot cannot reply or use Slack tools until connected. On an uncovered instance, a Slack message triggers the configured reconnect too and the health check normally recovers it within 3–5 minutes, waiting for AD `waiting` and never typing into a prompt. At `session_restart_delay: 0`, messages wait for manual reconnect or restart. A covered instance can reconnect through conditional pause and resume at startup or when agent-director reports a missing delivery route, including at restart delay zero, with a matching client and agent-director 0.19.0 or later. Otherwise follow its persona-restart notice. See [A persona's instance runs but isn't connected](#a-personas-instance-runs-but-isnt-connected) for both paths, [A row that reads `working` while the instance sits idle](#a-row-that-reads-working-while-the-instance-sits-idle) for stale AD state, and [A persona whose recovery is slow](#a-persona-whose-recovery-is-slow) for delayed recovery.
+A bot's process runs but it cannot reply or use Slack tools while MCP is disconnected. For a running Codex session, eligible queued delivery continues and its next MCP call recovers the session.
+
+A *Not connected* notice saying “since a delivery was confirmed” needs the receipt and consecutive-health-check conditions in [Codex MCP recovery](#codex-mcp-recovery); check `server.log` and its MCP configuration, then follow that entry's restart remedy if needed. A running Claude session retains queued work until connected: uncovered instances normally reconnect within 3–5 minutes, while covered instances need conditional pause/resume support or the persona restart the notice requests.
+
+See [A persona's instance runs but isn't connected](#a-personas-instance-runs-but-isnt-connected), [stale AD state](#a-row-that-reads-working-while-the-instance-sits-idle) and [slow recovery](#a-persona-whose-recovery-is-slow).
 
 ### Symptom: Automatic input is paused or delivery is unconfirmed
 
@@ -9136,7 +9220,7 @@ No further repair is needed; send again any message Slack stopped retrying meanw
 
 ### Symptom: A persona posts a *Waiting on a prompt* or *Not connected* notice
 
-The persona's session runs but is disconnected. Messages sent to it are kept. A covered instance's notice requests a persona restart; uncovered notices offer prompt handling and manual reconnect. See [A persona's instance runs but isn't connected](#a-personas-instance-runs-but-isnt-connected).
+For a running Codex session, *Not connected* with “since a delivery was confirmed” reports disconnected MCP/Slack tools after confirmed input and consecutive health checks; eligible queued delivery continues. Check `server.log` and its MCP configuration; the [Codex MCP recovery](#codex-mcp-recovery) entry has the exact body and normal restart remedy. Claude notices retain their prompt-handling, conditional recovery and restart procedures under [A persona's instance runs but isn't connected](#a-personas-instance-runs-but-isnt-connected).
 
 ### Symptom: A persona posts a *Not answering*, *Still not answering* or *Answering again* notice
 

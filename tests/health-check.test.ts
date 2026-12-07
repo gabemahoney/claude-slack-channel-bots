@@ -1,5 +1,8 @@
 import { refusePersona } from './test-helpers/persona-config.ts'
-import { _resetRunningAgents, runningAgentOf } from '../src/running-agent.ts'
+import { _resetRunningAgents, recordRunningAgentLaunch, runningAgentOf, runningAgentProfileOf } from '../src/running-agent.ts'
+import { captureMcpDeliveryEpoch, clearMcpDeliveryState, forgetMcpDeliveryState, hasDeliveryReceiptSinceMcpConnected, noteDeliveryReceiptConfirmed, noteMcpConnected } from '../src/mcp-delivery-state.ts'
+import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
+import { makeNotifierHarness } from './test-helpers/persona-notifier.ts'
 import { CLAUDE_PROFILE, CODEX_PROFILE } from '../src/agent-profiles.ts'
 import { inspectPersonaUpgrade } from '../src/session-manager.ts'
 import { makeRecoveryHarness, personaRow, recordCallOrder, type RecoveryHarness } from './test-helpers/recovery-harness.ts'
@@ -75,7 +78,12 @@ import {
   _resetConfiguredPersonaQuery,
   _resetNotConnectedEpisodes,
   forgetNotConnectedEpisode,
+  buildNotConnectedNotice,
+  notifyAgentManagedNotConnected,
+  notifyPersonaNotConnected,
   notifyDisconnectedWithAutoRestartDisabled,
+  setDeliveryLifecycle,
+  setDeliveryPersonaLookup,
   setConfiguredPersonaQuery,
   setConflictLatch,
   setSessionNotifier
@@ -254,6 +262,10 @@ function makeDeps(opts: DepsOpts = {}): HealthCheckDeps & {
   let ticks = 0
 
   return {
+    // These legacy controls describe a known, non-self-recovering Claude row.
+    // Unknown and actual-row identity cases override this seam explicitly.
+    runningAgentProfile: () => CLAUDE_PROFILE,
+    hasDeliveryReceiptSinceMcpConnected: () => false,
     scheduleRestartCalls,
     isSessionAliveCalls,
     isSessionConnectedCalls,
@@ -347,6 +359,9 @@ function makeDeps(opts: DepsOpts = {}): HealthCheckDeps & {
 let notices: Array<{ key: string; text: string }>
 
 beforeEach(() => {
+  // Health's reader must not inherit a stopped delivery lifetime from a
+  // previously selected suite. Production installs the current lifecycle.
+  setDeliveryLifecycle(undefined)
   _resetHealthCheckState()
   _resetOutageState()
   _resetBackoffState()
@@ -3177,6 +3192,110 @@ describe('guard: health liveness with upgrade inspection installed', () => {
   })
 })
 
+describe('profile-aware disconnected health', () => {
+  beforeEach(() => { _resetRunningAgents(); clearMcpDeliveryState(); _resetNotConnectedEpisodes() })
+  afterEach(() => {
+    _resetRunningAgents(); clearMcpDeliveryState(); _resetNotConnectedEpisodes()
+    setSessionNotifier(undefined); setDeliveryLifecycle(undefined)
+    setDeliveryPersonaLookup(() => undefined); _resetConfiguredPersonaQuery()
+  })
+
+  test.each((['claude', 'codex', undefined] as const).flatMap(agent =>
+    [false, true].flatMap(disabled => [false, true].map(receipt => [agent, disabled, receipt] as const))))(
+    'actual %s, auto-restart disabled=%s, receipt=%s: exact disconnected threshold', async (agent, disabled, receipt) => {
+    if (agent) recordRunningAgentLaunch(KEY, agent)
+    if (receipt) noteDeliveryReceiptConfirmed(KEY, captureMcpDeliveryEpoch(KEY))
+    const deps = makeDeps({ isSessionAliveResult: LIVENESS_READING_LIVE, isSessionConnectedResult: false })
+    deps.runningAgentProfile = runningAgentProfileOf
+    deps.hasDeliveryReceiptSinceMcpConnected = hasDeliveryReceiptSinceMcpConnected
+    deps.isAutoRestartDisabled = () => disabled
+    const asked: Array<[string, string, number]> = []
+    deps.notifyNotConnected = (key, cause) => { asked.push([key, cause, deps.tickCount()]) }
+    initHealthCheck(deps)
+    await driveTicks(1)
+    expect([deps.scheduleRestartCalls, asked]).toEqual([[], []])
+    await driveTicks(1)
+    expect(deps.scheduleRestartCalls).toEqual(agent === 'claude' ? [{ key: KEY, cwd: WD }] : [])
+    expect(asked).toEqual(agent === 'codex' && receipt ? [[KEY, 'agent-managed', 2]] : agent === 'claude' && disabled ? [[KEY, 'disconnected', 2]] : [])
+    expect(deps.statRouteCalls).toEqual([WD, WD])
+    expect(deps.isSessionAliveCalls).toEqual([KEY, KEY])
+    expect(deps.isSessionConnectedCalls).toEqual([KEY, KEY])
+    assertNoLeak([asked, deps.scheduleRestartCalls])
+  })
+
+  test.each(['latched', 'held', 'in-flight', 'pending-restart', 'cap', 'not-up', 'shutdown', 'unknown', 'pending', 'dead'] as const)(
+    'a confirmed disconnected Codex receipt does not bypass %s', async guard => {
+    recordRunningAgentLaunch(KEY, 'codex')
+    noteDeliveryReceiptConfirmed(KEY, captureMcpDeliveryEpoch(KEY))
+    const deps = makeDeps({ isSessionAliveResult: guard === 'unknown' ? LIVENESS_READING_UNKNOWN : guard === 'pending' ? LIVENESS_READING_PENDING : guard === 'dead' ? LIVENESS_READING_DEAD : LIVENESS_READING_LIVE,
+      isSessionConnectedResult: false, isRestartPendingResult: guard === 'pending-restart', isAtCapResult: guard === 'cap', isShuttingDownResult: guard === 'shutdown',
+      ...(guard === 'not-up' ? { personas: {} } : {}) })
+    deps.runningAgentProfile = runningAgentProfileOf
+    deps.hasDeliveryReceiptSinceMcpConnected = hasDeliveryReceiptSinceMcpConnected
+    deps.isLatched = () => guard === 'latched'
+    deps.isHeld = () => guard === 'held'
+    deps.isLaunchInFlight = () => guard === 'in-flight'
+    const asked: string[] = []
+    deps.notifyNotConnected = (_key, cause) => { asked.push(cause) }
+    await capturingErrors(() => runTicks(deps, guard === 'shutdown' ? 0 : 2))
+    expect(asked).toEqual([])
+    expect(deps.scheduleRestartCalls).toHaveLength(guard === 'dead' ? 2 : guard === 'pending' ? 1 : 0)
+  })
+
+  test('receipt memory and the one shared notice episode follow distinct connection boundaries', async () => {
+    const config = makeMultiPersonaConfig([{ name: KEY, agent: 'claude' }], baseDir)
+    const notifier = makeNotifierHarness(config)
+    const life = createDeliveryLifecycle({ clock: notifier.clock })
+    const posts: Promise<unknown>[] = []
+    setDeliveryLifecycle(life)
+    setDeliveryPersonaLookup(key => config.personas.find(p => p.key === key))
+    setConfiguredPersonaQuery(key => config.personas.some(p => p.key === key))
+    setSessionNotifier((key, text) => { posts.push(notifier.notifier.notify(key, text)) })
+    recordRunningAgentLaunch(KEY, 'codex')
+    const deps = makeDeps({ isSessionAliveResult: LIVENESS_READING_LIVE, isSessionConnectedResult: false })
+    deps.runningAgentProfile = runningAgentProfileOf
+    deps.hasDeliveryReceiptSinceMcpConnected = hasDeliveryReceiptSinceMcpConnected
+    deps.notifyNotConnected = (key, cause) => cause === 'agent-managed' ? notifyAgentManagedNotConnected(key) : notifyDisconnectedWithAutoRestartDisabled(key)
+    deps.endNotConnectedEpisode = forgetNotConnectedEpisode
+    deps.isReconnectDeferred = key => !!life.deferred(key)
+    initHealthCheck(deps)
+    try {
+      await driveTicks(2)
+      expect(notifier.totalPosts()).toBe(0)
+      noteDeliveryReceiptConfirmed(KEY, captureMcpDeliveryEpoch(KEY))
+      // A stale MCP-only deferral cannot suppress the approved health notice.
+      life.defer(KEY)
+      await driveTicks(4); await Promise.all(posts)
+      expect(notifier.posts(KEY)).toHaveLength(1)
+      expect(notifier.posts(KEY)[0]!.text).toContain(buildNotConnectedNotice(KEY, { reason: 'agent-managed' }))
+      expect(notifyPersonaNotConnected(KEY, { reason: 'blocked-on-prompt', autoRestartDisabled: false })).toBe(false)
+      deps.isSessionConnected = () => true
+      await driveTicks(1)
+      expect(hasDeliveryReceiptSinceMcpConnected(KEY)).toBe(true)
+      deps.isSessionConnected = () => false
+      await driveTicks(2); await Promise.all(posts)
+      expect(notifier.posts(KEY)).toHaveLength(2)
+      forgetNotConnectedEpisode(KEY)
+      expect(hasDeliveryReceiptSinceMcpConnected(KEY)).toBe(true)
+      notifyPersonaNotConnected(KEY, { reason: 'blocked-on-prompt', autoRestartDisabled: false })
+      await driveTicks(2); await Promise.all(posts)
+      expect(notifier.posts(KEY)).toHaveLength(3)
+      // The common admitted-connect tail resets both owners; healthy alone did not.
+      noteMcpConnected(KEY); forgetNotConnectedEpisode(KEY)
+      await driveTicks(2); await Promise.all(posts)
+      expect(notifier.posts(KEY)).toHaveLength(3)
+      noteDeliveryReceiptConfirmed(KEY, captureMcpDeliveryEpoch(KEY))
+      await driveTicks(2); await Promise.all(posts)
+      expect(notifier.posts(KEY)).toHaveLength(4)
+      forgetMcpDeliveryState(KEY); forgetNotConnectedEpisode(KEY)
+      await driveTicks(2); await Promise.all(posts)
+      expect(notifier.posts(KEY)).toHaveLength(4)
+      expect(deps.scheduleRestartCalls).toEqual([])
+      assertNoLeak([notifier.allPosts(), notifier.logs])
+    } finally { await life.stop(); await Promise.all(posts); notifier.cleanup() }
+  })
+})
+
 describe('health refreshes Running Agent through its installed production reader', () => {
   let h: RecoveryHarness | undefined
   beforeEach(_resetRunningAgents)
@@ -3192,8 +3311,9 @@ describe('health refreshes Running Agent through its installed production reader
       h.script({ getResult: personaRow(h, key, { state: 'waiting', agent }), statusResult: cannedStatusResult({ state: 'waiting' }) })
       const order = recordCallOrder(h)
       const deps = makeDeps({ personas: buildPersonaWorkList({ ...h.config, personas: [persona] }), isSessionConnectedResult: true })
+      deps.runningAgentProfile = runningAgentProfileOf
       deps.isSessionAlive = _buildIsSessionAliveAdapter(() => h!.config)
-      deps.inspectUpgrade = async key => (await inspectPersonaUpgrade(key, persona)) === 'current'
+      deps.inspectUpgrade = async key => (await inspectPersonaUpgrade(key, persona)) !== 'current'
       initHealthCheck(deps)
       expect(runningAgentOf(key)).toBeUndefined()
       await _runHealthCheckTickForTest()
@@ -3212,6 +3332,30 @@ describe('health refreshes Running Agent through its installed production reader
       expect(h.stub.calls.resumeCalls).toEqual([])
     },
   )
+
+  test.each(['claude', 'codex', undefined] as const)('existing full-row inspection resolves %s for disconnected recovery after reset', async agent => {
+    h = makeRecoveryHarness({ harnessNow: true, personas: [{ name: 'alpha', agent: agent === 'codex' ? 'claude' : 'codex' }] })
+    const key = h.keys[0]!, persona = h.config.personas[0]!
+    const life = createDeliveryLifecycle({ clock: createFakeClock() })
+    setDeliveryLifecycle(life)
+    h.script({ getResult: personaRow(h, key, { state: 'waiting', agent }), statusResult: cannedStatusResult({ state: 'waiting' }) })
+    const order = recordCallOrder(h)
+    const deps = makeDeps({ personas: buildPersonaWorkList(h.config), isSessionConnectedResult: false })
+    deps.isSessionAlive = _buildIsSessionAliveAdapter(() => h!.config)
+    deps.inspectUpgrade = async key => (await inspectPersonaUpgrade(key, persona)) !== 'current'
+    deps.runningAgentProfile = runningAgentProfileOf
+    deps.hasDeliveryReceiptSinceMcpConnected = hasDeliveryReceiptSinceMcpConnected
+    const asked: string[] = []
+    deps.notifyNotConnected = (_key, cause) => { asked.push(cause) }
+    noteDeliveryReceiptConfirmed(key, captureMcpDeliveryEpoch(key))
+    try {
+      await runTicks(deps, 2)
+      expect(order).toEqual(['status', 'get', 'status', 'get'])
+      expect(runningAgentOf(key)).toBe(agent)
+      expect(deps.scheduleRestartCalls).toEqual(agent === 'claude' ? [{ key, cwd: persona.working_directory }] : [])
+      expect(asked).toEqual(agent === 'codex' ? ['agent-managed'] : [])
+    } finally { await life.stop(); setDeliveryLifecycle(undefined); clearMcpDeliveryState() }
+  })
 })
 
 describe('install discovery failure supplies no health recovery evidence', () => {

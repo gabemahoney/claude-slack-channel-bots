@@ -13,6 +13,7 @@ import { COVERED_RECONNECT_RECONCILE_MS, NOT_NOW_RETRY_MS } from './delivery-con
 import { meetsAdFeatureVersion } from './ad-version-gate.ts'
 import { renderPersonaRef } from './persona-identity.ts'
 import { isLegacyInputCustodyReason, unresolvedInputBlocks } from './ad-input-custody.ts'
+import { agentProfileForRow } from './agent-profiles.ts'
 
 /** Conditional pause additionally requires the matching client and binary. */
 export const COVERED_RECONNECT_ONLY_IF_WAITING = true
@@ -72,6 +73,8 @@ export interface CoveredDeliveryStep {
   call<T>(verb: 'send-keys' | 'get-delivery', run: (client: CoveredClient) => Promise<T>): Promise<T>
   /** Capability check before journalling or sending with the older client. */
   client(): Promise<CoveredClient>
+  /** Capture evidence at observation; complete only after its durable append. */
+  prepareReceiptConfirmation?(): () => void
   delivered(): void
   requestReconnect?(identity: string, session: string): void
 }
@@ -137,8 +140,10 @@ export function createCoveredDelivery(deps: {
   async function result(input: CoveredDeliveryStep, submitted: SubmittedRecord, r: BusyDeliveryResult): Promise<CoveredDeliveryAction> {
     const handover = r.class === 'sent_unconfirmed' && ['handed_over_not_proven', 'wait_turn_raced'].includes(r.reason)
     if (r.final && (r.class === 'delivered_confirmed' || handover)) {
+      const confirmReceipt = r.class === 'delivered_confirmed' ? input.prepareReceiptConfirmation?.() : undefined
       if (r.reason === 'wait_turn_raced') log(input.key, submitted.delivery_request_id, 'wait_turn_raced: AD completed the hand-over with its documented turn-boundary race', 'info')
       await deps.queue.append(input.key, { v: 1, kind: 'delivered', seq: submitted.seq, part: submitted.part, at: deps.now(), receipt: { path: 'agent-director:get-delivery', uuid: submitted.delivery_request_id }, ad: { launch_token: r.launch_token, session_id: r.session_id ?? submitted.session_id, evidence_kind: r.evidence_kind ?? null } })
+      confirmReceipt?.()
       input.delivered()
       return 'delivered'
     }
@@ -319,7 +324,7 @@ export const COVERED_RESUME_REPLACEMENT = 'replacement'
 /** The resume callback made no launch now: a later run decides on a fresh row. */
 export const COVERED_RESUME_DEFERRED = 'deferred'
 /** What the resume callback decided on the fresh finished same-session row it was given. */
-export type CoveredResumeDecision = typeof COVERED_RESUME_RESUMED | typeof COVERED_RESUME_REPLACEMENT | typeof COVERED_RESUME_DEFERRED
+export type CoveredResumeDecision = typeof COVERED_RESUME_RESUMED | typeof COVERED_RESUME_REPLACEMENT | typeof COVERED_RESUME_DEFERRED | 'profile-skipped'
 
 /** Whether the already-read row permits a conditional recovery pause. */
 export type CoveredPauseDecision = 'ready' | 'deferred' | 'restart-required'
@@ -328,7 +333,7 @@ export type CoveredPauseDecision = 'ready' | 'deferred' | 'restart-required'
  * `replacement`: the paused session was not resumed and its owner replaces
  * the row with a new session; never a reconnect of the old session.
  */
-export type CoveredReconnectAction = 'legacy' | 'ok' | 'deferred' | 'restart-required' | typeof COVERED_RESUME_REPLACEMENT
+export type CoveredReconnectAction = 'legacy' | 'ok' | 'deferred' | 'restart-required' | 'profile-skipped' | typeof COVERED_RESUME_REPLACEMENT
 /** Session IDs guard conversation changes, not launches. A fresh finished
  * row permits resume; an unknown resume requires replacement-launch evidence.
  * The resume callback decides on that row: it resumes, asks for a
@@ -353,6 +358,8 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
     onPauseAccepted?(): void
     log(reason: string): void; notify(text: string): void
   }): Promise<CoveredReconnectAction> => {
+    const profile = agentProfileForRow(input.row.agent)
+    if (!profile || profile.recoversOwnMcpSession) return 'profile-skipped'
     if (!isCoveredRow(input.row)) { states.delete(input.key); return 'legacy' }
     const session = input.row.session_id
     let state = states.get(input.key)
@@ -368,7 +375,10 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
     if (!ready()) return 'deferred'
     if (!(options.onlyIfWaiting ?? COVERED_RECONNECT_ONLY_IF_WAITING) || current.disabled || !supportsCoveredReconnect(input.client)) return announce()
     let row = await input.readRow()
-    if (!row || row.session_id !== session || !ready()) return 'deferred'
+    if (!row) return 'deferred'
+    const freshProfile = agentProfileForRow(row.agent)
+    if (!freshProfile || freshProfile.recoversOwnMcpSession) return 'profile-skipped'
+    if (row.session_id !== session || !ready()) return 'deferred'
     if (!isCoveredRow(row)) return 'legacy'
     const attempt = continuation.resumeAttempt
     if (attempt?.unknown) {
@@ -407,7 +417,10 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
         if (cause === 'not_waiting' || cause === 'turn_pending') return 'deferred'
         if (!cause) throw error
         row = await input.readRow()
-        if (!row || !ready()) return 'deferred'
+        if (!row) return 'deferred'
+        const refusalProfile = agentProfileForRow(row.agent)
+        if (!refusalProfile || refusalProfile.recoversOwnMcpSession) return 'profile-skipped'
+        if (!ready()) return 'deferred'
         if (cause === 'agent_not_covered') return !isCoveredRow(row) ? 'legacy' : announce()
         // pause_in_progress/pause_uncertain/exit_uncertain: only the row can prove completion.
         if (row.session_id !== session || !['ended', 'missing'].includes(row.state)) return 'deferred'
@@ -416,7 +429,10 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
       }
     }
     row = await input.readRow()
-    if (!row || !ready() || row.session_id !== session || !['ended', 'missing'].includes(row.state)) return 'deferred'
+    if (!row) return 'deferred'
+    const finishedProfile = agentProfileForRow(row.agent)
+    if (!finishedProfile || finishedProfile.recoversOwnMcpSession) return 'profile-skipped'
+    if (!ready() || row.session_id !== session || !['ended', 'missing'].includes(row.state)) return 'deferred'
     continuation.replacementLaunch = undefined
     continuation.resumeAttempt = { instance: row.instance_id, rowStartedAt: row.started_at,
       pausedAt: row.ended_at ?? row.state_changed_at, connection: continuation.priorConnection, unknown: true }
@@ -433,6 +449,7 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
     if (decided !== COVERED_RESUME_RESUMED) {
       // No resume was made, so none of this attempt can still be running.
       continuation.resumeAttempt = undefined
+      if (decided === 'profile-skipped') return 'profile-skipped'
       // Deferred keeps the completed pause: a later run reads the row again.
       if (decided !== COVERED_RESUME_REPLACEMENT) return 'deferred'
       // The old session is not reconnected; its owner replaces the row.

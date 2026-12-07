@@ -261,6 +261,7 @@ export const RESTART_OUTCOME_RECONNECTED = 'reconnected'
  * live): no launch, nothing counted.
  */
 export const RESTART_OUTCOME_RECONNECT_DEFERRED = 'reconnect-deferred'
+export const RESTART_OUTCOME_PROFILE_SKIPPED = 'profile-skipped'
 /**
  * The row reads `pending` (its session has not started): the liveness probe
  * read it `pending` and the work handed it to the `pending` deferral
@@ -361,6 +362,7 @@ export type RestartWorkOutcome =
   | typeof RESTART_OUTCOME_ALREADY_CONNECTED
   | typeof RESTART_OUTCOME_RECONNECTED
   | typeof RESTART_OUTCOME_RECONNECT_DEFERRED
+  | typeof RESTART_OUTCOME_PROFILE_SKIPPED
   | typeof RESTART_OUTCOME_PENDING_DEFERRED
   | typeof RESTART_OUTCOME_LAUNCHED
   | typeof RESTART_OUTCOME_REFUSED
@@ -441,6 +443,7 @@ export interface RestartDeps {
    * (see comment below on why failure is NOT counted here).
    */
   reconnectSession(key: string): Promise<ReconnectSessionResult>
+  runningAgentProfile?(key: string): import('./agent-profiles.ts').AgentProfile | undefined
   /**
    * @deprecated Retained for adapter compatibility; restart work never
    * calls this dependency. Installation failure is unknown.
@@ -718,6 +721,7 @@ export interface ReconnectEscalateDead {
  */
 export type ReconnectSessionResult =
   | 'success'
+  | 'profile-skipped'
   | 'escalate-dead'
   | ReconnectEscalateDead
   | 'transient'
@@ -1681,6 +1685,8 @@ async function restartWorkSteps(d: RestartDeps, key: string, cwd: string, sessio
       tellSlowRecovery(d, key, 'noteOther', RESTART_SLOW_RECOVERY_OTHER_VERDICT)
       return RESTART_OUTCOME_ALREADY_CONNECTED
     }
+    const profile = d.runningAgentProfile?.(key)
+    if (!profile || profile.recoversOwnMcpSession) return RESTART_OUTCOME_PROFILE_SKIPPED
     console.error(`[slack] Session alive but disconnected — reconnecting MCP for persona=${key}`)
     let reconnectResult: ReconnectSessionResult
     try {
@@ -1690,6 +1696,7 @@ async function restartWorkSteps(d: RestartDeps, key: string, cwd: string, sessio
       reconnectResult = undefined
     }
 
+    if (reconnectResult === 'profile-skipped') return RESTART_OUTCOME_PROFILE_SKIPPED
     // a run whose reconnect ends with any verdict other than
     // an escalate-dead one resets the slow-recovery count.
     const escalated = escalateDeadOf(reconnectResult)

@@ -31,8 +31,12 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { CLAUDE_PROFILE, CODEX_PROFILE } from '../src/agent-profiles.ts'
+import { _resetRunningAgents, observeRunningAgentRow } from '../src/running-agent.ts'
+import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
+import { assertNoLeak } from './test-helpers/credentials.ts'
 import type { Persona } from '../src/config.ts'
-import { renderPersonaRef } from '../src/persona-identity.ts'
+import { personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
 import {
   _buildRestartDisconnectedPersona,
   armMissingTmuxUnavailableRetry,
@@ -44,6 +48,7 @@ import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 /** What the recording dependencies answer; every ask is recorded by member name. */
 interface RigState {
   persona?: Persona
+  runningAgent?: string | null
   raised?: boolean
   armed?: boolean | undefined
   latched?: boolean
@@ -62,6 +67,10 @@ interface Rig {
 }
 
 function makeRig(state: RigState): Rig {
+  if (state.persona) observeRunningAgentRow(state.persona.key, cannedGetResult({
+    instance_id: personaInstanceId(state.persona.key),
+    agent: ('runningAgent' in state ? state.runningAgent : CLAUDE_PROFILE.agent) as never,
+  }))
   const asks: string[] = []
   const logs: string[] = []
   const restarts: Array<[string, string]> = []
@@ -93,12 +102,14 @@ let dir: string
 let persona: Persona
 
 beforeEach(() => {
+  _resetRunningAgents()
   dir = mkdtempSync(join(tmpdir(), 'cscb-session-disconnect-'))
   // A display name whose key differs, so the persona reference shows both.
-  persona = makeMultiPersonaConfig([{ name: 'Disconnect Bot' }], dir).personas[0]!
+  persona = makeMultiPersonaConfig([{ name: 'Disconnect Bot', agent: CODEX_PROFILE.agent }], dir).personas[0]!
 })
 
 afterEach(() => {
+  _resetRunningAgents()
   rmSync(dir, { recursive: true, force: true })
 })
 
@@ -166,6 +177,22 @@ describe('_buildRestartDisconnectedPersona: the session-disconnect handler', () 
     expect(rig.restarts).toEqual([[persona.key, persona.working_directory]])
     expect(rig.asks).toEqual(['getPersona', 'log', 'isShuttingDown', 'isTmuxUnavailable', 'scheduleRestart'])
     expect(rig.arms).toEqual([])
+  })
+
+  test.each([CODEX_PROFILE.agent, undefined, 'unsupported'])('Running Agent %p skips both disconnect routes, but retains independent tmux recovery', runningAgent => {
+    for (const via of ['', VIA]) {
+      const rig = makeRig({ persona, runningAgent, raised: false })
+      _buildRestartDisconnectedPersona(rig.deps)(persona.key, via)
+      expect(rig.asks).toEqual(['getPersona', 'log', 'isShuttingDown', 'isTmuxUnavailable'])
+      expect(rig.restarts).toEqual([])
+      expect(rig.arms).toEqual([])
+      expect(rig.logs).toEqual([cwdLine(via)])
+      const outage = makeRig({ persona, runningAgent, raised: true, armed: false })
+      _buildRestartDisconnectedPersona(outage.deps)(persona.key, via)
+      expect(outage.restarts).toEqual([])
+      expect(outage.arms).toEqual([persona.key])
+      assertNoLeak([rig.logs, outage.logs])
+    }
   })
 
   // The one place this file holds the handler's literal suffixes.
