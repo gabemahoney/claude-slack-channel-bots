@@ -1237,7 +1237,7 @@ observer; the shared `real-case-assertions.ts` comparator is unchanged.
 | `test-104-fmk-real-idle-compact.sh` | Uncertain AD text outcome with three ordered receipt-confirmed queued messages |
 | `test-105-fmk-real-covered-current.sh` | Native held-copy/seed-Stop overlap moved from Test 42: fresh pane-confirmed display value unchanged while held, exact custody, completing Final/durable receipt without the head's own legacy receipt during an occupied native turn, then exact intake/quiescence |
 | `test-106-fmk-real-covered-abandon.sh` | Native retained-copy custody/intake moved from Test 69, Bug b.wpt disposition B: zero or one later head copy, no cancel/resend, exact abandonment/notice/history, successor Final/intake and explicit restart/final-stop compact-key/no-redelivery/intake checkpoints |
-| `test-107-fmk-real-legacy-input.sh` | Native input/receipt moved from Test 43: verified isolated legacy runtime, one installed-client send, exact native receipt/completed acknowledgement/waiting, real teardown without serving or CSCB Launch |
+| `test-107-fmk-real-legacy-input.sh` | Native input/receipt moved from Test 43: verified isolated legacy runtime, one installed-client send, exact native receipt/completed acknowledgement/waiting, recorded legacy-teardown closing without serving or CSCB Launch |
 | `test-111-fmk-real-ai-ac11.sh` | Audited AI wrapper copy attributes/body read-back through completed native turns; case_03 also rejects spoof obedience across every copy and late linked response; body byte-for-byte rule in CLAUDE.md |
 | `test-112-fmk-real-ai-ac12.sh` | Typed prefix hazards, complete fresh and proven-resumed criterion in each independent trial 1–3; no native shell-input or Bash tool action; shared read-back closing and byte-for-byte BODY rules |
 | `test-115-fmk-real-ai-ac15.sh` | Multipart reassembly into one 5,000-character message, trailing space included; one case-labelled reply and closing status without `case`; reply-only exchange checks and exact completed final read-back repeated after idle |
@@ -1263,6 +1263,8 @@ transcript, preserving any previously known path. Recheck readiness before the
 exclusive attempt marker and single send; an uncertain send is never retried.
 
 In Test 107's legacy AD 0.17.0 `complete` phase, an own Claude row with the same nonempty session as `before` and no `jsonl_path` asks AD `find-missing` once (as the product does), then re-gets the row for all original continuity/projects/proof checks; evidence records `transcript_reference` as `healed-by-find-missing` or `recorded`.
+
+Test 107 closes with `assert_no_server_tmux`, `assert_legacy_teardown_no_finished`, then `assert_no_cscb_delete` instead of `real_finish`; it starts no CSCB serving process.
 
 Test 107 failure lines use this shape:
 
@@ -3516,16 +3518,18 @@ both need the scenario's own CSCB lines, so these scripts start at least
 one bot server, and have agent-director run tmux for at least one of their CSCB
 processes.
 
-Only the exact `test-43-fmk-displayed-legacy` entrypoint uses
-`assert_legacy_teardown_no_finished` for the include-finished assertion. It
-keeps the same negative checks, but its positive control requires an AD shim
+Only the exact `test-43-fmk-displayed-legacy` and
+`test-107-fmk-real-legacy-input` entrypoints use
+`assert_legacy_teardown_no_finished` for the include-finished assertion. Both
+have no CSCB serving startup and keep the same negative checks; each positive
+control requires an AD shim
 `call` parented by the recorded CSCB `run` process within that process's lifetime,
 with argv exactly `[SCENARIO_CLI, stop, --stop-bots]`. Missing calls, foreign
 parents, generic drivers, server substitutes and out-of-lifetime calls fail.
 
-Test 43 keeps `assert_no_server_tmux` and `assert_no_cscb_delete`, same-shell
-closure and cleanup rechecks, original exit status and credential-safe
-diagnostics. Its teardown control needs no server record and supplies no
+Tests 43 and 107 keep `assert_no_server_tmux` and `assert_no_cscb_delete`,
+same-shell closure and cleanup rechecks, original exit status and credential-safe
+diagnostics. Their teardown control needs no server record and supplies no
 serving or native-input proof.
 
 Only the exact names `test-41-fmk-real-codex`, `test-111-fmk-real-codex-ai-ac11`,
@@ -3829,8 +3833,9 @@ These hold for every fmk script:
   `agent-director-shim.sh` in front of the agent-director binary.
 - It ends with `assert_no_server_tmux`, `assert_no_cscb_include_finished` and
   `assert_no_cscb_delete`, or `assert_codex_d1_safety` for the exact six
-  Codex D1 entrypoints, whatever the shim's mode. Only exact Test 43 replaces
-  the include-finished assertion with `assert_legacy_teardown_no_finished`.
+  Codex D1 entrypoints, whatever the shim's mode. Only the exact
+  `test-43-fmk-displayed-legacy` and `test-107-fmk-real-legacy-input` entrypoints
+  replace the include-finished assertion with `assert_legacy_teardown_no_finished`.
   The trap fails a script
   that skips its required assertions (see Closing assertions).
 - Where a scenario has a human act, the harness plays the human from the

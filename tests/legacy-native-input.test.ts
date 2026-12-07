@@ -2,6 +2,8 @@
 import { expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { AssertionError } from 'node:assert'
 import { fakeToken, BOT_TOKEN_PREFIX, assertNoLeak } from './test-helpers/credentials.ts'
 import { legacyNativeProof, LEGACY_NATIVE_ACK, LEGACY_NATIVE_INPUT } from './real-agent/legacy-native-proof.ts'
@@ -258,4 +260,103 @@ test('selected heavy CLI and direct planner reject empty/unknown/repeated/confli
     expect(() => matrixOptions(['--output', join(root, 'output'), '--heavy-scripts', script])).toThrow()
     expect(() => selectedClaudePlan(['2.1.296'], gates, heavy, true, undefined, [script])).toThrow()
   } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+// Source only scenario.sh's actual log/closing declarations, following the
+// existing displayed-state harness. No image setup or native process runs.
+function legacyClosing(testName: string, mode = 'stop', action: 'set' | 'closing' | 'legacy' = 'closing') {
+  const root = mkdtempSync(join(process.env.HOME!, 'legacy-teardown-closing-'))
+  const scenario = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
+  const helper = (name: string) => {
+    const match = scenario.match(new RegExp(`^${name}\\(\\) \\{\n[\\s\\S]*?^\\}`, 'm'))
+    if (!match) throw new Error('missing real closing declaration: ' + name)
+    return match[0]
+  }
+  const declarations = ['fail', '_scenario_add', '_scenario_to_us', '_scenario_record_load', '_scenario_role_at',
+    '_scenario_split_line', '_scenario_eval_words', '_scenario_decode_words', '_scenario_ad_verb', '_scenario_finished_kill_words',
+    '_scenario_shim_diagnostic', '_scenario_read_log', '_scenario_query_prep', '_scenario_offending', '_scenario_closing_ran',
+    'assert_no_server_tmux', 'assert_no_cscb_include_finished', '_scenario_legacy_stop_parent',
+    'assert_legacy_teardown_no_finished', 'assert_no_cscb_delete'].map(helper).join('\n')
+  const closingList = scenario.slice(scenario.indexOf('SCENARIO_CLOSING_ASSERTIONS=('), scenario.indexOf("# agent-director's default stopping window"))
+  const call = (pid: number, parentPid: number, parent: string, words: string) => `call\t2.000000\t${pid}\t${parentPid}\t${parent}\t${words}\n`
+  try {
+    mkdirSync(join(root, 'state'))
+    writeFileSync(join(root, 'functions.sh'), declarations + '\n' + closingList)
+    writeFileSync(join(root, 'ad.log'), mode === 'missing' ? '' : call(200, mode === 'foreign' ? 999 : 100,
+      mode === 'server' ? 'bun server.js' : 'bun cli.ts', mode === 'finished' ? 'kill --include-finished'
+        : mode === 'kill-finished' ? 'kill-finished' : mode === 'delete' ? 'delete' : 'version'))
+    writeFileSync(join(root, 'tmux.log'), call(300, 200, 'agent-director', 'list-sessions'))
+    writeFileSync(join(root, 'process.log'), `proc\t${mode === 'server' ? 'server' : 'run'}\t100\t1\t1.000000\t${mode === 'driver' ? 'bun driver.ts'
+      : mode === 'server' ? 'bun server.js' : '/private/cli.ts stop --stop-bots'}\n${mode === 'late' ? 'gone\t100\t1\t1.500000\n' : ''}`)
+    const child = spawnSync('/bin/bash', ['--noprofile', '--norc', '-c', `set -euo pipefail
+TEST_NAME="$1"
+SCENARIO_CLI=/private/cli.ts
+SCENARIO_AD_SHIM_LOG="$HOME/ad.log"
+SCENARIO_TMUX_SHIM_LOG="$HOME/tmux.log"
+SCENARIO_CSCB_RECORD="$HOME/process.log"
+_SCENARIO_REAL_AD_SHIM_LOG="$SCENARIO_AD_SHIM_LOG"
+_SCENARIO_REAL_TMUX_SHIM_LOG="$SCENARIO_TMUX_SHIM_LOG"
+_SCENARIO_REAL_CSCB_RECORD="$SCENARIO_CSCB_RECORD"
+SCENARIO_SHELL_CMDLINE='bash fixture.sh'
+SCENARIO_FMK=1
+_SCENARIO_CLOSED=()
+_scenario_cscb_after() { :; }
+source "$HOME/functions.sh"
+if [[ "$2" == set ]]; then
+    printf 'SET=%s\\n' "\${SCENARIO_CLOSING_ASSERTIONS[*]}"
+elif [[ "$2" == legacy ]]; then
+    assert_legacy_teardown_no_finished
+else
+    for closing in "\${SCENARIO_CLOSING_ASSERTIONS[@]}"; do "$closing"; done
+fi
+printf 'CLOSED=%s\\n' "\${_SCENARIO_CLOSED[*]}"
+`, 'fixture.sh', testName, action], { encoding: 'utf8', timeout: 2000,
+      env: hostSafeChildEnv(root, { tools: ['sed'], extras: { SLACK_STATE_DIR: join(root, 'state') } }) })
+    assertNoLeak({ stdout: child.stdout, stderr: child.stderr, error: child.error })
+    expect(child.error).toBeUndefined(); expect(child.signal).toBeNull()
+    return { status: child.status, output: child.stdout + child.stderr }
+  } finally { rmSync(root, { recursive: true, force: true }) }
+}
+const legacyClosingSet = 'assert_no_server_tmux assert_legacy_teardown_no_finished assert_no_cscb_delete'
+const serverClosingSet = 'assert_no_server_tmux assert_no_cscb_include_finished assert_no_cscb_delete'
+const nativeLegacyName = 'test-107-fmk-real-legacy-input'
+
+test.each([nativeLegacyName, 'test-43-fmk-displayed-legacy', 'test-42-fmk-displayed-current', 'test-105-fmk-real-covered-current',
+  nativeLegacyName + '-extra', 'prefix-' + nativeLegacyName, 'test-43-fmk-displayed-legacy-extra'])
+('legacy teardown closing set uses exact entrypoint names: %s', name => {
+  const r = legacyClosing(name, 'stop', 'set')
+  expect(r.status).toBe(0)
+  expect(r.output.split('\n')[0]).toBe('SET=' + ([nativeLegacyName, 'test-43-fmk-displayed-legacy'].includes(name) ? legacyClosingSet : serverClosingSet))
+})
+test('legacy teardown closing passes all three calls for test-107 recorded stop parent', () => {
+  const r = legacyClosing(nativeLegacyName)
+  expect(r).toEqual({ status: 0, output: 'CLOSED=assert_no_server_tmux assert_no_cscb_include_finished assert_legacy_teardown_no_finished assert_no_cscb_delete\n' })
+})
+test.each(['missing', 'foreign', 'driver', 'late', 'server'] as const)('legacy teardown test-107 rejects %s parent', mode => {
+  const r = legacyClosing(nativeLegacyName, mode, 'legacy')
+  expect(r.status).toBe(1)
+  expect(r.output).toContain('assert_no_cscb_include_finished: positive control: no invocation')
+  expect(r.output).toContain('has the recorded CSCB stop --stop-bots process as its parent')
+  expect(r.output).not.toContain('CLOSED=')
+})
+test.each(['test-42-fmk-displayed-current', 'test-105-fmk-real-covered-current', nativeLegacyName + '-extra',
+  'prefix-' + nativeLegacyName, 'test-43-fmk-displayed-legacy-extra'])('legacy teardown guard refuses %s', name => {
+  const r = legacyClosing(name, 'stop', 'legacy')
+  expect(r.status).toBe(1)
+  expect(r.output).toContain('legacy teardown control is only for test-43 and test-107')
+})
+test.each(['test-42-fmk-displayed-current', 'test-105-fmk-real-covered-current'])('default server closing still passes for %s', name => {
+  expect(legacyClosing(name, 'server')).toEqual({ status: 0, output: 'CLOSED=' + serverClosingSet + '\n' })
+})
+test.each(['finished', 'kill-finished', 'delete'])('legacy teardown test-107 retains the negative %s check', mode => {
+  const r = legacyClosing(nativeLegacyName, mode)
+  expect(r.status).toBe(1)
+  expect(r.output).toContain(mode === 'delete' ? 'run delete from a parent other than' : 'run a finished-row kill')
+})
+test('test-107 closes with the three legacy assertions before its unchanged PASS marker', () => {
+  const script = readFileSync(join(import.meta.dir, 'real-agent/test-107-fmk-real-legacy-input.sh'), 'utf8')
+  const lines = script.trim().split('\n')
+  expect(lines.at(-1)).toBe('echo "PASS: ${TEST_NAME}"')
+  expect(lines.slice(-4, -1)).toEqual(legacyClosingSet.split(' '))
+  expect(script).not.toMatch(/^real_finish$/m)
 })

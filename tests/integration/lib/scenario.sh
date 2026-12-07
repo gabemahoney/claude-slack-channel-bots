@@ -1584,11 +1584,11 @@ SCENARIO_MCP_SERVER_NAME=slack-channel-router
 
 # The closing assertions every fmk script ends with.
 SCENARIO_CLOSING_ASSERTIONS=(assert_no_server_tmux assert_no_cscb_include_finished assert_no_cscb_delete)
-# These exact entrypoints have no CSCB server. Test-43 uses its recorded
-# teardown caller; D1 uses its delivery controls. All others keep the
-# server-backed assertions above.
+# These exact entrypoints have no CSCB server. Tests 43 and 107 use their
+# recorded teardown caller; D1 uses its delivery controls. All others keep
+# the server-backed assertions above.
 case "${TEST_NAME}" in
-    test-43-fmk-displayed-legacy)
+    test-43-fmk-displayed-legacy | test-107-fmk-real-legacy-input)
         SCENARIO_CLOSING_ASSERTIONS=(assert_no_server_tmux assert_legacy_teardown_no_finished assert_no_cscb_delete)
         ;;
     test-41-fmk-real-codex | test-111-fmk-real-codex-ai-ac11 | test-112-fmk-real-codex-ai-ac12 | test-115-fmk-real-codex-ai-ac15 | test-120-fmk-real-codex-ai-ac20 | test-206-fmk-real-codex-ai-ac106)
@@ -5441,7 +5441,7 @@ assert_no_cscb_include_finished() {
     for i in "${!lines[@]}"; do
         _scenario_split_line "${lines[i]}"
         [[ "${_L_KIND}" == call ]] || continue
-        if [[ "${TEST_NAME:-}" == test-43-fmk-displayed-legacy && "${_SCENARIO_INCLUDE_FINISHED_CONTROL:-server}" == legacy-teardown ]]; then
+        if [[ ( "${TEST_NAME:-}" == test-43-fmk-displayed-legacy || "${TEST_NAME:-}" == test-107-fmk-real-legacy-input ) && "${_SCENARIO_INCLUDE_FINISHED_CONTROL:-server}" == legacy-teardown ]]; then
             if _scenario_legacy_stop_parent "${_L_PPID}" "${_L_US}"; then control=1; fi
         elif _scenario_role_at "${_L_PPID}" "${_L_US}" && [[ "${_SCENARIO_ROLE}" == server ]]; then
             control=1
@@ -5460,7 +5460,7 @@ assert_no_cscb_include_finished() {
     (( ${#bad[@]} == 0 )) \
         || _scenario_offending "${step}" "${SCENARIO_AD_SHIM_LOG}" "run a finished-row kill (kill-finished, or kill with --include-finished) from a parent other than the scenario's own shell or a subshell of it" "${bad[@]}"
     if (( ! control )); then
-        if [[ "${TEST_NAME:-}" == test-43-fmk-displayed-legacy && "${_SCENARIO_INCLUDE_FINISHED_CONTROL:-server}" == legacy-teardown ]]; then
+        if [[ ( "${TEST_NAME:-}" == test-43-fmk-displayed-legacy || "${TEST_NAME:-}" == test-107-fmk-real-legacy-input ) && "${_SCENARIO_INCLUDE_FINISHED_CONTROL:-server}" == legacy-teardown ]]; then
             fail "${step}: positive control: no invocation in ${SCENARIO_AD_SHIM_LOG} has the recorded CSCB stop --stop-bots process as its parent"
         fi
         fail "${step}: positive control: no invocation in ${SCENARIO_AD_SHIM_LOG} (${#lines[@]} line(s)) has a bot server the scenario started as its parent (its version probe), so the shim's log shows no call CSCB made"
@@ -5468,7 +5468,7 @@ assert_no_cscb_include_finished() {
     _scenario_closing_ran "${step}"
 }
 
-# Only test-43 has no serving startup. Its control is an actual shim call
+# Tests 43 and 107 have no serving startup. Their control is an actual shim call
 # from the exact stop --stop-bots invocation recorded by cscb_run.
 _scenario_legacy_stop_parent() {
     local pid="$1" us="$2" i argv=()
@@ -5485,7 +5485,7 @@ _scenario_legacy_stop_parent() {
 }
 
 assert_legacy_teardown_no_finished() {
-    [[ "${TEST_NAME}" == test-43-fmk-displayed-legacy ]] || fail 'legacy teardown control is only for test-43'
+    [[ "${TEST_NAME}" == test-43-fmk-displayed-legacy || "${TEST_NAME}" == test-107-fmk-real-legacy-input ]] || fail 'legacy teardown control is only for test-43 and test-107'
     local _SCENARIO_INCLUDE_FINISHED_CONTROL=legacy-teardown
     assert_no_cscb_include_finished
     _scenario_closing_ran assert_legacy_teardown_no_finished

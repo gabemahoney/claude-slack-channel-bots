@@ -28,5 +28,7 @@ cscb_run "${SCENARIO_CLI}" stop --stop-bots > "${SCENARIO_ROOT}/legacy-native-st
 [[ ! -e "${SLACK_STATE_DIR}/server.pid" ]] || fail 'legacy native consumer started a serving daemon'
 [[ "$(cscb_ad_count spawn)" == 0 && "$(cscb_ad_count resume)" == 0 ]] \
     || fail 'legacy native consumer caused a CSCB Launch'
-real_finish
+assert_no_server_tmux
+assert_legacy_teardown_no_finished
+assert_no_cscb_delete
 echo "PASS: ${TEST_NAME}"
