@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { makeBusyHarness } from './test-helpers/busy-send.ts'
+import { makeQueue, readQueue, seedQueue, slackInput } from './test-helpers/delivery-queue.ts'
 import { cannedBusyResult, cannedDeliveryLookup, cannedGetResult, makeStubClient } from './test-helpers/agent-director-stub.ts'
 import { parseDeliveryTranscriptRecord } from '../src/delivery-receipt.ts'
 import { buildMessageAbandonedNotice } from '../src/delivery-notices.ts'
@@ -11,7 +12,7 @@ import { renderPersonaRef } from '../src/persona-identity.ts'
 import { CLAUDE_COVERED_FORM_A_FIXTURE_VERSION } from './fixtures/claude-covered-versions.ts'
 import { claudeWakePrefix, claudeWakeSuffix, type TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
 import { coveredCustodyProof, coveredAbandonmentProof, pendingToolProof, seedBindingProof, custodyHash,
-  nativeCustodyTakes, noLegacyHeadReceipt, custodyQuiet, abandonmentSurfaceProof, CUSTODY_TOOL, CustodyEvidenceError } from './real-agent/covered-custody-proof.ts'
+  nativeCustodyTakes, noLegacyHeadReceipt, custodyQuiet, compactedSuccessorProof, abandonmentSurfaceProof, CUSTODY_TOOL, CustodyEvidenceError } from './real-agent/covered-custody-proof.ts'
 import { gatePaths, holdGate, releaseGate, CUSTODY_GATE_TIMEOUT_MS, CUSTODY_GATE_RELEASE_WINDOW_MS } from './real-agent/custody-gate.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
@@ -21,6 +22,7 @@ import { AI_CRITERIA, GATE_SLUGS, HEAVY_SCRIPTS, discoverGateScripts, matrixPlan
 
 const nonce = '11111111-2222-4333-8444-555555555555', launch = 'native-launch'
 let held: any, issued: any, completed: any, abandoned: any
+let restartFixture: any
 const head = (f: any, final = false) => coveredCustodyProof(f.journal, f.calls, f.row, f.lookup, f.row.instance_id, f.seq, final, launch, f.barrier)
 function nativeEntry(row: any, value: any, at: number, offset = at): TranscriptEntry {
   return { path: row.jsonl_path, at, offset, value: { sessionId: row.session_id, ...value },
@@ -157,6 +159,35 @@ beforeAll(async () => {
   abandoned = structuredClone(held)
   abandoned.history = structuredClone(held.journal)
   abandoned.journal.push({ v: 1, kind: 'abandoned', seq: held.seq, at: 2000 })
+  const root = mkdtempSync(join(process.env.HOME!, 'custody-compaction-'))
+  const successor = completed.seq + 1, text = 'inert distinct successor', key = { chat_id: 'C0TEST001', ts: '1700000000.000002' }
+  const history = completed.journal.filter((r: any) => r.kind !== 'reply-reminder').map((r: any) => {
+    const next = { ...r, seq: successor }
+    if (r.kind === 'accepted') Object.assign(next, slackInput({ text, key, ts: key.ts }))
+    if (r.kind === 'fixed') next.parts = [text]
+    if (r.kind === 'submitted') next.delivery_request_id = 'successor-control'
+    return next
+  })
+  const headRows = structuredClone(abandoned.journal)
+  const headKey = { chat_id: key.chat_id, ts: '1700000000.000001' }
+  Object.assign(headRows.find((r: any) => r.kind === 'accepted'), slackInput({ text: headRows.find((r: any) => r.kind === 'fixed').parts[0], key: headKey, ts: headKey.ts }))
+  const prior = [...headRows, ...history,
+    { v: 1, kind: 'reply-reminder', seq: successor, at: 2100, state: 'nudged' }]
+  const row = { ...completed.row, state: 'waiting', delivery: { held_count: 0, handover_count: 0, awaiting_turn_start: 0, startup_wait: null } }
+  const value = { type: 'user', uuid: 'successor-take', timestamp: 2001, version: CLAUDE_COVERED_FORM_A_FIXTURE_VERSION,
+    origin: { kind: 'task-notification', producer: 'session-task' }, message: { role: 'user',
+      content: claudeWakePrefix + '[agent-director: message 1 of 1]\n' + text + claudeWakeSuffix } }
+  const entries = [nativeEntry(row, value, 2001)]
+  const saved = { seq: successor, hash: custodyHash(text), received_at: history.find((r: any) => r.kind === 'accepted').received_at,
+    delivered_at: history.find((r: any) => r.kind === 'delivered').at }
+  let queue
+  try {
+    seedQueue(root, prior)
+    queue = await makeQueue(root, { now: () => 3000 }) // actual start() -> compactOne
+    const compacted = readQueue(root)
+    restartFixture = { prior, compacted, row, entries, saved, key, text, headKey, headHistory: headRows.filter((r: any) => r.kind !== 'abandoned'),
+      quiet: { row: { row }, journal: prior, takes: nativeCustodyTakes(row, entries, prior) } }
+  } finally { await queue?.stop(); rmSync(root, { recursive: true, force: true }) }
 })
 
 test.each(['held', 'queued'])('unissued %s with omitted session needs actual pending native tool evidence', kind => {
@@ -317,6 +348,72 @@ test('quiescence retains AD counters, all queue completions and terminal reminde
   }
   expect(() => custodyQuiet(f.journal.filter((r: any) => r.kind !== 'delivered'), f.row, f.seq)).toThrow()
   expect(() => custodyQuiet(f.journal.filter((r: any) => r.kind !== 'reply-reminder'), f.row, f.seq)).toThrow()
+})
+
+test.each(['valid', 'duplicate-key', 'sent', 'delivered', 'received', 'missing-key', 'new-full', 'new-delivery-time', 'new-intake', 'missing-intake', 'open-work', 'bad-prior-reminder'])
+('post-restart compact successor retains exact identity and unchanged native intake: %s', mode => {
+  const f = structuredClone(restartFixture), { saved, key, row } = f
+  expect(() => custodyQuiet(f.prior, row, saved.seq)).not.toThrow()
+  // The old quiet read requires a full/text acceptance and a live reminder.
+  expect(f.compacted.filter((r: any) => r.kind === 'accepted' && !r.compact && r.key?.ts === key.ts && r.text === f.text)).toEqual([])
+  expect(() => custodyQuiet(f.compacted, row, saved.seq)).toThrow('successor reminder is not quiescent')
+  const compact = f.compacted.find((r: any) => r.compact === 'key' && r.seq === saved.seq)
+  expect(compact).toEqual({ v: 1, kind: 'accepted', seq: saved.seq, compact: 'key', key, received_at: saved.received_at, delivered_at: saved.delivered_at })
+  if (mode === 'duplicate-key') f.compacted.push({ ...compact, seq: saved.seq + 1 })
+  if (['sent', 'delivered'].includes(mode)) f.compacted.push({ kind: mode, seq: saved.seq, at: 4000 })
+  if (mode === 'received') compact.received_at++
+  if (mode === 'missing-key') f.compacted = f.compacted.filter((r: any) => r !== compact)
+  if (mode === 'new-full') f.compacted.push({ ...f.prior.find((r: any) => r.kind === 'accepted' && r.seq === saved.seq), seq: saved.seq + 1 })
+  if (mode === 'new-delivery-time') compact.delivered_at++
+  if (mode === 'new-intake') f.entries.push({ ...f.entries[0], at: 4001, offset: 4001 })
+  if (mode === 'missing-intake') f.entries = []
+  if (mode === 'open-work') f.compacted.push({ kind: 'accepted', seq: 99, text: 'inert open work' })
+  if (mode === 'bad-prior-reminder') f.quiet.journal = f.quiet.journal.filter((r: any) => r.kind !== 'reply-reminder')
+  const run = () => compactedSuccessorProof(f.compacted, row, f.entries, saved, f.quiet, key)
+  if (mode !== 'valid') { expect(run).toThrow(); return }
+  const takes = run()
+  expect(takes).toEqual(f.quiet.takes)
+  expect(() => custodyQuiet(f.compacted, row, saved.seq, f.quiet.journal)).not.toThrow()
+  // The original head proof needs no full successor records. Its intake list
+  // still contains the compacted successor, bound through saved full evidence.
+  expect(coveredAbandonmentProof(f.compacted, f.headHistory, [], takes, row.instance_id, completed.seq, row.session_id, saved.hash)).toEqual({ copies: 0, seq: completed.seq, retained: true })
+})
+
+test('actual custody server checkpoint freezes pre-restart quiet for quiet/reconnected/stopped readers', async () => {
+  const root = mkdtempSync(join(process.env.HOME!, 'custody-restart-flow-'))
+  const directory = join(root, 'custody'), home = join(root, 'home'), work = join(root, 'work'), projects = join(home, '.claude/projects/work')
+  const f = structuredClone(restartFixture), instance = f.row.instance_id, key = 'native', shim = join(root, 'shim')
+  mkdirSync(directory); mkdirSync(work); mkdirSync(projects, { recursive: true }); mkdirSync(join(root, 'state/queue'), { recursive: true })
+  const path = join(projects, 'session.jsonl'), journal = join(root, 'state/queue', key + '.jsonl')
+  f.row = { ...f.row, cwd: work, jsonl_path: path }
+  const put = (name: string, data: any) => writeFileSync(join(directory, name + '.json'), JSON.stringify(data))
+  put('setup', { mode: 'abandon', channel: f.key.chat_id, head: { ts: f.headKey.ts, text: f.headHistory.find((r: any) => r.kind === 'fixed').parts[0] }, successor: { ts: f.key.ts, text: f.text } })
+  put('seed-attempt', { before: { row: f.row } }); put('before', { row: f.row }); put('head-history', f.headHistory)
+  writeFileSync(path, f.entries.map((e: any) => JSON.stringify(e.value)).join('\n') + '\n'); writeFileSync(shim, '')
+  const client = makeStubClient({ getFn: () => structuredClone(f.row) })
+  try {
+    const run = await nativeDriverControl(root, 'custody')
+    const context = { root, directory, home, work, instance, key, shim, client, pkg: join(import.meta.dir, '..'), surface: async () => ({ external: 'inert Slack projection' }) }
+    await run('server', { ...context, arg: '123' })
+    expect(existsSync(join(directory, 'restart.json'))).toBe(false)
+    put('successor', f.saved); writeFileSync(journal, f.prior.map((r: any) => JSON.stringify(r)).join('\n') + '\n')
+    await run('quiet', context)
+    await run('abandoned', { ...context, arg: 'complete' })
+    const before = readFileSync(join(directory, 'quiet.json'), 'utf8')
+    writeFileSync(journal, f.compacted.map((r: any) => JSON.stringify(r)).join('\n') + '\n')
+    // Journal shape alone never selects the post-restart route.
+    await expect(run('quiet', context)).rejects.toThrow('missing or duplicate exact Slack acceptance')
+    await run('server', { ...context, arg: '456' })
+    const frozen = readFileSync(join(directory, 'restart.json'), 'utf8')
+    expect(JSON.parse(frozen).quiet).toEqual(JSON.parse(before))
+    await run('quiet', context)
+    await run('abandoned', { ...context, arg: 'reconnected' })
+    f.row.state = 'ended'
+    await run('abandoned', { ...context, arg: 'stopped' })
+    expect(readFileSync(join(directory, 'restart.json'), 'utf8')).toBe(frozen)
+    expect(JSON.parse(readFileSync(join(directory, 'abandoned-stopped.json'), 'utf8')).result.retained).toBe(true)
+    expect(readFileSync(join(directory, 'servers'), 'utf8')).toBe('123\n456\n')
+  } finally { client.close(); rmSync(root, { recursive: true, force: true }) }
 })
 
 test.each(['valid', 'no-notice', 'duplicate-notice', 'channel', 'client', 'thread', 'no-queued', 'done', 'remove', 'reminder'])(

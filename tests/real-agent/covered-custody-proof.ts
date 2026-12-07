@@ -163,10 +163,7 @@ export function noLegacyHeadReceipt(row: any, entries: readonly TranscriptEntry[
     'covered Final waited for or forged a legacy receipt')
 }
 
-export function custodyQuiet(journal: any[], row: any, successor: number) {
-  check(row?.state === 'waiting' && row.busy_send === 'covered' && row.delivery?.held_count === 0
-    && row.delivery.handover_count === 0 && row.delivery.awaiting_turn_start === 0
-    && row.delivery.startup_wait === null, 'AD still has native work')
+function noOpenCustodyWork(journal: any[]) {
   for (const a of journal.filter(r => r.kind === 'accepted' && !r.compact)) {
     const records = journal.filter(r => r.seq === a.seq)
     if (records.some(r => r.kind === 'abandoned')) continue
@@ -174,9 +171,51 @@ export function custodyQuiet(journal: any[], row: any, successor: number) {
     check(fixed && new Set(records.filter(r => r.kind === 'delivered').map(r => r.part)).size === fixed.parts.length,
       'queue still has incomplete work')
   }
-  const reminder = journal.filter(r => r.seq === successor && r.kind === 'reply-reminder').at(-1)
+}
+
+export function custodyQuiet(journal: any[], row: any, successor: number, reminderJournal = journal) {
+  check(row?.state === 'waiting' && row.busy_send === 'covered' && row.delivery?.held_count === 0
+    && row.delivery.handover_count === 0 && row.delivery.awaiting_turn_start === 0
+    && row.delivery.startup_wait === null, 'AD still has native work')
+  noOpenCustodyWork(journal)
+  const reminder = reminderJournal.filter(r => r.seq === successor && r.kind === 'reply-reminder').at(-1)
   check(reminder && (reminder.state === 'observed' && reminder.row_state === 'waiting'
     || ['nudged', 'replied', 'cancelled'].includes(reminder.state)), 'successor reminder is not quiescent')
+}
+
+/** Used only behind the driver's explicit restart checkpoint. The saved quiet
+ * journal binds native text to its original intent; only the live compact key
+ * proves current durability. Compaction legitimately drops nudged reminders.
+ */
+export function compactedSuccessorProof(journal: any[], row: any, entries: readonly TranscriptEntry[],
+  saved: { seq: number; hash: string; received_at: number; delivered_at: number }, quiet: any,
+  key: { chat_id: string; ts: string }) {
+  check(Number.isSafeInteger(saved?.seq) && saved.seq >= 0 && /^[a-f0-9]{64}$/.test(saved.hash)
+    && Number.isFinite(saved.received_at) && Number.isFinite(saved.delivered_at), 'missing saved successor identity')
+  const prior = quiet.journal.filter((r: any) => r.seq === saved.seq)
+  const accepted = prior.filter((r: any) => r.kind === 'accepted' && !r.compact)
+  check(accepted.length === 1 && accepted[0].key?.chat_id === key.chat_id && accepted[0].key?.ts === key.ts
+    && accepted[0].received_at === saved.received_at
+    && prior.some((r: any) => r.kind === 'fixed' && r.parts?.length === 1 && custodyHash(r.parts[0]) === saved.hash)
+    && prior.some((r: any) => r.kind === 'delivered' && r.at === saved.delivered_at), 'saved successor differs from pre-restart evidence')
+  custodyQuiet(quiet.journal, quiet.row.row, saved.seq)
+  const keys = journal.filter(r => r.kind === 'accepted' && r.compact === 'key'
+    && (r.seq === saved.seq || r.key?.chat_id === key.chat_id && r.key?.ts === key.ts))
+  check(keys.length === 1 && keys[0].seq === saved.seq && keys[0].key?.chat_id === key.chat_id && keys[0].key?.ts === key.ts
+    && keys[0].received_at === saved.received_at && Number.isFinite(keys[0].delivered_at)
+    && keys[0].delivered_at >= keys[0].received_at && keys[0].delivered_at === saved.delivered_at,
+  'successor compact key missing, duplicated or changed')
+  check(!journal.some(r => r.seq === saved.seq && !(r.kind === 'accepted' && ['key', 'allocation'].includes(r.compact)
+    || r.kind === 'reply-reminder' && prior.some((p: any) => JSON.stringify(p) === JSON.stringify(r))))
+    && !journal.some(r => r.kind === 'accepted' && !r.compact && r.key?.chat_id === key.chat_id && r.key?.ts === key.ts),
+  'successor reopened or delivered again after restart')
+  noOpenCustodyWork(journal)
+  check(row.instance_id === quiet.row.row.instance_id && row.session_id === quiet.row.row.session_id,
+    'restart changed successor native ownership')
+  const takes = nativeCustodyTakes(row, entries, [...journal, ...prior])
+  const count = (rows: any[]) => rows.filter(t => t.text_hash === saved.hash).length
+  check(count(quiet.takes) === 1 && count(takes) === count(quiet.takes), 'successor native intake changed after restart')
+  return takes
 }
 
 export function abandonmentSurfaceProof(journal: any[], api: any[], seq: number, expected: {

@@ -12,6 +12,21 @@ if (!existsSync('/etc/cscb-ci-image')) {
   process.exit(2)
 }
 
+/** Exact registered-hook microseconds; the harness clock is evidence only. */
+function permissionStopStampGap(permissionAt: unknown, stopAt: unknown): number {
+  const micros = (value: unknown): bigint => {
+    assert(typeof value === 'string' && /^\d+\.\d{6}$/.test(value) && Number.isFinite(Number(value)),
+      'invalid permission/Stop hook stamp')
+    const [seconds, fraction] = value.split('.')
+    return BigInt(seconds!) * 1000000n + BigInt(fraction!)
+  }
+  const first = micros(permissionAt), last = micros(stopAt)
+  assert(last >= first, 'permission/Stop hook stamps reversed')
+  const elapsed = last - first, gap = Number(elapsed) / 1000
+  assert(elapsed < 1000000n, `permission/Stop hook stamps exceeded one 1000 ms tick: ${gap} ms`)
+  return gap
+}
+
 setTimeout(() => { console.error('FAIL: displayed-states: 180 s overall bound'); process.exit(1) }, 180000).unref()
 
 // Persist all captured diagnostics even when an assertion fails. The shell
@@ -177,6 +192,7 @@ async function command(value: string) {
   assert.equal(observed[prior].session_id, session)
   assert.equal(observed[prior].instance_id, instance)
   evidence('registered-hook', observed[prior])
+  return observed[prior]
 }
 async function appliedHook(event: string) {
   let rows: any[] = []
@@ -370,19 +386,19 @@ try {
   if (!legacy) {
     await command('subagent')
     const began = Date.now()
-    await command('permission-1')
+    const permissionHook = await command('permission-1')
     const [token] = await requests(1)
-    await command('stop')
+    const stopHook = await command('stop')
     const stopped = await read()
     const gap = Date.now() - began
-    assert(gap < 1000, `permission/Stop sequence exceeded one 1000 ms tick: ${gap} ms`)
+    const stampGap = permissionStopStampGap(permissionHook.at, stopHook.at)
     assert.equal(stopped.state, 'waiting')
     assert.deepEqual(stopped.permission_requests, [])
     assert.equal(stopped.unproven_requests.length, 1)
     assert.equal(stopped.unproven_requests[0].request_token, token)
     assert.equal(stopped.unproven_requests[0].decision, null)
     assert.equal(stopped.unproven_requests[0].unproven_since, null)
-    evidence('subagent-stop-before-poll', { session_id: session, request_token: token, state: stopped.state, gap_ms: gap })
+    evidence('subagent-stop-before-poll', { session_id: session, request_token: token, state: stopped.state, gap_ms: gap, stamp_gap_ms: stampGap })
     const mark = checkpoint()
     start(normalized, 'waiting', true)
     await tick([token!]); await tick([token!])

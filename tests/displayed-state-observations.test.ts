@@ -10,6 +10,51 @@ import { join } from 'node:path'
 import { assertListStates, assertPermissionPosts } from './integration/fixtures/displayed-state-assertions.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { strict as assert } from 'node:assert'
+
+function stampMeasure() {
+  const source = readFileSync(join(import.meta.dir, 'integration/fixtures/displayed-states.ts'), 'utf8')
+  const start = source.indexOf('function permissionStopStampGap('), end = source.indexOf('\nsetTimeout(()', start)
+  expect(start).toBeGreaterThan(-1); expect(end).toBeGreaterThan(start)
+  // Only the pure measure is evaluated; the image-only driver never runs.
+  const measure = new Function('assert', new Bun.Transpiler({ loader: 'ts', target: 'bun' }).transformSync(source.slice(start, end))
+    + '\nreturn permissionStopStampGap;')(assert) as (permission: unknown, stop: unknown) => number
+  return { source, measure }
+}
+
+describe('registered permission/Stop hook stamp gap', () => {
+  test.each([
+    ['zero', '1796630512.585128', 0], ['999.x', '1796630513.585127', 999.999],
+    ['1000 exactly', '1796630513.585128', null], ['over 1000', '1796630513.585129', null],
+  ] as const)('%s retains the strict one-tick bound', (_label, stop, expected) => {
+    const { measure } = stampMeasure()
+    if (expected === null) expect(() => measure('1796630512.585128', stop)).toThrow('permission/Stop hook stamps exceeded one 1000 ms tick:')
+    else expect(measure('1796630512.585128', stop)).toBe(expected)
+  })
+  test.each([undefined, 'not-numeric', 'NaN', 'Infinity', Infinity, NaN, 1796630512.585128,
+    '1796630512.58512', '1796630512.585128x', '9'.repeat(400) + '.000000'])('invalid stamp %j fails on either endpoint', value => {
+    const { measure } = stampMeasure()
+    expect(() => measure(value, '1796630513.413715')).toThrow('invalid permission/Stop hook stamp')
+    expect(() => measure('1796630512.585128', value)).toThrow('invalid permission/Stop hook stamp')
+  })
+  test('reversed stamps fail and the failing run has an exact 828.587 ms stamp gap', () => {
+    const { measure } = stampMeasure()
+    expect(() => measure('1796630513.413715', '1796630512.585128')).toThrow('permission/Stop hook stamps reversed')
+    expect(measure('1796630512.585128', '1796630513.413715')).toBe(828.587)
+  })
+  test('the sequence measures the observed hooks, keeps wall time as evidence and keeps 200 ms polling', () => {
+    const { source } = stampMeasure(), start = source.indexOf('    const began = Date.now()')
+    const sequence = source.slice(start, source.indexOf('    const mark = checkpoint()', start))
+    expect(sequence).toContain("const permissionHook = await command('permission-1')")
+    expect(sequence).toContain("const stopHook = await command('stop')")
+    expect(sequence).toContain('permissionStopStampGap(permissionHook.at, stopHook.at)')
+    expect(sequence).toContain('const gap = Date.now() - began')
+    expect(sequence).toContain('gap_ms: gap, stamp_gap_ms: stampGap')
+    expect(sequence).not.toMatch(/assert[^\n]*\bgap\b/)
+    expect(source).toContain("evidence('registered-hook', observed[prior])\n  return observed[prior]")
+    expect(source).toContain('await Bun.sleep(200)')
+  })
+})
 
 const INSTANCE = 'displayed-instance'
 const CHANNEL = 'C0DISPLAY'
