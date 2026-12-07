@@ -33,22 +33,47 @@ const receipts = { ...receiptModule, packedReceiptAdapters: async () => ({ parse
 ${between(source, '  const read =', '  const pkg =')}
 const setup = read('setup')
 const evidence = save
-${between(source, '    const adapters =', '    const calls =')}
+${between(source, '  const journalPath =', '  const surface =')}
+${between(source, '    const adapters =', '    const barrier =')}
 ${between(source, '    const barrier =', "    if (phase === 'seed-ready')")}
-${between(source, "    if (phase === 'seed-ready')", "    } else if (phase === 'held' || phase === 'final')")}
+${between(source, "    if (phase === 'seed-ready')", "    } else if (phase === 'quiet')")}
 }
 ` : `
 const { packedReceiptAdapters, readTranscripts } = receipts
 ${between(source, "    assert.equal(raw.binaryVersion", '  } finally { raw.close() }')}
 `
   const output = join(root, kind + '-driver-control.ts')
+  const diagnostics = kind === 'custody' ? between(source, 'type CustodyStep =', '\ntry {') : ''
+  const catchStart = source.lastIndexOf('\n} catch (error) {')
+  const catchBody = kind === 'custody' ? source.slice(catchStart + '\n} catch (error) {'.length, source.lastIndexOf('\n}')) : ''
+  const failureControl = kind === 'custody' ? `
+export function failure(error: unknown) {
+  const lines: string[] = []
+  const console = { error(line: string) { lines.push(line) } }
+  const process = { exitCode: 0 }
+  ${catchBody}
+  return { lines, exitCode: process.exitCode }
+}
+export function labeledFailure(step: CustodyStep, error: unknown) {
+  try { atStep(step, () => { throw error }) } catch (caught) { return failure(caught) }
+}
+` : ''
   writeFileSync(output, imports + `
+const oracleError = proof.CustodyEvidenceError
+${diagnostics}
+${failureControl}
 export async function run(phase: string, context: any) {
-  const { root, directory, instance, work, home, client, raw, pkg, evidenceDirectory } = context
-  const process = { env: { HOME: home, REAL_AGENT_EVIDENCE_DIR: evidenceDirectory } }
+  const { root, directory, instance, work, home, client, raw, pkg, evidenceDirectory, key = 'native' } = context
+  const process = { env: { HOME: home, REAL_AGENT_EVIDENCE_DIR: evidenceDirectory,
+    SLACK_STATE_DIR: context.state ?? join(root, 'state'), CUSTODY_SHIM: context.shim } }
   const console = { log() {} }
   ${body}
 }
 `)
-  return (await import(output)).run as (phase: string, context: any) => Promise<void>
+  const loaded = await import(output)
+  return Object.assign(loaded.run, { failure: loaded.failure, labeledFailure: loaded.labeledFailure }) as
+    ((phase: string, context: any) => Promise<void>) & {
+      failure(error: unknown): { lines: string[]; exitCode: number }
+      labeledFailure(step: string, error: unknown): { lines: string[]; exitCode: number }
+    }
 }

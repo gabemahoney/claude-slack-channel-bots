@@ -4,6 +4,10 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 
 export type GateName = 'seed' | 'head'
+// Below the observed >176s tool ceiling and 30-minute stdio idle ceiling.
+export const CUSTODY_GATE_TIMEOUT_MS = 170_000
+// Successful phases must release with ten seconds left on the tool cap.
+export const CUSTODY_GATE_RELEASE_WINDOW_MS = 160_000
 export function gatePaths(directory: string, gate: GateName) {
   if (gate !== 'seed' && gate !== 'head') throw new Error('invalid native gate')
   return { entered: join(directory, gate + '-entered.json'), release: join(directory, gate + '-release.json'),
@@ -23,6 +27,7 @@ const create = (path: string, value: unknown) => {
 export function releaseGate(directory: string, gate: GateName, nonce: string, now = Date.now()) {
   const paths = gatePaths(directory, gate), entered = read(paths.entered)
   if (entered.gate !== gate || entered.nonce !== nonce || !Number.isFinite(entered.at) || entered.at > now
+    || now - entered.at >= CUSTODY_GATE_RELEASE_WINDOW_MS
     || existsSync(paths.ended)) throw new Error('native gate release lacks its pending call')
   create(paths.release, { gate, nonce, entered_at: entered.at, at: now })
 }

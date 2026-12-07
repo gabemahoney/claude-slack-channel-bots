@@ -32,6 +32,21 @@ export function ownNativeEntries(row: any, entries: readonly TranscriptEntry[]) 
  */
 export function pendingToolProof(barrier: ToolBarrier, instance: string) {
   const { before, after, entered, gate, nonce } = barrier
+  // Diagnose native auto-backgrounding even if its synthesized result has
+  // already let the authoritative row leave working. Every old check below
+  // remains required; this preflight never establishes a pending barrier.
+  if (typeof after?.row?.session_id === 'string' && typeof after.row.jsonl_path === 'string') {
+    const own = ownNativeEntries(after.row, barrier.entries)
+    const ids = new Set(own.flatMap(e => e.value.type === 'assistant' && Array.isArray(e.value.message?.content)
+      ? e.value.message.content.filter((b: any) => b.type === 'tool_use' && b.name === CUSTODY_TOOL
+        && b.input?.gate === gate && b.input?.nonce === nonce).map((b: any) => b.id) : []))
+    check(!own.some(e => Array.isArray(e.value.message?.content) && e.value.message.content.some((b: any) => {
+      if (b.type !== 'tool_result' || !ids.has(b.tool_use_id)) return false
+      const text = typeof b.content === 'string' ? b.content : Array.isArray(b.content)
+        ? b.content.filter((p: any) => p.type === 'text' && typeof p.text === 'string').map((p: any) => p.text).join('\n') : ''
+      return /\bmoved to (?:the )?background\b/i.test(text)
+    })), 'native gate auto-backgrounded')
+  }
   check(Number.isFinite(before.at) && before.at <= barrier.lookupAt && barrier.lookupAt <= after.at,
     'barrier observations do not bracket lookup')
   for (const observation of [before, after]) {

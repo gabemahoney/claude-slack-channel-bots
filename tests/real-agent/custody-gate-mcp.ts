@@ -19,7 +19,7 @@ try {
   const { Server } = await import(import.meta.resolve('@modelcontextprotocol/sdk/server/index.js', from))
   const { StdioServerTransport } = await import(import.meta.resolve('@modelcontextprotocol/sdk/server/stdio.js', from))
   const { CallToolRequestSchema, ListToolsRequestSchema } = await import(import.meta.resolve('@modelcontextprotocol/sdk/types.js', from))
-  const { holdGate } = await import('./custody-gate.ts')
+  const { holdGate, CUSTODY_GATE_TIMEOUT_MS } = await import('./custody-gate.ts')
   const server = new Server({ name: 'custody_gate', version: '1.0.0' }, { capabilities: { tools: {} } })
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [{ name: 'hold',
     description: 'Wait at the explicitly requested test gate until the test harness releases this call. Call only when asked.',
@@ -30,7 +30,7 @@ try {
     assert(request.params.name === 'hold' && args?.nonce === nonce
       && ['seed', 'head'].includes(args.gate) && Object.keys(args).sort().join(',') === 'gate,nonce', 'invalid gate request')
     // Functional hang cap only; no delay, resend, AD setting or production timer override.
-    await holdGate(directory, args.gate, nonce, AbortSignal.any([extra.signal, AbortSignal.timeout(180_000)]))
+    await holdGate(directory, args.gate, nonce, AbortSignal.any([extra.signal, AbortSignal.timeout(CUSTODY_GATE_TIMEOUT_MS)]))
     return { content: [{ type: 'text', text: 'The requested gate was released. Acknowledge and end your turn.' }] }
   })
   await server.connect(new StdioServerTransport())

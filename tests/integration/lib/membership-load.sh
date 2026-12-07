@@ -6,6 +6,25 @@
 printed() { bun "${PRINTER}" "$@"; }
 # A verdict command prints all its lines first; a non-pass exit then fails here.
 verdict() { bun "${E}" "$@" || fail "sr8 $1 verdict did not pass"; }
+membership_evidence_token_check() {
+    [[ "$(count_token_like "${SLACK_STATE_DIR}"/server.log* "${OUT}"/*.jsonl "${ROOT}/stub.log" "${SCENARIO_SLACK_RECORD}")" == 0 ]]
+}
+# Failure hooks run after the server stops, before scenario scratch is removed.
+# As with sr8-attribution.sh, the destination is the existing results mount.
+membership_retain_failure_evidence() {
+    [[ "${1:-0}" != 0 && -d "${OUT:-}" ]] || return 0
+    membership_evidence_token_check || return 1
+    local reduced="${OUT}/retained" key prefix
+    bun "${E}" reduce-failure-queues "${OUT}" "${reduced}" "${KEYS[@]}" || return 1
+    [[ -f "${OUT}/first-server.jsonl" ]] || return 1
+    cp "${OUT}/first-server.jsonl" "${reduced}/first-server.jsonl" || return 1
+    [[ "$(count_token_like "${reduced}"/*.jsonl)" == 0 ]] || return 1
+    prefix="${MEMBERSHIP_RESULTS_DIR:-/test-results}/${TEST_NAME}.sh.sr8-${CASE_KIND}"
+    for key in "${KEYS[@]}"; do
+        cp "${reduced}/${key}.queue.jsonl" "${prefix}-${key}.queue.jsonl" || return 1
+    done
+    cp "${reduced}/first-server.jsonl" "${prefix}-first-server.jsonl"
+}
 mono_ms() { python3 -c 'import time; print(time.monotonic_ns() / 1000000)'; }
 epoch_ms() { python3 -c 'import time; print(time.time_ns() // 1000000)'; }
 byte_mark() { stat -c %s "$1"; }
@@ -510,6 +529,7 @@ run_membership_load() {
     if [[ "${CSCB_TEST_DIAGNOSTICS:-}" == 1 ]]; then MEMBERSHIP_PROFILE_CASE="${4:-}"; fi
     E="${SCENARIO_FIXTURES}/sr8-evidence.ts"
     source "${SCENARIO_FIXTURES}/../lib/sr8-attribution.sh"
+    on_failure membership_retain_failure_evidence
     PRINTER="${SCENARIO_FIXTURES}/fmk-texts.ts"
     # Every burst driver runs off the server's CPU quota; driver-cpu judges that.
     BURST_DRIVER="${SCENARIO_FIXTURES}/burst-driver.sh"
@@ -794,6 +814,9 @@ PY
         REOPEN_OBSERVE=1
         stop_server --stop-bots
         reopen_ad_rows after-stop >> "${ROOT}/reopen-observe.rows"
+        FIRST_STOP_LOG_END="$(byte_mark "${SLACK_STATE_DIR}/server.log" 2>/dev/null)" || FIRST_STOP_LOG_END=invalid
+        bun "${E}" freeze-failure-log "${SLACK_STATE_DIR}/server.log" "${FIRST_STOP_LOG_END}" "${OUT}/first-server.jsonl" "${OUT}/fault-plan.json" "${KEYS[@]}" \
+            2>/dev/null || printf 'recorded: sr8 diag diagnostic=first-log-unavailable\n'
         for key in "${KEYS[@]}"; do snapshot "${key}" "${OUT}/${key}.queue.jsonl"; done
         # Real traffic has stored and been drained by now: absence is a failure.
         regular_measurements || fail 'test-only measurement file missing after measured traffic'
@@ -844,8 +867,7 @@ PY
         fi
         stop_server --stop-bots
         stop_tracked_pid "${STUB_PID}" 10 'Slack stub did not stop'
-        [[ "$(count_token_like "${SLACK_STATE_DIR}"/server.log* "${OUT}"/*.jsonl "${ROOT}/stub.log" "${SCENARIO_SLACK_RECORD}")" == 0 ]] \
-            || fail 'credential-like output in evidence'
+        membership_evidence_token_check || fail 'credential-like output in evidence'
         # Bounded disk use: successful case verdicts are already in CI stdout.
         # The harness still owns process/log enforcement and final cleanup.
         rm -r -- "${ROOT}" "${SLACK_STATE_DIR}"

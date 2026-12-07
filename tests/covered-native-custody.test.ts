@@ -1,6 +1,7 @@
 /** Synthetic controls of the actual native oracles; no native/model/AD runs. */
 import { beforeAll, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { makeBusyHarness } from './test-helpers/busy-send.ts'
 import { cannedBusyResult, cannedDeliveryLookup, cannedGetResult, makeStubClient } from './test-helpers/agent-director-stub.ts'
@@ -10,8 +11,10 @@ import { renderPersonaRef } from '../src/persona-identity.ts'
 import { CLAUDE_COVERED_FORM_A_FIXTURE_VERSION } from './fixtures/claude-covered-versions.ts'
 import { claudeWakePrefix, claudeWakeSuffix, type TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
 import { coveredCustodyProof, coveredAbandonmentProof, pendingToolProof, seedBindingProof, custodyHash,
-  nativeCustodyTakes, noLegacyHeadReceipt, custodyQuiet, abandonmentSurfaceProof, CUSTODY_TOOL } from './real-agent/covered-custody-proof.ts'
-import { gatePaths, holdGate, releaseGate } from './real-agent/custody-gate.ts'
+  nativeCustodyTakes, noLegacyHeadReceipt, custodyQuiet, abandonmentSurfaceProof, CUSTODY_TOOL, CustodyEvidenceError } from './real-agent/covered-custody-proof.ts'
+import { gatePaths, holdGate, releaseGate, CUSTODY_GATE_TIMEOUT_MS, CUSTODY_GATE_RELEASE_WINDOW_MS } from './real-agent/custody-gate.ts'
+import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { assertNoLeak } from './test-helpers/credentials.ts'
 import { nativeDriverControl } from './real-agent/native-driver-control.ts'
 import { assertCustodyPrepare } from './real-agent/custody-prepare-control.ts'
 import { AI_CRITERIA, GATE_SLUGS, HEAVY_SCRIPTS, discoverGateScripts, matrixPlan, selectedClaudePlan } from '../scripts/real-agent-matrix.ts'
@@ -25,14 +28,14 @@ function nativeEntry(row: any, value: any, at: number, offset = at): TranscriptE
 }
 
 test.each(['fresh', 'known-path', 'foreign-before-send', 'foreign-after-send', 'missing-transcript', 'changed-known-path',
-  'foreign-cwd', 'lost-coverage', 'missing-tool', 'uncertain-send'])(
+  'foreign-cwd', 'lost-coverage', 'missing-tool', 'uncertain-send', 'missing-gate', 'bad-gate', 'idle-screen'])(
   'actual custody driver seed-ready/seed/before flow: %s', async mode => {
     const root = mkdtempSync(join(process.env.HOME!, 'custody-native-flow-'))
     const home = join(root, 'home'), work = join(root, 'work'), directory = join(root, 'custody'), projects = join(home, '.claude/projects/work')
     mkdirSync(projects, { recursive: true }); mkdirSync(work); mkdirSync(directory)
     const path = join(projects, 'session.jsonl'), instance = 'cscb_native'
     const pair = { caller_uuid: nonce, delivery_request_id: 'seed-control' }
-    writeFileSync(join(directory, 'setup.json'), JSON.stringify({ pair, nonce, mode: 'abandon', seed: 'inert seed' }))
+    writeFileSync(join(directory, 'setup.json'), JSON.stringify({ pair, nonce, mode: mode === 'idle-screen' ? 'current' : 'abandon', seed: 'inert seed' }))
     // A fresh native row can have null here despite the legacy client type.
     let current: any = { ...cannedGetResult({ instance_id: instance, agent: 'claude', state: 'waiting', busy_send: 'covered', session_id: 'session', cwd: work }),
       jsonl_path: ['known-path', 'changed-known-path'].includes(mode) ? path : null }
@@ -47,7 +50,8 @@ test.each(['fresh', 'known-path', 'foreign-before-send', 'foreign-after-send', '
         const value = { type: 'assistant', uuid: 'tool-uuid', timestamp: at, sessionId: 'session', message: { role: 'assistant', stop_reason: 'tool_use',
           content: [{ type: 'tool_use', id: 'tool-id', name: CUSTODY_TOOL, input: { gate: 'seed', nonce } }] } }
         writeFileSync(path, mode === 'missing-tool' ? '' : JSON.stringify(value) + '\n')
-        writeFileSync(gatePaths(directory, 'seed').entered, JSON.stringify({ gate: 'seed', nonce, at }))
+        if (mode !== 'missing-gate') writeFileSync(gatePaths(directory, 'seed').entered,
+          mode === 'bad-gate' ? '{' : JSON.stringify({ gate: 'seed', nonce, at }))
         current = { ...current, state: 'working', jsonl_path: mode === 'missing-transcript' ? null : mode === 'changed-known-path' ? path + '.other' : path,
           session_id: mode === 'foreign-after-send' ? 'foreign' : 'session' }
         if (mode === 'uncertain-send') throw new Error('inert uncertain send')
@@ -78,14 +82,19 @@ test.each(['fresh', 'known-path', 'foreign-before-send', 'foreign-after-send', '
         expect(result).toMatchObject({ launch, row: { session_id: 'session', jsonl_path: path } })
         expect(pendingToolProof(result.barrier, instance).tool_id).toBe('tool-id')
       } else if (mode !== 'uncertain-send') {
-        const reason = mode === 'foreign-after-send' ? 'native input changed session'
-          : mode === 'missing-transcript' ? 'native input has no post-input transcript'
-          : mode === 'changed-known-path' ? 'native input changed known transcript' : 'native gate tool call missing or duplicated'
-        await expect(run('before', context)).rejects.toThrow(reason)
+        const reason = ['foreign-after-send', 'missing-transcript', 'changed-known-path'].includes(mode)
+          ? 'row: setup, transport or observation incomplete' : ['missing-gate', 'bad-gate'].includes(mode)
+          ? 'native gate entry record unreadable' : mode === 'idle-screen'
+          ? 'seed has not exposed the original idle_screen observation' : 'native gate tool call missing or duplicated'
+        let failure
+        try { await run('before', context) } catch (error) { failure = run.failure(error) }
+        expect(failure).toEqual({ lines: ['FAIL: native custody phase lacks its required evidence: ' + reason], exitCode: 1 })
         expect(existsSync(join(directory, 'before.json'))).toBe(false)
       }
       current = { ...current, state: 'waiting', session_id: 'session', jsonl_path: path }
-      await expect(run('seed', context)).rejects.toThrow('EEXIST')
+      let repeated
+      try { await run('seed', context) } catch (error) { repeated = run.failure(error) }
+      expect(repeated).toEqual({ lines: ['FAIL: native custody phase lacks its required evidence: gate-files: setup, transport or observation incomplete'], exitCode: 1 })
       expect(sends).toBe(1)
     } finally { client.close(); rmSync(root, { recursive: true, force: true }) }
   })
@@ -363,4 +372,136 @@ test('both custody legs occur in full jobs and in three-trial selected jobs with
     expect(job!.invocations.length).toBe(selected.length * 3)
     for (const script of selected) expect(job!.invocations.filter(i => i.script === 'real-agent/' + script).map(i => i.trial)).toEqual([1, 2, 3])
   }
+})
+
+test.each(['setup', 'gate-files', 'lookup', 'row', 'transcript', 'barrier'])(
+  'actual custody FAIL formatter prints only the fixed step: %s', async step => {
+    const root = mkdtempSync(join(process.env.HOME!, 'custody-diagnostic-'))
+    try {
+      const run = await nativeDriverControl(root, 'custody')
+      const secret = 'private native/client body and transcript text'
+      const result = run.labeledFailure(step, new Error(secret))
+      expect(result).toEqual({ lines: [`FAIL: native custody phase lacks its required evidence: ${step}: setup, transport or observation incomplete`], exitCode: 1 })
+      expect(result.lines.join()).not.toContain(secret)
+      assertNoLeak(result)
+      const oracle = run.labeledFailure(step, new CustodyEvidenceError('native gate auto-backgrounded'))
+      expect(oracle).toEqual({ lines: ['FAIL: native custody phase lacks its required evidence: native gate auto-backgrounded'], exitCode: 1 })
+      assertNoLeak(oracle)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+test.each(['idle_screen', 'working'])('actual held branch retains the exact display requirement: %s', async display => {
+  const root = mkdtempSync(join(process.env.HOME!, 'custody-held-driver-'))
+  const home = join(root, 'home'), work = join(root, 'work'), directory = join(root, 'custody'), state = join(root, 'state')
+  try {
+    const projects = join(home, '.claude/projects/work'); mkdirSync(projects, { recursive: true })
+    mkdirSync(work); mkdirSync(directory); mkdirSync(join(state, 'queue'), { recursive: true })
+    const f = structuredClone(held), path = join(projects, 'session.jsonl')
+    f.row = { ...f.row, jsonl_path: path, cwd: work, displayed_state: display }
+    const accepted = f.journal.find((r: any) => r.kind === 'accepted')
+    accepted.key = { chat_id: 'C12345', ts: '1000.000001' }
+    const fixed = f.journal.find((r: any) => r.kind === 'fixed'); fixed.parts = ['head']
+    accepted.text = 'head'
+    f.calls[0].words[f.calls[0].words.indexOf('--text') + 1] = 'head'
+    writeFileSync(join(state, 'queue/native.jsonl'), f.journal.map((r: any) => JSON.stringify(r)).join('\n') + '\n')
+    const before = { row: f.row, at: 999, launch }
+    writeFileSync(join(directory, 'before.json'), JSON.stringify(before))
+    writeFileSync(join(directory, 'seed-attempt.json'), JSON.stringify({ before }))
+    writeFileSync(join(directory, 'setup.json'), JSON.stringify({ nonce, mode: 'current', channel: accepted.key.chat_id, head: { ts: accepted.key.ts, text: 'head' } }))
+    writeFileSync(gatePaths(directory, 'seed').entered, JSON.stringify({ gate: 'seed', nonce, at: 998 }))
+    writeFileSync(path, JSON.stringify({ ...f.barrier.entries[0].value, timestamp: 997 }) + '\n')
+    writeFileSync(join(directory, 'servers'), '123\n')
+    const shim = join(root, 'shim')
+    const quote = (s: string) => "$'" + s.replaceAll('\\', '\\\\').replaceAll("'", "\\'").replaceAll('\n', '\\n').replaceAll('\t', '\\t') + "'"
+    writeFileSync(shim, `call\t1.000000\t30\t123\tbun\t${f.calls[0].words.map(quote).join(' ')}\n`)
+    const client = makeStubClient({ getResult: f.row, getDeliveryResult: f.lookup })
+    try {
+      const run = await nativeDriverControl(root, 'custody')
+      const context = { root, home, work, directory, state, shim, instance: f.row.instance_id, client, pkg: join(import.meta.dir, '..') }
+      if (display === 'idle_screen') {
+        await run('held', context)
+        expect(existsSync(join(directory, 'held.json'))).toBe(true)
+      } else {
+        let result
+        try { await run('held', context) } catch (error) { result = run.failure(error) }
+        expect(result).toEqual({ lines: ['FAIL: native custody phase lacks its required evidence: Held changed the occupied native display observation'], exitCode: 1 })
+        expect(existsSync(join(directory, 'held.json'))).toBe(false)
+      }
+    } finally { client.close() }
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test.each(['string', 'text-blocks', 'waiting', 'foreign-tool', 'foreign-session', 'ordinary-result'])(
+  'native background result is distinguished without accepting any completed gate: %s', mode => {
+    const f = structuredClone(held), b = f.barrier
+    const text = 'MCP tool "custody_gate/hold" is still running after 120s. It was moved to the background as task inert.'
+    b.entries.push(nativeEntry(f.row, { type: 'user', message: { content: [{ type: 'tool_result',
+      tool_use_id: mode === 'foreign-tool' ? 'another' : 'tool-id',
+      content: mode === 'ordinary-result' ? 'done' : mode === 'text-blocks' ? [{ type: 'text', text }] : text }] } }, 1001))
+    if (mode === 'waiting') b.after.row.state = 'waiting'
+    if (mode === 'foreign-session') b.entries.at(-1).value.sessionId = 'foreign'
+    if (['foreign-tool', 'foreign-session'].includes(mode)) expect(() => pendingToolProof(b, f.row.instance_id)).not.toThrow()
+    else expect(() => pendingToolProof(b, f.row.instance_id)).toThrow(mode === 'ordinary-result'
+      ? 'native gate already has a tool result' : 'native gate auto-backgrounded')
+  })
+
+test.each([false, true])('custody native wrapper passes flag and argv through the selected debug=%s path', debug => {
+  const root = mkdtempSync(join(process.env.HOME!, 'custody-env-'))
+  const home = join(root, 'home'), ad = join(root, 'ad')
+  mkdirSync(home); mkdirSync(ad); mkdirSync(join(root, 'bin'))
+  try {
+    const native = join(root, 'inert-native'), debugPath = join(root, 'inert-debug')
+    writeFileSync(native, '#!/bin/bash\nprintf "%s\\n%s\\n%s\\n" "$CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS" "$2" "$$" > "$1"\n', { mode: 0o700 })
+    writeFileSync(debugPath, `#!/bin/bash\nexec '${native}' "$@"\n`, { mode: 0o700 })
+    writeFileSync(join(ad, 'config.toml'), '[launch]\nclaude_path = ' + JSON.stringify(debug ? debugPath : native) + '\n')
+    const source = readFileSync(join(import.meta.dir, 'real-agent/covered-custody.sh'), 'utf8')
+    const helper = source.match(/^custody_disable_auto_background\(\) \{[\s\S]*?^\}/m)![0]
+    const result = spawnSync('/bin/bash', ['-c', `require_ci_image() { :; }; require_scenario_home() { :; }
+${helper}
+custody_disable_auto_background`], { encoding: 'utf8', timeout: 2000,
+      env: hostSafeChildEnv(home, { tools: ['python3'], extras: { SCENARIO_ROOT: root, SCENARIO_AD_ROOT: ad } }) })
+    expect(result.status).toBe(0); expect(result.stderr).toBe('')
+    expect(result.stdout).toBe('recorded: native custody launch disables MCP auto-background (CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0)\n')
+    const configured = JSON.parse(readFileSync(join(ad, 'config.toml'), 'utf8').match(/^claude_path = (.*)$/m)![1]!)
+    expect(configured).toBe(join(root, 'bin/custody-native'))
+    const output = join(root, 'native-observed')
+    const launched = spawnSync(configured, [output, 'original argv'], { encoding: 'utf8', timeout: 2000,
+      env: hostSafeChildEnv(home, { tools: [] }) })
+    expect(launched.status).toBe(0); expect(launched.stderr).toBe('')
+    expect(readFileSync(output, 'utf8')).toBe(`0\noriginal argv\n${launched.pid}\n`)
+    assertNoLeak({ result, launched })
+    const sites = readdirSync(join(import.meta.dir, 'real-agent')).filter(f => /\.(sh|ts)$/.test(f))
+      .filter(f => readFileSync(join(import.meta.dir, 'real-agent', f), 'utf8').includes('CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS'))
+    expect(sites).toEqual(['covered-custody.sh'])
+    const consumers = readdirSync(join(import.meta.dir, 'real-agent')).filter(f => f.endsWith('.sh'))
+      .filter(f => readFileSync(join(import.meta.dir, 'real-agent', f), 'utf8').includes('/covered-custody.sh"'))
+    expect(consumers.sort()).toEqual(['test-105-fmk-real-covered-current.sh', 'test-106-fmk-real-covered-abandon.sh'])
+    expect(source.indexOf('    custody_disable_auto_background\n')).toBeGreaterThan(source.indexOf('    real_prepare '))
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test.each([159_999, 160_000, 170_000])('gate release window refuses late phases at age %s ms', age => {
+  const root = mkdtempSync(join(process.env.HOME!, 'custody-deadline-'))
+  try {
+    const paths = gatePaths(root, 'seed')
+    writeFileSync(paths.entered, JSON.stringify({ gate: 'seed', nonce, at: 1000 }))
+    if (age < CUSTODY_GATE_RELEASE_WINDOW_MS) expect(() => releaseGate(root, 'seed', nonce, 1000 + age)).not.toThrow()
+    else expect(() => releaseGate(root, 'seed', nonce, 1000 + age)).toThrow()
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('custody cap and seed allocations fit all known native ceilings', () => {
+  expect(CUSTODY_GATE_TIMEOUT_MS).toBeLessThanOrEqual(170_000)
+  expect(CUSTODY_GATE_TIMEOUT_MS).toBeLessThan(176_000)
+  expect(CUSTODY_GATE_TIMEOUT_MS).toBeLessThan(1_800_000)
+  expect(CUSTODY_GATE_RELEASE_WINDOW_MS + 10_000).toBe(CUSTODY_GATE_TIMEOUT_MS)
+  const read = (f: string) => readFileSync(join(import.meta.dir, 'real-agent', f), 'utf8')
+  const before = Number(read('covered-custody.sh').match(/wait_until (\d+) 'seed lacks a real pending tool/)![1])
+  for (const file of ['test-105-fmk-real-covered-current.sh', 'test-106-fmk-real-covered-abandon.sh']) {
+    const heldWait = Number(read(file).match(/wait_until (\d+) '[^']*' custody_ctl held/)![1])
+    const surfaceWait = Number(read(file).match(/wait_until (\d+) '[^']*' custody_ctl surface/)?.[1] ?? 0)
+    expect(before + heldWait + surfaceWait).toBeLessThanOrEqual(135)
+    expect((before + heldWait + surfaceWait) * 1000 + 25_000).toBeLessThanOrEqual(CUSTODY_GATE_RELEASE_WINDOW_MS)
+  }
+  expect(read('custody-gate-mcp.ts')).toContain('AbortSignal.timeout(CUSTODY_GATE_TIMEOUT_MS)')
 })

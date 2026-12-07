@@ -1250,11 +1250,11 @@ The moved legs use these helpers under `tests/real-agent/`:
 
 | Helpers / unit file | Contract |
 |---|---|
-| `covered-custody-driver.ts`, `covered-custody-proof.ts`, `covered-custody.sh`; `tests/covered-native-custody.test.ts` | Image-contained one-shot seed, real pending native turn, exact custody/Final/receipt/intake, abandonment surfaces and quiescence. Pure proof imports start nothing; host controls use synthetic AD evidence and real scratch-file gate operations. |
-| `custody-gate.ts`, `custody-gate-mcp.ts` | One-shot `custody_gate` MCP hold tool in the private native persona; nonce-bound atomic release and filesystem watch, with early/foreign/duplicate/cancelled release rejected. It writes no AD state, receipt or queue record. |
+| `covered-custody-driver.ts`, `covered-custody-proof.ts`, `covered-custody.sh`; `tests/covered-native-custody.test.ts` | Image-contained one-shot seed, real pending native turn, exact custody/Final/receipt/intake, abandonment surfaces and quiescence. The custody-only native wrapper disables auto-backgrounding; fixed diagnostic steps omit error bodies. Pure proof imports start nothing; host controls use synthetic AD evidence, real scratch-file gate operations and inert direct/debug exec chains, providing no native qualification. |
+| `custody-gate.ts`, `custody-gate-mcp.ts` | One-shot `custody_gate` MCP hold tool in the private native persona; nonce-bound atomic release and filesystem watch, with early/foreign/duplicate/cancelled release rejected. A 170s MCP cap bounds the tool; release at age >=160s is refused. It writes no AD state, receipt or queue record. |
 | `legacy-native-input.ts`, `legacy-native-proof.ts`, `native-input-proof.ts`; `tests/legacy-native-input.test.ts` | Guarded installed-client one-shot input and packed receipt parser/matcher, same own conversation, exact post-admission native receipt and completed acknowledgement; no retry after uncertainty. |
-| `native-driver-control.ts` (unit-only); `tests/covered-native-custody.test.ts`, `tests/legacy-native-input.test.ts` | Extract actual custody/legacy admission, send and observation branches for inert controls without running image entrypoints. |
-| `custody-prepare-control.ts` (unit-only); `tests/covered-native-custody.test.ts`, `tests/fmk-source-audit.test.ts` | Exercise the actual preparation function with inert builtins: current mode alone writes exactly the carried 2/30 settings before `real_prepare`; abandonment writes none. |
+| `native-driver-control.ts` (unit-only); `tests/covered-native-custody.test.ts`, `tests/legacy-native-input.test.ts` | Extract actual custody/legacy admission, send, observation and fixed-diagnostic branches for inert controls, including gate-file/display failures and private-body omission, without running image entrypoints. |
+| `custody-prepare-control.ts` (unit-only); `tests/covered-native-custody.test.ts`, `tests/fmk-source-audit.test.ts` | Exercise the actual preparation function with inert builtins: current mode alone writes exactly the carried 2/30 settings before `real_prepare`; abandonment writes none. The wrapper-function stand-in is inert. |
 
 `native-input-proof.ts` permits a missing first-input transcript at admission,
 with exact own waiting identity/session/cwd and covered capability for custody.
@@ -1275,6 +1275,34 @@ Only unissued held/queued copies may omit Result `session_id` and carry null
 independently observed launch, with strict Final/durable-receipt binding
 ([AD caller contract at 3c6291e9, Message Results, lines 593–594](https://github.com/gabemahoney/agent-director/blob/3c6291e9aecb500a69903043ab5c04c2ef45ee31/docs/caller-contract.md#L593-L594)).
 
+Tests 105/106 alone install `bin/custody-native` after `real_prepare` to wrap
+the configured native executable, including its debug wrapper. Claude Code
+2.1.296 backgrounds an MCP tool call after 120 seconds; immediately before
+exec, the custody wrapper sets `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0`, preserving
+argv and PID. It records exactly:
+
+```text
+recorded: native custody launch disables MCP auto-background (CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0)
+```
+
+The gate MCP cap is 170 seconds and release fails at age `>=160` seconds from
+actual entry. Each seed allocates 60 seconds for before-custody and 60 seconds
+for held evidence; Test 106 adds 15 seconds for abandonment surfaces, totalling
+120/135 seconds and leaving 40/25 seconds for other work before release.
+The unchanged 180-second seed-ready wait is before entry; allocations do not
+establish native duration or waive the absolute release boundary.
+
+Failures retain fixed oracle reasons or fixed steps `setup`, `gate-files`,
+`lookup`, `row`, `transcript`, `barrier` with
+`: setup, transport or observation incomplete`, never underlying error bodies.
+Reasons include `native gate entry record unreadable`, the current-only
+`seed has not exposed the original idle_screen observation` and
+`Held changed the occupied native display observation`, and
+`native gate auto-backgrounded`. Background detection uses the matching own
+session/gate/nonce/tool result even after AD returns to waiting; ordinary
+results still fail with `native gate already has a tool result`, and foreign
+results cannot prove this diagnosis or custody.
+
 Test 105 admits one native seed before the tested head, observes real pending
 tool/native intake evidence and stable AD session around admission, releases
 only the seed, and requires Final without the head's own legacy user receipt
@@ -1282,7 +1310,7 @@ while its native turn remains working. It carries Test 42's existing display
 fixture settings `idle_screen_timeout_seconds=2` and
 `needs_intelligence_timeout_seconds=30` before `real_prepare`; Test 106 retains
 defaults and has no idle_screen requirement. The pending tool, not display,
-supplies the turn barrier; no product timer changes.
+supplies the turn barrier; no product timer changes, and current mode keeps the 60+60-second seed allocation above.
 
 At Final, Test 105 also requires another actual pending native tool call while
 AD remains working, then releases that head tool and checks exact native intake
@@ -1295,9 +1323,9 @@ abandonment observer rechecks original history, zero-or-one later head copies,
 no delivered record/cancel/CSCB resend and no done reaction/reminder after
 quiescence, after a real server stop/start with a new MCP connection and unchanged
 Conversation, and after final stop. The exact already-abandoned CLI response is
-checked before final shutdown.
+checked before final shutdown; its extra 15-second surface allocation stays inside the shared 160-second seed-release window.
 
-All three moved legs require native heavy-queue qualification. No run result or
+All three moved legs require native heavy-queue qualification; synthetic wrapper, diagnostic and gate controls do not qualify them. No run result or
 duration is supplied here.
 
 AC12/AC20 retain InferenceHub/Bedrock, every corpus/read-back, no-action/no-shell,
@@ -2929,6 +2957,50 @@ The stub controls below are used by these scenarios and by the real-thread and p
 `tests/test-helpers/thread-populations.ts` defines deterministic populations, channel cycles and independently expected burst identities; `tests/integration/fixtures/sr8-evidence.ts` exposes their image commands and verdicts. The source audit permits only `tests/test-helpers/thread-memory.ts`, `tests/test-helpers/shared-channels.ts` and `tests/integration/fixtures/sr8-evidence.ts` to load the src-free population module; unit suites and shell scripts never load it directly. Unit fixtures select named `SHARED_CHANNEL_IDS` or explicit `channelPopulation(count, offset?)` inputs (delegating to the single `populationChannels` builder, preserving count, zero default offset, padded IDs, order/shape and delivery-cycle phase relative to local `i`), and use production membership writers with shared event/time inputs; their canonical contracts are in [Operator review fixtures and diagnostics](../docs/testing-guide.md#operator-review-fixtures-and-diagnostics) and [Membership fixtures and evidence](../docs/testing-guide.md#membership-fixtures-and-evidence). These unit helpers do not make scenario/image commands host entry points.
 
 The SR-8 fixture CLI accepts `sr8-evidence.ts windows <scenario> <mode> <population> <recipients> <ad-calls.tsv> <empty-windows.tsv> <active-windows.tsv> [<turn-end-windows.tsv>]`. The optional fourth evidence file uses the same `instance-id TAB start-seconds TAB end-seconds` rows as the other windows, one per measured persona, from AD's final `state_changed_at` through empty-window start. It adds an `n3-turn-end` result limiting counted `get` calls to at most one per persona; those calls still count toward N3's sliding rate limit. Turn-end windows must be inside the active windows and end at the idle boundary; every empty window still requires `empty_calls=0`. Test 32 supplies this file. See the [SR-8 N3 measurement rule](../docs/testing-guide.md#thread-memory-performance-runs).
+
+Test 45/shared membership accounting and fault-check print unmatched-item
+diagnostics only on non-pass accounting/store evidence: at most 20 fixed-field
+rows plus total/printed counts, excluding intentionally dropped planned items.
+Rows contain persona index/key, ordinal, phase, kind, matches and store
+`yes/no/unknown`; zero matches add compact/reminder accepted and
+sent/delivered/reply-reminder counts, never message text.
+
+Non-pass retention keeps
+`${TEST_NAME}.sh.sr8-${CASE_KIND}-${key}.queue.jsonl` and
+`${TEST_NAME}.sh.sr8-${CASE_KIND}-first-server.jsonl` in `/test-results` beside
+measurement evidence, using only the measured server's first-process byte
+prefix. The raw-evidence token gate must pass before reduction and the reduced
+JSONL token gate before copying; success retains none. Queue and server field/
+event allowlists, regular-file/exclusive creation and deterministic
+`ci-timing-regressions.test.ts` controls are in
+[Membership fixtures and evidence](../docs/testing-guide.md#membership-fixtures-and-evidence);
+this adds diagnosis only and does not resolve the unmatched acceptance or
+change verdicts, samples or limits.
+
+Every physical first-server line needs a valid `[ISO] [slack]` or
+`[ISO] [registry]` prefix. A possible continuation or ambiguous CWD record
+stops the rest of that first-process region, with no resumption, and prints
+`recorded: sr8 diag diagnostic=first-log-truncated`.
+
+Retain `persona` only from the case's generated keys. On
+`message-received`/`message-delivered` only, decode complete `chat_id` and `ts`
+JSON tokens and keep `channel`/`ts` together only when they match exactly one
+existing fault-plan item for that persona; otherwise omit both. Cases without
+a fault plan (undurable) never retain them; duplicate/non-plan pairings also
+supply no identifiers.
+
+The freeze command receives the existing `fault-plan.json` path and case
+keys; the plan is generated before the measured stop. Free-form delivery
+error/info, compaction-cause, retry, shutdown and outage tails keep only event
+and time; registry-tagged allowed headers do too, while `delivery-launch-*`
+records are omitted.
+
+A fully framed forgery using only plan values may keep those permitted
+values, never text. Controls cover continuation/CWD truncation, generated
+personas and unique planned identifier pairs; field/event allowlists, token
+gates and verdicts remain unchanged. This is evidence for the
+received/delivered-before-snapshot question, not a resolution of unmatched
+acceptance.
 
 `tests/test-helpers/shared-channel-upgrade.ts` provides `writeUpgradeFixtures`, `materializeUpgradeCase` and `runUpgradeCaseCommand`; `bun tests/test-helpers/shared-channel-upgrade.ts write` regenerates the committed fixture tree and manifest. Each case has `reference-0.18.0/`, `new-baseline/` and `pending-edits/`; manifest.json records variants, expected load/refusal, target paths, modes, times, identity/channel dispositions and pending edits.
 

@@ -12,6 +12,7 @@ require_ci_image() { :; }
 require_scenario_home() { :; }
 write_ad_settings() { printf 'CONTROL:settings'; printf '\\t%s' "$@"; printf '\\n'; }
 real_prepare() { printf 'CONTROL:prepare\\n'; }
+custody_disable_auto_background() { :; }
 real_persona() { :; }
 real_write_config() { :; }
 custody_ctl() { :; }

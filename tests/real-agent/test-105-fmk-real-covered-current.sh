@@ -7,7 +7,7 @@ source "$(dirname "$0")/../integration/lib/real-scenario.sh"
 source "$(dirname "$0")/covered-custody.sh"
 custody_prepare current
 custody_push head
-wait_until 180 'current head lacks actual non-Final AD custody across the native gate' custody_ctl held
+wait_until 60 'current head lacks actual non-Final AD custody across the native gate' custody_ctl held
 # Only the seed tool is released. No AD hook, receipt or state is fabricated.
 custody_ctl release seed
 wait_until 180 'current head lacks bound Final without a legacy receipt during a native turn' custody_ctl final head

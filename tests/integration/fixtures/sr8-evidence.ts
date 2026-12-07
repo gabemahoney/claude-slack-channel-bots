@@ -565,7 +565,7 @@
  * Post Hold and N4 STRICT limits and the membership hang request duration D-A;
  * each prints signed excess and allowance always.
  */
-import { existsSync, readdirSync, readFileSync, readlinkSync, writeFileSync, appendFileSync, mkdirSync, statSync, statfsSync, openSync, readSync, writeSync, closeSync, renameSync, unlinkSync, constants as fsConstants } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, readlinkSync, writeFileSync, appendFileSync, mkdirSync, lstatSync, statSync, statfsSync, openSync, readSync, writeSync, closeSync, renameSync, unlinkSync, constants as fsConstants } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { cpus } from 'node:os'
@@ -1176,6 +1176,183 @@ export function zeroAckVerdict(id: string, times: Times[] | undefined, start: nu
     probeExit === 0 || count > 0 ? 'fail' : missing ? 'missing' : 'pass')
 }
 export interface AccountedEvent { kind: string; key: string; channel: string; ts: string; envelope_id: string; recovered_id: string; refusal?: string }
+/** Informational only. The verdicts and their queue matching stay unchanged. */
+export function unmatchedItemRows(verdicts: Result[], items: Array<{ key: string; channel: string; ts: string; kind?: string; phase?: string; ordinal?: number }>,
+  keys: string[], queues: Record<string, any[] | undefined>, rows?: Measurement[]): string[] {
+  if (!verdicts.some(r => ['accounting', 'store'].includes(r.measure) && r.verdict !== 'pass')) return []
+  const diagnostics: string[] = []
+  let total = 0
+  for (const [index, item] of items.entries()) {
+    if (item.phase === 'dropped' || item.kind?.endsWith('dropped')) continue
+    const queue = queues[item.key], matches = acceptedFor(queue, item.channel, item.ts)
+    if (matches.length === 1) continue
+    total++
+    if (diagnostics.length >= 20) continue
+    const candidates = queue?.filter(r => r.kind === 'accepted' && (r.channel === item.channel && r.ts === item.ts
+      || r.key?.chat_id === item.channel && r.key?.ts === item.ts)) ?? []
+    const seqs = candidates.filter(r => integer(r.seq)).map(r => r.seq)
+    const store = !rows || !queue || !seqs.length ? 'unknown'
+      : rows.some(r => r.kind === 'store' && r.key === item.key && seqs.includes(r.seq)) ? 'yes' : 'no'
+    const key = /^[a-z][a-z0-9_-]{0,63}$/.test(item.key) ? item.key : 'invalid'
+    const phase = ['held', 'roots', 'replies', 'dropped'].includes(item.phase!) ? item.phase : 'unknown'
+    const kind = ['stored', 'withheld', 'refused'].includes(item.kind!) ? item.kind : 'planned'
+    let line = `recorded: sr8 diag diagnostic=unmatched persona=${keys.indexOf(item.key) + 1} key=${key} ordinal=${integer(item.ordinal) ? item.ordinal : index} phase=${phase} kind=${kind} matches=${matches.length} store=${store}`
+    if (matches.length === 0) line += ` compact_accepted=${queue?.filter(r => r.kind === 'accepted' && !!r.compact).length ?? 0}`
+      + ` reminder_accepted=${queue?.filter(r => r.kind === 'accepted' && r.reminder_for !== undefined).length ?? 0}`
+      + ` sent=${queue?.filter(r => r.kind === 'sent').length ?? 0} delivered=${queue?.filter(r => r.kind === 'delivered').length ?? 0}`
+      + ` reply_reminder=${queue?.filter(r => r.kind === 'reply-reminder').length ?? 0}`
+    diagnostics.push(line)
+  }
+  if (total) diagnostics.push(`recorded: sr8 diag diagnostic=unmatched-count count=${total} printed=${diagnostics.length}`)
+  return diagnostics
+}
+
+/** Only named non-content fields with bounded value shapes cross retention. */
+export function reducedQueueRow(row: Record<string, any>): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const field of ['v', 'seq', 'reminder_for', 'at', 'received_at', 'delivered_at', 'attempt'])
+    if (nonnegative(row[field])) out[field] = row[field]
+  if (['accepted', 'fixed', 'submitted', 'submission-blocked', 'sent', 'delivered', 'refused', 'reply-reminder', 'noticed',
+    'abandoned', 'released', 'hold-withdrawn', 'parked', 'withdrawn'].includes(row.kind)) out.kind = row.kind
+  if (['key', 'allocation', 'reaction-key'].includes(row.compact)) out.compact = row.compact
+  if (typeof row.channel === 'string' && /^[CDG][A-Z0-9]{1,31}$/.test(row.channel)) out.channel = row.channel
+  if (typeof row.ts === 'string' && /^\d{1,16}\.\d{1,6}$/.test(row.ts)) out.ts = row.ts
+  if (['slack', 'interject', 'cron', 'reaction'].includes(row.source)) out.source = row.source
+  if (row.hold && typeof row.hold === 'object') {
+    const hold: Record<string, string> = {}
+    if (['post', 'memory'].includes(row.hold.on)) hold.on = row.hold.on
+    if (['held', 'unresolved', 'released', 'withdrawn', 'parked'].includes(row.hold.state)) hold.state = row.hold.state
+    if (Object.keys(hold).length) out.hold = hold
+  }
+  return out
+}
+export function reducedFirstServerLog(text: string, keys: readonly string[], record: (line: string) => void = console.log,
+  items?: readonly Pick<BurstItem, 'key' | 'channel' | 'ts'>[]): string {
+  const allowedPersonas = new Set(keys.filter(key => /^[a-z0-9_]{1,49}$/.test(key)))
+  // Consume a complete JSON string, never search its value for metadata.
+  const quotedToken = (input: string): { tail: string; value: string } | undefined => {
+    const quoted = input.match(/^"(?:[^"\\\u0000-\u001f]|\\.)*"/)?.[0]
+    if (!quoted) return undefined
+    try {
+      const value: unknown = JSON.parse(quoted)
+      if (typeof value === 'string') return { tail: input.slice(quoted.length), value }
+    } catch { /* malformed tokens supply no metadata */ }
+  }
+  const quotedTail = (input: string) => quotedToken(input)?.tail
+  // persona-identity.ts:157: <JSON name> (key=<key>). Only the key outside
+  // the quoted name is metadata; delivery-notices.ts:111 also has key=<key>.
+  const persona = (input: string, fallback = false) => {
+    const afterName = quotedTail(input)
+    const match = afterName === undefined ? fallback && input.match(/^key=([a-z0-9_]{1,49})(?= |$)/)
+      : afterName.match(/^ \(key=([a-z0-9_]{1,49})\)(?= |$)/)
+    return match ? { key: match[1]!, tail: (afterName ?? input).slice(match[0].length) } : undefined
+  }
+  const lines = text.split('\n'), output: string[] = []
+  if (lines.at(-1) === '') lines.pop() // the final record terminator is not a continuation
+  let truncated = false
+  for (const line of lines) {
+    // logging.ts:48/171 preserves embedded newlines. An unframed line may
+    // therefore be a continuation: stop, never resynchronize on a later prefix.
+    const prefix = line.match(/^\[(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)\] \[(slack|registry)\] (.*)$/)
+    if (!prefix) { truncated = true; break }
+    const [, at, tag, message] = prefix
+    if (!Number.isFinite(Date.parse(at!)) || new Date(at!).toISOString() !== at) { truncated = true; break }
+    const event = message!.match(/^(message-received|message-delivered|delivery-launch-[a-z-]{1,48}|delivery(?= persona=)|thread-memory-compaction-(?:failed|recovered)|compaction|Shutting down|Session connected|Session disconnected|unavailable-retry)(?=[:\s]|$)/)?.[1]
+    // No current src producer fixes the delivery-launch-* suffix vocabulary.
+    // Its recognizer remains allowlisted, but an arbitrary suffix cannot be
+    // proved test-generated and could itself be body text. Omit that record.
+    if (!event || event.startsWith('delivery-launch-')) continue
+    const row: Record<string, unknown> = { event, at }
+    const tail = message!.slice(event.length)
+    if (tag === 'slack' && ['message-received', 'message-delivered'].includes(event) && tail.startsWith(': persona=')) {
+      const ref = persona(tail.slice(': persona='.length), true)
+      let rest = ref?.tail
+      let channel: string | undefined, itemTs: string | undefined
+      // persona-diagnostics.ts:277-283; delivery-notices.ts:140/316. Decode
+      // complete identity tokens in order; only a planned pair may be retained.
+      const source = rest?.match(/^ source=(slack|reaction|interject|cron) /)
+      if (source) {
+        rest = rest!.slice(source[0].length)
+        for (const field of [source[1] === 'slack' || source[1] === 'reaction' ? 'chat_id' : 'sender', 'ts', 'sender_id']) {
+          const start = field + '='
+          const token: ReturnType<typeof quotedToken> = rest?.startsWith(start) ? quotedToken(rest.slice(start.length)) : undefined
+          rest = token?.tail
+          if (field === 'chat_id') channel = token?.value
+          if (field === 'ts') itemTs = token?.value
+          if (field !== 'sender_id') rest = rest?.startsWith(' ') ? rest.slice(1) : undefined
+        }
+        if (source[1] === 'slack' && rest?.startsWith(' via=thread')) rest = rest.slice(' via=thread'.length)
+        const delivered = rest?.match(/^ at=(\d+(?:\.\d+)?) wait_ms=(\d+(?:\.\d+)?)$/)
+        if (event === 'message-received' && rest === '' || event === 'message-delivered' && delivered) {
+          if (allowedPersonas.has(ref!.key)) {
+            row.persona = ref!.key
+            if (channel !== undefined && itemTs !== undefined && items?.filter(item => item.key === ref!.key
+              && item.channel === channel && item.ts === itemTs).length === 1) {
+              row.channel = channel; row.ts = itemTs
+            }
+          }
+          if (delivered && nonnegative(Number(delivered[1]))) row.at = Number(delivered[1])
+        }
+      }
+    } else if (tag === 'slack' && ['Session connected', 'Session disconnected'].includes(event)) {
+      // server.ts:909/1138/1165 interpolates CWD without JSON escaping. A
+      // missing closing quote or any inner quote makes the entire suffix
+      // ambiguous, even when a continuation has forged a valid timestamp.
+      const metadata = tail.replace(/^ \(SSE abort\)(?=:)/, '')
+      const ref = metadata.startsWith(': persona ') ? persona(metadata.slice(': persona '.length)) : undefined
+      const absent = event === 'Session disconnected' && metadata.match(/^: persona=([a-z0-9_]{1,49}) is not an applied persona$/)
+      if (ref && /^ cwd="[^"\r\n]*"$/.test(ref.tail)) {
+        if (allowedPersonas.has(ref.key)) row.persona = ref.key
+      } else if (event === 'Session connected' && /^ with CWD "[^"\r\n]*" — no matching persona$/.test(metadata)) {
+        // A complete unmatched-CWD producer carries no persona metadata.
+      } else if (absent) {
+        if (allowedPersonas.has(absent[1]!)) row.persona = absent[1]
+      } else if (event === 'Session disconnected' && (metadata === ': pending (not yet matched to a persona)'
+        || ref?.tail.startsWith(' has its tmux-unavailable outage raised'))) {
+        // No fields from the pending/outage explanation.
+      } else { truncated = true; break }
+    }
+    // Error/cause/reason tails cannot be framed reliably. They, and legacy
+    // slots without a current producer, retain event/time only. A forged
+    // following record can retain only generated persona keys and valid times.
+    // Only exact planned channel/ts pairs survive; unproved range fields do not.
+    output.push(JSON.stringify(row) + '\n')
+  }
+  if (truncated) record('recorded: sr8 diag diagnostic=first-log-truncated')
+  return output.join('')
+}
+export function freezeFailureLog(source: string, end: number, destination: string, keys: readonly string[], planFile?: string): void {
+  if (!integer(end) || !lstatSync(source).isFile()) throw new Error('invalid failure log boundary')
+  const bytes = readFileSync(source)
+  if (end > bytes.length) throw new Error('incomplete failure log')
+  let items: Array<Pick<BurstItem, 'key' | 'channel' | 'ts'>> | undefined
+  try {
+    // The same immutable fault-plan.json used by fault-check/unmatched rows.
+    // Missing, foreign-keyed or malformed plans cannot supply identifiers.
+    if (planFile && lstatSync(planFile).isFile()) {
+      const declaration = JSON.parse(readFileSync(planFile, 'utf8'))?.plan
+      if (object(declaration) && isDeepStrictEqual(declaration.keys, keys) && Array.isArray(declaration.items)
+        && declaration.items.every((item: any) => object(item)
+          && [item.key, item.channel, item.ts].every(value => typeof value === 'string' && value.length > 0))) {
+        items = declaration.items.map((item: any) => ({ key: item.key, channel: item.channel, ts: item.ts }))
+      }
+    }
+  } catch { /* no plan means no channel/ts, never an error body */ }
+  writeFileSync(destination, reducedFirstServerLog(bytes.subarray(0, end).toString(), keys, console.log, items), { mode: 0o600, flag: 'wx' })
+}
+export function reduceFailureQueues(source: string, destination: string, keys: string[]): void {
+  mkdirSync(destination, { recursive: true, mode: 0o700 })
+  if (!lstatSync(destination).isDirectory()) throw new Error('invalid failure destination')
+  for (const key of keys) {
+    if (!/^[a-z][a-z0-9_-]{0,63}$/.test(key)) throw new Error('invalid failure queue key')
+    const file = join(source, key + '.queue.jsonl')
+    if (!lstatSync(file).isFile()) throw new Error('invalid failure queue')
+    const rows = evidenceRows(file)
+    if (!rows) throw new Error('missing failure queue')
+    writeFileSync(join(destination, key + '.queue.jsonl'), rows.map(r => JSON.stringify(reducedQueueRow(r)) + '\n').join(''), { mode: 0o600, flag: 'wx' })
+  }
+}
+
 export function accountingVerdicts(items: AccountedEvent[] | undefined, stub: any[] | undefined, during: Times[] | undefined,
   final: Times[] | undefined, queues: Record<string, any[] | undefined>, clearMark: number): Result[] {
   const pushes = stub?.filter(r => r.event === 'push') ?? [], ids = items?.flatMap(i => [i.envelope_id, i.recovered_id].filter(id => id !== '-')) ?? []
@@ -1702,8 +1879,10 @@ async function additional(command: string, c: Context, args: string[]): Promise<
     const [manifest, stub, during, final, dir, mark] = args
     const items = tsv(manifest, ['kind', 'key', 'channel', 'ts', 'envelope_id', 'recovered_id']) as AccountedEvent[] | undefined
     const p = await population(), keys = p.sr8Personas(c.recipients)
-    return accountingVerdicts(items, evidenceRows(stub), timingRows(during), timingRows(final),
-      Object.fromEntries(keys.map(key => [key, evidenceRows(join(dir, `${key}.queue.jsonl`))])), numeric(mark))
+    const queues = Object.fromEntries(keys.map(key => [key, evidenceRows(join(dir, `${key}.queue.jsonl`))]))
+    const results = accountingVerdicts(items, evidenceRows(stub), timingRows(during), timingRows(final), queues, numeric(mark))
+    for (const line of unmatchedItemRows(results, items ?? [], keys, queues, measurements(join(dir, 'measurements.jsonl'), 0))) console.log(line)
+    return results
   }
   if (command === 'stores') {
     countArgs(args, 3)
@@ -2171,6 +2350,9 @@ async function faultCommands(command: string, c: Context, args: string[]): Promi
   const e: FaultLoadEvidence = { plan, ledger, stub: evidenceRows(stub), during: timingRows(join(dir, 'during-times.jsonl')), times: timingRows(join(dir, 'times.jsonl')),
     queues, duringQueues, rows: measurements(measurement, numeric(mark)), clearMark: numeric(clearMark), clearAt: numeric(clearAt) }
   const rows = faultLoadVerdicts(e, { roots: p.SR8_BURST_JOINS, replies: p.SR8_BURST_REPLIES, dropped: p.SR8_BURST_DROPPED }, Number(printer('THREAD_REPLY_HOLD_MS')), percentile)
+  for (const line of unmatchedItemRows(rows, plan.items.map(i => ({ key: i.key, channel: i.channel, ts: i.ts,
+    ordinal: i.ordinal, phase: i.phase, kind: i.dependent ? ledger.some(l => l.stage === 'original' && l.ordinal === i.ordinal && l.refusal)
+      ? 'refused' : 'withheld' : 'stored' })), plan.keys, queues, e.rows)) console.log(line)
   for (const key of plan.keys) {
     const expected = p.populationJoins(key, c.population, await channels()), added = plan.items.filter(i => i.key === key && i.phase === 'roots').map(i => ({ channel: i.channel, root: i.ts }))
     const r = joinsVerdict(evidenceRows(join(dir, `${key}.before.jsonl`)), evidenceRows(join(dir, `${key}.after.jsonl`)), expected, added, 1)
@@ -3519,6 +3701,18 @@ async function memberCpuCommand(args: string[]): Promise<number> {
 async function main(args: string[]): Promise<number> {
   if (!existsSync('/etc/cscb-ci-image')) { console.error('FAIL: sr8-evidence requires the CI image'); return 2 }
   const command = args.shift()
+  if (command === 'freeze-failure-log') {
+    if (args.length < 5) throw new Error('invalid failure log arguments')
+    const [source, end, destination, planFile, ...keys] = args
+    freezeFailureLog(source, Number(end), destination, keys, planFile)
+    return 0
+  }
+  if (command === 'reduce-failure-queues') {
+    if (args.length < 3) throw new Error('invalid failure queue arguments')
+    const [source, destination, ...keys] = args
+    reduceFailureQueues(source, destination, keys)
+    return 0
+  }
   if (command === 'ack-burst-pressure') {
     if (args.length !== 1 && args.length !== 2) throw new Error('usage: ack-burst-pressure')
     captureAckBurstPressure(args[0], args[1]); return 0

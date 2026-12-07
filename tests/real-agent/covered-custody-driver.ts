@@ -10,6 +10,20 @@ if (!existsSync('/etc/cscb-ci-image')) {
 }
 
 let oracleError: (new (...args: any[]) => Error) | undefined
+type CustodyStep = 'setup' | 'gate-files' | 'lookup' | 'row' | 'transcript' | 'barrier'
+class CustodyStepError extends Error {
+  constructor(readonly step: CustodyStep) { super('setup, transport or observation incomplete') }
+}
+function stepFailure(error: unknown, step: CustodyStep): never {
+  if (error instanceof CustodyStepError || oracleError && error instanceof oracleError) throw error
+  throw new CustodyStepError(step)
+}
+function atStep<T>(step: CustodyStep, action: () => T): T {
+  try { return action() } catch (error) { return stepFailure(error, step) }
+}
+async function atAsyncStep<T>(step: CustodyStep, action: () => Promise<T>): Promise<T> {
+  try { return await action() } catch (error) { return stepFailure(error, step) }
+}
 try {
   const root = realpathSync(process.env.SCENARIO_ROOT!)
   for (const key of ['HOME', 'TMUX_TMPDIR', 'SLACK_STATE_DIR']) {
@@ -21,9 +35,9 @@ try {
   mkdirSync(directory, { recursive: true, mode: 0o700 })
   assert(realpathSync(directory) === directory, 'linked custody directory')
   const [phase, key, arg, rc] = process.argv.slice(2)
-  const read = (name: string) => JSON.parse(readFileSync(join(directory, name + '.json'), 'utf8'))
-  const save = (name: string, data: unknown, once = false) => writeFileSync(join(directory, name + '.json'),
-    JSON.stringify(data), { mode: 0o600, flag: once ? 'wx' : 'w' })
+  const read = (name: string) => atStep('gate-files', () => JSON.parse(readFileSync(join(directory, name + '.json'), 'utf8')))
+  const save = (name: string, data: unknown, once = false) => atStep('gate-files', () => writeFileSync(join(directory, name + '.json'),
+    JSON.stringify(data), { mode: 0o600, flag: once ? 'wx' : 'w' }))
   const pkg = process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots'
   const identity = await import(join(pkg, 'src/persona-identity.ts'))
   const configModule = await import(join(pkg, 'src/config.ts'))
@@ -117,7 +131,7 @@ try {
     const adapters = await receipts.packedReceiptAdapters(pkg)
     const target = { instance, cwd: work, covered: true }
     const projectRoot = join(realpathSync(process.env.HOME!), '.claude', 'projects')
-    const row = async (admission = false, prior?: any) => {
+    const row = async (admission = false, prior?: any) => atAsyncStep('row', async () => {
       const result = await client.get({ instance_id: instance })
       if (admission) nativeInputAdmission(result, target, prior)
       else {
@@ -126,8 +140,8 @@ try {
           && realpathSync(result.jsonl_path) === resolve(result.jsonl_path), 'foreign native transcript')
       }
       return { row: result, at: Date.now() }
-    }
-    const entries = (r: any) => receipts.readTranscripts([r.jsonl_path], adapters, true)
+    })
+    const entries = (r: any) => atStep('transcript', () => receipts.readTranscripts([r.jsonl_path], adapters, true))
     const calls = () => {
       const servers = new Set(readFileSync(join(directory, 'servers'), 'utf8').trim().split(/\s+/))
       assert(servers.size > 0, 'missing server provenance')
@@ -137,17 +151,20 @@ try {
         const f = line.split('\t'); return { at: Number(f[1]) * 1000, ppid: f[3], words: receipts.shimWords(f[5]!) }
       }).filter(c => servers.has(c.ppid!))
     }
-    const barrier = (before: any, after: any, lookupAt: number, gate: 'seed' | 'head') => {
+    const barrier = (before: any, after: any, lookupAt: number, gate: 'seed' | 'head') => atStep('barrier', () => {
       const paths = gatePaths(directory, gate)
+      let entered
+      try { entered = JSON.parse(readFileSync(paths.entered, 'utf8')) }
+      catch { throw new proof.CustodyEvidenceError('native gate entry record unreadable') }
       return { before, after, lookupAt, gate, nonce: setup.nonce,
-        entered: JSON.parse(readFileSync(paths.entered, 'utf8')), released: existsSync(paths.release),
+        entered, released: existsSync(paths.release),
         ended: existsSync(paths.ended), entries: entries(after.row) }
-    }
-    const lookup = async (intent: any) => {
+    })
+    const lookup = async (intent: any) => atAsyncStep('lookup', async () => {
       const value = await client.getDelivery({ caller_uuid: intent.caller_uuid,
         delivery_request_id: intent.delivery_request_id })
       return { value, at: Date.now() }
-    }
+    })
     if (phase === 'seed-ready') {
       save('seed-ready', await row(true))
     } else if (phase === 'seed') {
@@ -163,7 +180,9 @@ try {
       const launch = proof.seedBindingProof(seed.value, setup.pair, after.row)
       const held = barrier(after, after, after.at, 'seed')
       proof.pendingToolProof(held, instance)
-      if (setup.mode === 'current') assert(after.row.displayed_state === 'idle_screen', 'seed has not exposed the original idle_screen observation')
+      if (setup.mode === 'current' && !(after.row.displayed_state === 'idle_screen')) {
+        throw new proof.CustodyEvidenceError('seed has not exposed the original idle_screen observation')
+      }
       evidence('before', { ...after, launch, seed: seed.value, barrier: held })
     } else if (phase === 'held' || phase === 'final') {
       const role = phase === 'held' ? 'head' : arg
@@ -178,7 +197,9 @@ try {
       const head = proof.coveredCustodyProof(rows, calls(), after.row, found.value, instance, accepted.seq,
         phase === 'final', before.launch, held)
       if (phase === 'held') {
-        if (setup.mode === 'current') assert(after.row.displayed_state === 'idle_screen', 'Held changed the occupied native display observation')
+        if (setup.mode === 'current' && !(after.row.displayed_state === 'idle_screen')) {
+          throw new proof.CustodyEvidenceError('Held changed the occupied native display observation')
+        }
         if (setup.mode === 'abandon') item(rows, 'successor')
         save('head-history', head.records)
         evidence('held', { seq: accepted.seq, row: after, lookup: found, barrier: held, history: head.records, calls: calls() })
@@ -227,7 +248,8 @@ try {
   } finally { client.close() }
 } catch (error) {
   // Deliberately omit native/client error bodies, config and transcript text.
-  const reason = oracleError && error instanceof oracleError ? error.message : 'setup, transport or observation incomplete'
+  const reason = oracleError && error instanceof oracleError ? error.message
+    : (error instanceof CustodyStepError ? error.step : 'setup') + ': setup, transport or observation incomplete'
   console.error('FAIL: native custody phase lacks its required evidence: ' + reason)
   process.exitCode = 1
 }
