@@ -4942,7 +4942,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       expect(readFileSync(r.control, 'utf8')).toBe(`receipt:${receiptHash}\n`)
       expect(auditFailure()).toEqual({ step: 'registered hook evidence', state: 'waiting' })
       expect(auditMetadata()).toBe('shared-stub-permission: failure metadata command=receipt prior=0 bound=observation ' +
-        `deadline_ms=20000 submitted=1 receipt=0 records_read_at=${end} last_record_at=1794059070.251198 ` +
+        `deadline_ms=20000 held_read=pair read_instability=0 submitted=1 receipt=0 records_read_at=${end} last_record_at=1794059070.251198 ` +
         `elapsed_ms=20000 ad_read_at=${end} ad_state=waiting`)
       r.done()
       const late = receiptFixture()

@@ -554,18 +554,35 @@ async function run() {
       const target = token ? JSON.parse(token) : undefined
       if (target) requireFact(typeof target.channel === 'string' && typeof target.ts === 'string')
       const held = async () => {
-        const current = observe(), rows = queue()
-        const all = first.busy_send === 'covered' ? await readStubHooks(root, id) : current
+        failureFacts.held_read = 'hooks'
+        failureFacts.read_instability ??= 0
+        const current = observe()
+        failureFacts.held_read = 'queue'
+        const rows = queue()
+        let all = current
+        if (first.busy_send === 'covered') {
+          failureFacts.held_read = 'hooks'
+          try { all = await readStubHooks(root, id) }
+          catch (error) {
+            if ((error as { evidenceReason?: string } | null)?.evidenceReason !== 'read-instability') throw error
+            failureFacts.read_instability = Number(failureFacts.read_instability) + 1
+            return undefined // Existing 100 ms poll and 20 s deadline apply.
+          }
+        }
         // The scenario archive preserves accepts removed by compaction.
         if (archive) {
+          failureFacts.held_read = 'audit'
           const issues = auditSubmissions(rows, all)
           for (const line of formatSubmissionIssues(issues)) console.error(line)
           requireFact(!issues.length)
         }
+        failureFacts.held_read = 'pair'
         try { return pairReceipt(rows, all, target, first) }
         catch (error) {
+          failureFacts.held_read = 'audit'
           const issues = (error as { issues?: import('./stub-submission-audit.ts').SubmissionIssue[] }).issues ?? auditSubmissions(rows, all)
           for (const line of formatSubmissionIssues(issues)) console.error(line)
+          failureFacts.held_read = 'pair'
           const reason = (error as Error).message.split(' ')[0]!
           failureFacts.pairing = /^[a-z-]+$/.test(reason) ? reason : 'invalid'
           throw error

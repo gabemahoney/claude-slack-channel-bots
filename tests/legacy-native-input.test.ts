@@ -7,7 +7,7 @@ import { fakeToken, BOT_TOKEN_PREFIX, assertNoLeak } from './test-helpers/creden
 import { legacyNativeProof, LEGACY_NATIVE_ACK, LEGACY_NATIVE_INPUT } from './real-agent/legacy-native-proof.ts'
 import { parseDeliveryTranscriptRecord, receiptTextMatches } from '../src/delivery-receipt.ts'
 import type { TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
-import { cannedGetResult, cannedStatusResult, makeStubClient } from './test-helpers/agent-director-stub.ts'
+import { cannedGetResult, cannedStatusResult, cannedFindMissing, makeStubClient } from './test-helpers/agent-director-stub.ts'
 import { nativeDriverControl } from './real-agent/native-driver-control.ts'
 import { AI_CRITERIA, GATE_SLUGS, HEAVY_SCRIPTS, assertJobComplete, discoverGateScripts, matrixOptions, matrixPlan, parseResultLine, selectedClaudePlan } from '../scripts/real-agent-matrix.ts'
 
@@ -124,6 +124,73 @@ test.each(['fresh', 'known-path', 'foreign-before-send', 'foreign-after-send', '
       expect(sends).toBe(1)
     } finally { raw.close(); rmSync(root, { recursive: true, force: true }) }
   })
+
+test.each(['heal-null', 'heal-empty', 'heal-undefined', 'recorded', 'unhealed', 'sweep-error', 'reread-error',
+  'foreign-session', 'missing-session', 'foreign-instance', 'foreign-agent', 'known-path-heal-same', 'known-path-heal-changed',
+  'healed-outside-projects', 'healed-session-changed'])
+('actual legacy complete heals only its own missing transcript through find-missing: %s', async mode => {
+  const root = mkdtempSync(join(process.env.HOME!, 'legacy-heal-'))
+  const home = join(root, 'home'), work = join(root, 'work'), projects = join(home, '.claude/projects/work')
+  mkdirSync(projects, { recursive: true }); mkdirSync(work)
+  const path = join(projects, 'session.jsonl'), instance = 'cscb_native', secret = fakeToken(BOT_TOKEN_PREFIX, 'find-missing-body')
+  let current: any = { ...cannedGetResult({ instance_id: instance, agent: 'claude', state: 'waiting', session_id: 'session', cwd: work }),
+    jsonl_path: mode.startsWith('known-path-') ? path : null }
+  const calls: string[] = [], findMissingCalls: {}[] = []
+  let swept = false
+  const raw = makeStubClient({ binaryVersion: '0.17.0', getFn: () => {
+    calls.push('get')
+    if (mode === 'reread-error' && swept) throw new RangeError(secret)
+    return structuredClone(current)
+  }, statusResult: cannedStatusResult({ state: 'waiting' }), findMissingCalls,
+  findMissingFn: () => {
+    calls.push('findMissing'); swept = true
+    if (mode === 'sweep-error') throw new TypeError(secret)
+    if (mode !== 'unhealed') current.jsonl_path = mode === 'known-path-heal-changed' ? path + '.changed'
+      : mode === 'healed-outside-projects' ? join(root, 'outside.jsonl') : path
+    if (mode === 'healed-session-changed') current.session_id = 'foreign'
+    return cannedFindMissing()
+  }, sendKeysFn: () => {
+    const at = Date.now()
+    writeFileSync(path, [
+      { type: 'user', uuid: 'input-uuid', timestamp: at, sessionId: 'session', message: { role: 'user', content: LEGACY_NATIVE_INPUT } },
+      { type: 'assistant', timestamp: at, sessionId: 'session', message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: LEGACY_NATIVE_ACK }] } },
+    ].map(v => JSON.stringify(v)).join('\n') + '\n')
+    current.jsonl_path = mode === 'recorded' ? path : mode === 'heal-empty' ? '' : mode === 'heal-undefined' ? undefined : null
+    if (mode === 'foreign-session') current.session_id = 'foreign'
+    if (mode === 'missing-session') current.session_id = ''
+    if (mode === 'foreign-instance') current.instance_id = 'other'
+    if (mode === 'foreign-agent') current.agent = 'codex'
+    return { instance_id: instance, sent: true }
+  } })
+  try {
+    const run = await nativeDriverControl(root, 'legacy')
+    const context = { root, home, work, instance, raw, pkg: join(import.meta.dir, '..'), evidenceDirectory: root }
+    await run('ready', context); await run('send', context)
+    calls.length = 0
+    const bypass = ['recorded', 'foreign-session', 'missing-session', 'foreign-instance', 'foreign-agent'].includes(mode)
+    const positive = ['heal-null', 'heal-empty', 'heal-undefined', 'recorded', 'known-path-heal-same'].includes(mode)
+    let failure
+    try { await run('complete', context) } catch (error) { failure = run.failure(error) }
+    expect(findMissingCalls).toEqual(bypass ? [] : [{}])
+    if (!bypass) expect(calls.slice(0, mode === 'sweep-error' ? 2 : 3)).toEqual(mode === 'sweep-error' ? ['get', 'findMissing'] : ['get', 'findMissing', 'get'])
+    else expect(calls).not.toContain('findMissing')
+    if (positive) {
+      expect(failure).toBeUndefined()
+      const result = JSON.parse(readFileSync(join(root, 'legacy-native-input.json'), 'utf8'))
+      expect(result).toMatchObject({ inputs: 1, completed_answers: 1, session_id: 'session',
+        transcript_reference: mode === 'recorded' ? 'recorded' : 'healed-by-find-missing' })
+    } else {
+      const reason = mode === 'sweep-error' ? 'TypeError' : mode === 'reread-error' ? 'RangeError'
+        : mode === 'foreign-session' || mode === 'healed-session-changed' ? 'native input changed session'
+        : ['missing-session', 'foreign-instance', 'foreign-agent'].includes(mode) ? 'native input has foreign identity/session/cwd'
+        : mode === 'known-path-heal-changed' ? 'native input changed known transcript'
+        : mode === 'healed-outside-projects' ? 'legacy native transcript escaped scenario projects' : 'native input has no post-input transcript'
+      expect(failure).toEqual({ lines: ['FAIL: legacy native input phase lacks its required evidence: complete:observe: ' + reason], exitCode: 1 })
+      expect(existsSync(join(root, 'legacy-native-input.json'))).toBe(false)
+      expect(JSON.stringify(failure)).not.toContain(secret); assertNoLeak(failure)
+    }
+  } finally { raw.close(); rmSync(root, { recursive: true, force: true }) }
+})
 
 test('legacy input requires exact native intake and its completed answer in the admitted conversation', () => {
   expect(proof(fixture())).toEqual({ instance_id: 'cscb_native', session_id: 'session', receipt_uuid: 'input-uuid', inputs: 1, completed_answers: 1 })
