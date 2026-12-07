@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import ts from 'typescript'
@@ -410,6 +410,107 @@ test('exit scanner registers before work and keeps raw tails/shim diagnostics pr
   expect(scenarioSource).toContain('SCENARIO_LOG_TAIL_LINES=0')
   expect(scenarioSource.indexOf('on_exit t75_leaks')).toBeLessThan(scenarioSource.indexOf('mkdir -p "${EVIDENCE}"'))
   expect(scenarioSource.indexOf('on_exit t75_leaks')).toBeLessThan(scenarioSource.indexOf('npm view'))
+})
+test('the candidate client check runs as test-13 runs it: own HOME, RC binary first, ERROR line quoted', () => {
+  const executable = scenarioSource.split('\n').filter(line => !line.trimStart().startsWith('#')).join('\n')
+  expect(executable.match(/ad-client-check\.sh/g)).toHaveLength(1)
+  const call = executable.indexOf('/opt/agent-director/check/ad-client-check.sh --package "${PKG}"')
+  const env = executable.lastIndexOf('if ! env HOME="${SCENARIO_ROOT}/ad-check-home" PATH="$(dirname -- "${SCENARIO_RELEASE_BIN}"):${PATH}" \\\n', call)
+  expect(env).toBeGreaterThan(-1)
+  expect(executable.slice(env, call)).not.toContain('\n\n')
+  expect(executable.indexOf('mkdir "${SCENARIO_ROOT}/ad-check-home"')).toBeLessThan(env)
+  expect(executable.indexOf("install_ad_release 'joint install: RC installer and migrations over historical store'")).toBeLessThan(env)
+  const block = executable.slice(call, executable.indexOf('\nfi\n', call))
+  expect(block).toContain('> "${EVIDENCE}/candidate-client-check.out" 2>&1; then')
+  expect(block).toContain(`fail "candidate runtime/client provenance check failed: $(grep -m1 '^ERROR:' "\${EVIDENCE}/candidate-client-check.out" || echo 'no ERROR line')"`)
+  // The global RC binary, never the historical one bound only inside t75_historical_install.
+  expect(executable.match(/^\s*local SCENARIO_RELEASE_BIN=/gm)).toHaveLength(1)
+  expect(shellFunction(scenarioSource, 't75_historical_install')).toContain('local SCENARIO_RELEASE_BIN=')
+})
+function keepFailureControl(files: Record<string, string>) {
+  const h = scratch()
+  const evidence = join(h.root, 'upgrade-evidence'), results = join(h.root, 'results')
+  mkdirSync(evidence, { recursive: true }); mkdirSync(results)
+  for (const [name, text] of Object.entries(files)) writeFileSync(join(evidence, name), text)
+  const script = join(h.root, 'keep-control.sh')
+  writeFileSync(script, [
+    'set -euo pipefail', 'EVIDENCE="$1/upgrade-evidence"', 'T75_FAILURE_RESULTS="$1/results"',
+    'fail() { printf "%s\\n" "$*" >&2; exit 1; }', 'require_ci_image() { :; }', shellFunction(harnessSource, 'count_token_like'),
+    shellFunction(scenarioSource, 't75_keep_failure'), 't75_keep_failure',
+  ].join('\n'))
+  const result = spawnSync('/bin/bash', [script, h.root], {
+    env: hostSafeChildEnv(h.home, { tools: ['bash', 'grep', 'wc', 'mkdir', 'cp'] }),
+    cwd: h.root, encoding: 'utf8', timeout: 5_000,
+  })
+  expect(result.error).toBeUndefined(); expect(result.signal).toBeNull()
+  assertNoLeak({ stdout: result.stdout, stderr: result.stderr })
+  const kept = join(results, 'test-75-evidence')
+  return { result, kept: existsSync(kept) ? readdirSync(kept).sort() : null }
+}
+test('a failed Test 75 keeps its step outputs in the shard results, and only leak-free ones', () => {
+  expect(scenarioSource.indexOf('on_failure t75_keep_failure')).toBeLessThan(scenarioSource.indexOf('mkdir -p "${EVIDENCE}"'))
+  const ok = keepFailureControl({
+    'candidate-client-check.out': 'ERROR: ad-client check 5 (binary): no agent-director binary on PATH\n',
+    'printer.err': '', 'facts.json': '{}', 'bridge.db': 'x',
+  })
+  expect(ok.result.status).toBe(0)
+  expect(ok.kept).toEqual(['candidate-client-check.out', 'printer.err'])
+  expect(keepFailureControl({}).kept).toBeNull()
+  const leaked = keepFailureControl({ 'start-1.out': fakeToken(BOT_TOKEN_PREFIX, 'intentional-leak-control') })
+  expect(leaked.result.status).toBe(1)
+  expect(leaked.kept).toBeNull()
+})
+const BRIDGE_MCP = { event: 'connected', session_id: 'bridge-session', reason: 'start', pid: 100 }
+const PROBE_MCP = { event: 'connected', session_id: 'probe-session', reason: 'start', pid: 300 }
+const CANDIDATE_MCP = { event: 'connected', session_id: 'candidate-session', reason: 'start', pid: 200 }
+function mcpControl(call: string, records: object[], opts: { probe?: number, logLines?: readonly string[], wsOpen?: number } = {}) {
+  const h = scratch()
+  const evidence = join(h.root, 'upgrade-evidence'), state = join(h.root, 'state')
+  mkdirSync(evidence, { recursive: true }); mkdirSync(state)
+  writeFileSync(join(h.root, 'sessions.jsonl'), records.map(r => JSON.stringify(r)).join('\n') + (records.length ? '\n' : ''))
+  writeFileSync(join(evidence, 'charlie.bridge-mcp.json'), JSON.stringify(BRIDGE_MCP) + '\n')
+  writeFileSync(join(state, 'server.log'), ['bridge: session connected charlie', ...(opts.logLines ?? [])].join('\n') + '\n')
+  const script = join(h.root, 'mcp-control.sh')
+  writeFileSync(script, [
+    'set -euo pipefail', 'EVIDENCE="$1/upgrade-evidence"', 'SLACK_STATE_DIR="$1/state"', 'LOG_FROM=1',
+    'declare -A WORK=([charlie]="$1/sessions.jsonl")', ...(opts.probe ? [`PROBE=${opts.probe}`] : []),
+    'fail() { printf "%s\\n" "$*" >&2; exit 1; }', 'stub_session_sessions() { cat "$1"; }', 't75_ready() { :; }',
+    'session_connected_match() { printf "session connected %s" "$1"; }',
+    'count_in() { local n; n="$(grep -cF -- "$2" "$1" || true)"; printf "%s\\n" "${n:-0}"; }',
+    `slack_stub_record_count() { echo ${opts.wsOpen ?? 2}; }`,
+    shellFunction(scenarioSource, 't75_mcp'), shellFunction(scenarioSource, 't75_candidate_ready'), call,
+  ].join('\n'))
+  const result = spawnSync('/bin/bash', [script, h.root], {
+    env: hostSafeChildEnv(h.home, { tools: ['bash', 'jq', 'cat', 'tail', 'grep'] }),
+    cwd: h.root, encoding: 'utf8', timeout: 5_000,
+  })
+  expect(result.error).toBeUndefined(); expect(result.signal).toBeNull()
+  return result
+}
+test('t75_mcp never reports the deliberate refused probe as a worker connection', () => {
+  const unprobed = mcpControl('t75_mcp charlie', [BRIDGE_MCP, PROBE_MCP])
+  expect(JSON.parse(unprobed.stdout)).toEqual(PROBE_MCP)
+  const probed = mcpControl('t75_mcp charlie', [BRIDGE_MCP, PROBE_MCP], { probe: 300 })
+  expect(probed.status).toBe(0)
+  expect(JSON.parse(probed.stdout)).toEqual(BRIDGE_MCP)
+  // The refusal assertion compares this probe-free record with the bridge's.
+  expect(shellFunction(scenarioSource, 't75_refused')).toContain('[[ "$(t75_mcp charlie)" == "$(cat "${EVIDENCE}/charlie.bridge-mcp.json")" ]]')
+})
+test.each([
+  ['only the stopped bridge evidence', [BRIDGE_MCP], {}, 1],
+  ['a new server registration but only the bridge connection', [BRIDGE_MCP], { logLines: ['session connected charlie'] }, 1],
+  ['a new connection but no registration since the candidate boot', [BRIDGE_MCP, CANDIDATE_MCP], {}, 1],
+  ['only the refused probe connected since the bridge', [BRIDGE_MCP, PROBE_MCP], { probe: 300, logLines: ['session connected charlie'] }, 1],
+  ['no candidate Slack socket yet', [BRIDGE_MCP, CANDIDATE_MCP], { logLines: ['session connected charlie'], wsOpen: 1 }, 1],
+  ['a registration and connection of its own', [BRIDGE_MCP, PROBE_MCP, CANDIDATE_MCP], { probe: 300, logLines: ['session connected charlie'] }, 0],
+] as const)('candidate readiness with %s', (_, records, opts, status) => {
+  expect(mcpControl('t75_candidate_ready charlie covered', [...records], opts).status).toBe(status)
+})
+test('every same-session check waits on candidate readiness, not on the bridge-era predicate', () => {
+  const same = shellFunction(scenarioSource, 't75_same_session')
+  expect(same).toContain('wait_until 150 "${key}: resumed service/coverage/MCP missing" t75_candidate_ready "${key}" "${coverage}"')
+  expect(same).not.toMatch(/\bt75_ready\b/)
+  expect(scenarioSource.indexOf('LOG_FROM="$(wc -l < "${SLACK_STATE_DIR}/server.log")"')).toBeLessThan(scenarioSource.indexOf('t75_same_session alpha'))
 })
 test.each([0, 7])('clean exit scanner preserves scenario status %i and rejects missing/unsafe Slack argument flags', code => {
   const clean = leakControl(undefined, code)

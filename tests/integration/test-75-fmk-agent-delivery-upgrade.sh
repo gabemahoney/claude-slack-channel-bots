@@ -50,6 +50,20 @@ t75_leaks() {
     echo 'recorded: Test 75 success/failure output and Slack argument leak scan passed'
 }
 on_exit t75_leaks
+# On failure, keep the step outputs (installs, the client check, starts and
+# stops, printer/adapter stderr) in the shard's results directory, leak-checked
+# first, so a failed host run quotes its own causes.
+t75_keep_failure() {
+    require_ci_image t75_keep_failure
+    local output="${T75_FAILURE_RESULTS:-/test-results}/test-75-evidence" files=() file
+    [[ -d "${EVIDENCE}" ]] || return 0
+    for file in "${EVIDENCE}"/*.out "${EVIDENCE}"/*.err; do [[ ! -f "${file}" ]] || files+=("${file}"); done
+    (( ${#files[@]} > 0 )) || return 0
+    [[ "$(count_token_like "${files[@]}")" == 0 ]] || fail 'Test 75 failure evidence failed leak check'
+    mkdir -p "${output}"
+    cp -- "${files[@]}" "${output}/"
+}
+on_failure t75_keep_failure
 mkdir -p "${EVIDENCE}" "${INSTALL}" "${DOWNLOADS}" "${HISTORICAL}"
 export npm_config_cache="${SCENARIO_ROOT}/npm-cache"
 LAUNCHES="${SCENARIO_BIN}/stub-claude-launches.jsonl"
@@ -82,9 +96,11 @@ t75_npm_install() {
     SCENARIO_CLI="${PKG}/src/cli.ts"
     export SCENARIO_CLI
 }
+# The last native client connection; the deliberate refused probe (PROBE) is
+# never a worker's, even when it records a connection before its refusal.
 t75_mcp() {
-    stub_session_sessions "${WORK[$1]}" | jq -ces '
-      [.[]|select(.event=="connected")]|last|
+    stub_session_sessions "${WORK[$1]}" | jq -ces --argjson probe "${PROBE:-0}" '
+      [.[]|select(.event=="connected" and .pid!=$probe)]|last|
       select((.session_id|type=="string" and length>0) and (.pid|type=="number"))'
 }
 t75_ready() {
@@ -169,9 +185,22 @@ t75_fifo() {
         "${EVIDENCE}/${key}.${phase}.transcript.jsonl" > /dev/null \
         || fail "${phase}: foreign, duplicate, missing or out-of-order take-in"
 }
+# Candidate readiness: the bridge's evidence survives stop, so also wait for
+# this generation's own MCP admission (a server registration after LOG_FROM,
+# the candidate boot's cursor) and a native connection other than the bridge's.
+t75_candidate_ready() {
+    local key="$1" coverage="$2"
+    t75_ready "${key}" "${coverage}" || return 1
+    tail -n "+$((LOG_FROM + 1))" "${SLACK_STATE_DIR}/server.log" > "${EVIDENCE}/${key}.candidate-ready-server.log" || return 1
+    [[ "$(count_in "${EVIDENCE}/${key}.candidate-ready-server.log" "$(session_connected_match "${key}")")" -ge 1 ]] || return 1
+    [[ "$(slack_stub_record_count ws-open "label=${key}")" -ge 2 ]] || return 1
+    local now
+    now="$(t75_mcp "${key}")" || return 1
+    [[ "${now}" != "$(cat "${EVIDENCE}/${key}.bridge-mcp.json")" ]]
+}
 t75_same_session() {
     local key="$1" coverage="$2"
-    wait_until 150 "${key}: resumed service/coverage missing" t75_ready "${key}" "${coverage}"
+    wait_until 150 "${key}: resumed service/coverage/MCP missing" t75_candidate_ready "${key}" "${coverage}"
     ad_capture get --instance-id "${ID[${key}]}"
     if (( AD_RC != 0 )) || ! jq -e --arg sid "${SID[${key}]}" --arg transcript "${TRANSCRIPT[${key}]}" \
         '.session_id==$sid and .jsonl_path==$transcript' "${AD_OUT}" > /dev/null; then fail "${key}: Conversation changed"; fi
@@ -337,7 +366,14 @@ if jq -e '.candidate_overlay==true' "${CLIENT_RECORD}" > /dev/null; then
     tar -xzf /opt/agent-director/client/candidate.tgz -C "${PKG}/node_modules/agent-director" --strip-components=1 --no-same-owner
 fi
 install_ad_release 'joint install: RC installer and migrations over historical store' > "${EVIDENCE}/candidate-installer.out" 2>&1
-/opt/agent-director/check/ad-client-check.sh --package "${PKG}" > "${EVIDENCE}/candidate-client-check.out" 2>&1 || fail 'candidate runtime/client provenance check failed'
+# As in test-13: the scenario PATH holds no agent-director and HOME holds the
+# live store, so the image's check gets a HOME of its own and the RC binary
+# (verified against the record by install_ad_release) first on PATH.
+mkdir "${SCENARIO_ROOT}/ad-check-home" || fail 'could not create the client check HOME'
+if ! env HOME="${SCENARIO_ROOT}/ad-check-home" PATH="$(dirname -- "${SCENARIO_RELEASE_BIN}"):${PATH}" \
+    /opt/agent-director/check/ad-client-check.sh --package "${PKG}" > "${EVIDENCE}/candidate-client-check.out" 2>&1; then
+    fail "candidate runtime/client provenance check failed: $(grep -m1 '^ERROR:' "${EVIDENCE}/candidate-client-check.out" || echo 'no ERROR line')"
+fi
 cp -- "${CLIENT_RECORD}" "${EVIDENCE}/candidate-release.json"
 [[ "$(t75_facts)" == "$(cat "${EVIDENCE}/stable-facts.json")" ]] || fail 'joint install changed stable authority facts'
 for key in alpha bravo charlie; do t75_stopped "${key}" || fail 'joint installation launched a Bot'; done
