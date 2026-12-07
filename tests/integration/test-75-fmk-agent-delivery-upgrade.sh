@@ -17,6 +17,9 @@ INSTALL="${SCENARIO_ROOT}/installation"
 DOWNLOADS="${SCENARIO_ROOT}/downloads"
 PKG="${INSTALL}/node_modules/claude-slack-channel-bots"
 HISTORICAL="${DOWNLOADS}/ad-historical"
+# The candidate under test is the image's package, as in test-1 and test-13.
+PACKAGE_TGZ=/tmp/package.tgz
+[[ -f "${PACKAGE_TGZ}" && ! -L "${PACKAGE_TGZ}" ]] || fail 'candidate PACKAGE_TGZ /tmp/package.tgz missing'
 # Keep all raw diagnostics private until teardown's success/failure scanner.
 # shellcheck disable=SC2034 # scenario.sh consumes these settings.
 SCENARIO_LOG_TAIL_LINES=0

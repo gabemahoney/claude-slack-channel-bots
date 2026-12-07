@@ -429,3 +429,62 @@ test.each([
     expect(result.stdout).not.toContain('leak scan passed')
   }
 })
+
+/** A lexical inventory, not a proof of initialization: uppercase names Test 75
+ * expands without a default (`${N}`, `$N`, `${N[k]}`) that have no global
+ * assignment (`N=`, `N[k]=`, `export N=`, `declare -g N=`) or array
+ * declaration (`declare -A|-a`) in Test 75 or scenario.sh. Under `set -u`
+ * such a name aborts without a FAIL line (921eec51's PACKAGE_TGZ). Limits:
+ * it ignores execution order (the PACKAGE_TGZ test checks that separately),
+ * cannot tell which array keys are written, and treats any global assignment
+ * anywhere in the two files as sufficient. `local` assignments and bare
+ * declarations never count. HOME comes from the environment. */
+function unassignedTest75Names(script: string, harness: string): string[] {
+  const code = (text: string) => text.split('\n').filter(line => !line.trimStart().startsWith('#')).join('\n')
+  const body = code(script), sources = `${body}\n${code(harness)}`
+  const used = new Set([...body.matchAll(/\$\{([A-Z_][A-Z0-9_]*)(?![A-Za-z0-9_]|\[@\]|:?[-?=+])/g), ...body.matchAll(/\$([A-Z_][A-Z0-9_]*)/g)].map(m => m[1]!))
+  const arrays = new Set([...sources.matchAll(/^\s*declare\s+(?:-[A-Za-z]*[Aa][A-Za-z]*\s+)+([A-Za-z_][A-Za-z0-9_ ]*)$/gm)]
+    .flatMap(m => m[1]!.trim().split(/\s+/)))
+  return [...used].filter(name => name !== 'HOME' && !arrays.has(name)
+    && !new RegExp(`(?:^|[\\s;(])(?:export\\s+|declare\\s+-[A-Za-z]*g[A-Za-z]*\\s+)?(?<!local\\s)${name}(?:\\[[^\\]]*\\])?\\+?=`, 'm').test(
+      sources.split('\n').filter(line => !/^\s*local\s/.test(line)).join('\n'))).sort()
+}
+
+test.each([
+  ['an uncalled function local', 'unused() { local REVIEW_MISSING=1; }\necho "${REVIEW_MISSING}"', ['REVIEW_MISSING']],
+  ['a bare declaration', 'declare REVIEW_MISSING\necho "${REVIEW_MISSING}"', ['REVIEW_MISSING']],
+  ['an unbraced expansion', 'echo "$REVIEW_MISSING"', ['REVIEW_MISSING']],
+  ['a defaulted expansion', 'echo "${REVIEW_OPTIONAL:-}" "${REVIEW_OTHER-x}" "${REVIEW_REQ:?}"', []],
+  ['a global assignment', 'REVIEW_SET=1\necho "${REVIEW_SET}"', []],
+  ['an associative array', 'declare -A REVIEW_MAP\necho "${REVIEW_MAP[k]}"', []],
+] as const)('the Test 75 variable inventory handles %s', (_, script, expected) => {
+  expect(unassignedTest75Names(script, '')).toEqual([...expected])
+})
+
+test('Test 75 assigns every uppercase variable it expands, PACKAGE_TGZ first', () => {
+  expect(unassignedTest75Names(scenarioSource, harnessSource)).toEqual([])
+  const assignment = scenarioSource.match(/^PACKAGE_TGZ=\/tmp\/package\.tgz$/gm) ?? []
+  expect(assignment).toHaveLength(1)
+  const guard = "[[ -f \"${PACKAGE_TGZ}\" && ! -L \"${PACKAGE_TGZ}\" ]] || fail 'candidate PACKAGE_TGZ /tmp/package.tgz missing'"
+  const executable = scenarioSource.split('\n').filter(line => !line.trimStart().startsWith('#')).join('\n')
+  // Assigned before any expansion anywhere in the script; the guard is the first.
+  const ordered = (text: string) => {
+    const lines = text.split('\n').filter(line => !line.trimStart().startsWith('#'))
+    const assigned = lines.findIndex(line => line === 'PACKAGE_TGZ=/tmp/package.tgz')
+    const firstRead = lines.findIndex(line => /\$\{?PACKAGE_TGZ\b/.test(line))
+    return { assigned, firstRead, guardFirst: lines[firstRead] === guard }
+  }
+  expect(ordered(scenarioSource)).toMatchObject({ guardFirst: true })
+  const { assigned, firstRead } = ordered(scenarioSource)
+  expect(assigned).toBeGreaterThanOrEqual(0)
+  expect(firstRead).toBe(assigned + 1)
+  // The guard precedes the bridge phase.
+  expect(executable.indexOf(guard)).toBeGreaterThanOrEqual(0)
+  expect(executable.indexOf(guard)).toBeLessThan(executable.indexOf('\nt75_start\n'))
+  // Negative controls: 921eec51's script, without the assignment, is caught;
+  // a read placed before the assignment breaks the ordering.
+  const before = scenarioSource.replace(/^PACKAGE_TGZ=\/tmp\/package\.tgz\n/m, '')
+  expect(unassignedTest75Names(before, harnessSource)).toEqual(['PACKAGE_TGZ'])
+  const early = ordered(scenarioSource.replace(/^PACKAGE_TGZ=\/tmp\/package\.tgz$/m, ': "${PACKAGE_TGZ}"\nPACKAGE_TGZ=/tmp/package.tgz'))
+  expect(early.firstRead).toBeLessThan(early.assigned)
+})
