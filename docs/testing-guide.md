@@ -16,6 +16,12 @@ floor, archived disk closure, derived count reports, fixed planning-refusal
 reasons, fake scheduler and SSH/SCP adapters, submit-once host lanes, strict failure merge and retained evidence. No unit
 test calls the real scheduler, SSH, Docker or model network.
 
+Cover ten-gate archived planning and derived counts, exact gate filename
+resolution, missing/duplicate gate-file refusals, broken-prefix
+refusals, independent saved-Plan coverage checks and fake-transport collab1
+planning. Keep fixed-commit nine-slug Plan/context/command byte comparisons
+and all prior secrecy, SELECTIVE and output-ownership controls.
+
 Pin local refusal classes handled by the exact list in `plan.ts`, including
 full/selective stdout, stderr and written verdict/report reasons. Cover safe
 outer-failure artifacts, held-lock and prior-run preservation, collab1

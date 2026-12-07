@@ -49,6 +49,7 @@ export function jobTimeout(expected: number, ci: Pick<typeof Ci, 'shardLimitMs'>
 }
 const LANE2B = [41, 44, 45, 48, ...Array.from({ length: 14 }, (_, i) => 51 + i)]
 // Reviewed coverage floor, independent of the commit's growing inventory.
+const REVIEWED_GATE_SLUGS = ['order', 'keys', 'compact', 'restarts', 'crash', 'mcp', 'cron', 'fidelity', 'downgrade']
 const HEAVY_COMMON = [
   ...['32-order', '33-keys', '34-compact', '35-restarts', '36-crash', '37-mcp', '38-cron', '39-fidelity', '40-downgrade']
     .map(s => `integration/test-${s.split('-')[0]}-fmk-real-${s.slice(3)}.sh:1:default`),
@@ -132,17 +133,22 @@ export function planningRefusalReason(error: unknown): string | undefined {
 function uniqueValues<T>(values: readonly T[], valid: (value: T) => boolean): boolean {
   return Array.isArray(values) && values.every(valid) && new Set(values).size === values.length
 }
-/** Kit composition from constants only: never consult the commit's planner. */
-function heavyInventory(matrix: Modules['matrix'], latest: string): string[][] {
+/** Kit composition from constants and archive names: never consult the commit's planner. */
+function heavyInventory(matrix: Modules['matrix'], latest: string, integrationNames: readonly string[]): string[][] {
   const { MATRIX_VERSIONS, GATE_SLUGS, HEAVY_SCRIPTS, AI_VERSION, AI_CRITERIA, CODEX_AI_CRITERIA } = matrix
   const criterion = (ac: number) => Number.isSafeInteger(ac) && ac > 0 && Number.isSafeInteger(100 + ac)
   if (JSON.stringify(MATRIX_VERSIONS) !== '["2.1.280","2.1.296"]' || AI_VERSION !== MATRIX_VERSIONS[1]
     || !/^\d+\.\d+\.\d+$/.test(latest) || /[\r\n]/.test(latest)
-    || !uniqueValues(GATE_SLUGS, slug => typeof slug === 'string' && /^[a-z0-9-]+$/.test(slug) && !/\s/.test(slug)) || GATE_SLUGS.length !== 9
+    || !uniqueValues(GATE_SLUGS, slug => typeof slug === 'string' && /^[a-z0-9-]+$/.test(slug) && !/\s/.test(slug)) || REVIEWED_GATE_SLUGS.some((slug, i) => GATE_SLUGS[i] !== slug)
     || !uniqueValues(HEAVY_SCRIPTS, file => typeof file === 'string' && /^test-[0-9]+-fmk-real-[a-z0-9-]+\.sh$/.test(file) && !/\s/.test(file))
     || !uniqueValues(AI_CRITERIA, criterion) || !uniqueValues(CODEX_AI_CRITERIA, criterion)) throw new Error(HEAVY_REFUSALS.constants)
   const common = [
-    ...GATE_SLUGS.map((slug, i) => `integration/test-${32 + i}-fmk-real-${slug}.sh:1:default`),
+    ...GATE_SLUGS.map(slug => {
+      const matches = integrationNames.filter(name =>
+        /^test-(?:0|[1-9][0-9]*)-fmk-real-([a-z0-9-]+)\.sh$/.exec(name)?.[1] === slug)
+      if (matches.length !== 1) throw new Error(HEAVY_REFUSALS.disk)
+      return 'integration/' + matches[0] + ':1:default'
+    }),
     ...HEAVY_SCRIPTS.filter(file => file !== LATENCY).map(file => `real-agent/${file}:1:default`),
   ]
   const required = [...MATRIX_VERSIONS, latest].map((version, i) => [
@@ -328,7 +334,7 @@ export function assertCoverage(plan: Plan, modules: Modules): void {
     || codex[0]!.part !== 'codex' || codex[0]!.codex!.agent !== 'codex' || codex[0]!.codex!.localOnly !== true) throw new Error(HEAVY_REFUSALS.shape)
   if (new Set(plan.jobs.map(j => j.key)).size !== 22 || plan.jobs.length !== 22) throw new Error('Duplicate or missing planned job')
   if (claude.some(j => j.executor !== 'scheduler') || codex[0]!.executor !== 'collab1') throw new Error('Heavy executor partition drift')
-  const required = heavyInventory(modules.matrix, plan.latest)
+  const required = heavyInventory(modules.matrix, plan.latest, [...names, ...outside])
   const actual = [...claude, ...codex].map(j => (j.matrix?.invocations ?? j.codex!.invocations).map(i => `${i.script}:${i.trial}:${i.model}`))
   if (JSON.stringify(actual) !== JSON.stringify(required)) throw new Error(HEAVY_REFUSALS.inventory)
   if (claude[0]!.matrix!.version !== '2.1.280' || claude[1]!.matrix!.version !== '2.1.296' || claude[2]!.matrix!.version !== plan.latest
@@ -360,7 +366,7 @@ export function makePlan(tree: string, modules: Modules, input: Omit<Plan, 'jobs
       cgroups: isCodex ? 'readonly' : 'writable', network: isCodex ? 'on' : 'off', ...jobTimeout(expectedSeconds, ci) }
   }
   const heavyNames = readdirSync(join(tree, 'tests/real-agent'))
-  assertDiskInventory(tree, heavyInventory(matrix, input.latest), heavyNames)
+  assertDiskInventory(tree, heavyInventory(matrix, input.latest, names), heavyNames)
   const jobs: Job[] = [...bursts.map(n => lane(n, false)), ...codexScripts.map(n => lane(n, true))]
   const heavyBase = { scripts: [], expectedSeconds: 0, cpus: ci.CPUS_PER_SHARD, cgroups: 'readonly' as const, network: 'on' as const, timeoutMinutes: Math.ceil(matrix.MATRIX_TIMEOUT_MS / 60000), deadlineSeconds: Math.ceil(matrix.MATRIX_TIMEOUT_MS / 1000) }
   matrix.matrixPlan(input.latest, matrix.discoverGateScripts(names), heavyNames).forEach((job, index) => jobs.push({ ...heavyBase, key: `job-${index + 1}`, part: 'heavy', executor: 'scheduler', memory: ci.SHARD_MEMORY_CAP_BYTES, matrix: job }))

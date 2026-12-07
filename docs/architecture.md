@@ -5154,6 +5154,14 @@ and [container/lease details](../docker/README.md#ci-the-sharded-run).
 
 The development-only `scripts/sched-lanes/plan.ts` imports an archived
 commit's classifiers, timing and matrix to partition burst and heavy work.
+
+Gate validation requires the ordered nine-slug prefix plus safe, unique
+extras, with exactly one matching archived integration basename per slug.
+`assertCoverage` rebuilds that filename view from the full Plan's lane
+partition, independently of matrix rows. Counts grow with the validated
+inventory while the full Plan keeps 22 jobs; accepted nine-slug plans,
+contexts and submission commands retain their bytes.
+
 `context.ts` packs that archive and hashes the generated image contexts.
 `scheduler.ts` owns durable submit intents and returned job IDs in
 `jobs.json`, together with package identity and burst canaries. A lost

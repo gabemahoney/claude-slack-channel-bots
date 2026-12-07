@@ -3328,7 +3328,7 @@ commit's exported constants in `scripts/real-agent-matrix.ts`, then compares
 each container's ordered script/trial/model tuples with the commit's plan:
 
 - Three Claude containers run in `MATRIX_VERSIONS` order, then runtime-latest.
-  Each runs the nine `GATE_SLUGS` scripts (tests 32–40) and every
+  Each runs every archived `GATE_SLUGS` gate and every
   `HEAVY_SCRIPTS` entry except `test-103-fmk-real-latency100.sh`, once with
   model category `default`.
 - Only the pinned `AI_VERSION` container adds the latency script once with
@@ -3336,16 +3336,36 @@ each container's ordered script/trial/model tuples with the commit's plan:
   Runtime-latest gets neither addition, even if its version equals `AI_VERSION`.
 - Codex runs three `default` trials per `CODEX_AI_CRITERIA` entry on collab1.
 
+`GATE_SLUGS` must start with order, keys, compact, restarts, crash, mcp,
+cron, fidelity and downgrade, in that order. Additional safe, unique slugs
+may follow; slugs use lowercase letters, digits and hyphens.
+
+For each slug, the kit resolves exactly one `test-N-fmk-real-<slug>.sh`
+basename from the archived `tests/integration`, keeping slug order. Missing
+or duplicate matches refuse with
+`Heavy inventory disk closure drift: missing, unlisted or unsafe script`.
+A broken reviewed prefix or an unsafe/duplicate slug refuses with
+`Heavy inventory constants drift`.
+
 The reviewed inventory is a floor: every reviewed script/trial/model tuple
-must remain in its original container. Coverage can grow but never silently
-shrink. Disk closure requires every archived
+must remain in its original container. The reviewed test-32 through test-40
+paths remain part of that floor; renumbering them still refuses with
+`Heavy reviewed inventory floor missing`.
+
+Disk closure requires every archived
 `tests/real-agent/test-*-fmk-real-*.sh` to appear exactly where this rule puts
 it and every planned script to exist as a regular file. Native-version,
 duplicate, lane-partition and executor checks still apply.
 
-For example, today's main inventory has 58 Claude invocations across
-containers `[12, 34, 12]`, plus 15 Codex invocations. These counts are derived,
-not limits on a commit's coverage.
+Counts derive from the validated archive; the top-level plan stays at 22
+jobs. For example, `864c2aac` has Claude counts `[12, 34, 12]` plus 15
+Codex invocations (73 total), while `13615fe6` has `[13, 35, 13]` plus 15
+Codex invocations (76 total), with memory mapped to `test-71-fmk-real-memory.sh`.
+
+Previously accepted nine-slug archives retain byte-identical plans,
+contexts and submission commands at equal inputs. Planning support does
+not establish a passing native gate; all existing execution and evidence
+checks still apply.
 
 Run caps come from the target commit's `/ci` constants. Image builds are
 uncapped, as in `/ci`; only runs are capped by the kit and reference runners.

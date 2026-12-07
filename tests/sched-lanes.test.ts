@@ -2270,6 +2270,267 @@ export function selectedClaudePlan(...args: Parameters<typeof fixtureOriginalSel
   })
 })
 
+// b.feo gap 3b: the actual ten-gate archive, with independent filename oracles.
+const TEN_GATE_COMMIT = '13615fe62d7fe299173ecb0a4cd383f3cf9252a0'
+const NINE_GATE_COMMIT = '5144e0656c80848578e12cfb522faec6b7caaf69'
+const TEN_GATE_FILES = [
+  'test-32-fmk-real-order.sh', 'test-33-fmk-real-keys.sh', 'test-34-fmk-real-compact.sh',
+  'test-35-fmk-real-restarts.sh', 'test-36-fmk-real-crash.sh', 'test-37-fmk-real-mcp.sh',
+  'test-38-fmk-real-cron.sh', 'test-39-fmk-real-fidelity.sh', 'test-40-fmk-real-downgrade.sh',
+  'test-71-fmk-real-memory.sh',
+]
+const GATE_DISK_REFUSAL = 'Heavy inventory disk closure drift: missing, unlisted or unsafe script'
+async function gateArchive(commit = TEN_GATE_COMMIT, edit?: (tree: string) => void) {
+  const output = scratch(), tree = archiveCommit(repo, commit, output)
+  edit?.(tree)
+  const archived = await commitModules(tree)
+  const inputs = { commit, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' }
+  return { output, tree, archived, inputs, commit }
+}
+function expectGateRefusal(action: () => unknown, message: string) {
+  let caught: unknown
+  try { action() } catch (error) { caught = error }
+  expect(caught).toBeInstanceOf(Error)
+  expect((caught as Error).message).toBe(message)
+}
+function brokenGatePrefix(kind: 'dropped' | 'reordered') {
+  return gateArchive(kind === 'dropped' ? TEN_GATE_COMMIT : NINE_GATE_COMMIT, tree => {
+    if (kind === 'dropped') editMatrix(tree, "'order', 'keys', 'compact',", "'order', 'keys',")
+    else editMatrix(tree, "'order', 'keys', 'compact'", "'keys', 'order', 'compact'")
+  })
+}
+function addNamedGateFixture(tree: string, slug: string, file: string) {
+  cpSync(join(tree, 'tests/integration', TEN_GATE_FILES[9]!), join(tree, 'tests/integration', file))
+  editMatrix(tree, "'downgrade', 'memory'] as const", "'downgrade', 'memory', '" + slug + "'] as const")
+  // b.ptr's own suffix-based discovery cannot distinguish these declared
+  // extras. This synthetic archive supplies an explicit filename contract;
+  // the kit must still resolve names independently before calling discovery.
+  const path = join(tree, 'scripts/real-agent-matrix.ts'), text = readFileSync(path, 'utf8')
+  const start = text.indexOf('export function discoverGateScripts('), end = text.indexOf('export function matrixPlan(')
+  expect(start).toBeGreaterThanOrEqual(0); expect(end).toBeGreaterThan(start)
+  const discovery = 'export function discoverGateScripts(names: readonly string[]): string[] {\n'
+    + '  const files: string[] = ' + JSON.stringify([...TEN_GATE_FILES, file]) + '\n'
+    + "  if (files.some(file => !names.includes(file))) throw new Error('Fixture gate filename missing')\n"
+    + "  return files.map(file => 'integration/' + file)\n}\n"
+  writeFileSync(path, text.slice(0, start) + discovery + text.slice(end))
+}
+function tenGateHeavy(latest: string): matrix.MatrixJob[] {
+  const common = [...TEN_GATE_FILES.map(file => 'integration/' + file),
+    'real-agent/test-101-fmk-real-busy.sh', 'real-agent/test-102-fmk-real-replies.sh', 'real-agent/test-104-fmk-real-idle-compact.sh']
+    .map(script => ({ script, trial: 1, model: 'default' as const }))
+  return ['2.1.280', '2.1.296', latest].map((version, index) => ({ version, runtimeLatest: index === 2,
+    invocations: [...common, ...(index === 1 ? [
+      { script: 'real-agent/test-103-fmk-real-latency100.sh', trial: 1, model: 'default' as const },
+      ...[11, 12, 15, 20, 23, 91, 106].flatMap(ac => [1, 2, 3].map(trial => ({
+        script: 'real-agent/test-' + (100 + ac) + '-fmk-real-ai-ac' + ac + '.sh', trial, model: 'opus' as const,
+      }))),
+    ] : [])] }))
+}
+
+describe('extra real gate inventory regression', () => {
+  test.each(['2.1.999', '2.1.296'])('b.ptr archive plans ten exact gates and derived counts with latest %s', async latest => {
+    const f = await gateArchive(), p = makePlan(f.tree, f.archived, { ...f.inputs, latest })
+    expect(p.jobs).toHaveLength(22)
+    expect(p.jobs.filter(job => job.part === 'bursts')).toHaveLength(17)
+    expect(p.jobs.filter(job => job.executor === 'collab1')).toHaveLength(2)
+    expect(p.jobs.filter(job => job.matrix).map(job => job.matrix)).toEqual(tenGateHeavy(latest))
+    for (const job of p.jobs.filter(job => job.matrix)) {
+      expect(job.matrix!.invocations.filter(row => row.script.startsWith('integration/')))
+        .toEqual(TEN_GATE_FILES.map(file => ({ script: 'integration/' + file, trial: 1, model: 'default' })))
+      expect(job.matrix!.invocations.some(row => row.script === 'integration/test-41-fmk-real-memory.sh')).toBe(false)
+    }
+    const common = f.archived.matrix.GATE_SLUGS.length + f.archived.matrix.HEAVY_SCRIPTS.filter(file => file !== 'test-103-fmk-real-latency100.sh').length
+    expect(p.jobs.filter(job => job.matrix).map(job => job.matrix!.invocations.length))
+      .toEqual([common, common + 1 + f.archived.matrix.AI_CRITERIA.length * 3, common])
+    expect(planApi.inventoryCounts(p)).toEqual({ claudeByContainer: [13, 35, 13], claude: 61, codex: 15, total: 76 })
+    expect(p.otherLanes.lane2a).toContain('test-71-fmk-real-memory.sh')
+    expect(() => assertCoverage(p, f.archived)).not.toThrow()
+    assertNoLeak(p)
+  })
+
+  test('b.ptr full dry run exits zero and writes all ten gates in each Claude command', async () => {
+    const output = join(scratch(), 'run'), calls: string[] = []
+    const result = await withSelectionModels(() => withRefusalLatest(() => capturedDriver(output,
+      () => runSchedLanes([TEN_GATE_COMMIT, '--output', output, '--dry-run'], { scheduler: forbiddenScheduler(calls) }))))
+    expect(calls).toEqual([])
+    expect(result).toEqual({ code: 0, stdout: 'SCHED-LANES DRY-RUN ' + TEN_GATE_COMMIT + ': contexts and plan ready; no jobs submitted\n', stderr: '' })
+    const saved = JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8')) as Plan & { inventoryCounts: ReturnType<typeof planApi.inventoryCounts> }
+    expect(saved.inventoryCounts).toEqual({ claudeByContainer: [13, 35, 13], claude: 61, codex: 15, total: 76 })
+    expect(saved.jobs).toHaveLength(22); expect(Object.hasOwn(saved, 'selection')).toBe(false)
+    const commands = JSON.parse(readFileSync(join(output, 'commands.json'), 'utf8')) as string[][]
+    const recorded = JSON.parse(readFileSync(join(output, 'jobs.json'), 'utf8')) as RunState
+    const jobs = saved.jobs.filter(job => job.executor === 'scheduler')
+    expect(commands).toHaveLength(20)
+    expect(commands).toEqual(jobs.map(job => submitArgs(output, recorded, job, null)))
+    const expected = tenGateHeavy(saved.latest)
+    for (const [index, job] of jobs.entries()) {
+      const args = commands[index]!
+      expect(args).not.toContain('--keep-going')
+      expect(args).not.toContain('--host'); expect(args).not.toContain('--host-mutex')
+      expect(args.includes('--exclusive')).toBe(job.part === 'bursts')
+      if (!job.matrix) continue
+      const oracle = expected.find(row => row.version === job.matrix!.version && row.runtimeLatest === job.matrix!.runtimeLatest)!
+      expect(args.slice(args.indexOf('--') + 1)).toEqual(['claude', oracle.version, oracle.runtimeLatest ? '1' : '0',
+        ...oracle.invocations.map(row => row.script + ':' + row.trial + ':' + row.model)])
+      expect(args.some(arg => arg.startsWith('SCHED_DEADLINE_S='))).toBe(false)
+    }
+    assertNoLeak({ result, state: recorded, commands, plan: saved })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+
+  test('saved ten-gate coverage uses the partition independently of the returned matrix rows', async () => {
+    const f = await gateArchive(), p = makePlan(f.tree, f.archived, f.inputs)
+    expect(() => assertCoverage(JSON.parse(JSON.stringify(p)), f.archived)).not.toThrow()
+    for (const kind of ['missing', 'same-size substitution', 'order', 'trial', 'model']) {
+      const changed = structuredClone(p), rows = changed.jobs.find(job => job.matrix)!.matrix!.invocations
+      if (kind === 'missing') rows.splice(9, 1)
+      if (kind === 'same-size substitution') rows[9]!.script = 'integration/test-72-fmk-real-memory.sh'
+      if (kind === 'order') [rows[8], rows[9]] = [rows[9]!, rows[8]!]
+      if (kind === 'trial') rows[9]!.trial = 2
+      if (kind === 'model') rows[9]!.model = 'opus'
+      expectGateRefusal(() => assertCoverage(changed, f.archived), 'Heavy per-container invocation inventory drift')
+    }
+    for (const kind of ['missing', 'duplicate']) {
+      const changed = structuredClone(p)
+      if (kind === 'missing') changed.otherLanes.lane2a = changed.otherLanes.lane2a.filter(file => file !== TEN_GATE_FILES[9])
+      else changed.otherLanes.lane2a.push('test-72-fmk-real-memory.sh')
+      expectGateRefusal(() => assertCoverage(changed, f.archived), GATE_DISK_REFUSAL)
+    }
+    assertNoLeak(p)
+  })
+
+  for (const kind of ['missing', 'duplicate'] as const) {
+    test(kind + ' extra gate filename refuses before archived discovery with the exact disk literal', async () => {
+      const f = await gateArchive(TEN_GATE_COMMIT, tree => {
+        const path = join(tree, 'tests/integration', TEN_GATE_FILES[9]!)
+        if (kind === 'missing') rmSync(path)
+        else cpSync(path, join(tree, 'tests/integration/test-72-fmk-real-memory.sh'))
+      })
+      const discover = spyOn(f.archived.matrix, 'discoverGateScripts')
+      try {
+        expectGateRefusal(() => makePlan(f.tree, f.archived, f.inputs), GATE_DISK_REFUSAL)
+        expect(discover).not.toHaveBeenCalled()
+      } finally { discover.mockRestore() }
+    })
+
+    test.each([false, true])(kind + ' extra gate filename prints all three surfaces and submits nothing (selective=%s)', async selective => {
+      const f = await gateArchive(TEN_GATE_COMMIT, tree => {
+        const path = join(tree, 'tests/integration', TEN_GATE_FILES[9]!)
+        if (kind === 'missing') rmSync(path)
+        else cpSync(path, join(tree, 'tests/integration/test-72-fmk-real-memory.sh'))
+      })
+      // Resume reaches the same makePlan preflight without creating any Git
+      // refs/index/objects. This seed supplies identity, never the gate oracle.
+      const seed = selective ? selectedPlan({ scripts: ['44'] }) : plan()
+      seed.commit = f.commit
+      saveJson(join(f.output, 'jobs.json'), { ...newState(seed, treeDigest(f.tree), {}), kitHash: treeDigest(join(repo, 'scripts/sched-lanes')) })
+      const before = readFileSync(join(f.output, 'jobs.json')), calls: string[] = []
+      const result = await capturedDriver(f.output, () => runSchedLanes([f.commit, '--output', f.output, '--resume',
+        ...(selective ? ['--scripts', '44'] : [])], { scheduler: forbiddenScheduler(calls) }))
+      expect(result.stderr).toBe(''); expect(calls).toEqual([])
+      expect(readFileSync(join(f.output, 'jobs.json'))).toEqual(before)
+      expectRefusalArtifacts(f.output, result, f.commit, GATE_DISK_REFUSAL, selective)
+    }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  }
+
+  test.each(['dropped', 'reordered'] as const)('%s reviewed prefix refuses with constants drift', async kind => {
+    // Keep nine total slugs so the old length-only guard cannot satisfy this
+    // test. The dropped case retains memory while removing a reviewed member.
+    const f = await brokenGatePrefix(kind)
+    expect(f.archived.matrix.GATE_SLUGS).toHaveLength(9)
+    expectGateRefusal(() => makePlan(f.tree, f.archived, f.inputs), 'Heavy inventory constants drift')
+  })
+
+  for (const kind of ['dropped', 'reordered'] as const) {
+    test.each([false, true])(kind + ' reviewed prefix prints all three surfaces and submits nothing (selective=%s)', async selective => {
+      const f = await brokenGatePrefix(kind), seed = selective ? selectedPlan({ scripts: ['44'] }) : plan()
+      expect(f.archived.matrix.GATE_SLUGS).toHaveLength(9)
+      seed.commit = f.commit
+      saveJson(join(f.output, 'jobs.json'), { ...newState(seed, treeDigest(f.tree), {}), kitHash: treeDigest(join(repo, 'scripts/sched-lanes')) })
+      const before = readFileSync(join(f.output, 'jobs.json')), calls: string[] = []
+      const result = await capturedDriver(f.output, () => runSchedLanes([f.commit, '--output', f.output, '--resume',
+        ...(selective ? ['--scripts', '44'] : [])], { scheduler: forbiddenScheduler(calls) }))
+      expect(result.stderr).toBe(''); expect(calls).toEqual([])
+      expect(readFileSync(join(f.output, 'jobs.json'))).toEqual(before)
+      expectRefusalArtifacts(f.output, result, f.commit, 'Heavy inventory constants drift', selective)
+    }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  }
+
+  test('a repeated fmk-real marker cannot substitute for the missing memory gate', async () => {
+    const f = await gateArchive(TEN_GATE_COMMIT, tree => {
+      const original = join(tree, 'tests/integration', TEN_GATE_FILES[9]!)
+      cpSync(original, join(tree, 'tests/integration/test-71-fmk-real-shadow-fmk-real-memory.sh'))
+      rmSync(original)
+    })
+    const discover = spyOn(f.archived.matrix, 'discoverGateScripts')
+    try {
+      expectGateRefusal(() => makePlan(f.tree, f.archived, f.inputs), GATE_DISK_REFUSAL)
+      expect(discover).not.toHaveBeenCalled()
+    } finally { discover.mockRestore() }
+  })
+
+  test('saved coverage rejects a repeated-marker substitute even when partition and matrices agree', async () => {
+    const f = await gateArchive(), p = makePlan(f.tree, f.archived, f.inputs)
+    const substitute = 'test-71-fmk-real-shadow-fmk-real-memory.sh'
+    p.otherLanes.lane2a = p.otherLanes.lane2a.map(file => file === TEN_GATE_FILES[9] ? substitute : file)
+    for (const job of p.jobs.filter(job => job.matrix)) {
+      job.matrix!.invocations[9]!.script = 'integration/' + substitute
+    }
+    expectGateRefusal(() => assertCoverage(p, f.archived), GATE_DISK_REFUSAL)
+    assertNoLeak(p)
+  })
+
+  test.each(['shadow-fmk-real-memory', 'real-memory'])('the safe extra slug %s coexists with memory as a distinct gate', async slug => {
+    const file = 'test-72-fmk-real-' + slug + '.sh'
+    const f = await gateArchive(TEN_GATE_COMMIT, tree => addNamedGateFixture(tree, slug, file))
+    expect(f.archived.matrix.GATE_SLUGS).toHaveLength(11)
+    const p = makePlan(f.tree, f.archived, f.inputs)
+    for (const job of p.jobs.filter(job => job.matrix)) {
+      expect(job.matrix!.invocations.filter(row => row.script.startsWith('integration/')))
+        .toEqual([...TEN_GATE_FILES, file].map(name => ({ script: 'integration/' + name, trial: 1, model: 'default' })))
+    }
+    expect(planApi.inventoryCounts(p)).toEqual({ claudeByContainer: [14, 36, 14], claude: 64, codex: 15, total: 79 })
+    expect(() => assertCoverage(JSON.parse(JSON.stringify(p)), f.archived)).not.toThrow()
+    assertNoLeak(p)
+  })
+
+  test.each([false, true])('a .sh.bak file is ignored by gate lookup (real memory file missing=%s)', async missing => {
+    const f = await gateArchive(TEN_GATE_COMMIT, tree => {
+      const original = join(tree, 'tests/integration', TEN_GATE_FILES[9]!)
+      cpSync(original, original + '.bak')
+      if (missing) rmSync(original)
+    })
+    if (missing) expectGateRefusal(() => makePlan(f.tree, f.archived, f.inputs), GATE_DISK_REFUSAL)
+    else {
+      const p = makePlan(f.tree, f.archived, f.inputs)
+      expect(p.jobs.filter(job => job.matrix).map(job => job.matrix)).toEqual(tenGateHeavy(f.inputs.latest))
+      expect(planApi.inventoryCounts(p)).toEqual({ claudeByContainer: [13, 35, 13], claude: 61, codex: 15, total: 76 })
+      assertNoLeak(p)
+    }
+  })
+
+  test('collab1-part plans the real ten-gate archive through a fake transport', async () => {
+    const root = scratch(), output = join(root, 'run'), calls: string[][] = []
+    // Codex's 15 trials are unchanged by the tenth Claude gate. The existing
+    // evidence factory needs only that Codex portion of the nine-gate plan.
+    const source = collabFixture(join(root, 'source'), plan())
+    source.m.commit = TEN_GATE_COMMIT; source.write()
+    const transfer = { async call(argv: string[]) {
+      calls.push(argv)
+      if (calls.length === 4) return { code: 0, text: JSON.stringify(source.m) }
+      if (calls.length === 5) cpSync(source.files, argv.at(-1)!, { recursive: true })
+      return { code: 0, text: '' }
+    } }
+    const result = await capturedDriver(output, () => runCollabPart([TEN_GATE_COMMIT, '--output', output], transfer))
+    expect(result).toEqual({ code: 0, stdout: 'SCHED-LANES-COLLAB1 PASS ' + TEN_GATE_COMMIT + ' Codex evidence validated\n', stderr: '' })
+    expect(calls).toHaveLength(5)
+    expect(calls.map(args => args[0])).toEqual(['ssh', 'scp', 'ssh', 'ssh', 'scp'])
+    expect(existsSync(join(output, 'collab1-failure.json'))).toBe(false)
+    expect(JSON.parse(readFileSync(join(output, 'collab1-state.json'), 'utf8')).phase).toBe('collected')
+    expect(existsSync(join(output, 'jobs.json'))).toBe(false)
+    assertNoLeak({ result, calls, record: writtenFile(join(output, 'collab1-state.json')), evidence: writtenFile(join(output, 'collab1')) })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+})
+
 // b.feo gap 3a. The input commit is fixed independently of the kit under test.
 // Every ref/index/object write is inside this disposable repository.
 async function refusalFixture(edit?: (tree: string) => void) {
