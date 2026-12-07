@@ -255,6 +255,67 @@ The classifier CLI passes the persona key and complete server log through transc
 | [src/thread-memory-retry.ts](../src/thread-memory-retry.ts) | Independent cancellable read, append and seal retries owned by server lifecycle; [Thread Memory](#thread-memory). |
 | [src/thread-memory-seal.ts](../src/thread-memory-seal.ts) | Shared seal writer, queue identity, startup comparison and shutdown evidence; [Thread Memory](#thread-memory). |
 
+## Adding an Agent
+
+Add Agent-specific declarations and pure decisions to `AgentProfile` in `src/agent-profiles.ts`, then register the profile in `AGENT_PROFILES`. `SUPPORTED_AGENTS` and `SupportedAgent` derive from registration; consumers must not add another enumeration or Agent comparison. `tests/fmk-source-audit.test.ts` enforces this ownership; see [Source Invariants](engineering-guide.md#source-invariants).
+
+Configuration and next-spawn decisions use the configured Agent. Running-session actions use that exact row's `agentProfileForRow`, or `src/running-agent.ts`'s `runningAgentProfileOf` for key-only consumers; unknown identity permits no Agent-specific action or configured-Agent fallback. See [Running Agent](#running-agent) for observation and lifetime rules.
+
+Cursor is the expected next Agent, not a supported CSCB Agent. Its assessment below uses only agent-director **0.18.8**'s shipped documentation; unknown entries require a decision or evidence before registration.
+
+| Required fact (SR-3.2) | Exact profile field | Reader module / symbol | Cursor: known requirement or unknown fact |
+|---|---|---|---|
+| (a) AD identity and CSCB template | `agent`, `templateName` | `src/agent-director-template.ts`: `buildTemplateParams`, `installSlackChannelBotTemplate`; `src/session-manager.ts`: `buildSpawnParams` | AD names it `cursor` and manages its rows through an interactive gateway ([Fresh Cursor use][ad-cursor-use]). CSCB template name/content: **unknown**. |
+| (b) Agent-only settings, path and environment policy | `agentFolder.settingKey`, `.environmentKey`, `.pathRule`, `.inheritTopLevel`, `.alwaysSetEnvironment`; derived `AGENT_ONLY_SETTINGS` | `src/config.ts`: `parsePersonaEntry`, `parsePersonaAgentFolders`, common `parsePersonaPath` validation; `src/persona-identity.ts`: `resolvePersonaAgentFolder`, `personaSpawnEnv` | CSCB setting, environment variable, path rule, inheritance and explicit-environment policy: **unknown**. AD's account/configuration constraints do not select CSCB values ([Cursor operation boundaries][ad-cursor-boundaries]). |
+| (c) Model/effort validation and launch representation | `modelRule`, `effortLevels`, `buildLaunchOverrides` | `src/config.ts`: `parsePersonaEntry`; `src/session-manager.ts`: `buildSpawnParams`; selected leaves `src/claude-launch-args.ts`: `buildClaudeLaunchArgs`, `src/codex-launch-args.ts`: `buildCodexAgentArgs` | AD accepts model and mode arguments; model identifiers pass through, with availability account-dependent ([Fresh Cursor use][ad-cursor-use]). CSCB validation and effort policy: **unknown**; mode is not evidence of an effort mapping. |
+| (d) Spawn arguments/environment, prompt preparation and resume replay | `buildLaunchOverrides`, `spawnEnvironment`, `readsDisableAskUserAtSpawn`, optional `prepareLaunchPromptText`; `mcpUrlChangeStartsNewConversation`, `instructionChangesRequireFreshConversation` | `src/session-manager.ts`: `buildSpawnParams`, `launchCallWithWindow`, `compareRowToPersona`; `src/persona-identity.ts`: `personaSpawnEnv`; `src/bot-system-prompt.ts`: `preparePersonaPromptFiles`; `src/ad-settings.ts`: `readAdDisableAskUser`; `src/reload-plan.ts`: `buildChangePlan` | CSCB instructions, MCP/header launch configuration, environment and fresh-Conversation policies: **unknown**. AD accepts only documented model/mode/single-prompt argument forms; latest-session load and reuse have distinct limits ([Cursor operation boundaries][ad-cursor-boundaries]). |
+| (e) Agent Folder and default | `agentFolder.defaultSubdir`, `.settingKey`, `.inheritTopLevel` | `src/persona-identity.ts`: `resolvePersonaAgentFolder`; `src/session-manager.ts`: `checkLaunchConfigDir`, `buildSpawnParams`; `src/jsonl-persistence-check.ts`: `checkJsonlPersistence`, `checkPersonaTranscript` | CSCB folder/default: **unknown**. Apply the existing [Agent Folder contract](#agent-profiles), including strict launch identity and storage checks, once specified. |
+| (f) MCP identification and recovery | `mcpSessionIdentification`, `recoversOwnMcpSession` | `src/agent-profiles.ts`: `sessionIdentificationMethods`; `src/server.ts`: `captureMcpPersonaHeader`, `choosePendingSessionIdentity`; `src/registry.ts`: `decideSessionAdmission`; `src/delivery-engine.ts`: policy-input construction; `src/health-check.ts`: `runHealthCheckTick`; recovery entries in `src/session-manager.ts`, `src/restart.ts`: `restartWorkSteps`, `src/covered-delivery.ts`: `createCoveredReconnect` | CSCB identity method and own-MCP recovery behavior: **unknown**. AD's managed MCP replacement contract establishes neither a CSCB header/roots configuration nor a CSCB recovery policy ([Cursor operation boundaries][ad-cursor-boundaries]). |
+| (g) Receipt record schema and transcript refresh | `deliveryTranscript.parseRecord`, `.canRefresh` | `src/delivery-receipt.ts`: `DeliveryReceiptReader.read`; `src/delivery-engine.ts`: receipt observation/refresh selection; `src/session-manager.ts`: `refreshDeliveryTranscript` | AD exposes gateway JSONL at `jsonl_path`, separate from native session storage ([Cursor transcripts][ad-cursor-transcripts]). Receipt-eligible record shapes and CSCB refresh policy: **unknown**; do not reuse another profile's parser. |
+| (h) Question-tool suppression and template permissions | `buildLaunchOverrides`, `readsDisableAskUserAtSpawn`, `templatePermissions.allowReply`, `.deny` | `src/agent-director-template.ts`: `buildTemplateParams`; `src/session-manager.ts`: `buildSpawnParams`; `src/ad-settings.ts`: uncached `readAdDisableAskUser`; launch leaves named in (c) | AD denies Cursor questions with either `disable_ask_user` value and exposes the shared request/`decide` permission surface ([Cursor spawns][ad-cursor-permissions]). CSCB template/launch permission choices: **unknown**. |
+| (i) Maintenance selection and per-launch Memory-Read Rule | `maintenance.retiredStopHookCleanup`, `.memoryReadRule`, `buildLaunchOverrides` | `src/server.ts`: startup cleanup selection; `src/bot-system-prompt.ts`: `createLaunchPromptPreparer`; `src/agent-director-template.ts`: `deriveMemoryReadAllowRule`; profile-selected `src/claude-launch-args.ts`: `memoryReadAllowRuleForFolder`, `buildClaudeLaunchArgs` | CSCB maintenance choices: **unknown**. Claude requests cleanup and its narrow rule; Codex requests neither. `memoryReadRule` declares that choice; the selected launch builder constructs/carries the rule, rather than a separate consumer branching on the flag. |
+
+For every actual plain or reuse spawn, prepare prompt text afresh, then rebuild arguments/environment inside that call's callback using its captured Persona/config. The requested question setting is read afresh there; missing required prepared text or an unresolved folder prevents the AD call. [Launch prompt and upgrade provenance](#launch-prompt-and-upgrade-provenance) owns the full flags, preparation and saved-argument contract.
+
+Resume still prepares the maintained prompt files, but its pinned-client payload is only `{ instance_id }`: no new prompt, settings, environment or `allow` payload. AD replays saved arguments/environment.
+
+Claude stores `AskUserQuestion` denial in its launch arguments as well as the template deny. Codex always disables default-mode and asynchronous question tools, and adds synchronous-tool configuration when AD's setting is not literal true. The unconditional default-mode disable therefore survives resume even if `disable_ask_user` changes; AD also applies its current setting on resume ([AD question setting][ad-question-setting], [upstream launch arguments][ad-launch-arguments]).
+
+MCP identification is request-driven across all registered descriptors, independent of configured/Running Agent, and supplies no Running Agent observation; see [Connection](#connection). Keep actual connectivity separate from the satisfied policy MCP input for a known self-recovering profile ([MCP policy input](#mcp-policy-input-and-receipt-since-connection)). [Delivery confirmation and recovery](#delivery-confirmation-and-recovery) owns receipt I/O and exact own-message matching: profiles supply schemas, AD's `jsonl_path` is used verbatim with late binding, and no native path reconstruction or transcript-derived state/readiness is allowed.
+
+The shared reminder preallow requires `reply_tool_preallowed` equal to `'1'` for every Agent, independent of Running Agent knowledge; it is not a profile field ([Slack reply reminders](#slack-reply-reminders)). Recovery and relay details remain in [Auto-Restart](#auto-restart), [Health-Check Poller](#health-check-poller), [Dual delivery and reconnect paths](#dual-delivery-and-reconnect-paths) and [Permission Relay](#permission-relay).
+
+### Required agent-director capabilities
+
+Before supporting an Agent, establish each requirement below. This is a capability checklist, not a claim that pinned 0.18.8 satisfies it:
+
+- Launch command-line transport up to the operating system's per-argument limit.
+- Authoritative readiness for first input without a bootstrap prompt after every Launch, with a machine-readable reason when readiness cannot be reported.
+- The permission relay.
+- `pause`/`resume` preserving the Conversation.
+- Agent Switch through finished-id reuse.
+- Either an AD transcript path with known receipt-compatible record shapes or busy-send coverage.
+
+Pinned 0.18.8 has no `busy_send`; Codex first-input readiness and live proof remain later work. Delivery dispatch stays capability-based (`busy_send`), never Agent/version-based. Add no first prompt, `allow_pending`, TUI parsing or special grace to work around unavailable readiness.
+
+For Cursor, 0.18.8 documents fresh startup confirmation without a prompt, but latest-session load can remain `pending` until real input; successful launch does not prove load or mode success ([Fresh Cursor use][ad-cursor-use], [Cursor operation boundaries][ad-cursor-boundaries]). Same-agent reuse starts fresh rather than loading history.
+
+Gateway transcript admission or dispatch-start proves no model receipt/execution, and `idle_screen_availability: unavailable` is neither a state nor a readiness inference ([Cursor transcripts][ad-cursor-transcripts], [Needs-intelligence and idle-screen rows][ad-cursor-display]). These facts do not establish the complete capability checklist or CSCB support.
+
+### Reserved follow-up coverage
+
+- **Item (j):** insertion place owned by Epic `t1.1yd.nr` (Epic 5); content deferred.
+- **Item (k):** insertion place owned by Epic `t1.1yd.7f` (Epic 6); content deferred.
+- **Release capability verification:** insertion place owned by Epic `t1.1yd.7f`; the required release/floor and checked capability results remain deferred. SR-3.3 coverage is intentionally staged and is not complete here.
+
+[ad-cursor-use]: https://github.com/gabemahoney/agent-director/blob/v0.18.8/docs/usage.md#fresh-cursor-use
+[ad-cursor-transcripts]: https://github.com/gabemahoney/agent-director/blob/v0.18.8/docs/usage.md#cursor-transcripts
+[ad-cursor-boundaries]: https://github.com/gabemahoney/agent-director/blob/v0.18.8/docs/caller-contract.md#cursor-operation-boundaries
+[ad-cursor-permissions]: https://github.com/gabemahoney/agent-director/blob/v0.18.8/docs/permissions.md#cursor-spawns
+[ad-cursor-display]: https://github.com/gabemahoney/agent-director/blob/v0.18.8/docs/caller-contract.md#needs-intelligence-and-idle-screen-rows
+[ad-question-setting]: https://github.com/gabemahoney/agent-director/blob/v0.18.8/docs/permissions.md#disable_ask_user-config
+[ad-launch-arguments]: https://github.com/gabemahoney/agent-director/blob/v0.18.8/docs/usage.md#naming-the-agent
+
 ## Data Flow
 
 ### Inbound (Slack → Claude Code)
