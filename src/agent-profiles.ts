@@ -1,5 +1,5 @@
 import { buildClaudeLaunchArgs, memoryReadAllowRuleForFolder, type ClaudeLaunchArgsInput } from './claude-launch-args.ts'
-import { buildCodexAgentArgs, selectDeveloperInstructionsText } from './codex-launch-args.ts'
+import { buildCodexAgentArgs, MCP_PERSONA_HEADER, selectDeveloperInstructionsText } from './codex-launch-args.ts'
 import { BOT_MCP_URL_LABEL_PREFIX, botMcpUrlLabelValue } from './bot-mcp-url.ts'
 
 export interface SpawnEnvironmentPolicy {
@@ -44,6 +44,7 @@ export interface AgentProfile {
   mcpUrlChangeStartsNewConversation: boolean
   instructionChangesRequireFreshConversation: boolean
   recoversOwnMcpSession: boolean
+  mcpSessionIdentification: { kind: 'roots' } | { kind: 'header'; headerName: string }
   deliveryTranscript: {
     parseRecord: (value: unknown) => DeliveryTranscriptRecord
     canRefresh: boolean
@@ -88,6 +89,7 @@ export const CLAUDE_PROFILE = {
   mcpUrlChangeStartsNewConversation: false,
   instructionChangesRequireFreshConversation: false,
   recoversOwnMcpSession: false,
+  mcpSessionIdentification: { kind: 'roots' },
   deliveryTranscript: { parseRecord: parseClaudeTranscriptRecord, canRefresh: true },
   agentFolder: {
     settingKey: 'claude_config_dir', environmentKey: 'CLAUDE_CONFIG_DIR', defaultSubdir: '.claude',
@@ -117,6 +119,7 @@ export const CODEX_PROFILE = {
   mcpUrlChangeStartsNewConversation: true,
   instructionChangesRequireFreshConversation: true,
   recoversOwnMcpSession: true,
+  mcpSessionIdentification: { kind: 'header', headerName: MCP_PERSONA_HEADER },
   deliveryTranscript: { parseRecord: parseCodexTranscriptRecord, canRefresh: false },
   agentFolder: {
     settingKey: 'codex_home', environmentKey: 'CODEX_HOME', defaultSubdir: '.codex',
@@ -129,6 +132,11 @@ export const CODEX_PROFILE = {
 export const AGENT_PROFILES = { [CLAUDE_PROFILE.agent]: CLAUDE_PROFILE, [CODEX_PROFILE.agent]: CODEX_PROFILE } as const
 export type SupportedAgent = keyof typeof AGENT_PROFILES
 export const SUPPORTED_AGENTS: readonly SupportedAgent[] = Object.keys(AGENT_PROFILES) as SupportedAgent[]
+
+/** Request identity methods, independent of any Bot's configured or Running Agent. */
+export function sessionIdentificationMethods(): readonly AgentProfile['mcpSessionIdentification'][] {
+  return Object.values(AGENT_PROFILES).map(profile => profile.mcpSessionIdentification)
+}
 
 type Profiles = typeof AGENT_PROFILES
 export type AgentFolderSetting = Profiles[SupportedAgent]['agentFolder']['settingKey']

@@ -2,20 +2,18 @@
  * registry.ts — Persona-keyed MCP session registry and the per-session MCP
  * Server with its persona-scoped Slack tools.
  *
- * Session identity: an MCP session is identified by the working
- * directory its client reports through `roots/list`. That directory is
- * compared by real path (`resolveRealPath`) with the applied personas' working
- * directories and maps to exactly one persona (`matchPersonaByRootsPath`),
- * except that a session opened from the working directory of an old life
- * that may still be running is registered as no persona's session until
- * that wait ends: `decideSessionAdmission` asks the injected held-directory query
- * before it matches any persona, and refuses such a session (`held`). A
+ * Session identity: an initial persona header selects a validated configured
+ * key; without it, the first `roots/list` directory matches exactly one
+ * persona by real path (`matchPersonaByRootsPath`). A header uses the selected
+ * persona's configured working directory; roots use the client's directory.
+ * `decideSessionAdmission` refuses a directory held for an old life that may
+ * still be running (`held`), before roots matching or the common up check. A
  * session is admitted only while that persona is up (
  * `decideSessionAdmission`, with the up check injected), and a persona that
  * stops being up has its session dropped (`dropPersonaSession`). The
  * registry is keyed by persona key; a newer session for a persona replaces the
  * older one. A session sits in the pending map from its MCP init request until
- * its roots are matched, and its entry stub is promoted in place so the tool
+ * its identity is admitted, and its entry stub is promoted in place so the tool
  * handlers that closed over it read the persona key it is promoted under.
  *
  * Tool scope: every
@@ -81,8 +79,9 @@ import {
   type ReplySettings,
 } from './config.ts'
 import { channelDeliveryFor } from './delivery-decision.ts'
+import { MCP_PERSONA_HEADER } from './codex-launch-args.ts'
 import { chunkText, sanitizeFilename } from './lib.ts'
-import { renderPersonaRef } from './persona-identity.ts'
+import { PERSONA_KEY_RE, renderPersonaRef } from './persona-identity.ts'
 import { reactionsInForceOf } from './reactions-in-force.ts'
 import { describeSlackCallFailure, describeThrownValue, renderLogMessageText, slackPlatformReason } from './persona-connection-errors.ts'
 import { DM_OPEN_SCOPE, MISSING_SCOPE_ERROR } from './persona-destination.ts'
@@ -102,7 +101,7 @@ export const OWN_POST_UPLOAD_REFUSED = 'upload_refused'
 // ---------------------------------------------------------------------------
 
 export interface SessionEntry {
-  /** Real path of the session's roots working directory — the session identity */
+  /** Real directory: client roots, or the configured working directory for header identity. */
   cwd: string
   /** Key of the persona this session is matched to; empty on a pending stub until promotion */
   personaKey: string
@@ -125,7 +124,7 @@ export interface SessionEntry {
 
 /**
  * A session that has connected but not yet been matched to a persona.
- * Exists between the MCP init request and roots/list resolution.
+ * Exists between the MCP init request and identity admission.
  */
 export interface PendingSessionEntry {
   /** The MCP session ID — also the key in pendingSessionMap */
@@ -234,27 +233,33 @@ export interface SessionAdmissionOptions extends MatchPersonaOptions {
    */
   describeNotUp?: (key: string) => string
   /**
-   * The held-directory query: given the session's
-   * roots real path, the held directory and every held old instance id on
-   * it, or undefined when that path is not held (production: the session
+   * The held-directory query: given the identity's real directory (client
+   * roots or the header-selected persona's configured directory), the held
+   * directory and every held old instance id on it, or undefined when that
+   * path is not held (production: the session
    * manager's `oldLifeHeldDirectory`, which answers undefined before `main()`
-   * has installed the hold set). Asked before any persona is matched. A
+   * has installed the hold set). Asked before roots matching or the up check. A
    * query that throws counts as held (fail safe), with no id known. Absent:
    * nothing is held.
    */
-  heldDirectory?: (rootsRealPath: string) => SessionHeldDirectory | undefined
+  heldDirectory?: (realDirectory: string) => SessionHeldDirectory | undefined
 }
+
+/** A string call to decideSessionAdmission always means a roots path. */
+export type SessionAdmissionIdentity =
+  | { kind: 'roots'; rootsPath: string }
+  | { kind: 'header'; value: string }
 
 /** What `decideSessionAdmission` decided for a session. */
 export type SessionAdmission =
-  /** The roots working directory maps to an up persona: register the session under it. */
+  /** The identity maps to an up persona: register the session under it. */
   | { kind: 'admitted'; persona: Persona }
-  /** No persona (or more than one) matches the roots working directory. */
+  /** No unique persona matches the identity, including an invalid header. */
   | { kind: 'unmatched' }
   /** The matched persona is not up: refuse the session and keep any session already registered for it. */
   | { kind: 'not-up'; persona: ConfiguredPersona }
   /**
-   * The roots working directory is held for an old life that may still be
+   * The identity's working directory is held for an old life that may still be
    * running: refuse the session, whichever persona
    * names the directory; register it as no persona's.
    */
@@ -285,46 +290,47 @@ export function sessionHeldRefusalLine(directory: string, instanceIds: readonly 
   )
 }
 
+/** Only a validated unknown key may appear in this unmatched-header line. */
+export function sessionHeaderUnmatchedLine(rawValue: string): string {
+  const reason = PERSONA_KEY_RE.test(rawValue)
+    ? `key=${JSON.stringify(rawValue)} names no configured persona`
+    : 'is not a valid persona key'
+  return `[slack] Session refused: ${MCP_PERSONA_HEADER} ${reason} — not registered`
+}
+
 /**
- * Decide whether a session whose roots working directory is `rootsPath` may
- * register: "MCP sessions
- * still identify by the roots/list working directory, compared by real path,
- * which maps to exactly one persona, except that a session opened from the
- * working directory of an old life that may still be running (a retired
- * key's, or a live pre-persona row's or any other swept row's whose
- * start-sweep kill did not succeed) is registered as no persona's session
- * until that wait ends."
- *
- * First, before any persona is matched, the held-directory query
- * (`options.heldDirectory`) is asked with the roots real path
- * (`resolveRealPath`: a symlink resolves, and a missing directory compares by
- * its lexical path): a held directory answers `held`, whichever persona now
- * names it, up or not, and when none does, with one line naming the
- * directory and every held old instance id (`sessionHeldRefusalLine`). Then
- * the session is matched to one persona by real path
- * (`matchPersonaByRootsPath`) and admitted only when that persona is up.
- * A persona that is not up (broken or retrying) keeps its instance, but the
- * instance's session is refused until the persona is up; the refusal logs one
- * line through `options.log`, with no token and no diagnostic class label:
- *
- *   [slack] Session refused: persona "<name>" (key=<key>) is not up (<outcome>: <cause>) — not registered; its instance is kept and may register once the persona is up
- *
- * A missing working directory still matches its own persona (the lexical
- * fallback of `resolveRealPath`) and is refused here. Registers, removes and
- * closes nothing: the caller acts on the result.
+ * Select an identity without consulting the configured or Running Agent.
+ * Headers validate before lookup or echo, never fall back to roots, and use
+ * the selected persona's configured directory. Roots check holds before
+ * matching, preserving ambiguity and lexical fallback for missing paths.
+ * Both methods check holds before the same supported/up decision. Refusal
+ * logs leave existing sessions untouched; the caller registers or closes.
  */
 export function decideSessionAdmission(
-  rootsPath: string,
+  identity: SessionAdmissionIdentity | string,
   personas: readonly ConfiguredPersona[],
   options: SessionAdmissionOptions,
 ): SessionAdmission {
   const log = options.log ?? ((line: string) => console.error(line))
-  const held = heldDirectoryReading(rootsPath, options)
+  const source = typeof identity === 'string' ? { kind: 'roots' as const, rootsPath: identity } : identity
+  let persona: ConfiguredPersona | undefined
+  let directory: string
+  if (source.kind === 'header') {
+    persona = PERSONA_KEY_RE.test(source.value) ? personas.find(p => p.key === source.value) : undefined
+    if (!persona) {
+      log(sessionHeaderUnmatchedLine(source.value))
+      return { kind: 'unmatched' }
+    }
+    directory = persona.working_directory
+  } else {
+    directory = source.rootsPath
+  }
+  const held = heldDirectoryReading(directory, options)
   if (held !== undefined) {
     log(sessionHeldRefusalLine(held.directory, held.instanceIds, held.failure))
     return { kind: 'held', directory: held.directory, instanceIds: held.instanceIds }
   }
-  const persona = matchPersonaByRootsPath(rootsPath, personas, options)
+  if (source.kind === 'roots') persona = matchPersonaByRootsPath(source.rootsPath, personas, options)
   if (!persona) return { kind: 'unmatched' }
   if (isSupportedPersona(persona) && options.isPersonaUp(persona.key)) return { kind: 'admitted', persona }
   const why = options.describeNotUp ? ` (${options.describeNotUp(persona.key)})` : ''
@@ -336,19 +342,19 @@ export function decideSessionAdmission(
 }
 
 /**
- * The held-directory query's reading of `rootsPath`: asked
+ * The held-directory query's reading of `directory`: asked
  * with its real path; an answer naming at least one instance id is held
  * (its directory, or the real path when the answer names none); undefined,
  * an answer with no id, or no query is not held. A query that throws counts
  * as held, at the real path, with no id and `failure` set. Never throws.
  */
 function heldDirectoryReading(
-  rootsPath: string,
+  directory: string,
   options: SessionAdmissionOptions,
 ): { directory: string; instanceIds: readonly string[]; failure?: string } | undefined {
   const query = options.heldDirectory
   if (query === undefined) return undefined
-  const target = resolveRealPath(rootsPath, options.realpath)
+  const target = resolveRealPath(directory, options.realpath)
   let answer: SessionHeldDirectory | undefined
   try {
     answer = query(target)
@@ -357,8 +363,8 @@ function heldDirectoryReading(
   }
   const ids = Array.isArray(answer?.instanceIds) ? answer.instanceIds.filter((id) => typeof id === 'string' && id !== '') : []
   if (ids.length === 0) return undefined
-  const directory = typeof answer?.directory === 'string' && answer.directory !== '' ? answer.directory : target
-  return { directory, instanceIds: ids }
+  const heldDirectory = typeof answer?.directory === 'string' && answer.directory !== '' ? answer.directory : target
+  return { directory: heldDirectory, instanceIds: ids }
 }
 
 // ---------------------------------------------------------------------------
@@ -377,7 +383,7 @@ function heldDirectoryReading(
  *       from pendingSessionMap and removes the pending entry. When the pending
  *       entry carries a stub, the stub itself becomes the registered entry.
  *
- * `cwd` is the real path of the session's roots working directory. If a live
+ * `cwd` is the real roots path or header-selected configured directory. If a live
  * session already exists for the persona it is marked disconnected and
  * replaced.
  */

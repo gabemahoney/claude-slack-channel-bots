@@ -1,5 +1,6 @@
 import { expect, expectTypeOf, test } from 'bun:test'
-import { AGENT_ONLY_SETTINGS, AGENT_PROFILES, CLAUDE_PROFILE, CODEX_PROFILE, CODEX_EFFORT_LEVELS, EFFORT_LEVELS, MODEL_INVALID_REASON, ROW_AGENT_DIFFERENT, ROW_AGENT_MATCH, ROW_AGENT_UNREADABLE, SUPPORTED_AGENTS, agentProfileFor, agentProfileForRow, compareRowAgent, isSupportedAgent, sameRowAgentComparison, supportedRowAgentOf, type RowAgentComparison, type SupportedAgent } from '../src/agent-profiles.ts'
+import { AGENT_ONLY_SETTINGS, AGENT_PROFILES, CLAUDE_PROFILE, CODEX_PROFILE, CODEX_EFFORT_LEVELS, EFFORT_LEVELS, MODEL_INVALID_REASON, ROW_AGENT_DIFFERENT, ROW_AGENT_MATCH, ROW_AGENT_UNREADABLE, SUPPORTED_AGENTS, agentProfileFor, agentProfileForRow, compareRowAgent, isSupportedAgent, sameRowAgentComparison, sessionIdentificationMethods, supportedRowAgentOf, type RowAgentComparison, type SupportedAgent } from '../src/agent-profiles.ts'
+import { MCP_PERSONA_HEADER } from '../src/codex-launch-args.ts'
 import type { Persona, PersonaInput, RefusedPersona } from '../src/config.ts'
 import { BOT_TOKEN_PREFIX, assertNoLeak, fakeToken } from './test-helpers/credentials.ts'
 
@@ -21,6 +22,7 @@ test('registered Agents retain their launch identities and profile declarations'
     mcpUrlChangeStartsNewConversation: false,
     instructionChangesRequireFreshConversation: false,
     recoversOwnMcpSession: false,
+    mcpSessionIdentification: { kind: 'roots' },
     deliveryTranscript: { parseRecord: expect.any(Function), canRefresh: true },
     agentFolder: {
       settingKey: 'claude_config_dir', environmentKey: 'CLAUDE_CONFIG_DIR', defaultSubdir: '.claude',
@@ -41,6 +43,7 @@ test('registered Agents retain their launch identities and profile declarations'
     mcpUrlChangeStartsNewConversation: true,
     instructionChangesRequireFreshConversation: true,
     recoversOwnMcpSession: true,
+    mcpSessionIdentification: { kind: 'header', headerName: MCP_PERSONA_HEADER },
     deliveryTranscript: { parseRecord: expect.any(Function), canRefresh: false },
     agentFolder: {
       settingKey: 'codex_home', environmentKey: 'CODEX_HOME', defaultSubdir: '.codex',
@@ -65,6 +68,15 @@ test('registered Agents retain their launch identities and profile declarations'
     expect(isSupportedAgent(agent)).toBe(true)
   }
   for (const value of [undefined, null, 'unknown', 'Codex', 'CLAUDE', {}, 1]) expect(isSupportedAgent(value)).toBe(false)
+})
+
+test('session identification exposes every registered profile method without selecting an Agent', () => {
+  const methods = sessionIdentificationMethods()
+  expect(methods).toEqual([
+    { kind: 'roots' },
+    { kind: 'header', headerName: MCP_PERSONA_HEADER },
+  ])
+  expect(methods).toEqual(Object.values(AGENT_PROFILES).map(profile => profile.mcpSessionIdentification))
 })
 
 test('input and resolved types retain Agent-specific folders and efforts; refused fields stay unknown', () => {

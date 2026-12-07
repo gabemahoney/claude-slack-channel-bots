@@ -85,6 +85,10 @@
 #   absence reconciliation, while a never-joined preference also survives.
 # - Identity replacement resets copied choices, explicitly retains a reviewed
 #   hybrid choice with a fresh stamp, and retires every previous join.
+# - After all delivery drains: header admission without roots/SSE, immutable
+#   initial identity, checked unknown/invalid refusals and unknown-session 404.
+#   Refused probes first prove both original roots sessions remain usable;
+#   only then does an accepted header deliberately replace alpha's session.
 # - Closing: exact accepted/received sets and own-session receipts across
 #   compaction, original content/fixed parts for every item, one ACK per handled
 #   envelope; `stop --stop-bots`; the port
@@ -157,7 +161,7 @@ DELIVERY_MAX_WAIT_S=1800
 for tool in bun tmux agent-director jq sha256sum realpath python3 cmp; do
     command -v "${tool}" > /dev/null 2>&1 || fail "${tool} not on PATH (base image prerequisite)"
 done
-for fixture in slack-stub-server.ts stub-claude.sh stub-mcp-session.ts fmk-texts.ts; do
+for fixture in slack-stub-server.ts stub-claude.sh stub-mcp-session.ts fmk-texts.ts header-session-admission.ts; do
     [[ -f "${FIXTURES}/${fixture}" ]] || fail "fixture ${FIXTURES}/${fixture} missing"
 done
 
@@ -788,6 +792,17 @@ check_thread_persistence() {
 declare -A MATRIX_ROOTS=() LEAVE_CHANNELS=() LEAVE_ROOTS=() LEAVE_ENVELOPES=()
 CAPTURED="${SCENARIO_ROOT}/captured-results"
 mkdir -p "${CAPTURED}"
+
+# New probe artifacts also receive the token scan on a failed leg, before the
+# existing trap removes scratch. Diagnostics never print a captured payload.
+header_admission_leak_check() {
+    local file files=()
+    for file in "${CAPTURED}"/header-* "${SLACK_STATE_DIR}"/server.log*; do
+        [[ ! -f "${file}" ]] || files+=("${file}")
+    done
+    (( ${#files[@]} == 0 )) || [[ "$(count_token_like "${files[@]}")" == 0 ]]
+}
+on_before_cleanup header_admission_leak_check
 
 ack_control() {
     [[ -n "$1" ]] || fail 'control returned no envelope'
@@ -2572,6 +2587,23 @@ for dir in "${ALPHA_DIR}" "${BRAVO_DIR}"; do
     wait_queue_drained "${dir}" "closing: ${dir}"
     wait_until "${EVENT_WAIT_S}" "closing: unsaved joins" thread_joins_saved "${dir}"
 done
+# Preserve all ordinary workload/receipt proofs above. This bounded final leg
+# uses the same real server and current roots-session IDs. Its tool checks are
+# validation-only: no channel assignment, Slack request or queue acceptance.
+stub_session_sessions "${ALPHA_DIR}" > "${CAPTURED}/header-alpha-sessions.jsonl"
+stub_session_sessions "${BRAVO_DIR}" > "${CAPTURED}/header-bravo-sessions.jsonl"
+if ! timeout --signal=KILL 45s bun "${FIXTURES}/header-session-admission.ts" \
+    "${SCENARIO_ROOT}" "http://127.0.0.1:${SCENARIO_PORT}/mcp" "${SLACK_STATE_DIR}/server.log" \
+    "${ALPHA_KEY}" "${ALPHA}" "${ALPHA_DIR}" "${CAPTURED}/header-alpha-sessions.jsonl" \
+    "${BRAVO_KEY}" "${BRAVO}" "${BRAVO_DIR}" "${CAPTURED}/header-bravo-sessions.jsonl" \
+    "${CAPTURED}/header-session-admission.json" > "${CAPTURED}/header-session-admission.log" 2>&1; then
+    header_admission_leak_check || fail 'header admission: token-like output'
+    # The fixture emits only fixed-stage diagnostics, never raw HTTP errors.
+    cat "${CAPTURED}/header-session-admission.log" >&2
+    fail 'header admission: final HTTP leg failed'
+fi
+header_admission_leak_check || fail 'header admission: token-like output'
+cat "${CAPTURED}/header-session-admission.log"
 stop_server --stop-bots
 port_closed "${SCENARIO_PORT}" || fail 'closing: server port remains open'
 stop_tracked_pid "${STUB_PID}" 10 'Slack stub did not stop'

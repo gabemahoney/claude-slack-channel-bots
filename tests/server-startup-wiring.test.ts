@@ -5269,6 +5269,14 @@ describe('main() binds what a hold refuses: the held-directory query into the MC
 // ---------------------------------------------------------------------------
 
 describe('server.ts refuses service to a persona that is not up', () => {
+  /** Parse declarations with object-shaped return types without confusing type braces with the body. */
+  function sessionFunction(name: string): ts.FunctionDeclaration {
+    const tree = ts.createSourceFile('session.ts', serverFunction(name), ts.ScriptTarget.Latest, true)
+    const declaration = tree.statements[0]!
+    expect(ts.isFunctionDeclaration(declaration)).toBe(true)
+    return declaration as ts.FunctionDeclaration
+  }
+
   /** [start, end) of the body of `async function <name>(…)`. */
   function asyncFunctionBody(name: string): [number, number] {
     const decl = SERVER_CODE.search(new RegExp(`\\basync\\s+function\\s+${name}\\s*\\(`))
@@ -5323,7 +5331,7 @@ describe('server.ts refuses service to a persona that is not up', () => {
     expect(onlyCallOf('createPersonaRouting')).toBeGreaterThan(onlyCallOf('createPersonaUpPredicate'))
   })
 
-  test('handleInitialized decides admission over the roots path and the loaded personas, with the controller\'s not-up description, and no longer matches personas itself', () => {
+  test('handleInitialized decides admission over the chosen identity and loaded personas, with the real up/held predicates and not-up description', () => {
     const [start, end] = asyncFunctionBody('handleInitialized')
     const at = onlyCallOf('decideSessionAdmission')
     expect(at > start && at < end).toBe(true)
@@ -5331,9 +5339,12 @@ describe('server.ts refuses service to a persona that is not up', () => {
 
     const args = onlyCallArgs('decideSessionAdmission')
     expect(args).toHaveLength(3)
-    expect(args[0]).toBe('rootsPath')
+    expect(args[0]).toBe('identity')
     expect(args[1]).toBe(`${loadedConfigName(SERVER_CODE)}?.personas ?? []`)
     const props = objectProperties(args[2]!)
+    expect([...props.keys()].sort()).toEqual(['describeNotUp', 'heldDirectory', 'isPersonaUp', 'log'])
+    expect(props.get('isPersonaUp')).toBe('isPersonaUp')
+    expect(props.get('heldDirectory')).toBe('oldLifeHeldDirectory')
     expect(props.get('describeNotUp')).toBe('describePersonaNotUpByKey')
     expect(props.get('log')).toMatch(/^\((\w+)\) => console\.error\(\1\)$/)
     const describe = SERVER_CODE.search(/\bfunction\s+describePersonaNotUpByKey\s*\(/)
@@ -5341,6 +5352,107 @@ describe('server.ts refuses service to a persona that is not up', () => {
     const [, paramsEnd] = balancedAfter(SERVER_CODE, describe, '(', ')')
     const body = SERVER_CODE.slice(...balancedAfter(SERVER_CODE, paramsEnd + 1, '{', '}')).trim()
     expect(body).toMatch(/^return describePersonaNotUp\(bringUps\?\.state\((\w+)\)\)$/)
+  })
+
+  test('fetch routes every existing session ID before capturing identity, and unknown IDs return the exact 404 without creating a session', async () => {
+    const tree = ts.createSourceFile('server.ts', SERVER_CODE, ts.ScriptTarget.Latest, true)
+    const callbacks: ts.MethodDeclaration[] = []
+    const visit = (node: ts.Node): void => {
+      if (ts.isCallExpression(node) && node.expression.getText(tree) === 'Bun.serve') {
+        const options = node.arguments[0]!
+        expect(ts.isObjectLiteralExpression(options)).toBe(true)
+        for (const member of (options as ts.ObjectLiteralExpression).properties) {
+          if (ts.isMethodDeclaration(member) && member.name.getText(tree) === 'fetch') callbacks.push(member)
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(tree)
+    expect(callbacks).toHaveLength(1)
+    const body = callbacks[0]!.body!.getText(tree)
+    expect(body).toContain("const mcpSessionId = req.headers.get('mcp-session-id')")
+    const routeAt = body.indexOf('if (mcpSessionId)')
+    expect(routeAt).toBeGreaterThan(-1)
+    const [routeStart, routeEnd] = balancedAfter(body, routeAt, '{', '}')
+    const route = body.slice(routeStart, routeEnd)
+    expect(splitTopLevel(onlyCallArguments(route, 'resolveTransportForRequest'))).toEqual(['req'])
+    expect(route).toContain('const entry = resolveTransportForRequest(req)')
+    const unknownAt = route.indexOf('if (entry === undefined)')
+    expect(unknownAt).toBeGreaterThan(-1)
+    const unknown = route.slice(...balancedAfter(route, unknownAt, '{', '}'))
+    // Execute only the response expression, never main/the HTTP callback.
+    const response = expression<() => Response>(`() => { ${unknown} }`, {})()
+    expect(response.status).toBe(404)
+    expect(response.headers.get('content-type')).toBe('application/json')
+    expect(await response.json()).toEqual({ jsonrpc: '2.0', error: { code: -32001, message: 'Session not found' }, id: null })
+    expect(route.trim()).toEndWith('return (entry as NonNullable<typeof entry>).transport.handleRequest(req)')
+    expect(route).not.toMatch(/captureMcpPersonaHeader|initPendingSession|registerSession/)
+    const tail = body.slice(routeEnd + 1, -1).trim()
+    expect(tail.replace(/\s+/g, ' ')).toBe('const personaHeader = captureMcpPersonaHeader(req) const { transport } = initPendingSession(personaHeader) return transport.handleRequest(req)')
+    // The text matcher includes the one declaration, as well as this one call.
+    expect(callsOf('captureMcpPersonaHeader')).toHaveLength(2)
+    expect(callsOf('initPendingSession')).toHaveLength(2)
+  })
+
+  test('the initial observation reaches only the SDK oninitialized callback unchanged; capture never reads the MCP body', () => {
+    const init = sessionFunction('initPendingSession')
+    expect(init.parameters.map(p => p.getText())).toEqual(['personaHeader: string | null'])
+    const code = init.body!.getText()
+    expect(splitTopLevel(onlyCallArguments(code, 'createSessionServer'))).toEqual(['entryStub', 'sessionToolDeps'])
+    expect(splitTopLevel(onlyCallArguments(code, 'createPendingSession'))).toEqual(['pendingId', 'transport', 'server', 'entryStub'])
+    const callbackAt = code.indexOf('server.oninitialized = () =>')
+    expect(callbackAt).toBeGreaterThan(-1)
+    const callback = code.slice(...balancedAfter(code, callbackAt, '{', '}'))
+    expect(splitTopLevel(onlyCallArguments(callback, 'handleInitialized'))).toEqual(['pendingId', 'server', 'personaHeader', 'startingLives'])
+    expect(callsOf('handleInitialized')).toHaveLength(2)
+    expect(code).toContain('entryStub.server = server')
+    expect(code).toContain('entryStub.transport = transport')
+    expect(code.indexOf('server.connect(transport)')).toBeGreaterThan(callbackAt)
+    const transportOptions = objectProperties(onlyCallArguments(code, 'WebStandardStreamableHTTPServerTransport'))
+    expect(transportOptions.get('onsessioninitialized')).toBe('(_mcpSessionId) => { }')
+    expect(code).not.toMatch(/personaHeader\s*=|captureMcpPersonaHeader\s*\(|\.headers\b/)
+    const capture = sessionFunction('captureMcpPersonaHeader').body!.getText()
+    expect(capture).not.toMatch(/\.(?:json|text|arrayBuffer|formData|clone)\s*\(|\.body\b|initialize|registerSession|createPendingSession/)
+  })
+
+  test('only absent-header identity waits for SSE and decodes the first roots result; header identity goes straight to common admission', () => {
+    const code = sessionFunction('handleInitialized').body!.getText()
+    expect(splitTopLevel(onlyCallArguments(code, 'choosePendingSessionIdentity'))).toEqual(['personaHeader'])
+    expect(code).toContain('const choice = choosePendingSessionIdentity(personaHeader)')
+    const branchAt = code.indexOf("if (choice.kind === 'header')")
+    expect(branchAt).toBeGreaterThan(code.indexOf('choosePendingSessionIdentity(personaHeader)'))
+    const [headerStart, headerEnd] = balancedAfter(code, branchAt, '{', '}')
+    expect(code.slice(headerStart, headerEnd).trim()).toBe('identity = choice')
+    expect(code.slice(headerEnd + 1)).toMatch(/^\s*else\s*\{/)
+    const [rootsStart, rootsEnd] = balancedAfter(code, headerEnd + 1, '{', '}')
+    const roots = code.slice(rootsStart, rootsEnd)
+    expect(splitTopLevel(onlyCallArguments(roots, 'waitForSseStream'))).toEqual(['pendingEntry.transport'])
+    expect(splitTopLevel(onlyCallArguments(roots, 'server.listRoots'))).toEqual([])
+    expect(roots.indexOf('await waitForSseStream')).toBeLessThan(roots.indexOf('await server.listRoots'))
+    expect(roots).toContain('const rawCwd = fileURLToPath(roots[0].uri)')
+    expect(roots).toContain('const rootsPath = resolve(expandTilde(rawCwd))')
+    expect(roots.trim()).toEndWith("identity = { kind: 'roots', rootsPath }")
+    expect(code.slice(0, branchAt) + code.slice(rootsEnd + 1)).not.toMatch(/waitForSseStream|listRoots|getClientCapabilities|runningAgent|setRunningAgent/i)
+    expect(code.slice(rootsEnd + 1).trim()).toStartWith('const admission = decideSessionAdmission(identity,')
+  })
+
+  test('only unmatched roots log the legacy unmatched line, while admitted identities share configured-cwd promotion and episode/MCP mapping', () => {
+    const code = sessionFunction('handleInitialized').body!.getText()
+    const unmatchedAt = code.indexOf("if (admission.kind === 'unmatched' && identity.kind === 'roots')")
+    expect(unmatchedAt).toBeGreaterThan(-1)
+    const [unmatchedStart, unmatchedEnd] = balancedAfter(code, unmatchedAt, '{', '}')
+    const unmatched = code.slice(unmatchedStart, unmatchedEnd)
+    expect(unmatched).toContain('resolveRealPath(identity.rootsPath)')
+    expect(unmatched).toContain('— no matching persona')
+    expect(code.slice(0, unmatchedAt) + code.slice(unmatchedEnd + 1)).not.toMatch(/no matching persona|sessionHeaderUnmatchedLine/)
+    expect(code).toContain("const realCwd = resolveRealPath(identity.kind === 'header' ? persona.working_directory : identity.rootsPath)")
+    expect(splitTopLevel(onlyCallArguments(code, 'registerSession'))).toEqual(['realCwd', 'persona.key', 'pendingId', 'undefined', 'incarnation'])
+    expect(splitTopLevel(onlyCallArguments(code, 'forgetNotConnectedEpisode'))).toEqual(['persona.key'])
+    expect(splitTopLevel(onlyCallArguments(code, 'registerMcpSessionId'))).toEqual(['pendingId', 'persona.key'])
+    expect(code.indexOf('registerSession(')).toBeLessThan(code.indexOf('forgetNotConnectedEpisode('))
+    expect(code.indexOf('forgetNotConnectedEpisode(')).toBeLessThan(code.indexOf('registerMcpSessionId('))
+    expect(code).toContain('const existingSession = getSessionByPersona(persona.key)')
+    expect(code.indexOf('if (existingSession)')).toBeGreaterThan(code.indexOf('registerMcpSessionId('))
   })
 
   /** The top-level arguments of every `closePendingSession(…)` call in `code`, in order. */
@@ -5450,18 +5562,34 @@ describe('server.ts refuses service to a persona that is not up', () => {
     expect(block.trim()).toMatch(/\breturn\s*;?$/)
   })
 
-  test('a roots result from an obsolete or retiring life closes before registration and carries the matched incarnation only after the guard', () => {
+  test('every identity retains its pre-handshake incarnation and same pending entry, and an obsolete or retiring life closes before registration', () => {
     const [start, end] = asyncFunctionBody('handleInitialized')
     const code = SERVER_CODE.slice(start, end)
-    const snapshot = code.indexOf('const startingLives = new Map')
+    const init = sessionFunction('initPendingSession').body!.getText()
+    const snapshot = init.indexOf('const startingLives = new Map')
+    expect(snapshot).toBeGreaterThanOrEqual(0)
+    expect(init).toMatch(/new Map\(\(personaConfig\?\.personas \?\? \[\]\)\.map\(persona =>\s*\[persona.key, channelDeliveryStore\?\.authority.incarnation\(persona.key\)\]\)\)/)
+    expect(snapshot).toBeLessThan(init.indexOf('new WebStandardStreamableHTTPServerTransport'))
+    expect(snapshot).toBeLessThan(init.indexOf('server.connect(transport)'))
+    expect(init.slice(0, snapshot)).not.toMatch(/\bawait\b/)
+    expect(init).not.toMatch(/startingLives\.(?:set|delete|clear)\s*\(/)
+    expect(splitTopLevel(onlyCallArguments(init, 'handleInitialized'))).toEqual(['pendingId', 'server', 'personaHeader', 'startingLives'])
+    expect(sessionFunction('handleInitialized').parameters[3]!.getText()).toBe('startingLives: ReadonlyMap<string, string | undefined>')
     const roots = code.indexOf('await server.listRoots')
+    const samePending = code.indexOf('if (getPendingSession(pendingId) !== pendingEntry) return')
+    expect(code.indexOf('const pendingEntry = getPendingSession(pendingId)')).toBeLessThan(roots)
+    expect(code).toContain('const incarnation = channelDeliveryStore?.authority.incarnation(persona.key)')
     const guard = code.indexOf('if (!incarnation || startingLives.get(persona.key) !== incarnation || channelDeliveryStore?.isRetiring(persona.key))')
-    expect(snapshot).toBeGreaterThanOrEqual(0); expect(snapshot).toBeLessThan(roots)
+    expect(samePending).toBeGreaterThan(roots)
+    expect(guard).toBeGreaterThan(samePending)
     expect(guard).toBeGreaterThan(roots)
-    const block = code.slice(...balancedAfter(code, guard, '{', '}'))
+    const [guardStart, guardEnd] = balancedAfter(code, guard, '{', '}')
+    const block = code.slice(guardStart, guardEnd)
     expect(closeCallsIn(block)).toEqual([['pendingId', 'pendingEntry.transport', 'pendingSessionCloseDeps']])
     expect(block.trim()).toMatch(/\breturn\s*;?$/)
     expect(code.indexOf('registerSession(realCwd, persona.key, pendingId, undefined, incarnation)')).toBeGreaterThan(guard)
+    const promotion = code.slice(samePending, guard) + code.slice(guardEnd + 1, code.indexOf('registerMcpSessionId('))
+    expect(promotion).not.toMatch(/\bawait\b|\bstartingLives\s*=/)
   })
 
   test('handleInitialized has no other close path: exactly the five closePendingSession calls, and no direct pending remove, keep-alive stop or transport close', () => {

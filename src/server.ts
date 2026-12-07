@@ -306,7 +306,7 @@ import {
 import { getClient, closeClient } from './agent-director-client.ts'
 import { runJsonlPersistenceSafeguard, runPersonaStorageCheck } from './jsonl-persistence-check.ts'
 import { removeLegacyReplyHooks } from './legacy-reply-hook-cleanup.ts'
-import { agentProfileFor } from './agent-profiles.ts'
+import { agentProfileFor, sessionIdentificationMethods } from './agent-profiles.ts'
 import { forgetPersonaPrompts, startPermissionPoller, stopPermissionPoller, hasNativePromptWarning } from './permission-poller.ts'
 import {
   initRestart,
@@ -379,6 +379,7 @@ import {
   type ClosePendingSessionDeps,
   type SessionToolDeps,
   type SessionEntry,
+  type SessionAdmissionIdentity,
 } from './registry.ts'
 import { buildPersonaClientOrExit, runAgentDirectorStartupGate, createDeliveryClientFactory } from './agent-director-startup.ts'
 import { disposeAdVersionRecheck, installAdVersionRecheck, onAdVersionChanged } from './ad-version-gate.ts'
@@ -967,11 +968,30 @@ async function dropPersonaSessionAndKeepAlive(key: string): Promise<boolean> {
   return dropPersonaSession(key)
 }
 
-function initPendingSession(): { pendingId: string; transport: WebStandardStreamableHTTPServerTransport } {
+/** Capture only the initial request's normalized header, without consuming its body. */
+export function captureMcpPersonaHeader(input: Request | Headers): string | null {
+  const headers = input instanceof Request ? input.headers : input
+  for (const method of sessionIdentificationMethods()) {
+    if (method.kind !== 'header') continue
+    const value = headers.get(method.headerName)
+    if (value !== null) return value
+  }
+  return null
+}
+
+/** Presence selects header identity even when its value will fail admission. */
+export function choosePendingSessionIdentity(header: string | null): { kind: 'roots' } | Extract<SessionAdmissionIdentity, { kind: 'header' }> {
+  return header === null ? { kind: 'roots' } : { kind: 'header', value: header }
+}
+
+function initPendingSession(personaHeader: string | null): { pendingId: string; transport: WebStandardStreamableHTTPServerTransport } {
   const pendingId = crypto.randomUUID()
+  // Bind the pending connection to the lives present before the SDK handshake.
+  const startingLives = new Map((personaConfig?.personas ?? []).map(persona =>
+    [persona.key, channelDeliveryStore?.authority.incarnation(persona.key)]))
 
   // Stub entry the session's tool handlers close over. Its persona key stays
-  // empty (tools refuse) until roots matching promotes this same object in
+  // empty (tools refuse) until identity admission promotes this same object in
   // place with the persona key and the real-path cwd.
   const entryStub: SessionEntry = {
     cwd: '',
@@ -985,7 +1005,7 @@ function initPendingSession(): { pendingId: string; transport: WebStandardStream
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: () => pendingId,
     onsessioninitialized: (_mcpSessionId) => {
-      // Transport-level init. Roots resolution happens via server.oninitialized.
+      // Transport-level init. Identity admission happens via server.oninitialized.
     },
     onsessionclosed: (mcpSessionId) => {
       stopSseKeepAlive(transport)
@@ -1008,14 +1028,14 @@ function initPendingSession(): { pendingId: string; transport: WebStandardStream
   const server = createSessionServer(entryStub, sessionToolDeps)
   entryStub.server = server
 
-  // Set roots handler — fires after MCP initialized notification
+  // Admit only after the SDK accepts initialization and its initialized notification.
   server.oninitialized = () => {
     const caps = server.getClientCapabilities()
     const clientInfo = server.getClientVersion?.() ?? (server as any)._clientVersion
     console.error(`[slack] Session "${pendingId}" initialized`)
     console.error(`[slack]   Client: ${JSON.stringify(clientInfo)}`)
     console.error(`[slack]   Capabilities: ${JSON.stringify(caps)}`)
-    handleInitialized(pendingId, server).catch((err) => {
+    handleInitialized(pendingId, server, personaHeader, startingLives).catch((err) => {
       console.error(`[slack] Error in roots handler for session "${pendingId}":`, err)
     })
   }
@@ -1034,11 +1054,11 @@ function initPendingSession(): { pendingId: string; transport: WebStandardStream
 }
 
 // ---------------------------------------------------------------------------
-// Roots-based session identification
+// Request-driven session identification
 //
-// Called after the MCP initialized notification. Calls roots/list on the
-// client and matches the first root's directory, by real path, to exactly one
-// applied persona, admitting it only while that persona is up
+// Called after the MCP initialized notification. A captured header selects
+// a configured persona key; only its absence waits for SSE and roots/list.
+// Both methods admit a matched persona only while that persona is up
 // (`decideSessionAdmission`), and never while that directory is held
 // for an old life that may still be running. On admission: promotes the pending session to
 // registered under the persona key. On no match, a held directory, a persona
@@ -1076,58 +1096,59 @@ const pendingSessionCloseDeps: ClosePendingSessionDeps<WebStandardStreamableHTTP
 async function handleInitialized(
   pendingId: string,
   server: import('@modelcontextprotocol/sdk/server/index.js').Server,
+  personaHeader: string | null,
+  startingLives: ReadonlyMap<string, string | undefined>,
 ): Promise<void> {
-  const startingLives = new Map((personaConfig?.personas ?? []).map(persona =>
-    [persona.key, channelDeliveryStore?.authority.incarnation(persona.key)]))
-  // Get the pending session's transport so we can wait for SSE stream
+  // Keep the exact pending entry across any roots awaits and check it before promotion.
   const pendingEntry = getPendingSession(pendingId)
   if (!pendingEntry) {
     console.error(`[slack] Pending session "${pendingId}" disappeared before roots resolution`)
     return
   }
 
-  // Wait for the client to open the GET SSE stream before sending roots/list.
-  // Without this, the transport silently drops the request (no delivery channel).
-  const sseReady = await waitForSseStream(pendingEntry.transport)
-  if (!sseReady) {
-    console.error(`[slack] Timed out waiting for SSE stream from session "${pendingId}" — disconnecting`)
-    await closePendingSession(pendingId, pendingEntry.transport, pendingSessionCloseDeps)
-    return
+  const choice = choosePendingSessionIdentity(personaHeader)
+  let identity: SessionAdmissionIdentity
+  if (choice.kind === 'header') {
+    identity = choice
+  } else {
+    // Roots require a GET SSE stream; header identity requires neither.
+    const sseReady = await waitForSseStream(pendingEntry.transport)
+    if (!sseReady) {
+      console.error(`[slack] Timed out waiting for SSE stream from session "${pendingId}" — disconnecting`)
+      await closePendingSession(pendingId, pendingEntry.transport, pendingSessionCloseDeps)
+      return
+    }
+
+    let roots: { uri: string }[]
+
+    try {
+      const result = await server.listRoots()
+      roots = result.roots
+    } catch (err) {
+      console.error(`[slack] roots/list failed for pending session "${pendingId}":`, err)
+      const pending = getPendingSession(pendingId)
+      if (pending) await closePendingSession(pendingId, pending.transport, pendingSessionCloseDeps)
+      return
+    }
+
+    if (!roots.length) {
+      console.error(`[slack] Pending session "${pendingId}" reported no roots — disconnecting`)
+      const pending = getPendingSession(pendingId)
+      if (pending) await closePendingSession(pendingId, pending.transport, pendingSessionCloseDeps)
+      return
+    }
+
+    // fileURLToPath decodes the first root, retaining the existing tilde/path rules.
+    const rawCwd = fileURLToPath(roots[0].uri)
+    const rootsPath = resolve(expandTilde(rawCwd))
+    identity = { kind: 'roots', rootsPath }
   }
 
-  let roots: { uri: string }[]
-
-  try {
-    const result = await server.listRoots()
-    roots = result.roots
-  } catch (err) {
-    console.error(`[slack] roots/list failed for pending session "${pendingId}":`, err)
-    const pending = getPendingSession(pendingId)
-    if (pending) await closePendingSession(pendingId, pending.transport, pendingSessionCloseDeps)
-    return
-  }
-
-  if (!roots.length) {
-    console.error(`[slack] Pending session "${pendingId}" reported no roots — disconnecting`)
-    const pending = getPendingSession(pendingId)
-    if (pending) await closePendingSession(pendingId, pending.transport, pendingSessionCloseDeps)
-    return
-  }
-
-  // Extract filesystem path from file:// URI (use first root as CWD).
-  // fileURLToPath handles percent-encoded characters and the triple-slash convention.
-  const rawCwd = fileURLToPath(roots[0].uri)
-  const rootsPath = resolve(expandTilde(rawCwd))
-  const realCwd = resolveRealPath(rootsPath)
-
-  // match by real path, then admit only an up persona.
-  // before any persona is matched, a session opened
-  // from a directory held for an old life is refused, whichever persona
-  // names it, with the one line the admission logs; the hold set is read at
-  // call time, so before main() installs it nothing is held.
+  // Both identities share the held-directory and supported/up decision.
+  // The hold set is read at call time; before main() installs it nothing is held.
   // A refused session is disconnected like an unmatched one; the persona's
   // registered session, if any, is left as it is.
-  const admission = decideSessionAdmission(rootsPath, personaConfig?.personas ?? [], {
+  const admission = decideSessionAdmission(identity, personaConfig?.personas ?? [], {
     isPersonaUp,
     describeNotUp: describePersonaNotUpByKey,
     log: (line) => console.error(line),
@@ -1135,7 +1156,8 @@ async function handleInitialized(
   })
 
   if (admission.kind !== 'admitted') {
-    if (admission.kind === 'unmatched') {
+    if (admission.kind === 'unmatched' && identity.kind === 'roots') {
+      const realCwd = resolveRealPath(identity.rootsPath)
       console.error(`[slack] Session connected with CWD "${realCwd}" — no matching persona`)
     }
     const pending = getPendingSession(pendingId)
@@ -1144,11 +1166,14 @@ async function handleInitialized(
   }
 
   const { persona } = admission
+  if (getPendingSession(pendingId) !== pendingEntry) return
   const incarnation = channelDeliveryStore?.authority.incarnation(persona.key)
   if (!incarnation || startingLives.get(persona.key) !== incarnation || channelDeliveryStore?.isRetiring(persona.key)) {
     await closePendingSession(pendingId, pendingEntry.transport, pendingSessionCloseDeps)
     return
   }
+  // Header identity records the configured directory, never an observed client cwd.
+  const realCwd = resolveRealPath(identity.kind === 'header' ? persona.working_directory : identity.rootsPath)
   const ref = renderPersonaRef(persona.name, persona.key)
   const existingSession = getSessionByPersona(persona.key)
 
@@ -4455,8 +4480,9 @@ export async function main(): Promise<void> {
       }
 
       // --- Init request: no Mcp-Session-Id ---
-      // Create a pending session; persona matched after roots/list in handleInitialized()
-      const { transport } = initPendingSession()
+      // Capture once; the SDK alone decides whether this request initializes a session.
+      const personaHeader = captureMcpPersonaHeader(req)
+      const { transport } = initPendingSession(personaHeader)
       return transport.handleRequest(req)
     },
   })

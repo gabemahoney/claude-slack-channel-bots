@@ -1,9 +1,9 @@
-import { supportedPersonaFor } from './test-helpers/persona-config.ts'
+import { refusePersona, supportedPersonaFor } from './test-helpers/persona-config.ts'
 import { _assignFixture, fixtureThreadHybridSince, makeSharedAuthority } from './test-helpers/shared-channels.ts'
 import { createChannelDeliveryStore } from '../src/channel-delivery.ts'
 import { longLivedWebClientOptions } from '../src/persona-slack-clients.ts'
 import { durableWriteFileSync, DurableWriteUnsyncedError } from '../src/atomic-write.ts'
-import { CHANNEL_TARGET_STATE_UNRESOLVED, closePendingSession, decideSessionAdmission, dropPersonaSession, sessionHeldRefusalLine, type SessionAdmission, type SessionAdmissionOptions, registerSession, unregisterSession, unregisterByMcpSessionId, getSessionByPersona, registerMcpSessionId, resolveTransportForRequest, createPendingSession, getPendingSession, removePendingSession, getAllPendingSessions, createSessionServer, matchPersonaByRootsPath, checkPersonaTarget, FUNGIBLE_TARGET_REFUSAL, STRICT_TARGET_REFUSAL, THREAD_HYBRID_GLOSS, SET_CHANNEL_DELIVERY_DESCRIPTION, SET_CHANNEL_DELIVERY_DELIVERY_DESCRIPTION, isSlackHostedFileUrl, MCP_INSTRUCTIONS, MCP_INSTRUCTIONS_MAX_CHARS, FETCH_MESSAGES_DESCRIPTION, FETCH_MESSAGES_CURSOR_DESCRIPTION, fetchMessagesCursorRefusal, SET_CHANNEL_DELIVERY_TOOL, slackRefusalToolErrorText, replyPartialFailureText, OWN_POST_UPLOAD_REFUSED, type PersonaTargetAction, type PersonaTargetCheck, _resetRegistry, type ReactClaimContext, type SessionEntry, type SessionToolDeps } from '../src/registry.ts'
+import { CHANNEL_TARGET_STATE_UNRESOLVED, closePendingSession, decideSessionAdmission, dropPersonaSession, sessionHeldRefusalLine, sessionHeaderUnmatchedLine, type SessionAdmission, type SessionAdmissionIdentity, type SessionAdmissionOptions, registerSession, unregisterSession, unregisterByMcpSessionId, getSessionByPersona, registerMcpSessionId, resolveTransportForRequest, createPendingSession, getPendingSession, removePendingSession, getAllPendingSessions, createSessionServer, matchPersonaByRootsPath, checkPersonaTarget, FUNGIBLE_TARGET_REFUSAL, STRICT_TARGET_REFUSAL, THREAD_HYBRID_GLOSS, SET_CHANNEL_DELIVERY_DESCRIPTION, SET_CHANNEL_DELIVERY_DELIVERY_DESCRIPTION, isSlackHostedFileUrl, MCP_INSTRUCTIONS, MCP_INSTRUCTIONS_MAX_CHARS, FETCH_MESSAGES_DESCRIPTION, FETCH_MESSAGES_CURSOR_DESCRIPTION, fetchMessagesCursorRefusal, SET_CHANNEL_DELIVERY_TOOL, slackRefusalToolErrorText, replyPartialFailureText, OWN_POST_UPLOAD_REFUSED, type PersonaTargetAction, type PersonaTargetCheck, _resetRegistry, type ReactClaimContext, type SessionEntry, type SessionToolDeps } from '../src/registry.ts'
 /**
  * registry.test.ts — Persona-keyed MCP session registry, not-up session
  * admission and drop, and persona-scoped Slack tools (
@@ -57,13 +57,14 @@ import {
   MCP_SERVER_NAME,
   type ChannelEntry,
   type ChannelMode,
+  type ConfiguredPersona,
   type Persona,
   type PersonaReaction,
   type ReplySettings,
 } from '../src/config.ts'
 import { _resetReactionsInForce, recordReactionsInForce } from '../src/reactions-in-force.ts'
 import { assertSendable } from '../src/lib.ts'
-import { personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
+import { PERSONA_KEY_MAX_LENGTH, personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
 import { describeThrownValue } from '../src/persona-connection-errors.ts'
 import {
   createOldLifeHoldSet,
@@ -124,6 +125,7 @@ import {
 } from './test-helpers/slack-stub.ts'
 import { makeConnectionHarness, type ConnectionHarness } from './test-helpers/persona-connection-harness.ts'
 import {
+  APP_TOKEN_PREFIX,
   BOT_TOKEN_PREFIX,
   LEAK_SENTINEL,
   REDACTED_SENTINEL_TAIL,
@@ -845,7 +847,7 @@ describe('not-up personas: MCP session admission and drop', () => {
     return entry
   }
 
-  function refusedLine(p: Persona, why: string): string {
+  function refusedLine(p: ConfiguredPersona, why: string): string {
     return `[slack] Session refused: persona ${renderPersonaRef(p.name, p.key)} is not up (${why}) — not registered; its instance is kept and may register once the persona is up`
   }
 
@@ -1010,6 +1012,123 @@ describe('not-up personas: MCP session admission and drop', () => {
     expect((b.transport as any).closeCalls).toBe(0)
   })
 
+  describe('header identity: registry decisions and diagnostics', () => {
+    test.each([
+      { agent: 'claude', up: true, refusal: undefined },
+      { agent: 'codex', up: true, refusal: undefined },
+      { agent: 'claude', up: false, refusal: undefined },
+      { agent: 'codex', up: false, refusal: undefined },
+      { agent: 'claude', up: true, refusal: 'missing' },
+      { agent: 'codex', up: true, refusal: 'unsupported' },
+    ] as const)('exact key: agent=$agent, up=$up, refusal=$refusal; the selected outcome keeps both registered sessions and the pending entry untouched', ({ agent, up, refusal }) => {
+      const supported = makeMultiPersonaConfig([{ name: h.alpha.name, agent }], h.dir).personas[0]!
+      const selected = refusal ? refusePersona(supported, refusal) : supported
+      const personas = [h.beta, selected] // The healthy sibling is deliberately first.
+      const existing = registered(h.alpha, 'mcp-header-old')
+      const sibling = registered(h.beta, 'mcp-header-sibling')
+      const { pending, stub, transport } = pendingFor('mcp-header-new')
+      const asked: string[] = []
+      const why = selected.refusal?.message ?? 'bring-up cancelled'
+      const decide = (value: string) => decideSessionAdmission({ kind: 'header', value }, personas, {
+        heldDirectory: (directory) => { asked.push(`hold:${directory}`); return undefined },
+        isPersonaUp: (key) => { asked.push(`up:${key}`); return key === h.beta.key || up },
+        describeNotUp: () => why,
+      })
+      const linesBefore = h.lines.length
+      const admission = decide(selected.key)
+
+      if (!refusal && up) expect(admission).toEqual({ kind: 'admitted', persona: supported })
+      else expect(admission).toEqual({ kind: 'not-up', persona: selected })
+      expect(h.lines.slice(linesBefore)).toEqual(!refusal && up ? [] : [refusedLine(selected, why)])
+      expect(asked).toEqual([
+        `hold:${realpathSync(selected.working_directory)}`,
+        ...(!refusal ? [`up:${selected.key}`] : []),
+      ])
+
+      const linesAfterSelected = h.lines.length
+      asked.length = 0
+      const siblingAdmission = decide(h.beta.key)
+      expect(siblingAdmission).toEqual({ kind: 'admitted', persona: h.beta })
+      expect(asked).toEqual([`hold:${realpathSync(h.beta.working_directory)}`, `up:${h.beta.key}`])
+      expect(h.lines).toHaveLength(linesAfterSelected)
+      expect(getSessionByPersona(selected.key)).toBe(existing)
+      expect(getSessionByPersona(h.beta.key)).toBe(sibling)
+      expect(routed('mcp-header-old')).toBe(existing)
+      expect(routed('mcp-header-sibling')).toBe(sibling)
+      expect(routed('mcp-header-new')).toBe(pending)
+      expect(stub.personaKey).toBe('')
+      expect(stub.connected).toBe(false)
+      expect(transport.closeCalls).toBe(0)
+      for (const entry of [existing, sibling]) {
+        expect(entry.connected).toBe(true)
+        expect((entry.transport as any).closeCalls).toBe(0)
+      }
+      expectNoSlackCall()
+      expect(h.fetches).toEqual([])
+      assertNoLeak({ admission, siblingAdmission, lines: h.lines })
+    })
+
+    test('pins both unmatched-header diagnostic variants', () => {
+      const unknown = sessionHeaderUnmatchedLine('not_configured_9')
+      const invalid = sessionHeaderUnmatchedLine('')
+      expect(unknown).toBe('[slack] Session refused: X-CSCB-Persona key="not_configured_9" names no configured persona — not registered')
+      expect(invalid).toBe('[slack] Session refused: X-CSCB-Persona is not a valid persona key — not registered')
+      assertNoLeak({ unknown, invalid })
+    })
+
+    // These are already captured values. Native HTTP normalization and presence
+    // selection belong to session-admission.test.ts, not this decision matrix.
+    test.each<{ label: string; value: () => string; validKey?: boolean }>([
+      { label: 'empty, including normalized whitespace-only', value: () => '' },
+      { label: 'raw whitespace at the exported boundary', value: () => ' \t ' },
+      { label: 'known key in the wrong case', value: () => h.alpha.key.toUpperCase() },
+      { label: 'known key with surrounding whitespace', value: () => ` ${h.alpha.key} ` },
+      { label: 'non-key punctuation', value: () => 'alpha-bot' },
+      { label: 'a healthy sibling roots path', value: () => h.beta.working_directory },
+      { label: 'repeated equal values', value: () => `${h.alpha.key}, ${h.alpha.key}` },
+      { label: 'repeated different values', value: () => `${h.alpha.key}, ${h.beta.key}` },
+      { label: 'comma without separator whitespace', value: () => `${h.alpha.key},${h.beta.key}` },
+      { label: 'valid unknown key', value: () => 'not_configured_9', validKey: true },
+      { label: 'known key is only a prefix', value: () => `${h.alpha.key}_other`, validKey: true },
+      { label: 'maximum-length unknown key', value: () => 'q'.repeat(PERSONA_KEY_MAX_LENGTH), validKey: true },
+      { label: 'overlong key', value: () => 'q'.repeat(PERSONA_KEY_MAX_LENGTH + 1) },
+      { label: 'known key followed by newline', value: () => `${h.alpha.key}\n` },
+      { label: 'quotes and control characters', value: () => `${h.alpha.key}\r\n"\\\u0000${LEAK_SENTINEL}` },
+      { label: 'bot-token-shaped value', value: () => fakeToken(BOT_TOKEN_PREFIX, 'header') },
+      { label: 'embedded app-token-shaped value', value: () => `${h.alpha.key}: ${fakeToken(APP_TOKEN_PREFIX, 'header')}` },
+    ])('$label: builder independently validates; decision emits it once without directory, hold, up or sibling selection', ({ value, validKey }) => {
+      const raw = value()
+      const built = sessionHeaderUnmatchedLine(raw)
+      if (validKey) expect(built).toContain(`key=${JSON.stringify(raw)} names no configured persona`)
+      else expect(built).toBe(sessionHeaderUnmatchedLine(''))
+      expect(built).not.toMatch(/[\r\n\u0000]/)
+      const asked: string[] = []
+      const existing = registered(h.beta, 'mcp-header-sibling')
+      const { pending, stub } = pendingFor('mcp-header-unmatched')
+      const linesBefore = h.lines.length
+      const admission = decideSessionAdmission({ kind: 'header', value: raw }, [h.alpha, h.beta], {
+        realpath: (path) => { asked.push(`realpath:${path}`); return realpathSync(path) },
+        heldDirectory: (directory) => { asked.push(`hold:${directory}`); return undefined },
+        isPersonaUp: (key) => { asked.push(`up:${key}`); return true },
+        describeNotUp: (key) => { asked.push(`cause:${key}`); return 'not up' },
+      })
+
+      expect(admission).toEqual({ kind: 'unmatched' })
+      expect(asked).toEqual([])
+      expect(h.lines.slice(linesBefore)).toEqual([built])
+      expect(getSessionByPersona(h.alpha.key)).toBeUndefined()
+      expect(getSessionByPersona(h.beta.key)).toBe(existing)
+      expect(routed('mcp-header-sibling')).toBe(existing)
+      expect(routed('mcp-header-unmatched')).toBe(pending)
+      expect(stub.personaKey).toBe('')
+      expect(stub.connected).toBe(false)
+      expect((existing.transport as any).closeCalls).toBe(0)
+      expectNoSlackCall()
+      expect(h.fetches).toEqual([])
+      assertNoLeak({ built, admission, lines: h.lines })
+    })
+  })
+
   // -------------------------------------------------------------------------
   // A directory held for an old life (bullet 1)
   //
@@ -1038,16 +1157,17 @@ describe('not-up personas: MCP session admission and drop', () => {
       return holds.begin({ instanceId, oldKey, directory, cause: OLD_LIFE_HOLD_CAUSE_APPLY_STEP_1 })
     }
 
-    /** What the admission logged and answered for `rootsPath`, with the production query (or `heldDirectory`). */
+    /** What the admission logged and answered, with the production query (or `heldDirectory`). */
     function admitHeld(
       s: Started,
-      rootsPath: string,
+      identity: string | SessionAdmissionIdentity,
       heldDirectory: SessionAdmissionOptions['heldDirectory'] = oldLifeHeldDirectory,
+      personas: readonly ConfiguredPersona[] = s.c.personas,
     ): { admission: SessionAdmission; lines: string[]; upAsked: string[] } {
       const lines: string[] = []
       const upAsked: string[] = []
       const isPersonaUp = createPersonaUpPredicate(s.c.manager, s.controller)
-      const admission = decideSessionAdmission(rootsPath, s.c.personas, {
+      const admission = decideSessionAdmission(identity, personas, {
         isPersonaUp: (key) => {
           upAsked.push(key)
           return isPersonaUp(key)
@@ -1059,6 +1179,88 @@ describe('not-up personas: MCP session admission and drop', () => {
       h.lines.push(...lines)
       return { admission, lines, upAsked }
     }
+
+    test.each([
+      { label: 'up Bot through its configured symlink', state: 'up', location: 'symlink' },
+      { label: 'not-up Bot', state: 'not-up', location: 'existing' },
+      { label: 'not-up Bot with a missing configured directory', state: 'not-up', location: 'missing' },
+      { label: 'Refused Bot with a stale up connection', state: 'refused', location: 'existing' },
+    ] as const)('header selects $label: only its configured directory is held, before supported/up; the clear sibling stays usable', async ({ state, location }) => {
+      const s = await start(state === 'not-up'
+        ? { breakAlpha: location === 'missing' ? rmDir : (a) => rmSync(a.credentials_file) }
+        : {})
+      const directory = s.alpha.working_directory
+      let configured = directory
+      if (location === 'symlink') {
+        configured = join(h.dir, 'header-configured-link')
+        symlinkSync(directory, configured)
+      } else if (location === 'missing') {
+        expect(existsSync(directory)).toBe(false)
+        configured = `${directory}/gone/../`
+      }
+      const supported: Persona = { ...s.alpha, working_directory: configured }
+      const selected = state === 'refused' ? refusePersona(supported) : supported
+      const personas = [s.beta, selected]
+      const id = personaInstanceId('retired_header_bot')
+      hold(id, 'retired_header_bot', directory)
+      const asked: string[] = []
+      const query = (path: string) => { asked.push(path); return oldLifeHeldDirectory(path) }
+      const timersBefore = s.c.clock.pendingCount()
+      const launchesBefore = [...s.launches]
+      const result = admitHeld(s, { kind: 'header', value: selected.key }, query, personas)
+
+      expect(asked).toEqual([directory])
+      expect(result).toEqual({
+        admission: { kind: 'held', directory, instanceIds: [id] },
+        lines: [sessionHeldRefusalLine(directory, [id])],
+        upAsked: [],
+      })
+      asked.length = 0
+      const sibling = admitHeld(s, { kind: 'header', value: s.beta.key }, query, personas)
+      expect(asked).toEqual([s.beta.working_directory])
+      expect(sibling).toEqual({ admission: { kind: 'admitted', persona: s.beta }, lines: [], upAsked: [s.beta.key] })
+
+      holds.end(id, OLD_LIFE_HOLD_END_READ_ENDED)
+      asked.length = 0
+      const released = admitHeld(s, { kind: 'header', value: selected.key }, query, personas)
+      expect(asked).toEqual([directory])
+      if (state === 'up') {
+        expect(released.admission).toEqual({ kind: 'admitted', persona: supported })
+        expect(released.lines).toEqual([])
+      } else {
+        expect(released.admission).toEqual({ kind: 'not-up', persona: selected })
+        expect(released.lines).toEqual([refusedLine(selected, describePersonaNotUp(s.controller.state(selected.key)))])
+      }
+      expect(released.upAsked).toEqual(state === 'refused' ? [] : [selected.key])
+      expect(getSessionByPersona(selected.key)).toBeUndefined()
+      expect(getSessionByPersona(s.beta.key)).toBeUndefined()
+      expect(s.c.clock.pendingCount()).toBe(timersBefore)
+      expect(s.launches).toEqual(launchesBefore)
+      assertNoLeak({ result, sibling, released, lines: h.lines })
+    })
+
+    test.each([false, true])('header hold-query failure precedes supported/up (Refused=%s), is safely described, and leaves the clear sibling usable', async (refused) => {
+      const s = await start()
+      const selected = refused ? refusePersona(s.alpha) : s.alpha
+      const failure = Object.assign(new Error(`hold lookup failed (${sentinelInMessage('header-hold')})`), {
+        code: 'EIO', data: { private: LEAK_SENTINEL },
+      })
+      const asked: string[] = []
+      const result = admitHeld(s, { kind: 'header', value: selected.key }, (path) => {
+        asked.push(path)
+        throw failure
+      }, [s.beta, selected])
+      expect(asked).toEqual([s.alpha.working_directory])
+      expect(result).toEqual({
+        admission: { kind: 'held', directory: s.alpha.working_directory, instanceIds: [] },
+        lines: [sessionHeldRefusalLine(s.alpha.working_directory, [], describeThrownValue(failure))],
+        upAsked: [],
+      })
+      expect(result.lines[0]).toContain(`message="hold lookup failed (${REDACTED_SENTINEL_TAIL})"`)
+      const sibling = admitHeld(s, { kind: 'header', value: s.beta.key })
+      expect(sibling).toEqual({ admission: { kind: 'admitted', persona: s.beta }, lines: [], upAsked: [s.beta.key] })
+      assertNoLeak({ result, sibling, lines: h.lines })
+    })
 
     /** The answer and the one line for a session from `directory`, held for `ids`. */
     function heldOutcome(directory: string, ids: readonly string[]): { admission: SessionAdmission; lines: string[] } {

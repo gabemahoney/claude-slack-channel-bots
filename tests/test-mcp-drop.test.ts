@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import ts from 'typescript'
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
 import { loadPersonaConfig, resolvePersonaConfig, type PersonaConfig } from '../src/config.ts'
+import { createChannelDeliveryStore } from '../src/channel-delivery.ts'
 import {
   _resetRegistry, createPendingSession, createSessionServer, getPendingSession,
   getSessionByPersona, registerMcpSessionId, registerSession, removePendingSession,
@@ -17,10 +18,11 @@ import { handleTestMcpDrop, TEST_MCP_DROP_ROUTE, TEST_MCP_DROP_START_LINE, testM
 import { INTERJECT_BODY_CAP_BYTES } from '../src/interject.ts'
 import { MEMBERSHIP_READINESS_ROUTE } from '../src/channel-membership-readiness.ts'
 import { ABANDON_MESSAGE_ROUTE } from '../src/abandon-message.ts'
-import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, sentinelInMessage } from './test-helpers/credentials.ts'
+import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, sentinelInMessage, writtenFile } from './test-helpers/credentials.ts'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import { makeMultiPersonaConfig, makePersonaConfigInput, writeConfigFile } from './test-helpers/persona-config.ts'
 import { makeReloadHarness } from './test-helpers/reload-harness.ts'
+import { makeSharedAuthority } from './test-helpers/shared-channels.ts'
 
 const serverPath = new URL('../src/server.ts', import.meta.url)
 const source = ts.createSourceFile('server.ts', readFileSync(serverPath, 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
@@ -199,15 +201,21 @@ describe('production startup gate and transport lifecycle', () => {
       isRetryArmed: () => false, isLatched: () => false, isWorkInFlight: () => false,
       armRetryTimer: () => {}, log: line => logs.push(line),
     })
-    const init = evaluate<() => { pendingId: string; transport: WebStandardStreamableHTTPServerTransport }>(`${pending.getText(source)}; return initPendingSession;`, {
+    const channelDeliveryStore = createChannelDeliveryStore(makeSharedAuthority(dir, {
+      ...config,
+      personas: config.personas.map(({ key, index, own_settings, agentStatus, refusal, ...persona }) => persona),
+    }))
+    captured.push(writtenFile(channelDeliveryStore.path))
+    const init = evaluate<(personaHeader: string | null) => { pendingId: string; transport: WebStandardStreamableHTTPServerTransport }>(`${pending.getText(source)}; return initPendingSession;`, {
       WebStandardStreamableHTTPServerTransport, createPendingSession, createSessionServer,
       getPendingSession, removePendingSession, unregisterByMcpSessionId,
       startSseKeepAlive, stopSseKeepAlive, restartDisconnectedPersona: recover,
+      personaConfig: config, channelDeliveryStore,
       sessionToolDeps: {}, console: { error: (line: string) => logs.push(line) },
     })
     const sessions = []
     for (const persona of config.personas) {
-      const session = init()
+      const session = init(null)
       transports.push(session.transport)
       const response = await session.transport.handleRequest(new Request('http://127.0.0.1/mcp', {
         method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },

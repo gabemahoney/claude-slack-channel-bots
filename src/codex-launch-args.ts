@@ -1,6 +1,7 @@
 import { encodeTomlValue } from './toml-value.ts'
 
 export const MAX_LAUNCH_ARGUMENT_BYTES = 131072
+export const MCP_PERSONA_HEADER = 'X-CSCB-Persona'
 
 export function developerInstructionsArg(text: string): string {
   return `--config=developer_instructions=${encodeTomlValue(text)}`
@@ -26,7 +27,7 @@ export function buildCodexAgentArgs(input: CodexLaunchArgsInput): string[] {
   const server = `mcp_servers.${input.mcpServerName}`
   return [
     `--config=${server}.url=${encodeTomlValue(input.mcpUrl)}`,
-    `--config=${server}.http_headers=${encodeTomlValue({ 'X-CSCB-Persona': input.key })}`,
+    `--config=${server}.http_headers=${encodeTomlValue({ [MCP_PERSONA_HEADER]: input.key })}`,
     `--config=${server}.tools.reply.approval_mode=${encodeTomlValue('approve')}`,
     '--disable=default_mode_request_user_input',
     ...(input.disableAskUser === true ? [] : [`--config=tools.experimental_request_user_input.enabled=${encodeTomlValue(false)}`]),
