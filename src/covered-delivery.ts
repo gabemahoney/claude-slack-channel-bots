@@ -24,6 +24,12 @@ export function supportsCoveredReconnect(client: BusySendClient & { binaryVersio
 export const COVERED_DELIVERY_POLL_MS = 1000
 export const COVERED_DELIVERY_RETRY_MS = 60000
 export const COVERED_UNKNOWN_REPEAT_LIMIT = 5
+export function buildCoveredDeliveryHeldLog(requestId: string, result: Pick<BusyDeliveryResult, 'class' | 'reason' | 'wait'>): string {
+  // AD supplies these values. Keep field boundaries and every control/line
+  // separator inert, including backslashes that could imitate our escapes.
+  const field = (value: string) => value.replace(/[^A-Za-z0-9_./:-]/g, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`)
+  return `covered-delivery-held: request=${field(requestId)} class=${field(result.class)} reason=${field(result.reason)} wait_reason=${field(result.wait?.reason ?? 'none')}`
+}
 export function buildCoveredUnknownRepeatLog(requestId: string, count: number): string {
   return `lookup-unknown: repeating the same pair (${count}/${COVERED_UNKNOWN_REPEAT_LIMIT}) (${requestId})`
 }
@@ -148,6 +154,7 @@ export function createCoveredDelivery(deps: {
       return 'waiting'
     }
     if (r.final) return blocked(input, submitted, `final-${r.class}`)
+    log(input.key, pairId(submitted), buildCoveredDeliveryHeldLog(submitted.delivery_request_id, r), 'info')
     const reason = r.wait?.reason ?? r.reason
     if (reason === 'route_unavailable') {
       log(input.key, submitted.delivery_request_id, COVERED_ROUTE_RECONNECT_LOG, 'info')

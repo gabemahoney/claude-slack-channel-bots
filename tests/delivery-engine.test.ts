@@ -2919,7 +2919,83 @@ describe('b.r6d covered factory custody', () => {
     expect(h.queue.openCount('alpha')).toBe(1)
     expect(h.completions).toBe(0)
     expect(h.notices).toEqual([])
-    if (reason === 'route_unavailable') { expect(h.infos).toEqual([h.module.COVERED_ROUTE_RECONNECT_LOG]); expect(h.logs).toEqual([]); assertNoLeak([h.infos, h.logs]) }
+    expect(h.infos).toEqual([
+      `covered-delivery-held: request=${intent.delivery_request_id} class=held reason=${reason} wait_reason=${reason}`,
+      ...(reason === 'route_unavailable' ? [h.module.COVERED_ROUTE_RECONNECT_LOG] : []),
+    ])
+    expect(h.logs).toEqual([]); assertNoLeak([h.infos, h.logs])
+  })
+
+  test('found non-final answers log each distinct class, reason and wait reason once per pair', async () => {
+    const h = await busy()
+    h.script.sendKeysError = errCallTimeout('send-keys')
+    await expect(h.step()).rejects.toThrow()
+    const intent = h.intent(), before = h.records()
+    const answer = cannedBusyResult({ class: 'held', reason: 'custody_retained', wait: { reason: 'turn_running', since: '' } })
+    const prefix = `covered-delivery-held: request=${intent.delivery_request_id}`
+    for (const change of [{}, {}, { wait: { reason: 'launch_ended', since: '' } }, { class: 'queued' as const },
+      { reason: 'queue_pending' }, { wait: { reason: 'launch_ended', since: 'changed timestamp only' } }]) {
+      Object.assign(answer, change)
+      h.script.getDeliveryResult = cannedDeliveryLookup(answer)
+      await h.advance(); expect(await h.step()).toBe('waiting')
+    }
+    expect(h.infos).toEqual([
+      `${prefix} class=held reason=custody_retained wait_reason=turn_running`,
+      `${prefix} class=held reason=custody_retained wait_reason=launch_ended`,
+      `${prefix} class=queued reason=custody_retained wait_reason=launch_ended`,
+      `${prefix} class=queued reason=queue_pending wait_reason=launch_ended`,
+    ])
+    expect(h.records()).toEqual(before)
+    expect(h.calls.getDeliveryCalls).toEqual(Array(6).fill({ caller_uuid: intent.caller_uuid, delivery_request_id: intent.delivery_request_id }))
+    expect(h.calls.sendKeysCalls).toHaveLength(1)
+    expect(h.logs).toEqual([]); expect(h.notices).toEqual([]); expect(h.completions).toBe(0)
+  })
+
+  test.each([null, undefined])('found non-final answer without wait (%s) logs none', async wait => {
+    const h = await busy()
+    h.script.sendKeysError = errCallTimeout('send-keys')
+    await expect(h.step()).rejects.toThrow()
+    const answer = cannedBusyResult({ reason: 'custody_retained', wait: null })
+    if (wait === undefined) Reflect.deleteProperty(answer, 'wait')
+    h.script.getDeliveryResult = cannedDeliveryLookup(answer)
+    await h.advance(); expect(await h.step()).toBe('waiting')
+    expect(h.infos).toEqual([`covered-delivery-held: request=${h.intent().delivery_request_id} class=held reason=custody_retained wait_reason=none`])
+  })
+
+  test('found route_unavailable logs held before the existing reconnect line and request', async () => {
+    const h = await busy()
+    h.script.sendKeysError = errCallTimeout('send-keys')
+    await expect(h.step()).rejects.toThrow()
+    h.script.getDeliveryResult = cannedDeliveryLookup(cannedBusyResult({ reason: 'custody_retained', wait: { reason: 'route_unavailable', since: '' } }))
+    let reconnects = 0
+    const intent = h.intent()
+    for (let tick = 0; tick < 2; tick++) {
+      await h.advance()
+      expect(await h.step({ requestReconnect: (identity, session) => {
+        expect(h.infos).toEqual([
+          `covered-delivery-held: request=${intent.delivery_request_id} class=held reason=custody_retained wait_reason=route_unavailable`,
+          h.module.COVERED_ROUTE_RECONNECT_LOG,
+        ])
+        expect(identity).toBe(JSON.stringify([intent.caller_uuid, intent.delivery_request_id]))
+        expect(session).toBe(intent.session_id)
+        reconnects++
+      } })).toBe('waiting')
+    }
+    expect(reconnects).toBe(2)
+    expect(h.calls.sendKeysCalls).toHaveLength(1)
+    expect(h.logs).toEqual([]); expect(h.notices).toEqual([])
+  })
+
+  test('held log builder escapes AD metadata and request controls into one unambiguous line', async () => {
+    const h = await busy()
+    expect(h.module.buildCoveredDeliveryHeldLog('request\n\r\t\u001b\u007f\u0085\u2028\u202e',
+      { class: 'queued', reason: 'reason\n class=forged', wait: { reason: 'wait\\value', since: '' } })).toBe(
+      'covered-delivery-held: request=request\\u000a\\u000d\\u0009\\u001b\\u007f\\u0085\\u2028\\u202e class=queued reason=reason\\u000a\\u0020class\\u003dforged wait_reason=wait\\u005cvalue')
+    h.script.sendKeysError = errCallTimeout('send-keys')
+    await expect(h.step()).rejects.toThrow()
+    h.script.getDeliveryResult = cannedDeliveryLookup(cannedBusyResult({ reason: 'reason\n\r\u001b', wait: { reason: 'wait\u0085\u2028', since: '' } }))
+    await h.advance(); expect(await h.step()).toBe('waiting')
+    expect(h.infos).toEqual([`covered-delivery-held: request=${h.intent().delivery_request_id} class=held reason=reason\\u000a\\u000d\\u001b wait_reason=wait\\u0085\\u2028`])
   })
   test.each(['queued', 'sent_unconfirmed'] as const)('non-Final %s is custody, never a receipt', async klass => {
     const h = await busy(); h.script.sendKeysResult = cannedBusyResult({ class: klass })
@@ -2972,6 +3048,7 @@ describe('b.r6d covered factory custody', () => {
       expect(h.notices).toHaveLength(1)
     } else expect(h.records().at(-1)).toMatchObject({ kind: 'delivered', ad: { launch_token: 'launch-a', session_id: 'session' } })
     expect(h.calls.sendKeysCalls).toHaveLength(1)
+    expect(h.infos.filter(line => line.startsWith('covered-delivery-held:'))).toEqual([])
   })
 
   test.each(['record_deleted', 'conversation_replaced'])('Final safe not_started/%s retries only after 60 seconds with a new ID', async reason => {
@@ -2984,6 +3061,7 @@ describe('b.r6d covered factory custody', () => {
     expect(h.calls.sendKeysCalls).toHaveLength(2)
     expect(h.calls.sendKeysCalls[1]!.delivery_request_id).not.toBe(first.delivery_request_id)
     expect(h.calls.sendKeysCalls[1]!.caller_uuid).toBe(first.caller_uuid)
+    expect(h.infos).toEqual([])
   })
   test.each([
     { resend_safe: false, retry_with: 'new_id' },
