@@ -961,9 +961,9 @@ async function proofCommitFixture(): Promise<ProofFixture> {
   return cachedProofFixture
 }
 
-async function driverFixture(editTree?: (tree: string) => void, recordedPlan?: Plan, sourceRepo = repo) {
+async function driverFixture(editTree?: (tree: string) => void, recordedPlan?: Plan, sourceRepo = repo, inputCommit?: string) {
   const root = scratch()
-  const commit = fixtureGit(sourceRepo, root, 'rev-parse', 'HEAD'), tree = archiveCommit(sourceRepo, commit, root)
+  const commit = inputCommit ?? fixtureGit(sourceRepo, root, 'rev-parse', 'HEAD'), tree = archiveCommit(sourceRepo, commit, root)
   editTree?.(tree)
   const archived = await commitModules(tree)
   const p = recordedPlan ? { ...recordedPlan, commit } : makePlan(tree, archived, { commit, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' })
@@ -2063,11 +2063,14 @@ describe('per-script selection regression', () => {
 function selectedAITrials(criteria = [12, 20]): matrix.MatrixJob['invocations'] {
   return criteria.flatMap(ac => [1, 2, 3].map(trial => ({ script: `real-agent/test-${100 + ac}-fmk-real-ai-ac${ac}.sh`, trial, model: 'opus' as const })))
 }
-async function withSelectionModels<T>(action: () => Promise<T>): Promise<T> {
-  const inputs = { CI_ANTHROPIC_MODEL: 'fixture/model', CI_ANTHROPIC_AI_MODEL: 'fixture/ai', CI_ANTHROPIC_BASE_URL: 'https://example.invalid' }
+async function withSelectionModels<T>(action: () => Promise<T>, overrides: Record<string, string | undefined> = {}): Promise<T> {
+  const inputs: Record<string, string | undefined> = { CI_ANTHROPIC_MODEL: 'fixture/model', CI_ANTHROPIC_AI_MODEL: 'fixture/ai', CI_ANTHROPIC_BASE_URL: 'https://example.invalid', ...overrides }
   const previous = Object.fromEntries(Object.keys(inputs).map(key => [key, process.env[key]]))
   try {
-    for (const [key, value] of Object.entries(inputs)) process.env[key] = value
+    for (const [key, value] of Object.entries(inputs)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
     return await action()
   } finally {
     for (const [key, value] of Object.entries(previous)) {
@@ -2264,6 +2267,400 @@ export function selectedClaudePlan(...args: Parameters<typeof fixtureOriginalSel
       expect(failed.jobs![job.key]).toBe('FAIL')
     }
     assertNoLeak({ p, verdict, rows })
+  })
+})
+
+// b.feo gap 3a. The input commit is fixed independently of the kit under test.
+// Every ref/index/object write is inside this disposable repository.
+async function refusalFixture(edit?: (tree: string) => void) {
+  const root = scratch(), home = join(root, 'git-home'); mkdirSync(home)
+  const tree = archiveCommit(repo, '67d5a2291909509fc805f9e721f11017f1b3ccd4', root)
+  cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
+  edit?.(tree)
+  fixtureGit(tree, home, 'init', '-q'); configureFixtureGit(tree, home)
+  fixtureGit(tree, home, 'add', '.'); fixtureGit(tree, home, 'commit', '-q', '-m', 'refusal fixture')
+  const commit = fixtureGit(tree, home, 'rev-parse', 'HEAD'), output = join(root, 'run')
+  const driver: typeof import('../scripts/sched-lanes/sched-lanes.ts') = await import(join(tree, 'scripts/sched-lanes/sched-lanes.ts'))
+  const calls: string[] = [], scheduler = forbiddenScheduler(calls)
+  return { root, tree, output, driver, commit, calls, scheduler }
+}
+function expectRefusalArtifacts(output: string, result: Awaited<ReturnType<typeof capturedDriver>>, commit: string, reason: string, selective: boolean, candidate = false) {
+  expect(result.code).toBe(2)
+  expect(result.stdout).toBe(`SCHED-LANES ${selective ? 'SELECTIVE ' : ''}FAIL ${commit}${candidate ? ' (AD candidate identity pending build)' : ''} ${reason}\n`)
+  const verdict = JSON.parse(readFileSync(join(output, 'verdict.json'), 'utf8'))
+  expect(verdict.outcome).toBe('FAIL'); expect(verdict.reasons).toEqual([reason])
+  expect(verdict.selective === true).toBe(selective)
+  expect(readFileSync(join(output, 'report.md'), 'utf8')).toContain(result.stdout.trim())
+  expect(existsSync(join(output, 'commands.json'))).toBe(false)
+  assertNoLeak({ result, verdict: writtenFile(join(output, 'verdict.json')), report: writtenFile(join(output, 'report.md')) })
+}
+async function withRefusalLatest<T>(action: () => Promise<T>, response = new Response('2.1.999\n')): Promise<T> {
+  const fetch = spyOn(globalThis, 'fetch').mockImplementation((async (url: string | URL | Request) => {
+    expect(String(url)).toMatch(/^https:\/\/storage\.googleapis\.com\/claude-code-dist-[a-z0-9-]+\/claude-code-releases\/latest$/)
+    return response
+  }) as typeof globalThis.fetch)
+  try { return await action() } finally { fetch.mockRestore() }
+}
+
+describe('kit refusal literal reporting', () => {
+  // Independent reviewed inventory from cw-design3.md, never read from the kit list.
+  test.each([
+    "COMMIT must be a full 40-hex SHA",
+    "Invalid or duplicate --parts",
+    "Missing positive duration estimate",
+    "Invalid committed shard limit",
+    "Timeout exceeds scheduler limit",
+    "Commit lacks heavy keep-going support",
+    "Invalid or duplicate AI criteria selection",
+    "AI criteria require Claude versions",
+    "Unknown AI criterion selection",
+    "Commit lacks compatible AI-criteria selection",
+    "Heavy inventory constants drift",
+    "Heavy reviewed inventory floor missing",
+    "Heavy inventory disk closure drift: missing, unlisted or unsafe script",
+    "Heavy coverage drift: expected three Claude containers and one Codex container",
+    "Heavy per-container invocation inventory drift",
+    "Heavy native-version/container drift",
+    "Duplicate heavy invocation",
+    "Invalid or duplicate script selection",
+    "Invalid script selection",
+    "Heavy scripts and Claude versions must be selected together",
+    "Unknown or duplicate burst selection",
+    "Unknown heavy script or Claude version selection",
+    "Empty script selection",
+    "Selected job inventory drift",
+    "Unexpected selected-heavy job records",
+    "Duplicate selected job key",
+    "Commit lacks compatible heavy-script selection",
+    "Lane 2b coverage drift: expected exactly 18 scripts (41,44,45,48,51–64)",
+    "Lane 2b executor partition drift",
+    "Lane overlap",
+    "Lane job must run test-1 and exactly one script",
+    "Duplicate or missing planned job",
+    "Heavy executor partition drift",
+    "No test-1",
+    "Burst/Codex overlap",
+    "Lane prerequisites changed",
+    "Duplicate option",
+    "--ad-candidate-dist needs an absolute directory path",
+    "Invalid option",
+    "--output required",
+    "collab1 directory must be absolute",
+    "collab1 directory must differ from the scheduler directory",
+    "collab1 directory missing",
+    "merge requires DIR",
+    "invalid merge option",
+    "Runtime-latest endpoint drift",
+    "Runtime-latest lookup failed",
+    "Runtime-latest is not an exact version",
+    "CI_ANTHROPIC_MODEL (and optional CI_ANTHROPIC_AI_MODEL) required",
+    "CI_ANTHROPIC_BASE_URL required",
+    "Invalid CI_ANTHROPIC_BASE_URL",
+    "Merge requires an existing run",
+    "Collab1 overrides require explicit merge",
+    "Output is not empty; use --resume with identical options",
+    "Cannot open run lock",
+    "Another driver holds this run",
+    "Resume options differ",
+    "Burst isolation changed since this run; review before resume",
+    "Kit changed since this run; review before resume",
+    "Invalid recorded kit hash",
+    "Recorded tree/context changed",
+    "Resume AD candidate options differ",
+    "AD candidate dist changed since this run",
+    "Recorded plan differs from the commit",
+    "AD candidate input missing, unreadable or not a regular file",
+    "Invalid AD candidate manifest",
+    "AD candidate dist needs an absolute directory path",
+    "AD candidate optional input unreadable",
+    "Recorded AD candidate manifest missing",
+    "Recorded AD candidate inputs changed",
+    "AD candidate dist changed during preparation",
+    "AD candidate helper changed during preparation",
+    "AD candidate runtime client recipe drift",
+    "Invalid AD candidate build key",
+    "COMMIT does not identify the requested commit",
+    "AD_PREV_VERSION needs a reviewed binary digest pin",
+    "Generated Dockerfile still needs host build inputs",
+    "Context/archive contains a symlink",
+    "Context/archive contains a non-regular file",
+    "npm pack produced no single package",
+    "Invalid burst isolation mode",
+    "Codex jobs belong on collab1, never the scheduler",
+    "Unsupported non-GiB committed memory cap",
+    "Unpinned burst cannot request a host",
+    "Burst has no assigned host",
+    "Missing persisted burst canary",
+    "invalid arguments",
+    "collab1 archived tree changed",
+    "collab1 resume identity differs",
+    "collab1 already started; use --resume, never rerun",
+    "collab1 returned another commit",
+    "collab1 proof requires two commits",
+    "Invalid collab1 run identity",
+    "collab1 SSH/archive failed; check operator host-key, bastion and reachability (no retry)",
+    "collab1 SCP kit failed (no retry)",
+    "collab1 launch unconfirmed; resume only, never relaunch",
+    "collab1 unreachable or unfinished; verify operator SSH host key/bastion, then resume",
+    "collab1 manifest missing or malformed",
+    "collab1 manifest identity differs",
+    "collab1 export hash missing",
+    "Existing collab1 evidence differs; never overlay it",
+    "collab1 SCP evidence failed",
+    "Incomplete collab1 evidence transfer",
+    "Unsafe collab1 evidence entry",
+    "collab1 proof scheduler commit differs",
+    "collab1 identity/model differs",
+    "collab1 times invalid",
+    "collab1 evidence missing or changed",
+    "collab1 lane results malformed",
+    "collab1 test-1/test-41 incomplete",
+    "collab1 lane verdict failed",
+    "collab1 heavy metadata differs",
+    "collab1 heavy log/results differ",
+    "collab1 heavy verdict missing or failed",
+    "collab1 proof tests differ: tests/integration",
+    "collab1 proof tests differ: tests/real-agent",
+    "collab1 proof tests differ: tests/fixtures",
+    "collab1 proof tests differ: tests/test-helpers",
+    "collab1 proof tests differ: tests/runner.sh",
+    "collab1 proof tests differ: tests/ci-durations.tsv",
+  ])('maps only the exact reviewed literal: %s', reason => {
+    expect(planApi.planningRefusalReason(new Error(reason))).toBe(reason)
+    for (const message of [reason + ': external payload', 'external prefix: ' + reason, reason + '\n']) {
+      expect(planApi.planningRefusalReason(new Error(message))).toBeUndefined()
+    }
+    expect(planApi.planningRefusalReason(reason)).toBeUndefined()
+    expect(planApi.planningRefusalReason({ message: reason })).toBeUndefined()
+  })
+
+  test.each([
+    ['burst selection', ['--scripts', '999'], 'Unknown or duplicate burst selection'],
+    ['heavy selection', ['--claude-versions', '2.1.296', '--heavy-scripts', 'missing.sh'], 'Unknown heavy script or Claude version selection'],
+    ['AI-criteria selection', ['--claude-versions', '2.1.296', '--ai-criteria', '999'], 'Unknown AI criterion selection'],
+  ] as const)('%s prints its exact reason on all three surfaces before submission', async (_label, flags, reason) => {
+    const f = await refusalFixture()
+    const result = await withRefusalLatest(() => capturedDriver(f.output, () => f.driver.runSchedLanes([f.commit, '--output', f.output, ...flags], { scheduler: f.scheduler })))
+    expectRefusalArtifacts(f.output, result, f.commit, reason, true)
+    expect(f.calls).toEqual([])
+    expect(Object.hasOwn(JSON.parse(readFileSync(join(f.output, 'verdict.json'), 'utf8')), 'selection')).toBe(false)
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+
+  test('keep-going prints its exact reason on all three surfaces before submission', async () => {
+    const f = await refusalFixture(tree => {
+      enableSelectedHeavy(tree)
+      const runner = join(tree, 'docker/real-agent-job.sh')
+      writeFileSync(runner, readFileSync(runner, 'utf8').replace('if [[ "${1:-}" == --keep-going ]]; then keep_going=1; shift; fi', ''))
+    })
+    const result = await withRefusalLatest(() => capturedDriver(f.output, () => f.driver.runSchedLanes([f.commit, '--output', f.output,
+      '--claude-versions', '2.1.296', '--heavy-scripts', SELECTED_HEAVY[0]!], { scheduler: f.scheduler })))
+    expectRefusalArtifacts(f.output, result, f.commit, 'Commit lacks heavy keep-going support', true)
+    expect(f.calls).toEqual([])
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+
+  for (const selective of [false, true]) {
+    test.each([
+      ['model', { CI_ANTHROPIC_MODEL: undefined, CI_ANTHROPIC_AI_MODEL: undefined }, 'CI_ANTHROPIC_MODEL (and optional CI_ANTHROPIC_AI_MODEL) required'],
+      ['base URL missing', { CI_ANTHROPIC_BASE_URL: undefined }, 'CI_ANTHROPIC_BASE_URL required'],
+      ['base URL invalid', { CI_ANTHROPIC_BASE_URL: 'http://example.invalid' }, 'Invalid CI_ANTHROPIC_BASE_URL'],
+    ] as const)('model inputs: %s prints all surfaces (selective=' + selective + ')', async (_label, overrides, reason) => {
+      const f = await refusalFixture()
+      const flags = selective ? ['--claude-versions', '2.1.296', '--ai-criteria', '12'] : []
+      const result = await withSelectionModels(() => withRefusalLatest(() => capturedDriver(f.output,
+        () => f.driver.runSchedLanes([f.commit, '--output', f.output, ...flags], { scheduler: f.scheduler }))), overrides)
+      expectRefusalArtifacts(f.output, result, f.commit, reason, selective)
+      expect(f.calls).toEqual([])
+    }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+
+    test.each([
+      ['endpoint', 'Runtime-latest endpoint drift'], ['lookup', 'Runtime-latest lookup failed'], ['version', 'Runtime-latest is not an exact version'],
+    ] as const)('runtime-latest: %s prints all surfaces (selective=' + selective + ')', async (kind, reason) => {
+      const f = await refusalFixture(kind === 'endpoint' ? tree => {
+        const path = join(tree, 'scripts/real-agent-matrix.ts')
+        writeFileSync(path, readFileSync(path, 'utf8').replace('storage.googleapis.com/claude-code-dist-', 'example.invalid/claude-code-dist-'))
+      } : undefined)
+      const response = kind === 'lookup' ? new Response('untrusted response', { status: 503 }) : new Response('not-a-version')
+      const result = await withRefusalLatest(() => capturedDriver(f.output, () => f.driver.runSchedLanes([f.commit, '--output', f.output,
+        '--parts', 'bursts', ...(selective ? ['--scripts', '44'] : [])], { scheduler: f.scheduler })), response)
+      expectRefusalArtifacts(f.output, result, f.commit, reason, selective)
+      expect(f.calls).toEqual([])
+    }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+
+    test.each([
+      ['options', 'Resume options differ'], ['isolation', 'Burst isolation changed since this run; review before resume'],
+      ['kit', 'Kit changed since this run; review before resume'], ['tree', 'Recorded tree/context changed'],
+      ['plan', 'Recorded plan differs from the commit'],
+    ] as const)('resume: %s prints all surfaces and preserves jobs (selective=' + selective + ')', async (kind, reason) => {
+      const f = await driverFixture(undefined, undefined, repo, '67d5a2291909509fc805f9e721f11017f1b3ccd4')
+      expect(f.commit).toBe('67d5a2291909509fc805f9e721f11017f1b3ccd4')
+      const p = selective ? makePlan(f.tree, f.archived, { ...f.p, selection: { scripts: ['44'] } }) : f.p
+      const s = { ...newState(p, f.treeHash, {}), kitHash: f.kitHash, latestChecked: true }
+      if (kind === 'options') s.version = 0 as 1
+      if (kind === 'isolation') s.burstIsolation = 'shared-per-host'
+      if (kind === 'kit') s.kitHash = '0'.repeat(64)
+      if (kind === 'tree') s.treeHash = '0'.repeat(64)
+      if (kind === 'plan') s.plan.jobs[0]!.expectedSeconds++
+      saveJson(join(f.root, 'jobs.json'), s)
+      const before = readFileSync(join(f.root, 'jobs.json')), calls: string[] = []
+      const result = await capturedDriver(f.root, () => runSchedLanes([f.commit, '--output', f.root, '--resume',
+        ...(selective ? ['--scripts', '44'] : [])], { scheduler: forbiddenScheduler(calls), burstIsolation: 'exclusive-parallel' }))
+      expectRefusalArtifacts(f.root, result, f.commit, reason, selective)
+      expect(readFileSync(join(f.root, 'jobs.json'))).toEqual(before); expect(calls).toEqual([])
+    }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+
+    test('COMMIT identity prints all surfaces (selective=' + selective + ')', async () => {
+      const f = await refusalFixture(), commit = f.commit.toUpperCase()
+      expect(commit).not.toBe(f.commit)
+      const result = await capturedDriver(f.output, () => f.driver.execute({ commit, output: f.output, parts: ['bursts'], resume: false, dryRun: false,
+        ...(selective ? { selection: { scripts: ['44'] } } : {}) }, false, {}, { scheduler: f.scheduler }))
+      expectRefusalArtifacts(f.output, result, commit, 'COMMIT does not identify the requested commit', selective)
+      expect(f.calls).toEqual([])
+    }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+
+    test.each([
+      ['safe output', 'Output is not empty; use --resume with identical options'], ['existing run', 'Output is not empty; use --resume with identical options'],
+      ['unopenable lock', 'Cannot open run lock'], ['held lock', 'Another driver holds this run'],
+    ] as const)('output/lock: %s prints the reason and respects artifact ownership (selective=' + selective + ')', async (kind, reason) => {
+      const output = scratch(), calls: string[] = [], marker = join(output, 'operator-evidence')
+      writeFileSync(marker, 'preserve this evidence\n')
+      if (kind === 'existing run') {
+        writeFileSync(join(output, 'verdict.json'), '{"prior":"verdict"}\n')
+        writeFileSync(join(output, 'report.md'), 'prior report\n')
+        writeFileSync(join(output, '.lock'), '')
+      }
+      let lock: ReturnType<typeof ci.openLockFile> | undefined
+      if (kind === 'unopenable lock') mkdirSync(join(output, '.lock'))
+      if (kind === 'held lock') {
+        lock = ci.openLockFile(join(output, '.lock')); expect(lock.ok).toBe(true)
+        if (lock.ok) expect(lock.value.tryLock().kind).toBe('taken')
+      }
+      const before = treeDigest(output)
+      try {
+        const result = await capturedDriver(output, () => runSchedLanes([sha, '--output', output,
+          ...(['safe output', 'existing run'].includes(kind) ? [] : ['--resume']), ...(selective ? ['--scripts', '44'] : [])], { scheduler: forbiddenScheduler(calls) }))
+        expect(result.code).toBe(2)
+        expect(result.stdout).toBe(`SCHED-LANES ${selective ? 'SELECTIVE ' : ''}FAIL ${sha} ${reason}\n`)
+        expect(result.stderr).toBe(`sched-lanes: ${reason}\n`)
+        expect(calls).toEqual([])
+        expect(readFileSync(marker, 'utf8')).toBe('preserve this evidence\n')
+        if (kind === 'safe output') expectRefusalArtifacts(output, result, sha, reason, selective)
+        else {
+          expect(treeDigest(output)).toBe(before)
+          expect(existsSync(join(output, 'verdict.json'))).toBe(kind === 'existing run')
+          expect(existsSync(join(output, 'report.md'))).toBe(kind === 'existing run')
+        }
+      } finally { if (lock?.ok) lock.value.release() }
+    })
+
+    test.each(['archived exception', 'embedded git error', 'embedded latest-AD error', 'forged collab1 proof'] as const)('hides %s on every surface (selective=' + selective + ')', async kind => {
+      const token = fakeToken('', 'commit-refusal'), text = kind === 'embedded git error' ? `git ${token} failed (exit 1)`
+        : kind === 'embedded latest-AD error' ? `Latest AD admission: ${token}`
+        : kind === 'forged collab1 proof' ? `collab1 proof ${token}` : `Unknown or duplicate burst selection: ${token}`
+      const declaration = 'export function matrixPlan(latest: string, gates: string[], heavyNames: readonly string[]): MatrixJob[] {'
+      const f = await refusalFixture(tree => editMatrix(tree, declaration, `${declaration} throw new Error(${JSON.stringify(text)})`))
+      const result = await withRefusalLatest(() => capturedDriver(f.output, () => f.driver.runSchedLanes([f.commit, '--output', f.output,
+        '--parts', 'bursts', ...(selective ? ['--scripts', '44'] : [])], { scheduler: f.scheduler })))
+      expectRefusalArtifacts(f.output, result, f.commit, 'preparation/resume failed', selective)
+      expect(result.stderr).toBe(''); expect(f.calls).toEqual([])
+    }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+
+    test('outer filesystem exception hides its input path (selective=' + selective + ')', async () => {
+      const output = join(scratch(), fakeToken('', 'outer-path')), calls: string[] = []
+      writeFileSync(output, 'keep this file\n')
+      const result = await capturedDriver(output, () => runSchedLanes([sha, '--output', output,
+        ...(selective ? ['--scripts', '44'] : [])], { scheduler: forbiddenScheduler(calls) }))
+      expect(result.code).toBe(2)
+      expect(result.stdout).toBe(`SCHED-LANES ${selective ? 'SELECTIVE ' : ''}FAIL ${sha} preparation/resume failed\n`)
+      expect(result.stderr).toBe('sched-lanes: preparation/resume failed\n')
+      expect(readFileSync(output, 'utf8')).toBe('keep this file\n'); expect(calls).toEqual([])
+      assertNoLeak(result)
+    })
+
+    test('verdict coverage wrapper hides commit exception text (selective=' + selective + ')', async () => {
+      const output = scratch(), p = selective ? selectedPlan({ scripts: ['44'] }) : plan()
+      const changed = { ...modules, ci: { ...ci, fileNameNumber() { throw new Error(fakeToken('', 'coverage-reason')) } } }
+      const rows = evidence(p, output), verdict = mergeVerdict(output, p, rows, changed, goodCollab, identity(p))
+      const stdout = await checkedWriteVerdict(output, repo, p, verdict, rows, identity(p).packageSha256, goodCollab)
+      expect(verdict.outcome).toBe('FAIL')
+      expect(verdict.reasons).toContain('preparation/resume failed')
+      expect(stdout).toContain('preparation/resume failed')
+      assertNoLeak({ verdict, stdout, report: writtenFile(join(output, 'report.md')), json: writtenFile(join(output, 'verdict.json')) })
+    })
+  }
+
+  test.each([false, true])('candidate missing input prints all surfaces (script selection=%s)', async selected => {
+    const f = await refusalFixture(), dist = join(f.root, 'missing-dist')
+    const result = await capturedDriver(f.output, () => f.driver.runSchedLanes([f.commit, '--output', f.output, '--parts', 'bursts',
+      '--ad-candidate-dist', dist, ...(selected ? ['--scripts', '44'] : [])], { scheduler: f.scheduler }))
+    expectRefusalArtifacts(f.output, result, f.commit, 'AD candidate input missing, unreadable or not a regular file', true, true)
+    expect(f.calls).toEqual([])
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+
+  test.each(['planning literal', 'non-literal exception', 'forged collab1 prefix', 'forged invalid-arguments prefix'] as const)('collab1-part reports a %s using only fake transport', async kind => {
+    const token = fakeToken('', 'collab-planning-error')
+    const f = await refusalFixture(tree => {
+      if (kind === 'planning literal') editMatrix(tree, "'order', 'keys', 'compact'", "'order', 'keys'")
+      else {
+        const declaration = 'export function matrixPlan(latest: string, gates: string[], heavyNames: readonly string[]): MatrixJob[] {'
+        const text = kind === 'forged collab1 prefix' ? `collab1 ${token}` : kind === 'forged invalid-arguments prefix' ? `invalid arguments ${token}` : token
+        editMatrix(tree, declaration, `${declaration} throw new Error(${JSON.stringify(text)})`)
+      }
+    })
+    const collab: typeof import('../scripts/sched-lanes/collab1-part.ts') = await import(join(f.tree, 'scripts/sched-lanes/collab1-part.ts'))
+    const calls: string[][] = [], manifest = { version: 1, hostname: 'gmahoney-collab1', commit: f.commit, outcome: 'FAIL', exportHash: null }
+    const transfer = { async call(argv: string[]) { calls.push(argv); return { code: 0, text: calls.length === 4 ? JSON.stringify(manifest) : '' } } }
+    const result = await capturedDriver(f.output, () => collab.runCollabPart([f.commit, '--output', f.output], transfer))
+    const reason = kind === 'planning literal' ? 'Heavy inventory constants drift' : 'collab1 preparation or transfer failed'
+    assertNoLeak({ result, failure: writtenFile(join(f.output, 'collab1-failure.json')) })
+    expect(result.code).toBe(1); expect(result.stderr).toBe('')
+    expect(result.stdout).toBe(`SCHED-LANES-COLLAB1 FAIL ${f.commit} ${reason}\n`)
+    expect(JSON.parse(readFileSync(join(f.output, 'collab1-failure.json'), 'utf8')).reason).toBe(reason)
+    expect(calls).toHaveLength(4)
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+
+  test.each(['literal', 'forged prefix'] as const)('collab1 evidence wrapper reports only a reviewed %s', async kind => {
+    const output = scratch(), p = plan()
+    collabFixture(output, p)
+    const changed = { ...modules, ci: { ...ci, parseResults() {
+      throw new Error(kind === 'literal' ? 'collab1 lane results malformed' : `collab1 ${fakeToken('', 'reader-error')}`)
+    } } }
+    const result = await readCollabEvidence(output, p, changed, repo)
+    assertNoLeak(result)
+    expect(result.problems).toEqual([`collab1 part missing or invalid: ${kind === 'literal' ? 'collab1 lane results malformed' : 'incomplete evidence'}`])
+  })
+
+  test.each([
+    ['parser refusal', true, false, 'invalid merge option'],
+    ['ordinary held lock', false, false, 'Another driver holds this run'],
+    ['selective held lock', true, true, 'Another driver holds this run'],
+    ['unmatched directory', false, false, 'invalid merge directory'],
+  ] as const)('merge dispatch reports %s without scheduler calls or artifact changes', async (kind, savedSelection, selective, reason) => {
+    const root = scratch(), output = join(root, kind === 'unmatched directory' ? fakeToken('', 'merge-directory') : 'run'), calls: string[] = []
+    writeFileSync(join(root, 'operator-evidence'), 'preserve these bytes\n')
+    let lock: ReturnType<typeof ci.openLockFile> | undefined
+    if (kind !== 'unmatched directory') {
+      mkdirSync(output)
+      const p = savedSelection ? selectedPlan({ scripts: ['44'] }) : plan()
+      saveJson(join(output, 'jobs.json'), newState(p, 'unused tree hash', {}))
+      if (kind !== 'parser refusal') {
+        lock = ci.openLockFile(join(output, '.lock')); expect(lock.ok).toBe(true)
+        if (lock.ok) expect(lock.value.tryLock().kind).toBe('taken')
+      }
+    }
+    const before = treeDigest(root), entries = readdirSync(root)
+    try {
+      // The parser row deliberately has a selective saved plan: rejection
+      // precedes loading jobs.json, so the dispatch prefix stays ordinary.
+      const result = await capturedDriver(output, () => runSchedLanes(['merge', output,
+        ...(kind === 'parser refusal' ? ['--ai-criteria', '12'] : [])], { scheduler: forbiddenScheduler(calls) }))
+      expect(result.code).toBe(2)
+      expect(result.stdout).toBe(`SCHED-LANES ${selective ? 'SELECTIVE ' : ''}FAIL ${reason}\n`)
+      expect(result.stderr).toBe(''); expect(calls).toEqual([])
+      expect(readdirSync(root)).toEqual(entries); expect(treeDigest(root)).toBe(before)
+      for (const file of ['verdict.json', 'report.md', 'commands.json']) expect(existsSync(join(output, file))).toBe(false)
+      if (kind === 'unmatched directory') expect(existsSync(output)).toBe(false)
+      assertNoLeak({ result, existing: writtenFile(root) })
+    } finally { if (lock?.ok) lock.value.release() }
   })
 })
 

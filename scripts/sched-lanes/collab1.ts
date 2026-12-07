@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { baseDockerfile, command, preparationEnv, treeDigest } from './context.ts'
 import { saveJson } from './scheduler.ts'
 import { CODEX_HOST, CODEX_MODEL } from './settings.ts'
-import { fullCommit, type Modules, type Plan } from './plan.ts'
+import { fullCommit, planningRefusalReason, type Modules, type Plan } from './plan.ts'
 
 export const CODEX_CI_ARGS = ['--shards', '1', 'test-41-fmk-real-codex.sh']
 export interface CollabManifest {
@@ -129,6 +129,6 @@ export async function readCollabEvidence(output: string, plan: Plan, modules: Mo
     if (rows.some(r => r === null) || JSON.stringify(rows) !== JSON.stringify(evidence.results)) throw new Error('collab1 heavy log/results differ')
     const verdicts = log.split('\n').filter(l => l.startsWith('REAL-AGENT-CODEX-VERDICT'))
     if (verdicts.length !== 1 || !/^REAL-AGENT-CODEX-VERDICT PASS real-[0-9]+-[0-9]+$/.test(verdicts[0]!)) throw new Error('collab1 heavy verdict missing or failed')
-  } catch (error) { evidence.problems.push(`collab1 part missing or invalid: ${error instanceof Error && error.message.startsWith('collab1 ') ? error.message : 'incomplete evidence'}`) }
+  } catch (error) { evidence.problems.push(`collab1 part missing or invalid: ${planningRefusalReason(error) ?? 'incomplete evidence'}`) }
   return evidence
 }

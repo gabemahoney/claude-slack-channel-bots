@@ -264,6 +264,40 @@ function reportIncomplete(output: string, commit: string, reason: string, select
   process.stdout.write(`${resultLine(commit, 'INCOMPLETE', selective, null, candidateMode)} ${reason}; resume with --resume\n`)
   return 2
 }
+interface PreparationFailure {
+  output: string; commit: string; reason: string; selective: boolean; candidateMode: boolean
+  collabOutput?: string; collab1Commit?: string; kit?: KitProvenance
+  candidate?: Plan['candidate']; selection?: ScriptSelection
+}
+function preparationFailureLine(failure: PreparationFailure): string {
+  return `${resultLine(failure.commit, 'FAIL', failure.selective, null, failure.candidateMode)} ${failure.reason}`
+}
+/** Callers supply a canonical reason and only an already validated selection. */
+async function writePreparationFailure(failure: PreparationFailure): Promise<void> {
+  const { output, commit, reason, selective, candidateMode, collab1Commit, kit, candidate, selection } = failure
+  const directory = join(failure.collabOutput ?? output, 'collab1')
+  saveJson(join(output, 'verdict.json'), { outcome: 'FAIL', commit, reasons: [reason], kit, collab1: { directory }, proofOnly: !!collab1Commit, requestedCollab1Commit: collab1Commit,
+    ...(selective ? { selective: true } : {}),
+    ...(candidateMode ? { candidate: { ...candidate, identity: null, collab1: 'not on candidate' } } : {}),
+    ...(selection ? { selection } : {}) })
+  await Bun.write(join(output, 'report.md'), [...kitReport(kit), `Collab1 directory: ${directory}`, '', ...(candidateMode ? ['Non-gate candidate run; Collab1 Codex: not on candidate.', ''] : []), preparationFailureLine(failure), ''].join('\n'))
+}
+/** Preflight can fail before execute owns a lock. Never replace another run. */
+async function writeOuterPreparationFailure(failure: PreparationFailure): Promise<void> {
+  try {
+    mkdirSync(failure.output, { recursive: true, mode: 0o700 })
+    if (!lstatSync(failure.output).isDirectory()) return
+    const opened = openLockFile(join(failure.output, '.lock'))
+    if (!opened.ok) return
+    try {
+      if (opened.value.tryLock().kind !== 'taken') return
+      const records = ['jobs.json', 'plan.json', 'commands.json', 'verdict.json', 'report.md', 'collab1-state.json', 'collab1']
+      // Directory entries protect dangling links too, without reading saved state.
+      if (readdirSync(failure.output).some(name => records.includes(name))) return
+      await writePreparationFailure(failure)
+    } finally { opened.value.release() }
+  } catch { /* Preserve the original safe failure if reports cannot be saved. */ }
+}
 export async function execute(options: Options, mergeOnly = false, merge: MergeOptions = {}, deps: DriverDeps = {}): Promise<number> {
   const { output, commit } = options, repo = resolve(import.meta.dir, '../..')
   const burstIsolation = deps.burstIsolation ?? BURST_ISOLATION
@@ -343,18 +377,13 @@ export async function execute(options: Options, mergeOnly = false, merge: MergeO
     await writeVerdict(output, tree, state.plan, verdict, evidence, state.packageSha256, collab, kit)
     return failure ? 2 : resultExit(verdict.outcome === 'PASS', selectiveRun(state.plan))
   } catch (error) {
-    const reason = error instanceof Error && error.message.startsWith('collab1 proof ') ? error.message : planningRefusalReason(error) ?? 'preparation/resume failed'
+    const reason = planningRefusalReason(error) ?? 'preparation/resume failed'
     const selective = selectiveRun(state?.plan) || options.adCandidateDist !== undefined || options.selection !== undefined
     const candidateMode = state?.plan.candidate !== undefined || options.adCandidateDist !== undefined
     if ((options.resume && !state) || (state && await hasUnfinishedJobs(state, scheduler))) return reportIncomplete(output, commit, reason, selective, candidateMode)
-    const last = `${resultLine(commit, 'FAIL', selective, null, candidateMode)} ${reason}`
-    const directory = join(collabOutput, 'collab1')
-    saveJson(join(output, 'verdict.json'), { outcome: 'FAIL', commit, reasons: [reason], kit, collab1: { directory }, proofOnly: !!collab1Commit, requestedCollab1Commit: collab1Commit,
-      ...(selective ? { selective: true } : {}),
-      ...(candidateMode ? { candidate: { ...state?.plan.candidate, identity: null, collab1: 'not on candidate' } } : {}),
-      ...(validatedSelection ? { selection: validatedSelection } : {}) })
-    await Bun.write(join(output, 'report.md'), [...kitReport(kit), `Collab1 directory: ${directory}`, '', ...(candidateMode ? ['Non-gate candidate run; Collab1 Codex: not on candidate.', ''] : []), last, ''].join('\n'))
-    process.stdout.write(last + '\n')
+    const failure: PreparationFailure = { output, commit, reason, selective, candidateMode, collabOutput, collab1Commit, kit, candidate: state?.plan.candidate, selection: validatedSelection }
+    process.stdout.write(preparationFailureLine(failure) + '\n')
+    try { await writePreparationFailure(failure) } catch { /* Report writes cannot replace the primary safe reason. */ }
     return 2
   } finally { lock.value.release() }
 }
@@ -366,15 +395,18 @@ export async function runSchedLanes(argv: string[], deps: DriverDeps = {}): Prom
       const { output, ...merge } = parseMergeArgs(argv), state: RunState = JSON.parse(readFileSync(join(output, 'jobs.json'), 'utf8'))
       selective = selectiveRun(state.plan)
       return await execute({ output, commit: fullCommit(state.plan.commit), parts: state.plan.parts, resume: true, dryRun: false }, true, merge, deps)
-    } catch { process.stdout.write(`SCHED-LANES ${selective ? 'SELECTIVE ' : ''}FAIL invalid merge directory\n`); return 2 }
+    } catch (error) { process.stdout.write(`SCHED-LANES ${selective ? 'SELECTIVE ' : ''}FAIL ${planningRefusalReason(error) ?? 'invalid merge directory'}\n`); return 2 }
   }
   let options: Options
   try { options = parseArgs(argv) } catch (error) { process.stderr.write(`${(error as Error).message}\n${USAGE}\n`); return 64 }
   try { return await execute(options, false, {}, deps) }
   catch (error) {
     const selective = options.adCandidateDist !== undefined || options.selection !== undefined
-    process.stderr.write(selective ? 'sched-lanes: preparation/resume failed\n' : `sched-lanes: ${(error as Error).message}\n`)
-    process.stdout.write(`${resultLine(options.commit, 'FAIL', selective, null, options.adCandidateDist !== undefined)} preparation/resume failed\n`); return 2
+    const failure: PreparationFailure = { output: options.output, commit: options.commit, reason: planningRefusalReason(error) ?? 'preparation/resume failed', selective, candidateMode: options.adCandidateDist !== undefined }
+    process.stderr.write(`sched-lanes: ${failure.reason}\n`)
+    process.stdout.write(preparationFailureLine(failure) + '\n')
+    await writeOuterPreparationFailure(failure)
+    return 2
   }
 }
 if (import.meta.main) process.exit(await runSchedLanes(process.argv.slice(2)))

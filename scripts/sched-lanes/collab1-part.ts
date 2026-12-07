@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { archiveCommit, preparationEnv, treeDigest } from './context.ts'
-import { commitModules, fullCommit, makePlan } from './plan.ts'
+import { commitModules, fullCommit, makePlan, planningRefusalReason } from './plan.ts'
 import { collectCollab, readCollabEvidence, remoteDirectory, stageCollabKit, startCollab, type Transfer } from './collab1.ts'
 import { saveJson } from './scheduler.ts'
 
@@ -46,7 +46,7 @@ export async function runCollabPart(argv: string[], transfer: Transfer = operato
     outcome = manifest.outcome === 'PASS' && checked.problems.length === 0 ? 'PASS' : 'FAIL'; reason = outcome === 'PASS' ? 'Codex evidence validated' : 'runner or setup failed (see collab1 manifest)'
     record.phase = 'collected'; saveJson(path, record)
   } catch (error) {
-    reason = error instanceof Error && /^(collab1 |invalid arguments)/.test(error.message) ? error.message : 'collab1 preparation or transfer failed'
+    reason = planningRefusalReason(error) ?? 'collab1 preparation or transfer failed'
     if (output) {
       try { saveJson(join(output, 'collab1-failure.json'), { commit, outcome: 'FAIL', reason }) }
       catch { reason += '; failure report could not be saved' }

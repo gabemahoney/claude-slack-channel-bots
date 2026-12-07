@@ -5183,6 +5183,22 @@ be queried, or a submit intent is unconfirmed. Such a run reports
 `INCOMPLETE` with exit 2 and preserves its resumable state; terminal build
 failures release their host lane but still fail the final verdict.
 
+`planningRefusalReason` admits only exact complete messages from
+`PLANNING_REFUSALS` in `plan.ts`, returning the stored kit literal. The
+driver's preparation/resume, outer failure and merge-dispatch catches,
+collab1 operator/evidence catches and coverage/selection verdict wrapper
+share this list, including the six fixed proof-path mismatch messages.
+
+Unmatched preparation errors use `preparation/resume failed`; the collab1
+operator uses `collab1 preparation or transfer failed`, its evidence wrapper
+uses `incomplete evidence`, and merge dispatch uses `invalid merge directory`.
+Outer driver stdout and stderr use the same sanitized reason in either mode.
+
+Its failure artifacts require the output lock and no prior run/result or
+collab1 records; otherwise existing output stays untouched and only the
+stdout/stderr failure is emitted. Unvalidated selectors stay out of these
+outer artifacts.
+
 For candidate overlays, `context.ts` owns the digest manifest in `Plan`/`jobs.json`
 and stages inputs in both image contexts; the heavy context restores the
 candidate client after runtime package installation. `sched-lanes.ts` validates

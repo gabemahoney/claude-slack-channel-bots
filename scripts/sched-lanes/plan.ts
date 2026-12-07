@@ -80,6 +80,49 @@ const PLANNING_REFUSALS = [
   'Lane 2b coverage drift: expected exactly 18 scripts (41,44,45,48,51–64)', 'Lane 2b executor partition drift',
   'Lane overlap', 'Lane job must run test-1 and exactly one script', 'Duplicate or missing planned job',
   'Heavy executor partition drift', 'Duplicate heavy invocation', 'No test-1', 'Burst/Codex overlap', 'Lane prerequisites changed',
+  // Selectors and driver arguments.
+  'Invalid or duplicate --parts', 'Invalid or duplicate script selection', 'Invalid script selection',
+  'Heavy scripts and Claude versions must be selected together', 'Unknown or duplicate burst selection',
+  'Unknown heavy script or Claude version selection', 'Empty script selection', 'Selected job inventory drift',
+  'Unexpected selected-heavy job records', 'Duplicate selected job key', 'Commit lacks compatible heavy-script selection',
+  'Duplicate option', '--ad-candidate-dist needs an absolute directory path', 'Invalid option', '--output required',
+  'collab1 directory must be absolute', 'collab1 directory must differ from the scheduler directory', 'collab1 directory missing',
+  'merge requires DIR', 'invalid merge option',
+  // Runtime-latest, model inputs and output/resume preflight.
+  'Runtime-latest endpoint drift', 'Runtime-latest lookup failed', 'Runtime-latest is not an exact version',
+  'CI_ANTHROPIC_MODEL (and optional CI_ANTHROPIC_AI_MODEL) required', 'CI_ANTHROPIC_BASE_URL required', 'Invalid CI_ANTHROPIC_BASE_URL',
+  'Merge requires an existing run', 'Collab1 overrides require explicit merge',
+  'Output is not empty; use --resume with identical options', 'Cannot open run lock', 'Another driver holds this run',
+  'Resume options differ', 'Burst isolation changed since this run; review before resume', 'Kit changed since this run; review before resume',
+  'Invalid recorded kit hash', 'Recorded tree/context changed', 'Resume AD candidate options differ',
+  'AD candidate dist changed since this run', 'Recorded plan differs from the commit',
+  // Candidate/archive/context checks contain no inspected values.
+  'AD candidate input missing, unreadable or not a regular file', 'Invalid AD candidate manifest',
+  'AD candidate dist needs an absolute directory path', 'AD candidate optional input unreadable',
+  'Recorded AD candidate manifest missing', 'Recorded AD candidate inputs changed', 'AD candidate dist changed during preparation',
+  'AD candidate helper changed during preparation', 'AD candidate runtime client recipe drift', 'Invalid AD candidate build key',
+  'COMMIT does not identify the requested commit', 'AD_PREV_VERSION needs a reviewed binary digest pin',
+  'Generated Dockerfile still needs host build inputs', 'Context/archive contains a symlink',
+  'Context/archive contains a non-regular file', 'npm pack produced no single package',
+  // Scheduler helpers used by resume and dry-run preparation.
+  'Invalid burst isolation mode', 'Codex jobs belong on collab1, never the scheduler', 'Unsupported non-GiB committed memory cap',
+  'Unpinned burst cannot request a host', 'Burst has no assigned host', 'Missing persisted burst canary',
+  // Operator and local collab1 checks, never a prefix match on remote text.
+  'invalid arguments', 'collab1 archived tree changed', 'collab1 resume identity differs',
+  'collab1 already started; use --resume, never rerun', 'collab1 returned another commit',
+  'collab1 proof requires two commits', 'Invalid collab1 run identity',
+  'collab1 SSH/archive failed; check operator host-key, bastion and reachability (no retry)',
+  'collab1 SCP kit failed (no retry)', 'collab1 launch unconfirmed; resume only, never relaunch',
+  'collab1 unreachable or unfinished; verify operator SSH host key/bastion, then resume',
+  'collab1 manifest missing or malformed', 'collab1 manifest identity differs', 'collab1 export hash missing',
+  'Existing collab1 evidence differs; never overlay it', 'collab1 SCP evidence failed', 'Incomplete collab1 evidence transfer',
+  'Unsafe collab1 evidence entry', 'collab1 proof scheduler commit differs', 'collab1 identity/model differs', 'collab1 times invalid',
+  'collab1 evidence missing or changed', 'collab1 lane results malformed', 'collab1 test-1/test-41 incomplete',
+  'collab1 lane verdict failed', 'collab1 heavy metadata differs', 'collab1 heavy log/results differ', 'collab1 heavy verdict missing or failed',
+  // The complete finite COLLAB_PROOF_PATHS inventory, not an arbitrary path suffix.
+  'collab1 proof tests differ: tests/integration', 'collab1 proof tests differ: tests/real-agent',
+  'collab1 proof tests differ: tests/fixtures', 'collab1 proof tests differ: tests/test-helpers',
+  'collab1 proof tests differ: tests/runner.sh', 'collab1 proof tests differ: tests/ci-durations.tsv',
 ]
 
 /** Return our literal, never a commit exception's message or a matching prefix. */

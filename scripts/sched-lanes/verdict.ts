@@ -1,6 +1,6 @@
 import { burstIntegrityProblems, type BurstIdentity } from './integrity.ts'
 import type { MatrixResult } from '../real-agent-matrix.ts'
-import { assertCoverage, assertSelection, selectedJobs, type Job, type Modules, type Plan } from './plan.ts'
+import { assertCoverage, assertSelection, planningRefusalReason, selectedJobs, type Job, type Modules, type Plan } from './plan.ts'
 import { jobContext, jobName, placementProblem, type PlacementState, type Status } from './scheduler.ts'
 import { PARTS } from './settings.ts'
 import type { CollabEvidence } from './collab1.ts'
@@ -73,7 +73,7 @@ export function mergeVerdict(output: string, plan: Plan, evidence: Evidence[], m
   const jobs = plan.selection ? chosen : plan.jobs.filter(job => job.executor === 'scheduler')
   const outcomes: Record<string, Outcome> = Object.fromEntries([...plan.jobs, ...(plan.selectedHeavyJobs ?? [])].map(job => [job.key, 'not selected']))
   const parts: Record<string, Outcome> = Object.fromEntries(PARTS.map(p => [p, plan.selection && !chosen.some(job => job.part === p) ? 'not selected' : 'PASS']))
-  try { assertCoverage(plan, modules); assertSelection(plan, modules) } catch (error) { reasons.push((error as Error).message); for (const p of PARTS) parts[p] = 'FAIL' }
+  try { assertCoverage(plan, modules); assertSelection(plan, modules) } catch (error) { reasons.push(planningRefusalReason(error) ?? 'preparation/resume failed'); for (const p of PARTS) parts[p] = 'FAIL' }
   const seenIds = new Set<string>()
   let candidate: CandidateIdentity | undefined
   for (const item of evidence) {

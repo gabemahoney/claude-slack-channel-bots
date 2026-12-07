@@ -2935,9 +2935,27 @@ as `/ci`. An admission failure submits nothing. The default parts are
 `bursts,heavy,codex`; `--parts bursts` or `--parts bursts,heavy` can prove a
 subset, but without script selectors overall PASS always requires all three parts.
 
-Planning refusals use a fixed kit reason on stdout and, when written, in
-`report.md` and `verdict.json`. Arbitrary exceptions from the commit stay
-`preparation/resume failed`; commit content is never printed as a reason.
+Local preparation and resume exceptions use exact whole-message lookup in
+`PLANNING_REFUSALS` in `scripts/sched-lanes/plan.ts`. It covers fixed kit
+refusals for inventory/selection, models, runtime-latest, candidates,
+archive/context construction, output/locks, resume and collab1 checks.
+
+The stdout failure line, `verdict.json` reasons and `report.md` use the same
+reviewed literal when artifacts are written. Arbitrary commit, native and
+derived error text becomes `preparation/resume failed`; only complete list
+entries match, including for proof messages. An outer driver failure also
+prints `sched-lanes: <safe reason>` on stderr in both full and selective
+modes, with that same generic fallback for unmatched exceptions.
+
+Outer-failure artifacts are written only after taking the output lock and
+confirming there are no prior plan, job, command, verdict/report or collab1
+state/evidence records. Otherwise the failure is reported only on stdout
+and stderr, preserving existing records. If artifact writing fails, the
+original safe reason and exit 2 are preserved.
+
+Merge argument/directory dispatch reports a listed fixed refusal or
+`invalid merge directory`, exits 2 and writes no result artifacts at that
+boundary.
 
 Without script selection, the operator runs the separate Codex entry from a
 dev2 shell that has the bastion configuration and pinned SSH key, using the
@@ -2953,6 +2971,12 @@ The main driver never uses SSH. The operator command uses plain
 archive to a new run directory. `--resume` on the operator command only
 collects that existing run; it never launches it again. A host-key/bastion
 failure is FAIL. Neither command changes known_hosts.
+
+For local planning or transfer exceptions, the operator's
+`SCHED-LANES-COLLAB1 FAIL` line and, when writable, `collab1-failure.json`
+use the same exact refusal list, with `collab1 preparation or transfer failed`
+for unmatched errors. These failures exit 1. If the failure file cannot be
+saved, the line adds `; failure report could not be saved`.
 
 The remote parent and each run directory are mode 0700. Archive extraction
 and the runner use an explicit `umask 022`, retaining checkout modes (0644
@@ -3004,6 +3028,9 @@ verdict records `proofOnly: true`, both commits and each matching object
 hash; the report labels it as proof only. It is not a release gate. Normal
 merge requires the same commit in all three parts and never infers this
 exception from a manifest or an earlier merge.
+
+Proof mismatch reporting admits only complete reviewed messages for these
+six fixed test-input paths.
 
 Collab1 provides Docker, its existing owner-1000/mode-0600 Codex sign-in and
 `model = "gpt-6.1-sol"`, plus Bun on `~/.local/bin` (1.4.5 satisfies the
@@ -3466,6 +3493,11 @@ as its own verdict line. The runners scan login generations on collab1;
 the kit additionally applies the existing diagnostic secret scanner to
 copied evidence. Without script selection, missing or mismatched collab1
 evidence is FAIL.
+
+Collab1 evidence exceptions use the same exact refusal list inside
+`collab1 part missing or invalid: <reason>`; unmatched exceptions use
+`incomplete evidence` as the detail. Coverage/selection verdict exceptions
+also use that list, falling back to `preparation/resume failed`.
 
 For runs without a candidate overlay or script selection, the final line is
 `SCHED-LANES PASS|FAIL <commit>` with failure reasons.

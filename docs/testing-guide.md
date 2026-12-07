@@ -16,6 +16,14 @@ floor, archived disk closure, derived count reports, fixed planning-refusal
 reasons, fake scheduler and SSH/SCP adapters, submit-once host lanes, strict failure merge and retained evidence. No unit
 test calls the real scheduler, SSH, Docker or model network.
 
+Pin local refusal classes handled by the exact list in `plan.ts`, including
+full/selective stdout, stderr and written verdict/report reasons. Cover safe
+outer-failure artifacts, held-lock and prior-run preservation, collab1
+operator/evidence and verdict wrappers, and the six finite proof mismatches.
+Near matches, forged prefixes, native/derived errors and archived exceptions
+must retain their generic fallbacks without raw selectors or error text;
+keep the CR3-1 and AI-criteria secrecy controls green.
+
 Pin selected-heavy `--keep-going` placement and the 600-second collection
 reserve in submission and dry-run commands, archived-runner support refusal
 before submission, retention of all nine result rows when one fails, and
