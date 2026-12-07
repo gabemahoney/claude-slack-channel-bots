@@ -2,17 +2,18 @@
 
 For lane 2b and the heavy run on the shared development box, follow
 [the scheduler lanes kit](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run).
-The 17 bursts and 58 Claude invocations run on scheduler hosts; test-41 and
-15 Codex trials run through the operator entry on collab1, using its own
-login and gpt-6.1-sol. The main driver never uses SSH. All three parts must
+The 17 bursts and commit-derived heavy Claude invocations run on scheduler
+hosts; test-41 and the commit-derived Codex trials run through the operator
+entry on collab1, using its own login and gpt-6.1-sol. The main driver never uses SSH. All three parts must
 pass, with unchanged assertions and Codex credential isolation.
 The remote helper refuses all Claude environment variables and `GH_TOKEN`.
 The proof-only commit exception and its test-tree equality check are documented
 with that procedure; normal full-check evidence requires one commit.
 
 Test `scripts/sched-lanes/` with `tests/sched-lanes.test.ts`: clean archived
-contexts, commit-derived coverage, fake scheduler and SSH/SCP adapters,
-submit-once host lanes, strict failure merge and retained evidence. No unit
+contexts, constants-derived per-container coverage, the reviewed inventory
+floor, archived disk closure, derived count reports, fixed planning-refusal
+reasons, fake scheduler and SSH/SCP adapters, submit-once host lanes, strict failure merge and retained evidence. No unit
 test calls the real scheduler, SSH, Docker or model network.
 
 ## Framework

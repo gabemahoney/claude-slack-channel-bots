@@ -1240,7 +1240,9 @@ receipted pre-pause turn, cumulative delivery checks remain 14, 34 and 54 items.
 #### Heavy inventory and invocation
 
 For the full check, use the [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) kit: three scheduler Claude jobs
-(12/34/12 invocations) plus the operator-run collab1 Codex part (15 trials).
+plus the operator-run collab1 Codex part, with invocation counts derived from
+the commit's exported matrix constants and checked against the reviewed
+floor and archived script inventory.
 These test containers never run on dev2. The local runner below remains the
 reference and runs the Codex selection on collab1.
 
@@ -2651,7 +2653,7 @@ Test-1 is repeated bootstrap, excluded from workload partition counts.
 | Lane 2a | Existing scheduler native Claude/package-install lane, including test-13 and test-47. |
 | Exclusive | Scheduler test-1 then test-31, separately. |
 | Lane 2b | `sched-lanes`: 17 exclusive scheduler bursts, two at a time by default, plus operator-run test-41 on collab1. |
-| Heavy | `sched-lanes`: 58 scheduler Claude invocations plus 15 operator-run Codex trials on collab1. |
+| Heavy | `sched-lanes`: commit-derived Claude invocations on scheduler hosts plus commit-derived operator-run Codex trials on collab1. |
 
 Use the [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) instructions for submission, operator handoff,
 resume and `merge DIR`. The main driver never uses SSH. A missing or failed

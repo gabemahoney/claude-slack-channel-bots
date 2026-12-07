@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync } from 'node:fs'
+import { lstatSync, readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type * as Ci from '../ci-run.ts'
@@ -41,7 +41,7 @@ export function jobTimeout(expected: number, ci: Pick<typeof Ci, 'shardLimitMs'>
   return { timeoutMinutes, deadlineSeconds }
 }
 const LANE2B = [41, 44, 45, 48, ...Array.from({ length: 14 }, (_, i) => 51 + i)]
-// A coverage oracle, not the planner. Changes need an explicit inventory review.
+// Reviewed coverage floor, independent of the commit's growing inventory.
 const HEAVY_COMMON = [
   ...['32-order', '33-keys', '34-compact', '35-restarts', '36-crash', '37-mcp', '38-cron', '39-fidelity', '40-downgrade']
     .map(s => `integration/test-${s.split('-')[0]}-fmk-real-${s.slice(3)}.sh:1:default`),
@@ -49,6 +49,78 @@ const HEAVY_COMMON = [
 ]
 const HEAVY_AI = [11, 12, 15, 20, 23, 91, 106].flatMap(ac => [1, 2, 3].map(t => `real-agent/test-${100 + ac}-fmk-real-ai-ac${ac}.sh:${t}:opus`))
 const HEAVY_CODEX = [11, 12, 15, 20, 106].flatMap(ac => [1, 2, 3].map(t => `real-agent/test-${100 + ac}-fmk-real-codex-ai-ac${ac}.sh:${t}:default`))
+const LATENCY = 'test-103-fmk-real-latency100.sh'
+const HEAVY_REFUSALS = {
+  constants: 'Heavy inventory constants drift',
+  floor: 'Heavy reviewed inventory floor missing',
+  disk: 'Heavy inventory disk closure drift: missing, unlisted or unsafe script',
+  shape: 'Heavy coverage drift: expected three Claude containers and one Codex container',
+  inventory: 'Heavy per-container invocation inventory drift',
+  versions: 'Heavy native-version/container drift',
+} as const
+const PLANNING_REFUSALS = [
+  ...Object.values(HEAVY_REFUSALS),
+  'COMMIT must be a full 40-hex SHA', 'Missing positive duration estimate', 'Invalid committed shard limit', 'Timeout exceeds scheduler limit',
+  'Lane 2b coverage drift: expected exactly 18 scripts (41,44,45,48,51–64)', 'Lane 2b executor partition drift',
+  'Lane overlap', 'Lane job must run test-1 and exactly one script', 'Duplicate or missing planned job',
+  'Heavy executor partition drift', 'Duplicate heavy invocation', 'No test-1', 'Burst/Codex overlap', 'Lane prerequisites changed',
+]
+
+/** Return our literal, never a commit exception's message or a matching prefix. */
+export function planningRefusalReason(error: unknown): string | undefined {
+  return error instanceof Error ? PLANNING_REFUSALS.find(reason => reason === error.message) : undefined
+}
+function uniqueValues<T>(values: readonly T[], valid: (value: T) => boolean): boolean {
+  return Array.isArray(values) && values.every(valid) && new Set(values).size === values.length
+}
+/** Kit composition from constants only: never consult the commit's planner. */
+function heavyInventory(matrix: Modules['matrix'], latest: string): string[][] {
+  const { MATRIX_VERSIONS, GATE_SLUGS, HEAVY_SCRIPTS, AI_VERSION, AI_CRITERIA, CODEX_AI_CRITERIA } = matrix
+  const criterion = (ac: number) => Number.isSafeInteger(ac) && ac > 0 && Number.isSafeInteger(100 + ac)
+  if (JSON.stringify(MATRIX_VERSIONS) !== '["2.1.280","2.1.296"]' || AI_VERSION !== MATRIX_VERSIONS[1]
+    || !/^\d+\.\d+\.\d+$/.test(latest) || /[\r\n]/.test(latest)
+    || !uniqueValues(GATE_SLUGS, slug => typeof slug === 'string' && /^[a-z0-9-]+$/.test(slug) && !/\s/.test(slug)) || GATE_SLUGS.length !== 9
+    || !uniqueValues(HEAVY_SCRIPTS, file => typeof file === 'string' && /^test-[0-9]+-fmk-real-[a-z0-9-]+\.sh$/.test(file) && !/\s/.test(file))
+    || !uniqueValues(AI_CRITERIA, criterion) || !uniqueValues(CODEX_AI_CRITERIA, criterion)) throw new Error(HEAVY_REFUSALS.constants)
+  const common = [
+    ...GATE_SLUGS.map((slug, i) => `integration/test-${32 + i}-fmk-real-${slug}.sh:1:default`),
+    ...HEAVY_SCRIPTS.filter(file => file !== LATENCY).map(file => `real-agent/${file}:1:default`),
+  ]
+  const required = [...MATRIX_VERSIONS, latest].map((version, i) => [
+    ...common,
+    ...(i < MATRIX_VERSIONS.length && version === AI_VERSION ? [
+      `real-agent/${LATENCY}:1:default`,
+      ...AI_CRITERIA.flatMap(ac => [1, 2, 3].map(trial => `real-agent/test-${100 + ac}-fmk-real-ai-ac${ac}.sh:${trial}:opus`)),
+    ] : []),
+  ])
+  required.push(CODEX_AI_CRITERIA.flatMap(ac => [1, 2, 3].map(trial => `real-agent/test-${100 + ac}-fmk-real-codex-ai-ac${ac}.sh:${trial}:default`)))
+  const floor = [HEAVY_COMMON, [...HEAVY_COMMON, `real-agent/${LATENCY}:1:default`, ...HEAVY_AI], HEAVY_COMMON, HEAVY_CODEX]
+  if (!HEAVY_SCRIPTS.some(file => file === LATENCY) || floor.some((entries, i) => entries.some(entry => !required[i]!.includes(entry)))) throw new Error(HEAVY_REFUSALS.floor)
+  if (required.some(entries => new Set(entries).size !== entries.length)) throw new Error('Duplicate heavy invocation')
+  return required
+}
+function assertScriptFiles(tree: string, scripts: Iterable<string>): void {
+  for (const script of scripts) {
+    if (!/^(?:integration|real-agent)\/test-[a-z0-9-]+\.sh$/.test(script) || /\s/.test(script)) throw new Error(HEAVY_REFUSALS.disk)
+    try {
+      if (!lstatSync(join(tree, 'tests', script)).isFile()) throw new Error(HEAVY_REFUSALS.disk)
+    } catch { throw new Error(HEAVY_REFUSALS.disk) }
+  }
+}
+function assertDiskInventory(tree: string, inventory: string[][], heavyNames: string[]): void {
+  const scripts = new Set(inventory.flat().map(spec => spec.split(':')[0]!))
+  const real = new Set([...scripts].filter(script => script.startsWith('real-agent/')).map(script => script.slice('real-agent/'.length)))
+  const disk = heavyNames.filter(name => /^test-.*-fmk-real-.*\.sh$/.test(name))
+  if (disk.length !== real.size || disk.some(name => !real.has(name))) throw new Error(HEAVY_REFUSALS.disk)
+  assertScriptFiles(tree, scripts)
+}
+/** Numeric summaries are derived output, never an inventory oracle or saved input. */
+export function inventoryCounts(plan: Plan): { claudeByContainer: number[]; claude: number; codex: number; total: number } {
+  const claudeByContainer = plan.jobs.filter(job => job.matrix).map(job => job.matrix!.invocations.length)
+  const claude = claudeByContainer.reduce((sum, count) => sum + count, 0)
+  const codex = plan.jobs.reduce((sum, job) => sum + (job.codex?.invocations.length ?? 0), 0)
+  return { claudeByContainer, claude, codex, total: claude + codex }
+}
 
 /** Independent inventory guard; planning still comes from the target commit. */
 export function assertCoverage(plan: Plan, modules: Modules): void {
@@ -63,14 +135,15 @@ export function assertCoverage(plan: Plan, modules: Modules): void {
   if (lane.some(j => j.scripts.length !== 2 || modules.ci.fileNameNumber(j.scripts[0]!) !== 1)) throw new Error('Lane job must run test-1 and exactly one script')
   const claude = plan.jobs.filter(j => j.part === 'heavy')
   const codex = plan.jobs.filter(j => j.codex !== undefined)
-  if (JSON.stringify(claude.map(j => j.matrix?.invocations.length)) !== '[12,34,12]' || codex.length !== 1 || codex[0]?.codex?.invocations.length !== 15) throw new Error('Heavy coverage drift: expected 58 Claude + 15 Codex invocations')
+  if (claude.length !== 3 || claude.some(j => !j.matrix || j.codex) || codex.length !== 1 || codex[0]!.matrix
+    || codex[0]!.part !== 'codex' || codex[0]!.codex!.agent !== 'codex' || codex[0]!.codex!.localOnly !== true) throw new Error(HEAVY_REFUSALS.shape)
   if (new Set(plan.jobs.map(j => j.key)).size !== 22 || plan.jobs.length !== 22) throw new Error('Duplicate or missing planned job')
   if (claude.some(j => j.executor !== 'scheduler') || codex[0]!.executor !== 'collab1') throw new Error('Heavy executor partition drift')
-  const required = [HEAVY_COMMON, [...HEAVY_COMMON, 'real-agent/test-103-fmk-real-latency100.sh:1:default', ...HEAVY_AI], HEAVY_COMMON, HEAVY_CODEX]
+  const required = heavyInventory(modules.matrix, plan.latest)
   const actual = [...claude, ...codex].map(j => (j.matrix?.invocations ?? j.codex!.invocations).map(i => `${i.script}:${i.trial}:${i.model}`))
-  if (JSON.stringify(actual) !== JSON.stringify(required)) throw new Error('Heavy per-container invocation inventory drift')
+  if (JSON.stringify(actual) !== JSON.stringify(required)) throw new Error(HEAVY_REFUSALS.inventory)
   if (claude[0]!.matrix!.version !== '2.1.280' || claude[1]!.matrix!.version !== '2.1.296' || claude[2]!.matrix!.version !== plan.latest
-    || claude.some((j, i) => j.matrix!.runtimeLatest !== (i === 2))) throw new Error('Heavy native-version/container drift')
+    || claude.some((j, i) => j.matrix!.runtimeLatest !== (i === 2))) throw new Error(HEAVY_REFUSALS.versions)
   for (const job of [...claude, ...codex]) {
     const specs = (job.matrix?.invocations ?? job.codex!.invocations).map(i => `${i.script}:${i.trial}:${i.model}`)
     if (new Set(specs).size !== specs.length) throw new Error('Duplicate heavy invocation')
@@ -97,6 +170,7 @@ export function makePlan(tree: string, modules: Modules, input: Omit<Plan, 'jobs
       cgroups: isCodex ? 'readonly' : 'writable', network: isCodex ? 'on' : 'off', ...jobTimeout(expectedSeconds, ci) }
   }
   const heavyNames = readdirSync(join(tree, 'tests/real-agent'))
+  assertDiskInventory(tree, heavyInventory(matrix, input.latest), heavyNames)
   const jobs: Job[] = [...bursts.map(n => lane(n, false)), ...codexScripts.map(n => lane(n, true))]
   const heavyBase = { scripts: [], expectedSeconds: 0, cpus: ci.CPUS_PER_SHARD, cgroups: 'readonly' as const, network: 'on' as const, timeoutMinutes: Math.ceil(matrix.MATRIX_TIMEOUT_MS / 60000), deadlineSeconds: Math.ceil(matrix.MATRIX_TIMEOUT_MS / 1000) }
   matrix.matrixPlan(input.latest, matrix.discoverGateScripts(names), heavyNames).forEach((job, index) => jobs.push({ ...heavyBase, key: `job-${index + 1}`, part: 'heavy', executor: 'scheduler', memory: ci.SHARD_MEMORY_CAP_BYTES, matrix: job }))
@@ -107,5 +181,6 @@ export function makePlan(tree: string, modules: Modules, input: Omit<Plan, 'jobs
   const plan: Plan = { ...input, commit: fullCommit(input.commit), codexModel: CODEX_MODEL, pids: ci.SHARD_PIDS_LIMIT, canaryBytes: ci.CANARY_BYTES, jobs,
     otherLanes: { lane1: remaining.filter(n => !lane2a.includes(n) && !exclusive.includes(n)), lane2a, exclusive } }
   assertCoverage(plan, modules)
+  assertScriptFiles(tree, plan.jobs.flatMap(job => job.matrix?.invocations.map(i => i.script) ?? job.codex?.invocations.map(i => i.script) ?? job.scripts.map(script => `integration/${script}`)))
   return plan
 }

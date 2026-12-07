@@ -25,9 +25,45 @@ const roots: string[] = []
 const goodCollab = { problems: [], results: [] }
 const ISOLATIONS: BurstIsolation[] = ['exclusive-parallel', 'exclusive-serial', 'exclusive-per-host', 'shared-per-host']
 const UNPINNED_ISOLATIONS: BurstIsolation[] = ['exclusive-parallel', 'exclusive-serial']
+// dev2: fresh driver 4.93 s, placement matrices 4.37–4.57 s, sibling merge 2.57 s.
+// Archive/pack/proof children allow 120 s; add 15 s (about 3x the measured max)
+// for remaining case work, scheduling, output and cleanup on a loaded host.
+const SLOW_DRIVER_CASE_TIMEOUT_MS = 120_000 + 15_000
 function scratch(): string { const root = mkdtempSync(join(tmpdir(), 'sched-lanes-test-')); roots.push(root); return root }
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
 function plan(): Plan { return makePlan(repo, modules, { commit: sha, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' }) }
+// Compose the oracle from constants, independently of matrixPlan/discoverGateScripts.
+function expectedHeavy(m: typeof matrix, latest: string): matrix.MatrixJob[] {
+  const gates = m.GATE_SLUGS.map((slug, i) => `integration/test-${32 + i}-fmk-real-${slug}.sh`)
+  const latency = 'test-103-fmk-real-latency100.sh'
+  const common = [...gates, ...m.HEAVY_SCRIPTS.filter(file => file !== latency).map(file => `real-agent/${file}`)]
+    .map(script => ({ script, trial: 1, model: 'default' as const }))
+  return [...m.MATRIX_VERSIONS, latest].map((version, i) => ({ version, runtimeLatest: i === m.MATRIX_VERSIONS.length,
+    invocations: [...common, ...(i < m.MATRIX_VERSIONS.length && version === m.AI_VERSION ? [
+      { script: `real-agent/${latency}`, trial: 1, model: 'default' as const },
+      ...m.AI_CRITERIA.flatMap(ac => [1, 2, 3].map(trial => ({ script: `real-agent/test-${100 + ac}-fmk-real-ai-ac${ac}.sh`, trial, model: 'opus' as const }))),
+    ] : [])] }))
+}
+function expectHeavyContents(p: Plan, m: typeof matrix) {
+  expect(p.jobs.filter(j => j.matrix).map(j => j.matrix)).toEqual(expectedHeavy(m, p.latest))
+  expect(p.jobs.find(j => j.codex)!.codex!.invocations).toEqual(m.CODEX_AI_CRITERIA.flatMap(ac => [1, 2, 3]
+    .map(trial => ({ script: `real-agent/test-${100 + ac}-fmk-real-codex-ai-ac${ac}.sh`, trial, model: 'default' }))))
+}
+function editMatrix(tree: string, before: string, after: string) {
+  const path = join(tree, 'scripts/real-agent-matrix.ts'), text = readFileSync(path, 'utf8')
+  expect(text.split(before)).toHaveLength(2)
+  writeFileSync(path, text.replace(before, after))
+}
+function growHeavyTree(tree: string) {
+  const additions = [105, 106, 107].map(n => `test-${n}-fmk-real-fixture-${n}.sh`)
+  editMatrix(tree, "  'test-104-fmk-real-idle-compact.sh',", "  'test-104-fmk-real-idle-compact.sh',\n" + additions.map(file => `  '${file}',`).join('\n'))
+  // Main's reference matrix enumerates four entries by index. The synthetic
+  // commit's planner must include its additions, like the grown branch does.
+  editMatrix(tree,
+    "...HEAVY_SCRIPTS.slice(0, 2).map(file => ({ script: `real-agent/${file}`, trial: 1, model: 'default' as const })),\n    { script: `real-agent/${HEAVY_SCRIPTS[3]}`, trial: 1, model: 'default' as const },",
+    "...HEAVY_SCRIPTS.filter(file => file !== 'test-103-fmk-real-latency100.sh').map(file => ({ script: `real-agent/${file}`, trial: 1, model: 'default' as const })),")
+  for (const file of additions) writeFileSync(join(tree, 'tests/real-agent', file), '#!/bin/sh\nexit 0\n')
+}
 function identity(p: Plan) {
   return { packageSha256: 'c'.repeat(64), canaries: Object.fromEntries(p.jobs.filter(j => j.part === 'bursts').map((j, i) => [j.key, (i + 1).toString(16).padStart(ci.CANARY_LENGTH, '0')])),
     burstIsolation: 'shared-per-host' as BurstIsolation, mutex: null as string | null, hosts: [...BURST_HOSTS], jobs: Object.fromEntries(p.jobs.filter(j => j.executor === 'scheduler').map((j, i) => [j.key, { phase: 'submitted' as const, id: `job${i}`, host: BURST_HOSTS[0] as string | null }])) }
@@ -108,8 +144,7 @@ describe('scheduler plan and options', () => {
     const p = plan()
     expect(p.jobs.filter(j => j.part === 'bursts')).toHaveLength(17)
     expect(p.jobs.filter(j => j.part === 'codex' && !j.codex)).toHaveLength(1)
-    expect(p.jobs.map(j => j.matrix?.invocations.length).filter(Boolean)).toEqual([12, 34, 12])
-    expect(p.jobs.at(-1)!.codex!.invocations).toHaveLength(15)
+    expectHeavyContents(p, matrix)
     expect(p.otherLanes.lane2a).toHaveLength(11)
     expect(p.otherLanes.exclusive).toEqual(['test-31-fmk-ack-burst.sh'])
     expect(() => assertCoverage(p, modules)).not.toThrow()
@@ -654,9 +689,7 @@ describe('scheduler evidence collection', () => {
 describe('clean commit and collab1 operator boundary', () => {
   test('archive imports and contexts use the commit, excluding uncommitted kit/source', async () => {
     const root = scratch()
-    const revision = Bun.spawnSync(['git', '-C', repo, 'rev-parse', 'HEAD'], { env: hostSafeChildEnv(root, { tools: ['git'] }), stdout: 'pipe', stderr: 'pipe' })
-    expect(revision.exitCode).toBe(0)
-    const commit = revision.stdout.toString().trim(), tree = archiveCommit(repo, commit, root)
+    const commit = fixtureGit(repo, root, 'rev-parse', 'HEAD'), tree = archiveCommit(repo, commit, root)
     const archived = await commitModules(tree)
     const p = makePlan(tree, archived, { commit, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' })
     expect(p.jobs.filter(j => j.executor === 'scheduler')).toHaveLength(20)
@@ -679,7 +712,7 @@ describe('clean commit and collab1 operator boundary', () => {
     const proof = proveCollabCommit(repo, commit, commit, root)
     expect(proof.objects.map(o => o.path)).toEqual([...COLLAB_PROOF_PATHS])
     expect(proof.objects.every(o => o.scheduler === o.collab1 && /^[a-f0-9]{40}$/.test(o.scheduler))).toBe(true)
-  }, 60000)
+  })
   test('transport sends only archived tree/plain kit; no host-key options, no credential', async () => {
     const calls: { argv: string[]; input?: Uint8Array }[] = []
     const transfer = { async call(argv: string[], input?: Uint8Array) { calls.push({ argv, input }); return { code: 0, text: '' } } }
@@ -881,43 +914,59 @@ async function checkedWriteVerdict(...args: Parameters<typeof writeVerdict>) {
   try { await writeVerdict(...args) } finally { write.mockRestore() }
   const files = ['verdict.json', 'report.md', 'real-agent-failures.jsonl', ...args[2].jobs.filter(j => j.matrix || j.codex).map(j => `${j.key}.json`)]
   assertNoLeak({ output, files: files.map(file => writtenFile(join(args[0], file))) })
+  return output.join('')
 }
 
-let cachedProofCommit: string | undefined
-function proofCommitFixture(): string {
-  if (cachedProofCommit) return cachedProofCommit
-  const root = scratch()
-  const revision = Bun.spawnSync(['git', '-C', repo, 'rev-parse', 'HEAD', 'HEAD^{tree}'], { env: hostSafeChildEnv(root, { tools: ['git'] }), stdout: 'pipe', stderr: 'pipe' })
-  expect(revision.exitCode).toBe(0)
-  const [head, tree] = revision.stdout.toString().trim().split('\n')
-  const created = Bun.spawnSync(['git', '-C', repo, 'commit-tree', tree!, '-p', 'HEAD', '-m', 'sched-lanes proof fixture'], {
-    env: hostSafeChildEnv(root, { tools: ['git'], extras: {
-      GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'test@example.invalid',
-      GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'test@example.invalid',
-    } }), stdout: 'pipe', stderr: 'pipe',
+function fixtureGit(tree: string, home: string, ...args: string[]): string {
+  const result = Bun.spawnSync(['git', '-C', tree, ...args], {
+    env: hostSafeChildEnv(home, { tools: ['git'], extras: { GIT_CONFIG_NOSYSTEM: '1' } }),
+    stdout: 'pipe', stderr: 'pipe', timeout: 10000,
   })
-  expect(created.exitCode, created.stderr.toString()).toBe(0)
-  const commit = created.stdout.toString().trim()
+  expect(result.exitCode, result.stderr.toString()).toBe(0)
+  return result.stdout.toString().trim()
+}
+function configureFixtureGit(tree: string, home: string) {
+  fixtureGit(tree, home, 'config', 'user.name', 'Fixture')
+  fixtureGit(tree, home, 'config', 'user.email', 'test@example.invalid')
+  fixtureGit(tree, home, 'config', 'commit.gpgsign', 'false')
+}
+type ProofFixture = { commit: string; driver: typeof import('../scripts/sched-lanes/sched-lanes.ts') }
+let cachedProofFixture: ProofFixture | undefined
+afterEach(() => { cachedProofFixture = undefined })
+async function proofCommitFixture(): Promise<ProofFixture> {
+  if (cachedProofFixture) return cachedProofFixture
+  const root = scratch(), home = join(root, 'git-home'), tree = join(root, 'repo')
+  mkdirSync(home)
+  // The shared clone reads source objects through an alternate; all refs,
+  // index changes and new commit objects belong to this disposable repository.
+  fixtureGit(root, home, 'clone', '--shared', '--no-checkout', '--', repo, tree)
+  fixtureGit(tree, home, 'checkout', '--detach', 'HEAD')
+  configureFixtureGit(tree, home)
+  const head = fixtureGit(tree, home, 'rev-parse', 'HEAD')
+  fixtureGit(tree, home, 'commit', '--quiet', '--allow-empty', '-m', 'sched-lanes proof fixture')
+  const commit = fixtureGit(tree, home, 'rev-parse', 'HEAD')
   expect(commit).toMatch(/^[a-f0-9]{40}$/)
   expect(commit).not.toBe(head)
-  const diff = Bun.spawnSync(['git', '-C', repo, 'diff', '--quiet', 'HEAD', commit, '--', ...COLLAB_PROOF_PATHS], { env: hostSafeChildEnv(root, { tools: ['git'] }), stdout: 'pipe', stderr: 'pipe' })
-  expect(diff.exitCode).toBe(0)
-  cachedProofCommit = commit
-  return commit
+  fixtureGit(tree, home, 'diff', '--quiet', head, commit, '--', ...COLLAB_PROOF_PATHS)
+  // execute() resolves its proof repository relative to its own kit location.
+  cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
+  const driver: ProofFixture['driver'] = await import(join(tree, 'scripts/sched-lanes/sched-lanes.ts'))
+  cachedProofFixture = { commit, driver }
+  return cachedProofFixture
 }
 
-async function driverFixture() {
+async function driverFixture(editTree?: (tree: string) => void, recordedPlan?: Plan) {
   const root = scratch()
-  const revision = Bun.spawnSync(['git', '-C', repo, 'rev-parse', 'HEAD'], { env: hostSafeChildEnv(root, { tools: ['git'] }), stdout: 'pipe', stderr: 'pipe' })
-  expect(revision.exitCode).toBe(0)
-  const commit = revision.stdout.toString().trim(), tree = archiveCommit(repo, commit, root), archived = await commitModules(tree)
-  const p = makePlan(tree, archived, { commit, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' })
+  const commit = fixtureGit(repo, root, 'rev-parse', 'HEAD'), tree = archiveCommit(repo, commit, root)
+  editTree?.(tree)
+  const archived = await commitModules(tree)
+  const p = recordedPlan ? { ...recordedPlan, commit } : makePlan(tree, archived, { commit, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' })
   const treeHash = treeDigest(tree), kitHash = treeDigest(join(repo, 'scripts/sched-lanes'))
-  return { root, commit, p, treeHash, kitHash }
+  return { root, commit, p, tree, archived, treeHash, kitHash }
 }
 
-async function completeDriverFixture() {
-  const fixture = await driverFixture(), { root, p, commit, treeHash, kitHash } = fixture
+async function completeDriverFixture(editTree?: (tree: string) => void, recordedPlan?: Plan) {
+  const fixture = await driverFixture(editTree, recordedPlan), { root, p, commit, treeHash, kitHash } = fixture
   const s = { ...state(p), treeHash, kitHash, contexts: {} }, rows = evidence(p, root)
   s.jobs = Object.fromEntries(rows.map(e => [e.key, { phase: 'submitted' as const, id: e.id, host: BURST_HOSTS[0] }]))
   const collab = collabFixture(root, p); collab.m.commit = commit; collab.write()
@@ -933,11 +982,143 @@ async function completeDriverFixture() {
 
 async function capturedDriver(output: string, action: () => Promise<number>) {
   const stdout: string[] = [], write = spyOn(process.stdout, 'write').mockImplementation(chunk => { stdout.push(String(chunk)); return true })
+  const stderr: string[] = [], writeError = spyOn(process.stderr, 'write').mockImplementation(chunk => { stderr.push(String(chunk)); return true })
   let code: number
-  try { code = await action() } finally { write.mockRestore() }
-  assertNoLeak({ stdout, files: ['verdict.json', 'report.md', 'real-agent-failures.jsonl'].filter(f => existsSync(join(output, f))).map(f => writtenFile(join(output, f))) })
-  return { code, stdout: stdout.join('') }
+  try { code = await action() } finally { write.mockRestore(); writeError.mockRestore() }
+  assertNoLeak({ stdout, stderr, files: ['verdict.json', 'report.md', 'real-agent-failures.jsonl'].filter(f => existsSync(join(output, f))).map(f => writtenFile(join(output, f))) })
+  return { code, stdout: stdout.join(''), stderr: stderr.join('') }
 }
+
+describe('derived heavy inventory regression', () => {
+  test('a fresh driver persists the grown commit counts in plan.json without submitting jobs or using the network', async () => {
+    const { root, tree, archived } = await driverFixture(growHeavyTree, plan())
+    // Run today's kit against the synthetic commit, even before that kit's fix
+    // has been committed. The archived matrix remains the synthetic input.
+    cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
+    const home = join(root, 'git-home'); mkdirSync(home)
+    fixtureGit(tree, home, 'init', '-q'); configureFixtureGit(tree, home)
+    fixtureGit(tree, home, 'add', '.'); fixtureGit(tree, home, 'commit', '-q', '-m', 'grown heavy fixture')
+    const commit = fixtureGit(tree, home, 'rev-parse', 'HEAD'), output = join(root, 'fresh-run')
+    const driver: typeof import('../scripts/sched-lanes/sched-lanes.ts') = await import(join(tree, 'scripts/sched-lanes/sched-lanes.ts'))
+    const calls: string[] = []
+    const scheduler: Scheduler = {
+      async submit() { calls.push('submit'); throw new Error('fixture forbids scheduler') },
+      async status() { calls.push('status'); throw new Error('fixture forbids scheduler') },
+      async wait() { calls.push('wait'); throw new Error('fixture forbids scheduler') },
+    }
+    const fetches: string[] = []
+    const fetch = spyOn(globalThis, 'fetch').mockImplementation((async (url: string | URL | Request) => {
+      fetches.push(String(url))
+      expect(String(url)).toMatch(/^https:\/\/storage\.googleapis\.com\/claude-code-dist-[a-z0-9-]+\/claude-code-releases\/latest$/)
+      return new Response('2.1.999\n')
+    }) as typeof globalThis.fetch)
+    let result: Awaited<ReturnType<typeof capturedDriver>>
+    try { result = await capturedDriver(output, () => driver.runSchedLanes([commit, '--output', output, '--parts', 'bursts', '--dry-run'], { scheduler })) }
+    finally { fetch.mockRestore() }
+    expect(calls).toEqual([]); expect(fetches).toHaveLength(1)
+    expect(result.code).toBe(0); expect(result.stdout).toContain('SCHED-LANES DRY-RUN')
+    const persisted: Plan = JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))
+    expect(persisted.commit).toBe(commit)
+    expectHeavyContents(persisted, archived.matrix)
+    expect(persisted.jobs.filter(j => j.matrix).map(j => j.matrix!.invocations.length)).toEqual([15, 37, 15])
+    expect(persisted.jobs.find(j => j.codex)!.codex!.invocations).toHaveLength(15)
+    assertNoLeak({ plan: writtenFile(join(output, 'plan.json')), commands: writtenFile(join(output, 'commands.json')) })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test('an archived matrix grown by three scripts plans exact contents and counts and passes the independent merge re-check', async () => {
+    const { root, tree, p, archived } = await driverFixture(growHeavyTree)
+    expectHeavyContents(p, archived.matrix)
+    expect(p.jobs.filter(j => j.matrix).map(j => j.matrix!.invocations.length)).toEqual([15, 37, 15])
+    expect(p.jobs.find(j => j.codex)!.codex!.invocations).toHaveLength(15)
+    const rows = evidence(p, root), verdict = mergeVerdict(root, p, rows, archived, goodCollab, identity(p))
+    expect(verdict.outcome).toBe('PASS'); expect(verdict.heavy).toBe('PASS')
+    const stdout = await checkedWriteVerdict(root, tree, p, verdict, rows, identity(p).packageSha256, goodCollab)
+    expect(stdout).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*67 Claude[^\n]*15 Codex/)
+    expect(readFileSync(join(root, 'report.md'), 'utf8')).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*67 Claude[^\n]*15 Codex/)
+    // Merge must independently reject drift even if result rows agree with it.
+    p.jobs.find(j => j.matrix)!.matrix!.invocations[0]!.trial = 2
+    const changedRows = evidence(p, root)
+    const refused = mergeVerdict(root, p, changedRows, archived, goodCollab, identity(p))
+    expect(refused.outcome).toBe('FAIL'); expect(refused.heavy).toBe('FAIL')
+    expect(refused.reasons.join('\n')).toMatch(/[Hh]eavy.*(?:inventory|coverage|drift)/)
+  })
+  test('the current tree reports its derived counts on stdout and in report.md', async () => {
+    const p = plan(), output = scratch(), rows = evidence(p, output)
+    const verdict = mergeVerdict(output, p, rows, modules, goodCollab, identity(p))
+    const stdout = await checkedWriteVerdict(output, repo, p, verdict, rows, identity(p).packageSha256, goodCollab)
+    const claudeCount = expectedHeavy(matrix, p.latest).reduce((sum, job) => sum + job.invocations.length, 0)
+    const codexCount = matrix.CODEX_AI_CRITERIA.length * 3
+    const reported = new RegExp(`REAL-AGENT-VERDICT PASS[^\\n]*${claudeCount} Claude[^\\n]*${codexCount} Codex`)
+    expect(stdout).toMatch(reported)
+    expect(readFileSync(join(output, 'report.md'), 'utf8')).toMatch(reported)
+  })
+  test.each(['floor removed', 'unlisted disk script', 'planned file missing'])('planning refuses %s with a clear reason', async mode => {
+    // Import only after editing, so Bun's module cache cannot hide a change.
+    const fixture = await driverFixture(tree => {
+      if (mode === 'floor removed') {
+        growHeavyTree(tree)
+        editMatrix(tree, "  'test-104-fmk-real-idle-compact.sh',", '')
+        rmSync(join(tree, 'tests/real-agent/test-104-fmk-real-idle-compact.sh'))
+      } else if (mode === 'unlisted disk script') {
+        writeFileSync(join(tree, 'tests/real-agent/test-108-fmk-real-unlisted.sh'), '#!/bin/sh\nexit 0\n')
+      } else rmSync(join(tree, 'tests/real-agent/test-104-fmk-real-idle-compact.sh'))
+    }, plan())
+    expect(() => { makePlan(fixture.tree, fixture.archived, fixture.p) }).toThrow(/[Hh]eavy.*(?:floor|reviewed|inventory|coverage|absent|missing|unlisted|disk)/)
+  })
+  test.each(['trial', 'model', 'version', 'runtime AI'])('planning refuses %s drift independently of matrixPlan', mode => {
+    const changed = { ...modules, matrix: { ...matrix, matrixPlan(...args: Parameters<typeof matrix.matrixPlan>) {
+      const jobs = matrix.matrixPlan(...args)
+      if (mode === 'trial') jobs[0]!.invocations[0]!.trial = 2
+      else if (mode === 'model') jobs[0]!.invocations[0]!.model = 'opus'
+      else if (mode === 'version') jobs[0]!.version = '9.9.999'
+      else {
+        const ai = jobs[1]!.invocations.find(i => i.model === 'opus')!
+        jobs[2]!.invocations.push({ ...ai })
+      }
+      return jobs
+    } } }
+    expect(() => makePlan(repo, changed, plan())).toThrow(/[Hh]eavy.*(?:inventory|coverage|version|drift)/)
+  })
+  test.each(['resume', 'merge'] as const)('%s accepts a grown archived tree and refuses a changed recorded plan', async action => {
+    const { root, commit, p, s, deps } = await completeDriverFixture(growHeavyTree)
+    saveJson(join(root, 'jobs.json'), s)
+    const run = () => runSchedLanes(action === 'merge' ? ['merge', root] : [commit, '--output', root, '--resume'], deps)
+    const result = await capturedDriver(root, run)
+    expect(result.code).toBe(0)
+    expect(result.stdout).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*67 Claude[^\n]*15 Codex/)
+    p.jobs.find(j => j.matrix)!.matrix!.invocations[0]!.trial = 2
+    saveJson(join(root, 'jobs.json'), s)
+    const refused = await capturedDriver(root, run)
+    expect(refused.code).toBe(2)
+    expect(refused.stdout).toContain('SCHED-LANES FAIL')
+    expect(refused.stdout).not.toContain('SCHED-LANES PASS')
+  })
+  test.each(['fixed refusal', 'commit exception'])('driver prints only safe kit reasons for a %s and exits 2', async mode => {
+    const canary = 'COMMIT-CONTENT-MUST-NOT-BE-PRINTED'
+    const { root, commit, tree, archived, p, s, deps } = await completeDriverFixture(tree => {
+      if (mode === 'fixed refusal') editMatrix(tree,
+        '...gates.map(script => ({ script, trial: 1,',
+        `...gates.map(() => ({ script: 'integration/${canary}.sh', trial: 1,`)
+      else editMatrix(tree, 'export function matrixPlan(latest: string, gates: string[], heavyNames: readonly string[]): MatrixJob[] {',
+        `export function matrixPlan(latest: string, gates: string[], heavyNames: readonly string[]): MatrixJob[] { throw new Error('${canary}')`)
+    }, plan())
+    let reason = ''
+    try { makePlan(tree, archived, p) } catch (error) { reason = (error as Error).message }
+    if (mode === 'fixed refusal') expect(reason).toMatch(/[Hh]eavy.*(?:inventory|coverage|drift)/)
+    else expect(reason).toBe(canary)
+    saveJson(join(root, 'jobs.json'), s)
+    const result = await capturedDriver(root, () => runSchedLanes([commit, '--output', root, '--resume'], deps))
+    expect(result.code).toBe(2)
+    expect(result.stderr).not.toContain(canary)
+    const report = readFileSync(join(root, 'report.md'), 'utf8'), verdict = readFileSync(join(root, 'verdict.json'), 'utf8')
+    for (const surface of [result.stdout, report, verdict]) {
+      expect(surface).not.toContain(canary)
+      if (mode === 'fixed refusal') {
+        expect(surface).toContain(reason)
+        expect(surface).not.toContain('preparation/resume failed')
+      }
+    }
+  })
+})
 
 describe('explicit merge from a sibling collab1 attempt', () => {
   test('directory selection accepts either option order and rejects invalid paths, aliases and duplicates', () => {
@@ -983,14 +1164,14 @@ describe('explicit merge from a sibling collab1 attempt', () => {
     expect(calls).toHaveLength(6)
     expect(calls[5]![2]).not.toContain('nohup')
     assertNoLeak({ calls, state: writtenFile(join(sibling, 'collab1-state.json')), failure: writtenFile(join(sibling, 'collab1-failure.json')) })
-  }, 60000)
+  })
 
   test('merge uses only the selected attempt, preserves attempt one, and keeps all collab1 checks', async () => {
     const { root, commit, p, s, collab, calls, deps } = await completeDriverFixture(), parent = scratch()
     collab.m.outcome = 'FAIL'; collab.m.laneExit = 1; collab.write()
     saveJson(join(root, 'jobs.json'), s)
     const saved = readFileSync(join(root, 'jobs.json'), 'utf8'), firstHash = treeDigest(join(root, 'collab1'))
-    const proofCommit = proofCommitFixture()
+    const { commit: proofCommit, driver } = await proofCommitFixture()
     for (const mode of ['same', 'proof', 'wrong-commit', 'wrong-proof-commit', 'digest', 'secret', 'lane-skip', 'heavy-coverage']) {
       const sibling = join(parent, mode), chosen = collabFixture(sibling, p), proof = mode.includes('proof')
       chosen.m.commit = proof ? proofCommit : commit
@@ -1005,7 +1186,7 @@ describe('explicit merge from a sibling collab1 attempt', () => {
       if (mode === 'digest') writeFileSync(join(chosen.files, 'extra.log'), 'changed after export')
       chosen.write()
       const chosenHash = treeDigest(join(sibling, 'collab1'))
-      const result = await capturedDriver(root, () => runSchedLanes(['merge', root, '--collab1-dir', sibling, ...(proof ? ['--collab1-commit', proofCommit] : [])], deps))
+      const result = await capturedDriver(root, () => driver.runSchedLanes(['merge', root, '--collab1-dir', sibling, ...(proof ? ['--collab1-commit', proofCommit] : [])], deps))
       const pass = ['same', 'proof'].includes(mode), verdict = JSON.parse(readFileSync(join(root, 'verdict.json'), 'utf8'))
       expect(result.code).toBe(pass ? 0 : 1); expect(verdict.outcome).toBe(pass ? 'PASS' : 'FAIL')
       expect(verdict.collab1.directory).toBe(join(sibling, 'collab1'))
@@ -1024,7 +1205,7 @@ describe('explicit merge from a sibling collab1 attempt', () => {
     expect(JSON.parse(readFileSync(join(root, 'verdict.json'), 'utf8')).collab1.directory).toBe(join(empty, 'collab1'))
     expect(treeDigest(join(root, 'collab1'))).toBe(passingHash)
     expect(calls).not.toContain('submit'); expect(calls).not.toContain('wait')
-  }, 60000)
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
 })
 
 describe('merge of a run made by an older kit', () => {
@@ -1060,7 +1241,7 @@ describe('merge of a run made by an older kit', () => {
       }
       expect(readFileSync(join(root, 'jobs.json'), 'utf8')).toBe(saved)
     }
-  }, 60000)
+  })
 
   test('a later merging kit still rejects tree, context, plan, package, canary, placement and collab1 mismatches', async () => {
     const { root, s, rows, deps, collab } = await completeDriverFixture()
@@ -1080,7 +1261,7 @@ describe('merge of a run made by an older kit', () => {
       expect(verdict.outcome).toBe('FAIL'); expect(verdict.kit.label).toBe('merged by a later kit')
       expect(readFileSync(join(root, 'jobs.json'), 'utf8')).toBe(saved)
     }
-  }, 60000)
+  })
 })
 
 describe('terminal placement verdict', () => {
@@ -1133,10 +1314,10 @@ describe('terminal placement verdict', () => {
       saveJson(join(root, 'jobs.json'), s)
       const saved = readFileSync(join(root, 'jobs.json'), 'utf8')
       for (const action of ['resume', 'merge', 'proof']) {
-        const proofCommit = proofCommitFixture()
+        const { commit: proofCommit, driver } = await proofCommitFixture()
         collab.m.commit = action === 'proof' ? proofCommit : commit; collab.write()
         const args = action === 'resume' ? [commit, '--output', root, '--resume'] : ['merge', root, ...(action === 'proof' ? ['--collab1-commit', proofCommit] : [])]
-        const result = await capturedDriver(root, () => runSchedLanes(args, deps))
+        const result = await capturedDriver(root, () => driver.runSchedLanes(args, deps))
         expect(result.code).toBe(good ? 0 : action === 'resume' ? 2 : 1)
         const verdict = JSON.parse(readFileSync(join(root, 'verdict.json'), 'utf8'))
         expect(verdict.parts.bursts).toBe(good ? 'PASS' : 'FAIL')
@@ -1144,7 +1325,7 @@ describe('terminal placement verdict', () => {
         expect(readFileSync(join(root, 'jobs.json'), 'utf8')).toBe(saved)
       }
     }
-  }, 60000)
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
 
   test.each(UNPINNED_ISOLATIONS)('%s placement permits an unassigned queue only, checks the configured first label and keeps mutex exclusivity', isolation => {
     const p = plan(), root = scratch(), s = state(p), row = evidence(p, root)[0]!
@@ -1195,7 +1376,7 @@ describe('terminal placement verdict', () => {
       expect(readFileSync(join(root, 'jobs.json'), 'utf8')).toBe(saved)
       rows[0]!.status!.terminal = true; rows[0]!.status!.state = 'succeeded'
     }
-  }, 60000)
+  })
 
   test.each(['short-name', 'fqdn', 'wrong-request', 'missing-request', 'wrong-remote', 'similar-prefix'])('%s remains consistent through resume, merge and proof merge', async placement => {
     const { root, commit, p, treeHash, kitHash } = await driverFixture()
@@ -1218,12 +1399,13 @@ describe('terminal placement verdict', () => {
       async status(id) { return rows.find(e => e.id === id)!.status! },
     }
     for (const mode of ['resume', 'merge', 'proof']) {
-      const proofCommit = mode === 'proof' ? proofCommitFixture() : undefined
+      const proof = mode === 'proof' ? await proofCommitFixture() : undefined
+      const proofCommit = proof?.commit
       collab.m.commit = proofCommit ?? commit; collab.write()
       const output: string[] = [], write = spyOn(process.stdout, 'write').mockImplementation(chunk => { output.push(String(chunk)); return true })
       let code: number
       try {
-        code = await execute({ commit, output: root, parts: p.parts, resume: true, dryRun: false }, mode !== 'resume', { collab1Commit: proofCommit },
+        code = await (proof?.driver.execute ?? execute)({ commit, output: root, parts: p.parts, resume: true, dryRun: false }, mode !== 'resume', { collab1Commit: proofCommit },
           { scheduler, burstIsolation: 'shared-per-host', collect: async () => rows })
       } finally { write.mockRestore() }
       const verdict = JSON.parse(readFileSync(join(root, 'verdict.json'), 'utf8'))
@@ -1235,7 +1417,7 @@ describe('terminal placement verdict', () => {
       expect(readFileSync(join(root, 'jobs.json'), 'utf8')).toBe(saved)
       assertNoLeak({ output, verdict: writtenFile(join(root, 'verdict.json')), report: writtenFile(join(root, 'report.md')) })
     }
-  }, 60000)
+  })
 })
 
 test('driver concludes only terminal submissions; interrupted runs remain resumable without a merged verdict', async () => {
@@ -1284,7 +1466,7 @@ test('driver concludes only terminal submissions; interrupted runs remain resuma
     expect(readFileSync(join(root, 'jobs.json'), 'utf8')).toBe(saved)
     assertNoLeak({ output, state: writtenFile(join(root, 'jobs.json')), files: incomplete ? [] : [writtenFile(join(root, 'verdict.json')), writtenFile(join(root, 'report.md'))] })
   }
-}, 60000)
+})
 
 describe('keyless collab1 and explicit proof merge', () => {
   test('remote guard refuses every forbidden family member, even empty, without exposing values', () => {

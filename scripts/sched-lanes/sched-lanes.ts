@@ -10,7 +10,7 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { openLockFile } from '../ci-run.ts'
 import { archiveCommit, prepareContexts, preparationEnv, treeDigest } from './context.ts'
-import { commitModules, fullCommit, makePlan, selectedParts, type Modules, type Plan } from './plan.ts'
+import { commitModules, fullCommit, inventoryCounts, makePlan, planningRefusalReason, selectedParts, type Modules, type Plan } from './plan.ts'
 import { hasUnfinishedJobs, newState, recordedIsolation, runJobs, saveJson, submitArgs, unpinnedBursts, type RunState, type Scheduler, type Status } from './scheduler.ts'
 import { BURST_ISOLATION, JOBSCHED, type BurstIsolation } from './settings.ts'
 import { mergeVerdict, type Evidence, type Verdict } from './verdict.ts'
@@ -205,8 +205,9 @@ export async function writeVerdict(output: string, tree: string, plan: Plan, ver
     }
   }
   const directory = collab.directory ?? join(output, 'collab1')
-  saveJson(join(output, 'verdict.json'), { ...verdict, kit, proofOnly: !!collab.proof, collab1: { directory, manifest: collab.manifest, proof: collab.proof, problems: collab.problems }, evidence: evidence.map(({ runLog: _log, ...e }) => e) })
-  const heavyLine = `REAL-AGENT-VERDICT ${verdict.heavy}`
+  const counts = inventoryCounts(plan)
+  saveJson(join(output, 'verdict.json'), { ...verdict, inventoryCounts: counts, kit, proofOnly: !!collab.proof, collab1: { directory, manifest: collab.manifest, proof: collab.proof, problems: collab.problems }, evidence: evidence.map(({ runLog: _log, ...e }) => e) })
+  const heavyLine = `REAL-AGENT-VERDICT ${verdict.heavy} (${counts.claude} Claude + ${counts.codex} Codex invocations)`
   const last = `SCHED-LANES ${verdict.outcome} ${plan.commit}${verdict.reasons.length ? ` ${verdict.reasons.join('; ')}` : ''}`
   await Bun.write(join(output, 'report.md'), [`# Scheduler lanes: ${plan.commit}`, '', heavyLine, '',
     ...kitReport(kit), `Collab1 directory: ${directory}`, '',
@@ -267,7 +268,7 @@ export async function execute(options: Options, mergeOnly = false, merge: MergeO
       const plan = makePlan(tree, modules, { commit, latest: await resolveLatest(tree), parts: options.parts, ...modelInputs(modules, options.parts) })
       state = newState(plan, treeDigest(tree), prepareContexts(tree, output, plan), burstIsolation); state.kitHash = treeDigest(import.meta.dir); state.packageSha256 = createHash('sha256').update(readFileSync(join(output, 'lane/package.tgz'))).digest('hex'); save()
       kit = { runKitHash: state.kitHash, mergingKitHash: state.kitHash }
-      saveJson(join(output, 'plan.json'), plan)
+      saveJson(join(output, 'plan.json'), { ...plan, inventoryCounts: inventoryCounts(plan) })
     }
     if (options.dryRun) {
       // Record commands privately: stdout prints no caller environment values.
@@ -286,7 +287,7 @@ export async function execute(options: Options, mergeOnly = false, merge: MergeO
     await writeVerdict(output, tree, state.plan, verdict, evidence, state.packageSha256, collab, kit)
     return failure ? 2 : verdict.outcome === 'PASS' ? 0 : 1
   } catch (error) {
-    const reason = error instanceof Error && error.message.startsWith('collab1 proof ') ? error.message : 'preparation/resume failed'
+    const reason = error instanceof Error && error.message.startsWith('collab1 proof ') ? error.message : planningRefusalReason(error) ?? 'preparation/resume failed'
     if ((options.resume && !state) || (state && await hasUnfinishedJobs(state, scheduler))) return reportIncomplete(output, commit, reason)
     const last = `SCHED-LANES FAIL ${commit} ${reason}`
     const directory = join(collabOutput, 'collab1')

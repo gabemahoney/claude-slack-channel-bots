@@ -2907,9 +2907,9 @@ instead of build — tracked under DR-3 of the contract.
 ## The scheduler lanes (lane 2b and the heavy run)
 
 The development-only `scripts/sched-lanes/` kit moves the 17 burst workloads
-and 58 heavy Claude invocations to the scheduler's test hosts. Test-41 and
-the 15 heavy Codex trials belong on **gmahoney-collab1**, in local disposable
-containers using that VM's own login. None runs on dev2. The kit is excluded
+and the commit-derived heavy Claude inventory to the scheduler's test hosts.
+Test-41 and the commit-derived heavy Codex trials belong on
+**gmahoney-collab1**, in local disposable containers using that VM's own login. None runs on dev2. The kit is excluded
 from the npm package.
 
 ### Commands and evidence
@@ -2934,6 +2934,10 @@ submits nothing. Real submission first passes the same strict latest-AD check
 as `/ci`. An admission failure submits nothing. The default parts are
 `bursts,heavy,codex`; `--parts bursts` or `--parts bursts,heavy` can prove a
 subset, but overall PASS always requires all three parts.
+
+Planning refusals use a fixed kit reason on stdout and, when written, in
+`report.md` and `verdict.json`. Arbitrary exceptions from the commit stay
+`preparation/resume failed`; commit content is never printed as a reason.
 
 The operator runs the separate Codex entry from a dev2 shell that has the
 bastion configuration and pinned SSH key, using the same commit/output:
@@ -3026,7 +3030,31 @@ and does not apply that fix automatically.
 | Work | Network and reason | CPUs / memory | Cgroups | Timeout |
 |---|---|---|---|---|
 | 17 bursts, each test-1 then one burst | off | 5 / 2 GiB | writable, private | measured formula below |
-| Claude heavy jobs 1/2/3: 12/34/12 invocations | on: model gateway, storage.googleapis.com for Claude binaries, registry.npmjs.org for package dependencies | 2 / 2 GiB | readonly | 3 h |
+| Three Claude heavy jobs: commit-derived invocations | on: model gateway, storage.googleapis.com for Claude binaries, registry.npmjs.org for package dependencies | 2 / 2 GiB | readonly | 3 h |
+
+The kit independently composes the expected heavy inventory from the archived
+commit's exported constants in `scripts/real-agent-matrix.ts`, then compares
+each container's ordered script/trial/model tuples with the commit's plan:
+
+- Three Claude containers run in `MATRIX_VERSIONS` order, then runtime-latest.
+  Each runs the nine `GATE_SLUGS` scripts (tests 32–40) and every
+  `HEAVY_SCRIPTS` entry except `test-103-fmk-real-latency100.sh`, once with
+  model category `default`.
+- Only the pinned `AI_VERSION` container adds the latency script once with
+  `default` and three trials per `AI_CRITERIA` entry with category `opus`.
+  Runtime-latest gets neither addition, even if its version equals `AI_VERSION`.
+- Codex runs three `default` trials per `CODEX_AI_CRITERIA` entry on collab1.
+
+The reviewed inventory is a floor: every reviewed script/trial/model tuple
+must remain in its original container. Coverage can grow but never silently
+shrink. Disk closure requires every archived
+`tests/real-agent/test-*-fmk-real-*.sh` to appear exactly where this rule puts
+it and every planned script to exist as a regular file. Native-version,
+duplicate, lane-partition and executor checks still apply.
+
+For example, today's main inventory has 58 Claude invocations across
+containers `[12, 34, 12]`, plus 15 Codex invocations. These counts are derived,
+not limits on a commit's coverage.
 
 Run caps come from the target commit's `/ci` constants. Image builds are
 uncapped, as in `/ci`; only runs are capped by the kit and reference runners.
@@ -3168,7 +3196,7 @@ retained file and log; no burst receives credentials.
 runner/report exits and evidence hash. Its report must exit 3 for test-41;
 the reference runner already applies all integrity checks before producing
 that verdict. The merge also rejects any recorded integrity skip or failure;
-its copied 15-trial results must pass the matrix's Codex assertions as well
+its copied Codex results must pass the matrix's Codex assertions as well
 as its own verdict line. The runners scan login generations on collab1;
 the kit additionally applies the existing diagnostic secret scanner to
 copied evidence. Missing or mismatched collab1 evidence is FAIL.
@@ -3176,7 +3204,10 @@ copied evidence. Missing or mismatched collab1 evidence is FAIL.
 The final line is `SCHED-LANES PASS|FAIL <commit>` with failure reasons.
 Exit 0 means complete PASS (or a separately marked dry run); 1 means FAIL;
 2 means INCOMPLETE or preparation/admission/resume failure; 64 means invalid arguments.
-`REAL-AGENT-VERDICT PASS|FAIL` covers the 58 Claude + 15 Codex invocations.
+`REAL-AGENT-VERDICT PASS|FAIL (<Claude count> Claude + <Codex count> Codex invocations)`
+covers the commit-derived inventory and appears on stdout and in `report.md`.
+`plan.json` and `verdict.json` expose the same derived `inventoryCounts`:
+`claudeByContainer`, `claude`, `codex` and `total`.
 A full release check also requires the same commit's lane 1, lane 2a and
 exclusive test-31 verdicts. Selective sub-results never replace that combined
 gate. `merge DIR` reads existing results and never submits work.

@@ -24,11 +24,15 @@ The repo's [/ci skill](../.claude/skills/ci/SKILL.md) (`$ci` on Codex): Docker-s
 `bun scripts/sched-lanes/sched-lanes.ts <full-commit-sha> --output <new-dir>`.
 Require its `SCHED-LANES PASS` and `REAL-AGENT-VERDICT PASS` together with
 passing lane 1, lane 2a and exclusive test-31 evidence at the same commit;
-missing lanes fail the combined check. See [the scheduler contract](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run).
+missing lanes fail the combined check. Heavy counts derive from the commit's
+exported matrix constants, with the reviewed inventory floor and archived
+disk closure checked independently. Read the derived totals on the
+`REAL-AGENT-VERDICT` line and in `report.md`, `verdict.json` and `plan.json`.
+See [the scheduler contract](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run).
 The local runners remain references. The live Slack acceptance run is
 `/ci-live`, only when a task asks for it.
 
-The operator runs `bun scripts/sched-lanes/collab1-part.ts <full-commit-sha> --output <same-dir>` from a dev2 shell with the pinned bastion SSH configuration, then `bun scripts/sched-lanes/sched-lanes.ts merge <same-dir>`. This runs test-41 and 15 Codex trials on collab1 with its own login; the main driver never uses SSH. A missing or failed collab1 result is FAIL. The remote helper refuses any Claude environment variable or `GH_TOKEN`. No key or login is forwarded.
+The operator runs `bun scripts/sched-lanes/collab1-part.ts <full-commit-sha> --output <same-dir>` from a dev2 shell with the pinned bastion SSH configuration, then `bun scripts/sched-lanes/sched-lanes.ts merge <same-dir>`. This runs test-41 and the commit-derived Codex trials on collab1 with its own login; the main driver never uses SSH. A missing or failed collab1 result is FAIL. The remote helper refuses any Claude environment variable or `GH_TOKEN`. No key or login is forwarded.
 
 
 ## Model check
