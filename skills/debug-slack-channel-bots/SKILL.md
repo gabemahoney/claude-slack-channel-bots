@@ -2262,6 +2262,7 @@ a message whose outcome is unknown.
 |---|---|
 | `covered delivery requires AD E2 client getDelivery` | The bundled `agent-director@0.18.8` client cannot deliver to covered instances. Hold delivery until a matching client is supplied and validated; an already-submitted pair stays lookup-only after its no-resend warning, even after client restoration. See [Compatibility](../../docs/agent-director.md#delivery-and-reconnect-compatibility). |
 | Non-Final `held`, `queued`, `sent_unconfirmed` | AD still owns the outcome. CSCB polls without a second send. |
+| `covered-delivery-held: request=<delivery_request_id> class=<class> reason=<reason> wait_reason=<wait.reason>` | Info: AD still holds the message; CSCB is waiting on AD custody. `class` is the AD outcome class, `reason` its outcome reason, and `wait_reason` its current wait reason (`none` when absent). If the hold persists after resume without native take-in, escalate to AD with the request ID and instance ID (`cscb_<key>`). |
 | `route_unavailable: requesting conditional covered reconnect` | AD retains the message while CSCB requests conditional pause and resume, even with MCP connected. Busy refusals retry; successful recovery runs once for that held delivery. It is not death evidence and never authorizes resending. |
 | `conditional pause refused (cause=<cause>, count=<n>); reconnect deferred; retry in <ms>ms; queued messages kept` | Reconnect keeps retrying after its fifth-refusal notice; it has no refusal exhaustion bound. This differs from the exhausted same-pair resends below. See [Repeated conditional-pause refusals](#repeated-conditional-pause-refusals). |
 | `lookup-unknown: repeating the same pair (n/5)` | One info line per dispatched repeat, with the request ID and no text. Local pre-dispatch failures do not count. CSCB repeats only the original pair and bytes after a fresh lookup and covered capability check. Wait for recovery; do not duplicate the message. |
@@ -2271,6 +2272,12 @@ a message whose outcome is unknown.
 | `cant_send:…: same-pair repeat refused; original outcome unknown` | A safe capacity/coverage refusal of a repeat consumes its budget and backs off. It does not prove that the original submission was refused and permits no new ID or raw-key fallback. |
 | `cant_send:…`, `final-…`, or `CSCB bug: malformed covered …` | The attempt is retained as blocked. Report repair-required or malformed calls with the log lines; unchanged retries are disabled. |
 | `unresolved legacy input` or `damaged-submission` | Previous input or submission identity is uncertain. Keep the journal and any quarantine file for investigation; do not replay it. |
+
+The held info line has the prefix `[slack] delivery persona=<key>: ` and logs
+once per caller/request pair for each distinct `(class, reason, wait_reason)`
+within the current head lifetime; head change, forget or process restart resets
+that deduplication. Field characters outside `[A-Za-z0-9_./:-]` become literal
+`\uXXXX` escapes. For `route_unavailable`, it precedes the reconnect line.
 
 Final `delivered_confirmed`, or Final `sent_unconfirmed` with
 `handed_over_not_proven` / `wait_turn_raced`, completes CSCB's hand-over and

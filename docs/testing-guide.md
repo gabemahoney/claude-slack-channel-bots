@@ -713,6 +713,10 @@ callback as a plain line, without constructing an Error or printing a stack.
 Blocked and failed deliveries keep the error callback. The engine unit
 controls pin both paths.
 
+Non-Final `covered-delivery-held` info controls pin
+request/class/reason/wait_reason, per-pair distinct-answer deduplication,
+`none` for absent wait, field escaping and held-before-reconnect log order.
+
 Test 33's covered `unknown-untyped` leg requires its consumed fault, a pair
 lookup followed by an identical-pair/text/instance repeat, exactly one durable
 AD receipt, zero duplicate take-ins, no posted blocked notice and a delivered

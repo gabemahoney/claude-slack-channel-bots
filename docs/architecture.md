@@ -834,6 +834,12 @@ The caller UUID uses the shared `durableWriteFileSync` path: fully write and fsy
 
 **Results and holds.** Held messages belong to the conversation: AD retains and delivers them across pause/resume. Their Result has a null `launch_token` until hand-over; the delivered record takes its launch token from that Result, never a row. A Final Result never changes. Non-Final `held`, `queued` and `sent_unconfirmed` keep the FIFO head and poll, normally at one-second spacing. `route_unavailable` requests conditional covered reconnect even while MCP is connected; `launch_ended` is not death evidence. Final `delivered_confirmed` appends `delivered`; Final `sent_unconfirmed` with `handed_over_not_proven` or `wait_turn_raced` also counts as completed hand-over, with `wait_turn_raced` logged as a plain info line without an Error or stack. Blocked or failed hand-overs retain error logging. This completion is not proof of a Slack reply. Counting those two unconfirmed reasons remains an assumption to confirm with AD at the candidate stage.
 
+Non-Final Results from sends, repeats or found lookups emit the info line
+`covered-delivery-held: request=<delivery_request_id> class=<class> reason=<reason> wait_reason=<wait.reason|none>`.
+Each distinct `(class, reason, wait_reason)` logs once per persona/caller/request
+pair within the current head lifetime; head change, forget or adapter/process
+recreation resets deduplication.
+
 For a covered Bot (`agent_delivery: busy_send`, own AD row `busy_send: covered`), [local operator abandonment](#operator-abandonment) cannot cancel a head AD already holds or whose admission is unknown: AD has no cancel operation. Its retained copy may still arrive once in the agent, including across pause/resume; CSCB will not retype the abandoned item.
 
 Final `not_started` permits a new ID only with `resend_safe: true` and `retry_with: new_id`, after 60 s. Other Final outcomes append `submission-blocked` and notify.
