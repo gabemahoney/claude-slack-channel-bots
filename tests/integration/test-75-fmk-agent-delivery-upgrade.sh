@@ -50,18 +50,21 @@ t75_leaks() {
     echo 'recorded: Test 75 success/failure output and Slack argument leak scan passed'
 }
 on_exit t75_leaks
-# On failure, keep the step outputs (installs, the client check, starts and
-# stops, printer/adapter stderr) in the shard's results directory, leak-checked
-# first, so a failed host run quotes its own causes.
+# On failure, quote the step outputs (installs, the client check, starts and
+# stops, printer/adapter stderr, take-in diagnoses), leak-checked first, on
+# stderr: the script's own log is the only shard file /ci's results-ownership
+# check admits (scripts/ci-run.ts ownedShardFileNames). Indented, so no line
+# can pass for the runner's FAIL line.
 t75_keep_failure() {
-    require_ci_image t75_keep_failure
-    local output="${T75_FAILURE_RESULTS:-/test-results}/test-75-evidence" files=() file
+    local files=() file
     [[ -d "${EVIDENCE}" ]] || return 0
-    for file in "${EVIDENCE}"/*.out "${EVIDENCE}"/*.err; do [[ ! -f "${file}" ]] || files+=("${file}"); done
+    for file in "${EVIDENCE}"/*.out "${EVIDENCE}"/*.err; do [[ ! -s "${file}" ]] || files+=("${file}"); done
     (( ${#files[@]} > 0 )) || return 0
     [[ "$(count_token_like "${files[@]}")" == 0 ]] || fail 'Test 75 failure evidence failed leak check'
-    mkdir -p "${output}"
-    cp -- "${files[@]}" "${output}/"
+    for file in "${files[@]}"; do
+        printf -- '--- test-75 evidence %s (last 40 lines) ---\n' "${file##*/}" >&2
+        tail -n 40 -- "${file}" | sed 's/^/  | /' >&2
+    done
 }
 on_failure t75_keep_failure
 mkdir -p "${EVIDENCE}" "${INSTALL}" "${DOWNLOADS}" "${HISTORICAL}"
@@ -164,26 +167,57 @@ t75_receipted() {
         > "${EVIDENCE}/${key}.${phase}.receipts.json" 2> "${EVIDENCE}/${key}.${phase}.receipts.err" || return 1
     jq -e --argjson expected "${expected}" '.accepted==$expected and .complete==true and .progress==$expected and .incomplete==0' "${EVIDENCE}/${key}.${phase}.receipts.json" > /dev/null
 }
-t75_fifo() {
-    local key="$1" phase="$2" transcript="$3" baseline="$4"
-    local originals="${EVIDENCE}/${key}.${phase}.original.jsonl"
-    [[ "${phase}" != restore ]] || originals="${EVIDENCE}/${key}.${phase}.new.jsonl"
-    _scenario_scratch_file "${transcript}"
-    cp -- "${transcript}" "${EVIDENCE}/${key}.${phase}.transcript.jsonl"
-    jq -es --arg sid "${SID[${key}]}" --arg id "${ID[${key}]}" --argjson baseline "${baseline}" \
-        --slurpfile originals "${originals}" \
-        --slurpfile history "${EVIDENCE}/${key}.${phase}.history.jsonl" '
+# The take-in check, one clause per field, as metadata only: seqs, counts and
+# booleans, never message text. The verdict is every clause true.
+t75_fifo_summary() {
+    local key="$1" transcript="$2" originals="$3" history="$4" baseline="$5"
+    jq -cs --arg sid "${SID[${key}]}" --arg id "${ID[${key}]}" --argjson baseline "${baseline}" \
+        --slurpfile originals "${originals}" --slurpfile history "${history}" '
       ($originals|map(.seq)) as $seqs |
       ([$history[]|select(.kind=="fixed" and (.seq as $s|$seqs|index($s))!=null)]|sort_by(.seq)) as $fixed |
       ($fixed|map(.parts[])) as $parts |
       ([.[]|select(.type=="user")]|.[$baseline:]) as $takes |
-      ($fixed|length)==2 and all($fixed[]; (.parts|length)==1) and
-      ($takes|map(.message.content))==$parts and all($takes[]; .sessionId==$sid) and
-      ([$history[]|select(.kind=="delivered" and (.seq as $s|$seqs|index($s))!=null)]|map(.seq))==($fixed|map(.seq)) and
-      all($history[]|select((.kind=="sent" or .kind=="submitted") and (.seq as $s|$seqs|index($s))!=null);
-        .session_id==$sid and (.kind!="submitted" or .instance_id==$id))' \
-        "${EVIDENCE}/${key}.${phase}.transcript.jsonl" > /dev/null \
-        || fail "${phase}: foreign, duplicate, missing or out-of-order take-in"
+      ([$history[]|select(.kind=="delivered" and (.seq as $s|$seqs|index($s))!=null)]|map(.seq)) as $delivered |
+      ([$history[]|select((.kind=="sent" or .kind=="submitted") and (.seq as $s|$seqs|index($s))!=null)]) as $sent |
+      {original_seqs:$seqs, fixed_seqs:($fixed|map(.seq)), fixed_parts:($fixed|map(.parts|length)),
+       takes:($takes|length), parts:($parts|length),
+       take_equals_part:[range(0; [($takes|length),($parts|length)]|max) as $i | ($takes[$i]|.message.content?) == $parts[$i]],
+       foreign_take_sessions:([$takes[]|select(.sessionId!=$sid)]|length), delivered_seqs:$delivered,
+       sent_kinds:($sent|map(.kind)), foreign_sent_sessions:([$sent[]|select(.session_id!=$sid)]|length),
+       foreign_submitted_instances:([$sent[]|select(.kind=="submitted" and .instance_id!=$id)]|length),
+       clauses:{two_fixed:(($fixed|length)==2), one_part_each:all($fixed[]; (.parts|length)==1),
+         takes_equal_parts:(($takes|map(.message.content))==$parts), takes_own_session:all($takes[]; .sessionId==$sid),
+         delivered_equal_fixed:($delivered==($fixed|map(.seq))),
+         sent_submitted_own:all($sent[]; .session_id==$sid and (.kind!="submitted" or .instance_id==$id))}}' \
+        "${transcript}"
+}
+# The first false clause, or nothing when every clause holds.
+t75_fifo_failed_clause() { jq -r '[.clauses|to_entries[]|select(.value!=true)|.key]|first // ""' <<< "$1"; }
+t75_fifo() {
+    local key="$1" phase="$2" transcript="$3" baseline="$4" summary clause late
+    local originals="${EVIDENCE}/${key}.${phase}.original.jsonl"
+    [[ "${phase}" != restore ]] || originals="${EVIDENCE}/${key}.${phase}.new.jsonl"
+    _scenario_scratch_file "${transcript}"
+    cp -- "${transcript}" "${EVIDENCE}/${key}.${phase}.transcript.jsonl"
+    summary="$(t75_fifo_summary "${key}" "${EVIDENCE}/${key}.${phase}.transcript.jsonl" "${originals}" \
+        "${EVIDENCE}/${key}.${phase}.history.jsonl" "${baseline}")" || fail "${phase}: take-in evidence unreadable"
+    # Every run, passing or not, records the clause evidence of this known flake.
+    printf 'take-in %s %s: %s\n' "${key}" "${phase}" "${summary}"
+    clause="$(t75_fifo_failed_clause "${summary}")"
+    [[ -n "${clause}" ]] || return 0
+    printf '%s\n' "${summary}" > "${EVIDENCE}/${key}.${phase}.fifo-diagnosis.err"
+    # Diagnosis only (the verdict above is final): the same clauses over a
+    # fresh snapshot and transcript 5 s later tell late evidence from a wrong one.
+    sleep 5
+    cp -- "${transcript}" "${EVIDENCE}/${key}.${phase}.late.transcript.jsonl"
+    if shared_queue_snapshot "${EVIDENCE}/${key}.${phase}.late.history.jsonl" "${key}" "${EVIDENCE}/${key}.${phase}.history.jsonl" &&
+        late="$(t75_fifo_summary "${key}" "${EVIDENCE}/${key}.${phase}.late.transcript.jsonl" "${originals}" \
+            "${EVIDENCE}/${key}.${phase}.late.history.jsonl" "${baseline}")"; then
+        printf 'late (5 s): %s\n' "${late}" >> "${EVIDENCE}/${key}.${phase}.fifo-diagnosis.err"
+    else
+        printf 'late (5 s): unreadable\n' >> "${EVIDENCE}/${key}.${phase}.fifo-diagnosis.err"
+    fi
+    fail "${phase}: foreign, duplicate, missing or out-of-order take-in (${key}: ${clause} false)"
 }
 # Candidate readiness: the bridge's evidence survives stop, so also wait for
 # this generation's own MCP admission (a server registration after LOG_FROM,

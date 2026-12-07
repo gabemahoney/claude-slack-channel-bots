@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import ts from 'typescript'
@@ -429,36 +429,141 @@ test('the candidate client check runs as test-13 runs it: own HOME, RC binary fi
 })
 function keepFailureControl(files: Record<string, string>) {
   const h = scratch()
-  const evidence = join(h.root, 'upgrade-evidence'), results = join(h.root, 'results')
-  mkdirSync(evidence, { recursive: true }); mkdirSync(results)
+  const evidence = join(h.root, 'upgrade-evidence')
+  mkdirSync(evidence, { recursive: true })
   for (const [name, text] of Object.entries(files)) writeFileSync(join(evidence, name), text)
   const script = join(h.root, 'keep-control.sh')
   writeFileSync(script, [
-    'set -euo pipefail', 'EVIDENCE="$1/upgrade-evidence"', 'T75_FAILURE_RESULTS="$1/results"',
-    'fail() { printf "%s\\n" "$*" >&2; exit 1; }', 'require_ci_image() { :; }', shellFunction(harnessSource, 'count_token_like'),
+    'set -euo pipefail', 'EVIDENCE="$1/upgrade-evidence"',
+    'fail() { printf "%s\\n" "$*" >&2; exit 1; }', shellFunction(harnessSource, 'count_token_like'),
     shellFunction(scenarioSource, 't75_keep_failure'), 't75_keep_failure',
   ].join('\n'))
+  const before = treeSnapshot(h.root)
   const result = spawnSync('/bin/bash', [script, h.root], {
-    env: hostSafeChildEnv(h.home, { tools: ['bash', 'grep', 'wc', 'mkdir', 'cp'] }),
+    env: hostSafeChildEnv(h.home, { tools: ['bash', 'grep', 'wc', 'tail', 'sed'] }),
     cwd: h.root, encoding: 'utf8', timeout: 5_000,
   })
   expect(result.error).toBeUndefined(); expect(result.signal).toBeNull()
   assertNoLeak({ stdout: result.stdout, stderr: result.stderr })
-  const kept = join(results, 'test-75-evidence')
-  return { result, kept: existsSync(kept) ? readdirSync(kept).sort() : null }
+  // It writes no file anywhere: /ci's results-ownership admits only the script's log.
+  expect(treeSnapshot(h.root)).toEqual(before)
+  return result
 }
-test('a failed Test 75 keeps its step outputs in the shard results, and only leak-free ones', () => {
+test('a failed Test 75 quotes its leak-checked step outputs on stderr and writes no results file', () => {
   expect(scenarioSource.indexOf('on_failure t75_keep_failure')).toBeLessThan(scenarioSource.indexOf('mkdir -p "${EVIDENCE}"'))
+  expect(shellFunction(scenarioSource, 't75_keep_failure')).not.toContain('/test-results')
+  const long = Array.from({ length: 45 }, (_, i) => `line ${i + 1}`).join('\n') + '\n'
   const ok = keepFailureControl({
     'candidate-client-check.out': 'ERROR: ad-client check 5 (binary): no agent-director binary on PATH\n',
-    'printer.err': '', 'facts.json': '{}', 'bridge.db': 'x',
+    'alpha.bridge.fifo-diagnosis.err': long, 'printer.err': '', 'facts.json': '{}', 'bridge.db': 'x',
   })
-  expect(ok.result.status).toBe(0)
-  expect(ok.kept).toEqual(['candidate-client-check.out', 'printer.err'])
-  expect(keepFailureControl({}).kept).toBeNull()
+  expect(ok.status).toBe(0)
+  expect(ok.stdout).toBe('')
+  expect(ok.stderr).toBe([
+    '--- test-75 evidence candidate-client-check.out (last 40 lines) ---',
+    '  | ERROR: ad-client check 5 (binary): no agent-director binary on PATH',
+    '--- test-75 evidence alpha.bridge.fifo-diagnosis.err (last 40 lines) ---',
+    ...Array.from({ length: 40 }, (_, i) => `  | line ${i + 6}`), '',
+  ].join('\n'))
+  expect(ok.stderr.split('\n').some(line => line.startsWith('FAIL'))).toBe(false)
+  const none = keepFailureControl({ 'printer.err': '' })
+  expect([none.status, none.stderr]).toEqual([0, ''])
   const leaked = keepFailureControl({ 'start-1.out': fakeToken(BOT_TOKEN_PREFIX, 'intentional-leak-control') })
-  expect(leaked.result.status).toBe(1)
-  expect(leaked.kept).toBeNull()
+  expect(leaked.status).toBe(1)
+  expect(leaked.stderr).toBe('Test 75 failure evidence failed leak check\n')
+})
+const FIFO_SID = 'bridge-sid', FIFO_ID = 'cscb-alpha'
+function fifoFixture() {
+  return {
+    originals: [{ seq: 1, kind: 'accepted' }, { seq: 2, kind: 'accepted' }],
+    history: [
+      { seq: 1, kind: 'accepted' }, { seq: 2, kind: 'accepted' },
+      { seq: 1, kind: 'fixed', parts: ['first secret-ish text'] }, { seq: 2, kind: 'fixed', parts: ['second secret-ish text'] },
+      { seq: 1, kind: 'sent', session_id: FIFO_SID }, { seq: 1, kind: 'submitted', session_id: FIFO_SID, instance_id: FIFO_ID },
+      { seq: 1, kind: 'delivered' },
+      { seq: 2, kind: 'sent', session_id: FIFO_SID }, { seq: 2, kind: 'submitted', session_id: FIFO_SID, instance_id: FIFO_ID },
+      { seq: 2, kind: 'delivered' },
+    ] as Record<string, unknown>[],
+    transcript: [
+      { type: 'system' },
+      { type: 'user', sessionId: FIFO_SID, message: { role: 'user', content: 'first secret-ish text' } },
+      { type: 'user', sessionId: FIFO_SID, message: { role: 'user', content: 'second secret-ish text' } },
+    ] as Record<string, unknown>[],
+  }
+}
+type FifoCase = ReturnType<typeof fifoFixture>
+function fifoControl(mutate: (f: FifoCase) => void, call = 't75_fifo alpha bridge "$1/transcript.jsonl" 0') {
+  const h = scratch()
+  const evidence = join(h.root, 'upgrade-evidence')
+  mkdirSync(evidence, { recursive: true })
+  const f = fifoFixture(); mutate(f)
+  const lines = (rows: object[]) => rows.map(r => JSON.stringify(r)).join('\n') + '\n'
+  writeFileSync(join(evidence, 'alpha.bridge.original.jsonl'), lines(f.originals))
+  writeFileSync(join(evidence, 'alpha.bridge.history.jsonl'), lines(f.history))
+  writeFileSync(join(h.root, 'transcript.jsonl'), lines(f.transcript))
+  const script = join(h.root, 'fifo-control.sh')
+  writeFileSync(script, [
+    'set -euo pipefail', 'EVIDENCE="$1/upgrade-evidence"', `declare -A SID=([alpha]=${FIFO_SID}) ID=([alpha]=${FIFO_ID})`,
+    'fail() { printf "%s\\n" "$*" >&2; exit 1; }', '_scenario_scratch_file() { :; }', 'sleep() { :; }',
+    'shared_queue_snapshot() { cp -- "$3" "$1"; }',
+    shellFunction(scenarioSource, 't75_fifo_summary'), shellFunction(scenarioSource, 't75_fifo_failed_clause'),
+    shellFunction(scenarioSource, 't75_fifo'), call,
+  ].join('\n'))
+  const result = spawnSync('/bin/bash', [script, h.root], {
+    env: hostSafeChildEnv(h.home, { tools: ['bash', 'jq', 'cp', 'cat'] }),
+    cwd: h.root, encoding: 'utf8', timeout: 5_000,
+  })
+  expect(result.error).toBeUndefined(); expect(result.signal).toBeNull()
+  const diagnosis = join(evidence, 'alpha.bridge.fifo-diagnosis.err')
+  return { result, diagnosis: existsSync(diagnosis) ? readFileSync(diagnosis, 'utf8') : null }
+}
+test('a correct take-in passes and still records its clause evidence, without message text', () => {
+  const { result, diagnosis } = fifoControl(() => {})
+  expect(result.status).toBe(0)
+  expect(diagnosis).toBeNull()
+  expect(result.stdout).not.toContain('secret-ish')
+  const [head, json] = [result.stdout.slice(0, 'take-in alpha bridge: '.length), result.stdout.slice('take-in alpha bridge: '.length)]
+  expect(head).toBe('take-in alpha bridge: ')
+  expect(JSON.parse(json)).toEqual({
+    original_seqs: [1, 2], fixed_seqs: [1, 2], fixed_parts: [1, 1], takes: 2, parts: 2, take_equals_part: [true, true],
+    foreign_take_sessions: 0, delivered_seqs: [1, 2], sent_kinds: ['sent', 'submitted', 'sent', 'submitted'],
+    foreign_sent_sessions: 0, foreign_submitted_instances: 0,
+    clauses: { two_fixed: true, one_part_each: true, takes_equal_parts: true, takes_own_session: true, delivered_equal_fixed: true, sent_submitted_own: true },
+  })
+})
+const drop = (f: FifoCase, pred: (r: Record<string, unknown>) => boolean) => { f.history = f.history.filter(r => !pred(r)) }
+// A missing fixed record necessarily also unmatches parts and delivered seqs;
+// every other control falsifies its clause alone.
+test.each([
+  ['two_fixed', (f: FifoCase) => drop(f, r => r.kind === 'fixed' && r.seq === 2), ['two_fixed', 'takes_equal_parts', 'delivered_equal_fixed']],
+  ['one_part_each', (f: FifoCase) => {
+    drop(f, r => r.kind === 'fixed')
+    f.history.push({ seq: 1, kind: 'fixed', parts: ['first secret-ish text', 'second secret-ish text'] }, { seq: 2, kind: 'fixed', parts: [] })
+  }, ['one_part_each']],
+  ['takes_equal_parts', (f: FifoCase) => { f.transcript = f.transcript.slice(0, 2) }, ['takes_equal_parts']],
+  ['takes_own_session', (f: FifoCase) => { f.transcript[2] = { ...f.transcript[2], sessionId: 'foreign' } }, ['takes_own_session']],
+  ['delivered_equal_fixed', (f: FifoCase) => drop(f, r => r.kind === 'delivered' && r.seq === 2), ['delivered_equal_fixed']],
+  ['sent_submitted_own', (f: FifoCase) => { f.history.push({ seq: 2, kind: 'submitted', session_id: FIFO_SID, instance_id: 'foreign' }) }, ['sent_submitted_own']],
+] as const)('a take-in with %s false fails naming it first, with an early and a late diagnosis', (clause, mutate, falseSet) => {
+  const { result, diagnosis } = fifoControl(mutate)
+  expect(result.status).toBe(1)
+  expect(result.stderr).toBe(`bridge: foreign, duplicate, missing or out-of-order take-in (alpha: ${clause} false)\n`)
+  expect(diagnosis).not.toBeNull()
+  const [early, late, ...rest] = diagnosis!.split('\n')
+  expect(rest).toEqual([''])
+  const clauses = JSON.parse(early!).clauses as Record<string, boolean>
+  expect(Object.entries(clauses).filter(([, v]) => !v).map(([k]) => k)).toEqual([...falseSet])
+  expect(late!.startsWith('late (5 s): {')).toBe(true)
+  expect(JSON.parse(late!.slice('late (5 s): '.length)).clauses).toEqual(clauses)
+  expect(diagnosis).not.toContain('secret-ish')
+})
+test('the take-in summary keeps the original single-expression verdict', () => {
+  const summary = shellFunction(scenarioSource, 't75_fifo_summary')
+  for (const clause of ['($fixed|length)==2', 'all($fixed[]; (.parts|length)==1)', '($takes|map(.message.content))==$parts',
+    'all($takes[]; .sessionId==$sid)', '($delivered==($fixed|map(.seq)))',
+    'all($sent[]; .session_id==$sid and (.kind!="submitted" or .instance_id==$id))']) expect(summary).toContain(clause)
+  // Every restore and bridge caller goes through the clause check.
+  expect(scenarioSource.match(/^\s*t75_fifo /gm)).toHaveLength(2)
 })
 const BRIDGE_MCP = { event: 'connected', session_id: 'bridge-session', reason: 'start', pid: 100 }
 const PROBE_MCP = { event: 'connected', session_id: 'probe-session', reason: 'start', pid: 300 }
