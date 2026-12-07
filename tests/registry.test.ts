@@ -3,7 +3,7 @@ import { _assignFixture, fixtureThreadHybridSince, makeSharedAuthority } from '.
 import { createChannelDeliveryStore } from '../src/channel-delivery.ts'
 import { longLivedWebClientOptions } from '../src/persona-slack-clients.ts'
 import { durableWriteFileSync, DurableWriteUnsyncedError } from '../src/atomic-write.ts'
-import { CHANNEL_TARGET_STATE_UNRESOLVED, closePendingSession, decideSessionAdmission, dropPersonaSession, sessionHeldRefusalLine, sessionHeaderUnmatchedLine, type SessionAdmission, type SessionAdmissionIdentity, type SessionAdmissionOptions, registerSession, unregisterSession, unregisterByMcpSessionId, getSessionByPersona, registerMcpSessionId, resolveTransportForRequest, createPendingSession, getPendingSession, removePendingSession, getAllPendingSessions, createSessionServer, matchPersonaByRootsPath, checkPersonaTarget, FUNGIBLE_TARGET_REFUSAL, STRICT_TARGET_REFUSAL, THREAD_HYBRID_GLOSS, SET_CHANNEL_DELIVERY_DESCRIPTION, SET_CHANNEL_DELIVERY_DELIVERY_DESCRIPTION, isSlackHostedFileUrl, MCP_INSTRUCTIONS, MCP_INSTRUCTIONS_MAX_CHARS, FETCH_MESSAGES_DESCRIPTION, FETCH_MESSAGES_CURSOR_DESCRIPTION, fetchMessagesCursorRefusal, SET_CHANNEL_DELIVERY_TOOL, slackRefusalToolErrorText, replyPartialFailureText, OWN_POST_UPLOAD_REFUSED, type PersonaTargetAction, type PersonaTargetCheck, _resetRegistry, type ReactClaimContext, type SessionEntry, type SessionToolDeps } from '../src/registry.ts'
+import { CHANNEL_TARGET_STATE_UNRESOLVED, closePendingSession, decideSessionAdmission, dropPersonaSession, sessionHeldRefusalLine, sessionHeaderUnmatchedLine, type SessionAdmission, type SessionAdmissionIdentity, type SessionAdmissionOptions, registerSession, unregisterSession, unregisterByMcpSessionId, getSessionByPersona, registerMcpSessionId, resolveTransportForRequest, createPendingSession, getPendingSession, removePendingSession, getAllPendingSessions, createSessionServer, matchPersonaByRootsPath, checkPersonaTarget, FUNGIBLE_TARGET_REFUSAL, STRICT_TARGET_REFUSAL, THREAD_HYBRID_GLOSS, SET_CHANNEL_DELIVERY_DESCRIPTION, SET_CHANNEL_DELIVERY_DELIVERY_DESCRIPTION, isSlackHostedFileUrl, MCP_INSTRUCTIONS, MCP_INSTRUCTIONS_MAX_CHARS, SESSION_TOOL_DEFINITIONS, FETCH_MESSAGES_DESCRIPTION, FETCH_MESSAGES_CURSOR_DESCRIPTION, fetchMessagesCursorRefusal, SET_CHANNEL_DELIVERY_TOOL, slackRefusalToolErrorText, replyPartialFailureText, OWN_POST_UPLOAD_REFUSED, type PersonaTargetAction, type PersonaTargetCheck, _resetRegistry, type ReactClaimContext, type SessionEntry, type SessionToolDeps } from '../src/registry.ts'
 /**
  * registry.test.ts — Persona-keyed MCP session registry, not-up session
  * admission and drop, and persona-scoped Slack tools (
@@ -4774,6 +4774,8 @@ describe('tool list and instructions', () => {
       download_attachment: { properties: ['chat_id', 'message_id'], required: ['chat_id', 'message_id'] },
       [SET_CHANNEL_DELIVERY_TOOL]: { properties: ['channel', 'delivery', 'attempt_id', 'intent'], required: ['channel', 'delivery', 'attempt_id', 'intent'] },
     })
+    expect(tools).toEqual(SESSION_TOOL_DEFINITIONS)
+    expect(tools.find(t => t.name === 'reply')!.description).toContain('Ask people questions through this reply tool, never at the terminal.')
     const fetch = tools.find(t => t.name === 'fetch_messages')!
     expect(fetch.description).toBe(FETCH_MESSAGES_DESCRIPTION)
     expect(fetch.inputSchema.properties!.cursor).toEqual({ type: 'string', description: FETCH_MESSAGES_CURSOR_DESCRIPTION })
@@ -4874,7 +4876,7 @@ describe('tool list and instructions', () => {
     expect(MCP_INSTRUCTIONS).not.toMatch(/participat|followed[ -]thread/i)
     expect(via.split(';').find(reason => reason.trim().startsWith('thread ='))).not.toMatch(/whole.channel|exclusive|only (?:you|this persona)/i)
     expect(MCP_INSTRUCTIONS).toMatch(/<@ID> mentions a Slack user or persona/)
-    expect(MCP_INSTRUCTIONS).toContain('end a turn with no terminal text unless a terminal reader needs it.')
+    expect(MCP_INSTRUCTIONS.split('\n')[0]).toBe('The sender reads Slack. Answer and ask questions with reply, using chat_id and thread_ts for a thread; end a turn with no terminal text unless a terminal reader needs it.')
     expect(MCP_INSTRUCTIONS).toMatch(/user ID \(U\.\.\. or W\.\.\.\) as chat_id/)
     expect(MCP_INSTRUCTIONS).toContain('With DMs off you have no DM target. Any other target is refused.')
     expect(MCP_INSTRUCTIONS).toContain('To remove the ack reaction, reply with message_id (the triggering message ts) or react to that message.')

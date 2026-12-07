@@ -121,7 +121,9 @@ Use the [prompt settings](configuration.md#persona-fields) and [fresh-Conversati
 
 ## How a persona receives messages
 
-CSCB stores accepted messages and Reaction Notices, then types their text into the bot’s terminal in a `<channel source="slack-channel-router" …>` tag. Every Slack message carries its sender’s ID; use the operator prompt file (`append_system_prompt_file`, the server-wide one or a persona's own) to say whose instructions to follow. The bot answers messages through `reply`; [Reaction Notices](#reaction-notices) need no reply.
+CSCB stores accepted messages and Reaction Notices, then types their text into the bot’s terminal in a `<channel source="slack-channel-router" …>` tag. Every Slack message carries its sender’s ID; use the Operator Prompt File (`append_system_prompt_file`, the server-wide one or a persona's own) to say whose instructions to follow.
+
+You can also put these instructions in the persona's Agent Instruction File (`CLAUDE.md` for Claude, `AGENTS.md` for Codex). The bot answers messages and asks people questions through `reply`, never at its terminal; [Reaction Notices](#reaction-notices) need no reply.
 
 A message from Slack carries a `via` attribute that says how it reached the persona; an injected message (a scheduled prompt or an `/interject` message) carries no `via`. Which channels a persona serves, and at which delivery, depends on the channel mode (see [Channel modes](channel-modes.md#channel-modes)).
 

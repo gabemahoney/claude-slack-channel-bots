@@ -1,7 +1,7 @@
-import { CLAUDE_PROFILE, CODEX_PROFILE, SUPPORTED_AGENTS } from '../src/agent-profiles.ts'
+import { CLAUDE_PROFILE, CODEX_PROFILE, SUPPORTED_AGENTS, agentProfileFor } from '../src/agent-profiles.ts'
 import { deliveryResultSamples, deliveryCurrentSamples } from './test-helpers/shared-channels.ts'
 import * as recoveryClauses from '../src/reload-preview-clauses.ts'
-import { CHANNEL_TARGET_STATE_UNRESOLVED, channelDeliveryChannelRefusal, channelDeliveryDeclarativeRefusal, channelDeliveryUnreadableRefusal, channelDeliveryValueRefusal, FUNGIBLE_TARGET_REFUSAL, MCP_INSTRUCTIONS, MCP_INSTRUCTIONS_MAX_CHARS, STRICT_TARGET_REFUSAL, THREAD_HYBRID_GLOSS, personaNotAppliedRefusal, sessionNotMatchedRefusal, SET_CHANNEL_DELIVERY_CHANNEL_DESCRIPTION, SET_CHANNEL_DELIVERY_DELIVERY_DESCRIPTION, SET_CHANNEL_DELIVERY_DESCRIPTION, SET_CHANNEL_DELIVERY_ATTEMPT_DESCRIPTION, SET_CHANNEL_DELIVERY_INTENT_DESCRIPTION, channelDeliveryAttemptInputRefusal, channelDeliveryDryRunRefusal, channelDeliveryAttemptResultText, channelDeliveryCurrentFactsText } from '../src/registry.ts'
+import { CHANNEL_TARGET_STATE_UNRESOLVED, channelDeliveryChannelRefusal, channelDeliveryDeclarativeRefusal, channelDeliveryUnreadableRefusal, channelDeliveryValueRefusal, FUNGIBLE_TARGET_REFUSAL, MCP_INSTRUCTIONS, MCP_INSTRUCTIONS_MAX_CHARS, SESSION_TOOL_DEFINITIONS, STRICT_TARGET_REFUSAL, THREAD_HYBRID_GLOSS, personaNotAppliedRefusal, sessionNotMatchedRefusal, SET_CHANNEL_DELIVERY_CHANNEL_DESCRIPTION, SET_CHANNEL_DELIVERY_DELIVERY_DESCRIPTION, SET_CHANNEL_DELIVERY_DESCRIPTION, SET_CHANNEL_DELIVERY_ATTEMPT_DESCRIPTION, SET_CHANNEL_DELIVERY_INTENT_DESCRIPTION, channelDeliveryAttemptInputRefusal, channelDeliveryDryRunRefusal, channelDeliveryAttemptResultText, channelDeliveryCurrentFactsText } from '../src/registry.ts'
 import { REPLY_REMINDER_TEXT } from '../src/reply-reminder.ts'
 /**
  * shipped-docs.test.ts — the shipped-description audit: what
@@ -36,8 +36,7 @@ import { REPLY_REMINDER_TEXT } from '../src/reply-reminder.ts'
  *   Guard's reminder text, the crontable template header, and
  *   `set_channel_delivery`'s texts read through their src/registry.ts
  *   exports, each builder rendered with fixed samples in each of its forms,
- * with a membership case built from the module's exports; the five 0.11.1 tools' descriptions are built inline and not
- *   read): no
+ * with a membership case built from the module's exports): no
  * first-@mention claim, and no term of `FORBIDDEN_TERMS` (the
  *   pre-persona shape, the token environment variables and command-line
  *   tokens, the access-control file, the retired name-rule wording, the
@@ -1733,11 +1732,11 @@ function toolTextEntry([exportName, form, text]: (typeof SET_CHANNEL_DELIVERY_TE
 }
 
 /**
- * Every shipped text the audit reads: [name in failures, text]. The five
- * 0.11.1 tools' descriptions are not read: src/registry.ts builds them inline
- * in `createSessionServer` and exports no list to read them through.
+ * The general shipped-text inventory: [name in failures, text].
  * `set_channel_delivery`'s texts are read through their exports
- * (`SET_CHANNEL_DELIVERY_TEXTS`).
+ * (`SET_CHANNEL_DELIVERY_TEXTS`). The scoped Bot-text audit below reads every
+ * whole tool definition through `SESSION_TOOL_DEFINITIONS`, the same array
+ * the server offers, including nested input descriptions.
  */
 const SHIPPED_TEXTS: [name: string, read: () => string][] = [
   ...[...USER_DOC_FILES, CONTRIBUTING_FILE].map((file): [string, () => string] => [file, () => readRepoFile(file)]),
@@ -2179,6 +2178,126 @@ function auditText(
 
 /** Every forbidden term, across the groups. */
 const ALL_FORBIDDEN_TERMS: readonly Term[] = FORBIDDEN_TERMS.flatMap((group) => group.terms)
+
+/**
+ * SR-5.5/5.6's Bot-text scope only; unrelated operator/history text keeps its
+ * existing audit. Setup joins the term check now; its instruction-file steps
+ * are owned by the following Task, so phrase coverage excludes Setup.
+ */
+interface BotText {
+  name: string
+  read: () => string
+  instructionFiles: boolean
+}
+const BOT_TEMPLATE_FILE = 'skills/EXAMPLE_CLAUDE.md'
+const TAG_DESCRIPTION_NAME = 'TAG_DESCRIPTION (src/tag-description.ts)'
+const sessionToolTextName = (name: string): string => `session tool ${name} (src/registry.ts)`
+const BOT_TEXTS: readonly BotText[] = [
+  { name: MCP_INSTRUCTIONS_NAME, read: mcpInstructionsText, instructionFiles: true },
+  ...SESSION_TOOL_DEFINITIONS.map(tool => ({
+    name: sessionToolTextName(tool.name), read: () => JSON.stringify(tool), instructionFiles: true,
+  })),
+  { name: TAG_DESCRIPTION_NAME, read: () => TAG_DESCRIPTION, instructionFiles: true },
+  { name: REPLY_REMINDER_FILE, read: replyReminderText, instructionFiles: true },
+  { name: BOT_TEMPLATE_FILE, read: () => readRepoFile(BOT_TEMPLATE_FILE), instructionFiles: true },
+  { name: WIZARD_FILE, read: () => operatorText(WIZARD_FILE), instructionFiles: false },
+]
+// One term declaration, case-insensitive, with no exemptions in this scope.
+const BOT_FORBIDDEN_TERMS: readonly Term[] = [['recall', /recall/gi]]
+const INSTRUCTION_PROFILES = SUPPORTED_AGENTS.map(agentProfileFor)
+const instructionFilePair = (profile: (typeof INSTRUCTION_PROFILES)[number]): string =>
+  `\`${profile.instructionFileName}\` for ${profile.displayName}`
+const AGENT_INSTRUCTION_PHRASE = `your Agent Instruction File (${INSTRUCTION_PROFILES.map(instructionFilePair).join(', ')})`
+
+/** Any file reference requires all profile pairs; the template Role always does. */
+function instructionFileProblems(name: string, text: string): string[] {
+  const passage = flat(text)
+  const namesFile = INSTRUCTION_PROFILES.some(profile => passage.toLowerCase().includes(profile.instructionFileName.toLowerCase()))
+    || /agent instruction file/i.test(passage)
+  const problems = namesFile && !passage.includes(AGENT_INSTRUCTION_PHRASE)
+    ? [`${name}: missing ${AGENT_INSTRUCTION_PHRASE}`] : []
+  if (name === BOT_TEMPLATE_FILE && !flat(requiredSection(text, '# Role', name)).includes(AGENT_INSTRUCTION_PHRASE)) {
+    problems.push(`${name} # Role: missing ${AGENT_INSTRUCTION_PHRASE}`)
+  }
+  return problems
+}
+
+describe('scoped Bot texts', () => {
+  test('the nonempty inventory covers every required carrier and every offered tool definition', () => {
+    expect(BOT_TEXTS.map(({ name }) => name)).toEqual([
+      MCP_INSTRUCTIONS_NAME, ...SESSION_TOOL_DEFINITIONS.map(tool => sessionToolTextName(tool.name)),
+      TAG_DESCRIPTION_NAME, REPLY_REMINDER_FILE, BOT_TEMPLATE_FILE, WIZARD_FILE,
+    ])
+    expect(SESSION_TOOL_DEFINITIONS.length).toBeGreaterThan(0)
+    expect(new Set(BOT_TEXTS.map(({ name }) => name)).size).toBe(BOT_TEXTS.length)
+    expect(BOT_TEXTS.filter(text => text.instructionFiles).map(({ name }) => name)).toEqual(
+      BOT_TEXTS.filter(text => text.name !== WIZARD_FILE).map(({ name }) => name),
+    )
+  })
+
+  test.each([...BOT_TEXTS])('$name contains no forbidden Bot term', ({ name, read }) => {
+    const text = read()
+    expect(text.trim().length).toBeGreaterThan(0)
+    expect(auditText(name, text, BOT_FORBIDDEN_TERMS, []).hits.map(formatHit)).toEqual([])
+  })
+
+  test.each(BOT_TEXTS.flatMap(carrier => ['recall', 'rEcAlL'].map(planted => ({ ...carrier, planted }))))(
+    '$name rejects planted $planted with the carrier and term identified',
+    ({ name, read, planted }) => {
+      const hits = auditText(name, `${read()}\n${planted}`, BOT_FORBIDDEN_TERMS, []).hits
+      expect(hits.map(({ file, term, match }) => ({ file, term, match }))).toEqual([
+        { file: name, term: BOT_FORBIDDEN_TERMS[0][0], match: planted },
+      ])
+    },
+  )
+
+  test('a planted nested tool-parameter description is audited as part of its whole definition', () => {
+    const tool = SESSION_TOOL_DEFINITIONS.find(tool => Object.keys(tool.inputSchema.properties ?? {}).length > 0)!
+    const property = Object.keys(tool.inputSchema.properties!)[0]
+    const original = tool.inputSchema.properties![property] as Record<string, unknown>
+    const planted = {
+      ...tool,
+      inputSchema: { ...tool.inputSchema, properties: {
+        ...tool.inputSchema.properties, [property]: { ...original, description: 'Use rEcAlL here.' },
+      } },
+    }
+    const name = sessionToolTextName(tool.name)
+    expect(auditText(name, JSON.stringify(planted), BOT_FORBIDDEN_TERMS, []).hits.map(({ file, term }) => ({ file, term }))).toEqual([
+      { file: name, term: BOT_FORBIDDEN_TERMS[0][0] },
+    ])
+  })
+
+  test.each(BOT_TEXTS.filter(text => text.instructionFiles))('$name covers all profile instruction files whenever it names one', ({ name, read }) => {
+    expect(instructionFileProblems(name, read())).toEqual([])
+  })
+
+  test('the template Role accepts the complete profile-derived phrase across Markdown wraps, including its comment', () => {
+    const text = readRepoFile(BOT_TEMPLATE_FILE)
+    expect(instructionFileProblems(BOT_TEMPLATE_FILE, text)).toEqual([])
+    expect(instructionFileProblems(BOT_TEMPLATE_FILE, text.replace(AGENT_INSTRUCTION_PHRASE, AGENT_INSTRUCTION_PHRASE.replaceAll(', ', ',\n     ')))).toEqual([])
+  })
+
+  test.each(INSTRUCTION_PROFILES)('the template Role rejects an omitted $displayName file/Agent pair', profile => {
+    const text = readRepoFile(BOT_TEMPLATE_FILE).replace(instructionFilePair(profile), '')
+    expect(instructionFileProblems(BOT_TEMPLATE_FILE, text)).toContain(`${BOT_TEMPLATE_FILE} # Role: missing ${AGENT_INSTRUCTION_PHRASE}`)
+  })
+
+  test('deleting every instruction-file reference cannot evade the template Role obligation', () => {
+    const text = readRepoFile(BOT_TEMPLATE_FILE).replace(AGENT_INSTRUCTION_PHRASE, 'the local instructions')
+    expect(instructionFileProblems(BOT_TEMPLATE_FILE, text)).toEqual([
+      `${BOT_TEMPLATE_FILE} # Role: missing ${AGENT_INSTRUCTION_PHRASE}`,
+    ])
+  })
+
+  test.each<[string, () => string]>([
+    [TAG_DESCRIPTION_NAME, () => TAG_DESCRIPTION],
+    [REPLY_REMINDER_FILE, replyReminderText],
+    [BOT_TEMPLATE_FILE, () => requiredSection(readRepoFile(BOT_TEMPLATE_FILE), '# Communication', BOT_TEMPLATE_FILE)],
+  ])('%s directs questions to reply, never the terminal', (_name, read) => {
+    expect(flat(read())).toMatch(/questions (?:with|through) (?:the )?`?reply`?/)
+    expect(flat(read())).toMatch(/never (?:ask people questions )?at the terminal/i)
+  })
+})
 
 describe('runtime diagnostic vocabulary uses the shipped-text audit', () => {
   const subject = { name: 'Alpha', key: 'alpha', chat_id: 'C123', message_ts: '1.000001' }
@@ -8480,7 +8599,7 @@ const SWITCH = code(MODE_SWITCH_SETTING)
 const TOOL = code(SET_CHANNEL_DELIVERY_TOOL)
 const INVALID = code(INVALID_PREFIX.replace(/:$/, ''))
 
-/** The five tools that take a target (src/registry.ts builds them inline in `createSessionServer` and exports no list); with `set_channel_delivery`, the tools table's six rows. */
+/** The five tools that take a target; with `set_channel_delivery`, the tools table's six rows. */
 const TARGETING_TOOLS = ['reply', 'react', 'edit_message', 'fetch_messages', 'download_attachment'] as const
 
 /** A README section's flattened text (a row's passage). */
@@ -10388,9 +10507,10 @@ const QUEUED_DOC_ROWS: readonly (readonly [file: string, heading: HeadingMatch |
     /CSCB[^.]*typ\w*[^.]*tag/i, '`channel_name`', /(?:name[^.]*without `#`|without `#`[^.]*name)/i,
     /`dm`/, /channel ID[^.]*(?:lookup|looked up|name)/i, /`part`[^.]*`k\/n`/,
   ], 'CSCB types one tag. `channel_name` is the name without `#`, `dm` for DMs, or the channel ID if the name lookup fails. `part` is `k/n`.'],
-  [BOTS_DOC, RECEIVING_HEADING, 'sender identity lets the shared prompt define whose instructions to follow; replies use the tool', [
+  [BOTS_DOC, RECEIVING_HEADING, 'sender identity lets the shared prompt define whose instructions to follow; answers and questions use reply, with both instruction files named', [
     /sender[^.]*ID/i, /prompt[^.]*(?:whose|whom|obey|instructions to follow)/i, /(?:answer|repl)\w*[^.]*`reply`/i,
-  ], "Each message carries its sender's ID. The prompt defines whose instructions to follow. Bots answer through `reply`."],
+    AGENT_INSTRUCTION_PHRASE.replace(/^your /, ''), /questions[^.]*`reply`[^.]*never at (?:its|the) terminal/i,
+  ], "Each message carries its sender's ID. The prompt defines whose instructions to follow. Use " + AGENT_INSTRUCTION_PHRASE + ". Bots answer and ask people questions through `reply`, never at the terminal."],
   [BOTS_DOC, RECEIVING_HEADING, 'received means stored, delivered means transcript-confirmed; an unconfirmed message may repeat', [
     /received[^.]*(?:stored|storage|queue)/i, /delivered[^.]*transcript/i, /at.least.once/i,
     /(?:unconfirmed|can(?:not|'t) confirm)[^.]*offer\w* again/i, /(?:more than once|duplicate)/i,
@@ -11083,7 +11203,7 @@ const SHARED_RELEASE_ROWS: readonly DocRow[] = [
   ['the removed destination guard leaves choices effective as written', sharedReleaseEntry, [
     ci('destination loop guard is removed'), ci("delivery value applies as written in another persona's destination channel"),
   ]],
-  // Tool and parameter names are inline in registry.ts; it exports descriptions, not a name list.
+  // These public controls have independent release-note obligations.
   ['thread delivery and whole-thread reading name their public controls', sharedReleaseEntry, [
     code(THREAD_HYBRID), code(`via="${THREAD_VIA}"`), code('fetch_messages'), code('thread_ts'), code('cursor'), ci('read the whole thread'),
   ]],

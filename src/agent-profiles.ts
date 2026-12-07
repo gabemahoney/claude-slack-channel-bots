@@ -34,6 +34,8 @@ export interface DeliveryTranscriptRecord {
 /** Agent-specific declarations and pure decisions. No I/O or lifecycle state. */
 export interface AgentProfile {
   agent: string
+  displayName: string
+  instructionFileName: string
   templateName: string
   templatePermissions: { allowReply: boolean; deny: readonly string[] }
   spawnEnvironment: SpawnEnvironmentPolicy
@@ -72,6 +74,8 @@ const modelRule = {
 
 export const CLAUDE_PROFILE = {
   agent: 'claude',
+  displayName: 'Claude',
+  instructionFileName: 'CLAUDE.md',
   templateName: 'slack-channel-bot',
   templatePermissions: { allowReply: true, deny: ['AskUserQuestion'] },
   spawnEnvironment: { managedChannel: true, promptSuggestionsOff: true, autoUpdaterOff: true, feedbackSurveyOff: true },
@@ -101,6 +105,8 @@ export const CLAUDE_PROFILE = {
 
 export const CODEX_PROFILE = {
   agent: 'codex',
+  displayName: 'Codex',
+  instructionFileName: 'AGENTS.md',
   templateName: 'slack-channel-bot-codex',
   templatePermissions: { allowReply: false, deny: [] },
   spawnEnvironment: { managedChannel: false, promptSuggestionsOff: false, autoUpdaterOff: false, feedbackSurveyOff: false },

@@ -49,6 +49,7 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
+  type Tool,
 } from '@modelcontextprotocol/sdk/types.js'
 import type { WebClient } from '@slack/web-api'
 import { statSync, writeFileSync } from 'fs'
@@ -1260,7 +1261,7 @@ export function fetchMessagesCursorRefusal(): string {
 /** Every session receives these eleven points in order. */
 export const MCP_INSTRUCTIONS_MAX_CHARS = 2048
 export const MCP_INSTRUCTIONS = [
-  'The sender reads Slack, not your terminal. Answer with reply, using chat_id and thread_ts for a thread; end a turn with no terminal text unless a terminal reader needs it.',
+  'The sender reads Slack. Answer and ask questions with reply, using chat_id and thread_ts for a thread; end a turn with no terminal text unless a terminal reader needs it.',
   'Messages arrive as the <channel> tag described in the system prompt, carrying channel_name and, for a long message, part.',
   'via: dm = a direct message; mention = you were @mentioned; broadcast = @here or @channel; thread = a reply in a thread the bot is in; receive_all_shared = a channel where you and another persona receive every message; receive_all = a channel where you, and no other persona on this server, receive every message.',
   '<@ID> mentions a Slack user or persona. Use <@ID> to address another persona.',
@@ -1272,6 +1273,111 @@ export const MCP_INSTRUCTIONS = [
   'To remove the ack reaction, reply with message_id (the triggering message ts) or react to that message.',
   'reply accepts files: ["/abs/path.png"] for attachments. react adds emoji reactions; edit_message updates a sent message; fetch_messages reads Slack history; in a thread_hybrid channel, pass its next_cursor back as cursor to read a whole thread.',
 ].join('\n')
+
+/** The authoritative tool definitions every session offers, including nested descriptions. */
+export const SESSION_TOOL_DEFINITIONS: Tool[] = [
+  {
+    name: 'reply',
+    description:
+      'Send a message to a Slack channel or DM. Ask people questions through this reply tool, never at the terminal. Auto-chunks long text. Supports file attachments.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        chat_id: {
+          type: 'string',
+          description:
+            'A channel ID or a DM conversation ID (D...); with DMs on, a user ID (U... or W...) opens a DM with that user',
+        },
+        text: { type: 'string', description: 'Message text (mrkdwn supported)' },
+        thread_ts: {
+          type: 'string',
+          description: 'Thread timestamp to reply in-thread (optional)',
+        },
+        files: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Absolute paths of files to upload (optional). All files share one message under their own names: in thread_ts if given, otherwise threaded under the text, or in the conversation when text is ""; the text\'s <@ID> mentions are repeated with them.',
+        },
+        message_id: {
+          type: 'string',
+          description: 'Message timestamp (ts) of the triggering message — removes ack reaction when provided (optional)',
+        },
+      },
+      required: ['chat_id', 'text'],
+    },
+  },
+  {
+    name: 'react',
+    description: 'Add an emoji reaction to a Slack message.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        chat_id: { type: 'string', description: 'A channel ID or a DM conversation ID (D...)' },
+        message_id: { type: 'string', description: 'Message timestamp (ts); reacting to the triggering message removes its ack reaction' },
+        emoji: {
+          type: 'string',
+          description: 'Emoji name without colons (e.g. "thumbsup")',
+        },
+      },
+      required: ['chat_id', 'message_id', 'emoji'],
+    },
+  },
+  {
+    name: 'edit_message',
+    description: "Edit a previously sent message (bot's own messages only).",
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        chat_id: { type: 'string', description: 'A channel ID or a DM conversation ID (D...)' },
+        message_id: { type: 'string', description: 'Message timestamp (ts)' },
+        text: { type: 'string', description: 'New message text' },
+      },
+      required: ['chat_id', 'message_id', 'text'],
+    },
+  },
+  {
+    name: 'fetch_messages',
+    description: FETCH_MESSAGES_DESCRIPTION,
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        channel: { type: 'string', description: 'A channel ID or a DM conversation ID (D...)' },
+        limit: {
+          type: 'number',
+          description: 'Max messages to fetch (default 20, max 100)',
+        },
+        thread_ts: {
+          type: 'string',
+          description: 'If set, fetch replies in this thread',
+        },
+        cursor: { type: 'string', description: FETCH_MESSAGES_CURSOR_DESCRIPTION },
+      },
+      required: ['channel'],
+    },
+  },
+  {
+    name: 'download_attachment',
+    description:
+      'Download attachments from a Slack message. Returns local file paths.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        chat_id: { type: 'string', description: 'A channel ID or a DM conversation ID (D...)' },
+        message_id: {
+          type: 'string',
+          description: 'Message timestamp (ts) containing the files',
+        },
+      },
+      required: ['chat_id', 'message_id'],
+    },
+  },
+  {
+    name: SET_CHANNEL_DELIVERY_TOOL,
+    description: SET_CHANNEL_DELIVERY_DESCRIPTION,
+    inputSchema: SET_CHANNEL_DELIVERY_INPUT_SCHEMA,
+  },
+]
 
 /**
  * Build a new MCP Server instance for a single session.
@@ -1306,109 +1412,7 @@ export function createSessionServer(
   // -------------------------------------------------------------------------
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: [
-      {
-        name: 'reply',
-        description:
-          'Send a message to a Slack channel or DM. Auto-chunks long text. Supports file attachments.',
-        inputSchema: {
-          type: 'object' as const,
-          properties: {
-            chat_id: {
-              type: 'string',
-              description:
-                'A channel ID or a DM conversation ID (D...); with DMs on, a user ID (U... or W...) opens a DM with that user',
-            },
-            text: { type: 'string', description: 'Message text (mrkdwn supported)' },
-            thread_ts: {
-              type: 'string',
-              description: 'Thread timestamp to reply in-thread (optional)',
-            },
-            files: {
-              type: 'array',
-              items: { type: 'string' },
-              description:
-                'Absolute paths of files to upload (optional). All files share one message under their own names: in thread_ts if given, otherwise threaded under the text, or in the conversation when text is ""; the text\'s <@ID> mentions are repeated with them.',
-            },
-            message_id: {
-              type: 'string',
-              description: 'Message timestamp (ts) of the triggering message — removes ack reaction when provided (optional)',
-            },
-          },
-          required: ['chat_id', 'text'],
-        },
-      },
-      {
-        name: 'react',
-        description: 'Add an emoji reaction to a Slack message.',
-        inputSchema: {
-          type: 'object' as const,
-          properties: {
-            chat_id: { type: 'string', description: 'A channel ID or a DM conversation ID (D...)' },
-            message_id: { type: 'string', description: 'Message timestamp (ts); reacting to the triggering message removes its ack reaction' },
-            emoji: {
-              type: 'string',
-              description: 'Emoji name without colons (e.g. "thumbsup")',
-            },
-          },
-          required: ['chat_id', 'message_id', 'emoji'],
-        },
-      },
-      {
-        name: 'edit_message',
-        description: "Edit a previously sent message (bot's own messages only).",
-        inputSchema: {
-          type: 'object' as const,
-          properties: {
-            chat_id: { type: 'string', description: 'A channel ID or a DM conversation ID (D...)' },
-            message_id: { type: 'string', description: 'Message timestamp (ts)' },
-            text: { type: 'string', description: 'New message text' },
-          },
-          required: ['chat_id', 'message_id', 'text'],
-        },
-      },
-      {
-        name: 'fetch_messages',
-        description: FETCH_MESSAGES_DESCRIPTION,
-        inputSchema: {
-          type: 'object' as const,
-          properties: {
-            channel: { type: 'string', description: 'A channel ID or a DM conversation ID (D...)' },
-            limit: {
-              type: 'number',
-              description: 'Max messages to fetch (default 20, max 100)',
-            },
-            thread_ts: {
-              type: 'string',
-              description: 'If set, fetch replies in this thread',
-            },
-            cursor: { type: 'string', description: FETCH_MESSAGES_CURSOR_DESCRIPTION },
-          },
-          required: ['channel'],
-        },
-      },
-      {
-        name: 'download_attachment',
-        description:
-          'Download attachments from a Slack message. Returns local file paths.',
-        inputSchema: {
-          type: 'object' as const,
-          properties: {
-            chat_id: { type: 'string', description: 'A channel ID or a DM conversation ID (D...)' },
-            message_id: {
-              type: 'string',
-              description: 'Message timestamp (ts) containing the files',
-            },
-          },
-          required: ['chat_id', 'message_id'],
-        },
-      },
-      {
-        name: SET_CHANNEL_DELIVERY_TOOL,
-        description: SET_CHANNEL_DELIVERY_DESCRIPTION,
-        inputSchema: SET_CHANNEL_DELIVERY_INPUT_SCHEMA,
-      },
-    ],
+    tools: SESSION_TOOL_DEFINITIONS,
   }))
 
   // -------------------------------------------------------------------------

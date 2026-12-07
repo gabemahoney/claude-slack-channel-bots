@@ -17,6 +17,10 @@ The preparation bridge made `agent` optional and accepted only exact `"claude"`.
 
 0.19.1 and earlier refuse configurations and applied records containing `agent`. The bridge’s downgrade procedure removed it from every Bot, confirmed on the running bridge 0.19.x release and verified the applied record before installing the earlier release; see [Downgrading to an earlier release](docs/migration.md#downgrading-to-an-earlier-release).
 
+### Changed
+
+- Bot instructions and the shared template are Agent-neutral, send questions through `reply`, and require no Recall. The changed Tag Description reaches a Claude Bot at its next Launch, keeping its Conversation where the existing prompt rules allow. See [Bot instructions](docs/bots.md#how-a-persona-receives-messages) and [prompt-change timing](docs/reload.md#when-next-launch-and-server-wide-changes-take-effect).
+
 ### Added
 
 - A running Codex session recovers its own MCP session on its next MCP call after a stale-session refusal; eligible queued delivery continues without waiting for MCP. Consecutive disconnected health checks raise *Not connected* only after a confirmed delivery since its last admitted connection. See [Codex MCP recovery](skills/debug-slack-channel-bots/SKILL.md#codex-mcp-recovery).

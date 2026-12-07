@@ -12,6 +12,8 @@ const UNSUPPORTED_ROW_AGENT = 'cursor-ROWAGENT-SENTINEL-7f3a'
 test('registered Agents retain their launch identities and profile declarations', () => {
   expect(CLAUDE_PROFILE).toEqual({
     agent: 'claude',
+    displayName: 'Claude',
+    instructionFileName: 'CLAUDE.md',
     templateName: 'slack-channel-bot',
     templatePermissions: { allowReply: true, deny: ['AskUserQuestion'] },
     spawnEnvironment: { managedChannel: true, promptSuggestionsOff: true, autoUpdaterOff: true, feedbackSurveyOff: true },
@@ -33,6 +35,8 @@ test('registered Agents retain their launch identities and profile declarations'
   })
   expect(CODEX_PROFILE).toEqual({
     agent: 'codex',
+    displayName: 'Codex',
+    instructionFileName: 'AGENTS.md',
     templateName: 'slack-channel-bot-codex',
     templatePermissions: { allowReply: false, deny: [] },
     spawnEnvironment: { managedChannel: false, promptSuggestionsOff: false, autoUpdaterOff: false, feedbackSurveyOff: false },
