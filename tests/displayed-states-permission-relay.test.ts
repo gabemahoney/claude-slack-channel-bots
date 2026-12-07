@@ -1,4 +1,4 @@
-import { supportedPersonaFor } from './test-helpers/persona-config.ts'
+import { supportedPersonaFor, requireSupportedPersona } from './test-helpers/persona-config.ts'
 /**
  * displayed-states-permission-relay.test.ts — the permission poller relays a
  * prompt whatever Displayed State agent-director 0.16 and 0.17.0 show over
@@ -94,7 +94,7 @@ function makeDisplayedStateClient() {
       getCalls.push(params)
       const spawn = spawns.get(params.instance_id)
       if (spawn === undefined) return errSpawnNotFound()
-      return cannedGetResult({ state: spawn.shown, permission_requests: spawn.requests,
+      return cannedGetResult({ state: spawn.shown, agent: A.agent, permission_requests: spawn.requests,
         unproven_requests: 'unproven' in spawn ? spawn.unproven : spawn.requests }, A, personaDir)
     },
     getPermissionCalls: permissionCalls,
@@ -103,7 +103,7 @@ function makeDisplayedStateClient() {
   return Object.assign(base, {
     list: async (params: ListParams) => {
       listCalls.push(params)
-      const rows = [...spawns.values()].map((spawn) => cannedListRow({ state: spawn.listed ?? spawn.shown }, A, personaDir))
+      const rows = [...spawns.values()].map((spawn) => cannedListRow({ state: spawn.listed ?? spawn.shown, agent: A.agent }, A, personaDir))
       return { spawns: listByDisplayedState(rows, params) }
     },
   })
@@ -128,12 +128,24 @@ beforeEach(() => {
   initOutageState({ getClient, notify: () => {} })
 })
 
+describe.each(['claude', 'codex'] as const)('%s installed-client discovery', agent => {
+  beforeEach(() => {
+    config = makeMultiPersonaConfig([{ name: NAME_A, agent, channels: A.channels, permission_prompts: A_DEST }], personaDir)
+    A = requireSupportedPersona(config.personas[0])
+  })
+
 describe.each(['pending', 'waiting', 'working', 'ask_user', CHECK_PERMISSION])('unproven discovery in %s', (shown) => {
-  test('posts an undecided subagent request once after the main Stop, without closing it on the next tick', async () => {
-    const request = cannedPermissionRequest({ request_token: TOKEN_1 })
-    spawns.set(INSTANCE_A, { shown, requests: [], unproven: [request] })
+  test.each(['first seen after Stop', 'tracked before Stop'])('%s: an undecided child posts once and stays open', async discovery => {
+    const request = cannedPermissionRequest({ request_token: TOKEN_1, tool_use_id: null })
+    const spawn: StubSpawn = { shown: discovery === 'tracked before Stop' ? CHECK_PERMISSION : shown,
+      requests: discovery === 'tracked before Stop' ? [request] : [], unproven: [request] }
+    spawns.set(INSTANCE_A, spawn)
     const ivl = startPoller()
     await ivl.tick()
+    // Parent Stop changes the row, while AD retains the original child request.
+    spawn.shown = shown
+    spawn.requests = []
+    spawn.unproven = [request]
     await ivl.tick()
     expect(postedTokens()).toEqual([TOKEN_1])
     expect(updates(stubA)).toHaveLength(0)
@@ -164,13 +176,16 @@ test('a tracked request decided while still unproven is reconciled once, without
 })
 
 test('overlapping projections and movement between them preserve each prompt without a false closing sweep', async () => {
-  const first = cannedPermissionRequest({ request_token: TOKEN_1 })
-  const second = cannedPermissionRequest({ request_token: TOKEN_2 })
-  const spawn: StubSpawn = { shown: CHECK_PERMISSION, requests: [first], unproven: [] }
+  const first = cannedPermissionRequest({ request_token: TOKEN_1, request_id: 7, tool_use_id: null })
+  const second = cannedPermissionRequest({ request_token: TOKEN_2, request_id: 8 })
+  const staleOverlap = { ...first, request_id: 99, tool_name: 'stale-overlap' }
+  const spawn: StubSpawn = { shown: CHECK_PERMISSION, requests: [first], unproven: [staleOverlap] }
   spawns.set(INSTANCE_A, spawn)
   const ivl = startPoller()
   await ivl.tick()
   expect(postedTokens()).toEqual([TOKEN_1])
+  expect(getLivePermission(INSTANCE_A, TOKEN_1)).toMatchObject({ requestId: 7, requestToken: TOKEN_1, instanceId: INSTANCE_A })
+  expect(JSON.stringify(posts(stubA))).not.toContain('stale-overlap')
   spawn.shown = 'waiting'
   spawn.requests = []
   spawn.unproven = [first]
@@ -178,7 +193,7 @@ test('overlapping projections and movement between them preserve each prompt wit
   expect(postedTokens()).toEqual([TOKEN_1])
   spawn.shown = CHECK_PERMISSION
   spawn.requests = [first, second]
-  spawn.unproven = [first, second, second]
+  spawn.unproven = [staleOverlap, second, second]
   await ivl.tick()
   expect(postedTokens()).toEqual([TOKEN_1, TOKEN_2])
   spawn.unproven = []
@@ -186,7 +201,9 @@ test('overlapping projections and movement between them preserve each prompt wit
   expect(postedTokens()).toEqual([TOKEN_1, TOKEN_2])
   expect(updates(stubA)).toEqual([])
   expect(permissionCalls).toEqual([])
-  expect(getCalls).toHaveLength(4)
+  expect(listCalls).toHaveLength(4)
+  expect(getCalls).toEqual(Array.from({ length: 4 }, () => ({ instance_id: INSTANCE_A })))
+  expect(getLivePermission(INSTANCE_A, TOKEN_1)).toMatchObject({ requestId: 7, requestToken: TOKEN_1, instanceId: INSTANCE_A })
   expect(getLivePermission(INSTANCE_A, TOKEN_1)).toBeDefined()
   expect(getLivePermission(INSTANCE_A, TOKEN_2)).toBeDefined()
   assertNoLeak({ logCalls, trail: trail.events, posts: posts(stubA) }, 'union discovery')
@@ -282,6 +299,7 @@ afterEach(() => {
   _resetPollerState()
   resetClientForTests()
   _resetOutageState()
+  assertNoLeak({ logCalls, trail: trail.events, posts: posts(stubA), updates: updates(stubA) }, 'displayed-state relay')
   rmSync(personaDir, { recursive: true, force: true })
 })
 
@@ -347,3 +365,5 @@ describe.each([NEEDS_INTELLIGENCE, CHECK_PERMISSION])('a cscb persona row showin
     assertNoLeak({ logCalls, trail: trail.events, posts: posts(stubA) }, `second request, ${shown}`)
   })
 })
+
+}) // Agent parity through the installed client

@@ -2473,28 +2473,47 @@ describe('per-keystroke refusal and storage recovery', () => {
     ['conflict', () => errTmuxSessionConflict('send-keys', 'not-this-launch')], ['unusable', errUnusableName], ['environment', () => errTmuxNotAvailable(undefined, 'send-keys')],
     ['config', errConfigMalformed], ['binary gone', errSystemInstallDisappeared], ['pane gone', errTmuxSendKeys],
   ] as const
-  test.each(refusals)('%s text refusal is durably recorded and never delivered from send success', async (_label, error) => {
-    const h = await harness(); await h.accept(); let refused = false
+  const agentRefusals = [
+    ...refusals.map(([label, error]) => ['claude', label, error] as const),
+    ...refusals.filter(([label]) => label === 'relayed' || label === 'fallback').map(([label, error]) => ['codex', label, error] as const),
+  ] as const
+  test.each(agentRefusals)('%s %s text refusal is durably recorded and never delivered from send success', async (agent, _label, error) => {
+    const h = await harness({ configuredAgent: agent, row: { agent } }); await h.accept(); let refused = false
     h.p().keyHook = params => { if (params.no_enter && !refused) { refused = true; return error() }; return undefined }
     await start(h)
     expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(1)
     expect(h.queue.openCount('alpha')).toBe(1)
+    expect(h.records().filter(r => r.kind === 'delivered')).toEqual([])
+    expect(h.events.filter(e => e.type === 'delivered')).toEqual([])
+    expect(h.keyCalls().map(c => c.params.key ?? 'text')).toEqual(['text'])
     if (h.restarts.length) h.lifecycle.observeRow('alpha', { state: 'pending', session_id: h.p().row.session_id })
     await delivered(h)
     expect(h.textCalls()).toHaveLength(2)
     expect(deliveryTextWasRefused(error())).toBe(true)
+    if (agent === 'codex') {
+      expect(h.calls.every(c => c.verb === 'get' || c.verb === 'send-keys')).toBe(true)
+      expect(h.restarts).toEqual([])
+      assertNoLeak({ calls: h.calls, events: h.events, errors: h.errors, records: h.records() })
+    }
   })
-  test.each(refusals)('%s at Enter preserves the accepted text as an unknown outcome and checks it before retyping', async (_label, error) => {
-    const h = await harness(); await h.accept(); let failed = false
+  test.each(agentRefusals)('%s %s at Enter preserves the accepted text as an unknown outcome and checks it before retyping', async (agent, _label, error) => {
+    const h = await harness({ configuredAgent: agent, row: { agent } }); await h.accept(); let failed = false
     h.p().keyHook = params => { if (params.key === 'Enter' && !failed) { failed = true; return error() }; return undefined }
     await start(h); await h.advance(ENTER_DELAY_MS)
     expect(h.records().filter(r => r.kind === 'refused')).toEqual([])
     expect(h.queue.openCount('alpha')).toBe(1)
     expect(h.p().box).toBe('message')
+    expect(h.records().filter(r => r.kind === 'delivered')).toEqual([])
+    expect(h.events.filter(e => e.type === 'delivered')).toEqual([])
     if (h.restarts.length) h.lifecycle.observeRow('alpha', { state: 'pending', session_id: h.p().row.session_id })
     await delivered(h)
     expect(h.textCalls()).toHaveLength(1)
     expect(h.keyCalls().map(c => c.params.key ?? 'text')).toEqual(['text', 'Enter', 'Enter'])
+    if (agent === 'codex') {
+      expect(h.calls.every(c => c.verb === 'get' || c.verb === 'send-keys')).toBe(true)
+      expect(h.restarts).toEqual([])
+      assertNoLeak({ calls: h.calls, events: h.events, errors: h.errors, records: h.records() })
+    }
   })
   test('SpawnNotInteractive re-reads pending as a launch in progress, without scheduling a restart', async () => {
     const h = await harness(); await h.accept(); let failed = false
@@ -2510,18 +2529,50 @@ describe('per-keystroke refusal and storage recovery', () => {
     await delivered(h)
     expect(h.textCalls()).toHaveLength(2)
   })
-  test.each(['waiting', 'working'] as const)('a denied subagent request on %s reports the appropriate hold reason without giving up', async state => {
-    const h = await harness(); await h.accept()
-    h.p().row.unproven_requests = [cannedPermissionRequest({ decision: 'deny' })]
+  test.each((['claude', 'codex'] as const).flatMap(agent => (['waiting', 'working'] as const).map(state => [agent, state] as const)))('a denied %s subagent request on %s reports the appropriate hold reason without giving up', async (agent, state) => {
+    const h = await harness({ configuredAgent: agent, row: { agent, state: 'working' } }); const head = await h.accept()
+    const child = cannedPermissionRequest({ decision: 'deny', delivery: 'delivered',
+      unproven_since: '2026-05-24T12:00:01Z',
+    })
+    h.p().row.unproven_requests = [child]
+    const originalRow = { ...h.p().row }
+    // Snapshot after parent Stop: AD still reports the decided child unproven.
+    // No native hook or pane/transcript supplies permission facts to CSCB.
+    h.p().row.state = 'waiting'
     h.p().keyHook = params => {
       if (params.no_enter) { h.p().row.state = state; return errDialogMaybeOpen() }
       return undefined
     }
-    await start(h); await h.advance(RECEIPT_WAIT_MS)
+    await start(h)
+    const initialCalls = h.calls.slice()
+    expect(initialCalls.map(c => c.verb)).toEqual(['get', 'get', 'get', 'send-keys', 'get'])
+    // The next AD snapshot, including after SubagentStop, retains that same
+    // request. A later parent turn changes no child proof or session identity.
+    h.p().row = { ...h.p().row, unproven_requests: [{ ...child }] }
+    await h.advance(RECEIPT_WAIT_MS)
     expect(h.events.some(e => e.type === 'waiting' && e.reason === 'dialog-hold')).toBe(state === 'waiting')
     expect(h.queue.openCount('alpha')).toBe(1)
-    h.p().keyHook = undefined; h.p().row.state = 'waiting'; h.p().row.unproven_requests = []
-    await delivered(h)
+    expect(h.queue.item('alpha', head.accepted.seq)?.accepted).toEqual(head.accepted)
+    expect(h.records().filter(r => r.kind === 'delivered')).toEqual([])
+    expect(h.events.filter(e => e.type === 'delivered')).toEqual([])
+    expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(state === 'waiting' ? 2 : 1)
+    expect(h.keyCalls().map(c => c.params.key ?? 'text')).toEqual(state === 'waiting' ? ['text', 'text'] : ['text'])
+    for (const [index, call] of h.calls.entries()) {
+      if (call.verb !== 'send-keys') continue
+      expect(h.calls[index - 1]?.verb).toBe('get')
+      expect(call.params).toMatchObject({ no_enter: true, text: 'message' })
+      expect((call.params as { expect_pane_sha256?: string }).expect_pane_sha256).toBeUndefined()
+    }
+    expect(h.calls.every(c => c.verb === 'get' || c.verb === 'send-keys')).toBe(true)
+    expect(h.p().row).toEqual({ ...originalRow, state, unproven_requests: [child] })
+    expect(h.restarts).toEqual([])
+    assertNoLeak({ calls: h.calls, events: h.events, errors: h.errors, records: h.records(), row: h.p().row })
+    // Keep the ordinary Claude release control; Codex evidence stops while
+    // the original session is live and the child remains unproven.
+    if (agent === 'claude') {
+      h.p().keyHook = undefined; h.p().row.state = 'waiting'; h.p().row.unproven_requests = []
+      await delivered(h)
+    }
   })
   test.each([['timeout', () => errCallTimeout('send-keys')], ['unclassified', errInternal]] as const)('%s has an unknown outcome, never a refused text', async (_label, error) => {
     const h = await harness(); await h.accept(); let failed = false

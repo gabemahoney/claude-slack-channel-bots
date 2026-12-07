@@ -9088,9 +9088,13 @@ See [`persona-destination-failed`](#persona-destination-failed).
 
 agent-director refused the click with `ErrNoOpenPermissionRequest` and took no verdict. See [agent-director permission recovery](#agent-director-permission-recovery).
 
-### Symptom: Bot appears dead / posts a "blocked on a native Claude Code permission prompt" warning
+### Symptom: Permission shows "relay unavailable"
 
-The bot is wedged in `check_permission` on a native Claude Code TUI prompt that never reached Slack (a permission decision AD recorded but could not deliver). The bot stops responding, and after ~90 s the poller posts a one-shot warning naming the persona to the persona's destination (a channel or a DM with its contact). To recover, see the native prompt with `agent-director read-pane --instance-id <id>`, then end the session with `agent-director kill --instance-id <id>` and check the result; on an error, don't delete or respawn: follow the "Operator actions" section of agent-director's README. Once the kill has ended the session, the server brings the persona up again on its own. Do **not** use `send-keys` — agent-director hard-rejects it while the spawn is in this relayed permission state. These commands are for a human only: no bot runs them, including a persona that sees the post. The warning fires once per wedge episode; the detector re-arms if the bot later wedges again. While a confirmed change tears the persona down, see [A notice raised during a teardown](#a-notice-raised-during-a-teardown).
+A human checks the exact request and session pane, which may show no prompt. See [agent-director permission recovery](#agent-director-permission-recovery); fallback alone is no reason to record Deny.
+
+### Symptom: Bot appears dead / posts a "blocked on a native permission prompt" warning
+
+The bot is wedged in `check_permission` on a native permission prompt that never reached Slack (a permission decision AD recorded but could not deliver). The bot stops responding, and after ~90 s the poller posts a one-shot warning naming the persona to the persona's destination (a channel or a DM with its contact). To recover, see the native prompt with `agent-director read-pane --instance-id <id>`, then end the session with `agent-director kill --instance-id <id>` and check the result; on an error, don't delete or respawn: follow the "Operator actions" section of agent-director's README. Once the kill has ended the session, the server brings the persona up again on its own. Do **not** use `send-keys` — agent-director hard-rejects it while the spawn is in this relayed permission state. These commands are for a human only: no bot runs them, including a persona that sees the post. The warning fires once per wedge episode; the detector re-arms if the bot later wedges again. While a confirmed change tears the persona down, see [A notice raised during a teardown](#a-notice-raised-during-a-teardown).
 
 ### Symptom: Session not restarting after crash
 
@@ -9313,8 +9317,43 @@ This is a known regression in certain Claude Code releases (e.g. v2.1.120) where
 
 ## agent-director permission recovery
 
+All pane inspection and answers below are a human's procedure. CSCB and every Bot, including a Bot reading this skill, never perform them.
+
 A recorded Slack verdict is complete only when agent-director confirms delivery. If delivery is `not_confirmed`, leave the prompt pending and inspect `agent-director get-permission --request-token <token>`; CSCB keeps polling until delivery or closure. A pane fallback notice has no Slack buttons.
 
-CSCB does not automatically answer a fallen-back permission dialog. Read it with `agent-director read-pane --instance-id <id>`. To answer through agent-director, follow [the released permission relay contract](https://github.com/gabemahoney/agent-director/blob/v0.12.0/docs/caller-contract.md#permission-relay): use `send-keys` with `--request-token`, `--as`, one `--key` and `--expect-pane-sha256` from the current pane. If a human already answered outside agent-director, use `record-pane-answer` with that token, verdict and pane hash instead. Ordinary `send-keys` and `pause` remain held until the request is proven gone; a recorded verdict or pane-answer acknowledgement alone does not clear that hold.
+Fresh fallback posts, short posts after a payload rejection, poller updates and refused-click repaints share this buttonless text:
+
+```text
+*Permission* — relay unavailable; a person must check this request at the session's tmux pane, which may show no prompt
+```
+
+A refused click logs this line in `server.log`:
+
+```text
+[slack] permission-click: ErrRelayFallenBack from decide for <id> (request_token=<token>) — relay unavailable; a person must check this request at the session's tmux pane, which may show no prompt
+```
+
+The relay is unavailable for that request; this alone proves neither an elapsed relay window, an answerable dialog nor session health. It is not a new Slack Deny. A human checks the exact request with `agent-director get-permission --request-token <token>` and inspects its session before choosing recovery under [the released v0.18.8 Permission relay contract](https://github.com/gabemahoney/agent-director/blob/v0.18.8/docs/caller-contract.md#permission-relay).
+
+**Already-observed Codex Escape.** Only if the human actually interrupted an undecided Codex main-agent request with Escape while its relay hook polled: the hook ends, the command does not run and no dialog follows, but the request falls back and stays open. Check that exact token with `get-permission`, then, once the hook has been gone for at least two seconds, inspect a normal ANSI-stripped read and record the observed denial using its `pane_sha256`:
+
+```sh
+agent-director read-pane --instance-id <id>
+agent-director record-pane-answer --request-token <token> --as deny --expect-pane-sha256 <hash>
+```
+
+Use the same `--n-lines` on both calls (default 25); do not use an ANSI/raw read. These commands record the already-observed interruption; they send no Escape.
+
+A `fallen_back` field, Agent, row state or absent prompt alone does not establish that Escape happened. Otherwise, inspect the actual request/dialog and follow agent-director's normal token-specific procedure; never record Deny by inference.
+
+On `ErrClaimTooSoon`, wait until `err_details.not_before` when supplied, then re-inspect before a human makes another claim. A still-running hook grants no claim.
+
+On `ErrPaneChanged`, inspect a fresh `read-pane` and use that read's hash. See [Answering at the pane](https://github.com/gabemahoney/agent-director/blob/v0.18.8/docs/permissions.md#answering-at-the-pane) for the hash and matching-line-count rules.
+
+For an actual dialog, the human follows the token-specific contract: `send-keys` requires `--request-token`, `--as`, one `--key` and `--expect-pane-sha256` from the inspected pane. If the human already answered outside agent-director, `record-pane-answer` records only what they observed.
+
+A recorded claim supplies no dialog-closure proof, permission authority or guarantee that ordinary input is unheld; other requests and agent-director guards still apply.
+
+Ordinary `send-keys` and `pause` remain held until the request is proven gone; a recorded verdict or pane-answer acknowledgement alone does not clear that hold. CSCB performs no automatic permission key, claim, retry, restart or hold bypass.
 
 A prompt whose buttons were replaced with "*Permission* — click not applied: agent-director refused it (no open request it will answer); watch this prompt for its verdict or a pane notice" was clicked, and agent-director refused the click with `ErrNoOpenPermissionRequest`: it took no verdict. `server.log` has one line for it: `[slack] permission-click: ErrNoOpenPermissionRequest from decide for <id> (request_token=<token>) — agent-director refused it (no open request it will answer); the click was not applied: <description>`, where `<description>` is agent-director's reason. Don't answer that request at the pane on this refusal's account; agent-director advises against it. CSCB keeps the prompt tracked, so the next poll still shows its verdict when it closes, or the pane fallback notice above if it falls back. On agent-director 0.18.0 to 0.18.7 a background subagent's prompt gets this refusal once the main agent's turn has ended, though agent-director still lists the request; it then waits for its pane fallback. Report that case to agent-director (issue #51) with the line.

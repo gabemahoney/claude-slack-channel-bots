@@ -20,7 +20,7 @@ import { makeReloadHarness, type ReloadRun } from './test-helpers/reload-harness
  *     markHandled NOT called; one token-safe log line; nothing leaks.
  *   - ErrAlreadyDecided → buttonless stale-copy repaint, no markHandled
  * mutation or repeated decision.
- *   - ErrRelayFallenBack → log + buttonless "answer at the tmux pane"
+ *   - ErrRelayFallenBack → log + buttonless human-check-at-the-pane
  * repaint + no markHandled + no retry.
  *   - ErrNoOpenPermissionRequest → one named log line + buttonless "click
  *     not applied" repaint + no markHandled + no retry (never the generic
@@ -80,7 +80,7 @@ import { mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { ErrSystemInstallDisappeared, ErrTmuxNotAvailable, type Client, type DecideParams, type DecideResult } from 'agent-director'
-import { NO_OPEN_REQUEST_TEXT, handlePermissionClick, type ClickDeps } from '../src/permission-click-handler.ts'
+import { NO_OPEN_REQUEST_TEXT, buildRelayFallenBackLine, handlePermissionClick, type ClickDeps } from '../src/permission-click-handler.ts'
 import type { AdVersionRecheckTrigger } from '../src/ad-error-class.ts'
 import {
   AD_VERSION_RECHECK_TIME_LIMIT_MS,
@@ -93,6 +93,7 @@ import { REDACTED_TOKEN_PLACEHOLDER, REDACTED_URL_PLACEHOLDER } from '../src/sla
 import { personaKeyFromActionId } from './test-helpers/action-id-key.ts'
 import {
   _resetPollerState,
+  RELAY_FALLEN_BACK_TEXT,
   forgetPersonaPrompts,
   getLivePermission,
   stopPermissionPoller,
@@ -203,8 +204,15 @@ const UNKNOWN_KEY = 'no_such_persona'
 
 const ALLOWED_TEXT = '*Permission* — Allowed'
 const DENIED_TEXT = '*Permission* — Denied by operator'
-const RELAY_FALLEN_BACK_TEXT =
-  '*Permission* — relay window elapsed; answer this prompt at the session\'s tmux pane'
+const AGENTS = ['claude', 'codex'] as const
+
+/** Build the selected persona through the existing supported-persona fixture. */
+function useAgent(agent: Persona['agent']) {
+  h.personaA = makeMultiPersonaConfig([
+    { name: PERSONA_A_NAME, agent, channels: [{ id: CHANNEL_A, delivery: 'all' }] },
+  ], h.dir).personas[0]!
+  h.applyPersona(h.personaA)
+}
 
 // ---------------------------------------------------------------------------
 // Two-persona harness
@@ -320,12 +328,12 @@ async function runSeedTick(
 ): Promise<ManualInterval[]> {
   const getClient = () => ({
     list: async () => ({
-      spawns: spawns.map(([persona]) => cannedListRow({ state: 'check_permission' }, persona, h.dir)),
+      spawns: spawns.map(([persona]) => cannedListRow({ state: 'check_permission', agent: persona.agent }, persona, h.dir)),
     }),
     get: async ({ instance_id }: { instance_id: string }) => {
       const [persona, requests] = spawns.find(([p]) => personaInstanceId(p.key) === instance_id)!
       return cannedGetResultPlural(
-        { state: 'check_permission', permission_requests: requests },
+        { state: 'check_permission', agent: persona.agent, permission_requests: requests },
         persona,
         h.dir,
       )
@@ -391,17 +399,28 @@ async function seedTwoSiblings(opts: {
 function makeDecideStub(opts: { throwOn?: Error; delivery?: 'delivered' | 'not_confirmed' } = {}): {
   client: { decide: (params: DecideParams) => Promise<DecideResult> }
   calls: DecideParams[]
+  unexpectedCalls: Array<{ method: string; params: unknown[] }>
 } {
   const calls: DecideParams[] = []
+  const unexpectedCalls: Array<{ method: string; params: unknown[] }> = []
   return {
-    client: {
+    client: new Proxy({
       decide: async (params: DecideParams): Promise<DecideResult> => {
         calls.push(params)
         if (opts.throwOn) throw opts.throwOn
         return cannedDecideResult(opts.delivery)
       },
-    },
+    }, {
+      get(target, key, receiver) {
+        if (Reflect.has(target, key) || typeof key !== 'string') return Reflect.get(target, key, receiver)
+        return (...params: unknown[]) => {
+          unexpectedCalls.push({ method: key, params })
+          throw new Error(`unexpected AD method: ${key}`)
+        }
+      },
+    }),
     calls,
+    unexpectedCalls,
   }
 }
 
@@ -411,7 +430,8 @@ const LOST_COPY = { channel: 'C0ORIGINAL', messageTs: '1700000000.000001' }
 const RETRY_COPY_TS = '1700000000.000002'
 const STALE_COPY_TEXT = '*Permission* — Already answered; this copy is stale'
 
-async function duplicatePromptScenario(opts: { dm?: boolean; moved?: boolean; retry?: boolean; pending?: boolean; originalOnly?: boolean; decideWait?: Promise<void> } = {}) {
+async function duplicatePromptScenario(opts: { agent?: Persona['agent']; dm?: boolean; moved?: boolean; retry?: boolean; pending?: boolean; originalOnly?: boolean; decideWait?: Promise<void> } = {}) {
+  if (opts.agent) useAgent(opts.agent)
   const persona = opts.dm ? h.personaD : h.personaA
   const stub = opts.dm ? h.stubD : h.stubA
   const instance = personaInstanceId(persona.key)
@@ -432,6 +452,7 @@ async function duplicatePromptScenario(opts: { dm?: boolean; moved?: boolean; re
   const neighbour = cannedPermissionRequest({ request_token: TOKEN_C })
   const decisions: DecideParams[] = []
   const permissionCalls: unknown[] = []
+  const rowCalls: unknown[] = []
   const accepted: Array<'allow' | 'deny'> = []
   let signalDecideStarted!: () => void
   const decideStarted = new Promise<void>(resolve => { signalDecideStarted = resolve })
@@ -446,10 +467,13 @@ async function duplicatePromptScenario(opts: { dm?: boolean; moved?: boolean; re
     isUp: key => outcomeUp.has(key), isApplied: key => h.getPersona(key) !== undefined,
   })
   const client = {
-    list: async () => ({ spawns: [persona, h.personaB].map(p => cannedListRow({ state: 'check_permission' }, p, h.dir)) }),
-    get: async ({ instance_id }: { instance_id: string }) => instance_id === instance
-      ? cannedGetResultPlural({ state: 'check_permission', permission_requests: [...(mainVisible ? [permission] : []), ...(includeSibling ? [sibling] : [])] }, persona, h.dir)
-      : cannedGetResultPlural({ state: 'check_permission', permission_requests: neighbourVisible ? [neighbour] : [] }, h.personaB, h.dir),
+    list: async () => { rowCalls.push('list'); return { spawns: [persona, h.personaB].map(p => cannedListRow({ state: 'check_permission', agent: p.agent }, p, h.dir)) } },
+    get: async ({ instance_id }: { instance_id: string }) => {
+      rowCalls.push({ instance_id })
+      return instance_id === instance
+        ? cannedGetResultPlural({ state: 'check_permission', agent: persona.agent, permission_requests: [...(mainVisible ? [permission] : []), ...(includeSibling ? [sibling] : [])] }, persona, h.dir)
+        : cannedGetResultPlural({ state: 'check_permission', permission_requests: neighbourVisible ? [neighbour] : [] }, h.personaB, h.dir)
+    },
     decide: async (params: DecideParams) => {
       decisions.push(params)
       if (accepted.length) throw errAlreadyDecided()
@@ -498,7 +522,7 @@ async function duplicatePromptScenario(opts: { dm?: boolean; moved?: boolean; re
   const deps = clickDeps({ receivingPersonaKey: persona.key, emitTrail: trail.emit, log })
   return {
     stub, instance, persona, lost, knownChannel, trail, logs, clock, hold, ivl,
-    decisions, permissionCalls, accepted, siblingEntry, neighbourEntry, servingStatus, decideStarted,
+    decisions, permissionCalls, rowCalls, accepted, siblingEntry, neighbourEntry, servingStatus, decideStarted,
     click: (decision: 'allow' | 'deny', context = lost) => handlePermissionClick(encodePermissionActionId(decision, instance, TOKEN_A), deps, context),
     resolve: (delivery: 'delivered' | 'fallen_back') => { permission = { ...permission, delivery }; mainVisible = false },
     closeProjection: () => { mainVisible = false },
@@ -670,13 +694,15 @@ describe('b.sh3 A2 duplicate permission copies', () => {
     expect(Reflect.get(exports, 'ALREADY_ANSWERED_PROMPT_TEXT')).toBe(STALE_COPY_TEXT)
   })
 
-  test.each(['allow', 'deny'] as const)('lost original clicked first (%s): one decision repaints both copies, leaving siblings alone', async decision => {
-    const s = await duplicatePromptScenario({ moved: true })
+  test.each(AGENTS.flatMap(agent => (['allow', 'deny'] as const).map(decision => [agent, decision] as const)))('%s lost original clicked first (%s): one decision repaints both copies, leaving siblings alone', async (agent, decision) => {
+    const s = await duplicatePromptScenario({ agent, moved: true })
+    const rowsBefore = s.rowCalls.slice()
     expect(getLivePermission(s.instance, TOKEN_A)).toMatchObject({ messageTs: RETRY_COPY_TS })
     expect(await s.click(decision)).toBe(true)
     expect(s.decisions).toEqual([{ instance_id: s.instance, request_token: TOKEN_A, decision }])
     expect(s.accepted).toEqual([decision])
     expect(s.permissionCalls).toEqual([]) // no pre-decide get
+    expect(s.rowCalls).toEqual(rowsBefore)
     expectCopyRepaints(s.stub, [s.lost, { channel: s.knownChannel, messageTs: RETRY_COPY_TS }], decision === 'allow' ? ALLOWED_TEXT : DENIED_TEXT)
     s.checkIsolation()
   })
@@ -703,9 +729,11 @@ describe('b.sh3 A2 duplicate permission copies', () => {
     s.checkIsolation()
   })
 
-  test.each(['delivered', 'fallen_back'] as const)('unconfirmed original-copy click retains all copies and polls once per request until %s', async delivery => {
-    const s = await duplicatePromptScenario({ pending: true })
+  test.each(AGENTS.flatMap(agent => (['delivered', 'fallen_back'] as const).map(delivery => [agent, delivery] as const)))('%s unconfirmed original-copy click retains all copies and polls once per request until %s', async (agent, delivery) => {
+    const s = await duplicatePromptScenario({ agent, pending: true })
+    const rowsBefore = s.rowCalls.slice()
     await s.click('allow')
+    expect(s.rowCalls).toEqual(rowsBefore)
     expect(updatesOn(s.stub)).toEqual([])
     expect(s.permissionCalls).toEqual([])
     expect(getLivePermission(s.instance, TOKEN_A)).toMatchObject({ handled: false, awaitingDelivery: true })
@@ -1035,7 +1063,8 @@ describe('handlePermissionClick — non-matching action ids', () => {
 // ---------------------------------------------------------------------------
 
 describe('handlePermissionClick — happy path', () => {
-  test.each(['allow', 'deny'] as const)('0.12 %s recorded but not_confirmed leaves the prompt unhandled for polling', async (decision) => {
+  test.each(AGENTS.flatMap(agent => (['allow', 'deny'] as const).map(decision => [agent, decision] as const)))('%s %s recorded but not_confirmed leaves the prompt unhandled for polling', async (agent, decision) => {
+    useAgent(agent)
     await seedLiveEntry({ requestToken: TOKEN_A })
     const decide = makeDecideStub({ delivery: 'not_confirmed' })
     initOutageState({ getClient: () => decide.client as unknown as Client, notify: () => {} })
@@ -1046,14 +1075,25 @@ describe('handlePermissionClick — happy path', () => {
     expect(getLivePermission(h.instanceA, TOKEN_A)).toMatchObject({ handled: false, awaitingDelivery: true })
   })
 
-  test.each(['delivered', 'fallen_back'] as const)('posted prompt → not_confirmed click → repeated open-row ticks → %s resolution', async (outcome) => {
+  test.each(AGENTS.flatMap(agent => (['delivered', 'fallen_back'] as const).map(outcome => [agent, outcome] as const)))('%s posted child prompt → parent Stop → not_confirmed click → %s resolution', async (agent, outcome) => {
+    useAgent(agent)
     let permission = cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1 })
     const sibling = cannedPermissionRequest({ request_token: TOKEN_B, request_id: 2 })
+    let parentState: 'check_permission' | 'waiting' | 'ask_user' | 'working' = 'check_permission'
+    const identity = { agent, session_id: 'original-live-session', started_at: '2026-05-24T11:59:00Z' }
+    const rowCalls: unknown[] = []
     const decideCalls: DecideParams[] = []
     const permissionCalls: unknown[] = []
     const client = {
-      list: async () => ({ spawns: [cannedListRow({ state: 'check_permission' }, h.personaA, h.dir)] }),
-      get: async () => cannedGetResultPlural({ state: 'check_permission', permission_requests: [permission, sibling] }, h.personaA, h.dir),
+      list: async () => { rowCalls.push('list'); return { spawns: [cannedListRow({ ...identity, state: parentState }, h.personaA, h.dir)] } },
+      get: async () => {
+        const row = cannedGetResultPlural({ ...identity, state: parentState,
+          permission_requests: parentState === 'check_permission' ? [permission, sibling] : [],
+          unproven_requests: [permission, sibling],
+        }, h.personaA, h.dir)
+        rowCalls.push(row)
+        return row
+      },
       decide: async (params: DecideParams) => {
         decideCalls.push(params)
         permission = { ...permission, decision: 'allow', delivery: 'not_confirmed' }
@@ -1070,7 +1110,22 @@ describe('handlePermissionClick — happy path', () => {
     const original = getLivePermission(h.instanceA, TOKEN_A)!
     const siblingEntry = getLivePermission(h.instanceA, TOKEN_B)!
     expect(posts(h.stubA)).toHaveLength(2)
+    // AD still publishes the same undecided child after the parent's Stop,
+    // ask_user and next turn. No child id or main-turn eligibility is invented.
+    const child = { ...permission }
+    for (const state of ['waiting', 'ask_user', 'working'] as const) {
+      parentState = state
+      await ivl.tick()
+      expect(permission).toEqual(child)
+      expect(permission).toMatchObject({ tool_use_id: null, hook_alive: true, decision: null, proven_gone_at: null })
+      expect(JSON.parse(permission.tool_input)).toEqual({ command: 'ls /tmp' })
+      expect(getLivePermission(h.instanceA, TOKEN_A)).toBe(original)
+      expect(original.handled).toBe(false)
+    }
+    expect(permissionCalls).toEqual([])
+    const rowsBefore = rowCalls.slice()
     expect(await handlePermissionClick(encodePermissionActionId('allow', h.instanceA, TOKEN_A), clickDeps())).toBe(true)
+    expect(rowCalls).toEqual(rowsBefore)
     expect(decideCalls).toEqual([{ instance_id: h.instanceA, request_token: TOKEN_A, decision: 'allow' }])
     for (let tick = 0; tick < 3; tick++) {
       await ivl.tick()
@@ -1099,10 +1154,15 @@ describe('handlePermissionClick — happy path', () => {
     expect(getLivePermission(h.instanceA, TOKEN_A)).toBeUndefined()
     expect(getLivePermission(h.instanceA, TOKEN_B)).toBe(siblingEntry)
     expect(slackCalls(h.stubB, h.stubD)).toBe(0)
-    assertNoLeak({ decideCalls, permissionCalls, calls: h.stubA.calls })
+    expect(decideCalls).toHaveLength(1)
+    expect(rowCalls.filter(row => row !== 'list')).toEqual(expect.arrayContaining([
+      expect.objectContaining({ ...identity, state: 'working', unproven_requests: expect.arrayContaining([expect.objectContaining({ request_token: TOKEN_A, proven_gone_at: null })]) }),
+    ]))
+    assertNoLeak({ decideCalls, permissionCalls, rowCalls, calls: h.stubA.calls })
   })
 
-  test('allow → decide(allow, request_token) → chat.update "Allowed" through A\'s client → markHandled', async () => {
+  test.each(AGENTS.flatMap(agent => (['allow', 'deny'] as const).map(decision => [agent, decision] as const)))('%s %s → decide → original-copy update → markHandled only after Slack succeeds', async (agent, decision) => {
+    useAgent(agent)
     await seedLiveEntry({ requestToken: TOKEN_A })
     const entryBefore = getLivePermission(h.instanceA, TOKEN_A)
     expect(entryBefore).toBeDefined()
@@ -1110,16 +1170,23 @@ describe('handlePermissionClick — happy path', () => {
 
     const decide = makeDecideStub()
     initOutageState({ getClient: () => decide.client as unknown as Client, notify: () => {} })
-    const handled = await handlePermissionClick(
-      encodePermissionActionId('allow', h.instanceA, TOKEN_A),
+    const update = makeDeferredWebApiCall()
+    h.stubA.script.update.push(update.outcome)
+    const click = handlePermissionClick(
+      encodePermissionActionId(decision, h.instanceA, TOKEN_A),
       clickDeps(),
     )
+    await createFakeClock().flush()
+    expect(h.stubA.calls.update).toHaveLength(1)
+    expect(entryBefore!.handled).toBe(false)
+    update.settle({ kind: 'ok' })
+    const handled = await click
 
     expect(handled).toBe(true)
     expect(decide.calls).toHaveLength(1)
     expect(decide.calls[0]).toEqual({
       instance_id: h.instanceA,
-      decision: 'allow',
+      decision,
       // request_token is unconditionally on the wire.
       request_token: TOKEN_A,
     } as DecideParams & { request_token: string })
@@ -1128,7 +1195,7 @@ describe('handlePermissionClick — happy path', () => {
     expect(updates).toHaveLength(1)
     expect(updates[0]!.channel).toBe(CHANNEL_A)
     expect(updates[0]!.ts).toBe(messageTs)
-    expect(updates[0]!.text).toBe(ALLOWED_TEXT)
+    expect(updates[0]!.text).toBe(decision === 'allow' ? ALLOWED_TEXT : DENIED_TEXT)
     expectNoMetadata(updates[0]!)
     // Nothing went through persona B's client.
     expect(slackCalls(h.stubB)).toBe(0)
@@ -1136,31 +1203,7 @@ describe('handlePermissionClick — happy path', () => {
     expect(h.clients.calls.at(-1)).toBe(h.personaA.key)
 
     expect(getLivePermission(h.instanceA, TOKEN_A)?.handled).toBe(true)
-  })
-
-  test('deny → decide(deny, request_token) → chat.update "Denied by operator" through A\'s client → markHandled', async () => {
-    await seedLiveEntry({ requestToken: TOKEN_A })
-    const messageTs = getLivePermission(h.instanceA, TOKEN_A)!.messageTs
-    const decide = makeDecideStub()
-    initOutageState({ getClient: () => decide.client as unknown as Client, notify: () => {} })
-
-    await handlePermissionClick(
-      encodePermissionActionId('deny', h.instanceA, TOKEN_A),
-      clickDeps(),
-    )
-
-    expect(decide.calls).toHaveLength(1)
-    expect(decide.calls[0]!.decision).toBe('deny')
-    expect((decide.calls[0] as DecideParams & { request_token: string }).request_token).toBe(TOKEN_A)
-
-    const updates = updatesOn(h.stubA)
-    expect(updates).toHaveLength(1)
-    expect(updates[0]!.channel).toBe(CHANNEL_A)
-    expect(updates[0]!.ts).toBe(messageTs)
-    expect(updates[0]!.text).toBe(DENIED_TEXT)
-    expectNoMetadata(updates[0]!)
-    expect(slackCalls(h.stubB)).toBe(0)
-    expect(getLivePermission(h.instanceA, TOKEN_A)?.handled).toBe(true)
+    assertNoLeak({ calls: decide.calls, slack: h.stubA.calls })
   })
 
   test('B\'s prompt clicked on B → updates through B\'s client only', async () => {
@@ -1747,7 +1790,14 @@ describe('handlePermissionClick — decide-error handling', () => {
 // ---------------------------------------------------------------------------
 
 describe('handlePermissionClick — ErrRelayFallenBack', () => {
-  test('repaints the prompt buttonless through A\'s client, emits the relay-fallen-back trail pair, and leaves the entry unhandled', async () => {
+  test('pin: exact relay fallback click-log builder', () => {
+    expect(buildRelayFallenBackLine('cscb_example', TOKEN_A)).toBe(
+      `[slack] permission-click: ErrRelayFallenBack from decide for cscb_example (request_token=${TOKEN_A}) — relay unavailable; a person must check this request at the session's tmux pane, which may show no prompt`,
+    )
+  })
+
+  test.each([...AGENTS])('%s native fallback repaints the original buttonless, preserves trail dispatch and leaves the entry unhandled', async agent => {
+    useAgent(agent)
     await seedLiveEntry({ requestToken: TOKEN_A })
     const messageTs = getLivePermission(h.instanceA, TOKEN_A)!.messageTs
     const trail = makeTrailCapture()
@@ -1765,9 +1815,9 @@ describe('handlePermissionClick — ErrRelayFallenBack', () => {
     )
 
     expect(result).toBe(true)
-    // Exactly one decide attempt — the window is closed, so re-deciding would
-    // fail identically. No retry.
-    expect(decide.calls).toHaveLength(1)
+    // Codex Escape can make the relay unavailable. It proves neither an
+    // elapsed window nor an answerable prompt. No retry or alternative deny.
+    expect(decide.calls).toEqual([{ instance_id: h.instanceA, request_token: TOKEN_A, decision: 'allow' }])
 
     // The operator's click is surfaced, not swallowed: one chat.update over
     // the original prompt message, carrying the pane-redirect text and no
@@ -1798,12 +1848,15 @@ describe('handlePermissionClick — ErrRelayFallenBack', () => {
     expect(closure!.channel).toBe(CHANNEL_A)
 
     // markHandled is deliberately NOT called: this is not a verdict, so the
-    // AD row stays open and a later poller closure may render over it.
+    // A later AD reconciliation may render over it; refusal supplies no proof.
     expect(getLivePermission(h.instanceA, TOKEN_A)?.handled).toBe(false)
 
     // Loud, not silent: the operator-facing repaint is accompanied by a log.
     expect(logs).toHaveLength(1)
-    expect(String(logs[0]!.join(' '))).toContain('ErrRelayFallenBack')
+    expect(logs).toEqual([[buildRelayFallenBackLine(h.instanceA, TOKEN_A)]])
+    expect(decide.unexpectedCalls).toEqual([])
+    expect(trail.events.filter(e => e.event === 'cscb.ad_decide.attempted')).toHaveLength(1)
+    assertNoLeak({ logs, trail: trail.events, calls: decide.calls, slack: h.stubA.calls })
   })
 
   test('stale click (no live entry) → decide fires once, no chat.update, returns true', async () => {

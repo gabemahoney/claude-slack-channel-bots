@@ -975,7 +975,7 @@ export function buildWedgeWarningText(persona: Pick<Persona, 'name' | 'key'>, in
  */
 export function buildWedgeWarningBody(instanceId: string): string {
   return (
-    '⚠️ This persona appears blocked on a native Claude Code permission prompt that ' +
+    '⚠️ This persona appears blocked on a native permission prompt that ' +
     "never reached Slack — it will not respond until it's cleared. To recover: run " +
     '`agent-director read-pane --instance-id ' +
     instanceId +
@@ -1914,6 +1914,9 @@ async function postPermissionPrompt(
 // Verdict classification + closure rendering
 // ---------------------------------------------------------------------------
 
+export const RELAY_FALLEN_BACK_TEXT =
+  '*Permission* — relay unavailable; a person must check this request at the session\'s tmux pane, which may show no prompt'
+
 /** Discriminated verdict tag produced from a `get-permission` response. */
 export type VerdictTag =
   | 'operator_allow'
@@ -1958,7 +1961,7 @@ function buildVerdictRendering(tag: VerdictTag): { text: string; blocks: unknown
   let text: string
   switch (tag) {
     case 'relay_fallen_back':
-      text = '*Permission* — relay window elapsed; answer this prompt at the session\'s tmux pane'
+      text = RELAY_FALLEN_BACK_TEXT
       break
     case 'operator_allow':
       text = '*Permission* — Allowed'

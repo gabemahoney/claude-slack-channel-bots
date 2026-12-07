@@ -87,8 +87,10 @@ export type RowDecisionAction = CanonicalRowDecisionAction | (string & {})
  * path. Open to extension.
  *
  * `click_handler_relay_fallen_back` is not a verdict — it records that AD
- * refused the click because the request's relay window had already elapsed
- * the real answer is given at the tmux pane. `click_handler_no_open_request`
+ * refused the click because the request's relay is unavailable. A person must
+ * check the request at the tmux pane, which may show no prompt; fallback alone
+ * establishes neither an elapsed window, an answerable dialog nor session health.
+ * `click_handler_no_open_request`
  * is not a verdict either: AD refused the click with
  * `ErrNoOpenPermissionRequest`, and the update says the click was not applied.
  */

@@ -185,6 +185,7 @@ import { DM_DESTINATION, type Persona, type PersonaConfig } from '../src/config.
 import {
   _resetPollerState,
   LIST_RECOVERED_LINE,
+  RELAY_FALLEN_BACK_TEXT,
   PROMPT_JSON_SUMMARY_MAX,
   PROMPT_TOOL_NAME_MAX,
   SLACK_SECTION_TEXT_MAX,
@@ -242,6 +243,7 @@ import {
   errPermissionRequestNotFound,
   errSpawnNotFound,
   makeStubClient,
+  makeStubCallLog,
   type CannedGetResult,
 } from './test-helpers/agent-director-stub.ts'
 import { makeMultiPersonaConfig, makePersona, makePersonaConfigInput } from './test-helpers/persona-config.ts'
@@ -397,6 +399,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  assertNoLeak({ slack: [stubA.web.callLog, stubB.web.callLog, stubD.web.callLog], outageEmissions }, 'poller outputs')
   stopPermissionPoller()
   _resetPollerState()
   resetClientForTests()
@@ -410,6 +413,13 @@ afterEach(() => {
 
 /** The injected persona lookup; reads `config` on every call. */
 const getPersona = (key: string): Persona | undefined => supportedPersonaFor(config, key)
+
+/** Keep A's routing identity while selecting a supported Agent fixture. */
+function useRelayAgent(agent: Persona['agent']): void {
+  A = makeMultiPersonaConfig([{ name: NAME_A, agent, channels: A.channels,
+    permission_prompts: A.permission_prompts }], personaDir).personas[0]!
+  config = { ...config, personas: config.personas.map(p => p.key === KEY_A ? A : p) }
+}
 
 /** Remove persona `key` from the applied set (a reload that drops it). */
 function unapply(key: string): void {
@@ -562,7 +572,7 @@ function clearSticky(stub: StubSlack, method: 'open' | 'post'): void {
 
 /** A persona's spawn listed in check_permission, as a spawn of that persona writes it. */
 const checkPermRow = (persona: Persona = A) =>
-  cannedListRow({ state: 'check_permission' }, persona, personaDir)
+  cannedListRow({ state: 'check_permission', agent: persona.agent }, persona, personaDir)
 
 /**
  * The persona's `get` result in check_permission. `permission_requests`
@@ -571,8 +581,8 @@ const checkPermRow = (persona: Persona = A) =>
 function getResult(permission_requests?: PermissionRequestRow[] | null, persona: Persona = A): CannedGetResult {
   return cannedGetResult(
     permission_requests === undefined
-      ? { state: 'check_permission', permission_requests: undefined }
-      : { state: 'check_permission', permission_requests },
+      ? { state: 'check_permission', agent: persona.agent, permission_requests: undefined }
+      : { state: 'check_permission', agent: persona.agent, permission_requests },
     persona,
     personaDir,
   )
@@ -682,30 +692,45 @@ describe('b.sh3 A2 unknown permission post outcomes', () => {
 // Listed-row read budget (b.8yp), retaining b.92q discovery and F4.
 // ---------------------------------------------------------------------------
 
-describe('listed-row read budget', () => {
+describe.each(['claude', 'codex'] as const)('%s listed-row read budget', agent => {
+  let checkScenarios: Array<() => void>
+  beforeEach(() => { useRelayAgent(agent); checkScenarios = [] })
+  afterEach(() => { for (const check of checkScenarios) check() })
   function scenario(state: 'waiting' | 'working' | 'check_permission' = 'waiting', timestamp: string | undefined = '2026-11-16T00:00:01.000Z') {
     const row: ReturnType<typeof checkPermRow> & { state_changed_at?: string } = { ...checkPermRow(), state, state_changed_at: timestamp }
     let projection: CannedGetResult & { state_changed_at?: string } = {
-      ...cannedGetResult({ state, permission_requests: [], unproven_requests: [] }, A, personaDir),
+      ...cannedGetResult({ state, agent, permission_requests: [], unproven_requests: [] }, A, personaDir),
       state_changed_at: timestamp,
     }
     let listed = true
     let gets = 0
+    let lists = 0
+    let ticks = 0
+    const logCalls: unknown[][] = []
+    const trail = makeTrailCapture()
+    const permissionCalls: GetPermissionParams[] = []
+    checkScenarios.push(() => {
+      expect(lists).toBe(ticks)
+      assertNoLeak({ logCalls, trail: trail.events, posts: posts(stubA), updates: updates(stubA) }, 'listed-row budget')
+    })
     let failNextGet = false
-    const start = (opts: Partial<PollerDeps> = {}) => startPoller(() => ({
-      list: async () => ({ spawns: listed ? [row] : [] }),
-      get: async () => {
-        gets++
-        if (failNextGet) { failNextGet = false; throw new Error('injected get failure') }
-        return projection
-      },
-      getPermission: async () => cannedGetPermissionResponse({ request_token: TOKEN_A, decision: 'deny', decision_reason: 'operator' }),
-    }), opts)
-    return { row, start, gets: () => gets, listed: (value: boolean) => { listed = value },
+    const start = (opts: Partial<PollerDeps> = {}) => {
+      const ivl = startPoller(() => ({
+        list: async () => { lists++; return { spawns: listed ? [row] : [] } },
+        get: async () => {
+          gets++
+          if (failNextGet) { failNextGet = false; throw new Error('injected get failure') }
+          return projection
+        },
+        getPermission: async params => { permissionCalls.push(params); return cannedGetPermissionResponse({ request_token: TOKEN_A, decision: 'deny', decision_reason: 'operator' }) },
+      }), { log: (...args) => { logCalls.push(args) }, emitTrail: trail.emit, ...opts })
+      return { ...ivl, tick: async () => { ticks++; await ivl.tick() } }
+    }
+    return { row, start, permissionCalls, gets: () => gets, listed: (value: boolean) => { listed = value },
       inspect: (patch: Partial<typeof projection>) => { projection = { ...projection, ...patch } },
       failNextGet: () => { failNextGet = true },
       requests: (open: boolean) => {
-        projection = { ...cannedGetResult({ state: row.state, permission_requests: [],
+        projection = { ...cannedGetResult({ state: row.state, agent, permission_requests: [],
           unproven_requests: open ? [cannedPermissionRequest({ request_token: TOKEN_A })] : [] }, A, personaDir),
           state_changed_at: row.state_changed_at }
       } }
@@ -763,6 +788,7 @@ describe('listed-row read budget', () => {
     await ivl.tick()
     await ivl.tick()
     expect(s.gets()).toBe(4)
+    expect(s.permissionCalls).toEqual([{ request_token: TOKEN_A }])
   })
 
   test('older binary without state_changed_at is read every tick', async () => {
@@ -1033,14 +1059,18 @@ describe('the prompt\'s section stays within Slack\'s section-text limit, with a
 // Tick behavior — Case 1: new entry
 // ---------------------------------------------------------------------------
 
-describe('poller tick — Case 1: new entry', () => {
+describe.each(['claude', 'codex'] as const)('%s poller tick — Case 1: new entry', agent => {
+  beforeEach(() => { useRelayAgent(agent) })
   test('posts once through the persona\'s own client to its destination (not its first, work channel) and records the live entry with handled=false', async () => {
     scriptPostTs(stubA, POST_TS)
-    const row = cannedPermissionRequest({ request_token: TOKEN_A, request_id: 7 })
+    const row = cannedPermissionRequest({ request_token: TOKEN_A, request_id: 7,
+      ...(agent === 'codex' ? { tool_name: 'apply_patch', tool_use_id: null, tool_input: JSON.stringify({ command: '*** Begin Patch\n*** End Patch' }) } : {}) })
+    const logCalls: unknown[][] = []
+    const trail = makeTrailCapture()
     const ivl = startPoller(() => ({
       list: async () => ({ spawns: [checkPermRow()] }),
       get: async () => getResult([row]),
-    }))
+    }), { log: (...args) => { logCalls.push(args) }, emitTrail: trail.emit })
 
     expect(ivl.pending).toHaveLength(1)
     await ivl.tick()
@@ -1072,13 +1102,21 @@ describe('poller tick — Case 1: new entry', () => {
     expect(slackCalls(stubB, stubD)).toBe(0)
     expect(stubA.calls.update).toHaveLength(0)
 
+    if (agent === 'codex') expect(row.tool_use_id).toBeNull()
+    await ivl.tick()
+    expect(posts(stubA)).toHaveLength(1)
     // The buttons resolve through persona A.
     const actions = (postCalls[0].blocks as Array<Record<string, unknown>>).find((b) => b['type'] === 'actions') as
       { elements: Array<{ action_id: string }> }
+    expect(actions.elements.map(el => el.action_id)).toEqual([
+      encodePermissionActionId('allow', INSTANCE_A, TOKEN_A),
+      encodePermissionActionId('deny', INSTANCE_A, TOKEN_A),
+    ])
     for (const el of actions.elements) {
       expect(parsePermissionActionId(el.action_id)?.instanceId).toBe(`cscb_${KEY_A}`)
       expect(personaKeyFromActionId(el.action_id)).toBe(KEY_A)
     }
+    assertNoLeak({ logCalls, trail: trail.events, posts: posts(stubA), updates: updates(stubA) }, 'new relay prompt')
   })
 
   test('falls back to raw-string on unparseable tool_input', async () => {
@@ -1925,7 +1963,7 @@ describe('poller tick — a destination failure holds the persona\'s prompts and
     failedChannel: string | undefined
   }
 
-  const CASES: Array<[string, HeldCase]> = [
+  const [DM_CASE, CHANNEL_CASE]: [[string, HeldCase], [string, HeldCase]] = [
     [
       'a DM-only persona with zero channels (D), first prompt, conversations.open fails missing_scope',
       {
@@ -1961,185 +1999,110 @@ describe('poller tick — a destination failure holds the persona\'s prompts and
     ],
   ]
 
-  test.each(CASES)('%s: held — one persona-destination-failed line in all; no Slack call, trail event or line inside a backoff window; failed retries at 5 s and a further 10 s; once the cause clears the next due retry delivers the prompt exactly once and one cleared line follows', async (_label, c) => {
-    c.setup?.()
-    const persona = getPersona(c.persona().key)!
-    const stub = c.stub()
-    const instance = personaInstanceId(persona.key)
-    failSticky(stub, c.method, c.code)
-    const trail = makeTrailCapture()
-    const logCalls: unknown[][] = []
-    const { clock, hold } = makeHold(logCalls)
-    const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(persona)] }),
-      get: async () => getResult([request(TOKEN_A, 1)], persona),
-    }), { emitTrail: trail.emit, log: (...args) => { logCalls.push(args) }, destinationHold: hold })
-    // Fires one tick at virtual time `ms` and waits one zero-delay timer: every
-    // call the tick makes answers through microtasks, which all run before a
-    // timer does, so the tick has settled without a real-time sleep (this test
-    // drives ~40 ticks; a 10 ms sleep each made it slow enough to time out
-    // under load).
-    const tickAt = async (ms: number): Promise<void> => {
-      await clock.advanceTo(ms)
-      ivl.fire()
-      await new Promise((r) => setTimeout(r, 0))
-    }
-    /** Ticks once a second over [from, to] and asserts nothing reached Slack, the trail or the log. */
-    const expectHeldThrough = async (from: number, to: number): Promise<void> => {
-      const before = { calls: stub.callLog.length, events: trail.events.length, lines: logCalls.length }
-      for (let ms = from; ms <= to; ms += 1000) await tickAt(ms)
-      expect({ calls: stub.callLog.length, events: trail.events.length, lines: logCalls.length }).toEqual(before)
-    }
-    const failedAttempts = (n: number): string[] => Array.from({ length: n }, () => c.failedCalls).flat()
-    const expectFailedAttemptTrail = (n: number): void => {
-      expect(rowDecisions(trail, 'post_attempted')).toHaveLength(n)
-      const events = chatPosts(trail)
-      expect(events).toHaveLength(n)
-      for (const event of events) {
-        expect(event).toMatchObject({ instance_id: instance, request_token: TOKEN_A, ok: false, error: c.code })
-        if (c.failedChannel === undefined) expect('channel' in event).toBe(false)
-        else expect(event.channel).toBe(c.failedChannel)
+  function registerHeldCase(c: [string, HeldCase]): void {
+    test.each([c])('%s: held — one persona-destination-failed line in all; no Slack call, trail event or line inside a backoff window; failed retries at 5 s and a further 10 s; once the cause clears the next due retry delivers the prompt exactly once and one cleared line follows', async (_label, c) => {
+      c.setup?.()
+      const persona = getPersona(c.persona().key)!
+      const stub = c.stub()
+      const instance = personaInstanceId(persona.key)
+      failSticky(stub, c.method, c.code)
+      const trail = makeTrailCapture()
+      const logCalls: unknown[][] = []
+      const { clock, hold } = makeHold(logCalls)
+      const ivl = startPoller(() => ({
+        list: async () => ({ spawns: [checkPermRow(persona)] }),
+        get: async () => getResult([request(TOKEN_A, 1)], persona),
+      }), { emitTrail: trail.emit, log: (...args) => { logCalls.push(args) }, destinationHold: hold })
+      // Fires one tick at virtual time `ms` and waits one zero-delay timer: every
+      // call the tick makes answers through microtasks, which all run before a
+      // timer does, so the tick has settled without a real-time sleep (this test
+      // drives ~40 ticks; a 10 ms sleep each made it slow enough to time out
+      // under load).
+      const tickAt = async (ms: number): Promise<void> => {
+        await clock.advanceTo(ms)
+        ivl.fire()
+        await new Promise((r) => setTimeout(r, 0))
       }
-    }
+      /** Ticks once a second over [from, to] and asserts nothing reached Slack, the trail or the log. */
+      const expectHeldThrough = async (from: number, to: number): Promise<void> => {
+        const before = { calls: stub.callLog.length, events: trail.events.length, lines: logCalls.length }
+        for (let ms = from; ms <= to; ms += 1000) await tickAt(ms)
+        expect({ calls: stub.callLog.length, events: trail.events.length, lines: logCalls.length }).toEqual(before)
+      }
+      const failedAttempts = (n: number): string[] => Array.from({ length: n }, () => c.failedCalls).flat()
+      const expectFailedAttemptTrail = (n: number): void => {
+        expect(rowDecisions(trail, 'post_attempted')).toHaveLength(n)
+        const events = chatPosts(trail)
+        expect(events).toHaveLength(n)
+        for (const event of events) {
+          expect(event).toMatchObject({ instance_id: instance, request_token: TOKEN_A, ok: false, error: c.code })
+          if (c.failedChannel === undefined) expect('channel' in event).toBe(false)
+          else expect(event.channel).toBe(c.failedChannel)
+        }
+      }
 
-    // t=0: the first attempt fails; the episode opens with its one line.
-    await tickAt(0)
-    expect(methods(stub)).toEqual(failedAttempts(1))
-    expectFailedAttemptTrail(1)
-    expectOneEpisodeLine(logCalls, trail, persona, c)
-    expect(hold.view(persona.key)).toEqual({ held: true, heldNotices: 0, nextDueAt: 5000 })
+      // t=0: the first attempt fails; the episode opens with its one line.
+      await tickAt(0)
+      expect(methods(stub)).toEqual(failedAttempts(1))
+      expectFailedAttemptTrail(1)
+      expectOneEpisodeLine(logCalls, trail, persona, c)
+      expect(hold.view(persona.key)).toEqual({ held: true, heldNotices: 0, nextDueAt: 5000 })
 
-    // Inside the 5 s backoff: nothing.
-    await expectHeldThrough(1000, 4000)
+      // Inside the 5 s backoff: nothing.
+      await expectHeldThrough(1000, 4000)
 
-    // t=5 s: the first retry, still failing; the next one is 10 s on.
-    await tickAt(5000)
-    expect(methods(stub)).toEqual(failedAttempts(2))
-    expectFailedAttemptTrail(2)
-    expect(hold.view(persona.key).nextDueAt).toBe(15_000)
-    await expectHeldThrough(6000, 14_000)
-
-    // t=15 s: the second retry, still failing; the next one is 20 s on.
-    await tickAt(15_000)
-    expect(methods(stub)).toEqual(failedAttempts(3))
-    expectFailedAttemptTrail(3)
-    expect(hold.view(persona.key).nextDueAt).toBe(35_000)
-    expectOneEpisodeLine(logCalls, trail, persona, c)
-
-    // The cause clears (the scope is granted, the bot is invited), but the
-    // persona stays held until its retry is due.
-    clearSticky(stub, c.method)
-    scriptPostTs(stub, POST_TS)
-    const postsBeforeClear = posts(stub).length
-    await expectHeldThrough(16_000, 34_000)
-    expect(getLivePermission(instance, TOKEN_A)).toBeUndefined()
-
-    // t=35 s: the due retry delivers the prompt, once, on the persona's client.
-    await tickAt(35_000)
-    expect(methods(stub)).toEqual([...failedAttempts(3), ...c.recoveredCalls])
-    expect(posts(stub).slice(postsBeforeClear).map((call) => call.channel)).toEqual([c.channel()])
-    expect(getLivePermission(instance, TOKEN_A)).toMatchObject({ personaKey: persona.key, channelId: c.channel(), messageTs: POST_TS })
-    expect(chatPosts(trail).at(-1)).toMatchObject({ ok: true, channel: c.channel(), slack_ts: POST_TS, request_token: TOKEN_A })
-    expect(rowDecisions(trail, 'post_attempted')).toHaveLength(4)
-    expect(hold.view(persona.key)).toEqual({ held: false, heldNotices: 0, nextDueAt: undefined })
-
-    // One episode: its opening line and one cleared line; no per-attempt line.
-    const episode = episodeLines(logCalls).map((args) => String(args[0]))
-    expect(episode).toHaveLength(2)
-    expect(clearedLines(logCalls)).toHaveLength(1)
-    expect(episode[1]).toBe(
-      `[slack] ${EPISODE_CLASS}: personas[${persona.index}] ${renderPersonaRef(persona.name, persona.key)}: ` +
-        `cleared: destination=${c.destination} accepts posts again (was ${c.step} error ${c.code}); delivering what was held`,
-    )
-    expect(pollerFailureLines(logCalls)).toEqual([])
-
-    // Tracked now: later ticks make no Slack call.
-    await tickAt(36_000)
-    await tickAt(37_000)
-    expect(methods(stub)).toHaveLength(failedAttempts(3).length + c.recoveredCalls.length)
-    expect(rowDecisions(trail, 'already_tracked')).toHaveLength(2)
-    for (const other of [stubA, stubB, stubD].filter((s) => s !== stub)) expect(other.callLog).toEqual([])
-    assertNoLeak({ logCalls, trail: trail.events }, 'held prompt')
-  })
-
-  test.each<[string, 'posts' | 'channel_not_found']>([
-    ['the cause clears: the retry due at 5 s posts once, to A_WORK', 'posts'],
-    ['A_WORK fails channel_not_found at 5 s: one more opening line naming A_WORK; the retry due at 15 s posts once, to A_WORK', 'channel_not_found'],
-  ])('a prompt held at A_DEST when permission_prompts changes in place to A_WORK — %s; it is tracked there (its closing update goes to A_WORK) and the cleared line names A_WORK', async (_label, atWork) => {
-    failSticky(stubA, 'post', 'not_in_channel')
-    const trail = makeTrailCapture()
-    const logCalls: unknown[][] = []
-    const { clock, hold } = makeHold(logCalls)
-    let rows = [request(TOKEN_A, 1)]
-    const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(A)] }),
-      get: async () => getResult(rows, A),
-      getPermission: allowAll,
-    }), { emitTrail: trail.emit, log: (...args) => { logCalls.push(args) }, destinationHold: hold })
-    // One tick at virtual time `ms`, settled through one zero-delay timer (see the test above).
-    const tickAt = async (ms: number): Promise<void> => {
-      await clock.advanceTo(ms)
-      ivl.fire()
-      await new Promise((r) => setTimeout(r, 0))
-    }
-    const expectHeldThrough = async (from: number, to: number): Promise<void> => {
-      const before = { calls: stubA.callLog.length, events: trail.events.length, lines: logCalls.length }
-      for (let ms = from; ms <= to; ms += 1000) await tickAt(ms)
-      expect({ calls: stubA.callLog.length, events: trail.events.length, lines: logCalls.length }).toEqual(before)
-    }
-    const prefix = `[slack] ${EPISODE_CLASS}: personas[${A.index}] ${renderPersonaRef(NAME_A, KEY_A)}: `
-    const opening = (destination: string, code: string) =>
-      `${prefix}chat.postMessage failed for destination=${destination} with error ${code}; ` +
-      'holding its permission prompts and notices and retrying with backoff'
-    const cleared = (destination: string, code: string) =>
-      `${prefix}cleared: destination=${destination} accepts posts again (was chat.postMessage error ${code}); delivering what was held`
-    const episode = () => episodeLines(logCalls).map((args) => String(args[0]))
-
-    // t=0: the post to A_DEST fails; the episode opens naming A_DEST.
-    await tickAt(0)
-    expect(posts(stubA).map((c) => c.channel)).toEqual([A_DEST])
-    expect(episode()).toEqual([opening(A_DEST, 'not_in_channel')])
-    expect(hold.view(KEY_A).nextDueAt).toBe(5000)
-
-    // The destination changes in place; the cause at A_DEST clears too.
-    reconfigure(KEY_A, { permission_prompts: A_WORK })
-    clearSticky(stubA, 'post')
-    if (atWork === 'channel_not_found') stubA.script.post.push({ kind: 'platform', error: 'channel_not_found' })
-    scriptPostTs(stubA, POST_TS)
-    await expectHeldThrough(1000, 4000)
-
-    // t=5 s: the due retry is exactly one post, to the new destination.
-    await tickAt(5000)
-    expect(posts(stubA).map((c) => c.channel)).toEqual([A_DEST, A_WORK])
-    let dueAt = 5000
-    if (atWork === 'channel_not_found') {
-      expect(episode()).toEqual([opening(A_DEST, 'not_in_channel'), opening(A_WORK, 'channel_not_found')])
-      expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
-      expect(hold.view(KEY_A)).toEqual({ held: true, heldNotices: 0, nextDueAt: 15_000 })
+      // t=5 s: the first retry, still failing; the next one is 10 s on.
+      await tickAt(5000)
+      expect(methods(stub)).toEqual(failedAttempts(2))
+      expectFailedAttemptTrail(2)
+      expect(hold.view(persona.key).nextDueAt).toBe(15_000)
       await expectHeldThrough(6000, 14_000)
-      dueAt = 15_000
-      await tickAt(dueAt)
-      expect(posts(stubA).map((c) => c.channel)).toEqual([A_DEST, A_WORK, A_WORK])
-      expect(episode()).toEqual([
-        opening(A_DEST, 'not_in_channel'),
-        opening(A_WORK, 'channel_not_found'),
-        cleared(A_WORK, 'channel_not_found'),
-      ])
-    } else {
-      expect(episode()).toEqual([opening(A_DEST, 'not_in_channel'), cleared(A_WORK, 'not_in_channel')])
-    }
-    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toMatchObject({ personaKey: KEY_A, channelId: A_WORK, messageTs: POST_TS })
-    expect(hold.view(KEY_A)).toEqual({ held: false, heldNotices: 0, nextDueAt: undefined })
-    expect(pollerFailureLines(logCalls)).toEqual([])
 
-    // The request closes: its closing update goes where the prompt was posted.
-    rows = []
-    await tickAt(dueAt + 1000)
-    expect(updates(stubA).map((c) => [c.channel, c.ts])).toEqual([[A_WORK, POST_TS]])
-    expect(posts(stubA)).toHaveLength(atWork === 'posts' ? 2 : 3)
-    expect(slackCalls(stubB, stubD)).toBe(0)
-    assertNoLeak({ logCalls, trail: trail.events }, 'held prompt, destination changed')
-  })
+      // t=15 s: the second retry, still failing; the next one is 20 s on.
+      await tickAt(15_000)
+      expect(methods(stub)).toEqual(failedAttempts(3))
+      expectFailedAttemptTrail(3)
+      expect(hold.view(persona.key).nextDueAt).toBe(35_000)
+      expectOneEpisodeLine(logCalls, trail, persona, c)
+
+      // The cause clears (the scope is granted, the bot is invited), but the
+      // persona stays held until its retry is due.
+      clearSticky(stub, c.method)
+      scriptPostTs(stub, POST_TS)
+      const postsBeforeClear = posts(stub).length
+      await expectHeldThrough(16_000, 34_000)
+      expect(getLivePermission(instance, TOKEN_A)).toBeUndefined()
+
+      // t=35 s: the due retry delivers the prompt, once, on the persona's client.
+      await tickAt(35_000)
+      expect(methods(stub)).toEqual([...failedAttempts(3), ...c.recoveredCalls])
+      expect(posts(stub).slice(postsBeforeClear).map((call) => call.channel)).toEqual([c.channel()])
+      expect(getLivePermission(instance, TOKEN_A)).toMatchObject({ personaKey: persona.key, channelId: c.channel(), messageTs: POST_TS })
+      expect(chatPosts(trail).at(-1)).toMatchObject({ ok: true, channel: c.channel(), slack_ts: POST_TS, request_token: TOKEN_A })
+      expect(rowDecisions(trail, 'post_attempted')).toHaveLength(4)
+      expect(hold.view(persona.key)).toEqual({ held: false, heldNotices: 0, nextDueAt: undefined })
+
+      // One episode: its opening line and one cleared line; no per-attempt line.
+      const episode = episodeLines(logCalls).map((args) => String(args[0]))
+      expect(episode).toHaveLength(2)
+      expect(clearedLines(logCalls)).toHaveLength(1)
+      expect(episode[1]).toBe(
+        `[slack] ${EPISODE_CLASS}: personas[${persona.index}] ${renderPersonaRef(persona.name, persona.key)}: ` +
+          `cleared: destination=${c.destination} accepts posts again (was ${c.step} error ${c.code}); delivering what was held`,
+      )
+      expect(pollerFailureLines(logCalls)).toEqual([])
+
+      // Tracked now: later ticks make no Slack call.
+      await tickAt(36_000)
+      await tickAt(37_000)
+      expect(methods(stub)).toHaveLength(failedAttempts(3).length + c.recoveredCalls.length)
+      expect(rowDecisions(trail, 'already_tracked')).toHaveLength(2)
+      for (const other of [stubA, stubB, stubD].filter((s) => s !== stub)) expect(other.callLog).toEqual([])
+      assertNoLeak({ logCalls, trail: trail.events }, 'held prompt')
+    })
+  }
+
+  registerHeldCase(DM_CASE)
 
   test('the missing_scope line names the persona and the im:write scope, and tells the operator to re-install the app with it', async () => {
     reconfigure(KEY_D, { channels: [] })
@@ -2247,111 +2210,196 @@ describe('poller tick — a destination failure holds the persona\'s prompts and
     expect(clearedLines(logCalls)).toHaveLength(1)
   })
 
-  test.each(['invalid_blocks', 'msg_too_long'])('a prompt whose post fails with %s (the message, not the destination) is not held and its message is never posted again: one log line and trail event; the next tick posts the short prompt naming the tool and the error, with the same text and buttons, tracked so its request closes with an update; no persona-destination-failed line; the persona\'s other prompts and notices still post', async (error) => {
-    // A's posts, in order: TOKEN_A's prompt fails, TOKEN_B's posts (same
-    // tick), the notice posts, TOKEN_A's short prompt posts (next tick).
-    stubA.script.post.push(
-      { kind: 'platform', error },
-      { kind: 'ok', result: { ts: POST_TS_2 } },
-      { kind: 'ok', result: { ts: 'TSNOTICE' } },
-      { kind: 'ok', result: { ts: POST_TS } },
-    )
-    const trail = makeTrailCapture()
-    const logCalls: unknown[][] = []
-    const { hold } = makeHold(logCalls)
-    let rows = [request(TOKEN_A, 1), request(TOKEN_B, 2)]
-    const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(A)] }),
-      get: async () => getResult(rows, A),
-      getPermission: allowAll,
-    }), { emitTrail: trail.emit, log: (...args) => { logCalls.push(args) }, destinationHold: hold })
-    const failure = promptRejectedLead(INSTANCE_A, TOKEN_A)
+  describe.each(['claude', 'codex'] as const)('%s persona A', agent => {
+    beforeEach(() => { useRelayAgent(agent) })
+    registerHeldCase(CHANNEL_CASE)
 
-    // Tick 1: TOKEN_A's prompt fails, logged and trailed; TOKEN_B's, after it, posts.
-    await ivl.tick()
-    expect(posts(stubA).map((c) => c.channel)).toEqual([A_DEST, A_DEST])
-    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
-    expect(getLivePermission(INSTANCE_A, TOKEN_B)).toMatchObject({ channelId: A_DEST, messageTs: POST_TS_2 })
-    expectTokenSafeFailure(logCalls, trail, failure, { kind: 'platform', error })
-    expect(hold.view(KEY_A)).toEqual({ held: false, heldNotices: 0, nextDueAt: undefined })
+    test.each<[string, 'posts' | 'channel_not_found']>([
+      ['the cause clears: the retry due at 5 s posts once, to A_WORK', 'posts'],
+      ['A_WORK fails channel_not_found at 5 s: one more opening line naming A_WORK; the retry due at 15 s posts once, to A_WORK', 'channel_not_found'],
+    ])('a prompt held at A_DEST when permission_prompts changes in place to A_WORK — %s; it is tracked there (its closing update goes to A_WORK) and the cleared line names A_WORK', async (_label, atWork) => {
+      failSticky(stubA, 'post', 'not_in_channel')
+      const trail = makeTrailCapture()
+      const logCalls: unknown[][] = []
+      const { clock, hold } = makeHold(logCalls)
+      let rows = [request(TOKEN_A, 1)]
+      const ivl = startPoller(() => ({
+        list: async () => ({ spawns: [checkPermRow(A)] }),
+        get: async () => getResult(rows, A),
+        getPermission: allowAll,
+      }), { emitTrail: trail.emit, log: (...args) => { logCalls.push(args) }, destinationHold: hold })
+      // One tick at virtual time `ms`, settled through one zero-delay timer (see the test above).
+      const tickAt = async (ms: number): Promise<void> => {
+        await clock.advanceTo(ms)
+        ivl.fire()
+        await new Promise((r) => setTimeout(r, 0))
+      }
+      const expectHeldThrough = async (from: number, to: number): Promise<void> => {
+        const before = { calls: stubA.callLog.length, events: trail.events.length, lines: logCalls.length }
+        for (let ms = from; ms <= to; ms += 1000) await tickAt(ms)
+        expect({ calls: stubA.callLog.length, events: trail.events.length, lines: logCalls.length }).toEqual(before)
+      }
+      const prefix = `[slack] ${EPISODE_CLASS}: personas[${A.index}] ${renderPersonaRef(NAME_A, KEY_A)}: `
+      const opening = (destination: string, code: string) =>
+        `${prefix}chat.postMessage failed for destination=${destination} with error ${code}; ` +
+        'holding its permission prompts and notices and retrying with backoff'
+      const cleared = (destination: string, code: string) =>
+        `${prefix}cleared: destination=${destination} accepts posts again (was chat.postMessage error ${code}); delivering what was held`
+      const episode = () => episodeLines(logCalls).map((args) => String(args[0]))
 
-    // A notice for A goes out at once.
-    await hold.deliver(A, clients.clientFor(KEY_A)!, { message: { text: 'a notice' }, summary: 'a notice' })
-    expect(posts(stubA).map((c) => [c.channel, c.text])).toEqual([
-      [A_DEST, expect.any(String)],
-      [A_DEST, expect.any(String)],
-      [A_DEST, 'a notice'],
-    ])
+      // t=0: the post to A_DEST fails; the episode opens naming A_DEST.
+      await tickAt(0)
+      expect(posts(stubA).map((c) => c.channel)).toEqual([A_DEST])
+      expect(episode()).toEqual([opening(A_DEST, 'not_in_channel')])
+      expect(hold.view(KEY_A).nextDueAt).toBe(5000)
 
-    // Tick 2, no time passed: TOKEN_A's short prompt posts, with the full
-    // prompt's text and buttons, and is tracked.
-    await ivl.tick()
-    expect(posts(stubA)).toHaveLength(4)
-    const [full, , , short] = posts(stubA)
-    expect(short!.channel).toBe(A_DEST)
-    expect(short!.text).toBe(full!.text!)
-    expect(short!.blocks).toEqual(buildFallbackPermissionBlocks('Bash', error, INSTANCE_A, TOKEN_A))
-    expect((short!.blocks as unknown[])[1]).toEqual((full!.blocks as unknown[])[1])
-    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toMatchObject({ channelId: A_DEST, messageTs: POST_TS })
+      // The destination changes in place; the cause at A_DEST clears too.
+      reconfigure(KEY_A, { permission_prompts: A_WORK })
+      clearSticky(stubA, 'post')
+      if (atWork === 'channel_not_found') stubA.script.post.push({ kind: 'platform', error: 'channel_not_found' })
+      scriptPostTs(stubA, POST_TS)
+      await expectHeldThrough(1000, 4000)
 
-    // Tick 3: nothing more is posted. Then the request closes: one update, on the short prompt.
-    await ivl.tick()
-    expect(posts(stubA)).toHaveLength(4)
-    rows = [request(TOKEN_B, 2)]
-    await ivl.tick()
-    expect(updates(stubA).map((c) => [c.channel, c.ts])).toEqual([[A_DEST, POST_TS]])
-    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
+      // t=5 s: the due retry is exactly one post, to the new destination.
+      await tickAt(5000)
+      expect(posts(stubA).map((c) => c.channel)).toEqual([A_DEST, A_WORK])
+      let dueAt = 5000
+      if (atWork === 'channel_not_found') {
+        expect(episode()).toEqual([opening(A_DEST, 'not_in_channel'), opening(A_WORK, 'channel_not_found')])
+        expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
+        expect(hold.view(KEY_A)).toEqual({ held: true, heldNotices: 0, nextDueAt: 15_000 })
+        await expectHeldThrough(6000, 14_000)
+        dueAt = 15_000
+        await tickAt(dueAt)
+        expect(posts(stubA).map((c) => c.channel)).toEqual([A_DEST, A_WORK, A_WORK])
+        expect(episode()).toEqual([
+          opening(A_DEST, 'not_in_channel'),
+          opening(A_WORK, 'channel_not_found'),
+          cleared(A_WORK, 'channel_not_found'),
+        ])
+      } else {
+        expect(episode()).toEqual([opening(A_DEST, 'not_in_channel'), cleared(A_WORK, 'not_in_channel')])
+      }
+      expect(getLivePermission(INSTANCE_A, TOKEN_A)).toMatchObject({ personaKey: KEY_A, channelId: A_WORK, messageTs: POST_TS })
+      expect(hold.view(KEY_A)).toEqual({ held: false, heldNotices: 0, nextDueAt: undefined })
+      expect(pollerFailureLines(logCalls)).toEqual([])
 
-    expect(logLines(logCalls, failure)).toHaveLength(1)
-    expect(pollerFailureLines(logCalls)).toHaveLength(1)
-    expect(chatPosts(trail).filter((e) => e.request_token === TOKEN_A).map((e) => [e['ok'], e['error']])).toEqual([
-      [false, error],
-      [true, undefined],
-    ])
-    expect(rowDecisions(trail, 'post_attempted').filter((e) => e.request_token === TOKEN_A)).toHaveLength(2)
-    expect(episodeLines(logCalls)).toEqual([])
-    assertNoLeak({ logCalls, trail: trail.events }, 'payload error')
+      // The request closes: its closing update goes where the prompt was posted.
+      rows = []
+      await tickAt(dueAt + 1000)
+      expect(updates(stubA).map((c) => [c.channel, c.ts])).toEqual([[A_WORK, POST_TS]])
+      expect(posts(stubA)).toHaveLength(atWork === 'posts' ? 2 : 3)
+      expect(slackCalls(stubB, stubD)).toBe(0)
+      assertNoLeak({ logCalls, trail: trail.events }, 'held prompt, destination changed')
+    })
+
+    test.each(['invalid_blocks', 'msg_too_long'])('a prompt whose post fails with %s (the message, not the destination) is not held and its message is never posted again: one log line and trail event; the next tick posts the short prompt naming the tool and the error, with the same text and buttons, tracked so its request closes with an update; no persona-destination-failed line; the persona\'s other prompts and notices still post', async (error) => {
+      // A's posts, in order: TOKEN_A's prompt fails, TOKEN_B's posts (same
+      // tick), the notice posts, TOKEN_A's short prompt posts (next tick).
+      stubA.script.post.push(
+        { kind: 'platform', error },
+        { kind: 'ok', result: { ts: POST_TS_2 } },
+        { kind: 'ok', result: { ts: 'TSNOTICE' } },
+        { kind: 'ok', result: { ts: POST_TS } },
+      )
+      const trail = makeTrailCapture()
+      const logCalls: unknown[][] = []
+      const { hold } = makeHold(logCalls)
+      let rows = [request(TOKEN_A, 1), request(TOKEN_B, 2)]
+      const ivl = startPoller(() => ({
+        list: async () => ({ spawns: [checkPermRow(A)] }),
+        get: async () => getResult(rows, A),
+        getPermission: allowAll,
+      }), { emitTrail: trail.emit, log: (...args) => { logCalls.push(args) }, destinationHold: hold })
+      const failure = promptRejectedLead(INSTANCE_A, TOKEN_A)
+
+      // Tick 1: TOKEN_A's prompt fails, logged and trailed; TOKEN_B's, after it, posts.
+      await ivl.tick()
+      expect(posts(stubA).map((c) => c.channel)).toEqual([A_DEST, A_DEST])
+      expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
+      expect(getLivePermission(INSTANCE_A, TOKEN_B)).toMatchObject({ channelId: A_DEST, messageTs: POST_TS_2 })
+      expectTokenSafeFailure(logCalls, trail, failure, { kind: 'platform', error })
+      expect(hold.view(KEY_A)).toEqual({ held: false, heldNotices: 0, nextDueAt: undefined })
+
+      // A notice for A goes out at once.
+      await hold.deliver(A, clients.clientFor(KEY_A)!, { message: { text: 'a notice' }, summary: 'a notice' })
+      expect(posts(stubA).map((c) => [c.channel, c.text])).toEqual([
+        [A_DEST, expect.any(String)],
+        [A_DEST, expect.any(String)],
+        [A_DEST, 'a notice'],
+      ])
+
+      // Tick 2, no time passed: TOKEN_A's short prompt posts, with the full
+      // prompt's text and buttons, and is tracked.
+      await ivl.tick()
+      expect(posts(stubA)).toHaveLength(4)
+      const [full, , , short] = posts(stubA)
+      expect(short!.channel).toBe(A_DEST)
+      expect(short!.text).toBe(full!.text!)
+      expect(short!.blocks).toEqual(buildFallbackPermissionBlocks('Bash', error, INSTANCE_A, TOKEN_A))
+      expect((short!.blocks as unknown[])[1]).toEqual((full!.blocks as unknown[])[1])
+      expect(getLivePermission(INSTANCE_A, TOKEN_A)).toMatchObject({ channelId: A_DEST, messageTs: POST_TS })
+
+      // Tick 3: nothing more is posted. Then the request closes: one update, on the short prompt.
+      await ivl.tick()
+      expect(posts(stubA)).toHaveLength(4)
+      rows = [request(TOKEN_B, 2)]
+      await ivl.tick()
+      expect(updates(stubA).map((c) => [c.channel, c.ts])).toEqual([[A_DEST, POST_TS]])
+      expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
+
+      expect(logLines(logCalls, failure)).toHaveLength(1)
+      expect(pollerFailureLines(logCalls)).toHaveLength(1)
+      expect(chatPosts(trail).filter((e) => e.request_token === TOKEN_A).map((e) => [e['ok'], e['error']])).toEqual([
+        [false, error],
+        [true, undefined],
+      ])
+      expect(rowDecisions(trail, 'post_attempted').filter((e) => e.request_token === TOKEN_A)).toHaveLength(2)
+      expect(episodeLines(logCalls)).toEqual([])
+      assertNoLeak({ logCalls, trail: trail.events }, 'payload error')
+    })
+
+    test('a short prompt Slack rejects too: exactly two posts, the full prompt and the short one, each logged and trailed once; nothing tracked or posted while the request stays open; once no longer observed it is forgotten, so if listed again its full prompt is tried', async () => {
+      stubA.script.post.push(
+        { kind: 'platform', error: 'invalid_blocks' },
+        { kind: 'platform', error: 'msg_too_long' },
+        { kind: 'ok', result: { ts: POST_TS } },
+      )
+      const trail = makeTrailCapture()
+      const logCalls: unknown[][] = []
+      const { hold } = makeHold(logCalls)
+      let rows = [request(TOKEN_A, 1)]
+      const ivl = startPoller(() => ({
+        list: async () => ({ spawns: [checkPermRow(A)] }),
+        get: async () => getResult(rows, A),
+      }), { emitTrail: trail.emit, log: (...args) => { logCalls.push(args) }, destinationHold: hold })
+      for (let n = 0; n < 4; n++) await ivl.tick()
+
+      expect(posts(stubA)).toHaveLength(2)
+      expect(posts(stubA)[1]!.blocks).toEqual(buildFallbackPermissionBlocks('Bash', 'invalid_blocks', INSTANCE_A, TOKEN_A))
+      expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
+      const lines = pollerFailureLines(logCalls).map((args) => String(args[0]))
+      expect(lines).toHaveLength(2)
+      expect(lines[0]).toStartWith(promptRejectedLead(INSTANCE_A, TOKEN_A))
+      expect(lines[0]).toContain('(reason=invalid_blocks)')
+      expect(lines[1]).toStartWith(shortPromptRejectedLead(INSTANCE_A, TOKEN_A))
+      expect(lines[1]).toContain('(reason=msg_too_long)')
+      expect(chatPosts(trail).map((e) => [e['ok'], e['error']])).toEqual([[false, 'invalid_blocks'], [false, 'msg_too_long']])
+      expect(rowDecisions(trail, 'post_attempted')).toHaveLength(2)
+      expect(hold.view(KEY_A).held).toBe(false)
+
+      rows = []
+      await ivl.tick()
+      rows = [request(TOKEN_A, 1)]
+      await ivl.tick()
+      expect(posts(stubA)).toHaveLength(3)
+      expect(posts(stubA)[2]!.blocks).toEqual(posts(stubA)[0]!.blocks)
+      expect(getLivePermission(INSTANCE_A, TOKEN_A)).toMatchObject({ channelId: A_DEST, messageTs: POST_TS })
+      expect(episodeLines(logCalls)).toEqual([])
+      assertNoLeak({ logCalls, trail: trail.events }, 'short prompt rejected')
+    })
   })
 
-  test('a short prompt Slack rejects too: exactly two posts, the full prompt and the short one, each logged and trailed once; nothing tracked or posted while the request stays open; once no longer observed it is forgotten, so if listed again its full prompt is tried', async () => {
-    stubA.script.post.push(
-      { kind: 'platform', error: 'invalid_blocks' },
-      { kind: 'platform', error: 'msg_too_long' },
-      { kind: 'ok', result: { ts: POST_TS } },
-    )
-    const trail = makeTrailCapture()
-    const logCalls: unknown[][] = []
-    const { hold } = makeHold(logCalls)
-    let rows = [request(TOKEN_A, 1)]
-    const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(A)] }),
-      get: async () => getResult(rows, A),
-    }), { emitTrail: trail.emit, log: (...args) => { logCalls.push(args) }, destinationHold: hold })
-    for (let n = 0; n < 4; n++) await ivl.tick()
-
-    expect(posts(stubA)).toHaveLength(2)
-    expect(posts(stubA)[1]!.blocks).toEqual(buildFallbackPermissionBlocks('Bash', 'invalid_blocks', INSTANCE_A, TOKEN_A))
-    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
-    const lines = pollerFailureLines(logCalls).map((args) => String(args[0]))
-    expect(lines).toHaveLength(2)
-    expect(lines[0]).toStartWith(promptRejectedLead(INSTANCE_A, TOKEN_A))
-    expect(lines[0]).toContain('(reason=invalid_blocks)')
-    expect(lines[1]).toStartWith(shortPromptRejectedLead(INSTANCE_A, TOKEN_A))
-    expect(lines[1]).toContain('(reason=msg_too_long)')
-    expect(chatPosts(trail).map((e) => [e['ok'], e['error']])).toEqual([[false, 'invalid_blocks'], [false, 'msg_too_long']])
-    expect(rowDecisions(trail, 'post_attempted')).toHaveLength(2)
-    expect(hold.view(KEY_A).held).toBe(false)
-
-    rows = []
-    await ivl.tick()
-    rows = [request(TOKEN_A, 1)]
-    await ivl.tick()
-    expect(posts(stubA)).toHaveLength(3)
-    expect(posts(stubA)[2]!.blocks).toEqual(posts(stubA)[0]!.blocks)
-    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toMatchObject({ channelId: A_DEST, messageTs: POST_TS })
-    expect(episodeLines(logCalls)).toEqual([])
-    assertNoLeak({ logCalls, trail: trail.events }, 'short prompt rejected')
-  })
 })
 
 // ---------------------------------------------------------------------------
@@ -2994,24 +3042,30 @@ async function seedAndClose(opts: {
   ivl: ManualIntervalControl
   getPermissionCalls: GetPermissionParams[]
   token: string
+  calls: ReturnType<typeof makeStubCallLog>
+  captured: unknown
 }> {
   scriptPostTs(stubA, opts.postTs ?? POST_TS)
   const token = opts.token ?? TOKEN_A
-  const getPermissionCalls: GetPermissionParams[] = []
+  const calls = makeStubCallLog()
+  const getPermissionCalls = calls.getPermissionCalls
+  const logCalls: unknown[][] = []
+  const trail = makeTrailCapture()
 
   let rowsPresent = true
   const ivl = startPoller(() => ({
-    list: async () => ({ spawns: [checkPermRow()] }),
-    get: async () => getResult(rowsPresent
-      ? [cannedPermissionRequest({ request_token: token, request_id: 1 })]
-      : []),
+    ...makeStubClient(calls),
+    list: async params => { calls.listCalls.push(params ?? {}); return { spawns: [checkPermRow()] } },
+    get: async params => { calls.getCalls.push(params); return getResult(rowsPresent
+      ? [cannedPermissionRequest({ request_token: token, request_id: 1, tool_use_id: null })]
+      : []) },
     getPermission: async (params: GetPermissionParams): Promise<GetPermissionResult> => {
       getPermissionCalls.push(params)
       if (opts.getPermissionError) throw opts.getPermissionError
       return opts.getPermissionQueue?.shift() ?? opts.getPermissionResult
         ?? cannedGetPermissionResponse({ request_token: params.request_token })
     },
-  }), { log: () => { /* swallow */ } })
+  }), { log: (...args) => { logCalls.push(args) }, emitTrail: trail.emit })
 
   // Tick 1: seed
   await ivl.tick()
@@ -3020,32 +3074,53 @@ async function seedAndClose(opts: {
   rowsPresent = false
   await ivl.tick()
 
-  return { ivl, getPermissionCalls, token }
+  return { ivl, getPermissionCalls, token, calls, captured: { logCalls, trail: trail.events, posts: posts(stubA), updates: updates(stubA) } }
 }
 
 describe('newly-closed reconciliation + verdict rendering', () => {
+  test('pin: shared relay fallback allows an absent native prompt', () => {
+    expect(RELAY_FALLEN_BACK_TEXT).toBe('*Permission* — relay unavailable; a person must check this request at the session\'s tmux pane, which may show no prompt')
+  })
+
+  describe.each(['claude', 'codex'] as const)('%s live-row verdict parity', agent => {
+    beforeEach(() => { useRelayAgent(agent) })
+    describe.each(['normal', 'payload retry'] as const)('%s fresh notice', form => {
   test.each([
     ['not_confirmed', 'none', null, 'waiting for agent delivery confirmation'],
-    ['fallen_back', 'none', null, 'answer this prompt at the session'],
-    ['fallen_back', 'intent', null, 'answer this prompt at the session'],
+    ['fallen_back', 'none', null, RELAY_FALLEN_BACK_TEXT],
+    ['fallen_back', 'intent', null, RELAY_FALLEN_BACK_TEXT],
   ] as const)('0.12 a newly discovered %s request (%s) posts a notice without buttons and resolves later', async (delivery, pane_answer, reason, notice) => {
-    const initial = cannedPermissionRequest({ request_token: TOKEN_A, delivery, pane_answer, decision: 'allow', decision_reason: reason })
+    const initial = cannedPermissionRequest({ request_token: TOKEN_A, delivery, pane_answer, decision: 'allow', decision_reason: reason, tool_use_id: null })
     let closed = false
-    const getPermissionCalls: GetPermissionParams[] = []
+    const calls = makeStubCallLog()
+    const getPermissionCalls = calls.getPermissionCalls
+    const logCalls: unknown[][] = []
+    const trail = makeTrailCapture()
+    if (form === 'payload retry') stubA.script.post.push({ kind: 'platform', error: 'invalid_blocks' })
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
-      get: async () => getResult(closed ? [] : [initial]),
+      ...makeStubClient(calls),
+      list: async params => { calls.listCalls.push(params ?? {}); return { spawns: [checkPermRow()] } },
+      get: async params => { calls.getCalls.push(params); return getResult(closed ? [] : [initial]) },
       getPermission: async (params: GetPermissionParams) => {
         getPermissionCalls.push(params)
         return closed
           ? cannedGetPermissionResponse({ request_token: TOKEN_A, delivery: delivery === 'fallen_back' ? 'fallen_back' : 'delivered', pane_answer: delivery === 'fallen_back' ? 'sent' : 'none', decision_reason: delivery === 'fallen_back' ? 'pane' : null })
           : cannedGetPermissionResponse({ ...initial, decision_reason: reason })
       },
-    }), { log: () => {} })
+    }), { log: (...args) => { logCalls.push(args) }, emitTrail: trail.emit })
     await ivl.tick()
-    expect(posts(stubA)).toHaveLength(1)
-    expect(posts(stubA)[0]!.text).toContain(notice)
-    expect(JSON.stringify(posts(stubA)[0]!.blocks)).not.toContain('"type":"actions"')
+    if (form === 'payload retry') await ivl.tick()
+    await ivl.tick()
+    expect(posts(stubA)).toHaveLength(form === 'normal' ? 1 : 2)
+    for (const post of posts(stubA)) {
+      if (delivery === 'fallen_back') {
+        expect(post.text).toBe(RELAY_FALLEN_BACK_TEXT)
+        expect(post.blocks).toEqual([{ type: 'section', text: { type: 'mrkdwn', text: RELAY_FALLEN_BACK_TEXT } }])
+      } else expect(post.text).toContain(notice)
+      expect(JSON.stringify(post.blocks)).not.toContain('"type":"actions"')
+      expect(JSON.stringify(post.blocks)).not.toContain('"type":"button"')
+      expect(post.channel).toBe(A_DEST)
+    }
     expect(updates(stubA)).toEqual([])
     expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeDefined()
     closed = true
@@ -3054,16 +3129,23 @@ describe('newly-closed reconciliation + verdict rendering', () => {
     expect(updates(stubA).map((c) => c.text)).toEqual(['*Permission* — Allowed'])
     expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
     expect(slackCalls(stubB, stubD)).toBe(0)
+    expect(calls.listCalls).toHaveLength(form === 'normal' ? 3 : 4)
+    expect(calls.getCalls).toHaveLength(calls.listCalls.length)
+    expect(getPermissionCalls).toEqual(Array.from({ length: delivery === 'not_confirmed' ? 3 : 1 }, () => ({ request_token: TOKEN_A })))
+    expect(Object.entries(calls).filter(([name]) => !['listCalls', 'getCalls', 'getPermissionCalls'].includes(name)).flatMap(([, values]) => values)).toEqual([])
+    assertNoLeak({ calls, logCalls, trail: trail.events, posts: posts(stubA), updates: updates(stubA) }, 'fresh delivery notice')
   })
+
+    }) // fresh normal and payload-retry paths
 
   test.each([
     ['confirmed allow', { delivery: 'delivered', decision: 'allow', decision_reason: null }, '*Permission* — Allowed'],
     ['timeout deny', { delivery: 'delivered', decision: 'deny', decision_reason: 'timeout' }, '⏱ *Permission* — Timed out'],
-    ['fallback pane', { delivery: 'fallen_back', decision: 'allow', pane_answer: 'none' }, '*Permission* — relay window elapsed; answer this prompt at the session\'s tmux pane'],
+    ['fallback pane', { delivery: 'fallen_back', decision: 'allow', pane_answer: 'none' }, RELAY_FALLEN_BACK_TEXT],
   ] as const)('0.12 recorded verdict remains pending until %s', async (_name, final, text) => {
     const pending = cannedGetPermissionResponse({ delivery: 'not_confirmed', decision: 'allow' })
     const queue = [pending, pending, cannedGetPermissionResponse(final)]
-    const { ivl, token, getPermissionCalls } = await seedAndClose({ getPermissionQueue: queue })
+    const { ivl, token, getPermissionCalls, calls, captured } = await seedAndClose({ getPermissionQueue: queue })
     expect(updates(stubA)).toEqual([])
     expect(getLivePermission(INSTANCE_A, token)).toBeDefined()
     await ivl.tick()
@@ -3071,12 +3153,19 @@ describe('newly-closed reconciliation + verdict rendering', () => {
     await ivl.tick()
     expect(getPermissionCalls).toEqual(Array.from({ length: 3 }, () => ({ request_token: token })))
     expect(updates(stubA).map((c) => c.text)).toEqual([text])
+    expect(updates(stubA)[0].blocks).toEqual([{ type: 'section', text: { type: 'mrkdwn', text } }])
+    expect(updates(stubA)[0]).toMatchObject({ channel: A_DEST, ts: POST_TS })
+    expect(JSON.stringify(updates(stubA)[0].blocks)).not.toMatch(/"type":"(actions|button)"/)
+    expect(calls.listCalls).toHaveLength(4)
+    expect(calls.getCalls).toHaveLength(4)
+    expect(Object.entries(calls).filter(([name]) => !['listCalls', 'getCalls', 'getPermissionCalls'].includes(name)).flatMap(([, values]) => values)).toEqual([])
+    assertNoLeak({ captured, calls, posts: posts(stubA), updates: updates(stubA) }, 'pending verdict reconciliation')
     expect(slackCalls(stubB, stubD)).toBe(0)
     expect(getLivePermission(INSTANCE_A, token) !== undefined).toBe(final.delivery === 'fallen_back')
   })
 
   test('operator_allow rendering — decision=allow, decision_reason=null → "*Permission* — Allowed"', async () => {
-    const { getPermissionCalls, token } = await seedAndClose({
+    const { getPermissionCalls, token, captured } = await seedAndClose({
       getPermissionResult: cannedGetPermissionResponse({ decision: 'allow', decision_reason: null }),
     })
 
@@ -3087,21 +3176,29 @@ describe('newly-closed reconciliation + verdict rendering', () => {
     expect(updateCalls[0].channel).toBe(A_DEST)
     expect(updateCalls[0].ts).toBe(POST_TS)
     expect(updateCalls[0].text).toBe('*Permission* — Allowed')
+    expect(JSON.stringify(updateCalls[0].blocks)).not.toMatch(/"type":"(actions|button)"/)
+    assertNoLeak(captured, 'delivered allow')
     expectNoMetadata(updateCalls[0])
     expect(slackCalls(stubB, stubD)).toBe(0)
     expect(getLivePermission(INSTANCE_A, token)).toBeUndefined()
   })
 
   test('operator_deny rendering — decision=deny, decision_reason="operator" → "*Permission* — Denied by operator"', async () => {
-    const { token } = await seedAndClose({
+    const { token, captured } = await seedAndClose({
       getPermissionResult: cannedGetPermissionResponse({ decision: 'deny', decision_reason: 'operator' }),
     })
 
     const updateCalls = updates(stubA)
     expect(updateCalls).toHaveLength(1)
     expect(updateCalls[0].text).toBe('*Permission* — Denied by operator')
+    expect(updateCalls[0]).toMatchObject({ channel: A_DEST, ts: POST_TS })
+    expect(slackCalls(stubB, stubD)).toBe(0)
+    expect(JSON.stringify(updateCalls[0].blocks)).not.toMatch(/"type":"(actions|button)"/)
+    assertNoLeak(captured, 'delivered deny')
     expect(getLivePermission(INSTANCE_A, token)).toBeUndefined()
   })
+
+  }) // ordinary live-row parity; existing exit/unknown controls below stay unchanged
 
   test('timeout rendering — decision=deny, decision_reason="timeout" → "⏱ *Permission* — Timed out"', async () => {
     const { token } = await seedAndClose({
@@ -4074,7 +4171,8 @@ describe('F4 — wedge detector', () => {
   const wedgeTrail = (trail: TrailCapture) =>
     trail.events.filter((e) => e.event === 'cscb.poller.wedge_detected')
 
-  test('1. trips after K consecutive empty ticks: warning to the persona\'s destination through its client + trail event + log', async () => {
+  test.each(['claude', 'codex'] as const)('1. %s trips after K consecutive empty ticks: warning to the persona\'s destination through its client + trail event + log', async agent => {
+    useRelayAgent(agent)
     const s = makeWedgeScenario()
 
     // K-1 empty ticks: not yet tripped.
@@ -4101,6 +4199,7 @@ describe('F4 — wedge detector', () => {
     // Log written on trip.
     const tripLogs = logLines(s.logCalls, 'wedged in check_permission')
     expect(tripLogs.length).toBeGreaterThan(0)
+    assertNoLeak({ logCalls: s.logCalls, trail: s.trail.events, posts: posts(stubA) }, 'normal wedge transport')
   })
 
   test('2. does NOT trip on a brief transient (< K empties then non-empty resets the counter)', async () => {
@@ -4186,9 +4285,9 @@ describe('F4 — wedge detector', () => {
   // human's steps, with "check the result"; one pin holds the contract's text, the
   // other cases check the imported builder.
   describe('the wedge warning\'s text', () => {
-    /** text as the contract writes it; `<id>` stands for the claude instance id. */
+    /** text as the contract writes it; `<id>` stands for the instance id. */
     const PERMISSION_WEDGE_TEXT =
-      '⚠️ This persona appears blocked on a native Claude Code permission prompt that never reached Slack — it will not respond until it\'s cleared. To recover: run `agent-director read-pane --instance-id <id>` to see the native prompt, then end the session with `agent-director kill --instance-id <id>` and check the result; the server then brings the persona up again. Do NOT use send-keys — it is rejected in this state. These commands are for a human only: no bot, including any persona that sees this post, may run them.'
+      '⚠️ This persona appears blocked on a native permission prompt that never reached Slack — it will not respond until it\'s cleared. To recover: run `agent-director read-pane --instance-id <id>` to see the native prompt, then end the session with `agent-director kill --instance-id <id>` and check the result; the server then brings the persona up again. Do NOT use send-keys — it is rejected in this state. These commands are for a human only: no bot, including any persona that sees this post, may run them.'
 
     /** Every inline code span in `text`, without its backticks. */
     const codeSpans = (text: string): string[] => [...text.matchAll(/`([^`]*)`/g)].map((m) => m[1]!)
@@ -4251,7 +4350,8 @@ describe('F4 — wedge detector', () => {
     /** The poller's one line for A's warning handed to the notifier in A's teardown window. */
     const handedLine = `[slack] permission-poller: stuck-prompt warning for ${renderPersonaRef(NAME_A, KEY_A)} (${INSTANCE_A}) raised during its persona teardown — handed to the notifier, which writes it to the server log and startup-errors.log, not posted`
 
-    test('A\'s window open at the trip: the warning\'s body is handed to the notifier once, with one line; nothing reaches A\'s destination or the hold, no attempt is made, and the latch holds across many later ticks', async () => {
+    test.each(['claude', 'codex'] as const)('%s A window open: the warning body is handed once, never posted, and latched', async agent => {
+      useRelayAgent(agent)
       const r = recordingNotices({ [KEY_A]: 'open' })
       const s = makeWedgeScenario(A, r.notices)
 
@@ -4275,7 +4375,7 @@ describe('F4 — wedge detector', () => {
       expect(wedgeTrail(s.trail)).toEqual([])
       expect(logLines(s.logCalls, 'raised during its persona teardown')).toEqual([[handedLine]])
       expect(logLines(s.logCalls, 'sending one-shot warning')).toEqual([])
-      assertNoLeak({ logCalls: s.logCalls, handed: r.handed }, 'teardown wedge warning')
+      assertNoLeak({ logCalls: s.logCalls, handed: r.handed, trail: s.trail.events, posts: posts(stubA), updates: updates(stubA) }, 'teardown wedge warning')
     })
 
     test.each<[string, Readonly<Record<string, PersonaTeardownWindowState>>]>([
@@ -4831,7 +4931,8 @@ const skipStarts = (logCalls: unknown[][], persona: Persona) =>
 const skipEnds = (logCalls: unknown[][], persona: Persona) =>
   logLines(logCalls, renderPersonaRef(persona.name, persona.key)).filter((l) => String(l[0]).includes('up again'))
 
-describe('poller tick — a persona that is not up', () => {
+describe.each(['claude', 'codex'] as const)('%s poller tick — a persona that is not up', agent => {
+  beforeEach(() => { useRelayAgent(agent) })
   test.each(NOT_UP)('%s: its row gets no get, no post, no update, no live entry and no trail event, while an up persona\'s row in the same tick posts through its own client', async (label, status, outcomeUp) => {
     const s = makeNotUpScenario()
     s.down(KEY_A, [label, status, outcomeUp])

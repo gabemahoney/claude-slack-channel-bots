@@ -18,11 +18,11 @@
  * Forget/teardown or poller reset during decide invalidates that continuation:
  * it neither recreates entries nor starts further copy rendering afterward.
  *
- * `ErrRelayFallenBack` (AD 0.10.0) is the other end of that race: the
- * request's relay window elapsed, Claude fell back to its own tmux pane, and
- * AD refuses the verdict. The session is healthy, so the handler neither
- * retries nor touches the session — it repaints the prompt message to say the
- * answer must now be given at the pane.
+ * `ErrRelayFallenBack` means the request's relay is unavailable and AD
+ * refuses the verdict. The handler neither retries nor touches the session:
+ * it repaints the prompt message to ask a person to check the request at
+ * the session's tmux pane, which may show no prompt. Fallback alone establishes
+ * neither an elapsed window, an answerable dialog nor session health.
  *
  * `ErrNoOpenPermissionRequest` means agent-director has no open request it
  * will take a verdict for (absent, closed, proven gone or obsolete; on
@@ -80,7 +80,7 @@ import { parsePermissionActionId, type PermissionDecision } from './permission-a
 import { describeSlackCallFailure } from './persona-connection-errors.ts'
 import { classifySlackError } from './persona-destination.ts'
 import { personaInstanceId, renderPersonaRef } from './persona-identity.ts'
-import { describeAgentDirectorFailure, getLivePermission, permissionPromptCopies, permissionPromptRegistrationGuard, rememberPermissionPromptCopy } from './permission-poller.ts'
+import { describeAgentDirectorFailure, getLivePermission, permissionPromptCopies, permissionPromptRegistrationGuard, RELAY_FALLEN_BACK_TEXT, rememberPermissionPromptCopy } from './permission-poller.ts'
 import { emitTrail as defaultEmitTrail } from './permission-trail.ts'
 import { redactSlackLogText } from './slack-log-redaction.ts'
 import type {
@@ -155,16 +155,14 @@ function buildDecisionBlocks(decision: PermissionDecision): unknown[] {
 }
 
 /**
- * message body for a click AD refused with `ErrRelayFallenBack`. The
- * request's relay window elapsed before the click landed, so Claude already
- * fell back to asking at its own tmux pane and AD will not record a verdict
- * nothing would read. The session is alive and unharmed; only THIS prompt is
- * no longer answerable from Slack, so the rendering strips the now-inert
- * buttons and says where the answer has to be given instead.
+ * Diagnostic for a click AD refused because the request's relay is unavailable.
  */
-const RELAY_FALLEN_BACK_TEXT =
-  '*Permission* — relay window elapsed; answer this prompt at the session\'s tmux pane'
+export function buildRelayFallenBackLine(instanceId: string, requestToken: string): string {
+  return `[slack] permission-click: ErrRelayFallenBack from decide for ${instanceId} ` +
+    `(request_token=${requestToken}) — relay unavailable; a person must check this request at the session's tmux pane, which may show no prompt`
+}
 
+/** Buttonless fallback rendering; a person must check the request at the pane. */
 function buildRelayFallenBackBlocks(): unknown[] {
   return [
     {
@@ -442,19 +440,13 @@ export async function handlePermissionClick(
       }
       return true
     }
-    // the relay window for this request elapsed before the click landed.
-    // AD refuses the verdict because Claude has already fallen back to asking
-    // at its own tmux pane. Nothing is broken and nothing is retryable here —
-    // re-deciding would fail identically, and killing or respawning the session
-    // would destroy a healthy session over one un-relayed prompt. The only
-    // useful action is to tell the operator loudly that their click did NOT
-    // land and where the prompt now lives.
+    // AD refuses the verdict because the request's relay is unavailable.
+    // Do not retry or touch the session; ask a person to check the request at
+    // its pane without assuming a prompt, timeout or session health.
     if (err instanceof ErrRelayFallenBack) {
       logDeps(
         deps,
-        `[slack] permission-click: ErrRelayFallenBack from decide for ${instanceId} ` +
-          `(request_token=${requestToken}) — relay window elapsed; the prompt must be ` +
-          `answered at the session's tmux pane`,
+        buildRelayFallenBackLine(instanceId, requestToken),
       )
       // This refusal is not an applied verdict; later AD reconciliation may
       // still replace the fallback rendering on every known copy.

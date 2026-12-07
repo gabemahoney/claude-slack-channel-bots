@@ -7311,7 +7311,7 @@ const README_NOTICE_ROWS: readonly DocRow[] = [
   [`PID file: ${SERVER_PORT_FILE_NAME}`, sectionOf(USER_DOCS_NAME, '## PID file'), [ci(`${code(`STATE_DIR/${SERVER_PORT_FILE_NAME}`)} records the server's process ID and the port it actually listens on`)]],
 
   // The permission wedge.
-  ['the permission-wedge entry names agent-director read-pane and kill, the kill with its result checked and nothing deleted or respawned, for a human only', (readme) => troubleshootingEntry(readme, '**Bot appears dead / posts a "blocked on a native Claude Code permission prompt" warning**'), [
+  ['the permission-wedge entry names agent-director read-pane and kill, the kill with its result checked and nothing deleted or respawned, for a human only', (readme) => troubleshootingEntry(readme, '**Bot appears dead / posts a "blocked on a native permission prompt" warning**'), [
     code('agent-director read-pane --instance-id <id>'),
     `${code('agent-director kill --instance-id <id>')} and check the result; on an error, don't delete or respawn`,
     vocab('operatorActions'),
