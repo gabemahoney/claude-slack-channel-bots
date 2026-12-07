@@ -67,6 +67,17 @@ export const OLD_AD_VERSION = '0.10.0'
 /** Released pre-Agent-Delivery binary for historical floor/capability controls, independent of CI pins. */
 export const PRE_AGENT_DELIVERY_AD_VERSION = '0.18.8'
 
+/** Frozen historical runtime for Test 75 (and PM-OM-1 at the Published-client
+ * gate). Measurements: docker/Dockerfile.test.base:207–211 before that gate.
+ * Never derive these from the moving CI_AD_* release identity. */
+export const HISTORICAL_AGENT_DELIVERY_AD_RELEASE = Object.freeze({
+  version: PRE_AGENT_DELIVERY_AD_VERSION,
+  commit: 'f2c9ce525e3c37e41e4884818354ffe8e793c8fb',
+  binary_sha256: '39a2ee907d5561b7a16764a7a919f6cf381596f21741e3505565cb7866085e82',
+  admin_sha256: '7c6a27da2eb513361616d3a98f9e563360305a24f3f11f20face8e36a9d3730c',
+  installer_sha256: '696dde6e05f421c9bb4d2b0450944de588d5397522737d35762c519318903eec',
+})
+
 /** b.iy3's approved release-gate runtime, independent of CSCB's client/floor. */
 export const CI_AD_RUNTIME_VERSION = '0.18.8'
 /** Conditional covered pause and busy-send client fixture. */

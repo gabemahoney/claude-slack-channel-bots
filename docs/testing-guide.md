@@ -46,6 +46,7 @@ Each source module has a corresponding test file under `tests/`. Every `tests/*.
 | Source | Test File | What It Tests |
 |--------|-----------|---------------|
 | tests/integration/fixtures/agent-delivery-switch.ts; stub-claude.sh switch cursor; fmk-texts.ts switch clause | agent-delivery-switch-evidence.test.ts | Mixed-route synthetic evidence: exact own-session receipts, retained Held pair and durable refusal before typed fallback, FIFO/Stop, process-bound Launch identity, collision/get/resume outcome pairing, every text/key call, safe pre-input refusal/retry and rejection of uncertain/repeated handovers. Settled rows omit pending-only fields. Scratch controls reject live/dangling output/control symlinks; inert cursor extracts preserve consumed commands in both directions. The shared printer uses production clause/quoting; the adapter refuses outside the image before client discovery. No native AD, server, tmux or model runs. |
+| tests/test-helpers/agent-delivery-upgrade.ts; tests/fixtures/agent-delivery-upgrade/; integration/fixtures/agent-delivery-upgrade-case.ts | agent-delivery-upgrade.test.ts | Historical-byte pins/current-reader acceptance; materializer and generator manifest/HOME/tree overwrite and symlink refusal without external sentinel changes; proven collision versus successful native resume; whole-trace exact counts and late duplicate/foreign-session controls for all Bots; extracted success/failure exit scans and Slack argument metadata. No native AD, tmux, server or network. |
 | covered-delivery.ts; integration/fixtures/agent-director-busy-send.ts and busy-send controls | busy-send-fixtures.test.ts | Host-safe synthetic shim/production-engine coverage: held-to-Final reconciliation, immutable Final replay, store-wide pair conflict checks, one Message across repeats/late original, unknown-before-admission recovery and bounded unknown hold. Uses inert executables and scratch state; no native AD, tmux, Slack or model proof. |
 | tests/real-agent/real-debug-log.ts | real-debug-log.test.ts | Heavy debug sink preserves request timing/errors and UTF-8, masks environment credentials and token-shaped text before disk writes across arbitrary chunk boundaries, and drops oversized lines whole; a 256 KiB queue includes the in-flight write, and open/write failures drain and discard while stalled writes cause counted overflow. Inert-native controls check unchanged PID, full stderr drain and normal exit on open/write or collector startup failure. Fixed `.log.status.json` metadata records opened/complete/failed, drain and drop counts; missing/failed/pending evidence is reported at teardown and after matrix copy without changing a passing verdict. The wrapper config uses `writeAgentDirectorConfig`. Synthetic streams/executables only. |
 | tests/integration/fixtures/downgrade-set-aside.ts, tests/integration/test-40-fmk-real-downgrade.sh | downgrade-set-aside.test.ts | Pre-tidy downgrade expectation admits hold decisions and submitted records only for seqs with every fixed part delivered. Covered, non-covered, incomplete-delivery and unknown/non-string-kind controls use a strict pinned v0.18.0 kind list; extracted shell controls print all three evidence delimiters and available file contents on each failure path, including an unopenable expectation file. |
@@ -563,6 +564,33 @@ not native Claude/model certification. Runtime qualification and duration
 are unmeasured pending the frozen 0.19.0 RC and matching candidate client;
 candidate SELECTIVE results do not replace the Plan's published-client FULL
 gate. Host controls alone establish none of those runtime results.
+
+Test 75 (`test-75-fmk-agent-delivery-upgrade.sh`, prerequisite `test-1`) is a
+Local-lane stub-worker scenario. The exact published bridge 0.19.4 with real,
+hash-verified AD 0.18.8 first starts all three Conversations and receipts its
+historical queues. After bridge `stop --stop-bots`, authoritative stopped rows
+and verified exited agent/pane processes, one scratch installation path and
+the same store receive `PACKAGE_TGZ`, the exact candidate client and the RC's
+real installer/migrations. Alpha/Bravo must resume identical native sessions
+with their own explicit `typed`/`busy_send` Launch values and authoritative
+`not_covered`/`covered` observations. Charlie's absent key causes exactly one
+candidate-start refusal line/error, zero targeted CSCB AD calls and no Slack
+or MCP admission; an explicit MCP attempt is denied. Two new interjections
+remain durably accepted until pending-to-apply confirmation alone restores
+Typed service and same-session FIFO receipts, with no extra take-in or peer
+disruption. Historical evidence, native identities, package/client/runtime
+provenance and cleanup remain separate. Network/provenance/publication errors
+are setup failures, never skip-as-PASS. The bridge identity is frozen from the
+published npm 0.19.4 tarball (0.19.3 was never published to npm); the
+frozen-RC runtime run remains pending; Test 32 and the Epic's full gates
+remain required.
+The final stopped boundary audits all submissions, native takes and retained
+receipts: Alpha 2+1, Bravo 2+0 and Charlie 2+2, each once in its original
+Conversation. Process starts come from contained store/tmux metadata; attempted
+plain-spawn collisions require a refused outcome separately from the one
+successful own-value resume. Early EXIT scans cover success/failure output and
+every Slack API record's explicit `args_token_like=false` before releasing
+deferred diagnostics; intentional credential/package inputs are excluded.
 
 The committed runtime/client pins remain 0.18.8 and the base remains
 `cscb-ci-base:v11`. Epic 3 requires the frozen RC binary and matching client
@@ -2120,6 +2148,26 @@ Other shared fixture builders in `tests/test-helpers/`:
 `makePersonaConfig` puts `mcp_config_path` under `baseDir`, but the loader defaults it to `~/.claude/slack-mcp.json` under the home you pass. When comparing against loader output, override `mcp_config_path` with the loader's value (e.g. `join(home, '.claude', 'slack-mcp.json')`).
 
 ### Launch and upgrade fixtures
+
+Agent Delivery's separate [bridge fixture](../tests/fixtures/agent-delivery-upgrade/README.md)
+is generated by `tests/test-helpers/agent-delivery-upgrade.ts` from explicitly
+extracted bridge source, with bounded `runInFakeHome`, scratch HOME/state and
+`tools=[]`; normal tests never regenerate. The generator preflights every
+output, including the manifest and producer HOME, rejects existing/dangling
+symlinks and creates its output files exclusively. Its manifest pins the full source
+commit and source-file digests, deterministic inputs, three identities and
+incarnations, both confirmed values and one absent key, and every config,
+authority and queue file digest. Native sessions are runtime-only evidence.
+All channels use `all`; historical Thread Memory/seal lifecycle writers run
+but produce no stores/seal, so no portable stat substitution is used.
+Materialization verifies all bytes before copying, preserves exact originals,
+rejects unsafe/overwriting paths and relocates only the declared scratch-home
+prefix. The installed bridge's own review/commit writer applies runtime-only
+settings and records unchanged identity/choice facts. A changed published
+producer requires full regeneration and package provenance checks. This tree
+is independent of b.ptr's `agent-selection-upgrade` fixture. Test 75's receipt
+audits retain actual bridge history and bind new FIFO receipts to the restored
+native session; no send result is treated as delivery.
 
 Install `setDeliveryPersonaLookup` over supported entries from the same applied
 config getter before any driver Launch (including `driver.ts` and `fmk-driver.ts`).

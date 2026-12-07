@@ -337,9 +337,12 @@ See the testing guide's [fixture assignment contract](../docs/testing-guide.md#f
 
 ```text
 tests/
+  agent-delivery-upgrade.test.ts    # historical bytes, materializer/generator refusals; proven resumes, final exact take-ins and success/failure leak controls
   fixtures/
     shared-channel-upgrade/       # generated reference-0.18.0, new-baseline, pending-edits and manifest
+    agent-delivery-upgrade/         # 0.19.4 release-commit (9bd2f3af) bridge-produced config/authority and three queue journals; manifest and regeneration README
   test-helpers/
+    agent-delivery-upgrade.ts       # explicit bounded historical generation; hash-pinned read-only consumption and scratch-only materialization
     thread-populations.ts         # deterministic Thread Memory populations and expected bursts
     thread-memory-backlog.ts      # real queue backlog holds, memory/seal and injected maintenance clock
     shared-channel-upgrade.ts     # fixture generator, materializer and command assertions
@@ -592,6 +595,10 @@ tests/
     test-74-fmk-agent-delivery-switch.sh # one real AD/stub-worker conversation across Busy Send -> Typed -> Busy Send;
                                    # pre/post-confirmation waiting items, actual named clean_restart, Held retirement,
                                    # exact mixed-route receipts/FIFO and no replay; frozen-RC runtime qualification pending
+    test-75-fmk-agent-delivery-upgrade.sh # Local lane: published 0.19.4 bridge + verified historical AD 0.18.8;
+                                   # same-store stopped joint install of PACKAGE_TGZ + exact RC client/runtime;
+                                   # own-value resumes/coverage, isolated missing-key refusal, confirmation-only
+                                   # restoration and same-Conversation refused-time FIFO receipts; RC run pending
     lib/
       membership-load.sh           # selected strict/open fault group, fresh 100,000-join cases and unchanged per-case verdicts
       shared-channel-recovery.sh   # independent production-path setup, observations and cumulative recovery closure
@@ -601,6 +608,7 @@ tests/
       scenario.sh                  # shared helper sourced by Test 0 and Tests 5 onwards; SCENARIO_START_ENV supplies fake-only start overrides (see Scenario helper below)
     fixtures/
       agent-delivery-switch.ts     # import-safe switch evidence and guarded image executor; shared queue/stub audits, no pane parsing
+      agent-delivery-upgrade-case.ts # marker-first adapter: frozen identity, source check, read-only materializer and bridge-owned runtime settings
       displayed-states.ts          # current packed poller/engine; legacy installed-module normalization for teardown; real AD/hook controls
       covered-regression-assertions.ts # pure bound Result, retained abandonment and unrelated-session observers; image-only CLI
       displayed-state-assertions.ts # pure HTTP post/list-state oracles shared by the image driver and host observation controls
@@ -2601,6 +2609,30 @@ reconciliation before auditing the whole history again. The three ordinary
 fmk closing assertions and success/failure leak scans apply. Candidate
 SELECTIVE qualification remains distinct from the published-client FULL gate.
 
+Test 75 (`test-75-fmk-agent-delivery-upgrade.sh`, prerequisite `test-1`) runs
+in one disposable Local-lane container because it retrieves the exact
+published bridge package and pinned historical AD artifacts. Invoke it through
+`/ci --ad-candidate-dist <frozen-0.19.0-dist> test-75`; no model calls or
+`-fmk-real-` leg is required. Its actual verdict stays SELECTIVE. The fixture's
+[README](fixtures/agent-delivery-upgrade/README.md) records producer commit,
+layout, generation, path relocations, package provenance, safety and receipt
+oracles. `PUBLISHED_BRIDGE_0194_IDENTITY` is frozen from the published npm
+0.19.4 tarball after source comparison (0.19.3 was never published to npm).
+If npm lacks 0.19.4, or the registry or packed tarball serves a different
+integrity or digest, setup fails rather than skipping. A different published producer commit requires complete
+regeneration, never relabeling hashes.
+Frozen-RC runtime qualification remains pending; no host/static run proves it.
+After all producers stop, the shared submission audit, native transcript and
+retained receipt history require Alpha's 2+1, Bravo's 2+0 and Charlie's 2+2
+items exactly once in their own sessions. An early exit scanner covers output,
+worker/AD/shim evidence and explicit safe Slack argument metadata on success
+and failure before releasing deferred diagnostics. Generator refusal controls
+include manifest and producer-HOME symlinks/overwrites, not just materialization.
+
+| Scenario | Prerequisite | Lane | Measurement |
+|---|---|---|---|
+| `test-75-fmk-agent-delivery-upgrade.sh` | `test-1` | Local | Unmeasured until published bridge and frozen-RC qualification; no duration entry yet. |
+
 `/ci` finds its scripts afresh in every run: they are the regular files in
 `tests/integration` whose names match `test-*.sh`. A new script that follows
 the naming rule runs with no other edit.
@@ -2736,17 +2768,18 @@ When a complete integration run is authorized across two lanes, use the
 current `tests/integration/test-*.sh` listing and the runner's
 `isBurstDriverScript` and `isAckBurstScript` classifiers and take scheduler network access into account,
 then resolve transitive prerequisite closure before launching either lane.
-While scheduler jobs run with the network off, Test 13 and Test 47 run locally
-because they install packages from the npm registry. Every other workload keeps
+While scheduler jobs run with the network off, Tests 13, 47 and 75 run locally
+because they install packages from the npm registry; Test 75 also downloads
+verified historical AD artifacts. Every other workload keeps
 its current lane. Each workload belongs to exactly one
 lane; test-1 is mandatory bootstrap repeated in every shard/invocation and
 is excluded from workload partition counts.
 
 | Lane | Explicit SCRIPT selection and execution |
 |---|---|
-| Scheduler | One selected `/ci` invocation on the job scheduler containing every workload whose filename lacks `-fmk-real-` and whose driver classification is false, except test-31 (its own exclusive job), and Test 13 and Test 47 while scheduler jobs run with the network off. Include recovery 46/65/66/67. Test 49 exercises model arguments with a stub and belongs here. |
+| Scheduler | One selected `/ci` invocation on the job scheduler containing every workload whose filename lacks `-fmk-real-` and whose driver classification is false, except test-31 (its own exclusive job), and Tests 13, 47 and 75 while scheduler jobs run with the network off. Include recovery 46/65/66/67. Test 49 exercises model arguments with a stub and belongs here. |
 | Scheduler exclusive | One `--exclusive` job containing exactly test-1 then test-31; no burst driver. Exclude test-31 from the ordinary scheduler selection. |
-| Local | One disposable-container `/ci` invocation per workload whose filename contains `-fmk-real-` or whose driver classification is true (Test 44 and every strict/open membership group), plus Test 13 and Test 47 while scheduler jobs run with the network off because they install packages from the npm registry. Finish each invocation before starting the next. Retain normal admission, memory/resource guards, performance locks and native credential/login isolation; an independent selection can use `--shards 1`, including Codex-only. |
+| Local | One disposable-container `/ci` invocation per workload whose filename contains `-fmk-real-` or whose driver classification is true (Test 44 and every strict/open membership group), plus Tests 13, 47 and 75 while scheduler jobs run with the network off because they install packages from the npm registry; Test 75 also downloads verified historical AD artifacts. Finish each invocation before starting the next. Retain normal admission, memory/resource guards, performance locks and native credential/login isolation; an independent selection can use `--shards 1`, including Codex-only. |
 
 Compare the selections with the whole current manifest for complete,
 nonoverlapping workload coverage. If a closure brings in a workload from the
