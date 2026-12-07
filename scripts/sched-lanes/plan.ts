@@ -18,10 +18,14 @@ export interface Job {
   timeoutMinutes: number; deadlineSeconds: number
   matrix?: Matrix.MatrixJob; codex?: Matrix.LocalAgentExtension
 }
+export interface Candidate {
+  sourceDir: string; files: Record<string, string>; overlaySha256: string; clientFixtureSha256: string; buildNonce: string
+}
 export interface Plan {
   commit: string; latest: string; parts: Part[]; model: string; aiModel: string; baseUrl: string
   codexModel: string; pids: number; canaryBytes: number; jobs: Job[]
   otherLanes: { lane1: string[]; lane2a: string[]; exclusive: string[] }
+  candidate?: Candidate
 }
 export function fullCommit(value: string): string {
   if (!/^[a-fA-F0-9]{40}$/.test(value)) throw new Error('COMMIT must be a full 40-hex SHA')

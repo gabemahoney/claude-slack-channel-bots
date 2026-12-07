@@ -1,8 +1,97 @@
 import { spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { chmodSync, copyFileSync, cpSync, mkdirSync, readFileSync, readdirSync, lstatSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
-import type { Plan } from './plan.ts'
+import { createHash, randomBytes } from 'node:crypto'
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, lstatSync, writeFileSync } from 'node:fs'
+import { isAbsolute, join } from 'node:path'
+import type { Candidate, Plan } from './plan.ts'
+
+const CANDIDATE_FILES = ['agent-director', 'client.tgz', 'agent-director-admin', 'install.sh']
+const CANDIDATE_OVERLAY = 'docker/ad-candidate-overlay.sh'
+const CANDIDATE_CLIENT = 'tests/integration/fixtures/install-candidate-client.sh'
+const CANDIDATE_CLIENT_CALL = 'gosu testuser bash /tests/integration/fixtures/install-candidate-client.sh /test-repo/node_modules/claude-slack-channel-bots'
+function fileDigest(path: string): string {
+  try {
+    if (!lstatSync(path).isFile()) throw new Error('not a regular file')
+    return createHash('sha256').update(readFileSync(path)).digest('hex')
+  } catch { throw new Error('AD candidate input missing, unreadable or not a regular file') }
+}
+function validateCandidate(candidate: Candidate): void {
+  if (!candidate || Object.keys(candidate).sort().join(',') !== 'buildNonce,clientFixtureSha256,files,overlaySha256,sourceDir'
+    || typeof candidate.sourceDir !== 'string' || !isAbsolute(candidate.sourceDir) || /[\x00-\x1f\x7f]/.test(candidate.sourceDir)
+    || typeof candidate.buildNonce !== 'string' || candidate.buildNonce.length !== 32 || !/^[a-f0-9]{32}$/.test(candidate.buildNonce)
+    || !candidate.files || typeof candidate.files !== 'object' || Array.isArray(candidate.files)
+    || !Object.hasOwn(candidate.files, 'agent-director') || !Object.hasOwn(candidate.files, 'client.tgz')
+    || Object.keys(candidate.files).some(name => !CANDIDATE_FILES.includes(name))
+    || [candidate.overlaySha256, candidate.clientFixtureSha256, ...Object.values(candidate.files)].some(value => typeof value !== 'string' || value.length !== 64 || !/^[a-f0-9]{64}$/.test(value))) throw new Error('Invalid AD candidate manifest')
+}
+/** Hash trusted executable input without ever executing it on the host. */
+export function snapshotCandidate(tree: string, sourceDir: string, buildNonce = randomBytes(16).toString('hex')): Candidate {
+  if (!isAbsolute(sourceDir) || /[\x00-\x1f\x7f]/.test(sourceDir)) throw new Error('AD candidate dist needs an absolute directory path')
+  const files: Record<string, string> = {}
+  for (const name of CANDIDATE_FILES) {
+    if (name === 'agent-director-admin' || name === 'install.sh') {
+      try { lstatSync(join(sourceDir, name)) }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+        throw new Error('AD candidate optional input unreadable')
+      }
+    }
+    files[name] = fileDigest(join(sourceDir, name))
+  }
+  const candidate = { sourceDir, files, overlaySha256: fileDigest(join(tree, CANDIDATE_OVERLAY)), clientFixtureSha256: fileDigest(join(tree, CANDIDATE_CLIENT)), buildNonce }
+  validateCandidate(candidate)
+  return candidate
+}
+/** Compare the manifest to retained copies; explicit merge needs no source dist. */
+export function verifyCandidateContexts(tree: string, output: string, candidate?: Candidate): void {
+  if (candidate === undefined) {
+    if (['lane', 'heavy'].some(image => existsSync(join(output, image, 'ad-candidate')))) throw new Error('Recorded AD candidate manifest missing')
+    return
+  }
+  validateCandidate(candidate)
+  for (const image of ['lane', 'heavy']) {
+    const ctx = join(output, image), dist = join(ctx, 'ad-candidate')
+    const rebuilt = { ...snapshotCandidate(tree, dist, candidate.buildNonce), sourceDir: candidate.sourceDir }
+    if (JSON.stringify(rebuilt) !== JSON.stringify(candidate)
+      || JSON.stringify(readdirSync(dist).sort()) !== JSON.stringify(Object.keys(candidate.files).sort())
+      || fileDigest(join(ctx, CANDIDATE_OVERLAY)) !== candidate.overlaySha256
+      || fileDigest(join(ctx, CANDIDATE_CLIENT)) !== candidate.clientFixtureSha256) throw new Error('Recorded AD candidate inputs changed')
+  }
+}
+function stageCandidate(tree: string, ctx: string, candidate: Candidate, heavy: boolean): void {
+  validateCandidate(candidate)
+  mkdirSync(join(ctx, 'ad-candidate'))
+  for (const [name, digest] of Object.entries(candidate.files)) {
+    const source = join(candidate.sourceDir, name), target = join(ctx, 'ad-candidate', name)
+    if (fileDigest(source) !== digest) throw new Error('AD candidate dist changed during preparation')
+    copyFileSync(source, target)
+    if (fileDigest(target) !== digest) throw new Error('AD candidate dist changed during preparation')
+  }
+  copyFileSync(join(tree, CANDIDATE_OVERLAY), join(ctx, CANDIDATE_OVERLAY))
+  if (fileDigest(join(ctx, CANDIDATE_OVERLAY)) !== candidate.overlaySha256 || fileDigest(join(ctx, CANDIDATE_CLIENT)) !== candidate.clientFixtureSha256) throw new Error('AD candidate helper changed during preparation')
+  if (heavy) {
+    const path = join(ctx, 'docker/real-agent-job.sh'), original = readFileSync(path, 'utf8')
+    if (original.includes(CANDIDATE_CLIENT_CALL)) throw new Error('AD candidate runtime client recipe drift')
+    const pattern = /^gosu testuser bun install \/tmp\/package\.tgz > \/tmp\/real-agent-install\.log 2>&1$/m
+    const install = original.match(pattern)?.[0] ?? ''
+    writeFileSync(path, once(original, pattern, `${install}\n${CANDIDATE_CLIENT_CALL}`))
+  }
+}
+function candidateLayer(candidate: Candidate, key: string): string {
+  validateCandidate(candidate)
+  if (!/^[a-z0-9-]+$/.test(key)) throw new Error('Invalid AD candidate build key')
+  const checks = [[candidate.overlaySha256, '/tmp/sched-ad-candidate-overlay.sh'], ...Object.entries(candidate.files).map(([name, digest]) => [digest, `/tmp/sched-ad-candidate/${name}`])]
+  const recorded = [['binary_sha256', candidate.files['agent-director']], ['client_tarball_sha256', candidate.files['client.tgz']],
+    ...(candidate.files['agent-director-admin'] ? [['admin_sha256', candidate.files['agent-director-admin']]] : []),
+    ...(candidate.files['install.sh'] ? [['installer_sha256', candidate.files['install.sh']]] : [])]
+  const jq = ['.candidate_overlay == true', ...recorded.map(([field, digest]) => `.${field} == "${digest}"`)].join(' and ')
+  return `\nCOPY docker/ad-candidate-overlay.sh /tmp/sched-ad-candidate-overlay.sh
+COPY ad-candidate /tmp/sched-ad-candidate
+RUN printf '%s\\n' ${checks.map(([digest, path]) => `'${digest}  ${path}'`).join(' ')} | sha256sum --check \\
+    && CSCB_SCHED_CANDIDATE_BUILD=${candidate.buildNonce}-${key} bash /tmp/sched-ad-candidate-overlay.sh /tmp/sched-ad-candidate \\
+    && jq -e '${jq}' /opt/agent-director/client/release.json \\
+    && rm -rf /tmp/sched-ad-candidate /tmp/sched-ad-candidate-overlay.sh
+`
+}
 
 /** Children get a fresh pack HOME and tools only. No caller credentials/config. */
 export function preparationEnv(home: string): NodeJS.ProcessEnv {
@@ -73,9 +162,9 @@ export function pidBoundEntrypoint(source: string): string {
         fi
     fi`)
 }
-export function imageDockerfile(base: string, lane: string, heavy: string | null, commit: string): string {
+export function imageDockerfile(base: string, lane: string, heavy: string | null, commit: string, candidate?: Candidate, buildKey = 'context'): string {
   const layer = (text: string) => instructions(text).replace(/^FROM .*\n/m, '').replace(/^ENTRYPOINT .*\n?/gm, '').replace(/COPY --chmod=0755 /g, 'COPY ')
-  let result = baseDockerfile(base) + '\n' + layer(lane)
+  let result = baseDockerfile(base) + (candidate ? candidateLayer(candidate, buildKey) : '') + '\n' + layer(lane)
   if (heavy !== null) result += '\n' + once(layer(heavy), /RUN useradd -m -s \/bin\/bash testuser &&/m, 'RUN')
   else result += '\nCOPY package.tgz /tmp/package.tgz\n'
   return result + `
@@ -119,13 +208,17 @@ export function prepareContexts(tree: string, output: string, plan: Plan): Recor
     for (const file of ['common.sh', 'entry-lane.sh', 'lane-report.sh', 'entry-heavy.sh']) {
       copyFileSync(join(import.meta.dir, 'template', file), join(kit, file)); chmodSync(join(kit, file), 0o755)
     }
-    const dockerfile = imageDockerfile(base, lane, image === 'heavy' ? readFileSync(join(tree, 'docker/Dockerfile.real-agent'), 'utf8') : null, plan.commit)
+    if (plan.candidate) stageCandidate(tree, ctx, plan.candidate, image === 'heavy')
+    const heavy = image === 'heavy' ? readFileSync(join(tree, 'docker/Dockerfile.real-agent'), 'utf8') : null
+    const dockerfile = imageDockerfile(base, lane, heavy, plan.commit, plan.candidate, image)
     writeFileSync(join(ctx, 'Dockerfile'), dockerfile)
     for (const job of plan.jobs.filter(j => j.executor === 'scheduler' && (j.matrix ? 'heavy' : 'lane') === image)) {
       // Full commit + part cannot fit jobsched's 40-character name limit.
-      writeFileSync(join(ctx, `Dockerfile.${job.key}`), `${dockerfile}\nLABEL cscb.sched-lanes.part="${job.key}"\n`)
+      const jobDockerfile = plan.candidate ? imageDockerfile(base, lane, heavy, plan.commit, plan.candidate, job.key) : dockerfile
+      writeFileSync(join(ctx, `Dockerfile.${job.key}`), `${jobDockerfile}\nLABEL cscb.sched-lanes.part="${job.key}"\n`)
     }
     hashes[image] = treeDigest(ctx)
   }
+  if (plan.candidate) verifyCandidateContexts(tree, output, plan.candidate)
   return hashes
 }

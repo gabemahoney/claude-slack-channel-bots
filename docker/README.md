@@ -3025,6 +3025,94 @@ collab1. If Docker registry/API connections time out, ask the sysadmin about
 the mtu=1460 network fix; the kit keeps the default bridge for test containers
 and does not apply that fix automatically.
 
+### Candidate agent-director dist
+
+For an AD release candidate, add `--ad-candidate-dist ABSOLUTE_DIR` to the
+run command. As with `/ci`, supply the option once, with a separate absolute
+directory value containing no ASCII control characters; `--ad-candidate-dist=DIR`
+is refused. Quote paths containing spaces.
+
+```sh
+bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/candidate-run --ad-candidate-dist /absolute/ad-dist --dry-run
+bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/candidate-run --ad-candidate-dist /absolute/ad-dist --resume
+```
+
+The dist requires readable regular files `agent-director` and `client.tgz`;
+`agent-director-admin` and `install.sh` are optional and must also be readable
+regular files when present. Symlinks and other non-regular inputs are refused.
+
+The archived commit must carry `docker/ad-candidate-overlay.sh` and
+`tests/integration/fixtures/install-candidate-client.sh`. The kit uses those
+copies and never executes candidate binaries or installers on the host.
+
+The recorded dist files are copied into `ad-candidate/` in both lane and
+heavy build contexts, with the archived overlay under `docker/` and the
+client fixture under `tests/integration/fixtures/`. The plan in `plan.json`
+and `jobs.json` records SHA-256 digests for the dist files and both helpers;
+context hashes bind their staged bytes.
+
+Each image has one classic Docker overlay block after the base recipe and
+before the lane layer: `COPY` the inputs, check their SHA-256s, run the
+archived overlay, then use `jq -e` to check `candidate_overlay == true`
+and the recorded artifact hashes. Temporary overlay inputs are removed;
+the installed candidate client tarball and release record remain for runtime
+checks. No BuildKit named context or `--mount` is used by this kit.
+
+A recorded run nonce and per-job cache key make each job execute its overlay
+block so its own `build.log` carries the identity output. In the heavy
+context, the copied `real-agent-job.sh` reinstalls the candidate client
+immediately after its runtime `bun install /tmp/package.tgz`, before the
+package/client check.
+
+Normal `--resume` requires the same candidate option, path, file bytes and
+optional-file presence, and verifies the retained copies. A changed dist is
+refused before submission; the recorded nonce is reused.
+
+`merge DIR` takes the candidate configuration from `jobs.json` and refuses
+`--ad-candidate-dist`. It revalidates the manifest against the retained
+lane/heavy copies and archived helpers, so the original dist directory is
+not needed for merge.
+
+Merge requires each required scheduler job's own retained `build.log` to
+contain the overlay's actual identity output:
+
+```text
+candidate AD overlay: runtime=<version> commit=<AD commit> client=<client version> (local dist)
+```
+
+Missing, malformed, conflicting or inconsistent identities fail the merge;
+a command line mentioning the marker is insufficient. The final line uses
+the validated build identity:
+
+```text
+SCHED-LANES SELECTIVE PASS|FAIL <CSCB commit> (AD candidate <version> <AD commit>; client <client version>)
+```
+
+A candidate PASS exits 3. Candidate `--dry-run` prints
+`SCHED-LANES SELECTIVE DRY-RUN`, labels identity as pending build, submits
+nothing and also exits 3. Failures before a build also label identity as
+pending build.
+
+Candidate runs never exit 0; FAIL exits 1 and
+preparation/admission/driver/INCOMPLETE failures exit 2. Invalid run arguments
+exit 64. Invalid merge arguments or an unreadable merge directory exit 2.
+
+INCOMPLETE retains the resume-only semantics below, with a `SELECTIVE`
+qualification.
+
+`verdict.json` records `selective: true`, candidate digests and the built
+identity; `report.md` labels the run non-gate. The heavy summary is
+`REAL-AGENT-VERDICT SELECTIVE PASS|FAIL` with derived counts and
+`Codex not on candidate`.
+
+The collab1 Codex part remains on released AD with its own login and is
+reported as not on the candidate. Its existing coverage requirements still
+apply; no candidate artifacts are sent to collab1.
+
+The strict latest-released-AD admission check (`strictLatestAd`) is unchanged.
+A candidate run, even with all parts passing, never replaces the ordinary
+release gate.
+
 ### Scheduler jobs
 
 | Work | Network and reason | CPUs / memory | Cgroups | Timeout |
@@ -3201,9 +3289,11 @@ as its own verdict line. The runners scan login generations on collab1;
 the kit additionally applies the existing diagnostic secret scanner to
 copied evidence. Missing or mismatched collab1 evidence is FAIL.
 
-The final line is `SCHED-LANES PASS|FAIL <commit>` with failure reasons.
+For ordinary runs, the final line is `SCHED-LANES PASS|FAIL <commit>` with failure reasons.
 Exit 0 means complete PASS (or a separately marked dry run); 1 means FAIL;
-2 means INCOMPLETE or preparation/admission/resume failure; 64 means invalid arguments.
+2 means INCOMPLETE or preparation/admission/resume failure.
+Invalid run arguments exit 64. Invalid merge arguments or an unreadable
+merge directory exit 2.
 `REAL-AGENT-VERDICT PASS|FAIL (<Claude count> Claude + <Codex count> Codex invocations)`
 covers the commit-derived inventory and appears on stdout and in `report.md`.
 `plan.json` and `verdict.json` expose the same derived `inventoryCounts`:

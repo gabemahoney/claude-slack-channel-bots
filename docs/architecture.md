@@ -5183,6 +5183,15 @@ be queried, or a submit intent is unconfirmed. Such a run reports
 `INCOMPLETE` with exit 2 and preserves its resumable state; terminal build
 failures release their host lane but still fail the final verdict.
 
+For candidate overlays, `context.ts` owns the digest manifest in `Plan`/`jobs.json`
+and stages inputs in both image contexts; the heavy context restores the
+candidate client after runtime package installation. `sched-lanes.ts` validates
+the original dist on resume and retained copies on merge without requiring
+the original dist, while `verdict.ts` requires each scheduler job's retained
+build identity. Collab1 remains outside candidate coverage, and candidate
+success and dry preparation are SELECTIVE with exit 3 and cannot satisfy the
+release gate; see [the candidate procedure](../docker/README.md#candidate-agent-director-dist).
+
 Burst files retain the reference runner's shard layout. `integrity.ts`
 applies the archived runner's retained-file and coverage checks against
 persisted expectations, including one dependency set and canary isolation

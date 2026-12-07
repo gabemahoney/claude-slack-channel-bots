@@ -4,15 +4,39 @@ import { assertCoverage, type Job, type Modules, type Plan } from './plan.ts'
 import { jobContext, jobName, placementProblem, type PlacementState, type Status } from './scheduler.ts'
 import { PARTS } from './settings.ts'
 import type { CollabEvidence } from './collab1.ts'
+import { lstatSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 
 export interface Evidence {
   key: string; id: string; status: Status | null; runLog: string | null
   oomKilled: boolean | null; oomNotes: string[]; redacted: boolean; collectionProblems: string[]
 }
+export interface CandidateIdentity { runtime: string; commit: string; client: string }
 export interface Verdict {
   outcome: 'PASS' | 'FAIL'; commit: string; reasons: string[]
   parts: Record<string, 'PASS' | 'FAIL'>; heavy: 'PASS' | 'FAIL'
   results: Record<string, MatrixResult[]>
+  candidate?: CandidateIdentity | null
+}
+/** Only actual overlay output, never a Dockerfile command or arbitrary log text. */
+function candidateIdentity(output: string, job: Job): CandidateIdentity {
+  const path = join(output, 'jobs', job.key, 'build.log')
+  if (!lstatSync(path).isFile()) throw new Error('candidate overlay build log missing')
+  const version = '[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?'
+  const marker = new RegExp(`^candidate AD overlay: runtime=(${version}) commit=([a-fA-F0-9]{7,64}) client=(${version}) \\(local dist\\)$`)
+  let identity: CandidateIdentity | undefined
+  for (const raw of readFileSync(path, 'utf8').split('\n')) {
+    // Classic builds emit the line directly; BuildKit prefixes output with step/time.
+    const line = raw.replace(/\r$/, '').replace(/^#[0-9]+ [0-9]+(?:\.[0-9]+)? /, '')
+    if (!line.startsWith('candidate AD overlay:')) continue
+    const match = line.length <= 512 ? marker.exec(line) : null
+    if (!match || match[1]!.startsWith('0.0.0')) throw new Error('candidate overlay identity malformed')
+    const found = { runtime: match[1]!, commit: match[2]!, client: match[3]! }
+    if (identity && JSON.stringify(found) !== JSON.stringify(identity)) throw new Error('candidate overlay identities differ')
+    identity = found
+  }
+  if (!identity) throw new Error('candidate overlay identity missing')
+  return identity
 }
 export function laneProblems(job: Job, log: string): string[] {
   const lines = log.split('\n').filter(l => l.startsWith('SCHED-LANES') && !l.startsWith('SCHED-LANES-EVIDENCE-MODE '))
@@ -46,6 +70,7 @@ export function mergeVerdict(output: string, plan: Plan, evidence: Evidence[], m
   const parts: Record<string, 'PASS' | 'FAIL'> = Object.fromEntries(PARTS.map(p => [p, 'PASS']))
   try { assertCoverage(plan, modules) } catch (error) { reasons.push((error as Error).message); for (const p of PARTS) parts[p] = 'FAIL' }
   const seenIds = new Set<string>()
+  let candidate: CandidateIdentity | undefined
   for (const item of evidence) {
     if (seenIds.has(item.id) || !plan.jobs.some(j => j.executor === 'scheduler' && j.key === item.key)) reasons.push('duplicate job ID or extra job evidence')
     seenIds.add(item.id)
@@ -58,6 +83,13 @@ export function mergeVerdict(output: string, plan: Plan, evidence: Evidence[], m
     const item = matches.length === 1 ? matches[0]! : undefined
     if (item) {
       problems.push(...schedulerProblems(output, plan, job, item, identity))
+      if (plan.candidate && plan.parts.includes(job.part)) {
+        try {
+          const found = candidateIdentity(output, job)
+          if (candidate && JSON.stringify(found) !== JSON.stringify(candidate)) throw new Error('candidate overlay identities differ')
+          candidate = found
+        } catch { problems.push('candidate overlay build identity missing, invalid or inconsistent') }
+      }
       if (item.runLog !== null) {
         if (!job.matrix && !job.codex) problems.push(...laneProblems(job, item.runLog))
         else {
@@ -88,5 +120,6 @@ export function mergeVerdict(output: string, plan: Plan, evidence: Evidence[], m
   }
   results['job-codex'] = collab.results
   return { outcome: reasons.length ? 'FAIL' : 'PASS', commit: plan.commit, reasons, parts,
-    heavy: parts.heavy === 'PASS' && parts.codex === 'PASS' && !reasons.includes('duplicate job ID or extra job evidence') ? 'PASS' : 'FAIL', results }
+    heavy: parts.heavy === 'PASS' && parts.codex === 'PASS' && !reasons.includes('duplicate job ID or extra job evidence') ? 'PASS' : 'FAIL', results,
+    ...(plan.candidate ? { candidate: candidate ?? null } : {}) }
 }

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
-import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import * as ci from '../scripts/ci-run.ts'
@@ -19,6 +20,7 @@ import { BURST_HOSTS, BURST_HOST_MUTEX, BURST_ISOLATION, BURST_PARALLEL_LIMIT, C
 import { assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
+import { COVERED_AD_RC_VERSION, COVERED_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 
 const repo = resolve(import.meta.dir, '..'), modules = { ci, matrix, codex }, sha = 'a'.repeat(40)
 const roots: string[] = []
@@ -1118,6 +1120,244 @@ describe('derived heavy inventory regression', () => {
       }
     }
   })
+})
+
+// Exercise the public CLI rather than requiring a new candidate helper/schema.
+// Dist bytes are inert: no binary, installer, container or scheduler is run.
+const CANDIDATE_IDENTITY = { runtime: COVERED_AD_RC_VERSION, commit: 'b'.repeat(40), client: `${COVERED_AD_VERSION}-rc.2` }
+const CANDIDATE_LINE = `candidate AD overlay: runtime=${CANDIDATE_IDENTITY.runtime} commit=${CANDIDATE_IDENTITY.commit} client=${CANDIDATE_IDENTITY.client} (local dist)`
+const CANDIDATE_FILES = ['agent-director', 'client.tgz', 'agent-director-admin', 'install.sh'] as const
+const CANDIDATE_CLIENT_CALL = 'gosu testuser bash /tests/integration/fixtures/install-candidate-client.sh /test-repo/node_modules/claude-slack-channel-bots'
+function fileSha256(path: string): string { return createHash('sha256').update(readFileSync(path)).digest('hex') }
+async function candidateFixture(edit?: (tree: string, dist: string) => void, optional = true) {
+  const f = await driverFixture(), { root, tree } = f, dist = join(root, 'candidate dist'), output = join(root, 'candidate-run')
+  mkdirSync(dist)
+  for (const name of CANDIDATE_FILES.filter(name => optional || ['agent-director', 'client.tgz'].includes(name))) {
+    writeFileSync(join(dist, name), `inert candidate fixture: ${name}\n`)
+  }
+  // Different bytes from the checkout prove the script comes from the commit.
+  for (const name of ['docker/ad-candidate-overlay.sh', 'tests/integration/fixtures/install-candidate-client.sh']) {
+    writeFileSync(join(tree, name), readFileSync(join(tree, name), 'utf8') + '\n# archived candidate fixture\n')
+  }
+  cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
+  edit?.(tree, dist)
+  const home = join(root, 'git-home'); mkdirSync(home)
+  fixtureGit(tree, home, 'init', '-q'); configureFixtureGit(tree, home)
+  fixtureGit(tree, home, 'add', '.'); fixtureGit(tree, home, 'commit', '-q', '-m', 'candidate overlay fixture')
+  const commit = fixtureGit(tree, home, 'rev-parse', 'HEAD')
+  const driver: typeof import('../scripts/sched-lanes/sched-lanes.ts') = await import(join(tree, 'scripts/sched-lanes/sched-lanes.ts'))
+  const calls: string[] = [], scheduler: Scheduler = {
+    async submit() { calls.push('submit'); throw new Error('candidate fixture forbids scheduler') },
+    async status() { calls.push('status'); throw new Error('candidate fixture forbids scheduler') },
+    async wait() { calls.push('wait'); throw new Error('candidate fixture forbids scheduler') },
+  }
+  const args = [commit, '--output', output, '--parts', 'bursts', '--ad-candidate-dist', dist]
+  async function dryRun() {
+    // Invalid dist/commit tests must reach validation, not pass merely because
+    // the unfixed parser rejects the unknown flag.
+    expect(driver.parseArgs(args)).toMatchObject({ adCandidateDist: dist })
+    const fetches: string[] = [], fetch = spyOn(globalThis, 'fetch').mockImplementation((async (url: string | URL | Request) => {
+      fetches.push(String(url))
+      if (!/^https:\/\/storage\.googleapis\.com\/claude-code-dist-[a-z0-9-]+\/claude-code-releases\/latest$/.test(String(url))) throw new Error('unexpected fixture fetch')
+      return new Response('2.1.999\n')
+    }) as typeof globalThis.fetch)
+    try {
+      const result = await capturedDriver(output, () => driver.runSchedLanes([...args, '--dry-run'], { scheduler }))
+      expect(calls).toEqual([])
+      expect(fetches.length).toBeLessThanOrEqual(1)
+      assertNoLeak({ result, files: ['plan.json', 'jobs.json', 'commands.json'].filter(name => existsSync(join(output, name))).map(name => writtenFile(join(output, name))) })
+      return result
+    } finally { fetch.mockRestore() }
+  }
+  return { ...f, commit, dist, output, driver, args, scheduler, calls, dryRun }
+}
+async function preparedCandidate(optional = true) {
+  const f = await candidateFixture(undefined, optional), result = await f.dryRun()
+  expect(result.code).toBe(3)
+  expect(result.stdout).toContain('SCHED-LANES SELECTIVE DRY-RUN')
+  expect(result.stdout).not.toContain('SCHED-LANES SELECTIVE PASS')
+  expect(result.stdout).not.toContain('SCHED-LANES PASS')
+  const s: RunState = JSON.parse(readFileSync(join(f.output, 'jobs.json'), 'utf8'))
+  const p: Plan = JSON.parse(readFileSync(join(f.output, 'plan.json'), 'utf8'))
+  return { ...f, s, p }
+}
+async function candidateMergeFixture() {
+  const f = await preparedCandidate(), { output, s } = f
+  // Context construction includes every job even for --parts bursts. Complete
+  // the synthetic full-run state without reading model environment variables.
+  const p = s.plan
+  p.parts = [...PARTS]; p.model = 'fixture/model'; p.aiModel = 'fixture/ai'; p.baseUrl = 'https://example.invalid'
+  Object.assign(s, identity(p), { latestChecked: true })
+  const rows = evidence(p, output)
+  for (const row of rows) {
+    const dir = join(output, 'jobs', row.key); mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'build.log'), `build start\n${CANDIDATE_LINE}\nbuild complete\n`)
+  }
+  const collab = collabFixture(output, p); collab.m.commit = p.commit; collab.write()
+  const calls: string[] = [], scheduler: Scheduler = {
+    async submit() { calls.push('submit'); throw new Error('submit forbidden') },
+    async wait() { calls.push('wait'); throw new Error('wait forbidden') },
+    async status(id) { calls.push('status'); return rows.find(row => row.id === id)!.status! },
+  }
+  const deps = { scheduler, burstIsolation: s.burstIsolation, collect: async () => rows }
+  saveJson(join(output, 'jobs.json'), s)
+  const merge = () => capturedDriver(output, () => f.driver.runSchedLanes(['merge', output], deps))
+  return { ...f, p, rows, deps, merge, mergeCalls: calls }
+}
+
+describe('AD candidate overlay regression', () => {
+  test('run accepts an absolute candidate path, including spaces', () => {
+    const dist = join(scratch(), 'candidate dist')
+    expect(parseArgs([sha, '--output', scratch(), '--ad-candidate-dist', dist])).toMatchObject({ adCandidateDist: dist })
+  })
+  test('argument rules mirror /ci: refuse relative, control characters, missing/repeated values and merge usage', () => {
+    const output = scratch(), valid = join(output, 'dist')
+    for (const dist of ['relative/dist', ...['\0', '\x01', '\t', '\n', '\r', '\x1f', '\x7f'].map(c => valid + c)]) {
+      expect(() => parseArgs([sha, '--output', output, '--ad-candidate-dist', dist])).toThrow()
+    }
+    expect(() => parseArgs([sha, '--output', output, '--ad-candidate-dist'])).toThrow()
+    expect(() => parseArgs([sha, '--output', output, `--ad-candidate-dist=${valid}`])).toThrow()
+    expect(() => parseArgs([sha, '--output', output, '--ad-candidate-dist', valid, '--ad-candidate-dist', valid])).toThrow()
+    expect(() => parseMergeArgs(['merge', output, '--ad-candidate-dist', valid])).toThrow()
+    assertNoLeak({ output, valid })
+  })
+  for (const name of ['agent-director', 'client.tgz']) {
+    test.each(['missing', 'directory', 'symlink'])(`${name}: refuses %s before submitting`, async kind => {
+      const f = await candidateFixture((_tree, dist) => {
+        const path = join(dist, name); rmSync(path)
+        if (kind === 'directory') mkdirSync(path)
+        if (kind === 'symlink') symlinkSync(join(dist, name === 'client.tgz' ? 'agent-director' : 'client.tgz'), path)
+      })
+      const result = await f.dryRun()
+      expect(result.code).toBe(2)
+      expect(result.stdout).not.toContain('SCHED-LANES DRY-RUN')
+      expect(existsSync(join(f.output, 'jobs.json'))).toBe(false)
+    }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  }
+  test.each(['docker/ad-candidate-overlay.sh', 'tests/integration/fixtures/install-candidate-client.sh'])('refuses a commit missing %s', async file => {
+    const f = await candidateFixture(tree => rmSync(join(tree, file)))
+    expect((await f.dryRun()).code).toBe(2)
+    expect(existsSync(join(f.output, 'jobs.json'))).toBe(false)
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test.each([true, false])('both classic contexts bind dist/script bytes and ordered overlay checks (optional files: %s)', async optional => {
+    const { output, tree, dist, p, s } = await preparedCandidate(optional)
+    const present = CANDIDATE_FILES.filter(file => existsSync(join(dist, file))), serialized = JSON.stringify(p)
+    const overlay = 'docker/ad-candidate-overlay.sh', overlayHash = fileSha256(join(tree, overlay))
+    expect(serialized).toContain(overlayHash)
+    for (const file of present) expect(serialized).toContain(fileSha256(join(dist, file)))
+    for (const image of ['lane', 'heavy']) {
+      const ctx = join(output, image)
+      expect(treeDigest(ctx)).toBe(s.contexts[image]!)
+      expect(readFileSync(join(ctx, overlay))).toEqual(readFileSync(join(tree, overlay)))
+      expect(readdirSync(join(ctx, 'ad-candidate')).sort()).toEqual([...present].sort())
+      for (const file of present) expect(readFileSync(join(ctx, 'ad-candidate', file))).toEqual(readFileSync(join(dist, file)))
+      for (const file of readdirSync(ctx).filter(file => /^Dockerfile(?:\.|$)/.test(file))) {
+        const text = readFileSync(join(ctx, file), 'utf8'), base = baseDockerfile(readFileSync(join(tree, 'docker/Dockerfile.test.base'), 'utf8'))
+        expect(text.startsWith(base)).toBe(true)
+        const layerStart = text.indexOf('COPY docker/ad-client-check.sh', base.length)
+        expect(layerStart).toBeGreaterThan(base.length)
+        const block = text.slice(base.length, layerStart)
+        expect(text.match(/^COPY .*ad-candidate-overlay\.sh.*$/gm)).toHaveLength(1)
+        expect(text.match(/^COPY .*ad-candidate\/?\s/gm)).toHaveLength(1)
+        expect(text.match(/bash\s+\S*ad-candidate-overlay\.sh["']?\s/g)).toHaveLength(1)
+        expect(block).toContain('sha256sum --check')
+        const verification = block.indexOf('sha256sum --check'), run = block.search(/bash\s+\S*ad-candidate-overlay\.sh["']?\s/)
+        expect(run).toBeGreaterThan(verification)
+        for (const digest of [overlayHash, ...present.map(file => fileSha256(join(dist, file)))]) {
+          expect(block.slice(0, run)).toContain(digest)
+        }
+        for (const file of present) expect(block.slice(0, run)).toContain(file)
+        expect(block.slice(run)).toMatch(/jq\s+-e/)
+        expect(block.slice(run)).toMatch(/candidate_overlay\s*==\s*true/)
+        expect(block.slice(run)).toContain('client_tarball_sha256')
+        expect(block.slice(run)).toContain(fileSha256(join(dist, 'client.tgz')))
+        expect(block.slice(run)).toMatch(/rm\s+-[rf]+\s/)
+        expect(block.search(/jq\s+-e/)).toBeLessThan(block.search(/rm\s+-[rf]+\s/))
+        expect(text).not.toMatch(/--mount\b|--build-context\b/)
+      }
+    }
+    const original = readFileSync(join(tree, 'docker/real-agent-job.sh'), 'utf8')
+    expect(readFileSync(join(output, 'lane/docker/real-agent-job.sh'), 'utf8')).toBe(original)
+    const heavy = readFileSync(join(output, 'heavy/docker/real-agent-job.sh'), 'utf8')
+    expect(heavy.split(CANDIDATE_CLIENT_CALL)).toHaveLength(2)
+    expect(heavy).toContain('gosu testuser bun install /tmp/package.tgz > /tmp/real-agent-install.log 2>&1\n' + CANDIDATE_CLIENT_CALL + '\n')
+    expect(heavy.replace(CANDIDATE_CLIENT_CALL + '\n', '')).toBe(original)
+    assertNoLeak({ plan: p, dockerfiles: ['lane', 'heavy'].map(image => writtenFile(join(output, image, 'Dockerfile'))) })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test('no-option contexts and Dockerfiles are byte-identical to committed pre-overlay output', async () => {
+    const commit = '5250f4c1db6880bb1277f3eca96746424f291c54', before = scratch(), after = scratch()
+    const tree = archiveCommit(repo, commit, before), archived = await commitModules(tree)
+    const p = makePlan(tree, archived, { ...plan(), commit })
+    const committed: typeof import('../scripts/sched-lanes/context.ts') = await import(join(tree, 'scripts/sched-lanes/context.ts'))
+    const expected = committed.prepareContexts(tree, before, p), actual = prepareContexts(tree, after, p)
+    expect(actual).toEqual(expected)
+    for (const image of ['lane', 'heavy']) {
+      for (const file of readdirSync(join(before, image)).filter(file => /^Dockerfile(?:\.|$)/.test(file))) {
+        expect(readFileSync(join(after, image, file))).toEqual(readFileSync(join(before, image, file)))
+      }
+    }
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test('resume refuses changed dist bytes before any scheduler operation', async () => {
+    const { output, commit, dist, driver, calls, scheduler } = await preparedCandidate()
+    writeFileSync(join(dist, 'client.tgz'), 'changed candidate tarball\n')
+    const result = await capturedDriver(output, () => driver.runSchedLanes([commit, '--output', output, '--parts', 'bursts', '--ad-candidate-dist', dist, '--resume', '--dry-run'], { scheduler }))
+    expect(result.code).toBe(2)
+    expect(result.stdout).not.toContain('SCHED-LANES DRY-RUN')
+    expect(calls).toEqual([])
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test.each(['burst', 'heavy'])('merge fails if one %s build.log lacks the overlay identity', async kind => {
+    const f = await candidateMergeFixture(), job = f.p.jobs.find(job => kind === 'heavy' ? !!job.matrix : job.part === 'bursts')!
+    writeFileSync(join(f.output, 'jobs', job.key, 'build.log'), 'build completed without candidate identity\n')
+    const result = await f.merge()
+    expect(result.code).toBe(1)
+    expect(result.stdout).toContain('SCHED-LANES SELECTIVE FAIL')
+    const verdict = JSON.parse(readFileSync(join(f.output, 'verdict.json'), 'utf8'))
+    expect(verdict.reasons.join('\n')).toContain(job.key)
+    expect(verdict.reasons.join('\n')).toMatch(/candidate|overlay/i)
+    expect(f.mergeCalls).not.toContain('submit'); expect(f.mergeCalls).not.toContain('wait')
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test('all-pass candidate evidence is SELECTIVE, exits 3 and records identity and collab1 exclusion', async () => {
+    expect(CANDIDATE_IDENTITY.client).not.toBe(CANDIDATE_IDENTITY.runtime)
+    const f = await candidateMergeFixture(), before = readFileSync(join(f.output, 'jobs.json'))
+    const result = await f.merge()
+    expect(result.code).toBe(3)
+    expect(result.stdout).toContain(`SCHED-LANES SELECTIVE PASS ${f.commit} (AD candidate ${CANDIDATE_IDENTITY.runtime} ${CANDIDATE_IDENTITY.commit}`)
+    expect(result.stdout).not.toContain('SCHED-LANES PASS')
+    const verdict = readFileSync(join(f.output, 'verdict.json'), 'utf8'), report = readFileSync(join(f.output, 'report.md'), 'utf8')
+    for (const surface of [verdict, report]) {
+      for (const value of Object.values(CANDIDATE_IDENTITY)) expect(surface).toContain(value)
+      expect(surface).toMatch(/(?:collab1|Codex|codex)[^\n]*not on (?:the )?candidate/)
+    }
+    expect(report).toContain('SCHED-LANES SELECTIVE PASS')
+    expect(report).not.toContain('SCHED-LANES PASS')
+    expect(readFileSync(join(f.output, 'jobs.json'))).toEqual(before)
+    expect(f.mergeCalls).not.toContain('submit'); expect(f.mergeCalls).not.toContain('wait')
+    assertNoLeak({ result, verdict, report })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test('candidate mode preserves strict latest admission before submissions', async () => {
+    const f = await candidateFixture(tree => {
+      const path = join(tree, 'scripts/lib/ad-latest.ts'), source = readFileSync(path, 'utf8')
+      const declaration = 'export function parseAdPins('
+      expect(source.split(declaration)).toHaveLength(2)
+      // ci-run imports this module too; retain all its other exports so the
+      // archived commit links and reaches the driver's actual admission path.
+      writeFileSync(path, source.replace(declaration, 'function fixtureOriginalParseAdPins(') + `
+export let fixtureChecks = 0
+export function parseAdPins(sources: AdPinSources): AdCheckResult<AdPins> {
+  fixtureChecks++
+  return { ok: false, error: { code: 'PINS_UNREADABLE', source: 'pins' } }
+}
+`)
+    })
+    expect((await f.dryRun()).code).toBe(3)
+    const admission: { fixtureChecks: number } = await import(join(f.output, 'tree/scripts/lib/ad-latest.ts'))
+    expect(admission.fixtureChecks).toBe(0)
+    const result = await capturedDriver(f.output, () => f.driver.runSchedLanes([...f.args, '--resume'], { scheduler: f.scheduler }))
+    expect(result.code).toBe(2)
+    expect(admission.fixtureChecks).toBe(1)
+    const saved: RunState = JSON.parse(readFileSync(join(f.output, 'jobs.json'), 'utf8'))
+    expect(saved.latestChecked).toBe(false); expect(f.calls).toEqual([])
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
 })
 
 describe('explicit merge from a sibling collab1 attempt', () => {

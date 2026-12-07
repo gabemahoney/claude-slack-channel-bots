@@ -655,6 +655,12 @@ host floor. Record the actual runtime pair rather than assuming a host
 installation selects the gate's runtime. Running test-68 against
 a candidate still leaves its covered custody cases synthetic.
 
+For lane 2b and the heavy run, `sched-lanes.ts` accepts the same run-only
+`--ad-candidate-dist ABSOLUTE_DIR` option; see [the scheduler candidate procedure](../docker/README.md#candidate-agent-director-dist).
+It uses SELECTIVE/non-gate results, with exit 3 for PASS and candidate dry
+runs, and reports collab1 Codex as not on the candidate. It never replaces
+the ordinary release gate.
+
 The shim and controls are TypeScript: `fixtures/agent-director-busy-send.ts`
 and `fixtures/busy-send-controls.ts`; no Python fixture is used.
 `fixtures/busy-result.ts` builds and validates complete synthetic Results,

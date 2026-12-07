@@ -32,6 +32,12 @@ See [the scheduler contract](../docker/README.md#the-scheduler-lanes-lane-2b-and
 The local runners remain references. The live Slack acceptance run is
 `/ci-live`, only when a task asks for it.
 
+For a candidate AD dist, add `--ad-candidate-dist ABSOLUTE_DIR` to the
+scheduler run command, as with `/ci`; see [the candidate procedure](../docker/README.md#candidate-agent-director-dist).
+Candidate results are SELECTIVE/non-gate, with exit 3 for PASS or dry run,
+and collab1 Codex is not on the candidate. They never replace the ordinary
+release gate; merge reads the recorded candidate and refuses the option.
+
 The operator runs `bun scripts/sched-lanes/collab1-part.ts <full-commit-sha> --output <same-dir>` from a dev2 shell with the pinned bastion SSH configuration, then `bun scripts/sched-lanes/sched-lanes.ts merge <same-dir>`. This runs test-41 and the commit-derived Codex trials on collab1 with its own login; the main driver never uses SSH. A missing or failed collab1 result is FAIL. The remote helper refuses any Claude environment variable or `GH_TOKEN`. No key or login is forwarded.
 
 
