@@ -476,6 +476,104 @@ async function fixture(seed = true, projects = false, sessionId = 'session') {
     audit: () => auditReceipts(options, entries(), adapters) }
 }
 
+test.each([-1, -0.001])('round43 ignores an identical prior-state send %s ms before this state starts', async offset => {
+  const h = await fixture(false)
+  await h.send(slackInput())
+  h.options.expectedCount = 1
+  const log = join(h.options.stateDir, 'server.log'), original = readFileSync(log, 'utf8')
+  const received = jsonLines(h.journal).find(r => r.kind === 'accepted').received_at, start = received - 5
+  // Non-timestamped and invalid-prefixed lines precede the first valid stamp;
+  // a later server restart must not move this state's lower bound forward.
+  writeFileSync(log, `[slack] startup\n[not-a-time] ignored\n[${new Date(start).toISOString()}] [slack] server-started\n${original}[${new Date(h.now() + 100).toISOString()}] [slack] server-started\n`)
+  const calls = readFileSync(h.shimLog, 'utf8')
+  const earlier = calls.trimEnd().replace(/^call\t[^\t]+/, `call\t${(start + offset) / 1000}`)
+  writeFileSync(h.shimLog, earlier + '\n' + calls)
+  expect(auditReceipts({ ...h.options, noRetype: true }, h.entries(), h.adapters))
+    .toMatchObject({ items: 1, duplicates: 0, timings: [{ seq: 1, typing_ms: 10, delivery_ms: 20 }] })
+})
+
+test.each([0, 0.001])('round43 retains a same-text send %s ms after state start but before receipt', async offset => {
+  const h = await fixture(false)
+  await h.send(slackInput())
+  h.options.expectedCount = 1
+  const log = join(h.options.stateDir, 'server.log'), start = 995
+  writeFileSync(log, `[${new Date(start).toISOString()}] [slack] server-started\n` + readFileSync(log, 'utf8'))
+  const calls = readFileSync(h.shimLog, 'utf8')
+  writeFileSync(h.shimLog, calls.trimEnd().replace(/^call\t[^\t]+/, `call\t${(start + offset) / 1000}`) + '\n' + calls)
+  expect(h.audit).toThrow('Missing, invalid or negative typing measurement')
+  expect(deliveryFailureEvidence(h.options, h.entries(), h.adapters).reason).toBe('negative-typing')
+})
+
+test('round43 includes a valid send exactly at the state start', async () => {
+  const h = await fixture(false)
+  await h.send(slackInput())
+  h.options.expectedCount = 1
+  const log = join(h.options.stateDir, 'server.log'), sent = jsonLines(h.journal).find(r => r.kind === 'sent')
+  writeFileSync(log, `[${new Date(sent.at).toISOString()}] [slack] server-started\n` + readFileSync(log, 'utf8'))
+  expect(h.audit()).toMatchObject({ items: 1, timings: [{ typing_ms: 10 }] })
+})
+
+test.each(['', '[slack] no stamp\n', '[not-a-time] [slack] startup\n', '[2026-02-30T00:00:00.000Z] [slack] startup\n'])
+('round43 fails closed without a valid state-start timestamp: %j', async log => {
+  const h = await fixture(false)
+  await h.send(slackInput())
+  h.options.expectedCount = 1
+  expect(h.audit()).toMatchObject({ items: 1 })
+  const path = join(h.options.stateDir, 'server.log')
+  // Keep diagnosticTime's valid receive/delivery measurements, but leave no
+  // canonical stamp that could establish the state's send-selection boundary.
+  const diagnostics = readFileSync(path, 'utf8').replace(/Z\]/g, '+00:00]')
+  writeFileSync(path, log + diagnostics)
+  expect(h.audit).toThrow('Missing valid state-start timestamp')
+  expect(deliveryFailureEvidence(h.options, h.entries(), h.adapters).reason).toBe('missing-state-start')
+})
+
+test('round43b empty server.log retains the missing-receive-log diagnostic', async () => {
+  const h = await fixture(false)
+  await h.send(slackInput())
+  h.options.expectedCount = 1
+  writeFileSync(join(h.options.stateDir, 'server.log'), '')
+  expect(h.audit).toThrow('Item 1 has no valid message-received timestamp')
+  expect(deliveryFailureEvidence(h.options, h.entries(), h.adapters).reason).toBe('missing-receive-log')
+})
+
+test.each([
+  ['negative-typing', 'Missing, invalid or negative typing measurement'],
+  ['successor-send-order', 'Successor send preceded prior receipt/delivery log'],
+  ['no-unrefused-send', 'Item 1 part 1 has no unrefused shim send'],
+  ['invalid-delivery-timestamp', 'Invalid durable delivery timestamp'],
+  ['inconsistent-delivery-measurement', 'Negative or inconsistent delivery measurement'],
+  ['invalid-reminder-timestamp', 'Invalid reminder acceptance timestamp'],
+] as const)('round43 names the audit-owned %s failure', async (reason, message) => {
+  const h = await fixture(reason !== 'no-unrefused-send')
+  if (reason === 'no-unrefused-send') {
+    await h.send(slackInput(), 'refused')
+    h.options.expectedCount = 1
+  }
+  expect(h.audit().items).toBe(h.options.expectedCount)
+  const rows = jsonLines(h.journal), log = join(h.options.stateDir, 'server.log')
+  const first = rows.find(r => r.kind === 'accepted' && r.seq === 1)
+  if (reason === 'negative-typing') {
+    writeFileSync(log, `[${new Date(0).toISOString()}] [slack] server-started\n` + readFileSync(log, 'utf8'))
+    writeFileSync(h.shimLog, readFileSync(h.shimLog, 'utf8').replace(/^call\t[^\t]+/, `call\t${(first.received_at - 0.001) / 1000}`))
+  }
+  if (reason === 'successor-send-order' || reason === 'inconsistent-delivery-measurement') {
+    const at = reason === 'successor-send-order' ? rows.find(r => r.kind === 'sent' && r.seq === 2).at + 1 : first.received_at + 1
+    writeFileSync(log, readFileSync(log, 'utf8').split('\n').map(line =>
+      line.includes('message-delivered:') && line.includes(`ts=${JSON.stringify(first.ts)}`)
+        ? line.replace(/^\[[^\]]+\]/, `[${new Date(at).toISOString()}]`) : line).join('\n'))
+  }
+  if (reason === 'no-unrefused-send') writeFileSync(h.shimLog, readFileSync(h.shimLog, 'utf8').split('\n')[0]! + '\n')
+  if (reason === 'invalid-delivery-timestamp') rows.find(r => r.kind === 'delivered' && r.seq === 1).at = null
+  // Coercible for the provenance comparison, but not a finite numeric time.
+  if (reason === 'invalid-reminder-timestamp') rows.find(r => r.kind === 'accepted' && r.reminder_for === 1).received_at = '999999'
+  writeFileSync(h.journal, rows.map(r => JSON.stringify(r)).join('\n') + '\n')
+  expect(h.audit).toThrow(message)
+  const evidence = deliveryFailureEvidence(h.options, h.entries(), h.adapters)
+  expect(evidence.reason).toBe(reason)
+  expect(JSON.stringify(evidence)).not.toContain('<channel')
+})
+
 // AD 8e95f63a internal/store/busy_send_capabilities.go:119-126. These
 // literals are independent fixtures for its measured Claude Wait Turn shape.
 const wakePrefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "FileChanged": '
