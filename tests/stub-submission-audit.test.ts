@@ -1,4 +1,6 @@
 import { expect, test } from 'bun:test'
+import * as fs from 'node:fs'
+import { join } from 'node:path'
 import { observeHeldResults, scenarioFailureEvidence, coveredScenarioAssertion, coveredReceiptPart, workerTypedPart, auditSubmissions, formatSubmissionIssues, fixtureEvidenceRow, pairReceipt, textHash, type HookRecord, type QueueRow } from './integration/fixtures/stub-submission-audit.ts'
 import { createCoveredDelivery } from '../src/covered-delivery.ts'
 import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, APP_TOKEN_PREFIX } from './test-helpers/credentials.ts'
@@ -356,3 +358,133 @@ test.each(['take-in', 'handover', 'missing-stop', 'missing-receipt', 'duplicate'
     if (fault === 'wrong-pair') f.rows.find(r => r.kind === 'delivered' && r.seq === 2)!.receipt.uuid = 'wrong'
     expect(f.check('fifo')).toBe(false)
   })
+
+// Declaration-only controls execute held() and its real bounded hook reader.
+// No image entrypoint, client, process or global/module mock is involved.
+function receiptBlock(source: string, first: string, last: string) {
+  const start = source.indexOf(first), end = source.indexOf(last, start + first.length)
+  if (start < 0 || end < start) throw new Error('receipt control source boundary missing')
+  return source.slice(start, end)
+}
+async function heldReceiptControl(root: string) {
+  const fixture = fs.readFileSync(join(import.meta.dir, 'integration/fixtures/shared-stub-permission.ts'), 'utf8')
+  const audit = fs.readFileSync(join(import.meta.dir, 'integration/fixtures/stub-submission-audit.ts'), 'utf8')
+  const readers = receiptBlock(audit, 'async function fixtureRows(', '/** Image-only observer.')
+    .replace('export async function readStubHooks(', 'async function readStubHooks(')
+    .replaceAll("await import('node:fs')", '({ ...fs, fstatSync: statForRead })')
+  const held = receiptBlock(fixture, '      const held = async () => {', "      failureStep = 'receipt: no submitted record'")
+  const metadata = receiptBlock(fixture, 'function failureMetadata()', 'function scratchPath(')
+  const wait = receiptBlock(fixture, "      failureStep = 'receipt: no submitted record'", '      // Publish one validated snapshot')
+  const file = join(root, 'held-control.ts')
+  fs.writeFileSync(file, [
+    "import * as fs from 'node:fs'",
+    `import { pairReceipt, auditSubmissions, formatSubmissionIssues } from ${JSON.stringify(join(import.meta.dir, 'integration/fixtures/stub-submission-audit.ts'))}`,
+    `export function readers(statForRead = fs.fstatSync) { ${readers}; return { fixtureRows, readStubHooks } }`,
+    'export function control(deps) { const { root, id, first, observe, queue, readStubHooks, archive = true, target, auditSubmissions: audit = auditSubmissions, pairReceipt: pair = pairReceipt } = deps',
+    'const failureFacts = {}; const failureState = "waiting"; const lines = []; const console = { error: line => lines.push(line) }; const requireFact = value => { if (!value) throw new Error("shared stub prerequisite or binding failed") }',
+    metadata, held.replace('auditSubmissions(rows, all)', 'audit(rows, all)').replaceAll('auditSubmissions(rows, all)', 'audit(rows, all)').replace('pairReceipt(rows, all, target, first)', 'pair(rows, all, target, first)'),
+    'async function waitForHeld() { let failureStep, releaseHash; const Date = deps.clock; const Bun = deps.bun; const client = deps.client; const bind = value => value; const waitStarted = Date.now(), deadline = waitStarted + 20000;',
+    wait, 'return releaseHash }',
+    'return { held, waitForHeld, facts: failureFacts, metadata: failureMetadata, lines } }',
+  ].join('\n'))
+  return import(file)
+}
+function heldRows(id: string, session: string) {
+  return [...queue(1), { kind: 'submitted', seq: 1, part: 1, instance_id: id, session_id: session }, { kind: 'delivered', seq: 1, part: 1 }]
+}
+
+test('held receipt read retries only real fixtureRows read-instability and then pairs on a stable pass', async () => {
+  const root = fs.mkdtempSync(join(process.env.HOME!, 'held-growing-'))
+  const session = '11111111-2222-4333-8444-555555555555', id = 'cscb_alpha', bin = join(root, 'bin')
+  fs.mkdirSync(bin)
+  const path = join(bin, `stub-claude-hooks.${session}.jsonl`), hook = { ...submitted(1), instance_id: id, session_id: session }
+  const line = JSON.stringify({ ...hook, command: 'inert-marker' }) + '\n'
+  fs.writeFileSync(path, JSON.stringify(hook) + '\n')
+  try {
+    const api = await heldReceiptControl(root)
+    let reads = 0
+    const readers = api.readers((fd: number) => {
+      if (++reads === 2) fs.appendFileSync(path, line) // real growth between the two fstats
+      return fs.fstatSync(fd)
+    })
+    let instability
+    try { await readers.fixtureRows(path, root) } catch (error) { instability = error }
+    expect(instability).toMatchObject({ evidenceReason: 'read-instability' })
+    reads = 0 // independently exercise the same physical growth through held()
+    const control = api.control({ root, id, first: { busy_send: 'covered', instance_id: id, session_id: session },
+      observe: () => [], queue: () => heldRows(id, session), readStubHooks: readers.readStubHooks })
+    expect(await control.held()).toBeUndefined()
+    expect(control.facts).toMatchObject({ held_read: 'hooks', read_instability: 1 })
+    expect(await control.held()).toEqual(hook)
+    expect(control.facts).toMatchObject({ held_read: 'pair', read_instability: 1 })
+    const metadata = control.metadata()
+    expect(metadata).toContain('held_read=pair'); expect(metadata).toContain('read_instability=1')
+    expect(metadata).not.toContain('item-1'); expect(metadata).not.toContain(path); expect(metadata).not.toContain(hook.text_hash)
+    assertNoLeak(metadata)
+  } finally { fs.rmSync(root, { recursive: true, force: true }) }
+})
+
+test.each(['parse', 'size', 'observe', 'queue', 'audit', 'pair', 'other-hook-error'])
+('held receipt read preserves non-retry errors and fixed failure metadata: %s', async site => {
+  const root = fs.mkdtempSync(join(process.env.HOME!, 'held-error-'))
+  const session = '11111111-2222-4333-8444-555555555555', id = 'cscb_alpha', bin = join(root, 'bin')
+  fs.mkdirSync(bin)
+  const path = join(bin, `stub-claude-hooks.${session}.jsonl`)
+  const secret = fakeToken(BOT_TOKEN_PREFIX, 'held-reader-body')
+  fs.writeFileSync(path, site === 'parse' ? secret + '\n' : JSON.stringify({ ...submitted(1), instance_id: id, session_id: session }) + '\n')
+  try {
+    const api = await heldReceiptControl(root)
+    const planted = Object.assign(new Error(secret), { evidenceReason: site === 'other-hook-error' ? 'other' : 'read-instability' })
+    let calls = 0, captured: unknown
+    const readers = api.readers(site === 'size' ? (fd: number) => {
+      const st = fs.fstatSync(fd)
+      Object.defineProperty(st, 'size', { value: 1024 * 1024 + 1 })
+      return st
+    } : undefined)
+    const control = api.control({ root, id, first: { busy_send: 'covered', instance_id: id, session_id: session },
+      observe: () => { if (site === 'observe') throw planted; return [] },
+      queue: () => { if (site === 'queue') throw planted; return heldRows(id, session) },
+      readStubHooks: async (...args: any[]) => { calls++; if (site === 'other-hook-error') throw planted; return readers.readStubHooks(...args) },
+      auditSubmissions: (...args: any[]) => { if (site === 'audit') throw planted; return auditSubmissions(args[0], args[1]) },
+      pairReceipt: (...args: any[]) => { if (site === 'pair') throw planted; return pairReceipt(args[0], args[1], args[2], args[3]) },
+    })
+    try { await control.held() } catch (error) { captured = error }
+    expect(captured).toBeDefined()
+    if (site === 'parse') expect(captured).toBeInstanceOf(SyntaxError)
+    else if (site === 'size') expect((captured as Error).message).toBe('invalid fixture evidence file')
+    else expect(captured).toBe(planted)
+    expect(calls).toBe(['observe', 'queue'].includes(site) ? 0 : 1)
+    const label = ['parse', 'size', 'observe', 'other-hook-error'].includes(site) ? 'hooks' : site
+    expect(control.facts).toMatchObject({ held_read: label, read_instability: 0 })
+    const metadata = control.metadata()
+    expect(metadata).toContain('held_read=' + label); expect(metadata).toContain('read_instability=0')
+    expect(metadata).not.toContain(secret); expect(metadata).not.toContain(path); assertNoLeak(metadata)
+  } finally { fs.rmSync(root, { recursive: true, force: true }) }
+})
+
+test('held receipt read-instability stays inside the actual existing 20-second submission deadline', async () => {
+  const root = fs.mkdtempSync(join(process.env.HOME!, 'held-deadline-'))
+  let now = 0, reads = 0, adGets = 0
+  try {
+    const api = await heldReceiptControl(root)
+    const control = api.control({ root, id: 'cscb_alpha', first: { busy_send: 'covered' }, observe: () => [], queue: () => [],
+      readStubHooks: async () => { reads++; throw Object.assign(new Error('fixture evidence changed'), { evidenceReason: 'read-instability' }) },
+      clock: { now: () => now }, bun: { sleep: async (ms: number) => { expect(ms).toBe(100); now += ms } },
+      client: { get: async () => { adGets++; return {} } },
+    })
+    await expect(control.waitForHeld()).rejects.toThrow('shared stub prerequisite or binding failed')
+    expect(now).toBe(20000); expect(reads).toBe(201); expect(adGets).toBe(200)
+    expect(control.facts).toMatchObject({ held_read: 'hooks', read_instability: 201, elapsed_ms: 20000 })
+  } finally { fs.rmSync(root, { recursive: true, force: true }) }
+})
+
+test('legacy held receipt does not call the covered hook reader', async () => {
+  const root = fs.mkdtempSync(join(process.env.HOME!, 'held-legacy-'))
+  try {
+    const api = await heldReceiptControl(root)
+    const control = api.control({ first: {}, observe: () => [submitted(1)], queue: () => queue(1),
+      readStubHooks: async () => { throw new Error('covered read forbidden') } })
+    expect(await control.held()).toEqual(submitted(1))
+    expect(control.facts).toMatchObject({ held_read: 'pair', read_instability: 0 })
+  } finally { fs.rmSync(root, { recursive: true, force: true }) }
+})

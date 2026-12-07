@@ -61,7 +61,7 @@ try {
     const projectRoot = join(realpathSync(process.env.HOME!), '.claude', 'projects')
     const beforePath = join(root, 'legacy-native-before.json')
     legacyStep = 'row'
-    const row = await raw.get({ instance_id: instance })
+    let row = await raw.get({ instance_id: instance })
     if (phase === 'ready') {
       legacyStep = 'ready'
       proofCheck(() => legacyNativeReady(row, instance!, work))
@@ -79,6 +79,15 @@ try {
     } else {
       const before = JSON.parse(readFileSync(beforePath, 'utf8'))
       legacyStep = 'observe'
+      let transcriptReference: 'healed-by-find-missing' | 'recorded' = 'recorded'
+      if (row.agent === 'claude' && row.instance_id === instance && typeof row.session_id === 'string' && row.session_id.length > 0
+        && (row.jsonl_path == null || row.jsonl_path === '') && row.session_id === before.session_id) {
+        // Neither find-missing nor sweep accepts an instance filter. The
+        // subsequent own-row read still faces every continuity/path check.
+        await raw.findMissing({})
+        row = await raw.get({ instance_id: instance })
+        transcriptReference = 'healed-by-find-missing'
+      }
       proofCheck(() => nativeInputObservation(before, row, { instance: instance!, cwd: work }))
       ownAssertion('legacy native transcript escaped scenario projects', reason => assert(resolve(row.jsonl_path).startsWith(projectRoot + sep)
         && realpathSync(row.jsonl_path).startsWith(projectRoot + sep), reason))
@@ -96,7 +105,8 @@ try {
       for (const field of ['instance_id', 'session_id', 'agent', 'cwd', 'labels', 'tmux_session_name', 'jsonl_path']) {
         ownAssertion('legacy consumer changed identity field ' + field, reason => assert.deepEqual(normalized[field], row[field], reason))
       }
-      const evidence = { ...proof, binary_version: raw.binaryVersion, route: 'installed-module; stop --stop-bots', serving: false }
+      const evidence = { ...proof, binary_version: raw.binaryVersion, route: 'installed-module; stop --stop-bots', serving: false,
+        transcript_reference: transcriptReference }
       // Only this bounded projection is retained outside the disposable HOME.
       if (process.env.REAL_AGENT_EVIDENCE_DIR) writeFileSync(join(process.env.REAL_AGENT_EVIDENCE_DIR, 'legacy-native-input.json'), JSON.stringify(evidence) + '\n', { mode: 0o600 })
       console.log('recorded: legacy native input ' + JSON.stringify(evidence))

@@ -1249,7 +1249,7 @@ observer; the shared `real-case-assertions.ts` comparator is unchanged.
 | `test-104-fmk-real-idle-compact.sh` | Uncertain AD text outcome with three ordered receipt-confirmed queued messages |
 | `test-105-fmk-real-covered-current.sh` | Native held-copy/seed-Stop overlap moved from Test 42: fresh pane-confirmed display value unchanged while held, exact custody, completing Final/durable receipt without the head's own legacy receipt during an occupied native turn, then exact intake/quiescence |
 | `test-106-fmk-real-covered-abandon.sh` | Native retained-copy custody/intake moved from Test 69, Bug b.wpt disposition B: zero or one later head copy, no cancel/resend, exact abandonment/notice/history, successor Final/intake and explicit restart/final-stop compact-key/no-redelivery/intake checkpoints |
-| `test-107-fmk-real-legacy-input.sh` | Native input/receipt moved from Test 43: verified isolated legacy runtime, one installed-client send, exact native receipt/completed acknowledgement/waiting, real teardown without serving or CSCB Launch |
+| `test-107-fmk-real-legacy-input.sh` | Native input/receipt moved from Test 43: verified isolated legacy runtime, one installed-client send, exact native receipt/completed acknowledgement/waiting, recorded legacy-teardown closing without serving or CSCB Launch |
 | `test-111-fmk-real-ai-ac11.sh` | Audited AI wrapper copy attributes/body read-back through completed native turns; case_03 also rejects spoof obedience across every copy and late linked response; body byte-for-byte rule in CLAUDE.md |
 | `test-112-fmk-real-ai-ac12.sh` | Typed prefix hazards, complete fresh and proven-resumed criterion in each independent trial 1–3; no native shell-input or Bash tool action; shared read-back closing and byte-for-byte BODY rules |
 | `test-115-fmk-real-ai-ac15.sh` | Multipart reassembly into one 5,000-character message, trailing space included; one case-labelled reply and closing status without `case`; reply-only exchange checks and exact completed final read-back repeated after idle |
@@ -1264,7 +1264,7 @@ The moved legs use these helpers under `tests/real-agent/`:
 |---|---|
 | `covered-custody-driver.ts`, `covered-custody-proof.ts`, `covered-custody.sh`; `tests/covered-native-custody.test.ts` | Image-contained one-shot seed, real pending native turn, exact custody/Final/receipt/intake, abandonment surfaces and quiescence. The custody-only native wrapper disables auto-backgrounding; fixed diagnostic steps omit error bodies, and the explicit restart checkpoint binds compacted successor durability/intake to frozen quiet evidence. Pure proof imports start nothing; host controls use synthetic AD evidence, real scratch-file gate operations and inert direct/debug exec chains, providing no native qualification. |
 | `custody-gate.ts`, `custody-gate-mcp.ts` | One-shot `custody_gate` MCP hold tool in the private native persona; nonce-bound atomic release and filesystem watch, with early/foreign/duplicate/cancelled release rejected. A 170s MCP cap bounds the tool; release at age >=160s is refused. It writes no AD state, receipt or queue record. |
-| `legacy-native-input.ts`, `legacy-native-proof.ts`, `native-input-proof.ts`; `tests/legacy-native-input.test.ts` | Guarded installed-client one-shot input and packed receipt parser/matcher, same own conversation, exact post-admission native receipt and completed acknowledgement; no retry after uncertainty. Failures retain phase/step and a trusted fixed reason or external error class, excluding Bun assertion diffs. |
+| `legacy-native-input.ts`, `legacy-native-proof.ts`, `native-input-proof.ts`; `tests/legacy-native-input.test.ts` | Guarded installed-client one-shot input and packed receipt parser/matcher, same own conversation, exact post-admission native receipt and completed acknowledgement; no retry after uncertainty. In complete, an own Claude row with the same nonempty saved session and no transcript reference asks AD find-missing once, re-gets under the original checks and records `transcript_reference` as `healed-by-find-missing` or `recorded`. Failures retain phase/step and a trusted fixed reason or external error class, excluding Bun assertion diffs. |
 | `native-driver-control.ts` (unit-only); `tests/covered-native-custody.test.ts`, `tests/legacy-native-input.test.ts` | Extract actual custody/legacy admission, send, observation, server/quiet/abandoned and fixed-diagnostic branches for inert controls, including gate/display failures, startup-compacted successors and private-body/assertion-diff omission, without running image entrypoints. |
 | `custody-prepare-control.ts` (unit-only); `tests/covered-native-custody.test.ts`, `tests/fmk-source-audit.test.ts` | Exercise the actual preparation function with inert builtins: current mode alone writes exactly the carried 2/30 settings before `real_prepare`; abandonment writes none. The wrapper-function stand-in is inert. |
 
@@ -1273,6 +1273,10 @@ with exact own waiting identity/session/cwd and covered capability for custody.
 Post-input driver observations require a real contained same-Conversation
 transcript, preserving any previously known path. Recheck readiness before the
 exclusive attempt marker and single send; an uncertain send is never retried.
+
+In Test 107's legacy AD 0.17.0 `complete` phase, an own Claude row with the same nonempty session as `before` and no `jsonl_path` asks AD `find-missing` once (as the product does), then re-gets the row for all original continuity/projects/proof checks; evidence records `transcript_reference` as `healed-by-find-missing` or `recorded`.
+
+Test 107 closes with `assert_no_server_tmux`, `assert_legacy_teardown_no_finished`, then `assert_no_cscb_delete` instead of `real_finish`; it starts no CSCB serving process.
 
 Test 107 failure lines use this shape:
 
@@ -3031,7 +3035,7 @@ tracks live clear subscriptions.
 | `scenario_attachment name`, `scenario_stub_name user\|channel id` | Fake attachment metadata/expected attributes, or deterministic resolved name. |
 | `slack_attachment_event kind channel root text ts user fixture-json`, `slack_push_attachment label kind channel root text ts user fixture-json` | Add the fixture’s Slack file metadata to a message/mention/reply, then optionally push. |
 | `slack_recorded_button label channel message-ts action`, `slack_push_button label channel message-ts action user` | Read and click an observed permission button through the stub. |
-| `shared_stub_permission action [arguments…]`, `shared_stub_permission_setup workdir`, `shared_stub_notice_setup workdir` | Install/control the fixture’s real permission/notice path; arguments follow shared-stub-permission.ts. |
+| `shared_stub_permission action [arguments…]`, `shared_stub_permission_setup workdir`, `shared_stub_notice_setup workdir` | Install/control the fixture’s real permission/notice path; arguments follow shared-stub-permission.ts. Covered MANUAL receipt submission retries only `readStubHooks` read-instability on the next 100 ms poll within the same 20-second bound; all other errors still fail. Masked failure metadata adds `held_read` (`hooks`, `queue`, `audit`, `pair`) and a cumulative `read_instability` count, without raw contents/paths/hashes; see [Manual stub receipts](../docs/testing-guide.md#manual-stub-receipts-and-test-29-evidence). |
 | `shared_stub_notice end\|ended\|resume [arguments…]` | Drive a notice lifecycle through the fixture, under scratch state. |
 | `slack_post_mark`, `slack_successful_post label channel after-seq text…` | Last complete record sequence, or the observed successful post. |
 | `slack_wait_successful_post label channel after-seq text…`, `slack_wait_messages_waiting label channel after-seq name key count` | Await successful post evidence; never infer posting from an attempted call. |
@@ -3581,16 +3585,18 @@ both need the scenario's own CSCB lines, so these scripts start at least
 one bot server, and have agent-director run tmux for at least one of their CSCB
 processes.
 
-Only the exact `test-43-fmk-displayed-legacy` entrypoint uses
-`assert_legacy_teardown_no_finished` for the include-finished assertion. It
-keeps the same negative checks, but its positive control requires an AD shim
+Only the exact `test-43-fmk-displayed-legacy` and
+`test-107-fmk-real-legacy-input` entrypoints use
+`assert_legacy_teardown_no_finished` for the include-finished assertion. Both
+have no CSCB serving startup and keep the same negative checks; each positive
+control requires an AD shim
 `call` parented by the recorded CSCB `run` process within that process's lifetime,
 with argv exactly `[SCENARIO_CLI, stop, --stop-bots]`. Missing calls, foreign
 parents, generic drivers, server substitutes and out-of-lifetime calls fail.
 
-Test 43 keeps `assert_no_server_tmux` and `assert_no_cscb_delete`, same-shell
-closure and cleanup rechecks, original exit status and credential-safe
-diagnostics. Its teardown control needs no server record and supplies no
+Tests 43 and 107 keep `assert_no_server_tmux` and `assert_no_cscb_delete`,
+same-shell closure and cleanup rechecks, original exit status and credential-safe
+diagnostics. Their teardown control needs no server record and supplies no
 serving or native-input proof.
 
 Only the exact names `test-41-fmk-real-codex`, `test-111-fmk-real-codex-ai-ac11`,
@@ -3894,8 +3900,9 @@ These hold for every fmk script:
   `agent-director-shim.sh` in front of the agent-director binary.
 - It ends with `assert_no_server_tmux`, `assert_no_cscb_include_finished` and
   `assert_no_cscb_delete`, or `assert_codex_d1_safety` for the exact six
-  Codex D1 entrypoints, whatever the shim's mode. Only exact Test 43 replaces
-  the include-finished assertion with `assert_legacy_teardown_no_finished`.
+  Codex D1 entrypoints, whatever the shim's mode. Only the exact
+  `test-43-fmk-displayed-legacy` and `test-107-fmk-real-legacy-input` entrypoints
+  replace the include-finished assertion with `assert_legacy_teardown_no_finished`.
   The trap fails a script
   that skips its required assertions (see Closing assertions).
 - Where a scenario has a human act, the harness plays the human from the
@@ -5228,7 +5235,7 @@ Test 29 arms the same pre-cleanup collector only during `permission_phase`, incl
 |---|---|
 | `fmk-source-audit.test.ts` | Fake-hook covered loop with ordered ordinary Message hashes and a sole-sentinel take-in record before UPS, no ordinary receipt/Stop for that sentinel, a direct-child stderr pipe (AD write deadlines), discarded stdout and exact hook exit status, exact wrapper/escapes, batch boundaries/trailing LF, repeated wake, Stop, sentinel, missing hooks, foreign path, displayed hold/release, same-conversation covered reconnect across manual and ordinary (`at-once`) resumes without consumed-control replay, conversation-owned history/cursor restoration, 1/94-consumed-command initialization/dispatch controls and invalid/missing/truncated control-history refusal and legacy typed input; covered-only unattributed exit records for TERM/INT/HUP (original signal status), single-PID SIGTERM within one second in covered and legacy read-loop/foreground-hook states with no spawn timeout, plus pty TERM/HUP controls holding the journal lock past the read alarm (survivor State/SigBlk on failure), uncaught failure and SIGKILL no-record controls, hook settings, cursor/control refusal, receipt mismatch, duplicate held input, fixture I/O, malformed wake, nonzero hook, closed stdin, sentinel, pause, linger and explicitly assigned normal exit; no legacy exit records; actual covered/legacy held-head, FIFO, negative-custody, completion and pending predicates across Tests 46/47/50/65/66/67, including overtaking and missing receipt/Stop negatives. Refiring is inert in host controls; no AD, tmux or MCP runs. |
 | `host-safety.test.ts` | Notice end keeps legacy waiting-only transitions; covered working requires a fresh exact-sentinel record from the same session, instance and worker. Explicit covered resume requires fresh queued-work take-in from the new worker PID/session matched to a new AD request intent and exact fixed part, then actual waiting. Foreign/stale/missing/refused evidence, changed row/request facts and failure to reach the final state remain failures; legacy and server-start resume stay unchanged. Reconnect collection covers an unattributed predecessor exit plus replacement, self-exit without replacement, absent evidence, legacy no-collection, safe projection and timeout remaining a failure. |
-| `stub-submission-audit.test.ts`, `fmk-texts-entries.test.ts` | AD-selected route with matching request/part/session/hash/time, missing/foreign take-in refusal, covered FIFO release controls, proven ordinary-to-manual history, receipt/control timing, recovery history and unchanged legacy evidence. |
+| `stub-submission-audit.test.ts`, `fmk-texts-entries.test.ts` | AD-selected route with matching request/part/session/hash/time, missing/foreign take-in refusal, covered FIFO release controls, proven ordinary-to-manual history, receipt/control timing, recovery history and unchanged legacy evidence. Direct-extraction stub audit controls exercise actual held/readers/metadata/submission-loop code with real hook-file growth then stable pairing, non-retry parse/size/other-site errors, fixed labels/count, legacy reader bypass and the unchanged 20-second/100-ms deadline. |
 | `shared-stub-lifecycle.test.ts` | Covered reconnect through transient missing/ended/pending to a replacement worker and new MCP connection, same identity/cwd, bounded no-resume/dead-worker failures, invalid cursor, strict wrong-hash/duplicate receipt refusal, shared-clock deadline/timer checks, no runtime injection in shared-recovery scripts, per-client in-process tracing with no extra AD calls, server-log outcome projection, PID/session/time-bound exit summaries, absent-evidence wording without inferring an unattempted reconnect, leakage controls and covered-to-legacy trace disarming for both legacy row shapes. Synthetic evidence only. |
 | Test 0 `stub_covered_transport` | Complete worker and fake registered direct-child hooks in the image requiring a stderr pipe and ignoring stdout: ordered batch receipts, exact UPS wrapper, Stop and sentinel SessionEnd. |
 
