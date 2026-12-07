@@ -86,6 +86,10 @@ export type FakeHomeRunOptions = (FakeHomeModuleOptions | FakeHomeScriptOptions)
   tools?: readonly string[]
   /** Bound on the child run in ms; defaults to FAKE_HOME_SUBPROCESS_TIMEOUT_MS. */
   timeoutMs?: number
+  /** Run Bun with --no-install, as the cscb-ci image's fixtures do. */
+  noInstall?: boolean
+  /** Child working directory; defaults to the caller's. */
+  cwd?: string
 }
 
 export interface FakeHomeRunResult {
@@ -124,7 +128,8 @@ export function runInFakeHome(opts: FakeHomeRunOptions): FakeHomeRunResult {
     ${opts.call}
   `]
     }
-    const res = spawnSync(process.execPath, args, {
+    const res = spawnSync(process.execPath, opts.noInstall ? ['--no-install', ...args] : args, {
+      cwd: opts.cwd,
       env: hostSafeChildEnv(opts.home, {
         tools: opts.tools ?? FAKE_HOME_CHILD_TOOLS,
         extras: {

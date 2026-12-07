@@ -5,14 +5,14 @@ import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { assertHistory, assertIdentity, assertReceived, assertSafeFallback, assertSwitched, assertUnlaunched, assertWaitingItem, selectRelease,
-  readLaunchOutcomes, sendOutcome, writeEvidence, publishControl, type SwitchSnapshot, type SwitchItem, type SwitchLife } from './integration/fixtures/agent-delivery-switch.ts'
+  readLaunchOutcomes, sendOutcome, writeEvidence, publishControl, diagnoseSwitch, type SwitchSnapshot, type SwitchItem, type SwitchLife } from './integration/fixtures/agent-delivery-switch.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import { shellCommandArgv } from './test-helpers/source-audit.ts'
 import ts from 'typescript'
 import { agentDeliveryChangeClause } from '../src/reload-preview-clauses.ts'
 import { shellQuoteSessionName } from '../src/conflict-latch.ts'
-import { assertNoLeak } from './test-helpers/credentials.ts'
+import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, LEAK_SENTINEL } from './test-helpers/credentials.ts'
 
 const fixture = join(import.meta.dir, 'integration/fixtures/agent-delivery-switch.ts')
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
@@ -308,6 +308,48 @@ describe('Test 74 switch evidence', () => {
   test('receipt-only proves receipt without claiming Stop', async () => {
     await assertReceived(history(), 'openbusy', false)
     await expect(assertReceived(history(), 'openbusy', true)).rejects.toThrow()
+  })
+  test('failure diagnostics keep known metadata and print no projected private string', () => {
+    const known = diagnoseSwitch(history(), 'opentyped')
+    expect(known.row).toEqual({ state: 'waiting', busy_send: 'covered', relay_mode: undefined, turn_starts: undefined, launch_token: false })
+    expect(known.item.name).toBe('opentyped')
+    expect(known.item.route).toBe('typed')
+    expect(known.item.records.map((r: any) => r.kind)).toEqual(['accepted', 'fixed', 'sent', 'delivered'])
+    expect(known.item.sends).toEqual([
+      { text: true, no_enter: true, key: undefined, send_mode: undefined, confirmed_delivery: false, allow_pending: false, outcome: 'ok', row_state: 'waiting' }])
+    expect(known.item.worker).toEqual([{ command: 'submitted', event: 'UserPromptSubmit' }, { command: 'receipt-only', event: 'none' }])
+    // Poison every projected string: short ids, paths, message fragments, hashes and fake credentials.
+    const poison = [`cscb_${LEAK_SENTINEL}`, 'C0T74SWITCH', 'private.log', `/scratch/${LEAK_SENTINEL}/x`, fakeToken(BOT_TOKEN_PREFIX),
+      `private note ${LEAK_SENTINEL}`, hash(LEAK_SENTINEL), `part ${LEAK_SENTINEL}`]
+    const s = history(), p = (i: number) => poison[i % poison.length]!
+    s.row = { ...s.row, state: p(0), busy_send: p(1), relay_mode: p(2), turn_starts: p(3), launch_token: p(4) }
+    const item = s.queue.find(r => r.kind === 'accepted' && r.ts === '5')!
+    s.queue.forEach((r, i) => { if (r.seq === item.seq && r.kind !== 'accepted' && r.kind !== 'fixed') Object.assign(r, { kind: p(i), reason: p(i + 1), attempt: p(i + 2) }) })
+    s.queue.push({ kind: p(5), seq: 99, reason: p(6) })
+    s.hooks.forEach((h, i) => { h.command = h.text_hash === hash('part opentyped') ? h.command : p(i); h.event = p(i + 3) })
+    s.calls.forEach((c, i) => { if (c.verb !== 'send-keys') c.verb = p(i); else if (c.args.includes('--key')) c.args = ['--key', p(i), '--send-mode', p(i + 1)] })
+    s.trail.forEach((t, i) => { t.outcome = p(i); t.row_state = p(i + 4) })
+    s.items.find(i => i.name === 'opentyped')!.route = p(7) as any
+    const unpaired = structuredClone(s); unpaired.trail = []
+    const outputs = [diagnoseSwitch(s, 'opentyped'), diagnoseSwitch(s, p(0)), diagnoseSwitch(s, 'absent'), diagnoseSwitch(unpaired, 'opentyped')]
+    const serialized = JSON.stringify(outputs)
+    for (const value of poison) expect(serialized).not.toContain(value)
+    for (const fragment of [LEAK_SENTINEL, 'C0T74', 'private', '/scratch', 'xoxb', 'cscb_', 'part ']) expect(serialized).not.toContain(fragment)
+    expect(outputs[0]!.row.state).toBe('other')
+    expect(outputs[1]!.item).toEqual({ name: 'other', unavailable: 'evidence' })
+    expect(outputs[3]!.last_sends.every((x: any) => x.outcome === 'unpaired')).toBe(true)
+    assertNoLeak(serialized, 'Test 74 failure diagnostics')
+  })
+  test('the Test 74 wait prints diagnostics only after its unchanged timeout failure', () => {
+    const script = readFileSync(join(import.meta.dir, 'integration/test-74-fmk-agent-delivery-switch.sh'), 'utf8')
+    const wait = /t74_wait\(\) \{\n([\s\S]*?)\n\}/.exec(script)?.[1]
+    expect(wait?.split('\n').map(l => l.trim())).toEqual([
+      '_scenario_check_timeout 180 "Test 74 evidence not established: $*"',
+      '_scenario_poll_until 180 t74_observe "$@" && return 0',
+      't74_diagnose "$@"',
+      'fail "Test 74 evidence not established: $* (not within 180s)"'])
+    const diagnose = /t74_diagnose\(\) \{\n([\s\S]*?)\n\}/.exec(script)?.[1] ?? ''
+    expect(diagnose).not.toMatch(/\bfail\b|\bexit\b|return 0/)
   })
   test('Typed waiting items are accepted but unsent, never a synthetic Held', () => {
     const s = held()

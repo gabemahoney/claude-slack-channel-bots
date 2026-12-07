@@ -53,9 +53,6 @@ if (command === 'audit-launch') {
   await upgrade.assertDeliveryUpgradeTrace({ id: `cscb_${key}`, sid, expectedTexts,
     queue: rows(history), transcript: rows(transcript), hooks: await readStubHooks(root, `cscb_${key}`) })
   json({ key, exactTakeIns: expectedCount, ownSession: sid, sharedSubmissionAudit: 'passed' })
-} else if (command === 'historical-ad') {
-  const { HISTORICAL_AGENT_DELIVERY_AD_RELEASE } = await import('../../test-helpers/agent-director-versions.ts')
-  json(HISTORICAL_AGENT_DELIVERY_AD_RELEASE)
 } else if (command === 'bridge-identity') {
   const pin = upgrade.PUBLISHED_BRIDGE_0194_IDENTITY
   if (!pin || pin.sourceCommit !== manifest.producerCommit || !/^sha512-[A-Za-z0-9+/]+=*$/.test(pin.integrity) || !/^[0-9a-f]{64}$/.test(pin.sha256)) {

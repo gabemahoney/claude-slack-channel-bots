@@ -1,9 +1,11 @@
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { DELIVERY_UPGRADE_FIXTURES, assertDeliveryUpgradeLaunch, assertDeliveryUpgradeTrace, deliveryUpgradeHash, materializeDeliveryUpgrade, readDeliveryUpgradeManifest } from './test-helpers/agent-delivery-upgrade.ts'
+import { dirname, join, relative, resolve, sep } from 'node:path'
+import ts from 'typescript'
+import { DELIVERY_UPGRADE_FIXTURES, PUBLISHED_BRIDGE_0194_IDENTITY, assertDeliveryUpgradeLaunch, assertDeliveryUpgradeTrace, deliveryUpgradeHash, materializeDeliveryUpgrade, readDeliveryUpgradeManifest } from './test-helpers/agent-delivery-upgrade.ts'
+import { HISTORICAL_AGENT_DELIVERY_AD_RELEASE } from './test-helpers/agent-director-versions.ts'
 import { parseSharedChannelState, sharedAppliedConfig } from '../src/shared-channels.ts'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import { BOT_TOKEN_PREFIX, assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials.ts'
@@ -80,6 +82,168 @@ test('the image adapter refuses on the host before loading the materializer', ()
   expect(result.stderr).toContain('/etc/cscb-ci-image absent')
   expect(existsSync(h.stateDir)).toBe(false)
   assertNoLeak(result)
+})
+
+describe('loading the delivery upgrade in the image', () => {
+  const repo = resolve(import.meta.dir, '..')
+  const entry = join(import.meta.dir, 'integration/fixtures/agent-delivery-upgrade-case.ts')
+  const generator = join(import.meta.dir, 'test-helpers/agent-delivery-upgrade.ts')
+
+  test('the entire adapter import graph needs neither repository src nor bare packages', () => {
+    const visited = new Set<string>(), failures: string[] = []
+    function visitFile(path: string): void {
+      if (visited.has(path)) return
+      visited.add(path)
+      const file = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true)
+      const label = relative(repo, path)
+      function follow(specifier: string): void {
+        if (/^(node:|bun:)/.test(specifier)) return
+        if (!specifier.startsWith('.')) { failures.push(`${label}: bare package ${specifier}`); return }
+        const target = resolve(dirname(path), specifier)
+        if (target.startsWith(join(repo, 'src') + sep)) { failures.push(`${label}: repository src value import ${specifier}`); return }
+        if (!target.startsWith(import.meta.dir + sep)) { failures.push(`${label}: import outside tests ${specifier}`); return }
+        visitFile(target)
+      }
+      // Only these two syntactic scopes are host-only. Static imports are
+      // never exempt, even when their bindings are used solely by a generator.
+      const hostScopes = path === generator ? file.statements.flatMap<ts.Node>(s => {
+        if (ts.isFunctionDeclaration(s) && s.name?.text === 'generateDeliveryUpgrade' && s.body) return [s.body]
+        if (ts.isIfStatement(s) && s.expression.getText(file) === 'import.meta.main' && !s.elseStatement) return [s.thenStatement]
+        return []
+      }) : []
+      function inHostScope(node: ts.Node): boolean {
+        return hostScopes.some(scope => node.pos >= scope.pos && node.end <= scope.end)
+      }
+      function visit(node: ts.Node): void {
+        if (ts.isImportDeclaration(node)) {
+          const clause = node.importClause
+          const bindings = clause?.namedBindings
+          const typeOnly = clause?.isTypeOnly || (clause && !clause.name && bindings && ts.isNamedImports(bindings) &&
+            bindings.elements.length > 0 && bindings.elements.every(e => e.isTypeOnly))
+          if (!typeOnly) follow((node.moduleSpecifier as ts.StringLiteral).text)
+        } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
+          const typeOnly = node.isTypeOnly || (node.exportClause && ts.isNamedExports(node.exportClause) &&
+            node.exportClause.elements.length > 0 && node.exportClause.elements.every(e => e.isTypeOnly))
+          if (!typeOnly) follow((node.moduleSpecifier as ts.StringLiteral).text)
+        } else if (ts.isImportEqualsDeclaration(node) && !node.isTypeOnly && ts.isExternalModuleReference(node.moduleReference)) {
+          const specifier = node.moduleReference.expression
+          if (specifier && ts.isStringLiteral(specifier)) follow(specifier.text)
+          else failures.push(`${label}: nonliteral static import`)
+        } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword && !inHostScope(node)) {
+          const specifier = node.arguments[0]
+          if (specifier && ts.isStringLiteralLike(specifier)) follow(specifier.text)
+          else {
+            // These resolve production code from the installed package passed
+            // by the scenario, rather than the absent repository /src tree.
+            const text = specifier?.getText(file) ?? ''
+            if (!/^join\((?:pkg|resolve\(pkg\)), 'src\/[^']+'\)$/.test(text) &&
+                !/^pkg \+ '\/src\/[^']+'$/.test(text) &&
+                !/^import\.meta\.resolve\('agent-director', join\(pkg, 'src\/agent-director-client\.ts'\)\)$/.test(text)) {
+              failures.push(`${label}: unbounded dynamic import ${text}`)
+            }
+          }
+        }
+        // No reachable fixture may call or alias the exempt generator. Its
+        // declaration and references inside the main-only block are bounded.
+        if (ts.isIdentifier(node) && node.text === 'generateDeliveryUpgrade' && !inHostScope(node) &&
+            !(path === generator && ts.isFunctionDeclaration(node.parent) && node.parent.name === node)) {
+          failures.push(`${label}: generator reference outside host-only scope`)
+        }
+        ts.forEachChild(node, visit)
+      }
+      visit(file)
+    }
+    visitFile(entry)
+    expect([...visited].map(p => relative(import.meta.dir, p))).toEqual(expect.arrayContaining([
+      'test-helpers/agent-delivery-upgrade.ts', 'test-helpers/host-safe-env.ts',
+      'integration/fixtures/agent-delivery-switch.ts', 'integration/fixtures/transcript-receipts.ts',
+      'integration/fixtures/stub-submission-audit.ts', 'integration/fixtures/ended-life.ts',
+      'fixtures/claude-covered-versions.ts',
+    ]))
+    expect(failures).toEqual([])
+  })
+
+  function imageTree() {
+    const h = scratch(), tree = join(h.root, 'image'), marker = join(h.root, 'image-marker')
+    // As in shared-channel-upgrade-fixtures.test.ts, preserve /tests layout
+    // without copying src or node_modules. Host helpers stay present so an
+    // accidental eager credentials import fails on its real missing src edge.
+    for (const rel of ['test-helpers', 'fixtures/agent-delivery-upgrade', 'fixtures/claude-covered-versions.ts',
+      ...['agent-delivery-upgrade-case.ts', 'agent-delivery-switch.ts', 'transcript-receipts.ts',
+        'stub-submission-audit.ts', 'ended-life.ts', 'fmk-texts.ts'].map(f => `integration/fixtures/${f}`)]) {
+      const dest = join(tree, 'tests', rel)
+      mkdirSync(dirname(dest), { recursive: true })
+      cpSync(join(import.meta.dir, rel), dest, { recursive: true })
+    }
+    // Reuse transcript-receipts.test.ts's scratch-marker relocation: retain
+    // the complete CLI and guard, changing only its marker's literal path.
+    for (const name of ['agent-delivery-upgrade-case.ts', 'fmk-texts.ts']) {
+      const path = join(tree, 'tests/integration/fixtures', name), source = readFileSync(path, 'utf8')
+      const guard = "existsSync('/etc/cscb-ci-image')"
+      expect(source.split(guard)).toHaveLength(2)
+      writeFileSync(path, source.replace(guard, `existsSync(${JSON.stringify(marker)})`))
+    }
+    mkdirSync(h.home)
+    function run(name: string, args: string[]) {
+      expect(existsSync(join(tree, 'src'))).toBe(false)
+      expect(existsSync(join(tree, 'node_modules'))).toBe(false)
+      expect(existsSync(join(tree, 'tests/node_modules'))).toBe(false)
+      const r = runInFakeHome({ home: h.home, scriptPath: join(tree, 'tests/integration/fixtures', name), args, noInstall: true,
+        cwd: tree, tools: [], env: { SCENARIO_ROOT: h.root }, timeoutMs: 3_000 })
+      expect(r.observedHomedir).toBe(h.home)
+      assertNoLeak({ stdout: r.stdout, stderr: r.stderr })
+      return { status: r.status, stdout: r.payloadStdout, stderr: r.stderr }
+    }
+    return { ...h, tree, marker, run }
+  }
+
+  test('copied adapter and printer keep their marker refusal before loading anything', () => {
+    const h = imageTree()
+    for (const [name, command] of [['agent-delivery-upgrade-case.ts', 'bridge-identity'], ['fmk-texts.ts', 'preAgentDeliveryRelease']]) {
+      const result = h.run(name!, [command!])
+      expect(result.status).toBe(2)
+      expect(result.stdout).toBe('')
+      expect(result.stderr).toContain('/etc/cscb-ci-image')
+      expect(existsSync(h.stateDir)).toBe(false)
+    }
+  })
+
+  test('bridge-identity runs with --no-install in a src-less, node_modules-less tests tree', () => {
+    const h = imageTree(); writeFileSync(h.marker, '')
+    const result = h.run('agent-delivery-upgrade-case.ts', ['bridge-identity'])
+    expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' })
+    expect(JSON.parse(result.stdout)).toEqual({ name: 'claude-slack-channel-bots', version: '0.19.4', ...PUBLISHED_BRIDGE_0194_IDENTITY })
+    expect(existsSync(h.stateDir)).toBe(false)
+  })
+
+  test('materialize runs with --no-install in a src-less, node_modules-less tests tree', () => {
+    const h = imageTree(); writeFileSync(h.marker, '')
+    const result = h.run('agent-delivery-upgrade-case.ts', ['materialize', h.stateDir, h.home])
+    expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' })
+    const manifest = readDeliveryUpgradeManifest()
+    expect(JSON.parse(result.stdout)).toEqual(manifest)
+    for (const [file, pin] of Object.entries(manifest.files)) {
+      const evidence = readFileSync(join(h.root, 'historical-evidence', file))
+      expect(deliveryUpgradeHash(evidence)).toBe(pin.sha256)
+      const target = join(h.stateDir, file.startsWith('state/') ? file.slice(6) : file)
+      expect(readFileSync(target, 'utf8')).toBe(evidence.toString('utf8').split(manifest.generationHome).join(h.home))
+    }
+  })
+
+  test('preAgentDeliveryRelease prints the frozen historical identity without src or node_modules', () => {
+    const h = imageTree(); writeFileSync(h.marker, '')
+    const result = h.run('fmk-texts.ts', ['preAgentDeliveryRelease'])
+    expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' })
+    expect(JSON.parse(result.stdout)).toEqual(HISTORICAL_AGENT_DELIVERY_AD_RELEASE)
+  })
+
+  test('Test 75 obtains historical identity from the guarded text printer, never the adapter', () => {
+    const executable = scenarioSource.split('\n').filter(line => !line.trimStart().startsWith('#')).join('\n')
+    const historicalPrints = executable.match(/^printed preAgentDeliveryRelease > "\$\{HISTORICAL\}\/release\.json" \|\| fail 'historical AD identity unavailable'$/gm) ?? []
+    expect(historicalPrints).toHaveLength(1)
+    expect(executable).not.toMatch(/\bentry\s+['"]?historical-ad\b/)
+    expect(readFileSync(entry, 'utf8')).not.toMatch(/command\s*===\s*['"]historical-ad['"]/)
+  })
 })
 
 test.each([

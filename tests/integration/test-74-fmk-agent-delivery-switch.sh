@@ -75,7 +75,21 @@ t74_observe() {
     t74_capture "$1" || return 1
     t74_adapter check "$@" > "${EVIDENCE}/check.out" 2> "${EVIDENCE}/check.err"
 }
-t74_wait() { wait_until 180 "Test 74 evidence not established: $*" t74_observe "$@"; }
+t74_wait() {
+    _scenario_check_timeout 180 "Test 74 evidence not established: $*"
+    _scenario_poll_until 180 t74_observe "$@" && return 0
+    t74_diagnose "$@"
+    fail "Test 74 evidence not established: $* (not within 180s)"
+}
+# Failure-only: the last snapshot's metadata (kinds, flags, outcome names), never
+# text, hashes, ids or paths; evidence itself stays private for the EXIT scan.
+t74_diagnose() {
+    local name=""
+    case "${2:-}" in accepted|taken|received|held|queued) name="${3:-}" ;; esac
+    echo "diagnostics: Test 74 $1 ${2:-} (metadata only)" >&2
+    t74_adapter diagnose "$1" "${name}" > "${EVIDENCE}/diagnose.out" 2> /dev/null \
+        && cat "${EVIDENCE}/diagnose.out" >&2 || echo 'diagnostics: unavailable' >&2
+}
 t74_push() {
     local name="$1" ts="$2" route="$3" keep_turn_open="${4:-false}"
     jq -nc --arg name "${name}" --arg channel "${CHANNEL}" --arg ts "${ts}" --arg route "${route}" --argjson open "${keep_turn_open}" \

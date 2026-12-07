@@ -317,6 +317,69 @@ export async function selectRelease(s: SwitchSnapshot, fresh: { row: Fact; hooks
   return selected
 }
 
+/** Diagnostic vocabularies: each printed string field passes only through its
+ * own finite list; anything else prints as "other". */
+export const DIAGNOSE_VOCABULARY = {
+  item: ['baseline', 'openbusy', 'pretyped', 'posttyped', 'opentyped', 'prebusy', 'postbusy'],
+  route: ['covered', 'typed'],
+  rowState: ['pending', 'working', 'waiting', 'idle', 'paused', 'ended', 'missing', 'failed'],
+  busySend: ['covered', 'not_covered'],
+  relayMode: ['on', 'off', 'fallen_back'],
+  recordKind: ['accepted', 'fixed', 'sent', 'submitted', 'submission-blocked', 'delivered', 'refused', 'noticed',
+    'reply-reminder', 'withdrawn', 'abandoned', 'released', 'hold-withdrawn', 'parked'],
+  key: ['Enter', 'Escape', 'Tab', 'BSpace', 'C-c', 'C-u'],
+  sendMode: ['wait_turn', 'immediate'],
+  outcome: ['ok', 'ErrSubmissionUnconfirmed', 'ErrSpawnNotInteractive', 'ErrSpawnNotFound', 'ErrSendKeysWhileRelayed',
+    'ErrRelayFallenBack', 'ErrDialogMaybeOpen', 'ErrPaneChanged', 'ErrCantSend', 'ErrTmuxSendKeys', 'ErrTmuxCaptureFailed',
+    'ErrTmuxUnresponsive', 'ErrCallTimeout', 'ErrInvalidFlags', 'ErrInternal', 'ErrUnknownErrorName'],
+  hookCommand: ['submitted', 'receipt', 'receipt-only', 'receipt-mismatch', 'stop', 'working', 'covered-take-in',
+    'covered-end-take-in', 'ordinary-receipt', 'ordinary-stop', 'subagent', 'main-agent', 'term-resistant', 'term-normal',
+    'permission-1', 'permission-2', 'complete-1', 'complete-2', 'fallback-1', 'fallback-2'],
+  hookEvent: ['none', 'UserPromptSubmit', 'Stop', 'PermissionRequest', 'FileChanged', 'hook-exited'],
+  verb: ['spawn', 'resume', 'get', 'send-keys', 'kill', 'list', 'status', 'pause', 'help', 'version'],
+} as const satisfies Record<string, readonly string[]>
+/** A timed-out wait's bounded metadata summary. It distinguishes "CSCB never
+ * sent", "AD returned an uncertain/refused outcome" and "the worker never took
+ * it in" without any message text, hash, identifier, path, reason or argument value. */
+export function diagnoseSwitch(s: SwitchSnapshot, name?: string): Fact {
+  const pick = (list: keyof typeof DIAGNOSE_VOCABULARY) => (v: unknown): string | undefined =>
+    v === undefined ? undefined : (DIAGNOSE_VOCABULARY[list] as readonly string[]).includes(v as string) ? v as string : 'other'
+  const count = (v: unknown) => Number.isSafeInteger(v) ? v as number : undefined
+  const flags = (c: SwitchCall) => ({
+    text: optionCount(c.args, '--text') > 0, no_enter: optionCount(c.args, '--no-enter') > 0,
+    key: pick('key')(arg(c.args, '--key')), send_mode: pick('sendMode')(arg(c.args, '--send-mode')),
+    confirmed_delivery: optionCount(c.args, '--confirmed-delivery') > 0, allow_pending: optionCount(c.args, '--allow-pending') > 0,
+  })
+  const outcome = (c: SwitchCall) => {
+    try { const r = sendOutcome(s, c); return { outcome: pick('outcome')(r.outcome), row_state: pick('rowState')(r.row_state) } }
+    catch { return { outcome: 'unpaired' } }
+  }
+  const hook = (h: Fact) => ({ command: pick('hookCommand')(h.command), event: pick('hookEvent')(h.event) })
+  const sends = s.calls.filter(c => c.verb === 'send-keys').slice(-6)
+  let target: Fact | undefined
+  if (name !== undefined) {
+    try {
+      const x = item(s, name)
+      target = { name: pick('item')(name), route: pick('route')(x.expected.route), fixed: typeof x.text === 'string',
+        records: x.facts.map(f => ({ kind: pick('recordKind')(f.kind), attempt: count(f.attempt), has_reason: typeof f.reason === 'string' })),
+        worker: x.hooks.map(hook),
+        sends: x.sends.map(c => ({ ...flags(c), ...outcome(c) })) }
+    } catch (error) { target = { name: pick('item')(name), unavailable: error instanceof SwitchEvidenceError ? 'evidence' : 'error' } }
+  }
+  const r = s.row
+  return {
+    snapshot_age_ms: Date.now() - s.at,
+    row: { state: pick('rowState')(r.state), busy_send: pick('busySend')(r.busy_send), relay_mode: pick('relayMode')(r.relay_mode),
+      turn_starts: count(r.turn_starts), launch_token: typeof r.launch_token === 'string' && r.launch_token.length > 0 },
+    worker_alive: s.life !== null,
+    item: target,
+    queue_tail: s.queue.slice(-12).map(f => pick('recordKind')(f.kind)),
+    last_sends: sends.map(c => ({ ...flags(c), ...outcome(c) })),
+    worker_tail: s.hooks.slice(-8).map(hook),
+    call_verbs_after_last_send: s.calls.filter(c => !sends.length || c.pos > sends[sends.length - 1]!.pos).map(c => pick('verb')(c.verb)),
+  }
+}
+
 /** Descriptor-safe scratch readers; outputs may only replace regular files in that tree. */
 function fenced(root: string, path: string): string {
   need(resolve(path).startsWith(root + sep) && realpathSync(join(path, '..')).startsWith(root + sep), 'scratch path')
@@ -425,6 +488,10 @@ async function run(): Promise<void> {
     const commandText = kind === 'receipt' ? `receipt:${selected.text_hash}` : kind
     // Never repeat an uncertain control publication.
     publishControl(root, control, commandText)
+  } else if (command === 'diagnose') {
+    // Failure-only (t74_wait timeout) and metadata-only: kinds, flags, names
+    // and outcomes. Never message text, hashes, ids, paths or argument values.
+    process.stdout.write(JSON.stringify(diagnoseSwitch(load(args[0]!), args[1] || undefined)) + '\n')
   } else throw new Error('unknown command')
 }
 if (import.meta.main) {

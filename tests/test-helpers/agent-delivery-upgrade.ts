@@ -4,9 +4,10 @@ import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
-import { runInFakeHome } from './fake-home-subprocess.ts'
 import { isRealHome } from './host-safe-env.ts'
-import { assertNoLeak, writtenFile } from './credentials.ts'
+// The cscb-ci image has /tests but no src/ or node_modules. Its Test 75
+// adapter loads this module, so host-only generator dependencies (credentials
+// reaches src/) load lazily inside the two generator scopes below.
 
 export const DELIVERY_BRIDGE_SOURCE_COMMIT = '9bd2f3af2d846b1ee0cc1f39a252632409052244'
 export const DELIVERY_BRIDGE_VERSION = '0.19.4'
@@ -283,6 +284,7 @@ export async function generateDeliveryUpgrade(input: { sourceRoot: string; outpu
           : f.startsWith('state/queue/') ? 'createDeliveryQueue/start/accept/stop'
             : 'createThreadMemory/createThreadMemorySeal/readAtStart/loadAtStart/activate/quiesce/writeShutdown/stop' }])) }
   writeFileSync(under(outputRoot, join(outputRoot, 'manifest.json')), encode(manifest), { flag: 'wx' })
+  const { assertNoLeak, writtenFile } = await import('./credentials.ts')
   assertNoLeak({ fixture: writtenFile(tree), manifest: writtenFile(join(outputRoot, 'manifest.json')) })
 }
 
@@ -298,6 +300,8 @@ if (import.meta.main) {
   }
   mkdirSync(outputRoot, { recursive: true })
   mkdirSync(home)
+  const { runInFakeHome } = await import('./fake-home-subprocess.ts')
+  const { assertNoLeak } = await import('./credentials.ts')
   const result = runInFakeHome({ home, stateDir: join(home, 'state'), tools: [], timeoutMs: 30_000,
     modulePath: import.meta.path, call: 'await mod.generateDeliveryUpgrade(input)', input: { sourceRoot, outputRoot, home } })
   assertNoLeak(result)

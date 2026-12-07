@@ -240,7 +240,9 @@ BRIDGE_TGZ="${DOWNLOADS}/claude-slack-channel-bots-0.19.4.tgz"
 printf '%s  %s\n' "$(jq -er .sha256 "${EVIDENCE}/bridge-identity.json")" "${BRIDGE_TGZ}" | sha256sum --check --status || fail 'bridge tarball digest mismatch'
 t75_npm_install "${BRIDGE_TGZ}" bridge
 entry verify-bridge "${PKG}" > "${EVIDENCE}/bridge-source.json" || fail 'bridge source differs: regenerate fixture'
-entry historical-ad > "${HISTORICAL}/release.json"
+# fmk-texts reads the historical identity's literals as text: /tests in the
+# image has no node_modules or src/ for agent-director-versions.ts's imports.
+printed preAgentDeliveryRelease > "${HISTORICAL}/release.json" || fail 'historical AD identity unavailable'
 OLD_VERSION="$(jq -er .version "${HISTORICAL}/release.json")"
 OLD_COMMIT="$(jq -er .commit "${HISTORICAL}/release.json")"
 cp -- "${PKG}/package.json" "${EVIDENCE}/bridge-package.json"
