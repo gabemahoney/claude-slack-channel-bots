@@ -961,9 +961,9 @@ async function proofCommitFixture(): Promise<ProofFixture> {
   return cachedProofFixture
 }
 
-async function driverFixture(editTree?: (tree: string) => void, recordedPlan?: Plan) {
+async function driverFixture(editTree?: (tree: string) => void, recordedPlan?: Plan, sourceRepo = repo) {
   const root = scratch()
-  const commit = fixtureGit(repo, root, 'rev-parse', 'HEAD'), tree = archiveCommit(repo, commit, root)
+  const commit = fixtureGit(sourceRepo, root, 'rev-parse', 'HEAD'), tree = archiveCommit(sourceRepo, commit, root)
   editTree?.(tree)
   const archived = await commitModules(tree)
   const p = recordedPlan ? { ...recordedPlan, commit } : makePlan(tree, archived, { commit, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' })
@@ -1398,8 +1398,18 @@ export function selectedClaudePlan(versions: string[], gates: string[], heavyNam
 }
 `)
 }
-async function selectedHeavyFixture() {
-  const f = await driverFixture(enableSelectedHeavy)
+function baseHeavyEntry(): Buffer<ArrayBuffer> {
+  // Preserve exact bytes, including the trailing newline. This oracle must
+  // stay independent of HEAD and of the current template's staging logic.
+  const result = Bun.spawnSync(['git', '-C', repo, 'show', '864c2aacfbda8209a4cf456245c1688aa2472d46:scripts/sched-lanes/template/entry-heavy.sh'], {
+    env: hostSafeChildEnv(scratch(), { tools: ['git'], extras: { GIT_CONFIG_NOSYSTEM: '1' } }),
+    stdout: 'pipe', stderr: 'pipe', timeout: 10000,
+  })
+  expect(result.exitCode, result.stderr.toString()).toBe(0)
+  return Buffer.from(result.stdout)
+}
+async function selectedHeavyFixture(sourceRepo = repo) {
+  const f = await driverFixture(enableSelectedHeavy, undefined, sourceRepo)
   const selection: ScriptSelection = { claudeVersions: [...f.archived.matrix.MATRIX_VERSIONS], heavyScripts: [...SELECTED_HEAVY] }
   const p = makePlan(f.tree, f.archived, { ...f.p, selection } as SelectedPlan) as SelectedPlan
   return { ...f, p, selection }
@@ -1411,7 +1421,7 @@ function forbiddenScheduler(calls: string[]): Scheduler {
     async wait() { calls.push('wait'); throw new Error('scheduler forbidden') },
   }
 }
-async function selectionDryRun(f: Awaited<ReturnType<typeof candidateFixture>>, args: string[], isolation: BurstIsolation) {
+async function selectionRun(f: Awaited<ReturnType<typeof candidateFixture>>, args: string[], isolation: BurstIsolation) {
   const fetches: string[] = [], fetch = spyOn(globalThis, 'fetch').mockImplementation((async (url: string | URL | Request) => {
     fetches.push(String(url))
     if (!/^https:\/\/storage\.googleapis\.com\/claude-code-dist-[a-z0-9-]+\/claude-code-releases\/latest$/.test(String(url))) throw new Error('unexpected fixture fetch')
@@ -1661,7 +1671,7 @@ describe('per-script selection regression', () => {
     const previous = Object.fromEntries(Object.keys(inputs).map(key => [key, process.env[key]]))
     try {
       for (const [key, value] of Object.entries(inputs)) process.env[key] = value
-      const result = await selectionDryRun(f, [f.commit, '--output', f.output, '--parts', 'heavy',
+      const result = await selectionRun(f, [f.commit, '--output', f.output, '--parts', 'heavy',
         '--claude-versions', version, '--heavy-scripts', heavyScripts.join(','), '--dry-run'], 'shared-per-host')
       expect(result.code).toBe(3)
       expect(result.stdout).toContain(`SCHED-LANES SELECTIVE DRY-RUN ${f.commit}`)
@@ -1675,8 +1685,10 @@ describe('per-script selection regression', () => {
       const commands: string[][] = JSON.parse(readFileSync(join(f.output, 'commands.json'), 'utf8'))
       expect(commands).toEqual(jobs.map(job => submitArgs(f.output, s, job, null)))
       expect(commands).toHaveLength(1)
+      expect(commands[0]!.filter(arg => arg.startsWith('SCHED_DEADLINE_S='))).toEqual([`SCHED_DEADLINE_S=${jobs[0]!.deadlineSeconds - 600}`])
+      expect(commands[0]![commands[0]!.indexOf(`SCHED_DEADLINE_S=${jobs[0]!.deadlineSeconds - 600}`) - 1]).toBe('--env')
       expect(commands.map(args => args.slice(args.indexOf('--') + 1))).toEqual([
-        ['claude', version, '0', ...[1, 2, 3].map(trial => `real-agent/${heavyScripts[0]}:${trial}:default`)],
+        ['claude', version, '0', '--keep-going', ...[1, 2, 3].map(trial => `real-agent/${heavyScripts[0]}:${trial}:default`)],
       ])
       assertNoLeak({ result, files: ['plan.json', 'jobs.json', 'commands.json'].map(name => writtenFile(join(f.output, name))) })
     } finally {
@@ -1685,6 +1697,53 @@ describe('per-script selection regression', () => {
         else process.env[key] = value
       }
     }
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test('selected-heavy submitArgs places keep-going after either latest flag and reserves 600 seconds only on sel-N jobs', async () => {
+    const f = await selectedHeavyFixture(), p = f.p, s = state(p), selected = selectJobs(p)[0]!
+    // The archived selector currently emits runtimeLatest=false. Exercise
+    // submitArgs' two flag forms directly without changing that planner API.
+    for (const runtimeLatest of [false, true]) {
+      const job = { ...selected, matrix: { ...selected.matrix!, runtimeLatest } }
+      const args = submitArgs(f.root, s, job, null)
+      expect(args.slice(args.indexOf('--') + 1)).toEqual(['claude', job.matrix!.version, job.matrix!.runtimeLatest ? '1' : '0', '--keep-going',
+        ...job.matrix!.invocations.map(i => `${i.script}:${i.trial}:${i.model}`)])
+      expect(args.filter(arg => arg.startsWith('SCHED_DEADLINE_S='))).toEqual([`SCHED_DEADLINE_S=${job.deadlineSeconds - 600}`])
+      expect(args[args.indexOf(`SCHED_DEADLINE_S=${job.deadlineSeconds - 600}`) - 1]).toBe('--env')
+      expect(args[args.indexOf('--timeout') + 1]).toBe('3h')
+    }
+    // Full catalog records remain unchanged even beside a selective Plan.
+    for (const job of p.jobs.filter(job => job.matrix)) {
+      const args = submitArgs(f.root, s, job, null)
+      expect(args).not.toContain('--keep-going')
+      expect(args.some(arg => arg.startsWith('SCHED_DEADLINE_S='))).toBe(false)
+    }
+  })
+  test.each(['missing', 'duplicate'] as const)('selected-heavy refuses an archived runner with %s keep-going support before submission', async kind => {
+    const line = 'if [[ "${1:-}" == --keep-going ]]; then keep_going=1; shift; fi'
+    const f = await candidateFixture(tree => {
+      enableSelectedHeavy(tree)
+      const path = join(tree, 'docker/real-agent-job.sh'), source = readFileSync(path, 'utf8')
+      expect(source.split('\n').filter(value => value === line)).toHaveLength(1)
+      writeFileSync(path, source.replace(line, kind === 'missing' ? '# no keep-going support' : `${line}\n${line}`))
+    })
+    // Import the newly committed fixture at a fresh path: candidateFixture's
+    // initial modules were loaded before its edit callback ran.
+    const archived = await commitModules(archiveCommit(f.tree, f.commit, scratch()))
+    const full = makePlan(f.tree, archived, { ...f.p, commit: f.commit })
+    expect(full.jobs).toHaveLength(f.p.jobs.length)
+    expect(full.selection).toBeUndefined()
+    const selection = { claudeVersions: [full.latest], heavyScripts: [SELECTED_HEAVY[0]!] }
+    // Direct planning pins the literal independently of the CLI's safe-error projection.
+    expect(() => { makePlan(f.tree, archived, { ...full, selection }) }).toThrow('Commit lacks heavy keep-going support')
+    const result = await selectionRun(f, [f.commit, '--output', f.output, '--parts', 'heavy',
+      '--claude-versions', full.latest, '--heavy-scripts', SELECTED_HEAVY[0]!], 'shared-per-host')
+    expect(result.code).toBe(2)
+    expect(result.stdout).toBe(`SCHED-LANES SELECTIVE FAIL ${f.commit} Commit lacks heavy keep-going support\n`)
+    expect(f.calls).toEqual([])
+    expect(existsSync(join(f.output, 'commands.json'))).toBe(false)
+    expect(JSON.parse(readFileSync(join(f.output, 'verdict.json'), 'utf8')).reasons).toEqual(['Commit lacks heavy keep-going support'])
+    expect(readFileSync(join(f.output, 'report.md'), 'utf8')).toContain('Commit lacks heavy keep-going support')
+    assertNoLeak({ result, files: ['verdict.json', 'report.md'].map(name => writtenFile(join(f.output, name))) })
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
   test.each(['unknown version', 'duplicate version', 'unknown script', 'duplicate script', 'missing versions', 'missing scripts'])('selected-heavy refuses %s at planning time', async kind => {
     const { tree, archived, p, selection } = await selectedHeavyFixture()
@@ -1756,6 +1815,8 @@ describe('per-script selection regression', () => {
     const { selection: _selection, ...fullInput } = f.p
     const full = makePlan(f.tree, f.archived, fullInput), s = { ...state(p), treeHash: f.treeHash, kitHash: f.kitHash, contexts: prepareContexts(f.tree, f.root, p) }
     s.burstIsolation = isolation
+    expect(readFileSync(join(f.root, 'heavy/kit/entry-heavy.sh'))).toEqual(readFileSync(join(repo, 'scripts/sched-lanes/template/entry-heavy.sh')))
+    expect(readFileSync(join(f.root, 'lane/kit/entry-heavy.sh'))).toEqual(baseHeavyEntry())
     expect(jobs.filter(j => j.part === 'bursts').map(j => j.key)).toEqual(['test-44', 'test-48'])
     expect(jobs.filter(j => j.matrix)).toHaveLength(selection.claudeVersions!.length)
     const { result, commands: dryCommands } = await selectedDryCommands(f.root, s)
@@ -1770,15 +1831,40 @@ describe('per-script selection regression', () => {
       expect(counterpart).toBeDefined()
       const host = args.includes('--host') ? args[args.indexOf('--host') + 1]! : null
       const baseline = submitArgs(f.root, { ...s, plan: full }, counterpart, host)
-      // Non-gate job names/Dockerfile keys and selected invocations differ;
-      // every resource, isolation, image-context and environment arg is exact.
+      // Besides names, Dockerfile keys and invocations, selected heavy jobs
+      // alone gain a collection reserve. Every other submission arg is exact.
       const contractArgs = (argv: string[]) => argv.slice(0, argv.indexOf('--')).filter((_v, i) => argv[i - 1] !== '--name' && argv[i - 1] !== '--dockerfile')
-      expect(contractArgs(args)).toEqual(contractArgs(baseline))
+      const deadline = `SCHED_DEADLINE_S=${job.deadlineSeconds - 600}`
+      if (job.matrix) {
+        expect(args.filter(arg => arg.startsWith('SCHED_DEADLINE_S='))).toEqual([deadline])
+        expect(args[args.indexOf(deadline) - 1]).toBe('--env')
+        expect(args.slice(args.indexOf('--') + 1)).toEqual(['claude', job.matrix.version, job.matrix.runtimeLatest ? '1' : '0', '--keep-going',
+          ...job.matrix.invocations.map(i => `${i.script}:${i.trial}:${i.model}`)])
+      }
+      const unchanged = args.filter((value, i) => !job.matrix || (value !== deadline && !(value === '--env' && args[i + 1] === deadline)))
+      expect(contractArgs(unchanged)).toEqual(contractArgs(baseline))
       const dockerfile = args[args.indexOf('--dockerfile') + 1]!
       expect(dockerfile).toBe(`Dockerfile.${job.key}`)
       expect(existsSync(join(jobContext(f.root, job), dockerfile))).toBe(true)
     }
     assertNoLeak({ result, submitted, commands: writtenFile(join(f.root, 'commands.json')) })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test('selected-heavy fixture keeps the base lane entry after the updated kit is committed in scratch', async () => {
+    // candidateFixture commits the current kit into its own repository.
+    // Re-archive that commit just as driverFixture will after the real commit.
+    const committed = await candidateFixture(), f = await selectedHeavyFixture(committed.tree)
+    const original = baseHeavyEntry(), updated = readFileSync(join(repo, 'scripts/sched-lanes/template/entry-heavy.sh'))
+    expect(f.commit).toBe(committed.commit)
+    expect(readFileSync(join(f.tree, 'scripts/sched-lanes/template/entry-heavy.sh'))).toEqual(updated)
+    expect(updated).not.toEqual(original)
+    const s = { ...state(f.p), treeHash: f.treeHash, kitHash: f.kitHash, contexts: prepareContexts(f.tree, f.root, f.p) }
+    expect(readFileSync(join(f.root, 'lane/kit/entry-heavy.sh'))).toEqual(original)
+    expect(readFileSync(join(f.root, 'heavy/kit/entry-heavy.sh'))).toEqual(updated)
+    const { commands } = await selectedDryCommands(f.root, s)
+    const submitted = await selectedSubmissions(f.root, s)
+    expect(submitted).toEqual(commands)
+    expect(submitted).toHaveLength(f.selection.claudeVersions!.length)
+    assertNoLeak({ commands, submitted })
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
   test('mixed selected plan intersects parts in both dry-run commands and scheduler submissions', async () => {
     const f = await selectedHeavyFixture(), selection = { ...f.selection, scripts: burstNames(f.p, [44, 48]) }
@@ -1843,7 +1929,7 @@ describe('per-script selection regression', () => {
   })
   test.each(ISOLATIONS)('%s dry run persists selection and emits only the selected full-run commands with exit 3', async isolation => {
     const f = await candidateFixture(), args = [f.commit, '--output', f.output, '--parts', 'bursts', '--scripts', '48,44', '--dry-run']
-    const result = await selectionDryRun(f, args, isolation)
+    const result = await selectionRun(f, args, isolation)
     expect(result.code).toBe(3)
     expect(result.stdout).toContain(`SCHED-LANES SELECTIVE DRY-RUN ${f.commit}`)
     expect(result.stdout).not.toContain('SCHED-LANES PASS')
@@ -1881,6 +1967,32 @@ describe('per-script selection regression', () => {
     for (const value of [...Object.values(CANDIDATE_IDENTITY), ...f.selection.scripts!]) expect(report).toContain(value)
     assertNoLeak({ verdict, report })
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test('selected-heavy keeps all nine trial rows and reports the failed job when the first trial fails', async () => {
+    const f = await selectedHeavyFixture(), output = f.root
+    const selection = { claudeVersions: [f.p.latest], heavyScripts: [SELECTED_HEAVY[0]!, 'test-102-fmk-real-replies.sh', SELECTED_HEAVY[1]!] }
+    const p = makePlan(f.tree, f.archived, { ...f.p, parts: ['heavy'], selection }), jobs = selectJobs(p)
+    expect(jobs).toHaveLength(1)
+    const job = jobs[0]!, rows = evidence(p, output, jobs), item = rows[0]!
+    const results = item.runLog!.split('\n').filter(line => line.startsWith('real-agent-result: '))
+      .map(line => f.archived.matrix.parseResultLine(line)!)
+    expect(results).toHaveLength(9)
+    results[0]!.exit = 1
+    item.runLog = results.map(row => `real-agent-result: ${JSON.stringify(row)}\n`).join('') + 'SCHED-LANES-HEAVY FAIL\n'
+    item.status!.state = 'failed'; item.status!.exit_code = 1
+    const verdict = mergeVerdict(output, p, rows, f.archived, goodCollab, identity(p))
+    expect(verdict.outcome).toBe('FAIL'); expect(verdict.heavy).toBe('FAIL')
+    expect(verdict.jobs![job.key]).toBe('FAIL')
+    expect(verdict.results[job.key]).toEqual(results)
+    const line = await checkedWriteVerdict(output, repo, p, verdict, rows, identity(p).packageSha256, goodCollab)
+    expect(line).toContain(`SCHED-LANES SELECTIVE FAIL ${p.commit}`)
+    const retained = JSON.parse(readFileSync(join(output, `${job.key}.json`), 'utf8'))
+    expect(retained.results).toEqual(results)
+    expect(retained.results.map((row: matrix.MatrixResult) => row.exit)).toEqual([1, 0, 0, 0, 0, 0, 0, 0, 0])
+    const report = readFileSync(join(output, 'report.md'), 'utf8')
+    expect(report).toContain(`- ${job.key}: FAIL`)
+    expect(report).toContain('REAL-AGENT-VERDICT SELECTIVE FAIL (9 Claude + 0 Codex invocations)')
+    assertNoLeak({ verdict, report, retained })
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
   test.each(['changed burst', 'dropped burst', 'added burst', 'changed heavy', 'dropped heavy', 'added heavy', 'changed version only'])('resume refuses %s selection before any scheduler call', async kind => {
     const f = await driverFixture(enableSelectedHeavy)
     const burst = { scripts: burstNames(f.p, [44]) }
@@ -1917,6 +2029,13 @@ describe('per-script selection regression', () => {
     saveJson(join(beforeDir, 'commands.json'), jobs.map(j => previousScheduler.submitArgs(f.root, s, j, BURST_HOSTS[0])))
     saveJson(join(afterDir, 'commands.json'), jobs.map(j => submitArgs(f.root, s, j, BURST_HOSTS[0])))
     expect(readFileSync(join(afterDir, 'commands.json'))).toEqual(readFileSync(join(beforeDir, 'commands.json')))
+    for (const job of jobs) {
+      const args = submitArgs(f.root, s, job, BURST_HOSTS[0])
+      expect(args).not.toContain('--keep-going')
+      const deadlines = args.filter(arg => arg.startsWith('SCHED_DEADLINE_S='))
+      // Lanes already have their own deadline; full heavy jobs gain no reserve.
+      expect(deadlines).toEqual(job.matrix ? [] : [`SCHED_DEADLINE_S=${job.deadlineSeconds}`])
+    }
     for (const parts of [['bursts'], ['heavy'], ['bursts', 'heavy']] as Plan['parts'][]) {
       const p = { ...current, parts }
       expect(selectJobs(p)).toEqual(jobs.filter(j => parts.includes(j.part)))

@@ -17,7 +17,19 @@ case "$kind" in
     *) setup_fail 'scheduler accepts Claude heavy only' ;;
 esac
 rc=0
-bash "$script" "$@" || rc=$?
+# BEGIN SELECTED_HEAVY_DEADLINE
+if [[ -n "${SCHED_DEADLINE_S:-}" ]]; then
+    if [[ "$SCHED_DEADLINE_S" =~ ^[1-9][0-9]*$ ]]; then
+        # Kill the whole runner group immediately; leave the entry alive to collect.
+        timeout --signal=KILL "${SCHED_DEADLINE_S}s" bash "$script" "$@" || rc=$?
+    else
+        printf 'SCHED-LANES FAIL: setup: invalid heavy deadline\n'
+        rc=2
+    fi
+else
+    bash "$script" "$@" || rc=$?
+fi
+# END SELECTED_HEAVY_DEADLINE
 collect_evidence || rc=1
 if (( rc == 0 )); then printf 'SCHED-LANES-HEAVY PASS\n'
 else printf 'SCHED-LANES-HEAVY FAIL\n'; fi

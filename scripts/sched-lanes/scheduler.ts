@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import { selectedJobs, type Job, type Plan } from './plan.ts'
 import { BOT, BURST_HOSTS, BURST_HOST_MUTEX, BURST_ISOLATION, BURST_PARALLEL_LIMIT, CHANNEL, CLAUDE_SECRET, CODEX_HOST, type BurstIsolation } from './settings.ts'
 
+const HEAVY_EVIDENCE_RESERVE_SECONDS = 600
+
 export interface RecordJob { phase: 'submitting' | 'submitted'; id?: string; host: string | null }
 export interface RunState {
   version: 1; canaries: Record<string, string>; plan: Plan; treeHash: string; kitHash: string; packageSha256: string; contexts: Record<string, string>
@@ -71,6 +73,7 @@ export function jobContext(output: string, job: Job): string { return join(outpu
 export function submitArgs(output: string, state: RunState, job: Job, host: string | null): string[] {
   if (job.executor !== 'scheduler') throw new Error('Codex jobs belong on collab1, never the scheduler')
   if (job.memory % 1024 ** 3 !== 0) throw new Error('Unsupported non-GiB committed memory cap')
+  const selectedHeavy = state.plan.selection !== undefined && job.part === 'heavy' && job.matrix !== undefined && /^sel-[1-9][0-9]*$/.test(job.key)
   const args = ['submit', '--context', jobContext(output, job), '--dockerfile', `Dockerfile.${job.key}`, '--name', jobName(state.plan, job),
     '--channel', CHANNEL, '--notify', 'all', '--bot', BOT, '--network', job.network, '--cgroups', job.cgroups,
     '--cpus', String(job.cpus), '--memory', `${job.memory / 1024 ** 3}g`, '--disk', '20g', '--out-max', '1g',
@@ -93,7 +96,12 @@ export function submitArgs(output: string, state: RunState, job: Job, host: stri
     for (const [key, value] of Object.entries({ CI_ANTHROPIC_BASE_URL: state.plan.baseUrl, CI_ANTHROPIC_MODEL: state.plan.model, CI_ANTHROPIC_AI_MODEL: state.plan.aiModel })) args.push('--env', `${key}=${value}`)
     if (job.matrix!.runtimeLatest) args.push('--env', `SCHED_RUNTIME_LATEST=${state.plan.latest}`)
   }
-  if (job.matrix) args.push('--', 'claude', job.matrix.version, job.matrix.runtimeLatest ? '1' : '0', ...job.matrix.invocations.map(i => `${i.script}:${i.trial}:${i.model}`))
+  if (selectedHeavy) {
+    const deadlineSeconds = job.deadlineSeconds - HEAVY_EVIDENCE_RESERVE_SECONDS
+    if (!Number.isSafeInteger(deadlineSeconds) || deadlineSeconds <= 0) throw new Error('Invalid committed shard limit')
+    args.push('--env', `SCHED_DEADLINE_S=${deadlineSeconds}`)
+  }
+  if (job.matrix) args.push('--', 'claude', job.matrix.version, job.matrix.runtimeLatest ? '1' : '0', ...(selectedHeavy ? ['--keep-going'] : []), ...job.matrix.invocations.map(i => `${i.script}:${i.trial}:${i.model}`))
   else args.push('--env', `SCHED_DEADLINE_S=${job.deadlineSeconds}`, '--', ...job.scripts)
   return args
 }

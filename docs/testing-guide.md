@@ -16,6 +16,14 @@ floor, archived disk closure, derived count reports, fixed planning-refusal
 reasons, fake scheduler and SSH/SCP adapters, submit-once host lanes, strict failure merge and retained evidence. No unit
 test calls the real scheduler, SSH, Docker or model network.
 
+Pin selected-heavy `--keep-going` placement and the 600-second collection
+reserve in submission and dry-run commands, archived-runner support refusal
+before submission, retention of all nine result rows when one fails, and
+unchanged full-run plan, context and command bytes. Use
+`tests/sched-lanes-heavy-entry.test.ts` for fake-runner deadline and
+same-group child termination, evidence collection and `SCHED-LANES-HEAVY FAIL`, plus
+in-time failure and unchanged no-deadline behavior.
+
 ## Framework
 
 - Bun Test (`bun:test`) — `describe`, `test`, `expect`, `beforeEach`

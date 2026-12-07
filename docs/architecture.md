@@ -5200,6 +5200,16 @@ changed selectors, and merge reports unselected work as `not selected` while
 refusing its evidence. Selected success and dry preparation remain SELECTIVE
 with exit 3, including with an overlay; see [per-script selection](../docker/README.md#per-script-selection).
 
+For selected-heavy jobs, `plan.ts` requires the archived runner's exact
+keep-going support line once. `scheduler.ts` adds `--keep-going` after the
+latest flag and sets `SCHED_DEADLINE_S` to the job deadline minus 600 seconds,
+retaining the scheduler timeout.
+
+The selected-heavy `entry-heavy.sh` kills
+the runner's process group at that deadline, then attempts evidence collection
+and reports `SCHED-LANES-HEAVY FAIL`. `context.ts` stages this deadline-aware entry only
+in selected-heavy contexts; full-run and lane context bytes remain unchanged.
+
 Burst files retain the reference runner's shard layout. `integrity.ts`
 applies the archived runner's retained-file and coverage checks against
 persisted expectations, including one dependency set and canary isolation

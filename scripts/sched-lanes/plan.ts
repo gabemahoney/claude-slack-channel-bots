@@ -57,6 +57,7 @@ const HEAVY_COMMON = [
 const HEAVY_AI = [11, 12, 15, 20, 23, 91, 106].flatMap(ac => [1, 2, 3].map(t => `real-agent/test-${100 + ac}-fmk-real-ai-ac${ac}.sh:${t}:opus`))
 const HEAVY_CODEX = [11, 12, 15, 20, 106].flatMap(ac => [1, 2, 3].map(t => `real-agent/test-${100 + ac}-fmk-real-codex-ai-ac${ac}.sh:${t}:default`))
 const LATENCY = 'test-103-fmk-real-latency100.sh'
+const HEAVY_KEEP_GOING_REFUSAL = 'Commit lacks heavy keep-going support'
 const HEAVY_REFUSALS = {
   constants: 'Heavy inventory constants drift',
   floor: 'Heavy reviewed inventory floor missing',
@@ -67,6 +68,7 @@ const HEAVY_REFUSALS = {
 } as const
 const PLANNING_REFUSALS = [
   ...Object.values(HEAVY_REFUSALS),
+  HEAVY_KEEP_GOING_REFUSAL,
   'COMMIT must be a full 40-hex SHA', 'Missing positive duration estimate', 'Invalid committed shard limit', 'Timeout exceeds scheduler limit',
   'Lane 2b coverage drift: expected exactly 18 scripts (41,44,45,48,51–64)', 'Lane 2b executor partition drift',
   'Lane overlap', 'Lane job must run test-1 and exactly one script', 'Duplicate or missing planned job',
@@ -198,9 +200,18 @@ export function assertSelection(plan: Plan, modules: Modules): void {
   const keys = [...plan.jobs, ...(plan.selectedHeavyJobs ?? [])].map(job => job.key)
   if (new Set(keys).size !== keys.length) throw new Error('Duplicate selected job key')
 }
+function assertHeavyKeepGoing(tree: string): void {
+  const runner = join(tree, 'docker', 'real-agent-job.sh')
+  try {
+    if (!lstatSync(tree).isDirectory() || !lstatSync(join(tree, 'docker')).isDirectory() || !lstatSync(runner).isFile()) throw new Error(HEAVY_KEEP_GOING_REFUSAL)
+    const support = 'if [[ "${1:-}" == --keep-going ]]; then keep_going=1; shift; fi'
+    if (readFileSync(runner, 'utf8').split('\n').filter(line => line === support).length !== 1) throw new Error(HEAVY_KEEP_GOING_REFUSAL)
+  } catch { throw new Error(HEAVY_KEEP_GOING_REFUSAL) }
+}
 function applySelection(tree: string, plan: Plan, modules: Modules, request: ScriptSelection): void {
   plan.selection = normalizedSelection(plan, request, modules.matrix.HEAVY_SCRIPTS)!
   if (plan.selection.heavyScripts) {
+    assertHeavyKeepGoing(tree)
     const select = modules.matrix.selectedClaudePlan as (versions: string[], gates: string[], names: readonly string[], aiOnly: boolean, criteria: undefined, scripts: string[]) => Matrix.MatrixJob[]
     const matrices = select(plan.selection.claudeVersions!, modules.matrix.discoverGateScripts(readdirSync(join(tree, 'tests/integration'))), readdirSync(join(tree, 'tests/real-agent')), false, undefined, plan.selection.heavyScripts)
     // Old planners ignore argument six; their extra gates/AI invocations fail this check.

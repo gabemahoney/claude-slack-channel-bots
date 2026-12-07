@@ -206,7 +206,14 @@ export function prepareContexts(tree: string, output: string, plan: Plan): Recor
     writeFileSync(join(ctx, 'docker/entrypoint.sh'), pidBoundEntrypoint(readFileSync(join(tree, 'docker/entrypoint.sh'), 'utf8')))
     copyFileSync(join(pack, packed[0]!.filename), join(ctx, 'package.tgz'))
     for (const file of ['common.sh', 'entry-lane.sh', 'lane-report.sh', 'entry-heavy.sh']) {
-      copyFileSync(join(import.meta.dir, 'template', file), join(kit, file)); chmodSync(join(kit, file), 0o755)
+      const source = join(import.meta.dir, 'template', file), target = join(kit, file)
+      if (file === 'entry-heavy.sh') {
+        const entry = readFileSync(source, 'utf8')
+        const selectedHeavy = image === 'heavy' && plan.selection !== undefined && selectedJobs(plan).some(job => job.part === 'heavy' && job.matrix)
+        // Keep full-run and lane contexts byte-identical to the original kit.
+        writeFileSync(target, selectedHeavy ? entry : once(entry, /^# BEGIN SELECTED_HEAVY_DEADLINE\n[\s\S]*?^# END SELECTED_HEAVY_DEADLINE\n/m, 'bash "$script" "$@" || rc=$?\n'))
+      } else copyFileSync(source, target)
+      chmodSync(target, 0o755)
     }
     if (plan.candidate) stageCandidate(tree, ctx, plan.candidate, image === 'heavy')
     const heavy = image === 'heavy' ? readFileSync(join(tree, 'docker/Dockerfile.real-agent'), 'utf8') : null

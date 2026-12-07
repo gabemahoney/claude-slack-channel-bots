@@ -3137,6 +3137,17 @@ exact Claude versions present in its full planned inventory, including the
 resolved runtime-latest value. The literal `latest`, unknown versions,
 paths, and gate/AI/Codex scripts outside `HEAVY_SCRIPTS` are refused.
 
+Heavy selection also requires the archived `docker/real-agent-job.sh` to
+contain this exact support line once:
+
+```bash
+if [[ "${1:-}" == --keep-going ]]; then keep_going=1; shift; fi
+```
+
+Missing or unreadable files, symlinks, and missing or duplicate exact support
+lines refuse planning with `Commit lacks heavy keep-going support` before
+submission. Full runs and burst-only selections do not require this check.
+
 The archived `selectedClaudePlan` must support its `heavyScripts` argument
 and return exactly three `default` trials per requested script and version.
 A matrix that ignores that argument is refused, including main's current
@@ -3154,9 +3165,23 @@ the full inventory, in canonical version order.
 
 Selected bursts keep their full job keys, test-1 prerequisites and identical
 full-run submission arguments. Selected-heavy jobs inherit their full
-counterpart's execution arguments, caps, timeout and image family, with
-only the selected matrix payload and job key changed; all burst concurrency,
-isolation and placement checks remain unchanged.
+counterpart's caps, scheduler timeout and image family, with a selected
+matrix payload and separate job key. Their runner arguments add
+`--keep-going` immediately after the latest flag:
+`-- claude <version> <0|1> --keep-going <specs...>`, so a failed trial does
+not stop the remaining trials from running and reporting.
+
+Selected-heavy submissions also set
+`SCHED_DEADLINE_S=<job.deadlineSeconds - 600>` (currently 10,200 seconds
+within the three-hour scheduler timeout). At that deadline, `entry-heavy.sh`
+kills the runner's process group, then attempts evidence collection and
+prints `SCHED-LANES-HEAVY FAIL`.
+
+The 600-second reserve gives collection time before the scheduler timeout;
+the collector retains completed-trial evidence and interrupted-trial partial
+files, and missing results still fail. Full-run plans,
+contexts and submission commands, plus burst concurrency, isolation and
+placement checks, remain unchanged.
 
 Burst and heavy selectors may be combined. With explicit selectors,
 `--parts` filters only that selected set, and an empty effective selection
@@ -3178,6 +3203,13 @@ resolve to the same canonical selection are accepted.
 `merge DIR` refuses all three selector options and reads the selection from
 `jobs.json`. It rechecks the full inventory and selected job contents,
 then validates only the selected jobs' retained evidence.
+
+Use a fresh output directory to start a keep-going run with this kit;
+submission-capable resume refuses a changed kit. Completed runs from an
+earlier kit can still be explicitly merged under the integrity checks below,
+provided their archived runner passes the support check when heavy scripts
+were selected. Merge never reruns trials or supplies evidence missing from
+an earlier fail-fast run.
 
 Unselected jobs and parts are reported as `not selected`; evidence for an
 unselected job fails. Script selection never includes collab1: do not run
@@ -3250,7 +3282,8 @@ the selected script from `tests/ci-durations.tsv`. The scheduler timeout is
 `ceil((deadline_seconds + 600) / 60)` minutes, placing at least ten minutes
 for shutdown and evidence collection outside the full runner allowance.
 Heavy jobs retain the archived matrix's per-container timeout, currently
-three hours; the kit does not shorten it.
+three hours. Selected-heavy jobs stop their runner 600 seconds earlier for
+evidence collection, as described under [Per-script selection](#per-script-selection).
 Scheduler queue wait does not consume `--timeout`, which is the run timeout.
 
 Every image uses tini, disables core dumps and creates the performance lock.
