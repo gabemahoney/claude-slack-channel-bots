@@ -1388,13 +1388,22 @@ receipt, exact model-identity, completed-native-answer, isolation and deadline
 check in both phases. Each invocation uses separate phase state/expectations
 and native conversations, proving the same nonempty Conversation on every
 resumed case via actual production Launch argv, typed delivery and `not_covered`.
+
 A fresh native Launch may report a null transcript path while already proving
 its own session/delivery/coverage. Resume preparation records that identity,
 sends the existing unlabelled seed once and polls fresh AD rows for the same
-session's transcript plus completed native seed turn. It saves the completed
+session's transcript plus completed native seed turn.
+
+It saves the completed
 snapshot/observation boundary before teardown and forced resume. Actual resume
 requires the same nonempty session/transcript and one explicit resume Launch;
-a fresh fallback fails. There is no extra workload item, settle sleep or resend.
+a fresh fallback fails. `assertDeliveryResume` permits at most one preceding
+refused plain-spawn startup probe with the expected template/delivery, no reuse
+flag and an own-key `ErrInstanceIdCollision` server-log line whose whole
+millisecond lies inside the ordered probe-to-resume window.
+
+There is no extra
+workload item, settle sleep or resend.
 One final accounting/result record includes both phases and setup.
 
 Test 101 requires `busy_send`/`covered` and same-session resume, then exact native
@@ -1403,6 +1412,10 @@ caller/request/send mode for originals 2 and 8. Its accepted-but-incomplete
 recovery item gets no rescue DM. It captures the fresh covered-answer row after
 the first genuine workload completes, separately from the initial Launch
 observation, and requires that answer row's native transcript path.
+
+`covered-answer` takes candidate wakes through `receiptTakes`, with exact fixed
+text and durable AD receipt binding; the later completed assistant answer is
+still read from raw native records.
 Test 102's typed first-launch oracle is separate.
 These scripts specify pending RC proof, not passing results.
 
@@ -1709,6 +1722,16 @@ Test 101 pre-allows `Bash(sleep *)` and the Slack reply tool, and sets exact
 both deliberate permission prompts observable even when native Claude
 automatically allows benign commands.
 
+Both sleep DMs (`sleep 20` and
+`sleep 20 20 20`) explicitly require the foreground with no `run_in_background`;
+the persona says "Never use run_in_background." A matching own, non-sidechain
+background Bash use makes `active-tool` exit 2 with "agent ran the requested
+sleep in the background", even after its tool result or later final text.
+
+The `busy_active_tool` wrapper fails immediately on that status in both waits and
+the at-kill check; ordinary assertion rejections remain exit 1 and receipt
+audits pending remain exit 75.
+
 After the busy message, Test 101 polls its native evidence predicate
 for at most 180 seconds. AD waiting can precede the durable terminal
 record; a late record may satisfy the predicate within that bound. On timeout,
@@ -1747,10 +1770,10 @@ still-open subagent probe with its recorded second passed (polled for at most
 subagent probe, `proven_gone_how` `turn_end` with a time, no `unproven_since`,
 and a waiting row with an empty `unproven_requests`. Message six must then be
 delivered with no `delivery-stuck` line. The kill must still find queued work:
-message seven asks for the pre-allowed `sleep 20 20 20` (one 60 s call; native
+message seven asks for the pre-allowed foreground `sleep 20 20 20` (one 60 s call; native
 Claude blocks a lone foreground `sleep` of 25 s or more), and once
 `active-tool` sees it running, message eight is sent and accepted. Just before the kill,
-`active-tool` runs once more and item eight must still be open; these are
+`busy_active_tool` runs `active-tool` once more and item eight must still be open; these are
 setup snapshots. The proof comes after `real_kill_and_reconcile`: with the
 agent killed and the server stopped, nothing can complete item eight, and
 `case_assert open 8` must pass, so a completion before the kill fails the run.

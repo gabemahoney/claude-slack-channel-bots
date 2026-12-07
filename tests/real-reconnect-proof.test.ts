@@ -423,6 +423,65 @@ describe('Agent Delivery lifecycle and scenario controls', () => {
     expect(() => assertDeliveryResume({ ...before, jsonl_path: null }, { ...current, jsonl_path: null }, [resume], 'own', delivery, names)).toThrow('native conversation')
   })
 
+  const collisionRoute = () => {
+    const base=Date.parse('2026-12-07T18:00:00.000Z'), instance='cscb_busy'
+    const current={...row('busy_send'),instance_id:instance}
+    const own=(verb:string,at:number)=>({...call(verb,'busy_send',at),words:call(verb,'busy_send',at).words.map(w=>w==='own'?instance:w)})
+    const fresh=own('spawn',base+1),probe=own('spawn',base+20.25),resume=own('resume',base+24.75)
+    const get={at:base+22,words:['get','--instance-id',instance]}
+    const line=(at=base+21,key='busy')=>`[${new Date(at).toISOString()}] [slack] spawnForPersona: ErrInstanceIdCollision for "Busy Bot" (key=${key}) — fetching current state\n`
+    return {base,instance,current,before:{...current,fixture_observed_at_ms:base+10},fresh,probe,resume,get,
+      calls:[fresh,probe,get,resume],line,log:line()}
+  }
+  test('AU1-2 normal startup collision probe followed by one same-conversation resume passes',()=>{
+    const h=collisionRoute()
+    expect(assertDeliveryResume(h.before,h.current,h.calls,h.instance,'busy_send',names,h.log)).toBe(h.resume)
+  })
+  test.each([
+    'no collision evidence','foreign collision key','prefix-sharing collision key','collision before probe','collision after resume',
+    'collision overlaps probe millisecond','collision overlaps resume millisecond','invalid collision timestamp',
+    'reuse flag','reuse equals flag','reuse false flag','wrong probe template','wrong probe delivery','two plain spawns',
+    'spawn after resume','two resumes','changed session','changed path','stale boundary',
+  ])('AU1-2 rejects %s',mode=>{
+    const h=collisionRoute()
+    if(mode==='no collision evidence') h.log=''
+    if(mode==='foreign collision key') h.log=h.line(undefined,'other')
+    if(mode==='prefix-sharing collision key') h.log=h.line(undefined,'busy_other')
+    if(mode==='collision before probe') h.log=h.line(h.base+19)
+    if(mode==='collision after resume') h.log=h.line(h.base+25)
+    if(mode==='collision overlaps probe millisecond') h.log=h.line(h.base+20)
+    if(mode==='collision overlaps resume millisecond') h.log=h.line(h.base+24)
+    if(mode==='invalid collision timestamp') h.log=h.log.replace('2026-12-07T18:00:00.021Z','not-an-iso-time')
+    if(mode==='reuse flag') h.probe.words.push('--reuse-finished')
+    if(mode==='reuse equals flag') h.probe.words.push('--reuse-finished=true')
+    if(mode==='reuse false flag') h.probe.words.push('--reuse-finished=false')
+    if(mode==='wrong probe template') h.probe.words[h.probe.words.indexOf('--template')+1]='foreign-template'
+    if(mode==='wrong probe delivery') h.probe.words[h.probe.words.indexOf('--delivery')+1]='typed'
+    if(mode==='two plain spawns') h.calls.splice(2,0,{...h.probe,at:h.base+20.5})
+    if(mode==='spawn after resume') {h.probe.at=h.base+26;h.calls=[h.fresh,h.get,h.resume,h.probe]}
+    if(mode==='two resumes') h.calls.push({...h.resume,at:h.base+26})
+    if(mode==='changed session') h.current.session_id='new-session'
+    if(mode==='changed path') h.current.jsonl_path='/scratch/foreign.jsonl'
+    if(mode==='stale boundary') h.before.fixture_observed_at_ms=h.base
+    expect(()=>assertDeliveryResume(h.before,h.current,h.calls,h.instance,'busy_send',names,h.log)).toThrow()
+  })
+  test('AU1-2 delivery-resume CLI passes its own server log into the collision proof',async()=>{
+    const root=mkdtempSync(join(tmpdir(),'resume-collision-cli-')),h=collisionRoute()
+    const before=join(root,'before.json'),after=join(root,'after.json'),shim=join(root,'shim.log'),log=join(root,'server.log')
+    h.current.jsonl_path=join(root,'native-session.jsonl');h.before.jsonl_path=h.current.jsonl_path
+    writeFileSync(h.current.jsonl_path,'')
+    writeFileSync(before,JSON.stringify(h.before));writeFileSync(after,JSON.stringify(h.current))
+    writeFileSync(shim,h.calls.map((c,i)=>`call\t${(c.at/1000).toFixed(6)}\t${i+1}\t1\tbun\t${c.words.join(' ')}`).join('\n')+'\n')
+    const run=()=>runFixture('fixtures/real-case-assertions.ts',['delivery-resume',root,'busy',shim,root,before,after,'busy_send'])
+    try {
+      writeFileSync(log,h.log)
+      expect(await run()).toMatchObject({code:0,err:[]})
+      writeFileSync(log,h.line(undefined,'foreign'))
+      const rejected=await run()
+      expect(rejected.code).toBe(1);expect(rejected.err.join('\n')).toContain('spawn probe lacks bound collision evidence')
+    } finally {rmSync(root,{recursive:true,force:true})}
+  })
+
   const realScenario = readFileSync(join(import.meta.dir, 'integration/lib/real-scenario.sh'), 'utf8')
   const assertionsSource = readFileSync(join(import.meta.dir, 'integration/fixtures/real-case-assertions.ts'), 'utf8')
   const launchBranch = assertionsSource.indexOf("} else if(command==='delivery-launch'")
@@ -438,6 +497,7 @@ describe('Agent Delivery lifecycle and scenario controls', () => {
     const root = mkdtempSync(join(process.env.HOME!, 'resume-seed-control-'))
     const initial = { ...row('busy_send'), instance_id: 'cscb_seed', jsonl_path: null }
     const current = { ...initial, jsonl_path: join(root, 'native.jsonl') }
+    mkdirSync(join(root,'state'));writeFileSync(join(root,'state/server.log'),'')
     const seed = 'Return {"status":"ready"} and finish this setup turn.'
     const user = { path: current.jsonl_path, offset: 1, at: 1, kind: 'user', value: { type: 'user', sessionId: initial.session_id, message: { content: seed } } }
     const answer = { path: current.jsonl_path, offset: 2, at: 2, kind: 'assistant', value: { type: 'assistant', sessionId: initial.session_id,
@@ -453,7 +513,7 @@ import { join, resolve } from 'node:path'
 import { assertDeliveryLaunch, assertDeliveryResume, assertCompletedResumeSeed } from ${JSON.stringify(join(import.meta.dir, 'integration/fixtures/real-case-assertions.ts'))}
 import { AGENT_DELIVERY_TEMPLATE_NAMES as names } from ${JSON.stringify(join(import.meta.dir, '../src/agent-director-client.ts'))}
 import { shimCommand } from ${JSON.stringify(join(import.meta.dir, 'integration/fixtures/transcript-receipts.ts'))}
-const [command,, key,,, arg='', arg2='', arg3=''] = process.argv.slice(3)
+const [command,state,key,,, arg='', arg2='', arg3=''] = process.argv.slice(3)
 function check(value:unknown, reason:string): asserts value { if(!value) throw Error(reason) }
 const calls = () => [{at:Date.now(),words:[command==='delivery-launch'?'spawn':'resume','--instance-id','cscb_'+key,'--delivery',command==='delivery-launch'?arg2:arg3,...(command==='delivery-launch'?['--template',names[arg2 as keyof typeof names]]:[])]}]
 const entries = async () => JSON.parse(readFileSync(${JSON.stringify(join(root, 'entries.json'))},'utf8'))

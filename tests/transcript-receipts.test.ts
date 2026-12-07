@@ -15,6 +15,7 @@ import { COVERED_DELIVERY_RETRY_MS, buildCoveredDeliveryBlockedNotice } from '..
 import { formatPersonaNotice } from '../src/persona-notifier.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import { CLAUDE_COVERED_FORM_A_FIXTURE_VERSION, CLAUDE_COVERED_FORM_B_VERSION, CLAUDE_COVERED_UNEXAMINED_VERSION } from './fixtures/claude-covered-versions.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
 import { acceptedRecord, deliveredRecord, fixedRecord, injectedInput, sentRecord, slackInput } from './test-helpers/delivery-queue.ts'
@@ -23,8 +24,9 @@ import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
 import { cannedDeliveryFacts } from './test-helpers/ad-results.ts'
 import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { promptEntry } from './test-helpers/working-row-panes.ts'
-import { auditReceipts, deliveryFailureEvidence, jsonLines, readTranscripts, receiptJournal, receiptProgress, threadLatency, threadSampleIntervals, THREAD_N2_MIN_SAMPLES, THREAD_N2_TYPING_MS, THREAD_N2_DELIVERY_MS, workloadItem, workloadItems, type ShimSend, type ThreadLatencyOptions } from './integration/fixtures/transcript-receipts.ts'
+import { auditReceipts, deliveryFailureEvidence, durableCoveredReceipt, jsonLines, readTranscripts, readShimLog, receiptJournal, receiptProgress, receiptTakes, shimWords, shimCommand, threadLatency, threadSampleIntervals, THREAD_N2_MIN_SAMPLES, THREAD_N2_TYPING_MS, THREAD_N2_DELIVERY_MS, workloadItem, workloadItems, type ShimSend, type ThreadLatencyOptions } from './integration/fixtures/transcript-receipts.ts'
 import { ADMISSION_ROW_MAX_REQUESTS, checkAc76Admission, connectionVersion, projectAdmissionRow, type AdmissionAdapters, type AdmissionOptions } from './integration/fixtures/ac76-admission.ts'
+import { callArgument } from './integration/fixtures/real-case-assertions.ts'
 import { runFixture, runRealSlice, runTest33Slice, SITE_SLICES, type RealSlice, type Site, type Test33Leg, type Test33Result } from './test-helpers/test33-receipt-boundary.ts'
 
 const coveredProofContracts = { refusalRetryMs: NOT_NOW_RETRY_MS,
@@ -510,6 +512,127 @@ async function coveredReceiptFixture(count = 2, batched = false, input = (i: num
   save()
   return { ...h, rows, takes, original, save }
 }
+
+// Test 101's covered answer uses the actual oracle branch, not a copied
+// predicate. Malformed controls isolate its verdict after the separate receipt
+// audit; the passing fixture also traverses that audit through the complete CLI.
+const coveredAnswerSource = readFileSync(join(import.meta.dir, 'integration/fixtures/real-case-assertions.ts'), 'utf8')
+const coveredAnswerStart = coveredAnswerSource.indexOf("  } else if(command==='covered-answer') {")
+const coveredAnswerEnd = coveredAnswerSource.indexOf("  } else if(command==='same-conversation-resume')", coveredAnswerStart)
+if (coveredAnswerStart < 0 || coveredAnswerEnd <= coveredAnswerStart) throw new Error('covered-answer branch missing')
+const coveredAnswerBody = coveredAnswerSource.slice(coveredAnswerStart, coveredAnswerEnd).replace(/^  } else /, '') + '}'
+const runCoveredAnswerBranch = new Function('h', 'helpers', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
+  const { existsSync, readFileSync, durableCoveredReceipt, receiptTakes, workloadItem, shimCommand, callArgument } = helpers
+  const command='covered-answer', key='alpha', arg='1', arg2=h.rowPath
+  const check=(value,reason)=>{if(!value)throw new Error(reason)}
+  const cumulativeJournal=()=>h.rows, entries=async()=>h.entries(), calls=()=>h.calls()
+  const blocks=e=>e.value?.type==='assistant'&&Array.isArray(e.value.message?.content)?e.value.message.content:[]
+  const confirmReceipts=async()=>{}, console={log(){}}
+  return (async()=>{${coveredAnswerBody}})()
+`))
+async function coveredAnswerFixture(batched = false) {
+  const h = await coveredReceiptFixture(batched ? 2 : 1, batched)
+  // Put a genuine record before the wake, so preserving the wake's own byte
+  // offset is observable rather than a vacuous comparison of zero offsets.
+  h.takes.unshift({ type:'system', uuid:'prefix', sessionId:'session', timestamp:new Date(900).toISOString(), subtype:'init' })
+  h.takes.push({ type:'assistant', uuid:'answer', sessionId:'session', timestamp:new Date(1100).toISOString(),
+    message:{ role:'assistant', content:[{type:'text',text:'OK'}], stop_reason:'end_turn' } })
+  h.save()
+  const rowPath=join(h.options.stateDir,'covered-row.json')
+  const row={instance_id:'cscb_alpha',busy_send:'covered',session_id:'session',jsonl_path:h.transcript}
+  writeFileSync(rowPath,JSON.stringify(row))
+  return { ...h, rowPath, row, calls:()=>readShimLog(h.shimLog).split('\n').filter(l=>l.startsWith('call\t')).map(l=>{
+    const f=l.split('\t');return {at:Number(f[1])*1000,words:shimWords(f[5]!)}
+  }) }
+}
+const coveredAnswerHelpers = { existsSync, readFileSync, durableCoveredReceipt, receiptTakes, workloadItem, shimCommand, callArgument }
+
+test('covered-answer accepts an AD wake and later native answer through the complete CLI', async()=>{
+  const h=await coveredAnswerFixture()
+  expect(h.audit()).toMatchObject({items:1,duplicates:0})
+  const raw=h.entries(),wake=raw.find(e=>e.value.uuid==='take-1')!,take=receiptTakes(raw).find(e=>e.kind==='covered-take-in')!
+  expect(wake.kind).toBe('other')
+  expect(take.offset).toBe(wake.offset);expect(take.offset).toBeGreaterThan(0)
+  expect(take.value).toBe(wake.value)
+  const r=await runFixture('fixtures/real-case-assertions.ts',['covered-answer',h.options.stateDir,'alpha',h.shimLog,h.options.stateDir,'1',h.rowPath])
+  expect(r).toEqual({code:0,err:[],out:['recorded: covered native completed answer '+JSON.stringify({ordinal:1,session_id:'session'})]})
+  await runCoveredAnswerBranch(h,coveredAnswerHelpers)
+})
+
+test('AU1-1 covered-answer accepts the target in batch wake slot 2 through the complete CLI',async()=>{
+  const h=await coveredAnswerFixture(true)
+  expect(h.audit()).toMatchObject({items:2,duplicates:0})
+  const takes=receiptTakes(h.entries()),fixed=h.rows.filter(r=>r.kind==='fixed')
+  expect(takes).toHaveLength(2)
+  expect(takes.map(e=>e.text)).toEqual(fixed.map(r=>r.parts[0]))
+  expect(takes[0]!.offset).toBe(takes[1]!.offset)
+  const r=await runFixture('fixtures/real-case-assertions.ts',['covered-answer',h.options.stateDir,'alpha',h.shimLog,h.options.stateDir,'2',h.rowPath])
+  expect(r).toEqual({code:0,err:[],out:['recorded: covered native completed answer '+JSON.stringify({ordinal:2,session_id:'session'})]})
+})
+
+const coveredTakeFailure='covered answer lacks bound native take-in and AD delivery receipt'
+const coveredCallFailure='covered answer has no identity-bound Busy Send call'
+const coveredAnswerFailure='covered native answer not complete'
+test.each([
+  ['wrong text',coveredTakeFailure],['inexact text',coveredTakeFailure],['foreign path',coveredTakeFailure],['foreign session',coveredTakeFailure],
+  ['no AD receipt',coveredTakeFailure],['duplicate wake',coveredTakeFailure],['wrong caller',coveredCallFailure],['wrong request',coveredCallFailure],
+  ['no later end_turn text',coveredAnswerFailure],['nonterminal tool_use answer',coveredAnswerFailure],['null stop reason answer',coveredAnswerFailure],
+  ['sidechain answer',coveredAnswerFailure],['API error answer',coveredAnswerFailure],
+  ['no delivered row','covered answer has no unique durable completion'],['duplicate delivered row','covered answer has no unique durable completion'],
+  ['legacy typed take-in',coveredTakeFailure],['malformed wake',coveredTakeFailure],['foreign wake origin',coveredTakeFailure],['foreign wake session',coveredTakeFailure],
+])('covered-answer rejects %s with its own unchanged message',async(mode,reason)=>{
+  const h=await coveredAnswerFixture()
+  expect(h.audit()).toMatchObject({items:1,duplicates:0})
+  const wake=h.takes.find(e=>e.uuid==='take-1')!,answer=h.takes.find(e=>e.uuid==='answer')!,delivered=h.rows.find(r=>r.kind==='delivered')!
+  if(mode==='wrong text') wake.message.content=wake.message.content.replace(h.rows.find(r=>r.kind==='fixed')!.parts[0],'wrong text')
+  if(mode==='inexact text') wake.message.content=wake.message.content.replace(wakeSuffix,' '+wakeSuffix)
+  if(mode==='foreign path') {h.row.jsonl_path=join(h.options.stateDir,'foreign.jsonl');writeFileSync(h.row.jsonl_path,'')}
+  if(mode==='foreign session') h.row.session_id='foreign'
+  if(mode==='no AD receipt') delivered.receipt.path=h.transcript
+  if(mode==='duplicate wake') h.takes.splice(2,0,{...wake,uuid:'duplicate-wake'})
+  if(mode==='wrong caller'||mode==='wrong request') writeFileSync(h.shimLog,readFileSync(h.shimLog,'utf8').replace(
+    mode==='wrong caller'?'--caller-uuid caller':'--delivery-request-id delivery-1',mode==='wrong caller'?'--caller-uuid foreign':'--delivery-request-id foreign'))
+  if(mode==='no later end_turn text') answer.message.content=[]
+  const nonterminal=mode==='nonterminal tool_use answer'||mode==='null stop reason answer'
+  if(nonterminal) {
+    answer.message.stop_reason=mode==='nonterminal tool_use answer'?'tool_use':null
+    expect(answer.message.content).toEqual([{type:'text',text:'OK'}])
+  }
+  if(mode==='sidechain answer') answer.isSidechain=true
+  if(mode==='API error answer') answer.isApiErrorMessage=true
+  if(mode==='no delivered row') h.rows.splice(h.rows.indexOf(delivered),1)
+  if(mode==='duplicate delivered row') h.rows.push({...delivered})
+  if(mode==='legacy typed take-in') {delete wake.origin;wake.message.content=h.rows.find(r=>r.kind==='fixed')!.parts[0]}
+  if(mode==='malformed wake') wake.message.content=wake.message.content.replace('message 1 of 1','message 1 of 2')
+  if(mode==='foreign wake origin') wake.origin={kind:'foreign-notification',producer:'session-task'}
+  if(mode==='foreign wake session') wake.sessionId='foreign-session'
+  h.save();writeFileSync(h.rowPath,JSON.stringify(h.row))
+  if(mode==='legacy typed take-in') expect(h.entries().filter(e=>e.kind==='take-in')).toHaveLength(1)
+  const verdict=runCoveredAnswerBranch(h,coveredAnswerHelpers)
+  if(nonterminal) await expect(verdict).rejects.toMatchObject({message:coveredAnswerFailure})
+  else await expect(verdict).rejects.toThrow(reason)
+})
+
+test('real-case-assertions selfcheck retains exit-1 rejections and background-sleep terminal controls', async()=>{
+  const h=await fixture(false),fixtures=join(import.meta.dir,'integration/fixtures')
+  // Run only the synthetic control CLI. Relocate its image marker and packed
+  // module path into scratch, retaining every assertion and child invocation.
+  const cli=join(h.options.stateDir,'tests/integration/fixtures/real-case-assertions.ts'),marker=join(h.options.stateDir,'ci-image')
+  mkdirSync(dirname(cli),{recursive:true});mkdirSync(join(h.options.stateDir,'tests/fixtures'),{recursive:true})
+  writeFileSync(marker,'')
+  writeFileSync(join(h.options.stateDir,'tests/fixtures/claude-covered-versions.ts'),readFileSync(join(import.meta.dir,'fixtures/claude-covered-versions.ts')))
+  writeFileSync(join(dirname(cli),'transcript-receipts.ts'),readFileSync(join(fixtures,'transcript-receipts.ts'),'utf8').replaceAll("'/etc/cscb-ci-image'",JSON.stringify(marker)))
+  writeFileSync(cli,readFileSync(join(fixtures,'real-case-assertions.ts'),'utf8').replaceAll("'/etc/cscb-ci-image'",JSON.stringify(marker))
+    .replaceAll("'./busy-proof.ts'",JSON.stringify(join(fixtures,'busy-proof.ts'))))
+  const child=runInFakeHome({scriptPath:cli,args:['selfcheck',h.options.stateDir],home:h.options.stateDir,
+    stateDir:h.options.stateDir,env:{CSCB_PKG_DIR:dirname(import.meta.dir)},tools:['bun']})
+  expect(child.observedHomedir).toBe(h.options.stateDir)
+  expect({status:child.status,stderr:child.stderr}).toEqual({status:0,stderr:''})
+  for(const line of ['rejected background named sleep is terminal','passed active named sleep',
+    'passed background different command leaves foreground sleep active','rejected completed sleep precondition',
+    'rejected completed background named sleep is terminal','rejected completed background stays terminal after final text',
+    'passed sidechain background leaves foreground sleep active','passed foreign persona background leaves foreground sleep active']) expect(child.payloadStdout).toContain('recorded: '+line)
+})
 
 // b.cny artifacts/real-wake-rows.md: test-32 heavy2 identity and decoded
 // FileChanged stderr. Version comes from its job/billing header; the old

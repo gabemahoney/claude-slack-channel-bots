@@ -16,6 +16,13 @@ busy_denial_settled() {
     return "${rc}"
 }
 case_assert() { bun "${CASE_ASSERT}" "$1" "${SLACK_STATE_DIR}" "${REAL_KEY}" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${@:2}"; }
+# Exit 2 names a terminal tool choice; stop wait_until on its first sighting.
+busy_active_tool() {
+    local rc=0
+    case_assert active-tool "$@" || rc=$?
+    if [[ "${rc}" -eq 2 ]]; then fail 'agent ran the requested sleep in the background'; fi
+    return "${rc}"
+}
 # Acknowledgements may be replies, edits or reactions. These are not the
 # permission probes; allowing them keeps the scenario independent of that choice.
 real_prepare "${REAL_AGENT_CLAUDE_VERSION:-2.1.296}" 'Bash(sleep *)' \
@@ -31,15 +38,15 @@ settings['permissions']['ask'] = [
 path.write_text(json.dumps(settings))
 print('recorded: busy native permissions ' + json.dumps(settings['permissions']))
 PY
-real_persona busy 'Follow each explicit tool request. When asked for a subagent use Agent, have it ask permission for its requested command, and keep the subagent dialog open after a deny. Only the subagent may run printf subagent-deny-probe. Never run or retry that command yourself, including after a denial or a task completion notification. After the subagent finishes, report its result and end your turn. Otherwise acknowledge OK.' '' busy_send
+real_persona busy 'Follow each explicit tool request. When asked for a subagent use Agent, have it ask permission for its requested command, and keep the subagent dialog open after a deny. Only the subagent may run printf subagent-deny-probe. Never run or retry that command yourself, including after a denial or a task completion notification. After the subagent finishes, report its result and end your turn. Never use run_in_background. Otherwise acknowledge OK.' '' busy_send
 real_write_config '{"test_timer_overrides":{"delivery_stuck_after_ms":3000}}'
 real_start_stub
 start_server --live
 real_wait_launch "${REAL_KEY}"
 real_ad get --instance-id "$(real_instance "${REAL_KEY}")" > "${SCENARIO_ROOT}/busy-fresh-launch.json"
 case_assert delivery-launch "${SCENARIO_ROOT}/busy-fresh-launch.json" busy_send
-real_dm "${REAL_LABEL}" 'Run exactly sleep 20 with Bash now.'
-wait_until 180 'preallowed sleep tool never observed active' case_assert active-tool 'sleep 20' "${SCENARIO_ROOT}/busy-tool.json"
+real_dm "${REAL_LABEL}" 'Run exactly sleep 20 with Bash now, in the foreground (do not set run_in_background).'
+wait_until 180 'preallowed sleep tool never observed active' busy_active_tool 'sleep 20' "${SCENARIO_ROOT}/busy-tool.json"
 real_dm "${REAL_LABEL}" 'message while long sleep is running'
 real_wait_delivery "${REAL_KEY}" 2
 real_wait_idle "${REAL_KEY}"
@@ -98,12 +105,12 @@ case_assert no-stuck "${SCENARIO_ROOT}/deny-click.json" "${SCENARIO_ROOT}/denied
 # is accepted, and leaves no prompt for the resumed session to re-ask. Native
 # Claude blocks a lone foreground sleep of 25 s or more, so GNU sleep sums
 # three 20 s arguments into one 60 s call.
-real_dm "${REAL_LABEL}" 'Run exactly sleep 20 20 20 with Bash now.'
-wait_until 180 'recovery sleep never observed active' case_assert active-tool 'sleep 20 20 20' "${SCENARIO_ROOT}/recovery-tool.json"
+real_dm "${REAL_LABEL}" 'Run exactly sleep 20 20 20 with Bash now, in the foreground (do not set run_in_background).'
+wait_until 180 'recovery sleep never observed active' busy_active_tool 'sleep 20 20 20' "${SCENARIO_ROOT}/recovery-tool.json"
 real_dm "${REAL_LABEL}" 'message held across busy recovery'
 wait_until 180 'recovery-held message not accepted' case_assert accepted 8
 real_ad get --instance-id "$(real_instance "${REAL_KEY}")" | jq '. + {fixture_observed_at_ms:(now*1000)}' > "${SCENARIO_ROOT}/busy-resume-before.json"
-case_assert active-tool 'sleep 20 20 20' "${SCENARIO_ROOT}/recovery-tool-at-kill.json"
+busy_active_tool 'sleep 20 20 20' "${SCENARIO_ROOT}/recovery-tool-at-kill.json"
 case_assert open 8
 echo 'recorded: busy kill/recovery started'
 real_kill_and_reconcile "${REAL_KEY}"

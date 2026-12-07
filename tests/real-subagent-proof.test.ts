@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assertDenialEligible, assertSubagentProvenGone, denyClickToken } from './integration/fixtures/real-case-assertions.ts'
+import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { runFixture } from './test-helpers/test33-receipt-boundary.ts'
 
 const roots: string[] = []
@@ -227,10 +228,10 @@ test('test-101 proves message eight still open after the kill with the server st
   const text = await Bun.file(join(import.meta.dir, 'real-agent/test-101-fmk-real-busy.sh')).text()
   const six = text.indexOf('real_wait_delivery "${REAL_KEY}" 6')
   const at = (needle: string) => { const i = text.indexOf(needle, six); expect(i).toBeGreaterThan(six); return i }
-  const sleep = "case_assert active-tool 'sleep 20 20 20' "
+  const sleep = "busy_active_tool 'sleep 20 20 20' "
   const order = [
     at('case_assert no-stuck'),
-    at("real_dm \"${REAL_LABEL}\" 'Run exactly sleep 20 20 20 with Bash now.'"),
+    at("real_dm \"${REAL_LABEL}\" 'Run exactly sleep 20 20 20 with Bash now, in the foreground (do not set run_in_background).'"),
     at(`wait_until 180 'recovery sleep never observed active' ${sleep}"\${SCENARIO_ROOT}/recovery-tool.json"`),
     at("real_dm \"${REAL_LABEL}\" 'message held across busy recovery'"),
     at('case_assert accepted 8'),
@@ -271,11 +272,38 @@ test('test-101 proves message eight still open after the kill with the server st
   expect(text).not.toContain('permission-probe again')
   // Native Claude blocks a lone foreground `sleep N` with N >= 25: every
   // requested sleep is several arguments or a single one under 25 s.
-  for (const [, args] of text.matchAll(/'Run exactly sleep ([\d ]+) with Bash now\.'/g)) {
+  for (const [, args] of text.matchAll(/'Run exactly sleep ([\d ]+) with Bash now, in the foreground \(do not set run_in_background\)\.'/g)) {
     const seconds = args!.trim().split(/\s+/).map(Number)
     expect(seconds.length > 1 || seconds[0]! < 25).toBe(true)
   }
-  expect([...text.matchAll(/'Run exactly sleep ([\d ]+) with Bash now\.'/g)].map(m => m[1])).toEqual(['20', '20 20 20'])
+  expect([...text.matchAll(/'Run exactly sleep ([\d ]+) with Bash now, in the foreground \(do not set run_in_background\)\.'/g)].map(m => m[1])).toEqual(['20', '20 20 20'])
+})
+
+test.each([0,1,2])('test-101 active-tool wrapper handles exit %s through the actual wait without wall-clock polling',status=>{
+  const root=mkdtempSync(join(tmpdir(),'busy-active-wrapper-'));roots.push(root)
+  const script=readFileSync(join(import.meta.dir,'real-agent/test-101-fmk-real-busy.sh'),'utf8')
+  const wrapper=script.match(/^busy_active_tool\(\) \{[\s\S]*?^\}/m)?.[0]
+  expect(wrapper).toBeDefined()
+  const scenario=readFileSync(join(import.meta.dir,'integration/lib/scenario.sh'),'utf8')
+  const polling=['_scenario_poll_until','_scenario_check_timeout','wait_until'].map(name=>{
+    const body=scenario.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`,'m'))?.[0]
+    expect(body).toBeDefined();return body!
+  }).join('\n')
+  const r=Bun.spawnSync(['bash','-c',[
+    'set -euo pipefail',wrapper!,polling,'_scenario_now_ms() { printf 1000; }','SCENARIO_POLL_S=0.1',
+    // A second poll is forbidden for terminal status, and observable for 1.
+    "sleep() { printf 'POLL\\n'; exit 91; }",
+    `case_assert() { printf 'CASE:%s\\n' "$*"; return ${status}; }`,
+    `fail() { printf 'FAIL:%s\\n' "$*"; exit 1; }`,
+    "wait_until 180 'sleep not active' busy_active_tool 'sleep 20' checkpoint.json",
+    "printf 'CONTINUED\\n'",
+  ].join('\n')],{env:hostSafeChildEnv(root,{tools:['bash']}),stdout:'pipe',stderr:'pipe'})
+  expect(r.stderr.toString()).toBe('')
+  expect(r.exitCode).toBe(status===0?0:status===2?1:91)
+  expect(r.stdout.toString()).toBe('CASE:active-tool sleep 20 checkpoint.json\n'+(status===0?'CONTINUED\n':status===2?'FAIL:agent ran the requested sleep in the background\n':'POLL\n'))
+  expect(script).toContain('Never use run_in_background. Otherwise acknowledge OK.')
+  expect(script).toContain("real_dm \"${REAL_LABEL}\" 'Run exactly sleep 20 with Bash now, in the foreground (do not set run_in_background).'")
+  expect(script.match(/wait_until 180 '[^']*' busy_active_tool /g)).toHaveLength(2)
 })
 
 test('test-101 reads the denied request, then the row, before its next DM and passes that proof only to the second no-stuck check', async () => {

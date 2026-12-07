@@ -3,7 +3,7 @@ import { existsSync, readFileSync, mkdirSync, writeFileSync, rmSync } from 'node
 import { join, resolve } from 'node:path'
 import type { GetResult } from 'agent-director'
 import type { TranscriptEntry } from './transcript-receipts.ts'
-import { auditReceipts, captureReceiptJournal, durableCoveredReceipt, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, readShimLog, receiptJournal, receiptsRecord, shimWords, shimCommand, transcriptFiles, workloadItem, workloadItems } from './transcript-receipts.ts'
+import { auditReceipts, captureReceiptJournal, durableCoveredReceipt, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, readShimLog, receiptJournal, receiptTakes, receiptsRecord, shimWords, shimCommand, transcriptFiles, workloadItem, workloadItems } from './transcript-receipts.ts'
 import { assertBusyProof, emitBusyProofFailure, pollBusyProof, type BusyProofSnapshot } from './busy-proof.ts'
 function check(value: unknown, reason: string): asserts value { if (!value) throw new Error(reason) }
 /** Exit status for a case whose complete receipt audit does not pass yet; its
@@ -12,6 +12,8 @@ function check(value: unknown, reason: string): asserts value { if (!value) thro
  * case's verdict. */
 const RECEIPTS_PENDING_EXIT = 75
 class ReceiptsPending extends Error {}
+const BACKGROUND_SLEEP_EXIT = 2
+class BackgroundSleep extends Error {}
 type KeyCall = { at: number; words: string[]; pid?: string; ppid?: string }
 export function callArgument(call: KeyCall, flag: string): string | undefined {
   const { args } = shimCommand(call.words), at = args.indexOf(flag)
@@ -40,7 +42,7 @@ export function assertDeliveryLaunch(row: any, calls: KeyCall[], instance: strin
   return launch
 }
 
-export function assertDeliveryResume(before: any, after: any, calls: KeyCall[], instance: string, delivery: string, templates: Record<string, string>) {
+export function assertDeliveryResume(before: any, after: any, calls: KeyCall[], instance: string, delivery: string, templates: Record<string, string>, serverLog = '') {
   check(before?.instance_id === instance && typeof before.session_id === 'string' && before.session_id.length > 0
     && typeof before.jsonl_path === 'string' && before.jsonl_path.length > 0
     && after?.session_id === before.session_id && after.jsonl_path === before.jsonl_path, 'resume changed native conversation')
@@ -48,8 +50,29 @@ export function assertDeliveryResume(before: any, after: any, calls: KeyCall[], 
   const newer = calls.filter(c => c.at >= before.fixture_observed_at_ms)
   const launch = assertDeliveryLaunch(after, newer, instance, delivery, templates)
   check(shimCommand(launch.words).verb === 'resume', 'fresh fallback cannot prove a resume')
-  check(newer.filter(c => callArgument(c, '--instance-id') === instance && ['spawn', 'resume'].includes(shimCommand(c.words).verb!)).length === 1,
+  const own = newer.filter(c => callArgument(c, '--instance-id') === instance && ['spawn', 'resume'].includes(shimCommand(c.words).verb!))
+  const probes = own.filter(c => shimCommand(c.words).verb === 'spawn')
+  check(own.filter(c => shimCommand(c.words).verb === 'resume').length === 1 && probes.length <= 1,
     'resume proof has extra Launches')
+  if (probes.length) {
+    const probe = probes[0]!, args = shimCommand(probe.words).args
+    check(newer.indexOf(probe) < newer.indexOf(launch) && Number.isFinite(probe.at) && Number.isFinite(launch.at)
+      && probe.at < launch.at, 'spawn probe did not precede resume')
+    check(!args.some(w => w === '--reuse-finished' || w.startsWith('--reuse-finished='))
+      && callArgument(probe, '--template') === templates[delivery] && callArgument(probe, '--delivery') === delivery,
+      'resume probe is not the expected plain spawn')
+    const key = instance.startsWith('cscb_') ? instance.slice(5) : undefined
+    const startUs = Math.round(probe.at * 1000), endUs = Math.round(launch.at * 1000)
+    // A server stamp denotes its whole millisecond, while shim calls have
+    // microseconds. Require the complete stamp interval inside these calls;
+    // an ambiguous boundary millisecond cannot prove a refused probe.
+    check(key && serverLog.split('\n').some(line => {
+      const match = line.match(/^\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\] \[slack\] spawnForPersona: ErrInstanceIdCollision for "(?:[^"\\]|\\.)*" \(key=([^\s)]+)\) — fetching current state$/)
+      if (!match || match[2] !== key) return false
+      const at = Date.parse(match[1]!)
+      return Number.isFinite(at) && new Date(at).toISOString() === match[1] && at * 1000 >= startUs && (at + 1) * 1000 <= endUs
+    }), 'spawn probe lacks bound collision evidence')
+  }
   return launch
 }
 
@@ -904,6 +927,8 @@ try {
     const results=(id:string,path:string)=>own.filter(e=>e.path===path&&e.value?.type==='user'&&Array.isArray(e.value.message?.content)
       &&e.value.message.content.some((b:any)=>b.type==='tool_result'&&b.tool_use_id===id))
     if(command==='active-tool') {
+      if(own.some(e=>blocks(e).some((b:any)=>b.type==='tool_use'&&b.name==='Bash'&&b.input?.command===arg&&b.input.run_in_background===true)))
+        throw new BackgroundSleep('agent ran the requested sleep in the background')
       const uses=own.flatMap(e=>blocks(e).filter((b:any)=>b.type==='tool_use'&&b.name==='Bash'&&b.input?.command===arg&&typeof b.id==='string')
         .map((b:any)=>({entry:e,id:b.id}))).filter(u=>results(u.id,u.entry.path).length===0)
       check(uses.length===1,'named Bash tool is not uniquely active')
@@ -994,7 +1019,7 @@ try {
     const after = command === 'delivery-resume' ? JSON.parse(readFileSync(arg2, 'utf8')) : before
     const delivery = command === 'delivery-resume' ? arg3 : arg2
     const launch = command === 'delivery-resume'
-      ? assertDeliveryResume(before, after, calls(), 'cscb_'+key, delivery, AGENT_DELIVERY_TEMPLATE_NAMES)
+      ? assertDeliveryResume(before, after, calls(), 'cscb_'+key, delivery, AGENT_DELIVERY_TEMPLATE_NAMES, readFileSync(join(state!,'server.log'),'utf8'))
       : assertDeliveryLaunch(after, calls(), 'cscb_'+key, delivery, AGENT_DELIVERY_TEMPLATE_NAMES)
     if (command === 'delivery-resume') check(typeof after.jsonl_path === 'string' && existsSync(after.jsonl_path), 'native resume transcript missing')
     console.log('recorded: delivery lifecycle '+JSON.stringify({phase:command,delivery,instance_id:after.instance_id,
@@ -1014,7 +1039,7 @@ try {
     for (const [index,text] of fixed.parts.entries()) {
       const delivered=j.filter(r=>r.kind==='delivered'&&r.seq===item.seq&&r.part===index+1)
       check(delivered.length===1,'covered answer has no unique durable completion')
-      const takes=all.filter(e=>e.kind==='covered-take-in'&&e.text===text&&e.path===row.jsonl_path&&e.value.sessionId===row.session_id
+      const takes=receiptTakes(all).filter(e=>e.kind==='covered-take-in'&&e.text===text&&e.path===row.jsonl_path&&e.value.sessionId===row.session_id
         && durableCoveredReceipt(j,key!,delivered[0],e))
       check(takes.length===1,'covered answer lacks bound native take-in and AD delivery receipt')
       const take=takes[0]!, intent=j.find(r=>r.kind==='submitted'&&r.seq===item.seq&&r.part===index+1
@@ -1193,10 +1218,11 @@ try {
       'Enter-only recovery passed without the injected missed Enter')
     console.log('recorded: Enter-only recovery accepts duplicate text and requires the swallowed Enter')
     const invoke=(name:string,...args:string[])=>Bun.spawnSync([process.execPath,import.meta.path,name,dir,'control',log,dir,...args])
-    const expectControl=(name:string,run:()=>ReturnType<typeof invoke>,reason?:string)=>{
+    const expectControl=(name:string,run:()=>ReturnType<typeof invoke>,reason?:string,exitCode=1)=>{
       const result=run(), error=Buffer.from(result.stderr).toString()
-      // A rejection is a terminal verdict (1), never receipts pending.
-      check(reason?result.exitCode===1&&error.includes(reason):result.exitCode===0,`${name} control failed: ${error}`)
+      // Rejections use 1 unless explicitly testing a distinct terminal code;
+      // neither is receipts pending.
+      check(reason?result.exitCode===exitCode&&error.includes(reason):result.exitCode===0,`${name} control failed: ${error}`)
       console.log(`recorded: ${reason?'rejected':'passed'} ${name}`)
     }
     const downDir=join(dir,'down'), downRow=join(downDir,'row.json'), downLog=join(downDir,'shim.log')
@@ -1349,6 +1375,35 @@ try {
       const lines=texts.flatMap((_,i)=>[diagnostic('message-received',i,i===1?afterCheckpoint(4000):base+1000),diagnostic('message-delivered',i,i===1?afterCheckpoint(takeAt+1000):base+20000)])
       write(j,events as typeof originalTakes,[base+2000,afterCheckpoint(22000)],lines)
     }
+    writeBusy('active')
+    const addBackground=(command:string,patch:Record<string,unknown>={})=>{
+      const rows=jsonLines(transcript)
+      rows.push({...tool,...patch,uuid:'background-sleep-use',message:{...tool.message,content:[{type:'tool_use',id:'background-sleep-id',name:'Bash',input:{command,run_in_background:true}}]}})
+      // Background Bash returns immediately; a result must not hide this
+      // terminal choice from the observer (decision 37).
+      rows.push({...result,...patch,uuid:'background-sleep-result',message:{...result.message,content:[{type:'tool_result',tool_use_id:'background-sleep-id',content:'background task started'}]}})
+      writeFileSync(transcript,rows.map(r=>JSON.stringify(r)).join('\n')+'\n')
+    }
+    addBackground('sleep 20')
+    expectControl('background named sleep is terminal',()=>invoke('active-tool','sleep 20',checkpoint),'agent ran the requested sleep in the background',BACKGROUND_SLEEP_EXIT)
+    writeFileSync(transcript,jsonLines(transcript).filter(e=>e.uuid!=='sleep-use').map(e=>JSON.stringify(e)).join('\n')+'\n')
+    expectControl('completed background named sleep is terminal',()=>invoke('active-tool','sleep 20',checkpoint),'agent ran the requested sleep in the background',BACKGROUND_SLEEP_EXIT)
+    const backgroundRows=jsonLines(transcript)
+    backgroundRows.push(entry('assistant','background-final',24000,{role:'assistant',content:[{type:'text',text:'background sleep finished'}],stop_reason:'end_turn'}))
+    writeFileSync(transcript,backgroundRows.map(e=>JSON.stringify(e)).join('\n')+'\n')
+    expectControl('completed background stays terminal after final text',()=>invoke('active-tool','sleep 20',checkpoint),'agent ran the requested sleep in the background',BACKGROUND_SLEEP_EXIT)
+    check(!existsSync(checkpoint),'background sleep wrote a checkpoint')
+    writeBusy('active');addBackground('sleep 19')
+    expectControl('background different command leaves foreground sleep active',()=>invoke('active-tool','sleep 20',checkpoint))
+    writeBusy('active');addBackground('sleep 20',{isSidechain:true})
+    expectControl('sidechain background leaves foreground sleep active',()=>invoke('active-tool','sleep 20',checkpoint))
+    writeBusy('active');addBackground('sleep 20',{sessionId:'foreign-session'})
+    const foreignBackground=join(dir,'foreign-session.jsonl'), mixedBackground=jsonLines(transcript)
+    const isForeignBackground=(e:any)=>e.sessionId==='foreign-session'
+    writeFileSync(foreignBackground,mixedBackground.filter(isForeignBackground).map(e=>JSON.stringify(e)).join('\n')+'\n')
+    writeFileSync(transcript,mixedBackground.filter(e=>!isForeignBackground(e)).map(e=>JSON.stringify(e)).join('\n')+'\n')
+    expectControl('foreign persona background leaves foreground sleep active',()=>invoke('active-tool','sleep 20',checkpoint))
+    rmSync(foreignBackground)
     writeBusy('active')
     expectControl('active named sleep',()=>invoke('active-tool','sleep 20',checkpoint))
     // Keep the actual checkpoint produced by the precondition. The following
@@ -1503,7 +1558,7 @@ try {
       console.log('recorded: reconnect-proof AD calls ' + JSON.stringify(reconnectCallEvidence(calls(), key, Number(arg2))))
     } catch { console.log('recorded: reconnect-proof AD calls unavailable') }
   }
-  console.error('real-case-assertions: '+(error instanceof Error?error.message:'unknown'));process.exit(error instanceof ReceiptsPending?RECEIPTS_PENDING_EXIT:1)
+  console.error('real-case-assertions: '+(error instanceof Error?error.message:'unknown'));process.exit(error instanceof ReceiptsPending?RECEIPTS_PENDING_EXIT:error instanceof BackgroundSleep?BACKGROUND_SLEEP_EXIT:1)
 }
 
 }
