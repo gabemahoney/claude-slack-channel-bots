@@ -127,7 +127,8 @@ test('SR8 unmatched diagnostics distinguish zero/two matches, store evidence and
     'recorded: sr8 diag diagnostic=unmatched-count count=1 printed=1',
   ])
   const two = sr8Evidence.unmatchedItemRows(bad, [item], ['alpha'], { alpha: [accepted, { ...accepted, seq: 10 }] }, measures)
-  expect(two[0]).toEndWith('matches=2 store=yes')
+  expect(two[0]).toContain('matches=2 store=yes')
+  expect(two[0]).toEndWith('match1=full:seq=9:received=same:delivered=no:hold_on=none:hold_state=none match2=full:seq=10:received=same:delivered=no:hold_on=none:hold_state=none')
   expect(two[0]).not.toContain('compact_accepted')
   expect(sr8Evidence.unmatchedItemRows(bad, [item], ['alpha'], { alpha: queue }, [])[0]).toContain('store=no')
   expect(sr8Evidence.unmatchedItemRows(bad, [item], ['alpha'], { alpha: [] }, measures)[0]).toContain('store=unknown')
@@ -139,6 +140,47 @@ test('SR8 unmatched diagnostics distinguish zero/two matches, store evidence and
   const source = readFileSync(join(import.meta.dir, 'integration/fixtures/sr8-evidence.ts'), 'utf8')
   expect(source).toContain("unmatchedItemRows(results, items ?? [], keys, queues, measurements(join(dir, 'measurements.jsonl'), 0))")
   expect(source).toContain('unmatchedItemRows(rows, plan.items.map(')
+})
+
+test('SR8 multi-match diagnostics: decision-22 compact and full forms retain queue order', () => {
+  const item = { key: 'beta', channel: 'PRIVATE_CHANNEL', ts: 'PRIVATE_TS', ordinal: 4200, phase: 'held', kind: 'stored' }
+  const bad = [{ measure: 'store', verdict: 'missing' }] as Result[]
+  const rows = [{ v: 1, kind: 'store', key: 'beta', seq: 1, at_mono_ms: 1 }]
+  const queue = [
+    { kind: 'accepted', compact: 'key', seq: 1, key: { chat_id: item.channel, ts: item.ts }, received_at: 1796636147544, delivered_at: 1796636153138, text: 'PRIVATE_TEXT' },
+    { kind: 'accepted', seq: 1, channel: item.channel, ts: item.ts, received_at: 1796636147544, hold: { on: 'post' }, text: 'PRIVATE_TEXT' },
+  ]
+  const lines = sr8Evidence.unmatchedItemRows(bad, [item], ['alpha', 'beta'], { beta: queue }, rows)
+  expect(lines).toEqual([
+    'recorded: sr8 diag diagnostic=unmatched persona=2 key=beta ordinal=4200 phase=held kind=stored matches=2 store=yes'
+      + ' match1=compact-key:seq=1:received=same:delivered=yes:hold_on=none:hold_state=none'
+      + ' match2=full:seq=1:received=same:delivered=no:hold_on=post:hold_state=none',
+    'recorded: sr8 diag diagnostic=unmatched-count count=1 printed=1',
+  ])
+  for (const value of ['PRIVATE_CHANNEL', 'PRIVATE_TS', 'PRIVATE_TEXT']) expect(lines.join()).not.toContain(value)
+  assertNoLeak(lines)
+})
+
+test.each(['two-full', 'capped', 'poisoned'])('SR8 multi-match diagnostics bound and sanitize metadata: %s', mode => {
+  const secret = fakeToken(BOT_TOKEN_PREFIX, 'unmatched-metadata'), item = { key: 'alpha', channel: 'PRIVATE_CHANNEL', ts: 'PRIVATE_TS' }
+  const bad = [{ measure: 'accounting', verdict: 'fail' }] as Result[]
+  const queue = Array.from({ length: mode === 'capped' ? 7 : 2 }, (_, n) => ({ kind: 'accepted', seq: n + 11,
+    channel: item.channel, ts: item.ts, text: secret, key: { private: secret }, received_at: n,
+    ...(n ? { delivered_at: 0 } : {}), hold: { on: n ? 'post' : 'memory', state: n ? 'withdrawn' : 'held' } }))
+  if (mode === 'poisoned') Object.assign(queue[0], { seq: secret, received_at: secret, hold: { on: secret, state: secret } })
+  const lines = sr8Evidence.unmatchedItemRows(bad, [item], ['alpha'], { alpha: queue })
+  if (mode === 'two-full') expect(lines[0]).toEndWith(
+    'match1=full:seq=11:received=same:delivered=no:hold_on=memory:hold_state=held'
+    + ' match2=full:seq=12:received=diff:delivered=yes:hold_on=post:hold_state=withdrawn')
+  if (mode === 'capped') {
+    expect(lines[0].match(/ match\d=/g)).toHaveLength(4)
+    for (let n = 1; n <= 4; n++) expect(lines[0]).toContain(`match${n}=full:seq=${n + 10}:`)
+    expect(lines[0]).not.toContain('match5='); expect(lines[0]).toEndWith('matches_omitted=3')
+    expect(lines[0].length).toBeLessThan(700)
+  }
+  if (mode === 'poisoned') expect(lines[0]).toContain('match1=full:seq=unknown:received=same:delivered=no:hold_on=none:hold_state=none')
+  for (const value of [secret, 'PRIVATE_CHANNEL', 'PRIVATE_TS', 'private']) expect(lines.join()).not.toContain(value)
+  assertNoLeak(lines)
 })
 
 test('SR8 reduced queue copies only allowed non-content fields', () => {

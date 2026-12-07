@@ -539,7 +539,7 @@ tests/
     test-41-fmk-real-codex.sh      # guarded Codex 0.159.2 D1 receipt-only gate: native observations, FIFO/faults,
                                    # actual harness SIGKILL/recovery and trailing @/$ fidelity; final native gate passed
     test-42-fmk-displayed-current.sh # explicit Typed delayed legacy receipt proof: raw working/displayed idle_screen; aged permissions stay check_permission;
-                                   # subagent permission then main Stop within one tick; one prompt and denial closure while waiting;
+                                   # subagent permission/Stop registered-hook stamp gap < 1000 ms; one prompt and denial closure while waiting;
                                    # real hooks, receipt extension and measured posts; separate covered reconnect, ordinary acceptance, exact AD Final/durable receipt and registered-hook states
                                    # native Test 105 owns real custody/seed-Stop overlap and Final during a pending native turn without the head's own legacy receipt
     test-43-fmk-displayed-legacy.sh  # verified legacy AD in a separate HOME/store/socket: actual idle_screen and needs_intelligence;
@@ -2830,8 +2830,13 @@ launch, the server stops with its worker alive; a fresh tracker checks actual
 HTTP posts against the production trail. Repeated ticks yield one unaged post,
 one aged raw-client post and then both requests exactly once through the
 normalized client, four posts total. The current subagent-request leg retains
-main Stop within 1000 ms, waiting with one open unproven request, exactly one
-prompt across two ticks and real denial closure.
+waiting with one open unproven request, exactly one prompt across two ticks
+and real denial closure.
+
+The stub's `permission-1` → `stop` registered-hook stamp gap must be < 1000 ms,
+using exact epoch-microsecond subtraction. Evidence records `stamp_gap_ms`
+beside harness `gap_ms`; wall time is evidence only. The stamp interval still
+includes the harness wait for AD relay-active, and polling remains 200 ms.
 
 `displayed-state-assertions.ts` joins every expected request/trail event to one
 actual HTTP response and every post back to one event. It checks all destinations,
@@ -2978,6 +2983,17 @@ rows plus total/printed counts, excluding intentionally dropped planned items.
 Rows contain persona index/key, ordinal, phase, kind, matches and store
 `yes/no/unknown`; zero matches add compact/reminder accepted and
 sent/delivered/reply-reminder counts, never message text.
+
+For two or more matches, the row adds up to four queue-ordered descriptions
+of form (`compact-key`/`full`), safe nonnegative seq or `unknown`, received
+`same`/`diff` relative to the first match, delivered-field presence `yes`/`no`
+and allowlisted hold-on/state values or `none`. Extra matches add
+`matches_omitted=<count>`; no message content or raw item identity/timestamp
+is added, and the existing generated persona key stays in the base prefix.
+
+Zero-match extras, one-match silence, the 20-row cap, total/printed summary
+and matching/verdict rules are unchanged. These descriptions supply diagnosis
+only.
 
 The SR-8 item matcher counts a full accepted channel/ts match or an accepted
 `compact: "key"` row with the item's exact `key.chat_id`/`key.ts`, a nonnegative

@@ -1205,6 +1205,18 @@ export function unmatchedItemRows(verdicts: Result[], items: Array<{ key: string
       + ` reminder_accepted=${queue?.filter(r => r.kind === 'accepted' && r.reminder_for !== undefined).length ?? 0}`
       + ` sent=${queue?.filter(r => r.kind === 'sent').length ?? 0} delivered=${queue?.filter(r => r.kind === 'delivered').length ?? 0}`
       + ` reply_reminder=${queue?.filter(r => r.kind === 'reply-reminder').length ?? 0}`
+    if (matches.length >= 2) {
+      const shown = matches.slice(0, 4)
+      for (const [n, match] of shown.entries()) {
+        const form = match.compact === 'key' ? 'compact-key' : 'full'
+        const holdOn = ['post', 'memory'].includes(match.hold?.on) ? match.hold.on : 'none'
+        const holdState = ['held', 'unresolved', 'released', 'withdrawn', 'parked'].includes(match.hold?.state) ? match.hold.state : 'none'
+        line += ` match${n + 1}=${form}:seq=${integer(match.seq) ? match.seq : 'unknown'}`
+          + `:received=${match.received_at === matches[0].received_at ? 'same' : 'diff'}:delivered=${Object.hasOwn(match, 'delivered_at') ? 'yes' : 'no'}`
+          + `:hold_on=${holdOn}:hold_state=${holdState}`
+      }
+      if (matches.length > shown.length) line += ` matches_omitted=${matches.length - shown.length}`
+    }
     diagnostics.push(line)
   }
   if (total) diagnostics.push(`recorded: sr8 diag diagnostic=unmatched-count count=${total} printed=${diagnostics.length}`)
