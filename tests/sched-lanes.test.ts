@@ -883,6 +883,29 @@ async function checkedWriteVerdict(...args: Parameters<typeof writeVerdict>) {
   assertNoLeak({ output, files: files.map(file => writtenFile(join(args[0], file))) })
 }
 
+let cachedProofCommit: string | undefined
+function proofCommitFixture(): string {
+  if (cachedProofCommit) return cachedProofCommit
+  const root = scratch()
+  const revision = Bun.spawnSync(['git', '-C', repo, 'rev-parse', 'HEAD', 'HEAD^{tree}'], { env: hostSafeChildEnv(root, { tools: ['git'] }), stdout: 'pipe', stderr: 'pipe' })
+  expect(revision.exitCode).toBe(0)
+  const [head, tree] = revision.stdout.toString().trim().split('\n')
+  const created = Bun.spawnSync(['git', '-C', repo, 'commit-tree', tree!, '-p', 'HEAD', '-m', 'sched-lanes proof fixture'], {
+    env: hostSafeChildEnv(root, { tools: ['git'], extras: {
+      GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'test@example.invalid',
+      GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'test@example.invalid',
+    } }), stdout: 'pipe', stderr: 'pipe',
+  })
+  expect(created.exitCode, created.stderr.toString()).toBe(0)
+  const commit = created.stdout.toString().trim()
+  expect(commit).toMatch(/^[a-f0-9]{40}$/)
+  expect(commit).not.toBe(head)
+  const diff = Bun.spawnSync(['git', '-C', repo, 'diff', '--quiet', 'HEAD', commit, '--', ...COLLAB_PROOF_PATHS], { env: hostSafeChildEnv(root, { tools: ['git'] }), stdout: 'pipe', stderr: 'pipe' })
+  expect(diff.exitCode).toBe(0)
+  cachedProofCommit = commit
+  return commit
+}
+
 async function driverFixture() {
   const root = scratch()
   const revision = Bun.spawnSync(['git', '-C', repo, 'rev-parse', 'HEAD'], { env: hostSafeChildEnv(root, { tools: ['git'] }), stdout: 'pipe', stderr: 'pipe' })
@@ -967,7 +990,7 @@ describe('explicit merge from a sibling collab1 attempt', () => {
     collab.m.outcome = 'FAIL'; collab.m.laneExit = 1; collab.write()
     saveJson(join(root, 'jobs.json'), s)
     const saved = readFileSync(join(root, 'jobs.json'), 'utf8'), firstHash = treeDigest(join(root, 'collab1'))
-    const proofCommit = 'dfdd564d9efd148066d86997e23cc242f6590af9'
+    const proofCommit = proofCommitFixture()
     for (const mode of ['same', 'proof', 'wrong-commit', 'wrong-proof-commit', 'digest', 'secret', 'lane-skip', 'heavy-coverage']) {
       const sibling = join(parent, mode), chosen = collabFixture(sibling, p), proof = mode.includes('proof')
       chosen.m.commit = proof ? proofCommit : commit
@@ -1110,7 +1133,7 @@ describe('terminal placement verdict', () => {
       saveJson(join(root, 'jobs.json'), s)
       const saved = readFileSync(join(root, 'jobs.json'), 'utf8')
       for (const action of ['resume', 'merge', 'proof']) {
-        const proofCommit = 'dfdd564d9efd148066d86997e23cc242f6590af9'
+        const proofCommit = proofCommitFixture()
         collab.m.commit = action === 'proof' ? proofCommit : commit; collab.write()
         const args = action === 'resume' ? [commit, '--output', root, '--resume'] : ['merge', root, ...(action === 'proof' ? ['--collab1-commit', proofCommit] : [])]
         const result = await capturedDriver(root, () => runSchedLanes(args, deps))
@@ -1195,7 +1218,7 @@ describe('terminal placement verdict', () => {
       async status(id) { return rows.find(e => e.id === id)!.status! },
     }
     for (const mode of ['resume', 'merge', 'proof']) {
-      const proofCommit = mode === 'proof' ? 'dfdd564d9efd148066d86997e23cc242f6590af9' : undefined
+      const proofCommit = mode === 'proof' ? proofCommitFixture() : undefined
       collab.m.commit = proofCommit ?? commit; collab.write()
       const output: string[] = [], write = spyOn(process.stdout, 'write').mockImplementation(chunk => { output.push(String(chunk)); return true })
       let code: number
