@@ -7126,6 +7126,34 @@ printf 'tail\\n\\n' >&2
 })
 
 
+describe('test-66 phase-13 Post Hold dispatch wait', () => {
+  test('waits for only the head on both routes after cron acceptance and before the held snapshot', () => {
+    const source = readFileSync(join(import.meta.dir, 'integration/test-66-shared-channel-recovery-own-post.sh'), 'utf8')
+    const phase = source.slice(source.indexOf('# Phase 13:'), source.indexOf('# Phase 14:'))
+    const wait = phase.match(/^live_head_dispatched\(\) \{\n[\s\S]*?^\}/m)?.[0]
+    expect(wait).toBeDefined()
+    const body = wait!.replace(/\\\n\s*/g, ' ')
+    expect(body).toContain('snapshot p || return 1')
+    expect(body).toContain('head="$(jq -ser --arg ts "${hold_ts}" \'map(select(.kind=="accepted" and .ts==$ts)) | if length==1 then .[0].seq else empty end\' "${SNAP[p]}")" || return 1')
+    expect(body).toContain('bun "${SCENARIO_FIXTURES}/stub-submission-audit.ts" worker-typed "${KEY[p]}" "${head}" "${SNAP[p]}"')
+    expect(body.indexOf('snapshot p')).toBeLessThan(body.indexOf('head="$(jq'))
+    expect(body.indexOf('head="$(jq')).toBeLessThan(body.indexOf('bun "${SCENARIO_FIXTURES}'))
+    const call = "wait_until 30 'unanswered-post head was not dispatched after its Post Hold' live_head_dispatched"
+    const cron = phase.indexOf('injected p cron "${cron_sender}" "${cron_text}"')
+    const callAt = phase.indexOf(call)
+    const snapshot = phase.indexOf('\nsnapshot p\nlive_head_only()')
+    expect(cron).toBeGreaterThanOrEqual(0)
+    expect(callAt).toBeGreaterThan(cron)
+    expect(snapshot).toBeGreaterThan(callAt)
+    expect(phase.slice(callAt + call.length, snapshot).trim()).toBe('')
+    // The shared command selects the route from AD, including legacy sent evidence.
+    const audit = readFileSync(join(import.meta.dir, 'integration/fixtures/stub-submission-audit.ts'), 'utf8')
+    expect(audit).toContain("if (row.busy_send !== 'covered') return queue.some(r => r.kind === 'sent' && r.seq === seq)")
+    expect(audit).toContain("if (mode === 'worker-typed') process.exitCode = workerTypedPart(row, queue, hooks, seq) ? 0 : 1")
+  })
+})
+
+
 describe('reaction alpha_typed route evidence', () => {
   test('covered submissions need exact worker take-in; legacy still waits for sent', async () => {
     const { workerTypedPart, textHash } = await import('./integration/fixtures/stub-submission-audit.ts')
