@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process'
 import { assertNativeSpoofResponse } from './real-agent/ai-classifier-stop.ts'
 import { captureFailureEvidence, claudeFailureRecords, diagnosticValue, emitFailureEvidence, projectClaudeFailure, projectCodexFailure, projectFailureState, scenarioFailureRecords, retainFailureLine, scrubDiagnosticText } from './real-agent/ai-failure-diagnostics.ts'
 import type { TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
-import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, writtenFile } from './test-helpers/credentials.ts'
+import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, APP_TOKEN_PREFIX, writtenFile } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { CLAUDE_COVERED_FORM_B_VERSION } from './fixtures/claude-covered-versions.ts'
 
@@ -99,6 +99,41 @@ test('b.cny Claude wake diagnostics retain version and only exact wrapper boolea
     for (const absent of ['PRIVATE WAKE', secret, prefix, suffix]) expect(output).not.toContain(absent)
     assertNoLeak({ records, retained, output, file: writtenFile(join(root, 'real-agent-failures.jsonl')) })
   } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('PostToolBatch evidence retains structure through disk capture without context, tool ids or secrets', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hook-context-evidence-'))
+  try {
+    const transcripts = join(root, 'transcripts'); mkdirSync(transcripts)
+    const secret = fakeToken('sk-'), appSecret = fakeToken(APP_TOKEN_PREFIX), botSecret = fakeToken(BOT_TOKEN_PREFIX), privateId = 'PRIVATE-CONTENT-ID'
+    // Binary-derived layout; the target-version layout is NOT YET NATIVELY MEASURED.
+    const attachment = { type: 'hook_additional_context', hookEvent: 'PostToolBatch', hookName: 'PostToolBatch',
+      content: ['[agent-director: message 1 of 1]\nPRIVATE CONTEXT ' + privateId + secret,
+        ' PRIVATE CONTEXT ' + secret, null, 42, { secret }, [secret]],
+      toolUseID: privateId, accountMemoryBatch: { secret }, [secret]: secret, [appSecret]: appSecret, [botSecret]: botSecret }
+    writeFileSync(join(transcripts, 'session.jsonl'), JSON.stringify({ type: 'attachment', attachment }) + '\n')
+    const records = await scenarioFailureRecords(transcripts, 'claude'), emitted: string[] = []
+    emitFailureEvidence({ scenario: 'fixture' }, records, line => emitted.push(line))
+    for (const line of emitted) retainFailureLine(root, line, v => v)
+    const file = join(root, 'real-agent-failures.jsonl'), output = readFileSync(file, 'utf8')
+    const projected = JSON.parse(output.trim().split('\n')[1]!).record.attachment
+    expect(projected).toEqual({ type: 'hook_additional_context', hookEvent: 'PostToolBatch', hookName: 'PostToolBatch',
+      contentElementCount: 6, contentElementTypes: ['string', 'string', 'null', 'number', 'object', 'array'],
+      contentStartsWithADMessage: [true, false, false, false, false, false],
+      ownKeys: ['type', 'hookEvent', 'hookName', 'content', 'toolUseID', 'accountMemoryBatch', '[REDACTED]', '[REDACTED]', '[REDACTED]'] })
+    for (const absent of ['PRIVATE CONTEXT', privateId, secret, appSecret, botSecret]) expect(output).not.toContain(absent)
+    assertNoLeak({ records, emitted, output, file: writtenFile(file) })
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test.each([undefined, null, 'PRIVATE CONTEXT', 42, {}])('hook evidence with nonarray content %j does not infer an array', content => {
+  const result = projectClaudeFailure(entry(1, { type: 'attachment', attachment: {
+    type: 'hook_additional_context', hookEvent: { text: 'PRIVATE CONTEXT' }, hookName: 'PRIVATE CONTEXT', content,
+  } }))
+  expect(result.attachment).toMatchObject({ hookEvent: '<object>', hookName: '<string withheld>',
+    contentElementCount: null, contentElementTypes: [], contentStartsWithADMessage: [] })
+  expect(JSON.stringify(result)).not.toContain('PRIVATE CONTEXT')
+  assertNoLeak(result)
 })
 
 test.each(['user string', 'user blocks', 'queued string', 'queued blocks'])('%s notification retention keeps linkage only and scrubs IDs', async shape => {

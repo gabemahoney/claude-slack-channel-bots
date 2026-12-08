@@ -48,6 +48,23 @@ test.each([
   expect(prove(value)).toMatchObject({ turn, taken_in_at: wake.at })
 })
 
+test('next_step busy proof consumes a PostToolBatch attachment through the shared recognizer', () => {
+  const value = coveredSnapshot('same'), wake = value.own[2]!
+  // Binary-derived 2.1.332 layout, NOT YET NATIVELY MEASURED on target versions.
+  delete wake.value.message; delete wake.value.origin
+  Object.assign(wake.value, { type: 'attachment', isSidechain: false, attachment: {
+    type: 'hook_additional_context', content: ['[agent-director: message 1 of 1]\n' + value.journal[1].parts[0]],
+    hookEvent: 'PostToolBatch', hookName: 'PostToolBatch', toolUseID: 'sleep-id', accountMemoryBatch: [],
+  } })
+  value.selected.busy_send_timing = 'next_step'
+  value.own.splice(3, 0, record(35, 475, { type: 'assistant', message: { stop_reason: 'tool_use', content: [
+    { type: 'tool_use', name: 'Bash', id: 'next-sleep', input: { command: 'sleep 20' } },
+  ] } }))
+  expect(prove(value)).toMatchObject({ turn: 'same', taken_in_at: 450 })
+  wake.value.attachment.content[0] += ' '
+  expect(() => prove(value)).toThrow('busy take-in has no same-session timestamp/identity')
+})
+
 test.each(['foreign path', 'foreign session', 'before tool offset', 'before acceptance', 'nonfinite timestamp',
   'prefix text', 'superset text', 'two turn boundaries', 'human origin', 'missing origin',
   'missing prefix', 'missing suffix', 'ambiguous batch'])('covered busy take-in rejects %s', fault => {

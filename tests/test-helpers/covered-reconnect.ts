@@ -1,3 +1,4 @@
+import { launchWithBusySendTiming } from '../../src/busy-send-timing.ts'
 /** Execute session-manager's exact covered branch with the default conditional factory.
  * Production and this seam use the same default factory. This evaluates its actual
  * callbacks, rather than duplicating pause/lease/resume wiring in a fake.
@@ -6,7 +7,7 @@
 import { readFileSync } from 'node:fs'
 import { PersonaEligibilityChanged } from '../../src/outage-state.ts'
 import { isSupportedPersona, type Persona } from '../../src/config.ts'
-import { deliveryLaunchFailureNameOf, describeAdFailureForLog } from '../../src/ad-error-class.ts'
+import { deliveryLaunchFailureNameOf, describeAdFailureForLog, isLaunchTimeoutError } from '../../src/ad-error-class.ts'
 import type { GetResult } from 'agent-director'
 import type { DeliveryLifecycle } from '../../src/delivery-lifecycle.ts'
 import { AGENT_DIRECTOR_DEAD_STATES } from '../../src/liveness-reading.ts'
@@ -30,7 +31,7 @@ export async function runEnabledReconnectBranch(options: {
   const [open, close] = balancedAfter(source, start, '{', '}')
   const { key, row, life, client } = options
   const deps = {
-    PersonaEligibilityChanged, isSupportedPersona, deliveryLaunchFailureNameOf,
+    PersonaEligibilityChanged, isSupportedPersona, deliveryLaunchFailureNameOf, launchWithBusySendTiming, isLaunchTimeoutError,
     configuredPersonaForDelivery: options.appliedPersona,
     key, row, life, routeRequest: undefined, coveredReconnectRefusals: undefined, outageClientFor: () => client, reconnectCovered: createCoveredReconnect(), getSessionByPersona, _now: Date.now, isNoTranscriptResumeError,
     clearInput: () => life.clearReconnectInput(key),
@@ -52,8 +53,8 @@ export async function runEnabledReconnectBranch(options: {
   }
   // Evaluate the real call-time selector/builder too; the supplied lookup is the
   // fixture's applied authority, never the row's coverage or a fixed delivery.
-  const builders = ['currentLaunchDelivery', 'buildCurrentResumeParams'].map(name => {
-    const start = source.indexOf(`function ${name}(`)
+  const builders = ['currentLaunchDelivery', 'callWithBusySendTiming', 'buildCurrentResumeParams'].map(name => {
+    const start = source.search(new RegExp(`\\bfunction ${name}(?:<[^>]+>)?\\(`))
     if (start < 0) throw new Error(`session-manager ${name} absent`)
     const [, end] = balancedAfter(source, start, '{', '}')
     return source.slice(start, end + 1)

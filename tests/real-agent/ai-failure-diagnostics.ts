@@ -12,7 +12,7 @@ export function scrubDiagnosticText(text: string, env: NodeJS.ProcessEnv = proce
   for (const secret of secrets.sort((a, b) => b.length - a.length)) {
     for (const spelling of [secret, JSON.stringify(secret).slice(1, -1), encodeURIComponent(secret)]) text = text.split(spelling).join('[REDACTED]')
   }
-  return text.replace(/\b(?:sk-[A-Za-z0-9_-]+|xox[baprs]-[A-Za-z0-9-]+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b/g, '[REDACTED]')
+  return text.replace(/\b(?:sk-[A-Za-z0-9_-]+|(?:xox[baprs]|xapp)-[A-Za-z0-9-]+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b/g, '[REDACTED]')
     .replace(/(\bBearer\s+)[A-Za-z0-9._~+/-]+=*/gi, '$1[REDACTED]')
     .replace(/((?:access_token|refresh_token|id_token|api_key|password)["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, '$1[REDACTED]')
 }
@@ -143,6 +143,20 @@ export function notificationMetadata(content: unknown) {
   const notification = taskNotificationFields(content)
   return notification && Object.fromEntries(Object.entries(notification).map(([key, value]) => [key, diagnosticValue(value)]))
 }
+/** Structural measurement only: hook context and its linked tool id stay private. */
+function attachmentMetadata(value: any) {
+  const a = value?.attachment, base = fields(a, ['type', 'agentId', 'taskId', 'status', 'commandMode', 'source_uuid'])
+  if (value?.type !== 'attachment' || a?.type !== 'hook_additional_context') return base
+  const content = Array.isArray(a.content) ? a.content : undefined, ownKeys = Object.keys(a)
+  const kept = content?.slice(0, MAX_RECORD_BLOCKS) ?? []
+  return { ...base, ...fields(a, ['hookEvent', 'hookName']),
+    contentElementCount: content?.length ?? null,
+    contentElementTypes: kept.map((element: unknown) => element === null ? 'null' : Array.isArray(element) ? 'array' : typeof element),
+    contentStartsWithADMessage: kept.map((element: unknown) => typeof element === 'string' && element.startsWith('[agent-director: message 1 of ')),
+    ownKeys: ownKeys.slice(0, MAX_RECORD_BLOCKS).map(diagnosticValue),
+    ...(ownKeys.length > MAX_RECORD_BLOCKS || (content?.length ?? 0) > MAX_RECORD_BLOCKS ? { truncated: true } : {}),
+  }
+}
 export function projectClaudeFailure(entry: TranscriptEntry) {
   const v = entry.value, m = v?.message
   return boundedRecord({ stream: basename(entry.path), sidechain: entry.path.includes('/subagents/'), offset: entry.offset,
@@ -152,7 +166,7 @@ export function projectClaudeFailure(entry: TranscriptEntry) {
     permissionDecision: typeof v?.permissionDecision === 'object' ? fields(v.permissionDecision, ['behavior', 'type', 'decision']) : diagnosticValue(v?.permissionDecision),
     toolResultRemedy: fields(v?.toolResultRemedy, ['kind']),
     data: fields(v?.data, ['type', 'subtype', 'agentId', 'status', 'tool_name', 'tool_use_id', 'decision', 'behavior']),
-    attachment: fields(v?.attachment, ['type', 'agentId', 'taskId', 'status', 'commandMode', 'source_uuid']),
+    attachment: attachmentMetadata(v),
     request: fields(v?.request, ['subtype', 'tool_name', 'tool_use_id', 'request_id']),
     permission_denials: Array.isArray(v?.permission_denials) ? v.permission_denials.map((d: unknown) => fields(d, ['tool_name', 'tool_use_id'])) : undefined,
     notification: notificationMetadata(v?.type === 'attachment' && v.attachment?.type === 'queued_command' ? v.attachment.prompt : m?.content),

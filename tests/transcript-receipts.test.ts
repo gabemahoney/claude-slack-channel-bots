@@ -24,7 +24,7 @@ import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
 import { cannedDeliveryFacts } from './test-helpers/ad-results.ts'
 import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { promptEntry } from './test-helpers/working-row-panes.ts'
-import { auditReceipts, deliveryFailureEvidence, durableCoveredReceipt, jsonLines, readTranscripts, readShimLog, receiptJournal, receiptProgress, receiptTakes, shimWords, shimCommand, threadLatency, threadSampleIntervals, THREAD_N2_MIN_SAMPLES, THREAD_N2_TYPING_MS, THREAD_N2_DELIVERY_MS, workloadItem, workloadItems, type ShimSend, type ThreadLatencyOptions } from './integration/fixtures/transcript-receipts.ts'
+import { auditReceipts, deliveryFailureEvidence, durableCoveredReceipt, lastDeliveredUserTurn, personaTranscripts, jsonLines, readTranscripts, readShimLog, receiptJournal, receiptProgress, receiptTakes, shimWords, shimCommand, threadLatency, threadSampleIntervals, THREAD_N2_MIN_SAMPLES, THREAD_N2_TYPING_MS, THREAD_N2_DELIVERY_MS, workloadItem, workloadItems, type ShimSend, type ThreadLatencyOptions } from './integration/fixtures/transcript-receipts.ts'
 import { ADMISSION_ROW_MAX_REQUESTS, checkAc76Admission, connectionVersion, projectAdmissionRow, type AdmissionAdapters, type AdmissionOptions } from './integration/fixtures/ac76-admission.ts'
 import { callArgument } from './integration/fixtures/real-case-assertions.ts'
 import { runFixture, runRealSlice, runTest33Slice, SITE_SLICES, type RealSlice, type Site, type Test33Leg, type Test33Result } from './test-helpers/test33-receipt-boundary.ts'
@@ -611,6 +611,66 @@ async function coveredReceiptFixture(count = 2, batched = false, input = (i: num
   return { ...h, rows, takes, original, save }
 }
 
+// Binary-derived 2.1.332 layout, NOT YET NATIVELY MEASURED on the target versions.
+function postToolBatchTake(take: any) {
+  const { message, origin, ...identity } = take
+  return { ...identity, type: 'attachment', isSidechain: false, attachment: {
+    type: 'hook_additional_context', content: [message.content.slice(wakePrefix.length, -wakeSuffix.length)],
+    hookName: 'PostToolBatch', hookEvent: 'PostToolBatch', toolUseID: 'fixture-tool', accountMemoryBatch: [],
+  } }
+}
+
+test.each([1, 13])('PostToolBatch receipt audits %s exact batch parts and attributes the completed delivery', async count => {
+  const h = await coveredReceiptFixture(count, true)
+  h.takes[0] = postToolBatchTake(h.takes[0])
+  if (count === 1) delete h.takes[0].isSidechain
+  h.save()
+  expect(h.audit()).toMatchObject({ items: count, duplicates: 0 })
+  expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(count)
+  const own = personaTranscripts('alpha', h.rows, [], h.entries())
+  expect(lastDeliveredUserTurn('alpha', h.rows, own, h.adapters)?.value.uuid).toBe(h.takes[0].uuid)
+})
+
+test.each([
+  ...['hookEvent', 'hookName'].flatMap(field => ['PostToolUse', 'Stop', 'SessionStart', 'UserPromptSubmit', 'tool.call', undefined]
+    .map(value => ({ fault: `${field}=${value}`, field, value }))),
+  ...['attachment type', 'record type', 'sidechain', 'subagent path', 'multiple strings', 'empty array', 'nonstring', 'not array',
+    'leading whitespace', 'trailing whitespace', 'bad numbering', 'ambiguous batch', 'wrong session', 'wrong basename',
+    'one byte different', 'missing intent', 'wrong request'].map(fault => ({ fault, field: '', value: undefined })),
+])('PostToolBatch receipt rejects $fault', async ({ fault, field, value }) => {
+  const h = await coveredReceiptFixture(1), take = postToolBatchTake(h.takes[0])
+  h.takes[0] = take
+  const attachment = take.attachment, content = attachment.content[0]
+  if (field) (attachment as any)[field] = value
+  if (fault === 'attachment type') attachment.type = 'queued_command'
+  if (fault === 'record type') take.type = 'user'
+  if (fault === 'sidechain') take.isSidechain = true
+  if (fault === 'multiple strings') attachment.content.push(content)
+  if (fault === 'empty array') attachment.content = []
+  if (fault === 'nonstring') (attachment as any).content = [42]
+  if (fault === 'not array') (attachment as any).content = content
+  if (fault === 'leading whitespace') attachment.content[0] = ' ' + content
+  if (fault === 'trailing whitespace') attachment.content[0] = content + ' '
+  if (fault === 'bad numbering') attachment.content[0] = content.replace('message 1 of 1', 'message 2 of 1')
+  if (fault === 'ambiguous batch') attachment.content[0] = content.replace('message 1 of 1', 'message 1 of 2')
+    + '\n\n[agent-director: message 2 of 2]\nsecond\n\n[agent-director: message 2 of 2]\nthird'
+  if (fault === 'wrong session') take.sessionId = 'foreign'
+  if (fault === 'one byte different') attachment.content[0] = content.replace('covered 0', 'covered 1')
+  if (fault === 'missing intent') h.rows.splice(h.rows.findIndex(r => r.kind === 'submitted'), 1)
+  if (fault === 'wrong request') h.rows.find(r => r.kind === 'delivered')!.receipt.uuid = 'foreign'
+  h.save()
+  const entries = h.entries()
+  if (fault === 'wrong basename') entries[0]!.path = join(h.options.stateDir, 'foreign.jsonl')
+  if (fault === 'subagent path') {
+    entries[0]!.path = join(h.options.stateDir, 'subagents/session.jsonl')
+    expect(receiptTakes(entries)).toEqual([])
+  }
+  expect(() => auditReceipts(h.options, entries, h.adapters)).toThrow()
+  expect(receiptProgress(h.options, entries, h.adapters)).toBe(0)
+  const own = personaTranscripts('alpha', h.rows, [], entries)
+  expect(lastDeliveredUserTurn('alpha', h.rows, own, h.adapters)).toBeUndefined()
+})
+
 // Decision 40: AD can hold a covered send while a permission is open.
 // These are complete CLI controls over inert, independently saved records.
 async function permissionCustodyFixture(sendMode: 'steer_turn' | 'wait_turn' = 'steer_turn') {
@@ -638,6 +698,20 @@ async function permissionCustodyFixture(sendMode: 'steer_turn' | 'wait_turn' = '
   return {...h,intent,delivery,take,mark,decided,token,rowPath,adRow,slack,heldCall,originalCalls,decisionCall,complete,mutateSend,
     hold:()=>run('no-send',String(mark),rowPath,'4',sendMode),after:()=>run('held-after-decision','4',slack,rowPath,String(mark),sendMode)}
 }
+
+test('PostToolBatch held-after-decision consumes the shared exact receipt recognizer', async () => {
+  const h = await permissionCustodyFixture('steer_turn'); h.complete()
+  const take = postToolBatchTake(h.take)
+  delete h.take.message; delete h.take.origin; Object.assign(h.take, take); h.save()
+  expect(await h.after()).toMatchObject({ code: 0, err: [] })
+  h.take.attachment.content[0] += ' '; h.save()
+  expect(await h.after()).toMatchObject({ code: 1, err: ['real-case-assertions: held item lacks an exact covered take-in after decision'] })
+  h.take.attachment.content[0] = take.attachment.content[0].slice(0, -1)
+  h.take.timestamp = h.decided; h.save()
+  expect(await h.after()).toMatchObject({ code: 1, err: ['real-case-assertions: held item reached the agent during the permission hold'] })
+  h.rows.splice(h.rows.indexOf(h.delivery), 1); h.save()
+  expect(await h.hold()).toMatchObject({ code: 1, err: ['real-case-assertions: held item reached the agent during the permission hold'] })
+})
 
 describe.each(['steer_turn','wait_turn'] as const)('decision40 launched mode %s', sendMode => {
 test('decision40 covered no-send permits only AD custody of the named held item',async()=>{
