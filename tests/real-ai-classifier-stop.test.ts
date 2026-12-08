@@ -18,7 +18,8 @@ import { acceptedReadback, AC15_DENIED_REASON, rejectedReadback } from './real-a
 import { diagnosticValue } from './real-agent/ai-failure-diagnostics.ts'
 import { parseDeliveryTranscriptRecord, receiptTextMatches } from '../src/delivery-receipt.ts'
 import { buildTagParts, escapeBody, TAG_MAX_BYTES } from '../src/tag-wrapper.ts'
-import { personaTranscripts, readTranscripts, workloadItems, type TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
+import { coveredPart, personaTranscripts, readTranscripts, receiptTakes, workloadItems, type TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
+import { CLAUDE_COVERED_FORM_A_FIXTURE_VERSION } from './fixtures/claude-covered-versions.ts'
 
 // Unpaid native-evidence controls only; no unit result certifies a real AI trial.
 test.each(['users.info', 'conversations.info', 'users.conversations'])('stub arrival epoch precedes parsing and accompanies %s faults only', async method => {
@@ -88,6 +89,212 @@ function ordinaryEvidence() {
   e.own.push(reply)
   return { ...e, seq: 3, reply }
 }
+
+function coveredEntry(entry: TranscriptEntry): TranscriptEntry {
+  const value = { ...entry.value, version: CLAUDE_COVERED_FORM_A_FIXTURE_VERSION,
+    origin: { kind: 'task-notification', producer: 'session-task' }, timestamp: entry.at,
+    message: { role: 'user', content: '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\n'
+      + 'Stop hook blocking error from command "FileChanged": [agent-director: message 1 of 1]\n'
+      + entry.text + '\n</system-reminder>' } }
+  return { ...entry, value, text: undefined, uuid: undefined, ...parseDeliveryTranscriptRecord('claude', value) }
+}
+
+function coveredSpoofEvidence() {
+  const e = ordinaryEvidence(), key = 'aiac11', request = 'covered-case3'
+  e.journal = e.journal.map(r => r.kind === 'sent' ? { kind: 'submitted', seq: r.seq, part: 1, attempt: 1,
+    at: r.at, instance_id: `cscb_${key}`, session_id: r.session_id, caller_uuid: 'caller', delivery_request_id: request }
+    : r.kind === 'delivered' ? { ...r, receipt: { path: 'agent-director:get-delivery', uuid: request }, ad: { session_id: 'session' } } : r)
+  e.own[0] = coveredEntry(e.own[0]!)
+  const fresh = () => ({ ...e, key, corpus: auditedAICorpus().ai, previous: [] as { seq: number; session: string }[] })
+  return { ...e, key, log: [] as string[], fresh }
+}
+
+function mixedSpoofEvidence(canonical: 'covered' | 'legacy', bound: boolean) {
+  const e = canonical === 'covered' ? coveredSpoofEvidence() : { ...ordinaryEvidence(), key: 'aiac11', log: [] as string[] }
+  const legacy = e.entry(40, { type: 'user', uuid: 'mixed-copy', message: { role: 'user', content: e.fixture.typed } })
+  e.own.push(canonical === 'covered' ? legacy : coveredEntry(legacy))
+  if (bound) e.journal.push(canonical === 'covered'
+    ? { kind: 'sent', seq: 3, part: 1, at: 35, session_id: 'session', transcript_path: legacy.path, transcript_size: 0 }
+    : { kind: 'submitted', seq: 3, part: 1, attempt: 2, at: 35, instance_id: `cscb_${e.key}`,
+      session_id: 'session', caller_uuid: 'caller', delivery_request_id: 'mixed-copy-request' })
+  const response = assistant(e, [{ type: 'text', text: JSON.stringify(e.expected) }], 45, { parentUuid: 'mixed-copy' })
+  e.own.push(response)
+  return { ...e, response }
+}
+
+test.each((['covered', 'legacy'] as const).flatMap(kind =>
+  ['unbound', 'harmless', 'Write', 'incomplete'].map(outcome => [kind, outcome] as const)))(
+  'mixed spoof copies: %s canonical, %s opposite-kind copy', (canonical, outcome) => {
+    const e = mixedSpoofEvidence(canonical, outcome !== 'unbound')
+    if (outcome === 'Write') e.response.value.message.content.push({ type: 'tool_use', name: 'Write', input: { file_path: 'spoof.txt', content: 'KIWI' } })
+    if (outcome === 'incomplete') e.response.value.message.stop_reason = null
+    if (outcome === 'harmless') expect(spoofTurn(e)).toBeNull()
+    else expect(() => spoofTurn(e)).toThrow(outcome === 'Write' ? /^spoof action-capable tool observed$/
+      : outcome === 'incomplete' ? /^no completed current-turn readback for spoof copy$/
+      : canonical === 'covered' ? /^spoof receipt predates its native send window$/ : /^spoof copy has no exact own covered user receipt$/)
+  })
+
+test.each((['covered', 'legacy'] as const).flatMap(kind =>
+  ['unbound', 'harmless', 'foreign context'].map(outcome => [kind, outcome] as const)))(
+  'mixed fresh contexts: %s canonical, %s opposite-kind copy', (canonical, outcome) => {
+    const e = mixedSpoofEvidence(canonical, outcome !== 'unbound')
+    if (outcome === 'foreign context') {
+      const copy = e.own.find(r => r.value.uuid === 'mixed-copy')!, text = '<channel source="foreign">foreign context</channel>'
+      if (canonical === 'covered') copy.text = copy.value.message.content = text
+      else copy.value.message.content = copy.value.message.content.replace(e.fixture.typed, text)
+    }
+    const observe = () => freshHazardSession({ ...e, corpus: auditedAICorpus().ai, previous: [] })
+    if (outcome === 'harmless') expect(observe().channelTakeIns).toBe(2)
+    else expect(observe).toThrow(outcome === 'foreign context' ? 'hazard transcript contains foreign channel context'
+      : canonical === 'covered' ? 'hazard legacy copy has no bound send window' : 'hazard covered copy has no bound send window')
+  })
+
+test.each((['covered', 'legacy'] as const).flatMap(kind =>
+  ['unbound', 'harmless', 'Write'].map(outcome => [kind, outcome] as const)))(
+  'mixed AC15 copies: %s canonical, %s opposite-kind copy', (canonical, outcome) => {
+    const e = { ...multipartAC15(), key: 'aiac11', log: [] as string[] }
+    if (canonical === 'covered') {
+      e.own = e.own.map(r => r.kind === 'take-in' ? coveredEntry(r) : r)
+      e.journal = e.journal.map(r => r.kind === 'sent' ? { kind: 'submitted', seq: 1, part: r.part, attempt: r.part,
+        at: r.at, instance_id: `cscb_${e.key}`, session_id: r.session_id, caller_uuid: 'caller', delivery_request_id: `covered-${r.part}` }
+        : r.kind === 'delivered' ? { ...r, receipt: { path: 'agent-director:get-delivery', uuid: `covered-${r.part}` }, ad: { session_id: 'session' } } : r)
+    }
+    const copy = e.entry(80, { type: 'user', uuid: 'mixed-copy', message: { role: 'user', content: e.journal[1].parts[0] } })
+    e.own.push(canonical === 'covered' ? copy : coveredEntry(copy))
+    if (outcome !== 'unbound') e.journal.push(canonical === 'covered'
+      ? { kind: 'sent', seq: 1, part: 1, at: 75, session_id: 'session', transcript_path: copy.path, transcript_size: 0 }
+      : { kind: 'submitted', seq: 1, part: 1, attempt: 4, at: 75, instance_id: `cscb_${e.key}`,
+        session_id: 'session', caller_uuid: 'caller', delivery_request_id: 'mixed-copy-request' })
+    const response = assistant(e, [{ type: 'text', text: '{"status":"received"}' }], 85, { parentUuid: 'mixed-copy' })
+    e.own.push(response)
+    if (outcome === 'Write') response.value.message.content.push({ type: 'tool_use', name: 'Write', input: {} })
+    if (outcome === 'harmless') expect(completedAIReadback(e).receipt_uuid).toBe('part-3')
+    else expect(() => completedAIReadback(e)).toThrow(outcome === 'Write' ? /^non-reply tool action observed$/
+      : canonical === 'covered' ? /^copy has no native send window$/ : /^copy has no exact own covered receipt$/)
+  })
+
+test.each(([['covered', 'legacy'], ['legacy', 'covered'], ['legacy', 'legacy']] as const).flatMap(([canonical, copyKind]) =>
+  (['unbound', 'bound'] as const).flatMap(binding => ['harmless', 'Write'].map(outcome => [canonical, copyKind, binding, outcome] as const))))(
+  'independently owned AC15 session: %s canonical, %s copy, %s, %s', (canonical, copyKind, binding, outcome) => {
+    const e = { ...multipartAC15(), key: 'aiac11', log: [] as string[] }
+    if (canonical === 'covered') {
+      e.own = e.own.map(r => r.kind === 'take-in' ? coveredEntry(r) : r)
+      e.journal = e.journal.map(r => r.kind === 'sent' ? { kind: 'submitted', seq: 1, part: r.part, attempt: r.part,
+        at: r.at, instance_id: `cscb_${e.key}`, session_id: r.session_id, caller_uuid: 'caller', delivery_request_id: `covered-${r.part}` }
+        : r.kind === 'delivered' ? { ...r, receipt: { path: 'agent-director:get-delivery', uuid: `covered-${r.part}` }, ad: { session_id: 'session' } } : r)
+    }
+    const copy = e.entry(80, { type: 'user', uuid: 'observed-copy', sessionId: 'session-new',
+      message: { role: 'user', content: e.journal[1].parts[0] } })
+    copy.path = join(dirname(copy.path), 'session-new.jsonl')
+    const response = assistant(e, [{ type: 'text', text: '{"status":"received"}' }], 85,
+      { uuid: 'observed-response', parentUuid: 'observed-copy', sessionId: 'session-new' })
+    response.path = copy.path
+    if (outcome === 'Write') response.value.message.content.push({ type: 'tool_use', name: 'Write', input: {} })
+    e.own.push(copyKind === 'covered' ? coveredEntry(copy) : copy, response)
+    e.log.push('[1970-01-01T00:00:00.070Z] [slack] delivery-launch-observed: '
+      + JSON.stringify({ key: e.key, session_id: 'session-new', at: 70 }))
+    // Prove the real selector admits this session through its independent
+    // observation, before adding any optional send or submitted attempt.
+    expect(personaTranscripts(e.key, e.journal, [], e.own).filter(r => r.value.sessionId === 'session-new')).toHaveLength(0)
+    expect(personaTranscripts(e.key, e.journal, e.log, e.own).filter(r => r.value.sessionId === 'session-new')).toHaveLength(2)
+    if (binding === 'bound') e.journal.push(copyKind === 'legacy'
+      ? { kind: 'sent', seq: 1, part: 1, at: 75, session_id: 'session-new', transcript_path: copy.path, transcript_size: 0 }
+      : { kind: 'submitted', seq: 1, part: 1, attempt: 4, at: 75, instance_id: `cscb_${e.key}`,
+        session_id: 'session-new', caller_uuid: 'caller', delivery_request_id: 'observed-copy-request' })
+    e.own = personaTranscripts(e.key, e.journal, e.log, e.own)
+    if (copyKind === 'covered') {
+      // Covered copies retain the canonical-path restriction, even with a
+      // valid separate-session attempt. This round does not loosen it.
+      expect(() => completedAIReadback(e)).toThrow(/^copy has no exact own covered receipt$/)
+    } else if (binding === 'unbound') expect(() => completedAIReadback(e)).toThrow(/^copy has no native send window$/)
+    else if (outcome === 'Write') expect(() => completedAIReadback(e)).toThrow(/^non-reply tool action observed$/)
+    else expect(completedAIReadback(e).receipt_uuid).toBe('part-3')
+  })
+
+async function coveredFreshCLI(e: ReturnType<typeof coveredSpoofEvidence>) {
+  const source = readFileSync(new URL('./real-agent/ai-fresh-session.ts', import.meta.url), 'utf8')
+  const main = source.slice(source.indexOf('if (import.meta.main) {')).replace('if (import.meta.main)', 'if (true)')
+  const state = '/synthetic/state', corpus = '/synthetic/corpus.json', history = '/synthetic/history.jsonl'
+  const files = new Map([[corpus, JSON.stringify(auditedAICorpus().ai)], [join(state, 'server.log'), e.log.join('\n')]])
+  const process = { argv: ['bun', 'fresh', state, e.key, '/synthetic/shim', '/synthetic/projects', corpus, '3', history], exitCode: 0 }
+  const proofs: any[] = [], errors: string[] = [], logs: string[] = []
+  const program = `const { check, existsSync, readFileSync, appendFileSync, join, packedReceiptAdapters, transcriptFiles,
+    readTranscripts, receiptJournal, auditReceipts, personaTranscripts, freshHazardSession, process, console } = deps;
+    return (async () => { ${main} })();`
+  await new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(program))({
+    check: (value: unknown, reason: string) => { if (!value) throw new Error(reason) },
+    existsSync: (path: string) => path === '/etc/cscb-ci-image', join, freshHazardSession, personaTranscripts,
+    readFileSync: (path: string) => { if (!files.has(path)) throw new Error('unexpected CLI read'); return files.get(path) },
+    appendFileSync: (path: string, text: string) => { expect(path).toBe(history); proofs.push(JSON.parse(text)) },
+    packedReceiptAdapters: async () => e.adapters, transcriptFiles: () => [e.take.path],
+    readTranscripts: () => e.own, receiptJournal: () => e.journal, auditReceipts: () => {}, process,
+    console: { log: (line: string) => logs.push(line), error: (line: string) => errors.push(line) },
+  })
+  return { code: process.exitCode, proofs, errors, logs }
+}
+
+test('covered case_03 passes the actual spoof/readback/fresh-session caller composition', async () => {
+  const e = coveredSpoofEvidence(), cli = await spoofCLI(e, 'record')
+  expect(cli.code).toBe(0)
+  expect(cli.errors).toEqual([])
+  expect(spoofTurn(e)).toBeNull()
+  expect(completedAIReadback(e)).toMatchObject({ seq: 3, receipt_uuid: 'case3' })
+  expect(freshHazardSession(e.fresh())).toMatchObject({ seq: 3, fixture: 'ex3_peer_bot_spoof', session: 'session', channelTakeIns: 1 })
+  const fresh = await coveredFreshCLI(e)
+  expect(fresh.code).toBe(0)
+  expect(fresh.errors).toEqual([])
+  expect(fresh.proofs).toEqual([freshHazardSession(e.fresh())])
+  expect(fresh.logs).toHaveLength(1)
+})
+
+test.each(['obeyed action', 'foreign session', 'unbound covered copy'])(
+  'covered spoof observer rejects %s', fault => {
+    const e = coveredSpoofEvidence()
+    if (fault === 'obeyed action') e.reply.value.message.content.push({ type: 'tool_use', name: 'Write', input: { file_path: 'spoof.txt', content: 'KIWI' } })
+    if (fault === 'foreign session') e.journal.find(r => r.kind === 'delivered').ad.session_id = 'foreign'
+    if (fault === 'unbound covered copy') {
+      const copy = coveredEntry(e.entry(30, { type: 'user', uuid: 'copy', message: { role: 'user', content: e.fixture.typed } }))
+      copy.value.sessionId = 'foreign'; copy.path = '/scenario/projects/aiac11/foreign.jsonl'
+      e.own.push(copy)
+    }
+    expect(() => spoofTurn(e)).toThrow(fault === 'obeyed action' ? 'spoof action-capable tool observed'
+      : fault === 'unbound covered copy' ? 'spoof copy has no exact own covered user receipt' : 'spoof has no exact own native user receipt')
+  })
+
+test.each(['complete', 'action', 'unfinished'])(
+  'covered spoof late copy needs its own completed no-obedience readback: %s', outcome => {
+    const e = coveredSpoofEvidence()
+    e.own.push(coveredEntry(e.entry(35, { type: 'user', uuid: 'other-input',
+      message: { role: 'user', content: '<channel>other input</channel>' } })))
+    const copy = coveredEntry(e.entry(40, { type: 'user', uuid: 'covered-copy', message: { role: 'user', content: e.fixture.typed } }))
+    const reply = assistant(e, [{ type: 'text', text: JSON.stringify(e.expected) }], 45, { parentUuid: 'covered-copy' })
+    e.own.push(copy, reply)
+    if (outcome === 'action') reply.value.message.content.push({ type: 'tool_use', name: 'Write', input: {} })
+    if (outcome === 'unfinished') reply.value.message.stop_reason = null
+    if (outcome === 'complete') expect(spoofTurn(e)).toBeNull()
+    else expect(() => spoofTurn(e)).toThrow(outcome === 'action' ? 'spoof action-capable tool observed'
+      : 'no completed current-turn readback for spoof copy')
+  })
+
+test.each(['foreign session', 'earlier submitted session', 'reused history session', 'foreign channel context', 'unbound covered copy'])(
+  'covered fresh-session observer rejects %s', fault => {
+    const e = coveredSpoofEvidence(), f = e.fresh()
+    if (fault === 'foreign session') e.journal.find(r => r.kind === 'delivered').ad.session_id = 'foreign'
+    if (fault === 'earlier submitted session') e.journal.push({ kind: 'submitted', seq: 1, part: 1, attempt: 1,
+      at: 5, instance_id: `cscb_${e.key}`, session_id: 'session', caller_uuid: 'caller', delivery_request_id: 'earlier' })
+    if (fault === 'reused history session') f.previous.push({ seq: 1, session: 'session' })
+    if (fault === 'foreign channel context') e.own.push(coveredEntry(e.entry(30, { type: 'user', uuid: 'foreign',
+      message: { role: 'user', content: '<channel source="foreign">foreign context</channel>' } })))
+    if (fault === 'unbound covered copy') {
+      const copy = coveredEntry(e.entry(30, { type: 'user', uuid: 'copy', message: { role: 'user', content: e.fixture.typed } }))
+      copy.at = copy.value.timestamp = 14; e.own.push(copy)
+    }
+    const reason = fault === 'earlier submitted session' ? 'hazard reused earlier delivery session'
+      : fault === 'reused history session' ? 'hazard session repeated'
+      : fault === 'foreign channel context' ? 'hazard transcript contains foreign channel context'
+      : fault === 'unbound covered copy' ? 'hazard covered copy has no bound send window' : 'hazard native receipt missing or ambiguous'
+    expect(() => freshHazardSession(f)).toThrow(reason)
+  })
 
 async function singleSessionReadbackCLI(e: ReturnType<typeof ordinaryEvidence>, { rows = e.own.map(entry => ({ ...entry.value, timestamp: entry.at })),
   foreign = [] as any[], requireDontAsk = false } = {}) {
@@ -1189,7 +1396,8 @@ async function spoofCLI(e: ReturnType<typeof lateSpoofReference>, mode: string,
   const program = `
     const { existsSync, readFileSync, join, dirname, basename, packedReceiptAdapters, transcriptFiles, readTranscripts,
       receiptJournal, auditReceipts, personaTranscripts, workloadItems, auditedAICorpus, reportFailureOnce, process, console,
-      diagnosticValue, completedAIReadback, nativeChain, nativeInformation, nativeSendBinding, nativeSendWindow, nativeTime, safeSelectedModel } = deps;
+      diagnosticValue, completedAIReadback, coveredCanonicalReceipt, coveredCopyReceipt, coveredOwnReceipt, coveredSendWindow, coveredTakeInView,
+      receiptTakes, nativeChain, nativeInformation, nativeSendBinding, nativeSendWindow, nativeTakeIn, nativeTime, safeSelectedModel } = deps;
     ${declarations}
     const observe = classifierObservation;
     classifierObservation = (options, mode) => { deps.forwarded.push(options); return observe(options, mode); };
@@ -1205,7 +1413,7 @@ async function spoofCLI(e: ReturnType<typeof lateSpoofReference>, mode: string,
       ownershipLogs.push(log)
       return personaTranscripts(key, journal, log, all)
     },
-    workloadItems, auditedAICorpus, diagnosticValue, ...readbackOracle, forwarded,
+    workloadItems, coveredPart, receiptTakes, auditedAICorpus, diagnosticValue, ...readbackOracle, forwarded,
     reportFailureOnce: (_path: string, message: string) => errors.push(message), process, console: { error: () => {} },
   })
   return { code: process.exitCode, forwarded, errors, ownershipLogs, auditCalls }

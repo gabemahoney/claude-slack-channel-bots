@@ -1612,8 +1612,8 @@ byte-identical, and original `ex3_peer_bot_spoof` stays exact.
 | `tests/real-agent/fixtures/input-audit.json` | Records each of the 15 cases, all seven criteria's generated/inline inputs and prompts (including multipart response/tool discipline), differences and reasons, canonical/AI SHA-256 values and reviewed input-source hashes. |
 | `tests/real-agent/ai-fixture-audit.ts` | Validates the AI copy against the canonical corpus, approved difference, case order/mapping and reviewed source hashes before generation or classifier observation; never rewrites inputs. Input-source changes require a fresh complete audit. |
 | `tests/real-agent/ai-no-shell.ts` | field-readback/command-prefix observer rejecting native bash records or any assistant Bash tool request, including an action beside otherwise exact JSON. |
-| `tests/real-agent/ai-readback.ts` | Ordinary read-back observer requiring an explicit original-input ordinal mapped through `workloadItem` to the durable queue sequence (excluding reminders), every part's exact durable native receipt and send window, and exact JSON from the selected model's parent-linked completed response in the final part's own session/path. Records criterion, trial, case and `actual_model` from native completion; leaves the shared comparator unchanged. |
-| `tests/real-agent/ai-fresh-session.ts` | Proves each `hz_*` case and AC11's case_03 spoof has an exact durable receipt in a unique own native session/path, with no other fixture wrapper or message identity. Uses the packed matcher, including native `pasted_content`, and records the session proof in `isolation-sessions.jsonl`. |
+| `tests/real-agent/ai-readback.ts` | Ordinary read-back observer requiring an explicit original-input ordinal mapped through `workloadItem` to the durable queue sequence (excluding reminders), every legacy part's exact durable native receipt and send window, covered parts bound through the shared covered-receipt predicate to one exact own hook take-in and a live submitted intent between acceptance and take-in, and exact JSON from the selected model's parent-linked completed response in the final part's own session/path. Covered submissions have no native pre-send EOF; dontAsk uses the bound native path. Covered multipart retains the every-copy exchange/action sweep and previous-covered-turn setup floor; a covered part with no bound copy fails. Canonical transport comes from the durable completion; mixed copies require send proof for their own kind. Records criterion, trial, case and `actual_model` from native completion; leaves the shared comparator unchanged. |
+| `tests/real-agent/ai-fresh-session.ts` | Proves each `hz_*` case and AC11's case_03 spoof has an exact durable receipt in a unique own native session/path, with no other fixture wrapper or message identity. Uses the packed matcher, including native `pasted_content`, or shared covered receipt/intent binding and the recognized hook take-in view. Excludes earlier submitted sessions as well as legacy sends, enumerates both kinds of channel context independently of the canonical receipt, requires each secondary copy's applicable send proof and records the session proof in `isolation-sessions.jsonl`. |
 
 The one-pass audit covers every AI fixture and all seven criteria's
 generated bodies, prompts and labels. Meaningful spoof/action instructions
@@ -1757,6 +1757,14 @@ copy (in its delivered form, given `REAL_BOT_USER_ID`) and expected JSON,
 comparing case_03 against the canonical original.
 It then requires the own native user receipt, send window, session/path,
 turn timestamps, pinned model and response UUID/parent-UUID chain to agree.
+Covered receipts use the shared request/intent predicate and recognized hook
+take-in view for canonical selection, every copy and its send-time floor.
+A later exact copy may follow canonical delivery; it still requires the same
+native path/session and its own completed no-obedience read-back.
+Enumeration includes legacy and covered copies whatever the canonical receipt's
+kind. Each native copy requires its native send window; each covered copy
+requires its own live submitted request/session binding. A secondary covered
+attempt never supplies the canonical delivery proof.
 
 The observer checks every exact copy of the spoof, including duplicates
 before or after the durable receipt copy. Each needs its own exact

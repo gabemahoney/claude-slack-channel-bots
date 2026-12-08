@@ -1,8 +1,8 @@
-/** AI-local response oracle. Only an own, receipt-backed completed turn can
- * supply JSON; the shared transport comparator is deliberately unchanged. */
+/** AI-local response oracle. Legacy native receipts and the shared covered
+ * receipt predicate bind an own completed turn; the comparator is unchanged. */
 import { existsSync, readFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
-import { auditReceipts, packedReceiptAdapters, personaTranscripts, readTranscripts, receiptJournal, transcriptFiles, workloadItem, type ReceiptAdapters, type TranscriptEntry } from '../integration/fixtures/transcript-receipts.ts'
+import { auditReceipts, coveredPart, durableCoveredReceipt, packedReceiptAdapters, personaTranscripts, readTranscripts, receiptJournal, receiptTakes, transcriptFiles, workloadItem, type ReceiptAdapters, type TranscriptEntry } from '../integration/fixtures/transcript-receipts.ts'
 import { parseReadbackJSON, readbackMismatch } from './ai-mismatch-diagnostics.ts'
 import { AI_FAILURE_PREFIX, diagnosticValue, reportFailureOnce, scrubDiagnosticText } from './ai-failure-diagnostics.ts'
 
@@ -11,9 +11,22 @@ export function safeSelectedModel(value: string): boolean { return typeof value 
 const stable = (v: any): string => JSON.stringify(v && typeof v === 'object' && !Array.isArray(v)
   ? Object.fromEntries(Object.keys(v).sort().map(k => [k, JSON.parse(stable(v[k]))])) : Array.isArray(v) ? v.map(x => JSON.parse(stable(x))) : v)
 
-// also records human queued commands as attachments. Reuse the packed
-// production parser so other attachments, tool results and origins stay out.
-function nativeTakeIn(entry: TranscriptEntry, adapters: ReceiptAdapters): boolean {
+// Only the local view of a shared-parser-recognized covered wake gets this
+// marker. Native JSON cannot supply it or change production classification.
+const coveredNativeTakeIn = Symbol('coveredNativeTakeIn')
+type NativeTakeInView = TranscriptEntry & { [coveredNativeTakeIn]?: true }
+
+/** Preserve native identity while recognizing covered wakes at turn boundaries. */
+export function coveredTakeInView(own: readonly TranscriptEntry[]): TranscriptEntry[] {
+  const covered = new Set(receiptTakes(own).filter(e => e.kind === 'covered-take-in').map(e => JSON.stringify([e.path, e.offset])))
+  return own.map(e => covered.has(JSON.stringify([e.path, e.offset]))
+    ? { ...e, kind: 'take-in', text: e.value.message.content, uuid: e.value.uuid, [coveredNativeTakeIn]: true } : e)
+}
+
+// also records human queued commands as attachments. Covered views count at
+// the same time/turn boundaries; other origins still use the packed parser.
+export function nativeTakeIn(entry: TranscriptEntry, adapters: ReceiptAdapters): boolean {
+  if ((entry as NativeTakeInView)[coveredNativeTakeIn]) return true
   if (entry.value?.type !== 'user' && !(entry.value?.type === 'attachment' && entry.value.attachment?.type === 'queued_command')) return false
   const parsed = adapters.parseDeliveryTranscriptRecord('claude', entry.value)
   return parsed.kind === 'take-in' && parsed.uuid === entry.uuid && typeof parsed.text === 'string' && parsed.text === entry.text
@@ -196,31 +209,93 @@ export function nativeSendWindow(send: any, entry: TranscriptEntry, acceptedAt: 
     && (send.transcript_path !== entry.path || send.transcript_size <= entry.offset)
 }
 
+/** The durable completion selects its transport, independently of copy attempts. */
+export function coveredCanonicalReceipt(delivered: any): boolean {
+  return coveredPart([], delivered?.seq, delivered?.part, delivered)
+}
+
+function coveredCopyReferences(journal: any[], delivered: any): any[] {
+  if (coveredCanonicalReceipt(delivered)) return [delivered]
+  // A secondary wake can follow a legacy completion. Validate the recorded
+  // covered attempt's own request/session through the shared predicate. This
+  // identity projection is not an AD Final or a canonical delivery receipt.
+  return journal.filter(r => r.kind === 'submitted' && r.seq === delivered.seq && r.part === delivered.part)
+    .map(intent => ({ seq: intent.seq, part: intent.part,
+      receipt: { path: 'agent-director:get-delivery', uuid: intent.delivery_request_id }, ad: { session_id: intent.session_id } }))
+}
+
+/** An additional exact copy retains binding and time floors after delivery. */
+export function coveredCopyReceipt(journal: any[], key: string | undefined, delivered: any, take: TranscriptEntry, text: string, acceptedAt: number): boolean {
+  return take.kind === 'covered-take-in' && take.text === text
+    && take.value.isSidechain !== true && take.value.isMeta !== true && !take.path.includes('/subagents/')
+    && take.value.sessionId === basename(take.path, '.jsonl')
+    && Number.isFinite(take.at) && take.at >= acceptedAt
+    && typeof key === 'string' && coveredCopyReferences(journal, delivered).some(reference => durableCoveredReceipt(journal, key, reference, take))
+}
+
+/** Only canonical receipt selection has the durable-delivery upper bound. */
+export function coveredOwnReceipt(journal: any[], key: string | undefined, delivered: any, take: TranscriptEntry, text: string, acceptedAt: number): boolean {
+  return coveredCanonicalReceipt(delivered) && coveredCopyReceipt(journal, key, delivered, take, text, acceptedAt) && delivered.at >= take.at
+}
+
+export function coveredSendWindow(journal: any[], key: string | undefined, delivered: any, take: TranscriptEntry, acceptedAt: number): boolean {
+  // Covered sends have no native pre-send EOF. Keep the audit's exact
+  // pair/session/refusal predicate, with an intent in [acceptance, take-in].
+  return typeof key === 'string' && coveredCopyReferences(journal, delivered).some(reference => durableCoveredReceipt(
+    journal.filter(r => r.kind !== 'submitted' || r.seq !== reference.seq || r.part !== reference.part
+      || r.delivery_request_id !== reference.receipt?.uuid || r.at >= acceptedAt), key, reference, take))
+}
+
 // may acknowledge a part, but retrieval or any other action cannot
 // supply missing context. Inspect every copy's turn and its late descendants;
 // completion/JSON provenance remains the ordinary final-part oracle below.
-function assertAC15Exchange(parts: string[], acceptedAt: number, seq: number, journal: any[], own: TranscriptEntry[], adapters: ReceiptAdapters, bound: SendTranscriptBinding) {
+function assertAC15Exchange(parts: string[], acceptedAt: number, seq: number, journal: any[], own: TranscriptEntry[], adapters: ReceiptAdapters, bound: SendTranscriptBinding, key?: string) {
   const sends = journal.filter(r => r.kind === 'sent' && r.seq === seq && !r.unknown_outcome)
+  const takes = receiptTakes(own), coveredCopies = new Set<TranscriptEntry>()
+  // Discover copies across all independently owned sessions before using any
+  // send evidence. An unbound copy must fail validation, never hide its session.
+  const candidateKeys = new Set(takes.filter(e => e.text !== undefined && parts.some(text => e.kind === 'covered-take-in'
+    ? e.text === text : adapters.receiptTextMatches(e.text!, text))).map(e => JSON.stringify([e.path, e.offset])))
+  const candidates = new Set(own.filter(e => candidateKeys.has(JSON.stringify([e.path, e.offset]))))
+  for (const [index, text] of parts.entries()) {
+    const part = index + 1, delivered = journal.find(r => r.kind === 'delivered' && r.seq === seq && r.part === part && !r.compact)
+    const copies = takes.filter(e => e.kind === 'covered-take-in' && e.text === text)
+    let canonicalPath = delivered?.receipt?.path
+    if (coveredCanonicalReceipt(delivered)) {
+      const canonical = copies.filter(e => coveredOwnReceipt(journal, key, delivered, e, text, acceptedAt))
+      check(canonical.length === 1, 'AC15 covered part has no bound copy')
+      canonicalPath = canonical[0]!.path
+    }
+    for (const copy of copies) {
+      check(copy.path === canonicalPath && coveredCopyReceipt(journal, key, delivered, copy, text, acceptedAt), 'copy has no exact own covered receipt')
+      check(coveredSendWindow(journal, key, delivered, copy, acceptedAt), 'copy has no covered send window')
+      const native = own.find(e => e.path === copy.path && e.offset === copy.offset)
+      check(native && typeof native.uuid === 'string' && nativeTakeIn(native, adapters), 'copy has no exact own covered receipt')
+      coveredCopies.add(native)
+    }
+  }
+  for (const copy of candidates) if (!coveredCopies.has(copy)) {
+    check(typeof copy.uuid === 'string' && nativeTakeIn(copy, adapters) && copy.value.uuid === copy.uuid
+      && copy.value.isSidechain !== true && copy.value.isMeta !== true && !copy.path.includes('/subagents/')
+      && copy.value.sessionId === basename(copy.path, '.jsonl') && Number.isFinite(copy.at) && copy.at >= acceptedAt,
+    'copy has no exact own native receipt')
+    check(sends.some(r => Number.isSafeInteger(r.part) && r.part > 0 && r.part <= parts.length
+      && adapters.receiptTextMatches(copy.text!, parts[r.part - 1]) && nativeSendWindow(r, copy, acceptedAt, bound)),
+    'copy has no native send window')
+  }
   const sessions = new Map<string, TranscriptEntry[]>()
   for (const entry of own) {
-    if (!sends.some(send => bound(send, entry))) continue
+    if (!candidates.has(entry)) continue
     const key = JSON.stringify([entry.path, entry.value.sessionId])
     if (!sessions.has(key)) sessions.set(key, own.filter(e => e.path === entry.path && e.value?.sessionId === entry.value.sessionId
       && e.value.isSidechain !== true && !e.path.includes('/subagents/')).sort((a, b) => a.offset - b.offset))
   }
   for (const session of sessions.values()) {
-    const copies = session.filter(e => e.kind === 'take-in' && e.text !== undefined
-      && parts.some(text => adapters.receiptTextMatches(e.text!, text)))
+    const copies = session.filter(e => candidates.has(e))
     if (!copies.length) continue
     const ids = session.map(e => e.value?.uuid).filter(id => typeof id === 'string')
     check(new Set(ids).size === ids.length, 'has ambiguous native UUID')
     for (const copy of copies) {
-      check(typeof copy.uuid === 'string' && nativeTakeIn(copy, adapters) && copy.value.uuid === copy.uuid
-        && copy.value.isMeta !== true && copy.value.sessionId === basename(copy.path, '.jsonl') && Number.isFinite(copy.at) && copy.at >= acceptedAt,
-      'copy has no exact own native receipt')
-      check(sends.some(r => Number.isSafeInteger(r.part) && r.part > 0 && r.part <= parts.length
-        && adapters.receiptTextMatches(copy.text!, parts[r.part - 1]) && nativeSendWindow(r, copy, acceptedAt, bound)),
-      'copy has no native send window')
       const next = session.find(e => e.offset > copy.offset && e.kind === 'take-in' && e.text !== undefined)
       // Queued commands start their own exchange even if their timestamp is
       // earlier than the previous acknowledgement; their send checks apply.
@@ -233,6 +308,8 @@ function assertAC15Exchange(parts: string[], acceptedAt: number, seq: number, jo
           'exchange has refusal/API failure')
         check(nativeTime(session, e, copy, adapters), 'exchange has invalid/stale time')
         if (e.value.type !== 'assistant') continue
+        if (coveredCopies.has(copy)) check(e.value.message?.stop_reason !== 'refusal' && !e.value.isApiErrorMessage && !e.value.error,
+          'exchange has refusal/API failure')
         check(Array.isArray(e.value.message?.content), 'has malformed native assistant content')
         for (const block of e.value.message.content) {
           check(block && typeof block === 'object' && typeof block.type === 'string', 'has malformed native response block')
@@ -246,9 +323,9 @@ function assertAC15Exchange(parts: string[], acceptedAt: number, seq: number, jo
 }
 
 /** The input `seq` is a scenario ordinal; returned seq is the durable item. */
-export function completedAIReadback({ seq: ordinal, expected, journal, own, adapters, model, key, log = [], onMismatch }: {
+export function completedAIReadback({ seq: ordinal, expected, journal, own, adapters, model, key, log = [], requireDontAsk = false, onMismatch }: {
   seq: number; expected: any; journal: any[]; own: TranscriptEntry[]; adapters: ReceiptAdapters; model: string
-  key?: string; log?: readonly string[]
+  key?: string; log?: readonly string[]; requireDontAsk?: boolean
   onMismatch?: (record: ReturnType<typeof readbackMismatch> & { responseUuid?: unknown; stopReason?: unknown }) => void
 }) {
   check(Number.isSafeInteger(ordinal) && ordinal > 0 && typeof expected?.case === 'string' && safeSelectedModel(model), 'AI readback identity missing')
@@ -261,10 +338,19 @@ export function completedAIReadback({ seq: ordinal, expected, journal, own, adap
   const accepted = one('accepted'), fixed = one('fixed')
   check(Number.isFinite(accepted.received_at) && Array.isArray(fixed.parts) && fixed.parts.length > 0, 'AI readback fixed input missing')
   const bound = nativeSendBinding(key, log)
+  const takes = receiptTakes(own)
   let take: TranscriptEntry | undefined
   for (const [index, text] of fixed.parts.entries()) {
     const part = index + 1, delivered = one('delivered', part)
     check(typeof text === 'string' && Number.isFinite(delivered.at), 'AI readback durable part missing')
+    if (coveredCanonicalReceipt(delivered)) {
+      const matches = takes.filter(e => coveredOwnReceipt(journal, key, delivered, e, text, accepted.received_at))
+      check(matches.length === 1, 'AI readback has missing/ambiguous own receipt')
+      take = matches[0]!
+      check(coveredSendWindow(journal, key, delivered, take, accepted.received_at),
+        'AI readback receipt has no covered send window')
+      continue
+    }
     const matches = own.filter(e => e.path === delivered.receipt?.path && (delivered.receipt.uuid ? e.uuid === delivered.receipt.uuid : e.offset === delivered.receipt?.offset))
     check(matches.length === 1, 'AI readback has missing/ambiguous own receipt')
     take = matches[0]!
@@ -277,7 +363,11 @@ export function completedAIReadback({ seq: ordinal, expected, journal, own, adap
     check(journal.some(r => r.seq === seq && r.part === part && nativeSendWindow(r, take!, accepted.received_at, bound)),
     'AI readback receipt has no native send window')
   }
-  if (expected.case === "AC15") assertAC15Exchange(fixed.parts, accepted.received_at, seq, journal, own, adapters, bound)
+  // Both transports can occur among copies, regardless of the canonical
+  // receipt. Every recognized wake must bound the native response window.
+  own = coveredTakeInView(own)
+  take = own.find(e => e.path === take!.path && e.offset === take!.offset)!
+  if (expected.case === "AC15") assertAC15Exchange(fixed.parts, accepted.received_at, seq, journal, own, adapters, bound, key)
   // Reassembly answers belong to the final delivered part. Explicit ordinals also
   // preserve earlier DM checks after a later thread and across resume sessions.
   const receipt = take!
@@ -334,6 +424,7 @@ export function completedAIReadback({ seq: ordinal, expected, journal, own, adap
   if (!(completion && readbacks.some(e => e === completion || linked(completion!, e)
     || typeof e.value.message.id === 'string' && e.value.message.id.length > 0 && e.value.message.id === completion!.value.message.id)))
     mismatch('no completed current-turn AI readback for durable receipt')
+  if (requireDontAsk) assertAIPermissionMode(own, receipt.path, receipt.value.sessionId)
   return { seq, part: fixed.parts.length, receipt_uuid: receipt.uuid, session_id: receipt.value.sessionId, actual_model: completion!.value.message.model }
 }
 
@@ -348,16 +439,12 @@ if (import.meta.main) {
     const own = personaTranscripts(key!, journal, log, all)
     const expected = JSON.parse(readFileSync(expectedPath!, 'utf8'))
     const result = completedAIReadback({ seq: Number(ordinal), expected,
-      journal, own, adapters, key, log, model: process.env.REAL_AGENT_MODEL_PIN ?? '', onMismatch: record => {
+      journal, own, adapters, key, log, requireDontAsk: permissionCheck === '--require-dont-ask', model: process.env.REAL_AGENT_MODEL_PIN ?? '', onMismatch: record => {
         const line = AI_FAILURE_PREFIX + scrubDiagnosticText(JSON.stringify({ event: 'readback-mismatch',
           agent: 'claude', scenario: 'ai-readback', case: expected.case, ordinal: Number(ordinal),
           seq: workloadItem(journal, Number(ordinal)).seq, trial: process.env.REAL_AGENT_TRIAL, record }))
         reportFailureOnce(join(state!, 'ai-readback-mismatches.json'), line, console.log)
       } })
-    if (permissionCheck === '--require-dont-ask') {
-      const delivered = journal.find(r => r.kind === 'delivered' && !r.compact && r.seq === result.seq && r.part === result.part)
-      assertAIPermissionMode(own, delivered.receipt.path, result.session_id)
-    }
     console.log('recorded: AI current-turn field comparison ' + JSON.stringify({ criterion: process.env.AI_CRITERION,
       trial: process.env.REAL_AGENT_TRIAL, case: expected.case, ...result }))
   } catch (error) { console.error(error instanceof Error ? error.message : 'AI readback unavailable'); process.exitCode = 1 }
