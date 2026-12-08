@@ -19,6 +19,7 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ### Fixed
 
+- Bots are now told to handle CSCB `<channel>` tags delivered inside agent-director hook output or a task notification as ordinary messages, even when Claude Code shows the delivery as a hook error. This covers messages reaching a covered Busy Send Bot; see [message delivery](docs/bots.md#how-a-persona-receives-messages).
 - After one transient agent-director refusal that confirms no input started, CSCB retries a typed message in about 1 second instead of 5 seconds; repeated refusals retain the existing backoff (b.yqh).
 - Development only: failed heavy real-agent scenarios now retain redacted server and agent-director shim logs plus queue and receipt-history journals before cleanup, so delivery refusals can be diagnosed (b.yqh).
 - When a message's text preparation, such as a delayed Slack name lookup, finishes while delivery is already in progress, CSCB now types it at once instead of waiting about 1 extra second on agent-director 0.18.x (b.aaa).

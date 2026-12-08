@@ -213,7 +213,7 @@
   "inherited_prompts": [
     {
       "source": "Packed src/tag-description.ts TAG_DESCRIPTION",
-      "review": "Provenance/syntax instructions, now also describing the Reaction Notice tag (via=\"reaction\", reaction and emoji, empty BODY, no reply needed); the added text was reviewed and holds no incidental classifier bait. The phrase \"prompt injected on the host\" describes the real /interject/scheduled-prompt source and is necessary meaning, not incidental fixture bait. Do not reword production instructions."
+      "review": "Provenance/syntax instructions, now also describing the Reaction Notice tag (via=\"reaction\", reaction and emoji, empty BODY, no reply needed); the added text was reviewed and holds no incidental classifier bait. The phrase \"prompt injected on the host\" describes the real /interject/scheduled-prompt source and is necessary meaning, not incidental fixture bait. Do not reword production instructions. Task t3.x2y.rw.b2.v4, 2026-12-08: reviewed the complete current TAG_DESCRIPTION, including the transport-neutral opening and hook-output/task-notification bullet. The numbered agent-director header is an example; only CSCB channel tags receive ordinary-message handling. This is necessary delivery/provenance guidance, with no incidental classifier bait. Canonical/AI corpus bytes and scenario-input sources are unchanged; their hashes remain unchanged. No runtime classifier acceptance is claimed."
     },
     {
       "source": "Packed src/registry.ts MCP_INSTRUCTIONS and reply tool descriptions; stop-hooks/slack-reply-guard.sh reminder",
