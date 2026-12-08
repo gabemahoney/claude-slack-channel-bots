@@ -1708,6 +1708,8 @@ const CODEX_DELIVERY_PATH = join(TESTS_DIR, 'real-agent', 'codex-delivery.ts')
 const UPGRADE_ENTRY_PATH = join(INTEGRATION_DIR, 'fixtures', 'shared-channel-upgrade-case.ts')
 const DELIVERY_UPGRADE_ENTRY_PATH = join(INTEGRATION_DIR, 'fixtures', 'agent-delivery-upgrade-case.ts')
 const IMAGE_GUARDED_TS_PATHS: readonly string[] = [FMK_DRIVER_PATH, STUB_MCP_SESSION_PATH, SWITCH_OVER_PATH, FMK_TEXTS_PATH, CODEX_DELIVERY_PATH, join(INTEGRATION_DIR, 'fixtures', 'displayed-states.ts'), join(INTEGRATION_DIR, 'fixtures', 'shared-stub-permission.ts'), UPGRADE_ENTRY_PATH, DELIVERY_UPGRADE_ENTRY_PATH, join(INTEGRATION_DIR, 'fixtures', 'busy-kill-resume-driver.ts'), join(INTEGRATION_DIR, 'fixtures', 'busy-kill-resume-stat.ts'), ...['legacy-native-input.ts', 'covered-custody-driver.ts', 'custody-gate-mcp.ts'].map(name => join(TESTS_DIR, 'real-agent', name))]
+// Dual-use helpers defer all CLI work to their import.meta.main block.
+const MAIN_ONLY_IMAGE_GUARDED_TS_PATHS = [join(TESTS_DIR, 'real-agent', 'pane-evidence.ts')]
 const CODEX_IMPORT_ONLY_PATHS = ['codex-guards.ts', 'codex-evidence.ts', 'codex-ai.ts', 'codex-gate.ts', 'codex-crash-barrier.ts'].map(name => join(TESTS_DIR, 'real-agent', name))
 // Every non-node static edge is exact and its destination is audited too.
 const CODEX_IMPORT_GRAPH: Record<string, readonly string[]> = {
@@ -2465,6 +2467,54 @@ function driverGuardFindings(file: string, source: string): string[] {
   return findings
 }
 
+/** A separate contract for dual-use helpers; whole-driver rules stay unchanged.
+ * At import time only node: imports and declarations may run. The sole main
+ * block must refuse outside the image before its first other statement. */
+function mainOnlyGuardFindings(file: string, source: string): string[] {
+  const sf = parse(source, file)
+  const findings = nodeOnlyImportFindings(file, sf, 'main-only-static-import', 'runs before the main-only image refusal')
+  let entries = 0
+  for (const statement of sf.statements) {
+    if (staticLoadOf(statement) !== undefined || ts.isFunctionDeclaration(statement)
+      || ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) continue
+    if (ts.isIfStatement(statement) && statement.expression.getText(sf) === 'import.meta.main'
+      && ts.isBlock(statement.thenStatement) && !statement.elseStatement) {
+      entries++
+      const first = statement.thenStatement.statements[0]
+      if (!first || !isDriverMarkerCheck(first, sf)) findings.push(`${file}:${finding(sf, statement, 'main-only-marker-first: CLI refusal must precede every other statement')}`)
+    } else findings.push(`${file}:${finding(sf, statement, 'main-only-import: executable statement at import time')}`)
+  }
+  if (entries !== 1) findings.push(`${file}:1: main-only-entry-count: expected one main-only CLI block`)
+  return findings
+}
+
+/** Execute only the actual top-level entry statements with inert fs/stdin/write
+ * boundaries. Declarations have no import-time effects, as the AST audit above
+ * requires. No image entrypoint, native process or filesystem action runs. */
+async function mainOnlyEntryProbe(source: string, main: boolean) {
+  const sf = parse(source), events: string[] = [], exited = {}
+  const executable = sf.statements.filter(statement => staticLoadOf(statement) === undefined
+    && !ts.isFunctionDeclaration(statement) && !ts.isInterfaceDeclaration(statement) && !ts.isTypeAliasDeclaration(statement))
+    .map(statement => statement.getText(sf)).join('\n').replaceAll('import.meta.main', 'main')
+  const context = {
+    main,
+    existsSync: (_path: string) => { events.push('marker'); return false },
+    openSync: () => { events.push('write'); return 1 },
+    writeFileSync: () => { events.push('write') },
+    closeSync: () => { events.push('close') },
+    constants: {},
+    retainPaneEvidence: async () => { events.push('write') },
+    Bun: { stdin: { text: async () => { events.push('stdin'); return '{"pane":"inert fixture"}' } } },
+    process: { argv: ['bun', 'pane-evidence.ts', '/inert/output'], exitCode: 0,
+      exit: (code: number) => { events.push('exit:' + code); throw exited } },
+  }
+  const program = `const { ${Object.keys(context).join(', ')} } = context; return (async () => { ${executable} })()`
+  const run = new Function('context', new Bun.Transpiler({ loader: 'ts' }).transformSync(program))
+  let unexpected = false
+  try { await run(context) } catch (error) { unexpected = error !== exited }
+  return { events, unexpected }
+}
+
 /** Every `tests/integration/test-*.sh`, read from the directory. */
 function integrationScripts(): string[] {
   return readdirSync(INTEGRATION_DIR, { withFileTypes: true })
@@ -2874,6 +2924,60 @@ describe('static audit: the /ci image marker and SCENARIO_ROOT checks come first
       expect(driverGuardFindings(relative(REPO_ROOT, path), readFileSync(path, 'utf-8'))).toEqual([])
     })
   })
+})
+
+describe('main-only image helper entry and import boundary', () => {
+  test('the closed main-only inventory retains pane-evidence.ts separately from whole drivers', () => {
+    expect(MAIN_ONLY_IMAGE_GUARDED_TS_PATHS.map(path => basename(path))).toEqual(['pane-evidence.ts'])
+    for (const path of MAIN_ONLY_IMAGE_GUARDED_TS_PATHS) {
+      expect(existsSync(path)).toBe(true)
+      expect(IMAGE_GUARDED_TS_PATHS).not.toContain(path)
+    }
+  })
+
+  for (const path of MAIN_ONLY_IMAGE_GUARDED_TS_PATHS) {
+    const file = relative(REPO_ROOT, path), source = readFileSync(path, 'utf8')
+    const refusal = "  if (!existsSync('/etc/cscb-ci-image')) process.exit(1)\n"
+    test('current main-only helper has node-only imports and guarded CLI work: ' + file, () => {
+      expect(mainOnlyGuardFindings(file, source)).toEqual([])
+      // Do not relax the whole-file rule to accommodate this dual-use module.
+      expect(driverGuardFindings(file, source).length).toBeGreaterThan(0)
+    })
+    test('importing the main-only helper executes no I/O: ' + file, async () => {
+      expect(mainOnlyGuardFindings(file, source)).toEqual([])
+      expect(await mainOnlyEntryProbe(source, false)).toEqual({ events: [], unexpected: false })
+    })
+    test('main-only CLI refuses before stdin or output outside the image: ' + file, async () => {
+      expect(mainOnlyGuardFindings(file, source)).toEqual([])
+      expect(await mainOnlyEntryProbe(source, true)).toEqual({ events: ['marker', 'exit:1'], unexpected: false })
+    })
+    test.each(['removed', 'after-stdin', 'after-write'])(
+      'main-only guard detects a refusal %s on a scratch copy', async mode => {
+        const root = mkdtempSync(join(tmpdir(), 'main-only-refusal-'))
+        try {
+          let changed = source.replace(refusal, '')
+          if (mode !== 'removed') changed = changed.replace("  let envelope = ''", (mode === 'after-stdin'
+            ? '  await Bun.stdin.text()\n' : "  await retainPaneEvidence('/inert/output', '{}', {})\n") + refusal + "  let envelope = ''")
+          expect(changed).not.toBe(source)
+          const copy = join(root, 'pane-evidence.ts'); writeFileSync(copy, changed)
+          const candidate = readFileSync(copy, 'utf8')
+          expectNamedFindings(mainOnlyGuardFindings(file, candidate), file, 'main-only-marker-first')
+          expect(await mainOnlyEntryProbe(candidate, true)).not.toEqual({ events: ['marker', 'exit:1'], unexpected: false })
+        } finally { rmSync(root, { recursive: true, force: true }) }
+      })
+    test.each([
+      ['relative static import', source + '\nimport "./unreviewed.ts"'],
+      ['type-only static import', source + '\nimport type { Value } from "./unreviewed.ts"'],
+      ['static re-export', source + '\nexport { value } from "./unreviewed.ts"'],
+      ['top-level I/O', source + "\nopenSync('/inert/output')"],
+      ['unguarded entry', source.replace('if (import.meta.main)', 'if (true)')],
+      ['import-time else', source + " else { openSync('/inert/output') }"],
+      ['zero exit', source.replace('process.exit(1)', 'process.exit(0)')],
+    ])('main-only import/entry audit rejects %s', (_name, changed) => {
+      expect(changed).not.toBe(source)
+      expect(mainOnlyGuardFindings(file, changed).length).toBeGreaterThan(0)
+    })
+  }
 })
 
 // ---------------------------------------------------------------------------

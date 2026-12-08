@@ -6,6 +6,17 @@ SCENARIO_AD_START=0.17.0
 source "$(dirname "$0")/../integration/lib/scenario.sh"
 source "$(dirname "$0")/../integration/lib/real-scenario.sh"
 real_prepare "${REAL_AGENT_CLAUDE_VERSION:-2.1.296}"
+# Save the classic renderer choice for this legacy fixture only.
+python3 - "${HOME}/.claude/settings.json" <<'RENDERER' || fail 'legacy native renderer seed failed'
+import json, os, sys
+path = sys.argv[1]
+with open(path) as f:
+    settings = json.load(f)
+settings['tui'] = 'default'
+with os.fdopen(os.open(path, os.O_WRONLY | os.O_TRUNC), 'w') as f:
+    os.fchmod(f.fileno(), 0o600)
+    json.dump(settings, f)
+RENDERER
 real_persona legacynative 'For the input legacy normalization fixture respond with exactly LEGACY-NATIVE-ACK, then end your turn. Use no tools.' '' typed
 real_write_config
 real_start_stub
@@ -37,7 +48,15 @@ ad_capture spawn --agent claude --instance-id "${INSTANCE}" --cwd "${REAL_WORK}"
 date +%s%3N > "${SCENARIO_ROOT}/legacy-native-spawn-returned-at-ms"
 (( AD_RC == 0 )) || fail 'legacy native fixture launch failed'
 wait_until 180 'legacy native session was not ready' cscb_run bun "${DRIVER}" ready "${INSTANCE}" "${REAL_WORK}"
-cscb_run bun "${DRIVER}" send "${INSTANCE}" "${REAL_WORK}" || fail 'legacy native input failed; not retried'
+if ! cscb_run bun "${DRIVER}" send "${INSTANCE}" "${REAL_WORK}"; then
+    if [[ -n "${REAL_AGENT_EVIDENCE_DIR:-}" ]]; then
+        # Human-only evidence: decode and withhold credential fragments before
+        # retention. No pane text supplies state, readiness or a verdict.
+        ( umask 077; ad read-pane --instance-id "${INSTANCE}" --n-lines 80 2>/dev/null \
+            | bun "${SCENARIO_FIXTURES}/../../real-agent/pane-evidence.ts" "${REAL_AGENT_EVIDENCE_DIR}/legacy-native-send-pane.txt" ) >/dev/null 2>&1 || true
+    fi
+    fail 'legacy native input failed; not retried'
+fi
 wait_until 180 'legacy native input/answer did not complete exactly once' cscb_run bun "${DRIVER}" complete "${INSTANCE}" "${REAL_WORK}"
 cscb_run "${SCENARIO_CLI}" stop --stop-bots > "${SCENARIO_ROOT}/legacy-native-stop.out" 2>&1 \
     || fail 'legacy native stop --stop-bots teardown failed'

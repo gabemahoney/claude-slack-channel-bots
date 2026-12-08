@@ -1,16 +1,17 @@
 /** Pure transcript/plan controls; no AD, model, tmux, Docker or network. */
 import { expect, spyOn, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { AssertionError } from 'node:assert'
-import { fakeToken, BOT_TOKEN_PREFIX, assertNoLeak } from './test-helpers/credentials.ts'
+import { fakeToken, BOT_TOKEN_PREFIX, assertNoLeak, writtenFile } from './test-helpers/credentials.ts'
 import { legacyNativeReady, legacyNativeReadinessWindow, legacyNativeProof, LEGACY_NATIVE_ACK, LEGACY_NATIVE_INPUT } from './real-agent/legacy-native-proof.ts'
 import { parseDeliveryTranscriptRecord, receiptTextMatches } from '../src/delivery-receipt.ts'
 import type { TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
 import { cannedGetResult, cannedStatusResult, cannedFindMissing, makeStubClient } from './test-helpers/agent-director-stub.ts'
 import { nativeDriverControl } from './real-agent/native-driver-control.ts'
+import { retainPaneEvidence } from './real-agent/pane-evidence.ts'
 import { AI_CRITERIA, GATE_SLUGS, HEAVY_SCRIPTS, assertJobComplete, discoverGateScripts, matrixOptions, matrixPlan, parseResultLine, selectedClaudePlan } from '../scripts/real-agent-matrix.ts'
 
 const adapters = { parseDeliveryTranscriptRecord, receiptTextMatches }
@@ -475,6 +476,180 @@ test.each(['finished', 'kill-finished', 'delete'])('legacy teardown test-107 ret
   expect(r.status).toBe(1)
   expect(r.output).toContain(mode === 'delete' ? 'run delete from a parent other than' : 'run a finished-row kill')
 })
+function legacyRendererSeed(source: string) {
+  const match = source.match(/^python3 - "\$\{HOME\}\/\.claude\/settings\.json" <<'RENDERER' \|\| fail '[^'\n]+'\n[\s\S]*?^RENDERER$/m)
+  if (!match) throw new Error('test-107 lacks the renderer settings seed')
+  return match[0]
+}
+function legacySendFailure(source: string) {
+  const match = source.match(/^if ! cscb_run bun "\$\{DRIVER\}" send "\$\{INSTANCE\}" "\$\{REAL_WORK\}"; then\n[\s\S]*?^fi$/m)
+  if (!match) throw new Error('test-107 lacks the failure-only pane evidence branch')
+  return match[0]
+}
+
+test.each(['renderer', 'failure-capture'])(
+  'test-107 pins its renderer seed and opaque failed-send capture: %s', kind => {
+    const source = readFileSync(join(import.meta.dir, 'real-agent/test-107-fmk-real-legacy-input.sh'), 'utf8')
+    if (kind === 'renderer') {
+      const seed = legacyRendererSeed(source)
+      expect(source.indexOf(seed)).toBeGreaterThan(source.indexOf('\nreal_prepare '))
+      expect(source.indexOf(seed) + seed.length).toBeLessThan(source.indexOf('\nad_capture spawn '))
+      expect(seed).toContain("settings['tui'] = 'default'")
+      expect(readFileSync(join(import.meta.dir, 'integration/lib/real-scenario.sh'), 'utf8')).not.toMatch(/\btui\b/)
+    } else {
+      const branch = legacySendFailure(source)
+      expect(branch.match(/cscb_run bun .* send /g)).toHaveLength(1)
+      expect(branch.match(/ad read-pane /g)).toHaveLength(1)
+      expect(branch).toContain('if [[ -n "${REAL_AGENT_EVIDENCE_DIR:-}" ]]; then')
+      expect(branch).toContain('ad read-pane --instance-id "${INSTANCE}" --n-lines 80 2>/dev/null')
+      expect(branch).toContain('| bun "${SCENARIO_FIXTURES}/../../real-agent/pane-evidence.ts" "${REAL_AGENT_EVIDENCE_DIR}/legacy-native-send-pane.txt"')
+      expect(branch).toContain('umask 077')
+      expect(branch).toContain(') >/dev/null 2>&1 || true')
+      expect(branch.trimEnd()).toEndWith("fail 'legacy native input failed; not retried'\nfi")
+      expect(source.match(/legacy-native-send-pane\.txt/g)).toHaveLength(1)
+    }
+  })
+
+// Renderer/capture runtime controls.
+
+test.each([undefined, 'fullscreen'])('test-107 renderer seed merges prepared settings without dropping keys: %s', previous => {
+  const root = mkdtempSync(join(process.env.HOME!, 'legacy-renderer-seed-'))
+  try {
+    mkdirSync(join(root, '.claude'))
+    const path = join(root, '.claude/settings.json')
+    const settings = { permissions: { allow: ['inert tool'], defaultMode: 'dontAsk' }, autoUpdatesChannel: 'stable',
+      enableAllProjectMcpServers: true, model: 'inert-model', availableModels: ['inert-model'],
+      fallbackModel: [], opaque: { retained: true }, ...(previous ? { tui: previous } : {}) }
+    writeFileSync(path, JSON.stringify(settings), { mode: 0o640 })
+    const seed = legacyRendererSeed(readFileSync(join(import.meta.dir, 'real-agent/test-107-fmk-real-legacy-input.sh'), 'utf8'))
+    const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-c', "set -euo pipefail\nfail() { exit 1; }\n" + seed], {
+      encoding: 'utf8', timeout: 2000, env: hostSafeChildEnv(root, { tools: ['python3'] }) })
+    expect(result.status).toBe(0); expect(result.stdout).toBe(''); expect(result.stderr).toBe('')
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ ...settings, tui: 'default' })
+    expect(statSync(path).mode & 0o777).toBe(0o600)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test.each([
+  { send: 0, evidence: true, ad: 0, sink: 0 },
+  { send: 7, evidence: true, ad: 0, sink: 0 },
+  { send: 7, evidence: false, ad: 0, sink: 0 },
+  { send: 7, evidence: true, ad: 8, sink: 0 },
+  { send: 7, evidence: true, ad: 0, sink: 9 },
+])('test-107 failure-only evidence never retries or replaces the original outcome: %j', scenario => {
+  const root = mkdtempSync(join(process.env.HOME!, 'legacy-pane-branch-'))
+  try {
+    const secret = fakeToken(BOT_TOKEN_PREFIX, 'inert-pane-canary'), callsPath = join(root, 'calls')
+    const branch = legacySendFailure(readFileSync(join(import.meta.dir, 'real-agent/test-107-fmk-real-legacy-input.sh'), 'utf8'))
+    // Inert boundaries only. The stand-in sink discards synthetic bytes; the
+    // next control exercises the actual envelope sanitizer and private file retention.
+    const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-c', `set -euo pipefail
+DRIVER=/fixture/legacy-native-input.ts
+INSTANCE=legacy-inert
+REAL_WORK=/fixture/work
+cscb_run() { printf 'send\n' >> "$CALLS"; return "$SEND_STATUS"; }
+ad() {
+  printf 'capture:%s\n' "$*" >> "$CALLS"
+  printf '%s\n' "$PANE_CANARY"
+  printf '%s\n' "$PANE_CANARY" >&2
+  return "$AD_STATUS"
+}
+bun() { printf 'sink:%s:%s\n' "$1" "$2" >> "$CALLS"; cat >/dev/null; return "$SINK_STATUS"; }
+fail() { printf 'fail:%s\n' "$1" >> "$CALLS"; printf '%s\n' "$1" >&2; exit 1; }
+${branch}
+`], { encoding: 'utf8', timeout: 2000, env: hostSafeChildEnv(root, { tools: ['cat'], extras: {
+      CALLS: callsPath, SEND_STATUS: String(scenario.send), AD_STATUS: String(scenario.ad), SINK_STATUS: String(scenario.sink),
+      PANE_CANARY: secret, SCENARIO_FIXTURES: join(root, 'fixtures'),
+      ...(scenario.evidence ? { REAL_AGENT_EVIDENCE_DIR: join(root, 'evidence') } : {}),
+    } }) })
+    assertNoLeak({ result, calls: writtenFile(callsPath) })
+    expect(result.error).toBeUndefined(); expect(result.signal).toBeNull()
+    expect(result.status).toBe(scenario.send === 0 ? 0 : 1)
+    expect(result.stdout).toBe('')
+    expect(result.stderr).toBe(scenario.send === 0 ? '' : 'legacy native input failed; not retried\n')
+    const calls = readFileSync(callsPath, 'utf8').trim().split('\n')
+    expect(calls[0]).toBe('send')
+    expect(calls.filter(line => line === 'send')).toHaveLength(1)
+    if (scenario.send !== 0) expect(calls.at(-1)).toBe('fail:legacy native input failed; not retried')
+    const captures = calls.filter(line => line.startsWith('capture:')), sinks = calls.filter(line => line.startsWith('sink:'))
+    expect(captures).toEqual(scenario.send !== 0 && scenario.evidence ? ['capture:read-pane --instance-id legacy-inert --n-lines 80'] : [])
+    expect(sinks).toEqual(scenario.send !== 0 && scenario.evidence
+      ? ['sink:' + join(root, 'fixtures') + '/../../real-agent/pane-evidence.ts:' + join(root, 'evidence/legacy-native-send-pane.txt')] : [])
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+function assertNoCredentialFragment(text: string, secrets: readonly string[]) {
+  const compact = text.replace(/[\s\p{White_Space}]/gu, '')
+  const leaked = secrets.some(secret => {
+    const value = secret.replace(/[\s\p{White_Space}]/gu, '')
+    for (let i = 0; i + 8 <= value.length; i++) if (compact.includes(value.slice(i, i + 8))) return true
+    return false
+  })
+  // Report only a boolean on failure, never secret text or a fragment.
+  expect(leaked).toBe(false)
+}
+
+test.each(['split-rows', 'short-wrapped-rows', 'capture-start', 'capture-end', 'wrapped-slack', 'unicode-whitespace', 'invalid-json', 'missing-pane', 'non-string-pane', 'clean', 'clean-with-env'])(
+  'pane retention withholds unsafe AD envelopes and masks safe text: %s', async mode => {
+    const root = mkdtempSync(join(process.env.HOME!, 'legacy-pane-envelope-'))
+    try {
+      const path = join(root, 'legacy-native-send-pane.txt')
+      const secret = fakeToken('', 'environment-key'), prefixed = fakeToken(BOT_TOKEN_PREFIX, 'wrapped-known'), unknown = fakeToken(BOT_TOKEN_PREFIX, 'mask-unknown')
+      const cut = Math.floor(secret.length / 2), tokenCut = Math.floor(prefixed.length / 2)
+      let pane = mode === 'clean-with-env' ? 'clean fixture\n' : 'clean fixture\n' + unknown + '\n'
+      if (mode === 'split-rows') pane = secret.slice(0, cut) + '\n  ' + secret.slice(cut)
+      if (mode === 'short-wrapped-rows') pane = secret.match(/.{1,4}/g)!.join('\n')
+      if (mode === 'capture-start') pane = secret.slice(cut) + '\ncontinuation fixture'
+      if (mode === 'capture-end') pane = 'fixture tail\n' + secret.slice(-12)
+      if (mode === 'wrapped-slack') pane = prefixed.slice(0, tokenCut) + '\n' + prefixed.slice(tokenCut)
+      if (mode === 'unicode-whitespace') pane = secret.slice(0, cut) + '\u0085\t\u00a0' + secret.slice(cut)
+      const envelope = mode === 'invalid-json' ? '{not JSON' : mode === 'missing-pane' ? JSON.stringify({ message: secret.slice(-12) })
+        : mode === 'non-string-pane' ? JSON.stringify({ pane: [pane] }) : JSON.stringify({ instance_id: 'legacy-inert', pane })
+      await retainPaneEvidence(path, envelope, mode === 'clean' ? {} : { CI_TEST_API_KEY: secret, SLACK_BOT_TOKEN: prefixed })
+      const text = readFileSync(path, 'utf8')
+      assertNoCredentialFragment(text, [secret, prefixed, unknown])
+      assertNoLeak({ file: writtenFile(path) })
+      expect(text).toBe(mode === 'clean' ? 'clean fixture\n[redacted]\n' : mode === 'clean-with-env' ? 'clean fixture\n' : '[omit]\n')
+      expect(statSync(path).mode & 0o777).toBe(0o600)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+test.each(['KEY', 'TOKEN', 'SECRET', 'PASSWORD', 'AUTH', 'CREDENTIAL'])(
+  'pane retention checks every credential-name class: %s', async name => {
+    const root = mkdtempSync(join(process.env.HOME!, 'legacy-pane-secret-class-'))
+    try {
+      const path = join(root, 'pane.txt'), secret = fakeToken('', 'credential-class')
+      await retainPaneEvidence(path, JSON.stringify({ pane: 'fixture ' + secret.slice(-12) }), { ['ci_test_' + name.toLowerCase()]: secret })
+      const text = readFileSync(path, 'utf8')
+      assertNoCredentialFragment(text, [secret]); assertNoLeak({ file: writtenFile(path) })
+      expect(text).toBe('[omit]\n')
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+test('pane retention withholds masking-marker collisions with a credential fragment', async () => {
+  const root = mkdtempSync(join(process.env.HOME!, 'legacy-pane-marker-'))
+  try {
+    const path = join(root, 'pane.txt'), secret = fakeToken('', 'credential header withheld')
+    await retainPaneEvidence(path, JSON.stringify({ pane: 'Authorization: inert fixture' }), { CI_TEST_SECRET: secret })
+    const text = readFileSync(path, 'utf8')
+    assertNoCredentialFragment(text, [secret]); assertNoLeak({ file: writtenFile(path) })
+    expect(text).toBe('[omit]\n')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test.each(['existing', 'symlink'])('pane retention refuses %s destinations without changing existing bytes', async mode => {
+  const root = mkdtempSync(join(process.env.HOME!, 'legacy-pane-exclusive-'))
+  try {
+    const path = join(root, 'pane.txt'), target = join(root, 'target')
+    writeFileSync(target, 'unchanged fixture')
+    if (mode === 'symlink') symlinkSync(target, path)
+    else writeFileSync(path, 'unchanged output')
+    await expect(retainPaneEvidence(path, JSON.stringify({ pane: 'safe fixture' }), {})).rejects.toThrow()
+    expect(readFileSync(target, 'utf8')).toBe('unchanged fixture')
+    expect(readFileSync(path, 'utf8')).toBe(mode === 'symlink' ? 'unchanged fixture' : 'unchanged output')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
 test('test-107 stamps milliseconds immediately after spawn returns, before readiness polling', () => {
   const root = mkdtempSync(join(process.env.HOME!, 'legacy-spawn-stamp-'))
   try {
