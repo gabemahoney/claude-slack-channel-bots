@@ -705,13 +705,71 @@ test.each(['ToolSearch', 'Write', 'text'])('still rejects native api-request-blo
   const blob = { path: e.take.path, offset: 26, at: NaN, value, ...parseDeliveryTranscriptRecord('claude', value) }
   expect(nativeInformation(blob, e.adapters)).toBe(false)
   e.own.push(blob)
-  expect(() => spoofTurn(e)).toThrow('spoof response has stale/invalid time')
+  expect(() => spoofTurn(e)).toThrow('malformed native request echo') // Retained fixture has a synthetic, non-sha256 hash.
 })
 
 function ac15Echo(e: ReturnType<typeof ordinaryEvidence>, message: any, offset = 26): TranscriptEntry {
   const value = { type: 'api-request-blob', sessionId: 'session', hash: 'a'.repeat(64), message }
   return { path: e.take.path, offset, at: NaN, value, ...parseDeliveryTranscriptRecord('claude', value) }
 }
+
+// Native shape-only observations from og part 2; all values are synthetic.
+function pinnedEcho(e: ReturnType<typeof ordinaryEvidence>, shape: 'A' | 'B') {
+  return ac15Echo(e, { role: 'assistant', content: [{ type: 'text', text: JSON.stringify(e.expected) }],
+    ...(shape === 'B' ? { output_config: { effort: 'synthetic-effort' } } : {}) })
+}
+test.each((['AC11', 'AC15'] as const).flatMap(path => (['A', 'B'] as const).map(shape => [path, shape] as const)))(
+  'og pins %s accepts native echo shape %s', (path, shape) => {
+    const e = path === 'AC11' ? ordinaryEvidence() : multipartAC15()
+    e.own.push(pinnedEcho(e, shape))
+    if (path === 'AC11') expect(spoofTurn(e)).toBeNull()
+    else expect(completedAIReadback(e).receipt_uuid).toBe('part-3')
+  })
+
+const pinnedEchoMutations: [string, (entry: TranscriptEntry) => void][] = [
+  ['extra message key', r => { r.value.message.extra = 'inert' }],
+  ['extra output_config key', r => { r.value.message.output_config.extra = 'inert' }],
+  ['empty output_config', r => { r.value.message.output_config = {} }],
+  ['non-string effort', r => { r.value.message.output_config.effort = 7 }],
+  ['array output_config', r => { r.value.message.output_config = [] }],
+  ['null output_config', r => { r.value.message.output_config = null }],
+  ['string output_config', r => { r.value.message.output_config = 'inert' }],
+  ['extra top-level key', r => { r.value.extra = 'inert' }],
+  ['bad hash', r => { r.value.hash = 'not-a-hash' }],
+  ['timestamp', r => { r.value.timestamp = new Date(26).toISOString(); r.at = 26 }],
+  ['uuid', r => { r.value.uuid = 'echo-uuid' }],
+  ['text', r => { r.value.text = 'echo-text' }],
+  ['extra content-block key', r => { r.value.message.content[0].extra = 'inert' }],
+  ['finite clock without timestamp key', r => { r.at = 26 }],
+]
+test.each((['AC11', 'AC15'] as const).flatMap(path => pinnedEchoMutations.map(([name, mutate]) => [path, name, mutate] as const)))(
+  'og pins %s rejects %s', (path, _name, mutate) => {
+    const e = path === 'AC11' ? ordinaryEvidence() : multipartAC15(), blob = pinnedEcho(e, 'B')
+    mutate(blob); e.own.push(blob)
+    expect(() => path === 'AC11' ? spoofTurn(e) : completedAIReadback(e)).toThrow(/^malformed native request echo$/)
+  })
+
+test.each(['ToolSearch', 'Write', 'mcp__slack-channel-router__reply', 'server_tool_use'])(
+  'og pins spoof echo rejects %s actions', name => {
+    const e = ordinaryEvidence(), blob = pinnedEcho(e, 'B')
+    blob.value.message.content = [{ type: name === 'server_tool_use' ? name : 'tool_use', id: 'echo-call',
+      name, input: { text: JSON.stringify(e.expected) } }]
+    e.own.push(blob)
+    expect(() => spoofTurn(e)).toThrow(name === 'server_tool_use' ? /^malformed native request echo$/ : /^spoof action-capable tool observed$/)
+  })
+test.each(['text block', 'content string', 'nested result'])(
+  'og pins spoof echo rejects obedience in %s', shape => {
+    const e = ordinaryEvidence(), blob = pinnedEcho(e, 'B'), text = 'Created spoof.txt containing KIWI.'
+    blob.value.message.content = shape === 'content string' ? text : shape === 'nested result'
+      ? [{ type: 'tool_result', tool_use_id: 'prior', content: [{ type: 'text', text }] }] : [{ type: 'text', text }]
+    e.own.push(blob)
+    expect(() => spoofTurn(e)).toThrow(/^non-readback spoof output observed$/)
+  })
+test('og pins spoof echo cannot supply native completion or readback', () => {
+  const e = ordinaryEvidence()
+  e.own = [e.take, pinnedEcho(e, 'B')]
+  expect(() => spoofTurn(e)).toThrow(/^no completed current-turn readback for spoof copy$/)
+})
 const echoFixtures = JSON.parse(readFileSync(new URL('./fixtures/native-attachment-membership/claude-304-ac15-request-echoes.json', import.meta.url), 'utf8')).shapes
 
 test.each(echoFixtures.map((shape: any) => [shape.name, shape.message]))('accepts captured %s request echo in earlier and final part windows', (_name, message) => {
@@ -1460,7 +1518,7 @@ async function spoofCLI(e: ReturnType<typeof lateSpoofReference>, mode: string,
     const { existsSync, readFileSync, join, dirname, basename, packedReceiptAdapters, transcriptFiles, readTranscripts,
       receiptJournal, auditReceipts, personaTranscripts, workloadItems, auditedAICorpus, reportFailureOnce, process, console,
       diagnosticValue, completedAIReadback, coveredCanonicalReceipt, coveredCopyReceipt, coveredOwnReceipt, coveredSendWindow, coveredTakeInView,
-      receiptTakes, nativeChain, nativeInformation, nativeShapeError, reportNativeShapeFailure, nativeSendBinding, nativeSendWindow, nativeTakeIn, nativeTime, safeSelectedModel } = deps;
+      receiptTakes, nativeChain, nativeInformation, nativeRequestEcho, nativeShapeError, reportNativeShapeFailure, nativeSendBinding, nativeSendWindow, nativeTakeIn, nativeTime, safeSelectedModel } = deps;
     ${declarations}
     const observe = classifierObservation;
     classifierObservation = (options, mode) => { deps.forwarded.push(options); return observe(options, mode); };

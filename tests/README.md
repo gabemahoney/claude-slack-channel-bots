@@ -1690,13 +1690,21 @@ floor), the only untimed informational exclusions are exact three-field records 
 `permission-mode`/`permissionMode`, `atis-latch`/`atis`,
 `last-prompt`/`leafUuid` and `ai-title`/`aiTitle`. They carry no timestamp,
 UUID, parent UUID or text; added fields and other untimed records remain checked.
-`api-request-blob` is not a blanket informational exemption. The multipart observer separately
-recognizes the native request-replay envelope and understood content shapes,
-then recursively checks embedded tool uses against the same reply/ToolSearch
-rule before skipping its clock. Unknown/malformed shapes and forbidden actions
-still fail. Echoes cannot supply receipt or completion evidence. field-readback retains
-its existing rejection. See the captured request-echo inventory in the fixture
-README above.
+`api-request-blob` is not a blanket informational exemption. AC15 and the AC11
+case_03 spoof observer share one strict request-echo validator: exactly `type`,
+`sessionId`, a lowercase sha256 `hash` and `message`; message has exactly `role`
+and `content`, optionally plus `output_config`, a plain object with only a string
+`effort`. Existing roles and content forms remain unchanged. Echoes must be
+untimed and carry no UUID or text identity. Unknown fields, malformed shapes
+and transcript evidence fail. AC15 recursively checks embedded tool uses against
+the same reply/ToolSearch rule before skipping the echo's clock. The spoof
+observer rejects every echoed tool_use and requires all nonblank echoed text,
+including nested result text, to pass its existing exact-readback/no-obedience
+check. A timestamp cannot bypass echo validation. Echoes supply no receipt,
+readback or completion evidence, and nativeInformation's five shapes stay
+unchanged. Existing ordinary field-readback checks remain unchanged. See the
+captured request-echo inventory in the fixture README above; the inline og pins
+controls use only the observed keys/types with synthetic values.
 
 Ordinary answers must belong to the delivered item's own native turn;
 foreign, stale, sidechain, synthetic, API-error or unfinished responses

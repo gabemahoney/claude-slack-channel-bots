@@ -223,22 +223,32 @@ function requestEchoContent(content: any, toolResult = false): boolean {
   })
 }
 
-function ac15RequestEcho(entry: TranscriptEntry, adapters: ReceiptAdapters): boolean {
+export function nativeRequestEcho(entry: TranscriptEntry, adapters: ReceiptAdapters): boolean {
   const value = entry.value
   if (value.type !== 'api-request-blob') return false
-  // Check actions even in malformed or nested data before considering the
-  // time exemption. No hash, role or surrounding text can conceal a tool_use.
-  assertAC15EmbeddedActions(value)
+  const output = value.message?.output_config
   checkNativeRecord(onlyKeys(value, ['type', 'sessionId', 'hash', 'message']) && Object.keys(value).length === 4
     && typeof value.sessionId === 'string' && value.sessionId.length > 0
     && typeof value.hash === 'string' && /^[a-f0-9]{64}$/.test(value.hash)
-    && onlyKeys(value.message, ['role', 'content']) && Object.keys(value.message).length === 2
+    && onlyKeys(value.message, ['role', 'content', 'output_config'])
+    && Object.keys(value.message).length === (Object.hasOwn(value.message, 'output_config') ? 3 : 2)
+    && (!Object.hasOwn(value.message, 'output_config') || onlyKeys(output, ['effort']) && Object.keys(output).length === 1
+      && (Object.getPrototypeOf(output) === Object.prototype || Object.getPrototypeOf(output) === null)
+      && typeof output.effort === 'string')
     && ['user', 'assistant', 'system'].includes(value.message.role) && requestEchoContent(value.message.content)
     && Number.isNaN(entry.at) && entry.kind === 'other' && entry.uuid === undefined && entry.text === undefined,
   'malformed native request echo', entry)
   const parsed = adapters.parseDeliveryTranscriptRecord('claude', value)
   checkNativeRecord(parsed.kind === 'other' && parsed.uuid === undefined && parsed.text === undefined, 'request echo carries transcript evidence', entry)
   return true
+}
+
+function ac15RequestEcho(entry: TranscriptEntry, adapters: ReceiptAdapters): boolean {
+  if (entry.value.type !== 'api-request-blob') return false
+  // Check actions even in malformed or nested data before considering the
+  // time exemption. No hash, role or surrounding text can conceal a tool_use.
+  assertAC15EmbeddedActions(entry.value)
+  return nativeRequestEcho(entry, adapters)
 }
 
 // 2.1.335 writes an untimed {type, tools, sessionId} record when the loaded
