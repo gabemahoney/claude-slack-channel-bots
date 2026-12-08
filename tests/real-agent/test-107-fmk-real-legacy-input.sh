@@ -34,6 +34,7 @@ PY
 ad_capture spawn --agent claude --instance-id "${INSTANCE}" --cwd "${REAL_WORK}" \
     --tmux-session-name "${INSTANCE}" --relay-mode on --no-pre-trust \
     --label service=cscb --label "persona=${REAL_KEY}"
+date +%s%3N > "${SCENARIO_ROOT}/legacy-native-spawn-returned-at-ms"
 (( AD_RC == 0 )) || fail 'legacy native fixture launch failed'
 wait_until 180 'legacy native session was not ready' cscb_run bun "${DRIVER}" ready "${INSTANCE}" "${REAL_WORK}"
 cscb_run bun "${DRIVER}" send "${INSTANCE}" "${REAL_WORK}" || fail 'legacy native input failed; not retried'

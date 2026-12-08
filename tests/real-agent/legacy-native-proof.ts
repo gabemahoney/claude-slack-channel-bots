@@ -9,8 +9,33 @@ function check(value: unknown, reason: string): asserts value {
   if (!value) throw new Error(reason)
 }
 
-export function legacyNativeReady(row: any, instance: string, cwd: string, before?: any) {
+export interface LegacyNativeReadiness {
+  spawn_returned_at_ms?: number; first_observed_at_ms?: number; ready_observed_at_ms?: number
+  checked_at_ms?: number; first_row?: any; first_only?: boolean
+}
+
+/** Timing supplements AD admission for this legacy fixture; it infers no TUI state. */
+export function legacyNativeReadinessWindow(window: LegacyNativeReadiness) {
+  const { spawn_returned_at_ms: spawn, first_observed_at_ms: first, ready_observed_at_ms: ready, checked_at_ms: checked } = window
+  check(Number.isSafeInteger(spawn) && spawn! > 0, 'legacy native readiness has no valid spawn time')
+  check(Number.isSafeInteger(first) && first! > 0, 'legacy native readiness has no valid first observation time')
+  check(Number.isSafeInteger(checked) && checked! >= first!, 'legacy native readiness observation is in the future')
+  check(first! >= spawn! + 3000, 'legacy native readiness first observation precedes spawn window')
+  if (window.first_only) return
+  check(Number.isSafeInteger(ready) && ready! > 0, 'legacy native readiness has no valid second observation time')
+  check(ready! <= checked!, 'legacy native readiness observation is in the future')
+  check(ready! >= first! + 3000, 'legacy native readiness observation gap is incomplete')
+}
+
+export function legacyNativeReady(row: any, instance: string, cwd: string, before?: any, readiness?: LegacyNativeReadiness) {
   nativeInputAdmission(row, { instance, cwd }, before)
+  if (readiness) {
+    legacyNativeReadinessWindow(readiness)
+    if (!readiness.first_only) {
+      nativeInputAdmission(readiness.first_row, { instance, cwd })
+      nativeInputAdmission(row, { instance, cwd }, readiness.first_row)
+    }
+  }
 }
 
 export function legacyNativeProof(before: any, after: any, entries: readonly TranscriptEntry[], adapters: ReceiptAdapters) {

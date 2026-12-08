@@ -27,6 +27,9 @@ const proofReasons = new Set([
   'native input has no post-input transcript', 'legacy input has no admission time',
   'legacy native input missing or duplicated', 'legacy native receipt is stale or not a user input',
   'legacy native acknowledgement missing or duplicated',
+  'legacy native readiness has no valid spawn time', 'legacy native readiness has no valid first observation time',
+  'legacy native readiness has no valid second observation time', 'legacy native readiness observation is in the future',
+  'legacy native readiness first observation precedes spawn window', 'legacy native readiness observation gap is incomplete',
 ])
 function proofCheck<T>(action: () => T): T {
   try { return action() } catch (error) {
@@ -64,16 +67,30 @@ try {
     let row = await raw.get({ instance_id: instance })
     if (phase === 'ready') {
       legacyStep = 'ready'
-      proofCheck(() => legacyNativeReady(row, instance!, work))
-      writeFileSync(beforePath, JSON.stringify({ ...row, fixture_observed_at_ms: Date.now() }), { mode: 0o600 })
+      const at = Date.now(), spawnPath = join(root, 'legacy-native-spawn-returned-at-ms')
+      const spawn = existsSync(spawnPath) ? Number(readFileSync(spawnPath, 'utf8').trim()) : NaN
+      const firstPath = join(root, 'legacy-native-readiness-first.json')
+      if (!existsSync(firstPath)) {
+        proofCheck(() => legacyNativeReady(row, instance!, work, undefined,
+          { spawn_returned_at_ms: spawn, first_observed_at_ms: at, checked_at_ms: at, first_only: true }))
+        writeFileSync(firstPath, JSON.stringify({ row, at }), { mode: 0o600, flag: 'wx' })
+      }
+      const first = JSON.parse(readFileSync(firstPath, 'utf8'))
+      const readiness = { spawn_returned_at_ms: spawn, first_observed_at_ms: first.at,
+        ready_observed_at_ms: at, checked_at_ms: at, first_row: first.row }
+      proofCheck(() => legacyNativeReady(row, instance!, work, first.row, readiness))
+      writeFileSync(beforePath, JSON.stringify({ ...row, fixture_observed_at_ms: at, fixture_readiness: readiness }), { mode: 0o600 })
     } else if (phase === 'send') {
       const before = JSON.parse(readFileSync(beforePath, 'utf8'))
       legacyStep = 'ready'
-      proofCheck(() => legacyNativeReady(row, instance!, work, before))
+      const spawnPath = join(root, 'legacy-native-spawn-returned-at-ms')
+      const spawn = existsSync(spawnPath) ? Number(readFileSync(spawnPath, 'utf8').trim()) : NaN
+      proofCheck(() => legacyNativeReady(row, instance!, work, before, { ...before.fixture_readiness,
+        spawn_returned_at_ms: spawn, checked_at_ms: Date.now(), first_only: false }))
       legacyStep = 'send'
       // No guarded retry helper: an uncertain native send ends this leg.
       writeFileSync(join(root, 'legacy-native-send-attempted'), 'once\n', { mode: 0o600, flag: 'wx' })
-      writeFileSync(beforePath, JSON.stringify({ ...row, fixture_observed_at_ms: Date.now() }), { mode: 0o600 })
+      writeFileSync(beforePath, JSON.stringify({ ...row, fixture_observed_at_ms: Date.now(), fixture_readiness: before.fixture_readiness }), { mode: 0o600 })
       const result = await raw.sendKeys({ instance_id: instance, text: LEGACY_NATIVE_INPUT })
       writeFileSync(join(root, 'legacy-native-send.json'), JSON.stringify(result), { mode: 0o600 })
     } else {

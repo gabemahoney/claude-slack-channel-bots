@@ -1,12 +1,12 @@
 /** Pure transcript/plan controls; no AD, model, tmux, Docker or network. */
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { AssertionError } from 'node:assert'
 import { fakeToken, BOT_TOKEN_PREFIX, assertNoLeak } from './test-helpers/credentials.ts'
-import { legacyNativeProof, LEGACY_NATIVE_ACK, LEGACY_NATIVE_INPUT } from './real-agent/legacy-native-proof.ts'
+import { legacyNativeReady, legacyNativeReadinessWindow, legacyNativeProof, LEGACY_NATIVE_ACK, LEGACY_NATIVE_INPUT } from './real-agent/legacy-native-proof.ts'
 import { parseDeliveryTranscriptRecord, receiptTextMatches } from '../src/delivery-receipt.ts'
 import type { TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
 import { cannedGetResult, cannedStatusResult, cannedFindMissing, makeStubClient } from './test-helpers/agent-director-stub.ts'
@@ -27,6 +27,126 @@ function fixture() {
 }
 const proof = (f: ReturnType<typeof fixture>) => legacyNativeProof(f.before, f.after, f.entries, adapters)
 
+// Existing completion controls start with synthetic, already-observed readiness.
+// The driver window controls below exercise the real first/second-read path.
+function primeLegacyReadiness(root: string, row: any) {
+  const at = Date.now()
+  writeFileSync(join(root, 'legacy-native-spawn-returned-at-ms'), String(at - 7000))
+  writeFileSync(join(root, 'legacy-native-readiness-first.json'), JSON.stringify({ row, at: at - 4000 }))
+}
+
+const readinessMutations: [string, (w: any) => void, string][] = [
+  ['job-1 442 ms timeline', w => { w.first_observed_at_ms = 1376; w.ready_observed_at_ms = 1442; w.checked_at_ms = 1442 }, 'legacy native readiness first observation precedes spawn window'],
+  ['first before 3 s', w => { w.first_observed_at_ms = 3999 }, 'legacy native readiness first observation precedes spawn window'],
+  ['gap below 3 s', w => { w.ready_observed_at_ms = 6999 }, 'legacy native readiness observation gap is incomplete'],
+  ['missing spawn', w => { delete w.spawn_returned_at_ms }, 'legacy native readiness has no valid spawn time'],
+  ['empty spawn', w => { w.spawn_returned_at_ms = 0 }, 'legacy native readiness has no valid spawn time'],
+  ['missing first time', w => { delete w.first_observed_at_ms }, 'legacy native readiness has no valid first observation time'],
+  ['missing second time', w => { delete w.ready_observed_at_ms }, 'legacy native readiness has no valid second observation time'],
+  ['future second time', w => { w.checked_at_ms = 6999 }, 'legacy native readiness observation is in the future'],
+]
+test.each(readinessMutations)('legacy readiness window rejects %s', (_name, mutate, reason) => {
+  const window = { spawn_returned_at_ms: 1000, first_observed_at_ms: 4000, ready_observed_at_ms: 7000, checked_at_ms: 7000 }
+  mutate(window)
+  expect(() => legacyNativeReadinessWindow(window)).toThrow(reason)
+})
+
+test.each(['stable', 'session', 'cwd', 'state', 'first-state', 'path', 'path-published'])(
+  'legacy readiness window admits only continuous full observations: %s', mode => {
+    const { before } = fixture(), row = structuredClone(before), first = structuredClone(before)
+    if (mode === 'session') row.session_id = 'other'
+    if (mode === 'cwd') row.cwd = '/other'
+    if (mode === 'state') row.state = 'working'
+    if (mode === 'first-state') first.state = 'working'
+    if (mode === 'path') row.jsonl_path += '.other'
+    if (mode === 'path-published') (first as any).jsonl_path = null
+    const run = () => legacyNativeReady(row, before.instance_id, before.cwd, first, {
+      spawn_returned_at_ms: 1000, first_observed_at_ms: 4000, ready_observed_at_ms: 7000, checked_at_ms: 7000, first_row: first })
+    if (['stable', 'path-published'].includes(mode)) expect(run).not.toThrow()
+    else expect(run).toThrow(mode === 'session' ? 'native input changed session' : mode === 'cwd'
+      ? 'native input has foreign identity/session/cwd' : mode === 'path' ? 'native input changed known transcript' : 'native input agent is not waiting')
+  })
+
+test.each(['stable', 'session-ready', 'cwd-ready', 'state-ready', 'path-ready', 'session-send', 'cwd-send', 'state-send', 'path-send',
+  'missing-spawn', 'missing-first', 'missing-second', 'short-gap', 'forged-first-only'])(
+  'actual legacy readiness records two spaced gets and guards the one send: %s', async mode => {
+    const root = mkdtempSync(join(process.env.HOME!, 'legacy-native-window-'))
+    const home = join(root, 'home'), work = join(root, 'work'), instance = 'cscb_native'
+    mkdirSync(home); mkdirSync(work)
+    const row: any = { ...cannedGetResult({ instance_id: instance, agent: 'claude', state: 'waiting', session_id: 'session', cwd: work }), jsonl_path: '/scenario/native.jsonl' }
+    const gets: number[] = [], sent: any[] = []
+    const raw = makeStubClient({ binaryVersion: '0.17.0', getFn: () => { gets.push(Date.now()); return structuredClone(row) },
+      sendKeysFn: params => { sent.push(params); return { instance_id: instance, sent: true } } })
+    const clock = spyOn(Date, 'now').mockReturnValue(3999)
+    const spawnPath = join(root, 'legacy-native-spawn-returned-at-ms'), beforePath = join(root, 'legacy-native-before.json')
+    writeFileSync(spawnPath, '1000')
+    try {
+      const run = await nativeDriverControl(root, 'legacy')
+      const context = { root, home, work, instance, raw, pkg: join(import.meta.dir, '..') }
+      await expect(run('ready', context)).rejects.toThrow('legacy native readiness first observation precedes spawn window')
+      expect(existsSync(join(root, 'legacy-native-readiness-first.json'))).toBe(false)
+      clock.mockReturnValue(4000)
+      await expect(run('ready', context)).rejects.toThrow('legacy native readiness observation gap is incomplete')
+      const first = JSON.parse(readFileSync(join(root, 'legacy-native-readiness-first.json'), 'utf8'))
+      expect(first).toEqual({ row, at: 4000 })
+      clock.mockReturnValue(6999)
+      await expect(run('ready', context)).rejects.toThrow('legacy native readiness observation gap is incomplete')
+      const changeRow = () => {
+        if (mode.startsWith('session-')) row.session_id = 'foreign'
+        if (mode.startsWith('cwd-')) row.cwd = '/other'
+        if (mode.startsWith('state-')) row.state = 'working'
+        if (mode.startsWith('path-')) row.jsonl_path += '.changed'
+      }
+      clock.mockReturnValue(7000)
+      if (mode.endsWith('-ready')) {
+        changeRow()
+        await expect(run('ready', context)).rejects.toThrow()
+        expect(existsSync(beforePath)).toBe(false)
+      } else {
+        await run('ready', context)
+        const before = JSON.parse(readFileSync(beforePath, 'utf8'))
+        expect(before.fixture_readiness).toEqual({ spawn_returned_at_ms: 1000, first_observed_at_ms: 4000,
+          ready_observed_at_ms: 7000, checked_at_ms: 7000, first_row: first.row })
+        expect(before.session_id).toBe('session')
+        if (mode.endsWith('-send')) changeRow()
+        if (mode === 'missing-spawn') rmSync(spawnPath)
+        if (mode === 'missing-first') delete before.fixture_readiness.first_observed_at_ms
+        if (mode === 'missing-second') delete before.fixture_readiness.ready_observed_at_ms
+        if (['short-gap', 'forged-first-only'].includes(mode)) before.fixture_readiness.ready_observed_at_ms = 6999
+        if (mode === 'forged-first-only') before.fixture_readiness.first_only = true
+        if (['missing-first', 'missing-second', 'short-gap', 'forged-first-only'].includes(mode)) writeFileSync(beforePath, JSON.stringify(before))
+        clock.mockReturnValue(7001)
+        if (mode === 'stable') {
+          await run('send', context)
+          expect(JSON.parse(readFileSync(beforePath, 'utf8')).fixture_readiness).toEqual(before.fixture_readiness)
+        } else await expect(run('send', context)).rejects.toThrow()
+      }
+      expect(gets.slice(0, 4)).toEqual([3999, 4000, 6999, 7000])
+      expect(sent).toEqual(mode === 'stable' ? [{ instance_id: instance, text: LEGACY_NATIVE_INPUT }] : [])
+      expect(existsSync(join(root, 'legacy-native-send-attempted'))).toBe(mode === 'stable')
+    } finally { clock.mockRestore(); raw.close(); rmSync(root, { recursive: true, force: true }) }
+  })
+
+test('job-1 pre-session timeline cannot authorize legacy input', async () => {
+  const root = mkdtempSync(join(process.env.HOME!, 'legacy-native-job1-'))
+  const home = join(root, 'home'), work = join(root, 'work'), instance = 'cscb_native', spawn = 1_796_750_752_000
+  mkdirSync(home); mkdirSync(work)
+  const row: any = { ...cannedGetResult({ instance_id: instance, agent: 'claude', state: 'waiting', session_id: 'session', cwd: work }), jsonl_path: null }
+  writeFileSync(join(root, 'legacy-native-spawn-returned-at-ms'), String(spawn))
+  writeFileSync(join(root, 'legacy-native-readiness-first.json'), JSON.stringify({ row, at: spawn + 376 }))
+  let sends = 0
+  const raw = makeStubClient({ binaryVersion: '0.17.0', getResult: row, sendKeysFn: () => { sends++; throw new Error('unexpected input') } })
+  const clock = spyOn(Date, 'now').mockReturnValue(spawn + 442)
+  try {
+    const run = await nativeDriverControl(root, 'legacy')
+    await expect(run('ready', { root, home, work, instance, raw, pkg: join(import.meta.dir, '..') }))
+      .rejects.toThrow('legacy native readiness first observation precedes spawn window')
+    expect(sends).toBe(0)
+    expect(existsSync(join(root, 'legacy-native-before.json'))).toBe(false)
+    expect(existsSync(join(root, 'legacy-native-send-attempted'))).toBe(false)
+  } finally { clock.mockRestore(); raw.close(); rmSync(root, { recursive: true, force: true }) }
+})
+
 test.each(['fresh', 'known-path', 'foreign-before-send', 'foreign-after-send', 'missing-transcript', 'changed-known-path',
   'foreign-cwd', 'missing-answer', 'duplicate-input', 'uncertain-send', 'wrong-binary', 'client-error', 'client-assertion', 'client-proof-reason', 'normalized-get', 'normalized-status', 'normalized-identity'])(
   'actual legacy driver admission/send/completion flow: %s', async mode => {
@@ -37,6 +157,7 @@ test.each(['fresh', 'known-path', 'foreign-before-send', 'foreign-after-send', '
     // A fresh native row can have null here despite the legacy client type.
     let current: any = { ...cannedGetResult({ instance_id: instance, agent: 'claude', state: 'waiting', session_id: 'session', cwd: work }),
       jsonl_path: ['known-path', 'changed-known-path'].includes(mode) ? path : null }
+    primeLegacyReadiness(root, current)
     let sends = 0, reads = 0
     const secret = fakeToken(BOT_TOKEN_PREFIX, 'legacy-client-body')
     const raw = makeStubClient({ binaryVersion: mode === 'wrong-binary' ? secret : '0.17.0', getFn: () => {
@@ -137,6 +258,7 @@ test.each(['heal-null', 'heal-empty', 'heal-undefined', 'recorded', 'unhealed', 
   const path = join(projects, 'session.jsonl'), instance = 'cscb_native', secret = fakeToken(BOT_TOKEN_PREFIX, 'find-missing-body')
   let current: any = { ...cannedGetResult({ instance_id: instance, agent: 'claude', state: 'waiting', session_id: 'session', cwd: work }),
     jsonl_path: mode.startsWith('known-path-') ? path : null }
+  primeLegacyReadiness(root, current)
   const calls: string[] = [], findMissingCalls: {}[] = []
   let swept = false
   const raw = makeStubClient({ binaryVersion: '0.17.0', getFn: () => {
@@ -353,6 +475,25 @@ test.each(['finished', 'kill-finished', 'delete'])('legacy teardown test-107 ret
   expect(r.status).toBe(1)
   expect(r.output).toContain(mode === 'delete' ? 'run delete from a parent other than' : 'run a finished-row kill')
 })
+test('test-107 stamps milliseconds immediately after spawn returns, before readiness polling', () => {
+  const root = mkdtempSync(join(process.env.HOME!, 'legacy-spawn-stamp-'))
+  try {
+    const source = readFileSync(join(import.meta.dir, 'real-agent/test-107-fmk-real-legacy-input.sh'), 'utf8')
+    const stamp = source.split('\n').filter(line => line.includes('legacy-native-spawn-returned-at-ms'))
+    expect(stamp).toHaveLength(1)
+    const spawn = source.match(/^ad_capture spawn [\s\S]*?^    --label .*\n/m)![0]
+    expect(source.slice(source.indexOf(spawn) + spawn.length).startsWith(stamp[0]! + '\n')).toBe(true)
+    expect(source.indexOf(stamp[0]!)).toBeLessThan(source.indexOf('wait_until 180'))
+    const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-c', `set -euo pipefail
+SCENARIO_ROOT="$HOME"
+date() { [[ "$#" == 1 && "$1" == '+%s%3N' ]]; printf '%s\n' 1796750752442; }
+${stamp[0]}
+`], { encoding: 'utf8', timeout: 2000, env: hostSafeChildEnv(root, { tools: [] }) })
+    expect(result.status).toBe(0); expect(result.stderr).toBe('')
+    expect(readFileSync(join(root, 'legacy-native-spawn-returned-at-ms'), 'utf8')).toBe('1796750752442\n')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
 test('test-107 seeds trust and onboarding on both config paths before its no-pre-trust legacy spawn', () => {
   const script = readFileSync(join(import.meta.dir, 'real-agent/test-107-fmk-real-legacy-input.sh'), 'utf8')
   const helper = readFileSync(join(import.meta.dir, 'integration/lib/real-scenario.sh'), 'utf8')
