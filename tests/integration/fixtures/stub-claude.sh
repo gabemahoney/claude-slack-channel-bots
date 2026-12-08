@@ -309,7 +309,7 @@ SENTINEL="__CSCB_TEST_EXIT__"
 # Runs each argv as a direct child of this process, one after another, with
 # HOOK_FILE on stdin. A hook's exit status is not acted on.
 fire_hooks() {
-    local n
+    local n watch_delay=-1 hook_started='' hook_exited='' delay_seconds registered
     while (( $# > 0 )); do
         n="$1"
         shift
@@ -317,7 +317,16 @@ fire_hooks() {
             return 0
         fi
         if (( ${CAPTURE_START:-0} )); then
+            # Test-73 alone opts into real watch timing: capture hook exit,
+            # then delay registration and baseline mtime at that boundary.
+            # Every other scenario retains its original empty-mtime observer.
+            if [[ -n "${STUB_DIR:-}" && -f "${STUB_DIR:-}/stub-claude-watch-delay-ms" ]]; then
+                IFS= read -r watch_delay < "${STUB_DIR}/stub-claude-watch-delay-ms" || stub_self_exit watch-delay 1
+                [[ "${watch_delay}" =~ ^(0|[1-9][0-9]{0,2})$ ]] && (( watch_delay <= 500 )) || stub_self_exit watch-delay 1
+                hook_started="${EPOCHREALTIME}"
+            fi
             "${@:1:n}" < "${HOOK_FILE}" > "${HOOK_FILE}.out" 2>/dev/null
+            hook_exited="${EPOCHREALTIME}"
             # SessionStart can refire. Merge its paths without resetting mtime
             # observations, so a refire cannot deliver the same wake twice.
             local path
@@ -326,6 +335,18 @@ fire_hooks() {
                 if [[ ! -v 'WAKE_MTIMES[${path}]' ]]; then
                     WAKE_PATHS+=("${path}")
                     WAKE_MTIMES["${path}"]=""
+                    if (( watch_delay >= 0 )); then
+                        printf -v delay_seconds '0.%03d' "${watch_delay}"
+                        sleep "${delay_seconds}"
+                        WAKE_MTIMES["${path}"]="$(stat -c '%y' -- "${path}" 2>/dev/null)" || stub_self_exit watch-stat 1
+                        registered="${EPOCHREALTIME}"
+                        jq -nc --arg instance "${AGENT_DIRECTOR_INSTANCE_ID:-}" --arg session "${SESSION_ID}" \
+                            --argjson pid "$$" --arg path "${path}" --arg started "${hook_started}" --arg exited "${hook_exited}" \
+                            --arg registered "${registered}" --argjson delay "${watch_delay}" \
+                            '{instance_id:$instance,session_id:$session,pid:$pid,path:$path,delay_ms:$delay,
+                              hook_start_ms:(($started|tonumber)*1000),hook_exit_ms:(($exited|tonumber)*1000),watch_registered_ms:(($registered|tonumber)*1000)}' \
+                            >> "${STUB_DIR}/stub-claude-watches.jsonl" || stub_self_exit fixture-io 1
+                    fi
                 fi
             done < <(jq -sj '[.[] | .hookSpecificOutput.watchPaths[]? | select(type == "string")] | unique[] | . + "\u0000"' "${HOOK_FILE}.out" 2>/dev/null)
             rm -f "${HOOK_FILE}.out"

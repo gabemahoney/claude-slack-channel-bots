@@ -589,6 +589,8 @@ tests/
                                    # same native Conversation on resume, new MCP connection; named restart keeps peer MCP identity/count
                                    # and rejects peer spawn/resume/pause/kill/send-keys
                                    # at most one refused plain collision probe is separate from the actual worker Launch; reuse flags are rejected
+    test-73-fmk-busy-kill-resume.sh # AD-only covered busy kill/resume: 20 watch delays over 0–500 ms, fixed 200 ms kill; 10 ms wake stat, 30 s of verbatim lookup evidence;
+                                   # one force probe plus 20 s of lookups if non-final; fails missing delivery before force; no model/CSCB server, Leg B deferred
     lib/
       membership-load.sh           # selected strict/open fault group, fresh 100,000-join cases and unchanged per-case verdicts
       shared-channel-recovery.sh   # independent production-path setup, observations and cumulative recovery closure
