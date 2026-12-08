@@ -23,6 +23,10 @@ import { buildOperatorAssignment } from '../src/reload-request.ts'
 import { membershipDiagnostic } from '../src/channel-membership.ts'
 import { slackInstallationIdentity } from '../src/persona-slack-validation.ts'
 
+// Four full-population reconciliations exceeded 5 s on the loaded CI host;
+// allow 5 s per scan plus cleanup without changing any size/count assertion.
+const MEMBERSHIP_RECONCILIATION_TEST_TIMEOUT_MS = 25_000
+
 const runs: MembershipHarness[] = [], dirs: string[] = []
 function fixture(opts: Parameters<typeof makeMembershipHarness>[1] = {}, dir = mkdtempSync(join(tmpdir(), 'membership-'))) {
   if (!dirs.includes(dir)) dirs.push(dir)
@@ -2546,7 +2550,7 @@ test('unchanged reconciliations of SR8_SHARED_LIST_CHANNELS channels keep each c
     expect(Math.abs(now.size - second.size)).toBeLessThanOrEqual(now.width - second.width)
   }
   expect(new Set(scans).size).toBe(4)
-})
+}, MEMBERSHIP_RECONCILIATION_TEST_TIMEOUT_MS)
 
 /** SR-3.5's bound: a channel keeps at most one scan repeat, its newest record. */
 function expectRepeatsBounded(life: Pick<SharedPersona, 'membershipEvents'>) {
