@@ -48,6 +48,97 @@ test('unflushed custody tool uses the exclusive gate entry after ToolSearch', ()
   })
 })
 
+/** Test-105 steer_turn shape: seed completed, PostToolBatch intake, head unflushed. */
+function unflushedHeadBarrier() {
+  const b = unflushedBarrier(), row = b.after.row
+  return { ...b, gate: 'head' as const, entered: { ...b.entered, gate: 'head' }, released_other: { seed: true },
+    entries: [
+      nativeEntry(row, { type: 'assistant', uuid: 'seed-use', message: { role: 'assistant', stop_reason: 'tool_use',
+        content: [{ type: 'tool_use', id: 'seed-id', name: CUSTODY_TOOL, input: { gate: 'seed', nonce } }] } }, 992),
+      nativeEntry(row, { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'seed-id',
+        content: [{ type: 'text', text: 'The requested gate was released. Acknowledge and end your turn.' }] }] } }, 994),
+      nativeEntry(row, { type: 'attachment', attachment: { type: 'hook_additional_context', hookEvent: 'PostToolBatch',
+        hookName: 'PostToolBatch', toolUseID: 'seed-id', content: ['inert head intake'] } }, 995),
+    ] }
+}
+
+test.each([['blocks', undefined], ['blocks', false], ['string', undefined], ['string', false]])(
+  'unflushed head gate accepts the completed released seed before PostToolBatch intake: %s is_error=%s', (shape, isError) => {
+  const b = unflushedHeadBarrier()
+  const result = b.entries[1]!.value.message.content[0]
+  if (shape === 'string') result.content = result.content[0].text
+  if (isError !== undefined) result.is_error = isError
+  expect(pendingToolProof(b, b.after.row.instance_id)).toEqual({
+    tool_id: null, tool_uuid: null, session_id: b.after.row.session_id, evidence: 'gate-entry',
+  })
+})
+
+const headEntryMutations: [string, (b: any) => void, string][] = [
+  ['seed background acknowledgement', b => {
+    b.entries[1].value.message.content[0].content = 'MCP tool "custody_gate/hold" was moved to the background as task inert.'
+  }, 'native gate entry conflicts with a custody tool call'],
+  ['seed cancelled error result', b => {
+    Object.assign(b.entries[1].value.message.content[0], { content: 'native gate cancelled', is_error: true })
+  }, 'native gate entry conflicts with a custody tool call'],
+  ['seed success text marked error', b => { b.entries[1].value.message.content[0].is_error = true }, 'native gate entry conflicts with a custody tool call'],
+  ['seed cancelled without error flag', b => { b.entries[1].value.message.content[0].content = 'native gate cancelled' }, 'native gate entry conflicts with a custody tool call'],
+  ['seed arbitrary result text', b => { b.entries[1].value.message.content[0].content = 'inert unrelated response' }, 'native gate entry conflicts with a custody tool call'],
+  ['seed result with extra content', b => { b.entries[1].value.message.content[0].content.push({ type: 'text', text: 'extra' }) }, 'native gate entry conflicts with a custody tool call'],
+  ['cross-tool duplicate seed id', b => {
+    b.entries.push(nativeEntry(b.after.row, { type: 'assistant', uuid: 'search-duplicate', message: { role: 'assistant',
+      content: [{ type: 'tool_use', id: 'seed-id', name: 'ToolSearch', input: { query: 'inert' } }] } }, 993))
+  }, 'native gate entry conflicts with a custody tool call'],
+  ['seed result after entry', b => { b.entries[1].at = b.entered.at + 1 }, 'native gate entry conflicts with a custody tool call'],
+  ['seed result at entry', b => { b.entries[1].at = b.entered.at }, 'native gate entry conflicts with a custody tool call'],
+  ['untimed seed result', b => { b.entries[1].at = NaN }, 'native gate entry conflicts with a custody tool call'],
+  ['seed not released', b => { b.released_other.seed = false }, 'native gate entry conflicts with a custody tool call'],
+  ['missing release observation', b => { delete b.released_other }, 'native gate entry conflicts with a custody tool call'],
+  ['seed without result', b => { b.entries.splice(1, 1) }, 'native gate entry conflicts with a custody tool call'],
+  ['duplicate seed result', b => { b.entries.push(structuredClone(b.entries[1])) }, 'native gate entry conflicts with a custody tool call'],
+  ['foreign seed result', b => { b.entries[1].value.sessionId = 'foreign' }, 'native gate entry conflicts with a custody tool call'],
+  ['foreign-path seed result', b => { b.entries[1].path = '/other' }, 'native gate entry conflicts with a custody tool call'],
+  ['unbound seed result', b => { b.entries[1].value.message.content[0].tool_use_id = 'other-id' }, 'native gate entry conflicts with a custody tool call'],
+  ['missing seed id', b => { delete b.entries[0].value.message.content[0].id }, 'native gate entry conflicts with a custody tool call'],
+  ['invalid seed gate', b => { b.entries[0].value.message.content[0].input.gate = 'invalid' }, 'native gate entry conflicts with a custody tool call'],
+  ['duplicate seed call id', b => { b.entries.push(structuredClone(b.entries[0])) }, 'native gate entry conflicts with a custody tool call'],
+  ['foreign-nonce call', b => {
+    const entry = structuredClone(b.entries[0]); entry.value.message.content[0].input.nonce = 'foreign'
+    entry.value.message.content[0].id = 'foreign-id'; b.entries.push(entry)
+  }, 'native gate entry conflicts with a custody tool call'],
+  ['pending other-gate call', b => {
+    const entry = structuredClone(b.entries[0]); entry.value.message.content[0].id = 'pending-id'; b.entries.push(entry)
+  }, 'native gate entry conflicts with a custody tool call'],
+  ['second head call', b => {
+    const entry = structuredClone(b.entries[0]); entry.value.message.content[0].input.gate = 'head'
+    entry.value.message.content[0].id = 'head-id'; b.entries.push(entry, structuredClone(entry))
+  }, 'native gate tool call missing or duplicated'],
+  ['head-gate call with result', b => { b.entries[0].value.message.content[0].input.gate = 'head' }, 'native gate already has a tool result'],
+  ['seed call for barrier own gate', b => { b.gate = b.entered.gate = 'seed' }, 'native gate already has a tool result'],
+  ['unrelated custody outcome result', b => {
+    const entry = structuredClone(b.entries[1]); entry.value.message.content[0].tool_use_id = 'unflushed-head-id'; b.entries.push(entry)
+  }, 'native gate entry has a custody tool result'],
+]
+test.each(headEntryMutations)('unflushed head gate rejects %s', (_name, mutate, reason) => {
+  const b = unflushedHeadBarrier(); mutate(b)
+  expect(() => pendingToolProof(b, b.after.row.instance_id)).toThrow(reason)
+})
+
+test('seed gate fallback is unchanged by observed other-gate release flags', () => {
+  const b = { ...unflushedBarrier(), released_other: { head: true } }
+  expect(pendingToolProof(b, b.after.row.instance_id)).toEqual({
+    tool_id: null, tool_uuid: null, session_id: b.after.row.session_id, evidence: 'gate-entry',
+  })
+  b.entries.push(...unflushedHeadBarrier().entries.slice(0, 2))
+  expect(() => pendingToolProof(b, b.after.row.instance_id)).toThrow('native gate already has a tool result')
+})
+
+test('seed gate fallback rejects a completed released head call for the original reason', () => {
+  const b = unflushedHeadBarrier()
+  const seedBarrier = { ...b, gate: 'seed' as const, entered: { ...b.entered, gate: 'seed' }, released_other: { head: true } }
+  seedBarrier.entries[0]!.value.message.content[0].input.gate = 'head'
+  expect(() => pendingToolProof(seedBarrier, seedBarrier.after.row.instance_id)).toThrow('native gate entry conflicts with a custody tool call')
+})
+
 const entryMutations: [string, (b: any) => void, string][] = [
   ['missing entry', b => { delete b.entered }, 'native gate is absent, foreign or no longer pending'],
   ['foreign entry nonce', b => { b.entered.nonce = 'foreign' }, 'native gate is absent, foreign or no longer pending'],
@@ -165,7 +256,7 @@ test('flushed custody call retains its timed transcript identity', () => {
   })
 })
 
-test.each(['fresh', 'known-path', 'foreign-before-send', 'foreign-after-send', 'missing-transcript', 'changed-known-path',
+test.each(['fresh', 'other-released', 'known-path', 'foreign-before-send', 'foreign-after-send', 'missing-transcript', 'changed-known-path',
   'foreign-cwd', 'lost-coverage', 'missing-tool', 'uncertain-send', 'missing-gate', 'bad-gate', 'current-none', 'current-idle', 'current-needs', 'unavailable', 'unconfirmed', 'not-pane', 'stale-display', 'bad-display-time', 'invalid-display', 'bad-gate-time', 'abandon-unconfirmed'])(
   'actual custody driver seed-ready/seed/before flow: %s', async mode => {
     const root = mkdtempSync(join(process.env.HOME!, 'custody-native-flow-'))
@@ -190,6 +281,10 @@ test.each(['fresh', 'known-path', 'foreign-before-send', 'foreign-after-send', '
         writeFileSync(path, mode === 'missing-tool' ? '' : JSON.stringify(value) + '\n')
         if (mode !== 'missing-gate') writeFileSync(gatePaths(directory, 'seed').entered,
           mode === 'bad-gate' ? '{' : JSON.stringify({ gate: 'seed', nonce, at: mode === 'bad-gate-time' ? String(at) : at }))
+        if (mode === 'other-released') {
+          writeFileSync(gatePaths(directory, 'head').entered, JSON.stringify({ gate: 'head', nonce, at }))
+          releaseGate(directory, 'head', nonce, at)
+        }
         current = { ...current, state: 'working', jsonl_path: mode === 'missing-transcript' ? null : mode === 'changed-known-path' ? path + '.other' : path,
           session_id: mode === 'foreign-after-send' ? 'foreign' : 'session' }
         current.idle_screen_availability = ['unavailable', 'abandon-unconfirmed'].includes(mode) ? 'unavailable' : 'available'
@@ -221,10 +316,11 @@ test.each(['fresh', 'known-path', 'foreign-before-send', 'foreign-after-send', '
       else await run('seed', context)
       expect(sends).toBe(1)
       expect(JSON.parse(readFileSync(join(directory, 'seed-attempt.json'), 'utf8'))).toMatchObject(pair)
-      if (['fresh', 'known-path', 'missing-tool', 'current-none', 'current-idle', 'current-needs', 'abandon-unconfirmed'].includes(mode)) {
+      if (['fresh', 'other-released', 'known-path', 'missing-tool', 'current-none', 'current-idle', 'current-needs', 'abandon-unconfirmed'].includes(mode)) {
         await run('before', context)
         const result = JSON.parse(readFileSync(join(directory, 'before.json'), 'utf8'))
         expect(result).toMatchObject({ launch, row: { session_id: 'session', jsonl_path: path } })
+        expect(result.barrier.released_other).toEqual({ head: mode === 'other-released' })
         expect(pendingToolProof(result.barrier, instance)).toMatchObject({ tool_id: mode === 'missing-tool' ? null : 'tool-id',
           evidence: mode === 'missing-tool' ? 'gate-entry' : 'transcript' })
         if (mode.startsWith('current-')) expect(result.display).toEqual({

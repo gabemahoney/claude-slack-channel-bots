@@ -16,6 +16,7 @@ export type ToolBarrier = {
   before: RowObservation; after: RowObservation; lookupAt: number
   gate: 'seed' | 'head'; nonce: string; entered: { gate: string; nonce: string; at: number }
   released: boolean; ended: boolean; entries: readonly TranscriptEntry[]
+  released_other?: Partial<Record<'seed' | 'head', boolean>>
 }
 export const CUSTODY_TOOL = 'mcp__custody_gate__hold'
 export const custodyHash = (text: string) => createHash('sha256').update(text).digest('hex')
@@ -90,10 +91,28 @@ export function pendingToolProof(barrier: ToolBarrier, instance: string) {
     'native gate entry has main-session delegation')
     const custodyUses = own.flatMap(e => e.value.type === 'assistant'
       ? blocks(e).filter(b => b.type === 'tool_use' && b.name === CUSTODY_TOOL) : [])
-    // Rejecting every own custody call also excludes any result bound to its id.
-    check(custodyUses.length === 0, 'native gate entry conflicts with a custody tool call')
+    const toolUses = own.flatMap(e => blocks(e).filter(b => b.type === 'tool_use'))
+    const results = own.flatMap(e => blocks(e).filter(b => b.type === 'tool_result').map(block => ({ entry: e, block })))
+    const completedResults = new Set<any>()
+    const conflictingUses = custodyUses.filter(use => {
+      if (gate !== 'head' || use.input?.gate !== 'seed' || use.input?.nonce !== nonce
+        || barrier.released_other?.seed !== true || typeof use.id !== 'string' || use.id.length === 0
+        || toolUses.filter(call => call.id === use.id).length !== 1) return true
+      const bound = results.filter(result => result.block.tool_use_id === use.id)
+      if (bound.length !== 1 || !Number.isFinite(bound[0]!.entry.at) || bound[0]!.entry.at >= entered.at) return true
+      const result = bound[0]!.block, content = result.content
+      const text = typeof content === 'string' ? content : Array.isArray(content) && content.length === 1
+        && content[0]?.type === 'text' ? content[0].text : undefined
+      // Exact success response from custody-gate-mcp.ts's hold handler.
+      if (result.is_error !== undefined && result.is_error !== false
+        || text !== 'The requested gate was released. Acknowledge and end your turn.') return true
+      completedResults.add(result)
+      return false
+    })
+    // Only the released seed with one prior successful own result is complete.
+    check(conflictingUses.length === 0, 'native gate entry conflicts with a custody tool call')
     check(!own.some(e => blocks(e).some(b => {
-      if (b.type !== 'tool_result') return false
+      if (b.type !== 'tool_result' || completedResults.has(b)) return false
       const text = typeof b.content === 'string' ? b.content : Array.isArray(b.content)
         ? b.content.filter((p: any) => p.type === 'text' && typeof p.text === 'string').map((p: any) => p.text).join('\n') : ''
       return /\b(?:mcp__custody_gate__hold|custody_gate[\/._ ]hold|native gate|requested gate was released|invalid gate request)\b/i.test(text)

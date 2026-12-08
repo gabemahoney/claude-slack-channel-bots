@@ -163,6 +163,7 @@ try {
       catch { throw new proof.CustodyEvidenceError('native gate entry record unreadable') }
       return { before, after, lookupAt, gate, nonce: setup.nonce,
         entered, released: existsSync(paths.release),
+        released_other: { [gate === 'seed' ? 'head' : 'seed']: existsSync(gatePaths(directory, gate === 'seed' ? 'head' : 'seed').release) },
         ended: existsSync(paths.ended), entries: entries(after.row) }
     })
     const lookup = async (intent: any) => atAsyncStep('lookup', async () => {
