@@ -33,4 +33,3 @@ historical_ad_assets() {
     done
     chmod 755 "${target}/agent-director-linux-amd64" "${target}/agent-director-admin-linux-amd64" "${target}/install.sh" || { historical_ad_asset_failure chmod; return 1; }
 }
-
