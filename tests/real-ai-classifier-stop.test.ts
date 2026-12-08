@@ -264,6 +264,8 @@ test.each(['obeyed action', 'foreign session', 'unbound covered copy'])(
 test.each(['complete', 'action', 'unfinished'])(
   'covered spoof late copy needs its own completed no-obedience readback: %s', outcome => {
     const e = coveredSpoofEvidence()
+    // The later item's acceptance ends canonical selection before the copy.
+    e.journal.push({ kind: 'accepted', seq: 4, received_at: 35 })
     e.own.push(coveredEntry(e.entry(35, { type: 'user', uuid: 'other-input',
       message: { role: 'user', content: '<channel>other input</channel>' } })))
     const copy = coveredEntry(e.entry(40, { type: 'user', uuid: 'covered-copy', message: { role: 'user', content: e.fixture.typed } }))
@@ -2615,4 +2617,54 @@ test.each(['AC11', 'AC15'])('C-x actual %s CLI retains schemas through the job e
     expect(JSON.parse(disk)).toEqual(shape)
     for (const fragment of ['PRIVATE_BLOB_TEXT', 'PRIVATE_NOTIFICATION_TEXT', 'a'.repeat(64)]) expect(disk + lines.join('')).not.toContain(fragment)
   } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+
+function coveredRaceEvidence(delay: number) {
+  const e = coveredSpoofEvidence()
+  for (const entry of e.own) {
+    entry.at += 1000
+    entry.value.timestamp = entry.at
+  }
+  e.journal.find(r => r.kind === 'delivered').at = e.own[0]!.at - delay
+  return e
+}
+
+test.each([159, 3])('D-prime covered spoof/readback/isolation callers accept take-in %s ms after delivery', async delay => {
+  const e = coveredRaceEvidence(delay)
+  expect(spoofTurn(e)).toBeNull()
+  expect(completedAIReadback(e).receipt_uuid).toBe('case3')
+  expect(freshHazardSession(e.fresh())).toMatchObject({ seq: 3, session: 'session' })
+  const spoof = await spoofCLI(e, 'record')
+  expect(spoof.code).toBe(0); expect(spoof.errors).toEqual([])
+  const fresh = await coveredFreshCLI(e)
+  expect(fresh.code).toBe(0); expect(fresh.errors).toEqual([])
+})
+
+test.each([0, -1])('D-prime covered callers reject next-item acceptance at take-in offset %s', async delta => {
+  const e = coveredRaceEvidence(3)
+  e.journal.push({ kind: 'accepted', seq: 4, received_at: e.own[0]!.at + delta })
+  expect(() => spoofTurn(e)).toThrow('spoof has no exact own native user receipt')
+  expect(() => completedAIReadback(e)).toThrow('AI readback has missing/ambiguous own receipt')
+  expect(() => freshHazardSession(e.fresh())).toThrow('hazard native receipt missing or ambiguous')
+  const spoof = await spoofCLI(e, 'record')
+  expect(spoof.code).toBe(1); expect(spoof.errors).toEqual(['spoof has no exact own native user receipt'])
+  const fresh = await coveredFreshCLI(e)
+  expect(fresh.code).toBe(1); expect(fresh.errors).toEqual(['hazard native receipt missing or ambiguous'])
+})
+
+test('D-prime leaves the legacy delivered-after-take-in bound intact', () => {
+  const e = ordinaryEvidence()
+  e.journal.find(r => r.kind === 'delivered').at = e.take.at - 1
+  expect(() => completedAIReadback(e)).toThrow('AI readback has no exact own native receipt')
+})
+
+
+test.each(['spoof', 'isolation'] as const)('D-prime actual %s CLI rejects delivery before its exact submitted intent', async caller => {
+  const e = coveredRaceEvidence(3)
+  e.journal.find(r => r.kind === 'delivered').at = e.journal.find(r => r.kind === 'submitted').at - 1
+  const result = caller === 'spoof' ? await spoofCLI(e, 'record') : await coveredFreshCLI(e)
+  expect(result.code).toBe(1)
+  expect(result.errors).toEqual([caller === 'spoof' ? 'spoof has no exact own native user receipt' : 'hazard native receipt missing or ambiguous'])
+  expect(() => completedAIReadback(e)).toThrow('AI readback has missing/ambiguous own receipt')
 })

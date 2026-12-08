@@ -294,9 +294,22 @@ export function coveredCopyReceipt(journal: any[], key: string | undefined, deli
     && typeof key === 'string' && coveredCopyReferences(journal, delivered).some(reference => durableCoveredReceipt(journal, key, reference, take))
 }
 
-/** Only canonical receipt selection has the durable-delivery upper bound. */
+/** Canonical covered selection ends at this persona's next item acceptance.
+ * AD can journal completion before Claude persists the take-in. Identity/text,
+ * session and acceptance floors still come from the shared receipt binding. */
 export function coveredOwnReceipt(journal: any[], key: string | undefined, delivered: any, take: TranscriptEntry, text: string, acceptedAt: number): boolean {
-  return coveredCanonicalReceipt(delivered) && coveredCopyReceipt(journal, key, delivered, take, text, acceptedAt) && delivered.at >= take.at
+  if (!coveredCanonicalReceipt(delivered) || !coveredCopyReceipt(journal, key, delivered, take, text, acceptedAt)
+    || !Number.isFinite(delivered.at) || delivered.at < acceptedAt) return false
+  // Completion must follow its own eligible live request, even when native
+  // persistence follows completion. Reuse the send-window/binding constraints;
+  // unrelated intents remain only as independent ownership corroboration.
+  const completedIntents = journal.filter(r => r.kind !== 'submitted' || r.seq !== delivered.seq || r.part !== delivered.part
+    || r.delivery_request_id !== delivered.receipt?.uuid || r.at <= delivered.at)
+  if (!coveredSendWindow(completedIntents, key, delivered, take, acceptedAt)) return false
+  // The supplied journal belongs to key. Include reminders and compacted
+  // acceptances; neither another channel nor history reordering skips an item.
+  const next = journal.filter(r => r.kind === 'accepted' && r.seq > delivered.seq).sort((a, b) => a.seq - b.seq)[0]
+  return !next || Number.isFinite(next.received_at) && take.at < next.received_at
 }
 
 export function coveredSendWindow(journal: any[], key: string | undefined, delivered: any, take: TranscriptEntry, acceptedAt: number): boolean {

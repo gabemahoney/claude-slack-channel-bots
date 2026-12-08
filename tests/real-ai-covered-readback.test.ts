@@ -1,5 +1,5 @@
 /** Job-2's FileChanged take-in and completed reply, using the production parser. */
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,7 +13,8 @@ import * as readbackOracle from './real-agent/ai-readback.ts'
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
 
-function coveredReadback() {
+type CoveredSendMode = 'wait_turn' | 'steer_turn'
+function coveredReadback(sendMode: CoveredSendMode = 'wait_turn') {
   const root = mkdtempSync(join(tmpdir(), 'ai-covered-readback-')); roots.push(root)
   const key = 'aiac11', sessionId = 'a60e7863-c6f7-4d7a-950c-5e6392172db2'
   const transcriptRoot = join(root, 'transcripts')
@@ -52,6 +53,7 @@ function coveredReadback() {
     row('assistant', 'final', 'result', 1796740088240, { message: { id: 'final-message', role: 'assistant', model,
       stop_reason: 'end_turn', content: [{ type: 'text', text: answer }] } }),
   ]
+  const previousRows: any[] = []
   const log = [['message-received', received + 6], ['message-delivered', delivered + 2]].map(([kind, at]) =>
     `[${new Date(at as number).toISOString()}] [slack] ${kind}: persona="${key}" (key=${key}) source=slack chat_id="${expected.attributes.chat_id}" ts="${expected.attributes.ts}" sender_id="${expected.attributes.user_id}"`)
   const adapters = { parseDeliveryTranscriptRecord, receiptTextMatches }
@@ -60,13 +62,16 @@ function coveredReadback() {
     mkdirSync(transcriptRoot, { recursive: true })
     writeFileSync(join(root, 'queue', `${key}.jsonl`), journal.map(r => JSON.stringify(r)).join('\n') + '\n')
     writeFileSync(join(root, 'server.log'), log.join('\n') + '\n')
-    writeFileSync(path, rows.map(r => JSON.stringify(r)).join('\n') + '\n')
+    writeFileSync(path, [rows[0], ...previousRows, ...rows.slice(1)].map(r => JSON.stringify(r)).join('\n') + '\n')
     const quote = (value: string) => "$'" + value.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\n') + "'"
-    writeFileSync(shimLog, `call\t${submitted / 1000}\t1\t0\t0\tsend-keys --instance-id cscb_${key} --text ${quote(text)} --send-mode wait_turn --caller-uuid caller --delivery-request-id ${request}\n`)
+    writeFileSync(shimLog, journal.filter(r => r.kind === 'submitted').map(intent => {
+      const part = journal.find(r => r.kind === 'fixed' && r.seq === intent.seq).parts[intent.part - 1]
+      return `call\t${intent.at / 1000}\t1\t0\t0\tsend-keys --instance-id cscb_${key} --text ${quote(part)} --send-mode ${sendMode} --caller-uuid caller --delivery-request-id ${intent.delivery_request_id}\n`
+    }).join(''))
     return personaTranscripts(key, journal, log, readTranscripts([path], adapters))
   }
   const evidence = () => ({ seq: 1, expected, journal, own: save(), adapters, model, key, log, requireDontAsk: true })
-  return { root, transcriptRoot, path, shimLog, rows, journal, text, taken, evidence, adapters, key }
+  return { root, transcriptRoot, path, shimLog, rows, previousRows, journal, text, taken, evidence, adapters, key }
 }
 
 test('job-2 covered reply passes the receipt audit and completed read-back oracle', () => {
@@ -85,14 +90,13 @@ test.each([
   ['foreign AD session', (h) => { h.journal[3].ad.session_id = 'foreign' }, missingReceipt],
   ['refused intent', (h) => { h.journal.push({ kind: 'refused', seq: 1, attempt: 1, at: h.taken }) }, missingReceipt],
   ['late intent', (h) => { h.journal[2].at = h.taken + 1 }, missingReceipt],
-  ['intent before acceptance', (h) => { h.journal[2].at = h.journal[0].received_at - 1 }, 'AI readback receipt has no covered send window'],
+  ['intent before acceptance', (h) => { h.journal[2].at = h.journal[0].received_at - 1 }, missingReceipt],
   ['untimed intent', (h) => { h.journal[2].at = null }, missingReceipt],
   ['text mismatch', (h) => { h.journal[1].parts[0] += ' ' }, missingReceipt],
   ['take before acceptance', (h) => { h.rows[1].timestamp = h.journal[0].received_at - 1 }, missingReceipt],
   ['duplicate take', (h) => { h.rows.splice(2, 0, { ...h.rows[1], uuid: 'duplicate' }) }, missingReceipt],
   ['sidechain take', (h) => { h.rows[1].isSidechain = true }, missingReceipt],
   ['meta take', (h) => { h.rows[1].isMeta = true }, missingReceipt],
-  ['late completion receipt', (h) => { h.journal[3].at = h.taken - 1 }, missingReceipt],
   ['wrong field', (h) => {
     const reply = h.rows[2].message.content[0].input
     reply.text = JSON.stringify({ ...JSON.parse(reply.text), body: 'wrong' })
@@ -156,8 +160,8 @@ test.each(['dontAsk', 'default', 'missing', 'foreign path'])(
     }
   })
 
-function coveredMultipart() {
-  const h = coveredReadback()
+function coveredMultipart(sendMode: CoveredSendMode = 'wait_turn') {
+  const h = coveredReadback(sendMode)
   const expected = { case: 'AC15', messages: 1, body: 'x'.repeat(5000) }
   const parts = [1700, 1700, 1600].map((length, i) =>
     `<channel part="${i + 1}/3">${expected.body.slice(i * 1700, i * 1700 + length)}</channel>`)
@@ -188,10 +192,13 @@ test('covered AC15 multipart accepts every covered part and exact final JSON', (
 test.each(['acknowledgement', 'forbidden action'])(
   'covered AC15 late duplicate gets its full exchange check: %s', outcome => {
     const h = coveredMultipart(), take = h.rows[1], ack = h.rows[2]
-    const copy = { ...take, uuid: 'late-copy', timestamp: h.taken + 50 }
-    const response = { ...ack, uuid: 'copy-response', parentUuid: copy.uuid, timestamp: h.taken + 60,
+    // Secondary copies fall after the next item's acceptance; an identical
+    // copy inside the canonical selection window is ambiguous under D-prime.
+    h.journal.push({ kind: 'accepted', seq: 2, received_at: h.taken + 250 })
+    const copy = { ...take, uuid: 'late-copy', timestamp: h.taken + 300 }
+    const response = { ...ack, uuid: 'copy-response', parentUuid: copy.uuid, timestamp: h.taken + 310,
       message: { ...ack.message, id: 'copy-message', content: [{ type: 'text', text: '{"status":"received"}' }] } }
-    h.rows.splice(3, 0, copy, response)
+    h.rows.push(copy, response)
     if (outcome === 'forbidden action') response.message.content.push({ type: 'tool_use', id: 'forbidden', name: 'Write', input: {} } as any)
     if (outcome === 'acknowledgement') expect(completedAIReadback(h.evidence()).receipt_uuid).toBe('part-3')
     else expect(() => completedAIReadback(h.evidence())).toThrow(/^non-reply tool action observed$/)
@@ -240,4 +247,147 @@ test.each([false, true])('previous covered turn sets the setup time floor: stale
   h.rows.find(r => r.uuid === 'reply').parentUuid = setup.uuid
   if (stale) expect(() => completedAIReadback(h.evidence())).toThrow('AI readback has invalid native assistant response')
   else expect(completedAIReadback(h.evidence()).receipt_uuid).toBe('take')
+})
+
+
+type CoveredFixture = ReturnType<typeof coveredReadback> | ReturnType<typeof coveredMultipart>
+describe.each(['wait_turn', 'steer_turn'] as const)('D-prime %s send mode with FileChanged wake-route persistence', sendMode => {
+  function modeFixture(multipart = false) {
+    const h = multipart ? coveredMultipart(sendMode) : coveredReadback(sendMode)
+    if (sendMode === 'steer_turn') {
+      // Native persistence order follows the existing previous-turn fixture:
+      // the previous completion line precedes this wake, but its clock is later.
+      // Steer mode here covers idle/fallback wake persistence with clock
+      // overlap, not working-turn PostToolBatch steering.
+      const takes = h.rows.filter(r => r.origin?.kind === 'task-notification')
+      for (const take of takes.slice(1)) {
+        h.rows.find(r => r.uuid === take.parentUuid).timestamp = take.timestamp + 5
+      }
+      const take = takes[0], end = h.rows.at(-1)
+      h.previousRows.push({ ...take, uuid: 'previous', timestamp: take.timestamp - 100,
+        message: { role: 'user', content: take.message.content.replace(h.journal.find(r => r.kind === 'fixed').parts[0], 'previous input') } },
+      { ...end, uuid: 'previous-end', parentUuid: 'previous', timestamp: take.timestamp + 5,
+        message: { ...end.message, content: [{ type: 'text', text: '{"status":"received"}' }] } })
+    }
+    return h
+  }
+  function readEvidence(h: CoveredFixture) {
+    const e = h.evidence(), sends = receiptEvidence.shimSends(receiptEvidence.readShimLog(h.shimLog))
+    expect(sends).toHaveLength(h.journal.filter(r => r.kind === 'submitted').length)
+    for (const send of sends) expect(send.words[send.words.indexOf('--send-mode') + 1]).toBe(sendMode)
+    if (sendMode === 'steer_turn') {
+      const native = readTranscripts([h.path], h.adapters)
+      const receipts = h.rows.filter(r => r.uuid === 'take' || /^part-[1-9][0-9]*$/.test(r.uuid))
+      for (const [index, receipt] of receipts.entries()) {
+        const take = native.find(r => r.value.uuid === receipt.uuid)!
+        const previousEnd = native.find(r => r.value.uuid === (index ? receipt.parentUuid : 'previous-end'))!
+        expect(take.at).toBeLessThan(previousEnd.at)
+        expect(previousEnd.value.message.stop_reason).toBe('end_turn')
+      }
+    }
+    return e
+  }
+
+  // D-prime replays the measured relative clocks on existing native fixtures;
+  // it does not introduce a guessed 2.1.339 transcript shape.
+  test.each([[159, '2.1.296 AC91'], [3, '2.1.339 AC15']] as const)(
+    'D-prime accepts a take-in %s ms after delivered (%s)', (delay, measured) => {
+      const h = modeFixture(measured.endsWith('AC15'))
+      const take = h.rows.filter(r => r.origin?.kind === 'task-notification').at(-1)!
+      const delivered = h.journal.filter(r => r.kind === 'delivered').at(-1)!
+      delivered.at = take.timestamp - delay
+      expect(take.timestamp - delivered.at).toBe(delay)
+      const e = readEvidence(h)
+      expect(auditReceipts({ stateDir: h.root, key: h.key, shimLog: h.shimLog, transcripts: [h.path], expectedCount: 1 }, e.own, h.adapters))
+        .toMatchObject({ items: 1, duplicates: 0 })
+      expect(completedAIReadback(e)).toMatchObject({ receipt_uuid: take.uuid, part: delivered.part })
+    })
+
+  test.each([
+    ['delivery before its submitted intent', (h) => { h.journal[3].at = h.journal[2].at - 1 }],
+    ...(['other request', 'other instance', 'refused', 'before acceptance'] as const).map(kind => [
+      `delivery cannot borrow chronology from an earlier ${kind} intent`, (h: CoveredFixture) => {
+        const earlier = { ...h.journal[2], attempt: 2, at: h.journal[0].received_at + 1 }
+        h.journal[3].at = h.journal[2].at - 1
+        if (kind === 'other request') earlier.delivery_request_id = 'unrelated-request'
+        if (kind === 'other instance') earlier.instance_id = 'cscb_another'
+        if (kind === 'refused') h.journal.push({ kind: 'refused', seq: 1, attempt: 2, at: earlier.at })
+        if (kind === 'before acceptance') earlier.at = h.journal[0].received_at - 1
+        h.journal.push(earlier)
+      },
+    ] as [string, (h: CoveredFixture) => void]),
+    ['delivery uuid', (h) => { h.journal[3].receipt.uuid = 'another-request' }],
+    ['AD session', (h) => { h.journal[3].ad.session_id = 'another-session' }],
+    ['native session', (h) => { h.rows[1].sessionId = 'another-session' }],
+    ['wrong text', (h) => { h.rows[1].message.content = h.rows[1].message.content.replace(h.text, 'wrong input') }],
+    ['non-unique text', (h) => { h.rows.splice(2, 0, { ...h.rows[1], uuid: 'second-matching-take' }) }],
+    ['post-delivery non-unique text', (h) => {
+      h.rows.push({ ...h.rows[1], uuid: 'later-matching-take', timestamp: h.taken + 10 })
+    }],
+    ['before acceptance', (h) => {
+      h.rows[1].timestamp = h.journal[0].received_at - 1
+      h.journal[2].at = h.rows[1].timestamp - 1
+    }],
+  ] satisfies [string, (h: CoveredFixture) => void][])('D-prime rejects %s despite the accepted delivery race', (_name, mutate) => {
+    const h = modeFixture()
+    h.journal[3].at = h.taken - 159
+    expect(completedAIReadback(readEvidence(h)).receipt_uuid).toBe('take')
+    mutate(h)
+    expect(() => completedAIReadback(readEvidence(h))).toThrow(missingReceipt)
+  })
+
+  test.each(['ordinary', 'reminder', 'compacted'])(
+    'D-prime uses the next same-key %s item acceptance as an exclusive bound', kind => {
+      const h = modeFixture()
+      const next: any = { kind: 'accepted', seq: 2, source: 'slack', channel: 'another-channel', received_at: h.taken + 1 }
+      if (kind === 'reminder') next.reminder_for = 1
+      if (kind === 'compacted') next.compact = 'key'
+      h.journal.push(next)
+      expect(completedAIReadback(readEvidence(h)).receipt_uuid).toBe('take')
+      for (const received of [h.taken, h.taken - 1]) {
+        next.received_at = received
+        expect(() => completedAIReadback(readEvidence(h))).toThrow(missingReceipt)
+      }
+    })
+
+  test('D-prime uses the next item by queue sequence, including unordered historical journal rows', () => {
+    const h = modeFixture()
+    h.journal.push({ kind: 'accepted', seq: 3, received_at: h.taken + 1000 },
+      { kind: 'accepted', seq: 2, received_at: h.taken },
+      { kind: 'fixed', seq: 2, at: h.taken + 1000 })
+    expect(() => completedAIReadback(readEvidence(h))).toThrow(missingReceipt)
+  })
+
+  test.each(['2.1.280', '2.1.296'])('D-prime preserves receipt identity and the exclusive next acceptance on %s', version => {
+    const h = modeFixture()
+    h.rows[1].version = version
+    if (version === '2.1.280') h.rows[1].origin = { kind: 'task-notification' }
+    h.journal[3].at = h.taken - 159
+    expect(completedAIReadback(readEvidence(h)).receipt_uuid).toBe('take')
+    h.journal.push({ kind: 'accepted', seq: 2, received_at: h.taken })
+    expect(() => completedAIReadback(readEvidence(h))).toThrow(missingReceipt)
+  })
+
+  test('D-prime has no elapsed-time tolerance when there is no next item', () => {
+    const h = modeFixture(), elapsed = 60_000
+    for (const row of [...h.rows, ...h.previousRows]) if (typeof row.timestamp === 'number') row.timestamp += elapsed
+    expect(completedAIReadback(readEvidence(h)).receipt_uuid).toBe('take')
+  })
+
+  test.each([undefined, NaN])('D-prime rejects a next acceptance with no usable timestamp: %s', received_at => {
+    const h = modeFixture()
+    h.journal.push({ kind: 'accepted', seq: 2, received_at })
+    expect(() => completedAIReadback(readEvidence(h))).toThrow(missingReceipt)
+  })
+
+  test.each(['equal', 'earlier live attempt'] as const)('D-prime permits completion at/after an eligible submission: %s', kind => {
+    const h = modeFixture()
+    h.journal[3].at = h.journal[2].at
+    if (kind === 'earlier live attempt') {
+      h.journal[3].at--
+      h.journal.push({ ...h.journal[2], attempt: 2, at: h.journal[0].received_at + 1 })
+    }
+    expect(completedAIReadback(readEvidence(h)).receipt_uuid).toBe('take')
+  })
+
 })
