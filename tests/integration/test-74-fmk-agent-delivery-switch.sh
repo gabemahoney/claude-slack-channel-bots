@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ci-requires: test-1
 # Real AD, one fixture worker, one conversation: covered -> typed -> covered.
-# Zero model calls. Frozen RC qualification and duration remain unmeasured.
+# Zero model calls. Gate evidence records each frozen-RC run's identity and verdict.
 set -euo pipefail
 TEST_NAME="test-74-fmk-agent-delivery-switch"
 source "$(dirname "$0")/lib/scenario.sh"

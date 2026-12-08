@@ -621,10 +621,11 @@ The script uses the existing queue snapshot and stub audits; it does not
 relax the native task-notification transcript oracle. Its containment,
 CSCB-parent call projections, three ordinary fmk closing assertions and EXIT
 leak scan remain mandatory. This is real-AD/fixture-worker transport proof,
-not native Claude/model certification. Runtime qualification and duration
-are unmeasured pending the frozen 0.19.0 RC and matching candidate client;
-candidate SELECTIVE results do not replace the Plan's published-client FULL
-gate. Host controls alone establish none of those runtime results.
+not native Claude/model certification. Runtime qualification runs on the
+frozen 0.19.0 RC and matching candidate client; record each run's identity
+and verdict with the gate evidence, and refresh durations only from retained
+measurements. Candidate SELECTIVE results do not replace the Plan's
+published-client FULL gate, which remains outstanding. Host controls alone establish none of those runtime results.
 
 Test 75 (`test-75-fmk-agent-delivery-upgrade.sh`, prerequisite `test-1`) is a
 Local-lane stub-worker scenario. The exact published bridge 0.19.4 with real,
@@ -642,8 +643,9 @@ Typed service and same-session FIFO receipts, with no extra take-in or peer
 disruption. Historical evidence, native identities, package/client/runtime
 provenance and cleanup remain separate. Network/provenance/publication errors
 are setup failures, never skip-as-PASS. The bridge identity is frozen from the
-published npm 0.19.4 tarball (0.19.3 was never published to npm); the
-frozen-RC runtime run remains pending; Test 32 and the Epic's full gates
+published npm 0.19.4 tarball (0.19.3 was never published to npm); record
+each frozen-RC runtime run's identity and verdict with the gate evidence;
+Test 32 and the Epic's full gates
 remain required.
 The final stopped boundary audits all submissions, native takes and retained
 receipts: Alpha 2+1, Bravo 2+0 and Charlie 2+2, each once in its original

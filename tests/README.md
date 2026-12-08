@@ -600,11 +600,11 @@ tests/
                                    # one force probe plus 20 s of lookups if non-final; fails missing delivery before force; no model/CSCB server, Leg B deferred
     test-74-fmk-agent-delivery-switch.sh # one real AD/stub-worker conversation across Busy Send -> Typed -> Busy Send;
                                    # pre/post-confirmation waiting items, actual named clean_restart, Held retirement,
-                                   # exact mixed-route receipts/FIFO and no replay; frozen-RC runtime qualification pending
+                                   # exact mixed-route receipts/FIFO and no replay; gate evidence records each frozen-RC run
     test-75-fmk-agent-delivery-upgrade.sh # Local lane: published 0.19.4 bridge + verified historical AD 0.18.8;
                                    # same-store stopped joint install of PACKAGE_TGZ + exact RC client/runtime;
                                    # own-value resumes/coverage, isolated missing-key refusal, confirmation-only
-                                   # restoration and same-Conversation refused-time FIFO receipts; RC run pending
+                                   # restoration and same-Conversation refused-time FIFO receipts; gate evidence records each RC run
     lib/
       membership-load.sh           # selected strict/open fault group, fresh 100,000-join cases and unchanged per-case verdicts
       shared-channel-recovery.sh   # independent production-path setup, observations and cumulative recovery closure
@@ -2810,7 +2810,7 @@ on the frozen RC and matching client. It does not run on the host.
 
 | Switch scenario | Prerequisite | Lane | Duration |
 |---|---|---|---|
-| `test-74-fmk-agent-delivery-switch.sh` | `test-1` | Scheduler | Unmeasured until RC qualification; no measured `ci-durations.tsv` entry yet, so the runner uses its default estimate. |
+| `test-74-fmk-agent-delivery-switch.sh` | `test-1` | Scheduler | No measured `ci-durations.tsv` entry, so the runner uses its default estimate; add one only from a retained measurement. |
 
 Test 74 proves real AD plus registered-hook fixture-worker transport and
 queue custody, not native Claude/model acceptance. Its checks retain the
@@ -2844,7 +2844,8 @@ the frozen `PRE_AGENT_DELIVERY_AD_CLIENT_INTEGRITY` (printed by
 `preAgentDeliveryClientIntegrity`); the registry publishes no `gitHead` for
 agent-director, so the source commit is bound by the installer fetched at the
 frozen commit and the binary, admin and installer digests.
-Frozen-RC runtime qualification remains pending; no host/static run proves it.
+Record each frozen-RC runtime run's identity and verdict with the gate
+evidence; no host/static run proves it.
 After all producers stop, the shared submission audit, native transcript and
 retained receipt history require Alpha's 2+1, Bravo's 2+0 and Charlie's 2+2
 items exactly once in their own sessions. An early exit scanner covers output,
@@ -2854,7 +2855,7 @@ include manifest and producer-HOME symlinks/overwrites, not just materialization
 
 | Scenario | Prerequisite | Lane | Measurement |
 |---|---|---|---|
-| `test-75-fmk-agent-delivery-upgrade.sh` | `test-1` | Local | Unmeasured until published bridge and frozen-RC qualification; no duration entry yet. |
+| `test-75-fmk-agent-delivery-upgrade.sh` | `test-1` | Local | No duration entry; add one only from a retained measurement. |
 
 `/ci` finds its scripts afresh in every run: they are the regular files in
 `tests/integration` whose names match `test-*.sh`. A new script that follows
