@@ -395,6 +395,8 @@ const SERVING: PersonaConnectionStatus = Object.freeze({ state: 'up', identity: 
 
 /** Options of `makeRecoveryHarness`; every one is optional. */
 export interface RecoveryHarnessOptions {
+  /** Read a real reload controller's applied authority at every launch/lookup. */
+  appliedConfig?: () => PersonaConfig
   /** Use the engine's isolated client and call budget in shared upgrade reads, as main() does. */
   deliveryScope?: DeliveryAdScope
   /** The retry action: `'scripted'` for the scripted action; the full-mode action when unset. */
@@ -1063,12 +1065,13 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     lines.push(line)
   }
 
-  const config = makeMultiPersonaConfig(options.personas ?? [{}, {}], root, {
+  const config = options.appliedConfig?.() ?? makeMultiPersonaConfig(options.personas ?? [{}, {}], root, {
     session_restart_delay: options.sessionRestartDelay ?? 0,
     health_check_interval: options.healthCheckInterval ?? 0,
     ...(options.resumeEnabled === undefined ? {} : { resume_enabled: options.resumeEnabled }),
   })
   const keys = config.personas.map((persona) => persona.key)
+  const currentConfig = (): PersonaConfig => options.appliedConfig?.() ?? config
   for (const persona of config.personas) mkdirSync(persona.working_directory, { recursive: true })
 
   const capReached: string[] = []
@@ -1080,8 +1083,8 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   const serializer = createPersonaSerializer()
 
   const appliedPersona = (key: string): Persona | undefined =>
-    applied.has(key) ? config.personas.filter(isSupportedPersona).find((persona) => persona.key === key) : undefined
-  const appliedConfig = (): PersonaConfig => ({ ...config, personas: config.personas.filter((persona) => applied.has(persona.key)) })
+    applied.has(key) ? currentConfig().personas.filter(isSupportedPersona).find((persona) => persona.key === key) : undefined
+  const appliedConfig = (): PersonaConfig => ({ ...currentConfig(), personas: currentConfig().personas.filter((persona) => applied.has(persona.key)) })
   // As main(): the relaunch gate and the up predicate decide over the same
   // connection status, bring-up outcome and live applied set.
   const upQuery: PersonaUpQuery = {
@@ -1613,8 +1616,8 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   // configured while it is in the live applied set, so a note on a persona's
   // own row latches it and a key outside the set, or removed from it, does not.
   setDeliveryPersonaLookup(appliedPersona, appliedConfig)
-  setConfiguredPersonaQuery((key) => applied.has(key) && config.personas.some(persona => persona.key === key))
-  setPersonaEligibilityQuery((require('../../src/session-manager.ts') as typeof import('../../src/session-manager.ts')).personaServiceEligibility((key) => appliedPersona(key) !== undefined, (key) => applied.has(key) && config.personas.some(persona => persona.key === key)))
+  setConfiguredPersonaQuery((key) => applied.has(key) && currentConfig().personas.some(persona => persona.key === key))
+  setPersonaEligibilityQuery((require('../../src/session-manager.ts') as typeof import('../../src/session-manager.ts')).personaServiceEligibility((key) => appliedPersona(key) !== undefined, (key) => applied.has(key) && currentConfig().personas.some(persona => persona.key === key)))
   // As main installs it, right after the configured-persona query: any key's own row read live other than pending while the store
   // has the key recorded with its mark set clears its entry.
   setRetiredKeyStore(retiredKeys)
@@ -1709,7 +1712,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     // As main() binds it: the verdict an escalate-dead relaunch carries is
     // passed on unchanged, into the ladder.
     launchSession: (key, _cwd, _sessionId, deadEvidence) => launchSession(key, appliedConfig(), { canLaunch: canRelaunch, deadEvidence }),
-    getRestartDelay: () => config.session_restart_delay,
+    getRestartDelay: () => currentConfig().session_restart_delay,
     isShuttingDown: () => shuttingDown,
     // As main() binds it, after recording the key: the cap notice, the
     // silent end of the persona's unclassified-error episode, then the stop
@@ -2175,7 +2178,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     clock,
     harnessNow,
     controller,
-    config,
+    get config() { return currentConfig() },
     keys,
     home,
     stateDir,
@@ -2317,9 +2320,10 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     },
 
     launch(key) {
-      const persona = config.personas.find((p) => p.key === key)
+      const current = currentConfig()
+      const persona = current.personas.filter(isSupportedPersona).find((p) => p.key === key)
       if (persona === undefined) throw new Error(`recovery harness: no configured persona ${JSON.stringify(key)}`)
-      return spawnForPersona(persona, config, true)
+      return spawnForPersona(persona, current, true)
     },
 
     killRetryClock,
@@ -2535,7 +2539,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     tickOnset: (tickStartedAt = clock.now()) => tmuxUnresponsive.onsetAtTick(tickStartedAt),
 
     setHealthCheckInterval(seconds) {
-      config.health_check_interval = seconds
+      currentConfig().health_check_interval = seconds
     },
 
     startupErrors,

@@ -1,4 +1,5 @@
 import { _assignFixture, fixtureThreadHybridSince } from './test-helpers/shared-channels.ts'
+import { confirmReload, previewReload } from './test-helpers/reload-confirmation.ts'
 import { activationRecord, applicationState } from './test-helpers/shared-channels.ts'
 import { THREAD_ROOTS, threadPath, threadFsControls, readThreads } from './test-helpers/thread-memory.ts'
 import { THREAD_MEMORY_RETRY_MIN_MS } from '../src/delivery-constants.ts'
@@ -881,11 +882,7 @@ async function running(
  * tick that applies it; `applying` is that tick, not awaited.
  */
 async function confirmConfig(run: ReloadRun, personas: PersonaInput[], top: TopLevel = {}): Promise<{ applying: Promise<void> }> {
-  h.writeConfig(configWith(top, personas))
-  await run.ticks.tick()
-  expect(h.pendingExists()).toBe(true)
-  h.confirm()
-  return { applying: run.ticks.tick() }
+  return confirmReload(h, run, configWith(top, personas))
 }
 
 /** `confirmConfig`, its apply awaited. */
@@ -900,13 +897,7 @@ async function applyConfig(run: ReloadRun, personas: PersonaInput[], top: TopLev
  * lines; `h.confirm()` and a tick then apply it.
  */
 async function previewConfig(run: ReloadRun, personas: PersonaInput[], top: TopLevel = {}): Promise<string[]> {
-  h.writeConfig(configWith(top, personas))
-  const cp = run.checkpoint()
-  await run.ticks.tick()
-  expect(h.pendingExists()).toBe(true)
-  expect(run.since(cp).lifecycle).toEqual([])
-  assertNoLeak(run.captured())
-  return h.pendingLines()!
+  return previewReload(h, run, configWith(top, personas))
 }
 
 /** Every closing check: nothing posted to Slack and no token in anything captured. */

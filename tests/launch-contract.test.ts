@@ -11,13 +11,17 @@ import { LIVENESS_DEAD_ROW_ENDED } from '../src/liveness-reading.ts'
 import { CONFIG_DIR_LABEL_PREFIX, EFFORT_LABEL_KEY, EFFORT_LABEL_PREFIX, effortLabelValue, MODEL_LABEL_KEY, MODEL_LABEL_PREFIX, modelLabelValue, PERSONA_LABEL_PREFIX, personaInstanceId, personaSpawnEnv, personaTmuxSessionName, SERVICE_LABEL } from '../src/persona-identity.ts'
 import { REPLY_TOOL_PREALLOWED_LABEL } from '../src/reply-reminder.ts'
 import { TAG_DESCRIPTION } from '../src/tag-description.ts'
-import { _forceResumeForPersona, _forceReuseSpawnForPersona, compareRowToPersona, launchSession, setSystemPromptPreparer } from '../src/session-manager.ts'
+import { _forceResumeForPersona, _forceReuseSpawnForPersona, compareRowToPersona, launchSession, readPersonaOwnRow, reconnectMcpWithCause, setSystemPromptPreparer } from '../src/session-manager.ts'
 import { collided, makeRecoveryHarness, personaOf, personaRow, type RecoveryHarness, type RecoveryHarnessOptions, type RecoveryStubScript } from './test-helpers/recovery-harness.ts'
 import { cannedErr, cannedStatusResult, errInstanceIdCollision, errNoSessionId, errSpawnNotFound, type PersonaGetResultOverrides } from './test-helpers/agent-director-stub.ts'
 import { refusedPersona, type PersonaSpec } from './test-helpers/persona-config.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 import { getFailureCount } from '../src/backoff.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
+import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
+import { _setDeliveryLifecycle } from '../src/server.ts'
+import { makeReloadHarness, type ReloadHarness } from './test-helpers/reload-harness.ts'
+import { confirmReload, previewReload } from './test-helpers/reload-confirmation.ts'
 useImmediateTypingLifecycle()
 // SR-3.2's independent oracle: deliberately not derived from the production mapping.
 const DELIVERY_TEMPLATES: Record<AgentDelivery, string> = { busy_send: 'slack-channel-bot', typed: 'slack-channel-bot-typed' }
@@ -25,7 +29,9 @@ function expectNoAgentDefaults(params: object): void {
   for (const field of ['send_mode', 'confirmed_delivery', 'confirm_from_transcripts']) expect(Object.hasOwn(params, field)).toBe(false)
 }
 const runs: RecoveryHarness[] = []
+const reloads: ReloadHarness[] = []
 afterEach(() => { setSystemPromptPreparer(undefined); for (const h of runs.splice(0)) { try { for (const params of [...h.stub.calls.spawnCalls, ...h.stub.calls.resumeCalls]) expectNoAgentDefaults(params); assertNoLeak(h.captured()) } finally { h.cleanup() } } })
+afterEach(async () => { for (const h of reloads.splice(0)) { try { for (const run of h.runs) { expect(run.slackPosts()).toEqual([]); assertNoLeak(run.captured()) } } finally { await h.cleanup() } } })
 function build() { const h = makeRecoveryHarness({ harnessNow: true }); runs.push(h); return h }
 function buildWith(personas: PersonaSpec[], options: RecoveryHarnessOptions = {}) { const h = makeRecoveryHarness({ ...options, personas }); runs.push(h); return h }
 
@@ -174,6 +180,9 @@ async function recheck(h: RecoveryHarness, p: string, latch: ConflictLatchSetInp
 
 /** A path that spawns: its harness options, the spawns and resumes it makes, in order, and how it is driven for P. */
 interface SpawnRoute {
+  /** One representative per SR-3.1 boundary, without multiplying aliases. */
+  readonly boundary?: string
+  readonly deliveryOnly?: boolean
   readonly options?: RecoveryHarnessOptions
   readonly spawns: ReadonlyArray<'plain' | 'reuse'>
   readonly resumes: number
@@ -182,12 +191,23 @@ interface SpawnRoute {
 
 const RECHECK: RecoveryHarnessOptions = { latchRecheck: true }
 
+async function coveredResume(h: RecoveryHarness, key: string): Promise<void> {
+  let row = personaRow(h, key, { state: 'waiting', busy_send: 'covered' })
+  const life = createDeliveryLifecycle({ clock: h.clock })
+  h.script({ getFn: () => row, pauseFn: () => { row = { ...row, state: 'ended' }; return {} } })
+  _setDeliveryLifecycle(life)
+  try {
+    expect(await reconnectMcpWithCause(key, latchRowStateRead('waiting'))).toEqual({ outcome: 'ok' })
+    expect(h.stub.calls.pauseCalls.at(-1)).toEqual({ instance_id: row.instance_id, only_if_waiting: true })
+  } finally { await life.stop(); _setDeliveryLifecycle(undefined) }
+}
+
 const SPAWN_ROUTES: ReadonlyArray<readonly [string, SpawnRoute]> = [
-  ['the ladder\'s first plain spawn at the start bring-up (spawnForPersona)', { spawns: ['plain'], resumes: 0, drive: (h, p) => h.launch(p) }],
-  ['the ladder\'s first plain spawn on the restart path (launchSession)', { spawns: ['plain'], resumes: 0, drive: (h, p) => launchSession(p, h.config) }],
-  ['the ladder\'s resume', { spawns: ['plain'], resumes: 1, drive: (h, p) => { h.script(collided(h, personaOf(h, p), finishedRow(h, p, WITH_SESSION))); return h.launch(p) } }],
+  ['the ladder\'s first plain spawn at the start bring-up (spawnForPersona)', { boundary: 'plain spawn', spawns: ['plain'], resumes: 0, drive: (h, p) => h.launch(p) }],
+  ['the ladder\'s first plain spawn on the restart path (launchSession)', { boundary: 'clean_restart relaunch', spawns: ['plain'], resumes: 0, drive: (h, p) => launchSession(p, h.config) }],
+  ['the ladder\'s resume', { boundary: 'resume ladder', spawns: ['plain'], resumes: 1, drive: (h, p) => { h.script(collided(h, personaOf(h, p), finishedRow(h, p, WITH_SESSION))); return h.launch(p) } }],
   ['the ladder\'s plain spawn after the resume\'s ErrSpawnNotFound', { spawns: ['plain', 'plain'], resumes: 1, drive: (h, p) => { h.script({ ...collided(h, personaOf(h, p), finishedRow(h, p, WITH_SESSION)), resumeError: errSpawnNotFound() }); return h.launch(p) } }],
-  ['the ladder\'s finished-row reuse (row in another directory)', { spawns: ['plain', 'reuse'], resumes: 0, drive: (h, p) => { h.script(collided(h, personaOf(h, p), finishedRow(h, p, { cwd: h.home }))); return h.launch(p) } }],
+  ['the ladder\'s finished-row reuse (row in another directory)', { boundary: 'reuse spawn', spawns: ['plain', 'reuse'], resumes: 0, drive: (h, p) => { h.script(collided(h, personaOf(h, p), finishedRow(h, p, { cwd: h.home }))); return h.launch(p) } }],
   ['the ladder\'s no-transcript reuse', { spawns: ['plain', 'reuse'], resumes: 1, drive: (h, p) => { h.script({ ...collided(h, personaOf(h, p), finishedRow(h, p, WITH_SESSION)), resumeError: errNoSessionId() }); return h.launch(p) } }],
   ['the live-row sequence\'s reuse', { spawns: ['reuse'], resumes: 0, drive: (h, p) => { h.script({ getResult: personaRow(h, p, finishedRow(h, p)) }); return h.runSequence(p, { lastReadState: cannedStatusResult().state }) } }],
   ['the live-row sequence\'s plain spawn after the resume\'s ErrSpawnNotFound', { spawns: ['plain'], resumes: 1, drive: (h, p) => { h.script({ getResult: personaRow(h, p, finishedRow(h, p, WITH_SESSION)), resumeError: errSpawnNotFound() }); return h.runSequence(p, { lastReadState: cannedStatusResult().state, keepsConversation: true }) } }],
@@ -198,6 +218,7 @@ const SPAWN_ROUTES: ReadonlyArray<readonly [string, SpawnRoute]> = [
   ['the forced resume', { spawns: [], resumes: 1, drive: (h, p) => _forceResumeForPersona(personaOf(h, p), h.config) }],
   ['the forced reuse spawn', { spawns: ['reuse'], resumes: 0, drive: (h, p) => _forceReuseSpawnForPersona(personaOf(h, p), h.config) }],
   ['the forced resume\'s spawn after ErrSpawnNotFound', { spawns: ['plain'], resumes: 1, drive: (h, p) => { h.script({ resumeError: errSpawnNotFound() }); return _forceResumeForPersona(personaOf(h, p), h.config) } }],
+  ['the covered reconnect\'s resume', { boundary: 'covered reconnect resume', deliveryOnly: true, spawns: [], resumes: 1, drive: coveredResume }],
 ]
 
 describe('spawn start arguments and Start Labels', () => {
@@ -233,7 +254,7 @@ describe('spawn start arguments and Start Labels', () => {
     },
   )
 
-  test.each(SPAWN_ROUTES.flatMap(([route, spec]) => START_VALUES.map(([set, values]) => [route, set, spec, values] as const)))('%s, %s: each spawn is the plain spawn (a reuse adds only reuse_finished); resume passes the instance id and current delivery', async (_route, _set, route, values) => {
+  test.each(SPAWN_ROUTES.filter(([, spec]) => !spec.deliveryOnly).flatMap(([route, spec]) => START_VALUES.map(([set, values]) => [route, set, spec, values] as const)))('%s, %s: each spawn is the plain spawn (a reuse adds only reuse_finished); resume passes the instance id and current delivery', async (_route, _set, route, values) => {
     const h = buildWith([{ model: 'neighbour-test-model', effort: 'medium' }, values], route.options), p = h.keys[1]!
     await route.drive(h, p)
     await h.settle()
@@ -261,6 +282,79 @@ describe('spawn start arguments and Start Labels', () => {
     const expected = { [p]: expectedPlainSpawn(h, p, both), [q]: expectedPlainSpawn(h, q, {}) }
     expect(h.stub.calls.spawnCalls).toEqual([expected[h.keys[first]!], expected[h.keys[second]!]])
   })
+})
+
+
+async function confirmedRecovery(options: RecoveryHarnessOptions = {}) {
+  const reload = makeReloadHarness()
+  reloads.push(reload)
+  const personas = [reload.persona('alpha', { agent_delivery: 'typed', model: 'alpha-model', effort: 'high' }),
+    reload.persona('bravo', { agent_delivery: 'busy_send', model: 'bravo-model', effort: 'medium' })]
+  const top = { session_restart_delay: 0, health_check_interval: 0 }
+  reload.materialize(...personas)
+  reload.writeRecord({ ...top, personas }); reload.writeConfig({ ...top, personas })
+  const run = await reload.startDetecting({ realLifecycle: true })
+  await run.ticks.tick()
+  expect(reload.pendingExists()).toBe(false)
+  const h = makeRecoveryHarness({ ...options, appliedConfig: () => run.controller.applied()!.config })
+  runs.push(h)
+  return { reload, run, h, personas, top }
+}
+
+describe('confirmed Agent Delivery at every distinct Launch boundary', () => {
+  test.each(SPAWN_ROUTES.filter(([, route]) => route.boundary).map(([, route]) => route))(
+    '$boundary: changed, changed back, and both confirmations before a Launch keep opposite Bots isolated',
+    async route => {
+      const { reload, run, h, personas, top } = await confirmedRecovery(route.options)
+      const [p, q] = h.keys as [string, string]
+      const initial = ['typed', 'busy_send'] as const
+      const changed = ['busy_send', 'typed'] as const
+      const configFor = (values: readonly AgentDelivery[]) => ({ ...top, personas: personas.map((persona, i) => ({ ...persona, agent_delivery: values[i]! })) })
+      const launches = () => ({ spawns: [...h.stub.calls.spawnCalls], resumes: [...h.stub.calls.resumeCalls] })
+
+      async function confirm(values: readonly AgentDelivery[]): Promise<void> {
+        const before = launches(), cp = run.checkpoint()
+        await (await confirmReload(reload, run, configFor(values))).applying
+        expect(run.controller.applied()!.config.personas.map(persona => persona.agent_delivery)).toEqual([...values])
+        expect(run.since(cp).lifecycle).toEqual([])
+        expect(run.since(cp).slackBuilds).toBe(0)
+        expect(run.since(cp).slackCalls).toEqual([])
+        expect(launches()).toEqual(before)
+        expect(run.composition!.agentDirector.spawnCalls).toEqual([])
+        expect(run.composition!.agentDirector.resumeCalls).toEqual([])
+        assertNoLeak(run.captured())
+      }
+
+      async function launchBoth(values: readonly AgentDelivery[]): Promise<void> {
+        // Leave an opposite edit pending: only the confirmed authority may win.
+        const before = launches()
+        await previewReload(reload, run, configFor([...values].reverse()))
+        expect(launches()).toEqual(before)
+        // Interleave the same boundary for both Bots, then return to the first.
+        for (const key of [p, q, p]) {
+          const index = h.keys.indexOf(key), own = personas[index]!
+          expect(personaOf(h, key).agent_delivery).toBe(values[index]!)
+          const from = launches()
+          await route.drive(h, key); await h.settle()
+          const plain = expectedPlainSpawn(h, key, own)
+          expect(h.stub.calls.spawnCalls.slice(from.spawns.length)).toEqual(route.spawns.map(kind => kind === 'reuse' ? { ...plain, reuse_finished: true } : plain))
+          expect(h.stub.calls.resumeCalls.slice(from.resumes.length)).toEqual(Array(route.resumes).fill({ instance_id: personaInstanceId(key), delivery: values[index]! }))
+          for (const params of [...h.stub.calls.spawnCalls.slice(from.spawns.length), ...h.stub.calls.resumeCalls.slice(from.resumes.length)]) expectNoAgentDefaults(params)
+          // Let AD report this launch before ending it for the next scenario;
+          // otherwise repeated unreported resumes correctly choose fresh spawn.
+          h.script({ getFn: undefined, getResult: personaRow(h, key, finishedRow(h, key, { ...WITH_SESSION, state: 'waiting' })) })
+          expect((await readPersonaOwnRow(key, { site: 'reconnect', what: 'launch reported in' })).kind).toBe('row')
+        }
+        expect(h.stub.calls.killCalls).toEqual([])
+        expect(h.stub.calls.deleteCalls).toEqual([])
+      }
+
+      await confirm(changed); await launchBoth(changed)
+      await confirm(initial); await launchBoth(initial)
+      // A change and change-back with no intervening Launch must restore the value.
+      await confirm(changed); await confirm(initial); await launchBoth(initial)
+    },
+  )
 })
 
 
