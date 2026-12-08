@@ -16,6 +16,21 @@ check_ad_runtime "${SCENARIO_RELEASE_BIN}" "${SCENARIO_RELEASE_RECORD}" 'legacy 
 INSTANCE="$(real_instance "${REAL_KEY}")"
 DRIVER="${SCENARIO_FIXTURES}/../../real-agent/legacy-native-input.ts"
 # Legacy serving startup remains unsupported. Only the harness owns this launch.
+# Claude 2.1.280 used this alternate global-config path for the legacy launch.
+# Copy only prepared onboarding values (including approval, never the API key).
+python3 - "${HOME}/.claude.json" "${HOME}/.claude/.claude.json" "${REAL_WORK}" <<'PY' || fail 'legacy native alternate config seed failed'
+import json, os, sys
+source, target, work = sys.argv[1:]
+with open(source) as f:
+    prepared = json.load(f)
+onboarding = ('numStartups', 'hasCompletedOnboarding', 'lastOnboardingVersion',
+              'customApiKeyResponses', 'hasSeenAutoDefaultNudge', 'hasResetAutoModeOptInForDefaultOffer')
+d = {key: prepared[key] for key in onboarding}
+d['projects'] = {work: {'hasTrustDialogAccepted': True, 'hasCompletedProjectOnboarding': True}}
+with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+    os.fchmod(f.fileno(), 0o600)
+    json.dump(d, f)
+PY
 ad_capture spawn --agent claude --instance-id "${INSTANCE}" --cwd "${REAL_WORK}" \
     --tmux-session-name "${INSTANCE}" --relay-mode on --no-pre-trust \
     --label service=cscb --label "persona=${REAL_KEY}"

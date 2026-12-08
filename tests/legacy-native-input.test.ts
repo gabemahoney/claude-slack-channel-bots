@@ -353,6 +353,35 @@ test.each(['finished', 'kill-finished', 'delete'])('legacy teardown test-107 ret
   expect(r.status).toBe(1)
   expect(r.output).toContain(mode === 'delete' ? 'run delete from a parent other than' : 'run a finished-row kill')
 })
+test('test-107 seeds trust and onboarding on both config paths before its no-pre-trust legacy spawn', () => {
+  const script = readFileSync(join(import.meta.dir, 'real-agent/test-107-fmk-real-legacy-input.sh'), 'utf8')
+  const helper = readFileSync(join(import.meta.dir, 'integration/lib/real-scenario.sh'), 'utf8')
+  const persona = helper.match(/^real_persona\(\) \{\n[\s\S]*?^\}/m)![0]
+  expect(persona).toContain('python3 - "${HOME}/.claude.json" "${REAL_WORK}"')
+  expect(persona).toContain("d['projects'][work]={'hasTrustDialogAccepted':True,'hasCompletedProjectOnboarding':True}")
+  expect(persona).toContain("with open(p,'w') as f: json.dump(d,f)")
+  const seed = script.match(/^python3 - "\$\{HOME\}\/\.claude\.json" "\$\{HOME\}\/\.claude\/\.claude\.json" "\$\{REAL_WORK\}" <<'PY' \|\| fail '[^'\n]+'\n([\s\S]*?)^PY$/m)
+  expect(seed).not.toBeNull()
+  const body = seed![1]!
+  const prepareAt = script.indexOf('\nreal_prepare '), personaAt = script.indexOf('\nreal_persona ')
+  const spawnAt = script.indexOf('\nad_capture spawn ') + 1
+  expect(prepareAt).toBeGreaterThan(0)
+  expect(personaAt).toBeGreaterThan(prepareAt)
+  expect(seed!.index!).toBeGreaterThan(personaAt)
+  expect(spawnAt).toBeGreaterThan(seed!.index! + seed![0].length)
+  expect(script.slice(spawnAt).match(/^ad_capture spawn [\s\S]*?^    --label .*$/m)![0]).toContain('--no-pre-trust')
+  expect(body).toContain('source, target, work = sys.argv[1:]')
+  expect(body).toContain('with open(source) as f:\n    prepared = json.load(f)')
+  for (const key of ['numStartups', 'hasCompletedOnboarding', 'lastOnboardingVersion', 'customApiKeyResponses',
+    'hasSeenAutoDefaultNudge', 'hasResetAutoModeOptInForDefaultOffer']) expect(body).toContain(`'${key}'`)
+  expect(body).toContain('d = {key: prepared[key] for key in onboarding}')
+  expect(body).toContain("d['projects'] = {work: {'hasTrustDialogAccepted': True, 'hasCompletedProjectOnboarding': True}}")
+  expect(body).toContain("os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)")
+  expect(body).toContain('os.fchmod(f.fileno(), 0o600)')
+  expect(body).toContain('json.dump(d, f)')
+  expect(body).not.toMatch(/os\.environ|print\(|prepared\.(?:copy|update)\(/)
+})
+
 test('test-107 closes with the three legacy assertions before its unchanged PASS marker', () => {
   const script = readFileSync(join(import.meta.dir, 'real-agent/test-107-fmk-real-legacy-input.sh'), 'utf8')
   const lines = script.trim().split('\n')
