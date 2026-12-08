@@ -6,7 +6,7 @@ The persona reference for `config.json`: every persona field, credentials files 
 
 `config.json` is read from `~/.config/claude-slack-channel-bots/config.json` by default (`$XDG_CONFIG_HOME/claude-slack-channel-bots/config.json` when `XDG_CONFIG_HOME` is an absolute path). Override the directory with `SLACK_STATE_DIR`. The server needs only this file and the credentials files it names.
 
-Each bot is a **persona**: one Slack app, one Claude instance with its own working directory, and the channels it serves. In both modes, listening follows the shared applied channel choices (see [Channel modes](channel-modes.md#channel-modes), and [Tools](bots.md#tools) for what its tools may target). Create one Slack app per persona (see `slack-app-manifest.yml`); that app gives the persona its own name and avatar in Slack.
+Each bot is a **persona**: one Slack app, one Claude instance with its own working directory, and the channels it serves. In both modes, listening follows the shared applied channel choices (see [Channel modes](channel-modes.md#channel-modes), and [Tools](bots.md#tools) for what its tools may target). Let the coding agent create one Slack app per persona from `slack-app-manifest.yml` with an app configuration token; the [setup wizard](../skills/setup-slack-channel-bots/SKILL.md#52-slack-app-create-name-avatar-install) also offers manual creation. That app gives the persona its own name and avatar in Slack.
 
 The top level holds a required `personas` array and the [server-wide settings](server-settings.md#server-wide-settings). Unknown keys are rejected at every level: the top level, each persona, its `dm` object and each channel entry. See [Load-time rules](#load-time-rules).
 
@@ -103,6 +103,8 @@ The key identifies the persona's agent-director instance (`cscb_<key>`), its tmu
 Give the shorter name a suffix, such as `dev_main` beside `dev_2`, or `team_main` beside `team_admin`, or rename either so that neither key starts with the other. Keys that only share a start, such as `dev_a` and `dev_b`, are fine. A name that isn't its own key counts by its key: `"Dev Bot"` (key `dev_bot_…`) can't sit beside `dev` either. Renaming a persona changes its key, so the old persona is removed and a new one added (see [What a confirmation applies](reload.md#what-a-confirmation-applies)).
 
 ### Credentials files
+
+The wizard's setup-only app configuration token and refresh token live in `~/.config/claude-slack-channel-bots/slack_config_token` and `~/.config/claude-slack-channel-bots/slack_config_refresh_token` by default, written by its [no-echo terminal command](../skills/setup-slack-channel-bots/SKILL.md#52-slack-app-create-name-avatar-install), mode 600. CSCB's server never reads these two files. No token of any kind goes into `config.json`, a ticket or a chat.
 
 Each persona's Slack tokens live in its own credentials file, and `config.json` names that file only by path. The file must exist with its tokens before that persona can come up. It is a JSON object with exactly two keys:
 

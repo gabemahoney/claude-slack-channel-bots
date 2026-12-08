@@ -29,6 +29,14 @@ on_exit _real_usage_on_exit
 
 _real_debug_evidence_on_exit() {
     [[ -n "${REAL_AGENT_EVIDENCE_DIR:-}" ]] || return 0
+    if [[ "${1:-0}" -ne 0 ]]; then
+        # Retain only redacted refusal evidence, after teardown and before the
+        # scenario HOME/state directories disappear. Keep passing jobs small.
+        bun "${SCENARIO_FIXTURES}/../../real-agent/real-debug-log.ts" scenario \
+            "${REAL_AGENT_EVIDENCE_DIR}" "${SCENARIO_AD_SHIM_LOG:-}" \
+            ${_SCENARIO_STATE_DIRS[@]+"${_SCENARIO_STATE_DIRS[@]}"} \
+            || echo 'recorded: evidence incomplete (scenario logs)'
+    fi
     # Metadata only, after native teardown; collection loss is informational.
     bun "${SCENARIO_FIXTURES}/../../real-agent/real-debug-log.ts" check "${REAL_AGENT_EVIDENCE_DIR}" \
         || echo 'recorded: evidence incomplete (Claude debug)'
@@ -41,11 +49,21 @@ _real_capture_before_start() {
 }
 on_before_start _real_capture_before_start
 
-# real_prepare [version] [permission-allow-rule ...]
+# real_prepare [version] [--permission-relay|--ai-dont-ask] [permission-allow-rule ...]
+# --ai-dont-ask remains an alias for the default; relay tests opt out explicitly.
 real_prepare() {
     require_scenario_home real_prepare
     REAL_CLAUDE_VERSION="${1:-${REAL_AGENT_CLAUDE_VERSION:-2.1.296}}"
     (( $# == 0 )) || shift
+    # Non-relay scenarios have no operator to answer permission prompts.
+    # In the permission evaluator dontAsk converts only asks to denies, after
+    # rule/tool allows. Claude 2.1.280 additionally refuses script-initiated
+    # Agent forks; non-relay scenarios never request Agent or Task.
+    local permission_mode=dontAsk
+    case "${1:-}" in
+        --permission-relay) permission_mode=default; shift ;;
+        --ai-dont-ask) shift ;;
+    esac
     [[ "${REAL_CLAUDE_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'invalid native Claude version'
     REAL_CLAUDE="/opt/claude-code/${REAL_CLAUDE_VERSION}/claude"
     [[ -x "${REAL_CLAUDE}" ]] || fail "native Claude missing at ${REAL_CLAUDE}"
@@ -62,9 +80,9 @@ real_prepare() {
     actual="$("${REAL_CLAUDE}" --version)" || fail 'native Claude version check failed'
     [[ "${actual%% *}" == "${REAL_CLAUDE_VERSION}" ]] || fail 'native Claude version mismatch'
     printf 'recorded: native Claude %s\n' "${actual}"
-    python3 - "${HOME}" "${SCENARIO_AD_ROOT}/config.toml" "${REAL_CLAUDE}" "${REAL_CLAUDE_VERSION}" "$@" <<'PY'
+    python3 - "${HOME}" "${SCENARIO_AD_ROOT}/config.toml" "${REAL_CLAUDE}" "${REAL_CLAUDE_VERSION}" "${permission_mode}" "$@" <<'PY'
 import json, os, pathlib, re, sys
-home, config, native, version, *allow = sys.argv[1:]
+home, config, native, version, permission_mode, *allow = sys.argv[1:]
 p = pathlib.Path(config)
 old = p.read_text() if p.exists() else ''
 old = re.sub(r'(?ms)^\[launch\][^\[]*(?=^\[|\Z)', '', old)
@@ -78,7 +96,7 @@ p = pathlib.Path(home, '.claude.json')
 p.write_text(json.dumps(d))
 p.chmod(0o600)
 settings = {
-    'permissions':{'allow':allow, 'defaultMode':'default'},
+    'permissions':{'allow':allow, 'defaultMode':permission_mode},
     'autoUpdatesChannel':'stable', 'enableAllProjectMcpServers':True}
 model_pin = os.environ.get('REAL_AGENT_MODEL_PIN')
 if model_pin:
@@ -198,6 +216,47 @@ real_dm() {
 real_ad() {
     require_scenario_home real_ad
     "${SCENARIO_AD_ROOT}/bin/agent-director.real" "$@"
+}
+# real_ad_input <send-keys|pause> <instance-id> [arguments...]
+# Only an affirmative no-input refusal permits another write. Partial or
+# uncertain input must fail without replay, even when the row is waiting.
+real_ad_input() {
+    local verb="$1" instance="$2" capture row state rc deadline
+    shift 2
+    capture="$(mktemp -d)" || return
+    deadline=$(( $(_scenario_now_ms) + 30000 ))
+    while :; do
+        if real_ad "${verb}" --instance-id "${instance}" "$@" >"${capture}/stdout" 2>"${capture}/stderr"; then
+            cat "${capture}/stdout"
+            cat "${capture}/stderr" >&2
+            rm -r -- "${capture}"
+            return 0
+        else
+            rc=$?
+        fi
+        jq -es 'length == 1 and (.[0].err_details |
+            .outcome == "not_started" and .keys_sent == false and .bytes_attempted == 0)' \
+            "${capture}/stderr" >/dev/null 2>&1 || break
+        while :; do
+            sleep "${SCENARIO_POLL_S}"
+            (( $(_scenario_now_ms) < deadline )) || break 2
+            if ! row="$(real_ad status --instance-id "${instance}" 2>&1)"; then
+                printf '%s\n' "${row}" >&2
+                break 2
+            fi
+            if ! state="$(jq -ers 'if length == 1 and (.[0].state | type) == "string"
+                then .[0].state else error("invalid AD status") end' <<< "${row}" 2>/dev/null)"; then
+                printf '%s\n' "${row}" >&2
+                break 2
+            fi
+            # A slow state read must not authorize input past the deadline.
+            (( $(_scenario_now_ms) < deadline )) || break 2
+            [[ "${state}" == waiting ]] && break
+        done
+    done
+    cat "${capture}/stdout" "${capture}/stderr" >&2
+    rm -r -- "${capture}"
+    return "${rc}"
 }
 real_instance() { bun "${SCENARIO_FIXTURES}/fmk-texts.ts" personaInstanceId "$1"; }
 

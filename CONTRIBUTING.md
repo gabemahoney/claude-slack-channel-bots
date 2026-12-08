@@ -84,6 +84,36 @@ Run the frozen-lockfile install, unit suite with the scratch HOME described in [
 
 For a change to delivery, tag description or tested agent versions, the [heavy leg](tests/README.md#heavy-inventory-and-invocation) must pass on the final build. Check that result separately: successful publish preflight does not establish it.
 
+For full checks, run lane 2b and the heavy matrix with the development-only
+[scheduler lanes kit](docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run):
+
+```sh
+bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/run-dir
+```
+
+The 17 bursts and 58 Claude invocations run on scheduler test hosts. An
+operator with the pinned bastion SSH configuration then runs the Codex part
+from their dev2 shell, using the same commit and output directory:
+
+```sh
+bun scripts/sched-lanes/collab1-part.ts FULL_40_HEX_COMMIT --output /absolute/run-dir
+bun scripts/sched-lanes/sched-lanes.ts merge /absolute/run-dir
+```
+
+Test-41 and the 15 Codex trials run on gmahoney-collab1 with its own login
+and gpt-6.1-sol. None of these workloads runs on dev2; the main driver never
+uses SSH. No key or login is forwarded. Follow the linked kit contract for
+caps, burst isolation, evidence and resume.
+
+Require `SCHED-LANES PASS` and `REAL-AGENT-VERDICT PASS`, plus passing lane 1,
+lane 2a and exclusive test-31 evidence at the same commit. Check complete,
+nonoverlapping integration coverage apart from repeated test-1. Missing,
+failed or unfinished work fails the combined gate; a subset or dry run
+establishes no release verdict. The explicit `--collab1-commit` exception is
+for proof comparisons only: even a passing proof with byte-identical tests
+is not release evidence. The local runners remain references, and these
+test results do not change release approval requirements.
+
 Release notes follow [the documentation guide](docs/doc-writing-guide.md#release-notes-changelogmd). Record user-visible/breaking changes in the change that makes them. Keep one first `## Unreleased`; prepare versions it. The maintained migration runbooks and frozen CHANGELOG copies follow that guide's distinct rules.
 
 ### What happens during a release

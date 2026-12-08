@@ -15,7 +15,7 @@ import { applyDeliveryOwnRowRead, handleDeliveryKeyError, recoverDeliveryGone, s
 import { LIVE_ROW_LAUNCH_REASON_KEEPS_CONVERSATION, LIVE_ROW_LAUNCH_RESUME, LIVE_ROW_OUTCOME_LAUNCHED } from '../src/live-row-sequence.ts'
 import { KILL_RETRY_TRIES } from '../src/kill-retry.ts'
 import { UNAVAILABLE_RETRY_MODE_PENDING_ONLY, UNAVAILABLE_RETRY_RUN_NOW_ARMED, UNAVAILABLE_RETRY_RUN_NOW_CLOSED, UNAVAILABLE_RETRY_RUN_NOW_RAN, UNAVAILABLE_RETRY_RUN_NOW_RUNNING, UNAVAILABLE_RETRY_STOP_ROW_LIVE, type UnavailableRetryController, type UnavailableRetryRunNowResult } from '../src/unavailable-retry.ts'
-import { cannedFindMissing, cannedStatusResult, cannedPermissionRequest, errCallTimeout, errConfigMalformed, errDialogMaybeOpen, errInstanceIdCollision, errInternal, errInvalidFlags, errPaneChanged, errRelayFallenBack, errSendKeysWhileRelayed, errSpawnNotFound, errSpawnNotInteractive, errSystemInstallDisappeared, errTmuxNotAvailable, errTmuxSendKeys, errTmuxSessionConflict, errTmuxUnresponsive, errUnusableName } from './test-helpers/agent-director-stub.ts'
+import { cannedFindMissing, cannedStatusResult, cannedPermissionRequest, errCallTimeout, errConfigMalformed, errDialogMaybeOpen, errInstanceIdCollision, errInternal, errInvalidFlags, errPaneChanged, errRelayFallenBack, errSendKeysWhileRelayed, errSpawnNotFound, errSpawnNotInteractive, errSubmissionUnconfirmed, errSystemInstallDisappeared, errTmuxNotAvailable, errTmuxSendKeys, errTmuxSessionConflict, errTmuxUnresponsive, errUnusableName } from './test-helpers/agent-director-stub.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { partialReceiptText, partialReceiptSuffix } from './test-helpers/partial-receipt.ts'
 import { noticedRecord, sentRecord, refusedRecord, deliveredRecord, fixedRecord, heldSlackInput, HOLD_FIELDS, memoryHold, injectedInput, makeQueue, postHold, reactionInput, readQueue, seedQueue, slackInput, unknownRootPostHold } from './test-helpers/delivery-queue.ts'
@@ -37,6 +37,71 @@ afterEach(async () => { for (const h of harnesses.splice(0).reverse()) await h.c
 async function harness(options: Parameters<typeof makeEngineHarness>[0] = {}) { const h = await makeEngineHarness(options); harnesses.push(h); return h }
 async function start(h: EngineHarness, key = 'alpha') { await h.tick(key) }
 async function delivered(h: EngineHarness, key = 'alpha') { await h.until(() => h.queue.openCount(key) === 0) }
+
+describe('b.aaa legacy preparation wake', () => {
+  test.each(['delayed preparation', 'plain after late preparation'] as const)('%s types immediately after in-run preparation', async scenario => {
+    const name = Promise.withResolvers<string>()
+    const h = await harness({ preparation: { resolveUserName: () => name.promise } })
+    const accepted = await h.queue.accept('alpha', slackInput())
+    if (accepted.status !== 'accepted') throw new Error('fixture Slack acceptance failed')
+    const prepare = h.preparation.prepare.bind(h.preparation), joinedAt: number[] = []
+    h.preparation.prepare = (key, item) => { joinedAt.push(h.clock.now()); return prepare(key, item) }
+    const preparing = h.preparation.prepare('alpha', accepted.item!)
+    // Delayed lookup joins an explicit run; ordinary intake's onPending wake
+    // alone starts the plain case before its late lookup/store completes.
+    const ticking = scenario === 'delayed preparation' ? h.tick() : undefined
+    await h.clock.advance(scenario === 'delayed preparation' ? 500 : 20)
+    expect(joinedAt).toEqual([0, scenario === 'delayed preparation' ? 0 : 1])
+    expect(h.queue.item('alpha', accepted.seq)!.fixed).toBeUndefined()
+    expect(h.textCalls()).toEqual([])
+    const preparedAt = h.clock.now()
+    name.resolve('sender')
+    await preparing
+    if (ticking) await ticking
+    await h.clock.flush()
+    const fixed = h.queue.item('alpha', accepted.seq)!.fixed!
+    // Let the old row poll fire too, so a failure reports the actual delay.
+    await h.clock.advance(DELIVERY_ROW_POLL_MS)
+    expect(h.textCalls()).toHaveLength(1)
+    expect(h.textCalls()[0]!.params.text).toBe(fixed.parts[0])
+    expect(h.textCalls()[0]!.at - preparedAt).toBe(0)
+    expect(h.errors).toEqual([])
+  })
+
+  test('same-run preparation preserves per-persona call counts and empty queues make no AD calls', async () => {
+    const name = Promise.withResolvers<string>()
+    const h = await harness({ keys: ['alpha', 'beta'], preparation: { resolveUserName: () => name.promise } })
+    for (const key of ['alpha', 'beta']) h.engine.wake(key)
+    await h.clock.advance(DELIVERY_ROW_POLL_MS * 2)
+    expect(h.calls).toEqual([])
+    for (const key of ['alpha', 'beta']) {
+      const accepted = await h.queue.accept(key, slackInput())
+      if (accepted.status !== 'accepted') throw new Error('fixture Slack acceptance failed')
+      void h.preparation.prepare(key, accepted.item!)
+    }
+    await h.clock.advance(500)
+    name.resolve('sender')
+    await h.clock.flush()
+    await h.clock.advance(DELIVERY_ROW_POLL_MS * 3)
+    for (const key of ['alpha', 'beta']) {
+      expect(h.queue.openCount(key)).toBe(0)
+      expect(h.textCalls(key)).toHaveLength(1)
+      expect(h.keyCalls(key).map(c => c.params.key ?? 'text')).toEqual(['text', 'Enter'])
+      // Unfixed baseline: four gets before text, two for Enter, one receipt
+      // read, and the two key calls. Preparation must add no calls.
+      expect(h.calls.filter(c => c.key === key).length).toBeLessThanOrEqual(9)
+      for (const c of h.calls.filter(c => c.key === key)) {
+        expect(h.calls.filter(x => x.key === key && x.at > c.at - 10000 && x.at <= c.at).length).toBeLessThanOrEqual(DELIVERY_MAX_AD_CALLS_PER_S * 10)
+      }
+    }
+    const calls = [...h.calls]
+    for (const key of ['alpha', 'beta']) h.engine.wake(key)
+    await h.clock.advance(RECEIPT_WAIT_MS)
+    expect(h.calls).toEqual(calls)
+    expect(h.clock.pending()).toEqual([])
+    expect(h.errors).toEqual([])
+  })
+})
 
 describe('b.6cg operator abandonment', () => {
   test('abandoning an earlier released Memory Hold preserves the other item in receipt wait', async () => {
@@ -1992,6 +2057,170 @@ describe('per-keystroke refusal and storage recovery', () => {
     await start(h); await delivered(h)
     const texts = h.textCalls()
     for (let n = 1; n < texts.length; n++) expect(texts[n]!.at - texts[n - 1]!.at).toBeGreaterThanOrEqual(NOT_NOW_RETRY_MS[Math.min(n - 1, NOT_NOW_RETRY_MS.length - 1)]!)
+  })
+})
+
+describe('b.yqh validated not_started text retry', () => {
+  const noInput = { outcome: 'not_started', keys_sent: false, submission_confirmed: false, enter_may_have_been_sent: false }
+
+  test('one refusal retries after one row poll and re-reads AD before accepted text', async () => {
+    const h = await harness(); await h.accept()
+    let refused = false, refusalIndex = -1
+    h.p().keyHook = params => {
+      if (params.no_enter && !refused) {
+        refused = true; refusalIndex = h.calls.length - 1
+        return errSubmissionUnconfirmed(noInput)
+      }
+      return undefined
+    }
+    await start(h)
+    expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(1)
+    await h.advance(DELIVERY_ROW_POLL_MS - 1)
+    expect(h.textCalls()).toHaveLength(1)
+    await delivered(h)
+    const [first, retry] = h.textCalls()
+    expect(h.textCalls()).toHaveLength(2)
+    const retryIndex = h.calls.indexOf(retry!)
+    expect(h.calls.slice(refusalIndex + 1, retryIndex).some(c => c.verb === 'get')).toBe(true)
+    expect(h.calls[retryIndex - 1]?.verb).toBe('get')
+    expect(retry!.at - first!.at).toBe(DELIVERY_ROW_POLL_MS)
+    expect(retry!.at - first!.at).toBeLessThan(NOT_NOW_RETRY_MS[0]!)
+  })
+
+  test('repeated refusals use one short retry then the first two ladder slots', async () => {
+    const h = await harness(); await h.accept()
+    let refusals = 3
+    h.p().keyHook = params => params.no_enter && refusals-- > 0 ? errSubmissionUnconfirmed(noInput) : undefined
+    await start(h); await delivered(h)
+    const texts = h.textCalls()
+    expect(texts).toHaveLength(4)
+    expect(texts.slice(1).map((call, n) => call.at - texts[n]!.at))
+      .toEqual([DELIVERY_ROW_POLL_MS, NOT_NOW_RETRY_MS[0]!, NOT_NOW_RETRY_MS[1]!])
+    expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(3)
+  })
+
+  test('a refused class starts the ladder and a later not_started keeps its next slot', async () => {
+    const h = await harness(); await h.accept()
+    const refusals = [errDialogMaybeOpen(), errSubmissionUnconfirmed(noInput)]
+    h.p().keyHook = params => params.no_enter ? refusals.shift() : undefined
+    await start(h); await delivered(h)
+    const texts = h.textCalls()
+    expect(texts).toHaveLength(3)
+    expect(texts.slice(1).map((call, n) => call.at - texts[n]!.at))
+      .toEqual([NOT_NOW_RETRY_MS[0]!, NOT_NOW_RETRY_MS[1]!])
+    expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(2)
+  })
+
+  test('accepted text restores the short retry for another refusal of the same item and part', async () => {
+    const h = await harness(); await h.accept()
+    h.p().autoReceipt = false
+    let calls = 0
+    h.p().keyHook = params => {
+      if (params.no_enter) {
+        calls++
+        if (calls === 1 || calls === 3) return errSubmissionUnconfirmed(noInput)
+        if (calls === 4) h.p().autoReceipt = true
+      }
+      return undefined
+    }
+    await start(h); await delivered(h)
+    const texts = h.textCalls()
+    expect(texts).toHaveLength(4)
+    expect(h.records().filter(r => r.kind === 'sent' && 'send_kind' in r && r.send_kind !== 'enter')
+      .map(r => [r.seq, 'part' in r ? r.part : undefined]))
+      .toEqual([[1, 1], [1, 1], [1, 1], [1, 1]])
+    // The missing receipt after the accepted text gets a recovery Enter
+    // before the later retype; neither Enter resets the text-refusal spell.
+    expect(h.keyCalls().map(c => c.params.no_enter ? 'text' : c.params.key))
+      .toEqual(['text', 'text', 'Enter', 'Enter', 'text', 'text', 'Enter'])
+    expect(texts[3]!.at - texts[2]!.at).toBe(DELIVERY_ROW_POLL_MS)
+    expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(2)
+  })
+
+  test('new target restores the short retry for the next item without accepted text', async () => {
+    const h = await harness()
+    const first = await h.accept('first'); await h.accept('next')
+    const refused = new Set<string>()
+    h.p().keyHook = params => {
+      if (params.no_enter && !refused.has(params.text!)) {
+        refused.add(params.text!)
+        return errSubmissionUnconfirmed(noInput)
+      }
+      return undefined
+    }
+    await start(h)
+    expect(h.textCalls().map(c => c.params.text)).toEqual(['first'])
+    expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(1)
+    // Supply the durable queue transition directly: abandonHead has its own
+    // reset, which would hide a missing reset in new-target observation.
+    expect(await h.queue.abandon('alpha', first.accepted.seq, h.clock.now())).toBe('abandoned')
+    await h.tick(); await delivered(h)
+    expect(h.textCalls().map(c => c.params.text)).toEqual(['first', 'next', 'next'])
+    expect(h.keyCalls().filter(c => c.params.key === 'Enter')).toHaveLength(1)
+    expect(h.events.filter(e => e.type === 'input-target-changed').map(e => [e.seq, e.part]))
+      .toEqual([[1, 1], [2, 1]])
+    expect(h.textCalls()[2]!.at - h.textCalls()[1]!.at).toBe(DELIVERY_ROW_POLL_MS)
+    expect(h.queue.item('alpha', 1)!.abandoned).toBeDefined()
+    expect(h.queue.item('alpha', 2)!.delivered).toBe(true)
+  })
+
+  test('observeLaunch restores the short retry on the same target without accepted text', async () => {
+    const h = await harness(); await h.accept()
+    let refusals = 2
+    h.p().keyHook = params => params.no_enter && refusals-- > 0 ? errSubmissionUnconfirmed(noInput) : undefined
+    await start(h)
+    expect(h.textCalls()).toHaveLength(1)
+    expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(1)
+    const session = h.p().row.session_id
+    h.p().row.state = 'pending'
+    await h.advance(DELIVERY_ROW_POLL_MS)
+    expect(h.keyCalls()).toHaveLength(1)
+    h.p().row.state = 'waiting'
+    await h.tick(); await delivered(h)
+    expect(h.p().row.session_id).toBe(session)
+    expect(h.events.filter(e => e.type === 'input-target-changed').map(e => [e.seq, e.part])).toEqual([[1, 1]])
+    expect(h.textCalls()).toHaveLength(3)
+    expect(h.keyCalls().filter(c => c.params.key === 'Enter')).toHaveLength(1)
+    expect(h.textCalls()[2]!.at - h.textCalls()[1]!.at).toBe(DELIVERY_ROW_POLL_MS)
+    expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(2)
+  })
+
+  test('ordinary wakes and working-to-waiting reads preserve the used allowance during a refusal spell', async () => {
+    const h = await harness(); await h.accept()
+    let refusals = 3
+    h.p().keyHook = params => params.no_enter && refusals-- > 0 ? errSubmissionUnconfirmed(noInput) : undefined
+    await start(h)
+    for (let n = 0; n < 3; n++) { h.engine.wake('alpha'); await h.tick() }
+    expect(h.textCalls()).toHaveLength(1)
+    h.p().row.state = 'working'
+    await h.advance(DELIVERY_ROW_POLL_MS * 2)
+    expect(h.textCalls()).toHaveLength(1)
+    h.p().row.state = 'waiting'
+    await h.tick(); await delivered(h)
+    const texts = h.textCalls()
+    expect(texts).toHaveLength(4)
+    expect(texts.slice(2).map((call, n) => call.at - texts[n + 1]!.at))
+      .toEqual([NOT_NOW_RETRY_MS[0]!, NOT_NOW_RETRY_MS[1]!])
+    expect(h.events.filter(e => e.type === 'input-target-changed').map(e => [e.seq, e.part])).toEqual([[1, 1]])
+    expect(h.keyCalls().filter(c => c.params.key === 'Enter')).toHaveLength(1)
+    expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(3)
+  })
+
+  test.each([
+    ['keys_sent true', { ...noInput, keys_sent: true }],
+    ['Enter may have been sent', { ...noInput, enter_may_have_been_sent: true }],
+  ] as const)('unvalidated not_started with %s retains custody without a short retry', async (_label, details) => {
+    const h = await harness(); await h.accept()
+    h.p().keyHook = params => params.no_enter ? errSubmissionUnconfirmed(details) : undefined
+    await start(h)
+    await h.advance(DELIVERY_ROW_POLL_MS)
+    expect(h.keyCalls()).toHaveLength(1)
+    await h.advance(RECEIPT_WAIT_MS + Math.max(...NOT_NOW_RETRY_MS, ...RETYPE_BACKOFF_MS))
+    expect(h.keyCalls()).toHaveLength(1)
+    expect(h.records().filter(r => r.kind === 'refused')).toEqual([])
+    expect(h.records().filter(r => r.kind === 'submission-blocked')).toHaveLength(1)
+    expect(h.events.filter(e => e.type === 'input-refused')).toEqual([])
+    expect(h.queue.openCount('alpha')).toBe(1)
   })
 })
 

@@ -187,15 +187,16 @@ describe('delivery text refusal diagnostics retain work (b.2hb)', () => {
     } finally { await f.cleanup() }
   })
 
-  test.each(refusals)('%s repeats at not-now deadlines without flooding lines or suppressing retries', async (_label, error) => {
+  test.each(refusals)('%s repeats at not-now deadlines without flooding lines or suppressing retries', async (label, error) => {
     const f = await fixture()
     try {
       await f.e.accept()
       f.e.p().keyHook = params => params.no_enter ? error() : undefined
       await f.e.tick()
+      const schedule = label === 'not_started' ? [DELIVERY_ROW_POLL_MS, ...NOT_NOW_RETRY_MS] : NOT_NOW_RETRY_MS
       for (let n = 0; n < 3; n++) {
         const before = f.e.textCalls().length
-        const due = f.e.textCalls().at(-1)!.at + NOT_NOW_RETRY_MS[n]!
+        const due = f.e.textCalls().at(-1)!.at + schedule[n]!
         await f.e.advance(due - f.e.clock.now() - 1)
         expect(f.e.textCalls()).toHaveLength(before)
         await f.e.until(() => f.e.textCalls().length === before + 1)

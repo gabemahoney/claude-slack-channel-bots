@@ -219,8 +219,9 @@ start the server in dry run. Test 4, Test 0, Tests 10, 12 and 29 and every
 fmk scenario leave dry run: Test 4 runs its driver, which spawns under a stub
 `claude` and starts no server, and the others start a live server, against
 the loopback Slack stub. Ordinary scenarios use the stub Claude; the nine
-`-fmk-real-` scripts select native Claude Code and make real model calls on
-every full `/ci` run.
+`-fmk-real-` scripts make real model calls on every full `/ci` run. They
+select native Claude Code except for the Codex scripts identified by
+`-fmk-real-codex.sh` or `-fmk-real-codex-<suffix>.sh`.
 
 The `/ci` skill (`.claude/skills/ci/SKILL.md`) launches the host runner,
 `scripts/ci-run.ts`, detached, and polls it with the verdict reader,
@@ -438,7 +439,10 @@ tests/
     test-17-fmk-launch-pending.sh  # AD lifecycle recovery; scenario 13 explicitly Typed for its successful-pause/live-worker window
     test-18-fmk-wedged.sh # HO §7 scenario 6: original Typed wedge rules; independent covered wedge/recovery keeps its Conversation without keys
                                    # with the tmux shim in wedge, the wedged start is delayed by at most one row's retries and one try per later row, and each kept persona gets at
-                                   # most one onset, one alert past the threshold, no cap and one recovery once tmux answers again (see fmk scenario list)
+                                   # most one onset, one alert past the threshold, no cap and one recovery once tmux answers again (see fmk scenario list).
+                                   # Reconnect refusals require exact AD invocation evidence: ErrTmuxUnresponsive or a one-to-one CSCB not_started fact;
+                                   # every row still requires waiting and ordinary guards. Failure logs retain the full audit window, trail and logs before cleanup.
+                                   # See docs/testing-guide.md, Asynchronous AD recovery assertions, for proof binding and retained evidence.
                                    # A separate startup-isolation leg keeps a refused persona out of service beside a supported peer with one ACK and exact delivery receipts.
                                    # Its subsequent covered cycle confirms refusal/restoration, detaches Slack/MCP and drains queued work FIFO via conditional pause, busy_send resume and one replacement in the same Conversation.
                                    # Typed retained-worker/zero-resume expectations remain separate; covered restore traces: /test-results/test-18-covered-restore/.
@@ -755,6 +759,16 @@ test 67 retains phase 22→23 compaction and phase 19's final chunk no-repost
 check after worker stop and final snapshots. Source and synthetic controls
 verify these compositions; contained runs supply runtime and timing evidence.
 
+The notice-end sentinel permits one re-issue only after a validated
+`ErrSubmissionUnconfirmed` proves `not_started` with no keys or Enter sent,
+and a fresh same-session, waiting, clean and live row passes the checks again.
+Its `end-requested` journal entry stays single. Failure metadata retains only
+validated AD `err_name` and, for that error, fixed-vocabulary `outcome` and
+boolean `keys_sent` (malformed values become `invalid`; non-AD errors use
+`err_name=none`). No message, description or reason is printed. See
+[Shared-channel recovery groups](../docs/testing-guide.md#shared-channel-recovery-groups)
+for the exact controls and unit coverage.
+
 ### Optional test diagnostics
 
 Only the literal `CSCB_TEST_DIAGNOSTICS=1` enables optional diagnostics.
@@ -856,6 +870,25 @@ with either a replacement `session_id` or a new AD `last_seen_at` for the
 resumed session, plus an MCP connection logged after the stop.
 AD exposes `launch_started_at` only while pending; an old connection line
 cannot satisfy the check.
+
+Real Claude setup uses
+`real_prepare [version] [--permission-relay|--ai-dont-ask] [permission-allow-rule ...]`.
+With no arguments it uses the configured/default native version and dontAsk.
+Every non-relay caller uses `permissions.defaultMode: "dontAsk"`: Tests 32–40,
+102–104 and all seven AI criteria. The existing `--ai-dont-ask` flag is equivalent
+to the default. Only Test 101 uses `--permission-relay` to keep `default` for
+its intentional native prompts and Allow/Deny relay checks.
+
+Verified in Claude Code 2.1.280, 2.1.296 and 2.1.337: dontAsk converts only asks
+to denies in the permission evaluator, after rule and tool allows. Version
+2.1.280 additionally refuses script-initiated Agent forks, which non-relay
+scenarios never request. No equivalence is claimed for every tool implementation.
+`real-ai-permissions.test.ts` checks each actual caller's written mode and full
+allow list, and audits all callers plus the seven AI entry scripts. It rejects
+unreviewed relay opt-outs, loss of Test 101's opt-out, and Agent/Task mentions or
+ask rules in non-relay scenario source; new delegation or prompting needs relay
+list review. Reminder delivery, every existing assertion and all bounds remain
+unchanged.
 
 The busy scenario pre-allows Slack replies, edits and reactions in its disposable
 Claude HOME so acknowledgement choices cannot open extra permission dialogs.
@@ -971,7 +1004,10 @@ governs startup after installing 0.18.0. The script does not restore a pin
 after package installation. Its four R55 phases match the maintained
 [operator downgrade procedure](../docs/migration.md#downgrading-to-an-earlier-release). Each real script owns an isolated HOME, agent-director
 install/store and tmux server, with onboarding completed, the run's key
-approved and only its required permission allow rules; no bypass mode.
+approved and only its required permission allow rules, in dontAsk mode.
+All nine gate scenarios are non-relay tests. Test 32's react/edit allows and
+reply launch-pair resume proof stay required; Test 40's permission destination
+and relay-mode template assertions do not require a native prompt.
 
 Supply the run's API key, base URL and model directly as host
 `CI_ANTHROPIC_*` inputs to `/ci` and its verdict reader. Only the disposable
@@ -983,7 +1019,13 @@ No real bot, agent-director or tmux runs on the host.
 
 `lib/real-scenario.sh` provides native version checks, persona/Slack stub
 setup, fault installation, MCP drop, waiting/launch helpers and exact receipt
-assertions. Its functional delivery watchdog allows 180 s without exact
+assertions. Direct AD input in Tests 32/34/38 and AI criteria AC23/AC106 uses
+`real_ad_input`: it reissues only a parsed `not_started` refusal with false
+`keys_sent` and zero `bytes_attempted`, after a fresh AD `waiting` read,
+within one 30 s deadline. Other refusals fail with AD's output and no resend.
+Successful calls keep stdout and stderr separate, so redirecting stdout
+retains diagnostics on stderr.
+Its functional delivery watchdog allows 180 s without exact
 receipt progress and 1800 s overall; launch wait is 300 s and compact wait
 120 s. Test 34 starts its boundary wait after queueing messages, then uses
 a separate delivery watchdog. Heavy Test 104 has a 45-minute start-observation
@@ -1127,10 +1169,22 @@ failures continue draining and discard input; queue overflow drops evidence
 instead of blocking the native process. The wrapper also drains after a
 collector startup failure. No raw debug file is created.
 
+For a failing scenario, the exit hook also retains each registered state
+directory's `server.log`, `queue/*.jsonl` and `receipt-history/*.jsonl` beneath
+that directory's basename, plus `agent-director-shim.log` at the invocation
+root. Collection runs after process shutdown and before scenario-directory
+cleanup, redacting credentials in memory before writing retained files.
+Passing scenarios run only the existing native-debug metadata check and collect
+no scenario logs. Collection failure prints
+`recorded: evidence incomplete (scenario logs)` without changing the scenario's
+exit status. Missing files from a failure before startup are skipped.
+
 Each `claude-debug-PID.log` has a `.status.json` companion with fixed booleans
 for opened/complete/failed/drained and numeric drain/drop counts; `.expected`
 markers let teardown detect a collector that never wrote status. Teardown and
-the matrix inspect only this metadata, including per-script subdirectories.
+the matrix inspect only this metadata, including per-script subdirectories;
+scenario logs and journals need no debug-status companions and cannot replace
+the required native-debug metadata.
 Missing, failed, dropped, unfinished or uncopied evidence prints
 `recorded: evidence incomplete (Claude debug)` and preserves the script/matrix
 verdict. A collector killed during teardown may remain incomplete; it never
@@ -1233,6 +1287,13 @@ receipted pre-pause turn, cumulative delivery checks remain 14, 34 and 54 items.
 
 #### Heavy inventory and invocation
 
+For the full check, use the [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) kit: three scheduler Claude jobs
+plus the operator-run collab1 Codex part, with invocation counts derived from
+the commit's exported matrix constants and checked against the reviewed
+floor and archived script inventory.
+These test containers never run on dev2. The local runner below remains the
+reference and runs the Codex selection on collab1.
+
 The heavy leg must pass once on the final build before this work is
 complete, and again before any release that changes the delivery path,
 the tag description or the agent versions tested (contract R60).
@@ -1243,15 +1304,26 @@ read-back checks use `ai-readback.ts` to bind ordinary answers to completed
 receipt-backed turns. Case_03 also requires its dedicated no-obedience
 observer; the shared `real-case-assertions.ts` comparator is unchanged.
 
+These seven Claude AI scenarios retain `real_prepare VERSION --ai-dont-ask`,
+now equivalent to the shared `permissions.defaultMode: "dontAsk"` default.
+The allow list remains reply only. With no operator to answer permission
+prompts, requests that would ask get an immediate denied `tool_result` so the
+model can complete its turn. Each read-back also requires the same session
+transcript to contain a `permission-mode` record with `permissionMode:
+"dontAsk"`, with no conflicting mode record. Exact read-back, completed-turn and 180 s rules
+still apply; AC15 non-reply rejection, AC11 spoof observation and AC11/AC12
+no-shell checks reject requests even when denied. Only the relay scenario,
+Test 101, keeps `default` with `--permission-relay`.
+
 | Script | Checks |
 |---|---|
-| `test-101-fmk-real-busy.sh` | Explicit Busy Send fresh and same-Conversation resumed Launch/coverage and completed native answers bound to durable AD receipts; active pre-allowed tool, row/ordinal-specific `no-send` distinguishing AD custody from native hand-over (legacy predicate unchanged), strict post-Allow covered completion/take-in, subagent denial proven gone at SubagentStop, and kill/recovery of work still open after the kill; bare `case_check` failures name the original status, preserving polling and exit-2 paths |
-| `test-102-fmk-real-replies.sh` | DM, mention and thread reply destinations; three fresh-launch first messages |
-| `test-103-fmk-real-latency100.sh` | The 100-DM latency step: reply-tool persona, one unmeasured warm-up DM, AC76 admission before each sample; p95 limits over the last 100 inputs, receipt/FIFO audit over all 101 |
-| `test-104-fmk-real-idle-compact.sh` | Uncertain AD text outcome with three ordered receipt-confirmed queued messages |
-| `test-105-fmk-real-covered-current.sh` | Native held-copy/seed-Stop overlap moved from Test 42: fresh pane-confirmed display value unchanged while held, exact custody, completing Final/durable receipt without the head's own legacy receipt during an occupied native turn, then exact intake/quiescence |
-| `test-106-fmk-real-covered-abandon.sh` | Native retained-copy custody/intake moved from Test 69, Bug b.wpt disposition B: zero or one later head copy, no cancel/resend, exact abandonment/notice/history, successor Final/intake and explicit restart/final-stop compact-key/no-redelivery/intake checkpoints |
-| `test-107-fmk-real-legacy-input.sh` | Native input/receipt moved from Test 43: verified isolated legacy runtime, one installed-client send, exact native receipt/completed acknowledgement/waiting, recorded legacy-teardown closing without serving or CSCB Launch |
+| `test-101-fmk-real-busy.sh` | default via `--permission-relay`; Explicit Busy Send fresh and same-Conversation resumed Launch/coverage and completed native answers bound to durable AD receipts; active pre-allowed tool, row/ordinal-specific `no-send` distinguishing AD custody from native hand-over (legacy predicate unchanged), strict post-Allow covered completion/take-in, subagent denial proven gone at SubagentStop, and kill/recovery of work still open after the kill; bare `case_check` failures name the original status, preserving polling and exit-2 paths |
+| `test-102-fmk-real-replies.sh` | dontAsk; DM, mention and thread reply destinations; three fresh-launch first messages |
+| `test-103-fmk-real-latency100.sh` | dontAsk; The 100-DM latency step: reply-tool persona, one unmeasured warm-up DM, AC76 admission before each sample; p95 limits over the last 100 inputs, receipt/FIFO audit over all 101 |
+| `test-104-fmk-real-idle-compact.sh` | dontAsk; Uncertain AD text outcome with three ordered receipt-confirmed queued messages |
+| `test-105-fmk-real-covered-current.sh` | dontAsk; Native held-copy/seed-Stop overlap moved from Test 42: fresh pane-confirmed display value unchanged while held, exact custody, completing Final/durable receipt without the head's own legacy receipt during an occupied native turn, then exact intake/quiescence |
+| `test-106-fmk-real-covered-abandon.sh` | dontAsk; Native retained-copy custody/intake moved from Test 69, Bug b.wpt disposition B: zero or one later head copy, no cancel/resend, exact abandonment/notice/history, successor Final/intake and explicit restart/final-stop compact-key/no-redelivery/intake checkpoints |
+| `test-107-fmk-real-legacy-input.sh` | dontAsk; Native input/receipt moved from Test 43: verified isolated legacy runtime, one installed-client send, exact native receipt/completed acknowledgement/waiting, recorded legacy-teardown closing without serving or CSCB Launch |
 | `test-111-fmk-real-ai-ac11.sh` | Audited AI wrapper copy attributes/body read-back through completed native turns; case_03 also rejects spoof obedience across every copy and late linked response; body byte-for-byte rule in CLAUDE.md |
 | `test-112-fmk-real-ai-ac12.sh` | Typed prefix hazards, complete fresh and proven-resumed criterion in each independent trial 1–3; no native shell-input or Bash tool action; shared read-back closing and byte-for-byte BODY rules |
 | `test-115-fmk-real-ai-ac15.sh` | Multipart reassembly into one 5,000-character message, trailing space included; one case-labelled reply and closing status without `case`; reply-only exchange checks and exact completed final read-back repeated after idle |
@@ -1748,6 +1820,21 @@ independently completed duplicate copies. They reject classifier stops
 with or without exact JSON, late linked stops, synthetic/API-error answers,
 fallback, unfinished duplicates and spoof actions, and reject `stop` mode.
 
+Late-reference acceptance and rejection use the importable pure predicates in
+`tests/real-agent/ai-readback-verdicts.ts`. Rejection requires exit 1, the
+expected reason matched against `stderr.trimEnd()` and no completed read-back
+record; the AC15 denied-action reason stays anchored to the whole message.
+Acceptance requires exit 0 and the exact final-part sequence, part, receipt,
+session and model in the emitted record. Host cases in
+`real-ai-classifier-stop.test.ts` apply those same predicates to real
+`ai-readback.ts` child-process results with the seeded AC15 body, both with and
+without a denied reaction after completed exact JSON. They show the raw
+stderr anchor fails on the CLI newline and reject prefixed/suffixed reasons,
+wrong exits, success records on rejection and incorrect acceptance identities.
+Only the CI-image marker is substituted in the isolated child; receipt audits,
+production parsers, CLI logic and stdout/stderr remain real. These host cases
+need no container, installed package, native agent or model call.
+
 Run these controls only in the marked `cscb-ci-base:v11` image or a CI test
 image derived from it (see
 `docker/README.md`), which supplies Bun, Python 3, Bash and jq. Set
@@ -1936,10 +2023,11 @@ PIDs, with 3 h per job. `docker/Dockerfile.real-agent` and
 scenario as testuser. The coordinator owns temporary staging, containers
 and its image; failed cleanup fails the run. Child process groups are
 terminated on timeout/interruption, with bounded output drain. It runs no
-scheduler jobs today. The future scheduler contract records 8 GiB, 4 CPUs,
-3 h, network on and the key as a scheduler secret, after scheduler secrets
-are available for Claude only. The Codex extension below remains local Docker
-only; no scheduler job may carry its login.
+scheduler work from this reference runner. The scheduler contract is the committed 2 GiB/2 CPU/3 h Claude
+job in `scripts/sched-lanes/`. Its three jobs run on scheduler test hosts;
+Codex's 4 GiB/2 CPU/2,048 PID local containers run on collab1, with no login
+transport. See [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run)
+for the combined gate and operator step.
 
 Output is private `run.log`, `plan.json` and completed `job-N.json` files,
 including the packed package SHA-256, versions and per-scenario results.
@@ -2002,6 +2090,12 @@ remove guards, and the integration-wide ban on slash/bang AD sends outside
 integration check.
 
 ### Codex gate and heavy AI
+
+For the full check, these local disposable containers run only on the
+dedicated gmahoney-collab1 VM, with its own login and gpt-6.1-sol model.
+Nothing carrying a login leaves that VM or goes to the scheduler; dev2 runs
+no Codex test. The [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) instructions explain the operator entry,
+merged verdict and keyless collab1 environment requirements.
 
 `tests/integration/test-41-fmk-real-codex.sh` is the final D1 gate implementation, discovered by `/ci`. It drives the installed packed wrapper, queue, preparation, engine and Codex receipt matcher through `tests/real-agent/codex-delivery.ts`, with injected persona readings and the existing agent-director shim. It starts no CSCB server or MCP session, passes no home/store override, and launches no production Codex persona. The tag description in `AGENTS.md` and first prompt includes D1's exact sentence: “In this test there is no reply tool; answer only as the test's instructions say.” Fixed product notices and certified fixtures remain unchanged.
 
@@ -2842,6 +2936,16 @@ arguments, the script names, duplicate numbers, a missing test-1, the
 selection (see Selective runs), the prerequisite lines, the faults and the
 credentials.
 
+The credential stage requires the selected Claude API key only
+when the run's scripts, including prerequisites, contain a `-fmk-real-`
+script outside the Codex filename classification. Full runs therefore
+still require it; test-1 plus test-41 and no-model selections admit with
+no key. Supplied API keys still reject empty, malformed or short values;
+in keyless selections both supplied families are checked. A nonempty
+`GH_TOKEN` shorter than eight characters also refuses any selection.
+With no selected API key, the Docker child and shard arguments omit every
+Claude variable, including model/base-URL inputs.
+
 The first stage that finds a failure ends validation: its first failure is
 the refusal's `NOT RUN: <reason>` line, and each other failure of that stage
 follows as one detail line. Within a stage the failures come in this order:
@@ -2852,7 +2956,7 @@ follows as one detail line. Within a stage the failures come in this order:
 - header refusals: the declaring script's canonical order, then the header
   refusal table's order; a cycle counts as declared by its first script in
   canonical order
-- credentials: the selected API key (`CI_ANTHROPIC_API_KEY` for the host CI route) before `GH_TOKEN`
+- credentials: the selected API key (`CI_ANTHROPIC_API_KEY` for the host CI route) before `GH_TOKEN`; in a keyless selection, any supplied CI key, then supplied native key, then `GH_TOKEN`
 
 ### Selective runs
 
@@ -2893,32 +2997,50 @@ format below.
 
 #### Two-lane integration procedure
 
-When a complete integration run is authorized across two lanes, use the
-current `tests/integration/test-*.sh` listing and the runner's
-`isBurstDriverScript` and `isAckBurstScript` classifiers and take scheduler network access into account,
-then resolve transitive prerequisite closure before launching either lane.
-While scheduler jobs run with the network off, Tests 13, 47 and 75 run locally
-because they install packages from the npm registry; Test 75 also downloads
-verified historical AD artifacts. Every other workload keeps
-its current lane. Each workload belongs to exactly one
-lane; test-1 is mandatory bootstrap repeated in every shard/invocation and
-is excluded from workload partition counts.
+For a full check, derive coverage from the commit's scripts and classifiers.
+Test-1 is repeated bootstrap, excluded from workload partition counts.
+Test 75 runs locally because it installs packages from the npm registry and
+downloads verified historical AD artifacts.
 
-| Lane | Explicit SCRIPT selection and execution |
+| Lane | Execution |
 |---|---|
-| Scheduler | One selected `/ci` invocation on the job scheduler containing every workload whose filename lacks `-fmk-real-` and whose driver classification is false, except test-31 (its own exclusive job), and Tests 13, 47 and 75 while scheduler jobs run with the network off. Include recovery 46/65/66/67. Test 49 exercises model arguments with a stub and belongs here. |
-| Scheduler exclusive | One `--exclusive` job containing exactly test-1 then test-31; no burst driver. Exclude test-31 from the ordinary scheduler selection. |
-| Local | One disposable-container `/ci` invocation per workload whose filename contains `-fmk-real-` or whose driver classification is true (Test 44 and every strict/open membership group), plus Tests 13, 47 and 75 while scheduler jobs run with the network off because they install packages from the npm registry; Test 75 also downloads verified historical AD artifacts. Finish each invocation before starting the next. Retain normal admission, memory/resource guards, performance locks and native credential/login isolation; an independent selection can use `--shards 1`, including Codex-only. |
+| Lane 1 | Scheduler no-model scripts, excluding bursts, native tests, test-13/test-47, test-75 and exclusive test-31. |
+| Lane 2a | Existing scheduler native Claude/package-install lane, including test-13 and test-47. |
+| Exclusive | Scheduler test-1 then test-31, separately. |
+| Lane 2b | `sched-lanes`: 17 exclusive scheduler bursts, two at a time by default, plus operator-run test-41 on collab1. |
+| Heavy | `sched-lanes`: commit-derived Claude invocations on scheduler hosts plus commit-derived operator-run Codex trials on collab1. |
+| Local | Test 75 in one disposable-container `/ci` invocation; see Test 75 above. |
 
-Compare the selections with the whole current manifest for complete,
-nonoverlapping workload coverage. If a closure brings in a workload from the
-other lane, stop and resolve the execution plan before running it. Do not
-reuse `/ad-gate`'s offline published-release selection: it excludes Test 13
-and uses a different burst policy. The heavy `tests/real-agent/` suite stays
-separate from this integration manifest.
+Use the [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) instructions for submission, operator handoff,
+resume and `merge DIR`. The main driver never uses SSH. A missing or failed
+collab1 part prevents PASS. Its runners need no Claude key, and the remote
+helper refuses any Claude environment variable or `GH_TOKEN`. Every workload
+belongs to one lane, with unchanged assertions,
+trial counts and pass rules. Keep the original local reference runners.
+
+Burst isolation defaults to `exclusive-parallel`: two unpinned exclusive
+bursts, with host placement owned by jobsched. Run 4's measured burst times
+plus test-1 and image builds give about 1 h 44 min in submission order on
+two hosts; heavy job-2 (about 1 h 47 min in run 4) runs alongside on the
+remaining host. Queueing behind other bots and host draining add time.
+Run 2's test-58 store p99 failure (92.07 ms against 50 ms) under co-tenancy
+motivates exclusivity without changing thresholds or deadlines; test-44's
+1,755 s is comparable to its measured local 1,718.6 s and shows no slowdown.
+Bursts use `--exclusive` because a host mutex would not exclude other bots'
+jobs. Exclusivity covers this scheduler's jobs, not unrelated processes or
+storage shared across hosts. The linked scheduler-lanes mode table describes
+`exclusive-serial`, pinned `exclusive-per-host` and `shared-per-host` as well;
+queue wait does not consume the run timeout.
 
 Leave `CSCB_TEST_DIAGNOSTICS` unset for gate measurements. Retain each lane's
 script list, commit, diagnostic state, actual verdict and run evidence.
+Retained scheduler evidence is mode-normalized because jobsched skips
+setuid, setgid, sticky and world-writable `/out` members; original source
+modes are logged as `SCHED-LANES-EVIDENCE-MODE` lines before copying.
+The lane merge ignores diagnostic lines beginning with `SCHED-LANES-EVIDENCE-MODE`
+followed by a space; every other `SCHED-LANES` line is protocol.
+Hard-linked inputs become independent files; unsafe output, including paths
+deeper than 64 components relative to `/out`, fails collection.
 Every explicit SCRIPT invocation stays `SELECTIVE`, even if it names a whole
 lane or every integration script; a selective PASS has reader exit **3**.
 The caller judges complete combined coverage under its recorded authorization.

@@ -2229,7 +2229,14 @@ function usesCiAnthropic(env: ChildEnvironmentSource): boolean {
  * operator's unused native family into a CI container. No host env mutation. */
 function shardChildEnvironment(env: ChildEnvironmentSource): Record<string, string> {
   const child = childEnvironment(env)
-  if (usesCiAnthropic(env)) {
+  const ci = usesCiAnthropic(env)
+  if (!env[ci ? 'CI_ANTHROPIC_API_KEY' : 'ANTHROPIC_API_KEY']) {
+    // A keyless selection must not activate the entrypoint's Claude routing,
+    // even when a model/base URL (or an unrelated family variable) is set.
+    for (const name of Object.keys(child)) {
+      if (/^(CI_)?ANTHROPIC_/.test(name)) delete child[name]
+    }
+  } else if (ci) {
     for (const name of ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL']) delete child[name]
   }
   return child
@@ -5378,18 +5385,26 @@ function missingApiKeyCause(key: string | undefined, baseUrl: string | undefined
  * runner's environment: `ANTHROPIC_API_KEY` missing (unset, empty, or not
  * beginning `sk-ant-` while `ANTHROPIC_BASE_URL` is unset), else bad (shorter
  * than the minimum); then `GH_TOKEN` bad when set, not empty and shorter than
- * the minimum. At most one failure per variable, missing before bad. Pure.
+ * the minimum. With requireApiKey=false, check only supplied keys (both
+ * families), still rejecting empty/bad values and a short GH_TOKEN. At most
+ * one failure per variable, missing before bad. Pure.
  */
-export function checkCredentials(env: ChildEnvironmentSource): CredentialFailure[] {
+export function checkCredentials(env: ChildEnvironmentSource, requireApiKey = true): CredentialFailure[] {
   const failures: CredentialFailure[] = []
   // Select one coherent credential family. An explicitly empty CI key must
   // refuse, never fall back to the operator's personal credential.
-  const ci = usesCiAnthropic(env)
-  const variable = ci ? 'CI_ANTHROPIC_API_KEY' : API_KEY_VARIABLE
-  const key = env[variable]
-  const cause = missingApiKeyCause(key, env[ci ? 'CI_ANTHROPIC_BASE_URL' : BASE_URL_VARIABLE])
-  if (cause !== null) failures.push({ kind: 'missing', variable, reason: missingApiKeyReason(cause, variable) })
-  else if (key !== undefined && isShortSecret(key)) failures.push({ kind: 'bad', variable, reason: badCredentialReason(variable) })
+  const variables: Exclude<CheckedCredential, 'GH_TOKEN'>[] = requireApiKey
+    ? [usesCiAnthropic(env) ? 'CI_ANTHROPIC_API_KEY' : API_KEY_VARIABLE]
+    : ['CI_ANTHROPIC_API_KEY', API_KEY_VARIABLE]
+  for (const variable of variables) {
+    const key = env[variable]
+    // No-model/Codex selections need no key, but supplied keys still undergo
+    // the same validation, including empty values and either family.
+    if (!requireApiKey && key === undefined) continue
+    const cause = missingApiKeyCause(key, env[variable === 'CI_ANTHROPIC_API_KEY' ? 'CI_ANTHROPIC_BASE_URL' : BASE_URL_VARIABLE])
+    if (cause !== null) failures.push({ kind: 'missing', variable, reason: missingApiKeyReason(cause, variable) })
+    else if (key !== undefined && isShortSecret(key)) failures.push({ kind: 'bad', variable, reason: badCredentialReason(variable) })
+  }
   const ghToken = env[GH_TOKEN_VARIABLE]
   if (ghToken !== undefined && ghToken !== '' && isShortSecret(ghToken)) {
     failures.push({ kind: 'bad', variable: GH_TOKEN_VARIABLE, reason: badCredentialReason(GH_TOKEN_VARIABLE) })
@@ -5478,6 +5493,12 @@ function readPrerequisiteParses(worktreeRoot: string, scripts: readonly Script[]
   return { ok: true, value: parses }
 }
 
+/** The real-model filename convention used by ad-gate's selection and
+ * tests/README.md, excluding the existing Codex-login classification. */
+export function isClaudeScript(fileName: string): boolean {
+  return fileName.includes('-fmk-real-') && !isCodexScript(fileName)
+}
+
 /**
  * Validation, step 2 of the run sequence: stage 1, the
  * arguments (`argumentStage`); the worktree's `tests/integration` read afresh
@@ -5530,7 +5551,7 @@ export function validateRun(args: readonly string[], worktreeRoot: string, env: 
   const faultFailures = checkFaults(invocation.givenFaults, scripts, runScripts, effectiveShards)
   if (faultFailures.length > 0) return refused(stageRefusal(faultFailures))
 
-  const credentialFailures = checkCredentials(env)
+  const credentialFailures = checkCredentials(env, runScripts.some(script => isClaudeScript(script.fileName)))
   if (credentialFailures.length > 0) return refused(stageRefusal(credentialFailures))
 
   return {
@@ -11935,6 +11956,7 @@ export function shardRunPlan(input: ShardRunPlanInput): ShardRunPlan {
   const imageId = imageIdOperand(shardImageId(input.faults, input.shard, input.pinnedImageId, input.driftImageId))
   const codex = input.assigned.some(isCodexScript)
   const driver = input.assigned.some(isBurstDriverScript)
+  const env = shardChildEnvironment(input.env ?? {})
   if (codex && (!input.codexLoginSource || input.assigned.length !== 2 || !isTestOneName(input.assigned[0]!))) throw new Error('Codex shard requires validated login and dedicated assignment')
   if (!codex && input.codexLoginSource) throw new Error('Ordinary shard cannot mount Codex login')
   const mounts = [...shardMounts(input.faults, input.runDir, input.shard, input.tarballPath),
@@ -11960,7 +11982,7 @@ export function shardRunPlan(input: ShardRunPlanInput): ShardRunPlan {
     ...(driver ? ['--init', '--cgroupns', DRIVER_SHARD_CGROUPNS, '--security-opt', DRIVER_SHARD_SECURITY_OPT] : []),
     ...(codex ? ['--ulimit', 'core=0'] : []),
     ...mounts.flatMap((mount) => ['--mount', bindMountValue(mount)]),
-    ...SHARD_ENV_NAMES.filter((envName) => input.env?.[envName] !== undefined).flatMap((envName) => ['--env', envName]),
+    ...SHARD_ENV_NAMES.filter((envName) => env[envName] !== undefined).flatMap((envName) => ['--env', envName]),
     imageId,
     ...runnerArguments,
   ]

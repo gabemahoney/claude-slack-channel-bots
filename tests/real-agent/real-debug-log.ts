@@ -1,8 +1,8 @@
 /** Heavy Claude debug sink. Raw stderr stays in memory; only credential-masked
  * lines reach disk. No debug text is used for agent state or test verdicts. */
-import { constants, existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs'
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { open, rename, writeFile, type FileHandle } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 
 const MAX_LINE_BYTES = 64 * 1024
 export function debugLogRedactor(env: Record<string, string | undefined>) {
@@ -14,6 +14,55 @@ export function debugLogRedactor(env: Record<string, string | undefined>) {
     for (const secret of secrets) line = line.split(secret).join('[redacted]')
     return line.replace(/(?:xox[a-z]-|xapp-|sk-ant-)[A-Za-z0-9_-]+/g, '[redacted]')
   }
+}
+
+/** Failure-only scenario evidence. Read only the selected regular files, and
+ * redact in memory before creating any retained file. Missing files are normal
+ * for failures before startup; unsafe paths or I/O failures report incompleteness. */
+export function captureScenarioEvidence(options: { directory: string; stateDirs: readonly string[]; shimLog: string }, env: Record<string, string | undefined>): void {
+  const redact = debugLogRedactor(env)
+  let failed = false
+  const present = (path: string, directory = false): boolean => {
+    try {
+      const stat = lstatSync(path)
+      if (directory ? !stat.isDirectory() : !stat.isFile()) throw new Error('Unsafe evidence source')
+      return true
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') failed = true
+      return false
+    }
+  }
+  const keep = (source: string, relative: string) => {
+    if (!present(source)) return
+    try {
+      const fd = openSync(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+      let content: string
+      try {
+        if (!fstatSync(fd).isFile()) throw new Error('Unsafe evidence source')
+        content = readFileSync(fd, 'utf8').split('\n').map(redact).join('\n')
+      } finally { closeSync(fd) }
+      const destination = join(options.directory, relative)
+      mkdirSync(dirname(destination), { recursive: true, mode: 0o700 })
+      const output = openSync(destination, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
+      try { writeFileSync(output, content) } finally { closeSync(output) }
+    } catch { failed = true }
+  }
+  for (const stateDir of new Set(options.stateDirs)) {
+    if (!present(stateDir, true)) continue
+    const name = basename(stateDir)
+    keep(join(stateDir, 'server.log'), join(name, 'server.log'))
+    for (const journal of ['queue', 'receipt-history']) {
+      const directory = join(stateDir, journal)
+      if (!present(directory, true)) continue
+      try {
+        for (const file of readdirSync(directory)) {
+          if (file.endsWith('.jsonl')) keep(join(directory, file), join(name, journal, file))
+        }
+      } catch { failed = true }
+    }
+  }
+  if (options.shimLog) keep(options.shimLog, 'agent-director-shim.log')
+  if (failed) throw new Error('Scenario evidence incomplete')
 }
 
 export interface DebugStatus {
@@ -95,22 +144,34 @@ export async function keepDebugLog(chunks: AsyncIterable<Uint8Array>, emit: (lin
 
 /** Only fixed metadata is inspected at teardown; never debug or pane text. */
 export function debugEvidenceIncomplete(directory: string): boolean {
-  try {
+  let statusCount = 0
+  const incomplete = (directory: string): boolean => {
+    const previousStatusCount = statusCount
     const entries = readdirSync(directory, { withFileTypes: true })
     if (entries.some(entry => entry.isSymbolicLink())) return true
     const directories = entries.filter(entry => entry.isDirectory())
     const names = entries.filter(entry => entry.isFile()).map(entry => entry.name)
     const statuses = names.filter(name => name.endsWith('.log.status.json'))
-    if ((!statuses.length && !directories.length) || names.some(name => /\.log(?:\.expected)?$/.test(name) && !names.includes(name.replace(/\.expected$/, '') + '.status.json'))) return true
-    if (directories.some(entry => debugEvidenceIncomplete(join(directory, entry.name)))) return true
-    return statuses.some(name => {
+    statusCount += statuses.length
+    if (names.some(name => name !== 'server.log' && name !== 'agent-director-shim.log' && /\.log(?:\.expected)?$/.test(name) && !names.includes(name.replace(/\.expected$/, '') + '.status.json'))) return true
+    if (directories.some(entry => incomplete(join(directory, entry.name)))) return true
+    if (statuses.some(name => {
       if (!lstatSync(join(directory, name)).isFile()) return true
       const status = JSON.parse(readFileSync(join(directory, name), 'utf8')) as DebugStatus
       return status.opened !== true || status.complete !== true || status.failed !== false || status.drained !== true
         || status.dropped_lines !== 0 || status.dropped_bytes !== 0 || !Number.isSafeInteger(status.drained_bytes) || status.drained_bytes < 0
         || !lstatSync(join(directory, name.slice(0, -'.status.json'.length))).isFile()
-    })
-  } catch { return true }
+    })) return true
+    // Only the selected state/journal subtrees may lack native metadata. An
+    // empty invocation must still fail even beside another complete invocation.
+    const stateEvidence = (names.length > 0 || directories.length > 0)
+      && names.every(name => name === 'server.log')
+      && directories.every(entry => entry.name === 'queue' || entry.name === 'receipt-history')
+    const journalEvidence = ['queue', 'receipt-history'].includes(basename(directory))
+      && !directories.length && names.every(name => name.endsWith('.jsonl'))
+    return statusCount === previousStatusCount && !stateEvidence && !journalEvidence
+  }
+  try { return incomplete(directory) || statusCount === 0 } catch { return true }
 }
 
 /** The real asynchronous file/status adapter, also exercised with scratch files. */
@@ -139,5 +200,14 @@ if (import.meta.main) {
   if (!existsSync('/etc/cscb-ci-image')) process.exit(1)
   if (process.argv[2] === 'check') {
     if (!process.argv[3] || debugEvidenceIncomplete(process.argv[3])) console.log('recorded: evidence incomplete (Claude debug)')
+  } else if (process.argv[2] === 'scenario') {
+    const [, , , directory, shimLog, ...stateDirs] = process.argv
+    try {
+      if (!directory || shimLog === undefined) throw new Error('Missing evidence path')
+      captureScenarioEvidence({ directory, shimLog, stateDirs }, process.env)
+    } catch {
+      console.error('recorded: evidence incomplete (scenario logs)')
+      process.exitCode = 1
+    }
   } else await captureDebugLog(process.argv[2], Bun.stdin.stream(), process.env)
 }

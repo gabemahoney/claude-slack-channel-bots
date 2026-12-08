@@ -483,8 +483,8 @@ describe('descendant exit synchronization regression', () => {
     await h.pending
   })
 
-  test('accepts ENOENT when a descendant disappears after existence was observed but before stat is read', async () => {
-    const h = start(() => 'R', 'ENOENT')
+  test.each(['ENOENT', 'ESRCH'])('accepts %s when a descendant disappears after existence was observed but before stat is read', async code => {
+    const h = start(() => 'R', code)
     await h.clock.flush()
     assertNoLeak(h.failure())
     expect(h.readAttempts()).toBeGreaterThan(0)

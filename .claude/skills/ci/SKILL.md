@@ -52,6 +52,13 @@ Argument rules:
 - Run options come only from these arguments. No environment variable or
   file sets one.
 
+For the full check on this shared development box, use the
+[scheduler lanes kit](../../../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run)
+for the 17 bursts and 58 heavy Claude invocations, and its separate operator
+entry for test-41 and the 15 heavy Codex trials on gmahoney-collab1. No login
+leaves its owning host, and no Codex work goes to the scheduler. The ordinary
+`/ci` runner below remains the unchanged local reference on collab1.
+
 ### Testing a candidate agent-director dist
 
 Use `/ci --ad-candidate-dist '/absolute/path/to/dist' test-68` for the
@@ -125,20 +132,15 @@ two lanes, follow the [two-lane integration procedure](../../../tests/README.md#
 Recheck the current script listing and runner driver classification, then
 resolve transitive prerequisites before launching:
 
-- **Scheduler:** take scheduler network access into account: select every
-  no-model, non-burst workload in one invocation except Test 13 and Test 47
-  while scheduler jobs run with the network off. Include all recovery groups;
-  do not use `/ad-gate`'s different
-  offline published-release selection.
-- **Local:** while scheduler jobs run with the network off, run Test 13 and
-  Test 47 locally because they install packages from the npm registry. Select
-  one local workload per disposable-container `/ci` invocation and finish it
-  before starting the next. Every other workload keeps its current lane:
-  native model and burst workloads stay local. Native filenames contain
-  `-fmk-real-`; burst workloads are test-44 and every strict/open membership
-  group. Keep native Claude and Codex local, with all existing admission,
-  memory/resource, performance and credential/login guards. An independent
-  selection can use `--shards 1`, including Codex-only.
+- **Scheduler:** ordinary no-model lane 1, native Claude/package-install lane
+  2a, and exclusive test-31 keep their separate jobs. Use `sched-lanes` for
+  the 17 bursts and three heavy Claude jobs, retaining the committed caps.
+- **Collab1:** the operator entry runs test-41 and the 15 heavy Codex trials
+  in local disposable containers, with that VM's own login. The main driver
+  reads the returned evidence and never uses SSH. A missing collab1 result
+  fails the combined verdict. No login goes to a scheduler or leaves its
+  host. This selection needs no Claude key; the remote helper refuses any
+  Claude environment variable or `GH_TOKEN`, and forwards none.
 
 Every workload must appear in exactly one lane; test-1 is mandatory bootstrap
 repeated in every shard/invocation. If prerequisite closure crosses lanes,
@@ -634,7 +636,7 @@ and [Burst-driver shards](../../../docker/README.md#burst-driver-shards).
 
 A refused run is not runnable: exit 2, `NOT RUN: <reason>`, then its
 detail lines. The runner validates arguments, scripts, isolation shard
-count and Claude credentials first, then performs Docker/build/admission
+count and applicable credentials first, then performs Docker/build/admission
 checks and image read-back. Track B acquires and validates its login/model,
 checks survivors and checks the image testuser UID before its own shards
 start; Track A can already be running. A Track B admission error is then a
@@ -694,6 +696,12 @@ passes on unchanged.
   for the Claude real-agent scripts. Other scripts use stub `claude`;
   the bots do not use Claude Code OAuth. Codex uses the existing host
   login described below, without an additional API credential.
+- The credential stage requires a Claude key only when the run, including
+  prerequisites, contains a `-fmk-real-` script outside the Codex filename
+  classification. Test-1 plus test-41 and no-model selections need no key.
+  Any supplied key is still checked (both families in keyless selections),
+  and a supplied empty key or nonempty short `GH_TOKEN` still refuses.
+  Without a selected key, no Claude variable is passed to shards.
 - A key that does not begin `sk-ant-` is a gateway credential, not a raw
   Anthropic key, and needs `CI_ANTHROPIC_BASE_URL` set too; provide
   `CI_ANTHROPIC_MODEL` to select the test model. An empty base URL counts as unset.

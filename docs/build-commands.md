@@ -20,7 +20,34 @@ Targeted tests: `bun test <paths>` for the test files covering what changed, wit
 
 ## Integration tests
 
-The repo's [/ci skill](../.claude/skills/ci/SKILL.md) (`$ci` on Codex): Docker-sharded run of `tests/integration`. Never pass `ANTHROPIC_*` env to it; use `CI_ANTHROPIC_*`. The live Slack acceptance run is `/ci-live`, only when a task asks for it.
+The repo's [/ci skill](../.claude/skills/ci/SKILL.md) (`$ci` on Codex): Docker-sharded run of `tests/integration`. Never pass `ANTHROPIC_*` env to it; use `CI_ANTHROPIC_*`. For lane 2b and the heavy run on this shared box, use
+`bun scripts/sched-lanes/sched-lanes.ts <full-commit-sha> --output <new-dir>`.
+Require its `SCHED-LANES PASS` and `REAL-AGENT-VERDICT PASS` together with
+passing lane 1, lane 2a and exclusive test-31 evidence at the same commit;
+missing lanes fail the combined check. Heavy counts derive from the commit's
+exported matrix constants, with the reviewed inventory floor and archived
+disk closure checked independently. Read the derived totals on the
+`REAL-AGENT-VERDICT` line and in `report.md`, `verdict.json` and `plan.json`.
+See [the scheduler contract](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run).
+The local runners remain references. The live Slack acceptance run is
+`/ci-live`, only when a task asks for it.
+
+For a candidate AD dist, add `--ad-candidate-dist ABSOLUTE_DIR` to the
+scheduler run command, as with `/ci`; see [the candidate procedure](../docker/README.md#candidate-agent-director-dist).
+Candidate results are SELECTIVE/non-gate, with exit 3 for PASS or dry run,
+and collab1 Codex is not on the candidate. They never replace the ordinary
+release gate; merge reads the recorded candidate and refuses the option.
+
+For selected scheduler work, use run-only `--scripts N,...`, or pair
+`--claude-versions V1,V2` with `--heavy-scripts FILE,...`,
+`--ai-criteria N,...`, or both; see [per-script selection](../docker/README.md#per-script-selection).
+Selected PASS and dry runs exit 3 with SELECTIVE/non-gate results, including
+with a candidate overlay, and never replace the ordinary release gate.
+Merge reads the persisted selection and refuses selector options; collab1
+is not selected and its evidence is refused.
+
+Without script selection, the operator runs `bun scripts/sched-lanes/collab1-part.ts <full-commit-sha> --output <same-dir>` from a dev2 shell with the pinned bastion SSH configuration, then `bun scripts/sched-lanes/sched-lanes.ts merge <same-dir>`. This runs test-41 and the commit-derived Codex trials on collab1 with its own login; the main driver never uses SSH. A missing or failed collab1 result is FAIL. The remote helper refuses any Claude environment variable or `GH_TOKEN`. No key or login is forwarded.
+
 
 ## Model check
 

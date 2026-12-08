@@ -698,6 +698,8 @@ The two lines and their fields are in Logging, [Reaction preparation lines](#rea
 
 Among non-abandoned work, each part needs a durable `delivered` record before the next part or item proceeds; siblings run independently. The following text/Enter and transcript rules describe the uncovered path; covered rows dispatch to [Dual delivery and reconnect paths](#dual-delivery-and-reconnect-paths) before transcript observation or retry.
 
+When a run awaits preparation and the head's fixed parts become durable, both transports rebuild from the durable head in that run, without waiting for a row poll. Preparation's wake arrives while the run is busy; the shared preparation continuation preserves that progress. Unfinished or failed preparation retains its retry ownership and normal poll cadence; fresh AD and gate checks still precede keys.
+
 `status(key)` and each `waiting` event report that same current target, selected over freshly refreshed queue facts rather than the first open item or a stale snapshot. Reading status makes no AD or Slack call and writes nothing.
 
 `DeliveryStatus` exposes the target's `seq`, `ageMs` (from `itemOpenedAt`, so a released hold ages from its release) and `retypeCount`, beside `count`, every open accepted item, excluding abandoned items and unresolved and withdrawn holds. A `waiting` event carries that `seq` and `ageMs`, its reason and the status. Neither exposes the target's part.
@@ -750,7 +752,11 @@ Partial evidence is reconstructed from durable sends and readable transcripts af
 
 The `receiptWorking` extension belongs to the unconfirmed part. A successful durable `delivered` append clears it and its receipt deadline before advancing to the next part or FIFO head; a failed append preserves the extension until its retry succeeds. Observing a new launch also clears the old extension. The next eligible part therefore uses fresh AD `waiting` without inheriting the previous part's receipt delay.
 
-**Retries and recovery.** Without recorded AD uncertainty, ordinary in-flight `sent` work recovers after process restart as well as within one process: read exact receipts and fresh AD state first, then persist a `send_kind: enter` recovery attempt after AD reports `waiting` and normal backoff expires. Recovery Enter uses local safety guards even with MCP disconnected; new text and full retypes still require MCP. The engine sends Enter, waits `RECEIPT_WAIT_MS` (10 s) for an exact receipt, and only a later eligible attempt retypes the complete part if confirmation is still absent.
+**Retries and recovery.** In typed delivery, when the first refusal of an item/part's spell is a validated structured `not_started` (`keys_sent: false`, Enter not sent, `next: read-before-retry`), the next text call waits `DELIVERY_ROW_POLL_MS` (about 1 s), with the AD reread and all normal guards still required. This one short retry spends no `NOT_NOW_RETRY_MS` ladder slot; further refusals wait 5/10/20/40/60 s, then 60 s indefinitely.
+
+Refused error classes and Enter refusals retain the ladder; a spell begun by a refused class stays on it even if a later refusal is `not_started`. The short-retry allowance resets with the ladder on a new item/part target, an observed launch, accepted text or operator abandonment; ordinary wakes and working-to-waiting observations do not reset it. Each spell adds at most one extra `sent`/`refused` pair and AD call over the capped ladder; the N3 call cap and all SR-8 budgets remain unchanged.
+
+Without recorded AD uncertainty, ordinary in-flight `sent` work recovers after process restart as well as within one process: read exact receipts and fresh AD state first, then persist a `send_kind: enter` recovery attempt after AD reports `waiting` and normal backoff expires. Recovery Enter uses local safety guards even with MCP disconnected; new text and full retypes still require MCP. The engine sends Enter, waits `RECEIPT_WAIT_MS` (10 s) for an exact receipt, and only a later eligible attempt retypes the complete part if confirmation is still absent.
 
 A crash between text and Enter or during a retry episode does not create uncertainty custody by itself. Recovery attempt identity is delivery bookkeeping, forgotten on process restart; no leftover-text cleanup, byte-count Enter allowance or screen-change reset is used.
 
@@ -792,7 +798,7 @@ Once the persona is up and otherwise eligible, reconnect text is attempted at th
 
 The lifecycle input hold is independent of leases/drafts: lease release, MCP connection, timers, teardown and shutdown never delete durable uncertainty. Shutdown resets services after stopping writers. Existing row reads consume new-launch evidence without an extra idle polling loop.
 
-`submissionUnconfirmedFactsOf` classifies native `ErrSubmissionUnconfirmed` as STATE and validates facts by text/Enter step. Valid `not_started` reads AD before guarded retry; partial/submission/legacy/malformed facts hold input and read once through the existing persona/outage/budget path. `gateway_refused` retains explicit-resubmit custody.
+`submissionUnconfirmedFactsOf` classifies native `ErrSubmissionUnconfirmed` as STATE and validates facts by text/Enter step, never error-description text. Valid `not_started` reads AD before guarded retry, with typed delivery's one short first-refusal retry described above; partial/submission/legacy/malformed facts hold input and read once through the existing persona/outage/budget path. `gateway_refused` retains explicit-resubmit custody.
 
 Reconnect returns `input-unconfirmed`, propagated as held/uncounted, never a successful reconnect, restart-cap failure or death escalation.
 
@@ -5262,6 +5268,129 @@ reader redaction. An explicit CI input selects the whole family; the Docker
 child omits unused native credentials. Native-name translation occurs only
 inside the disposable container's entrypoint. See [the runner contract](../tests/README.md#the-in-container-runner-and-the-in-shard-files)
 and [container/lease details](../docker/README.md#ci-the-sharded-run).
+
+### Scheduler lanes and collab1
+
+The development-only `scripts/sched-lanes/plan.ts` imports an archived
+commit's classifiers, timing and matrix to partition burst and heavy work.
+
+Gate validation requires the ordered nine-slug prefix plus safe, unique
+extras, with exactly one matching archived integration basename per slug.
+`assertCoverage` rebuilds that filename view from the full Plan's lane
+partition, independently of matrix rows. Counts grow with the validated
+inventory while the full Plan keeps 22 jobs; accepted nine-slug plans,
+contexts and submission commands retain their bytes.
+
+`context.ts` packs that archive and hashes the generated image contexts.
+`scheduler.ts` owns durable submit intents and returned job IDs in
+`jobs.json`, together with package identity and burst canaries. A lost
+submit reply retains an uncertain intent; resume never submits it again.
+`burstIsolation` records the run's selected scheduling policy. The default
+`exclusive-parallel` submits at most `BURST_PARALLEL_LIMIT` unpinned exclusive
+bursts (configured hosts minus one, currently two), matching jobsched's
+exclusive reservation/active-job cap when all configured hosts are reachable.
+Jobsched prefers an empty host, otherwise reserves and drains one. Each burst
+keeps its slot through queueing and execution, and records the configured
+actual host when completion is observed. An unconfirmed remote stop keeps
+its slot held; two non-terminal bursts reporting the same host are an error.
+`exclusive-serial` retains one unpinned slot. Per-host modes retain separate
+host lanes, with or without exclusivity; heavy jobs stay non-exclusive.
+`BURST_HOST_MUTEX` stays null because a host mutex would not exclude other
+bots' jobs. Exclusivity covers this scheduler's jobs, not unrelated processes
+or storage shared across hosts. Resume rejects a changed
+mode, while explicit merge validates the saved mode (legacy records mean
+`shared-per-host`) without rewriting state.
+`sched-lanes.ts` verifies the archive, kit, contexts and plan before resume,
+collects completed job evidence and writes the combined verdict.
+An explicit merge may use a changed kit after all recorded jobs and intents
+are confirmed terminal; it preserves `jobs.json`, retains the archive and
+evidence checks, and records the original and merging kit hashes.
+It withholds that verdict while any recorded job is non-terminal or cannot
+be queried, or a submit intent is unconfirmed. Such a run reports
+`INCOMPLETE` with exit 2 and preserves its resumable state; terminal build
+failures release their host lane but still fail the final verdict.
+
+`planningRefusalReason` admits only exact complete messages from
+`PLANNING_REFUSALS` in `plan.ts`, returning the stored kit literal. The
+driver's preparation/resume, outer failure and merge-dispatch catches,
+collab1 operator/evidence catches and coverage/selection verdict wrapper
+share this list, including the six fixed proof-path mismatch messages.
+
+Unmatched preparation errors use `preparation/resume failed`; the collab1
+operator uses `collab1 preparation or transfer failed`, its evidence wrapper
+uses `incomplete evidence`, and merge dispatch uses `invalid merge directory`.
+Outer driver stdout and stderr use the same sanitized reason in either mode.
+
+Its failure artifacts require the output lock and no prior run/result or
+collab1 records; otherwise existing output stays untouched and only the
+stdout/stderr failure is emitted. Unvalidated selectors stay out of these
+outer artifacts.
+
+For candidate overlays, `context.ts` owns the digest manifest in `Plan`/`jobs.json`
+and stages inputs in both image contexts; the heavy context restores the
+candidate client after runtime package installation. `sched-lanes.ts` validates
+the original dist on resume and retained copies on merge without requiring
+the original dist, while `verdict.ts` requires each scheduler job's retained
+build identity. Collab1 remains outside candidate coverage, and candidate
+success and dry preparation are SELECTIVE with exit 3 and cannot satisfy the
+release gate; see [the candidate procedure](../docker/README.md#candidate-agent-director-dist).
+
+For script selection, `plan.ts` first checks the complete inventory, then
+persists canonical selectors and separate selected-heavy jobs.
+Run-only `--ai-criteria` requires Claude versions and stores numeric criteria
+in archived `AI_CRITERIA` order. Heavy-script and AI selection use separate
+archived planner calls, each checked against independent expected tuples;
+one selected job per version runs heavy-script trials before AI trials.
+
+AI trials use model category `opus`, resolved through `CI_ANTHROPIC_AI_MODEL`
+with `CI_ANTHROPIC_MODEL` as its default. The existing verdict validation
+checks actual model and completeness. Missing or incompatible AI planning
+uses a fixed refusal without retaining unvalidated selectors or commit errors.
+
+`selectedJobs(plan)` supplies the single scheduler/parts selection used by
+`commands.json`, `runJobs`, retained burst integrity and merge; resume rejects
+changed selectors, including added/dropped AI criteria, and merge reports
+unselected work as `not selected` while refusing its evidence. Selected success and dry preparation remain SELECTIVE
+with exit 3, including with an overlay; see [per-script selection](../docker/README.md#per-script-selection).
+
+For selected-heavy jobs, `plan.ts` requires the archived runner's exact
+keep-going support line once. `scheduler.ts` adds `--keep-going` after the
+latest flag and sets `SCHED_DEADLINE_S` to the job deadline minus 600 seconds,
+retaining the scheduler timeout.
+
+The selected-heavy `entry-heavy.sh` kills
+the runner's process group at that deadline, then attempts evidence collection
+and reports `SCHED-LANES-HEAVY FAIL`. `context.ts` stages this deadline-aware entry only
+in selected-heavy contexts; full-run and lane context bytes remain unchanged.
+
+Burst files retain the reference runner's shard layout. `integrity.ts`
+applies the archived runner's retained-file and coverage checks against
+persisted expectations, including one dependency set and canary isolation
+across jobs. `verdict.ts` joins those checks with scheduler state/caps/OOM,
+lane summaries and the matrix's invocation assertions. For bursts, execution
+and final evidence validation share the persisted isolation/host/mutex placement
+check, including direct and proof-only merges. Container creation,
+isolation and per-job image ownership belong to jobsched; this boundary
+never consumes raw Docker inspection. Missing or partial evidence fails.
+
+`collab1-part.ts` is a separate operator-only SSH/SCP entry. Its remote
+helper runs the reference test-41 and Codex-only runners sequentially with
+collab1's own login and model, preserving their lease and integrity checks.
+It builds the base without resource caps as `/ci` does; the reference runners
+retain their container run caps.
+It refuses any Claude credential/routing variable or GH_TOKEN; no login
+leaves the VM. `collab1.ts` validates the copied manifest, results and scans.
+`merge --collab1-dir` reads a separate attempt's `collab1/` only, records that
+path and preserves the scheduler directory's original collab1 evidence.
+The main driver only reads that evidence and never performs SSH.
+
+Without script selection, normal merge requires all three parts at one commit. The explicit
+`--collab1-commit` proof option compares the executed test-input Git objects
+and records both commits and hashes with `proofOnly: true`; it establishes
+no release gate. Commands and operational limits live in the
+[scheduler lanes procedure](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run).
+
+### Host resource admission
 
 The host runner `scripts/ci-run.ts` reads the cgroup-namespace root under its
 shared admission lock. Admission and the 30 s memory watchdog both use

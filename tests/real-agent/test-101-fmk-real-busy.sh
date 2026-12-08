@@ -26,7 +26,7 @@ busy_active_tool() {
 }
 # Acknowledgements may be replies, edits or reactions. These are not the
 # permission probes; allowing them keeps the scenario independent of that choice.
-real_prepare "${REAL_AGENT_CLAUDE_VERSION:-2.1.296}" 'Bash(sleep *)' \
+real_prepare "${REAL_AGENT_CLAUDE_VERSION:-2.1.296}" --permission-relay 'Bash(sleep *)' \
     mcp__slack-channel-router__reply mcp__slack-channel-router__edit_message mcp__slack-channel-router__react
 # Native Claude can auto-allow harmless printf commands. Force only these
 # deliberate probes to ask, in the guarded scenario's disposable HOME.

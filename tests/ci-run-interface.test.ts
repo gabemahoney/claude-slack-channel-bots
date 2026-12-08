@@ -1306,6 +1306,8 @@ describe('constants', () => {
 import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import {
   badCredentialReason,
+  checkCredentials,
+  isClaudeScript,
   badScriptNameReason,
   dockerAnswersArgs,
   dockerDownRefusal,
@@ -2050,6 +2052,51 @@ describe('validation: validation stages 2–8', () => {
   // -------------------------------------------------------------------------
 
   describe('the step-2 credentials', () => {
+    test('model selection uses the existing filename convention, not test numbers', () => {
+      expect(isClaudeScript('test-999-fmk-real-new-scenario.sh')).toBe(true)
+      expect(isClaudeScript('test-999-fmk-real-codex.sh')).toBe(false)
+      expect(isClaudeScript('test-999-fmk-real-codex-ai-ac11.sh')).toBe(false)
+      expect(isClaudeScript('test-999-fmk-no-model.sh')).toBe(false)
+    })
+
+    test.each([{ args: ['test-32'] }, { args: [] }])('Claude selection or full run $args still refuses with the same missing-key message', async ({ args }) => {
+      const result = await refused(worktree(), args, {})
+      expect(result.refusal).toEqual(stageRefusalOf([missingApiKeyReason('unset', 'CI_ANTHROPIC_API_KEY')]))
+    })
+
+    test.each([['--shards', '1', 'test-41'], ['test-2'], ['test-1']].map(args => ({ args })))('keyless selection $args admits exactly its scripts', ({ args }) => {
+      const run = validated(worktree(), args, {})
+      const selected = args.at(-1)!
+      expect(namesOf(run.runScripts)).toEqual(selected === 'test-1' ? files(1) : files(1, Number(selected.slice(5))))
+    })
+
+    test('a Claude prerequisite makes an otherwise no-model selection require a key', async () => {
+      const wt = worktree({ prerequisites: { 42: [{ names: [32] }] } })
+      const result = await refused(wt, ['test-42'], {})
+      expect(result.refusal).toEqual(stageRefusalOf([missingApiKeyReason('unset', 'CI_ANTHROPIC_API_KEY')]))
+    })
+
+    test('keyless selections still reject supplied bad keys in either family and a short GH_TOKEN', async () => {
+      for (const variable of ['CI_ANTHROPIC_API_KEY', 'ANTHROPIC_API_KEY'] as const) {
+        for (const key of ['', secretOfLength('keyless-short', 3), gatewayKey()]) {
+          const env = { [variable]: key }
+          const result = await refused(worktree(), ['test-41'], env)
+          expect(result.refusal).toEqual(stageRefusalOf([missingApiKeyReason(key === '' ? 'empty' : 'not-raw-key', variable)]))
+          expectNoValueShown(result, env)
+        }
+        const baseName = variable.replace('API_KEY', 'BASE_URL')
+        const env = { [variable]: secretOfLength('keyless-short', 3), [baseName]: GATEWAY_URL }
+        const result = await refused(worktree(), ['test-2'], env)
+        expect(result.refusal).toEqual(stageRefusalOf([badCredentialReason(variable)]))
+        expectNoValueShown(result, env)
+      }
+      const env = { GH_TOKEN: secretOfLength('keyless-gh', 3) }
+      expect((await refused(worktree(), ['test-41'], env)).refusal).toEqual(stageRefusalOf([badCredentialReason('GH_TOKEN')]))
+      expect(checkCredentials({}, false)).toEqual([])
+      expect(checkCredentials({})).toEqual([{ kind: 'missing', variable: 'CI_ANTHROPIC_API_KEY', reason: missingApiKeyReason('unset', 'CI_ANTHROPIC_API_KEY') }])
+      expect(validated(worktree(), ['test-41'], { GH_TOKEN: fakeToken('', 'valid-gh') }).runScripts).toHaveLength(2)
+    })
+
     /** The variable a missing credential names. */
     const API_KEY_NAME = 'ANTHROPIC_API_KEY'
 

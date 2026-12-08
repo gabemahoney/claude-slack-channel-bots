@@ -79,7 +79,7 @@ When a destination stays selected after the persona leaves its channel is in [Pe
 
 ### Slack app prerequisites
 
-Each persona's Slack app must have **interactivity enabled** with **Socket Mode** as the delivery method. In each app's config, open **Interactivity & Shortcuts** → toggle **Interactivity** on. No Request URL is needed; Socket Mode delivers interaction payloads over the existing socket. This is included automatically for an app created from `slack-app-manifest.yml`.
+Each persona's Slack app must have **interactivity enabled** with **Socket Mode** as the delivery method. This is included automatically for an app created from `slack-app-manifest.yml`. For an existing app, use the coding agent's [manifest export/update path](../skills/setup-slack-channel-bots/SKILL.md#update-and-reinstall-an-existing-app); the manual fallback is **Interactivity & Shortcuts** → toggle **Interactivity** on and enable **Socket Mode**. No Request URL is needed; Socket Mode delivers interaction payloads over the existing socket.
 
 ### AskUserQuestion
 

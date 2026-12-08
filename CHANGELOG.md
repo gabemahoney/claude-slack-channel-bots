@@ -15,8 +15,26 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
   Startup installs both `slack-channel-bot` and `slack-channel-bot-typed`, and memory-rule refresh addresses both. See [message delivery](docs/bots.md#how-a-persona-receives-messages) and [Launch construction](docs/architecture.md#server-managed-startup-event-1).
 - `ErrDeliveryMissing` and `ErrDeliveryUnsupported` are non-transient launch failures with name-only diagnostics and the existing counted-failure recovery. See [missing delivery](skills/debug-slack-channel-bots/SKILL.md#errdeliverymissing) and [unsupported delivery](skills/debug-slack-channel-bots/SKILL.md#errdeliveryunsupported).
-- Optional per-Bot `agent_delivery` accepts `"typed"` and `"busy_send"` on 0.19.3, with no effect on the Bot or its running session; its Conversation is kept. The next release requires it on every Claude Bot and uses it from that Bot's first Launch there. Add the key, read the preview and confirm before upgrading: [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery).
 - Before going back from this release, remove `agent_delivery` from every Bot and confirm on the running 0.19.4 bridge or this release; verify `config.json.last-applied` no longer holds it before an earlier loader reads either file. Releases 0.19.2 and earlier refuse the key. Roll back agent-director and CSCB together, never CSCB alone, following [Downgrading to an earlier release](docs/migration.md#downgrading-to-an-earlier-release); removal does not bypass its queue-format restrictions or other precautions.
+
+### Fixed
+
+- After one transient agent-director refusal that confirms no input started, CSCB retries a typed message in about 1 second instead of 5 seconds; repeated refusals retain the existing backoff (b.yqh).
+- Development only: failed heavy real-agent scenarios now retain redacted server and agent-director shim logs plus queue and receipt-history journals before cleanup, so delivery refusals can be diagnosed (b.yqh).
+- When a message's text preparation, such as a delayed Slack name lookup, finishes while delivery is already in progress, CSCB now types it at once instead of waiting about 1 extra second on agent-director 0.18.x (b.aaa).
+
+---
+
+## 0.19.4 (2026-12-06)
+
+- The setup wizard now recommends creating and configuring each persona's Slack app with an app configuration token and the manifest APIs, and exporting/updating existing apps before a manual reinstall. Manual app creation remains available. The docs explain token powers, the 12-hour lifetime and refresh, and terminal-only private token files; no token goes into chat. See the [Slack app setup](skills/setup-slack-channel-bots/SKILL.md#52-slack-app-create-name-avatar-install) (b.m8j).
+
+---
+
+## 0.19.3 (2026-12-05)
+
+- Optional per-Bot `agent_delivery` accepts `"typed"` and `"busy_send"` on 0.19.3, with no effect on the Bot or its running session; its Conversation is kept. The next release requires it on every Claude Bot and uses it from that Bot's first Launch there. Add the key, read the preview and confirm before upgrading: [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery).
+- Before downgrading to 0.19.2 and earlier, remove `agent_delivery` from every Bot and confirm on 0.19.3; verify the applied record no longer holds it. The [maintained downgrade procedure](docs/migration.md#downgrading-to-an-earlier-release) adds this preparation; its queue-format restrictions still apply.
 
 ### Fixed
 
@@ -25,6 +43,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 - Covered delivery now recovers from an `unknown` lookup by repeating the identical caller/request pair and message, up to five dispatched repeats, waiting 5/10/20/40/60 seconds after each failed repeat completes. Transient readiness/read failures wait without spending the budget or posting a blocked notice. An uncovered row, unavailable fixed text or exhausted budget posts at most one no-automatic-resend notice per pair; this process then makes only 60-second lookup checks for that pair, even if coverage returns. Uncertain repeats never authorize a new request ID or legacy input (b.b7m).
 - Covered personas can reconnect after a server restart or an agent-director delivery route loss by conditionally pausing and resuming the same conversation, including with `session_restart_delay: 0`. Recovery requires a matching busy-send client and agent-director 0.19.0 or later; the bundled 0.18.8 client keeps the persona-restart fallback. If resume has no current transcript, the same persona comes up fresh through the normal recovery path, with the usual diagnosis for a missing transcript. An uncertain resume gets one minute of reconciliation checks, then one unconfirmed-recovery notice and no further automatic reconnect attempts for that conversation; check `server.log` before restarting the persona. Held messages retain their original delivery identity until agent-director explicitly permits a new one after conversation replacement. New persona launches also retain their scoped tool permissions in saved arguments for resume (b.6hj).
 - Messages sent through agent-director's covered busy-send path no longer wait an extra second after their text is prepared (b.9ty).
+- A Slack API write that times out or fails in transit is no longer resent automatically, so a bot no longer double-posts when Slack answers slowly; rate-limit waits and read-only calls still retry. When a `reply` part's outcome is unknown, the tool sends no further parts and says the part may already be in Slack; check with `fetch_messages` before resending. A permission prompt whose post has an unknown outcome is still posted again, so it may appear twice; answering either copy resolves the request (b.sh3).
+- A reconnect whose `/mcp reconnect` text was refused by the per-bot agent-director call budget is no longer counted as done, so the bot is no longer left cut off from Slack; the next attempt types the full command before Enter (b.6ik).
 
 ---
 
