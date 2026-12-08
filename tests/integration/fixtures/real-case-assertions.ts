@@ -648,14 +648,18 @@ function reconnectCallEvidence(calls: KeyCall[], key: string, after: number) {
   })
 }
 /** test-37 reconnect proof for the item whose first fixed part is `fixedText`:
- * Covered sends require a conditional pause, ordered resume and fresh MCP
- * connection. A definite no-transcript resume refusal instead requires its
+ * Covered sends normally require a conditional pause, ordered resume and fresh
+ * MCP connection. A definite no-transcript resume refusal instead requires its
  * same-id reuse call and successful reuse log before the fresh connection.
- * Every reconnect operation remains outside the gate-held interval.
+ * Every reconnect operation remains outside the gate-held interval. A gated
+ * covered send with no pair may use the native path below only with its own
+ * confirmed delivery identity and no own pause/resume/spawn or typed reconnect
+ * in [holdStart, the send), counting unusable call times as inside. A partial
+ * CSCB reconnect never qualifies as native recovery.
  * Uncovered sends require
  * a typed `/mcp reconnect` in [after, the item's first text call).
- * A gate-held case passes `holdStart`, the consumed Enter-delay fault's time
- * (`after` is its release). It always fails for a reconnect typed inside
+ * A gate-held case (covered or uncovered) passes `holdStart`, the consumed
+ * delay fault's time (`after` is its release). It always fails for a reconnect typed inside
  * [holdStart, after). Its only other accepted path is the native client's own
  * MCP re-init, which CSCB rightly does not type over (b.88t decision 7, a
  * proof change the user approved): every condition fails closed.
@@ -685,31 +689,39 @@ export function assertReconnectProof(fixedText: string, calls: KeyCall[], logLin
     check(!calls.some(c => callArgument(c, '--instance-id') === instance && shimCommand(c.words).verb === 'pause'
       && c.at >= after && c.at < sent.at && !trueCallFlag(c, '--only-if-waiting')), 'covered reconnect used an unconditional pause')
     const pairs = coveredReconnectPairs(calls, instance, after, sent.at)
-    check(pairs.length > 0, 'covered delivery lacks conditional pause then resume')
-    const pair = pairs.at(-1)!, lines = logLines.map(line => ({ line, at: logLineAt(line) }))
-    let launchAt = pair.resume.at
-    // Server logs record the native no-launch class and the completed reuse;
-    // neither a screen nor a guessed agent state supplies this evidence.
-    const refused = lines.filter(l => /\[slack\] spawnForPersona: Err(?:NoSessionId|JsonlNeverWritten|JsonlMissing) message=/.test(l.line)
-      && l.line.includes(`on resume for `) && l.line.includes(`(key=${key})`)
-      && Number.isFinite(l.at) && l.at >= pair.resume.at && l.at + LOG_STAMP_MS <= sent.at)
-    const spawns = calls.filter(c => shimCommand(c.words).verb === 'spawn' && callArgument(c, '--instance-id') === instance
-      && Number.isFinite(c.at) && c.at >= pair.resume.at && c.at < sent.at)
-    if (refused.length || spawns.length) {
-      check(spawns.length === 1 && trueCallFlag(spawns[0]!, '--reuse-finished'), 'covered no-transcript resume lacks one same-id reuse spawn')
-      const spawn = spawns[0]!
-      check(refused.some(l => l.at + LOG_STAMP_MS <= spawn.at), 'covered reuse lacks a definite no-transcript resume refusal')
-      const reused = lines.find(l => l.line.includes('[slack] reuseSpawnForPersona: reuse-spawned ')
-        && l.line.includes(`(key=${key}) instanceId=${instance} `) && Number.isFinite(l.at)
-        && l.at >= spawn.at && l.at + LOG_STAMP_MS <= sent.at)
-      check(reused, 'covered reuse lacks its successful same-id launch log')
-      launchAt = reused.at + LOG_STAMP_MS
+    if (gated && pairs.length === 0) {
+      check(!calls.some(c => callArgument(c, '--instance-id') === instance
+        && ['pause', 'resume', 'spawn'].includes(shimCommand(c.words).verb!)
+        && !(c.at < holdStart! || c.at >= sent.at)), 'native recovery window holds a partial CSCB reconnect')
+      check(!calls.some(c => isTypedReconnect(c) && !(c.at < holdStart! || c.at >= sent.at)), 'native recovery window holds a typed MCP reconnect')
+    } else {
+      check(pairs.length > 0, 'covered delivery lacks conditional pause then resume')
+      const pair = pairs.at(-1)!, lines = logLines.map(line => ({ line, at: logLineAt(line) }))
+      let launchAt = pair.resume.at
+      // Server logs record the native no-launch class and the completed reuse;
+      // neither a screen nor a guessed agent state supplies this evidence.
+      const refused = lines.filter(l => /\[slack\] spawnForPersona: Err(?:NoSessionId|JsonlNeverWritten|JsonlMissing) message=/.test(l.line)
+        && l.line.includes(`on resume for `) && l.line.includes(`(key=${key})`)
+        && Number.isFinite(l.at) && l.at >= pair.resume.at && l.at + LOG_STAMP_MS <= sent.at)
+      const spawns = calls.filter(c => shimCommand(c.words).verb === 'spawn' && callArgument(c, '--instance-id') === instance
+        && Number.isFinite(c.at) && c.at >= pair.resume.at && c.at < sent.at)
+      if (refused.length || spawns.length) {
+        check(spawns.length === 1 && trueCallFlag(spawns[0]!, '--reuse-finished'), 'covered no-transcript resume lacks one same-id reuse spawn')
+        const spawn = spawns[0]!
+        check(refused.some(l => l.at + LOG_STAMP_MS <= spawn.at), 'covered reuse lacks a definite no-transcript resume refusal')
+        const reused = lines.find(l => l.line.includes('[slack] reuseSpawnForPersona: reuse-spawned ')
+          && l.line.includes(`(key=${key}) instanceId=${instance} `) && Number.isFinite(l.at)
+          && l.at >= spawn.at && l.at + LOG_STAMP_MS <= sent.at)
+        check(reused, 'covered reuse lacks its successful same-id launch log')
+        launchAt = reused.at + LOG_STAMP_MS
+      }
+      const connected = lines.find(l =>
+        l.line.includes('[slack] Session connected: persona ') && l.line.includes(`(key=${key})`) &&
+        Number.isFinite(l.at) && l.at >= launchAt && l.at + LOG_STAMP_MS <= sent.at)
+      check(connected, 'covered delivery lacks fresh MCP connection after its launch')
+      return { path: 'covered' as const, at: pair.pause.at, sent: sent.at }
     }
-    const connected = lines.find(l =>
-      l.line.includes('[slack] Session connected: persona ') && l.line.includes(`(key=${key})`) &&
-      Number.isFinite(l.at) && l.at >= launchAt && l.at + LOG_STAMP_MS <= sent.at)
-    check(connected, 'covered delivery lacks fresh MCP connection after its launch')
-    return { path: 'covered' as const, at: pair.pause.at, sent: sent.at }
+
   }
   const typed = calls.filter(c => isTypedReconnect(c) && c.at >= after && c.at < sent.at)
   if (typed.length >= 1) return { path: 'typed' as const, at: typed[0]!.at, sent: sent.at }

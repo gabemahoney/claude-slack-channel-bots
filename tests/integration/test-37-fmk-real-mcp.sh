@@ -69,9 +69,9 @@ if [[ "${GATE_COVERAGE}" == covered ]]; then
     case_assert covered-hold-window "${GATE_HOLD}" 5000
 fi
 GATE_RELEASE="$(python3 -c 'import sys; print(float(sys.argv[1])+5000)' "${GATE_HOLD}")"
-# No reconnect may be typed inside the hold. After it, CSCB types the reconnect,
-# or the native client re-initializes its MCP session itself and CSCB rightly
-# types none (b.88t decision 7; see assertReconnectProof).
+# No reconnect may be typed inside the hold. After release, native MCP re-init
+# also covers wait_turn sends without CSCB reconnect calls (job-1 at 0dc1fbe5);
+# otherwise require the covered pair or typed path (see assertReconnectProof).
 CASE4="$(case_assert reconnect-proof 4 "${GATE_RELEASE}" "${GATE_HOLD}")"
 echo "${CASE4}"
 RECONNECT_VARIANTS=4

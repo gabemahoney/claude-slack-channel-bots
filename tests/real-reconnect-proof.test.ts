@@ -86,6 +86,87 @@ const nativeReuseLog = [
   '[2026-12-02T22:41:04.881Z] [slack] Session connected: persona "mcp" (key=mcp) cwd="/tmp/t/work/mcp"',
 ]
 
+// Job j20261208130840-54f401 at 0dc1fbe5, Claude 2.1.280 case 4.
+// Preserve the consumed fault's microsecond time, its 5 s release, the native
+// connection stamp and item 4's send time/covered argv shape; no lifecycle calls occurred.
+const jobHold = 1796738348367.535, jobRelease = jobHold + 5000, jobSent = 1796738356623.190
+const jobConnect = 1796738356149
+const jobLog = [
+  '[2026-12-08T13:59:08.555Z] [slack] test-only MCP drop: persona=mcp',
+  '[2026-12-08T13:59:08.558Z] [slack] Session disconnected: persona "mcp" (key=mcp) cwd="/tmp/t/work/mcp"',
+  '[2026-12-08T13:59:08.558Z] [slack] Scheduling restart for persona=mcp in 60s (backoff)',
+  '[2026-12-08T13:59:16.093Z] [slack] Session "f4b4218f-c918-4394-bb25-eafd00bbc4e1" initialized',
+  '[2026-12-08T13:59:16.149Z] [slack] Session connected: persona "mcp" (key=mcp) cwd="/tmp/t/work/mcp"',
+]
+const jobSend = { ...coveredSend, at: jobSent }
+const jobProve = (calls: Call[] = [jobSend], log = jobLog, hold: number | undefined = jobHold, release = jobRelease) =>
+  assertReconnectProof(ITEM, calls, log, KEY, release, hold)
+
+describe('covered gate-held native reconnect proof (case 4)', () => {
+  test('job-1 covered native re-init after release precedes the wait_turn send', () => {
+    expect(jobProve()).toEqual({ path: 'native', at: jobConnect, sent: jobSent })
+  })
+  test('ungated covered delivery still requires a conditional pair', () => {
+    expect(reason(() => assertReconnectProof(ITEM, [jobSend], jobLog, KEY, jobRelease)))
+      .toBe('covered delivery lacks conditional pause then resume')
+  })
+  test.each([['pause', coveredPause], ['resume', coveredResume], ['spawn', coveredReuse]] as const)('rejects own %s before the send, including unusable times', (_verb, lifecycle) => {
+    for (const when of [jobHold, jobRelease, jobConnect, NaN]) {
+      expect(reason(() => jobProve([{ ...lifecycle, at: when }, jobSend])), String(when)).not.toBe('accepted')
+    }
+    // The lower boundary is inclusive, the upper exclusive; another instance
+    // cannot supply evidence about this persona's recovery.
+    for (const when of [jobHold - 1, jobSent]) {
+      expect(jobProve([{ ...lifecycle, at: when }, jobSend]).path).toBe('native')
+    }
+    const foreign = { ...lifecycle, at: jobRelease, words: lifecycle.words.map(w => w === INSTANCE ? 'cscb_foreign' : w) }
+    expect(jobProve([foreign, jobSend]).path).toBe('native')
+  })
+  test('a lone conditional pause is a partial CSCB reconnect, even after release', () => {
+    expect(reason(() => jobProve([{ ...coveredPause, at: jobRelease + 1 }, jobSend])))
+      .toBe('native recovery window holds a partial CSCB reconnect')
+  })
+  test.each(['foreign instance', 'missing caller', 'missing request', 'unconfirmed'] as const)('rejects native recovery with %s covered identity', fault => {
+    const send = { ...jobSend, words: [...jobSend.words] }
+    if (fault === 'foreign instance') send.words[send.words.indexOf('--instance-id') + 1] = 'cscb_foreign'
+    if (fault === 'missing caller') send.words.splice(send.words.indexOf('--caller-uuid'), 2)
+    if (fault === 'missing request') send.words.splice(send.words.indexOf('--delivery-request-id'), 2)
+    if (fault === 'unconfirmed') send.words[send.words.indexOf('--confirmed-delivery=true')] = '--confirmed-delivery=false'
+    expect(reason(() => jobProve([send]))).toBe(fault === 'unconfirmed'
+      ? 'covered send is not confirmed-delivery=true' : 'covered send identity missing or foreign')
+  })
+  test('rejects typed reconnect during the hold or native recovery window, including NaN', () => {
+    for (const when of [jobHold, jobHold + 1, jobRelease, jobConnect, NaN]) {
+      expect(reason(() => jobProve([call(when, RECONNECT), jobSend]))).not.toBe('accepted')
+    }
+  })
+  test('rejects a CSCB reconnect log whose whole millisecond cannot be excluded from the window', () => {
+    const reconnect = (when: number) => `[${new Date(when).toISOString()}] [slack] reconnecting MCP server "slack-channel-router": persona=mcp`
+    for (const extra of [reconnect(Math.floor(jobHold)), reconnect(jobRelease), reconnect(jobSent),
+      '[slack] reconnecting MCP server "slack-channel-router": persona=mcp']) {
+      expect(reason(() => jobProve([jobSend], [...jobLog, extra])))
+        .toBe('native recovery window holds a CSCB MCP reconnect that was not typed')
+    }
+    expect(jobProve([jobSend], [...jobLog, reconnect(jobHold - 1), reconnect(jobSent + 1)]).path).toBe('native')
+  })
+  test.each(['foreign key', 'before release', 'release millisecond', 'send millisecond', 'after send', 'unstamped', 'missing'] as const)('rejects %s native connection evidence', fault => {
+    const connect = jobLog.at(-1)!
+    const invalid = fault === 'foreign key' ? connect.replace('(key=mcp)', '(key=other)')
+      : fault === 'unstamped' ? connect.slice(connect.indexOf('[slack]'))
+      : fault === 'missing' ? ''
+      : connect.replace('2026-12-08T13:59:16.149Z', new Date(fault === 'before release' ? jobRelease - 1
+        : fault === 'release millisecond' ? jobRelease : fault === 'send millisecond' ? jobSent : jobSent + 1).toISOString())
+    expect(reason(() => jobProve([jobSend], [...jobLog.slice(0, -1), invalid])))
+      .toBe('gate-held delivery has neither a typed reconnect nor a native MCP session reconnect after the hold')
+  })
+  test('accepts only whole connect milliseconds within the fractional release/send bounds', () => {
+    for (const when of [Math.ceil(jobRelease), Math.floor(jobSent) - 1]) {
+      const logs = [...jobLog.slice(0, -1), jobLog.at(-1)!.replace('2026-12-08T13:59:16.149Z', new Date(when).toISOString())]
+      expect(jobProve([jobSend], logs)).toEqual({ path: 'native', at: when, sent: jobSent })
+    }
+  })
+})
+
 describe('b.6hj covered reconnect proof', () => {
   const pause = coveredPause, resume = coveredResume, send = coveredSend
   test.each(['--store-path', '--home', '--tmux-command', '--create-if-missing'])('reads %s in both global spellings before the verb', flag => {
@@ -360,6 +441,31 @@ describe('reconnect-proof and reconnects CLI', () => {
     expect(native.code).toBe(0)
     const ungated = await cli('reconnect-proof', '1', String(RELEASE))
     expect(ungated.err).toEqual(['real-case-assertions: delivery preceded its reconnect or reconnect violated the hold interval'])
+  })
+  test('covered case 4 records native recovery and selects three completed conditional pairs', async () => {
+    const pairs = [30_000, 20_000, 10_000].flatMap(offset => [
+      { ...coveredPause, at: jobHold - offset }, { ...coveredResume, at: jobHold - offset + 100 },
+    ])
+    write([...pairs, jobSend], jobLog)
+    const native = await cli('reconnect-proof', '1', String(jobRelease), String(jobHold))
+    expect(native.code, native.err.join('\n')).toBe(0)
+    expect(native.out).toEqual(['recorded: native MCP session reconnect precedes item 1 after hold ' + jobRelease
+      + ', none typed inside the hold from ' + jobHold + '; no CSCB reconnect in the window'])
+    // Run only test-37's variant-selection lines, with the proof CLI's actual
+    // output. No integration helper, model or scenario entrypoint runs.
+    const script = readFileSync(join(import.meta.dir, 'integration/test-37-fmk-real-mcp.sh'), 'utf8')
+    const selection = script.slice(script.indexOf('RECONNECT_VARIANTS=4\n'), script.indexOf('# Empty queue'))
+    const selected = spawnSync('/bin/bash', ['--noprofile', '--norc', '-c',
+      'CASE4="$1"\n' + selection + '\nprintf "%s" "$RECONNECT_VARIANTS"', 'inert', native.out.join('\n')], {
+      env: hostSafeChildEnv(home, { tools: [] }), encoding: 'utf8', timeout: 2000,
+    })
+    expect(selected.status).toBe(0)
+    expect(selected.stdout).toBe('3')
+    expect((await cli('reconnects', selected.stdout, 'covered')).code).toBe(0)
+    expect((await cli('reconnects', '4', 'covered')).err)
+      .toEqual(['real-case-assertions: not all covered MCP reconnect variants completed'])
+    write([...pairs.slice(0, -2), jobSend], jobLog)
+    expect((await cli('reconnects', '3', 'covered')).code).toBe(1)
   })
   test('case 4 records the typed path and rejects a reconnect typed inside the hold', async () => {
     write([...earlier, call(RELEASE + 1000, RECONNECT), call(TEXT, ITEM)], r37aLog)
