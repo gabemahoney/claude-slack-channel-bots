@@ -608,6 +608,17 @@ describe('contained entries and clean image recipe', () => {
       expect(() => baseDockerfile(source.replace('ARG AD_PREV_VERSION=0.10.0', replacement))).toThrow('AD_PREV_VERSION')
     }
   })
+  test('generated Dockerfiles keep apt retries without rewriting Ubuntu mirrors', () => {
+    const read = (file: string) => readFileSync(join(repo, file), 'utf8')
+    const base = read('docker/Dockerfile.test.base'), lane = read('docker/Dockerfile.test')
+    for (const generated of [baseDockerfile(base), ...[null, read('docker/Dockerfile.real-agent')]
+      .map(heavy => imageDockerfile(base, lane, heavy, sha))]) {
+      expect(generated.match(/Acquire::Retries "5"/g)).toHaveLength(1)
+      expect(generated).toContain('/etc/apt/apt.conf.d/80-retries')
+      expect(generated).not.toContain('mirrors.mit.edu')
+      expect(generated).not.toContain('/etc/apt/sources.list')
+    }
+  })
   test('generated layers retain pins, use public assets, tini, warm cache and private PID subtree', () => {
     const root = scratch(), read = (f: string) => readFileSync(join(repo, f), 'utf8')
     const base = read('docker/Dockerfile.test.base'), lane = read('docker/Dockerfile.test')
@@ -1387,17 +1398,26 @@ describe('AD candidate overlay regression', () => {
     expect(heavy.replace(CANDIDATE_CLIENT_CALL + '\n', '')).toBe(original)
     assertNoLeak({ plan: p, dockerfiles: ['lane', 'heavy'].map(image => writtenFile(join(output, image, 'Dockerfile'))) })
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
-  test('no-option contexts and Dockerfiles are byte-identical to committed pre-overlay output', async () => {
+  test('no-option contexts and Dockerfiles differ from committed pre-overlay output only by apt mirror removal', async () => {
     const commit = '24163acdbfff0c985f2a76522c5298243df27b15', before = scratch(), after = scratch()
     const tree = archiveCommit(repo, commit, before), archived = await commitModules(tree)
     const p = makePlan(tree, archived, { ...plan(), commit })
     const committed: typeof import('../scripts/sched-lanes/context.ts') = await import(join(tree, 'scripts/sched-lanes/context.ts'))
     const expected = committed.prepareContexts(tree, before, p), actual = prepareContexts(tree, after, p)
-    expect(actual).toEqual(expected)
+    expect(Object.keys(actual)).toEqual(Object.keys(expected))
     for (const image of ['lane', 'heavy']) {
+      expect(treeDigest(join(before, image))).toBe(expected[image])
       for (const file of readdirSync(join(before, image)).filter(file => /^Dockerfile(?:\.|$)/.test(file))) {
-        expect(readFileSync(join(after, image, file))).toEqual(readFileSync(join(before, image, file)))
+        const original = readFileSync(join(before, image, file), 'utf8')
+        const mirrorRewrite = String.raw`RUN sed -i -E 's#http://(archive|security)\.ubuntu\.com/ubuntu/?#http://mirrors.mit.edu/ubuntu/#g' /etc/apt/sources.list \
+    && printf 'Acquire::Retries "5";\n' > /etc/apt/apt.conf.d/80-retries`
+        expect(original.split(mirrorRewrite)).toHaveLength(2)
+        const expectedDockerfile = original.replace(mirrorRewrite, String.raw`RUN printf 'Acquire::Retries "5";\n' > /etc/apt/apt.conf.d/80-retries`)
+        expect(readFileSync(join(after, image, file), 'utf8')).toBe(expectedDockerfile)
+        writeFileSync(join(before, image, file), expectedDockerfile)
       }
+      // Every other context byte still contributes to the unchanged digest check.
+      expect(actual[image]).toBe(treeDigest(join(before, image)))
     }
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
   test('resume refuses changed dist bytes before any scheduler operation', async () => {

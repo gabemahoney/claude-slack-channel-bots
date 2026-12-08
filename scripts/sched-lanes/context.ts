@@ -145,8 +145,7 @@ export function baseDockerfile(source: string): string {
   base = base.replace(/COPY --chmod=0755 /g, 'COPY ')
   base = once(base, /^ARG AD_CLIENT_VERSION=/m, 'RUN chmod 0755 /opt/agent-director/check/ad-client-check.sh\nARG AD_CLIENT_VERSION=')
   base = once(base, /^ENV DEBIAN_FRONTEND=noninteractive/m, shell`ENV DEBIAN_FRONTEND=noninteractive
-RUN sed -i -E 's#http://(archive|security)\.ubuntu\.com/ubuntu/?#http://mirrors.mit.edu/ubuntu/#g' /etc/apt/sources.list \
-    && printf 'Acquire::Retries "5";\n' > /etc/apt/apt.conf.d/80-retries`)
+RUN printf 'Acquire::Retries "5";\n' > /etc/apt/apt.conf.d/80-retries`)
   base = once(base, /^    gosu \\/m, '    gosu tini \\')
   if (/--mount=|--build-context|CSCB_AD_SRC_DIR|gh_token|GH_TOKEN/.test(base)) throw new Error('Generated Dockerfile still needs host build inputs')
   return base

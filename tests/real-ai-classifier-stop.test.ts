@@ -297,7 +297,7 @@ test.each(['foreign session', 'earlier submitted session', 'reused history sessi
   })
 
 async function singleSessionReadbackCLI(e: ReturnType<typeof ordinaryEvidence>, { rows = e.own.map(entry => ({ ...entry.value, timestamp: entry.at })),
-  foreign = [] as any[], requireDontAsk = false } = {}) {
+  foreign = [] as any[], requireDontAsk = false, evidenceDirectory = undefined as string | undefined } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'ai-readback-cli-'))
   const state = join(root, 'state'), expectedPath = join(root, 'expected.json'), path = join(root, 'session.jsonl')
   mkdirSync(state)
@@ -319,11 +319,11 @@ async function singleSessionReadbackCLI(e: ReturnType<typeof ordinaryEvidence>, 
   const main = source.slice(source.indexOf('if (import.meta.main) {')).replace('if (import.meta.main)', 'if (true)')
   const process = { argv: ['bun', 'readback', state, 'control', '/unused/shim', root, expectedPath, String(e.seq),
     ...(requireDontAsk ? ['--require-dont-ask'] : [])],
-    env: { REAL_AGENT_MODEL_PIN: e.model }, exitCode: 0 }
+    env: { REAL_AGENT_MODEL_PIN: e.model, REAL_AGENT_EVIDENCE_DIR: evidenceDirectory }, exitCode: 0 }
   const errors: string[] = [], results: string[] = []
   const program = `const { check, existsSync, readFileSync, join, packedReceiptAdapters, transcriptFiles, readTranscripts,
     receiptJournal, auditReceipts, personaTranscripts, completedAIReadback, assertAIPermissionMode, workloadItem,
-    AI_FAILURE_PREFIX, scrubDiagnosticText, reportFailureOnce, process, console } = deps;
+    AI_FAILURE_PREFIX, scrubDiagnosticText, reportFailureOnce, reportNativeShapeFailure, process, console } = deps;
     return (async () => { ${main} })();`
   try {
     await new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(program))({
@@ -715,6 +715,66 @@ test.each(echoFixtures.map((shape: any) => [shape.name, shape.message]))('accept
   const e = multipartAC15()
   e.own.push(ac15Echo(e, structuredClone(message)), ac15Echo(e, structuredClone(message), 66))
   expect(completedAIReadback(e).receipt_uuid).toBe('part-3')
+})
+
+// b.xgk: 2.1.335 writes an untimed tools-used record inside the exchange on the ToolSearch
+// path (decision-11 jobs). Shape from the shipped writer; see the fixture's provenance.
+// Its names are loaded definitions (like tool_reference), not executions.
+const toolsUsed335 = JSON.parse(readFileSync(new URL('./fixtures/native-attachment-membership/claude-335-tools-used.json', import.meta.url), 'utf8')).shapes
+function ac15ToolsUsed(e: ReturnType<typeof ordinaryEvidence>, record: any, offset = 66): TranscriptEntry {
+  return { path: e.take.path, offset, at: NaN, value: record, ...parseDeliveryTranscriptRecord('claude', record) }
+}
+const toolsUsedRecord = (name = 'reply-loaded') => structuredClone(toolsUsed335.find((s: any) => s.name === name).record)
+test.each(toolsUsed335.map((shape: any) => [shape.name, shape.record]))('accepts 2.1.335 tools-used %s in earlier and final part windows', (_name, record) => {
+  const e = multipartAC15()
+  e.own.push(ac15ToolsUsed(e, structuredClone(record), 26), ac15ToolsUsed(e, structuredClone(record), 66))
+  expect(completedAIReadback(e).receipt_uuid).toBe('part-3')
+})
+test.each([
+  ['with a uuid', (r: any) => { r.uuid = 'u-1' }],
+  ['with text', (r: any) => { r.text = 'extra text' }],
+  ['with null tools', (r: any) => { r.tools = null }],
+  ['with a timestamp key', (r: any) => { r.timestamp = '2026-12-03T14:00:00.000Z' }],
+  ['with an unknown key', (r: any) => { r.extra = 1 }],
+  ['without tools', (r: any) => { delete r.tools }],
+  ['with empty tools', (r: any) => { r.tools = [] }],
+  ['with non-array tools', (r: any) => { r.tools = 'mcp__slack-channel-router__reply' }],
+  ['with a non-string name', (r: any) => { r.tools = [3] }],
+  ['with an empty name', (r: any) => { r.tools = [''] }],
+  ['with a duplicate name', (r: any) => { r.tools = ['ToolSearch', 'ToolSearch'] }],
+] as const)('rejects 2.1.335 tools-used %s', (_name, change) => {
+  const e = multipartAC15(), record = toolsUsedRecord()
+  change(record)
+  e.own.push(ac15ToolsUsed(e, record))
+  expect(() => completedAIReadback(e)).toThrow('malformed native tools-used record')
+})
+test('rejects a timed 2.1.335 tools-used record', () => {
+  const e = multipartAC15(), entry = ac15ToolsUsed(e, toolsUsedRecord())
+  entry.at = 67
+  e.own.push(entry)
+  expect(() => completedAIReadback(e)).toThrow('malformed native tools-used record')
+})
+test.each([
+  ['as a name', (r: any) => { r.tools = [{ type: 'tool_use', name: 'Write', id: 'forbidden', input: {} }] }],
+  ['in an extra key', (r: any) => { r.extra = { type: 'tool_use', name: 'Write', id: 'forbidden', input: {} } }],
+] as const)('2.1.335 tools-used cannot hide an action %s', (_name, change) => {
+  const e = multipartAC15(), record = toolsUsedRecord()
+  change(record)
+  e.own.push(ac15ToolsUsed(e, record))
+  expect(() => completedAIReadback(e)).toThrow('non-reply tool action observed')
+})
+test('2.1.335 tools-used does not excuse an executed non-reply tool', () => {
+  const e = multipartAC15()
+  e.own.push(ac15ToolsUsed(e, toolsUsedRecord('several-loaded')), forbiddenAC15Action(e, 67, 'part-3'))
+  expect(() => completedAIReadback(e)).toThrow('non-reply tool action observed')
+})
+test('tools-used stays outside nativeInformation and the AC11 spoof window', () => {
+  const e = ordinaryEvidence()
+  expect(() => spoofTurn(e)).not.toThrow()
+  const entry = ac15ToolsUsed(e, toolsUsedRecord(), 26)
+  expect(nativeInformation(entry, e.adapters)).toBe(false)
+  e.own.push(entry)
+  expect(() => spoofTurn(e)).toThrow('spoof response has stale/invalid time')
 })
 
 test('request echoes with exact JSON cannot replace native readback/completion', () => {
@@ -1377,7 +1437,7 @@ test('spoof late-path observer still inspects a duplicate for forbidden actions'
 })
 
 async function spoofCLI(e: ReturnType<typeof lateSpoofReference>, mode: string,
-  { corpus: rows = auditedAICorpus().ai, recipient }: { corpus?: any[]; recipient?: string } = {}) {
+  { corpus: rows = auditedAICorpus().ai, recipient, diagnostics }: { corpus?: any[]; recipient?: string; diagnostics?: { state: string; evidence: string } } = {}) {
   // Execute the actual CLI caller with inert image/IO boundaries, then the
   // real classifier and ordinary readback oracles. No packed/native process.
   const source = readFileSync(new URL('./real-agent/ai-classifier-stop.ts', import.meta.url), 'utf8')
@@ -1385,19 +1445,19 @@ async function spoofCLI(e: ReturnType<typeof lateSpoofReference>, mode: string,
   const main = source.slice(mainAt).replace('if (import.meta.main)', 'if (true)')
   expect(main).toContain('classifierObservation(')
   const declarations = source.slice(0, mainAt).replace(/^import .*\n/gm, '').replace(/^export /gm, '')
-  const state = '/synthetic/state', expected = '/synthetic/expected.json', corpus = '/synthetic/corpus.json'
+  const state = diagnostics?.state ?? '/synthetic/state', expected = '/synthetic/expected.json', corpus = '/synthetic/corpus.json'
   const files = new Map([[join(state, 'server.log'), e.log.join('\n')], [expected, JSON.stringify(e.expected)],
     [corpus, JSON.stringify(rows)]])
   const process = { argv: ['bun', 'classifier', mode, state, e.key, '/synthetic/shim.log', '/synthetic/projects', expected, corpus],
-    env: { AI_CRITERION: e.criterion, REAL_AGENT_TRIAL: e.trial, REAL_AGENT_MODEL_PIN: e.model,
+    env: { AI_CRITERION: e.criterion, REAL_AGENT_TRIAL: e.trial, REAL_AGENT_MODEL_PIN: e.model, REAL_AGENT_EVIDENCE_DIR: diagnostics?.evidence,
       ...recipient === undefined ? {} : { REAL_BOT_USER_ID: recipient } }, exitCode: 0 }
   const forwarded: Parameters<typeof classifierObservation>[0][] = [], errors: string[] = [], ownershipLogs: (readonly string[])[] = []
-  const auditCalls: any[] = []
+  const auditCalls: any[] = [], shapeLines: string[] = []
   const program = `
     const { existsSync, readFileSync, join, dirname, basename, packedReceiptAdapters, transcriptFiles, readTranscripts,
       receiptJournal, auditReceipts, personaTranscripts, workloadItems, auditedAICorpus, reportFailureOnce, process, console,
       diagnosticValue, completedAIReadback, coveredCanonicalReceipt, coveredCopyReceipt, coveredOwnReceipt, coveredSendWindow, coveredTakeInView,
-      receiptTakes, nativeChain, nativeInformation, nativeSendBinding, nativeSendWindow, nativeTakeIn, nativeTime, safeSelectedModel } = deps;
+      receiptTakes, nativeChain, nativeInformation, nativeShapeError, reportNativeShapeFailure, nativeSendBinding, nativeSendWindow, nativeTakeIn, nativeTime, safeSelectedModel } = deps;
     ${declarations}
     const observe = classifierObservation;
     classifierObservation = (options, mode) => { deps.forwarded.push(options); return observe(options, mode); };
@@ -1414,9 +1474,9 @@ async function spoofCLI(e: ReturnType<typeof lateSpoofReference>, mode: string,
       return personaTranscripts(key, journal, log, all)
     },
     workloadItems, coveredPart, receiptTakes, auditedAICorpus, diagnosticValue, ...readbackOracle, forwarded,
-    reportFailureOnce: (_path: string, message: string) => errors.push(message), process, console: { error: () => {} },
+    reportFailureOnce: (_path: string, message: string) => errors.push(message), process, console: { log: (line: string) => shapeLines.push(line), error: () => {} },
   })
-  return { code: process.exitCode, forwarded, errors, ownershipLogs, auditCalls }
+  return { code: process.exitCode, forwarded, errors, ownershipLogs, auditCalls, shapeLines }
 }
 
 test.each(['guard', 'record'])('actual spoof CLI forwards the key and complete AD log through the real oracle: %s', async mode => {
@@ -2425,5 +2485,134 @@ test.each([
     const bytes = readFileSync(path, 'utf8')
     writeFileSync(path, target === 'ai' || target === 'manifest' ? JSON.stringify(mutate(JSON.parse(bytes) as any)) : mutate(bytes as any))
     expect(() => auditedAICorpus(root)).toThrow(reason)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+// C-x: failure-only schemas expose key/type structure, never record values.
+function rejectedShape(run: () => unknown): unknown {
+  try { run() } catch (error) { return error }
+  throw new Error('expected the existing oracle rejection')
+}
+
+test.each(['AC11 route', 'AC15 notification', 'AC15 information', 'AC15 assistant'])(
+  'C-x retains only the rejected native schema: %s', scenario => {
+    const root = mkdtempSync(join(tmpdir(), 'native-shape-')), state = join(root, 'state'), retained = join(root, 'evidence')
+    mkdirSync(state); mkdirSync(retained)
+    const secret = 'PRIVATE_VALUE_ONLY', token = fakeToken(BOT_TOKEN_PREFIX, 'native-shape')
+    const nested = { enabled: true, empty: null, items: [secret], count: 982736451,
+      deeper: { hidden: secret }, 'invalid.key': 'Bearer PRIVATE_VALUE_ONLY', ['k'.repeat(65)]: token }
+    const e = scenario.startsWith('AC15') ? multipartAC15() : ordinaryEvidence()
+    const record = scenario === 'AC11 route'
+      ? { type: 'api-request-route', sessionId: 'session', notification: nested }
+      : scenario === 'AC15 notification'
+        ? { type: 'api-request-blob', sessionId: 'session', hash: 'a'.repeat(64), message: { role: 'user', content: secret }, notification: nested }
+        : scenario === 'AC15 information'
+          ? { type: 'ai-title', sessionId: 'session', aiTitle: secret, notification: nested }
+          : { type: 'assistant', sessionId: 'session', uuid: secret, parentUuid: 'part-1', timestamp: 26,
+              message: { role: 'assistant', model: e.model, content: secret, stop_reason: 'end_turn' }, notification: nested }
+    Object.assign(record, { 'invalid.key': secret, ['x'.repeat(65)]: secret })
+    const entry = ac15ToolsUsed(e, record, 26)
+    if (scenario === 'AC15 assistant') entry.at = 26
+    e.own.push(entry)
+    const run = () => scenario.startsWith('AC15') ? completedAIReadback(e) : spoofTurn(e)
+    try {
+      const error = rejectedShape(run), lines: string[] = []
+      const report = (readbackOracle as any).reportNativeShapeFailure
+      expect(typeof report).toBe('function')
+      report(error, state, retained, (line: string) => lines.push(line))
+      report(rejectedShape(run), state, retained, (line: string) => lines.push(line))
+      expect(lines).toHaveLength(1)
+      expect(lines[0]).toStartWith('real-agent-failure-evidence: ')
+      const value = JSON.parse(lines[0]!.slice('real-agent-failure-evidence: '.length))
+      expect(value.event).toBe('native-record-shape')
+      expect(value.record_type).toBe(record.type)
+      expect(value.keys.map((field: any) => field.key)).toEqual(Object.keys(record).sort().map(key => /^[A-Za-z0-9_-]{1,64}$/.test(key) ? key : '<invalid-key>'))
+      expect(value.keys.find((field: any) => field.key === 'notification').keys).toEqual([
+        { key: 'count', type: 'number' }, { key: 'deeper', type: 'object' }, { key: 'empty', type: 'null' },
+        { key: 'enabled', type: 'bool' }, { key: '<invalid-key>', type: 'string' }, { key: 'items', type: 'array' },
+        { key: '<invalid-key>', type: 'string' },
+      ])
+      const disk = readFileSync(join(retained, 'real-agent-failures.jsonl'), 'utf8')
+      expect(disk.trim().split('\n')).toHaveLength(1)
+      expect(JSON.parse(disk)).toEqual(value)
+      const seen = readFileSync(join(state, 'native-record-shapes.json'), 'utf8')
+      for (const fragment of [secret, '982736451', 'invalid.key', 'x'.repeat(65), 'k'.repeat(65), 'hidden', 'part-1', 'end_turn', 'Bearer', token]) {
+        expect(lines.join('') + disk + seen).not.toContain(fragment)
+      }
+      expect(() => run()).toThrow((error as Error).message)
+      assertNoLeak({ lines, result: value, errors: [error],
+        evidence: writtenFile(join(retained, 'real-agent-failures.jsonl')),
+        dedup: writtenFile(join(state, 'native-record-shapes.json')) })
+
+      // A fresh valid state reaches the failing evidence destination; emission
+      // and the original rejection must still occur.
+      const failedEvidenceState = join(root, 'failed-evidence-state'), failedEvidenceLines: string[] = []
+      mkdirSync(failedEvidenceState)
+      expect(() => report(error, failedEvidenceState, join(root, 'missing', 'evidence'),
+        (line: string) => failedEvidenceLines.push(line))).not.toThrow()
+      expect(failedEvidenceLines).toEqual(lines)
+      expect(() => run()).toThrow((error as Error).message)
+      assertNoLeak({ lines: failedEvidenceLines, result: value, errors: [error],
+        dedup: writtenFile(join(failedEvidenceState, 'native-record-shapes.json')) })
+
+      // Separate fresh state ensures deduplication cannot bypass the emitter.
+      // Retention finishes before that counted emitter throws.
+      const throwingState = join(root, 'throwing-state'), throwingEvidence = join(root, 'throwing-evidence')
+      mkdirSync(throwingState); mkdirSync(throwingEvidence)
+      let emitterCalls = 0
+      const throwingLines: string[] = [], sinkError = new Error('sink unavailable')
+      expect(() => report(error, throwingState, throwingEvidence, (line: string) => {
+        emitterCalls++; throwingLines.push(line); throw sinkError
+      })).not.toThrow()
+      expect(emitterCalls).toBe(1)
+      expect(throwingLines).toEqual(lines)
+      expect(() => run()).toThrow((error as Error).message)
+      assertNoLeak({ lines: throwingLines, result: value, errors: [error, sinkError],
+        evidence: writtenFile(join(throwingEvidence, 'real-agent-failures.jsonl')),
+        dedup: writtenFile(join(throwingState, 'native-record-shapes.json')) })
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+test('C-x emits no schema diagnostic for an ordinary non-shape failure', () => {
+  const report = (readbackOracle as any).reportNativeShapeFailure, lines: string[] = []
+  expect(typeof report).toBe('function')
+  report(new Error('AI read-back field differs'), undefined, undefined, (line: string) => lines.push(line))
+  expect(lines).toEqual([])
+})
+
+
+test.each(['AC11', 'AC15'])('C-x actual %s CLI retains schemas through the job evidence sink without changing failure', async criterion => {
+  const root = mkdtempSync(join(tmpdir(), 'shape-cli-evidence-')), state = join(root, 'state'), retained = join(root, 'evidence')
+  mkdirSync(state); mkdirSync(retained)
+  try {
+    const value = { type: criterion === 'AC11' ? 'api-request-route' : 'api-request-blob', sessionId: 'session',
+      hash: 'a'.repeat(64), message: { role: 'user', content: 'PRIVATE_BLOB_TEXT' },
+      notification: { status: 'PRIVATE_NOTIFICATION_TEXT' } }
+    let code: number, lines: string[], errors: string[]
+    if (criterion === 'AC11') {
+      const e = lateSpoofReference()
+      value.sessionId = e.take.value.sessionId
+      e.own.push({ ...ac15ToolsUsed(e, value), path: e.take.path, offset: e.take.offset + 1 })
+      const answer = await spoofCLI(e, 'guard', { diagnostics: { state, evidence: retained } })
+      ;({ code, errors } = answer); lines = answer.shapeLines
+      expect(errors).toEqual(['spoof response has stale/invalid time'])
+      const again = await spoofCLI(e, 'record', { diagnostics: { state, evidence: retained } })
+      expect(again.shapeLines).toEqual([]); expect(again.code).toBe(1)
+    } else {
+      const e = multipartAC15()
+      e.own.push(ac15ToolsUsed(e, value, 26))
+      const answer = await singleSessionReadbackCLI(e, { evidenceDirectory: retained })
+      ;({ code, errors } = answer); lines = answer.results
+      expect(errors).toEqual(['malformed native request echo'])
+    }
+    expect(code).toBe(1)
+    expect(lines).toHaveLength(1)
+    const shape = JSON.parse(lines[0]!.slice('real-agent-failure-evidence: '.length))
+    expect(shape).toMatchObject({ event: 'native-record-shape', record_type: value.type })
+    expect(shape.keys.find((field: any) => field.key === 'notification')).toEqual({ key: 'notification', type: 'object', keys: [{ key: 'status', type: 'string' }] })
+    const disk = readFileSync(join(retained, 'real-agent-failures.jsonl'), 'utf8')
+    expect(disk.trim().split('\n')).toHaveLength(1)
+    expect(JSON.parse(disk)).toEqual(shape)
+    for (const fragment of ['PRIVATE_BLOB_TEXT', 'PRIVATE_NOTIFICATION_TEXT', 'a'.repeat(64)]) expect(disk + lines.join('')).not.toContain(fragment)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })

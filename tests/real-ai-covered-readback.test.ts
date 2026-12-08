@@ -137,7 +137,7 @@ test.each(['dontAsk', 'default', 'missing', 'foreign path'])(
     // image marker and packed adapter loading; no agent or integration script.
     const program = `const { check, existsSync, readFileSync, join, packedReceiptAdapters, transcriptFiles, readTranscripts,
       receiptJournal, auditReceipts, personaTranscripts, completedAIReadback, assertAIPermissionMode, workloadItem,
-      AI_FAILURE_PREFIX, scrubDiagnosticText, reportFailureOnce, process, console } = deps;
+      AI_FAILURE_PREFIX, scrubDiagnosticText, reportFailureOnce, reportNativeShapeFailure, process, console } = deps;
       return (async () => { ${main} })();`
     await new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(program))({
       ...receiptEvidence, ...readbackOracle, readFileSync, join,

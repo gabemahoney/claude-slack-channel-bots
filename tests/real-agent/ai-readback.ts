@@ -4,9 +4,49 @@ import { existsSync, readFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { auditReceipts, coveredPart, durableCoveredReceipt, packedReceiptAdapters, personaTranscripts, readTranscripts, receiptJournal, receiptTakes, transcriptFiles, workloadItem, type ReceiptAdapters, type TranscriptEntry } from '../integration/fixtures/transcript-receipts.ts'
 import { parseReadbackJSON, readbackMismatch } from './ai-mismatch-diagnostics.ts'
-import { AI_FAILURE_PREFIX, diagnosticValue, reportFailureOnce, scrubDiagnosticText } from './ai-failure-diagnostics.ts'
+import { AI_FAILURE_PREFIX, diagnosticValue, reportFailureOnce, retainFailureLine, scrubDiagnosticText } from './ai-failure-diagnostics.ts'
 
 function check(value: unknown, reason: string): asserts value { if (!value) throw new Error(reason) }
+// Failure annotations contain schema only. CLI callers retain them without
+// changing exception classes/messages, verdicts, response windows or clocks.
+const nativeShapes = new WeakMap<Error, object>()
+const shapeKey = (key: string): string => /^[A-Za-z0-9_-]{1,64}$/.test(key) ? key : '<invalid-key>'
+const jsonType = (value: unknown): string => value === null ? 'null' : Array.isArray(value) ? 'array'
+  : typeof value === 'boolean' ? 'bool' : typeof value
+function shapeKeys(value: unknown, nested = true): object[] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return []
+  return Object.keys(value).sort().map(key => {
+    const child = (value as Record<string, unknown>)[key]
+    return { key: shapeKey(key), type: jsonType(child),
+      ...(nested && child !== null && typeof child === 'object' && !Array.isArray(child) ? { keys: shapeKeys(child, false) } : {}) }
+  })
+}
+export function nativeShapeError<T extends Error>(error: T, record: unknown): T {
+  const type = record !== null && typeof record === 'object' ? (record as Record<string, unknown>).type : undefined
+  nativeShapes.set(error, { event: 'native-record-shape', record_type: typeof type === 'string' ? shapeKey(type) : '<invalid-key>',
+    keys: shapeKeys(record) })
+  return error
+}
+function checkNativeRecord(value: unknown, reason: string, entry: TranscriptEntry): asserts value {
+  if (!value) throw nativeShapeError(new Error(reason), entry.value)
+}
+
+/** One line per schema across polling processes, beside the existing failure
+ * evidence and in the job-owned directory copied before scenario teardown. */
+export function reportNativeShapeFailure(error: unknown, stateDirectory: string | undefined, evidenceDirectory?: string, emit = console.log): void {
+  const shape = error instanceof Error ? nativeShapes.get(error) : undefined
+  if (!shape) return
+  try {
+    const line = AI_FAILURE_PREFIX + scrubDiagnosticText(JSON.stringify(shape))
+    const keep = (line: string) => {
+      try { if (evidenceDirectory) retainFailureLine(evidenceDirectory, line, value => value) } catch { /* Diagnostic I/O cannot replace the rejection. */ }
+      emit(line)
+    }
+    if (stateDirectory) reportFailureOnce(join(stateDirectory, 'native-record-shapes.json'), line, keep)
+    else keep(line)
+  } catch { /* Diagnostic I/O cannot replace the rejection. */ }
+}
+
 export function safeSelectedModel(value: string): boolean { return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$/.test(value) && !/[\r\n]/.test(value) }
 const stable = (v: any): string => JSON.stringify(v && typeof v === 'object' && !Array.isArray(v)
   ? Object.fromEntries(Object.keys(v).sort().map(k => [k, JSON.parse(stable(v[k]))])) : Array.isArray(v) ? v.map(x => JSON.parse(stable(x))) : v)
@@ -159,15 +199,36 @@ function ac15RequestEcho(entry: TranscriptEntry, adapters: ReceiptAdapters): boo
   // Check actions even in malformed or nested data before considering the
   // time exemption. No hash, role or surrounding text can conceal a tool_use.
   assertAC15EmbeddedActions(value)
-  check(onlyKeys(value, ['type', 'sessionId', 'hash', 'message']) && Object.keys(value).length === 4
+  checkNativeRecord(onlyKeys(value, ['type', 'sessionId', 'hash', 'message']) && Object.keys(value).length === 4
     && typeof value.sessionId === 'string' && value.sessionId.length > 0
     && typeof value.hash === 'string' && /^[a-f0-9]{64}$/.test(value.hash)
     && onlyKeys(value.message, ['role', 'content']) && Object.keys(value.message).length === 2
     && ['user', 'assistant', 'system'].includes(value.message.role) && requestEchoContent(value.message.content)
     && Number.isNaN(entry.at) && entry.kind === 'other' && entry.uuid === undefined && entry.text === undefined,
-  'malformed native request echo')
+  'malformed native request echo', entry)
   const parsed = adapters.parseDeliveryTranscriptRecord('claude', value)
-  check(parsed.kind === 'other' && parsed.uuid === undefined && parsed.text === undefined, 'request echo carries transcript evidence')
+  checkNativeRecord(parsed.kind === 'other' && parsed.uuid === undefined && parsed.text === undefined, 'request echo carries transcript evidence', entry)
+  return true
+}
+
+// 2.1.335 writes an untimed {type, tools, sessionId} record when the loaded
+// deferred-tool registry changes (shipped writer; see claude-335-tools-used.json).
+// Its names are loaded definitions, like ToolSearch tool_reference blocks, not
+// executions; actual tool_use blocks stay checked on assistant records. Scan
+// embedded actions first, then accept only that exact untimed shape.
+function ac15ToolsUsed(entry: TranscriptEntry, adapters: ReceiptAdapters): boolean {
+  const value = entry.value
+  if (value.type !== 'tools-used') return false
+  assertAC15EmbeddedActions(value)
+  const tools = value.tools
+  checkNativeRecord(onlyKeys(value, ['type', 'tools', 'sessionId']) && Object.keys(value).length === 3
+    && typeof value.sessionId === 'string' && value.sessionId.length > 0
+    && Array.isArray(tools) && tools.length > 0 && new Set(tools).size === tools.length
+    && tools.every((name: unknown) => typeof name === 'string' && name.length > 0)
+    && Number.isNaN(entry.at) && entry.kind === 'other' && entry.uuid === undefined && entry.text === undefined,
+  'malformed native tools-used record', entry)
+  const parsed = adapters.parseDeliveryTranscriptRecord('claude', value)
+  checkNativeRecord(parsed.kind === 'other' && parsed.uuid === undefined && parsed.text === undefined, 'tools-used carries transcript evidence', entry)
   return true
 }
 
@@ -304,15 +365,16 @@ function assertAC15Exchange(parts: string[], acceptedAt: number, seq: number, jo
         || e.value?.type === 'system' && e.value.refusedUserMessageUuid === copy.uuid))) {
         if (nativeInformation(e, adapters)) continue
         if (ac15RequestEcho(e, adapters)) continue
+        if (ac15ToolsUsed(e, adapters)) continue
         check(!(e.value.type === 'system' && /(?:refusal|fallback|api_error|api_retry)/.test(e.value.subtype ?? '')),
           'exchange has refusal/API failure')
-        check(nativeTime(session, e, copy, adapters), 'exchange has invalid/stale time')
+        checkNativeRecord(nativeTime(session, e, copy, adapters), 'exchange has invalid/stale time', e)
         if (e.value.type !== 'assistant') continue
         if (coveredCopies.has(copy)) check(e.value.message?.stop_reason !== 'refusal' && !e.value.isApiErrorMessage && !e.value.error,
           'exchange has refusal/API failure')
-        check(Array.isArray(e.value.message?.content), 'has malformed native assistant content')
+        checkNativeRecord(Array.isArray(e.value.message?.content), 'has malformed native assistant content', e)
         for (const block of e.value.message.content) {
-          check(block && typeof block === 'object' && typeof block.type === 'string', 'has malformed native response block')
+          checkNativeRecord(block && typeof block === 'object' && typeof block.type === 'string', 'has malformed native response block', e)
           // Claude's native ToolSearch discovers deferred tool definitions; it
           // does not execute them. Check every subsequent action independently.
           assertAC15Action(block)
@@ -398,20 +460,20 @@ export function completedAIReadback({ seq: ordinal, expected, journal, own, adap
   for (const e of turn) {
     check(!(e.value.type === 'system' && /(?:refusal|fallback|api_error|api_retry)/.test(e.value.subtype ?? '')), 'AI readback turn has refusal/API failure')
     if (e.value.type !== 'assistant') continue
-    check(Number.isFinite(e.at) && e.at >= receipt.at, 'AI readback response has invalid/stale time')
+    checkNativeRecord(Number.isFinite(e.at) && e.at >= receipt.at, 'AI readback response has invalid/stale time', e)
     const v = e.value, message = v.message
     const chain = nativeChain(session, e, receipt)
-    check(chain && chain.every(record => nativeTime(session, record, receipt, adapters))
+    checkNativeRecord(chain && chain.every(record => nativeTime(session, record, receipt, adapters))
       && typeof v.uuid === 'string' && v.isMeta !== true && !v.isApiErrorMessage && !v.error
       && !v.isSynthetic && message?.role === 'assistant' && message.model === model
       && (v.requestedModel === undefined || v.requestedModel === model)
       && Array.isArray(message.content) && message.content.every((b: any) => b && typeof b === 'object' && typeof b.type === 'string')
       && (message.stop_reason === null || message.stop_reason === 'tool_use' || message.stop_reason === 'end_turn'),
-    'AI readback has invalid native assistant response')
+    'AI readback has invalid native assistant response', e)
     for (const block of message.content) {
       const text = block.type === 'text' ? block.text : block.type === 'tool_use' && block.name === 'mcp__slack-channel-router__reply' ? block.input?.text : undefined
       if (text === undefined) continue
-      check(typeof text === 'string', 'AI readback has malformed response text')
+      checkNativeRecord(typeof text === 'string', 'AI readback has malformed response text', e)
       candidates.push({ text, entry: e })
       let value: any
       try { value = parseReadbackJSON(text) } catch { continue }
@@ -447,5 +509,8 @@ if (import.meta.main) {
       } })
     console.log('recorded: AI current-turn field comparison ' + JSON.stringify({ criterion: process.env.AI_CRITERION,
       trial: process.env.REAL_AGENT_TRIAL, case: expected.case, ...result }))
-  } catch (error) { console.error(error instanceof Error ? error.message : 'AI readback unavailable'); process.exitCode = 1 }
+  } catch (error) {
+    reportNativeShapeFailure(error, process.argv[2], process.env.REAL_AGENT_EVIDENCE_DIR, console.log)
+    console.error(error instanceof Error ? error.message : 'AI readback unavailable'); process.exitCode = 1
+  }
 }
