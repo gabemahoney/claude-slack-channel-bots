@@ -3087,7 +3087,7 @@ describe('b.r6d covered factory custody', () => {
     expect('launch_started_at' in h.row).toBe(false)
     expect(await h.step()).toBe('waiting')
     expect(h.calls.sendKeysCalls).toHaveLength(1)
-    expect(h.calls.sendKeysCalls[0]).toMatchObject({ instance_id: h.row.instance_id, send_mode: 'wait_turn' })
+    expect(h.calls.sendKeysCalls[0]).toMatchObject({ instance_id: h.row.instance_id, send_mode: 'steer_turn' })
     expect(h.intent()).toBeDefined()
     expect('launch_token' in h.intent()).toBe(false)
   })
@@ -3108,7 +3108,7 @@ describe('b.r6d covered factory custody', () => {
     expect(await h.step()).toBe('waiting')
     const intent = h.intent()
     expect(h.calls.sendKeysCalls).toEqual([{ instance_id: h.row.instance_id, text: h.queue.item('alpha', h.seq)!.fixed!.parts[0],
-      send_mode: 'wait_turn', confirmed_delivery: true, caller_uuid: h.queue.callerUuid!(), delivery_request_id: intent.delivery_request_id }])
+      send_mode: 'steer_turn', confirmed_delivery: true, caller_uuid: h.queue.callerUuid!(), delivery_request_id: intent.delivery_request_id }])
     expect(intent.delivery_request_id).toBe('cscb/alpha/' + h.queue.item('alpha', h.seq)!.accepted.item_id + '/1')
     expect(h.calls.readPaneCalls).toEqual([])
     expect(h.completions).toBe(0)
@@ -3450,8 +3450,8 @@ describe('b.r6d regression: production engine path selection', () => {
     await h.accept('original bytes')
     await h.tick()
     if (coverage === 'covered') {
-      expect(calls.sendKeysCalls[0]).toMatchObject({ send_mode: 'wait_turn', confirmed_delivery: true })
-      expect(calls.sendKeysCalls).toEqual([{ instance_id: row.instance_id, text: 'original bytes', send_mode: 'wait_turn', confirmed_delivery: true,
+      expect(calls.sendKeysCalls[0]).toMatchObject({ send_mode: 'steer_turn', confirmed_delivery: true })
+      expect(calls.sendKeysCalls).toEqual([{ instance_id: row.instance_id, text: 'original bytes', send_mode: 'steer_turn', confirmed_delivery: true,
         caller_uuid: h.queue.callerUuid!(), delivery_request_id: 'cscb/alpha/' + h.queue.item('alpha', 1)!.accepted.item_id + '/1' }])
       expect(h.records().some(r => r.kind === 'submitted')).toBe(true)
       expect(h.queue.openCount('alpha')).toBe(1)
@@ -3886,7 +3886,7 @@ describe('b.r6d regression: covered production engine outcomes', () => {
     expect(h.queue.item('alpha', item.accepted.seq)!.fixed).toBeDefined()
     expect(calls.sendKeysCalls).toHaveLength(1)
     expect(sendAt).toEqual([delay])
-    expect(calls.sendKeysCalls[0]).toMatchObject({ send_mode: 'wait_turn', confirmed_delivery: true })
+    expect(calls.sendKeysCalls[0]).toMatchObject({ send_mode: 'steer_turn', confirmed_delivery: true })
     expect(calls.sendKeysCalls[0]).not.toHaveProperty('no_enter')
     expect(calls.sendKeysCalls[0]).not.toHaveProperty('key')
     expect(h.errors).toEqual([])
@@ -3991,7 +3991,7 @@ describe('b.r6d regression: covered production engine outcomes', () => {
     await h.until(() => h.queue.openCount('alpha') === 0)
     expect(calls.getDeliveryCalls).toEqual([{ caller_uuid: intent.caller_uuid, delivery_request_id: intent.delivery_request_id }])
     expect(acceptedInAd).toEqual(['faulted head', 'FIFO successor'])
-    expect(calls.sendKeysCalls.every(p => p.send_mode === 'wait_turn' && !p.key && !p.no_enter)).toBe(true)
+    expect(calls.sendKeysCalls.every(p => p.send_mode === 'steer_turn' && !p.key && !p.no_enter)).toBe(true)
     expect(h.records().filter(r => r.kind === 'delivered').map(r => r.seq)).toEqual([1, 2])
     expect(h.records().filter(r => r.kind === 'sent')).toEqual([])
   })
@@ -4014,7 +4014,7 @@ describe('b.r6d regression: covered production engine outcomes', () => {
     }
   })
 
-  test.each([
+  test.each(([
     ['held', false, 'route_unavailable', false],
     ['queued', false, 'awaiting_proof', false],
     ['sent_unconfirmed', false, 'awaiting_proof', false],
@@ -4027,14 +4027,14 @@ describe('b.r6d regression: covered production engine outcomes', () => {
     ['sent_unconfirmed', true, 'confirmation_off', false],
     ['not_started', true, 'record_deleted', false],
     ['not_started', true, 'conversation_replaced', false],
-  ] as const)('%s Final=%s reason=%s completes=%s via covered transport only', async (klass, final, reason, complete) => {
+  ] as const).flatMap(row => (['next_step', 'after_turn'] as const).map(timing => [...row, timing] as const)))('%s Final=%s reason=%s completes=%s timing=%s via covered transport only', async (klass, final, reason, complete, timing) => {
     const calls = makeStubCallLog(), notices: string[] = []
     const client = makeStubClient({ ...calls, sendKeysResult: cannedBusyResult({ class: klass, final, reason, wait: final ? null : { reason, since: '2026-11-13T00:00:00Z' } }) })
-    const h = await harness({ clientFor: async () => client, onCoveredBlocked: (_key, reason) => notices.push(reason) })
+    const h = await harness({ clientFor: async () => client, busySendTiming: () => timing, onCoveredBlocked: (_key, reason) => notices.push(reason) })
     client.get = async () => ({ ...h.p().row, busy_send: 'covered' })
     await h.accept(); await h.tick()
     expect(calls.sendKeysCalls).toHaveLength(1)
-    expect(calls.sendKeysCalls[0]).toMatchObject({ send_mode: 'wait_turn', confirmed_delivery: true })
+    expect(calls.sendKeysCalls[0]).toMatchObject({ send_mode: timing === 'after_turn' ? 'wait_turn' : 'steer_turn', confirmed_delivery: true })
     expect(calls.sendKeysCalls[0]).not.toHaveProperty('no_enter')
     expect(calls.sendKeysCalls[0]).not.toHaveProperty('key')
     expect(h.queue.openCount('alpha')).toBe(complete ? 0 : 1)
@@ -4049,7 +4049,7 @@ describe('b.r6d regression: covered production engine outcomes', () => {
     const h = await harness({ clientFor: async () => client })
     client.get = async () => ({ ...h.p().row, busy_send: 'covered' })
     await h.accept('two parts', 'alpha', ['first', 'second']); await h.tick()
-    expect(calls.sendKeysCalls[0]).toMatchObject({ text: 'first', send_mode: 'wait_turn' })
+    expect(calls.sendKeysCalls[0]).toMatchObject({ text: 'first', send_mode: 'steer_turn' })
     expect(h.events.filter(e => e.type === 'delivered')).toHaveLength(1)
     expect(h.events.filter(e => e.type === 'item-delivered')).toEqual([])
     await h.advance(DELIVERY_ROW_POLL_MS)

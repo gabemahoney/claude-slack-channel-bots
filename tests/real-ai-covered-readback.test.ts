@@ -62,7 +62,7 @@ function coveredReadback() {
     writeFileSync(join(root, 'server.log'), log.join('\n') + '\n')
     writeFileSync(path, rows.map(r => JSON.stringify(r)).join('\n') + '\n')
     const quote = (value: string) => "$'" + value.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\n') + "'"
-    writeFileSync(shimLog, `call\t${submitted / 1000}\t1\t0\t0\tsend-keys --instance-id cscb_${key} --text ${quote(text)} --send-mode wait_turn --caller-uuid caller --delivery-request-id ${request}\n`)
+    writeFileSync(shimLog, `call\t${submitted / 1000}\t1\t0\t0\tsend-keys --instance-id cscb_${key} --text ${quote(text)} --send-mode steer_turn --caller-uuid caller --delivery-request-id ${request}\n`)
     return personaTranscripts(key, journal, log, readTranscripts([path], adapters))
   }
   const evidence = () => ({ seq: 1, expected, journal, own: save(), adapters, model, key, log, requireDontAsk: true })

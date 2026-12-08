@@ -2778,3 +2778,20 @@ describe('buildChangePlan calculates current and reviewed channel projections', 
     render(plan)
   })
 })
+
+
+describe('busy_send_timing preview', () => {
+  test.each(['after_turn', 'next_step'] as const)('%s takes effect only at next Launch and keeps the Conversation', timing => {
+    const before = applied(), after = parse(baseInput())
+    before.personas[1]!.busy_send_timing = timing === 'after_turn' ? 'next_step' : 'after_turn'
+    after.personas[1]!.busy_send_timing = timing
+    const plan = buildChangePlan(before, valid(after), facts())
+    expect(plan.valid).toBe(true)
+    expect(render(plan)).toContain('persona "bravo" (key=bravo): busy_send_timing changed: takes effect at its next Launch (fresh start or resume); the running session keeps its current Busy Send timing until then; its Conversation is kept.')
+  })
+  test('explicit next_step is equivalent to the absent default', () => {
+    const before = applied(), after = parse(baseInput())
+    after.personas[1]!.busy_send_timing = 'next_step'
+    expect(buildChangePlan(before, valid(after), facts())).toMatchObject({ noEffectiveChange: true })
+  })
+})

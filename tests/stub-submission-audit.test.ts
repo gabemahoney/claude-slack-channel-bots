@@ -199,7 +199,7 @@ test('F2 covered ordinary history completes before a new manual worker without a
 
 // D1: a real covered producer can acquire Held custody before Stop. That is
 // distinct from handing the successor to the worker before the predecessor.
-async function heldProducer() {
+async function heldProducer(timing: 'next_step' | 'after_turn' = 'next_step') {
   const row: any = { busy_send: 'covered', instance_id: 'cscb_probe', session_id: 'same-session', state: 'working' }
   const rows: any[] = Array.from({ length: 7 }, (_, i) => ({ kind: 'accepted', seq: i + 1,
     item_id: `item-${i + 1}`, ts: `${i + 1}.000001`, text: `part-${i + 1}`, received_at: 900 }))
@@ -222,9 +222,9 @@ async function heldProducer() {
     return durable
   } }
   const adapter = createCoveredDelivery({ queue: { callerUuid: () => 'caller', async append(_key: string, r: any) { rows.push(r); item.records.push(r) } } as any, now: () => 1500, log() {} })
-  expect(await adapter.step({ key: 'probe', row, item, part: 1, readRow: async () => row, ready: () => true,
+  expect(await adapter.step({ busySendTiming: timing, key: 'probe', row, item, part: 1, readRow: async () => row, ready: () => true,
     client: async () => client, call: async (_verb, run) => run(client), delivered() { throw Error('unexpected delivery') } })).toBe('waiting')
-  expect(calls.map(c => c.send_mode)).toEqual(['wait_turn'])
+  expect(calls.map(c => c.send_mode)).toEqual([timing === 'after_turn' ? 'wait_turn' : 'steer_turn'])
   const intent = item.records[0]
   const results = await observeHeldResults(client, [intent], () => 1600)
   const check = (mode = 'held') => coveredScenarioAssertion(mode, row, rows, hooks,
@@ -232,8 +232,8 @@ async function heldProducer() {
   return { row, rows, hooks, intent, results, check }
 }
 
-test('D1 real producer: exact durable Held successor custody passes the seven-original held proof', async () => {
-  const f = await heldProducer()
+test.each(['next_step', 'after_turn'] as const)('D1 real producer: %s exact durable Held successor custody passes the seven-original held proof', async timing => {
+  const f = await heldProducer(timing)
   expect(f.check()).toBe(true)
   expect(f.hooks).toHaveLength(1)
   expect(f.rows.filter(r => r.seq === 2 && r.kind === 'delivered')).toHaveLength(0)

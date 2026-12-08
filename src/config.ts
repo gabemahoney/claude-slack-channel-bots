@@ -221,6 +221,10 @@ export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 /** Allowed persona `agent_delivery` declarations. */
 export const AGENT_DELIVERY_VALUES = ['typed', 'busy_send'] as const
 
+export const BUSY_SEND_TIMING_VALUES = ['next_step', 'after_turn'] as const
+export type BusySendTiming = (typeof BUSY_SEND_TIMING_VALUES)[number]
+export const BUSY_SEND_TIMING_REQUIRES_BUSY_SEND = 'busy_send_timing is valid only when agent_delivery is "busy_send".'
+
 /** The invalid-setting reason, derived only from the allowed values and never from rejected input. */
 export function buildAgentDeliveryInvalidReason(): string {
   return `agent_delivery is invalid. Allowed values are: ${AGENT_DELIVERY_VALUES.join(', ')}.`
@@ -292,6 +296,7 @@ export const PERSONA_ENTRY_KEYS: readonly (keyof PersonaInput)[] = [
   'effort',
   'reaction_notices',
   'agent_delivery',
+  'busy_send_timing',
 ]
 
 /** Keys allowed in a persona's `dm` object. */
@@ -548,6 +553,8 @@ export interface PersonaInput {
   reaction_notices?: boolean
   /** Required Agent Delivery; never defaulted or inherited. */
   agent_delivery: AgentDelivery
+  /** Busy Send only; absent means next_step. Never inherited. */
+  busy_send_timing?: BusySendTiming
 }
 
 /** The persona configuration file as parsed from disk. */
@@ -605,6 +612,8 @@ export interface PersonaFields {
   effort?: EffortLevel
   /** The persona's own `reaction_notices`, `true` when unset. Never inherited. */
   reaction_notices: boolean
+  /** Busy Send only; absent means next_step, including older records. */
+  busy_send_timing?: BusySendTiming
 }
 
 export interface Persona extends PersonaFields {
@@ -1462,6 +1471,11 @@ function parsePersonaEntry(
   }
   const effort = raw['effort']
   if (effort !== undefined) checkAllowedValue(effort, 'effort', EFFORT_LEVELS, style)
+  const busySendTiming = raw['busy_send_timing']
+  if (Object.hasOwn(raw, 'busy_send_timing')) {
+    checkAllowedValue(busySendTiming, 'busy_send_timing', BUSY_SEND_TIMING_VALUES, style)
+    if (raw['agent_delivery'] !== 'busy_send') throw ruleError(style, BUSY_SEND_TIMING_REQUIRES_BUSY_SEND)
+  }
   const ownReactionNotices = raw['reaction_notices']
   if (ownReactionNotices !== undefined) checkBoolean(ownReactionNotices, 'reaction_notices', style)
   const channels = parseChannels((raw['channels'] as Record<string, unknown>[] | undefined) ?? [], style)
@@ -1484,6 +1498,7 @@ function parsePersonaEntry(
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort: effort as EffortLevel } : {}),
     reaction_notices: (ownReactionNotices as boolean | undefined) ?? true,
+    ...(busySendTiming !== undefined ? { busy_send_timing: busySendTiming as BusySendTiming } : {}),
   }
   const reason = personaRefusalReason(raw)
   if (reason !== undefined) {

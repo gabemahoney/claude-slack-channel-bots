@@ -499,6 +499,7 @@ const CREDENTIALS_HELPER = 'tests/test-helpers/credentials.ts'
  * SCREAMING_CASE constant from one of them makes a suite touching.
  */
 const SOURCE_SURFACES: [RegExp, string][] = [
+  [/^src\/busy-send-timing\.ts$/, 'selected launch timing persistence; fixed diagnostics, no credentials'],
   [/^scripts\/sched-lanes\/(?:collab1(?:-part|-remote)?|context|plan|scheduler|sched-lanes|integrity|verdict)\.ts$/, 'scheduler and collab1 credential/config inputs, transport diagnostics and retained evidence/report outputs'],
   [/^src\/channel-membership(?:-scan|-readiness|-evidence)?\.ts$/, 'authenticated installation and durable membership evidence, API diagnostics and operator records'],
   [/^src\/codex-config-keys\.ts$/, 'the names-only Codex config scanner and authorized top-level host model reader'],

@@ -46,7 +46,7 @@ try {
     await client.spawn({ instance_id, cwd: root, agent: 'claude', delivery: 'typed', reuse_finished: true })
     const params = { instance_id, text: i ? 'later covered variant ' + i : text,
       caller_uuid: 'ee2055fe-d837-43bb-9b00-afcf8c78cf86', delivery_request_id: 'reconnect-proof-' + i,
-      send_mode: 'wait_turn', confirmed_delivery: true }
+      send_mode: 'steer_turn', confirmed_delivery: true }
     await client.sendKeys(params)
   }
   console.log('RECORDED::' + JSON.stringify({ text, storePath: options.storePath, createIfMissing: options.createIfMissing,

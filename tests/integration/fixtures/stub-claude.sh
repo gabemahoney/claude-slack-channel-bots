@@ -19,9 +19,9 @@
 # `receipt-only` writes the record and leaves the turn open (no Stop) until a
 # later `stop` fires Stop. While a turn is open no new message may be typed,
 # and `stop` without an open turn is refused (the stub exits 1).
-# FileChanged settings enable covered wait_turn transport: wake-file take-in,
+# FileChanged settings enable covered idle transport for either send mode: wake-file take-in,
 # exact Message receipts, wrapped UserPromptSubmit sightings and Stop. This
-# does not model the real composer or PostToolBatch steer (CSCB uses wait_turn).
+# does not model the real composer or PostToolBatch steer; native timing needs a real model.
 # Launch argv are recorded under flock, shell-quoted in stub-claude-launch-args
 # and as one JSON object per launch (cwd, instance_id, argv elements whole) in
 # stub-claude-launches.jsonl; --version only prints its pinned line.

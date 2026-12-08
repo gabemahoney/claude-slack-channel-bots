@@ -1,3 +1,4 @@
+import { combineBusyTimingReports } from './real-agent/busy-timing-reports.ts'
 import { expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -288,4 +289,33 @@ test.each([true, false])('TR27-1 covered candidate order (foreign first=%s)', fo
   else value.own.push(foreign)
   if (foreignFirst) expect(() => prove(value)).toThrow('busy take-in has no same-session timestamp/identity')
   else expect(prove(value)).toMatchObject({ turn: 'next', taken_in_at: wake.at })
+})
+
+
+test.each(['next_step', 'after_turn'] as const)('%s timing proof rejects receipt on the wrong side of turn end', timing => {
+  const value = coveredSnapshot(timing === 'next_step' ? 'same' : 'next')
+  value.selected.busy_send_timing = timing
+  if (timing === 'next_step') value.own.push(record(35, 475, { type: 'assistant', message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', name: 'Bash', id: 'next-sleep', input: { command: 'sleep 20' } }] } }))
+  expect(prove(value).turn).toBe(timing === 'next_step' ? 'same' : 'next')
+  value.selected.busy_send_timing = timing === 'next_step' ? 'after_turn' : 'next_step'
+  expect(() => prove(value)).toThrow(timing === 'next_step' ? 'after_turn message arrived inside' : 'next_step message arrived after')
+})
+test('next_step requires the very next tool step, not a later in-turn boundary', () => {
+  const value = coveredSnapshot('same')
+  value.selected.busy_send_timing = 'next_step'
+  expect(() => prove(value)).toThrow('missed the next step')
+  value.own.push(record(25, 425, { type: 'assistant', message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', name: 'Bash', id: 'next-tool', input: {} }] } }))
+  expect(() => prove(value)).toThrow('missed the next step')
+})
+
+
+test('two native timing legs retain their own accounting and emit one summed scheduler report', () => {
+  const log = (input: number) => `recorded: observed native leg\nduplicates: 0\ntokens: ${JSON.stringify({ input, output: 1, cache_read: 2, cache_creation: 3 })}\n`
+  const legs = [{ timing: 'next_step', log: log(4) }, { timing: 'after_turn', log: log(6) }]
+  expect(combineBusyTimingReports(legs)).toMatchObject({ duplicates: 0, tokens: { input: 10, output: 2, cache_read: 4, cache_creation: 6 } })
+  expect(combineBusyTimingReports(legs).lines.filter(l => /^(duplicates:|tokens:)/.test(l))).toEqual([])
+  for (const bad of ['', log(6) + log(6), log(6).replace('"output":1', '"output":-1')]) {
+    expect(() => combineBusyTimingReports([legs[0]!, { timing: 'after_turn', log: bad }])).toThrow()
+  }
+  expect(() => combineBusyTimingReports([legs[0]!])).toThrow('missing busy timing leg')
 })

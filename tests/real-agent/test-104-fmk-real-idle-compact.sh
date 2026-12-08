@@ -14,7 +14,7 @@ CONTRACT_COVERAGE="$(real_busy_send "${REAL_KEY}")" || exit 1
 case "${CONTRACT_COVERAGE}" in
     covered)
         FAULT_MARK="$(ad_shim_mark)"
-        real_fault send-keys send_mode=wait_turn unknown-typed 1
+        real_fault send-keys send_mode=steer_turn unknown-typed 1
         ;;
     not_covered)
 real_fault send-keys no_enter unknown-untyped 1

@@ -1,3 +1,4 @@
+import { createBusySendTimingStore, launchedBusySendTiming, setBusySendTimingStore } from '../src/busy-send-timing.ts'
 import { errCantSend, errDeliveryMissing, errDeliveryUnsupported } from './test-helpers/agent-director-stub.ts'
 import { sentinelInMessage } from './test-helpers/credentials.ts'
 import { refusedPersona } from './test-helpers/persona-config.ts'
@@ -34,7 +35,7 @@ describe('Agent Delivery switches preserve queued custody', () => {
     let engine: Awaited<ReturnType<typeof makeEngineHarness>> | undefined
     return {
       h, key, persona, scope, adapter,
-      async start(row: ReturnType<typeof personaRow>, options: Pick<NonNullable<Parameters<typeof makeEngineHarness>[0]>, 'queueFs' | 'onEvent'> = {}) {
+      async start(row: ReturnType<typeof personaRow>, options: Pick<NonNullable<Parameters<typeof makeEngineHarness>[0]>, 'queueFs' | 'onEvent' | 'busySendTiming'> = {}) {
         engine = await makeEngineHarness({ keys: [key], clock: h.clock, ...options,
           clientFor: async () => h.stub.client, onRow: applyDeliveryOwnRowRead,
           reconnect: (k, client, beforeCall) => scope.run(k, client as unknown as Client, beforeCall, async () => { await adapter(k) }),
@@ -59,9 +60,12 @@ describe('Agent Delivery switches preserve queued custody', () => {
     }
   }
 
-  test.each(['safe Final', 'unknown'] as const)('Busy Send to Typed keeps the Conversation and reconciles %s before pending text', async outcome => {
+  test.each((['safe Final', 'unknown'] as const).flatMap(outcome => [false, true].map(timingIoFailure => ({ outcome, timingIoFailure }))))('Busy Send to Typed reconciles $outcome with timing I/O failure=$timingIoFailure before pending text', async ({ outcome, timingIoFailure }) => {
     const composition = makeSwitchComposition('busy_send')
     const { h, key, persona, scope, adapter } = composition
+    let timingBroken = false
+    const timingStore = createBusySendTimingStore({ read: () => undefined, write() { if (timingBroken) throw Error('inert timing record write failure') } })
+    setBusySendTimingStore(timingStore)
     let row = personaRow(h, key, { busy_send: 'covered', session_id: 'delivery-switch-conversation' })
     let session = registerSession(persona.working_directory, key, makeTransport('before-switch'), makeSessionServer([]))
     let engine: Awaited<ReturnType<typeof makeEngineHarness>> | undefined
@@ -108,7 +112,7 @@ describe('Agent Delivery switches preserve queued custody', () => {
       },
     })
     try {
-      ;({ engine, row } = await composition.start(row, { queueFs: refusal.io.fs }))
+      ;({ engine, row } = await composition.start(row, { queueFs: refusal.io.fs, busySendTiming: launchedBusySendTiming }))
       const head = await engine.accept('multipart original', key, ['receipted part', 'pending part\n🙂'])
       await engine.accept('queued successor', key)
       await engine.tick(key)
@@ -119,6 +123,7 @@ describe('Agent Delivery switches preserve queued custody', () => {
       expect(engine.records(key).filter(r => r.kind === 'submitted').map(r => [r.seq, r.part])).toEqual([[1, 1], [1, 2]])
       expect(engine.queue.openCount(key)).toBe(2)
       const conversation = row.session_id
+      if (timingIoFailure) { timingBroken = true; timingStore.begin(key, 'after_turn') }
       persona.agent_delivery = 'typed'
       expect(row.busy_send).toBe('covered')
       session.connected = false; engine.p(key).connected = false
@@ -165,11 +170,12 @@ describe('Agent Delivery switches preserve queued custody', () => {
       expect(engine.errors).toEqual(outcome === 'unknown' ? [new Error('lookup-unknown: outcome unknown; automatic resend forbidden')] : [])
     } finally {
       refusal.gate.release()
+      setBusySendTimingStore(undefined)
       await composition.cleanup()
     }
   })
 
-  test.each(['unsent', 'ambiguous sent'] as const)('Typed to Busy Send resumes the Conversation with an %s head', async pending => {
+  test.each((['unsent', 'ambiguous sent'] as const).flatMap(pending => (['next_step', 'after_turn'] as const).map(timing => ({ pending, timing }))))('Typed to Busy Send resumes the Conversation with an $pending head, $timing', async ({ pending, timing }) => {
     const composition = makeSwitchComposition('typed')
     const { h, key, persona } = composition
     let row = personaRow(h, key, { busy_send: 'not_covered', session_id: 'typed-switch-conversation' })
@@ -193,13 +199,14 @@ describe('Agent Delivery switches preserve queued custody', () => {
           return engine!.client(key).sendKeys(params)
         }
         expect(switched).toBe(true)
-        expect(params).toMatchObject({ send_mode: 'wait_turn', confirmed_delivery: true })
+        expect(params).toMatchObject({ send_mode: timing === 'after_turn' ? 'wait_turn' : 'steer_turn', confirmed_delivery: true })
         return cannedBusyResult({ instance_id: row.instance_id, session_id: row.session_id,
           class: 'delivered_confirmed', final: true, reason: 'delivered', wait: null })
       },
     })
     try {
       ;({ engine, row } = await composition.start(row, {
+        busySendTiming: () => timing,
         onEvent: event => { if (event.type === 'delivered' && event.part === 1 && event.seq === 1) engine!.p(key).up = false },
       }))
       await engine.accept('multipart original', key, ['typed receipt', 'waiting part\n🙂'])
@@ -237,7 +244,7 @@ describe('Agent Delivery switches preserve queued custody', () => {
       } else {
         await engine.until(() => engine!.queue.openCount(key) === 0)
         expect(h.stub.calls.sendKeysCalls.slice(beforeSwitch.length).map(p => [p.text, p.send_mode])).toEqual([
-          ['waiting part\n🙂', 'wait_turn'], ['waiting successor', 'wait_turn'],
+          ['waiting part\n🙂', timing === 'after_turn' ? 'wait_turn' : 'steer_turn'], ['waiting successor', timing === 'after_turn' ? 'wait_turn' : 'steer_turn'],
         ])
         expect(engine.records(key).filter(r => r.kind === 'submitted').map(r => [r.seq, r.part])).toEqual([[1, 2], [2, 1]])
         expect(engine.records(key).filter(r => r.kind === 'refused')).toEqual([])

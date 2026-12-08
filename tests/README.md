@@ -1096,7 +1096,7 @@ appearances in accept order, no successor send before the prior delivery
 line, and no open item at the end. At-least-once delivery can produce full
 text duplicates; count and report them without failing solely for duplicates.
 The first-launch check reads the persona's `agent_delivery` from `config.json`.
-For `busy_send`, it requires a `wait_turn` send matching the first item's durable
+For `busy_send`, it requires a `steer_turn` send by default matching the first item's durable
 `submitted` caller UUID and delivery request ID, fixed text and AD instance,
 plus the matching durable completion. Earlier intents need their own seq/attempt-bound
 refusals; refusals before dispatch or from AD permit a later completing request,
@@ -1267,7 +1267,7 @@ call uses that instance's last text header. Rules are consumed by count under
 a stable lock and an atomic rewrite, with one `fault` log line per application.
 
 Read the row's `busy_send` with `real_busy_send` immediately before each fault
-step. Route `covered` to `send_mode=wait_turn`; `key=Enter` and `no_enter`
+step. Route default `covered` to `send_mode=steer_turn`; `key=Enter` and `no_enter`
 match only the uncovered two-call path. An absent field means `not_covered`;
 an unknown value fails. Every leg must prove its own fault was consumed before
 recovery or delivery can complete. A covered leg never skips that proof.
@@ -1524,7 +1524,7 @@ probe-to-resume window. No fresh fallback is allowed.
 
 Its `no-send <MARK> <row.json> <ordinal>` retains the legacy branch: any later
 `send-keys` fails, including with a missing row. Covered holds allow only the
-held item's confirmed `wait_turn` busy sends with exact fixed text, submitted
+held item's confirmed busy sends in the selected mode with exact fixed text, submitted
 caller/request binding; nothing may reach the agent while the prompt is held.
 Both hold checks exclude every own main-session exact native take during the
 hold, including legacy input and covered batch slots.
@@ -4301,7 +4301,7 @@ two-recheck held branch retains default cadence and its added cost is unmeasured
 Test 18's covered restoration uses one plain collision probe, one conditional
 pause, one explicit `busy_send` resume and exactly one replacement in the same
 native Conversation. Only its FIFO-drain proof permits identified confirmed
-`wait_turn` submissions; retain refused-window silence, peer service and no raw
+`steer_turn` submissions by default; retain refused-window silence, peer service and no raw
 keys/kill/delete. Preserve leak-checked calls and before/drain/after snapshots
 under `/test-results/test-18-covered-restore/` on success/failure; original Typed
 retained-worker/zero-resume assertions remain separate.
@@ -5403,7 +5403,7 @@ four-branch source guard rejects a timeout discard inserted at any read site;
 these unit controls for Bug `b.tkg` perform no real timed read or native-input
 qualification and change no timer, retry or sleep contract.
 
-FileChanged in the launch settings enables the covered `wait_turn` fixture:
+FileChanged in the launch settings enables the covered idle-wake fixture for both send modes:
 SessionStart (including refires) supplies wake paths, mtime changes run the
 registered FileChanged asynchronously as a direct child. The main loop reaps
 its status and fully drained stderr, then splits exit-2 output into exact AD
@@ -6235,3 +6235,12 @@ either suite above:
   edit.
 
 Test 32 measures strict/open thread-selected real-agent deliveries alongside its DM series, including concurrent shared-state writes and delayed/hung name lookups. Test 40 follows the maintained joint downgrade procedure using CSCB 0.18.0 and shared historical AD 0.18.8 assets, separate AD stores, guarded historical start and candidate/store restoration before current restart, retaining saved queue/hold evidence, shim-log continuity and preserved Thread Memory files.
+
+
+Busy Send timing coverage (`b.p22`): Test 72 explicitly sets `after_turn` on its Busy Send Bot and retains that mode through fresh launches, resumes and reconnects. Default real fault lanes 32/33/35/36/37/104 and the covered regressions match `send_mode=steer_turn`; direct AD custody setup/control fixtures still explicitly select `wait_turn`. The shim matches each literal requested mode, including equals-form flags.
+
+Heavy Test 101 runs two isolated contained timing legs under its existing selector. One starts with no timing key (`next_step`); the other starts with `after_turn`. Each uses four separate foreground tool calls, requires the exact accepted message at the next step before any turn end for `next_step`, and after the tool turn ends for `after_turn`. It confirms the opposite choice before kill/recovery, then proves the resumed same Conversation uses that choice in another multi-step turn. All existing receipt audits and strict refusal/permission/recovery proofs remain. The native receipt parser fails closed on any unmeasured PostToolBatch transcript representation; a supported measured fixture is required before that runtime can qualify. These scenario changes have not been run with a model.
+
+Select it with `bun scripts/sched-lanes/sched-lanes.ts <full-commit-sha> --output <new-dir> --claude-versions 2.1.280,2.1.296 --heavy-scripts test-101-fmk-real-busy.sh`. This selects all three trials per version and both internal timing legs; the resulting SELECTIVE verdict is not a full release gate.
+
+The launched-timing snapshot is best effort. Corrupt/unreadable records and failed writes never prevent Launch or delivery; an affected persona uses its confirmed applied timing while record access is retried. Unit coverage includes once-per-persona failure/recovery logs, healthy siblings and read-only Final/delivery-switched reconciliation without any timing lookup. Test 101 passes its independently chosen launched mode explicitly into both permission-hold commands (`steer_turn` for next_step, `wait_turn` for after_turn); their exact custody, confirmation, repeat and no-intake-before-Allow checks run for both modes.

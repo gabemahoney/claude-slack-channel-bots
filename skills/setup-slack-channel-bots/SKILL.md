@@ -464,6 +464,7 @@ Ask the Operator to choose this Bot's Agent Delivery:
 
 Offer neither value as suggested, defaulted, recommended or pre-selected.
 Write the Operator's choice as `agent_delivery` in the entry in 5.10.
+For Busy Send, explain that `busy_send_timing` defaults to `"next_step"`: a message sent during a turn reaches its next main-agent tool boundary while the turn continues. Offer `"after_turn"` if the Operator wants it only after the turn ends; write that field only on Busy Send personas. Confirmed timing changes apply at the next fresh start or resume and keep the Conversation.
 This is separate from a channel's `delivery` (`off`, `mentions`, `all` or
 `thread_hybrid`), which chooses which channel messages reach the Bot.
 

@@ -1,3 +1,4 @@
+import { BUSY_SEND_TIMING_CHANGE_CLAUSE } from './reload-preview-clauses.ts'
 /**
  * reload-plan.ts — The structured change plan and the pending-change preview
  *
@@ -251,7 +252,7 @@ export const MODE_SWITCH_SETTING = 'channel_mode'
  * they are reported. `claude_config_dir` may be set on the persona or
  * inherited; `model`, `effort` and `agent_delivery` are set per persona only.
  */
-export const NEXT_LAUNCH_SETTINGS = ['claude_config_dir', 'model', 'effort', 'agent_delivery'] as const
+export const NEXT_LAUNCH_SETTINGS = ['claude_config_dir', 'model', 'effort', 'agent_delivery', 'busy_send_timing'] as const
 
 /** A setting that takes effect at the persona's next launch. */
 export type NextLaunchSetting = (typeof NEXT_LAUNCH_SETTINGS)[number]
@@ -601,6 +602,10 @@ function nextLaunchChanges(
         own.push(setting)
         agentDelivery = { before: before.agent_delivery, after: after.agent_delivery }
       }
+      continue
+    }
+    if (setting === 'busy_send_timing') {
+      if ((before.busy_send_timing ?? 'next_step') !== (after.busy_send_timing ?? 'next_step')) own.push(setting)
       continue
     }
     const same = (a: unknown, b: unknown): boolean => sameSetting(setting, a, b, samePath)
@@ -992,7 +997,7 @@ function addedLine(p: AddedPersonaChange, refused?: RefusedPersonaChange): strin
 export type NextLaunchLine = 'own' | 'top-level'
 
 /** The clause groups of the `NEXT_LAUNCH_SETTINGS`: each setting's effect is worded by its group. */
-type NextLaunchClauseGroup = 'claude_config_dir' | 'model_effort' | 'agent_delivery'
+type NextLaunchClauseGroup = 'claude_config_dir' | 'model_effort' | 'agent_delivery' | 'busy_send_timing'
 
 /** The one clause group of each next-launch setting. */
 const NEXT_LAUNCH_CLAUSE_GROUP = {
@@ -1000,6 +1005,7 @@ const NEXT_LAUNCH_CLAUSE_GROUP = {
   model: 'model_effort',
   effort: 'model_effort',
   agent_delivery: 'agent_delivery',
+  busy_send_timing: 'busy_send_timing',
 } as const satisfies Record<NextLaunchSetting, NextLaunchClauseGroup>
 
 /** The clause groups of the `INHERITED_DEFAULTS`: the only groups with a top-level line. */
@@ -1022,6 +1028,7 @@ const NEXT_LAUNCH_CLAUSES: {
 } = {
   claude_config_dir: (line) =>
     `takes effect at ${nextLaunchWhose(line)} next launch, which starts fresh (the conversation is not resumed), instance kept until then`,
+  busy_send_timing: () => BUSY_SEND_TIMING_CHANGE_CLAUSE,
   model_effort: () =>
     'takes effect at its next launch, which starts fresh (the conversation is not resumed) unless its model and ' +
     'effort then match the ones its conversation started with, instance kept until then',

@@ -63,7 +63,7 @@ function history(): SwitchSnapshot {
     const intent = { kind: 'submitted', seq, part: 1, attempt: 1, at, ...common, caller_uuid: `caller-${seq}`, delivery_request_id: `request-${seq}` }
     if (expected.route === 'covered' || expected.name === 'pretyped') {
       s.queue.push(intent)
-      call(expected.name === 'pretyped' ? at + 1 : inputAt, ['--text', text, '--send-mode', 'wait_turn', '--confirmed-delivery=true', '--caller-uuid', intent.caller_uuid, '--delivery-request-id', intent.delivery_request_id])
+      call(expected.name === 'pretyped' ? at + 1 : inputAt, ['--text', text, '--send-mode', 'steer_turn', '--confirmed-delivery=true', '--caller-uuid', intent.caller_uuid, '--delivery-request-id', intent.delivery_request_id])
       s.results.push({ ...intent, lookup: 'found', at: inputAt + 8, result: { caller_uuid: intent.caller_uuid, request_id: intent.delivery_request_id,
         ...common, class: 'delivered_confirmed', final: true, resend_safe: false, launch_token: `launch-${seq}` } })
     }

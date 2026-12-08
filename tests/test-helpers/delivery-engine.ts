@@ -13,7 +13,7 @@ import { durableIo } from './durable-io.ts'
 import { cannedGetResult, makeStubClient, type CannedGetResult } from './agent-director-stub.ts'
 import { appendTranscript, codexPromptEntry, endedTurn, promptEntry, replyEntry, writeTranscript } from './working-row-panes.ts'
 
-export async function makeEngineHarness(options: { onInfo?(key: string, message: string): void; keys?: string[]; constants?: DeliveryEngineDeps['constants']; stateDir?: string; queue?: DeliveryQueue; queueFs?: DeliveryQueueOptions['fs']; configuredAgent?: 'claude' | 'codex'; clientFor?: DeliveryEngineDeps['clientFor']; isUp?: DeliveryEngineDeps['isUp']; isHeld?: DeliveryEngineDeps['isHeld']; onRow?: DeliveryEngineDeps['onRow']; inspectUpgrade?: DeliveryEngineDeps['inspectUpgrade']; refreshTranscript?: DeliveryEngineDeps['refreshTranscript']; onEvent?: DeliveryEngineDeps['onEvent']; onCoveredBlocked?: DeliveryEngineDeps['onCoveredBlocked']
+export async function makeEngineHarness(options: { busySendTiming?: DeliveryEngineDeps['busySendTiming']; onInfo?(key: string, message: string): void; keys?: string[]; constants?: DeliveryEngineDeps['constants']; stateDir?: string; queue?: DeliveryQueue; queueFs?: DeliveryQueueOptions['fs']; configuredAgent?: 'claude' | 'codex'; clientFor?: DeliveryEngineDeps['clientFor']; isUp?: DeliveryEngineDeps['isUp']; isHeld?: DeliveryEngineDeps['isHeld']; onRow?: DeliveryEngineDeps['onRow']; inspectUpgrade?: DeliveryEngineDeps['inspectUpgrade']; refreshTranscript?: DeliveryEngineDeps['refreshTranscript']; onEvent?: DeliveryEngineDeps['onEvent']; onCoveredBlocked?: DeliveryEngineDeps['onCoveredBlocked']
   onSubmissionUnconfirmed?: DeliveryEngineDeps['onSubmissionUnconfirmed']
   canMaintain?: DeliveryQueueOptions['canMaintain']
   /** Seed real journal bytes before the queue's startup recovery. */
@@ -86,7 +86,7 @@ export async function makeEngineHarness(options: { onInfo?(key: string, message:
     onReceived: (key, item) => { received.push({ key, seq: item.accepted.seq }) },
   })
   function build() {
-    engines = createDeliveryEngines({ queue, lifecycle, clock, constants: options.constants, receiptReader: options.receiptReader, inputHolds: options.inputHolds,
+    engines = createDeliveryEngines({ busySendTiming: options.busySendTiming, queue, lifecycle, clock, constants: options.constants, receiptReader: options.receiptReader, inputHolds: options.inputHolds,
       clientFor: options.clientFor ?? (async key => personas.get(key)!.stub),
       instanceId: key => `cscb_${key}`,
       persona: key => personas.get(key)?.state.applied ? { cwd: root, agent: options.configuredAgent ?? (personas.get(key)!.state.row.agent === 'codex' ? 'codex' : 'claude') } : undefined,

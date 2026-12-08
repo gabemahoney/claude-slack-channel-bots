@@ -128,7 +128,7 @@ export function seedBindingProof(lookup: any, pair: { caller_uuid: string; deliv
 }
 
 export function coveredCustodyProof(journal: any[], calls: CustodyCall[], row: any, lookup: any,
-  instance: string, seq: number, final: boolean, launch: string, barrier?: ToolBarrier) {
+  instance: string, seq: number, final: boolean, launch: string, barrier?: ToolBarrier, sendMode: 'steer_turn' | 'wait_turn' = 'steer_turn') {
   check(row?.instance_id === instance && row.busy_send === 'covered' && row.agent === 'claude', 'missing own actual covered row')
   check(typeof row.session_id === 'string' && row.session_id.length > 0, 'missing own session')
   const records = journal.filter(r => r.seq === seq)
@@ -162,7 +162,7 @@ export function coveredCustodyProof(journal: any[], calls: CustodyCall[], row: a
     check(result.session_id === row.session_id && result.launch_token === launch, 'issued Result lacks exact session/launch binding')
   }
   const sends = calls.filter(c => shimCommand(c.words).verb === 'send-keys' && callArgument(c, '--instance-id') === instance)
-  check(sends.every(c => callArgument(c, '--send-mode') === 'wait_turn' && trueCallFlag(c, '--confirmed-delivery')
+  check(sends.every(c => callArgument(c, '--send-mode') === sendMode && trueCallFlag(c, '--confirmed-delivery')
     && !shimCommand(c.words).args.some(a => ['--key', '--no-enter'].some(f => a === f || a.startsWith(f + '=')))), 'covered path used raw keys')
   const own = calls.filter(c => shimCommand(c.words).verb === 'send-keys' &&
     (callArgument(c, '--delivery-request-id') === intent.delivery_request_id || callArgument(c, '--text') === fixed[0].parts[0]))

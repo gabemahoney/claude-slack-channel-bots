@@ -276,11 +276,12 @@ test('test-101 proves message eight still open after the kill with the server st
     const seconds = args!.trim().split(/\s+/).map(Number)
     expect(seconds.length > 1 || seconds[0]! < 25).toBe(true)
   }
-  expect([...text.matchAll(/'Run exactly sleep ([\d ]+) with Bash now, in the foreground \(do not set run_in_background\)\.'/g)].map(m => m[1])).toEqual(['20', '20 20 20'])
+  expect([...text.matchAll(/'Run exactly sleep ([\d ]+) with Bash now, in the foreground \(do not set run_in_background\)\.'/g)].map(m => m[1])).toEqual(['20 20 20'])
 })
 
-test.each([0,1,2])('test-101 active-tool wrapper handles exit %s through the actual wait without wall-clock polling',status=>{
+test.each([0,1,2].flatMap(status => (['next_step','after_turn'] as const).map(timing => ({status,timing}))))('test-101 active-tool wrapper handles exit $status, $timing through the actual wait without wall-clock polling',({status,timing})=>{
   const root=mkdtempSync(join(tmpdir(),'busy-active-wrapper-'));roots.push(root)
+  const checkpoint=join(root,'checkpoint.json');writeFileSync(checkpoint,'{}')
   const script=readFileSync(join(import.meta.dir,'real-agent/test-101-fmk-real-busy.sh'),'utf8')
   const wrapper=script.match(/^busy_active_tool\(\) \{[\s\S]*?^\}/m)?.[0]
   expect(wrapper).toBeDefined()
@@ -290,20 +291,21 @@ test.each([0,1,2])('test-101 active-tool wrapper handles exit %s through the act
     expect(body).toBeDefined();return body!
   }).join('\n')
   const r=Bun.spawnSync(['bash','-c',[
-    'set -euo pipefail',wrapper!,polling,'_scenario_now_ms() { printf 1000; }','SCENARIO_POLL_S=0.1',
+    'set -euo pipefail',`TIMING=${timing}`,wrapper!,polling,'_scenario_now_ms() { printf 1000; }','SCENARIO_POLL_S=0.1',
     // A second poll is forbidden for terminal status, and observable for 1.
     "sleep() { printf 'POLL\\n'; exit 91; }",
     `case_assert() { printf 'CASE:%s\\n' "$*"; return ${status}; }`,
     `fail() { printf 'FAIL:%s\\n' "$*"; exit 1; }`,
-    "wait_until 180 'sleep not active' busy_active_tool 'sleep 20' checkpoint.json",
+    "wait_until 180 'sleep not active' busy_active_tool 'sleep 20' \"$1\"",
     "printf 'CONTINUED\\n'",
-  ].join('\n')],{env:hostSafeChildEnv(root,{tools:['bash']}),stdout:'pipe',stderr:'pipe'})
+  ].join('\n'),'inert-active-wrapper',checkpoint],{env:hostSafeChildEnv(root,{tools:['bash','jq','mv']}),stdout:'pipe',stderr:'pipe'})
   expect(r.stderr.toString()).toBe('')
   expect(r.exitCode).toBe(status===0?0:status===2?1:91)
-  expect(r.stdout.toString()).toBe('CASE:active-tool sleep 20 checkpoint.json\n'+(status===0?'CONTINUED\n':status===2?'FAIL:agent ran the requested sleep in the background\n':'POLL\n'))
+  expect(r.stdout.toString()).toBe(`CASE:active-tool sleep 20 ${checkpoint}\n`+(status===0?'CONTINUED\n':status===2?'FAIL:agent ran the requested sleep in the background\n':'POLL\n'))
   expect(script).toContain('Never use run_in_background. Otherwise acknowledge OK.')
-  expect(script).toContain("real_dm \"${REAL_LABEL}\" 'Run exactly sleep 20 with Bash now, in the foreground (do not set run_in_background).'")
-  expect(script.match(/wait_until 180 '[^']*' busy_active_tool /g)).toHaveLength(2)
+  expect(JSON.parse(readFileSync(checkpoint,'utf8'))).toEqual(status===0?{busy_send_timing:timing}:{})
+  expect(script.match(/Run exactly four separate sequential Bash calls of sleep 20, each in the foreground\./g)).toHaveLength(2)
+  expect(script.match(/wait_until 180 '[^']*' busy_active_tool /g)).toHaveLength(3)
 })
 
 test('test-101 reads the denied request, then the row, before its next DM and passes that proof only to the second no-stuck check', async () => {
@@ -356,12 +358,14 @@ test('decision40 test-101 has no bare case_assert outside its permitted wrappers
   expect(bare(script)).toEqual([])
   expect(bare(script+'\ncase_assert no-stuck\n')).toHaveLength(1)
   expect([...script.matchAll(/^case_check (\S+)/gm)].map(m=>m[1])).toEqual([
-    'delivery-launch','busy-proof-wait','no-send','no-stuck','held-after-decision','subagent-proven-gone','no-stuck','open','open','delivery-resume','launches',
+    'delivery-launch','busy-proof-wait','no-send','no-stuck','held-after-decision','subagent-proven-gone','no-stuck','open','open','delivery-resume','busy-proof-wait','delivery-resume','launches',
   ])
   expect(script).not.toMatch(/^wait_until[^\n]*case_check/m)
   expect(script).toContain('case_assert active-tool "$@" || rc=$?')
   expect(script).toContain('&& case_assert denial-eligible')
-  expect(script).toContain('case_check no-send "${MARK}" "${SCENARIO_ROOT}/busy-fresh-row.json" 4')
+  expect(script).toContain('case_check no-send "${MARK}" "${SCENARIO_ROOT}/busy-fresh-row.json" 4 "${LAUNCHED_SEND_MODE}"')
+  expect(script).toContain('LAUNCHED_SEND_MODE=steer_turn; [[ "${TIMING}" != after_turn ]] || LAUNCHED_SEND_MODE=wait_turn')
+  expect(script).toContain('case_check held-after-decision 4 "${SCENARIO_SLACK_RECORD}" "${SCENARIO_ROOT}/busy-fresh-row.json" "${MARK}" "${LAUNCHED_SEND_MODE}"')
   const relay=script.indexOf("wait_until 180 'Allow click did not reach CSCB relay'")
   const delivered=script.indexOf('real_wait_delivery "${REAL_KEY}" 4',relay)
   const after=script.indexOf('case_check held-after-decision 4 "${SCENARIO_SLACK_RECORD}" "${SCENARIO_ROOT}/busy-fresh-row.json" "${MARK}"',delivered)

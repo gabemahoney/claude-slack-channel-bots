@@ -168,7 +168,7 @@ describe('every persona field the loader accepts is classified', () => {
  * The next-launch settings with no top-level value: set on a persona entry
  * only, so no persona inherits them and none is a persona default.
  */
-const NEXT_LAUNCH_WITHOUT_TOP_LEVEL: readonly string[] = ['model', 'effort', 'agent_delivery']
+const NEXT_LAUNCH_WITHOUT_TOP_LEVEL: readonly string[] = ['model', 'effort', 'agent_delivery', 'busy_send_timing']
 
 describe('every top-level key the loader accepts is compared', () => {
   // A top-level key is a persona default when a persona entry accepts it too:
