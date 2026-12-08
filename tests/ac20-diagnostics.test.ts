@@ -414,7 +414,11 @@ test('removing diagnostic additions preserves the approved AD-state-only scenari
   // prompts, inputs, diagnostic gates, existing checks and bounds are unchanged.
   // Only the two diagnostic gates are removed,
   // so every other byte stays pinned; AC20's grouping is unchanged.
-  expect(createHash('sha256').update(scenario.replace(caseGate, '').replace(waitGate, '')).digest('hex')).toBe('0dc3d933ce7a3798b3da955af23bdc3257e68add6a33228533437792a4ab478a')
+  // t2.x2y.rw.ay's reviewed one-clause attributes wording (outer <channel> tag,
+  // source included, none omitted) moves the prior approved SHA-256
+  // 0dc3d933ce7a3798b3da955af23bdc3257e68add6a33228533437792a4ab478a; the
+  // stripped bytes equal those approved bytes with exactly that clause replaced.
+  expect(createHash('sha256').update(scenario.replace(caseGate, '').replace(waitGate, '')).digest('hex')).toBe('7d727790a499e0ce7e2d78f6b31984f9b8232afff658bf1f088b87a9082efd3e')
 })
 
 function procStat(pid: number, state = 'S', started = '111', comm = 'native ) spaced') {
