@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { assertFirstLaunchWaiting, assertResetKeyRecovery, assertSameConversationReplyPermission, assertSwallowedEnterRecovery, assertUnknownKeyRecovery } from './integration/fixtures/real-case-assertions.ts'
 import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
 import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
-import { makePersonaConfig } from './test-helpers/persona-config.ts'
+import { makePersona, makePersonaConfig, makePersonaConfigInput } from './test-helpers/persona-config.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken } from './test-helpers/credentials.ts'
 import { buildTemplateParams, REPLY_TOOL_ALLOW_RULE } from '../src/agent-director-template.ts'
 import { REPLY_TOOL_PREALLOWED_LABEL } from '../src/reply-reminder.ts'
@@ -51,6 +51,7 @@ describe('fresh launch late AD identity', () => {
   afterEach(() => { rmSync(home, { recursive: true, force: true }) })
   async function cli(f: Fixture) {
     mkdirSync(join(home, 'queue'), { recursive: true })
+    writeFileSync(join(home, 'config.json'), JSON.stringify(makePersonaConfigInput({ personas: [makePersona({ name: 'control', agent_delivery: 'typed' }, home)] }, home)))
     const journal = [{ kind: 'accepted', seq: 1, received_at: start, text: 'message' }, fixed, ...f.sends]
     writeFileSync(join(home, 'queue/control.jsonl'), journal.map(r => JSON.stringify(r)).join('\n') + '\n')
     writeFileSync(join(home, 'server.log'), f.observations.map(r => '[slack] delivery-launch-first-waiting: ' + JSON.stringify(r)).join('\n') + '\n')
@@ -142,6 +143,57 @@ describe('fresh launch late AD identity', () => {
       if (mode === 'missing reply') actual.pop()
       expect((await posts(actual)).code).toBe(1)
     })
+})
+
+describe('busy_send first-launch CLI', () => {
+  let home: string
+  beforeEach(() => { home = mkdtempSync(join(tmpdir(), 'first-launch-busy-')) })
+  afterEach(() => { rmSync(home, { recursive: true, force: true }) })
+  type BusyOptions = { wrongIdentity?: 'caller_uuid' | 'delivery_request_id'; refusal?: 'before-send' | 'ad';
+    missingCompletion?: boolean; orphan?: boolean; noCall?: boolean; repeat?: boolean; wrongRefusal?: 'seq' | 'attempt' | 'part' }
+  async function cli(options: BusyOptions = {}) {
+    const retry = options.refusal || options.orphan
+    const intent = { kind: 'submitted', seq: 1, part: 1, attempt: retry ? 2 : 1, at: 1200,
+      caller_uuid: 'fixture-caller', delivery_request_id: 'fixture-request', instance_id: instance, session_id: 'native-session' }
+    const prior = { ...intent, attempt: 1, at: 1100, delivery_request_id: 'fixture-prior-request' }
+    const pair = { ...intent, ...(options.wrongIdentity ? { [options.wrongIdentity]: 'foreign-identity' } : {}) }
+    const rows: any[] = [{ kind: 'accepted', seq: 1, received_at: 1000, text: 'message' }, fixed]
+    if (retry) rows.push(prior)
+    if (options.refusal) rows.push({ kind: 'refused', seq: 1, attempt: 1, at: 1150,
+      ...(options.wrongRefusal ? { [options.wrongRefusal]: 99 } : {}) })
+    rows.push(intent)
+    if (!options.missingCompletion) rows.push({ kind: 'delivered', seq: 1, part: 1, at: 1300,
+      receipt: { path: 'agent-director:get-delivery', uuid: intent.delivery_request_id } })
+    const send = (at: number, pair: typeof intent) => `call\t${at / 1000}\t123\t1\tbun\tsend-keys --instance-id ${instance} --text message --send-mode wait_turn --confirmed-delivery=true --caller-uuid ${pair.caller_uuid} --delivery-request-id ${pair.delivery_request_id}\n`
+    const calls = (options.refusal === 'ad' ? send(1101, prior) : '')
+      + (options.noCall ? '' : send(1201, pair)) + (options.repeat ? send(1250, pair) : '')
+    mkdirSync(join(home, 'queue'))
+    writeFileSync(join(home, 'queue/control.jsonl'), rows.map(r => JSON.stringify(r)).join('\n') + '\n')
+    writeFileSync(join(home, 'config.json'), JSON.stringify(makePersonaConfigInput({ personas: [makePersona({ name: 'control', agent_delivery: 'busy_send' }, home)] }, home)))
+    writeFileSync(join(home, 'shim.log'), calls)
+    return runFixture('fixtures/real-case-assertions.ts', ['first-launch', home, 'control', join(home, 'shim.log'), home, '1000'])
+  }
+  test.each([{}, { refusal: 'before-send' }, { refusal: 'ad' }, { repeat: true }] as const)(
+    'accepts a completing bound send with refused-attempt or same-pair history: %j', async options => {
+      const result = await cli(options)
+      expect(result.code).toBe(0); expect(result.err).toEqual([]); expect(result.out).toHaveLength(1)
+    })
+  test.each(['caller_uuid', 'delivery_request_id'] as const)('rejects a foreign %s', async field => {
+    const result = await cli({ wrongIdentity: field })
+    expect(result.code).toBe(1)
+    expect(result.err).toEqual(['real-case-assertions: fresh launch has no identity-bound Busy Send call'])
+  })
+  test.each([
+    [{ missingCompletion: true }, 'fresh launch has no matching Busy Send completion'],
+    [{ noCall: true }, 'fresh launch has no identity-bound Busy Send call'],
+    [{ orphan: true }, 'fresh launch has an unrefused orphan Busy Send intent'],
+    ...(['seq', 'attempt', 'part'] as const).map(wrongRefusal => [
+      { refusal: 'before-send', wrongRefusal }, 'fresh launch has an unrefused orphan Busy Send intent',
+    ] as const),
+  ] as const)('rejects incomplete or unretired evidence: %j', async (options, reason) => {
+    const result = await cli(options)
+    expect(result.code).toBe(1); expect(result.err).toEqual(['real-case-assertions: ' + reason])
+  })
 })
 
 describe('same-conversation reply permission proof', () => {

@@ -16,6 +16,33 @@ mkdir -p "${EVIDENCE}"
 RECORD_WAIT_S=30
 DELIVERY_IDLE_WAIT_S=180
 DELIVERY_MAX_WAIT_S=1800
+# Retain redacted stopped-boundary/checkpoint evidence if any later step fails.
+export_downgrade_evidence() {
+    [[ "${1:-0}" -ne 0 ]] || return 0
+    local destination=''
+    if [[ -n "${REAL_AGENT_EVIDENCE_DIR:-}" ]]; then destination="${REAL_AGENT_EVIDENCE_DIR}/downgrade-evidence"; fi
+    bun -e '
+const { readFileSync, writeFileSync, mkdirSync, existsSync } = await import("node:fs")
+const { join } = await import("node:path")
+const { debugLogRedactor } = await import(process.argv[3])
+const redact = debugLogRedactor(process.env)
+if (process.argv[2]) mkdirSync(process.argv[2], { recursive: true, mode: 0o700 })
+for (const name of ["queue-tidy-boundary.jsonl", "queue-tidied.jsonl"]) {
+  const source = join(process.argv[1], name)
+  if (!existsSync(source)) continue
+  const content = readFileSync(source, "utf8").split("\n").map(redact).join("\n")
+  if (process.argv[2]) writeFileSync(join(process.argv[2], name), content, { flag: "wx", mode: 0o600 })
+  else {
+    console.log(`--- BEGIN downgrade-evidence/${name} ---`)
+    process.stdout.write(content)
+    if (!content.endsWith("\n")) console.log()
+    console.log(`--- END downgrade-evidence/${name} ---`)
+  }
+}
+' "${EVIDENCE}" "${destination}" "${SCENARIO_FIXTURES}/../../real-agent/real-debug-log.ts" \
+        || echo 'recorded: evidence incomplete (downgrade snapshots)'
+}
+on_failure export_downgrade_evidence
 printed() { bun "${PRINTER}" "$@" || fail "printer entry $1 failed"; }
 # Explicit stopped fixture transition: retain the current-format authority
 # and reviewed inputs separately, and restore those exact bytes after the
@@ -210,6 +237,17 @@ copy_pre_tidy() {
     cp -- "${QUEUE_JOURNAL}" "${PRE_TIDY}"
     shared_queue_snapshot "${PRE_TIDY_SNAPSHOT}" "${REAL_KEY}"
     cmp -s -- "${QUEUE_JOURNAL}" "${PRE_TIDY}" && all_delivered_in "${PRE_TIDY_SNAPSHOT}" waiting
+}
+# Wait across more than one reminder poll, then recheck both bytes and drain.
+copy_tidy_boundary() {
+    cp -- "${QUEUE_JOURNAL}" "${EVIDENCE}/queue-settle.jsonl" || return 1
+    sleep "${REMINDER_SETTLE_S}" || return 1
+    cmp -s -- "${QUEUE_JOURNAL}" "${EVIDENCE}/queue-settle.jsonl" || return 1
+    queue_all_delivered || return 1
+    shared_queue_snapshot "${EVIDENCE}/queue-before-tidy.jsonl" "${REAL_KEY}" || return 1
+    # Draining and snapshot reads can overlap a reminder append too. A change
+    # anywhere in this lap retries the entire interval, never a drain alone.
+    cmp -s -- "${QUEUE_JOURNAL}" "${EVIDENCE}/queue-settle.jsonl"
 }
 quarantined() { compgen -G "${QUARANTINE_GLOB}" > /dev/null; }
 earlier_rejected_lines() {
@@ -407,14 +445,16 @@ wait_until 120 'a Thread Memory outage report was not followed by recovered' thr
 echo 'recorded: R55 step 1 every Thread Memory outage report followed by recovered'
 wait_until 180 'received items were not all delivered before tidy' queue_all_delivered
 real_wait_idle "${REAL_KEY}"
-# Waiting can trigger a reply reminder; drain that acceptance before the snapshot.
-wait_until 180 'received items were not all delivered before tidy' queue_all_delivered
-shared_queue_snapshot "${EVIDENCE}/queue-before-tidy.jsonl" "${REAL_KEY}"
+# src/reply-reminder.ts exports the poll (currently 1000 ms); round up and
+# add a full second so the stability interval is strictly longer.
+reminder_poll_ms="$(printed REPLY_REMINDER_POLL_MS)"
+REMINDER_SETTLE_S="$(( (reminder_poll_ms + 999) / 1000 + 1 ))"
+wait_until 180 'queue never settled across the reply-reminder poll before tidy' copy_tidy_boundary
 jq -se 'any(.[]; .kind == "released") and any(.[]; .kind == "hold-withdrawn")' "${EVIDENCE}/queue-before-tidy.jsonl" > /dev/null \
     || fail 'no resolved holds for the restart to tidy'
 stop_server
 # A stopped raw journal includes every pre-restart allocation, even one that
-# compaction removes. New post-tidy items must have a strictly greater seq.
+# compaction removes. Open items may retain or append submitted rows.
 cp -- "${QUEUE_JOURNAL}" "${EVIDENCE}/queue-tidy-boundary.jsonl"
 start_server --live
 wait_membership_complete "${REAL_KEY}"
@@ -442,27 +482,14 @@ EARLIER_PKG="${INSTALL}/node_modules/claude-slack-channel-bots"
 old_reference_with_phase_two
 prepare_stopped_downgrade
 # The earlier parser takes every tidied record. A later covered delivery may
-# add submitted records; only fully delivered, post-restart seqs are expected.
+# add submitted records for items still open at the stopped boundary.
 earlier_rejected_lines "${QUEUE_JOURNAL}" > "${EVIDENCE}/tidied-rejected-lines" || tidied_failure 'earlier queue reader failed'
 bun -e '
 const { readFileSync } = await import("node:fs")
-const { expectedSetAsideLines } = await import(process.argv[4])
+const { expectedPostTidySetAsideLines } = await import(process.argv[4])
 try {
-  const boundary = readFileSync(process.argv[2], "utf8")
-  if (!boundary.endsWith("\n")) throw 0
-  const before = boundary.slice(0, -1).split("\n").map(line => JSON.parse(line))
-  if (!before.length || before.some(row => !Number.isSafeInteger(row.seq) || row.seq < 0)) throw 0
-  const last = Math.max(...before.map(row => row.seq))
-  const checkpoint = readFileSync(process.argv[3], "utf8")
-  if (!checkpoint.endsWith("\n")) throw 0
-  const tidied = checkpoint.slice(0, -1).split("\n").map(line => JSON.parse(line))
-  const journal = readFileSync(process.argv[1], "utf8")
-  const rows = journal.split("\n").slice(0, -1).map(line => JSON.parse(line))
-  for (const line of expectedSetAsideLines(journal)) {
-    const row = rows[line - 1]
-    if (row.kind === "submitted" && row.seq > last
-      && !tidied.some(prior => prior.kind === "submitted" && prior.seq === row.seq && prior.attempt === row.attempt)) console.log(line)
-  }
+  for (const line of expectedPostTidySetAsideLines(readFileSync(process.argv[1], "utf8"),
+    readFileSync(process.argv[2], "utf8"), readFileSync(process.argv[3], "utf8"))) console.log(line)
 } catch { process.exit(1) }
 ' "${QUEUE_JOURNAL}" "${EVIDENCE}/queue-tidy-boundary.jsonl" "${EVIDENCE}/queue-tidied.jsonl" "${SCENARIO_FIXTURES}/downgrade-set-aside.ts" \
     > "${EVIDENCE}/tidied-expected-lines" 2>/dev/null || tidied_failure 'invalid post-tidy set-aside expectation'

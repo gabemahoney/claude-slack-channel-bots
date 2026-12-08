@@ -1182,25 +1182,57 @@ try {
     for(const expected of ['DISABLE_AUTOUPDATER','CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY','CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION']) check(all.includes(expected)||launch.some(c=>c.words.some(w=>w.includes(expected))), 'missing launch disable setting '+expected)
     console.log('recorded: launches '+JSON.stringify(launch.map(c=>({at:c.at,verb:c.words.includes('resume')?'resume':'spawn'}))))
   } else if(command==='first-launch') {
-    const c=calls(), start=Number(arg), s=c.filter(c=>c.at>=start&&c.words.includes('send-keys')&&c.words.includes('cscb_'+key))
-    const text=s.filter(c=>c.words.includes('--no-enter')&&c.words.includes('--text'))
-    const enter=s.filter(c=>c.words.includes('--key')&&c.words.includes('Enter'))
-    check(text.length>=1&&enter.length>=1,'fresh launch has no text/Enter attempt')
-    const j=cumulativeJournal(), item=j.find(r=>r.kind==='accepted'&&!r.compact&&r.received_at>=start), fixed=j.find(r=>r.kind==='fixed'&&r.seq===item?.seq)
-    check(fixed?.parts?.length===1&&text.every(t=>t.words[t.words.indexOf('--text')+1]===fixed.parts[0]),'fresh launch text does not match its first message')
-    check(!j.some(r=>r.kind==='sent'&&r.seq===item.seq&&r.send_kind==='enter'),'fresh launch needed an Enter-only recovery')
-    const waiting=assertFirstLaunchWaiting(firstWaiting(),j.filter(r=>r.kind==='sent'&&r.seq===item.seq),key!,start,text[0]!.at)
-    let pending:typeof text[number]|undefined
-    const pauses:number[]=[]
-    for(const send of s) {
-      if(text.includes(send)) pending=send
-      if(enter.includes(send)) {
-        check(pending,'fresh launch needed an Enter-only retry')
-        check(send.at-pending.at>=500,'text/Enter pause shorter than 0.5 seconds')
-        pauses.push(send.at-pending.at);pending=undefined
+    const { personaKey } = await import(join(resolve(process.env.CSCB_PKG_DIR??'/test-repo/node_modules/claude-slack-channel-bots'), 'src/persona-identity.ts'))
+    const config=JSON.parse(readFileSync(join(state!,'config.json'),'utf8'))
+    const delivery=config.personas.find((p:any)=>personaKey(p.name)===key)?.agent_delivery
+    check(delivery==='typed'||delivery==='busy_send','fresh launch has no configured delivery mode')
+    if(delivery==='busy_send') {
+      const start=Number(arg), j=cumulativeJournal()
+      const item=j.find(r=>r.kind==='accepted'&&!r.compact&&r.received_at>=start)
+      const fixed=j.find(r=>r.kind==='fixed'&&r.seq===item?.seq)
+      check(fixed?.parts?.length===1,'fresh launch has no single fixed message')
+      const intents=j.filter(r=>r.kind==='submitted'&&r.seq===item.seq&&r.part===1&&r.at>=start)
+      check(intents.length>0,'fresh launch has no durable Busy Send submission')
+      const completed=j.filter(r=>r.kind==='delivered'&&r.seq===item.seq&&r.part===1
+        &&r.receipt?.path==='agent-director:get-delivery'&&typeof r.receipt.uuid==='string')
+      check(completed.length===1,'fresh launch has no matching Busy Send completion')
+      const intent=intents.find(r=>r.delivery_request_id===completed[0].receipt.uuid)
+      check(intent,'fresh launch has no durable Busy Send submission for its completion')
+      const refused=(prior:any,index:number)=>j.some((r:any,i:number)=>r.kind==='refused'&&r.seq===item.seq
+        &&r.attempt===prior.attempt&&(r.part===undefined||r.part===prior.part)&&i>index&&i<j.indexOf(intent))
+      check(intents.every(prior=>prior===intent||refused(prior,j.indexOf(prior))),
+        'fresh launch has an unrefused orphan Busy Send intent')
+      check(!j.some(r=>r.kind==='refused'&&r.seq===item.seq&&r.attempt===intent.attempt
+        &&(r.part===undefined||r.part===intent.part)),'fresh launch completed a refused Busy Send intent')
+      check(intent.instance_id==='cscb_'+key && typeof intent.session_id==='string'&&intent.session_id.length>0
+        && typeof intent.caller_uuid==='string'&&intent.caller_uuid.length>0
+        && typeof intent.delivery_request_id==='string'&&intent.delivery_request_id.length>0
+        && calls().some(c=>c.at>=start&&shimCommand(c.words).verb==='send-keys'
+          &&callArgument(c,'--instance-id')===intent.instance_id&&callArgument(c,'--send-mode')==='wait_turn'
+          &&callArgument(c,'--caller-uuid')===intent.caller_uuid&&callArgument(c,'--delivery-request-id')===intent.delivery_request_id
+          &&callArgument(c,'--text')===fixed.parts[0]),'fresh launch has no identity-bound Busy Send call')
+      console.log('recorded: fresh-launch Busy Send '+JSON.stringify({submissions:intents.length}))
+    } else {
+      const c=calls(), start=Number(arg), s=c.filter(c=>c.at>=start&&c.words.includes('send-keys')&&c.words.includes('cscb_'+key))
+      const text=s.filter(c=>c.words.includes('--no-enter')&&c.words.includes('--text'))
+      const enter=s.filter(c=>c.words.includes('--key')&&c.words.includes('Enter'))
+      check(text.length>=1&&enter.length>=1,'fresh launch has no text/Enter attempt')
+      const j=cumulativeJournal(), item=j.find(r=>r.kind==='accepted'&&!r.compact&&r.received_at>=start), fixed=j.find(r=>r.kind==='fixed'&&r.seq===item?.seq)
+      check(fixed?.parts?.length===1&&text.every(t=>t.words[t.words.indexOf('--text')+1]===fixed.parts[0]),'fresh launch text does not match its first message')
+      check(!j.some(r=>r.kind==='sent'&&r.seq===item.seq&&r.send_kind==='enter'),'fresh launch needed an Enter-only recovery')
+      const waiting=assertFirstLaunchWaiting(firstWaiting(),j.filter(r=>r.kind==='sent'&&r.seq===item.seq),key!,start,text[0]!.at)
+      let pending:typeof text[number]|undefined
+      const pauses:number[]=[]
+      for(const send of s) {
+        if(text.includes(send)) pending=send
+        if(enter.includes(send)) {
+          check(pending,'fresh launch needed an Enter-only retry')
+          check(send.at-pending.at>=500,'text/Enter pause shorter than 0.5 seconds')
+          pauses.push(send.at-pending.at);pending=undefined
+        }
       }
+      console.log('recorded: fresh-launch timing '+JSON.stringify({after_waiting_ms:text[0]!.at-waiting.at,enter_ms:pauses,text_attempts:text.length,duplicate_text_attempts:text.length-1}))
     }
-    console.log('recorded: fresh-launch timing '+JSON.stringify({after_waiting_ms:text[0]!.at-waiting.at,enter_ms:pauses,text_attempts:text.length,duplicate_text_attempts:text.length-1}))
   } else if(command==='posts') {
     const posts=jsonLines(arg).filter(r=>r.event==='api'&&r.method==='chat.postMessage')
     const wanted=JSON.parse(readFileSync(arg2,'utf8'))
@@ -1245,6 +1277,12 @@ try {
     check(found,'no JSON read-back for this case')
   } else if(command==='selfcheck') {
     const dir=join(state!,'receipt-controls');mkdirSync(join(dir,'queue'),{recursive:true})
+    // These first-launch controls exercise the Typed text/Enter path.
+    writeFileSync(join(dir,'config.json'),JSON.stringify({personas:[{
+      name:'control',agent_delivery:'typed',credentials_file:join(dir,'control-credentials.json'),
+      working_directory:dir,channels:[{id:'C0CONTROL1',delivery:'all'}],
+      dm:{enabled:false},permission_prompts:'C0CONTROL1',
+    }]}))
     const adapters=await packedReceiptAdapters(), transcript=join(dir,'session-control.jsonl'), log=join(dir,'shim.log')
     const texts=['<channel>one</channel>','<channel>two</channel>']
     // These are deliberately synthetic harness controls, never evidence for

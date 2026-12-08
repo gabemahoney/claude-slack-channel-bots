@@ -1093,7 +1093,12 @@ A pass requires every accepted part to appear at least once, first
 appearances in accept order, no successor send before the prior delivery
 line, and no open item at the end. At-least-once delivery can produce full
 text duplicates; count and report them without failing solely for duplicates.
-The first-launch check permits full-text reoffers but rejects an Enter-only
+The first-launch check reads the persona's `agent_delivery` from `config.json`.
+For `busy_send`, it requires a `wait_turn` send matching the first item's durable
+`submitted` caller UUID and delivery request ID, fixed text and AD instance,
+plus the matching durable completion. Earlier intents need their own seq/attempt-bound
+refusals; refusals before dispatch or from AD permit a later completing request,
+while unrefused orphan intents fail. For `typed`, it permits full-text reoffers but rejects an Enter-only
 retry or durable Enter-only recovery, and requires at least 500 ms between
 each text attempt and Enter. Every durable send needs a nonempty matching
 persona/session waiting observation at or after launch start and no later
@@ -1546,7 +1551,7 @@ Bare assertions use `case_check`, which adds a `FAIL:` line with the original
 assertion status after the oracle's reason. `wait_until`, `busy_active_tool`
 and the denial exit-2 handling retain their behavior.
 
-Test 102's typed first-launch oracle is separate.
+Test 102's first-launch oracle checks the persona's configured delivery mode separately.
 These scripts specify pending RC proof, not passing results.
 
 The Main Agent's RC scratch scheduler kit uses the maintained

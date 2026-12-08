@@ -6425,6 +6425,7 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
   SERVER_POST_EVENT_TYPE: constantEntry('server-post.ts', 'SERVER_POST_EVENT_TYPE'),
   encodePermissionActionId: builderEntry('permission-action-id.ts', 'encodePermissionActionId', ['allow|deny', 'instance-id', 'token']),
   REPLY_REMINDER_TEXT: constantEntry('reply-reminder.ts', 'REPLY_REMINDER_TEXT'),
+  REPLY_REMINDER_POLL_MS: constantEntry('reply-reminder.ts', 'REPLY_REMINDER_POLL_MS'),
 }, argsEntries(ARGS_ENTRIES), fnEntries(FN_ENTRIES))
 
 /** The value entry `name` prints for `args`; a usage failure for no entry or an unknown one. */
