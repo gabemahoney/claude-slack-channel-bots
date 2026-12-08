@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseDeliveryTranscriptRecord, receiptTextMatches } from '../src/delivery-receipt.ts'
 import { CLAUDE_COVERED_FORM_A_FIXTURE_VERSION } from './fixtures/claude-covered-versions.ts'
+import { MIN_CLAUDE_CODE_VERSION, LIVE_CLAUDE_CODE_VERSION } from './test-helpers/agent-director-versions.ts'
 import { auditReceipts, personaTranscripts, readTranscripts, receiptTakes } from './integration/fixtures/transcript-receipts.ts'
 import * as receiptEvidence from './integration/fixtures/transcript-receipts.ts'
 import { completedAIReadback } from './real-agent/ai-readback.ts'
@@ -358,10 +359,10 @@ describe.each(['wait_turn', 'steer_turn'] as const)('D-prime %s send mode with F
     expect(() => completedAIReadback(readEvidence(h))).toThrow(missingReceipt)
   })
 
-  test.each(['2.1.280', '2.1.296'])('D-prime preserves receipt identity and the exclusive next acceptance on %s', version => {
+  test.each([MIN_CLAUDE_CODE_VERSION, LIVE_CLAUDE_CODE_VERSION])('D-prime preserves receipt identity and the exclusive next acceptance on %s', version => {
     const h = modeFixture()
     h.rows[1].version = version
-    if (version === '2.1.280') h.rows[1].origin = { kind: 'task-notification' }
+    if (version === MIN_CLAUDE_CODE_VERSION) h.rows[1].origin = { kind: 'task-notification' }
     h.journal[3].at = h.taken - 159
     expect(completedAIReadback(readEvidence(h)).receipt_uuid).toBe('take')
     h.journal.push({ kind: 'accepted', seq: 2, received_at: h.taken })
