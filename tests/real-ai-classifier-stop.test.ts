@@ -2502,7 +2502,7 @@ test.each(['AC11 route', 'AC15 notification', 'AC15 information', 'AC15 assistan
     mkdirSync(state); mkdirSync(retained)
     const secret = 'PRIVATE_VALUE_ONLY', token = fakeToken(BOT_TOKEN_PREFIX, 'native-shape')
     const nested = { enabled: true, empty: null, items: [secret], count: 982736451,
-      deeper: { hidden: secret }, 'invalid.key': 'Bearer PRIVATE_VALUE_ONLY', ['k'.repeat(65)]: token }
+      deeper: { level3: { level4: { level5: { hidden: secret } } } }, 'invalid.key': 'Bearer PRIVATE_VALUE_ONLY', ['k'.repeat(65)]: token }
     const e = scenario.startsWith('AC15') ? multipartAC15() : ordinaryEvidence()
     const record = scenario === 'AC11 route'
       ? { type: 'api-request-route', sessionId: 'session', notification: nested }
@@ -2527,18 +2527,22 @@ test.each(['AC11 route', 'AC15 notification', 'AC15 information', 'AC15 assistan
       expect(lines[0]).toStartWith('real-agent-failure-evidence: ')
       const value = JSON.parse(lines[0]!.slice('real-agent-failure-evidence: '.length))
       expect(value.event).toBe('native-record-shape')
-      expect(value.record_type).toBe(record.type)
+      expect(value).not.toHaveProperty('record_type')
       expect(value.keys.map((field: any) => field.key)).toEqual(Object.keys(record).sort().map(key => /^[A-Za-z0-9_-]{1,64}$/.test(key) ? key : '<invalid-key>'))
       expect(value.keys.find((field: any) => field.key === 'notification').keys).toEqual([
-        { key: 'count', type: 'number' }, { key: 'deeper', type: 'object' }, { key: 'empty', type: 'null' },
-        { key: 'enabled', type: 'bool' }, { key: '<invalid-key>', type: 'string' }, { key: 'items', type: 'array' },
+        { key: 'count', type: 'number' }, { key: 'deeper', type: 'object', keys: [
+          { key: 'level3', type: 'object', keys: [{ key: 'level4', type: 'object', keys: [
+            { key: 'level5', type: 'object', truncated: true },
+          ] }] },
+        ] }, { key: 'empty', type: 'null' },
+        { key: 'enabled', type: 'bool' }, { key: '<invalid-key>', type: 'string' }, { key: 'items', type: 'array', items: [{ type: 'string' }] },
         { key: '<invalid-key>', type: 'string' },
       ])
       const disk = readFileSync(join(retained, 'real-agent-failures.jsonl'), 'utf8')
       expect(disk.trim().split('\n')).toHaveLength(1)
       expect(JSON.parse(disk)).toEqual(value)
       const seen = readFileSync(join(state, 'native-record-shapes.json'), 'utf8')
-      for (const fragment of [secret, '982736451', 'invalid.key', 'x'.repeat(65), 'k'.repeat(65), 'hidden', 'part-1', 'end_turn', 'Bearer', token]) {
+      for (const fragment of [secret, '982736451', 'invalid.key', 'x'.repeat(65), 'k'.repeat(65), 'hidden', 'part-1', 'end_turn', 'Bearer', token, record.type]) {
         expect(lines.join('') + disk + seen).not.toContain(fragment)
       }
       expect(() => run()).toThrow((error as Error).message)
@@ -2610,12 +2614,13 @@ test.each(['AC11', 'AC15'])('C-x actual %s CLI retains schemas through the job e
     expect(code).toBe(1)
     expect(lines).toHaveLength(1)
     const shape = JSON.parse(lines[0]!.slice('real-agent-failure-evidence: '.length))
-    expect(shape).toMatchObject({ event: 'native-record-shape', record_type: value.type })
+    expect(shape.event).toBe('native-record-shape')
+    expect(shape).not.toHaveProperty('record_type')
     expect(shape.keys.find((field: any) => field.key === 'notification')).toEqual({ key: 'notification', type: 'object', keys: [{ key: 'status', type: 'string' }] })
     const disk = readFileSync(join(retained, 'real-agent-failures.jsonl'), 'utf8')
     expect(disk.trim().split('\n')).toHaveLength(1)
     expect(JSON.parse(disk)).toEqual(shape)
-    for (const fragment of ['PRIVATE_BLOB_TEXT', 'PRIVATE_NOTIFICATION_TEXT', 'a'.repeat(64)]) expect(disk + lines.join('')).not.toContain(fragment)
+    for (const fragment of ['PRIVATE_BLOB_TEXT', 'PRIVATE_NOTIFICATION_TEXT', 'a'.repeat(64), value.type]) expect(disk + lines.join('')).not.toContain(fragment)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
@@ -2667,4 +2672,225 @@ test.each(['spoof', 'isolation'] as const)('D-prime actual %s CLI rejects delive
   expect(result.code).toBe(1)
   expect(result.errors).toEqual([caller === 'spoof' ? 'spoof has no exact own native user receipt' : 'hazard native receipt missing or ambiguous'])
   expect(() => completedAIReadback(e)).toThrow('AI readback has missing/ambiguous own receipt')
+})
+
+
+// Part 1 only: this helper observes an existing AC15 rejection, never accepts a
+// request echo. All diagnostic channels and files are checked before cleanup.
+function inspectDeepShape(record: any, inspect: (shape: any, captured: string) => void) {
+  const root = mkdtempSync(join(tmpdir(), 'deep-native-shape-')), state = join(root, 'state'), evidence = join(root, 'evidence')
+  mkdirSync(state); mkdirSync(evidence)
+  try {
+    const e = multipartAC15()
+    e.own.push(ac15ToolsUsed(e, record))
+    const error = rejectedShape(() => completedAIReadback(e)), lines: string[] = []
+    readbackOracle.reportNativeShapeFailure(error, state, evidence, line => lines.push(line))
+    readbackOracle.reportNativeShapeFailure(rejectedShape(() => completedAIReadback(e)), state, evidence, line => lines.push(line))
+    expect(lines).toHaveLength(1)
+    const shape = JSON.parse(lines[0]!.slice('real-agent-failure-evidence: '.length))
+    const retained = join(evidence, 'real-agent-failures.jsonl'), dedup = join(state, 'native-record-shapes.json')
+    const disk = readFileSync(retained, 'utf8'), seen = readFileSync(dedup, 'utf8')
+    expect(JSON.parse(disk)).toEqual(shape)
+    expect(() => completedAIReadback(e)).toThrow((error as Error).message)
+    inspect(shape, lines.join('') + disk + seen)
+    assertNoLeak({ lines, result: shape, errors: [error], evidence: writtenFile(retained), dedup: writtenFile(dedup) })
+  } finally { rmSync(root, { recursive: true, force: true }) }
+}
+
+function deepBlob() {
+  return { type: 'api-request-blob', sessionId: 'session', hash: 'a'.repeat(64), message: {
+    role: 'user', content: [
+      { type: 'text', text: 'PRIVATE_TEXT_VALUE', cache_control: { type: 'PRIVATE_CACHE_VALUE' } },
+      { type: 'tool_result', tool_use_id: 'PRIVATE_TOOL_ID', content: ['PRIVATE_TOOL_RESULT'] },
+    ], output_config: { format: { schema: { properties: { answer: { type: 'PRIVATE_SCHEMA_VALUE' } } } } },
+  } }
+}
+const DEEP_BLOB_SHAPE = { event: 'native-record-shape', keys: [
+  { key: 'hash', type: 'string' },
+  { key: 'message', type: 'object', keys: [
+    { key: 'content', type: 'array', items: [
+      { type: 'object', keys: [
+        { key: 'cache_control', type: 'object', keys: [{ key: 'type', type: 'string' }] },
+        { key: 'text', type: 'string' }, { key: 'type', type: 'string' },
+      ] },
+      { type: 'object', keys: [
+        { key: 'content', type: 'array', items: [{ type: 'string' }] },
+        { key: 'tool_use_id', type: 'string' }, { key: 'type', type: 'string' },
+      ] },
+    ] },
+    { key: 'output_config', type: 'object', keys: [{ key: 'format', type: 'object', keys: [
+      { key: 'schema', type: 'object', keys: [{ key: 'properties', type: 'object', truncated: true }] },
+    ] }] },
+    { key: 'role', type: 'string' },
+  ] },
+  { key: 'sessionId', type: 'string' }, { key: 'type', type: 'string' },
+] }
+
+test('deep shape diagnostics pin request content blocks and output_config without values', () => {
+  inspectDeepShape(deepBlob(), (shape, captured) => {
+    expect(shape).toEqual(DEEP_BLOB_SHAPE)
+    for (const value of ['api-request-blob', JSON.stringify('session'), 'a'.repeat(64), 'user', 'tool_result', 'PRIVATE_TEXT_VALUE',
+      'PRIVATE_CACHE_VALUE', 'PRIVATE_TOOL_ID', 'PRIVATE_TOOL_RESULT', 'PRIVATE_SCHEMA_VALUE']) expect(captured).not.toContain(value)
+  })
+})
+
+test('deep shape diagnostics omit nested values, block discriminators and array scalars at every depth', () => {
+  const token = fakeToken(BOT_TOKEN_PREFIX, 'deep-native-shape'), secret = 'PRIVATE_DEEP_VALUE', number = 987654321
+  function poison(depth: number): any {
+    return { type: token, text: secret, number, bool: true, empty: null, 'invalid.key': token,
+      items: [token, secret, number, true, null, ...(depth < 6 ? [poison(depth + 1)] : [])] }
+  }
+  const blob = deepBlob()
+  blob.message.content = [poison(1)]
+  inspectDeepShape(blob, (shape, captured) => {
+    expect(shape).not.toHaveProperty('record_type')
+    for (const value of [token, secret, String(number), 'invalid.key', 'api-request-blob', 'PRIVATE_SCHEMA_VALUE']) expect(captured).not.toContain(value)
+  })
+})
+
+test.each(['object', 'array'])('deep shape diagnostics bound object depth and consecutive-array nesting independently: %s', kind => {
+  // Record is object depth 0; objects through depth 4 expand. Arrays consume
+  // no object depth, but a fifth array without an intervening object truncates.
+  const record = { ...deepBlob(), payload: kind === 'object'
+    ? { a: { b: { c: { d: { secretBeyondLimit: 'PRIVATE_BEYOND_DEPTH' } } } } }
+    : [[[[[{ secretBeyondLimit: 'PRIVATE_BEYOND_DEPTH' }]]]]] }
+  inspectDeepShape(record, (shape, captured) => {
+    const payload = shape.keys.find((field: any) => field.key === 'payload')
+    if (kind === 'object') expect(payload).toEqual({ key: 'payload', type: 'object', keys: [
+      { key: 'a', type: 'object', keys: [{ key: 'b', type: 'object', keys: [{ key: 'c', type: 'object', keys: [
+        { key: 'd', type: 'object', truncated: true },
+      ] }] }] },
+    ] })
+    else expect(payload).toEqual({ key: 'payload', type: 'array', items: [{ type: 'array', items: [
+      { type: 'array', items: [{ type: 'array', items: [{ type: 'array', truncated: true }] }] },
+    ] }] })
+    expect(captured).not.toContain('secretBeyondLimit')
+    expect(captured).not.toContain('PRIVATE_BEYOND_DEPTH')
+  })
+})
+
+test.each([16, 17])('deep shape diagnostics cap distinct array element schemas at 16: %s', count => {
+  const record = { ...deepBlob(), samples: [
+    ...Array.from({ length: 32 }, () => ({ field0: 'PRIVATE_ONE', type: 'PRIVATE_BLOCK_TYPE' })),
+    ...Array.from({ length: count - 1 }, (_, index) => ({ type: 'PRIVATE_DIFFERENT_VALUE', ['field' + (index + 1)]: 'PRIVATE_TWO' })),
+  ] }
+  inspectDeepShape(record, (shape, captured) => {
+    const array = shape.keys.find((field: any) => field.key === 'samples')
+    expect(array.items).toHaveLength(16)
+    expect(array.truncated).toBe(count > 16 ? true : undefined)
+    expect(array.items).toEqual(expect.arrayContaining(Array.from({ length: 16 }, (_, index) => ({ type: 'object', keys: [
+      { key: 'field' + index, type: 'string' }, { key: 'type', type: 'string' },
+    ] }))))
+    for (const value of ['PRIVATE_ONE', 'PRIVATE_TWO', 'PRIVATE_BLOCK_TYPE', 'PRIVATE_DIFFERENT_VALUE']) expect(captured).not.toContain(value)
+  })
+})
+
+test('deep shape diagnostics deduplicate equivalent nested array schemas in stable order', () => {
+  const record = { ...deepBlob(), samples: [['PRIVATE_A', null], [null, 'PRIVATE_B'], ['PRIVATE_C', null]] }
+  inspectDeepShape(record, (shape, captured) => {
+    expect(shape.keys.find((field: any) => field.key === 'samples')).toEqual({ key: 'samples', type: 'array', items: [
+      { type: 'array', items: [{ type: 'null' }, { type: 'string' }] },
+    ] })
+    for (const value of ['PRIVATE_A', 'PRIVATE_B', 'PRIVATE_C']) expect(captured).not.toContain(value)
+  })
+})
+
+test('deep shape pins catch a mutation that removes recursion from the actual projector', () => {
+  const source = readFileSync(new URL('./real-agent/ai-readback.ts', import.meta.url), 'utf8')
+  const projection = source.slice(source.indexOf('const nativeShapes ='), source.indexOf('function checkNativeRecord'))
+    .replace(/^export /gm, '')
+  const signature = 'function shapeKeys(value: unknown, depth = 0): object[] {'
+  expect(projection).toContain(signature)
+  const project = (code: string) => new Function(new Bun.Transpiler({ loader: 'ts' }).transformSync(`${code}
+    const error = new Error('shape mutation control');
+    return record => { nativeShapeError(error, record); return nativeShapes.get(error); };
+  `))() as (record: unknown) => unknown
+  expect(project(projection)(deepBlob())).toEqual(DEEP_BLOB_SHAPE)
+  const withoutRecursion = projection.replace(signature, signature + '\n  if (depth > 0) return []')
+  expect(() => expect(project(withoutRecursion)(deepBlob())).toEqual(DEEP_BLOB_SHAPE)).toThrow()
+})
+
+
+test('deep shape diagnostics distinguish inner tool_result block keys and polling dedup identities', () => {
+  const root = mkdtempSync(join(tmpdir(), 'inner-tool-result-shape-')), state = join(root, 'state'), evidence = join(root, 'evidence')
+  mkdirSync(state); mkdirSync(evidence)
+  try {
+    const arrays = [
+      [{ type: 'text', text: 'private body' }],
+      [{ type: 'tool_reference', tool_name: 'private name', extra_unpinned_field: { changed: true } }],
+    ]
+    const innerShapes = [
+      { type: 'object', keys: [{ key: 'text', type: 'string' }, { key: 'type', type: 'string' }] },
+      { type: 'object', keys: [
+        { key: 'extra_unpinned_field', type: 'object', keys: [{ key: 'changed', type: 'bool' }] },
+        { key: 'tool_name', type: 'string' }, { key: 'type', type: 'string' },
+      ] },
+    ]
+    const lines: string[] = [], errors: unknown[] = [], expected: any[] = []
+    for (const [index, content] of arrays.entries()) {
+      const blob = deepBlob(), e = multipartAC15()
+      const record = { ...blob, message: { ...blob.message,
+        content: [{ type: 'tool_result', tool_use_id: 'private id', content }] } }
+      e.own.push(ac15ToolsUsed(e, record))
+      const error = rejectedShape(() => completedAIReadback(e))
+      errors.push(error)
+      for (let poll = 0; poll < 2; poll++) readbackOracle.reportNativeShapeFailure(error, state, evidence, line => lines.push(line))
+      const pin: any = structuredClone(DEEP_BLOB_SHAPE)
+      pin.keys.find((field: any) => field.key === 'message').keys.find((field: any) => field.key === 'content').items = [
+        { type: 'object', keys: [
+          { key: 'content', type: 'array', items: [innerShapes[index]] },
+          { key: 'tool_use_id', type: 'string' }, { key: 'type', type: 'string' },
+        ] },
+      ]
+      expected.push(pin)
+      expect(() => completedAIReadback(e)).toThrow((error as Error).message)
+    }
+    expect(lines).toHaveLength(2)
+    const results = lines.map(line => JSON.parse(line.slice('real-agent-failure-evidence: '.length)))
+    expect(results).toEqual(expected)
+    expect(lines[0]).not.toBe(lines[1])
+    const retained = join(evidence, 'real-agent-failures.jsonl'), dedup = join(state, 'native-record-shapes.json')
+    const disk = readFileSync(retained, 'utf8'), seen = readFileSync(dedup, 'utf8')
+    expect(disk.trim().split('\n').map(line => JSON.parse(line))).toEqual(expected)
+    expect(JSON.parse(seen)).toEqual(lines)
+    for (const value of ['private body', 'private name', 'private id', 'tool_reference', 'tool_result', '"type":"text"']) {
+      expect(lines.join('') + disk + seen).not.toContain(value)
+    }
+    assertNoLeak({ lines, results, errors, evidence: writtenFile(retained), dedup: writtenFile(dedup) })
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+
+test('deep shape diagnostics reset the array-only nesting limit at each object', () => {
+  const wrap = (value: unknown) => Array.from({ length: 4 }).reduce<unknown>(nested => [nested], value)
+  const record = { ...deepBlob(), payload: wrap({ again: wrap({ visible: 'PRIVATE_RESET_VALUE' }) }) }
+  inspectDeepShape(record, (shape, captured) => {
+    expect(shape.keys.find((field: any) => field.key === 'payload')).toEqual({ key: 'payload', type: 'array', items: [
+      { type: 'array', items: [{ type: 'array', items: [{ type: 'array', items: [
+        { type: 'object', keys: [{ key: 'again', type: 'array', items: [
+          { type: 'array', items: [{ type: 'array', items: [{ type: 'array', items: [
+            { type: 'object', keys: [{ key: 'visible', type: 'string' }] },
+          ] }] }] },
+        ] }] },
+      ] }] }] },
+    ] })
+    expect(captured).not.toContain('PRIVATE_RESET_VALUE')
+  })
+})
+
+test('deep shape diagnostics keep object depth bounded through transparent arrays', () => {
+  const record = { ...deepBlob(), payload: [{ a: [{ b: [{ c: [{ d: [{ secretBeyondLimit: 'PRIVATE_OBJECT_LIMIT' }] }] }] }] }] }
+  inspectDeepShape(record, (shape, captured) => {
+    expect(shape.keys.find((field: any) => field.key === 'payload')).toEqual({ key: 'payload', type: 'array', items: [
+      { type: 'object', keys: [{ key: 'a', type: 'array', items: [
+        { type: 'object', keys: [{ key: 'b', type: 'array', items: [
+          { type: 'object', keys: [{ key: 'c', type: 'array', items: [
+            { type: 'object', keys: [{ key: 'd', type: 'array', items: [{ type: 'object', truncated: true }] }] },
+          ] }] },
+        ] }] },
+      ] }] },
+    ] })
+    expect(captured).not.toContain('secretBeyondLimit')
+    expect(captured).not.toContain('PRIVATE_OBJECT_LIMIT')
+  })
 })

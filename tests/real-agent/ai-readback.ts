@@ -13,18 +13,42 @@ const nativeShapes = new WeakMap<Error, object>()
 const shapeKey = (key: string): string => /^[A-Za-z0-9_-]{1,64}$/.test(key) ? key : '<invalid-key>'
 const jsonType = (value: unknown): string => value === null ? 'null' : Array.isArray(value) ? 'array'
   : typeof value === 'boolean' ? 'bool' : typeof value
-function shapeKeys(value: unknown, nested = true): object[] {
+const SHAPE_MAX_OBJECT_DEPTH = 4
+const SHAPE_MAX_ARRAY_DEPTH = 4
+const SHAPE_MAX_ITEMS = 16
+interface NativeValueShape { type: string; keys?: object[]; items?: NativeValueShape[]; truncated?: true }
+
+// Record is object depth 0; objects through depth 4 expand. Arrays do not
+// consume object depth. Independently truncate a fifth consecutive array;
+// encountering an object resets that array-only nesting budget.
+function valueShape(value: unknown, objectDepth: number, arrayDepth = 0): NativeValueShape {
+  const type = jsonType(value)
+  if (value === null || typeof value !== 'object') return { type }
+  if (!Array.isArray(value)) {
+    const depth = objectDepth + 1
+    return depth > SHAPE_MAX_OBJECT_DEPTH ? { type, truncated: true } : { type, keys: shapeKeys(value, depth) }
+  }
+  if (arrayDepth >= SHAPE_MAX_ARRAY_DEPTH) return { type, truncated: true }
+  const distinct = new Map<string, NativeValueShape>()
+  let truncated = false
+  for (const item of value) {
+    const shape = valueShape(item, objectDepth, arrayDepth + 1)
+    // Sorted keys and nested items make this a stable, values-free identity.
+    const serialized = JSON.stringify(shape)
+    if (distinct.has(serialized)) continue
+    if (distinct.size === SHAPE_MAX_ITEMS) { truncated = true; break }
+    distinct.set(serialized, shape)
+  }
+  const shape: NativeValueShape = { type, items: [...distinct].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([, shape]) => shape) }
+  if (truncated) shape.truncated = true
+  return shape
+}
+function shapeKeys(value: unknown, depth = 0): object[] {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return []
-  return Object.keys(value).sort().map(key => {
-    const child = (value as Record<string, unknown>)[key]
-    return { key: shapeKey(key), type: jsonType(child),
-      ...(nested && child !== null && typeof child === 'object' && !Array.isArray(child) ? { keys: shapeKeys(child, false) } : {}) }
-  })
+  return Object.keys(value).sort().map(key => ({ key: shapeKey(key), ...valueShape((value as Record<string, unknown>)[key], depth) }))
 }
 export function nativeShapeError<T extends Error>(error: T, record: unknown): T {
-  const type = record !== null && typeof record === 'object' ? (record as Record<string, unknown>).type : undefined
-  nativeShapes.set(error, { event: 'native-record-shape', record_type: typeof type === 'string' ? shapeKey(type) : '<invalid-key>',
-    keys: shapeKeys(record) })
+  nativeShapes.set(error, { event: 'native-record-shape', keys: shapeKeys(record) })
   return error
 }
 function checkNativeRecord(value: unknown, reason: string, entry: TranscriptEntry): asserts value {
