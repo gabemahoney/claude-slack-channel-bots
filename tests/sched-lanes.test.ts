@@ -149,8 +149,22 @@ describe('scheduler plan and options', () => {
     expect(p.jobs.filter(j => j.part === 'bursts')).toHaveLength(17)
     expect(p.jobs.filter(j => j.part === 'codex' && !j.codex)).toHaveLength(1)
     expectHeavyContents(p, matrix)
+    const upgrade = 'test-75-fmk-agent-delivery-upgrade.sh'
+    expect(p.otherLanes.local).toEqual([upgrade])
+    expect(p.otherLanes.lane1).not.toContain(upgrade)
+    expect(p.otherLanes.lane1.map(ci.fileNameNumber)).toEqual([
+      2, 3, 4, 0, 5, 6, 7, 8, 9, 10, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+      23, 24, 25, 26, 27, 28, 29, 30, 42, 43, 46, 49, 50, 65, 66, 67, 68, 69, 72, 73, 74,
+    ])
     expect(p.otherLanes.lane2a).toHaveLength(11)
     expect(p.otherLanes.exclusive).toEqual(['test-31-fmk-ack-burst.sh'])
+    const integration = ci.sortCanonical(readdirSync(join(repo, 'tests/integration'))
+      .filter(file => ci.SCRIPT_FILE_NAME_PATTERN.test(file) && ci.fileNameNumber(file) !== 1))
+    expect(p.integrationScripts).toEqual(integration)
+    const partition = [...Object.values(p.otherLanes).flat(), ...p.jobs.filter(j => !j.matrix && !j.codex).map(j => j.scripts[1]!)]
+    expect(ci.sortCanonical(partition)).toEqual(integration)
+    expect(p.jobs).toHaveLength(22)
+    expect(p.jobs.some(j => j.scripts.includes(upgrade))).toBe(false)
     expect(() => assertCoverage(p, modules)).not.toThrow()
     for (const job of p.jobs.filter(j => !j.matrix && !j.codex)) expect(job.timeoutMinutes * 60 - job.deadlineSeconds).toBeGreaterThanOrEqual(600)
   })
@@ -162,6 +176,37 @@ describe('scheduler plan and options', () => {
       p => { p.jobs.find(j => j.matrix)!.matrix!.invocations[0]!.trial = 2 },
     ]
     for (const mutate of change) { const p = plan(); mutate(p); expect(() => assertCoverage(p, modules)).toThrow() }
+  })
+  test.each([
+    ['missing Local field', (p: Plan) => { delete (p.otherLanes as Partial<Plan['otherLanes']>).local }, 'Local lane coverage drift'],
+    ['missing Local entry', (p: Plan) => { p.otherLanes.local = [] }, 'Local lane coverage drift'],
+    ['duplicate Local entry', (p: Plan) => { p.otherLanes.local.push(p.otherLanes.local[0]!) }, 'Local lane coverage drift'],
+    ['Test 75 in Lane 1 and Local', (p: Plan) => { p.otherLanes.lane1.push(p.otherLanes.local[0]!) }, 'Lane overlap'],
+    ['Test 75 moved back to Lane 1', (p: Plan) => { p.otherLanes.lane1.push(...p.otherLanes.local); p.otherLanes.local = [] }, 'Local lane coverage drift'],
+    ['extra Local entry', (p: Plan) => { p.otherLanes.local.push(p.otherLanes.lane1[0]!) }, 'Local lane coverage drift'],
+    ['missing Lane 1 entry', (p: Plan) => { p.otherLanes.lane1.pop() }, 'Integration lane coverage drift'],
+    ['extra Lane 1 entry', (p: Plan) => { p.otherLanes.lane1.push('test-999-fixture.sh') }, 'Integration lane coverage drift'],
+    ['duplicate saved inventory entry', (p: Plan) => { p.integrationScripts.push(p.integrationScripts[0]!) }, 'Integration lane coverage drift'],
+    ['missing saved inventory', (p: Plan) => { delete (p as Partial<Plan>).integrationScripts }, 'Integration lane coverage drift'],
+  ] as const)('saved coverage refuses %s', (_name, mutate, reason) => {
+    // Round-trip the saved Plan so this guard is independent of makePlan's check.
+    const p: Plan = JSON.parse(JSON.stringify(plan()))
+    expect(() => assertCoverage(p, modules)).not.toThrow()
+    mutate(p)
+    expectGateRefusal(() => assertCoverage(p, modules), reason)
+    assertNoLeak(p)
+  })
+  test('archived Test 75 is classified by number without changing earlier lanes or jobs', async () => {
+    const f = await gateArchive(NINE_GATE_COMMIT), before = makePlan(f.tree, f.archived, f.inputs)
+    expect(before.otherLanes.local).toEqual([])
+    const upgrade = 'test-75-fixture-upgrade.sh'
+    writeFileSync(join(f.tree, 'tests/integration', upgrade), '#!/bin/sh\n# ci-requires: test-1\nexit 0\n')
+    const after = makePlan(f.tree, f.archived, f.inputs)
+    expect(after.otherLanes).toEqual({ ...before.otherLanes, local: [upgrade] })
+    expect(after.integrationScripts).toEqual(f.archived.ci.sortCanonical([...before.integrationScripts, upgrade]))
+    expect(after.jobs).toEqual(before.jobs)
+    expect(() => assertCoverage(after, f.archived)).not.toThrow()
+    assertNoLeak({ before, after })
   })
   test('strict SHA and part selection; scheduler-only subsets remain incomplete', () => {
     for (const value of ['HEAD', 'abcd', sha + '\n', 'z'.repeat(40)]) expect(() => fullCommit(value)).toThrow()
@@ -2036,17 +2081,27 @@ describe('per-script selection regression', () => {
     expect(calls).toEqual([])
     expect(JSON.parse(readFileSync(join(f.root, 'jobs.json'), 'utf8'))).toEqual(s)
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
-  test('without selection the plan and commands are byte-identical to the committed kit; parts keep their existing behavior', async () => {
+  test('without selection legacy Plan fields and commands are byte-identical; inventory and Local are explicit schema additions', async () => {
     const root = scratch(), commit = '770b2ef1c9e90dad7c2d469bd1fdb17839cd94d7'
     const tree = archiveCommit(repo, commit, root), archived = await commitModules(tree)
-    const f = { root, tree, archived, p: { ...plan(), commit } }
+    const { latest, parts, model, aiModel, baseUrl } = plan()
+    const f = { root, tree, archived, p: { commit, latest, parts, model, aiModel, baseUrl } }
     const before = await import(join(f.tree, 'scripts/sched-lanes/plan.ts')) as typeof planApi
     const previousScheduler = await import(join(f.tree, 'scripts/sched-lanes/scheduler.ts')) as typeof import('../scripts/sched-lanes/scheduler.ts')
     const baseline = before.makePlan(f.tree, f.archived, f.p), current = makePlan(f.tree, f.archived, f.p)
+    // This pinned tree predates Test 75. Only these two schema fields may
+    // differ; compare every legacy field, including all job bytes, below.
+    const { integrationScripts, otherLanes: { local, ...otherLanes }, ...legacyCurrent } = current
+    expect(Object.hasOwn(baseline, 'integrationScripts')).toBe(false)
+    expect(Object.hasOwn(baseline.otherLanes, 'local')).toBe(false)
+    expect(integrationScripts).toEqual(f.archived.ci.sortCanonical(readdirSync(join(tree, 'tests/integration'))
+      .filter(file => f.archived.ci.SCRIPT_FILE_NAME_PATTERN.test(file) && f.archived.ci.fileNameNumber(file) !== 1)))
+    expect(local).toEqual([])
+    expect(current.jobs).toEqual(baseline.jobs)
     const beforeDir = join(root, 'baseline'), afterDir = join(root, 'current')
     mkdirSync(beforeDir); mkdirSync(afterDir)
     saveJson(join(beforeDir, 'plan.json'), { ...baseline, inventoryCounts: before.inventoryCounts(baseline) })
-    saveJson(join(afterDir, 'plan.json'), { ...current, inventoryCounts: planApi.inventoryCounts(current) })
+    saveJson(join(afterDir, 'plan.json'), { ...legacyCurrent, otherLanes, inventoryCounts: planApi.inventoryCounts(current) })
     expect(readFileSync(join(afterDir, 'plan.json'))).toEqual(readFileSync(join(beforeDir, 'plan.json')))
     expect(Object.hasOwn(current, 'selection')).toBe(false)
     const s = state(current), jobs = current.jobs.filter(j => j.executor === 'scheduler')

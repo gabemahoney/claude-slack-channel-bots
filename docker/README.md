@@ -2914,6 +2914,18 @@ from the npm package.
 
 ### Commands and evidence
 
+The derived `plan.json` records `integrationScripts` excluding repeated test-1
+bootstrap and an exactly-once integration workload partition. Test 75 belongs
+to `otherLanes.local`, outside Lane 1; commits predating it have an empty Local
+list. The kit schedules only its burst/heavy/Codex jobs, not `otherLanes` entries.
+
+Run Local Test 75 separately in one network-capable disposable-container
+`/ci --ad-candidate-dist <frozen-0.19.0-dist> test-75` invocation during candidate
+qualification. It requires the exact published 0.19.4 bridge and verified
+historical AD artifacts; retain its code/package/runtime/client identities,
+SELECTIVE verdict and evidence location alongside the other lanes at the same
+commit. See [Test 75 and the complete partition](../tests/README.md#two-lane-integration-procedure).
+
 Use a full 40-hex commit and a new output directory. The driver archives that
 commit, packs it with `npm pack --ignore-scripts`, imports its classifiers
 and matrix, resolves Claude runtime-latest once, and generates self-contained
@@ -3530,6 +3542,9 @@ forms above, with PASS and dry preparation exiting 3, never 0.
 covers the commit-derived inventory and appears on stdout and in `report.md`.
 `plan.json` and `verdict.json` expose the same derived `inventoryCounts`:
 `claudeByContainer`, `claude`, `codex` and `total`.
-A full release check also requires the same commit's lane 1, lane 2a and
-exclusive test-31 verdicts. Selective sub-results never replace that combined
-gate. `merge DIR` reads existing results and never submits work.
+A full release check also requires the same commit's lane 1, lane 2a,
+exclusive test-31 and separate Local test-75 verdicts, identities and evidence,
+accounted against the derived complete population. Selective sub-results never
+replace that combined gate or the outstanding Published-client FULL gate.
+`merge DIR` reads existing kit results and never submits work; it neither
+runs Local Test 75 nor establishes that external lane's pass.

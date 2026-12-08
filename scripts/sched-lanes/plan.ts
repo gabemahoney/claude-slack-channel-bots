@@ -25,7 +25,8 @@ export interface ScriptSelection { scripts?: string[]; claudeVersions?: string[]
 export interface Plan {
   commit: string; latest: string; parts: Part[]; model: string; aiModel: string; baseUrl: string
   codexModel: string; pids: number; canaryBytes: number; jobs: Job[]
-  otherLanes: { lane1: string[]; lane2a: string[]; exclusive: string[] }
+  integrationScripts: string[] // Commit inventory, excluding the repeated test-1 prerequisite.
+  otherLanes: { lane1: string[]; lane2a: string[]; exclusive: string[]; local: string[] }
   candidate?: Candidate
   selection?: ScriptSelection
   selectedHeavyJobs?: Job[]
@@ -48,6 +49,7 @@ export function jobTimeout(expected: number, ci: Pick<typeof Ci, 'shardLimitMs'>
   return { timeoutMinutes, deadlineSeconds }
 }
 const LANE2B = [41, 44, 45, 48, ...Array.from({ length: 14 }, (_, i) => 51 + i)]
+const LOCAL_TEST_NUMBER = 75
 // Reviewed coverage floor, independent of the commit's growing inventory.
 const REVIEWED_GATE_SLUGS = ['order', 'keys', 'compact', 'restarts', 'crash', 'mcp', 'cron', 'fidelity', 'downgrade']
 const HEAVY_COMMON = [
@@ -79,7 +81,7 @@ const PLANNING_REFUSALS = [
   HEAVY_KEEP_GOING_REFUSAL,
   'COMMIT must be a full 40-hex SHA', 'Missing positive duration estimate', 'Invalid committed shard limit', 'Timeout exceeds scheduler limit',
   'Lane 2b coverage drift: expected exactly 18 scripts (41,44,45,48,51–64)', 'Lane 2b executor partition drift',
-  'Lane overlap', 'Lane job must run test-1 and exactly one script', 'Duplicate or missing planned job',
+  'Lane overlap', 'Integration lane coverage drift', 'Local lane coverage drift', 'Lane job must run test-1 and exactly one script', 'Duplicate or missing planned job',
   'Heavy executor partition drift', 'Duplicate heavy invocation', 'No test-1', 'Burst/Codex overlap', 'Lane prerequisites changed',
   // Selectors and driver arguments.
   'Invalid or duplicate --parts', 'Invalid or duplicate script selection', 'Invalid script selection',
@@ -325,6 +327,10 @@ export function assertCoverage(plan: Plan, modules: Modules): void {
   if (lane.filter(j => j.part === 'bursts' && j.executor === 'scheduler').length !== 17
     || lane.filter(j => j.part === 'codex' && j.executor === 'collab1' && modules.ci.fileNameNumber(j.scripts[1]!) === 41).length !== 1) throw new Error('Lane 2b executor partition drift')
   const names = lane.map(j => j.scripts[1]!)
+  const local = plan.otherLanes.local
+  if (!Array.isArray(plan.integrationScripts)) throw new Error('Integration lane coverage drift')
+  const expectedLocal = plan.integrationScripts.filter(n => modules.ci.fileNameNumber(n) === LOCAL_TEST_NUMBER)
+  if (!Array.isArray(local) || JSON.stringify(local) !== JSON.stringify(expectedLocal)) throw new Error('Local lane coverage drift')
   const outside = Object.values(plan.otherLanes).flat()
   if (new Set(outside).size !== outside.length || names.some(n => outside.includes(n))) throw new Error('Lane overlap')
   if (lane.some(j => j.scripts.length !== 2 || modules.ci.fileNameNumber(j.scripts[0]!) !== 1)) throw new Error('Lane job must run test-1 and exactly one script')
@@ -343,9 +349,11 @@ export function assertCoverage(plan: Plan, modules: Modules): void {
     const specs = (job.matrix?.invocations ?? job.codex!.invocations).map(i => `${i.script}:${i.trial}:${i.model}`)
     if (new Set(specs).size !== specs.length) throw new Error('Duplicate heavy invocation')
   }
+  if (new Set(plan.integrationScripts).size !== plan.integrationScripts.length
+    || JSON.stringify([...names, ...outside].sort()) !== JSON.stringify([...plan.integrationScripts].sort())) throw new Error('Integration lane coverage drift')
 }
 
-export function makePlan(tree: string, modules: Modules, input: Omit<Plan, 'jobs' | 'otherLanes' | 'pids' | 'codexModel' | 'canaryBytes'>): Plan {
+export function makePlan(tree: string, modules: Modules, input: Omit<Plan, 'jobs' | 'integrationScripts' | 'otherLanes' | 'pids' | 'codexModel' | 'canaryBytes'>): Plan {
   const { selection, selectedHeavyJobs: _selectedHeavyJobs, ...baseInput } = input
   const { ci, matrix, codex } = modules
   const names = ci.sortCanonical(readdirSync(join(tree, 'tests/integration')).filter(n => ci.SCRIPT_FILE_NAME_PATTERN.test(n)))
@@ -374,8 +382,11 @@ export function makePlan(tree: string, modules: Modules, input: Omit<Plan, 'jobs
   const remaining = names.filter(n => n !== test1 && !bursts.includes(n) && !codexScripts.includes(n))
   const lane2a = remaining.filter(n => n.includes('-fmk-real-') || [13, 47].includes(ci.fileNameNumber(n)!))
   const exclusive = remaining.filter(ci.isAckBurstScript)
+  // The upgrade scenario needs registry and historical-artifact network access.
+  const local = remaining.filter(n => ci.fileNameNumber(n) === LOCAL_TEST_NUMBER)
   const plan: Plan = { ...baseInput, commit: fullCommit(input.commit), codexModel: CODEX_MODEL, pids: ci.SHARD_PIDS_LIMIT, canaryBytes: ci.CANARY_BYTES, jobs,
-    otherLanes: { lane1: remaining.filter(n => !lane2a.includes(n) && !exclusive.includes(n)), lane2a, exclusive } }
+    integrationScripts: names.filter(n => n !== test1),
+    otherLanes: { lane1: remaining.filter(n => !lane2a.includes(n) && !exclusive.includes(n) && !local.includes(n)), lane2a, exclusive, local } }
   assertCoverage(plan, modules)
   assertScriptFiles(tree, plan.jobs.flatMap(job => job.matrix?.invocations.map(i => i.script) ?? job.codex?.invocations.map(i => i.script) ?? job.scripts.map(script => `integration/${script}`)))
   if (selection !== undefined) applySelection(tree, plan, modules, selection)

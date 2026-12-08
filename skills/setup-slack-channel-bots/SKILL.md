@@ -100,16 +100,19 @@ STATE_DIR="${SLACK_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-slack-cha
 ls -l "$STATE_DIR/config.json" 2>/dev/null || echo "NOT_FOUND"
 ```
 
-For an existing setup, first follow
-[Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery)
-before restarting onto the next release. Locate the existing configuration
-below, then detect the server state in Step 3 before any edit. Step 3 permits
-the Operator to start the bridge first so it can preview and confirm the edits.
+Locate the existing configuration below, then identify the installed and
+running release and server state in Step 3 before any edit. An earlier
+setup preparing an upgrade follows [Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery);
+an existing current-release setup repairs missing choices on current CSCB
+through its ordinary preview and confirmation. Missing `agent_delivery`
+alone does not identify a bridge host.
 
 When reading the existing `config.json`, list every Bot whose entry has no
 `agent_delivery`, and say exactly what to add to each:
 `"agent_delivery": "typed"` or `"agent_delivery": "busy_send"`, the Operator's
-choice per Bot. Make these edits only on the running bridge after Step 3's state checks.
+choice per Bot, with neither value preselected. For bridge preparation,
+make these edits only on the running bridge; for current-release repair,
+use the running current server after Step 3's checks.
 If none are missing, say so. Use this read-only inventory, which lists missing
 entries in configuration order, including when all Bots need a choice:
 
@@ -121,8 +124,8 @@ jq -r '.personas[] | select(has("agent_delivery") | not) | .name' "$STATE_DIR/co
   `~/.config/cscb` or `~/.claude/channels/slack`:** the host kept its state
   there under an earlier release. Don't create a configuration in the new
   folder. Use that old directory for the read-only checks in Step 3 and read
-  its existing `config.json` here. The bridge start in Step 3 moves the state
-  directory; locate it again afterwards before editing.
+  its existing `config.json` here. If an operator-managed start moves the
+  state directory, locate it again afterwards before editing.
 - **Missing:** postinstall writes a skeleton with an empty `personas` array.
   Ask the operator to run `bun src/postinstall.ts` from the package root, or to
   re-run the install's `bun pm -g trust claude-slack-channel-bots` step (README
@@ -136,8 +139,12 @@ jq -r '.personas[] | select(has("agent_delivery") | not) | .name' "$STATE_DIR/co
 
 ### Step 3 — Detect the server state
 
-Before any edit, record whether a server is running and whether the
-last-applied record exists. Steps 4 and 10 use both.
+Before any edit, identify the installed package's release using its
+`package.json` or read-only `bun pm ls -g`, and verify the running server's
+release from its startup log and process start identity. Replacing an installed
+package alone does not prove a running server changed release; resolve unknown
+version/state before directing version-dependent edits. Record whether a server
+is running and whether the last-applied record exists; Steps 4 and 10 use both.
 If Step 2 found the configuration in an old directory, use that directory as
 `STATE_DIR` in the checks below instead of the usual location.
 
@@ -155,22 +162,30 @@ fi
 If a change is already pending, tell the operator before adding to it: a
 confirmation applies everything `config.json` holds at that moment.
 
-**Existing setup upgrading to the next release:** follow
-[Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery).
-If needed, the Operator stops the existing server with its installed version
-and installs the 0.19.4 bridge. If the bridge is stopped, the Operator starts
-the 0.19.4 bridge with `claude-slack-channel-bots start` before adding or
-confirming Agent Delivery. You never run the stop or start command. If the
-bridge start moved an old state directory from Step 2, locate the configuration
-again and repeat the checks above before any edit.
+**Earlier setup preparing an upgrade:** follow
+[Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery)
+for bridge preparation and the coordinated current install; do not duplicate
+its installation sequence here. The Operator handles runtime installation and
+server start/stop; you never run them. On the running bridge, use the Operator's
+explicit choices from Step 2 and Step 10's preview/confirmation, verifying
+`reload-applied` and the applied values before the runbook continues.
 
-On the running 0.19.4 bridge, add `"agent_delivery": "typed"` or
-`"agent_delivery": "busy_send"` to each Bot using the Operator's choices from
-Step 2; read the preview, confirm and verify the successful `reload-applied`
-outcome. Then install the next release and agent-director 0.19.0 together,
-before any restart onto that release. Saving or restarting alone does not
-confirm an edit. Starting the bridge to perform this preparation comes first;
-starting the next release requires the preparation and joint install to be complete.
+**Existing current-release setup:** for each Bot missing a choice, ask for
+`typed` or `busy_send` and write only `config.json`. Confirm on the running
+current server through Step 10, then verify `reload-applied`, each value in
+`config.json.last-applied` and the affected Bots' restored service using
+[refusal and restoration checks](../debug-slack-channel-bots/SKILL.md#persona-agent-refused)
+and [reload effects](../../docs/reload.md#what-a-confirmation-applies).
+Covered restoration may replace a worker while keeping its Conversation.
+
+**Current server stopped, record present:** its next Operator-managed start
+uses the last-applied record; disk edits remain pending for a fresh preview
+and confirmation under Step 10. **Fresh install, no record:** Step 10's
+first-start case applies. Saving or restarting alone never confirms an edit
+on an adopted setup; never hand-edit its applied record or pending/apply authority.
+
+After any start that moves Step 2's old directory, locate the configuration
+again and repeat the server/record/pending checks above before any edit.
 
 ---
 
@@ -583,9 +598,11 @@ If `agent-director` isn't on `PATH`, or is older than the version the server
 needs, point the operator to the `install-cscb` skill
 (`skills/install-cscb/SKILL.md` in the package), which checks the install with
 `bun run install-check` and walks through the diagnosis. This release needs
-agent-director Phase 1, and the two are installed together through the
-docs/migration.md section "Switching over to agent-director Phase 1"; this wizard
-changes nothing in the agent-director install. The server registers its
+agent-director 0.19.0 or later for server start; the current pair follows
+[Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery).
+A successful check with a note still does not admit server start; retained
+Phase 1 pointers describe historical prerequisites and route onward there.
+This wizard changes nothing in either runtime installation. The server registers its
 agent-director template at start; an `ad-template-install` line in
 `$STATE_DIR/startup-errors.log` means that failed.
 
@@ -613,10 +630,11 @@ by hand any `PermissionRequest` entry whose `hooks[].command` ends in
 
 ### Step 10 — How the change takes effect
 
-Explain the case that matches Step 3. Link to `docs/reload.md`.
-For an existing setup upgrading, complete Step 3 before starting the next
-release; starting the bridge for its preview and confirmation is Step 3's
-earlier action.
+Explain the case that matches Step 3. Link to [Reload](../../docs/reload.md).
+Earlier-release upgrade preparation follows the maintained joint procedure;
+current-release refusal repair uses the ordinary confirmation below, without
+installing a bridge. In both cases confirm only after reviewing all current
+pending edits, not just Agent Delivery, and verify the applied outcome.
 
 - **No last-applied record** (a fresh install): the first
   `claude-slack-channel-bots start` applies `config.json` as it stands. The

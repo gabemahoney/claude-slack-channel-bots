@@ -27,10 +27,12 @@ base. The next coordinated base bump is v11 to v12.
 
 Epic 3's logical qualification runtime/client is the frozen AD RC satisfying
 the Agent Delivery floor, through `/ci --ad-candidate-dist`; committed 0.18.8
-pins and v11 stay unchanged. Qualification of the revised scripts remains
-pending the targeted RC run. See [candidate qualification](../docs/testing-guide.md#busy-send-integration-and-candidate-ad)
+pins and v11 stay unchanged. The frozen-RC run must prove the revised scripts'
+assertions; retain each invocation's code/package, runtime/client and native
+identities, verdict and evidence location with the gate records. See [candidate qualification](../docs/testing-guide.md#busy-send-integration-and-candidate-ad)
 for complete-population split SELECTIVE evidence and the separate mandatory
-Published-client gate; strict-latest admission has no bypass.
+Published-client FULL gate, which remains outstanding until its own evidence
+exists; strict-latest admission has no bypass.
 
 | Regression files | Evidence |
 |---|---|
@@ -1552,7 +1554,10 @@ assertion status after the oracle's reason. `wait_until`, `busy_active_tool`
 and the denial exit-2 handling retain their behavior.
 
 Test 102's first-launch oracle checks the persona's configured delivery mode separately.
-These scripts specify pending RC proof, not passing results.
+The frozen-RC run must prove these native delivery and intake assertions;
+retain code/package, runtime/client and native identities and each invocation's
+verdict/evidence location with the gate records. These specifications alone
+establish no runtime result.
 
 The Main Agent's RC scratch scheduler kit uses the maintained
 `docker/real-agent-job.sh`, scripts and `docker/ad-candidate-overlay.sh`, with
@@ -3006,7 +3011,9 @@ format below.
 For a full check, derive coverage from the commit's scripts and classifiers.
 Test-1 is repeated bootstrap, excluded from workload partition counts.
 Test 75 runs locally because it installs packages from the npm registry and
-downloads verified historical AD artifacts.
+downloads verified historical AD artifacts. The planner's `integrationScripts`
+inventory and `otherLanes` partition count it exactly once in `otherLanes.local`,
+absent from Lane 1; historical commits without Test 75 have an empty Local list.
 
 | Lane | Execution |
 |---|---|
@@ -3022,7 +3029,11 @@ resume and `merge DIR`. The main driver never uses SSH. A missing or failed
 collab1 part prevents PASS. Its runners need no Claude key, and the remote
 helper refuses any Claude environment variable or `GH_TOKEN`. Every workload
 belongs to one lane, with unchanged assertions,
-trial counts and pass rules. Keep the original local reference runners.
+trial counts and pass rules. The kit does not execute `otherLanes` entries;
+`merge DIR` alone neither runs Local Test 75 nor establishes its pass. Retain
+its separate same-commit script list, runtime/package/client identities,
+SELECTIVE verdict and evidence in the complete-population accounting alongside
+Lane 1, Lane 2a, exclusive Test 31 and the kit parts. Keep the original local reference runners.
 
 Burst isolation defaults to `exclusive-parallel`: two unpinned exclusive
 bursts, with host placement owned by jobsched. Run 4's measured burst times
@@ -3061,7 +3072,10 @@ Test 42 selects the image’s current runtime (committed base 0.18.8; frozen RC
 candidate overlay for this branch). Test 43 selects separately verified off-PATH
 0.17.0 through `SCENARIO_AD_START=0.17.0`, without downgrading the current store
 or changing the installed candidate client. Both check the default image and
-selected runtime against their version/commit/digest records. RC execution is pending.
+selected runtime against their version/commit/digest records. The frozen-RC run
+must prove both displayed-state paths; retain code/package identity, the candidate
+client and each selected runtime's version/commit/digest, plus each invocation's
+verdict and evidence location with the gate records.
 
 The opt-in `displayed-states` stub mode executes registered UserPromptSubmit,
 Stop and PermissionRequest commands as direct children of the tracked worker,
@@ -4324,8 +4338,10 @@ row or unavailable status; no raw input, settings, hook argv or environment dump
 Unavailable cursors/counts remain unavailable, not zero. Diagnostic failures
 cannot prevent the original one sentinel send, alter/skip either original
 barrier or replace their failure status; missing evidence proves neither
-native consumption nor an AD defect. Native qualification and new/changed-script
-duration measurements remain pending the targeted RC run.
+native consumption nor an AD defect. The frozen-RC native run must prove the
+unchanged barriers and retain code/package, runtime/client and native identities,
+per-invocation verdicts and evidence locations. Add or refresh new/changed-script
+durations only from those retained measurements.
 
 ### Scenarios 8, 23 and 24 (Tests 20 and 26)
 
@@ -4350,7 +4366,10 @@ replaces the base executable. It keeps the candidate client so this branch's new
 imports load. Exactly one `ad-below-agent-delivery-floor` record names 0.19.0
 and the joint install; version probes only, no Bot/session/Slack service, and
 the parent candidate runtime is verified afterward. No stand-in supplies this
-actual historical-runtime proof. Qualification is pending the frozen RC.
+actual historical-runtime proof. The frozen-RC run must prove this refusal and
+parent-runtime restoration; retain code/package, candidate runtime/client and
+historical binary/admin/installer identities with the per-invocation verdict
+and evidence location in the gate records.
 
 The remaining legs run in fmk mode on the selected release, with one persona, P, whose
 working directory selects the stub's `at-once` mode, and the Slack stub

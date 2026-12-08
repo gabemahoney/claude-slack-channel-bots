@@ -23,8 +23,13 @@ Targeted tests: `bun test <paths>` for the test files covering what changed, wit
 The repo's [/ci skill](../.claude/skills/ci/SKILL.md) (`$ci` on Codex): Docker-sharded run of `tests/integration`. Never pass `ANTHROPIC_*` env to it; use `CI_ANTHROPIC_*`. For lane 2b and the heavy run on this shared box, use
 `bun scripts/sched-lanes/sched-lanes.ts <full-commit-sha> --output <new-dir>`.
 Require its `SCHED-LANES PASS` and `REAL-AGENT-VERDICT PASS` together with
-passing lane 1, lane 2a and exclusive test-31 evidence at the same commit;
-missing lanes fail the combined check. Heavy counts derive from the commit's
+passing lane 1, lane 2a, exclusive test-31 and separate Local test-75 evidence
+at the same commit; missing lanes fail the combined check. Test 75 belongs
+exactly once to `otherLanes.local`, outside Lane 1; the kit does not run it,
+and `merge DIR` alone establishes no Local pass. Retain its separate
+verdict/package/runtime/client identities in the complete-population evidence;
+see [the Local invocation](../tests/README.md#two-lane-integration-procedure).
+Heavy counts derive from the commit's
 exported matrix constants, with the reviewed inventory floor and archived
 disk closure checked independently. Read the derived totals on the
 `REAL-AGENT-VERDICT` line and in `report.md`, `verdict.json` and `plan.json`.
