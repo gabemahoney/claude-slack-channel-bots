@@ -29,6 +29,142 @@ function nativeEntry(row: any, value: any, at: number, offset = at): TranscriptE
     ...parseDeliveryTranscriptRecord('claude', value) }
 }
 
+/** Job-3 shape: ToolSearch is flushed, while the entered custody call is not. */
+function unflushedBarrier() {
+  const row = { ...cannedGetResult({ instance_id: 'cscb_native', agent: 'claude', state: 'working', busy_send: 'covered', session_id: 'session' }),
+    cwd: '/scenario/work', jsonl_path: '/scenario/native.jsonl', started_at: new Date(990).toISOString() }
+  return { before: { row: structuredClone(row), at: 999 }, after: { row: structuredClone(row), at: 1002 }, lookupAt: 1001,
+    gate: 'seed' as const, nonce, entered: { gate: 'seed', nonce, at: 998 }, released: false, ended: false,
+    entries: [nativeEntry(row, { type: 'assistant', uuid: 'search', message: { role: 'assistant', stop_reason: 'tool_use',
+      content: [{ type: 'tool_use', id: 'search-id', name: 'ToolSearch', input: { query: 'select:' + CUSTODY_TOOL } }] } }, 996),
+    nativeEntry(row, { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'search-id',
+      content: [{ type: 'tool_reference', tool_name: CUSTODY_TOOL }] }] } }, 997)] }
+}
+
+test('unflushed custody tool uses the exclusive gate entry after ToolSearch', () => {
+  const b = unflushedBarrier()
+  expect(pendingToolProof(b, b.after.row.instance_id)).toEqual({
+    tool_id: null, tool_uuid: null, session_id: b.after.row.session_id, evidence: 'gate-entry',
+  })
+})
+
+const entryMutations: [string, (b: any) => void, string][] = [
+  ['missing entry', b => { delete b.entered }, 'native gate is absent, foreign or no longer pending'],
+  ['foreign entry nonce', b => { b.entered.nonce = 'foreign' }, 'native gate is absent, foreign or no longer pending'],
+  ['foreign entry gate', b => { b.entered.gate = 'head' }, 'native gate is absent, foreign or no longer pending'],
+  ['late entry', b => { b.entered.at = 1000 }, 'native gate is absent, foreign or no longer pending'],
+  ['untimed entry', b => { b.entered.at = NaN }, 'native gate is absent, foreign or no longer pending'],
+  ['released', b => { b.released = true }, 'native gate is absent, foreign or no longer pending'],
+  ['ended', b => { b.ended = true }, 'native gate is absent, foreign or no longer pending'],
+  ['waiting row', b => { b.after.row.state = 'waiting' }, 'barrier lacks own authoritative working row'],
+  ['changed session', b => { b.after.row.session_id = 'foreign' }, 'barrier changed native conversation'],
+  ['changed path', b => { b.after.row.jsonl_path = '/other' }, 'barrier changed native conversation'],
+  ['changed cwd', b => { b.after.row.cwd = '/other' }, 'barrier changed native conversation'],
+  ['uncovered row', b => { b.after.row.busy_send = 'not_covered' }, 'barrier lacks own authoritative working row'],
+  ['unbracketed lookup', b => { b.lookupAt = 1003 }, 'barrier observations do not bracket lookup'],
+]
+test.each(entryMutations)('gate entry still rejects %s', (_name, mutate, reason) => {
+  const b = unflushedBarrier(); mutate(b)
+  expect(() => pendingToolProof(b, b.before.row.instance_id)).toThrow(reason)
+})
+
+test.each(['end_turn', 'stop_sequence', 'untimed-end', 'api-error', 'synthetic', 'synthetic-model', 'untimed-error',
+  'custody-result', 'custody-result-blocks', 'custody-error', 'background-result', 'mismatched-nonce', 'mismatched-gate', 'duplicate-use'])(
+  'gate entry rejects conflicting or completed native evidence: %s', mode => {
+    const b = unflushedBarrier(), row = b.after.row
+    let value: any = { type: 'assistant', uuid: 'completion', message: { role: 'assistant', content: [] } }
+    let reason = 'native gate entry turn already ended'
+    if (['end_turn', 'stop_sequence', 'untimed-end'].includes(mode)) value.message.stop_reason = mode === 'untimed-end' ? 'end_turn' : mode
+    else if (['api-error', 'untimed-error', 'synthetic', 'synthetic-model'].includes(mode)) {
+      if (mode === 'synthetic') value.isSynthetic = true
+      else if (mode === 'synthetic-model') value.message.model = '<synthetic>'
+      else value.isApiErrorMessage = true
+      reason = 'native gate entry has an API-error or synthetic assistant'
+    } else if (['mismatched-nonce', 'mismatched-gate', 'duplicate-use'].includes(mode)) {
+      value.message.content = [{ type: 'tool_use', id: 'custody-id', name: CUSTODY_TOOL,
+        input: { gate: mode === 'mismatched-gate' ? 'head' : b.gate, nonce: mode === 'mismatched-nonce' ? 'foreign' : nonce } }]
+      reason = mode === 'duplicate-use' ? 'native gate tool call missing or duplicated' : 'native gate entry conflicts with a custody tool call'
+    } else {
+      const text = mode === 'custody-error' ? 'native gate cancelled' : mode === 'background-result'
+        ? 'MCP tool "custody_gate/hold" was moved to the background as task inert.'
+        : 'The requested gate was released. Acknowledge and end your turn.'
+      value = { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'unflushed-id',
+        content: mode === 'custody-result-blocks' ? [{ type: 'text', text }] : text }] } }
+      reason = 'native gate entry has a custody tool result'
+    }
+    const at = mode.startsWith('untimed-') ? NaN : mode.includes('use') || mode.startsWith('mismatched-') ? 997 : b.entered.at
+    b.entries.push(nativeEntry(row, value, at))
+    if (mode === 'duplicate-use') b.entries.push(nativeEntry(row, { ...value, uuid: 'duplicate' }, at))
+    expect(() => pendingToolProof(b, row.instance_id)).toThrow(reason)
+  })
+
+test.each(['older-end', 'older-error', 'ordinary-result', 'foreign-session', 'foreign-path', 'sidechain'])(
+  'gate entry scopes native completion evidence: %s', mode => {
+    const b = unflushedBarrier(), row = b.after.row
+    const value: any = mode === 'ordinary-result'
+      ? { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'search-id', content: 'unrelated result' }] } }
+      : { type: 'assistant', isApiErrorMessage: mode === 'older-error', message: { stop_reason: 'end_turn', content: [] } }
+    const entry = nativeEntry(row, value, mode.startsWith('older-') ? b.entered.at - 1 : b.entered.at)
+    if (mode === 'foreign-session') entry.value.sessionId = 'foreign'
+    if (mode === 'foreign-path') entry.path = '/other'
+    if (mode === 'sidechain') entry.value.isSidechain = true
+    b.entries.push(entry)
+    if (mode === 'sidechain') expect(() => pendingToolProof(b, row.instance_id)).toThrow('native gate entry has a sidechain conversation')
+    else expect(pendingToolProof(b, row.instance_id)).toEqual({ tool_id: null, tool_uuid: null, session_id: row.session_id, evidence: 'gate-entry' })
+  })
+
+test.each(['row-path', 'row-sidechain', 'sidechain-record'])(
+  'gate entry rejects a sidechain conversation: %s', mode => {
+    const b = unflushedBarrier()
+    if (mode === 'row-path') for (const observation of [b.before, b.after]) observation.row.jsonl_path = '/scenario/subagents/native.jsonl'
+    if (mode === 'row-sidechain') Object.assign(b.after.row, { isSidechain: true })
+    if (mode === 'sidechain-record') b.entries[0]!.value.isSidechain = true
+    expect(() => pendingToolProof(b, b.after.row.instance_id)).toThrow('native gate entry has a sidechain conversation')
+  })
+
+test.each(['session', 'path', 'sidechain', 'subagent', 'same-gate', 'same-nonce', 'unrelated'])(
+  'job-3 gate entry checks competing foreign custody evidence: %s', mode => {
+    const b = unflushedBarrier(), row = b.after.row
+    const entry = nativeEntry(row, { type: 'assistant', message: { role: 'assistant',
+      content: [{ type: 'tool_use', id: 'competing', name: CUSTODY_TOOL, input: {
+        gate: ['same-nonce', 'unrelated'].includes(mode) ? 'head' : b.gate,
+        nonce: ['same-gate', 'unrelated'].includes(mode) ? 'foreign' : nonce } }] } }, 997)
+    if (mode === 'path') entry.path = '/other'
+    else if (mode === 'sidechain') entry.value.isSidechain = true
+    else if (mode === 'subagent') entry.path = '/scenario/subagents/native.jsonl'
+    else entry.value.sessionId = 'foreign'
+    b.entries.push(entry)
+    if (mode === 'unrelated') expect(pendingToolProof(b, row.instance_id).evidence).toBe('gate-entry')
+    else expect(() => pendingToolProof(b, row.instance_id)).toThrow(mode === 'sidechain'
+      ? 'native gate entry has a sidechain conversation' : 'native gate entry has a foreign custody call')
+  })
+
+test.each(['Task', 'Agent'].flatMap(tool => ['in-bracket', 'untimed', 'before-seed', 'after-entry', 'unknown-start', 'launch-start'].map(mode => [tool, mode])))(
+  'gate entry checks %s delegation %s', (tool, mode) => {
+    const b = unflushedBarrier(), row = b.after.row
+    // Row start is the available conservative seed/covered-row boundary.
+    const at = mode === 'untimed' ? NaN : mode === 'before-seed' ? 989 : mode === 'after-entry' ? 999 : 995
+    if (mode === 'unknown-start') { delete (row as any).started_at; delete (b.before.row as any).started_at }
+    if (mode === 'launch-start') for (const observation of [b.before, b.after]) Object.assign(observation.row, { launch_started_at: new Date(996).toISOString() })
+    b.entries.push(nativeEntry(row, { type: 'assistant', message: { role: 'assistant',
+      content: [{ type: 'tool_use', id: 'delegate', name: tool, input: {} }] } }, at))
+    if (['before-seed', 'after-entry', 'launch-start'].includes(mode)) expect(pendingToolProof(b, row.instance_id).evidence).toBe('gate-entry')
+    else expect(() => pendingToolProof(b, row.instance_id)).toThrow('native gate entry has main-session delegation')
+  })
+
+test('own transcript custody identity still proves its call beside a foreign call', () => {
+  const b = structuredClone(held.barrier), foreign = structuredClone(b.entries[0])
+  foreign.value.sessionId = 'foreign'; b.entries.push(foreign)
+  expect(pendingToolProof(b, held.row.instance_id).evidence).toBe('transcript')
+})
+
+test('flushed custody call retains its timed transcript identity', () => {
+  const b = structuredClone(held.barrier)
+  expect(pendingToolProof(b, held.row.instance_id)).toEqual({
+    tool_id: 'tool-id', tool_uuid: 'tool-uuid', session_id: held.row.session_id, evidence: 'transcript',
+  })
+})
+
 test.each(['fresh', 'known-path', 'foreign-before-send', 'foreign-after-send', 'missing-transcript', 'changed-known-path',
   'foreign-cwd', 'lost-coverage', 'missing-tool', 'uncertain-send', 'missing-gate', 'bad-gate', 'current-none', 'current-idle', 'current-needs', 'unavailable', 'unconfirmed', 'not-pane', 'stale-display', 'bad-display-time', 'invalid-display', 'bad-gate-time', 'abandon-unconfirmed'])(
   'actual custody driver seed-ready/seed/before flow: %s', async mode => {
@@ -85,11 +221,12 @@ test.each(['fresh', 'known-path', 'foreign-before-send', 'foreign-after-send', '
       else await run('seed', context)
       expect(sends).toBe(1)
       expect(JSON.parse(readFileSync(join(directory, 'seed-attempt.json'), 'utf8'))).toMatchObject(pair)
-      if (['fresh', 'known-path', 'current-none', 'current-idle', 'current-needs', 'abandon-unconfirmed'].includes(mode)) {
+      if (['fresh', 'known-path', 'missing-tool', 'current-none', 'current-idle', 'current-needs', 'abandon-unconfirmed'].includes(mode)) {
         await run('before', context)
         const result = JSON.parse(readFileSync(join(directory, 'before.json'), 'utf8'))
         expect(result).toMatchObject({ launch, row: { session_id: 'session', jsonl_path: path } })
-        expect(pendingToolProof(result.barrier, instance).tool_id).toBe('tool-id')
+        expect(pendingToolProof(result.barrier, instance)).toMatchObject({ tool_id: mode === 'missing-tool' ? null : 'tool-id',
+          evidence: mode === 'missing-tool' ? 'gate-entry' : 'transcript' })
         if (mode.startsWith('current-')) expect(result.display).toEqual({
           value: mode === 'current-idle' ? 'idle_screen' : mode === 'current-needs' ? 'needs_intelligence' : 'none',
           checked_at: current.confirmations.displayed_state.checked_at,
@@ -214,13 +351,8 @@ const barrierMutations: [string, (f: any) => void][] = [
   ['changed cwd', f => { f.barrier.after.row.cwd = '/other' }],
   ['foreign row', f => { f.barrier.before.row.instance_id = 'other' }],
   ['display alone', f => { f.barrier.before.row.state = 'waiting' }],
-  ['missing native use', f => { f.barrier.entries = [] }],
   ['duplicate use', f => { f.barrier.entries.push(f.barrier.entries[0]) }],
-  ['foreign native session', f => { f.barrier.entries[0].value.sessionId = 'other' }],
-  ['foreign native path', f => { f.barrier.entries[0].path = '/other' }],
-  ['sidechain use', f => { f.barrier.entries[0].value.isSidechain = true }],
   ['missing tool id', f => { f.barrier.entries[0].value.message.content[0].id = '' }],
-  ['wrong tool', f => { f.barrier.entries[0].value.message.content[0].name = 'Bash' }],
   ['foreign nonce', f => { f.barrier.entered.nonce = 'other' }],
   ['release already present', f => { f.barrier.released = true }],
   ['tool cancelled', f => { f.barrier.ended = true }],
@@ -241,6 +373,24 @@ test.each(['held', 'issued'].flatMap(kind => barrierMutations.map(([name, mutate
   '%s custody rejects %s', (kind, _name, mutate) => {
   const f = structuredClone(kind === 'held' ? held : issued); mutate(f); expect(() => head(f)).toThrow()
 })
+
+test.each(['held', 'issued'].flatMap(kind => ['unflushed', 'foreign-session', 'foreign-path', 'sidechain', 'other-tool'].map(mode => [kind, mode])))(
+  '%s custody validates gate entry against %s transcript', (kind, mode) => {
+    const f = structuredClone(kind === 'held' ? held : issued), entry = f.barrier.entries[0]
+    if (mode === 'unflushed') f.barrier.entries = []
+    if (mode === 'foreign-session') entry.value.sessionId = 'other'
+    if (mode === 'foreign-path') entry.path = '/other'
+    if (mode === 'sidechain') entry.value.isSidechain = true
+    if (mode === 'other-tool') entry.value.message.content[0].name = 'Bash'
+    if (['foreign-session', 'foreign-path', 'sidechain'].includes(mode)) {
+      const reason = mode === 'sidechain' ? 'native gate entry has a sidechain conversation' : 'native gate entry has a foreign custody call'
+      expect(() => pendingToolProof(f.barrier, f.row.instance_id)).toThrow(reason)
+      expect(() => head(f)).toThrow(reason)
+    } else {
+      expect(pendingToolProof(f.barrier, f.row.instance_id).evidence).toBe('gate-entry')
+      expect(head(f).intent).toEqual(f.journal.find((r: any) => r.kind === 'submitted'))
+    }
+  })
 
 // Every negative from b49fea93's head controls, plus explicit absence/class/history cases.
 test.each(['coverage', 'agent', 'owner', 'caller', 'request', 'session', 'intent-owner', 'intent-session', 'final', 'keys', 'raw-option',
@@ -455,7 +605,13 @@ test.each(['release', 'abort', 'foreign-release', 'early-release', 'duplicate', 
       }
       pending = holdGate(directory, 'seed', nonce, controller.signal)
       expect(JSON.parse(readFileSync(paths.entered, 'utf8')).nonce).toBe(nonce)
-      if (mode === 'duplicate') await expect(holdGate(directory, 'seed', nonce, controller.signal)).rejects.toThrow()
+      if (mode === 'duplicate') {
+        const entered = readFileSync(paths.entered, 'utf8')
+        await expect(holdGate(directory, 'seed', nonce, controller.signal)).rejects.toThrow()
+        expect(readFileSync(paths.entered, 'utf8')).toBe(entered)
+        expect(existsSync(paths.release)).toBe(false)
+        expect(existsSync(paths.ended)).toBe(false)
+      }
       if (mode === 'abort') controller.abort()
       else if (mode === 'foreign-release') writeFileSync(paths.release, JSON.stringify({ gate: 'head', nonce }))
       else {

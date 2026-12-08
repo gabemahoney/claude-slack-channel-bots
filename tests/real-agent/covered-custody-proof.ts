@@ -28,7 +28,11 @@ export function ownNativeEntries(row: any, entries: readonly TranscriptEntry[]) 
 }
 
 /** The file is an MCP handler observation, not a synthetic AD hook or receipt.
- * Its matching native tool_use must still have no tool_result or ended turn.
+ * Job-3 (Claude 2.1.339) entered the gate without flushing its tool_use. The
+ * server's exclusive link-create admits exactly one call: a valid pending
+ * entry can stand alone only without conflicting or completed native evidence,
+ * observed foreign callers or main-session delegation in this row's bracket.
+ * An unflushed foreign call with no transcript remains unattributed.
  */
 export function pendingToolProof(barrier: ToolBarrier, instance: string) {
   const { before, after, entered, gate, nonce } = barrier
@@ -66,7 +70,41 @@ export function pendingToolProof(barrier: ToolBarrier, instance: string) {
     && !e.value.isApiErrorMessage && Array.isArray(e.value.message.content)
     ? e.value.message.content.filter((b: any) => b.type === 'tool_use' && b.name === CUSTODY_TOOL
       && b.input?.gate === gate && b.input?.nonce === nonce).map((b: any) => ({ entry: e, id: b.id })) : [])
-  check(uses.length === 1, 'native gate tool call missing or duplicated')
+  check(uses.length <= 1, 'native gate tool call missing or duplicated')
+  if (uses.length === 0) {
+    const blocks = (e: TranscriptEntry): any[] => Array.isArray(e.value.message?.content) ? e.value.message.content : []
+    check(!before.row.isSidechain && !after.row.isSidechain && !after.row.jsonl_path.includes('/subagents/')
+      && !barrier.entries.some(e => e.path === after.row.jsonl_path && e.value?.sessionId === after.row.session_id
+        && e.value.isSidechain === true), 'native gate entry has a sidechain conversation')
+    const ownSet = new Set(own)
+    check(!barrier.entries.some(e => !ownSet.has(e) && e.value?.type === 'assistant'
+      && blocks(e).some(b => b.type === 'tool_use' && b.name === CUSTODY_TOOL
+        && (b.input?.gate === gate || b.input?.nonce === nonce))), 'native gate entry has a foreign custody call')
+    // The barrier carries no seed-send time. Use the authoritative covered row's
+    // launch/start as the conservative lower bound; an unknown start excludes
+    // no observed delegation. Old delegation before that start is unrelated.
+    const start = Date.parse(after.row.launch_started_at ?? after.row.started_at)
+    check(!own.some(e => e.value.type === 'assistant'
+      && (!Number.isFinite(e.at) || e.at <= entered.at && (!Number.isFinite(start) || e.at >= start))
+      && blocks(e).some(b => b.type === 'tool_use' && ['Task', 'Agent'].includes(b.name))),
+    'native gate entry has main-session delegation')
+    const custodyUses = own.flatMap(e => e.value.type === 'assistant'
+      ? blocks(e).filter(b => b.type === 'tool_use' && b.name === CUSTODY_TOOL) : [])
+    // Rejecting every own custody call also excludes any result bound to its id.
+    check(custodyUses.length === 0, 'native gate entry conflicts with a custody tool call')
+    check(!own.some(e => blocks(e).some(b => {
+      if (b.type !== 'tool_result') return false
+      const text = typeof b.content === 'string' ? b.content : Array.isArray(b.content)
+        ? b.content.filter((p: any) => p.type === 'text' && typeof p.text === 'string').map((p: any) => p.text).join('\n') : ''
+      return /\b(?:mcp__custody_gate__hold|custody_gate[\/._ ]hold|native gate|requested gate was released|invalid gate request)\b/i.test(text)
+    })), 'native gate entry has a custody tool result')
+    const afterEntry = own.filter(e => e.value.type === 'assistant' && (!Number.isFinite(e.at) || e.at >= entered.at))
+    check(!afterEntry.some(e => ['end_turn', 'stop_sequence'].includes(e.value.message?.stop_reason)),
+      'native gate entry turn already ended')
+    check(!afterEntry.some(e => e.value.isApiErrorMessage || e.value.error || e.value.isSynthetic
+      || e.value.message?.model === '<synthetic>'), 'native gate entry has an API-error or synthetic assistant')
+    return { tool_id: null, tool_uuid: null, session_id: after.row.session_id, evidence: 'gate-entry' as const }
+  }
   const use = uses[0]!
   check(typeof use.id === 'string' && use.id.length > 0 && typeof use.entry.value.uuid === 'string'
     && use.entry.value.uuid.length > 0 && Number.isFinite(use.entry.at) && use.entry.at <= before.at,
@@ -76,7 +114,7 @@ export function pendingToolProof(barrier: ToolBarrier, instance: string) {
   'native gate already has a tool result')
   check(!own.some(e => e.offset > use.entry.offset && e.value.type === 'assistant'
     && ['end_turn', 'stop_sequence'].includes(e.value.message?.stop_reason)), 'native gate turn already ended')
-  return { tool_id: use.id, tool_uuid: use.entry.value.uuid, session_id: after.row.session_id }
+  return { tool_id: use.id, tool_uuid: use.entry.value.uuid, session_id: after.row.session_id, evidence: 'transcript' as const }
 }
 
 export function seedBindingProof(lookup: any, pair: { caller_uuid: string; delivery_request_id: string }, row: any) {
