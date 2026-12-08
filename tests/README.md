@@ -592,6 +592,8 @@ tests/
                                    # same native Conversation on resume, new MCP connection; named restart keeps peer MCP identity/count
                                    # and rejects peer spawn/resume/pause/kill/send-keys
                                    # at most one refused plain collision probe is separate from the actual worker Launch; reuse flags are rejected
+    test-73-fmk-busy-kill-resume.sh # AD-only covered busy kill/resume: 20 watch delays over 0–500 ms, fixed 200 ms kill; 10 ms wake stat, 30 s of verbatim lookup evidence;
+                                   # one force probe plus 20 s of lookups if non-final; fails missing delivery before force; no model/CSCB server, Leg B deferred
     test-74-fmk-agent-delivery-switch.sh # one real AD/stub-worker conversation across Busy Send -> Typed -> Busy Send;
                                    # pre/post-confirmation waiting items, actual named clean_restart, Held retirement,
                                    # exact mixed-route receipts/FIFO and no replay; frozen-RC runtime qualification pending
@@ -1243,7 +1245,7 @@ observer; the shared `real-case-assertions.ts` comparator is unchanged.
 
 | Script | Checks |
 |---|---|
-| `test-101-fmk-real-busy.sh` | Explicit Busy Send fresh and same-Conversation resumed Launch/coverage and completed native answers bound to durable AD receipts; active pre-allowed tool, permission hold, subagent denial proven gone at SubagentStop, and kill/recovery of work still open after the kill |
+| `test-101-fmk-real-busy.sh` | Explicit Busy Send fresh and same-Conversation resumed Launch/coverage and completed native answers bound to durable AD receipts; active pre-allowed tool, row/ordinal-specific `no-send` distinguishing AD custody from native hand-over (legacy predicate unchanged), strict post-Allow covered completion/take-in, subagent denial proven gone at SubagentStop, and kill/recovery of work still open after the kill; bare `case_check` failures name the original status, preserving polling and exit-2 paths |
 | `test-102-fmk-real-replies.sh` | DM, mention and thread reply destinations; three fresh-launch first messages |
 | `test-103-fmk-real-latency100.sh` | The 100-DM latency step: reply-tool persona, one unmeasured warm-up DM, AC76 admission before each sample; p95 limits over the last 100 inputs, receipt/FIFO audit over all 101 |
 | `test-104-fmk-real-idle-compact.sh` | Uncertain AD text outcome with three ordered receipt-confirmed queued messages |
@@ -1400,13 +1402,29 @@ receipt, exact model-identity, completed-native-answer, isolation and deadline
 check in both phases. Each invocation uses separate phase state/expectations
 and native conversations, proving the same nonempty Conversation on every
 resumed case via actual production Launch argv, typed delivery and `not_covered`.
+
 A fresh native Launch may report a null transcript path while already proving
 its own session/delivery/coverage. Resume preparation records that identity,
 sends the existing unlabelled seed once and polls fresh AD rows for the same
-session's transcript plus completed native seed turn. It saves the completed
-snapshot/observation boundary before teardown and forced resume. Actual resume
-requires the same nonempty session/transcript and one explicit resume Launch;
-a fresh fallback fails. There is no extra workload item, settle sleep or resend.
+session's transcript plus completed native seed turn.
+
+It saves the completed snapshot/observation boundary before teardown and
+forced resume. Actual resume requires the same nonempty session/transcript
+and one explicit resume Launch; a fresh fallback fails.
+
+`real_prove_resume` explicitly declares `forced-before-start`, independently
+of delivery: at most one refused plain startup probe may follow the resume,
+with expected template/delivery and no reuse flag. Its own-key
+`ErrInstanceIdCollision` log's whole millisecond must lie strictly between
+that probe and the final row's stamped observation time.
+
+The helper captures a post-stop connection-log cursor immediately before
+server start and supplies it to the existing `real_wait_launch` timeout.
+Only an own connection after that cursor admits the first resumed workload;
+no readiness delay or native session change is added.
+
+There is no extra
+workload item, settle sleep or resend.
 One final accounting/result record includes both phases and setup.
 
 Test 101 requires `busy_send`/`covered` and same-session resume, then exact native
@@ -1415,6 +1433,47 @@ caller/request/send mode for originals 2 and 8. Its accepted-but-incomplete
 recovery item gets no rescue DM. It captures the fresh covered-answer row after
 the first genuine workload completes, separately from the initial Launch
 observation, and requires that answer row's native transcript path.
+
+`covered-answer` takes candidate wakes through `receiptTakes`, with exact fixed
+text and durable AD receipt binding; the later completed assistant answer is
+still read from raw native records.
+
+Test 101 retains the default `server-start` route: at most one refused plain
+probe before the single actual resume, expected template/delivery, no reuse
+flag and an own-key collision log whose whole millisecond lies inside the
+probe-to-resume window. No fresh fallback is allowed.
+
+Its `no-send <MARK> <row.json> <ordinal>` retains the legacy branch: any later
+`send-keys` fails, including with a missing row. Covered holds allow only the
+held item's confirmed `wait_turn` busy sends with exact fixed text, submitted
+caller/request binding; nothing may reach the agent while the prompt is held.
+Both hold checks exclude every own main-session exact native take during the
+hold, including legacy input and covered batch slots.
+
+Resolve the sole live caller/request pair independently for each held part;
+reject a competing pair even if it has no call. Only an actual `refused`
+record retires a pair, and the next submission must follow that refusal
+strictly; a diagnostic alone cannot retire an uncertain request.
+
+An old-pair call counts only strictly before its actual refusal; calls at or
+after refusal fail. Each pair keeps the packed one-original-plus-repeat bound. Proven refused-then-retry
+history is permitted; competing live pairs cannot replenish that bound.
+
+AD custody permits those submissions, but native hand-over requires delivery
+and covered take-in. After the existing complete delivery wait,
+`held-after-decision <ordinal> <slack.jsonl> <row.json> <MARK>` takes the original
+finite MARK and rechecks every send from MARK through the own Allow decide,
+resolving pair history as of that decision.
+
+Every own main-session exact native take at or before decide is rejected,
+even beside a later valid covered take; an unusable take timestamp also fails.
+Unique durable completion and an exact receipt-bound covered take remain
+required strictly after decide; legacy rows refuse and no timer or retry is added.
+
+Bare assertions use `case_check`, which adds a `FAIL:` line with the original
+assertion status after the oracle's reason. `wait_until`, `busy_active_tool`
+and the denial exit-2 handling retain their behavior.
+
 Test 102's typed first-launch oracle is separate.
 These scripts specify pending RC proof, not passing results.
 
@@ -1721,6 +1780,16 @@ Test 101 pre-allows `Bash(sleep *)` and the Slack reply tool, and sets exact
 both deliberate permission prompts observable even when native Claude
 automatically allows benign commands.
 
+Both sleep DMs (`sleep 20` and
+`sleep 20 20 20`) explicitly require the foreground with no `run_in_background`;
+the persona says "Never use run_in_background." A matching own, non-sidechain
+background Bash use makes `active-tool` exit 2 with "agent ran the requested
+sleep in the background", even after its tool result or later final text.
+
+The `busy_active_tool` wrapper fails immediately on that status in both waits and
+the at-kill check; ordinary assertion rejections remain exit 1 and receipt
+audits pending remain exit 75.
+
 After the busy message, Test 101 polls its native evidence predicate
 for at most 180 seconds. AD waiting can precede the durable terminal
 record; a late record may satisfy the predicate within that bound. On timeout,
@@ -1755,17 +1824,17 @@ once `case_assert denial-eligible` sees, through `get-permission`, the
 still-open subagent probe with its recorded second passed (polled for at most
 10 s). After the subagent settles, Test 101 reads the denied request with
 `get-permission` (its token from the recorded Deny click), then the row with
-`get`, and `case_assert subagent-proven-gone` requires the deny verdict on the
+`get`, and `case_check subagent-proven-gone` requires the deny verdict on the
 subagent probe, `proven_gone_how` `turn_end` with a time, no `unproven_since`,
 and a waiting row with an empty `unproven_requests`. Message six must then be
 delivered with no `delivery-stuck` line. The kill must still find queued work:
-message seven asks for the pre-allowed `sleep 20 20 20` (one 60 s call; native
+message seven asks for the pre-allowed foreground `sleep 20 20 20` (one 60 s call; native
 Claude blocks a lone foreground `sleep` of 25 s or more), and once
 `active-tool` sees it running, message eight is sent and accepted. Just before the kill,
-`active-tool` runs once more and item eight must still be open; these are
+`busy_active_tool` runs `active-tool` once more and item eight must still be open; these are
 setup snapshots. The proof comes after `real_kill_and_reconcile`: with the
 agent killed and the server stopped, nothing can complete item eight, and
-`case_assert open 8` must pass, so a completion before the kill fails the run.
+`case_check open 8` must pass, so a completion before the kill fails the run.
 After the restart and relaunch, recovery must deliver message eight with no
 new DM. The test does not claim message eight was never taken in natively
 before the kill; an item taken in but not durably completed is still

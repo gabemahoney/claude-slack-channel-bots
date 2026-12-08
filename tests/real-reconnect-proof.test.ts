@@ -423,6 +423,128 @@ describe('Agent Delivery lifecycle and scenario controls', () => {
     expect(() => assertDeliveryResume({ ...before, jsonl_path: null }, { ...current, jsonl_path: null }, [resume], 'own', delivery, names)).toThrow('native conversation')
   })
 
+  const collisionRoute = () => {
+    const base=Date.parse('2026-12-07T18:00:00.000Z'), instance='cscb_busy'
+    const current={...row('busy_send'),instance_id:instance}
+    const own=(verb:string,at:number)=>({...call(verb,'busy_send',at),words:call(verb,'busy_send',at).words.map(w=>w==='own'?instance:w)})
+    const fresh=own('spawn',base+1),probe=own('spawn',base+20.25),resume=own('resume',base+24.75)
+    const get={at:base+22,words:['get','--instance-id',instance]}
+    const line=(at=base+21,key='busy')=>`[${new Date(at).toISOString()}] [slack] spawnForPersona: ErrInstanceIdCollision for "Busy Bot" (key=${key}) — fetching current state\n`
+    return {base,instance,current,before:{...current,fixture_observed_at_ms:base+10},fresh,probe,resume,get,
+      calls:[fresh,probe,get,resume],line,log:line()}
+  }
+  test('AU1-2 normal startup collision probe followed by one same-conversation resume passes',()=>{
+    const h=collisionRoute()
+    expect(assertDeliveryResume(h.before,h.current,h.calls,h.instance,'busy_send',names,h.log)).toBe(h.resume)
+  })
+  test.each([
+    'no collision evidence','foreign collision key','prefix-sharing collision key','collision before probe','collision after resume',
+    'collision overlaps probe millisecond','collision overlaps resume millisecond','invalid collision timestamp',
+    'reuse flag','reuse equals flag','reuse false flag','wrong probe template','wrong probe delivery','two plain spawns',
+    'spawn after resume','two resumes','changed session','changed path','stale boundary',
+  ])('AU1-2 rejects %s',mode=>{
+    const h=collisionRoute()
+    if(mode==='no collision evidence') h.log=''
+    if(mode==='foreign collision key') h.log=h.line(undefined,'other')
+    if(mode==='prefix-sharing collision key') h.log=h.line(undefined,'busy_other')
+    if(mode==='collision before probe') h.log=h.line(h.base+19)
+    if(mode==='collision after resume') h.log=h.line(h.base+25)
+    if(mode==='collision overlaps probe millisecond') h.log=h.line(h.base+20)
+    if(mode==='collision overlaps resume millisecond') h.log=h.line(h.base+24)
+    if(mode==='invalid collision timestamp') h.log=h.log.replace('2026-12-07T18:00:00.021Z','not-an-iso-time')
+    if(mode==='reuse flag') h.probe.words.push('--reuse-finished')
+    if(mode==='reuse equals flag') h.probe.words.push('--reuse-finished=true')
+    if(mode==='reuse false flag') h.probe.words.push('--reuse-finished=false')
+    if(mode==='wrong probe template') h.probe.words[h.probe.words.indexOf('--template')+1]='foreign-template'
+    if(mode==='wrong probe delivery') h.probe.words[h.probe.words.indexOf('--delivery')+1]='typed'
+    if(mode==='two plain spawns') h.calls.splice(2,0,{...h.probe,at:h.base+20.5})
+    if(mode==='spawn after resume') {h.probe.at=h.base+26;h.calls=[h.fresh,h.get,h.resume,h.probe]}
+    if(mode==='two resumes') h.calls.push({...h.resume,at:h.base+26})
+    if(mode==='changed session') h.current.session_id='new-session'
+    if(mode==='changed path') h.current.jsonl_path='/scratch/foreign.jsonl'
+    if(mode==='stale boundary') h.before.fixture_observed_at_ms=h.base
+    expect(()=>assertDeliveryResume(h.before,h.current,h.calls,h.instance,'busy_send',names,h.log)).toThrow()
+  })
+  test('AU1-2 delivery-resume CLI passes its own server log into the collision proof',async()=>{
+    const root=mkdtempSync(join(tmpdir(),'resume-collision-cli-')),h=collisionRoute()
+    const before=join(root,'before.json'),after=join(root,'after.json'),shim=join(root,'shim.log'),log=join(root,'server.log')
+    h.current.jsonl_path=join(root,'native-session.jsonl');h.before.jsonl_path=h.current.jsonl_path
+    writeFileSync(h.current.jsonl_path,'')
+    writeFileSync(before,JSON.stringify(h.before));writeFileSync(after,JSON.stringify(h.current))
+    writeFileSync(shim,h.calls.map((c,i)=>`call\t${(c.at/1000).toFixed(6)}\t${i+1}\t1\tbun\t${c.words.join(' ')}`).join('\n')+'\n')
+    const run=()=>runFixture('fixtures/real-case-assertions.ts',['delivery-resume',root,'busy',shim,root,before,after,'busy_send'])
+    try {
+      writeFileSync(log,h.log)
+      expect(await run()).toMatchObject({code:0,err:[]})
+      writeFileSync(log,h.line(undefined,'foreign'))
+      const rejected=await run()
+      expect(rejected.code).toBe(1);expect(rejected.err.join('\n')).toContain('spawn probe lacks bound collision evidence')
+    } finally {rmSync(root,{recursive:true,force:true})}
+  })
+
+  const forcedRoute = (delivery='typed') => {
+    const base=Date.parse('2026-12-07T18:00:00.000Z'),instance='cscb_seed'
+    const current:any={...row(delivery),instance_id:instance,fixture_observed_at_ms:base+40.5}
+    const own=(verb:string,at:number)=>({...call(verb,delivery,at),words:call(verb,delivery,at).words.map(w=>w==='own'?instance:w)})
+    const fresh=own('spawn',base+1),resume=own('resume',base+20.25),probe=own('spawn',base+24.75)
+    const get={at:base+28,words:['get','--instance-id',instance]}
+    const reconnect={at:base+30,words:['send-keys','--instance-id',instance,'--text','/mcp reconnect slack-channel-router','--no-enter']}
+    const enter={at:base+31,words:['send-keys','--instance-id',instance,'--key','Enter']}
+    const line=(at=base+26,key='seed')=>`[${new Date(at).toISOString()}] [slack] spawnForPersona: ErrInstanceIdCollision for "Seed Bot" (key=${key}) — fetching current state\n`
+    return {base,instance,current,before:{...current,fixture_observed_at_ms:base+10},fresh,resume,probe,get,reconnect,enter,
+      calls:[fresh,resume,probe,get,reconnect,enter],line,log:line()}
+  }
+  test.each(['typed','busy_send'])('AU2-1 explicit forced-before-start %s route returns the actual resume',delivery=>{
+    const h=forcedRoute(delivery)
+    expect(assertDeliveryResume(h.before,h.current,h.calls,h.instance,delivery,names,h.log,'forced-before-start')).toBe(h.resume)
+  })
+  test.each(['absent collision','foreign collision','collision before probe','collision after observation','collision overlaps probe','collision overlaps observation',
+    'missing final bound','nonfinite final bound','reuse flag','equals reuse flag','wrong template','wrong delivery','two probes','two resumes',
+    'probe before resume','spawn without resume','changed session','changed path','stale boundary','server-start with trailing probe'])(
+    'AU2-1 forced route rejects %s',mode=>{
+      const h=forcedRoute()
+      if(mode==='absent collision') h.log=''
+      if(mode==='foreign collision') h.log=h.line(undefined,'foreign')
+      if(mode==='collision before probe') h.log=h.line(h.base+23)
+      if(mode==='collision after observation') h.log=h.line(h.base+42)
+      if(mode==='collision overlaps probe') h.log=h.line(h.base+24)
+      if(mode==='collision overlaps observation') h.log=h.line(h.base+40)
+      if(mode==='missing final bound') delete h.current.fixture_observed_at_ms
+      if(mode==='nonfinite final bound') h.current.fixture_observed_at_ms=NaN
+      if(mode==='reuse flag') h.probe.words.push('--reuse-finished')
+      if(mode==='equals reuse flag') h.probe.words.push('--reuse-finished=false')
+      if(mode==='wrong template') h.probe.words[h.probe.words.indexOf('--template')+1]='foreign-template'
+      if(mode==='wrong delivery') h.probe.words[h.probe.words.indexOf('--delivery')+1]='busy_send'
+      if(mode==='two probes') h.calls.push({...h.probe,at:h.base+36})
+      if(mode==='two resumes') h.calls.push({...h.resume,at:h.base+36})
+      if(mode==='probe before resume') {h.probe.at=h.base+15;h.log=h.line(h.base+16);h.calls=[h.fresh,h.probe,h.resume,h.get,h.reconnect,h.enter]}
+      if(mode==='spawn without resume') h.calls=h.calls.filter(c=>c!==h.resume)
+      if(mode==='changed session') h.current.session_id='foreign-session'
+      if(mode==='changed path') h.current.jsonl_path='/scratch/foreign.jsonl'
+      if(mode==='stale boundary') h.before.fixture_observed_at_ms=h.base
+      const prove=()=>assertDeliveryResume(h.before,h.current,h.calls,h.instance,'typed',names,h.log,
+        mode==='server-start with trailing probe'?'server-start':'forced-before-start')
+      if(mode==='spawn without resume') expect(prove).toThrow('fresh fallback cannot prove a resume')
+      else expect(prove).toThrow()
+    })
+  test('AU2-1 forced keyword rejects test-101 probe-before-resume ordering',()=>{
+    const h=collisionRoute(),after={...h.current,fixture_observed_at_ms:h.base+30}
+    expect(()=>assertDeliveryResume(h.before,after,h.calls,h.instance,'busy_send',names,h.log,'forced-before-start')).toThrow()
+  })
+  test('AU2-1 CLI route is declared explicitly rather than inferred from Typed delivery',async()=>{
+    const root=mkdtempSync(join(tmpdir(),'forced-route-cli-')),h=forcedRoute()
+    const before=join(root,'before.json'),after=join(root,'after.json'),shim=join(root,'shim.log')
+    h.current.jsonl_path=join(root,'native-session.jsonl');h.before.jsonl_path=h.current.jsonl_path
+    writeFileSync(h.current.jsonl_path,'');writeFileSync(before,JSON.stringify(h.before));writeFileSync(after,JSON.stringify(h.current))
+    writeFileSync(join(root,'server.log'),h.log)
+    writeFileSync(shim,h.calls.map((c,i)=>`call\t${(c.at/1000).toFixed(6)}\t${i+1}\t1\tbun\t${c.words.map(w=>w.replaceAll(' ','\\ ')).join(' ')}`).join('\n')+'\n')
+    const run=(route:string[])=>runFixture('fixtures/real-case-assertions.ts',['delivery-resume',root,'seed',shim,root,before,after,'typed',...route])
+    try {
+      expect(await run(['forced-before-start'])).toMatchObject({code:0,err:[]})
+      expect((await run([])).code).toBe(1)
+    } finally {rmSync(root,{recursive:true,force:true})}
+  })
+
   const realScenario = readFileSync(join(import.meta.dir, 'integration/lib/real-scenario.sh'), 'utf8')
   const assertionsSource = readFileSync(join(import.meta.dir, 'integration/fixtures/real-case-assertions.ts'), 'utf8')
   const launchBranch = assertionsSource.indexOf("} else if(command==='delivery-launch'")
@@ -434,10 +556,11 @@ describe('Agent Delivery lifecycle and scenario controls', () => {
     expect(matches).toHaveLength(1)
     return matches[0]![0]
   }).join('\n')
-  test.each(['complete', 'missing-seed', 'missing-completion'])('resume preparation refreshes an initially null transcript: %s', mode => {
+  test.each(['complete', 'missing-seed', 'missing-completion'].flatMap(mode=>['typed','busy_send'].map(delivery=>[mode,delivery])))('resume preparation refreshes an initially null transcript: %s (%s)', (mode,delivery) => {
     const root = mkdtempSync(join(process.env.HOME!, 'resume-seed-control-'))
-    const initial = { ...row('busy_send'), instance_id: 'cscb_seed', jsonl_path: null }
+    const initial = { ...row(delivery!), instance_id: 'cscb_seed', jsonl_path: null }
     const current = { ...initial, jsonl_path: join(root, 'native.jsonl') }
+    mkdirSync(join(root,'state'));writeFileSync(join(root,'state/server.log'),'')
     const seed = 'Return {"status":"ready"} and finish this setup turn.'
     const user = { path: current.jsonl_path, offset: 1, at: 1, kind: 'user', value: { type: 'user', sessionId: initial.session_id, message: { content: seed } } }
     const answer = { path: current.jsonl_path, offset: 2, at: 2, kind: 'assistant', value: { type: 'assistant', sessionId: initial.session_id,
@@ -448,18 +571,32 @@ describe('Agent Delivery lifecycle and scenario controls', () => {
     // Run the actual setup/poll helpers with inert AD and production observers.
     // A transcript and a refreshed row become available only on the one seed send.
     writeFileSync(join(root, 'observe.ts'), `
-import { readFileSync, existsSync } from 'node:fs'
+import { readFileSync, existsSync, writeFileSync, appendFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { assertDeliveryLaunch, assertDeliveryResume, assertCompletedResumeSeed } from ${JSON.stringify(join(import.meta.dir, 'integration/fixtures/real-case-assertions.ts'))}
 import { AGENT_DELIVERY_TEMPLATE_NAMES as names } from ${JSON.stringify(join(import.meta.dir, '../src/agent-director-client.ts'))}
 import { shimCommand } from ${JSON.stringify(join(import.meta.dir, 'integration/fixtures/transcript-receipts.ts'))}
-const [command,, key,,, arg='', arg2='', arg3=''] = process.argv.slice(3)
+const [command,state,key,,, arg='', arg2='', arg3='', arg4=''] = process.argv.slice(3)
 function check(value:unknown, reason:string): asserts value { if(!value) throw Error(reason) }
-const calls = () => [{at:Date.now(),words:[command==='delivery-launch'?'spawn':'resume','--instance-id','cscb_'+key,'--delivery',command==='delivery-launch'?arg2:arg3,...(command==='delivery-launch'?['--template',names[arg2 as keyof typeof names]]:[])]}]
+const delivery=${JSON.stringify(delivery)},callPath=${JSON.stringify(join(root,'lifecycle-calls.json'))}
+const ownCall=(verb:string,at:number)=>({at,words:[verb,'--instance-id','cscb_'+key,'--delivery',delivery,...(verb==='spawn'?['--template',names[delivery as keyof typeof names]]:[])]})
+const calls=()=>command==='delivery-launch'?[ownCall('spawn',500)]:JSON.parse(readFileSync(callPath,'utf8'))
+if(command==='record-resume') {
+  writeFileSync(callPath,JSON.stringify([ownCall('resume',1100)]))
+  console.log('DRIVER: FORCED resume called=true action=resumed control')
+} else if(command==='record-start') {
+  const rows=calls();rows.push(ownCall('spawn',1200),{at:1400,words:['get','--instance-id','cscb_'+key]})
+  if(delivery==='typed') rows.push({at:1500,words:['send-keys','--instance-id','cscb_'+key,'--text','/mcp reconnect slack-channel-router','--no-enter']},
+    {at:1600,words:['send-keys','--instance-id','cscb_'+key,'--key','Enter']})
+  writeFileSync(callPath,JSON.stringify(rows))
+  appendFileSync(join(state!,'server.log'),'[1970-01-01T00:00:01.300Z] [slack] spawnForPersona: ErrInstanceIdCollision for "seed" (key=seed) — fetching current state'+'\\n')
+} else {
+
 const entries = async () => JSON.parse(readFileSync(${JSON.stringify(join(root, 'entries.json'))},'utf8'))
 // Only the exact observer branches are extracted. Their AD/transcript inputs
 // are inert records; the guarded integration entrypoint is never executed.
 ${lifecycleBranches}
+}
 `)
     const code = `set -euo pipefail
 require_ci_image() { :; }
@@ -479,21 +616,28 @@ bun() { command bun "$SCENARIO_ROOT/observe.ts" "$@"; }
 wait_until() { shift 2; "$@" || "$@"; }
 real_wait_idle() { :; }
 stop_server() { [[ -s "$SCENARIO_ROOT/resume-before.json" ]]; printf 'stopped\\n' > "$SCENARIO_ROOT/stopped"; }
-cscb_run() { printf 'DRIVER: FORCED resume called=true action=resumed control\\n'; }
-start_server() { :; }
+cscb_run() { bun observer record-resume "$SLACK_STATE_DIR" seed shim root; }
+start_server() { printf 'started\\n' > "$SCENARIO_ROOT/started"; bun observer record-start "$SLACK_STATE_DIR" seed shim root; }
 real_wait_launch() { :; }
+# Deterministic observation clock; retain the real jq row transformation.
+jq() {
+  if [[ "$1" == '. + {fixture_observed_at_ms:(now*1000)}' ]]; then
+    if [[ -f "$SCENARIO_ROOT/started" ]]; then command jq '. + {fixture_observed_at_ms:2000}' "$2"
+    else command jq '. + {fixture_observed_at_ms:1000}' "$2"; fi
+  else command jq "$@"; fi
+}
 ${seedHelpers}
-real_prove_resume seed busy_send
+real_prove_resume seed ${delivery}
 `
     try {
       const result = spawnSync('bash', ['-c', code], { encoding: 'utf8', timeout: 4000,
-        env: hostSafeChildEnv(root, { tools: ['bash', 'bun', 'cat', 'jq', 'grep'], extras: { SCENARIO_ROOT: root, SCENARIO_FIXTURES: root,
+        env: hostSafeChildEnv(root, { tools: ['bash', 'bun', 'cat', 'jq', 'grep', 'wc'], extras: { SCENARIO_ROOT: root, SCENARIO_FIXTURES: root,
           SLACK_STATE_DIR: join(root,'state'), SCENARIO_AD_SHIM_LOG: join(root,'shim'), CSCB_PKG_DIR: join(import.meta.dir, '..'), REAL_NAME: 'seed', REAL_CHANNEL: 'seed', REAL_WORK: root } }) })
       expect(result.error).toBeUndefined()
       expect(readFileSync(join(root, 'sent'), 'utf8')).toBe('seed\n')
       expect(existsSync(current.jsonl_path)).toBe(true)
       expect(JSON.parse(readFileSync(join(root, 'resume-identity.json'),'utf8')).jsonl_path).toBeNull()
-      expect(result.status).toBe(mode === 'complete' ? 0 : 1)
+      expect({status:result.status,stderr:mode==='complete'?result.stderr:''}).toEqual({status:mode==='complete'?0:1,stderr:''})
       expect(existsSync(join(root, 'stopped'))).toBe(mode === 'complete')
       expect(existsSync(join(root, 'resume-before.json'))).toBe(mode === 'complete')
       if (mode === 'complete') {
@@ -501,10 +645,80 @@ real_prove_resume seed busy_send
         const before = JSON.parse(readFileSync(join(root, 'resume-before.json'), 'utf8'))
         expect(before.jsonl_path).toBe(current.jsonl_path); expect(before.session_id).toBe(initial.session_id)
         expect(before.fixture_observed_at_ms).toBeGreaterThan(0)
+        const after=JSON.parse(readFileSync(join(root,'resume-after.json'),'utf8'))
+        expect(after.fixture_observed_at_ms).toBe(2000)
+        expect(JSON.parse(readFileSync(join(root,'lifecycle-calls.json'),'utf8')).map((c:any)=>c.words[0]))
+          .toEqual(delivery==='typed'?['resume','spawn','get','send-keys','send-keys']:['resume','spawn','get'])
         expect(() => assertCompletedResumeSeed(initial, { ...current, session_id: 'foreign' }, entries, 'cscb_seed', seed)).toThrow()
       } else expect(result.stderr).toContain(mode === 'missing-seed' ? 'setup input missing' : 'setup turn incomplete')
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
+  test.each(['old-only','other-key-only','same-key-immediate','same-key-after-poll','other-then-own'])(
+    'AU2-2 forced resume gates the first workload on the post-stop connection: %s',mode=>{
+      const root=mkdtempSync(join(tmpdir(),'forced-connection-cursor-'))
+      mkdirSync(join(root,'state'))
+      writeFileSync(join(root,'state/server.log'),'[1970-01-01T00:00:00.000Z] [slack] Session connected: persona "seed" (key=seed)\n')
+      const pollingSource=readFileSync(join(import.meta.dir,'integration/lib/scenario.sh'),'utf8')
+      const polling=['_scenario_poll_until','_scenario_check_timeout','wait_until'].map(name=>{
+        const found=pollingSource.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`,'m'))
+        expect(found).not.toBeNull();return found![0]
+      }).join('\n')
+      const connected=realScenario.match(/^_real_connected\(\) \{[\s\S]*?^\}/m)![0].replace('_real_connected()','_cursor_connected()')
+      const waitLaunch=realScenario.match(/^real_wait_launch\(\) \{[\s\S]*?^\}/m)![0]
+      const program=`set -euo pipefail
+require_ci_image() { :; }
+require_scenario_home() { :; }
+fail() { printf 'FAIL: %s\\n' "$*" >&2; exit 1; }
+real_instance() { printf 'cscb_%s' "$1"; }
+real_ad() { if [[ "$1" == status ]]; then printf '%s\\n' '{"state":"waiting"}'; else printf '%s\\n' '{"instance_id":"cscb_seed","agent":"claude","state":"waiting","session_id":"same-session","jsonl_path":"native.jsonl","busy_send":"not_covered"}'; fi; }
+bun() { :; }
+real_wait_idle() { :; }
+stop_server() { :; }
+cscb_run() { printf 'DRIVER: FORCED resume called=true action=resumed cursor-control\\n'; }
+ready=0; polls=0; clock=0; observations=0
+REAL_LAUNCH_WAIT_S=3; SCENARIO_POLL_S=inert
+_scenario_now_ms() { printf '%s' "$clock"; }
+connected_line() {
+  printf '[1970-01-01T00:00:01.000Z] [slack] Session connected: persona "name" (key=%s)\\n' "$1" >> "$SLACK_STATE_DIR/server.log"
+  printf 'CONNECTED:%s\\n' "$1"
+  if [[ "$1" == seed ]]; then ready=1; fi
+}
+start_server() {
+  case ${mode} in same-key-immediate) connected_line seed ;; other-key-only) connected_line foreign ;; esac
+}
+# Virtual polling only: execute the existing loop without any wall-clock sleep.
+sleep() {
+  polls=$((polls+1)); clock=$((clock+1000)); printf 'POLL:%s\\n' "$polls"
+  case ${mode} in
+    same-key-after-poll) if [[ "$polls" -eq 1 ]]; then connected_line seed; fi ;;
+    other-then-own) if [[ "$polls" -eq 1 ]]; then connected_line foreign; elif [[ "$polls" -eq 2 ]]; then connected_line seed; fi ;;
+  esac
+}
+${polling}
+${connected}
+_real_connected() { observations=$((observations+1)); printf 'OBSERVE:%s\\n' "$observations"; _cursor_connected "$@"; }
+${waitLaunch}
+${seedHelpers}
+real_dm() { printf 'WORKLOAD\\n'; [[ "$ready" -eq 1 ]] || fail 'premature first workload push'; }
+real_prove_resume seed typed
+real_dm seed first-workload
+`
+      try {
+        const r=Bun.spawnSync(['bash','-c',program],{env:hostSafeChildEnv(root,{tools:['bash','jq','grep','tail','wc'],extras:{
+          SCENARIO_ROOT:root,SLACK_STATE_DIR:join(root,'state'),SCENARIO_FIXTURES:root,SCENARIO_AD_SHIM_LOG:join(root,'shim'),REAL_NAME:'seed',REAL_CHANNEL:'seed',REAL_WORK:root}}),stdout:'pipe',stderr:'pipe'})
+        const out=r.stdout.toString(),err=r.stderr.toString(),completes=!['old-only','other-key-only'].includes(mode!)
+        expect(r.exitCode).toBe(completes?0:1)
+        if(completes) {
+          expect(err).toBe('');expect(out.indexOf('WORKLOAD')).toBeGreaterThan(out.indexOf('CONNECTED:seed'))
+          if(mode==='same-key-after-poll'||mode==='other-then-own') expect(out.indexOf('CONNECTED:seed')).toBeGreaterThan(out.indexOf('POLL:1'))
+          if(mode==='other-then-own') expect(out.indexOf('CONNECTED:seed')).toBeGreaterThan(out.indexOf('CONNECTED:foreign'))
+        } else {
+          expect(err).toContain('real persona seed never launched/connected')
+          expect(out).not.toContain('WORKLOAD');expect(out).toContain('POLL:1')
+        }
+      } finally {rmSync(root,{recursive:true,force:true})}
+    })
+
   const source = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
   const templateDeclarations = ['_scenario_to_us', '_scenario_record_load', '_scenario_role_at', '_scenario_split_line',
     '_scenario_eval_words', '_scenario_decode_words', '_scenario_ad_verb', '_scenario_ad_id', '_scenario_in_window',

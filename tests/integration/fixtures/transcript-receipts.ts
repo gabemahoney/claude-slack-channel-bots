@@ -521,9 +521,15 @@ export function auditReceipts(options: AuditOptions, entries: readonly Transcrip
     reminded.add(original.seq)
   }
   const log = readFileSync(join(options.stateDir, 'server.log'), 'utf8').split('\n')
+  // One scenario's shim log can span several state dirs (AI fresh/resumed
+  // phases). Use this log's first valid ISO stamp, including across restarts.
+  const stateStartedAt = log.flatMap(line => {
+    const stamp = line.match(/^\[([^\]]+)\]/)?.[1], at = Date.parse(stamp ?? '')
+    return Number.isFinite(at) && new Date(at).toISOString() === stamp ? [at] : []
+  })[0]
   const ownEntries = personaTranscripts(options.key, journal, log, entries)
   const takes = receiptTakes(ownEntries)
-  const sends = shimSends(readShimLog(options.shimLog)).filter(s => s.instanceId === `cscb_${options.key}`)
+  let sends: ShimSend[] | undefined
   let previousAppearance = -1, previousDelivered = -Infinity, duplicates = 0
   const timings: { seq: number; typing_ms: number; delivery_ms: number }[] = []
   for (const item of accepted) {
@@ -554,6 +560,13 @@ export function auditReceipts(options: AuditOptions, entries: readonly Transcrip
       const validReceipt = covered ? durableCoveredReceipt(journal, options.key, delivered, takes[first]!)
         : receipt && adapters.receiptTextMatches(receipt.text!, text)
       if (!validReceipt) fail('Durable receipt does not identify matching take-in', 'durable-binding')
+      if (stateStartedAt === undefined) throw new Error('Missing valid state-start timestamp')
+      // shimSends converts seconds to fractional milliseconds; Date.parse gives
+      // whole milliseconds. Compare directly, without rounding away microseconds.
+      // An invalid send time cannot prove prior-state ownership: retain it for
+      // the existing finite/negative typing check below.
+      sends ??= shimSends(readShimLog(options.shimLog)).filter(s => s.instanceId === `cscb_${options.key}`
+        && (!Number.isFinite(s.at) || s.at >= stateStartedAt))
       const typed = sends.filter(s => s.text === text)
       if (!typed.length) fail(`Item ${item.seq} part ${part} has no shim send`, 'shim-send')
       if (typed.some(s => !Number.isFinite(s.at) || s.at < receivedAt)) throw new Error('Missing, invalid or negative typing measurement')
@@ -671,6 +684,13 @@ export function deliveryFailureEvidence(options: AuditOptions, entries: readonly
     // messages (JSON/parser and filesystem errors can contain private bytes).
     if (/^Accepted item count differs$/.test(message)) reason = 'accepted-count-differs'
     else if (message === 'Invalid reply reminder provenance') reason = 'invalid-reminder-provenance'
+    else if (message === 'Missing valid state-start timestamp') reason = 'missing-state-start'
+    else if (message === 'Missing, invalid or negative typing measurement') reason = 'negative-typing'
+    else if (message === 'Successor send preceded prior receipt/delivery log') reason = 'successor-send-order'
+    else if (/^Item \d+ part \d+ has no unrefused shim send$/.test(message)) reason = 'no-unrefused-send'
+    else if (message === 'Invalid durable delivery timestamp') reason = 'invalid-delivery-timestamp'
+    else if (message === 'Negative or inconsistent delivery measurement') reason = 'inconsistent-delivery-measurement'
+    else if (message === 'Invalid reminder acceptance timestamp') reason = 'invalid-reminder-timestamp'
     else if (/^Item \d+ has no valid message-(received|delivered) timestamp$/.test(message)) reason = message.includes('message-delivered') ? 'missing-delivery-log' : 'missing-receive-log'
     else if (/^Item \d+ has no fixed parts$/.test(message)) reason = 'missing-fixed-parts'
     else if (/^Item \d+ part \d+ has no exact transcript receipt$/.test(message)) reason = 'missing-exact-receipt'

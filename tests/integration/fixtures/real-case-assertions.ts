@@ -3,7 +3,7 @@ import { existsSync, readFileSync, mkdirSync, writeFileSync, rmSync } from 'node
 import { join, resolve } from 'node:path'
 import type { GetResult } from 'agent-director'
 import type { TranscriptEntry } from './transcript-receipts.ts'
-import { auditReceipts, captureReceiptJournal, durableCoveredReceipt, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, readShimLog, receiptJournal, receiptsRecord, shimWords, shimCommand, transcriptFiles, workloadItem, workloadItems } from './transcript-receipts.ts'
+import { auditReceipts, captureReceiptJournal, durableCoveredReceipt, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, readShimLog, receiptJournal, receiptTakes, receiptsRecord, shimWords, shimCommand, transcriptFiles, workloadItem, workloadItems } from './transcript-receipts.ts'
 import { assertBusyProof, emitBusyProofFailure, pollBusyProof, type BusyProofSnapshot } from './busy-proof.ts'
 function check(value: unknown, reason: string): asserts value { if (!value) throw new Error(reason) }
 /** Exit status for a case whose complete receipt audit does not pass yet; its
@@ -12,6 +12,8 @@ function check(value: unknown, reason: string): asserts value { if (!value) thro
  * case's verdict. */
 const RECEIPTS_PENDING_EXIT = 75
 class ReceiptsPending extends Error {}
+const BACKGROUND_SLEEP_EXIT = 2
+class BackgroundSleep extends Error {}
 type KeyCall = { at: number; words: string[]; pid?: string; ppid?: string }
 export function callArgument(call: KeyCall, flag: string): string | undefined {
   const { args } = shimCommand(call.words), at = args.indexOf(flag)
@@ -40,16 +42,45 @@ export function assertDeliveryLaunch(row: any, calls: KeyCall[], instance: strin
   return launch
 }
 
-export function assertDeliveryResume(before: any, after: any, calls: KeyCall[], instance: string, delivery: string, templates: Record<string, string>) {
+export function assertDeliveryResume(before: any, after: any, calls: KeyCall[], instance: string, delivery: string, templates: Record<string, string>, serverLog = '', route = 'server-start') {
   check(before?.instance_id === instance && typeof before.session_id === 'string' && before.session_id.length > 0
     && typeof before.jsonl_path === 'string' && before.jsonl_path.length > 0
     && after?.session_id === before.session_id && after.jsonl_path === before.jsonl_path, 'resume changed native conversation')
   check(Number.isFinite(before.fixture_observed_at_ms), 'resume is missing its observation boundary')
   const newer = calls.filter(c => c.at >= before.fixture_observed_at_ms)
-  const launch = assertDeliveryLaunch(after, newer, instance, delivery, templates)
+  check(route === 'server-start' || route === 'forced-before-start', 'unknown resume proof route')
+  const own = newer.filter(c => callArgument(c, '--instance-id') === instance && ['spawn', 'resume'].includes(shimCommand(c.words).verb!))
+  const resumes = own.filter(c => shimCommand(c.words).verb === 'resume'), probes = own.filter(c => shimCommand(c.words).verb === 'spawn')
+  check(resumes.length > 0, 'fresh fallback cannot prove a resume')
+  check(resumes.length === 1 && probes.length <= 1, 'resume proof has extra Launches')
+  const launch = assertDeliveryLaunch(after, resumes, instance, delivery, templates)
   check(shimCommand(launch.words).verb === 'resume', 'fresh fallback cannot prove a resume')
-  check(newer.filter(c => callArgument(c, '--instance-id') === instance && ['spawn', 'resume'].includes(shimCommand(c.words).verb!)).length === 1,
-    'resume proof has extra Launches')
+  if (route === 'forced-before-start') check(Number.isFinite(after.fixture_observed_at_ms) && after.fixture_observed_at_ms > launch.at,
+    'forced resume lacks its final observation boundary')
+  if (probes.length) {
+    const probe = probes[0]!, args = shimCommand(probe.words).args
+    check(Number.isFinite(probe.at) && Number.isFinite(launch.at), 'resume probe has no finite call times')
+    if (route === 'server-start') check(newer.indexOf(probe) < newer.indexOf(launch) && probe.at < launch.at,
+      'spawn probe did not precede resume')
+    else check(newer.indexOf(launch) < newer.indexOf(probe) && launch.at < probe.at && own.at(-1) === probe
+      && probe.at < after.fixture_observed_at_ms, 'forced startup probe did not follow its resume before observation')
+    check(!args.some(w => w === '--reuse-finished' || w.startsWith('--reuse-finished='))
+      && callArgument(probe, '--template') === templates[delivery] && callArgument(probe, '--delivery') === delivery,
+      'resume probe is not the expected plain spawn')
+    const key = instance.startsWith('cscb_') ? instance.slice(5) : undefined
+    const startUs = Math.round(probe.at * 1000), endUs = Math.round((route === 'server-start' ? launch.at : after.fixture_observed_at_ms) * 1000)
+    // Server stamps denote whole milliseconds; shim calls have microseconds.
+    // Preserve the server-start interval. Forced startup needs the entire
+    // stamp strictly between its trailing probe and final row observation.
+    check(key && serverLog.split('\n').some(line => {
+      const match = line.match(/^\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\] \[slack\] spawnForPersona: ErrInstanceIdCollision for "(?:[^"\\]|\\.)*" \(key=([^\s)]+)\) — fetching current state$/)
+      if (!match || match[2] !== key) return false
+      const at = Date.parse(match[1]!)
+      return Number.isFinite(at) && new Date(at).toISOString() === match[1] && (route === 'server-start'
+        ? at * 1000 >= startUs && (at + 1) * 1000 <= endUs
+        : at * 1000 > startUs && (at + 1) * 1000 < endUs)
+    }), 'spawn probe lacks bound collision evidence')
+  }
   return launch
 }
 
@@ -186,6 +217,57 @@ function pairMatches(call: KeyCall, intent: any) {
   return callArgument(call, '--caller-uuid') === intent.caller_uuid
     && callArgument(call, '--delivery-request-id') === intent.delivery_request_id
 }
+/** Hold assertions share one timeline/pair policy. Closeout reconstructs
+ * custody as of decide, excluding later completion from the live-pair query. */
+function assertHeldCoveredSends(journal: any[], calls: KeyCall[], instance: string, item: any, parts: string[], mark: number,
+  through: number, repeatLimit: number, reason: string): number {
+  check(Number.isFinite(mark) && through >= mark, reason)
+  const bindings: {intent: any; refusal?: any}[] = [], pairs = new Set<string>()
+  for (let part = 1; part <= parts.length; part++) {
+    check(!journal.some(r => r.kind === 'delivered' && r.seq === item.seq && r.part === part
+      && (!Number.isFinite(r.at) || r.at <= through)), reason)
+    const intents = journal.filter(r => r.kind === 'submitted' && r.seq === item.seq && r.part === part
+      && (!Number.isFinite(r.at) || r.at <= through)).sort((a,b) => a.at-b.at)
+    const partBindings = intents.map(intent => {
+      check(intent.instance_id === instance && Number.isFinite(intent.at) && intent.at >= item.received_at
+        && typeof intent.caller_uuid === 'string' && intent.caller_uuid.length > 0
+        && typeof intent.delivery_request_id === 'string' && intent.delivery_request_id.length > 0, reason)
+      const pair = JSON.stringify([intent.caller_uuid,intent.delivery_request_id])
+      check(!pairs.has(pair), reason); pairs.add(pair)
+      const refused = journal.filter(r => r.kind === 'refused' && r.seq === item.seq && r.attempt === intent.attempt)
+      check(refused.length <= 1 && refused.every(r => Number.isFinite(r.at) && r.at >= intent.at), reason)
+      return {intent,refusal:refused.find(r => r.at <= through)}
+    })
+    // Resolve the sole live intent independently of any matching call. Every
+    // transition to another pair requires a prior, strictly earlier refusal.
+    check(partBindings.filter(b => !b.refusal).length <= 1, reason)
+    for (let i = 1; i < partBindings.length; i++) check(partBindings[i-1]!.refusal
+      && partBindings[i-1]!.refusal.at < partBindings[i]!.intent.at, reason)
+    bindings.push(...partBindings)
+  }
+  const sends = calls.filter(c => c.words.includes('send-keys')
+    && (!Number.isFinite(c.at) || (c.at >= mark && c.at <= through))), counts = new Map<string,number>()
+  for (const send of sends) {
+    const args = shimCommand(send.words).args
+    check(Number.isFinite(send.at) && shimCommand(send.words).verb === 'send-keys' && callArgument(send,'--instance-id') === instance
+      && callArgument(send,'--send-mode') === 'wait_turn' && trueCallFlag(send,'--confirmed-delivery')
+      && !args.some(w => ['--no-enter','--key'].some(flag => w === flag || w.startsWith(flag+'='))), reason)
+    const selected = bindings.filter(b => pairMatches(send,b.intent))
+    check(selected.length === 1, reason)
+    const {intent,refusal} = selected[0]!
+    check(send.at >= intent.at && callArgument(send,'--text') === parts[intent.part-1]
+      && (!refusal || send.at < refusal.at), reason)
+    const pair = JSON.stringify([intent.caller_uuid,intent.delivery_request_id]), count = (counts.get(pair)??0)+1
+    counts.set(pair,count)
+    check(count <= 1+repeatLimit, reason)
+  }
+  return sends.length
+}
+async function packedCoveredRepeatLimit(): Promise<number> {
+  const {COVERED_UNKNOWN_REPEAT_LIMIT} = await import(join(resolve(process.env.CSCB_PKG_DIR??'/test-repo/node_modules/claude-slack-channel-bots'),'src/covered-delivery.ts'))
+  return COVERED_UNKNOWN_REPEAT_LIMIT
+}
+
 function assertCoveredPairSends(calls: KeyCall[], instance: string, intent: any, text: string) {
   // Count by pair OR exact bytes across all instances: changing either owner
   // cannot hide an extra delivery attempt.
@@ -675,7 +757,7 @@ export function hasNewOpenSocket(records: StubSocketRecord[], label: string, bef
 }
 
 async function main() {
-const [command, state, key, shim, root, arg = '', arg2 = '', arg3 = ''] = process.argv.slice(2)
+const [command, state, key, shim, root, arg = '', arg2 = '', arg3 = '', arg4 = ''] = process.argv.slice(2)
 function journal() { return jsonLines(join(state!, 'queue', `${key}.jsonl`)) }
 function cumulativeJournal() { return receiptJournal(state!, key!) }
 function calls() { return readShimLog(shim!).split('\n').filter(l => l.startsWith('call\t')).map(l => { const f=l.split('\t'); return { at:Number(f[1])*1000, pid:f[2], ppid:f[3], words:shimWords(f[5]!) } }) }
@@ -766,7 +848,53 @@ try {
     check(!log.slice(baseline.logLines).some(line=>line.includes('message-delivered:')&&line.includes('(key='+key+')')),'delivery logged during DOWN interval')
     console.log('recorded: DOWN interval '+JSON.stringify({accepted:accepted.length,slack:10,interject:2,cron:1,refused_launches:launches.length,successful_launches:0,sends:0,deliveries:0}))
   } else if(command==='no-send') {
-    check(!calls().some(c=>c.at>=Number(arg)&&c.words.includes('send-keys')), 'keys typed during a hold')
+    const row=arg2&&existsSync(arg2)?JSON.parse(readFileSync(arg2,'utf8')):undefined
+    if(row?.busy_send!=='covered') {
+      check(!calls().some(c=>c.at>=Number(arg)&&c.words.includes('send-keys')), 'keys typed during a hold')
+    } else {
+      check(row.instance_id==='cscb_'+key&&Number.isFinite(Number(arg)), 'covered hold lacks its own row or mark')
+      const j=cumulativeJournal(),item=workloadItem(j,Number(arg3)),fixed=j.find(r=>r.kind==='fixed'&&r.seq===item.seq)
+      check(Array.isArray(fixed?.parts)&&fixed.parts.length>0,'held item has no fixed parts')
+      const own=personaTranscripts(key!,j,readFileSync(join(state!,'server.log'),'utf8').split('\n'),await entries())
+        .filter(e=>e.value?.isSidechain!==true)
+      check(!j.some(r=>r.kind==='delivered'&&r.seq===item.seq)
+        &&!receiptTakes(own).some(e=>fixed.parts.includes(e.text)),
+        'held item reached the agent during the permission hold')
+      const sendCount=assertHeldCoveredSends(j,calls(),row.instance_id,item,fixed.parts,Number(arg),Infinity,
+        await packedCoveredRepeatLimit(),'keys typed during a hold')
+      console.log('recorded: covered permission hold '+JSON.stringify({ordinal:Number(arg3),sends:sendCount,deliveries:0,takes:0}))
+    }
+  } else if(command==='held-after-decision') {
+    const row=JSON.parse(readFileSync(arg3,'utf8'))
+    check(row?.busy_send==='covered'&&row.instance_id==='cscb_'+key,'held-after-decision requires a covered row')
+    const j=cumulativeJournal(),item=workloadItem(j,Number(arg)),fixed=j.find(r=>r.kind==='fixed'&&r.seq===item.seq)
+    check(Array.isArray(fixed?.parts)&&fixed.parts.length>0,'held item has no fixed parts')
+    const prefix='perm_allow_'+row.instance_id+'_'
+    const pushed=jsonLines(arg2).filter(r=>r.event==='push'&&r.event_type==='block_actions'&&r.label===key!.replaceAll('_','')
+      &&Array.isArray(r.actions)&&r.actions.length===1&&typeof r.actions[0]?.action_id==='string'&&r.actions[0].action_id.startsWith(prefix)).at(-1)
+    const token=pushed?.actions[0].action_id.slice(prefix.length)
+    const decisions=calls().filter(c=>pushed&&Number.isFinite(c.at)&&c.at>=Date.parse(pushed.ts)&&shimCommand(c.words).verb==='decide'
+      &&callArgument(c,'--request-token')===token&&callArgument(c,'--decision')==='allow')
+    check(typeof token==='string'&&token.length>0&&decisions.length===1,'held item lacks its Allow decision')
+    const decision=decisions[0]!,mark=Number(arg4)
+    check(arg4!==''&&Number.isFinite(mark)&&mark<=decision.at,'held closeout lacks its original hold mark')
+    const own=personaTranscripts(key!,j,readFileSync(join(state!,'server.log'),'utf8').split('\n'),await entries())
+      .filter(e=>e.value?.isSidechain!==true),nativeTakes=receiptTakes(own)
+    check(!nativeTakes.some(e=>fixed.parts.includes(e.text)&&(!Number.isFinite(e.at)||e.at<=decision.at)),
+      'held item reached the agent during the permission hold')
+    const completions=fixed.parts.map((_:string,index:number)=>{
+      const delivered=j.filter(r=>r.kind==='delivered'&&r.seq===item.seq&&r.part===index+1)
+      check(delivered.length===1&&Number.isFinite(delivered[0].at)&&delivered[0].at>decision.at,
+        'held item has no unique durable completion after decision')
+      return delivered[0]
+    })
+    assertHeldCoveredSends(j,calls(),row.instance_id,item,fixed.parts,mark,decision.at,
+      await packedCoveredRepeatLimit(),'held item reached the agent during the permission hold')
+    for(const [index,text] of fixed.parts.entries()) {
+      const takes=nativeTakes.filter(e=>e.kind==='covered-take-in'&&e.text===text&&durableCoveredReceipt(j,key!,completions[index],e))
+      check(takes.length===1&&Number.isFinite(takes[0]!.at)&&takes[0]!.at>decision.at,'held item lacks an exact covered take-in after decision')
+    }
+    console.log('recorded: held item delivered and taken in after permission decision '+JSON.stringify({ordinal:Number(arg)}))
   } else if(command==='open') {
     const j=cumulativeJournal(),seq=workloadItem(j,Number(arg)).seq,f=j.find(r=>r.seq===seq&&r.kind==='fixed')
     check(f?.parts?.some((_:unknown,n:number)=>!j.some(r=>r.seq===seq&&r.kind==='delivered'&&r.part===n+1)),'expected head is already complete')
@@ -904,6 +1032,8 @@ try {
     const results=(id:string,path:string)=>own.filter(e=>e.path===path&&e.value?.type==='user'&&Array.isArray(e.value.message?.content)
       &&e.value.message.content.some((b:any)=>b.type==='tool_result'&&b.tool_use_id===id))
     if(command==='active-tool') {
+      if(own.some(e=>blocks(e).some((b:any)=>b.type==='tool_use'&&b.name==='Bash'&&b.input?.command===arg&&b.input.run_in_background===true)))
+        throw new BackgroundSleep('agent ran the requested sleep in the background')
       const uses=own.flatMap(e=>blocks(e).filter((b:any)=>b.type==='tool_use'&&b.name==='Bash'&&b.input?.command===arg&&typeof b.id==='string')
         .map((b:any)=>({entry:e,id:b.id}))).filter(u=>results(u.id,u.entry.path).length===0)
       check(uses.length===1,'named Bash tool is not uniquely active')
@@ -994,7 +1124,7 @@ try {
     const after = command === 'delivery-resume' ? JSON.parse(readFileSync(arg2, 'utf8')) : before
     const delivery = command === 'delivery-resume' ? arg3 : arg2
     const launch = command === 'delivery-resume'
-      ? assertDeliveryResume(before, after, calls(), 'cscb_'+key, delivery, AGENT_DELIVERY_TEMPLATE_NAMES)
+      ? assertDeliveryResume(before, after, calls(), 'cscb_'+key, delivery, AGENT_DELIVERY_TEMPLATE_NAMES, readFileSync(join(state!,'server.log'),'utf8'), arg4 || 'server-start')
       : assertDeliveryLaunch(after, calls(), 'cscb_'+key, delivery, AGENT_DELIVERY_TEMPLATE_NAMES)
     if (command === 'delivery-resume') check(typeof after.jsonl_path === 'string' && existsSync(after.jsonl_path), 'native resume transcript missing')
     console.log('recorded: delivery lifecycle '+JSON.stringify({phase:command,delivery,instance_id:after.instance_id,
@@ -1014,7 +1144,7 @@ try {
     for (const [index,text] of fixed.parts.entries()) {
       const delivered=j.filter(r=>r.kind==='delivered'&&r.seq===item.seq&&r.part===index+1)
       check(delivered.length===1,'covered answer has no unique durable completion')
-      const takes=all.filter(e=>e.kind==='covered-take-in'&&e.text===text&&e.path===row.jsonl_path&&e.value.sessionId===row.session_id
+      const takes=receiptTakes(all).filter(e=>e.kind==='covered-take-in'&&e.text===text&&e.path===row.jsonl_path&&e.value.sessionId===row.session_id
         && durableCoveredReceipt(j,key!,delivered[0],e))
       check(takes.length===1,'covered answer lacks bound native take-in and AD delivery receipt')
       const take=takes[0]!, intent=j.find(r=>r.kind==='submitted'&&r.seq===item.seq&&r.part===index+1
@@ -1193,10 +1323,11 @@ try {
       'Enter-only recovery passed without the injected missed Enter')
     console.log('recorded: Enter-only recovery accepts duplicate text and requires the swallowed Enter')
     const invoke=(name:string,...args:string[])=>Bun.spawnSync([process.execPath,import.meta.path,name,dir,'control',log,dir,...args])
-    const expectControl=(name:string,run:()=>ReturnType<typeof invoke>,reason?:string)=>{
+    const expectControl=(name:string,run:()=>ReturnType<typeof invoke>,reason?:string,exitCode=1)=>{
       const result=run(), error=Buffer.from(result.stderr).toString()
-      // A rejection is a terminal verdict (1), never receipts pending.
-      check(reason?result.exitCode===1&&error.includes(reason):result.exitCode===0,`${name} control failed: ${error}`)
+      // Rejections use 1 unless explicitly testing a distinct terminal code;
+      // neither is receipts pending.
+      check(reason?result.exitCode===exitCode&&error.includes(reason):result.exitCode===0,`${name} control failed: ${error}`)
       console.log(`recorded: ${reason?'rejected':'passed'} ${name}`)
     }
     const downDir=join(dir,'down'), downRow=join(downDir,'row.json'), downLog=join(downDir,'shim.log')
@@ -1349,6 +1480,35 @@ try {
       const lines=texts.flatMap((_,i)=>[diagnostic('message-received',i,i===1?afterCheckpoint(4000):base+1000),diagnostic('message-delivered',i,i===1?afterCheckpoint(takeAt+1000):base+20000)])
       write(j,events as typeof originalTakes,[base+2000,afterCheckpoint(22000)],lines)
     }
+    writeBusy('active')
+    const addBackground=(command:string,patch:Record<string,unknown>={})=>{
+      const rows=jsonLines(transcript)
+      rows.push({...tool,...patch,uuid:'background-sleep-use',message:{...tool.message,content:[{type:'tool_use',id:'background-sleep-id',name:'Bash',input:{command,run_in_background:true}}]}})
+      // Background Bash returns immediately; a result must not hide this
+      // terminal choice from the observer (decision 37).
+      rows.push({...result,...patch,uuid:'background-sleep-result',message:{...result.message,content:[{type:'tool_result',tool_use_id:'background-sleep-id',content:'background task started'}]}})
+      writeFileSync(transcript,rows.map(r=>JSON.stringify(r)).join('\n')+'\n')
+    }
+    addBackground('sleep 20')
+    expectControl('background named sleep is terminal',()=>invoke('active-tool','sleep 20',checkpoint),'agent ran the requested sleep in the background',BACKGROUND_SLEEP_EXIT)
+    writeFileSync(transcript,jsonLines(transcript).filter(e=>e.uuid!=='sleep-use').map(e=>JSON.stringify(e)).join('\n')+'\n')
+    expectControl('completed background named sleep is terminal',()=>invoke('active-tool','sleep 20',checkpoint),'agent ran the requested sleep in the background',BACKGROUND_SLEEP_EXIT)
+    const backgroundRows=jsonLines(transcript)
+    backgroundRows.push(entry('assistant','background-final',24000,{role:'assistant',content:[{type:'text',text:'background sleep finished'}],stop_reason:'end_turn'}))
+    writeFileSync(transcript,backgroundRows.map(e=>JSON.stringify(e)).join('\n')+'\n')
+    expectControl('completed background stays terminal after final text',()=>invoke('active-tool','sleep 20',checkpoint),'agent ran the requested sleep in the background',BACKGROUND_SLEEP_EXIT)
+    check(!existsSync(checkpoint),'background sleep wrote a checkpoint')
+    writeBusy('active');addBackground('sleep 19')
+    expectControl('background different command leaves foreground sleep active',()=>invoke('active-tool','sleep 20',checkpoint))
+    writeBusy('active');addBackground('sleep 20',{isSidechain:true})
+    expectControl('sidechain background leaves foreground sleep active',()=>invoke('active-tool','sleep 20',checkpoint))
+    writeBusy('active');addBackground('sleep 20',{sessionId:'foreign-session'})
+    const foreignBackground=join(dir,'foreign-session.jsonl'), mixedBackground=jsonLines(transcript)
+    const isForeignBackground=(e:any)=>e.sessionId==='foreign-session'
+    writeFileSync(foreignBackground,mixedBackground.filter(isForeignBackground).map(e=>JSON.stringify(e)).join('\n')+'\n')
+    writeFileSync(transcript,mixedBackground.filter(e=>!isForeignBackground(e)).map(e=>JSON.stringify(e)).join('\n')+'\n')
+    expectControl('foreign persona background leaves foreground sleep active',()=>invoke('active-tool','sleep 20',checkpoint))
+    rmSync(foreignBackground)
     writeBusy('active')
     expectControl('active named sleep',()=>invoke('active-tool','sleep 20',checkpoint))
     // Keep the actual checkpoint produced by the precondition. The following
@@ -1503,7 +1663,7 @@ try {
       console.log('recorded: reconnect-proof AD calls ' + JSON.stringify(reconnectCallEvidence(calls(), key, Number(arg2))))
     } catch { console.log('recorded: reconnect-proof AD calls unavailable') }
   }
-  console.error('real-case-assertions: '+(error instanceof Error?error.message:'unknown'));process.exit(error instanceof ReceiptsPending?RECEIPTS_PENDING_EXIT:1)
+  console.error('real-case-assertions: '+(error instanceof Error?error.message:'unknown'));process.exit(error instanceof ReceiptsPending?RECEIPTS_PENDING_EXIT:error instanceof BackgroundSleep?BACKGROUND_SLEEP_EXIT:1)
 }
 
 }

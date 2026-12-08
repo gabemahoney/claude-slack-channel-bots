@@ -217,7 +217,7 @@ real_prove_resume() {
     require_ci_image real_prove_resume
     require_scenario_home real_prove_resume
     local key="$1" delivery="$2" before="${SCENARIO_ROOT}/resume-before.json" after="${SCENARIO_ROOT}/resume-after.json"
-    local identity="${SCENARIO_ROOT}/resume-identity.json"
+    local identity="${SCENARIO_ROOT}/resume-identity.json" connection_line_base
     local seed='Return {"status":"ready"} and finish this setup turn.'
     real_ad get --instance-id "$(real_instance "${key}")" > "${identity}"
     bun "${SCENARIO_FIXTURES}/real-case-assertions.ts" delivery-launch "${SLACK_STATE_DIR}" "${key}" \
@@ -233,11 +233,13 @@ real_prove_resume() {
     grep -q '^DRIVER: FORCED resume called=true action=resumed ' "${SCENARIO_ROOT}/resume-driver.out" \
         || fail 'production forced resume failed; no fresh fallback is allowed'
     real_wait_idle "${key}"
+    connection_line_base="$(wc -l < "${SLACK_STATE_DIR}/server.log")"
     start_server --live
-    real_wait_launch "${key}"
-    real_ad get --instance-id "$(real_instance "${key}")" > "${after}"
+    real_wait_launch "${key}" '' "${connection_line_base}"
+    real_ad get --instance-id "$(real_instance "${key}")" > "${after}.candidate"
+    jq '. + {fixture_observed_at_ms:(now*1000)}' "${after}.candidate" > "${after}"
     bun "${SCENARIO_FIXTURES}/real-case-assertions.ts" delivery-resume "${SLACK_STATE_DIR}" "${key}" \
-        "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${before}" "${after}" "${delivery}"
+        "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${before}" "${after}" "${delivery}" forced-before-start
 }
 real_wait_launch() {
     # Persona names need not equal their derived key: match by key alone.
