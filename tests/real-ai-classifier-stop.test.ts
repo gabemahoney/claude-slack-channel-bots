@@ -20,6 +20,7 @@ import { parseDeliveryTranscriptRecord, receiptTextMatches } from '../src/delive
 import { buildTagParts, escapeBody, TAG_MAX_BYTES } from '../src/tag-wrapper.ts'
 import { coveredPart, personaTranscripts, readTranscripts, receiptTakes, workloadItems, type TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
 import { CLAUDE_COVERED_FORM_A_FIXTURE_VERSION } from './fixtures/claude-covered-versions.ts'
+import * as receiptEvidence from './integration/fixtures/transcript-receipts.ts'
 
 // Unpaid native-evidence controls only; no unit result certifies a real AI trial.
 test.each(['users.info', 'conversations.info', 'users.conversations'])('stub arrival epoch precedes parsing and accompanies %s faults only', async method => {
@@ -2893,4 +2894,79 @@ test('deep shape diagnostics keep object depth bounded through transparent array
     expect(captured).not.toContain('secretBeyondLimit')
     expect(captured).not.toContain('PRIVATE_OBJECT_LIMIT')
   })
+})
+
+
+// Reuse the raw PostToolBatch representation from the merged parser tests.
+function postToolBatchEntry(entry: TranscriptEntry): TranscriptEntry {
+  const { message, origin, ...identity } = entry.value
+  const value = { ...identity, type: 'attachment', isSidechain: false, attachment: {
+    type: 'hook_additional_context', content: [message.content.slice(receiptEvidence.claudeWakePrefix.length, -receiptEvidence.claudeWakeSuffix.length)],
+    hookName: 'PostToolBatch', hookEvent: 'PostToolBatch', toolUseID: 'fixture-tool', accountMemoryBatch: [],
+  } }
+  return { ...entry, value, text: undefined, uuid: undefined, ...parseDeliveryTranscriptRecord('claude', value) }
+}
+function postToolBatchSpoofEvidence() {
+  const e = coveredSpoofEvidence()
+  e.own[0] = postToolBatchEntry(e.own[0]!)
+  return e
+}
+
+test('PostToolBatch composes spoof, ordinary readback and fresh-session CLI consumers', async () => {
+  const e = postToolBatchSpoofEvidence()
+  expect(spoofTurn(e)).toBeNull()
+  expect(completedAIReadback(e).receipt_uuid).toBe('case3')
+  expect(freshHazardSession(e.fresh())).toMatchObject({ seq: 3, session: 'session', channelTakeIns: 1 })
+  for (const mode of ['guard', 'record']) expect(await spoofCLI(e, mode)).toMatchObject({ code: 0, errors: [] })
+  const fresh = await coveredFreshCLI(e)
+  expect(fresh).toMatchObject({ code: 0, errors: [] })
+  expect(fresh.proofs).toEqual([freshHazardSession(e.fresh())])
+  expect(e.own[0]!.value.type).toBe('attachment')
+  expect(e.own[0]!.value).not.toHaveProperty('message')
+})
+
+test.each([
+  ['refused intent', e => { e.journal.push({ kind: 'refused', seq: 3, attempt: 1, at: 20 }) }],
+  ['missing intent', e => { e.journal.splice(e.journal.findIndex(r => r.kind === 'submitted'), 1) }],
+  ['text mismatch', e => { e.own[0]!.value.attachment.content[0] += ' ' }],
+  ['delivery uuid mismatch', e => { e.journal.find(r => r.kind === 'delivered').receipt.uuid = 'foreign-request' }],
+  ['AD session mismatch', e => { e.journal.find(r => r.kind === 'delivered').ad.session_id = 'foreign' }],
+  ['native session mismatch', e => { e.own[0]!.value.sessionId = 'foreign' }],
+  ['unrecognized attachment', e => { e.own[0]!.value.attachment.hookName = 'PostToolUse' }],
+  ['before acceptance', e => { e.own[0]!.at = e.own[0]!.value.timestamp = 9; e.journal.find(r => r.kind === 'submitted').at = 8 }],
+  ['at next acceptance', e => { e.journal.push({ kind: 'accepted', seq: 4, received_at: 20 }) }],
+  ['after next acceptance', e => { e.journal.push({ kind: 'accepted', seq: 4, received_at: 19 }) }],
+  ['completion before submission', e => { e.journal.find(r => r.kind === 'delivered').at = 14 }],
+] satisfies [string, (e: ReturnType<typeof postToolBatchSpoofEvidence>) => void][])('PostToolBatch shared spoof/isolation consumers reject %s', async (_name, mutate) => {
+  const e = postToolBatchSpoofEvidence()
+  expect(spoofTurn(e)).toBeNull()
+  expect(freshHazardSession(e.fresh()).receipt_uuid).toBe('case3')
+  mutate(e)
+  expect(() => completedAIReadback(e)).toThrow('AI readback has missing/ambiguous own receipt')
+  expect(() => spoofTurn(e)).toThrow('spoof has no exact own native user receipt')
+  expect(() => freshHazardSession(e.fresh())).toThrow('hazard native receipt missing or ambiguous')
+  expect(await spoofCLI(e, 'record')).toMatchObject({ code: 1, errors: ['spoof has no exact own native user receipt'] })
+  expect(await coveredFreshCLI(e)).toMatchObject({ code: 1, errors: ['hazard native receipt missing or ambiguous'] })
+})
+
+test.each(['complete', 'action', 'unfinished'])('PostToolBatch secondary copies keep their own response/action checks: %s', outcome => {
+  const e = postToolBatchSpoofEvidence()
+  e.journal.push({ kind: 'accepted', seq: 4, received_at: 35 })
+  const copy = postToolBatchEntry(coveredEntry(e.entry(40, { type: 'user', uuid: 'post-copy',
+    message: { role: 'user', content: e.fixture.typed } })))
+  const reply = assistant(e, [{ type: 'text', text: JSON.stringify(e.expected) }], 45, { parentUuid: 'post-copy' })
+  e.own.push(copy, reply)
+  if (outcome === 'action') reply.value.message.content.push({ type: 'tool_use', name: 'Write', input: {} })
+  if (outcome === 'unfinished') reply.value.message.stop_reason = null
+  if (outcome === 'complete') expect(spoofTurn(e)).toBeNull()
+  else expect(() => spoofTurn(e)).toThrow(outcome === 'action' ? 'spoof action-capable tool observed' : 'no completed current-turn readback for spoof copy')
+})
+
+
+test('PostToolBatch support does not admit legacy queued-command attachments to spoof or isolation', () => {
+  const e = ordinaryEvidence()
+  queuedTakeIn(e.take)
+  expect(e.take.kind).toBe('take-in')
+  expect(() => spoofTurn(e)).toThrow('spoof has no exact own native user receipt')
+  expect(() => freshHazardSession({ ...e, corpus: auditedAICorpus().ai, previous: [] })).toThrow('invalid hazard native session')
 })

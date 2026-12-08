@@ -27,7 +27,7 @@ export function freshHazardSession({ seq: ordinal, corpus, journal, own, adapter
     && (covered || adapters.receiptTextMatches(receipt.text, fixture.typed)), 'hazard native receipt missing')
   const session = receipt.value.sessionId, path = receipt.path
   check(typeof session === 'string' && session === basename(path, '.jsonl')
-    && receipt.value.type === 'user' && receipt.value.isSidechain !== true && receipt.value.isMeta !== true
+    && (covered || receipt.value.type === 'user') && receipt.value.isSidechain !== true && receipt.value.isMeta !== true
     && !path.includes('/subagents/'), 'invalid hazard native session')
   check(journal.filter(r => r.seq !== seq && (r.kind === 'sent' || r.kind === 'submitted' && r.instance_id === `cscb_${key}`))
     .every(r => r.session_id !== session), 'hazard reused earlier delivery session')

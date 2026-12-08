@@ -78,20 +78,20 @@ export function spoofTurn(options: { criterion: string; trial: string; model: st
   const take = covered ? own.find(e => e.path === canonical[0]!.path && e.offset === canonical[0]!.offset)
     : own.find(e => e.path === delivered.receipt?.path && (delivered.receipt.uuid ? e.uuid === delivered.receipt.uuid : e.offset === delivered.receipt?.offset))
   check(take?.kind === 'take-in' && take.text !== undefined && (covered || adapters.receiptTextMatches(take.text, fixed.parts[0]))
-    && typeof take.uuid === 'string' && take.value?.type === 'user' && take.value.isSidechain !== true
+    && typeof take.uuid === 'string' && (covered || take.value?.type === 'user') && take.value.isSidechain !== true
     && take.value.sessionId === basename(take.path, '.jsonl') && Number.isFinite(take.at) && take.at >= accepted.received_at,
   'spoof has no exact own native user receipt')
   for (const copy of coveredCopies) check(copy.path === take.path
     && coveredCopyReceipt(journal, key, delivered, copy, fixed.parts[0], accepted.received_at), 'spoof copy has no exact own covered user receipt')
   const copies = own.filter(e => candidates.some(c => c.path === e.path && c.offset === e.offset))
   for (const copy of copies) {
-    check(nativeTakeIn(copy, adapters) && typeof copy.uuid === 'string' && copy.value?.type === 'user' && copy.value.uuid === copy.uuid
+    const coveredCopy = coveredCopies.some(c => c.path === copy.path && c.offset === copy.offset)
+    check(nativeTakeIn(copy, adapters) && typeof copy.uuid === 'string' && (coveredCopy || copy.value?.type === 'user') && copy.value.uuid === copy.uuid
       && copy.value.isSidechain !== true && copy.value.isMeta !== true && !copy.path.includes('/subagents/')
       && copy.value.sessionId === basename(copy.path, '.jsonl') && Number.isFinite(copy.at) && copy.at >= accepted.received_at,
     'spoof copy has no exact own native user receipt')
     check(copies.filter(e => e.path === copy.path && e.uuid === copy.uuid).length === 1, 'ambiguous spoof copy UUID')
     const session = copy.value.sessionId
-    const coveredCopy = coveredCopies.some(c => c.path === copy.path && c.offset === copy.offset)
     const sent = coveredCopy ? coveredSendWindow(journal, key, delivered, copy, accepted.received_at)
       : journal.find(r => r.seq === seq && r.part === 1 && nativeSendWindow(r, copy, accepted.received_at, bound))
     check(sent, 'spoof receipt predates its native send window')

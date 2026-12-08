@@ -392,3 +392,100 @@ describe.each(['wait_turn', 'steer_turn'] as const)('D-prime %s send mode with F
   })
 
 })
+
+
+// Same conversion as postToolBatchTake in tests/transcript-receipts.test.ts:
+// reuse the merged parser fixture, with native identity and ancestry untouched.
+function postToolBatchReadback(multipart = false) {
+  const h = multipart ? coveredMultipart('steer_turn') : coveredReadback('steer_turn')
+  for (const [index, take] of h.rows.entries()) {
+    if (take.origin?.kind !== 'task-notification') continue
+    const { message, origin, ...identity } = take
+    h.rows[index] = { ...identity, type: 'attachment', isSidechain: false, attachment: {
+      type: 'hook_additional_context', content: [message.content.slice(receiptEvidence.claudeWakePrefix.length, -receiptEvidence.claudeWakeSuffix.length)],
+      hookName: 'PostToolBatch', hookEvent: 'PostToolBatch', toolUseID: 'fixture-tool', accountMemoryBatch: [],
+    } }
+  }
+  return h
+}
+
+test.each([false, true])('PostToolBatch composes the shared audit, D-prime and completed AI readback: multipart=%s', multipart => {
+  const h = postToolBatchReadback(multipart), e = h.evidence(), takes = receiptTakes(e.own)
+  expect(auditReceipts({ stateDir: h.root, key: h.key, shimLog: h.shimLog, transcripts: [h.path], expectedCount: 1 }, e.own, h.adapters))
+    .toMatchObject({ items: 1, duplicates: 0 })
+  for (const take of takes) {
+    const delivered = h.journal.find(r => r.kind === 'delivered' && r.part === (multipart ? Number(take.value.uuid.slice(5)) : 1))
+    const text = h.journal.find(r => r.kind === 'fixed').parts[delivered.part - 1]
+    expect(readbackOracle.coveredOwnReceipt(h.journal, h.key, delivered, take, text, h.journal[0].received_at)).toBe(true)
+  }
+  expect(completedAIReadback(e)).toMatchObject({ seq: 1, part: multipart ? 3 : 1, receipt_uuid: multipart ? 'part-3' : 'take', actual_model: e.model })
+  const views = readbackOracle.coveredTakeInView(e.own)
+  for (const take of takes) {
+    const raw = e.own.find(entry => entry.path === take.path && entry.offset === take.offset)!
+    const view = views.find(entry => entry.path === take.path && entry.offset === take.offset)!
+    expect(raw.value).not.toHaveProperty('message')
+    expect(view.value).toBe(raw.value)
+    expect(view).toMatchObject({ path: raw.path, offset: raw.offset, at: raw.at, uuid: raw.value.uuid, kind: 'take-in', text: raw.value.attachment.content[0] })
+    expect(readbackOracle.nativeTakeIn(view, e.adapters)).toBe(true)
+    expect(raw.value.type).toBe('attachment')
+  }
+})
+
+
+test.each([
+  ['refused intent', h => { h.journal.push({ kind: 'refused', seq: 1, attempt: 1, at: h.taken }) }, missingReceipt],
+  ['missing intent', h => { h.journal.splice(h.journal.findIndex(r => r.kind === 'submitted'), 1) }, missingReceipt],
+  ['text mismatch', h => { h.rows[1].attachment.content[0] += ' ' }, missingReceipt],
+  ['delivery uuid mismatch', h => { h.journal[3].receipt.uuid = 'another-request' }, missingReceipt],
+  ['AD session mismatch', h => { h.journal[3].ad.session_id = 'foreign' }, missingReceipt],
+  ['native session mismatch', h => { h.rows[1].sessionId = 'foreign' }, missingReceipt],
+  ['native uuid breaks ancestry', h => { h.rows[1].uuid = 'another-native-uuid' }, 'AI readback has invalid native assistant response'],
+  ['meta receipt', h => { h.rows[1].isMeta = true }, missingReceipt],
+  ['unrecognized hook event', h => { h.rows[1].attachment.hookEvent = 'PostToolUse' }, missingReceipt],
+  ['unrecognized hook name', h => { h.rows[1].attachment.hookName = 'Stop' }, missingReceipt],
+  ['unrecognized attachment', h => { h.rows[1].attachment.type = 'queued_command' }, missingReceipt],
+  ['multiple context strings', h => { h.rows[1].attachment.content.push(h.rows[1].attachment.content[0]) }, missingReceipt],
+  ['before acceptance', h => { h.rows[1].timestamp = h.journal[0].received_at - 1; h.journal[2].at = h.rows[1].timestamp - 1 }, missingReceipt],
+  ['at next acceptance', h => { h.journal.push({ kind: 'accepted', seq: 2, received_at: h.taken }) }, missingReceipt],
+  ['after next acceptance', h => { h.journal.push({ kind: 'accepted', seq: 2, received_at: h.taken - 1 }) }, missingReceipt],
+  ['completion before submission', h => { h.journal[3].at = h.journal[2].at - 1 }, missingReceipt],
+] satisfies [string, (h: ReturnType<typeof postToolBatchReadback>) => void, string][])('PostToolBatch completed readback rejects %s', (_name, mutate, reason) => {
+  const h = postToolBatchReadback()
+  expect(completedAIReadback(h.evidence()).receipt_uuid).toBe('take')
+  mutate(h)
+  expect(() => completedAIReadback(h.evidence())).toThrow(reason)
+})
+
+test.each(['action', 'earlier text', 'final request'])('PostToolBatch AC15 retains every-part exchange and binding checks: %s', fault => {
+  const h = postToolBatchReadback(true)
+  expect(completedAIReadback(h.evidence()).receipt_uuid).toBe('part-3')
+  if (fault === 'action') h.rows[2].message.content.push({ type: 'tool_use', name: 'Write', id: 'forbidden', input: {} })
+  if (fault === 'earlier text') h.rows[1].attachment.content[0] += ' '
+  if (fault === 'final request') h.journal.find(r => r.kind === 'delivered' && r.part === 3).receipt.uuid = 'other-request'
+  expect(() => completedAIReadback(h.evidence())).toThrow(fault === 'action' ? 'non-reply tool action observed' : missingReceipt)
+})
+
+test('an unrecognized attachment cannot acquire the protected covered take-in marker', () => {
+  const h = postToolBatchReadback()
+  h.rows[1].attachment.hookEvent = 'PostToolUse'
+  const e = h.evidence(), views = readbackOracle.coveredTakeInView(e.own)
+  const raw = e.own.find(entry => entry.value.uuid === 'take')!, view = views.find(entry => entry.value.uuid === 'take')!
+  expect(view).toBe(raw)
+  expect(readbackOracle.nativeTakeIn(view, e.adapters)).toBe(false)
+  expect(receiptTakes(e.own)).toEqual([])
+})
+
+
+test.each([false, true])('previous PostToolBatch receipts retain the native setup time floor: stale=%s', stale => {
+  const h = postToolBatchReadback(), take = h.rows[1]
+  const previous = { ...take, uuid: 'previous-post', timestamp: h.taken - 100,
+    attachment: { ...take.attachment, content: [take.attachment.content[0].replace(h.text, 'previous input')] } }
+  const previousEnd = { ...h.rows.at(-1), uuid: 'previous-post-end', parentUuid: previous.uuid, timestamp: h.taken + 5,
+    message: { ...h.rows.at(-1).message, content: [{ type: 'text', text: '{"status":"received"}' }] } }
+  h.rows.splice(1, 0, previous, previousEnd)
+  h.rows.splice(4, 0, { type: 'attachment', uuid: 'post-setup', parentUuid: take.uuid, sessionId: take.sessionId,
+    timestamp: h.taken + (stale ? 1 : 6), attachment: { type: 'environment' } })
+  h.rows.find(r => r.uuid === 'reply').parentUuid = 'post-setup'
+  if (stale) expect(() => completedAIReadback(h.evidence())).toThrow('AI readback has invalid native assistant response')
+  else expect(completedAIReadback(h.evidence()).receipt_uuid).toBe('take')
+})

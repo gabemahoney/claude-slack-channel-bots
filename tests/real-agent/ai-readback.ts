@@ -75,16 +75,22 @@ export function safeSelectedModel(value: string): boolean { return typeof value 
 const stable = (v: any): string => JSON.stringify(v && typeof v === 'object' && !Array.isArray(v)
   ? Object.fromEntries(Object.keys(v).sort().map(k => [k, JSON.parse(stable(v[k]))])) : Array.isArray(v) ? v.map(x => JSON.parse(stable(x))) : v)
 
-// Only the local view of a shared-parser-recognized covered wake gets this
+// Only the local view of a shared-parser-recognized covered input gets this
 // marker. Native JSON cannot supply it or change production classification.
 const coveredNativeTakeIn = Symbol('coveredNativeTakeIn')
 type NativeTakeInView = TranscriptEntry & { [coveredNativeTakeIn]?: true }
 
-/** Preserve native identity while recognizing covered wakes at turn boundaries. */
+/** Preserve native identity for decoded FileChanged and PostToolBatch inputs. */
 export function coveredTakeInView(own: readonly TranscriptEntry[]): TranscriptEntry[] {
-  const covered = new Set(receiptTakes(own).filter(e => e.kind === 'covered-take-in').map(e => JSON.stringify([e.path, e.offset])))
-  return own.map(e => covered.has(JSON.stringify([e.path, e.offset]))
-    ? { ...e, kind: 'take-in', text: e.value.message.content, uuid: e.value.uuid, [coveredNativeTakeIn]: true } : e)
+  const covered = new Map(receiptTakes(own).filter(e => e.kind === 'covered-take-in').map(e => [JSON.stringify([e.path, e.offset]), e]))
+  return own.map(e => {
+    const take = covered.get(JSON.stringify([e.path, e.offset]))
+    if (!take || take.value !== e.value) return e
+    // The shared recognizer already proved the exact form. Keep the whole
+    // native batch here; receiptTakes alone splits its individual texts.
+    const text = e.value.type === 'attachment' ? e.value.attachment.content[0] : e.value.message.content
+    return { ...e, kind: 'take-in', text, uuid: e.value.uuid, [coveredNativeTakeIn]: true }
+  })
 }
 
 // also records human queued commands as attachments. Covered views count at
