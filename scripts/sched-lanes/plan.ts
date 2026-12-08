@@ -59,6 +59,15 @@ const HEAVY_COMMON = [
 ]
 const HEAVY_AI = [11, 12, 15, 20, 23, 91, 106].flatMap(ac => [1, 2, 3].map(t => `real-agent/test-${100 + ac}-fmk-real-ai-ac${ac}.sh:${t}:opus`))
 const HEAVY_CODEX = [11, 12, 15, 20, 106].flatMap(ac => [1, 2, 3].map(t => `real-agent/test-${100 + ac}-fmk-real-codex-ai-ac${ac}.sh:${t}:default`))
+// Independent qualification guard: archived planners may not add Test 107 on 2.1.280.
+function qualifiedHeavyScript(version: string, script: string): boolean {
+  return version !== '2.1.280' || script !== 'real-agent/test-107-fmk-real-legacy-input.sh'
+}
+function qualifiedMatrices(matrices: Matrix.MatrixJob[]): Matrix.MatrixJob[] {
+  return matrices.map(matrix => ({ ...matrix,
+    invocations: matrix.invocations.filter(item => qualifiedHeavyScript(matrix.version, item.script)),
+  })).filter(matrix => matrix.invocations.length > 0)
+}
 const LATENCY = 'test-103-fmk-real-latency100.sh'
 const HEAVY_KEEP_GOING_REFUSAL = 'Commit lacks heavy keep-going support'
 export const AI_SELECTION_REFUSALS = {
@@ -154,7 +163,7 @@ function heavyInventory(matrix: Modules['matrix'], latest: string, integrationNa
     ...HEAVY_SCRIPTS.filter(file => file !== LATENCY).map(file => `real-agent/${file}:1:default`),
   ]
   const required = [...MATRIX_VERSIONS, latest].map((version, i) => [
-    ...common,
+    ...common.filter(spec => qualifiedHeavyScript(version, spec.split(':')[0]!)),
     ...(i < MATRIX_VERSIONS.length && version === AI_VERSION ? [
       `real-agent/${LATENCY}:1:default`,
       ...AI_CRITERIA.flatMap(ac => [1, 2, 3].map(trial => `real-agent/test-${100 + ac}-fmk-real-ai-ac${ac}.sh:${trial}:opus`)),
@@ -242,9 +251,9 @@ export function selectionMatches(plan: Plan, request?: ScriptSelection): boolean
 function selectedMatrices(selection: ScriptSelection): Matrix.MatrixJob[] {
   return (selection.claudeVersions ?? []).map(version => ({ version, runtimeLatest: false,
     invocations: [
-      ...(selection.heavyScripts ?? []).flatMap(file => [1, 2, 3].map(trial => ({ script: `real-agent/${file}`, trial, model: 'default' as const }))),
+      ...(selection.heavyScripts ?? []).filter(file => qualifiedHeavyScript(version, `real-agent/${file}`)).flatMap(file => [1, 2, 3].map(trial => ({ script: `real-agent/${file}`, trial, model: 'default' as const }))),
       ...(selection.aiCriteria ?? []).flatMap(criterion => [1, 2, 3].map(trial => ({ script: `real-agent/test-${100 + criterion}-fmk-real-ai-ac${criterion}.sh`, trial, model: 'opus' as const }))),
-    ] }))
+    ] })).filter(job => job.invocations.length > 0)
 }
 /** Compare exact invocation multisets without changing the archived execution order. */
 function selectedMatrixContents(matrices: Matrix.MatrixJob[]): string {
@@ -305,13 +314,16 @@ function applySelection(tree: string, plan: Plan, modules: Modules, request: Scr
     let matrices: Matrix.MatrixJob[] = []
     if (selection.heavyScripts) {
       const select = modules.matrix.selectedClaudePlan as (versions: string[], gates: string[], names: readonly string[], aiOnly: boolean, criteria: undefined, scripts: string[]) => Matrix.MatrixJob[]
-      matrices = select(selection.claudeVersions!, gates, names, false, undefined, selection.heavyScripts)
+      if (selectedMatrices({ claudeVersions: selection.claudeVersions, heavyScripts: selection.heavyScripts }).length)
+        matrices = qualifiedMatrices(select(selection.claudeVersions!, gates, names, false, undefined, selection.heavyScripts))
       // Old planners ignore argument six; their extra gates/AI invocations fail this check.
       if (selectedMatrixContents(matrices) !== selectedMatrixContents(selectedMatrices({ claudeVersions: selection.claudeVersions, heavyScripts: selection.heavyScripts }))) throw new Error('Commit lacks compatible heavy-script selection')
     }
     if (selection.aiCriteria) {
       const ai = selectedAIMatrices(modules, selection, gates, names)
-      matrices = selection.heavyScripts ? matrices.map((matrix, index) => ({ ...matrix, invocations: [...matrix.invocations, ...ai[index]!.invocations] })) : ai
+      matrices = selection.heavyScripts ? selection.claudeVersions!.map(version => ({ version, runtimeLatest: false,
+        invocations: [...(matrices.find(matrix => matrix.version === version)?.invocations ?? []), ...ai.find(matrix => matrix.version === version)!.invocations],
+      })) : ai
     }
     plan.selectedHeavyJobs = selectedHeavyRecords(plan, matrices)
     assertScriptFiles(tree, matrices.flatMap(job => job.invocations.map(i => i.script)))
@@ -377,7 +389,7 @@ export function makePlan(tree: string, modules: Modules, input: Omit<Plan, 'jobs
   assertDiskInventory(tree, heavyInventory(matrix, input.latest, names), heavyNames)
   const jobs: Job[] = [...bursts.map(n => lane(n, false)), ...codexScripts.map(n => lane(n, true))]
   const heavyBase = { scripts: [], expectedSeconds: 0, cpus: ci.CPUS_PER_SHARD, cgroups: 'readonly' as const, network: 'on' as const, timeoutMinutes: Math.ceil(matrix.MATRIX_TIMEOUT_MS / 60000), deadlineSeconds: Math.ceil(matrix.MATRIX_TIMEOUT_MS / 1000) }
-  matrix.matrixPlan(input.latest, matrix.discoverGateScripts(names), heavyNames).forEach((job, index) => jobs.push({ ...heavyBase, key: `job-${index + 1}`, part: 'heavy', executor: 'scheduler', memory: ci.SHARD_MEMORY_CAP_BYTES, matrix: job }))
+  qualifiedMatrices(matrix.matrixPlan(input.latest, matrix.discoverGateScripts(names), heavyNames)).forEach((job, index) => jobs.push({ ...heavyBase, key: `job-${index + 1}`, part: 'heavy', executor: 'scheduler', memory: ci.SHARD_MEMORY_CAP_BYTES, matrix: job }))
   jobs.push({ ...heavyBase, key: 'job-codex', part: 'codex', executor: 'collab1', memory: ci.SHARD_MEMORY_CAP_BYTES + codex.CODEX_EXTRA_MEMORY_BYTES, codex: matrix.localCodexExtension(heavyNames) })
   const remaining = names.filter(n => n !== test1 && !bursts.includes(n) && !codexScripts.includes(n))
   const lane2a = remaining.filter(n => n.includes('-fmk-real-') || [13, 47].includes(ci.fileNameNumber(n)!))

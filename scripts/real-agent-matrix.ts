@@ -23,6 +23,10 @@ export const HEAVY_SCRIPTS = [
   'test-105-fmk-real-covered-current.sh', 'test-106-fmk-real-covered-abandon.sh',
   'test-107-fmk-real-legacy-input.sh',
 ] as const
+// AD 0.17.0 typed input is unqualified on this historical Claude fixture.
+function qualifiedHeavyScript(version: string, script: string): boolean {
+  return version !== '2.1.280' || script !== 'real-agent/test-107-fmk-real-legacy-input.sh'
+}
 export const AI_CRITERIA = [11, 12, 15, 20, 23, 91, 106] as const
 export const AI_VERSION = MATRIX_VERSIONS[1]
 export const CODEX_AI_CRITERIA = [11, 12, 15, 20, 106] as const
@@ -97,7 +101,7 @@ export function matrixPlan(latest: string, gates: string[], heavyNames: readonly
   // Keep three jobs even if latest equals a pin: runtime-latest remains an
   // independently executed job whose actual native version is recorded.
   return [...MATRIX_VERSIONS, latest].map((version, i) => ({ version, runtimeLatest: i === 2, invocations: [
-    ...invocations.map(x => ({ ...x })),
+    ...invocations.filter(item => qualifiedHeavyScript(version, item.script)).map(x => ({ ...x })),
     // The seven criteria have three trials total, on the stable gate version.
     // Runtime-latest never repeats them, even when it resolves to this pin.
     ...(i < 2 && version === AI_VERSION ? [
@@ -161,11 +165,13 @@ export function selectedClaudePlan(versions: string[], gates: string[], heavyNam
   if (aiCriteria && (!aiOnly || !validAICriteria(aiCriteria))) throw new Error('Invalid AI criteria selection')
   if (heavyScripts && (aiOnly || aiCriteria || !validHeavyScripts(heavyScripts))) throw new Error('Invalid heavy script selection')
   const full = matrixPlan(versions[0]!, gates, heavyNames).find(job => job.version === AI_VERSION)!
-  return versions.map(version => ({ version, runtimeLatest: false, invocations: full.invocations
-    .filter(item => item.trial === 1 && (!aiOnly || item.model === 'opus')
+  const jobs = versions.map(version => ({ version, runtimeLatest: false, invocations: full.invocations
+    .filter(item => qualifiedHeavyScript(version, item.script) && item.trial === 1 && (!aiOnly || item.model === 'opus')
       && (!heavyScripts || heavyScripts.some(script => item.script === `real-agent/${script}`))
       && (!aiCriteria || aiCriteria.some(ac => item.script === `real-agent/test-${100 + ac}-fmk-real-ai-ac${ac}.sh`)))
-    .flatMap(item => [1, 2, 3].map(trial => ({ ...item, trial }))) }))
+    .flatMap(item => [1, 2, 3].map(trial => ({ ...item, trial }))) })).filter(job => job.invocations.length > 0)
+  if (!jobs.length) throw new Error('No qualified Claude scenarios selected')
+  return jobs
 }
 /** Resolve existing ancestors too: output need not exist yet, but a link may. */
 function resolvedPath(path: string): string {

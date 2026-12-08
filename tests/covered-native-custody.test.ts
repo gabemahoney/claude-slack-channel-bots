@@ -632,7 +632,7 @@ test('both custody legs occur in full jobs and in three-trial selected jobs with
   const heavy = [...HEAVY_SCRIPTS, ...AI_CRITERIA.map(ac => `test-${100 + ac}-fmk-real-ai-ac${ac}.sh`)]
   const scripts = ['test-105-fmk-real-covered-current.sh', 'test-106-fmk-real-covered-abandon.sh']
   const full = matrixPlan('2.1.999', gates, heavy)
-  expect(full.map(j => j.invocations.length)).toEqual([15, 37, 15])
+  expect(full.map(j => j.invocations.length)).toEqual([14, 37, 15])
   for (const job of full) for (const script of scripts) expect(job.invocations.filter(i => i.script === 'real-agent/' + script).length).toBe(1)
   for (const selected of [scripts, [...scripts, 'test-107-fmk-real-legacy-input.sh']]) {
     const [job] = selectedClaudePlan(['2.1.296'], gates, heavy, false, undefined, selected)

@@ -22,7 +22,7 @@ import { BURST_HOSTS, BURST_HOST_MUTEX, BURST_ISOLATION, BURST_PARALLEL_LIMIT, C
 import { assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
-import { COVERED_AD_RC_VERSION, COVERED_AD_VERSION } from './test-helpers/agent-director-versions.ts'
+import { COVERED_AD_RC_VERSION, COVERED_AD_VERSION, MIN_CLAUDE_CODE_VERSION, LIVE_CLAUDE_CODE_VERSION } from './test-helpers/agent-director-versions.ts'
 
 const repo = resolve(import.meta.dir, '..'), modules = { ci, matrix, codex }, sha = 'a'.repeat(40)
 const roots: string[] = []
@@ -43,7 +43,7 @@ function expectedHeavy(m: typeof matrix, latest: string): matrix.MatrixJob[] {
   const common = [...gates, ...m.HEAVY_SCRIPTS.filter(file => file !== latency).map(file => `real-agent/${file}`)]
     .map(script => ({ script, trial: 1, model: 'default' as const }))
   return [...m.MATRIX_VERSIONS, latest].map((version, i) => ({ version, runtimeLatest: i === m.MATRIX_VERSIONS.length,
-    invocations: [...common, ...(i < m.MATRIX_VERSIONS.length && version === m.AI_VERSION ? [
+    invocations: [...common.filter(item => version !== MIN_CLAUDE_CODE_VERSION || item.script !== 'real-agent/test-107-fmk-real-legacy-input.sh'), ...(i < m.MATRIX_VERSIONS.length && version === m.AI_VERSION ? [
       { script: `real-agent/${latency}`, trial: 1, model: 'default' as const },
       ...m.AI_CRITERIA.flatMap(ac => [1, 2, 3].map(trial => ({ script: `real-agent/test-${100 + ac}-fmk-real-ai-ac${ac}.sh`, trial, model: 'opus' as const }))),
     ] : [])] }))
@@ -53,6 +53,61 @@ function expectHeavyContents(p: Plan, m: typeof matrix) {
   expect(p.jobs.find(j => j.codex)!.codex!.invocations).toEqual(m.CODEX_AI_CRITERIA.flatMap(ac => [1, 2, 3]
     .map(trial => ({ script: `real-agent/test-${100 + ac}-fmk-real-codex-ai-ac${ac}.sh`, trial, model: 'default' }))))
 }
+test.each([MIN_CLAUDE_CODE_VERSION, LIVE_CLAUDE_CODE_VERSION, '2.1.339'])(
+  'scheduler independently qualifies only Test 107 per Claude version, latest %s', latest => {
+    const legacy = 'test-107-fmk-real-legacy-input.sh', script = `real-agent/${legacy}`
+    const full = makePlan(repo, modules, { ...plan(), latest })
+    expectHeavyContents(full, matrix)
+    const selection = { claudeVersions: [...new Set([...matrix.MATRIX_VERSIONS, latest])], heavyScripts: [...matrix.HEAVY_SCRIPTS] }
+    const selected = makePlan(repo, modules, { ...full, selection })
+    for (const job of selectJobs(selected)) {
+      const version = job.matrix!.version
+      const baseline = matrix.selectedClaudePlan([LIVE_CLAUDE_CODE_VERSION], matrix.discoverGateScripts(readdirSync(join(repo, 'tests/integration'))), readdirSync(join(repo, 'tests/real-agent')), false, undefined, selection.heavyScripts)[0]!
+      expect(job.matrix!.invocations).toEqual(baseline.invocations.filter(item => version !== MIN_CLAUDE_CODE_VERSION || item.script !== script))
+      expect(job.matrix!.invocations.filter(item => item.script === script).map(item => item.trial))
+        .toEqual(version === MIN_CLAUDE_CODE_VERSION ? [] : [1, 2, 3])
+    }
+    const onlyLegacy = makePlan(repo, modules, { ...full, selection: { ...selection, heavyScripts: [legacy] } })
+    expect(selectJobs(onlyLegacy).map(job => job.matrix!.version)).toEqual(selection.claudeVersions.filter(version => version !== MIN_CLAUDE_CODE_VERSION))
+    expect(() => makePlan(repo, modules, { ...full, selection: { claudeVersions: [MIN_CLAUDE_CODE_VERSION], heavyScripts: [legacy] } })).toThrow()
+    // Same-length substitution must fail the independent inventory and selection checks.
+    for (const source of [full, selected]) {
+      const changed = structuredClone(source), jobs = source === full ? changed.jobs : changed.selectedHeavyJobs!
+      const job = jobs.find(job => job.matrix?.version === MIN_CLAUDE_CODE_VERSION)!
+      job.matrix!.invocations[0] = { script, trial: 1, model: 'default' }
+      expect(() => source === full ? assertCoverage(changed, modules) : planApi.assertSelection(changed, modules)).toThrow()
+    }
+  })
+
+test('scheduler preserves AI trials when Test 107 is the only selected heavy script on an unqualified version', () => {
+  const legacy = 'test-107-fmk-real-legacy-input.sh', full = plan()
+  for (const versions of [[MIN_CLAUDE_CODE_VERSION], [MIN_CLAUDE_CODE_VERSION, LIVE_CLAUDE_CODE_VERSION, '2.1.339']]) {
+    const base = { ...full, latest: '2.1.339' }
+    const selected = makePlan(repo, modules, { ...base, selection: { claudeVersions: versions, heavyScripts: [legacy], aiCriteria: [12] } })
+    expect(selectJobs(selected).map(job => job.matrix)).toEqual(versions.map(version => ({ version, runtimeLatest: false,
+      invocations: [
+        ...(version === MIN_CLAUDE_CODE_VERSION ? [] : [1, 2, 3].map(trial => ({ script: `real-agent/${legacy}`, trial, model: 'default' as const }))),
+        ...[1, 2, 3].map(trial => ({ script: 'real-agent/test-112-fmk-real-ai-ac12.sh', trial, model: 'opus' as const })),
+      ],
+    })))
+    expect(() => planApi.assertSelection(selected, modules)).not.toThrow()
+  }
+})
+
+test('scheduler removes only the unqualified pairing from historical full and selected planners', () => {
+  const legacy = { script: 'real-agent/test-107-fmk-real-legacy-input.sh', trial: 1, model: 'default' as const }
+  const historical = (jobs: matrix.MatrixJob[]) => jobs.map(job => job.version === MIN_CLAUDE_CODE_VERSION
+    ? { ...job, invocations: [...job.invocations, legacy] } : job)
+  const archived = { ...modules, matrix: { ...matrix,
+    matrixPlan(...args: Parameters<typeof matrix.matrixPlan>) { return historical(matrix.matrixPlan(...args)) },
+    selectedClaudePlan(...args: Parameters<typeof matrix.selectedClaudePlan>) { return historical(matrix.selectedClaudePlan(...args)) },
+  } }
+  const full = makePlan(repo, archived, plan())
+  expect(full).toEqual(plan())
+  const selection = { claudeVersions: [...matrix.MATRIX_VERSIONS], heavyScripts: [...matrix.HEAVY_SCRIPTS] }
+  expect(makePlan(repo, archived, { ...full, selection })).toEqual(makePlan(repo, modules, { ...full, selection }))
+})
+
 function editMatrix(tree: string, before: string, after: string) {
   const path = join(tree, 'scripts/real-agent-matrix.ts'), text = readFileSync(path, 'utf8')
   expect(text.split(before)).toHaveLength(2)
@@ -1070,20 +1125,20 @@ describe('derived heavy inventory regression', () => {
     const persisted: Plan = JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))
     expect(persisted.commit).toBe(commit)
     expectHeavyContents(persisted, archived.matrix)
-    expect(persisted.jobs.filter(j => j.matrix).map(j => j.matrix!.invocations.length)).toEqual([18, 40, 18])
+    expect(persisted.jobs.filter(j => j.matrix).map(j => j.matrix!.invocations.length)).toEqual([17, 40, 18])
     expect(persisted.jobs.find(j => j.codex)!.codex!.invocations).toHaveLength(15)
     assertNoLeak({ plan: writtenFile(join(output, 'plan.json')), commands: writtenFile(join(output, 'commands.json')) })
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
   test('an archived matrix grown by three scripts plans exact contents and counts and passes the independent merge re-check', async () => {
     const { root, tree, p, archived } = await driverFixture(growHeavyTree)
     expectHeavyContents(p, archived.matrix)
-    expect(p.jobs.filter(j => j.matrix).map(j => j.matrix!.invocations.length)).toEqual([18, 40, 18])
+    expect(p.jobs.filter(j => j.matrix).map(j => j.matrix!.invocations.length)).toEqual([17, 40, 18])
     expect(p.jobs.find(j => j.codex)!.codex!.invocations).toHaveLength(15)
     const rows = evidence(p, root), verdict = mergeVerdict(root, p, rows, archived, goodCollab, identity(p))
     expect(verdict.outcome).toBe('PASS'); expect(verdict.heavy).toBe('PASS')
     const stdout = await checkedWriteVerdict(root, tree, p, verdict, rows, identity(p).packageSha256, goodCollab)
-    expect(stdout).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*76 Claude[^\n]*15 Codex/)
-    expect(readFileSync(join(root, 'report.md'), 'utf8')).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*76 Claude[^\n]*15 Codex/)
+    expect(stdout).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*75 Claude[^\n]*15 Codex/)
+    expect(readFileSync(join(root, 'report.md'), 'utf8')).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*75 Claude[^\n]*15 Codex/)
     // Merge must independently reject drift even if result rows agree with it.
     p.jobs.find(j => j.matrix)!.matrix!.invocations[0]!.trial = 2
     const changedRows = evidence(p, root)
@@ -1134,7 +1189,7 @@ describe('derived heavy inventory regression', () => {
     const run = () => runSchedLanes(action === 'merge' ? ['merge', root] : [commit, '--output', root, '--resume'], deps)
     const result = await capturedDriver(root, run)
     expect(result.code).toBe(0)
-    expect(result.stdout).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*76 Claude[^\n]*15 Codex/)
+    expect(result.stdout).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*75 Claude[^\n]*15 Codex/)
     p.jobs.find(j => j.matrix)!.matrix!.invocations[0]!.trial = 2
     saveJson(join(root, 'jobs.json'), s)
     const refused = await capturedDriver(root, run)

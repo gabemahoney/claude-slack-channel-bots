@@ -354,9 +354,9 @@ const script = 'test-107-fmk-real-legacy-input.sh'
 const gates = discoverGateScripts(GATE_SLUGS.map((slug, index) => `test-${32 + index}-fmk-real-${slug}.sh`))
 const heavy = [...HEAVY_SCRIPTS, ...AI_CRITERIA.map(ac => `test-${100 + ac}-fmk-real-ai-ac${ac}.sh`)]
 
-test('new native leg participates in every full version job and can be selected alone at three fresh trials', () => {
+test('qualified native leg participates in full version jobs and can be selected alone at three fresh trials', () => {
   const full = matrixPlan('2.1.999', gates, heavy)
-  expect(full.map(job => job.invocations.filter(i => i.script === `real-agent/${script}`).length)).toEqual([1, 1, 1])
+  expect(full.map(job => job.invocations.filter(i => i.script === `real-agent/${script}`).length)).toEqual([0, 1, 1])
   const jobs = selectedClaudePlan(['2.1.296'], gates, heavy, false, undefined, [script])
   expect(jobs).toEqual([{ version: '2.1.296', runtimeLatest: false,
     invocations: [1, 2, 3].map(trial => ({ script: `real-agent/${script}`, trial, model: 'default' })) }])
@@ -476,58 +476,25 @@ test.each(['finished', 'kill-finished', 'delete'])('legacy teardown test-107 ret
   expect(r.status).toBe(1)
   expect(r.output).toContain(mode === 'delete' ? 'run delete from a parent other than' : 'run a finished-row kill')
 })
-function legacyRendererSeed(source: string) {
-  const match = source.match(/^python3 - "\$\{HOME\}\/\.claude\/settings\.json" <<'RENDERER' \|\| fail '[^'\n]+'\n[\s\S]*?^RENDERER$/m)
-  if (!match) throw new Error('test-107 lacks the renderer settings seed')
-  return match[0]
-}
 function legacySendFailure(source: string) {
   const match = source.match(/^if ! cscb_run bun "\$\{DRIVER\}" send "\$\{INSTANCE\}" "\$\{REAL_WORK\}"; then\n[\s\S]*?^fi$/m)
   if (!match) throw new Error('test-107 lacks the failure-only pane evidence branch')
   return match[0]
 }
 
-test.each(['renderer', 'failure-capture'])(
-  'test-107 pins its renderer seed and opaque failed-send capture: %s', kind => {
-    const source = readFileSync(join(import.meta.dir, 'real-agent/test-107-fmk-real-legacy-input.sh'), 'utf8')
-    if (kind === 'renderer') {
-      const seed = legacyRendererSeed(source)
-      expect(source.indexOf(seed)).toBeGreaterThan(source.indexOf('\nreal_prepare '))
-      expect(source.indexOf(seed) + seed.length).toBeLessThan(source.indexOf('\nad_capture spawn '))
-      expect(seed).toContain("settings['tui'] = 'default'")
-      expect(readFileSync(join(import.meta.dir, 'integration/lib/real-scenario.sh'), 'utf8')).not.toMatch(/\btui\b/)
-    } else {
-      const branch = legacySendFailure(source)
-      expect(branch.match(/cscb_run bun .* send /g)).toHaveLength(1)
-      expect(branch.match(/ad read-pane /g)).toHaveLength(1)
-      expect(branch).toContain('if [[ -n "${REAL_AGENT_EVIDENCE_DIR:-}" ]]; then')
-      expect(branch).toContain('ad read-pane --instance-id "${INSTANCE}" --n-lines 80 2>/dev/null')
-      expect(branch).toContain('| bun "${SCENARIO_FIXTURES}/../../real-agent/pane-evidence.ts" "${REAL_AGENT_EVIDENCE_DIR}/legacy-native-send-pane.txt"')
-      expect(branch).toContain('umask 077')
-      expect(branch).toContain(') >/dev/null 2>&1 || true')
-      expect(branch.trimEnd()).toEndWith("fail 'legacy native input failed; not retried'\nfi")
-      expect(source.match(/legacy-native-send-pane\.txt/g)).toHaveLength(1)
-    }
-  })
-
-// Renderer/capture runtime controls.
-
-test.each([undefined, 'fullscreen'])('test-107 renderer seed merges prepared settings without dropping keys: %s', previous => {
-  const root = mkdtempSync(join(process.env.HOME!, 'legacy-renderer-seed-'))
-  try {
-    mkdirSync(join(root, '.claude'))
-    const path = join(root, '.claude/settings.json')
-    const settings = { permissions: { allow: ['inert tool'], defaultMode: 'dontAsk' }, autoUpdatesChannel: 'stable',
-      enableAllProjectMcpServers: true, model: 'inert-model', availableModels: ['inert-model'],
-      fallbackModel: [], opaque: { retained: true }, ...(previous ? { tui: previous } : {}) }
-    writeFileSync(path, JSON.stringify(settings), { mode: 0o640 })
-    const seed = legacyRendererSeed(readFileSync(join(import.meta.dir, 'real-agent/test-107-fmk-real-legacy-input.sh'), 'utf8'))
-    const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-c', "set -euo pipefail\nfail() { exit 1; }\n" + seed], {
-      encoding: 'utf8', timeout: 2000, env: hostSafeChildEnv(root, { tools: ['python3'] }) })
-    expect(result.status).toBe(0); expect(result.stdout).toBe(''); expect(result.stderr).toBe('')
-    expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ ...settings, tui: 'default' })
-    expect(statSync(path).mode & 0o777).toBe(0o600)
-  } finally { rmSync(root, { recursive: true, force: true }) }
+test('test-107 retains its opaque failed-send capture without a renderer seed', () => {
+  const source = readFileSync(join(import.meta.dir, 'real-agent/test-107-fmk-real-legacy-input.sh'), 'utf8')
+  expect(source).not.toMatch(/\btui\b|RENDERER/)
+  const branch = legacySendFailure(source)
+  expect(branch.match(/cscb_run bun .* send /g)).toHaveLength(1)
+  expect(branch.match(/ad read-pane /g)).toHaveLength(1)
+  expect(branch).toContain('if [[ -n "${REAL_AGENT_EVIDENCE_DIR:-}" ]]; then')
+  expect(branch).toContain('ad read-pane --instance-id "${INSTANCE}" --n-lines 80 2>/dev/null')
+  expect(branch).toContain('| bun "${SCENARIO_FIXTURES}/../../real-agent/pane-evidence.ts" "${REAL_AGENT_EVIDENCE_DIR}/legacy-native-send-pane.txt"')
+  expect(branch).toContain('umask 077')
+  expect(branch).toContain(') >/dev/null 2>&1 || true')
+  expect(branch.trimEnd()).toEndWith("fail 'legacy native input failed; not retried'\nfi")
+  expect(source.match(/legacy-native-send-pane\.txt/g)).toHaveLength(1)
 })
 
 test.each([

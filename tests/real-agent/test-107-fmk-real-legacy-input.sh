@@ -6,17 +6,6 @@ SCENARIO_AD_START=0.17.0
 source "$(dirname "$0")/../integration/lib/scenario.sh"
 source "$(dirname "$0")/../integration/lib/real-scenario.sh"
 real_prepare "${REAL_AGENT_CLAUDE_VERSION:-2.1.296}"
-# Save the classic renderer choice for this legacy fixture only.
-python3 - "${HOME}/.claude/settings.json" <<'RENDERER' || fail 'legacy native renderer seed failed'
-import json, os, sys
-path = sys.argv[1]
-with open(path) as f:
-    settings = json.load(f)
-settings['tui'] = 'default'
-with os.fdopen(os.open(path, os.O_WRONLY | os.O_TRUNC), 'w') as f:
-    os.fchmod(f.fileno(), 0o600)
-    json.dump(settings, f)
-RENDERER
 real_persona legacynative 'For the input legacy normalization fixture respond with exactly LEGACY-NATIVE-ACK, then end your turn. Use no tools.' '' typed
 real_write_config
 real_start_stub
