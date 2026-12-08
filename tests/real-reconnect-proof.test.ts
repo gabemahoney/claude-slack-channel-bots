@@ -551,7 +551,8 @@ describe('Agent Delivery lifecycle and scenario controls', () => {
   const answerBranch = assertionsSource.indexOf("} else if(command==='covered-answer')", launchBranch)
   expect(launchBranch).toBeGreaterThan(0); expect(answerBranch).toBeGreaterThan(launchBranch)
   const lifecycleBranches = assertionsSource.slice(launchBranch, answerBranch).replace(/^} else /, '') + '}'
-  const seedHelpers = ['_real_resume_seed_completed', 'real_prove_resume'].map(name => {
+  // The seed send goes through main's guarded real_ad_input (b.dpv); run the real helper.
+  const seedHelpers = ['real_ad_input', '_real_resume_seed_completed', 'real_prove_resume'].map(name => {
     const matches = [...realScenario.matchAll(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'gm'))]
     expect(matches).toHaveLength(1)
     return matches[0]![0]
@@ -603,6 +604,7 @@ require_ci_image() { :; }
 require_scenario_home() { :; }
 fail() { printf '%s\\n' "$*" >&2; exit 1; }
 real_instance() { printf 'cscb_%s' "$1"; }
+_scenario_now_ms() { printf 0; }
 real_ad() {
   case "$1" in
     get) if [[ -f "$SCENARIO_ROOT/sent" ]]; then cat "$SCENARIO_ROOT/current.json"; else cat "$SCENARIO_ROOT/initial.json"; fi ;;
@@ -631,7 +633,7 @@ real_prove_resume seed ${delivery}
 `
     try {
       const result = spawnSync('bash', ['-c', code], { encoding: 'utf8', timeout: 4000,
-        env: hostSafeChildEnv(root, { tools: ['bash', 'bun', 'cat', 'jq', 'grep', 'wc'], extras: { SCENARIO_ROOT: root, SCENARIO_FIXTURES: root,
+        env: hostSafeChildEnv(root, { tools: ['bash', 'bun', 'cat', 'jq', 'grep', 'wc', 'mktemp', 'rm'], extras: { SCENARIO_ROOT: root, SCENARIO_FIXTURES: root,
           SLACK_STATE_DIR: join(root,'state'), SCENARIO_AD_SHIM_LOG: join(root,'shim'), CSCB_PKG_DIR: join(import.meta.dir, '..'), REAL_NAME: 'seed', REAL_CHANNEL: 'seed', REAL_WORK: root } }) })
       expect(result.error).toBeUndefined()
       expect(readFileSync(join(root, 'sent'), 'utf8')).toBe('seed\n')
@@ -704,7 +706,7 @@ real_prove_resume seed typed
 real_dm seed first-workload
 `
       try {
-        const r=Bun.spawnSync(['bash','-c',program],{env:hostSafeChildEnv(root,{tools:['bash','jq','grep','tail','wc'],extras:{
+        const r=Bun.spawnSync(['bash','-c',program],{env:hostSafeChildEnv(root,{tools:['bash','jq','grep','tail','wc','cat','mktemp','rm'],extras:{
           SCENARIO_ROOT:root,SLACK_STATE_DIR:join(root,'state'),SCENARIO_FIXTURES:root,SCENARIO_AD_SHIM_LOG:join(root,'shim'),REAL_NAME:'seed',REAL_CHANNEL:'seed',REAL_WORK:root}}),stdout:'pipe',stderr:'pipe'})
         const out=r.stdout.toString(),err=r.stderr.toString(),completes=!['old-only','other-key-only'].includes(mode!)
         expect(r.exitCode).toBe(completes?0:1)

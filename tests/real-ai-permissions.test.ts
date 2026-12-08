@@ -24,6 +24,9 @@ const reviewedCallers: Record<string, string[]> = {
   'real-agent/test-102-fmk-real-replies.sh': [reply],
   'real-agent/test-103-fmk-real-latency100.sh': [],
   'real-agent/test-104-fmk-real-idle-compact.sh': [],
+  // Tests 105/106 source covered-custody.sh; its gate is an allowed MCP tool, not a prompt.
+  'real-agent/covered-custody.sh': ['mcp__custody_gate__hold', reply, edit, react],
+  'real-agent/test-107-fmk-real-legacy-input.sh': [],
   'real-agent/ai-scenario.sh': [reply],
 }
 

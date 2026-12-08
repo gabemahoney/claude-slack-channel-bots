@@ -1019,8 +1019,8 @@ No real bot, agent-director or tmux runs on the host.
 
 `lib/real-scenario.sh` provides native version checks, persona/Slack stub
 setup, fault installation, MCP drop, waiting/launch helpers and exact receipt
-assertions. Direct AD input in Tests 32/34/38 and AI criteria AC23/AC106 uses
-`real_ad_input`: it reissues only a parsed `not_started` refusal with false
+assertions. Direct AD input in Tests 32/34/38, AI criteria AC23/AC106 and the
+AC12/AC20 resume setup seed (`real_prove_resume`) uses `real_ad_input`: it reissues only a parsed `not_started` refusal with false
 `keys_sent` and zero `bytes_attempted`, after a fresh AD `waiting` read,
 within one 30 s deadline. Other refusals fail with AD's output and no resend.
 Successful calls keep stdout and stderr separate, so redirecting stdout

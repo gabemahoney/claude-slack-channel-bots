@@ -281,7 +281,7 @@ real_prove_resume() {
     real_ad get --instance-id "$(real_instance "${key}")" > "${identity}"
     bun "${SCENARIO_FIXTURES}/real-case-assertions.ts" delivery-launch "${SLACK_STATE_DIR}" "${key}" \
         "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${identity}" "${delivery}"
-    real_ad send-keys --instance-id "$(real_instance "${key}")" --text "${seed}" > /dev/null
+    real_ad_input send-keys "$(real_instance "${key}")" --text "${seed}" > /dev/null
     wait_until 180 'resumable native setup turn did not complete' \
         _real_resume_seed_completed "${key}" "${identity}" "${before}" "${seed}"
     real_wait_idle "${key}"

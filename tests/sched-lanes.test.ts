@@ -59,13 +59,12 @@ function editMatrix(tree: string, before: string, after: string) {
   writeFileSync(path, text.replace(before, after))
 }
 function growHeavyTree(tree: string) {
-  const additions = [105, 106, 107].map(n => `test-${n}-fmk-real-fixture-${n}.sh`)
-  editMatrix(tree, "  'test-104-fmk-real-idle-compact.sh',", "  'test-104-fmk-real-idle-compact.sh',\n" + additions.map(file => `  '${file}',`).join('\n'))
-  // Main's reference matrix enumerates four entries by index. The synthetic
-  // commit's planner must include its additions, like the grown branch does.
-  editMatrix(tree,
-    "...HEAVY_SCRIPTS.slice(0, 2).map(file => ({ script: `real-agent/${file}`, trial: 1, model: 'default' as const })),\n    { script: `real-agent/${HEAVY_SCRIPTS[3]}`, trial: 1, model: 'default' as const },",
-    "...HEAVY_SCRIPTS.filter(file => file !== 'test-103-fmk-real-latency100.sh').map(file => ({ script: `real-agent/${file}`, trial: 1, model: 'default' as const })),")
+  // The reference matrix already lists b.ozt's Tests 105-107; grow it by three
+  // more synthetic scripts. Its planner plans HEAVY_SCRIPTS.slice(4), so the
+  // additions need no planner edit, as Tests 105-107 needed none.
+  const additions = [108, 109, 110].map(n => `test-${n}-fmk-real-fixture-${n}.sh`)
+  editMatrix(tree, "  'test-107-fmk-real-legacy-input.sh',", "  'test-107-fmk-real-legacy-input.sh',\n" + additions.map(file => `  '${file}',`).join('\n'))
+  expect(readFileSync(join(tree, 'scripts/real-agent-matrix.ts'), 'utf8')).toContain('...HEAVY_SCRIPTS.slice(4).map(')
   for (const file of additions) writeFileSync(join(tree, 'tests/real-agent', file), '#!/bin/sh\nexit 0\n')
 }
 function identity(p: Plan) {
@@ -1026,20 +1025,20 @@ describe('derived heavy inventory regression', () => {
     const persisted: Plan = JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))
     expect(persisted.commit).toBe(commit)
     expectHeavyContents(persisted, archived.matrix)
-    expect(persisted.jobs.filter(j => j.matrix).map(j => j.matrix!.invocations.length)).toEqual([15, 37, 15])
+    expect(persisted.jobs.filter(j => j.matrix).map(j => j.matrix!.invocations.length)).toEqual([18, 40, 18])
     expect(persisted.jobs.find(j => j.codex)!.codex!.invocations).toHaveLength(15)
     assertNoLeak({ plan: writtenFile(join(output, 'plan.json')), commands: writtenFile(join(output, 'commands.json')) })
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
   test('an archived matrix grown by three scripts plans exact contents and counts and passes the independent merge re-check', async () => {
     const { root, tree, p, archived } = await driverFixture(growHeavyTree)
     expectHeavyContents(p, archived.matrix)
-    expect(p.jobs.filter(j => j.matrix).map(j => j.matrix!.invocations.length)).toEqual([15, 37, 15])
+    expect(p.jobs.filter(j => j.matrix).map(j => j.matrix!.invocations.length)).toEqual([18, 40, 18])
     expect(p.jobs.find(j => j.codex)!.codex!.invocations).toHaveLength(15)
     const rows = evidence(p, root), verdict = mergeVerdict(root, p, rows, archived, goodCollab, identity(p))
     expect(verdict.outcome).toBe('PASS'); expect(verdict.heavy).toBe('PASS')
     const stdout = await checkedWriteVerdict(root, tree, p, verdict, rows, identity(p).packageSha256, goodCollab)
-    expect(stdout).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*67 Claude[^\n]*15 Codex/)
-    expect(readFileSync(join(root, 'report.md'), 'utf8')).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*67 Claude[^\n]*15 Codex/)
+    expect(stdout).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*76 Claude[^\n]*15 Codex/)
+    expect(readFileSync(join(root, 'report.md'), 'utf8')).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*76 Claude[^\n]*15 Codex/)
     // Merge must independently reject drift even if result rows agree with it.
     p.jobs.find(j => j.matrix)!.matrix!.invocations[0]!.trial = 2
     const changedRows = evidence(p, root)
@@ -1090,7 +1089,7 @@ describe('derived heavy inventory regression', () => {
     const run = () => runSchedLanes(action === 'merge' ? ['merge', root] : [commit, '--output', root, '--resume'], deps)
     const result = await capturedDriver(root, run)
     expect(result.code).toBe(0)
-    expect(result.stdout).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*67 Claude[^\n]*15 Codex/)
+    expect(result.stdout).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*76 Claude[^\n]*15 Codex/)
     p.jobs.find(j => j.matrix)!.matrix!.invocations[0]!.trial = 2
     saveJson(join(root, 'jobs.json'), s)
     const refused = await capturedDriver(root, run)
@@ -1387,8 +1386,8 @@ function enableSelectedHeavy(tree: string) {
   const path = join(tree, 'scripts/real-agent-matrix.ts'), source = readFileSync(path, 'utf8')
   const declaration = 'export function selectedClaudePlan('
   expect(source.split(declaration)).toHaveLength(2)
-  // Preserve every real export. Model the newer archived six-argument API;
-  // the checked-out matrix intentionally remains the unsupported old shape.
+  // Preserve every real export. Model the archived six-argument API by
+  // wrapping the real planner (since b.ozt the checked-out matrix has it too).
   writeFileSync(path, source.replace(declaration, 'function fixtureOriginalSelectedClaudePlan(') + `
 export function selectedClaudePlan(versions: string[], gates: string[], heavyNames: readonly string[], aiOnly = false, aiCriteria?: number[], heavyScripts?: string[]): MatrixJob[] {
   if (aiOnly && heavyScripts) throw new Error('AI and heavy-script calls must be separate')
@@ -1396,6 +1395,16 @@ export function selectedClaudePlan(versions: string[], gates: string[], heavyNam
     || heavyScripts.some(file => !HEAVY_SCRIPTS.includes(file as typeof HEAVY_SCRIPTS[number]) || !heavyNames.includes(file)))) throw new Error('Invalid heavy script selection')
   return fixtureOriginalSelectedClaudePlan(versions, gates, heavyNames, aiOnly, aiCriteria).map(job => ({ ...job,
     invocations: job.invocations.filter(item => !heavyScripts || heavyScripts.some(file => item.script === 'real-agent/' + file)) }))
+}
+`)
+}
+function disableSelectedHeavy(tree: string) {
+  const path = join(tree, 'scripts/real-agent-matrix.ts'), source = readFileSync(path, 'utf8')
+  const declaration = 'export function selectedClaudePlan('
+  expect(source.split(declaration)).toHaveLength(2)
+  writeFileSync(path, source.replace(declaration, 'function fixtureHeavySelectedClaudePlan(') + `
+export function selectedClaudePlan(versions: string[], gates: string[], heavyNames: readonly string[], aiOnly = false, aiCriteria?: number[]): MatrixJob[] {
+  return fixtureHeavySelectedClaudePlan(versions, gates, heavyNames, aiOnly, aiCriteria)
 }
 `)
 }
@@ -1623,7 +1632,9 @@ describe('per-script selection regression', () => {
     assertNoLeak(p)
   })
   test('refuses an archived pre-heavyScripts matrix instead of silently running its full selected matrix', async () => {
-    const f = await driverFixture(), selection = { claudeVersions: [...matrix.MATRIX_VERSIONS], heavyScripts: [...SELECTED_HEAVY] }
+    // The merged reference matrix supports heavyScripts; model main's earlier
+    // five-argument planner, which ignores a heavy-script selection.
+    const f = await driverFixture(disableSelectedHeavy), selection = { claudeVersions: [...matrix.MATRIX_VERSIONS], heavyScripts: [...SELECTED_HEAVY] }
     expect(() => { makePlan(f.tree, f.archived, { ...f.p, selection } as SelectedPlan) }).toThrow()
   })
   test('CR3-2 latency selection preserves archived 104-107-before-103 order and rejects missing or duplicate tuples', async () => {
