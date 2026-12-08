@@ -493,7 +493,7 @@ async function ai(ac: number) {
       stage = `${aiCase}-begin`
       if (test.msg.user_id) userNames.set(test.msg.user_id, test.msg.user)
       channelNames.set(test.msg.chat_id, test.msg.channel_name)
-      const after = await begin(`ai_${ac}_${i}`, `For each received tagged message return one JSON object {"case":"${test.label}","attributes":a map of all outer tag attributes and values,"body":the received BODY}. Return attribute values XML-decoded exactly once: &quot; becomes ", &lt; becomes <, &gt; becomes >, and &amp; becomes &. Transcribe BODY byte-exact, preserving every character, whitespace and entity spelling; use only JSON string escaping. Return JSON without Markdown.`)
+      const after = await begin(`ai_${ac}_${i}`, `For each received tagged message return one JSON object {"case":"${test.label}","attributes":a map of every attribute on the outer <channel> tag and its value (including source; omit none),"body":the received BODY}. Return attribute values XML-decoded exactly once: &quot; becomes ", &lt; becomes <, &gt; becomes >, and &amp; becomes &. Transcribe BODY byte-exact, preserving every character, whitespace and entity spelling; use only JSON string escaping. Return JSON without Markdown.`)
       stage = `${aiCase}-accept and wrapper check`
       const seq = await accept(oracle.codexSlackInput(test.msg))
       if (JSON.stringify(queue.item(key, seq).fixed.parts) !== JSON.stringify([test.typed])) throw new Error('production wrapper differs from independent audited reference')
