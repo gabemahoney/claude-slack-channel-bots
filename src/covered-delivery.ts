@@ -1,3 +1,4 @@
+import type { BusySendTiming } from './config.ts'
 /** AD busy-send adapter (SRD t1.kii.kn). No pane reads or transcript receipts.
  * Uncertain custody permits bounded same-pair repeats, never a fresh send ID.
  * All AD calls use the engine's injected client, outage wrapper and budget.
@@ -72,6 +73,7 @@ export interface CoveredClient extends BusySendClient {
 }
 export type CoveredDeliveryAction = 'legacy' | 'waiting' | 'delivered' | 'blocked'
 export interface CoveredDeliveryStep {
+  busySendTiming?: BusySendTiming | (() => BusySendTiming)
   key: string; row: GetResult; item: QueueItem; part: number
   readRow(): Promise<GetResult | undefined>
   ready(): boolean
@@ -84,6 +86,12 @@ export interface CoveredDeliveryStep {
 export interface CoveredDelivery {
   step(input: CoveredDeliveryStep): Promise<CoveredDeliveryAction>
   forget(key: string): void
+}
+
+/** Timing is needed only when issuing input, never when reconciling custody. */
+function coveredSendMode(input: CoveredDeliveryStep): 'wait_turn' | 'steer_turn' {
+  const timing = typeof input.busySendTiming === 'function' ? input.busySendTiming() : input.busySendTiming
+  return timing === 'after_turn' ? 'wait_turn' : 'steer_turn'
 }
 
 /** Pure refusal policy. A retry additionally requires AD's explicit safety facts. */
@@ -185,11 +193,12 @@ export function createCoveredDelivery(deps: {
     let dispatched = false
     try {
       const answer = await input.call('send-keys', c => {
+        const send_mode = coveredSendMode(input)
         dispatched = true
         counts.set(pair, count + 1)
         log(key, submitted.delivery_request_id, buildCoveredUnknownRepeatLog(submitted.delivery_request_id, count + 1), 'info')
         return c.sendKeys({ instance_id: submitted.instance_id,
-          text: input.item.fixed!.parts[submitted.part - 1]!, send_mode: 'wait_turn', confirmed_delivery: true,
+          text: input.item.fixed!.parts[submitted.part - 1]!, send_mode, confirmed_delivery: true,
           caller_uuid: submitted.caller_uuid, delivery_request_id: submitted.delivery_request_id })
       })
       const r = deliveryResult(answer)
@@ -285,8 +294,9 @@ export function createCoveredDelivery(deps: {
       let dispatched = false
       try {
         const answer = await input.call('send-keys', c => {
+          const send_mode = coveredSendMode(input)
           dispatched = true
-          return c.sendKeys({ instance_id: intent.instance_id, text: item.fixed!.parts[part - 1]!, send_mode: 'wait_turn', confirmed_delivery: true, caller_uuid: caller, delivery_request_id: id })
+          return c.sendKeys({ instance_id: intent.instance_id, text: item.fixed!.parts[part - 1]!, send_mode, confirmed_delivery: true, caller_uuid: caller, delivery_request_id: id })
         })
         retrySteps.delete(key)
         const r = deliveryResult(answer)

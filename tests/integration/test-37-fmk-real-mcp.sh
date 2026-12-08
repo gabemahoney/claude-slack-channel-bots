@@ -53,7 +53,7 @@ real_wait_idle "${REAL_KEY}"
 GATE_COVERAGE="$(real_busy_send "${REAL_KEY}")" || exit 1
 case "${GATE_COVERAGE}" in
     covered)
-        real_fault send-keys send_mode=wait_turn delay=5000 1
+        real_fault send-keys send_mode=steer_turn delay=5000 1
         ;;
     not_covered)
 real_fault send-keys key=Enter delay=5000 1
@@ -70,7 +70,7 @@ if [[ "${GATE_COVERAGE}" == covered ]]; then
 fi
 GATE_RELEASE="$(python3 -c 'import sys; print(float(sys.argv[1])+5000)' "${GATE_HOLD}")"
 # No reconnect may be typed inside the hold. After release, native MCP re-init
-# also covers wait_turn sends without CSCB reconnect calls (job-1 at 0dc1fbe5);
+# also covers steer_turn sends without CSCB reconnect calls (job-1 at 0dc1fbe5);
 # otherwise require the covered pair or typed path (see assertReconnectProof).
 CASE4="$(case_assert reconnect-proof 4 "${GATE_RELEASE}" "${GATE_HOLD}")"
 echo "${CASE4}"

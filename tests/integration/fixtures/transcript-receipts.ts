@@ -300,19 +300,7 @@ export interface AuditOptions { stateDir: string; key: string; shimLog: string; 
 // This is test evidence, never agent state.
 export const claudeWakePrefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "FileChanged": '
 export const claudeWakeSuffix = '\n</system-reminder>'
-function coveredTexts(entry: TranscriptEntry): string[] {
-  const v = entry.value
-  if (v?.type !== 'user' || v.isSidechain === true || v.isMeta || v.message?.role !== 'user' ||
-    typeof v.message.content !== 'string') return []
-  const origin = v.origin
-  if (origin?.kind !== 'task-notification') return []
-  if (v.version === CLAUDE_COVERED_FORM_B_VERSION) {
-    if (typeof origin !== 'object' || origin === null || Object.getPrototypeOf(origin) !== Object.prototype ||
-      Reflect.ownKeys(origin).length !== 1 || !Object.hasOwn(origin, 'kind')) return []
-  } else if (origin.producer !== 'session-task') return []
-  const text = v.message.content
-  if (!text.startsWith(claudeWakePrefix) || !text.endsWith(claudeWakeSuffix)) return []
-  const body = text.slice(claudeWakePrefix.length, -claudeWakeSuffix.length)
+function coveredBatchTexts(body: string): string[] {
   if (['</system-reminder>', '&lt;/system-reminder>', '</task-notification>', '<\\/task-notification>'].some(tag => body.includes(tag))) return []
   const first = body.match(/^\[agent-director: message 1 of ([1-9]\d*)\]\n/)
   if (!first) return []
@@ -330,6 +318,27 @@ function coveredTexts(entry: TranscriptEntry): string[] {
   texts.push(rest)
   // An unexpected separator is an ambiguous batch, never a substring match.
   return texts.some(t => !t || /(?:^|\n\n)\[agent-director: message \d+ of \d+\]\n/.test(t)) ? [] : texts
+}
+function coveredTexts(entry: TranscriptEntry): string[] {
+  const v = entry.value
+  if (v?.isSidechain === true) return []
+  if (v?.type === 'attachment') {
+    const a = v.attachment
+    if (entry.path.includes('/subagents/') || a?.type !== 'hook_additional_context'
+      || a.hookEvent !== 'PostToolBatch' || a.hookName !== 'PostToolBatch'
+      || !Array.isArray(a.content) || a.content.length !== 1 || typeof a.content[0] !== 'string') return []
+    return coveredBatchTexts(a.content[0])
+  }
+  if (v?.type !== 'user' || v.isMeta || v.message?.role !== 'user' || typeof v.message.content !== 'string') return []
+  const origin = v.origin
+  if (origin?.kind !== 'task-notification') return []
+  if (v.version === CLAUDE_COVERED_FORM_B_VERSION) {
+    if (typeof origin !== 'object' || origin === null || Object.getPrototypeOf(origin) !== Object.prototype ||
+      Reflect.ownKeys(origin).length !== 1 || !Object.hasOwn(origin, 'kind')) return []
+  } else if (origin.producer !== 'session-task') return []
+  const text = v.message.content
+  if (!text.startsWith(claudeWakePrefix) || !text.endsWith(claudeWakeSuffix)) return []
+  return coveredBatchTexts(text.slice(claudeWakePrefix.length, -claudeWakeSuffix.length))
 }
 export function receiptTakes(entries: readonly TranscriptEntry[]): TranscriptEntry[] {
   return entries.flatMap(e => {
@@ -353,12 +362,12 @@ export function durableCoveredReceipt(journal: readonly any[], key: string, deli
     || delivered.ad?.session_id !== take.value?.sessionId || basename(take.path, '.jsonl') !== delivered.ad.session_id) return false
   return coveredReceiptBindingFailure(journal, key, delivered, take) === undefined
 }
-/** The latest own user take-in, only if its exact legacy or confirmed-AD
+/** The latest own take-in, only if its exact legacy or confirmed-AD
  * receipt proves a completed delivery. Shared by timeout attribution so it
  * cannot guess a covered wrapper or confuse tool results with a user turn. */
 export function lastDeliveredUserTurn(key: string, journal: readonly any[], own: readonly TranscriptEntry[], adapters: ReceiptAdapters): TranscriptEntry | undefined {
   const turn = receiptTakes(own).at(-1)
-  if (!turn || turn.value?.type !== 'user' || !Number.isFinite(turn.at)) return undefined
+  if (!turn || (turn.kind !== 'covered-take-in' && turn.value?.type !== 'user') || !Number.isFinite(turn.at)) return undefined
   return journal.some(delivered => {
     if (delivered.kind !== 'delivered') return false
     const covered = coveredPart(journal, delivered.seq, delivered.part, delivered)

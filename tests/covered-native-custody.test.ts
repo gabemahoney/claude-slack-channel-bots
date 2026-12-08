@@ -782,3 +782,14 @@ test('custody cap and seed allocations fit all known native ceilings', () => {
   }
   expect(read('custody-gate-mcp.ts')).toContain('AbortSignal.timeout(CUSTODY_GATE_TIMEOUT_MS)')
 })
+
+
+test.each(['steer_turn', 'wait_turn'] as const)('custody proof requires exact launched send mode %s', sendMode => {
+  const f = structuredClone(completed)
+  for (const call of f.calls) {
+    const index = call.words.indexOf('--send-mode')
+    if (index >= 0) call.words[index + 1] = sendMode
+  }
+  expect(() => coveredCustodyProof(f.journal, f.calls, f.row, f.lookup, f.row.instance_id, f.seq, true, launch, undefined, sendMode)).not.toThrow()
+  expect(() => coveredCustodyProof(f.journal, f.calls, f.row, f.lookup, f.row.instance_id, f.seq, true, launch, undefined, sendMode === 'steer_turn' ? 'wait_turn' : 'steer_turn')).toThrow('covered path used raw keys')
+})

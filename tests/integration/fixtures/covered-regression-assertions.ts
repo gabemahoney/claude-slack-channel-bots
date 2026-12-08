@@ -41,7 +41,7 @@ export function coveredHeadProof(journal: any[], calls: Call[], row: any, lookup
     && result.request_id === intent.delivery_request_id && result.session_id === row.session_id, 'foreign/missing AD Result')
   check(result.final === final, 'wrong AD Final boundary')
   const sends = calls.filter(c => shimCommand(c.words).verb === 'send-keys' && callArgument(c, '--instance-id') === instance)
-  check(sends.every(c => callArgument(c, '--send-mode') === 'wait_turn' && trueCallFlag(c, '--confirmed-delivery')
+  check(sends.every(c => callArgument(c, '--send-mode') === 'steer_turn' && trueCallFlag(c, '--confirmed-delivery')
     && !shimCommand(c.words).args.some(a => ['--key', '--no-enter'].some(f => a === f || a.startsWith(f + '=')))), 'covered path used raw keys')
   const own = calls.filter(c => shimCommand(c.words).verb === 'send-keys' &&
     (callArgument(c, '--delivery-request-id') === intent.delivery_request_id || callArgument(c, '--text') === fixed[0].parts[0]))

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { appendFileSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-export async function checkBusyPackedConsumer(root: string, held: any, final: any) {
+export async function checkBusyPackedConsumer(root: string, held: any, final: any, sendMode: 'steer_turn' | 'wait_turn' = 'steer_turn') {
   const pkg = process.env.CSCB_PKG_DIR ?? resolve(import.meta.dir, '../../..')
   const { createDeliveryQueue } = await import(join(pkg, 'src/delivery-queue.ts'))
   const { createDeliveryEngines, createDeliveryLifecycle } = await import(join(pkg, 'src/delivery-engine.ts'))
@@ -13,8 +13,8 @@ export async function checkBusyPackedConsumer(root: string, held: any, final: an
   await queue.start()
   const row = { instance_id: held.instance_id, state: 'waiting', agent: 'claude', busy_send: 'covered',
     session_id: 'fixture-session', relay_mode: 'on', labels: { tag_prompt: '1' } }
-  const client = { get: async () => row, sendKeys: async () => { sends++; return held }, getDelivery: async () => ({ lookup: 'found', result: final }) }
-  const engine = createDeliveryEngines({ queue, clock, lifecycle: createDeliveryLifecycle({ clock }),
+  const client = { get: async () => row, sendKeys: async (params: any) => { assert.equal(params.send_mode, sendMode); sends++; return held }, getDelivery: async () => ({ lookup: 'found', result: final }) }
+  const engine = createDeliveryEngines({ queue, clock, busySendTiming: () => sendMode === 'wait_turn' ? 'after_turn' : 'next_step', lifecycle: createDeliveryLifecycle({ clock }),
     clientFor: async () => client, instanceId: () => row.instance_id, persona: () => ({ cwd: root, agent: 'claude' }),
     isUp: () => true, isLatched: () => false, isHeld: () => false, isConnected: () => true,
     prepare: async () => { throw new Error('missing fixed fixture') }, reconnect: async () => { throw new Error('unexpected reconnect') },
@@ -37,7 +37,7 @@ export async function checkBusyPackedConsumer(root: string, held: any, final: an
 /** Consume the actual shim's get as well as its custody responses. A covered
  * waiting row has neither public launch_token nor pending-only launch start.
  * Only the raw transport's transcript write is simulated here; CI uses AD. */
-export async function checkBusyShimConsumer(root: string, mode: string, invoke: (verb: string, params: any) => any) {
+export async function checkBusyShimConsumer(root: string, mode: string, invoke: (verb: string, params: any) => any, sendMode: 'steer_turn' | 'wait_turn' = 'steer_turn') {
   const pkg = process.env.CSCB_PKG_DIR ?? resolve(import.meta.dir, '../../..')
   const { createDeliveryQueue } = await import(join(pkg, 'src/delivery-queue.ts'))
   const { createDeliveryEngines, createDeliveryLifecycle } = await import(join(pkg, 'src/delivery-engine.ts'))
@@ -53,7 +53,7 @@ export async function checkBusyShimConsumer(root: string, mode: string, invoke: 
     get: async (params: any) => invoke('get', params),
     sendKeys: async (params: any) => {
       const reply = invoke('send-keys', params)
-      if (params.send_mode) { coveredSends++; coveredCalls.push(params) }
+      if (params.send_mode) { assert.equal(params.send_mode, sendMode); coveredSends++; coveredCalls.push(params) }
       else rawCalls.push(params)
       if (reply.err_name) {
         if (reply.err_name === 'ErrInternal') throw new ErrInternal('send-keys', reply.err_name, reply.err_description)
@@ -71,7 +71,7 @@ export async function checkBusyShimConsumer(root: string, mode: string, invoke: 
     },
     getDelivery: async (params: any) => { lookups++; return invoke('get-delivery', params) },
   }
-  const engine = createDeliveryEngines({ queue, clock, lifecycle: createDeliveryLifecycle({ clock }),
+  const engine = createDeliveryEngines({ queue, clock, busySendTiming: () => sendMode === 'wait_turn' ? 'after_turn' : 'next_step', lifecycle: createDeliveryLifecycle({ clock }),
     clientFor: async () => client, instanceId: () => 'own', persona: () => ({ cwd: root, agent: 'claude' }),
     isUp: () => true, isLatched: () => false, isHeld: () => false, isConnected: () => true,
     prepare: async () => { throw new Error('missing fixed fixture') }, reconnect: async () => { throw new Error('unexpected reconnect') },

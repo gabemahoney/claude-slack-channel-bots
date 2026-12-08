@@ -109,6 +109,7 @@ Each source module has a corresponding test file under `tests/`. Every `tests/*.
 
 | Source | Test File | What It Tests |
 |--------|-----------|---------------|
+| `busy-send-timing.ts`, config and covered delivery | `busy-send-timing.test.ts` | Allowed timing values and scope, older records, both send sites/modes, best-effort launched selection, nonblocking record failure/recovery, read-only custody reconciliation and persona isolation |
 | tests/integration/fixtures/shared-stub-permission.ts | shared-stub-permission.test.ts | Actual control declarations and outer catch with inert boundaries: validated AD error names, fixed outcome/keys metadata and canary redaction; one same-sentinel re-issue after proven not_started and fresh same-session waiting/clean/live checks; unsafe facts, other classes, failed rechecks and a second refusal fail without another send or duplicate end-requested journal entry. No native AD, process probes or file transport. |
 | tests/integration/lib/real-scenario.sh; tests/real-agent/ai-scenario.sh | real-ai-permissions.test.ts | Discovers every real_prepare caller and the seven AI entry scripts. Executes each actual call with the real argument parser/settings writer in scratch HOME: non-relay callers and the --ai-dont-ask alias select dontAsk; only test-101 opts out with --permission-relay to keep default. Checks each complete unchanged allow list. The source guard rejects an unreviewed opt-out, a missing relay opt-out, or Agent/Task mentions and ask rules in non-relay scenarios; mutation controls cover Python, JSON and jq rules. Extracted shell forwarding requires the runtime --require-dont-ask flag on every AI read-back. No credentials, native agent or model calls. |
 | tests/integration/lib/real-scenario.sh; test-32/34/38; tests/real-agent/ai-scenario.sh | real-ad-input.test.ts | Direct harness input retries only a proven no-input `not_started` refusal after fresh AD waiting, under one deadline. Inert `.real` executable and fake clock prove the old one-shot failure, send/pause recovery, no resend on uncertain input or malformed evidence, deadline exhaustion, separate stdout/stderr preservation (including discarded stdout), original failure status and guarded call-site coverage in both script trees. No model, network, Docker or native AD. |
@@ -2460,7 +2461,8 @@ Native input belongs to Test 107.
 Test 18's covered refusal/restoration cycle verifies one plain collision probe,
 one conditional pause, one explicit `busy_send` resume and exactly one replacement
 worker in the same native Conversation. Its FIFO-drain proof alone permits
-identified confirmed `wait_turn` submissions; retain refused-window silence,
+identified confirmed submissions in the launched Busy Send mode (`steer_turn` by
+default, `wait_turn` for `after_turn`); retain refused-window silence,
 peer service, exact receipts and no raw keys/kill/delete. Leak-checked restoration
 calls and before/drain/after snapshots survive success/failure under
 `/test-results/test-18-covered-restore/`; the original Typed retained-worker and

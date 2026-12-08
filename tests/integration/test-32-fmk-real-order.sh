@@ -160,7 +160,7 @@ case "${ORDER_COVERAGE}" in
     covered)
         # Run the real confirmed send, lose only its reply, then recover the
         # durable caller/request pair through get-delivery (AD's contract).
-        real_fault send-keys send_mode=wait_turn unknown-typed 1 ;;
+        real_fault send-keys send_mode=steer_turn unknown-typed 1 ;;
     not_covered)
         real_fault send-keys key=Enter swallow 1
         real_fault send-keys no_enter swallow 1 ;;

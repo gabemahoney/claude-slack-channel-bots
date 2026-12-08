@@ -1,5 +1,5 @@
 /** Synthetic controls for real-scenario accounting; no native agent or credentials. */
-import { afterEach, expect, test } from 'bun:test'
+import { describe, afterEach, expect, test } from 'bun:test'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import * as fs from 'node:fs'
@@ -24,7 +24,7 @@ import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
 import { cannedDeliveryFacts } from './test-helpers/ad-results.ts'
 import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { promptEntry } from './test-helpers/working-row-panes.ts'
-import { auditReceipts, deliveryFailureEvidence, durableCoveredReceipt, jsonLines, readTranscripts, readShimLog, receiptJournal, receiptProgress, receiptTakes, shimWords, shimCommand, threadLatency, threadSampleIntervals, THREAD_N2_MIN_SAMPLES, THREAD_N2_TYPING_MS, THREAD_N2_DELIVERY_MS, workloadItem, workloadItems, type ShimSend, type ThreadLatencyOptions } from './integration/fixtures/transcript-receipts.ts'
+import { auditReceipts, deliveryFailureEvidence, durableCoveredReceipt, lastDeliveredUserTurn, personaTranscripts, jsonLines, readTranscripts, readShimLog, receiptJournal, receiptProgress, receiptTakes, shimWords, shimCommand, threadLatency, threadSampleIntervals, THREAD_N2_MIN_SAMPLES, THREAD_N2_TYPING_MS, THREAD_N2_DELIVERY_MS, workloadItem, workloadItems, type ShimSend, type ThreadLatencyOptions } from './integration/fixtures/transcript-receipts.ts'
 import { ADMISSION_ROW_MAX_REQUESTS, checkAc76Admission, connectionVersion, projectAdmissionRow, type AdmissionAdapters, type AdmissionOptions } from './integration/fixtures/ac76-admission.ts'
 import { callArgument } from './integration/fixtures/real-case-assertions.ts'
 import { runFixture, runRealSlice, runTest33Slice, SITE_SLICES, type RealSlice, type Site, type Test33Leg, type Test33Result } from './test-helpers/test33-receipt-boundary.ts'
@@ -601,7 +601,7 @@ async function coveredReceiptFixture(count = 2, batched = false, input = (i: num
   writeFileSync(h.shimLog, readFileSync(h.shimLog, 'utf8').split('\n').map(line => {
     if (!line) return line
     const seq = line.split('\t')[2]!.split('-')[0]
-    return line.replace('--no-enter', `--send-mode wait_turn --confirmed-delivery --caller-uuid caller --delivery-request-id delivery-${seq}`)
+    return line.replace('--no-enter', `--send-mode steer_turn --confirmed-delivery --caller-uuid caller --delivery-request-id delivery-${seq}`)
   }).join('\n'))
   const save = () => {
     writeFileSync(h.journal, rows.map(r => JSON.stringify(r)).join('\n') + '\n')
@@ -611,9 +611,69 @@ async function coveredReceiptFixture(count = 2, batched = false, input = (i: num
   return { ...h, rows, takes, original, save }
 }
 
+// Binary-derived 2.1.332 layout, NOT YET NATIVELY MEASURED on the target versions.
+function postToolBatchTake(take: any) {
+  const { message, origin, ...identity } = take
+  return { ...identity, type: 'attachment', isSidechain: false, attachment: {
+    type: 'hook_additional_context', content: [message.content.slice(wakePrefix.length, -wakeSuffix.length)],
+    hookName: 'PostToolBatch', hookEvent: 'PostToolBatch', toolUseID: 'fixture-tool', accountMemoryBatch: [],
+  } }
+}
+
+test.each([1, 13])('PostToolBatch receipt audits %s exact batch parts and attributes the completed delivery', async count => {
+  const h = await coveredReceiptFixture(count, true)
+  h.takes[0] = postToolBatchTake(h.takes[0])
+  if (count === 1) delete h.takes[0].isSidechain
+  h.save()
+  expect(h.audit()).toMatchObject({ items: count, duplicates: 0 })
+  expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(count)
+  const own = personaTranscripts('alpha', h.rows, [], h.entries())
+  expect(lastDeliveredUserTurn('alpha', h.rows, own, h.adapters)?.value.uuid).toBe(h.takes[0].uuid)
+})
+
+test.each([
+  ...['hookEvent', 'hookName'].flatMap(field => ['PostToolUse', 'Stop', 'SessionStart', 'UserPromptSubmit', 'tool.call', undefined]
+    .map(value => ({ fault: `${field}=${value}`, field, value }))),
+  ...['attachment type', 'record type', 'sidechain', 'subagent path', 'multiple strings', 'empty array', 'nonstring', 'not array',
+    'leading whitespace', 'trailing whitespace', 'bad numbering', 'ambiguous batch', 'wrong session', 'wrong basename',
+    'one byte different', 'missing intent', 'wrong request'].map(fault => ({ fault, field: '', value: undefined })),
+])('PostToolBatch receipt rejects $fault', async ({ fault, field, value }) => {
+  const h = await coveredReceiptFixture(1), take = postToolBatchTake(h.takes[0])
+  h.takes[0] = take
+  const attachment = take.attachment, content = attachment.content[0]
+  if (field) (attachment as any)[field] = value
+  if (fault === 'attachment type') attachment.type = 'queued_command'
+  if (fault === 'record type') take.type = 'user'
+  if (fault === 'sidechain') take.isSidechain = true
+  if (fault === 'multiple strings') attachment.content.push(content)
+  if (fault === 'empty array') attachment.content = []
+  if (fault === 'nonstring') (attachment as any).content = [42]
+  if (fault === 'not array') (attachment as any).content = content
+  if (fault === 'leading whitespace') attachment.content[0] = ' ' + content
+  if (fault === 'trailing whitespace') attachment.content[0] = content + ' '
+  if (fault === 'bad numbering') attachment.content[0] = content.replace('message 1 of 1', 'message 2 of 1')
+  if (fault === 'ambiguous batch') attachment.content[0] = content.replace('message 1 of 1', 'message 1 of 2')
+    + '\n\n[agent-director: message 2 of 2]\nsecond\n\n[agent-director: message 2 of 2]\nthird'
+  if (fault === 'wrong session') take.sessionId = 'foreign'
+  if (fault === 'one byte different') attachment.content[0] = content.replace('covered 0', 'covered 1')
+  if (fault === 'missing intent') h.rows.splice(h.rows.findIndex(r => r.kind === 'submitted'), 1)
+  if (fault === 'wrong request') h.rows.find(r => r.kind === 'delivered')!.receipt.uuid = 'foreign'
+  h.save()
+  const entries = h.entries()
+  if (fault === 'wrong basename') entries[0]!.path = join(h.options.stateDir, 'foreign.jsonl')
+  if (fault === 'subagent path') {
+    entries[0]!.path = join(h.options.stateDir, 'subagents/session.jsonl')
+    expect(receiptTakes(entries)).toEqual([])
+  }
+  expect(() => auditReceipts(h.options, entries, h.adapters)).toThrow()
+  expect(receiptProgress(h.options, entries, h.adapters)).toBe(0)
+  const own = personaTranscripts('alpha', h.rows, [], entries)
+  expect(lastDeliveredUserTurn('alpha', h.rows, own, h.adapters)).toBeUndefined()
+})
+
 // Decision 40: AD can hold a covered send while a permission is open.
 // These are complete CLI controls over inert, independently saved records.
-async function permissionCustodyFixture() {
+async function permissionCustodyFixture(sendMode: 'steer_turn' | 'wait_turn' = 'steer_turn') {
   const h=await coveredReceiptFixture(4),intent=h.rows.find(r=>r.kind==='submitted'&&r.seq===4)!
   const delivery=h.rows.find(r=>r.kind==='delivered'&&r.seq===4)!,take=h.takes.find(r=>r.uuid==='take-4')!
   const mark=intent.at-1,decided=intent.at+100.25,token='b7158631-4e16-447a-9bf1-981066ab3e31'
@@ -622,6 +682,7 @@ async function permissionCustodyFixture() {
   writeFileSync(rowPath,JSON.stringify(adRow))
   writeFileSync(slack,JSON.stringify({event:'push',event_type:'block_actions',label:'alpha',ts:new Date(decided-2).toISOString(),
     actions:[{type:'button',action_id:`perm_allow_cscb_alpha_${token}`} ]})+'\n')
+  if(sendMode==='wait_turn') writeFileSync(h.shimLog,readFileSync(h.shimLog,'utf8').replaceAll('--send-mode steer_turn','--send-mode wait_turn'))
   const originalCalls=readFileSync(h.shimLog,'utf8'),heldCall=originalCalls.split('\n').find(l=>l.includes('--delivery-request-id delivery-4'))!
   const decisionCall=`call\t${decided/1000}\tallow\t1\tbun\tdecide --request-token ${token} --decision allow\n`
   h.rows.splice(h.rows.indexOf(delivery),1);h.takes.splice(h.takes.indexOf(take),1)
@@ -635,30 +696,46 @@ async function permissionCustodyFixture() {
   }
   const mutateSend=(mutate:(line:string)=>string)=>writeFileSync(h.shimLog,readFileSync(h.shimLog,'utf8').replace(heldCall,mutate(heldCall)))
   return {...h,intent,delivery,take,mark,decided,token,rowPath,adRow,slack,heldCall,originalCalls,decisionCall,complete,mutateSend,
-    hold:()=>run('no-send',String(mark),rowPath,'4'),after:()=>run('held-after-decision','4',slack,rowPath,String(mark))}
+    hold:()=>run('no-send',String(mark),rowPath,'4',sendMode),after:()=>run('held-after-decision','4',slack,rowPath,String(mark),sendMode)}
 }
 
+test('PostToolBatch held-after-decision consumes the shared exact receipt recognizer', async () => {
+  const h = await permissionCustodyFixture('steer_turn'); h.complete()
+  const take = postToolBatchTake(h.take)
+  delete h.take.message; delete h.take.origin; Object.assign(h.take, take); h.save()
+  expect(await h.after()).toMatchObject({ code: 0, err: [] })
+  h.take.attachment.content[0] += ' '; h.save()
+  expect(await h.after()).toMatchObject({ code: 1, err: ['real-case-assertions: held item lacks an exact covered take-in after decision'] })
+  h.take.attachment.content[0] = take.attachment.content[0].slice(0, -1)
+  h.take.timestamp = h.decided; h.save()
+  expect(await h.after()).toMatchObject({ code: 1, err: ['real-case-assertions: held item reached the agent during the permission hold'] })
+  h.rows.splice(h.rows.indexOf(h.delivery), 1); h.save()
+  expect(await h.hold()).toMatchObject({ code: 1, err: ['real-case-assertions: held item reached the agent during the permission hold'] })
+})
+
+describe.each(['steer_turn','wait_turn'] as const)('decision40 launched mode %s', sendMode => {
 test('decision40 covered no-send permits only AD custody of the named held item',async()=>{
-  const h=await permissionCustodyFixture()
+  const h=await permissionCustodyFixture(sendMode)
   expect(await h.hold()).toMatchObject({code:0,err:[]})
 })
 test('decision40 covered no-send permits the contract-bounded same-pair repeats',async()=>{
-  const h=await permissionCustodyFixture()
+  const h=await permissionCustodyFixture(sendMode)
   writeFileSync(h.shimLog,h.originalCalls+Array(COVERED_UNKNOWN_REPEAT_LIMIT).fill(h.heldCall+'\n').join(''))
   expect(await h.hold()).toMatchObject({code:0,err:[]})
 })
-test.each(['no-enter','key','equals key','no wait_turn','unconfirmed','false confirmation','other item','other instance','missing intent',
-  'wrong caller','wrong request','wrong text','too many repeats'])('decision40 covered no-send rejects %s',async mode=>{
-  const h=await permissionCustodyFixture()
+test.each(['no-enter','key','equals key','no send mode','unconfirmed','false confirmation','other item','other instance','missing intent',
+  'wrong caller','wrong request','wrong text','wrong send mode','too many repeats'])('decision40 covered no-send rejects %s',async mode=>{
+  const h=await permissionCustodyFixture(sendMode)
   if(mode==='no-enter') h.mutateSend(l=>l+' --no-enter')
   if(mode==='key') h.mutateSend(l=>l+' --key Enter')
   if(mode==='equals key') h.mutateSend(l=>l+' --key=Enter')
-  if(mode==='no wait_turn') h.mutateSend(l=>l.replace('--send-mode wait_turn',''))
+  if(mode==='no send mode') h.mutateSend(l=>l.replace(`--send-mode ${sendMode}`,''))
   if(mode==='unconfirmed') h.mutateSend(l=>l.replace('--confirmed-delivery',''))
   if(mode==='false confirmation') h.mutateSend(l=>l.replace('--confirmed-delivery','--confirmed-delivery=false'))
   if(mode==='other item') h.mutateSend(l=>l.replace('delivery-4','delivery-3'))
   if(mode==='other instance') h.mutateSend(l=>l.replace('--instance-id cscb_alpha','--instance-id cscb_foreign'))
   if(mode==='missing intent') h.rows.splice(h.rows.indexOf(h.intent),1)
+  if(mode==='wrong send mode') h.mutateSend(l=>l.replace(`--send-mode ${sendMode}`, `--send-mode ${sendMode==='steer_turn'?'wait_turn':'steer_turn'}`))
   if(mode==='wrong caller') h.mutateSend(l=>l.replace('--caller-uuid caller','--caller-uuid foreign'))
   if(mode==='wrong request') h.mutateSend(l=>l.replace('delivery-4','foreign-request'))
   if(mode==='wrong text') h.mutateSend(l=>l.replace('--text ', '--text foreign'))
@@ -667,14 +744,14 @@ test.each(['no-enter','key','equals key','no wait_turn','unconfirmed','false con
   expect(await h.hold()).toMatchObject({code:1,err:['real-case-assertions: keys typed during a hold']})
 })
 test.each(['delivered','take-in'])('decision40 covered no-send rejects %s while the prompt is open',async mode=>{
-  const h=await permissionCustodyFixture()
+  const h=await permissionCustodyFixture(sendMode)
   if(mode==='delivered') h.rows.push(h.delivery)
   else h.takes.push(h.take)
   h.save()
   expect(await h.hold()).toMatchObject({code:1,err:['real-case-assertions: held item reached the agent during the permission hold']})
 })
 test.each(['not_covered','missing row'])('decision40 legacy no-send remains strict with %s',async mode=>{
-  const h=await permissionCustodyFixture()
+  const h=await permissionCustodyFixture(sendMode)
   if(mode==='missing row') rmSync(h.rowPath)
   else writeFileSync(h.rowPath,JSON.stringify({...h.adRow,busy_send:'not_covered'}))
   expect(await h.hold()).toMatchObject({code:1,err:['real-case-assertions: keys typed during a hold']})
@@ -682,13 +759,13 @@ test.each(['not_covered','missing row'])('decision40 legacy no-send remains stri
   expect(await h.hold()).toMatchObject({code:0,err:[]})
 })
 test('decision40 covered held-after-decision proves native take-in and durable AD completion after Allow',async()=>{
-  const h=await permissionCustodyFixture();h.complete()
+  const h=await permissionCustodyFixture(sendMode);h.complete()
   expect(await h.after()).toMatchObject({code:0,err:[]})
 })
 test.each(['delivered before','delivered at decision','take-in before','take-in at decision','text mismatch','missing take-in','missing delivery',
   'foreign receipt','wrong receipt request','missing intent','wrong decision token','foreign Allow','not Allow','legacy row'])(
   'decision40 held-after-decision rejects %s',async mode=>{
-    const h=await permissionCustodyFixture();h.complete()
+    const h=await permissionCustodyFixture(sendMode);h.complete()
     if(mode==='delivered before') h.delivery.at=h.decided-1
     if(mode==='delivered at decision') h.delivery.at=h.decided
     if(mode==='take-in before') h.take.timestamp=h.decided-1
@@ -713,6 +790,14 @@ test.each(['delivered before','delivered at decision','take-in before','take-in 
       ['take-in before','take-in at decision','missing intent'].includes(mode)?'held item reached the agent during the permission hold':
       'held item lacks an exact covered take-in after decision')
   })
+  test('held-after-decision rejects the other send mode despite valid completion and receipt', async () => {
+    const h=await permissionCustodyFixture(sendMode);h.complete()
+    h.mutateSend(l=>l.replace(`--send-mode ${sendMode}`,`--send-mode ${sendMode==='steer_turn'?'wait_turn':'steer_turn'}`))
+    expect(await h.after()).toMatchObject({code:1,err:['real-case-assertions: held item reached the agent during the permission hold']})
+  })
+
+})
+
 
 const holdCustodyVerdict='real-case-assertions: held item reached the agent during the permission hold'
 const holdSendVerdict='real-case-assertions: keys typed during a hold'
@@ -1245,7 +1330,7 @@ async function routedFaultScript(script: number, coverage: string | undefined, o
       ...(typeof omitConsumption === 'number' ? [`[[ \"$fault_step\" != ${omitConsumption} ]] || return 0`] : []),
       'local i match action count matches previous arg',
       'for i in "${!rules[@]}"; do', 'read -r match action count <<< "${rules[i]}"',
-      `set -- send-keys --instance-id cscb_alpha --text body ${coveredSend ? '--send-mode wait_turn --caller-uuid caller --delivery-request-id request' : '--no-enter --key Enter'}`,
+      `set -- send-keys --instance-id cscb_alpha --text body ${coveredSend ? '--send-mode steer_turn --caller-uuid caller --delivery-request-id request' : '--no-enter --key Enter'}`,
       'matches=0', shimMatcherCase(),
       'if (( matches )); then',
       'consumed+=("$action"); bridge consumed "$action" >/dev/null',
@@ -1281,12 +1366,12 @@ for (const script of [33, 35, 36, 37, 104]) {
     const rules = r.requests.filter(r => r[0] === 'rule').map(r => r.slice(1))
     const covered = coverage === 'covered'
     const want: Record<number, string[][]> = covered ? {
-      33: [['send_mode=wait_turn','unknown-typed','1'], ['send_mode=wait_turn','cant-send=held_count','1'],
-        ['send_mode=wait_turn','cant-send=held_count','3'], ['send_mode=wait_turn','cant-send=held_count','3'],
-        ['send_mode=wait_turn','cant-send=held_count','1'], ['send_mode=wait_turn','unknown-typed','1'],
-        ['send_mode=wait_turn','unknown-typed','1'], ['send_mode=wait_turn','unknown-untyped','1']],
-      35: [['send_mode=wait_turn','cant-send=held_count','2']], 36: [['send_mode=wait_turn','delay=10000','1']],
-      37: [['send_mode=wait_turn','delay=5000','1']], 104: [['send_mode=wait_turn','unknown-typed','1']],
+      33: [['send_mode=steer_turn','unknown-typed','1'], ['send_mode=steer_turn','cant-send=held_count','1'],
+        ['send_mode=steer_turn','cant-send=held_count','3'], ['send_mode=steer_turn','cant-send=held_count','3'],
+        ['send_mode=steer_turn','cant-send=held_count','1'], ['send_mode=steer_turn','unknown-typed','1'],
+        ['send_mode=steer_turn','unknown-typed','1'], ['send_mode=steer_turn','unknown-untyped','1']],
+      35: [['send_mode=steer_turn','cant-send=held_count','2']], 36: [['send_mode=steer_turn','delay=10000','1']],
+      37: [['send_mode=steer_turn','delay=5000','1']], 104: [['send_mode=steer_turn','unknown-typed','1']],
     } : {
       33: [['key=Enter','swallow','1'], ['no_enter','swallow','1'], ['no_enter','swallow','3'], ['no_enter','swallow','3'],
         ['no_enter','swallow','1'], ['no_enter','unknown-typed','1'], ['no_enter','unknown-untyped','1'], ['key=Enter','swallow','1']],
@@ -1329,21 +1414,21 @@ test('b.it1 covered reset re-arms the remaining refusal as exactly one count', a
   expect(keyFault).toBeDefined()
   const faults = join(h.options.stateDir,'shim.faults')
   // Two of the initial three refusals have been consumed before the kill.
-  writeFileSync(faults,'send-keys send_mode=wait_turn cant-send=held_count 1 cscb_alpha:1796234766.391180\n')
+  writeFileSync(faults,'send-keys send_mode=steer_turn cant-send=held_count 1 cscb_alpha:1796234766.391180\n')
   const r = Bun.spawnSync(['bash','-c',[
     'set -euo pipefail', 'REAL_KEY=alpha', 'SCENARIO_AD_SHIM_LOG="$HOME/shim.log"',
     'real_instance() { echo cscb_alpha; }', keyFault!,
-    'key_fault send_mode=wait_turn cant-send=held_count 1 1796234766.391180',
+    'key_fault send_mode=steer_turn cant-send=held_count 1 1796234766.391180',
   ].join('\n')], {env:hostSafeChildEnv(h.options.stateDir,{tools:['bash','flock','python3']})})
   expect(r.exitCode).toBe(0)
-  expect(readFileSync(faults,'utf8')).toBe('send-keys send_mode=wait_turn cant-send=held_count 1 cscb_alpha:1796234766.391180\n')
+  expect(readFileSync(faults,'utf8')).toBe('send-keys send_mode=steer_turn cant-send=held_count 1 cscb_alpha:1796234766.391180\n')
 })
 
 test('b.it1 exact covered argv never matches legacy Enter/text rules, with optional identity target', async () => {
   const h = await fixture(false)
   const args = ['send-keys', '--instance-id', 'cscb_keys', '--text', '<channel message_id="1796234766.391180">one swallowed Enter</channel>',
-    '--delivery-request-id', 'cscb/keys/item/1', '--send-mode', 'wait_turn', '--confirmed-delivery=true', '--caller-uuid', 'caller']
-  for (const target of ['', 'cscb_keys:1796234766.391180']) for (const [match, expected] of [['key=Enter',0],['no_enter',0],['send_mode=wait_turn',1],['instance=cscb_keys',1],['instance=foreign',0]] as const) {
+    '--delivery-request-id', 'cscb/keys/item/1', '--send-mode', 'steer_turn', '--confirmed-delivery=true', '--caller-uuid', 'caller']
+  for (const target of ['', 'cscb_keys:1796234766.391180']) for (const [match, expected] of [['key=Enter',0],['no_enter',0],['send_mode=steer_turn',1],['instance=cscb_keys',1],['instance=foreign',0]] as const) {
     // Include the target predicate, the same header the shim retains for Enter.
     const source = readFileSync(join(import.meta.dir, 'integration/fixtures/agent-director-shim.sh'), 'utf8')
     const from = source.indexOf('        if [[ -n "${target}" ]]; then', source.indexOf('        (( matches )) || continue'))
@@ -1385,9 +1470,9 @@ function prefixedShimCalls(log: string): string {
 function coveredVerbFixture() {
   const intent = {kind:'submitted',seq:1,part:1,attempt:1,at:1000,instance_id:'cscb_alpha',session_id:'session',caller_uuid:'caller',delivery_request_id:'pair'}
   const text='fixed text', pair=['--caller-uuid','caller','--delivery-request-id','pair']
-  const send={at:1001,pid:'send',ppid:'old',words:['--store-path','/scratch/state.db','send-keys','--instance-id','cscb_alpha','--send-mode','wait_turn','--text',text,...pair]}
+  const send={at:1001,pid:'send',ppid:'old',words:['--store-path','/scratch/state.db','send-keys','--instance-id','cscb_alpha','--send-mode','steer_turn','--text',text,...pair]}
   const lookup={at:12000,pid:'lookup',ppid:'new',words:['--store-path','/scratch/state.db','get-delivery',...pair]}
-  const fault=(action:string)=>({at:1002,pid:'send',words:['send-keys','send_mode=wait_turn',action,'1']})
+  const fault=(action:string)=>({at:1002,pid:'send',words:['send-keys','send_mode=steer_turn',action,'1']})
   const delivered={kind:'delivered',seq:1,part:1,at:13000,receipt:{path:'agent-director:get-delivery',uuid:'pair'},ad:{session_id:'session'}}
   return {intent,text,pair,send,lookup,fault,delivered,journal:[intent,{kind:'fixed',seq:1,parts:[text]},delivered]}
 }
@@ -1509,7 +1594,7 @@ test.each(['complete','store-prefix','no-lookup','pre-restart-lookup','old-serve
   'b.it1 covered-crash-proof: %s', async mode => {
     const h = await coveredReceiptFixture(2), lines = readFileSync(h.shimLog,'utf8').trim().split('\n')
     const pid = lines[0]!.split('\t')[2]
-    lines.push(`fault\t1.011\t${mode === 'wrong-fault-pid' ? 'foreign' : pid}\t1\tbun\tsend-keys send_mode=wait_turn delay=10000 1`)
+    lines.push(`fault\t1.011\t${mode === 'wrong-fault-pid' ? 'foreign' : pid}\t1\tbun\tsend-keys send_mode=steer_turn delay=10000 1`)
     if (mode !== 'no-lookup') lines.push(`call\t${mode === 'pre-restart-lookup' ? 2 : 12}\tpost-crash\t${mode === 'old-server-lookup' ? 1 : 2}\tbun\tget-delivery --caller-uuid caller --delivery-request-id delivery-1`)
     if (mode === 'same-pair-repeat') lines.push(lines[0]!.replace(/^call\t[^\t]+\t[^\t]+/, 'call\t12.001\trepeat'))
     if (mode.startsWith('duplicate')) lines.push(lines[0]!.replace('delivery-1',mode === 'duplicate-text' ? 'different' : 'delivery-1').replace(/\t[^\t]+\t1\tbun/, '\tpost-crash\t1\tbun'))
@@ -1538,7 +1623,7 @@ test.each(['complete','store-prefix','short-base','short-second','short-third','
       h.rows.push({...original,at,attempt:i+1,delivery_request_id:id})
       lines.push(send.replace(/^call\t[^\t]+\t[^\t]+/,`call\t${at/1000}\tp${i}`).replace('delivery-1',id))
       if (i<3) {
-        lines.push(`fault\t${(at+1)/1000}\tp${i}\t1\tbun\tsend-keys send_mode=wait_turn cant-send=held_count ${3-i}`)
+        lines.push(`fault\t${(at+1)/1000}\tp${i}\t1\tbun\tsend-keys send_mode=steer_turn cant-send=held_count ${3-i}`)
         if (!(mode === 'missing-refused' && i === 1)) h.rows.push({v:1,kind:'refused',seq:1,attempt:i+1,at:at+2})
       }
     }
@@ -1575,7 +1660,7 @@ test.each(['complete','store-prefix','posted-text-cli','no-repeat','different-pa
     const h=await coveredReceiptFixture(2), log=readFileSync(h.shimLog,'utf8').trim().split('\n')
     const send=log[0]!, pid=send.split('\t')[2]
     const repeat=send.replace(/^call\t[^\t]+\t[^\t]+/,'call\t1.014\trepeat')
-    const scoped=[send, ...(mode==='fault-not-consumed'?[]:['fault\t1.011\t'+pid+'\t1\tbun\tsend-keys send_mode=wait_turn unknown-untyped 1']),
+    const scoped=[send, ...(mode==='fault-not-consumed'?[]:['fault\t1.011\t'+pid+'\t1\tbun\tsend-keys send_mode=steer_turn unknown-untyped 1']),
       'call\t1.012\tlookup\t1\tbun\tget-delivery --caller-uuid caller --delivery-request-id delivery-1']
     if (!['no-repeat','observed-hold'].includes(mode)) scoped.push(
       mode==='different-pair'?repeat.replace('caller','foreign'):
@@ -1654,7 +1739,7 @@ test.each(['working-before-waiting','early-old-session','store-prefix'])('b.it1 
   const call=(at:number,pid:string,request:string)=>send.replace(/^call\t[^\t]+\t[^\t]+/,`call\t${at/1000}\t${pid}`).replace('delivery-1',request)
   // Mark starts at this post-restart refusal. The early old-session intent is
   // outside that fault mark but inside the restart window and must be checked.
-  const lines=[call(first,'refused',id),`fault\t${(first+1)/1000}\trefused\t1\tbun\tsend-keys send_mode=wait_turn cant-send=held_count 1`,call(retry,'accepted',finalId)]
+  const lines=[call(first,'refused',id),`fault\t${(first+1)/1000}\trefused\t1\tbun\tsend-keys send_mode=steer_turn cant-send=held_count 1`,call(retry,'accepted',finalId)]
   writeFileSync(h.shimLog,mode==='store-prefix'?prefixedShimCalls(lines.join('\n')+'\n'):lines.join('\n')+'\n');h.save()
   writeFileSync(join(h.options.stateDir,'new.jsonl'),readFileSync(h.transcript))
   const server=join(h.options.stateDir,'server.log')
@@ -1706,7 +1791,7 @@ async function orderFaultLeg(coverage: string | undefined, options: { coveredSen
   const start = text.indexOf('# Twenty queued items:'), end = text.indexOf('# Admit each sample', start)
   if (start < 0 || end < start) throw new Error('Missing test32 fault leg boundary')
   const covered = options.coveredSend ?? coverage === 'covered'
-  const args = covered ? '--text body --send-mode wait_turn --caller-uuid caller --delivery-request-id request'
+  const args = covered ? '--text body --send-mode steer_turn --caller-uuid caller --delivery-request-id request'
     : '--text body --no-enter'
   const result = await runRealShell(h.options.stateDir, [
     'REAL_KEY=alpha', 'REAL_LABEL=alpha', 'REAL_KILLED_ROW="$HOME/killed.json"', 'rules=()', 'consumed=""',
@@ -1735,7 +1820,7 @@ async function orderFaultLeg(coverage: string | undefined, options: { coveredSen
 test.each([undefined, 'not_covered', 'covered'])('test32 fault leg consumes a transport-correct fault with AD coverage %s', async coverage => {
   const r = await orderFaultLeg(coverage)
   expect({ code: r.code, signal: r.signal, stderr: r.stderr }).toEqual({ code: 0, signal: null, stderr: '' })
-  expect(r.requests).toContainEqual(['rule', coverage === 'covered' ? 'send_mode=wait_turn' : 'no_enter', coverage === 'covered' ? 'unknown-typed' : 'swallow', '1'])
+  expect(r.requests).toContainEqual(['rule', coverage === 'covered' ? 'send_mode=steer_turn' : 'no_enter', coverage === 'covered' ? 'unknown-typed' : 'swallow', '1'])
   expect(r.requests).toContainEqual(['consumed', coverage === 'covered' ? 'unknown-typed' : 'swallow'])
   expect(r.requests).toContainEqual(['kill', 'alpha'])
   expect(r.requests.some(r => r[0] === 'delivery' && r[1] === 'alpha' && r[2] === '34')).toBe(true)
@@ -1756,12 +1841,12 @@ test('test32 covered leg refuses to continue unless its fault was consumed', asy
 })
 
 test.each([
-  [['--send-mode', 'wait_turn'], 1], [['--send-mode=wait_turn'], 1],
-  [['--send-mode', 'steer_turn'], 0], [['--text', 'wait_turn', '--no-enter'], 0],
+  [['--send-mode', 'steer_turn'], 1], [['--send-mode=steer_turn'], 1],
+  [['--send-mode', 'wait_turn'], 0], [['--text', 'steer_turn', '--no-enter'], 0],
 ] as const)('covered shim matcher uses actual send-mode arguments %j', async (args, expected) => {
   const h = await fixture(false)
   const result = Bun.spawnSync(['bash', '-c', [
-    'set -euo pipefail', 'match=send_mode=wait_turn', 'matches=0', shimMatcherCase(), 'printf "%s" "$matches"',
+    'set -euo pipefail', 'match=send_mode=steer_turn', 'matches=0', shimMatcherCase(), 'printf "%s" "$matches"',
   ].join('\n'), 'inert-argument-matcher', ...args], { env: hostSafeChildEnv(h.options.stateDir, { tools: ['bash'] }) })
   expect(result.exitCode).toBe(0)
   expect(result.stdout.toString()).toBe(String(expected))
@@ -1772,7 +1857,7 @@ test.each(['complete', 'store-prefix', 'no-fault', 'no-lookup', 'wrong-lookup-pa
     const h = await coveredReceiptFixture(1)
     let log = readFileSync(h.shimLog, 'utf8')
     const pid = log.split('\t')[2]
-    const fault = `fault\t1.011\t${mode === 'wrong-fault-pid' ? 'foreign' : pid}\t1\tbun\tsend-keys send_mode=wait_turn unknown-typed 1\n`
+    const fault = `fault\t1.011\t${mode === 'wrong-fault-pid' ? 'foreign' : pid}\t1\tbun\tsend-keys send_mode=steer_turn unknown-typed 1\n`
     if (mode !== 'no-fault') log += fault
     if (mode !== 'no-lookup') log += `call\t1.012\tlookup\t1\tbun\tget-delivery --caller-uuid caller --delivery-request-id ${mode === 'wrong-lookup-pair' ? 'foreign' : 'delivery-1'}\n`
     if (mode === 'duplicate-send') log += log.split('\n')[0] + '\n'
@@ -3004,7 +3089,7 @@ async function replacementReceiptFixture(replacement = true, followers = false, 
     now += 10
     expect(await step()).toBe('waiting')
     if (a.seq === 1) faults.push({ at: now + 1, pid: 'send-1', ppid: 'before-crash',
-      words: ['send-keys', 'send_mode=wait_turn', 'delay=10000', '1'] })
+      words: ['send-keys', 'send_mode=steer_turn', 'delay=10000', '1'] })
     // Lose the adapter's in-memory state, then resolve the same pair by lookup.
     adapter = makeAdapter()
     now += 10_000

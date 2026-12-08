@@ -37,7 +37,7 @@ A complete `config.json` in strict mode (`channel_mode` absent, the default), wi
     },
     {
       "name": "reviewer", "credentials_file": "~/.config/claude-slack-channel-bots/reviewer-credentials.json",
-      "working_directory": "~/projects/beta", "agent_delivery": "busy_send",
+      "working_directory": "~/projects/beta", "agent_delivery": "busy_send", "busy_send_timing": "next_step",
       "channels": [{ "id": "C0555555555", "delivery": "mentions" }, { "id": "C0666666666", "delivery": "off" }, { "id": "C0777777777", "delivery": "thread_hybrid" }],
       "dm": { "enabled": true, "contact": "U0123456789" }, "permission_prompts": "dm",
       "claude_config_dir": "~/.claude-reviewer", "model": "opus", "effort": "high", "reaction_notices": false, "stop_hook_bootstrap": false
@@ -69,6 +69,9 @@ A complete `config.json` in strict mode (`channel_mode` absent, the default), wi
 | `effort` | string | no | none (Claude Code chooses) | The effort level the persona's instance starts with: `low`, `medium`, `high`, `xhigh` or `max`. Per persona only. See [Next-launch settings](#next-launch-settings). |
 | `reaction_notices` | boolean | no | `true` | Reaction Notice switch for this persona in both modes. Persona-only, with no top-level inheritance. See [Reaction Notices](bots.md#reaction-notices). |
 | `agent_delivery` | string | yes | none | `"typed"` or `"busy_send"`, case-sensitive, per persona only, with no inheritance; see the explanation above. |
+| `busy_send_timing` | string | no | `"next_step"` | Busy Send only: `"next_step"` or `"after_turn"`, case-sensitive, per persona only, with no inheritance. Takes effect at its next Launch (fresh start or resume); its Conversation is kept. |
+
+For a Busy Send bot, `"busy_send_timing": "next_step"` (the default) delivers a message sent during a turn at its next main-agent tool boundary, while the turn continues. `"after_turn"` delivers it only after the turn ends. Neither choice interrupts the turn or answers a permission prompt; an earlier held message or open dialog can delay delivery. Changing timing is previewed and confirmed like `agent_delivery`, and applies at the next start or resume.
 
 A path is absolute, `~` or starts with `~/`. Structured configured-path fields in Slack notices, logs and previews show the full path, with `~` expanded and safe quoting and escaping, even when token-shaped. Actual credentials and untrusted failure text remain redacted, including a configured path quoted inside that text.
 

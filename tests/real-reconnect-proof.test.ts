@@ -62,8 +62,8 @@ const reason = (f: () => unknown) => { try { f() } catch (e) { return (e as Erro
 const INSTANCE = 'cscb_' + KEY
 const coveredPause = clientCall(RELEASE + 1, 'pause', { instance_id: INSTANCE, only_if_waiting: true }, ['pause', '--instance-id', INSTANCE, '--only-if-waiting'])
 const coveredResume = clientCall(RELEASE + 100, 'resume', { instance_id: INSTANCE }, ['resume', '--instance-id', INSTANCE])
-const coveredSend = clientCall(TEXT, 'send-keys', { instance_id: INSTANCE, text: ITEM, delivery_request_id: 'request', send_mode: 'wait_turn', confirmed_delivery: true, caller_uuid: 'caller' },
-  ['send-keys', '--instance-id', INSTANCE, '--text', ITEM, '--delivery-request-id', 'request', '--send-mode', 'wait_turn', '--confirmed-delivery=true', '--caller-uuid', 'caller'])
+const coveredSend = clientCall(TEXT, 'send-keys', { instance_id: INSTANCE, text: ITEM, delivery_request_id: 'request', send_mode: 'steer_turn', confirmed_delivery: true, caller_uuid: 'caller' },
+  ['send-keys', '--instance-id', INSTANCE, '--text', ITEM, '--delivery-request-id', 'request', '--send-mode', 'steer_turn', '--confirmed-delivery=true', '--caller-uuid', 'caller'])
 const coveredReuse = clientCall(RELEASE + 300, 'spawn', { cwd: '/tmp/t/work/mcp', agent: 'claude', instance_id: INSTANCE, reuse_finished: true },
   ['spawn', '--cwd', '/tmp/t/work/mcp', '--agent', 'claude', '--instance-id', INSTANCE, '--reuse-finished'])
 const noTranscriptLog = [
@@ -103,7 +103,7 @@ const jobProve = (calls: Call[] = [jobSend], log = jobLog, hold: number | undefi
   assertReconnectProof(ITEM, calls, log, KEY, release, hold)
 
 describe('covered gate-held native reconnect proof (case 4)', () => {
-  test('job-1 covered native re-init after release precedes the wait_turn send', () => {
+  test('job-1 covered native re-init after release precedes the steer_turn send', () => {
     expect(jobProve()).toEqual({ path: 'native', at: jobConnect, sent: jobSent })
   })
   test('ungated covered delivery still requires a conditional pair', () => {
@@ -1114,7 +1114,7 @@ describe('covered lifecycle integration observer (SR-14.2)', () => {
     const b: any = before(), a = after()
     b.fixture_fifo_drain = mode !== 'no-opt-in'
     const send = { at: 40, ppid: '42', words: ['send-keys', '--instance-id', 'own', '--send-mode',
-      mode === 'typed' ? 'typed' : 'wait_turn', '--confirmed-delivery', '--caller-uuid', 'caller', '--delivery-request-id', 'request'] }
+      mode === 'typed' ? 'typed' : 'steer_turn', '--confirmed-delivery', '--caller-uuid', 'caller', '--delivery-request-id', 'request'] }
     if (mode === 'no-enter') send.words.push('--no-enter')
     if (mode === 'raw-key') send.words.push('--key', 'Enter')
     if (mode === 'no-confirm') send.words = send.words.filter(w => w !== '--confirmed-delivery')

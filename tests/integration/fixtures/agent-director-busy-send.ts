@@ -63,7 +63,7 @@ if (verb === 'send-keys') {
   }
   const forbidden = ['--key', '--no-enter', '--request-token', '--as', '--expect-pane-sha256', '--n-lines']
   if (forbidden.some(key => key in options) || !options['--text']) error('ErrInvalidFlags')
-  assert.equal(options['--send-mode'], 'wait_turn', 'missing wait_turn')
+  assert.equal(options['--send-mode'], config.send_mode ?? 'steer_turn', 'wrong busy-send timing')
   assert.equal(options['--confirmed-delivery'], true, 'missing confirmation')
   assert(caller && request, 'missing custody identity')
   if (config.send === 'agent_not_covered') {

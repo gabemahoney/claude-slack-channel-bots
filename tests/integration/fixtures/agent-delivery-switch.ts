@@ -138,7 +138,7 @@ export function assertWaitingItem(s: SwitchSnapshot, name: string, held: boolean
   need(sendOutcome(s, send).outcome === 'ok', 'held admission outcome')
 }
 function assertCoveredCall(c: SwitchCall, intent: Fact): void {
-  need(arg(c.args, '--send-mode') === 'wait_turn' && flag(c.args, '--confirmed-delivery') &&
+  need(arg(c.args, '--send-mode') === 'steer_turn' && flag(c.args, '--confirmed-delivery') &&
     optionCount(c.args, '--text') === 1 && optionCount(c.args, '--send-mode') === 1 &&
     optionCount(c.args, '--caller-uuid') === 1 && optionCount(c.args, '--delivery-request-id') === 1 &&
     optionCount(c.args, '--key') === 0 && optionCount(c.args, '--no-enter') === 0 &&
@@ -178,7 +178,7 @@ export function assertSafeFallback(before: SwitchSnapshot, after: SwitchSnapshot
   need(r.class === 'not_started' && r.final === true && r.reason === 'delivery_switched' &&
     r.resend_safe === true && r.retry_with === 'new_id', 'safe final retirement')
   const refusal = only(x.facts.filter(f => f.kind === 'refused' && f.attempt === old.attempt), 'durable refusal')
-  const typed = x.sends.filter(c => arg(c.args, '--send-mode') !== 'wait_turn')
+  const typed = x.sends.filter(c => arg(c.args, '--send-mode') !== 'steer_turn')
   need(typed.length > 0 && refusal.at <= typed[0]!.at &&
     x.facts.indexOf(refusal) < x.facts.findIndex(f => f.kind === 'sent'), 'refusal before typed fallback')
   typedTransaction(after, x)
@@ -186,7 +186,7 @@ export function assertSafeFallback(before: SwitchSnapshot, after: SwitchSnapshot
 /** One actual text/Enter transaction; at most one proven, durably refused text
  * may precede it. An uncertain send or a retype is never erased by a receipt. */
 function typedTransaction(s: SwitchSnapshot, x: ReturnType<typeof item>, takeAt = Infinity): number[] {
-  const texts = x.sends.filter(c => arg(c.args, '--send-mode') !== 'wait_turn')
+  const texts = x.sends.filter(c => arg(c.args, '--send-mode') !== 'steer_turn')
   const intents = x.facts.filter(f => f.kind === 'sent')
   need(texts.length >= 1 && texts.length <= 2 && intents.length === texts.length, 'bounded typed attempts')
   const claimed: number[] = []
@@ -250,7 +250,7 @@ export async function assertReceived(s: SwitchSnapshot, name: string, stop = tru
     need(wake.instance_id === take.instance_id && wake.session_id === take.session_id && Number(wake.at) <= Number(take.at), 'wake binding')
   } else {
     const prior = x.facts.filter(f => f.kind === 'submitted')
-    const covered = x.sends.filter(c => arg(c.args, '--send-mode') === 'wait_turn')
+    const covered = x.sends.filter(c => arg(c.args, '--send-mode') === 'steer_turn')
     need(prior.length === (name === 'pretyped' ? 1 : 0) && covered.length === prior.length, 'no extra original sends')
     if (prior.length) {
       assertCoveredCall(covered[0]!, prior[0]!)
@@ -285,7 +285,7 @@ export async function assertHistory(s: SwitchSnapshot): Promise<void> {
     need(next.hooks.filter(h => ['submitted', 'covered-take-in'].includes(h.command)).every(h => Number(h.at) * 1000 >= end), 'successor overtook Stop')
   }
   const claimed = s.items.flatMap(e => {
-    const x = item(s, e.name), covered = x.sends.filter(c => arg(c.args, '--send-mode') === 'wait_turn').map(c => c.pos)
+    const x = item(s, e.name), covered = x.sends.filter(c => arg(c.args, '--send-mode') === 'steer_turn').map(c => c.pos)
     return e.route === 'typed' ? [...covered, ...typedTransaction(s, x)] : covered
   })
   const sends = s.calls.filter(c => c.verb === 'send-keys')
@@ -328,7 +328,7 @@ export const DIAGNOSE_VOCABULARY = {
   recordKind: ['accepted', 'fixed', 'sent', 'submitted', 'submission-blocked', 'delivered', 'refused', 'noticed',
     'reply-reminder', 'withdrawn', 'abandoned', 'released', 'hold-withdrawn', 'parked'],
   key: ['Enter', 'Escape', 'Tab', 'BSpace', 'C-c', 'C-u'],
-  sendMode: ['wait_turn', 'immediate'],
+  sendMode: ['steer_turn', 'immediate'],
   outcome: ['ok', 'ErrSubmissionUnconfirmed', 'ErrSpawnNotInteractive', 'ErrSpawnNotFound', 'ErrSendKeysWhileRelayed',
     'ErrRelayFallenBack', 'ErrDialogMaybeOpen', 'ErrPaneChanged', 'ErrCantSend', 'ErrTmuxSendKeys', 'ErrTmuxCaptureFailed',
     'ErrTmuxUnresponsive', 'ErrCallTimeout', 'ErrInvalidFlags', 'ErrInternal', 'ErrUnknownErrorName'],

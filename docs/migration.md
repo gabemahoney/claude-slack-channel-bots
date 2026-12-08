@@ -2,6 +2,8 @@
 
 How to install this release over an earlier one, and how to go back. What changed in each release is in [CHANGELOG.md](../CHANGELOG.md).
 
+Busy Send bots default to `"busy_send_timing": "next_step"`, including existing bots with no timing key. To keep receiving mid-turn messages only after the turn ends, set `"busy_send_timing": "after_turn"` on each Busy Send persona, confirm the [configuration change](reload.md), then start or resume it. Its Conversation is kept.
+
 ## Migration
 
 For current installation, fresh hosts included, follow [Upgrading to per-Bot Agent Delivery](#upgrading-to-per-bot-agent-delivery): this CSCB and agent-director 0.19.0 install together. Only a host needing the 0.18.x schema preparation also follows [Upgrading from 0.18.x](#upgrading-from-018x). The retained switch-over and rollback runbooks cover the historical Phase 1 transition, not installation of the current pair; the npm dependency is only the client.

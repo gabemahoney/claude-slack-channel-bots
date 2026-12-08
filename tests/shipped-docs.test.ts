@@ -976,6 +976,7 @@ describe('README.md', () => {
       model: 'Kept until the next launch',
       effort: 'Kept until the next launch',
       agent_delivery: 'Kept until the next launch',
+      busy_send_timing: 'Kept until the next launch',
     }
 
     /**
@@ -1246,6 +1247,13 @@ describe('README.md', () => {
             const edited = structuredClone(raw.personas)
             if (invalid === undefined) delete edited[i]!.agent_delivery
             else edited[i]!.agent_delivery = invalid
+            // A delivery-specific field is itself invalid on a refused entry.
+            // Prove that whole-file rule, then isolate the declaration refusal.
+            if (Object.hasOwn(edited[i]!, 'busy_send_timing')) {
+              expect(() => parsePersonaConfigBytes(JSON.stringify({ ...raw, personas: edited }), 'mutated example', dir, { home: join(dir, 'home') }))
+                .toThrow('busy_send_timing is valid only when agent_delivery is "busy_send".')
+              delete edited[i]!.busy_send_timing
+            }
             const parsed = parsePersonaConfigBytes(JSON.stringify({ ...raw, personas: edited }), 'mutated example', dir, { home: join(dir, 'home') })
             expect(parsed.personas[i]!.agentStatus).toBe('refused')
             expect(unpreparedBots(edited, parsed)).toEqual([i])

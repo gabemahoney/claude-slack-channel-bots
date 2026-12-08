@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { openBusySendTimingStore, setBusySendTimingStore, launchedBusySendTiming } from './busy-send-timing.ts'
 import { createAdInputHoldStore, createAdInputHoldIo, type AdInputHoldStore } from './ad-input-holds.ts'
 import { clearDeliveredInputHold } from './ad-input-custody.ts'
 import { setSubmissionInputServices, prepareSubmissionInput } from './session-manager.ts'
@@ -4001,6 +4002,10 @@ export async function main(): Promise<void> {
     onError: error => console.error(`[slack] deferred reconnect failed: ${describeThrownValue(error)}`),
   })
   setDeliveryLifecycle(deliveryLifecycle)
+  setBusySendTimingStore(openBusySendTimingStore(STATE_DIR, {
+    appliedTiming: key => getAppliedPersona(key)?.busy_send_timing ?? 'next_step',
+    log: (_key, line) => console.error(line),
+  }))
   const inputHolds = createAdInputHoldStore({ stateDir: STATE_DIR, now: Date.now, io: createAdInputHoldIo() })
   const prepareInputHold = createInputHoldLoader({ getAppliedPersona, inputHolds, deliveryQueue: deliveryQueue!, deliveryLifecycle, noticeEpisodes })
   for (const persona of personaConfig.personas.filter(isSupportedPersona)) prepareInputHold(persona.key)
@@ -4016,6 +4021,7 @@ export async function main(): Promise<void> {
     clientFor: key => { prepareInputHold(key); return deliveryClients!.clientFor(key) },
     call: (key, verb, client, run) => withOutageDetection(key, undefined, verb, c => run(c), { client: client as Client, armsNothing: { personaConfigured: () => !!getAppliedPersona(key) } }),
     instanceId: personaInstanceId,
+    busySendTiming: launchedBusySendTiming,
     persona: key => { const p = getAppliedPersona(key); return p ? { cwd: p.working_directory } : undefined },
     isUp: key => !shuttingDown && isPersonaUp(key),
     isLatched: key => conflictLatch.isLatched(key),

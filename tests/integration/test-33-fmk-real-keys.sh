@@ -31,7 +31,7 @@ key_fault() {
     # Share the shim's stable lock, as real_fault does for unscoped rules.
     {
         flock -x 8
-        if [[ "$1" == send_mode=wait_turn && $# == 4 ]]; then
+        if [[ "$1" == send_mode=steer_turn && $# == 4 ]]; then
             # Restart after two refusals leaves one count. Replace the old
             # rule atomically, so re-arming one cannot add a second refusal.
             python3 - "${file}" "$1" "$2" "$3" "$(real_instance "${REAL_KEY}"):${KEY_FAULT_TS}" <<'REARM'
@@ -62,7 +62,7 @@ FAULT_COVERAGE="$(real_busy_send "${REAL_KEY}")" || exit 1
 case "${FAULT_COVERAGE}" in
     covered)
         FAULT_MARK="$(ad_shim_mark)"
-        key_fault send_mode=wait_turn unknown-typed 1
+        key_fault send_mode=steer_turn unknown-typed 1
         ;;
     not_covered)
 key_fault key=Enter swallow 1
@@ -85,7 +85,7 @@ FAULT_COVERAGE="$(real_busy_send "${REAL_KEY}")" || exit 1
 case "${FAULT_COVERAGE}" in
     covered)
         FAULT_MARK="$(ad_shim_mark)"
-        key_fault send_mode=wait_turn cant-send=held_count 1
+        key_fault send_mode=steer_turn cant-send=held_count 1
         ;;
     not_covered)
 key_fault no_enter swallow 1
@@ -103,7 +103,7 @@ FAULT_COVERAGE="$(real_busy_send "${REAL_KEY}")" || exit 1
 case "${FAULT_COVERAGE}" in
     covered)
         FAULT_MARK="$(ad_shim_mark)"
-        key_fault send_mode=wait_turn cant-send=held_count 3
+        key_fault send_mode=steer_turn cant-send=held_count 3
         ;;
     not_covered)
 key_fault no_enter swallow 3
@@ -126,7 +126,7 @@ FAULT_COVERAGE="$(real_busy_send "${REAL_KEY}")" || exit 1
 case "${FAULT_COVERAGE}" in
     covered)
         FAULT_MARK="$(ad_shim_mark)"
-        key_fault send_mode=wait_turn cant-send=held_count 3
+        key_fault send_mode=steer_turn cant-send=held_count 3
         ;;
     not_covered)
 key_fault no_enter swallow 3
@@ -143,7 +143,7 @@ FAULT_COVERAGE="$(real_busy_send "${REAL_KEY}")" || exit 1
 case "${FAULT_COVERAGE}" in
     covered)
         FAULT_MARK="$(ad_shim_mark)"
-        key_fault send_mode=wait_turn cant-send=held_count 1 "${KEY_FAULT_TS}"
+        key_fault send_mode=steer_turn cant-send=held_count 1 "${KEY_FAULT_TS}"
         ;;
     not_covered)
 key_fault no_enter swallow 1 "${KEY_FAULT_TS}"
@@ -167,7 +167,7 @@ for outcome in unknown-typed unknown-untyped; do
             # The untyped recovery is exercised last, after the large-part leg.
             [[ "${outcome}" != unknown-untyped ]] || break
             FAULT_MARK="$(ad_shim_mark)"
-            key_fault send_mode=wait_turn unknown-typed 1 ;;
+            key_fault send_mode=steer_turn unknown-typed 1 ;;
         not_covered)
     key_fault no_enter "${outcome}" 1
             ;;
@@ -186,7 +186,7 @@ FAULT_COVERAGE="$(real_busy_send "${REAL_KEY}")" || exit 1
 case "${FAULT_COVERAGE}" in
     covered)
         FAULT_MARK="$(ad_shim_mark)"
-        key_fault send_mode=wait_turn unknown-typed 1
+        key_fault send_mode=steer_turn unknown-typed 1
         ;;
     not_covered)
 key_fault key=Enter swallow 1
@@ -211,7 +211,7 @@ real_wait_idle "${REAL_KEY}"
 FAULT_COVERAGE="$(real_busy_send "${REAL_KEY}")" || exit 1
 if [[ "${FAULT_COVERAGE}" == covered ]]; then
     FAULT_MARK="$(ad_shim_mark)"
-    key_fault send_mode=wait_turn unknown-untyped 1
+    key_fault send_mode=steer_turn unknown-untyped 1
     real_dm "${REAL_LABEL}" 'unknown outcome unknown-untyped' "${KEY_FAULT_TS}"
     wait_until 180 'covered untyped fault not consumed' case_assert covered-send-fault "${FAULT_MARK}" unknown-untyped
     real_dm "${REAL_LABEL}" 'after covered unknown recovery'

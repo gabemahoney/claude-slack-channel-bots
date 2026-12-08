@@ -1,3 +1,4 @@
+import { createBusySendTimingStore, openBusySendTimingStore, setBusySendTimingStore, launchedBusySendTiming } from '../src/busy-send-timing.ts'
 /** every actual launch prepares current bytes and fails closed, and every plain and reuse spawn passes its persona's own start arguments and Start Labels. */
 import { afterEach, describe, expect, test } from 'bun:test'
 import { readFileSync, writeFileSync } from 'node:fs'
@@ -30,7 +31,7 @@ function expectNoAgentDefaults(params: object): void {
 }
 const runs: RecoveryHarness[] = []
 const reloads: ReloadHarness[] = []
-afterEach(() => { setSystemPromptPreparer(undefined); for (const h of runs.splice(0)) { try { for (const params of [...h.stub.calls.spawnCalls, ...h.stub.calls.resumeCalls]) expectNoAgentDefaults(params); assertNoLeak(h.captured()) } finally { h.cleanup() } } })
+afterEach(() => { setBusySendTimingStore(undefined); setSystemPromptPreparer(undefined); for (const h of runs.splice(0)) { try { for (const params of [...h.stub.calls.spawnCalls, ...h.stub.calls.resumeCalls]) expectNoAgentDefaults(params); assertNoLeak(h.captured()) } finally { h.cleanup() } } })
 afterEach(async () => { for (const h of reloads.splice(0)) { try { for (const run of h.runs) { expect(run.slackPosts()).toEqual([]); assertNoLeak(run.captured()) } } finally { await h.cleanup() } } })
 function build() { const h = makeRecoveryHarness({ harnessNow: true }); runs.push(h); return h }
 function buildWith(personas: PersonaSpec[], options: RecoveryHarnessOptions = {}) { const h = makeRecoveryHarness({ ...options, personas }); runs.push(h); return h }
@@ -476,4 +477,52 @@ describe('Agent Delivery is read from the live applied entry at the actual launc
     expect(h.stub.calls.resumeCalls).toEqual([]); expect(h.reuseSpawns()).toEqual([])
     expect(h.stub.calls.killCalls).toEqual([])
   })
+})
+
+
+test.each(['plain spawn', 'resume ladder'] as const)('confirmed Busy Send timing changes at %s, with pending edits and its neighbour isolated', async boundary => {
+  const { reload, run, h, personas, top } = await confirmedRecovery()
+  const [q, p] = h.keys as [string, string]
+  const store = openBusySendTimingStore(h.stateDir)
+  setBusySendTimingStore(store)
+  const route = SPAWN_ROUTES.find(([, r]) => r.boundary === boundary)![1]
+  await route.drive(h, p); await h.settle()
+  expect(launchedBusySendTiming(p)).toBe('next_step')
+  // Report in before another resume, as in the delivery boundary tests above.
+  h.script({ getFn: undefined, getResult: personaRow(h, p, finishedRow(h, p, { ...WITH_SESSION, state: 'waiting' })) })
+  await readPersonaOwnRow(p, { site: 'reconnect', what: 'launch reported in' })
+  const changed = { ...top, personas: [personas[0]!, { ...personas[1]!, busy_send_timing: 'after_turn' as const }] }
+  const cp = run.checkpoint(), before = { spawn: h.stub.calls.spawnCalls.length, resume: h.stub.calls.resumeCalls.length }
+  await previewReload(reload, run, changed)
+  expect(run.lastPreviewText()).toEqual(reload.pendingLines())
+  expect(run.previewEmissionCount()).toBe(1)
+  expect(launchedBusySendTiming(p)).toBe('next_step')
+  reload.confirm(); await run.ticks.tick()
+  expect(run.since(cp).lifecycle).toEqual([])
+  expect(run.since(cp).slackCalls).toEqual([])
+  expect(run.since(cp).slackBuilds).toBe(0)
+  expect([h.stub.calls.spawnCalls.length, h.stub.calls.resumeCalls.length]).toEqual([before.spawn, before.resume])
+  expect(launchedBusySendTiming(p)).toBe('next_step')
+  expect(openBusySendTimingStore(h.stateDir).timing(p)).toBe('next_step')
+  expect(run.controller.applied()!.config.personas[1]!.busy_send_timing).toBe('after_turn')
+  expect(readFileSync(reload.paths.lastApplied, 'utf8')).toContain('after_turn')
+  // Opposite pending input cannot override the confirmed next-launch choice.
+  await previewReload(reload, run, { ...top, personas })
+  h.script({ spawnQueue: [], spawnError: undefined, getFn: undefined })
+  await route.drive(h, p); await h.settle()
+  expect(launchedBusySendTiming(p)).toBe('after_turn')
+  expect(openBusySendTimingStore(h.stateDir).timing(p)).toBe('after_turn')
+  expect(launchedBusySendTiming(q)).toBe('next_step')
+  if (boundary === 'resume ladder') expect(h.stub.calls.resumeCalls.at(-1)).toEqual({ instance_id: personaInstanceId(p), delivery: 'busy_send' })
+  assertNoLeak(run.captured()); assertNoLeak(h.captured())
+})
+
+
+test('Typed Launch ignores Busy Send timing persistence and its failures', async () => {
+  const h = buildWith([{ agent_delivery: 'typed' }]), key = h.keys[0]!
+  let writes = 0
+  setBusySendTimingStore(createBusySendTimingStore({ read: () => undefined, write: () => { writes++; throw Error('inert failure') } }))
+  expect((await h.launch(key)).action).toBe('spawned')
+  expect(writes).toBe(0)
+  expect(h.stub.calls.spawnCalls[0]!.delivery).toBe('typed')
 })

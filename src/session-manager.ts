@@ -1,3 +1,4 @@
+import { launchWithBusySendTiming } from './busy-send-timing.ts'
 import { submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts } from './ad-error-class.ts'
 import type { AdInputHoldReading, AdInputHoldStore } from './ad-input-holds.ts'
 import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldClearedLine } from './ad-input-notices.ts'
@@ -4059,7 +4060,7 @@ export async function reconnectMcpWithCause(
           // resume and use the existing tracked launch/outage boundary.
           if (life?.owner(key) === 'free') release = life.acquire(key, 'reconnect')
           if (life && !release) throw new Error('Covered reconnect lost lifecycle ownership')
-          return launchCallWithWindow(key, row.cwd, 'resume', client => client.resume(buildCurrentResumeParams(key)))
+          return launchCallWithWindow(key, row.cwd, 'resume', client => callWithBusySendTiming(key, () => client.resume(buildCurrentResumeParams(key)), 'resume'))
         },
         log: reason => console.error(`[slack] reconnect persona=${key}: ${reason}`),
         notify: () => { notifyPersonaNotConnected(key, { reason: 'auto-restart-disabled', cause: 'covered reconnect unavailable', covered: true }) },
@@ -7094,6 +7095,12 @@ function currentLaunchDelivery(key: string): DeliverySetting {
   throw new PersonaEligibilityChanged()
 }
 
+function callWithBusySendTiming<T>(key: string, call: () => Promise<T>, verb: 'spawn' | 'resume'): Promise<T> {
+  if (currentLaunchDelivery(key) !== 'busy_send') return call()
+  const current = configuredPersonaForDelivery(key)!
+  return launchWithBusySendTiming(key, current.busy_send_timing ?? 'next_step', call, error => isLaunchTimeoutError(error, verb))
+}
+
 function buildCurrentSpawnParams(key: string, params: SpawnParams): SpawnParams {
   const delivery = currentLaunchDelivery(key)
   return { ...params, delivery, template: AGENT_DELIVERY_TEMPLATE_NAMES[delivery] }
@@ -8029,7 +8036,7 @@ export async function plainSpawnOutcomeAt<R>(site: PlainSpawnSite<R>): Promise<S
   const { key } = persona
   let launched: SpawnResult
   try {
-    launched = await launchCallWithWindow(key, persona.working_directory, 'spawn', (client) => client.spawn(buildCurrentSpawnParams(key, params)))
+    launched = await launchCallWithWindow(key, persona.working_directory, 'spawn', (client) => callWithBusySendTiming(key, () => client.spawn(buildCurrentSpawnParams(key, params)), 'spawn'))
   } catch (err) {
     const promptFailure = promptFailureResult(key, err)
     if (promptFailure) return promptFailure
@@ -9396,7 +9403,7 @@ async function resumeAtSite<R>(site: ResumeSite<R>): Promise<SpawnPersonaResult 
   const { key } = persona
   try {
     const launched: ResumeResult = await launchPrepared(persona, ref, 'resume', (client) =>
-      client.resume(buildCurrentResumeParams(key)),
+      callWithBusySendTiming(key, () => client.resume(buildCurrentResumeParams(key)), 'resume'),
     )
     console.error(`${head} resumed ${ref}`)
     // a latch re-check's retry that was not refused clears the
@@ -12299,7 +12306,7 @@ export async function reuseSpawnForPersona(
   // gets no mark at the reuse's success (`reuseSuccessAction`).
   const retiredAtStart = options.retiredAtStart ?? retiredKeyAttemptStartOf(key)
   try {
-    launched = await launchCallWithWindow(key, persona.working_directory, 'spawn', (client) => client.spawn(buildCurrentSpawnParams(key, params)))
+    launched = await launchCallWithWindow(key, persona.working_directory, 'spawn', (client) => callWithBusySendTiming(key, () => client.spawn(buildCurrentSpawnParams(key, params)), 'spawn'))
   } catch (err) {
     const promptFailure = promptFailureResult(key, err)
     if (promptFailure) return promptFailure

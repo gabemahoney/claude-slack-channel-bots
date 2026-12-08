@@ -63,3 +63,7 @@ export const RECOVERY_THREADS_FORGOTTEN = 'Joined Threads forgotten, not restore
 export const RECOVERY_CURRENT_MEMBERSHIP = 'Historical membership is unverified. Current authenticated membership is required before dependent intake or any recovery-complete claim; missing root/share/eligibility facts remain unresolved.'
 export const RECOVERY_PRESERVATION = 'Damaged evidence and prepared input are preserved; accepted queues stay under their original keys. Repair never retries an unknown or proven-not-applied assignment. Finite Slack retries cannot guarantee recovery of never-accepted events.'
 export const REVIEW_ABSENCE_REPLACEMENT = 'Explicit replacement of unresolved absence order: retain the historical conflict, apply its removal boundary, then this new preference. Old participation is lost with unknown scope; current membership must be reverified. Accepted queues and historical attempt outcomes are retained.'
+
+/** A timing change preserves the running launch and its conversation. */
+export const BUSY_SEND_TIMING_CHANGE_CLAUSE =
+  'takes effect at its next Launch (fresh start or resume); the running session keeps its current Busy Send timing until then; its Conversation is kept'

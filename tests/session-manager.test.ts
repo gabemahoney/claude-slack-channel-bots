@@ -1,3 +1,4 @@
+import { createBusySendTimingStore, setBusySendTimingStore, launchedBusySendTiming } from '../src/busy-send-timing.ts'
 import { errDeliveryMissing, errDeliveryUnsupported } from './test-helpers/agent-director-stub.ts'
 import { deliveryLaunchFailureNameOf } from '../src/ad-error-class.ts'
 import { requireSupportedPersona } from './test-helpers/persona-config.ts'
@@ -25899,6 +25900,42 @@ describe('b.r6d enabled production reconnect callbacks: lifecycle leases', () =>
     expect(life.owner(key)).toBe('free')
     expect(calls.killCalls).toEqual([]); expect(calls.sendKeysCalls).toEqual([])
     expect(life.deferred(key)).toEqual(resumes ? undefined : { due: false })
+  })
+
+  test.each(['read', 'write'] as const)('timing snapshot %s failure cannot change a leased reconnect resume outcome', async failure => {
+    const clock = createFakeClock(), key = 'timing-reconnect', calls = makeStubCallLog()
+    life = createDeliveryLifecycle({ clock })
+    const row = cannedGetResult({ instance_id: personaInstanceId(key), busy_send: 'covered', state: 'waiting' })
+    life.observeRow(key, row)
+    let paused = false
+    const log: string[] = [], notices: unknown[] = [], timingLogs: string[] = []
+    const applied = makeStandInPersonaConfig({ [key]: { busy_send_timing: 'after_turn' } }, fixtureDir)
+    setBusySendTimingStore(createBusySendTimingStore({
+      read: () => { if (failure === 'read') throw Error('inert timing read failure'); return undefined },
+      write: () => { if (failure === 'write') throw Error('inert timing write failure') },
+    }, { appliedTiming: () => 'after_turn', log: (_key, line) => timingLogs.push(line) }))
+    const client = makeStubClient({ ...calls, binaryVersion: COVERED_AD_VERSION,
+      pauseFn: () => { paused = true; return {} },
+      resumeFn: params => {
+        expect(params).toEqual({ instance_id: row.instance_id, delivery: 'busy_send' })
+        expect(life!.owner(key)).toBe('reconnect')
+        expect(launchedBusySendTiming(key)).toBe('after_turn')
+        return { instance_id: row.instance_id }
+      },
+    })
+    try {
+      const result = await runEnabledReconnectBranch({ key, row, life, client, log, notices,
+        appliedPersona: k => applied.personas.filter(isSupportedPersona).find(p => p.key === k),
+        readRow: async () => paused ? { ...row, state: 'ended' } : row })
+      expect(log).toEqual([])
+      expect(result).toEqual({ outcome: 'ok' })
+      expect(calls.pauseCalls).toEqual([{ instance_id: row.instance_id, only_if_waiting: true }])
+      expect(calls.resumeCalls).toEqual([{ instance_id: row.instance_id, delivery: 'busy_send' }])
+      expect(calls.killCalls).toEqual([]); expect(calls.sendKeysCalls).toEqual([])
+      expect(life.owner(key)).toBe('free')
+      expect(timingLogs).toHaveLength(1)
+      assertNoLeak([log, notices, timingLogs, calls])
+    } finally { setBusySendTimingStore(undefined) }
   })
 
   test('ownership revoked during paused-row read prevents resume and does not release a newer lease', async () => {

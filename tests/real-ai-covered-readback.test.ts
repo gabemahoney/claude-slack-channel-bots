@@ -14,7 +14,7 @@ const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
 
 type CoveredSendMode = 'wait_turn' | 'steer_turn'
-function coveredReadback(sendMode: CoveredSendMode = 'wait_turn') {
+function coveredReadback(sendMode: CoveredSendMode = 'steer_turn') {
   const root = mkdtempSync(join(tmpdir(), 'ai-covered-readback-')); roots.push(root)
   const key = 'aiac11', sessionId = 'a60e7863-c6f7-4d7a-950c-5e6392172db2'
   const transcriptRoot = join(root, 'transcripts')
@@ -160,7 +160,7 @@ test.each(['dontAsk', 'default', 'missing', 'foreign path'])(
     }
   })
 
-function coveredMultipart(sendMode: CoveredSendMode = 'wait_turn') {
+function coveredMultipart(sendMode: CoveredSendMode = 'steer_turn') {
   const h = coveredReadback(sendMode)
   const expected = { case: 'AC15', messages: 1, body: 'x'.repeat(5000) }
   const parts = [1700, 1700, 1600].map((length, i) =>

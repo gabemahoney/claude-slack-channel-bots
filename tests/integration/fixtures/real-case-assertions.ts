@@ -3,7 +3,7 @@ import { existsSync, readFileSync, mkdirSync, writeFileSync, rmSync } from 'node
 import { join, resolve } from 'node:path'
 import type { GetResult } from 'agent-director'
 import type { TranscriptEntry } from './transcript-receipts.ts'
-import { auditReceipts, captureReceiptJournal, durableCoveredReceipt, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, readShimLog, receiptJournal, receiptTakes, receiptsRecord, shimWords, shimCommand, transcriptFiles, workloadItem, workloadItems } from './transcript-receipts.ts'
+import { auditReceipts, captureReceiptJournal, durableCoveredReceipt, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, readShimLog, receiptJournal, receiptTakes, receiptsRecord, shimSends, shimWords, shimCommand, transcriptFiles, workloadItem, workloadItems } from './transcript-receipts.ts'
 import { assertBusyProof, emitBusyProofFailure, pollBusyProof, type BusyProofSnapshot } from './busy-proof.ts'
 function check(value: unknown, reason: string): asserts value { if (!value) throw new Error(reason) }
 /** Exit status for a case whose complete receipt audit does not pass yet; its
@@ -123,7 +123,7 @@ export function assertCoveredLifecycle(before: any, after: any, allCalls: KeyCal
     && callArgument(c, '--instance-id') === instance)
   const allowed = new Set(['get', 'get-many', 'status', 'list', 'sweep', 'spawn', 'pause', 'resume'])
   check(calls.every(c => allowed.has(shimCommand(c.words).verb!) || (before.fixture_fifo_drain === true
-    && shimCommand(c.words).verb === 'send-keys' && callArgument(c, '--send-mode') === 'wait_turn'
+    && shimCommand(c.words).verb === 'send-keys' && ['steer_turn', 'wait_turn'].includes(callArgument(c, '--send-mode') ?? '')
     && trueCallFlag(c, '--confirmed-delivery') && !!callArgument(c, '--caller-uuid') && !!callArgument(c, '--delivery-request-id')
     && !c.words.some(w => /^--(?:key|no-enter|allow-pending|expect-pane-sha256)(?:=|$)/.test(w)))), 'covered reconnect used keys or destructive recovery')
   const pauses = calls.filter(c => shimCommand(c.words).verb === 'pause')
@@ -183,11 +183,11 @@ export function coveredWedgeEvidence(log: string, key: string, since: number) {
 /** Bind a consumed fault to the actual covered send and its
  * pre-existing durable intent. No native screen or inferred state. */
 export function assertCoveredSendFault(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string, action = 'unknown-typed') {
-  const fault = faults.find(f => shimCommand(f.words).verb === 'send-keys' && f.words[1] === 'send_mode=wait_turn'
+  const fault = faults.find(f => shimCommand(f.words).verb === 'send-keys' && f.words[1] === 'send_mode=steer_turn'
     && f.words[2] === action && Number(f.words[3]) > 0 && f.pid)
   check(fault, 'covered send reply fault not consumed')
   const send = calls.find(c => c.pid === fault.pid && c.at <= fault.at && shimCommand(c.words).verb === 'send-keys'
-    && callArgument(c, '--instance-id') === instance && callArgument(c, '--send-mode') === 'wait_turn')
+    && callArgument(c, '--instance-id') === instance && callArgument(c, '--send-mode') === 'steer_turn')
   check(send, 'covered reply fault has no matching send call')
   const intent = journal.find(r => r.kind === 'submitted' && r.instance_id === instance
     && r.caller_uuid === callArgument(send, '--caller-uuid') && r.delivery_request_id === callArgument(send, '--delivery-request-id')
@@ -217,10 +217,14 @@ function pairMatches(call: KeyCall, intent: any) {
   return callArgument(call, '--caller-uuid') === intent.caller_uuid
     && callArgument(call, '--delivery-request-id') === intent.delivery_request_id
 }
+function expectedHeldSendMode(value: string): 'steer_turn' | 'wait_turn' {
+  check(value === 'steer_turn' || value === 'wait_turn', 'covered hold lacks its expected launched send mode')
+  return value
+}
 /** Hold assertions share one timeline/pair policy. Closeout reconstructs
  * custody as of decide, excluding later completion from the live-pair query. */
 function assertHeldCoveredSends(journal: any[], calls: KeyCall[], instance: string, item: any, parts: string[], mark: number,
-  through: number, repeatLimit: number, reason: string): number {
+  through: number, repeatLimit: number, expectedMode: 'steer_turn' | 'wait_turn', reason: string): number {
   check(Number.isFinite(mark) && through >= mark, reason)
   const bindings: {intent: any; refusal?: any}[] = [], pairs = new Set<string>()
   for (let part = 1; part <= parts.length; part++) {
@@ -250,7 +254,7 @@ function assertHeldCoveredSends(journal: any[], calls: KeyCall[], instance: stri
   for (const send of sends) {
     const args = shimCommand(send.words).args
     check(Number.isFinite(send.at) && shimCommand(send.words).verb === 'send-keys' && callArgument(send,'--instance-id') === instance
-      && callArgument(send,'--send-mode') === 'wait_turn' && trueCallFlag(send,'--confirmed-delivery')
+      && callArgument(send, '--send-mode') === expectedMode && trueCallFlag(send,'--confirmed-delivery')
       && !args.some(w => ['--no-enter','--key'].some(flag => w === flag || w.startsWith(flag+'='))), reason)
     const selected = bindings.filter(b => pairMatches(send,b.intent))
     check(selected.length === 1, reason)
@@ -275,7 +279,7 @@ function assertCoveredPairSends(calls: KeyCall[], instance: string, intent: any,
   const owned = sends.filter(c => callArgument(c, '--text') === text || pairMatches(c, intent))
   check(owned.length > 0 && owned.every(c => pairMatches(c, intent)
     && callArgument(c, '--instance-id') === instance && callArgument(c, '--text') === text
-    && callArgument(c, '--send-mode') === 'wait_turn'), 'covered repeat changed pair, target or fixed text')
+    && callArgument(c, '--send-mode') === 'steer_turn'), 'covered repeat changed pair, target or fixed text')
   check(!sends.some(c => c.at >= intent.at && callArgument(c, '--instance-id') === instance
     && (c.words.includes('--key') || c.words.includes('--no-enter'))), 'covered send used legacy key recovery')
 }
@@ -328,7 +332,7 @@ export function assertCoveredRefusals(journal: any[], calls: KeyCall[], faults: 
       check(refusal.length === 0, 'covered final intent was refused')
       const text = journal.find(r => r.kind === 'fixed' && r.seq === seq)?.parts?.[intent.part-1]
       check(calls.filter(c => shimCommand(c.words).verb === 'send-keys' && callArgument(c,'--instance-id') === instance && pairMatches(c,intent)
-        && callArgument(c,'--text') === text && callArgument(c,'--send-mode') === 'wait_turn').length === 1,
+        && callArgument(c,'--text') === text && callArgument(c, '--send-mode') === 'steer_turn').length === 1,
         'covered final intent lacks exactly one accepted send')
       assertCoveredReceipt(journal,intent)
     }
@@ -680,7 +684,7 @@ export function assertReconnectProof(fixedText: string, calls: KeyCall[], logLin
     // NaN times count as inside the hold.
     check(!calls.some(c => isTypedReconnect(c) && !(c.at < holdStart || c.at >= after)), 'MCP reconnect typed inside the gate hold')
   }
-  const covered = callArgument(sent, '--send-mode') === 'wait_turn'
+  const covered = ['steer_turn', 'wait_turn'].includes(callArgument(sent, '--send-mode') ?? '')
   if (covered) {
     check(trueCallFlag(sent, '--confirmed-delivery'), 'covered send is not confirmed-delivery=true')
     const instance = 'cscb_' + key
@@ -769,7 +773,7 @@ export function hasNewOpenSocket(records: StubSocketRecord[], label: string, bef
 }
 
 async function main() {
-const [command, state, key, shim, root, arg = '', arg2 = '', arg3 = '', arg4 = ''] = process.argv.slice(2)
+const [command, state, key, shim, root, arg = '', arg2 = '', arg3 = '', arg4 = '', arg5 = ''] = process.argv.slice(2)
 function journal() { return jsonLines(join(state!, 'queue', `${key}.jsonl`)) }
 function cumulativeJournal() { return receiptJournal(state!, key!) }
 function calls() { return readShimLog(shim!).split('\n').filter(l => l.startsWith('call\t')).map(l => { const f=l.split('\t'); return { at:Number(f[1])*1000, pid:f[2], ppid:f[3], words:shimWords(f[5]!) } }) }
@@ -873,7 +877,7 @@ try {
         &&!receiptTakes(own).some(e=>fixed.parts.includes(e.text)),
         'held item reached the agent during the permission hold')
       const sendCount=assertHeldCoveredSends(j,calls(),row.instance_id,item,fixed.parts,Number(arg),Infinity,
-        await packedCoveredRepeatLimit(),'keys typed during a hold')
+        await packedCoveredRepeatLimit(),expectedHeldSendMode(arg4),'keys typed during a hold')
       console.log('recorded: covered permission hold '+JSON.stringify({ordinal:Number(arg3),sends:sendCount,deliveries:0,takes:0}))
     }
   } else if(command==='held-after-decision') {
@@ -901,7 +905,7 @@ try {
       return delivered[0]
     })
     assertHeldCoveredSends(j,calls(),row.instance_id,item,fixed.parts,mark,decision.at,
-      await packedCoveredRepeatLimit(),'held item reached the agent during the permission hold')
+      await packedCoveredRepeatLimit(),expectedHeldSendMode(arg5),'held item reached the agent during the permission hold')
     for(const [index,text] of fixed.parts.entries()) {
       const takes=nativeTakes.filter(e=>e.kind==='covered-take-in'&&e.text===text&&durableCoveredReceipt(j,key!,completions[index],e))
       check(takes.length===1&&Number.isFinite(takes[0]!.at)&&takes[0]!.at>decision.at,'held item lacks an exact covered take-in after decision')
@@ -1054,10 +1058,21 @@ try {
       writeFileSync(arg2,JSON.stringify({path:e.path,uuid:e.value.uuid,offset:e.offset,id,at:e.at,observed_at,command:arg}))
       console.log('recorded: active tool '+JSON.stringify({id,at:e.at,observed_at}))
     } else {
-      let latestAll=all
-      const prove=(snapshot:BusyProofSnapshot)=>assertBusyProof(snapshot,Number(arg2),
-        ()=>auditReceipts({stateDir:state!,key:key!,shimLog:shim!,transcripts:transcriptFiles(root!),expectedCount:2},latestAll,adapters),
+      let latestAll=all, proofSeq=Number(arg2)
+      const prove=(snapshot:BusyProofSnapshot)=>{
+        const seq=workloadItem(snapshot.journal,Number(arg2)).seq
+        proofSeq=seq
+        const timing=snapshot.selected.busy_send_timing
+        if(timing!==undefined){
+          const intent=snapshot.journal.find(r=>r.kind==='submitted'&&r.seq===seq&&r.part===1)
+          const sends=shimSends(readShimLog(shim!)).filter(c=>shimCommand(c.words).verb==='send-keys'
+            &&callArgument(c,'--caller-uuid')===intent?.caller_uuid&&callArgument(c,'--delivery-request-id')===intent?.delivery_request_id)
+          check(sends.length>0&&sends.every(c=>callArgument(c,'--send-mode')===(timing==='after_turn'?'wait_turn':'steer_turn')), 'busy timing send mode differs from launched choice')
+        }
+        return assertBusyProof(snapshot,seq,
+        ()=>auditReceipts({stateDir:state!,key:key!,shimLog:shim!,transcripts:transcriptFiles(root!),expectedCount:Number(arg2)},latestAll,adapters),
         adapters.receiptTextMatches)
+      }
       const initial={selected:JSON.parse(readFileSync(arg,'utf8')),journal:j,own}
       let first=true
       const read=async()=>{
@@ -1068,7 +1083,7 @@ try {
           readFileSync(join(state!,'server.log'),'utf8').split('\n'),latestAll).filter(e=>e.value?.isSidechain!==true)}
       }
       const result=command==='busy-proof-wait'
-        ? await pollBusyProof(read,prove,(snapshot,timing,error)=>emitBusyProofFailure(snapshot,Number(arg2),timing,error))
+        ? await pollBusyProof(read,prove,(snapshot,timing,error)=>emitBusyProofFailure(snapshot,proofSeq,timing,error))
         : prove(initial)
       console.log('recorded: busy take-in '+JSON.stringify(result))
     }
@@ -1162,7 +1177,7 @@ try {
       const take=takes[0]!, intent=j.find(r=>r.kind==='submitted'&&r.seq===item.seq&&r.part===index+1
         &&r.delivery_request_id===delivered[0].receipt.uuid&&r.session_id===row.session_id)
       check(intent && calls().some(c=>shimCommand(c.words).verb==='send-keys'&&callArgument(c,'--instance-id')===row.instance_id
-        &&callArgument(c,'--send-mode')==='wait_turn'&&callArgument(c,'--caller-uuid')===intent.caller_uuid
+        &&['steer_turn', 'wait_turn'].includes(callArgument(c, '--send-mode') ?? '')&&callArgument(c,'--caller-uuid')===intent.caller_uuid
         &&callArgument(c,'--delivery-request-id')===intent.delivery_request_id), 'covered answer has no identity-bound Busy Send call')
       check(all.some(e=>e.path===take.path&&e.offset>take.offset&&e.at>=take.at&&e.value.type==='assistant'
         &&e.value.sessionId===row.session_id&&e.value.isSidechain!==true&&!e.value.isApiErrorMessage&&['end_turn','stop_sequence'].includes(e.value.message?.stop_reason)
@@ -1220,7 +1235,7 @@ try {
         && typeof intent.caller_uuid==='string'&&intent.caller_uuid.length>0
         && typeof intent.delivery_request_id==='string'&&intent.delivery_request_id.length>0
         && calls().some(c=>c.at>=start&&shimCommand(c.words).verb==='send-keys'
-          &&callArgument(c,'--instance-id')===intent.instance_id&&callArgument(c,'--send-mode')==='wait_turn'
+          &&callArgument(c,'--instance-id')===intent.instance_id&&['steer_turn', 'wait_turn'].includes(callArgument(c, '--send-mode') ?? '')
           &&callArgument(c,'--caller-uuid')===intent.caller_uuid&&callArgument(c,'--delivery-request-id')===intent.delivery_request_id
           &&callArgument(c,'--text')===fixed.parts[0]),'fresh launch has no identity-bound Busy Send call')
       console.log('recorded: fresh-launch Busy Send '+JSON.stringify({submissions:intents.length}))

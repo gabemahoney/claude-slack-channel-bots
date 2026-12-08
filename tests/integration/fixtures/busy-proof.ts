@@ -84,6 +84,16 @@ export function assertBusyProof(snapshot: BusyProofSnapshot, seq: number,
   }
   const before=boundaries.filter(e=>e.offset<take.offset)
   check(before.length<=1&&messages.filter(e=>e.offset<take.offset).every(e=>e.at<=take.at),'busy message was taken in later than the next turn')
+  if (selected.busy_send_timing !== undefined) {
+    check(['next_step', 'after_turn'].includes(selected.busy_send_timing), 'unknown busy timing')
+    if (selected.busy_send_timing === 'next_step') {
+      check(before.length === 0, 'next_step message arrived after the running turn ended')
+      const nextTools = own.filter(e => e.path === use.path && e.offset > result.offset
+        && e.offset < boundaries[0]!.offset && blocks(e).some(b => b.type === 'tool_use'))
+      check(nextTools.length > 0 && take.offset < nextTools[0]!.offset,
+        'next_step message missed the next step inside the running turn')
+    } else check(before.length === 1, 'after_turn message arrived inside the running turn')
+  }
   return {tool_use_id:selected.id,tool_started_at:use.at,accepted_at:item.received_at,
     tool_result_at:result.at,taken_in_at:take.at,turn:before.length===0?'same':'next',duplicates:audit.duplicates}
 }

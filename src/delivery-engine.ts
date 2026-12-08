@@ -1,3 +1,4 @@
+import type { BusySendTiming } from './config.ts'
 /** Durable one-part-at-a-time delivery executor.
  * All environment access is injected; importing this module does no I/O. */
 import type { Client, GetResult, SendKeysParams } from 'agent-director'
@@ -56,6 +57,7 @@ export interface DeliveryEngineDeps {
   clientFor(key: string): Promise<DeliveryClient>
   /** Production wraps every call in withOutageDetection using this client. */
   call?<T>(key: string, verb: AdCall, client: DeliveryClient, run: (client: DeliveryClient) => Promise<T>): Promise<T>
+  busySendTiming?(key: string): BusySendTiming
   instanceId(key: string): string
   persona(key: string): { cwd: string; agent?: DeliveryAgent } | undefined
   isUp(key: string): boolean; isLatched(key: string): boolean; isHeld(key: string): boolean; isConnected(key: string): boolean
@@ -643,7 +645,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
             if (life.owner(key) === 'free') s.lease = life.acquire(key, 'delivery')
             let coveredAction: Awaited<ReturnType<typeof covered.step>>
             try {
-              coveredAction = await covered.step({ key, item: coveredHead, row: s.row, part,
+              coveredAction = await covered.step({ key, item: coveredHead, row: s.row, part, busySendTiming: deps.busySendTiming ? () => deps.busySendTiming!(key) : undefined,
                 client: () => deps.clientFor(key),
                 requestReconnect: (identity, session) => {
                   if (!stopped && !s.stopped && states.get(key) === s && life.active(key)) life.requestCoveredReconnect(key, identity, session)

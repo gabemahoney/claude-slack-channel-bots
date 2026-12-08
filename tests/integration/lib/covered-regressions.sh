@@ -565,7 +565,7 @@ covered_regression_abandon() {
     ts="$(scenario_ts)"; next="$(scenario_ts)"; sender="$(scenario_id U covered-abandon)"
     # Existing counted fault proves no AD admission; it makes no Held claim.
     { flock -x 8
-      printf 'send-keys send_mode=wait_turn unknown-untyped 999999 %s:%s\n' "${COV_ID}" "${ts}" > "${SCENARIO_AD_SHIM_LOG%.log}.faults"
+      printf 'send-keys send_mode=steer_turn unknown-untyped 999999 %s:%s\n' "${COV_ID}" "${ts}" > "${SCENARIO_AD_SHIM_LOG%.log}.faults"
     } 8> "${SCENARIO_AD_SHIM_LOG%.log}.faults.lock"
     slack_push_message "${COV_LABEL}" "${COV_CHANNEL}" "${a}" "${ts}" "${sender}" > "${COV_DIR}/push-a.json"
     slack_push_message "${COV_LABEL}" "${COV_CHANNEL}" "${b}" "${next}" "${sender}" > "${COV_DIR}/push-b.json"

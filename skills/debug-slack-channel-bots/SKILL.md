@@ -7347,6 +7347,10 @@ This is retained provenance, not an operator-supplied exception flag; only a con
 
 Every row below applies to submitted configuration in both modes; shared persona fields are always validated.
 
+`busy_send_timing` accepts only `"next_step"` and `"after_turn"`. A wrong value produces `busy_send_timing is invalid. Allowed values are: next_step, after_turn.`; `busy_send_timing is valid only when agent_delivery is "busy_send".` means the field is on another delivery or a refused persona. Both reject the whole file. Remove it from Typed personas, and use an allowed value on Busy Send personas. A top-level `busy_send_timing` is an unknown-field error: move it onto each Busy Send persona.
+
+`[slack] busy-send-timing: persona=<key> timing record I/O failed; using the applied configuration timing until it recovers` means that persona's launched-timing snapshot cannot currently be read or saved. Launch and delivery continue using its confirmed applied `busy_send_timing` (absent means `next_step`); queues are not held for this record. Preserve `busy-send-timing.json` and check the state directory's readability/writability or restore a damaged record. Later use retries the record and logs `[slack] busy-send-timing: persona=<key> timing record I/O recovered; launched timing is available again` when it succeeds. Each failure is logged once per persona per episode. No persona restart is needed to clear this diagnostic.
+
 Missing or invalid `agent_delivery` refuses the persona alone in both modes, in configuration, applied-record and pending-input checks. It is required with no default or inheritance, and accepts only the case-sensitive strings `"typed"` and `"busy_send"`. Rejected data is never echoed. Every other entry/global rule still rejects the whole file, including on a refused entry; a top-level `agent_delivery` is an unknown-key rejection.
 
 The two safe refusal reasons, after the persona prefix, are:

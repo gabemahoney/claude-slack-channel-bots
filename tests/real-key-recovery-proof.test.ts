@@ -164,7 +164,7 @@ describe('busy_send first-launch CLI', () => {
     rows.push(intent)
     if (!options.missingCompletion) rows.push({ kind: 'delivered', seq: 1, part: 1, at: 1300,
       receipt: { path: 'agent-director:get-delivery', uuid: intent.delivery_request_id } })
-    const send = (at: number, pair: typeof intent) => `call\t${at / 1000}\t123\t1\tbun\tsend-keys --instance-id ${instance} --text message --send-mode wait_turn --confirmed-delivery=true --caller-uuid ${pair.caller_uuid} --delivery-request-id ${pair.delivery_request_id}\n`
+    const send = (at: number, pair: typeof intent) => `call\t${at / 1000}\t123\t1\tbun\tsend-keys --instance-id ${instance} --text message --send-mode steer_turn --confirmed-delivery=true --caller-uuid ${pair.caller_uuid} --delivery-request-id ${pair.delivery_request_id}\n`
     const calls = (options.refusal === 'ad' ? send(1101, prior) : '')
       + (options.noCall ? '' : send(1201, pair)) + (options.repeat ? send(1250, pair) : '')
     mkdirSync(join(home, 'queue'))

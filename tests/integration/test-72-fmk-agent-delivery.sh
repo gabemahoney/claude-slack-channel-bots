@@ -26,7 +26,8 @@ for choice in typed busy_send; do
         --arg cfg "${HOME}/.claude" --arg creds "${SCENARIO_ROOT}/${choice}.credentials.json" \
         --arg channel "C0T72${label^^}" \
         '{name:$name,agent_delivery:$delivery,credentials_file:$creds,working_directory:$work,claude_config_dir:$cfg,
-          channels:[{id:$channel,delivery:"all"}],permission_prompts:$channel}' >> "${SCENARIO_ROOT}/personas.jsonl"
+          channels:[{id:$channel,delivery:"all"}],permission_prompts:$channel}
+          + (if $delivery=="busy_send" then {busy_send_timing:"after_turn"} else {} end)' >> "${SCENARIO_ROOT}/personas.jsonl"
 done
 COVERAGE[typed]=not_covered; COVERAGE[busy_send]=covered
 jq -s --argjson port "${SCENARIO_PORT}" '{personas:.,bind:"127.0.0.1",port:$port,

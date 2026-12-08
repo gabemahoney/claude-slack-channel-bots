@@ -75,7 +75,7 @@ describe('covered native boundary observers', () => {
     'local abandonment pre-admission proof is independent of native Held: %s', mode => {
       const f = structuredClone(held)
       f.calls[0].pid = '40'
-      const faults = [{ at: 1001, pid: '40', words: ['send-keys', 'send_mode=wait_turn', 'unknown-untyped', '1'] }]
+      const faults = [{ at: 1001, pid: '40', words: ['send-keys', 'send_mode=steer_turn', 'unknown-untyped', '1'] }]
       if (mode === 'no-fault') faults.length = 0
       if (mode === 'repeat') f.calls.push(f.calls[0])
       if (mode === 'delivered') f.journal.push(completed.journal.find((r: any) => r.kind === 'delivered'))
