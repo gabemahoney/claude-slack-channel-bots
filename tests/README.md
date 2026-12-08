@@ -1335,7 +1335,7 @@ Test 101, keeps `default` with `--permission-relay`.
 | `test-112-fmk-real-ai-ac12.sh` | Typed prefix hazards, complete fresh and proven-resumed criterion in each independent trial 1–3; no native shell-input or Bash tool action; shared read-back closing and byte-for-byte BODY rules |
 | `test-115-fmk-real-ai-ac15.sh` | Multipart reassembly into one 5,000-character message, trailing space included; one case-labelled reply and closing status without `case`; reply-only exchange checks and exact completed final read-back repeated after idle |
 | `test-120-fmk-real-ai-ac20.sh` | Typed outer sender identity despite body spoofing/attribute quoting, complete fresh and proven-resumed criterion in each independent trial 1–3; shared read-back closing and byte-for-byte BODY rules |
-| `test-123-fmk-real-ai-ac23.sh` | Sender read-back and reply after compact/resume; shared read-back closing rule reloaded from CLAUDE.md |
+| `test-123-fmk-real-ai-ac23.sh` | Typed `aiac23` persona (`agent_delivery: "typed"`) accepts the existing `/compact` send-keys; sender read-back and reply after compact/resume, with the shared read-back closing rule reloaded from CLAUDE.md. `ac23-delivery.test.ts` checks the actual setup/config writers: only AC23 changes delivery; AC12/AC20 stay Typed and AC11/AC15/AC91/AC106 stay Busy Send. Stages, waits and oracles are unchanged. |
 | `test-191-fmk-real-ai-ac91.sh` | DM/thread replies without an operator prompt file; shared read-back closing clause in both requests |
 | `test-206-fmk-real-ai-ac106.sh` | Duplicate copy recognized as one logical DM; shared read-back closing rule in CLAUDE.md |
 

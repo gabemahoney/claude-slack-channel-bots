@@ -418,7 +418,10 @@ test('removing diagnostic additions preserves the approved AD-state-only scenari
   // source included, none omitted) moves the prior approved SHA-256
   // 0dc3d933ce7a3798b3da955af23bdc3257e68add6a33228533437792a4ab478a; the
   // stripped bytes equal those approved bytes with exactly that clause replaced.
-  expect(createHash('sha256').update(scenario.replace(caseGate, '').replace(waitGate, '')).digest('hex')).toBe('7d727790a499e0ce7e2d78f6b31984f9b8232afff658bf1f088b87a9082efd3e')
+  // Task t2.x2y.rw.up: reviewed the AC23-only addition to the Typed selector.
+  // Reversing that one condition restores 7d727790a499e0ce7e2d78f6b31984f9b8232afff658bf1f088b87a9082efd3e;
+  // /compact, both stages, every wait, prompt, input and oracle stay byte-identical.
+  expect(createHash('sha256').update(scenario.replace(caseGate, '').replace(waitGate, '')).digest('hex')).toBe('9dd759afdd66a44f7a0b6dfcfb74e5f2309221cbaa2a7e49cef0577f36b9010b')
 })
 
 function procStat(pid: number, state = 'S', started = '111', comm = 'native ) spaced') {

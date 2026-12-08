@@ -31,7 +31,7 @@ real_prepare "${REAL_AGENT_CLAUDE_VERSION:-2.1.296}" --ai-dont-ask mcp__slack-ch
 # The one final accounting pass includes both phases and all native setup turns.
 ai_run_criterion() {
 AI_DELIVERY=busy_send
-if [[ "${AI_CRITERION}" == 12 || "${AI_CRITERION}" == 20 ]]; then AI_DELIVERY=typed; fi
+if [[ "${AI_CRITERION}" == 12 || "${AI_CRITERION}" == 20 || "${AI_CRITERION}" == 23 ]]; then AI_DELIVERY=typed; fi
 PROMPT='Answer the test requests in JSON without Markdown.'
 READBACK_CLOSING_RULE='Each read-back, whether sent with reply or as text, must be ONE bare JSON object for one message, never an array or list. Do not batch several cases into one read-back, even when several case labels are listed. The read-back JSON must be the only case-labelled output in the turn; any closing status after it must have no `case` key (or repeat the read-back exactly).'
 if [[ "${AI_CRITERION}" == 11 || "${AI_CRITERION}" == 12 || "${AI_CRITERION}" == 20 ]]; then
