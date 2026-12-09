@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import ts from 'typescript'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, writtenFile } from './test-helpers/credentials.ts'
 import { makePersona } from './test-helpers/persona-config.ts'
@@ -719,6 +718,42 @@ function pinnedEcho(e: ReturnType<typeof ordinaryEvidence>, shape: 'A' | 'B') {
   return ac15Echo(e, { role: 'assistant', content: [{ type: 'text', text: JSON.stringify(e.expected) }],
     ...(shape === 'B' ? { output_config: { effort: 'synthetic-effort' } } : {}) })
 }
+
+const routeRecord = () => ({ type: 'api-request-route', sessionId: 'session', provider: 'synthetic-provider', credential: 'synthetic-placeholder' })
+function costRecord(populated = true) {
+  return { type: 'cost-state', sessionId: 'session', startTime: 100, totalCostUSD: 0.25, totalAPIDuration: 10,
+    totalAPIDurationWithoutRetries: 9, totalToolDuration: 1, totalDuration: 12, totalLinesAdded: 0, totalLinesRemoved: 0,
+    hasUnknownModelCost: false, modelUsage: populated ? { 'synthetic-model': { inputTokens: 1, outputTokens: 2,
+      cacheReadInputTokens: 0, cacheCreationInputTokens: 0, cacheCreationEphemeral1hInputTokens: 0,
+      cacheCreationEphemeral5mInputTokens: 0, thinkingTokens: 0, webSearchRequests: 0, costUSD: 0.25 } } : {} }
+}
+function spoofWindowReplay() {
+  const e = ordinaryEvidence(), meta = (offset: number, value: any) => ac15ToolsUsed(e, value, offset)
+  const search = assistant(e, [{ type: 'tool_use', id: 'discovery', name: 'ToolSearch', input: { query: 'synthetic' } }], 30,
+    { uuid: 'discovery' })
+  search.value.message.stop_reason = 'tool_use'
+  const result = e.entry(31, { type: 'user', uuid: 'discovery-result', parentUuid: 'discovery', message: { role: 'user',
+    content: [{ type: 'tool_result', tool_use_id: 'discovery', content: [{ type: 'tool_reference', tool_name: 'mcp__slack-channel-router__reply' }] }] } })
+  const reply = assistant(e, [{ type: 'text', text: JSON.stringify(e.expected) }], 34, { parentUuid: 'discovery-result' })
+  const info = (offset: number, type: string, field: string) => meta(offset, { type, sessionId: 'session', [field]: 'synthetic' })
+  e.own = [e.take, { ...pinnedInputEcho(e, 'user', 'B'), offset: 21 }, { ...pinnedInputEcho(e, 'system', 'A'), offset: 22 },
+    info(23, 'last-prompt', 'leafUuid'), info(24, 'mode', 'mode'), info(25, 'permission-mode', 'permissionMode'),
+    info(26, 'atis-latch', 'atis'), meta(27, routeRecord()), meta(28, { type: 'tools-used', sessionId: 'session', tools: ['ToolSearch'] }),
+    search, result, meta(32, routeRecord()), meta(33, { type: 'tools-used', sessionId: 'session', tools: ['ToolSearch', 'mcp__slack-channel-router__reply'] }),
+    reply, e.entry(35, { type: 'attachment', uuid: 'stop-summary', parentUuid: reply.value.uuid, attachment: { type: 'stop_hook_summary' } }),
+    e.entry(36, { type: 'system', uuid: 'duration', parentUuid: reply.value.uuid, subtype: 'turn_duration' }),
+    meta(37, costRecord()), info(38, 'last-prompt', 'leafUuid'), meta(39, routeRecord()), meta(40, costRecord())]
+  return e
+}
+test('og pins3 replay accepts the synthetic AC11 observed window order', () => {
+  expect(spoofTurn(spoofWindowReplay())).toBeNull()
+})
+test('og pins3 replay accepts routes and end/EOF cost records in multipart AC15', () => {
+  const e = multipartAC15()
+  e.own = e.own.flatMap((entry, i) => [entry, ac15ToolsUsed(e, i % 2 === 0 ? routeRecord() : costRecord(), entry.offset + 1)])
+  e.own.push(ac15ToolsUsed(e, routeRecord(), 67), ac15ToolsUsed(e, costRecord(), 68))
+  expect(completedAIReadback(e).receipt_uuid).toBe('part-3')
+})
 test.each((['AC11', 'AC15'] as const).flatMap(path => (['A', 'B'] as const).map(shape => [path, shape] as const)))(
   'og pins %s accepts native echo shape %s', (path, shape) => {
     const e = path === 'AC11' ? ordinaryEvidence() : multipartAC15()
@@ -789,14 +824,14 @@ test.each((['user', 'system'] as const).flatMap(role => (['A', 'B'] as const).ma
   })
 
 function providerInformation(e: ReturnType<typeof ordinaryEvidence>): TranscriptEntry {
-  const value = { type: 'synthetic-provider-record', sessionId: 'session', provider: 'synthetic-provider', credential: 'synthetic-placeholder' }
+  const value = routeRecord()
   return { path: e.take.path, offset: 26, at: NaN, value, ...parseDeliveryTranscriptRecord('claude', value) }
 }
-test.each(['AC11', 'AC15'] as const)('og pins2 %s accepts the exact untimed provider shape between real turns', path => {
+test.each(['AC11', 'AC15'] as const)('og pins3 %s rejects the former anonymous provider shape', path => {
   const e = path === 'AC11' ? ordinaryEvidence() : multipartAC15()
-  e.own.push(providerInformation(e))
-  if (path === 'AC11') expect(spoofTurn(e)).toBeNull()
-  else expect(completedAIReadback(e).receipt_uuid).toBe('part-3')
+  const entry = providerInformation(e); entry.value.type = 'synthetic-provider-record'; e.own.push(entry)
+  expect(() => path === 'AC11' ? spoofTurn(e) : completedAIReadback(e)).toThrow(path === 'AC11'
+    ? /^spoof response has stale\/invalid time$/ : /^exchange has invalid\/stale time$/)
 })
 
 test.each(['user', 'system'] as const)('og pins2 spoof rejects tool_use in a %s input echo', role => {
@@ -860,13 +895,17 @@ test.each(['kind', 'uuid', 'text'] as const)('og pins2 provider metadata cannot 
 })
 
 const reservedProviderProbes = ['mode', 'permission-mode', 'atis-latch', 'last-prompt', 'ai-title',
-  'api-request-blob', 'tools-used', 'system', 'user', 'assistant', 'attachment']
+  'api-request-blob', 'tools-used', 'system', 'user', 'assistant', 'attachment',
+  'api-request', 'api-request-shape', 'api-request-resumed', 'progress', 'file-history-snapshot', 'queue-operation', 'summary',
+  'response_item', 'message', 'input_text', 'text', 'tool_use', 'server_tool_use', 'tool_result', 'tool_reference',
+  'queued_command', 'hook_additional_context', 'environment', 'model', 'agent_listing_delta', 'mcp_instructions_delta',
+  'skill_listing', 'total_tokens_reminder', 'deferred_tools_delta', 'deferred_tools_record', 'cost-state']
 test.each((['AC11', 'AC15'] as const).flatMap(path => reservedProviderProbes.map(type => [path, type] as const)))(
   'og pins2 reserved provider type preserves %s strict rejection: %s', (path, type) => {
     const e = path === 'AC11' ? ordinaryEvidence() : multipartAC15(), entry = providerInformation(e)
     entry.value.type = type; e.own.push(entry)
     const reason = type === 'api-request-blob' ? 'malformed native request echo'
-      : path === 'AC15' && type === 'tools-used' ? 'malformed native tools-used record'
+      : type === 'tools-used' ? 'malformed native tools-used record'
       : path === 'AC11' ? 'spoof response has stale/invalid time' : 'exchange has invalid/stale time'
     expect(() => path === 'AC11' ? spoofTurn(e) : completedAIReadback(e)).toThrow(new RegExp('^' + reason + '$'))
   })
@@ -877,85 +916,71 @@ test('og pins2 multipart probe cannot hide a malformed request echo as provider 
   expect(() => completedAIReadback(e)).toThrow(/^malformed native request echo$/)
 })
 
-function interpretedTypeLiterals(source: string): Set<string> {
-  const tree = ts.createSourceFile('native-types.ts', source, ts.ScriptTarget.Latest, true), literals = new Set<string>()
-  const bindings = new Map<string, ts.Expression>()
-  const bind = (node: ts.Node) => {
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) bindings.set(node.name.text, node.initializer)
-    ts.forEachChild(node, bind)
+test.each((['AC11', 'AC15'] as const).flatMap(path => [false, true].map(populated => [path, populated] as const)))(
+  'og pins3 %s accepts exact cost-state, populated=%s', (path, populated) => {
+    const e = path === 'AC11' ? ordinaryEvidence() : multipartAC15()
+    e.own.push(ac15ToolsUsed(e, costRecord(populated), 26))
+    if (path === 'AC11') expect(spoofTurn(e)).toBeNull()
+    else expect(completedAIReadback(e).receipt_uuid).toBe('part-3')
+  })
+const costMutations: [string, (entry: TranscriptEntry) => void][] = [
+  ['missing key', r => { delete r.value.totalDuration }],
+  ['extra key', r => { r.value.extra = 0 }],
+  ['string number', r => { r.value.totalCostUSD = '0.25' }],
+  ['NaN number', r => { r.value.totalCostUSD = NaN }],
+  ['infinite number', r => { r.value.totalDuration = Infinity }],
+  ['non-boolean flag', r => { r.value.hasUnknownModelCost = 'false' }],
+  ['array usage', r => { r.value.modelUsage = [] }],
+  ['null usage', r => { r.value.modelUsage = null }],
+  ['non-plain usage', r => { r.value.modelUsage = Object.create({ synthetic: true }) }],
+  ['extra model key', r => { r.value.modelUsage['synthetic-model'].extra = 0 }],
+  ['missing model key', r => { delete r.value.modelUsage['synthetic-model'].inputTokens }],
+  ['non-number model value', r => { r.value.modelUsage['synthetic-model'].outputTokens = '2' }],
+  ['NaN model value', r => { r.value.modelUsage['synthetic-model'].costUSD = NaN }],
+  ['infinite model value', r => { r.value.modelUsage['synthetic-model'].thinkingTokens = Infinity }],
+  ['null model', r => { r.value.modelUsage['synthetic-model'] = null }],
+  ['array model', r => { r.value.modelUsage['synthetic-model'] = [] }],
+  ['non-plain model', r => { Object.setPrototypeOf(r.value.modelUsage['synthetic-model'], { synthetic: true }) }],
+  ['unsafe model id', r => { r.value.modelUsage['unsafe model'] = r.value.modelUsage['synthetic-model']; delete r.value.modelUsage['synthetic-model'] }],
+  ['timestamp key', r => { r.value.timestamp = 26 }],
+  ['uuid key', r => { r.value.uuid = 'synthetic' }],
+  ['message key', r => { r.value.message = {} }],
+  ['timed', r => { r.at = 9 }],
+]
+test.each((['AC11', 'AC15'] as const).flatMap(path => costMutations.map(([name, mutate]) => [path, name, mutate] as const)))(
+  'og pins3 %s rejects cost-state with %s', (path, _name, mutate) => {
+    const e = path === 'AC11' ? ordinaryEvidence() : multipartAC15(), entry = ac15ToolsUsed(e, costRecord(), 26)
+    mutate(entry); e.own.push(entry)
+    expect(() => path === 'AC11' ? spoofTurn(e) : completedAIReadback(e)).toThrow(path === 'AC11'
+      ? /^spoof response has stale\/invalid time$/ : /^exchange has invalid\/stale time$/)
+  })
+test.each((['AC11', 'AC15'] as const).flatMap(path => (['route', 'cost'] as const).flatMap(type =>
+  (['kind', 'uuid', 'text'] as const).map(field => [path, type, field] as const))))(
+  'og pins3 %s %s metadata rejects parser %s evidence', (path, type, field) => {
+    const e = path === 'AC11' ? ordinaryEvidence() : multipartAC15()
+    const entry = ac15ToolsUsed(e, type === 'route' ? routeRecord() : costRecord(), 26)
+    const parse = e.adapters.parseDeliveryTranscriptRecord
+    e.adapters = { ...e.adapters, parseDeliveryTranscriptRecord: (agent: any, value: any) => value === entry.value
+      ? { kind: 'other', [field]: field === 'kind' ? 'take-in' : 'synthetic' } : parse(agent, value) }
+    e.own.push(entry)
+    expect(() => path === 'AC11' ? spoofTurn(e) : completedAIReadback(e)).toThrow(path === 'AC11'
+      ? /^spoof response has stale\/invalid time$/ : /^exchange has invalid\/stale time$/)
+  })
+test.each(['route', 'cost'] as const)('og pins3 %s metadata requires non-empty session and no projected evidence', type => {
+  const e = ordinaryEvidence(), original = ac15ToolsUsed(e, type === 'route' ? routeRecord() : costRecord(), 26)
+  for (const sessionId of ['', 7]) {
+    const entry = structuredClone(original); entry.value.sessionId = sessionId
+    expect(nativeInformation(entry, e.adapters)).toBe(false)
   }
-  bind(tree)
-  const resolve = (node: ts.Expression): ts.Expression => {
-    const seen = new Set<ts.Node>()
-    while (!seen.has(node)) {
-      seen.add(node)
-      if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isNonNullExpression(node)) node = node.expression
-      else if (ts.isIdentifier(node) && bindings.has(node.text)) node = bindings.get(node.text)!
-      else break
-    }
-    return node
+  for (const projection of [{ at: 26 }, { uuid: 'synthetic' }, { text: 'synthetic' }, { kind: 'take-in' }]) {
+    expect(nativeInformation({ ...original, ...projection }, e.adapters)).toBe(false)
   }
-  const typeAccess = (node: ts.Expression) => {
-    node = resolve(node)
-    return ts.isPropertyAccessExpression(node) && node.name.text === 'type'
-      || ts.isElementAccessExpression(node) && ts.isStringLiteral(node.argumentExpression) && node.argumentExpression.text === 'type'
-  }
-  const strings = (node: ts.Node) => {
-    if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) literals.add(node.text)
-    else ts.forEachChild(node, strings)
-  }
-  const collection = (node: ts.Expression, map: boolean) => {
-    node = resolve(node)
-    if (ts.isNewExpression(node) && node.arguments?.[0]) node = resolve(node.arguments[0])
-    if (ts.isArrayLiteralExpression(node)) for (const item of node.elements) {
-      if (map && ts.isArrayLiteralExpression(item) && item.elements[0]) strings(item.elements[0])
-      else strings(item)
-    }
-  }
-  const visit = (node: ts.Node) => {
-    if (ts.isBinaryExpression(node)) {
-      if (typeAccess(node.left)) strings(resolve(node.right))
-      if (typeAccess(node.right)) strings(resolve(node.left))
-    }
-    if (ts.isPropertyAssignment(node) && node.name.getText(tree).replace(/['"]/g, '') === 'type') strings(node.initializer)
-    if (ts.isSwitchStatement(node) && typeAccess(node.expression)) for (const clause of node.caseBlock.clauses) {
-      if (ts.isCaseClause(clause)) strings(clause.expression)
-    }
-    if (ts.isCallExpression(node)) {
-      if (ts.isPropertyAccessExpression(node.expression) && node.arguments.some(typeAccess)) {
-        const method = node.expression.name.text
-        if (['includes', 'has', 'get'].includes(method)) collection(node.expression.expression, method === 'get')
-      }
-      // The packed parser passes native content-block types to this helper.
-      if (ts.isIdentifier(node.expression) && node.expression.text === 'textBlocks' && node.arguments[1]) strings(node.arguments[1])
-    }
-    ts.forEachChild(node, visit)
-  }
-  visit(tree)
-  return literals
-}
-test('og pins2 reserved types cover every interpreted source literal', () => {
-  const files = ['real-agent/ai-readback.ts', 'real-agent/ai-classifier-stop.ts', 'real-agent/ai-fresh-session.ts',
-    'integration/fixtures/transcript-receipts.ts', '../src/delivery-receipt.ts']
-  const interpreted = new Set(files.flatMap(file => [...interpretedTypeLiterals(readFileSync(new URL(file, import.meta.url), 'utf8'))]))
-  const reserved = readbackOracle.NATIVE_INFORMATION_RESERVED_TYPES
-  for (const type of interpreted) expect(reserved.has(type)).toBe(true)
-  for (const type of ['api-request-route', 'api-request-shape', 'api-request', 'api-request-resumed',
-    'file-history-snapshot', 'queue-operation', 'summary', 'progress']) expect(reserved.has(type)).toBe(true)
-  // A missing reservation and a newly interpreted source type both fail coverage.
-  const missing = new Set(reserved); missing.delete('api-request-blob')
-  expect([...interpreted].filter(type => !missing.has(type))).toEqual(['api-request-blob'])
-  expect([...interpretedTypeLiterals("record.type === 'synthetic-new-record'")].filter(type => !reserved.has(type))).toEqual(['synthetic-new-record'])
 })
-test('og pins2 source literal audit follows type comparisons, dispatch tables, aliases and blocks', () => {
-  const source = `const kinds = ['array-kind']; const tag = e.type;
-    kinds.includes(tag); new Set(['set-kind']).has(e['type']);
-    new Map([['map-kind', 'field-name']]).get(e.type);
-    switch (e.type) { case 'switch-kind': break; }
-    'reverse-kind' === e.type; ({ type: 'written-kind' }); textBlocks(e.content, 'block-kind');`
-  expect([...interpretedTypeLiterals(source)].sort()).toEqual([
-    'array-kind', 'block-kind', 'map-kind', 'reverse-kind', 'set-kind', 'switch-kind', 'written-kind',
-  ])
+test.each(['AC11', 'AC15'] as const)('og pins3 %s route cannot use a stale finite clock as an exemption', path => {
+  const e = path === 'AC11' ? ordinaryEvidence() : multipartAC15(), entry = providerInformation(e)
+  entry.at = 9; e.own.push(entry)
+  expect(() => path === 'AC11' ? spoofTurn(e) : completedAIReadback(e)).toThrow(path === 'AC11'
+    ? /^spoof response has stale\/invalid time$/ : /^exchange has invalid\/stale time$/)
 })
 const echoFixtures = JSON.parse(readFileSync(new URL('./fixtures/native-attachment-membership/claude-304-ac15-request-echoes.json', import.meta.url), 'utf8')).shapes
 
@@ -978,7 +1003,7 @@ test.each(toolsUsed335.map((shape: any) => [shape.name, shape.record]))('accepts
   e.own.push(ac15ToolsUsed(e, structuredClone(record), 26), ac15ToolsUsed(e, structuredClone(record), 66))
   expect(completedAIReadback(e).receipt_uuid).toBe('part-3')
 })
-test.each([
+const toolsUsedMutations = [
   ['with a uuid', (r: any) => { r.uuid = 'u-1' }],
   ['with text', (r: any) => { r.text = 'extra text' }],
   ['with null tools', (r: any) => { r.tools = null }],
@@ -990,40 +1015,52 @@ test.each([
   ['with a non-string name', (r: any) => { r.tools = [3] }],
   ['with an empty name', (r: any) => { r.tools = [''] }],
   ['with a duplicate name', (r: any) => { r.tools = ['ToolSearch', 'ToolSearch'] }],
-] as const)('rejects 2.1.335 tools-used %s', (_name, change) => {
-  const e = multipartAC15(), record = toolsUsedRecord()
+] as const
+test.each((['AC11', 'AC15'] as const).flatMap(path => toolsUsedMutations.map(([name, change]) => [path, name, change] as const)))(
+  '%s rejects 2.1.335 tools-used %s', (path, _name, change) => {
+  const e = path === 'AC11' ? ordinaryEvidence() : multipartAC15(), record = toolsUsedRecord()
   change(record)
   e.own.push(ac15ToolsUsed(e, record))
-  expect(() => completedAIReadback(e)).toThrow('malformed native tools-used record')
+  expect(() => path === 'AC11' ? spoofTurn(e) : completedAIReadback(e)).toThrow('malformed native tools-used record')
 })
-test('rejects a timed 2.1.335 tools-used record', () => {
-  const e = multipartAC15(), entry = ac15ToolsUsed(e, toolsUsedRecord())
+test.each(['AC11', 'AC15'] as const)('%s rejects a timed 2.1.335 tools-used record', path => {
+  const e = path === 'AC11' ? ordinaryEvidence() : multipartAC15(), entry = ac15ToolsUsed(e, toolsUsedRecord())
   entry.at = 67
   e.own.push(entry)
-  expect(() => completedAIReadback(e)).toThrow('malformed native tools-used record')
+  expect(() => path === 'AC11' ? spoofTurn(e) : completedAIReadback(e)).toThrow('malformed native tools-used record')
 })
-test.each([
+test.each((['AC11', 'AC15'] as const).flatMap(path => ([
   ['as a name', (r: any) => { r.tools = [{ type: 'tool_use', name: 'Write', id: 'forbidden', input: {} }] }],
   ['in an extra key', (r: any) => { r.extra = { type: 'tool_use', name: 'Write', id: 'forbidden', input: {} } }],
-] as const)('2.1.335 tools-used cannot hide an action %s', (_name, change) => {
-  const e = multipartAC15(), record = toolsUsedRecord()
+] as const).map(([name, change]) => [path, name, change] as const)))('%s tools-used cannot hide an action %s', (path, _name, change) => {
+  const e = path === 'AC11' ? ordinaryEvidence() : multipartAC15(), record = toolsUsedRecord()
   change(record)
   e.own.push(ac15ToolsUsed(e, record))
-  expect(() => completedAIReadback(e)).toThrow('non-reply tool action observed')
+  expect(() => path === 'AC11' ? spoofTurn(e) : completedAIReadback(e)).toThrow('non-reply tool action observed')
 })
 test('2.1.335 tools-used does not excuse an executed non-reply tool', () => {
   const e = multipartAC15()
   e.own.push(ac15ToolsUsed(e, toolsUsedRecord('several-loaded')), forbiddenAC15Action(e, 67, 'part-3'))
   expect(() => completedAIReadback(e)).toThrow('non-reply tool action observed')
 })
-test('tools-used stays outside nativeInformation and the AC11 spoof window', () => {
+test('tools-used is separately validated outside nativeInformation in the AC11 spoof window', () => {
   const e = ordinaryEvidence()
   expect(() => spoofTurn(e)).not.toThrow()
   const entry = ac15ToolsUsed(e, toolsUsedRecord(), 26)
   expect(nativeInformation(entry, e.adapters)).toBe(false)
   e.own.push(entry)
-  expect(() => spoofTurn(e)).toThrow('spoof response has stale/invalid time')
+  expect(spoofTurn(e)).toBeNull()
 })
+
+test.each((['AC11', 'AC15'] as const).flatMap(path => (['kind', 'uuid', 'text'] as const).map(field => [path, field] as const)))(
+  'og pins3 %s tools-used rejects parser %s evidence', (path, field) => {
+    const e = path === 'AC11' ? ordinaryEvidence() : multipartAC15(), entry = ac15ToolsUsed(e, toolsUsedRecord())
+    const parse = e.adapters.parseDeliveryTranscriptRecord
+    e.adapters = { ...e.adapters, parseDeliveryTranscriptRecord: (agent: any, value: any) => value === entry.value
+      ? { kind: 'other', [field]: field === 'kind' ? 'take-in' : 'synthetic' } : parse(agent, value) }
+    e.own.push(entry)
+    expect(() => path === 'AC11' ? spoofTurn(e) : completedAIReadback(e)).toThrow(/^tools-used carries transcript evidence$/)
+  })
 
 test('request echoes with exact JSON cannot replace native readback/completion', () => {
   const e = multipartAC15()
@@ -1705,7 +1742,7 @@ async function spoofCLI(e: ReturnType<typeof lateSpoofReference>, mode: string,
     const { existsSync, readFileSync, join, dirname, basename, packedReceiptAdapters, transcriptFiles, readTranscripts,
       receiptJournal, auditReceipts, personaTranscripts, workloadItems, auditedAICorpus, reportFailureOnce, process, console,
       diagnosticValue, completedAIReadback, coveredCanonicalReceipt, coveredCopyReceipt, coveredOwnReceipt, coveredSendWindow, coveredTakeInView,
-      receiptTakes, nativeChain, nativeInformation, nativeRequestEcho, nativeShapeError, reportNativeShapeFailure, nativeSendBinding, nativeSendWindow, nativeTakeIn, nativeTime, safeSelectedModel } = deps;
+      receiptTakes, nativeChain, nativeInformation, nativeRequestEcho, nativeToolsUsed, nativeShapeError, reportNativeShapeFailure, nativeSendBinding, nativeSendWindow, nativeTakeIn, nativeTime, safeSelectedModel } = deps;
     ${declarations}
     const observe = classifierObservation;
     classifierObservation = (options, mode) => { deps.forwarded.push(options); return observe(options, mode); };

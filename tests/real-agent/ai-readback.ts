@@ -103,19 +103,8 @@ export function nativeTakeIn(entry: TranscriptEntry, adapters: ReceiptAdapters):
 }
 
 // Native session metadata has no temporal or ancestry identity. Keep the five
-// exact three-field shapes and the separate four-key provider shape below.
+// exact three-field shapes and the exact route/cost pins below.
 // api-request-blob has its own strict request-echo validator, not a blanket exclusion.
-/** Reserved by the AI oracles, transcript adapter and packed receipt parser.
- * The source-literal audit keeps new interpreted types out of the fallback.
- */
-export const NATIVE_INFORMATION_RESERVED_TYPES: ReadonlySet<string> = new Set([
-  'mode', 'permission-mode', 'atis-latch', 'last-prompt', 'ai-title',
-  'api-request', 'api-request-blob', 'api-request-route', 'api-request-shape', 'api-request-resumed', 'tools-used',
-  'user', 'assistant', 'attachment', 'system', 'progress', 'file-history-snapshot', 'queue-operation', 'summary',
-  'response_item', 'message', 'input_text', 'text', 'tool_use', 'server_tool_use', 'tool_result', 'tool_reference',
-  'queued_command', 'hook_additional_context', 'environment', 'model', 'agent_listing_delta', 'mcp_instructions_delta',
-  'skill_listing', 'total_tokens_reminder', 'deferred_tools_delta', 'deferred_tools_record',
-])
 export function nativeInformation(entry: TranscriptEntry, adapters: ReceiptAdapters): boolean {
   const value = entry.value, field = new Map([
     ['mode', 'mode'], ['permission-mode', 'permissionMode'], ['atis-latch', 'atis'],
@@ -123,15 +112,21 @@ export function nativeInformation(entry: TranscriptEntry, adapters: ReceiptAdapt
   ]).get(value.type)
   const known = field && typeof value.sessionId === 'string' && typeof value[field] === 'string'
     && Object.keys(value).length === 3 && Object.keys(value).every(k => k === 'type' || k === 'sessionId' || k === field)
-  // Type literal is unpinned: the retained keys/types-only evidence withholds it.
-  // See .scratch/c9-resume/de-rw/sched-c01d72b3d-final-dry/real-agent-failures.jsonl
-  // and jobs/sel-3/run.log there (brief-tw-og-pins2.md).
-  const keys = ['type', 'sessionId', 'provider', 'credential']
-  const provider = Object.keys(value).length === 4 && Object.keys(value).every(k => keys.includes(k))
-    && keys.every(k => typeof value[k] === 'string' && value[k].length > 0)
-    && /^[a-z][a-z0-9-]{0,63}$/.test(value.type)
-    && !NATIVE_INFORMATION_RESERVED_TYPES.has(value.type)
-  if (!Number.isNaN(entry.at) || !(known || provider)) return false
+  const route = value.type === 'api-request-route' && exactKeys(value, ['type', 'sessionId', 'provider', 'credential'])
+    && ['sessionId', 'provider', 'credential'].every(k => typeof value[k] === 'string' && value[k].length > 0)
+  // Host keys/types from 2.1.323–2.1.332 (674 records); 2.1.340 lengths are consistent.
+  // Pin the listed 12-key schema; a differing native shape retains deep diagnostics.
+  const numbers = ['startTime', 'totalCostUSD', 'totalAPIDuration', 'totalAPIDurationWithoutRetries',
+    'totalToolDuration', 'totalDuration', 'totalLinesAdded', 'totalLinesRemoved']
+  const usage = ['inputTokens', 'outputTokens', 'cacheReadInputTokens', 'cacheCreationInputTokens',
+    'cacheCreationEphemeral1hInputTokens', 'cacheCreationEphemeral5mInputTokens', 'thinkingTokens', 'webSearchRequests', 'costUSD']
+  const cost = value.type === 'cost-state'
+    && exactKeys(value, ['type', 'sessionId', ...numbers, 'hasUnknownModelCost', 'modelUsage'])
+    && typeof value.sessionId === 'string' && value.sessionId.length > 0
+    && numbers.every(k => Number.isFinite(value[k])) && typeof value.hasUnknownModelCost === 'boolean'
+    && plainObject(value.modelUsage) && Object.entries(value.modelUsage).every(([model, stats]: [string, any]) =>
+      safeSelectedModel(model) && plainObject(stats) && exactKeys(stats, usage) && usage.every(k => Number.isFinite(stats[k])))
+  if (!Number.isNaN(entry.at) || !(known || route || cost)) return false
   const parsed = adapters.parseDeliveryTranscriptRecord('claude', value)
   return parsed.kind === 'other' && parsed.uuid === undefined && parsed.text === undefined
     && entry.kind === 'other' && entry.uuid === undefined && entry.text === undefined
@@ -219,6 +214,8 @@ function assertAC15EmbeddedActions(value: any): void {
 
 const object = (value: any): boolean => value !== null && typeof value === 'object' && !Array.isArray(value)
 const onlyKeys = (value: any, keys: string[]): boolean => object(value) && Object.keys(value).every(k => keys.includes(k))
+const exactKeys = (value: any, keys: string[]): boolean => onlyKeys(value, keys) && Object.keys(value).length === keys.length
+const plainObject = (value: any): boolean => object(value) && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)
 
 // Native 2.1.304 appendRequestReplayRecords writes hash-keyed copies of outgoing
 // request messages, not new assistant actions. Accept only understood shapes;
@@ -275,7 +272,7 @@ function ac15RequestEcho(entry: TranscriptEntry, adapters: ReceiptAdapters): boo
 // Its names are loaded definitions, like ToolSearch tool_reference blocks, not
 // executions; actual tool_use blocks stay checked on assistant records. Scan
 // embedded actions first, then accept only that exact untimed shape.
-function ac15ToolsUsed(entry: TranscriptEntry, adapters: ReceiptAdapters): boolean {
+export function nativeToolsUsed(entry: TranscriptEntry, adapters: ReceiptAdapters): boolean {
   const value = entry.value
   if (value.type !== 'tools-used') return false
   assertAC15EmbeddedActions(value)
@@ -437,7 +434,7 @@ function assertAC15Exchange(parts: string[], acceptedAt: number, seq: number, jo
         || e.value?.type === 'system' && e.value.refusedUserMessageUuid === copy.uuid))) {
         if (nativeInformation(e, adapters)) continue
         if (ac15RequestEcho(e, adapters)) continue
-        if (ac15ToolsUsed(e, adapters)) continue
+        if (nativeToolsUsed(e, adapters)) continue
         check(!(e.value.type === 'system' && /(?:refusal|fallback|api_error|api_retry)/.test(e.value.subtype ?? '')),
           'exchange has refusal/API failure')
         checkNativeRecord(nativeTime(session, e, copy, adapters), 'exchange has invalid/stale time', e)

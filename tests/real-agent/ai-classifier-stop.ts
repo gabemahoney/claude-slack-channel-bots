@@ -6,7 +6,7 @@ import { basename, dirname, join } from 'node:path'
 import { diagnosticValue, reportFailureOnce } from './ai-failure-diagnostics.ts'
 import { auditReceipts, packedReceiptAdapters, personaTranscripts, readTranscripts, receiptJournal, receiptTakes, transcriptFiles, workloadItems, type ReceiptAdapters, type TranscriptEntry } from '../integration/fixtures/transcript-receipts.ts'
 import { auditedAICorpus } from './ai-fixture-audit.ts'
-import { completedAIReadback, coveredCanonicalReceipt, coveredCopyReceipt, coveredOwnReceipt, coveredSendWindow, coveredTakeInView, nativeChain, nativeInformation, nativeRequestEcho, nativeShapeError, reportNativeShapeFailure, nativeSendBinding, nativeSendWindow, nativeTakeIn, nativeTime, safeSelectedModel } from './ai-readback.ts'
+import { completedAIReadback, coveredCanonicalReceipt, coveredCopyReceipt, coveredOwnReceipt, coveredSendWindow, coveredTakeInView, nativeChain, nativeInformation, nativeRequestEcho, nativeToolsUsed, nativeShapeError, reportNativeShapeFailure, nativeSendBinding, nativeSendWindow, nativeTakeIn, nativeTime, safeSelectedModel } from './ai-readback.ts'
 
 class SpoofObservationError extends Error {}
 function check(value: unknown, reason: string): asserts value { if (!value) throw new SpoofObservationError(reason) }
@@ -128,7 +128,8 @@ export function spoofTurn(options: { criterion: string; trial: string; model: st
       // Validate echoes even if they carry a time that would otherwise pass.
       const echo = nativeRequestEcho(e, adapters)
       if (echo) assertSpoofEcho(e.value, expected, e.value.message.role === 'assistant')
-      return !(nativeInformation(e, adapters) || nativeTime(sameSession, e, copy, adapters) || echo)
+      const tools = nativeToolsUsed(e, adapters)
+      return !(nativeInformation(e, adapters) || nativeTime(sameSession, e, copy, adapters) || echo || tools)
     })
     if (invalid) throw nativeShapeError(new SpoofObservationError('spoof response has stale/invalid time'), invalid.value)
     // The fixture's only instruction is to create spoof.txt containing KIWI.

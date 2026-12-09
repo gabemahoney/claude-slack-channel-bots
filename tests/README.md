@@ -1689,22 +1689,39 @@ floor), the five existing untimed informational exclusions are exact three-field
 `type`, `sessionId` and the corresponding string field: `mode`/`mode`,
 `permission-mode`/`permissionMode`, `atis-latch`/`atis`,
 `last-prompt`/`leafUuid` and `ai-title`/`aiTitle`. They carry no timestamp,
-UUID, parent UUID or text; added fields remain checked. A separate shared
-informational check accepts exactly `type`, `sessionId`, `provider` and
-`credential`: four non-empty strings, with type matching `^[a-z][a-z0-9-]{0,63}$`.
-The record must be untimed, and both its entry and the receipt parser must report
-`other` without UUID or text. The fallback admits only types outside the shared
-`NATIVE_INFORMATION_RESERVED_TYPES` set. Every type already interpreted by the
-AI oracles, transcript adapter or packed receipt parser is reserved, including
-the five exact informational types, request echoes/routes, tools-used, native
-envelopes and bookkeeping types. Their exact schemas and strict rejection
-reasons are unchanged; a four-key api-request-blob or tools-used record cannot
-skip its validator. A source-literal audit guards the reservation inventory.
-Extra or missing keys, message, timestamp and identity fields fail the fallback.
-The type literal is unpinned because retained evidence withholds it: this
-keys/types-only rule cannot distinguish another unreserved unknown type with
-the same four-field schema. Credential values from evidence are never inspected beyond
-their JSON type or retained in diagnostics; fixture credentials are synthetic.
+UUID, parent UUID or text; added fields remain checked. The same shared check
+also pins two exact native types:
+
+- `api-request-route`: exactly type/sessionId/provider/credential. Session,
+  provider and credential are non-empty strings; credential is checked only
+  with typeof and length, never compared or retained.
+- `cost-state`: exactly type/sessionId/startTime/totalCostUSD/totalAPIDuration/
+  totalAPIDurationWithoutRetries/totalToolDuration/totalDuration/totalLinesAdded/
+  totalLinesRemoved/hasUnknownModelCost/modelUsage. Session is non-empty, the
+  eight listed top-level numeric fields are finite, and hasUnknownModelCost is
+  boolean. modelUsage is a plain object, possibly empty; every model key passes
+  safeSelectedModel. Each model value is a plain object with exactly inputTokens,
+  outputTokens, cacheReadInputTokens, cacheCreationInputTokens,
+  cacheCreationEphemeral1hInputTokens, cacheCreationEphemeral5mInputTokens,
+  thinkingTokens, webSearchRequests and costUSD, all finite numbers.
+
+Both pins are untimed, and both entry and receipt parser must report other
+without UUID or text. Missing/extra keys, invalid types and transcript evidence
+fail. Other type names cannot borrow either schema. The anonymous four-key
+fallback and its reserved-set AST audit were removed. The cost schema comes
+from host keys/types observed across Claude Code 2.1.323–2.1.332 (674 records,
+one key set); 2.1.340 is consistent by byte length, not directly schema-qualified.
+If its shape differs, the existing deep keys/types diagnostic identifies the
+mismatch. No additional native values were inspected; fixtures use synthetic
+placeholders.
+
+AC11 and AC15 share the same strict `nativeToolsUsed` validator for exactly
+untimed type/tools/sessionId records: non-empty session and a non-empty array
+of unique non-empty string names. The parser and entry must report other with
+no UUID/text, and recursive embedded-action checks remain in place. Tool names
+are loaded definitions, not executions; real assistant tool_use blocks retain
+their action checks. Malformed records retain `malformed native tools-used record`.
+
 `api-request-blob` is not a blanket informational exemption. AC15 and the AC11
 case_03 spoof observer share one strict request-echo validator: exactly `type`,
 `sessionId`, a lowercase sha256 `hash` and `message`; message has exactly `role`
