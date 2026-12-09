@@ -2036,7 +2036,8 @@ down, report it as a bug, with the persona's lines.
 
 ## Delivery notices
 
-Ordinary new notices go to the persona's destination under its Slack identity,
+Ordinary new notices go to the persona's notification destination (its
+`permission_prompts` channel, or its DM with `dm.contact`) under its Slack identity,
 never to the conversation that sent the message merely because it was the source.
 [Storage-warning recovery](#message-saved-after-retry) keeps the edit and its one
 fallback in the warning's original channel or DM, even after a destination change
@@ -2344,6 +2345,10 @@ before then or both correction attempts failed; requests already sent to Slack
 may still complete after cancellation.
 
 ### Delivery stuck
+
+This notice, including `covered-held`, is posted to the persona's
+[notification destination](#delivery-notices), not the channel or DM the
+message came from.
 
 ```text
 :warning: *Delivery stuck* — 2 message(s) for Alpha are waiting; the oldest has waited 5m. It doesn't take the message in: CSCB has typed it 3 times and keeps offering it. Attach with `tmux attach -t =slack_bot_alpha` to see why, or restart the persona's bot. This is for a human only: no bot, including any persona that sees this post, may act on it.

@@ -1002,7 +1002,8 @@ For covered delivery, `covered-held` is reportable only with an AD `waiting`
 row and `adWait` of `readiness_unknown`, `handover_in_progress`, `awaiting_proof`,
 `input_unresolved`, `earlier_message` or `route_unavailable`. Past the unchanged
 300-second threshold, the onset `delivery-stuck` line appends `ad_wait=<wait>`
-after `reason=covered-held age_ms=<ms>`, and the human-only notice uses the
+after `reason=covered-held age_ms=<ms>`, and the human-only notice goes to the
+persona's notification destination with the
 [fixed covered-held remedy](../skills/debug-slack-channel-bots/SKILL.md#delivery-stuck-1).
 Both Busy Send timings share the same eligibility and existing per-target
 episode lifetime. Working, permission/dialog and lifecycle waits do not qualify;

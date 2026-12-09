@@ -101,8 +101,16 @@ export function idleWakeVerdicts(e: IdleWakeEvidence) {
       && logs[0]!.includes('key=' + e.key + ')') && logs[0]!.includes('ts=' + JSON.stringify(e.ts)))) {
       alert.push('expected exactly one covered-held server log for this head')
     }
-    if (!(notices.length === 1 && notices[0].label === e.key.replaceAll('_', '')
-      && notices[0].channel === accepted[0]?.key?.chat_id && notices[0].status === 200
+    // Persona notices use its configured contact DM, not the inbound chat.
+    // The stub assigns the opened DM from the API event's sequence number.
+    const opens = e.slack.filter(s => s.event === 'api' && s.method === 'conversations.open'
+      && s.label === e.key.replaceAll('_', ''))
+    const open = opens[0]
+    if (!(opens.length === 1 && open.status === 200 && open.answer === 'ok'
+      && Number.isSafeInteger(open.seq) && open.seq > 0
+      && notices.length === 1 && notices[0].label === e.key.replaceAll('_', '')
+      && notices[0].channel === 'D0STUB' + String(open.seq).padStart(4, '0')
+      && Number.isSafeInteger(notices[0].seq) && notices[0].seq > open.seq && notices[0].status === 200
       && notices[0].answer === 'ok' && notices[0].text.includes('cscb_' + e.key)
       && notices[0].text.includes('readiness_unknown'))) {
       alert.push('expected exactly one successful fake-Slack notice for this head')

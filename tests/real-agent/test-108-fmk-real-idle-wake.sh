@@ -48,6 +48,13 @@ OVERRIDES_LINE="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" buildTestTimerOverride
 OVERRIDES_STEM="$(overrides_stem "${OVERRIDES_LINE}")"
 printf 'recorded: idle wake effective delivery_stuck_after_ms=%s\n' "${IDLE_STUCK_MS}"
 real_write_config "$(jq -cn --argjson timers "${IDLE_TIMER_BLOCK}" '{test_timer_overrides:$timers}')"
+# Persona notices resolve the configured contact DM, independently of the
+# inbound DM used by real_dm. Assert the intent from this leg's written config.
+jq -e --arg name "${REAL_NAME}" --arg contact "${REAL_USER}" '
+    [.personas[] | select(.name == $name)] as $own |
+    ($own | length) == 1 and $own[0].permission_prompts == "dm" and
+    $own[0].dm.enabled == true and $own[0].dm.contact == $contact
+' "${SLACK_STATE_DIR}/config.json" > /dev/null || fail 'idle wake precondition=persona-contact-DM-destination'
 
 # The scenario library has installed AD, but no bot has launched. The random
 # launch-token subdirectory is unknowable until spawn; seed only launch, as Q2

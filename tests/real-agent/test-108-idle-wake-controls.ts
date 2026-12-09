@@ -78,13 +78,23 @@ for (const timing of ['next_step', 'after_turn']) {
   held.message = { result_final: 0 }; held.journal.pop()
   Object.assign(held.lookup.result, { class: 'held', final: false, reason: 'readiness_unknown', wait: { reason: 'readiness_unknown' } })
   held.server = `[stamp] [slack] delivery-stuck: persona="${key}" (key=${key}) ts="${ts}" reason=covered-held age_ms=4000\n`
-  held.slack = [{ event: 'api', method: 'chat.postMessage', label: key, channel: 'D0IDLEWAKE',
-    status: 200, answer: 'ok', text: '*Delivery stuck* cscb_idlewake readiness_unknown' }]
+  const openSeq = 37
+  held.slack = [{ event: 'api', method: 'conversations.open', label: key, seq: openSeq, status: 200, answer: 'ok' },
+    { event: 'api', method: 'chat.postMessage', label: key, seq: openSeq + 1,
+      channel: 'D0STUB' + String(openSeq).padStart(4, '0'),
+      status: 200, answer: 'ok', text: '*Delivery stuck* cscb_idlewake readiness_unknown' }]
   const verdict = idleWakeVerdicts(held)
   assert.equal(verdict.wake, 'FAIL'); assert.equal(verdict.alert, 'PASS'); checks++
+  for (const channel of ['D0IDLEWAKE', 'D0STUB' + String(openSeq + 1).padStart(4, '0')]) {
+    const e = structuredClone(held); e.slack[1].channel = channel
+    const wrongDestination = idleWakeVerdicts(e)
+    assert.equal(wrongDestination.alert, 'FAIL')
+    assert.deepEqual(wrongDestination.alertFailures, ['expected exactly one successful fake-Slack notice for this head'])
+    checks++
+  }
   for (const mutate of [
     (e: IdleWakeEvidence) => { e.server += e.server },
-    (e: IdleWakeEvidence) => { e.slack.push(e.slack[0]) },
+    (e: IdleWakeEvidence) => { e.slack.push(e.slack[1]) },
     (e: IdleWakeEvidence) => { e.server = '' },
     (e: IdleWakeEvidence) => { e.slack = [] },
     (e: IdleWakeEvidence) => { e.row = { ...e.row, state: 'working' } },
@@ -231,7 +241,13 @@ trap '[[ -z "\${OBSERVER_PID:-}" ]] || kill "$OBSERVER_PID" 2>/dev/null || true'
 
 // Optional read-only replay of retained baselines, including the four early
 // failures. No debug/TUI text is parsed and no captured native state is opened.
-for (const directory of process.argv.slice(2)) {
+const replayArgs = process.argv.slice(2)
+for (let index = 0; index < replayArgs.length; index++) {
+  // Only the approved notice-destination repair may change a saved verdict.
+  // Ordinary positional directories still require unchanged wake/alert results.
+  const repairAlerts = replayArgs[index] === '--repair-alerts'
+  const directory = replayArgs[repairAlerts ? ++index : index]!
+  assert(directory && !directory.startsWith('--'), 'missing replay directory')
   const paths = [...new Bun.Glob('sel-*/out/cscb-real-evidence/*/*/idle-baseline.json').scanSync({ cwd: directory })]
   assert.equal(paths.length, 24)
   for (const path of paths) {
@@ -240,12 +256,24 @@ for (const directory of process.argv.slice(2)) {
   }
   const evidencePaths = [...new Bun.Glob('sel-*/out/cscb-real-evidence/*/*/idle-evidence.json').scanSync({ cwd: directory })]
   assert(evidencePaths.length > 0)
-  let pristine = 0, setgid = 0, mutations = 0
+  if (repairAlerts) assert.equal(evidencePaths.length, 24)
+  let pristine = 0, setgid = 0, mutations = 0, unchanged = 0, repairedAlerts = 0
   for (const path of evidencePaths) {
     const evidence = JSON.parse(readFileSync(join(directory, path), 'utf8')) as IdleWakeEvidence
     const saved = JSON.parse(readFileSync(join(directory, path.replace('idle-evidence.json', 'idle-verdict.json')), 'utf8'))
     const result = idleWakeVerdicts(evidence)
-    assert.deepEqual({ wake: result.wake, alert: result.alert }, { wake: saved.wake, alert: saved.alert })
+    assert.equal(result.wake, saved.wake)
+    assert.deepEqual(result.wakeFailures, saved.wakeFailures)
+    if (repairAlerts && evidence.directory === 'setgid') {
+      assert.equal(saved.alert, 'FAIL')
+      assert.deepEqual(saved.alertFailures, ['expected exactly one successful fake-Slack notice for this head'])
+      assert.equal(result.alert, 'PASS'); assert.deepEqual(result.alertFailures, [])
+      assert.deepEqual({ ...result, alert: saved.alert, alertFailures: saved.alertFailures }, saved)
+      repairedAlerts++
+    } else {
+      assert.deepEqual({ wake: result.wake, alert: result.alert }, { wake: saved.wake, alert: saved.alert })
+      unchanged++
+    }
     if (evidence.directory === 'pristine') {
       assert.equal(result.wake, 'PASS'); pristine++
       const submitted = evidence.journal.find(r => r.kind === 'submitted')
@@ -257,11 +285,14 @@ for (const directory of process.argv.slice(2)) {
       }
     } else {
       assert.equal(evidence.directory, 'setgid')
-      assert.equal(result.wake, 'FAIL'); assert.equal(result.alert, 'FAIL'); setgid++
+      assert.equal(result.wake, 'FAIL'); assert.equal(result.alert, repairAlerts ? 'PASS' : 'FAIL'); setgid++
     }
     checks++
   }
+  if (repairAlerts) { assert.equal(pristine, 12); assert.equal(setgid, 12) }
   console.log('recorded: idle wake offline replay ' + JSON.stringify({ records: evidencePaths.length,
-    unchanged: evidencePaths.length, pristinePass: pristine, setgidWakeAndAlertFail: setgid, rejectedMutations: mutations }))
+    unchanged, repairedAlerts, pristinePass: pristine, setgidWakeFail: setgid,
+    setgidAlertPass: repairAlerts ? setgid : 0, setgidAlertFail: repairAlerts ? 0 : setgid,
+    rejectedMutations: mutations }))
 }
 console.log(`PASS: idle wake recorded-evidence controls (${checks})`)
