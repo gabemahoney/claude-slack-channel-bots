@@ -2477,11 +2477,16 @@ function skipIfNotUp(d: RestartDeps, key: string): boolean {
 // cancelAllRestartTimers
 // ---------------------------------------------------------------------------
 
+/** Shared diagnostic for a canceled pending restart timer. */
+export function cancelledRestartTimerLine(key: string): string {
+  return `[slack] Cancelled restart timer for persona=${key}`
+}
+
 /** Cancel every pending restart timer, with every clean-exit check, so none fires early. */
 export function cancelAllRestartTimers(): void {
   for (const [key, timer] of pendingRestartTimers) {
     restartTimerClock.clearTimeout(timer)
-    console.error(`[slack] Cancelled restart timer for persona=${key}`)
+    console.error(cancelledRestartTimerLine(key))
   }
   pendingRestartTimers.clear()
   for (const check of cleanExitCheckTimers.values()) restartTimerClock.clearTimeout(check)
@@ -2502,16 +2507,17 @@ export function cancelAllRestartTimers(): void {
  * `lastCleanExitRelaunchAt`), timer pending or not, so a persona torn down
  * and brought up again starts fresh. Records no success or failure and
  * posts nothing; logs the cancelled-timer line only when a timer was
- * pending. Returns whether one was.
+ * pending. Returns whether one was. On session connection, the clean-exit
+ * loop-guard history is retained; teardown retains its original reset behavior.
  */
-export function cancelRestartTimer(key: string): boolean {
+export function cancelRestartTimer(key: string, options?: { reason: 'session-connected' }): boolean {
   clearCleanExitCheck(key)
-  lastCleanExitRelaunchAt.delete(key)
+  if (options?.reason !== 'session-connected') lastCleanExitRelaunchAt.delete(key)
   const timer = pendingRestartTimers.get(key)
   if (timer === undefined) return false
   restartTimerClock.clearTimeout(timer)
   pendingRestartTimers.delete(key)
-  console.error(`[slack] Cancelled restart timer for persona=${key}`)
+  console.error(cancelledRestartTimerLine(key))
   return true
 }
 

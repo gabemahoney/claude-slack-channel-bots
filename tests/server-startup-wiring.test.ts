@@ -9,11 +9,14 @@ import { makeNotifierHarness } from './test-helpers/persona-notifier.ts'
 import { personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
 
 
-import { afterEach, describe, expect, spyOn, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { Server } from '@modelcontextprotocol/sdk/server/index.js'
+import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
+import * as initializationRegistry from '../src/registry.ts'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join, relative } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import ts from 'typescript'
 import type * as AdSettingsModule from '../src/ad-settings.ts'
 import { AD_SETTINGS_RELATIVE_PATH } from '../src/ad-settings.ts'
@@ -104,7 +107,7 @@ import type * as RetiredKeysModule from '../src/retired-keys.ts'
 import type { OldLifeHoldSet } from '../src/retired-keys.ts'
 import { RETIRED_KEYS_FILE_NAME } from '../src/retired-keys.ts'
 import type * as ServerModule from '../src/server.ts'
-import { createInputHoldLoader, type RestartDisconnectedPersonaDeps, type TmuxUnavailableRetryDeps } from '../src/server.ts'
+import { _buildHandleInitialized, createInputHoldLoader, type HandleInitializedDeps, type RestartDisconnectedPersonaDeps, type TmuxUnavailableRetryDeps } from '../src/server.ts'
 import type * as SessionManagerModule from '../src/session-manager.ts'
 import type { LatchRecheckInput, OldLifeHoldEndRetryDeps, OldLifeWaitBindings, PendingRowRuleDepsInput, PendingRowRuleInstall } from '../src/session-manager.ts'
 import type { ShutdownDeadlineDeps } from '../src/shutdown-deadline.ts'
@@ -5117,6 +5120,32 @@ describe('main() builds one old-life hold set, installs it for the session manag
 // and tests/old-life-wait.test.ts; pinned here: the bindings.
 // ---------------------------------------------------------------------------
 
+/** Production's factory call, excluding the exported factory declaration. */
+function initializedBinding(): Map<string, string> {
+  const at = SERVER_CODE.search(/\bconst\s+handleInitialized\s*=\s*_buildHandleInitialized\s*\(/)
+  expect(at).toBeGreaterThan(-1)
+  return objectProperties(callArguments(SERVER_CODE, SERVER_CODE.indexOf('_buildHandleInitialized', at)))
+}
+
+function admissionAdapterArgs(): string[] {
+  const adapter = initializedBinding().get('decideSessionAdmission')!
+  expect(adapter).toMatch(/^\(rootsPath, personas\) => decideSessionAdmission\(/)
+  const args = splitTopLevel(callArguments(adapter, adapter.indexOf('=>') + 2))
+  expect(adapter).toBe(`(rootsPath, personas) => decideSessionAdmission(${args.join(', ')})`)
+  return args
+}
+
+/** The actual returned handler, rather than the factory's dependency/type declarations. */
+function initializedHandlerCode(): string {
+  const tree = ts.createSourceFile('server.ts', SERVER_CODE, ts.ScriptTarget.Latest, true)
+  const factory = tree.statements.find((node): node is ts.FunctionDeclaration =>
+    ts.isFunctionDeclaration(node) && node.name?.text === '_buildHandleInitialized')
+  expect(factory?.body).toBeDefined()
+  const result = factory!.body!.statements.find(ts.isReturnStatement)?.expression
+  expect(result && ts.isArrowFunction(result) && ts.isBlock(result.body)).toBe(true)
+  return (result as ts.ArrowFunction).body.getText(tree)
+}
+
 describe('main() binds what a hold refuses: the held-directory query into the MCP admission, the old-life hook into the restart work, and the end-retry observer over the retry controller\'s run-now entry on the one hold set', () => {
   // Tied to src by type: renaming any of these fails the typecheck.
   const HELD_QUERY: keyof typeof SessionManagerModule = 'oldLifeHeldDirectory'
@@ -5140,7 +5169,10 @@ describe('main() binds what a hold refuses: the held-directory query into the MC
   }
 
   test('handleInitialized gives decideSessionAdmission the session manager\'s held-directory query, by its bare name (the hold set read at call time), beside isPersonaUp; the options are exactly these four, and server.ts names the query nowhere else', () => {
-    const props = objectProperties(onlyCallArgs('decideSessionAdmission')[2]!)
+    const args = admissionAdapterArgs()
+    expect(args.slice(0, 2)).toEqual(['rootsPath', 'personas'])
+    expect(args).toHaveLength(3)
+    const props = objectProperties(args[2]!)
     expect([...props.keys()].sort()).toEqual(['describeNotUp', ADMISSION_HELD, 'isPersonaUp', 'log'].sort())
     expect(props.get(ADMISSION_HELD)).toBe(HELD_QUERY)
     expect(props.get('isPersonaUp')).toBe('isPersonaUp')
@@ -5150,7 +5182,14 @@ describe('main() binds what a hold refuses: the held-directory query into the MC
     expect(named).toHaveLength(4)
     expect(withinCall(named, onlyCallOf('createReplyReminders'))).toBe(1)
     expect(withinCall(named, onlyCallOf('createDeliveryReporting'))).toBe(1)
-    expect(withinCall(named, onlyCallOf('decideSessionAdmission'))).toBe(1)
+    const admission = indicesOf(/(?<![\w.$])decideSessionAdmission\s*\(/g, SERVER_CODE)
+    expect(admission).toHaveLength(1)
+    expect(withinCall(named, admission[0]!)).toBe(1)
+    // The factory delegates once, without bypassing the admission adapter.
+    const handler = initializedHandlerCode()
+    expect(indicesOf(/\bdeps\.decideSessionAdmission\s*\(/g, handler)).toHaveLength(1)
+    expect(handler).toContain('deps.decideSessionAdmission(rootsPath, deps.getPersonas())')
+    expect(handler).not.toMatch(/\b(?:oldLifeHeldDirectory|matchPersonaByRootsPath|getClient|agentDirector)\s*\(/)
   })
 
   test('the restart work\'s old-life hook runs the session manager\'s hold step over the live applied persona for the key it is given, with a site of its own, and answers false for a key that is not applied; the step is named nowhere else', () => {
@@ -5284,23 +5323,42 @@ describe('server.ts refuses service to a persona that is not up', () => {
   })
 
   test('handleInitialized decides admission over the roots path and the loaded personas, with the controller\'s not-up description, and no longer matches personas itself', () => {
-    const [start, end] = asyncFunctionBody('handleInitialized')
-    const at = onlyCallOf('decideSessionAdmission')
-    expect(at > start && at < end).toBe(true)
+    const code = initializedHandlerCode()
+    const binding = initializedBinding()
+    expect(constOf('_buildHandleInitialized')).toBe('handleInitialized')
+    const callbackAt = SERVER_CODE.search(/server\.oninitialized\s*=\s*\(\)\s*=>\s*\{/)
+    expect(callbackAt).toBeGreaterThan(-1)
+    const callback = SERVER_CODE.slice(...balancedAfter(SERVER_CODE, callbackAt, '{', '}'))
+    expect(callback).toContain('handleInitialized(pendingId, server).catch(')
+    expect(indicesOf(/\bhandleInitialized\s*\(/g, SERVER_CODE)).toHaveLength(1)
+    expect(code).toContain('deps.decideSessionAdmission(rootsPath, deps.getPersonas())')
+    expect(code).toContain('const rootsPath = resolve(expandTilde(rawCwd))')
+    expect(binding.get('getPersonas')).toBe(`() => ${loadedConfigName(SERVER_CODE)}?.personas ?? []`)
+    expect(binding.get('getIncarnation')).toBe('key => channelDeliveryStore?.authority.incarnation(key)')
+    expect(binding.get('isRetiring')).toBe('key => channelDeliveryStore?.isRetiring(key)')
+    expect(binding.get('isShuttingDown')).toBe('() => shuttingDown')
+    expect(binding.get('waitForSseStream')).toBe('waitForSseStream')
+    expect(binding.get('listRoots')).toBe('server => server.listRoots()')
     expect(callsOf('matchPersonaByRootsPath')).toEqual([])
 
-    const args = onlyCallArgs('decideSessionAdmission')
+    const args = admissionAdapterArgs()
     expect(args).toHaveLength(3)
     expect(args[0]).toBe('rootsPath')
-    expect(args[1]).toBe(`${loadedConfigName(SERVER_CODE)}?.personas ?? []`)
+    expect(args[1]).toBe('personas')
     const props = objectProperties(args[2]!)
     expect(props.get('describeNotUp')).toBe('describePersonaNotUpByKey')
+    expect(props.get('isPersonaUp')).toBe('isPersonaUp')
     expect(props.get('log')).toMatch(/^\((\w+)\) => console\.error\(\1\)$/)
     const describe = SERVER_CODE.search(/\bfunction\s+describePersonaNotUpByKey\s*\(/)
     expect(describe).toBeGreaterThan(-1)
     const [, paramsEnd] = balancedAfter(SERVER_CODE, describe, '(', ')')
     const body = SERVER_CODE.slice(...balancedAfter(SERVER_CODE, paramsEnd + 1, '{', '}')).trim()
     expect(body).toMatch(/^return describePersonaNotUp\(bringUps\?\.state\((\w+)\)\)$/)
+    for (const name of ['getPendingSession', 'getSessionByPersona', 'registerSession', 'registerMcpSessionId',
+      'completePendingSessionMapping', 'refusePendingSessionMapping', 'cancelRestartTimer'] as const) {
+      expect(binding.get(name)).toBe(name)
+      expect(importSource(SERVER_CODE, name)).toBe(name === 'cancelRestartTimer' ? './restart.ts' : './registry.ts')
+    }
   })
 
   /** The top-level arguments of every `closePendingSession(…)` call in `code`, in order. */
@@ -5326,115 +5384,315 @@ describe('server.ts refuses service to a persona that is not up', () => {
     expect(assignmentsTo('pendingSessionCloseDeps')).toEqual([])
   })
 
-  test('a refused or unmatched session is closed through closePendingSession(pendingId, <pending>.transport, pendingSessionCloseDeps), awaited, and handleInitialized returns before it could be promoted or mapped', () => {
-    const [start, end] = asyncFunctionBody('handleInitialized')
-    const code = SERVER_CODE.slice(start, end)
-    const decl = code.match(/\bconst\s+(\w+)\s*=\s*decideSessionAdmission\s*\(/)
-    expect(decl).not.toBeNull()
-    const admission = decl![1]!
-    const guards = indicesOf(new RegExp(`\\bif\\s*\\(\\s*${admission}\\.kind\\s*!==\\s*'admitted'\\s*\\)\\s*\\{`, 'g'), code)
-    expect(guards).toHaveLength(1)
-    const [blockStart, blockEnd] = balancedAfter(code, guards[0]!, '{', '}')
-    const block = code.slice(blockStart, blockEnd)
+  describe('initialization factory authorization and cleanup', () => {
+    let root: string
+    const releases: Array<() => void> = []
+    const work: Promise<unknown>[] = []
+    const transports: WebStandardStreamableHTTPServerTransport[] = []
+    const spies: Array<{ mockRestore(): void }> = []
+    const logs: unknown[][] = []
 
-    const pending = block.match(/\bconst\s+(\w+)\s*=\s*getPendingSession\s*\(\s*pendingId\s*\)/)
-    expect(pending).not.toBeNull()
-    const p = pending![1]!
-    expect(block).toMatch(new RegExp(`\\bif\\s*\\(\\s*${p}\\s*\\)\\s*await\\s+closePendingSession\\s*\\(`))
-    expect(closeCallsIn(block)).toEqual([['pendingId', `${p}.transport`, 'pendingSessionCloseDeps']])
-    expect(block).not.toMatch(HAND_ROLLED_CLOSE)
-    expect(block.trim()).toMatch(/\breturn\s*;?$/)
-    // Nothing in the refusal registers the session.
-    expect(block).not.toMatch(/\bregisterSession\s*\(|\bregisterMcpSessionId\s*\(/)
-    // Only after the guard is the session promoted and mapped (the admitted persona).
-    for (const call of ['registerSession', 'registerMcpSessionId']) {
-      const at = indicesOf(new RegExp(`\\b${call}\\s*\\(`, 'g'), code)
-      expect(at).toHaveLength(1)
-      expect(at[0]!).toBeGreaterThan(blockEnd)
+    beforeEach(() => {
+      initializationRegistry._resetRegistry()
+      root = mkdtempSync(join(tmpdir(), 'initialization-wiring-'))
+      spies.push(spyOn(console, 'error').mockImplementation((...values) => { logs.push(values) }))
+    })
+    afterEach(async () => {
+      try {
+        for (const release of releases.splice(0)) release()
+        await Promise.all(work.splice(0))
+        initializationRegistry._resetRegistry()
+        for (const transport of transports.splice(0)) await transport.close()
+        assertNoLeak(logs)
+      } finally {
+        for (const spy of spies.splice(0).reverse()) spy.mockRestore()
+        logs.length = 0
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    function fixture() {
+      const config = makeMultiPersonaConfig([{ name: 'alpha' }, { name: 'beta' }], root)
+      const [persona, neighbour] = config.personas
+      const lives = new Map(config.personas.map(p => [p.key, `life-${p.key}`]))
+      const retiring = new Set<string>()
+      const effects: string[] = [], cleanup: string[] = []
+      const registrations: Parameters<HandleInitializedDeps['registerSession']>[] = []
+      const cancellations: Parameters<NonNullable<HandleInitializedDeps['cancelRestartTimer']>>[] = []
+      const rootsCalls: unknown[] = [], admissionCalls: unknown[][] = []
+      const closeEntered = Promise.withResolvers<void>(), closeRelease = Promise.withResolvers<void>()
+      releases.push(() => closeRelease.resolve())
+      function wire() {
+        const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined })
+        transports.push(transport)
+        return { transport, server: new Server({ name: 'initialization-wiring', version: '1' }) }
+      }
+      const existing = config.personas.map(p => {
+        const { transport, server } = wire()
+        const entry = initializationRegistry.registerSession(p.working_directory, p.key, transport, server, lives.get(p.key))
+        initializationRegistry.registerMcpSessionId(`existing-${p.key}`, p.key)
+        return entry
+      })
+      const { transport, server } = wire()
+      const stub: initializationRegistry.SessionEntry = {
+        cwd: '', personaKey: '', transport, server, connected: true, peerPort: 0,
+      }
+      const pending = initializationRegistry.createPendingSession('initializing', transport, server, stub)
+      const close = transport.close.bind(transport)
+      spies.push(spyOn(transport, 'close').mockImplementation(async () => {
+        cleanup.push('transport-close')
+        closeEntered.resolve()
+        await closeRelease.promise
+        await close()
+      }))
+      // Exercise the real production adapter; its single shared deps object
+      // is independently pinned below, including both exact function bindings.
+      const closeAdapter = expression<HandleInitializedDeps['closePendingSession']>(initializedBinding().get('closePendingSession')!, {
+        closePendingSession: initializationRegistry.closePendingSession,
+        pendingSessionCloseDeps: {
+          removePending: initializationRegistry.removePendingSession,
+          stopKeepAlive: (closed: unknown) => { expect(closed).toBe(transport); cleanup.push('keep-alive-stop') },
+        },
+      })
+      const deps: HandleInitializedDeps = {
+        getPersonas: () => config.personas,
+        getIncarnation: key => lives.get(key),
+        isRetiring: key => retiring.has(key),
+        isShuttingDown: () => false,
+        waitForSseStream: async received => { expect(received).toBe(transport); return true },
+        listRoots: async received => {
+          rootsCalls.push(received)
+          return { roots: [{ uri: pathToFileURL(persona!.working_directory).href }] }
+        },
+        decideSessionAdmission: (cwd, personas) => {
+          admissionCalls.push([cwd, personas])
+          return initializationRegistry.decideSessionAdmission(cwd, personas, {
+            isPersonaUp: () => true, describeNotUp: () => 'not up', log: line => { logs.push([line]) },
+          })
+        },
+        getPendingSession: initializationRegistry.getPendingSession,
+        closePendingSession: async (id, closed) => {
+          expect([id, closed]).toEqual([pending.pendingId, transport])
+          cleanup.push('close-helper')
+          await closeAdapter(id, closed)
+        },
+        getSessionByPersona: initializationRegistry.getSessionByPersona,
+        registerSession: (...args) => {
+          effects.push('register'); registrations.push(args)
+          return initializationRegistry.registerSession(...args)
+        },
+        forgetNotConnectedEpisode: () => { effects.push('forget') },
+        registerMcpSessionId: (...args) => { effects.push('http-index'); initializationRegistry.registerMcpSessionId(...args) },
+        cancelRestartTimer: (...args) => { effects.push('cancel'); cancellations.push(args); return false },
+        completePendingSessionMapping: (...args) => { effects.push('complete'); return initializationRegistry.completePendingSessionMapping(...args) },
+        refusePendingSessionMapping: entry => {
+          expect(entry).toBe(pending)
+          cleanup.push('refuse')
+          initializationRegistry.refusePendingSessionMapping(entry)
+        },
+        log: (...values) => { logs.push(values) },
+      }
+      let settled = false
+      function start() {
+        // Observe rejection immediately, while finally is held at close.
+        const result = _buildHandleInitialized(deps)(pending.pendingId, server).then(
+          () => { settled = true; return undefined },
+          error => { settled = true; return error },
+        )
+        work.push(result)
+        return result
+      }
+      return { config, persona: persona!, neighbour: neighbour!, lives, retiring, effects, cleanup, registrations,
+        cancellations, rootsCalls, admissionCalls, existing, pending, stub, transport, server, deps,
+        closeEntered: closeEntered.promise, releaseClose: () => closeRelease.resolve(), settled: () => settled, start }
     }
-    expect(code.slice(blockEnd)).toMatch(new RegExp(`\\bconst\\s*\\{\\s*persona\\s*\\}\\s*=\\s*${admission}\\b`))
+
+    type Fixture = ReturnType<typeof fixture>
+    const BEFORE_COMMIT: Array<[string, (h: Fixture) => void, number, number, boolean]> = [
+      ['the SSE stream never opened', h => { h.deps.waitForSseStream = async () => false }, 0, 0, false],
+      ['roots/list failed', h => { h.deps.listRoots = async () => { throw new Error('roots failed') } }, 0, 0, false],
+      ['the client reported no roots', h => { h.deps.listRoots = async () => ({ roots: [] }) }, 0, 0, false],
+      ...(['unmatched', 'not-up', 'held'] as const).map(kind => [
+        `admission is ${kind}`,
+        (h: Fixture) => { h.deps.decideSessionAdmission = () => kind === 'not-up'
+          ? { kind, persona: h.persona } : kind === 'held'
+          ? { kind, directory: h.persona.working_directory, instanceIds: [] } : { kind } },
+        1, 0, false,
+      ] as [string, (h: Fixture) => void, number, number, boolean]),
+      ...(['changed', 'missing', 'retiring'] as const).map(kind => [
+        `the matched incarnation is ${kind}`,
+        (h: Fixture) => {
+          const list = h.deps.listRoots
+          h.deps.listRoots = async server => {
+            if (kind === 'changed') h.lives.set(h.persona.key, 'replacement-life')
+            else if (kind === 'missing') h.lives.delete(h.persona.key)
+            else h.retiring.add(h.persona.key)
+            return list(server)
+          }
+        }, 1, 1, false,
+      ] as [string, (h: Fixture) => void, number, number, boolean]),
+      ['shutdown before SSE', h => { h.deps.isShuttingDown = () => true }, 0, 0, false],
+      ...(['SSE', 'roots'] as const).flatMap(stage =>
+        (['shutdown', 'removed', 'replaced', 'disconnected'] as const).map(change => [
+          `${change} while awaiting ${stage}`,
+          (h: Fixture) => {
+            const mutate = () => {
+              if (change === 'shutdown') h.deps.isShuttingDown = () => true
+              else if (change === 'removed') initializationRegistry.removePendingSession(h.pending.pendingId)
+              else if (change === 'replaced') initializationRegistry.createPendingSession(h.pending.pendingId,
+                newReplacementTransport(), h.server)
+              else h.stub.connected = false
+            }
+            function newReplacementTransport() {
+              const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined })
+              transports.push(transport)
+              return transport
+            }
+            if (stage === 'SSE') h.deps.waitForSseStream = async () => { mutate(); return true }
+            else {
+              const list = h.deps.listRoots
+              h.deps.listRoots = async server => { mutate(); return list(server) }
+            }
+          }, stage === 'roots' ? 1 : 0, 0, false,
+        ] as [string, (h: Fixture) => void, number, number, boolean])),
+      ['SSE readiness throws', h => { h.deps.waitForSseStream = async () => { throw new Error('SSE failed') } }, 0, 0, true],
+      ['roots are malformed', h => { h.deps.listRoots = async () => ({ roots: [{ uri: 'not-a-file-url' }] }) }, 0, 0, true],
+      ['admission throws', h => { h.deps.decideSessionAdmission = () => { throw new Error('admission failed') } }, 1, 0, true],
+    ]
+
+    test.each(BEFORE_COMMIT)('when %s, refuse and await the shared close; never promote, map or cancel', async (_label, arrange, roots, admissions, rejects) => {
+      const h = fixture()
+      arrange(h)
+      const result = h.start()
+      await h.closeEntered
+      expect(h.settled()).toBe(false)
+      expect(h.cleanup).toEqual(['refuse', 'close-helper', 'keep-alive-stop', 'transport-close'])
+      expect(h.effects).toEqual([])
+      expect(h.rootsCalls).toHaveLength(roots)
+      expect(h.admissionCalls).toHaveLength(admissions)
+      expect(h.stub.connected).toBe(false)
+      for (const [index, persona] of h.config.personas.entries()) {
+        expect(initializationRegistry.getSessionByPersona(persona.key)).toBe(h.existing[index])
+        expect(h.existing[index]!.connected).toBe(true)
+        expect(initializationRegistry.resolveTransportForRequest(new Request('http://localhost/mcp', {
+          headers: { 'mcp-session-id': `existing-${persona.key}` },
+        }))).toBe(h.existing[index])
+      }
+      // Closing the captured entry must not delete a replacement under its ID.
+      const remaining = initializationRegistry.getPendingSession(h.pending.pendingId)
+      if (_label.startsWith('replaced')) {
+        expect(remaining).toBeDefined()
+        expect(remaining).not.toBe(h.pending)
+      } else expect(remaining).toBeUndefined()
+      h.releaseClose()
+      const error = await result
+      if (rejects) expect(error).toBeInstanceOf(Error)
+      else expect(error).toBeUndefined()
+      expect(h.settled()).toBe(true)
+      expect(h.effects).toEqual([])
+      expect(h.cleanup).toEqual(['refuse', 'close-helper', 'keep-alive-stop', 'transport-close'])
+    })
+
+    test.each(['register', 'forget', 'http-index', 'cancel', 'complete-throws', 'complete-refuses'] as const)(
+      'a promotion that stops at %s refuses and awaits cleanup without running later commit steps', async stop => {
+        const h = fixture()
+        const failure = new Error('promotion failed')
+        const fail = () => { throw failure }
+        if (stop === 'register') h.deps.registerSession = () => { h.effects.push('register'); return fail() }
+        else if (stop === 'forget') h.deps.forgetNotConnectedEpisode = () => { h.effects.push('forget'); fail() }
+        else if (stop === 'http-index') h.deps.registerMcpSessionId = () => { h.effects.push('http-index'); fail() }
+        else if (stop === 'cancel') h.deps.cancelRestartTimer = () => { h.effects.push('cancel'); return fail() }
+        else h.deps.completePendingSessionMapping = () => {
+          h.effects.push('complete')
+          return stop === 'complete-refuses' ? false : fail()
+        }
+        const result = h.start()
+        await h.closeEntered
+        expect(h.settled()).toBe(false)
+        expect(h.cleanup).toEqual(['refuse', 'close-helper', 'keep-alive-stop', 'transport-close'])
+        const steps = ['register', 'forget', 'http-index', 'cancel', 'complete']
+        expect(h.effects).toEqual(steps.slice(0, steps.indexOf(stop.startsWith('complete') ? 'complete' : stop) + 1))
+        expect(h.stub.connected).toBe(false)
+        expect(initializationRegistry.getSessionByPersona(h.persona.key)).toBe(stop === 'register' ? h.existing[0] : undefined)
+        expect(initializationRegistry.getSessionByPersona(h.neighbour.key)).toBe(h.existing[1])
+        expect(h.existing[1]!.connected).toBe(true)
+        h.releaseClose()
+        expect(await result).toBe(stop === 'complete-refuses' ? undefined : failure)
+      },
+    )
+
+    test('a successful guard carries exactly the matched incarnation through registration, HTTP index, cancellation and completion, without refusal or close', async () => {
+      const h = fixture()
+      expect(await h.start()).toBeUndefined()
+      expect(h.effects).toEqual(['register', 'forget', 'http-index', 'cancel', 'complete'])
+      expect(h.registrations).toEqual([[h.persona.working_directory, h.persona.key, h.pending.pendingId, undefined, h.lives.get(h.persona.key)]])
+      expect(h.cancellations).toEqual([[h.persona.key, { reason: 'session-connected' }]])
+      expect(h.admissionCalls).toEqual([[h.persona.working_directory, h.config.personas]])
+      expect(h.cleanup).toEqual([])
+      expect(initializationRegistry.getSessionByPersona(h.persona.key)).toBe(h.stub)
+      expect(h.stub.personaIncarnation).toBe(h.lives.get(h.persona.key))
+      expect(h.stub.connected).toBe(true)
+      expect(initializationRegistry.getSessionByPersona(h.neighbour.key)).toBe(h.existing[1])
+      expect(h.existing[1]!.connected).toBe(true)
+      expect(initializationRegistry.resolveTransportForRequest(new Request('http://localhost/mcp', {
+        headers: { 'mcp-session-id': h.pending.pendingId },
+      }))).toBe(h.stub)
+    })
+
+    test('an entry absent before initialization performs no admission, promotion, cancellation or close', async () => {
+      const h = fixture()
+      initializationRegistry.removePendingSession(h.pending.pendingId)
+      expect(await h.start()).toBeUndefined()
+      expect(h.rootsCalls).toEqual([])
+      expect(h.admissionCalls).toEqual([])
+      expect(h.effects).toEqual([])
+      expect(h.cleanup).toEqual([])
+    })
   })
 
-  /**
-   * The body of each of handleInitialized's other close branches, and the
-   * pending entry whose transport it must close.
-   */
-  const OTHER_CLOSE_BRANCHES: Array<[string, (code: string) => { block: string; entry: string }]> = [
-    [
-      'the SSE stream never opened',
-      (code) => {
-        const wait = code.match(/\bconst\s+(\w+)\s*=\s*await\s+waitForSseStream\s*\(\s*(\w+)\.transport\s*\)/)
-        expect(wait).not.toBeNull()
-        const guard = code.search(new RegExp(`\\bif\\s*\\(\\s*!\\s*${wait![1]}\\s*\\)\\s*\\{`))
-        expect(guard).toBeGreaterThan(-1)
-        return { block: code.slice(...balancedAfter(code, guard, '{', '}')), entry: wait![2]! }
-      },
-    ],
-    [
-      'roots/list failed',
-      (code) => {
-        const list = code.search(/\.listRoots\s*\(/)
-        expect(list).toBeGreaterThan(-1)
-        const tryAt = indicesOf(/\btry\s*\{/g, code).filter((at) => at < list).pop()!
-        const [, tryEnd] = balancedAfter(code, tryAt, '{', '}')
-        expect(list).toBeLessThan(tryEnd)
-        const rest = code.slice(tryEnd + 1)
-        expect(rest).toMatch(/^\s*catch\s*\([^)]*\)\s*\{/)
-        return pendingBranch(rest.slice(...balancedAfter(rest, rest.indexOf(')'), '{', '}')))
-      },
-    ],
-    [
-      'the client reported no roots',
-      (code) => {
-        const guard = code.search(/\bif\s*\(\s*!\s*\w+\.length\s*\)\s*\{/)
-        expect(guard).toBeGreaterThan(-1)
-        return pendingBranch(code.slice(...balancedAfter(code, guard, '{', '}')))
-      },
-    ],
-  ]
-
-  /** A branch that re-reads the pending entry (`const <p> = getPendingSession(pendingId)`) and closes it only when present. */
-  function pendingBranch(block: string): { block: string; entry: string } {
-    const pending = block.match(/\bconst\s+(\w+)\s*=\s*getPendingSession\s*\(\s*pendingId\s*\)/)
-    expect(pending).not.toBeNull()
-    expect(block).toMatch(new RegExp(`\\bif\\s*\\(\\s*${pending![1]}\\s*\\)\\s*await\\s+closePendingSession\\s*\\(`))
-    return { block, entry: pending![1]! }
-  }
-
-  test.each(OTHER_CLOSE_BRANCHES)('when %s, handleInitialized closes the pending session through closePendingSession with pendingSessionCloseDeps, awaited, and returns', (_label, branchOf) => {
-    const [start, end] = asyncFunctionBody('handleInitialized')
-    const { block, entry } = branchOf(SERVER_CODE.slice(start, end))
-    expect(closeCallsIn(block)).toEqual([['pendingId', `${entry}.transport`, 'pendingSessionCloseDeps']])
-    expect(block).toMatch(/\bawait\s+closePendingSession\s*\(/)
-    expect(block).not.toMatch(HAND_ROLLED_CLOSE)
-    expect(block.trim()).toMatch(/\breturn\s*;?$/)
-  })
-
-  test('a roots result from an obsolete or retiring life closes before registration and carries the matched incarnation only after the guard', () => {
-    const [start, end] = asyncFunctionBody('handleInitialized')
-    const code = SERVER_CODE.slice(start, end)
-    const snapshot = code.indexOf('const startingLives = new Map')
-    const roots = code.indexOf('await server.listRoots')
-    const guard = code.indexOf('if (!incarnation || startingLives.get(persona.key) !== incarnation || channelDeliveryStore?.isRetiring(persona.key))')
-    expect(snapshot).toBeGreaterThanOrEqual(0); expect(snapshot).toBeLessThan(roots)
-    expect(guard).toBeGreaterThan(roots)
-    const block = code.slice(...balancedAfter(code, guard, '{', '}'))
-    expect(closeCallsIn(block)).toEqual([['pendingId', 'pendingEntry.transport', 'pendingSessionCloseDeps']])
-    expect(block.trim()).toMatch(/\breturn\s*;?$/)
-    expect(code.indexOf('registerSession(realCwd, persona.key, pendingId, undefined, incarnation)')).toBeGreaterThan(guard)
-  })
-
-  test('handleInitialized has no other close path: exactly the five closePendingSession calls, and no direct pending remove, keep-alive stop or transport close', () => {
-    const [start, end] = asyncFunctionBody('handleInitialized')
-    const code = SERVER_CODE.slice(start, end)
-    const calls = closeCallsIn(code)
-    expect(calls).toHaveLength(OTHER_CLOSE_BRANCHES.length + 2)
-    for (const args of calls) {
-      expect(args).toHaveLength(3)
-      expect(args[0]).toBe('pendingId')
-      expect(args[2]).toBe('pendingSessionCloseDeps')
-    }
+  test('every non-commit exit shares one finally: refusal precedes the awaited injected close; production uses only pendingSessionCloseDeps with no hand-rolled close', () => {
+    const code = initializedHandlerCode()
+    for (const [alias, dependency] of [
+      ['completeMapping', 'completePendingSessionMapping'],
+      ['refuseMapping', 'refusePendingSessionMapping'],
+      ['cancelRestart', 'cancelRestartTimer'],
+    ]) expect(SERVER_CODE).toContain(`const ${alias} = deps.${dependency} ?? ${dependency}`)
+    const finallyAt = code.search(/\bfinally\s*\{/)
+    expect(finallyAt).toBeGreaterThan(-1)
+    expect(indicesOf(/\bfinally\s*\{/g, code)).toHaveLength(1)
+    const cleanup = code.slice(...balancedAfter(code, finallyAt, '{', '}')).replace(/\s+/g, ' ').trim()
+    expect(cleanup).toBe('if (!committed) { refuseMapping(pendingEntry) await deps.closePendingSession(pendingId, pendingEntry.transport) }')
+    expect(indicesOf(/\bdeps\.closePendingSession\s*\(/g, code)).toHaveLength(1)
     expect(code).not.toMatch(HAND_ROLLED_CLOSE)
+    expect(initializedBinding().get('closePendingSession')).toBe('(pendingId, transport) => closePendingSession(pendingId, transport, pendingSessionCloseDeps)')
+    // No alternate source close can masquerade as the injected shared adapter.
+    const bindingCode = initializedBinding().get('closePendingSession')!
+    expect(closeCallsIn(bindingCode)).toEqual([['pendingId', 'transport', 'pendingSessionCloseDeps']])
+    expect(bindingCode).not.toMatch(HAND_ROLLED_CLOSE)
+
+    const tree = ts.createSourceFile('handler.ts', `const handler = async () => ${code}`, ts.ScriptTarget.Latest, true)
+    const handler = (tree.statements[0] as ts.VariableStatement).declarationList.declarations[0]!.initializer as ts.ArrowFunction
+    const body = handler.body as ts.Block
+    const tryNode = body.statements.find(ts.isTryStatement)!
+    expect(tryNode).toBeDefined()
+    // After capturing the pending entry, all fallible work and every return
+    // belong to this try/finally. No unguarded work follows it.
+    expect(body.statements.at(-1)).toBe(tryNode)
+    expect(body.statements.slice(0, -1).map(node => node.kind)).toEqual([
+      ts.SyntaxKind.VariableStatement, ts.SyntaxKind.IfStatement,
+      ts.SyntaxKind.VariableStatement, ts.SyntaxKind.VariableStatement,
+    ])
+    expect(body.statements[0]!.getText(tree)).toBe('const pendingEntry = deps.getPendingSession(pendingId)')
+    expect((body.statements[1] as ts.IfStatement).expression.getText(tree)).toBe('!pendingEntry')
+    expect(body.statements.slice(0, -1).map(node => node.getText(tree)).join(' ')).toMatch(/let committed = false\s*$/)
+    const commitAt = code.indexOf('committed = true')
+    expect(indicesOf(/\bcommitted\s*=/g, code)).toHaveLength(2)
+    expect(commitAt).toBeGreaterThan(code.indexOf('if (!completeMapping(pendingEntry, entry)) return'))
+    expect(code.slice(code.indexOf('const entry = deps.registerSession'), commitAt)).not.toMatch(/\bawait\b/)
+    const guard = code.indexOf('if (!incarnation || startingLives.get(persona.key) !== incarnation || deps.isRetiring(persona.key) || !current()) return')
+    expect(guard).toBeGreaterThan(code.indexOf('await deps.listRoots(server)'))
+    expect(code.indexOf('const startingLives = new Map')).toBeLessThan(code.indexOf('await deps.waitForSseStream'))
+    expect(code.indexOf('deps.registerSession(realCwd, persona.key, pendingId, undefined, incarnation)')).toBeGreaterThan(guard)
   })
 
   test('the bring-up controller\'s onLeftUp drops the persona\'s MCP session through createNotUpSessionDropper over dropPersonaSessionAndKeepAlive, which stops the keep-alive and then calls dropPersonaSession', () => {
@@ -5457,6 +5715,171 @@ describe('server.ts refuses service to a persona that is not up', () => {
     const drops = callsOf('dropPersonaSession')
     expect(drops).toHaveLength(1)
     expect(drops[0]! > start && drops[0]! < end).toBe(true)
+  })
+})
+
+// The registry helper tests cannot prove that these production events invoke
+// them. Keep the assertions reusable over source text so each omitted or
+// deferred delegation has a mutation control without changing src on disk.
+describe('pending session lifecycle event wiring (b.a4b TR1-2)', () => {
+  function one<T extends ts.Node>(root: ts.Node, predicate: (node: ts.Node) => node is T): T {
+    const matches: T[] = []
+    const visit = (node: ts.Node): void => {
+      if (predicate(node)) matches.push(node)
+      ts.forEachChild(node, visit)
+    }
+    visit(root)
+    expect(matches).toHaveLength(1)
+    return matches[0]!
+  }
+
+  function assertPendingClose(source: string, event: 'DELETE' | 'GET abort'): void {
+    const code = stripComments(source)
+    const tree = ts.createSourceFile('server.ts', code, ts.ScriptTarget.Latest, true)
+    expect(importSource(code, 'closePendingSession')).toBe('./registry.ts')
+    let callback: ts.ArrowFunction
+    let id: string, transport: string
+    if (event === 'DELETE') {
+      const init = one(tree, (node): node is ts.FunctionDeclaration =>
+        ts.isFunctionDeclaration(node) && node.name?.text === 'initPendingSession')
+      const declaration = one(init, (node): node is ts.VariableDeclaration =>
+        ts.isVariableDeclaration(node) && node.name.getText(tree) === 'transport')
+      const constructor = declaration.initializer as ts.NewExpression
+      expect(ts.isNewExpression(constructor)).toBe(true)
+      expect(constructor.expression.getText(tree)).toBe('WebStandardStreamableHTTPServerTransport')
+      const options = constructor.arguments![0] as ts.ObjectLiteralExpression
+      expect(ts.isObjectLiteralExpression(options)).toBe(true)
+      const closed = one(options, (node): node is ts.PropertyAssignment =>
+        ts.isPropertyAssignment(node) && node.name.getText(tree) === 'onsessionclosed')
+      callback = closed.initializer as ts.ArrowFunction
+      expect(ts.isArrowFunction(callback)).toBe(true)
+      expect(callback.modifiers?.some(node => node.kind === ts.SyntaxKind.AsyncKeyword)).toBe(true)
+      expect(callback.parameters).toHaveLength(1)
+      id = callback.parameters[0]!.name.getText(tree)
+      transport = declaration.name.getText(tree)
+    } else {
+      const main = one(tree, (node): node is ts.FunctionDeclaration =>
+        ts.isFunctionDeclaration(node) && node.name?.text === 'main')
+      const serve = one(main, (node): node is ts.CallExpression =>
+        ts.isCallExpression(node) && node.expression.getText(tree) === 'Bun.serve')
+      const fetch = one(serve.arguments[0]!, (node): node is ts.MethodDeclaration =>
+        ts.isMethodDeclaration(node) && node.name.getText(tree) === 'fetch')
+      const sessionId = one(fetch, (node): node is ts.VariableDeclaration =>
+        ts.isVariableDeclaration(node) && node.name.getText(tree) === 'mcpSessionId')
+      expect(sessionId.initializer!.getText(tree)).toBe("req.headers.get('mcp-session-id')")
+      id = sessionId.name.getText(tree)
+      const get = one(fetch, (node): node is ts.IfStatement =>
+        ts.isIfStatement(node) && node.expression.getText(tree) === "req.method === 'GET'")
+      const listener = one(get.thenStatement, (node): node is ts.CallExpression =>
+        ts.isCallExpression(node) && node.expression.getText(tree) === 'req.signal.addEventListener')
+      expect(listener.arguments).toHaveLength(2)
+      expect(listener.arguments[0]!.getText(tree)).toBe("'abort'")
+      callback = listener.arguments[1] as ts.ArrowFunction
+      expect(ts.isArrowFunction(callback)).toBe(true)
+      expect(callback.parameters).toHaveLength(0)
+      transport = 'pending.transport'
+    }
+    expect(ts.isBlock(callback.body)).toBe(true)
+    const body = callback.body as ts.Block
+    const pending = one(body, (node): node is ts.VariableDeclaration =>
+      ts.isVariableDeclaration(node) && node.name.getText(tree) === 'pending')
+    expect(pending.initializer!.getText(tree)).toBe(`getPendingSession(${id})`)
+    expect(pending.parent.parent.parent).toBe(body) // Read at event time, not listener construction.
+    const guard = one(body, (node): node is ts.IfStatement =>
+      ts.isIfStatement(node) && node.expression.getText(tree) === 'pending')
+    expect(guard.parent).toBe(body)
+    expect(ts.isBlock(guard.thenStatement)).toBe(true)
+    const branch = guard.thenStatement as ts.Block
+    const close = one(branch, (node): node is ts.CallExpression =>
+      ts.isCallExpression(node) && node.expression.getText(tree) === 'closePendingSession')
+    expect(close.arguments.map(node => node.getText(tree))).toEqual([id, transport, 'pendingSessionCloseDeps'])
+    expect(close.parent.kind).toBe(event === 'DELETE' ? ts.SyntaxKind.AwaitExpression : ts.SyntaxKind.VoidExpression)
+    expect(ts.isExpressionStatement(close.parent.parent)).toBe(true)
+    expect(close.parent.parent.parent).toBe(branch) // No deferred callback or extra condition.
+    const returns = branch.statements.filter(ts.isReturnStatement)
+    expect(returns).toHaveLength(1)
+    expect(branch.statements.at(-1)).toBe(returns[0])
+    expect(returns[0]!.expression).toBeUndefined()
+    expect(close.getStart(tree)).toBeLessThan(returns[0]!.getStart(tree))
+  }
+
+  function assertShutdownMappingOrder(source: string): void {
+    const code = stripComments(source)
+    for (const name of ['refuseAllPendingSessionMappings', 'drainPendingSessionResponses']) {
+      expect(importSource(code, name)).toBe('./registry.ts')
+    }
+    const tree = ts.createSourceFile('shutdown.ts', code.slice(...shutdownBody(code)), ts.ScriptTarget.Latest, true)
+    const call = (name: string) => one(tree, (node): node is ts.CallExpression =>
+      ts.isCallExpression(node) && node.expression.getText(tree) === name)
+    const refuse = call('refuseAllPendingSessionMappings')
+    expect(refuse.arguments).toHaveLength(0)
+    expect(ts.isExpressionStatement(refuse.parent)).toBe(true)
+    expect(refuse.parent.parent).toBe(tree) // Unconditional, direct and synchronous.
+    const flag = tree.statements.find(node => node.getText(tree) === 'shuttingDown = true')
+    expect(flag).toBeDefined()
+    expect(flag!.getStart(tree)).toBeLessThan(refuse.getStart(tree))
+    const awaits: ts.AwaitExpression[] = []
+    const visit = (node: ts.Node): void => {
+      if (ts.isFunctionLike(node)) return
+      if (ts.isAwaitExpression(node)) awaits.push(node)
+      ts.forEachChild(node, visit)
+    }
+    visit(tree)
+    expect(awaits.length).toBeGreaterThan(0)
+    expect(refuse.end).toBeLessThan(awaits[0]!.getStart(tree))
+
+    const drain = call('drainPendingSessionResponses')
+    expect(drain.arguments).toHaveLength(0)
+    expect(ts.isAwaitExpression(drain.parent)).toBe(true)
+    expect(ts.isExpressionStatement(drain.parent.parent)).toBe(true)
+    expect(drain.parent.parent.parent).toBe(tree) // No conditional or detached drain.
+    const stop = call('httpServer.stop')
+    expect(stop.arguments.map(node => node.getText(tree))).toEqual(['true'])
+    expect(ts.isExpressionStatement(stop.parent)).toBe(true)
+    expect(ts.isBlock(stop.parent.parent)).toBe(true)
+    const stopGuard = stop.parent.parent.parent as ts.IfStatement
+    expect(ts.isIfStatement(stopGuard)).toBe(true)
+    expect(stopGuard.expression.getText(tree)).toBe('httpServer')
+    expect(stopGuard.parent).toBe(tree)
+    expect(drain.end).toBeLessThan(stopGuard.getStart(tree))
+  }
+
+  test.each(['DELETE', 'GET abort'] as const)('%s delegates the pending entry to the shared close with its own ID and transport before returning', event => {
+    assertPendingClose(SERVER_CODE, event)
+  })
+
+  test('shutdown synchronously refuses pending mappings before its first yield, then awaits response drain before stopping HTTP', () => {
+    assertShutdownMappingOrder(SERVER_CODE)
+    // Comments/whitespace do not determine execution or await ownership.
+    assertShutdownMappingOrder(SERVER_CODE.replace('await drainPendingSessionResponses()',
+      '/* drain before stop */ await  drainPendingSessionResponses( )'))
+  })
+
+  test.each([
+    ['missing refusal', (code: string) => code.replace('refuseAllPendingSessionMappings()', '')],
+    ['microtask-deferred refusal', (code: string) => code.replace('refuseAllPendingSessionMappings()', 'queueMicrotask(() => refuseAllPendingSessionMappings())')],
+    ['refusal after first yield', (code: string) => code.replace('refuseAllPendingSessionMappings()', '')
+      .replace('await drainPendingSessionResponses()', 'await drainPendingSessionResponses(); refuseAllPendingSessionMappings()')],
+    ['missing drain', (code: string) => code.replace('await drainPendingSessionResponses()', 'void 0')],
+    ['unawaited drain', (code: string) => code.replace('await drainPendingSessionResponses()', 'drainPendingSessionResponses()')],
+    ['drain after HTTP stop', (code: string) => code.replace('await drainPendingSessionResponses()', '')
+      .replace('httpServer.stop(true)', 'httpServer.stop(true); await drainPendingSessionResponses()')],
+  ] as const)('shutdown audit rejects %s', (_label, mutate) => {
+    const mutant = mutate(SERVER_CODE)
+    expect(mutant).not.toBe(SERVER_CODE)
+    expect(() => assertShutdownMappingOrder(mutant)).toThrow()
+  })
+
+  test.each([
+    ['DELETE', 'await closePendingSession(mcpSessionId, transport, pendingSessionCloseDeps)'],
+    ['GET abort', 'void closePendingSession(mcpSessionId, pending.transport, pendingSessionCloseDeps)'],
+  ] as const)('%s audit rejects omitted pending-close delegation and wrong captured arguments', (event, delegation) => {
+    expect(SERVER_CODE).toContain(delegation)
+    for (const replacement of ['', delegation.replace('mcpSessionId,', "'foreign-session',"),
+      delegation.replace(event === 'DELETE' ? ', transport,' : ', pending.transport,', ', foreignTransport,'),
+      delegation.replace('pendingSessionCloseDeps', '{}')]) {
+      expect(() => assertPendingClose(SERVER_CODE.replace(delegation, replacement), event)).toThrow()
+    }
   })
 })
 

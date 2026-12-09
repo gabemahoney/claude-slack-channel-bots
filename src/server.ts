@@ -86,6 +86,7 @@ import {
   resolveServerConfigPath,
   resolveServerStateDir,
   type Persona,
+  type ConfiguredPersona,
   isSupportedPersona,
   isRefusedPersona,
   type PersonaConfig,
@@ -379,6 +380,10 @@ import {
   removePendingSession,
   getAllPendingSessions,
   closePendingSession,
+  completePendingSessionMapping,
+  refusePendingSessionMapping,
+  refuseAllPendingSessionMappings,
+  drainPendingSessionResponses,
   type ClosePendingSessionDeps,
   type SessionToolDeps,
   type SessionEntry,
@@ -974,7 +979,7 @@ function initPendingSession(): { pendingId: string; transport: WebStandardStream
   const pendingId = crypto.randomUUID()
 
   // Stub entry the session's tool handlers close over. Its persona key stays
-  // empty (tools refuse) until roots matching promotes this same object in
+  // empty (tools wait for mapping) until roots matching promotes this same object in
   // place with the persona key and the real-path cwd.
   const entryStub: SessionEntry = {
     cwd: '',
@@ -990,13 +995,14 @@ function initPendingSession(): { pendingId: string; transport: WebStandardStream
     onsessioninitialized: (_mcpSessionId) => {
       // Transport-level init. Roots resolution happens via server.oninitialized.
     },
-    onsessionclosed: (mcpSessionId) => {
+    onsessionclosed: async (mcpSessionId) => {
       stopSseKeepAlive(transport)
       // Session closed — clean up pending or registered state
       const pending = getPendingSession(mcpSessionId)
       if (pending) {
         removePendingSession(mcpSessionId)
         console.error(`[slack] Session disconnected: pending (not yet matched to a persona)`)
+        await closePendingSession(mcpSessionId, transport, pendingSessionCloseDeps)
         return
       }
       const key = unregisterByMcpSessionId(mcpSessionId)
@@ -1028,9 +1034,9 @@ function initPendingSession(): { pendingId: string; transport: WebStandardStream
   createPendingSession(pendingId, transport, server, entryStub)
 
   // Wire server to transport
-  server.connect(transport).catch((err) => {
+  server.connect(transport).catch(async (err) => {
     console.error(`[slack] Error connecting MCP server for pending session "${pendingId}":`, err)
-    removePendingSession(pendingId)
+    await closePendingSession(pendingId, transport, pendingSessionCloseDeps)
   })
 
   return { pendingId, transport }
@@ -1076,98 +1082,147 @@ const pendingSessionCloseDeps: ClosePendingSessionDeps<WebStandardStreamableHTTP
   stopKeepAlive: stopSseKeepAlive,
 }
 
-async function handleInitialized(
-  pendingId: string,
-  server: import('@modelcontextprotocol/sdk/server/index.js').Server,
-): Promise<void> {
-  const startingLives = new Map((personaConfig?.personas ?? []).map(persona =>
-    [persona.key, channelDeliveryStore?.authority.incarnation(persona.key)]))
-  // Get the pending session's transport so we can wait for SSE stream
-  const pendingEntry = getPendingSession(pendingId)
-  if (!pendingEntry) {
-    console.error(`[slack] Pending session "${pendingId}" disappeared before roots resolution`)
-    return
+export interface HandleInitializedDeps {
+  /** Applied configuration and authority facts, read where the initialization flow needs them. */
+  getPersonas(): readonly ConfiguredPersona[]
+  getIncarnation(key: string): string | undefined
+  isRetiring(key: string): boolean | undefined
+  /** Live shutdown query, checked after waits and before promotion. */
+  isShuttingDown(): boolean
+  /** Transport adapters; production keeps the existing SSE and SDK roots-request timeouts. */
+  waitForSseStream: typeof waitForSseStream
+  listRoots(server: Pick<import('@modelcontextprotocol/sdk/server/index.js').Server, 'listRoots'>): Promise<{ roots: { uri: string }[] }>
+  /** Roots admission over the live up predicate and old-life directory hold. */
+  decideSessionAdmission: (rootsPath: string, personas: readonly ConfiguredPersona[]) => ReturnType<typeof decideSessionAdmission>
+  getPendingSession: typeof getPendingSession
+  closePendingSession(pendingId: string, transport: WebStandardStreamableHTTPServerTransport): Promise<void>
+  getSessionByPersona: typeof getSessionByPersona
+  registerSession: typeof registerSession
+  forgetNotConnectedEpisode: typeof forgetNotConnectedEpisode
+  registerMcpSessionId: typeof registerMcpSessionId
+  /** Defaults are the real registry/restart functions, including in seam callers. */
+  completePendingSessionMapping?: typeof completePendingSessionMapping
+  refusePendingSessionMapping?: typeof refusePendingSessionMapping
+  cancelRestartTimer?: typeof cancelRestartTimer
+  log(...values: unknown[]): void
+}
+
+/**
+ * Initialization orchestration over injected transport, admission and registry
+ * operations. The production binding below reads its holders at call time.
+ * Only the synchronous promotion commit releases held tools; every other
+ * ending refuses its gate before closing the transport.
+ * @internal
+ */
+export function _buildHandleInitialized(
+  deps: HandleInitializedDeps,
+): (pendingId: string, server: Pick<import('@modelcontextprotocol/sdk/server/index.js').Server, 'listRoots'>) => Promise<void> {
+  const completeMapping = deps.completePendingSessionMapping ?? completePendingSessionMapping
+  const refuseMapping = deps.refusePendingSessionMapping ?? refusePendingSessionMapping
+  const cancelRestart = deps.cancelRestartTimer ?? cancelRestartTimer
+  return async (pendingId, server) => {
+    const pendingEntry = deps.getPendingSession(pendingId)
+    if (!pendingEntry) {
+      deps.log(`[slack] Pending session "${pendingId}" disappeared before roots resolution`)
+      return
+    }
+    const current = () => !deps.isShuttingDown() && deps.getPendingSession(pendingId) === pendingEntry &&
+      pendingEntry.stub?.connected !== false
+    let committed = false
+    try {
+      const startingLives = new Map(deps.getPersonas().map(persona =>
+        [persona.key, deps.getIncarnation(persona.key)]))
+      if (!current()) return
+
+      // Preserve the existing SSE wait and SDK roots-request timeout.
+      const sseReady = await deps.waitForSseStream(pendingEntry.transport)
+      if (!sseReady) {
+        deps.log(`[slack] Timed out waiting for SSE stream from session "${pendingId}" — disconnecting`)
+        return
+      }
+      if (!current()) return
+
+      let roots: { uri: string }[]
+      try {
+        const result = await deps.listRoots(server)
+        roots = result.roots
+      } catch (err) {
+        deps.log(`[slack] roots/list failed for pending session "${pendingId}":`, err)
+        return
+      }
+      if (!current()) return
+
+      if (!roots.length) {
+        deps.log(`[slack] Pending session "${pendingId}" reported no roots — disconnecting`)
+        return
+      }
+
+      const rawCwd = fileURLToPath(roots[0].uri)
+      const rootsPath = resolve(expandTilde(rawCwd))
+      const realCwd = resolveRealPath(rootsPath)
+      const admission = deps.decideSessionAdmission(rootsPath, deps.getPersonas())
+      if (admission.kind !== 'admitted') {
+        if (admission.kind === 'unmatched') {
+          deps.log(`[slack] Session connected with CWD "${realCwd}" — no matching persona`)
+        }
+        return
+      }
+
+      const { persona } = admission
+      const incarnation = deps.getIncarnation(persona.key)
+      if (!incarnation || startingLives.get(persona.key) !== incarnation || deps.isRetiring(persona.key) || !current()) return
+      const ref = renderPersonaRef(persona.name, persona.key)
+      const existingSession = deps.getSessionByPersona(persona.key)
+
+      // No await in this commit: tools wake only after routing and restart
+      // state both refer to this newly registered session.
+      const entry = deps.registerSession(realCwd, persona.key, pendingId, undefined, incarnation)
+      deps.forgetNotConnectedEpisode(persona.key)
+      deps.registerMcpSessionId(pendingId, persona.key)
+      cancelRestart(persona.key, { reason: 'session-connected' })
+      if (!completeMapping(pendingEntry, entry)) return
+      committed = true
+
+      if (existingSession) {
+        deps.log(`[slack] Session replaced existing connection for persona ${ref}`)
+      }
+      deps.log(`[slack] Session connected: persona ${ref} cwd="${realCwd}"`)
+    } finally {
+      // Includes malformed roots, thrown admission/registration dependencies,
+      // shutdown and a pending entry closed or replaced during either await.
+      if (!committed) {
+        refuseMapping(pendingEntry)
+        await deps.closePendingSession(pendingId, pendingEntry.transport)
+      }
+    }
   }
+}
 
-  // Wait for the client to open the GET SSE stream before sending roots/list.
-  // Without this, the transport silently drops the request (no delivery channel).
-  const sseReady = await waitForSseStream(pendingEntry.transport)
-  if (!sseReady) {
-    console.error(`[slack] Timed out waiting for SSE stream from session "${pendingId}" — disconnecting`)
-    await closePendingSession(pendingId, pendingEntry.transport, pendingSessionCloseDeps)
-    return
-  }
-
-  let roots: { uri: string }[]
-
-  try {
-    const result = await server.listRoots()
-    roots = result.roots
-  } catch (err) {
-    console.error(`[slack] roots/list failed for pending session "${pendingId}":`, err)
-    const pending = getPendingSession(pendingId)
-    if (pending) await closePendingSession(pendingId, pending.transport, pendingSessionCloseDeps)
-    return
-  }
-
-  if (!roots.length) {
-    console.error(`[slack] Pending session "${pendingId}" reported no roots — disconnecting`)
-    const pending = getPendingSession(pendingId)
-    if (pending) await closePendingSession(pendingId, pending.transport, pendingSessionCloseDeps)
-    return
-  }
-
-  // Extract filesystem path from file:// URI (use first root as CWD).
-  // fileURLToPath handles percent-encoded characters and the triple-slash convention.
-  const rawCwd = fileURLToPath(roots[0].uri)
-  const rootsPath = resolve(expandTilde(rawCwd))
-  const realCwd = resolveRealPath(rootsPath)
-
-  // match by real path, then admit only an up persona.
-  // before any persona is matched, a session opened
-  // from a directory held for an old life is refused, whichever persona
-  // names it, with the one line the admission logs; the hold set is read at
-  // call time, so before main() installs it nothing is held.
-  // A refused session is disconnected like an unmatched one; the persona's
-  // registered session, if any, is left as it is.
-  const admission = decideSessionAdmission(rootsPath, personaConfig?.personas ?? [], {
+/** The initialization handler used by every production session's oninitialized callback. */
+const handleInitialized = _buildHandleInitialized({
+  getPersonas: () => personaConfig?.personas ?? [],
+  getIncarnation: key => channelDeliveryStore?.authority.incarnation(key),
+  isRetiring: key => channelDeliveryStore?.isRetiring(key),
+  isShuttingDown: () => shuttingDown,
+  waitForSseStream,
+  listRoots: server => server.listRoots(),
+  decideSessionAdmission: (rootsPath, personas) => decideSessionAdmission(rootsPath, personas, {
     isPersonaUp,
     describeNotUp: describePersonaNotUpByKey,
     log: (line) => console.error(line),
     heldDirectory: oldLifeHeldDirectory,
-  })
-
-  if (admission.kind !== 'admitted') {
-    if (admission.kind === 'unmatched') {
-      console.error(`[slack] Session connected with CWD "${realCwd}" — no matching persona`)
-    }
-    const pending = getPendingSession(pendingId)
-    if (pending) await closePendingSession(pendingId, pending.transport, pendingSessionCloseDeps)
-    return
-  }
-
-  const { persona } = admission
-  const incarnation = channelDeliveryStore?.authority.incarnation(persona.key)
-  if (!incarnation || startingLives.get(persona.key) !== incarnation || channelDeliveryStore?.isRetiring(persona.key)) {
-    await closePendingSession(pendingId, pendingEntry.transport, pendingSessionCloseDeps)
-    return
-  }
-  const ref = renderPersonaRef(persona.name, persona.key)
-  const existingSession = getSessionByPersona(persona.key)
-
-  // Promote pending → registered (removes from pendingSessionMap internally;
-  // the pending stub becomes the registered entry).
-  registerSession(realCwd, persona.key, pendingId, undefined, incarnation)
-  forgetNotConnectedEpisode(persona.key)
-
-  // Register MCP session ID for future HTTP request routing
-  registerMcpSessionId(pendingId, persona.key)
-
-  if (existingSession) {
-    console.error(`[slack] Session replaced existing connection for persona ${ref}`)
-  }
-  console.error(`[slack] Session connected: persona ${ref} cwd="${realCwd}"`)
-}
+  }),
+  getPendingSession,
+  closePendingSession: (pendingId, transport) => closePendingSession(pendingId, transport, pendingSessionCloseDeps),
+  getSessionByPersona,
+  registerSession,
+  forgetNotConnectedEpisode,
+  registerMcpSessionId,
+  completePendingSessionMapping,
+  refusePendingSessionMapping,
+  cancelRestartTimer,
+  log: (...values) => console.error(...values),
+})
 
 // ---------------------------------------------------------------------------
 // Inbound delivery per persona
@@ -1582,6 +1637,7 @@ let cronScheduler: CronScheduler | null = null
 async function shutdown(reason: string, exitCode = 0): Promise<void> {
   if (shuttingDown) return
   shuttingDown = true
+  refuseAllPendingSessionMappings()
   // No new message read or intake from here; an intake already started is
   // awaited below, before preparation and the queue stop.
   const reactHandoffDrained = reactHandoff?.stop()
@@ -1640,6 +1696,7 @@ async function shutdown(reason: string, exitCode = 0): Promise<void> {
 
   console.error(`[slack] Shutting down: ${reason}`)
 
+  await drainPendingSessionResponses()
   if (httpServer) {
     console.error('[slack] Stopping HTTP server')
     httpServer.stop(true)
@@ -4502,6 +4559,11 @@ export async function main(): Promise<void> {
             // after this GET request started (the SSE stream opens before
             // roots/list completes). Also guards against double-fire if
             // onsessionclosed already ran from an explicit DELETE.
+            const pending = getPendingSession(mcpSessionId)
+            if (pending) {
+              void closePendingSession(mcpSessionId, pending.transport, pendingSessionCloseDeps)
+              return
+            }
             const key = unregisterByMcpSessionId(mcpSessionId)
             if (key) restartDisconnectedPersona(key, ' (SSE abort)')
           })

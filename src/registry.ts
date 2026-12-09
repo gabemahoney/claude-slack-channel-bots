@@ -48,6 +48,7 @@
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -164,6 +165,131 @@ const mcpSessionIdToPersonaKey = new Map<string, string>()
  * Keyed by the MCP session ID (pendingId).
  */
 const pendingSessionMap = new Map<string, PendingSessionEntry>()
+
+/** Maximum hold for one early tool call; expiry does not end session mapping. */
+export const PENDING_SESSION_TOOL_WAIT_MS = 15_000
+/** Maximum time to flush held tool refusals before intentionally closing transport. */
+export const PENDING_SESSION_REFUSAL_DRAIN_MS = 1_000
+
+/** @internal Mapping timer seam; each handle is cleared through its owning clock. */
+export interface PendingSessionMappingClock {
+  setTimeout(callback: () => void, delayMs: number): unknown
+  clearTimeout(handle: unknown): void
+}
+
+const SYSTEM_PENDING_SESSION_MAPPING_CLOCK: PendingSessionMappingClock = {
+  setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
+  clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+}
+
+interface MappedSessionIdentity {
+  entry: SessionEntry
+  key: string
+  incarnation: string | undefined
+}
+
+interface PendingSessionMapping {
+  readonly clock: PendingSessionMappingClock
+  outcome: 'pending' | 'refused' | MappedSessionIdentity
+  waiters: Set<(identity?: MappedSessionIdentity) => void>
+  responses: Map<string | number, () => void>
+  drains: Set<() => void>
+}
+
+const pendingMappings = new WeakMap<PendingSessionEntry, PendingSessionMapping>()
+const entryMappings = new WeakMap<SessionEntry, PendingSessionMapping>()
+const transportMappings = new WeakMap<object, PendingSessionMapping>()
+
+function settleSessionMapping(mapping: PendingSessionMapping, outcome: 'refused' | MappedSessionIdentity): void {
+  if (mapping.outcome !== 'pending') return
+  mapping.outcome = outcome
+  for (const finish of [...mapping.waiters]) finish(outcome === 'refused' ? undefined : outcome)
+}
+
+/** Refuse a pending mapping, including an incomplete promotion of that exact stub. */
+export function refusePendingSessionMapping(pending: PendingSessionEntry): void {
+  const mapping = pendingMappings.get(pending)
+  if (!mapping || typeof mapping.outcome === 'object') return
+  settleSessionMapping(mapping, 'refused')
+  const stub = pending.stub
+  if (stub) {
+    stub.connected = false
+    if (registry.get(stub.personaKey) === stub) registry.delete(stub.personaKey)
+    if (mcpSessionIdToPersonaKey.get(pending.pendingId) === stub.personaKey) {
+      mcpSessionIdToPersonaKey.delete(pending.pendingId)
+    }
+  }
+}
+
+/** Complete the synchronous promotion commit, after HTTP mapping and restart cancellation. */
+export function completePendingSessionMapping(pending: PendingSessionEntry, entry: SessionEntry): boolean {
+  const mapping = pendingMappings.get(pending)
+  if (!mapping || mapping.outcome !== 'pending' || !entry.connected || !entry.personaKey ||
+      (pending.stub !== undefined && pending.stub !== entry) || entry.transport !== pending.transport ||
+      registry.get(entry.personaKey) !== entry || mcpSessionIdToPersonaKey.get(pending.pendingId) !== entry.personaKey) {
+    refusePendingSessionMapping(pending)
+    return false
+  }
+  settleSessionMapping(mapping, { entry, key: entry.personaKey, incarnation: entry.personaIncarnation })
+  return true
+}
+
+/** Shutdown refuses calls synchronously, before stopping HTTP or awaiting service drains. */
+export function refuseAllPendingSessionMappings(): void {
+  for (const pending of pendingSessionMap.values()) refusePendingSessionMapping(pending)
+}
+
+/** Flush already-held refusals concurrently before shutdown stops HTTP. */
+export async function drainPendingSessionResponses(): Promise<void> {
+  await Promise.all([...pendingSessionMap.values()].map(pending =>
+    drainMappingResponses(pendingMappings.get(pending))))
+}
+
+function finishMappingResponse(mapping: PendingSessionMapping, id: string | number): void {
+  const cleanup = mapping.responses.get(id)
+  if (!cleanup) return
+  mapping.responses.delete(id)
+  cleanup()
+  if (mapping.responses.size === 0) for (const finish of [...mapping.drains]) finish()
+}
+
+function waitForSessionMapping(mapping: PendingSessionMapping, id: string | number, signal: AbortSignal): Promise<MappedSessionIdentity | undefined> {
+  if (signal.aborted) return Promise.resolve(undefined)
+  const cancelled = () => finishMappingResponse(mapping, id)
+  mapping.responses.set(id, () => signal.removeEventListener('abort', cancelled))
+  signal.addEventListener('abort', cancelled, { once: true })
+  return new Promise(resolve => {
+    let settled = false
+    const finish = (identity?: MappedSessionIdentity) => {
+      if (settled) return
+      settled = true
+      mapping.clock.clearTimeout(timer)
+      mapping.waiters.delete(finish)
+      signal.removeEventListener('abort', aborted)
+      resolve(identity)
+    }
+    const aborted = () => finish()
+    const timer = mapping.clock.setTimeout(() => finish(), PENDING_SESSION_TOOL_WAIT_MS)
+    mapping.waiters.add(finish)
+    signal.addEventListener('abort', aborted, { once: true })
+    if (signal.aborted) aborted()
+    else if (mapping.outcome !== 'pending') finish(mapping.outcome === 'refused' ? undefined : mapping.outcome)
+  })
+}
+
+function drainMappingResponses(mapping: PendingSessionMapping | undefined): Promise<void> | undefined {
+  if (!mapping || mapping.responses.size === 0) return undefined
+  return new Promise(resolve => {
+    const finish = () => {
+      mapping.clock.clearTimeout(timer)
+      mapping.drains.delete(finish)
+      for (const id of [...mapping.responses.keys()]) finishMappingResponse(mapping, id)
+      resolve()
+    }
+    const timer = mapping.clock.setTimeout(finish, PENDING_SESSION_REFUSAL_DRAIN_MS)
+    mapping.drains.add(finish)
+  })
+}
 
 // ---------------------------------------------------------------------------
 // Roots cwd → persona matching
@@ -417,10 +543,15 @@ export function registerSession(
     if (!pending) {
       throw new Error(`registerSession: no pending session found for ID "${pendingId}"`)
     }
+    if (pendingMappings.get(pending)?.outcome === 'refused') {
+      throw new Error(`registerSession: pending session "${pendingId}" was refused`)
+    }
     transport = pending.transport
     resolvedServer = pending.server
     stub = pending.stub
-    removePendingSession(pendingId)
+    // Detach for promotion without refusing its gate; the initializer completes
+    // the gate only after HTTP registration and restart cancellation.
+    pendingSessionMap.delete(pendingId)
   } else {
     // Fresh registration path
     transport = transportOrPendingId
@@ -475,15 +606,46 @@ export function registerSession(
  * Pass `stub` when the SessionEntry was already created (e.g. in initPendingSession)
  * so that the promotion path in registerSession can mutate it in place rather than
  * creating a new object. This keeps tool handler closures in sync with the registry.
+ * The optional internal clock owns only this session's mapping wait/drain timers.
  */
 export function createPendingSession(
   pendingId: string,
   transport: WebStandardStreamableHTTPServerTransport,
   server: Server,
   stub?: SessionEntry,
+  clock: PendingSessionMappingClock = SYSTEM_PENDING_SESSION_MAPPING_CLOCK,
 ): PendingSessionEntry {
   const entry: PendingSessionEntry = { pendingId, transport, server, createdAt: Date.now(), stub }
+  const mapping: PendingSessionMapping = { clock, outcome: 'pending', waiters: new Set(), responses: new Map(), drains: new Set() }
+  pendingMappings.set(entry, mapping)
+  if (stub) entryMappings.set(stub, mapping)
+  transportMappings.set(transport, mapping)
   pendingSessionMap.set(pendingId, entry)
+
+  // Observe actual SDK response completion, rather than assuming returning
+  // from a tool handler means its response has already been sent.
+  const wire: Transport = server.transport ?? transport
+  transportMappings.set(wire, mapping)
+  if (typeof wire.send === 'function') {
+    const send = wire.send.bind(wire)
+    wire.send = async (message, options) => {
+      try {
+        await send(message, options)
+      } finally {
+        if ('id' in message && !('method' in message) && message.id !== undefined) {
+          finishMappingResponse(mapping, message.id)
+        }
+      }
+    }
+  }
+  const onclose = wire.onclose
+  wire.onclose = () => {
+    if (pendingSessionMap.get(pendingId) === entry) removePendingSession(pendingId)
+    else refusePendingSessionMapping(entry)
+    if (stub) stub.connected = false
+    for (const id of [...mapping.responses.keys()]) finishMappingResponse(mapping, id)
+    onclose?.()
+  }
   return entry
 }
 
@@ -494,6 +656,8 @@ export function getPendingSession(pendingId: string): PendingSessionEntry | unde
 
 /** Remove a pending session. No-op if not found. */
 export function removePendingSession(pendingId: string): void {
+  const pending = pendingSessionMap.get(pendingId)
+  if (pending) refusePendingSessionMapping(pending)
   pendingSessionMap.delete(pendingId)
 }
 
@@ -519,8 +683,13 @@ export async function closePendingSession<T extends { close(): Promise<void> }>(
   transport: T,
   deps: ClosePendingSessionDeps<T>,
 ): Promise<void> {
-  deps.removePending(pendingId)
+  const mapping = transportMappings.get(transport)
+  if (mapping) settleSessionMapping(mapping, 'refused')
+  const pending = pendingSessionMap.get(pendingId)
+  if (!pending || Object.is(pending.transport, transport)) deps.removePending(pendingId)
   deps.stopKeepAlive(transport)
+  const drained = drainMappingResponses(mapping)
+  if (drained) await drained
   try {
     await transport.close()
   } catch {
@@ -1964,31 +2133,46 @@ export function createSessionServer(
     }))
   }
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const { name } = request.params
     const args = (request.params.arguments || {}) as Record<string, any>
+
+    const toolTarget = Object.hasOwn(TOOL_TARGET, name) ? TOOL_TARGET[name] : undefined
+    if (name !== SET_CHANNEL_DELIVERY_TOOL && !toolTarget) return toolError(`Unknown tool: ${name}`)
+
+    const mapping = entryMappings.get(entry)
+    let heldIdentity: MappedSessionIdentity | undefined
+    const heldSessionCurrent = () => !extra.signal.aborted && !!heldIdentity &&
+      heldIdentity.entry === entry && heldIdentity.key === entry.personaKey &&
+      heldIdentity.incarnation === entry.personaIncarnation && entry.connected &&
+      getSessionByPersona(heldIdentity.key) === entry && !!getPersona(heldIdentity.key) &&
+      deps.isPersonaUp?.(heldIdentity.key) !== false && currentSessionLife()
+    if (mapping?.outcome === 'pending') {
+      heldIdentity = await waitForSessionMapping(mapping, extra.requestId, extra.signal)
+      if (!heldSessionCurrent()) return toolError(sessionNotMatchedRefusal(name))
+    } else if (mapping?.outcome === 'refused') {
+      return toolError(sessionNotMatchedRefusal(name))
+    }
 
     // set_channel_delivery has no Slack target, so it never reaches the
     // target lookup, the scope check or the dry-run branch.
     if (name === SET_CHANNEL_DELIVERY_TOOL) return setChannelDelivery(name, args)
-
-    const toolTarget = Object.hasOwn(TOOL_TARGET, name) ? TOOL_TARGET[name] : undefined
-    if (!toolTarget) return toolError(`Unknown tool: ${name}`)
 
     // The calling instance's persona, resolved now (not at session creation).
     const key = entry.personaKey
     if (!key) return toolError(sessionNotMatchedRefusal(name))
     if (!getPersona(key) || !currentSessionLife()) return toolError(personaNotAppliedRefusal(name, key))
     if (name === 'reply' || name === 'react') await deps.onReplyCall?.(key)
+    if (heldIdentity && !heldSessionCurrent()) return toolError(sessionNotMatchedRefusal(name))
     const persona = getPersona(key)
     if (!persona || !currentSessionLife()) return toolError(personaNotAppliedRefusal(name, key))
     // The channel mode, read now with the persona.
     const mode: ChannelMode = deps.getChannelMode?.() ?? 'strict'
 
     // Posting scope, before the dry-run branch.
-    const rawTarget = args[toolTarget.arg]
+    const rawTarget = args[toolTarget!.arg]
     const target = typeof rawTarget === 'string' ? rawTarget : ''
-    const scope = checkCurrentTarget(persona, target, toolTarget.action, mode)
+    const scope = checkCurrentTarget(persona, target, toolTarget!.action, mode)
     if (!scope.allowed) return toolError(scope.message)
 
     if (isDryRun()) return dryRunResult(name, args, scope.kind)
@@ -2043,6 +2227,20 @@ export function getAllSessions(): IterableIterator<SessionEntry> {
 
 /** For testing: reset all state. */
 export function _resetRegistry(): void {
+  refuseAllPendingSessionMappings()
+  const mappings = new Set<PendingSessionMapping>()
+  for (const pending of pendingSessionMap.values()) {
+    const mapping = pendingMappings.get(pending)
+    if (mapping) mappings.add(mapping)
+  }
+  for (const entry of registry.values()) {
+    entry.connected = false
+    const mapping = entryMappings.get(entry)
+    if (mapping) mappings.add(mapping)
+  }
+  for (const mapping of mappings) {
+    for (const id of [...mapping.responses.keys()]) finishMappingResponse(mapping, id)
+  }
   registry.clear()
   mcpSessionIdToPersonaKey.clear()
   pendingSessionMap.clear()

@@ -370,7 +370,7 @@ tests/
                                    #, live against the Slack stub: every hook `command` path of an agent-director-launched persona is an absolute path to an existing executable
                                    # (agent-director's exec-form `command` read verbatim, CSCB's shell-form Stop hook by its first word); agent-director's run the user's agent-director install,
                                    # the reply guard runs the installed package's script
-    test-0-fmk-harness-self-check.sh # Isolated harness, multi-file completion response, typed fault/receipt controls, AD state progression and no production pane parsing
+    test-0-fmk-harness-self-check.sh # Isolated harness, multi-file completion response, typed fault/receipt controls, AD state progression, original early MCP reply/unmatched refusal and native reconnect timer cancellation
     test-13-fmk-switch-over.sh # legs A, B and C, fmk mode on agent-director 0.10.0: fmk scenario 1, the switch-over. From a
                                    # pre-persona 0.10.0 fleet (the published CSCB 0.10.0 on agent-director's 0.10.0 client, two channels seeded by
                                    # `seed_prepersona_fleet`, no server started), it follows the maintained switch-over runbook, steps 1 to 11 once each, read from the
@@ -3429,6 +3429,31 @@ The stub controls below are used by these scenarios and by the real-thread and p
 | `slack_ack_count envelope`, `slack_wait_one_ack envelope [seconds]`, `slack_expect_no_ack envelope seconds`, `slack_envelope_times envelope` | Exact one-push evidence, bounded ACK checks and push/ACK monotonic times. Missing evidence cannot pass as zero ACKs. |
 
 `stub-mcp-session.ts` requests support `group` (submit the whole group in one append), `lose_response` (cancel after headers), and a two-call `_stub_session` pair (`stale`, `replacement`) removed before tools see arguments. Results retain `id`, `session_id`, text/error and loss status; session records retain connection observations. A lost response proves no application outcome: inspect the authority and retry the retained attempt. Test 29 and shared-channel recovery use these controls; the replacement control exercises server-side admission without giving two sessions authority.
+
+Test 0 also launches this fixture with `--early-call <id>` to submit one
+prewritten request immediately after initialize. Only client-side tool POST
+submission is ordered before roots release, independently of the original
+result; there is no server-side arrival acknowledgment.
+
+For 2a, the leg cannot
+fail on fixed code, but may not reach the race on a reverted build. The
+deterministic regression is `tests/server.test.ts`, describe
+`native reconnect mapping (b.a4b)`, over the real SDK with a protocol fence.
+
+The default client still waits for roots before tools, and `connected` still
+means roots accepted. Session records retain initialized/submitted/roots
+release/acceptance/completion/disposal observations.
+
+Test 0 checks one original
+reply and exactly one post under the matched persona token, exact unmatched
+refusal with no post or authority/attempt write, and native registration
+canceling a real disconnect's pending backoff before its due time. It watches
+through the old due time with resumed health reads and no restart work.
+
+This
+uses SDK clients and fake Slack, with no model. Test 0 has no open-mode eligible
+membership fixture for an early `set_channel_delivery`; unit coverage owns
+that separate tool path.
 
 `lib/real-scenario.sh` supplies Test 32’s `real_thread_personas strict-or-open` (two personas, 100,000 joined threads), `real_seed_threads` (before start), `real_thread_workload` (root plus 20 prepared samples), `real_thread_root`, `real_thread_reply n`, `real_thread_writer_start`, `real_thread_concurrent_work n` and `real_thread_membership_write n`. Open-mode writes run through beta’s MCP session; strict-mode writes are beta’s live leave/rejoin events and wait for their own durable event application and settled rescan. `real_thread_now_ms` is monotonic; `real_thread_epoch_ms` shares queue wall time. `real_assert_thread_latency` judges the thread samples, including delayed and hung names, through sr8-evidence.ts. `real_report [arguments…]` captures native usage/receipt evidence, `real_finish` runs the closing safety assertions, and `real_drop_mcp` calls the enabled test endpoint. These helpers make no host agent or Slack calls.
 

@@ -2,7 +2,20 @@ import { setOwnRowSettleServices } from '../src/own-row-settle.ts'
 beforeEach(() => setOwnRowSettleServices({ effectiveWaitMs: () => 0 }))
 afterEach(() => setOwnRowSettleServices())
 import { isSupportedPersona } from '../src/config.ts'
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { Client as McpClient } from '@modelcontextprotocol/sdk/client/index.js'
+import { Server as McpServer } from '@modelcontextprotocol/sdk/server/index.js'
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import { CallToolRequestSchema, ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
+import { pathToFileURL } from 'node:url'
+import * as mappingRegistry from '../src/registry.ts'
+import * as mappingRestart from '../src/restart.ts'
+import { _resetBackoffState, recordFailure } from '../src/backoff.ts'
+import { createChannelDeliveryStore } from '../src/channel-delivery.ts'
+import { createPersonaUpPredicate } from '../src/persona-start.ts'
+import { _buildHandleInitialized, type HandleInitializedDeps } from '../src/server.ts'
+import { botApplications, deliveryAttempt, makeMembershipHarness, membershipPage, SHARED_CHANNEL_IDS } from './test-helpers/shared-channels.ts'
+import { writtenFile } from './test-helpers/credentials.ts'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
 import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
 import { _setDeliveryLifecycle } from '../src/server.ts'
@@ -68,6 +81,8 @@ import {
 } from '../src/checked-kill.ts'
 import {
   DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS,
+  DEFAULT_REPLY_CHUNK_LIMIT,
+  DEFAULT_REPLY_CHUNK_MODE,
   MAX_AGENT_DIRECTOR_CALL_TIMEOUT_MS,
   MCP_SERVER_NAME,
   type Persona,
@@ -4935,5 +4950,641 @@ describe('reconnect adapter respects the checked delivery GONE recovery owner', 
       setDeliveryPersonaLookup(() => undefined)
       h.cleanup()
     }
+  })
+})
+
+// b.a4b: the production initialization orchestrator, real registry/authority
+// and SDK transport share a process. No HTTP server, model or AD binary runs.
+describe('native reconnect mapping (b.a4b)', () => {
+  let root: string
+  let members: ReturnType<typeof makeMembershipHarness>
+  let lines: string[]
+  let results: unknown[]
+  let clients: McpClient[]
+  let finishRoots: Array<() => void>
+  let initializations: Promise<void>[]
+  let consoleSpy: ReturnType<typeof spyOn>
+  let mappingTimers: FakeClock
+  let callOffsets: Record<string, number>
+  let deliveryStore: ReturnType<typeof createChannelDeliveryStore>
+  let attemptSpy: ReturnType<typeof spyOn>
+  let replyCalls: string[]
+  let finishSends: Array<() => void>
+  let originalCalls: Promise<unknown>[]
+
+  beforeEach(async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'native-mapping-')))
+    lines = []; results = []; clients = []; finishRoots = []; initializations = []
+    mappingTimers = createFakeClock()
+    callOffsets = { alpha: 0, beta: 0 }
+    replyCalls = []
+    finishSends = []; originalCalls = []
+    consoleSpy = spyOn(console, 'error').mockImplementation((...args) => { lines.push(args.map(String).join(' ')) })
+    mappingRegistry._resetRegistry()
+    mappingRestart._resetRestartState()
+    _resetBackoffState()
+    members = makeMembershipHarness(root, {
+      realBringUp: true, names: ['alpha', 'beta'],
+      channels: [{ id: SHARED_CHANNEL_IDS.primary, delivery: 'all' }],
+    })
+    await members.start()
+    for (const key of ['alpha', 'beta']) {
+      members.h.stub(members.h.p(key)).script.inventory.push(membershipPage([SHARED_CHANNEL_IDS.primary]))
+    }
+    await members.scan()
+    for (const key of ['alpha', 'beta']) {
+      expect(members.membership.read(key, SHARED_CHANNEL_IDS.primary, 'open').kind).toBe('eligible')
+    }
+    deliveryStore = createChannelDeliveryStore(members.authority,
+      (key, channel) => members.membership.read(key, channel, 'open').kind === 'eligible')
+    attemptSpy = spyOn(deliveryStore, 'attempt')
+  })
+
+  afterEach(async () => {
+    try {
+      // Release a roots barrier even when the deliberately red assertion threw.
+      for (const finish of finishRoots) finish()
+      for (const finish of finishSends) finish()
+      await Promise.all(initializations)
+      await Promise.allSettled(originalCalls)
+      mappingRestart.cancelAllRestartTimers()
+      for (const client of clients) await client.close()
+      mappingRegistry._resetRegistry()
+      expect(mappingTimers.pendingCount()).toBe(0)
+      mappingRestart._resetRestartState()
+      _resetBackoffState()
+      assertNoLeak({ lines, results, membership: members.captured(), authority: writtenFile(members.authority.path) })
+    } finally {
+      attemptSpy.mockRestore()
+      await members.close()
+      consoleSpy.mockRestore()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  function toolDeps(): mappingRegistry.SessionToolDeps {
+    return {
+      getReplySettings: () => ({ reply_chunk_limit: DEFAULT_REPLY_CHUNK_LIMIT, reply_chunk_mode: DEFAULT_REPLY_CHUNK_MODE }),
+      getPersona: members.h.getPersona,
+      clientFor: members.h.clientFor,
+      inboxDir: join(root, 'inbox'),
+      resolveUserName: async (_key, id) => id,
+      consumeAck: () => false,
+      assertSendable: () => {},
+      serverPort: 0,
+      getChannelMode: () => 'open',
+      getChannelDelivery: () => deliveryStore,
+      readChannelMembership: members.membership.read,
+      isPersonaUp: createPersonaUpPredicate(members.h.manager, members.bringUps),
+      onReplyCall: key => { replyCalls.push(key) },
+      log: line => { lines.push(line) },
+    }
+  }
+
+  /** Initialize's real roots/list is parked until this session is released. */
+  async function pendingSession(id: string, rootsPath: string, options: {
+    init?: Partial<HandleInitializedDeps>
+    tool?: Partial<mappingRegistry.SessionToolDeps>
+    roots?: () => { roots: { uri: string }[] }
+    holdResponse?: boolean
+  } = {}) {
+    const roots = Promise.withResolvers<void>()
+    const rootsRequested = Promise.withResolvers<void>()
+    finishRoots.push(() => roots.resolve())
+    const deps = { ...toolDeps(), ...options.tool }
+    const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair()
+    // Registry routing uses the HTTP transport's sessionId; the linked SDK
+    // transport provides the actual wire and close in this in-process test.
+    const transport = Object.assign(serverTransport, { sessionId: id })
+    const sendResponse = Promise.withResolvers<void>()
+    const responseStarted = Promise.withResolvers<void>()
+    const handlerFinished = Promise.withResolvers<unknown>()
+    const toolResults: unknown[] = []
+    const wireEvents: string[] = []
+    finishSends.push(() => sendResponse.resolve())
+    const send = transport.send.bind(transport)
+    transport.send = async (message, sendOptions) => {
+      if ('result' in message && Array.isArray(message.result.content)) {
+        wireEvents.push('response-start')
+        responseStarted.resolve()
+        if (options.holdResponse) await sendResponse.promise
+        await send(message, sendOptions)
+        wireEvents.push('response-sent')
+      } else await send(message, sendOptions)
+    }
+    let closed = false
+    const close = transport.close.bind(transport)
+    transport.close = async () => {
+      if (!closed) { closed = true; wireEvents.push('close') }
+      await close()
+    }
+    const entry: mappingRegistry.SessionEntry = {
+      cwd: '', personaKey: '', transport: transport as any,
+      server: undefined as any, connected: true, peerPort: 0,
+    }
+    // Observe the real handler's return through the SDK's public registration
+    // API. On cancellation/connection loss the SDK suppresses the wire reply,
+    // so a client rejection alone cannot establish the handler's refusal text.
+    const setHandler = McpServer.prototype.setRequestHandler
+    const registration = spyOn(McpServer.prototype, 'setRequestHandler').mockImplementation(function(this: McpServer, schema: any, handler: any) {
+      if (schema !== CallToolRequestSchema) return setHandler.call(this, schema, handler)
+      return setHandler.call(this, schema, async (request: any, extra: any) => {
+        const result = await handler(request, extra)
+        toolResults.push(result); results.push(result); handlerFinished.resolve(result)
+        return result
+      })
+    } as typeof setHandler)
+    let server: ReturnType<typeof mappingRegistry.createSessionServer>
+    try { server = mappingRegistry.createSessionServer(entry, deps) }
+    finally { registration.mockRestore() }
+    entry.server = server
+    const pending = mappingRegistry.createPendingSession(id, entry.transport, server, entry, mappingTimers)
+    const closePending = () => mappingRegistry.closePendingSession(id, transport, {
+      removePending: mappingRegistry.removePendingSession, stopKeepAlive: () => {},
+    })
+    const initialize = _buildHandleInitialized({
+      getPersonas: () => members.authority.config().personas,
+      getIncarnation: key => members.authority.incarnation(key),
+      isRetiring: key => deps.getChannelDelivery!()!.isRetiring(key),
+      isShuttingDown: () => false,
+      waitForSseStream: async () => true,
+      listRoots: async server => {
+        // SDK 1.27 rejects requests on transport close without clearing their
+        // timeout. Abort this fixture-owned request on rejection to dispose it
+        // through the SDK's public cancellation API, without changing its error.
+        const request = new AbortController()
+        try { return await server.listRoots(undefined, { signal: request.signal }) }
+        catch (error) { request.abort(); throw error }
+      },
+      decideSessionAdmission: (cwd, personas) => mappingRegistry.decideSessionAdmission(cwd, personas, {
+        isPersonaUp: deps.isPersonaUp!, describeNotUp: () => 'not up', log: line => { lines.push(line) },
+      }),
+      getPendingSession: mappingRegistry.getPendingSession,
+      closePendingSession: (pendingId, pendingTransport) => mappingRegistry.closePendingSession(pendingId, pendingTransport, {
+        removePending: mappingRegistry.removePendingSession, stopKeepAlive: () => {},
+      }),
+      getSessionByPersona: mappingRegistry.getSessionByPersona,
+      registerSession: mappingRegistry.registerSession,
+      forgetNotConnectedEpisode: () => {},
+      registerMcpSessionId: mappingRegistry.registerMcpSessionId,
+      log: (...values) => { lines.push(values.map(String).join(' ')) },
+      ...options.init,
+    })
+    const initialized = Promise.withResolvers<void>()
+    server.oninitialized = () => {
+      const work = initialize(id, server)
+      initializations.push(work)
+      void work.then(initialized.resolve, initialized.reject)
+    }
+    await server.connect(serverTransport)
+    const client = new McpClient({ name: 'native-reconnect-test', version: '1' }, { capabilities: { roots: { listChanged: false } } })
+    clients.push(client)
+    client.setRequestHandler(ListRootsRequestSchema, async () => {
+      rootsRequested.resolve()
+      await roots.promise
+      return options.roots?.() ?? { roots: [{ uri: pathToFileURL(rootsPath).href }] }
+    })
+    await client.connect(clientTransport)
+    await rootsRequested.promise
+    return {
+      client, entry, pending, transport, server, closePending, toolResults, wireEvents,
+      handlerFinished: handlerFinished.promise, responseStarted: responseStarted.promise,
+      releaseSend: () => sendResponse.resolve(), closed: () => closed,
+      initialized: initialized.promise, release: () => roots.resolve(),
+    }
+  }
+
+  function slackCalls() {
+    return Object.fromEntries(['alpha', 'beta'].map(key => [key, members.h.stub(members.h.p(key)).callLog.slice(callOffsets[key])]))
+  }
+
+  function checkpointSlackCalls() {
+    for (const key of ['alpha', 'beta']) {
+      callOffsets[key] = members.h.stub(members.h.p(key)).callLog.length
+    }
+  }
+
+  function earlyCall(client: McpClient, name: 'reply' | 'set_channel_delivery', label: string, signal?: AbortSignal) {
+    let settled = false
+    const dispose = new AbortController()
+    const original = client.callTool({ name, arguments: name === 'reply'
+      ? { chat_id: SHARED_CHANNEL_IDS.primary, text: label }
+      : deliveryAttempt(label, SHARED_CHANNEL_IDS.primary, 'mentions') }, undefined, { signal: signal ?? dispose.signal })
+    originalCalls.push(original)
+    void original.then(result => { settled = true; results.push(result) }, error => {
+      dispose.abort() // Clear SDK request timers after a transport-loss rejection.
+      settled = true; results.push(String(error))
+    })
+    return { original, settled: () => settled }
+  }
+
+  test.each(['reply', 'set_channel_delivery'] as const)('2a %s: original early calls wait for their own roots, then run once for that persona', async name => {
+    const alpha = await pendingSession('early-alpha', members.h.p('alpha').working_directory)
+    const beta = await pendingSession('early-beta', members.h.p('beta').working_directory)
+    checkpointSlackCalls()
+    const before = readFileSync(members.authority.path)
+    const writesBefore = members.writes.length
+    const a = earlyCall(alpha.client, name, 'alpha-original')
+    const b = earlyCall(beta.client, name, 'beta-original')
+    // InMemoryTransport delivers in order. A subsequent ping round-trip is
+    // a protocol fence: the early request has reached the real handler, and
+    // an immediate refusal would already have settled. No timer is advanced.
+    await Promise.all([alpha.client.ping(), beta.client.ping()])
+    expect(slackCalls()).toEqual({ alpha: [], beta: [] })
+    expect(readFileSync(members.authority.path)).toEqual(before)
+    expect(members.writes).toHaveLength(writesBefore)
+    expect(attemptSpy.mock.calls).toEqual([])
+    expect(replyCalls).toEqual([])
+    expect(a.settled()).toBe(false)
+    expect(b.settled()).toBe(false)
+
+    // Reverse completion order prevents a shared/global gate from granting
+    // alpha's held request beta's authority.
+    beta.release()
+    await beta.initialized
+    const betaResult = await b.original
+    expect(betaResult.isError).toBeUndefined()
+    expect(a.settled()).toBe(false)
+    expect(mappingRegistry.getSessionByPersona('alpha')).toBeUndefined()
+    expect(mappingRegistry.getSessionByPersona('beta')).toBe(beta.entry)
+    if (name === 'reply') {
+      expect(replyCalls).toEqual(['beta'])
+      expect(slackCalls().alpha).toEqual([])
+      expect(members.h.stub(members.h.p('beta')).calls.postMessage.map(p => ({ channel: p.channel, text: 'text' in p ? p.text : undefined })))
+        .toEqual([{ channel: SHARED_CHANNEL_IDS.primary, text: 'beta-original' }])
+    } else {
+      expect(slackCalls()).toEqual({ alpha: [], beta: [] })
+      expect(botApplications(members.authority.snapshot()).map(r => r.key)).toEqual(['beta'])
+      expect(attemptSpy.mock.calls.map((args: unknown[]) => args[0])).toEqual(['beta'])
+    }
+
+    alpha.release()
+    await alpha.initialized
+    const alphaResult = await a.original
+    expect(alphaResult.isError).toBeUndefined()
+    expect(mappingRegistry.getSessionByPersona('alpha')).toBe(alpha.entry)
+    if (name === 'reply') {
+      expect(replyCalls).toEqual(['beta', 'alpha'])
+      for (const key of ['alpha', 'beta']) {
+        const stub = members.h.stub(members.h.p(key))
+        expect(slackCalls()[key]!.map(c => c.method)).toEqual(['chat.postMessage'])
+        expect(stub.calls.postMessage.map(p => ({ channel: p.channel, text: 'text' in p ? p.text : undefined })))
+          .toEqual([{ channel: SHARED_CHANNEL_IDS.primary, text: `${key}-original` }])
+      }
+      expect(readFileSync(members.authority.path)).toEqual(before)
+    } else {
+      expect(slackCalls()).toEqual({ alpha: [], beta: [] })
+      expect(botApplications(members.authority.snapshot()).map(r => ({ key: r.key, channel: r.channel, delivery: r.delivery })))
+        .toEqual(['beta', 'alpha'].map(key => ({ key, channel: SHARED_CHANNEL_IDS.primary, delivery: 'mentions' })))
+      expect(Object.values(members.authority.snapshot().outcomes.botAttempts ?? {})).toHaveLength(2)
+      expect(attemptSpy.mock.calls.map((args: unknown[]) => args[0])).toEqual(['beta', 'alpha'])
+    }
+  })
+
+  test.each(['reply', 'set_channel_delivery'] as const)('%s: unmatched roots refuse the original early call with exact text and no effects', async name => {
+    const unmatched = join(root, 'unmatched')
+    mkdirSync(unmatched)
+    const session = await pendingSession('unmatched', unmatched)
+    checkpointSlackCalls()
+    const before = readFileSync(members.authority.path), writesBefore = members.writes.length
+    const call = earlyCall(session.client, name, 'unmatched-original')
+    await session.client.ping()
+    session.release()
+    const result = await call.original
+    await session.initialized
+    expect(result.isError).toBe(true)
+    expect(result.content).toEqual([{ type: 'text', text: `Tool "${name}" refused: this session is not matched to a persona.` }])
+    expect(slackCalls()).toEqual({ alpha: [], beta: [] })
+    expect(readFileSync(members.authority.path)).toEqual(before)
+    expect(members.writes).toHaveLength(writesBefore)
+    expect(attemptSpy.mock.calls).toEqual([])
+    expect(replyCalls).toEqual([])
+    expect(mappingRegistry.getPendingSession('unmatched')).toBeUndefined()
+    expect(mappingRegistry.getSessionByPersona('alpha')).toBeUndefined()
+    expect(mappingRegistry.getSessionByPersona('beta')).toBeUndefined()
+  })
+
+  function invalidateMappedEntry(entry: mappingRegistry.SessionEntry, kind: 'disconnect' | 'replace' | 'incarnation') {
+    if (kind === 'disconnect') entry.connected = false
+    else if (kind === 'incarnation') entry.personaIncarnation = `${entry.personaIncarnation}-obsolete`
+    else mappingRegistry.registerSession(entry.cwd, entry.personaKey, {} as any, {} as any, entry.personaIncarnation)
+  }
+
+  async function expectBetaControl() {
+    const beta = await pendingSession('unaffected-beta', members.h.p('beta').working_directory)
+    const call = earlyCall(beta.client, 'reply', 'unaffected-beta')
+    await beta.client.ping()
+    expect(call.settled()).toBe(false)
+    beta.release()
+    await beta.initialized
+    expect((await call.original).isError).toBeUndefined()
+    expect(members.h.stub(members.h.p('beta')).calls.postMessage.map(post => 'text' in post ? post.text : undefined))
+      .toEqual(['unaffected-beta'])
+    expect(members.h.stub(members.h.p('beta')).callLog.slice(callOffsets.beta).map(call => call.method)).toEqual(['chat.postMessage'])
+  }
+
+  test.each((['disconnect', 'replace', 'incarnation'] as const).flatMap(kind =>
+    (['reply', 'set_channel_delivery'] as const).map(name => [kind, name] as const)))
+  ('TR1-1 post-wait: %s after mapping completes refuses held %s before any hook or effect', async (kind, name) => {
+    let mapped = false
+    const alpha = await pendingSession('invalidated-at-commit', members.h.p('alpha').working_directory, { init: {
+      completePendingSessionMapping: (pending, entry) => {
+        const completed = mappingRegistry.completePendingSessionMapping(pending, entry)
+        mapped = completed
+        if (completed) invalidateMappedEntry(entry, kind)
+        return completed
+      },
+    } })
+    const before = effectCheckpoint()
+    const call = earlyCall(alpha.client, name, 'obsolete-alpha')
+    await alpha.client.ping()
+    expect(call.settled()).toBe(false)
+    alpha.release()
+    await alpha.initialized
+    expect(mapped).toBe(true)
+    expectRefusal(await call.original, name)
+    expectNoHeldEffects(before)
+    await expectBetaControl()
+    expect(members.h.stub(members.h.p('alpha')).callLog.slice(callOffsets.alpha)).toEqual([])
+    expect(replyCalls).toEqual(['beta'])
+    expect(attemptSpy.mock.calls).toEqual([])
+    expect(readFileSync(members.authority.path)).toEqual(before.bytes)
+    expect(members.writes).toHaveLength(before.writes)
+  })
+
+  test.each(['disconnect', 'replace', 'incarnation'] as const)
+  ('TR1-1 post-hook: %s while the released reply hook is parked refuses before Slack or authority effects', async kind => {
+    const hook = Promise.withResolvers<void>()
+    const entered = Promise.withResolvers<void>()
+    finishSends.push(() => hook.resolve())
+    const alpha = await pendingSession('invalidated-in-hook', members.h.p('alpha').working_directory, { tool: {
+      onReplyCall: async key => { replyCalls.push(key); entered.resolve(); await hook.promise },
+    } })
+    const before = effectCheckpoint()
+    const call = earlyCall(alpha.client, 'reply', 'obsolete-alpha')
+    await alpha.client.ping()
+    expect(call.settled()).toBe(false)
+    alpha.release()
+    await alpha.initialized
+    await entered.promise
+    expect(mappingRegistry.getSessionByPersona('alpha')).toBe(alpha.entry)
+    expect(replyCalls).toEqual(['alpha'])
+    expect(slackCalls()).toEqual({ alpha: [], beta: [] })
+    invalidateMappedEntry(alpha.entry, kind)
+    hook.resolve()
+    expectRefusal(await call.original, 'reply')
+    expect(replyCalls).toEqual(['alpha'])
+    expect(slackCalls()).toEqual({ alpha: [], beta: [] })
+    expect(attemptSpy.mock.calls).toEqual([])
+    expect(readFileSync(members.authority.path)).toEqual(before.bytes)
+    expect(members.writes).toHaveLength(before.writes)
+    await expectBetaControl()
+    expect(members.h.stub(members.h.p('alpha')).callLog.slice(callOffsets.alpha)).toEqual([])
+    expect(replyCalls).toEqual(['alpha', 'beta'])
+    expect(attemptSpy.mock.calls).toEqual([])
+    expect(readFileSync(members.authority.path)).toEqual(before.bytes)
+  })
+
+  function mappingClock() {
+    return mappingTimers
+  }
+
+  function expectRefusal(result: unknown, name: string) {
+    expect(result).toMatchObject({ isError: true })
+    expect((result as { content: unknown }).content).toEqual([
+      { type: 'text', text: `Tool "${name}" refused: this session is not matched to a persona.` },
+    ])
+  }
+
+  function effectCheckpoint() {
+    checkpointSlackCalls()
+    return { bytes: readFileSync(members.authority.path), writes: members.writes.length }
+  }
+
+  function expectNoHeldEffects(before: ReturnType<typeof effectCheckpoint>) {
+    expect(slackCalls()).toEqual({ alpha: [], beta: [] })
+    expect(replyCalls).toEqual([])
+    expect(attemptSpy.mock.calls).toEqual([])
+    expect(readFileSync(members.authority.path)).toEqual(before.bytes)
+    expect(members.writes).toHaveLength(before.writes)
+  }
+
+  const refusalEndings = ['not-up', 'roots-rejected', 'roots-empty', 'changed-incarnation', 'retiring', 'shutdown', 'registry-reset'] as const
+  test.each(refusalEndings.flatMap(ending => (['reply', 'set_channel_delivery'] as const).map(name => [ending, name] as const)))
+  ('%s refuses a held %s through initialization with exact text and no effects, including after late roots', async (ending, name) => {
+    const clock = mappingClock()
+    let shutdown = false, changedLife = false
+    const session = await pendingSession(`negative-${ending}`, members.h.p('alpha').working_directory, {
+      init: {
+        isShuttingDown: () => shutdown,
+        getIncarnation: key => {
+          const incarnation = members.authority.incarnation(key)
+          return changedLife && key === 'alpha' ? `${incarnation}-next-life` : incarnation
+        },
+      },
+      roots: ending === 'roots-rejected' ? () => { throw new Error('fixture roots rejected') }
+        : ending === 'roots-empty' ? () => ({ roots: [] }) : undefined,
+    })
+    const before = effectCheckpoint()
+    const call = earlyCall(session.client, name, `held-${ending}`)
+    await session.client.ping()
+    expect(call.settled()).toBe(false)
+    expectNoHeldEffects(before)
+    if (ending === 'not-up') members.bringUps.cancel('alpha')
+    if (ending === 'changed-incarnation') changedLife = true
+    if (ending === 'retiring') deliveryStore.beginRetiring(['alpha'])
+    if (ending === 'shutdown') {
+      shutdown = true
+      mappingRegistry.refuseAllPendingSessionMappings()
+      expectRefusal(await call.original, name)
+      await mappingRegistry.drainPendingSessionResponses()
+    }
+    if (ending === 'registry-reset') {
+      mappingRegistry._resetRegistry()
+      expectRefusal(await call.original, name)
+    }
+    session.release()
+    expectRefusal(await call.original, name)
+    await session.initialized
+    expect(session.toolResults).toHaveLength(1)
+    expect(mappingRegistry.getPendingSession(session.pending.pendingId)).toBeUndefined()
+    expect(session.wireEvents).toEqual(['response-start', 'response-sent', 'close'])
+    expect(mappingRegistry.getSessionByPersona('alpha')).toBeUndefined()
+    expect(mappingRegistry.getSessionByPersona('beta')).toBeUndefined()
+    expectNoHeldEffects(before)
+    expect(clock.pendingCount()).toBe(0)
+  })
+
+  test.each(['reply', 'set_channel_delivery'] as const)('%s expires only its own wait at PENDING_SESSION_TOOL_WAIT_MS; a later independent call survives and the expired call is not replayed', async name => {
+    const clock = mappingClock()
+    const session = await pendingSession('expiry', members.h.p('alpha').working_directory)
+    const before = effectCheckpoint()
+    const call = earlyCall(session.client, name, 'expires-original')
+    await session.client.ping()
+    expect(call.settled()).toBe(false)
+    await clock.advance(mappingRegistry.PENDING_SESSION_TOOL_WAIT_MS - 1)
+    expect(call.settled()).toBe(false)
+    const sibling = earlyCall(session.client, name, 'independent-later-call')
+    await session.client.ping()
+    expect(sibling.settled()).toBe(false)
+    expectNoHeldEffects(before)
+    await clock.advance(1)
+    expectRefusal(await call.original, name)
+    expect(sibling.settled()).toBe(false)
+    expect(mappingRegistry.getPendingSession('expiry')).toBe(session.pending)
+    expect(session.closed()).toBe(false)
+    expectNoHeldEffects(before)
+    session.release()
+    await session.initialized
+    expect((await sibling.original).isError).toBeUndefined()
+    expect(mappingRegistry.getSessionByPersona('alpha')).toBe(session.entry)
+    expect(session.toolResults).toHaveLength(2)
+    expect(slackCalls().beta).toEqual([])
+    if (name === 'reply') {
+      expect(members.h.stub(members.h.p('alpha')).calls.postMessage.map(post => 'text' in post ? post.text : undefined))
+        .toEqual(['independent-later-call'])
+      expect(slackCalls().alpha!.map(call => call.method)).toEqual(['chat.postMessage'])
+      expect(replyCalls).toEqual(['alpha'])
+      expect(attemptSpy.mock.calls).toEqual([])
+      expect(readFileSync(members.authority.path)).toEqual(before.bytes)
+    } else {
+      expect(slackCalls().alpha).toEqual([])
+      expect(replyCalls).toEqual([])
+      expect(attemptSpy.mock.calls.map((args: unknown[]) => args[0])).toEqual(['alpha'])
+      expect(botApplications(members.authority.snapshot()).map(record => record.key)).toEqual(['alpha'])
+    }
+    expect(clock.pendingCount()).toBe(0)
+  })
+
+  test.each(['reply', 'set_channel_delivery'] as const)('%s request cancellation returns the exact refusal from the real handler with no effects or surviving wait', async name => {
+    const clock = mappingClock()
+    const session = await pendingSession('cancelled-call', members.h.p('alpha').working_directory)
+    const before = effectCheckpoint()
+    const abort = new AbortController()
+    const call = earlyCall(session.client, name, 'cancel-original', abort.signal)
+    const outcome = Promise.allSettled([call.original])
+    await session.client.ping()
+    expect(call.settled()).toBe(false)
+    abort.abort(new Error('fixture request cancelled'))
+    expectRefusal(await session.handlerFinished, name)
+    expect((await outcome)[0]!.status).toBe('rejected')
+    expect(session.wireEvents).toEqual([]) // The SDK does not send canceled responses.
+    expect(clock.pending().filter(timer => timer.delayMs === mappingRegistry.PENDING_SESSION_TOOL_WAIT_MS)).toEqual([])
+    expectNoHeldEffects(before)
+    session.release()
+    await session.initialized
+    expect(mappingRegistry.getSessionByPersona('alpha')).toBe(session.entry)
+    expect(session.toolResults).toHaveLength(1)
+    expectNoHeldEffects(before)
+    expect(clock.pendingCount()).toBe(0)
+  })
+
+  test.each(['reply', 'set_channel_delivery'] as const)('%s transport loss refuses the real handler and prevents late roots from promoting', async name => {
+    const clock = mappingClock()
+    const session = await pendingSession('lost-transport', members.h.p('alpha').working_directory)
+    const before = effectCheckpoint()
+    const call = earlyCall(session.client, name, 'lost-original')
+    const outcome = Promise.allSettled([call.original])
+    await session.client.ping()
+    expect(call.settled()).toBe(false)
+    await session.transport.close()
+    expectRefusal(await session.handlerFinished, name)
+    expect((await outcome)[0]!.status).toBe('rejected')
+    session.release()
+    await session.initialized
+    expect(session.toolResults).toHaveLength(1)
+    expect(mappingRegistry.getPendingSession('lost-transport')).toBeUndefined()
+    expect(mappingRegistry.getSessionByPersona('alpha')).toBeUndefined()
+    expectNoHeldEffects(before)
+    expect(clock.pendingCount()).toBe(0)
+  })
+
+  test.each(['reply', 'set_channel_delivery'] as const)('%s pending-close adapter drains the held refusal before closing, as required by DELETE and GET abort', async name => {
+    const clock = mappingClock()
+    const session = await pendingSession('intentional-close', members.h.p('alpha').working_directory, { holdResponse: true })
+    const before = effectCheckpoint()
+    const call = earlyCall(session.client, name, 'closed-original')
+    await session.client.ping()
+    expect(call.settled()).toBe(false)
+    const closing = session.closePending()
+    await session.responseStarted
+    expect(session.closed()).toBe(false)
+    expect(call.settled()).toBe(false)
+    expectRefusal(await session.handlerFinished, name)
+    expectNoHeldEffects(before)
+    session.releaseSend()
+    expectRefusal(await call.original, name)
+    await closing
+    expect(session.wireEvents).toEqual(['response-start', 'response-sent', 'close'])
+    session.release()
+    await session.initialized
+    expect(mappingRegistry.getSessionByPersona('alpha')).toBeUndefined()
+    expectNoHeldEffects(before)
+    expect(clock.pendingCount()).toBe(0)
+  })
+
+  test('the refusal drain closes at its bound if the response send cannot finish', async () => {
+    const clock = mappingClock()
+    const session = await pendingSession('blocked-drain', members.h.p('alpha').working_directory, { holdResponse: true })
+    const before = effectCheckpoint()
+    const call = earlyCall(session.client, 'reply', 'blocked-original')
+    const outcome = Promise.allSettled([call.original])
+    await session.client.ping()
+    const closing = session.closePending()
+    await session.responseStarted
+    expectRefusal(await session.handlerFinished, 'reply')
+    await clock.advance(mappingRegistry.PENDING_SESSION_REFUSAL_DRAIN_MS - 1)
+    expect(session.closed()).toBe(false)
+    await clock.advance(1)
+    await closing
+    expect(session.closed()).toBe(true)
+    expect((await outcome)[0]!.status).toBe('rejected')
+    session.releaseSend()
+    session.release()
+    await session.initialized
+    await clock.flush()
+    expect(session.wireEvents).toEqual(['response-start', 'close'])
+    expectNoHeldEffects(before)
+    expect(clock.pendingCount()).toBe(0)
+  })
+
+  test.each([0, 2])('2b: native promotion cancels pending restart and preserves %i recorded failures', async failures => {
+    const clock = mappingClock()
+    mappingRestart._setRestartNow(clock.now)
+    const restartBaseSeconds = 0.01
+    const restartWaitMs = 50 // Guide's short-real-restart exception; max backoff here is 40 ms.
+    mappingRestart._setCleanExitRelaunchDelay(restartBaseSeconds / 2)
+    const calls: string[] = []
+    mappingRestart.initRestart({
+      canRestart: createPersonaUpPredicate(members.h.manager, members.bringUps),
+      isSessionAlive: async key => { calls.push(`alive:${key}`); return LIVENESS_READING_LIVE },
+      isSessionConnected: key => mappingRegistry.getSessionByPersona(key)?.connected === true,
+      reconnectSession: async key => { calls.push(`reconnect:${key}`) },
+      launchSession: async key => { calls.push(`launch:${key}`); return true },
+      getRestartDelay: () => restartBaseSeconds,
+      isShuttingDown: () => false,
+      onCapReached: () => {},
+    })
+    for (let n = 0; n < failures; n++) recordFailure('alpha')
+    // Open/park roots before arming the short timer. Releasing roots and the
+    // promotion commit then run entirely through in-memory promise turns.
+    const session = await pendingSession('native-alpha', members.h.p('alpha').working_directory)
+    mappingRestart.scheduleRestart('alpha', members.h.p('alpha').working_directory)
+    expect(mappingRestart.isRestartPendingOrActive('alpha')).toBe(true)
+    session.release()
+    await session.initialized
+    expect(mappingRegistry.getSessionByPersona('alpha')).toBe(session.entry)
+    const pendingAfterConnect = mappingRestart.isRestartPendingOrActive('alpha')
+    const cancelLines = lines.filter(line => line === '[slack] Cancelled restart timer for persona=alpha')
+    const retainedFailures = getFailureCount('alpha')
+    await Bun.sleep(restartWaitMs)
+    expect(pendingAfterConnect).toBe(false)
+    expect(cancelLines).toEqual(['[slack] Cancelled restart timer for persona=alpha'])
+    expect(calls).toEqual([])
+    expect(retainedFailures).toBe(failures)
+    expect(getFailureCount('alpha')).toBe(failures)
+    expect(clock.pendingCount()).toBe(0)
+    // lastCleanExitRelaunchAt has no public reader. Its loop-guard regression
+    // belongs beside the primitive cancellation/history cases in restart.test.ts.
   })
 })

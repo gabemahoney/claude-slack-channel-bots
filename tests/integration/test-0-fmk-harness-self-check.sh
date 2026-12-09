@@ -71,6 +71,14 @@ MCP_SESSION=""
 MCP_STUB_PID=""
 MCP_CLIENT_PID=""
 MCP_FOUND_CLIENT=""
+MCP_WORK=""
+MCP_EARLY_PID=""
+MCP_EARLY_ID=""
+MCP_EARLY_DROP_AT=""
+MCP_EARLY_SCHEDULE_AT=""
+# Original-call completion includes initialize/roots and the fixture's 30 s
+# result deadline. Every wait observes records; no tool submission is retried.
+MCP_EARLY_WAIT_S=40
 # A server log line about a reconnect, relaunch, restart or not-connected
 # persona (case-insensitive ERE).
 MCP_TROUBLE='reconnect|relaunch|restart|not[- ]connected|disconnected'
@@ -668,10 +676,12 @@ nested_own_failure() {
 
 # start_slack_stub <dir> <suffix>: start the Slack stub in a new <dir>,
 # answering ok for the token pair with <suffix> and refusing any other; wait
-# for its ready file; export CSCB_SLACK_API_URL; set SLACK_STUB_PID.
+# for its ready file; export CSCB_SLACK_API_URL; set SLACK_STUB_PID and
+# SCENARIO_SLACK_RECORD for the active stub's post marks and assertions.
 start_slack_stub() {
     local dir="$1" suffix="$2" step="slack stub ${1##*/}" api_url
     mkdir "${dir}" || fail "${step}: could not create ${dir}"
+    SCENARIO_SLACK_RECORD="${dir}/record.jsonl"
     python3 - "${suffix}" << 'EOF' | write_file "${dir}/control.json"
 import json, sys
 print(json.dumps({
@@ -679,7 +689,7 @@ print(json.dumps({
     "default": {"auth": "invalid_auth", "connections": "invalid_auth"},
 }))
 EOF
-    (cd "${dir}" && exec bun "${SCENARIO_FIXTURES}/slack-stub-server.ts" --record "${dir}/record.jsonl" \
+    (cd "${dir}" && exec bun "${SCENARIO_FIXTURES}/slack-stub-server.ts" --record "${SCENARIO_SLACK_RECORD}" \
         --control "${dir}/control.json" --ready-file "${dir}/ready.json") > "${dir}/stub.out" 2>&1 &
     SLACK_STUB_PID=$!
     track_pid "${SLACK_STUB_PID}"
@@ -1784,6 +1794,7 @@ EOF
     MCP_SESSION="${session}"
     MCP_STUB_PID="${stub_pid}"
     MCP_CLIENT_PID="${client_pid}"
+    MCP_WORK="${work}"
 }
 
 # `/mcp reconnect`, as CSCB types it (with the server's name) and bare, into
@@ -1839,6 +1850,173 @@ mcp_new_client() {
     [[ "${pid}" =~ ^[0-9]+$ && "${pid}" != "$1" ]] || return 1
     mcp_log_after "$2" "^stub-mcp-session\[${pid}\]: connected to .* \(session [^,]+, parent ${MCP_STUB_PID}\)\$" || return 1
     MCP_FOUND_CLIENT="${pid}"
+}
+
+# Stop only the transport client: the agent-director row/stub stays waiting.
+# The server's actual disconnect handler, not a fixture call, arms backoff.
+mcp_drop_for_early() {
+    local step="$1" scheduled key n
+    key="$(persona_key "${MCP_NAME}")"
+    scheduled="$(matcher "[slack] Scheduling restart for persona=${key} in ${MCP_RESTART_DELAY_S}s (backoff)")"
+    n="$(count_log "${scheduled}")"
+    MCP_EARLY_DROP_AT="$(now_s)"
+    kill -TERM "${MCP_CLIENT_PID}" || fail "${step}: could not end the old MCP client"
+    wait_until "${MCP_END_WAIT_S}" "${step}: old MCP client still runs" _scenario_pid_gone "${MCP_CLIENT_PID}"
+    wait_for_count "${scheduled}" "$(( n + 1 ))" "${MCP_END_WAIT_S}" "${step}: real session drop never armed backoff"
+    MCP_EARLY_SCHEDULE_AT="$(now_s)"
+    expect_row_state "${step}" "${MCP_INSTANCE_ID}" waiting
+}
+
+# Preseed one request only after the previous client stopped, then launch an
+# independent SDK client. CSCB performs no restart or /mcp reconnect for it.
+# Only client-side submission is ordered before roots release, not server
+# arrival. For 2a, the leg cannot fail on fixed code, but may not reach the
+# race on a reverted build. The deterministic real-SDK/protocol-fence
+# regression is tests/server.test.ts, 'native reconnect mapping (b.a4b)'.
+mcp_start_early() {
+    local dir="$1" text="$2" args config
+    args="$(jq -cn --arg text "${text}" '{chat_id:"C0T0MCP01",text:$text}')"
+    MCP_EARLY_ID="$(stub_session_submit "${dir}" reply "${args}")"
+    printf -v config '{"mcpServers":{"slack-channel-router":{"type":"http","url":"http://127.0.0.1:%s/mcp"}}}' "${SCENARIO_PORT}"
+    bun "${SCENARIO_BIN}/stub-mcp-session.ts" "${config}" "${dir}" --early-call "${MCP_EARLY_ID}" \
+        < /dev/null >> "${MCP_CLIENT_LOG}" 2>&1 &
+    MCP_EARLY_PID=$!
+    track_pid "${MCP_EARLY_PID}"
+}
+
+mcp_early_event() {
+    local file
+    file="$(_scenario_session_file "$1" sessions)"
+    [[ -f "${file}" ]] && jq -se --arg id "$2" --arg event "$3" \
+        'any(.[]; .id == $id and .event == $event)' "${file}" > /dev/null
+}
+
+mcp_expect_early_result() {
+    local step="$1" dir="$2" file result
+    result="$(stub_session_result "${dir}" "${MCP_EARLY_ID}" "${MCP_EARLY_WAIT_S}")"
+    printf '%s: %s: original result %s\n' "${TEST_NAME}" "${step}" "${result}"
+    jq -e '.isError == false and (has("error") | not) and (has("status") | not)' <<< "${result}" > /dev/null \
+        || fail "${step}: the ORIGINAL early reply did not succeed"
+    wait_until "${MCP_EARLY_WAIT_S}" "${step}: original call/roots exchange did not complete" \
+        mcp_early_event "${dir}" "${MCP_EARLY_ID}" early_complete
+    file="$(_scenario_session_file "${dir}" sessions)"
+    jq -se --arg id "${MCP_EARLY_ID}" '
+      [.[] | select(.id == $id)] as $r |
+      ($r | map(select(.event == "early_http_submitted")) | length) == 1 and
+      ([$r[] | .session_id] | unique | length) == 1 and
+      [$r[] | .event | select(. != "request")] ==
+        ["initialized", "early_http_submitted", "roots_released", "roots_accepted", "early_complete"]' "${file}" > /dev/null \
+        || fail "${step}: missing or unordered initialize/submission/roots/original-call evidence"
+}
+
+mcp_expect_one_post() {
+    local step="$1" after="$2" text="$3"
+    # Count every post after the mark, not just a matching subset. The label
+    # is selected by the fake token, so the post proves persona client custody.
+    jq -se --argjson after "${after}" --arg text "${text}" '
+      [.[] | select(.event == "api" and .method == "chat.postMessage" and .seq > $after)] |
+      length == 1 and .[0].label == "mcpv1" and .[0].channel == "C0T0MCP01" and .[0].text == $text' \
+        "${SCENARIO_SLACK_RECORD}" > /dev/null || fail "${step}: expected exactly one post under the matched persona token"
+}
+
+mcp_stop_early() {
+    local step="$1" dir="$2" rc=0
+    stop_tracked_pid "${MCP_EARLY_PID}" 10 "${step}: independent client did not dispose"
+    wait "${MCP_EARLY_PID}" || rc=$?
+    (( rc == 0 )) || fail "${step}: independent client exited ${rc}"
+    mcp_early_event "${dir}" "${MCP_EARLY_ID}" disposed || fail "${step}: no transport disposal record"
+}
+
+# Restore the ordinary stub-owned client for the existing end/reconnect
+# contracts. Its poll must skip the early ID already answered, not retry it.
+mcp_restore_stub_client() {
+    local step="$1" mark old="${MCP_CLIENT_PID}"
+    mark="$(line_count "${MCP_CLIENT_LOG}")"
+    "${SCENARIO_REAL_TMUX}" send-keys -t "${MCP_SESSION}" "/mcp reconnect" Enter \
+        || fail "${step}: could not reconnect the stub's client"
+    wait_until "${MCP_RECONNECT_WAIT_S}" "${step}: no replacement stub-owned client connected" mcp_new_client "${old}" "${mark}"
+    MCP_CLIENT_PID="${MCP_FOUND_CLIENT}"
+}
+
+leg_mcp_early_reply() {
+    local step="MCP early reply" after text="${TEST_NAME} original early reply"
+    mcp_drop_for_early "${step}"
+    after="$(slack_post_mark)"
+    mcp_start_early "${MCP_WORK}" "${text}"
+    mcp_expect_early_result "${step}" "${MCP_WORK}"
+    mcp_expect_one_post "${step}" "${after}" "${text}"
+    mcp_stop_early "${step}" "${MCP_WORK}"
+    mcp_restore_stub_client "${step}"
+}
+
+leg_mcp_early_unmatched() {
+    local step="MCP early unmatched" dir after result file rc=0
+    dir="$(make_workdir mcp-unmatched)"
+    after="$(slack_post_mark)"
+    # Attempt metadata shares this authority file. An unmatched call must
+    # neither post through the live persona nor change any retained attempt.
+    cp "${SLACK_STATE_DIR}/config.json.last-applied" "${SCENARIO_ROOT}/mcp-unmatched-authority.before"
+    mcp_start_early "${dir}" "${TEST_NAME} forbidden unmatched reply"
+    result="$(stub_session_result "${dir}" "${MCP_EARLY_ID}" "${MCP_EARLY_WAIT_S}")"
+    printf '%s: %s: original result %s\n' "${TEST_NAME}" "${step}" "${result}"
+    jq -e '.isError == true and .text == "Tool \"reply\" refused: this session is not matched to a persona." and
+      (has("error") | not) and (has("status") | not)' <<< "${result}" > /dev/null \
+        || fail "${step}: original call lost the exact unmatched-session refusal"
+    wait_until "${MCP_END_WAIT_S}" "${step}: unmatched connection was not disposed" _scenario_pid_gone "${MCP_EARLY_PID}"
+    wait "${MCP_EARLY_PID}" || rc=$?
+    (( rc == 1 )) || fail "${step}: unmatched connection exited ${rc}, expected closed-session exit 1"
+    mcp_early_event "${dir}" "${MCP_EARLY_ID}" disposed || fail "${step}: no unmatched transport disposal record"
+    file="$(_scenario_session_file "${dir}" sessions)"
+    jq -se --arg id "${MCP_EARLY_ID}" '[.[] | select(.id == $id and .event == "early_http_submitted")] | length == 1' \
+        "${file}" > /dev/null || fail "${step}: unmatched original was not submitted exactly once"
+    jq -se --argjson after "${after}" '[.[] | select(.event == "api" and .method == "chat.postMessage" and .seq > $after)] | length == 0' \
+        "${SCENARIO_SLACK_RECORD}" > /dev/null || fail "${step}: unmatched session posted through a persona"
+    cmp -s "${SCENARIO_ROOT}/mcp-unmatched-authority.before" "${SLACK_STATE_DIR}/config.json.last-applied" \
+        || fail "${step}: unmatched session changed authority/attempt storage"
+}
+
+leg_mcp_native_reconnect() {
+    local step="MCP native reconnect" key cancelled n after text="${TEST_NAME} original native reconnect reply"
+    local verb mark status_before cancel_at due window="${SCENARIO_ROOT}/mcp-native-window.log"
+    local -A before=()
+    key="$(persona_key "${MCP_NAME}")"
+    cancelled="$(matcher "[slack] Cancelled restart timer for persona=${key}")"
+    n="$(count_log "${cancelled}")"
+    mark="$(line_count "${SLACK_STATE_DIR}/server.log")"
+    for verb in send-keys spawn resume kill; do before["${verb}"]="$(cscb_ad_count "${verb}" "${MCP_INSTANCE_ID}")"; done
+    mcp_drop_for_early "${step}"
+    after="$(slack_post_mark)"
+    mcp_start_early "${MCP_WORK}" "${text}"
+    # This assertion independently detects 2b: base maps the new session but
+    # keeps the automatic timer. It must cancel BEFORE the original backoff.
+    wait_for_count "${cancelled}" "$(( n + 1 ))" "${MCP_RECONNECT_WAIT_S}" "${step}: native registration did not cancel the armed restart timer"
+    cancel_at="$(now_s)"
+    due="$(seconds_plus "${MCP_EARLY_DROP_AT}" "${MCP_RESTART_DELAY_S}")"
+    time_before "${cancel_at}" "${due}" || fail "${step}: cancellation came after the backoff could expire"
+    mcp_expect_early_result "${step}" "${MCP_WORK}"
+    mcp_expect_one_post "${step}" "${after}" "${text}"
+    status_before="$(cscb_ad_count status "${MCP_INSTANCE_ID}")"
+    wait_until "${MCP_TICKS_WAIT_S}" "${step}: health reads did not resume after native registration" \
+        cscb_count_at_least status "${MCP_INSTANCE_ID}" "$(( status_before + MCP_TICKS ))"
+    # Observe through the old timer's latest possible due time plus one tick.
+    # This is the measured schedule boundary + its configured delay, not a
+    # guessed readiness sleep; it catches the old connected-session skip too.
+    sleep_until "$(seconds_plus "${MCP_EARLY_SCHEDULE_AT}" "$(( MCP_RESTART_DELAY_S + MCP_TICK_S ))")"
+    tail -n "+$(( mark + 1 ))" "${SLACK_STATE_DIR}/server.log" > "${window}"
+    ! grep -qE 'Session already reconnected|Session alive but disconnected|[Rr]elaunching|[Rr]econnecting MCP' "${window}" \
+        || fail "${step}: restart work ran after the native reconnect"
+    for verb in send-keys spawn resume kill; do
+        [[ "$(cscb_ad_count "${verb}" "${MCP_INSTANCE_ID}")" == "${before[${verb}]}" ]] \
+            || fail "${step}: CSCB ran ${verb} during native recovery"
+    done
+    mcp_expect_one_post "${step}" "${after}" "${text}"
+    [[ "$(count_log "${cancelled}")" == "$(( n + 1 ))" ]] || fail "${step}: duplicate restart timer cancellation"
+    expect_row_state "${step}" "${MCP_INSTANCE_ID}" waiting
+    # MCP_TROUBLE is scoped to leg_mcp_session's original healthy window;
+    # this window deliberately contains disconnect/schedule/cancel lines.
+    echo "${TEST_NAME}: ${step}: cancel=${cancel_at} earliest-due=${due}; no restart work through former due time"
+    mcp_stop_early "${step}" "${MCP_WORK}"
+    mcp_restore_stub_client "${step}"
 }
 
 # The mcp_session leg's stub ends (the sentinel, through `stub_type_exit`):
@@ -4309,6 +4487,9 @@ LEGS=(
     live_start
     mcp_session
     mcp_reconnect
+    mcp_early_reply
+    mcp_early_unmatched
+    mcp_native_reconnect
     mcp_end
     slack_stub_record
     harness_include_finished

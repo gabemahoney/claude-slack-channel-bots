@@ -1522,6 +1522,10 @@ credentials workflow, never these requests or chat.
   resolved before fresh-assignment mode and dry-run checks.
   1. Session/access failures include:
      - `Tool "set_channel_delivery" refused: this session is not matched to a persona.`
+       A call made while its new session is still being matched first waits
+       up to 15 seconds for that session to map. The same refusal is returned
+       if the wait expires, matching is refused or the session is no longer
+       current; no channel delivery is changed by that refused call.
      - `Tool "set_channel_delivery" refused: persona key=<key> is not an applied persona.`
      - `Tool "set_channel_delivery" refused for persona "<name>" (key=<key>): this request cannot access or change channel delivery.`
        (an attempt lookup that found the session inactive or the request invalid).
@@ -5215,7 +5219,7 @@ one. A persona renamed and then renamed back does the same. See
 | `[slack] invalid-flags-hold: persona=<key> hold forgotten — it began under agent-director version <version>; nothing is posted or retried` | The persona was held because agent-director rejected its launch; its hold ended with it, with no post and no retry. |
 | `[slack] persona teardown of "<name>" (key=<key>): <step> failed: <error>`, any other step | An internal error. The other steps still ran. Report it as a bug. |
 | `[slack] dry-run: persona teardown of "<name>" (key=<key>): skipping the agent-director kill of cscb_<key>; the row is kept` | Dry run: the instance and its row are left alone; every other step ran. |
-| `[slack] Cancelled restart timer for persona=<key>` | A restart that was pending for it was cancelled. |
+| `[slack] Cancelled restart timer for persona=<key>` | A pending restart timer was cancelled because its session mapped successfully, its persona was torn down or the server is shutting down. Successful native reconnection keeps the failure count, restart limit and clean-exit-loop history. |
 | `[slack] unavailable-retry: persona=<key> stopped[ (pending-only)] — the persona was torn down` | Its retries after an agent-director refusal were stopped. |
 | `[slack] persona teardown of "<name>" (key=<key>): stopping its UNAVAILABLE retry timer before its turn failed: <error>` | An internal error in that stop, for a destructively modified persona; the teardown still runs. Report it as a bug. |
 | `[slack] waitForWaitingAndReconnect: persona=<key> — cancelling its launch's wait for its working row` | Its launch was waiting for a `working` row. The wait is cancelled, so the teardown doesn't wait up to 10 minutes for it. |

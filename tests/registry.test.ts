@@ -90,6 +90,8 @@ import {
   registerMcpSessionId,
   resolveTransportForRequest,
   createPendingSession,
+  completePendingSessionMapping,
+  refusePendingSessionMapping,
   getPendingSession,
   removePendingSession,
   getAllPendingSessions,
@@ -377,6 +379,8 @@ async function openSession(entry: SessionEntry, deps: SessionToolDeps = h.deps) 
   openClients.push(client)
   return {
     client,
+    server,
+    transport: serverTransport,
     call: async (name: string, args: Record<string, unknown>) => {
       const result = (await client.callTool({ name, arguments: args })) as ToolResult
       h.results.push(result)
@@ -606,6 +610,17 @@ describe('resolveTransportForRequest', () => {
 // ---------------------------------------------------------------------------
 
 describe('pending sessions', () => {
+  /** The pending gate observes the same SDK transport that handles the call. */
+  async function openPendingSession(id: string) {
+    const stub = makePendingStub()
+    const session = await openSession(stub)
+    stub.transport = Object.assign(session.transport, { sessionId: id }) as any
+    stub.server = session.server
+    stub.connected = true
+    const pending = createPendingSession(id, stub.transport, stub.server, stub)
+    return { ...session, stub, pending }
+  }
+
   test('create / get / remove / list / reset', () => {
     const transport = makeTransport()
     const server = makeServer()
@@ -685,37 +700,80 @@ describe('pending sessions', () => {
     expect(stub.connected).toBe(true)
   })
 
-  test('a server built on a pending stub refuses tools until promotion, then uses the promoted persona client', async () => {
-    const stub = makePendingStub()
-    const session = await openSession(stub)
-    createPendingSession('pid-live', makeTransport(), makeServer(), stub)
+  test('a server built on a pending stub holds the original tool call until mapping completes, then uses the promoted persona client once', async () => {
+    const session = await openPendingSession('pid-live')
+    const original = session.call('reply', TOOL_ARGS.reply(A_ALL))
+    let settled = false
+    void original.then(() => { settled = true }, () => { settled = true })
+    try {
+      await session.client.ping()
+      expect(settled).toBe(false)
+      expect(totalSlackCalls()).toBe(0)
 
-    const before = await session.call('reply', TOOL_ARGS.reply(A_ALL))
-    expect(before.isError).toBe(true)
-    expect(before.content[0]!.text).toBe('Tool "reply" refused: this session is not matched to a persona.')
-    expect(totalSlackCalls()).toBe(0)
+      const entry = registerSession(h.alpha.working_directory, h.alpha.key, session.pending.pendingId)
+      // Promotion alone must not release a held call before HTTP routing and
+      // the rest of the initialization commit have completed.
+      await session.client.ping()
+      expect(settled).toBe(false)
+      expect(totalSlackCalls()).toBe(0)
+      registerMcpSessionId(session.pending.pendingId, h.alpha.key)
+      expect(completePendingSessionMapping(session.pending, entry)).toBe(true)
 
-    registerSession(h.alpha.working_directory, h.alpha.key, 'pid-live')
-    const after = await session.call('reply', TOOL_ARGS.reply(A_ALL))
+      const result = await original
+      expect(result.isError).toBeUndefined()
+      expect(stubOf(h.alpha).calls.postMessage).toHaveLength(1)
+      expect(slackCallCount(stubOf(h.beta))).toBe(0)
+    } finally {
+      refusePendingSessionMapping(session.pending)
+      await original
+    }
+  })
 
-    expect(after.isError).toBeUndefined()
-    expect(stubOf(h.alpha).calls.postMessage).toHaveLength(1)
-    expect(slackCallCount(stubOf(h.beta))).toBe(0)
+  test('a terminally unmatched pending session refuses the original call with the exact text and no Slack effect', async () => {
+    const session = await openPendingSession('pid-unmatched')
+    const original = session.call('reply', TOOL_ARGS.reply(A_ALL))
+    let settled = false
+    void original.then(() => { settled = true }, () => { settled = true })
+    try {
+      await session.client.ping()
+      expect(settled).toBe(false)
+      expect(totalSlackCalls()).toBe(0)
+      refusePendingSessionMapping(session.pending)
+      const result = await original
+      expect(result.isError).toBe(true)
+      expect(result.content).toEqual([{ type: 'text', text: 'Tool "reply" refused: this session is not matched to a persona.' }])
+      expect(totalSlackCalls()).toBe(0)
+    } finally {
+      refusePendingSessionMapping(session.pending)
+      await original
+    }
   })
 
   test('stand-in persona (key = channel ID) promoted from a pending stub replies to its channel', async () => {
     const standIn = makeStandInPersonaConfig({ C0STAND01: {} }, h.dir).personas[0]!
     h.personas.set(standIn.key, standIn)
     h.clients.set(standIn.key, makeStubSlack({ token: fakeToken(BOT_TOKEN_PREFIX, 'standin') }))
-    const stub = makePendingStub()
-    const session = await openSession(stub)
-    createPendingSession('pid-standin', makeTransport(), makeServer(), stub)
-    registerSession(standIn.working_directory, standIn.key, 'pid-standin')
+    const session = await openPendingSession('pid-standin')
+    const original = session.call('reply', TOOL_ARGS.reply('C0STAND01'))
+    let settled = false
+    void original.then(() => { settled = true }, () => { settled = true })
+    try {
+      await session.client.ping()
+      expect(settled).toBe(false)
+      expect(totalSlackCalls()).toBe(0)
+      const entry = registerSession(standIn.working_directory, standIn.key, session.pending.pendingId)
+      registerMcpSessionId(session.pending.pendingId, standIn.key)
+      expect(completePendingSessionMapping(session.pending, entry)).toBe(true)
 
-    const result = await session.call('reply', TOOL_ARGS.reply('C0STAND01'))
-
-    expect(result.isError).toBeUndefined()
-    expect(h.clients.get('C0STAND01')!.calls.postMessage.map((c) => c.channel)).toEqual(['C0STAND01'])
+      const result = await original
+      expect(result.isError).toBeUndefined()
+      expect(h.clients.get('C0STAND01')!.calls.postMessage.map((c) => c.channel)).toEqual(['C0STAND01'])
+      expect(slackCallCount(stubOf(h.alpha))).toBe(0)
+      expect(slackCallCount(stubOf(h.beta))).toBe(0)
+    } finally {
+      refusePendingSessionMapping(session.pending)
+      await original
+    }
   })
 })
 
