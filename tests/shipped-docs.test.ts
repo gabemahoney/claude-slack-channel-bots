@@ -10740,6 +10740,10 @@ const AGENT_DELIVERY_STOP_ROWS: readonly DocRow[] = [
   ]],
 ]
 
+const WIZARD_STATE_DIRECTORY_HEADING = /^### .*\bState directory and config\.json$/
+const WIZARD_SERVER_STATE_HEADING = /^### .*\bDetect the server state$/
+const WIZARD_AGENT_DELIVERY_HEADING = /^#### .*\bAgent Delivery$/
+
 const AGENT_DELIVERY_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
   ...AGENT_DELIVERY_STOP_ROWS.map(row => [RUNBOOK_DOC, row] as const),
   [CONFIGURATION_DOC, ['delivery field row refers Typed and removal edits to paired timing guidance', tableRowOf('### Persona fields', code('agent_delivery')), [
@@ -10764,14 +10768,14 @@ const AGENT_DELIVERY_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[]
     '(configuration.md#persona-fields)', DOC_BEFORE_PREVIEW,
     /next fresh start or resume[^.]*keeps its Conversation/i,
   ]]],
-  [WIZARD_FILE, ['inventory Typed repair removes timing in the same config edit', sectionOf(WIZARD_FILE, '### Step 2 — State directory and config.json'), [
+  [WIZARD_FILE, ['inventory Typed repair removes timing in the same config edit', sectionOf(WIZARD_FILE, WIZARD_STATE_DIRECTORY_HEADING), [
     /Typed.{0,32}remov\w*.{0,24}`busy_send_timing`/is, /`config\.json`(?:\s+[\w-]+){0,2}\s+edit\b/i, DOC_SAME_EDIT, DOC_BEFORE_PREVIEW,
     '(../../docs/configuration.md#persona-fields)',
   ]]],
-  [WIZARD_FILE, ['current Typed repair removes timing before confirmation', sectionOf(WIZARD_FILE, '### Step 3 — Detect the server state'), [
+  [WIZARD_FILE, ['current Typed repair removes timing before confirmation', sectionOf(WIZARD_FILE, WIZARD_SERVER_STATE_HEADING), [
     /write only `config\.json`/i, /Typed repair.{0,32}remov\w*.{0,24}`busy_send_timing`/is, DOC_SAME_EDIT, DOC_BEFORE_PREVIEW,
   ]]],
-  [WIZARD_FILE, ['delivery choice pairs Typed or deliberate removal with timing removal', sectionOf(WIZARD_FILE, '#### 5.8 Agent Delivery'), [
+  [WIZARD_FILE, ['delivery choice pairs Typed or deliberate removal with timing removal', sectionOf(WIZARD_FILE, WIZARD_AGENT_DELIVERY_HEADING), [
     /Typed.{0,32}remov\w*.{0,32}delivery declaration/i, /remov\w*.{0,24}`busy_send_timing`/i, /config-only edit/i, DOC_SAME_EDIT, DOC_BEFORE_PREVIEW,
     '(../../docs/configuration.md#persona-fields)',
   ]]],
@@ -10903,6 +10907,24 @@ describe('required Agent Delivery and retained bridge documentation', () => {
   })
 
   const cases = AGENT_DELIVERY_DOC_ROWS.map(([file, [element, passage, required]]) => [file, element, passage, required] as const)
+  test.each([
+    ['inventory Typed repair removes timing in the same config edit', WIZARD_STATE_DIRECTORY_HEADING, 3],
+    ['current Typed repair removes timing before confirmation', WIZARD_SERVER_STATE_HEADING, 3],
+    ['delivery choice pairs Typed or deliberate removal with timing removal', WIZARD_AGENT_DELIVERY_HEADING, 4],
+  ] as const)('self-check: %s — renumber passes, title rename fails', (element, heading, level) => {
+    const rows = cases.filter(([file, label]) => file === WIZARD_FILE && label === element)
+    expect(rows).toHaveLength(1)
+    const [, , passage, required] = rows[0]
+    const original = operatorText(WIZARD_FILE)
+    expect(headings(original).filter(h => heading.test(h.text)).map(h => h.level)).toEqual([level])
+    const renumbered = withLineEdited(original, line => heading.test(line), line => line.replace(/\d+/g, '99'))
+    expect(renumbered).not.toBe(original)
+    expect(docRowProblems(passage, required, renumbered)).toEqual([])
+    const renamed = withLineEdited(original, line => heading.test(line), line => `${line} again`)
+    expect(renamed).not.toBe(original)
+    expect(docRowProblems(passage, required, renamed)).toEqual([`${WIZARD_FILE} has no heading matching ${String(heading)}`])
+  })
+
   test('paired-edit passages accept wording insertions within their obligations', () => {
     const changed: string[] = []
     for (const [file, element, passage, required] of cases.filter(([file]) => file !== RUNBOOK_DOC)) {
