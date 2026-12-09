@@ -1259,8 +1259,8 @@ watchdog and lock controls prove no native result.
 The shim reads `agent-director-shim.faults` beside its log on every call,
 without fault environment variables. Each line is
 `<verb> <match> <action> <count> [<instance>:<ts>]`. Matchers are `*`,
-`key=Enter`, `no_enter`, `send_mode=wait_turn` (the actual `--send-mode`
-argument) and `instance=<id>` (the actual `--instance-id` argument).
+`key=Enter`, `no_enter`, `send_mode=steer_turn`, `send_mode=wait_turn` (the actual
+`--send-mode` argument) and `instance=<id>` (the actual `--instance-id` argument).
 The optional target is for `send-keys` only: it binds the instance and the
 Slack message's six-decimal timestamp in the channel header. An Enter-only
 call uses that instance's last text header. Rules are consumed by count under
@@ -6286,7 +6286,7 @@ Test 32 measures strict/open thread-selected real-agent deliveries alongside its
 
 Busy Send timing coverage (`b.p22`): Test 72 explicitly sets `after_turn` on its Busy Send Bot and retains that mode through fresh launches, resumes and reconnects. Default real fault lanes 32/33/35/36/37/104 and the covered regressions match `send_mode=steer_turn`; direct AD custody setup/control fixtures still explicitly select `wait_turn`. The shim matches each literal requested mode, including equals-form flags.
 
-Heavy Test 101 runs two isolated contained timing legs under its existing selector. One starts with no timing key (`next_step`); the other starts with `after_turn`. Each uses four separate foreground tool calls, requires the exact accepted message at the next step before any turn end for `next_step`, and after the tool turn ends for `after_turn`. It confirms the opposite choice before kill/recovery, then proves the resumed same Conversation uses that choice in another multi-step turn. All existing receipt audits and strict refusal/permission/recovery proofs remain. The native receipt parser fails closed on any unmeasured PostToolBatch transcript representation; a supported measured fixture is required before that runtime can qualify. These scenario changes have not been run with a model.
+Heavy Test 101 runs two isolated contained timing legs under its existing selector. One starts with no timing key (`next_step`); the other starts with `after_turn`. Each uses four separate foreground tool calls, requires the exact accepted message at the next step before any turn end for `next_step`, and after the tool turn ends for `after_turn`. It confirms the opposite choice before kill/recovery, then proves the resumed same Conversation uses that choice in another multi-step turn. All existing receipt audits and strict refusal/permission/recovery proofs remain. The native receipt parser fails closed on any unmeasured PostToolBatch transcript representation; a supported measured fixture is required before that runtime can qualify. A qualifying run must prove both timing legs and their same-Conversation recovery checks; retain the code commit, package identity, Claude Code versions, each invocation's verdict and evidence location with the gate records. Keep run status on tickets; this evidence does not replace the separate Published-client FULL gate.
 
 Select it with `bun scripts/sched-lanes/sched-lanes.ts <full-commit-sha> --output <new-dir> --claude-versions 2.1.280,2.1.296 --heavy-scripts test-101-fmk-real-busy.sh`. This selects all three trials per version and both internal timing legs; the resulting SELECTIVE verdict is not a full release gate.
 
