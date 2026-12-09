@@ -26,7 +26,7 @@
 
 import { describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { PHASE1_RUNBOOK_DOC, PHASE1_RUNBOOK_SECTION_TITLE } from '../src/ad-version-gate.ts'
 import { requiredSection } from './test-helpers/markdown.ts'
@@ -273,14 +273,22 @@ test('test-13 explicitly proves earlier-release provenance before the fresh upgr
 })
 
 describe('b.knz: test-13 authoritative pending samples', () => {
-  // Run only the sampler checks over synthetic AD replies, never the scenario.
+  // Run only the sampler and checks over synthetic AD replies, never the scenario.
   const script = readRepoFile(SCRIPT_FILE)
+  // The optional ID helper is introduced by b.mv2; retaining this fallback
+  // lets the same regressions demonstrate RED on the original script.
+  const samplerStart = script.indexOf('pending_sample_ids()')
+  const sampler = script.slice(samplerStart < 0 ? script.indexOf('pending_sampler()') : samplerStart, script.indexOf('\nsampler_gone()'))
+  const idsHelper = samplerStart < 0 ? '' : script.slice(samplerStart, script.indexOf('\npending_sampler()'))
   const checks = script.slice(script.indexOf('declare -A SEEN_PENDING=()'), script.indexOf('\ntrail_fresh_pending()'))
   const insideStart = script.indexOf('samples_inside_pending()')
   const inside = script.slice(insideStart, script.indexOf('\n}\n', insideStart) + 3)
   if (!checks.startsWith('declare -A') || !inside.endsWith('\n}\n')) throw new Error('pending sample checks not found')
 
-  function runSamples(rows: object[][], commands: string) {
+  type SampleRow = { instance_id: string; state: string; launch_started_at?: string | null }
+  type GetReply = { row?: object; raw?: string; rc?: number; missing?: 'capture' | 'status' }
+
+  function runSamples(rows: SampleRow[][], commands: string, gets?: GetReply[][]) {
     const root = mkdtempSync('/tmp/cscb-pending-regression-')
     try {
       for (const [index, spawns] of rows.entries()) {
@@ -288,13 +296,26 @@ describe('b.knz: test-13 authoritative pending samples', () => {
         writeFileSync(join(root, `${n}.out`), JSON.stringify({ spawns }))
         writeFileSync(join(root, `${n}.at`), `${n * 10} ${n * 10 + 1} 0\n`)
         writeFileSync(join(root, `${n}.err`), '')
+        const pendingRows = spawns.filter(row => row.state === 'pending')
+        writeFileSync(join(root, `${n}.ids`), pendingRows.map(row => `${row.instance_id}\n`).join(''))
+        mkdirSync(join(root, `${n}.gets`))
+        // Existing b.knz cases model the old Full Row list with an identical
+        // get; b.mv2 cases below always supply independent get evidence.
+        const replies: GetReply[] = gets?.[index] ?? pendingRows.map(row => ({ row }))
+        for (const [ordinal, reply] of replies.entries()) {
+          if (reply.missing === 'capture') continue
+          const base = join(root, `${n}.gets`, `${ordinal + 1}`)
+          writeFileSync(`${base}.out`, reply.raw ?? JSON.stringify(reply.row ?? null))
+          writeFileSync(`${base}.err`, 'synthetic get error\n')
+          if (reply.missing !== 'status') writeFileSync(`${base}.rc`, `${reply.rc ?? 0}\n`)
+        }
       }
       return spawnSync('bash', ['-c', [
         'set -euo pipefail',
         'PENDING_SAMPLES="$HOME"',
         'TRAIL_WAITING_US=35',
         'fail() { printf "FAIL: test-13-fmk-switch-over: %s\\n" "$*" >&2; exit 1; }',
-        checks, inside, commands,
+        idsHelper, checks, inside, commands,
       ].join('\n')], {
         env: hostSafeChildEnv(root, { tools: ['bash', 'jq', 'head'], extras: { SLACK_STATE_DIR: join(root, 'state') } }),
         encoding: 'utf8', timeout: 2000,
@@ -307,6 +328,114 @@ describe('b.knz: test-13 authoritative pending samples', () => {
   const id = 'cscb_t13_bravo'
   const pending = { instance_id: id, state: 'pending', launch_started_at: '2026-12-02T17:15:48Z' }
   const moved = { instance_id: id, state: 'waiting' }
+  const light = { instance_id: id, state: 'pending' }
+
+  test('b.mv2: Light Row pending uses the launch start from its get', () => {
+    const result = runSamples([[light]], 'check_pending_samples', [[{ row: pending }]])
+    expect(result.error).toBeUndefined()
+    expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' })
+  })
+
+  test.each(['waiting', 'working', 'ask_user', 'check_permission', 'ended', 'missing'])('b.mv2: a get already %s is moved-on while list still supplies the pending interval', state => {
+    const result = runSamples([[light]], [
+      'check_pending_samples',
+      `samples_inside_pending ${id}`,
+      'printf "pending=%s moved=%s from=%s to=%s inside=%s\\n" "${SEEN_PENDING[cscb_t13_bravo]}" "$MOVED_ON" "$PENDING_FROM_US" "$PENDING_TO_US" "$INSIDE"',
+    ].join('\n'), [[{ row: { instance_id: id, state } }]])
+    expect(result.error).toBeUndefined()
+    expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' })
+    expect(result.stdout).toBe('pending=1 moved=1 from=11 to=10 inside=0\n')
+  })
+
+  test.each([undefined, null])('b.mv2: still-pending get with launch start %s fails even if the old full list has one', launch_started_at => {
+    const result = runSamples([[pending]], 'check_pending_samples', [[{ row: { ...light, launch_started_at } }]])
+    expect(result.error).toBeUndefined()
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain(`${id} (pending, launch_started_at none)`)
+  })
+
+  test.each([
+    ['no capture', { missing: 'capture' }],
+    ['no exit status', { row: pending, missing: 'status' }],
+    ['failed get', { row: pending, rc: 7 }],
+    ['invalid JSON', { raw: '{' }],
+    ['multiple JSON replies', { raw: `${JSON.stringify(pending)}\n${JSON.stringify(pending)}` }],
+    ['wrong instance', { row: { ...pending, instance_id: 'foreign' } }],
+    ['missing instance', { row: { state: 'waiting' } }],
+    ['missing state', { row: { instance_id: id } }],
+    ['invalid state', { row: { instance_id: id, state: 'unknown' } }],
+  ] satisfies Array<[string, GetReply]>)('b.mv2: %s get evidence fails instead of counting moved-on', (_label, reply) => {
+    const result = runSamples([[pending]], 'check_pending_samples', [[reply]])
+    expect(result.error).toBeUndefined()
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('step 10: the pending sample 1')
+  })
+
+  function runSampler(spawns: object[], getRc = 0) {
+    const root = mkdtempSync('/tmp/cscb-pending-sampler-')
+    try {
+      writeFileSync(join(root, 'list.json'), JSON.stringify({ spawns }))
+      const result = spawnSync('bash', ['-c', [
+        'set -euo pipefail',
+        'PENDING_SAMPLES="$HOME"',
+        'fail() { printf "FAIL: %s\\n" "$*" >&2; exit 1; }',
+        // A get advances the deterministic clock past the list end. The
+        // stop arrives inside list, so all gets must finish before exit.
+        'printf "10\\n" > "$HOME/clock"',
+        'now_us() { cat "$HOME/clock"; }',
+        'ad() {',
+        '  printf "%s\\n" "$*" >> "$HOME/calls"',
+        '  case "$1" in',
+        '    list) printf "11\\n" > "$HOME/clock"; cat "$HOME/list.json"; : > "$HOME/stop" ;;',
+        `    get) printf "99\\n" > "$HOME/clock"; printf '{"instance_id":"%s","state":"waiting"}\\n' "$3"; printf "get diagnostic\\n" >&2; return ${getRc} ;;`,
+        '    *) return 99 ;;',
+        '  esac',
+        '}',
+        sampler, 'pending_sampler',
+      ].join('\n')], {
+        env: hostSafeChildEnv(root, { tools: ['bash', 'jq', 'head', 'mkdir', 'cat'], extras: { SLACK_STATE_DIR: join(root, 'state') } }),
+        encoding: 'utf8', timeout: 2000,
+      })
+      function captured(path: string) {
+        return existsSync(join(root, path)) ? readFileSync(join(root, path), 'utf8') : null
+      }
+      return {
+        result, calls: captured('calls'), at: captured('1.at'), ids: captured('1.ids'),
+        gets: [1, 2].map(n => ({ out: captured(`1.gets/${n}.out`), err: captured(`1.gets/${n}.err`), rc: captured(`1.gets/${n}.rc`) })),
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  }
+
+  test.each([0, 7])('b.mv2: sampler records each get and rc=%s after list timestamps, finishing the stopped sample', rc => {
+    const other = { instance_id: 'cscb_t13_alpha', state: 'pending' }
+    const capture = runSampler([light, moved, other], rc)
+    expect(capture.result.error).toBeUndefined()
+    expect({ status: capture.result.status, stderr: capture.result.stderr }).toEqual({ status: 0, stderr: '' })
+    expect(capture.calls).toBe(`list --state pending\nget --instance-id ${id}\nget --instance-id ${other.instance_id}\n`)
+    expect(capture.at).toBe('10 11 0\n')
+    expect(capture.ids).toBe(`${id}\n${other.instance_id}\n`)
+    expect(capture.gets).toEqual([id, other.instance_id].map(instance_id => ({
+      out: `${JSON.stringify({ instance_id, state: 'waiting' })}\n`, err: 'get diagnostic\n', rc: `${rc}\n`,
+    })))
+  })
+
+  test.each([['empty', []], ['moved-on', [moved]]] satisfies Array<[string, SampleRow[]]>)('b.mv2: sampler with %s selection makes no get', (_label, spawns) => {
+    const capture = runSampler(spawns)
+    expect(capture.result.error).toBeUndefined()
+    expect(capture.result.status).toBe(0)
+    expect(capture.calls).toBe('list --state pending\n')
+    expect(capture.gets).toEqual([{ out: null, err: null, rc: null }, { out: null, err: null, rc: null }])
+  })
+
+  test('b.mv2: invalid pending instance ID fails capture instead of silently losing the get', () => {
+    const capture = runSampler([{ state: 'pending', instance_id: null }])
+    expect(capture.result.error).toBeUndefined()
+    expect(capture.result.status).toBe(1)
+    expect(capture.result.stderr).toContain('pending sample 1')
+    expect(capture.calls).toBe('list --state pending\n')
+  })
 
   test('moved-on rows pass and only pending sightings count or start the pending stretch', () => {
     const result = runSamples([[moved], [pending], [pending], [moved]], [
