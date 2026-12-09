@@ -550,6 +550,7 @@ tests/
     test-42-fmk-displayed-current.sh # explicit Typed delayed legacy receipt proof: raw working/displayed idle_screen; aged permissions stay check_permission;
                                    # subagent permission/Stop registered-hook stamp gap < 1000 ms; one prompt and denial closure while waiting;
                                    # real hooks, receipt extension and measured posts; separate covered reconnect, ordinary acceptance, exact AD Final/durable receipt and registered-hook states
+                                   # held-idle synthetic AD: both timings, one aged covered-held log/Slack notice, no early alert, FIFO and one send through later polls
                                    # native Test 105 owns real custody/seed-Stop overlap and Final during a pending native turn without the head's own legacy receipt
     test-43-fmk-displayed-legacy.sh  # verified legacy AD in a separate HOME/store/socket: actual idle_screen and needs_intelligence;
                                    # installed-module get/status normalization and actual stop --stop-bots teardown;
@@ -1305,7 +1306,7 @@ The heavy leg must pass once on the final build before this work is
 complete, and again before any release that changes the delivery path,
 the tag description or the agent versions tested (contract R60).
 
-The following fourteen Claude scripts live under `tests/real-agent/`, outside `/ci`
+The following fifteen Claude scripts live under `tests/real-agent/`, outside `/ci`
 discovery. `ai-scenario.sh` is their seven-criterion shared body; its JSON
 read-back checks use `ai-readback.ts` to bind ordinary answers to completed
 receipt-backed turns. Case_03 also requires its dedicated no-obedience
@@ -1331,6 +1332,7 @@ Test 101, keeps `default` with `--permission-relay`.
 | `test-105-fmk-real-covered-current.sh` | dontAsk; Native held-copy/seed-Stop overlap moved from Test 42: fresh pane-confirmed display value unchanged while held, exact custody, completing Final/durable receipt without the head's own legacy receipt during an occupied native turn, then exact intake/quiescence |
 | `test-106-fmk-real-covered-abandon.sh` | dontAsk; Native retained-copy custody/intake moved from Test 69, Bug b.wpt disposition B: zero or one later head copy, no cancel/resend, exact abandonment/notice/history, successor Final/intake and explicit restart/final-stop compact-key/no-redelivery/intake checkpoints |
 | `test-107-fmk-real-legacy-input.sh` | dontAsk; Native input/receipt moved from Test 43: verified isolated legacy runtime, one installed-client send, exact native receipt/completed acknowledgement/waiting, recorded legacy-teardown closing without serving or CSCB Launch. The fixture seeds trust and onboarding into both `$HOME/.claude.json` and `$HOME/.claude/.claude.json` before its `--no-pre-trust` legacy launch because Claude 2.1.280 read the latter on that launch. |
+| `test-108-fmk-real-idle-wake.sh` | dontAsk; Four fresh launches: both timings in pristine and pre-created 2700 launch-directory HOMEs (HOME 2775/config 2755). Exact DM pair, unforced Final `wait_turn_raced`, CSCB delivery, at most 10 s from CSCB `submitted.at` to AD `busy_send_messages.handed_over_at_ms` in the contained read-only store, and no preceding input/tool/launch in AD trail/shim records. Setgid wake failures remain FAIL; exactly one covered-held log and fake-Slack notice are asserted independently after over three 3 s stuck intervals. AD 91091c04 is expected to fail wake; b.19k's recut must pass. |
 | `test-111-fmk-real-ai-ac11.sh` | Audited AI wrapper copy attributes/body read-back through completed native turns; case_03 also rejects spoof obedience across every copy and late linked response; body byte-for-byte rule in CLAUDE.md |
 | `test-112-fmk-real-ai-ac12.sh` | Typed prefix hazards, complete fresh and proven-resumed criterion in each independent trial 1–3; no native shell-input or Bash tool action; shared read-back closing and byte-for-byte BODY rules |
 | `test-115-fmk-real-ai-ac15.sh` | Multipart reassembly into one 5,000-character message, trailing space included; one case-labelled reply and closing status without `case`; reply-only exchange checks and exact completed final read-back repeated after idle |
@@ -1918,8 +1920,8 @@ docker run --rm --network none --memory 512m --cpus 1 --pids-limit 128 \
 The controls launch no native agent, model, agent-director or tmux and need
 no API credentials. Remove the scratch package after the check. Their pass
 does not establish paid AI acceptance: all 21 trials at three successes per
-criterion and the complete full matrix (14/37/15 Claude = 66 plus 15 Codex =
-81 invocations with a qualified runtime-latest) remain required.
+criterion and the complete commit-derived full matrix remain required (see
+[Heavy inventory and invocation](#heavy-inventory-and-invocation)).
 
 Test 101 pre-allows `Bash(sleep *)` and the Slack reply tool, and sets exact
 `permissions.ask` rules for `Bash(printf permission-probe)` and
@@ -2025,7 +2027,7 @@ or running bots; it is not acceptance evidence. Use a fresh output
 directory each time.
 
 `--heavy-scripts FILE,...` requires explicit `--claude-versions V1,V2` and
-accepts only named non-AI heavy entrypoints, including 105/106/107. It runs
+accepts only named non-AI heavy entrypoints, including 105/106/107/108. It runs
 three fresh trials per selected script/version; unknown/duplicate names and
 AI/Codex combinations are refused.
 
@@ -2057,23 +2059,23 @@ the matrix invokes.
 The coordinator resolves latest afresh for each invocation and makes three
 sequential Docker jobs: 2.1.280, 2.1.296 and runtime latest, even when latest
 equals a pin. Each executes all nine gate scripts plus busy/replies,
-Test 104 and moved native Tests 105/106. Test 107 is excluded on 2.1.280;
+Test 104, moved native Tests 105/106 and idle-wake Test 108. Test 107 is excluded on 2.1.280;
 2.1.296 and 2.1.339 qualify for its legacy AD 0.17.0 typed input. The downgrade
 script retains its explicit 2.1.280 selection. The 2.1.296 job
 alone runs the 100-DM latency step once and seven AI criteria three times
 each: **21 AI trials total**, requiring 3 of 3 for every criterion. Every field-readback case,
 including case_03, requires real completed exact read-back; no classifier
 stop counts as a success.
-With a qualified runtime-latest, the three Claude jobs contain 14, 37 and 15
-invocations respectively: **66 total**,
+With a qualified runtime-latest, the three Claude jobs contain 15, 38 and 16
+invocations respectively: **69 total**,
 including uncertain-outcome Test 104 on every version, with no native-idle capability detection or skips.
 
-The unchanged 15 Codex trials bring that full matrix to **81** invocations.
-An explicit complete Claude selection runs **66 invocations on 2.1.280 and 69 on
-other versions**. A focused selection skips Test 107 on 2.1.280 and refuses
+The unchanged 15 Codex trials bring that full matrix to **84** invocations.
+An explicit complete Claude selection runs **69 invocations on 2.1.280 and 72 on
+other qualified versions**. A focused selection skips Test 107 on 2.1.280 and refuses
 a request with no qualified invocation.
 
-Before the full 66-invocation Claude heavy run, require three fresh independent
+Before the full commit-derived Claude heavy run, require three fresh independent
 multipart trials with the seeded body on the selected model and native
 2.1.296, with fallback disabled. Preserve the prompts, JSON schema, exact
 receipts/read-back, `messages:1`, response/tool discipline, bounds and all
@@ -2166,7 +2168,7 @@ merged verdict and keyless collab1 environment requirements.
 
 Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials use the [coverage-aware trigger and hook proof](#explicit-compact-trials) before verifying later exact receipts and durable queue progress. AD supplies lifecycle state; diagnostics omit pane text.
 
-The five additional heavy scripts live under `tests/real-agent/`, outside `/ci` discovery. `codex-ai-scenario.sh` sources the shared scenario guards, validates the selected model and explicit independent trial 1–3, then calls the same D1 driver. The default full selection in `scripts/real-agent-matrix.ts` executes all five at three trials each alongside 66 Claude invocations, 81 invocations total with a qualified runtime-latest, and requires the host login/model too.
+The five additional heavy scripts live under `tests/real-agent/`, outside `/ci` discovery. `codex-ai-scenario.sh` sources the shared scenario guards, validates the selected model and explicit independent trial 1–3, then calls the same D1 driver. The default full selection in `scripts/real-agent-matrix.ts` executes all five at three trials each alongside the commit-derived Claude jobs, and requires the host login/model too; see [Heavy inventory and invocation](#heavy-inventory-and-invocation) for the full population.
 
 Use the explicit focused selection for only the 15 Codex trials:
 
@@ -4205,12 +4207,12 @@ These hold for every fmk script:
   the starting-session bound, as the finished-row kill does).
 - The complete test-only timer-override writers are `test-23-fmk-latch-recheck.sh`,
   `test-26-fmk-timing-settings.sh`, `test-32-fmk-real-order.sh`,
-  `test-44-fmk-thread-burst.sh`, all 16 membership entrypoints in
+  `test-42-fmk-displayed-current.sh`, `test-44-fmk-thread-burst.sh`, all 16 membership entrypoints in
   [Layout](#layout) (45/48/51–64), and the separate heavy
-  `test-101-fmk-real-busy.sh`. Test 32 writes through `lib/real-scenario.sh`
+  `test-101-fmk-real-busy.sh` and `test-108-fmk-real-idle-wake.sh`. Test 32 writes through `lib/real-scenario.sh`
   and `fixtures/sr8-evidence.ts`; Test 44 and membership's common helper use
   that same config writer for `queue_compact_interval_ms` (Test 32 keeps its
-  production value). Heavy Test 101 uses `delivery_stuck_after_ms`.
+  production value). Test 42 and heavy Tests 101/108 use `delivery_stuck_after_ms`.
   Recovery 46/65/66/67 writes no override. The block is the
   top-level `test_timer_overrides` object of the `config.json` the scenario
   writes; it is off by default, never written into a user's configuration
@@ -4320,7 +4322,7 @@ The separate covered legs retain these boundaries:
 | 21 | Actual refused/uncertain shutdown and checked-kill refusal preserve exact partial CLI results, retained rows, healthy-peer recovery and failed stop versus clean_restart server outcomes. Uses AD's default 30-second pause budget without a pause/settings override; added native cost is unmeasured. |
 | 23 | At least two read-only provenance-hold rounds at the existing cadence, then authority clearance and same-Conversation conditional pause/Busy Send resume with one replacement worker. |
 | 28 | External target rename requires full covered recovery or two positively observed target rechecks through a still-current ownership hold, at inherited cadence with own-server get/status calls. Empty windows and an already-connected peer are insufficient; clearance before/during observation requires the target's own readiness/MCP and complete conditional-pause/explicit-Busy-Send/same-Conversation/one-replacement proof. Peer progress, retained Typed sibling and unrelated-session safety remain separate. |
-| 42 | Stub: deterministic covered reconnect, ordinary head acceptance, exact AD Final/durable receipt and registered-hook working/idle_screen. Native Test 105 owns held-copy/seed-Stop overlap; the stub supplies no native custody proof. |
+| 42 | Stub: deterministic covered reconnect, ordinary head acceptance, exact AD Final/durable receipt and registered-hook working/idle_screen; both timings retain a held idle head with one stuck log/Slack notice, no early alert, FIFO and no resend. Native Test 105 owns held-copy/seed-Stop overlap; the stub supplies no native custody proof. |
 | 69 | Stub: counted own instance/message `unknown-untyped` fault before AD admission, actual unknown lookup and one durable intent; no real held-copy claim. Retain local abandonment/history/reaction/notice, no delivered record/reminder/retype/cancel, successor completion/intake and reconnect/repeat-CLI/final-stop checks. Native Test 106 owns retained-copy custody/native intake, including the zero-or-one later copy limit. |
 
 Suspension fixtures establish recorded launch identity during setup: instance,
@@ -4361,6 +4363,33 @@ duplicate, malformed or partial evidence cannot settle it, and it makes no AD
 call. Timeout holder/snapshot evidence is retained in
 `/test-results/test-21-reconnect-holders.json`; exact counts/outcomes and bounds
 stay intact, with no pause retry, new sleep or `ErrInternal` acceptance.
+
+Test 42 also runs a real CSCB server against the AD shim’s `held_idle` mode
+under both Busy Send timings. The shim admits one head and retains its
+non-final `held` / `readiness_unknown` Result while projecting `waiting`.
+A startup-verified 8,000 ms stuck override bounds the case: the first held
+lookup and successor acceptance precede a timestamp-checked no-alert observation;
+the case then waits at most 25 s for one head-bound `covered-held` log and one
+Slack notice. Three further observed lookup polls must leave exactly one
+notice/log, one send and two undelivered queued items. Both timing failures
+are collected before the script fails on the unfixed base. Each timing runs
+in a separate Bash process with its own scenario HOME/store and cleanup trap,
+so setup errors and implicit assertion failures also leave the other timing
+runnable. The parent records both exit statuses and fails if either failed.
+Token labels remove the timing separator to satisfy the real alphanumeric
+fake-token rule; persona names and per-timing evidence directories retain
+the timing. Host controls use the shared stub client and fixture-owned
+explicit `--confirmed-delivery=true` encoding; they reject false/missing/malformed
+confirmation, wrong send mode and missing custody IDs. Test 42 alone qualifies
+the actual client serializer inside the image, decoding the caller-filtered
+shim arguments to require one explicit true flag and one send. Message text
+that resembles a flag cannot satisfy that check. Per-timing logs,
+Slack records, journals and shim custody are leak-checked and retained under
+`/test-results/test-42-fmk-displayed-current-covered-held-idle-next_step/`
+and the corresponding `after_turn/` directory. This proves server reporting
+and FIFO behavior against synthetic AD facts; native wake qualification
+belongs to the real-agent tests. Added elapsed time is unmeasured; the
+duration table retains its last recorded measurement.
 
 Covered failure evidence is retained before cleanup under
 `/test-results/test-18-covered-wedge/`,
@@ -4995,6 +5024,8 @@ builder's output for the given arguments.
 | `AD_VERSION_RECHECK_COULD_NOT_RUN_LOG_PREFIX` | the could-not-run line's prefix | `src/ad-version-gate.ts` |
 | `INVALID_FLAGS_HOLD_ALERT_TEXT` | the Cannot launch alert's body | `src/invalid-flags-hold.ts` |
 | `formatPersonaNotice <persona-name> <entry> [<arg>...]` | another entry's value as posted in that persona's notice | `src/persona-notifier.ts` |
+| `DELIVERY_STUCK` | the Delivery-stuck diagnostic class | `src/persona-diagnostics.ts` |
+| `deliveryStuckNoticeHead` | the notice title/head before its changing message count, derived from production renderings | `src/delivery-notices.ts` |
 | `classifyAdError <err-name>` | CSCB's class for the installed client's error class `<err-name>`, built from an envelope | `src/ad-error-class.ts` |
 | `DEFAULT_AD_SETTINGS <table> <key>` | agent-director's default for `[<table>] <key>`, in decimal; an unknown table or key exits 64 | `src/ad-settings.ts` |
 | `CLIENT_DEV_SENTINEL_VERSION` | the client's development sentinel version | `src/ad-version-gate.ts` |

@@ -38,8 +38,8 @@ export function buildStorageNoticeRecoveryLine(persona: string, identity: SlackK
     `chat_id=${JSON.stringify(safe(identity.chat_id))} ts=${JSON.stringify(safe(identity.ts))} edited_ts=${JSON.stringify(identity.edited_ts === undefined ? null : safe(identity.edited_ts))}`,
     `recovery=${operation} outcome=${result.outcome}${result.outcome === 'failed' || result.outcome === 'unknown' ? ` reason=${safe(result.reason)}` : ''}`)
 }
-export type DeliveryStuckReason = 'relay-off' | 'mcp' | 'refused' | 'transcript' | 'queue-unwritable' | 'not-taken-in' | 'dialog-hold'
-export function deliveryStuckRemedy(reason: DeliveryStuckReason, key: string, count: number): string {
+export type DeliveryStuckReason = 'relay-off' | 'mcp' | 'refused' | 'transcript' | 'queue-unwritable' | 'not-taken-in' | 'dialog-hold' | 'covered-held'
+export function deliveryStuckRemedy(reason: DeliveryStuckReason, key: string, count: number, adWait?: string): string {
   const attach = `\`tmux attach -t =slack_bot_${key}\``
   switch (reason) {
     case 'relay-off': return `Its permission relay is off. Restart the persona's bot.`
@@ -49,10 +49,11 @@ export function deliveryStuckRemedy(reason: DeliveryStuckReason, key: string, co
     case 'queue-unwritable': return `CSCB can't write its queue file, so it types nothing more for this persona until it can. Check the server's disk.`
     case 'not-taken-in': return `It doesn't take the message in: CSCB has typed it ${count} times and keeps offering it. Attach with ${attach} to see why, or restart the persona's bot.`
     case 'dialog-hold': return `agent-director won't type into it until it can prove an answered permission prompt is gone. A Codex subagent's denied prompt stays held until the bot ends; from agent-director 0.18 a Claude subagent's clears when that subagent stops. Restart the persona's bot.`
+    case 'covered-held': return `agent-director holds the message (wait=${slack(adWait ?? 'unknown')}) and the agent is idle; check \`agent-director get --instance-id cscb_${key}\` and agent-director's errors.log; restarting the persona's bot re-arms its wake.`
   }
 }
-export function buildDeliveryStuckNotice(persona: string, key: string, count: number, ageMs: number, reason: DeliveryStuckReason, typedCount: number, partialReceipt = false): string {
-  return `:warning: *Delivery stuck* — ${count} message(s) for ${slack(persona)} are waiting; the oldest has waited ${deliveryAge(ageMs)}. ${partialReceipt ? 'The text arrived cut off; the full message is still queued. ' : ''}${deliveryStuckRemedy(reason, key, typedCount)} ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`
+export function buildDeliveryStuckNotice(persona: string, key: string, count: number, ageMs: number, reason: DeliveryStuckReason, typedCount: number, partialReceipt = false, adWait?: string): string {
+  return `:warning: *Delivery stuck* — ${count} message(s) for ${slack(persona)} are waiting; the oldest has waited ${deliveryAge(ageMs)}. ${partialReceipt ? 'The text arrived cut off; the full message is still queued. ' : ''}${deliveryStuckRemedy(reason, key, typedCount, adWait)} ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`
 }
 export function buildMessageNotTakenInNotice(persona: string, sender: string, partialReceipt = false): string {
   return `:warning: *Message not taken in* — the message from ${slack(sender)} for ${slack(persona)} is still queued. ${partialReceipt ? 'The text arrived cut off; the full message is kept. ' : ''}CSCB keeps offering it (again at least every 15 minutes while it can type it) until the bot's transcript shows it. Later messages for this persona wait behind it. The bot may see it more than once.`
@@ -80,6 +81,7 @@ export function buildQueueRecordUnreadableNotice(persona: string, count: number,
   return `:warning: *Queue record unreadable* — ${count} queued message(s) for ${slack(persona)} could not be read at start and will not be delivered. Their bytes are kept in \`${slack(path)}\`. Ask the senders to send them again.`
 }
 function stuckReason(reason: DeliveryReason, status: DeliveryStatus): DeliveryStuckReason | undefined {
+  if (reason === 'covered-held') return status.row === 'waiting' && ['readiness_unknown', 'handover_in_progress', 'awaiting_proof', 'input_unresolved', 'earlier_message', 'route_unavailable'].includes(status.adWait ?? '') ? 'covered-held' : undefined
   if (reason === 'transcript-unreadable') return 'transcript'
   if (reason === 'not-now') return 'refused'
   if ((reason === 'receipt' || reason === 'backoff') && status.retypeCount > 0) return 'not-taken-in'
@@ -344,8 +346,8 @@ export function createDeliveryReporting(deps: DeliveryReportingDeps) {
     const reason = stuckReason(event.reason, status)
     if (!reason || status.ageMs <= (deps.stuckAfterMs ?? DELIVERY_STUCK_AFTER_MS)) return
     const begun = deps.episodes.begin(key, 'delivery-stuck')
-    if (begun === 'begun') log(DELIVERY_STUCK, key, identity, `reason=${reason} age_ms=${status.ageMs}`)
-    deps.episodes.post(key, 'delivery-stuck', buildDeliveryStuckNotice(ref(key), key, status.count, status.ageMs, reason, status.retypeCount + 1, !!status.partialReceipt))
+    if (begun === 'begun') log(DELIVERY_STUCK, key, identity, `reason=${reason} age_ms=${status.ageMs}${reason === 'covered-held' ? ` ad_wait=${safe(status.adWait!)}` : ''}`)
+    deps.episodes.post(key, 'delivery-stuck', buildDeliveryStuckNotice(ref(key), key, status.count, status.ageMs, reason, status.retypeCount + 1, !!status.partialReceipt, status.adWait))
   }
   return { received: (key: string, item: QueueItem, mode: 'live' | 'recovered' = 'live') => protect(() => receivedItem(key, item, mode)), holdStored: (key: string) => protect(() => holdStored(key)), reconcileQueued: (key: string) => protect(() => reconcileQueued(key)), queueEvent: (event: QueueEvent) => protect(() => queueEvent(event)), engineEvent: (event: DeliveryEngineEvent) => protect(() => engineEvent(event)), startupFindings, forget(key: string) {
     deps.episodes.deliveryInputRefusals.end(key)

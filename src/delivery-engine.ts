@@ -20,7 +20,7 @@ export { createDeliveryLifecycle, NOT_NOW_RETRY_MS } from './delivery-lifecycle.
 export type { DeliveryLifecycle, DeliveryClock } from './delivery-lifecycle.ts'
 
 export * from './delivery-constants.ts'
-export type DeliveryReason = 'state' | 'marker' | 'mcp' | 'relay-off' | 'held' | 'dialog-hold' | 'transcript-unreadable' | 'queue-unwritable' | 'not-now' | 'receipt' | 'backoff'
+export type DeliveryReason = 'state' | 'marker' | 'mcp' | 'relay-off' | 'held' | 'covered-held' | 'dialog-hold' | 'transcript-unreadable' | 'queue-unwritable' | 'not-now' | 'receipt' | 'backoff'
 /** Reporting only; never an input to delivery policy or permission to type. */
 export interface PartialReceiptEvidence { part: number; expectedBytes: number; receivedBytes: number }
 /** Safe operational facts; never composer or message body text. */
@@ -29,6 +29,7 @@ export interface DeliveryStatus {
   row?: string; marker: boolean; relay: boolean; connected: boolean; up: boolean
   latched: boolean; held: boolean; receiptWorking: boolean; dialogMaybeOpen: boolean
   reconnectDeferred: boolean
+  adWait?: string
   partialReceipt?: PartialReceiptEvidence
 }
 export type DeliveryTextRefusal =
@@ -290,7 +291,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       ? { part: partial.part, expectedBytes: partial.expectedBytes, receivedBytes: partial.receivedBytes } : undefined
     return { key, seq: head.accepted.seq, count: s.queue.open.length, ageMs: Math.max(0, clock.now() - itemOpenedAt(head)), retypeCount: head.retypeCount,
       row: s.restarted === true ? (s.row?.state === 'ended' || s.row?.state === 'missing' ? s.row.state : 'absent') : s.row?.state, marker: s.row?.labels?.tag_prompt === '1', relay: s.row?.relay_mode === 'on', connected: deps.isConnected(key), up: deps.isUp(key),
-      latched: deps.isLatched(key), held: deps.isHeld(key), receiptWorking: s.receiptWorking, dialogMaybeOpen: s.dialogMaybeOpen, reconnectDeferred: !!deferred, partialReceipt }
+      latched: deps.isLatched(key), held: deps.isHeld(key), receiptWorking: s.receiptWorking, dialogMaybeOpen: s.dialogMaybeOpen, reconnectDeferred: !!deferred, adWait: covered.adWait(key, head, part), partialReceipt }
   }
   function resetPartialLaunch(key: string, s: State): void {
     // AD's observed transition excludes earlier sends even when a resumed
@@ -662,7 +663,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
             } finally { release(s); s.e.phase = 'ready' }
             if (coveredAction !== 'legacy') {
               if ((!deps.isConnected(key) || life.coveredReconnect(key) || life.coveredReconnectRun(key)) && life.deferred(key)?.due && !s.recoveringReconnect) await life.retryReconnect(key)
-              wait(key, s, coveredAction === 'blocked' ? 'held' : 'receipt'); return
+              wait(key, s, coveredAction === 'blocked' ? 'held' : coveredAction === 'waiting' ? 'covered-held' : 'receipt'); return
             }
           }
         }

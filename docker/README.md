@@ -626,11 +626,13 @@ into an early `NOT RUN`.
 
 **Resources and heavy execution.** Login-bearing containers set `--ulimit core=0`. Each Codex shard adds 2 GiB to the ordinary cap and reservation, currently 4 GiB memory and memory-swap, retaining 2 CPUs and 2,048 PIDs. Admission, concurrent-run commitments, cap reports and OOM accounting include the extra memory. The local heavy job uses the same 4 GiB/2 CPU/2,048 PID bounds, a 3-hour job timeout, exact login mount and verified final stopped/exit/cap reading. Its five AI criteria run three independent trials each; see [Codex gate and heavy AI](../tests/README.md#codex-gate-and-heavy-ai). Nothing carrying the login goes to a scheduler. `/ci-live` runs in its own container against the test workspace, with its existing credentials and isolation.
 
-The explicit coordinator option `--codex-only` selects those 15 local trials, skipping Claude jobs, runtime-latest fetching and Claude credential admission. It keeps the same Codex lease, UID/inspection, mount, token-scan, cleanup and interruption checks, including lease preservation when retirement is unresolved. Plan/results record `selection: codex-only`, empty Claude jobs and null Claude models/scheduler; its `REAL-AGENT-CODEX-VERDICT` and `REAL-AGENT-CODEX-PLAN` prefixes distinguish it from the default 73-invocation full selection. `--plan` accesses no Codex auth/config and establishes no acceptance.
+The explicit coordinator option `--codex-only` selects those 15 local trials, skipping Claude jobs, runtime-latest fetching and Claude credential admission. It keeps the same Codex lease, UID/inspection, mount, token-scan, cleanup and interruption checks, including lease preservation when retirement is unresolved. Plan/results record `selection: codex-only`, empty Claude jobs and null Claude models/scheduler; its `REAL-AGENT-CODEX-VERDICT` and `REAL-AGENT-CODEX-PLAN` prefixes distinguish it from the default full selection with its commit-derived invocation count. `--plan` accesses no Codex auth/config and establishes no acceptance.
 
 For a Claude-only compatibility gate, use `--claude-versions 2.1.304,2.1.280`.
-It runs all nine gates, four heavy scenarios and seven AI criteria three times
-per exact version (60 invocations each). It skips runtime-latest lookup and all
+It runs all nine gates, eight non-AI heavy scenarios and seven AI criteria three
+times per exact version, omitting unqualified scripts (currently Test 107 on
+2.1.280). Counts derive from the commit
+([Heavy inventory and invocation](../tests/README.md#heavy-inventory-and-invocation)). It skips runtime-latest lookup and all
 Codex login/config access, and cannot be combined with `--codex-only`.
 Plan/results record `selection: claude-only`, no local Codex jobs and a null
 Codex model. Its `REAL-AGENT-CLAUDE-VERDICT` certifies only those Claude trials.
@@ -3363,6 +3365,12 @@ The reviewed inventory is a floor: every reviewed script/trial/model tuple
 must remain in its original container. The reviewed test-32 through test-40
 paths remain part of that floor; renumbering them still refuses with
 `Heavy reviewed inventory floor missing`.
+Test 108 (`test-108-fmk-real-idle-wake.sh`) is in the declared heavy inventory:
+one default-model invocation in each Claude container, selectable
+with `--heavy-scripts` and `--claude-versions` (three trials per selected version).
+It runs both timings and both pristine/setgid directory cases on fresh launches;
+the AD 91091c04 setgid wake failure remains a failing verdict even when the
+independent covered-held alert passes.
 
 Disk closure requires every archived
 `tests/real-agent/test-*-fmk-real-*.sh` to appear exactly where this rule puts

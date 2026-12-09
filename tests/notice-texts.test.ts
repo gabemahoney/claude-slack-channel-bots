@@ -160,6 +160,7 @@ import {
   buildMessageNotTakenInNotice,
   buildMessagesWaitingNotice,
   buildQueueRecordUnreadableNotice,
+  deliveryStuckRemedy,
   MESSAGES_WAITING_STATES,
   type DeliveryStuckReason,
 } from '../src/delivery-notices.ts'
@@ -783,18 +784,18 @@ function notConnectedEntries(): NoticeEntry[] {
 }
 
 /** variants join the existing catalogue and all its safety checks. */
-const DELIVERY_STUCK_REASONS: readonly DeliveryStuckReason[] = [
+const DELIVERY_STUCK_REASONS: readonly (DeliveryStuckReason | 'covered-held')[] = [
   'relay-off', 'mcp', 'refused', 'transcript',
-  'queue-unwritable', 'not-taken-in', 'dialog-hold',
+  'queue-unwritable', 'not-taken-in', 'dialog-hold', 'covered-held',
 ]
 function deliveryEntries(): NoticeEntry[] {
   return [
     entry("common", buildMessageNotSavedNotice.name, 'store failed', () => buildMessageNotSavedNotice(PERSONA.name, 'U0SENDER1')),
     entry("common", buildMessageSavedAfterRetryNotice.name, 'exact retry saved', () => buildMessageSavedAfterRetryNotice(PERSONA.name, 'U0SENDER1')),
     ...DELIVERY_STUCK_REASONS.map((reason) => entry("common", buildDeliveryStuckNotice.name, reason, () =>
-      buildDeliveryStuckNotice(PERSONA.name, KEY, 2, DELIVERY_STUCK_AFTER_MS + 1, reason, 3))),
+      Reflect.apply(buildDeliveryStuckNotice, undefined, [PERSONA.name, KEY, 2, DELIVERY_STUCK_AFTER_MS + 1, reason, 3, false, reason === 'covered-held' ? 'readiness_unknown' : undefined]))),
     ...DELIVERY_STUCK_REASONS.map((reason) => entry("common", buildDeliveryStuckNotice.name, `${reason} with partial receipt`, () =>
-      buildDeliveryStuckNotice(PERSONA.name, KEY, 2, DELIVERY_STUCK_AFTER_MS + 1, reason, 3, true))),
+      Reflect.apply(buildDeliveryStuckNotice, undefined, [PERSONA.name, KEY, 2, DELIVERY_STUCK_AFTER_MS + 1, reason, 3, true, reason === 'covered-held' ? 'readiness_unknown' : undefined]))),
     entry("common", buildMessageNotTakenInNotice.name, 'unconfirmed first retype', () => buildMessageNotTakenInNotice(PERSONA.name, 'U0SENDER1')),
     entry("common", buildMessageNotTakenInNotice.name, 'unconfirmed first retype with partial receipt', () => buildMessageNotTakenInNotice(PERSONA.name, 'U0SENDER1', true)),
     ...MESSAGES_WAITING_STATES.map((state) => entry("common", buildMessagesWaitingNotice.name, state, () =>
@@ -1445,6 +1446,17 @@ describe('the notice catalogue is complete (to, and every named Slack notice)', 
     expect(variantsOf(buildMessageNotTakenInNotice.name)).toEqual(['unconfirmed first retype', 'unconfirmed first retype with partial receipt'])
     expect(variantsOf(buildMessagesWaitingNotice.name)).toEqual([...MESSAGES_WAITING_STATES])
     expect(variantsOf(runPersonaStorageCheck.name, runJsonlPersistenceSafeguard.name)).toEqual([JSONL_NON_PERSISTENT, JSONL_ROTATED])
+  })
+
+  test.each(['covered-held', 'covered-held with partial receipt'])('b.5vn %s catalogue entry retains the AD wait, remedy and human-only suffix', variant => {
+    const notice = NOTICE_CATALOGUE.find(e => e.builder === buildDeliveryStuckNotice.name && e.variant === variant)
+    expect(notice).toBeDefined()
+    const text = notice!.render()
+    expect(text).toContain('(wait=readiness_unknown)')
+    expect(text).toContain(Reflect.apply(deliveryStuckRemedy, undefined, ['covered-held', KEY, 3, 'readiness_unknown']))
+    expect(text).toMatch(HUMAN_ONLY_SENTENCE)
+    expect(text.includes('The text arrived cut off; the full message is still queued.')).toBe(variant.endsWith('with partial receipt'))
+    assertNoLeak(text)
   })
 
   test('each ErrJsonlMissing diagnosis notice is a named Slack notice with a quoting row and a redaction-and-cap row', () => {

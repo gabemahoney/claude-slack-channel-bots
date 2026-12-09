@@ -85,6 +85,8 @@ export interface CoveredDeliveryStep {
 }
 export interface CoveredDelivery {
   step(input: CoveredDeliveryStep): Promise<CoveredDeliveryAction>
+  /** Latest non-final AD wait for this target's current submission, reporting only. */
+  adWait(key: string, item: QueueItem, part: number): string | undefined
   forget(key: string): void
 }
 
@@ -120,9 +122,14 @@ export function createCoveredDelivery(deps: {
 }): CoveredDelivery {
   const after = new Map<string, number>(), logged = new Set<string>(), retrySteps = new Map<string, number>(), heads = new Map<string, string>()
   const unknownRepeats = new Map<string, Map<string, number>>(), notified = new Set<string>()
+  const waits = new Map<string, { itemId: string; part: number; pair: string; reason: string }>()
   const pairId = (submitted: SubmittedRecord) => JSON.stringify([submitted.caller_uuid, submitted.delivery_request_id])
   const noticeId = (input: CoveredDeliveryStep, submitted: SubmittedRecord) => `${input.key}/${pairId(submitted)}`
+  function submittedFor(item: QueueItem, part: number, refusedAttempts = new Set(item.records.flatMap(r => r.kind === 'refused' ? [r.attempt] : []))): SubmittedRecord | undefined {
+    return item.records.filter((r): r is SubmittedRecord => r.kind === 'submitted' && r.part === part && !refusedAttempts.has(r.attempt) && !item.records.some(done => done.kind === 'delivered' && done.part === r.part)).at(-1)
+  }
   function clearHead(key: string): void {
+    waits.delete(key)
     for (const ids of [logged, notified]) for (const id of ids) if (id.startsWith(`${key}/`)) ids.delete(id)
   }
   function notifyOnce(input: CoveredDeliveryStep, submitted: SubmittedRecord, reason: string): void {
@@ -164,6 +171,9 @@ export function createCoveredDelivery(deps: {
     if (r.final) return blocked(input, submitted, `final-${r.class}`)
     log(input.key, pairId(submitted), buildCoveredDeliveryHeldLog(submitted.delivery_request_id, r), 'info')
     const reason = r.wait?.reason ?? r.reason
+    const itemId = queueItemId(input.item)
+    // An in-flight AD answer must not restore reporting facts after forget.
+    if (heads.get(input.key) === itemId) waits.set(input.key, { itemId, part: submitted.part, pair: pairId(submitted), reason })
     if (reason === 'route_unavailable') {
       log(input.key, submitted.delivery_request_id, COVERED_ROUTE_RECONNECT_LOG, 'info')
       input.requestReconnect?.(JSON.stringify([submitted.caller_uuid, submitted.delivery_request_id]), submitted.session_id)
@@ -221,11 +231,16 @@ export function createCoveredDelivery(deps: {
       const { key, item, part, row } = input
       const headId = queueItemId(item)
       if (heads.get(key) !== headId) { clearHead(key); heads.set(key, headId); retrySteps.delete(key); unknownRepeats.set(key, new Map()) }
-      if (unresolvedInputBlocks(item).length || item.records.some(r => r.kind === 'submission-blocked' && !isLegacyInputCustodyReason(r.reason))) return 'blocked'
+      if (unresolvedInputBlocks(item).length || item.records.some(r => r.kind === 'submission-blocked' && !isLegacyInputCustodyReason(r.reason))) { waits.delete(key); return 'blocked' }
       const refusedAttempts = new Set(item.records.flatMap(r => r.kind === 'refused' ? [r.attempt] : []))
-      const submitted = item.records.filter((r): r is SubmittedRecord => r.kind === 'submitted' && r.part === part && !refusedAttempts.has(r.attempt) && !item.records.some(done => done.kind === 'delivered' && done.part === r.part)).at(-1)
+      const submitted = submittedFor(item, part, refusedAttempts)
+      const prior = waits.get(key)
+      if (prior && (prior.part !== part || !submitted || prior.pair !== pairId(submitted))) waits.delete(key)
       if (!submitted && !isCoveredRow(row)) return hasUnresolvedCoveredCustody(item) ? 'blocked' : 'legacy'
       if ((after.get(key) ?? 0) > deps.now()) return 'waiting'
+      // Preserve the wait between polls, but never reuse it after an unknown,
+      // refused or final answer. Only a new non-final Result can replace it.
+      waits.delete(key)
       after.set(key, deps.now() + COVERED_DELIVERY_POLL_MS)
       const client = await input.client()
       if (typeof client.getDelivery !== 'function') {
@@ -324,6 +339,12 @@ export function createCoveredDelivery(deps: {
         after.set(key, deps.now() + NOT_NOW_RETRY_MS[Math.min(step, NOT_NOW_RETRY_MS.length - 1)]!)
         return 'waiting'
       }
+    },
+    adWait(key, item, part) {
+      const wait = waits.get(key)
+      if (!wait || wait.itemId !== queueItemId(item) || wait.part !== part) return undefined
+      const submitted = submittedFor(item, part)
+      return submitted && wait.pair === pairId(submitted) ? wait.reason : undefined
     },
     forget(key) { after.delete(key); retrySteps.delete(key); unknownRepeats.delete(key); heads.delete(key); clearHead(key) },
   }

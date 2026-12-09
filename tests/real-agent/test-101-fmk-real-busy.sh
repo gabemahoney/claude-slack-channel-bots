@@ -93,6 +93,10 @@ real_dm "${REAL_LABEL}" 'message held behind permission prompt'
 wait_until 180 'held prompt message not accepted' case_assert accepted 4
 wait_until 180 'permission hold did not span the stuck interval' case_assert permission-held "${SCENARIO_SLACK_RECORD}"
 case_check no-send "${MARK}" "${SCENARIO_ROOT}/busy-fresh-row.json" 4 "${LAUNCHED_SEND_MODE}"
+# b.5vn: keep this strict. Active foreground tools yield turn_running on a
+# working row; permission holds yield dialog/check_permission. Neither is an
+# alerting covered-held wait on an idle waiting row. Fresh idle messages must
+# wake normally; a readiness_unknown hold lasting >3 s is a defect to expose.
 case_check no-stuck
 ACTION="$(case_assert relay-action "${SCENARIO_SLACK_RECORD}" allow "${REAL_USER}")"
 curl -fsS --max-time 20 -X POST -H 'Content-Type: application/json' --data-binary "${ACTION}" "${SCENARIO_SLACK_STUB_URL}/_push" > "${SCENARIO_ROOT}/allow-action.json"
@@ -132,6 +136,8 @@ real_wait_delivery "${REAL_KEY}" 6
 # dialog hold, which can outlast this test's 3 s stuck interval. Allow only
 # that pre-proof item with exactly one post-proof delivery; all other stuck
 # notices still fail. The earlier permission-hold no-stuck stays strict.
+# In particular, the allowance is only dialog-hold, never covered-held; the
+# denied-request proof/settled observer does not exempt a failed idle wake.
 case_check no-stuck "${SCENARIO_ROOT}/deny-click.json" "${SCENARIO_ROOT}/denied-request.json" "${SCENARIO_ROOT}/denied-row.json"
 # Preview and confirm the opposite timing while this Launch remains alive.
 # A covered send before recovery still uses its launched timing; recovery below
