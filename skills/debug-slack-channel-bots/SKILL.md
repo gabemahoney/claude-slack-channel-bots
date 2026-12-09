@@ -5099,14 +5099,14 @@ one. A persona renamed and then renamed back does the same. See
 | `[slack] persona-notifier: persona=<key>: dropped <n> held notice(s), not posted — the persona was torn down` | Notices that were waiting for its Slack client before the teardown started are dropped. A notice raised during the teardown is never dropped: it is written (above). |
 | `[slack] persona-destination-hold: hold cancelled — <n> held notice(s) for "<name>" (key=<key>) dropped, not posted` | Notices that were waiting for its failing destination are dropped, as soon as the teardown starts, so none of them reaches Slack while it runs (for a changed persona, not the new destination either). |
 
-**Same-identity refusal and restoration.** Confirming missing or invalid
+**Same-identity refusal and restoration.** Before preview/confirmation, selecting Typed or removing or invalidating `agent_delivery` also removes `busy_send_timing` in the same `config.json` edit ([paired edit](../../docs/configuration.md#persona-fields)); otherwise the whole file is invalid. Confirming missing or invalid
 `agent_delivery` stops Slack and releases MCP registration before closing its
 transport. Both releases are attempted even if one fails; refusal makes no
 agent-director call and does not recover, kill, pause, tear down or retire the
 identity. Its running session, Conversation, queue, Thread Memory, input holds,
 incarnation and channel choices stay intact. Delayed service work is suspended.
 
-Add `"agent_delivery": "typed"` or `"agent_delivery": "busy_send"`, read the
+Add `"agent_delivery": "typed"` or `"agent_delivery": "busy_send"` in `config.json` (with the paired timing removal for Typed), read the
 [pending preview](#pending-changes), then [confirm](../../docs/reload.md#confirming-a-change).
 Restoration uses current credentials and ordinary checks once, including when
 credential content changed in the same confirmation. A compatible matching Typed
@@ -7358,7 +7358,7 @@ The two safe refusal reasons, after the persona prefix, are:
 - **Missing:** `agent_delivery is required: add "agent_delivery": "typed" or "agent_delivery": "busy_send". Typed types messages in as a person would and is needed where Busy Send is refused, such as the InferenceHub/Bedrock endpoint. Busy Send holds messages and hands them over when the Bot is ready.`
 - **Invalid:** `agent_delivery is invalid. Allowed values are: typed, busy_send.` This includes another string or letter case, an empty string, a number, boolean, array, object or `null`.
 
-Add or replace the persona's value with one of those exact strings. Do not omit the required key. On a running server, [read and confirm the restoration preview](#pending-changes); saving alone does not change the applied record. For an upgrade, follow [Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery).
+Add or replace the persona's value with one of those exact strings; for Typed, remove timing in the same config-only edit ([paired edit](../../docs/configuration.md#persona-fields)). Do not omit the required key. On a running server, [read and confirm the restoration preview](#pending-changes); saving alone does not change the applied record. For an upgrade, follow [Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery).
 
 At startup, each refusal writes a nonfatal startup diagnostic; see [`persona-agent-refused`](#persona-agent-refused). Confirmed service refusal uses the [reload lifecycle log](#a-persona-was-added-or-removed-by-a-confirmed-change), without another startup-errors entry. The remaining errors below reject the whole file.
 

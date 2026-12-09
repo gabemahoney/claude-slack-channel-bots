@@ -112,7 +112,9 @@ When reading the existing `config.json`, list every Bot whose entry has no
 `"agent_delivery": "typed"` or `"agent_delivery": "busy_send"`, the Operator's
 choice per Bot, with neither value preselected. For bridge preparation,
 make these edits only on the running bridge; for current-release repair,
-use the running current server after Step 3's checks.
+use the running current server after Step 3's checks. For Typed, remove any
+`busy_send_timing` in the same `config.json` edit before preview/confirmation
+([paired edit](../../docs/configuration.md#persona-fields)).
 If none are missing, say so. Use this read-only inventory, which lists missing
 entries in configuration order, including when all Bots need a choice:
 
@@ -171,7 +173,8 @@ explicit choices from Step 2 and Step 10's preview/confirmation, verifying
 `reload-applied` and the applied values before the runbook continues.
 
 **Existing current-release setup:** for each Bot missing a choice, ask for
-`typed` or `busy_send` and write only `config.json`. Confirm on the running
+`typed` or `busy_send` and write only `config.json`. A Typed repair also removes
+`busy_send_timing` in that same edit before preview/confirmation (Step 2). Confirm on the running
 current server through Step 10, then verify `reload-applied`, each value in
 `config.json.last-applied` and the affected Bots' restored service using
 [refusal and restoration checks](../debug-slack-channel-bots/SKILL.md#persona-agent-refused)
@@ -463,7 +466,7 @@ Ask the Operator to choose this Bot's Agent Delivery:
   when the Bot is ready.
 
 Offer neither value as suggested, defaulted, recommended or pre-selected.
-Write the Operator's choice as `agent_delivery` in the entry in 5.10.
+Write the Operator's choice as `agent_delivery` in the entry in 5.10. Selecting Typed or deliberately removing an existing delivery declaration also removes `busy_send_timing` in the same config-only edit before preview/confirmation; see [Persona fields](../../docs/configuration.md#persona-fields).
 For Busy Send, explain that `busy_send_timing` defaults to `"next_step"`: a message sent during a turn reaches its next main-agent tool boundary while the turn continues. Offer `"after_turn"` if the Operator wants it only after the turn ends; write that field only on Busy Send personas. Confirmed timing changes apply at the next fresh start or resume and keep the Conversation.
 This is separate from a channel's `delivery` (`off`, `mentions`, `all` or
 `thread_hybrid`), which chooses which channel messages reach the Bot.

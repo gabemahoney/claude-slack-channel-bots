@@ -318,6 +318,7 @@ import {
 } from '../src/cli-teardown.ts'
 import {
   AGENT_DELIVERY_VALUES,
+  BUSY_SEND_TIMING_REQUIRES_BUSY_SEND,
   isSupportedPersona,
   parsePersonaConfigBytes,
   buildAgentDeliveryMissingReason,
@@ -1233,6 +1234,64 @@ describe('README.md', () => {
       }
 
       const EXAMPLE_HEADINGS = [EXAMPLE_HEADING, OPEN_MODE_EXAMPLE_HEADING]
+
+      // Independent historical contract: CSCB tag v0.19.4, src/config.ts,
+      // PERSONA_ENTRY_KEYS (255–268); that loader rejects unknown persona keys.
+      // Do not derive this bridge set from the current loader's key list.
+      const BRIDGE_0194_PERSONA_ENTRY_KEYS = new Set([
+        'name', 'credentials_file', 'working_directory', 'channels', 'dm',
+        'permission_prompts', 'claude_config_dir', 'stop_hook_bootstrap',
+        'model', 'effort', 'reaction_notices', 'agent_delivery',
+      ])
+
+      function applyDocumentedRemovals(raw: Example['raw'], instruction: string): Example['raw'] {
+        const fields = codeSpans(instruction.split(/\bfrom every (?:Claude )?Bot\b/i)[0])
+        if (fields.length === 0 || new Set(fields).size !== fields.length
+          || fields.some(field => !PERSONA_ENTRY_KEYS.includes(field as typeof PERSONA_ENTRY_KEYS[number]))) {
+          throw new Error('downgrade removal must name distinct persona fields')
+        }
+        const changed = structuredClone(raw)
+        for (const persona of changed.personas) for (const field of fields) delete persona[field]
+        // Every persona and every other field survives, including top-level settings.
+        expect(changed).toEqual({ ...raw, personas: raw.personas.map(persona =>
+          Object.fromEntries(Object.entries(persona).filter(([key]) => !fields.includes(key)))) })
+        return changed
+      }
+
+      test('phase 2 named removals make the complete example load with only bridge persona fields', () => {
+        const { raw, home } = loadExample()
+        expect(raw.personas.some(p => p.agent_delivery === 'busy_send' && Object.hasOwn(p, 'busy_send_timing'))).toBe(true)
+        const before = structuredClone(raw)
+        const changed = applyDocumentedRemovals(raw, downgradeRemovalInstruction(operatorText(RUNBOOK_DOC)))
+        const config = parsePersonaConfigBytes(JSON.stringify(changed), 'documented downgrade baseline', join(dir, 'state'), { home, env: {} })
+        assertNoLeak([changed, config])
+        expect(raw).toEqual(before)
+        expect(changed.personas.flatMap(p => Object.keys(p).filter(key => !BRIDGE_0194_PERSONA_ENTRY_KEYS.has(key)))).toEqual([])
+        expect(changed.personas.every(p => !Object.hasOwn(p, 'agent_delivery') && !Object.hasOwn(p, 'busy_send_timing'))).toBe(true)
+        // Parsing is separate from current-release Bot eligibility: the bridge
+        // must prepare fresh delivery choices before current service resumes.
+        expect(config.personas.map(isSupportedPersona)).toEqual(raw.personas.map(() => false))
+      })
+
+      test('mutation: removing only agent_delivery from the documented example fails at the loader', () => {
+        const { raw, home } = loadExample()
+        const text = operatorText(RUNBOOK_DOC), instruction = downgradeRemovalInstruction(text)
+        const originalInstruction = text.match(rawLiteral(instruction))![0]
+        const edited = text.replace(rawLiteral(instruction), 'Remove `agent_delivery` from every Bot in the same `config.json` edit;')
+        expect(edited).not.toBe(text)
+        // Change only the removal instruction, retaining every other timing mention.
+        expect(edited.replace('Remove `agent_delivery` from every Bot in the same `config.json` edit;', () => originalInstruction)).toBe(text)
+        const changed = applyDocumentedRemovals(raw, downgradeRemovalInstruction(edited))
+        expect(changed.personas.some(p => Object.hasOwn(p, 'busy_send_timing'))).toBe(true)
+        expect(() => {
+          try {
+            parsePersonaConfigBytes(JSON.stringify(changed), 'mutated downgrade baseline', join(dir, 'state'), { home, env: {} })
+          } catch (error) {
+            assertNoLeak([changed, error])
+            throw error
+          }
+        }).toThrow(BUSY_SEND_TIMING_REQUIRES_BUSY_SEND)
+      })
 
       /** Complete examples prepare every Bot; ordinary omission is tested in config.test.ts. */
       const unpreparedBots = (personas: RawPersona[], parsed: PersonaConfig) => personas.flatMap((p, i) =>
@@ -4891,11 +4950,17 @@ function agentDeliveryReleaseEntry(changelog: string): string {
 const AGENT_DELIVERY_CURRENT_RELEASE_ELEMENT = 'required Agent Delivery release coordinates installation and rollback'
 const AGENT_DELIVERY_JOINT_INSTALL = ci(`this CSCB release and agent-director ${AGENT_DELIVERY_FLOOR_VERSION} install together in one coordinated install step`)
 const AGENT_DELIVERY_JOINT_ROLLBACK = /roll back agent-director and CSCB together, never CSCB alone/i
+// Related obligations stay within the scoped passage while allowing short
+// prose insertions, e.g. "together in one edit" and "ordinary preview".
+const DOC_SAME_EDIT = /\b(?:same|one)\b[\w\s`.-]{0,32}\bedit\b/i
+const DOC_BEFORE_PREVIEW = /before.{0,24}preview\/confirmation/i
 const AGENT_DELIVERY_CURRENT_RELEASE_ITEMS = [
   AGENT_DELIVERY_JOINT_INSTALL, AGENT_DELIVERY_RELEASE_LINK,
-  /remove `agent_delivery` from every Bot and confirm on the running 0\.19\.4 bridge or this release/i,
-  /verify `config\.json\.last-applied` no longer holds it before an earlier loader reads either file/i,
-  /0\.19\.2 and earlier refuse the key/i, AGENT_DELIVERY_JOINT_ROLLBACK,
+  /remove.{0,32}`busy_send_timing`.{0,32}`agent_delivery`.{0,24}every Bot/i, /`config\.json`(?:\s+[\w-]+){0,2}\s+edit\b/i, DOC_SAME_EDIT,
+  /preview.{0,24}confirm.{0,32}running.{0,24}timing-capable release/i,
+  /verify `config\.json\.last-applied`.{0,32}neither key/i, /before.{0,24}earlier loader.{0,24}either file/i,
+  /0\.19\.4 bridge already rejects timing/i, /0\.19\.2 and earlier also reject delivery/i,
+  AGENT_DELIVERY_JOINT_ROLLBACK,
   `(${RUNBOOK_DOC}#downgrading-to-an-earlier-release)`,
 ]
 
@@ -8424,6 +8489,13 @@ const downgradeStep = (n: number) => (readme: string) => {
   return step
 }
 
+/** Read only the persona-removal instruction, excluding file/resume/older-target spans. */
+function downgradeRemovalInstruction(text: string): string {
+  const matches = [...downgradeStep(2)(text).matchAll(/\bRemove\s+[^;]+?\bfrom every (?:Claude )?Bot\b[^;]*;/gi)]
+  if (matches.length !== 1) throw new Error(`expected one phase 2 persona-removal instruction, found ${matches.length}`)
+  return matches[0][0]
+}
+
 /** A numbered procedure step, including nested bullets and continuation lines. */
 const upgradeStep = (n: number) => (text: string): string => {
   const steps = requiredSection(text, UPGRADE_HEADING, RUNBOOK_DOC).split(/\n(?=\d+\. )/).slice(1)
@@ -8513,6 +8585,11 @@ const R55_DOWNGRADE_ROWS: readonly DocRow[] = [
   ]],
   ['Downgrading: step 2 disables resume and confirms the last-applied configuration on this release', downgradeStep(2), [
     /(?:this|current) release/i, /`resume_enabled`[^.]*`false`/, /confirm/i, /last-applied/,
+    /Remove.{0,32}`busy_send_timing`.{0,32}`agent_delivery`.{0,24}every Bot/i, /`config\.json`(?:\s+[\w-]+){0,2}\s+edit\b/i, DOC_SAME_EDIT,
+    /pending.{0,24}preview/i, /confirm.{0,32}running.{0,24}timing-capable release/i,
+    /Verify `config\.json\.last-applied`.{0,24}no longer.{0,24}either key/i, /before.{0,24}earlier loader.{0,24}either file/i,
+    /Remove.{0,200}preview.{0,32}confirm.{0,80}Verify `config\.json\.last-applied`.{0,80}before.{0,24}earlier loader.{0,24}either file/i,
+    /Confirm.{0,24}removal.{0,24}bridge.{0,24}only.{0,24}inputs.{0,24}already load/i, /bridge.{0,80}without timing/i,
   ]],
   ['Downgrading: step 3 stops bots before installing the earlier build and restoring its Claude pin', downgradeStep(3), [
     ci('disable autostart'), ci('check success'), /stop --stop-bots/,
@@ -8523,6 +8600,8 @@ const R55_DOWNGRADE_ROWS: readonly DocRow[] = [
     ci('while stopped, preserve'), code(CONFIG_FILE_NAME), code(CHANNEL_DELIVERY_FILE_NAME),
     ci('outside the state directory as a current-format starting baseline'),
     ci('phase 2 removed delivery choices, so it is not delivery-ready'),
+    /bridge-loadable.{0,24}neither `agent_delivery`.{0,24}`busy_send_timing`/i,
+    /Keep.{0,32}per-Bot timing preferences/i, /timing preferences.{0,200}separately.{0,24}intent, not confirmation authority/i,
     code(CONFIG_FILE_NAME + REVIEW_REQUEST_SUFFIX), code(CONFIG_FILE_NAME + PENDING_FILE_SUFFIX), code(CONFIG_FILE_NAME + APPLY_FILE_SUFFIX),
     ci('unconfirmed config differences separately as intent, not confirmation authority'),
     /while stopped, preserve[\s\S]*?Restore AD:[\s\S]*?restore the earlier CSCB's compatible AD[\s\S]*?install the earlier build/i,
@@ -8571,6 +8650,11 @@ const R55_DOWNGRADE_ROWS: readonly DocRow[] = [
     ci('`reload-applied`/applied-value verification'),
     /restore\/verify bridge-compatible AD[\s\S]*?install the 0\.19\.4 bridge[\s\S]*?On the running bridge[\s\S]*?preview\/confirmation with `reload-applied`\/applied-value verification, then steps 3–4's coordinated current install/i,
     /service\/Conversation checks before autostart\/\[?daily expiry/i,
+    /baseline copies.{0,32}neither `agent_delivery`.{0,24}`busy_send_timing`/i,
+    /coordinated current install.{0,80}service\/Conversation checks.{0,160}Only after.{0,24}timing-capable release.{0,24}serving.{0,32}restore/i,
+    /restore.{0,24}`busy_send_timing`.{0,24}Busy Send Bots/i,
+    /`busy_send_timing`.{0,80}`config\.json`.{0,40}fresh.{0,24}preview.{0,24}confirmation/i,
+    /timing.{0,24}next fresh start or resume/i, /resume.{0,24}keeping.{0,16}Conversation/i,
     ci('A Conversation phase 4 intentionally replaced is not recovered'),
   ]],
   ['Downgrading: re-upgrade reschedules daily expire through switch-over step 11', readmeSection(DOWNGRADE_HEADING), [
@@ -9573,7 +9657,7 @@ Unindented prose.
       if (mode === 'swapped-paragraphs') edited = original.replace(first + '\n\n' + second, second + '\n\n' + first)
       else if (mode === 'extra-paragraph') edited = original.replace(first + '\n\n' + second, first + '\n\nUnrelated paragraph.\n\n' + second)
       else {
-        const sentence = first.match(/install the 0\.19\.4 bridge[^\n]*?baseline copies;/)![0]
+        const sentence = first.match(/install the 0\.19\.4 bridge[^\n]*?baseline copies[^;]*;/)![0]
         const section = requiredSection(original, DOWNGRADE_HEADING, file)
         edited = original.replace(section, section.replace(sentence, '').replace(/^4\. /m, sentence + '\n\n4. '))
         expect(requiredSection(edited, DOWNGRADE_HEADING, file)).toContain(sentence)
@@ -10228,19 +10312,19 @@ describe('R55: documented downgrade matches the executed safety barriers', () =>
 Downgrade only to a target supporting the current queue format: after \`submitted\` and \`submission-blocked\` records have been used, an older incompatible CSCB is unsupported even after draining, with no migration or replay workaround ([compatibility](agent-director.md#delivery-and-reconnect-compatibility)); follow all four phases even if configuration already fits. A state directory containing \`abandoned\` records must not be used with an incompatible release: it quarantines the abandonment and re-offers the retained message the operator locally abandoned; draining or compaction cannot make this safe, so keep abandonment records and retained history intact. Earlier releases without Reaction Notice support quarantine queued notices, which cannot be delivered there.
 
 1. **Stop sending and empty the queues:** while the current release runs, change every \`thread_hybrid\` channel to another delivery value and confirm; wait until every *Thread Memory not saved* or *Thread Memory unreadable* report has been followed by *Thread Memory recovered*; then restart once with \`claude-slack-channel-bots clean_restart --server\` to tidy the queues at start; wait until \`server.log\` shows every received item delivered or durably abandoned by the operator. Otherwise explicitly accept that remaining undelivered messages and Reaction Notices are lost on the earlier release. An item's \`message-delivered\` confirms delivery; \`message-abandoned\` confirms durable operator abandonment, not delivery; a reaction's \`reaction-received\` needs either outcome (delivery carries \`source=reaction\`) or \`reaction-withdrawn\`, which needs no delivered line.
-2. **Disable resume on the current release:** set \`resume_enabled\` to \`false\` in \`config.json\`, [confirm the pending change](reload.md#confirming-a-change), and verify \`config.json.last-applied\` holds \`resume_enabled: false\`; keep the server running until applied. Before going back from this release, remove \`agent_delivery\` from every Bot in \`config.json\` and confirm on the running 0.19.4 bridge or this release; verify \`config.json.last-applied\` no longer holds \`agent_delivery\` before an earlier loader reads either file. Releases 0.19.2 and earlier refuse a configuration or record containing it; removal does not make an otherwise unsupported downgrade safe.
+2. **Disable resume on the current release:** set \`resume_enabled\` to \`false\` in \`config.json\`, [confirm the pending change](reload.md#confirming-a-change), and verify \`config.json.last-applied\` holds \`resume_enabled: false\`; keep the server running until applied. Remove \`busy_send_timing\` together with \`agent_delivery\` from every Bot in the same \`config.json\` edit; read the pending preview and confirm on this running timing-capable release. Verify \`config.json.last-applied\` no longer holds either key before an earlier loader reads either file. Releases 0.19.2 and earlier refuse a configuration or record containing \`agent_delivery\`; the 0.19.4 bridge already rejects \`busy_send_timing\`. Confirm removal on the bridge only for inputs it can already load, without timing; removal makes no unsupported downgrade safe.
 
    Never hand-edit an adopted applied record. If the target release does not support \`queued_ack_reaction\`, remove it from \`config.json\`, confirm while the current server is running, and verify it is absent from \`config.json.last-applied\`. If the target release does not support \`model\` and \`effort\`, remove them from every persona that sets them, confirm while running and verify the applied record holds neither; these precautions replace no phase.
 3. **Stop with the bots and roll back both releases:** disable autostart, run \`claude-slack-channel-bots stop --stop-bots\` and check success; roll back agent-director and CSCB together, never CSCB alone.
 
-   - **Save references:** while stopped, preserve \`config.json\`/\`config.json.last-applied\` outside the state directory as a current-format starting baseline; phase 2 removed delivery choices, so it is not delivery-ready. Keep \`config.json.request\`, \`config.json.pending\`, \`config.json.apply\` and unconfirmed config differences separately as intent, not confirmation authority.
+   - **Save references:** while stopped, preserve \`config.json\`/\`config.json.last-applied\` outside the state directory as a current-format starting baseline (bridge-loadable, with neither \`agent_delivery\` nor \`busy_send_timing\`); phase 2 removed delivery choices, so it is not delivery-ready. Keep wanted per-Bot timing preferences, \`config.json.request\`, \`config.json.pending\`, \`config.json.apply\` and unconfirmed config differences separately as intent, not confirmation authority.
    - **Restore AD:** [remove daily expire](#step-2-remove-the-daily-expire-from-the-sweep-schedule), [reconcile rows](#step-4-wait-for-the-new-rows-to-end), [check sessions](#step-5-check-for-leftover-persona-sessions) and apply the current installation's [existing-AD shutdown/backup checks](#upgrading-to-per-bot-agent-delivery), independently verifying process exit before restoration. Use the installed release's [operator procedure](https://github.com/gabemahoney/agent-director/blob/v${AGENT_DELIVERY_FLOOR_VERSION}/docs/operator-actions.md#going-back-to-the-previous-release) to restore the earlier CSCB's compatible AD, registrations and matching store, preserving external DB/WAL/SHM copies and later-write-loss precautions; the historical ${PHASE1_FLOOR_VERSION} directory-move recipe applies only to that transition. Keep daily expire off until successful re-upgrade, and CSCB/autostart off until phase 4; these phases replace historical rollback steps 8/9.
    - **Prepare earlier CSCB:** install the earlier build, for example \`bun install -g claude-slack-channel-bots@<version>\`, then validate old-reference copies with \`resume_enabled: false\` and phase 2's precautions using that release before restoring them as \`config.json\`/\`config.json.last-applied\`. An earlier loader cannot use \`channel_mode\`, the shared list or \`thread_hybrid\`: use the [preserved upgrade references](#upgrading-from-018x), which contain no later changes; \`channel-delivery.json\` is stale and never read by current CSCB. Keep current request/pending/apply files out of the state directory and restore the earlier build's required Claude Code version pin before starting.
 4. **Start the earlier release fresh with channels, then restore resume:** run \`claude-slack-channel-bots start\`; verify every bot starts a new conversation with that release’s channels launch and no configuration load error. Only then set \`resume_enabled\` back to its previous value and confirm the change. After the fresh start and resume confirmation succeed, re-enable CSCB's autostart (operator action).
 
 The earlier release ignores Thread Memory and leaves its files alone; it delivers as ordinary messages replies still waiting for a thread decision, or decided since the queue was last tidied; it sets aside those decisions' records as unreadable and logs each in \`server.log\`, with no alert.
 
-**To upgrade again:** disable automation and use the still-installed earlier release's checked \`stop --stop-bots\`, then apply [step 3's existing-AD shutdown/backup checks](#upgrading-to-per-bot-agent-delivery) to restore/verify bridge-compatible AD with its own store/registrations and install the 0.19.4 bridge against exact stopped baseline copies; keep phase 3's pending intent aside without replaying a confirmation gesture. On the running bridge, perform step 2's fresh per-Bot choices, config-only edits and preview/confirmation with \`reload-applied\`/applied-value verification, then steps 3–4's coordinated current install and service/Conversation checks before autostart/[daily expiry](#step-11-schedule-the-daily-expire). A Conversation phase 4 intentionally replaced is not recovered; review pending intent afresh afterward, and expect *Thread Memory changed while stopped* on upgrading again.
+**To upgrade again:** stage the exact releases and obtain the go-ahead as in step 1 before downtime, disable automation and use the still-installed earlier release's checked \`stop --stop-bots\`, then apply [step 3's existing-AD shutdown/backup checks](#upgrading-to-per-bot-agent-delivery) to restore/verify bridge-compatible AD with its own store/registrations and install the 0.19.4 bridge against exact stopped baseline copies containing neither \`agent_delivery\` nor \`busy_send_timing\`; keep phase 3's pending intent aside without replaying a confirmation gesture. On the running bridge, perform step 2's fresh per-Bot choices, config-only edits and preview/confirmation with \`reload-applied\`/applied-value verification, then steps 3–4's coordinated current install and service/Conversation checks before autostart/[daily expiry](#step-11-schedule-the-daily-expire). Only after that timing-capable release is serving, restore wanted \`busy_send_timing\` on Busy Send Bots in \`config.json\` through a fresh preview and confirmation; timing applies at the next fresh start or resume, keeping the Conversation. A Conversation phase 4 intentionally replaced is not recovered; review pending intent afresh afterward, and expect *Thread Memory changed while stopped* on upgrading again.
 `
   test.each(R55_DOWNGRADE_ROWS)('sensitivity: %s loses each safety obligation when omitted', (_element, passage, required) => {
     // Text rows read link labels through downgradeStep; mutate that same
@@ -10658,6 +10742,54 @@ const AGENT_DELIVERY_STOP_ROWS: readonly DocRow[] = [
 
 const AGENT_DELIVERY_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
   ...AGENT_DELIVERY_STOP_ROWS.map(row => [RUNBOOK_DOC, row] as const),
+  [CONFIGURATION_DOC, ['delivery field row refers Typed and removal edits to paired timing guidance', tableRowOf('### Persona fields', code('agent_delivery')), [
+    /Typed.{0,32}remov\w*.{0,24}declaration/i, /remov\w*.{0,16}timing/i, DOC_SAME_EDIT, /see below/i,
+  ]]],
+  [CONFIGURATION_DOC, ['timing field row refers Typed and removal edits to paired timing guidance', tableRowOf('### Persona fields', code('busy_send_timing')), [
+    /Only with `agent_delivery: "busy_send"`/i, /Remove.{0,24}Typed switch/i, /Typed switch.{0,24}delivery removal/i, /see below/i,
+  ]]],
+  [CONFIGURATION_DOC, ['timing guidance pairs config-only edits before confirmation and qualifies Bot refusal', text => {
+    const units = textUnits(requiredSection(text, '### Persona fields', CONFIGURATION_DOC)).filter(unit => /^For a Busy Send bot,/i.test(unit))
+    if (units.length !== 1) throw new Error('expected one Busy Send timing guidance paragraph')
+    return flat(units[0])
+  }, [
+    /Change only `config\.json`/i,
+    /Typed.{0,32}remov\w*.{0,24}`agent_delivery`/i, /remov\w*.{0,24}`busy_send_timing`/i, DOC_SAME_EDIT, DOC_BEFORE_PREVIEW,
+    /whole file.{0,24}valid.{0,32}missing delivery.{0,24}refuses only that Bot/i,
+    /next Launch.{0,24}fresh start or resume/i, /keeping.{0,16}Conversation/i,
+    '(reload.md#what-a-confirmation-applies)',
+  ]]],
+  [RELOAD_DOC, ['timing effect row points paired edits to the configuration reference', tableRowOf('## What a confirmation applies', code('busy_send_timing')), [
+    /Busy Send only/i, /Typed.{0,32}remov\w*.{0,24}delivery/i, /requires/i,
+    '(configuration.md#persona-fields)', DOC_BEFORE_PREVIEW,
+    /next fresh start or resume[^.]*keeps its Conversation/i,
+  ]]],
+  [WIZARD_FILE, ['inventory Typed repair removes timing in the same config edit', sectionOf(WIZARD_FILE, '### Step 2 — State directory and config.json'), [
+    /Typed.{0,32}remov\w*.{0,24}`busy_send_timing`/is, /`config\.json`(?:\s+[\w-]+){0,2}\s+edit\b/i, DOC_SAME_EDIT, DOC_BEFORE_PREVIEW,
+    '(../../docs/configuration.md#persona-fields)',
+  ]]],
+  [WIZARD_FILE, ['current Typed repair removes timing before confirmation', sectionOf(WIZARD_FILE, '### Step 3 — Detect the server state'), [
+    /write only `config\.json`/i, /Typed repair.{0,32}remov\w*.{0,24}`busy_send_timing`/is, DOC_SAME_EDIT, DOC_BEFORE_PREVIEW,
+  ]]],
+  [WIZARD_FILE, ['delivery choice pairs Typed or deliberate removal with timing removal', sectionOf(WIZARD_FILE, '#### 5.8 Agent Delivery'), [
+    /Typed.{0,32}remov\w*.{0,32}delivery declaration/i, /remov\w*.{0,24}`busy_send_timing`/i, /config-only edit/i, DOC_SAME_EDIT, DOC_BEFORE_PREVIEW,
+    '(../../docs/configuration.md#persona-fields)',
+  ]]],
+  [DEBUG_SKILL_FILE, ['same-identity guidance pairs timing removal before confirmation', text => {
+    const units = textUnits(requiredSection(text, '## A persona was added or removed by a confirmed change', DEBUG_SKILL_FILE))
+      .filter(unit => unit.startsWith('**Same-identity refusal and restoration.**'))
+    if (units.length !== 1) throw new Error('expected one same-identity refusal paragraph')
+    return flat(units[0])
+  }, [
+    DOC_BEFORE_PREVIEW, /Typed.{0,40}invalidating `agent_delivery`/i, /Typed.{0,24}(?:removing|removal)/i, /remov\w*.{0,24}`busy_send_timing`/i, /`config\.json`(?:\s+[\w-]+){0,2}\s+edit\b/i, DOC_SAME_EDIT,
+    '(../../docs/configuration.md#persona-fields)', /otherwise the whole file is invalid/i,
+  ]]],
+  [DEBUG_SKILL_FILE, ['same-identity restoration retains the Typed paired-removal qualification', text => {
+    const units = textUnits(requiredSection(text, '## A persona was added or removed by a confirmed change', DEBUG_SKILL_FILE))
+      .filter(unit => unit.startsWith('Add `"agent_delivery": "typed"`'))
+    if (units.length !== 1) throw new Error('expected one same-identity restoration paragraph')
+    return flat(units[0])
+  }, [/in `config\.json`/i, /paired timing removal.{0,24}Typed/i]]],
   [CONFIGURATION_DOC, ['required declaration, accepted values and per-Bot refusal', sectionOf(CONFIGURATION_DOC, '## Personas (config.json)'), [
     code('agent_delivery'), ...AGENT_DELIVERY_VALUES.map(value => code(JSON.stringify(value))),
     /required/i, /missing|omit/i, /refus/i, /other Bots|other personas|healthy/i,
@@ -10681,13 +10813,9 @@ const AGENT_DELIVERY_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[]
     /saving or restarting confirms nothing/i,
     '(reload.md#confirming-a-change)',
   ]]],
-  [RUNBOOK_DOC, ['downgrade removes and confirms on the bridge or current release before joint rollback', sectionOf(RUNBOOK_DOC, DOWNGRADE_HEADING), [
+  [RUNBOOK_DOC, ['downgrade distinguishes earlier loader limits before joint rollback', sectionOf(RUNBOOK_DOC, DOWNGRADE_HEADING), [
     /0\.19\.2 and earlier/i, /refuse[^.]*configuration[^.]*record/i,
-    /remove[^.]*`agent_delivery`/i, /every (?:Claude )?Bot/i,
-    /confirm on the running 0\.19\.4 bridge or this release/i,
-    /before[^.]*earlier[^.]*read/i,
-    /before an earlier loader reads either file/i,
-    /verif[^.]*`config\.json\.last-applied`[^.]*no longer[^.]*`agent_delivery`/i,
+    /containing `agent_delivery`/i, /0\.19\.4 bridge already rejects `busy_send_timing`/i,
     AGENT_DELIVERY_JOINT_ROLLBACK,
   ]]],
   [RELOAD_DOC, ['agent_delivery distinguishes restoration, refusal and valid-to-valid next-Launch changes with its Conversation kept', text => {
@@ -10695,7 +10823,11 @@ const AGENT_DELIVERY_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[]
     const rows = table.rows.filter(([change]) => codeSpans(change).includes('agent_delivery'))
     if (rows.length !== 1) throw new Error(`expected one agent_delivery effect row, found ${rows.length}`)
     return flat(rows[0].join(' '))
-  }, [/refus/i, /brought up|bring.up/i, /confirm/i, /valid.to.valid/i, /next Launch/i, code('claude-slack-channel-bots clean_restart <bot>'), /Conversation(?: is)? kept/i]]],
+  }, [
+    /Typed.{0,32}remov\w*.{0,24}delivery/i, /remov\w*.{0,24}`busy_send_timing`/i, /`config\.json`(?:\s+[\w-]+){0,2}\s+edit\b/i, DOC_SAME_EDIT, DOC_BEFORE_PREVIEW,
+    /once the whole file is valid/i,
+    /refus/i, /brought up|bring.up/i, /confirm/i, /valid.to.valid/i, /next Launch/i, code('claude-slack-channel-bots clean_restart <bot>'), /Conversation(?: is)? kept/i,
+  ]]],
   [RELOAD_DOC, ['preview shows refusals and the valid-to-valid next-Launch effect', sectionOf(RELOAD_DOC, '## Reading the preview'), [
     code('agent_delivery'), agentDeliveryChangeClause('busy_send', 'typed', "'helpdesk'"), /valid.to.valid/i,
     /refus/i, /no effective change/i, /all.refused/i, /INVALID/,
@@ -10714,6 +10846,8 @@ const AGENT_DELIVERY_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[]
   [DEBUG_SKILL_FILE, ['per-Bot refusal quotes both safe reasons and explains the remedy', sectionOf(DEBUG_SKILL_FILE, '### Persona entries'), [
     buildAgentDeliveryMissingReason(), buildAgentDeliveryInvalidReason(), /case.sensitive/i, /startup/i,
     PERSONA_AGENT_REFUSED, /never echoed|never echoes|does not echo/i, /refus/i,
+    /Typed.{0,24}remove timing/i, /config-only edit/i, DOC_SAME_EDIT,
+    '(../../docs/configuration.md#persona-fields)',
   ]]],
   [DEBUG_SKILL_FILE, ['refusal and restoration previews quote their owners alongside the next-Launch delivery clause', sectionOf(DEBUG_SKILL_FILE, '### Pending changes'), [
     `${agentDeliveryChangeClause('<before>', '<after>', "'<name>'")}.`, /valid.to.valid/i, /confirm/i, /undo|revert/i,
@@ -10734,7 +10868,56 @@ const AGENT_DELIVERY_PREPARE_ORDER = [
 ]
 
 describe('required Agent Delivery and retained bridge documentation', () => {
+  test.each(['missing', 'ambiguous'])('phase 2 removal extraction refuses %s instructions', mode => {
+    const text = operatorText(RUNBOOK_DOC), instruction = downgradeRemovalInstruction(text)
+    const edited = text.replace(rawLiteral(instruction), mode === 'missing' ? '' : `${instruction} ${instruction}`)
+    expect(edited).not.toBe(text)
+    expect(() => downgradeRemovalInstruction(edited)).toThrow('expected one phase 2 persona-removal instruction')
+  })
+
+  test.each([RUNBOOK_DOC, CHANGELOG_FILE])('%s keeps both applied absences and restores timing only after current service', file => {
+    const original = file === CHANGELOG_FILE ? asReadmeText(operatorText(file)) : operatorText(file)
+    const row = R55_DOWNGRADE_ROWS.find(([label]) => label.startsWith('Downgrading: step 2 '))!
+    for (const retained of ['agent_delivery', 'busy_send_timing']) {
+      const edited = original.replace('no longer holds either key', `no longer holds only \`${retained}\``)
+      expect(edited).not.toBe(original)
+      expect(docRowProblems(row[1], row[2], edited).length).toBeGreaterThan(0)
+    }
+    const upgradeRow = R55_DOWNGRADE_ROWS.find(([label]) => label.startsWith('Downgrading: re-upgrade verifies AD'))!
+    const restoration = downgradeReupgrade(original).match(/Only after that timing-capable release is serving,[^;]+;/)![0]
+    const early = original.replace(restoration, '').replace('On the running bridge,', `${restoration} On the running bridge,`)
+    expect(early).not.toBe(original)
+    expect(early).toContain(restoration)
+    expect(docRowProblems(upgradeRow[1], upgradeRow[2], early).length).toBeGreaterThan(0)
+
+    // Prose additions and wrapping do not change the removal or safety contract.
+    const phase2 = original.match(/^2\. \*\*Disable resume[^\n]*$/m)![0]
+    const wrapped = original.replace(phase2, phase2.replace(/; /g, ';\n   ').replace('Remove ', 'For this downgrade. Remove '))
+    expect(downgradeRemovalInstruction(wrapped)).toBe(downgradeRemovalInstruction(original))
+    expect(docRowProblems(row[1], row[2], wrapped)).toEqual([])
+    const reworded = wrapped.replace('in the same `config.json` edit', 'together in one `config.json` edit')
+      .replace('pending preview', 'pending ordinary preview')
+    expect(reworded).not.toBe(wrapped)
+    expect(codeSpans(downgradeRemovalInstruction(reworded))).toEqual(codeSpans(downgradeRemovalInstruction(original)))
+    expect(docRowProblems(row[1], row[2], reworded)).toEqual([])
+  })
+
   const cases = AGENT_DELIVERY_DOC_ROWS.map(([file, [element, passage, required]]) => [file, element, passage, required] as const)
+  test('paired-edit passages accept wording insertions within their obligations', () => {
+    const changed: string[] = []
+    for (const [file, element, passage, required] of cases.filter(([file]) => file !== RUNBOOK_DOC)) {
+      const original = passage(operatorText(file))
+      const reworded = original.replace(/\bin (?:the|that) same /g, 'together in one ')
+        .replace(/before preview\/confirmation/gi, 'before ordinary preview/confirmation')
+      if (reworded === original) continue
+      changed.push(element)
+      expect({ element, problems: docRowProblems(() => reworded, required, '') }).toEqual({ element, problems: [] })
+    }
+    expect(changed.length).toBeGreaterThanOrEqual(9)
+    const release = agentDeliveryCurrentReleaseEntry(operatorText(CHANGELOG_FILE))
+    expect(lacking(release.replace('preview and confirm', 'preview and then confirm'), AGENT_DELIVERY_CURRENT_RELEASE_ITEMS)).toEqual([])
+  })
+
   test.each(cases)('%s: %s (with omission sensitivity)', (file, element, passage, required) => {
     const text = operatorText(file)
     expect({ element, problems: docRowProblems(passage, required, text) }).toEqual({ element, problems: [] })
@@ -10788,21 +10971,15 @@ describe('required Agent Delivery and retained bridge documentation', () => {
   })
 
   test.each([
-    ['bridge context omitted', 'confirm on this release'],
-    ['current context omitted', 'confirm on the running 0.19.4 bridge'],
-    ['CSCB-only rollback', 'roll back CSCB alone'],
-  ])('migration and release reject %s', (_label, replacement) => {
-    const item = _label === 'CSCB-only rollback' ? AGENT_DELIVERY_JOINT_ROLLBACK
-      : /confirm on the running 0\.19\.4 bridge or this release/i
-    for (const [file, passage] of [
-      [RUNBOOK_DOC, sectionOf(RUNBOOK_DOC, DOWNGRADE_HEADING)],
-      [CHANGELOG_FILE, agentDeliveryCurrentReleaseEntry],
-    ] as const) {
-      const text = operatorText(file)
-      const edited = text.replace(item, replacement)
-      expect(edited).not.toBe(text)
-      expect(docRowProblems(passage, [item], edited).length).toBeGreaterThan(0)
-    }
+    ['bridge context omitted', RUNBOOK_DOC, downgradeStep(2), /Confirm.{0,24}removal.{0,24}bridge.{0,24}only.{0,24}inputs.{0,24}already load/i, 'Confirm removal on the bridge'],
+    ['current context omitted', RUNBOOK_DOC, downgradeStep(2), /confirm.{0,32}running.{0,24}timing-capable release/i, 'confirm on the bridge'],
+    ['current context omitted from release', CHANGELOG_FILE, agentDeliveryCurrentReleaseEntry, /preview.{0,24}confirm.{0,32}running.{0,24}timing-capable release/i, 'confirm on the bridge'],
+    ...[RUNBOOK_DOC, CHANGELOG_FILE].map(file => ['CSCB-only rollback', file, file === RUNBOOK_DOC ? sectionOf(RUNBOOK_DOC, DOWNGRADE_HEADING) : agentDeliveryCurrentReleaseEntry, AGENT_DELIVERY_JOINT_ROLLBACK, 'roll back CSCB alone'] as const),
+  ] as const)('migration and release reject %s in %s', (_label, file, passage, item, replacement) => {
+    const text = operatorText(file)
+    const edited = text.replace(item, replacement)
+    expect(edited).not.toBe(text)
+    expect(docRowProblems(passage, [item], edited).length).toBeGreaterThan(0)
   })
 
   test('published bridge and current entries sharing the upgrade link retain independent contracts', () => {
