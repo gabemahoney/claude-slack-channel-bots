@@ -114,9 +114,12 @@ function editMatrix(tree: string, before: string, after: string) {
   writeFileSync(path, text.replace(before, after))
 }
 function growHeavyTree(tree: string) {
-  // The reference matrix already lists b.ozt's Tests 105-107; grow it by three
+  // The reference matrix already lists Tests 105-108; grow it by three
   // more synthetic scripts. Its planner plans HEAVY_SCRIPTS.slice(4), so the
-  // additions need no planner edit, as Tests 105-107 needed none.
+  // additions need no planner edit, as Tests 105-108 needed none.
+  // Nine gates + seven non-latency heavy scripts give 16 common invocations:
+  // omit Test 107 on the first pin, add latency + 7 x 3 AI trials on the
+  // second pin, then add these three fixture scripts to each: [18, 41, 19].
   const additions = [108, 109, 110].map(n => `test-${n}-fmk-real-fixture-${n}.sh`)
   editMatrix(tree, "  'test-107-fmk-real-legacy-input.sh',", "  'test-107-fmk-real-legacy-input.sh',\n" + additions.map(file => `  '${file}',`).join('\n'))
   expect(readFileSync(join(tree, 'scripts/real-agent-matrix.ts'), 'utf8')).toContain('...HEAVY_SCRIPTS.slice(4).map(')
@@ -519,7 +522,7 @@ describe('fail-closed merge', () => {
     expect(mergeVerdict(root, p, rows, modules, goodCollab, saved).parts.bursts).toBe('FAIL')
     assertNoLeak(delegated)
   })
-  test('all 18 scripts and 73 invocation records pass; every subset fails overall', () => {
+  test('all 18 burst scripts and 84 heavy invocation records pass; every subset fails overall', () => {
     const p = plan(), output = scratch(), e = evidence(p, output)
     expect(mergeVerdict(output, p, e, modules, goodCollab, identity(p)).outcome).toBe('PASS')
     for (const parts of [selectedParts('bursts'), selectedParts('bursts,heavy'), selectedParts('heavy')]) {
@@ -1136,20 +1139,20 @@ describe('derived heavy inventory regression', () => {
     const persisted: Plan = JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))
     expect(persisted.commit).toBe(commit)
     expectHeavyContents(persisted, archived.matrix)
-    expect(persisted.jobs.filter(j => j.matrix).map(j => j.matrix!.invocations.length)).toEqual([17, 40, 18])
+    expect(persisted.jobs.filter(j => j.matrix).map(j => j.matrix!.invocations.length)).toEqual([18, 41, 19])
     expect(persisted.jobs.find(j => j.codex)!.codex!.invocations).toHaveLength(15)
     assertNoLeak({ plan: writtenFile(join(output, 'plan.json')), commands: writtenFile(join(output, 'commands.json')) })
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
   test('an archived matrix grown by three scripts plans exact contents and counts and passes the independent merge re-check', async () => {
     const { root, tree, p, archived } = await driverFixture(growHeavyTree)
     expectHeavyContents(p, archived.matrix)
-    expect(p.jobs.filter(j => j.matrix).map(j => j.matrix!.invocations.length)).toEqual([17, 40, 18])
+    expect(p.jobs.filter(j => j.matrix).map(j => j.matrix!.invocations.length)).toEqual([18, 41, 19])
     expect(p.jobs.find(j => j.codex)!.codex!.invocations).toHaveLength(15)
     const rows = evidence(p, root), verdict = mergeVerdict(root, p, rows, archived, goodCollab, identity(p))
     expect(verdict.outcome).toBe('PASS'); expect(verdict.heavy).toBe('PASS')
     const stdout = await checkedWriteVerdict(root, tree, p, verdict, rows, identity(p).packageSha256, goodCollab)
-    expect(stdout).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*75 Claude[^\n]*15 Codex/)
-    expect(readFileSync(join(root, 'report.md'), 'utf8')).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*75 Claude[^\n]*15 Codex/)
+    expect(stdout).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*78 Claude[^\n]*15 Codex/)
+    expect(readFileSync(join(root, 'report.md'), 'utf8')).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*78 Claude[^\n]*15 Codex/)
     // Merge must independently reject drift even if result rows agree with it.
     p.jobs.find(j => j.matrix)!.matrix!.invocations[0]!.trial = 2
     const changedRows = evidence(p, root)
@@ -1200,7 +1203,7 @@ describe('derived heavy inventory regression', () => {
     const run = () => runSchedLanes(action === 'merge' ? ['merge', root] : [commit, '--output', root, '--resume'], deps)
     const result = await capturedDriver(root, run)
     expect(result.code).toBe(0)
-    expect(result.stdout).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*75 Claude[^\n]*15 Codex/)
+    expect(result.stdout).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*78 Claude[^\n]*15 Codex/)
     p.jobs.find(j => j.matrix)!.matrix!.invocations[0]!.trial = 2
     saveJson(join(root, 'jobs.json'), s)
     const refused = await capturedDriver(root, run)
